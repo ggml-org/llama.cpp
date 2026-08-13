@@ -1313,6 +1313,7 @@ In *router mode* the query param `?model={model_id}` has to be set. This endpoin
 | `llamacpp:prompt_cache_disk_files` | Gauge | Number of files in the disk prompt cache directory, the files of other models included. |
 | `llamacpp:prompt_cache_disk_bytes` | Gauge | Size of the disk prompt cache directory in bytes, the files of other models included. |
 | `llamacpp:spec_decode_num_accepted_tokens_per_pos_total` | Counter | Accepted tokens per draft position (labeled `position="N"`; absent when spec-decode is off or before the first completed speculative request). |
+| `llamacpp:request_context_tokens` | Histogram | Distribution of context sizes (in tokens) across completed requests. Labeled with `model_name` and `model_alias`. Bucket boundaries configurable via `--metrics-ctx-buckets` (default: 1024,4096,8192,16384,32768,65536,131072,262144). |
 
 ### POST `/slots/{id_slot}?action=save`: Save the prompt cache of the specified slot to a file.
 

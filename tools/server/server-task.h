@@ -633,6 +633,9 @@ struct server_task_result_metrics : server_task_result {
     // all zeros when the disk prompt cache is disabled
     server_prompt_cache_disk_stats cache_disk;
 
+    std::string              model_name;
+    std::set<std::string>    model_aliases;
+
     virtual json to_json() override;
 
     struct metric_item {
