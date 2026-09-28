@@ -457,6 +457,7 @@ struct ggml_backend_opencl_device_context {
     std::string    device_name;
     cl_device_type device_type;
     std::string    device_version;
+    std::string    device_description;
 
     // Initialized by ggml_cl_init().
     ggml_backend_opencl_context * backend_ctx = nullptr;
