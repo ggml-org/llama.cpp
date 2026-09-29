@@ -9,23 +9,24 @@ Verbatim stderr archives of `ggml-metal-tuning fa-vec`, one file per device.
 
 A file name is both the `--pool` argument and the name that appears in the segment header the tool prints above each family's rows.
 
-| log | device | family | cells | dropped | archived |
-|---|---|---|---|---|---|
-| `M1.log` | M1 | Apple7 | 2146 | 14 | 2026-08-31 |
-| `M1_ultra.log` | M1 Ultra | Apple7 | 2160 | 0 | 2026-09-01 |
-| `M2.log` | M2 | Apple8 | 2158 | 2 | 2026-08-31 |
-| `M2_pro.log` | M2 Pro | Apple8 | 2158 | 2 | 2026-09-02 |
-| `M2_max.log` | M2 Max | Apple8 | 2118 | 42 | 2026-09-08 |
-| `M3_pro.log` | M3 Pro | Apple9 | 2159 | 1 | 2026-08-31 |
-| `M3_max.log` | M3 Max | Apple9 | 2160 | 0 | 2026-09-08 |
-| `M3_ultra.log` | M3 Ultra | Apple9 | 2160 | 0 | 2026-08-31 |
-| `M4.log` | M4 | Apple9 | 2160 | 0 | 2026-08-31 |
-| `M4_pro.log` | M4 Pro | Apple9 | 2160 | 0 | 2026-08-31 |
-| `M4_max.log` | M4 Max | Apple9 | 2160 | 0 | 2026-08-21 |
-| `M5_max.log` | M5 Max | Apple10 | 2159 | 1 | 2026-09-08 |
-| `A18_pro.log` | A18 Pro | Apple9 | 2160 | 0 | 2026-09-02 |
+| log | device | family | cells | dropped | archived | source |
+|---|---|---|---|---|---|---|
+| `M1.log` | M1 | Apple7 | 2146 | 14 | 2026-08-31 | [#28078](https://github.com/ggml-org/llama.cpp/pull/28078) |
+| `M1_ultra.log` | M1 Ultra | Apple7 | 2160 | 0 | 2026-09-01 | [#28088](https://github.com/ggml-org/llama.cpp/pull/28088) |
+| `M2.log` | M2 | Apple8 | 2158 | 2 | 2026-08-31 | [#27940](https://github.com/ggml-org/llama.cpp/pull/27940), [#28017](https://github.com/ggml-org/llama.cpp/pull/28017) |
+| `M2_pro.log` | M2 Pro | Apple8 | 2158 | 2 | 2026-09-02 | [#28122](https://github.com/ggml-org/llama.cpp/pull/28122) |
+| `M2_max.log` | M2 Max | Apple8 | 2118 | 42 | 2026-09-08 | [#27668](https://github.com/ggml-org/llama.cpp/discussions/27668#discussioncomment-18310155), [#27668](https://github.com/ggml-org/llama.cpp/discussions/27668#discussioncomment-18217966) |
+| `M3_pro.log` | M3 Pro | Apple9 | 2159 | 1 | 2026-08-31 | [#27963](https://github.com/ggml-org/llama.cpp/pull/27963) |
+| `M3_max.log` | M3 Max | Apple9 | 2160 | 0 | 2026-09-08 | [#27668](https://github.com/ggml-org/llama.cpp/discussions/27668#discussioncomment-18220383), [#27668](https://github.com/ggml-org/llama.cpp/discussions/27668#discussioncomment-18283467) |
+| `M3_ultra.log` | M3 Ultra | Apple9 | 2160 | 0 | 2026-08-31 | [#27999](https://github.com/ggml-org/llama.cpp/pull/27999) |
+| `M4.log` | M4 | Apple9 | 2160 | 0 | 2026-08-31 | [#27875](https://github.com/ggml-org/llama.cpp/pull/27875) |
+| `M4_pro.log` | M4 Pro | Apple9 | 2160 | 0 | 2026-08-31 | [#27824](https://github.com/ggml-org/llama.cpp/pull/27824), [#27915](https://github.com/ggml-org/llama.cpp/pull/27915#issuecomment-5476022938) |
+| `M4_max.log` | M4 Max | Apple9 | 2160 | 0 | 2026-08-21 | [#26570](https://github.com/ggml-org/llama.cpp/pull/26570) |
+| `M5_max.log` | M5 Max | Apple10 | 2159 | 1 | 2026-09-08 | [#28534](https://github.com/ggml-org/llama.cpp/pull/28534#issuecomment-5584217009) |
+| `A18_pro.log` | A18 Pro | Apple9 | 2160 | 0 | 2026-09-02 | [#28152](https://github.com/ggml-org/llama.cpp/pull/28152) |
 
 `archived` is the date the log was added here, which is not always the date it was swept.
+`source` links the post each shard of the log was attached to, in the order the shards were concatenated; the M4 Max log is the sweep whose rows landed in #26570.
 
 The full grid is 2160 cells (6 dtypes x 10 head sizes x 4 KV depths x 9 batch widths).
 A device below that lost cells to thermal throttling, and every one of them is a `DROP untrusted cell` line in its own log; see the Thermal throttling section of `../README.md`.
