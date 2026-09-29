@@ -53,10 +53,6 @@ struct fa_log_device {
 // measurements before the 'device token:' line.
 bool fa_parse_log(const char * path, std::vector<fa_log_device> & devs);
 
-// Median-merges cells measured more than once and warns where the repeats disagree by more
-// than dup_tol. Call once after the last fa_parse_log.
-void fa_log_finalize(std::vector<fa_log_device> & devs, double dup_tol);
-
 // Re-emit the table from sweep logs, pooling the devices of each Apple GPU family.
 bool tuner_fa_vec_pool(const std::vector<std::string> & logs, const tuner_opts & opts);
 

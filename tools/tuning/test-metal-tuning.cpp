@@ -128,14 +128,14 @@ static void test_parse_log(void) {
                   "# dtype=f16 dk=32 dv=32 ne11=2048 ne01=1:  Q1NE4=15.5*  Q2NE4=22.7  Q4NE4=33.8  => baseline\n"
                   "# DROP untrusted cell dk=32 dv=32 ne11=2048 ne01=2\n");
 
-    // a second shard for the SAME device, plus a repeat of the first cell 2% off
+    // a second shard for the SAME device
     const std::string b =
         write_tmp("test-metal-tuning-b.log",
                   "ggml_metal_device_init: GPU family: MTLGPUFamilyApple9  (1009)\n"
                   "device token: GGML_METAL_DEVICE_M4_PRO\n"
                   "### dtype=q4_0\n"
-                  "# dtype=q4_0 dk=32 dv=32 ne11=2048 ne01=1:  Q1NE4=20.0  Q2NE4=18.0*  Q4NE4=25.0  => Q2,NE4  1.11x\n"
-                  "# dtype=f16 dk=32 dv=32 ne11=2048 ne01=1:  Q1NE4=15.8*  Q2NE4=23.1  Q4NE4=34.2  => baseline\n");
+                  "# dtype=q4_0 dk=32 dv=32 ne11=2048 ne01=1:  Q1NE4=20.0  Q2NE4=18.0*  Q4NE4=25.0"
+                  "  => Q2,NE4  1.11x\n");
 
     std::vector<fa_log_device> devs;
     check(fa_parse_log(a.c_str(), devs), "parse shard a");
@@ -152,21 +152,17 @@ static void test_parse_log(void) {
     check(devs[0].family == 9, "family read from MTLGPUFamilyApple9");
     check(devs[0].sources.size() == 2, "both shards recorded as sources");
     check(devs[0].n_dropped == 1, "DROP line counted");
-    check(devs[0].pts.size() == 3, "three measurement lines before merge");
-
-    fa_log_finalize(devs, 0.05);
-    check(devs[0].pts.size() == 2, "the repeated f16 cell merged away");
+    check(devs[0].pts.size() == 2, "one measurement line per shard");
 
     const fa_point * f16 = find_point(devs[0], GGML_TYPE_F16, 32, 32, 2048, 1);
-    check(f16 != nullptr, "f16 cell survives");
+    check(f16 != nullptr, "f16 cell parsed");
     if (f16 != nullptr) {
         check(f16->t.size() == 3, "three candidates for dk=32");
-        // median of {15.5, 15.8} == 15.65
-        check(f16->t[0] > 15.64 && f16->t[0] < 15.66, "repeated measurement median");
+        check(f16->t[0] > 15.49 && f16->t[0] < 15.51, "baseline time");
     }
 
     const fa_point * q40 = find_point(devs[0], GGML_TYPE_Q4_0, 32, 32, 2048, 1);
-    check(q40 != nullptr, "q4_0 cell survives");
+    check(q40 != nullptr, "q4_0 cell parsed");
     if (q40 != nullptr) {
         check(q40->t[1] > 17.99 && q40->t[1] < 18.01, "the starred best candidate parses without the star");
     }

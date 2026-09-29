@@ -783,78 +783,30 @@ bool fa_parse_log(const char * path, std::vector<fa_log_device> & devs) {
     return true;
 }
 
-static bool same_cell(const fa_point & a, const fa_point & b) {
-    return a.type_kv == b.type_kv && a.dk == b.dk && a.dv == b.dv && a.ne11 == b.ne11 && a.ne01 == b.ne01;
+static auto fa_cell_key(const fa_point & p) {
+    return std::tie(p.type_kv, p.dk, p.dv, p.ne11, p.ne01);
 }
 
-static double fa_median(std::vector<double> & v) {
-    std::sort(v.begin(), v.end());
-    const size_t n = v.size();
-
-    return (n % 2) ? v[n / 2] : 0.5 * (v[n / 2 - 1] + v[n / 2]);
-}
-
-void fa_log_finalize(std::vector<fa_log_device> & devs, double dup_tol) {
+// Sorts each device's cells and rejects one measured twice, e.g. a shard concatenated twice.
+static bool fa_log_finalize(std::vector<fa_log_device> & devs) {
     for (fa_log_device & d : devs) {
-        std::stable_sort(d.pts.begin(), d.pts.end(), [](const fa_point & a, const fa_point & b) {
-            return std::tie(a.type_kv, a.dk, a.dv, a.ne11, a.ne01) < std::tie(b.type_kv, b.dk, b.dv, b.ne11, b.ne01);
-        });
+        std::sort(d.pts.begin(), d.pts.end(),
+                  [](const fa_point & a, const fa_point & b) { return fa_cell_key(a) < fa_cell_key(b); });
 
-        std::vector<fa_point> merged;
-        int                   n_conflict = 0;
-
-        size_t i = 0;
-        while (i < d.pts.size()) {
-            size_t j = i + 1;
-            while (j < d.pts.size() && same_cell(d.pts[i], d.pts[j])) {
-                j++;
+        for (size_t i = 1; i < d.pts.size(); ++i) {
+            const fa_point & p = d.pts[i];
+            if (fa_cell_key(d.pts[i - 1]) == fa_cell_key(p)) {
+                fprintf(stderr, "error: %s measures %s dk=%d dv=%d ne11=%d ne01=%d more than once; keep one shard\n",
+                        d.token.c_str(), ggml_type_name(p.type_kv), p.dk, p.dv, p.ne11, p.ne01);
+                return false;
             }
-
-            if (j - i == 1) {
-                merged.push_back(d.pts[i]);
-                i = j;
-                continue;
-            }
-
-            fa_point m = d.pts[i];
-            for (size_t c = 0; c < m.t.size(); ++c) {
-                std::vector<double> obs;
-                for (size_t k = i; k < j; ++k) {
-                    if (c < d.pts[k].t.size() && d.pts[k].t[c] > 0.0) {
-                        obs.push_back(d.pts[k].t[c]);
-                    }
-                }
-
-                if (obs.empty()) {
-                    m.t[c] = 0.0;
-                    continue;
-                }
-
-                const double lo = *std::min_element(obs.begin(), obs.end());
-                const double hi = *std::max_element(obs.begin(), obs.end());
-                if (obs.size() > 1 && lo > 0.0 && (hi - lo) / lo > dup_tol) {
-                    n_conflict++;
-                }
-
-                m.t[c] = fa_median(obs);
-            }
-
-            merged.push_back(m);
-            i = j;
         }
-
-        if (n_conflict > 0) {
-            fprintf(stderr, "# %s: %d repeated measurements disagree by more than %.0f%%\n", d.token.c_str(),
-                    n_conflict, 100.0 * dup_tol);
-        }
-
-        d.pts = std::move(merged);
     }
+
+    return true;
 }
 
 // ---- offline entries ----
-
-static const double FA_DUP_TOL = 0.05;
 
 // Load every log, merge by device, and keep only the points --family / --dtype / --dk select.
 static bool fa_load_pool(const std::vector<std::string> & logs,
@@ -866,7 +818,9 @@ static bool fa_load_pool(const std::vector<std::string> & logs,
         }
     }
 
-    fa_log_finalize(devs, FA_DUP_TOL);
+    if (!fa_log_finalize(devs)) {
+        return false;
+    }
 
     for (const fa_log_device & d : devs) {
         if (d.family <= 0) {

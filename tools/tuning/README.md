@@ -62,7 +62,7 @@ The tuner emits whatever token the runtime reports for the machine, so an unregi
 
 `--family` restricts the output to one family; without it every family found in the logs is emitted.
 The family is read from each log's `MTLGPUFamilyApple<N>` line, so it is never passed in.
-A device swept in several shards is merged by its `device token:` line rather than by file name, and a cell measured more than once is reduced to its median.
+A device swept in several shards is merged by its `device token:` line rather than by file name, and a cell measured in more than one shard is an error, so a re-run shard replaces the old one rather than being added next to it.
 `--dtype` and `--dk` narrow the pooled cells as they narrow a sweep, so a segment recomputed with either is only part of one and must not replace it whole.
 
 Pooling is not averaging.
