@@ -2,6 +2,7 @@
 #include "fattn-sparse.hpp"
 
 #include <cstdint>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 
@@ -25,13 +26,25 @@ static int sparse_fa_margin(void) {
     return g_ggml_sycl_sparse_fa_margin;
 }
 
+// largest query batch (e.g. MTP verification) that still uses the sparse path
+static int64_t sparse_fa_max_q(void) {
+    static const int64_t v = [] {
+        const char * e = getenv("GGML_SYCL_SPARSE_FA_MAX_Q");
+        const long long x = e ? atoll(e) : 8;
+        return (int64_t) (x < 1 ? 1 : x);
+    }();
+    return v;
+}
+
 // Unordered output is fine: softmax over the selected set is permutation invariant.
 static void sparse_fa_compact_mask(sycl::queue * stream,
                                    const sycl::half * __restrict__ mask,
                                    int32_t * __restrict__ indices,
                                    int32_t * __restrict__ count,
                                    const int64_t n_kv,
-                                   const int64_t n_kv_g) {
+                                   const int64_t n_kv_g,
+                                   const int64_t n_q,
+                                   const size_t mask_s1) {
     constexpr size_t WG = 256;
     const size_t global = (size_t) GGML_PAD(n_kv, (int64_t) WG);
 
@@ -39,7 +52,14 @@ static void sparse_fa_compact_mask(sycl::queue * stream,
         sycl::nd_range<1>(sycl::range<1>(global), sycl::range<1>(WG)),
         [=](sycl::nd_item<1> item) {
             const int64_t i = (int64_t) item.get_global_id(0);
-            if (i >= n_kv || !sycl::isfinite((float) mask[i])) {
+            if (i >= n_kv) {
+                return;
+            }
+            bool any = false;
+            for (int64_t r = 0; r < n_q && !any; ++r) {
+                any = sycl::isfinite((float) mask[(size_t) r * mask_s1 + (size_t) i]);
+            }
+            if (!any) {
                 return;
             }
 
@@ -137,8 +157,9 @@ static bool sparse_fa_applicable(const ggml_tensor * dst, int64_t & n_kv_g_out) 
         return false;
     }
 
-    // single-token decode only; prefill amortises the scan already
-    if (Q->ne[1] != 1) {
+    // decode and small multi-token batches (MTP verification); prefill amortises the scan already
+    const int64_t n_q = Q->ne[1];
+    if (n_q < 1 || n_q > sparse_fa_max_q() || mask->ne[1] < n_q) {
         return false;
     }
     if (K->ne[3] != 1 || V->ne[3] != 1 || mask->ne[2] != 1 || mask->ne[3] != 1) {
@@ -162,7 +183,7 @@ static bool sparse_fa_applicable(const ggml_tensor * dst, int64_t & n_kv_g_out) 
         return false;
     }
 
-    const int64_t n_kv_g = GGML_PAD((int64_t) n_kv_max + sparse_fa_margin(), SPARSE_FA_PAD);
+    const int64_t n_kv_g = GGML_PAD(n_q * (int64_t) n_kv_max + sparse_fa_margin(), SPARSE_FA_PAD);
     if (n_kv_g * SPARSE_FA_MIN_RATIO > K->ne[1]) {
         return false;
     }
@@ -206,7 +227,8 @@ bool ggml_sycl_flash_attn_ext_sparse(ggml_backend_sycl_context & ctx, ggml_tenso
     stream->single_task([=]() { *d_cnt = 0; });
 
     sparse_fa_compact_mask(stream, (const sycl::half *) mask->data,
-                           d_idx, d_cnt, n_kv, n_kv_g);
+                           d_idx, d_cnt, n_kv, n_kv_g, dst->src[0]->ne[1],
+                           mask->nb[1] / sizeof(sycl::half));
 
     sparse_fa_gather_rows(stream, (const uint8_t *) K->data, d_K, d_idx, d_cnt,
                           k_row, K->nb[1], K->nb[2], n_kv_g, n_head_k);
