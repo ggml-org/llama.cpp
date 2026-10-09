@@ -3517,6 +3517,77 @@ static bool ggml_backend_cuda_get_available_uma_memory(long * available_memory_k
 }
 #endif // defined(__linux__)
 
+#if defined(GGML_USE_HIP) && defined(_WIN32)
+// hipMemGetInfo on Windows ignores other processes' VRAM; use the adapter-wide resident bytes like WSL's librocdxg
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <winternl.h>
+#include <d3dkmthk.h>
+
+static bool ggml_cuda_win_vram_resident(int device, size_t * resident) {
+    const char * env = getenv("GGML_HIP_WDDM_FREE");
+    if (env != nullptr && strcmp(env, "0") == 0) {
+        return false;
+    }
+
+    hipDeviceProp_t prop;
+    if (hipGetDeviceProperties(&prop, device) != hipSuccess) {
+        return false;
+    }
+    LUID luid;
+    static_assert(sizeof(luid) == sizeof(prop.luid), "unexpected LUID size");
+    memcpy(&luid, prop.luid, sizeof(luid));
+    if (luid.LowPart == 0 && luid.HighPart == 0) {
+        return false;
+    }
+
+    typedef NTSTATUS (APIENTRY * query_statistics_t)(const D3DKMT_QUERYSTATISTICS *);
+    static HMODULE gdi32 = LoadLibraryA("gdi32.dll");
+    if (gdi32 == nullptr) {
+        return false;
+    }
+    static query_statistics_t query_statistics = (query_statistics_t) GetProcAddress(gdi32, "D3DKMTQueryStatistics");
+    if (query_statistics == nullptr) {
+        return false;
+    }
+
+    D3DKMT_QUERYSTATISTICS adapter = {};
+    adapter.Type        = D3DKMT_QUERYSTATISTICS_ADAPTER;
+    adapter.AdapterLuid = luid;
+    if (query_statistics(&adapter) != 0) {
+        return false;
+    }
+
+    uint64_t sum   = 0;
+    bool     found = false;
+    for (ULONG i = 0; i < adapter.QueryResult.AdapterInformation.NbSegments; i++) {
+        D3DKMT_QUERYSTATISTICS segment = {};
+        segment.Type                   = D3DKMT_QUERYSTATISTICS_SEGMENT;
+        segment.AdapterLuid            = luid;
+        segment.QuerySegment.SegmentId = i;
+        if (query_statistics(&segment) != 0) {
+            return false;
+        }
+        const auto & info = segment.QueryResult.SegmentInformation;
+        if (info.SegmentProperties.SegmentType == D3DKMT_QUERYSTATISTICS_SEGMENT_TYPE_MEMORY) {
+            sum  += info.BytesResident;
+            found = true;
+        }
+    }
+    if (!found) {
+        return false;
+    }
+
+    *resident = (size_t) sum;
+    return true;
+}
+#endif // defined(GGML_USE_HIP) && defined(_WIN32)
+
 static void ggml_backend_cuda_device_get_memory(ggml_backend_dev_t dev, size_t * free, size_t * total) {
     ggml_backend_cuda_device_context * ctx = (ggml_backend_cuda_device_context *)dev->context;
     ggml_cuda_set_device(ctx->device);
@@ -3550,6 +3621,17 @@ static void ggml_backend_cuda_device_get_memory(ggml_backend_dev_t dev, size_t *
         }
     }
 #endif // defined(__linux__) && !defined(GGML_USE_HIP)
+
+#if defined(GGML_USE_HIP) && defined(_WIN32)
+    {
+        size_t resident = 0;
+        if (ggml_cuda_win_vram_resident(ggml_cuda_get_physical_device(ctx->device), &resident)) {
+            const size_t avail = resident < *total ? *total - resident : 0;
+            GGML_LOG_DEBUG("%s: VRAM resident on adapter %zu MiB, free %zu MiB\n", __func__, resident / (1024*1024), avail / (1024*1024));
+            *free = avail < *free ? avail : *free;
+        }
+    }
+#endif // defined(GGML_USE_HIP) && defined(_WIN32)
 
     // virtual devices sharing one physical GPU share its memory pool; split it between them
     const int share_count = ggml_cuda_physical_device_share_count(ctx->device);
