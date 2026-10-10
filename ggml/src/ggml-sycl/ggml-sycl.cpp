@@ -6001,7 +6001,47 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
                                                      ctx.mmid_tile_schedule_host, ctx.pool(), stream);
         }
 
-        for (int64_t i02 = 0; i02 < n_as && !grouped; i02++) {
+        // one fused launch over all routed rows (already sorted by expert) instead of a host loop of n_as small matmuls
+        static const bool fused_batch = [] {
+            const char * e = getenv("GGML_SYCL_MMID_FUSED_BATCH");
+            return e == nullptr || atoi(e) != 0;
+        }();
+        // the fused GEMV re-reads an expert's weights for every row: it wins at ~10 rows per expert (512-token batches
+        // of a 512-expert, top-10 model) and loses at ~40 (2048 tokens), where the per-expert matmul is better
+        static const int64_t fused_max_rows_per_expert = [] {
+            const char * e = getenv("GGML_SYCL_MMID_FUSED_MAX_ROWS");
+            return (int64_t) (e ? atoi(e) : 16);
+        }();
+        // owner's fused GEMV only runs if upstream's grouped GEMM did not take the batch
+        const ggml_tensor_extra_gpu * src0_extra_fb = static_cast<const ggml_tensor_extra_gpu *>(src0->extra);
+        const bool src0_reordered = src0_extra_fb && src0_extra_fb->optimized_feature.reorder;
+        bool done_fused = false;
+        if (!grouped && fused_batch && !src0_reordered && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+            ne10 == ne00 && ne10 % QK8_1 == 0 && nb1 == (int64_t) sizeof(float)*ne0 && n_routed_rows <= 65535 &&
+            n_routed_rows <= fused_max_rows_per_expert * n_as) {
+            const int    src1_padded_cols = GGML_PAD((int) ne10, MATRIX_ROW_PADDING);
+            const size_t bytes_per_qrow   = (size_t) src1_padded_cols * sizeof(block_q8_1) / QK8_1;
+            ggml_sycl_pool_alloc<char> src1_q8(ctx.pool(), (size_t) n_routed_rows * bytes_per_qrow);
+            quantize_row_q8_1_sycl<quantize_q8_1>((const float *) src1_contiguous.get(), src1_q8.get(),
+                                                  (int) ne10, (int) n_routed_rows, src1_padded_cols, stream);
+            // expert id of every sorted row
+            std::vector<int32_t> row_expert(n_routed_rows);
+            for (int64_t e = 0; e < n_as; e++) {
+                for (int64_t r = 0; r < expert_row_counts[e]; r++) {
+                    row_expert[expert_row_offsets[e] + r] = (int32_t) e;
+                }
+            }
+            ggml_sycl_pool_alloc<int32_t> row_expert_dev(ctx.pool(), n_routed_rows);
+            // wait: row_expert is a local
+            SYCL_CHECK(CHECK_TRY_ERROR(
+                stream->memcpy(row_expert_dev.get(), row_expert.data(), n_routed_rows*sizeof(int32_t)).wait()));
+            done_fused = ggml_sycl_mul_mat_vec_q_id(
+                src0->type, src0_original, src1_q8.get(), row_expert_dev.get(),
+                (float *) dst_contiguous.get(), (int) ne10, (int) ne01, (int) n_routed_rows,
+                /*expert_weight_stride=*/ nb02, /*dst_row_stride=*/ nb1, /*src1_row_stride=*/ bytes_per_qrow, stream);
+        }
+
+        for (int64_t i02 = 0; i02 < n_as && !grouped && !done_fused; i02++) {
             const int64_t num_src1_rows = expert_row_counts[i02];
 
             if (num_src1_rows == 0) {
