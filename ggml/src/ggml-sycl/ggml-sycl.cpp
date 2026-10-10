@@ -1,3 +1,4 @@
+#include <mutex>
 //
 // MIT license
 // Copyright (C) 2024 Intel Corporation
@@ -872,6 +873,57 @@ static bool ggml_sycl_buffer_init_staging(ggml_backend_sycl_buffer_context * ctx
     return ctx->staging.data != nullptr;
 }
 
+static bool ggml_sycl_fast_copy() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_SYCL_FAST_COPY");
+        const bool   v = e && atoi(e) != 0;
+        if (v) {
+            fprintf(stderr, "[sycl] GGML_SYCL_FAST_COPY: pinned staging for host->GPU copies, push for GPU->GPU copies\n");
+        }
+        return v;
+    }();
+    return on;
+}
+
+// host -> device copy through two persistent pinned staging buffers per device (or directly if src is USM host memory)
+static void ggml_sycl_fast_h2d(int device, sycl::queue & q, void * dst, const void * src, size_t size) {
+    if (sycl::get_pointer_type(src, q.get_context()) == sycl::usm::alloc::host) {
+        q.memcpy(dst, src, size).wait();
+        return;
+    }
+    constexpr size_t CHUNK = 32u << 20;
+    struct staging {
+        std::mutex  mtx;
+        uint8_t *   buf[2] = { nullptr, nullptr };
+    };
+    static staging st[GGML_SYCL_MAX_DEVICES];
+    staging & S = st[device];
+    std::lock_guard<std::mutex> lock(S.mtx);
+    if (!S.buf[0]) {
+        for (int b = 0; b < 2; ++b) {
+            S.buf[b] = sycl::malloc_host<uint8_t>(CHUNK, q.get_context());
+            GGML_ASSERT(S.buf[b]);
+        }
+    }
+    sycl::event ev[2];
+    bool        busy[2] = { false, false };
+    int         b = 0;
+    for (size_t off = 0; off < size; off += CHUNK, b ^= 1) {
+        const size_t n = std::min(CHUNK, size - off);
+        if (busy[b]) {
+            ev[b].wait();
+        }
+        memcpy(S.buf[b], (const uint8_t *) src + off, n);
+        ev[b]   = q.memcpy((uint8_t *) dst + off, S.buf[b], n);
+        busy[b] = true;
+    }
+    for (int k = 0; k < 2; ++k) {
+        if (busy[k]) {
+            ev[k].wait();
+        }
+    }
+}
+
 static void ggml_backend_sycl_buffer_set_tensor(ggml_backend_buffer_t buffer,
                                                 ggml_tensor *tensor,
                                                 const void *data, size_t offset,
@@ -909,6 +961,10 @@ static void ggml_backend_sycl_buffer_set_tensor(ggml_backend_buffer_t buffer,
 
     auto stream = &(dpct::dev_mgr::instance().get_device(ctx->device).default_queue());
     SYCL_CHECK(CHECK_TRY_ERROR(dpct::dev_mgr::instance().get_device(ctx->device).queues_wait_and_throw()));
+    if (ggml_sycl_fast_copy()) {
+        ggml_sycl_fast_h2d(ctx->device, *stream, (char *) tensor->data + offset, data, size);
+        return;
+    }
 #ifndef _WIN32
     // Note: Use host buffer to save the data from mmap(), then copy to device. It's workaround for mmap() issue on PVC GPU.
     // This function will be called during load model from disk. Use memory buffer replace dynamic won't save more time and brings potential memory leak risk here.
@@ -1036,6 +1092,17 @@ static void dev2dev_memcpy(int device_dst, sycl::queue &q_dst, int device_src, s
     }
 #endif
 
+    if (g_ggml_sycl_dev2dev_memcpy == DEV2DEV_MEMCPY_SYCL && ggml_sycl_fast_copy() && device_src != device_dst &&
+        q_src.get_device().ext_oneapi_can_access_peer(q_dst.get_device(), sycl::ext::oneapi::peer_access::access_supported)) {
+        // push: the sender writes into the receiver's memory (~20 GB/s here; a pull by the receiver runs at ~0.1 GB/s)
+        static bool enabled[GGML_SYCL_MAX_DEVICES][GGML_SYCL_MAX_DEVICES] = {};
+        if (!enabled[device_src][device_dst]) {
+            q_src.get_device().ext_oneapi_enable_peer_access(q_dst.get_device());
+            enabled[device_src][device_dst] = true;
+        }
+        SYCL_CHECK(CHECK_TRY_ERROR(q_src.memcpy(ptr_dst, ptr_src, size).wait()));
+        return;
+    }
     if (g_ggml_sycl_dev2dev_memcpy == DEV2DEV_MEMCPY_SYCL) {
         if (q_dst.get_device().ext_oneapi_can_access_peer(q_src.get_device(),
                                                           sycl::ext::oneapi::peer_access::access_supported)) {
