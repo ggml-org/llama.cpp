@@ -925,10 +925,14 @@ static void ggml_sycl_fast_h2d(int device, sycl::queue & q, void * dst, const vo
     }
 }
 
+// QSA indexer key memo: a host write into a cached indexer key buffer drops that memo (defined further down)
+static void ggml_sycl_qsa_memo_host_write(const void * p, size_t n);
+
 static void ggml_backend_sycl_buffer_set_tensor(ggml_backend_buffer_t buffer,
                                                 ggml_tensor *tensor,
                                                 const void *data, size_t offset,
                                                 size_t size) try {
+    ggml_sycl_qsa_memo_host_write((const char *) tensor->data + offset, size);
     GGML_SYCL_DEBUG("[SYCL] call %s", __func__);
     GGML_SYCL_DEBUG("%s", debug_get_tensor_str(": tensor", tensor).c_str());
     GGML_SYCL_DEBUG(" size=%zu offset=%zu\n", size, offset);
@@ -1128,6 +1132,7 @@ ggml_backend_sycl_buffer_cpy_tensor(ggml_backend_buffer_t buffer,
                                     const ggml_tensor *src,
                                     ggml_tensor *dst) try {
     bool is_cpy_supported = ggml_backend_buffer_is_sycl(src->buffer);
+    ggml_sycl_qsa_memo_host_write(dst->data, ggml_nbytes(dst));
     GGML_SYCL_DEBUG("[SYCL] call %s", __func__);
     GGML_SYCL_DEBUG("%s", debug_get_tensor_str(": dst", dst).c_str());
     GGML_SYCL_DEBUG("%s", debug_get_tensor_str(" src", src).c_str());
@@ -1197,6 +1202,7 @@ static void ggml_backend_sycl_buffer_clear(ggml_backend_buffer_t buffer,
     SYCL_CHECK(
         CHECK_TRY_ERROR(dpct::get_current_device().queues_wait_and_throw()));
 
+    ggml_sycl_qsa_memo_host_write(ctx->dev_ptr, buffer->size);
     constexpr size_t MAX_CHUNK = 2ULL << 30;  // 2 GiB
     for (size_t off = 0; off < buffer->size; off += MAX_CHUNK) {
         size_t chunk = std::min(buffer->size - off, MAX_CHUNK);
@@ -1227,6 +1233,7 @@ static void ggml_backend_sycl_buffer_memset_tensor(ggml_backend_buffer_t buffer,
     if (tensor->data == nullptr) {
         GGML_ABORT("Error: Tensor data pointer is null.\n");
     }
+    ggml_sycl_qsa_memo_host_write((const char *) tensor->data + offset, size);
     void * target_ptr = static_cast<char *>(tensor->data) + offset;
     SYCL_CHECK(CHECK_TRY_ERROR((*stream).memset(target_ptr, value, size)));
     SYCL_CHECK(CHECK_TRY_ERROR((*stream).wait()));
@@ -6753,6 +6760,7 @@ static void ggml_backend_sycl_set_tensor_async(ggml_backend_t backend,
 
     GGML_ASSERT(buf->buft == ggml_backend_sycl_buffer_type(sycl_ctx->device) && "unsupported buffer type");
     const queue_ptr stream = sycl_ctx->stream(sycl_ctx->device, 0);
+    ggml_sycl_qsa_memo_host_write((const char *) tensor->data + offset, size);
     SYCL_CHECK(CHECK_TRY_ERROR(
         (stream)->memcpy((char *)tensor->data + offset, data, size)));
 }
@@ -7134,13 +7142,592 @@ static void ggml_sycl_find_qsa_pools(const ggml_cgraph * cgraph, std::unordered_
     }
 }
 
+
+// ---------------------------------------------------------------------------------------------------------------
+// QSA indexer key memo (see patch_qsa_memo.py): keeps rope(rms_norm(mean of r cache rows) * w) per block per layer
+
+static int ggml_sycl_qsa_memo_env(const char * name, int def) {
+    const char * e = getenv(name);
+    return e ? atoi(e) : def;
+}
+
+struct sycl_qsa_memo {
+    int          device  = -1;
+    const char * lo      = nullptr;  // the indexer key cache tensor (root of the views)
+    const char * hi      = nullptr;
+    size_t       row_nb  = 0;
+    int64_t      n_rows  = 0;        // cache rows (cells)
+    int64_t      cap     = 0;        // blocks the buffers hold
+    int          r       = 0;
+    float *      out     = nullptr;  // [cap, 128]
+    int32_t *    cells   = nullptr;  // [cap, r]   cell ids each block was computed with (-1: never)
+    int32_t *    pos     = nullptr;  // [cap, 4]   rope positions each block was computed with
+    uint8_t *    dirty   = nullptr;  // [n_rows]   cells written since the last update
+    int32_t *    counter = nullptr;  // recomputed blocks (check mode)
+    bool         valid   = false;
+    std::array<int32_t, 20> params{};  // what the memo was computed with: weights, eps, scale/bias, rope params
+};
+
+static std::mutex                     g_qsa_memo_mutex;
+static std::vector<sycl_qsa_memo *>   g_qsa_memos;
+static std::atomic<int>               g_qsa_memo_count{0};
+
+static void ggml_sycl_qsa_memo_host_write(const void * p, size_t n) {
+    if (g_qsa_memo_count.load(std::memory_order_relaxed) == 0 || p == nullptr || n == 0) {
+        return;
+    }
+    const char *                 a = (const char *) p;
+    std::lock_guard<std::mutex> lock(g_qsa_memo_mutex);
+    for (sycl_qsa_memo * m : g_qsa_memos) {
+        if (a < m->hi && a + n > m->lo) {
+            m->valid = false;
+        }
+    }
+}
+
+static const ggml_tensor * ggml_sycl_qsa_root(const ggml_tensor * t) {
+    while (t->view_src) {
+        t = t->view_src;
+    }
+    return t;
+}
+
+// a graph node writes into a cached key buffer: SET_ROWS marks its rows dirty, anything else drops the memo
+static void ggml_sycl_qsa_memo_note_node(ggml_backend_sycl_context & ctx, const ggml_tensor * node) {
+    if (g_qsa_memo_count.load(std::memory_order_relaxed) == 0 || ggml_sycl_is_view_or_noop(node) || node->data == nullptr) {
+        return;
+    }
+    const char *    a = (const char *) node->data;
+    const size_t    n = ggml_nbytes(node);
+    sycl_qsa_memo * hit = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_qsa_memo_mutex);
+        for (sycl_qsa_memo * m : g_qsa_memos) {
+            if (a < m->hi && a + n > m->lo) {
+                hit = m;
+                break;
+            }
+        }
+    }
+    if (hit == nullptr) {
+        return;
+    }
+    const ggml_tensor * idx = node->src[1];
+    const bool rows_ok = node->op == GGML_OP_SET_ROWS && hit->device == ctx.device && a == hit->lo &&
+                         node->nb[1] == hit->row_nb && idx != nullptr && ggml_is_contiguous(idx) &&
+                         (idx->type == GGML_TYPE_I64 || idx->type == GGML_TYPE_I32) && node->ne[2] == 1 && node->ne[3] == 1;
+    if (!rows_ok || !hit->valid) {
+        hit->valid = false;
+        return;
+    }
+    const int64_t n_idx  = ggml_nelements(idx);
+    uint8_t *     dirty  = hit->dirty;
+    const int64_t n_rows = hit->n_rows;
+    if (idx->type == GGML_TYPE_I64) {
+        const int64_t * ip = (const int64_t *) idx->data;
+        ctx.stream()->parallel_for(sycl::range<1>((size_t) n_idx), [=](sycl::id<1> i) {
+            const int64_t c = ip[i[0]];
+            if (c >= 0 && c < n_rows) {
+                dirty[c] = 1;
+            }
+        });
+    } else {
+        const int32_t * ip = (const int32_t *) idx->data;
+        ctx.stream()->parallel_for(sycl::range<1>((size_t) n_idx), [=](sycl::id<1> i) {
+            const int32_t c = ip[i[0]];
+            if (c >= 0 && c < n_rows) {
+                dirty[c] = 1;
+            }
+        });
+    }
+}
+
+struct sycl_qsa_rope_p {
+    int   n_dims, n_offs, sections[4];
+    bool  imrope;
+    float theta_scale, freq_scale, ext_factor, attn_factor, corr0, corr1;
+};
+
+struct sycl_qsa_memo_match {
+    sycl_qsa_pool_match              pool;
+    const ggml_tensor *              sc   = nullptr;
+    const ggml_tensor *              rms  = nullptr;
+    const ggml_tensor *              mul  = nullptr;
+    ggml_tensor *                    rope = nullptr;
+    std::vector<ggml_tensor *>       views;  // consumers of rope (redirected to the memo); empty = copy mode
+};
+
+static bool ggml_sycl_match_qsa_memo(ggml_tensor * rope, sycl_qsa_memo_match & mm, std::vector<const ggml_tensor *> & inner) {
+    if (rope->op != GGML_OP_ROPE || rope->type != GGML_TYPE_F32 || !ggml_is_contiguous(rope) || rope->ne[0] != 128 ||
+        rope->ne[1] != 1 || rope->ne[3] != 1) {
+        return false;
+    }
+    const int mode   = ((const int32_t *) rope->op_params)[2];
+    const int n_dims = ((const int32_t *) rope->op_params)[1];
+    const int n_offs = ((const int32_t *) rope->op_params)[15];
+    if (!(mode & GGML_ROPE_TYPE_MROPE) || mode == GGML_ROPE_TYPE_VISION || n_dims <= 0 || n_dims % 16 != 0 ||
+        n_offs % 8 != 0 || n_offs < 0 || n_offs + n_dims > 128) {
+        return false;
+    }
+    const ggml_tensor * pos = rope->src[1];
+    const ggml_tensor * ff  = rope->src[2];
+    if (pos == nullptr || pos->type != GGML_TYPE_I32 || ggml_nelements(pos) != 4 * rope->ne[2] ||
+        (ff && (ff->type != GGML_TYPE_F32 || !ggml_is_contiguous(ff)))) {
+        return false;
+    }
+    const ggml_tensor * rs2 = rope->src[0];
+    if (rs2 == nullptr || rs2->op != GGML_OP_RESHAPE) {
+        return false;
+    }
+    const ggml_tensor * mul = rs2->src[0];
+    if (mul == nullptr || mul->op != GGML_OP_MUL || mul->type != GGML_TYPE_F32 || !ggml_is_contiguous(mul)) {
+        return false;
+    }
+    const ggml_tensor * rms = mul->src[0];
+    const ggml_tensor * w   = mul->src[1];
+    if (rms == nullptr || rms->op != GGML_OP_RMS_NORM || rms->type != GGML_TYPE_F32 || w == nullptr ||
+        w->type != GGML_TYPE_F32 || ggml_nelements(w) != 128 || !ggml_is_contiguous(w) || !ggml_is_contiguous(rms)) {
+        return false;
+    }
+    const ggml_tensor * rs1 = rms->src[0];
+    if (rs1 == nullptr || rs1->op != GGML_OP_RESHAPE) {
+        return false;
+    }
+    const ggml_tensor * sc = rs1->src[0];
+    if (sc == nullptr || !ggml_sycl_match_qsa_pool(sc, mm.pool)) {
+        return false;
+    }
+    const ggml_tensor * G = mm.pool.get_rows;
+    const ggml_tensor * A = G->src[0];
+    if (A->type != GGML_TYPE_Q8_0 || A->ne[0] != 128 || G->ne[2] != 1 || mm.pool.r > 8 ||
+        G->ne[1] / mm.pool.r != rope->ne[2] || A->data != ggml_sycl_qsa_root(A)->data) {
+        return false;
+    }
+    mm.sc   = sc;
+    mm.rms  = rms;
+    mm.mul  = mul;
+    mm.rope = rope;
+    inner   = mm.pool.inner;
+    inner.push_back(sc);
+    inner.push_back(rs1);
+    inner.push_back(rms);
+    inner.push_back(mul);
+    inner.push_back(rs2);
+    return true;
+}
+
+static void ggml_sycl_find_qsa_memos(ggml_cgraph * cgraph, std::unordered_set<const ggml_tensor *> & skip,
+                                     std::unordered_map<const ggml_tensor *, sycl_qsa_memo_match> & memos) {
+    static const bool enabled = ggml_sycl_qsa_memo_env("GGML_SYCL_QSA_MEMO", 1) != 0;
+    if (!enabled) {
+        return;
+    }
+    std::unordered_map<const ggml_tensor *, int> index;
+    for (int i = 0; i < cgraph->n_nodes; i++) {
+        index[cgraph->nodes[i]] = i;
+    }
+    for (int i = 0; i < cgraph->n_nodes; i++) {
+        ggml_tensor * node = cgraph->nodes[i];
+        if (node->op != GGML_OP_ROPE) {
+            continue;
+        }
+        sycl_qsa_memo_match              mm;
+        std::vector<const ggml_tensor *> inner;
+        if (!ggml_sycl_match_qsa_memo(node, mm, inner)) {
+            continue;
+        }
+        std::unordered_set<const ggml_tensor *> iset(inner.begin(), inner.end());
+        bool ok  = true;
+        int  lo  = i;
+        for (const ggml_tensor * t : inner) {
+            if (t->flags & GGML_TENSOR_FLAG_OUTPUT) {
+                ok = false;
+            }
+            if (!ggml_sycl_is_view_or_noop(t)) {
+                const auto it = index.find(t);
+                if (it == index.end()) {
+                    ok = false;  // ran in another split
+                } else {
+                    lo = std::min(lo, it->second);
+                }
+            }
+        }
+        // nothing else runs between the first replaced node and the rope, so running everything at the rope is equivalent
+        for (int j = lo; ok && j < i; j++) {
+            const ggml_tensor * n = cgraph->nodes[j];
+            if (!iset.count(n) && !ggml_sycl_is_view_or_noop(n)) {
+                ok = false;
+            }
+        }
+        std::vector<ggml_tensor *> views;
+        bool                       redirect = !(node->flags & GGML_TENSOR_FLAG_OUTPUT);
+        for (int j = 0; ok && j < cgraph->n_nodes; j++) {
+            ggml_tensor * n = cgraph->nodes[j];
+            if (n == node || iset.count(n)) {
+                continue;
+            }
+            for (int k = 0; k < GGML_MAX_SRC; k++) {
+                if (n->src[k] && iset.count(n->src[k])) {
+                    ok = false;  // something else reads an intermediate
+                }
+                if (n->src[k] == node) {
+                    if (n->op == GGML_OP_RESHAPE || n->op == GGML_OP_VIEW) {
+                        views.push_back(n);
+                    } else {
+                        redirect = false;
+                    }
+                }
+            }
+            if (n->view_src && iset.count(n->view_src)) {
+                ok = false;
+            }
+        }
+        if (!ok) {
+            continue;
+        }
+        // the views must only feed MUL_MAT src0 in this graph
+        for (ggml_tensor * v : views) {
+            if (v->flags & GGML_TENSOR_FLAG_OUTPUT) {
+                redirect = false;
+            }
+            for (int j = 0; redirect && j < cgraph->n_nodes; j++) {
+                const ggml_tensor * n = cgraph->nodes[j];
+                for (int k = 0; k < GGML_MAX_SRC; k++) {
+                    if (n->src[k] == v && !(n->op == GGML_OP_MUL_MAT && k == 0)) {
+                        redirect = false;
+                    }
+                }
+                if (n->view_src == v) {
+                    redirect = false;
+                }
+            }
+        }
+        if (redirect && !views.empty()) {
+            mm.views = views;
+        }
+        skip.insert(inner.begin(), inner.end());
+        memos[node] = mm;
+    }
+}
+
+static inline float qsa_rope_yarn_ramp(const float low, const float high, const int i0) {
+    const float y = (i0 / 2 - low) / sycl::max(0.001f, high - low);
+    return 1.0f - sycl::min(1.0f, sycl::max(0.0f, y));
+}
+
+static void qsa_memo_update_sycl(const char * a, size_t a_nb1, const int32_t * bc, const int32_t * bp, const float * w,
+                                 const float * ff, float * out, int32_t * m_cells, int32_t * m_pos,
+                                 const uint8_t * dirty, int32_t * counter, int64_t n_rows, int64_t n_blocks, int r,
+                                 float scale, float bias, float eps, sycl_qsa_rope_p rp, dpct::queue_ptr stream) {
+    const int64_t wg = 128;
+    const int64_t n  = n_blocks * 16;
+    stream->parallel_for(
+        sycl::nd_range<1>(sycl::range<1>((size_t) ((n + wg - 1) / wg * wg)), sycl::range<1>((size_t) wg)),
+        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+            const auto    sg   = it.get_sub_group();
+            const int     lane = (int) sg.get_local_linear_id();
+            const int64_t blk  = (int64_t) it.get_global_id(0) / 16;
+            if (blk >= n_blocks) {
+                return;  // whole sub-groups: n_blocks*16 and the work-group are multiples of 16
+            }
+            bool d = false;
+            if (lane < r) {
+                const int32_t c = bc[blk * r + lane];
+                d = c != m_cells[blk * r + lane] || (c >= 0 && c < n_rows && dirty[c]);
+            } else if (lane >= 8 && lane < 12) {
+                d = bp[blk + n_blocks * (lane - 8)] != m_pos[blk * 4 + (lane - 8)];
+            }
+            if (!sycl::any_of_group(sg, d)) {
+                return;
+            }
+
+            const int d0 = lane * 8;
+            float     x[8];
+            for (int j = 0; j < r; ++j) {
+                const int32_t      cell = bc[blk * r + j];
+                const block_q8_0 * q    = (const block_q8_0 *) (a + (size_t) cell * a_nb1) + d0 / QK8_0;
+                const float        dd   = (float) q->d;
+                const int8_t *     qs   = q->qs + d0 % QK8_0;
+#pragma unroll
+                for (int t = 0; t < 8; ++t) {
+                    const float v = dd * (float) qs[t];
+                    x[t]          = j == 0 ? v : x[t] + v;
+                }
+            }
+            float ss = 0.0f;
+#pragma unroll
+            for (int t = 0; t < 8; ++t) {
+                x[t] = scale * x[t] + bias;
+                ss += x[t] * x[t];
+            }
+            ss                = sycl::reduce_over_group(sg, ss, sycl::plus<float>());
+            const float rnorm = sycl::rsqrt(ss / 128.0f + eps);
+#pragma unroll
+            for (int t = 0; t < 8; ++t) {
+                x[t] = rnorm * x[t] * w[d0 + t];
+            }
+
+            // rotated pairs are (n_offs + p, n_offs + p + n_dims/2): n_dims/16 lanes apart, same slot
+            const int half  = rp.n_dims / 2;
+            const int rel0  = d0 - rp.n_offs;
+            const int shift = half / 8;
+            int       src   = lane;
+            if (rel0 >= 0 && rel0 < half) {
+                src = lane + shift;
+            } else if (rel0 >= half && rel0 < rp.n_dims) {
+                src = lane - shift;
+            }
+            float o[8];
+#pragma unroll
+            for (int t = 0; t < 8; ++t) {
+                const float pv  = sycl::select_from_group(sg, x[t], src);
+                const int   rel = rel0 + t;
+                if (rel < 0 || rel >= rp.n_dims) {
+                    o[t] = x[t];
+                    continue;
+                }
+                const bool first = rel < half;
+                const int  pp    = first ? rel : rel - half;
+                const int  iw    = 2 * pp;
+                const int  sect_dims = rp.sections[0] + rp.sections[1] + rp.sections[2] + rp.sections[3];
+                const int  sec_w     = rp.sections[1] + rp.sections[0];
+                const int  sector    = (iw / 2) % sect_dims;
+                const float tp       = dpct::pow(rp.theta_scale, iw / 2.0f);
+                float      theta_base = 0.0f;
+                if (rp.imrope) {
+                    if (sector % 3 == 1 && sector < 3 * rp.sections[1]) {
+                        theta_base = bp[blk + n_blocks * 1] * tp;
+                    } else if (sector % 3 == 2 && sector < 3 * rp.sections[2]) {
+                        theta_base = bp[blk + n_blocks * 2] * tp;
+                    } else if (sector % 3 == 0 && sector < 3 * rp.sections[0]) {
+                        theta_base = bp[blk] * tp;
+                    } else {
+                        theta_base = bp[blk + n_blocks * 3] * tp;
+                    }
+                } else {
+                    if (sector < rp.sections[0]) {
+                        theta_base = bp[blk] * tp;
+                    } else if (sector >= rp.sections[0] && sector < sec_w) {
+                        theta_base = bp[blk + n_blocks * 1] * tp;
+                    } else if (sector >= sec_w && sector < sec_w + rp.sections[2]) {
+                        theta_base = bp[blk + n_blocks * 2] * tp;
+                    } else if (sector >= sec_w + rp.sections[2]) {
+                        theta_base = bp[blk + n_blocks * 3] * tp;
+                    }
+                }
+                const float freq_factor  = ff ? ff[iw / 2] : 1.0f;
+                const float theta_extrap = theta_base / freq_factor;
+                float       theta_interp = rp.freq_scale * theta_extrap;
+                float       theta        = theta_interp;
+                float       mscale       = rp.attn_factor;
+                if (rp.ext_factor != 0.0f) {
+                    const float ramp_mix = qsa_rope_yarn_ramp(rp.corr0, rp.corr1, iw) * rp.ext_factor;
+                    theta                = theta_interp * (1 - ramp_mix) + theta_extrap * ramp_mix;
+                    mscale *= 1.0f + 0.1f * sycl::log(1.0f / rp.freq_scale);
+                }
+                const float cos_theta = sycl::cos(theta) * mscale;
+                const float sin_theta = sycl::sin(theta) * mscale;
+                if (first) {
+                    o[t] = x[t] * cos_theta - pv * sin_theta;
+                } else {
+                    o[t] = pv * sin_theta + x[t] * cos_theta;
+                }
+            }
+            float * op = out + blk * 128 + d0;
+#pragma unroll
+            for (int t = 0; t < 8; ++t) {
+                op[t] = o[t];
+            }
+            if (lane < r) {
+                m_cells[blk * r + lane] = bc[blk * r + lane];
+            } else if (lane >= 8 && lane < 12) {
+                m_pos[blk * 4 + (lane - 8)] = bp[blk + n_blocks * (lane - 8)];
+            }
+            if (counter && lane == 0) {
+                sycl::atomic_ref<int32_t, sycl::memory_order::relaxed, sycl::memory_scope::device,
+                                 sycl::access::address_space::global_space>(*counter)
+                    .fetch_add(1);
+            }
+        });
+}
+
+static sycl_qsa_memo * ggml_sycl_qsa_memo_get(ggml_backend_sycl_context & ctx, const ggml_tensor * A, int r, int64_t n_blocks) {
+    const ggml_tensor * root = ggml_sycl_qsa_root(A);
+    const char *        lo   = (const char *) root->data;
+    sycl_qsa_memo *     m    = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_qsa_memo_mutex);
+        for (sycl_qsa_memo * x : g_qsa_memos) {
+            if (x->lo == lo && x->device == ctx.device) {
+                m = x;
+                break;
+            }
+        }
+        if (m == nullptr) {
+            m         = new sycl_qsa_memo();
+            m->device = ctx.device;
+            m->lo     = lo;
+            m->hi     = lo + ggml_nbytes(root);
+            m->row_nb = A->nb[1];
+            m->n_rows = (int64_t) (ggml_nbytes(root) / A->nb[1]);
+            g_qsa_memos.push_back(m);
+            g_qsa_memo_count.fetch_add(1);
+        }
+    }
+    dpct::queue_ptr q = ctx.stream();
+    if (m->dirty == nullptr) {
+        m->dirty   = sycl::malloc_device<uint8_t>((size_t) m->n_rows, *q);
+        m->counter = sycl::malloc_device<int32_t>(1, *q);
+        q->memset(m->dirty, 0, (size_t) m->n_rows);
+    }
+    if (n_blocks > m->cap || r != m->r) {
+        // grow by a quarter (rounded to 4096 blocks) and recompute everything once
+        int64_t cap = (n_blocks + n_blocks / 4 + 4095) / 4096 * 4096;
+        cap         = std::max<int64_t>(n_blocks, std::min<int64_t>(cap, (m->n_rows + r - 1) / r));
+        q->wait();
+        if (m->out) {
+            sycl::free(m->out, *q);
+            sycl::free(m->cells, *q);
+            sycl::free(m->pos, *q);
+        }
+        m->out   = sycl::malloc_device<float>((size_t) cap * 128, *q);
+        m->cells = sycl::malloc_device<int32_t>((size_t) cap * r, *q);
+        m->pos   = sycl::malloc_device<int32_t>((size_t) cap * 4, *q);
+        m->cap   = cap;
+        m->r     = r;
+        m->valid = false;
+    }
+    return m;
+}
+
+// runs at the rope node: brings the memo up to date and points the score matmul (or the rope output) at it
+static void ggml_sycl_qsa_memo_run(ggml_backend_sycl_context & ctx, const sycl_qsa_memo_match & mm,
+                                   std::vector<std::pair<ggml_tensor *, void *>> & restore) {
+    static const int check = ggml_sycl_qsa_memo_env("GGML_SYCL_QSA_MEMO_CHECK", 0);
+    const ggml_tensor * G     = mm.pool.get_rows;
+    const ggml_tensor * A     = G->src[0];
+    const ggml_tensor * B     = G->src[1];
+    ggml_tensor *       rope  = mm.rope;
+    const ggml_tensor * w     = mm.mul->src[1];
+    const ggml_tensor * pos   = rope->src[1];
+    const ggml_tensor * ff    = rope->src[2];
+    const int           r     = mm.pool.r;
+    const int64_t       n_blk = rope->ne[2];
+
+    float scale, bias, eps;
+    memcpy(&scale, (const float *) mm.sc->op_params + 0, sizeof(float));
+    memcpy(&bias, (const float *) mm.sc->op_params + 1, sizeof(float));
+    memcpy(&eps, (const float *) mm.rms->op_params + 0, sizeof(float));
+
+    sycl_qsa_rope_p rp;
+    const int32_t * op = (const int32_t *) rope->op_params;
+    rp.n_dims          = op[1];
+    rp.n_offs          = op[15];
+    float freq_base, beta_fast, beta_slow;
+    memcpy(&freq_base, op + 5, sizeof(float));
+    memcpy(&rp.freq_scale, op + 6, sizeof(float));
+    memcpy(&rp.ext_factor, op + 7, sizeof(float));
+    memcpy(&rp.attn_factor, op + 8, sizeof(float));
+    memcpy(&beta_fast, op + 9, sizeof(float));
+    memcpy(&beta_slow, op + 10, sizeof(float));
+    memcpy(rp.sections, op + 11, sizeof(int) * 4);
+    rp.imrope      = op[2] == GGML_ROPE_TYPE_IMROPE;
+    rp.theta_scale = powf(freq_base, -2.0f / rp.n_dims);
+    float corr[2];
+    ggml_rope_yarn_corr_dims(rp.n_dims, op[4], freq_base, beta_fast, beta_slow, corr);
+    rp.corr0 = corr[0];
+    rp.corr1 = corr[1];
+
+    std::array<int32_t, 20> params{};
+    const uintptr_t         wp = (uintptr_t) w->data;
+    const uintptr_t         fp = ff ? (uintptr_t) ff->data : 0;
+    params[0] = (int32_t) wp;
+    params[1] = (int32_t) (wp >> 32);
+    params[2] = (int32_t) fp;
+    params[3] = (int32_t) (fp >> 32);
+    memcpy(&params[4], &eps, 4);
+    memcpy(&params[5], &scale, 4);
+    memcpy(&params[6], &bias, 4);
+    for (int k = 0; k < 13; ++k) {
+        params[7 + k] = op[1 + k];
+    }
+
+    dpct::queue_ptr q = ctx.stream();
+    sycl_qsa_memo * m = ggml_sycl_qsa_memo_get(ctx, A, r, n_blk);
+    if (m->params != params) {
+        m->params = params;
+        m->valid  = false;
+    }
+    const bool was_valid = m->valid;
+    if (!m->valid) {
+        q->memset(m->cells, 0xff, (size_t) m->cap * r * sizeof(int32_t));
+        q->memset(m->dirty, 0, (size_t) m->n_rows);
+        m->valid = true;
+    }
+    if (check) {
+        q->memset(m->counter, 0, sizeof(int32_t));
+    }
+    qsa_memo_update_sycl((const char *) A->data, A->nb[1], (const int32_t *) B->data, (const int32_t *) pos->data,
+                         (const float *) w->data, ff ? (const float *) ff->data : nullptr, m->out, m->cells, m->pos,
+                         m->dirty, check ? m->counter : nullptr, m->n_rows, n_blk, r, scale, bias, eps, rp, q);
+    q->memset(m->dirty, 0, (size_t) m->n_rows);
+
+    if (check) {
+        // the original ops, whose result goes downstream; compare the memo against it
+        ggml_sycl_op_qsa_pool(ctx, mm.sc, mm.pool);
+        ggml_sycl_compute_forward(ctx, const_cast<ggml_tensor *>(mm.rms));
+        ggml_sycl_compute_forward(ctx, const_cast<ggml_tensor *>(mm.mul));
+        ggml_sycl_compute_forward(ctx, rope);
+        const int64_t      n = n_blk * 128;
+        std::vector<float> hm(n), hr(n);
+        int32_t            h_cnt = 0;
+        q->memcpy(hm.data(), m->out, n * sizeof(float));
+        q->memcpy(hr.data(), rope->data, n * sizeof(float));
+        q->memcpy(&h_cnt, m->counter, sizeof(int32_t));
+        q->wait();
+        double max_diff = 0.0, se = 0.0, sr = 0.0;
+        for (int64_t i = 0; i < n; ++i) {
+            const double d = (double) hm[i] - (double) hr[i];
+            max_diff       = std::max(max_diff, std::fabs(d));
+            se += d * d;
+            sr += (double) hr[i] * hr[i];
+        }
+        fprintf(stderr, "[QSA-MEMO-CHECK] dev=%d n_blocks=%lld recomputed=%d %s max|diff|=%.3g nmse=%.3g\n", ctx.device,
+                (long long) n_blk, (int) h_cnt, was_valid ? "incremental" : "full", max_diff, sr > 0 ? se / sr : 0.0);
+        return;
+    }
+
+    if (!mm.views.empty()) {
+        for (ggml_tensor * v : mm.views) {
+            restore.emplace_back(v, v->data);
+            v->data = (char *) m->out + ((const char *) v->data - (const char *) rope->data);
+        }
+    } else {
+        q->memcpy(rope->data, m->out, (size_t) n_blk * 128 * sizeof(float));
+    }
+}
+
 static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * sycl_ctx, ggml_cgraph * cgraph) {
     std::unordered_set<const ggml_tensor *>                       qsa_skip;
     std::unordered_map<const ggml_tensor *, sycl_qsa_pool_match> qsa_pools;
+    std::unordered_map<const ggml_tensor *, sycl_qsa_memo_match> qsa_memos;
+    std::vector<std::pair<ggml_tensor *, void *>>                 qsa_restore;
+    ggml_sycl_find_qsa_memos(cgraph, qsa_skip, qsa_memos);
     ggml_sycl_find_qsa_pools(cgraph, qsa_skip, qsa_pools);
+    // cache writes mark their cells first: fusions below may step over a SET_ROWS, and the marks are only flags
+    for (int i = 0; i < cgraph->n_nodes; i++) {
+        ggml_sycl_qsa_memo_note_node(*sycl_ctx, cgraph->nodes[i]);
+    }
 
     for (int i = 0; i < cgraph->n_nodes; i++) {
         ggml_tensor * node = cgraph->nodes[i];
+        if (!qsa_memos.empty()) {
+            const auto it = qsa_memos.find(node);
+            if (it != qsa_memos.end()) {
+                ggml_sycl_qsa_memo_run(*sycl_ctx, it->second, qsa_restore);
+                continue;
+            }
+        }
         if (!qsa_skip.empty()) {
             if (qsa_skip.count(node)) {
                 continue;
@@ -7259,6 +7846,10 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
             GGML_LOG_ERROR("%s: error: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
         }
         GGML_ASSERT(ok);
+    }
+    // views pointed at a memo for this graph get their own buffers back
+    for (auto & rv : qsa_restore) {
+        rv.first->data = rv.second;
     }
 }
 
