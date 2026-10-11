@@ -4,6 +4,8 @@
 
 #include <CL/cl.h>
 
+#include <vector>
+
 struct ggml_backend_opencl_context;
 
 struct ggml_opencl_add_kernels {
@@ -1044,9 +1046,17 @@ void ggml_cl_mul_mat_q4_K_glu_fused(ggml_backend_t backend, ggml_tensor * gate_t
 struct ggml_opencl_gdn_fused {
     const ggml_tensor * snap_view   = nullptr; // [D, n_seqs, n_written] cache view the snapshots go to
     cl_ulong            slot_stride = 0;       // floats between rollback groups
+    // input side: the kernel reads cache row ids[0] itself and the get_rows that gathered it is skipped
+    const ggml_tensor * state_rows       = nullptr; // [D, mem_size] view of the cache
+    const ggml_tensor * state_ids        = nullptr; // I32 ids, element 0 is the row
+    cl_ulong            state_row_stride = 0;       // floats between cache rows
 };
 int  ggml_opencl_try_gdn_cache_fusion(ggml_backend_opencl_context * backend_ctx, const ggml_cgraph * cgraph, int node_idx,
                                       ggml_opencl_gdn_fused & fused);
+int  ggml_opencl_try_gdn_state_fusion(ggml_backend_opencl_context * backend_ctx, const ggml_cgraph * cgraph, int node_idx,
+                                      ggml_opencl_gdn_fused & fused);
+void ggml_opencl_mark_gdn_state_fusions(ggml_backend_opencl_context * backend_ctx, const ggml_cgraph * cgraph,
+                                        std::vector<char> & skip_node);
 void ggml_cl_gated_delta_net_recurrent(ggml_backend_t backend, ggml_tensor * dst, const ggml_opencl_gdn_fused * fused,
                                        cl_uint t0, cl_mem tail_state, cl_ulong off_tail_state);
 
