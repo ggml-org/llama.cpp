@@ -7111,7 +7111,7 @@ static void ggml_sycl_find_qsa_pools(const ggml_cgraph * cgraph, std::unordered_
     for (int i = 0; i < cgraph->n_nodes; i++) {
         const ggml_tensor * node = cgraph->nodes[i];
         in_graph.insert(node);
-        if (node->op != GGML_OP_SCALE || !ggml_sycl_match_qsa_pool(node, m)) {
+        if (node->op != GGML_OP_SCALE || skip.count(node) || !ggml_sycl_match_qsa_pool(node, m)) {
             continue;
         }
         bool ok = true;
@@ -7322,91 +7322,121 @@ static void ggml_sycl_find_qsa_memos(ggml_cgraph * cgraph, std::unordered_set<co
     if (!enabled) {
         return;
     }
-    std::unordered_map<const ggml_tensor *, int> index;
-    for (int i = 0; i < cgraph->n_nodes; i++) {
-        index[cgraph->nodes[i]] = i;
-    }
+    struct cand {
+        sycl_qsa_memo_match              mm;
+        std::vector<const ggml_tensor *> inner;
+        bool                             ok       = true;
+        bool                             redirect = true;
+    };
+    std::vector<cand> cands;
+    // role: 0 = replaced intermediate, 1 = the rope, 2 = a view of the rope
+    std::unordered_map<const ggml_tensor *, std::pair<int, int>> watched;
+
     for (int i = 0; i < cgraph->n_nodes; i++) {
         ggml_tensor * node = cgraph->nodes[i];
         if (node->op != GGML_OP_ROPE) {
             continue;
         }
-        sycl_qsa_memo_match              mm;
-        std::vector<const ggml_tensor *> inner;
-        if (!ggml_sycl_match_qsa_memo(node, mm, inner)) {
+        cand c;
+        if (!ggml_sycl_match_qsa_memo(node, c.mm, c.inner)) {
             continue;
         }
-        std::unordered_set<const ggml_tensor *> iset(inner.begin(), inner.end());
-        bool ok  = true;
-        int  lo  = i;
-        for (const ggml_tensor * t : inner) {
+        // the replaced nodes must be exactly the ones that run right before the rope (so running all at the rope is
+        // equivalent), all in this graph
+        std::unordered_set<const ggml_tensor *> iset(c.inner.begin(), c.inner.end());
+        int n_compute = 0;
+        for (const ggml_tensor * t : c.inner) {
             if (t->flags & GGML_TENSOR_FLAG_OUTPUT) {
-                ok = false;
+                c.ok = false;
             }
-            if (!ggml_sycl_is_view_or_noop(t)) {
-                const auto it = index.find(t);
-                if (it == index.end()) {
-                    ok = false;  // ran in another split
-                } else {
-                    lo = std::min(lo, it->second);
-                }
-            }
+            n_compute += ggml_sycl_is_view_or_noop(t) ? 0 : 1;
         }
-        // nothing else runs between the first replaced node and the rope, so running everything at the rope is equivalent
-        for (int j = lo; ok && j < i; j++) {
+        int found = 0;
+        for (int j = i - 1; c.ok && j >= 0 && found < n_compute; j--) {
             const ggml_tensor * n = cgraph->nodes[j];
-            if (!iset.count(n) && !ggml_sycl_is_view_or_noop(n)) {
-                ok = false;
-            }
-        }
-        std::vector<ggml_tensor *> views;
-        bool                       redirect = !(node->flags & GGML_TENSOR_FLAG_OUTPUT);
-        for (int j = 0; ok && j < cgraph->n_nodes; j++) {
-            ggml_tensor * n = cgraph->nodes[j];
-            if (n == node || iset.count(n)) {
+            if (ggml_sycl_is_view_or_noop(n)) {
                 continue;
             }
-            for (int k = 0; k < GGML_MAX_SRC; k++) {
-                if (n->src[k] && iset.count(n->src[k])) {
-                    ok = false;  // something else reads an intermediate
-                }
-                if (n->src[k] == node) {
-                    if (n->op == GGML_OP_RESHAPE || n->op == GGML_OP_VIEW) {
-                        views.push_back(n);
-                    } else {
-                        redirect = false;
-                    }
-                }
+            if (!iset.count(n)) {
+                c.ok = false;
             }
-            if (n->view_src && iset.count(n->view_src)) {
-                ok = false;
-            }
+            found++;
         }
-        if (!ok) {
+        if (!c.ok || found != n_compute) {
             continue;
         }
-        // the views must only feed MUL_MAT src0 in this graph
-        for (ggml_tensor * v : views) {
-            if (v->flags & GGML_TENSOR_FLAG_OUTPUT) {
-                redirect = false;
+        c.redirect = !(node->flags & GGML_TENSOR_FLAG_OUTPUT);
+        const int id = (int) cands.size();
+        for (const ggml_tensor * t : c.inner) {
+            watched[t] = { id, 0 };
+        }
+        watched[node] = { id, 1 };
+        cands.push_back(std::move(c));
+    }
+    if (cands.empty()) {
+        return;
+    }
+
+    // one pass over every reader
+    for (int i = 0; i < cgraph->n_nodes; i++) {
+        ggml_tensor * n  = cgraph->nodes[i];
+        int           nc = -1;
+        int           nr = -1;
+        {
+            const auto it = watched.find(n);
+            if (it != watched.end()) {
+                nc = it->second.first;
+                nr = it->second.second;
             }
-            for (int j = 0; redirect && j < cgraph->n_nodes; j++) {
-                const ggml_tensor * n = cgraph->nodes[j];
-                for (int k = 0; k < GGML_MAX_SRC; k++) {
-                    if (n->src[k] == v && !(n->op == GGML_OP_MUL_MAT && k == 0)) {
-                        redirect = false;
-                    }
+        }
+        bool new_view = false;
+        int  view_of  = -1;
+        for (int k = 0; k <= GGML_MAX_SRC; k++) {
+            const ggml_tensor * src = k < GGML_MAX_SRC ? n->src[k] : n->view_src;
+            if (src == nullptr || (k == GGML_MAX_SRC && src == n->src[0])) {
+                continue;
+            }
+            const auto it = watched.find(src);
+            if (it == watched.end()) {
+                continue;
+            }
+            const int c    = it->second.first;
+            const int role = it->second.second;
+            if (role == 0) {
+                if (nc != c || nr == 2) {
+                    cands[c].ok = false;  // something else reads an intermediate
                 }
-                if (n->view_src == v) {
-                    redirect = false;
+            } else if (role == 1) {
+                if ((n->op == GGML_OP_RESHAPE || n->op == GGML_OP_VIEW) && k == 0) {
+                    new_view = true;
+                    view_of  = c;
+                } else {
+                    cands[c].redirect = false;
+                }
+            } else {
+                if (!(n->op == GGML_OP_MUL_MAT && k == 0)) {
+                    cands[c].redirect = false;  // only the score matmul may read the rope through a view
                 }
             }
         }
-        if (redirect && !views.empty()) {
-            mm.views = views;
+        if (new_view) {
+            if (n->flags & GGML_TENSOR_FLAG_OUTPUT) {
+                cands[view_of].redirect = false;
+            }
+            cands[view_of].mm.views.push_back(n);
+            watched[n] = { view_of, 2 };
         }
-        skip.insert(inner.begin(), inner.end());
-        memos[node] = mm;
+    }
+
+    for (cand & c : cands) {
+        if (!c.ok) {
+            continue;
+        }
+        if (!c.redirect) {
+            c.mm.views.clear();
+        }
+        skip.insert(c.inner.begin(), c.inner.end());
+        memos[c.mm.rope] = c.mm;
     }
 }
 
