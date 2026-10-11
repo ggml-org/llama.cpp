@@ -2888,6 +2888,112 @@ static bool launch_moe_tiles_r(int R, const void * vx, const void * vy, const in
     }
 }
 
+// one-token MoE GEMV: group(0) = expert slot k, S adjacent lanes per output row
+template <typename DEC, int S>
+static void mul_mat_vec_moe_gemv(const char * __restrict__ vx, const char * __restrict__ vy,
+                                 const int32_t * __restrict__ ids, float * __restrict__ dst, const int ncols,
+                                 const int nrows, const size_t expert_stride, const size_t row_stride,
+                                 const size_t y_row_stride, const size_t dst_row_stride,
+                                 const sycl::nd_item<2> & it) {
+    const int  k     = it.get_group(0);
+    const int  gid   = it.get_global_id(1);
+    const int  row   = gid / S;
+    const int  s     = gid % S;
+    const bool valid = row < nrows;
+
+    using block_t     = typename DEC::block_t;
+    constexpr int sub = DEC::qk / 32;
+    const int     nsb = ncols / 32;
+    const int     e   = ids[k];
+
+    float acc = 0.0f;
+    if (valid) {
+        const block_t *    x = (const block_t *) (vx + (size_t) e * expert_stride + (size_t) row * row_stride);
+        const block_q8_1 * y = (const block_q8_1 *) (vy + (size_t) k * y_row_stride);
+#pragma unroll 4
+        for (int sb = s; sb < nsb; sb += S) {
+            int         w[8];
+            float       mw = 0.0f;
+            const float dw = DEC::dec(x + sb / sub, sb % sub, w, mw);
+            const int * q8 = (const int *) y[sb].qs;
+            int         si = 0;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                si = dpct::dp4a(w[j], q8[j], si);
+            }
+            if constexpr (DEC::has_min) {
+                const sycl::float2 ds = y[sb].ds.convert<float, sycl::rounding_mode::automatic>();
+                acc += dw * ds.x() * (float) si + mw * ds.y();
+            } else {
+                acc += dw * (float) y[sb].ds[0] * (float) si;
+            }
+        }
+    }
+#pragma unroll
+    for (int mask = S / 2; mask > 0; mask >>= 1) {
+        acc += dpct::permute_sub_group_by_xor(it.get_sub_group(), acc, mask);
+    }
+    if (valid && s == 0) {
+        *(float *) ((char *) dst + (size_t) k * dst_row_stride + (size_t) row * sizeof(float)) = acc;
+    }
+}
+
+template <typename DEC, int S>
+static void launch_mul_mat_vec_moe_gemv(const void * vx, const void * vy, const int32_t * ids, int n_used,
+                                        float * dst, int ncols, int nrows, size_t expert_stride, size_t row_stride,
+                                        size_t y_row_stride, size_t dst_row_stride, dpct::queue_ptr stream) {
+    constexpr int  WG = 128;
+    const int      ng = (nrows * S + WG - 1) / WG;
+    sycl::range<2> gsz((size_t) n_used, (size_t) ng * WG);
+    sycl::range<2> lsz(1, WG);
+    stream->parallel_for(sycl::nd_range<2>(gsz, lsz), [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(16)]] {
+        mul_mat_vec_moe_gemv<DEC, S>((const char *) vx, (const char *) vy, ids, dst, ncols, nrows, expert_stride,
+                                     row_stride, y_row_stride, dst_row_stride, it);
+    });
+}
+
+template <typename DEC>
+static bool launch_moe_gemv_s(int S, const void * vx, const void * vy, const int32_t * ids, int n_used, float * dst,
+                              int ncols, int nrows, size_t expert_stride, size_t row_stride, size_t y_row_stride,
+                              size_t dst_row_stride, dpct::queue_ptr stream) {
+    switch (S) {
+        case 1:  launch_mul_mat_vec_moe_gemv<DEC, 1>(vx, vy, ids, n_used, dst, ncols, nrows, expert_stride, row_stride, y_row_stride, dst_row_stride, stream); return true;
+        case 2:  launch_mul_mat_vec_moe_gemv<DEC, 2>(vx, vy, ids, n_used, dst, ncols, nrows, expert_stride, row_stride, y_row_stride, dst_row_stride, stream); return true;
+        case 4:  launch_mul_mat_vec_moe_gemv<DEC, 4>(vx, vy, ids, n_used, dst, ncols, nrows, expert_stride, row_stride, y_row_stride, dst_row_stride, stream); return true;
+        case 8:  launch_mul_mat_vec_moe_gemv<DEC, 8>(vx, vy, ids, n_used, dst, ncols, nrows, expert_stride, row_stride, y_row_stride, dst_row_stride, stream); return true;
+        case 16: launch_mul_mat_vec_moe_gemv<DEC, 16>(vx, vy, ids, n_used, dst, ncols, nrows, expert_stride, row_stride, y_row_stride, dst_row_stride, stream); return true;
+        default: return false;
+    }
+}
+
+bool ggml_sycl_mul_mat_vec_moe_gemv(enum ggml_type type, const void * vx, const void * vy, const int32_t * ids,
+                                    int n_used, float * dst, int ncols, int nrows, size_t expert_stride,
+                                    size_t row_stride, size_t y_row_stride, size_t dst_row_stride,
+                                    dpct::queue_ptr stream) {
+    static const int s_env = [] {
+        const char * e = getenv("GGML_SYCL_MOE_GEMV_S");
+        return e ? atoi(e) : 0;
+    }();
+    const int nsb = ncols / 32;
+    int       S   = s_env;
+    if (S <= 0) {
+        S = 1;
+        while (S < 16 && (int64_t) nrows * n_used * S < 65536 && 2 * S <= nsb) {
+            S *= 2;
+        }
+    }
+    switch (type) {
+        case GGML_TYPE_IQ3_S:  return launch_moe_gemv_s<moe_dec_iq3_s>(S, vx, vy, ids, n_used, dst, ncols, nrows, expert_stride, row_stride, y_row_stride, dst_row_stride, stream);
+        case GGML_TYPE_IQ4_NL: return launch_moe_gemv_s<moe_dec_iq4_nl>(S, vx, vy, ids, n_used, dst, ncols, nrows, expert_stride, row_stride, y_row_stride, dst_row_stride, stream);
+        case GGML_TYPE_Q8_0:   return launch_moe_gemv_s<moe_dec_q8_0>(S, vx, vy, ids, n_used, dst, ncols, nrows, expert_stride, row_stride, y_row_stride, dst_row_stride, stream);
+        case GGML_TYPE_IQ4_XS: return launch_moe_gemv_s<moe_dec_iq4_xs>(S, vx, vy, ids, n_used, dst, ncols, nrows, expert_stride, row_stride, y_row_stride, dst_row_stride, stream);
+        case GGML_TYPE_Q4_K:   return launch_moe_gemv_s<moe_dec_q4_k>(S, vx, vy, ids, n_used, dst, ncols, nrows, expert_stride, row_stride, y_row_stride, dst_row_stride, stream);
+        case GGML_TYPE_Q5_K:   return launch_moe_gemv_s<moe_dec_q5_k>(S, vx, vy, ids, n_used, dst, ncols, nrows, expert_stride, row_stride, y_row_stride, dst_row_stride, stream);
+        case GGML_TYPE_Q5_1:   return launch_moe_gemv_s<moe_dec_q5_1>(S, vx, vy, ids, n_used, dst, ncols, nrows, expert_stride, row_stride, y_row_stride, dst_row_stride, stream);
+        default: return false;
+    }
+}
+
 bool ggml_sycl_moe_tiles_supported(enum ggml_type type) {
     return type == GGML_TYPE_IQ3_S || type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_Q8_0 || type == GGML_TYPE_IQ4_XS ||
            type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q5_1;

@@ -39,6 +39,12 @@ bool ggml_sycl_mul_mat_q_moe_tiles(enum ggml_type type, int R, const void * vx, 
                                    size_t row_stride, size_t y_row_stride, size_t dst_row_stride,
                                    dpct::queue_ptr stream);
 
+// one-token MUL_MAT_ID with the tiled-kernel decoders; ids on the device, vy q8_1 rows (y_row_stride 0 = shared)
+bool ggml_sycl_mul_mat_vec_moe_gemv(enum ggml_type type, const void * vx, const void * vy, const int32_t * ids,
+                                    int n_used, float * dst, int ncols, int nrows, size_t expert_stride,
+                                    size_t row_stride, size_t y_row_stride, size_t dst_row_stride,
+                                    dpct::queue_ptr stream);
+
 bool ggml_sycl_mul_mat_vec_q_id(
     enum ggml_type     src0_type,
     const void *       vx_base,             // start of stacked expert weights

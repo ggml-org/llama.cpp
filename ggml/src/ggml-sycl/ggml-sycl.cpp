@@ -5714,6 +5714,19 @@ static bool ggml_sycl_mul_mat_id_mmvq_fused(
     const size_t bytes_per_qrow = (size_t) src1_padded_cols * sizeof(block_q8_1) / QK8_1;
     const size_t src1_row_stride = (ne11 == 1) ? 0 : bytes_per_qrow;
 
+    static const bool moe_gemv = [] {
+        const char * e = getenv("GGML_SYCL_MOE_GEMV");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    if (moe_gemv && !use_reorder && ggml_sycl_moe_tiles_supported(src0->type)) {
+        if (ggml_sycl_mul_mat_vec_moe_gemv(src0->type, src0->data, src1_ddq, (const int32_t *) ids->data,
+                                           n_experts_used, (float *) dst->data, (int) ne10, nrows,
+                                           /*expert_stride=*/ src0->nb[2], /*row_stride=*/ src0->nb[1],
+                                           src1_row_stride, /*dst_row_stride=*/ dst->nb[1], stream)) {
+            return true;
+        }
+    }
+
     if (use_reorder) {
         return ggml_sycl_mul_mat_vec_q_id_reorder(
             src0->type, src0->data, src1_ddq, (const int32_t *) ids->data,
