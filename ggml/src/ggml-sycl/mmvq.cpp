@@ -2978,14 +2978,14 @@ bool ggml_sycl_mul_mat_vec_moe_gemv(enum ggml_type type, const void * vx, const 
     int       S   = s_env;
     if (S <= 0) {
         S = 1;
-        while (S < 16 && (int64_t) nrows * n_used * S < 65536 && 2 * S <= nsb) {
+        while (S < 16 && (int64_t) nrows * n_used * S < 32768 && 2 * S <= nsb) {
             S *= 2;
         }
     }
     switch (type) {
         case GGML_TYPE_IQ3_S:  return launch_moe_gemv_s<moe_dec_iq3_s>(S, vx, vy, ids, n_used, dst, ncols, nrows, expert_stride, row_stride, y_row_stride, dst_row_stride, stream);
         case GGML_TYPE_IQ4_NL: return launch_moe_gemv_s<moe_dec_iq4_nl>(S, vx, vy, ids, n_used, dst, ncols, nrows, expert_stride, row_stride, y_row_stride, dst_row_stride, stream);
-        case GGML_TYPE_Q8_0:   return launch_moe_gemv_s<moe_dec_q8_0>(S, vx, vy, ids, n_used, dst, ncols, nrows, expert_stride, row_stride, y_row_stride, dst_row_stride, stream);
+        case GGML_TYPE_Q8_0:   return false;  // the stock fused GEMV is faster for Q8_0 (59 vs 64-79 us)
         case GGML_TYPE_IQ4_XS: return launch_moe_gemv_s<moe_dec_iq4_xs>(S, vx, vy, ids, n_used, dst, ncols, nrows, expert_stride, row_stride, y_row_stride, dst_row_stride, stream);
         case GGML_TYPE_Q4_K:   return launch_moe_gemv_s<moe_dec_q4_k>(S, vx, vy, ids, n_used, dst, ncols, nrows, expert_stride, row_stride, y_row_stride, dst_row_stride, stream);
         case GGML_TYPE_Q5_K:   return launch_moe_gemv_s<moe_dec_q5_k>(S, vx, vy, ids, n_used, dst, ncols, nrows, expert_stride, row_stride, y_row_stride, dst_row_stride, stream);
