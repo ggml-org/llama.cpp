@@ -5251,6 +5251,7 @@ static bool ggml_sycl_mul_mat_f32_gemv(ggml_backend_sycl_context & ctx, const gg
     const int64_t ny = src1->ne[1] * src1->ne[2] * src1->ne[3];
     if (!enabled || dst->op != GGML_OP_MUL_MAT || src0->type != GGML_TYPE_F32 || src1->type != GGML_TYPE_F32 ||
         dst->type != GGML_TYPE_F32 || ny > 8 || src0->ne[2] != 1 || src0->ne[3] != 1 ||
+        src0->ne[1] < 16 || src0->ne[1] >= 128 ||  // measured: only 16-127 rows beat the stock path (48x2560: 10 vs 19 us)
         ggml_backend_buffer_is_sycl_split(src0->buffer) || !ggml_is_contiguous(src0) ||
         !ggml_is_contiguous(src1) || !ggml_is_contiguous(dst) || src0->ne[1] > INT_MAX || src0->ne[0] > INT_MAX) {
         return false;
