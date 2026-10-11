@@ -6016,7 +6016,48 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
         const ggml_tensor_extra_gpu * src0_extra_fb = static_cast<const ggml_tensor_extra_gpu *>(src0->extra);
         const bool src0_reordered = src0_extra_fb && src0_extra_fb->optimized_feature.reorder;
         bool done_fused = false;
-        if (!grouped && fused_batch && !src0_reordered && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+        static const bool moe_tiles = [] {
+            const char * e = getenv("GGML_SYCL_MOE_TILES");
+            return e == nullptr || atoi(e) != 0;
+        }();
+        static const int moe_r = [] {
+            const char * e = getenv("GGML_SYCL_MOE_R");
+            const int    r = e ? atoi(e) : 16;
+            return (r == 4 || r == 8) ? r : 16;
+        }();
+        // tiny batches (e.g. MTP verification, 8 tokens: <0.2 rows per expert) are faster on the fused GEMV
+        static const int64_t moe_min_rows_pct = [] {
+            const char * e = getenv("GGML_SYCL_MOE_TILES_MIN_PCT");  // routed rows per 100 experts
+            return (int64_t) (e ? atoi(e) : 100);
+        }();
+        if (!grouped && moe_tiles && 100 * n_routed_rows >= moe_min_rows_pct * n_as && !src0_reordered && ggml_sycl_moe_tiles_supported(src0->type) && src1->type == GGML_TYPE_F32 &&
+            dst->type == GGML_TYPE_F32 && ne10 == ne00 && ne00 % ggml_blck_size(src0->type) == 0 &&
+            ne0 == ne01 && nb1 == (int64_t) sizeof(float)*ne0) {
+            const int    src1_padded_cols = GGML_PAD((int) ne10, MATRIX_ROW_PADDING);
+            const size_t bytes_per_qrow   = (size_t) src1_padded_cols * sizeof(block_q8_1) / QK8_1;
+            ggml_sycl_pool_alloc<char> src1_q8(ctx.pool(), (size_t) n_routed_rows * bytes_per_qrow);
+            quantize_row_q8_1_sycl<quantize_q8_1>((const float *) src1_contiguous.get(), src1_q8.get(),
+                                                  (int) ne10, (int) n_routed_rows, src1_padded_cols, stream);
+            std::vector<int32_t> tiles;
+            tiles.reserve(3 * (n_routed_rows / moe_r + n_as));
+            for (int64_t e = 0; e < n_as; e++) {
+                for (int64_t r = 0; r < expert_row_counts[e]; r += moe_r) {
+                    tiles.push_back((int32_t) e);
+                    tiles.push_back((int32_t) (expert_row_offsets[e] + r));
+                    tiles.push_back((int32_t) std::min<int64_t>(moe_r, expert_row_counts[e] - r));
+                }
+            }
+            const int n_tiles = (int) (tiles.size() / 3);
+            ggml_sycl_pool_alloc<int32_t> tiles_dev(ctx.pool(), tiles.size());
+            // tiles is a local: wait for the copy
+            SYCL_CHECK(CHECK_TRY_ERROR(
+                stream->memcpy(tiles_dev.get(), tiles.data(), tiles.size()*sizeof(int32_t)).wait()));
+            done_fused = ggml_sycl_mul_mat_q_moe_tiles(
+                src0->type, moe_r, src0_original, src1_q8.get(), tiles_dev.get(), n_tiles,
+                (float *) dst_contiguous.get(), (int) ne10, (int) ne01, /*expert_stride=*/ nb02, /*row_stride=*/ nb01,
+                /*y_row_stride=*/ bytes_per_qrow, /*dst_row_stride=*/ nb1, stream);
+        }
+        if (!grouped && !done_fused && fused_batch && !src0_reordered && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
             ne10 == ne00 && ne10 % QK8_1 == 0 && nb1 == (int64_t) sizeof(float)*ne0 && n_routed_rows <= 65535 &&
             n_routed_rows <= fused_max_rows_per_expert * n_as) {
             const int    src1_padded_cols = GGML_PAD((int) ne10, MATRIX_ROW_PADDING);

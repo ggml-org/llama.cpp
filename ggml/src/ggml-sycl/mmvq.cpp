@@ -2626,6 +2626,182 @@ void ggml_sycl_op_mul_mat_vec_q(ggml_backend_sycl_context & ctx, const ggml_tens
     GGML_UNUSED(ctx);
 }
 
+// vec_dot_q_sycl_t adapters for the IQ vec_dots that take their codebook tables as extra
+// arguments: bind the constant tables here (as vec_dot_iq2_s_q8_1 / vec_dot_iq1_m_q8_1 already do
+// internally) so they can be used as template arguments of mul_mat_vec_q_moe.
+static __dpct_inline__ float vec_dot_iq2_xxs_q8_1_moe(const void * __restrict__ vbq,
+                                                      const block_q8_1 * __restrict__ bq8_1, const int & iqs) {
+    return vec_dot_iq2_xxs_q8_1(vbq, bq8_1, iqs, iq2xxs_grid, ksigns_iq2xs, kmask_iq2xs);
+}
+
+static __dpct_inline__ float vec_dot_iq2_xs_q8_1_moe(const void * __restrict__ vbq,
+                                                     const block_q8_1 * __restrict__ bq8_1, const int & iqs) {
+    return vec_dot_iq2_xs_q8_1(vbq, bq8_1, iqs, iq2xs_grid, ksigns64);
+}
+
+static __dpct_inline__ float vec_dot_iq3_xxs_q8_1_moe(const void * __restrict__ vbq,
+                                                      const block_q8_1 * __restrict__ bq8_1, const int & iqs) {
+    return vec_dot_iq3_xxs_q8_1(vbq, bq8_1, iqs, iq3xxs_grid, ksigns64);
+}
+
+static __dpct_inline__ float vec_dot_iq3_s_q8_1_moe(const void * __restrict__ vbq,
+                                                    const block_q8_1 * __restrict__ bq8_1, const int & iqs) {
+    return vec_dot_iq3_s_q8_1(vbq, bq8_1, iqs, iq3s_grid);
+}
+
+static __dpct_inline__ float vec_dot_iq1_s_q8_1_moe(const void * __restrict__ vbq,
+                                                    const block_q8_1 * __restrict__ bq8_1, const int & iqs) {
+    return vec_dot_iq1_s_q8_1(vbq, bq8_1, iqs, iq1s_grid_gpu);
+}
+
+
+// ---- tiled MoE GEMM for prompt batches (GGML_SYCL_MOE_TILES) ----
+// decode one 32-weight sub-block (index ib32 inside block bx) into 8 packed int8 words; returns the sub-block scale
+
+struct moe_dec_iq3_s {
+    using block_t = block_iq3_s;
+    static constexpr int qk = QK_K;
+    static __dpct_inline__ float dec(const block_t * __restrict__ b, int ib32, int * __restrict__ w) {
+        const uint8_t * qs = b->qs + 8 * ib32;
+        const int       qh = b->qh[ib32];
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t g1 = iq3s_grid[qs[2 * l + 0] | ((qh << (8 - 2 * l)) & 256)];
+            const uint32_t g2 = iq3s_grid[qs[2 * l + 1] | ((qh << (7 - 2 * l)) & 256)];
+            const uint32_t s0 = dpct::vectorized_binary<sycl::uchar4>(
+                ((b->signs[4 * ib32 + l] & 0xf) * 0x01010101) & 0x08040201, 0x08040201, std::equal_to<>());
+            const uint32_t s1 = dpct::vectorized_binary<sycl::uchar4>(
+                ((b->signs[4 * ib32 + l] >> 4) * 0x01010101) & 0x08040201, 0x08040201, std::equal_to<>());
+            w[2 * l + 0] = dpct::vectorized_binary<sycl::uchar4>(g1 ^ s0, s0, std::minus<>());
+            w[2 * l + 1] = dpct::vectorized_binary<sycl::uchar4>(g2 ^ s1, s1, std::minus<>());
+        }
+        return (float) b->d * (1 + 2 * ((b->scales[ib32 / 2] >> 4 * (ib32 % 2)) & 0xf));
+    }
+};
+
+struct moe_dec_iq4_nl {
+    using block_t = block_iq4_nl;
+    static constexpr int qk = QK4_NL;
+    static __dpct_inline__ float dec(const block_t * __restrict__ b, int /*ib32*/, int * __restrict__ w) {
+        const uint16_t * q4 = (const uint16_t *) b->qs;
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t aux = q4[2 * l] | ((uint32_t) q4[2 * l + 1] << 16);
+            int v1, v2;
+            get_int_from_table_16(aux, (const uint8_t *) kvalues_iq4nl, v1, v2);
+            w[l]     = v1;  // elements 4l..4l+3
+            w[l + 4] = v2;  // elements 16+4l..
+        }
+        return (float) b->d;
+    }
+};
+
+struct moe_dec_q8_0 {
+    using block_t = block_q8_0;
+    static constexpr int qk = QK8_0;
+    static __dpct_inline__ float dec(const block_t * __restrict__ b, int /*ib32*/, int * __restrict__ w) {
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            w[k] = get_int_from_int8(b->qs, k);
+        }
+        return (float) b->d;
+    }
+};
+
+// tiles[3*t] = expert, tiles[3*t+1] = first sorted row, tiles[3*t+2] = number of rows (1..R)
+template <typename DEC, int R>
+static void mul_mat_q_moe_tiles(const char * __restrict__ vx, const char * __restrict__ vy,
+                                const int32_t * __restrict__ tiles, float * __restrict__ dst, const int ncols,
+                                const int nrows, const size_t expert_stride, const size_t row_stride,
+                                const size_t y_row_stride, const size_t dst_row_stride,
+                                const sycl::nd_item<2> & it) {
+    const int t   = it.get_group(0);
+    const int col = it.get_global_id(1);
+    if (col >= nrows) {
+        return;
+    }
+    const int e  = tiles[3 * t + 0];
+    const int r0 = tiles[3 * t + 1];
+    const int nr = tiles[3 * t + 2];
+
+    using block_t       = typename DEC::block_t;
+    constexpr int sub   = DEC::qk / 32;
+    const int     nsb   = ncols / 32;
+    const block_t * x   = (const block_t *) (vx + (size_t) e * expert_stride + (size_t) col * row_stride);
+    const char *    y0  = vy + (size_t) r0 * y_row_stride;
+
+    float acc[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        acc[r] = 0.0f;
+    }
+    for (int sb = 0; sb < nsb; ++sb) {
+        int         w[8];
+        const float dw = DEC::dec(x + sb / sub, sb % sub, w);
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            if (r < nr) {
+                const block_q8_1 * yb = (const block_q8_1 *) (y0 + (size_t) r * y_row_stride) + sb;
+                const int *        q8 = (const int *) yb->qs;
+                int                s  = 0;
+#pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    s = dpct::dp4a(w[k], q8[k], s);
+                }
+                acc[r] += dw * (float) yb->ds[0] * (float) s;
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        if (r < nr) {
+            *(float *) ((char *) dst + (size_t) (r0 + r) * dst_row_stride + (size_t) col * sizeof(float)) = acc[r];
+        }
+    }
+}
+
+template <typename DEC, int R>
+static void launch_mul_mat_q_moe_tiles(const void * vx, const void * vy, const int32_t * tiles, int n_tiles,
+                                       float * dst, int ncols, int nrows, size_t expert_stride, size_t row_stride,
+                                       size_t y_row_stride, size_t dst_row_stride, dpct::queue_ptr stream) {
+    constexpr int  WG = 128;
+    const int      ng = (nrows + WG - 1) / WG;
+    sycl::range<2> gsz((size_t) n_tiles, (size_t) ng * WG);
+    sycl::range<2> lsz(1, WG);
+    stream->parallel_for(sycl::nd_range<2>(gsz, lsz), [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(16)]] {
+        mul_mat_q_moe_tiles<DEC, R>((const char *) vx, (const char *) vy, tiles, dst, ncols, nrows, expert_stride,
+                                    row_stride, y_row_stride, dst_row_stride, it);
+    });
+}
+
+template <typename DEC>
+static bool launch_moe_tiles_r(int R, const void * vx, const void * vy, const int32_t * tiles, int n_tiles, float * dst,
+                               int ncols, int nrows, size_t expert_stride, size_t row_stride, size_t y_row_stride,
+                               size_t dst_row_stride, dpct::queue_ptr stream) {
+    switch (R) {
+        case 4:  launch_mul_mat_q_moe_tiles<DEC, 4>(vx, vy, tiles, n_tiles, dst, ncols, nrows, expert_stride, row_stride, y_row_stride, dst_row_stride, stream); return true;
+        case 8:  launch_mul_mat_q_moe_tiles<DEC, 8>(vx, vy, tiles, n_tiles, dst, ncols, nrows, expert_stride, row_stride, y_row_stride, dst_row_stride, stream); return true;
+        case 16: launch_mul_mat_q_moe_tiles<DEC, 16>(vx, vy, tiles, n_tiles, dst, ncols, nrows, expert_stride, row_stride, y_row_stride, dst_row_stride, stream); return true;
+        default: return false;
+    }
+}
+
+bool ggml_sycl_moe_tiles_supported(enum ggml_type type) {
+    return type == GGML_TYPE_IQ3_S || type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_Q8_0;
+}
+
+bool ggml_sycl_mul_mat_q_moe_tiles(enum ggml_type type, int R, const void * vx, const void * vy, const int32_t * tiles,
+                                   int n_tiles, float * dst, int ncols, int nrows, size_t expert_stride,
+                                   size_t row_stride, size_t y_row_stride, size_t dst_row_stride,
+                                   dpct::queue_ptr stream) {
+    switch (type) {
+        case GGML_TYPE_IQ3_S:  return launch_moe_tiles_r<moe_dec_iq3_s>(R, vx, vy, tiles, n_tiles, dst, ncols, nrows, expert_stride, row_stride, y_row_stride, dst_row_stride, stream);
+        case GGML_TYPE_IQ4_NL: return launch_moe_tiles_r<moe_dec_iq4_nl>(R, vx, vy, tiles, n_tiles, dst, ncols, nrows, expert_stride, row_stride, y_row_stride, dst_row_stride, stream);
+        case GGML_TYPE_Q8_0:   return launch_moe_tiles_r<moe_dec_q8_0>(R, vx, vy, tiles, n_tiles, dst, ncols, nrows, expert_stride, row_stride, y_row_stride, dst_row_stride, stream);
+        default: return false;
+    }
+}
+
 // src1_row_stride: 0 for shared src1 (gate/up proj), else per-expert stride (down proj).
 template <int qk, int qi, typename block_q_t, int vdr, vec_dot_q_sycl_t vec_dot_q_sycl>
 static void mul_mat_vec_q_moe(
