@@ -12,6 +12,7 @@
 //
 
 #include <algorithm>
+#include <unordered_set>
 #include <array>
 #include <assert.h>
 #include <atomic>
@@ -6903,9 +6904,211 @@ static int ggml_sycl_try_gdn_cache_fusion(const ggml_cgraph * cgraph, int node_i
     return skip;
 }
 
+// QSA indexer key pooling: get_rows(cache, blk_cells) -> r strided slices (cont) -> left-deep adds -> scale
+struct sycl_qsa_pool_match {
+    const ggml_tensor *              get_rows = nullptr;
+    int                              r        = 0;
+    std::vector<const ggml_tensor *> inner;  // nodes the fused kernel replaces (adds, conts, views, reshape, get_rows)
+};
+
+static bool ggml_sycl_match_qsa_pool(const ggml_tensor * sc, sycl_qsa_pool_match & m) {
+    if (sc->op != GGML_OP_SCALE || sc->type != GGML_TYPE_F32 || !ggml_is_contiguous(sc) || sc->src[0] == nullptr) {
+        return false;
+    }
+    m.inner.clear();
+    std::vector<const ggml_tensor *> leaves;
+    const ggml_tensor *              t = sc->src[0];
+    while (t->op == GGML_OP_ADD) {
+        if (t->type != GGML_TYPE_F32 || !ggml_are_same_shape(t, t->src[0]) || !ggml_are_same_shape(t, t->src[1]) ||
+            !ggml_is_contiguous(t) || leaves.size() >= 16) {
+            return false;
+        }
+        m.inner.push_back(t);
+        leaves.push_back(t->src[1]);
+        t = t->src[0];
+    }
+    leaves.push_back(t);
+    std::reverse(leaves.begin(), leaves.end());
+    const int r = (int) leaves.size();
+    if (r < 2) {
+        return false;
+    }
+    const ggml_tensor * M = nullptr;
+    for (int i = 0; i < r; ++i) {
+        const ggml_tensor * c = leaves[i];
+        if (c->op != GGML_OP_CONT || c->type != GGML_TYPE_F32 || !ggml_is_contiguous(c) || !ggml_are_same_shape(c, sc)) {
+            return false;
+        }
+        const ggml_tensor * v = c->src[0];
+        if (v->op != GGML_OP_VIEW || v->src[0] == nullptr) {
+            return false;
+        }
+        if (M == nullptr) {
+            M = v->src[0];
+            if (M->type != GGML_TYPE_F32 || M->ne[1] != r || !ggml_is_contiguous(M)) {
+                return false;
+            }
+        } else if (v->src[0] != M) {
+            return false;
+        }
+        if (v->ne[0] != M->ne[0] || v->ne[1] != M->ne[2] || v->ne[2] != M->ne[3] || v->ne[3] != 1 ||
+            v->nb[1] != M->nb[2] || v->nb[2] != M->nb[3] || v->data != (const char *) M->data + i * M->nb[1]) {
+            return false;
+        }
+        m.inner.push_back(c);
+        m.inner.push_back(v);
+    }
+    const ggml_tensor * G = M;
+    if (M->op == GGML_OP_RESHAPE) {
+        m.inner.push_back(M);
+        G = M->src[0];
+    }
+    if (G == nullptr || G->op != GGML_OP_GET_ROWS || G->type != GGML_TYPE_F32 || !ggml_is_contiguous(G) ||
+        G->data != M->data) {
+        return false;
+    }
+    const ggml_tensor * A = G->src[0];
+    const ggml_tensor * B = G->src[1];
+    if ((A->type != GGML_TYPE_Q8_0 && A->type != GGML_TYPE_F16 && A->type != GGML_TYPE_F32) ||
+        B->type != GGML_TYPE_I32 || A->ne[3] != 1 || B->ne[2] != 1 || G->ne[3] != 1 || A->ne[2] != B->ne[1] ||
+        G->ne[0] != M->ne[0] || G->ne[1] != M->ne[1] * M->ne[2] || G->ne[2] != M->ne[3] || A->nb[0] != ggml_type_size(A->type) ||
+        (A->type == GGML_TYPE_Q8_0 && A->ne[0] % QK8_0 != 0) || A->ne[0] > INT_MAX) {
+        return false;
+    }
+    m.inner.push_back(G);
+    m.get_rows = G;
+    m.r        = r;
+    return true;
+}
+
+template <typename T> static inline float qsa_pool_load(const char * row, int d);
+
+template <> inline float qsa_pool_load<block_q8_0>(const char * row, int d) {
+    const block_q8_0 * b = (const block_q8_0 *) row + d / QK8_0;
+    return (float) b->d * (float) b->qs[d % QK8_0];
+}
+
+template <> inline float qsa_pool_load<sycl::half>(const char * row, int d) {
+    return (float) ((const sycl::half *) row)[d];
+}
+
+template <> inline float qsa_pool_load<float>(const char * row, int d) {
+    return ((const float *) row)[d];
+}
+
+template <typename T>
+static void qsa_pool_sycl(const char * a, size_t a_nb1, size_t a_nb2, const char * b, size_t b_nb0, size_t b_nb1,
+                          float * dst, int D, int64_t n_blocks, int64_t n_stream, int r, float scale, float bias,
+                          dpct::queue_ptr stream) {
+    const int64_t n  = (int64_t) D * n_blocks * n_stream;
+    const int64_t wg = 256;
+    stream->parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) ((n + wg - 1) / wg * wg)), sycl::range<1>(wg)),
+                         [=](sycl::nd_item<1> it) {
+                             const int64_t i = it.get_global_id(0);
+                             if (i >= n) {
+                                 return;
+                             }
+                             const int     d   = (int) (i % D);
+                             const int64_t blk = (i / D) % n_blocks;
+                             const int64_t s   = i / ((int64_t) D * n_blocks);
+                             float         acc = 0.0f;
+                             for (int j = 0; j < r; ++j) {
+                                 const int32_t cell = *(const int32_t *) (b + (blk * r + j) * b_nb0 + s * b_nb1);
+                                 const float   v    = qsa_pool_load<T>(a + (size_t) cell * a_nb1 + s * a_nb2, d);
+                                 acc               = j == 0 ? v : acc + v;
+                             }
+                             dst[i] = scale * acc + bias;
+                         });
+}
+
+static void ggml_sycl_op_qsa_pool(ggml_backend_sycl_context & ctx, const ggml_tensor * sc, const sycl_qsa_pool_match & m) {
+    const ggml_tensor * G = m.get_rows;
+    const ggml_tensor * A = G->src[0];
+    const ggml_tensor * B = G->src[1];
+    float scale, bias;
+    memcpy(&scale, (const float *) sc->op_params + 0, sizeof(float));
+    memcpy(&bias, (const float *) sc->op_params + 1, sizeof(float));
+    const int64_t n_blocks = G->ne[1] / m.r;
+    const int64_t n_stream = G->ne[2];
+    const char *  a        = (const char *) A->data;
+    const char *  b        = (const char *) B->data;
+    float *       d        = (float *) sc->data;
+    switch (A->type) {
+        case GGML_TYPE_Q8_0:
+            qsa_pool_sycl<block_q8_0>(a, A->nb[1], A->nb[2], b, B->nb[0], B->nb[1], d, (int) A->ne[0], n_blocks, n_stream, m.r, scale, bias, ctx.stream());
+            break;
+        case GGML_TYPE_F16:
+            qsa_pool_sycl<sycl::half>(a, A->nb[1], A->nb[2], b, B->nb[0], B->nb[1], d, (int) A->ne[0], n_blocks, n_stream, m.r, scale, bias, ctx.stream());
+            break;
+        default:
+            qsa_pool_sycl<float>(a, A->nb[1], A->nb[2], b, B->nb[0], B->nb[1], d, (int) A->ne[0], n_blocks, n_stream, m.r, scale, bias, ctx.stream());
+            break;
+    }
+}
+
+// finds the pooling chains of a split whose intermediates nothing else reads; fills skip and the scale -> match map
+static void ggml_sycl_find_qsa_pools(const ggml_cgraph * cgraph, std::unordered_set<const ggml_tensor *> & skip,
+                                     std::unordered_map<const ggml_tensor *, sycl_qsa_pool_match> & pools) {
+    static const bool enabled = [] {
+        const char * e = getenv("GGML_SYCL_QSA_POOL");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    if (!enabled) {
+        return;
+    }
+    std::unordered_set<const ggml_tensor *> in_graph;
+    sycl_qsa_pool_match                     m;
+    for (int i = 0; i < cgraph->n_nodes; i++) {
+        const ggml_tensor * node = cgraph->nodes[i];
+        in_graph.insert(node);
+        if (node->op != GGML_OP_SCALE || !ggml_sycl_match_qsa_pool(node, m)) {
+            continue;
+        }
+        bool ok = true;
+        std::unordered_set<const ggml_tensor *> inner(m.inner.begin(), m.inner.end());
+        for (const ggml_tensor * t : m.inner) {
+            if ((t->flags & GGML_TENSOR_FLAG_OUTPUT) || (!ggml_sycl_is_view_or_noop(t) && in_graph.count(t) == 0)) {
+                ok = false;  // an intermediate is a graph output, or ran in another split
+            }
+        }
+        for (int j = 0; ok && j < cgraph->n_nodes; j++) {
+            const ggml_tensor * n = cgraph->nodes[j];
+            if (n == node || inner.count(n)) {
+                continue;
+            }
+            for (int k = 0; k < GGML_MAX_SRC; k++) {
+                if (n->src[k] && inner.count(n->src[k])) {
+                    ok = false;  // something else reads an intermediate
+                }
+            }
+            if (n->view_src && inner.count(n->view_src)) {
+                ok = false;
+            }
+        }
+        if (ok) {
+            skip.insert(m.inner.begin(), m.inner.end());
+            pools[node] = m;
+        }
+    }
+}
+
 static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * sycl_ctx, ggml_cgraph * cgraph) {
+    std::unordered_set<const ggml_tensor *>                       qsa_skip;
+    std::unordered_map<const ggml_tensor *, sycl_qsa_pool_match> qsa_pools;
+    ggml_sycl_find_qsa_pools(cgraph, qsa_skip, qsa_pools);
+
     for (int i = 0; i < cgraph->n_nodes; i++) {
         ggml_tensor * node = cgraph->nodes[i];
+        if (!qsa_skip.empty()) {
+            if (qsa_skip.count(node)) {
+                continue;
+            }
+            const auto it = qsa_pools.find(node);
+            if (it != qsa_pools.end()) {
+                ggml_sycl_op_qsa_pool(*sycl_ctx, node, it->second);
+                continue;
+            }
+        }
         if (ggml_sycl_is_view_or_noop(node)) {
             continue;
         }

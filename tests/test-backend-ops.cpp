@@ -2670,6 +2670,53 @@ struct test_mul_mat_reorder_then_big_batch : public test_case {
     }
 };
 
+// QSA indexer key pooling as qwen4exp builds it (GGML_SYCL_QSA_POOL fuses the whole chain)
+struct test_qsa_pool : public test_case {
+    const ggml_type type;
+    const int d, n_kv, r, n_blocks, n_stream;
+
+    std::string vars() override {
+        return VARS_TO_STR6(type, d, n_kv, r, n_blocks, n_stream);
+    }
+
+    test_qsa_pool(ggml_type type = GGML_TYPE_Q8_0, int d = 128, int n_kv = 1000, int r = 4, int n_blocks = 250, int n_stream = 1)
+        : type(type), d(d), n_kv(n_kv), r(r), n_blocks(n_blocks), n_stream(n_stream) {}
+
+    bool run_whole_graph() override { return true; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * k = ggml_new_tensor_3d(ctx, type, d, n_kv, n_stream);
+        ggml_set_name(k, "k");
+        ggml_tensor * cells = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, r * n_blocks, n_stream);
+        ggml_set_name(cells, "cells");
+        ggml_tensor * members = ggml_get_rows(ctx, k, cells);
+        members = ggml_reshape_4d(ctx, members, d, r, n_blocks, n_stream);
+        ggml_tensor * pooled = nullptr;
+        for (int i = 0; i < r; ++i) {
+            ggml_tensor * slice = ggml_cont(ctx, ggml_view_3d(ctx, members, d, n_blocks, n_stream,
+                                                              members->nb[2], members->nb[3], i * members->nb[1]));
+            pooled = pooled ? ggml_add(ctx, pooled, slice) : slice;
+        }
+        ggml_tensor * out = ggml_scale(ctx, pooled, 1.0f / (float) r);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type == GGML_TYPE_I32) {
+                std::vector<int> data(ggml_nelements(t));
+                for (size_t i = 0; i < data.size(); i++) {
+                    data[i] = rand() % n_kv;
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(int));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // GGML_OP_GET_ROWS_BACK
 struct test_get_rows_back : public test_case {
     const ggml_type type;
@@ -10767,6 +10814,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_get_rows(type, 300*256,   5,         4,   1,   2, false));
         test_cases.emplace_back(new test_get_rows(type,     256,   80000, 70000,   2,   1, false));
         test_cases.emplace_back(new test_get_rows(type,     256,   5,         4, 700, 100, false));
+        static bool qsa_pool_added = false;
+        if (!qsa_pool_added) {
+            qsa_pool_added = true;
+            for (ggml_type t : {GGML_TYPE_Q8_0, GGML_TYPE_F16, GGML_TYPE_F32}) {
+                test_cases.emplace_back(new test_qsa_pool(t, 128, 1000, 4, 250, 1));
+                test_cases.emplace_back(new test_qsa_pool(t, 128, 1003, 4, 251, 2));
+                test_cases.emplace_back(new test_qsa_pool(t, 64,  500,  2, 250, 1));
+                test_cases.emplace_back(new test_qsa_pool(t, 128, 97000, 4, 24250, 1));
+            }
+        }
     }
 
     test_cases.emplace_back(new test_get_rows(GGML_TYPE_F32, 1, 8, 2, 1, 1, false));
@@ -13787,6 +13844,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     test_cases.emplace_back(new test_snake_fuse(GGML_TYPE_F16,  {7680, 192, 1, 1}));
     test_cases.emplace_back(new test_snake_fuse(GGML_TYPE_BF16, {7680, 192, 1, 1}));
 
+    // GGML_SYCL_QSA_POOL perf shape (97K context)
+    test_cases.emplace_back(new test_qsa_pool(GGML_TYPE_Q8_0, 128, 97000, 4, 24250, 1));
     // GGML_SYCL_F32_GEMV perf shapes
     for (int n : {1, 2}) {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 512, n, 2560, {1, 1}, {1, 1}));
