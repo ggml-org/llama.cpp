@@ -10823,6 +10823,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                 test_cases.emplace_back(new test_qsa_pool(t, 64,  500,  2, 250, 1));
                 test_cases.emplace_back(new test_qsa_pool(t, 128, 97000, 4, 24250, 1));
             }
+            // narrow-row get_rows (indexer score expansion: n_kv rows of one value)
+            test_cases.emplace_back(new test_get_rows(GGML_TYPE_F32, 1, 25000, 97000, 1, 1, false));
+            test_cases.emplace_back(new test_get_rows(GGML_TYPE_F32, 1, 251, 1003, 2, 1, false));
+            test_cases.emplace_back(new test_get_rows(GGML_TYPE_F32, 3, 100, 500, 2, 3, false));
+            test_cases.emplace_back(new test_get_rows(GGML_TYPE_F16, 32, 100, 500, 2, 1, false));
+            test_cases.emplace_back(new test_get_rows(GGML_TYPE_I32, 1, 100, 500, 1, 1, true));
         }
     }
 

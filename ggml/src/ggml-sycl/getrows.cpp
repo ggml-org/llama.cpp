@@ -403,6 +403,29 @@ static void get_rows_sycl_float(ggml_backend_sycl_context & ctx, const ggml_tens
     const size_t s12 = nb12 / ggml_element_size(src1);
     //const size_t s13 = nb13 / ggml_element_size(src1);
 
+    if (ne00 <= 32) {
+        // narrow rows (qwen4exp's per-cell indexer scores have ne00 = 1): one work-item per element
+        const int64_t n  = ne00 * ne10 * ne11 * ne12;
+        const int64_t wg = 256;
+        stream->parallel_for(
+            sycl::nd_range<1>(sycl::range<1>((size_t) ((n + wg - 1) / wg * wg)), sycl::range<1>((size_t) wg)),
+            [=](sycl::nd_item<1> it) {
+                const int64_t i = it.get_global_id(0);
+                if (i >= n) {
+                    return;
+                }
+                const int64_t i00 = i % ne00;
+                const int64_t i10 = (i / ne00) % ne10;
+                const int64_t i11 = (i / (ne00 * ne10)) % ne11;
+                const int64_t i12 = i / (ne00 * ne10 * ne11);
+                const int     i01 = src1_dd[i10 * s10 + i11 * s11 + i12 * s12];
+                dst_t *        dst_row  = dst_dd + i10 * s1 + i11 * s2 + i12 * s3;
+                const src0_t * src0_row = (const src0_t *) ((const char *) src0_dd + i01 * nb01 + i11 * nb02 + i12 * nb03);
+                dst_row[i00] = src0_row[i00];
+            });
+        return;
+    }
+
     {
         dpct::has_capability_or_fail(stream->get_device(),
                                      {sycl::aspect::fp16});
