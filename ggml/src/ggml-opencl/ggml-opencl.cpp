@@ -624,6 +624,9 @@ static ggml_backend_opencl_context * ggml_cl_init(ggml_backend_dev_t dev) {
     if (const char * env = getenv("GGML_OPENCL_FUSE_RMS_ADD")) {
         backend_ctx->fuse_rms_add = atoi(env) != 0;
     }
+    if (const char * env = getenv("GGML_OPENCL_FUSE_GDN_CACHE")) {
+        backend_ctx->fuse_gdn_cache = atoi(env) != 0;
+    }
     if (const char * env = getenv("GGML_OPENCL_F16_MROW")) {
         backend_ctx->f16_mrow = atoi(env) != 0;
     }
@@ -1152,6 +1155,17 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
             continue;
         }
 #endif
+        // gated_delta_net + the cpy that scatters its state snapshots into the recurrent cache:
+        // the kernel writes them there itself and the cpy is skipped.
+        if (!backend_ctx->disable_fusion && backend_ctx->fuse_gdn_cache && node->op == GGML_OP_GATED_DELTA_NET) {
+            ggml_opencl_gdn_fused fused;
+            const int skip = ggml_opencl_try_gdn_cache_fusion(backend_ctx, cgraph, i, fused);
+            if (skip > 0) {
+                ggml_cl_gated_delta_net_recurrent(backend, node, &fused, 0, nullptr, 0);
+                i += skip;
+                continue;
+            }
+        }
 
         bool ok = ggml_cl_compute_forward(backend, node);
         if (!ok) {
