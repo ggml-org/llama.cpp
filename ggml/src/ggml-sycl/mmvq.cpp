@@ -2660,8 +2660,9 @@ static __dpct_inline__ float vec_dot_iq1_s_q8_1_moe(const void * __restrict__ vb
 
 struct moe_dec_iq3_s {
     using block_t = block_iq3_s;
-    static constexpr int qk = QK_K;
-    static __dpct_inline__ float dec(const block_t * __restrict__ b, int ib32, int * __restrict__ w) {
+    static constexpr int  qk      = QK_K;
+    static constexpr bool has_min = false;
+    static __dpct_inline__ float dec(const block_t * __restrict__ b, int ib32, int * __restrict__ w, float & /*m*/) {
         const uint8_t * qs = b->qs + 8 * ib32;
         const int       qh = b->qh[ib32];
 #pragma unroll
@@ -2681,8 +2682,9 @@ struct moe_dec_iq3_s {
 
 struct moe_dec_iq4_nl {
     using block_t = block_iq4_nl;
-    static constexpr int qk = QK4_NL;
-    static __dpct_inline__ float dec(const block_t * __restrict__ b, int /*ib32*/, int * __restrict__ w) {
+    static constexpr int  qk      = QK4_NL;
+    static constexpr bool has_min = false;
+    static __dpct_inline__ float dec(const block_t * __restrict__ b, int /*ib32*/, int * __restrict__ w, float & /*m*/) {
         const uint16_t * q4 = (const uint16_t *) b->qs;
 #pragma unroll
         for (int l = 0; l < 4; ++l) {
@@ -2698,13 +2700,107 @@ struct moe_dec_iq4_nl {
 
 struct moe_dec_q8_0 {
     using block_t = block_q8_0;
-    static constexpr int qk = QK8_0;
-    static __dpct_inline__ float dec(const block_t * __restrict__ b, int /*ib32*/, int * __restrict__ w) {
+    static constexpr int  qk      = QK8_0;
+    static constexpr bool has_min = false;
+    static __dpct_inline__ float dec(const block_t * __restrict__ b, int /*ib32*/, int * __restrict__ w, float & /*m*/) {
 #pragma unroll
         for (int k = 0; k < 8; ++k) {
             w[k] = get_int_from_int8(b->qs, k);
         }
         return (float) b->d;
+    }
+};
+
+// 4-byte load from a 2-byte aligned address
+static __dpct_inline__ int moe_load_int_a2(const uint8_t * p) {
+    const uint16_t * p16 = (const uint16_t *) p;
+    return (int) (p16[0] | ((uint32_t) p16[1] << 16));
+}
+
+struct moe_dec_iq4_xs {
+    using block_t = block_iq4_xs;
+    static constexpr int  qk      = QK_K;
+    static constexpr bool has_min = false;
+    static __dpct_inline__ float dec(const block_t * __restrict__ b, int ib32, int * __restrict__ w, float & /*m*/) {
+        const uint8_t * qs = b->qs + 16 * ib32;
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            int v1, v2;
+            get_int_from_table_16((uint32_t) moe_load_int_a2(qs + 4 * l), (const uint8_t *) kvalues_iq4nl, v1, v2);
+            w[l]     = v1;
+            w[l + 4] = v2;
+        }
+        const int ls = ((b->scales_l[ib32 / 2] >> 4 * (ib32 % 2)) & 0xf) | (((b->scales_h >> 2 * ib32) & 3) << 4);
+        return (float) b->d * (ls - 32);
+    }
+};
+
+static __dpct_inline__ void moe_scale_min_k4(int j, const uint8_t * q, int & sc, int & mn) {
+    if (j < 4) {
+        sc = q[j] & 63;
+        mn = q[j + 4] & 63;
+    } else {
+        sc = (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4);
+        mn = (q[j + 4] >> 4) | ((q[j] >> 6) << 4);
+    }
+}
+
+struct moe_dec_q4_k {
+    using block_t = block_q4_K;
+    static constexpr int  qk      = QK_K;
+    static constexpr bool has_min = true;
+    static __dpct_inline__ float dec(const block_t * __restrict__ b, int ib32, int * __restrict__ w, float & m) {
+        const uint8_t * qs = b->qs + 32 * (ib32 / 2);
+        const int       sh = 4 * (ib32 % 2);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            w[k] = (moe_load_int_a2(qs + 4 * k) >> sh) & 0x0F0F0F0F;
+        }
+        int sc, mn;
+        moe_scale_min_k4(ib32, b->scales, sc, mn);
+        const sycl::float2 dm = b->dm.convert<float, sycl::rounding_mode::automatic>();
+        m = -dm.y() * mn;
+        return dm.x() * sc;
+    }
+};
+
+struct moe_dec_q5_k {
+    using block_t = block_q5_K;
+    static constexpr int  qk      = QK_K;
+    static constexpr bool has_min = true;
+    static __dpct_inline__ float dec(const block_t * __restrict__ b, int ib32, int * __restrict__ w, float & m) {
+        const uint8_t * qs = b->qs + 32 * (ib32 / 2);
+        const int       sh = 4 * (ib32 % 2);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const int lo = (moe_load_int_a2(qs + 4 * k) >> sh) & 0x0F0F0F0F;
+            const int hi = ((moe_load_int_a2(b->qh + 4 * k) >> ib32) & 0x01010101) << 4;
+            w[k] = lo | hi;
+        }
+        int sc, mn;
+        moe_scale_min_k4(ib32, b->scales, sc, mn);
+        const sycl::float2 dm = b->dm.convert<float, sycl::rounding_mode::automatic>();
+        m = -dm.y() * mn;
+        return dm.x() * sc;
+    }
+};
+
+struct moe_dec_q5_1 {
+    using block_t = block_q5_1;
+    static constexpr int  qk      = QK5_1;
+    static constexpr bool has_min = true;
+    static __dpct_inline__ float dec(const block_t * __restrict__ b, int /*ib32*/, int * __restrict__ w, float & m) {
+        const uint32_t qh = (uint32_t) moe_load_int_a2(b->qh);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const int lo = (moe_load_int_a2(b->qs + 4 * (k % 4)) >> (4 * (k / 4))) & 0x0F0F0F0F;
+            const int hb = (int) (qh >> (4 * k));
+            const int hi = ((hb & 1) << 4) | ((hb & 2) << 11) | ((hb & 4) << 18) | ((hb & 8) << 25);
+            w[k] = lo | hi;
+        }
+        const sycl::float2 dm = b->dm.convert<float, sycl::rounding_mode::automatic>();
+        m = dm.y();
+        return dm.x();
     }
 };
 
@@ -2737,7 +2833,8 @@ static void mul_mat_q_moe_tiles(const char * __restrict__ vx, const char * __res
     }
     for (int sb = 0; sb < nsb; ++sb) {
         int         w[8];
-        const float dw = DEC::dec(x + sb / sub, sb % sub, w);
+        float       mw = 0.0f;
+        const float dw = DEC::dec(x + sb / sub, sb % sub, w, mw);
 #pragma unroll
         for (int r = 0; r < R; ++r) {
             if (r < nr) {
@@ -2748,7 +2845,12 @@ static void mul_mat_q_moe_tiles(const char * __restrict__ vx, const char * __res
                 for (int k = 0; k < 8; ++k) {
                     s = dpct::dp4a(w[k], q8[k], s);
                 }
-                acc[r] += dw * (float) yb->ds[0] * (float) s;
+                if constexpr (DEC::has_min) {
+                    const sycl::float2 ds = yb->ds.convert<float, sycl::rounding_mode::automatic>();
+                    acc[r] += dw * ds.x() * (float) s + mw * ds.y();
+                } else {
+                    acc[r] += dw * (float) yb->ds[0] * (float) s;
+                }
             }
         }
     }
@@ -2787,7 +2889,8 @@ static bool launch_moe_tiles_r(int R, const void * vx, const void * vy, const in
 }
 
 bool ggml_sycl_moe_tiles_supported(enum ggml_type type) {
-    return type == GGML_TYPE_IQ3_S || type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_Q8_0;
+    return type == GGML_TYPE_IQ3_S || type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_Q8_0 || type == GGML_TYPE_IQ4_XS ||
+           type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q5_1;
 }
 
 bool ggml_sycl_mul_mat_q_moe_tiles(enum ggml_type type, int R, const void * vx, const void * vy, const int32_t * tiles,
@@ -2798,6 +2901,10 @@ bool ggml_sycl_mul_mat_q_moe_tiles(enum ggml_type type, int R, const void * vx, 
         case GGML_TYPE_IQ3_S:  return launch_moe_tiles_r<moe_dec_iq3_s>(R, vx, vy, tiles, n_tiles, dst, ncols, nrows, expert_stride, row_stride, y_row_stride, dst_row_stride, stream);
         case GGML_TYPE_IQ4_NL: return launch_moe_tiles_r<moe_dec_iq4_nl>(R, vx, vy, tiles, n_tiles, dst, ncols, nrows, expert_stride, row_stride, y_row_stride, dst_row_stride, stream);
         case GGML_TYPE_Q8_0:   return launch_moe_tiles_r<moe_dec_q8_0>(R, vx, vy, tiles, n_tiles, dst, ncols, nrows, expert_stride, row_stride, y_row_stride, dst_row_stride, stream);
+        case GGML_TYPE_IQ4_XS: return launch_moe_tiles_r<moe_dec_iq4_xs>(R, vx, vy, tiles, n_tiles, dst, ncols, nrows, expert_stride, row_stride, y_row_stride, dst_row_stride, stream);
+        case GGML_TYPE_Q4_K:   return launch_moe_tiles_r<moe_dec_q4_k>(R, vx, vy, tiles, n_tiles, dst, ncols, nrows, expert_stride, row_stride, y_row_stride, dst_row_stride, stream);
+        case GGML_TYPE_Q5_K:   return launch_moe_tiles_r<moe_dec_q5_k>(R, vx, vy, tiles, n_tiles, dst, ncols, nrows, expert_stride, row_stride, y_row_stride, dst_row_stride, stream);
+        case GGML_TYPE_Q5_1:   return launch_moe_tiles_r<moe_dec_q5_1>(R, vx, vy, tiles, n_tiles, dst, ncols, nrows, expert_stride, row_stride, y_row_stride, dst_row_stride, stream);
         default: return false;
     }
 }

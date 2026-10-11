@@ -12116,7 +12116,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // 17 rows - 16 and 17 straddle the point where the upper half stops being skipped. The smaller
     // n cover the same row counts on the mat-vec path.
     // tiled MoE kernel (SYCL GGML_SYCL_MOE_TILES): tile edges at R = 4, 8, 16 and Flash Next-like shapes
-    for (ggml_type type_a : {GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_NL, GGML_TYPE_Q8_0}) {
+    for (ggml_type type_a : {GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_NL, GGML_TYPE_Q8_0, GGML_TYPE_IQ4_XS, GGML_TYPE_Q4_K,
+                             GGML_TYPE_Q5_K, GGML_TYPE_Q5_1}) {
         for (int n : {9, 15, 16, 17, 33, 64}) {
             test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 4, 4, false, 512, n, 256));
         }
@@ -13567,6 +13568,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ3_S,  GGML_TYPE_F32, 512, 10, false, 640,  n_tok, 2560));
         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ4_NL, GGML_TYPE_F32, 512, 10, false, 2560, n_tok, 640));
         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q8_0,   GGML_TYPE_F32, 512, 10, false, 2560, n_tok, 640));
+        // UD-Q4_K_XL: gate/up Q4_K 2560->640, down Q5_1 640->2560
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K,   GGML_TYPE_F32, 512, 10, false, 640,  n_tok, 2560));
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q5_1,   GGML_TYPE_F32, 512, 10, false, 2560, n_tok, 640));
     }
 
     // SWIGLU at a 27B-class FFN width, fused [gate|up] vs split operands
