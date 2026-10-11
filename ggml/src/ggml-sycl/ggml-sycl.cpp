@@ -7022,6 +7022,43 @@ static void qsa_pool_sycl(const char * a, size_t a_nb1, size_t a_nb2, const char
                          });
 }
 
+// q8_0, D % 32 == 0: 8 dims per work-item
+static void qsa_pool_q8_0_x8_sycl(const char * a, size_t a_nb1, size_t a_nb2, const char * b, size_t b_nb0,
+                                  size_t b_nb1, float * dst, int D, int64_t n_blocks, int64_t n_stream, int r,
+                                  float scale, float bias, dpct::queue_ptr stream) {
+    const int     per_row = D / 8;
+    const int64_t n       = (int64_t) per_row * n_blocks * n_stream;
+    const int64_t wg      = 128;
+    stream->parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) ((n + wg - 1) / wg * wg)), sycl::range<1>(wg)),
+                         [=](sycl::nd_item<1> it) {
+                             const int64_t i = it.get_global_id(0);
+                             if (i >= n) {
+                                 return;
+                             }
+                             const int     d0  = (int) (i % per_row) * 8;
+                             const int64_t row = i / per_row;
+                             const int64_t blk = row % n_blocks;
+                             const int64_t s   = row / n_blocks;
+                             float         acc[8];
+                             for (int j = 0; j < r; ++j) {
+                                 const int32_t      cell = *(const int32_t *) (b + (blk * r + j) * b_nb0 + s * b_nb1);
+                                 const block_q8_0 * q    = (const block_q8_0 *) (a + (size_t) cell * a_nb1 + s * a_nb2) + d0 / QK8_0;
+                                 const float        dd   = (float) q->d;
+                                 const int8_t *     qs   = q->qs + d0 % QK8_0;
+#pragma unroll
+                                 for (int t = 0; t < 8; ++t) {
+                                     const float v = dd * (float) qs[t];
+                                     acc[t]        = j == 0 ? v : acc[t] + v;
+                                 }
+                             }
+                             float * o = dst + row * D + d0;
+#pragma unroll
+                             for (int t = 0; t < 8; ++t) {
+                                 o[t] = scale * acc[t] + bias;
+                             }
+                         });
+}
+
 static void ggml_sycl_op_qsa_pool(ggml_backend_sycl_context & ctx, const ggml_tensor * sc, const sycl_qsa_pool_match & m) {
     const ggml_tensor * G = m.get_rows;
     const ggml_tensor * A = G->src[0];
@@ -7036,6 +7073,10 @@ static void ggml_sycl_op_qsa_pool(ggml_backend_sycl_context & ctx, const ggml_te
     float *       d        = (float *) sc->data;
     switch (A->type) {
         case GGML_TYPE_Q8_0:
+            if (A->ne[0] % QK8_0 == 0) {
+                qsa_pool_q8_0_x8_sycl(a, A->nb[1], A->nb[2], b, B->nb[0], B->nb[1], d, (int) A->ne[0], n_blocks, n_stream, m.r, scale, bias, ctx.stream());
+                break;
+            }
             qsa_pool_sycl<block_q8_0>(a, A->nb[1], A->nb[2], b, B->nb[0], B->nb[1], d, (int) A->ne[0], n_blocks, n_stream, m.r, scale, bias, ctx.stream());
             break;
         case GGML_TYPE_F16:
