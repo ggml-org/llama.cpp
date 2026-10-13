@@ -13048,6 +13048,19 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_flash_attn_ext(64, 64, 4, {1, 1}, 128, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0));
     test_cases.emplace_back(new test_flash_attn_ext(64, 64, 4, {1, 1}, 128, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q4_0, GGML_TYPE_F16));
     test_cases.emplace_back(new test_flash_attn_ext(72, 72, 4, {1, 1}, 96, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0));
+    // MLA-style decode: many query heads (more than one FA workgroup folds) on a single latent KV head, dense and sparse
+    for (int64_t nr2 : {64, 48, 40}) {
+        for (int64_t nb : {1, 2, 3, 4}) {
+            for (int64_t kv : {4096, 20000}) {
+                for (int64_t nkv : {0, 2048}) {
+                    for (bool vk_view : {false, true}) {
+                        test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, {nr2, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32,
+                            GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, vk_view, nkv));
+                    }
+                }
+            }
+        }
+    }
     test_cases.emplace_back(new test_flash_attn_ext(64, 64, 4, {1, 1}, 96, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F32));
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {1, 1}, 256, 1, false, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_Q4_0));
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {1, 1}, 96, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q1_0, GGML_TYPE_Q1_0));
