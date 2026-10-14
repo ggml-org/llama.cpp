@@ -355,6 +355,8 @@ struct llama_memory_hybrid_idx_context::kpool_state {
     uint32_t n_pool_real = 0;
     uint32_t n_new       = 0;
     uint32_t n_new_g     = 1; // graph size of the new pool list, stable across decode steps
+
+    bool strided = false; // see get_kpool_strided, false for the reserve graph so it sizes the gather
 };
 
 namespace {
@@ -594,6 +596,14 @@ ggml_tensor * llama_memory_hybrid_idx_context::kpool_access::gather_pooled(ggml_
     return ggml_get_rows(ctx, pooled, idxs);
 }
 
+ggml_tensor * llama_memory_hybrid_idx_context::kpool_access::view_pooled_strided(ggml_tensor * written, uint32_t kpool, int64_t n_pool) const {
+    GGML_ASSERT(written->ne[0] == pooled->ne[0] && written->nb[1] == pooled->nb[1]);
+    GGML_ASSERT((int64_t) kpool*n_pool <= written->ne[1]);
+    // [n_embd, 1, n_pool], the layout gather_pooled's result is reshaped to
+    return ggml_view_3d(ctx, written, written->ne[0], 1, n_pool,
+            written->nb[1], kpool*written->nb[1], (kpool - 1)*written->nb[1]);
+}
+
 llama_memory_hybrid_idx_context::kpool_access llama_memory_hybrid_idx_context::get_kpool_access(
         ggml_context * ctx, int32_t il, int64_t n_embd) const {
     GGML_ASSERT(mem != nullptr && mem->get_mem_idx() != nullptr);
@@ -710,6 +720,21 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
     const uint32_t n_pool_max = kv_size / kpool * idx->get_n_seq_max();
     const uint32_t bound = ubatch.n_tokens/kpool + ubatch.n_seqs_unq;
     st.n_new_g = std::max({st.n_new, 1u, std::min({bound, kpool_pad(st.n_pool_real) - 1, n_pool_max})});
+
+    // The pooled keys can be read in place when pool ip's rep cell (in set_input_kpool's order) is kpool*ip + kpool-1,
+    // and the padded pools behind them still fall inside the cache (they are masked, so any row will do).
+    st.strided = (uint64_t) kpool*kpool_pad(st.n_pool_real) <= (uint64_t) kv_size*idx->get_n_stream();
+    uint64_t ip_s = 0;
+    for (llama_seq_id s = 0; s < LLAMA_MAX_SEQ && st.strided; ++s) {
+        const auto & sq = lay.seqs[s];
+        for (size_t pi = 0; pi < sq.pools.size(); ++pi, ++ip_s) {
+            const uint64_t rep = (uint64_t) sq.strm*kv_size + sq.cells[sq.pools[pi] + kpool - 1].second;
+            if (rep != kpool*ip_s + kpool - 1) {
+                st.strided = false;
+                break;
+            }
+        }
+    }
 }
 
 const llama_memory_hybrid_idx_context::kpool_state & llama_memory_hybrid_idx_context::kpool_cur() const {
@@ -724,6 +749,10 @@ uint32_t llama_memory_hybrid_idx_context::get_n_kpool() const {
 
 uint32_t llama_memory_hybrid_idx_context::get_n_kpool_new() const {
     return kpool_cur().n_new_g;
+}
+
+bool llama_memory_hybrid_idx_context::get_kpool_strided() const {
+    return kpool_cur().strided;
 }
 
 void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,

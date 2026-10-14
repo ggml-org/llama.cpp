@@ -248,6 +248,8 @@ public:
         // The scatter mask shape follows n_kv.
         res &= n_kv              == idx->get_n_kv();
         res &= n_new             == std::max(mctx->get_n_kpool_new(), 1u);
+        // the in-place read of the pooled keys is baked into the graph
+        res &= strided           == (fused_lid && mctx->get_kpool_strided());
 
         return res;
     }
@@ -267,6 +269,8 @@ public:
     uint32_t n_new = 0;
     uint32_t n_sel = 0;
     uint32_t n_kv  = 0;
+    bool fused_lid = false;
+    bool strided   = false; // the indexer reads the pooled keys in place, see get_kpool_strided
 };
 
 llama_model_glm5_next::llm_graph_input_kpool * llama_model_glm5_next::graph::build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb) {
@@ -301,6 +305,10 @@ llama_model_glm5_next::llm_graph_input_kpool * llama_model_glm5_next::graph::bui
     ggml_build_forward_expand(gf, inp->tail_idxs);
 
     inp->n_kv = n_kv;
+    // GGML_KPOOL_GATHER=1 keeps the per-token gather (A/B and fallback)
+    static const bool gather_forced = getenv("GGML_KPOOL_GATHER") != nullptr && atoi(getenv("GGML_KPOOL_GATHER")) != 0;
+    inp->fused_lid = cparams.fused_lid && !gather_forced;
+    inp->strided   = inp->fused_lid && mctx_hyb->get_kpool_strided();
 
     // selection width: the top pools plus the optional tail, also the sparse attention bound
     {
@@ -923,9 +931,16 @@ ggml_tensor * llama_model_glm5_next::graph::build_kpool_select(
 
     // scatter the fresh pooled keys into their rep rows, then gather all n_pool of them by cell:
     // the older pools come from the rows earlier ubatches wrote
-    ggml_build_forward_expand(gf, kpool_cache.scatter_pooled(pooled_new, inp_kpool->new_pool_rep));
-    ggml_tensor * pooled = kpool_cache.gather_pooled(inp_kpool->pool_cells);
-    pooled = ggml_reshape_3d(ctx0, pooled, n_embd_indexer, 1, n_pool);
+    ggml_tensor * written = kpool_cache.scatter_pooled(pooled_new, inp_kpool->new_pool_rep);
+    ggml_build_forward_expand(gf, written);
+    ggml_tensor * pooled = nullptr;
+    if (inp_kpool->strided) {
+        // read in place (f16, no copy); viewing the scatter result orders the read after the fresh keys are written
+        pooled = kpool_cache.view_pooled_strided(written, inp_kpool->kpool, n_pool);
+    } else {
+        pooled = kpool_cache.gather_pooled(inp_kpool->pool_cells);
+        pooled = ggml_reshape_3d(ctx0, pooled, n_embd_indexer, 1, n_pool);
+    }
     cb(pooled, "indexer_pool_k", il);
 
     ggml_tensor * sel_idx = nullptr;

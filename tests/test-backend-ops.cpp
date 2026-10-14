@@ -9713,9 +9713,10 @@ struct test_lightning_indexer : public test_case {
     const int64_t nm; // ne[3] of mask
 
     const ggml_type type_K;
+    const int64_t kstride; // 0: contiguous K; else K is pool rows of a [3*hsk, kv*kstride] cache, every kstride-th row
 
     std::string vars() override {
-        return VARS_TO_STR7(hsk, nh, kv, nb, ns, nm, type_K);
+        return VARS_TO_STR8(hsk, nh, kv, nb, ns, nm, type_K, kstride);
     }
 
     double max_nmse_err() override {
@@ -9727,16 +9728,26 @@ struct test_lightning_indexer : public test_case {
         return ((2 * hsk + 2) * nh + 1) * kv * nb * ns;
     }
 
-    test_lightning_indexer(int64_t hsk = 128, int64_t nh = 64, int64_t kv = 256, int64_t nb = 128, int64_t ns = 1, int64_t nm = 1, ggml_type type_K = GGML_TYPE_F16)
-        : hsk(hsk), nh(nh), kv(kv), nb(nb), ns(ns), nm(nm), type_K(type_K) {}
+    test_lightning_indexer(int64_t hsk = 128, int64_t nh = 64, int64_t kv = 256, int64_t nb = 128, int64_t ns = 1, int64_t nm = 1, ggml_type type_K = GGML_TYPE_F16, int64_t kstride = 0)
+        : hsk(hsk), nh(nh), kv(kv), nb(nb), ns(ns), nm(nm), type_K(type_K), kstride(kstride) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hsk, nh, nb, ns);
         ggml_set_param(q);
         ggml_set_name(q, "q");
 
-        ggml_tensor * k = ggml_new_tensor_4d(ctx, type_K, hsk, 1, kv, ns);
-        ggml_set_param(k);
+        ggml_tensor * k = nullptr;
+        if (kstride > 0) {
+            GGML_ASSERT(ns == 1);
+            ggml_tensor * cache = ggml_new_tensor_2d(ctx, type_K, 3*hsk, kv*kstride);
+            ggml_set_param(cache);
+            ggml_set_name(cache, "k_cache");
+            k = ggml_view_3d(ctx, cache, hsk, 1, kv, cache->nb[1], kstride*cache->nb[1],
+                    (kstride - 1)*cache->nb[1] + ggml_row_size(type_K, 2*hsk));
+        } else {
+            k = ggml_new_tensor_4d(ctx, type_K, hsk, 1, kv, ns);
+            ggml_set_param(k);
+        }
         ggml_set_name(k, "k");
 
         ggml_tensor * w = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, nh, nb, 1, ns);
@@ -13534,6 +13545,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             }
         }
     }
+    // K read in place from the cache rows (glm5-next pooled keys), every 4th row
+    for (int kv : { 65, 1000, 4097 }) {
+        for (int bs : { 1, 3, 5, 512 }) {
+            for (int nh : { 32, 64 }) {
+                for (ggml_type type_K : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
+                    test_cases.emplace_back(new test_lightning_indexer(128, nh, kv, bs, 1, 1, type_K, 4));
+                }
+            }
+        }
+    }
 
     return test_cases;
 }
@@ -14136,6 +14157,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
             }
         }
     }
+    // glm5-next decode at 128K: gathered f32 pooled keys vs the in-place f16 view
+    test_cases.emplace_back(new test_lightning_indexer(128, 32, 32832, 1, 1, 1, GGML_TYPE_F32));
+    test_cases.emplace_back(new test_lightning_indexer(128, 32, 32832, 1, 1, 1, GGML_TYPE_F16, 4));
+    test_cases.emplace_back(new test_lightning_indexer(128, 32, 32832, 3, 1, 1, GGML_TYPE_F16, 4));
 
     // top_k_mask, Flash-Next QSA shapes: 512 pools of 4 + a 3-cell tail, and DSA shapes: 2048 cells
     for (int64_t n_kv : { 18432, 131072 }) {
