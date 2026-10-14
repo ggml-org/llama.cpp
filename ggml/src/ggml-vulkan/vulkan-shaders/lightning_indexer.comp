@@ -57,6 +57,13 @@ shared f16vec4 k_tile[BK][HEAD_SIZE / 4 + 1];
 shared f16vec4 q_tile[BT][HEAD_SIZE / 4];
 shared float   w_tile[BT];
 
+// small-batch path: every head's query for one token, and the per-part partial scores
+#define SB_MAX_HEADS  64
+#define SB_MAX_TOKENS 4
+shared f16vec4 q_all[SB_MAX_HEADS][HEAD_SIZE / 4];
+shared float   w_all[SB_MAX_HEADS];
+shared float   part_sum[TS][BK];
+
 void main() {
     const uint tid = gl_LocalInvocationID.x;
     const uint ik0 = gl_WorkGroupID.x * BK;
@@ -97,6 +104,53 @@ void main() {
 
     const uint kl = tid % BK;
     const uint tl = tid / BK;
+
+    if (n_tokens <= SB_MAX_TOKENS && n_heads <= SB_MAX_HEADS) {
+        // the key tile is complete after this barrier; each key's row goes to registers once
+        barrier();
+        f16vec4 kr[HEAD_SIZE / 4];
+        [[unroll]] for (uint c4 = 0; c4 < HEAD_SIZE / 4; ++c4) {
+            kr[c4] = k_tile[kl][c4];
+        }
+        const uint ik = ik0 + kl;
+
+        for (uint t = 0; t < n_tokens; ++t) {
+            for (uint i = tid; i < n_heads * (HEAD_SIZE / 4); i += WG_SIZE) {
+                const uint h = i / (HEAD_SIZE / 4);
+                const uint c4 = i % (HEAD_SIZE / 4);
+                const uint q_base = h * q_nb1 + t * q_nb2 + s * q_nb3 + c4 * 4;
+                q_all[h][c4] = f16vec4(vec4(q[q_base], q[q_base + 1], q[q_base + 2], q[q_base + 3]));
+            }
+            for (uint h = tid; h < n_heads; h += WG_SIZE) {
+                w_all[h] = weights[h + t * w_nb1 + s * w_nb3];
+            }
+            barrier();
+
+            // the TS invocations of a key take every TS-th head; a subgroup shares tl, so q_all reads broadcast
+            float sc = 0.0;
+            for (uint h = tl; h < n_heads; h += TS) {
+                float qk = 0.0;
+                [[unroll]] for (uint c4 = 0; c4 < HEAD_SIZE / 4; ++c4) {
+                    qk += float(dot(kr[c4], q_all[h][c4]));
+                }
+                sc += max(qk, 0.0) * w_all[h];
+            }
+            part_sum[tl][kl] = sc;
+            barrier();
+
+            if (tl == 0 && ik < n_kv) {
+                float total = 0.0;
+                [[unroll]] for (uint j = 0; j < TS; ++j) {
+                    total += part_sum[j][kl];
+                }
+                const uint mask_offset = ik + t * m_nb1 + (s % n_masks) * m_nb3;
+                dst[ik + t * d_nb1 + s * d_nb3] = total + float(mask[mask_offset]);
+            }
+            // q_all and part_sum are reused by the next token
+            barrier();
+        }
+        return;
+    }
 
     float score[TPI];
     [[unroll]] for (uint j = 0; j < TPI; ++j) {

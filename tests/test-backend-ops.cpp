@@ -13524,6 +13524,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_lightning_indexer(128, 64, kv, 32, 4, 1, type_K));
         }
     }
+    // small batches (decode, MTP verify): the <= 4-token path, ragged kv tails, 32/64 heads
+    for (int kv : { 65, 1000, 4097 }) {
+        for (int bs : { 2, 3, 4, 5 }) {
+            for (int nh : { 32, 64 }) {
+                for (ggml_type type_K : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
+                    test_cases.emplace_back(new test_lightning_indexer(128, nh, kv, bs, 1, 1, type_K));
+                }
+            }
+        }
+    }
 
     return test_cases;
 }
@@ -14115,8 +14125,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 128, 64, 1, 1, false, true)); // KDA PP-64
 
     // lightning_indexer
-    for (int kv : { 256, 4096, 65536 }) {
-        for (int bs : { 1, 512, 2048 }) {
+    for (int kv : { 256, 4096, 32768, 65536 }) {
+        for (int bs : { 1, 3, 512, 2048 }) {
             for (int nh : { 4, 32, 64 }) {
                 for (int ns : { 1, 4 }) {
                     for (ggml_type type_K : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q8_0, GGML_TYPE_Q5_1, GGML_TYPE_Q5_0, GGML_TYPE_Q4_1, GGML_TYPE_Q4_0, GGML_TYPE_IQ4_NL}) {
