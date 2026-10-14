@@ -377,6 +377,10 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
             {
                 n_fuse = ggml_metal_op_rwkv(ctx, idx);
             } break;
+        case GGML_OP_GATED_LINEAR_ATTN:
+            {
+                n_fuse = ggml_metal_op_gated_linear_attn(ctx, idx);
+            } break;
         case GGML_OP_GATED_DELTA_NET:
             {
                 n_fuse = ggml_metal_op_gated_delta_net(ctx, idx);
@@ -2077,6 +2081,41 @@ int ggml_metal_op_rwkv(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_set_bytes   (enc, (void *) &H, sizeof(H), ida++);
 
     ggml_metal_encoder_dispatch_threadgroups(enc, B * H, 1, 1, C/H, 1, 1);
+
+    return 1;
+}
+
+int ggml_metal_op_gated_linear_attn(ggml_metal_op_t ctx, int idx) {
+    ggml_tensor * op = ctx->node(idx);
+
+    ggml_metal_library_t lib = ctx->lib;
+    ggml_metal_encoder_t enc = ctx->enc;
+
+    const int64_t B = op->src[4]->ne[1];
+    const int64_t T = op->src[0]->ne[2];
+    const int64_t C = op->ne[0];
+    const int64_t H = op->src[0]->ne[1];
+    const int64_t n_seq_tokens = T / B;
+
+    const float scale = ggml_get_op_params_f32(op, 0);
+
+    auto pipeline = ggml_metal_library_get_pipeline_gated_linear_attn(lib, op);
+
+    int ida = 0;
+
+    ggml_metal_encoder_set_pipeline(enc, pipeline);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[0]), ida++);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), ida++);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[2]), ida++);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[3]), ida++);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[4]), ida++);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),         ida++);
+    ggml_metal_encoder_set_bytes   (enc, (void *) &n_seq_tokens, sizeof(n_seq_tokens), ida++);
+    ggml_metal_encoder_set_bytes   (enc, (void *) &T,            sizeof(T),            ida++);
+    ggml_metal_encoder_set_bytes   (enc, (void *) &C,            sizeof(C),            ida++);
+    ggml_metal_encoder_set_bytes   (enc, (void *) &scale,        sizeof(scale),        ida++);
+
+    ggml_metal_encoder_dispatch_threadgroups(enc, H, B, 1, op->src[0]->ne[0], 1, 1);
 
     return 1;
 }

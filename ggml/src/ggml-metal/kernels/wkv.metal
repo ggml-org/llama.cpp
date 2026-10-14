@@ -177,3 +177,76 @@ kernel void kernel_rwkv_wkv7_f32(
             + tid * head_size + i] = state[i];
     }
 }
+
+template<uint HS>
+kernel void kernel_gated_linear_attn_f32(
+    device const float * k,
+    device const float * v,
+    device const float * q,
+    device const float * g,
+    device const float * state_in,
+    device       float * dst,
+    constant int64_t & n_seq_tokens,
+    constant int64_t & T,
+    constant int64_t & C,
+    constant   float & scale,
+    uint3 tgpig[[threadgroup_position_in_grid]],
+    uint3 tpitg[[thread_position_in_threadgroup]]) {
+
+    const uint head_size = HS;
+    const int64_t head_offset = (int64_t) tgpig.x * head_size;
+    const int64_t batch_id = tgpig.y;
+    const uint tid = tpitg.x;
+
+    const int64_t state_offset = (batch_id * C + head_offset) * head_size + tid;
+
+    threadgroup float _k[head_size];
+    threadgroup float _q[head_size];
+    threadgroup float _g[head_size];
+
+    float state[head_size];
+
+    for (uint i = 0; i < head_size; i++) {
+        state[i] = state_in[state_offset + i * head_size];
+    }
+
+    const int64_t start_t = batch_id * n_seq_tokens * C + head_offset + tid;
+    const int64_t end_t = (batch_id + 1) * n_seq_tokens * C;
+
+    for (int64_t t = start_t; t < end_t; t += C) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        _k[tid] = k[t];
+        _q[tid] = q[t];
+        _g[tid] = g[t];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const float v_val = v[t];
+        float y = 0.0;
+
+        for (uint j = 0; j < head_size; j += 4) {
+            float4 k_vec = float4(_k[j], _k[j+1], _k[j+2], _k[j+3]);
+            float4 q_vec = float4(_q[j], _q[j+1], _q[j+2], _q[j+3]);
+            float4 g_vec = float4(_g[j], _g[j+1], _g[j+2], _g[j+3]);
+            float4 s_vec = float4(state[j], state[j+1], state[j+2], state[j+3]);
+
+            s_vec = s_vec * g_vec + k_vec * v_val;
+            y += dot(q_vec, s_vec);
+
+            state[j]   = s_vec[0];
+            state[j+1] = s_vec[1];
+            state[j+2] = s_vec[2];
+            state[j+3] = s_vec[3];
+        }
+
+        dst[t] = y * scale;
+    }
+
+    for (uint i = 0; i < head_size; i++) {
+        dst[T * C + state_offset + i * head_size] = state[i];
+    }
+}
+
+typedef decltype(kernel_gated_linear_attn_f32<64>) kernel_gated_linear_attn_t;
+
+template [[host_name("kernel_gated_linear_attn_f32_64")]]  kernel kernel_gated_linear_attn_t kernel_gated_linear_attn_f32<64>;
+template [[host_name("kernel_gated_linear_attn_f32_128")]] kernel kernel_gated_linear_attn_t kernel_gated_linear_attn_f32<128>;
