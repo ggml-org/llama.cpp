@@ -7793,6 +7793,42 @@ enum MoeGatingFunc {
     GATING_FUNC_SQRT_SOFTPLUS,
 };
 
+// mean over hc streams stored side by side: [n_embd * hc, n_tokens] -> [n_embd, n_tokens]
+// (Flash Next hyper-connection mix; GGML_SYCL_HC_MEAN fuses CONT + ADD chain + SCALE)
+struct test_hc_mean : public test_case {
+    const int64_t n_embd;
+    const int64_t hc;
+    const int64_t n_tokens;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "HC_MEAN";
+    }
+
+    std::string vars() override { return VARS_TO_STR3(n_embd, hc, n_tokens); }
+
+    bool run_whole_graph() override { return true; }
+
+    test_hc_mean(int64_t n_embd = 2560, int64_t hc = 4, int64_t n_tokens = 1) :
+        n_embd(n_embd), hc(hc), n_tokens(n_tokens) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd * hc, n_tokens);
+        ggml_set_name(x, "x");
+        ggml_tensor * g = ggml_scale(ctx, x, 1.0f);   // a computed tensor, like the gated streams
+        ggml_tensor * g3 = ggml_reshape_3d(ctx, g, n_embd, hc, n_tokens);
+        ggml_tensor * mixed = ggml_cont(ctx, ggml_view_2d(ctx, g3, n_embd, n_tokens, ggml_row_size(g3->type, n_embd) * hc, 0));
+        for (int64_t c = 1; c < hc; ++c) {
+            ggml_tensor * v = ggml_view_2d(ctx, g3, n_embd, n_tokens, ggml_row_size(g3->type, n_embd) * hc,
+                                           ggml_row_size(g3->type, n_embd) * c);
+            mixed = ggml_add(ctx, mixed, v);
+        }
+        mixed = ggml_scale(ctx, mixed, 1.0f / (float) hc);
+        ggml_set_name(mixed, "out");
+        return mixed;
+    }
+};
+
 struct test_topk_moe : public test_case {
     const std::array<int64_t, 4> ne;
     const int n_expert_used;
@@ -10640,6 +10676,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (auto mk : std::vector<std::pair<int, int>>{{320, 10240}, {640, 2560}, {1, 2048}, {2047, 4096}}) {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, mk.first, 1, mk.second, {1, 1}, {1, 1}));
     }
+    // hyper-connection stream mean (GGML_SYCL_HC_MEAN)
+    for (int64_t nt : {1, 4, 7, 512}) {
+        test_cases.emplace_back(new test_hc_mean(2560, 4, nt));
+    }
+    test_cases.emplace_back(new test_hc_mean(64, 2, 3));
     // small F32-weight mat-vecs (GGML_SYCL_F32_GEMV_SMALL): 1-15 rows, 1-8 columns
     for (int m : {1, 4, 15}) {
         for (int n : {1, 4, 8}) {
@@ -13655,6 +13696,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     test_cases.emplace_back(new test_lightning_indexer(128, 4, 1088, 1024, 1, 1, GGML_TYPE_F32));
     test_cases.emplace_back(new test_lightning_indexer(128, 4, 1088, 1024, 1, 1, GGML_TYPE_Q4_0));
 
+    for (int64_t nt : {1, 4}) {
+        test_cases.emplace_back(new test_hc_mean(2560, 4, nt));
+    }
     // Flash Next Q8_0 mat-vecs with few rows (GGML_SYCL_Q8_0_SPLITROW): hyper-connection down 10240 -> 320,
     // shared expert gate/up 2560 -> 640, linear-attention z 2560 -> 6144 (stays on the stock path)
     for (auto mk : std::vector<std::pair<int, int>>{{320, 10240}, {640, 2560}, {6144, 2560}}) {

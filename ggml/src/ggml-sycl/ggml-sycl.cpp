@@ -5606,6 +5606,100 @@ static bool ggml_sycl_mul_mat_glu_fused(ggml_backend_sycl_context & ctx, ggml_cg
 // Batch the run of consecutive L2_NORM siblings starting at node_idx into one launch.
 // Returns the number of extra graph nodes consumed, or 0 if the run is shorter than two
 // (the caller then runs the norm through the per-tensor kernel).
+// GGML_SYCL_HC_MEAN=1: CONT(view_0 of G) -> ADD(view_1 of G) -> ... -> ADD(view_{n-1} of G) -> SCALE as one kernel
+// (the Flash Next hyper-connection stream mean). Views are rows of the same tensor with one shared row stride, stream
+// c starting c * ne0 floats after stream 0. Every intermediate must have a single use. Returns the nodes to skip.
+static int ggml_sycl_stream_mean_fused(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph, int node_idx) {
+    static const bool on = [] { const char * e = getenv("GGML_SYCL_HC_MEAN"); return e && atoi(e) != 0; }();
+    if (!on) {
+        return 0;
+    }
+    ggml_tensor *       cont = cgraph->nodes[node_idx];
+    const ggml_tensor * v0   = cont->src[0];
+    if (cont->type != GGML_TYPE_F32 || v0 == nullptr || v0->op != GGML_OP_VIEW || v0->view_src == nullptr ||
+        v0->type != GGML_TYPE_F32 || v0->nb[0] != sizeof(float) || v0->ne[2] != 1 || v0->ne[3] != 1 ||
+        !ggml_is_contiguous(cont) || !ggml_are_same_shape(cont, v0) || !ggml_node_has_n_uses(cgraph, node_idx, 1)) {
+        return 0;
+    }
+    const ggml_tensor * G    = v0->view_src;
+    const int64_t       E    = v0->ne[0];
+    const int64_t       T    = v0->ne[1];
+    const size_t        S    = v0->nb[1];
+    const char *        base = (const char *) v0->data;
+    if (S % sizeof(float) != 0) {
+        return 0;
+    }
+
+    int                 nv    = 1;
+    const ggml_tensor * acc   = cont;
+    ggml_tensor *       scale = nullptr;
+    int                 last  = node_idx;
+    for (int j = node_idx + 1; j < cgraph->n_nodes; ++j) {
+        ggml_tensor * nj = cgraph->nodes[j];
+        if (ggml_is_empty(nj) || nj->op == GGML_OP_RESHAPE || nj->op == GGML_OP_TRANSPOSE ||
+            nj->op == GGML_OP_VIEW || nj->op == GGML_OP_PERMUTE || nj->op == GGML_OP_NONE ||
+            (nj->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+            continue;  // not a launch
+        }
+        if (nj->op == GGML_OP_ADD && nj->src[0] == acc && nj->type == GGML_TYPE_F32 && ggml_is_contiguous(nj) &&
+            ggml_are_same_shape(nj, cont)) {
+            const ggml_tensor * vj = nj->src[1];
+            if (nv >= 8 || vj == nullptr || vj->op != GGML_OP_VIEW || vj->view_src != G || vj->type != GGML_TYPE_F32 ||
+                vj->nb[0] != sizeof(float) || vj->nb[1] != S || vj->ne[0] != E || vj->ne[1] != T ||
+                (const char *) vj->data != base + (size_t) nv * E * sizeof(float) || !ggml_node_has_n_uses(cgraph, j, 1)) {
+                return 0;
+            }
+            acc = nj;
+            nv++;
+            continue;
+        }
+        if (nj->op == GGML_OP_SCALE && nj->src[0] == acc && nv >= 2 && nj->type == GGML_TYPE_F32 &&
+            ggml_is_contiguous(nj) && ggml_are_same_shape(nj, cont)) {
+            scale = nj;
+            last  = j;
+        }
+        break;
+    }
+    if (scale == nullptr) {
+        return 0;
+    }
+
+    static bool announced = false;
+    if (!announced) {
+        announced = true;
+        fprintf(stderr, "[sycl] GGML_SYCL_HC_MEAN: fused stream mean in use (first: %s, %d streams, %lld x %lld)\n",
+                scale->name, nv, (long long) E, (long long) T);
+    }
+    float sc;
+    float bias;
+    memcpy(&sc, (const float *) scale->op_params + 0, sizeof(float));
+    memcpy(&bias, (const float *) scale->op_params + 1, sizeof(float));
+    const float *  src = (const float *) base;
+    float *        dst = (float *) scale->data;
+    const int64_t  n   = E * T;
+    const int64_t  Sf  = (int64_t) (S / sizeof(float));
+    const int      nvc = nv;
+    constexpr int  WG  = 256;
+    SYCL_CHECK(ggml_sycl_set_device(ctx.device));
+    ctx.stream()->parallel_for(
+        sycl::nd_range<1>(sycl::range<1>((size_t) ((n + WG - 1) / WG) * WG), sycl::range<1>(WG)),
+        [=](sycl::nd_item<1> it) {
+            const int64_t idx = it.get_global_id(0);
+            if (idx >= n) {
+                return;
+            }
+            const int64_t t = idx / E;
+            const int64_t e = idx - t * E;
+            const float * p = src + t * Sf + e;
+            float         a = p[0];
+            for (int c = 1; c < nvc; ++c) {
+                a += p[(int64_t) c * E];
+            }
+            dst[idx] = sc * a + bias;
+        });
+    return last - node_idx;
+}
+
 static int ggml_sycl_l2_norm_batch_fused(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph, int node_idx) {
     const ggml_tensor * node = cgraph->nodes[node_idx];
     if (ggml_sycl_info().device_count != 1 || node->type != GGML_TYPE_F32 ||
@@ -7801,6 +7895,13 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
             if (gdn_nodes_to_skip > 0) {
                 ggml_sycl_op_gated_delta_net_fused_cache(*sycl_ctx, node, fused_state_cpy);
                 i += gdn_nodes_to_skip;
+                continue;
+            }
+        }
+        if (node->op == GGML_OP_CONT) {
+            const int mean_skip = ggml_sycl_stream_mean_fused(*sycl_ctx, cgraph, i);
+            if (mean_skip > 0) {
+                i += mean_skip;
                 continue;
             }
         }
