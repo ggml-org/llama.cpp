@@ -10636,6 +10636,16 @@ static const ggml_type other_types[] = {
 // Test cases for evaluation: should try to cover edge cases while using small input sizes to keep the runtime low
 static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     std::vector<std::unique_ptr<test_case>> test_cases;
+    // Q8_0 few long rows (GGML_SYCL_Q8_0_SPLITROW)
+    for (auto mk : std::vector<std::pair<int, int>>{{320, 10240}, {640, 2560}, {1, 2048}, {2047, 4096}}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, mk.first, 1, mk.second, {1, 1}, {1, 1}));
+    }
+    // small F32-weight mat-vecs (GGML_SYCL_F32_GEMV_SMALL): 1-15 rows, 1-8 columns
+    for (int m : {1, 4, 15}) {
+        for (int n : {1, 4, 8}) {
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, m, n, 10240, {1, 1}, {1, 1}));
+        }
+    }
     std::default_random_engine rng(0);
 
     // unary ops
@@ -13476,6 +13486,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                     test_cases.emplace_back(new test_topk_moe({384,  1, 1, 1}, 6, with_norm, bias_probs, gate, scale_w)); // Used by DeepSeek-V4.1
                     test_cases.emplace_back(new test_topk_moe({384,  8, 1, 1}, 6, with_norm, bias_probs, gate, scale_w));
                     test_cases.emplace_back(new test_topk_moe({384, 22, 1, 1}, 6, with_norm, bias_probs, gate, scale_w));
+                    test_cases.emplace_back(new test_topk_moe({512, 1, 1, 1}, 10, with_norm, bias_probs, gate, scale_w)); // Qwen3.8 Flash Next decode
+                    test_cases.emplace_back(new test_topk_moe({512, 4, 1, 1}, 10, with_norm, bias_probs, gate, scale_w));
+                    test_cases.emplace_back(new test_topk_moe({256, 1, 1, 1}, 8, with_norm, bias_probs, gate, scale_w));  // Qwen3.6-35B-A3B decode
                     // rows at and just past the limit where one block still covers all rows
                     test_cases.emplace_back(new test_topk_moe({32, 8, 1, 1}, 4, with_norm, bias_probs, gate, scale_w));
                     test_cases.emplace_back(new test_topk_moe({32, 8, 1, 1}, 8, with_norm, bias_probs, gate, scale_w));
@@ -13641,6 +13654,23 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     // Qwen3.8-Flash-Next pooled indexer prefill.
     test_cases.emplace_back(new test_lightning_indexer(128, 4, 1088, 1024, 1, 1, GGML_TYPE_F32));
     test_cases.emplace_back(new test_lightning_indexer(128, 4, 1088, 1024, 1, 1, GGML_TYPE_Q4_0));
+
+    // Flash Next Q8_0 mat-vecs with few rows (GGML_SYCL_Q8_0_SPLITROW): hyper-connection down 10240 -> 320,
+    // shared expert gate/up 2560 -> 640, linear-attention z 2560 -> 6144 (stays on the stock path)
+    for (auto mk : std::vector<std::pair<int, int>>{{320, 10240}, {640, 2560}, {6144, 2560}}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, mk.first, 1, mk.second, {1, 1}, {1, 1}));
+    }
+    // Flash Next small F32-weight mat-vecs: hc_inject [10240 x 4], ssm_alpha/beta [2560 x 48], router [2560 x 512]
+    for (int n : {1, 4}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 4, n, 10240, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 48, n, 2560, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 512, n, 2560, {1, 1}, {1, 1}));
+    }
+    // MoE router (fused softmax + top-k): Flash Next 512 experts top-10, 35B-A3B 256 top-8; decode and MTP rows
+    for (int rows : {1, 4}) {
+        test_cases.emplace_back(new test_topk_moe({512, rows, 1, 1}, 10, true, false, GATING_FUNC_SOFTMAX, 0.0f));
+        test_cases.emplace_back(new test_topk_moe({256, rows, 1, 1}, 8, true, false, GATING_FUNC_SOFTMAX, 0.0f));
+    }
 
     // Qwen3.8 Flash Next MoE experts (512 experts, top-10): gate/up IQ3_S 2560->640, down IQ4_NL 640->2560
     for (int n_tok : {1, 8, 512, 2048}) {

@@ -5255,10 +5255,14 @@ static bool ggml_sycl_mul_mat_f32_gemv(ggml_backend_sycl_context & ctx, const gg
         const char * e = getenv("GGML_SYCL_F32_GEMV");
         return e == nullptr || atoi(e) != 0;
     }();
+    static const bool small_rows = [] {   // 1-15 rows with one 1024-wide work-group per row
+        const char * e = getenv("GGML_SYCL_F32_GEMV_SMALL");
+        return e != nullptr && atoi(e) != 0;
+    }();
     const int64_t ny = src1->ne[1] * src1->ne[2] * src1->ne[3];
     if (!enabled || dst->op != GGML_OP_MUL_MAT || src0->type != GGML_TYPE_F32 || src1->type != GGML_TYPE_F32 ||
         dst->type != GGML_TYPE_F32 || ny > 8 || src0->ne[2] != 1 || src0->ne[3] != 1 ||
-        src0->ne[1] < 16 || src0->ne[1] >= 128 ||  // measured: only 16-127 rows beat the stock path (48x2560: 10 vs 19 us)
+        (src0->ne[1] < 16 && !(small_rows && ny == 1)) ||  /* 1-15 rows: 1 column only (4 columns: 28 vs 19 us) */ src0->ne[1] >= 128 ||  // measured: only 16-127 rows beat the stock path (48x2560: 10 vs 19 us)
         ggml_backend_buffer_is_sycl_split(src0->buffer) || !ggml_is_contiguous(src0) ||
         !ggml_is_contiguous(src1) || !ggml_is_contiguous(dst) || src0->ne[1] > INT_MAX || src0->ne[0] > INT_MAX) {
         return false;
@@ -5272,7 +5276,9 @@ static bool ggml_sycl_mul_mat_f32_gemv(ggml_backend_sycl_context & ctx, const gg
     const float * x = (const float *) src0->data;
     const float * y = (const float *) src1->data;
     float *       d = (float *) dst->data;
-    if (src0->ne[1] < 128) {
+    if (src0->ne[1] < 16) {
+        launch_mul_mat_f32_gemv<1024>(x, y, d, (int) src0->ne[0], (int) src0->ne[1], (int) ny, ctx.stream());
+    } else if (src0->ne[1] < 128) {
         launch_mul_mat_f32_gemv<256>(x, y, d, (int) src0->ne[0], (int) src0->ne[1], (int) ny, ctx.stream());
     } else {
         launch_mul_mat_f32_gemv<128>(x, y, d, (int) src0->ne[0], (int) src0->ne[1], (int) ny, ctx.stream());

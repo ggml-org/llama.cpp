@@ -1036,6 +1036,50 @@ static void mul_mat_vec_q5_1_q8_1_sycl_switch_ncols(
         vx, vy, dst, ncols, nrows, ncols_dst, stride_col_y, stride_col_dst, stream);
 }
 
+// GGML_SYCL_Q8_0_SPLITROW=1: one work-group per row (few rows, long rows), whole blocks per work-item
+template <int WG>
+static void reorder_mul_mat_vec_q8_0_q8_1_splitrow(const void * vx, const void * vy, float * dst, const int ncols,
+                                                   const int nrows, dpct::queue_ptr stream) {
+    stream->parallel_for(
+        sycl::nd_range<1>(sycl::range<1>((size_t) nrows * WG), sycl::range<1>(WG)),
+        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+            const int          row            = it.get_group(0);
+            const int          tid            = it.get_local_id(0);
+            const int          blocks_per_row = ncols / QK8_0;
+            const int8_t *     xq             = (const int8_t *) vx + (size_t) row * ncols;
+            const sycl::half * xd = (const sycl::half *) ((const char *) vx + (size_t) ncols * nrows) +
+                                    (size_t) row * blocks_per_row;
+            const int8_t *      yq = (const int8_t *) vy;
+            const sycl::half2 * yd = (const sycl::half2 *) ((const char *) vy + ncols);
+            float               acc = 0.0f;
+            for (int b = tid; b < blocks_per_row; b += WG) {
+                const sycl::int4 * xp = (const sycl::int4 *) (xq + (size_t) b * QK8_0);
+                const sycl::int4 * yp = (const sycl::int4 *) (yq + (size_t) b * QK8_0);
+                const sycl::int4   x0 = xp[0], x1 = xp[1];
+                const sycl::int4   y0 = yp[0], y1 = yp[1];
+                int                sumi = 0;
+                sumi = dpct::dp4a(x0.x(), y0.x(), sumi);
+                sumi = dpct::dp4a(x0.y(), y0.y(), sumi);
+                sumi = dpct::dp4a(x0.z(), y0.z(), sumi);
+                sumi = dpct::dp4a(x0.w(), y0.w(), sumi);
+                sumi = dpct::dp4a(x1.x(), y1.x(), sumi);
+                sumi = dpct::dp4a(x1.y(), y1.y(), sumi);
+                sumi = dpct::dp4a(x1.z(), y1.z(), sumi);
+                sumi = dpct::dp4a(x1.w(), y1.w(), sumi);
+                acc += static_cast<float>(xd[b]) * static_cast<float>(yd[b][0]) * sumi;
+            }
+            const float sum = sycl::reduce_over_group(it.get_group(), acc, sycl::plus<float>());
+            if (tid == 0) {
+                dst[row] = sum;
+            }
+        });
+}
+
+static bool ggml_sycl_q8_0_splitrow_ok(const void * vx, const void * vy, const int ncols, const int nrows) {
+    static const bool on = [] { const char * e = getenv("GGML_SYCL_Q8_0_SPLITROW"); return e && atoi(e) != 0; }();
+    return on && nrows < 2048 && ncols >= 2048 && ncols % QK8_0 == 0 && ((uintptr_t) vx % 16) == 0 &&
+           ((uintptr_t) vy % 16) == 0;
+}
 
 static void reorder_mul_mat_vec_q8_0_q8_1_sycl(const void * vx, const void * vy, float * dst, const int ncols,
                                                     const int nrows, dpct::queue_ptr stream) {
@@ -2311,6 +2355,8 @@ void ggml_sycl_op_mul_mat_vec_q(ggml_backend_sycl_context & ctx, const ggml_tens
                             src0_dd_i, src1_ddq_i, dst_dd_i, ne00, row_diff,
                             src1_ncols, stride_col_y_bytes, stride_col_dst, stream);
                         return;
+                    } else if (src1_ncols == 1 && ggml_sycl_q8_0_splitrow_ok(src0_dd_i, src1_ddq_i_bs, ne00, row_diff)) {
+                        reorder_mul_mat_vec_q8_0_q8_1_splitrow<128>(src0_dd_i, src1_ddq_i_bs, dst_dd_i_bs, ne00, row_diff, stream);
                     } else {
                         GGML_SYCL_DEBUG("Calling reorder_mul_mat_vec_q8_0_q8_1_sycl\n");
                         reorder_mul_mat_vec_q8_0_q8_1_sycl(src0_dd_i, src1_ddq_i_bs, dst_dd_i_bs, ne00, row_diff, stream);
