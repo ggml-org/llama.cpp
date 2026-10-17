@@ -4,6 +4,7 @@
 #include "llama-memory-recurrent.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cinttypes>
 
 // bad metadata must be catchable: GGML_ASSERT aborts the whole process
@@ -168,6 +169,19 @@ void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
     switch (hparams.n_layer()) {
         case 48: type = LLM_TYPE_A3B; break;
         default: type = LLM_TYPE_UNKNOWN;
+    }
+
+    // LLAMA_MTP_DRAFT_WINDOW=<tokens> (local, opt-in): a draft-only export (the MTP block alone) attends to the last
+    // <tokens> positions only. Its full attention over a long context dominated each MTP step (2F16); the main model
+    // verifies every drafted token, so this can change the acceptance rate but not the output.
+    if (hparams.n_layer_nextn > 0 && ml.get_weight("blk.0.hc_attn_norm.weight") == nullptr) {
+        const char * e = getenv("LLAMA_MTP_DRAFT_WINDOW");
+        const long   w = e ? atol(e) : 0;
+        if (w > 0) {
+            hparams.n_swa    = (uint32_t) w;
+            hparams.swa_type = LLAMA_SWA_TYPE_STANDARD;
+            LLAMA_LOG_INFO("%s: MTP draft attention window: %ld tokens (LLAMA_MTP_DRAFT_WINDOW)\n", __func__, w);
+        }
     }
 }
 
