@@ -1567,7 +1567,20 @@ void ggml_vec_dot_pq2_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const vo
 #endif
 }
 
-// PTQ1_0 x Q8_0. Base-3 trits need scalar decode; the dot itself runs AVX2.
+#if defined(__AVX2__)
+// decode 8 packed trits into int8; matches scalar ((uint8_t)(byte * mul) * 3) >> 8 - 1
+static inline void ptq1_0_decode8(const uint8_t * GGML_RESTRICT src, int mul, int8_t * GGML_RESTRICT dst) {
+    __m256i v = _mm256_cvtepu8_epi16(_mm_loadl_epi64((const __m128i *) src));
+    v = _mm256_mullo_epi16(v, _mm256_set1_epi16((short) mul));
+    v = _mm256_and_si256(v, _mm256_set1_epi16(0x00FF)); // match uint8 truncation
+    v = _mm256_mullo_epi16(v, _mm256_set1_epi16(3));
+    v = _mm256_srli_epi16(v, 8);
+    v = _mm256_sub_epi16(v, _mm256_set1_epi16(1));
+    _mm_storel_epi64((__m128i *) dst, _mm_packs_epi16(_mm256_castsi256_si128(v), _mm_setzero_si128()));
+}
+#endif
+
+// PTQ1_0 x Q8_0. Base-3 trits decoded with AVX2; the dot itself runs AVX2.
 void ggml_vec_dot_ptq1_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
     const int qk = QK_PTQ1_0;
     const int nb = n / qk;
@@ -1596,10 +1609,10 @@ void ggml_vec_dot_ptq1_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const v
             const size_t c = stages[st];
             for (; j + c <= sizeof(x->qs); j += c) {
                 for (size_t nn = 0; nn < 5; ++nn) {
-                    for (size_t m = 0; m < c; ++m) {
-                        const uint8_t v  = x[i].qs[j + m] * pow3[nn];
-                        q[o++] = (int8_t)(((uint16_t)(v * 3) >> 8) - 1);
+                    for (size_t m = 0; m < c; m += 8) {
+                        ptq1_0_decode8(x[i].qs + j + m, pow3[nn], q + o + m);
                     }
+                    o += c;
                 }
             }
         }
