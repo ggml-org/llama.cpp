@@ -8056,6 +8056,32 @@ struct test_topk_moe : public test_case {
     }
 };
 
+// GGML_SYCL_EW_FUSE patterns (Flash Next): A SCALE-SIGMOID-SCALE, B SIGMOID-MUL-ADD, C MUL-ADD with broadcast
+struct test_ew_fuse : public test_case {
+    const int     kind;
+    const int64_t ne0, ne1, ne2;
+    test_ew_fuse(int kind, int64_t ne0, int64_t ne1, int64_t ne2) : kind(kind), ne0(ne0), ne1(ne1), ne2(ne2) {}
+    std::string vars() override { return VARS_TO_STR4(kind, ne0, ne1, ne2); }
+    std::string op_desc(ggml_tensor * t) override { GGML_UNUSED(t); return "EW_FUSE"; }
+    bool run_whole_graph() override { return true; }
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        if (kind == 0) {
+            ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, ne0, ne1, ne2);
+            ggml_tensor * a = ggml_scale_bias(ctx, x, 0.73f, -0.21f);
+            ggml_tensor * g = ggml_sigmoid(ctx, a);
+            return ggml_scale_bias(ctx, g, 2.0f, 0.0f);
+        }
+        ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, ne0, ne1, ne2);
+        ggml_tensor * c = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, ne0, ne1, ne2);
+        ggml_tensor * g = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, ne1, ne2);
+        if (kind == 1) {
+            ggml_tensor * sg = ggml_sigmoid(ctx, g);
+            return ggml_add(ctx, c, ggml_mul(ctx, x, sg));
+        }
+        return ggml_add(ctx, ggml_mul(ctx, x, g), c);
+    }
+};
+
 struct test_moe_reduce : public test_case {
     const int64_t n_embd;
     const int64_t n_expert_used;
@@ -13564,6 +13590,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
     // Cover the supported boundaries, common k = 8 shapes, interleaved views and adds, and k = 16 fallback.
     test_cases.emplace_back(new test_moe_reduce(63,  2, 17));
+    for (int kind : {0, 1, 2}) {
+        test_cases.emplace_back(new test_ew_fuse(kind, 4, 1, 1));
+        test_cases.emplace_back(new test_ew_fuse(kind, 2560, 1, 2));
+        test_cases.emplace_back(new test_ew_fuse(kind, 2560, 4, 3));
+        test_cases.emplace_back(new test_ew_fuse(kind, 333, 5, 7));
+    }
     test_cases.emplace_back(new test_moe_reduce(2048, 8, 128));
     test_cases.emplace_back(new test_moe_reduce(2048, 8, 128, false, true));
     test_cases.emplace_back(new test_moe_reduce(63,   12, 33, true,  true, true));
