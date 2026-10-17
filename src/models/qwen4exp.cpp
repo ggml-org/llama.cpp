@@ -180,6 +180,10 @@ void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
         if (w > 0) {
             hparams.n_swa    = (uint32_t) w;
             hparams.swa_type = LLAMA_SWA_TYPE_STANDARD;
+            // the cache code takes the window only for layers marked SWA: the MTP block (il >= n_layer())
+            for (uint32_t il = hparams.n_layer(); il < hparams.n_layer_all; ++il) {
+                hparams.is_swa_impl[il] = 1;
+            }
             LLAMA_LOG_INFO("%s: MTP draft attention window: %ld tokens (LLAMA_MTP_DRAFT_WINDOW)\n", __func__, w);
         }
     }
