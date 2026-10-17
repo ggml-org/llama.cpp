@@ -7837,6 +7837,97 @@ static void ggml_sycl_qsa_memo_run(ggml_backend_sycl_context & ctx, const sycl_q
     }
 }
 
+// GGML_SYCL_MOE_SUM=1: MUL(experts, weights) -> n_used views -> chain of ADDs as one kernel. Returns nodes to skip.
+static int ggml_sycl_moe_weighted_sum_fused(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph, int node_idx) {
+    static const bool on = [] { const char * e = getenv("GGML_SYCL_MOE_SUM"); return e && atoi(e) != 0; }();
+    if (!on) {
+        return 0;
+    }
+    const ggml_tensor * mul = cgraph->nodes[node_idx];
+    const ggml_tensor * A   = mul->src[0];
+    const ggml_tensor * W   = mul->src[1];
+    if (mul->type != GGML_TYPE_F32 || A == nullptr || W == nullptr || A->type != GGML_TYPE_F32 ||
+        W->type != GGML_TYPE_F32 || !ggml_is_contiguous(mul) || mul->ne[3] != 1 || A->nb[0] != sizeof(float) ||
+        !ggml_are_same_shape(mul, A) || W->ne[0] != 1 || W->ne[1] != mul->ne[1] || W->ne[2] != mul->ne[2] ||
+        W->ne[3] != 1) {
+        return 0;
+    }
+    const int64_t D  = mul->ne[0];
+    const int64_t NE = mul->ne[1];
+    const int64_t T  = mul->ne[2];
+    if (NE < 2 || NE > 32 || !ggml_node_has_n_uses(cgraph, node_idx, (int32_t) NE)) {
+        return 0;
+    }
+    auto is_view_k = [&](const ggml_tensor * v, int64_t k) {
+        return v != nullptr && v->op == GGML_OP_VIEW && v->view_src == mul && v->type == GGML_TYPE_F32 &&
+               v->ne[0] == D && v->ne[1] == T && v->ne[2] == 1 && v->ne[3] == 1 && v->nb[0] == sizeof(float) &&
+               v->nb[1] == mul->nb[2] && (const char *) v->data == (const char *) mul->data + (size_t) k * mul->nb[1];
+    };
+    const ggml_tensor * acc  = nullptr;
+    int64_t             k    = 1;
+    int                 last = -1;
+    for (int j = node_idx + 1; j < cgraph->n_nodes && k < NE; ++j) {
+        const ggml_tensor * nj = cgraph->nodes[j];
+        if (ggml_is_empty(nj) || nj->op == GGML_OP_RESHAPE || nj->op == GGML_OP_TRANSPOSE ||
+            nj->op == GGML_OP_VIEW || nj->op == GGML_OP_PERMUTE || nj->op == GGML_OP_NONE ||
+            (nj->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+            continue;  // not a launch
+        }
+        if (nj->op != GGML_OP_ADD || nj->type != GGML_TYPE_F32 || !ggml_is_contiguous(nj) || nj->ne[0] != D ||
+            nj->ne[1] != T || nj->ne[2] != 1 || nj->ne[3] != 1) {
+            return 0;
+        }
+        const bool first_ok = acc == nullptr && is_view_k(nj->src[0], 0) && is_view_k(nj->src[1], 1);
+        const bool next_ok  = acc != nullptr && nj->src[0] == acc && is_view_k(nj->src[1], k);
+        if (!first_ok && !next_ok) {
+            return 0;
+        }
+        k++;
+        if (k < NE && !ggml_node_has_n_uses(cgraph, j, 1)) {
+            return 0;
+        }
+        acc  = nj;
+        last = j;
+    }
+    if (k != NE || last < 0) {
+        return 0;
+    }
+    static bool announced = false;
+    if (!announced) {
+        announced = true;
+        fprintf(stderr, "[sycl] GGML_SYCL_MOE_SUM: fused MoE weighted sum in use (first: %s, %lld experts, %lld x %lld)\n",
+                acc->name, (long long) NE, (long long) D, (long long) T);
+    }
+    const char *  a   = (const char *) A->data;
+    const char *  w   = (const char *) W->data;
+    float *       out = (float *) acc->data;
+    const size_t  a1 = A->nb[1], a2 = A->nb[2], w1 = W->nb[1], w2 = W->nb[2];
+    const int64_t n   = D * T;
+    const int     ne  = (int) NE;
+    constexpr int WG  = 256;
+    SYCL_CHECK(ggml_sycl_set_device(ctx.device));
+    ctx.stream()->parallel_for(
+        sycl::nd_range<1>(sycl::range<1>((size_t) ((n + WG - 1) / WG) * WG), sycl::range<1>(WG)),
+        [=](sycl::nd_item<1> it) {
+#pragma clang fp contract(off)
+            const int64_t idx = it.get_global_id(0);
+            if (idx >= n) {
+                return;
+            }
+            const int64_t t  = idx / D;
+            const int64_t d  = idx - t * D;
+            const char *  at = a + t * a2 + d * sizeof(float);
+            const char *  wt = w + t * w2;
+            float         s  = *(const float *) at * *(const float *) wt;
+            for (int kk = 1; kk < ne; ++kk) {
+                const float p = *(const float *) (at + kk * a1) * *(const float *) (wt + kk * w1);
+                s             = s + p;
+            }
+            out[idx] = s;
+        });
+    return last - node_idx;
+}
+
 static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * sycl_ctx, ggml_cgraph * cgraph) {
     std::unordered_set<const ggml_tensor *>                       qsa_skip;
     std::unordered_map<const ggml_tensor *, sycl_qsa_pool_match> qsa_pools;
@@ -7844,6 +7935,20 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
     std::vector<std::pair<ggml_tensor *, void *>>                 qsa_restore;
     ggml_sycl_find_qsa_memos(cgraph, qsa_skip, qsa_memos);
     ggml_sycl_find_qsa_pools(cgraph, qsa_skip, qsa_pools);
+    // GGML_SYCL_DUMP_GRAPH=1 (debug): print the first decode-sized graph of more than 200 nodes once
+    {
+        static const bool dump = getenv("GGML_SYCL_DUMP_GRAPH") != nullptr;
+        static bool       done = false;
+        if (dump && !done && cgraph->n_nodes > 40 && cgraph->n_nodes < 120) {
+            done = true;
+            for (int i = 0; i < cgraph->n_nodes && i < 400; i++) {
+                const ggml_tensor * n = cgraph->nodes[i];
+                fprintf(stderr, "[graph] %3d %-14s %-28s [%lld,%lld,%lld] <- %s%s%s\n", i, ggml_op_desc(n), n->name,
+                        (long long) n->ne[0], (long long) n->ne[1], (long long) n->ne[2],
+                        n->src[0] ? n->src[0]->name : "-", n->src[1] ? " , " : "", n->src[1] ? n->src[1]->name : "");
+            }
+        }
+    }
     // cache writes mark their cells first: fusions below may step over a SET_ROWS, and the marks are only flags
     for (int i = 0; i < cgraph->n_nodes; i++) {
         ggml_sycl_qsa_memo_note_node(*sycl_ctx, cgraph->nodes[i]);
@@ -7902,6 +8007,13 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
             const int mean_skip = ggml_sycl_stream_mean_fused(*sycl_ctx, cgraph, i);
             if (mean_skip > 0) {
                 i += mean_skip;
+                continue;
+            }
+        }
+        if (node->op == GGML_OP_MUL) {
+            const int moe_skip = ggml_sycl_moe_weighted_sum_fused(*sycl_ctx, cgraph, i);
+            if (moe_skip > 0) {
+                i += moe_skip;
                 continue;
             }
         }
