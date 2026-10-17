@@ -1193,6 +1193,8 @@ struct ggml_backend_sched {
     ggml_backend_buffer_type_t bufts[GGML_SCHED_MAX_BACKENDS];
     ggml_gallocr_t galloc;
 
+    bool aio_pending[GGML_SCHED_MAX_BACKENDS]; // GGML_SCHED_ASYNC_IO: queued device -> host reads per backend
+
     // hash map of the nodes in the graph
     struct ggml_hash_set  hash_set;
     int                 * hv_tensor_backend_ids;   // [hash_set.size]
@@ -2124,6 +2126,28 @@ static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
         return;
     }
 
+    // GGML_SCHED_ASYNC_IO=1: plain device <-> host copies without blocking waits
+    static const bool aio_env = [] { const char * e = getenv("GGML_SCHED_ASYNC_IO"); return e && atoi(e) != 0; }();
+    if (aio_env && sched->n_copies == 1 && input->buffer &&
+        ggml_backend_buffer_get_usage(input->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
+        ggml_are_same_layout(input, input_cpy)) {
+        const bool src_host = ggml_backend_buffer_is_host(input->view_src ? input->view_src->buffer : input->buffer);
+        const bool dst_host = ggml_backend_buffer_is_host(input_cpy->buffer);
+        if (!src_host && dst_host && input_backend->iface.get_tensor_async &&
+            ggml_backend_dev_type(ggml_backend_get_device(split_backend)) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+            ggml_backend_synchronize(split_backend); // CPU: no-op
+            ggml_backend_tensor_get_async(input_backend, input, input_cpy->data, 0, ggml_nbytes(input));
+            sched->aio_pending[ggml_backend_sched_backend_id(sched, input_backend)] = true;
+            return;
+        }
+        if (src_host && !dst_host && split_backend->iface.set_tensor_async &&
+            ggml_backend_dev_type(ggml_backend_get_device(input_backend)) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+            ggml_backend_synchronize(input_backend); // CPU: no-op
+            ggml_backend_tensor_set_async(split_backend, input_cpy, input->data, 0, ggml_nbytes(input));
+            return;
+        }
+    }
+
     // wait for the split backend to finish using the input before overwriting it
     if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
         ggml_backend_event_wait(split_backend, sched->events[split_backend_id][sched->cur_copy]);
@@ -2246,6 +2270,14 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             struct ggml_tensor * input = split->inputs[input_id];
             if (ggml_backend_sched_is_host_weight(input) && sched->hv_tensor_requires_copy[hash_id(input)]) {
                 ggml_backend_sched_copy_input(sched, split, input);
+            }
+        }
+
+        // GGML_SCHED_ASYNC_IO: one wait per producing backend for the queued reads
+        for (int b = 0; b < sched->n_backends; b++) {
+            if (sched->aio_pending[b]) {
+                ggml_backend_synchronize(sched->backends[b]);
+                sched->aio_pending[b] = false;
             }
         }
 
