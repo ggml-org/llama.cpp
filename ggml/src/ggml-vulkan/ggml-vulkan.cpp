@@ -8708,7 +8708,16 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
             gqa_fold--;
         }
     }
-    if (N <= 8 && qk_ratio > 1 && gqa_fold > 1 && gqa_fold <= max_gqa &&
+    // Prompt batches with a sparse mask hint (GGML_VK_FA_SPARSE_PROMPT=1, opt-in): fold the heads as for decode, so every
+    // token gets its own workgroups and the sparse gather reads only that token's selected keys (e.g. GLM-5.3's ~2K
+    // indexer picks) instead of attending densely over the whole context. Only where the sparse path will be taken.
+    static const bool sparse_prompt = [] { const char * e = getenv("GGML_VK_FA_SPARSE_PROMPT"); return e && atoi(e) != 0; }();
+    const int32_t n_kv_max_hint = mask ? ggml_get_op_params_i32(dst, 4) : 0;
+    const int64_t sp_min_ratio  = (k_type_eff == GGML_TYPE_F16 && v_type_eff == GGML_TYPE_F16) ? 2 : 16;
+    const bool    fold_sparse_prompt = sparse_prompt && N > 8 && n_kv_max_hint > 0 && !ctx->device->coopmat2 &&
+                                       getenv("GGML_VK_FA_SPARSE_DISABLE") == nullptr &&
+                                       (int64_t) KV >= std::max<int64_t>(4096, sp_min_ratio * (int64_t) n_kv_max_hint);
+    if ((N <= 8 || fold_sparse_prompt) && qk_ratio > 1 && gqa_fold > 1 && gqa_fold <= max_gqa &&
         qk_ratio * nek2 == neq2 && nek2 == nev2 && nem2 <= 1) {
         // grouped query attention - make the N dimension equal to gqa_ratio, reduce
         // workgroups proportionally in y dimension. The shader will detect gqa_ratio > 1
