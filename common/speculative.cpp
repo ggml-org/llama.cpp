@@ -2223,7 +2223,13 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     dp.result_q->emplace_back(cur_p->data, cur_p->data + cur_p->size);
                 }
 
-                if (params.n_max <= (int) result.size()) {
+                // LLAMA_MTP_NMAX_LONG_CTX / LLAMA_MTP_NMAX_LONG: a shorter draft past a context length (opt-in)
+                static const int nmax_long_ctx = std::getenv("LLAMA_MTP_NMAX_LONG_CTX") ? std::atoi(std::getenv("LLAMA_MTP_NMAX_LONG_CTX")) : 0;
+                static const int nmax_long     = std::getenv("LLAMA_MTP_NMAX_LONG")     ? std::atoi(std::getenv("LLAMA_MTP_NMAX_LONG"))     : 0;
+                const int n_max_cur = (nmax_long_ctx > 0 && nmax_long > 0 && dp.pos0 >= nmax_long_ctx)
+                        ? std::min(params.n_max, nmax_long) : params.n_max;
+
+                if (n_max_cur <= (int) result.size()) {
                     drafting[seq_id] = false;
                     n_drafting--;
                     continue;
