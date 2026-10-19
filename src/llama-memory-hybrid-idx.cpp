@@ -414,7 +414,60 @@ const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_lay
 
         sq.strm = unified ? 0 : mem_idx->get_stream(s);
 
-        if (mem_idx_stale[s] == POS_CLEAN && !sq.cells.empty() && !sp.empty() &&
+        // Pools start at the first valid token
+        auto scan = [&](const decltype(sq.cells) & cv, decltype(sq.pools) & pools, size_t j, llama_pos pos_min) {
+            if (hparams_idx.indexer_kpool_by_order) {
+                // consecutive cells in sequence order, whatever their positions
+                for (; j + kpool <= cv.size(); j += kpool) {
+                    pools.push_back((uint32_t) j);
+                }
+            } else {
+                while (j + kpool <= cv.size()) {
+                    const llama_pos p0 = cv[j].first;
+                    if ((p0 - pos_min) % (llama_pos) kpool != 0) {
+                        ++j;
+                        continue;
+                    }
+                    bool ok = true;
+                    for (uint32_t k = 1; k < kpool; ++k) {
+                        if (cv[j + k].first != p0 + (llama_pos) k) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if (ok) {
+                        pools.push_back((uint32_t) j);
+                        j += kpool;
+                    } else {
+                        ++j;
+                    }
+                }
+            }
+            return j;
+        };
+
+        // A tail edit (seq_rm from p0 on, e.g. an MTP draft rollback) leaves every cell and pool before p0 as it was:
+        // cut the layout back to p0 and append from there, instead of regrouping the whole sequence every draft round.
+        // An edit at or below pos_min stales from 0 (mem_idx_stale_pos), which still rebuilds.
+        static const bool full_rebuild = getenv("GGML_KPOOL_FULL_REBUILD") != nullptr;
+        static const bool check        = getenv("GGML_KPOOL_CHECK") != nullptr;
+        bool cut = false;
+        if (!full_rebuild && mem_idx_stale[s] != POS_CLEAN && !sq.cells.empty() && !sp.empty() &&
+                sq.pos_min == sp.begin()->first && mem_idx_stale[s] > sq.pos_min) {
+            const llama_pos ps = mem_idx_stale[s];
+            const auto it_cut = std::lower_bound(sq.cells.begin(), sq.cells.end(), ps,
+                    [](const auto & c, llama_pos p) { return c.first < p; });
+            const size_t m = (size_t) (it_cut - sq.cells.begin());
+            sq.cells.resize(m);
+            while (!sq.pools.empty() && sq.pools.back() + kpool > m) {
+                sq.pools.pop_back();
+            }
+            // rescanning from the last kept pool gives what a scan from 0 would: its windows end before the cut
+            sq.j_next = sq.pools.empty() ? 0 : sq.pools.back() + kpool;
+            cut = true;
+        }
+
+        if ((mem_idx_stale[s] == POS_CLEAN || cut) && !sq.cells.empty() && !sp.empty() &&
                 sq.pos_min == sp.begin()->first) {
             for (auto it = sp.upper_bound(sq.cells.back()); it != sp.end(); ++it) {
                 sq.cells.push_back(*it);
@@ -423,43 +476,25 @@ const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_lay
 
         // the appended tail accounts for every cell only if nothing before it was dropped, but an edit can
         // regroup a sequence without changing its cell count, so a stale sequence must rebuild regardless
-        if (sq.cells.size() != sp.size() || mem_idx_stale[s] != POS_CLEAN) {
+        if (sq.cells.size() != sp.size() || (mem_idx_stale[s] != POS_CLEAN && !cut)) {
             sq.cells.assign(sp.begin(), sp.end());
             sq.pools.clear();
             sq.j_next  = 0;
             sq.pos_min = sp.empty() ? 0 : sp.begin()->first;
         }
 
-        // Pools start at the first valid token
-        size_t j = sq.j_next;
-        if (hparams_idx.indexer_kpool_by_order) {
-            // consecutive cells in sequence order, whatever their positions
-            for (; j + kpool <= sq.cells.size(); j += kpool) {
-                sq.pools.push_back((uint32_t) j);
-            }
-        } else {
-            while (j + kpool <= sq.cells.size()) {
-                const llama_pos p0 = sq.cells[j].first;
-                if ((p0 - sq.pos_min) % (llama_pos) kpool != 0) {
-                    ++j;
-                    continue;
-                }
-                bool ok = true;
-                for (uint32_t k = 1; k < kpool; ++k) {
-                    if (sq.cells[j + k].first != p0 + (llama_pos) k) {
-                        ok = false;
-                        break;
-                    }
-                }
-                if (ok) {
-                    sq.pools.push_back((uint32_t) j);
-                    j += kpool;
-                } else {
-                    ++j;
-                }
+        sq.j_next = scan(sq.cells, sq.pools, sq.j_next, sq.pos_min);
+
+        if (check) {
+            decltype(sq.cells) ref_cells(sp.begin(), sp.end());
+            decltype(sq.pools) ref_pools;
+            const llama_pos ref_pos_min = sp.empty() ? 0 : sp.begin()->first;
+            scan(ref_cells, ref_pools, 0, ref_pos_min);
+            if (ref_cells != sq.cells || ref_pools != sq.pools || ref_pos_min != sq.pos_min) {
+                GGML_ABORT("k-pool layout check failed: seq %d, cut %d, cells %zu/%zu, pools %zu/%zu",
+                        (int) s, (int) cut, sq.cells.size(), ref_cells.size(), sq.pools.size(), ref_pools.size());
             }
         }
-        sq.j_next = j;
 
         lay.n_pool_real += (uint32_t) sq.pools.size();
     }
