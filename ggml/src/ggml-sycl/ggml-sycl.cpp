@@ -5304,6 +5304,36 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor
         return;
     }
 
+    // A verify batch of 9..256 tokens (speculative drafts longer than the MMVQ limit) on a quantized matrix would take
+    // the dequantize-to-f16 + GEMM path below, which needs an f16 copy of the whole matrix from the pool: 1-2.5 GB for
+    // the output projection, which does not fit next to a full model and aborts. Slice those batches through MMVQ
+    // instead, MMVQ_MAX_BATCH_SIZE columns at a time, for matrices whose f16 copy would be large.
+    {
+        static const bool    slice_on  = [] { const char * e = getenv("GGML_SYCL_MMVQ_SLICE"); return !e || atoi(e) != 0; }();
+        static const int64_t slice_min = [] { const char * e = getenv("GGML_SYCL_MMVQ_SLICE_MIB"); return (int64_t) (e ? atoll(e) : 256) << 20; }();
+        const int64_t ncols = src1->ne[1];
+        if (slice_on && dst->op == GGML_OP_MUL_MAT && !ggml_backend_buffer_is_sycl_split(src0->buffer) &&
+            ggml_is_quantized(src0->type) && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+            ncols > MMVQ_MAX_BATCH_SIZE && ncols <= 256 && src1->ne[2] == 1 && src1->ne[3] == 1 &&
+            ggml_is_contiguous(src1) && ggml_is_contiguous(dst) &&
+            src0->ne[0] * src0->ne[1] * (int64_t) sizeof(sycl::half) >= slice_min) {
+            for (int64_t c = 0; c < ncols; c += MMVQ_MAX_BATCH_SIZE) {
+                const int64_t n = std::min<int64_t>(MMVQ_MAX_BATCH_SIZE, ncols - c);
+                ggml_tensor s1 = *src1;
+                ggml_tensor d  = *dst;
+                s1.ne[1] = n;
+                s1.nb[2] = s1.nb[3] = s1.nb[1] * n;
+                s1.data  = (char *) src1->data + c * src1->nb[1];
+                d.ne[1]  = n;
+                d.nb[2]  = d.nb[3] = d.nb[1] * n;
+                d.data   = (char *) dst->data + c * dst->nb[1];
+                d.src[1] = &s1;
+                ggml_sycl_mul_mat(ctx, src0, &s1, &d);
+            }
+            return;
+        }
+    }
+
     const bool split = ggml_backend_buffer_is_sycl_split(src0->buffer);
     int64_t min_compute_capability = INT_MAX;
 
