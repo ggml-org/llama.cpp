@@ -240,6 +240,10 @@ static constexpr __device__ ggml_cuda_mmq_config ggml_cuda_mmq_get_config(ggml_t
     }
     return ggml_cuda_mmq_get_config_blackwell(type, J, fallback);
 #elif defined(TURING_MMA_AVAILABLE)
+    // src1 at Q4 is only used on Blackwell, mark the unused variants as invalid
+    if (prec_src1 == GGML_PREC_Q4) {
+        type = GGML_TYPE_COUNT;
+    }
     return ggml_cuda_mmq_get_config_ampere(type, J, fallback);
 #elif !defined(GGML_USE_HGGC) && !defined(GGML_USE_MUSA) && __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
     return ggml_cuda_mmq_get_config_volta(type, J, fallback);
