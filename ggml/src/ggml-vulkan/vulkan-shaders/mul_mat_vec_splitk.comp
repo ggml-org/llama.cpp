@@ -1,0 +1,88 @@
+#version 450
+
+// q8_0 x f32 mat-vec for few rows and long rows (GLM's hyper-connection mixes: m=24, k=16384).
+// The stock mat-vec gives each workgroup 1-2 whole rows, so 24 rows fill only 12-24 workgroups.
+// Here each workgroup takes one row and one chunk of chunk_blocks q8_0 blocks; partial sums go to
+// a [nchunks][nvec][nrows] buffer that split_k_reduce adds up.
+
+#extension GL_EXT_control_flow_attributes : enable
+
+#include "types.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout (binding = 0) readonly buffer A {block_q8_0_packed16 data_a[];};
+layout (binding = 1) readonly buffer B4 {vec4 data_b4[];};
+layout (binding = 2) writeonly buffer D {float data_d[];};
+
+layout (push_constant) uniform parameter {
+    uint ncols;         // k
+    uint nrows;         // m
+    uint nvec;          // columns of B, 1..8
+    uint chunk_blocks;  // q8_0 blocks per workgroup (32 values each)
+} p;
+
+#define MAX_VEC 8
+
+shared float red[MAX_VEC][64];
+
+void main() {
+    const uint chunk = gl_WorkGroupID.x;
+    const uint row   = gl_WorkGroupID.y;
+    const uint tid   = gl_LocalInvocationID.x;
+    const uint blocks_per_row = p.ncols / 32;
+
+    float acc[MAX_VEC];
+    [[unroll]] for (uint j = 0; j < MAX_VEC; j++) {
+        acc[j] = 0.0;
+    }
+
+    // two threads per block, 16 values each
+    const uint h = tid & 1;
+    for (uint bb = tid >> 1; bb < p.chunk_blocks; bb += 32) {
+        const uint blk = chunk * p.chunk_blocks + bb;
+        const uint ib  = row * blocks_per_row + blk;
+        const float d  = float(data_a[ib].d);
+
+        float a[16];
+        [[unroll]] for (uint q = 0; q < 8; q++) {
+            const i8vec2 v = unpack8(int32_t(data_a[ib].qs[h * 8 + q])).xy;
+            a[2*q]     = float(v.x);
+            a[2*q + 1] = float(v.y);
+        }
+
+        const uint col0 = blk * 32 + h * 16;
+        [[unroll]] for (uint j = 0; j < MAX_VEC; j++) {
+            if (j < p.nvec) {
+                const uint b4 = (j * p.ncols + col0) / 4;
+                float s = 0.0;
+                [[unroll]] for (uint q = 0; q < 4; q++) {
+                    const vec4 x = data_b4[b4 + q];
+                    s += a[4*q] * x.x + a[4*q + 1] * x.y + a[4*q + 2] * x.z + a[4*q + 3] * x.w;
+                }
+                acc[j] += d * s;
+            }
+        }
+    }
+
+    [[unroll]] for (uint j = 0; j < MAX_VEC; j++) {
+        if (j < p.nvec) {
+            red[j][tid] = acc[j];
+        }
+    }
+    barrier();
+    [[unroll]] for (uint s = 32; s > 0; s >>= 1) {
+        if (tid < s) {
+            [[unroll]] for (uint j = 0; j < MAX_VEC; j++) {
+                if (j < p.nvec) {
+                    red[j][tid] += red[j][tid + s];
+                }
+            }
+        }
+        barrier();
+    }
+
+    if (tid < p.nvec) {
+        data_d[chunk * (p.nrows * p.nvec) + tid * p.nrows + row] = red[tid][0];
+    }
+}

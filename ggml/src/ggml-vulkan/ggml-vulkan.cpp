@@ -3509,6 +3509,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_get_rows_back_f32, "get_rows_back_f32", get_rows_back_f32_len, get_rows_back_f32_data, "main", 3, sizeof(vk_op_binary_push_constants), {256, 1, 1}, {}, 1, true);
 
     ggml_vk_create_pipeline(device, device->pipeline_matmul_split_k_reduce, "split_k_reduce", split_k_reduce_len, split_k_reduce_data, "main", 2, 2 * sizeof(uint32_t), {256 * 4, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_mul_mat_vec_q8_0_splitk, "mul_mat_vec_q8_0_splitk", mul_mat_vec_q8_0_splitk_len, mul_mat_vec_q8_0_splitk_data, "main", 3, 4 * sizeof(uint32_t), {1, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_flash_attn_split_k_reduce, "fa_split_k_reduce", fa_split_k_reduce_len, fa_split_k_reduce_data, "main", 3, sizeof(vk_op_flash_attn_split_k_reduce_push_constants), {1, device->subgroup_size, 1}, {device->subgroup_size}, 1, true);
 
 #if defined(VK_KHR_cooperative_matrix) && defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT)
@@ -7143,6 +7144,62 @@ static bool ggml_vk_should_use_mmvq(const vk_device& device, uint32_t m, uint32_
     GGML_UNUSED(m);
 }
 
+// Split-K q8_0 mat-vec: for few output rows over long rows, where the stock mat-vec leaves most of the
+// GPU idle (GLM's hyper-connection mixes: m=24, k=16384). On the A770 5-12x faster; on the Strix Halo
+// Radeon slower, so it defaults to Intel only. GGML_VK_MV_SPLITK=0 turns it off, =1 forces it everywhere.
+static constexpr uint32_t MV_SPLITK_CHUNK_BLOCKS = 32;  // q8_0 blocks per workgroup = 1024 values
+
+static bool ggml_vk_mv_splitk_enabled(const vk_device & device) {
+    static const int mode = [] {
+        const char * e = getenv("GGML_VK_MV_SPLITK");
+        return e == nullptr ? -1 : atoi(e);
+    }();
+    return mode < 0 ? device->vendor_id == VK_VENDOR_ID_INTEL : mode != 0;
+}
+
+static bool ggml_vk_mv_splitk_eligible(const ggml_backend_vk_context * ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
+    return ggml_vk_mv_splitk_enabled(ctx->device) && ctx->num_additional_fused_ops == 0 &&
+           src0->type == GGML_TYPE_Q8_0 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+           ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst) &&
+           src0->ne[2] == 1 && src0->ne[3] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1 &&
+           src1->ne[1] >= 1 && src1->ne[1] <= 8 &&
+           src0->ne[0] % (MV_SPLITK_CHUNK_BLOCKS * 32) == 0 && src0->ne[0] >= 2 * MV_SPLITK_CHUNK_BLOCKS * 32 &&
+           src0->ne[1] <= 256;
+}
+
+static void ggml_vk_mul_mat_vec_splitk(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+    const uint32_t k = (uint32_t)src0->ne[0];
+    const uint32_t m = (uint32_t)src0->ne[1];
+    const uint32_t n = (uint32_t)src1->ne[1];
+    const uint32_t nchunks = k / (MV_SPLITK_CHUNK_BLOCKS * 32);
+    const uint64_t part_sz = (uint64_t)m * n * nchunks * sizeof(float);
+
+    if (ctx->prealloc_size_split_k < part_sz) {
+        ctx->prealloc_size_split_k = part_sz;
+        ggml_vk_preallocate_buffers(ctx, subctx);
+    }
+
+    vk_pipeline pipeline = ctx->device->pipeline_mul_mat_vec_q8_0_splitk;
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+    ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_matmul_split_k_reduce, 1);
+
+    if (ctx->prealloc_split_k_need_sync) {
+        ggml_vk_sync_buffers(ctx, subctx);
+    }
+
+    vk_subbuffer d_A = ggml_vk_tensor_subbuffer(ctx, src0);
+    vk_subbuffer d_B = ggml_vk_tensor_subbuffer(ctx, src1);
+    vk_subbuffer d_D = ggml_vk_tensor_subbuffer(ctx, dst);
+    vk_subbuffer d_P = { ctx->prealloc_split_k, 0, part_sz };
+
+    const std::array<uint32_t, 4> pc = { k, m, n, MV_SPLITK_CHUNK_BLOCKS };
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { d_A, d_B, d_P }, pc, { nchunks, m, 1 });
+    ggml_vk_sync_buffers(ctx, subctx);
+    const std::array<uint32_t, 2> pc2 = { m * n, nchunks };
+    ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_matmul_split_k_reduce, { d_P, d_D }, pc2, { m * n, 1, 1 });
+    ctx->prealloc_split_k_need_sync = true;
+}
+
 static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx, bool swap_inputs = false) {
     ggml_tensor * dst = cgraph->nodes[node_idx];
     const ggml_tensor * src0 = dst->src[swap_inputs ? 1 : 0];
@@ -7177,6 +7234,11 @@ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context&
     // ne12 and ne13 are 1. It overloads the batch_strides to hold the row strides.
     GGML_ASSERT(ne11 == 1 || ne12 * ne13 == 1);
     bool batch_n = ne11 > 1;
+
+    if (!swap_inputs && ggml_vk_mv_splitk_eligible(ctx, src0, src1, dst)) {
+        ggml_vk_mul_mat_vec_splitk(ctx, subctx, src0, src1, dst);
+        return;
+    }
 
     const bool x_non_contig = !ggml_vk_dim01_contiguous(src0);
 
