@@ -2216,10 +2216,25 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
 
     int prev_backend_id = -1;
 
+    static const bool tm_on = [] { const char * e = getenv("GGML_SCHED_TIMING"); return e && atoi(e) != 0; }();
+    static bool tm_buf_printed = false;
+    double tm_copy[GGML_SCHED_MAX_BACKENDS] = {0}, tm_comp[GGML_SCHED_MAX_BACKENDS] = {0};
+    double tm_wbytes[GGML_SCHED_MAX_BACKENDS] = {0}, tm_obytes[GGML_SCHED_MAX_BACKENDS] = {0};
+    int    tm_nsplit[GGML_SCHED_MAX_BACKENDS] = {0};
+    const int64_t tm_start = tm_on ? ggml_time_us() : 0;
+
     for (int split_id = 0; split_id < sched->n_splits; split_id++) {
         struct ggml_backend_sched_split * split = &splits[split_id];
         int split_backend_id = split->backend_id;
         ggml_backend_t split_backend = sched->backends[split_backend_id];
+        int64_t tm_t0 = 0;
+        if (tm_on) {
+            for (int b = 0; b < sched->n_backends; b++) {
+                ggml_backend_synchronize(sched->backends[b]);
+            }
+            tm_t0 = ggml_time_us();
+            tm_nsplit[split_backend_id]++;
+        }
 
         // ensure the previous split's async work has completed before we start
         // this split, the allocator may have reused buffer regions across splits
@@ -2249,6 +2264,12 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             }
         }
 
+        int64_t tm_t1 = 0;
+        if (tm_on) {
+            ggml_backend_synchronize(split_backend);
+            tm_t1 = ggml_time_us();
+            tm_copy[split_backend_id] += (tm_t1 - tm_t0) / 1e6;
+        }
         if (!sched->callback_eval) {
             enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
             if (ec != GGML_STATUS_SUCCESS) {
@@ -2288,12 +2309,57 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             }
         }
 
+        if (tm_on) {
+            ggml_backend_synchronize(split_backend);
+            tm_comp[split_backend_id] += (ggml_time_us() - tm_t1) / 1e6;
+        }
+
         // record the event of this split
         if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
             ggml_backend_event_record(sched->events[split_backend_id][sched->cur_copy], split_backend);
         }
 
         prev_backend_id = split_backend_id;
+    }
+
+    // GGML_SCHED_TIMING=2: average the small (decode) graphs, print every 64
+    static const int tm_mode = [] { const char * e = getenv("GGML_SCHED_TIMING"); return e ? atoi(e) : 0; }();
+    static double tm_acc_copy[GGML_SCHED_MAX_BACKENDS] = {0}, tm_acc_comp[GGML_SCHED_MAX_BACKENDS] = {0}, tm_acc_total = 0;
+    static int    tm_acc_split[GGML_SCHED_MAX_BACKENDS] = {0}, tm_acc_n = 0;
+    if (tm_on && tm_mode == 2) {
+        const double total = (ggml_time_us() - tm_start) / 1e6;
+        if (total < 0.3) {
+            for (int b = 0; b < sched->n_backends; b++) {
+                tm_acc_copy[b] += tm_copy[b]; tm_acc_comp[b] += tm_comp[b]; tm_acc_split[b] += tm_nsplit[b];
+            }
+            tm_acc_total += total;
+            if (++tm_acc_n == 64) {
+                fprintf(stderr, "[sched-timing] %d small graphs: %.2f ms per graph (sync after every split)\n", tm_acc_n, 1e3 * tm_acc_total / tm_acc_n);
+                for (int b = 0; b < sched->n_backends; b++) {
+                    if (tm_acc_split[b] == 0) {
+                        continue;
+                    }
+                    fprintf(stderr, "[sched-timing]   %-8s splits %5.1f | copy %6.2f ms | compute %6.2f ms per graph\n", ggml_backend_name(sched->backends[b]),
+                        (double) tm_acc_split[b] / tm_acc_n, 1e3 * tm_acc_copy[b] / tm_acc_n, 1e3 * tm_acc_comp[b] / tm_acc_n);
+                    tm_acc_copy[b] = tm_acc_comp[b] = 0; tm_acc_split[b] = 0;
+                }
+                tm_acc_total = 0; tm_acc_n = 0;
+            }
+        }
+    }
+    if (tm_on && tm_mode != 2) {
+        const double total = (ggml_time_us() - tm_start) / 1e6;
+        if (total > 0.3) {
+            fprintf(stderr, "[sched-timing] graph %.3f s, %d splits\n", total, sched->n_splits);
+            for (int b = 0; b < sched->n_backends; b++) {
+                if (tm_nsplit[b] == 0) {
+                    continue;
+                }
+                fprintf(stderr, "[sched-timing]   %-8s splits %4d | copy %.3f s: weights %.2f GB (%.1f GB/s), other %.1f MB | compute %.3f s\n",
+                    ggml_backend_name(sched->backends[b]), tm_nsplit[b], tm_copy[b], tm_wbytes[b] / 1e9,
+                    tm_copy[b] > 0 ? tm_wbytes[b] / 1e9 / tm_copy[b] : 0.0, tm_obytes[b] / 1e6, tm_comp[b]);
+            }
+        }
     }
 
     return GGML_STATUS_SUCCESS;

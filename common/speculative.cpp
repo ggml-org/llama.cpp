@@ -3044,7 +3044,8 @@ common_params common_base_params_to_speculative(const common_params & params) {
         // (the device list is null-terminated, so a single device means size 2)
         const size_t n_devs = std::count_if(params_spec.devices.begin(), params_spec.devices.end(),
                 [](ggml_backend_dev_t d) { return d != nullptr; });
-        if (n_devs == 1) {
+        // same for a draft kept off the GPUs (-devd none): an inherited -sm tensor with no devices fails to load
+        if (n_devs == 1 || (n_devs == 0 && !params_spec.devices.empty())) {
             result.split_mode = LLAMA_SPLIT_MODE_LAYER;
         }
 

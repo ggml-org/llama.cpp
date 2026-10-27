@@ -625,6 +625,29 @@ namespace dpct
         out = prop;
     }
 
+    /// GGML_SYCL_SHARED_CONTEXT=1: one SYCL context for all GPUs of the platform, so device memory of one GPU
+    /// can be the target or source of a peer copy issued on another GPU's queue (tensor-split all-reduce).
+    inline bool shared_context_enabled() {
+        static const bool on = [] {
+            const char * e = std::getenv("GGML_SYCL_SHARED_CONTEXT");
+            return e != nullptr && std::atoi(e) != 0;
+        }();
+        return on;
+    }
+    inline sycl::context shared_gpu_context(const sycl::device & dev) {
+        static std::mutex m;
+        static std::vector<std::pair<sycl::platform, sycl::context>> ctxs;
+        std::lock_guard<std::mutex> lock(m);
+        const sycl::platform plat = dev.get_platform();
+        for (auto & pc : ctxs) {
+            if (pc.first == plat) {
+                return pc.second;
+            }
+        }
+        ctxs.emplace_back(plat, sycl::context(plat.get_devices(sycl::info::device_type::gpu)));
+        return ctxs.back().second;
+    }
+
     /// dpct device extension
     class device_ext : public sycl::device {
       typedef std::mutex mutex_type;
@@ -806,7 +829,21 @@ namespace dpct
         if (enable_exception_handler) {
           eh = exception_handler;
         }
-        _queues.push_back(sycl::queue(
+        if (getenv("GGML_SYCL_QUEUE_PROFILING") != nullptr) {   // GPU timestamps on events (GGML_SYCL_OP_TIMING=3)
+          _queues.push_back(shared_context_enabled() && is_gpu() ?
+              sycl::queue(shared_gpu_context(*this), *this, eh,
+                          sycl::property_list(sycl::property::queue::enable_profiling(), properties...)) :
+              sycl::queue(*this, eh, sycl::property_list(sycl::property::queue::enable_profiling(), properties...)));
+          return _queues.back();
+        }
+        _queues.push_back(shared_context_enabled() && is_gpu() ?
+            sycl::queue(shared_gpu_context(*this), *this, eh,
+            sycl::property_list(
+#ifdef DPCT_PROFILING_ENABLED
+                sycl::property::queue::enable_profiling(),
+#endif
+                properties...)) :
+            sycl::queue(
             *this, eh,
             sycl::property_list(
 #ifdef DPCT_PROFILING_ENABLED
@@ -825,7 +862,21 @@ namespace dpct
         if (enable_exception_handler) {
           eh = exception_handler;
         }
-        _queues.push_back(sycl::queue(
+        if (getenv("GGML_SYCL_QUEUE_PROFILING") != nullptr) {   // GPU timestamps on events (GGML_SYCL_OP_TIMING=3)
+          _queues.push_back(shared_context_enabled() && device.is_gpu() ?
+              sycl::queue(shared_gpu_context(device), device, eh,
+                          sycl::property_list(sycl::property::queue::enable_profiling(), properties...)) :
+              sycl::queue(device, eh, sycl::property_list(sycl::property::queue::enable_profiling(), properties...)));
+          return _queues.back();
+        }
+        _queues.push_back(shared_context_enabled() && device.is_gpu() ?
+            sycl::queue(shared_gpu_context(device), device, eh,
+                        sycl::property_list(
+#ifdef DPCT_PROFILING_ENABLED
+                            sycl::property::queue::enable_profiling(),
+#endif
+                            properties...)) :
+            sycl::queue(
             device, eh,
                         sycl::property_list(
 #ifdef DPCT_PROFILING_ENABLED

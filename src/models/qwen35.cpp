@@ -1,6 +1,8 @@
 #include "models.h"
 #include "llama-memory-recurrent.h"
 
+#include <cstdlib>
+
 void llama_model_qwen35::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,       hparams.f_norm_rms_eps);
     ml.get_key_or_arr(LLM_KV_ROPE_DIMENSION_SECTIONS,    hparams.rope_sections, 4, true);
@@ -27,6 +29,23 @@ void llama_model_qwen35::load_arch_hparams(llama_model_loader & ml) {
         case 32: type = hparams.n_embd == 2560 ? LLM_TYPE_4B : LLM_TYPE_9B; break;
         case 64: type = LLM_TYPE_27B; break;
         default: type = LLM_TYPE_UNKNOWN;
+    }
+
+    // LLAMA_MTP_DRAFT_WINDOW=<tokens> (local, opt-in): a draft-only export (the MTP block alone) attends to the last
+    // <tokens> positions only. The main model verifies every drafted token, so this can change the acceptance rate but
+    // not the output. Same as the Flash Next fork's qwen4exp (2F16).
+    if (hparams.n_layer_nextn > 0 && ml.get_weight("blk.0.attn_norm.weight") == nullptr) {
+        const char * e = getenv("LLAMA_MTP_DRAFT_WINDOW");
+        const long   w = e ? atol(e) : 0;
+        if (w > 0) {
+            hparams.n_swa    = (uint32_t) w;
+            hparams.swa_type = LLAMA_SWA_TYPE_STANDARD;
+            // the cache code takes the window only for layers marked SWA: the MTP block (il >= n_layer())
+            for (uint32_t il = hparams.n_layer(); il < hparams.n_layer_all; ++il) {
+                hparams.is_swa_impl[il] = 1;
+            }
+            LLAMA_LOG_INFO("%s: MTP draft attention window: %ld tokens (LLAMA_MTP_DRAFT_WINDOW)\n", __func__, w);
+        }
     }
 }
 
@@ -565,7 +584,10 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
     ggml_tensor * inp_pos     = build_inp_pos();
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 
-    auto * inp_attn = build_attn_inp_kv();
+    // LLAMA_MTP_DRAFT_WINDOW: a windowed draft model gets the SWA cache and its input
+    const bool mtp_swa = hparams.swa_type != LLAMA_SWA_TYPE_NONE;
+    llm_graph_input_attn_kv      * inp_attn      = mtp_swa ? nullptr : build_attn_inp_kv();
+    llm_graph_input_attn_kv_iswa * inp_attn_iswa = mtp_swa ? build_attn_inp_kv_iswa() : nullptr;
 
     ggml_tensor * h_norm = build_norm(h_embd, layer.nextn.hnorm, nullptr, LLM_NORM_RMS, il);
     cb(h_norm, "mtp_hnorm", il);
@@ -620,7 +642,11 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
     const float kq_scale = hparams.f_attention_scale == 0.0f
             ? 1.0f / sqrtf(float(n_embd_head)) : hparams.f_attention_scale;
 
-    cur = build_attn(inp_attn,
+    cur = mtp_swa
+        ? build_attn(inp_attn_iswa,
+            nullptr, nullptr, nullptr,
+            Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il)
+        : build_attn(inp_attn,
             nullptr, nullptr, nullptr,
             Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
     cb(cur, "mtp_attn_pregate", il);

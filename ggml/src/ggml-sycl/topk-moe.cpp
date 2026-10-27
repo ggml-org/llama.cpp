@@ -1,4 +1,5 @@
 #include <cfloat>
+#include <cstdlib>
 #include <initializer_list>
 #include <vector>
 
@@ -86,7 +87,7 @@ static inline void sigmoid_warp_inplace(float (&vals)[experts_per_thread], const
     It is intended as a fusion of the softmax->top-k->get_rows pipeline for MoE models.
     One sub-group handles one row/token, mirroring topk_moe_cuda's one-warp-per-row layout.
 */
-template <int n_experts>
+template <int n_experts, bool v2>
 static void topk_moe_kernel(const float * __restrict__ logits,
                             float * __restrict__       weights,
                             int32_t * __restrict__     ids,
@@ -170,11 +171,24 @@ static void topk_moe_kernel(const float * __restrict__ logits,
             }
         }
 
-        if ((max_expert & (WARP_SIZE - 1)) == lane) {
-            wt[max_expert / WARP_SIZE] = -INFINITY;
-        }
-        if ((k & (WARP_SIZE - 1)) == lane) {
-            output_weights[k / WARP_SIZE] = max_val;
+        if constexpr (v2) {
+            // compile-time indices only: keeps wt[] and output_weights[] in registers
+#pragma unroll
+            for (int i = 0; i < experts_per_thread; i++) {
+                if (max_expert == lane + i * WARP_SIZE) {
+                    wt[i] = -INFINITY;
+                }
+                if (k == lane + i * WARP_SIZE) {
+                    output_weights[i] = max_val;
+                }
+            }
+        } else {
+            if ((max_expert & (WARP_SIZE - 1)) == lane) {
+                wt[max_expert / WARP_SIZE] = -INFINITY;
+            }
+            if ((k & (WARP_SIZE - 1)) == lane) {
+                output_weights[k / WARP_SIZE] = max_val;
+            }
         }
         if ((max_expert & (WARP_SIZE - 1)) == lane) {
             ids[k] = max_expert;
@@ -212,10 +226,20 @@ static void launch_topk_moe(queue_ptr stream, const float * logits, float * weig
                             int n_expert_used, float clamp_val, float scale_val, const topk_moe_config & config) {
     const sycl::range<1> block_dims(WARP_SIZE);
     const sycl::range<1> block_nums(n_rows);
+    static const bool v2 = [] { const char * e = getenv("GGML_SYCL_TOPK_MOE_V2"); return e && atoi(e) != 0; }();
+    if (v2) {
+        stream->parallel_for(sycl::nd_range<1>(block_nums * block_dims, block_dims),
+                             [=](sycl::nd_item<1> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+                                 topk_moe_kernel<n_experts, true>(logits, weights, ids, n_rows, n_expert_used,
+                                                                  clamp_val, scale_val, config);
+                                 GGML_UNUSED(item_ct1);
+                             });
+        return;
+    }
     stream->parallel_for(sycl::nd_range<1>(block_nums * block_dims, block_dims),
                          [=](sycl::nd_item<1> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
-                             topk_moe_kernel<n_experts>(logits, weights, ids, n_rows, n_expert_used, clamp_val,
-                                                        scale_val, config);
+                             topk_moe_kernel<n_experts, false>(logits, weights, ids, n_rows, n_expert_used, clamp_val,
+                                                               scale_val, config);
                              GGML_UNUSED(item_ct1);
                          });
 }

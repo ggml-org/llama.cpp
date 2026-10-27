@@ -61,6 +61,17 @@ static __dpct_inline__ float vec_dot_iq1_s_q8_1_moe(const void * __restrict__ vb
 // every row count, so it does not consult this threshold.
 static constexpr int Q4_K_MMVQ_ROW_PAIR_MIN_NROWS = 6272;
 
+// Running-sum budget per work-item for the Q4_K multi-column kernels (GGML_SYCL_MMVQ_MAX_ACC, default 6; 0 = off).
+// Measured on an Arc A770 (m=4096, k=14336, us/run): 3 cols x 2 rows 156, 4 x 2 607, 5 x 1 243, 8 x 1 2060: past
+// ~6 sums the kernel spills. Within the budget a launch uses one row per sub-group, larger ones are split by columns.
+static int ggml_sycl_mmvq_max_acc() {
+    static const int v = [] {
+        const char * e = getenv("GGML_SYCL_MMVQ_MAX_ACC");
+        return e ? atoi(e) : 6;
+    }();
+    return v;
+}
+
 template <typename reorder_vec_dot_q_sycl>
 static void mul_mat_vec_q_reorder(const void * __restrict__ vx, const void * __restrict__ vy, float * __restrict__ dst,
                                   const int ncols, const int nrows, const sycl::nd_item<3> & nd_item) {
@@ -1428,6 +1439,180 @@ static void mul_mat_vec_q4_K_q8_1_sycl_switch_ncols(
 }
 
 
+// Q4_K GEMV v2 (GGML_SYCL_Q4K_V2=1; fa27-speed). The v1 kernels give each lane 8 bytes of codes per step and load
+// the activations again per column with 4-byte loads, so on the A770 they are load-issue bound: 2 columns or the
+// fused gate/up cost about twice one column. Here each lane takes 64 contiguous weights of its row per step (32 bytes
+// of codes = one Q4_K sub-block pair) and the 64 matching activation bytes: a step is 2 + 4 wide loads and 16 dp4a
+// per column, and 16 lanes cover 1024 weights. One sub-group per row; with glu, the gate row shares the activations.
+static int ggml_sycl_q4k_v2() {
+    static const int v = [] { const char * e = getenv("GGML_SYCL_Q4K_V2"); return e ? atoi(e) : 0; }();
+    return v;
+}
+
+struct q4k_v2_unit {
+    int   q[8];      // 32 bytes of codes: low nibbles = sub-block 2g, high nibbles = sub-block 2g+1
+    float sc_lo, m_lo, sc_hi, m_hi;
+    float d, dmin;
+};
+
+__dpct_inline__ static q4k_v2_unit q4k_v2_load(const uint8_t * __restrict__ base, const size_t scales_off,
+                                               const size_t dm_off, const int ib, const int g) {
+    q4k_v2_unit u;
+    const sycl::vec<int, 4> * qp = (const sycl::vec<int, 4> *) (base + (size_t) ib * (QK_K / 2) + 32 * g);
+    const sycl::vec<int, 4>   q0 = qp[0];
+    const sycl::vec<int, 4>   q1 = qp[1];
+    u.q[0] = q0[0]; u.q[1] = q0[1]; u.q[2] = q0[2]; u.q[3] = q0[3];
+    u.q[4] = q1[0]; u.q[5] = q1[1]; u.q[6] = q1[2]; u.q[7] = q1[3];
+
+    const uint32_t * sp = (const uint32_t *) (base + scales_off + (size_t) ib * K_SCALE_SIZE);
+    const uint32_t   s0 = sp[0], s1 = sp[1], s2 = sp[2];
+    auto byte = [&](int i) -> uint32_t {
+        const uint32_t w = i < 4 ? s0 : (i < 8 ? s1 : s2);
+        return (w >> (8 * (i & 3))) & 0xFF;
+    };
+    // get_scale_min_k4 for sub-blocks j = 2g and 2g + 1
+    auto scale_min = [&](int j, float & sc, float & m) {
+        if (j < 4) {
+            sc = (float) (byte(j) & 63);
+            m  = (float) (byte(j + 4) & 63);
+        } else {
+            sc = (float) ((byte(j + 4) & 0xF) | ((byte(j - 4) >> 6) << 4));
+            m  = (float) ((byte(j + 4) >> 4) | ((byte(j) >> 6) << 4));
+        }
+    };
+    scale_min(2 * g, u.sc_lo, u.m_lo);
+    scale_min(2 * g + 1, u.sc_hi, u.m_hi);
+
+    const sycl::half2 dm = *(const sycl::half2 *) (base + dm_off + (size_t) ib * sizeof(sycl::half2));
+    u.d    = (float) dm[0];
+    u.dmin = (float) dm[1];
+    return u;
+}
+
+// one unit against one column's activations: a[0..7] = q8 block 2g (low), a[8..15] = q8 block 2g+1 (high)
+__dpct_inline__ static float q4k_v2_dot(const q4k_v2_unit & u, const int * a, const int s_lo, const int s_hi,
+                                        const float d8_lo, const float d8_hi) {
+    int dlo = 0, dhi = 0;
+#pragma unroll
+    for (int t = 0; t < 8; ++t) {
+        dlo = ggml_sycl_dp4a(u.q[t] & 0x0F0F0F0F, a[t], dlo);
+        dhi = ggml_sycl_dp4a((u.q[t] >> 4) & 0x0F0F0F0F, a[8 + t], dhi);
+    }
+    return u.d * (d8_lo * u.sc_lo * (float) dlo + d8_hi * u.sc_hi * (float) dhi) -
+           u.dmin * (d8_lo * u.m_lo * (float) s_lo + d8_hi * u.m_hi * (float) s_hi);
+}
+
+template <int ncols_dst, bool glu>
+static void mul_mat_vec_q4_k_v2(const void * __restrict__ vx, const void * __restrict__ vgate,
+                                const void * __restrict__ vy, float * __restrict__ dst, const int ncols,
+                                const int nrows, const int stride_col_y_bytes, const int stride_col_dst,
+                                const ggml_glu_op glu_op, const sycl::nd_item<3> & nd_item) {
+    const auto sg   = nd_item.get_sub_group();
+    const int  lane = sg.get_local_linear_id();
+    const int  row  = nd_item.get_group_linear_id() * sg.get_group_linear_range() + sg.get_group_linear_id();
+    if (row >= nrows) {
+        return;
+    }
+    const int    blocks_per_row = ncols / QK_K;
+    const size_t nblocks        = (size_t) nrows * blocks_per_row;
+    const size_t scales_off     = nblocks * (QK_K / 2);
+    const size_t dm_off         = scales_off + nblocks * K_SCALE_SIZE;
+    const int    g              = lane % 4;
+
+    float acc[ncols_dst];
+    [[maybe_unused]] float accg[glu ? ncols_dst : 1];
+#pragma unroll
+    for (int c = 0; c < ncols_dst; ++c) {
+        acc[c] = 0.0f;
+        if constexpr (glu) {
+            accg[c] = 0.0f;
+        }
+    }
+
+    for (int b = lane / 4; b < blocks_per_row; b += WARP_SIZE / 4) {
+        const int ib = row * blocks_per_row + b;
+        const q4k_v2_unit wu = q4k_v2_load((const uint8_t *) vx, scales_off, dm_off, ib, g);
+        [[maybe_unused]] q4k_v2_unit wg;
+        if constexpr (glu) {
+            wg = q4k_v2_load((const uint8_t *) vgate, scales_off, dm_off, ib, g);
+        }
+        const int k0 = b * QK_K + 64 * g;
+#pragma unroll
+        for (int c = 0; c < ncols_dst; ++c) {
+            const char *              yc = (const char *) vy + (size_t) c * stride_col_y_bytes;
+            const sycl::vec<int, 4> * ap = (const sycl::vec<int, 4> *) (yc + k0);
+            int a[16];
+#pragma unroll
+            for (int v = 0; v < 4; ++v) {
+                const sycl::vec<int, 4> t = ap[v];
+                a[4 * v + 0] = t[0]; a[4 * v + 1] = t[1]; a[4 * v + 2] = t[2]; a[4 * v + 3] = t[3];
+            }
+            const sycl::half2 * ds = (const sycl::half2 *) (yc + ncols) + k0 / QK8_1;
+            const float d8_lo = (float) ds[0][0];
+            const float d8_hi = (float) ds[1][0];
+            int s_lo = 0, s_hi = 0;
+#pragma unroll
+            for (int t = 0; t < 8; ++t) {
+                s_lo = ggml_sycl_dp4a(0x01010101, a[t], s_lo);
+                s_hi = ggml_sycl_dp4a(0x01010101, a[8 + t], s_hi);
+            }
+            acc[c] += q4k_v2_dot(wu, a, s_lo, s_hi, d8_lo, d8_hi);
+            if constexpr (glu) {
+                accg[c] += q4k_v2_dot(wg, a, s_lo, s_hi, d8_lo, d8_hi);
+            }
+        }
+    }
+
+#pragma unroll
+    for (int c = 0; c < ncols_dst; ++c) {
+        float sum = sycl::reduce_over_group(sg, acc[c], std::plus<>());
+        if constexpr (glu) {
+            const float gate = sycl::reduce_over_group(sg, accg[c], std::plus<>());
+            sum *= glu_op == GGML_GLU_OP_SWIGLU ? op_silu(gate) : op_gelu(gate);
+        }
+        if (sg.leader()) {
+            dst[(size_t) c * stride_col_dst + row] = sum;
+        }
+    }
+}
+
+template <int ncols_dst, bool glu>
+static void launch_mul_mat_vec_q4_k_v2(const void * vx, const void * vgate, const void * vy, float * dst,
+                                       const int ncols, const int nrows, const int stride_col_y_bytes,
+                                       const int stride_col_dst, const ggml_glu_op glu_op, dpct::queue_ptr stream) {
+    GGML_ASSERT(ncols % QK_K == 0);
+    constexpr size_t     num_subgroups = WARP_SIZE;
+    const int            block_num_y   = ceil_div(nrows, (int) num_subgroups);
+    const sycl::range<3> block_nums(1, 1, block_num_y);
+    const sycl::range<3> block_dims(1, 1, num_subgroups * WARP_SIZE);
+    stream->submit([&](sycl::handler & cgh) {
+        cgh.parallel_for(sycl::nd_range<3>(block_nums * block_dims, block_dims),
+                         [=](sycl::nd_item<3> nd_item) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+                             mul_mat_vec_q4_k_v2<ncols_dst, glu>(vx, vgate, vy, dst, ncols, nrows, stride_col_y_bytes,
+                                                                 stride_col_dst, glu_op, nd_item);
+                         });
+    });
+}
+
+// false: not handled (more than 8 columns)
+template <bool glu>
+static bool dispatch_mul_mat_vec_q4_k_v2(const void * vx, const void * vgate, const void * vy, float * dst,
+                                         const int ncols, const int nrows, const int ncols_dst,
+                                         const int stride_col_y_bytes, const int stride_col_dst,
+                                         const ggml_glu_op glu_op, dpct::queue_ptr stream) {
+    switch (ncols_dst) {
+        case 1: launch_mul_mat_vec_q4_k_v2<1, glu>(vx, vgate, vy, dst, ncols, nrows, stride_col_y_bytes, stride_col_dst, glu_op, stream); return true;
+        case 2: launch_mul_mat_vec_q4_k_v2<2, glu>(vx, vgate, vy, dst, ncols, nrows, stride_col_y_bytes, stride_col_dst, glu_op, stream); return true;
+        case 3: launch_mul_mat_vec_q4_k_v2<3, glu>(vx, vgate, vy, dst, ncols, nrows, stride_col_y_bytes, stride_col_dst, glu_op, stream); return true;
+        case 4: launch_mul_mat_vec_q4_k_v2<4, glu>(vx, vgate, vy, dst, ncols, nrows, stride_col_y_bytes, stride_col_dst, glu_op, stream); return true;
+        case 5: launch_mul_mat_vec_q4_k_v2<5, glu>(vx, vgate, vy, dst, ncols, nrows, stride_col_y_bytes, stride_col_dst, glu_op, stream); return true;
+        case 6: launch_mul_mat_vec_q4_k_v2<6, glu>(vx, vgate, vy, dst, ncols, nrows, stride_col_y_bytes, stride_col_dst, glu_op, stream); return true;
+        case 7: launch_mul_mat_vec_q4_k_v2<7, glu>(vx, vgate, vy, dst, ncols, nrows, stride_col_y_bytes, stride_col_dst, glu_op, stream); return true;
+        case 8: launch_mul_mat_vec_q4_k_v2<8, glu>(vx, vgate, vy, dst, ncols, nrows, stride_col_y_bytes, stride_col_dst, glu_op, stream); return true;
+        default: return false;
+    }
+}
+
 static void reorder_mul_mat_vec_q4_k_q8_1_sycl(const void * vx, const void * vy, float * dst, const int ncols,
     const int nrows, dpct::queue_ptr stream) {
     GGML_ASSERT(ncols % QK_K == 0);
@@ -1486,8 +1671,45 @@ static void reorder_mul_mat_vec_q4_k_q8_1_sycl_switch_ncols(
         const int ncols, const int nrows, const int ncols_dst,
         const int stride_col_y_bytes, const int stride_col_dst,
         dpct::queue_ptr stream) {
+    if (ggml_sycl_q4k_v2() && (ncols_dst > 1 || ggml_sycl_q4k_v2() == 2) &&
+        dispatch_mul_mat_vec_q4_k_v2<false>(vx, nullptr, vy, dst, ncols, nrows, ncols_dst, stride_col_y_bytes,
+                                            stride_col_dst, GGML_GLU_OP_SWIGLU, stream)) {
+        return;
+    }
+    const int max_acc = ggml_sycl_mmvq_max_acc();
+    if (max_acc > 0 && ncols_dst > 1) {
+        if (ncols_dst > max_acc) {
+            // split by columns: each part reads the weights again, but stays in registers
+            const int a = (ncols_dst + 1) / 2;
+            reorder_mul_mat_vec_q4_k_q8_1_sycl_switch_ncols(vx, vy, dst, ncols, nrows, a, stride_col_y_bytes,
+                                                            stride_col_dst, stream);
+            reorder_mul_mat_vec_q4_k_q8_1_sycl_switch_ncols(vx, (const char *) vy + (size_t) a * stride_col_y_bytes,
+                                                            dst + (size_t) a * stride_col_dst, ncols, nrows,
+                                                            ncols_dst - a, stride_col_y_bytes, stride_col_dst, stream);
+            return;
+        }
+        if (2 * ncols_dst > max_acc) {
+            // two rows per sub-group would exceed the budget: one row
+            switch (ncols_dst) {
+                case 4: reorder_mul_mat_vec_q4_k_q8_1_sycl_ncols_impl<4, 1>(vx, vy, dst, ncols, nrows, stride_col_y_bytes, stride_col_dst, stream); return;
+                case 5: reorder_mul_mat_vec_q4_k_q8_1_sycl_ncols_impl<5, 1>(vx, vy, dst, ncols, nrows, stride_col_y_bytes, stride_col_dst, stream); return;
+                case 6: reorder_mul_mat_vec_q4_k_q8_1_sycl_ncols_impl<6, 1>(vx, vy, dst, ncols, nrows, stride_col_y_bytes, stride_col_dst, stream); return;
+                default: break;   // 1..3 columns keep their tuned variants (3 x 2 = 6 fits)
+            }
+        }
+    }
     switch (ncols_dst) {
-        case 1: reorder_mul_mat_vec_q4_k_q8_1_sycl(vx, vy, dst, ncols, nrows, stream); break;
+        case 1: {
+            static const int v = [] { const char * e = getenv("GGML_SYCL_Q4K_1COL"); return e ? atoi(e) : 0; }();
+            if (v == 1) {
+                reorder_mul_mat_vec_q4_k_q8_1_sycl_ncols_impl<1, 1>(vx, vy, dst, ncols, nrows, stride_col_y_bytes, stride_col_dst, stream);
+            } else if (v == 2) {
+                reorder_mul_mat_vec_q4_k_q8_1_sycl_ncols_impl<1, 2>(vx, vy, dst, ncols, nrows, stride_col_y_bytes, stride_col_dst, stream);
+            } else {
+                reorder_mul_mat_vec_q4_k_q8_1_sycl(vx, vy, dst, ncols, nrows, stream);
+            }
+            break;
+        }
         case 2:
             if (nrows >= Q4_K_MMVQ_ROW_PAIR_MIN_NROWS) {
                 reorder_mul_mat_vec_q4_k_q8_1_sycl_ncols_impl<2, 2>(vx, vy, dst, ncols, nrows, stride_col_y_bytes, stride_col_dst, stream);
@@ -1604,6 +1826,128 @@ static void reorder_mul_mat_vec_q5_k_q8_1_sycl_switch_ncols(
     }
 }
 
+// Q6_K GEMV v2 (GGML_SYCL_Q6K_V2=1: 2-8 columns; =2: also 1 column; fa27-x). Reordered Q6_K: all ql (128 bytes per
+// block), then all qh (64), then all scales (16 x int8), then all d (half). Within a block, half h (128 weights) uses
+// ql[64h ..], qh[32h ..], scales[8h ..]; weight 128h + 32s + l (s = 0..3, l = 0..31) is
+//   ((s & 1 ? ql[64h + 32 + l] : ql[64h + l]) >> (s >= 2 ? 4 : 0) & 0xF) | ((qh[32h + l] >> 2s) & 3) << 4, minus 32,
+// with scale scales[8h + 2s + l / 16]. A lane takes unit g = lane % 4 of a block: h = g / 2, l in [16j, 16j + 16) with
+// j = g % 2, for all four s: 64 weights from three 16-byte loads. 16 lanes cover 4 blocks per step.
+static int ggml_sycl_q6k_v2() {
+    static const int v = [] { const char * e = getenv("GGML_SYCL_Q6K_V2"); return e ? atoi(e) : 0; }();
+    return v;
+}
+
+template <int ncols_dst>
+static void mul_mat_vec_q6_k_v2(const void * __restrict__ vx, const void * __restrict__ vy, float * __restrict__ dst,
+                                const int ncols, const int nrows, const int stride_col_y_bytes,
+                                const int stride_col_dst, const sycl::nd_item<3> & nd_item) {
+    const auto sg   = nd_item.get_sub_group();
+    const int  lane = sg.get_local_linear_id();
+    const int  row  = nd_item.get_group_linear_id() * sg.get_group_linear_range() + sg.get_group_linear_id();
+    if (row >= nrows) {
+        return;
+    }
+    const int       blocks_per_row = ncols / QK_K;
+    const size_t    nblocks        = (size_t) nrows * blocks_per_row;
+    const uint8_t * base           = (const uint8_t *) vx;
+    const size_t    qh_off         = nblocks * (QK_K / 2);
+    const size_t    sc_off         = qh_off + nblocks * (QK_K / 4);
+    const size_t    d_off          = sc_off + nblocks * (QK_K / 16);
+    const int       g              = lane % 4;
+    const int       h              = g / 2;
+    const int       j              = g % 2;
+
+    float acc[ncols_dst];
+#pragma unroll
+    for (int c = 0; c < ncols_dst; ++c) {
+        acc[c] = 0.0f;
+    }
+
+    for (int b = lane / 4; b < blocks_per_row; b += WARP_SIZE / 4) {
+        const size_t ib = (size_t) row * blocks_per_row + b;
+        const sycl::vec<int, 4> A = *(const sycl::vec<int, 4> *) (base + ib * (QK_K / 2) + 64 * h + 16 * j);
+        const sycl::vec<int, 4> B = *(const sycl::vec<int, 4> *) (base + ib * (QK_K / 2) + 64 * h + 32 + 16 * j);
+        const sycl::vec<int, 4> H = *(const sycl::vec<int, 4> *) (base + qh_off + ib * (QK_K / 4) + 32 * h + 16 * j);
+        const int8_t *          sc = (const int8_t *) (base + sc_off + ib * (QK_K / 16) + 8 * h + j);
+        const float             d  = (float) *(const sycl::half *) (base + d_off + ib * sizeof(sycl::half));
+        const float             fs[4] = { d * sc[0], d * sc[2], d * sc[4], d * sc[6] };
+        int w[4][4];
+#pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            w[0][t] = (A[t] & 0x0F0F0F0F) | ((H[t] << 4) & 0x30303030);
+            w[1][t] = (B[t] & 0x0F0F0F0F) | ((H[t] << 2) & 0x30303030);
+            w[2][t] = ((A[t] >> 4) & 0x0F0F0F0F) | (H[t] & 0x30303030);
+            w[3][t] = ((B[t] >> 4) & 0x0F0F0F0F) | ((H[t] >> 2) & 0x30303030);
+        }
+        const int k0 = b * QK_K + 128 * h + 16 * j;
+#pragma unroll
+        for (int c = 0; c < ncols_dst; ++c) {
+            const char *        yc = (const char *) vy + (size_t) c * stride_col_y_bytes;
+            const sycl::half2 * ds = (const sycl::half2 *) (yc + ncols) + (b * QK_K + 128 * h) / QK8_1;
+            float sum = 0.0f;
+#pragma unroll
+            for (int s2 = 0; s2 < 4; ++s2) {
+                const sycl::vec<int, 4> a = *(const sycl::vec<int, 4> *) (yc + k0 + 32 * s2);
+                int dot = 0, asum = 0;
+#pragma unroll
+                for (int t = 0; t < 4; ++t) {
+                    dot  = ggml_sycl_dp4a(w[s2][t], a[t], dot);
+                    asum = ggml_sycl_dp4a(0x01010101, a[t], asum);
+                }
+                sum += fs[s2] * (float) ds[s2][0] * (float) (dot - 32 * asum);
+            }
+            acc[c] += sum;
+        }
+    }
+
+#pragma unroll
+    for (int c = 0; c < ncols_dst; ++c) {
+        const float sum = sycl::reduce_over_group(sg, acc[c], std::plus<>());
+        if (sg.leader()) {
+            dst[(size_t) c * stride_col_dst + row] = sum;
+        }
+    }
+}
+
+template <int ncols_dst>
+static void launch_mul_mat_vec_q6_k_v2(const void * vx, const void * vy, float * dst, const int ncols, const int nrows,
+                                       const int stride_col_y_bytes, const int stride_col_dst,
+                                       dpct::queue_ptr stream) {
+    GGML_ASSERT(ncols % QK_K == 0);
+    constexpr size_t     num_subgroups = WARP_SIZE;
+    const int            block_num_y   = ceil_div(nrows, (int) num_subgroups);
+    const sycl::range<3> block_nums(1, 1, block_num_y);
+    const sycl::range<3> block_dims(1, 1, num_subgroups * WARP_SIZE);
+    stream->submit([&](sycl::handler & cgh) {
+        cgh.parallel_for(sycl::nd_range<3>(block_nums * block_dims, block_dims),
+                         [=](sycl::nd_item<3> nd_item) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+                             mul_mat_vec_q6_k_v2<ncols_dst>(vx, vy, dst, ncols, nrows, stride_col_y_bytes,
+                                                            stride_col_dst, nd_item);
+                         });
+    });
+}
+
+// false: not handled (more than 8 columns, or v2 off for this column count)
+static bool dispatch_mul_mat_vec_q6_k_v2(const void * vx, const void * vy, float * dst, const int ncols,
+                                         const int nrows, const int ncols_dst, const int stride_col_y_bytes,
+                                         const int stride_col_dst, dpct::queue_ptr stream) {
+    const int v = ggml_sycl_q6k_v2();
+    if (v == 0 || (ncols_dst == 1 && v != 2)) {
+        return false;
+    }
+    switch (ncols_dst) {
+        case 1: launch_mul_mat_vec_q6_k_v2<1>(vx, vy, dst, ncols, nrows, stride_col_y_bytes, stride_col_dst, stream); return true;
+        case 2: launch_mul_mat_vec_q6_k_v2<2>(vx, vy, dst, ncols, nrows, stride_col_y_bytes, stride_col_dst, stream); return true;
+        case 3: launch_mul_mat_vec_q6_k_v2<3>(vx, vy, dst, ncols, nrows, stride_col_y_bytes, stride_col_dst, stream); return true;
+        case 4: launch_mul_mat_vec_q6_k_v2<4>(vx, vy, dst, ncols, nrows, stride_col_y_bytes, stride_col_dst, stream); return true;
+        case 5: launch_mul_mat_vec_q6_k_v2<5>(vx, vy, dst, ncols, nrows, stride_col_y_bytes, stride_col_dst, stream); return true;
+        case 6: launch_mul_mat_vec_q6_k_v2<6>(vx, vy, dst, ncols, nrows, stride_col_y_bytes, stride_col_dst, stream); return true;
+        case 7: launch_mul_mat_vec_q6_k_v2<7>(vx, vy, dst, ncols, nrows, stride_col_y_bytes, stride_col_dst, stream); return true;
+        case 8: launch_mul_mat_vec_q6_k_v2<8>(vx, vy, dst, ncols, nrows, stride_col_y_bytes, stride_col_dst, stream); return true;
+        default: return false;
+    }
+}
+
 static void reorder_mul_mat_vec_q6_k_q8_1_sycl(const void * vx, const void * vy, float * dst, const int ncols,
                                                const int nrows, dpct::queue_ptr stream) {
     GGML_ASSERT(ncols % QK_K == 0);
@@ -1650,6 +1994,9 @@ static void reorder_mul_mat_vec_q6_k_q8_1_sycl_switch_ncols(
         const int ncols, const int nrows, const int ncols_dst,
         const int stride_col_y_bytes, const int stride_col_dst,
         dpct::queue_ptr stream) {
+    if (dispatch_mul_mat_vec_q6_k_v2(vx, vy, dst, ncols, nrows, ncols_dst, stride_col_y_bytes, stride_col_dst, stream)) {
+        return;
+    }
     switch (ncols_dst) {
         case 1: reorder_mul_mat_vec_q6_k_q8_1_sycl(vx, vy, dst, ncols, nrows, stream); break;
         case 2: reorder_mul_mat_vec_q6_k_q8_1_sycl_ncols<2>(vx, vy, dst, ncols, nrows, stride_col_y_bytes, stride_col_dst, stream); break;
@@ -3293,6 +3640,12 @@ bool ggml_sycl_mul_mat_vec_q_glu_reorder(enum ggml_type src0_type, enum ggml_glu
                                          dpct::queue_ptr stream) {
     if (glu_op != GGML_GLU_OP_SWIGLU && glu_op != GGML_GLU_OP_GEGLU) {
         return false;
+    }
+
+    if (src0_type == GGML_TYPE_Q4_K && ggml_sycl_q4k_v2() &&
+        dispatch_mul_mat_vec_q4_k_v2<true>(vx, vgate, vy, dst, ncols, nrows, ncols_dst, stride_col_y_bytes,
+                                           stride_col_dst, glu_op, stream)) {
+        return true;
     }
 
     switch (src0_type) {
