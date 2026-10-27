@@ -1268,6 +1268,33 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, 
         result.block_rows = std::min(result.block_rows, 8u);
     }
 
+    // Intel, head size >= 512 (MLA): the default tuning spills registers; one row per workgroup, no row split and 16-key
+    // blocks is 5-27x faster on the A770 (27 Oct 2026). GGML_VK_FA_INTEL512=0 = old tuning.
+    static const bool intel512 = [] { const char * e = getenv("GGML_VK_FA_INTEL512"); return !e || atoi(e) != 0; }();
+    if (device->vendor_id == VK_VENDOR_ID_INTEL && intel512 && (hsk >= 512 || hsv >= 512)) {
+        result.disable_subgroups = true;
+        result.block_rows = 1;
+        result.row_split = 1;
+        result.block_cols = 16;
+    }
+
+    // experiment switches (27 Oct 2026, Intel only): override the scalar tuning
+    if (device->vendor_id == VK_VENDOR_ID_INTEL) {
+        auto env_u = [](const char * n, uint32_t & v) { const char * e = getenv(n); if (e && *e) { v = (uint32_t) atoi(e); } };
+        uint32_t sg = result.disable_subgroups ? 0 : 1;
+        env_u("GGML_VK_FA_SG", sg);
+        result.disable_subgroups = sg == 0;
+        env_u("GGML_VK_FA_SGSIZE", result.subgroup_size);
+        env_u("GGML_VK_FA_BR", result.block_rows);
+        env_u("GGML_VK_FA_BC", result.block_cols);
+        env_u("GGML_VK_FA_RS", result.row_split);
+        env_u("GGML_VK_FA_WG", result.workgroup_size);
+        if (getenv("GGML_VK_FA_DEBUG")) {
+            fprintf(stderr, "fa scalar: hsk %u n_rows %u n_kv %u -> sg %u size %u br %u bc %u rs %u wg %u d_split %u\n", hsk, n_rows, n_kv,
+                    sg, result.subgroup_size, result.block_rows, result.block_cols, result.row_split, result.workgroup_size, result.d_split);
+        }
+    }
+
     // On AMD RDNA, for small head sizes and big batch size the shader uses few registers, so too many subgroups get scheduled
     // at once and end up thrashing the cache. Fix this by setting a large (unused) shmem buffer that reduces occupancy.
     // This targets an occupancy of 4 subgroups per SIMD.
