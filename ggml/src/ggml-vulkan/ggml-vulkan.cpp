@@ -14215,7 +14215,8 @@ static bool ggml_backend_vk_cpy_tensor_async(ggml_backend_t backend_src, ggml_ba
         // Another Vulkan device: wait for the source, read into pinned host memory of this device, queue the upload here
         if (src_buf_ctx->dev_buffer->device != dst_buf->device) {
             static const bool xdev_async = [] { const char * e = getenv("GGML_VK_XDEV_ASYNC"); return !e || atoi(e) != 0; }();
-            if (!xdev_async) {
+            // the perf logger expects no open compute context at graph start; keep the blocking copy there
+            if (!xdev_async || vk_perf_logger_enabled) {
                 return false;
             }
             const size_t n    = ggml_nbytes(src);
