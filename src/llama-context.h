@@ -1,5 +1,7 @@
 #pragma once
 
+#include <mutex>
+#include <atomic>
 #include "llama.h"
 #include "llama-ext.h"
 #include "llama-cparams.h"
@@ -264,6 +266,11 @@ private:
 
     // copy t_embd_span rows to embd_span, see llama_ubatch_get_spans()
     void output_embd_spans(const llama_ubatch & ubatch, ggml_tensor * t_embd_span);
+    // Reorders the outputs lazily; the fast path skips the mutex when nothing is pending.
+    void output_reorder_lazy();
+
+    std::mutex output_mutex;
+    std::atomic<bool> output_reorder_pending{false};
 
     // map the output row index `i` to batch index
     int64_t output_resolve_row(int32_t i) const;
