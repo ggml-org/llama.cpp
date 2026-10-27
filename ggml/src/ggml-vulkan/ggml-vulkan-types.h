@@ -500,6 +500,8 @@ enum shader_reduction_mode {
 static constexpr uint32_t num_argsort_pipelines = 11;
 
 static constexpr uint32_t num_topk_moe_pipelines = 10;
+// exact spec-constant variants for common non-power-of-two expert counts (288: GLM-5.3), so the loops unroll
+static constexpr uint32_t topk_moe_exact_sizes[4] = { 288, 384, 160, 96 };
 
 static constexpr uint32_t num_topk_pipelines = 11;
 
@@ -1034,6 +1036,7 @@ struct vk_device_struct {
 
     // [2] is for whether to take n_experts from spec constant (0) or push constant (1)
     vk_pipeline pipeline_topk_moe[num_topk_moe_pipelines][2];
+    vk_pipeline pipeline_topk_moe_exact[4];
 
     std::vector<vk_pipeline_ref> all_pipelines;
 

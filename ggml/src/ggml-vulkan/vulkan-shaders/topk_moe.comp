@@ -184,12 +184,21 @@ void main() {
             }
         }
 
-        if ((k & (WARP_SIZE - 1)) == lane) {
-            output_weights[k / WARP_SIZE] = max_val;
+        // static indices only (a run-time index puts the array in scratch memory on Intel)
+        [[unroll]]
+        for (uint i = 0; i < experts_per_thread; ++i) {
+            if (i == k / WARP_SIZE && (k & (WARP_SIZE - 1)) == lane) {
+                output_weights[i] = max_val;
+            }
         }
 
         if ((max_expert & (WARP_SIZE - 1)) == lane) {
-            selection_probs[max_expert / WARP_SIZE] = -INFINITY;
+            [[unroll]]
+            for (uint i = 0; i < experts_per_thread; ++i) {
+                if (i == max_expert / WARP_SIZE) {
+                    selection_probs[i] = -INFINITY;
+                }
+            }
 
             ids[ids_offset + k] = max_expert;
             wt_sum += max_val;
