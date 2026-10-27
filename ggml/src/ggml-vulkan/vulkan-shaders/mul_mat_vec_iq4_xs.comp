@@ -10,6 +10,8 @@ FLOAT_TYPE temp[NUM_COLS][NUM_ROWS];
 
 // REG_LUT: the IQ4 table from four packed constants (bytes -127 .. 113) instead of shared memory (faster on Intel)
 layout (constant_id = 3) const bool REG_LUT = false;
+// B_PRELOAD: read the activations of a sub-block once for all rows (<= 2 columns)
+layout (constant_id = 4) const bool B_PRELOAD = false;
 FLOAT_TYPE kv4(const uint q) {
     if (REG_LUT) {
         const uint w = q < 8 ? (q < 4 ? 0xBFAD9881u : 0xF6EADDCFu) : (q < 12 ? 0x26190D01u : 0x71594535u);
@@ -23,6 +25,17 @@ FLOAT_TYPE kv4(const uint q) {
 
 void calc_superblock(const uint a_offset, const uint b_offset, const uint ib32, const uint i, const uint num_blocks_per_row, const uint first_row, const uint num_rows) {
     const uint y_idx = i * QUANT_K + 32 * ib32;
+
+    const bool pre = B_PRELOAD && NUM_COLS <= 2;
+    vec4 bv[NUM_COLS][8];
+    if (pre) {
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            [[unroll]] for (uint l = 0; l < 4; ++l) {
+                bv[j][l]     = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + y_idx) / 4 + l]);
+                bv[j][4 + l] = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + y_idx) / 4 + 4 + l]);
+            }
+        }
+    }
 
     uint ibi = a_offset + first_row * num_blocks_per_row + i;
     [[unroll]] for (uint n = 0; n < num_rows; ++n) {
@@ -42,8 +55,8 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint ib32, 
             const u8vec4 q1 = unpack8((w >> 4) & 0x0F0F0F0F);
 
             [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
-                const vec4 b0 = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + y_idx) / 4 + l]);
-                const vec4 b1 = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + y_idx) / 4 + 4 + l]);
+                const vec4 b0 = pre ? bv[j][l]     : vec4(data_b_v4[(j*p.batch_stride_b + b_offset + y_idx) / 4 + l]);
+                const vec4 b1 = pre ? bv[j][4 + l] : vec4(data_b_v4[(j*p.batch_stride_b + b_offset + y_idx) / 4 + 4 + l]);
 
                 sum[j] = fma(FLOAT_TYPE(b0.x), kv4(q0.x),
                         fma(FLOAT_TYPE(b0.y), kv4(q0.y),
