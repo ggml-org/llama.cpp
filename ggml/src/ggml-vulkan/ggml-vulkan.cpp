@@ -13706,6 +13706,11 @@ void ggml_vk_cleanup(ggml_backend_vk_context * ctx) {
         ctx->xdev_ring = nullptr;
         ctx->xdev_ring_size = ctx->xdev_ring_off = 0;
     }
+    if (ctx->xdev_out != nullptr) {
+        ggml_vk_host_free(ctx->device, ctx->xdev_out);
+        ctx->xdev_out = nullptr;
+        ctx->xdev_out_size = 0;
+    }
 
     ggml_vk_graph_cleanup(ctx);
 
@@ -14242,8 +14247,35 @@ static bool ggml_backend_vk_cpy_tensor_async(ggml_backend_t backend_src, ggml_ba
             void * stage = (uint8_t *) ctx->xdev_ring + ctx->xdev_ring_off;
             ctx->xdev_ring_off += need;
 
-            ggml_backend_synchronize(backend_src);
-            ggml_backend_tensor_get(src, stage, 0, n);
+            static const bool xdev_1rt = [] { const char * e = getenv("GGML_VK_XDEV_1RT"); return !e || atoi(e) != 0; }();
+            bool read_done = false;
+            if (xdev_1rt && ggml_backend_is_vk(backend_src)) {
+                // append the read to the source's open compute context: one submit + wait instead of two
+                ggml_backend_vk_context * sctx = (ggml_backend_vk_context *) backend_src->context;
+                if (sctx->xdev_out == nullptr || sctx->xdev_out_size < need) {
+                    if (sctx->xdev_out != nullptr) {
+                        ggml_vk_synchronize(sctx);
+                        ggml_vk_host_free(sctx->device, sctx->xdev_out);
+                    }
+                    sctx->xdev_out_size = std::max(need, (size_t) 1 << 20);
+                    sctx->xdev_out      = ggml_vk_host_malloc(sctx->device, sctx->xdev_out_size);
+                    if (sctx->xdev_out == nullptr) {
+                        sctx->xdev_out_size = 0;
+                    }
+                }
+                if (sctx->xdev_out != nullptr) {
+                    vk_context sc = ggml_vk_get_compute_ctx(sctx);
+                    if (ggml_vk_buffer_read_2d_async(sc, src_buf_ctx->dev_buffer, vk_tensor_offset(src) + src->view_offs, sctx->xdev_out, n, n, n, 1)) {
+                        ggml_backend_synchronize(backend_src);
+                        memcpy(stage, sctx->xdev_out, n);
+                        read_done = true;
+                    }
+                }
+            }
+            if (!read_done) {
+                ggml_backend_synchronize(backend_src);
+                ggml_backend_tensor_get(src, stage, 0, n);
+            }
 
             vk_context compute_ctx = ggml_vk_get_compute_ctx(ctx);
             return ggml_vk_buffer_write_async(compute_ctx, dst_buf, vk_tensor_offset(dst) + dst->view_offs, stage, n);

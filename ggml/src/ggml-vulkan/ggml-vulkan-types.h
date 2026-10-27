@@ -1291,6 +1291,9 @@ struct ggml_backend_vk_context {
     // pinned host ring for copies from another Vulkan device (cross-device cpy_tensor_async)
     void * xdev_ring {};
     size_t xdev_ring_size {}, xdev_ring_off {};
+    // pinned host buffer of this device for reads handed to another Vulkan device (reused after every synchronize)
+    void * xdev_out {};
+    size_t xdev_out_size {};
 
     vk_device device;
 
