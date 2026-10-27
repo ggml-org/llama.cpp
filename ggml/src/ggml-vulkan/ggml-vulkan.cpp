@@ -13688,6 +13688,12 @@ void ggml_vk_cleanup(ggml_backend_vk_context * ctx) {
     // wait for any pending command buffers to finish
     ggml_vk_synchronize(ctx);
 
+    if (ctx->xdev_ring != nullptr) {
+        ggml_vk_host_free(ctx->device, ctx->xdev_ring);
+        ctx->xdev_ring = nullptr;
+        ctx->xdev_ring_size = ctx->xdev_ring_off = 0;
+    }
+
     ggml_vk_graph_cleanup(ctx);
 
     ggml_vk_destroy_buffer(ctx->prealloc_x);
@@ -14193,9 +14199,40 @@ static bool ggml_backend_vk_cpy_tensor_async(ggml_backend_t backend_src, ggml_ba
     if (ggml_backend_buffer_is_vk(src->buffer)) {
         ggml_backend_vk_buffer_context * src_buf_ctx = (ggml_backend_vk_buffer_context *)src->buffer->context;
 
-        // Async copy only works within the same device
+        // Another Vulkan device: wait for the source, read into pinned host memory of this device, queue the upload here
         if (src_buf_ctx->dev_buffer->device != dst_buf->device) {
-            return false;
+            static const bool xdev_async = [] { const char * e = getenv("GGML_VK_XDEV_ASYNC"); return !e || atoi(e) != 0; }();
+            if (!xdev_async) {
+                return false;
+            }
+            const size_t n    = ggml_nbytes(src);
+            const size_t need = GGML_PAD(n, 256);
+            if (ctx->xdev_ring == nullptr || ctx->xdev_ring_size < need) {
+                if (ctx->xdev_ring != nullptr) {
+                    ggml_vk_synchronize(ctx);
+                    ggml_vk_host_free(ctx->device, ctx->xdev_ring);
+                }
+                ctx->xdev_ring_size = std::max(need * 8, (size_t) 64 << 20);
+                ctx->xdev_ring      = ggml_vk_host_malloc(ctx->device, ctx->xdev_ring_size);
+                ctx->xdev_ring_off  = 0;
+                if (ctx->xdev_ring == nullptr) {
+                    ctx->xdev_ring_size = 0;
+                    return false;
+                }
+            }
+            if (ctx->xdev_ring_off + need > ctx->xdev_ring_size) {
+                // wrap: the queued uploads that read the start of the ring must be done
+                ggml_vk_synchronize(ctx);
+                ctx->xdev_ring_off = 0;
+            }
+            void * stage = (uint8_t *) ctx->xdev_ring + ctx->xdev_ring_off;
+            ctx->xdev_ring_off += need;
+
+            ggml_backend_synchronize(backend_src);
+            ggml_backend_tensor_get(src, stage, 0, n);
+
+            vk_context compute_ctx = ggml_vk_get_compute_ctx(ctx);
+            return ggml_vk_buffer_write_async(compute_ctx, dst_buf, vk_tensor_offset(dst) + dst->view_offs, stage, n);
         }
 
         vk_context compute_ctx = ggml_vk_get_compute_ctx(ctx);

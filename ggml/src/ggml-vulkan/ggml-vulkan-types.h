@@ -1288,6 +1288,10 @@ class vk_perf_logger {
 struct ggml_backend_vk_context {
     std::string name;
 
+    // pinned host ring for copies from another Vulkan device (cross-device cpy_tensor_async)
+    void * xdev_ring {};
+    size_t xdev_ring_size {}, xdev_ring_off {};
+
     vk_device device;
 
     // Workaround for drivers moving VRAM contents off the GPU when idle
