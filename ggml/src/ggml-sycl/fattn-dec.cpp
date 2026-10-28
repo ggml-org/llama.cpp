@@ -312,6 +312,8 @@ static void fa_dec2_partial(const char * Q, size_t nbq1, size_t nbq2, const char
                             const char * V, size_t nbv1, size_t nbv2, const sycl::half * mask, size_t mask_s1,
                             float * part, sycl::float2 * meta, int n_kv, int chunk, int n_split, int n_head_kv,
                             int gqa, int R, float scale, dpct::queue_ptr stream) {
+    static const bool skip_masked = [] { const char * e = getenv("GGML_SYCL_FA_SKIP_MASKED"); return !e || atoi(e) != 0; }();
+    const int nq = (R + gqa - 1) / gqa;  // distinct mask rows (query tokens)
     constexpr int D   = 256;
     constexpr int NB  = D / 32;
     constexpr int SG  = 16;
@@ -404,6 +406,19 @@ static void fa_dec2_partial(const char * Q, size_t nbq1, size_t nbq2, const char
                 const int vsh  = KQ4 && vi >= 16 ? 4 : 0;  // q4_0: high nibbles hold dims 16-31
 
                 for (int c0 = c_begin; c0 < c_end; c0 += FA2_T) {
+                    if (skip_masked) {
+                        // the whole work-group takes the same branch, so the barriers below stay matched
+                        bool live = false;
+                        for (int i = tid; i < FA2_T * nq; i += FA2_WG) {
+                            const int c = c0 + i % FA2_T;
+                            if (c < c_end && (float) mask[(size_t) (i / FA2_T) * mask_s1 + c] != -INFINITY) {
+                                live = true;
+                            }
+                        }
+                        if (!sycl::any_of_group(it.get_group(), live)) {
+                            continue;
+                        }
+                    }
                     // phase 1: scores, one sub-group per cell
                     for (int ci = sgid; ci < FA2_T; ci += NSG) {
                         const int c = c0 + ci;
