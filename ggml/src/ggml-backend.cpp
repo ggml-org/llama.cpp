@@ -2209,10 +2209,39 @@ static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int s
         ggml_backend_event_record(sched->prefetch_events[backend_id], backend);
     }
 }
+// GGML_SCHED_TIMING=1 (27 Oct 2026): CPU time per backend in input copies (incl. waiting for the source) and in
+// graph_compute_async (building and submitting a split), printed every 64 graphs.
+static bool ggml_sched_timing_on() {
+    static const bool on = [] { const char * e = getenv("GGML_SCHED_TIMING"); return e && atoi(e) != 0; }();
+    return on;
+}
+static int64_t g_st_copy_us[GGML_SCHED_MAX_BACKENDS], g_st_comp_us[GGML_SCHED_MAX_BACKENDS], g_st_wall_us;
+static int64_t g_st_splits[GGML_SCHED_MAX_BACKENDS], g_st_graphs;
+
+static enum ggml_status ggml_backend_sched_compute_splits_impl(ggml_backend_sched_t sched);
 
 static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t sched) {
+    if (!ggml_sched_timing_on()) {
+        return ggml_backend_sched_compute_splits_impl(sched);
+    }
+    const int64_t t0 = ggml_time_us();
+    enum ggml_status st = ggml_backend_sched_compute_splits_impl(sched);
+    g_st_wall_us += ggml_time_us() - t0;
+    if (++g_st_graphs % 64 == 0) {
+        fprintf(stderr, "sched timing over %lld graphs (ms per graph): wall %.3f", (long long) g_st_graphs, g_st_wall_us / 1000.0 / g_st_graphs);
+        for (int b = 0; b < sched->n_backends; b++) {
+            fprintf(stderr, " | %s: splits %.1f copy %.3f compute %.3f", ggml_backend_name(sched->backends[b]),
+                (double) g_st_splits[b] / g_st_graphs, g_st_copy_us[b] / 1000.0 / g_st_graphs, g_st_comp_us[b] / 1000.0 / g_st_graphs);
+        }
+        fprintf(stderr, "\n");
+    }
+    return st;
+}
+
+static enum ggml_status ggml_backend_sched_compute_splits_impl(ggml_backend_sched_t sched) {
     GGML_ASSERT(sched);
     struct ggml_backend_sched_split * splits = sched->splits;
+    const bool timing = ggml_sched_timing_on();
 
     int prev_backend_id = -1;
 
@@ -2231,6 +2260,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             }
         }
 
+        const int64_t t_copy0 = timing ? ggml_time_us() : 0;
         // copy the input tensors to the split backend
         // the weights in host memory are copied last, so that the copy callback can read the other inputs of the split
         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
@@ -2249,8 +2279,16 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             }
         }
 
+        const int64_t t_comp0 = timing ? ggml_time_us() : 0;
+        if (timing) {
+            g_st_copy_us[split_backend_id] += t_comp0 - t_copy0;
+            g_st_splits[split_backend_id]++;
+        }
         if (!sched->callback_eval) {
             enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
+            if (timing) {
+                g_st_comp_us[split_backend_id] += ggml_time_us() - t_comp0;
+            }
             if (ec != GGML_STATUS_SUCCESS) {
                 return ec;
             }

@@ -14672,6 +14672,7 @@ void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
 
     vk_context compute_ctx;
     vk_command_buffer* cmd_buf = nullptr;
+    bool fenced = false;
     if (do_transfer) {
         compute_ctx = ctx->compute_ctx.lock();
         if (compute_ctx->s) {
@@ -14684,10 +14685,18 @@ void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
             memcpy(cpy.dst, cpy.src, cpy.n);
         }
 
+        // one submission that carries the fence instead of a fenceless one plus an empty fenced one (each submission costs
+        // ~35-55 us on an A770; a fence also covers everything submitted earlier on the queue). 27 Oct 2026,
+        // GGML_VK_SYNC_ONE_SUBMIT=0 = old.
+        static const bool one_submit = [] { const char * e = getenv("GGML_VK_SYNC_ONE_SUBMIT"); return !e || atoi(e) != 0; }();
+        const bool transfer_wait = ctx->device->async_use_transfer_queue && ctx->transfer_semaphore_last_submitted < ctx->transfer_semaphore.value;
         if (ctx->device->serialize_submissions) {
             ggml_vk_submit(compute_ctx, ctx->fence);
             VK_CHECK(ctx->device->device.waitForFences({ ctx->fence }, true, UINT64_MAX), "synchronize waitForFences", ctx->device);
             ctx->device->device.resetFences({ ctx->fence });
+        } else if (one_submit && !transfer_wait && !ctx->almost_ready_fence_pending) {
+            ggml_vk_submit(compute_ctx, ctx->fence);
+            fenced = true;
         } else {
             ggml_vk_submit(compute_ctx, {});
         }
@@ -14697,6 +14706,8 @@ void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
     if (ctx->submit_pending) {
         if (ctx->device->serialize_submissions) {
             ctx->submit_pending = false;
+        } else if (fenced) {
+            // the fence went with the command buffer; the wait below covers it
         } else if (ctx->device->async_use_transfer_queue && ctx->transfer_semaphore_last_submitted < ctx->transfer_semaphore.value) {
             vk::TimelineSemaphoreSubmitInfo tl_info{
                 1, &ctx->transfer_semaphore.value,
