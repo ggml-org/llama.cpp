@@ -552,6 +552,21 @@ void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_tensor * dst
     ggml_tensor * K    = dst->src[1];
     ggml_tensor * V    = dst->src[2];
     ggml_tensor * mask = dst->src[3];
+    static const int win_dbg = ggml_sycl_get_env("GGML_SYCL_FA_WINDOW_DEBUG", 0);
+    static int       dbg_n   = 0;
+    if (win_dbg && dbg_n < 40 && Q && K && mask) {
+        dbg_n++;
+        int lo = -2, hi = -2;
+        if (Q->ne[1] >= 32 && mask->type == GGML_TYPE_F16) {
+            fa_window_range(ctx, mask, Q->ne[1], K->ne[1], lo, hi);
+        }
+        GGML_LOG_INFO("[FA-WIN] dev %d Q %lld x %lld x %lld  K %lld x %lld x %lld (%s)  mask %lld x %lld x %lld x %lld (%s)  p4 %d  lo %d hi %d
+",
+                      ctx.device, (long long) Q->ne[0], (long long) Q->ne[1], (long long) Q->ne[2], (long long) K->ne[0],
+                      (long long) K->ne[1], (long long) K->ne[2], ggml_type_name(K->type), (long long) mask->ne[0],
+                      (long long) mask->ne[1], (long long) mask->ne[2], (long long) mask->ne[3], ggml_type_name(mask->type),
+                      ggml_get_op_params_i32(dst, 4), lo, hi);
+    }
     // 1: prompt batches (>= 32 query rows); 2: also small batches (decode, MTP verify), where the window also keeps
     // dec2 work-groups from idling on a masked range (one small kernel + one device-to-host read per graph)
     if (!win || !mask || !Q || !K || !V || (Q->ne[1] < 32 && win < 2) || mask->type != GGML_TYPE_F16 || K->ne[1] < 4096 ||
