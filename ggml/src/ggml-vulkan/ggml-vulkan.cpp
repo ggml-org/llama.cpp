@@ -15897,6 +15897,17 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
         return false;
     };
 
+    // elementwise chain step: dst consumes src as its chain input (fused by ELEM_CHAIN when adjacent)
+    static const bool elem_chain_on = [] { const char * e = getenv("GGML_VK_ELEM_CHAIN"); return !e || atoi(e) != 0; }();
+    auto const &elem_chain_link = [](const ggml_tensor * src, const ggml_tensor * dst) -> bool {
+        if (!elem_chain_on || !ggml_vk_elem_chain_opcode(src) || !ggml_vk_elem_chain_opcode(dst) ||
+            !ggml_vk_elem_chain_ok(src) || !ggml_vk_elem_chain_ok(dst) || !ggml_are_same_shape(src, dst)) {
+            return false;
+        }
+        const bool commutative = dst->op == GGML_OP_ADD || dst->op == GGML_OP_MUL;
+        return dst->src[0] == src || (commutative && dst->src[1] == src);
+    };
+
     std::vector<ggml_tensor *> new_order;
     std::vector<bool> used(graph->n_nodes, false);
     std::set<ggml_tensor *> used_node_set;
@@ -16071,7 +16082,8 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                     !(j == c+1 && c == current_set.back() && graph->nodes[c]->op == GGML_OP_MUL_MAT_ID && graph->nodes[j]->op == GGML_OP_MUL) &&
                     !(j == c+1 && c == current_set.back() && graph->nodes[c]->op == GGML_OP_ADD && graph->nodes[j]->op == GGML_OP_ADD) &&
                     !(j == c+1 && c == current_set.back() && graph->nodes[c]->op == GGML_OP_SSM_CONV && graph->nodes[j]->op == GGML_OP_ADD) &&
-                    !(j == c+1 && c == current_set.back() && graph->nodes[c]->op == GGML_OP_SSM_CONV && graph->nodes[j]->op == GGML_OP_UNARY)) {
+                    !(j == c+1 && c == current_set.back() && graph->nodes[c]->op == GGML_OP_SSM_CONV && graph->nodes[j]->op == GGML_OP_UNARY) &&
+                    !(c == current_set.back() && elem_chain_link(graph->nodes[c], graph->nodes[j]))) {
                     ok = false;
                     break;
                 }
