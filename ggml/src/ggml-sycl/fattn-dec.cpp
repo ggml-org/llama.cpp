@@ -677,7 +677,10 @@ bool ggml_sycl_flash_attn_ext_dec(ggml_backend_sycl_context & ctx, ggml_tensor *
     const int R   = (int) Q->ne[1] * gqa;
     if (R > 32) {
         static const int chunk_tok = [] { const char * e = getenv("GGML_SYCL_FA_DEC_CHUNK_TOK"); return e ? atoi(e) : 64; }();
-        const int tpc = 32 / gqa;  // tokens per dec2 pass
+        // tokens per dec2 pass; GGML_SYCL_FA_DEC_CHUNK_TPC (default 32 / gqa): 4 lines groups up with MTP verifies of
+        // 1 + 3 tokens per slot, so a group rarely holds two slots tokens (and reads both slots cells)
+        static const int tpc_env = [] { const char * e = getenv("GGML_SYCL_FA_DEC_CHUNK_TPC"); return e ? atoi(e) : 0; }();
+        const int tpc = tpc_env > 0 ? std::min(tpc_env, 32 / gqa) : 32 / gqa;
         if (!dec2 || D != 256 || tpc < 1 || Q->ne[1] > chunk_tok || (K->type != GGML_TYPE_Q8_0 && !q4) ||
             dst->ne[1] != Q->ne[2] || dst->ne[2] != Q->ne[1]) {
             return false;
