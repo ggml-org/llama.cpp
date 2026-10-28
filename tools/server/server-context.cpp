@@ -1835,30 +1835,40 @@ private:
     //       - move slot to level 2 cache instead of removing?
     //       - instead of purging, try to store and resume later?
     bool try_clear_idle_slots() {
-        bool res = false;
-
         if (!params_base.kv_unified) {
-            return res;
+            return false;
         }
 
+        static const bool evict_save = [] { const char * e = getenv("LLAMA_EVICT_SAVE"); return !e || atoi(e) != 0; }();
+
+        // the least recently used idle slot that holds a prompt
+        server_slot * victim = nullptr;
         for (auto & slot : slots) {
-            if (slot.is_processing()) {
+            if (slot.is_processing() || slot.prompt.n_tokens() == 0) {
                 continue;
             }
-
-            if (slot.prompt.n_tokens() > 0) {
-                SRV_WRN("purging slot %d with %zu tokens\n", slot.id, slot.prompt.tokens.size());
-
-                slot.prompt_clear();
-
-                res = true;
-
-                // clear slots one by one
-                break;
+            if (!victim || slot.t_last_used < victim->t_last_used) {
+                victim = &slot;
             }
         }
+        if (!victim) {
+            return false;
+        }
 
-        return res;
+        if (evict_save && prompt_cache) {
+            const int64_t t0 = ggml_time_us();
+            if (victim->prompt_save(*prompt_cache)) {
+                prompt_cache->update();
+            }
+            SRV_WRN("evicting slot %d with %zu tokens to the prompt cache (%.2f s)\n", victim->id,
+                    victim->prompt.tokens.size(), (ggml_time_us() - t0) / 1e6);
+        } else {
+            SRV_WRN("purging slot %d with %zu tokens\n", victim->id, victim->prompt.tokens.size());
+        }
+
+        victim->prompt_clear();
+
+        return true;
     }
 
     std::vector<common_adapter_lora_info> construct_lora_list(const std::map<int, float> & config) const {
