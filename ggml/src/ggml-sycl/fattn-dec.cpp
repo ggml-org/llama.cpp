@@ -410,8 +410,12 @@ static void fa_dec2_partial(const char * Q, size_t nbq1, size_t nbq2, const char
                 const int vsh  = KQ4 && vi >= 16 ? 4 : 0;  // q4_0: high nibbles hold dims 16-31
 
                 // tiles != nullptr: chunk counts live tiles, each work-group takes chunk entries of the list
-                const int t_begin = tiles ? split * chunk : 0;
-                const int t_end   = tiles ? sycl::min(t_begin + chunk, n_live) : (c_end - c_begin + FA2_T - 1) / FA2_T;
+                // the same number of tiles per work-group as the contiguous split (chunk / FA2_T), over the live list
+                const int n_lv    = tiles ? tiles[n_live] : 0;
+                // all tiles live: exactly the contiguous split's shares, so the result is bit-identical
+                const int tpw     = !tiles ? 0 : n_lv == n_live ? chunk / FA2_T : sycl::max(1, (n_lv + n_split - 1) / n_split);
+                const int t_begin = tiles ? split * tpw : 0;
+                const int t_end   = tiles ? sycl::min(t_begin + tpw, n_lv) : (c_end - c_begin + FA2_T - 1) / FA2_T;
                 for (int ti = t_begin; ti < t_end; ++ti) {
                     const int c0      = tiles ? tiles[ti] * FA2_T : c_begin + ti * FA2_T;
                     const int c_end_t = sycl::min(c0 + FA2_T, tiles ? n_kv : c_end);
@@ -572,40 +576,40 @@ static void fa_dec2_partial(const char * Q, size_t nbq1, size_t nbq2, const char
 
 extern std::atomic<uint64_t> g_ggml_sycl_graph_epoch;  // ggml-sycl.cpp
 
-// live 64-cell tiles of the mask over its first nq rows; nullptr when under a quarter are hidden
-static const int32_t * fa_dec2_live_tiles(ggml_backend_sycl_context & ctx, const ggml_tensor * mask, int nq, int n_kv, int & n_live) {
+// live 64-cell tiles of the mask over its first nq rows, listed in order on the device, count at list[cap];
+// cached per graph and mask view; no host synchronisation
+static const int32_t * fa_dec2_live_tiles(ggml_backend_sycl_context & ctx, const ggml_tensor * mask, int nq, int n_kv) {
     static const int on = [] { const char * e = getenv("GGML_SYCL_FA_DEC2_TILES"); return e ? atoi(e) : 1; }();
-    n_live = 0;
     if (!on || n_kv < 8 * FA2_T) {
         return nullptr;
     }
-    struct entry { const void * ptr = nullptr; uint64_t epoch = ~0ull; int nq = 0, n_kv = 0, n_live = 0; bool use = false;
-                   int32_t * list = nullptr; uint8_t * flags = nullptr; size_t cap = 0; };
+    struct entry { const void * ptr = nullptr; uint64_t epoch = ~0ull; int nq = 0, n_kv = 0; int32_t * list = nullptr;
+                   uint8_t * flags = nullptr; size_t cap = 0; };
     static entry   cache[GGML_SYCL_MAX_DEVICES][4];
     static int     next[GGML_SYCL_MAX_DEVICES] = {};
     const uint64_t epoch = g_ggml_sycl_graph_epoch.load(std::memory_order_relaxed);
     for (auto & c : cache[ctx.device]) {
         if (c.ptr == mask->data && c.epoch == epoch && c.nq == nq && c.n_kv == n_kv) {
-            n_live = c.n_live;
-            return c.use ? c.list : nullptr;
+            return c.list;
         }
     }
     entry &       c  = cache[ctx.device][next[ctx.device]++ % 4];
     sycl::queue * q  = ctx.stream();
     const int     nt = (n_kv + FA2_T - 1) / FA2_T;
-    if ((size_t) nt > c.cap) {
+    if ((size_t) nt + 1 > c.cap) {
         if (c.list) {
             q->wait();
             sycl::free(c.list, *q);
             sycl::free(c.flags, *q);
         }
-        c.cap   = (size_t) nt + nt / 4;
-        c.list  = sycl::malloc_device<int32_t>(c.cap, *q);
+        c.cap   = (size_t) nt + nt / 4 + 1;
+        c.list  = sycl::malloc_device<int32_t>(c.cap + 1, *q);
         c.flags = sycl::malloc_device<uint8_t>(c.cap, *q);
     }
     const sycl::half * m     = (const sycl::half *) mask->data;
     const size_t       s1    = mask->nb[1] / sizeof(sycl::half);
     uint8_t *          flags = c.flags;
+    int32_t *          list  = c.list;
     q->parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) nt * FA2_T), sycl::range<1>(FA2_T)), [=](sycl::nd_item<1> it) {
         const int col = (int) it.get_global_id(0);
         bool      vis = false;
@@ -619,22 +623,26 @@ static const int32_t * fa_dec2_live_tiles(ggml_backend_sycl_context & ctx, const
             flags[it.get_group(0)] = any ? 1 : 0;
         }
     });
-    std::vector<uint8_t> hf((size_t) nt);
-    q->memcpy(hf.data(), flags, (size_t) nt).wait();
-    std::vector<int32_t> hl;
-    hl.reserve((size_t) nt);
-    for (int t = 0; t < nt; ++t) {
-        if (hf[(size_t) t]) {
-            hl.push_back(t);
+    // ordered compaction in one work-group; the count goes after the list
+    constexpr int CW = 1024;
+    q->parallel_for(sycl::nd_range<1>(sycl::range<1>(CW), sycl::range<1>(CW)), [=](sycl::nd_item<1> it) {
+        const int tid  = (int) it.get_local_id(0);
+        int       base = 0;
+        for (int t0 = 0; t0 < nt; t0 += CW) {
+            const int t   = t0 + tid;
+            const int f   = t < nt ? flags[t] : 0;
+            const int pos = sycl::exclusive_scan_over_group(it.get_group(), f, sycl::plus<int>());
+            if (f) {
+                list[base + pos] = t;
+            }
+            base += sycl::reduce_over_group(it.get_group(), f, sycl::plus<int>());
         }
-    }
-    c.ptr = mask->data; c.epoch = epoch; c.nq = nq; c.n_kv = n_kv; c.n_live = (int) hl.size();
-    c.use = !hl.empty() && hl.size() * 4 <= (size_t) nt * 3;
-    if (c.use) {
-        q->memcpy(c.list, hl.data(), hl.size() * sizeof(int32_t)).wait();
-    }
-    n_live = c.n_live;
-    return c.use ? c.list : nullptr;
+        if (tid == 0) {
+            list[nt] = base;
+        }
+    });
+    c.ptr = mask->data; c.epoch = epoch; c.nq = nq; c.n_kv = n_kv;
+    return c.list;
 }
 
 template <int NR, int WGS, bool KQ4>
@@ -657,15 +665,9 @@ static void fa_dec2_launch(ggml_backend_sycl_context & ctx, ggml_tensor * dst, i
     int chunk         = (n_kv + n_split - 1) / n_split;
     chunk             = (chunk + FA2_T - 1) / FA2_T * FA2_T;
     n_split           = (n_kv + chunk - 1) / chunk;
-    // a unified pool with other slots' cells: split only the live tiles
-    int             n_live = 0;
-    const int32_t * tiles  = fa_dec2_live_tiles(ctx, mask, (R + gqa - 1) / gqa, n_kv, n_live);
-    if (tiles) {
-        n_split = std::max(1, (split_mult * nsm + n_head_kv - 1) / n_head_kv);
-        n_split = std::min(n_split, std::max(1, n_live / 2));
-        chunk   = (n_live + n_split - 1) / n_split;  // tiles per work-group
-        n_split = (n_live + chunk - 1) / chunk;
-    }
+    // a unified pool with other slots' cells: the work-groups share the live tiles (count read on the device)
+    const int32_t * tiles  = fa_dec2_live_tiles(ctx, mask, (R + gqa - 1) / gqa, n_kv);
+    const int       n_live = (n_kv + FA2_T - 1) / FA2_T;  // the list's length slot (count at tiles[n_live])
 
     dpct::queue_ptr stream = ctx.stream();
     ggml_sycl_pool_alloc<float>        part(ctx.pool(), (size_t) n_head_kv * n_split * NR * 256);
