@@ -578,6 +578,9 @@ void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_tensor * dst
         ggml_sycl_flash_attn_ext_impl(ctx, dst);
         return;
     }
+    if (ggml_sycl_flash_attn_ext_compact(ctx, dst)) {
+        return;
+    }
     const int64_t n_kv = K->ne[1];
     int lo, hi;
     fa_window_range(ctx, mask, Q->ne[1], n_kv, lo, hi);
@@ -602,4 +605,8 @@ void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_tensor * dst
     d2.src[2] = &v2;
     d2.src[3] = &m2;
     ggml_sycl_flash_attn_ext_impl(ctx, &d2);
+}
+
+void ggml_sycl_flash_attn_ext_impl_public(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
+    ggml_sycl_flash_attn_ext_impl(ctx, dst);
 }
