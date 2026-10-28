@@ -376,7 +376,8 @@ bool ggml_sycl_flash_attn_ext_compact(ggml_backend_sycl_context & ctx, ggml_tens
     ggml_tensor * K    = dst->src[1];
     ggml_tensor * V    = dst->src[2];
     ggml_tensor * mask = dst->src[3];
-    if (!on || !Q || !K || !V || !mask || Q->ne[1] < 32 || mask->type != GGML_TYPE_F16 || K->ne[1] < 4096 ||
+    static const int min_rows = [] { const char * e = getenv("GGML_SYCL_FA_COMPACT_MIN_ROWS"); return e ? atoi(e) : 256; }();
+    if (!on || !Q || !K || !V || !mask || Q->ne[1] < std::max(32, min_rows) || mask->type != GGML_TYPE_F16 || K->ne[1] < 4096 ||
         mask->ne[0] != K->ne[1] || V->ne[1] != K->ne[1] || mask->ne[2] != 1 || mask->ne[3] != 1 || K->ne[3] != 1 ||
         V->ne[3] != 1 || K->ne[2] != V->ne[2] || K->nb[0] != ggml_type_size(K->type) ||
         V->nb[0] != ggml_type_size(V->type) || ggml_get_op_params_i32(dst, 4) > 0) {

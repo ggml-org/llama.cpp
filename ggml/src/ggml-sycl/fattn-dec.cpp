@@ -13,7 +13,9 @@
 #include "dpct/helper.hpp"
 #include "common.hpp"
 
+#include <atomic>
 #include <cmath>
+#include <vector>
 #include <cstring>
 #include <type_traits>
 
@@ -311,6 +313,7 @@ template <int NR, int FA2_WG, bool KQ4>
 static void fa_dec2_partial(const char * Q, size_t nbq1, size_t nbq2, const char * K, size_t nbk1, size_t nbk2,
                             const char * V, size_t nbv1, size_t nbv2, const sycl::half * mask, size_t mask_s1,
                             float * part, sycl::float2 * meta, int n_kv, int chunk, int n_split, int n_head_kv,
+                            const int32_t * tiles, int n_live,
                             int gqa, int R, float scale, dpct::queue_ptr stream) {
     static const bool skip_masked_env = [] { const char * e = getenv("GGML_SYCL_FA_SKIP_MASKED"); return !e || atoi(e) != 0; }();
     const bool        skip_masked     = skip_masked_env;  // a kernel may not read a dynamically initialized static
@@ -406,13 +409,18 @@ static void fa_dec2_partial(const char * Q, size_t nbq1, size_t nbq2, const char
                 const int voff = KQ4 ? BS * vb + 2 + vi % 16 : 34 * vb + 2 + vi;
                 const int vsh  = KQ4 && vi >= 16 ? 4 : 0;  // q4_0: high nibbles hold dims 16-31
 
-                for (int c0 = c_begin; c0 < c_end; c0 += FA2_T) {
+                // tiles != nullptr: chunk counts live tiles, each work-group takes chunk entries of the list
+                const int t_begin = tiles ? split * chunk : 0;
+                const int t_end   = tiles ? sycl::min(t_begin + chunk, n_live) : (c_end - c_begin + FA2_T - 1) / FA2_T;
+                for (int ti = t_begin; ti < t_end; ++ti) {
+                    const int c0      = tiles ? tiles[ti] * FA2_T : c_begin + ti * FA2_T;
+                    const int c_end_t = sycl::min(c0 + FA2_T, tiles ? n_kv : c_end);
                     if (skip_masked) {
                         // the whole work-group takes the same branch, so the barriers below stay matched
                         bool live = false;
                         for (int i = tid; i < FA2_T * nq; i += FA2_WG) {
                             const int c = c0 + i % FA2_T;
-                            if (c < c_end && (float) mask[(size_t) (i / FA2_T) * mask_s1 + c] != -INFINITY) {
+                            if (c < c_end_t && (float) mask[(size_t) (i / FA2_T) * mask_s1 + c] != -INFINITY) {
                                 live = true;
                             }
                         }
@@ -423,7 +431,7 @@ static void fa_dec2_partial(const char * Q, size_t nbq1, size_t nbq2, const char
                     // phase 1: scores, one sub-group per cell
                     for (int ci = sgid; ci < FA2_T; ci += NSG) {
                         const int c = c0 + ci;
-                        if (c < c_end) {
+                        if (c < c_end_t) {
                             const char * krow = Kh + (size_t) c * nbk1;
                             const int *  kw   = (const int *) (krow + kal);
                             int          k4[4];
@@ -513,7 +521,7 @@ static void fa_dec2_partial(const char * Q, size_t nbq1, size_t nbq2, const char
                             acc[r][j] *= al;
                         }
                     }
-                    const int n_c = sycl::min(FA2_T, c_end - c0);
+                    const int n_c = sycl::min(FA2_T, c_end_t - c0);
 #pragma unroll 4
                     for (int ci = 0; ci < n_c; ++ci) {
                         const char *   vrow = Vh + (size_t) (c0 + ci) * nbv1;
@@ -562,6 +570,73 @@ static void fa_dec2_partial(const char * Q, size_t nbq1, size_t nbq2, const char
     });
 }
 
+extern std::atomic<uint64_t> g_ggml_sycl_graph_epoch;  // ggml-sycl.cpp
+
+// live 64-cell tiles of the mask over its first nq rows; nullptr when under a quarter are hidden
+static const int32_t * fa_dec2_live_tiles(ggml_backend_sycl_context & ctx, const ggml_tensor * mask, int nq, int n_kv, int & n_live) {
+    static const int on = [] { const char * e = getenv("GGML_SYCL_FA_DEC2_TILES"); return e ? atoi(e) : 1; }();
+    n_live = 0;
+    if (!on || n_kv < 8 * FA2_T) {
+        return nullptr;
+    }
+    struct entry { const void * ptr = nullptr; uint64_t epoch = ~0ull; int nq = 0, n_kv = 0, n_live = 0; bool use = false;
+                   int32_t * list = nullptr; uint8_t * flags = nullptr; size_t cap = 0; };
+    static entry   cache[GGML_SYCL_MAX_DEVICES][4];
+    static int     next[GGML_SYCL_MAX_DEVICES] = {};
+    const uint64_t epoch = g_ggml_sycl_graph_epoch.load(std::memory_order_relaxed);
+    for (auto & c : cache[ctx.device]) {
+        if (c.ptr == mask->data && c.epoch == epoch && c.nq == nq && c.n_kv == n_kv) {
+            n_live = c.n_live;
+            return c.use ? c.list : nullptr;
+        }
+    }
+    entry &       c  = cache[ctx.device][next[ctx.device]++ % 4];
+    sycl::queue * q  = ctx.stream();
+    const int     nt = (n_kv + FA2_T - 1) / FA2_T;
+    if ((size_t) nt > c.cap) {
+        if (c.list) {
+            q->wait();
+            sycl::free(c.list, *q);
+            sycl::free(c.flags, *q);
+        }
+        c.cap   = (size_t) nt + nt / 4;
+        c.list  = sycl::malloc_device<int32_t>(c.cap, *q);
+        c.flags = sycl::malloc_device<uint8_t>(c.cap, *q);
+    }
+    const sycl::half * m     = (const sycl::half *) mask->data;
+    const size_t       s1    = mask->nb[1] / sizeof(sycl::half);
+    uint8_t *          flags = c.flags;
+    q->parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) nt * FA2_T), sycl::range<1>(FA2_T)), [=](sycl::nd_item<1> it) {
+        const int col = (int) it.get_global_id(0);
+        bool      vis = false;
+        if (col < n_kv) {
+            for (int r = 0; r < nq && !vis; ++r) {
+                vis = (float) m[(size_t) r * s1 + col] != -INFINITY;
+            }
+        }
+        const bool any = sycl::any_of_group(it.get_group(), vis);
+        if (it.get_local_id(0) == 0) {
+            flags[it.get_group(0)] = any ? 1 : 0;
+        }
+    });
+    std::vector<uint8_t> hf((size_t) nt);
+    q->memcpy(hf.data(), flags, (size_t) nt).wait();
+    std::vector<int32_t> hl;
+    hl.reserve((size_t) nt);
+    for (int t = 0; t < nt; ++t) {
+        if (hf[(size_t) t]) {
+            hl.push_back(t);
+        }
+    }
+    c.ptr = mask->data; c.epoch = epoch; c.nq = nq; c.n_kv = n_kv; c.n_live = (int) hl.size();
+    c.use = !hl.empty() && hl.size() * 4 <= (size_t) nt * 3;
+    if (c.use) {
+        q->memcpy(c.list, hl.data(), hl.size() * sizeof(int32_t)).wait();
+    }
+    n_live = c.n_live;
+    return c.use ? c.list : nullptr;
+}
+
 template <int NR, int WGS, bool KQ4>
 static void fa_dec2_launch(ggml_backend_sycl_context & ctx, ggml_tensor * dst, int R, int gqa, float scale) {
     const ggml_tensor * Q    = dst->src[0];
@@ -582,6 +657,15 @@ static void fa_dec2_launch(ggml_backend_sycl_context & ctx, ggml_tensor * dst, i
     int chunk         = (n_kv + n_split - 1) / n_split;
     chunk             = (chunk + FA2_T - 1) / FA2_T * FA2_T;
     n_split           = (n_kv + chunk - 1) / chunk;
+    // a unified pool with other slots' cells: split only the live tiles
+    int             n_live = 0;
+    const int32_t * tiles  = fa_dec2_live_tiles(ctx, mask, (R + gqa - 1) / gqa, n_kv, n_live);
+    if (tiles) {
+        n_split = std::max(1, (split_mult * nsm + n_head_kv - 1) / n_head_kv);
+        n_split = std::min(n_split, std::max(1, n_live / 2));
+        chunk   = (n_live + n_split - 1) / n_split;  // tiles per work-group
+        n_split = (n_live + chunk - 1) / chunk;
+    }
 
     dpct::queue_ptr stream = ctx.stream();
     ggml_sycl_pool_alloc<float>        part(ctx.pool(), (size_t) n_head_kv * n_split * NR * 256);
@@ -589,7 +673,7 @@ static void fa_dec2_launch(ggml_backend_sycl_context & ctx, ggml_tensor * dst, i
 
     fa_dec2_partial<NR, WGS, KQ4>((const char *) Q->data, Q->nb[1], Q->nb[2], (const char *) K->data, K->nb[1], K->nb[2],
                         (const char *) V->data, V->nb[1], V->nb[2], (const sycl::half *) mask->data,
-                        mask->nb[1] / sizeof(sycl::half), part.get(), meta.get(), n_kv, chunk, n_split, n_head_kv,
+                        mask->nb[1] / sizeof(sycl::half), part.get(), meta.get(), n_kv, chunk, n_split, n_head_kv, tiles, n_live,
                         gqa, R, scale, stream);
     fa_dec_combine<256>(part.get(), meta.get(), (float *) dst->data, n_split, n_head_kv, NR, gqa, R, n_head, stream);
 }
