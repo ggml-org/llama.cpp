@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <unordered_map>
 #include <vector>
+#include <mutex>
 
 #ifdef __APPLE__
 #include <sys/types.h>
@@ -558,6 +559,43 @@ void ggml_backend_tensor_get(const struct ggml_tensor * tensor, void * data, siz
     buf->iface.get_tensor(buf, tensor, data, offset, size);
 }
 
+// 28 Oct 2026: coalesced fallback for buffers without set/get_tensor_2d (see ggml_backend_tensor_set_2d)
+#define GGML_BACKEND_2D_CHUNK ((size_t) 64*1024*1024)
+static bool ggml_backend_2d_coalesce_enabled(void) {
+    static const bool on = [] { const char * e = getenv("GGML_BACKEND_2D_COALESCE"); return !e || atoi(e) != 0; }();
+    return on;
+}
+
+// pinned staging for the coalesced copies: one GGML_BACKEND_2D_CHUNK buffer per device, kept for the process
+struct ggml_backend_2d_staging {
+    std::vector<uint8_t> vec;
+    uint8_t * ptr = nullptr;
+    std::unique_lock<std::mutex> lock;
+};
+
+static void ggml_backend_2d_staging_get(ggml_backend_buffer_t buf, size_t size, ggml_backend_2d_staging & st) {
+    static const bool pinned = [] { const char * e = getenv("GGML_BACKEND_2D_PINNED"); return !e || atoi(e) != 0; }();
+    static std::mutex mtx;
+    static std::unordered_map<ggml_backend_dev_t, ggml_backend_buffer_t> bufs;
+    ggml_backend_dev_t dev = pinned && size <= GGML_BACKEND_2D_CHUNK && buf->buft ? ggml_backend_buft_get_device(buf->buft) : nullptr;
+    if (dev) {
+        st.lock = std::unique_lock<std::mutex>(mtx);
+        auto it = bufs.find(dev);
+        if (it == bufs.end()) {
+            ggml_backend_buffer_type_t hbt = ggml_backend_dev_host_buffer_type(dev);
+            ggml_backend_buffer_t hb = hbt ? ggml_backend_buft_alloc_buffer(hbt, GGML_BACKEND_2D_CHUNK) : nullptr;
+            it = bufs.emplace(dev, hb).first;
+        }
+        if (it->second) {
+            st.ptr = (uint8_t *) ggml_backend_buffer_get_base(it->second);
+            return;
+        }
+        st.lock.unlock();
+    }
+    st.vec.resize(size);
+    st.ptr = st.vec.data();
+}
+
 void ggml_backend_tensor_set_2d(struct ggml_tensor * tensor, const void * data, size_t offset, size_t size,
             size_t n_copies, size_t stride_tensor, size_t stride_data) {
     GGML_ASSERT(tensor);
@@ -565,6 +603,20 @@ void ggml_backend_tensor_set_2d(struct ggml_tensor * tensor, const void * data, 
     GGML_ASSERT(buf != NULL && "tensor buffer not set");
 
     if (n_copies <= 1 || buf->iface.set_tensor_2d == NULL) {
+        if (n_copies > 1 && size > 0 && stride_tensor == size && ggml_backend_2d_coalesce_enabled()) {
+            // device rows are back to back: gather on the host, one transfer per chunk
+            const size_t rows_per_chunk = std::max<size_t>(1, GGML_BACKEND_2D_CHUNK / size);
+            ggml_backend_2d_staging staging;
+            ggml_backend_2d_staging_get(buf, std::min(n_copies, rows_per_chunk) * size, staging);
+            for (size_t i0 = 0; i0 < n_copies; i0 += rows_per_chunk) {
+                const size_t n = std::min(rows_per_chunk, n_copies - i0);
+                for (size_t i = 0; i < n; i++) {
+                    memcpy(staging.ptr + i*size, (const char *) data + (i0 + i)*stride_data, size);
+                }
+                ggml_backend_tensor_set(tensor, staging.ptr, offset + i0*size, n*size);
+            }
+            return;
+        }
         for (size_t i = 0; i < n_copies; i++) {
             ggml_backend_tensor_set(tensor, (const char *) data + i*stride_data, offset + i*stride_tensor, size);
         }
@@ -587,6 +639,20 @@ void ggml_backend_tensor_get_2d(const struct ggml_tensor * tensor, void * data, 
     GGML_ASSERT(buf != NULL && "tensor buffer not set");
 
     if (n_copies <= 1 || buf->iface.get_tensor_2d == NULL) {
+        // one transfer per chunk when the rows are back to back on the device, or the gaps at most double the bytes read
+        if (n_copies > 1 && size > 0 && stride_tensor >= size && stride_tensor <= 2*size && ggml_backend_2d_coalesce_enabled()) {
+            const size_t rows_per_chunk = std::max<size_t>(1, GGML_BACKEND_2D_CHUNK / stride_tensor);
+            ggml_backend_2d_staging staging;
+            ggml_backend_2d_staging_get(buf, std::min(n_copies, rows_per_chunk) * stride_tensor, staging);
+            for (size_t i0 = 0; i0 < n_copies; i0 += rows_per_chunk) {
+                const size_t n = std::min(rows_per_chunk, n_copies - i0);
+                ggml_backend_tensor_get(tensor, staging.ptr, offset + i0*stride_tensor, (n - 1)*stride_tensor + size);
+                for (size_t i = 0; i < n; i++) {
+                    memcpy((char *) data + (i0 + i)*stride_data, staging.ptr + i*stride_tensor, size);
+                }
+            }
+            return;
+        }
         for (size_t i = 0; i < n_copies; i++) {
             ggml_backend_tensor_get(tensor, (char *) data + i*stride_data, offset + i*stride_tensor, size);
         }
