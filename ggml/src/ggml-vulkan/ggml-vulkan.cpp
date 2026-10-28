@@ -6081,6 +6081,12 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context * 
 
     // heuristic to choose workgroup size
     uint32_t dmmv_wg = DMMV_WG_SIZE_SUBGROUP;
+    // Long rows (k >= 8192) on AMD RDNA: the 4-subgroup workgroup (in-workgroup split of K) is faster (Strix Halo, GLM-5.3
+    // Q6_K 4096x8192 / x12288 / x16384: 3-7% per call at 1 and 3 columns, decode +1.4%; 27 Oct 2026).
+    // GGML_VK_DMMV_WG_KMIN=K sets the threshold on any vendor, a negative value turns it off.
+    static const int64_t dmmv_wg_kmin_env = [] { const char * e = getenv("GGML_VK_DMMV_WG_KMIN"); return e ? (int64_t) atoll(e) : (int64_t) INT64_MIN; }();
+    const int64_t dmmv_wg_kmin = dmmv_wg_kmin_env != INT64_MIN ? dmmv_wg_kmin_env :
+        (ctx->device->vendor_id == VK_VENDOR_ID_AMD && ctx->device->architecture != AMD_GCN) ? 8192 : -1;
     if ((ctx->device->vendor_id == VK_VENDOR_ID_NVIDIA && ctx->device->architecture != vk_device_architecture::NVIDIA_PRE_TURING) || ctx->device->vendor_id == VK_VENDOR_ID_INTEL) {
         // Prefer larger workgroups when M is small, to spread the work out more
         // and keep more SMs busy.
@@ -6096,6 +6102,9 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context * 
         }
     }
 
+    if (dmmv_wg_kmin >= 0 && (int64_t) k >= dmmv_wg_kmin) {
+        dmmv_wg = DMMV_WG_SIZE_LARGE;
+    }
     if (b_type == GGML_TYPE_Q8_1) {
         static const bool mmvq_large = getenv("GGML_VK_MMVQ_LARGE") != nullptr;
         if (ctx->device->vendor_id == VK_VENDOR_ID_INTEL && !mmvq_large) {
