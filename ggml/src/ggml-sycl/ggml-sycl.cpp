@@ -106,6 +106,7 @@ int g_ggml_sycl_debug = 0;
 int g_ggml_sycl_dev_debug = 0;
 int g_ggml_sycl_enable_optimize = 1;
 int g_ggml_sycl_enable_graph = 0;
+std::atomic<uint64_t> g_ggml_sycl_graph_epoch{0};
 int g_ggml_sycl_enable_dnn = 1;
 int g_ggml_sycl_fa_onednn = 1;
 int g_ggml_sycl_fa_onednn_max_kv = 0;
@@ -6870,6 +6871,7 @@ struct sycl_op_timer {
 };
 
 static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * sycl_ctx, ggml_cgraph * cgraph) {
+    g_ggml_sycl_graph_epoch.fetch_add(1, std::memory_order_relaxed);  // fattn.cpp: KV window cache
     bool time_this_graph = false;
     if (ggml_sycl_op_timing_mode()) {
         for (int i = 0; i < cgraph->n_nodes; i++) {

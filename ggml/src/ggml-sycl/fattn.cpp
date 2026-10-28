@@ -12,6 +12,8 @@
 
 
 #include <sycl/sycl.hpp>
+#include <atomic>
+#include <climits>
 #include "dpct/helper.hpp"
 #include "common.hpp"
 #include "fattn-common.hpp"
@@ -287,7 +289,7 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
 
 bool ggml_sycl_flash_attn_ext_dec(ggml_backend_sycl_context & ctx, ggml_tensor * dst);  // fattn-dec.cpp
 
-void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
+static void ggml_sycl_flash_attn_ext_impl(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     ggml_sycl_set_device(ctx.device);
 
     ggml_tensor * Q = dst->src[0];
@@ -502,4 +504,82 @@ ggml_sycl_fattn_extra ggml_sycl_fattn_get_extra(const ggml_tensor * dst) {
 size_t ggml_sycl_flash_attn_ext_get_alloc_size(const ggml_tensor * dst) {
     const ggml_sycl_fattn_extra extra = ggml_sycl_fattn_get_extra(dst);
     return (size_t) (extra.end - (uintptr_t) dst->data);
+}
+
+extern std::atomic<uint64_t> g_ggml_sycl_graph_epoch;  // ggml-sycl.cpp, bumped at every graph compute
+
+// first and last mask column (over the first nq rows) with any entry above -inf; lo > hi when everything is masked
+static void fa_window_range(ggml_backend_sycl_context & ctx, const ggml_tensor * mask, int64_t nq, int64_t n_kv, int & lo, int & hi) {
+    struct entry { const void * ptr; uint64_t epoch; int64_t nq, n_kv; int lo, hi; };
+    static thread_local entry cache[GGML_SYCL_MAX_DEVICES] = {};
+    const uint64_t epoch = g_ggml_sycl_graph_epoch.load(std::memory_order_relaxed);
+    entry & c = cache[ctx.device];
+    if (c.ptr == mask->data && c.epoch == epoch && c.nq == nq && c.n_kv == n_kv) {
+        lo = c.lo;
+        hi = c.hi;
+        return;
+    }
+    dpct::queue_ptr stream = ctx.stream();
+    ggml_sycl_pool_alloc<int> r(ctx.pool(), 2);
+    int * d = r.get();
+    stream->single_task([=]() { d[0] = INT32_MAX; d[1] = -1; });
+    const sycl::half * m  = (const sycl::half *) mask->data;
+    const size_t       s1 = mask->nb[1] / sizeof(sycl::half);
+    constexpr int      WG = 256;
+    const size_t       nc = (size_t) GGML_PAD(n_kv, (int64_t) WG);
+    stream->parallel_for(sycl::nd_range<2>(sycl::range<2>((size_t) nq, nc), sycl::range<2>(1, WG)), [=](sycl::nd_item<2> it) {
+        const int64_t row = (int64_t) it.get_global_id(0);
+        const int64_t col = (int64_t) it.get_global_id(1);
+        const bool    vis = col < n_kv && (float) m[(size_t) row * s1 + col] != -INFINITY;
+        const int     mn  = sycl::reduce_over_group(it.get_group(), vis ? (int) col : INT32_MAX, sycl::minimum<int>());
+        const int     mx  = sycl::reduce_over_group(it.get_group(), vis ? (int) col : -1, sycl::maximum<int>());
+        if (it.get_local_id(1) == 0 && mx >= 0) {
+            sycl::atomic_ref<int, sycl::memory_order::relaxed, sycl::memory_scope::device> a0(d[0]), a1(d[1]);
+            a0.fetch_min(mn);
+            a1.fetch_max(mx);
+        }
+    });
+    int h[2];
+    stream->memcpy(h, d, sizeof(h)).wait();
+    lo = h[0];
+    hi = h[1];
+    c  = { mask->data, epoch, nq, n_kv, lo, hi };
+}
+
+void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
+    static const int win = ggml_sycl_get_env("GGML_SYCL_FA_WINDOW", 1);
+    ggml_tensor * Q    = dst->src[0];
+    ggml_tensor * K    = dst->src[1];
+    ggml_tensor * V    = dst->src[2];
+    ggml_tensor * mask = dst->src[3];
+    if (!win || !mask || !Q || !K || !V || Q->ne[1] < 32 || mask->type != GGML_TYPE_F16 || K->ne[1] < 4096 ||
+        mask->ne[0] != K->ne[1] || V->ne[1] != K->ne[1] || mask->ne[2] != 1 || mask->ne[3] != 1 || K->ne[3] != 1 ||
+        V->ne[3] != 1 || ggml_get_op_params_i32(dst, 4) > 0) {
+        ggml_sycl_flash_attn_ext_impl(ctx, dst);
+        return;
+    }
+    const int64_t n_kv = K->ne[1];
+    int lo, hi;
+    fa_window_range(ctx, mask, Q->ne[1], n_kv, lo, hi);
+    if (lo > hi) {  // fully masked rows: leave it to the kernels
+        ggml_sycl_flash_attn_ext_impl(ctx, dst);
+        return;
+    }
+    const int64_t w0 = (int64_t) lo / 256 * 256;
+    const int64_t w1 = std::min<int64_t>(n_kv, GGML_PAD((int64_t) hi + 1, 256));
+    if ((w1 - w0) * 4 > n_kv * 3) {  // under a quarter hidden: not worth the views
+        ggml_sycl_flash_attn_ext_impl(ctx, dst);
+        return;
+    }
+    ggml_tensor k2 = *K, v2 = *V, m2 = *mask, d2 = *dst;
+    k2.ne[1] = w1 - w0;
+    k2.data  = (char *) K->data + w0 * K->nb[1];
+    v2.ne[1] = w1 - w0;
+    v2.data  = (char *) V->data + w0 * V->nb[1];
+    m2.ne[0] = w1 - w0;
+    m2.data  = (char *) mask->data + w0 * mask->nb[0];
+    d2.src[1] = &k2;
+    d2.src[2] = &v2;
+    d2.src[3] = &m2;
+    ggml_sycl_flash_attn_ext_impl(ctx, &d2);
 }
