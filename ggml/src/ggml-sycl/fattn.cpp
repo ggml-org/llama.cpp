@@ -554,8 +554,11 @@ void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_tensor * dst
     ggml_tensor * mask = dst->src[3];
     static const int win_dbg = ggml_sycl_get_env("GGML_SYCL_FA_WINDOW_DEBUG", 0);
     static int       dbg_n   = 0;
-    if (win_dbg && dbg_n < 40 && Q && K && mask) {
+    static uint64_t  dbg_ep  = ~0ull;
+    const uint64_t   ep_now  = g_ggml_sycl_graph_epoch.load(std::memory_order_relaxed);
+    if (win_dbg && dbg_n < 400 && dbg_ep != ep_now && Q && K && mask && Q->ne[1] >= 32) {  // first prompt-size call per graph
         dbg_n++;
+        dbg_ep = ep_now;
         int lo = -2, hi = -2;
         if (Q->ne[1] >= 32 && mask->type == GGML_TYPE_F16) {
             fa_window_range(ctx, mask, Q->ne[1], K->ne[1], lo, hi);
