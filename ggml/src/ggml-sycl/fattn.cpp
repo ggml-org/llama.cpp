@@ -563,8 +563,7 @@ void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_tensor * dst
         if (Q->ne[1] >= 32 && mask->type == GGML_TYPE_F16) {
             fa_window_range(ctx, mask, Q->ne[1], K->ne[1], lo, hi);
         }
-        GGML_LOG_INFO("[FA-WIN] dev %d Q %lld x %lld x %lld  K %lld x %lld x %lld (%s)  mask %lld x %lld x %lld x %lld (%s)  p4 %d  lo %d hi %d
-",
+        GGML_LOG_INFO("[FA-WIN] dev %d Q %lld x %lld x %lld  K %lld x %lld x %lld (%s)  mask %lld x %lld x %lld x %lld (%s)  p4 %d  lo %d hi %d\n",
                       ctx.device, (long long) Q->ne[0], (long long) Q->ne[1], (long long) Q->ne[2], (long long) K->ne[0],
                       (long long) K->ne[1], (long long) K->ne[2], ggml_type_name(K->type), (long long) mask->ne[0],
                       (long long) mask->ne[1], (long long) mask->ne[2], (long long) mask->ne[3], ggml_type_name(mask->type),
