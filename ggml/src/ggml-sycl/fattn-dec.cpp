@@ -675,7 +675,30 @@ bool ggml_sycl_flash_attn_ext_dec(ggml_backend_sycl_context & ctx, ggml_tensor *
     const int gqa = (int) (Q->ne[2] / K->ne[2]);
     const int R   = (int) Q->ne[1] * gqa;
     if (R > 32) {
-        return false;
+        static const int chunk_tok = [] { const char * e = getenv("GGML_SYCL_FA_DEC_CHUNK_TOK"); return e ? atoi(e) : 64; }();
+        const int tpc = 32 / gqa;  // tokens per dec2 pass
+        if (!dec2 || D != 256 || tpc < 1 || Q->ne[1] > chunk_tok || (K->type != GGML_TYPE_Q8_0 && !q4) ||
+            dst->ne[1] != Q->ne[2] || dst->ne[2] != Q->ne[1]) {
+            return false;
+        }
+        for (int64_t t0 = 0; t0 < Q->ne[1]; t0 += tpc) {
+            const int   nt = (int) std::min<int64_t>(tpc, Q->ne[1] - t0);
+            ggml_tensor q2 = *Q;
+            q2.ne[1]       = nt;
+            q2.data        = (char *) Q->data + t0 * Q->nb[1];
+            ggml_tensor m2 = *mask;
+            m2.ne[1]       = nt;
+            m2.data        = (char *) mask->data + t0 * mask->nb[1];
+            ggml_tensor d2 = *dst;
+            d2.ne[2]       = nt;
+            d2.data        = (char *) dst->data + t0 * dst->nb[2];
+            d2.src[0]      = &q2;
+            d2.src[3]      = &m2;
+            const bool ok  = q4 ? fa_dec2_dispatch<true>(ctx, &d2, nt * gqa, gqa, scale)
+                                : fa_dec2_dispatch<false>(ctx, &d2, nt * gqa, gqa, scale);
+            GGML_ASSERT(ok);
+        }
+        return true;
     }
 
     if (q4) {
