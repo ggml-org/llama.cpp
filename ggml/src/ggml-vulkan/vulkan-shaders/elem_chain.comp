@@ -1,0 +1,71 @@
+#version 450
+
+// Fused chain of elementwise f32 ops (27 Oct 2026): up to 8 steps of add / mul / sub with one of two broadcast operands,
+// scale with bias, sigmoid, silu, exp, neg, softplus, applied to one contiguous input and written once. Saves one
+// dispatch (and one round trip through memory) per step; the formulas match unary.comp and scale.comp.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout (binding = 0) readonly buffer X {float data_x[];};
+layout (binding = 1) readonly buffer A {float data_a[];};
+layout (binding = 2) readonly buffer B {float data_b[];};
+layout (binding = 3) writeonly buffer D {float data_d[];};
+
+layout (push_constant) uniform parameter {
+    uint ne, ne0, ne1, ne2;
+    uint a_ne0, a_ne1, a_ne2, a_ne3;
+    uint b_ne0, b_ne1, b_ne2, b_ne3;
+    uint nsteps, ops, opnd, x_off;
+    uint a_off, b_off, d_off, row_stride;
+    float p0, p1, p2, p3, p4, p5;
+} pc;
+
+float operand(const uint slot, const uint i0, const uint i1, const uint i2, const uint i3) {
+    if (slot == 1u) {
+        return data_a[pc.a_off + (i0 % pc.a_ne0) + pc.a_ne0 * ((i1 % pc.a_ne1) + pc.a_ne1 * ((i2 % pc.a_ne2) + pc.a_ne2 * (i3 % pc.a_ne3)))];
+    }
+    return data_b[pc.b_off + (i0 % pc.b_ne0) + pc.b_ne0 * ((i1 % pc.b_ne1) + pc.b_ne1 * ((i2 % pc.b_ne2) + pc.b_ne2 * (i3 % pc.b_ne3)))];
+}
+
+void main() {
+    const uint idx = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * pc.row_stride;
+    if (idx >= pc.ne) {
+        return;
+    }
+    const uint i0 = idx % pc.ne0;
+    uint r = idx / pc.ne0;
+    const uint i1 = r % pc.ne1;
+    r /= pc.ne1;
+    const uint i2 = r % pc.ne2;
+    const uint i3 = r / pc.ne2;
+
+    float v = data_x[pc.x_off + idx];
+    uint pi = 0;
+    for (uint s = 0; s < pc.nsteps; ++s) {
+        const uint op = (pc.ops >> (4u * s)) & 15u;
+        const uint sl = (pc.opnd >> (2u * s)) & 3u;
+        if (op == 1u) {
+            v += operand(sl, i0, i1, i2, i3);
+        } else if (op == 2u) {
+            v *= operand(sl, i0, i1, i2, i3);
+        } else if (op == 3u) {
+            const float sc = pi == 0u ? pc.p0 : (pi == 2u ? pc.p2 : pc.p4);
+            const float bi = pi == 0u ? pc.p1 : (pi == 2u ? pc.p3 : pc.p5);
+            v = v * sc + bi;
+            pi += 2u;
+        } else if (op == 4u) {
+            v = 1.0f / (1.0f + exp(-v));
+        } else if (op == 5u) {
+            v = v / (1.0f + exp(-v));
+        } else if (op == 6u) {
+            v = exp(v);
+        } else if (op == 7u) {
+            v = -v;
+        } else if (op == 8u) {
+            v = (v > 20.0f) ? v : log(1.0f + exp(v));
+        } else if (op == 9u) {
+            v -= operand(sl, i0, i1, i2, i3);
+        }
+    }
+    data_d[pc.d_off + idx] = v;
+}

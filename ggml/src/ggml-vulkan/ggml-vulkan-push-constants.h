@@ -198,6 +198,15 @@ struct vk_op_dsv4_hc_pre_push_constants {
     float scale;
 };
 
+struct vk_op_elem_chain_push_constants {
+    uint32_t ne, ne0, ne1, ne2;
+    uint32_t a_ne0, a_ne1, a_ne2, a_ne3;
+    uint32_t b_ne0, b_ne1, b_ne2, b_ne3;
+    uint32_t nsteps, ops, opnd, x_off;
+    uint32_t a_off, b_off, d_off, row_stride;
+    float p0, p1, p2, p3, p4, p5;
+};
+
 struct vk_op_dsv4_hc_post_push_constants {
     uint32_t n_embd;
     uint32_t n_tokens;

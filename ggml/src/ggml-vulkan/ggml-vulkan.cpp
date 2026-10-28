@@ -3998,6 +3998,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 
     ggml_vk_create_pipeline(device, device->pipeline_dsv4_hc_pre_f32,        "dsv4_hc_pre_f32",        dsv4_hc_pre_f32_len,  dsv4_hc_pre_f32_data,  "main", 3, sizeof(vk_op_dsv4_hc_pre_push_constants),  {256, 1, 1}, { 256, 0 }, 1);
     ggml_vk_create_pipeline(device, device->pipeline_dsv4_hc_pre_gated_f32,  "dsv4_hc_pre_gated_f32",  dsv4_hc_pre_f32_len,  dsv4_hc_pre_f32_data,  "main", 3, sizeof(vk_op_dsv4_hc_pre_push_constants),  {256, 1, 1}, { 256, 1 }, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_elem_chain_f32, "elem_chain_f32", elem_chain_f32_len, elem_chain_f32_data, "main", 4, sizeof(vk_op_elem_chain_push_constants), {256, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_dsv4_hc_post_f32,       "dsv4_hc_post_f32",       dsv4_hc_post_f32_len, dsv4_hc_post_f32_data, "main", 5, sizeof(vk_op_dsv4_hc_post_push_constants), {256, 1, 1}, { 256, 1 }, 1);
     ggml_vk_create_pipeline(device, device->pipeline_dsv4_hc_post_nocomb_f32,"dsv4_hc_post_nocomb_f32",dsv4_hc_post_f32_len, dsv4_hc_post_f32_data, "main", 5, sizeof(vk_op_dsv4_hc_post_push_constants), {256, 1, 1}, { 256, 0 }, 1);
 
@@ -7829,6 +7830,170 @@ void ggml_vk_dsv4_hc_pre(ggml_backend_vk_context * ctx, vk_context& subctx, cons
     init_pushconst_tensor_offsets(ctx, pc, x, weights, nullptr, nullptr, dst);
 
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { x_buf, w_buf, d_buf }, pc, { n_embd, n_tokens, 1 });
+}
+
+// ---- fused elementwise chains (27 Oct 2026) ----
+struct vk_elem_chain_plan {
+    int n = 0;
+    uint32_t ops = 0, opnd = 0;
+    float p[6] = {};
+    int np = 0;
+    const ggml_tensor * x = nullptr;
+    const ggml_tensor * opd[2] = {};
+};
+
+static uint32_t ggml_vk_elem_chain_opcode(const ggml_tensor * t) {
+    switch (t->op) {
+        case GGML_OP_ADD:   return 1;
+        case GGML_OP_MUL:   return 2;
+        case GGML_OP_SCALE: return 3;
+        case GGML_OP_SUB:   return 9;
+        case GGML_OP_UNARY:
+            switch (ggml_get_unary_op(t)) {
+                case GGML_UNARY_OP_SIGMOID:  return 4;
+                case GGML_UNARY_OP_SILU:     return 5;
+                case GGML_UNARY_OP_EXP:      return 6;
+                case GGML_UNARY_OP_NEG:      return 7;
+                case GGML_UNARY_OP_SOFTPLUS: return 8;
+                default:                     return 0;
+            }
+        default: return 0;
+    }
+}
+
+static bool ggml_vk_elem_chain_ok(const ggml_tensor * t) {
+    return t && t->type == GGML_TYPE_F32 && ggml_is_contiguous(t);
+}
+
+// Returns the number of nodes (>= 2) of an elementwise chain starting at node i, 0 if none.
+static int ggml_vk_elem_chain_detect(const ggml_cgraph * cgraph, int i, vk_elem_chain_plan & pl) {
+    static const bool enabled = [] { const char * e = getenv("GGML_VK_ELEM_CHAIN"); return !e || atoi(e) != 0; }();
+    if (!enabled) {
+        return 0;
+    }
+    const ggml_tensor * n0 = cgraph->nodes[i];
+    if (!ggml_vk_elem_chain_opcode(n0) || !ggml_vk_elem_chain_ok(n0) || ggml_nelements(n0) > (int64_t) 65535 * 256 * 64) {
+        return 0;
+    }
+    pl = vk_elem_chain_plan{};
+    enum ggml_op ops_arr[8];
+    const ggml_tensor * prev = nullptr;
+    int n = 0;
+    for (int k = 0; k < 8 && i + k < cgraph->n_nodes; ++k) {
+        const ggml_tensor * t = cgraph->nodes[i + k];
+        const uint32_t op = ggml_vk_elem_chain_opcode(t);
+        if (!op || !ggml_vk_elem_chain_ok(t) || !ggml_are_same_shape(t, n0)) {
+            break;
+        }
+        const ggml_tensor * vin = nullptr;
+        const ggml_tensor * other = nullptr;
+        if (op == 1 || op == 2 || op == 9) {
+            const ggml_tensor * s0 = t->src[0];
+            const ggml_tensor * s1 = t->src[1];
+            if (!s0 || !s1) {
+                break;
+            }
+            if (k == 0) {
+                if (ggml_vk_elem_chain_ok(s0) && ggml_are_same_shape(s0, t)) {
+                    vin = s0; other = s1;
+                } else if (op != 9 && ggml_vk_elem_chain_ok(s1) && ggml_are_same_shape(s1, t)) {
+                    vin = s1; other = s0;
+                } else {
+                    break;
+                }
+            } else if (s0 == prev) {
+                vin = s0; other = s1;
+            } else if (op != 9 && s1 == prev) {
+                vin = s1; other = s0;
+            } else {
+                break;
+            }
+            if (other == prev || !ggml_vk_elem_chain_ok(other) || !ggml_can_repeat(other, t)) {
+                break;
+            }
+        } else {
+            vin = t->src[0];
+            if (k == 0) {
+                if (!ggml_vk_elem_chain_ok(vin) || !ggml_are_same_shape(vin, t)) {
+                    break;
+                }
+            } else if (vin != prev) {
+                break;
+            }
+            if (op == 3 && pl.np + 2 > 6) {
+                break;
+            }
+        }
+        uint32_t slot = 0;
+        if (other) {
+            if (pl.opd[0] == other) {
+                slot = 1;
+            } else if (pl.opd[1] == other) {
+                slot = 2;
+            } else if (!pl.opd[0]) {
+                pl.opd[0] = other; slot = 1;
+            } else if (!pl.opd[1]) {
+                pl.opd[1] = other; slot = 2;
+            } else {
+                break;
+            }
+        }
+        if (k == 0) {
+            pl.x = vin;
+        }
+        if (op == 3) {
+            pl.p[pl.np++] = ggml_get_op_params_f32(t, 0);
+            pl.p[pl.np++] = ggml_get_op_params_f32(t, 1);
+        }
+        pl.ops  |= op << (4 * k);
+        pl.opnd |= slot << (2 * k);
+        ops_arr[k] = t->op;
+        prev = t;
+        n = k + 1;
+    }
+    // the intermediates must not be used outside the chain (nor be graph outputs); shorten until that holds
+    while (n >= 2) {
+        const int outputs[1] = { i + n - 1 };
+        if (ggml_can_fuse_subgraph(cgraph, i, n, ops_arr, outputs, 1)) {
+            break;
+        }
+        --n;
+    }
+    if (n < 2) {
+        return 0;
+    }
+    pl.n = n;
+    return n;
+}
+
+static void ggml_vk_elem_chain(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_cgraph * cgraph, int node_idx) {
+    vk_elem_chain_plan pl;
+    const int n = ggml_vk_elem_chain_detect(cgraph, node_idx, pl);
+    GGML_ASSERT(n == ctx->num_additional_fused_ops + 1);
+    ggml_tensor * dst = cgraph->nodes[node_idx + n - 1];
+    const ggml_tensor * a = pl.opd[0] ? pl.opd[0] : pl.x;
+    const ggml_tensor * b = pl.opd[1] ? pl.opd[1] : a;
+
+    vk_pipeline pipeline = ctx->device->pipeline_elem_chain_f32;
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+
+    const uint32_t ne = (uint32_t) ggml_nelements(dst);
+    const uint32_t groups = CEIL_DIV(ne, 256u);
+    const uint32_t gx = std::min(groups, 65535u);
+    const uint32_t gy = CEIL_DIV(groups, gx);
+
+    vk_op_elem_chain_push_constants pc = {
+        ne, (uint32_t) dst->ne[0], (uint32_t) dst->ne[1], (uint32_t) dst->ne[2],
+        (uint32_t) a->ne[0], (uint32_t) a->ne[1], (uint32_t) a->ne[2], (uint32_t) a->ne[3],
+        (uint32_t) b->ne[0], (uint32_t) b->ne[1], (uint32_t) b->ne[2], (uint32_t) b->ne[3],
+        (uint32_t) n, pl.ops, pl.opnd, get_misalign_bytes(ctx, pl.x) / 4,
+        get_misalign_bytes(ctx, a) / 4, get_misalign_bytes(ctx, b) / 4, get_misalign_bytes(ctx, dst) / 4, gx * 256u,
+        pl.p[0], pl.p[1], pl.p[2], pl.p[3], pl.p[4], pl.p[5],
+    };
+
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+        { ggml_vk_tensor_subbuffer(ctx, pl.x, true), ggml_vk_tensor_subbuffer(ctx, a, true), ggml_vk_tensor_subbuffer(ctx, b, true), ggml_vk_tensor_subbuffer(ctx, dst, true) },
+        pc, { gx * 256u, gy, 1 });
 }
 
 void ggml_vk_dsv4_hc_post(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * x, const ggml_tensor * residual, const ggml_tensor * post, const ggml_tensor * comb, ggml_tensor * dst, const ggml_tensor * gate_scale_in) {
@@ -13183,6 +13348,9 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
     // closed explicitly below, and by the destructor on the early returns
     ggml_vk_debug_label dbg(compute_ctx, cgraph, node_idx, ctx->num_additional_fused_ops);
 
+    if (ctx->fused_elem_chain) {
+        ggml_vk_elem_chain(ctx, compute_ctx, cgraph, node_idx);
+    } else
     switch (node->op) {
     case GGML_OP_REPEAT:
         ggml_vk_repeat(ctx, compute_ctx, src0, node);
@@ -15325,6 +15493,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         ctx->fused_topk_moe_scale = false;
         ctx->fused_topk_qsa = false;
         ctx->fused_hc_post_gate = false;
+        ctx->fused_elem_chain = false;
         ctx->fused_rms_norm_mode = RMS_NORM_COUNT;
         const char *fusion_string {};
         if (!ctx->device->disable_fusion) {
@@ -15502,6 +15671,15 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 ctx->fused_topk_moe_mode = TOPK_MOE_LATE_SOFTMAX;
                 fusion_string = "TOPK_MOE_LATE_SOFTMAX";
                 std::fill_n(op_srcs_fused_elementwise, ctx->num_additional_fused_ops + 1, false);
+            } else {
+                vk_elem_chain_plan pl;
+                const int n = ggml_vk_elem_chain_detect(cgraph, i, pl);
+                if (n >= 2) {
+                    ctx->num_additional_fused_ops = n - 1;
+                    ctx->fused_elem_chain = true;
+                    fusion_string = "ELEM_CHAIN";
+                    std::fill_n(op_srcs_fused_elementwise, n, true);
+                }
             }
             if (ctx->fused_topk_moe_mode != TOPK_MOE_COUNT) {
                 // Look for an additional scale op to fuse - occurs in deepseek2 and nemotron3 nano.
@@ -15567,6 +15745,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 ctx->fused_topk_moe_scale = false;
                 ctx->fused_topk_qsa = false;
                 ctx->fused_hc_post_gate = false;
+                ctx->fused_elem_chain = false;
                 ctx->fused_rms_norm_mode = RMS_NORM_COUNT;
                 fusion_string = nullptr;
             }
