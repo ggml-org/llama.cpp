@@ -3242,6 +3242,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         rm_stdq_int = 2;
         if (const char * e = getenv("GGML_VK_MMVQ_RM")) { rm_kq_int = (uint32_t) atoi(e); rm_stdq_int = rm_kq_int; }
     }
+    // experiment switch (27 Oct 2026): rows per workgroup of the float K-quant mat-vecs, any vendor
+    if (const char * e = getenv("GGML_VK_RM_KQ")) { rm_kq = (uint32_t) atoi(e); }
     // RDNA3/4: above four columns, static 4 rows for all types bench faster than the default
     const bool is_rdna3_or_4 = device->vendor_id == VK_VENDOR_ID_AMD && (device->architecture == AMD_RDNA3 || device->architecture == AMD_RDNA4);
     auto const &rm_int_n = [&](uint32_t rows, uint32_t i) { return (is_rdna3_or_4 && i >= 4) ? 4u : rows; };
