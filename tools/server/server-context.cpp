@@ -1820,7 +1820,14 @@ private:
 
         slot.prompt_save(*prompt_cache);
 
-        if (!slot.prompt_load(*prompt_cache, task.tokens)) {
+        bool loaded = slot.prompt_load(*prompt_cache, task.tokens);
+        // unified pool: the load may need the cells of an idle slot; move those to the cache and retry
+        for (int tries = 0; !loaded && params_base.kv_unified && tries < (int) slots.size() && try_clear_idle_slots(); ++tries) {
+            prompt_cache->update();
+            loaded = slot.prompt_load(*prompt_cache, task.tokens);
+            SRV_WRN("prompt cache load after evicting an idle slot: %s\n", loaded ? "ok" : "failed");
+        }
+        if (!loaded) {
             slot.prompt_clear();
         }
 
