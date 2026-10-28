@@ -13621,11 +13621,19 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
                 GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, true));
         }
         test_cases.emplace_back(new test_topk_moe({288, nb, 1, 1}, 8, true, true, GATING_FUNC_SIGMOID, 2.5f));
+        // sparse decode at depth: ~2K indexer-selected keys of a ~96K cache
+        test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, {64, 1}, 98304, nb, true, false, 0, 0, GGML_PREC_F32,
+            GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, true, 2051));
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, 8192, nb, 4096, {1, 1}, {1, 1}));
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, 4096, nb, 8192, {1, 1}, {1, 1}));
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, 2048, nb, 4096, {1, 1}, {1, 1}));
         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ4_XS, GGML_TYPE_F32, 288, 8, false, 2048, nb, 4096));
         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ4_XS, GGML_TYPE_F32, 288, 8, false, 4096, nb, 2048));
+    }
+    // n-gram verify batches (8, 16 tokens), sparse attention at depth
+    for (int64_t nb : {8, 16}) {
+        test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, {64, 1}, 98304, nb, true, false, 0, 0, GGML_PREC_F32,
+            GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, true, 2051));
     }
 
     // split-K mat-vec shapes (GLM hyper-connection mixes and router)

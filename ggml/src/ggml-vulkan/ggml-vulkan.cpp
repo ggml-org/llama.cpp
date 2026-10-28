@@ -1278,8 +1278,8 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, 
         result.block_cols = 16;
     }
 
-    // experiment switches (27 Oct 2026, Intel only): override the scalar tuning
-    if (device->vendor_id == VK_VENDOR_ID_INTEL) {
+    // experiment switches (27 Oct 2026): override the scalar tuning (only when set; any vendor)
+    {
         auto env_u = [](const char * n, uint32_t & v) { const char * e = getenv(n); if (e && *e) { v = (uint32_t) atoi(e); } };
         uint32_t sg = result.disable_subgroups ? 0 : 1;
         env_u("GGML_VK_FA_SG", sg);
@@ -1441,6 +1441,14 @@ vk_fa_tuning_params get_fa_tuning_params(const vk_device& device, uint32_t hsk, 
 
     // scalar is faster than coopmat when N==1
     if (n_rows == 1 && (path == FA_COOPMAT1 || path == FA_COOPMAT2)) {
+        path = FA_SCALAR;
+    }
+
+    // AMD, head size >= 512 (MLA): the scalar path beats coopmat1 in every GLM-5.3 case on RDNA3.5 (Strix Halo): decode
+    // 14-35%, sparse decode at depth 14-30%, sparse prompt batches 33-38%, dense prompts ~30% (27 Oct 2026).
+    // GGML_VK_FA_AMD_SCALAR512=0 = old choice.
+    static const bool amd_scalar512 = [] { const char * e = getenv("GGML_VK_FA_AMD_SCALAR512"); return !e || atoi(e) != 0; }();
+    if (amd_scalar512 && path == FA_COOPMAT1 && device->vendor_id == VK_VENDOR_ID_AMD && (hsk >= 512 || hsv >= 512)) {
         path = FA_SCALAR;
     }
 
