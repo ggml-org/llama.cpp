@@ -552,7 +552,9 @@ void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_tensor * dst
     ggml_tensor * K    = dst->src[1];
     ggml_tensor * V    = dst->src[2];
     ggml_tensor * mask = dst->src[3];
-    if (!win || !mask || !Q || !K || !V || Q->ne[1] < 32 || mask->type != GGML_TYPE_F16 || K->ne[1] < 4096 ||
+    // 1: prompt batches (>= 32 query rows); 2: also small batches (decode, MTP verify), where the window also keeps
+    // dec2 work-groups from idling on a masked range (one small kernel + one device-to-host read per graph)
+    if (!win || !mask || !Q || !K || !V || (Q->ne[1] < 32 && win < 2) || mask->type != GGML_TYPE_F16 || K->ne[1] < 4096 ||
         mask->ne[0] != K->ne[1] || V->ne[1] != K->ne[1] || mask->ne[2] != 1 || mask->ne[3] != 1 || K->ne[3] != 1 ||
         V->ne[3] != 1 || ggml_get_op_params_i32(dst, 4) > 0) {
         ggml_sycl_flash_attn_ext_impl(ctx, dst);
