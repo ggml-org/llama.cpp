@@ -739,6 +739,10 @@ struct vk_op_gated_delta_net_push_constants {
     uint32_t neq1, rq3;
     float scale;
     uint32_t K;
+    uint32_t gather;
+    uint32_t state_stride;
+    uint32_t state_off;
+    uint32_t idx_off;
 };
 
 struct vk_op_ssm_scan_push_constants {

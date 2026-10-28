@@ -4131,7 +4131,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 
             for (uint32_t kda = 0; kda < 2; kda++) {
                 ggml_vk_create_pipeline(device, device->pipeline_gated_delta_net[si][kda],
-                    gdn_names[si][kda], gdn_len, gdn_data, "main", 7, sizeof(vk_op_gated_delta_net_push_constants),
+                    gdn_names[si][kda], gdn_len, gdn_data, "main", 8, sizeof(vk_op_gated_delta_net_push_constants),
                     wg_denoms, {S_V, kda, gdn_subgroup_size, lanes_per_column}, 1, true, use_subgroup_ops, gdn_subgroup_size);
             }
         }
@@ -11253,6 +11253,55 @@ void ggml_vk_lightning_indexer(ggml_backend_vk_context * ctx, vk_context& subctx
         pc, {n_tiles_kv, n_tiles_t, n_streams});
 }
 
+static const ggml_tensor * ggml_vk_view_base(const ggml_tensor * t) {
+    while (t && t->view_src) {
+        t = t->view_src;
+    }
+    return t;
+}
+
+// a GET_ROWS that gathers whole f32 state rows by I32 indices
+static bool ggml_vk_gdn_state_gather_ok(const ggml_tensor * g) {
+    return g && g->op == GGML_OP_GET_ROWS && g->type == GGML_TYPE_F32 &&
+           g->src[0]->type == GGML_TYPE_F32 && g->src[1]->type == GGML_TYPE_I32 &&
+           ggml_is_contiguous(g->src[0]) && ggml_is_contiguous(g) && ggml_is_contiguous(g->src[1]) &&
+           g->src[0]->ne[0] == g->ne[0] && g->src[0]->ne[2] == 1 && g->src[0]->ne[3] == 1 &&
+           g->src[1]->ne[1] == 1 && g->src[1]->ne[2] == 1 && g->src[1]->ne[3] == 1 &&
+           !(g->flags & GGML_TENSOR_FLAG_OUTPUT);
+}
+
+static bool ggml_vk_gdn_gather_on() {
+    static const bool on = [] { const char * e = getenv("GGML_VK_GDN_GATHER"); return !e || atoi(e) != 0; }();
+    return on;
+}
+
+// node i is a state GET_ROWS whose only compute consumers (within the next 400 nodes) are scan state inputs
+static bool ggml_vk_gdn_gather_elidable(const ggml_cgraph * cgraph, int i) {
+    const ggml_tensor * g = cgraph->nodes[i];
+    if (!ggml_vk_gdn_gather_on() || !ggml_vk_gdn_state_gather_ok(g)) {
+        return false;
+    }
+    int n_gdn = 0;
+    const int end = std::min(cgraph->n_nodes, i + 400);
+    for (int j = i + 1; j < end; ++j) {
+        const ggml_tensor * t = cgraph->nodes[j];
+        if (t->op == GGML_OP_NONE || t->op == GGML_OP_VIEW || t->op == GGML_OP_RESHAPE || t->op == GGML_OP_PERMUTE || t->op == GGML_OP_TRANSPOSE) {
+            continue;
+        }
+        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+            if (!t->src[s] || ggml_vk_view_base(t->src[s]) != g) {
+                continue;
+            }
+            if (t->op == GGML_OP_GATED_DELTA_NET && s == 5) {
+                n_gdn++;
+            } else if (ggml_nelements(t) != 0) {
+                return false;
+            }
+        }
+    }
+    return n_gdn > 0;
+}
+
 void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst) {
     const ggml_tensor * src_q     = dst->src[0];
     const ggml_tensor * src_v     = dst->src[2];
@@ -11294,6 +11343,25 @@ void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx, 
     const uint32_t neq1 = (uint32_t)src_q->ne[1];
     const uint32_t rq3  = (uint32_t)(src_v->ne[3] / src_q->ne[3]);
 
+    // gather mode: the state's GET_ROWS was skipped, read the cache rows directly
+    const ggml_tensor * g = ggml_vk_view_base(dst->src[5]);
+    const bool gather = g && std::find(ctx->gdn_elided.begin(), ctx->gdn_elided.end(), g) != ctx->gdn_elided.end();
+    vk_subbuffer state_buf = src_buf[5];
+    vk_subbuffer idx_buf   = src_buf[5];
+    uint32_t state_stride = 0, state_off = 0, idx_off = 0;
+    if (gather) {
+        const ggml_tensor * cache = g->src[0];
+        const ggml_tensor * idx   = g->src[1];
+        GGML_ASSERT(idx->ne[0] >= (int64_t) n_seqs);
+        state_buf    = ggml_vk_tensor_subbuffer(ctx, cache, true);
+        idx_buf      = ggml_vk_tensor_subbuffer(ctx, idx, true);
+        state_stride = (uint32_t) (cache->nb[1] / sizeof(float));
+        state_off    = get_misalign_bytes(ctx, cache) / sizeof(float) + (uint32_t) (dst->src[5]->view_offs / sizeof(float));
+        idx_off      = get_misalign_bytes(ctx, idx) / sizeof(int32_t);
+        // the skipped GET_ROWS carried the dependency on earlier writes to the cache
+        ggml_vk_sync_buffers(ctx, subctx);
+    }
+
     const float scale = 1.0f / sqrtf((float)S_v);
     const vk_op_gated_delta_net_push_constants pc = {
         H, n_tokens, n_seqs, s_off,
@@ -11302,11 +11370,12 @@ void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx, 
         sb1, sb2, sb3,
         neq1, rq3,
         scale,
-        K
+        K,
+        gather ? 1u : 0u, state_stride, state_off, idx_off
     };
 
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
-        {src_buf[0], src_buf[1], src_buf[2], src_buf[3], src_buf[4], src_buf[5], dst_buf},
+        {src_buf[0], src_buf[1], src_buf[2], src_buf[3], src_buf[4], state_buf, dst_buf, idx_buf},
         pc, { H, n_seqs, S_v });
 }
 
@@ -13368,6 +13437,9 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
     case GGML_OP_GET_ROWS:
         if (ctx->fused_topk_qsa) {
             ggml_vk_topk_qsa(ctx, compute_ctx, cgraph, node_idx);
+        } else if (ggml_vk_gdn_gather_elidable(cgraph, node_idx)) {
+            // the delta-net scan reads these state rows from the cache itself (gather mode)
+            ctx->gdn_elided.push_back(node);
         } else {
             ggml_vk_get_rows(ctx, compute_ctx, src0, src1, node);
         }
@@ -15460,6 +15532,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         submit_count++;
     };
 
+    ctx->gdn_elided.clear();
     for (int i = 0; i < cgraph->n_nodes; i++) {
         if (first_node_in_batch) {
             submit_node_idx = i;
