@@ -4131,7 +4131,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 
             for (uint32_t kda = 0; kda < 2; kda++) {
                 ggml_vk_create_pipeline(device, device->pipeline_gated_delta_net[si][kda],
-                    gdn_names[si][kda], gdn_len, gdn_data, "main", 8, sizeof(vk_op_gated_delta_net_push_constants),
+                    gdn_names[si][kda], gdn_len, gdn_data, "main", 9, sizeof(vk_op_gated_delta_net_push_constants),
                     wg_denoms, {S_V, kda, gdn_subgroup_size, lanes_per_column}, 1, true, use_subgroup_ops, gdn_subgroup_size);
             }
         }
@@ -11302,6 +11302,43 @@ static bool ggml_vk_gdn_gather_elidable(const ggml_cgraph * cgraph, int i) {
     return n_gdn > 0;
 }
 
+// The CPY (within 200 nodes) that copies exactly slot 0 of the scan's output [s_off, s_off + slot) into a contiguous f32
+// tensor, with no other node reading that region of the output; nullptr if none.
+static const ggml_tensor * ggml_vk_gdn_wb_cpy(const ggml_cgraph * cgraph, int node_idx, size_t s_off_bytes, size_t slot_bytes) {
+    static const bool on = [] { const char * e = getenv("GGML_VK_GDN_WB"); return !e || atoi(e) != 0; }();
+    if (!on || node_idx < 0) {
+        return nullptr;
+    }
+    const ggml_tensor * gdn = cgraph->nodes[node_idx];
+    const ggml_tensor * found = nullptr;
+    const int end = std::min(cgraph->n_nodes, node_idx + 200);
+    for (int j = node_idx + 1; j < end; ++j) {
+        const ggml_tensor * t = cgraph->nodes[j];
+        if (t->op == GGML_OP_NONE || t->op == GGML_OP_VIEW || t->op == GGML_OP_RESHAPE || t->op == GGML_OP_PERMUTE || t->op == GGML_OP_TRANSPOSE) {
+            continue;
+        }
+        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+            const ggml_tensor * src = t->src[s];
+            if (!src || ggml_vk_view_base(src) != gdn) {
+                continue;
+            }
+            const size_t lo = src->view_src ? src->view_offs : 0;
+            const size_t hi = lo + ggml_nbytes(src);
+            const bool overlaps = lo < s_off_bytes + slot_bytes && hi > s_off_bytes;
+            if (!overlaps) {
+                continue;
+            }
+            const bool is_wb = t->op == GGML_OP_CPY && s == 0 && lo == s_off_bytes && ggml_nbytes(src) == slot_bytes &&
+                               ggml_is_contiguous(src) && t->type == GGML_TYPE_F32 && ggml_is_contiguous(t) && !found;
+            if (!is_wb) {
+                return nullptr;
+            }
+            found = t;
+        }
+    }
+    return found;
+}
+
 void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst) {
     const ggml_tensor * src_q     = dst->src[0];
     const ggml_tensor * src_v     = dst->src[2];
@@ -11362,6 +11399,17 @@ void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx, 
         ggml_vk_sync_buffers(ctx, subctx);
     }
 
+    // write-back: slot 0 straight into the cache, skip the CPY
+    vk_subbuffer wb_buf = dst_buf;
+    uint32_t wb_off = 0;
+    const ggml_tensor * wb_cpy = ggml_vk_gdn_wb_cpy(ctx->gdn_cgraph, ctx->gdn_node_idx, (size_t) s_off * sizeof(float),
+                                                   (size_t) S_v * S_v * H * n_seqs * sizeof(float));
+    if (wb_cpy) {
+        wb_buf = ggml_vk_tensor_subbuffer(ctx, wb_cpy, true);
+        wb_off = get_misalign_bytes(ctx, wb_cpy) / sizeof(float);
+        ctx->gdn_wb_elided.push_back(wb_cpy);
+    }
+
     const float scale = 1.0f / sqrtf((float)S_v);
     const vk_op_gated_delta_net_push_constants pc = {
         H, n_tokens, n_seqs, s_off,
@@ -11371,12 +11419,17 @@ void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx, 
         neq1, rq3,
         scale,
         K,
-        gather ? 1u : 0u, state_stride, state_off, idx_off
+        gather ? 1u : 0u, state_stride, state_off, idx_off,
+        wb_cpy ? 1u : 0u, wb_off
     };
 
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
-        {src_buf[0], src_buf[1], src_buf[2], src_buf[3], src_buf[4], state_buf, dst_buf, idx_buf},
+        {src_buf[0], src_buf[1], src_buf[2], src_buf[3], src_buf[4], state_buf, dst_buf, idx_buf, wb_buf},
         pc, { H, n_seqs, S_v });
+    if (wb_cpy) {
+        // later readers of the cache would have waited on the skipped CPY
+        ggml_vk_sync_buffers(ctx, subctx);
+    }
 }
 
 void ggml_vk_ssm_scan(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst) {
@@ -13551,6 +13604,11 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
     case GGML_OP_CPY:
     case GGML_OP_CONT:
     case GGML_OP_DUP:
+        if (node->op == GGML_OP_CPY && !ctx->gdn_wb_elided.empty() &&
+            std::find(ctx->gdn_wb_elided.begin(), ctx->gdn_wb_elided.end(), node) != ctx->gdn_wb_elided.end()) {
+            // the scan already wrote this state into the cache
+            break;
+        }
         ggml_vk_cpy(ctx, compute_ctx, src0, node);
 
         break;
@@ -13802,7 +13860,10 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
         break;
 
     case GGML_OP_GATED_DELTA_NET:
+        ctx->gdn_cgraph = cgraph;
+        ctx->gdn_node_idx = node_idx;
         ggml_vk_gated_delta_net(ctx, compute_ctx, node);
+        ctx->gdn_node_idx = -1;
 
         break;
 
@@ -15533,6 +15594,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
     };
 
     ctx->gdn_elided.clear();
+    ctx->gdn_wb_elided.clear();
     for (int i = 0; i < cgraph->n_nodes; i++) {
         if (first_node_in_batch) {
             submit_node_idx = i;

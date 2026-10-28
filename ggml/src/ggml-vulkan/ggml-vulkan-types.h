@@ -1364,6 +1364,10 @@ struct ggml_backend_vk_context {
     bool fused_elem_chain {};
     // GET_ROWS of a recurrent state skipped in this graph because the scan reads the cache directly
     std::vector<const ggml_tensor *> gdn_elided;
+    // state write-back CPYs skipped because the scan wrote slot 0 into the cache itself
+    std::vector<const ggml_tensor *> gdn_wb_elided;
+    const ggml_cgraph * gdn_cgraph {};
+    int gdn_node_idx { -1 };
     rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};
 
     // for GGML_VK_PERF_LOGGER
