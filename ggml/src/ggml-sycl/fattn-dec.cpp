@@ -312,7 +312,8 @@ static void fa_dec2_partial(const char * Q, size_t nbq1, size_t nbq2, const char
                             const char * V, size_t nbv1, size_t nbv2, const sycl::half * mask, size_t mask_s1,
                             float * part, sycl::float2 * meta, int n_kv, int chunk, int n_split, int n_head_kv,
                             int gqa, int R, float scale, dpct::queue_ptr stream) {
-    static const bool skip_masked = [] { const char * e = getenv("GGML_SYCL_FA_SKIP_MASKED"); return !e || atoi(e) != 0; }();
+    static const bool skip_masked_env = [] { const char * e = getenv("GGML_SYCL_FA_SKIP_MASKED"); return !e || atoi(e) != 0; }();
+    const bool        skip_masked     = skip_masked_env;  // a kernel may not read a dynamically initialized static
     const int nq = (R + gqa - 1) / gqa;  // distinct mask rows (query tokens)
     constexpr int D   = 256;
     constexpr int NB  = D / 32;
