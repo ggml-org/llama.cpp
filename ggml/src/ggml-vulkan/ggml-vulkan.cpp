@@ -9177,12 +9177,18 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         return (t->type != GGML_TYPE_F16 && t->type != GGML_TYPE_BF16) ||
                (t->nb[1] | t->nb[2] | t->nb[3]) % (4 * sizeof(ggml_fp16_t)) == 0;
     };
+    // Scalar tuning with one row per workgroup (Intel head size 512): each workgroup is one token, so the per-row
+    // sparse list works for any batch (29 Oct 2026; was N == 1 only, so draft checks and prompt batches read every key).
+    // A770, GLM shapes at ~98K: 3 tokens 17.4 -> 1.65 ms, 8 tokens 46 -> 4.3 ms; 512-token prompt batch at 64K 1122 -> 159 ms.
+    // GGML_VK_FA_SPARSE_BR1_MAXN: largest batch allowed (default any, 0 = old behaviour).
+    static const uint32_t sparse_br1_maxn = [] { const char * e = getenv("GGML_VK_FA_SPARSE_BR1_MAXN"); return e ? (uint32_t) atoi(e) : UINT32_MAX; }();
+    const bool sparse_br1_ok = tuning_params.block_rows == 1 && gqa_ratio == 1 && N <= sparse_br1_maxn;
     const bool use_sparse = !disable_sparse && n_kv_max > 0 && mask &&
                             max_bias == 0.0f && logit_softcap == 0.0f &&
                             (tuning_params.path != FA_COOPMAT2 || (sparse_gather_aligned(k) && sparse_gather_aligned(v))) &&
                             nem0 == KV &&
                             (int64_t)KV >= std::max<int64_t>(4096, min_ratio * (int64_t)n_kv_max) &&
-                            (gqa_ratio > 1 || (tuning_params.path == FA_SCALAR && N == 1));
+                            (gqa_ratio > 1 || (tuning_params.path == FA_SCALAR && (N == 1 || sparse_br1_ok)));
 
     const uint32_t q_stride = (uint32_t)(nbq1 / ggml_type_size(q->type));
     const uint32_t q_stride_eff = gqa_ratio > 1 ? (uint32_t)(nbq2 / ggml_type_size(q->type)) : q_stride;
