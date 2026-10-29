@@ -2014,7 +2014,13 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     const bool cm1_use_wave32 = device->vendor_id == VK_VENDOR_ID_AMD &&
                                 device->subgroup_size_control &&
                                 device->subgroup_min_size <= 32 && device->subgroup_max_size >= 32;
-    const uint32_t cm1_sg = cm1_use_wave32 ? 32 : device->subgroup_size;
+    const bool intel_cm1_int = device->vendor_id == VK_VENDOR_ID_INTEL && device->coopmat_int_support &&
+                               getenv("GGML_VK_INTEL_CM1_INT") && atoi(getenv("GGML_VK_INTEL_CM1_INT")) != 0;
+    const uint32_t cm1_sg = cm1_use_wave32 ? 32 :
+        intel_cm1_int ? (getenv("GGML_VK_INTEL_CM1_INT_SG") ? (uint32_t) atoi(getenv("GGML_VK_INTEL_CM1_INT_SG")) : device->subgroup_min_size) :
+        device->subgroup_size;
+    // mul_mmq_cm1.comp: the RDNA4 accumulator mapping (element e = row e + (lane / TN) * CM_ELEMS) is Intel's too
+    const uint32_t cm1_arch = intel_cm1_int ? (getenv("GGML_VK_INTEL_CM1_INT_ARCH") ? (uint32_t) atoi(getenv("GGML_VK_INTEL_CM1_INT_ARCH")) : (uint32_t) AMD_RDNA4) : (uint32_t) device->architecture;
 
     vk_pipeline wait_pipeline;
     CompileTask claimed_task {};
@@ -2094,13 +2100,13 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             return cm1_sg * (bm / std::min(cm1_sg, bm)) * (bn / 32);
         };
 
-        l_warptile_mmq_cm1_int = { cm1_bs(128, 128), 128, 128, 32, std::min(cm1_sg, 128u), 32, 2, itm, itn, itk, cm1_sg, (uint32_t)device->architecture };
-        m_warptile_mmq_cm1_int = { cm1_bs( 64,  64),  64,  64, 32, std::min(cm1_sg,  64u), 32, 2, itm, itn, itk, cm1_sg, (uint32_t)device->architecture };
-        s_warptile_mmq_cm1_int = { cm1_bs( 32,  32),  32,  32, 32, std::min(cm1_sg,  32u), 32, 2, itm, itn, itk, cm1_sg, (uint32_t)device->architecture };
+        l_warptile_mmq_cm1_int = { cm1_bs(128, 128), 128, 128, 32, std::min(cm1_sg, 128u), 32, 2, itm, itn, itk, cm1_sg, cm1_arch };
+        m_warptile_mmq_cm1_int = { cm1_bs( 64,  64),  64,  64, 32, std::min(cm1_sg,  64u), 32, 2, itm, itn, itk, cm1_sg, cm1_arch };
+        s_warptile_mmq_cm1_int = { cm1_bs( 32,  32),  32,  32, 32, std::min(cm1_sg,  32u), 32, 2, itm, itn, itk, cm1_sg, cm1_arch };
 
-        l_warptile_mmq_cm1_int_k = { cm1_bs( 64, 128),  64, 128, 32, std::min(cm1_sg,  64u), 32, 2, itm, itn, itk, cm1_sg, (uint32_t)device->architecture };
-        m_warptile_mmq_cm1_int_k = { cm1_bs( 64,  64),  64,  64, 32, std::min(cm1_sg,  64u), 32, 2, itm, itn, itk, cm1_sg, (uint32_t)device->architecture };
-        s_warptile_mmq_cm1_int_k = { cm1_bs( 32,  32),  32,  32, 32, std::min(cm1_sg,  32u), 32, 2, itm, itn, itk, cm1_sg, (uint32_t)device->architecture };
+        l_warptile_mmq_cm1_int_k = { cm1_bs( 64, 128),  64, 128, 32, std::min(cm1_sg,  64u), 32, 2, itm, itn, itk, cm1_sg, cm1_arch };
+        m_warptile_mmq_cm1_int_k = { cm1_bs( 64,  64),  64,  64, 32, std::min(cm1_sg,  64u), 32, 2, itm, itn, itk, cm1_sg, cm1_arch };
+        s_warptile_mmq_cm1_int_k = { cm1_bs( 32,  32),  32,  32, 32, std::min(cm1_sg,  32u), 32, 2, itm, itn, itk, cm1_sg, cm1_arch };
 
         l_mmq_cm1_wg_denoms_k = { l_warptile_mmq_cm1_int_k[1], l_warptile_mmq_cm1_int_k[2], 1 };
         m_mmq_cm1_wg_denoms_k = { m_warptile_mmq_cm1_int_k[1], m_warptile_mmq_cm1_int_k[2], 1 };
@@ -2162,8 +2168,37 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             }
         }
 
+        if (device->vendor_id == VK_VENDOR_ID_INTEL && device->coopmat_support) {
+            auto wt_env = [](const char * name, std::vector<uint32_t> & wt, std::array<uint32_t, 3> & denoms) {
+                const char * e = getenv(name);
+                if (!e) {
+                    return;
+                }
+                std::vector<uint32_t> v;
+                for (const char * c = e; *c; ) {
+                    v.push_back((uint32_t) strtoul(c, (char **) &c, 10));
+                    if (*c == ',') {
+                        c++;
+                    }
+                }
+                if (v.size() != 11) {
+                    fputs(name, stderr); fputs(": needs 11 values; ignored", stderr); fputc(10, stderr);
+                    return;
+                }
+                v[7] = wt[7]; v[8] = wt[8]; v[9] = wt[9]; // TM, TN, TK come from the device
+                wt = v;
+                denoms = { v[1], v[2], 1 };
+            };
+            wt_env("GGML_VK_CM1_WT_S",  s_warptile,     s_wg_denoms);
+            wt_env("GGML_VK_CM1_WT_M",  m_warptile,     m_wg_denoms);
+            wt_env("GGML_VK_CM1_WT_L",  l_warptile,     l_wg_denoms);
+            wt_env("GGML_VK_CM1_WTQ_S", s_warptile_mmq, s_mmq_wg_denoms);
+            wt_env("GGML_VK_CM1_WTQ_M", m_warptile_mmq, m_mmq_wg_denoms);
+            wt_env("GGML_VK_CM1_WTQ_L", l_warptile_mmq, l_mmq_wg_denoms);
+        }
+
         const bool use_cm1_int = device->coopmat_int_support &&
-                                 (device->architecture == AMD_RDNA3 || device->architecture == AMD_RDNA4);
+                                 (device->architecture == AMD_RDNA3 || device->architecture == AMD_RDNA4 || intel_cm1_int);
 
         for (uint32_t i = 0; i < GGML_TYPE_COUNT; ++i) {
             ggml_type t = (ggml_type)i;
@@ -2744,6 +2779,20 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         std::vector<vk_tile_config> tc_mmq_id = tc_mmq;
         if (cm1_pin) {
             tc_mmq_id[2] = { { 512, 128, 128, 32, 32, 32, 2, device->coopmat_m, device->coopmat_n, device->coopmat_k, 32 }, { 128, 128, 1 }, 32 };
+            // GGML_VK_CM1_WTQID = 11 values: the large quant matmul_id tile (TM/TN/TK from the device)
+            if (const char * e = getenv("GGML_VK_CM1_WTQID")) {
+                std::vector<uint32_t> v;
+                for (const char * c = e; *c; ) {
+                    v.push_back((uint32_t) strtoul(c, (char **) &c, 10));
+                    if (*c == 44) {
+                        c++;
+                    }
+                }
+                if (v.size() == 11) {
+                    v[7] = device->coopmat_m; v[8] = device->coopmat_n; v[9] = device->coopmat_k;
+                    tc_mmq_id[2] = { v, { v[1], v[2], 1 }, v[3] };
+                }
+            }
         }
 
         auto cm1_create = [&](vk_matmul_pipeline_key key, const std::vector<vk_tile_config>& tc_base,
@@ -2839,7 +2888,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         }
 #undef X_CM1
 
-        if (device->coopmat_int_support && (rdna3 || rdna4)) {
+        if (device->coopmat_int_support && (rdna3 || rdna4 || intel_cm1_int)) {
             cm1_create_mmq({GGML_TYPE_Q4_0,   GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int,   "matmul_q4_0_q8_1",   matmul_q4_0_q8_1_cm1_len,   matmul_q4_0_q8_1_cm1_data,   sizeof(vk_mat_mat_push_constants), 3);
             if (!rdna4) { cm1_create_mmq({GGML_TYPE_Q4_1, GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int,   "matmul_q4_1_q8_1",   matmul_q4_1_q8_1_cm1_len,   matmul_q4_1_q8_1_cm1_data,   sizeof(vk_mat_mat_push_constants), 3); }
             cm1_create_mmq({GGML_TYPE_Q5_0,   GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int,   "matmul_q5_0_q8_1",   matmul_q5_0_q8_1_cm1_len,   matmul_q5_0_q8_1_cm1_data,   sizeof(vk_mat_mat_push_constants), 3);
@@ -2912,7 +2961,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         }
 #undef X_CM1_ID
 
-        if (device->coopmat_int_support && (rdna3 || rdna4)) {
+        if (device->coopmat_int_support && (rdna3 || rdna4 || intel_cm1_int)) {
             cm1_create_mmq({GGML_TYPE_Q4_0,   GGML_TYPE_Q8_1, true, false}, tc_mmq_cm1_int,   "matmul_id_subgroup_q4_0_q8_1",   matmul_id_subgroup_q4_0_q8_1_cm1_len,   matmul_id_subgroup_q4_0_q8_1_cm1_data,   sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
             cm1_create_mmq({GGML_TYPE_Q4_1,   GGML_TYPE_Q8_1, true, false}, tc_mmq_cm1_int,   "matmul_id_subgroup_q4_1_q8_1",   matmul_id_subgroup_q4_1_q8_1_cm1_len,   matmul_id_subgroup_q4_1_q8_1_cm1_data,   sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
             cm1_create_mmq({GGML_TYPE_Q5_0,   GGML_TYPE_Q8_1, true, false}, tc_mmq_cm1_int,   "matmul_id_subgroup_q5_0_q8_1",   matmul_id_subgroup_q5_0_q8_1_cm1_len,   matmul_id_subgroup_q5_0_q8_1_cm1_data,   sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
@@ -5397,6 +5446,8 @@ vk_device ggml_vk_get_device(size_t idx) {
         device->xe_fa_support = device->coopmat_support && device->properties.limits.maxComputeSharedMemorySize >= 48 * 1024 &&
                                 device->workgroup_memory_explicit_layout && device->workgroup_memory_explicit_layout_16bit &&
                                 ((device->vendor_id == VK_VENDOR_ID_INTEL && (device->architecture == INTEL_XE2 || (device->architecture == INTEL_XE1 && device->uma))) ||
+                                 // GGML_VK_XE_FA=1: also on discrete Xe1 with coopmat (A770; owner's switch, ported from the per-call check to the device flag after upstream's #29357 rewrite)
+                                 (device->vendor_id == VK_VENDOR_ID_INTEL && device->architecture == INTEL_XE1 && getenv("GGML_VK_XE_FA") != nullptr && atoi(getenv("GGML_VK_XE_FA")) != 0) ||
                                  (device->subgroup_size == 32 && device->coopmat_support_16x16x16_f32acc && (getenv("GGML_VK_FORCE_XE_FA") != nullptr)));
 #endif
 
@@ -17748,6 +17799,11 @@ bool ggml_vk_device_is_supported(const vk::PhysicalDevice & vkdev) {
 bool ggml_vk_khr_cooperative_matrix_support(const vk::PhysicalDeviceProperties& props, const vk::PhysicalDeviceDriverProperties& driver_props, vk_device_architecture arch) {
     switch (props.vendorID) {
     case VK_VENDOR_ID_INTEL:
+        // GGML_VK_INTEL_COOPMAT=1 / 0 forces cooperative matrices on / off for any Intel GPU (29 Oct 2026: to measure the
+        // A770's matrix engines; Xe2 such as the B70 has them on by default)
+        if (const char * e = getenv("GGML_VK_INTEL_COOPMAT")) {
+            return atoi(e) != 0;
+        }
         // Only allowing Xe2/Xe3 GPU and integrated Xe GPUs at the moment since older hardware (ex. Arc A770) has performance regressions.
         return (arch == vk_device_architecture::INTEL_XE2) ||
             (arch == vk_device_architecture::INTEL_XE1 && props.deviceType == vk::PhysicalDeviceType::eIntegratedGpu && driver_props.driverID == vk::DriverId::eIntelProprietaryWindows);
