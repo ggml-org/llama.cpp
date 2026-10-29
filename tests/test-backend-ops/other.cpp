@@ -4111,6 +4111,8 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
 
     test_cases.emplace_back(new test_get_rows_back(GGML_TYPE_F32, 1, 8, 2, 1, false));
     test_cases.emplace_back(new test_get_rows_back(GGML_TYPE_F32, 1, 70000, 4, 1, false)); // row count > CUDA grid-y limit (65535)
+    test_cases.emplace_back(new test_get_rows_back(GGML_TYPE_F32, 1500, 16, 64, 1, false)); // row split in column blocks with a partial last block, many repeated rows
+    test_cases.emplace_back(new test_get_rows_back(GGML_TYPE_F32, 32, 100, 40000, 1, false)); // many grad rows, long index scan
     for (ggml_type type : all_types) {
         for (bool v : {false, true}) {
             test_cases.emplace_back(new test_get_rows_back(type, 256, 5, 4, 1, v));
@@ -5114,6 +5116,11 @@ void add_perf_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
     for (int64_t n_kv : { 2048, 2304 }) {
         test_cases.emplace_back(new test_cont(
             GGML_TYPE_F32, {n_kv, 512, 64, 1}, false, {2, 1, 0, 3}));
+    }
+
+    // GET_ROWS_BACK: token embedding grad, [n_embd, n_vocab] from n_tokens rows
+    for (int n_tokens : {64, 512}) {
+        test_cases.emplace_back(new test_get_rows_back(GGML_TYPE_F32, 4096, 32000, n_tokens, 1, false));
     }
 
     // RMS_NORM and fused variants at decode and prefill shapes

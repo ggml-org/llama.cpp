@@ -397,6 +397,10 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
             {
                 n_fuse = ggml_metal_op_get_rows(ctx, idx);
             } break;
+        case GGML_OP_GET_ROWS_BACK:
+            {
+                n_fuse = ggml_metal_op_get_rows_back(ctx, idx);
+            } break;
         case GGML_OP_SET_ROWS:
             {
                 n_fuse = ggml_metal_op_set_rows(ctx, idx);
@@ -1282,6 +1286,105 @@ int ggml_metal_op_get_rows(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),         3);
 
     ggml_metal_encoder_dispatch_threadgroups(enc, nw0*ne10, ne11, ne12, nth, 1, 1);
+
+    return 1;
+}
+
+// number of chunks the grad rows are split in for the counting sort
+// small chunks make the rank scan short, but the scratch has one int per chunk and dst row
+static int ggml_metal_op_get_rows_back_np(const ggml_tensor * op) {
+    const int64_t ne00 = op->ne[0];
+    const int64_t ne1  = std::max<int64_t>(op->ne[1], 1);
+    const int64_t ne10 = op->src[1]->ne[0];
+
+    // chunk size (tuned on M4 Pro)
+    const int64_t nj = std::sqrt(8.0*ne1 + 32768.0);
+
+    // keep the scratch below the size of dst + grad
+    const int64_t np_max = std::min<int64_t>(ne00*(ne1 + ne10), INT32_MAX/2)/ne1;
+
+    return (int) std::max<int64_t>(1, std::min<int64_t>((ne10 + nj - 1)/nj, np_max));
+}
+
+size_t ggml_metal_op_get_rows_back_extra_tmp(const ggml_tensor * op) {
+    assert(op->op == GGML_OP_GET_ROWS_BACK);
+
+    const int64_t np = ggml_metal_op_get_rows_back_np(op);
+
+    // offs for every chunk and dst row, list for every grad row, total
+    return sizeof(int32_t)*((np + 1)*op->ne[1] + op->src[1]->ne[0] + 1);
+}
+
+int ggml_metal_op_get_rows_back(ggml_metal_op_t ctx, int idx) {
+    ggml_tensor * op = ctx->node(idx);
+
+    ggml_metal_library_t lib = ctx->lib;
+    ggml_metal_encoder_t enc = ctx->enc;
+
+    GGML_TENSOR_LOCALS( int32_t, ne0, op->src[0], ne);
+    GGML_TENSOR_LOCALS(uint64_t, nb0, op->src[0], nb);
+    GGML_TENSOR_LOCALS( int32_t, ne1, op->src[1], ne);
+    GGML_TENSOR_LOCALS(uint64_t, nb1, op->src[1], nb);
+    GGML_TENSOR_LOCALS( int32_t, ne,  op,         ne);
+    GGML_TENSOR_LOCALS(uint64_t, nb,  op,         nb);
+
+    auto pipeline = ggml_metal_library_get_pipeline_base(lib, GGML_OP_GET_ROWS_BACK);
+
+    const int32_t np = ggml_metal_op_get_rows_back_np(op);
+
+    ggml_metal_kargs_get_rows_back args = {
+        /*.ne00 =*/ ne00,
+        /*.nb01 =*/ nb01,
+        /*.ne10 =*/ ne10,
+        /*.nb10 =*/ nb10,
+        /*.ne1  =*/ ne1,
+        /*.nb1  =*/ nb1,
+        /*.np   =*/ np,
+        /*.nj   =*/ std::max((ne10 + np - 1)/np, 1),
+        /*.f16  =*/ op->src[0]->type == GGML_TYPE_F16,
+        /*.step =*/ 0,
+    };
+
+    ggml_metal_buffer_id bid_dst = ggml_metal_get_buffer_id(op);
+    ggml_metal_buffer_id bid_tmp = bid_dst;
+    bid_tmp.offs += ggml_nbytes(op);
+
+    const int nth_max = ggml_metal_pipeline_max_theads_per_threadgroup(pipeline);
+
+    ggml_metal_encoder_set_pipeline(enc, pipeline);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[0]), 1);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), 2);
+    ggml_metal_encoder_set_buffer  (enc, bid_dst,                              3);
+    ggml_metal_encoder_set_buffer  (enc, bid_tmp,                              4);
+
+    // sort the grad rows by dst row, see the kernel for the steps
+    const int ns[4] = { np*ne1 + 1, ne10, ne1, ne10 };
+
+    for (int step = 0; step < 4; ++step) {
+        const int n   = std::max(ns[step], 1);
+        const int nth = std::min(n, nth_max);
+
+        args.step = step;
+
+        ggml_metal_encoder_set_bytes(enc, &args, sizeof(args), 0);
+        ggml_metal_encoder_dispatch_threadgroups(enc, (n + nth - 1)/nth, 1, 1, nth, 1, 1);
+
+        ggml_metal_op_concurrency_reset(ctx);
+    }
+
+    // write every dst element once
+    const int n = (ne00 + N_GET_ROWS_BACK_COLS - 1)/N_GET_ROWS_BACK_COLS;
+
+    // with few dst rows, use smaller threadgroups to keep the GPU busy
+    int nth = std::min(n, nth_max);
+    while (nth > 32 && (int64_t) ne1*(n/nth) < 32) {
+        nth /= 2;
+    }
+
+    args.step = 4;
+
+    ggml_metal_encoder_set_bytes(enc, &args, sizeof(args), 0);
+    ggml_metal_encoder_dispatch_threadgroups(enc, (n + nth - 1)/nth, ne1, 1, nth, 1, 1);
 
     return 1;
 }
