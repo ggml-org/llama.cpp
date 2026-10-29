@@ -3395,8 +3395,28 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                     const bool sg32 = q6k_sg32 && device->vendor_id == VK_VENDOR_ID_INTEL && device->architecture == INTEL_XE1 &&
                                       device->subgroup_size_control && device->subgroup_max_size >= 32 && i < 3 && !getenv("GGML_VK_MMVQ_SG");
                     const uint32_t sg_q6 = sg32 ? 32u : subgroup_size_int;
-                    const uint32_t wg_q6 = (w == DMMV_WG_SIZE_SUBGROUP) ? sg_q6 : (sg_q6 * 4);
-                    ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_q8_1_f32[w][GGML_TYPE_Q6_K][i], "mul_mat_vec_q6_k_q8_1_f32", arr_dmmv_q6_k_q8_1_f32_len[reduc], arr_dmmv_q6_k_q8_1_f32_data[reduc], "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {rm_int_n(1*rm_kq_int, i), 1, 1}, {wg_q6, rm_int_n(1*rm_kq_int, i), i+1}, 1, true, use_subgroups, sg_q6);
+                    // GGML_VK_Q6K_WGMUL: subgroups in the large workgroup (default 4)
+                    static const uint32_t q6k_wgmul = [] { const char * e = getenv("GGML_VK_Q6K_WGMUL"); return e ? (uint32_t) atoi(e) : 4u; }();
+                    const uint32_t wg_q6 = (w == DMMV_WG_SIZE_SUBGROUP) ? sg_q6 : (sg_q6 * q6k_wgmul);
+                    // Intel: aligned 32-bit loads of ql/qh (29 Oct 2026)
+                    static const bool q6k_load32 = [] { const char * e = getenv("GGML_VK_Q6K_LOAD32"); return !e || atoi(e) != 0; }();
+                    const uint32_t l32 = (q6k_load32 && device->vendor_id == VK_VENDOR_ID_INTEL) ? 1u : 0u;
+                    // Intel: one 64-weight unit per lane (mul_mat_vecq_q6k_wide.comp; GGML_VK_Q6K_WIDE=1, 29 Oct 2026)
+                    static const bool q6k_wide = [] { const char * e = getenv("GGML_VK_Q6K_WIDE"); return e && atoi(e) != 0; }();
+                    if (q6k_wide && device->vendor_id == VK_VENDOR_ID_INTEL) {
+                        static const uint32_t wwg_env = [] { const char * e = getenv("GGML_VK_Q6K_WIDE_WG"); return e ? (uint32_t) atoi(e) : 0u; }();
+                        const uint32_t wwg = wwg_env ? wwg_env : (w == DMMV_WG_SIZE_SUBGROUP ? 64u : 128u);
+                        static const uint32_t wrm = [] { const char * e = getenv("GGML_VK_Q6K_WIDE_RM"); return e ? (uint32_t) atoi(e) : 1u; }();
+                        static const uint32_t wsg = [] { const char * e = getenv("GGML_VK_Q6K_WIDE_SG"); return e ? (uint32_t) atoi(e) : 16u; }();
+                        // subgroupAdd + shared memory across subgroups works for any workgroup size
+                        const bool wsub = use_subgroups;
+                        ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_q8_1_f32[w][GGML_TYPE_Q6_K][i], "mul_mat_vec_q6kw_q8_1_f32",
+                            wsub ? mul_mat_vec_q6kw_q8_1_f32_subgroup_len : mul_mat_vec_q6kw_q8_1_f32_len,
+                            wsub ? mul_mat_vec_q6kw_q8_1_f32_subgroup_data : mul_mat_vec_q6kw_q8_1_f32_data,
+                            "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {wrm, 1, 1}, {wwg, wrm, i+1}, 1, true, wsub, wsg);
+                    } else {
+                    ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_q8_1_f32[w][GGML_TYPE_Q6_K][i], "mul_mat_vec_q6_k_q8_1_f32", arr_dmmv_q6_k_q8_1_f32_len[reduc], arr_dmmv_q6_k_q8_1_f32_data[reduc], "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {rm_int_n(1*rm_kq_int, i), 1, 1}, {wg_q6, rm_int_n(1*rm_kq_int, i), i+1, l32}, 1, true, use_subgroups, sg_q6);
+                    }
                 }
 
                 ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_q8_1_f32[w][GGML_TYPE_IQ1_S][i], "mul_mat_vec_iq1_s_q8_1_f32", arr_dmmv_iq1_s_q8_1_f32_len[reduc], arr_dmmv_iq1_s_q8_1_f32_data[reduc], "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {1*rm_iq_int(i), 1, 1}, {wg_size_subgroup_int, 1*rm_iq_int(i), i+1}, 1, true, use_subgroups, subgroup_size_int);
@@ -6119,8 +6139,15 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context * 
     }
     if (b_type == GGML_TYPE_Q8_1) {
         static const bool mmvq_large = getenv("GGML_VK_MMVQ_LARGE") != nullptr;
-        if (ctx->device->vendor_id == VK_VENDOR_ID_INTEL && !mmvq_large) {
-            dmmv_wg = DMMV_WG_SIZE_SUBGROUP;
+        if (ctx->device->vendor_id == VK_VENDOR_ID_INTEL) {
+            // GGML_VK_MMVQ_LARGE=1 forces the large workgroup (it used to keep the heuristic's choice, the small one
+            // for Q6_K with m >= 4096)
+            dmmv_wg = mmvq_large ? DMMV_WG_SIZE_LARGE : DMMV_WG_SIZE_SUBGROUP;
+            // wide Q6_K: the large slot (128 lanes) for rows over 4096
+            static const bool q6k_wide_sel = [] { const char * e = getenv("GGML_VK_Q6K_WIDE"); return e && atoi(e) != 0; }();
+            if (q6k_wide_sel && a_type == GGML_TYPE_Q6_K && !mmvq_large) {
+                dmmv_wg = k > 4096 ? DMMV_WG_SIZE_LARGE : DMMV_WG_SIZE_SUBGROUP;
+            }
         }
         return ctx->device->pipeline_dequant_mul_mat_vec_q8_1_f32[dmmv_wg][a_type][num_cols-1];
     }
@@ -6211,8 +6238,10 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec_id(ggml_backend_vk_context
     }
     if (b_type == GGML_TYPE_Q8_1) {
         static const bool mmvq_large = getenv("GGML_VK_MMVQ_LARGE") != nullptr;
-        if (ctx->device->vendor_id == VK_VENDOR_ID_INTEL && !mmvq_large) {
-            dmmv_wg = DMMV_WG_SIZE_SUBGROUP;
+        if (ctx->device->vendor_id == VK_VENDOR_ID_INTEL) {
+            // GGML_VK_MMVQ_LARGE=1 forces the large workgroup (it used to keep the heuristic's choice, the small one
+            // for Q6_K with m >= 4096)
+            dmmv_wg = mmvq_large ? DMMV_WG_SIZE_LARGE : DMMV_WG_SIZE_SUBGROUP;
         }
         return ctx->device->pipeline_dequant_mul_mat_vec_id_q8_1_f32[dmmv_wg][a_type];
     }
