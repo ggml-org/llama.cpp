@@ -961,6 +961,12 @@ void process_shaders() {
     string_to_spv("fa_decode_ph1", "flash_attn_decode_phase_1.comp", {}, true, true, false, false);
     string_to_spv("fa_decode_ph2", "flash_attn_decode_phase_2.comp", {}, true, true, false, false);
     string_to_spv("fa_prefill", "flash_attn_prefill.comp", {}, true, true, false, false);
+    for (int ph = 1; ph <= 4; ph++) {
+        string_to_spv("mla_sparse_p" + std::to_string(ph), "mla_sparse.comp", {{"MLA_PHASE", std::to_string(ph)}}, true, true, false, false);
+    }
+    for (int ph : {0, 1, 2, 3, 4, 10, 11, 20, 21, 22, 23}) {
+        string_to_spv("mla2_p" + std::to_string(ph), "mla_sparse2.comp", {{"MLA_PHASE", std::to_string(ph)}}, true, true, false, false);
+    }
 #endif
 
     string_to_spv("fa_sparse_compact", "flash_attn_sparse_compact.comp", {});

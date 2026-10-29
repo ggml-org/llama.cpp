@@ -926,6 +926,31 @@ struct vk_op_flash_attn_mask_opt_push_constants {
     uint32_t nbd3;
 };
 
+struct vk_op_mla_sparse_push_constants {
+    uint32_t N;
+    uint32_t t0;
+    uint32_t n_kv;
+    uint32_t n_kv_pad;
+    uint32_t hsk;
+    uint32_t hsv;
+    uint32_t q_tok;
+    uint32_t q_head;
+    uint32_t k_row;
+    uint32_t v_row;
+    uint32_t m_row;
+    uint32_t ks;
+    uint32_t s_off;
+    uint32_t p_off;
+    uint32_t o_off;
+    float    scale;
+};
+
+struct vk_op_mla2_push_constants {
+    uint32_t N, t0, n_kv, n_kv_pad, hsk, hsv, q_tok, q_head, k_row, v_row, m_row, ks;
+    uint32_t qh_off, mv_off, s_off, p_off, o_off, c_off, kv, nseg;
+    float    scale;
+};
+
 struct vk_op_flash_attn_sparse_compact_push_constants {
     uint32_t KV;
     uint32_t nem1;

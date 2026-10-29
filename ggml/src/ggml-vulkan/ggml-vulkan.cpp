@@ -2169,8 +2169,16 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         }
 
         if (device->vendor_id == VK_VENDOR_ID_INTEL && device->coopmat_support) {
-            auto wt_env = [](const char * name, std::vector<uint32_t> & wt, std::array<uint32_t, 3> & denoms) {
+            // Discrete Xe1 (A770): the stock tiles spill (357 spills at 32 lanes); 8-lane subgroups with 16x16 per subgroup and
+            // 64x64 per workgroup don't (f16 prompt matmul 3.4 -> 11.9 TFLOPS, quants +22-26%, 29 Oct 2026). Default for
+            // every size there; GGML_VK_CM1_WT_DEFAULT=0 keeps the stock tiles.
+            static const bool wt_def_env = [] { const char * e = getenv("GGML_VK_CM1_WT_DEFAULT"); return !e || atoi(e) != 0; }();
+            const char * wt_def = (wt_def_env && device->architecture == INTEL_XE1 && !device->uma) ? "128,64,64,32,16,16,1,0,0,0,8" : nullptr;
+            auto wt_env = [wt_def](const char * name, std::vector<uint32_t> & wt, std::array<uint32_t, 3> & denoms) {
                 const char * e = getenv(name);
+                if (!e) {
+                    e = wt_def;
+                }
                 if (!e) {
                     return;
                 }
@@ -2780,7 +2788,12 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         if (cm1_pin) {
             tc_mmq_id[2] = { { 512, 128, 128, 32, 32, 32, 2, device->coopmat_m, device->coopmat_n, device->coopmat_k, 32 }, { 128, 128, 1 }, 32 };
             // GGML_VK_CM1_WTQID = 11 values: the large quant matmul_id tile (TM/TN/TK from the device)
-            if (const char * e = getenv("GGML_VK_CM1_WTQID")) {
+            static const bool wtqid_def = [] { const char * e = getenv("GGML_VK_CM1_WT_DEFAULT"); return !e || atoi(e) != 0; }();
+            const char * e_qid = getenv("GGML_VK_CM1_WTQID");
+            if (!e_qid && wtqid_def && device->architecture == INTEL_XE1 && !device->uma) {
+                e_qid = "128,64,64,32,16,16,1,0,0,0,8";
+            }
+            if (const char * e = e_qid) {
                 std::vector<uint32_t> v;
                 for (const char * c = e; *c; ) {
                     v.push_back((uint32_t) strtoul(c, (char **) &c, 10));
@@ -3661,6 +3674,64 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_flash_attn_split_k_reduce, "fa_split_k_reduce", fa_split_k_reduce_len, fa_split_k_reduce_data, "main", 3, sizeof(vk_op_flash_attn_split_k_reduce_push_constants), {1, device->subgroup_size, 1}, {device->subgroup_size}, 1, true);
 
 #if defined(VK_KHR_cooperative_matrix) && defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT)
+    // Sparse MLA attention on cooperative matrices (29 Oct 2026): Intel by default, GGML_VK_MLA_SPARSE=1 / 0 forces it
+    // on / off for any device with f16 x f16 -> f32 subgroup matrices.
+    {
+        const char * e = getenv("GGML_VK_MLA_SPARSE");
+        const bool want = e ? atoi(e) != 0 : device->vendor_id == VK_VENDOR_ID_INTEL;
+        const uint32_t tm = device->coopmat_m, tn = device->coopmat_n, tk = device->coopmat_k;
+        if (want && device->coopmat_support && device->coopmat_acc_f32_support && device->subgroup_require_full_support &&
+            tm > 0 && 64 % tm == 0 && 64 % tn == 0 && 64 % tk == 0) {
+            const uint32_t sg = device->vendor_id == VK_VENDOR_ID_INTEL && device->architecture == INTEL_XE1 ? 8 : device->subgroup_size;
+            const uint32_t wg = std::max(128u, sg * 4);
+            device->mla_sparse_wg = wg;
+            const void * data[4] = { mla_sparse_p1_cm1_data, mla_sparse_p2_cm1_data, mla_sparse_p3_cm1_data, mla_sparse_p4_cm1_data };
+            const size_t  len[4] = { mla_sparse_p1_cm1_len,  mla_sparse_p2_cm1_len,  mla_sparse_p3_cm1_len,  mla_sparse_p4_cm1_len };
+            const uint32_t nb[4] = { 4, 4, 4, 2 };
+            {
+                // v2: coopmat phases with 4 subgroups per workgroup; reductions with subgroup ops
+                const uint32_t sgr = device->vendor_id == VK_VENDOR_ID_INTEL ? 16 : device->subgroup_size;
+                const void * d2[7] = { mla2_p0_cm1_data, mla2_p1_cm1_data, mla2_p2_cm1_data, mla2_p3_cm1_data, mla2_p4_cm1_data, mla2_p10_cm1_data, mla2_p11_cm1_data };
+                const size_t l2[7] = { mla2_p0_cm1_len,  mla2_p1_cm1_len,  mla2_p2_cm1_len,  mla2_p3_cm1_len,  mla2_p4_cm1_len,  mla2_p10_cm1_len,  mla2_p11_cm1_len };
+                const uint32_t nb2[7]  = { 4, 4, 2, 4, 2, 3, 3 };
+                const uint32_t wg2[7]  = { 128, 4 * sg, std::max(128u, sgr), 4 * sg, 128, std::max(256u, sgr), std::max(256u, sgr) };
+                const uint32_t sg2[7]  = { sgr, sg, sgr, sg, sgr, sgr, sgr };
+                const bool     req2[7] = { false, true, true, true, false, true, true };
+                const char *   nm2[7]  = { "mla2_p0", "mla2_p1", "mla2_p2", "mla2_p3", "mla2_p4", "mla2_p10", "mla2_p11" };
+                for (int i = 0; i < 7; i++) {
+                    ggml_vk_create_pipeline(device, device->pipeline_mla2[i], nm2[i], l2[i], d2[i], "main", nb2[i],
+                                            sizeof(vk_op_mla2_push_constants), {1, 1, 1}, {wg2[i], sg2[i], tm, tn, tk, 64, 16}, 1, false,
+                                            req2[i], req2[i] ? sg2[i] : 0);
+                }
+            }
+            // DG2: operands filled from wide loads in the probed DPAS lane layout (needs SIMD8 and 8x8x16 tiles)
+            static const bool xe_env = [] { const char * e = getenv("GGML_VK_MLA_XE"); return e ? atoi(e) != 0 : true; }();
+            static const uint32_t xe_hq = [] { const char * e = getenv("GGML_VK_MLA_XE_HQ"); return e ? (uint32_t) atoi(e) : 32u; }();
+            static const uint32_t xe_dbg = [] { const char * e = getenv("GGML_VK_MLA_XE_DBG"); return e ? (uint32_t) atoi(e) : 0u; }();
+            if (xe_env && device->vendor_id == VK_VENDOR_ID_INTEL && device->architecture == INTEL_XE1 && sg == 8 && tm == 8 && tn == 8 && tk == 16) {
+                const uint32_t sgr = 16;
+                const void * dx[4] = { mla2_p20_cm1_data, mla2_p21_cm1_data, mla2_p22_cm1_data, mla2_p23_cm1_data };
+                const size_t lx[4] = { mla2_p20_cm1_len,  mla2_p21_cm1_len,  mla2_p22_cm1_len,  mla2_p23_cm1_len };
+                const uint32_t nbx[4]  = { 2, 5, 2, 4 };
+                const uint32_t wgx[4]  = { 128, 32, 128, 32 };
+                const uint32_t sgx[4]  = { sgr, 8, sgr, 8 };
+                const bool     reqx[4] = { false, true, true, true };
+                const char *   nmx[4]  = { "mla_xe_p20", "mla_xe_p21", "mla_xe_p22", "mla_xe_p23" };
+                for (int i = 0; i < 4; i++) {
+                    ggml_vk_create_pipeline(device, device->pipeline_mla_xe[i], nmx[i], lx[i], dx[i], "main", nbx[i],
+                                            sizeof(vk_op_mla2_push_constants), {1, 1, 1}, {wgx[i], sgx[i], 8, 8, 16, 64, xe_hq, xe_dbg}, 1, false,
+                                            reqx[i], reqx[i] ? sgx[i] : 0);
+                }
+            }
+            for (int ph = 0; ph < 4; ph++) {
+                const std::string name = "mla_sparse_p" + std::to_string(ph + 1);
+                const bool cm = ph == 0 || ph == 2;
+                ggml_vk_create_pipeline(device, device->pipeline_mla_sparse[ph], name.c_str(), len[ph], data[ph], "main", nb[ph],
+                                        sizeof(vk_op_mla_sparse_push_constants), {1, 1, 1}, {wg, sg, tm, tn, tk, 64}, 1, false,
+                                        cm, cm ? sg : 0);
+            }
+        }
+    }
     if (device->xe_fa_support) {
         uint32_t shmem_sz = (uint32_t)device->properties.limits.maxComputeSharedMemorySize;
         vk_xe_fa_tuning_params xe_fa_params {};
@@ -9559,7 +9630,128 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         ggml_vk_sync_buffers(ctx, subctx);
     }
 
-    if (use_sparse)
+    static const uint32_t mla_skip = [] { const char * e = getenv("GGML_VK_MLA_SPARSE_SKIP"); return e ? (uint32_t) atoi(e) : 0u; }();
+    // GGML_VK_MLA_SPARSE_V=1: the v1 kernels (one workgroup per 64 keys / 64 columns); default v2
+    static const uint32_t mla_ver = [] { const char * e = getenv("GGML_VK_MLA_SPARSE_V"); return e ? (uint32_t) atoi(e) : 2u; }();
+    const bool mla_shape_ok = use_sparse && nek2 == 1 && nev2 == 1 && neq2 == 64 && neq3 == 1 && nek3 == 1 && nem2 <= 1 && nem3 <= 1 &&
+                              k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16 && !use_dequant_kv && !sinks &&
+                              HSK % 64 == 0 && HSV % 64 == 0 && ggml_is_contiguous(dst) &&
+                              nbq1 % 16 == 0 && nbq2 % 16 == 0 && nbk1 % 8 == 0 && nbv1 % 8 == 0 &&
+                              (ggml_vk_tensor_subbuffer(ctx, v).offset % 8) == 0;
+    const bool use_mla2 = mla_shape_ok && mla_ver == 2 && ctx->device->pipeline_mla2[0] != nullptr;
+    if (use_mla2) {
+        const uint32_t n_kv     = (uint32_t) n_kv_max;
+        const uint32_t n_kv_pad = CEIL_DIV(n_kv, 64) * 64;
+        const uint32_t H        = 64;
+        const uint32_t n_tok    = (uint32_t) neq1;
+        const uint32_t nseg     = 64;
+        const uint32_t nblk     = n_kv_pad / 64;
+        static const uint32_t ks_env = [] { const char * e = getenv("GGML_VK_MLA_SPARSE_KS"); return e ? (uint32_t) atoi(e) : 0u; }();
+        static const uint32_t tsub   = [] { const char * e = getenv("GGML_VK_MLA_SPARSE_SUBGROUPS"); return e ? (uint32_t) atoi(e) : 1024u; }();
+        const uint64_t per_tok0 = (uint64_t) H * HSK * 2 + (uint64_t) n_kv_pad * 4 + (uint64_t) H * n_kv_pad * 6;
+        uint32_t chunk = (uint32_t) std::max<uint64_t>(1, std::min<uint64_t>(n_tok, (64ull << 20) / per_tok0));
+        const bool use_xe = ctx->device->pipeline_mla_xe[0] != nullptr;
+        static const uint32_t xe_hq = [] { const char * e = getenv("GGML_VK_MLA_XE_HQ"); return e ? (uint32_t) atoi(e) : 32u; }();
+        const uint32_t ph3_sub = use_xe ? (H / 16) * (HSV / 16) : 4 * (HSV / 16);
+        uint32_t ks = ks_env ? ks_env : std::max(1u, std::min(nblk, tsub / (ph3_sub * chunk)));
+        const uint64_t c_f   = CEIL_DIV((uint64_t) nem1 * nseg, 64) * 64;           // f32 units
+        const uint64_t qh_f  = (uint64_t) chunk * H * HSK / 2;
+        const uint64_t mv_f  = (uint64_t) chunk * n_kv_pad;
+        const uint64_t s_f   = (uint64_t) chunk * H * n_kv_pad;
+        const uint64_t p_f   = (uint64_t) chunk * H * n_kv_pad / 2;
+        const uint64_t o_f   = ks > 1 ? (uint64_t) ks * chunk * H * HSV : 0;
+        const uint64_t need  = (c_f + qh_f + mv_f + s_f + p_f + o_f) * 4;
+        if (ctx->prealloc_size_x < need) {
+            ctx->prealloc_size_x = need;
+            ggml_vk_preallocate_buffers(ctx, subctx);
+        }
+        if (ctx->prealloc_x_need_sync) {
+            ggml_vk_sync_buffers(ctx, subctx);
+        }
+        const uint32_t nchunks = CEIL_DIV(n_tok, chunk);
+        for (int i = 0; i < 7; i++) {
+            ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_mla2[i], i >= 5 ? 1 : nchunks);
+        }
+        for (int i = 0; i < 4 && use_xe; i++) {
+            ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_mla_xe[i], nchunks);
+        }
+        vk_subbuffer scratch = ggml_vk_subbuffer(ctx, ctx->prealloc_x, 0);
+        vk_subbuffer ix_b    = ggml_vk_subbuffer(ctx, ctx->prealloc_y, 0);
+        vk_subbuffer q_b     = ggml_vk_tensor_subbuffer(ctx, q);
+        vk_subbuffer k_b     = ggml_vk_tensor_subbuffer(ctx, k);
+        vk_subbuffer v_b     = ggml_vk_tensor_subbuffer(ctx, v);
+        vk_subbuffer m_b     = ggml_vk_tensor_subbuffer(ctx, mask);
+        vk_subbuffer d_b     = ggml_vk_tensor_subbuffer(ctx, dst);
+        vk_op_mla2_push_constants pc = {
+            nem1, 0, n_kv, n_kv_pad, HSK, HSV,
+            (uint32_t) (nbq1 / 4), (uint32_t) (nbq2 / 4), (uint32_t) (nbk1 / 2), (uint32_t) (nbv1 / 2),
+            (uint32_t) (mask->nb[1] / 2), ks,
+            (uint32_t) c_f, (uint32_t) (c_f + qh_f), (uint32_t) (c_f + qh_f + mv_f), (uint32_t) (c_f + qh_f + mv_f + s_f),
+            (uint32_t) (c_f + qh_f + mv_f + s_f + p_f), 0u, KV, nseg, scale };
+        if (!(mla_skip & 16)) {
+            ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_mla2[5], { m_b, ix_b, scratch }, pc, { nseg, nem1, 1 });
+            ggml_vk_sync_buffers(ctx, subctx);
+            ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_mla2[6], { m_b, ix_b, scratch }, pc, { nseg, nem1, 1 });
+            ggml_vk_sync_buffers(ctx, subctx);
+        }
+        const uint32_t nsg1 = 4;   // subgroups per workgroup in phases 1 and 3
+        for (uint32_t t0 = 0; t0 < n_tok; t0 += chunk) {
+            const uint32_t nc = std::min(chunk, n_tok - t0);
+            pc.N = nc; pc.t0 = t0;
+            if (t0 > 0) {
+                ggml_vk_sync_buffers(ctx, subctx);
+            }
+            if (use_xe) {
+                if (!(mla_skip & 32)) {
+                    ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_mla_xe[0], { q_b, scratch }, pc, { H, nc, 1 });
+                    ggml_vk_sync_buffers(ctx, subctx);
+                }
+                if (!(mla_skip & 1)) {
+                    ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_mla_xe[1], { scratch, k_b, ix_b, m_b, scratch }, pc,
+                                              { CEIL_DIV((n_kv_pad / 8) * (H / xe_hq), 4), nc, 1 });
+                    ggml_vk_sync_buffers(ctx, subctx);
+                }
+                if (!(mla_skip & 2)) {
+                    ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_mla_xe[2], { scratch, scratch }, pc, { H, nc, 1 });
+                    ggml_vk_sync_buffers(ctx, subctx);
+                }
+                if (!(mla_skip & 4)) {
+                    ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_mla_xe[3], { scratch, v_b, ix_b, ks > 1 ? scratch : d_b }, pc,
+                                              { CEIL_DIV((H / 16) * (HSV / 16) * ks, 4), nc, 1 });
+                }
+                if (ks > 1 && !(mla_skip & 8)) {
+                    ggml_vk_sync_buffers(ctx, subctx);
+                    ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_mla2[4], { scratch, d_b }, pc, { CEIL_DIV(nc * H * HSV, 128), 1, 1 });
+                }
+                continue;
+            }
+            if (!(mla_skip & 32)) {
+                ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_mla2[0], { q_b, ix_b, m_b, scratch }, pc, { H, nc, 1 });
+                ggml_vk_sync_buffers(ctx, subctx);
+            }
+            if (!(mla_skip & 1)) {
+                ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_mla2[1], { scratch, k_b, ix_b, scratch }, pc,
+                                          { CEIL_DIV((n_kv_pad / 8) * (H / 16), nsg1), nc, 1 });
+                ggml_vk_sync_buffers(ctx, subctx);
+            }
+            if (!(mla_skip & 2)) {
+                ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_mla2[2], { scratch, scratch }, pc, { H, nc, 1 });
+                ggml_vk_sync_buffers(ctx, subctx);
+            }
+            if (!(mla_skip & 4)) {
+                ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_mla2[3], { scratch, v_b, ix_b, ks > 1 ? scratch : d_b }, pc,
+                                          { (HSV / 16) * ks, nc, 1 });
+            }
+            if (ks > 1 && !(mla_skip & 8)) {
+                ggml_vk_sync_buffers(ctx, subctx);
+                ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_mla2[4], { scratch, d_b }, pc, { CEIL_DIV(nc * H * HSV, 128), 1, 1 });
+            }
+        }
+        ctx->prealloc_x_need_sync = true;
+        ctx->prealloc_y_need_sync = true;
+        return;
+    }
+    if (use_sparse && !(mla_skip & 16))
     {
         const vk_op_flash_attn_sparse_compact_push_constants sc_pc = {
             KV,
@@ -9575,6 +9767,89 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                                   { mask_buf, sparse_buf }, sc_pc,
                                   { nem1, nem2, nem3 });
         ggml_vk_sync_buffers(ctx, subctx);
+    }
+
+    // Sparse MLA on cooperative matrices (mla_sparse.comp): every selected key is read once per token for all 64 heads
+    // instead of once per (token, head). 64 query heads on one f16 latent KV head, no sinks / ALiBi / softcap.
+    static const bool mla_dbg = getenv("GGML_VK_MLA_SPARSE_DEBUG") != nullptr;
+    const bool use_mla_sparse = use_sparse && ctx->device->pipeline_mla_sparse[0] != nullptr &&
+                                nek2 == 1 && nev2 == 1 && neq2 == 64 && neq3 == 1 && nek3 == 1 && nem2 <= 1 && nem3 <= 1 &&
+                                k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16 && !use_dequant_kv && !sinks &&
+                                HSK % 64 == 0 && HSV % 64 == 0 && ggml_is_contiguous(dst) &&
+                                nbq1 % 16 == 0 && nbq2 % 16 == 0 && nbk1 % 8 == 0 && nbv1 % 8 == 0 &&
+                                (ggml_vk_tensor_subbuffer(ctx, v).offset % 8) == 0;
+    if (mla_dbg) {
+        static int n_dbg = 0;
+        if (n_dbg++ < 8) {
+            fprintf(stderr, "mla_sparse: use=%d N=%u KV=%u n_kv_max=%d HSK=%u HSV=%u neq2=%ld nek2=%ld k=%s nbq1=%zu nbq2=%zu nbk1=%zu nbv1=%zu\n",
+                    use_mla_sparse, N, KV, n_kv_max, HSK, HSV, (long) neq2, (long) nek2, ggml_type_name(k->type), nbq1, nbq2, nbk1, nbv1);
+        }
+    }
+    if (use_mla_sparse) {
+        const uint32_t n_kv     = (uint32_t) n_kv_max;
+        const uint32_t n_kv_pad = CEIL_DIV(n_kv, 64) * 64;
+        const uint32_t H        = 64;
+        const uint32_t n_tok    = (uint32_t) neq1;
+        // key splits for small batches so phase 3 fills the GPU (HSV/64 column blocks per token)
+        static const uint32_t ks_env = [] { const char * e = getenv("GGML_VK_MLA_SPARSE_KS"); return e ? (uint32_t) atoi(e) : 0u; }();
+        const uint32_t cblocks  = HSV / 64;
+        uint32_t ks = ks_env ? ks_env : std::max(1u, std::min(n_kv_pad / 256, (2 * std::max(32u, ctx->device->shader_core_count)) / (cblocks * n_tok)));
+        // token chunks so the scratch stays small: S f32 + P f16 per token, plus the partials
+        const uint64_t per_tok  = (uint64_t) H * n_kv_pad * 6 + (ks > 1 ? (uint64_t) ks * H * HSV * 4 : 0);
+        const uint32_t chunk    = (uint32_t) std::max<uint64_t>(1, std::min<uint64_t>(n_tok, (64ull << 20) / per_tok));
+        const uint64_t s_bytes  = (uint64_t) chunk * H * n_kv_pad * 4;
+        const uint64_t p_bytes  = (uint64_t) chunk * H * n_kv_pad * 2;
+        const uint64_t o_bytes  = ks > 1 ? (uint64_t) ks * chunk * H * HSV * 4 : 0;
+        const uint64_t need     = s_bytes + p_bytes + o_bytes;
+        if (ctx->prealloc_size_x < need) {
+            ctx->prealloc_size_x = need;
+            ggml_vk_preallocate_buffers(ctx, subctx);
+        }
+        if (ctx->prealloc_x_need_sync) {
+            ggml_vk_sync_buffers(ctx, subctx);
+        }
+        for (int ph = 0; ph < 4; ph++) {
+            ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_mla_sparse[ph], CEIL_DIV(n_tok, chunk));
+        }
+        vk_subbuffer scratch = ggml_vk_subbuffer(ctx, ctx->prealloc_x, 0);
+        vk_subbuffer q_b = ggml_vk_tensor_subbuffer(ctx, q);
+        vk_subbuffer k_b = ggml_vk_tensor_subbuffer(ctx, k);
+        vk_subbuffer v_b = ggml_vk_tensor_subbuffer(ctx, v);
+        vk_subbuffer m_b = ggml_vk_tensor_subbuffer(ctx, mask);
+        vk_subbuffer d_b = ggml_vk_tensor_subbuffer(ctx, dst);
+        vk_subbuffer ix_b = ggml_vk_subbuffer(ctx, ctx->prealloc_y, 0);
+        const uint32_t wg = ctx->device->mla_sparse_wg;
+        for (uint32_t t0 = 0; t0 < n_tok; t0 += chunk) {
+            const uint32_t nc = std::min(chunk, n_tok - t0);
+            const vk_op_mla_sparse_push_constants pc = {
+                nc, t0, n_kv, n_kv_pad, HSK, HSV,
+                (uint32_t) (nbq1 / 4), (uint32_t) (nbq2 / 4), (uint32_t) (nbk1 / 2), (uint32_t) (nbv1 / 2),
+                (uint32_t) (mask->nb[1] / 2), ks,
+                0u, (uint32_t) (s_bytes / 4), (uint32_t) ((s_bytes + p_bytes) / 4), scale };
+            if (t0 > 0) {
+                ggml_vk_sync_buffers(ctx, subctx);
+            }
+            if (!(mla_skip & 1))
+            ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_mla_sparse[0], { q_b, k_b, ix_b, scratch }, pc,
+                                      { n_kv_pad / 64, nc, 1 });
+            ggml_vk_sync_buffers(ctx, subctx);
+            if (!(mla_skip & 2))
+            ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_mla_sparse[1], { ix_b, m_b, scratch, scratch }, pc,
+                                      { H, nc, 1 });
+            ggml_vk_sync_buffers(ctx, subctx);
+            if (!(mla_skip & 4))
+            ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_mla_sparse[2], { scratch, v_b, ix_b, ks > 1 ? scratch : d_b }, pc,
+                                      { cblocks * ks, nc, 1 });
+            if (ks > 1) {
+                ggml_vk_sync_buffers(ctx, subctx);
+                if (!(mla_skip & 8))
+                ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_mla_sparse[3], { scratch, d_b }, pc,
+                                          { CEIL_DIV(nc * H * HSV, wg), 1, 1 });
+            }
+        }
+        ctx->prealloc_x_need_sync = true;
+        ctx->prealloc_y_need_sync = true;
+        return;
     }
 
     const vk_flash_attn_push_constants pc = { N, KV,

@@ -1027,6 +1027,13 @@ struct vk_device_struct {
     std::map<std::pair<uint32_t, uint32_t>, vk_pipeline> pipeline_fa_mask_opt;
 
     vk_pipeline pipeline_fa_sparse_compact;
+    // sparse MLA attention on cooperative matrices (mla_sparse.comp), phases 1-4; null when unsupported
+    vk_pipeline pipeline_mla_sparse[4];
+    uint32_t mla_sparse_wg = 0;
+    // v2 (mla_sparse2.comp): phases 0-4, then the two compaction phases (10, 11) at [5], [6]
+    vk_pipeline pipeline_mla2[7];
+    // Intel DG2 register-layout phases 20-23 (8x8x16 DPAS, SIMD8)
+    vk_pipeline pipeline_mla_xe[4];
     vk_pipeline pipeline_fa_sparse_compact_subgroup;
     bool fa_sparse_compact_use_subgroups;
 
