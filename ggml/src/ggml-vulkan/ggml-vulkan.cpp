@@ -8564,10 +8564,21 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
                                                   y_decode_vector_staging || y_needs_k_padding);
     const bool qy_needs_dequant = y_needs_reformat;
 
-    const uint32_t kpad = quantize_y ? 0 : ggml_vk_align_size(ne10, ggml_vk_guess_matmul_pipeline_align_map(ctx, *mmp_map, ne01, nei1, true));
+    // Tile choice (30 Oct 2026): the selector sees the total token count, but each expert only gets about
+    // nei0 * nei1 / n_as of them (GLM-5.3: 512 * 8 / 288 = 14), so the large tile is mostly empty.
+    // GGML_VK_MMID_N=1: choose by tokens per expert; GGML_VK_MMID_TILE=0/1/2 forces the small / medium / large tile.
+    static const int mmid_n    = [] { const char * e = getenv("GGML_VK_MMID_N"); return e ? atoi(e) : 0; }();
+    static const int mmid_tile = [] { const char * e = getenv("GGML_VK_MMID_TILE"); return e ? atoi(e) : -1; }();
+    const uint32_t mmid_nsel = mmid_n ? (uint32_t) CEIL_DIV(nei0 * nei1, n_as) : (uint32_t) nei1;
+    uint32_t mmid_idx = mmid_tile >= 0 ? (uint32_t) mmid_tile
+                                       : ctx->device->matmul_id_tile_selector(ne01, mmid_nsel, 0, ctx->device->shader_core_count, *mmp_map);
+    if (mmid_idx >= mmp_map->size()) {
+        mmid_idx = (uint32_t) mmp_map->size() - 1;
+    }
+    const uint32_t kpad = quantize_y ? 0 : ggml_vk_align_size(ne10, (*mmp_map)[mmid_idx].align);
     const bool aligned = !quantize_y && ne10 == kpad && ne01 > 8 && nei1 > 8;
 
-    vk_pipeline pipeline = ggml_vk_guess_matmul_pipeline_map(ctx, *mmp_map, ne01, nei1, aligned, true);
+    vk_pipeline pipeline = (aligned && (*mmp_map)[mmid_idx].aligned) ? (*mmp_map)[mmid_idx].aligned : (*mmp_map)[mmid_idx].unaligned;
 
     const uint32_t bn = pipeline->wg_denoms[1];
     const uint64_t max_tiles = ggml_vk_mul_mat_id_max_tiles(n_as, nei0 * nei1, bn);

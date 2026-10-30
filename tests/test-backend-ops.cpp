@@ -13630,6 +13630,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ4_XS, GGML_TYPE_F32, 288, 8, false, 2048, nb, 4096));
         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ4_XS, GGML_TYPE_F32, 288, 8, false, 4096, nb, 2048));
     }
+    // GLM-5.3 prompt batches: routed experts at ~14 tokens per expert (512 x 8 / 288), 30 Oct 2026
+    for (int64_t nb : {512, 2048}) {
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ4_XS, GGML_TYPE_F32, 288, 8, false, 2048, nb, 4096));
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ4_XS, GGML_TYPE_F32, 288, 8, false, 4096, nb, 2048));
+    }
     // n-gram verify batches (8, 16 tokens), sparse attention at depth
     for (int64_t nb : {8, 16}) {
         test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, {64, 1}, 98304, nb, true, false, 0, 0, GGML_PREC_F32,
