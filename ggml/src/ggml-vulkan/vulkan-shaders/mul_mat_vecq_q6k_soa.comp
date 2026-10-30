@@ -1,0 +1,191 @@
+#version 450
+
+// 30 Oct 2026 (glm-ivk): Q6_K x q8_1 mat-vec on a reordered ("SoA") Q6_K layout, for Intel. The tensor's nb blocks are
+// stored as four arrays: ql [nb][4 units][32 bytes] | qh [nb][4][16] | scales [nb][4][4] | d [nb] (f16), same 210 bytes
+// per block, every unit 16-byte aligned. Unit hj = 2*h + jj of a block holds what mul_mat_vecq_q6k_wide.comp reads for
+// that lane: ql[64h+16jj..+16] ++ ql[64h+32+16jj..+16], qh[32h+16jj..+16], scales 8h+jj+{0,2,4,6}. A lane then needs
+// 2 + 1 + 1 + 1 loads per 64 weights (the wide kernel: ~21).
+// SOA_LPR = 0: one row per workgroup (NUM_ROWS rows looped by the same lanes). SOA_LPR > 0: SOA_LPR lanes per row
+// (a multiple of the subgroup size), BLOCK_SIZE / SOA_LPR rows side by side in one workgroup, as ANV streams best with
+// large workgroups over several rows (vkbw probe, 29 Oct).
+// GGML_VK_Q6K_SOA=1: the weights must be in this layout (converted at upload); GGML_VK_Q6K_SOA=2 = timing probe on
+// normal data (wrong results, same bytes and access pattern).
+
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_integer_dot_product : require
+
+#define MMQ
+#define B_TYPE block_q8_1_x4
+
+#include "mul_mat_vec_base.glsl"
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+// debug ablation (GGML_VK_Q6K_SOA_DBG): 1 = no activation loads (constants), 2 = no math (fold the loaded words)
+layout(constant_id = 3) const uint SOA_DBG = 0;
+layout(constant_id = 4) const uint SOA_LPR = 0;
+layout(constant_id = 5) const uint SOA_PLANES = 0;
+
+layout (binding = 0) readonly buffer A_U32W {uint data_a_u32w[];};
+layout (binding = 0) readonly buffer A_V4 {uvec4 data_a_v4[];};
+layout (binding = 1) readonly buffer B_P128 {block_q8_1_x4_packed128 data_b_p128[];};
+
+shared float rsh[NUM_COLS][64];
+
+// 4 packed 6-bit values (0..63) minus 32, as packed int8
+int32_t sub32(const uint v) {
+    return int32_t(((v ^ 0x80808080u) - 0x20202020u) ^ 0x80808080u);
+}
+
+// unit u (64 weights) of the row whose first block is row_blk, all columns
+void accum_unit(const uint row_blk, const uint u, const uint b_offset, const uint nb, inout FLOAT_TYPE acc[NUM_COLS]) {
+    const uint blk = u >> 2;
+    const uint hj  = u & 3u;
+    const uint h   = hj >> 1;
+    const uint jj  = hj & 1u;
+    const uint e0 = blk * QUANT_K + h * 128u;
+
+    const uint ib_k = row_blk + blk;
+    const uint t = ib_k * 4u + hj;
+    // SOA_PLANES: ql1 of all units, then ql2 of all units (each 16-lane load is 256 contiguous bytes)
+    const uvec4 ql1 = SOA_PLANES != 0 ? data_a_v4[t] : data_a_v4[t * 2u];
+    const uvec4 ql2 = SOA_PLANES != 0 ? data_a_v4[nb * 4u + t] : data_a_v4[t * 2u + 1u];
+    const uvec4 qh  = data_a_v4[nb * 8u + t];
+    const uint  sc  = data_a_u32w[nb * 48u + t];
+    const uint  dw  = data_a_u32w[nb * 52u + (ib_k >> 1)];
+    const float d = (ib_k & 1u) != 0u ? unpackHalf2x16(dw).y : unpackHalf2x16(dw).x;
+
+    const float scA = float(bitfieldExtract(int(sc), 0, 8));
+    const float scB = float(bitfieldExtract(int(sc), 8, 8));
+    const float scC = float(bitfieldExtract(int(sc), 16, 8));
+    const float scD = float(bitfieldExtract(int(sc), 24, 8));
+
+    int32_t wa[4], wb[4], wc[4], wd[4];
+    [[unroll]] for (uint k = 0; k < 4; ++k) {
+        wa[k] = sub32(( ql1[k]       & 0x0F0F0F0Fu) | (( qh[k]       & 0x03030303u) << 4));
+        wb[k] = sub32(( ql2[k]       & 0x0F0F0F0Fu) | (((qh[k] >> 2) & 0x03030303u) << 4));
+        wc[k] = sub32(((ql1[k] >> 4) & 0x0F0F0F0Fu) | (((qh[k] >> 4) & 0x03030303u) << 4));
+        wd[k] = sub32(((ql2[k] >> 4) & 0x0F0F0F0Fu) | (((qh[k] >> 6) & 0x03030303u) << 4));
+    }
+
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        const uint qb = (j * p.batch_stride_b + e0) / QUANT_K_Q8_1 + b_offset;
+        float db[4];
+        [[unroll]] for (uint g = 0; g < 4; ++g) {
+            db[g] = (SOA_DBG & 1u) != 0u ? float(qb + g) : float(data_b[(qb + g) / 4].ds[(qb + g) % 4].x);
+        }
+        const ivec4 b0 = (SOA_DBG & 1u) != 0u ? ivec4(int(qb) + 0) : data_b_p128[(qb    ) / 4].qs[((qb    ) % 4) * 2 + jj];
+        const ivec4 b1 = (SOA_DBG & 1u) != 0u ? ivec4(int(qb) + 1) : data_b_p128[(qb + 1) / 4].qs[((qb + 1) % 4) * 2 + jj];
+        const ivec4 b2 = (SOA_DBG & 1u) != 0u ? ivec4(int(qb) + 2) : data_b_p128[(qb + 2) / 4].qs[((qb + 2) % 4) * 2 + jj];
+        const ivec4 b3 = (SOA_DBG & 1u) != 0u ? ivec4(int(qb) + 3) : data_b_p128[(qb + 3) / 4].qs[((qb + 3) % 4) * 2 + jj];
+        if ((SOA_DBG & 2u) != 0u) {
+            acc[j] += FLOAT_TYPE(float(ql1.x ^ ql1.y ^ ql1.z ^ ql1.w ^ ql2.x ^ ql2.y ^ ql2.z ^ ql2.w ^ qh.x ^ qh.y ^ qh.z ^ qh.w ^ sc ^ uint(b0.x ^ b1.y ^ b2.z ^ b3.w)) * d * db[0]);
+        } else {
+            const int32_t s0 = dotPacked4x8EXT(wa[0], b0.x) + dotPacked4x8EXT(wa[1], b0.y) + dotPacked4x8EXT(wa[2], b0.z) + dotPacked4x8EXT(wa[3], b0.w);
+            const int32_t s1 = dotPacked4x8EXT(wb[0], b1.x) + dotPacked4x8EXT(wb[1], b1.y) + dotPacked4x8EXT(wb[2], b1.z) + dotPacked4x8EXT(wb[3], b1.w);
+            const int32_t s2 = dotPacked4x8EXT(wc[0], b2.x) + dotPacked4x8EXT(wc[1], b2.y) + dotPacked4x8EXT(wc[2], b2.z) + dotPacked4x8EXT(wc[3], b2.w);
+            const int32_t s3 = dotPacked4x8EXT(wd[0], b3.x) + dotPacked4x8EXT(wd[1], b3.y) + dotPacked4x8EXT(wd[2], b3.z) + dotPacked4x8EXT(wd[3], b3.w);
+            acc[j] += FLOAT_TYPE(d * (scA * db[0] * float(s0) + scB * db[1] * float(s1) + scC * db[2] * float(s2) + scD * db[3] * float(s3)));
+        }
+    }
+}
+
+void compute_outputs(const uint first_row, const uint num_rows) {
+    const uint tid = gl_LocalInvocationID.x;
+
+    uint a_offset, b_offset, d_offset;
+    get_offsets(a_offset, b_offset, d_offset);   // a_offset in Q6_K blocks, b_offset in elements
+    b_offset /= QUANT_K_Q8_1;
+
+    const uint blocks_per_row = p.ncols / QUANT_K;
+    const uint units_per_row = p.ncols / 64;
+    // blocks in the whole matrix (one 2D weight; batched / offset views are not converted)
+    const uint nb = blocks_per_row * p.stride_d;
+
+    FLOAT_TYPE temp[NUM_COLS][NUM_ROWS];
+    [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
+        FLOAT_TYPE acc[NUM_COLS];
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            acc[j] = FLOAT_TYPE(0.0f);
+        }
+        if (n < num_rows) {
+            for (uint u = tid; u < units_per_row; u += BLOCK_SIZE) {
+                accum_unit((first_row + n) * blocks_per_row + a_offset, u, b_offset, nb, acc);
+            }
+        }
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            temp[j][n] = acc[j];
+        }
+    }
+
+    reduce_result(temp, d_offset, first_row, num_rows, tid);
+}
+
+// SOA_LPR lanes per row, BLOCK_SIZE / SOA_LPR rows per workgroup
+void compute_par() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint rpw = BLOCK_SIZE / SOA_LPR;
+    const uint rl = tid / SOA_LPR;
+    const uint lt = tid % SOA_LPR;
+    const uint row = rpw * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z) + rl;
+    const bool valid = row < p.stride_d;
+
+    uint a_offset, b_offset, d_offset;
+    get_offsets(a_offset, b_offset, d_offset);
+    b_offset /= QUANT_K_Q8_1;
+
+    const uint blocks_per_row = p.ncols / QUANT_K;
+    const uint units_per_row = p.ncols / 64;
+    const uint nb = blocks_per_row * p.stride_d;
+
+    FLOAT_TYPE acc[NUM_COLS];
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        acc[j] = FLOAT_TYPE(0.0f);
+    }
+    if (valid) {
+        for (uint u = lt; u < units_per_row; u += SOA_LPR) {
+            accum_unit(row * blocks_per_row + a_offset, u, b_offset, nb, acc);
+        }
+    }
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        acc[j] = subgroupAdd(acc[j]);
+    }
+    if (gl_SubgroupInvocationID == 0) {
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            rsh[j][gl_SubgroupID] = float(acc[j]);
+        }
+    }
+    barrier();
+    if (lt == 0 && valid) {
+        const uint spr = SOA_LPR / gl_SubgroupSize;
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            float s = 0.0f;
+            for (uint k = 0; k < spr; ++k) {
+                s += rsh[j][rl * spr + k];
+            }
+            if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS0) != 0) {
+                s += float(data_fuse0[j*p.batch_stride_d + d_offset + row]);
+            }
+            if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS1) != 0) {
+                s += float(data_fuse1[j*p.batch_stride_d + d_offset + row]);
+            }
+            data_d[j*p.batch_stride_d + d_offset + row] = D_TYPE(s);
+        }
+    }
+}
+
+void main() {
+    if (SOA_LPR != 0) {
+        compute_par();
+        return;
+    }
+    const uint first_row = NUM_ROWS * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z);
+
+    if (first_row + NUM_ROWS <= p.stride_d) {
+        compute_outputs(first_row, NUM_ROWS);
+    } else {
+        if (first_row >= p.stride_d) {
+            return;
+        }
+        compute_outputs(first_row, p.stride_d - first_row);
+    }
+}
