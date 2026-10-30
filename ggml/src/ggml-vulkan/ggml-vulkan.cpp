@@ -9638,7 +9638,9 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                               HSK % 64 == 0 && HSV % 64 == 0 && ggml_is_contiguous(dst) &&
                               nbq1 % 16 == 0 && nbq2 % 16 == 0 && nbk1 % 8 == 0 && nbv1 % 8 == 0 &&
                               (ggml_vk_tensor_subbuffer(ctx, v).offset % 8) == 0;
-    const bool use_mla2 = mla_shape_ok && mla_ver == 2 && ctx->device->pipeline_mla2[0] != nullptr;
+    // v2 is written for 8 x 8 accumulator tiles (DG2); other tile shapes run v1
+    const bool use_mla2 = mla_shape_ok && mla_ver == 2 && ctx->device->pipeline_mla2[0] != nullptr &&
+                          ctx->device->coopmat_m == 8 && ctx->device->coopmat_n == 8;
     if (use_mla2) {
         const uint32_t n_kv     = (uint32_t) n_kv_max;
         const uint32_t n_kv_pad = CEIL_DIV(n_kv, 64) * 64;
