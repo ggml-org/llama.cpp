@@ -3394,6 +3394,18 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f32_f32[w][GGML_TYPE_Q3_K][i], "mul_mat_vec_q3_k_f32_f32", arr_dmmv_q3_k_f32_f32_len[reduc16], arr_dmmv_q3_k_f32_f32_data[reduc16], "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {rm_kq, 1, 1}, {wg_size_subgroup16, rm_kq, i+1}, 1, true, use_subgroups16, force_subgroup_size16);
             ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f32_f32[w][GGML_TYPE_Q4_K][i], "mul_mat_vec_q4_k_f32_f32", arr_dmmv_q4_k_f32_f32_len[reduc16], arr_dmmv_q4_k_f32_f32_data[reduc16], "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {rm_kq, 1, 1}, {wg_size_subgroup16, rm_kq, i+1}, 1, true, use_subgroups16, force_subgroup_size16);
             ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f32_f32[w][GGML_TYPE_Q5_K][i], "mul_mat_vec_q5_k_f32_f32", arr_dmmv_q5_k_f32_f32_len[reduc16], arr_dmmv_q5_k_f32_f32_data[reduc16], "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {rm_kq, 1, 1}, {wg_size_subgroup16, rm_kq, i+1}, 1, true, use_subgroups16, force_subgroup_size16);
+            // Intel: coalesced Q6_K kernel (mul_mat_vec_q6k_coal.comp; GGML_VK_Q6K_COAL=1, _WG, _RM; 29 Oct 2026)
+            {
+                static const bool q6c = [] { const char * e = getenv("GGML_VK_Q6K_COAL"); return e && atoi(e) != 0; }();
+                static const uint32_t q6c_wg = [] { const char * e = getenv("GGML_VK_Q6K_COAL_WG"); return e ? (uint32_t) atoi(e) : 256u; }();
+                static const uint32_t q6c_rm = [] { const char * e = getenv("GGML_VK_Q6K_COAL_RM"); return e ? (uint32_t) atoi(e) : 2u; }();
+                if (q6c && device->vendor_id == VK_VENDOR_ID_INTEL && device->subgroup_size_control &&
+                    device->subgroup_min_size <= 16 && device->subgroup_max_size >= 16) {
+                    ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f32_f32[w][GGML_TYPE_Q6_K][i], "mul_mat_vec_q6kc_f32_f32",
+                        mul_mat_vec_q6kc_f32_f32_subgroup_len, mul_mat_vec_q6kc_f32_f32_subgroup_data, "main", mul_mat_vec_num_bindings,
+                        sizeof(vk_mat_vec_push_constants), {q6c_rm, 1, 1}, {q6c_wg, q6c_rm, i+1}, 1, true, true, 16);
+                }
+            }
             ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f32_f32[w][GGML_TYPE_Q6_K][i], "mul_mat_vec_q6_k_f32_f32", arr_dmmv_q6_k_f32_f32_len[reduc16], arr_dmmv_q6_k_f32_f32_data[reduc16], "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {rm_kq, 1, 1}, {wg_size_subgroup16, rm_kq, i+1}, 1, true, use_subgroups16, force_subgroup_size16);
             ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f32_f32[w][GGML_TYPE_TQ1_0][i], "mul_mat_vec_tq1_0_f32_f32", arr_dmmv_tq1_0_f32_f32_len[reduc16], arr_dmmv_tq1_0_f32_f32_data[reduc16], "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {rm_kq, 1, 1}, {wg_size_subgroup16, rm_kq, i+1}, 1, true, use_subgroups16, force_subgroup_size16);
             ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f32_f32[w][GGML_TYPE_TQ2_0][i], "mul_mat_vec_tq2_0_f32_f32", arr_dmmv_tq2_0_f32_f32_len[reduc16], arr_dmmv_tq2_0_f32_f32_data[reduc16], "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {rm_kq, 1, 1}, {wg_size_subgroup16, rm_kq, i+1}, 1, true, use_subgroups16, force_subgroup_size16);
@@ -3470,8 +3482,17 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                     static const bool q6k_load32 = [] { const char * e = getenv("GGML_VK_Q6K_LOAD32"); return !e || atoi(e) != 0; }();
                     const uint32_t l32 = (q6k_load32 && device->vendor_id == VK_VENDOR_ID_INTEL) ? 1u : 0u;
                     // Intel: one 64-weight unit per lane (mul_mat_vecq_q6k_wide.comp; GGML_VK_Q6K_WIDE=1, 29 Oct 2026)
-                    static const bool q6k_wide = [] { const char * e = getenv("GGML_VK_Q6K_WIDE"); return e && atoi(e) != 0; }();
-                    if (q6k_wide && device->vendor_id == VK_VENDOR_ID_INTEL) {
+                    static const bool q6k_wide = [] { const char * e = getenv("GGML_VK_Q6K_WIDE"); return !e || atoi(e) != 0; }();  // default on (Intel only below)
+                    // Intel: coalesced loads, one 16-lane subgroup per half block (mul_mat_vecq_q6k_coal.comp; GGML_VK_Q6K_COALQ=1)
+                    static const bool q6cq = [] { const char * e = getenv("GGML_VK_Q6K_COALQ"); return e && atoi(e) != 0; }();
+                    static const uint32_t q6cq_wg = [] { const char * e = getenv("GGML_VK_Q6K_COALQ_WG"); return e ? (uint32_t) atoi(e) : 256u; }();
+                    static const uint32_t q6cq_rm = [] { const char * e = getenv("GGML_VK_Q6K_COALQ_RM"); return e ? (uint32_t) atoi(e) : 2u; }();
+                    if (q6cq && device->vendor_id == VK_VENDOR_ID_INTEL && device->subgroup_size_control &&
+                        device->subgroup_min_size <= 16 && device->subgroup_max_size >= 16) {
+                        ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_q8_1_f32[w][GGML_TYPE_Q6_K][i], "mul_mat_vec_q6kcq_q8_1_f32",
+                            mul_mat_vec_q6kcq_q8_1_f32_subgroup_len, mul_mat_vec_q6kcq_q8_1_f32_subgroup_data,
+                            "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {q6cq_rm, 1, 1}, {q6cq_wg, q6cq_rm, i+1}, 1, true, true, 16);
+                    } else if (q6k_wide && device->vendor_id == VK_VENDOR_ID_INTEL) {
                         static const uint32_t wwg_env = [] { const char * e = getenv("GGML_VK_Q6K_WIDE_WG"); return e ? (uint32_t) atoi(e) : 0u; }();
                         const uint32_t wwg = wwg_env ? wwg_env : (w == DMMV_WG_SIZE_SUBGROUP ? 64u : 128u);
                         static const uint32_t wrm = [] { const char * e = getenv("GGML_VK_Q6K_WIDE_RM"); return e ? (uint32_t) atoi(e) : 1u; }();
@@ -6292,7 +6313,7 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context * 
                 dmmv_wg = k > 2048 ? DMMV_WG_SIZE_LARGE : DMMV_WG_SIZE_SUBGROUP;
             }
             // wide Q6_K: the large slot (128 lanes) for rows over 4096
-            static const bool q6k_wide_sel = [] { const char * e = getenv("GGML_VK_Q6K_WIDE"); return e && atoi(e) != 0; }();
+            static const bool q6k_wide_sel = [] { const char * e = getenv("GGML_VK_Q6K_WIDE"); return !e || atoi(e) != 0; }();
             if (q6k_wide_sel && a_type == GGML_TYPE_Q6_K && !mmvq_large) {
                 dmmv_wg = k > 4096 ? DMMV_WG_SIZE_LARGE : DMMV_WG_SIZE_SUBGROUP;
             }
@@ -7329,6 +7350,16 @@ static bool ggml_vk_should_use_mmvq(const vk_device& device, uint32_t m, uint32_
     // using MMVQ is only a win on Intel.
     bool mmvq_q6 = device->vendor_id == VK_VENDOR_ID_INTEL;
     if (src0_type == GGML_TYPE_Q6_K && !mmvq_q6) {
+        return false;
+    }
+
+    static const bool q6cq_sel = [] { const char * e = getenv("GGML_VK_Q6K_COALQ"); return e && atoi(e) != 0; }();
+    if (q6cq_sel && src0_type == GGML_TYPE_Q6_K && device->vendor_id == VK_VENDOR_ID_INTEL) {
+        return true;
+    }
+    // Intel coalesced Q6_K kernel takes f32 activations
+    static const bool q6c_sel = [] { const char * e = getenv("GGML_VK_Q6K_COAL"); return e && atoi(e) != 0; }();
+    if (q6c_sel && src0_type == GGML_TYPE_Q6_K && device->vendor_id == VK_VENDOR_ID_INTEL) {
         return false;
     }
 
