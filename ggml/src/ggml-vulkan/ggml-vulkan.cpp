@@ -3797,6 +3797,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             static const bool xe_env = [] { const char * e = getenv("GGML_VK_MLA_XE"); return e ? atoi(e) != 0 : true; }();
             static const uint32_t xe_hq = [] { const char * e = getenv("GGML_VK_MLA_XE_HQ"); return e ? (uint32_t) atoi(e) : 32u; }();
             static const uint32_t xe_dbg = [] { const char * e = getenv("GGML_VK_MLA_XE_DBG"); return e ? (uint32_t) atoi(e) : 0u; }();
+            // GGML_VK_MLA_XE_DS: phase 21 depth splits (subgroups per 8-key task; 1, 2 or 4; default 2: A770 3 tokens 383 -> 370 us)
+            static const uint32_t xe_ds = [] { const char * e = getenv("GGML_VK_MLA_XE_DS"); return e ? (uint32_t) atoi(e) : 2u; }();
             if (xe_env && device->vendor_id == VK_VENDOR_ID_INTEL && device->architecture == INTEL_XE1 && sg == 8 && tm == 8 && tn == 8 && tk == 16) {
                 const uint32_t sgr = 16;
                 const void * dx[4] = { mla2_p20_cm1_data, mla2_p21_cm1_data, mla2_p22_cm1_data, mla2_p23_cm1_data };
@@ -3808,7 +3810,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                 const char *   nmx[4]  = { "mla_xe_p20", "mla_xe_p21", "mla_xe_p22", "mla_xe_p23" };
                 for (int i = 0; i < 4; i++) {
                     ggml_vk_create_pipeline(device, device->pipeline_mla_xe[i], nmx[i], lx[i], dx[i], "main", nbx[i],
-                                            sizeof(vk_op_mla2_push_constants), {1, 1, 1}, {wgx[i], sgx[i], 8, 8, 16, 64, xe_hq, xe_dbg}, 1, false,
+                                            sizeof(vk_op_mla2_push_constants), {1, 1, 1}, {wgx[i], sgx[i], 8, 8, 16, 64, xe_hq, xe_dbg, xe_ds}, 1, false,
                                             reqx[i], reqx[i] ? sgx[i] : 0);
                 }
             }
@@ -9751,15 +9753,20 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         const uint32_t n_kv_pad = CEIL_DIV(n_kv, 64) * 64;
         const uint32_t H        = 64;
         const uint32_t n_tok    = (uint32_t) neq1;
-        const uint32_t nseg     = 64;
+        // GGML_VK_MLA_NSEG: mask segments (workgroups per row) in the sparse-list build (phases 10 / 11)
+        static const uint32_t nseg_env = [] { const char * e = getenv("GGML_VK_MLA_NSEG"); return e ? (uint32_t) atoi(e) : 64u; }();
+        const uint32_t nseg     = nseg_env;
         const uint32_t nblk     = n_kv_pad / 64;
         static const uint32_t ks_env = [] { const char * e = getenv("GGML_VK_MLA_SPARSE_KS"); return e ? (uint32_t) atoi(e) : 0u; }();
-        static const uint32_t tsub   = [] { const char * e = getenv("GGML_VK_MLA_SPARSE_SUBGROUPS"); return e ? (uint32_t) atoi(e) : 1024u; }();
+        static const uint32_t tsub_env = [] { const char * e = getenv("GGML_VK_MLA_SPARSE_SUBGROUPS"); return e ? (uint32_t) atoi(e) : 0u; }();
         const uint64_t per_tok0 = (uint64_t) H * HSK * 2 + (uint64_t) n_kv_pad * 4 + (uint64_t) H * n_kv_pad * 6;
         uint32_t chunk = (uint32_t) std::max<uint64_t>(1, std::min<uint64_t>(n_tok, (64ull << 20) / per_tok0));
         const bool use_xe = ctx->device->pipeline_mla_xe[0] != nullptr;
         static const uint32_t xe_hq = [] { const char * e = getenv("GGML_VK_MLA_XE_HQ"); return e ? (uint32_t) atoi(e) : 32u; }();
+        static const uint32_t xe_ds = [] { const char * e = getenv("GGML_VK_MLA_XE_DS"); return e ? (uint32_t) atoi(e) : 2u; }();
         const uint32_t ph3_sub = use_xe ? (H / 16) * (HSV / 16) : 4 * (HSV / 16);
+        // phase 3 subgroups per chunk (key splits): DG2 2048 (3 tokens 370 -> 325 us, 8 tokens 792 -> 742), else 1024
+        const uint32_t tsub = tsub_env ? tsub_env : (use_xe ? 2048u : 1024u);
         uint32_t ks = ks_env ? ks_env : std::max(1u, std::min(nblk, tsub / (ph3_sub * chunk)));
         const uint64_t c_f   = CEIL_DIV((uint64_t) nem1 * nseg, 64) * 64;           // f32 units
         const uint64_t qh_f  = (uint64_t) chunk * H * HSK / 2;
@@ -9815,7 +9822,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                 }
                 if (!(mla_skip & 1)) {
                     ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_mla_xe[1], { scratch, k_b, ix_b, m_b, scratch }, pc,
-                                              { CEIL_DIV((n_kv_pad / 8) * (H / xe_hq), 4), nc, 1 });
+                                              { CEIL_DIV((n_kv_pad / 8) * (H / xe_hq), 4 / xe_ds), nc, 1 });
                     ggml_vk_sync_buffers(ctx, subctx);
                 }
                 if (!(mla_skip & 2)) {

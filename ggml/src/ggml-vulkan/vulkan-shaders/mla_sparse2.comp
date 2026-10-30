@@ -34,6 +34,7 @@ layout (constant_id = 4) const uint TK  = 16;
 layout (constant_id = 5) const uint H   = 64;   // query heads on the latent KV head
 layout (constant_id = 6) const uint HQ  = 16;   // phase 1: heads per subgroup (multiple of TM)
 layout (constant_id = 7) const uint DBG = 0;    // timing only (wrong results): 1 no DPAS, 2 no K/V loads, 4 no Q/P loads, 8 no stores
+layout (constant_id = 8) const uint DSPL = 1;   // phase 21: subgroups sharing one task's depth (partials summed in shared memory)
 
 layout (push_constant) uniform parameter {
     uint N;         // tokens in this chunk (phases 0-4) / rows (10, 11)
@@ -396,21 +397,30 @@ layout (binding = 2) readonly buffer IX  {int data_ix[];};
 layout (binding = 3) readonly buffer M   {float16_t data_m[];};
 layout (binding = 4) writeonly buffer SC {float data_sc[];};
 
+// DSPL > 1 (30 Oct 2026): DSPL subgroups of a workgroup share one task (8 keys x HQ heads), each over 1/DSPL of the
+// depth; at one token a task was a 32-step load/multiply chain on ~1 thread per EU (latency-bound)
+shared float red[NSG * HQ * 8];
+
 void main() {
     const uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
     const uint t  = gl_WorkGroupID.y;
     const uint tg = p.t0 + t;
     const uint HT = HQ / 8;
     const uint ngroups = H / HQ;
-    const uint task = gl_WorkGroupID.x * NSG + sg;
+    const uint TPW = NSG / DSPL;
+    const uint tl = sg / DSPL, dsub = sg % DSPL;
+    const uint task = gl_WorkGroupID.x * TPW + tl;
     const uint kt = task / ngroups, hq = task % ngroups;
-    if (kt * 8 >= p.n_kv_pad) return;
+    const bool valid = kt * 8 < p.n_kv_pad;
+    if (DSPL == 1 && !valid) return;
 
     const uint j  = kt * 8 + lane;
-    const int  ix = j < p.n_kv ? data_ix[tg * p.n_kv + j] : -1;
+    const int  ix = valid && j < p.n_kv ? data_ix[tg * p.n_kv + j] : -1;
     const float mval = ix >= 0 ? float(data_m[tg * p.m_row + uint(ix)]) : 0.0;
     const uint krow = ix >= 0 ? uint(ix) * p.k_row / 4 : 0;
     const uint nds  = p.hsk / 16;
+    const uint ndp  = nds / DSPL;
+    const uint ds0  = dsub * ndp;
 
     coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> acc[HT];
     [[unroll]] for (uint m = 0; m < HT; m++) {
@@ -418,15 +428,16 @@ void main() {
     }
     const uint qbase = (2 * p.qh_off) / 4 + ((t * (H / 8) + hq * HT) * nds * 8 + lane) * 4;
     // the next depth step's K row is loaded before this step multiplies (one thread per EU at decode)
-    f16vec4 k0 = ix >= 0 ? data_kv4[krow + 0] : f16vec4(0.0hf), k1 = ix >= 0 ? data_kv4[krow + 1] : f16vec4(0.0hf);
-    f16vec4 k2 = ix >= 0 ? data_kv4[krow + 2] : f16vec4(0.0hf), k3 = ix >= 0 ? data_kv4[krow + 3] : f16vec4(0.0hf);
-    for (uint ds = 0; ds < nds; ds++) {
+    const uint kr0 = krow + ds0 * 4;
+    f16vec4 k0 = ix >= 0 ? data_kv4[kr0 + 0] : f16vec4(0.0hf), k1 = ix >= 0 ? data_kv4[kr0 + 1] : f16vec4(0.0hf);
+    f16vec4 k2 = ix >= 0 ? data_kv4[kr0 + 2] : f16vec4(0.0hf), k3 = ix >= 0 ? data_kv4[kr0 + 3] : f16vec4(0.0hf);
+    for (uint ds = ds0; ds < ds0 + ndp; ds++) {
         coopmat<float16_t, gl_ScopeSubgroup, 16, 8, gl_MatrixUseB> b;
         b[0]  = k0.x; b[1]  = k0.y; b[2]  = k0.z; b[3]  = k0.w;
         b[4]  = k1.x; b[5]  = k1.y; b[6]  = k1.z; b[7]  = k1.w;
         b[8]  = k2.x; b[9]  = k2.y; b[10] = k2.z; b[11] = k2.w;
         b[12] = k3.x; b[13] = k3.y; b[14] = k3.z; b[15] = k3.w;
-        const uint kn = krow + min(ds + 1, nds - 1) * 4;
+        const uint kn = krow + min(ds + 1, ds0 + ndp - 1) * 4;
         if (ix >= 0 && (DBG & 2) == 0) {
             k0 = data_kv4[kn]; k1 = data_kv4[kn + 1]; k2 = data_kv4[kn + 2]; k3 = data_kv4[kn + 3];
         }
@@ -439,6 +450,28 @@ void main() {
             }
             if ((DBG & 1) == 0) acc[m] = coopMatMulAdd(a, b, acc[m]); else acc[m][0] += float(a[ds % 16]) + float(b[ds % 16]);
         }
+    }
+    if (DSPL > 1) {
+        // partials to shared memory; subgroup dsub then sums and writes tiles m = dsub, dsub + DSPL, ...
+        [[unroll]] for (uint m = 0; m < HT; m++) {
+            [[unroll]] for (uint e = 0; e < 8; e++) {
+                red[((sg * HT + m) * 8 + e) * 8 + lane] = acc[m][e];
+            }
+        }
+        barrier();
+        if (!valid) return;
+        [[unroll]] for (uint m = 0; m < HT; m++) {
+            if (m % DSPL != dsub) continue;
+            [[unroll]] for (uint e = 0; e < 8; e++) {
+                float v = 0.0;
+                for (uint d = 0; d < DSPL; d++) {
+                    v += red[(((tl * DSPL + d) * HT + m) * 8 + e) * 8 + lane];
+                }
+                if ((DBG & 8) == 0)
+                data_sc[p.s_off + (t * H + (hq * HT + m) * 8 + e) * p.n_kv_pad + j] = ix >= 0 ? v + mval : NEG_INF;
+            }
+        }
+        return;
     }
     if ((DBG & 8) == 0)
     [[unroll]] for (uint m = 0; m < HT; m++) {
