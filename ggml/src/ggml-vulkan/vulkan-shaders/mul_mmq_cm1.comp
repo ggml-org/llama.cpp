@@ -87,11 +87,14 @@ layout (constant_id = 11) const uint DEVICE_ARCH = 0; // vk_device_architecture 
 #define VK_ARCH_AMD_RDNA4 5u
 
 #define BK 32
+// K blocks staged per pass (double-buffered in registers); a spec constant so register-poor GPUs can use fewer
+// (A770: 128 registers per SIMD8 thread, the default 4 spills ~150)
 #ifdef MUL_MAT_ID
-#define BK_STEP 2
+#define BK_STEP_DEF 2
 #else
-#define BK_STEP 4
+#define BK_STEP_DEF 4
 #endif
+layout (constant_id = 12) const uint BK_STEP = BK_STEP_DEF;
 #define GROUP_A_BUDGET (16u * 1024u * 1024u)
 
 const uint QPITCH = BK_STEP * (BK / 4) + 4;
@@ -133,6 +136,37 @@ uint cm_elem_row(uint e) {
 }
 
 // min_term = asymmetric-quant min*b_sum correction (0 for symmetric types).
+
+// Intel DG2 (int8 M8 N8 K32, subgroup 8): ANV loads a cooperative matrix one element at a time, so the int8 operands
+// are filled from 32-bit loads of the shared tiles, in DG2's lane layout (probed 29 Oct 2026, cml/cmabi.comp):
+//   A (8 x 32): lane l holds K = 4l .. 4l+3 of every row (element 4m + j = row m, K 4l + j)
+//   B (32 x 8): lane l holds column l, element e = K index e
+const bool DG2_REGS = (WARP == 8) && (TM == 8) && (TN == 8) && (TK == 32);
+
+void dg2_load_a(inout coopmat<int8_t, gl_ScopeSubgroup, TM, TK, gl_MatrixUseA> a, const uint base) {
+    const uint lane = gl_SubgroupInvocationID;
+    [[unroll]] for (uint m = 0; m < 8; m++) {
+        const uint u = buf_a_qs[base + m * QPITCH + lane];
+        a[4 * m]     = int8_t(int(u << 24) >> 24);
+        a[4 * m + 1] = int8_t(int(u << 16) >> 24);
+        a[4 * m + 2] = int8_t(int(u <<  8) >> 24);
+        a[4 * m + 3] = int8_t(int(u)       >> 24);
+    }
+}
+
+// keep: 0 = all 32 K, 1 = K 0..15 only, 2 = K 16..31 only (the other half zero)
+void dg2_load_b(inout coopmat<int8_t, gl_ScopeSubgroup, TK, TN, gl_MatrixUseB> b, const uint base, const uint keep) {
+    const uint lane = gl_SubgroupInvocationID;
+    const uint o = base + lane * QPITCH;
+    [[unroll]] for (uint i = 0; i < 8; i++) {
+        const uint u = (keep == 0u || (keep == 1u) == (i < 4u)) ? buf_b_qs[o + i] : 0u;
+        b[4 * i]     = int8_t(int(u << 24) >> 24);
+        b[4 * i + 1] = int8_t(int(u << 16) >> 24);
+        b[4 * i + 2] = int8_t(int(u <<  8) >> 24);
+        b[4 * i + 3] = int8_t(int(u)       >> 24);
+    }
+}
+
 ACC_TYPE cm1_accumulate(ACC_TYPE prev, int acc_e, float scale_a, float nbias_a, float scale_b, float min_term) {
     if (USE_MAGIC_BIAS) {
         const float t = fma(intBitsToFloat(acc_e), scale_a, nbias_a);
@@ -303,10 +337,14 @@ void main() {
             const uint K_SUB = BK / TK;
 
 #if KSCALES == 2
-            [[unroll]] for (uint h = 0; h < K_SUB; h++) {
+            // Scales per 16 weights. With K = 32 tiles (Intel DG2: int8 M8 N8 K32) one multiply spans two scales, so it
+            // runs twice, each time with the other half of B zeroed. DG2 B layout: lane = column, element e = K index e.
+            const uint NHALF = TK > 16 ? 2 : K_SUB;
+            [[unroll]] for (uint h = 0; h < NHALF; h++) {
+                const uint koff = TK > 16 ? 0 : h * (TK / 4);
                 [[unroll]] for (uint r = 0; r < cms_per_row; r++) {
                     coopmat<int8_t, gl_ScopeSubgroup, TM, TK, gl_MatrixUseA> cache_a;
-                    coopMatLoad(cache_a, buf_a_qs, (a_row0 + r * TM) * QPITCH + ks * (BK / 4) + h * (TK / 4), QPITCH, gl_CooperativeMatrixLayoutRowMajor);
+                    if (DG2_REGS) dg2_load_a(cache_a, (a_row0 + r * TM) * QPITCH + ks * (BK / 4) + koff); else coopMatLoad(cache_a, buf_a_qs, (a_row0 + r * TM) * QPITCH + ks * (BK / 4) + koff, QPITCH, gl_CooperativeMatrixLayoutRowMajor);
 
                     float scale_a[CM_ELEMS];
                     float nbias_a[CM_ELEMS];
@@ -319,7 +357,16 @@ void main() {
 
                     [[unroll]] for (uint c = 0; c < cms_per_col; c++) {
                         coopmat<int8_t, gl_ScopeSubgroup, TK, TN, gl_MatrixUseB> cache_b;
-                        coopMatLoad(cache_b, buf_b_qs, (b_col0 + c * TN) * QPITCH + ks * (BK / 4) + h * (TK / 4), QPITCH, gl_CooperativeMatrixLayoutColumnMajor);
+                        if (DG2_REGS) {
+                            dg2_load_b(cache_b, (b_col0 + c * TN) * QPITCH + ks * (BK / 4) + koff, h + 1u);
+                        } else {
+                            coopMatLoad(cache_b,buf_b_qs, (b_col0 + c * TN) * QPITCH + ks * (BK / 4) + koff, QPITCH, gl_CooperativeMatrixLayoutColumnMajor);
+                            if (TK > 16) {
+                                [[unroll]] for (uint e = 0; e < cache_b.length(); e++) {
+                                    if ((e / 16) != h) cache_b[e] = int8_t(0);
+                                }
+                            }
+                        }
 
                         const float scale_b_v = buf_b_d[ks * BN + b_col0 + c * TN + elem_col0];
 
@@ -344,12 +391,12 @@ void main() {
 
             [[unroll]] for (uint r = 0; r < cms_per_row; r++) {
                 [[unroll]] for (uint h = 0; h < K_SUB; h++) {
-                    coopMatLoad(cache_a[r * K_SUB + h], buf_a_qs, (a_row0 + r * TM) * QPITCH + ks * (BK / 4) + h * (TK / 4), QPITCH, gl_CooperativeMatrixLayoutRowMajor);
+                    if (DG2_REGS) dg2_load_a(cache_a[r * K_SUB + h], (a_row0 + r * TM) * QPITCH + ks * (BK / 4) + h * (TK / 4)); else coopMatLoad(cache_a[r * K_SUB + h], buf_a_qs, (a_row0 + r * TM) * QPITCH + ks * (BK / 4) + h * (TK / 4), QPITCH, gl_CooperativeMatrixLayoutRowMajor);
                 }
             }
             [[unroll]] for (uint c = 0; c < cms_per_col; c++) {
                 [[unroll]] for (uint h = 0; h < K_SUB; h++) {
-                    coopMatLoad(cache_b[c * K_SUB + h], buf_b_qs, (b_col0 + c * TN) * QPITCH + ks * (BK / 4) + h * (TK / 4), QPITCH, gl_CooperativeMatrixLayoutColumnMajor);
+                    if (DG2_REGS) dg2_load_b(cache_b[c * K_SUB + h], (b_col0 + c * TN) * QPITCH + ks * (BK / 4) + h * (TK / 4), 0u); else coopMatLoad(cache_b[c * K_SUB + h], buf_b_qs, (b_col0 + c * TN) * QPITCH + ks * (BK / 4) + h * (TK / 4), QPITCH, gl_CooperativeMatrixLayoutColumnMajor);
                 }
             }
 
@@ -397,12 +444,12 @@ void main() {
 
             [[unroll]] for (uint r = 0; r < cms_per_row; r++) {
                 [[unroll]] for (uint h = 0; h < K_SUB; h++) {
-                    coopMatLoad(cache_a[r * K_SUB + h], buf_a_qs, (a_row0 + r * TM) * QPITCH + ks * (BK / 4) + h * (TK / 4), QPITCH, gl_CooperativeMatrixLayoutRowMajor);
+                    if (DG2_REGS) dg2_load_a(cache_a[r * K_SUB + h], (a_row0 + r * TM) * QPITCH + ks * (BK / 4) + h * (TK / 4)); else coopMatLoad(cache_a[r * K_SUB + h], buf_a_qs, (a_row0 + r * TM) * QPITCH + ks * (BK / 4) + h * (TK / 4), QPITCH, gl_CooperativeMatrixLayoutRowMajor);
                 }
             }
             [[unroll]] for (uint c = 0; c < cms_per_col; c++) {
                 [[unroll]] for (uint h = 0; h < K_SUB; h++) {
-                    coopMatLoad(cache_b[c * K_SUB + h], buf_b_qs, (b_col0 + c * TN) * QPITCH + ks * (BK / 4) + h * (TK / 4), QPITCH, gl_CooperativeMatrixLayoutColumnMajor);
+                    if (DG2_REGS) dg2_load_b(cache_b[c * K_SUB + h], (b_col0 + c * TN) * QPITCH + ks * (BK / 4) + h * (TK / 4), 0u); else coopMatLoad(cache_b[c * K_SUB + h], buf_b_qs, (b_col0 + c * TN) * QPITCH + ks * (BK / 4) + h * (TK / 4), QPITCH, gl_CooperativeMatrixLayoutColumnMajor);
                 }
             }
 

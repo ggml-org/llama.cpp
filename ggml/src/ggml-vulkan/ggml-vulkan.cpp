@@ -2014,8 +2014,12 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     const bool cm1_use_wave32 = device->vendor_id == VK_VENDOR_ID_AMD &&
                                 device->subgroup_size_control &&
                                 device->subgroup_min_size <= 32 && device->subgroup_max_size >= 32;
+    // int8 coopmat MMQ on Intel: default on for discrete Xe1 with 8x8x32 int tiles (A770; the DG2 register loads in
+    // mul_mmq_cm1.comp, BK_STEP 1): q8_0 12.0 -> 13.0, q6_K 9.8 -> 11.1 TFLOPS at 4096x512x14336. GGML_VK_INTEL_CM1_INT=0/1.
+    const bool intel_cm1_int_def = device->architecture == INTEL_XE1 && !device->uma &&
+                                   device->coopmat_int_m == 8 && device->coopmat_int_n == 8 && device->coopmat_int_k == 32;
     const bool intel_cm1_int = device->vendor_id == VK_VENDOR_ID_INTEL && device->coopmat_int_support &&
-                               getenv("GGML_VK_INTEL_CM1_INT") && atoi(getenv("GGML_VK_INTEL_CM1_INT")) != 0;
+                               (getenv("GGML_VK_INTEL_CM1_INT") ? atoi(getenv("GGML_VK_INTEL_CM1_INT")) != 0 : intel_cm1_int_def);
     const uint32_t cm1_sg = cm1_use_wave32 ? 32 :
         intel_cm1_int ? (getenv("GGML_VK_INTEL_CM1_INT_SG") ? (uint32_t) atoi(getenv("GGML_VK_INTEL_CM1_INT_SG")) : device->subgroup_min_size) :
         device->subgroup_size;
@@ -2108,6 +2112,46 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         m_warptile_mmq_cm1_int_k = { cm1_bs( 64,  64),  64,  64, 32, std::min(cm1_sg,  64u), 32, 2, itm, itn, itk, cm1_sg, cm1_arch };
         s_warptile_mmq_cm1_int_k = { cm1_bs( 32,  32),  32,  32, 32, std::min(cm1_sg,  32u), 32, 2, itm, itn, itk, cm1_sg, cm1_arch };
 
+        // GGML_VK_CM1_INT_WT_{S,M,L}, _K_{S,M,L} = BLOCK,BM,BN,BK,WM,WN,WMITER (TM/TN/TK, warp and arch from the device):
+        // int8 coopmat tile overrides (29 Oct 2026: the 512-lane large tile spills 147 registers on the A770)
+        {
+            auto iwt_env = [&](const char * name, std::vector<uint32_t> & wt) {
+                const char * e = getenv(name);
+                if (!e) {
+                    return;
+                }
+                std::vector<uint32_t> v;
+                for (const char * c = e; *c; ) {
+                    v.push_back((uint32_t) strtoul(c, (char **) &c, 10));
+                    if (*c == 44) {
+                        c++;
+                    }
+                }
+                if (v.size() != 7) {
+                    fputs(name, stderr); fputs(": needs 7 values; ignored", stderr); fputc(10, stderr);
+                    return;
+                }
+                for (int i = 0; i < 7; i++) {
+                    wt[i] = v[i];
+                }
+            };
+            iwt_env("GGML_VK_CM1_INT_WT_S", s_warptile_mmq_cm1_int);
+            iwt_env("GGML_VK_CM1_INT_WT_M", m_warptile_mmq_cm1_int);
+            iwt_env("GGML_VK_CM1_INT_WT_L", l_warptile_mmq_cm1_int);
+            iwt_env("GGML_VK_CM1_INT_WT_K_S", s_warptile_mmq_cm1_int_k);
+            iwt_env("GGML_VK_CM1_INT_WT_K_M", m_warptile_mmq_cm1_int_k);
+            iwt_env("GGML_VK_CM1_INT_WT_K_L", l_warptile_mmq_cm1_int_k);
+            // GGML_VK_CM1_INT_BKSTEP: K blocks per pass (spec constant 12; default 4, 2 for MUL_MAT_ID)
+            const char * e_bks = getenv("GGML_VK_CM1_INT_BKSTEP");
+            if (e_bks || (intel_cm1_int && intel_cm1_int_def)) {
+                const uint32_t v = e_bks ? (uint32_t) atoi(e_bks) : 1u;
+                for (auto * wt : { &s_warptile_mmq_cm1_int, &m_warptile_mmq_cm1_int, &l_warptile_mmq_cm1_int,
+                                   &s_warptile_mmq_cm1_int_k, &m_warptile_mmq_cm1_int_k, &l_warptile_mmq_cm1_int_k }) {
+                    wt->resize(12);
+                    wt->push_back(v);
+                }
+            }
+        }
         l_mmq_cm1_wg_denoms_k = { l_warptile_mmq_cm1_int_k[1], l_warptile_mmq_cm1_int_k[2], 1 };
         m_mmq_cm1_wg_denoms_k = { m_warptile_mmq_cm1_int_k[1], m_warptile_mmq_cm1_int_k[2], 1 };
         s_mmq_cm1_wg_denoms_k = { s_warptile_mmq_cm1_int_k[1], s_warptile_mmq_cm1_int_k[2], 1 };
@@ -2830,10 +2874,15 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             if (!tc.empty()) create_mm_pipelines(key, tc, name, len, data, pc_size, pc, identity, false, false, 0, false, true);
         };
 
+        // own workgroup denominators: the float coopmat tile overrides (Intel GGML_VK_CM1_WTQ_*, and the A770 default)
+        // change s/m/l_mmq_wg_denoms, and a grid for other tile sizes leaves outputs unwritten (29 Oct 2026)
+        const std::array<uint32_t, 3> s_mmq_cm1_int_denoms = { s_warptile_mmq_cm1_int[1], s_warptile_mmq_cm1_int[2], 1 };
+        const std::array<uint32_t, 3> m_mmq_cm1_int_denoms = { m_warptile_mmq_cm1_int[1], m_warptile_mmq_cm1_int[2], 1 };
+        const std::array<uint32_t, 3> l_mmq_cm1_int_denoms = { l_warptile_mmq_cm1_int[1], l_warptile_mmq_cm1_int[2], 1 };
         std::vector<vk_tile_config> tc_mmq_cm1_int = {
-            {s_warptile_mmq_cm1_int, s_mmq_wg_denoms, s_align},
-            {m_warptile_mmq_cm1_int, m_mmq_wg_denoms, m_align},
-            {l_warptile_mmq_cm1_int, l_mmq_wg_denoms, l_align},
+            {s_warptile_mmq_cm1_int, s_mmq_cm1_int_denoms, s_align},
+            {m_warptile_mmq_cm1_int, m_mmq_cm1_int_denoms, m_align},
+            {l_warptile_mmq_cm1_int, l_mmq_cm1_int_denoms, l_align},
         };
         std::vector<vk_tile_config> tc_mmq_cm1_int_k = {
             {s_warptile_mmq_cm1_int_k, s_mmq_cm1_wg_denoms_k, s_align},
@@ -8384,6 +8433,11 @@ void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, const st
     }
 }
 
+static bool ggml_vk_intel_cm1_int_env() {
+    static const bool v = [] { const char * e = getenv("GGML_VK_INTEL_CM1_INT_ID"); return e && atoi(e) != 0; }();
+    return v;
+}
+
 static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst) {
     VK_LOG_DEBUG("ggml_vk_mul_mat_id_q_f16((" << src0 << ", name=" << src0->name << ", type=" << src0->type << ", ne0=" << src0->ne[0] << ", ne1=" << src0->ne[1] << ", ne2=" << src0->ne[2] << ", ne3=" << src0->ne[3] << ", nb0=" << src0->nb[0] << ", nb1=" << src0->nb[1] << ", nb2=" << src0->nb[2] << ", nb3=" << src0->nb[3];
     std::cerr << "), (" << src1 << ", name=" << src1->name << ", type=" << src1->type << ", ne0=" << src1->ne[0] << ", ne1=" << src1->ne[1] << ", ne2=" << src1->ne[2] << ", ne3=" << src1->ne[3] << ", nb0=" << src1->nb[0] << ", nb1=" << src1->nb[1] << ", nb2=" << src1->nb[2] << ", nb3=" << src1->nb[3];
@@ -8458,8 +8512,9 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
     const bool can_quantize_y = ctx->device->integer_dot_product && src1->type == GGML_TYPE_F32 &&
                                 ggml_is_contiguous(src1) && (ne11 * ne10) % 4 == 0 && ggml_vk_src1_prec_allows_q8(dst);
     // Intel coopmat1 matrix cores prefer f16 activations for quantized weights
+    // (not with the int8 coopmat MMQ, GGML_VK_INTEL_CM1_INT=1, which takes q8_1 activations)
     const bool prefer_f16_b = ctx->device->coopmat_support && !ctx->device->coopmat2 &&
-                              ctx->device->vendor_id == VK_VENDOR_ID_INTEL &&
+                              ctx->device->vendor_id == VK_VENDOR_ID_INTEL && !ggml_vk_intel_cm1_int_env() &&
                               ggml_is_quantized(src0->type) && src1->type == GGML_TYPE_F32;
 
     const ggml_type y_kernel_type = ggml_vk_mul_mat_b_type(ctx, src0->type, src1, f16_type,
@@ -18117,6 +18172,11 @@ bool ggml_vk_khr_cooperative_matrix_support(const vk::PhysicalDeviceProperties& 
         // A770's matrix engines; Xe2 such as the B70 has them on by default)
         if (const char * e = getenv("GGML_VK_INTEL_COOPMAT")) {
             return atoi(e) != 0;
+        }
+        // Discrete Xe1 (A770): on since 29 Oct 2026; the regressions came from tiles that spill (the tuned 8-lane tile is
+        // the default there now): f16 prompt matmul 3.4 -> 11.9 TFLOPS, quants +22-26%, experts +22%.
+        if (arch == vk_device_architecture::INTEL_XE1 && props.deviceType == vk::PhysicalDeviceType::eDiscreteGpu) {
+            return true;
         }
         // Only allowing Xe2/Xe3 GPU and integrated Xe GPUs at the moment since older hardware (ex. Arc A770) has performance regressions.
         return (arch == vk_device_architecture::INTEL_XE2) ||
