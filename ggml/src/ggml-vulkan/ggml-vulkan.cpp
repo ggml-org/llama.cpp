@@ -3541,6 +3541,13 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                         ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_q8_1_f32[w][GGML_TYPE_Q6_K][i], "mul_mat_vec_q6kcq_q8_1_f32",
                             mul_mat_vec_q6kcq_q8_1_f32_subgroup_len, mul_mat_vec_q6kcq_q8_1_f32_subgroup_data,
                             "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {q6cq_rm, 1, 1}, {q6cq_wg, q6cq_rm, i+1}, 1, true, true, 16);
+                    } else if (getenv("GGML_VK_Q6K_WIDE2") && atoi(getenv("GGML_VK_Q6K_WIDE2")) != 0 && device->vendor_id == VK_VENDOR_ID_INTEL) {
+                        // paired wide kernel: 2 units per lane, half the lanes (29 Oct 2026)
+                        static const uint32_t w2wg_env = [] { const char * e = getenv("GGML_VK_Q6K_WIDE2_WG"); return e ? (uint32_t) atoi(e) : 0u; }();
+                        const uint32_t w2wg = w2wg_env ? w2wg_env : (w == DMMV_WG_SIZE_SUBGROUP ? 32u : 64u);
+                        ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_q8_1_f32[w][GGML_TYPE_Q6_K][i], "mul_mat_vec_q6kw2_q8_1_f32",
+                            mul_mat_vec_q6kw2_q8_1_f32_subgroup_len, mul_mat_vec_q6kw2_q8_1_f32_subgroup_data,
+                            "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {1, 1, 1}, {w2wg, 1, i+1}, 1, true, true, 16);
                     } else if (q6k_wide && device->vendor_id == VK_VENDOR_ID_INTEL) {
                         static const uint32_t wwg_env = [] { const char * e = getenv("GGML_VK_Q6K_WIDE_WG"); return e ? (uint32_t) atoi(e) : 0u; }();
                         const uint32_t wwg = wwg_env ? wwg_env : (w == DMMV_WG_SIZE_SUBGROUP ? 64u : 128u);
