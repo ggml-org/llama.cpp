@@ -3122,6 +3122,15 @@ common_speculative_init_result::common_speculative_init_result(
     //       the extra memory for small models is likely negligible?
     cparams.n_rs_seq  = 0;
     cparams.ctx_other = ctx_tgt;
+    // 31 Oct 2026: LLAMA_MTP_UBATCH caps the micro-batch of the MTP draft context (it runs one layer; with -ub 2048
+    // its compute buffer took ~5 GB on the second GPU)
+    if (spec_mtp) {
+        const char * e = getenv("LLAMA_MTP_UBATCH");
+        const uint32_t ub = e ? (uint32_t) atoi(e) : 0u;
+        if (ub > 0 && ub < cparams.n_ubatch) {
+            cparams.n_ubatch = ub;
+        }
+    }
 
     std::string model_path;
     if (has_draft) {
