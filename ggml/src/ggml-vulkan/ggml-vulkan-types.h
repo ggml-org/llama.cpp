@@ -708,6 +708,11 @@ struct vk_device_struct {
     uint64_t min_imported_host_pointer_alignment;
     bool external_memory_host {};
     bool external_semaphore {};
+    // GGML_VK_XDEV_FENCE: SYNC_FD semaphores for cross-device copies (uses `external_semaphore` above)
+    PFN_vkGetSemaphoreFdKHR pfn_vkGetSemaphoreFdKHR {};
+    PFN_vkImportSemaphoreFdKHR pfn_vkImportSemaphoreFdKHR {};
+    std::vector<vk::Semaphore> xdev_export_sems, xdev_import_sems;
+    size_t xdev_export_idx {}, xdev_import_idx {};
     bool fp16;
     bool bf16;
     bool pipeline_robustness;

@@ -1,3 +1,5 @@
+#include <unistd.h>
+#include <map>
 #include "ggml-vulkan-common.h"
 
 static vk_device_architecture get_device_architecture(const vk::PhysicalDevice& device) {
@@ -4811,7 +4813,7 @@ vk_device ggml_vk_get_device(size_t idx) {
                 device->memory_priority = true;
             } else if (strcmp("VK_EXT_external_memory_host", properties.extensionName) == 0) {
                 device->external_memory_host = true;
-            } else if (strcmp("VK_KHR_external_semaphore_fd", properties.extensionName) == 0) {
+            } else if (strcmp("VK_KHR_external_semaphore", properties.extensionName) == 0) {
                 device->external_semaphore = true;
 #if defined(VK_EXT_shader_64bit_indexing)
             } else if (strcmp("VK_EXT_shader_64bit_indexing", properties.extensionName) == 0) {
@@ -5172,7 +5174,7 @@ vk_device ggml_vk_get_device(size_t idx) {
             device_extensions.push_back("VK_EXT_external_memory_host");
         }
         if (device->external_semaphore) {
-            device_extensions.push_back("VK_KHR_external_semaphore_fd");
+            device_extensions.push_back("VK_KHR_external_semaphore");
         }
 
 #if defined(VK_EXT_shader_64bit_indexing)
@@ -5502,6 +5504,13 @@ vk_device ggml_vk_get_device(size_t idx) {
         if (device->device_fault) {
             device->pfn_vkGetDeviceFaultInfoEXT = (PFN_vkGetDeviceFaultInfoEXT)
                 vkGetDeviceProcAddr(device->device, "vkGetDeviceFaultInfoEXT");
+        }
+        if (device->external_semaphore) {
+            device->pfn_vkGetSemaphoreFdKHR = (PFN_vkGetSemaphoreFdKHR) vkGetDeviceProcAddr(device->device, "vkGetSemaphoreFdKHR");
+            device->pfn_vkImportSemaphoreFdKHR = (PFN_vkImportSemaphoreFdKHR) vkGetDeviceProcAddr(device->device, "vkImportSemaphoreFdKHR");
+            if (!device->pfn_vkGetSemaphoreFdKHR || !device->pfn_vkImportSemaphoreFdKHR) {
+                device->external_semaphore = false;
+            }
         }
 
         // Queues
@@ -15055,6 +15064,126 @@ static void ggml_backend_vk_get_tensor_async(ggml_backend_t backend, const ggml_
     ggml_backend_vk_get_tensor_2d_async(backend, tensor, data, offset, size, 1, size, size);
 }
 
+// GGML_VK_XDEV_FENCE=1 (1 Nov 2026): a cross-device copy with no CPU wait. The source queue copies the tensor into a host
+// ring that both devices import, makes it available to the host and signals an exportable binary semaphore; the SYNC_FD
+// payload goes into a semaphore that the destination's next submission waits on, and the destination copies the bytes
+// from the ring. Copies above 8 MB (prompt hand-offs) keep the blocking path. Returns false to fall back.
+struct vk_xdev_fence_ring {
+    void * host = nullptr;
+    size_t size = 0, off = 0;
+    bool failed = false;
+    std::map<vk_device_struct *, vk_buffer> bufs;
+};
+static vk_xdev_fence_ring g_xdev_fence_ring;
+void ggml_vk_synchronize(ggml_backend_vk_context * ctx);
+
+static vk_buffer ggml_vk_xdev_fence_buf(vk_device & device) {
+    auto & r = g_xdev_fence_ring;
+    auto it = r.bufs.find(device.get());
+    if (it != r.bufs.end()) {
+        return it->second;
+    }
+    vk_buffer b = ggml_vk_buffer_from_host_ptr(device, r.host, r.size);
+    if (!b) {
+        GGML_LOG_WARN("ggml_vulkan: GGML_VK_XDEV_FENCE: %s cannot import the host ring, using the blocking copy\n", device->name.c_str());
+        r.failed = true;
+        return {};
+    }
+    r.bufs[device.get()] = b;
+    return b;
+}
+
+static bool ggml_vk_xdev_fence_copy(ggml_backend_t backend_src, ggml_backend_vk_context * ctx,
+                                    vk_buffer & src_buf, size_t src_off, vk_buffer & dst_buf, size_t dst_off, size_t n) {
+    static const bool on = [] { const char * e = getenv("GGML_VK_XDEV_FENCE"); return e && atoi(e) != 0; }();
+    auto & r = g_xdev_fence_ring;
+    if (!on || r.failed || vk_perf_logger_enabled || n > ((size_t) 8 << 20) || !ggml_backend_is_vk(backend_src)) {
+        return false;
+    }
+    ggml_backend_vk_context * sctx = (ggml_backend_vk_context *) backend_src->context;
+    vk_device & sdev = sctx->device;
+    vk_device & ddev = ctx->device;
+    if (!sdev->external_semaphore || !ddev->external_semaphore) {
+        return false;
+    }
+    if (r.host == nullptr) {
+        r.size = (size_t) 32 << 20;
+        r.host = aligned_alloc(65536, r.size);
+        if (r.host == nullptr) {
+            r.failed = true;
+            return false;
+        }
+    }
+    vk_buffer rs = ggml_vk_xdev_fence_buf(sdev);
+    vk_buffer rd = ggml_vk_xdev_fence_buf(ddev);
+    if (!rs || !rd) {
+        return false;
+    }
+    if (sdev->xdev_export_sems.empty()) {
+        vk::ExportSemaphoreCreateInfo esci{ vk::ExternalSemaphoreHandleTypeFlagBits::eSyncFd };
+        vk::SemaphoreCreateInfo sci{};
+        sci.pNext = &esci;
+        for (int i = 0; i < 16; i++) {
+            sdev->xdev_export_sems.push_back(sdev->device.createSemaphore(sci));
+        }
+    }
+    if (ddev->xdev_import_sems.empty()) {
+        for (int i = 0; i < 16; i++) {
+            ddev->xdev_import_sems.push_back(ddev->device.createSemaphore({}));
+        }
+    }
+
+    const size_t need = GGML_PAD(n, 256);
+    if (r.off + need > r.size) {
+        // wrap: every copy that read the start of the ring must be done
+        ggml_vk_synchronize(sctx);
+        ggml_vk_synchronize(ctx);
+        r.off = 0;
+    }
+    const size_t off = r.off;
+    r.off += need;
+
+    // source: wait for the producer, copy into the ring, make it available to the host, signal
+    vk_context sc = ggml_vk_get_compute_ctx(sctx);
+    ggml_vk_sync_buffers(sctx, sc);
+    ggml_vk_buffer_copy_async(sc, rs, off, src_buf, src_off, n);
+    sc->s->buffer->buf.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eHost, {},
+        { vk::MemoryBarrier{ vk::AccessFlagBits::eTransferWrite, vk::AccessFlagBits::eHostRead } }, {}, {});
+    vk::Semaphore es = sdev->xdev_export_sems[sdev->xdev_export_idx++ % sdev->xdev_export_sems.size()];
+    sc->s->signal_semaphores.push_back({ es, 0 });
+    ggml_vk_ctx_end(sc);
+    ggml_vk_submit(sc, {});
+    sctx->submit_pending = true;
+    sctx->compute_ctx.reset();
+
+    int fd = -1;
+    VkSemaphoreGetFdInfoKHR gi{ VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR, nullptr, (VkSemaphore) es, VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT };
+    if (sdev->pfn_vkGetSemaphoreFdKHR((VkDevice) sdev->device, &gi, &fd) != VK_SUCCESS) {
+        // the copy is queued; finish it the slow way
+        ggml_vk_synchronize(sctx);
+        fd = -1;
+    }
+
+    // destination: wait on the source's payload (fd -1 = already signalled), then copy from the ring
+    vk_context dc = ggml_vk_get_compute_ctx(ctx);
+    if (fd >= 0) {
+        vk::Semaphore is = ddev->xdev_import_sems[ddev->xdev_import_idx++ % ddev->xdev_import_sems.size()];
+        VkImportSemaphoreFdInfoKHR ii{ VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR, nullptr, (VkSemaphore) is,
+                                       VK_SEMAPHORE_IMPORT_TEMPORARY_BIT, VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT, fd };
+        if (ddev->pfn_vkImportSemaphoreFdKHR((VkDevice) ddev->device, &ii) != VK_SUCCESS) {
+            close(fd);
+            ggml_vk_synchronize(sctx);
+        } else {
+            dc->s->wait_semaphores.push_back({ is, 0 });
+        }
+    }
+    dc->s->buffer->buf.pipelineBarrier(vk::PipelineStageFlagBits::eHost, vk::PipelineStageFlagBits::eTransfer, {},
+        { vk::MemoryBarrier{ vk::AccessFlagBits::eHostWrite, vk::AccessFlagBits::eTransferRead } }, {}, {});
+    ggml_vk_buffer_copy_async(dc, dst_buf, dst_off, rd, off, n);
+    ggml_vk_sync_buffers(ctx, dc);
+    return true;
+}
+
 static bool ggml_backend_vk_cpy_tensor_async(ggml_backend_t backend_src, ggml_backend_t backend_dst, const ggml_tensor * src, ggml_tensor * dst) {
     VK_LOG_DEBUG("ggml_backend_vk_cpy_tensor_async(" << src << " -> " << dst << ", size=" << ggml_nbytes(src) << ")");
     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend_dst->context;
@@ -15076,6 +15205,10 @@ static bool ggml_backend_vk_cpy_tensor_async(ggml_backend_t backend_src, ggml_ba
 
         // Another Vulkan device: wait for the source, read into pinned host memory of this device, queue the upload here
         if (src_buf_ctx->dev_buffer->device != dst_buf->device) {
+            if (ggml_vk_xdev_fence_copy(backend_src, ctx, src_buf_ctx->dev_buffer, vk_tensor_offset(src) + src->view_offs,
+                                        dst_buf, vk_tensor_offset(dst) + dst->view_offs, ggml_nbytes(src))) {
+                return true;
+            }
             static const bool xdev_async = [] { const char * e = getenv("GGML_VK_XDEV_ASYNC"); return !e || atoi(e) != 0; }();
             // the perf logger expects no open compute context at graph start; keep the blocking copy there
             if (!xdev_async || vk_perf_logger_enabled) {
