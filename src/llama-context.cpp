@@ -1715,6 +1715,7 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
             sched_need_reserve = true;
         }
         sampling.samplers.erase(seq_id);
+        sampling.sampler_sigs.erase(seq_id);
         return false;
     }
 
@@ -1729,9 +1730,22 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
 
         sampler->iface->backend_init(sampler, buft, cparams.n_outputs_max_per_seq);
 
-        sampling.samplers[seq_id] = sampler;
+        // the graph's size depends on the chain's structure, not its parameters: a chain like the previous one for this
+        // sequence (the server installs a new one per request) needs no new reserve; a bigger graph still reallocates
+        std::string sig;
+        for (int32_t i = 0; i < llama_sampler_chain_n(sampler); i++) {
+            sig += llama_sampler_name(llama_sampler_chain_get(sampler, i));
+            sig += ',';
+        }
+        const auto it = sampling.sampler_sigs.find(seq_id);
+        if (it == sampling.sampler_sigs.end() || it->second != sig) {
+            sched_need_reserve = true;
+        }
+        sampling.sampler_sigs[seq_id] = sig;
 
-        sched_need_reserve = true;
+        sampling.samplers[seq_id] = sampler;
+        // a reused graph would still hold the previous chain's tensors (and a new chain may sit at the old address)
+        gf_res_prev_active = nullptr;
 
         return true;
     }
@@ -1744,13 +1758,15 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
         }
 
         sampling.samplers.erase(seq_id);
+        sampling.sampler_sigs.erase(seq_id);
 
         return false;
     }
 
+    // removing a chain only shrinks the graph: the current reserve still fits, and the signature stays so that the next
+    // request's chain of the same structure needs no reserve either
     sampling.samplers.erase(seq_id);
-
-    sched_need_reserve = true;
+    gf_res_prev_active = nullptr;
 
     return true;
 }
