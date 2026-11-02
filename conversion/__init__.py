@@ -49,6 +49,7 @@ TEXT_MODEL_MAP: dict[str, str] = {
     "CambrianQwenForCausalLM": "cambrian",
     "ChatGLMModel": "chatglm",
     "ClefModel": "clef",
+    "CloverMoeModelLM": "clover",
     "CodeShellForCausalLM": "codeshell",
     "CogVLMForCausalLM": "cogvlm",
     "Cohere2MoeForCausalLM": "command_r",
