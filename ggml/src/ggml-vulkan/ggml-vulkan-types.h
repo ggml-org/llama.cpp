@@ -876,6 +876,8 @@ struct vk_device_struct {
     bool integer_dot_signed {};
     bool integer_dot_mixed {};
     bool integer_dot_unsigned {};
+    // the integer dot matmul uses its fp32 build, also with fp16 support
+    bool mmq_fp32 {};
     // 0: default, 1: force mmvq, -1: disable mmvq
     int32_t mmvq_mode;
 
