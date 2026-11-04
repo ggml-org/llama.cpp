@@ -17,6 +17,10 @@
 
 #include <algorithm>
 #include <array>
+#ifdef MTMD_VIDEO
+#include <chrono>
+#include <filesystem>
+#endif
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -587,6 +591,53 @@ static std::string video_sequence_to_str(testing & t, mtmd_helper_video_seq & vi
     t.assert_equal("end of stream", -1, ret);
     return out;
 }
+
+#ifdef MTMD_VIDEO
+MAKE_TEST(test_video_missing_decoder) {
+    std::string errors;
+    struct log_guard {
+        log_guard(std::string & errors) {
+            mtmd_helper_log_set([](ggml_log_level level, const char * text, void * data) {
+                if (level == GGML_LOG_LEVEL_ERROR) {
+                    static_cast<std::string *>(data)->append(text);
+                }
+            }, &errors);
+        }
+        ~log_guard() {
+            mtmd_helper_log_set([](ggml_log_level level, const char * text, void *) {
+                if (level != GGML_LOG_LEVEL_DEBUG) {
+                    fputs(text, stderr);
+                }
+            }, nullptr);
+        }
+    } guard(errors);
+
+    const auto directory = std::filesystem::temp_directory_path() /
+        ("mtmd-missing-decoder-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    if (!t.assert_true("fixture directory absent", !std::filesystem::exists(directory))) {
+        return;
+    }
+    const auto path_utf8 = directory.u8string();
+    const std::string path(path_utf8.begin(), path_utf8.end());
+#ifdef _WIN32
+    const auto binary_utf8 = (directory / "ffprobe.exe").u8string();
+#else
+    const auto binary_utf8 = (directory / "ffprobe").u8string();
+#endif
+    const std::string binary(binary_utf8.begin(), binary_utf8.end());
+
+    mtmd_helper_init_opt opt = {};
+    opt.video_params = mtmd_helper_video_init_params_default();
+    opt.video_params.ffmpeg_bin_dir = path.c_str();
+    const unsigned char data[] = {1, 2, 3};
+    mtmd_helper_media_meta meta;
+    t.assert_equal("missing decoder rejects input", 1, mtmd_helper_get_media_meta(data, sizeof(data), opt, &meta));
+    t.assert_true("names the configured executable", errors.find("'" + binary + "'") != std::string::npos);
+    t.assert_true("explains launch failure", errors.find("executable not found") != std::string::npos);
+    t.assert_true("names existing directory flag", errors.find("--video-ffmpeg-dir DIR") != std::string::npos);
+    t.assert_true("does not misdiagnose media", errors.find("valid video dimensions") == std::string::npos);
+}
+#endif
 
 MAKE_TEST(test_video_sequence_qwen3vl) {
     mtmd_hparams hparams;
