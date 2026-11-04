@@ -11,12 +11,13 @@
 #include <windows.h>
 #endif
 
-#include "mtmd-helper.h"
+#include "mtmd-helper-video.h"
 #include "mtmd-helper-common.h"
 
 #include "sheredom/subprocess.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -51,21 +52,31 @@ static bool ffmpeg_has_fps_mode(const char * version) {
 // RAII wrapper for managing subprocess
 struct subprocess_handle {
     struct subprocess_s proc = {};
-    bool created = false; // process exists and must be cleaned up
-    bool alive   = false; // process can still give us data
+    bool created = false;
     std::thread feeder;
+    std::thread stderr_reader;
 
     subprocess_handle() = default;
     subprocess_handle(const subprocess_handle &) = delete;
     subprocess_handle & operator=(const subprocess_handle &) = delete;
     ~subprocess_handle() { stop(); }
 
-    void stop() {
-        // note: alive becomes false on stdout EOF, but the process still needs cleanup
-        if (!created) {
-            return;
+    int start(const char * const cmd[]) {
+        const int ret = subprocess_create(cmd,
+                subprocess_option_search_user_path | subprocess_option_inherit_environment, &proc);
+        created = ret == 0;
+        if (created) {
+            // Drain stderr separately so it cannot block the child or enter the raw frame stream.
+            stderr_reader = std::thread([this]() {
+                FILE * fp = subprocess_stderr(&proc);
+                char buffer[4096];
+                while (fread(buffer, 1, sizeof(buffer), fp) > 0) {}
+            });
         }
-        subprocess_terminate(&proc);
+        return ret;
+    }
+
+    int finish() {
 #ifdef _WIN32
         // no SIGPIPE on windows: a blocked feeder only gets a broken pipe once we close our read end of the child stdin
         if (proc.hStdInput) {
@@ -78,10 +89,26 @@ struct subprocess_handle {
         if (feeder.joinable()) {
             feeder.join();
         }
-        subprocess_join(&proc, nullptr); // reap the child, or else it stays a zombie
-        subprocess_destroy(&proc);
+        int exit_code = -1;
+        int ret = subprocess_join(&proc, &exit_code);
+#ifndef _WIN32
+        while (ret != 0 && errno == EINTR) {
+            ret = subprocess_join(&proc, &exit_code);
+        }
+#endif
+        if (stderr_reader.joinable()) {
+            stderr_reader.join();
+        }
         created = false;
-        alive   = false;
+        subprocess_destroy(&proc);
+        return ret == 0 ? exit_code : -1;
+    }
+
+    void stop() {
+        if (created) {
+            subprocess_terminate(&proc);
+            finish();
+        }
     }
 
     FILE * stdout_pipe() {
@@ -200,16 +227,11 @@ struct ffmpeg_video {
         LOG_DBG("\n");
 
         subprocess_handle probe_sp;
-        const int ret = subprocess_create(cmd.data(),
-                subprocess_option_search_user_path | subprocess_option_inherit_environment,
-                &probe_sp.proc);
+        const int ret = probe_sp.start(cmd.data());
         if (ret != 0) {
             log_video_launch_error(GGML_LOG_LEVEL_ERROR, ffprobe_bin, ret);
             return false;
         }
-        probe_sp.created = true;
-        probe_sp.alive   = true;
-
         if (is_buf_input()) {
             probe_sp.start_feeder(input_buf);
         }
@@ -286,15 +308,11 @@ struct ffmpeg_video {
         cmd.insert(cmd.end(), {"-i", is_buf_input() ? "cache:pipe:0" : path.c_str(), "-map", "0:a:0", "-vn", "-ac", "1",
                                "-ar", rate_str.c_str(), "-f", "f32le", "pipe:1", "-loglevel", "error", nullptr});
         subprocess_handle audio_sp;
-        const int ret = subprocess_create(cmd.data(),
-                subprocess_option_search_user_path | subprocess_option_inherit_environment,
-                &audio_sp.proc);
+        const int ret = audio_sp.start(cmd.data());
         if (ret != 0) {
             log_video_launch_error(GGML_LOG_LEVEL_WARN, ffmpeg_bin, ret);
             return;
         }
-        audio_sp.created = true;
-        audio_sp.alive   = true;
         if (is_buf_input()) {
             audio_sp.start_feeder(input_buf);
         }
@@ -309,7 +327,7 @@ struct ffmpeg_video {
         pcm_start = std::min(pcm.size(), (size_t) std::max(0.0, std::nearbyint(video_start_s * rate)));
     }
 
-    bool start(uint32_t width, uint32_t height, float fps) {
+    bool start(uint32_t width, uint32_t height, float fps, uint32_t max_frames) {
         std::vector<const char *> cmd;
         cmd.push_back(ffmpeg_bin.c_str());
 
@@ -348,6 +366,12 @@ struct ffmpeg_video {
             cmd.push_back("passthrough");
         }
 
+        const std::string max_frames_arg = std::to_string(max_frames);
+        if (max_frames > 0) {
+            cmd.push_back("-frames:v");
+            cmd.push_back(max_frames_arg.c_str());
+        }
+
         cmd.push_back("-f");
         cmd.push_back("rawvideo");
         cmd.push_back("-pix_fmt");
@@ -363,15 +387,8 @@ struct ffmpeg_video {
         }
         LOG_DBG("\n");
 
-        int ret = subprocess_create(
-            cmd.data(),
-            subprocess_option_search_user_path | subprocess_option_inherit_environment,
-            &sp.proc);
-
-        sp.created = (ret == 0);
-        sp.alive   = (ret == 0);
-        LOG_DBG("%s: subprocess_create ret=%d proc_alive=%d\n", __func__, ret, (int)sp.alive);
-        if (!sp.alive) {
+        const int ret = sp.start(cmd.data());
+        if (ret != 0) {
             log_video_launch_error(GGML_LOG_LEVEL_ERROR, ffmpeg_bin, ret);
             return false;
         }
@@ -383,7 +400,13 @@ struct ffmpeg_video {
         return true;
     }
 
-    bool read(unsigned char * dst, size_t n) {
+    mtmd_helper_video_frame_result read(unsigned char * dst, size_t n) {
+        if (!sp.created) {
+            return mtmd_helper_video_frame_result::eof;
+        }
+        if (!pcm.empty()) {
+            std::vector<float>().swap(pcm); // no longer needed
+        }
         FILE * fp = sp.stdout_pipe();
         if (!dst) {
             skip_buf.resize(n);
@@ -393,14 +416,39 @@ struct ffmpeg_video {
         while (total_read < n) {
             const size_t got = fread(dst + total_read, 1, n - total_read, fp);
             if (got == 0) {
-                // clean EOF only if no bytes read yet; partial frame is an error
-                LOG_DBG("%s: fread returned 0 after %zu/%zu bytes (ferror=%d)\n",
-                        __func__, total_read, n, ferror(fp));
-                return false;
+                if (ferror(fp)) {
+                    sp.stop();
+                    return mtmd_helper_video_frame_result::error;
+                }
+                const int exit_code = sp.finish();
+                if (total_read != 0 || exit_code != 0) {
+                    LOG_ERR("%s: '%s' exited with status %d after reading %zu/%zu frame bytes\n",
+                            __func__, ffmpeg_bin.c_str(), exit_code, total_read, n);
+                    return mtmd_helper_video_frame_result::error;
+                }
+                return mtmd_helper_video_frame_result::eof;
             }
             total_read += got;
         }
-        return true;
+        return mtmd_helper_video_frame_result::frame;
+    }
+
+    bool finish_indexed() {
+        if (!sp.created) {
+            return false;
+        }
+        // Indexed output is capped at the last requested frame. An additional byte is invalid.
+        FILE * fp = sp.stdout_pipe();
+        if (fgetc(fp) != EOF || ferror(fp)) {
+            LOG_ERR("%s: '%s' did not end after the last requested frame\n", __func__, ffmpeg_bin.c_str());
+            sp.stop();
+            return false;
+        }
+        const int exit_code = sp.finish();
+        if (exit_code != 0) {
+            LOG_ERR("%s: '%s' exited with status %d\n", __func__, ffmpeg_bin.c_str(), exit_code);
+        }
+        return exit_code == 0;
     }
 };
 
@@ -423,19 +471,11 @@ void * ffmpeg_open(void * user_data, const char * path, const unsigned char * bu
 
 bool ffmpeg_start(void * state, uint32_t width, uint32_t height, float fps, bool * fps_picked) {
     *fps_picked = fps > 0.0f;
-    return static_cast<ffmpeg_video *>(state)->start(width, height, fps);
+    return mtmd_helper_video_start_ffmpeg(state, width, height, fps, 0);
 }
 
 bool ffmpeg_read_frame(void * state, unsigned char * rgb, uint32_t width, uint32_t height) {
-    auto * v = static_cast<ffmpeg_video *>(state);
-    if (!v->sp.alive) {
-        return false;
-    }
-    if (!v->pcm.empty()) {
-        std::vector<float>().swap(v->pcm); // no longer needed
-    }
-    LOG_DBG("%s: reading a frame, expecting %zu bytes (%ux%u)\n", __func__, (size_t) width * height * 3, width, height);
-    return v->read(rgb, (size_t) width * height * 3);
+    return mtmd_helper_video_read_ffmpeg(state, rgb, width, height) == mtmd_helper_video_frame_result::frame;
 }
 
 const float * ffmpeg_read_audio(void * state, int sample_rate, size_t * n_samples) {
@@ -452,6 +492,20 @@ void ffmpeg_close(void * state) {
 }
 
 } // namespace
+
+bool mtmd_helper_video_start_ffmpeg(void * state, uint32_t width, uint32_t height, float fps, uint32_t max_frames) {
+    return static_cast<ffmpeg_video *>(state)->start(width, height, fps, max_frames);
+}
+
+mtmd_helper_video_frame_result mtmd_helper_video_read_ffmpeg(void * state, unsigned char * rgb,
+                                                            uint32_t width, uint32_t height) {
+    LOG_DBG("%s: reading a frame, expecting %zu bytes (%ux%u)\n", __func__, (size_t) width * height * 3, width, height);
+    return static_cast<ffmpeg_video *>(state)->read(rgb, (size_t) width * height * 3);
+}
+
+bool mtmd_helper_video_finish_ffmpeg(void * state) {
+    return static_cast<ffmpeg_video *>(state)->finish_indexed();
+}
 
 const mtmd_helper_video_decoder * mtmd_helper_video_decoder_ffmpeg() {
     static const mtmd_helper_video_decoder decoder = {

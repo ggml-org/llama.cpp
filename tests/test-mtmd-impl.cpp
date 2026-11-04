@@ -6,6 +6,7 @@
 #include "mtmd-subcontext.h"
 #include "mtmd-helper.h"
 #include "mtmd-helper-impl.h"
+#include "mtmd-helper-video.h"
 #include "mtmd-image.h"
 #include "mtmd-internal.h"
 #include "models/models.h"
@@ -593,25 +594,27 @@ static std::string video_sequence_to_str(testing & t, mtmd_helper_video_seq & vi
 }
 
 #ifdef MTMD_VIDEO
-MAKE_TEST(test_video_missing_decoder) {
+struct scoped_mtmd_error_log {
     std::string errors;
-    struct log_guard {
-        log_guard(std::string & errors) {
-            mtmd_helper_log_set([](ggml_log_level level, const char * text, void * data) {
-                if (level == GGML_LOG_LEVEL_ERROR) {
-                    static_cast<std::string *>(data)->append(text);
-                }
-            }, &errors);
-        }
-        ~log_guard() {
-            mtmd_helper_log_set([](ggml_log_level level, const char * text, void *) {
-                if (level != GGML_LOG_LEVEL_DEBUG) {
-                    fputs(text, stderr);
-                }
-            }, nullptr);
-        }
-    } guard(errors);
 
+    scoped_mtmd_error_log() {
+        mtmd_helper_log_set([](ggml_log_level level, const char * text, void * data) {
+            if (level == GGML_LOG_LEVEL_ERROR) {
+                static_cast<std::string *>(data)->append(text);
+            }
+        }, &errors);
+    }
+    ~scoped_mtmd_error_log() {
+        mtmd_helper_log_set([](ggml_log_level level, const char * text, void *) {
+            if (level != GGML_LOG_LEVEL_DEBUG) {
+                fputs(text, stderr);
+            }
+        }, nullptr);
+    }
+};
+
+MAKE_TEST(test_video_missing_decoder) {
+    scoped_mtmd_error_log log;
     const auto directory = std::filesystem::temp_directory_path() /
         ("mtmd-missing-decoder-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     if (!t.assert_true("fixture directory absent", !std::filesystem::exists(directory))) {
@@ -632,10 +635,94 @@ MAKE_TEST(test_video_missing_decoder) {
     const unsigned char data[] = {1, 2, 3};
     mtmd_helper_media_meta meta;
     t.assert_equal("missing decoder rejects input", 1, mtmd_helper_get_media_meta(data, sizeof(data), opt, &meta));
-    t.assert_true("names the configured executable", errors.find("'" + binary + "'") != std::string::npos);
-    t.assert_true("explains launch failure", errors.find("executable not found") != std::string::npos);
-    t.assert_true("names existing directory flag", errors.find("--video-ffmpeg-dir DIR") != std::string::npos);
-    t.assert_true("does not misdiagnose media", errors.find("valid video dimensions") == std::string::npos);
+    t.assert_true("names the configured executable", log.errors.find("'" + binary + "'") != std::string::npos);
+    t.assert_true("explains launch failure", log.errors.find("executable not found") != std::string::npos);
+    t.assert_true("names existing directory flag", log.errors.find("--video-ffmpeg-dir DIR") != std::string::npos);
+    t.assert_true("does not misdiagnose media", log.errors.find("valid video dimensions") == std::string::npos);
+}
+
+MAKE_TEST(test_video_decoder_lifecycle) {
+    scoped_mtmd_error_log log;
+    const auto directory = std::filesystem::temp_directory_path() /
+        ("mtmd-video-process-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    if (!t.assert_true("created decoder fixture directory", std::filesystem::create_directory(directory))) {
+        return;
+    }
+    struct fixture_directory {
+        const std::filesystem::path & path;
+        ~fixture_directory() {
+            std::error_code error;
+            std::filesystem::remove_all(path, error);
+        }
+    } fixture{directory};
+
+    const std::filesystem::path child = std::filesystem::u8path(MTMD_VIDEO_CHILD_PATH);
+    std::filesystem::copy_file(child, directory / ("ffprobe" + child.extension().string()));
+    std::filesystem::copy_file(child, directory / ("ffmpeg" + child.extension().string()));
+    const auto path_utf8 = directory.u8string();
+    std::string tools(path_utf8.begin(), path_utf8.end());
+    const auto * decoder = mtmd_helper_video_decoder_ffmpeg();
+
+    struct sample {
+        const char * name;
+        bool indexed;
+        int frames;
+        int32_t terminal;
+    };
+    const sample samples[] = {
+        {"clean",           false, 1, -1},
+        {"nonzero",         false, 1, -2},
+        {"empty",           false, 0, -2},
+        {"partial",         false, 0, -2},
+        {"stderr",          false, 1, -1},
+        {"cancel",          false, 1,  0},
+        {"indexed-clean",    true, 4, -1},
+        {"indexed-nonzero",  true, 4, -2},
+        {"indexed-extra",    true, 4, -2},
+        {"indexed-short",    true, 2, -2},
+        {"buffer",          false, 1, -1},
+        {"custom-nonzero",  false, 1, -1},
+    };
+    for (const auto & sample : samples) {
+        const std::string name = sample.name;
+        const std::vector<unsigned char> input(name == "buffer" ? 1024 * 1024 : 0);
+        mtmd_helper_video_stream_info info = {};
+        mtmd_helper_video video;
+        video.dec = *decoder;
+        video.builtin_ffmpeg = name != "custom-nonzero";
+        video.state = decoder->open(tools.data(), sample.name, input.data(), input.size(), &info);
+        if (!t.assert_true(name + " probes", video.state != nullptr)) {
+            continue;
+        }
+        video.configure({ MTMD_VIDEO_TEMPLATE_DEFAULT, 0.0f, 0, 0, 0 }, info, 0.0f);
+        video.prompt_start.clear();
+        video.timestamp_interval_ms = 0;
+        if (sample.indexed) {
+            // Four requested frames consume three source frames, including one skip.
+            video.frame_indices = {0, 0, 2, 2};
+        }
+        if (!t.assert_true(name + " starts", video.start(info, 0.0f))) {
+            continue;
+        }
+        video.src_alive = true;
+
+        auto read_next = [&](int32_t expected) {
+            mtmd_bitmap * bitmap = nullptr;
+            char * text = nullptr;
+            const int32_t result = mtmd_helper_video_read_next(&video, &bitmap, &text);
+            t.assert_equal(name + " read status", expected, result);
+            t.assert_equal(name + " bitmap present", expected == 0, bitmap != nullptr);
+            mtmd_bitmap_free(bitmap);
+            free(text);
+        };
+        for (int i = 0; i < sample.frames; ++i) {
+            read_next(0);
+        }
+        if (sample.terminal != 0) {
+            read_next(sample.terminal);
+            read_next(sample.terminal);
+        }
+    }
 }
 #endif
 

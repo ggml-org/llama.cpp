@@ -66,15 +66,6 @@ inline mtmd_helper_logger g_logger;
 #define LOG_ERR(...) g_logger.log(GGML_LOG_LEVEL_ERROR, __VA_ARGS__)
 
 //
-// video
-//
-
-struct mtmd_helper_video_decoder;
-
-// only with MTMD_VIDEO; the user_data of open() is ffmpeg_bin_dir
-const mtmd_helper_video_decoder * mtmd_helper_video_decoder_ffmpeg();
-
-//
 // embd batch
 //
 
