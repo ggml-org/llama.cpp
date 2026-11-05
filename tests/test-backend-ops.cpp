@@ -9035,6 +9035,8 @@ struct test_flash_attn_ext : public test_case {
     }
 
     double max_nmse_err() override {
+        // TBO_FA_NMSE=0 prints every case NMSE as a failure (5 Nov 2026, accuracy at depth)
+        { const char * e = getenv("TBO_FA_NMSE"); if (e) { return atof(e); } }
         return 5e-4;
     }
 
@@ -12752,6 +12754,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // GLM-5.3 Flash k-pool DSA at depth (5 Nov 2026): top 512 of n_kv/4 pools, one row per ubatch token
+    for (int64_t ncols : {16384, 47000, 65536, 90000, 106000}) {
+        for (int64_t nrows : {1, 64, 1024}) {
+            test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {ncols, nrows, 1, 1}, 512));
+        }
+    }
     for (int k : {1, 2, 3, 7, 15}) {
         test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {16, 10, 10, 10}, k));
         test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {60, 10, 10, 10}, k));
@@ -13171,6 +13179,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, {64, 1}, 8192, 512, true, false, 0, 0, GGML_PREC_F32,
         GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, true, 2051));
+    // GLM-5.3 prompt batches at production depth and ubatch (5 Nov 2026: recall lost past ~350K with the sparse prompt fold)
+    for (int64_t kv : {131072, 262144, 400000}) {
+        for (int64_t nb : {16, 129, 1024}) {
+            test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, {64, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32,
+                GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, true, 2051));
+        }
+    }
     // sparse attn (qwen4 shape - gqa 12)
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {12, 1}, 4096,  1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false,  512));
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {12, 1}, 8192, 64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false,  512));
@@ -13549,6 +13564,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             }
         }
     }
+
+    // GLM-5.3 Flash at depth (5 Nov 2026): 32 heads over ~47K / ~90K pools, a 1024-token ubatch
+    test_cases.emplace_back(new test_lightning_indexer(128, 32, 47000, 1024, 1, 1, GGML_TYPE_F16));
+    test_cases.emplace_back(new test_lightning_indexer(128, 32, 90000, 1024, 1, 1, GGML_TYPE_F16));
 
     for (int kv : { 1, 7, 8, 63, 64, 65 }) {
         for (ggml_type type_K : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q8_0, GGML_TYPE_Q5_1, GGML_TYPE_Q5_0, GGML_TYPE_Q4_1, GGML_TYPE_Q4_0}) {
