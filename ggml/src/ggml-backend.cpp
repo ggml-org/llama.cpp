@@ -1176,18 +1176,6 @@ static bool ggml_is_view_op(enum ggml_op op) {
 
 // scheduler
 
-#ifndef GGML_SCHED_MAX_BACKENDS
-#define GGML_SCHED_MAX_BACKENDS 16
-#endif
-
-#ifndef GGML_SCHED_MAX_SPLIT_INPUTS
-#define GGML_SCHED_MAX_SPLIT_INPUTS 30
-#endif
-
-#ifndef GGML_SCHED_MAX_COPIES
-#define GGML_SCHED_MAX_COPIES 4
-#endif
-
 struct ggml_backend_sched_split_input {
     struct ggml_tensor * tensor;
     struct ggml_tensor * copy; // copy of tensor when n_copies == 1, a host weight can have a copy in each split
