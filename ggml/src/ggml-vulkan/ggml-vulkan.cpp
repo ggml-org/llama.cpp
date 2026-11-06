@@ -1,6 +1,7 @@
 #include <unistd.h>
 #include <map>
 #include "ggml-vulkan-common.h"
+static thread_local const ggml_tensor * ggml_vk_cur_node = nullptr; // bug pass I4: node being built
 
 static vk_device_architecture get_device_architecture(const vk::PhysicalDevice& device) {
     vk::PhysicalDeviceProperties props = device.getProperties();
@@ -13018,7 +13019,29 @@ void ggml_vk_topk(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_
 
     // tournament path is faster where it fits; use radix-select only past its k limit
     const uint32_t k_min_pipeline = std::max((uint32_t) log2f(float(k)) + 1, ctx->device->subgroup_size_log2);
-    if (k_min_pipeline >= num_topk_pipelines || ctx->device->pipeline_topk_f32[k_min_pipeline] == nullptr) {
+    // GLM bug pass I4 (6 Nov 2026): the tournament's scratch is ~ (ncols / workgroup * k) x nrows x 16 B, linear in depth
+    // x ubatch (GLM indexer at 387K: ~400 MiB per device, never reserved at load, so a packed card ran out mid-fill).
+    // Above GGML_VK_TOPK_SCRATCH_MAX MiB (default 128; 0 = no cap) use radix-select, which needs no scratch.
+    static const size_t topk_scratch_max = [] {
+        const char * e = getenv("GGML_VK_TOPK_SCRATCH_MAX");
+        return (size_t) (e ? atoi(e) : 128) << 20;
+    }();
+    // Measured 6 Nov (GLM shapes, k=512): radix is 2.5-7x faster for prompt batches (512-1024 rows: B65 24,640 x 512
+    // 2.5 vs 14.3 ms, Radeon 0.55 vs 1.39 ms) and slower for decode rows (1-3: B65 196,672 x 1 785 vs 315 us), so batches
+    // of GGML_VK_TOPK_RADIX_ROWS rows (default 32; 0 = off) or more take radix as well.
+    static const uint32_t topk_radix_rows = [] {
+        const char * e = getenv("GGML_VK_TOPK_RADIX_ROWS");
+        return (uint32_t) (e ? atoi(e) : 32);
+    }();
+    bool topk_over_cap = ctx->device->pipeline_topk_radix_f32 != nullptr && topk_radix_rows > 0 && nrows >= topk_radix_rows;
+    if (!topk_over_cap && topk_scratch_max > 0 && ctx->device->pipeline_topk_radix_f32 != nullptr) {
+        // first-pass output of the largest preferred tournament workgroup (upper bound of the scratch it asks for)
+        const uint32_t wg = 1u << std::min<uint32_t>(num_topk_pipelines - 1,
+                                std::max<uint32_t>(num_topk_pipelines - 3, (uint32_t) log2f(float(k)) + 2));
+        const uint64_t first_out = (uint64_t) (ncols / wg) * k + std::min<uint64_t>(k, ncols % wg);
+        topk_over_cap = first_out * nrows * 2 * sizeof(int) * 2 > topk_scratch_max;
+    }
+    if (topk_over_cap || k_min_pipeline >= num_topk_pipelines || ctx->device->pipeline_topk_f32[k_min_pipeline] == nullptr) {
         vk_pipeline pipeline = ctx->device->pipeline_topk_radix_f32;
         GGML_ASSERT(pipeline != nullptr);
 
@@ -13874,7 +13897,11 @@ void ggml_vk_preallocate_buffers(ggml_backend_vk_context * ctx, vk_context subct
             ctx->prealloc_x = ggml_vk_create_buffer_device(ctx->device, want);
         }
         // GLM bug pass I4: these grow on demand outside the scheduler's reserve; say when
-        std::cerr << "ggml_vulkan: " << ctx->device->name << " prealloc_x -> " << ctx->prealloc_size_x / 1048576.0 << " MiB" << std::endl;
+        std::cerr << "ggml_vulkan: " << ctx->device->name << " prealloc_x -> " << ctx->prealloc_size_x / 1048576.0 << " MiB"
+                  << " at " << (ggml_vk_cur_node ? ggml_op_name(ggml_vk_cur_node->op) : "-") << " " << (ggml_vk_cur_node ? ggml_vk_cur_node->name : "-")
+                  << " src0 " << (ggml_vk_cur_node && ggml_vk_cur_node->src[0] ? ggml_type_name(ggml_vk_cur_node->src[0]->type) : "-")
+                  << " [" << (ggml_vk_cur_node && ggml_vk_cur_node->src[0] ? ggml_vk_cur_node->src[0]->ne[0] : 0) << "," << (ggml_vk_cur_node && ggml_vk_cur_node->src[0] ? ggml_vk_cur_node->src[0]->ne[1] : 0)
+                  << "," << (ggml_vk_cur_node && ggml_vk_cur_node->src[0] ? ggml_vk_cur_node->src[0]->ne[2] : 0) << "]" << std::endl;
     }
     if (ctx->prealloc_y == nullptr || (ctx->prealloc_size_y > 0 && ctx->prealloc_y->size < ctx->prealloc_size_y)) {
         VK_LOG_MEMORY("ggml_vk_preallocate_buffers(y_size: " << ctx->prealloc_size_y << ")");
@@ -13896,7 +13923,11 @@ void ggml_vk_preallocate_buffers(ggml_backend_vk_context * ctx, vk_context subct
             ctx->prealloc_y = ggml_vk_create_buffer_device(ctx->device, want);
         }
         // GLM bug pass I4: these grow on demand outside the scheduler's reserve; say when
-        std::cerr << "ggml_vulkan: " << ctx->device->name << " prealloc_y -> " << ctx->prealloc_size_y / 1048576.0 << " MiB" << std::endl;
+        std::cerr << "ggml_vulkan: " << ctx->device->name << " prealloc_y -> " << ctx->prealloc_size_y / 1048576.0 << " MiB"
+                  << " at " << (ggml_vk_cur_node ? ggml_op_name(ggml_vk_cur_node->op) : "-") << " " << (ggml_vk_cur_node ? ggml_vk_cur_node->name : "-")
+                  << " src0 " << (ggml_vk_cur_node && ggml_vk_cur_node->src[0] ? ggml_type_name(ggml_vk_cur_node->src[0]->type) : "-")
+                  << " [" << (ggml_vk_cur_node && ggml_vk_cur_node->src[0] ? ggml_vk_cur_node->src[0]->ne[0] : 0) << "," << (ggml_vk_cur_node && ggml_vk_cur_node->src[0] ? ggml_vk_cur_node->src[0]->ne[1] : 0)
+                  << "," << (ggml_vk_cur_node && ggml_vk_cur_node->src[0] ? ggml_vk_cur_node->src[0]->ne[2] : 0) << "]" << std::endl;
         ctx->prealloc_y_last_pipeline_used = nullptr;
         ctx->prealloc_y_last_tensor_used = nullptr;
         ctx->prealloc_y_last_k_padded = false;
@@ -13921,7 +13952,11 @@ void ggml_vk_preallocate_buffers(ggml_backend_vk_context * ctx, vk_context subct
             ctx->prealloc_split_k = ggml_vk_create_buffer_device(ctx->device, want);
         }
         // GLM bug pass I4: these grow on demand outside the scheduler's reserve; say when
-        std::cerr << "ggml_vulkan: " << ctx->device->name << " prealloc_split_k -> " << ctx->prealloc_size_split_k / 1048576.0 << " MiB" << std::endl;
+        std::cerr << "ggml_vulkan: " << ctx->device->name << " prealloc_split_k -> " << ctx->prealloc_size_split_k / 1048576.0 << " MiB"
+                  << " at " << (ggml_vk_cur_node ? ggml_op_name(ggml_vk_cur_node->op) : "-") << " " << (ggml_vk_cur_node ? ggml_vk_cur_node->name : "-")
+                  << " src0 " << (ggml_vk_cur_node && ggml_vk_cur_node->src[0] ? ggml_type_name(ggml_vk_cur_node->src[0]->type) : "-")
+                  << " [" << (ggml_vk_cur_node && ggml_vk_cur_node->src[0] ? ggml_vk_cur_node->src[0]->ne[0] : 0) << "," << (ggml_vk_cur_node && ggml_vk_cur_node->src[0] ? ggml_vk_cur_node->src[0]->ne[1] : 0)
+                  << "," << (ggml_vk_cur_node && ggml_vk_cur_node->src[0] ? ggml_vk_cur_node->src[0]->ne[2] : 0) << "]" << std::endl;
     }
     if (ctx->prealloc_add_rms_partials == nullptr || (ctx->prealloc_size_add_rms_partials > 0 && ctx->prealloc_add_rms_partials->size < ctx->prealloc_size_add_rms_partials)) {
         VK_LOG_MEMORY("ggml_vk_preallocate_buffers(add_partials_size: " << ctx->prealloc_add_rms_partials << ")");
@@ -13946,6 +13981,7 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
 
     VK_LOG_DEBUG("ggml_vk_build_graph(" << node << ", " << ggml_op_name(node->op) << ")");
     ctx->semaphore_idx = 0;
+    ggml_vk_cur_node = node;
 
     ggml_tensor * src0 = node->src[0];
     ggml_tensor * src1 = node->src[1];
