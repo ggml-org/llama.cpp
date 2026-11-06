@@ -13617,7 +13617,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
 // Test cases for performance evaluation: should be representative of real-world use cases
 static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+
     std::vector<std::unique_ptr<test_case>> test_cases;
+    // GLM-5.3 indexer top-k at depth (6 Nov 2026, bug pass I4: tournament scratch vs radix-select)
+    for (int64_t nc : {24640, 47000, 97000, 196672}) {
+        for (int64_t nr : {1, 3, 512, 1024}) {
+            test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {nc, nr, 1, 1}, 512));
+        }
+    }
 
     for (float n : {128.0f, 4096.0f, 32768.0f, 1048576.0f}) {
         test_cases.emplace_back(new test_arange(GGML_TYPE_F32, 0.0f, n, 1.0f));
