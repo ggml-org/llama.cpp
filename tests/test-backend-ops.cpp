@@ -13186,6 +13186,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                 GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, true, 2051));
         }
     }
+    // GLM-5.3 decode batches at depth (6 Nov 2026, bug pass I2: one planted fact at ~290K of 387K is never seen while the
+    // model generates, though the prompt path retrieves it): 1-4 tokens, where the sparse MLA kernel splits the keys
+    for (int64_t kv : {131072, 262144, 300000, 400000}) {
+        for (int64_t nb : {1, 2, 3, 4}) {
+            test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, {64, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32,
+                GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, true, 2051));
+        }
+    }
     // sparse attn (qwen4 shape - gqa 12)
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {12, 1}, 4096,  1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false,  512));
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {12, 1}, 8192, 64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false,  512));
@@ -13568,6 +13576,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // GLM-5.3 Flash at depth (5 Nov 2026): 32 heads over ~47K / ~90K pools, a 1024-token ubatch
     test_cases.emplace_back(new test_lightning_indexer(128, 32, 47000, 1024, 1, 1, GGML_TYPE_F16));
     test_cases.emplace_back(new test_lightning_indexer(128, 32, 90000, 1024, 1, 1, GGML_TYPE_F16));
+    // GLM-5.3 decode at depth (6 Nov 2026, bug pass I2): 1-3 tokens over ~97K pools, contiguous and strided pooled keys
+    for (int64_t nb : {1, 2, 3}) {
+        for (int64_t ks : {0, 4}) {
+            test_cases.emplace_back(new test_lightning_indexer(128, 32, 97000, nb, 1, 1, GGML_TYPE_F16, ks));
+        }
+    }
 
     for (int kv : { 1, 7, 8, 63, 64, 65 }) {
         for (ggml_type type_K : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q8_0, GGML_TYPE_Q5_1, GGML_TYPE_Q5_0, GGML_TYPE_Q4_1, GGML_TYPE_Q4_0}) {
