@@ -13857,20 +13857,44 @@ void ggml_vk_preallocate_buffers(ggml_backend_vk_context * ctx, vk_context subct
     if (ctx->prealloc_x == nullptr || (ctx->prealloc_size_x > 0 && ctx->prealloc_x->size < ctx->prealloc_size_x)) {
         VK_LOG_MEMORY("ggml_vk_preallocate_buffers(x_size: " << ctx->prealloc_size_x << ")");
         // Resize buffer
+        // GLM bug pass I11 (5 Nov 2026): at depth this is asked for a few MiB more on almost every graph (568
+        // resizes of prealloc_x in one 332K fill), each a GPU sync plus a free and a fresh allocation; grow by
+        // half again at least, rounded up to 16 MiB, so a deep fill resizes a dozen times instead
+        const size_t old_sz_x = ctx->prealloc_x != nullptr ? ctx->prealloc_x->size : 0;
         if (ctx->prealloc_x != nullptr) {
             ggml_vk_destroy_buffer(ctx->prealloc_x);
         }
-        ctx->prealloc_x = ggml_vk_create_buffer_device(ctx->device, ctx->prealloc_size_x);
+        {
+            size_t want = ctx->prealloc_size_x;
+            if (old_sz_x > 0) {
+                want = std::max(want, old_sz_x + old_sz_x / 2);
+            }
+            want = (want + ((size_t) 16 << 20) - 1) & ~(((size_t) 16 << 20) - 1);
+            want = std::max(std::min(want, (size_t) ctx->device->max_buffer_size), (size_t) ctx->prealloc_size_x);
+            ctx->prealloc_x = ggml_vk_create_buffer_device(ctx->device, want);
+        }
         // GLM bug pass I4: these grow on demand outside the scheduler's reserve; say when
         std::cerr << "ggml_vulkan: " << ctx->device->name << " prealloc_x -> " << ctx->prealloc_size_x / 1048576.0 << " MiB" << std::endl;
     }
     if (ctx->prealloc_y == nullptr || (ctx->prealloc_size_y > 0 && ctx->prealloc_y->size < ctx->prealloc_size_y)) {
         VK_LOG_MEMORY("ggml_vk_preallocate_buffers(y_size: " << ctx->prealloc_size_y << ")");
         // Resize buffer
+        // GLM bug pass I11 (5 Nov 2026): at depth this is asked for a few MiB more on almost every graph (568
+        // resizes of prealloc_x in one 332K fill), each a GPU sync plus a free and a fresh allocation; grow by
+        // half again at least, rounded up to 16 MiB, so a deep fill resizes a dozen times instead
+        const size_t old_sz_y = ctx->prealloc_y != nullptr ? ctx->prealloc_y->size : 0;
         if (ctx->prealloc_y != nullptr) {
             ggml_vk_destroy_buffer(ctx->prealloc_y);
         }
-        ctx->prealloc_y = ggml_vk_create_buffer_device(ctx->device, ctx->prealloc_size_y);
+        {
+            size_t want = ctx->prealloc_size_y;
+            if (old_sz_y > 0) {
+                want = std::max(want, old_sz_y + old_sz_y / 2);
+            }
+            want = (want + ((size_t) 16 << 20) - 1) & ~(((size_t) 16 << 20) - 1);
+            want = std::max(std::min(want, (size_t) ctx->device->max_buffer_size), (size_t) ctx->prealloc_size_y);
+            ctx->prealloc_y = ggml_vk_create_buffer_device(ctx->device, want);
+        }
         // GLM bug pass I4: these grow on demand outside the scheduler's reserve; say when
         std::cerr << "ggml_vulkan: " << ctx->device->name << " prealloc_y -> " << ctx->prealloc_size_y / 1048576.0 << " MiB" << std::endl;
         ctx->prealloc_y_last_pipeline_used = nullptr;
@@ -13880,10 +13904,22 @@ void ggml_vk_preallocate_buffers(ggml_backend_vk_context * ctx, vk_context subct
     if (ctx->prealloc_split_k == nullptr || (ctx->prealloc_size_split_k > 0 && ctx->prealloc_split_k->size < ctx->prealloc_size_split_k)) {
         VK_LOG_MEMORY("ggml_vk_preallocate_buffers(split_k_size: " << ctx->prealloc_size_split_k << ")");
         // Resize buffer
+        // GLM bug pass I11 (5 Nov 2026): at depth this is asked for a few MiB more on almost every graph (568
+        // resizes of prealloc_x in one 332K fill), each a GPU sync plus a free and a fresh allocation; grow by
+        // half again at least, rounded up to 16 MiB, so a deep fill resizes a dozen times instead
+        const size_t old_sz_split_k = ctx->prealloc_split_k != nullptr ? ctx->prealloc_split_k->size : 0;
         if (ctx->prealloc_split_k != nullptr) {
             ggml_vk_destroy_buffer(ctx->prealloc_split_k);
         }
-        ctx->prealloc_split_k = ggml_vk_create_buffer_device(ctx->device, ctx->prealloc_size_split_k);
+        {
+            size_t want = ctx->prealloc_size_split_k;
+            if (old_sz_split_k > 0) {
+                want = std::max(want, old_sz_split_k + old_sz_split_k / 2);
+            }
+            want = (want + ((size_t) 16 << 20) - 1) & ~(((size_t) 16 << 20) - 1);
+            want = std::max(std::min(want, (size_t) ctx->device->max_buffer_size), (size_t) ctx->prealloc_size_split_k);
+            ctx->prealloc_split_k = ggml_vk_create_buffer_device(ctx->device, want);
+        }
         // GLM bug pass I4: these grow on demand outside the scheduler's reserve; say when
         std::cerr << "ggml_vulkan: " << ctx->device->name << " prealloc_split_k -> " << ctx->prealloc_size_split_k / 1048576.0 << " MiB" << std::endl;
     }
