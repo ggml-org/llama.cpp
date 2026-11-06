@@ -16241,6 +16241,7 @@ static int32_t find_first_set(uint32_t x) {
 }
 
 static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
+    ggml_vk_cur_node = nullptr; // bug pass I14: never point into a previous graph
     VK_LOG_DEBUG("ggml_backend_vk_graph_compute(" << cgraph->n_nodes << " nodes)");
     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
 
@@ -16764,6 +16765,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         ggml_vk_synchronize(ctx);
     }
 
+    ggml_vk_cur_node = nullptr; // bug pass I14: the graph is done; its nodes may be freed
     return GGML_STATUS_SUCCESS;
 
     UNUSED(backend);
