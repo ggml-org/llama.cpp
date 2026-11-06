@@ -733,6 +733,9 @@ struct vk_device_struct {
     bool uma;
     bool rebar;
     bool prefer_host_memory;
+    bool uma_gtt;  // GGML_VK_UMA_GTT: keep UMA buffers out of the small VRAM carve-out (amdgpu page tables live there)
+    size_t uma_vram_budget = 0;            // GGML_VK_UMA_GTT=<MiB>: VRAM-domain buffers up to this, the rest in GTT
+    std::atomic<size_t> uma_vram_used {0};
     bool float_controls_rte_fp16;
     bool float_controls_denorm_preserve_fp16;
     bool subgroup_basic;
@@ -1101,10 +1104,14 @@ struct vk_buffer_struct {
     vk::DeviceAddress bda_addr {};
 
     vk_device device;
+    bool uma_vram_counted = false; // counted in device->uma_vram_used
 
     ~vk_buffer_struct() {
         if (size == 0) {
             return;
+        }
+        if (uma_vram_counted) {
+            device->uma_vram_used.fetch_sub(size);
         }
         VK_LOG_DEBUG("~vk_buffer_struct(" << buffer << ", " << size << ")");
 

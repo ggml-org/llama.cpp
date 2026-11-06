@@ -18,6 +18,7 @@
 #include <cinttypes>
 #include <cmath>
 #include <cstring>
+#include <map>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -3165,6 +3166,29 @@ ggml_status llama_context::graph_compute(
     auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
+    }
+
+    // GLM bug pass I4 (5 Nov 2026): a compute buffer that grows after load means the reserve missed a graph shape,
+    // and a card loaded near full is lost mid-run. Say when, with the graph's shape, so the shape can be reserved.
+    {
+        static std::map<const llama_context *, std::vector<size_t>> seen_all;
+        auto & seen = seen_all[this];
+        if (seen.size() != backend_ptrs.size()) {
+            seen.assign(backend_ptrs.size(), 0);
+            for (size_t i = 0; i < backend_ptrs.size() && i < backend_buf_exp_size.size(); ++i) {
+                seen[i] = backend_buf_exp_size[i];
+            }
+        }
+        for (size_t i = 0; i < backend_ptrs.size(); ++i) {
+            const size_t cur = ggml_backend_sched_get_buffer_size(sched.get(), backend_ptrs[i]);
+            if (cur > seen[i]) {
+                const ggml_tensor * last = ggml_graph_n_nodes(gf) > 0 ? ggml_graph_node(gf, -1) : nullptr;
+                LLAMA_LOG_WARN("%s: compute buffer %s grew %.1f -> %.1f MiB (graph %d nodes, batched %d, last node %s ne0 %lld ne1 %lld)\n",
+                    __func__, ggml_backend_name(backend_ptrs[i]), seen[i] / 1048576.0, cur / 1048576.0, ggml_graph_n_nodes(gf), (int) batched,
+                    last ? last->name : "-", last ? (long long) last->ne[0] : 0LL, last ? (long long) last->ne[1] : 0LL);
+                seen[i] = cur;
+            }
+        }
     }
 
     // fprintf(stderr, "splits: %d\n", ggml_backend_sched_get_n_splits(sched));

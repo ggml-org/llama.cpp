@@ -220,7 +220,27 @@ vk_buffer ggml_vk_create_buffer_check(vk_device& device, size_t size, vk::Memory
 vk_buffer ggml_vk_create_buffer_device(vk_device& device, size_t size) {
     vk_buffer buf;
     try {
-        if (device->prefer_host_memory) {
+        if (device->uma && device->uma_gtt && device->uma_vram_budget > 0 &&
+                device->uma_vram_used.load() + size <= device->uma_vram_budget) {
+            // within the VRAM budget: the usual UMA order (VRAM domain first)
+            buf = ggml_vk_create_buffer(device, size, {vk::MemoryPropertyFlagBits::eDeviceLocal | vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent,
+                                                       vk::MemoryPropertyFlagBits::eDeviceLocal,
+                                                       vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent});
+            if (buf->size > 0 && (buf->memory_property_flags & vk::MemoryPropertyFlagBits::eDeviceLocal)) {
+                buf->uma_vram_counted = true;
+                device->uma_vram_used.fetch_add(buf->size);
+            }
+        } else if (device->uma && device->uma_gtt) {
+            // GTT first (host-visible, not the VRAM domain); the carve-out stays free for page tables
+            static bool said = false;
+            if (device->uma_vram_budget > 0 && !said) {
+                said = true;
+                std::cerr << "ggml_vulkan: " << device->name << " UMA VRAM budget " << (device->uma_vram_budget >> 20)
+                          << " MiB reached (" << (device->uma_vram_used.load() >> 20) << " MiB used), further buffers in GTT" << std::endl;
+            }
+            buf = ggml_vk_create_buffer(device, size, {vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent,
+                                                       vk::MemoryPropertyFlagBits::eDeviceLocal});
+        } else if (device->prefer_host_memory) {
             buf = ggml_vk_create_buffer(device, size, {vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent,
                                                        vk::MemoryPropertyFlagBits::eDeviceLocal});
         } else if (device->uma) {
