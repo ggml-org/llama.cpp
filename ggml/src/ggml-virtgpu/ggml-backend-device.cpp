@@ -39,6 +39,9 @@ static bool ggml_backend_remoting_device_supports_op(ggml_backend_dev_t dev, con
         return false;
     }
 #if USE_ALWAYS_TRUE_SUPPORTS_OP == 1
+    if (op->op == GGML_OP_SSM_SCAN && op->src[0]->type != GGML_TYPE_F32) {
+        return false;
+    }
     /* ggml-rpc cheats it like this */
     /* with the current implementation of serialize_tensor, the src/view aren't properly passed */
     UNUSED(dev);
