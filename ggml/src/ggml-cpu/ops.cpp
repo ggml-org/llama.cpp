@@ -9503,6 +9503,7 @@ static void ggml_compute_forward_flash_attn_ext_f16(
 void ggml_compute_forward_flash_attn_ext(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
+    GGML_ASSERT(dst->src[6] == NULL && "flash attention with an index-list selection is only implemented in the Vulkan backend");
     switch (ggml_prec_get_acc(dst)) {
         case GGML_PREC_UNDEFINED:
         case GGML_PREC_F32:

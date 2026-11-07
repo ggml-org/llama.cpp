@@ -5504,6 +5504,21 @@ void ggml_flash_attn_ext_set_n_kv_max(
     ggml_set_op_params_i32(a, 4, n_kv_max);
 }
 
+void ggml_flash_attn_ext_set_sel(
+        struct ggml_tensor * a,
+        struct ggml_tensor * sel_idx,
+        struct ggml_tensor * sel_live) {
+    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
+    GGML_ASSERT(sel_idx->type == GGML_TYPE_I32 && sel_live->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous(sel_idx) && ggml_is_contiguous(sel_live));
+    GGML_ASSERT(ggml_nelements(sel_idx) == ggml_nelements(sel_live));
+    GGML_ASSERT(sel_idx->ne[0] == sel_live->ne[0]);
+    // src[5] is upstream's kv_rows (ggml_flash_attn_ext_rows); the two do not combine
+    GGML_ASSERT(a->src[5] == NULL);
+    a->src[6] = sel_idx;
+    a->src[7] = sel_live;
+}
+
 void ggml_flash_attn_ext_add_sinks(
         struct ggml_tensor * a,
         struct ggml_tensor * sinks) {

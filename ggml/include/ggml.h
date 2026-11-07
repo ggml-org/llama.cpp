@@ -2283,6 +2283,14 @@ extern "C" {
             struct ggml_tensor * a,
             struct ggml_tensor * sinks);
 
+    // Sparse selection as an index list (Vulkan only; 7 Nov 2026): src[6] = I32 [n_sel, n_tokens] key cells per query row,
+    // src[7] = F32 [n_sel, n_tokens] 0 for live slots, -inf for dead ones. Use with mask = NULL and n_kv_max = n_sel:
+    // the backend attends to the live cells only (in ascending order), as if the mask were 0 there and -inf elsewhere.
+    GGML_API void ggml_flash_attn_ext_set_sel(
+            struct ggml_tensor * a,
+            struct ggml_tensor * sel_idx,
+            struct ggml_tensor * sel_live);
+
     // TODO: needs to be adapted to ggml_flash_attn_ext
     GGML_API struct ggml_tensor * ggml_flash_attn_back(
            struct ggml_context * ctx,

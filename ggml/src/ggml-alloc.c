@@ -682,6 +682,16 @@ static void ggml_gallocr_allocate_node(ggml_gallocr_t galloc, struct ggml_tensor
         size_t size = ggml_backend_buft_get_alloc_size(buft, node);
         hn->buffer_id = buffer_id;
         hn->addr = ggml_dyn_tallocr_alloc(alloc, size, node);
+        {
+            // GGML_ALLOC_LOG=<MiB>: log every graph intermediate of at least that size (name, op, type, shape, buffer type)
+            static long log_mib = -2;
+            if (log_mib == -2) { const char * e = getenv("GGML_ALLOC_LOG"); log_mib = e ? atol(e) : -1; }
+            if (log_mib >= 0 && size >= ((size_t) log_mib << 20)) {
+                fprintf(stderr, "ggml_alloc: %8.1f MiB %-12s %-24s %-5s [%lld,%lld,%lld,%lld] %s\n", size / 1048576.0, ggml_op_desc(node), node->name,
+                        ggml_type_name(node->type), (long long) node->ne[0], (long long) node->ne[1], (long long) node->ne[2], (long long) node->ne[3],
+                        ggml_backend_buft_name(buft));
+            }
+        }
     }
 }
 

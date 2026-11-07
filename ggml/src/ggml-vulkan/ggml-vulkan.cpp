@@ -3879,6 +3879,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         } else {
             ggml_vk_create_pipeline(device, device->pipeline_fa_sparse_compact, "fa_sparse_compact", fa_sparse_compact_len, fa_sparse_compact_data, "main", 2, sizeof(vk_op_flash_attn_sparse_compact_push_constants), {1, 1, 1}, {compact_max}, 1, true);
         }
+        ggml_vk_create_pipeline(device, device->pipeline_fa_sparse_cmp, "fa_sparse_cmp", fa_sparse_cmp_len, fa_sparse_cmp_data, "main", 3, sizeof(vk_op_fa_sparse_cmp_push_constants), {1, 1, 1}, {}, 1);
+        ggml_vk_create_pipeline(device, device->pipeline_fa_sparse_from_sel, "fa_sparse_from_sel", fa_sparse_from_sel_len, fa_sparse_from_sel_data, "main", 3, sizeof(vk_op_fa_sparse_from_sel_push_constants), {1, 1, 1}, {std::min(256u, compact_max)}, 1, true);
     }
 
     if (device->subgroup_clustered && device->subgroup_require_full_support) {
@@ -9226,6 +9228,70 @@ bool ggml_vk_flash_attn_coopmat_shmem_support(const vk_device& device, const vk_
     return supported;
 }
 
+// Index-list selection on the MLA kernels: a zero mask row (f16 0) of at least kv cells; the kernels read it with row stride 0.
+// Device-local + host-visible, zeroed once through the mapping; grown when a longer context needs more, older ones kept alive.
+static vk_subbuffer ggml_vk_sel_zero_row(ggml_backend_vk_context * ctx, uint32_t kv) {
+    static std::mutex m;
+    static std::vector<std::pair<std::string, vk_buffer>> bufs;
+    static std::vector<vk_buffer> retired;
+    std::lock_guard<std::mutex> lock(m);
+    const size_t need = (size_t) kv * sizeof(ggml_fp16_t);
+    for (auto & b : bufs) {
+        if (b.first == ctx->device->name) {
+            if (b.second->size >= need) {
+                return ggml_vk_subbuffer(ctx, b.second, 0);
+            }
+            retired.push_back(b.second);
+            b.second = nullptr;
+        }
+    }
+    const size_t size = std::max(need, (size_t) 4 << 20);
+    vk_buffer buf = ggml_vk_create_buffer_check(ctx->device, size,
+        vk::MemoryPropertyFlagBits::eDeviceLocal | vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent,
+        vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent);
+    memset(buf->ptr, 0, size);
+    bool found = false;
+    for (auto & b : bufs) {
+        if (b.first == ctx->device->name) {
+            b.second = buf;
+            found = true;
+        }
+    }
+    if (!found) {
+        bufs.push_back({ ctx->device->name, buf });
+    }
+    return ggml_vk_subbuffer(ctx, buf, 0);
+}
+
+// GLM5N_SEL_FA=2 comparison counters: one host-visible buffer per device, printed every 200 compared FA calls
+static vk_buffer ggml_vk_sel_cmp_buf(vk_device & device) {
+    static std::mutex m;
+    static std::vector<std::pair<std::string, vk_buffer>> bufs;
+    std::lock_guard<std::mutex> lock(m);
+    for (auto & b : bufs) {
+        if (b.first == device->name) {
+            return b.second;
+        }
+    }
+    // device-local + host-visible (the BAR on a dGPU): the compare shader uses atomics, and atomics to system memory across a
+    // link without PCIe AtomicOps (the B65 behind the USB4 dock) lost the device
+    vk_buffer buf = ggml_vk_create_buffer_check(device, 64, vk::MemoryPropertyFlagBits::eDeviceLocal | vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent,
+                                                vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent);
+    memset(buf->ptr, 0, 64);
+    bufs.push_back({ device->name, buf });
+    return buf;
+}
+
+static void ggml_vk_sel_cmp_report(vk_device & device, vk_buffer & buf) {
+    static std::atomic<uint64_t> calls{0};
+    if (++calls % 16 != 0) {
+        return;
+    }
+    const uint32_t * c = (const uint32_t *) buf->ptr;
+    fprintf(stderr, "ggml_vulkan: SEL_CMP %s: rows %u, mismatching %u; first: row %u pos %u dense %d sel %d (live dense %u, sel %u)\n",
+            device->name.c_str(), c[0], c[1], c[3], c[4], (int) c[5], (int) c[6], c[7], c[8]);
+}
+
 void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * q, const ggml_tensor * k, const ggml_tensor * v, const ggml_tensor * mask, const ggml_tensor * sinks, ggml_tensor * dst) {
     VK_LOG_DEBUG("ggml_vk_flash_attn((" << q << ", name=" << q->name << ", type=" << q->type << ", ne0=" << q->ne[0] << ", ne1=" << q->ne[1] << ", ne2=" << q->ne[2] << ", ne3=" << q->ne[3] << ", nb0=" << q->nb[0] << ", nb1=" << q->nb[1] << ", nb2=" << q->nb[2] << ", nb3=" << q->nb[3];
     std::cerr << "), (" << k << ", name=" << k->name << ", type=" << k->type << ", ne0=" << k->ne[0] << ", ne1=" << k->ne[1] << ", ne2=" << k->ne[2] << ", ne3=" << k->ne[3] << ", nb0=" << k->nb[0] << ", nb1=" << k->nb[1] << ", nb2=" << k->nb[2] << ", nb3=" << k->nb[3];
@@ -9245,6 +9311,26 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     GGML_TENSOR_LOCALS(int64_t, ne,  dst, ne)
     GGML_TENSOR_LOCALS(size_t,  nb,  dst, nb)
 
+    // Index-list selection (src[6] / src[7], ggml_flash_attn_ext_set_sel; src[5] is upstream's kv_rows; 7 Nov 2026): no mask tensor. A stand-in mask
+    // descriptor gives the shapes; the sparse list comes from fa_sparse_from_sel and the shaders treat the mask as 0.
+    const ggml_tensor * sel_idx  = dst->src[6];
+    const ggml_tensor * sel_live = dst->src[7];
+    ggml_tensor sel_fake_mask;
+    const bool sel_cmp = sel_idx != nullptr && mask != nullptr; // GLM5N_SEL_FA=2: dense mask + index list, compare
+    if (sel_idx && !sel_cmp) {
+        GGML_ASSERT(sel_live != nullptr);
+        memset(&sel_fake_mask, 0, sizeof(sel_fake_mask));
+        sel_fake_mask.type  = GGML_TYPE_F16;
+        sel_fake_mask.ne[0] = k->ne[1];
+        sel_fake_mask.ne[1] = q->ne[1];
+        sel_fake_mask.ne[2] = 1;
+        sel_fake_mask.ne[3] = q->ne[3];
+        sel_fake_mask.nb[0] = sizeof(ggml_fp16_t);
+        sel_fake_mask.nb[1] = sel_fake_mask.nb[0] * sel_fake_mask.ne[0];
+        sel_fake_mask.nb[2] = sel_fake_mask.nb[1] * sel_fake_mask.ne[1];
+        sel_fake_mask.nb[3] = sel_fake_mask.nb[2];
+        mask = &sel_fake_mask;
+    }
     const uint32_t nem0 = mask ? mask->ne[0] : 0;
     const uint32_t nem1 = mask ? mask->ne[1] : 0;
     const uint32_t nem2 = mask ? mask->ne[2] : 0;
@@ -9347,9 +9433,13 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     static const bool sparse_prompt = [] { const char * e = getenv("GGML_VK_FA_SPARSE_PROMPT"); return e && atoi(e) != 0; }();
     const int32_t n_kv_max_hint = mask ? ggml_get_op_params_i32(dst, 4) : 0;
     const int64_t sp_min_ratio  = (k_type_eff == GGML_TYPE_F16 && v_type_eff == GGML_TYPE_F16) ? 2 : 16;
-    const bool    fold_sparse_prompt = sparse_prompt && N > 8 && n_kv_max_hint > 0 && !ctx->device->coopmat2 &&
-                                       getenv("GGML_VK_FA_SPARSE_DISABLE") == nullptr &&
-                                       (int64_t) KV >= std::max<int64_t>(4096, sp_min_ratio * (int64_t) n_kv_max_hint);
+    // an index-list selection (src[6]) has no dense fallback: always fold. GGML_VK_FA_SPARSE_FORCE=1 does the same for
+    // a dense sparse-hinted mask (A/B: same kernels with and without the index list)
+    static const bool sparse_force = [] { const char * e = getenv("GGML_VK_FA_SPARSE_FORCE"); return e && atoi(e) != 0; }();
+    const bool    fold_sparse_prompt = (sparse_prompt || dst->src[6] != nullptr) && N > 8 && n_kv_max_hint > 0 && !ctx->device->coopmat2 &&
+                                       (dst->src[6] != nullptr || sparse_force ||
+                                        (getenv("GGML_VK_FA_SPARSE_DISABLE") == nullptr &&
+                                         (int64_t) KV >= std::max<int64_t>(4096, sp_min_ratio * (int64_t) n_kv_max_hint)));
     if ((N <= 8 || fold_sparse_prompt) && qk_ratio > 1 && gqa_fold > 1 && gqa_fold <= max_gqa &&
         qk_ratio * nek2 == neq2 && nek2 == nev2 && nem2 <= 1) {
         // grouped query attention - make the N dimension equal to gqa_ratio, reduce
@@ -9392,12 +9482,16 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     // GGML_VK_FA_SPARSE_BR1_MAXN: largest batch allowed (default any, 0 = old behaviour).
     static const uint32_t sparse_br1_maxn = [] { const char * e = getenv("GGML_VK_FA_SPARSE_BR1_MAXN"); return e ? (uint32_t) atoi(e) : UINT32_MAX; }();
     const bool sparse_br1_ok = tuning_params.block_rows == 1 && gqa_ratio == 1 && N <= sparse_br1_maxn;
-    const bool use_sparse = !disable_sparse && n_kv_max > 0 && mask &&
+    const bool use_sparse = (sel_idx != nullptr || !disable_sparse) && n_kv_max > 0 && mask &&
                             max_bias == 0.0f && logit_softcap == 0.0f &&
                             (tuning_params.path != FA_COOPMAT2 || (sparse_gather_aligned(k) && sparse_gather_aligned(v))) &&
                             nem0 == KV &&
-                            (int64_t)KV >= std::max<int64_t>(4096, min_ratio * (int64_t)n_kv_max) &&
+                            (sel_idx != nullptr || sparse_force || (int64_t)KV >= std::max<int64_t>(4096, min_ratio * (int64_t)n_kv_max)) &&
                             (gqa_ratio > 1 || (tuning_params.path == FA_SCALAR && (N == 1 || sparse_br1_ok)));
+    if (sel_idx && !use_sparse) {
+        GGML_ABORT("ggml_vulkan: index-list FA selection, but the sparse path is not available (N=%u KV=%u n_kv_max=%d gqa=%u path=%d)",
+                   N, KV, n_kv_max, gqa_ratio, (int) tuning_params.path);
+    }
 
     const uint32_t q_stride = (uint32_t)(nbq1 / ggml_type_size(q->type));
     const uint32_t q_stride_eff = gqa_ratio > 1 ? (uint32_t)(nbq2 / ggml_type_size(q->type)) : q_stride;
@@ -9466,7 +9560,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     bool xe_fa_opt = false;
     bool xe_fa_use_2phases = false;
     bool xe_fa_supported_platform = vk_dev->xe_fa_support && vk_dev->properties.deviceID != 0xFD80 && vk_dev->properties.deviceID != 0xFD81;
-    bool xe_fa_supported_usage = neq0 % 32 == 0 && nev0 % 16 == 0 && mask != nullptr && !use_sparse && max_bias == 0.0f && logit_softcap == 0.0f &&
+    bool xe_fa_supported_usage = sel_idx == nullptr && neq0 % 32 == 0 && nev0 % 16 == 0 && mask != nullptr && !use_sparse && max_bias == 0.0f && logit_softcap == 0.0f &&
                                  tensor_aligned_with(k, 16u) && tensor_aligned_with(v, 16u);
     bool xe_fa_supported_dtype = q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16 &&
                                  mask != nullptr && mask->type == GGML_TYPE_F16;
@@ -9661,9 +9755,13 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         ? ctx->device->pipeline_fa_sparse_compact_subgroup
         : ctx->device->pipeline_fa_sparse_compact;
     if (use_sparse) {
-        ggml_pipeline_request_descriptor_sets(ctx, sparse_compact_pipeline, 1);
-        if (ctx->prealloc_size_y < sparse_idx_size) {
-            ctx->prealloc_size_y = sparse_idx_size;
+        ggml_pipeline_request_descriptor_sets(ctx, (sel_idx && !sel_cmp) ? ctx->device->pipeline_fa_sparse_from_sel : sparse_compact_pipeline, 1);
+        if (sel_cmp) {
+            ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_fa_sparse_from_sel, 1);
+            ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_fa_sparse_cmp, 1);
+        }
+        if (ctx->prealloc_size_y < sparse_idx_size * (sel_cmp ? 2 : 1)) {
+            ctx->prealloc_size_y = sparse_idx_size * (sel_cmp ? 2 : 1);
             ggml_vk_preallocate_buffers(ctx, subctx);
         }
         if (ctx->prealloc_y_need_sync) {
@@ -9680,7 +9778,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     vk_subbuffer k_buf = ggml_vk_tensor_subbuffer(ctx, k);
     vk_subbuffer v_buf = ggml_vk_tensor_subbuffer(ctx, v);
     vk_subbuffer dst_buf = ggml_vk_tensor_subbuffer(ctx, dst);
-    vk_subbuffer mask_buf = mask ? ggml_vk_tensor_subbuffer(ctx, mask) : q_buf;
+    vk_subbuffer mask_buf = (mask && (!sel_idx || sel_cmp)) ? ggml_vk_tensor_subbuffer(ctx, mask) : q_buf;
     vk_subbuffer sinks_buf = sinks ? ggml_vk_tensor_subbuffer(ctx, sinks) : q_buf;
     vk_subbuffer mask_opt_buf = use_mask_opt ? ggml_vk_subbuffer(ctx, ctx->prealloc_y, 0) : q_buf;
     vk_subbuffer sparse_buf = use_sparse ? ggml_vk_subbuffer(ctx, ctx->prealloc_y, 0) : q_buf;
@@ -9746,7 +9844,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         v_buf = v_dst;
     }
 
-    uint32_t mask_n_head_log2 = ((sinks != nullptr) << 24) | n_head_log2;
+    uint32_t mask_n_head_log2 = ((sinks != nullptr) << 24) | ((sel_idx != nullptr && !sel_cmp) << 25) | n_head_log2;
 
     if (use_mask_opt)
     {
@@ -9771,7 +9869,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     static const uint32_t mla_skip = [] { const char * e = getenv("GGML_VK_MLA_SPARSE_SKIP"); return e ? (uint32_t) atoi(e) : 0u; }();
     // GGML_VK_MLA_SPARSE_V=1: the v1 kernels (one workgroup per 64 keys / 64 columns); default v2
     static const uint32_t mla_ver = [] { const char * e = getenv("GGML_VK_MLA_SPARSE_V"); return e ? (uint32_t) atoi(e) : 2u; }();
-    const bool mla_shape_ok = use_sparse && nek2 == 1 && nev2 == 1 && neq2 == 64 && neq3 == 1 && nek3 == 1 && nem2 <= 1 && nem3 <= 1 &&
+    const bool mla_shape_ok = sel_idx == nullptr && use_sparse && nek2 == 1 && nev2 == 1 && neq2 == 64 && neq3 == 1 && nek3 == 1 && nem2 <= 1 && nem3 <= 1 &&
                               k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16 && !use_dequant_kv && !sinks &&
                               HSK % 64 == 0 && HSV % 64 == 0 && ggml_is_contiguous(dst) &&
                               nbq1 % 16 == 0 && nbq2 % 16 == 0 && nbk1 % 8 == 0 && nbv1 % 8 == 0 &&
@@ -9896,6 +9994,18 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         ctx->prealloc_y_need_sync = true;
         return;
     }
+    if (use_sparse && sel_idx && !sel_cmp) {
+        GGML_ASSERT(sel_idx->ne[0] <= 4096 && sel_idx->ne[0] <= n_kv_max);
+        GGML_ASSERT((int64_t) nem1 * nem3 == ggml_nrows(sel_idx) && nem2 == 1);
+        const vk_op_fa_sparse_from_sel_push_constants ss_pc = {
+            (uint32_t) sel_idx->ne[0], (uint32_t) n_kv_max, KV, nem1,
+            (uint32_t) (sel_idx->nb[1] / sizeof(int32_t)), (uint32_t) (sel_live->nb[1] / sizeof(float)),
+        };
+        ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_fa_sparse_from_sel,
+                                  { ggml_vk_tensor_subbuffer(ctx, sel_idx), ggml_vk_tensor_subbuffer(ctx, sel_live), sparse_buf }, ss_pc,
+                                  { nem1, 1, nem3 });
+        ggml_vk_sync_buffers(ctx, subctx);
+    } else
     if (use_sparse && !(mla_skip & 16))
     {
         const vk_op_flash_attn_sparse_compact_push_constants sc_pc = {
@@ -9912,12 +10022,36 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                                   { mask_buf, sparse_buf }, sc_pc,
                                   { nem1, nem2, nem3 });
         ggml_vk_sync_buffers(ctx, subctx);
+        if (sel_cmp) {
+            GGML_ASSERT(sel_idx->ne[0] <= 4096 && sel_idx->ne[0] <= n_kv_max);
+            GGML_ASSERT((int64_t) nem1 * nem3 == ggml_nrows(sel_idx) && nem2 <= 1);
+            vk_subbuffer sparse_buf2 = ggml_vk_subbuffer(ctx, ctx->prealloc_y, sparse_idx_size);
+            const vk_op_fa_sparse_from_sel_push_constants ss_pc = {
+                (uint32_t) sel_idx->ne[0], (uint32_t) n_kv_max, KV, nem1,
+                (uint32_t) (sel_idx->nb[1] / sizeof(int32_t)), (uint32_t) (sel_live->nb[1] / sizeof(float)),
+            };
+            ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_fa_sparse_from_sel,
+                                      { ggml_vk_tensor_subbuffer(ctx, sel_idx), ggml_vk_tensor_subbuffer(ctx, sel_live), sparse_buf2 }, ss_pc,
+                                      { nem1, 1, nem3 });
+            ggml_vk_sync_buffers(ctx, subctx);
+            vk_buffer cbuf = ggml_vk_sel_cmp_buf(ctx->device);
+            const vk_op_fa_sparse_cmp_push_constants cmp_pc = { (uint32_t) n_kv_max, nem1 };
+            ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_fa_sparse_cmp,
+                                      { sparse_buf, sparse_buf2, ggml_vk_subbuffer(ctx, cbuf, 0) }, cmp_pc,
+                                      { nem1, nem2 * nem3, 1 });
+            ggml_vk_sync_buffers(ctx, subctx);
+            ggml_vk_sel_cmp_report(ctx->device, cbuf);
+        }
     }
 
     // Sparse MLA on cooperative matrices (mla_sparse.comp): every selected key is read once per token for all 64 heads
     // instead of once per (token, head). 64 query heads on one f16 latent KV head, no sinks / ALiBi / softcap.
     static const bool mla_dbg = getenv("GGML_VK_MLA_SPARSE_DEBUG") != nullptr;
-    const bool use_mla_sparse = use_sparse && ctx->device->pipeline_mla_sparse[0] != nullptr &&
+    // index-list selection: MLA v1 (f16 probabilities) only where the dense path would use it too, i.e. KV large against the
+    // selection; short contexts take the generic sparse FA (f32 accumulation) - the quality guard vs Q8_0 at 512-token chunks
+    // was 0.0761 / 92.34 % with v1 everywhere (production 0.0744 / 92.71 %)
+    const bool sel_mla_ok = sel_idx == nullptr || (!sel_cmp && (int64_t) KV >= std::max<int64_t>(4096, min_ratio * (int64_t) n_kv_max));
+    const bool use_mla_sparse = sel_mla_ok && use_sparse && ctx->device->pipeline_mla_sparse[0] != nullptr &&
                                 nek2 == 1 && nev2 == 1 && neq2 == 64 && neq3 == 1 && nek3 == 1 && nem2 <= 1 && nem3 <= 1 &&
                                 k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16 && !use_dequant_kv && !sinks &&
                                 HSK % 64 == 0 && HSV % 64 == 0 && ggml_is_contiguous(dst) &&
@@ -9960,7 +10094,9 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         vk_subbuffer q_b = ggml_vk_tensor_subbuffer(ctx, q);
         vk_subbuffer k_b = ggml_vk_tensor_subbuffer(ctx, k);
         vk_subbuffer v_b = ggml_vk_tensor_subbuffer(ctx, v);
-        vk_subbuffer m_b = ggml_vk_tensor_subbuffer(ctx, mask);
+        // index-list selection: the list is in prealloc_y already (fa_sparse_from_sel), the mask is a zero row
+        vk_subbuffer m_b = (sel_idx && !sel_cmp) ? ggml_vk_sel_zero_row(ctx, KV) : ggml_vk_tensor_subbuffer(ctx, mask);
+        const uint32_t m_row = (sel_idx && !sel_cmp) ? 0u : (uint32_t) (mask->nb[1] / 2);
         vk_subbuffer d_b = ggml_vk_tensor_subbuffer(ctx, dst);
         vk_subbuffer ix_b = ggml_vk_subbuffer(ctx, ctx->prealloc_y, 0);
         const uint32_t wg = ctx->device->mla_sparse_wg;
@@ -9969,7 +10105,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
             const vk_op_mla_sparse_push_constants pc = {
                 nc, t0, n_kv, n_kv_pad, HSK, HSV,
                 (uint32_t) (nbq1 / 4), (uint32_t) (nbq2 / 4), (uint32_t) (nbk1 / 2), (uint32_t) (nbv1 / 2),
-                (uint32_t) (mask->nb[1] / 2), ks,
+                m_row, ks,
                 0u, (uint32_t) (s_bytes / 4), (uint32_t) ((s_bytes + p_bytes) / 4), scale };
             if (t0 > 0) {
                 ggml_vk_sync_buffers(ctx, subctx);
@@ -14065,6 +14201,9 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
             }
         }
 
+        // GGML_VK_SYNC_ALL=1 (7 Nov 2026): a barrier before every node (race hunting)
+        static const bool sync_all = [] { const char * e = getenv("GGML_VK_SYNC_ALL"); return e && atoi(e) != 0; }();
+        need_sync = need_sync || sync_all;
         if (need_sync) {
             if (vk_enable_sync_logger) {
                 std::cerr <<  "sync" << std::endl;

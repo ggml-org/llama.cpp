@@ -1,0 +1,43 @@
+#version 450
+
+// Debug (GLM5N_SEL_FA=2, 7 Nov 2026): compare the sparse FA list compacted from the dense mask (A) with the list built
+// from the index-list selection (B), row by row. C: [0] rows, [1] mismatching rows, [2] first-mismatch claim,
+// [3] row, [4] position, [5] A value, [6] B value, [7] live entries in A, [8] live entries in B.
+
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+layout (binding = 0) readonly buffer A {int a[];};
+layout (binding = 1) readonly buffer B {int b[];};
+layout (binding = 2) buffer C {uint c[];};
+
+layout (push_constant) uniform parameter {
+    uint n_kv_max;
+    uint nem1;
+} p;
+
+void main() {
+    const uint row  = gl_WorkGroupID.y * p.nem1 + gl_WorkGroupID.x;
+    const uint base = row * p.n_kv_max;
+    uint na = 0;
+    uint nb = 0;
+    int  bad = -1;
+    for (uint i = 0; i < p.n_kv_max; ++i) {
+        const int x = a[base + i];
+        const int y = b[base + i];
+        if (x >= 0) { na++; }
+        if (y >= 0) { nb++; }
+        if (bad < 0 && x != y) { bad = int(i); }
+    }
+    atomicAdd(c[0], 1u);
+    if (bad >= 0) {
+        atomicAdd(c[1], 1u);
+        if (atomicAdd(c[2], 1u) == 0u) {
+            c[3] = row;
+            c[4] = uint(bad);
+            c[5] = uint(a[base + uint(bad)]);
+            c[6] = uint(b[base + uint(bad)]);
+            c[7] = na;
+            c[8] = nb;
+        }
+    }
+}

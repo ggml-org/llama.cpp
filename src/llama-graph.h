@@ -1072,6 +1072,11 @@ struct llm_graph_context {
 
     ggml_backend_t backend_cpu; // TODO: needed by build_attn_mha, figure out a way to remove?
 
+    // sparse selection for the next build_attn_mha (ggml_flash_attn_ext_set_sel), set and cleared by the model graph
+    mutable ggml_tensor * fa_sel_idx  = nullptr;
+    mutable ggml_tensor * fa_sel_live = nullptr;
+    mutable ggml_tensor * fa_cmp_sel  = nullptr; // GLM5N_SEL_FA=2: index list kept next to the dense mask
+
     const llama_adapter_cvec     * cvec;
     const llama_adapter_loras    * loras;
     const llama_memory_context_i * mctx;

@@ -1,0 +1,94 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : enable
+
+// Sparse FA index list from an explicit selection (GLM5N_SEL_FA, 7 Nov 2026).
+// One workgroup per query row (token): keep the live in-range key cells of the row's selection, sort them ascending
+// (bitonic, in shared memory) and write the same layout as flash_attn_sparse_compact.comp: n_kv_max ints, -1 padded,
+// ascending KV order, so the attention that follows accumulates in the same order as with the dense mask.
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+layout(constant_id = 0) const uint BLOCK_SIZE = 256;
+
+layout (binding = 0) readonly  buffer S {int   data_s[];}; // selection  [n_sel, rows] key cells
+layout (binding = 1) readonly  buffer L {float data_l[];}; // live flags [n_sel, rows] 0 = live, -inf = dead
+layout (binding = 2) writeonly buffer I {int   data_i[];}; // [n_kv_max] per row
+
+layout (push_constant) uniform parameter {
+    uint n_sel;
+    uint n_kv_max;
+    uint KV;
+    uint nem1;
+    uint s_row;
+    uint l_row;
+} p;
+
+#define NMAX 4096
+#define NONE 0xFFFFFFFFu
+shared uint keys[NMAX];
+shared uint dups[NMAX];
+
+void bitonic_sort(const uint n, const uint tid) {
+    for (uint k = 2; k <= n; k <<= 1) {
+        for (uint j = k >> 1; j > 0; j >>= 1) {
+            for (uint i = tid; i < n; i += BLOCK_SIZE) {
+                const uint ixj = i ^ j;
+                if (ixj > i) {
+                    const uint a = keys[i];
+                    const uint b = keys[ixj];
+                    const bool asc = (i & k) == 0;
+                    if (asc ? (a > b) : (a < b)) {
+                        keys[i]   = b;
+                        keys[ixj] = a;
+                    }
+                }
+            }
+            barrier();
+        }
+    }
+}
+
+void main() {
+    const uint row = gl_WorkGroupID.z * p.nem1 + gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationID.x;
+
+    uint n = 1;
+    while (n < p.n_sel) {
+        n <<= 1;
+    }
+
+    for (uint i = tid; i < n; i += BLOCK_SIZE) {
+        uint key = NONE;
+        if (i < p.n_sel) {
+            const int   ix = data_s[row * p.s_row + i];
+            const float lv = data_l[row * p.l_row + i];
+            if (ix >= 0 && uint(ix) < p.KV && !isinf(lv) && !isnan(lv)) {
+                key = uint(ix);
+            }
+        }
+        keys[i] = key;
+    }
+    barrier();
+
+    bitonic_sort(n, tid);
+
+    // A cell selected twice (tied pools from the top-k) is one finite entry in the dense mask the scatter builds:
+    // drop the repeats, then sort again so they move to the end.
+    for (uint i = tid; i < n; i += BLOCK_SIZE) {
+        dups[i] = (i > 0 && keys[i] != NONE && keys[i] == keys[i - 1]) ? 1u : 0u;
+    }
+    barrier();
+    for (uint i = tid; i < n; i += BLOCK_SIZE) {
+        if (dups[i] != 0u) {
+            keys[i] = NONE;
+        }
+    }
+    barrier();
+    bitonic_sort(n, tid);
+
+    const uint out_base = row * p.n_kv_max;
+    for (uint i = tid; i < p.n_kv_max; i += BLOCK_SIZE) {
+        const uint key = i < n ? keys[i] : NONE;
+        data_i[out_base + i] = key == NONE ? -1 : int(key);
+    }
+}

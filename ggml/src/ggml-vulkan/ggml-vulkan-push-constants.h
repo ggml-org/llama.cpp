@@ -951,6 +951,20 @@ struct vk_op_mla2_push_constants {
     float    scale;
 };
 
+struct vk_op_fa_sparse_cmp_push_constants {
+    uint32_t n_kv_max;
+    uint32_t nem1;
+};
+
+struct vk_op_fa_sparse_from_sel_push_constants {
+    uint32_t n_sel;
+    uint32_t n_kv_max;
+    uint32_t KV;
+    uint32_t nem1;
+    uint32_t s_row;
+    uint32_t l_row;
+};
+
 struct vk_op_flash_attn_sparse_compact_push_constants {
     uint32_t KV;
     uint32_t nem1;
