@@ -258,6 +258,7 @@ public:
     ggml_tensor * pool_cells    = nullptr; // I32     [n_pool]         cell caching each pool's pooled key
     ggml_tensor * pool_idxs     = nullptr; // I32     [kpool, n_pool]  member cells per pool, n_kv sentinel for the padded pools
     ggml_tensor * pool_mask     = nullptr; // F32/F16 [n_pool, n_tokens]
+    std::vector<ggml_tensor *> pool_mask_views; // GLM5N_LID_CHUNK slices, shared by every layer of this graph
     ggml_tensor * tail_idxs     = nullptr; // I32     [kpool - 1, n_tokens]
     ggml_tensor * sel_mask      = nullptr; // F32     [n_sel, 1, 1, n_tokens] 0 for live selection slots, -inf for dead ones
     // n_new is never below 1, see build_inp_kpool
@@ -984,8 +985,18 @@ ggml_tensor * llama_model_glm5_next::graph::build_kpool_select(
                 const int64_t nt = std::min<int64_t>(lid_chunk, n_tokens - t0);
                 ggml_tensor * q_c = ggml_view_3d(ctx0, iq, iq->ne[0], iq->ne[1], nt, iq->nb[1], iq->nb[2], t0*iq->nb[2]);
                 ggml_tensor * w_c = ggml_view_2d(ctx0, weights, weights->ne[0], nt, weights->nb[1], t0*weights->nb[1]);
-                ggml_tensor * m_c = ggml_view_2d(ctx0, inp_kpool->pool_mask, inp_kpool->pool_mask->ne[0], nt,
-                                                 inp_kpool->pool_mask->nb[1], t0*inp_kpool->pool_mask->nb[1]);
+                // one view per slice for the whole graph: the scheduler copies each distinct view of this host input to the
+                // GPU, so per-layer views made 10 copies per slice (10 GiB on the Radeon at 1 x 1M)
+                auto & mv_cache = inp_kpool->pool_mask_views;
+                const size_t ci = (size_t) (t0 / lid_chunk);
+                if (mv_cache.size() <= ci) {
+                    mv_cache.resize(ci + 1, nullptr);
+                }
+                if (mv_cache[ci] == nullptr) {
+                    mv_cache[ci] = ggml_view_2d(ctx0, inp_kpool->pool_mask, inp_kpool->pool_mask->ne[0], nt,
+                                                inp_kpool->pool_mask->nb[1], t0*inp_kpool->pool_mask->nb[1]);
+                }
+                ggml_tensor * m_c = mv_cache[ci];
                 ggml_tensor * s_c = ggml_lightning_indexer(ctx0, q_c, pooled, w_c, m_c);
                 res->add_fused_node({LLM_FUSED_OP_LIGHTNING_INDEXER, s_c, il});
                 cb(s_c, "indexer_score", il);
