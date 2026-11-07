@@ -623,8 +623,12 @@ bool ggml_vk_buffer_write_async(vk_context subctx, vk_buffer& dst, size_t offset
 
 void ggml_vk_buffer_write_2d(vk_buffer& dst, size_t offset, const void * src, size_t spitch, size_t dpitch, size_t width, size_t height) {
     VK_LOG_DEBUG("ggml_vk_buffer_write_2d(" << width << ", " << height << ")");
-    // Buffer is already mapped
-    if(dst->memory_property_flags & vk::MemoryPropertyFlagBits::eHostVisible) {
+    // Buffer is already mapped. On a discrete GPU behind a slow link (USB4) a CPU memcpy through the BAR is slow
+    // (Arc Pro B65 eGPU over USB4: ~1.0 GB/s, linear, vs the GPU's own DMA); GGML_VK_BAR_WRITE=0 sends discrete-GPU writes through the
+    // staging buffer + copyBuffer instead (6 Nov 2026, I12). Integrated GPUs keep the memcpy.
+    // Writes up to 64 KiB keep the memcpy (a GPU copy costs a submission, ~50 us).
+    static const bool bar_write = [] { const char * e = getenv("GGML_VK_BAR_WRITE"); return !e || atoi(e) != 0; }();
+    if((dst->memory_property_flags & vk::MemoryPropertyFlagBits::eHostVisible) && (bar_write || dst->device->uma || width * height <= 65536)) {
         GGML_ASSERT(dst->memory_property_flags & vk::MemoryPropertyFlagBits::eHostCoherent);
 
         if (width == spitch && width == dpitch) {
