@@ -973,8 +973,36 @@ ggml_tensor * llama_model_glm5_next::graph::build_kpool_select(
         weights = ggml_scale(ctx0, weights, 1.0f / sqrtf(float(n_embd_indexer * n_indexer_head)));
         cb(weights, "indexer_weights", il);
 
+        // GLM5N_LID_CHUNK=<tokens> (7 Nov 2026): score and select in token slices; every token's score row and top-k are
+        // independent, so the result is the same, and only one slice of the f32 [n_pool, n_tokens] score is alive
+        // (1 GiB per GPU at 2 x 256K with 2048-token ubatches -> 256 MiB with 512-token slices).
+        static const int64_t lid_chunk = [] { const char * e = getenv("GLM5N_LID_CHUNK"); return e ? (int64_t) atoll(e) : (int64_t) 0; }();
+        const int64_t n_top_pool_c = std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool);
+        ggml_tensor * top_k_chunked = nullptr;
+        if (cparams.fused_lid && lid_chunk > 0 && n_tokens > lid_chunk) {
+            for (int64_t t0 = 0; t0 < n_tokens; t0 += lid_chunk) {
+                const int64_t nt = std::min<int64_t>(lid_chunk, n_tokens - t0);
+                ggml_tensor * q_c = ggml_view_3d(ctx0, iq, iq->ne[0], iq->ne[1], nt, iq->nb[1], iq->nb[2], t0*iq->nb[2]);
+                ggml_tensor * w_c = ggml_view_2d(ctx0, weights, weights->ne[0], nt, weights->nb[1], t0*weights->nb[1]);
+                ggml_tensor * m_c = ggml_view_2d(ctx0, inp_kpool->pool_mask, inp_kpool->pool_mask->ne[0], nt,
+                                                 inp_kpool->pool_mask->nb[1], t0*inp_kpool->pool_mask->nb[1]);
+                ggml_tensor * s_c = ggml_lightning_indexer(ctx0, q_c, pooled, w_c, m_c);
+                res->add_fused_node({LLM_FUSED_OP_LIGHTNING_INDEXER, s_c, il});
+                cb(s_c, "indexer_score", il);
+                ggml_tensor * tk = ggml_top_k(ctx0, s_c, n_top_pool_c); // [n_top_pool, nt], UNORDERED
+                ggml_tensor * ss = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, s_c, 1, n_pool, nt), tk);
+                ggml_tensor * so = ggml_argsort(ctx0, ggml_reshape_2d(ctx0, ss, n_top_pool_c, nt), GGML_SORT_ORDER_DESC);
+                ggml_tensor * tf = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, ggml_cast(ctx0, tk, GGML_TYPE_F32), 1, n_top_pool_c, nt), so);
+                tf = ggml_reshape_2d(ctx0, tf, n_top_pool_c, nt);
+                top_k_chunked = top_k_chunked ? ggml_concat(ctx0, top_k_chunked, tf, 1) : tf;
+            }
+            top_k_chunked = ggml_cast(ctx0, ggml_cont(ctx0, top_k_chunked), GGML_TYPE_I32);
+        }
+
         ggml_tensor * score = nullptr;
-        if (cparams.fused_lid) {
+        if (top_k_chunked) {
+            // scored and selected above
+        } else if (cparams.fused_lid) {
             score = ggml_lightning_indexer(ctx0, iq, pooled, weights, inp_kpool->pool_mask);
             res->add_fused_node({LLM_FUSED_OP_LIGHTNING_INDEXER, score, il});
         } else {
@@ -989,10 +1017,14 @@ ggml_tensor * llama_model_glm5_next::graph::build_kpool_select(
             score = ggml_cont(ctx0, ggml_permute(ctx0, score, 2, 1, 0, 3)); // [n_pool, n_tokens, 1]
             score = ggml_add(ctx0, score, inp_kpool->pool_mask);
         }
+        const int64_t n_top_pool = n_top_pool_c;
+        ggml_tensor * top_k = nullptr;
+        if (top_k_chunked) {
+            top_k = top_k_chunked;
+        } else {
         cb(score, "indexer_score", il);
 
-        const int64_t n_top_pool = std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool);
-        ggml_tensor * top_k = ggml_top_k(ctx0, score, n_top_pool); // [n_top_pool, n_tokens], UNORDERED
+        top_k = ggml_top_k(ctx0, score, n_top_pool); // [n_top_pool, n_tokens], UNORDERED
 
         // keep the cells of the live picked pools and the tail, -inf elsewhere
         // all retained cells are in the token's sequence, so the kq_mask is not needed
@@ -1017,6 +1049,7 @@ ggml_tensor * llama_model_glm5_next::graph::build_kpool_select(
         top_k = ggml_get_rows(ctx0,
                 ggml_reshape_3d(ctx0, ggml_cast(ctx0, top_k, GGML_TYPE_F32), 1, n_top_pool, n_tokens), sel_order);
         top_k = ggml_cast(ctx0, ggml_cont(ctx0, ggml_reshape_2d(ctx0, top_k, n_top_pool, n_tokens)), GGML_TYPE_I32);
+        }
         cb(top_k, "indexer_top_k", il);
 
         sel_idx = ggml_get_rows(ctx0, inp_kpool->pool_idxs,
