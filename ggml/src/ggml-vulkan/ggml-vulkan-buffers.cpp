@@ -1,3 +1,6 @@
+#include <atomic>
+#include <chrono>
+#include <mutex>
 #include "ggml-vulkan-common.h"
 
 #include <cstdint>
@@ -630,6 +633,28 @@ void ggml_vk_buffer_write_2d(vk_buffer& dst, size_t offset, const void * src, si
     static const bool bar_write = [] { const char * e = getenv("GGML_VK_BAR_WRITE"); return !e || atoi(e) != 0; }();
     if((dst->memory_property_flags & vk::MemoryPropertyFlagBits::eHostVisible) && (bar_write || dst->device->uma || width * height <= 65536)) {
         GGML_ASSERT(dst->memory_property_flags & vk::MemoryPropertyFlagBits::eHostCoherent);
+        // GGML_VK_BAR_STATS=1: count CPU writes through a discrete GPU's BAR (calls and bytes by size class, time in memcpy), printed at exit
+        static const bool bar_stats = [] { const char * e = getenv("GGML_VK_BAR_STATS"); return e && atoi(e) != 0; }();
+        if (bar_stats && !dst->device->uma) {
+            static std::atomic<uint64_t> st[5];   // bytes small, calls small, bytes large, calls large, total us
+            static std::once_flag once;
+            std::call_once(once, [] { atexit([] {
+                fprintf(stderr, "ggml_vulkan: BAR writes: <=64 KiB %llu calls %.1f MB, >64 KiB %llu calls %.1f MB, %.1f ms in memcpy\n",
+                        (unsigned long long) st[1].load(), st[0].load() / 1e6, (unsigned long long) st[3].load(), st[2].load() / 1e6, st[4].load() / 1e3);
+            }); });
+            const size_t nb = width * height;
+            st[nb <= 65536 ? 0 : 2] += nb; st[nb <= 65536 ? 1 : 3]++;
+            const auto t0 = std::chrono::steady_clock::now();
+            if (width == spitch && width == dpitch) {
+                memcpy((uint8_t *)dst->ptr + offset, src, width * height);
+            } else {
+                for (size_t i = 0; i < height; i++) {
+                    memcpy((uint8_t *)dst->ptr + offset + i * dpitch, (const uint8_t *) src + i * spitch, width);
+                }
+            }
+            st[4] += std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
+            return;
+        }
 
         if (width == spitch && width == dpitch) {
             memcpy((uint8_t *)dst->ptr + offset, src, width * height);
