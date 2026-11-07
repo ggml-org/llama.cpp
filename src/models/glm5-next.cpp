@@ -284,7 +284,15 @@ llama_model_glm5_next::llm_graph_input_kpool * llama_model_glm5_next::graph::bui
     const uint32_t n_kv   = mctx_idx->get_n_kv();
     // a ubatch that completes no pool still builds one dummy entry, so the graph does not
     // change shape every kpool tokens
-    const uint32_t n_new = std::max(mctx_hyb->get_n_kpool_new(), 1u);
+    uint32_t n_new = std::max(mctx_hyb->get_n_kpool_new(), 1u);
+    // 7 Nov 2026: the reservation context counts every pool of the cache as new (131,072 at 2 x 256K), which sized the
+    // pooling ops (GET_ROWS [256, 524288] 512 MiB, SOFT_MAX / ADD / CONT 256 MiB each) for a case a real ubatch never
+    // reaches: a ubatch completes at most n_tokens/kpool + 1 pools per sequence (the same bound the runtime pads to).
+    // ggml-alloc still grows the buffer if one ever needs more. GLM5N_KPOOL_RESERVE_FULL=1 keeps the full reservation.
+    static const bool reserve_full = [] { const char * e = getenv("GLM5N_KPOOL_RESERVE_FULL"); return e && atoi(e) != 0; }();
+    if (mctx_hyb->get_kpool_reserve() && !reserve_full) {
+        n_new = std::min<uint32_t>(n_new, std::max<uint32_t>(1u, (uint32_t) n_tokens / (uint32_t) kpool + cparams.n_seq_max));
+    }
 
     // the fused lightning indexer wants an f16 mask
     const auto type_mask = cparams.fused_lid ? GGML_TYPE_F16 : GGML_TYPE_F32;
