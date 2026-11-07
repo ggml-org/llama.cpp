@@ -930,3 +930,68 @@ def test_prompt_cache_used_when_slot_holds_a_shorter_prefix():
     n_reuse, n_cached = completion_cached(PROMPT_LONG, id_slot=1)
     assert n_cached == n_cold - n_reuse
     assert n_reuse < n_cold - n_short
+
+
+@pytest.mark.parametrize("prompt,expected_status,expected_error_type", [
+    # Valid
+    ([1], 200, None),
+    ([1, 2, 3], 200, None),
+    ([1, "hello", 2], 200, None),
+    (["HeLlO 世界! 🎉, [Thi$ shou1d_be-\"valid\'..}"], 200, None),
+    # Invalid: negative (except -1)
+    ([1, -5], 400, "invalid_prompt"),
+    # Invalid: token ID out of vocabulary
+    ([99999999], 400, "invalid_prompt"),
+    # Invalid: LLAMA_TOKEN_NULL (-1) without media chunk
+    ([1, -1], 400, "invalid_prompt"),
+    # Invalid: float
+    ([2.5, 1], 400, "invalid_prompt"),
+    ([1, "x", 2.0], 400, "invalid_prompt"),
+    # Invalid: bool
+    ([False], 400, "invalid_prompt"),
+    ([1, "x", True], 400, "invalid_prompt"),
+    # Invalid: null
+    ([None], 400, "invalid_prompt"),
+    ([1, "x", None], 400, "invalid_prompt"),
+    # Invalid: int32 overflow
+    ([1, 4294967297], 400, "invalid_prompt"),
+    # Invalid: uint64 max - must not overflow to -1 (valid)
+    ([18446744073709551615], 400, "invalid_prompt"),
+])
+def test_token_validation(prompt, expected_status, expected_error_type):
+    """
+    POST /v1/completions with integer-array prompt must reject negative,
+    out-of-vocabulary, or non-integer token IDs with HTTP 400 and
+    error.type "invalid_prompt".
+    """
+    global server
+    server.start()
+    res = server.make_request("POST", "/v1/completions", data={
+        "prompt": prompt,
+        "max_tokens": 1,
+    })
+    assert res.status_code == expected_status
+    if expected_error_type:
+        assert "error" in res.body
+        assert res.body["error"]["type"] == expected_error_type
+        # uint64 max: verify error message to confirm proper bounds checking
+        # vs. silent wrap-around to -1 (LLAMA_TOKEN_NULL) which would trigger "Invalid token IDs"
+        if 18446744073709551615 in prompt:
+            assert "Token ID out of int32 range: 18446744073709551615" in res.body["error"]["message"]
+
+
+@pytest.mark.parametrize("data,expected_error_type", [
+    ({"prompt": "hello", "temperature": "hot"}, "invalid_request_error"),
+    ({"prompt": "hello", "top_k": "many"}, "invalid_request_error"),
+    ({}, "invalid_request_error"),
+    ({"prompt": []}, "invalid_prompt"),  # Empty array
+    ({"prompt": {"prompt_string": 123}}, "invalid_prompt"),  # Non-string prompt_string
+    ({"prompt": {"prompt_string": "test", "multimodal_data": []}}, "invalid_prompt"),  # Multimodal on non-multimodal model
+])
+def test_invalid_request_params(data, expected_error_type):
+    """Invalid request parameters should return 400 with correct error type."""
+    global server
+    server.start()
+    res = server.make_request("POST", "/v1/completions", data=data)
+    assert res.status_code == 400
+    assert res.body["error"]["type"] == expected_error_type
