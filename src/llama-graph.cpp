@@ -838,7 +838,15 @@ void llm_graph_input_attn_k_dsa::set_input(const llama_ubatch * ubatch) {
 
     mctx->get_lid()->set_input_k_idxs(self_k_idxs_lid, ubatch);
 
-    mctx->get_lid()->set_input_attn_mask(self_attn_mask_lid, ubatch, cparams.causal_attn);
+    if (forced_keys) {
+        // the mask has no buffer when the graph does not compute the indexer scores
+        if (self_attn_mask_lid.raw->buffer) {
+            mctx->get_lid()->set_input_attn_mask_forced_keys(self_attn_mask_lid.raw, ubatch, cparams.causal_attn,
+                    hparams.indexer_init_tokens, hparams.indexer_local_tokens);
+        }
+    } else {
+        mctx->get_lid()->set_input_attn_mask(self_attn_mask_lid, ubatch, cparams.causal_attn);
+    }
 }
 
 bool llm_graph_input_attn_k_dsa::can_reuse(const llm_graph_params & params) {
@@ -3750,12 +3758,14 @@ ggml_tensor * llm_graph_context::build_attn(
 
     // top_k indexes the cells, and the indexer mask of the same type is built the same way
     // let's use it, so when no other layer reads the MLA mask is not allocated
+    // an indexer mask with forced keys carries a +inf bias, so it cannot be reused here
     ggml_tensor * kq_mask = inp->self_attn_mask_mla.raw;
-    if (inp->self_attn_mask_lid.raw->type == kq_mask->type) {
+    if (!inp->forced_keys && inp->self_attn_mask_lid.raw->type == kq_mask->type) {
         kq_mask = inp->self_attn_mask_lid.raw;
     }
 
-    ggml_tensor * kq_mask_top_k = build_top_k_mask(kq_mask, top_k, il);
+    // top_k == nullptr: dense attention over every cell, e.g. while n_kv <= indexer top-k
+    ggml_tensor * kq_mask_top_k = top_k ? build_top_k_mask(kq_mask, top_k, il) : kq_mask;
 
     ggml_tensor * q = q_cur;
     ggml_tensor * k = mctx_cur->get_k(ctx0, il);
@@ -3764,7 +3774,7 @@ ggml_tensor * llm_graph_context::build_attn(
     const int64_t n_embd_v = v_cur ? v_cur->ne[0] : v_mla->ne[0];
     ggml_tensor * v = ggml_view_4d(ctx0, k, n_embd_v, k->ne[1], k->ne[2], k->ne[3], k->nb[1], k->nb[2], k->nb[3], 0);
 
-    ggml_tensor * cur = build_attn_mha(q, k, v, kq_mask_top_k, nullptr, kq_b, nullptr, sinks, v_mla, top_k->ne[0], kq_scale, il);
+    ggml_tensor * cur = build_attn_mha(q, k, v, kq_mask_top_k, nullptr, kq_b, nullptr, sinks, v_mla, top_k ? top_k->ne[0] : 0, kq_scale, il);
     cb(cur, "kqv_out", il);
 
     if (wo) {
@@ -4035,6 +4045,7 @@ static std::unique_ptr<llm_graph_input_attn_k_dsa> build_attn_inp_k_dsa_impl(
     const llama_kv_cache_dsa_context * mctx_cur) {
 
     auto inp = std::make_unique<llm_graph_input_attn_k_dsa>(hparams, cparams, mctx_cur);
+    inp->forced_keys = hparams.indexer_init_tokens > 0 || hparams.indexer_local_tokens > 0;
 
     {
         inp->self_k_idxs_mla = mctx_cur->get_mla()->build_input_k_idxs(ctx0, ubatch);
@@ -4045,7 +4056,16 @@ static std::unique_ptr<llm_graph_input_attn_k_dsa> build_attn_inp_k_dsa_impl(
     {
         inp->self_k_idxs_lid = mctx_cur->get_lid()->build_input_k_idxs(ctx0, ubatch);
 
-        inp->self_attn_mask_lid.raw = build_attn_inp_kq_mask(ctx0, mctx_cur->get_lid(), ubatch, cparams, true);
+        // the lightning indexer requires an f16 mask
+        // a mask with forced keys holds a +inf bias, so it stays F32 for the unfused LSA scoring path
+        if (inp->forced_keys) {
+            auto cparams_f32 = cparams;
+            cparams_f32.flash_attn = false;
+
+            inp->self_attn_mask_lid.raw = build_attn_inp_kq_mask(ctx0, mctx_cur->get_lid(), ubatch, cparams_f32);
+        } else {
+            inp->self_attn_mask_lid.raw = build_attn_inp_kq_mask(ctx0, mctx_cur->get_lid(), ubatch, cparams, true);
+        }
 
         inp->self_k_rot_lid = mctx_cur->get_lid()->get_k_rot();
     }

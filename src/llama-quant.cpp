@@ -107,6 +107,16 @@ static bool tensor_name_match_token_embd(const char * tensor_name) {
            std::strcmp(tensor_name, "per_layer_token_embd.weight") == 0;
 }
 
+// the LongCat n-gram embedding tables are only read with GGML_OP_GET_ROWS, so they get no imatrix data
+static bool tensor_name_match_ngram_embd(const char * tensor_name) {
+    return std::strncmp(tensor_name, "ngram_embd.", std::strlen("ngram_embd.")) == 0;
+}
+
+// the LongCat n-gram projections are small MUL_MAT weights that llama-imatrix does not collect (it only collects blk.*)
+static bool tensor_name_match_ngram_proj(const char * tensor_name) {
+    return std::strncmp(tensor_name, "ngram_proj.", std::strlen("ngram_proj.")) == 0;
+}
+
 static bool tensor_name_match_output_weight(const char * tensor_name) {
     return std::strcmp(tensor_name, "output.weight") == 0;
 }
@@ -513,6 +523,8 @@ static double bits_per_weight(ggml_type t) {
     return 8.0 * ggml_type_size(t) / ggml_blck_size(t);
 }
 
+static bool tensor_requires_imatrix(const char * tensor_name, const ggml_type dst_type, const llama_ftype ftype);
+
 // select the target tensor type based on tensor category, ftype, and model arch
 static ggml_type llama_tensor_get_type_impl(quantize_state_impl & qs, ggml_type new_type, const ggml_tensor * tensor, llama_ftype ftype, tensor_category category) {
     const std::string name = ggml_get_name(tensor);
@@ -622,6 +634,13 @@ static ggml_type llama_tensor_get_type_impl(quantize_state_impl & qs, ggml_type 
                 new_type = GGML_TYPE_Q4_K;
             }
         }
+    } else if (tensor_name_match_ngram_embd(name.c_str()) &&
+               (ftype == LLAMA_FTYPE_MOSTLY_IQ2_XXS || ftype == LLAMA_FTYPE_MOSTLY_IQ2_XS ||
+                ftype == LLAMA_FTYPE_MOSTLY_IQ2_S   || ftype == LLAMA_FTYPE_MOSTLY_IQ1_S)) {
+        // the default types of these mixtures need an imatrix, Q2_K does not
+        new_type = GGML_TYPE_Q2_K;
+    } else if (tensor_name_match_ngram_proj(name.c_str()) && tensor_requires_imatrix(name.c_str(), new_type, ftype)) {
+        new_type = GGML_TYPE_Q4_K;
     } else if (ftype == LLAMA_FTYPE_MOSTLY_IQ2_XXS || ftype == LLAMA_FTYPE_MOSTLY_IQ2_XS || ftype == LLAMA_FTYPE_MOSTLY_IQ1_S ||
                ftype == LLAMA_FTYPE_MOSTLY_IQ2_S || ftype == LLAMA_FTYPE_MOSTLY_IQ2_M    || ftype == LLAMA_FTYPE_MOSTLY_IQ1_M) {
         if (category_is_attn_v(category)) {
@@ -3135,6 +3154,10 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
 // imatrix requirement check
 static bool tensor_requires_imatrix(const char * tensor_name, const ggml_type dst_type, const llama_ftype ftype) {
     if (tensor_name_match_token_embd(tensor_name) || tensor_name_match_output_weight(tensor_name)) { return false; }
+    // the types that cannot be quantized without an imatrix at all keep the error
+    if (tensor_name_match_ngram_embd(tensor_name) && !ggml_quantize_requires_imatrix(dst_type)) {
+        return false;
+    }
     switch (dst_type) {
         case GGML_TYPE_IQ3_XXS:
         case GGML_TYPE_IQ2_XXS:
@@ -3451,6 +3474,7 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
             const char * name = metadata[i].name.c_str();
             if (!metadata[i].allows_quantization || unused_kv_tensors.count(metadata[i].name)) { continue; }
             if (tensor_name_match_token_embd(name) || tensor_name_match_output_weight(name)) { continue; }
+            if (tensor_name_match_ngram_embd(name)) { continue; }
             if (!values_data->count(metadata[i].remapped_imatrix_name)) { no_imatrix.push_back(metadata[i].name); }
         }
 
