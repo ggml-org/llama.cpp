@@ -1380,6 +1380,22 @@ void ggml_vec_dot_q5_1_q8_1(int n, float * GGML_RESTRICT s, size_t bs, const voi
     *s = sumf;
 }
 
+#if defined(__ARM_FEATURE_SVE) && defined(__ARM_FEATURE_MATMUL_INT8)
+// Scales of one 2x2 smmla tile, laid out as [y0x0, y0x1, y1x0, y1x1] in every 128-bit segment.
+// The four fp16 scales are packed as [dx0, dx1, dy0, dy1] into every 64-bit lane; idx_dx/idx_dy move the wanted
+// value into the even half of each 32-bit lane, which is the half svcvt_f32_f16 converts.
+static inline svfloat32_t ggml_sve_q8_0_scale_2x2(const block_q8_0 * GGML_RESTRICT x0, const block_q8_0 * GGML_RESTRICT x1,
+                                                  const block_q8_0 * GGML_RESTRICT y0, const block_q8_0 * GGML_RESTRICT y1,
+                                                  svuint16_t idx_dx, svuint16_t idx_dy) {
+    const uint64_t d = (uint64_t) x0->d | ((uint64_t) x1->d << 16) | ((uint64_t) y0->d << 32) | ((uint64_t) y1->d << 48);
+    const svfloat16_t dh = svreinterpret_f16_u64(svdup_n_u64(d));
+
+    return svmul_f32_x(svptrue_b32(),
+                       svcvt_f32_f16_x(svptrue_b32(), svtbl_f16(dh, idx_dx)),
+                       svcvt_f32_f16_x(svptrue_b32(), svtbl_f16(dh, idx_dy)));
+}
+#endif
+
 void ggml_vec_dot_q8_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
     const int qk = QK8_0;
     const int nb = n / qk;
@@ -1397,6 +1413,100 @@ void ggml_vec_dot_q8_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
 
     const block_q8_0 * GGML_RESTRICT x = vx;
     const block_q8_0 * GGML_RESTRICT y = vy;
+
+#if defined(__ARM_FEATURE_SVE) && defined(__ARM_FEATURE_MATMUL_INT8)
+    if (nrc == 2) {
+        const int vector_length = ggml_cpu_get_sve_cnt()*8;
+
+        // other vector lengths fall back to the NEON i8mm path below
+        if (vector_length == 128 || vector_length == 256) {
+            const block_q8_0 * GGML_RESTRICT vx0 = vx;
+            const block_q8_0 * GGML_RESTRICT vx1 = (const block_q8_0 *) ((const uint8_t*)vx + bx);
+            const block_q8_0 * GGML_RESTRICT vy0 = vy;
+            const block_q8_0 * GGML_RESTRICT vy1 = (const block_q8_0 *) ((const uint8_t*)vy + by);
+
+            // svtbl indices for ggml_sve_q8_0_scale_2x2; the 8-entry pattern repeats, so the tables cover VL <= 256
+            static const uint16_t idx_dx_arr[16] = {
+                0, 0, 1, 0, 0, 0, 1, 0,  0, 0, 1, 0, 0, 0, 1, 0,
+            };
+            static const uint16_t idx_dy_arr[16] = {
+                2, 0, 2, 0, 3, 0, 3, 0,  2, 0, 2, 0, 3, 0, 3, 0,
+            };
+            const svuint16_t idx_dx = svld1_u16(svptrue_b16(), idx_dx_arr);
+            const svuint16_t idx_dy = svld1_u16(svptrue_b16(), idx_dy_arr);
+
+            // per-segment partial sums; segments are folded once after the loop
+            svfloat32_t sum = svdup_n_f32(0.0f);
+
+            switch (vector_length) {
+                case 128:
+                    {
+                        const svbool_t pg128_all = svptrue_pat_b8(SV_VL16);
+
+                        for (int i = 0; i < nb; ++i) {
+                            const svint8_t x0_l = svld1_s8(pg128_all, vx0[i].qs);
+                            const svint8_t x0_h = svld1_s8(pg128_all, vx0[i].qs + 16);
+                            const svint8_t x1_l = svld1_s8(pg128_all, vx1[i].qs);
+                            const svint8_t x1_h = svld1_s8(pg128_all, vx1[i].qs + 16);
+
+                            const svint8_t y0_l = svld1_s8(pg128_all, vy0[i].qs);
+                            const svint8_t y0_h = svld1_s8(pg128_all, vy0[i].qs + 16);
+                            const svint8_t y1_l = svld1_s8(pg128_all, vy1[i].qs);
+                            const svint8_t y1_h = svld1_s8(pg128_all, vy1[i].qs + 16);
+
+                            svint8_t l0 = svreinterpret_s8_s64(svzip1_s64(svreinterpret_s64_s8(x0_l), svreinterpret_s64_s8(x1_l)));
+                            svint8_t l1 = svreinterpret_s8_s64(svzip2_s64(svreinterpret_s64_s8(x0_l), svreinterpret_s64_s8(x1_l)));
+                            svint8_t l2 = svreinterpret_s8_s64(svzip1_s64(svreinterpret_s64_s8(x0_h), svreinterpret_s64_s8(x1_h)));
+                            svint8_t l3 = svreinterpret_s8_s64(svzip2_s64(svreinterpret_s64_s8(x0_h), svreinterpret_s64_s8(x1_h)));
+
+                            svint8_t r0 = svreinterpret_s8_s64(svzip1_s64(svreinterpret_s64_s8(y0_l), svreinterpret_s64_s8(y1_l)));
+                            svint8_t r1 = svreinterpret_s8_s64(svzip2_s64(svreinterpret_s64_s8(y0_l), svreinterpret_s64_s8(y1_l)));
+                            svint8_t r2 = svreinterpret_s8_s64(svzip1_s64(svreinterpret_s64_s8(y0_h), svreinterpret_s64_s8(y1_h)));
+                            svint8_t r3 = svreinterpret_s8_s64(svzip2_s64(svreinterpret_s64_s8(y0_h), svreinterpret_s64_s8(y1_h)));
+
+                            svint32_t sumi = svmmla_s32(svmmla_s32(svmmla_s32(svmmla_s32(svdup_n_s32(0), r0, l0), r1, l1), r2, l2), r3, l3);
+
+                            sum = svmla_f32_x(svptrue_b32(), sum, svcvt_f32_s32_x(svptrue_b32(), sumi),
+                                              ggml_sve_q8_0_scale_2x2(&vx0[i], &vx1[i], &vy0[i], &vy1[i], idx_dx, idx_dy));
+                        }
+                    }
+                    break;
+                default: // 256
+                    {
+                        const svbool_t pg8_32 = svptrue_pat_b8(SV_VL32);
+
+                        for (int i = 0; i < nb; ++i) {
+                            const svint8_t x0 = svld1_s8(pg8_32, vx0[i].qs);
+                            const svint8_t x1 = svld1_s8(pg8_32, vx1[i].qs);
+                            const svint8_t y0 = svld1_s8(pg8_32, vy0[i].qs);
+                            const svint8_t y1 = svld1_s8(pg8_32, vy1[i].qs);
+
+                            svint8_t l0 = svreinterpret_s8_s64(svzip1_s64(svreinterpret_s64_s8(x0), svreinterpret_s64_s8(x1)));
+                            svint8_t l1 = svreinterpret_s8_s64(svzip2_s64(svreinterpret_s64_s8(x0), svreinterpret_s64_s8(x1)));
+                            svint8_t r0 = svreinterpret_s8_s64(svzip1_s64(svreinterpret_s64_s8(y0), svreinterpret_s64_s8(y1)));
+                            svint8_t r1 = svreinterpret_s8_s64(svzip2_s64(svreinterpret_s64_s8(y0), svreinterpret_s64_s8(y1)));
+
+                            svint32_t sumi = svmmla_s32(svmmla_s32(svdup_n_s32(0), r0, l0), r1, l1);
+
+                            sum = svmla_f32_x(svptrue_b32(), sum, svcvt_f32_s32_x(svptrue_b32(), sumi),
+                                              ggml_sve_q8_0_scale_2x2(&vx0[i], &vx1[i], &vy0[i], &vy1[i], idx_dx, idx_dy));
+                        }
+                    }
+                    break;
+            }
+
+            if (vector_length == 256) {
+                sum = svadd_f32_x(svptrue_b32(), sum, svext_f32(sum, sum, 4));
+            }
+
+            const svbool_t pg32_2 = svptrue_pat_b32(SV_VL2);
+            svst1_f32(pg32_2, s, sum);
+            svst1_f32(pg32_2, s + bs, svext_f32(sum, sum, 2));
+
+            return;
+        }
+    }
+#endif
 
 #if defined(__ARM_FEATURE_MATMUL_INT8)
     if (nrc == 2) {
