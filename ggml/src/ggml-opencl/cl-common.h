@@ -678,6 +678,15 @@ struct ggml_backend_opencl_context {
     bool has_khr_subgroup_shuffle = false;
     bool has_subgroup_shuffle = false;       // cl_khr_subgroup_shuffle or cl_qcom_subgroup_shuffle
     bool has_integer_dot      = false;       // cl_khr_integer_dot_product or cl_qcom_dot_product8
+    // The dp4a MoE GEMM paths (and the load-time layouts they read) gate on the
+    // capability, not the chip: any Adreno advertising integer dot product.
+    bool adreno_dp4a_moe() const {
+        return gpu_family == GPU_FAMILY::ADRENO && has_integer_dot;
+    }
+    // ... except where the matrix-unit (coopmat) MoE GEMM for the type is loaded (A850): that path is faster there.
+    bool adreno_dp4a_moe(cl_kernel coopmat_kernel) const {
+        return adreno_dp4a_moe() && coopmat_kernel == nullptr;
+    }
     bool has_qcom_subgroup_shuffle = false;  // specifically cl_qcom_subgroup_shuffle
     bool disable_fusion;
     bool fuse_mm_glu = true;                     // opt-out GGML_OPENCL_FUSE_MM_GLU=0 (byte-identical gate+up GEMV + GLU, q4_K FFN)
