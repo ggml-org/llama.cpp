@@ -1,4 +1,5 @@
 #include <unistd.h>
+#include <sys/mman.h>
 #include <map>
 #include "ggml-vulkan-common.h"
 static thread_local const ggml_tensor * ggml_vk_cur_node = nullptr; // bug pass I4: node being built
@@ -15319,11 +15320,10 @@ struct vk_xdev_fence_ring {
     bool failed = false;
     std::map<vk_device_struct *, vk_buffer> bufs;
 };
-static vk_xdev_fence_ring g_xdev_fence_ring;
+static vk_xdev_fence_ring g_xdev_fence_rings[2]; // [0] copies up to 8 MiB, [1] larger
 void ggml_vk_synchronize(ggml_backend_vk_context * ctx);
 
-static vk_buffer ggml_vk_xdev_fence_buf(vk_device & device) {
-    auto & r = g_xdev_fence_ring;
+static vk_buffer ggml_vk_xdev_fence_buf(vk_device & device, vk_xdev_fence_ring & r) {
     auto it = r.bufs.find(device.get());
     if (it != r.bufs.end()) {
         return it->second;
@@ -15351,8 +15351,9 @@ static bool ggml_vk_xdev_fence_copy(ggml_backend_t backend_src, ggml_backend_vk_
                                     vk_buffer & src_buf, size_t src_off, vk_buffer & dst_buf, size_t dst_off, size_t n,
                                     int phase = 0, vk_xdev_pending * pend = nullptr) {
     static const bool on = [] { const char * e = getenv("GGML_VK_XDEV_FENCE"); return e && atoi(e) != 0; }();
-    auto & r = g_xdev_fence_ring;
-    if (!on || r.failed || vk_perf_logger_enabled || n > ((size_t) 8 << 20) || !ggml_backend_is_vk(backend_src)) {
+    auto & r = g_xdev_fence_rings[n > ((size_t) 8 << 20) ? 1 : 0];
+    static const size_t fence_max = [] { const char * e = getenv("GGML_VK_XDEV_FENCE_MAX_MB"); return (size_t) (e && atoi(e) > 0 ? atoi(e) : 8) << 20; }();
+    if (!on || r.failed || vk_perf_logger_enabled || n > fence_max || !ggml_backend_is_vk(backend_src)) {
         return false;
     }
     ggml_backend_vk_context * sctx = (ggml_backend_vk_context *) backend_src->context;
@@ -15361,16 +15362,40 @@ static bool ggml_vk_xdev_fence_copy(ggml_backend_t backend_src, ggml_backend_vk_
     if (!sdev->external_semaphore || !ddev->external_semaphore) {
         return false;
     }
+    {
+        static int small_since_large = 0;
+        auto & big = g_xdev_fence_rings[1];
+        if (n > ((size_t) 8 << 20)) {
+            small_since_large = 0;
+        } else if (phase != 2 && big.host != nullptr && ++small_since_large > 512 && g_xdev_pending.empty()) {
+            ggml_vk_synchronize(sctx);
+            ggml_vk_synchronize(ctx);
+            for (auto & it : big.bufs) {
+                ggml_vk_destroy_buffer(it.second);
+            }
+            big.bufs.clear();
+            free(big.host);
+            big.host = nullptr;
+            big.off  = 0;
+            small_since_large = 0;
+        }
+    }
     if (r.host == nullptr) {
-        r.size = (size_t) 32 << 20;
-        r.host = aligned_alloc(65536, r.size);
+        r.size = n > ((size_t) 8 << 20) ? 8 * fence_max : (size_t) 32 << 20;
+        r.size = GGML_PAD(r.size, (size_t) 2 << 20);
+        r.host = aligned_alloc((size_t) 2 << 20, r.size);
         if (r.host == nullptr) {
             r.failed = true;
             return false;
         }
+        static const bool ring_thp = [] { const char * e = getenv("GGML_VK_XDEV_RING_THP"); return !e || atoi(e) != 0; }();
+        if (ring_thp) {
+            madvise(r.host, r.size, MADV_HUGEPAGE);
+        }
+        memset(r.host, 0, r.size);
     }
-    vk_buffer rs = ggml_vk_xdev_fence_buf(sdev);
-    vk_buffer rd = ggml_vk_xdev_fence_buf(ddev);
+    vk_buffer rs = ggml_vk_xdev_fence_buf(sdev, r);
+    vk_buffer rd = ggml_vk_xdev_fence_buf(ddev, r);
     if (!rs || !rd) {
         return false;
     }
