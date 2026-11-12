@@ -11,18 +11,22 @@
 	import {
 		ATTACHMENT_MENU_TEXT,
 		attachmentTooltipText,
-		ICON_CLASS_DEFAULT
+		ICON_CLASS_DEFAULT,
+		SETTINGS_KEYS
 	} from '#lib/constants/index.ts';
 	import { getChatFormActionsContext } from '#lib/contexts/index.ts';
 	import { AttachmentAction } from '#lib/enums/index.ts';
 	import { useAttachmentMenu } from '#lib/hooks/use-attachment-menu.svelte.ts';
-	import { mcpStore, toolsStore } from '#lib/stores/index.ts';
+	import { settingsStore, toolsStore } from '#lib/stores/index.ts';
 
 	interface Props {
 		class?: string;
 	}
 
 	let { class: className = '' }: Props = $props();
+
+	// the core reads the Enable MCP setting itself: the MCP store belongs to the MCP extension
+	const isMcpOn = $derived(Boolean(settingsStore.config[SETTINGS_KEYS.ENABLE_MCP]));
 
 	const chatFormActions = getChatFormActionsContext();
 
@@ -63,9 +67,7 @@
 						)}
 						disabled={chatFormActions.disabled}
 					>
-						<span class="sr-only"
-							>{attachmentTooltipText(toolsStore.isAvailable, mcpStore.isFeatureEnabled)}</span
-						>
+						<span class="sr-only">{attachmentTooltipText(toolsStore.isAvailable, isMcpOn)}</span>
 
 						<Plus class={ICON_CLASS_DEFAULT} />
 					</DropdownMenu.Trigger>
@@ -73,7 +75,7 @@
 			</Tooltip.Trigger>
 
 			<Tooltip.Content>
-				<p>{attachmentTooltipText(toolsStore.isAvailable, mcpStore.isFeatureEnabled)}</p>
+				<p>{attachmentTooltipText(toolsStore.isAvailable, isMcpOn)}</p>
 			</Tooltip.Content>
 		</Tooltip.Root>
 
@@ -141,7 +143,8 @@
 				</DropdownMenu.Item>
 			{/if}
 
-			<!-- every chat has the browser's tools, a plain one too -->
+			<!-- every chat has the browser's tools, a plain one too, and the MCP servers while Enable
+			     MCP is on, with or without llama-server's agentic features -->
 			{#if toolsStore.isAvailable}
 				<ChatFormActionAddToolsSubmenu
 					onTools={() => {
@@ -150,10 +153,7 @@
 						chatFormActions.onToolsClick?.();
 					}}
 				/>
-			{/if}
 
-			<!-- the MCP servers while Enable MCP is on, with or without llama-server's agentic features -->
-			{#if toolsStore.isAvailable && mcpStore.isFeatureEnabled}
 				<ChatFormActionAddMcpServersSubmenu />
 			{/if}
 		</DropdownMenu.Content>

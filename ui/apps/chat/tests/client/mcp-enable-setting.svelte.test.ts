@@ -2,20 +2,30 @@
 
 import { SETTINGS_KEYS } from '#lib/constants/index.ts';
 import { HealthCheckStatus, ToolSource } from '#lib/enums/index.ts';
-import { conversationsStore } from '#lib/stores/conversations/index.svelte.ts';
+import { BUILT_IN_EXTENSIONS } from '#lib/extensions/builtin.ts';
+import { policyEnabledServerIds } from '#lib/extensions/mcp/tools.ts';
+import { extensions } from '#lib/extensions/registry.svelte.ts';
 import { mcpStore } from '#lib/stores/mcp/index.svelte.ts';
 import { settingsStore } from '#lib/stores/settings/index.svelte.ts';
 import { toolsStore } from '#lib/stores/tools.svelte.ts';
 import type { HealthCheckState } from '#lib/types/index.ts';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const HEALTH_CHECKED_TOOL = 'lookup';
+const MCP_EXTENSION_ID = 'mcp';
 const mcpToolNames = () =>
 	toolsStore.allTools
 		.filter((entry) => entry.source === ToolSource.MCP)
 		.map((entry) => entry.definition.function.name);
 
 describe('Enable MCP setting', () => {
+	// the MCP tools come from the MCP extension's tool provider
+	beforeAll(async () => {
+		for (const manifest of BUILT_IN_EXTENSIONS) extensions.register(manifest);
+
+		await extensions.activate(MCP_EXTENSION_ID);
+	});
+
 	beforeEach(() => {
 		settingsStore.updateConfig(SETTINGS_KEYS.MCP_SERVERS, '[]');
 		settingsStore.updateConfig(SETTINGS_KEYS.ENABLE_MCP, false);
@@ -30,7 +40,7 @@ describe('Enable MCP setting', () => {
 		expect(mcpStore.isFeatureEnabled).toBe(false);
 		expect(mcpStore.hasEnabledServers()).toBe(false);
 		expect(mcpStore.hasAvailableServers()).toBe(false);
-		expect(conversationsStore.preferences.policyEnabledServerIds()).toEqual([]);
+		expect(policyEnabledServerIds()).toEqual([]);
 	});
 
 	it('makes the server usable once it is on', () => {
@@ -38,7 +48,7 @@ describe('Enable MCP setting', () => {
 
 		expect(mcpStore.hasEnabledServers()).toBe(true);
 		expect(mcpStore.hasAvailableServers()).toBe(true);
-		expect(conversationsStore.preferences.policyEnabledServerIds()).toHaveLength(1);
+		expect(policyEnabledServerIds()).toHaveLength(1);
 	});
 
 	it('keeps the server in the list either way, to manage it', () => {
