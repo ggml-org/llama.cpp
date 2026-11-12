@@ -4,12 +4,14 @@
  */
 
 import type { Extension } from '../types';
+import { contributeComposer } from './composer';
 import { contributeSettings } from './settings';
 import { startHealthChecks } from './startup.svelte';
 import { contributeTools } from './tools';
 
 const mcp: Extension = {
 	activate(ctx) {
+		contributeComposer(ctx);
 		contributeSettings(ctx);
 		contributeTools(ctx);
 		startHealthChecks();
