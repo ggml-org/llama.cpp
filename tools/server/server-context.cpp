@@ -3946,13 +3946,72 @@ private:
         auto & alora_scale       = batch.alora_scale;
         auto & alora_disabled_id = batch.alora_disabled_id;
 
+        // fa27-up11: generation-only batches between prompt batches (LLAMA_SRV_GEN_STEPS)
+        static const int gen_steps = [] { const char * e = getenv("LLAMA_SRV_GEN_STEPS"); return e ? atoi(e) : 0; }();
+        static int gen_steps_done = 0;
+        bool skip_prompts = false;
+        if (gen_steps > 0 && !generating.empty()) {
+            if (gen_steps_done < gen_steps) {
+                skip_prompts = true;
+                gen_steps_done++;
+            } else {
+                gen_steps_done = 0;
+            }
+        } else {
+            gen_steps_done = 0;
+        }
+
+        // fa27-up11: equal prompt shares per iteration (LLAMA_SRV_PROMPT_FAIR)
+        static const int prompt_fair_mode = [] { const char * e = getenv("LLAMA_SRV_PROMPT_FAIR"); return e ? atoi(e) : 0; }();
+        const bool prompt_fair = prompt_fair_mode == 1;
+        server_slot * srpt_first = nullptr;
+        if (prompt_fair_mode == 2) {
+            int64_t best = INT64_MAX;
+            int n_prompt_slots = 0;
+            iterate(slots, [&](server_slot & slot) {
+                if (slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_STARTED) {
+                    n_prompt_slots++;
+                    const int64_t left = slot.state == SLOT_STATE_STARTED
+                        ? (int64_t) slot.task->n_tokens()
+                        : (int64_t) slot.task->n_tokens() - (int64_t) slot.prompt.n_tokens();
+                    if (left < best) {
+                        best = left;
+                        srpt_first = &slot;
+                    }
+                }
+            });
+            if (n_prompt_slots < 2) {
+                srpt_first = nullptr;
+            }
+        }
+        int32_t prompt_quota = INT32_MAX;
+        if (prompt_fair) {
+            int n_prompt_slots = 0;
+            iterate(slots, [&](server_slot & slot) {
+                if (slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_STARTED) {
+                    n_prompt_slots++;
+                }
+            });
+            if (n_prompt_slots > 1) {
+                prompt_quota = std::max<int32_t>(64, n_batch / n_prompt_slots);
+            }
+        }
+
         // next, batch any pending prompts without exceeding n_batch
         if (params_base.cont_batching || batch.size() == 0) {
             bool add_ok = true; // false means the batch is full, skip remaining slots
 
+            for (int srpt_pass = 0; srpt_pass < (srpt_first ? 2 : 1); srpt_pass++) {
             iterate(slots, [&](server_slot & slot) {
+                if (srpt_first && ((srpt_pass == 0) != (&slot == srpt_first))) {
+                    return; // shortest remaining prompt goes first
+                }
                 if (!add_ok || batch.size() >= n_batch) {
                     return; // batch is full, skip remaining slots
+                }
+
+                if (skip_prompts && (slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_STARTED)) {
+                    return; // this iteration only advances the generating slots
                 }
 
                 if (!slot.is_processing() || slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME) {
@@ -4408,7 +4467,8 @@ private:
                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
 
                     // add prompt tokens for processing in the current batch
-                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
+                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch &&
+                           (int32_t) (batch.size() - n_tokens_prev) < prompt_quota) {
                         // get next token to process
                         llama_token cur_tok = input_tokens[slot.prompt.n_tokens()];
                         if (cur_tok == LLAMA_TOKEN_NULL) {
@@ -4539,6 +4599,7 @@ private:
                     slot_batched = &slot;
                 }
             });
+            }
         }
     }
 
