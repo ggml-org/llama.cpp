@@ -1851,7 +1851,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         // with pipeline parallelism, the previous graph_compute_async may still be running
         // on the GPU. we must synchronize before set_inputs to avoid overwriting input tensors
         // that the previous compute is still reading.
-        if (cparams.pipeline_parallel) {
+        static const bool pp_reuse_nosync = [] { const char * e = getenv("LLAMA_PP_REUSE_NOSYNC"); return e && atoi(e) != 0; }();
+        if (cparams.pipeline_parallel && !pp_reuse_nosync) {
             ggml_backend_sched_synchronize(sched.get());
         }
 
