@@ -2977,6 +2977,72 @@ private:
         return n_read;
     }
 
+    // the lora scales of the prompt (server_prompt::lora) follow the draft state
+    // a restored prompt is only valid with the scales it was computed with
+    static constexpr uint32_t SLOT_LORA_MAGIC   = 0x41524c53; // "SLRA"
+    static constexpr uint32_t SLOT_LORA_VERSION = 1;
+
+    // returns false if the lora scales could not be written completely
+    bool save_slot_lora(const std::string & filepath, const server_slot & slot, size_t & n_written) const {
+        n_written = 0;
+        if (slot.prompt.lora.empty()) {
+            return true;
+        }
+        std::ofstream ofs(filepath, std::ios::binary | std::ios::app);
+        if (!ofs) {
+            SLT_WRN(slot, "failed to append the lora scales to '%s'\n", filepath.c_str());
+            return false;
+        }
+        const uint32_t magic   = SLOT_LORA_MAGIC;
+        const uint32_t version = SLOT_LORA_VERSION;
+        const uint32_t count   = (uint32_t) slot.prompt.lora.size();
+        ckpt_write(ofs, &magic,   sizeof(magic),   n_written);
+        ckpt_write(ofs, &version, sizeof(version), n_written);
+        ckpt_write(ofs, &count,   sizeof(count),   n_written);
+        for (const auto & la : slot.prompt.lora) {
+            ckpt_write(ofs, &la.scale, sizeof(la.scale), n_written);
+        }
+        ofs.flush();
+        if (!ofs) {
+            SLT_WRN(slot, "failed to append the lora scales to '%s'\n", filepath.c_str());
+            return false;
+        }
+        return true;
+    }
+
+    // returns the number of bytes consumed, 0 if there are no usable lora scales
+    // without them the prompt keeps the scales of the last request of the slot
+    size_t load_slot_lora(const std::string & filepath, size_t offset, server_slot & slot) const {
+        std::ifstream ifs(filepath, std::ios::binary | std::ios::ate);
+        const size_t file_size = ifs ? (size_t) ifs.tellg() : 0;
+        if (!ifs || file_size < offset || !ifs.seekg(offset)) {
+            return 0;
+        }
+        size_t n_read = 0;
+        uint32_t magic   = 0;
+        uint32_t version = 0;
+        uint32_t count   = 0;
+        if (!ckpt_read(ifs, &magic, sizeof(magic), n_read) || magic != SLOT_LORA_MAGIC) {
+            return 0;
+        }
+        // the file can come from a server with other adapters
+        if (!ckpt_read(ifs, &version, sizeof(version), n_read) || version != SLOT_LORA_VERSION ||
+            !ckpt_read(ifs, &count,   sizeof(count),   n_read) || count != params_base.lora_adapters.size()) {
+            SLT_WRN(slot, "lora scales in '%s' do not match the loaded adapters - ignored\n", filepath.c_str());
+            return 0;
+        }
+        std::vector<common_adapter_lora_info> lora = params_base.lora_adapters;
+        for (auto & la : lora) {
+            if (!ckpt_read(ifs, &la.scale, sizeof(la.scale), n_read)) {
+                SLT_WRN(slot, "invalid lora scales in '%s' - ignored\n", filepath.c_str());
+                return 0;
+            }
+        }
+        slot.prompt.lora = std::move(lora);
+        SLT_INF(slot, "restored %u lora scale(s) from '%s'\n", count, filepath.c_str());
+        return n_read;
+    }
+
     // returns false to decline the task, it is offered again after the decode is done
     bool process_single_task(server_task && task, bool is_yielding) {
         // while yielding, an encode / decode is running and only reading the server state is safe
@@ -3235,6 +3301,12 @@ private:
                         break;
                     }
 
+                    size_t nwrite_lora = 0;
+                    if (!save_slot_lora(filepath, *slot, nwrite_lora)) {
+                        send_error(task, "Unable to save slot: incomplete lora scales", ERROR_TYPE_SERVER);
+                        break;
+                    }
+
                     const int64_t t_end = ggml_time_us();
                     const double t_save_ms = (t_end - t_start) / 1000.0;
 
@@ -3244,7 +3316,7 @@ private:
                     res->filename = filename;
                     res->is_save  = true;
                     res->n_tokens = slot->prompt.tokens.size();
-                    res->n_bytes  = nwrite + nwrite_ckpt + nwrite_dft;
+                    res->n_bytes  = nwrite + nwrite_ckpt + nwrite_dft + nwrite_lora;
                     res->t_ms     = t_save_ms;
                     queue_results.send(std::move(res));
                 } break;
@@ -3303,6 +3375,7 @@ private:
                     // nread is the end offset of the llama state payload within the file
                     const size_t nread_ckpt = load_slot_checkpoints(filepath, nread, *slot);
                     const size_t nread_dft  = load_slot_draft(filepath, nread + nread_ckpt, *slot);
+                    const size_t nread_lora = load_slot_lora(filepath, nread + nread_ckpt + nread_dft, *slot);
 
                     const int64_t t_end = ggml_time_us();
                     const double t_restore_ms = (t_end - t_start) / 1000.0;
@@ -3313,7 +3386,7 @@ private:
                     res->filename = filename;
                     res->is_save  = false;
                     res->n_tokens = slot->prompt.tokens.size();
-                    res->n_bytes  = nread + nread_ckpt + nread_dft;
+                    res->n_bytes  = nread + nread_ckpt + nread_dft + nread_lora;
                     res->t_ms     = t_restore_ms;
                     queue_results.send(std::move(res));
                 } break;
