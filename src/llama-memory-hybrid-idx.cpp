@@ -81,8 +81,10 @@ llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr 
         while (true) {
             llama_ubatch ubatch;
 
-            if (embd_all) {
+            static const int split_seq_small = [] { const char * e = getenv("LLAMA_SPLIT_SEQ_SMALL"); return e ? atoi(e) : 0; }();
+            if (embd_all || (split_seq_small > 0 && (int) balloc.get_n_tokens() <= split_seq_small)) {
                 // if all tokens are output, split by sequence
+                // G7: small multi-sequence batches too, so pipeline parallelism can overlap the sequences
                 ubatch = balloc.split_seq(n_ubatch);
             } else {
                 // Use non-sequential split when KV cache is unified (needed for hellaswag/winogrande/multiple-choice)
