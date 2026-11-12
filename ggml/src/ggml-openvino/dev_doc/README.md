@@ -194,6 +194,12 @@ Layout names:
 - `Q4_0_C`: 4-bit, symmetric, one scale per row.
 - `Q4_1_64`: 4-bit, asymmetric, one scale and one zero point per 64 weights.
 
+## MXFP4 expert weights
+
+MXFP4 expert weights are extracted once during loading into backend-buffer planes: 16 bytes of adjacent F4 pairs and one F32 scale (4 bytes) per 32 weights, with an aligned scale-plane offset. The raw 17-byte blocks are not retained in the regular backend weight buffer. The fallback graph and GPU conversion pass share these planes; the pass only creates Constant views and graph nodes, without allocating or converting weight data.
+
+Non-backend weights and self-contained-blob paths that preserve raw bytes still require separate extracted storage. Source GGUF mappings can also remain mapped; load-time extraction does not unmap those files.
+
 ## Compiled model cache
 
 `GGML_OPENVINO_COMPILED_MODEL_CACHE_DIR` exports compiled graphs. This section covers the internals. Commands: [Compiled model cache](COOKBOOK.md#compiled-model-cache). Cache-only requirements and the settings that must match between runs: [CPU and GPU](COOKBOOK.md#cpu-and-gpu).
