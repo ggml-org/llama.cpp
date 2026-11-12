@@ -2097,6 +2097,9 @@ static bool ggml_backend_sched_is_host_weight(const struct ggml_tensor * t) {
         ggml_backend_buffer_is_host(t->buffer);
 }
 
+// G3g2: set while a split's inputs are copied after one up-front synchronize of the split backend
+static thread_local bool g_sched_split_synced = false;
+
 static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggml_backend_sched_split * split, struct ggml_tensor * input) {
     const int split_backend_id = split->backend_id;
     ggml_backend_t split_backend = sched->backends[split_backend_id];
@@ -2117,7 +2120,7 @@ static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
         // inputs from the user must be copied immediately to prevent the user overwriting the data before the copy is done
         if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
             ggml_backend_event_synchronize(sched->events[split_backend_id][sched->cur_copy]);
-        } else {
+        } else if (!g_sched_split_synced) {
             ggml_backend_synchronize(split_backend);
         }
         ggml_backend_tensor_copy(input, input_cpy);
@@ -2127,7 +2130,7 @@ static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
     // wait for the split backend to finish using the input before overwriting it
     if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
         ggml_backend_event_wait(split_backend, sched->events[split_backend_id][sched->cur_copy]);
-    } else {
+    } else if (!g_sched_split_synced) {
         ggml_backend_synchronize(split_backend);
     }
 
@@ -2269,6 +2272,13 @@ static enum ggml_status ggml_backend_sched_compute_splits_impl(ggml_backend_sche
         // copy the input tensors to the split backend
         // the weights in host memory are copied last, so that the copy callback can read the other inputs of the split
         static const bool inputs_first = [] { const char * e = getenv("GGML_SCHED_INPUTS_FIRST"); return e && atoi(e) != 0; }();
+        static const bool one_sync = [] { const char * e = getenv("GGML_SCHED_ONE_SYNC"); return e && atoi(e) != 0; }();
+        g_sched_split_synced = false;
+        if (one_sync && split->n_inputs > 0 && sched->events[split_backend_id][sched->cur_copy] == NULL) {
+            ggml_trace("os0", split_backend_id, split->n_inputs);
+            ggml_backend_synchronize(split_backend);
+            g_sched_split_synced = true;
+        }
         if (inputs_first) {
             // G3g: user inputs first (their synchronize then finds nothing of this graph pending on the split backend),
             // then the cross-device intermediates (GPU-side waits only)
@@ -2302,6 +2312,7 @@ static enum ggml_status ggml_backend_sched_compute_splits_impl(ggml_backend_sche
             }
         }
 
+        g_sched_split_synced = false;
         ggml_trace("cp1", split_backend_id, split->graph.n_nodes);
         const int64_t t_comp0 = timing ? ggml_time_us() : 0;
         if (timing) {
