@@ -770,6 +770,44 @@ static int llama_graph_n_input_tensors(ggml_cgraph * gf) {
     return (int) users.size();
 }
 
+// G8 lockstep: LLAMA_LOCKSTEP=<max tokens per ubatch> pairs two small ubatches of a decode (0 = off)
+static int llama_lockstep_max() {
+    static const int v = [] { const char * e = getenv("LLAMA_LOCKSTEP"); return e ? atoi(e) : 0; }();
+    return v;
+}
+
+void llama_context::ls_swap() {
+    std::swap(sched, sched_alt);
+    std::swap(gf_res_prev, gf_res_prev_alt);
+    std::swap(gf_res_prev_active, gf_res_prev_active_alt);
+}
+
+ggml_status llama_context::graph_compute_lockstep(bool batched) {
+    // called with the bundles swapped: sched_alt = the first ubatch's scheduler, sched = the second's
+    int n_threads        = batched ? cparams.n_threads_batch : cparams.n_threads;
+    ggml_threadpool_t tp = batched ? threadpool_batch        : threadpool;
+
+    if (backend_cpu != nullptr) {
+        auto * reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend_cpu));
+        auto * set_threadpool_fn = (decltype(ggml_backend_cpu_set_threadpool) *) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cpu_set_threadpool");
+        if (set_threadpool_fn) {
+            set_threadpool_fn(backend_cpu, tp);
+        }
+    }
+    for (const auto & set_n_threads_fn : set_n_threads_fns) {
+        set_n_threads_fn.second(set_n_threads_fn.first, n_threads);
+    }
+
+    copy_experts.reset();
+
+    auto status = ggml_backend_sched_graph_compute_lockstep(sched_alt.get(), sched.get());
+    if (status != GGML_STATUS_SUCCESS) {
+        LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_lockstep failed with error %d\n", __func__, status);
+    }
+    return status;
+}
+
+
 void llama_context::sched_new(const sched_params & params) {
     // reusing the scheduler avoids reallocating its buffers (incl. the compute buffers)
     if (sched && params.can_reuse(sched_params_cur)) {
@@ -952,6 +990,17 @@ void llama_context::sched_reserve() {
 
     LLAMA_LOG_INFO("%s: reserve took %.2f ms, sched copies = %d\n",
             __func__, (t_end_us - t_start_us)/1000.0, ggml_backend_sched_get_n_copies(sched.get()));
+
+    // G8 lockstep: the same reserve for the partner scheduler
+    if (llama_lockstep_max() > 0 && !cparams.pipeline_parallel && cparams.n_seq_max > 1 && !ls_in_alt_reserve) {
+        ls_in_alt_reserve = true;
+        ls_swap();
+        sched_need_reserve = true;
+        sched_reserve();
+        ls_swap();
+        ls_in_alt_reserve = false;
+        LLAMA_LOG_INFO("%s: lockstep: second scheduler reserved (ubatches of up to %d tokens are paired)\n", __func__, llama_lockstep_max());
+    }
 }
 
 void llama_context::synchronize() {
@@ -1063,6 +1112,12 @@ bool llama_context::memory_update(bool optimize) {
             res->reset();
         }
         gf_res_prev_active = nullptr;
+        for (auto & res : gf_res_prev_alt) {
+            if (res) {
+                res->reset();
+            }
+        }
+        gf_res_prev_active_alt = nullptr;
 
         if (!mctx->apply()) {
             LLAMA_LOG_ERROR("%s: failed to apply memory update\n", __func__);
@@ -1755,6 +1810,7 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
         sampling.samplers[seq_id] = sampler;
         // a reused graph would still hold the previous chain's tensors (and a new chain may sit at the old address)
         gf_res_prev_active = nullptr;
+        gf_res_prev_active_alt = nullptr;
 
         return true;
     }
@@ -1776,6 +1832,7 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
     // request's chain of the same structure needs no reserve either
     sampling.samplers.erase(seq_id);
     gf_res_prev_active = nullptr;
+    gf_res_prev_active_alt = nullptr;
 
     return true;
 }
@@ -1901,6 +1958,11 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         res->set_inputs(&ubatch);
 
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
+    }
+
+    if (ls_defer_compute) {
+        ret = GGML_STATUS_SUCCESS;
+        return res;
     }
 
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
@@ -2371,9 +2433,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         ggml_backend_event_wait(h_nextn_backend, ev_h_nextn_read.get());
     }
 
-    do {
-        const auto & ubatch = mctx->get_ubatch();
-
+    // G8 lockstep: the loop body in three pieces (count the outputs, failure cleanup, output reads), so that two small
+    // ubatches can be prepared one after the other, computed split by split, and read in order
+    const auto ls_count = [&](const llama_ubatch & ubatch) {
         // count the outputs in this ubatch
         {
             int32_t n_outputs_new = 0;
@@ -2389,12 +2451,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             // needs to happen before the graph is built
             n_outputs = n_outputs_new;
         }
-
-        ggml_status status;
-
-        const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
-
-        if (!res) {
+    };
+    const auto ls_fail = [&](const llama_ubatch & ubatch, ggml_status status) -> int {
             // the last ubatch failed or was aborted -> remove all positions of that ubatch from the memory module
             llama_pos pos_min[LLAMA_MAX_SEQ];
             for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
@@ -2423,8 +2481,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 case GGML_STATUS_FAILED:       return -3;
                 case GGML_STATUS_SUCCESS:      GGML_ABORT("should not happen");
             }
-        }
-
+        return -3;
+    };
+    const auto ls_post = [&](const llm_graph_result * res, const llama_ubatch & ubatch) {
         // plot the computation graph in dot format (for debugging purposes)
         //if (n_past%100 == 0) {
         //    ggml_graph_dump_dot(gf, NULL, "llama.dot");
@@ -2556,7 +2615,71 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
         n_outputs_prev += n_outputs;
         n_tokens_prev  += ubatch.n_tokens;
-    } while (mctx->next());
+    };
+
+    const int  ls_max = llama_lockstep_max();
+    const bool ls_on  = ls_max > 0 && sched_alt && !cparams.pipeline_parallel;
+    bool ls_more = true;
+    while (ls_more) {
+        const auto & ubatch = mctx->get_ubatch();
+        ls_count(ubatch);
+
+        ggml_status status;
+        const bool ls_try = ls_on && (int) ubatch.n_tokens <= ls_max;
+
+        ls_defer_compute = ls_try;
+        auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
+        ls_defer_compute = false;
+        if (!res) {
+            return ls_fail(ubatch, status);
+        }
+        if (!ls_try) {
+            ls_post(res, ubatch);
+            ls_more = mctx->next();
+            continue;
+        }
+
+        // the first ubatch is prepared (memory applied, graph built or reused, inputs set); look for a partner
+        const int32_t n_outputs_a = n_outputs;
+        ls_more = mctx->next();
+        const llama_ubatch * ubatch_b = ls_more ? &mctx->get_ubatch() : nullptr;
+        if (ubatch_b == nullptr || (int) ubatch_b->n_tokens > ls_max) {
+            status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
+            if (status != GGML_STATUS_SUCCESS) {
+                return ls_fail(ubatch, status);
+            }
+            ls_post(res, ubatch);
+            continue;
+        }
+
+        ls_swap();
+        ls_count(*ubatch_b);
+        const int32_t n_outputs_b = n_outputs;
+        ls_defer_compute = true;
+        auto * res_b = process_ubatch(*ubatch_b, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
+        ls_defer_compute = false;
+        if (!res_b) {
+            ls_swap();
+            ls_fail(ubatch, status);
+            return ls_fail(*ubatch_b, status);
+        }
+        status = graph_compute_lockstep(true);
+        ls_swap();
+        if (status != GGML_STATUS_SUCCESS) {
+            ls_fail(ubatch, status);
+            return ls_fail(*ubatch_b, status);
+        }
+        n_ls_pairs++;
+
+        n_outputs = n_outputs_a;
+        ls_post(res, ubatch);
+        ls_swap();
+        n_outputs = n_outputs_b;
+        ls_post(res_b, *ubatch_b);
+        ls_swap();
+
+        ls_more = mctx->next();
+    }
 
     if (layer_inp_dev && ev_layer_inp_written) {
         ggml_backend_event_record(ev_layer_inp_written.get(), layer_inp_backend);

@@ -405,6 +405,13 @@ private:
     ggml_backend_sched_ptr sched;
 
     sched_params sched_params_cur;
+    // G8 lockstep (LLAMA_LOCKSTEP): the second scheduler + graph results for the partner ubatch
+    ggml_backend_sched_ptr sched_alt;
+    bool ls_defer_compute  = false; // process_ubatch stops before graph_compute
+    bool ls_in_alt_reserve = false;
+    int64_t n_ls_pairs     = 0;
+    void ls_swap();
+    ggml_status graph_compute_lockstep(bool batched);
 
     bool sched_need_reserve = true;
 
@@ -456,6 +463,8 @@ private:
     llm_graph_result_ptr gf_res_reserve;
 
     llm_graph_result * gf_res_prev_active = nullptr;
+    std::array<llm_graph_result_ptr, 2> gf_res_prev_alt;
+    llm_graph_result * gf_res_prev_active_alt = nullptr;
 
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;

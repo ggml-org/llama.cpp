@@ -821,6 +821,31 @@ ggml_tensor * llama_model_glm5_next::graph::build_kda_layer(
     ggml_tensor * conv_states_all = mctx_cur->get_r_l(il);
     ggml_tensor * conv_state_all  = build_rs(inp_rs, conv_states_all, hparams.n_embd_r(), n_seqs);
 
+    const int64_t kv_head  = mctx_cur->get_head();
+    const int64_t mem_size = mctx_cur->get_size();
+    const int64_t K_rs     = (int64_t) cparams.n_rs_seq + 1;
+
+    // G8: second half of a batch cut in two: the planes "s tokens back" for s >= n_seq_tokens lie in the first half;
+    // they are its planes s - n_seq_tokens. Move them (highest first, a source is never overwritten before it is read)
+    // before this graph writes its own planes s < n_seq_tokens.
+    const bool rs_carry = ubatch.rs_carry != 0 && K_rs > 1;
+    if (rs_carry) {
+        ggml_tensor * ssm_all = mctx_cur->get_s_l(il);
+        for (int64_t s = K_rs - 1; s >= n_seq_tokens; --s) {
+            const int64_t s_src = s - n_seq_tokens;
+            ggml_build_forward_expand(gf, ggml_cpy(ctx0,
+                ggml_view_2d(ctx0, conv_states_all, hparams.n_embd_r(), n_seqs, conv_states_all->nb[1],
+                    (s_src * mem_size + kv_head) * conv_states_all->nb[1]),
+                ggml_view_2d(ctx0, conv_states_all, hparams.n_embd_r(), n_seqs, conv_states_all->nb[1],
+                    (s     * mem_size + kv_head) * conv_states_all->nb[1])));
+            ggml_build_forward_expand(gf, ggml_cpy(ctx0,
+                ggml_view_2d(ctx0, ssm_all, hparams.n_embd_s(), n_seqs, ssm_all->nb[1],
+                    (s_src * mem_size + kv_head) * ssm_all->nb[1]),
+                ggml_view_2d(ctx0, ssm_all, hparams.n_embd_s(), n_seqs, ssm_all->nb[1],
+                    (s     * mem_size + kv_head) * ssm_all->nb[1])));
+        }
+    }
+
     ggml_tensor * Qcur = build_kda_conv1d(inp_rs, conv_states_all, conv_state_all, 0, cur, layer.wq, layer.ssm_q_conv, d_conv, head_dim, n_head_kda, n_seq_tokens, n_seqs);
     ggml_tensor * Kcur = build_kda_conv1d(inp_rs, conv_states_all, conv_state_all, 1, cur, layer.wk, layer.ssm_k_conv, d_conv, head_dim, n_head_kda, n_seq_tokens, n_seqs);
     ggml_tensor * Vcur = build_kda_conv1d(inp_rs, conv_states_all, conv_state_all, 2, cur, layer.wv, layer.ssm_v_conv, d_conv, head_dim, n_head_kda, n_seq_tokens, n_seqs);

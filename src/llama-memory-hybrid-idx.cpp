@@ -77,12 +77,37 @@ llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr 
 
         // follow the recurrent pattern for creating the ubatch splits
         std::vector<llama_ubatch> ubatches;
+        bool ls_halved = false; // G8: the first ubatch is the first half of a small single-sequence batch
 
         while (true) {
             llama_ubatch ubatch;
 
             static const int split_seq_small = [] { const char * e = getenv("LLAMA_SPLIT_SEQ_SMALL"); return e ? atoi(e) : 0; }();
-            if (embd_all || (split_seq_small > 0 && (int) balloc.get_n_tokens() <= split_seq_small)) {
+            // G8 (LLAMA_LOCKSTEP_HALVE=<min tokens>, with LLAMA_LOCKSTEP): one small single-sequence batch as two
+            // ubatches [n/2 | rest] for the lockstep decode; the second half carries the rollback snapshots
+            static const int ls_halve = [] { const char * e = getenv("LLAMA_LOCKSTEP_HALVE"); return e ? atoi(e) : 0; }();
+            static const int ls_max   = [] { const char * e = getenv("LLAMA_LOCKSTEP");       return e ? atoi(e) : 0; }();
+            const uint32_t n_all        = balloc.get_n_tokens();
+            const uint32_t n_rs_seq_cur = get_mem_recr()->n_rs_seq;
+            bool halve_now = false;
+            if (!embd_all && ls_halve > 0 && ls_max > 0 && n_rs_seq_cur > 0 && ubatches.empty() &&
+                get_mem_attn()->get_n_stream() > 1 &&
+                n_all >= (uint32_t) std::max(2, ls_halve) && n_all <= (uint32_t) ls_max) {
+                const llama_batch & b = balloc.get_batch();
+                halve_now = b.token != nullptr && b.embd == nullptr;
+                for (int32_t i = 0; halve_now && i < b.n_tokens; ++i) {
+                    halve_now = b.n_seq_id[i] == 1 && b.seq_id[i][0] == b.seq_id[0][0];
+                }
+            }
+            if (halve_now) {
+                ubatch = balloc.split_equal(n_all / 2, true, 0);
+                ls_halved = ubatch.n_tokens == n_all / 2;
+            } else if (ls_halved && ubatches.size() == 1) {
+                ubatch = balloc.split_equal(n_ubatch, true, n_rs_seq_cur + 1);
+                if (ubatch.n_tokens > 0) {
+                    ubatch.rs_carry = 1;
+                }
+            } else if (embd_all || (split_seq_small > 0 && (int) balloc.get_n_tokens() <= split_seq_small)) {
                 // if all tokens are output, split by sequence
                 // G7: small multi-sequence batches too, so pipeline parallelism can overlap the sequences
                 ubatch = balloc.split_seq(n_ubatch);

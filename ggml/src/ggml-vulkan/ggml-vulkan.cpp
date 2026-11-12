@@ -15338,8 +15338,18 @@ static vk_buffer ggml_vk_xdev_fence_buf(vk_device & device) {
     return b;
 }
 
+// G8 (12 Nov 2026): the copy in two halves. phase 0 = both (as before); 1 = source half only (ring offset + SYNC_FD
+// into *pend); 2 = destination half only (from *pend). Pending halves are keyed by the destination tensor.
+struct vk_xdev_pending {
+    size_t off = 0;
+    size_t n   = 0;
+    int    fd  = -1;
+};
+static std::map<const ggml_tensor *, vk_xdev_pending> g_xdev_pending;
+
 static bool ggml_vk_xdev_fence_copy(ggml_backend_t backend_src, ggml_backend_vk_context * ctx,
-                                    vk_buffer & src_buf, size_t src_off, vk_buffer & dst_buf, size_t dst_off, size_t n) {
+                                    vk_buffer & src_buf, size_t src_off, vk_buffer & dst_buf, size_t dst_off, size_t n,
+                                    int phase = 0, vk_xdev_pending * pend = nullptr) {
     static const bool on = [] { const char * e = getenv("GGML_VK_XDEV_FENCE"); return e && atoi(e) != 0; }();
     auto & r = g_xdev_fence_ring;
     if (!on || r.failed || vk_perf_logger_enabled || n > ((size_t) 8 << 20) || !ggml_backend_is_vk(backend_src)) {
@@ -15378,6 +15388,9 @@ static bool ggml_vk_xdev_fence_copy(ggml_backend_t backend_src, ggml_backend_vk_
         }
     }
 
+    size_t off = 0;
+    int fd = -1;
+    if (phase != 2) {
     const size_t need = GGML_PAD(n, 256);
     if (r.off + need > r.size) {
         // wrap: every copy that read the start of the ring must be done
@@ -15385,7 +15398,7 @@ static bool ggml_vk_xdev_fence_copy(ggml_backend_t backend_src, ggml_backend_vk_
         ggml_vk_synchronize(ctx);
         r.off = 0;
     }
-    const size_t off = r.off;
+    off = r.off;
     r.off += need;
 
     // source: wait for the producer, copy into the ring, make it available to the host, signal
@@ -15401,12 +15414,21 @@ static bool ggml_vk_xdev_fence_copy(ggml_backend_t backend_src, ggml_backend_vk_
     sctx->submit_pending = true;
     sctx->compute_ctx.reset();
 
-    int fd = -1;
     VkSemaphoreGetFdInfoKHR gi{ VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR, nullptr, (VkSemaphore) es, VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT };
     if (sdev->pfn_vkGetSemaphoreFdKHR((VkDevice) sdev->device, &gi, &fd) != VK_SUCCESS) {
         // the copy is queued; finish it the slow way
         ggml_vk_synchronize(sctx);
         fd = -1;
+    }
+    } else {
+        off = pend->off;
+        fd  = pend->fd;
+    }
+    if (phase == 1) {
+        pend->off = off;
+        pend->n   = n;
+        pend->fd  = fd;
+        return true;
     }
 
     // destination: wait on the source's payload (fd -1 = already signalled), then copy from the ring
@@ -15426,6 +15448,47 @@ static bool ggml_vk_xdev_fence_copy(ggml_backend_t backend_src, ggml_backend_vk_
         { vk::MemoryBarrier{ vk::AccessFlagBits::eHostWrite, vk::AccessFlagBits::eTransferRead } }, {}, {});
     ggml_vk_buffer_copy_async(dc, dst_buf, dst_off, rd, off, n);
     ggml_vk_sync_buffers(ctx, dc);
+    return true;
+}
+
+// G8: the scheduler's precopy hook. Records the source half of src -> dst (another Vulkan device) now; the destination
+// half follows when the scheduler copies the consuming split's inputs. All-NULL call: drop pending halves.
+static bool ggml_vk_xdev_precopy(ggml_backend_t backend_src, ggml_backend_t backend_dst, const ggml_tensor * src, ggml_tensor * dst) {
+    if (backend_src == nullptr || backend_dst == nullptr || src == nullptr || dst == nullptr) {
+        for (auto & it : g_xdev_pending) {
+            if (it.second.fd >= 0) {
+                close(it.second.fd);
+            }
+        }
+        g_xdev_pending.clear();
+        return false;
+    }
+    if (!ggml_backend_is_vk(backend_src) || !ggml_backend_is_vk(backend_dst) || src->buffer == nullptr || dst->buffer == nullptr) {
+        return false;
+    }
+    if (ggml_nbytes(src) == 0 || dst->buffer->buft != ggml_backend_vk_get_default_buffer_type(backend_dst) ||
+        !ggml_backend_buffer_is_vk(src->buffer)) {
+        return false;
+    }
+    ggml_backend_vk_context * ctx = (ggml_backend_vk_context *) backend_dst->context;
+    ggml_backend_vk_buffer_context * dst_buf_ctx = (ggml_backend_vk_buffer_context *) dst->buffer->context;
+    ggml_backend_vk_buffer_context * src_buf_ctx = (ggml_backend_vk_buffer_context *) src->buffer->context;
+    if (src_buf_ctx->dev_buffer->device == dst_buf_ctx->dev_buffer->device) {
+        return false;
+    }
+    auto old = g_xdev_pending.find(dst);
+    if (old != g_xdev_pending.end()) {
+        if (old->second.fd >= 0) {
+            close(old->second.fd);
+        }
+        g_xdev_pending.erase(old);
+    }
+    vk_xdev_pending p;
+    if (!ggml_vk_xdev_fence_copy(backend_src, ctx, src_buf_ctx->dev_buffer, vk_tensor_offset(src) + src->view_offs,
+                                 dst_buf_ctx->dev_buffer, 0, ggml_nbytes(src), 1, &p)) {
+        return false;
+    }
+    g_xdev_pending[dst] = p;
     return true;
 }
 
@@ -15450,6 +15513,21 @@ static bool ggml_backend_vk_cpy_tensor_async(ggml_backend_t backend_src, ggml_ba
 
         // Another Vulkan device: wait for the source, read into pinned host memory of this device, queue the upload here
         if (src_buf_ctx->dev_buffer->device != dst_buf->device) {
+            {
+                // G8: the source half was recorded right after the producing split
+                auto pit = g_xdev_pending.find(dst);
+                if (pit != g_xdev_pending.end()) {
+                    vk_xdev_pending p = pit->second;
+                    g_xdev_pending.erase(pit);
+                    if (ggml_vk_xdev_fence_copy(backend_src, ctx, dst_buf, 0, dst_buf, vk_tensor_offset(dst) + dst->view_offs, p.n, 2, &p)) {
+                        return true;
+                    }
+                    if (p.fd >= 0) {
+                        close(p.fd);
+                    }
+                    ggml_backend_synchronize(backend_src);
+                }
+            }
             if (ggml_vk_xdev_fence_copy(backend_src, ctx, src_buf_ctx->dev_buffer, vk_tensor_offset(src) + src->view_offs,
                                         dst_buf, vk_tensor_offset(dst) + dst->view_offs, ggml_nbytes(src))) {
                 return true;
@@ -17456,6 +17534,7 @@ ggml_backend_t ggml_backend_vk_init(size_t dev_num) {
     ggml_backend_vk_context * ctx = new ggml_backend_vk_context;
     ggml_vk_init(ctx, dev_num);
     ggml_vk_start_keepalive(ctx);
+    ggml_backend_sched_set_precopy_fn(ggml_vk_xdev_precopy);
 
     ggml_backend_t vk_backend = new ggml_backend {
         /* .guid    = */ ggml_backend_vk_guid(),
