@@ -1,4 +1,5 @@
 #include "llama-context.h"
+#include <set>
 
 #include "ggml.h"
 #include "llama-arch.h"
@@ -1740,7 +1741,14 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
         }
         const auto it = sampling.sampler_sigs.find(seq_id);
         if (it == sampling.sampler_sigs.end() || it->second != sig) {
-            sched_need_reserve = true;
+            // G7 step 4: only a structure this sequence has not had before needs a reserve (buffers only grow)
+            static const bool every_change = [] { const char * e = getenv("LLAMA_RESERVE_ON_EVERY_CHAIN_CHANGE"); return e && atoi(e) != 0; }();
+            static thread_local std::map<std::pair<const void *, llama_seq_id>, std::set<std::string>> seen;
+            auto & s_seen = seen[{ (const void *) this, seq_id }];
+            if (every_change || s_seen.count(sig) == 0) {
+                sched_need_reserve = true;
+            }
+            s_seen.insert(sig);
         }
         sampling.sampler_sigs[seq_id] = sig;
 
