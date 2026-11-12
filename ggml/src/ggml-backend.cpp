@@ -2222,7 +2222,10 @@ static enum ggml_status ggml_backend_sched_compute_splits_impl(ggml_backend_sche
 
 static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t sched) {
     if (!ggml_sched_timing_on()) {
-        return ggml_backend_sched_compute_splits_impl(sched);
+        ggml_trace("gr0", sched->n_splits, 0);
+        enum ggml_status st0 = ggml_backend_sched_compute_splits_impl(sched);
+        ggml_trace("gr1", sched->n_splits, 0);
+        return st0;
     }
     const int64_t t0 = ggml_time_us();
     enum ggml_status st = ggml_backend_sched_compute_splits_impl(sched);
@@ -2253,6 +2256,7 @@ static enum ggml_status ggml_backend_sched_compute_splits_impl(ggml_backend_sche
         // ensure the previous split's async work has completed before we start
         // this split, the allocator may have reused buffer regions across splits
         if (split->n_inputs == 0 && prev_backend_id >= 0 && prev_backend_id != split_backend_id) {
+            ggml_trace("es0", prev_backend_id, split_backend_id);
             if (sched->events[prev_backend_id][sched->cur_copy] != NULL) {
                 ggml_backend_event_synchronize(sched->events[prev_backend_id][sched->cur_copy]);
             } else {
@@ -2260,6 +2264,7 @@ static enum ggml_status ggml_backend_sched_compute_splits_impl(ggml_backend_sche
             }
         }
 
+        ggml_trace("cp0", split_backend_id, split->n_inputs);
         const int64_t t_copy0 = timing ? ggml_time_us() : 0;
         // copy the input tensors to the split backend
         // the weights in host memory are copied last, so that the copy callback can read the other inputs of the split
@@ -2279,6 +2284,7 @@ static enum ggml_status ggml_backend_sched_compute_splits_impl(ggml_backend_sche
             }
         }
 
+        ggml_trace("cp1", split_backend_id, split->graph.n_nodes);
         const int64_t t_comp0 = timing ? ggml_time_us() : 0;
         if (timing) {
             g_st_copy_us[split_backend_id] += t_comp0 - t_copy0;
@@ -2286,6 +2292,7 @@ static enum ggml_status ggml_backend_sched_compute_splits_impl(ggml_backend_sche
         }
         if (!sched->callback_eval) {
             enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
+            ggml_trace("ca1", split_backend_id, split->graph.n_nodes);
             if (timing) {
                 g_st_comp_us[split_backend_id] += ggml_time_us() - t_comp0;
             }
