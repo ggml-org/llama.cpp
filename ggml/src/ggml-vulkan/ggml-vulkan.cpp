@@ -16503,6 +16503,14 @@ static ggml_status ggml_backend_vk_graph_compute_impl(ggml_backend_t backend, gg
     // small graphs gain nothing from splitting, each submit costs CPU time
     uint64_t flops_per_submit = ctx->last_total_flops < 1'000'000'000ULL ? 0 :
         std::clamp(ctx->last_total_flops / 40u, std::min<uint64_t>(100'000'000ULL, flops_cap), flops_cap);
+    {
+        // G7 step 3: fewer, larger submits for decode-sized graphs (keeps two pipelined ubatches under amdgpu's
+        // 32-job software queue); prompt-sized graphs keep the default split (2 s job timeout)
+        static const uint64_t decode_submits = [] { const char * e = getenv("GGML_VK_DECODE_SUBMITS"); return e ? (uint64_t) atoi(e) : 0; }();
+        if (decode_submits > 0 && ctx->last_total_flops > 0 && ctx->last_total_flops < 2'000'000'000'000ULL) {
+            flops_per_submit = std::min(flops_cap, ctx->last_total_flops / decode_submits);
+        }
+    }
 
     auto const submit_after = [&](int start, int end) {
         if (ctx->device->serialize_submissions) {
