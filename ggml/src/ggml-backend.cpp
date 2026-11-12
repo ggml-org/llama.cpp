@@ -2268,11 +2268,29 @@ static enum ggml_status ggml_backend_sched_compute_splits_impl(ggml_backend_sche
         const int64_t t_copy0 = timing ? ggml_time_us() : 0;
         // copy the input tensors to the split backend
         // the weights in host memory are copied last, so that the copy callback can read the other inputs of the split
+        static const bool inputs_first = [] { const char * e = getenv("GGML_SCHED_INPUTS_FIRST"); return e && atoi(e) != 0; }();
+        if (inputs_first) {
+            // G3g: user inputs first (their synchronize then finds nothing of this graph pending on the split backend),
+            // then the cross-device intermediates (GPU-side waits only)
+            for (int input_id = 0; input_id < split->n_inputs; input_id++) {
+                struct ggml_tensor * in = split->inputs[input_id];
+                if (!ggml_backend_sched_is_host_weight(in) && (in->flags & GGML_TENSOR_FLAG_INPUT)) {
+                    ggml_backend_sched_copy_input(sched, split, in);
+                }
+            }
+            for (int input_id = 0; input_id < split->n_inputs; input_id++) {
+                struct ggml_tensor * in = split->inputs[input_id];
+                if (!ggml_backend_sched_is_host_weight(in) && !(in->flags & GGML_TENSOR_FLAG_INPUT)) {
+                    ggml_backend_sched_copy_input(sched, split, in);
+                }
+            }
+        } else {
         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
             struct ggml_tensor * input = split->inputs[input_id];
             if (!ggml_backend_sched_is_host_weight(input) && sched->hv_tensor_requires_copy[hash_id(input)]) {
                 ggml_backend_sched_copy_input(sched, split, input);
             }
+        }
         }
         // after the copies above, which may read host memory reused by the copies of the next split
         // before the weights, whose copy callback may queue large uploads
