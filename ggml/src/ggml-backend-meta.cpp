@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <cstdlib>
 #include <map>
 #include <memory>
 #include <set>
@@ -18,6 +19,62 @@
 #include <tuple>
 #include <utility>
 #include <vector>
+#include <atomic>
+#include <thread>
+#include <chrono>
+
+// fa27-up10: per-backend submission threads for the tensor-split compute loop (GGML_META_PAR_SUBMIT=1)
+namespace {
+struct ggml_meta_par_worker {
+    std::thread        th;
+    std::atomic<int>   state{0}; // 0 idle, 1 run, 2 quit
+    ggml_backend_t     be = nullptr;
+    ggml_cgraph *      cg = nullptr;
+    ggml_status        st = GGML_STATUS_SUCCESS;
+};
+struct ggml_meta_par_pool {
+    std::vector<std::unique_ptr<ggml_meta_par_worker>> w;
+    void ensure(size_t n) {
+        while (w.size() < n) {
+            auto p = std::make_unique<ggml_meta_par_worker>();
+            ggml_meta_par_worker * r = p.get();
+            r->th = std::thread([r] {
+                auto last = std::chrono::steady_clock::now();
+                for (;;) {
+                    const int s = r->state.load(std::memory_order_acquire);
+                    if (s == 1) {
+                        r->st = ggml_backend_graph_compute_async(r->be, r->cg);
+                        r->state.store(0, std::memory_order_release);
+                        last = std::chrono::steady_clock::now();
+                    } else if (s == 2) {
+                        return;
+                    } else if (std::chrono::steady_clock::now() - last > std::chrono::milliseconds(300)) {
+                        std::this_thread::sleep_for(std::chrono::microseconds(200)); // idle server: stop spinning
+                    } else {
+                        std::this_thread::yield();
+                    }
+                }
+            });
+            w.push_back(std::move(p));
+        }
+    }
+    ~ggml_meta_par_pool() {
+        for (auto & p : w) {
+            p->state.store(2, std::memory_order_release);
+        }
+        for (auto & p : w) {
+            if (p->th.joinable()) {
+                p->th.join();
+            }
+        }
+    }
+};
+ggml_meta_par_pool g_meta_par_pool;
+bool ggml_meta_par_submit() {
+    static const bool on = [] { const char * e = getenv("GGML_META_PAR_SUBMIT"); return e && atoi(e) != 0; }();
+    return on;
+}
+} // namespace
 
 struct ggml_backend_meta_device;
 struct ggml_backend_meta_buffer_type;
@@ -2529,13 +2586,41 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
     };
 
 
+    const bool par_submit = n_backends > 1 && ggml_meta_par_submit();
+    if (par_submit) {
+        g_meta_par_pool.ensure(n_backends - 1);
+    }
     for (size_t i = 0; i < backend_ctx->n_subgraphs; i++) {
+        if (par_submit) {
+            for (size_t j = 1; j < n_backends; j++) {
+                auto & bcj = backend_ctx->backend_configs[j];
+                auto & w   = *g_meta_par_pool.w[j - 1];
+                w.be = bcj.backend;
+                w.cg = bcj.cgraphs[i].cgraph_main;
+                w.state.store(1, std::memory_order_release);
+            }
+            ggml_status status = ggml_backend_graph_compute_async(backend_ctx->backend_configs[0].backend,
+                                                                  backend_ctx->backend_configs[0].cgraphs[i].cgraph_main);
+            for (size_t j = 1; j < n_backends; j++) {
+                auto & w = *g_meta_par_pool.w[j - 1];
+                while (w.state.load(std::memory_order_acquire) != 0) {
+                    std::this_thread::yield();
+                }
+                if (w.st != GGML_STATUS_SUCCESS) {
+                    status = w.st;
+                }
+            }
+            if (status != GGML_STATUS_SUCCESS) {
+                return status;
+            }
+        } else {
         for (size_t j = 0; j < n_backends; j++) {
             auto & bcj = backend_ctx->backend_configs[j];
             const ggml_status status = ggml_backend_graph_compute_async(bcj.backend, bcj.cgraphs[i].cgraph_main);
             if (status != GGML_STATUS_SUCCESS) {
                 return status;
             }
+        }
         }
 
         if (n_backends > 1 && i < backend_ctx->n_subgraphs - 1) {
