@@ -1854,6 +1854,14 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 continue;
             }
             const int32_t keep = d.n_keep < 0 ? n : std::min(d.n_keep, n);
+            // stale rows (the server truncated or reused the draft memory since they were deferred) no longer
+            // continue the sequence: drop them (drafts only affect speed)
+            const llama_pos pmax = llama_memory_seq_pos_max(llama_get_memory(params.ctx_dft), seq_id);
+            if (pmax != d.pos[0] - 1) {
+                ggml_trace("mgx", seq_id, (int64_t) d.pos[0] - 1 - pmax);
+                d.tok.clear(); d.pos.clear(); d.h.clear(); d.n_keep = -1;
+                continue;
+            }
             for (int32_t r = 0; r < keep; ++r) {
                 const int32_t idx = batch.add(d.tok[r], d.pos[r], seq_id, false);
                 batch.set_embd_state(idx, { d.h.data() + (size_t) r * n_embd, 1, (size_t) n_embd });
@@ -1874,8 +1882,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         const int32_t rc = llama_process(params.ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
         batch.clear();
         if (rc != 0) {
-            SPC_ERR("G3c': flush of deferred draft rows failed rc=%d\n", (int) rc);
-            return false;
+            // not fatal: the rows only feed the drafter
+            SPC_WRN("G3c': flush of deferred draft rows failed rc=%d, dropped\n", (int) rc);
         }
         return true;
     }
