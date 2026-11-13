@@ -4,8 +4,9 @@ import { extensions } from '#lib/extensions/index.ts';
 let started: Promise<void> | undefined;
 
 /**
- * Activate the built-in extensions, as the app does at startup. A story
- * that shows what an extension adds awaits this in its `beforeEach`.
+ * Activate the built-in extensions, as the app does at startup. Storybook
+ * runs this once before all stories (`.storybook/preview.ts`), so a story
+ * does not call it.
  * Safe to call again: they are registered and activated once.
  */
 export function activateBuiltInExtensions(): Promise<void> {
