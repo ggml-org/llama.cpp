@@ -6923,6 +6923,11 @@ static vk_pipeline ggml_vk_guess_matmul_pipeline_map(ggml_backend_vk_context * c
         uint32_t m, uint32_t n, bool aligned, bool mul_mat_id) {
     auto& selector = mul_mat_id ? ctx->device->matmul_id_tile_selector : ctx->device->matmul_tile_selector;
     uint32_t idx = selector(m, n, 0, ctx->device->shader_core_count, configs);
+    if (!mul_mat_id) {
+        // G13 experiment: GGML_VK_MM_TILE=<0|1|2> forces the small / medium / large pipeline
+        static const int mm_tile = [] { const char * e = getenv("GGML_VK_MM_TILE"); return e ? atoi(e) : -1; }();
+        if (mm_tile >= 0) idx = (uint32_t) mm_tile;
+    }
     if (idx >= configs.size()) idx = (uint32_t)configs.size() - 1;
     return (aligned && configs[idx].aligned) ? configs[idx].aligned : configs[idx].unaligned;
 }
@@ -6932,6 +6937,11 @@ static uint32_t ggml_vk_guess_matmul_pipeline_align_map(ggml_backend_vk_context 
         uint32_t m, uint32_t n, bool mul_mat_id) {
     auto& selector = mul_mat_id ? ctx->device->matmul_id_tile_selector : ctx->device->matmul_tile_selector;
     uint32_t idx = selector(m, n, 0, ctx->device->shader_core_count, configs);
+    if (!mul_mat_id) {
+        // G13 experiment: GGML_VK_MM_TILE=<0|1|2> forces the small / medium / large pipeline
+        static const int mm_tile = [] { const char * e = getenv("GGML_VK_MM_TILE"); return e ? atoi(e) : -1; }();
+        if (mm_tile >= 0) idx = (uint32_t) mm_tile;
+    }
     if (idx >= configs.size()) idx = (uint32_t)configs.size() - 1;
     return configs[idx].align;
 }
