@@ -184,6 +184,11 @@ static bool llama_expert_hist_cb(struct ggml_tensor * t, bool ask, void * /*user
     }
     struct ggml_tensor * base = t->view_src ? t->view_src : t;
     const size_t off0 = t->view_src ? t->view_offs : 0;
+    static FILE * trace = [] { const char * e = getenv("LLAMA_EXPERT_TRACE"); return e && *e ? fopen(e, "wb") : (FILE *) nullptr; }();
+    if (trace != nullptr) {
+        const int16_t hdr[3] = { (int16_t) il, (int16_t) t->ne[0], (int16_t) t->ne[1] };
+        fwrite(hdr, sizeof(int16_t), 3, trace);
+    }
     int32_t ids[64];
     for (int64_t c = 0; c < t->ne[1]; c++) {
         ggml_backend_tensor_get(base, ids, off0 + c * t->nb[1], t->ne[0] * sizeof(int32_t));
@@ -191,7 +196,14 @@ static bool llama_expert_hist_cb(struct ggml_tensor * t, bool ask, void * /*user
             if (ids[i] >= 0 && ids[i] < 1024) {
                 hist[il * 1024 + ids[i]]++;
             }
+            if (trace != nullptr) {
+                const int16_t id16 = (int16_t) ids[i];
+                fwrite(&id16, sizeof(int16_t), 1, trace);
+            }
         }
+    }
+    if (trace != nullptr && il >= 44) {
+        fflush(trace);
     }
     if (++n_reads % 4600 == 0 && path != nullptr) {
         FILE * f = fopen(path, "w");
