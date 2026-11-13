@@ -3250,6 +3250,34 @@ inline void ggml_sycl_op_mul_mat_sycl(
     bool use_fp16 = false;
 #endif
 
+    {
+        // fa27-up16 diagnostics: range of the activations that enter the dequantize + GEMM route
+        static const bool f16_stats = [] { const char * e = getenv("GGML_SYCL_F16_STATS"); return e && atoi(e) != 0; }();
+        if (f16_stats && src1->type == GGML_TYPE_F32) {
+            static std::atomic<float>  seen_max{ 0.0f };
+            static std::atomic<size_t> seen_n{ 0 };
+            const float * a  = src1_ddf_i;
+            const size_t  ne = (size_t) src1_ncols * ne10;
+            float         mx = 0.0f;
+            {
+                sycl::buffer<float, 1> mb(&mx, sycl::range<1>(1));
+                stream->submit([&](sycl::handler & cgh) {
+                    auto red = sycl::reduction(mb, cgh, sycl::maximum<float>());
+                    cgh.parallel_for(sycl::range<1>(ne), red, [=](sycl::id<1> k, auto & m) { m.combine(sycl::fabs(a[k])); });
+                });
+            }
+            const size_t nn  = seen_n.fetch_add(1) + 1;
+            const float  old = seen_max.load();
+            if (mx > old * 1.25f || nn % 20000 == 0) {
+                if (mx > old) {
+                    seen_max.store(mx);
+                }
+                fprintf(stderr, "[sycl-f16] stats: GEMM %zu (%s, %lld x %lld activations), max |activation| %.4g (largest so far %.4g)\n",
+                        nn, dst->name, (long long) ne10, (long long) src1_ncols, (double) mx, (double) std::max(old, mx));
+            }
+        }
+    }
+
 #if GGML_SYCL_DNNL && defined(GGML_SYCL_HAS_BF16)
     // Fast path for bf16 src0
     if (src0->type == GGML_TYPE_BF16 && g_ggml_sycl_enable_dnn &&
@@ -8278,6 +8306,7 @@ struct ggml_backend_sycl_comm_context {
     uint8_t *                             nat_host = nullptr;
     size_t                                nat_host_bytes = 0;
     // fa27-up16 mirror: a reduction announced before its segment was submitted (slot reserved, tensors registered)
+    int *                                 f16_flag   = nullptr;   // host USM, one int per card: f16 payload overflow seen
     bool                                  prep_valid = false;
     size_t                                prep_k     = 0;
     std::vector<void *>                   prep_data;   // tensors[j]->data of the announced reduction
@@ -9197,9 +9226,31 @@ static bool ggml_sycl_comm_allreduce_native(ggml_backend_sycl_comm_context * com
         if (mirrored[j] || ar_exp_a == 3) {
             // fa27-up16: this card's matmul kernels wrote the partial into the host slot themselves
         } else if (tp_f16) {
+            if (comm->f16_flag == nullptr) {
+                comm->f16_flag = sycl::malloc_host<int>(16, q[0]->get_context());
+                GGML_ASSERT(comm->f16_flag);
+                for (int f = 0; f < 16; ++f) {
+                    comm->f16_flag[f] = 0;
+                }
+            }
+            if (comm->f16_flag[j] != 0) {
+                // set by an earlier reduction's kernel; a late report is enough, the values were clamped
+                static size_t n_over = 0;
+                fprintf(stderr, "[sycl-tp] f16 payload OVERFLOW on card %zu (%zu so far): a partial beyond +-65504 was clamped\n",
+                        j, ++n_over);
+                comm->f16_flag[j] = 0;
+            }
             const float * src  = (const float *) tensors[j]->data;
             sycl::half *  dstp = (sycl::half *) (H + j * slot_bytes);
-            q[j]->parallel_for(sycl::range<1>(nelem), [=](sycl::id<1> k) { dstp[k] = (sycl::half) src[k]; });
+            int *         flag = comm->f16_flag + j;
+            q[j]->parallel_for(sycl::range<1>(nelem), [=](sycl::id<1> k) {
+                float v = src[k];
+                if (sycl::fabs(v) > 65504.0f) {
+                    v     = v > 0.0f ? 65504.0f : -65504.0f;
+                    *flag = 1;
+                }
+                dstp[k] = (sycl::half) v;
+            });
         } else if (tp_copy == 1 && nbytes_j >= tp_copy_min) {
             // the driver's copy, appended to the same in-order list as the kernels and the signal below
             if (zeCommandListAppendMemoryCopy(comm->nat_cl[j], H + j * slot_bytes, tensors[j]->data, (size_t) nbytes_j,
@@ -9251,7 +9302,9 @@ static bool ggml_sycl_comm_allreduce_native(ggml_backend_sycl_comm_context * com
             const uint8_t * Hb = H;
             const size_t    sb = slot_bytes;
             q[i]->parallel_for(sycl::range<1>(nelem), [=](sycl::id<1> idx) {
-                float acc = (float) (sycl::half) o[idx];
+                float own = o[idx];
+                own       = own > 65504.0f ? 65504.0f : (own < -65504.0f ? -65504.0f : own);
+                float acc = (float) (sycl::half) own;
                 for (int s2 = 0; s2 < no; ++s2) {
                     acc += (float) ((const sycl::half *) (Hb + (size_t) oj[s2] * sb))[idx];
                 }
