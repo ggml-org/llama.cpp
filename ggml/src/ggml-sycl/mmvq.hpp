@@ -22,6 +22,9 @@ inline bool ggml_sycl_q5_k_mmvq_reuse(int device) {
     return arch == gpu_arch::intel_gpu_bmg_g21 || arch == gpu_arch::intel_gpu_bmg_g31;
 }
 
+// widest batch (columns of src1) the quantized mat-vec kernels take for this weight type
+int ggml_sycl_mmvq_max_cols(enum ggml_type type);
+
 void ggml_sycl_op_mul_mat_vec_q(
     ggml_backend_sycl_context & ctx,
     const ggml_tensor *src0, const ggml_tensor *src1, ggml_tensor *dst,

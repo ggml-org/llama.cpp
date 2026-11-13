@@ -1,3 +1,4 @@
+#include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 #include "mmvq.hpp"
 
 #include "ggml.h"
@@ -1760,6 +1761,213 @@ static bool dispatch_mul_mat_vec_q4_k_v2(const void * vx, const void * vgate, co
     }
 }
 
+
+// Q4_K wide kernel v3 (fa27-up15; GGML_SYCL_Q4K_V3=N: from N columns on, 0 / unset = off). v2 gives a row to a
+// sub-group, so every lane loads its own activation bytes for every column (per-lane gathers) and sums them again.
+// Here the 16 lanes of a sub-group are 16 rows that walk the same weight columns: a column's 64 activation bytes, its
+// scale and its block sums are one uniform load / computation per sub-group, and a lane's work per column is 16 dp4a
+// and a few float ops. No sub-group reduction. Matrices with few rows would give too few sub-groups, so a work-group
+// can hold P sub-groups for the same 16 rows, each on 1/P of the weight columns, summed through local memory.
+static int ggml_sycl_q4k_v3() {
+    static const int v = [] { const char * e = getenv("GGML_SYCL_Q4K_V3"); return e ? atoi(e) : 0; }();
+    return v;
+}
+
+// columns per kernel pass (1..16); wider batches are cut into balanced passes
+static int ggml_sycl_q4k_v3_w() {
+    static const int v = [] {
+        const char * e = getenv("GGML_SYCL_Q4K_V3_W");
+        const int    w = e ? atoi(e) : 16;
+        return w < 1 ? 1 : (w > 16 ? 16 : w);
+    }();
+    return v;
+}
+
+int ggml_sycl_mmvq_max_cols(enum ggml_type type) {
+    if (type == GGML_TYPE_Q4_K && ggml_sycl_q4k_v3() > 0) {
+        static const int maxn = [] { const char * e = getenv("GGML_SYCL_Q4K_V3_MAXN"); return e ? atoi(e) : 64; }();
+        return maxn > MMVQ_MAX_BATCH_SIZE ? maxn : MMVQ_MAX_BATCH_SIZE;
+    }
+    return MMVQ_MAX_BATCH_SIZE;
+}
+
+template <int ncols_dst, bool split>
+static void mul_mat_vec_q4_k_v3(const void * __restrict__ vx, const void * __restrict__ vy, float * __restrict__ dst,
+                                const int ncols, const int nrows, const int stride_col_y_bytes,
+                                const int stride_col_dst, const int nparts, float * lm,
+                                const sycl::nd_item<3> & nd_item) {
+    const auto sg   = nd_item.get_sub_group();
+    const int  lane = sg.get_local_linear_id();
+    const int  part = sg.get_group_linear_id();
+    const int  row  = nd_item.get_group_linear_id() * WARP_SIZE + lane;
+    const bool live = row < nrows;
+    const int  r    = live ? row : nrows - 1;
+
+    const int    blocks_per_row = ncols / QK_K;
+    const size_t nblocks        = (size_t) nrows * blocks_per_row;
+    const size_t scales_off     = nblocks * (QK_K / 2);
+    const size_t dm_off         = scales_off + nblocks * K_SCALE_SIZE;
+    const int    b_begin        = (int) ((int64_t) part * blocks_per_row / nparts);
+    const int    b_end          = (int) ((int64_t) (part + 1) * blocks_per_row / nparts);
+    const uint8_t * base        = (const uint8_t *) vx;
+
+    float acc[ncols_dst];
+#pragma unroll
+    for (int c = 0; c < ncols_dst; ++c) {
+        acc[c] = 0.0f;
+    }
+
+    for (int b = b_begin; b < b_end; ++b) {
+        const size_t     ib = (size_t) r * blocks_per_row + b;
+        const uint32_t * sp = (const uint32_t *) (base + scales_off + ib * K_SCALE_SIZE);
+        const uint32_t   s0 = sp[0], s1 = sp[1], s2 = sp[2];
+        const sycl::half2 dm  = *(const sycl::half2 *) (base + dm_off + ib * sizeof(sycl::half2));
+        const float      d    = (float) dm[0];
+        const float      dmin = (float) dm[1];
+        auto byte = [&](int i) -> uint32_t {
+            const uint32_t w = i < 4 ? s0 : (i < 8 ? s1 : s2);
+            return (w >> (8 * (i & 3))) & 0xFF;
+        };
+        // get_scale_min_k4
+        auto scale_min = [&](int j, float & sc, float & m) {
+            if (j < 4) {
+                sc = (float) (byte(j) & 63);
+                m  = (float) (byte(j + 4) & 63);
+            } else {
+                sc = (float) ((byte(j + 4) & 0xF) | ((byte(j - 4) >> 6) << 4));
+                m  = (float) ((byte(j + 4) >> 4) | ((byte(j) >> 6) << 4));
+            }
+        };
+        const sycl::vec<int, 4> * qp = (const sycl::vec<int, 4> *) (base + ib * (QK_K / 2));
+#pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            // 32 bytes of codes: low nibbles = sub-block 2g, high nibbles = sub-block 2g + 1
+            const sycl::vec<int, 4> q0 = qp[2 * g];
+            const sycl::vec<int, 4> q1 = qp[2 * g + 1];
+            int qlo[8], qhi[8];
+#pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                qlo[t]     = q0[t] & 0x0F0F0F0F;
+                qhi[t]     = (q0[t] >> 4) & 0x0F0F0F0F;
+                qlo[4 + t] = q1[t] & 0x0F0F0F0F;
+                qhi[4 + t] = (q1[t] >> 4) & 0x0F0F0F0F;
+            }
+            float sc_lo, m_lo, sc_hi, m_hi;
+            scale_min(2 * g, sc_lo, m_lo);
+            scale_min(2 * g + 1, sc_hi, m_hi);
+            const float wlo = d * sc_lo, whi = d * sc_hi;
+            const float mlo = dmin * m_lo, mhi = dmin * m_hi;
+
+            const int k0 = b * QK_K + 64 * g;
+#pragma unroll
+            for (int c = 0; c < ncols_dst; ++c) {
+                // uniform over the sub-group: one 64-byte load, the two block scales and the two block sums
+                const char *              yc = (const char *) vy + (size_t) c * stride_col_y_bytes;
+                const sycl::vec<int, 16>  av = *(const sycl::vec<int, 16> *) (yc + k0);
+                const sycl::half2 *       ds = (const sycl::half2 *) (yc + ncols) + k0 / QK8_1;
+                const sycl::half2 h_lo = ds[0], h_hi = ds[1];
+                const float d8_lo = (float) h_lo[0], fs_lo = (float) h_lo[1];   // fs = d8 * sum of the block's bytes
+                const float d8_hi = (float) h_hi[0], fs_hi = (float) h_hi[1];
+                int dlo = 0, dhi = 0;
+#pragma unroll
+                for (int t = 0; t < 8; ++t) {
+                    dlo = ggml_sycl_dp4a(qlo[t], av[t], dlo);
+                    dhi = ggml_sycl_dp4a(qhi[t], av[8 + t], dhi);
+                }
+                acc[c] += (d8_lo * wlo) * (float) dlo + (d8_hi * whi) * (float) dhi - (mlo * fs_lo + mhi * fs_hi);
+            }
+        }
+    }
+
+    if constexpr (split) {
+#pragma unroll
+        for (int c = 0; c < ncols_dst; ++c) {
+            lm[(part * WARP_SIZE + lane) * ncols_dst + c] = acc[c];
+        }
+        sycl::group_barrier(nd_item.get_group());
+        if (part == 0 && live) {
+#pragma unroll
+            for (int c = 0; c < ncols_dst; ++c) {
+                float sum = 0.0f;
+                for (int p = 0; p < nparts; ++p) {
+                    sum += lm[(p * WARP_SIZE + lane) * ncols_dst + c];
+                }
+                dst[(size_t) c * stride_col_dst + row] = sum;
+            }
+        }
+    } else {
+        if (live) {
+#pragma unroll
+            for (int c = 0; c < ncols_dst; ++c) {
+                dst[(size_t) c * stride_col_dst + row] = acc[c];
+            }
+        }
+    }
+}
+
+template <int ncols_dst>
+static void launch_mul_mat_vec_q4_k_v3(const void * vx, const void * vy, float * dst, const int ncols, const int nrows,
+                                       const int stride_col_y_bytes, const int stride_col_dst, dpct::queue_ptr stream) {
+    GGML_ASSERT(ncols % QK_K == 0);
+    // GGML_SYCL_Q4K_V3_PARTS: sub-groups per 16 rows, each on 1/P of the weight columns (1, 2, 4, 8 or 16; default 8,
+    // the best or near it on every 27B shape; 1 = no split, 3-7x slower on matrices with few rows)
+    static const int parts_max = [] {
+        const char * e = getenv("GGML_SYCL_Q4K_V3_PARTS");
+        const int    v = e ? atoi(e) : 8;
+        return v < 1 ? 1 : (v > 16 ? 16 : v);
+    }();
+    const int blocks_per_row = ncols / QK_K;
+    const int nsg            = ceil_div(nrows, (int) WARP_SIZE);
+    int       nparts         = 1;
+    while (nparts * 2 <= parts_max && nparts * 2 <= blocks_per_row) {
+        nparts *= 2;
+    }
+    const sycl::ext::oneapi::experimental::properties props256{ sycl::ext::intel::experimental::grf_size<256> };
+    const sycl::range<3> block_nums(1, 1, nsg);
+    const sycl::range<3> block_dims(1, 1, nparts * WARP_SIZE);
+    if (nparts == 1) {
+        stream->submit([&](sycl::handler & cgh) {
+            auto k = [=](sycl::nd_item<3> nd_item) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+                mul_mat_vec_q4_k_v3<ncols_dst, false>(vx, vy, dst, ncols, nrows, stride_col_y_bytes, stride_col_dst, 1,
+                                                      nullptr, nd_item);
+            };
+            cgh.parallel_for(sycl::nd_range<3>(block_nums * block_dims, block_dims), props256, k);
+        });
+        return;
+    }
+    stream->submit([&](sycl::handler & cgh) {
+        sycl::local_accessor<float, 1> lm(sycl::range<1>((size_t) nparts * WARP_SIZE * ncols_dst), cgh);
+        auto k = [=](sycl::nd_item<3> nd_item) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+            mul_mat_vec_q4_k_v3<ncols_dst, true>(vx, vy, dst, ncols, nrows, stride_col_y_bytes, stride_col_dst, nparts,
+                                                 &lm[0], nd_item);
+        };
+        cgh.parallel_for(sycl::nd_range<3>(block_nums * block_dims, block_dims), props256, k);
+    });
+}
+
+static void dispatch_mul_mat_vec_q4_k_v3(const void * vx, const void * vy, float * dst, const int ncols,
+                                         const int nrows, const int ncols_dst, const int stride_col_y_bytes,
+                                         const int stride_col_dst, dpct::queue_ptr stream) {
+    const int w   = ggml_sycl_q4k_v3_w();
+    const int nch = (ncols_dst + w - 1) / w;
+    int       c   = 0;
+    for (int i = 0; i < nch; ++i) {
+        const int    n  = (ncols_dst - c + (nch - i) - 1) / (nch - i);
+        const void * y  = (const char *) vy + (size_t) c * stride_col_y_bytes;
+        float *      o  = dst + (size_t) c * stride_col_dst;
+#define Q4K_V3_CASE(N) case N: launch_mul_mat_vec_q4_k_v3<N>(vx, y, o, ncols, nrows, stride_col_y_bytes, stride_col_dst, stream); break;
+        switch (n) {
+            Q4K_V3_CASE(1)  Q4K_V3_CASE(2)  Q4K_V3_CASE(3)  Q4K_V3_CASE(4)
+            Q4K_V3_CASE(5)  Q4K_V3_CASE(6)  Q4K_V3_CASE(7)  Q4K_V3_CASE(8)
+            Q4K_V3_CASE(9)  Q4K_V3_CASE(10) Q4K_V3_CASE(11) Q4K_V3_CASE(12)
+            Q4K_V3_CASE(13) Q4K_V3_CASE(14) Q4K_V3_CASE(15) Q4K_V3_CASE(16)
+            default: GGML_ABORT("q4_K v3: bad column count");
+        }
+#undef Q4K_V3_CASE
+        c += n;
+    }
+}
+
 static void reorder_mul_mat_vec_q4_k_q8_1_sycl(const void * vx, const void * vy, float * dst, const int ncols,
     const int nrows, dpct::queue_ptr stream) {
     GGML_ASSERT(ncols % QK_K == 0);
@@ -1818,6 +2026,10 @@ static void reorder_mul_mat_vec_q4_k_q8_1_sycl_switch_ncols(
         const int ncols, const int nrows, const int ncols_dst,
         const int stride_col_y_bytes, const int stride_col_dst,
         dpct::queue_ptr stream) {
+    if (ggml_sycl_q4k_v3() > 0 && ncols_dst >= ggml_sycl_q4k_v3()) {
+        dispatch_mul_mat_vec_q4_k_v3(vx, vy, dst, ncols, nrows, ncols_dst, stride_col_y_bytes, stride_col_dst, stream);
+        return;
+    }
     if (ggml_sycl_q4k_v2() && (ncols_dst > 1 || ggml_sycl_q4k_v2() == 2) &&
         dispatch_mul_mat_vec_q4_k_v2<false>(vx, nullptr, vy, dst, ncols, nrows, ncols_dst, stride_col_y_bytes,
                                             stride_col_dst, GGML_GLU_OP_SWIGLU, stream)) {
@@ -2909,7 +3121,7 @@ void ggml_sycl_op_mul_mat_vec_q(ggml_backend_sycl_context & ctx, const ggml_tens
             case GGML_TYPE_Q4_K:
                 if ((ggml_tensor_extra_gpu *) dst->src[0]->extra &&
                     ((ggml_tensor_extra_gpu *) dst->src[0]->extra)->optimized_feature.reorder) {
-                    if (i == 0 && src1_ncols > 1 && src1_ncols <= 8) {
+                    if (i == 0 && src1_ncols > 1 && src1_ncols <= ggml_sycl_mmvq_max_cols(GGML_TYPE_Q4_K)) {
                         const int stride_col_y_bytes = src1_padded_col_size * q8_1_ts / q8_1_bs;
                         const int stride_col_dst     = dst->ne[0];
                         GGML_SYCL_DEBUG("Calling reorder_mul_mat_vec_q4_k_q8_1_sycl_switch_ncols ncols=%d\n", (int)src1_ncols);
@@ -2929,7 +3141,7 @@ void ggml_sycl_op_mul_mat_vec_q(ggml_backend_sycl_context & ctx, const ggml_tens
                         src0_dd_i, src1_ddq_i, dst_dd_i, ne00, row_diff,
                         src1_ncols, stride_col_y, stride_col_dst, stream);
                     return;
-                } else if (i == 0 || src1_ncols == 1) {
+                } else if (i == 0 || src1_ncols == 1 || src1_ncols > 8) {
                     GGML_SYCL_DEBUG("Calling mul_mat_vec_q4_K_q8_1_sycl\n");
                     mul_mat_vec_q4_K_q8_1_sycl(src0_dd_i, src1_ddq_i_bs, dst_dd_i_bs, ne00, row_diff, stream);
                 }

@@ -11911,6 +11911,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // The SYCL backend picks between one and two output rows per subgroup by row count when there
     // are two destination columns (Q4_K_MMVQ_ROW_PAIR_MIN_NROWS in ggml-sycl/mmvq.cpp). Cover both
     // sides of that boundary, including an odd row count above it for the row-pair tail.
+    // fa27-up15: wide Q4_K batches (rows not a multiple of 16, one block, uneven column parts)
+    for (int64_t m : {16, 40, 272}) {
+        for (int n : {2, 5, 8, 9, 12, 16, 17, 33, 64}) {
+            for (int64_t k : {256, 1024, 4352}) {
+                test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, m, n, k, { 1, 1 }, { 1, 1 }));
+            }
+        }
+    }
+
     for (int64_t m : {6271, 6272, 6273}) {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, m, 2, 1024, { 1, 1 }, { 1, 1 }));
     }
@@ -13843,6 +13852,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     for (int n : {1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 17, 24, 25, 32, 33}) {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 4096, n, 14336, {1, 1}, {1, 1}));
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 14336, n, 4096, {1, 1}, {1, 1}));
+    }
+
+    // fa27-up15: wide batches at the 27B's shapes (m = rows, k = weight columns)
+    for (int bs : {6, 7, 12, 16, 24, 32, 64}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 4096, bs, 14336, {1, 1}, {1, 1}));
+    }
+    for (int bs : {1, 2, 4, 6, 8, 12, 16, 24, 32, 64}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 17408, bs, 5120, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 5120, bs, 17408, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 5120, bs, 5120, {1, 1}, {1, 1}));
     }
 
     // Q4_K multi-column mat-vec
