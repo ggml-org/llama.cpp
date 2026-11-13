@@ -8275,6 +8275,10 @@ struct ggml_backend_sycl_comm_context {
     std::vector<uint8_t>                  nat_used;  // v12c: slot k has been used since its events were reset
     uint8_t *                             nat_host = nullptr;
     size_t                                nat_host_bytes = 0;
+    // fa27-up16 mirror: a reduction announced before its segment was submitted (slot reserved, tensors registered)
+    bool                                  prep_valid = false;
+    size_t                                prep_k     = 0;
+    std::vector<void *>                   prep_data;   // tensors[j]->data of the announced reduction
 
     void free_hostev() {
         if (hev_host) {
@@ -8899,6 +8903,60 @@ static bool ggml_sycl_comm_allreduce_ring(ggml_backend_sycl_comm_context * comm,
     return true;
 }
 
+
+// fa27-up16 all-reduce mirror registry: one entry per card, set by ggml_backend_sycl_comm_allreduce_prepare on the
+// main thread before a segment is submitted and cleared by the all-reduce. The MUL_MAT op that computes an announced
+// node opens a scope on its submission thread (ggml_sycl_tp_mirror_begin); inside it the kernels that can write a
+// second destination ask for it with ggml_sycl_tp_mirror_take. Matching is by node, not by address: the graph
+// allocator reuses addresses within a segment.
+struct ggml_sycl_tp_mirror_entry {
+    std::atomic<const ggml_tensor *> node{ nullptr };   // the announced tensor
+    size_t                           nbytes = 0;
+    uint8_t *                        host   = nullptr;  // this card's host slot
+    std::atomic<size_t>              done{ 0 };         // bytes the matmul kernels mirrored
+};
+static ggml_sycl_tp_mirror_entry g_sycl_tp_mirror[16];
+static std::atomic<int>          g_sycl_tp_mirror_n{ 0 };
+static thread_local struct {
+    ggml_sycl_tp_mirror_entry * e    = nullptr;
+    const uint8_t *             base = nullptr;
+} t_sycl_tp_mirror;
+
+void ggml_sycl_tp_mirror_begin(const struct ggml_tensor * node, const void * dst_data) {
+    t_sycl_tp_mirror.e = nullptr;
+    const int n = g_sycl_tp_mirror_n.load(std::memory_order_acquire);
+    for (int j = 0; j < n; ++j) {
+        if (g_sycl_tp_mirror[j].node.load(std::memory_order_acquire) == node) {
+            t_sycl_tp_mirror.e    = &g_sycl_tp_mirror[j];
+            t_sycl_tp_mirror.base = (const uint8_t *) dst_data;
+            return;
+        }
+    }
+}
+
+void ggml_sycl_tp_mirror_end() {
+    t_sycl_tp_mirror.e = nullptr;
+}
+
+float * ggml_sycl_tp_mirror_take(const float * dst, size_t nbytes) {
+    ggml_sycl_tp_mirror_entry * e = t_sycl_tp_mirror.e;
+    if (e == nullptr) {
+        return nullptr;
+    }
+    const uint8_t * b = t_sycl_tp_mirror.base;
+    const uint8_t * d = (const uint8_t *) dst;
+    if (d < b || d + nbytes > b + e->nbytes) {
+        return nullptr;
+    }
+    e->done.fetch_add(nbytes, std::memory_order_relaxed);
+    return (float *) (e->host + (d - b));
+}
+
+static bool ggml_sycl_tp_mirror_enabled() {
+    static const bool v = [] { const char * e = getenv("GGML_SYCL_TP_MIRROR"); return e && atoi(e) != 0; }();
+    return v;
+}
+
 // v11 small all-reduce: device -> host slot copies (no deps), host waits, add kernels read host slots (no deps)
 static bool ggml_sycl_comm_native_init(ggml_backend_sycl_comm_context * comm) {
     const size_t n = comm->backends.size();
@@ -8957,8 +9015,12 @@ static bool ggml_sycl_comm_native_init(ggml_backend_sycl_comm_context * comm) {
     return true;
 }
 
-// v12 small all-reduce: like v11's hostwait, but devices wait on each other with native L0 events, never the host
-static bool ggml_sycl_comm_allreduce_native(ggml_backend_sycl_comm_context * comm, struct ggml_tensor ** tensors) {
+// v12 small all-reduce: like v11's hostwait, but devices wait on each other with native L0 events, never the host.
+// Part 1 (ggml_sycl_comm_native_slot): the checks and the slot; false = this path does not take the tensors, *empty =
+// nothing to reduce. Part 2 (ggml_sycl_comm_allreduce_native): the kernels. fa27-up16 calls part 1 early for the mirror.
+static bool ggml_sycl_comm_native_slot(ggml_backend_sycl_comm_context * comm, struct ggml_tensor ** tensors, size_t * k_out,
+                                       bool * empty) {
+    *empty = false;
     static const bool enabled = [] { const char * e = getenv("GGML_SYCL_TP_NATIVE"); return e && atoi(e) != 0; }();
     if (!enabled || comm->nat_state < 0) {
         return false;
@@ -8979,6 +9041,7 @@ static bool ggml_sycl_comm_allreduce_native(ggml_backend_sycl_comm_context * com
         }
     }
     if (nelem == 0) {
+        *empty = true;
         return true;
     }
     const size_t nbytes = ggml_nbytes(tensors[0]);
@@ -9034,7 +9097,6 @@ static bool ggml_sycl_comm_allreduce_native(ggml_backend_sycl_comm_context * com
         comm->nat_idx = 0;
     }
     const size_t k = (size_t) comm->nat_idx++;
-    uint8_t *    H = comm->nat_host + k * n * slot_bytes;
     ze_event_handle_t * E = comm->nat_ev.data() + k * n;
     ze_event_handle_t * D = comm->nat_done.data() + k * n;
     if (comm->nat_used[k]) {
@@ -9052,12 +9114,61 @@ static bool ggml_sycl_comm_allreduce_native(ggml_backend_sycl_comm_context * com
         }
     }
     comm->nat_used[k] = 1;
+    *k_out = k;
+    return true;
+}
+
+static size_t ggml_sycl_comm_native_slot_bytes() {
+    static const size_t small_max = [] {
+        const char * e = getenv("GGML_SYCL_TP_HOSTEV_SMALL");
+        return e ? (size_t) atoll(e) : (size_t) 262144;
+    }();
+    return GGML_PAD(small_max, 256);
+}
+
+static bool ggml_sycl_comm_allreduce_native(ggml_backend_sycl_comm_context * comm, struct ggml_tensor ** tensors) {
+    const size_t n = comm->backends.size();
+    size_t       k = 0;
+    bool         mirrored[16] = {};
+    if (comm->prep_valid) {
+        // announced before the segment was submitted: the slot is reserved, the matmul kernels may have filled it
+        for (size_t j = 0; j < n; ++j) {
+            if (tensors[j]->data != comm->prep_data[j]) {
+                GGML_ABORT("[sycl-tp] mirror: the all-reduce is not the announced one");
+            }
+            auto & e = g_sycl_tp_mirror[j];
+            mirrored[j] = e.done.load(std::memory_order_relaxed) == e.nbytes;
+            e.node.store(nullptr, std::memory_order_release);
+        }
+        k = comm->prep_k;
+        comm->prep_valid = false;
+    } else {
+        bool empty = false;
+        if (!ggml_sycl_comm_native_slot(comm, tensors, &k, &empty)) {
+            return false;
+        }
+        if (empty) {
+            return true;
+        }
+    }
+    const ggml_type type       = tensors[0]->type;
+    const int64_t   nelem      = ggml_nelements(tensors[0]);
+    const size_t    slot_bytes = ggml_sycl_comm_native_slot_bytes();
+    std::vector<queue_ptr> q(n);
+    for (size_t i = 0; i < n; ++i) {
+        q[i] = ((ggml_backend_sycl_context *) comm->backends[i]->context)->stream();
+    }
+    uint8_t *    H = comm->nat_host + k * n * slot_bytes;
+    ze_event_handle_t * E = comm->nat_ev.data() + k * n;
+    ze_event_handle_t * D = comm->nat_done.data() + k * n;
 
     // every device: (reset its event of this parity,) copy its partial into its host slot, signal
     for (size_t j = 0; j < n; ++j) {
         // a kernel, not memcpy: the v2 adapter may route memcpy to a copy-engine list, and the native signal below
         // goes on the compute list under the queue, so it must follow work that runs on that list
-        if (type == GGML_TYPE_F32) {
+        if (mirrored[j]) {
+            // fa27-up16: this card's matmul kernels wrote the partial into the host slot themselves
+        } else if (type == GGML_TYPE_F32) {
             const float * src = (const float *) tensors[j]->data;
             float *       dstp = (float *) (H + j * slot_bytes);
             q[j]->parallel_for(sycl::range<1>(nelem), [=](sycl::id<1> k) { dstp[k] = src[k]; });
@@ -9414,6 +9525,45 @@ void ggml_backend_sycl_comm_free(void * comm_ctx_v) {
     delete comm_ctx;
 }
 
+
+// fa27-up16 (GGML_SYCL_TP_MIRROR=1): the meta backend announces the all-reduce that follows the segment it is about
+// to submit. If the native small path takes it, its slot is reserved now and the tensors are registered, so the
+// matmul kernels that produce them can write the partials into the host slots (ggml_sycl_tp_mirror_take).
+bool ggml_backend_sycl_comm_allreduce_prepare(void * comm_ctx_v, struct ggml_tensor ** tensors) try {
+    if (comm_ctx_v == nullptr || !ggml_sycl_tp_mirror_enabled()) {
+        return false;
+    }
+    auto * comm = static_cast<ggml_backend_sycl_comm_context *>(comm_ctx_v);
+    static const bool tp_events = [] { const char * e = getenv("GGML_SYCL_TP_EVENTS"); return e && atoi(e) != 0; }();
+    const size_t n = comm->backends.size();
+    if (comm->prep_valid || !comm->hostev || tp_events || ggml_sycl_tp_skip() || n > 16 ||
+        tensors[0]->type != GGML_TYPE_F32) {
+        return false;
+    }
+    size_t k     = 0;
+    bool   empty = false;
+    if (!ggml_sycl_comm_native_slot(comm, tensors, &k, &empty) || empty) {
+        return false;
+    }
+    const size_t slot_bytes = ggml_sycl_comm_native_slot_bytes();
+    uint8_t *    H          = comm->nat_host + k * n * slot_bytes;
+    comm->prep_data.resize(n);
+    for (size_t j = 0; j < n; ++j) {
+        auto & e = g_sycl_tp_mirror[j];
+        e.nbytes = ggml_nbytes(tensors[j]);
+        e.host   = H + j * slot_bytes;
+        e.done.store(0, std::memory_order_relaxed);
+        e.node.store(tensors[j], std::memory_order_release);
+        comm->prep_data[j] = tensors[j]->data;
+    }
+    g_sycl_tp_mirror_n.store((int) n, std::memory_order_release);
+    comm->prep_k     = k;
+    comm->prep_valid = true;
+    return true;
+} catch (const sycl::exception & e) {
+    GGML_ABORT("[sycl-tp] mirror: prepare failed: %s", e.what());
+}
+
 bool ggml_backend_sycl_comm_allreduce_tensor(void * comm_ctx_v, struct ggml_tensor ** tensors) try {
     if (comm_ctx_v == nullptr) {
         return false;
@@ -9648,6 +9798,9 @@ static void *ggml_backend_sycl_reg_get_proc_address(ggml_backend_reg_t reg, cons
     }
     if (strcmp(name, "ggml_backend_comm_allreduce_tensor") == 0) {
         return (void *)ggml_backend_sycl_comm_allreduce_tensor;
+    }
+    if (strcmp(name, "ggml_backend_comm_allreduce_prepare") == 0) {
+        return (void *)ggml_backend_sycl_comm_allreduce_prepare;
     }
 
     // SYCL doesn't support registering host memory, left here for reference

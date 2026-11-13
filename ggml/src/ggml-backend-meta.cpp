@@ -1955,6 +1955,7 @@ struct ggml_backend_meta_context {
 
     void *                               comm_ctx       = nullptr;
     ggml_backend_comm_allreduce_tensor_t comm_allreduce = nullptr;
+    ggml_backend_comm_allreduce_tensor_t comm_prepare   = nullptr;   // optional (fa27-up16)
 
     ggml_backend_meta_context(ggml_backend_dev_t meta_dev, const char * params) {
         const size_t n_devs = ggml_backend_meta_dev_n_devs(meta_dev);
@@ -1986,6 +1987,9 @@ struct ggml_backend_meta_context {
                 ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(
                     ggml_backend_get_device(simple_backends[0])), "ggml_backend_comm_allreduce_tensor");
             GGML_ASSERT(comm_allreduce != nullptr);
+            comm_prepare = (ggml_backend_comm_allreduce_tensor_t)
+                ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(
+                    ggml_backend_get_device(simple_backends[0])), "ggml_backend_comm_allreduce_prepare");
         }
     }
 
@@ -2591,6 +2595,17 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
         g_meta_par_pool.ensure(n_backends - 1);
     }
     for (size_t i = 0; i < backend_ctx->n_subgraphs; i++) {
+        if (n_backends > 1 && i < backend_ctx->n_subgraphs - 1 && backend_ctx->comm_ctx && backend_ctx->comm_prepare) {
+            // fa27-up16: announce the all-reduce that follows this segment, so the backend can have the segment's
+            // last kernel write its partial result where the reduction reads it
+            std::vector<ggml_tensor *> nodes;
+            nodes.reserve(n_backends);
+            for (size_t j = 0; j < n_backends; j++) {
+                ggml_cgraph * cgraph_ij = backend_ctx->backend_configs[j].cgraphs[i].cgraph_main;
+                nodes.push_back(cgraph_ij->nodes[cgraph_ij->n_nodes - 1]);
+            }
+            backend_ctx->comm_prepare(backend_ctx->comm_ctx, nodes.data());
+        }
         if (par_submit) {
             for (size_t j = 1; j < n_backends; j++) {
                 auto & bcj = backend_ctx->backend_configs[j];
