@@ -6878,7 +6878,9 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
         for (int i = 0; i < cgraph->n_nodes; i++) {
             const ggml_tensor * n = cgraph->nodes[i];
             if (n->op == GGML_OP_MUL_MAT && n->src[1] && n->src[1]->ne[1] > 0) {
-                g_sycl_op_timing_decode = n->src[1]->ne[1] <= 8 ? 1 : 0;
+                static const int64_t tmin = [] { const char * e = getenv("GGML_SYCL_OP_TIMING_MIN_COLS"); return e ? atoll(e) : 1; }();
+                static const int64_t tmax = [] { const char * e = getenv("GGML_SYCL_OP_TIMING_MAX_COLS"); return e ? atoll(e) : 8; }();
+                g_sycl_op_timing_decode = n->src[1]->ne[1] >= tmin && n->src[1]->ne[1] <= tmax ? 1 : 0;
                 break;
             }
         }
@@ -9166,8 +9168,48 @@ static bool ggml_sycl_comm_allreduce_native(ggml_backend_sycl_comm_context * com
     for (size_t j = 0; j < n; ++j) {
         // a kernel, not memcpy: the v2 adapter may route memcpy to a copy-engine list, and the native signal below
         // goes on the compute list under the queue, so it must follow work that runs on that list
-        if (mirrored[j]) {
+        static const int ar_exp_a = [] { const char * e = getenv("GGML_SYCL_TP_AR_EXP"); return e ? atoi(e) : 0; }();
+        static const int64_t tp_f16_min = [] { const char * e = getenv("GGML_SYCL_TP_F16"); return e ? atoll(e) : 0; }();
+        const bool tp_f16 = tp_f16_min > 0 && type == GGML_TYPE_F32 && (int64_t) ggml_nbytes(tensors[j]) >= tp_f16_min;
+        static const bool tp_f16_stats = [] { const char * e = getenv("GGML_SYCL_TP_F16_STATS"); return e && atoi(e) != 0; }();
+        if (tp_f16_stats && j == 0 && type == GGML_TYPE_F32) {
+            static float  seen_max = 0.0f;
+            static size_t seen_n   = 0;
+            const float * src = (const float *) tensors[0]->data;
+            float         mx  = 0.0f;
+            {
+                sycl::buffer<float, 1> mb(&mx, sycl::range<1>(1));
+                q[0]->submit([&](sycl::handler & cgh) {
+                    auto red = sycl::reduction(mb, cgh, sycl::maximum<float>());
+                    cgh.parallel_for(sycl::range<1>(nelem), red, [=](sycl::id<1> k, auto & m) { m.combine(sycl::fabs(src[k])); });
+                });
+            }
+            seen_n++;
+            if (mx > seen_max * 1.25f || seen_n % 5000 == 0) {
+                seen_max = std::max(seen_max, mx);
+                fprintf(stderr, "[sycl-tp] f16 stats: reduction %zu, %lld elements, max |partial| %.4g (largest so far %.4g)\n",
+                        seen_n, (long long) nelem, (double) mx, (double) seen_max);
+            }
+        }
+        static const int tp_copy = [] { const char * e = getenv("GGML_SYCL_TP_COPY"); return e ? atoi(e) : 0; }();
+        static const int64_t tp_copy_min = [] { const char * e = getenv("GGML_SYCL_TP_COPY_MIN"); return e ? atoll(e) : 1048576; }();
+        const int64_t nbytes_j = (int64_t) ggml_nbytes(tensors[j]);
+        if (mirrored[j] || ar_exp_a == 3) {
             // fa27-up16: this card's matmul kernels wrote the partial into the host slot themselves
+        } else if (tp_f16) {
+            const float * src  = (const float *) tensors[j]->data;
+            sycl::half *  dstp = (sycl::half *) (H + j * slot_bytes);
+            q[j]->parallel_for(sycl::range<1>(nelem), [=](sycl::id<1> k) { dstp[k] = (sycl::half) src[k]; });
+        } else if (tp_copy == 1 && nbytes_j >= tp_copy_min) {
+            // the driver's copy, appended to the same in-order list as the kernels and the signal below
+            if (zeCommandListAppendMemoryCopy(comm->nat_cl[j], H + j * slot_bytes, tensors[j]->data, (size_t) nbytes_j,
+                                              nullptr, 0, nullptr) != ZE_RESULT_SUCCESS) {
+                GGML_ABORT("[sycl-tp] native sync: memory copy failed");
+            }
+        } else if (tp_copy == 2 && nbytes_j >= tp_copy_min && nbytes_j % 64 == 0) {
+            const sycl::vec<int, 16> * src = (const sycl::vec<int, 16> *) tensors[j]->data;
+            sycl::vec<int, 16> *       dstp = (sycl::vec<int, 16> *) (H + j * slot_bytes);
+            q[j]->parallel_for(sycl::range<1>((size_t) nbytes_j / 64), [=](sycl::id<1> k) { dstp[k] = src[k]; });
         } else if (type == GGML_TYPE_F32) {
             const float * src = (const float *) tensors[j]->data;
             float *       dstp = (float *) (H + j * slot_bytes);
@@ -9196,7 +9238,26 @@ static bool ggml_sycl_comm_allreduce_native(ggml_backend_sycl_comm_context * com
         if (zeCommandListAppendWaitOnEvents(comm->nat_cl[i], (uint32_t) nw, w) != ZE_RESULT_SUCCESS) {
             GGML_ABORT("[sycl-tp] native sync: wait failed");
         }
-        if (type == GGML_TYPE_F32) {
+        static const int ar_exp_b = [] { const char * e = getenv("GGML_SYCL_TP_AR_EXP"); return e ? atoi(e) : 0; }();
+        if (ar_exp_b == 1) {
+            no = 0;
+        } else if (ar_exp_b == 2 && no > 1) {
+            no = 1;
+        }
+        static const int64_t tp_f16_min_b = [] { const char * e = getenv("GGML_SYCL_TP_F16"); return e ? atoll(e) : 0; }();
+        if (tp_f16_min_b > 0 && type == GGML_TYPE_F32 && (int64_t) ggml_nbytes(tensors[i]) >= tp_f16_min_b) {
+            // f16 payload: the card's own partial is rounded the same way, so every card computes the same sum
+            float * o = (float *) tensors[i]->data;
+            const uint8_t * Hb = H;
+            const size_t    sb = slot_bytes;
+            q[i]->parallel_for(sycl::range<1>(nelem), [=](sycl::id<1> idx) {
+                float acc = (float) (sycl::half) o[idx];
+                for (int s2 = 0; s2 < no; ++s2) {
+                    acc += (float) ((const sycl::half *) (Hb + (size_t) oj[s2] * sb))[idx];
+                }
+                o[idx] = acc;
+            });
+        } else if (type == GGML_TYPE_F32) {
             float * o = (float *) tensors[i]->data;
             const uint8_t * Hb = H;
             const size_t    sb = slot_bytes;
