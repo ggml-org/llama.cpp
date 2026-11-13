@@ -11916,6 +11916,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         for (int n : {2, 5, 8, 9, 12, 16, 17, 33, 64}) {
             for (int64_t k : {256, 1024, 4352}) {
                 test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, m, n, k, { 1, 1 }, { 1, 1 }));
+                test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, m, n, k, { 1, 1 }, { 1, 1 }));
             }
         }
     }
@@ -13862,6 +13863,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 17408, bs, 5120, {1, 1}, {1, 1}));
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 5120, bs, 17408, {1, 1}, {1, 1}));
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 5120, bs, 5120, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, 5120, bs, 17408, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, 5120, bs, 5120, {1, 1}, {1, 1}));
     }
 
     // Q4_K multi-column mat-vec
