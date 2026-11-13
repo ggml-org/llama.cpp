@@ -1888,6 +1888,98 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         return true;
     }
 
+    // G9 (LLAMA_MTP_ADAPT=1): per sequence, adapt_acc[k] estimates P(draft position k accepted | position k - 1 accepted)
+    static constexpr int ADAPT_MAX = 15;
+    bool  adapt_on = false;
+    float adapt_p  = 0.62f;
+    std::vector<float>    adapt_acc;     // n_seq x (ADAPT_MAX + 1), index 1..n_max used
+    std::vector<int32_t>  adapt_drafted; // tokens drafted for the sequence in the cycle being verified
+    std::vector<uint32_t> adapt_cycles;
+    std::vector<int32_t>  adapt_len;     // current draft length of the sequence
+    std::vector<uint32_t> adapt_since;   // cycles since the length last changed
+    uint32_t adapt_dwell = 32;
+    uint32_t adapt_probe = 64;
+    uint32_t adapt_burst = 8;
+    int32_t  adapt_start = 2;      // length a request starts with
+    int32_t  adapt_multi = 2;      // cap while more than one sequence is drafting
+    int      adapt_n_active = 1;   // sequences drafting in the current draft() call
+    uint32_t adapt_first = 48;     // cycle of a period at which its probe burst starts (8: faster on pure code, slow on code + prose)
+    float    adapt_init  = 0.5f;   // starting estimate of the positions above the start length
+    float    adapt_margin = 0.04f; // a change of length must promise this much
+    // cost of a cycle by draft length, relative to length 1 (dense-on-B65 recipe, 13 Nov 2026: 1 / 2 / 3 measured)
+    float    adapt_cost[ADAPT_MAX + 1] = { 1.0f, 1.0f, 1.275f, 1.45f, 1.65f, 1.85f, 2.05f, 2.25f, 2.45f, 2.65f, 2.85f, 3.05f, 3.25f, 3.45f, 3.65f, 3.85f };
+
+    // position of the sequence inside its probe period, shifted so that a burst covers [period - burst, period)
+    uint32_t adapt_phase(llama_seq_id seq_id) const {
+        const uint32_t burst = std::min(adapt_burst, adapt_probe);
+        return (adapt_cycles[seq_id] + adapt_probe - std::min(adapt_first, adapt_probe - burst) - burst) % adapt_probe;
+    }
+
+    // new request on this sequence: optimistic start, fresh estimates
+    void adapt_reset(llama_seq_id seq_id) {
+        if (!adapt_on || seq_id < 0 || seq_id >= (llama_seq_id) adapt_len.size()) {
+            return;
+        }
+        float * acc = adapt_acc.data() + (size_t) seq_id * (ADAPT_MAX + 1);
+        for (int k = 0; k <= ADAPT_MAX; ++k) {
+            acc[k] = k > adapt_start ? adapt_init : 0.7f;
+        }
+        adapt_len[seq_id]     = std::min<int32_t>(std::min<int32_t>(adapt_start, params.n_max), ADAPT_MAX);
+        adapt_since[seq_id]   = 0;
+        adapt_cycles[seq_id]  = 0;
+        adapt_drafted[seq_id] = 0;
+    }
+
+    bool adapt_in_burst(llama_seq_id seq_id) const {
+        return adapt_probe > 0 && adapt_phase(seq_id) >= adapt_probe - std::min(adapt_burst, adapt_probe);
+    }
+
+    // how many tokens to draft for this sequence now
+    int adapt_cap(llama_seq_id seq_id) const {
+        const int n_max_p = std::min<int>(params.n_max, ADAPT_MAX);
+        if (!adapt_on) {
+            return params.n_max;
+        }
+        int cap = adapt_len[seq_id];
+        if (cap < n_max_p && adapt_in_burst(seq_id)) {
+            cap++; // probe burst: refresh the estimate of the first position that is skipped
+        }
+        if (adapt_n_active > 1) {
+            cap = std::min<int>(cap, adapt_multi); // several sessions: the Radeon pays for every extra verify token
+        }
+        return cap;
+    }
+
+    // after a verify: move the length by one step if the estimates say so and it has been held long enough
+    void adapt_step(llama_seq_id seq_id) {
+        const int n_max_p = std::min<int>(params.n_max, ADAPT_MAX);
+        const float * acc = adapt_acc.data() + (size_t) seq_id * (ADAPT_MAX + 1);
+        adapt_since[seq_id]++;
+        const int len = adapt_len[seq_id];
+        // expected tokens per unit of cycle cost at draft length L
+        auto rate = [&](int L) {
+            float tokens = 1.0f, joint = 1.0f;
+            for (int k = 1; k <= L; ++k) {
+                joint *= acc[k];
+                tokens += joint;
+            }
+            return tokens / adapt_cost[std::min(L, ADAPT_MAX)];
+        };
+        // up: right after a probe burst (adapt_cycles was already advanced past it)
+        const bool burst_end = adapt_probe > 0 && adapt_phase(seq_id) == 0;
+        if (burst_end && len < n_max_p && rate(len + 1) > rate(len) * (1.0f + adapt_margin)) {
+            adapt_len[seq_id] = len + 1;
+            adapt_since[seq_id] = 0;
+            return;
+        }
+        // down: after the dwell, outside a burst
+        if (adapt_since[seq_id] >= adapt_dwell && !adapt_in_burst(seq_id) && len > 1 &&
+            rate(len - 1) > rate(len) * (1.0f + adapt_margin)) {
+            adapt_len[seq_id] = len - 1;
+            adapt_since[seq_id] = 0;
+        }
+    }
+
     common_speculative_impl_draft_mtp(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_MTP, n_seq, params.draft.n_max)
         , params(params.draft)
@@ -1954,6 +2046,46 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
         this->n_max = this->params.n_max;
 
+        {
+            // G9: acceptance-driven draft length
+            const char * e = getenv("LLAMA_MTP_ADAPT");
+            adapt_on = e && atoi(e) != 0 && this->params.n_max > 1;
+            const char * p = getenv("LLAMA_MTP_ADAPT_P");
+            adapt_p = p ? (float) atof(p) : 0.62f;
+            adapt_acc.assign((size_t) n_seq * (ADAPT_MAX + 1), 0.7f);
+            adapt_drafted.assign(n_seq, 0);
+            adapt_cycles.assign(n_seq, 0);
+            adapt_len.assign(n_seq, std::min<int32_t>(2, this->params.n_max));
+            adapt_since.assign(n_seq, 0);
+            if (const char * d = getenv("LLAMA_MTP_ADAPT_DWELL")) { adapt_dwell = (uint32_t) std::max(1, atoi(d)); }
+            if (const char * r = getenv("LLAMA_MTP_ADAPT_PROBE")) { adapt_probe = (uint32_t) std::max(0, atoi(r)); }
+            if (const char * b = getenv("LLAMA_MTP_ADAPT_BURST")) { adapt_burst = (uint32_t) std::max(1, atoi(b)); }
+            if (const char * s0 = getenv("LLAMA_MTP_ADAPT_START")) { adapt_start = (int32_t) std::max(1, atoi(s0)); }
+            if (const char * f0 = getenv("LLAMA_MTP_ADAPT_FIRST")) { adapt_first = (uint32_t) std::max(0, atoi(f0)); }
+            if (const char * i0 = getenv("LLAMA_MTP_ADAPT_INIT"))  { adapt_init  = (float) atof(i0); }
+            if (const char * g0 = getenv("LLAMA_MTP_ADAPT_MARGIN")) { adapt_margin = (float) atof(g0); }
+            if (const char * c0 = getenv("LLAMA_MTP_ADAPT_COST")) {
+                // "c1,c2,c3,...": cycle cost by draft length
+                int k = 1;
+                for (const char * q = c0; *q != 0 && k <= ADAPT_MAX; ++k) {
+                    char * end = nullptr;
+                    const float v = strtof(q, &end);
+                    if (end == q) {
+                        break;
+                    }
+                    if (v > 0.0f) {
+                        adapt_cost[k] = v;
+                    }
+                    q = (*end == ',') ? end + 1 : end;
+                }
+            }
+            if (const char * m0 = getenv("LLAMA_MTP_ADAPT_MULTI")) { adapt_multi = (int32_t) std::max(1, atoi(m0)); }
+            adapt_len.assign(n_seq, std::min<int32_t>(std::min<int32_t>(adapt_start, this->params.n_max), ADAPT_MAX));
+            if (adapt_on) {
+                SPC_TRC("G9: acceptance-driven draft length, 1..%d, threshold %.2f (LLAMA_MTP_ADAPT=1)\n", this->params.n_max, adapt_p);
+            }
+        }
+
         pending_h.assign(n_seq, std::vector<float>(n_embd, 0.0f));
 
         i_last.assign(n_seq, -1);
@@ -2007,6 +2139,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
         // reset here rather than per round, or two identical requests differ
         common_sampler_reset(smpls[seq_id].get());
+        adapt_reset(seq_id); // G9: every request starts optimistic
         if (seq_id >= 0 && seq_id < (llama_seq_id) deferred.size()) {
             deferred[seq_id] = {};
         }
@@ -2280,6 +2413,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             batch.clear();
         }
 
+        adapt_n_active = n_drafting;
         while (n_drafting > 0) {
             // each step decodes under a different head, i.e. a different decoder layer, and
             // KV is per layer. process() filled this layer's KV only for positions < pos0
@@ -2343,12 +2477,13 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 auto & result = *dp.result;
 
                 result.push_back(id);
+                adapt_drafted[seq_id] = (int32_t) result.size();
 
                 if (dp.result_q) {
                     dp.result_q->emplace_back(cur_p->data, cur_p->data + cur_p->size);
                 }
 
-                if (params.n_max <= (int) result.size()) {
+                if (adapt_cap(seq_id) <= (int) result.size()) {
                     drafting[seq_id] = false;
                     n_drafting--;
                     continue;
@@ -2401,10 +2536,24 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
     }
 
-    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool /*is_other*/) override {
+    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
             return;
         }
+
+        if (adapt_on && !is_other && adapt_drafted[seq_id] > 0) {
+            // G9: position k was put to the test if k - 1 drafts were accepted; it passed if k were
+            float * acc = adapt_acc.data() + (size_t) seq_id * (ADAPT_MAX + 1);
+            const int n_d = std::min<int>(adapt_drafted[seq_id], ADAPT_MAX);
+            for (int k = 1; k <= n_d; ++k) {
+                if ((int) n_accepted >= k - 1) {
+                    acc[k] = 0.9f * acc[k] + 0.1f * ((int) n_accepted >= k ? 1.0f : 0.0f);
+                }
+            }
+            adapt_cycles[seq_id]++;
+            adapt_step(seq_id);
+        }
+        adapt_drafted[seq_id] = 0;
 
         const int32_t n_rows = verify_h_rows[seq_id];
         if (n_rows <= 0) {
