@@ -297,6 +297,24 @@ struct server_slot {
 
     // draft candidates per token in spec_draft; only draft-simple and draft-mtp fill it
     std::vector<std::vector<llama_token_data>> spec_draft_q;
+    // acceptance-adaptive drafting (LLAMA_SPEC_ADAPT)
+    float  spec_acc_ema      = -1.0f; // running fraction of draft tokens accepted, < 0 = no data yet
+    int    spec_pause        = 0;     // verify steps left without a draft
+    size_t spec_last_drafted = 0;     // draft tokens in the step being verified
+    size_t spec_adapt_paused_steps = 0;
+    int    spec_adapt_fails  = 0;     // failed trials in a row (pause backoff)
+    // LLAMA_SPEC_ADAPT=2: measured tokens per second with and without drafts, in windows of verify steps
+    int64_t ad_t_last    = 0;
+    int64_t ad_n_last    = 0;
+    int64_t ad_win_us    = 0;
+    int64_t ad_win_tok   = 0;
+    int     ad_win_steps = 0;
+    int     ad_windows   = 0;
+    int     ad_mode      = 1;          // 1 = draft, 0 = no draft
+    double  ad_rate[2]   = {0.0, 0.0}; // EMA of tokens per second per mode
+    int64_t ad_dr_last   = 0;          // draft tokens / accepted at the last window end
+    int64_t ad_ac_last   = 0;
+    double  ad_acc       = -1.0;       // acceptance in the last drafted window
     llama_tokens spec_prompt;
     std::vector<int32_t> spec_i_batch;
     common_prompt_checkpoint spec_ckpt;
@@ -3800,7 +3818,76 @@ private:
                 const bool use_ckpt_tgt = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
                 const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
 
-                const int n_draft_max = slot.get_n_draft_max();
+                int n_draft_max = slot.get_n_draft_max();
+                {
+                    static const int spec_adapt = [] { const char * e = getenv("LLAMA_SPEC_ADAPT"); return e ? atoi(e) : 0; }();
+                    if (spec_adapt == 1 && n_draft_max > 0 && slot.spec_draft.empty() && slot.spec_pause > 0) {
+                        slot.spec_pause--;
+                        slot.spec_adapt_paused_steps++;
+                        n_draft_max = 0; // low acceptance: this step runs without a draft
+                    }
+                    if (spec_adapt == 2 && n_draft_max > 0 && slot.spec_draft.empty()) {
+                        // rate-based: run windows of steps in one mode, keep the mode that measures more tokens per
+                        // second, and re-try the other mode every few windows
+                        static const int ad_w       = [] { const char * e = getenv("LLAMA_SPEC_ADAPT_WINDOW");  return e ? std::max(2, atoi(e)) : 16; }();
+                        static const int ad_explore = [] { const char * e = getenv("LLAMA_SPEC_ADAPT_EXPLORE"); return e ? std::max(2, atoi(e)) : 8; }();
+                        const int64_t now = ggml_time_us();
+                        const int64_t n   = slot.stats.n_gen;
+                        if (n < slot.ad_n_last) {
+                            // a new request: start with drafts, measure both modes again (the text may differ)
+                            slot.ad_mode = 1;
+                            slot.ad_rate[0] = slot.ad_rate[1] = 0.0;
+                            slot.ad_windows = 0;
+                            slot.ad_win_tok = slot.ad_win_us = 0;
+                            slot.ad_win_steps = 0;
+                            slot.ad_t_last = 0;
+                            slot.ad_dr_last = (int64_t) slot.stats.n_draft_tokens;
+                            slot.ad_ac_last = (int64_t) slot.stats.n_draft_accepted;
+                            slot.ad_acc = -1.0;
+                        }
+                        if (slot.ad_t_last > 0 && n > slot.ad_n_last && now - slot.ad_t_last < 5000000) {
+                            slot.ad_win_tok += n - slot.ad_n_last;
+                            slot.ad_win_us  += now - slot.ad_t_last;
+                            slot.ad_win_steps++;
+                        }
+                        slot.ad_t_last = now;
+                        slot.ad_n_last = n;
+                        if (slot.ad_win_steps >= ad_w && slot.ad_win_us > 0) {
+                            const double rate = 1e6 * (double) slot.ad_win_tok / (double) slot.ad_win_us;
+                            double & e = slot.ad_rate[slot.ad_mode];
+                            e = e <= 0.0 ? rate : 0.6 * e + 0.4 * rate;
+                            slot.ad_windows++;
+                            // drafts stay on unless no-draft measures faster by the margin (window rates are noisy)
+                            static const double ad_margin = [] { const char * e = getenv("LLAMA_SPEC_ADAPT_MARGIN"); return e ? atof(e) : 1.10; }();
+                            const int best = (slot.ad_rate[0] <= 0.0 || slot.ad_rate[1] * ad_margin >= slot.ad_rate[0]) ? 1 : 0;
+                            // acceptance gate: with most draft tokens accepted, drafts pay at every depth measured, so
+                            // the no-draft mode is not even tried (its trial windows cost 2-7 % on short replies)
+                            static const double ad_gate = [] { const char * e = getenv("LLAMA_SPEC_ADAPT_GATE"); return e ? atof(e) : 0.65; }();
+                            const int64_t dr = (int64_t) slot.stats.n_draft_tokens   - slot.ad_dr_last;
+                            const int64_t ac = (int64_t) slot.stats.n_draft_accepted - slot.ad_ac_last;
+                            slot.ad_dr_last += dr;
+                            slot.ad_ac_last += ac;
+                            if (slot.ad_mode == 1 && dr > 0) {
+                                slot.ad_acc = (double) ac / (double) dr;
+                            }
+                            if (slot.ad_acc < 0.0 || slot.ad_acc >= ad_gate) {
+                                slot.ad_mode = 1;
+                            } else if (slot.ad_rate[0] <= 0.0) {
+                                slot.ad_mode = 0; // no measurement without drafts yet
+                            } else if (slot.ad_rate[1] <= 0.0) {
+                                slot.ad_mode = 1;
+                            } else {
+                                slot.ad_mode = slot.ad_windows % ad_explore == 0 ? 1 - best : best;
+                            }
+                            slot.ad_win_tok = slot.ad_win_us = 0;
+                            slot.ad_win_steps = 0;
+                        }
+                        if (slot.ad_mode == 0) {
+                            slot.spec_adapt_paused_steps++;
+                            n_draft_max = 0;
+                        }
+                    }
+                }
 
                 if (n_draft_max > 0) {
                     GGML_ASSERT(slot.can_speculate());
@@ -3860,6 +3947,7 @@ private:
             auto & ckpt  = slot.spec_ckpt;
 
             slot.stats.n_draft_tokens += draft.size();
+            slot.spec_last_drafted = draft.size();
 
             // TODO: avoid restoring the draft context and re-evaluating the drafted tokens when not needed [TAG_SPEC_AVOID_DRAFT_REEVAL]
             const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
@@ -4929,6 +5017,24 @@ private:
 
             // update how many tokens out of those tested were accepted
             slot.stats.n_draft_accepted += n_accepted;
+            {
+                static const bool  spec_adapt = [] { const char * e = getenv("LLAMA_SPEC_ADAPT"); return e && atoi(e) == 1; }();
+                static const float adapt_pmin = [] { const char * e = getenv("LLAMA_SPEC_ADAPT_PMIN"); return e ? (float) atof(e) : 0.6f; }();
+                static const int   adapt_pause = [] { const char * e = getenv("LLAMA_SPEC_ADAPT_PAUSE"); return e ? atoi(e) : 16; }();
+                if (spec_adapt && slot.spec_last_drafted > 0) {
+                    const float f = std::min(1.0f, (float) n_accepted / (float) slot.spec_last_drafted);
+                    slot.spec_acc_ema = slot.spec_acc_ema < 0.0f ? f : 0.9f * slot.spec_acc_ema + 0.1f * f;
+                    if (slot.spec_acc_ema < adapt_pmin) {
+                        // backoff: every failed trial in a row doubles the pause (up to 8x), a good step resets it
+                        slot.spec_pause   = adapt_pause << std::min(slot.spec_adapt_fails, 3);
+                        slot.spec_adapt_fails++;
+                        slot.spec_acc_ema = adapt_pmin; // the next trial step decides again
+                    } else if (f >= adapt_pmin) {
+                        slot.spec_adapt_fails = 0;
+                    }
+                }
+                slot.spec_last_drafted = 0;
+            }
             slot.stats.n_draft_verif_steps += 1;
 
             auto & n_accepted_per_pos = slot.n_accepted_per_pos;

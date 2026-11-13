@@ -7936,6 +7936,23 @@ static int ggml_sycl_moe_weighted_sum_fused(ggml_backend_sycl_context & ctx, ggm
     float *       out = (float *) acc->data;
     const size_t  a1 = A->nb[1], a2 = A->nb[2], w1 = W->nb[1], w2 = W->nb[2];
     const int64_t n   = D * T;
+    // The allocator may have put the output in place over A or W (in-place MUL / ADDs): then, with T > 1, one token's
+    // write lands in input another token still reads. Write to a temporary and copy it into place in that case.
+    const char *  ob    = (const char *) out;
+    const size_t  obn   = (size_t) n * sizeof(float);
+    auto          ovl   = [&](const ggml_tensor * t) {
+        const char * tb = (const char *) t->data;
+        return ob < tb + ggml_nbytes(t) && tb < ob + obn;
+    };
+    const bool    alias = ovl(A) || ovl(W);
+    static bool   alias_announced = false;
+    if (alias && !alias_announced) {
+        alias_announced = true;
+        fprintf(stderr, "[sycl] GGML_SYCL_MOE_SUM: output overlaps its input (T=%lld): using a temporary buffer\n",
+                (long long) T);
+    }
+    ggml_sycl_pool_alloc<float> tmp(ctx.pool());
+    float *       dst = alias ? tmp.alloc(n) : out;
     const int     ne  = (int) NE;
     constexpr int WG  = 256;
     SYCL_CHECK(ggml_sycl_set_device(ctx.device));
@@ -7956,8 +7973,11 @@ static int ggml_sycl_moe_weighted_sum_fused(ggml_backend_sycl_context & ctx, ggm
                 const float p = *(const float *) (at + kk * a1) * *(const float *) (wt + kk * w1);
                 s             = s + p;
             }
-            out[idx] = s;
+            dst[idx] = s;
         });
+    if (alias) {
+        ctx.stream()->memcpy(out, dst, obn);
+    }
     return last - node_idx;
 }
 
