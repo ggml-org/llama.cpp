@@ -3887,6 +3887,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             ggml_vk_create_pipeline(device, device->pipeline_fa_sparse_compact, "fa_sparse_compact", fa_sparse_compact_len, fa_sparse_compact_data, "main", 2, sizeof(vk_op_flash_attn_sparse_compact_push_constants), {1, 1, 1}, {compact_max}, 1, true);
         }
         ggml_vk_create_pipeline(device, device->pipeline_fa_sparse_cmp, "fa_sparse_cmp", fa_sparse_cmp_len, fa_sparse_cmp_data, "main", 3, sizeof(vk_op_fa_sparse_cmp_push_constants), {1, 1, 1}, {}, 1);
+        ggml_vk_create_pipeline(device, device->pipeline_xdev_door_wait, "xdev_door_wait", xdev_door_wait_len, xdev_door_wait_data, "main", 1, sizeof(vk_xdev_door_push_constants), {1, 1, 1}, {}, 1);
         ggml_vk_create_pipeline(device, device->pipeline_fa_sparse_from_sel, "fa_sparse_from_sel", fa_sparse_from_sel_len, fa_sparse_from_sel_data, "main", 3, sizeof(vk_op_fa_sparse_from_sel_push_constants), {1, 1, 1}, {std::min(256u, compact_max)}, 1, true);
     }
 
@@ -4833,8 +4834,14 @@ vk_device ggml_vk_get_device(size_t idx) {
                 device->memory_priority = true;
             } else if (strcmp("VK_EXT_external_memory_host", properties.extensionName) == 0) {
                 device->external_memory_host = true;
-            } else if (strcmp("VK_KHR_external_semaphore", properties.extensionName) == 0) {
+            } else if (strcmp("VK_KHR_external_semaphore_fd", properties.extensionName) == 0) {
                 device->external_semaphore = true;
+            } else if (strcmp("VK_KHR_external_memory_fd", properties.extensionName) == 0) {
+                device->ext_memory_fd = true;
+            } else if (strcmp("VK_EXT_external_memory_dma_buf", properties.extensionName) == 0) {
+                device->ext_memory_dma_buf = true;
+            } else if (strcmp("VK_AMD_device_coherent_memory", properties.extensionName) == 0) {
+                device->amd_coherent_memory = true;
 #if defined(VK_EXT_shader_64bit_indexing)
             } else if (strcmp("VK_EXT_shader_64bit_indexing", properties.extensionName) == 0) {
                 device->shader_64b_indexing = true;
@@ -5194,7 +5201,26 @@ vk_device ggml_vk_get_device(size_t idx) {
             device_extensions.push_back("VK_EXT_external_memory_host");
         }
         if (device->external_semaphore) {
-            device_extensions.push_back("VK_KHR_external_semaphore");
+            device_extensions.push_back("VK_KHR_external_semaphore_fd");
+        }
+        // G8 P2: the doorbell ring (uncached Radeon memory shared as a dma-buf), only when asked for
+        VkPhysicalDeviceCoherentMemoryFeaturesAMD coherent_memory_features {};
+        coherent_memory_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COHERENT_MEMORY_FEATURES_AMD;
+        coherent_memory_features.deviceCoherentMemory = VK_TRUE;
+        {
+            const char * e = getenv("GGML_VK_XDEV_DOOR");
+            const bool want_door = e && atoi(e) > 0;
+            device->xdev_dmabuf = want_door && device->ext_memory_fd && device->ext_memory_dma_buf;
+            device->amd_coherent_memory = want_door && device->amd_coherent_memory;
+            if (device->xdev_dmabuf) {
+                device_extensions.push_back("VK_KHR_external_memory_fd");
+                device_extensions.push_back("VK_EXT_external_memory_dma_buf");
+            }
+            if (device->amd_coherent_memory) {
+                last_struct->pNext = (VkBaseOutStructure *)&coherent_memory_features;
+                last_struct = (VkBaseOutStructure *)&coherent_memory_features;
+                device_extensions.push_back("VK_AMD_device_coherent_memory");
+            }
         }
 
 #if defined(VK_EXT_shader_64bit_indexing)
@@ -15341,10 +15367,150 @@ static vk_buffer ggml_vk_xdev_fence_buf(vk_device & device, vk_xdev_fence_ring &
 // G8 (12 Nov 2026): the copy in two halves. phase 0 = both (as before); 1 = source half only (ring offset + SYNC_FD
 // into *pend); 2 = destination half only (from *pend). Pending halves are keyed by the destination tensor.
 struct vk_xdev_pending {
-    size_t off = 0;
-    size_t n   = 0;
-    int    fd  = -1;
+    size_t   off = 0;
+    size_t   n   = 0;
+    int      fd  = -1;
+    uint32_t seq = 0; // G8 P2: doorbell sequence number (0 = semaphore hand-off)
 };
+static const size_t   vk_xdev_door_hdr   = 65536; // ring 0: header bytes (error word + slots)
+static const uint32_t vk_xdev_door_slots = 4080;
+static uint32_t g_xdev_door_seq = 0;
+struct vk_xdev_door_ring {
+    void * host = nullptr; // the owner's mapping (error word at [0])
+    size_t size = 0, off = 0;
+    bool   tried = false, ok = false;
+    std::map<vk_device_struct *, vk_buffer> bufs;
+};
+static vk_xdev_door_ring g_xdev_door_ring;
+
+// one buffer on `device` backed by the shared ring: fd < 0 = allocate (uncached, exportable) and return the dma-buf in
+// *out_fd and the mapping in *out_host; fd >= 0 = import that dma-buf
+static vk_buffer ggml_vk_xdev_door_buffer(vk_device & device, size_t size, int fd, int * out_fd, void ** out_host) {
+    VkDevice dev = (VkDevice) device->device;
+    VkExternalMemoryBufferCreateInfo ebd { VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO, nullptr, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT };
+    VkBufferCreateInfo bi { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, &ebd, 0, size,
+        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_SHARING_MODE_EXCLUSIVE, 0, nullptr };
+    VkBuffer vb = VK_NULL_HANDLE;
+    if (vkCreateBuffer(dev, &bi, nullptr, &vb) != VK_SUCCESS) {
+        return {};
+    }
+    VkMemoryRequirements mr;
+    vkGetBufferMemoryRequirements(dev, vb, &mr);
+    VkPhysicalDeviceMemoryProperties mp;
+    vkGetPhysicalDeviceMemoryProperties((VkPhysicalDevice) device->physical_device, &mp);
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    uint32_t mt = UINT32_MAX;
+    if (fd < 0) {
+        const uint32_t want = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_DEVICE_UNCACHED_BIT_AMD;
+        for (uint32_t i = 0; i < mp.memoryTypeCount; i++) {
+            if (((mr.memoryTypeBits >> i) & 1) && (mp.memoryTypes[i].propertyFlags & want) == want &&
+                !(mp.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) && mt == UINT32_MAX) {
+                mt = i;
+            }
+        }
+        PFN_vkGetMemoryFdKHR get_fd = (PFN_vkGetMemoryFdKHR) vkGetDeviceProcAddr(dev, "vkGetMemoryFdKHR");
+        VkExportMemoryAllocateInfo exa { VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO, nullptr, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT };
+        VkMemoryAllocateInfo ai { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &exa, mr.size, mt };
+        VkMemoryGetFdInfoKHR gi { VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR, nullptr, VK_NULL_HANDLE, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT };
+        if (mt == UINT32_MAX || get_fd == nullptr || vkAllocateMemory(dev, &ai, nullptr, &mem) != VK_SUCCESS) {
+            vkDestroyBuffer(dev, vb, nullptr);
+            return {};
+        }
+        gi.memory = mem;
+        if (vkBindBufferMemory(dev, vb, mem, 0) != VK_SUCCESS || get_fd(dev, &gi, out_fd) != VK_SUCCESS ||
+            vkMapMemory(dev, mem, 0, size, 0, out_host) != VK_SUCCESS) {
+            vkDestroyBuffer(dev, vb, nullptr);
+            vkFreeMemory(dev, mem, nullptr);
+            return {};
+        }
+        memset(*out_host, 0, size);
+    } else {
+        PFN_vkGetMemoryFdPropertiesKHR fd_props = (PFN_vkGetMemoryFdPropertiesKHR) vkGetDeviceProcAddr(dev, "vkGetMemoryFdPropertiesKHR");
+        VkMemoryFdPropertiesKHR fpp { VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR, nullptr, 0 };
+        if (fd_props == nullptr || fd_props(dev, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, fd, &fpp) != VK_SUCCESS) {
+            vkDestroyBuffer(dev, vb, nullptr);
+            return {};
+        }
+        const uint32_t bits = fpp.memoryTypeBits & mr.memoryTypeBits;
+        // ANV (Mesa 26.3.0-rc3) lists type 0 for the import and then fails the allocation with DEVICE_LOST: take the
+        // last candidate that is plain device-local, else the last candidate
+        uint32_t mt_any = UINT32_MAX;
+        for (uint32_t i = 0; i < mp.memoryTypeCount; i++) {
+            if ((bits >> i) & 1) {
+                mt_any = i;
+                if (mp.memoryTypes[i].propertyFlags == VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) {
+                    mt = i;
+                }
+            }
+        }
+        if (mt == UINT32_MAX) {
+            mt = mt_any;
+        }
+        const int ifd = dup(fd); // the import owns its fd
+        VkImportMemoryFdInfoKHR imf { VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR, nullptr, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, ifd };
+        VkMemoryAllocateInfo ai { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &imf, mr.size > size ? mr.size : size, mt };
+        if (mt == UINT32_MAX || ifd < 0 || vkAllocateMemory(dev, &ai, nullptr, &mem) != VK_SUCCESS) {
+            if (ifd >= 0) {
+                close(ifd);
+            }
+            vkDestroyBuffer(dev, vb, nullptr);
+            return {};
+        }
+        if (vkBindBufferMemory(dev, vb, mem, 0) != VK_SUCCESS) {
+            vkDestroyBuffer(dev, vb, nullptr);
+            vkFreeMemory(dev, mem, nullptr);
+            return {};
+        }
+    }
+    vk_buffer buf = std::make_shared<vk_buffer_struct>();
+    buf->buffer = vk::Buffer(vb);
+    buf->device_memory = vk::DeviceMemory(mem);
+    buf->memory_property_flags = vk::MemoryPropertyFlags(mp.memoryTypes[mt].propertyFlags);
+    buf->ptr = fd < 0 ? *out_host : nullptr;
+    buf->size = size;
+    buf->device = device;
+    return buf;
+}
+
+// set the ring up for this pair of devices on first use; false = no doorbell (semaphore hand-off instead)
+static bool ggml_vk_xdev_door_ring_init(vk_device & a, vk_device & b) {
+    auto & dr = g_xdev_door_ring;
+    if (dr.tried) {
+        return dr.ok && dr.bufs.count(a.get()) && dr.bufs.count(b.get());
+    }
+    dr.tried = true;
+    if (!a->xdev_dmabuf || !b->xdev_dmabuf || (!a->amd_coherent_memory && !b->amd_coherent_memory)) {
+        GGML_LOG_WARN("ggml_vulkan: GGML_VK_XDEV_DOOR: dma-buf / uncached memory not available on this pair, semaphore hand-off\n");
+        return false;
+    }
+    vk_device & owner = a->amd_coherent_memory ? a : b;
+    vk_device & other = a->amd_coherent_memory ? b : a;
+    const size_t size = (size_t) 64 << 20;
+    int fd = -1;
+    void * host = nullptr;
+    vk_buffer ob = ggml_vk_xdev_door_buffer(owner, size, -1, &fd, &host);
+    vk_buffer ib = ob ? ggml_vk_xdev_door_buffer(other, size, fd, nullptr, nullptr) : vk_buffer {};
+    if (fd >= 0) {
+        close(fd);
+    }
+    if (!ob || !ib) {
+        GGML_LOG_WARN("ggml_vulkan: GGML_VK_XDEV_DOOR: cannot %s the doorbell ring, semaphore hand-off\n", ob ? "import" : "allocate");
+        return false;
+    }
+    dr.host = host;
+    dr.size = size;
+    dr.off  = vk_xdev_door_hdr;
+    dr.bufs[owner.get()] = ob;
+    dr.bufs[other.get()] = ib;
+    dr.ok = true;
+    GGML_LOG_INFO("ggml_vulkan: cross-device doorbell ring: %zu MiB, allocated on %s, imported on %s\n", size >> 20, owner->name.c_str(), other->name.c_str());
+    return true;
+}
+
+static size_t ggml_vk_xdev_door_max() {
+    static const size_t v = [] { const char * e = getenv("GGML_VK_XDEV_DOOR"); return (size_t) (e && atoi(e) > 0 ? atoi(e) : 0) << 10; }();
+    return v;
+}
 static std::map<const ggml_tensor *, vk_xdev_pending> g_xdev_pending;
 
 static bool ggml_vk_xdev_fence_copy(ggml_backend_t backend_src, ggml_backend_vk_context * ctx,
@@ -15415,16 +15581,35 @@ static bool ggml_vk_xdev_fence_copy(ggml_backend_t backend_src, ggml_backend_vk_
 
     size_t off = 0;
     int fd = -1;
+    const bool door = phase == 1 && n <= ggml_vk_xdev_door_max() && sdev->pipeline_xdev_door_wait && ddev->pipeline_xdev_door_wait &&
+                      ggml_vk_xdev_door_ring_init(sdev, ddev);
+    const bool use_door = door || (phase == 2 && pend != nullptr && pend->seq != 0);
+    auto & dr = g_xdev_door_ring;
+    if (use_door) {
+        // doorbell copies live in their own ring (uncached Radeon memory shared as a dma-buf)
+        rs = dr.bufs[sdev.get()];
+        rd = dr.bufs[ddev.get()];
+        if (((const volatile uint32_t *) dr.host)[0] != 0) {
+            GGML_ABORT("ggml_vulkan: cross-device doorbell %u timed out (GGML_VK_XDEV_DOOR_SPIN)", ((const volatile uint32_t *) dr.host)[0]);
+        }
+    }
+    size_t & r_off = use_door ? dr.off : r.off;
+    const size_t r_size = use_door ? dr.size : r.size;
+    const size_t ring_hdr = use_door ? vk_xdev_door_hdr : 0;
+    uint32_t door_seq = 0;
     if (phase != 2) {
     const size_t need = GGML_PAD(n, 256);
-    if (r.off + need > r.size) {
+    if (r_off < ring_hdr) {
+        r_off = ring_hdr;
+    }
+    if (r_off + need > r_size) {
         // wrap: every copy that read the start of the ring must be done
         ggml_vk_synchronize(sctx);
         ggml_vk_synchronize(ctx);
-        r.off = 0;
+        r_off = ring_hdr;
     }
-    off = r.off;
-    r.off += need;
+    off = r_off;
+    r_off += need;
 
     // source: wait for the producer, copy into the ring, make it available to the host, signal
     vk_context sc = ggml_vk_get_compute_ctx(sctx);
@@ -15432,6 +15617,20 @@ static bool ggml_vk_xdev_fence_copy(ggml_backend_t backend_src, ggml_backend_vk_
     ggml_vk_buffer_copy_async(sc, rs, off, src_buf, src_off, n);
     sc->s->buffer->buf.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eHost, {},
         { vk::MemoryBarrier{ vk::AccessFlagBits::eTransferWrite, vk::AccessFlagBits::eHostRead } }, {}, {});
+    if (door) {
+        // G8 P2: ring the doorbell behind the payload (the barrier makes the payload land first); no semaphore, no fd
+        if (++g_xdev_door_seq == 0) {
+            g_xdev_door_seq = 1;
+        }
+        door_seq = g_xdev_door_seq;
+        sc->s->buffer->buf.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eTransfer, {},
+            { vk::MemoryBarrier{ vk::AccessFlagBits::eTransferWrite, vk::AccessFlagBits::eTransferWrite } }, {}, {});
+        sc->s->buffer->buf.fillBuffer(rs->buffer, (16 + door_seq % vk_xdev_door_slots) * sizeof(uint32_t), sizeof(uint32_t), door_seq);
+        ggml_vk_ctx_end(sc);
+        ggml_vk_submit(sc, {});
+        sctx->submit_pending = true;
+        sctx->compute_ctx.reset();
+    } else {
     vk::Semaphore es = sdev->xdev_export_sems[sdev->xdev_export_idx++ % sdev->xdev_export_sems.size()];
     sc->s->signal_semaphores.push_back({ es, 0 });
     ggml_vk_ctx_end(sc);
@@ -15445,19 +15644,31 @@ static bool ggml_vk_xdev_fence_copy(ggml_backend_t backend_src, ggml_backend_vk_
         ggml_vk_synchronize(sctx);
         fd = -1;
     }
+    }
     } else {
         off = pend->off;
         fd  = pend->fd;
+        door_seq = pend->seq;
     }
     if (phase == 1) {
         pend->off = off;
         pend->n   = n;
         pend->fd  = fd;
+        pend->seq = door_seq;
         return true;
     }
 
     // destination: wait on the source's payload (fd -1 = already signalled), then copy from the ring
     vk_context dc = ggml_vk_get_compute_ctx(ctx);
+    if (door_seq != 0) {
+        // G8 P2: spin on the doorbell slot at the head of this submission
+        static const uint32_t maxspin = [] { const char * e = getenv("GGML_VK_XDEV_DOOR_SPIN"); return (uint32_t) (e && atoi(e) > 0 ? atoi(e) : 50000000); }();
+        ggml_pipeline_request_descriptor_sets(ctx, ddev->pipeline_xdev_door_wait, 1);
+        const vk_xdev_door_push_constants dpc = { 16 + door_seq % vk_xdev_door_slots, door_seq, maxspin };
+        ggml_vk_dispatch_pipeline(ctx, dc, ddev->pipeline_xdev_door_wait, { vk_subbuffer{ rd, 0, vk_xdev_door_hdr } }, dpc, { 1, 1, 1 });
+        dc->s->buffer->buf.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader, vk::PipelineStageFlagBits::eTransfer, {},
+            { vk::MemoryBarrier{ vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite, vk::AccessFlagBits::eTransferRead } }, {}, {});
+    }
     if (fd >= 0) {
         vk::Semaphore is = ddev->xdev_import_sems[ddev->xdev_import_idx++ % ddev->xdev_import_sems.size()];
         VkImportSemaphoreFdInfoKHR ii{ VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR, nullptr, (VkSemaphore) is,
@@ -15479,6 +15690,11 @@ static bool ggml_vk_xdev_fence_copy(ggml_backend_t backend_src, ggml_backend_vk_
 // G8: the scheduler's precopy hook. Records the source half of src -> dst (another Vulkan device) now; the destination
 // half follows when the scheduler copies the consuming split's inputs. All-NULL call: drop pending halves.
 static bool ggml_vk_xdev_precopy(ggml_backend_t backend_src, ggml_backend_t backend_dst, const ggml_tensor * src, ggml_tensor * dst) {
+    if (backend_src == nullptr && backend_dst != nullptr && dst != nullptr) {
+        // run-ahead query: a pending source half with a live SYNC_FD (the destination half then needs no host wait)
+        auto it = g_xdev_pending.find(dst);
+        return it != g_xdev_pending.end() && (it->second.fd >= 0 || it->second.seq != 0);
+    }
     if (backend_src == nullptr || backend_dst == nullptr || src == nullptr || dst == nullptr) {
         for (auto & it : g_xdev_pending) {
             if (it.second.fd >= 0) {

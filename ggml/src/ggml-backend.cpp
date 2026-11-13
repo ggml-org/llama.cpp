@@ -2099,6 +2099,7 @@ static bool ggml_backend_sched_is_host_weight(const struct ggml_tensor * t) {
 
 // G3g2: set while a split's inputs are copied after one up-front synchronize of the split backend
 static thread_local bool g_sched_split_synced = false;
+static thread_local bool g_sched_ran_ahead = false; // G8 run-ahead: a split skipped its wait in this lockstep compute
 
 // G8 lockstep: set while two schedulers are computed split by split (forces the one-sync path and the precopy)
 static bool g_sched_lockstep = false;
@@ -2286,8 +2287,31 @@ static enum ggml_status ggml_backend_sched_compute_split_one(ggml_backend_sched_
         static const bool one_sync = [] { const char * e = getenv("GGML_SCHED_ONE_SYNC"); return e && atoi(e) != 0; }();
         g_sched_split_synced = false;
         if ((one_sync || g_sched_lockstep) && split->n_inputs > 0 && sched->events[split_backend_id][sched->cur_copy] == NULL) {
-            ggml_trace("os0", split_backend_id, split->n_inputs);
-            ggml_backend_synchronize(split_backend);
+            // G8 run-ahead: no host wait when every input arrives through a pending GPU-side cross-device copy
+            static const int runahead = [] { const char * e = getenv("GGML_SCHED_RUNAHEAD"); return e ? atoi(e) : 0; }();
+            bool ahead = runahead > 0 && g_sched_lockstep && g_sched_precopy_fn != NULL && !sched->callback_eval;
+            if (ahead && runahead > 1 && split_id % runahead == runahead - 1) {
+                ahead = false;
+            }
+            for (int input_id = 0; ahead && input_id < split->n_inputs; input_id++) {
+                struct ggml_tensor * in = split->inputs[input_id];
+                if ((in->flags & GGML_TENSOR_FLAG_INPUT) || ggml_backend_sched_is_host_weight(in)) {
+                    ahead = false;
+                    break;
+                }
+                ggml_backend_t in_backend = ggml_backend_sched_get_tensor_backend(sched, in);
+                if (in_backend == NULL || in_backend == split_backend ||
+                    !g_sched_precopy_fn(NULL, split_backend, in, tensor_copy(in, split_backend_id, sched->cur_copy))) {
+                    ahead = false;
+                }
+            }
+            if (ahead) {
+                ggml_trace("ra0", split_backend_id, split->n_inputs);
+                g_sched_ran_ahead = true;
+            } else {
+                ggml_trace("os0", split_backend_id, split->n_inputs);
+                ggml_backend_synchronize(split_backend);
+            }
             g_sched_split_synced = true;
         }
         if (inputs_first) {
@@ -2444,6 +2468,16 @@ enum ggml_status ggml_backend_sched_graph_compute_lockstep(ggml_backend_sched_t 
         }
     }
     g_sched_lockstep = false;
+    if (g_sched_ran_ahead) {
+        // run-ahead: everything is queued; wait for both devices here (also runs the backends' graph cleanup)
+        g_sched_ran_ahead = false;
+        for (int b = 0; b < sched_a->n_backends; b++) {
+            ggml_backend_synchronize(sched_a->backends[b]);
+        }
+        for (int b = 0; b < sched_b->n_backends; b++) {
+            ggml_backend_synchronize(sched_b->backends[b]);
+        }
+    }
     ggml_trace("ls1", sched_a->n_splits, sched_b->n_splits);
     return st;
 }

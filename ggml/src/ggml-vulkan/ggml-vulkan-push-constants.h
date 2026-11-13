@@ -951,6 +951,12 @@ struct vk_op_mla2_push_constants {
     float    scale;
 };
 
+struct vk_xdev_door_push_constants {
+    uint32_t slot;
+    uint32_t want;
+    uint32_t maxspin;
+};
+
 struct vk_op_fa_sparse_cmp_push_constants {
     uint32_t n_kv_max;
     uint32_t nem1;

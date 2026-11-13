@@ -1,0 +1,24 @@
+#version 450
+
+// G8 P2 (12 Nov 2026): cross-device doorbell. Spin until word `slot` of the shared host ring holds `want` (written by
+// the other GPU right behind its payload); on reaching `maxspin` report `want` in word 0 (the host aborts).
+
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+layout (push_constant) uniform parameter {
+    uint slot;
+    uint want;
+    uint maxspin;
+} p;
+
+layout (std430, binding = 0) coherent volatile buffer B {uint w[];} b;
+
+void main() {
+    uint k = 0;
+    while (b.w[p.slot] != p.want && k < p.maxspin) {
+        k++;
+    }
+    if (k >= p.maxspin) {
+        b.w[0] = p.want;
+    }
+}

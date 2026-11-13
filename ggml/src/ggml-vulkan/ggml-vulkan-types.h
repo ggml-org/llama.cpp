@@ -709,6 +709,9 @@ struct vk_device_struct {
     bool external_memory_host {};
     bool external_semaphore {};
     // GGML_VK_XDEV_FENCE: SYNC_FD semaphores for cross-device copies (uses `external_semaphore` above)
+    bool ext_memory_fd {}, ext_memory_dma_buf {}; // G8 P2: seen in the extension list
+    bool xdev_dmabuf {};                          // G8 P2: both enabled (GGML_VK_XDEV_DOOR)
+    bool amd_coherent_memory {};                  // G8 P2: VK_AMD_device_coherent_memory enabled
     PFN_vkGetSemaphoreFdKHR pfn_vkGetSemaphoreFdKHR {};
     PFN_vkImportSemaphoreFdKHR pfn_vkImportSemaphoreFdKHR {};
     std::vector<vk::Semaphore> xdev_export_sems, xdev_import_sems;
@@ -1046,6 +1049,7 @@ struct vk_device_struct {
     bool fa_sparse_compact_use_subgroups;
     vk_pipeline pipeline_fa_sparse_from_sel;
     vk_pipeline pipeline_fa_sparse_cmp;
+    vk_pipeline pipeline_xdev_door_wait;
 
     vk_pipeline pipeline_flash_attn_split_k_reduce;
     std::map<vk_xe_fa_pipeline_state, std::pair<vk_pipeline, vk_pipeline>> pipeline_xe_fa_decode_dual_phases;
