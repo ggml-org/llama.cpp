@@ -183,6 +183,21 @@ struct vk_op_dsv4_hc_comb_push_constants {
     uint32_t n_iter;
 };
 
+struct vk_op_dsv4_hc_mix_push_constants {
+    uint32_t hc_dim; uint32_t n_blocks; uint32_t n_tokens;
+    uint32_t x_offset; uint32_t f_offset; uint32_t s_offset; uint32_t b_offset; uint32_t d_offset;
+    float norm_eps; float eps; uint32_t n_iter;
+};
+
+struct vk_op_glm5_conv_step_push_constants {
+    uint32_t nc; uint32_t nr; uint32_t n_t; uint32_t n_s;
+    uint32_t x_off; uint32_t x_nb1; uint32_t x_nb2;
+    uint32_t s_off; uint32_t s_nb1; uint32_t s_nb2;
+    uint32_t w_off; uint32_t w_nb1;
+    uint32_t d_off; uint32_t d_nb1; uint32_t d_nb2;
+    uint32_t c_off; uint32_t plane_step; uint32_t row_step; uint32_t n_planes; uint32_t silu;
+};
+
 struct vk_op_dsv4_hc_pre_push_constants {
     uint32_t n_embd;
     uint32_t n_tokens;

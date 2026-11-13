@@ -413,6 +413,8 @@ extern "C" {
         GGML_OP_DSV4_HC_PRE,
         GGML_OP_DSV4_HC_POST,
         GGML_OP_TOP_K_MASK,
+        GGML_OP_GLM5_CONV_STEP,
+        GGML_OP_DSV4_HC_MIX,
 
         GGML_OP_UNARY,
 
@@ -2469,6 +2471,40 @@ extern "C" {
     //                         + base[2*hc + dst + hc*src]
     // Softmax over dst, add eps, normalize over src, then repeat normalization
     // over dst followed by src for iterations 1 through n_iter - 1.
+    // glm5 conv step: fused causal conv1d + SiLU + rollback snapshots for decode-sized batches
+    // x [d_inner, n_t, n_s], state [d_conv - 1, d_inner, n_s], w [d_conv, d_inner], cache (f32, written in place)
+    //   c = [state | x] per (i, s);  result[i, t, s] = act(sum_j c[t + j] * w[j, i])
+    //   cache[plane_base + p*plane_step + s*row_step + i*(d_conv - 1) + j] = c[max(0, n_t - p) + j],  p < n_planes
+    // offsets and steps in elements of cache
+    GGML_API struct ggml_tensor * ggml_glm5_conv_step(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * state,
+            struct ggml_tensor  * w,
+            struct ggml_tensor  * cache,
+            int64_t               plane_base,
+            int64_t               plane_step,
+            int64_t               row_step,
+            int32_t               n_planes,
+            bool                  silu);
+
+    // hc_mix (hc = 4): x [n_embd, hc, n_tokens] (contiguous), fn [hc*n_embd, (2 + hc)*hc] (f32 / f16 / q8_0),
+    // scale [3], base [(2 + hc)*hc]
+    //   mixes = ggml_mul_mat(fn, ggml_rms_norm(reshape(x, hc*n_embd, n_tokens), norm_eps))
+    // -> 1-D [(2 + hc)*hc*n_tokens] in three blocks:
+    //   pre  [hc, n_tokens]     = sigmoid(mixes[0..hc)*scale[0] + base[0..hc)) + hc_eps
+    //   post [hc, n_tokens]     = 2*sigmoid(mixes[hc..2hc)*scale[1] + base[hc..2hc))
+    //   comb [hc, hc, n_tokens] = ggml_dsv4_hc_comb(mixes, scale, base, hc_eps, n_iter)
+    GGML_API struct ggml_tensor * ggml_dsv4_hc_mix(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * fn,
+            struct ggml_tensor  * scale,
+            struct ggml_tensor  * base,
+            float                 norm_eps,
+            float                 hc_eps,
+            int32_t               n_iter);
+
     GGML_API struct ggml_tensor * ggml_dsv4_hc_comb(
             struct ggml_context * ctx,
             struct ggml_tensor  * mixes,

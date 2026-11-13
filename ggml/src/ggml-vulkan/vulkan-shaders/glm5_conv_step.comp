@@ -1,0 +1,70 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+
+// G9 (12 Nov 2026): fused causal conv1d step for decode-sized batches, see ggml_glm5_conv_step() in ggml.h.
+// One invocation per (channel i1, sequence i3): window c = [state | x], result = silu(conv), snapshot planes into the
+// conv state cache. Same arithmetic as ssm_conv.comp (dot of 4) and unary.comp (silu).
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer X { float x[]; };
+layout(binding = 1) readonly buffer S { float st[]; };
+layout(binding = 2) readonly buffer W { float w[]; };
+layout(binding = 3) writeonly buffer D { float dst[]; };
+layout(binding = 4) buffer C { float cache[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint nc; uint nr; uint n_t; uint n_s;
+    uint x_off; uint x_nb1; uint x_nb2;
+    uint s_off; uint s_nb1; uint s_nb2;
+    uint w_off; uint w_nb1;
+    uint d_off; uint d_nb1; uint d_nb2;
+    uint c_off; uint plane_step; uint row_step; uint n_planes; uint silu;
+};
+
+const uint MAX_C = 24;
+
+void main() {
+    const uint i1 = gl_GlobalInvocationID.x;
+    const uint i3 = gl_GlobalInvocationID.y;
+
+    if (i1 >= nr || i3 >= n_s) {
+        return;
+    }
+
+    float c[MAX_C];
+    for (uint j = 0; j + 1 < nc; j++) {
+        c[j] = st[s_off + j + i1 * s_nb1 + i3 * s_nb2];
+    }
+    for (uint t = 0; t < n_t; t++) {
+        c[nc - 1 + t] = x[x_off + i1 + t * x_nb1 + i3 * x_nb2];
+    }
+
+    const uint wb = w_off + i1 * w_nb1;
+    for (uint t = 0; t < n_t; t++) {
+        float sum = 0.0;
+        if (nc == 4) {
+            sum = dot(
+                vec4(c[t], c[t + 1], c[t + 2], c[t + 3]),
+                vec4(w[wb], w[wb + 1], w[wb + 2], w[wb + 3])
+            );
+        } else {
+            for (uint j = 0; j < nc; j++) {
+                sum += c[t + j] * w[wb + j];
+            }
+        }
+        if (silu != 0) {
+            sum = sum / (1.0f + exp(-sum));
+        }
+        dst[d_off + i1 + t * d_nb1 + i3 * d_nb2] = sum;
+    }
+
+    for (uint p = 0; p < n_planes; p++) {
+        const uint s_idx = n_t > p ? n_t - p : 0;
+        const uint cb = c_off + p * plane_step + i3 * row_step + i1 * (nc - 1);
+        for (uint j = 0; j + 1 < nc; j++) {
+            cache[cb + j] = c[s_idx + j];
+        }
+    }
+}

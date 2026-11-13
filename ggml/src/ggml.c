@@ -1097,6 +1097,8 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "DSV4_HC_PRE",
     "DSV4_HC_POST",
     "TOP_K_MASK",
+    "GLM5_CONV_STEP",
+    "DSV4_HC_MIX",
 
     "UNARY",
 
@@ -1114,7 +1116,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "GLU",
 };
 
-static_assert(GGML_OP_COUNT == 99, "GGML_OP_COUNT != 99");
+static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1210,6 +1212,8 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "dsv4_hc_pre(x, weights)",
     "dsv4_hc_post(x, residual, post, comb)",
     "top_k_mask(mask, top_k, score, blocks, extra)",
+    "glm5_conv_step(x, state, w, cache)",
+    "dsv4_hc_mix(x, fn, scale, base)",
 
     "unary(x)",
 
@@ -1227,7 +1231,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "glu(x)",
 };
 
-static_assert(GGML_OP_COUNT == 99, "GGML_OP_COUNT != 99");
+static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -6402,6 +6406,95 @@ struct ggml_tensor * ggml_lightning_indexer(
     result->src[1] = k;
     result->src[2] = weights;
     result->src[3] = mask;
+
+    return result;
+}
+
+// ggml_glm5_conv_step
+
+struct ggml_tensor * ggml_glm5_conv_step(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * state,
+        struct ggml_tensor  * w,
+        struct ggml_tensor  * cache,
+        int64_t               plane_base,
+        int64_t               plane_step,
+        int64_t               row_step,
+        int32_t               n_planes,
+        bool                  silu) {
+    GGML_ASSERT(x->type == GGML_TYPE_F32);
+    GGML_ASSERT(state->type == GGML_TYPE_F32);
+    GGML_ASSERT(w->type == GGML_TYPE_F32);
+    GGML_ASSERT(cache->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_matrix(w));
+
+    const int64_t d_conv  = w->ne[0];
+    const int64_t d_inner = w->ne[1];
+    const int64_t n_t     = x->ne[1];
+    const int64_t n_s     = x->ne[2];
+
+    GGML_ASSERT(d_conv >= 2);
+    GGML_ASSERT(x->ne[0] == d_inner && x->ne[3] == 1);
+    GGML_ASSERT(state->ne[0] == d_conv - 1 && state->ne[1] == d_inner && state->ne[2] == n_s);
+    GGML_ASSERT(n_t >= 1 && n_planes >= 0);
+    GGML_ASSERT(plane_base >= 0 && plane_step >= 0 && row_step >= 0);
+
+    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, d_inner, n_t, n_s);
+
+    ggml_set_op_params_i32(result, 0, n_planes);
+    ggml_set_op_params_i32(result, 1, silu ? 1 : 0);
+    memcpy((char *) result->op_params +  8, &plane_base, sizeof(int64_t));
+    memcpy((char *) result->op_params + 16, &plane_step, sizeof(int64_t));
+    memcpy((char *) result->op_params + 24, &row_step,   sizeof(int64_t));
+
+    result->op     = GGML_OP_GLM5_CONV_STEP;
+    result->src[0] = x;
+    result->src[1] = state;
+    result->src[2] = w;
+    result->src[3] = cache;
+
+    return result;
+}
+
+// ggml_dsv4_hc_mix
+
+struct ggml_tensor * ggml_dsv4_hc_mix(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * fn,
+        struct ggml_tensor  * scale,
+        struct ggml_tensor  * base,
+        float                 norm_eps,
+        float                 hc_eps,
+        int32_t               n_iter) {
+    const int64_t hc         = 4;
+    const int64_t hc_mix_dim = (2 + hc)*hc;
+    const int64_t n_tokens   = x->ne[2];
+
+    GGML_ASSERT(x->type == GGML_TYPE_F32);
+    GGML_ASSERT(scale->type == GGML_TYPE_F32);
+    GGML_ASSERT(base->type == GGML_TYPE_F32);
+    GGML_ASSERT(x->ne[1] == hc && x->ne[3] == 1);
+    GGML_ASSERT(ggml_is_contiguous(x));
+    GGML_ASSERT(ggml_is_matrix(fn));
+    GGML_ASSERT(fn->ne[0] == hc*x->ne[0]);
+    GGML_ASSERT(fn->ne[1] == hc_mix_dim);
+    GGML_ASSERT(scale->ne[0] >= 3);
+    GGML_ASSERT(base->ne[0] == hc_mix_dim);
+    GGML_ASSERT(n_iter > 0);
+
+    struct ggml_tensor * result = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, hc_mix_dim*n_tokens);
+
+    ggml_set_op_params_f32(result, 0, norm_eps);
+    ggml_set_op_params_f32(result, 1, hc_eps);
+    ggml_set_op_params_i32(result, 2, n_iter);
+
+    result->op     = GGML_OP_DSV4_HC_MIX;
+    result->src[0] = x;
+    result->src[1] = fn;
+    result->src[2] = scale;
+    result->src[3] = base;
 
     return result;
 }

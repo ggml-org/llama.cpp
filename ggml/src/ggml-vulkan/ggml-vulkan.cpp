@@ -4272,6 +4272,12 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         ggml_vk_create_pipeline(device, device->pipeline_dsv4_hc_comb_f32, "dsv4_hc_comb_f32", dsv4_hc_comb_f32_len, dsv4_hc_comb_f32_data, "main", 4, sizeof(vk_op_dsv4_hc_comb_push_constants), {tokens_per_workgroup, 1, 1}, { device->subgroup_size }, 1, true, true, device->subgroup_size);
     }
 
+    // G9: one 256-thread workgroup per token with ~26 KiB of shared memory
+    if (device->fp16 && device->properties.limits.maxComputeSharedMemorySize >= 26000 &&
+        device->properties.limits.maxComputeWorkGroupSize[0] >= 256 && device->properties.limits.maxComputeWorkGroupInvocations >= 256) {
+        ggml_vk_create_pipeline(device, device->pipeline_dsv4_hc_mix_q8_0, "dsv4_hc_mix_q8_0", dsv4_hc_mix_q8_0_len, dsv4_hc_mix_q8_0_data, "main", 5, sizeof(vk_op_dsv4_hc_mix_push_constants), {1, 1, 1}, {}, 1);
+    }
+    ggml_vk_create_pipeline(device, device->pipeline_glm5_conv_step_f32, "glm5_conv_step_f32", glm5_conv_step_f32_len, glm5_conv_step_f32_data, "main", 5, sizeof(vk_op_glm5_conv_step_push_constants), {64, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_dsv4_hc_pre_f32,        "dsv4_hc_pre_f32",        dsv4_hc_pre_f32_len,  dsv4_hc_pre_f32_data,  "main", 3, sizeof(vk_op_dsv4_hc_pre_push_constants),  {256, 1, 1}, { 256, 0 }, 1);
     ggml_vk_create_pipeline(device, device->pipeline_dsv4_hc_pre_gated_f32,  "dsv4_hc_pre_gated_f32",  dsv4_hc_pre_f32_len,  dsv4_hc_pre_f32_data,  "main", 3, sizeof(vk_op_dsv4_hc_pre_push_constants),  {256, 1, 1}, { 256, 1 }, 1);
     ggml_vk_create_pipeline(device, device->pipeline_elem_chain_f32, "elem_chain_f32", elem_chain_f32_len, elem_chain_f32_data, "main", 4, sizeof(vk_op_elem_chain_push_constants), {256, 1, 1}, {}, 1);
@@ -8162,6 +8168,90 @@ void ggml_vk_dsv4_hc_comb(ggml_backend_vk_context * ctx, vk_context& subctx, con
     init_pushconst_tensor_offsets(ctx, pc, mixes, scale, base, nullptr, dst);
 
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { mixes_buf, scale_buf, base_buf, dst_buf }, pc, { n_tokens, 1, 1 });
+}
+
+// G9: fused hyper-connection mix (rms norm + q8_0 mixes + pre / post / comb), see ggml_dsv4_hc_mix()
+static void ggml_vk_dsv4_hc_mix(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst) {
+    const ggml_tensor * x     = dst->src[0];
+    const ggml_tensor * fn    = dst->src[1];
+    const ggml_tensor * scale = dst->src[2];
+    const ggml_tensor * base  = dst->src[3];
+
+    vk_pipeline pipeline = ctx->device->pipeline_dsv4_hc_mix_q8_0;
+    GGML_ASSERT(pipeline != nullptr);
+
+    const uint32_t hc_dim   = (uint32_t) fn->ne[0];
+    const uint32_t n_tokens = (uint32_t) x->ne[2];
+
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+
+    const vk_subbuffer x_buf = ggml_vk_tensor_subbuffer(ctx, x,     true);
+    const vk_subbuffer f_buf = ggml_vk_tensor_subbuffer(ctx, fn,    true);
+    const vk_subbuffer s_buf = ggml_vk_tensor_subbuffer(ctx, scale, true);
+    const vk_subbuffer b_buf = ggml_vk_tensor_subbuffer(ctx, base,  true);
+    const vk_subbuffer d_buf = ggml_vk_tensor_subbuffer(ctx, dst,   true);
+
+    const vk_op_dsv4_hc_mix_push_constants pc = {
+        hc_dim, hc_dim / 32, n_tokens,
+        (uint32_t) (get_misalign_bytes(ctx, x) / sizeof(float)),
+        (uint32_t) (get_misalign_bytes(ctx, fn) / ggml_type_size(fn->type)),
+        (uint32_t) (get_misalign_bytes(ctx, scale) / sizeof(float)),
+        (uint32_t) (get_misalign_bytes(ctx, base) / sizeof(float)),
+        (uint32_t) (get_misalign_bytes(ctx, dst) / sizeof(float)),
+        ggml_get_op_params_f32(dst, 0), ggml_get_op_params_f32(dst, 1), (uint32_t) ggml_get_op_params_i32(dst, 2),
+    };
+
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { x_buf, f_buf, s_buf, b_buf, d_buf }, pc, { n_tokens, 1, 1 });
+}
+
+// G9: fused causal conv1d step (conv + SiLU + snapshot planes into the conv state cache), see ggml_glm5_conv_step()
+static const int64_t vk_glm5_conv_step_max_c = 24; // MAX_C in glm5_conv_step.comp
+
+static void ggml_vk_glm5_conv_step(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst) {
+    const ggml_tensor * x     = dst->src[0];
+    const ggml_tensor * state = dst->src[1];
+    const ggml_tensor * w     = dst->src[2];
+    const ggml_tensor * cache = dst->src[3];
+
+    vk_pipeline pipeline = ctx->device->pipeline_glm5_conv_step_f32;
+    GGML_ASSERT(pipeline != nullptr);
+
+    const int32_t n_planes = ggml_get_op_params_i32(dst, 0);
+    const bool    silu     = ggml_get_op_params_i32(dst, 1) != 0;
+    int64_t plane_base, plane_step, row_step;
+    memcpy(&plane_base, (const char *) dst->op_params +  8, sizeof(int64_t));
+    memcpy(&plane_step, (const char *) dst->op_params + 16, sizeof(int64_t));
+    memcpy(&row_step,   (const char *) dst->op_params + 24, sizeof(int64_t));
+
+    const uint32_t nc  = (uint32_t) w->ne[0];
+    const uint32_t nr  = (uint32_t) w->ne[1];
+    const uint32_t n_t = (uint32_t) dst->ne[1];
+    const uint32_t n_s = (uint32_t) dst->ne[2];
+
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+
+    const vk_subbuffer x_buf = ggml_vk_tensor_subbuffer(ctx, x,     true);
+    const vk_subbuffer s_buf = ggml_vk_tensor_subbuffer(ctx, state, true);
+    const vk_subbuffer w_buf = ggml_vk_tensor_subbuffer(ctx, w,     true);
+    const vk_subbuffer d_buf = ggml_vk_tensor_subbuffer(ctx, dst,   true);
+    const vk_subbuffer c_buf = ggml_vk_tensor_subbuffer(ctx, cache, true);
+
+    const size_t es = sizeof(float);
+    const uint64_t c_off = get_misalign_bytes(ctx, cache) / es + (uint64_t) plane_base;
+    GGML_ASSERT(c_off + (uint64_t) n_planes * plane_step + (uint64_t) n_s * row_step < UINT32_MAX);
+
+    const vk_op_glm5_conv_step_push_constants pc = {
+        nc, nr, n_t, n_s,
+        (uint32_t) (get_misalign_bytes(ctx, x) / es),     (uint32_t) (x->nb[1] / es),     (uint32_t) (x->nb[2] / es),
+        (uint32_t) (get_misalign_bytes(ctx, state) / es), (uint32_t) (state->nb[1] / es), (uint32_t) (state->nb[2] / es),
+        (uint32_t) (get_misalign_bytes(ctx, w) / es),     (uint32_t) (w->nb[1] / es),
+        (uint32_t) (get_misalign_bytes(ctx, dst) / es),   (uint32_t) (dst->nb[1] / es),   (uint32_t) (dst->nb[2] / es),
+        (uint32_t) c_off, (uint32_t) plane_step, (uint32_t) row_step, (uint32_t) n_planes, silu ? 1u : 0u,
+    };
+
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { x_buf, s_buf, w_buf, d_buf, c_buf }, pc, { nr, n_s, 1 });
+    // the cache was written outside dst: later readers must wait for it
+    ggml_vk_sync_buffers(ctx, subctx);
 }
 
 void ggml_vk_dsv4_hc_pre(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * x, const ggml_tensor * weights, ggml_tensor * dst) {
@@ -14553,6 +14643,14 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
         ggml_vk_cumsum(ctx, compute_ctx, src0, node);
 
         break;
+    case GGML_OP_DSV4_HC_MIX:
+        ggml_vk_dsv4_hc_mix(ctx, compute_ctx, node);
+
+        break;
+    case GGML_OP_GLM5_CONV_STEP:
+        ggml_vk_glm5_conv_step(ctx, compute_ctx, node);
+
+        break;
     case GGML_OP_DSV4_HC_COMB:
         ggml_vk_dsv4_hc_comb(ctx, compute_ctx, src0, src1, src2, node);
 
@@ -14716,6 +14814,10 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
 #endif
 
     if (submit || last_node) {
+        if (last_node && ctx->defer_last_submit) {
+            // G9: the scheduler's precopies append to this batch; ggml_vk_xdev_precopy_ctl(.., 2) submits it
+            return true;
+        }
         ggml_vk_ctx_end(compute_ctx);
 
         // TODO probably it'd be better to pass a exit_node flag to ggml_vk_compute_forward
@@ -15626,10 +15728,12 @@ static bool ggml_vk_xdev_fence_copy(ggml_backend_t backend_src, ggml_backend_vk_
         sc->s->buffer->buf.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eTransfer, {},
             { vk::MemoryBarrier{ vk::AccessFlagBits::eTransferWrite, vk::AccessFlagBits::eTransferWrite } }, {}, {});
         sc->s->buffer->buf.fillBuffer(rs->buffer, (16 + door_seq % vk_xdev_door_slots) * sizeof(uint32_t), sizeof(uint32_t), door_seq);
-        ggml_vk_ctx_end(sc);
-        ggml_vk_submit(sc, {});
-        sctx->submit_pending = true;
-        sctx->compute_ctx.reset();
+        if (!sctx->defer_last_submit) {
+            ggml_vk_ctx_end(sc);
+            ggml_vk_submit(sc, {});
+            sctx->submit_pending = true;
+            sctx->compute_ctx.reset();
+        } // else G9: the split's batch stays open, one submission for the split and all its doorbell copies
     } else {
     vk::Semaphore es = sdev->xdev_export_sems[sdev->xdev_export_idx++ % sdev->xdev_export_sems.size()];
     sc->s->signal_semaphores.push_back({ es, 0 });
@@ -15731,6 +15835,43 @@ static bool ggml_vk_xdev_precopy(ggml_backend_t backend_src, ggml_backend_t back
     }
     g_xdev_pending[dst] = p;
     return true;
+}
+
+// G9: scheduler control hook, see ggml_backend_sched_set_precopy_ctl_fn(). GGML_VK_XDEV_ONE_SUBMIT=1 (with the doorbell).
+static void ggml_vk_xdev_precopy_ctl(ggml_backend_t backend, int what) {
+    static const bool on = [] { const char * e = getenv("GGML_VK_XDEV_ONE_SUBMIT"); return e && atoi(e) != 0; }();
+    if (!on || backend == nullptr || !ggml_backend_is_vk(backend)) {
+        return;
+    }
+    ggml_backend_vk_context * ctx = (ggml_backend_vk_context *) backend->context;
+    if (what == 1) {
+        ctx->defer_last_submit = ggml_vk_xdev_door_max() > 0 && !vk_perf_logger_enabled && !ctx->device->serialize_submissions;
+        return;
+    }
+    if (!ctx->defer_last_submit) {
+        return;
+    }
+    ctx->defer_last_submit = false;
+    if (ctx->compute_ctx.expired()) {
+        return; // a semaphore copy already submitted the batch
+    }
+    vk_context c = ctx->compute_ctx.lock();
+    if (!c->out_memcpys.empty()) {
+        ggml_vk_synchronize(ctx); // host read-backs pending: the ordinary path
+        return;
+    }
+    ggml_vk_ctx_end(c);
+    for (auto & cpy : c->in_memcpys) {
+        memcpy(cpy.dst, cpy.src, cpy.n);
+    }
+    for (auto & mset : c->memsets) {
+        memset(mset.dst, mset.val, mset.n);
+    }
+    ggml_vk_submit(c, {});
+    ctx->submit_pending = true;
+    c->in_memcpys.clear();
+    c->memsets.clear();
+    ctx->compute_ctx.reset();
 }
 
 static bool ggml_backend_vk_cpy_tensor_async(ggml_backend_t backend_src, ggml_backend_t backend_dst, const ggml_tensor * src, ggml_tensor * dst) {
@@ -17776,6 +17917,7 @@ ggml_backend_t ggml_backend_vk_init(size_t dev_num) {
     ggml_vk_init(ctx, dev_num);
     ggml_vk_start_keepalive(ctx);
     ggml_backend_sched_set_precopy_fn(ggml_vk_xdev_precopy);
+    ggml_backend_sched_set_precopy_ctl_fn(ggml_vk_xdev_precopy_ctl);
 
     ggml_backend_t vk_backend = new ggml_backend {
         /* .guid    = */ ggml_backend_vk_guid(),
@@ -18394,6 +18536,31 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                     return op->src[0]->type == GGML_TYPE_F32 && ggml_is_contiguous_rows(op->src[0]);
                 }
                 return false;
+            }
+        case GGML_OP_DSV4_HC_MIX:
+            {
+                // q8_0 mixing matrix only (GLM-5.3); x is read flat per token
+                return op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_Q8_0 &&
+                       op->src[2]->type == GGML_TYPE_F32 && op->src[3]->type == GGML_TYPE_F32 &&
+                       ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1]) &&
+                       ggml_is_contiguous(op->src[2]) && ggml_is_contiguous(op->src[3]) &&
+                       op->src[1]->ne[0] % 32 == 0 && device->pipeline_dsv4_hc_mix_q8_0 != nullptr;
+            }
+        case GGML_OP_GLM5_CONV_STEP:
+            {
+                if (op->type != GGML_TYPE_F32) {
+                    return false;
+                }
+                for (uint32_t i = 0; i < 4; ++i) {
+                    if (op->src[i] == nullptr || op->src[i]->type != GGML_TYPE_F32) {
+                        return false;
+                    }
+                }
+                // the shader keeps the window in a local array and reads x / state / w with unit strides in dim 0
+                return op->src[2]->ne[0] - 1 + op->ne[1] <= vk_glm5_conv_step_max_c &&
+                       op->src[0]->nb[0] == sizeof(float) && op->src[1]->nb[0] == sizeof(float) &&
+                       op->src[2]->nb[0] == sizeof(float) && ggml_is_contiguous(op->src[3]) &&
+                       device->pipeline_glm5_conv_step_f32 != nullptr;
             }
         case GGML_OP_DSV4_HC_COMB:
         case GGML_OP_DSV4_HC_PRE:

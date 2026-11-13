@@ -4710,6 +4710,91 @@ struct test_dsv4_hc : public test_case {
     }
 };
 
+// GLM-5.3 fused hyper-connection mix (G9, 12 Nov 2026): q8_0 mixing matrix, pre | post | comb
+struct test_dsv4_hc_mix : public test_case {
+    const int64_t n_embd;
+    const int64_t n_tokens;
+    const int32_t n_iter;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "DSV4_HC_MIX";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR3(n_embd, n_tokens, n_iter);
+    }
+
+    double max_nmse_err() override {
+        return 1e-5;
+    }
+
+    test_dsv4_hc_mix(int64_t n_embd = 64, int64_t n_tokens = 3, int32_t n_iter = 4)
+        : n_embd(n_embd), n_tokens(n_tokens), n_iter(n_iter) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, 4, n_tokens);
+        ggml_set_name(x, "x");
+        ggml_tensor * fn = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, 4*n_embd, 24);
+        ggml_set_name(fn, "fn");
+        ggml_tensor * scale = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 3);
+        ggml_set_name(scale, "scale");
+        ggml_tensor * base = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 24);
+        ggml_set_name(base, "base");
+
+        ggml_tensor * out = ggml_dsv4_hc_mix(ctx, x, fn, scale, base, 1e-6f, 1e-6f, n_iter);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
+// GLM-5.3 fused conv step (G9, 12 Nov 2026): result + the conv state cache after the op
+struct test_glm5_conv_step : public test_case {
+    const int64_t d_conv;
+    const int64_t d_inner;
+    const int64_t n_t;
+    const int64_t n_s;
+    const int32_t n_planes;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "GLM5_CONV_STEP";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR5(d_conv, d_inner, n_t, n_s, n_planes);
+    }
+
+    test_glm5_conv_step(int64_t d_conv = 4, int64_t d_inner = 37, int64_t n_t = 3, int64_t n_s = 1, int32_t n_planes = 3)
+        : d_conv(d_conv), d_inner(d_inner), n_t(n_t), n_s(n_s), n_planes(n_planes) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t conv_state_size = (d_conv - 1) * d_inner;
+        const int64_t row_step = 3 * conv_state_size; // q, k, v
+        const int64_t mem_size = 2;                   // rows per plane
+        const int64_t K        = 3;                   // planes
+
+        ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, d_inner, n_t, n_s);
+        ggml_set_name(x, "x");
+        ggml_tensor * state = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, d_conv - 1, d_inner, n_s);
+        ggml_set_name(state, "state");
+        ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d_conv, d_inner);
+        ggml_set_name(w, "w");
+        ggml_tensor * cache = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, row_step, K * mem_size);
+        ggml_set_name(cache, "cache");
+
+        // the k slot of each row, as the model does for qkv = 1
+        ggml_tensor * step = ggml_glm5_conv_step(ctx, x, state, w, cache, conv_state_size, mem_size * row_step, row_step, n_planes, true);
+        ggml_set_name(step, "step");
+
+        ggml_tensor * out = ggml_concat(ctx,
+            ggml_reshape_1d(ctx, step, d_inner * n_t * n_s),
+            ggml_reshape_1d(ctx, cache, row_step * K * mem_size), 0);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 struct test_dsv4_hc_comb : public test_dsv4_hc {
     const int64_t n_tokens;
     const int32_t n_iter;
@@ -10687,6 +10772,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_dsv4_hc_comb(n_tokens, 20));
     }
 
+    for (int64_t n_tok : {1, 2, 3, 17}) {
+        test_cases.emplace_back(new test_dsv4_hc_mix(64, n_tok, 4));
+        test_cases.emplace_back(new test_dsv4_hc_mix(4096, n_tok, 20));
+    }
+    for (int64_t n_t : {1, 2, 3, 8}) {
+        test_cases.emplace_back(new test_glm5_conv_step(4, 37, n_t, 1, 3));
+        test_cases.emplace_back(new test_glm5_conv_step(4, 4096, n_t, 2, 3));
+    }
+    test_cases.emplace_back(new test_glm5_conv_step(4, 4096, 2, 1, 2));
+    test_cases.emplace_back(new test_glm5_conv_step(4, 4096, 1, 1, 1));
+    test_cases.emplace_back(new test_glm5_conv_step(3, 257, 3, 2, 3));
     test_cases.emplace_back(new test_dsv4_hc_pre(1, 4, 1));
     test_cases.emplace_back(new test_dsv4_hc_pre(31, 4, 17));
     test_cases.emplace_back(new test_dsv4_hc_pre(128, 4, 257));

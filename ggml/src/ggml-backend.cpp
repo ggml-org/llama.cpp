@@ -2107,6 +2107,11 @@ static ggml_backend_sched_precopy_fn g_sched_precopy_fn = NULL;
 void ggml_backend_sched_set_precopy_fn(ggml_backend_sched_precopy_fn fn) {
     g_sched_precopy_fn = fn;
 }
+
+static ggml_backend_sched_precopy_ctl_fn g_sched_precopy_ctl_fn = NULL;
+void ggml_backend_sched_set_precopy_ctl_fn(ggml_backend_sched_precopy_ctl_fn fn) {
+    g_sched_precopy_ctl_fn = fn;
+}
 static bool ggml_sched_precopy_on() {
     static const bool on = [] { const char * e = getenv("GGML_SCHED_PRECOPY"); return e && atoi(e) != 0; }();
     return on || g_sched_lockstep;
@@ -2354,6 +2359,13 @@ static enum ggml_status ggml_backend_sched_compute_split_one(ggml_backend_sched_
             g_st_copy_us[split_backend_id] += t_comp0 - t_copy0;
             g_st_splits[split_backend_id]++;
         }
+        // G9: this split is followed by precopies (same condition as the precopy block below): let the backend keep its
+        // last batch open for them
+        const bool precopy_follows = g_sched_precopy_ctl_fn != NULL && g_sched_precopy_fn != NULL && ggml_sched_precopy_on() &&
+            !sched->callback_eval && split_id + 1 < sched->n_splits && sched->events[split_backend_id][sched->cur_copy] == NULL;
+        if (precopy_follows) {
+            g_sched_precopy_ctl_fn(split_backend, 1);
+        }
         if (!sched->callback_eval) {
             enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
             ggml_trace("ca1", split_backend_id, split->graph.n_nodes);
@@ -2423,6 +2435,9 @@ static enum ggml_status ggml_backend_sched_compute_split_one(ggml_backend_sched_
                 }
             }
             ggml_trace("pc1", split_backend_id, n_pre);
+            if (precopy_follows) {
+                g_sched_precopy_ctl_fn(split_backend, 2);
+            }
         }
 
         prev_backend_id = split_backend_id;

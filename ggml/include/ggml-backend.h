@@ -384,6 +384,10 @@ extern "C" {
     // source half of a cross-device copy, recorded ahead of the consuming split; called with all NULL to drop pending halves
     typedef bool (*ggml_backend_sched_precopy_fn)(ggml_backend_t backend_src, ggml_backend_t backend_dst, const struct ggml_tensor * src, struct ggml_tensor * dst);
     GGML_API void                 ggml_backend_sched_set_precopy_fn(ggml_backend_sched_precopy_fn fn);
+    // G9: control hook next to the precopy hook. what = 1: the next graph compute on this backend is followed by
+    // precopies, it may leave its last batch open; what = 2: the precopies are recorded, submit.
+    typedef void (*ggml_backend_sched_precopy_ctl_fn)(ggml_backend_t backend, int what);
+    GGML_API void                 ggml_backend_sched_set_precopy_ctl_fn(ggml_backend_sched_precopy_ctl_fn fn);
 
     // Reset all assignments and allocators - must be called before changing the node backends or allocating a new graph.
     // This in effect deallocates all tensors that were previously allocated and leaves them with dangling pointers.

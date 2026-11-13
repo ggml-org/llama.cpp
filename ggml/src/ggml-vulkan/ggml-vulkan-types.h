@@ -990,6 +990,8 @@ struct vk_device_struct {
     vk_pipeline pipeline_count_equal_i32;
     vk_pipeline pipeline_dsv4_hc_comb_f32;
     vk_pipeline pipeline_dsv4_hc_pre_f32;
+    vk_pipeline pipeline_glm5_conv_step_f32;
+    vk_pipeline pipeline_dsv4_hc_mix_q8_0;
     vk_pipeline pipeline_dsv4_hc_pre_gated_f32;
     vk_pipeline pipeline_dsv4_hc_post_f32;
     vk_pipeline pipeline_elem_chain_f32;
@@ -1391,6 +1393,7 @@ struct ggml_backend_vk_context {
     std::vector<const ggml_tensor *> gdn_elided;
     // state write-back CPYs skipped because the scan wrote slot 0 into the cache itself
     std::vector<const ggml_tensor *> gdn_wb_elided;
+    bool defer_last_submit {}; // G9: leave the graph's last batch open for the scheduler's precopies
     const ggml_cgraph * gdn_cgraph {};
     int gdn_node_idx { -1 };
     rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};

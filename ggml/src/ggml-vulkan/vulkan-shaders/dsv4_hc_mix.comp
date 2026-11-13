@@ -1,0 +1,156 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+
+// G9 (12 Nov 2026): fused hyper-connection mix, see ggml_dsv4_hc_mix() in ggml.h. One 256-thread workgroup per token:
+// every thread takes the q8_0 blocks tid, tid + 256, ... of all 24 rows of fn (reads its part of x once), the partial
+// sums and the sum of squares are reduced through shared memory, thread 0 finishes (rms scale, pre, post, comb with
+// the sinkhorn steps of dsv4_hc_comb.comp) and writes the 24 values.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+struct block_q8_0 {
+    float16_t d;
+    int8_t qs[32];
+};
+
+layout(binding = 0, std430) readonly buffer X { float data_x[]; };
+layout(binding = 1, std430) readonly buffer F { block_q8_0 data_f[]; };
+layout(binding = 2, std430) readonly buffer S { float data_s[]; };
+layout(binding = 3, std430) readonly buffer B { float data_b[]; };
+layout(binding = 4, std430) writeonly buffer D { float data_d[]; };
+
+layout(push_constant) uniform parameter
+{
+    uint hc_dim;     // hc * n_embd
+    uint n_blocks;   // q8_0 blocks per row of fn
+    uint n_tokens;
+
+    uint x_offset;
+    uint f_offset;   // in blocks
+    uint s_offset;
+    uint b_offset;
+    uint d_offset;
+
+    float norm_eps;
+    float eps;
+    uint n_iter;
+};
+
+const uint hc  = 4;
+const uint MIX = 24;
+const uint WG  = 256;
+
+shared float sh_m[MIX * WG];
+shared float sh_ss[WG];
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint it  = gl_WorkGroupID.x;
+
+    float acc[MIX];
+    for (uint r = 0; r < MIX; r++) {
+        acc[r] = 0.0f;
+    }
+    float ss = 0.0f;
+
+    const uint xb = x_offset + it * hc_dim;
+    for (uint blk = tid; blk < n_blocks; blk += WG) {
+        float xv[32];
+        for (uint j = 0; j < 32; j++) {
+            const float v = data_x[xb + blk * 32 + j];
+            xv[j] = v;
+            ss += v * v;
+        }
+        for (uint r = 0; r < MIX; r++) {
+            const uint fi = f_offset + r * n_blocks + blk;
+            float s = 0.0f;
+            for (uint j = 0; j < 32; j++) {
+                s += float(data_f[fi].qs[j]) * xv[j];
+            }
+            acc[r] += float(data_f[fi].d) * s;
+        }
+    }
+
+    for (uint r = 0; r < MIX; r++) {
+        sh_m[r * WG + tid] = acc[r];
+    }
+    sh_ss[tid] = ss;
+    barrier();
+
+    for (uint s = WG / 2; s > 0; s >>= 1) {
+        if (tid < s) {
+            for (uint r = 0; r < MIX; r++) {
+                sh_m[r * WG + tid] += sh_m[r * WG + tid + s];
+            }
+            sh_ss[tid] += sh_ss[tid + s];
+        }
+        barrier();
+    }
+
+    if (tid != 0) {
+        return;
+    }
+
+    const float nscale = 1.0f / sqrt(sh_ss[0] / float(hc_dim) + norm_eps);
+    float m[MIX];
+    for (uint r = 0; r < MIX; r++) {
+        m[r] = sh_m[r * WG] * nscale;
+    }
+
+    const float scale_pre  = data_s[s_offset];
+    const float scale_post = data_s[s_offset + 1];
+    const float scale_comb = data_s[s_offset + 2];
+
+    for (uint h = 0; h < hc; h++) {
+        const float vp = m[h] * scale_pre + data_b[b_offset + h];
+        data_d[d_offset + h + hc * it] = 1.0f / (1.0f + exp(-vp)) + eps;
+        const float vq = m[hc + h] * scale_post + data_b[b_offset + hc + h];
+        data_d[d_offset + hc * n_tokens + h + hc * it] = 2.0f * (1.0f / (1.0f + exp(-vq)));
+    }
+
+    // comb: idx = idst + hc*isrc; same steps and pairings as dsv4_hc_comb.comp
+    float v[16];
+    for (uint idx = 0; idx < 16; idx++) {
+        v[idx] = m[2 * hc + idx] * scale_comb + data_b[b_offset + 2 * hc + idx];
+    }
+    for (uint isrc = 0; isrc < hc; isrc++) {
+        const uint i0 = hc * isrc;
+        const float vmax = max(max(v[i0], v[i0 + 1]), max(v[i0 + 2], v[i0 + 3]));
+        for (uint k = 0; k < hc; k++) {
+            v[i0 + k] = exp(v[i0 + k] - vmax);
+        }
+        const float sum = (v[i0] + v[i0 + 1]) + (v[i0 + 2] + v[i0 + 3]);
+        for (uint k = 0; k < hc; k++) {
+            v[i0 + k] = v[i0 + k] / sum + eps;
+        }
+    }
+    for (uint idst = 0; idst < hc; idst++) {
+        const float sum = (v[idst] + v[idst + 4]) + (v[idst + 8] + v[idst + 12]);
+        for (uint k = 0; k < hc; k++) {
+            v[idst + 4 * k] /= sum + eps;
+        }
+    }
+    for (uint i = 1; i < n_iter; i++) {
+        for (uint isrc = 0; isrc < hc; isrc++) {
+            const uint i0 = hc * isrc;
+            const float sum = (v[i0] + v[i0 + 1]) + (v[i0 + 2] + v[i0 + 3]);
+            for (uint k = 0; k < hc; k++) {
+                v[i0 + k] /= sum + eps;
+            }
+        }
+        for (uint idst = 0; idst < hc; idst++) {
+            const float sum = (v[idst] + v[idst + 4]) + (v[idst + 8] + v[idst + 12]);
+            for (uint k = 0; k < hc; k++) {
+                v[idst + 4 * k] /= sum + eps;
+            }
+        }
+    }
+    for (uint idx = 0; idx < 16; idx++) {
+        data_d[d_offset + 2 * hc * n_tokens + idx + 16 * it] = v[idx];
+    }
+}
