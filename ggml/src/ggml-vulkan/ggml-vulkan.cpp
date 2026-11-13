@@ -8551,6 +8551,46 @@ void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, const st
     ggml_tensor * src1 = dst->src[1];
     VK_LOG_DEBUG("ggml_vk_mul_mat(" << src0 << ", " << src1 << ", " << dst << ")");
 
+    // G12: matmuls of 9..GGML_VK_MMV_CHUNK_MAX columns (default 40 on Intel non-UMA, 0 = off elsewhere) run as GEMV passes of up to mul_mat_vec_max_cols
+    // columns (views as in the M split below; the GEMV syncs its shared q8_1 buffer between passes)
+    {
+        static const int64_t mmv_chunk_env = [] { const char * e = getenv("GGML_VK_MMV_CHUNK_MAX"); return e ? (int64_t) atoll(e) : (int64_t) -1; }();
+        const int64_t mmv_chunk_max = mmv_chunk_env >= 0 ? mmv_chunk_env : (ctx->device->vendor_id == VK_VENDOR_ID_INTEL ? 40 : 0);
+        const int64_t ncol = dst->ne[1];
+        const int64_t step = mul_mat_vec_max_cols;
+        if (mmv_chunk_max > step && ncol > step && ncol <= mmv_chunk_max && ctx->num_additional_fused_ops == 0 && !ctx->device->uma &&
+                dst->ne[2] == 1 && dst->ne[3] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1 && src0->ne[2] == 1 && src0->ne[3] == 1 &&
+                ggml_is_contiguous(src1) && ggml_is_contiguous(dst) && dst->type == GGML_TYPE_F32 &&
+                (src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_F16) &&
+                (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || ggml_is_quantized(src0->type)) &&
+                ggml_nbytes(src0) <= ctx->device->properties.limits.maxStorageBufferRange) {
+            for (int64_t j0 = 0; j0 < ncol; j0 += step) {
+                const int64_t nc = std::min(step, ncol - j0);
+                ggml_tensor s1 = *src1;
+                ggml_tensor d  = *dst;
+                s1.view_src  = src1->view_src ? src1->view_src : const_cast<ggml_tensor *>(src1);
+                d.view_src   = dst->view_src  ? dst->view_src  : const_cast<ggml_tensor *>(dst);
+                s1.view_offs = src1->view_offs + j0 * src1->nb[1];
+                d.view_offs  = dst->view_offs  + j0 * dst->nb[1];
+                s1.data      = (char *) src1->data + j0 * src1->nb[1];
+                d.data       = (char *) dst->data  + j0 * dst->nb[1];
+                s1.ne[1] = nc; s1.nb[2] = s1.nb[3] = nc * src1->nb[1];
+                d.ne[1]  = nc; d.nb[2]  = d.nb[3]  = nc * dst->nb[1];
+                d.src[1] = &s1;
+                ggml_tensor * nodes1[1] = { &d };
+                ggml_cgraph g1 = *cgraph;
+                g1.nodes   = nodes1;
+                g1.n_nodes = 1;
+                ctx->prealloc_y_last_pipeline_used = nullptr;
+                ctx->prealloc_y_last_tensor_used   = nullptr;
+                ggml_vk_mul_mat_vec_q_f16(ctx, subctx, &g1, 0);
+            }
+            ctx->prealloc_y_last_pipeline_used = nullptr;
+            ctx->prealloc_y_last_tensor_used   = nullptr;
+            return;
+        }
+    }
+
     // Handle huge A matrix by splitting the M dimensions. This works well for convolution use cases
     // where the M dimension is very large.
     // Split_k doesn't work with M splitting.
