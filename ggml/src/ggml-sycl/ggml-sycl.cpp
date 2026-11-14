@@ -2051,6 +2051,31 @@ struct ggml_sycl_pool_leg : public ggml_sycl_pool {
             b.size = 0;
             return ptr;
         }
+        {
+            // fa27-up19: GGML_SYCL_POOL_TRIM=<MiB> (0 = off). No free buffer fits this request, so every free buffer is
+            // smaller than it. A scratch size that grows with the context depth (prompt attention) otherwise leaves a
+            // staircase of outgrown buffers behind: 20 buffers of 41..75 MiB = 1 GB per card after 220K tokens (14 Nov
+            // pool fill). Free the outgrown ones of at least <MiB> before allocating the new one. Kernels submitted
+            // earlier may still read a buffer that went back to the pool, so the queue is drained first.
+            static const size_t trim_min = [] { const char * e = getenv("GGML_SYCL_POOL_TRIM"); return e ? (size_t) atoll(e) * 1048576 : (size_t) 0; }();
+            if (trim_min > 0) {
+                bool drained = false;
+                for (int i = 0; i < MAX_SYCL_BUFFERS; ++i) {
+                    ggml_sycl_buffer & b = buffer_pool[i];
+                    if (b.ptr != nullptr && b.size >= trim_min) {
+                        if (!drained) {
+                            SYCL_CHECK(CHECK_TRY_ERROR(qptr->wait()));
+                            drained = true;
+                        }
+                        ggml_sycl_pool_free_events.fetch_add(1);
+                        SYCL_CHECK(CHECK_TRY_ERROR(ggml_sycl_free_device(b.ptr, *qptr)));
+                        pool_size -= b.size;
+                        b.ptr  = nullptr;
+                        b.size = 0;
+                    }
+                }
+            }
+        }
         void * ptr;
         size_t look_ahead_size = (size_t) (1.05 * size);
 
@@ -2062,6 +2087,25 @@ struct ggml_sycl_pool_leg : public ggml_sycl_pool {
 
         *actual_size = look_ahead_size;
         pool_size += look_ahead_size;
+        {
+            // fa27-up19: GGML_SYCL_POOL_STATS=1 prints every new device allocation of the scratch pool with the free
+            // buffers it could not use (which op sizes make the pool grow)
+            static const bool pool_stats = [] { const char * e = getenv("GGML_SYCL_POOL_STATS"); return e && atoi(e) != 0; }();
+            if (pool_stats) {
+                std::string held;
+                char        buf[32];
+                int         nfree = 0;
+                for (int i = 0; i < MAX_SYCL_BUFFERS; ++i) {
+                    if (buffer_pool[i].ptr != nullptr) {
+                        snprintf(buf, sizeof(buf), "%s%.0f", nfree ? "/" : "", buffer_pool[i].size / 1048576.0);
+                        held += buf;
+                        ++nfree;
+                    }
+                }
+                fprintf(stderr, "[sycl-pool] dev %d: new %.1f MiB, pool now %.0f MiB; %d free buffers too small: %s\n", device,
+                        look_ahead_size / 1048576.0, pool_size / 1048576.0, nfree, held.c_str());
+            }
+        }
 
 #ifdef DEBUG_SYCL_MALLOC
         GGML_LOG_DEBUG("%s[%d]: %d buffers, max_size = %u MB, pool_size = %u MB, requested %u MB\n", __func__, id, nnz,
