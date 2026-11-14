@@ -7,7 +7,7 @@
 #include <fstream>
 
 std::string read_file(const std::string &path) {
-    std::ifstream ifs(path);
+    std::ifstream ifs(path, std::ios::binary);
     if (!ifs) {
         return "";
     }
@@ -157,7 +157,7 @@ cl_program build_program_from_source_cached_ex(ggml_backend_opencl_context * bac
     return p;
 }
 
-cl_program build_program_from_binary(cl_context ctx, cl_device_id dev, const char* program_buffer, const std::string &compile_opts, size_t bin_size) {
+cl_program build_program_from_binary(cl_context ctx, cl_device_id dev, const char* program_buffer, const std::string &compile_opts, size_t bin_size, bool fatal) {
     cl_program p;
     char *program_log;
     size_t log_size;
@@ -165,12 +165,19 @@ cl_program build_program_from_binary(cl_context ctx, cl_device_id dev, const cha
 
     p = clCreateProgramWithBinary(ctx, 1, &dev, &bin_size, (const unsigned char**)&program_buffer, NULL, &err);
     if(err < 0) {
+        if (!fatal) {
+            return nullptr;
+        }
         GGML_LOG_ERROR("OpenCL error creating program from binary");
         exit(1);
     }
 
     err = clBuildProgram(p, 0, NULL, compile_opts.c_str(), NULL, NULL);
     if(err < 0) {
+        if (!fatal) {
+            CL_CHECK(clReleaseProgram(p));
+            return nullptr;
+        }
         clGetProgramBuildInfo(p, dev, CL_PROGRAM_BUILD_LOG, 0, NULL, &log_size);
         program_log = (char*) malloc(log_size + 1);
         program_log[log_size] = '\0';
