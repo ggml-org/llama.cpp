@@ -59,6 +59,10 @@ public:
 
 #ifdef GGML_SYCL_F16
         primitive_attr.set_fpmath_mode(dnnl::fpmath_mode::f16);
+#else
+        if (at == dt::f16 && bt == dt::f16) {
+            primitive_attr.set_fpmath_mode(dnnl::fpmath_mode::f16);   // fa27-up17: f16 operands (GGML_SYCL_GEMM_F16)
+        }
 #endif
 
         auto a_mem = dnnl::memory(a_in_md, eng, const_cast<void*>(a));

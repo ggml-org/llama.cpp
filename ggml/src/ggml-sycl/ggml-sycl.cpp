@@ -3244,10 +3244,13 @@ inline void ggml_sycl_op_mul_mat_sycl(
     // ldc == nrows of the matrix that cuBLAS writes into
     int ldc = id == ctx.device ? ne0 : row_diff; // used by MKL only
 
+    // fa27-up17: GGML_SYCL_GEMM_F16=1 = the f16 GEMM route in an F32 build (GGML_SYCL_F16 would also switch the
+    // attention kernels to f16, and that build ran out of VRAM in prompt attention with the cache pool nearly full)
+    static const bool gemm_f16_env = [] { const char * e = getenv("GGML_SYCL_GEMM_F16"); return e && atoi(e) != 0; }();
 #ifdef GGML_SYCL_F16
     bool use_fp16 = true;  // TODO(Yu) SYCL capability check
 #else
-    bool use_fp16 = false;
+    bool use_fp16 = gemm_f16_env;
 #endif
 
     {
@@ -3319,7 +3322,7 @@ inline void ggml_sycl_op_mul_mat_sycl(
     }
 
     // the f16 route converts src1 to f16 [TAG_GGML_PREC]
-    use_fp16 = use_fp16 && ggml_sycl_src1_f16_ok(dst);
+    use_fp16 = use_fp16 && (gemm_f16_env || ggml_sycl_src1_f16_ok(dst));
     if ((src0->type == GGML_TYPE_F16 || ggml_is_quantized(src0->type)) && use_fp16 && ggml_is_contiguous(src0) &&
         row_diff == src0->ne[1] && ggml_prec_get_acc(dst) == GGML_PREC_UNDEFINED) {
         ggml_sycl_pool_alloc<sycl::half> src1_as_f16(ctx.pool());
