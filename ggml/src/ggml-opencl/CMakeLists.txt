@@ -9,6 +9,8 @@ ggml_add_backend_library(${TARGET_NAME}
                          cl-common.cpp
                          Conv3D_GMEM.cpp
                          Conv3D_GMEM.h
+                         MM_GMEM.cpp
+                         MM_GMEM.h
                          cl-recordable-queue.h
                          opencl_profiling_info.h
                          ops.h
