@@ -2346,6 +2346,11 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
             if (op->src[5] != nullptr || ggml_flash_attn_ext_has_bias(op)) {
                 return false;
             }
+#if defined(GGML_OPENCL_USE_ADRENO_KERNELS) && defined(GGML_OPENCL_USE_ADRENO_BIN_KERNELS) && GGML_OPENCL_TARGET_VERSION >= 300
+            if (ggml_cl_fa_gmem_bin_usable(backend_ctx, op)) {
+                return true;
+            }
+#endif
 #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
             if (use_fa_bin_kernels_prefill(backend_ctx, op->src[0], op->src[1], op->src[2])) {
                 return true;

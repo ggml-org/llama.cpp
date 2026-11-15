@@ -1106,6 +1106,10 @@ bool ggml_cl_mul_mat_can_use_fwht(const ggml_backend_opencl_context * backend_ct
 #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
 // returns false when it declines the op
 bool ggml_cl_flash_attn_gmem(ggml_backend_t backend, const ggml_tensor * q, const ggml_tensor * k, ggml_tensor * dst);
+#if defined(GGML_OPENCL_USE_ADRENO_KERNELS) && defined(GGML_OPENCL_USE_ADRENO_BIN_KERNELS) && GGML_OPENCL_TARGET_VERSION >= 300
+// FA over the GMEM binary kernels of the library (X2E, no mask)
+bool ggml_cl_fa_gmem_bin_usable(ggml_backend_opencl_context * backend_ctx, const ggml_tensor * op);
+#endif
 
 // adreno mul_mat
 bool ggml_cl_can_use_adreno_xmem_gemm_f16_f32(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst);

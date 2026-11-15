@@ -72,6 +72,7 @@ typedef const void * (*get_adreno_bin_kernel_func_t)(
 #if defined(GGML_OPENCL_USE_ADRENO_KERNELS) && defined(GGML_OPENCL_USE_ADRENO_BIN_KERNELS) && GGML_OPENCL_TARGET_VERSION >= 300
 #include "Conv3D_GMEM.h"
 #include "MM_GMEM.h"
+#include "FA_GMEM.h"
 #endif
 
 //------------------------------------------------------------------------------
@@ -746,6 +747,8 @@ struct ggml_backend_opencl_context {
     std::map<size_t, Conv3D_GMEM *> conv3d_gmem_cache;
     std::map<std::string, cl_program> mm_gmem_programs;
     std::map<std::tuple<std::string, cl_uint, cl_uint, cl_uint>, MM_GMEM *> mm_gmem_cache;
+    std::map<ggml_type, cl_program> fa_gmem_programs;
+    std::map<std::tuple<ggml_type, cl_uint, cl_uint, cl_uint, cl_uint>, FA_GMEM *> fa_gmem_cache;
 #endif
 
     size_t get_kernel_workgroup_size(cl_kernel kernel) const {
@@ -940,6 +943,15 @@ struct ggml_backend_opencl_context {
                 if (entry.second) { CL_CHECK(clReleaseProgram(entry.second)); }
             }
             mm_gmem_programs.clear();
+            for (auto & entry : fa_gmem_cache) {
+                delete entry.second;
+            }
+            fa_gmem_cache.clear();
+            FA_GMEM::cleanup(context);
+            for (auto & entry : fa_gmem_programs) {
+                if (entry.second) { CL_CHECK(clReleaseProgram(entry.second)); }
+            }
+            fa_gmem_programs.clear();
 #endif
         }
     }

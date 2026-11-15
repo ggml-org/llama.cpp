@@ -11,6 +11,9 @@ ggml_add_backend_library(${TARGET_NAME}
                          Conv3D_GMEM.h
                          MM_GMEM.cpp
                          MM_GMEM.h
+                         FA_GMEM.cpp
+                         FA_GMEM.h
+                         fa-per-row-data.h
                          cl-recordable-queue.h
                          opencl_profiling_info.h
                          ops.h
@@ -577,6 +580,10 @@ if (GGML_OPENCL_USE_ADRENO_KERNELS)
         gemm_moe_q6_k_f32_ns_coopmat
         mul_mm_f16_f32_attn_adreno
         sdpa_xmem_f32_f16_os8)
+endif ()
+
+if (GGML_OPENCL_USE_ADRENO_KERNELS AND GGML_OPENCL_USE_ADRENO_BIN_KERNELS AND GGML_OPENCL_TARGET_VERSION GREATER_EQUAL 300)
+    list(APPEND GGML_OPENCL_KERNELS fa_per_row_data fa_gmem)
 endif ()
 
 foreach (K ${GGML_OPENCL_KERNELS})
