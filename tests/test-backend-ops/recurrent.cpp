@@ -455,6 +455,89 @@ struct test_gated_delta_net_replay : public test_case {
     }
 };
 
+// GGML_OP_GATED_DELTA_NET with seqs of different token counts (ggml_gated_delta_net_ragged)
+struct test_gated_delta_net_ragged : public test_gated_delta_net_replay {
+    const int64_t n_seq_tokens_max;
+
+    std::vector<int32_t> seq_info; // per seq: pending tokens to replay, first token, token count, keep
+
+    std::string vars() override {
+        return VARS_TO_STR8(head_count, head_size, n_seq_tokens, n_seq_tokens_max, n_seqs, v_repeat, kda, n_pend);
+    }
+
+    // token counts in [n_seq_tokens, n_seq_tokens_max], n_pend == 0 is without replay
+    test_gated_delta_net_ragged(int64_t head_count = 4, int64_t head_size = 32, int64_t n_seq_tokens = 1, int64_t n_seq_tokens_max = 8,
+            int64_t n_seqs = 3, int v_repeat = 1, bool kda = false, int64_t n_pend = 4)
+        : test_gated_delta_net_replay(head_count, head_size, n_seq_tokens, n_seqs, v_repeat, kda, n_pend, false),
+          n_seq_tokens_max(n_seq_tokens_max) {
+        std::mt19937 rng(0x7a66);
+
+        int32_t i0 = 0;
+        for (int64_t s = 0; s < n_seqs; ++s) {
+            // the first seq is the longest one
+            const int32_t n = s == 0 ? n_seq_tokens_max : std::uniform_int_distribution<int32_t>(n_seq_tokens, n_seq_tokens_max)(rng);
+
+            seq_info.push_back(n_pend > 0 ? std::uniform_int_distribution<int32_t>(0, n_pend)(rng) : 0);
+            seq_info.push_back(i0);
+            seq_info.push_back(n);
+            seq_info.push_back(n_pend > 0 ? std::uniform_int_distribution<int32_t>(0, 1)(rng) : 0);
+
+            i0 += n;
+        }
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t S   = head_size;
+        const int64_t H_k = head_count;
+        const int64_t H   = head_count * v_repeat;
+        const int64_t g0  = kda ? S : 1;
+
+        int64_t n_tokens = 0;
+        for (int64_t s = 0; s < n_seqs; ++s) {
+            n_tokens += seq_info[4*s + 2];
+        }
+
+        ggml_tensor * q     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, H_k, n_tokens, 1);
+        ggml_tensor * k     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, H_k, n_tokens, 1);
+        ggml_tensor * v     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, H,   n_tokens, 1);
+        ggml_tensor * g     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, g0, H,  n_tokens, 1);
+        ggml_tensor * beta  = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, H,   n_tokens, 1);
+        ggml_tensor * state = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, S, H, n_seqs);
+        ggml_tensor * info  = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 4, n_seqs);
+        ggml_set_name(g,    "g");
+        ggml_set_name(beta, "beta");
+        ggml_set_name(v,    "v");
+        ggml_set_name(info, "seq_info");
+
+        ggml_tensor * pk  = nullptr;
+        ggml_tensor * pv  = nullptr;
+        ggml_tensor * pgb = nullptr;
+        if (n_pend > 0) {
+            pk  = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S,  H_k, n_pend,   n_seqs);
+            pv  = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S,  H,   n_pend,   n_seqs);
+            pgb = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, g0, H,   2*n_pend, n_seqs);
+            ggml_set_name(pk,  "pend_k");
+            ggml_set_name(pv,  "pend_v");
+            ggml_set_name(pgb, "pend_gb");
+        }
+
+        q = ggml_l2_norm(ctx, q, 1e-6f);
+        k = ggml_l2_norm(ctx, k, 1e-6f);
+
+        return ggml_gated_delta_net_ragged(ctx, q, k, v, g, beta, state, pk, pv, pgb, info, n_seq_tokens_max);
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_gated_delta_net_replay::initialize_tensors(ctx);
+
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "seq_info") == 0) {
+                ggml_backend_tensor_set(t, seq_info.data(), 0, seq_info.size()*sizeof(int32_t));
+            }
+        }
+    }
+};
+
 // GGML_OP_GATED_LINEAR_ATTN
 struct test_gla : public test_case {
     const ggml_type type;
@@ -618,6 +701,16 @@ void add_eval_cases_recurrent(std::vector<std::unique_ptr<test_case>> & test_cas
     test_cases.emplace_back(new test_gated_delta_net_replay(16, 128,  257, 1, 3, false, 4, false));
     test_cases.emplace_back(new test_gated_delta_net_replay(16, 128,  513, 2, 2, false, 8, false));
     test_cases.emplace_back(new test_gated_delta_net_replay(16, 128, 2048, 1, 3, false, 4, false));
+    // ragged: seqs with different token counts, without replay (n_pend 0) and with it
+    test_cases.emplace_back(new test_gated_delta_net_ragged(4,  32,  1, 8, 3, 1, false, 0));
+    test_cases.emplace_back(new test_gated_delta_net_ragged(4,  64,  1, 8, 4, 2, false, 4));
+    test_cases.emplace_back(new test_gated_delta_net_ragged(16, 128, 1, 8, 5, 3, false, 0));
+    test_cases.emplace_back(new test_gated_delta_net_ragged(16, 128, 1, 9, 5, 3, false, 8));
+    test_cases.emplace_back(new test_gated_delta_net_ragged(4,  64,  1, 5, 3, 1, true,  4));
+    // one long seq selects the chunked kernels for all the seqs (CUDA from 64 tokens, HIP from 2048)
+    test_cases.emplace_back(new test_gated_delta_net_ragged(16, 128, 1,  257,  4, 3, false, 0));
+    test_cases.emplace_back(new test_gated_delta_net_ragged(16, 128, 1,  513,  3, 3, false, 4));
+    test_cases.emplace_back(new test_gated_delta_net_ragged(16, 128, 60, 2048, 2, 3, false, 8));
     // RDNA3 needs at least 4096 tokens for the chunked kernel.
     test_cases.emplace_back(new test_gated_delta_net_replay( 4, 128, 4097, 2, 1, false, 4, false));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 16, 1, 1));

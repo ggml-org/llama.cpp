@@ -622,11 +622,17 @@ struct test_flash_attn_ext_kv_rows : public test_case {
     const bool empty_slice;
     const bool v_is_view_of_k;
     const bool widening;    // query j of a slice sees only the first (j+1)/nb of its list
+    const bool ragged;      // the slices have different query counts, nb is the largest (ggml_flash_attn_ext_rows_ragged)
 
     std::vector<int32_t> rows;
+    std::vector<int32_t> cols; // per slice: first query and query count
 
     std::string vars() override {
-        return VARS_TO_STR11(hs, nh, gqa, n_cells, kv, nb, n_slices, type_KV, empty_slice, v_is_view_of_k, widening);
+        std::string s = VARS_TO_STR11(hs, nh, gqa, n_cells, kv, nb, n_slices, type_KV, empty_slice, v_is_view_of_k, widening);
+        if (ragged) {
+            s += "," + VAR_TO_STR(ragged);
+        }
+        return s;
     }
 
     double max_nmse_err() override {
@@ -643,12 +649,29 @@ struct test_flash_attn_ext_kv_rows : public test_case {
 
     test_flash_attn_ext_kv_rows(int64_t hs = 256, int64_t nh = 2, int64_t gqa = 8, int64_t n_cells = 2048, int64_t kv = 512,
                                 int64_t nb = 8, int64_t n_slices = 4, ggml_type type_KV = GGML_TYPE_F16, bool empty_slice = false, bool v_is_view_of_k = false,
-                                bool widening = false)
+                                bool widening = false, bool ragged = false)
         : hs(hs), nh(nh), gqa(gqa), n_cells(n_cells), kv(kv), nb(nb), n_slices(n_slices), type_KV(type_KV), empty_slice(empty_slice), v_is_view_of_k(v_is_view_of_k),
-          widening(widening) {}
+          widening(widening), ragged(ragged) {
+        std::mt19937 gen(0x7261);
+
+        int32_t i0 = 0;
+        for (int64_t s = 0; s < n_slices; ++s) {
+            // the second slice is the longest one
+            const int32_t n = !ragged || s == 1 ? nb : std::uniform_int_distribution<int32_t>(1, nb)(gen);
+
+            cols.push_back(i0);
+            cols.push_back(n);
+
+            i0 += n;
+        }
+    }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
-        ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hs, nb, nh*gqa, n_slices);
+        const int64_t nb_all = cols[2*(n_slices - 1)] + cols[2*(n_slices - 1) + 1];
+
+        ggml_tensor * q = ragged ?
+            ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hs, nb_all, nh*gqa, 1) :
+            ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hs, nb, nh*gqa, n_slices);
         ggml_set_name(q, "q");
 
         // cache layout [hs, nh, n_cells], shared by all slices
@@ -663,13 +686,23 @@ struct test_flash_attn_ext_kv_rows : public test_case {
         ggml_tensor * k = ggml_permute(ctx, k0, 0, 2, 1, 3);
         ggml_tensor * v = ggml_permute(ctx, v0, 0, 2, 1, 3);
 
-        ggml_tensor * m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kv, nb, 1, n_slices);
+        ggml_tensor * m = ragged ?
+            ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kv, nb_all, 1, 1) :
+            ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kv, nb, 1, n_slices);
         ggml_set_name(m, "m");
 
         ggml_tensor * r = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, kv, n_slices);
         ggml_set_name(r, "r");
 
-        ggml_tensor * out = ggml_flash_attn_ext_rows(ctx, q, k, v, m, r, 1.0f/sqrtf(hs), 0.0f, 0.0f);
+        ggml_tensor * out;
+        if (ragged) {
+            ggml_tensor * c = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 2, n_slices);
+            ggml_set_name(c, "c");
+
+            out = ggml_flash_attn_ext_rows_ragged(ctx, q, k, v, m, r, c, nb, 1.0f/sqrtf(hs), 0.0f, 0.0f);
+        } else {
+            out = ggml_flash_attn_ext_rows(ctx, q, k, v, m, r, 1.0f/sqrtf(hs), 0.0f, 0.0f);
+        }
         ggml_prec_set_acc(out, GGML_PREC_F32);
         ggml_set_name(out, "out");
 
@@ -699,15 +732,17 @@ struct test_flash_attn_ext_kv_rows : public test_case {
             }
             if (strcmp(t->name, "r") == 0) {
                 ggml_backend_tensor_set(t, rows.data(), 0, rows.size()*sizeof(int32_t));
+            } else if (strcmp(t->name, "c") == 0) {
+                ggml_backend_tensor_set(t, cols.data(), 0, cols.size()*sizeof(int32_t));
             } else if (strcmp(t->name, "m") == 0) {
                 std::vector<float> f(ggml_nelements(t));
                 std::uniform_real_distribution<float> dis(-1.0f, 1.0f);
                 for (int64_t s = 0; s < n_slices; ++s) {
-                    for (int64_t j = 0; j < nb; ++j) {
+                    for (int64_t j = 0; j < cols[2*s + 1]; ++j) {
                         for (int64_t i = 0; i < kv; ++i) {
                             const bool pad = rows[s*kv + i] < 0;
                             const bool drop = (i + 3*j + 5*s) % 11 == 0 || (widening && i >= kv*(j + 1)/nb);
-                            f[(s*nb + j)*kv + i] = pad || drop ? -INFINITY : dis(gen);
+                            f[(cols[2*s] + j)*kv + i] = pad || drop ? -INFINITY : dis(gen);
                         }
                     }
                 }
@@ -1884,6 +1919,18 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         test_cases.emplace_back(new test_flash_attn_ext_swa(2, gqa, 2560, 4,  512, 129, true));
     }
     test_cases.emplace_back(new test_flash_attn_ext_swa(2, 6, 2048, 8, 512, 129));
+
+    // kv_rows with slices of different query counts, nb is the largest count
+    for (int64_t nb : {2, 5, 8, 64, 300}) {
+        for (int64_t n_slices : {2, 5, 16}) {
+            test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 4096, 1024, nb, n_slices, GGML_TYPE_F16,  false, false, false, true));
+            test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 8, 4, 4096, 512,  nb, n_slices, GGML_TYPE_F16,  false, false, false, true));
+            test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 4, 1, 1000, 256,  nb, n_slices, GGML_TYPE_F16,  false, false, false, true));
+            test_cases.emplace_back(new test_flash_attn_ext_kv_rows( 64, 4, 2, 3000, 768,  nb, n_slices, GGML_TYPE_Q8_0, false, false, false, true));
+            test_cases.emplace_back(new test_flash_attn_ext_kv_rows(512, 2, 8, 4096, 1024, nb, n_slices, GGML_TYPE_F16,  false, false, false, true));
+            test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 8, 2, 4096, 1280, nb, n_slices, GGML_TYPE_F16,  false, false, false, true));
+        }
+    }
 
     // sparse mask with large batch size
     test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, { 8, 1}, 4096, 64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false,  512));
