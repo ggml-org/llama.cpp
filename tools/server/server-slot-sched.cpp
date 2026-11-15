@@ -314,7 +314,8 @@ std::vector<int> server_slot_sched::get_free_slots(const std::vector<server_slot
     return res;
 }
 
-server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> & slots, const server_task & task) const {
+server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> & slots, const server_task & task,
+                                           const server_prompt_cache * cache) const {
     const server_slot_info * ret = nullptr;
 
     bool update_cache = false;
@@ -389,6 +390,24 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
             // if we are about to lose a large portion of the existing context - save it in the prompt cache
             if (f_keep < 0.5f) {
                 update_cache = true;
+            }
+
+            // fa27-up20: the slot may hold another conversation that shares more than half of itself with
+            // this prompt (Claude Code subagents all start with the same ~12K tokens of system prompt and
+            // tools; a young one is under 24K). Then f_keep >= 0.5 and the cache was not consulted: the slot
+            // was cut back to the shared start, its conversation lost, and a conversation parked in the host
+            // cache was read again from scratch (15 Nov 2026: 63K tokens re-read with id_slot; the re-reads
+            // in production that morning). If the host cache holds a clearly better match, park and restore.
+            if (!update_cache && cache) {
+                const size_t lcp_slot = (size_t) (f_sim_best * task.tokens.size() + 0.5f);
+                for (const auto & st : cache->states) {
+                    const size_t lcp = st.prompt.tokens.get_common_prefix(task.tokens);
+                    if (lcp > lcp_slot + 1024 && st.prompt.tokens.size() > 0 && float(lcp) / st.prompt.tokens.size() >= 0.25f) {
+                        SLT_INF(*ret, "host cache holds a better match (lcp %zu vs %zu in the slot): park and restore\n", lcp, lcp_slot);
+                        update_cache = true;
+                        break;
+                    }
+                }
             }
         }
     }

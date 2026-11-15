@@ -122,5 +122,7 @@ struct server_slot_sched {
     // idle slots that lose the least by being reused: empty slots first, then the least recently used ones
     std::vector<int> get_free_slots(const std::vector<server_slot_info> & slots, size_t n_slots_needed, int exclude_id_slot) const;
 
-    server_slot_plan select(const std::vector<server_slot_info> & slots, const server_task & task) const;
+    // cache: the host prompt cache, consulted when the selected slot keeps >= half of its content (may be null)
+    server_slot_plan select(const std::vector<server_slot_info> & slots, const server_task & task,
+                            const server_prompt_cache * cache = nullptr) const;
 };
