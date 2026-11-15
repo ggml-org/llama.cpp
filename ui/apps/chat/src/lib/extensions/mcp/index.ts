@@ -12,6 +12,7 @@ import type { Extension } from '../types';
 import { contributeComposer } from './composer';
 import { contributeRenderers } from './renderers';
 import { contributeSettings } from './settings';
+import { startSignIn } from './sign-in';
 import { startHealthChecks } from './startup.svelte';
 import { contributeTools } from './tools';
 
@@ -22,6 +23,7 @@ const mcp: Extension = {
 		contributeSettings(ctx);
 		contributeTools(ctx);
 		startHealthChecks();
+		startSignIn();
 	}
 };
 
