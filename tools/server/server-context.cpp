@@ -3971,8 +3971,12 @@ private:
             iterate(slots, [&](server_slot & slot) {
                 if (slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_STARTED) {
                     n_prompt_slots++;
+                    // fa27-up20: a request that has just arrived (STARTED) only has to read what is not already in
+                    // its slot. Counting its whole prompt made a short new turn of a deep conversation wait behind
+                    // any long read in progress (15 Nov 2026: 65-103 s in deepmix, minutes in production).
                     const int64_t left = slot.state == SLOT_STATE_STARTED
-                        ? (int64_t) slot.task->n_tokens()
+                        ? (int64_t) slot.task->n_tokens() - (slot.task->params.cache_prompt
+                              ? (int64_t) slot.prompt.tokens.get_common_prefix(slot.task->tokens) : 0)
                         : (int64_t) slot.task->n_tokens() - (int64_t) slot.prompt.n_tokens();
                     if (left < best) {
                         best = left;
