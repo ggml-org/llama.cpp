@@ -33,6 +33,9 @@ void ggml_sycl_op_mul_mat_vec_q(
 // Requires standard (non-reorder) block layout for src0.
 // Returns false if src0_type isn't handled; caller should fall back.
 bool ggml_sycl_moe_tiles_supported(enum ggml_type type);
+bool ggml_sycl_mul_mat_q4k_reorder_moe_tiles(int R, const void * vx, const void * vy, const int32_t * tiles, int n_tiles,
+                                             float * dst, int ncols, int nrows, size_t expert_stride,
+                                             size_t y_row_stride, size_t dst_row_stride, dpct::queue_ptr stream);
 // tiled MoE GEMM over expert-sorted rows (see mmvq.cpp); tiles: [expert, first row, n rows] per tile, n <= R
 bool ggml_sycl_mul_mat_q_moe_tiles(enum ggml_type type, int R, const void * vx, const void * vy, const int32_t * tiles,
                                    int n_tiles, float * dst, int ncols, int nrows, size_t expert_stride,

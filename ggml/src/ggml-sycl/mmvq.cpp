@@ -3031,11 +3031,112 @@ bool ggml_sycl_mul_mat_vec_moe_gemv(enum ggml_type type, const void * vx, const 
     switch (type) {
         case GGML_TYPE_IQ3_S:  return launch_moe_gemv_s<moe_dec_iq3_s>(S, vx, vy, ids, n_used, dst, ncols, nrows, expert_stride, row_stride, y_row_stride, dst_row_stride, stream);
         case GGML_TYPE_IQ4_NL: return launch_moe_gemv_s<moe_dec_iq4_nl>(S, vx, vy, ids, n_used, dst, ncols, nrows, expert_stride, row_stride, y_row_stride, dst_row_stride, stream);
-        case GGML_TYPE_Q8_0:   return false;  // the stock fused GEMV is faster for Q8_0 (59 vs 64-79 us)
+        case GGML_TYPE_Q8_0: {  // A770: the stock fused GEMV is faster for Q8_0 (59 vs 64-79 us); B70: GGML_SYCL_MOE_GEMV_Q8=1 to compare
+            static const bool q8 = [] { const char * e = getenv("GGML_SYCL_MOE_GEMV_Q8"); return e && atoi(e) != 0; }();
+            if (!q8) return false;
+            return launch_moe_gemv_s<moe_dec_q8_0>(S, vx, vy, ids, n_used, dst, ncols, nrows, expert_stride, row_stride, y_row_stride, dst_row_stride, stream);
+        }
         case GGML_TYPE_IQ4_XS: return launch_moe_gemv_s<moe_dec_iq4_xs>(S, vx, vy, ids, n_used, dst, ncols, nrows, expert_stride, row_stride, y_row_stride, dst_row_stride, stream);
         case GGML_TYPE_Q4_K:   return launch_moe_gemv_s<moe_dec_q4_k>(S, vx, vy, ids, n_used, dst, ncols, nrows, expert_stride, row_stride, y_row_stride, dst_row_stride, stream);
         case GGML_TYPE_Q5_K:   return launch_moe_gemv_s<moe_dec_q5_k>(S, vx, vy, ids, n_used, dst, ncols, nrows, expert_stride, row_stride, y_row_stride, dst_row_stride, stream);
         case GGML_TYPE_Q5_1:   return launch_moe_gemv_s<moe_dec_q5_1>(S, vx, vy, ids, n_used, dst, ncols, nrows, expert_stride, row_stride, y_row_stride, dst_row_stride, stream);
+        default: return false;
+    }
+}
+
+// Tiled MoE kernel for reordered Q4_K experts (per-expert SoA: all qs, then all scales, then all d/dmin; see
+// reorder_qw_q4_k_moe). Same tiles and arithmetic as mul_mat_q_moe_tiles<moe_dec_q4_k, R>. Without it a reordered
+// expert matrix has no batch kernel and every expert goes through its own small matmul (B70: 5.6 ms per call).
+template <int R>
+static void mul_mat_q4k_reorder_moe_tiles(const char * __restrict__ vx, const char * __restrict__ vy,
+                                          const int32_t * __restrict__ tiles, float * __restrict__ dst, const int ncols,
+                                          const int nrows, const size_t expert_stride, const size_t y_row_stride,
+                                          const size_t dst_row_stride, const sycl::nd_item<2> & it) {
+    const int t   = it.get_group(0);
+    const int col = it.get_global_id(1);
+    if (col >= nrows) {
+        return;
+    }
+    const int e  = tiles[3 * t + 0];
+    const int r0 = tiles[3 * t + 1];
+    const int nr = tiles[3 * t + 2];
+
+    const int     nsb  = ncols / 32;
+    const int     bpr  = ncols / QK_K;                  // blocks per weight row
+    const size_t  nb   = (size_t) nrows * bpr;          // blocks per expert
+    const uint8_t * base = (const uint8_t *) vx + (size_t) e * expert_stride;
+    const uint8_t * qs0  = base + (size_t) col * bpr * (QK_K / 2);
+    const uint8_t * sc0  = base + nb * (QK_K / 2) + (size_t) col * bpr * K_SCALE_SIZE;
+    const sycl::half2 * dm0 = (const sycl::half2 *) (base + nb * (QK_K / 2) + nb * K_SCALE_SIZE) + (size_t) col * bpr;
+    const char *    y0   = vy + (size_t) r0 * y_row_stride;
+
+    float acc[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        acc[r] = 0.0f;
+    }
+    for (int sb = 0; sb < nsb; ++sb) {
+        const int       ib   = sb / 8;
+        const int       ib32 = sb % 8;
+        const uint8_t * qs   = qs0 + (size_t) ib * (QK_K / 2) + 32 * (ib32 / 2);
+        const int       sh   = 4 * (ib32 % 2);
+        int             w[8];
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            w[k] = (moe_load_int_a2(qs + 4 * k) >> sh) & 0x0F0F0F0F;
+        }
+        int sc, mn;
+        moe_scale_min_k4(ib32, sc0 + (size_t) ib * K_SCALE_SIZE, sc, mn);
+        const sycl::float2 dm = dm0[ib].convert<float, sycl::rounding_mode::automatic>();
+        const float        mw = -dm.y() * mn;
+        const float        dw = dm.x() * sc;
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            if (r < nr) {
+                const block_q8_1 * yb = (const block_q8_1 *) (y0 + (size_t) r * y_row_stride) + sb;
+                const int *        q8 = (const int *) yb->qs;
+                int                s  = 0;
+#pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    s = dpct::dp4a(w[k], q8[k], s);
+                }
+                const sycl::float2 ds = yb->ds.convert<float, sycl::rounding_mode::automatic>();
+                acc[r] += dw * ds.x() * (float) s + mw * ds.y();
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        if (r < nr) {
+            *(float *) ((char *) dst + (size_t) (r0 + r) * dst_row_stride + (size_t) col * sizeof(float)) = acc[r];
+        }
+    }
+}
+
+template <int R>
+static void launch_mul_mat_q4k_reorder_moe_tiles(const void * vx, const void * vy, const int32_t * tiles, int n_tiles,
+                                                 float * dst, int ncols, int nrows, size_t expert_stride,
+                                                 size_t y_row_stride, size_t dst_row_stride, dpct::queue_ptr stream) {
+    constexpr int  WG = 128;
+    const int      ng = (nrows + WG - 1) / WG;
+    sycl::range<2> gsz((size_t) n_tiles, (size_t) ng * WG);
+    sycl::range<2> lsz(1, WG);
+    stream->parallel_for(sycl::nd_range<2>(gsz, lsz), [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(16)]] {
+        mul_mat_q4k_reorder_moe_tiles<R>((const char *) vx, (const char *) vy, tiles, dst, ncols, nrows, expert_stride,
+                                         y_row_stride, dst_row_stride, it);
+    });
+}
+
+bool ggml_sycl_mul_mat_q4k_reorder_moe_tiles(int R, const void * vx, const void * vy, const int32_t * tiles, int n_tiles,
+                                             float * dst, int ncols, int nrows, size_t expert_stride,
+                                             size_t y_row_stride, size_t dst_row_stride, dpct::queue_ptr stream) {
+    if (ncols % QK_K != 0) {
+        return false;
+    }
+    switch (R) {
+        case 4:  launch_mul_mat_q4k_reorder_moe_tiles<4>(vx, vy, tiles, n_tiles, dst, ncols, nrows, expert_stride, y_row_stride, dst_row_stride, stream); return true;
+        case 8:  launch_mul_mat_q4k_reorder_moe_tiles<8>(vx, vy, tiles, n_tiles, dst, ncols, nrows, expert_stride, y_row_stride, dst_row_stride, stream); return true;
+        case 16: launch_mul_mat_q4k_reorder_moe_tiles<16>(vx, vy, tiles, n_tiles, dst, ncols, nrows, expert_stride, y_row_stride, dst_row_stride, stream); return true;
         default: return false;
     }
 }
