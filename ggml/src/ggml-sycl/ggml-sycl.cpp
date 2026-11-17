@@ -5561,6 +5561,10 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor
             }
             const int64_t nslices = (ncols + MMVQ_MAX_BATCH_SIZE - 1) / MMVQ_MAX_BATCH_SIZE;
             const int64_t step    = (small_batch && slice_even) ? (ncols + nslices - 1) / nslices : MMVQ_MAX_BATCH_SIZE;
+            if (ncols > 256) {
+                static std::atomic<int> said{0};
+                if (said.fetch_add(1) < 20) { fprintf(stderr, "[sycl] GGML_SYCL_MMVQ_SLICE_MAX: %s %s rows=%lld cols=%lld on the slice path\n", dst->name, ggml_type_name(src0->type), (long long) src0->ne[1], (long long) ncols); }
+            }
             if (small_batch && src0->ne[0] * src0->ne[1] * (int64_t) sizeof(sycl::half) < slice_min) {
                 static bool said = false;
                 if (!said) { said = true; fprintf(stderr, "[sycl] GGML_SYCL_MMVQ_SLICE_ALL: in use (first: %s %s k=%lld rows=%lld cols=%lld, step %lld)\n", dst->name, ggml_type_name(src0->type), (long long) src0->ne[0], (long long) src0->ne[1], (long long) ncols, (long long) step); }
