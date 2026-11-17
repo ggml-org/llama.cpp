@@ -15009,12 +15009,12 @@ void ggml_vk_cleanup(ggml_backend_vk_context * ctx) {
     ggml_vk_synchronize(ctx);
 
     if (ctx->xdev_ring != nullptr) {
-        ggml_vk_host_free(ctx->device, ctx->xdev_ring);
+        ggml_vk_host_free(ctx->xdev_ring);
         ctx->xdev_ring = nullptr;
         ctx->xdev_ring_size = ctx->xdev_ring_off = 0;
     }
     if (ctx->xdev_out != nullptr) {
-        ggml_vk_host_free(ctx->device, ctx->xdev_out);
+        ggml_vk_host_free(ctx->xdev_out);
         ctx->xdev_out = nullptr;
         ctx->xdev_out_size = 0;
     }
@@ -16001,10 +16001,10 @@ static bool ggml_backend_vk_cpy_tensor_async(ggml_backend_t backend_src, ggml_ba
             if (ctx->xdev_ring == nullptr || ctx->xdev_ring_size < need) {
                 if (ctx->xdev_ring != nullptr) {
                     ggml_vk_synchronize(ctx);
-                    ggml_vk_host_free(ctx->device, ctx->xdev_ring);
+                    ggml_vk_host_free(ctx->xdev_ring);
                 }
                 ctx->xdev_ring_size = std::max(need * 8, (size_t) 64 << 20);
-                ctx->xdev_ring      = ggml_vk_host_malloc(ctx->device, ctx->xdev_ring_size);
+                ctx->xdev_ring      = ggml_vk_host_malloc(ctx->xdev_ring_size);
                 ctx->xdev_ring_off  = 0;
                 if (ctx->xdev_ring == nullptr) {
                     ctx->xdev_ring_size = 0;
@@ -16027,10 +16027,10 @@ static bool ggml_backend_vk_cpy_tensor_async(ggml_backend_t backend_src, ggml_ba
                 if (sctx->xdev_out == nullptr || sctx->xdev_out_size < need) {
                     if (sctx->xdev_out != nullptr) {
                         ggml_vk_synchronize(sctx);
-                        ggml_vk_host_free(sctx->device, sctx->xdev_out);
+                        ggml_vk_host_free(sctx->xdev_out);
                     }
                     sctx->xdev_out_size = std::max(need, (size_t) 1 << 20);
-                    sctx->xdev_out      = ggml_vk_host_malloc(sctx->device, sctx->xdev_out_size);
+                    sctx->xdev_out      = ggml_vk_host_malloc(sctx->xdev_out_size);
                     if (sctx->xdev_out == nullptr) {
                         sctx->xdev_out_size = 0;
                     }
