@@ -10,6 +10,27 @@
 #include <stdlib.h>
 #include <string.h>
 
+// GGML_GALLOC_GROW_PAD=1: reserve 1-D I32 tensors (index lists that grow with the number of tokens processed, e.g. the
+// rows of a cache that a prompt has filled so far) in power-of-two steps. Without it such a tensor is a few KB larger
+// in every ubatch of a prompt, the graph allocator re-reserves every time, and ggml_backend_sched_alloc_splits then
+// synchronizes all backends: that serializes pipeline parallelism (3 x Arc Pro B70 system, 16 Nov 2026).
+static size_t ggml_gallocr_alloc_size_padded(ggml_backend_buffer_type_t buft, const struct ggml_tensor * tensor) {
+    static int pad = -1;
+    if (pad < 0) {
+        const char * e = getenv("GGML_GALLOC_GROW_PAD");
+        pad = e ? atoi(e) : 0;
+    }
+    size_t size = ggml_backend_buft_get_alloc_size(buft, tensor);
+    if (pad > 0 && tensor->type == GGML_TYPE_I32 && tensor->ne[1] == 1 && tensor->ne[2] == 1 && tensor->ne[3] == 1 && size >= 2048) {
+        size_t p2 = 4096;
+        while (p2 < size) {
+            p2 <<= 1;
+        }
+        size = p2;
+    }
+    return size;
+}
+
 #define MAX(a, b) ((a) > (b) ? (a) : (b))
 #define MAX_FREE_BLOCKS 256
 
@@ -598,8 +619,8 @@ static void ggml_gallocr_free_extra_space(ggml_gallocr_t galloc, struct ggml_ten
     struct hash_node * hn = ggml_gallocr_hash_get(galloc, node);
     struct hash_node * p_hn = ggml_gallocr_hash_get(galloc, parent);
 
-    size_t parent_size = ggml_backend_buft_get_alloc_size(galloc->bufts[p_hn->buffer_id], parent);
-    size_t node_size = ggml_backend_buft_get_alloc_size(galloc->bufts[hn->buffer_id], node);
+    size_t parent_size = ggml_gallocr_alloc_size_padded(galloc->bufts[p_hn->buffer_id], parent);
+    size_t node_size = ggml_gallocr_alloc_size_padded(galloc->bufts[hn->buffer_id], node);
 
     GGML_ASSERT(parent_size >= node_size);
 
@@ -679,7 +700,7 @@ static void ggml_gallocr_allocate_node(ggml_gallocr_t galloc, struct ggml_tensor
         // allocate tensor from the buffer
         struct ggml_dyn_tallocr * alloc = galloc->buf_tallocs[buffer_id];
         ggml_backend_buffer_type_t buft = galloc->bufts[buffer_id];
-        size_t size = ggml_backend_buft_get_alloc_size(buft, node);
+        size_t size = ggml_gallocr_alloc_size_padded(buft, node);
         hn->buffer_id = buffer_id;
         hn->addr = ggml_dyn_tallocr_alloc(alloc, size, node);
     }
@@ -696,7 +717,7 @@ static void ggml_gallocr_free_node(ggml_gallocr_t galloc, struct ggml_tensor * n
     int buffer_id = hn->buffer_id;
     struct ggml_dyn_tallocr * alloc = galloc->buf_tallocs[buffer_id];
     ggml_backend_buffer_type_t buft = galloc->bufts[buffer_id];
-    size_t size = ggml_backend_buft_get_alloc_size(buft, node);
+    size_t size = ggml_gallocr_alloc_size_padded(buft, node);
 
     AT_PRINTF("%s: freeing %s at {chunk=%d, offset=%zu} (%zu bytes) - n_free_blocks = %d\n",
         __func__, node->name, hn->addr.chunk, hn->addr.offset, size, alloc->chunks[hn->addr.chunk]->n_free_blocks);
@@ -862,7 +883,7 @@ static bool ggml_gallocr_reserve_n_impl(
             struct hash_node * hn = ggml_gallocr_hash_get(galloc, node);
             node_alloc->dst.buffer_id = hn->buffer_id;
             node_alloc->dst.addr = hn->addr;
-            node_alloc->dst.size_max  = ggml_backend_buft_get_alloc_size(galloc->bufts[hn->buffer_id], node);
+            node_alloc->dst.size_max  = ggml_gallocr_alloc_size_padded(galloc->bufts[hn->buffer_id], node);
         }
         for (int j = 0; j < GGML_MAX_SRC; j++) {
             struct ggml_tensor * src = node->src[j];
@@ -874,7 +895,7 @@ static bool ggml_gallocr_reserve_n_impl(
                 struct hash_node * hn = ggml_gallocr_hash_get(galloc, src);
                 node_alloc->src[j].buffer_id = hn->buffer_id;
                 node_alloc->src[j].addr = hn->addr;
-                node_alloc->src[j].size_max = ggml_backend_buft_get_alloc_size(galloc->bufts[hn->buffer_id], src);
+                node_alloc->src[j].size_max = ggml_gallocr_alloc_size_padded(galloc->bufts[hn->buffer_id], src);
             }
         }
     }
@@ -894,7 +915,7 @@ static bool ggml_gallocr_reserve_n_impl(
         } else {
             galloc->leaf_allocs[i].leaf.buffer_id = hn->buffer_id;
             galloc->leaf_allocs[i].leaf.addr = hn->addr;
-            galloc->leaf_allocs[i].leaf.size_max = ggml_backend_buft_get_alloc_size(galloc->bufts[hn->buffer_id], leaf);
+            galloc->leaf_allocs[i].leaf.size_max = ggml_gallocr_alloc_size_padded(galloc->bufts[hn->buffer_id], leaf);
         }
     }
 
@@ -966,7 +987,7 @@ bool ggml_gallocr_reserve(ggml_gallocr_t galloc, struct ggml_cgraph *graph) {
 
 static void ggml_gallocr_init_tensor(ggml_gallocr_t galloc, struct ggml_tensor * tensor, struct tensor_alloc * tensor_alloc) {
     int buffer_id = tensor_alloc->buffer_id;
-    assert(tensor->data || tensor->view_src || ggml_backend_buft_get_alloc_size(galloc->bufts[buffer_id], tensor) <= tensor_alloc->size_max);
+    assert(tensor->data || tensor->view_src || ggml_gallocr_alloc_size_padded(galloc->bufts[buffer_id], tensor) <= tensor_alloc->size_max);
 
     if (tensor->view_src != NULL) {
         if (tensor->buffer == NULL) {
@@ -980,7 +1001,7 @@ static void ggml_gallocr_init_tensor(ggml_gallocr_t galloc, struct ggml_tensor *
     } else {
         if (tensor->data == NULL) {
             assert(tensor_alloc->addr.offset != SIZE_MAX);
-            assert(ggml_backend_buft_get_alloc_size(galloc->bufts[buffer_id], tensor) <= tensor_alloc->size_max);
+            assert(ggml_gallocr_alloc_size_padded(galloc->bufts[buffer_id], tensor) <= tensor_alloc->size_max);
             ggml_vbuffer_tensor_alloc(galloc->buffers[buffer_id], tensor, tensor_alloc->addr);
         } else {
             if (tensor->buffer == NULL) {
@@ -998,13 +1019,14 @@ static bool ggml_gallocr_node_needs_realloc(ggml_gallocr_t galloc, struct ggml_t
         if (talloc->buffer_id < 0) {
             return false;
         }
-        node_size = ggml_backend_buft_get_alloc_size(galloc->bufts[talloc->buffer_id], node);
+        node_size = ggml_gallocr_alloc_size_padded(galloc->bufts[talloc->buffer_id], node);
     }
     return talloc->size_max >= node_size;
 }
 
 static bool ggml_gallocr_needs_realloc(ggml_gallocr_t galloc, struct ggml_cgraph * graph) {
     if (galloc->n_nodes != graph->n_nodes) {
+        if (getenv("GGML_GALLOC_WHY")) { static int n = 0; if (n++ < 12) fprintf(stderr, "[galloc] realloc: nodes %d -> %d\n", galloc->n_nodes, graph->n_nodes); }
 #ifndef NDEBUG
         GGML_LOG_DEBUG("%s: graph has different number of nodes\n", __func__);
 #endif
@@ -1012,6 +1034,7 @@ static bool ggml_gallocr_needs_realloc(ggml_gallocr_t galloc, struct ggml_cgraph
     }
 
     if (galloc->n_leafs != graph->n_leafs) {
+        if (getenv("GGML_GALLOC_WHY")) { static int n = 0; if (n++ < 12) fprintf(stderr, "[galloc] realloc: leafs %d -> %d\n", galloc->n_leafs, graph->n_leafs); }
 #ifndef NDEBUG
         GGML_LOG_DEBUG("%s: graph has different number of leafs\n", __func__);
 #endif
@@ -1023,6 +1046,7 @@ static bool ggml_gallocr_needs_realloc(ggml_gallocr_t galloc, struct ggml_cgraph
         struct node_alloc * node_alloc = &galloc->node_allocs[i];
 
         if (!ggml_gallocr_node_needs_realloc(galloc, node, &node_alloc->dst)) {
+            if (getenv("GGML_GALLOC_WHY")) { static int n = 0; if (n++ < 12) fprintf(stderr, "[galloc] realloc: node %d %s (%s) [%lld,%lld,%lld] needs %zu > max %zu\n", i, node->name, ggml_op_name(node->op), (long long) node->ne[0], (long long) node->ne[1], (long long) node->ne[2], ggml_nbytes(node), node_alloc->dst.size_max); }
 #ifndef NDEBUG
             GGML_LOG_DEBUG("%s: node %s is not valid\n", __func__, node->name);
 #endif
@@ -1035,6 +1059,7 @@ static bool ggml_gallocr_needs_realloc(ggml_gallocr_t galloc, struct ggml_cgraph
                 continue;
             }
             if (!ggml_gallocr_node_needs_realloc(galloc, src, &node_alloc->src[j])) {
+                if (getenv("GGML_GALLOC_WHY")) { static int n = 0; if (n++ < 12) fprintf(stderr, "[galloc] realloc: src %d %s of node %d %s [%lld,%lld,%lld] needs %zu > max %zu\n", j, src->name, i, node->name, (long long) src->ne[0], (long long) src->ne[1], (long long) src->ne[2], ggml_nbytes(src), node_alloc->src[j].size_max); }
 #ifndef NDEBUG
                 GGML_LOG_DEBUG("%s: src %d (%s) of node %s is not valid\n", __func__, j, src->name, node->name);
 #endif

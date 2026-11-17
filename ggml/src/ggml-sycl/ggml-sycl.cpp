@@ -783,12 +783,119 @@ struct ggml_backend_sycl_buffer_context {
 
 static const char * ggml_backend_sycl_buffer_type_get_name(ggml_backend_buffer_type_t buft);
 
+// ---------------------------------------------------------------------------------------------------------------------
+// GGML_SYCL_WORKER=1 (16 Nov 2026, 3 x B70): one worker thread and FIFO job queue per SYCL device, so that
+// graph_compute_async really is asynchronous. Without it the calling thread sits inside one device's graph (MUL_MAT_ID
+// reads the expert ids back, CONCAT and others wait on the queue), and llama.cpp's pipeline parallelism (several
+// devices each working on a different ubatch of a prompt) cannot overlap anything. Jobs: a graph (a private copy of the
+// split graph, because llama rebuilds the next ubatch's graph in the same memory), host -> device writes (data
+// snapshotted), device -> host reads, and device -> device copies (read queued on the source device's worker, write on
+// the destination's). Everything else that touches a device's memory from another thread waits for that device's queue
+// first, so the order per device is the order of the calls.
+#include <thread>
+#include <condition_variable>
+#include <deque>
+#include <functional>
+#include <unordered_map>
+#include <memory>
+struct sycl_worker {
+    std::mutex                        mx;
+    std::condition_variable           cv, cv_done;
+    std::deque<std::function<void()>> q;
+    uint64_t                          n_enq = 0, n_done = 0;
+    std::thread                       th;
+    std::thread::id                   tid;
+    sycl_worker() {
+        th  = std::thread([this] { loop(); });
+        tid = th.get_id();
+    }
+    void loop() {
+        for (;;) {
+            std::function<void()> f;
+            {
+                std::unique_lock<std::mutex> lk(mx);
+                cv.wait(lk, [&] { return !q.empty(); });
+                f = std::move(q.front());
+                q.pop_front();
+            }
+            f();
+            {
+                std::lock_guard<std::mutex> lk(mx);
+                n_done++;
+            }
+            cv_done.notify_all();
+        }
+    }
+    uint64_t enqueue(std::function<void()> f) {
+        std::lock_guard<std::mutex> lk(mx);
+        q.push_back(std::move(f));
+        cv.notify_one();
+        return ++n_enq;
+    }
+    uint64_t seq() {
+        std::lock_guard<std::mutex> lk(mx);
+        return n_enq;
+    }
+    void wait_seq(uint64_t s) {
+        std::unique_lock<std::mutex> lk(mx);
+        cv_done.wait(lk, [&] { return n_done >= s; });
+    }
+    bool on_thread() const { return std::this_thread::get_id() == tid; }
+};
+#define GGML_SYCL_WORKER_MAX_DEV 16
+static sycl_worker * g_sycl_workers[GGML_SYCL_WORKER_MAX_DEV] = {};
+static std::mutex    g_sycl_workers_mx;
+static bool sycl_worker_enabled() {
+    static const bool on = [] { const char * e = getenv("GGML_SYCL_WORKER"); return e != nullptr && atoi(e) != 0; }();
+    return on;
+}
+static sycl_worker * sycl_worker_get(int device, bool create) {
+    if (!sycl_worker_enabled() || device < 0 || device >= GGML_SYCL_WORKER_MAX_DEV) {
+        return nullptr;
+    }
+    std::lock_guard<std::mutex> lk(g_sycl_workers_mx);
+    if (g_sycl_workers[device] == nullptr && create) {
+        g_sycl_workers[device] = new sycl_worker();
+        fprintf(stderr, "[sycl] GGML_SYCL_WORKER: worker thread started for device %d\n", device);
+    }
+    return g_sycl_workers[device];
+}
+// for code that touches a device's memory directly: let that device's queued jobs finish first
+static void sycl_worker_drain(int device) {
+    sycl_worker * w = sycl_worker_get(device, false);
+    if (w != nullptr && !w->on_thread()) {
+        w->wait_seq(w->seq());
+    }
+}
+// events of the scheduler (pipeline parallelism) = a position in the device's job queue
+static std::mutex                                                       g_sycl_event_mx;
+static std::unordered_map<const void *, std::pair<int, uint64_t>>      g_sycl_event_seq;
+static bool sycl_event_worker_wait(const void * event) {
+    int device; uint64_t seq;
+    {
+        std::lock_guard<std::mutex> lk(g_sycl_event_mx);
+        auto it = g_sycl_event_seq.find(event);
+        if (it == g_sycl_event_seq.end()) {
+            return false;
+        }
+        device = it->second.first;
+        seq    = it->second.second;
+    }
+    sycl_worker * w = sycl_worker_get(device, false);
+    if (w != nullptr && !w->on_thread()) {
+        w->wait_seq(seq);
+    }
+    return true;
+}
+// ---------------------------------------------------------------------------------------------------------------------
+
 static bool ggml_backend_buffer_is_sycl(ggml_backend_buffer_t buffer) {
     return buffer->buft->iface.get_name == ggml_backend_sycl_buffer_type_get_name;
 }
 
 static void
 ggml_backend_sycl_buffer_free_buffer(ggml_backend_buffer_t buffer) try {
+    sycl_worker_drain(((ggml_backend_sycl_buffer_context *) buffer->context)->device);  // GGML_SYCL_WORKER: jobs hold pointers into the buffer
     ggml_backend_sycl_buffer_context * ctx = ( ggml_backend_sycl_buffer_context *)buffer->context;
     ggml_sycl_set_device(ctx->device);
 
@@ -932,6 +1039,20 @@ static void ggml_backend_sycl_buffer_set_tensor(ggml_backend_buffer_t buffer,
                                                 ggml_tensor *tensor,
                                                 const void *data, size_t offset,
                                                 size_t size) try {
+    {   // GGML_SYCL_WORKER: a write from another thread is queued behind the device's jobs (data snapshotted)
+        sycl_worker * w = sycl_worker_get(((ggml_backend_sycl_buffer_context *) buffer->context)->device, false);
+        if (w != nullptr && !w->on_thread()) {
+            if (size <= ((size_t) 1024 << 20)) {
+                auto        snap = std::make_shared<std::vector<char>>((const char *) data, (const char *) data + size);
+                ggml_tensor ts   = *tensor;
+                w->enqueue([buffer, ts, snap, offset, size]() mutable {
+                    ggml_backend_sycl_buffer_set_tensor(buffer, &ts, snap->data(), offset, size);
+                });
+                return;
+            }
+            w->wait_seq(w->seq());
+        }
+    }
     ggml_sycl_qsa_memo_host_write((const char *) tensor->data + offset, size);
     GGML_SYCL_DEBUG("[SYCL] call %s", __func__);
     GGML_SYCL_DEBUG("%s", debug_get_tensor_str(": tensor", tensor).c_str());
@@ -993,6 +1114,9 @@ static void ggml_backend_sycl_buffer_set_tensor_2d(ggml_backend_buffer_t buffer,
                                                    size_t n_copies, size_t stride_tensor,
                                                    size_t stride_data) try {
     ggml_backend_sycl_buffer_context * ctx = (ggml_backend_sycl_buffer_context *) buffer->context;
+    // GGML_SYCL_WORKER: the staged path below writes on this thread, so the device's queued jobs go first. (The per-row
+    // fallback re-enters set_tensor, which queues the write itself.) Added while porting: upstream's set_tensor_2d is new.
+    sycl_worker_drain(ctx->device);
     const char * src = (const char *) data;
     ggml_sycl_set_device(ctx->device);
 
@@ -1034,6 +1158,7 @@ static void ggml_backend_sycl_buffer_get_tensor(ggml_backend_buffer_t buffer,
                                                 const ggml_tensor *tensor,
                                                 void *data, size_t offset,
                                                 size_t size) try {
+    sycl_worker_drain(((ggml_backend_sycl_buffer_context *) buffer->context)->device);  // GGML_SYCL_WORKER
     GGML_SYCL_DEBUG("[SYCL] call %s", __func__);
     GGML_SYCL_DEBUG("%s", debug_get_tensor_str(": tensor", tensor).c_str());
     GGML_SYCL_DEBUG(" size=%zu offset=%zu\n", size, offset);
@@ -1131,6 +1256,10 @@ static bool
 ggml_backend_sycl_buffer_cpy_tensor(ggml_backend_buffer_t buffer,
                                     const ggml_tensor *src,
                                     ggml_tensor *dst) try {
+    sycl_worker_drain(((ggml_backend_sycl_buffer_context *) buffer->context)->device);  // GGML_SYCL_WORKER
+    if (src->buffer != nullptr && ggml_backend_buffer_is_sycl(src->buffer)) {
+        sycl_worker_drain(((ggml_backend_sycl_buffer_context *) src->buffer->context)->device);
+    }
     bool is_cpy_supported = ggml_backend_buffer_is_sycl(src->buffer);
     ggml_sycl_qsa_memo_host_write(dst->data, ggml_nbytes(dst));
     GGML_SYCL_DEBUG("[SYCL] call %s", __func__);
@@ -1194,6 +1323,7 @@ ggml_backend_sycl_buffer_cpy_tensor(ggml_backend_buffer_t buffer,
 
 static void ggml_backend_sycl_buffer_clear(ggml_backend_buffer_t buffer,
                                            uint8_t value) try {
+    sycl_worker_drain(((ggml_backend_sycl_buffer_context *) buffer->context)->device);  // GGML_SYCL_WORKER
     GGML_SYCL_DEBUG("[SYCL] call %s: size=%zu\n", __func__, buffer->size);
     ggml_backend_sycl_buffer_context * ctx = (ggml_backend_sycl_buffer_context *) buffer->context;
 
@@ -1221,6 +1351,7 @@ catch (sycl::exception const &exc) {
 
 static void ggml_backend_sycl_buffer_memset_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, uint8_t value,
                                                    size_t offset, size_t size) {
+    sycl_worker_drain(((ggml_backend_sycl_buffer_context *) buffer->context)->device);  // GGML_SYCL_WORKER
     GGML_SYCL_DEBUG("[SYCL] call %s", __func__);
     GGML_SYCL_DEBUG("%s", debug_get_tensor_str(": tensor", tensor).c_str());
     GGML_SYCL_DEBUG(" size=%zu offset=%zu value=%u\n", size, offset, value);
@@ -7008,6 +7139,7 @@ static const char * ggml_backend_sycl_get_name(ggml_backend_t backend) {
 static void ggml_backend_sycl_free(ggml_backend_t backend) {
     ggml_backend_sycl_context * sycl_ctx = (ggml_backend_sycl_context *)backend->context;
 
+    sycl_worker_drain(sycl_ctx->device);  // GGML_SYCL_WORKER: no job may outlive the backend
     delete sycl_ctx;
     delete backend;
 }
@@ -7024,6 +7156,15 @@ static void ggml_backend_sycl_set_tensor_async(ggml_backend_t backend,
 
     GGML_ASSERT(buf->buft == ggml_backend_sycl_buffer_type(sycl_ctx->device) && "unsupported buffer type");
     const queue_ptr stream = sycl_ctx->stream(sycl_ctx->device, 0);
+    if (sycl_worker * w = sycl_worker_get(sycl_ctx->device, false); w != nullptr && !w->on_thread()) {
+        auto   snap = std::make_shared<std::vector<char>>((const char *) data, (const char *) data + size);
+        char * dstp = (char *) tensor->data + offset;
+        w->enqueue([stream, snap, dstp, size]() {
+            ggml_sycl_qsa_memo_host_write(dstp, size);
+            (stream)->memcpy(dstp, snap->data(), size).wait();
+        });
+        return;
+    }
     ggml_sycl_qsa_memo_host_write((const char *) tensor->data + offset, size);
     SYCL_CHECK(CHECK_TRY_ERROR(
         (stream)->memcpy((char *)tensor->data + offset, data, size)));
@@ -7046,6 +7187,11 @@ static void ggml_backend_sycl_get_tensor_async(ggml_backend_t backend,
 
     GGML_ASSERT(buf->buft == ggml_backend_sycl_buffer_type(sycl_ctx->device) && "unsupported buffer type");
     const queue_ptr stream = sycl_ctx->stream(sycl_ctx->device, 0);
+    if (sycl_worker * w = sycl_worker_get(sycl_ctx->device, false); w != nullptr && !w->on_thread()) {
+        const char * srcp = (const char *) tensor->data + offset;
+        w->enqueue([stream, srcp, data, size]() { (stream)->memcpy(data, srcp, size).wait(); });
+        return;
+    }
     SYCL_CHECK(CHECK_TRY_ERROR((stream)->memcpy(
         data, (const char *)tensor->data + offset, size)));
 }
@@ -7089,6 +7235,7 @@ static void ggml_backend_sycl_synchronize(ggml_backend_t backend) try {
     GGML_SYCL_DEBUG("[SYCL] call %s\n", __func__);
     ggml_backend_sycl_context * sycl_ctx = (ggml_backend_sycl_context *)backend->context;
     const queue_ptr stream = sycl_ctx->stream(sycl_ctx->device, 0);
+    sycl_worker_drain(sycl_ctx->device);  // GGML_SYCL_WORKER: the queued jobs first
     SYCL_CHECK(CHECK_TRY_ERROR((stream)->wait()));
 
     GGML_UNUSED(backend);
@@ -8776,7 +8923,131 @@ static bool check_graph_compatibility(ggml_backend_sycl_context * ctx, ggml_cgra
 }
 #endif
 
+// GGML_SYCL_WORKER: a private copy of a (split) graph: every tensor struct reachable from the nodes except the model's
+// own weight tensors, with src / view_src pointing into the copy, and the use counts the fusion checks read.
+struct sycl_graph_job {
+    std::vector<ggml_tensor>   ts;
+    std::vector<ggml_tensor *> nodes;
+    std::vector<int32_t>       uc;
+    ggml_hash_set              hs = {};
+    ggml_cgraph                g;
+    ~sycl_graph_job() {
+        if (hs.keys != nullptr) {
+            ggml_hash_set_free(&hs);
+        }
+    }
+};
+static std::shared_ptr<sycl_graph_job> sycl_graph_job_make(const ggml_cgraph * cg) {
+    auto job = std::make_shared<sycl_graph_job>();
+    std::unordered_map<const ggml_tensor *, size_t> idx;
+    std::vector<const ggml_tensor *>                order, stack;
+    auto persistent = [](const ggml_tensor * t) {
+        return t->buffer != nullptr && t->view_src == nullptr && t->op == GGML_OP_NONE &&
+               ggml_backend_buffer_get_usage(t->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS;
+    };
+    for (int i = cg->n_nodes - 1; i >= 0; i--) {
+        stack.push_back(cg->nodes[i]);
+    }
+    while (!stack.empty()) {
+        const ggml_tensor * t = stack.back();
+        stack.pop_back();
+        if (t == nullptr || idx.count(t) != 0 || persistent(t)) {
+            continue;
+        }
+        idx[t] = order.size();
+        order.push_back(t);
+        for (int j = 0; j < GGML_MAX_SRC; j++) {
+            if (t->src[j] != nullptr) {
+                stack.push_back(t->src[j]);
+            }
+        }
+        if (t->view_src != nullptr) {
+            stack.push_back(t->view_src);
+        }
+    }
+    job->ts.resize(order.size());
+    for (size_t i = 0; i < order.size(); i++) {
+        job->ts[i] = *order[i];
+    }
+    auto remap = [&](ggml_tensor * t) -> ggml_tensor * {
+        if (t == nullptr) {
+            return nullptr;
+        }
+        auto it = idx.find(t);
+        return it == idx.end() ? t : &job->ts[it->second];
+    };
+    for (auto & t : job->ts) {
+        for (int j = 0; j < GGML_MAX_SRC; j++) {
+            t.src[j] = remap(t.src[j]);
+        }
+        t.view_src = remap(t.view_src);
+    }
+    job->nodes.resize(cg->n_nodes);
+    job->hs = ggml_hash_set_new(2 * (size_t) cg->n_nodes + 16);
+    job->uc.assign(job->hs.size, 0);
+    for (int i = 0; i < cg->n_nodes; i++) {
+        job->nodes[i] = remap(cg->nodes[i]);
+        const int32_t c   = cg->use_counts != nullptr ? ggml_node_get_use_count(cg, i) : 0;
+        const size_t  pos = ggml_hash_find_or_insert(&job->hs, job->nodes[i]);
+        job->uc[pos] = c;
+    }
+    job->g                  = *cg;
+    job->g.nodes            = job->nodes.data();
+    job->g.leafs            = nullptr;
+    job->g.n_leafs          = 0;
+    job->g.grads            = nullptr;
+    job->g.grad_accs        = nullptr;
+    job->g.use_counts       = job->uc.data();
+    job->g.visited_hash_set = job->hs;
+    return job;
+}
+
+// GGML_SYCL_WORKER: device -> device copy as two jobs: the read right behind the source device's work (before its next
+// graph overwrites the tensor), the write on the destination device once the read is done
+static bool ggml_backend_sycl_cpy_tensor_async2(ggml_backend_t backend_src, ggml_backend_t backend_dst,
+                                                const ggml_tensor * src, ggml_tensor * dst) {
+    if (!sycl_worker_enabled() || !ggml_backend_is_sycl(backend_src) || !ggml_backend_is_sycl(backend_dst) ||
+        src->buffer == nullptr || dst->buffer == nullptr || !ggml_backend_buffer_is_sycl(src->buffer) ||
+        !ggml_backend_buffer_is_sycl(dst->buffer) || ggml_nbytes(src) != ggml_nbytes(dst)) {
+        return false;
+    }
+    ggml_backend_sycl_context * cs = (ggml_backend_sycl_context *) backend_src->context;
+    ggml_backend_sycl_context * cd = (ggml_backend_sycl_context *) backend_dst->context;
+    sycl_worker * ws = sycl_worker_get(cs->device, false);
+    sycl_worker * wd = sycl_worker_get(cd->device, false);
+    if (ws == nullptr || wd == nullptr || ws == wd || ws->on_thread() || wd->on_thread()) {
+        return false;
+    }
+    const size_t    size  = ggml_nbytes(src);
+    auto            stage = std::make_shared<std::vector<char>>(size);
+    const queue_ptr qs    = cs->stream(cs->device, 0);
+    const queue_ptr qd    = cd->stream(cd->device, 0);
+    const char *    sp    = (const char *) src->data;
+    char *          dp    = (char *) dst->data;
+    const uint64_t  rseq  = ws->enqueue([qs, stage, sp, size]() { (qs)->memcpy(stage->data(), sp, size).wait(); });
+    wd->enqueue([ws, rseq, qd, stage, dp, size]() {
+        ws->wait_seq(rseq);
+        ggml_sycl_qsa_memo_host_write(dp, size);
+        (qd)->memcpy(dp, stage->data(), size).wait();
+    });
+    return true;
+}
+
 static ggml_status ggml_backend_sycl_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
+    if (sycl_worker_enabled()) {
+        ggml_backend_sycl_context * wctx = static_cast<ggml_backend_sycl_context *>(backend->context);
+        sycl_worker *               w    = sycl_worker_get(wctx->device, true);
+        if (w != nullptr && !w->on_thread()) {
+            auto job = sycl_graph_job_make(cgraph);
+            w->enqueue([wctx, job]() {
+                // upstream moved ggml_sycl_set_main_device() out of graph_compute_impl() into graph_compute(), which
+                // runs on the calling thread: the worker thread has to set the device itself
+                ggml_sycl_set_main_device(wctx->device);
+                ggml_backend_sycl_graph_compute_impl(wctx, &job->g);
+            });
+            return GGML_STATUS_SUCCESS;
+        }
+    }
     auto * sycl_ctx = static_cast<ggml_backend_sycl_context *>(backend->context);
 
     // set the device on every call: a graph replay does not go through
@@ -8891,6 +9162,11 @@ try
 
     sycl::event *sycl_event = static_cast<sycl::event *>(event->context);
 
+    if (sycl_worker * w = sycl_worker_get(sycl_ctx->device, false); w != nullptr) {  // GGML_SYCL_WORKER
+        std::lock_guard<std::mutex> lk(g_sycl_event_mx);
+        g_sycl_event_seq[(const void *) event] = { sycl_ctx->device, w->seq() };
+        return;
+    }
     const queue_ptr &stream = sycl_ctx->stream(sycl_ctx->device, 0);
     // Record the current state of the queue
     SYCL_CHECK(CHECK_TRY_ERROR(*sycl_event = stream->ext_oneapi_submit_barrier()));
@@ -8905,6 +9181,9 @@ catch (sycl::exception const &exc)
 static void ggml_backend_sycl_event_wait(ggml_backend_t backend, ggml_backend_event_t event) try {
     GGML_SYCL_DEBUG("[SYCL] call %s\n", __func__);
     sycl::event* sycl_event = static_cast<sycl::event*>(event->context);
+    if (sycl_event_worker_wait((const void *) event)) {  // GGML_SYCL_WORKER
+        return;
+    }
 
     if (ggml_backend_is_sycl(backend)) {
         SYCL_CHECK(CHECK_TRY_ERROR(sycl_event->wait()));
@@ -8923,7 +9202,7 @@ static ggml_backend_i ggml_backend_sycl_interface = {
     /* .get_tensor_async        = */ ggml_backend_sycl_get_tensor_async,
     /* .set_tensor_2d_async     = */ NULL,
     /* .get_tensor_2d_async     = */ NULL,
-    /* .cpy_tensor_async        = */ NULL, // ggml_backend_sycl_cpy_tensor_async,
+    /* .cpy_tensor_async        = */ ggml_backend_sycl_cpy_tensor_async2, // GGML_SYCL_WORKER; was NULL: ggml_backend_sycl_cpy_tensor_async,
                                            // // TODO: update for the new
                                            // interface
     /* .synchronize             = */ ggml_backend_sycl_synchronize,
@@ -9545,6 +9824,9 @@ static void ggml_backend_sycl_device_event_synchronize(ggml_backend_dev_t dev, g
   GGML_SYCL_DEBUG("[SYCL] call %s\n", __func__);
 
   sycl::event *sycl_event = static_cast<sycl::event *>(event->context);
+  if (sycl_event_worker_wait((const void *) event)) {  // GGML_SYCL_WORKER
+    return;
+  }
   SYCL_CHECK(CHECK_TRY_ERROR(sycl_event->wait()));
 } catch (sycl::exception const &exc) {
   std::cerr << exc.what() << "Exception caught at file:" << __FILE__
