@@ -488,9 +488,9 @@ llama_model_glm5_next::graph::build_hc_pre(
         cb(mix, "hc_mix", il);
         const size_t es = ggml_element_size(mix);
         ggml_tensor * pre_v = ggml_view_2d(ctx0, mix, hc, nt, hc*es, 0);
-        *post = ggml_view_2d(ctx0, mix, hc, nt, hc*es, hc*nt*es);
-        *comb = ggml_view_3d(ctx0, mix, hc, hc, nt, hc*es, hc*hc*es, 2*hc*nt*es);
-        return build_hc_pre(x, pre_v, il);
+        ggml_tensor * post_v = ggml_view_2d(ctx0, mix, hc, nt, hc*es, hc*nt*es);
+        ggml_tensor * comb_v = ggml_view_3d(ctx0, mix, hc, hc, nt, hc*es, hc*hc*es, 2*hc*nt*es);
+        return { build_hc_pre(x, pre_v, il), post_v, comb_v };
     }
 
     ggml_tensor * flat = ggml_reshape_2d(ctx0, x, hc_dim, nt);
