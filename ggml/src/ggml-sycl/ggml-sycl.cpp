@@ -867,6 +867,22 @@ static void sycl_worker_drain(int device) {
         w->wait_seq(w->seq());
     }
 }
+// before device memory is freed: the jobs must be done AND the kernels they submitted must have finished (a drained
+// job has only submitted its work; zeMemFree / sycl::free are not stream-ordered). 17 Nov 2026: without the queue wait,
+// a compute buffer re-allocated on a graph-shape change was freed under running kernels (GPU page fault, hang).
+static void sycl_worker_drain_for_free(int device, size_t bytes) {
+    sycl_worker * w = sycl_worker_get(device, false);
+    if (w != nullptr && !w->on_thread()) {
+        w->wait_seq(w->seq());
+        const auto t0 = std::chrono::steady_clock::now();
+        dpct::get_device(device).queues_wait_and_throw();
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        static std::atomic<int> n_told{ 0 };
+        if (ms > 0.2 && n_told.fetch_add(1) < 30) {
+            fprintf(stderr, "[sycl] free on device %d waited %.2f ms for running kernels (%zu MiB)\n", device, ms, bytes >> 20);
+        }
+    }
+}
 // events of the scheduler (pipeline parallelism) = a position in the device's job queue
 static std::mutex                                                       g_sycl_event_mx;
 static std::unordered_map<const void *, std::pair<int, uint64_t>>      g_sycl_event_seq;
@@ -895,7 +911,7 @@ static bool ggml_backend_buffer_is_sycl(ggml_backend_buffer_t buffer) {
 
 static void
 ggml_backend_sycl_buffer_free_buffer(ggml_backend_buffer_t buffer) try {
-    sycl_worker_drain(((ggml_backend_sycl_buffer_context *) buffer->context)->device);  // GGML_SYCL_WORKER: jobs hold pointers into the buffer
+    sycl_worker_drain_for_free(((ggml_backend_sycl_buffer_context *) buffer->context)->device, buffer->size);  // GGML_SYCL_WORKER: jobs and their kernels hold pointers into the buffer
     ggml_backend_sycl_buffer_context * ctx = ( ggml_backend_sycl_buffer_context *)buffer->context;
     ggml_sycl_set_device(ctx->device);
 
@@ -8604,12 +8620,67 @@ static void sycl_prof_dump_locked(uint64_t now) {
     g_sycl_prof_graphs = g_sycl_prof_graph_ns = g_sycl_prof_sync_ns = g_sycl_prof_sync_n = 0;
     g_sycl_prof_last = now;
 }
+// GGML_SYCL_HANG_SEC=S (debug, 17 Nov 2026): serialize like PROF=2 and report a node group whose wait passes S seconds
+#include <atomic>
+struct sycl_hang_rec { std::mutex mx; uint64_t t0 = 0; std::string what; bool told = false; };
+static sycl_hang_rec g_sycl_hang[16];
+static double sycl_hang_sec() {
+    static const double s = getenv("GGML_SYCL_HANG_SEC") ? atof(getenv("GGML_SYCL_HANG_SEC")) : 0.0;
+    return s;
+}
+static void sycl_hang_watchdog_start() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        std::thread([] {
+            for (;;) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(500));
+                const uint64_t now = sycl_prof_now();
+                for (int d = 0; d < 16; d++) {
+                    std::lock_guard<std::mutex> lk(g_sycl_hang[d].mx);
+                    auto & r = g_sycl_hang[d];
+                    if (r.t0 != 0 && !r.told && (now - r.t0) / 1e9 > sycl_hang_sec()) {
+                        r.told = true;
+                        fprintf(stderr, "[hang] device %d: waiting %.1f s on %s\n", d, (now - r.t0) / 1e9, r.what.c_str());
+                        fflush(stderr);
+                    }
+                }
+            }
+        }).detach();
+        fprintf(stderr, "[sycl] GGML_SYCL_HANG_SEC=%.1f: every node group is waited for, slow waits reported\n", sycl_hang_sec());
+    });
+}
 struct sycl_prof_guard {
     ggml_backend_sycl_context * ctx; const ggml_tensor * node; uint64_t t0 = 0; bool armed = false;
     sycl_prof_guard(ggml_backend_sycl_context * c, const ggml_tensor * n) : ctx(c), node(n) {}
-    void arm() { if (sycl_prof_mode() > 0) { armed = true; t0 = sycl_prof_now(); } }
+    void arm() { if (sycl_prof_mode() > 0 || sycl_hang_sec() > 0) { armed = true; t0 = sycl_prof_now(); if (sycl_hang_sec() > 0) { hang_rec(); } } }
+    void hang_rec() {
+            sycl_hang_watchdog_start();
+            const int d = ctx->device & 15;
+            {
+                char w[400];
+                const ggml_tensor * a = node->src[0]; const ggml_tensor * b = node->src[1];
+                snprintf(w, sizeof(w), "%s %s [%lld,%lld,%lld,%lld] a=%s %s[%lld,%lld,%lld] b=%s %s[%lld,%lld,%lld]", ggml_op_desc(node), node->name,
+                         (long long) node->ne[0], (long long) node->ne[1], (long long) node->ne[2], (long long) node->ne[3],
+                         a ? a->name : "-", a ? ggml_type_name(a->type) : "-", a ? (long long) a->ne[0] : 0, a ? (long long) a->ne[1] : 0, a ? (long long) a->ne[2] : 0,
+                         b ? b->name : "-", b ? ggml_type_name(b->type) : "-", b ? (long long) b->ne[0] : 0, b ? (long long) b->ne[1] : 0, b ? (long long) b->ne[2] : 0);
+                std::lock_guard<std::mutex> lk(g_sycl_hang[d].mx);
+                g_sycl_hang[d].t0 = sycl_prof_now(); g_sycl_hang[d].what = w; g_sycl_hang[d].told = false;
+            }
+    }
     ~sycl_prof_guard() {
         if (!armed) return;
+        if (sycl_hang_sec() > 0) {
+            const int d = ctx->device & 15;
+            try { ctx->stream()->wait(); } catch (...) {}
+            {
+                std::lock_guard<std::mutex> lk(g_sycl_hang[d].mx);
+                if (g_sycl_hang[d].told) {
+                    fprintf(stderr, "[hang] device %d: the wait ended after %.1f s\n", d, (sycl_prof_now() - g_sycl_hang[d].t0) / 1e9);
+                }
+                g_sycl_hang[d].t0 = 0;
+            }
+            if (sycl_prof_mode() == 0) return;
+        }
         if (g_sycl_prof >= 2) { try { ctx->stream()->wait(); } catch (...) {} }
         const uint64_t dt = sycl_prof_now() - t0;
         char key[256];
