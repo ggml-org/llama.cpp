@@ -13267,6 +13267,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {16, 2},  1025,   1, true, true,  8, 30, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {16, 1},  1025,  64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}));
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {16, 1}, 16384,   1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
+    // patch_fa1: prompt-sized batches (oneDNN / oneMKL paths) with the server's own K/V layout (permuted, heads packed:
+    // kv_view = false), with a padded view, and with two KV streams (ne[3] = 2: -np 2 without a unified KV cache)
+    for (ggml_type t : { GGML_TYPE_Q8_0, GGML_TYPE_F16 }) {
+        for (int kv : { 1024, 1025, 2048 }) {
+            for (bool view : { false, true }) {
+                for (int nr3 : { 1, 2 }) {
+                    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {16, nr3}, kv, 64, true, false, 0, 0, GGML_PREC_F32, t, t, {0, 2, 1, 3}, view));
+                    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {16, nr3}, kv, 64, true, false, 0, 0, GGML_PREC_F32, t, t, {0, 1, 2, 3}, view));
+                }
+            }
+        }
+    }
 
     // Dense Q8 KV pre-dequantization: both query thresholds and a partial final tile.
     test_cases.emplace_back(new test_flash_attn_ext(64, 64, 1, {8, 1}, 4096, 1024, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}, false));
