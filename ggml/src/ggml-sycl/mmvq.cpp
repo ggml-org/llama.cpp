@@ -2990,6 +2990,109 @@ static bool launch_moe_gemv_tokens_s(int S, const void * vx, const void * vy, co
     }
 }
 
+// GGML_SYCL_MOE_Q8_WIDE=S (17 Nov 2026): q8_0 expert rows read as 8-byte words, 4 blocks (136 bytes) per step.
+template <int S>
+static void mul_mat_vec_moe_q8w_tokens(const char * __restrict__ vx, const char * __restrict__ vy,
+                                       const int32_t * __restrict__ ids, float * __restrict__ dst, const int ncols,
+                                       const int nrows, const size_t expert_stride, const size_t row_stride,
+                                       const size_t y_row_stride, const size_t dst_row_stride,
+                                       const sycl::nd_item<2> & it, const int n_used_tok, const int ids_tok_stride,
+                                       const size_t y_tok_stride, const size_t dst_tok_stride) {
+    const int  kg    = it.get_group(0);
+    const int  tok   = kg / n_used_tok;
+    const int  k     = kg % n_used_tok;
+    const int  gid   = it.get_global_id(1);
+    const int  row   = gid / S;
+    const int  s     = gid % S;
+    const bool valid = row < nrows;
+    const int  ngr   = ncols / 128;
+    const int  e     = ids[(size_t) tok * ids_tok_stride + k];
+
+    float acc = 0.0f;
+    if (valid) {
+        const uint64_t *   x = (const uint64_t *) (vx + (size_t) e * expert_stride + (size_t) row * row_stride);
+        const block_q8_1 * y = (const block_q8_1 *) (vy + (size_t) tok * y_tok_stride + (size_t) k * y_row_stride);
+        for (int g = s; g < ngr; g += S) {
+            uint32_t w[34];
+#pragma unroll
+            for (int i = 0; i < 17; ++i) {
+                const uint64_t v = x[g * 17 + i];
+                w[2 * i]     = (uint32_t) v;
+                w[2 * i + 1] = (uint32_t) (v >> 32);
+            }
+#pragma unroll
+            for (int b = 0; b < 4; ++b) {
+                const int          wb = (b * 34) / 4;  // word holding the block's first byte: 0, 8, 17, 25
+                const block_q8_1 & yb = y[g * 4 + b];
+                const int *        q8 = (const int *) yb.qs;
+                int                si = 0;
+                uint16_t           dbits;
+                if (b & 1) {
+                    dbits = (uint16_t) (w[wb] >> 16);
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        si = dpct::dp4a((int) w[wb + 1 + j], q8[j], si);
+                    }
+                } else {
+                    dbits = (uint16_t) (w[wb] & 0xffff);
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        si = dpct::dp4a((int) ((w[wb + j] >> 16) | (w[wb + j + 1] << 16)), q8[j], si);
+                    }
+                }
+                const float d = (float) sycl::bit_cast<sycl::half>(dbits);
+                acc += d * (float) yb.ds[0] * (float) si;
+            }
+        }
+    }
+#pragma unroll
+    for (int mask = S / 2; mask > 0; mask >>= 1) {
+        acc += dpct::permute_sub_group_by_xor(it.get_sub_group(), acc, mask);
+    }
+    if (valid && s == 0) {
+        *(float *) ((char *) dst + (size_t) tok * dst_tok_stride + (size_t) k * dst_row_stride + (size_t) row * sizeof(float)) = acc;
+    }
+}
+
+template <int S>
+static void launch_mul_mat_vec_moe_q8w_tokens(const void * vx, const void * vy, const int32_t * ids, int n_used, int ntok,
+                                              float * dst, int ncols, int nrows, size_t expert_stride, size_t row_stride,
+                                              size_t y_row_stride, size_t dst_row_stride, int ids_tok_stride,
+                                              size_t y_tok_stride, size_t dst_tok_stride, dpct::queue_ptr stream) {
+    constexpr int  WG = 128;
+    const int      ng = (nrows * S + WG - 1) / WG;
+    sycl::range<2> gsz((size_t) n_used * ntok, (size_t) ng * WG);
+    sycl::range<2> lsz(1, WG);
+    stream->parallel_for(sycl::nd_range<2>(gsz, lsz), [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(16)]] {
+        mul_mat_vec_moe_q8w_tokens<S>((const char *) vx, (const char *) vy, ids, dst, ncols, nrows, expert_stride,
+                                      row_stride, y_row_stride, dst_row_stride, it, n_used, ids_tok_stride, y_tok_stride,
+                                      dst_tok_stride);
+    });
+}
+
+static bool moe_q8w_tokens(const void * vx, const void * vy, const int32_t * ids, int n_used, int ntok, float * dst,
+                           int ncols, int nrows, size_t expert_stride, size_t row_stride, size_t y_row_stride,
+                           size_t dst_row_stride, int its, size_t yts, size_t dts, dpct::queue_ptr stream) {
+    static const int S = [] { const char * e = getenv("GGML_SYCL_MOE_Q8_WIDE"); const int v = e ? atoi(e) : 0;
+                              return (v == 1 || v == 2 || v == 4) ? v : 0; }();
+    if (S == 0) return false;
+    if (ncols % 128 != 0 || ((uintptr_t) vx) % 8 != 0 || expert_stride % 8 != 0 || row_stride % 8 != 0 ||
+        row_stride != (size_t) ncols / QK8_0 * sizeof(block_q8_0)) {
+        static int said = 0;
+        if (said < 4) { said++; fprintf(stderr, "[sycl] GGML_SYCL_MOE_Q8_WIDE: not used (k=%d rows=%d row_stride=%zu expert_stride=%zu ptr%%8=%d)\n",
+                                        ncols, nrows, row_stride, expert_stride, (int) (((uintptr_t) vx) % 8)); }
+        return false;
+    }
+    static bool said = false;
+    if (!said) { said = true; fprintf(stderr, "[sycl] GGML_SYCL_MOE_Q8_WIDE: in use (S=%d, first: rows=%d k=%d tokens=%d)\n", S, nrows, ncols, ntok); }
+    switch (S) {
+        case 1: launch_mul_mat_vec_moe_q8w_tokens<1>(vx, vy, ids, n_used, ntok, dst, ncols, nrows, expert_stride, row_stride, y_row_stride, dst_row_stride, its, yts, dts, stream); return true;
+        case 2: launch_mul_mat_vec_moe_q8w_tokens<2>(vx, vy, ids, n_used, ntok, dst, ncols, nrows, expert_stride, row_stride, y_row_stride, dst_row_stride, its, yts, dts, stream); return true;
+        case 4: launch_mul_mat_vec_moe_q8w_tokens<4>(vx, vy, ids, n_used, ntok, dst, ncols, nrows, expert_stride, row_stride, y_row_stride, dst_row_stride, its, yts, dts, stream); return true;
+        default: return false;
+    }
+}
+
 // all tokens of a few-token batch in one launch; same S choice as ggml_sycl_mul_mat_vec_moe_gemv (per token)
 bool ggml_sycl_mul_mat_vec_moe_gemv_tokens(enum ggml_type type, const void * vx, const void * vy, const int32_t * ids,
                                            int n_used, int ntok, float * dst, int ncols, int nrows, size_t expert_stride,
@@ -3027,6 +3130,10 @@ bool ggml_sycl_mul_mat_vec_moe_gemv_tokens(enum ggml_type type, const void * vx,
         case GGML_TYPE_Q8_0: {
             static const bool q8 = [] { const char * e = getenv("GGML_SYCL_MOE_GEMV_Q8"); return e && atoi(e) != 0; }();
             if (!q8) return false;
+            if (moe_q8w_tokens(vx, vy, ids, n_used, ntok, dst, ncols, nrows, expert_stride, row_stride, y_row_stride,
+                               dst_row_stride, ids_tok_stride, y_tok_stride, dst_tok_stride, stream)) {
+                return true;
+            }
             return launch_moe_gemv_tokens_s<moe_dec_q8_0>(MOE_TOK_ARGS);
         }
         case GGML_TYPE_IQ4_XS: return launch_moe_gemv_tokens_s<moe_dec_iq4_xs>(MOE_TOK_ARGS);
