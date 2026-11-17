@@ -2728,6 +2728,36 @@ struct moe_dec_q8_0 {
     }
 };
 
+
+// GGML_SYCL_MOE_Q8_ALIGNED=1 (17 Nov 2026): q8_0 decode with 4-byte loads (see patch_q8a.py)
+struct moe_dec_q8_0a {
+    using block_t = block_q8_0;
+    static constexpr int  qk      = QK8_0;
+    static constexpr bool has_min = false;
+    static __dpct_inline__ float dec(const block_t * __restrict__ b, int /*ib32*/, int * __restrict__ w, float & /*m*/) {
+        const uintptr_t a = (uintptr_t) b->qs;
+        if ((a & 3) == 0) {
+            const int * q = (const int *) b->qs;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                w[k] = q[k];
+            }
+            return (float) b->d;
+        }
+        const uint32_t * q = (const uint32_t *) (a - 2);  // the block start: d in the low half of q[0]
+        uint32_t         v[9];
+#pragma unroll
+        for (int i = 0; i < 9; ++i) {
+            v[i] = q[i];
+        }
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            w[k] = (int) ((v[k] >> 16) | (v[k + 1] << 16));
+        }
+        return (float) sycl::bit_cast<sycl::half>((uint16_t) (v[0] & 0xffff));
+    }
+};
+
 // 4-byte load from a 2-byte aligned address
 static __dpct_inline__ int moe_load_int_a2(const uint8_t * p) {
     const uint16_t * p16 = (const uint16_t *) p;
@@ -3314,7 +3344,16 @@ bool ggml_sycl_mul_mat_q_moe_tiles(enum ggml_type type, int R, const void * vx, 
     switch (type) {
         case GGML_TYPE_IQ3_S:  return launch_moe_tiles_r<moe_dec_iq3_s>(R, vx, vy, tiles, n_tiles, dst, ncols, nrows, expert_stride, row_stride, y_row_stride, dst_row_stride, stream);
         case GGML_TYPE_IQ4_NL: return launch_moe_tiles_r<moe_dec_iq4_nl>(R, vx, vy, tiles, n_tiles, dst, ncols, nrows, expert_stride, row_stride, y_row_stride, dst_row_stride, stream);
-        case GGML_TYPE_Q8_0:   return launch_moe_tiles_r<moe_dec_q8_0>(R, vx, vy, tiles, n_tiles, dst, ncols, nrows, expert_stride, row_stride, y_row_stride, dst_row_stride, stream);
+        case GGML_TYPE_Q8_0: {
+            static const bool q8a = [] { const char * e = getenv("GGML_SYCL_MOE_Q8_ALIGNED"); return e && atoi(e) != 0; }();
+            if (q8a && ((uintptr_t) vx) % 4 == 0 && row_stride % 4 == 0 && expert_stride % 4 == 0 && (ncols / QK8_0) % 2 == 0 &&
+                row_stride == (size_t) ncols / QK8_0 * sizeof(block_q8_0)) {
+                static bool said = false;
+                if (!said) { said = true; fprintf(stderr, "[sycl] GGML_SYCL_MOE_Q8_ALIGNED: in use (tiles, first: rows=%d k=%d R=%d)\n", nrows, ncols, R); }
+                return launch_moe_tiles_r<moe_dec_q8_0a>(R, vx, vy, tiles, n_tiles, dst, ncols, nrows, expert_stride, row_stride, y_row_stride, dst_row_stride, stream);
+            }
+            return launch_moe_tiles_r<moe_dec_q8_0>(R, vx, vy, tiles, n_tiles, dst, ncols, nrows, expert_stride, row_stride, y_row_stride, dst_row_stride, stream);
+        }
         case GGML_TYPE_IQ4_XS: return launch_moe_tiles_r<moe_dec_iq4_xs>(R, vx, vy, tiles, n_tiles, dst, ncols, nrows, expert_stride, row_stride, y_row_stride, dst_row_stride, stream);
         case GGML_TYPE_Q4_K:   return launch_moe_tiles_r<moe_dec_q4_k>(R, vx, vy, tiles, n_tiles, dst, ncols, nrows, expert_stride, row_stride, y_row_stride, dst_row_stride, stream);
         case GGML_TYPE_Q5_K:   return launch_moe_tiles_r<moe_dec_q5_k>(R, vx, vy, tiles, n_tiles, dst, ncols, nrows, expert_stride, row_stride, y_row_stride, dst_row_stride, stream);
