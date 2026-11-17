@@ -4009,3 +4009,355 @@ bool ggml_sycl_mmvq_reorder_wide(enum ggml_type type, const void * vx, const voi
             return false;
     }
 }
+
+// ---- 17 Nov 2026: expert dedup over the tokens of a few-token MUL_MAT_ID batch (GGML_SYCL_MMID_DEDUP) ----
+// kk[t] = slot of expert e in token t's ids (-1 if absent or t < tok). Returns false if (tok, k) is not e's first use.
+template <int MAXT>
+static __dpct_inline__ bool moe_dedup_slots(const int32_t * __restrict__ ids, const int its, const int n_used,
+                                            const int ntok, const int tok, const int e, int (&kk)[MAXT]) {
+    for (int t2 = 0; t2 < tok; ++t2) {
+        for (int k2 = 0; k2 < n_used; ++k2) {
+            if (ids[t2 * its + k2] == e) {
+                return false;
+            }
+        }
+    }
+#pragma unroll
+    for (int t2 = 0; t2 < MAXT; ++t2) {
+        kk[t2] = -1;
+        if (t2 >= tok && t2 < ntok) {
+            for (int k2 = 0; k2 < n_used; ++k2) {
+                if (ids[t2 * its + k2] == e) {
+                    kk[t2] = k2;
+                    break;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+// v2: (kt[j], kk[j]) = token and slot of the j-th of the C occurrences of e handled by this group (-1 = none); false if
+// (tok, k) is not a chunk leader (its occurrence index is not a multiple of C)
+template <int C>
+static __dpct_inline__ bool moe_dedup_chunk(const int32_t * __restrict__ ids, const int its, const int n_used,
+                                            const int ntok, const int tok, const int e, int (&kt)[C], int (&kk)[C]) {
+    int occ = 0;
+    for (int t2 = 0; t2 < tok; ++t2) {
+        for (int k2 = 0; k2 < n_used; ++k2) {
+            if (ids[t2 * its + k2] == e) {
+                occ++;
+                break;
+            }
+        }
+    }
+    if (occ % C != 0) {
+        return false;
+    }
+#pragma unroll
+    for (int j = 0; j < C; ++j) {
+        kt[j] = -1;
+        kk[j] = -1;
+    }
+    int n = 0;
+    for (int t2 = tok; t2 < ntok && n < C; ++t2) {
+        for (int k2 = 0; k2 < n_used; ++k2) {
+            if (ids[t2 * its + k2] == e) {
+#pragma unroll
+                for (int j = 0; j < C; ++j) {
+                    if (j == n) {
+                        kt[j] = t2;
+                        kk[j] = k2;
+                    }
+                }
+                n++;
+                break;
+            }
+        }
+    }
+    return true;
+}
+
+// v3: same result as moe_dedup_chunk, the scan spread over the lanes of the sub-group
+template <int C, typename SG>
+static __dpct_inline__ bool moe_dedup_chunk_sg(const SG & sg, const int32_t * __restrict__ ids, const int its,
+                                               const int n_used, const int ntok, const int tok, const int e,
+                                               int (&kt)[C], int (&kk)[C]) {
+    const int lane = sg.get_local_linear_id();
+    const int L    = sg.get_local_linear_range();
+    int       cnt  = 0;
+    for (int idx = lane; idx < tok * n_used; idx += L) {
+        const int t2 = idx / n_used;
+        const int k2 = idx - t2 * n_used;
+        cnt += ids[t2 * its + k2] == e ? 1 : 0;
+    }
+    const int occ = sycl::reduce_over_group(sg, cnt, sycl::plus<int>());
+    if (occ % C != 0) {
+        return false;
+    }
+#pragma unroll
+    for (int j = 0; j < C; ++j) {
+        kt[j] = -1;
+        kk[j] = -1;
+    }
+    int n = 0;
+    for (int t2 = tok; t2 < ntok && n < C; ++t2) {
+        const bool m    = lane < n_used && ids[t2 * its + lane] == e;
+        const int  slot = sycl::reduce_over_group(sg, m ? lane : (1 << 30), sycl::minimum<int>());
+        if (slot < (1 << 30)) {
+#pragma unroll
+            for (int j = 0; j < C; ++j) {
+                if (j == n) {
+                    kt[j] = t2;
+                    kk[j] = slot;
+                }
+            }
+            n++;
+        }
+    }
+    return true;
+}
+
+template <int MAXT>
+static void mul_mat_vec_q4k_moe_reorder_dedup(const void * __restrict__ vx_base, const void * __restrict__ vy_base,
+                                              float * __restrict__ dst_base, const int32_t * __restrict__ ids,
+                                              const int ncols, const int nrows, const int n_used, const int ntok,
+                                              const size_t expert_weight_stride, const size_t dst_row_stride,
+                                              const size_t src1_row_stride, const int its, const size_t y_tok_stride,
+                                              const size_t dst_tok_stride, const sycl::nd_item<3> & item_ct1) {
+    using RVD          = reorder_vec_dot_q_sycl<GGML_TYPE_Q4_K>;
+    using block_type   = ggml_sycl_reordered::block_q_t<GGML_TYPE_Q4_K>;
+    using block_traits = typename block_type::traits;
+
+    const int tok = item_ct1.get_group(0);
+    const int k   = item_ct1.get_group(1);
+    const int e   = ids[tok * its + k];
+    int       kt[MAXT], kk[MAXT];
+    if (!moe_dedup_chunk_sg<MAXT>(item_ct1.get_sub_group(), ids, its, n_used, ntok, tok, e, kt, kk)) {
+        return;
+    }
+    const int row = item_ct1.get_group(2) * item_ct1.get_local_range(1) + item_ct1.get_local_id(1);
+    if (row >= nrows) {
+        return;
+    }
+    const char * vx = (const char *) vx_base + (size_t) e * expert_weight_stride;
+    const auto   sg = item_ct1.get_sub_group();
+
+    const int     blocks_per_row              = ncols / block_traits::qk;
+    constexpr int blocks_per_subgroup         = ceil_div(block_traits::vdr_mmvq * WARP_SIZE, block_traits::qi);
+    constexpr int block_elements_per_subgroup = block_traits::qi / block_traits::vdr_mmvq;
+    const int     nblocks                     = nrows * (ncols / block_traits::qk);
+
+    float partial[MAXT];
+#pragma unroll
+    for (int t2 = 0; t2 < MAXT; ++t2) {
+        partial[t2] = 0.0f;
+    }
+    for (int i = sg.get_local_linear_id() / block_elements_per_subgroup; i < blocks_per_row; i += blocks_per_subgroup) {
+        const int  ibx       = row * blocks_per_row + i;
+        const auto bx_offset = block_type::get_block_offset(ibx, nblocks);
+        const auto d_offset  = block_type::get_d_offset(nrows, ncols, ibx);
+        const int  iby       = i * block_type::block_to_q8_1_ratio();
+#pragma unroll
+        for (int elem = 0; elem < block_elements_per_subgroup; elem += WARP_SIZE) {
+            const int  iqs = elem + block_traits::vdr_mmvq * (sg.get_local_linear_id() % block_elements_per_subgroup);
+            const auto w   = RVD::load(vx, bx_offset, d_offset, iqs);
+#pragma unroll
+            for (int t2 = 0; t2 < MAXT; ++t2) {
+                if (kk[t2] >= 0) {
+                    const char *        vy = (const char *) vy_base + (size_t) kt[t2] * y_tok_stride + (size_t) kk[t2] * src1_row_stride;
+                    const int8_t *      q8 = (const int8_t *) vy + iby * QK8_1;
+                    const sycl::half2 * ds = (const sycl::half2 *) ((const char *) vy + ncols + iby * sizeof(sycl::half2));
+                    partial[t2] += RVD::dot(w, q8, ds, iqs);
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int t2 = 0; t2 < MAXT; ++t2) {
+        if (kk[t2] >= 0) {
+            const float sum = sycl::reduce_over_group(sg, partial[t2], std::plus<>());
+            if (sg.leader()) {
+                float * dst = (float *) ((char *) dst_base + (size_t) kt[t2] * dst_tok_stride + (size_t) kk[t2] * dst_row_stride);
+                dst[row] = sum;
+            }
+        }
+    }
+}
+
+template <typename DEC, int S, int MAXT>
+static void mul_mat_vec_moe_gemv_dedup(const char * __restrict__ vx, const char * __restrict__ vy,
+                                       const int32_t * __restrict__ ids, float * __restrict__ dst, const int ncols,
+                                       const int nrows, const size_t expert_stride, const size_t row_stride,
+                                       const size_t y_row_stride, const size_t dst_row_stride, const int n_used,
+                                       const int ntok, const int its, const size_t y_tok_stride,
+                                       const size_t dst_tok_stride, const sycl::nd_item<2> & it) {
+    const int kg  = it.get_group(0);
+    const int tok = kg / n_used;
+    const int k   = kg % n_used;
+    const int e   = ids[tok * its + k];
+    int       kt[MAXT], kk[MAXT];
+    if (!moe_dedup_chunk_sg<MAXT>(it.get_sub_group(), ids, its, n_used, ntok, tok, e, kt, kk)) {
+        return;
+    }
+    const int  gid   = it.get_global_id(1);
+    const int  row   = gid / S;
+    const int  s     = gid % S;
+    const bool valid = row < nrows;
+
+    using block_t     = typename DEC::block_t;
+    constexpr int sub = DEC::qk / 32;
+    const int     nsb = ncols / 32;
+
+    float acc[MAXT];
+#pragma unroll
+    for (int t2 = 0; t2 < MAXT; ++t2) {
+        acc[t2] = 0.0f;
+    }
+    if (valid) {
+        const block_t * x = (const block_t *) (vx + (size_t) e * expert_stride + (size_t) row * row_stride);
+#pragma unroll 2
+        for (int sb = s; sb < nsb; sb += S) {
+            int         w[8];
+            float       mw = 0.0f;
+            const float dw = DEC::dec(x + sb / sub, sb % sub, w, mw);
+#pragma unroll
+            for (int t2 = 0; t2 < MAXT; ++t2) {
+                if (kk[t2] >= 0) {
+                    const block_q8_1 * y  = (const block_q8_1 *) (vy + (size_t) kt[t2] * y_tok_stride + (size_t) kk[t2] * y_row_stride);
+                    const int *        q8 = (const int *) y[sb].qs;
+                    int                si = 0;
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        si = dpct::dp4a(w[j], q8[j], si);
+                    }
+                    if constexpr (DEC::has_min) {
+                        const sycl::float2 ds = y[sb].ds.convert<float, sycl::rounding_mode::automatic>();
+                        acc[t2] += dw * ds.x() * (float) si + mw * ds.y();
+                    } else {
+                        acc[t2] += dw * (float) y[sb].ds[0] * (float) si;
+                    }
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int t2 = 0; t2 < MAXT; ++t2) {
+        if (kk[t2] >= 0) {
+            float a = acc[t2];
+#pragma unroll
+            for (int mask = S / 2; mask > 0; mask >>= 1) {
+                a += dpct::permute_sub_group_by_xor(it.get_sub_group(), a, mask);
+            }
+            if (valid && s == 0) {
+                *(float *) ((char *) dst + (size_t) kt[t2] * dst_tok_stride + (size_t) kk[t2] * dst_row_stride + (size_t) row * sizeof(float)) = a;
+            }
+        }
+    }
+}
+
+static int moe_dedup_c() {
+    static const int c = [] {
+        const char * e = getenv("GGML_SYCL_MMID_DEDUP");
+        const int    v = e ? atoi(e) : 4;
+        return (v == 2 || v == 8) ? v : 4;
+    }();
+    return c;
+}
+
+template <typename DEC, int S, int C>
+static void launch_moe_gemv_dedup_c(const void * vx, const void * vy, const int32_t * ids, int n_used, int ntok, float * dst,
+                                    int ncols, int nrows, size_t expert_stride, size_t row_stride, size_t y_row_stride,
+                                    size_t dst_row_stride, int its, size_t yts, size_t dts, dpct::queue_ptr stream) {
+    constexpr int  WG = 128;
+    const int      ng = (nrows * S + WG - 1) / WG;
+    sycl::range<2> gsz((size_t) n_used * ntok, (size_t) ng * WG);
+    sycl::range<2> lsz(1, WG);
+    stream->parallel_for(sycl::nd_range<2>(gsz, lsz), [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(16)]] {
+        mul_mat_vec_moe_gemv_dedup<DEC, S, C>((const char *) vx, (const char *) vy, ids, dst, ncols, nrows, expert_stride,
+                                              row_stride, y_row_stride, dst_row_stride, n_used, ntok, its, yts, dts, it);
+    });
+}
+
+template <typename DEC, int S>
+static void launch_moe_gemv_dedup(const void * vx, const void * vy, const int32_t * ids, int n_used, int ntok, float * dst,
+                                  int ncols, int nrows, size_t expert_stride, size_t row_stride, size_t y_row_stride,
+                                  size_t dst_row_stride, int its, size_t yts, size_t dts, dpct::queue_ptr stream) {
+    switch (moe_dedup_c()) {
+        case 2:  launch_moe_gemv_dedup_c<DEC, S, 2>(vx, vy, ids, n_used, ntok, dst, ncols, nrows, expert_stride, row_stride, y_row_stride, dst_row_stride, its, yts, dts, stream); break;
+        case 8:  launch_moe_gemv_dedup_c<DEC, S, 8>(vx, vy, ids, n_used, ntok, dst, ncols, nrows, expert_stride, row_stride, y_row_stride, dst_row_stride, its, yts, dts, stream); break;
+        default: launch_moe_gemv_dedup_c<DEC, S, 4>(vx, vy, ids, n_used, ntok, dst, ncols, nrows, expert_stride, row_stride, y_row_stride, dst_row_stride, its, yts, dts, stream); break;
+    }
+}
+
+template <typename DEC>
+static bool launch_moe_gemv_dedup_s(int S, const void * vx, const void * vy, const int32_t * ids, int n_used, int ntok,
+                                    float * dst, int ncols, int nrows, size_t es, size_t rs, size_t yrs, size_t drs,
+                                    int its, size_t yts, size_t dts, dpct::queue_ptr stream) {
+    switch (S) {
+        case 1:  launch_moe_gemv_dedup<DEC, 1>(vx, vy, ids, n_used, ntok, dst, ncols, nrows, es, rs, yrs, drs, its, yts, dts, stream); return true;
+        case 2:  launch_moe_gemv_dedup<DEC, 2>(vx, vy, ids, n_used, ntok, dst, ncols, nrows, es, rs, yrs, drs, its, yts, dts, stream); return true;
+        case 4:  launch_moe_gemv_dedup<DEC, 4>(vx, vy, ids, n_used, ntok, dst, ncols, nrows, es, rs, yrs, drs, its, yts, dts, stream); return true;
+        case 8:  launch_moe_gemv_dedup<DEC, 8>(vx, vy, ids, n_used, ntok, dst, ncols, nrows, es, rs, yrs, drs, its, yts, dts, stream); return true;
+        case 16: launch_moe_gemv_dedup<DEC, 16>(vx, vy, ids, n_used, ntok, dst, ncols, nrows, es, rs, yrs, drs, its, yts, dts, stream); return true;
+        default: return false;
+    }
+}
+
+bool ggml_sycl_mul_mat_vec_moe_dedup(enum ggml_type type, bool reordered, const void * vx, const void * vy,
+                                     const int32_t * ids, int n_used, int ntok, float * dst, int ncols, int nrows,
+                                     size_t expert_stride, size_t row_stride, size_t y_row_stride, size_t dst_row_stride,
+                                     int ids_tok_stride, size_t y_tok_stride, size_t dst_tok_stride, dpct::queue_ptr stream) {
+    if (ntok < 2 || ntok > 16 || n_used > 16) {   // v3 scan: one lane per slot (sub-group size 16 in the GEMV kernel)
+        return false;
+    }
+    if (reordered) {
+        if (type != GGML_TYPE_Q4_K || ncols % QK_K != 0) {
+            return false;
+        }
+        const int            block_num_y = (nrows + GGML_SYCL_MMV_Y - 1) / GGML_SYCL_MMV_Y;
+        const sycl::range<3> block_nums((unsigned) ntok, (unsigned) n_used, (unsigned) block_num_y);
+        const sycl::range<3> block_dims(1, GGML_SYCL_MMV_Y, WARP_SIZE);
+#define Q4K_DD(C)                                                                                                         \
+        stream->submit([&](sycl::handler & cgh) {                                                                        \
+            cgh.parallel_for(sycl::nd_range<3>(block_nums * block_dims, block_dims),                                     \
+                             [=](sycl::nd_item<3> item) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {                       \
+                                 mul_mat_vec_q4k_moe_reorder_dedup<C>(vx, vy, dst, ids, ncols, nrows, n_used, ntok,       \
+                                                                      expert_stride, dst_row_stride, y_row_stride,        \
+                                                                      ids_tok_stride, y_tok_stride, dst_tok_stride, item); \
+                             });                                                                                          \
+        });
+        switch (moe_dedup_c()) {
+            case 2:  Q4K_DD(2); break;
+            case 8:  Q4K_DD(8); break;
+            default: Q4K_DD(4); break;
+        }
+#undef Q4K_DD
+        return true;
+    }
+    static const int s_env = [] {
+        const char * e = getenv("GGML_SYCL_MOE_GEMV_S");
+        return e ? atoi(e) : 0;
+    }();
+    const int nsb = ncols / 32;
+    int       S   = s_env;
+    if (S <= 0) {
+        S = 1;
+        while (S < 16 && (int64_t) nrows * n_used * S < 32768 && 2 * S <= nsb) {
+            S *= 2;
+        }
+    }
+#define MOE_DD_ARGS S, vx, vy, ids, n_used, ntok, dst, ncols, nrows, expert_stride, row_stride, y_row_stride, dst_row_stride, ids_tok_stride, y_tok_stride, dst_tok_stride, stream
+    switch (type) {
+        case GGML_TYPE_Q8_0: {
+            static const bool q8 = [] { const char * e = getenv("GGML_SYCL_MOE_GEMV_Q8"); return e && atoi(e) != 0; }();
+            if (!q8) return false;
+            return launch_moe_gemv_dedup_s<moe_dec_q8_0>(MOE_DD_ARGS);
+        }
+        case GGML_TYPE_Q4_K: return launch_moe_gemv_dedup_s<moe_dec_q4_k>(MOE_DD_ARGS);
+        case GGML_TYPE_Q5_K: return launch_moe_gemv_dedup_s<moe_dec_q5_k>(MOE_DD_ARGS);
+        case GGML_TYPE_Q5_1: return launch_moe_gemv_dedup_s<moe_dec_q5_1>(MOE_DD_ARGS);
+        default: return false;
+    }
+#undef MOE_DD_ARGS
+}

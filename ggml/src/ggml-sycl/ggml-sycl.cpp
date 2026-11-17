@@ -6212,6 +6212,29 @@ static bool ggml_sycl_mul_mat_id_mmvq_fused_tokens(
                                               src1_padded_cols, stream);
     }
     const size_t src1_row_stride = (ne11 == 1) ? 0 : bytes_per_qrow;
+    // GGML_SYCL_MMID_STAT=N (17 Nov 2026, debug): distinct experts per few-token batch, every N-th call (syncs)
+    static const int mmid_stat = [] { const char * e = getenv("GGML_SYCL_MMID_STAT"); return e ? atoi(e) : 0; }();
+    if (mmid_stat > 0) {
+        static std::mutex mx; static long long calls = 0, samples = 0; static long long by[65][3] = {};
+        std::lock_guard<std::mutex> lk(mx);
+        if (calls++ % mmid_stat == 0) {
+            std::vector<int32_t> h(ids->ne[0] * ne12);
+            for (int64_t t = 0; t < ne12; t++) {
+                stream->memcpy(h.data() + t * ids->ne[0], (const char *) ids->data + t * ids->nb[1], ids->ne[0] * sizeof(int32_t));
+            }
+            stream->wait();
+            std::vector<int32_t> u(h.begin(), h.begin() + n_experts_used * ne12);
+            std::sort(u.begin(), u.end());
+            const long long nu = std::unique(u.begin(), u.end()) - u.begin();
+            auto & e = by[std::min<int64_t>(ne12, 64)]; e[0] += nu; e[1] += (long long) n_experts_used * ne12; e[2]++;
+            if (++samples % 500 == 0) {
+                for (int kt = 2; kt <= 64; kt++) { if (by[kt][2] == 0) continue;
+                    fprintf(stderr, "[sycl] MMID_STAT tokens %lld: distinct experts %.1f of %.1f per call (%.0f%%), %lld samples\n", (long long) kt,
+                            (double) by[kt][0] / by[kt][2], (double) by[kt][1] / by[kt][2], 100.0 * by[kt][0] / by[kt][1], by[kt][2]);
+                }
+            }
+        }
+    }
     // GGML_SYCL_MMID_TOKENS_ONE=1 (17 Nov 2026): one launch for all ne12 tokens (same kernel body per row)
     static const bool tokens_one = [] { const char * e = getenv("GGML_SYCL_MMID_TOKENS_ONE"); return e && atoi(e) != 0; }();
     if (tokens_one && ids->nb[1] % sizeof(int32_t) == 0) {
@@ -6219,6 +6242,15 @@ static bool ggml_sycl_mul_mat_id_mmvq_fused_tokens(
         if (!said) { said = true; fprintf(stderr, "[sycl] GGML_SYCL_MMID_TOKENS_ONE: in use (first: %s %s tokens=%lld reorder %d)\n", dst->name, ggml_type_name(src0->type), (long long) ne12, (int) use_reorder); }
         const int    its = (int) (ids->nb[1] / sizeof(int32_t));
         const size_t yts = (size_t) ne11 * bytes_per_qrow;
+        static const bool dedup = [] { const char * e = getenv("GGML_SYCL_MMID_DEDUP"); return e && atoi(e) != 0; }();
+        if (dedup && ggml_sycl_mul_mat_vec_moe_dedup(src0->type, use_reorder, src0->data, src1_ddq, (const int32_t *) ids->data,
+                                                     n_experts_used, (int) ne12, (float *) dst->data, (int) ne10, nrows,
+                                                     src0->nb[2], src0->nb[1], src1_row_stride, dst->nb[1], its, yts,
+                                                     dst->nb[2], stream)) {
+            static bool said = false;
+            if (!said) { said = true; fprintf(stderr, "[sycl] GGML_SYCL_MMID_DEDUP: in use (first: %s %s tokens=%lld reorder %d)\n", dst->name, ggml_type_name(src0->type), (long long) ne12, (int) use_reorder); }
+            return true;
+        }
         if (use_reorder) {
             if (ggml_sycl_mul_mat_vec_q_id_reorder_tokens(src0->type, src0->data, src1_ddq, (const int32_t *) ids->data,
                                                           (float *) dst->data, (int) ne10, nrows, n_experts_used, (int) ne12,
