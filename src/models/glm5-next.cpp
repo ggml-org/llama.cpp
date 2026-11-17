@@ -210,10 +210,17 @@ ggml_tensor * llama_model_glm5_next::graph::build_kda_conv1d(
     // G9: decode-sized batches: conv + SiLU + snapshot planes in one node (LLAMA_GLM5_CONV_STEP = max tokens per sequence)
     static const int64_t conv_step_max_t = [] { const char * e = getenv("LLAMA_GLM5_CONV_STEP"); return e ? (int64_t) atoll(e) : (int64_t) 0; }();
     if (conv_step_max_t > 0 && n_seq_tokens <= conv_step_max_t && d_conv >= 2 && d_conv <= 8) {
-        const int64_t n_planes = rs_carry ? std::min<int64_t>(K_rs, n_seq_tokens) : K_rs;
+        // snapshot planes as build_conv_state_store writes them: slots s < min(n_seq_tokens, K_rs) only. The owner's
+        // version wrote K_rs planes (clamped duplicates for s >= n_seq_tokens) when no carry was active; those slots are
+        // never read (a rollback of k tokens reads slot k < n), and with a carry they hold the first half's planes.
+        const auto *  mctx_cur = inp_rs->mctx;
+        const int64_t kv_head  = mctx_cur->get_head();
+        const int64_t mem_size = mctx_cur->get_size();
+        const int64_t K_rs     = (int64_t) cparams.n_rs_seq + 1;
+        const int64_t n_planes = std::min<int64_t>(K_rs, n_seq_tokens);
         ggml_tensor * Xstep = ggml_glm5_conv_step(ctx0, x_3d, conv_state_x, ggml_reshape_2d(ctx0, conv_w, d_conv, d_inner), conv_states_all,
             kv_head * n_embd_r_total + qkv * conv_state_size, mem_size * n_embd_r_total, n_embd_r_total, (int32_t) n_planes, true);
-        return ggml_reshape_4d(ctx0, Xstep, head_dim, n_head, n_seq_tokens, n_seqs);
+        return ggml_reshape_4d(ctx0, Xstep, head_dim, n_head_kda, n_seq_tokens, n_seqs);
     }
     ggml_tensor * conv_x = ggml_concat(ctx0, conv_state_x, ggml_cont(ctx0, ggml_transpose(ctx0, x_3d)), 0);
 
