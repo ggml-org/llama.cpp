@@ -1097,6 +1097,8 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "DSV4_HC_PRE",
     "DSV4_HC_POST",
     "TOP_K_MASK",
+    "GLM5_CONV_STEP",
+    "DSV4_HC_MIX",
 
     "UNARY",
 
@@ -1114,7 +1116,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "GLU",
 };
 
-static_assert(GGML_OP_COUNT == 99, "GGML_OP_COUNT != 99");
+static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1210,6 +1212,8 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "dsv4_hc_pre(x, weights)",
     "dsv4_hc_post(x, residual, post, comb)",
     "top_k_mask(mask, top_k, score, blocks, extra)",
+    "glm5_conv_step(x, state, w, cache)",
+    "dsv4_hc_mix(x, fn, scale, base)",
 
     "unary(x)",
 
@@ -1227,7 +1231,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "glu(x)",
 };
 
-static_assert(GGML_OP_COUNT == 99, "GGML_OP_COUNT != 99");
+static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -5504,6 +5508,21 @@ void ggml_flash_attn_ext_set_n_kv_max(
     ggml_set_op_params_i32(a, 4, n_kv_max);
 }
 
+void ggml_flash_attn_ext_set_sel(
+        struct ggml_tensor * a,
+        struct ggml_tensor * sel_idx,
+        struct ggml_tensor * sel_live) {
+    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
+    GGML_ASSERT(sel_idx->type == GGML_TYPE_I32 && sel_live->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous(sel_idx) && ggml_is_contiguous(sel_live));
+    GGML_ASSERT(ggml_nelements(sel_idx) == ggml_nelements(sel_live));
+    GGML_ASSERT(sel_idx->ne[0] == sel_live->ne[0]);
+    // src[5] is upstream's kv_rows (ggml_flash_attn_ext_rows); the two do not combine
+    GGML_ASSERT(a->src[5] == NULL);
+    a->src[6] = sel_idx;
+    a->src[7] = sel_live;
+}
+
 void ggml_flash_attn_ext_add_sinks(
         struct ggml_tensor * a,
         struct ggml_tensor * sinks) {
@@ -6387,6 +6406,95 @@ struct ggml_tensor * ggml_lightning_indexer(
     result->src[1] = k;
     result->src[2] = weights;
     result->src[3] = mask;
+
+    return result;
+}
+
+// ggml_glm5_conv_step
+
+struct ggml_tensor * ggml_glm5_conv_step(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * state,
+        struct ggml_tensor  * w,
+        struct ggml_tensor  * cache,
+        int64_t               plane_base,
+        int64_t               plane_step,
+        int64_t               row_step,
+        int32_t               n_planes,
+        bool                  silu) {
+    GGML_ASSERT(x->type == GGML_TYPE_F32);
+    GGML_ASSERT(state->type == GGML_TYPE_F32);
+    GGML_ASSERT(w->type == GGML_TYPE_F32);
+    GGML_ASSERT(cache->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_matrix(w));
+
+    const int64_t d_conv  = w->ne[0];
+    const int64_t d_inner = w->ne[1];
+    const int64_t n_t     = x->ne[1];
+    const int64_t n_s     = x->ne[2];
+
+    GGML_ASSERT(d_conv >= 2);
+    GGML_ASSERT(x->ne[0] == d_inner && x->ne[3] == 1);
+    GGML_ASSERT(state->ne[0] == d_conv - 1 && state->ne[1] == d_inner && state->ne[2] == n_s);
+    GGML_ASSERT(n_t >= 1 && n_planes >= 0);
+    GGML_ASSERT(plane_base >= 0 && plane_step >= 0 && row_step >= 0);
+
+    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, d_inner, n_t, n_s);
+
+    ggml_set_op_params_i32(result, 0, n_planes);
+    ggml_set_op_params_i32(result, 1, silu ? 1 : 0);
+    memcpy((char *) result->op_params +  8, &plane_base, sizeof(int64_t));
+    memcpy((char *) result->op_params + 16, &plane_step, sizeof(int64_t));
+    memcpy((char *) result->op_params + 24, &row_step,   sizeof(int64_t));
+
+    result->op     = GGML_OP_GLM5_CONV_STEP;
+    result->src[0] = x;
+    result->src[1] = state;
+    result->src[2] = w;
+    result->src[3] = cache;
+
+    return result;
+}
+
+// ggml_dsv4_hc_mix
+
+struct ggml_tensor * ggml_dsv4_hc_mix(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * fn,
+        struct ggml_tensor  * scale,
+        struct ggml_tensor  * base,
+        float                 norm_eps,
+        float                 hc_eps,
+        int32_t               n_iter) {
+    const int64_t hc         = 4;
+    const int64_t hc_mix_dim = (2 + hc)*hc;
+    const int64_t n_tokens   = x->ne[2];
+
+    GGML_ASSERT(x->type == GGML_TYPE_F32);
+    GGML_ASSERT(scale->type == GGML_TYPE_F32);
+    GGML_ASSERT(base->type == GGML_TYPE_F32);
+    GGML_ASSERT(x->ne[1] == hc && x->ne[3] == 1);
+    GGML_ASSERT(ggml_is_contiguous(x));
+    GGML_ASSERT(ggml_is_matrix(fn));
+    GGML_ASSERT(fn->ne[0] == hc*x->ne[0]);
+    GGML_ASSERT(fn->ne[1] == hc_mix_dim);
+    GGML_ASSERT(scale->ne[0] >= 3);
+    GGML_ASSERT(base->ne[0] == hc_mix_dim);
+    GGML_ASSERT(n_iter > 0);
+
+    struct ggml_tensor * result = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, hc_mix_dim*n_tokens);
+
+    ggml_set_op_params_f32(result, 0, norm_eps);
+    ggml_set_op_params_f32(result, 1, hc_eps);
+    ggml_set_op_params_i32(result, 2, n_iter);
+
+    result->op     = GGML_OP_DSV4_HC_MIX;
+    result->src[0] = x;
+    result->src[1] = fn;
+    result->src[2] = scale;
+    result->src[3] = base;
 
     return result;
 }
@@ -8113,3 +8221,61 @@ bool ggml_threadpool_params_match(const struct ggml_threadpool_params * p0, cons
     if (p0->strict_cpu != p1->strict_cpu ) return false;
     return memcmp(p0->cpumask, p1->cpumask, GGML_MAX_N_THREADS) == 0;
 }
+
+
+// ---- G3f trace (12 Nov 2026) ----
+#if !defined(_WIN32)
+#include <pthread.h>
+struct ggml_trace_ev { int64_t t; int64_t a; int64_t b; const char * tag; int32_t tid; };
+#define GGML_TRACE_N 65536
+static struct ggml_trace_ev g_trace_buf[GGML_TRACE_N];
+static int g_trace_n = 0;
+static volatile int g_trace_on = -1;
+static FILE * g_trace_f = NULL;
+static int64_t g_trace_last_flush = 0;
+static pthread_mutex_t g_trace_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static void ggml_trace_flush_locked(void) {
+    for (int i = 0; i < g_trace_n; i++) {
+        const struct ggml_trace_ev * e = &g_trace_buf[i];
+        fprintf(g_trace_f, "%" PRId64 " %d %s %" PRId64 " %" PRId64 "\n", e->t, e->tid, e->tag, e->a, e->b);
+    }
+    g_trace_n = 0;
+    fflush(g_trace_f);
+}
+
+static void ggml_trace_atexit(void) {
+    pthread_mutex_lock(&g_trace_mu);
+    if (g_trace_f) { ggml_trace_flush_locked(); }
+    pthread_mutex_unlock(&g_trace_mu);
+}
+
+void ggml_trace(const char * tag, int64_t a, int64_t b) {
+    if (g_trace_on == 0) { return; }
+    if (g_trace_on < 0) {
+        pthread_mutex_lock(&g_trace_mu);
+        if (g_trace_on < 0) {
+            const char * path = getenv("GGML_TRACE");
+            g_trace_f = (path && *path) ? fopen(path, "w") : NULL;
+            if (g_trace_f) { atexit(ggml_trace_atexit); }
+            g_trace_on = g_trace_f ? 1 : 0;
+        }
+        pthread_mutex_unlock(&g_trace_mu);
+        if (g_trace_on == 0) { return; }
+    }
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    const int64_t t = (int64_t) ts.tv_sec * 1000000000LL + ts.tv_nsec;
+    const int32_t tid = (int32_t) syscall(SYS_gettid);
+    pthread_mutex_lock(&g_trace_mu);
+    struct ggml_trace_ev * e = &g_trace_buf[g_trace_n++];
+    e->t = t; e->a = a; e->b = b; e->tag = tag; e->tid = tid;
+    if (g_trace_n == GGML_TRACE_N || t - g_trace_last_flush > 2000000000LL) {
+        ggml_trace_flush_locked();
+        g_trace_last_flush = t;
+    }
+    pthread_mutex_unlock(&g_trace_mu);
+}
+#else
+void ggml_trace(const char * tag, int64_t a, int64_t b) { (void) tag; (void) a; (void) b; }
+#endif

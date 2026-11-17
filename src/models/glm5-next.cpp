@@ -206,7 +206,23 @@ ggml_tensor * llama_model_glm5_next::graph::build_kda_conv1d(
 
     ggml_tensor * x_proj = ggml_mul_mat(ctx0, proj_w, x);
     ggml_tensor * x_3d   = ggml_reshape_3d(ctx0, x_proj, d_inner, n_seq_tokens, n_seqs);
-    ggml_tensor * conv_x = ggml_concat(ctx0, conv_state_x, ggml_transpose(ctx0, x_3d), 0);
+
+    // G9: decode-sized batches: conv + SiLU + snapshot planes in one node (LLAMA_GLM5_CONV_STEP = max tokens per sequence)
+    static const int64_t conv_step_max_t = [] { const char * e = getenv("LLAMA_GLM5_CONV_STEP"); return e ? (int64_t) atoll(e) : (int64_t) 0; }();
+    if (conv_step_max_t > 0 && n_seq_tokens <= conv_step_max_t && d_conv >= 2 && d_conv <= 8) {
+        // snapshot planes as build_conv_state_store writes them: slots s < min(n_seq_tokens, K_rs) only. The owner's
+        // version wrote K_rs planes (clamped duplicates for s >= n_seq_tokens) when no carry was active; those slots are
+        // never read (a rollback of k tokens reads slot k < n), and with a carry they hold the first half's planes.
+        const auto *  mctx_cur = inp_rs->mctx;
+        const int64_t kv_head  = mctx_cur->get_head();
+        const int64_t mem_size = mctx_cur->get_size();
+        const int64_t K_rs     = (int64_t) cparams.n_rs_seq + 1;
+        const int64_t n_planes = std::min<int64_t>(K_rs, n_seq_tokens);
+        ggml_tensor * Xstep = ggml_glm5_conv_step(ctx0, x_3d, conv_state_x, ggml_reshape_2d(ctx0, conv_w, d_conv, d_inner), conv_states_all,
+            kv_head * n_embd_r_total + qkv * conv_state_size, mem_size * n_embd_r_total, n_embd_r_total, (int32_t) n_planes, true);
+        return ggml_reshape_4d(ctx0, Xstep, head_dim, n_head_kda, n_seq_tokens, n_seqs);
+    }
+    ggml_tensor * conv_x = ggml_concat(ctx0, conv_state_x, ggml_cont(ctx0, ggml_transpose(ctx0, x_3d)), 0);
 
     build_conv_state_store(inp_rs, conv_states_all, conv_x, d_conv - 1,
         ggml_row_size(conv_states_all->type, qkv * conv_state_size));
@@ -248,6 +264,8 @@ public:
         // The scatter mask shape follows n_kv.
         res &= n_kv              == idx->get_n_kv();
         res &= n_new             == std::max(mctx->get_n_kpool_new(), 1u);
+        // the in-place read of the pooled keys is baked into the graph
+        res &= strided           == (fused_lid && mctx->get_kpool_strided());
 
         return res;
     }
@@ -256,6 +274,7 @@ public:
     ggml_tensor * pool_cells    = nullptr; // I32     [n_pool]         cell caching each pool's pooled key
     ggml_tensor * pool_idxs     = nullptr; // I32     [kpool, n_pool]  member cells per pool, n_kv sentinel for the padded pools
     ggml_tensor * pool_mask     = nullptr; // F32/F16 [n_pool, n_tokens]
+    std::vector<ggml_tensor *> pool_mask_views; // GLM5N_LID_CHUNK slices, shared by every layer of this graph
     ggml_tensor * tail_idxs     = nullptr; // I32     [kpool - 1, n_tokens]
     ggml_tensor * sel_mask      = nullptr; // F32     [n_sel, 1, 1, n_tokens] 0 for live selection slots, -inf for dead ones
     // n_new is never below 1, see build_inp_kpool
@@ -267,7 +286,11 @@ public:
     uint32_t n_new = 0;
     uint32_t n_sel = 0;
     uint32_t n_kv  = 0;
+    bool fused_lid = false;
+    bool strided   = false; // the indexer reads the pooled keys in place, see get_kpool_strided
 };
+
+static int glm5n_sel_mode(); // GLM5N_SEL_FA, defined with build_kpool_select
 
 llama_model_glm5_next::llm_graph_input_kpool * llama_model_glm5_next::graph::build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb) {
     const auto * mctx_idx = mctx_hyb->get_idx();
@@ -278,7 +301,15 @@ llama_model_glm5_next::llm_graph_input_kpool * llama_model_glm5_next::graph::bui
     const uint32_t n_kv   = mctx_idx->get_n_kv();
     // a ubatch that completes no pool still builds one dummy entry, so the graph does not
     // change shape every kpool tokens
-    const uint32_t n_new = std::max(mctx_hyb->get_n_kpool_new(), 1u);
+    uint32_t n_new = std::max(mctx_hyb->get_n_kpool_new(), 1u);
+    // 7 Nov 2026: the reservation context counts every pool of the cache as new (131,072 at 2 x 256K), which sized the
+    // pooling ops (GET_ROWS [256, 524288] 512 MiB, SOFT_MAX / ADD / CONT 256 MiB each) for a case a real ubatch never
+    // reaches: a ubatch completes at most n_tokens/kpool + 1 pools per sequence (the same bound the runtime pads to).
+    // ggml-alloc still grows the buffer if one ever needs more. GLM5N_KPOOL_RESERVE_FULL=1 keeps the full reservation.
+    static const bool reserve_full = [] { const char * e = getenv("GLM5N_KPOOL_RESERVE_FULL"); return e && atoi(e) != 0; }();
+    if (mctx_hyb->get_kpool_reserve() && !reserve_full) {
+        n_new = std::min<uint32_t>(n_new, std::max<uint32_t>(1u, (uint32_t) n_tokens / (uint32_t) kpool + cparams.n_seq_max));
+    }
 
     // the fused lightning indexer wants an f16 mask
     const auto type_mask = cparams.fused_lid ? GGML_TYPE_F16 : GGML_TYPE_F32;
@@ -301,6 +332,10 @@ llama_model_glm5_next::llm_graph_input_kpool * llama_model_glm5_next::graph::bui
     ggml_build_forward_expand(gf, inp->tail_idxs);
 
     inp->n_kv = n_kv;
+    // GGML_KPOOL_GATHER=1 keeps the per-token gather (A/B and fallback)
+    static const bool gather_forced = getenv("GGML_KPOOL_GATHER") != nullptr && atoi(getenv("GGML_KPOOL_GATHER")) != 0;
+    inp->fused_lid = cparams.fused_lid && !gather_forced;
+    inp->strided   = inp->fused_lid && mctx_hyb->get_kpool_strided();
 
     // selection width: the top pools plus the optional tail, also the sparse attention bound
     {
@@ -309,7 +344,8 @@ llama_model_glm5_next::llm_graph_input_kpool * llama_model_glm5_next::graph::bui
         inp->n_sel = (uint32_t) n_sel;
 
         // the scatter maps the dead slots of this mask to dump rows, the fused mask op reads liveness from the scores instead
-        if (!cparams.fused_top_k_mask) {
+        // (GLM5N_SEL_FA != 0 also needs it: the live flags of the index list)
+        if (!cparams.fused_top_k_mask || glm5n_sel_mode() != 0) {
             inp->sel_mask = ggml_new_tensor_4d(ctx0, GGML_TYPE_F32, n_sel, 1, 1, n_tokens);
             ggml_set_input(inp->sel_mask);
             // set_input_kpool always fills the mask, so it stays allocated in every graph
@@ -443,6 +479,19 @@ llama_model_glm5_next::graph::build_hc_pre(
 
     GGML_ASSERT(hc == 4);
     GGML_ASSERT(hc_fn->ne[1] == hc_mix_dim);
+
+    // G9: rms norm + mixes + pre / post / comb in one node (LLAMA_DSV4_HC_MIX=1); pre | post | comb are views of it
+    static const bool hc_mix_on = [] { const char * e = getenv("LLAMA_DSV4_HC_MIX"); return e && atoi(e) != 0; }();
+    if (hc_mix_on && hc_fn->type == GGML_TYPE_Q8_0 && ggml_is_contiguous(x) && cparams.fused_dsv4_hc_pre && cparams.fused_dsv4_hc_post) {
+        ggml_tensor * mix = ggml_dsv4_hc_mix(ctx0, x, hc_fn, hc_scale, hc_base, norm_rms_eps, hparams.dsv4_hc_eps,
+                (int32_t) hparams.dsv4_hc_sinkhorn_iters);
+        cb(mix, "hc_mix", il);
+        const size_t es = ggml_element_size(mix);
+        ggml_tensor * pre_v = ggml_view_2d(ctx0, mix, hc, nt, hc*es, 0);
+        ggml_tensor * post_v = ggml_view_2d(ctx0, mix, hc, nt, hc*es, hc*nt*es);
+        ggml_tensor * comb_v = ggml_view_3d(ctx0, mix, hc, hc, nt, hc*es, hc*hc*es, 2*hc*nt*es);
+        return { build_hc_pre(x, pre_v, il), post_v, comb_v };
+    }
 
     ggml_tensor * flat = ggml_reshape_2d(ctx0, x, hc_dim, nt);
     ggml_tensor * flat_norm = ggml_rms_norm(ctx0, flat, norm_rms_eps);
@@ -801,6 +850,31 @@ ggml_tensor * llama_model_glm5_next::graph::build_kda_layer(
     ggml_tensor * conv_states_all = mctx_cur->get_r_l(il);
     ggml_tensor * conv_state_all  = build_rs(inp_rs, conv_states_all, hparams.n_embd_r(), n_seqs);
 
+    const int64_t kv_head  = mctx_cur->get_head();
+    const int64_t mem_size = mctx_cur->get_size();
+    const int64_t K_rs     = (int64_t) cparams.n_rs_seq + 1;
+
+    // G8: second half of a batch cut in two: the planes "s tokens back" for s >= n_seq_tokens lie in the first half;
+    // they are its planes s - n_seq_tokens. Move them (highest first, a source is never overwritten before it is read)
+    // before this graph writes its own planes s < n_seq_tokens.
+    const bool rs_carry = ubatch.rs_carry != 0 && K_rs > 1;
+    if (rs_carry) {
+        ggml_tensor * ssm_all = mctx_cur->get_s_l(il);
+        for (int64_t s = K_rs - 1; s >= n_seq_tokens; --s) {
+            const int64_t s_src = s - n_seq_tokens;
+            ggml_build_forward_expand(gf, ggml_cpy(ctx0,
+                ggml_view_2d(ctx0, conv_states_all, hparams.n_embd_r(), n_seqs, conv_states_all->nb[1],
+                    (s_src * mem_size + kv_head) * conv_states_all->nb[1]),
+                ggml_view_2d(ctx0, conv_states_all, hparams.n_embd_r(), n_seqs, conv_states_all->nb[1],
+                    (s     * mem_size + kv_head) * conv_states_all->nb[1])));
+            ggml_build_forward_expand(gf, ggml_cpy(ctx0,
+                ggml_view_2d(ctx0, ssm_all, hparams.n_embd_s(), n_seqs, ssm_all->nb[1],
+                    (s_src * mem_size + kv_head) * ssm_all->nb[1]),
+                ggml_view_2d(ctx0, ssm_all, hparams.n_embd_s(), n_seqs, ssm_all->nb[1],
+                    (s     * mem_size + kv_head) * ssm_all->nb[1])));
+        }
+    }
+
     ggml_tensor * Qcur = build_kda_conv1d(inp_rs, conv_states_all, conv_state_all, 0, cur, layer.wq, layer.ssm_q_conv, d_conv, head_dim, n_head_kda, n_seq_tokens, n_seqs);
     ggml_tensor * Kcur = build_kda_conv1d(inp_rs, conv_states_all, conv_state_all, 1, cur, layer.wk, layer.ssm_k_conv, d_conv, head_dim, n_head_kda, n_seq_tokens, n_seqs);
     ggml_tensor * Vcur = build_kda_conv1d(inp_rs, conv_states_all, conv_state_all, 2, cur, layer.wv, layer.ssm_v_conv, d_conv, head_dim, n_head_kda, n_seq_tokens, n_seqs);
@@ -867,6 +941,19 @@ ggml_tensor * llama_model_glm5_next::graph::build_kda_layer(
 
 // Scores pools of kpool consecutive tokens, expands the selected pools and the incomplete tail into an additive mask
 
+// GLM5N_SEL_FA=1 (7 Nov 2026): give the attention the selection as an index list (ggml_flash_attn_ext_set_sel; the Vulkan
+// sparse FA builds its ascending per-token list from it) instead of a dense [n_kv + n_sel, n_tokens] mask: no -inf fill /
+// REPEAT, no scatter, no causal mask (its upload goes too). ~2-3 GiB less compute buffer per GPU at 2 x 256K.
+// GLM5N_SEL_FA=2: debug, the dense mask as before plus the index list on the same FA node; the Vulkan backend builds both
+// sparse lists and counts the rows where they differ (the attention uses the dense one).
+static int glm5n_sel_mode() {
+    static const int m = [] { const char * e = getenv("GLM5N_SEL_FA"); return e ? atoi(e) : 0; }();
+    return m;
+}
+static bool glm5n_sel_fa() {
+    return glm5n_sel_mode() == 1;
+}
+
 ggml_tensor * llama_model_glm5_next::graph::build_kpool_select(
         ggml_tensor * cur, ggml_tensor * qr, const llama_layer & layer,
         const llama_memory_hybrid_idx_context * mctx_hyb, llm_graph_input_kpool * inp_kpool, int il) {
@@ -923,9 +1010,16 @@ ggml_tensor * llama_model_glm5_next::graph::build_kpool_select(
 
     // scatter the fresh pooled keys into their rep rows, then gather all n_pool of them by cell:
     // the older pools come from the rows earlier ubatches wrote
-    ggml_build_forward_expand(gf, kpool_cache.scatter_pooled(pooled_new, inp_kpool->new_pool_rep));
-    ggml_tensor * pooled = kpool_cache.gather_pooled(inp_kpool->pool_cells);
-    pooled = ggml_reshape_3d(ctx0, pooled, n_embd_indexer, 1, n_pool);
+    ggml_tensor * written = kpool_cache.scatter_pooled(pooled_new, inp_kpool->new_pool_rep);
+    ggml_build_forward_expand(gf, written);
+    ggml_tensor * pooled = nullptr;
+    if (inp_kpool->strided) {
+        // read in place (f16, no copy); viewing the scatter result orders the read after the fresh keys are written
+        pooled = kpool_cache.view_pooled_strided(written, inp_kpool->kpool, n_pool);
+    } else {
+        pooled = kpool_cache.gather_pooled(inp_kpool->pool_cells);
+        pooled = ggml_reshape_3d(ctx0, pooled, n_embd_indexer, 1, n_pool);
+    }
     cb(pooled, "indexer_pool_k", il);
 
     ggml_tensor * sel_idx = nullptr;
@@ -934,8 +1028,46 @@ ggml_tensor * llama_model_glm5_next::graph::build_kpool_select(
         weights = ggml_scale(ctx0, weights, 1.0f / sqrtf(float(n_embd_indexer * n_indexer_head)));
         cb(weights, "indexer_weights", il);
 
+        // GLM5N_LID_CHUNK=<tokens> (7 Nov 2026): score and select in token slices; every token's score row and top-k are
+        // independent, so the result is the same, and only one slice of the f32 [n_pool, n_tokens] score is alive
+        // (1 GiB per GPU at 2 x 256K with 2048-token ubatches -> 256 MiB with 512-token slices).
+        static const int64_t lid_chunk = [] { const char * e = getenv("GLM5N_LID_CHUNK"); return e ? (int64_t) atoll(e) : (int64_t) 0; }();
+        const int64_t n_top_pool_c = std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool);
+        ggml_tensor * top_k_chunked = nullptr;
+        if (cparams.fused_lid && lid_chunk > 0 && n_tokens > lid_chunk) {
+            for (int64_t t0 = 0; t0 < n_tokens; t0 += lid_chunk) {
+                const int64_t nt = std::min<int64_t>(lid_chunk, n_tokens - t0);
+                ggml_tensor * q_c = ggml_view_3d(ctx0, iq, iq->ne[0], iq->ne[1], nt, iq->nb[1], iq->nb[2], t0*iq->nb[2]);
+                ggml_tensor * w_c = ggml_view_2d(ctx0, weights, weights->ne[0], nt, weights->nb[1], t0*weights->nb[1]);
+                // one view per slice for the whole graph: the scheduler copies each distinct view of this host input to the
+                // GPU, so per-layer views made 10 copies per slice (10 GiB on the Radeon at 1 x 1M)
+                auto & mv_cache = inp_kpool->pool_mask_views;
+                const size_t ci = (size_t) (t0 / lid_chunk);
+                if (mv_cache.size() <= ci) {
+                    mv_cache.resize(ci + 1, nullptr);
+                }
+                if (mv_cache[ci] == nullptr) {
+                    mv_cache[ci] = ggml_view_2d(ctx0, inp_kpool->pool_mask, inp_kpool->pool_mask->ne[0], nt,
+                                                inp_kpool->pool_mask->nb[1], t0*inp_kpool->pool_mask->nb[1]);
+                }
+                ggml_tensor * m_c = mv_cache[ci];
+                ggml_tensor * s_c = ggml_lightning_indexer(ctx0, q_c, pooled, w_c, m_c);
+                res->add_fused_node({LLM_FUSED_OP_LIGHTNING_INDEXER, s_c, il});
+                cb(s_c, "indexer_score", il);
+                ggml_tensor * tk = ggml_top_k(ctx0, s_c, n_top_pool_c); // [n_top_pool, nt], UNORDERED
+                ggml_tensor * ss = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, s_c, 1, n_pool, nt), tk);
+                ggml_tensor * so = ggml_argsort(ctx0, ggml_reshape_2d(ctx0, ss, n_top_pool_c, nt), GGML_SORT_ORDER_DESC);
+                ggml_tensor * tf = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, ggml_cast(ctx0, tk, GGML_TYPE_F32), 1, n_top_pool_c, nt), so);
+                tf = ggml_reshape_2d(ctx0, tf, n_top_pool_c, nt);
+                top_k_chunked = top_k_chunked ? ggml_concat(ctx0, top_k_chunked, tf, 1) : tf;
+            }
+            top_k_chunked = ggml_cast(ctx0, ggml_cont(ctx0, top_k_chunked), GGML_TYPE_I32);
+        }
+
         ggml_tensor * score = nullptr;
-        if (cparams.fused_lid) {
+        if (top_k_chunked) {
+            // scored and selected above
+        } else if (cparams.fused_lid) {
             score = ggml_lightning_indexer(ctx0, iq, pooled, weights, inp_kpool->pool_mask);
             res->add_fused_node({LLM_FUSED_OP_LIGHTNING_INDEXER, score, il});
         } else {
@@ -950,14 +1082,19 @@ ggml_tensor * llama_model_glm5_next::graph::build_kpool_select(
             score = ggml_cont(ctx0, ggml_permute(ctx0, score, 2, 1, 0, 3)); // [n_pool, n_tokens, 1]
             score = ggml_add(ctx0, score, inp_kpool->pool_mask);
         }
+        const int64_t n_top_pool = n_top_pool_c;
+        ggml_tensor * top_k = nullptr;
+        if (top_k_chunked) {
+            top_k = top_k_chunked;
+        } else {
         cb(score, "indexer_score", il);
 
-        const int64_t n_top_pool = std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool);
-        ggml_tensor * top_k = ggml_top_k(ctx0, score, n_top_pool); // [n_top_pool, n_tokens], UNORDERED
+        top_k = ggml_top_k(ctx0, score, n_top_pool); // [n_top_pool, n_tokens], UNORDERED
 
         // keep the cells of the live picked pools and the tail, -inf elsewhere
         // all retained cells are in the token's sequence, so the kq_mask is not needed
-        if (cparams.fused_top_k_mask) {
+        // (GLM5N_SEL_FA != 0 needs the index list and the live flags, so it takes the unfused path)
+        if (cparams.fused_top_k_mask && glm5n_sel_mode() == 0) {
             ggml_tensor * tail = hparams.indexer_kpool_select_tail ? inp_kpool->tail_idxs : nullptr;
             GGML_ASSERT(kpool*n_top_pool + (tail ? tail->ne[0] : 0) == (int64_t) inp_kpool->n_sel);
 
@@ -977,6 +1114,7 @@ ggml_tensor * llama_model_glm5_next::graph::build_kpool_select(
         top_k = ggml_get_rows(ctx0,
                 ggml_reshape_3d(ctx0, ggml_cast(ctx0, top_k, GGML_TYPE_F32), 1, n_top_pool, n_tokens), sel_order);
         top_k = ggml_cast(ctx0, ggml_cont(ctx0, ggml_reshape_2d(ctx0, top_k, n_top_pool, n_tokens)), GGML_TYPE_I32);
+        }
         cb(top_k, "indexer_top_k", il);
 
         sel_idx = ggml_get_rows(ctx0, inp_kpool->pool_idxs,
@@ -992,6 +1130,18 @@ ggml_tensor * llama_model_glm5_next::graph::build_kpool_select(
     GGML_ASSERT(n_sel == (int64_t) inp_kpool->n_sel);
 
     ggml_build_forward_expand(gf, sel_idx);
+
+    if (glm5n_sel_fa()) {
+        GGML_ASSERT(inp_kpool->sel_mask && inp_kpool->sel_mask->ne[0] == n_sel && inp_kpool->sel_mask->ne[3] == n_tokens);
+        if (!ggml_is_contiguous(sel_idx)) {
+            sel_idx = ggml_cont(ctx0, sel_idx);
+        }
+        cb(sel_idx, "indexer_sel_idx", il);
+        return sel_idx; // [n_sel, n_tokens] I32; the live flags are inp_kpool->sel_mask
+    }
+    if (glm5n_sel_mode() == 2) {
+        fa_cmp_sel = ggml_is_contiguous(sel_idx) ? sel_idx : ggml_cont(ctx0, sel_idx);
+    }
 
     ggml_tensor * mask_all = ggml_new_tensor_4d(ctx0, type_mask, n_kv + n_sel, 1, 1, 1);
     mask_all = ggml_fill(ctx0, mask_all, -INFINITY);
@@ -1064,9 +1214,12 @@ llama_model_glm5_next::graph::build_dsa_layer(
         sel = build_kpool_select(cur, qr, layer, mctx_hyb, inp_kpool, il);
 
         // the selection replaces the kq_mask: split it into the streams of the K view
-        const int64_t n_stream = k->ne[3];
-        GGML_ASSERT(sel->ne[0] == k->ne[2] && sel->ne[1] % n_stream == 0);
-        sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], sel->ne[1]/n_stream, 1, n_stream);
+        // (GLM5N_SEL_FA=1: sel is the [n_sel, n_tokens] index list, which the FA op takes as is)
+        if (!glm5n_sel_fa()) {
+            const int64_t n_stream = k->ne[3];
+            GGML_ASSERT(sel->ne[0] == k->ne[2] && sel->ne[1] % n_stream == 0);
+            sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], sel->ne[1]/n_stream, 1, n_stream);
+        }
     } else {
         GGML_ASSERT(sel != nullptr && "shared indexer layer must follow a full indexer layer");
     }
@@ -1075,9 +1228,31 @@ llama_model_glm5_next::graph::build_dsa_layer(
     ggml_build_forward_expand(gf, kv_cmpr);
     ggml_build_forward_expand(gf, mctx_mla->cpy_k(ctx0, kv_cmpr, inp_attn->get_k_idxs(), il));
 
-    cb(sel, "kq_mask_dsa", il);
+    ggml_tensor * mask = nullptr;
+    if (glm5n_sel_fa()) {
+        // index-list selection: sel is [n_sel, n_tokens] I32, the live flags (0 / -inf) come from the kpool input
+        fa_sel_idx  = sel;
+        // copied to a device tensor (GLM5N_SEL_LIVE_COPY, default on): the FA nodes run late in the graph, and reading the
+        // host input there raced with the next ubatch writing it (index-list runs differed from themselves 7x more than dense)
+        static const bool live_copy = [] { const char * e = getenv("GLM5N_SEL_LIVE_COPY"); return !e || atoi(e) != 0; }();
+        fa_sel_live = ggml_reshape_2d(ctx0, inp_kpool->sel_mask, inp_kpool->sel_mask->ne[0], n_tokens);
+        if (live_copy) {
+            fa_sel_live = ggml_cont(ctx0, ggml_scale(ctx0, fa_sel_live, 1.0f));
+        }
+    } else {
+        // The scatter selection already includes the causal mask.
+        mask = sel;
+        cb(mask, "kq_mask_dsa", il);
+        if (glm5n_sel_mode() == 2) {
+            GGML_ASSERT(fa_cmp_sel != nullptr);
+            fa_sel_idx  = fa_cmp_sel;
+            fa_sel_live = ggml_reshape_2d(ctx0, inp_kpool->sel_mask, inp_kpool->sel_mask->ne[0], n_tokens);
+        }
+    }
 
-    ggml_tensor * out = build_attn_mha(q_absorbed, k, v, nullptr, sel, nullptr, nullptr, layer.wv_b, inp_kpool->n_sel, kq_scale, il);
+    ggml_tensor * out = build_attn_mha(q_absorbed, k, v, nullptr, mask, nullptr, nullptr, layer.wv_b, inp_kpool->n_sel, kq_scale, il);
+    fa_sel_idx  = nullptr;
+    fa_sel_live = nullptr;
     cb(out, "kqv_out", il);
 
     out = ggml_mul_mat(ctx0, layer.wo, out);

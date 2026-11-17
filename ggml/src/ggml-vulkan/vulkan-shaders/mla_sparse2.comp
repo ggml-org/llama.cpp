@@ -1,0 +1,606 @@
+#version 450
+
+// Sparse MLA attention on cooperative matrices, v2 (29 Oct 2026, GLM-5.3 on Intel Xe; tile sizes from the device).
+// v1 ran one hardware thread per EU at decode (33-64 workgroups), so the matrix units waited on memory. v2 gives every
+// subgroup its own work item and its own shared-memory slot (no workgroup barriers) and launches 500-1000+ subgroups
+// per token; the sparse list is built by 64 workgroups per row instead of one.
+//   MLA_PHASE 10: count the selected (finite-mask) keys per row segment          grid (NSEG, rows)
+//   MLA_PHASE 11: write each segment's indices at its prefix offset, pad with -1   grid (NSEG, rows)
+//   MLA_PHASE 0:  Qh = f16(scale * Q); mv[t][j] = mask at the j-th selected key  grid (H, Nc)
+//   MLA_PHASE 1:  S = Qh . K[idx]^T          subgroup = 8 keys x HQ heads        grid (tasks / NSG, Nc)
+//   MLA_PHASE 2:  P = softmax(S + mv), f16                                       grid (H, Nc)
+//   MLA_PHASE 3:  O = P . V[idx]             subgroup = 16 heads x 32 columns x one key split
+//   MLA_PHASE 4:  O = sum of phase 3's key-split partials
+
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_ballot : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#if MLA_PHASE == 1 || MLA_PHASE == 3 || MLA_PHASE == 21 || MLA_PHASE == 23
+#extension GL_KHR_memory_scope_semantics : enable
+#extension GL_KHR_cooperative_matrix : enable
+#endif
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+layout (constant_id = 0) const uint WG  = 32;
+layout (constant_id = 1) const uint SG  = 8;    // subgroup size (required at pipeline creation)
+layout (constant_id = 2) const uint TM  = 8;
+layout (constant_id = 3) const uint TN  = 8;
+layout (constant_id = 4) const uint TK  = 16;
+layout (constant_id = 5) const uint H   = 64;   // query heads on the latent KV head
+layout (constant_id = 6) const uint HQ  = 16;   // phase 1: heads per subgroup (multiple of TM)
+layout (constant_id = 7) const uint DBG = 0;    // timing only (wrong results): 1 no DPAS, 2 no K/V loads, 4 no Q/P loads, 8 no stores
+layout (constant_id = 8) const uint DSPL = 1;   // phase 21: subgroups sharing one task's depth (partials summed in shared memory)
+
+layout (push_constant) uniform parameter {
+    uint N;         // tokens in this chunk (phases 0-4) / rows (10, 11)
+    uint t0;        // first token of the chunk
+    uint n_kv;      // length of each token's sparse list (n_kv_max)
+    uint n_kv_pad;  // n_kv rounded up to 64
+    uint hsk;
+    uint hsv;
+    uint q_tok;     // Q strides in floats
+    uint q_head;
+    uint k_row;     // K / V row strides in f16 elements
+    uint v_row;
+    uint m_row;     // mask row stride in f16 elements
+    uint ks;        // key splits in phase 3
+    uint qh_off;    // scratch offsets in f32 units
+    uint mv_off;
+    uint s_off;
+    uint p_off;
+    uint o_off;
+    uint c_off;     // compaction counts
+    uint kv;        // full mask row length (10, 11)
+    uint nseg;
+    float scale;
+} p;
+
+const uint NSG = WG / SG;
+#define NEG_INF uintBitsToFloat(0xff800000u)
+
+#if MLA_PHASE == 10 || MLA_PHASE == 11
+layout (binding = 0) readonly buffer M  {float16_t data_m[];};
+layout (binding = 1) buffer IX {int data_ix[];};
+layout (binding = 2) buffer CN {uint data_cn[];};
+
+shared uint sgcnt[NSG];
+
+bool sel(uint row, uint k) {
+    const float v = float(data_m[row * p.m_row + k]);
+    return !isinf(v) && !isnan(v);
+}
+
+void main() {
+    const uint seg = gl_WorkGroupID.x, row = gl_WorkGroupID.y;
+    const uint tid = gl_LocalInvocationIndex, sg = gl_SubgroupID;
+    const uint L  = (p.kv + p.nseg - 1) / p.nseg;
+    const uint k0 = min(seg * L, p.kv), k1 = min(k0 + L, p.kv);
+#if MLA_PHASE == 10
+    uint c = 0;
+    for (uint k = k0 + tid; k < k1; k += WG) {
+        c += sel(row, k) ? 1u : 0u;
+    }
+    c = subgroupAdd(c);
+    if (subgroupElect()) sgcnt[sg] = c;
+    barrier();
+    if (tid == 0) {
+        uint t = 0;
+        for (uint s = 0; s < NSG; s++) t += sgcnt[s];
+        data_cn[p.c_off + row * p.nseg + seg] = t;
+    }
+#else
+    // base = selected keys in the earlier segments; total for the padding
+    uint base = 0, total = 0;
+    for (uint s = 0; s < p.nseg; s++) {
+        const uint c = data_cn[p.c_off + row * p.nseg + s];
+        base  += s < seg ? c : 0u;
+        total += c;
+    }
+    uint run = base;
+    for (uint kb = k0; kb < k1 && run < p.n_kv; kb += WG) {
+        const uint k = kb + tid;
+        const bool s = k < k1 && sel(row, k);
+        const uvec4 bal = subgroupBallot(s);
+        if (subgroupElect()) sgcnt[sg] = subgroupBallotBitCount(bal);
+        barrier();
+        uint pre = 0, tot = 0;
+        for (uint j = 0; j < NSG; j++) {
+            pre += j < sg ? sgcnt[j] : 0u;
+            tot += sgcnt[j];
+        }
+        const uint pos = run + pre + subgroupBallotExclusiveBitCount(bal);
+        if (s && pos < p.n_kv) {
+            data_ix[row * p.n_kv + pos] = int(k);
+        }
+        run += tot;
+        barrier();
+    }
+    if (seg == p.nseg - 1) {
+        for (uint j = min(total, p.n_kv) + tid; j < p.n_kv; j += WG) {
+            data_ix[row * p.n_kv + j] = -1;
+        }
+    }
+#endif
+}
+#endif
+
+#if MLA_PHASE == 0
+layout (binding = 0) readonly buffer QV4 {vec4 data_qv4[];};
+layout (binding = 1) readonly buffer IX  {int data_ix[];};
+layout (binding = 2) readonly buffer M   {float16_t data_m[];};
+layout (binding = 3) writeonly buffer SH {f16vec4 data_sh4[];};
+layout (binding = 3) writeonly buffer SF {float data_sf[];};
+
+void main() {
+    const uint h = gl_WorkGroupID.x, t = gl_WorkGroupID.y, tid = gl_LocalInvocationIndex;
+    const uint tg = p.t0 + t;
+    for (uint c4 = tid; c4 < p.hsk / 4; c4 += WG) {
+        const vec4 q = data_qv4[(tg * p.q_tok + h * p.q_head) / 4 + c4] * p.scale;
+        data_sh4[(2 * p.qh_off + (t * H + h) * p.hsk) / 4 + c4] = f16vec4(q);
+    }
+    // this head's share of the mask row at the selected keys
+    const uint per = p.n_kv_pad / H;
+    for (uint j = h * per + tid; j < (h + 1) * per; j += WG) {
+        float v = NEG_INF;
+        if (j < p.n_kv) {
+            const int ix = data_ix[tg * p.n_kv + j];
+            if (ix >= 0) v = float(data_m[tg * p.m_row + uint(ix)]);
+        }
+        data_sf[p.mv_off + t * p.n_kv_pad + j] = v;
+    }
+}
+#endif
+
+#if MLA_PHASE == 1
+layout (binding = 0) readonly buffer QH4 {f16vec4 data_qh4[];};
+layout (binding = 1) readonly buffer K   {f16vec4 data_kv4[];};
+layout (binding = 2) readonly buffer IX  {int data_ix[];};
+layout (binding = 3) writeonly buffer SC {float data_sc[];};
+
+// workgroup = NSG 8-key tiles (one per subgroup) x HQ heads: Q (HQ x DK) staged once for the workgroup, each subgroup
+// gathers its own 8 keys. ANV loads cooperative matrices from global memory element by element, so every operand goes
+// through shared memory, filled with 8-byte loads. DG2 has 128 registers per SIMD8 thread: keep few values live.
+const uint DK  = 64;
+const uint LDK = DK + 8;
+shared float16_t Qs[HQ * LDK];
+shared float16_t Ks[NSG * 8 * LDK];
+
+void main() {
+    const uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID, tid = gl_LocalInvocationIndex;
+    const uint t  = gl_WorkGroupID.y;
+    const uint tg = p.t0 + t;
+    const uint ngroups = H / HQ;
+    const uint kg = gl_WorkGroupID.x / ngroups, hq = gl_WorkGroupID.x % ngroups;
+    const uint kt = kg * NSG + sg;                 // this subgroup's 8-key tile
+    const bool live = kt * 8 < p.n_kv_pad;
+    const uint MT = HQ / TM;
+    const uint sbase = sg * 8 * LDK;
+
+    coopmat<float, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator> acc[MT];
+    [[unroll]] for (uint m = 0; m < MT; m++) {
+        acc[m] = coopmat<float, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator>(0.0f);
+    }
+    // key row of this lane (lanes 0-7; wider subgroups split each row)
+    const uint LPR = SG / 8;                       // lanes per key row
+    const uint r   = lane / LPR, part = lane % LPR;
+    const uint j   = kt * 8 + r;
+    const int  ix  = live && j < p.n_kv ? data_ix[tg * p.n_kv + j] : -1;
+    const uint krow = ix >= 0 ? uint(ix) * p.k_row / 4 : 0;
+    const uint qrow0 = (2 * p.qh_off + (t * H + hq * HQ) * p.hsk) / 4;
+    for (uint d0 = 0; d0 < p.hsk; d0 += DK) {
+        barrier();
+        [[dont_unroll]] for (uint e = tid; e < HQ * (DK / 4); e += WG) {
+            const uint h = e / (DK / 4), c4 = e % (DK / 4);
+            const f16vec4 q = data_qh4[qrow0 + (h * p.hsk + d0) / 4 + c4];
+            const uint o = h * LDK + c4 * 4;
+            Qs[o] = q.x; Qs[o + 1] = q.y; Qs[o + 2] = q.z; Qs[o + 3] = q.w;
+        }
+        [[dont_unroll]] for (uint c4 = part; c4 < DK / 4; c4 += LPR) {
+            const f16vec4 kv = ix >= 0 ? data_kv4[krow + d0 / 4 + c4] : f16vec4(0.0hf);
+            const uint o = sbase + r * LDK + c4 * 4;
+            Ks[o] = kv.x; Ks[o + 1] = kv.y; Ks[o + 2] = kv.z; Ks[o + 3] = kv.w;
+        }
+        barrier();
+        if (live) {
+            [[dont_unroll]] for (uint kk = 0; kk < DK; kk += TK) {
+                coopmat<float16_t, gl_ScopeSubgroup, TK, TN, gl_MatrixUseB> b;
+                coopMatLoad(b, Ks, sbase + kk, LDK, gl_CooperativeMatrixLayoutColumnMajor);
+                [[unroll]] for (uint m = 0; m < MT; m++) {
+                    coopmat<float16_t, gl_ScopeSubgroup, TM, TK, gl_MatrixUseA> a;
+                    coopMatLoad(a, Qs, m * TM * LDK + kk, LDK, gl_CooperativeMatrixLayoutRowMajor);
+                    acc[m] = coopMatMulAdd(a, b, acc[m]);
+                }
+            }
+        }
+    }
+    if (live) {
+        [[unroll]] for (uint m = 0; m < MT; m++) {
+            coopMatStore(acc[m], data_sc, p.s_off + (t * H + hq * HQ + m * TM) * p.n_kv_pad + kt * 8, p.n_kv_pad,
+                         gl_CooperativeMatrixLayoutRowMajor);
+        }
+    }
+}
+#endif
+
+#if MLA_PHASE == 2
+layout (binding = 0) readonly buffer SC  {float data_sc[];};
+layout (binding = 1) writeonly buffer PB {float16_t data_p[];};
+
+shared float rm[NSG];
+shared float rl[NSG];
+
+void main() {
+    const uint h = gl_WorkGroupID.x, t = gl_WorkGroupID.y;
+    const uint tid = gl_LocalInvocationIndex, sg = gl_SubgroupID;
+    const uint srow = p.s_off + (t * H + h) * p.n_kv_pad;
+    const uint mrow = p.mv_off + t * p.n_kv_pad;
+    float m = NEG_INF, l = 0.0;
+    for (uint j = tid; j < p.n_kv_pad; j += WG) {
+        const float s = data_sc[srow + j] + data_sc[mrow + j];
+        if (s > m) { l = l * exp(m - s) + 1.0; m = s; } else if (!isinf(s)) { l += exp(s - m); }
+    }
+    float M = subgroupMax(m);
+    float Lsum = subgroupAdd(isinf(m) ? 0.0 : l * exp(m - M));
+    if (subgroupElect()) { rm[sg] = M; rl[sg] = Lsum; }
+    barrier();
+    M = NEG_INF;
+    for (uint s = 0; s < NSG; s++) M = max(M, rm[s]);
+    Lsum = 0.0;
+    for (uint s = 0; s < NSG; s++) Lsum += isinf(rm[s]) ? 0.0 : rl[s] * exp(rm[s] - M);
+    const float inv = (Lsum > 0.0 && !isinf(M)) ? 1.0 / Lsum : 0.0;
+    const uint prow = 2 * p.p_off + (t * H + h) * p.n_kv_pad;
+    for (uint j = tid; j < p.n_kv_pad; j += WG) {
+        const float s = data_sc[srow + j] + data_sc[mrow + j];
+        data_p[prow + j] = float16_t(isinf(s) ? 0.0 : exp(s - M) * inv);
+    }
+}
+#endif
+
+#if MLA_PHASE == 3
+layout (binding = 0) readonly buffer PB4 {f16vec4 data_p4[];};
+layout (binding = 1) readonly buffer V   {f16vec4 data_vv4[];};
+layout (binding = 2) readonly buffer IX  {int data_ix[];};
+layout (binding = 3) writeonly buffer O  {float data_o[];};
+
+// workgroup = CW columns x one key split; subgroup = 16 heads (NSG = H / 16). The gathered V block is shared by the
+// workgroup, each subgroup stages its own P rows; all operands through shared memory (see phase 1). 2 x 2 tiles per
+// subgroup so the accumulators fit DG2's registers.
+const uint BKV = 64;          // keys per block
+const uint CW  = 16;          // columns per workgroup
+const uint LDV = CW + 8;
+const uint LDP = BKV + 8;
+shared float16_t Vs[BKV * LDV];
+shared float16_t Ps[NSG * 16 * LDP];
+
+void main() {
+    const uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID, tid = gl_LocalInvocationIndex;
+    const uint t  = gl_WorkGroupID.y;
+    const uint tg = p.t0 + t;
+    const uint ncb = p.hsv / CW;
+    const uint cb  = gl_WorkGroupID.x % ncb;
+    const uint ksi = gl_WorkGroupID.x / ncb;
+    const uint hg  = sg;
+    const uint c0 = cb * CW;
+    const uint pbase = sg * 16 * LDP;
+
+    const uint nblk = p.n_kv_pad / BKV;
+    const uint per  = (nblk + p.ks - 1) / p.ks;
+    const uint b0   = min(ksi * per, nblk), b1 = min(b0 + per, nblk);
+
+    const uint NT = CW / TN;
+    coopmat<float, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator> acc[2][NT];
+    [[unroll]] for (uint m = 0; m < 2; m++) {
+        [[unroll]] for (uint n = 0; n < NT; n++) {
+            acc[m][n] = coopmat<float, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator>(0.0f);
+        }
+    }
+    const uint prow0 = (2 * p.p_off + (t * H + hg * 16) * p.n_kv_pad) / 4;
+    for (uint kb = b0; kb < b1; kb++) {
+        barrier();
+        // V: BKV rows x CW columns, one row per lane at a time
+        [[dont_unroll]] for (uint rr = tid; rr < BKV; rr += WG) {
+            const uint j = kb * BKV + rr;
+            const int ix = j < p.n_kv ? data_ix[tg * p.n_kv + j] : -1;
+            const uint vrow = ix >= 0 ? (uint(ix) * p.v_row + c0) / 4 : 0;
+            [[unroll]] for (uint c4 = 0; c4 < CW / 4; c4++) {
+                const f16vec4 vv = ix >= 0 ? data_vv4[vrow + c4] : f16vec4(0.0hf);
+                const uint o = rr * LDV + c4 * 4;
+                Vs[o] = vv.x; Vs[o + 1] = vv.y; Vs[o + 2] = vv.z; Vs[o + 3] = vv.w;
+            }
+        }
+        // P: this subgroup's 16 rows x BKV keys
+        [[dont_unroll]] for (uint e = lane; e < 16 * (BKV / 4); e += SG) {
+            const uint h = e / (BKV / 4), c4 = e % (BKV / 4);
+            const f16vec4 pv = data_p4[prow0 + (h * p.n_kv_pad + kb * BKV) / 4 + c4];
+            const uint o = pbase + h * LDP + c4 * 4;
+            Ps[o] = pv.x; Ps[o + 1] = pv.y; Ps[o + 2] = pv.z; Ps[o + 3] = pv.w;
+        }
+        barrier();
+        [[dont_unroll]] for (uint kk = 0; kk < BKV; kk += TK) {
+            coopmat<float16_t, gl_ScopeSubgroup, TM, TK, gl_MatrixUseA> a[2];
+            [[unroll]] for (uint m = 0; m < 2; m++) {
+                coopMatLoad(a[m], Ps, pbase + m * TM * LDP + kk, LDP, gl_CooperativeMatrixLayoutRowMajor);
+            }
+            [[unroll]] for (uint n = 0; n < NT; n++) {
+                coopmat<float16_t, gl_ScopeSubgroup, TK, TN, gl_MatrixUseB> b;
+                coopMatLoad(b, Vs, kk * LDV + n * TN, LDV, gl_CooperativeMatrixLayoutRowMajor);
+                [[unroll]] for (uint m = 0; m < 2; m++) {
+                    acc[m][n] = coopMatMulAdd(a[m], b, acc[m][n]);
+                }
+            }
+        }
+    }
+    const uint obase = p.ks == 1 ? (tg * H + hg * 16) * p.hsv : p.o_off + ((ksi * p.N + t) * H + hg * 16) * p.hsv;
+    [[unroll]] for (uint m = 0; m < 2; m++) {
+        [[unroll]] for (uint n = 0; n < NT; n++) {
+            coopMatStore(acc[m][n], data_o, obase + m * TM * p.hsv + c0 + n * TN, p.hsv, gl_CooperativeMatrixLayoutRowMajor);
+        }
+    }
+}
+#endif
+
+#if MLA_PHASE == 4
+layout (binding = 0) readonly buffer PT {float data_pt[];};
+layout (binding = 1) writeonly buffer O {float data_o[];};
+
+void main() {
+    const uint n = p.N * H * p.hsv;
+    const uint i = gl_GlobalInvocationID.x;
+    if (i >= n) return;
+    float s = 0.0;
+    for (uint k = 0; k < p.ks; k++) {
+        s += data_pt[p.o_off + k * n + i];
+    }
+    data_o[p.t0 * H * p.hsv + i] = s;
+}
+#endif
+
+// ---- Intel Xe-HPG (DG2, SIMD8, 8x8x16 DPAS) phases: operands built in registers from wide loads ------------------
+// ANV turns coopMatLoad into one 16-bit load per element, so these phases fill the matrices element by element from
+// 16-byte loads, using DG2's lane layout (probed 29 Oct 2026):
+//   A (8 x 16):  lane l, element e = (row e / 2, column 2 l + e % 2)
+//   B (16 x 8):  lane l, element e = (row e, column l)
+//   C (8 x 8):   lane l, element e = (row e, column l)
+//   MLA_PHASE 20: Qsw = f16(scale * Q) swizzled into A tiles [t][head tile][depth step][lane][16]
+//   MLA_PHASE 21: S = Q . K^T + mask   subgroup = 8 keys (lane = key) x HQ heads, K read straight into B
+//   MLA_PHASE 22: P = softmax(S)       (S already holds the mask, -inf off the list)
+//   MLA_PHASE 23: O^T = V^T . P^T      subgroup = 16 heads x 16 columns x one key split; V rows into A, P rows into B
+
+#if MLA_PHASE == 20
+layout (binding = 0) readonly buffer QV4 {vec4 data_qv4[];};
+layout (binding = 1) writeonly buffer SH {float16_t data_sh[];};
+
+void main() {
+    const uint h = gl_WorkGroupID.x, t = gl_WorkGroupID.y, tid = gl_LocalInvocationIndex;
+    const uint tg = p.t0 + t;
+    const uint hb = h / 8, m = h % 8;
+    for (uint c4 = tid; c4 < p.hsk / 4; c4 += WG) {
+        const vec4 q = data_qv4[(tg * p.q_tok + h * p.q_head) / 4 + c4] * p.scale;
+        [[unroll]] for (uint i = 0; i < 4; i++) {
+            const uint d = c4 * 4 + i, ds = d / 16, w = d % 16;
+            const uint dst = ((((t * (H / 8) + hb) * (p.hsk / 16) + ds) * 8 + w / 2) * 16) + 2 * m + w % 2;
+            data_sh[2 * p.qh_off + dst] = float16_t(q[i]);
+        }
+    }
+}
+#endif
+
+#if MLA_PHASE == 21
+layout (binding = 0) readonly buffer QS4 {f16vec4 data_qs4[];};
+layout (binding = 1) readonly buffer K   {f16vec4 data_kv4[];};
+layout (binding = 2) readonly buffer IX  {int data_ix[];};
+layout (binding = 3) readonly buffer M   {float16_t data_m[];};
+layout (binding = 4) writeonly buffer SC {float data_sc[];};
+
+// DSPL > 1 (30 Oct 2026): DSPL subgroups of a workgroup share one task (8 keys x HQ heads), each over 1/DSPL of the
+// depth; at one token a task was a 32-step load/multiply chain on ~1 thread per EU (latency-bound)
+shared float red[NSG * HQ * 8];
+
+void main() {
+    const uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    const uint t  = gl_WorkGroupID.y;
+    const uint tg = p.t0 + t;
+    const uint HT = HQ / 8;
+    const uint ngroups = H / HQ;
+    const uint TPW = NSG / DSPL;
+    const uint tl = sg / DSPL, dsub = sg % DSPL;
+    const uint task = gl_WorkGroupID.x * TPW + tl;
+    const uint kt = task / ngroups, hq = task % ngroups;
+    const bool valid = kt * 8 < p.n_kv_pad;
+    if (DSPL == 1 && !valid) return;
+
+    const uint j  = kt * 8 + lane;
+    const int  ix = valid && j < p.n_kv ? data_ix[tg * p.n_kv + j] : -1;
+    const float mval = ix >= 0 ? float(data_m[tg * p.m_row + uint(ix)]) : 0.0;
+    const uint krow = ix >= 0 ? uint(ix) * p.k_row / 4 : 0;
+    const uint nds  = p.hsk / 16;
+    const uint ndp  = nds / DSPL;
+    const uint ds0  = dsub * ndp;
+
+    coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> acc[HT];
+    [[unroll]] for (uint m = 0; m < HT; m++) {
+        acc[m] = coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0f);
+    }
+    const uint qbase = (2 * p.qh_off) / 4 + ((t * (H / 8) + hq * HT) * nds * 8 + lane) * 4;
+    // the next depth step's K row is loaded before this step multiplies (one thread per EU at decode)
+    const uint kr0 = krow + ds0 * 4;
+    f16vec4 k0 = ix >= 0 ? data_kv4[kr0 + 0] : f16vec4(0.0hf), k1 = ix >= 0 ? data_kv4[kr0 + 1] : f16vec4(0.0hf);
+    f16vec4 k2 = ix >= 0 ? data_kv4[kr0 + 2] : f16vec4(0.0hf), k3 = ix >= 0 ? data_kv4[kr0 + 3] : f16vec4(0.0hf);
+    for (uint ds = ds0; ds < ds0 + ndp; ds++) {
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 8, gl_MatrixUseB> b;
+        b[0]  = k0.x; b[1]  = k0.y; b[2]  = k0.z; b[3]  = k0.w;
+        b[4]  = k1.x; b[5]  = k1.y; b[6]  = k1.z; b[7]  = k1.w;
+        b[8]  = k2.x; b[9]  = k2.y; b[10] = k2.z; b[11] = k2.w;
+        b[12] = k3.x; b[13] = k3.y; b[14] = k3.z; b[15] = k3.w;
+        const uint kn = krow + min(ds + 1, ds0 + ndp - 1) * 4;
+        if (ix >= 0 && (DBG & 2) == 0) {
+            k0 = data_kv4[kn]; k1 = data_kv4[kn + 1]; k2 = data_kv4[kn + 2]; k3 = data_kv4[kn + 3];
+        }
+        [[unroll]] for (uint m = 0; m < HT; m++) {
+            coopmat<float16_t, gl_ScopeSubgroup, 8, 16, gl_MatrixUseA> a;
+            const uint qo = qbase + (m * nds + ds) * 8 * 4;
+            [[unroll]] for (uint i = 0; i < 4; i++) {
+                const f16vec4 qv = (DBG & 4) == 0 ? data_qs4[qo + i] : f16vec4(float16_t(ds));
+                a[4 * i] = qv.x; a[4 * i + 1] = qv.y; a[4 * i + 2] = qv.z; a[4 * i + 3] = qv.w;
+            }
+            if ((DBG & 1) == 0) acc[m] = coopMatMulAdd(a, b, acc[m]); else acc[m][0] += float(a[ds % 16]) + float(b[ds % 16]);
+        }
+    }
+    if (DSPL > 1) {
+        // partials to shared memory; subgroup dsub then sums and writes tiles m = dsub, dsub + DSPL, ...
+        [[unroll]] for (uint m = 0; m < HT; m++) {
+            [[unroll]] for (uint e = 0; e < 8; e++) {
+                red[((sg * HT + m) * 8 + e) * 8 + lane] = acc[m][e];
+            }
+        }
+        barrier();
+        if (!valid) return;
+        [[unroll]] for (uint m = 0; m < HT; m++) {
+            if (m % DSPL != dsub) continue;
+            [[unroll]] for (uint e = 0; e < 8; e++) {
+                float v = 0.0;
+                for (uint d = 0; d < DSPL; d++) {
+                    v += red[(((tl * DSPL + d) * HT + m) * 8 + e) * 8 + lane];
+                }
+                if ((DBG & 8) == 0)
+                data_sc[p.s_off + (t * H + (hq * HT + m) * 8 + e) * p.n_kv_pad + j] = ix >= 0 ? v + mval : NEG_INF;
+            }
+        }
+        return;
+    }
+    if ((DBG & 8) == 0)
+    [[unroll]] for (uint m = 0; m < HT; m++) {
+        [[unroll]] for (uint e = 0; e < 8; e++) {
+            data_sc[p.s_off + (t * H + (hq * HT + m) * 8 + e) * p.n_kv_pad + j] = ix >= 0 ? acc[m][e] + mval : NEG_INF;
+        }
+    }
+}
+#endif
+
+#if MLA_PHASE == 22
+layout (binding = 0) readonly buffer SC  {float data_sc[];};
+layout (binding = 1) writeonly buffer PB {float16_t data_p[];};
+
+shared float rm[NSG];
+shared float rl[NSG];
+
+void main() {
+    const uint h = gl_WorkGroupID.x, t = gl_WorkGroupID.y;
+    const uint tid = gl_LocalInvocationIndex, sg = gl_SubgroupID;
+    const uint srow = p.s_off + (t * H + h) * p.n_kv_pad;
+    float m = NEG_INF, l = 0.0;
+    for (uint j = tid; j < p.n_kv_pad; j += WG) {
+        const float s = data_sc[srow + j];
+        if (s > m) { l = l * exp(m - s) + 1.0; m = s; } else if (!isinf(s)) { l += exp(s - m); }
+    }
+    float M = subgroupMax(m);
+    float Lsum = subgroupAdd(isinf(m) ? 0.0 : l * exp(m - M));
+    if (subgroupElect()) { rm[sg] = M; rl[sg] = Lsum; }
+    barrier();
+    M = NEG_INF;
+    for (uint s = 0; s < NSG; s++) M = max(M, rm[s]);
+    Lsum = 0.0;
+    for (uint s = 0; s < NSG; s++) Lsum += isinf(rm[s]) ? 0.0 : rl[s] * exp(rm[s] - M);
+    const float inv = (Lsum > 0.0 && !isinf(M)) ? 1.0 / Lsum : 0.0;
+    const uint prow = 2 * p.p_off + (t * H + h) * p.n_kv_pad;
+    for (uint j = tid; j < p.n_kv_pad; j += WG) {
+        const float s = data_sc[srow + j];
+        data_p[prow + j] = float16_t(isinf(s) ? 0.0 : exp(s - M) * inv);
+    }
+}
+#endif
+
+#if MLA_PHASE == 23
+layout (binding = 0) readonly buffer PB4 {f16vec4 data_p4[];};
+layout (binding = 1) readonly buffer V   {f16vec4 data_vv4[];};
+layout (binding = 2) readonly buffer IX  {int data_ix[];};
+layout (binding = 3) writeonly buffer O  {float data_o[];};
+layout (binding = 3) writeonly buffer O4 {vec4 data_o4[];};
+
+const uint IXS = 512;   // list entries per subgroup slot (ks >= ceil(n_kv_pad / IXS))
+shared int ixsh[NSG * IXS];
+
+const uint CT = 2;   // 8-column tiles per subgroup
+const uint HT = 2;   // 8-head tiles per subgroup
+
+void main() {
+    const uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    const uint t  = gl_WorkGroupID.y;
+    const uint tg = p.t0 + t;
+    const uint ngh = H / (8 * HT);
+    const uint ncg = p.hsv / (8 * CT);
+    const uint task = gl_WorkGroupID.x * NSG + sg;
+    const uint hg  = task % ngh;
+    const uint cg  = (task / ngh) % ncg;
+    const uint ksi = task / (ngh * ncg);
+    if (ksi >= p.ks) return;
+    const uint c0 = cg * 8 * CT;
+
+    const uint nst = p.n_kv_pad / 16;
+    const uint per = (nst + p.ks - 1) / p.ks;
+    const uint s0  = min(ksi * per, nst), s1 = min(s0 + per, nst);
+
+    coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> acc[CT][HT];
+    [[unroll]] for (uint c = 0; c < CT; c++) {
+        [[unroll]] for (uint h = 0; h < HT; h++) {
+            acc[c][h] = coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0f);
+        }
+    }
+    // B rows: head (hg * HT + h) * 8 + lane, 16 keys from step st
+    const uint prow = (2 * p.p_off + (t * H + hg * HT * 8 + lane) * p.n_kv_pad) / 4;
+    const uint ib = sg * IXS;
+    for (uint st = s0; st < s1; st++) {
+        const uint w = (st - s0) % (IXS / 16);
+        if (w == 0) {
+            subgroupBarrier();
+            for (uint i = lane; i < IXS; i += SG) {
+                const uint k = st * 16 + i;
+                ixsh[ib + i] = k < min(p.n_kv, s1 * 16) ? data_ix[tg * p.n_kv + k] : -1;
+            }
+            subgroupMemoryBarrierShared();
+            subgroupBarrier();
+        }
+        const int ixa = ixsh[ib + w * 16 + 2 * lane];
+        const int ixb = ixsh[ib + w * 16 + 2 * lane + 1];
+        const uint va = ixa >= 0 ? (uint(ixa) * p.v_row + c0) / 4 : 0;
+        const uint vb = ixb >= 0 ? (uint(ixb) * p.v_row + c0) / 4 : 0;
+        coopmat<float16_t, gl_ScopeSubgroup, 8, 16, gl_MatrixUseA> a[CT];
+        [[unroll]] for (uint c = 0; c < CT; c++) {
+            [[unroll]] for (uint i = 0; i < 2; i++) {
+                const f16vec4 x = ixa >= 0 && (DBG & 2) == 0 ? data_vv4[va + c * 2 + i] : f16vec4(float16_t(ixa));
+                const f16vec4 y = ixb >= 0 && (DBG & 2) == 0 ? data_vv4[vb + c * 2 + i] : f16vec4(float16_t(ixb));
+                a[c][8 * i + 0] = x.x; a[c][8 * i + 1] = y.x;
+                a[c][8 * i + 2] = x.y; a[c][8 * i + 3] = y.y;
+                a[c][8 * i + 4] = x.z; a[c][8 * i + 5] = y.z;
+                a[c][8 * i + 6] = x.w; a[c][8 * i + 7] = y.w;
+            }
+        }
+        [[unroll]] for (uint h = 0; h < HT; h++) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 8, gl_MatrixUseB> b;
+            const uint po = prow + (h * 8 * p.n_kv_pad + st * 16) / 4;
+            [[unroll]] for (uint i = 0; i < 4; i++) {
+                const f16vec4 pv = (DBG & 4) == 0 ? data_p4[po + i] : f16vec4(float16_t(st));
+                b[4 * i] = pv.x; b[4 * i + 1] = pv.y; b[4 * i + 2] = pv.z; b[4 * i + 3] = pv.w;
+            }
+            [[unroll]] for (uint c = 0; c < CT; c++) {
+                if ((DBG & 1) == 0) acc[c][h] = coopMatMulAdd(a[c], b, acc[c][h]); else acc[c][h][0] += float(a[c][st % 16]) + float(b[st % 16]);
+            }
+        }
+    }
+    // C = O^T tile: lane = head, element = column
+    if ((DBG & 8) == 0)
+    [[unroll]] for (uint h = 0; h < HT; h++) {
+        const uint head = (hg * HT + h) * 8 + lane;
+        const uint ob = p.ks == 1 ? (tg * H + head) * p.hsv : p.o_off + ((ksi * p.N + t) * H + head) * p.hsv;
+        [[unroll]] for (uint c = 0; c < CT; c++) {
+            data_o4[(ob + c0 + c * 8) / 4]     = vec4(acc[c][h][0], acc[c][h][1], acc[c][h][2], acc[c][h][3]);
+            data_o4[(ob + c0 + c * 8) / 4 + 1] = vec4(acc[c][h][4], acc[c][h][5], acc[c][h][6], acc[c][h][7]);
+        }
+    }
+}
+#endif

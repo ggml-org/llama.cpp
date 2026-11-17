@@ -1,0 +1,141 @@
+#version 450
+
+// 29 Oct 2026 (glm-ivk): Q6_K x q8_1 mat-vec for Intel, after the SYCL Q6_K v2 kernel on the 3 x Arc A770 system. Each lane takes
+// one 64-weight unit of a 256-weight block: in half h, l = 16*j .. 16*j+15 of ql[0..31] and ql[32..63] (both nibbles)
+// and qh[0..31], i.e. weights l, l+32, l+64, l+96. Four consecutive lanes cover a block, so the loads of a block are
+// contiguous across lanes. The block is only 2-byte aligned (210 bytes), so the bytes are read as aligned 32-bit words
+// and shifted by 16 bits when needed. The four groups of 16 weights match the four q8_1 blocks of one block_q8_1_x4.
+
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_integer_dot_product : require
+
+#define MMQ
+#define B_TYPE block_q8_1_x4
+
+#include "mul_mat_vec_base.glsl"
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+layout (binding = 0) readonly buffer A_U32W {uint data_a_u32w[];};
+layout (binding = 1) readonly buffer B_P128 {block_q8_1_x4_packed128 data_b_p128[];};
+
+// 4 bytes at byte offset off (off % 2 == 0)
+uint load4(const uint off) {
+    const uint w = off >> 2;
+    const uint a = (off >> 1) & 1u;
+    const uint w0 = data_a_u32w[w];
+    const uint w1 = data_a_u32w[w + a];
+    return a != 0u ? ((w0 >> 16) | (w1 << 16)) : w0;
+}
+
+// 16 bytes at byte offset off (off % 2 == 0); the 5th load repeats w + 3 when aligned, so it stays in the block
+uvec4 load16(const uint off) {
+    const uint w = off >> 2;
+    const uint a = (off >> 1) & 1u;
+    const uint w0 = data_a_u32w[w], w1 = data_a_u32w[w + 1], w2 = data_a_u32w[w + 2], w3 = data_a_u32w[w + 3];
+    const uint w4 = data_a_u32w[w + 3 + a];
+    if (a == 0u) {
+        return uvec4(w0, w1, w2, w3);
+    }
+    return uvec4((w0 >> 16) | (w1 << 16), (w1 >> 16) | (w2 << 16), (w2 >> 16) | (w3 << 16), (w3 >> 16) | (w4 << 16));
+}
+
+// 4 packed 6-bit values (0..63) minus 32, as packed int8
+int32_t sub32(const uint v) {
+    return int32_t(((v ^ 0x80808080u) - 0x20202020u) ^ 0x80808080u);
+}
+
+void compute_outputs(const uint first_row, const uint num_rows) {
+    const uint tid = gl_LocalInvocationID.x;
+
+    uint a_offset, b_offset, d_offset;
+    get_offsets(a_offset, b_offset, d_offset);   // a_offset in Q6_K blocks, b_offset in elements
+    b_offset /= QUANT_K_Q8_1;
+
+    FLOAT_TYPE temp[NUM_COLS][NUM_ROWS];
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
+            temp[j][n] = FLOAT_TYPE(0.0f);
+        }
+    }
+
+    const uint nunits = p.ncols / 64;
+    const uint blocks_per_row = p.ncols / QUANT_K;
+
+    for (uint u = tid; u < nunits; u += BLOCK_SIZE) {
+        const uint blk = u >> 2;
+        const uint h   = (u >> 1) & 1u;
+        const uint jj  = u & 1u;
+        // first q8_1 block of this unit's 128 weights, per column (element offset blk*256 + h*128)
+        const uint e0 = blk * QUANT_K + h * 128u;
+
+        [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
+            if (n >= num_rows) {
+                break;
+            }
+            const uint ib_k = (first_row + n) * blocks_per_row + blk + a_offset;
+            const uint boff = ib_k * 210u;
+            const uvec4 ql1 = load16(boff + 64u * h + 16u * jj);
+            const uvec4 ql2 = load16(boff + 64u * h + 32u + 16u * jj);
+            const uvec4 qh  = load16(boff + 128u + 32u * h + 16u * jj);
+            const uint sc_lo = load4(boff + 192u + 8u * h);
+            const uint sc_hi = load4(boff + 196u + 8u * h);
+            const float d = unpackHalf2x16(load4(boff + 208u)).x;
+            const float scA = float(bitfieldExtract(int(sc_lo), int(8u * jj), 8));
+            const float scB = float(bitfieldExtract(int(sc_lo), int(8u * jj + 16u), 8));
+            const float scC = float(bitfieldExtract(int(sc_hi), int(8u * jj), 8));
+            const float scD = float(bitfieldExtract(int(sc_hi), int(8u * jj + 16u), 8));
+
+            // weights l (A), l+32 (B), l+64 (C), l+96 (D) for the 16 l of this unit, as packed int8
+            int32_t wa[4], wb[4], wc[4], wd[4];
+            [[unroll]] for (uint t = 0; t < 4; ++t) {
+                wa[t] = sub32(( ql1[t]       & 0x0F0F0F0Fu) | (( qh[t]       & 0x03030303u) << 4));
+                wb[t] = sub32(( ql2[t]       & 0x0F0F0F0Fu) | (((qh[t] >> 2) & 0x03030303u) << 4));
+                wc[t] = sub32(((ql1[t] >> 4) & 0x0F0F0F0Fu) | (((qh[t] >> 4) & 0x03030303u) << 4));
+                wd[t] = sub32(((ql2[t] >> 4) & 0x0F0F0F0Fu) | (((qh[t] >> 6) & 0x03030303u) << 4));
+            }
+
+            [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+                const uint qb = (j * p.batch_stride_b + e0) / QUANT_K_Q8_1 + b_offset;
+                float acc = 0.0f;
+                [[unroll]] for (uint g = 0; g < 4; ++g) {
+                    const uint qbg = qb + g;
+                    const uint outer = qbg / 4;
+                    const uint inner = qbg % 4;
+                    const ivec4 bq = data_b_p128[outer].qs[inner * 2 + jj];
+                    const float db = float(data_b[outer].ds[inner].x);
+                    int32_t s = 0;
+                    if (g == 0) {
+                        s = dotPacked4x8EXT(wa[0], bq.x) + dotPacked4x8EXT(wa[1], bq.y) + dotPacked4x8EXT(wa[2], bq.z) + dotPacked4x8EXT(wa[3], bq.w);
+                        acc += scA * db * float(s);
+                    } else if (g == 1) {
+                        s = dotPacked4x8EXT(wb[0], bq.x) + dotPacked4x8EXT(wb[1], bq.y) + dotPacked4x8EXT(wb[2], bq.z) + dotPacked4x8EXT(wb[3], bq.w);
+                        acc += scB * db * float(s);
+                    } else if (g == 2) {
+                        s = dotPacked4x8EXT(wc[0], bq.x) + dotPacked4x8EXT(wc[1], bq.y) + dotPacked4x8EXT(wc[2], bq.z) + dotPacked4x8EXT(wc[3], bq.w);
+                        acc += scC * db * float(s);
+                    } else {
+                        s = dotPacked4x8EXT(wd[0], bq.x) + dotPacked4x8EXT(wd[1], bq.y) + dotPacked4x8EXT(wd[2], bq.z) + dotPacked4x8EXT(wd[3], bq.w);
+                        acc += scD * db * float(s);
+                    }
+                }
+                temp[j][n] += FLOAT_TYPE(d * acc);
+            }
+        }
+    }
+
+    reduce_result(temp, d_offset, first_row, num_rows, tid);
+}
+
+void main() {
+    const uint first_row = NUM_ROWS * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z);
+
+    if (first_row + NUM_ROWS <= p.stride_d) {
+        compute_outputs(first_row, NUM_ROWS);
+    } else {
+        if (first_row >= p.stride_d) {
+            return;
+        }
+        compute_outputs(first_row, p.stride_d - first_row);
+    }
+}

@@ -1804,6 +1804,36 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         pimpl->dev_layer[il] = get_layer_buft_list(il);
     }
 
+    // LLAMA_LAYER_DEV="A-B:D[,C:E...]" (1 Nov 2026): put layers A..B on device D of the device list, outside the
+    // contiguous split, e.g. the dense lead layers (small, read whole every token) on a fast second GPU that also holds
+    // the last layers. Weights, KV cache and recurrent state follow the layer.
+    if (const char * e = getenv("LLAMA_LAYER_DEV"); e != nullptr && !devices.empty()) {
+        std::string spec(e);
+        size_t pos = 0;
+        while (pos < spec.size()) {
+            size_t end = spec.find(',', pos);
+            const std::string item = spec.substr(pos, end == std::string::npos ? std::string::npos : end - pos);
+            pos = end == std::string::npos ? spec.size() : end + 1;
+            int a = 0, b = 0, d = 0;
+            if (sscanf(item.c_str(), "%d-%d:%d", &a, &b, &d) != 3) {
+                if (sscanf(item.c_str(), "%d:%d", &a, &d) != 2) {
+                    LLAMA_LOG_WARN("%s: LLAMA_LAYER_DEV: cannot parse \"%s\"\n", __func__, item.c_str());
+                    continue;
+                }
+                b = a;
+            }
+            if (d < 0 || d >= (int) devices.size()) {
+                LLAMA_LOG_WARN("%s: LLAMA_LAYER_DEV: no device %d\n", __func__, d);
+                continue;
+            }
+            auto * dev = devices.at(d).dev;
+            for (int il = std::max(a, 0); il <= std::min(b, n_layer_all - 1); ++il) {
+                pimpl->dev_layer[il] = { dev, &pimpl->gpu_buft_list.at(dev) };
+                LLAMA_LOG_INFO("%s: LLAMA_LAYER_DEV: layer %3d on device %s\n", __func__, il, ggml_backend_dev_name(dev));
+            }
+        }
+    }
+
     // assign the output layer
     pimpl->dev_output = get_layer_buft_list(n_layer_all);
 

@@ -32,6 +32,7 @@ shared uint histo[RADIX_SIZE];
 shared uint sh_bucket;
 shared uint sh_above;
 shared uint out_count;
+shared uint tie_count;
 
 // order-preserving float -> uint mapping
 uint f2ui(float x) {
@@ -127,7 +128,48 @@ void topk(const uint row) {
         }
     }
     barrier();
+
+    // I15 (7 Nov 2026): which ties fill the last `desired` slots used to depend on the order of the atomicAdd calls, so
+    // with more ties than slots (frequent: relu indexer scores are often exactly 0) the selected set changed from run to
+    // run. Take the ties with the lowest indices: binary-search the index cutoff below which exactly `desired` ties lie
+    // (the counts are deterministic), then emit those. When all ties fit, nothing changes.
+    if (tid == 0) {
+        tie_count = 0;
+    }
+    barrier();
     for (uint i = tid; i < ncols; i += BLOCK_SIZE) {
+        if (f2ui(load(row, i, false)) == threshold) {
+            atomicAdd(tie_count, 1u);
+        }
+    }
+    barrier();
+    uint cut = ncols;
+    if (tie_count > desired) {
+        uint lo = 0;
+        uint hi = ncols;
+        while (lo < hi) {
+            const uint mid = (lo + hi) / 2;
+            barrier();
+            if (tid == 0) {
+                tie_count = 0;
+            }
+            barrier();
+            for (uint i = tid; i < mid; i += BLOCK_SIZE) {
+                if (f2ui(load(row, i, false)) == threshold) {
+                    atomicAdd(tie_count, 1u);
+                }
+            }
+            barrier();
+            if (tie_count >= desired) {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        cut = lo;
+    }
+    barrier();
+    for (uint i = tid; i < cut; i += BLOCK_SIZE) {
         if (f2ui(load(row, i, false)) == threshold) {
             const uint pos = atomicAdd(out_count, 1u);
             if (pos < p.k) {

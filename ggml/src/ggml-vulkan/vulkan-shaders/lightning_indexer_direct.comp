@@ -1,0 +1,130 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+// G11 (13 Nov 2026): lightning indexer for decode-sized batches (n_tokens <= 4) without shared memory or barriers.
+// One invocation owns one key: its row goes to registers once, the queries are read straight from the buffer
+// (the same address for every invocation, so the reads are uniform across a SIMD thread). Written for the B65,
+// where the tiled kernel (lightning_indexer.comp) runs ~1,090 us per call at ~85K of context against 117 us short.
+// K types: F32 (0) and F16 (1) only. Modes (key row in registers as f16 unless noted):
+//   1 f16 dot products as in the tiled kernel      2 f32 dot products
+//   3 f32 dot products, key row held as f32        4 one vec4 accumulator (4 independent sums of 32 terms)
+//   5 two vec4 accumulators (8 sums of 16 terms)   6 = 4 with the key row held as f32
+
+layout(constant_id = 0) const uint KType = 1;
+layout(constant_id = 1) const uint SkipMasked = 1;
+layout(constant_id = 2) const uint Mode = 1;
+
+#define HEAD_SIZE  128
+#define MAX_TOKENS 4
+
+layout(local_size_x_id = 3, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer QBuf { float q[]; };
+layout(binding = 1) readonly buffer KBufF16 { float16_t k_f16[]; };
+layout(binding = 1) readonly buffer KBufF32 { float k_f32[]; };
+layout(binding = 2) readonly buffer WBuf { float weights[]; };
+layout(binding = 3) readonly buffer MBuf { float16_t mask[]; };
+layout(binding = 4) writeonly buffer DstBuf { float dst[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint n_kv;
+    uint n_heads;
+    uint n_tokens;
+    uint n_masks;
+    uint q_nb1;
+    uint q_nb2;
+    uint q_nb3;
+    uint k_nb2;
+    uint k_nb3;
+    uint w_nb1;
+    uint w_nb3;
+    uint m_nb1;
+    uint m_nb3;
+    uint d_nb1;
+    uint d_nb3;
+};
+
+void main() {
+    const uint ik = gl_GlobalInvocationID.x;
+    const uint s  = gl_WorkGroupID.z;
+    if (ik >= n_kv) {
+        return;
+    }
+    const uint nt = min(n_tokens, uint(MAX_TOKENS));
+
+    float mk[MAX_TOKENS];
+    bool live = false;
+    for (uint t = 0; t < nt; ++t) {
+        mk[t] = float(mask[ik + t * m_nb1 + (s % n_masks) * m_nb3]);
+        live = live || !isinf(mk[t]);
+    }
+    if (SkipMasked != 0 && !live) {
+        for (uint t = 0; t < nt; ++t) {
+            dst[ik + t * d_nb1 + s * d_nb3] = uintBitsToFloat(0xff800000u);
+        }
+        return;
+    }
+
+    // k strides come in as bytes
+    const uint k_elem_bytes = KType == 1 ? 2 : 4;
+    const uint e0 = (ik * k_nb2 + s * k_nb3) / k_elem_bytes;
+
+    const bool f32_row = Mode == 3 || Mode == 6;
+    f16vec4 kr[HEAD_SIZE / 4];
+    vec4    krf[HEAD_SIZE / 4];
+    [[unroll]] for (uint c4 = 0; c4 < HEAD_SIZE / 4; ++c4) {
+        const uint e = e0 + c4 * 4;
+        vec4 v;
+        if (KType == 1) {
+            v = vec4(f16vec4(k_f16[e], k_f16[e + 1], k_f16[e + 2], k_f16[e + 3]));
+        } else {
+            v = vec4(k_f32[e], k_f32[e + 1], k_f32[e + 2], k_f32[e + 3]);
+        }
+        if (f32_row) {
+            krf[c4] = v;
+        } else {
+            kr[c4] = f16vec4(v);
+        }
+    }
+
+    for (uint t = 0; t < nt; ++t) {
+        float sc = 0.0;
+        if (SkipMasked == 0 || !isinf(mk[t])) {
+            for (uint h = 0; h < n_heads; ++h) {
+                const uint qb = h * q_nb1 + t * q_nb2 + s * q_nb3;
+                float qk = 0.0;
+                vec4 acc  = vec4(0.0);
+                vec4 acc2 = vec4(0.0);
+                [[unroll]] for (uint c4 = 0; c4 < HEAD_SIZE / 4; ++c4) {
+                    const vec4 qv = vec4(q[qb + c4 * 4], q[qb + c4 * 4 + 1], q[qb + c4 * 4 + 2], q[qb + c4 * 4 + 3]);
+                    if (Mode == 1) {
+                        qk += float(dot(kr[c4], f16vec4(qv)));
+                    } else if (Mode == 2) {
+                        qk += dot(vec4(kr[c4]), qv);
+                    } else if (Mode == 3) {
+                        qk += dot(krf[c4], qv);
+                    } else if (Mode == 5) {
+                        if ((c4 & 1u) == 0u) {
+                            acc += vec4(kr[c4]) * qv;
+                        } else {
+                            acc2 += vec4(kr[c4]) * qv;
+                        }
+                    } else if (Mode == 6) {
+                        acc += krf[c4] * qv;
+                    } else {
+                        acc += vec4(kr[c4]) * qv;
+                    }
+                }
+                if (Mode >= 4) {
+                    acc += acc2;
+                    qk = (acc.x + acc.y) + (acc.z + acc.w);
+                }
+                sc += max(qk, 0.0) * weights[h + t * w_nb1 + s * w_nb3];
+            }
+        }
+        dst[ik + t * d_nb1 + s * d_nb3] = sc + mk[t];
+    }
+}

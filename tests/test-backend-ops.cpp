@@ -4757,6 +4757,91 @@ struct test_dsv4_hc : public test_case {
     }
 };
 
+// GLM-5.3 fused hyper-connection mix (G9, 12 Nov 2026): q8_0 mixing matrix, pre | post | comb
+struct test_dsv4_hc_mix : public test_case {
+    const int64_t n_embd;
+    const int64_t n_tokens;
+    const int32_t n_iter;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "DSV4_HC_MIX";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR3(n_embd, n_tokens, n_iter);
+    }
+
+    double max_nmse_err() override {
+        return 1e-5;
+    }
+
+    test_dsv4_hc_mix(int64_t n_embd = 64, int64_t n_tokens = 3, int32_t n_iter = 4)
+        : n_embd(n_embd), n_tokens(n_tokens), n_iter(n_iter) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, 4, n_tokens);
+        ggml_set_name(x, "x");
+        ggml_tensor * fn = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, 4*n_embd, 24);
+        ggml_set_name(fn, "fn");
+        ggml_tensor * scale = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 3);
+        ggml_set_name(scale, "scale");
+        ggml_tensor * base = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 24);
+        ggml_set_name(base, "base");
+
+        ggml_tensor * out = ggml_dsv4_hc_mix(ctx, x, fn, scale, base, 1e-6f, 1e-6f, n_iter);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
+// GLM-5.3 fused conv step (G9, 12 Nov 2026): result + the conv state cache after the op
+struct test_glm5_conv_step : public test_case {
+    const int64_t d_conv;
+    const int64_t d_inner;
+    const int64_t n_t;
+    const int64_t n_s;
+    const int32_t n_planes;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "GLM5_CONV_STEP";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR5(d_conv, d_inner, n_t, n_s, n_planes);
+    }
+
+    test_glm5_conv_step(int64_t d_conv = 4, int64_t d_inner = 37, int64_t n_t = 3, int64_t n_s = 1, int32_t n_planes = 3)
+        : d_conv(d_conv), d_inner(d_inner), n_t(n_t), n_s(n_s), n_planes(n_planes) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t conv_state_size = (d_conv - 1) * d_inner;
+        const int64_t row_step = 3 * conv_state_size; // q, k, v
+        const int64_t mem_size = 2;                   // rows per plane
+        const int64_t K        = 3;                   // planes
+
+        ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, d_inner, n_t, n_s);
+        ggml_set_name(x, "x");
+        ggml_tensor * state = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, d_conv - 1, d_inner, n_s);
+        ggml_set_name(state, "state");
+        ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d_conv, d_inner);
+        ggml_set_name(w, "w");
+        ggml_tensor * cache = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, row_step, K * mem_size);
+        ggml_set_name(cache, "cache");
+
+        // the k slot of each row, as the model does for qkv = 1
+        ggml_tensor * step = ggml_glm5_conv_step(ctx, x, state, w, cache, conv_state_size, mem_size * row_step, row_step, n_planes, true);
+        ggml_set_name(step, "step");
+
+        ggml_tensor * out = ggml_concat(ctx,
+            ggml_reshape_1d(ctx, step, d_inner * n_t * n_s),
+            ggml_reshape_1d(ctx, cache, row_step * K * mem_size), 0);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 struct test_dsv4_hc_comb : public test_dsv4_hc {
     const int64_t n_tokens;
     const int32_t n_iter;
@@ -9144,6 +9229,8 @@ struct test_flash_attn_ext : public test_case {
     }
 
     double max_nmse_err() override {
+        // TBO_FA_NMSE=0 prints every case NMSE as a failure (5 Nov 2026, accuracy at depth)
+        { const char * e = getenv("TBO_FA_NMSE"); if (e) { return atof(e); } }
         return 5e-4;
     }
 
@@ -9822,9 +9909,10 @@ struct test_lightning_indexer : public test_case {
     const int64_t nm; // ne[3] of mask
 
     const ggml_type type_K;
+    const int64_t kstride; // 0: contiguous K; else K is pool rows of a [3*hsk, kv*kstride] cache, every kstride-th row
 
     std::string vars() override {
-        return VARS_TO_STR7(hsk, nh, kv, nb, ns, nm, type_K);
+        return VARS_TO_STR8(hsk, nh, kv, nb, ns, nm, type_K, kstride);
     }
 
     double max_nmse_err() override {
@@ -9836,16 +9924,26 @@ struct test_lightning_indexer : public test_case {
         return ((2 * hsk + 2) * nh + 1) * kv * nb * ns;
     }
 
-    test_lightning_indexer(int64_t hsk = 128, int64_t nh = 64, int64_t kv = 256, int64_t nb = 128, int64_t ns = 1, int64_t nm = 1, ggml_type type_K = GGML_TYPE_F16)
-        : hsk(hsk), nh(nh), kv(kv), nb(nb), ns(ns), nm(nm), type_K(type_K) {}
+    test_lightning_indexer(int64_t hsk = 128, int64_t nh = 64, int64_t kv = 256, int64_t nb = 128, int64_t ns = 1, int64_t nm = 1, ggml_type type_K = GGML_TYPE_F16, int64_t kstride = 0)
+        : hsk(hsk), nh(nh), kv(kv), nb(nb), ns(ns), nm(nm), type_K(type_K), kstride(kstride) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hsk, nh, nb, ns);
         ggml_set_param(q);
         ggml_set_name(q, "q");
 
-        ggml_tensor * k = ggml_new_tensor_4d(ctx, type_K, hsk, 1, kv, ns);
-        ggml_set_param(k);
+        ggml_tensor * k = nullptr;
+        if (kstride > 0) {
+            GGML_ASSERT(ns == 1);
+            ggml_tensor * cache = ggml_new_tensor_2d(ctx, type_K, 3*hsk, kv*kstride);
+            ggml_set_param(cache);
+            ggml_set_name(cache, "k_cache");
+            k = ggml_view_3d(ctx, cache, hsk, 1, kv, cache->nb[1], kstride*cache->nb[1],
+                    (kstride - 1)*cache->nb[1] + ggml_row_size(type_K, 2*hsk));
+        } else {
+            k = ggml_new_tensor_4d(ctx, type_K, hsk, 1, kv, ns);
+            ggml_set_param(k);
+        }
         ggml_set_name(k, "k");
 
         ggml_tensor * w = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, nh, nb, 1, ns);
@@ -10819,6 +10917,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_dsv4_hc_comb(n_tokens, 20));
     }
 
+    for (int64_t n_tok : {1, 2, 3, 17}) {
+        test_cases.emplace_back(new test_dsv4_hc_mix(64, n_tok, 4));
+        test_cases.emplace_back(new test_dsv4_hc_mix(4096, n_tok, 20));
+    }
+    for (int64_t n_t : {1, 2, 3, 8}) {
+        test_cases.emplace_back(new test_glm5_conv_step(4, 37, n_t, 1, 3));
+        test_cases.emplace_back(new test_glm5_conv_step(4, 4096, n_t, 2, 3));
+    }
+    test_cases.emplace_back(new test_glm5_conv_step(4, 4096, 2, 1, 2));
+    test_cases.emplace_back(new test_glm5_conv_step(4, 4096, 1, 1, 1));
+    test_cases.emplace_back(new test_glm5_conv_step(3, 257, 3, 2, 3));
     test_cases.emplace_back(new test_dsv4_hc_pre(1, 4, 1));
     test_cases.emplace_back(new test_dsv4_hc_pre(31, 4, 17));
     test_cases.emplace_back(new test_dsv4_hc_pre(128, 4, 257));
@@ -12045,6 +12154,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 8192, 512, 5120, {128, 1}, {1, 1}));
 #endif
 
+    // split-K mat-vec shapes (GLM hyper-connection mixes and router)
+    for (int64_t n_sk : {1, 2, 3, 4, 8}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 24, n_sk, 16384, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 128, n_sk, 4096, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 256, n_sk, 2048, {1, 1}, {1, 1}));
+    }
+
     for (ggml_type type_a : all_types) {
         for (int i = 1; i < 10; ++i) {
             test_cases.emplace_back(new test_mul_mat(type_a,    GGML_TYPE_F32, 16,  i, 1*256, { 1,  1}, {1, 1}));
@@ -12934,6 +13050,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // GLM-5.3 Flash k-pool DSA at depth (5 Nov 2026): top 512 of n_kv/4 pools, one row per ubatch token
+    for (int64_t ncols : {16384, 47000, 65536, 90000, 106000}) {
+        for (int64_t nrows : {1, 64, 1024}) {
+            test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {ncols, nrows, 1, 1}, 512));
+        }
+    }
     for (int k : {1, 2, 3, 7, 15}) {
         test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {16, 10, 10, 10}, k));
         test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {60, 10, 10, 10}, k));
@@ -13248,6 +13370,19 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_flash_attn_ext(64, 64, 4, {1, 1}, 128, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0));
     test_cases.emplace_back(new test_flash_attn_ext(64, 64, 4, {1, 1}, 128, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q4_0, GGML_TYPE_F16));
     test_cases.emplace_back(new test_flash_attn_ext(72, 72, 4, {1, 1}, 96, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0));
+    // MLA-style decode: many query heads (more than one FA workgroup folds) on a single latent KV head, dense and sparse
+    for (int64_t nr2 : {64, 48, 40}) {
+        for (int64_t nb : {1, 2, 3, 4}) {
+            for (int64_t kv : {4096, 20000}) {
+                for (int64_t nkv : {0, 2048}) {
+                    for (bool vk_view : {false, true}) {
+                        test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, {nr2, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32,
+                            GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, vk_view, nkv));
+                    }
+                }
+            }
+        }
+    }
     test_cases.emplace_back(new test_flash_attn_ext(64, 64, 4, {1, 1}, 96, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F32));
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {1, 1}, 256, 1, false, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_Q4_0));
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {1, 1}, 96, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q1_0, GGML_TYPE_Q1_0));
@@ -13339,6 +13474,40 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 1, { 8, 1}, 4096, 64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false,  512));
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 1, { 8, 1}, 4096, 64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 2048));
 
+    // GLM-5.3 prompt batches: 512/512 MLA, 64 query heads on one latent KV head, ~2K selected keys (sparse prompt fold)
+    for (int64_t nb : {16, 64, 129}) {
+        for (int64_t kv : {8192, 20000}) {
+            for (bool vk_view : {false, true}) {
+                test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, {64, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32,
+                    GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, vk_view, 2051));
+            }
+        }
+    }
+    test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, {64, 1}, 8192, 512, true, false, 0, 0, GGML_PREC_F32,
+        GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, true, 2051));
+    // GLM-5.3 prompt batches at production depth and ubatch (5 Nov 2026: recall lost past ~350K with the sparse prompt fold)
+    for (int64_t kv : {131072, 262144, 400000}) {
+        for (int64_t nb : {16, 129, 1024}) {
+            test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, {64, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32,
+                GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, true, 2051));
+        }
+    }
+    // GLM-5.3 decode batches at depth (6 Nov 2026, bug pass I2: one planted fact at ~290K of 387K is never seen while the
+    // model generates, though the prompt path retrieves it): 1-4 tokens, where the sparse MLA kernel splits the keys
+    for (int64_t kv : {131072, 262144, 300000, 400000}) {
+        for (int64_t nb : {1, 2, 3, 4}) {
+            test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, {64, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32,
+                GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, true, 2051));
+        }
+    }
+    // GLM-5.3 past 2^19 cells (7 Nov 2026, I16: the Radeon lost the device at ~542K in a 1 x 1M fill, single stream =
+    // MLA v1 kernel): prompt-size and decode batches at 540K and 600K
+    for (int64_t kv : {540000, 600000}) {
+        for (int64_t nb : {1, 3, 16}) {
+            test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, {64, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32,
+                GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, true, 2051));
+        }
+    }
     // sparse attn (qwen4 shape - gqa 12)
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {12, 1}, 4096,  1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false,  512));
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {12, 1}, 8192, 64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false,  512));
@@ -13589,6 +13758,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                     test_cases.emplace_back(new test_topk_moe({128, 1, 1, 1}, 128, with_norm, bias_probs, gate, scale_w));
                     test_cases.emplace_back(new test_topk_moe({129, 1, 1, 1}, 128, with_norm, bias_probs, gate, scale_w));
                     test_cases.emplace_back(new test_topk_moe({160, 4, 1, 1}, 160, with_norm, bias_probs, gate, scale_w));
+                    test_cases.emplace_back(new test_topk_moe({288, 1, 1, 1}, 8, with_norm, bias_probs, gate, scale_w));
+                    test_cases.emplace_back(new test_topk_moe({288, 3, 1, 1}, 8, with_norm, bias_probs, gate, scale_w));
                     test_cases.emplace_back(new test_topk_moe({256, 22, 1, 1}, 6, with_norm, bias_probs, gate, scale_w)); // Used by DeepSeek-V4
                     test_cases.emplace_back(new test_topk_moe({288, 22, 1, 1}, 8, with_norm, bias_probs, gate, scale_w)); // Used by StepFun 3.7
                     test_cases.emplace_back(new test_topk_moe({384,  1, 1, 1}, 6, with_norm, bias_probs, gate, scale_w)); // Used by DeepSeek-V4.1
@@ -13725,9 +13896,39 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // GLM-5.3 Flash at depth (5 Nov 2026): 32 heads over ~47K / ~90K pools, a 1024-token ubatch
+    test_cases.emplace_back(new test_lightning_indexer(128, 32, 47000, 1024, 1, 1, GGML_TYPE_F16));
+    test_cases.emplace_back(new test_lightning_indexer(128, 32, 90000, 1024, 1, 1, GGML_TYPE_F16));
+    // GLM-5.3 decode at depth (6 Nov 2026, bug pass I2): 1-3 tokens over ~97K pools, contiguous and strided pooled keys
+    for (int64_t nb : {1, 2, 3}) {
+        for (int64_t ks : {0, 4}) {
+            test_cases.emplace_back(new test_lightning_indexer(128, 32, 97000, nb, 1, 1, GGML_TYPE_F16, ks));
+        }
+    }
+
     for (int kv : { 1, 7, 8, 63, 64, 65 }) {
         for (ggml_type type_K : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q8_0, GGML_TYPE_Q5_1, GGML_TYPE_Q5_0, GGML_TYPE_Q4_1, GGML_TYPE_Q4_0}) {
             test_cases.emplace_back(new test_lightning_indexer(128, 64, kv, 32, 4, 1, type_K));
+        }
+    }
+    // small batches (decode, MTP verify): the <= 4-token path, ragged kv tails, 32/64 heads
+    for (int kv : { 65, 1000, 4097 }) {
+        for (int bs : { 2, 3, 4, 5 }) {
+            for (int nh : { 32, 64 }) {
+                for (ggml_type type_K : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
+                    test_cases.emplace_back(new test_lightning_indexer(128, nh, kv, bs, 1, 1, type_K));
+                }
+            }
+        }
+    }
+    // K read in place from the cache rows (glm5-next pooled keys), every 4th row
+    for (int kv : { 65, 1000, 4097 }) {
+        for (int bs : { 1, 3, 5, 512 }) {
+            for (int nh : { 32, 64 }) {
+                for (ggml_type type_K : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
+                    test_cases.emplace_back(new test_lightning_indexer(128, nh, kv, bs, 1, 1, type_K, 4));
+                }
+            }
         }
     }
 
@@ -13750,7 +13951,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
 // Test cases for performance evaluation: should be representative of real-world use cases
 static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+
     std::vector<std::unique_ptr<test_case>> test_cases;
+    // GLM-5.3 indexer top-k at depth (6 Nov 2026, bug pass I4: tournament scratch vs radix-select)
+    for (int64_t nc : {24640, 47000, 97000, 196672}) {
+        for (int64_t nr : {1, 3, 512, 1024}) {
+            test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {nc, nr, 1, 1}, 512));
+        }
+    }
 
     for (float n : {128.0f, 4096.0f, 32768.0f, 1048576.0f}) {
         test_cases.emplace_back(new test_arange(GGML_TYPE_F32, 0.0f, n, 1.0f));
@@ -13824,6 +14032,40 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         // UD-Q4_K_XL: gate/up Q4_K 2560->640, down Q5_1 640->2560
         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K,   GGML_TYPE_F32, 512, 10, false, 640,  n_tok, 2560));
         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q5_1,   GGML_TYPE_F32, 512, 10, false, 2560, n_tok, 640));
+    }
+
+    // GLM-5.3 decode (1 token, 3 = MTP verify): MLA attention on the selected keys, top-k MoE over 288 experts,
+    // dense Q6_K projections, IQ4_XS routed experts
+    for (int64_t nb : {1, 3}) {
+        for (int64_t kv : {256, 2048}) {
+            test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, {64, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32,
+                GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, true));
+        }
+        test_cases.emplace_back(new test_topk_moe({288, nb, 1, 1}, 8, true, true, GATING_FUNC_SIGMOID, 2.5f));
+        // sparse decode at depth: ~2K indexer-selected keys of a ~96K cache
+        test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, {64, 1}, 98304, nb, true, false, 0, 0, GGML_PREC_F32,
+            GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, true, 2051));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, 8192, nb, 4096, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, 4096, nb, 8192, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, 2048, nb, 4096, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ4_XS, GGML_TYPE_F32, 288, 8, false, 2048, nb, 4096));
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ4_XS, GGML_TYPE_F32, 288, 8, false, 4096, nb, 2048));
+    }
+    // GLM-5.3 prompt batches: routed experts at ~14 tokens per expert (512 x 8 / 288), 30 Oct 2026
+    for (int64_t nb : {512, 2048}) {
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ4_XS, GGML_TYPE_F32, 288, 8, false, 2048, nb, 4096));
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ4_XS, GGML_TYPE_F32, 288, 8, false, 4096, nb, 2048));
+    }
+    // n-gram verify batches (8, 16 tokens), sparse attention at depth
+    for (int64_t nb : {8, 16}) {
+        test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, {64, 1}, 98304, nb, true, false, 0, 0, GGML_PREC_F32,
+            GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, true, 2051));
+    }
+
+    // split-K mat-vec shapes (GLM hyper-connection mixes and router)
+    for (int64_t n_sk : {1, 3}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 24, n_sk, 16384, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 128, n_sk, 4096, {1, 1}, {1, 1}));
     }
 
     // SWIGLU at a 27B-class FFN width, fused [gate|up] vs split operands
@@ -14169,6 +14411,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     test_cases.emplace_back(new test_flash_attn_ext(64, 64, 8, {8, 1}, 7680,   1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
     test_cases.emplace_back(new test_flash_attn_ext(64, 64, 8, {8, 1}, 7680, 512, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
 
+    // GLM-5.3 prompt batch at depth (512 tokens, 64 heads on one latent KV head, ~2K selected keys)
+    for (int64_t kv : {16384, 65536}) {
+        test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, {64, 1}, kv, 512, true, false, 0, 0, GGML_PREC_F32,
+            GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, true, 2051));
+    }
     // sparse decode at long context
     test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, { 8, 1}, 49152, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false,    0));
     test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, { 8, 1}, 49152, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 2048));
@@ -14408,9 +14655,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 128, 1024, 1)); // 4h PP-1024
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 128, 64, 1, 1, false, true)); // KDA PP-64
 
+    // G12: GLM-5.3 dense Q6_K projections by batch width (decode, small verifies, edit verifies)
+    for (int64_t nb : {1, 2, 3, 4, 6, 8, 9, 12, 16, 17, 24, 25, 32, 33, 48, 64, 65, 129, 256, 512, 2048}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, 8192, nb, 4096, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, 4096, nb, 8192, {1, 1}, {1, 1}));
+    }
+
     // lightning_indexer
-    for (int kv : { 256, 4096, 65536 }) {
-        for (int bs : { 1, 512, 2048 }) {
+    for (int kv : { 256, 4096, 32768, 65536 }) {
+        for (int bs : { 1, 3, 512, 2048 }) {
             for (int nh : { 4, 32, 64 }) {
                 for (int ns : { 1, 4 }) {
                     for (ggml_type type_K : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q8_0, GGML_TYPE_Q5_1, GGML_TYPE_Q5_0, GGML_TYPE_Q4_1, GGML_TYPE_Q4_0, GGML_TYPE_IQ4_NL}) {
@@ -14420,6 +14673,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
             }
         }
     }
+    // glm5-next decode at 128K: gathered f32 pooled keys vs the in-place f16 view
+    test_cases.emplace_back(new test_lightning_indexer(128, 32, 32832, 1, 1, 1, GGML_TYPE_F32));
+    test_cases.emplace_back(new test_lightning_indexer(128, 32, 32832, 1, 1, 1, GGML_TYPE_F16, 4));
+    test_cases.emplace_back(new test_lightning_indexer(128, 32, 32832, 3, 1, 1, GGML_TYPE_F16, 4));
 
     // top_k_mask, Flash-Next QSA shapes: 512 pools of 4 + a 3-cell tail, and DSA shapes: 2048 cells
     for (int64_t n_kv : { 18432, 131072 }) {

@@ -11,6 +11,8 @@
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
+#include <cstring>
+#include <vector>
 
 // ggml_compute_forward_dup
 
@@ -9503,6 +9505,7 @@ static void ggml_compute_forward_flash_attn_ext_f16(
 void ggml_compute_forward_flash_attn_ext(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
+    GGML_ASSERT(dst->src[6] == NULL && "flash attention with an index-list selection is only implemented in the Vulkan backend");
     switch (ggml_prec_get_acc(dst)) {
         case GGML_PREC_UNDEFINED:
         case GGML_PREC_F32:
@@ -11261,6 +11264,74 @@ void ggml_compute_forward_gated_delta_net(
 }
 
 
+// ggml_compute_forward_glm5_conv_step
+
+void ggml_compute_forward_glm5_conv_step(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * x     = dst->src[0]; // {d_inner, n_t, n_s}
+    const ggml_tensor * state = dst->src[1]; // {d_conv - 1, d_inner, n_s}
+    const ggml_tensor * w     = dst->src[2]; // {d_conv, d_inner}
+    ggml_tensor       * cache = dst->src[3];
+
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && state->type == GGML_TYPE_F32 && w->type == GGML_TYPE_F32);
+    GGML_ASSERT(cache->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
+
+    constexpr int64_t max_c = 4096;
+
+    const int64_t nc  = w->ne[0];
+    const int64_t nr  = w->ne[1];
+    const int64_t n_t = dst->ne[1];
+    const int64_t n_s = dst->ne[2];
+    GGML_ASSERT(nc - 1 + n_t <= max_c);
+
+    const int32_t n_planes = ggml_get_op_params_i32(dst, 0);
+    const bool    silu     = ggml_get_op_params_i32(dst, 1) != 0;
+    int64_t plane_base, plane_step, row_step;
+    memcpy(&plane_base, (const char *) dst->op_params +  8, sizeof(int64_t));
+    memcpy(&plane_step, (const char *) dst->op_params + 16, sizeof(int64_t));
+    memcpy(&row_step,   (const char *) dst->op_params + 24, sizeof(int64_t));
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+    const int64_t dr  = (nr + nth - 1) / nth;
+    const int64_t ir0 = dr * ith;
+    const int64_t ir1 = MIN(ir0 + dr, nr);
+
+    float * cd = (float *) cache->data;
+    std::vector<float> cbuf(nc - 1 + n_t);
+    float * c = cbuf.data();
+
+    for (int64_t i3 = 0; i3 < n_s; ++i3) {
+        for (int64_t i1 = ir0; i1 < ir1; ++i1) {
+            for (int64_t j = 0; j < nc - 1; ++j) {
+                c[j] = *(const float *) ((const char *) state->data + j*state->nb[0] + i1*state->nb[1] + i3*state->nb[2]);
+            }
+            for (int64_t t = 0; t < n_t; ++t) {
+                c[nc - 1 + t] = *(const float *) ((const char *) x->data + i1*x->nb[0] + t*x->nb[1] + i3*x->nb[2]);
+            }
+            const float * cw = (const float *) ((const char *) w->data + i1*w->nb[1]);
+            for (int64_t t = 0; t < n_t; ++t) {
+                float sumf = 0.0f;
+                for (int64_t j = 0; j < nc; ++j) {
+                    sumf += c[t + j] * cw[j];
+                }
+                if (silu) {
+                    sumf = sumf / (1.0f + expf(-sumf));
+                }
+                *(float *) ((char *) dst->data + i1*dst->nb[0] + t*dst->nb[1] + i3*dst->nb[2]) = sumf;
+            }
+            for (int64_t p = 0; p < n_planes; ++p) {
+                const int64_t s_idx = n_t > p ? n_t - p : 0;
+                float * d = cd + plane_base + p*plane_step + i3*row_step + i1*(nc - 1);
+                for (int64_t j = 0; j < nc - 1; ++j) {
+                    d[j] = c[s_idx + j];
+                }
+            }
+        }
+    }
+}
+
 // ggml_compute_forward_dsv4_hc_comb
 
 static void ggml_dsv4_hc_comb_norm_cols(float * comb, float eps) {
@@ -11396,6 +11467,115 @@ void ggml_compute_forward_dsv4_hc_comb(
             {
                 GGML_ABORT("fatal error");
             }
+    }
+}
+
+// ggml_compute_forward_dsv4_hc_mix
+
+void ggml_compute_forward_dsv4_hc_mix(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * x     = dst->src[0]; // {n_embd, hc, n_tokens}
+    const ggml_tensor * fn    = dst->src[1]; // {hc*n_embd, (2 + hc)*hc}
+    const ggml_tensor * scale = dst->src[2];
+    const ggml_tensor * base  = dst->src[3];
+
+    constexpr int64_t hc = 4;
+    constexpr int64_t hc_mix_dim = (2 + hc)*hc;
+
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && scale->type == GGML_TYPE_F32 && base->type == GGML_TYPE_F32);
+    GGML_ASSERT(dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous(x) && ggml_is_contiguous(dst));
+
+    const int64_t hc_dim   = hc*x->ne[0];
+    const int64_t n_tokens = x->ne[2];
+    GGML_ASSERT(fn->ne[0] == hc_dim && fn->ne[1] == hc_mix_dim);
+
+    const float   norm_eps = ggml_get_op_params_f32(dst, 0);
+    const float   eps      = ggml_get_op_params_f32(dst, 1);
+    const int32_t n_iter   = ggml_get_op_params_i32(dst, 2);
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+    const int64_t dr  = (n_tokens + nth - 1) / nth;
+    const int64_t it0 = dr * ith;
+    const int64_t it1 = MIN(it0 + dr, n_tokens);
+
+    const float * sc = (const float *) scale->data;
+    const float * bs = (const float *) base->data;
+    float * out = (float *) dst->data;
+
+    const struct ggml_type_traits * tt = ggml_get_type_traits(fn->type);
+    GGML_ASSERT(fn->type == GGML_TYPE_F32 || tt->to_float != NULL);
+
+    std::vector<float> y(hc_dim);
+    std::vector<float> row(hc_dim);
+
+    for (int64_t it = it0; it < it1; ++it) {
+        const float * xt = (const float *) x->data + it*hc_dim;
+
+        ggml_float sum = 0.0;
+        for (int64_t k = 0; k < hc_dim; ++k) {
+            sum += (ggml_float) (xt[k] * xt[k]);
+        }
+        const float mean   = sum/hc_dim;
+        const float nscale = 1.0f/sqrtf(mean + norm_eps);
+        for (int64_t k = 0; k < hc_dim; ++k) {
+            y[k] = xt[k] * nscale;
+        }
+
+        float m[hc_mix_dim];
+        for (int64_t r = 0; r < hc_mix_dim; ++r) {
+            const void * rp = (const char *) fn->data + r*fn->nb[1];
+            const float * rf = (const float *) rp;
+            if (fn->type != GGML_TYPE_F32) {
+                tt->to_float(rp, row.data(), hc_dim);
+                rf = row.data();
+            }
+            ggml_float acc = 0.0;
+            for (int64_t k = 0; k < hc_dim; ++k) {
+                acc += (ggml_float) (rf[k] * y[k]);
+            }
+            m[r] = (float) acc;
+        }
+
+        for (int64_t h = 0; h < hc; ++h) {
+            const float vp = m[h] * sc[0] + bs[h];
+            out[h + hc*it] = 1.0f/(1.0f + expf(-vp)) + eps;
+            const float vq = m[hc + h] * sc[1] + bs[hc + h];
+            out[hc*n_tokens + h + hc*it] = 2.0f * (1.0f/(1.0f + expf(-vq)));
+        }
+
+        float comb[hc*hc];
+        for (int64_t isrc = 0; isrc < hc; ++isrc) {
+            float max = -INFINITY;
+            for (int64_t idst = 0; idst < hc; ++idst) {
+                const int64_t idx = idst + hc*isrc;
+                const float v = m[2*hc + idx] * sc[2] + bs[2*hc + idx];
+                comb[idx] = v;
+                max = MAX(max, v);
+            }
+            float csum = 0.0f;
+            for (int64_t idst = 0; idst < hc; ++idst) {
+                const int64_t idx = idst + hc*isrc;
+                const float v = expf(comb[idx] - max);
+                comb[idx] = v;
+                csum += v;
+            }
+            const float inv_sum = 1.0f / csum;
+            for (int64_t idst = 0; idst < hc; ++idst) {
+                const int64_t idx = idst + hc*isrc;
+                comb[idx] = comb[idx] * inv_sum + eps;
+            }
+        }
+        ggml_dsv4_hc_comb_norm_cols(comb, eps);
+        for (int32_t i = 1; i < n_iter; ++i) {
+            ggml_dsv4_hc_comb_norm_rows(comb, eps);
+            ggml_dsv4_hc_comb_norm_cols(comb, eps);
+        }
+        for (int64_t idx = 0; idx < hc*hc; ++idx) {
+            out[2*hc*n_tokens + idx + hc*hc*it] = comb[idx];
+        }
     }
 }
 

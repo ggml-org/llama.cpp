@@ -500,6 +500,8 @@ enum shader_reduction_mode {
 static constexpr uint32_t num_argsort_pipelines = 11;
 
 static constexpr uint32_t num_topk_moe_pipelines = 10;
+// exact spec-constant variants for common non-power-of-two expert counts (288: GLM-5.3), so the loops unroll
+static constexpr uint32_t topk_moe_exact_sizes[4] = { 288, 384, 160, 96 };
 
 static constexpr uint32_t num_topk_pipelines = 11;
 
@@ -706,6 +708,14 @@ struct vk_device_struct {
     uint64_t min_imported_host_pointer_alignment;
     bool external_memory_host {};
     bool external_semaphore {};
+    // GGML_VK_XDEV_FENCE: SYNC_FD semaphores for cross-device copies (uses `external_semaphore` above)
+    bool ext_memory_fd {}, ext_memory_dma_buf {}; // G8 P2: seen in the extension list
+    bool xdev_dmabuf {};                          // G8 P2: both enabled (GGML_VK_XDEV_DOOR)
+    bool amd_coherent_memory {};                  // G8 P2: VK_AMD_device_coherent_memory enabled
+    PFN_vkGetSemaphoreFdKHR pfn_vkGetSemaphoreFdKHR {};
+    PFN_vkImportSemaphoreFdKHR pfn_vkImportSemaphoreFdKHR {};
+    std::vector<vk::Semaphore> xdev_export_sems, xdev_import_sems;
+    size_t xdev_export_idx {}, xdev_import_idx {};
     bool fp16;
     bool bf16;
     bool pipeline_robustness;
@@ -726,6 +736,9 @@ struct vk_device_struct {
     bool uma;
     bool rebar;
     bool prefer_host_memory;
+    bool uma_gtt;  // GGML_VK_UMA_GTT: keep UMA buffers out of the small VRAM carve-out (amdgpu page tables live there)
+    size_t uma_vram_budget = 0;            // GGML_VK_UMA_GTT=<MiB>: VRAM-domain buffers up to this, the rest in GTT
+    std::atomic<size_t> uma_vram_used {0};
     bool float_controls_rte_fp16;
     bool float_controls_denorm_preserve_fp16;
     bool subgroup_basic;
@@ -819,6 +832,7 @@ struct vk_device_struct {
     matmul_tile_selector_t matmul_id_tile_selector;
 
     vk_pipeline pipeline_matmul_split_k_reduce;
+    vk_pipeline pipeline_mul_mat_vec_q8_0_splitk;
     vk_pipeline pipeline_quantize_q8_1_x4;
 
     vk_pipeline pipeline_dequant[GGML_TYPE_COUNT];
@@ -976,8 +990,11 @@ struct vk_device_struct {
     vk_pipeline pipeline_count_equal_i32;
     vk_pipeline pipeline_dsv4_hc_comb_f32;
     vk_pipeline pipeline_dsv4_hc_pre_f32;
+    vk_pipeline pipeline_glm5_conv_step_f32;
+    vk_pipeline pipeline_dsv4_hc_mix_q8_0;
     vk_pipeline pipeline_dsv4_hc_pre_gated_f32;
     vk_pipeline pipeline_dsv4_hc_post_f32;
+    vk_pipeline pipeline_elem_chain_f32;
     vk_pipeline pipeline_dsv4_hc_post_nocomb_f32;
     vk_pipeline pipeline_top_k_mask_f16;
     vk_pipeline pipeline_top_k_mask_f32;
@@ -1000,6 +1017,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_rwkv_wkv7_f32;
     vk_pipeline pipeline_gated_linear_attn_f32;
     vk_pipeline pipeline_lightning_indexer_f32[GGML_TYPE_COUNT];
+    vk_pipeline pipeline_lightning_indexer_direct_f32[GGML_TYPE_COUNT]; // G11: decode-sized batches, GGML_VK_LID_DIRECT
     // [size_idx][kda] where size_idx: 0=d16, 1=d32, 2=d64, 3=d128
     vk_pipeline pipeline_gated_delta_net[4][2];
     vk_pipeline pipeline_ssm_scan_f32_d128;
@@ -1023,8 +1041,18 @@ struct vk_device_struct {
     std::map<std::pair<uint32_t, uint32_t>, vk_pipeline> pipeline_fa_mask_opt;
 
     vk_pipeline pipeline_fa_sparse_compact;
+    // sparse MLA attention on cooperative matrices (mla_sparse.comp), phases 1-4; null when unsupported
+    vk_pipeline pipeline_mla_sparse[4];
+    uint32_t mla_sparse_wg = 0;
+    // v2 (mla_sparse2.comp): phases 0-4, then the two compaction phases (10, 11) at [5], [6]
+    vk_pipeline pipeline_mla2[7];
+    // Intel DG2 register-layout phases 20-23 (8x8x16 DPAS, SIMD8)
+    vk_pipeline pipeline_mla_xe[4];
     vk_pipeline pipeline_fa_sparse_compact_subgroup;
     bool fa_sparse_compact_use_subgroups;
+    vk_pipeline pipeline_fa_sparse_from_sel;
+    vk_pipeline pipeline_fa_sparse_cmp;
+    vk_pipeline pipeline_xdev_door_wait;
 
     vk_pipeline pipeline_flash_attn_split_k_reduce;
     std::map<vk_xe_fa_pipeline_state, std::pair<vk_pipeline, vk_pipeline>> pipeline_xe_fa_decode_dual_phases;
@@ -1033,6 +1061,7 @@ struct vk_device_struct {
 
     // [2] is for whether to take n_experts from spec constant (0) or push constant (1)
     vk_pipeline pipeline_topk_moe[num_topk_moe_pipelines][2];
+    vk_pipeline pipeline_topk_moe_exact[4];
 
     std::vector<vk_pipeline_ref> all_pipelines;
 
@@ -1084,10 +1113,14 @@ struct vk_buffer_struct {
     vk::DeviceAddress bda_addr {};
 
     vk_device device;
+    bool uma_vram_counted = false; // counted in device->uma_vram_used
 
     ~vk_buffer_struct() {
         if (size == 0) {
             return;
+        }
+        if (uma_vram_counted) {
+            device->uma_vram_used.fetch_sub(size);
         }
         VK_LOG_DEBUG("~vk_buffer_struct(" << buffer << ", " << size << ")");
 
@@ -1284,6 +1317,13 @@ class vk_perf_logger {
 struct ggml_backend_vk_context {
     std::string name;
 
+    // pinned host ring for copies from another Vulkan device (cross-device cpy_tensor_async)
+    void * xdev_ring {};
+    size_t xdev_ring_size {}, xdev_ring_off {};
+    // pinned host buffer of this device for reads handed to another Vulkan device (reused after every synchronize)
+    void * xdev_out {};
+    size_t xdev_out_size {};
+
     vk_device device;
 
     // Workaround for drivers moving VRAM contents off the GPU when idle
@@ -1349,6 +1389,14 @@ struct ggml_backend_vk_context {
     // QSA indexer gather+add+top_k fused into one radix-select
     bool fused_topk_qsa {};
     bool fused_hc_post_gate {};
+    bool fused_elem_chain {};
+    // GET_ROWS of a recurrent state skipped in this graph because the scan reads the cache directly
+    std::vector<const ggml_tensor *> gdn_elided;
+    // state write-back CPYs skipped because the scan wrote slot 0 into the cache itself
+    std::vector<const ggml_tensor *> gdn_wb_elided;
+    bool defer_last_submit {}; // G9: leave the graph's last batch open for the scheduler's precopies
+    const ggml_cgraph * gdn_cgraph {};
+    int gdn_node_idx { -1 };
     rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};
 
     // for GGML_VK_PERF_LOGGER

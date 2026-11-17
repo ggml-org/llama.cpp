@@ -1,0 +1,140 @@
+#version 450
+
+// 29 Oct 2026 (glm-ivk): IQ4_XS x q8_1 mat-vec (and mat-vec-id) for Intel, same layout as mul_mat_vecq_q6k_wide.comp.
+// Each lane takes one 64-weight unit = sub-blocks 2s and 2s+1 of a 256-weight block (8 consecutive words of qs), so
+// four consecutive lanes read a block's 128 code bytes contiguously. IQ4_XS blocks (136 bytes) are 4-byte aligned.
+// LUT (spec constant 3): 0 = the IQ4 table in shared memory, 1 = no table (codes used as values; WRONG RESULTS, for
+// timing only), 2 = the table from four packed constants and selects, 6 = the shader's constant table. (Tried and dropped, 29 Oct: subgroupShuffle
+// from a register table 1.7-1.9x slower; a 256-entry pair table and four position tables in shared memory: the table
+// setup per workgroup and the shared memory they take cost more than they save.)
+
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+
+#define MMQ
+#define KVALUES_IQ4NL_I8
+#define B_TYPE block_q8_1_x4
+
+#include "mul_mat_vec_base.glsl"
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+layout (constant_id = 3) const uint LUT = 0;
+
+layout (binding = 1) readonly buffer B_P128 {block_q8_1_x4_packed128 data_b_p128[];};
+
+int lut1(const uint q) {
+    if (LUT == 6) {
+        return int(kvalues_iq4nl_const[q]);   // the constant table: no shared memory, no setup barrier
+    }
+    if (LUT == 1) {
+        return int(q) - 8;
+    }
+    if (LUT == 2) {
+        const uint w = q < 8 ? (q < 4 ? 0xBFAD9881u : 0xF6EADDCFu) : (q < 12 ? 0x26190D01u : 0x71594535u);
+        return bitfieldExtract(int(w), int((q & 3u) * 8u), 8);
+    }
+    return int(kvalues_iq4nl[q]);
+}
+
+// the 4 codes in bytes of v (low nibbles already masked), as packed int8 values
+int32_t lut4(const uint v) {
+    return int32_t(pack32(i8vec4(int8_t(lut1(v & 0xFu)), int8_t(lut1((v >> 8) & 0xFu)), int8_t(lut1((v >> 16) & 0xFu)), int8_t(lut1(v >> 24)))));
+}
+
+// both nibbles of each byte of w: low nibbles -> wl, high nibbles -> wh (packed int8)
+void decode_word(const uint w, out int32_t wl, out int32_t wh) {
+
+    wl = lut4(w & 0x0F0F0F0Fu);
+    wh = lut4((w >> 4) & 0x0F0F0F0Fu);
+}
+
+void compute_outputs(const uint first_row, const uint num_rows) {
+    const uint tid = gl_LocalInvocationID.x;
+
+    uint a_offset, b_offset, d_offset;
+    get_offsets(a_offset, b_offset, d_offset);   // a_offset in IQ4_XS blocks, b_offset in elements
+    b_offset /= QUANT_K_Q8_1;
+
+    FLOAT_TYPE temp[NUM_COLS][NUM_ROWS];
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
+            temp[j][n] = FLOAT_TYPE(0.0f);
+        }
+    }
+
+    const uint nunits = p.ncols / 64;
+    const uint blocks_per_row = p.ncols / QUANT_K;
+
+    for (uint u0 = 0; u0 < nunits; u0 += BLOCK_SIZE) {
+        // every lane runs every iteration (subgroupShuffle in LUT 3 reads other lanes); past the end a lane repeats
+        // the last unit and does not accumulate
+        const bool in_range = u0 + tid < nunits;
+        const uint u = min(u0 + tid, nunits - 1);
+        const uint blk = u >> 2;
+        const uint s   = u & 3u;   // sub-blocks 2s, 2s+1
+
+        [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
+            if (n >= num_rows) {
+                break;
+            }
+            const uint ib = (first_row + n) * blocks_per_row + blk + a_offset;
+            const float d = float(data_a[ib].d);
+            const uint scl = data_a_packed32[ib].scales_l;
+            const uint sch = uint(data_a_packed32[ib].scales_h);
+
+            int32_t wl[2][4], wh[2][4];
+            float dsc[2];
+            [[unroll]] for (uint k = 0; k < 2; ++k) {
+                const uint ib32 = 2u * s + k;
+                const uint sl = (scl >> (4u * ib32)) & 0xFu;
+                const uint sh = (sch >> (2u * ib32)) & 3u;
+                dsc[k] = d * float(int(sl | (sh << 4)) - 32);
+                [[unroll]] for (uint t = 0; t < 4; ++t) {
+                    const uint w = data_a_packed32[ib].qs[4u * ib32 + t];
+                    decode_word(w, wl[k][t], wh[k][t]);
+                }
+            }
+
+            [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+                float acc = 0.0f;
+                [[unroll]] for (uint k = 0; k < 2; ++k) {
+                    const uint qb = (j * p.batch_stride_b + blk * QUANT_K + 32u * (2u * s + k)) / QUANT_K_Q8_1 + b_offset;
+                    const uint outer = qb / 4;
+                    const uint inner = qb % 4;
+                    const ivec4 b0 = data_b_p128[outer].qs[inner * 2];
+                    const ivec4 b1 = data_b_p128[outer].qs[inner * 2 + 1];
+                    const int32_t sum = dotPacked4x8EXT(wl[k][0], b0.x) + dotPacked4x8EXT(wl[k][1], b0.y) +
+                                        dotPacked4x8EXT(wl[k][2], b0.z) + dotPacked4x8EXT(wl[k][3], b0.w) +
+                                        dotPacked4x8EXT(wh[k][0], b1.x) + dotPacked4x8EXT(wh[k][1], b1.y) +
+                                        dotPacked4x8EXT(wh[k][2], b1.z) + dotPacked4x8EXT(wh[k][3], b1.w);
+                    acc += dsc[k] * float(data_b[outer].ds[inner].x) * float(sum);
+                }
+                if (in_range) {
+                    temp[j][n] += FLOAT_TYPE(acc);
+                }
+            }
+        }
+    }
+
+    reduce_result(temp, d_offset, first_row, num_rows, tid);
+}
+
+void main() {
+    const uint first_row = NUM_ROWS * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z);
+
+    if (LUT == 0) {
+        init_iq_shmem(gl_WorkGroupSize);
+    }
+
+
+    if (first_row + NUM_ROWS <= p.stride_d) {
+        compute_outputs(first_row, NUM_ROWS);
+    } else {
+        if (first_row >= p.stride_d) {
+            return;
+        }
+        compute_outputs(first_row, p.stride_d - first_row);
+    }
+}

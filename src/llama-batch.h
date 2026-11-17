@@ -83,6 +83,10 @@ struct llama_ubatch {
 
     // the llama_ubatch pointers above point to this data if set. otherwise - point to external non-owning data
     std::shared_ptr<data_t> data;
+
+    // G8: this ubatch continues the previous ubatch of the same sequence inside one decode (a batch cut in two halves);
+    // its graph carries the first half's recurrent rollback snapshots forward
+    uint32_t rs_carry = 0;
 };
 
 // crash if a mixed ubatch reaches code that expects only tokens or only embd

@@ -183,6 +183,21 @@ struct vk_op_dsv4_hc_comb_push_constants {
     uint32_t n_iter;
 };
 
+struct vk_op_dsv4_hc_mix_push_constants {
+    uint32_t hc_dim; uint32_t n_blocks; uint32_t n_tokens;
+    uint32_t x_offset; uint32_t f_offset; uint32_t s_offset; uint32_t b_offset; uint32_t d_offset;
+    float norm_eps; float eps; uint32_t n_iter;
+};
+
+struct vk_op_glm5_conv_step_push_constants {
+    uint32_t nc; uint32_t nr; uint32_t n_t; uint32_t n_s;
+    uint32_t x_off; uint32_t x_nb1; uint32_t x_nb2;
+    uint32_t s_off; uint32_t s_nb1; uint32_t s_nb2;
+    uint32_t w_off; uint32_t w_nb1;
+    uint32_t d_off; uint32_t d_nb1; uint32_t d_nb2;
+    uint32_t c_off; uint32_t plane_step; uint32_t row_step; uint32_t n_planes; uint32_t silu;
+};
+
 struct vk_op_dsv4_hc_pre_push_constants {
     uint32_t n_embd;
     uint32_t n_tokens;
@@ -196,6 +211,15 @@ struct vk_op_dsv4_hc_pre_push_constants {
     uint32_t d_offset;
 
     float scale;
+};
+
+struct vk_op_elem_chain_push_constants {
+    uint32_t ne, ne0, ne1, ne2;
+    uint32_t a_ne0, a_ne1, a_ne2, a_ne3;
+    uint32_t b_ne0, b_ne1, b_ne2, b_ne3;
+    uint32_t nsteps, ops, opnd, x_off;
+    uint32_t a_off, b_off, d_off, row_stride;
+    float p0, p1, p2, p3, p4, p5;
 };
 
 struct vk_op_dsv4_hc_post_push_constants {
@@ -730,6 +754,12 @@ struct vk_op_gated_delta_net_push_constants {
     uint32_t neq1, rq3;
     float scale;
     uint32_t K;
+    uint32_t gather;
+    uint32_t state_stride;
+    uint32_t state_off;
+    uint32_t idx_off;
+    uint32_t wb;
+    uint32_t wb_off;
 };
 
 struct vk_op_ssm_scan_push_constants {
@@ -909,6 +939,51 @@ struct vk_op_flash_attn_mask_opt_push_constants {
     uint32_t nbd1;
     uint32_t nbd2;
     uint32_t nbd3;
+};
+
+struct vk_op_mla_sparse_push_constants {
+    uint32_t N;
+    uint32_t t0;
+    uint32_t n_kv;
+    uint32_t n_kv_pad;
+    uint32_t hsk;
+    uint32_t hsv;
+    uint32_t q_tok;
+    uint32_t q_head;
+    uint32_t k_row;
+    uint32_t v_row;
+    uint32_t m_row;
+    uint32_t ks;
+    uint32_t s_off;
+    uint32_t p_off;
+    uint32_t o_off;
+    float    scale;
+};
+
+struct vk_op_mla2_push_constants {
+    uint32_t N, t0, n_kv, n_kv_pad, hsk, hsv, q_tok, q_head, k_row, v_row, m_row, ks;
+    uint32_t qh_off, mv_off, s_off, p_off, o_off, c_off, kv, nseg;
+    float    scale;
+};
+
+struct vk_xdev_door_push_constants {
+    uint32_t slot;
+    uint32_t want;
+    uint32_t maxspin;
+};
+
+struct vk_op_fa_sparse_cmp_push_constants {
+    uint32_t n_kv_max;
+    uint32_t nem1;
+};
+
+struct vk_op_fa_sparse_from_sel_push_constants {
+    uint32_t n_sel;
+    uint32_t n_kv_max;
+    uint32_t KV;
+    uint32_t nem1;
+    uint32_t s_row;
+    uint32_t l_row;
 };
 
 struct vk_op_flash_attn_sparse_compact_push_constants {

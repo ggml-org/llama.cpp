@@ -1,3 +1,6 @@
+#include <atomic>
+#include <chrono>
+#include <mutex>
 #include "ggml-vulkan-common.h"
 
 #include <cstdint>
@@ -220,7 +223,27 @@ vk_buffer ggml_vk_create_buffer_check(vk_device& device, size_t size, vk::Memory
 vk_buffer ggml_vk_create_buffer_device(vk_device& device, size_t size) {
     vk_buffer buf;
     try {
-        if (device->prefer_host_memory) {
+        if (device->uma && device->uma_gtt && device->uma_vram_budget > 0 &&
+                device->uma_vram_used.load() + size <= device->uma_vram_budget) {
+            // within the VRAM budget: the usual UMA order (VRAM domain first)
+            buf = ggml_vk_create_buffer(device, size, {vk::MemoryPropertyFlagBits::eDeviceLocal | vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent,
+                                                       vk::MemoryPropertyFlagBits::eDeviceLocal,
+                                                       vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent});
+            if (buf->size > 0 && (buf->memory_property_flags & vk::MemoryPropertyFlagBits::eDeviceLocal)) {
+                buf->uma_vram_counted = true;
+                device->uma_vram_used.fetch_add(buf->size);
+            }
+        } else if (device->uma && device->uma_gtt) {
+            // GTT first (host-visible, not the VRAM domain); the carve-out stays free for page tables
+            static bool said = false;
+            if (device->uma_vram_budget > 0 && !said) {
+                said = true;
+                std::cerr << "ggml_vulkan: " << device->name << " UMA VRAM budget " << (device->uma_vram_budget >> 20)
+                          << " MiB reached (" << (device->uma_vram_used.load() >> 20) << " MiB used), further buffers in GTT" << std::endl;
+            }
+            buf = ggml_vk_create_buffer(device, size, {vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent,
+                                                       vk::MemoryPropertyFlagBits::eDeviceLocal});
+        } else if (device->prefer_host_memory) {
             buf = ggml_vk_create_buffer(device, size, {vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent,
                                                        vk::MemoryPropertyFlagBits::eDeviceLocal});
         } else if (device->uma) {
@@ -603,9 +626,35 @@ bool ggml_vk_buffer_write_async(vk_context subctx, vk_buffer& dst, size_t offset
 
 void ggml_vk_buffer_write_2d(vk_buffer& dst, size_t offset, const void * src, size_t spitch, size_t dpitch, size_t width, size_t height) {
     VK_LOG_DEBUG("ggml_vk_buffer_write_2d(" << width << ", " << height << ")");
-    // Buffer is already mapped
-    if(dst->memory_property_flags & vk::MemoryPropertyFlagBits::eHostVisible) {
+    // Buffer is already mapped. On a discrete GPU behind a slow link (USB4) a CPU memcpy through the BAR is slow
+    // (Arc Pro B65 eGPU over USB4: ~1.0 GB/s, linear, vs the GPU's own DMA); GGML_VK_BAR_WRITE=0 sends discrete-GPU writes through the
+    // staging buffer + copyBuffer instead (6 Nov 2026, I12). Integrated GPUs keep the memcpy.
+    // Writes up to 64 KiB keep the memcpy (a GPU copy costs a submission, ~50 us).
+    static const bool bar_write = [] { const char * e = getenv("GGML_VK_BAR_WRITE"); return !e || atoi(e) != 0; }();
+    if((dst->memory_property_flags & vk::MemoryPropertyFlagBits::eHostVisible) && (bar_write || dst->device->uma || width * height <= 65536)) {
         GGML_ASSERT(dst->memory_property_flags & vk::MemoryPropertyFlagBits::eHostCoherent);
+        // GGML_VK_BAR_STATS=1: count CPU writes through a discrete GPU's BAR (calls and bytes by size class, time in memcpy), printed at exit
+        static const bool bar_stats = [] { const char * e = getenv("GGML_VK_BAR_STATS"); return e && atoi(e) != 0; }();
+        if (bar_stats && !dst->device->uma) {
+            static std::atomic<uint64_t> st[5];   // bytes small, calls small, bytes large, calls large, total us
+            static std::once_flag once;
+            std::call_once(once, [] { atexit([] {
+                fprintf(stderr, "ggml_vulkan: BAR writes: <=64 KiB %llu calls %.1f MB, >64 KiB %llu calls %.1f MB, %.1f ms in memcpy\n",
+                        (unsigned long long) st[1].load(), st[0].load() / 1e6, (unsigned long long) st[3].load(), st[2].load() / 1e6, st[4].load() / 1e3);
+            }); });
+            const size_t nb = width * height;
+            st[nb <= 65536 ? 0 : 2] += nb; st[nb <= 65536 ? 1 : 3]++;
+            const auto t0 = std::chrono::steady_clock::now();
+            if (width == spitch && width == dpitch) {
+                memcpy((uint8_t *)dst->ptr + offset, src, width * height);
+            } else {
+                for (size_t i = 0; i < height; i++) {
+                    memcpy((uint8_t *)dst->ptr + offset + i * dpitch, (const uint8_t *) src + i * spitch, width);
+                }
+            }
+            st[4] += std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
+            return;
+        }
 
         if (width == spitch && width == dpitch) {
             memcpy((uint8_t *)dst->ptr + offset, src, width * height);
