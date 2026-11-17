@@ -2148,6 +2148,23 @@ ggml_backend_buffer_type_t ggml_backend_sycl_host_buffer_type() {
 }
 
 // buffer pool for sycl (legacy)
+static thread_local const ggml_tensor * g_sycl_cur_node = nullptr;   // node in ggml_sycl_compute_forward (pool trace)
+
+static void ggml_sycl_pool_trace(const char * pool, int device, size_t request, size_t grow, size_t total) {
+    static const long long min_mib = [] { const char * e = getenv("GGML_SYCL_POOL_TRACE"); return e ? atoll(e) : -1LL; }();
+    if (min_mib < 0 || (long long) (grow >> 20) < min_mib) {
+        return;
+    }
+    const ggml_tensor * n = g_sycl_cur_node;
+    fprintf(stderr, "[sycl] POOL_TRACE %s[%d] +%zu MiB (total %zu MiB) for %zu B in %s %s [%lld,%lld,%lld] src0 %s [%lld,%lld,%lld] src1 [%lld,%lld,%lld]\n",
+            pool, device, grow >> 20, total >> 20, request, n ? n->name : "-", n ? ggml_op_desc(n) : "-",
+            n ? (long long) n->ne[0] : 0LL, n ? (long long) n->ne[1] : 0LL, n ? (long long) n->ne[2] : 0LL,
+            n && n->src[0] ? ggml_type_name(n->src[0]->type) : "-", n && n->src[0] ? (long long) n->src[0]->ne[0] : 0LL,
+            n && n->src[0] ? (long long) n->src[0]->ne[1] : 0LL, n && n->src[0] ? (long long) n->src[0]->ne[2] : 0LL,
+            n && n->src[1] ? (long long) n->src[1]->ne[0] : 0LL, n && n->src[1] ? (long long) n->src[1]->ne[1] : 0LL,
+            n && n->src[1] ? (long long) n->src[1]->ne[2] : 0LL);
+}
+
 struct ggml_sycl_pool_leg : public ggml_sycl_pool {
     static const int MAX_SYCL_BUFFERS = 256;
 
@@ -2260,6 +2277,7 @@ struct ggml_sycl_pool_leg : public ggml_sycl_pool {
 
         *actual_size = look_ahead_size;
         pool_size += look_ahead_size;
+        ggml_sycl_pool_trace("pool_leg", device, size, look_ahead_size, pool_size);
 
 #ifdef DEBUG_SYCL_MALLOC
         GGML_LOG_DEBUG("%s[%d]: %d buffers, max_size = %u MB, pool_size = %u MB, requested %u MB\n", __func__, id, nnz,
@@ -2341,10 +2359,19 @@ struct ggml_sycl_pool_vmm : public ggml_sycl_pool {
 
             GGML_ASSERT(pool_size + reserve_size <= SYCL_POOL_VMM_MAX_SIZE);
 
+            ggml_sycl_pool_trace("pool_vmm", device, size, reserve_size, pool_size + reserve_size);
             if (ggml_sycl_memtrace_enabled()) {
                 GGML_LOG_INFO(GGML_SYCL_MEMTRACE_TAG " pool_vmm[%d] committing %5zu MiB (pool %5zu -> %5zu MiB)\n",
                               device, reserve_size / (1024 * 1024), pool_size / (1024 * 1024),
                               (pool_size + reserve_size) / (1024 * 1024));
+                if (const ggml_tensor * n = g_sycl_cur_node) {
+                    GGML_LOG_INFO(GGML_SYCL_MEMTRACE_TAG " pool_vmm[%d] request %zu B in node %s %s [%lld,%lld,%lld] src0 %s [%lld,%lld,%lld] src1 [%lld,%lld,%lld]\n",
+                                  device, size, n->name, ggml_op_desc(n), (long long) n->ne[0], (long long) n->ne[1], (long long) n->ne[2],
+                                  n->src[0] ? ggml_type_name(n->src[0]->type) : "-", n->src[0] ? (long long) n->src[0]->ne[0] : 0LL,
+                                  n->src[0] ? (long long) n->src[0]->ne[1] : 0LL, n->src[0] ? (long long) n->src[0]->ne[2] : 0LL,
+                                  n->src[1] ? (long long) n->src[1]->ne[0] : 0LL, n->src[1] ? (long long) n->src[1]->ne[1] : 0LL,
+                                  n->src[1] ? (long long) n->src[1]->ne[2] : 0LL);
+                }
                 ggml_sycl_memtrace_report("before pool_vmm commit");
             }
 
@@ -5501,11 +5528,12 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor
         // every quantized matrix, not only the large ones; GGML_SYCL_MMVQ_SLICE_SPLIT=1: equal slices (10 = 5 + 5)
         static const int64_t slice_all = [] { const char * e = getenv("GGML_SYCL_MMVQ_SLICE_ALL"); return (int64_t) (e ? atoi(e) : 0); }();
         static const bool    slice_even = [] { const char * e = getenv("GGML_SYCL_MMVQ_SLICE_SPLIT"); return e && atoi(e) == 1; }();
+        static const int64_t slice_max  = [] { const char * e = getenv("GGML_SYCL_MMVQ_SLICE_MAX"); return (int64_t) (e ? std::max(256, atoi(e)) : 256); }();
         const int64_t ncols = src1->ne[1];
         const bool small_batch = ncols <= slice_all;
         if (slice_on && dst->op == GGML_OP_MUL_MAT && !ggml_backend_buffer_is_sycl_split(src0->buffer) &&
             ggml_is_quantized(src0->type) && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
-            ncols > MMVQ_MAX_BATCH_SIZE && ncols <= 256 && src1->ne[2] == 1 && src1->ne[3] == 1 &&
+            ncols > MMVQ_MAX_BATCH_SIZE && (ncols <= 256 || (ncols <= slice_max && !small_batch)) && src1->ne[2] == 1 && src1->ne[3] == 1 &&
             ggml_is_contiguous(src1) && ggml_is_contiguous(dst) &&
             (src0->ne[0] % 256 == 0 || (small_batch && src0->ne[0] % ggml_blck_size(src0->type) == 0 && src0->ne[0] % QK8_1 == 0)) &&
             (small_batch || src0->ne[0] * src0->ne[1] * (int64_t) sizeof(sycl::half) >= slice_min)) {
@@ -6814,6 +6842,7 @@ catch (sycl::exception const &exc) {
 
 static bool ggml_sycl_compute_forward(ggml_backend_sycl_context & ctx, struct ggml_tensor * dst) try {
     GGML_SYCL_DEBUG("[SYCL] ggml_sycl_compute_forward: dst=%s, op=%s\n", dst->name, ggml_op_name(dst->op));
+    g_sycl_cur_node = dst;
     if (!g_sycl_loaded) return false;
 
     if (dst->src[0] != nullptr && ggml_backend_buffer_is_sycl_split(dst->src[0]->buffer)) {

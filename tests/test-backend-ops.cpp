@@ -10713,6 +10713,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, m, n, 10240, {1, 1}, {1, 1}));
         }
     }
+    // more than 256 columns on a quantized matrix (GGML_SYCL_MMVQ_SLICE_MAX with GGML_SYCL_MMVQ_SLICE_MIB=0)
+    for (int n : {257, 258, 300, 512}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 1024, n, 2560, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 512, n, 2560, {1, 1}, {1, 1}));
+    }
     // 9..16-column verify batches (GGML_SYCL_MMVQ_SLICE_ALL, GGML_SYCL_F32_GEMV_MAXCOLS, MMID 9..16 tokens)
     for (int n = 9; n <= 16; n++) {
         for (ggml_type t : {GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_Q5_1, GGML_TYPE_Q6_K, GGML_TYPE_BF16, GGML_TYPE_F16}) {
