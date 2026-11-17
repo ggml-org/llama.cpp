@@ -13267,6 +13267,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {16, 2},  1025,   1, true, true,  8, 30, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {16, 1},  1025,  64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}));
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {16, 1}, 16384,   1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
+    // patch_fa2: decode / verify sizes with one and two KV streams, the model's GQA 12, server cache layout
+    for (int nb : { 1, 5, 10, 16 }) {
+        for (int kv : { 1024, 4096 }) {
+            for (int nr3 : { 1, 2 }) {
+                test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {12, nr3}, kv, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}, false));
+            }
+        }
+    }
     // patch_fa1: prompt-sized batches (oneDNN / oneMKL paths) with the server's own K/V layout (permuted, heads packed:
     // kv_view = false), with a padded view, and with two KV streams (ne[3] = 2: -np 2 without a unified KV cache)
     for (ggml_type t : { GGML_TYPE_Q8_0, GGML_TYPE_F16 }) {
