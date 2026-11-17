@@ -5352,7 +5352,7 @@ static bool can_use_mul_mat_q(const ggml_tensor * src0, const ggml_tensor * src1
 }
 
 // F32 weights x 1-8 F32 columns: one work-group per output row, all columns at once
-template <int WG>
+template <int WG, int MC = 8>
 static void launch_mul_mat_f32_gemv(const float * x, const float * y, float * dst, int ncols_x, int nrows,
                                     int ny, dpct::queue_ptr stream) {
     stream->parallel_for(
@@ -5361,22 +5361,22 @@ static void launch_mul_mat_f32_gemv(const float * x, const float * y, float * ds
             const int     row = it.get_group(0);
             const int     tid = it.get_local_id(0);
             const float * xr  = x + (size_t) row * ncols_x;
-            float         acc[8];
+            float         acc[MC];
 #pragma unroll
-            for (int c = 0; c < 8; ++c) {
+            for (int c = 0; c < MC; ++c) {
                 acc[c] = 0.0f;
             }
             for (int k = tid; k < ncols_x; k += WG) {
                 const float xv = xr[k];
 #pragma unroll
-                for (int c = 0; c < 8; ++c) {
+                for (int c = 0; c < MC; ++c) {
                     if (c < ny) {
                         acc[c] += xv * y[(size_t) c * ncols_x + k];
                     }
                 }
             }
 #pragma unroll
-            for (int c = 0; c < 8; ++c) {
+            for (int c = 0; c < MC; ++c) {
                 if (c < ny) {
                     const float s = sycl::reduce_over_group(it.get_group(), acc[c], sycl::plus<float>());
                     if (tid == 0) {
@@ -5426,9 +5426,13 @@ static bool ggml_sycl_mul_mat_f32_gemv(ggml_backend_sycl_context & ctx, const gg
         const char * e = getenv("GGML_SYCL_F32_GEMV_SMALL");
         return e != nullptr && atoi(e) != 0;
     }();
+    static const int64_t max_cols = [] {   // GGML_SYCL_F32_GEMV_MAXCOLS (17 Nov 2026): up to 16 columns
+        const char * e = getenv("GGML_SYCL_F32_GEMV_MAXCOLS");
+        return (int64_t) (e ? std::max(1, std::min(16, atoi(e))) : 8);
+    }();
     const int64_t ny = src1->ne[1] * src1->ne[2] * src1->ne[3];
     if (!enabled || dst->op != GGML_OP_MUL_MAT || src0->type != GGML_TYPE_F32 || src1->type != GGML_TYPE_F32 ||
-        dst->type != GGML_TYPE_F32 || ny > 8 || src0->ne[2] != 1 || src0->ne[3] != 1 ||
+        dst->type != GGML_TYPE_F32 || ny > max_cols || src0->ne[2] != 1 || src0->ne[3] != 1 ||
         (src0->ne[1] < 16 && !(small_rows && ny == 1) && !(rc_mode >= 1 && ny >= 2)) ||  /* 1-15 rows: 1 column only (4 columns: 28 vs 19 us) */ src0->ne[1] >= 128 ||  // measured: only 16-127 rows beat the stock path (48x2560: 10 vs 19 us)
         ggml_backend_buffer_is_sycl_split(src0->buffer) || !ggml_is_contiguous(src0) ||
         !ggml_is_contiguous(src1) || !ggml_is_contiguous(dst) || src0->ne[1] > INT_MAX || src0->ne[0] > INT_MAX) {
@@ -5443,8 +5447,18 @@ static bool ggml_sycl_mul_mat_f32_gemv(ggml_backend_sycl_context & ctx, const gg
     const float * x = (const float *) src0->data;
     const float * y = (const float *) src1->data;
     float *       d = (float *) dst->data;
+    if (ny > 8) {
+        static bool said = false;
+        if (!said) { said = true; fprintf(stderr, "[sycl] GGML_SYCL_F32_GEMV_MAXCOLS: in use (first: %s k=%lld rows=%lld cols=%lld)\n", dst->name, (long long) src0->ne[0], (long long) src0->ne[1], (long long) ny); }
+    }
     if (ny >= 2 && ((rc_mode >= 1 && src0->ne[1] < 16) || (rc_mode >= 2 && src0->ne[1] < 128))) {
         launch_mul_mat_f32_gemv_rc<256>(x, y, d, (int) src0->ne[0], (int) src0->ne[1], (int) ny, ctx.stream());
+    } else if (ny > 8 && src0->ne[1] < 16) {
+        launch_mul_mat_f32_gemv<1024, 16>(x, y, d, (int) src0->ne[0], (int) src0->ne[1], (int) ny, ctx.stream());
+    } else if (ny > 8 && src0->ne[1] < 128) {
+        launch_mul_mat_f32_gemv<256, 16>(x, y, d, (int) src0->ne[0], (int) src0->ne[1], (int) ny, ctx.stream());
+    } else if (ny > 8) {
+        launch_mul_mat_f32_gemv<128, 16>(x, y, d, (int) src0->ne[0], (int) src0->ne[1], (int) ny, ctx.stream());
     } else if (src0->ne[1] < 16) {
         launch_mul_mat_f32_gemv<1024>(x, y, d, (int) src0->ne[0], (int) src0->ne[1], (int) ny, ctx.stream());
     } else if (src0->ne[1] < 128) {
@@ -5483,14 +5497,48 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor
     {
         static const bool    slice_on  = [] { const char * e = getenv("GGML_SYCL_MMVQ_SLICE"); return !e || atoi(e) != 0; }();
         static const int64_t slice_min = [] { const char * e = getenv("GGML_SYCL_MMVQ_SLICE_MIB"); return (int64_t) (e ? atoll(e) : 256) << 20; }();
+        // GGML_SYCL_MMVQ_SLICE_ALL=N (17 Nov 2026): 9..N columns (2-3 conversations' verify batches) take the slices on
+        // every quantized matrix, not only the large ones; GGML_SYCL_MMVQ_SLICE_SPLIT=1: equal slices (10 = 5 + 5)
+        static const int64_t slice_all = [] { const char * e = getenv("GGML_SYCL_MMVQ_SLICE_ALL"); return (int64_t) (e ? atoi(e) : 0); }();
+        static const bool    slice_even = [] { const char * e = getenv("GGML_SYCL_MMVQ_SLICE_SPLIT"); return e && atoi(e) == 1; }();
         const int64_t ncols = src1->ne[1];
+        const bool small_batch = ncols <= slice_all;
         if (slice_on && dst->op == GGML_OP_MUL_MAT && !ggml_backend_buffer_is_sycl_split(src0->buffer) &&
             ggml_is_quantized(src0->type) && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
             ncols > MMVQ_MAX_BATCH_SIZE && ncols <= 256 && src1->ne[2] == 1 && src1->ne[3] == 1 &&
-            ggml_is_contiguous(src1) && ggml_is_contiguous(dst) && src0->ne[0] % 256 == 0 &&
-            src0->ne[0] * src0->ne[1] * (int64_t) sizeof(sycl::half) >= slice_min) {
-            for (int64_t c = 0; c < ncols; c += MMVQ_MAX_BATCH_SIZE) {
-                const int64_t n = std::min<int64_t>(MMVQ_MAX_BATCH_SIZE, ncols - c);
+            ggml_is_contiguous(src1) && ggml_is_contiguous(dst) &&
+            (src0->ne[0] % 256 == 0 || (small_batch && src0->ne[0] % ggml_blck_size(src0->type) == 0 && src0->ne[0] % QK8_1 == 0)) &&
+            (small_batch || src0->ne[0] * src0->ne[1] * (int64_t) sizeof(sycl::half) >= slice_min)) {
+            static const bool wide = [] { const char * e = getenv("GGML_SYCL_MMVQ_WIDE"); return e && atoi(e) != 0; }();
+            ggml_tensor_extra_gpu * wx = static_cast<ggml_tensor_extra_gpu *>(src0->extra);
+            if (wide && small_batch && ncols <= 16 && !g_ggml_sycl_prioritize_dmmv && wx && !wx->optimized_feature.reorder &&
+                (src0->type == GGML_TYPE_Q8_0 || src0->type == GGML_TYPE_Q4_K) && g_ggml_sycl_enable_optimize &&
+                ctx.opt_feature.reorder && ggml_sycl_supports_reorder_mmvq(src0->type) && reorder_qw(src0, ctx.stream())) {
+                wx->optimized_feature.reorder = true;
+            }
+            if (wide && small_batch && ncols <= 16 && !g_ggml_sycl_prioritize_dmmv && wx && wx->optimized_feature.reorder &&
+                (src0->type == GGML_TYPE_Q8_0 || src0->type == GGML_TYPE_Q4_K) && src0->ne[1] <= INT_MAX) {
+                const int64_t ne00   = src0->ne[0];
+                const int     padded = GGML_PAD((int) ne00, MATRIX_ROW_PADDING);
+                const int     scy    = padded * (int) sizeof(block_q8_1) / QK8_1;
+                ggml_sycl_pool_alloc<char> q8(ctx.pool(), (size_t) ncols * scy);
+                quantize_row_q8_1_sycl<quantize_and_reorder_q8_1_soa>((const float *) src1->data, q8.get(), (int) ne00,
+                                                                      (int) ncols, padded, ctx.stream());
+                if (ggml_sycl_mmvq_reorder_wide(src0->type, src0->data, q8.get(), (float *) dst->data, (int) ne00,
+                                                (int) src0->ne[1], (int) ncols, scy, (int) dst->ne[0], ctx.stream())) {
+                    static bool said = false;
+                    if (!said) { said = true; fprintf(stderr, "[sycl] GGML_SYCL_MMVQ_WIDE: in use (first: %s %s k=%lld rows=%lld cols=%lld)\n", dst->name, ggml_type_name(src0->type), (long long) ne00, (long long) src0->ne[1], (long long) ncols); }
+                    return;
+                }
+            }
+            const int64_t nslices = (ncols + MMVQ_MAX_BATCH_SIZE - 1) / MMVQ_MAX_BATCH_SIZE;
+            const int64_t step    = (small_batch && slice_even) ? (ncols + nslices - 1) / nslices : MMVQ_MAX_BATCH_SIZE;
+            if (small_batch && src0->ne[0] * src0->ne[1] * (int64_t) sizeof(sycl::half) < slice_min) {
+                static bool said = false;
+                if (!said) { said = true; fprintf(stderr, "[sycl] GGML_SYCL_MMVQ_SLICE_ALL: in use (first: %s %s k=%lld rows=%lld cols=%lld, step %lld)\n", dst->name, ggml_type_name(src0->type), (long long) src0->ne[0], (long long) src0->ne[1], (long long) ncols, (long long) step); }
+            }
+            for (int64_t c = 0; c < ncols; c += step) {
+                const int64_t n = std::min<int64_t>(step, ncols - c);
                 ggml_tensor s1 = *src1;
                 ggml_tensor d  = *dst;
                 s1.ne[1] = n;
@@ -6164,6 +6212,26 @@ static bool ggml_sycl_mul_mat_id_mmvq_fused_tokens(
                                               src1_padded_cols, stream);
     }
     const size_t src1_row_stride = (ne11 == 1) ? 0 : bytes_per_qrow;
+    // GGML_SYCL_MMID_TOKENS_ONE=1 (17 Nov 2026): one launch for all ne12 tokens (same kernel body per row)
+    static const bool tokens_one = [] { const char * e = getenv("GGML_SYCL_MMID_TOKENS_ONE"); return e && atoi(e) != 0; }();
+    if (tokens_one && ids->nb[1] % sizeof(int32_t) == 0) {
+        static bool said = false;
+        if (!said) { said = true; fprintf(stderr, "[sycl] GGML_SYCL_MMID_TOKENS_ONE: in use (first: %s %s tokens=%lld reorder %d)\n", dst->name, ggml_type_name(src0->type), (long long) ne12, (int) use_reorder); }
+        const int    its = (int) (ids->nb[1] / sizeof(int32_t));
+        const size_t yts = (size_t) ne11 * bytes_per_qrow;
+        if (use_reorder) {
+            if (ggml_sycl_mul_mat_vec_q_id_reorder_tokens(src0->type, src0->data, src1_ddq, (const int32_t *) ids->data,
+                                                          (float *) dst->data, (int) ne10, nrows, n_experts_used, (int) ne12,
+                                                          src0->nb[2], dst->nb[1], src1_row_stride, its, yts, dst->nb[2], stream)) {
+                return true;
+            }
+        } else if (ggml_sycl_mul_mat_vec_moe_gemv_tokens(src0->type, src0->data, src1_ddq, (const int32_t *) ids->data,
+                                                         n_experts_used, (int) ne12, (float *) dst->data, (int) ne10, nrows,
+                                                         src0->nb[2], src0->nb[1], src1_row_stride, dst->nb[1], its, yts,
+                                                         dst->nb[2], stream)) {
+            return true;
+        }
+    }
     for (int64_t t = 0; t < ne12; t++) {
         const int32_t * ids_t = (const int32_t *) ((const char *) ids->data + t * ids->nb[1]);
         const char *    y_t   = src1_ddq + (size_t) t * ne11 * bytes_per_qrow;
