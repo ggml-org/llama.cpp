@@ -580,6 +580,20 @@ llama_context::llama_context(
             !model.has_tensor_overrides() &&
             cparams.moe_cache_size == 0; // not supported by the MoE cache
 
+        // LLAMA_PIPELINE_PARALLEL=1: force pipeline parallelism for a layer split over several devices even when the
+        // placement was made by --fit / tensor overrides (some tensors on the host), =0: never. The device checks
+        // below still apply. (3 x Arc Pro B70 system, 16 Nov 2026: three cards, one working at a time without it.)
+        {
+            const char * e = getenv("LLAMA_PIPELINE_PARALLEL");
+            if (e != nullptr) {
+                const bool before = pipeline_parallel;
+                pipeline_parallel = atoi(e) != 0 && model.n_devices() > 1 && model.split_mode() == LLAMA_SPLIT_MODE_LAYER;
+                LLAMA_LOG_INFO("%s: LLAMA_PIPELINE_PARALLEL=%s: pipeline parallelism %s (default would be %s; n_devices %zu, n_gpu_layers %d, n_layer_all %d, overrides %d)\n",
+                        __func__, e, pipeline_parallel ? "forced on" : "off", before ? "on" : "off", (size_t) model.n_devices(),
+                        (int) model.n_gpu_layers(), (int) model.hparams.n_layer_all, (int) model.has_tensor_overrides());
+            }
+        }
+
         // pipeline parallelism requires support for async compute and events in all devices
         if (pipeline_parallel) {
             for (auto & backend : backends) {

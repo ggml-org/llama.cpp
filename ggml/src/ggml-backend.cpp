@@ -2356,6 +2356,17 @@ ggml_backend_sched_t ggml_backend_sched_new(
 
     sched->n_backends = n_backends;
     sched->n_copies = parallel ? GGML_SCHED_MAX_COPIES : 1;
+    // GGML_SCHED_COPIES=2..4: pipeline depth (input copies per split). Each copy costs host and device memory for every
+    // split input; with three cards 3 is the useful depth (3 x Arc Pro B70 system: 4 copies needed 11 GB of pinned host memory).
+    if (parallel) {
+        const char * e = getenv("GGML_SCHED_COPIES");
+        if (e != NULL) {
+            const int n = atoi(e);
+            if (n >= 2 && n <= GGML_SCHED_MAX_COPIES) {
+                sched->n_copies = n;
+            }
+        }
+    }
 
     // initialize hash table
     // FIXME: needs to be size*2 to account for leafs (do it in graph_split instead)
