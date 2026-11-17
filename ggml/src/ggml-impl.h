@@ -248,8 +248,8 @@ struct ggml_hash_set {
     struct ggml_tensor ** keys; // actual tensors in the set, keys[i] is only defined if ggml_bitset_get(used, i)
 };
 
-struct ggml_hash_set ggml_hash_set_new(size_t size);
-void                 ggml_hash_set_free(struct ggml_hash_set * hash_set);
+GGML_API struct ggml_hash_set ggml_hash_set_new(size_t size);
+GGML_API void                 ggml_hash_set_free(struct ggml_hash_set * hash_set);
 
 // returns the minimum size for a hash set that can hold min_sz elements
 size_t ggml_hash_size(size_t min_sz);
