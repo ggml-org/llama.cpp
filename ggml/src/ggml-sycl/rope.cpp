@@ -389,10 +389,20 @@ rope_multi_sycl(const T *x, T *dst, const int ne00, const int ne01,
                 const float *freq_factors, const mrope_sections sections,
                 const bool is_imrope, dpct::queue_ptr stream) {
     GGML_ASSERT(ne00 % 2 == 0);
-    const dpct::dim3 block_dims(1, SYCL_ROPE_BLOCK_SIZE, 1);
-    const int n_blocks_x =
-        (ne00 + 2 * SYCL_ROPE_BLOCK_SIZE - 1) / (2 * SYCL_ROPE_BLOCK_SIZE);
-    const dpct::dim3 block_nums(nr, n_blocks_x, 1);
+    // short rows: a slice of half the row (rounded up to 32) per row, several rows per work-group; the kernel has
+    // no row guard, so the row count per group must divide nr
+    int rows_per_wg = 1;
+    int lanes       = SYCL_ROPE_BLOCK_SIZE;
+    if (ne00 <= 2 * SYCL_ROPE_BLOCK_SIZE) {
+        lanes       = (ne00 / 2 + 31) / 32 * 32;
+        rows_per_wg = SYCL_ROPE_BLOCK_SIZE / lanes;
+        while (rows_per_wg > 1 && nr % rows_per_wg != 0) {
+            rows_per_wg /= 2;
+        }
+    }
+    const dpct::dim3 block_dims(rows_per_wg, lanes, 1);
+    const int n_blocks_x = (ne00 + 2 * lanes - 1) / (2 * lanes);
+    const dpct::dim3 block_nums(nr / rows_per_wg, n_blocks_x, 1);
 
     const float theta_scale = powf(freq_base, -2.0f / n_dims);
 

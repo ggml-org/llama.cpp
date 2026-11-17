@@ -221,12 +221,79 @@ static void topk_moe_kernel(const float * __restrict__ logits,
     }
 }
 
+// GGML_SYCL_TOPK_MOE_V2=2: one work-item per expert, rank by counting (no-delayed-softmax path only)
+template <int n_experts>
+static void topk_moe_rank_kernel(const float * __restrict__ logits,
+                                 float * __restrict__       weights,
+                                 int32_t * __restrict__     ids,
+                                 const int                  n_expert_used,
+                                 const float                clamp_val,
+                                 const float                scale_val,
+                                 const topk_moe_config       config,
+                                 float *                    slm) {
+    auto      it  = sycl::ext::oneapi::this_work_item::get_nd_item<1>();
+    auto      g   = it.get_group();
+    const int row = it.get_group(0);
+    const int e   = it.get_local_id(0);
+
+    const float x = logits[(size_t) n_experts * row + e];
+    float       p;
+    if (config.use_sigmoid) {
+        p = 1.f / (1.f + sycl::exp(-x));
+    } else {
+        const float m  = sycl::reduce_over_group(g, x, sycl::maximum<float>());
+        const float ex = sycl::exp(x - m);
+        const float s  = sycl::reduce_over_group(g, ex, sycl::plus<float>());
+        p              = ex * (1.0f / s);
+    }
+    if (sycl::isnan(p)) {
+        p = -FLT_MAX;
+    }
+    slm[e] = p;
+    sycl::group_barrier(g);
+
+    int rank = 0;
+#pragma unroll 16
+    for (int j = 0; j < n_experts; j++) {
+        const float v = slm[j];
+        rank += (v > p) || (v == p && j < e);
+    }
+    const bool sel = rank < n_expert_used;
+
+    float w = p;
+    if (config.with_norm) {
+        float s = sycl::reduce_over_group(g, sel ? p : 0.0f, sycl::plus<float>());
+        s       = sycl::fmax(s, clamp_val);
+        w       = p * (1.0f / s);
+    }
+    if (sel) {
+        ids[(size_t) n_experts * row + rank]         = e;
+        weights[(size_t) n_expert_used * row + rank] = w * scale_val;
+    }
+}
+
 template <int n_experts>
 static void launch_topk_moe(queue_ptr stream, const float * logits, float * weights, int32_t * ids, int n_rows,
                             int n_expert_used, float clamp_val, float scale_val, const topk_moe_config & config) {
     const sycl::range<1> block_dims(WARP_SIZE);
     const sycl::range<1> block_nums(n_rows);
-    static const bool v2 = [] { const char * e = getenv("GGML_SYCL_TOPK_MOE_V2"); return e && atoi(e) != 0; }();
+    static const int topk_ver = [] { const char * e = getenv("GGML_SYCL_TOPK_MOE_V2"); return e ? atoi(e) : 0; }();
+    if constexpr (n_experts >= 32 && n_experts <= 1024) {
+        if (topk_ver >= 2 && n_rows <= 16 && !config.delayed_softmax) {
+            stream->submit([&](sycl::handler & cgh) {
+                sycl::local_accessor<float, 1> slm(sycl::range<1>(n_experts), cgh);
+                cgh.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) n_rows * n_experts), sycl::range<1>(n_experts)),
+                                 [=](sycl::nd_item<1> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+                                     topk_moe_rank_kernel<n_experts>(
+                                         logits, weights, ids, n_expert_used, clamp_val, scale_val, config,
+                                         slm.get_multi_ptr<sycl::access::decorated::no>().get());
+                                     GGML_UNUSED(item_ct1);
+                                 });
+            });
+            return;
+        }
+    }
+    const bool v2 = topk_ver != 0;
     if (v2) {
         stream->parallel_for(sycl::nd_range<1>(block_nums * block_dims, block_dims),
                              [=](sycl::nd_item<1> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {

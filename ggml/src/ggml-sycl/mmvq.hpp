@@ -35,6 +35,40 @@ void ggml_sycl_op_mul_mat_vec_q(
 
 // Requires standard (non-reorder) block layout for src0.
 // Returns false if src0_type isn't handled; caller should fall back.
+bool ggml_sycl_moe_tiles_supported(enum ggml_type type);
+bool ggml_sycl_mul_mat_q4k_reorder_moe_tiles(int R, const void * vx, const void * vy, const int32_t * tiles, int n_tiles,
+                                             float * dst, int ncols, int nrows, size_t expert_stride,
+                                             size_t y_row_stride, size_t dst_row_stride, dpct::queue_ptr stream);
+// tiled MoE GEMM over expert-sorted rows (see mmvq.cpp); tiles: [expert, first row, n rows] per tile, n <= R
+bool ggml_sycl_mul_mat_q_moe_tiles(enum ggml_type type, int R, const void * vx, const void * vy, const int32_t * tiles,
+                                   int n_tiles, float * dst, int ncols, int nrows, size_t expert_stride,
+                                   size_t row_stride, size_t y_row_stride, size_t dst_row_stride,
+                                   dpct::queue_ptr stream);
+
+// one-token MUL_MAT_ID with the tiled-kernel decoders; ids on the device, vy q8_1 rows (y_row_stride 0 = shared)
+bool ggml_sycl_mul_mat_vec_moe_gemv(enum ggml_type type, const void * vx, const void * vy, const int32_t * ids,
+                                    int n_used, float * dst, int ncols, int nrows, size_t expert_stride,
+                                    size_t row_stride, size_t y_row_stride, size_t dst_row_stride,
+                                    dpct::queue_ptr stream);
+
+// 17 Nov 2026: all tokens of a few-token MUL_MAT_ID batch in one launch (GGML_SYCL_MMID_TOKENS_ONE); per-token strides:
+// ids in int32 elements, y and dst in bytes
+bool ggml_sycl_mul_mat_vec_moe_gemv_tokens(enum ggml_type type, const void * vx, const void * vy, const int32_t * ids,
+                                           int n_used, int ntok, float * dst, int ncols, int nrows, size_t expert_stride,
+                                           size_t row_stride, size_t y_row_stride, size_t dst_row_stride,
+                                           int ids_tok_stride, size_t y_tok_stride, size_t dst_tok_stride,
+                                           dpct::queue_ptr stream);
+// GGML_SYCL_MMID_DEDUP: as the _tokens functions, but an expert chosen by several tokens is read once (2..16 tokens;
+// reordered = Q4_K reorder layout, else the MoE GEMV decoders Q8_0 (with GGML_SYCL_MOE_GEMV_Q8) / Q4_K / Q5_K / Q5_1)
+bool ggml_sycl_mul_mat_vec_moe_dedup(enum ggml_type type, bool reordered, const void * vx, const void * vy,
+                                     const int32_t * ids, int n_used, int ntok, float * dst, int ncols, int nrows,
+                                     size_t expert_stride, size_t row_stride, size_t y_row_stride, size_t dst_row_stride,
+                                     int ids_tok_stride, size_t y_tok_stride, size_t dst_tok_stride, dpct::queue_ptr stream);
+bool ggml_sycl_mul_mat_vec_q_id_reorder_tokens(
+    enum ggml_type src0_type, const void * vx_base, const void * vy, const int32_t * ids_dev, float * dst_base,
+    int ncols, int nrows, int n_experts_used, int ntok, size_t expert_weight_stride, size_t dst_row_stride,
+    size_t src1_row_stride, int ids_tok_stride, size_t y_tok_stride, size_t dst_tok_stride, dpct::queue_ptr stream);
+
 bool ggml_sycl_mul_mat_vec_q_id(
     enum ggml_type     src0_type,
     const void *       vx_base,             // start of stacked expert weights
@@ -65,6 +99,12 @@ bool ggml_sycl_mul_mat_vec_q_id_reorder(
     size_t             dst_row_stride,
     size_t             src1_row_stride,
     dpct::queue_ptr    stream);
+
+// 17 Nov 2026: 9..16 activation columns (ncols_dst) of a reordered Q8_0 / Q4_K matrix in one launch; vy quantized with
+// quantize_and_reorder_q8_1_soa. Returns false if the type or column count is not handled.
+bool ggml_sycl_mmvq_reorder_wide(enum ggml_type type, const void * vx, const void * vy, float * dst, int ncols,
+                                 int nrows, int ncols_dst, int stride_col_y_bytes, int stride_col_dst,
+                                 dpct::queue_ptr stream);
 
 // Fused dense-FFN GEMV: writes glu(gate . y, up . y) instead of the two mat-vec results.
 // vx / vgate must share shape, stride and reorder layout. Returns false if unhandled.

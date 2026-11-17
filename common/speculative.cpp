@@ -2223,7 +2223,14 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     dp.result_q->emplace_back(cur_p->data, cur_p->data + cur_p->size);
                 }
 
-                if (params.n_max <= (int) result.size() || (dp.n_max > 0 && dp.n_max <= (int) result.size())) {
+                // LLAMA_MTP_NMAX_LONG_CTX / LLAMA_MTP_NMAX_LONG: a shorter draft past a context length (opt-in)
+                static const int nmax_long_ctx = std::getenv("LLAMA_MTP_NMAX_LONG_CTX") ? std::atoi(std::getenv("LLAMA_MTP_NMAX_LONG_CTX")) : 0;
+                static const int nmax_long     = std::getenv("LLAMA_MTP_NMAX_LONG")     ? std::atoi(std::getenv("LLAMA_MTP_NMAX_LONG"))     : 0;
+                const int n_max_cur = (nmax_long_ctx > 0 && nmax_long > 0 && dp.pos0 >= nmax_long_ctx)
+                        ? std::min(params.n_max, nmax_long) : params.n_max;
+
+                // n_max_cur (B: shorter draft past a context length) and dp.n_max (A: per-call draft cap) both apply
+                if (n_max_cur <= (int) result.size() || (dp.n_max > 0 && dp.n_max <= (int) result.size())) {
                     drafting[seq_id] = false;
                     n_drafting--;
                     continue;
@@ -2440,9 +2447,26 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
 
         // consecutive accept rounds with low acceptance fraction (< 0.5)
         int n_low = 0;
+
+        // LLAMA_NGRAM_MOD_RAMP: current cap on the draft length (doubles after a fully accepted draft, back to the
+        // start value after a draft of which less than half was accepted)
+        int n_cap = 0;
+
+        // LLAMA_NGRAM_MOD_COOL: rounds left without n-gram drafts, and the current streak of missed drafts
+        int n_cool = 0;
+        int n_miss = 0;
     };
 
     std::vector<seq_info> sinfos;
+
+    // LLAMA_NGRAM_MOD_RAMP=N (0 = off): start with drafts of N tokens and double up to n_max while they are accepted in
+    // full. A long draft that the model does not follow costs a whole verify batch (B70: ~4 ms per token); with the ramp
+    // a divergence costs N tokens and a real copy reaches n_max after a few rounds.
+    const int ramp_start = [] { const char * e = std::getenv("LLAMA_NGRAM_MOD_RAMP"); return e ? std::max(0, atoi(e)) : 0; }();
+    // LLAMA_NGRAM_MOD_COOL=K (0 = off): after a draft of which less than half was accepted, hand out no n-gram draft for
+    // K rounds (the next drafter in the list works meanwhile); K doubles with each further miss in a row (up to 16 K)
+    // and the streak ends with a fully accepted draft. For text that resembles, but does not repeat, earlier text.
+    const int cool_rounds = [] { const char * e = std::getenv("LLAMA_NGRAM_MOD_COOL"); return e ? std::max(0, atoi(e)) : 0; }();
 
     common_speculative_impl_ngram_mod(
             const common_params_speculative & params,
@@ -2472,6 +2496,9 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
 
         sinfo.i_last = 0;
         sinfo.n_draft_last = 0;
+        sinfo.n_cap = ramp_start;
+        sinfo.n_cool = 0;
+        sinfo.n_miss = 0;
 
         const size_t n = mod.get_n();
         if (prompt.size() < n) {
@@ -2504,6 +2531,11 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
         const auto & prompt = *dparams.prompt;
 
         sinfo.n_draft_last = 0;
+
+        if (sinfo.n_cool > 0) {
+            sinfo.n_cool--;
+            return;
+        }
 
         const size_t cur_len = prompt.size();
         if (cur_len < mod.get_n()) {
@@ -2547,6 +2579,16 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
         }
         result.resize(result.size() - n);
 
+        // ramp: n_min was checked on the whole chain above; hand out only the current cap
+        if (ramp_start > 0) {
+            if (sinfo.n_cap <= 0) {
+                sinfo.n_cap = ramp_start;
+            }
+            if (result.size() > (size_t) sinfo.n_cap) {
+                result.resize(sinfo.n_cap);
+            }
+        }
+
         // store length of drafted n-gram for later acceptance analysis
         sinfo.n_draft_last = result.size();
     }
@@ -2579,6 +2621,21 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
         // compute acceptance fraction if we have a recorded draft length
         if (sinfo.n_draft_last > 0) {
             const double f_acc = (double)n_accepted / (double)sinfo.n_draft_last;
+            if (cool_rounds > 0) {
+                if ((size_t) n_accepted >= sinfo.n_draft_last) {
+                    sinfo.n_miss = 0;
+                } else if (f_acc < 0.5) {
+                    sinfo.n_miss = std::min(sinfo.n_miss + 1, 5);
+                    sinfo.n_cool = cool_rounds << (sinfo.n_miss - 1);
+                }
+            }
+            if (ramp_start > 0) {
+                if ((size_t) n_accepted >= sinfo.n_draft_last) {
+                    sinfo.n_cap = std::min<int>(params.n_max, std::max(sinfo.n_cap, ramp_start) * 2);
+                } else if (f_acc < 0.5) {
+                    sinfo.n_cap = ramp_start;
+                }
+            }
             if (f_acc < 0.25) {
                 sinfo.n_low++;
                 if (sinfo.n_low >= 5) {
