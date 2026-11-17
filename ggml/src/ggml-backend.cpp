@@ -2142,12 +2142,10 @@ static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
         if (ggml_sched_ordered(split_backend)) {
             // the backend snapshots the data and queues the write
         } else if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
-            { static int n_ = 0; if (getenv("GGML_SCHED_WHY") && n_++ < 6) fprintf(stderr, "[sched] sync site 3 split %d of %d (backend %d)
-", split_id, sched->n_splits, split_backend_id); }
+            { static int n_ = 0; if (getenv("GGML_SCHED_WHY") && n_++ < 6) fprintf(stderr, "[sched] sync site 3 split %d of %d (backend %d)\n", split_id, sched->n_splits, split_backend_id); }
             ggml_backend_event_synchronize(sched->events[split_backend_id][sched->cur_copy]);
         } else {
-            { static int n_ = 0; if (getenv("GGML_SCHED_WHY") && n_++ < 6) fprintf(stderr, "[sched] sync site 4 split %d of %d (backend %d)
-", split_id, sched->n_splits, split_backend_id); }
+            { static int n_ = 0; if (getenv("GGML_SCHED_WHY") && n_++ < 6) fprintf(stderr, "[sched] sync site 4 split %d of %d (backend %d)\n", split_id, sched->n_splits, split_backend_id); }
             ggml_backend_synchronize(split_backend);
         }
         ggml_backend_tensor_copy(input, input_cpy);
@@ -2163,8 +2161,7 @@ static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
         const bool dst_host = ggml_backend_buffer_is_host(input_cpy->buffer);
         if (!src_host && dst_host && input_backend->iface.get_tensor_async &&
             ggml_backend_dev_type(ggml_backend_get_device(split_backend)) == GGML_BACKEND_DEVICE_TYPE_CPU) {
-            { static int n_ = 0; if (getenv("GGML_SCHED_WHY") && n_++ < 6) fprintf(stderr, "[sched] sync site 5 split %d of %d (backend %d)
-", split_id, sched->n_splits, split_backend_id); }
+            { static int n_ = 0; if (getenv("GGML_SCHED_WHY") && n_++ < 6) fprintf(stderr, "[sched] sync site 5 split %d of %d (backend %d)\n", split_id, sched->n_splits, split_backend_id); }
             ggml_backend_synchronize(split_backend); // CPU: no-op
             ggml_backend_tensor_get_async(input_backend, input, input_cpy->data, 0, ggml_nbytes(input));
             sched->aio_pending[ggml_backend_sched_backend_id(sched, input_backend)] = true;
@@ -2172,8 +2169,7 @@ static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
         }
         if (src_host && !dst_host && split_backend->iface.set_tensor_async &&
             ggml_backend_dev_type(ggml_backend_get_device(input_backend)) == GGML_BACKEND_DEVICE_TYPE_CPU) {
-            { static int n_ = 0; if (getenv("GGML_SCHED_WHY") && n_++ < 6) fprintf(stderr, "[sched] sync site 6 split %d of %d (backend %d)
-", split_id, sched->n_splits, split_backend_id); }
+            { static int n_ = 0; if (getenv("GGML_SCHED_WHY") && n_++ < 6) fprintf(stderr, "[sched] sync site 6 split %d of %d (backend %d)\n", split_id, sched->n_splits, split_backend_id); }
             ggml_backend_synchronize(input_backend); // CPU: no-op
             ggml_backend_tensor_set_async(split_backend, input_cpy, input->data, 0, ggml_nbytes(input));
             return;
@@ -2184,12 +2180,10 @@ static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
     if (ggml_sched_ordered(split_backend)) {
         // the write is queued behind the backend's jobs
     } else if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
-        { static int n_ = 0; if (getenv("GGML_SCHED_WHY") && n_++ < 6) fprintf(stderr, "[sched] sync site 7 split %d of %d (backend %d)
-", split_id, sched->n_splits, split_backend_id); }
+        { static int n_ = 0; if (getenv("GGML_SCHED_WHY") && n_++ < 6) fprintf(stderr, "[sched] sync site 7 split %d of %d (backend %d)\n", split_id, sched->n_splits, split_backend_id); }
         ggml_backend_event_wait(split_backend, sched->events[split_backend_id][sched->cur_copy]);
     } else {
-        { static int n_ = 0; if (getenv("GGML_SCHED_WHY") && n_++ < 6) fprintf(stderr, "[sched] sync site 8 split %d of %d (backend %d)
-", split_id, sched->n_splits, split_backend_id); }
+        { static int n_ = 0; if (getenv("GGML_SCHED_WHY") && n_++ < 6) fprintf(stderr, "[sched] sync site 8 split %d of %d (backend %d)\n", split_id, sched->n_splits, split_backend_id); }
         ggml_backend_synchronize(split_backend);
     }
 
@@ -2207,16 +2201,13 @@ static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
             ggml_backend_tensor_copy(input, input_cpy);
             return;
         }
-        { static int n_ = 0; if (getenv("GGML_SCHED_WHY") && n_++ < 6) fprintf(stderr, "[sched] sync site 11 split %d of %d (backend %d)
-", split_id, sched->n_splits, split_backend_id); }
+        { static int n_ = 0; if (getenv("GGML_SCHED_WHY") && n_++ < 6) fprintf(stderr, "[sched] sync site 11 split %d of %d (backend %d)\n", split_id, sched->n_splits, split_backend_id); }
         ggml_backend_synchronize(input_backend);
         if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
-            { static int n_ = 0; if (getenv("GGML_SCHED_WHY") && n_++ < 6) fprintf(stderr, "[sched] sync site 12 split %d of %d (backend %d)
-", split_id, sched->n_splits, split_backend_id); }
+            { static int n_ = 0; if (getenv("GGML_SCHED_WHY") && n_++ < 6) fprintf(stderr, "[sched] sync site 12 split %d of %d (backend %d)\n", split_id, sched->n_splits, split_backend_id); }
             ggml_backend_event_synchronize(sched->events[split_backend_id][sched->cur_copy]);
         } else {
-            { static int n_ = 0; if (getenv("GGML_SCHED_WHY") && n_++ < 6) fprintf(stderr, "[sched] sync site 13 split %d of %d (backend %d)
-", split_id, sched->n_splits, split_backend_id); }
+            { static int n_ = 0; if (getenv("GGML_SCHED_WHY") && n_++ < 6) fprintf(stderr, "[sched] sync site 13 split %d of %d (backend %d)\n", split_id, sched->n_splits, split_backend_id); }
             ggml_backend_synchronize(split_backend);
         }
         ggml_backend_tensor_copy(input, input_cpy);
