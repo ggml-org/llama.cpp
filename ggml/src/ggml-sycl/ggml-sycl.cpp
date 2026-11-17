@@ -8208,7 +8208,7 @@ static void ggml_sycl_qsa_memo_run(ggml_backend_sycl_context & ctx, const sycl_q
     rp.imrope      = op[2] == GGML_ROPE_TYPE_IMROPE;
     rp.theta_scale = powf(freq_base, -2.0f / rp.n_dims);
     float corr[2];
-    ggml_rope_yarn_corr_dims(rp.n_dims, op[4], freq_base, beta_fast, beta_slow, corr);
+    ggml_rope_yarn_corr_dims(rp.n_dims, op[4], freq_base, beta_fast, beta_slow, ggml_rope_get_truncate(rope), corr);
     rp.corr0 = corr[0];
     rp.corr1 = corr[1];
 
