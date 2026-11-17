@@ -13599,8 +13599,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     // 27B FFN per card with a 2-card tensor split: gate/up 8704 x 5120 (fused with SWIGLU), down 5120 x 8704
     for (int64_t nc : {1, 2, 3, 4}) {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 8704, nc, 5120, {1, 1}, {1, 1}));
-        test_cases.emplace_back(new test_mul_mat_vec_fusion(GGML_TYPE_Q4_K, GGML_GLU_OP_SWIGLU, nc, 8704, 5120,
-                                                            false, 1, 1, false, false, true, false, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q4_K, GGML_GLU_OP_SWIGLU, nc, 8704, 5120,
+                                                        false, 1, 1, false, false, true, false, {1, 1}));
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 5120, nc, 8704, {1, 1}, {1, 1}));
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, 5120, nc, 8704, {1, 1}, {1, 1}));
     }
