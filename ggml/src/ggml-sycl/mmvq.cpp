@@ -3037,6 +3037,18 @@ bool ggml_sycl_mul_mat_vec_moe_gemv_tokens(enum ggml_type type, const void * vx,
             S *= 2;
         }
     }
+    // 17 Nov 2026: GGML_SYCL_MOE_TOK_S / _S_Q8 / _S_Q51 = lanes per row for this tokens path only (1,2,4,8,16);
+    // the rule above counts one token, so the K = 640 down projection gets S = 1 (one lane walks a whole row)
+    if (s_env <= 0) {
+        auto envs = [](const char * n) { const char * e = getenv(n); const int v = e ? atoi(e) : 0; return (v == 1 || v == 2 || v == 4 || v == 8 || v == 16) ? v : 0; };
+        static const int ts = envs("GGML_SYCL_MOE_TOK_S"), ts8 = envs("GGML_SYCL_MOE_TOK_S_Q8"), ts51 = envs("GGML_SYCL_MOE_TOK_S_Q51");
+        const int t = (type == GGML_TYPE_Q8_0 && ts8) ? ts8 : (type == GGML_TYPE_Q5_1 && ts51) ? ts51 : ts;
+        if (t) {
+            static int said = 0;
+            if (said < 4) { said++; fprintf(stderr, "[sycl] GGML_SYCL_MOE_TOK_S: in use (%s rows=%d k=%d tokens=%d: S %d -> %d)\n", ggml_type_name(type), nrows, ncols, ntok, S, t); }
+            S = t;
+        }
+    }
 #define MOE_TOK_ARGS S, vx, vy, ids, n_used, ntok, dst, ncols, nrows, expert_stride, row_stride, y_row_stride, dst_row_stride, ids_tok_stride, y_tok_stride, dst_tok_stride, stream
     switch (type) {
         case GGML_TYPE_IQ3_S:  return launch_moe_gemv_tokens_s<moe_dec_iq3_s>(MOE_TOK_ARGS);
@@ -3601,9 +3613,16 @@ static void launch_mul_mat_vec_q_moe_reorder_tokens(
     const size_t expert_weight_stride, const size_t dst_row_stride, const size_t src1_row_stride,
     const int ids_tok_stride, const size_t y_tok_stride, const size_t dst_tok_stride,
     dpct::queue_ptr stream) {
-    const int            block_num_y = (nrows + GGML_SYCL_MMV_Y - 1) / GGML_SYCL_MMV_Y;
+    // 17 Nov 2026: GGML_SYCL_MOE_TOK_WGY=N (1,2,4,8,16): N rows (sub-groups) per work-group instead of GGML_SYCL_MMV_Y
+    static const int wgy = [] { const char * e = getenv("GGML_SYCL_MOE_TOK_WGY"); const int v = e ? atoi(e) : 0;
+                                return (v == 2 || v == 4 || v == 8 || v == 16) ? v : GGML_SYCL_MMV_Y; }();
+    if (wgy != GGML_SYCL_MMV_Y) {
+        static bool said = false;
+        if (!said) { said = true; fprintf(stderr, "[sycl] GGML_SYCL_MOE_TOK_WGY: in use (%d rows per work-group, rows=%d tokens=%d)\n", wgy, nrows, ntok); }
+    }
+    const int            block_num_y = (nrows + wgy - 1) / wgy;
     const sycl::range<3> block_nums((unsigned) ntok, (unsigned) n_experts_used, (unsigned) block_num_y);
-    const sycl::range<3> block_dims(1, GGML_SYCL_MMV_Y, WARP_SIZE);
+    const sycl::range<3> block_dims(1, (unsigned) wgy, WARP_SIZE);
     stream->submit([&](sycl::handler & cgh) {
         cgh.parallel_for(
             sycl::nd_range<3>(block_nums * block_dims, block_dims),
