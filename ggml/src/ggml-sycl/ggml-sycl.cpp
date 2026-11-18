@@ -873,6 +873,22 @@ static void sycl_worker_drain(int device) {
         w->wait_seq(w->seq());
     }
 }
+// before device memory is freed: the jobs must be done AND the kernels they submitted must have finished (a drained
+// job has only submitted its work; zeMemFree / sycl::free are not stream-ordered). 17 Nov 2026: without the queue wait,
+// a compute buffer re-allocated on a graph-shape change was freed under running kernels (GPU page fault, hang).
+static void sycl_worker_drain_for_free(int device, size_t bytes) {
+    sycl_worker * w = sycl_worker_get(device, false);
+    if (w != nullptr && !w->on_thread()) {
+        w->wait_seq(w->seq());
+        const auto t0 = std::chrono::steady_clock::now();
+        dpct::get_device(device).queues_wait_and_throw();
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        static std::atomic<int> n_told{ 0 };
+        if (ms > 0.2 && n_told.fetch_add(1) < 30) {
+            fprintf(stderr, "[sycl] free on device %d waited %.2f ms for running kernels (%zu MiB)\n", device, ms, bytes >> 20);
+        }
+    }
+}
 // events of the scheduler (pipeline parallelism) = a position in the device's job queue
 static std::mutex                                                       g_sycl_event_mx;
 static std::unordered_map<const void *, std::pair<int, uint64_t>>      g_sycl_event_seq;
@@ -901,7 +917,7 @@ static bool ggml_backend_buffer_is_sycl(ggml_backend_buffer_t buffer) {
 
 static void
 ggml_backend_sycl_buffer_free_buffer(ggml_backend_buffer_t buffer) try {
-    sycl_worker_drain(((ggml_backend_sycl_buffer_context *) buffer->context)->device);  // GGML_SYCL_WORKER: jobs hold pointers into the buffer
+    sycl_worker_drain_for_free(((ggml_backend_sycl_buffer_context *) buffer->context)->device, buffer->size);  // GGML_SYCL_WORKER: jobs and their kernels hold pointers into the buffer
     ggml_backend_sycl_buffer_context * ctx = ( ggml_backend_sycl_buffer_context *)buffer->context;
     ggml_sycl_set_device(ctx->device);
 
@@ -5522,8 +5538,57 @@ static void launch_mul_mat_f32_gemv_rc(const float * x, const float * y, float *
         });
 }
 
+// GGML_SYCL_F32_GEMV_SG (18 Nov 2026): one 16-lane sub-group per row, float4 loads, 4 rows per work-group, one column
+static void launch_mul_mat_f32_gemv_sg(const float * x, const float * y, float * dst, int ncols_x, int nrows,
+                                       dpct::queue_ptr stream) {
+    constexpr int RPW = 4;
+    const int     ngroups = (nrows + RPW - 1) / RPW;
+    stream->parallel_for(
+        sycl::nd_range<1>(sycl::range<1>((size_t) ngroups * RPW * 16), sycl::range<1>(RPW * 16)),
+        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+            const auto sg   = it.get_sub_group();
+            const int  row  = it.get_group(0) * RPW + (int) sg.get_group_linear_id();
+            const int  lane = (int) sg.get_local_linear_id();
+            if (row >= nrows) {
+                return;
+            }
+            const sycl::float4 * xr = (const sycl::float4 *) (x + (size_t) row * ncols_x);
+            const sycl::float4 * yv = (const sycl::float4 *) y;
+            const int            n4 = ncols_x / 4;
+            float                acc = 0.0f;
+            for (int k = lane; k < n4; k += 16) {
+                const sycl::float4 a = xr[k];
+                const sycl::float4 b = yv[k];
+                acc += a.x() * b.x() + a.y() * b.y() + a.z() * b.z() + a.w() * b.w();
+            }
+            acc = sycl::reduce_over_group(sg, acc, sycl::plus<float>());
+            if (lane == 0) {
+                dst[row] = acc;
+            }
+        });
+}
+
 static bool ggml_sycl_mul_mat_f32_gemv(ggml_backend_sycl_context & ctx, const ggml_tensor * src0,
                                        const ggml_tensor * src1, ggml_tensor * dst) {
+    {
+        static const int sg_mode = [] { const char * e = getenv("GGML_SYCL_F32_GEMV_SG"); return e ? atoi(e) : 0; }();
+        if (sg_mode > 0 && dst->op == GGML_OP_MUL_MAT && src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 &&
+            dst->type == GGML_TYPE_F32 && src1->ne[1] * src1->ne[2] * src1->ne[3] == 1 && src0->ne[2] == 1 &&
+            src0->ne[3] == 1 && (src0->ne[1] >= 128 || (sg_mode >= 2 && src0->ne[1] >= 16)) &&
+            src0->ne[1] <= INT_MAX && src0->ne[0] <= INT_MAX && src0->ne[0] % 4 == 0 &&
+            !ggml_backend_buffer_is_sycl_split(src0->buffer) && ggml_is_contiguous(src0) && ggml_is_contiguous(src1) &&
+            ggml_is_contiguous(dst) && ((uintptr_t) src0->data % 16) == 0 && ((uintptr_t) src1->data % 16) == 0) {
+            static bool told = false;
+            if (!told) {
+                told = true;
+                fprintf(stderr, "[sycl] GGML_SYCL_F32_GEMV_SG: in use (first: %s, k=%lld rows=%lld)\n", dst->name,
+                        (long long) src0->ne[0], (long long) src0->ne[1]);
+            }
+            launch_mul_mat_f32_gemv_sg((const float *) src0->data, (const float *) src1->data, (float *) dst->data,
+                                       (int) src0->ne[0], (int) src0->ne[1], ctx.stream());
+            return true;
+        }
+    }
     static const int rc_mode = [] {
         const char * e = getenv("GGML_SYCL_F32_GEMV_RC");
         return e ? atoi(e) : 0;
@@ -8813,6 +8878,1029 @@ static int ggml_sycl_ew_fused(ggml_backend_sycl_context & ctx, ggml_cgraph * cgr
     return ja - i;
 }
 
+// GGML_SYCL_EW_DAG=1 (18 Nov 2026, fuse agent): a run of consecutive element-wise launches (ADD SUB MUL DIV SCALE CLAMP
+// SQR SQRT CONT CPY REPEAT and the unary SIGMOID SILU SOFTPLUS ABS SGN NEG EXP TANH RELU, all F32) whose intermediate
+// results are used only inside the run becomes one kernel. Each work-item computes one element of the run's last node
+// with a small interpreter: the run is laid out as a tree (a node read twice is evaluated twice), operands from outside
+// the run are read through their own strides with ggml broadcasting, run nodes are reached directly or through
+// RESHAPE views only. Decode sizes only (GGML_SYCL_EW_DAG_MAX elements, default 163840 = [10240, 16]).
+// v2: operands live inside their instruction and every array index in the kernel is a compile-time constant (v1 indexed
+// the program by run-time values, which put it in private memory: 15-20 us per fused launch); the host caches each
+// node's outcome, so a node that does not fuse costs one lookup per token.
+// GGML_SYCL_EW_DAG_LOG=N prints the first N fused runs. Returns the nodes to skip (0 = not fused).
+#define EWD_MAXI 12
+enum ewd_opc : int32_t {
+    EWD_ADD, EWD_SUB, EWD_MUL, EWD_DIV, EWD_SCALE, EWD_CLAMP, EWD_SQR, EWD_SQRT, EWD_COPY,
+    EWD_SIGMOID, EWD_SILU, EWD_SOFTPLUS, EWD_ABS, EWD_SGN, EWD_NEG, EWD_EXP, EWD_TANH, EWD_RELU,
+};
+struct ewd_opnd {
+    const char * p;       // outside operand: data (child < 0)
+    int32_t      nb[3];   // outside operand: byte strides
+    int32_t      lne[3];  // shape as the consumer sees it
+    int16_t      child;   // >= 0: the instruction that produces it
+    int8_t       lin;     // 1: consumer linear index = operand linear index (CONT / CPY to another shape)
+    int8_t       rs;      // 1: run node seen through a reshape (its shape differs from lne)
+};
+struct ewd_ins {
+    int32_t  op;
+    float    p0, p1;
+    int32_t  ne[3];
+    int32_t  nsrc;
+    ewd_opnd o[2];
+};
+struct ewd_prog {
+    ewd_ins ins[EWD_MAXI];
+    int32_t ni;
+};
+
+static inline int32_t ewd_lin(int32_t l, const int32_t * ne, const int32_t * lne, int32_t lin) {
+    if (lin) {
+        return l;
+    }
+    const int32_t i0 = l % ne[0];
+    const int32_t r  = l / ne[0];
+    const int32_t i1 = r % ne[1];
+    const int32_t i2 = r / ne[1];
+    return (i0 % lne[0]) + lne[0] * ((i1 % lne[1]) + lne[1] * (i2 % lne[2]));
+}
+
+static bool ewd_op_of(const ggml_tensor * t, int32_t & op, float & p0, float & p1) {
+    p0 = p1 = 0.0f;
+    switch (t->op) {
+        case GGML_OP_ADD: op = EWD_ADD; return true;
+        case GGML_OP_SUB: op = EWD_SUB; return true;
+        case GGML_OP_MUL: op = EWD_MUL; return true;
+        case GGML_OP_DIV: op = EWD_DIV; return true;
+        case GGML_OP_SCALE:
+            op = EWD_SCALE;
+            memcpy(&p0, (const float *) t->op_params + 0, sizeof(float));
+            memcpy(&p1, (const float *) t->op_params + 1, sizeof(float));
+            return true;
+        case GGML_OP_CLAMP:
+            op = EWD_CLAMP;
+            memcpy(&p0, (const float *) t->op_params + 0, sizeof(float));
+            memcpy(&p1, (const float *) t->op_params + 1, sizeof(float));
+            return true;
+        case GGML_OP_SQR: op = EWD_SQR; return true;
+        case GGML_OP_SQRT: op = EWD_SQRT; return true;
+        case GGML_OP_CONT:
+        case GGML_OP_CPY:
+        case GGML_OP_REPEAT: op = EWD_COPY; return true;
+        case GGML_OP_UNARY:
+            switch (ggml_get_unary_op(t)) {
+                case GGML_UNARY_OP_SIGMOID: op = EWD_SIGMOID; return true;
+                case GGML_UNARY_OP_SILU: op = EWD_SILU; return true;
+                case GGML_UNARY_OP_SOFTPLUS: op = EWD_SOFTPLUS; return true;
+                case GGML_UNARY_OP_ABS: op = EWD_ABS; return true;
+                case GGML_UNARY_OP_SGN: op = EWD_SGN; return true;
+                case GGML_UNARY_OP_NEG: op = EWD_NEG; return true;
+                case GGML_UNARY_OP_EXP: op = EWD_EXP; return true;
+                case GGML_UNARY_OP_TANH: op = EWD_TANH; return true;
+                case GGML_UNARY_OP_RELU: op = EWD_RELU; return true;
+                default: return false;
+            }
+        default: return false;
+    }
+}
+
+static bool ewd_small3(const ggml_tensor * t) {
+    return t->ne[3] == 1 && t->ne[0] < INT32_MAX && t->ne[1] < INT32_MAX && t->ne[2] < INT32_MAX &&
+           t->nb[0] < INT32_MAX && t->nb[1] < INT32_MAX && t->nb[2] < INT32_MAX;
+}
+
+// a launch the interpreter can run
+static bool ewd_node_ok(const ggml_tensor * t, int64_t max_el) {
+    int32_t op; float p0, p1;
+    if (!ewd_op_of(t, op, p0, p1) || t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t) || !ewd_small3(t) ||
+        ggml_nelements(t) > max_el || ggml_nelements(t) == 0) {
+        return false;
+    }
+    const int nsrc = (op <= EWD_DIV) ? 2 : 1;
+    for (int s = 0; s < nsrc; ++s) {
+        const ggml_tensor * x = t->src[s];
+        if (x == nullptr || x->type != GGML_TYPE_F32 || !ewd_small3(x)) {
+            return false;
+        }
+    }
+    if (t->op == GGML_OP_CONT || t->op == GGML_OP_CPY) {
+        if (ggml_nelements(t->src[0]) != ggml_nelements(t)) {
+            return false;
+        }
+    } else {
+        // binary ops and REPEAT: each source dimension is 1 or divides the output's
+        for (int s = 0; s < nsrc; ++s) {
+            for (int d = 0; d < 3; ++d) {
+                const int64_t a = t->src[s]->ne[d];
+                if (a == 0 || t->ne[d] % a != 0) {
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+static int32_t ewd_uses(const ggml_cgraph * cgraph, const ggml_tensor * t) {
+    const size_t pos = ggml_hash_find(&cgraph->visited_hash_set, t);
+    if (pos == GGML_HASHSET_FULL || !ggml_bitset_get(cgraph->visited_hash_set.used, pos)) {
+        return -1;
+    }
+    return cgraph->use_counts[pos];
+}
+
+static bool ewd_is_view_op(const ggml_tensor * t) {
+    return t->op == GGML_OP_RESHAPE || t->op == GGML_OP_VIEW || t->op == GGML_OP_TRANSPOSE || t->op == GGML_OP_PERMUTE;
+}
+
+struct ewd_builder {
+    const ggml_tensor * run[2 * EWD_MAXI];
+    int                 nrun = 0;
+    ewd_prog            P;
+    bool                fail = false;
+    // small reference counter (tensor -> count)
+    const ggml_tensor * rk[8 * EWD_MAXI];
+    int                 rc[8 * EWD_MAXI];
+    int                 nr = 0;
+
+    bool in_run(const ggml_tensor * t) const {
+        for (int k = 0; k < nrun; ++k) {
+            if (run[k] == t) {
+                return true;
+            }
+        }
+        return false;
+    }
+    int & ref(const ggml_tensor * t) {
+        for (int k = 0; k < nr; ++k) {
+            if (rk[k] == t) {
+                return rc[k];
+            }
+        }
+        if (nr >= 8 * EWD_MAXI) {
+            fail = true;
+            static int dummy;
+            dummy = 0;
+            return dummy;
+        }
+        rk[nr] = t;
+        rc[nr] = 0;
+        return rc[nr++];
+    }
+    int refs_of(const ggml_tensor * t) const {
+        for (int k = 0; k < nr; ++k) {
+            if (rk[k] == t) {
+                return rc[k];
+            }
+        }
+        return 0;
+    }
+
+    // the run node an operand chain reaches through RESHAPE (or offset-0 contiguous VIEW) hops only, else nullptr;
+    // sets bad when the chain reaches a run node through another kind of view
+    const ggml_tensor * reg_of(const ggml_tensor * s, bool & bad) const {
+        const ggml_tensor * t     = s;
+        bool                plain = true;
+        while (true) {
+            if (in_run(t)) {
+                if (!plain) {
+                    bad = true;
+                }
+                return plain ? t : nullptr;
+            }
+            if (!ewd_is_view_op(t) || t->src[0] == nullptr) {
+                return nullptr;
+            }
+            const bool ok_hop = t->op == GGML_OP_RESHAPE ||
+                                (t->op == GGML_OP_VIEW && t->view_offs == 0 && ggml_is_contiguous(t) &&
+                                 ggml_nelements(t) == ggml_nelements(t->src[0]));
+            if (!ok_hop) {
+                plain = false;
+            }
+            t = t->src[0];
+        }
+    }
+
+    // post-order: returns the instruction index of node t
+    int enc(const ggml_tensor * t) {
+        if (fail) {
+            return -1;
+        }
+        int32_t op; float p0, p1;
+        ewd_op_of(t, op, p0, p1);
+        const int nsrc = (op <= EWD_DIV) ? 2 : 1;
+        ewd_opnd  O[2];
+        memset(O, 0, sizeof(O));
+        for (int s = 0; s < nsrc; ++s) {
+            const ggml_tensor * x   = t->src[s];
+            bool                bad = false;
+            const ggml_tensor * r   = reg_of(x, bad);
+            if (bad) {
+                fail = true;
+                return -1;
+            }
+            O[s].child = -1;
+            O[s].lin   = ((t->op == GGML_OP_CONT || t->op == GGML_OP_CPY) && !ggml_are_same_shape(t, x)) ? 1 : 0;
+            for (int d = 0; d < 3; ++d) {
+                O[s].lne[d] = (int32_t) x->ne[d];
+                O[s].nb[d]  = (int32_t) x->nb[d];
+            }
+            O[s].p = (const char *) x->data;
+            if (r != nullptr) {
+                if (ggml_nelements(r) != ggml_nelements(x)) {
+                    fail = true;
+                    return -1;
+                }
+                const int c = enc(r);
+                if (fail) {
+                    return -1;
+                }
+                O[s].child = (int16_t) c;
+                O[s].p     = nullptr;
+                O[s].rs    = (P.ins[c].ne[0] != O[s].lne[0] || P.ins[c].ne[1] != O[s].lne[1] ||
+                              P.ins[c].ne[2] != O[s].lne[2]) ? 1 : 0;
+            } else if (x->data == nullptr) {
+                fail = true;
+                return -1;
+            }
+        }
+        if (P.ni >= EWD_MAXI) {
+            fail = true;
+            return -1;
+        }
+        const int ii = P.ni++;
+        ewd_ins & I  = P.ins[ii];
+        memset(&I, 0, sizeof(I));
+        I.op = op; I.p0 = p0; I.p1 = p1; I.nsrc = nsrc;
+        for (int d = 0; d < 3; ++d) {
+            I.ne[d] = (int32_t) t->ne[d];
+        }
+        I.o[0] = O[0];
+        I.o[1] = O[1];
+        return ii;
+    }
+};
+
+// the run nodes[ids[0..len)] as one program; false when a node's result is needed outside the run
+static bool ewd_build(const ggml_cgraph * cgraph, const int * ids, int len, ewd_builder & B) {
+    B.nrun = 0;
+    B.nr   = 0;
+    B.fail = false;
+    B.P.ni = 0;
+    for (int k = 0; k < len; ++k) {
+        B.run[B.nrun++] = cgraph->nodes[ids[k]];
+    }
+    const ggml_tensor * last = cgraph->nodes[ids[len - 1]];
+    // uses of every run node except the last must all come from the run (directly or via RESHAPE views)
+    const ggml_tensor * views[8 * EWD_MAXI];
+    int                 nv = 0;
+    for (int k = 0; k < len; ++k) {
+        const ggml_tensor * c = B.run[k];
+        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+            const ggml_tensor * x = c->src[s];
+            if (x == nullptr) {
+                continue;
+            }
+            B.ref(x)++;
+            const ggml_tensor * t = x;
+            while (ewd_is_view_op(t) && t->src[0] != nullptr && !B.in_run(t)) {
+                bool seen = false;
+                for (int v = 0; v < nv; ++v) {
+                    seen = seen || views[v] == t;
+                }
+                if (seen || nv >= 8 * EWD_MAXI) {
+                    break;
+                }
+                views[nv++] = t;
+                B.ref(t->src[0])++;
+                t = t->src[0];
+            }
+        }
+    }
+    if (B.fail) {
+        return false;
+    }
+    for (int k = 0; k + 1 < len; ++k) {
+        const ggml_tensor * r = B.run[k];
+        const int           n = B.refs_of(r);
+        if ((r->flags & GGML_TENSOR_FLAG_OUTPUT) || r->view_src != nullptr || n == 0 || ewd_uses(cgraph, r) != n) {
+            return false;
+        }
+    }
+    // a view that leads to a run node is only used by the run
+    for (int v = 0; v < nv; ++v) {
+        const ggml_tensor * t = views[v];
+        while (ewd_is_view_op(t) && t->src[0] != nullptr && !B.in_run(t)) {
+            t = t->src[0];
+        }
+        if (B.in_run(t) && t != last) {
+            if ((views[v]->flags & GGML_TENSOR_FLAG_OUTPUT) || ewd_uses(cgraph, views[v]) != B.refs_of(views[v])) {
+                return false;
+            }
+        }
+    }
+    // the last node must not be read by the run itself
+    if (B.refs_of(last) != 0) {
+        return false;
+    }
+    B.enc(last);
+    if (B.fail || B.P.ni < 2) {
+        return false;
+    }
+    // the output may sit on an outside operand only when that operand is read element for element at the output's
+    // own index (in-place allocation); any other overlap is a race between work-items
+    const char * o0 = (const char *) last->data;
+    const char * o1 = o0 + ggml_nbytes(last);
+    char         ident[EWD_MAXI] = {};
+    ident[B.P.ni - 1] = 1;
+    for (int t = B.P.ni - 1; t >= 0; --t) {
+        const ewd_ins & I = B.P.ins[t];
+        for (int s = 0; s < I.nsrc; ++s) {
+            const ewd_opnd & O = I.o[s];
+            if (O.child < 0) {
+                continue;
+            }
+            const ewd_ins & C = B.P.ins[O.child];
+            ident[O.child] = ident[t] && !O.lin && O.lne[0] == I.ne[0] && O.lne[1] == I.ne[1] && O.lne[2] == I.ne[2] &&
+                             C.ne[0] == I.ne[0] && C.ne[1] == I.ne[1] && C.ne[2] == I.ne[2];  // tree: one parent
+        }
+    }
+    for (int t = 0; t < B.P.ni; ++t) {
+        const ewd_ins & I = B.P.ins[t];
+        for (int s = 0; s < I.nsrc; ++s) {
+            const ewd_opnd & O = I.o[s];
+            if (O.child >= 0) {
+                continue;
+            }
+            const char * a0 = O.p;
+            const char * a1 = O.p + (int64_t) (O.lne[0] - 1) * O.nb[0] + (int64_t) (O.lne[1] - 1) * O.nb[1] +
+                              (int64_t) (O.lne[2] - 1) * O.nb[2] + sizeof(float);
+            if (a0 < o1 && o0 < a1) {
+                const bool same = a0 == o0 && ident[t] && !O.lin && O.lne[0] == I.ne[0] && O.lne[1] == I.ne[1] &&
+                                  O.lne[2] == I.ne[2] && O.nb[0] == (int64_t) last->nb[0] &&
+                                  O.nb[1] == (int64_t) last->nb[1] && O.nb[2] == (int64_t) last->nb[2];
+                if (!same) {
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+static inline float ewd_apply(int32_t op, float x, float y, float p0, float p1) {
+    switch (op) {
+        case EWD_ADD: return x + y;
+        case EWD_SUB: return x - y;
+        case EWD_MUL: return x * y;
+        case EWD_DIV: return x / y;
+        case EWD_SCALE: return p0 * x + p1;
+        case EWD_CLAMP: return x < p0 ? p0 : (x > p1 ? p1 : x);
+        case EWD_SQR: return x * x;
+        case EWD_SQRT: return sycl::sqrt(x);
+        case EWD_COPY: return x;
+        case EWD_SIGMOID: return 1.0f / (1.0f + sycl::exp(-x));
+        case EWD_SILU: return x / (1.0f + sycl::exp(-x));
+        case EWD_SOFTPLUS: return sycl::fmax(x, 0.0f) + sycl::log1p(sycl::exp(-sycl::fabs(x)));
+        case EWD_ABS: return sycl::fabs(x);
+        case EWD_SGN: return x > 0.0f ? 1.0f : (x < 0.0f ? -1.0f : 0.0f);
+        case EWD_NEG: return -x;
+        case EWD_EXP: return sycl::exp(x);
+        case EWD_TANH: return sycl::tanh(x);
+        case EWD_RELU: return sycl::fmax(x, 0.0f);
+        default: return 0.0f;
+    }
+}
+
+// operand coordinates from the consumer's: broadcast per dimension, or through the linear index for CONT / CPY
+static inline void ewd_map(const int32_t * c, const int32_t * ne, const ewd_opnd & O, int32_t * a) {
+    if (O.lin) {
+        int32_t l = c[0] + ne[0] * (c[1] + ne[1] * c[2]);
+        a[0]      = l % O.lne[0];
+        l /= O.lne[0];
+        a[1] = l % O.lne[1];
+        a[2] = l / O.lne[1];
+        return;
+    }
+#pragma unroll
+    for (int d = 0; d < 3; ++d) {
+        a[d] = O.lne[d] == ne[d] ? c[d] : (O.lne[d] == 1 ? 0 : c[d] % O.lne[d]);
+    }
+}
+
+static void ewd_launch(dpct::queue_ptr q, const ewd_prog * P, float * out, int64_t n, int32_t ne0, int32_t ne1) {
+    constexpr int WG = 256;
+    q->parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) ((n + WG - 1) / WG) * WG), sycl::range<1>(WG)),
+                    [=](sycl::nd_item<1> it) {
+#pragma clang fp contract(off)
+                        const int64_t k = it.get_global_id(0);
+                        if (k >= n) {
+                            return;
+                        }
+                        int32_t   cc[EWD_MAXI][3];
+                        float     val[EWD_MAXI];
+                        const int ni = P->ni;
+                        {
+                            const int32_t kk = (int32_t) k;
+                            const int32_t r  = kk / ne0;
+                            cc[ni - 1][0]    = kk - r * ne0;
+                            cc[ni - 1][1]    = r % ne1;
+                            cc[ni - 1][2]    = r / ne1;
+                        }
+                        // top-down: each child's coordinates from its parent's (children precede their parent)
+#pragma nounroll
+                        for (int tt = ni - 1; tt > 0; --tt) {
+                            const ewd_ins & I = P->ins[tt];
+                            for (int s2 = 0; s2 < I.nsrc; ++s2) {
+                                const ewd_opnd & O = I.o[s2];
+                                const int        ch = O.child;
+                                if (ch >= 0) {
+                                    int32_t a[3];
+                                    ewd_map(cc[tt], I.ne, O, a);
+                                    if (O.rs) {
+                                        const ewd_ins & C = P->ins[ch];
+                                        int32_t         l = a[0] + O.lne[0] * (a[1] + O.lne[1] * a[2]);
+                                        cc[ch][0]         = l % C.ne[0];
+                                        l /= C.ne[0];
+                                        cc[ch][1] = l % C.ne[1];
+                                        cc[ch][2] = l / C.ne[1];
+                                    } else {
+                                        cc[ch][0] = a[0];
+                                        cc[ch][1] = a[1];
+                                        cc[ch][2] = a[2];
+                                    }
+                                }
+                            }
+                        }
+                        // bottom-up values
+#pragma nounroll
+                        for (int tt = 0; tt < ni; ++tt) {
+                            const ewd_ins & I     = P->ins[tt];
+                            float           xv[2] = { 0.0f, 0.0f };
+                            for (int s2 = 0; s2 < I.nsrc; ++s2) {
+                                const ewd_opnd & O = I.o[s2];
+                                if (O.child >= 0) {
+                                    xv[s2] = val[O.child];
+                                } else {
+                                    int32_t a[3];
+                                    ewd_map(cc[tt], I.ne, O, a);
+                                    xv[s2] = *(const float *) (O.p + (int64_t) a[0] * O.nb[0] + (int64_t) a[1] * O.nb[1] +
+                                                               (int64_t) a[2] * O.nb[2]);
+                                }
+                            }
+                            val[tt] = ewd_apply(I.op, xv[0], xv[1], I.p0, I.p1);
+                        }
+                        out[k] = val[ni - 1];
+                    });
+}
+
+// device copies of the programs, by content (the same runs repeat every token); host copies stay alive for the async copy
+static const ewd_prog * ewd_device_prog(ggml_backend_sycl_context & ctx, const ewd_prog & P) {
+    struct ent { std::string host; ewd_prog * dev; };
+    static thread_local std::unordered_map<std::string, ent> progs[GGML_SYCL_MAX_DEVICES];
+    static thread_local size_t                               n_total = 0;
+    const size_t bytes = offsetof(ewd_prog, ins) + sizeof(ewd_ins) * (size_t) P.ni;
+    std::string  key((const char *) &P.ni, sizeof(P.ni));
+    key.append((const char *) P.ins, sizeof(ewd_ins) * (size_t) P.ni);
+    auto & m  = progs[ctx.device];
+    auto   it = m.find(key);
+    if (it != m.end()) {
+        return it->second.dev;
+    }
+    if (n_total >= 100000) {
+        return nullptr;  // bounded: past this, runs stay unfused
+    }
+    dpct::queue_ptr q   = ctx.stream();
+    ewd_prog *      dev = sycl::malloc_device<ewd_prog>(1, *q);
+    if (dev == nullptr) {
+        return nullptr;
+    }
+    ent & e = m[key];
+    e.host.assign((const char *) &P, sizeof(ewd_prog));
+    e.dev = dev;
+    n_total++;
+    q->memcpy(dev, e.host.data(), sizeof(ewd_prog));
+    GGML_UNUSED(bytes);
+    return dev;
+}
+
+// per-node outcome cache: a node that did not fuse is skipped next time with one lookup; a fused node retries its
+// run length first. The key includes the node's position and data so a reused tensor address is not mistaken.
+struct ewd_cache_ent {
+    const void * data;
+    const void * src0;
+    int32_t      idx, n_nodes, len;
+};
+
+static int ggml_sycl_ew_dag_fused(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph, int i) {
+    static const int on = [] { const char * e = getenv("GGML_SYCL_EW_DAG"); return e ? atoi(e) : 0; }();
+    if (!on) {
+        return 0;
+    }
+    static const int64_t max_el = [] {
+        const char * e = getenv("GGML_SYCL_EW_DAG_MAX");
+        return (int64_t) (e ? atoll(e) : 163840);
+    }();
+    static int log_left = [] { const char * e = getenv("GGML_SYCL_EW_DAG_LOG"); return e ? atoi(e) : 0; }();
+    static thread_local std::unordered_map<const ggml_tensor *, ewd_cache_ent> cache;
+    const ggml_tensor * n0 = cgraph->nodes[i];
+    int                 hint = -1;
+    {
+        const auto it = cache.find(n0);
+        if (it != cache.end() && it->second.data == n0->data && it->second.src0 == n0->src[0] && it->second.idx == i &&
+            it->second.n_nodes == cgraph->n_nodes) {
+            if (it->second.len < 2) {
+                return 0;
+            }
+            hint = it->second.len;
+        }
+    }
+    if (cache.size() > 200000) {
+        cache.clear();
+    }
+    ewd_cache_ent & ce = cache[n0];
+    ce = { n0->data, n0->src[0], i, cgraph->n_nodes, 0 };
+    if (!ewd_node_ok(n0, max_el)) {
+        return 0;
+    }
+    int ids[2 * EWD_MAXI];
+    int nids = 0;
+    for (int j = i; j >= 0 && nids < 2 * EWD_MAXI; j = ggml_sycl_next_launch(cgraph, j)) {
+        if (!ewd_node_ok(cgraph->nodes[j], max_el)) {
+            break;
+        }
+        ids[nids++] = j;
+    }
+    if (nids < 2) {
+        return 0;
+    }
+    static thread_local ewd_builder B;
+    int found = 0;
+    if (hint >= 2 && hint <= nids && ewd_build(cgraph, ids, hint, B)) {
+        found = hint;
+    }
+    for (int len = nids; found == 0 && len >= 2; --len) {
+        if (ewd_build(cgraph, ids, len, B)) {
+            found = len;
+        }
+    }
+    if (found == 0) {
+        return 0;
+    }
+    ggml_tensor * last = cgraph->nodes[ids[found - 1]];
+    SYCL_CHECK(ggml_sycl_set_device(ctx.device));
+    const ewd_prog * dp = ewd_device_prog(ctx, B.P);
+    if (dp == nullptr) {
+        return 0;
+    }
+    ce.len = found;
+    ewd_launch(ctx.stream(), dp, (float *) last->data, ggml_nelements(last), (int32_t) last->ne[0], (int32_t) last->ne[1]);
+    if (log_left > 0) {
+        log_left--;
+        std::string s;
+        for (int k = 0; k < found; ++k) {
+            s += ggml_op_desc(cgraph->nodes[ids[k]]);
+            s += k + 1 < found ? "," : "";
+        }
+        fprintf(stderr, "[sycl] GGML_SYCL_EW_DAG: %d launches -> 1 (%d instr) %s [%s] [%lld,%lld,%lld]\n", found, B.P.ni,
+                last->name, s.c_str(), (long long) last->ne[0], (long long) last->ne[1], (long long) last->ne[2]);
+    }
+    return ids[found - 1] - i;
+}
+
+// GGML_SYCL_LAUNCH_DUMP=N (debug, 18 Nov 2026): for the first N graphs of more than 40 nodes, print every launched node
+// group (after fusion) in order: "[launch] dev graph idx op name [ne]"
+static int                                 g_sycl_launch_dump_left = -1;
+static std::mutex                          g_sycl_launch_dump_mx;
+static thread_local std::vector<const ggml_tensor *> * g_sycl_launch_rec = nullptr;
+static inline void sycl_launch_note(const ggml_tensor * n) {
+    if (g_sycl_launch_rec) {
+        g_sycl_launch_rec->push_back(n);
+    }
+}
+
+
+// pattern G of GGML_SYCL_EW_FUSE2: at a SIGMOID z -> MUL(x, sig) whose result (through one RESHAPE) feeds the stream mean
+static int ggml_sycl_gated_stream_mean(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph, int i) {
+    ggml_tensor * sig = cgraph->nodes[i];
+    auto f32c = [](const ggml_tensor * t) { return t->type == GGML_TYPE_F32 && ggml_is_contiguous(t) && t->ne[3] == 1; };
+    if (sig->op != GGML_OP_UNARY || ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID || !f32c(sig) || !f32c(sig->src[0]) ||
+        !ggml_are_same_shape(sig, sig->src[0]) || !ggml_node_has_n_uses(cgraph, i, 1) || ggml_nelements(sig) > 10240 * 16) {
+        return 0;
+    }
+    const int j1 = ggml_sycl_next_launch(cgraph, i);
+    if (j1 < 0) {
+        return 0;
+    }
+    ggml_tensor * mul = cgraph->nodes[j1];
+    if (mul->op != GGML_OP_MUL || !f32c(mul) || !ggml_are_same_shape(mul, sig) || (mul->src[0] != sig && mul->src[1] != sig) ||
+        (mul->src[0] == sig && mul->src[1] == sig) || ewd_uses(cgraph, mul) != 1 || (mul->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+        return 0;
+    }
+    const bool          x_first = mul->src[1] == sig;
+    const ggml_tensor * x       = x_first ? mul->src[0] : mul->src[1];
+    if (!f32c(x) || !ggml_are_same_shape(x, mul)) {
+        return 0;
+    }
+    const int j2 = ggml_sycl_next_launch(cgraph, j1);
+    if (j2 < 0) {
+        return 0;
+    }
+    ggml_tensor *       cont = cgraph->nodes[j2];
+    const ggml_tensor * v0   = cont->src[0];
+    if (cont->op != GGML_OP_CONT || cont->type != GGML_TYPE_F32 || v0 == nullptr || v0->op != GGML_OP_VIEW ||
+        v0->view_src != mul || v0->nb[0] != sizeof(float) || v0->ne[2] != 1 || v0->ne[3] != 1 || !ggml_is_contiguous(cont) ||
+        !ggml_are_same_shape(cont, v0) || !ggml_node_has_n_uses(cgraph, j2, 1)) {
+        return 0;
+    }
+    const ggml_tensor * rs = v0->src[0];  // the RESHAPE of mul the views are taken from
+    if (rs == nullptr || rs->op != GGML_OP_RESHAPE || rs->src[0] != mul) {
+        return 0;
+    }
+    const int64_t E    = v0->ne[0];
+    const int64_t T    = v0->ne[1];
+    const size_t  S    = v0->nb[1];
+    const size_t  off0 = (size_t) ((const char *) v0->data - (const char *) mul->data);
+    if (S % sizeof(float) != 0 || off0 % sizeof(float) != 0) {
+        return 0;
+    }
+    int                 nv    = 1;
+    const ggml_tensor * acc   = cont;
+    ggml_tensor *       scale = nullptr;
+    int                 last  = j2;
+    for (int j = j2 + 1; j < cgraph->n_nodes; ++j) {
+        ggml_tensor * nj = cgraph->nodes[j];
+        if (ggml_is_empty(nj) || nj->op == GGML_OP_RESHAPE || nj->op == GGML_OP_TRANSPOSE || nj->op == GGML_OP_VIEW ||
+            nj->op == GGML_OP_PERMUTE || nj->op == GGML_OP_NONE || (nj->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+            continue;
+        }
+        if (nj->op == GGML_OP_ADD && nj->src[0] == acc && nj->type == GGML_TYPE_F32 && ggml_is_contiguous(nj) &&
+            ggml_are_same_shape(nj, cont)) {
+            const ggml_tensor * vj = nj->src[1];
+            if (nv >= 8 || vj == nullptr || vj->op != GGML_OP_VIEW || vj->view_src != mul || vj->src[0] != rs ||
+                vj->nb[0] != sizeof(float) || vj->nb[1] != S || vj->ne[0] != E || vj->ne[1] != T ||
+                (const char *) vj->data != (const char *) v0->data + (size_t) nv * E * sizeof(float) ||
+                !ggml_node_has_n_uses(cgraph, j, 1)) {
+                return 0;
+            }
+            acc = nj;
+            nv++;
+            continue;
+        }
+        if (nj->op == GGML_OP_SCALE && nj->src[0] == acc && nv >= 2 && nj->type == GGML_TYPE_F32 && ggml_is_contiguous(nj) &&
+            ggml_are_same_shape(nj, cont)) {
+            scale = nj;
+            last  = j;
+        }
+        break;
+    }
+    // the reshape must feed only these views (one per stream)
+    if (scale == nullptr || ewd_uses(cgraph, rs) != nv || (rs->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+        return 0;
+    }
+    {  // the output must not overlap x or z (strided reads by other work-items)
+        const char *        o0 = (const char *) scale->data;
+        const char *        o1 = o0 + ggml_nbytes(scale);
+        const ggml_tensor * ins[2] = { x, sig->src[0] };
+        for (const ggml_tensor * t : ins) {
+            const char * t0 = (const char *) t->data;
+            const char * t1 = t0 + ggml_nbytes(t);
+            if (o0 < t1 && t0 < o1) {
+                return 0;
+            }
+        }
+    }
+    float sc, bias;
+    memcpy(&sc, (const float *) scale->op_params + 0, sizeof(float));
+    memcpy(&bias, (const float *) scale->op_params + 1, sizeof(float));
+    const float * xp  = (const float *) ((const char *) x->data + off0);
+    const float * zp  = (const float *) ((const char *) sig->src[0]->data + off0);
+    float *       dst = (float *) scale->data;
+    const int64_t n   = E * T;
+    const int64_t Sf  = (int64_t) (S / sizeof(float));
+    const int     nvc = nv;
+    const bool    xf  = x_first;
+    constexpr int WG  = 256;
+    SYCL_CHECK(ggml_sycl_set_device(ctx.device));
+    ctx.stream()->parallel_for(
+        sycl::nd_range<1>(sycl::range<1>((size_t) ((n + WG - 1) / WG) * WG), sycl::range<1>(WG)), [=](sycl::nd_item<1> it) {
+#pragma clang fp contract(off)
+            const int64_t idx = it.get_global_id(0);
+            if (idx >= n) {
+                return;
+            }
+            const int64_t t = idx / E;
+            const int64_t e = idx - t * E;
+            float         a = 0.0f;
+            for (int c = 0; c < nvc; ++c) {
+                const int64_t o  = t * Sf + e + (int64_t) c * E;
+                const float   g  = 1.0f / (1.0f + sycl::exp(-zp[o]));
+                const float   pr = xf ? xp[o] * g : g * xp[o];
+                a                = c == 0 ? pr : a + pr;
+            }
+            dst[idx] = sc * a + bias;
+        });
+    static bool announced = false;
+    if (!announced) {
+        announced = true;
+        fprintf(stderr, "[sycl] GGML_SYCL_EW_FUSE2: SIGMOID-MUL-stream mean fused (first: %s, %d streams)\n", scale->name, nv);
+    }
+    return last - i;
+}
+
+// pattern E of GGML_SYCL_EW_FUSE2 as a pure graph check (also used to decide whether a REPEAT may be deferred)
+struct ewf_e_match {
+    int                 j4;
+    ggml_tensor *       n0, *n2, *mul, *add;
+    const ggml_tensor * c, *g, *x;
+};
+static thread_local std::unordered_set<const ggml_tensor *> g_ewf_deferred_repeat;
+
+static bool ewf2_match_e(const ggml_cgraph * cgraph, int i, ewf_e_match & m) {
+    constexpr int64_t ew_max = 10240 * 16;
+    auto f32c = [](const ggml_tensor * t) { return t->type == GGML_TYPE_F32 && ggml_is_contiguous(t) && t->ne[3] == 1; };
+    ggml_tensor * n0 = cgraph->nodes[i];
+    if (n0->op != GGML_OP_SCALE || !f32c(n0) || ggml_nelements(n0) > ew_max || !ggml_node_has_n_uses(cgraph, i, 1) ||
+        !f32c(n0->src[0]) || !ggml_are_same_shape(n0, n0->src[0])) {
+        return false;
+    }
+    const int j1 = ggml_sycl_next_launch(cgraph, i);
+    if (j1 < 0) {
+        return false;
+    }
+    ggml_tensor * n1 = cgraph->nodes[j1];
+    if (!(n1->op == GGML_OP_UNARY && ggml_get_unary_op(n1) == GGML_UNARY_OP_SIGMOID && n1->src[0] == n0 && f32c(n1) &&
+          ggml_are_same_shape(n0, n1) && ggml_node_has_n_uses(cgraph, j1, 1))) {
+        return false;
+    }
+    const int j2 = ggml_sycl_next_launch(cgraph, j1);
+    if (j2 < 0) {
+        return false;
+    }
+    ggml_tensor * n2 = cgraph->nodes[j2];
+    if (n2->op != GGML_OP_SCALE || n2->src[0] != n1 || !f32c(n2) || !ggml_are_same_shape(n2, n1) ||
+        !ggml_node_has_n_uses(cgraph, j2, 1)) {
+        return false;
+    }
+    const int j3 = ggml_sycl_next_launch(cgraph, j2);
+    if (j3 < 0) {
+        return false;
+    }
+    ggml_tensor *       mul = cgraph->nodes[j3];
+    const ggml_tensor * rg  = mul->src[1];
+    if (mul->op != GGML_OP_MUL || !f32c(mul) || ggml_nelements(mul) > ew_max || rg == nullptr || rg->op != GGML_OP_RESHAPE ||
+        rg->src[0] != n2 || rg->ne[0] != 1 || rg->ne[1] != mul->ne[1] || rg->ne[2] != mul->ne[2] || rg->ne[3] != 1 ||
+        ewd_uses(cgraph, rg) != 1 || (rg->flags & GGML_TENSOR_FLAG_OUTPUT) || !ggml_node_has_n_uses(cgraph, j3, 1) ||
+        !f32c(mul->src[0]) || !ggml_are_same_shape(mul->src[0], mul)) {
+        return false;
+    }
+    const int j4 = ggml_sycl_next_launch(cgraph, j3);
+    if (j4 < 0) {
+        return false;
+    }
+    ggml_tensor * add = cgraph->nodes[j4];
+    if (add->op != GGML_OP_ADD || !f32c(add) || !ggml_are_same_shape(add, mul) || (add->src[0] != mul && add->src[1] != mul) ||
+        (add->src[0] == mul && add->src[1] == mul)) {
+        return false;
+    }
+    const ggml_tensor * c = add->src[0] == mul ? add->src[1] : add->src[0];
+    if (!f32c(c) || !ggml_are_same_shape(c, add)) {
+        return false;
+    }
+    const ggml_tensor * g = n0->src[0];
+    auto overlap = [](const ggml_tensor * a, const ggml_tensor * b) {
+        const char * a0 = (const char *) a->data;
+        const char * b0 = (const char *) b->data;
+        return a0 < b0 + ggml_nbytes(b) && b0 < a0 + ggml_nbytes(a);
+    };
+    if (overlap(add, g)) {
+        return false;
+    }
+    m = { j4, n0, n2, mul, add, c, g, mul->src[0] };
+    return true;
+}
+
+// pattern R: at a REPEAT, decide whether E will read its source instead (returns true: do not launch it)
+static bool ewf2_defer_repeat(const ggml_cgraph * cgraph, int r) {
+    static const int mode = [] { const char * e = getenv("GGML_SYCL_EW_FUSE2"); return e ? atoi(e) : 0; }();
+    static const int dag  = [] { const char * e = getenv("GGML_SYCL_EW_DAG"); return e ? atoi(e) : 0; }();
+    const ggml_tensor * rp = cgraph->nodes[r];
+    const ggml_tensor * x  = rp->src[0];
+    if (mode < 2 || dag != 0 || rp->op != GGML_OP_REPEAT || rp->type != GGML_TYPE_F32 || x == nullptr ||
+        x->type != GGML_TYPE_F32 || x->ne[3] != 1 || rp->ne[3] != 1 || ewd_uses(cgraph, rp) != 1 ||
+        (rp->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+        return false;
+    }
+    for (int d = 0; d < 3; ++d) {
+        if (x->ne[d] != 1 && x->ne[d] != rp->ne[d]) {
+            return false;
+        }
+    }
+    const char * x0 = (const char *) x->data;
+    const char * x1 = x0 + ggml_nbytes(x);
+    int          j  = r;
+    for (int step = 0; step < 6; ++step) {
+        j = ggml_sycl_next_launch(cgraph, j);
+        if (j < 0) {
+            return false;
+        }
+        const ggml_tensor * nj = cgraph->nodes[j];
+        ewf_e_match         m;
+        if (nj->op == GGML_OP_SCALE && ewf2_match_e(cgraph, j, m)) {
+            if (m.x != rp) {
+                return false;
+            }
+            const char * o0 = (const char *) m.add->data;
+            if (o0 < x1 && x0 < o0 + ggml_nbytes(m.add)) {
+                return false;
+            }
+            // every computing node between the REPEAT and E (fused groups write later nodes of their run)
+            for (int k = r + 1; k < j; ++k) {
+                const ggml_tensor * nk = cgraph->nodes[k];
+                if (ggml_is_empty(nk) || nk->op == GGML_OP_RESHAPE || nk->op == GGML_OP_TRANSPOSE || nk->op == GGML_OP_VIEW ||
+                    nk->op == GGML_OP_PERMUTE || nk->op == GGML_OP_NONE) {
+                    continue;
+                }
+                const char * k0 = (const char *) nk->data;
+                if (k0 == nullptr || (k0 < x1 && x0 < k0 + ggml_nbytes(nk))) {
+                    return false;
+                }
+            }
+            g_ewf_deferred_repeat.insert(rp);
+            return true;
+        }
+        // a launch between the REPEAT and E must not write over the REPEAT's source
+        const char * o0 = (const char *) nj->data;
+        if (nj->data == nullptr || (o0 < x1 && x0 < o0 + ggml_nbytes(nj))) {
+            return false;
+        }
+    }
+    return false;
+}
+
+// GGML_SYCL_EW_FUSE2=1 (18 Nov 2026, fuse agent): D: SCALE-SILU, E: SCALE-SIGMOID-SCALE-MUL-ADD (the gate broadcast over
+// dim 0 of the MUL), F: ADD-SOFTPLUS-MUL. Decode sizes only. Returns the nodes to skip.
+static int ggml_sycl_ew_fused2(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph, int i) {
+    static const bool on = [] { const char * e = getenv("GGML_SYCL_EW_FUSE2"); return e && atoi(e) != 0; }();
+    if (!on) {
+        return 0;
+    }
+    constexpr int64_t ew_max = 10240 * 16;
+    constexpr int     WG     = 256;
+    ggml_tensor *     n0     = cgraph->nodes[i];
+    if (n0->op == GGML_OP_UNARY) {
+        return ggml_sycl_gated_stream_mean(ctx, cgraph, i);
+    }
+    auto f32c = [](const ggml_tensor * t) { return t->type == GGML_TYPE_F32 && ggml_is_contiguous(t) && t->ne[3] == 1; };
+    if (!f32c(n0) || ggml_nelements(n0) > ew_max || !ggml_node_has_n_uses(cgraph, i, 1)) {
+        return 0;
+    }
+    const int j1 = ggml_sycl_next_launch(cgraph, i);
+    if (j1 < 0) {
+        return 0;
+    }
+    ggml_tensor * n1 = cgraph->nodes[j1];
+    SYCL_CHECK(ggml_sycl_set_device(ctx.device));
+    dpct::queue_ptr q = ctx.stream();
+    auto            sc = [](const ggml_tensor * t, float & s, float & b) {
+        memcpy(&s, (const float *) t->op_params + 0, sizeof(float));
+        memcpy(&b, (const float *) t->op_params + 1, sizeof(float));
+    };
+    static bool ann[3] = { false, false, false };
+    auto        tell   = [&](int k, const char * what, const ggml_tensor * t) {
+        if (!ann[k]) {
+            ann[k] = true;
+            fprintf(stderr, "[sycl] GGML_SYCL_EW_FUSE2: %s fused (first: %s)\n", what, t->name);
+        }
+    };
+
+    if (n0->op == GGML_OP_SCALE && f32c(n0->src[0]) && ggml_are_same_shape(n0, n0->src[0])) {
+        // D: SCALE -> SILU
+        if (n1->op == GGML_OP_UNARY && ggml_get_unary_op(n1) == GGML_UNARY_OP_SILU && n1->src[0] == n0 && f32c(n1) &&
+            ggml_are_same_shape(n0, n1)) {
+            float s1, b1;
+            sc(n0, s1, b1);
+            const float * x   = (const float *) n0->src[0]->data;
+            float *       out = (float *) n1->data;
+            const int64_t n   = ggml_nelements(n1);
+            q->parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) ((n + WG - 1) / WG) * WG), sycl::range<1>(WG)),
+                            [=](sycl::nd_item<1> it) {
+#pragma clang fp contract(off)
+                                const int64_t k = it.get_global_id(0);
+                                if (k >= n) {
+                                    return;
+                                }
+                                const float v = s1 * x[k] + b1;
+                                out[k]        = v / (1.0f + sycl::exp(-v));
+                            });
+            tell(0, "SCALE-SILU", n1);
+            return j1 - i;
+        }
+        // E: SCALE -> SIGMOID -> SCALE -> MUL(x, reshape(gate)) -> ADD(c, mul); x may be a deferred REPEAT (pattern R)
+        ewf_e_match m;
+        if (n1->op == GGML_OP_UNARY && ewf2_match_e(cgraph, i, m)) {
+            const bool          xrep = m.x->op == GGML_OP_REPEAT && g_ewf_deferred_repeat.count(m.x) != 0;
+            const ggml_tensor * xs   = xrep ? m.x->src[0] : m.x;
+            sycl_ew_bcast       X;
+            if (xrep) {
+                g_ewf_deferred_repeat.erase(m.x);
+                if (!ggml_sycl_ew_bcast_of(xs, m.mul, X)) {
+                    GGML_ABORT("EW_FUSE2: deferred REPEAT source not broadcastable");
+                }
+            } else {
+                X = { (const char *) xs->data, xs->ne[0], xs->ne[1], xs->ne[2], xs->nb[0], xs->nb[1], xs->nb[2] };
+            }
+            float s1, b1, s2, b2;
+            sc(m.n0, s1, b1);
+            sc(m.n2, s2, b2);
+            const bool    c_first = m.add->src[0] == m.c;
+            const float * gd      = (const float *) m.g->data;
+            const float * cd      = (const float *) m.c->data;
+            float *       out     = (float *) m.add->data;
+            const int64_t ne0 = m.mul->ne[0], ne1 = m.mul->ne[1];
+            const int64_t n   = ggml_nelements(m.add);
+            q->parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) ((n + WG - 1) / WG) * WG), sycl::range<1>(WG)),
+                            [=](sycl::nd_item<1> it) {
+#pragma clang fp contract(off)
+                                const int64_t k = it.get_global_id(0);
+                                if (k >= n) {
+                                    return;
+                                }
+                                const int64_t i0 = k % ne0;
+                                const int64_t r1 = k / ne0;  // gate element (i1, i2) = linear i1 + ne1 * i2
+                                const int64_t i1 = r1 % ne1;
+                                const int64_t i2 = r1 / ne1;
+                                const float   xv = *(const float *) (X.data + (i0 % X.ne0) * X.nb0 + (i1 % X.ne1) * X.nb1 +
+                                                                   (i2 % X.ne2) * X.nb2);
+                                const float a  = s1 * gd[r1] + b1;
+                                const float sg = 1.0f / (1.0f + sycl::exp(-a));
+                                const float gv = s2 * sg + b2;
+                                const float p  = xv * gv;
+                                out[k]         = c_first ? cd[k] + p : p + cd[k];
+                            });
+            tell(1, xrep ? "SCALE-SIGMOID-SCALE-MUL-ADD + deferred REPEAT" : "SCALE-SIGMOID-SCALE-MUL-ADD", m.add);
+            return m.j4 - i;
+        }
+        return 0;
+    }
+    // F: ADD(a, bias) -> SOFTPLUS -> MUL(., w)
+    if (n0->op == GGML_OP_ADD && n1->op == GGML_OP_UNARY && ggml_get_unary_op(n1) == GGML_UNARY_OP_SOFTPLUS &&
+        n1->src[0] == n0 && f32c(n1) && ggml_are_same_shape(n0, n1) && ggml_node_has_n_uses(cgraph, j1, 1)) {
+        const int j2 = ggml_sycl_next_launch(cgraph, j1);
+        if (j2 < 0) {
+            return 0;
+        }
+        ggml_tensor * mul = cgraph->nodes[j2];
+        if (mul->op != GGML_OP_MUL || !f32c(mul) || !ggml_are_same_shape(mul, n1) || (mul->src[0] != n1 && mul->src[1] != n1) ||
+            (mul->src[0] == n1 && mul->src[1] == n1)) {
+            return 0;
+        }
+        const ggml_tensor * a  = n0->src[0];
+        const ggml_tensor * bi = n0->src[1];
+        const ggml_tensor * w  = mul->src[0] == n1 ? mul->src[1] : mul->src[0];
+        const bool          sp_first = mul->src[0] == n1;
+        sycl_ew_bcast       A, BI, W;
+        if (!ggml_sycl_ew_bcast_of(a, n0, A) || !ggml_sycl_ew_bcast_of(bi, n0, BI) || !ggml_sycl_ew_bcast_of(w, mul, W)) {
+            return 0;
+        }
+        {  // the output must not overlap a broadcast input
+            const char *        o0 = (const char *) mul->data;
+            const char *        o1 = o0 + ggml_nbytes(mul);
+            const ggml_tensor * ins[3] = { a, bi, w };
+            for (const ggml_tensor * t : ins) {
+                const char * t0 = (const char *) t->data;
+                const char * t1 = t0 + ggml_nbytes(t);
+                if (o0 < t1 && t0 < o1 && !(t0 == o0 && ggml_are_same_shape(t, mul) && ggml_is_contiguous(t))) {
+                    return 0;
+                }
+            }
+        }
+        float *       out = (float *) mul->data;
+        const int64_t ne0 = mul->ne[0], ne1 = mul->ne[1];
+        const int64_t n   = ggml_nelements(mul);
+        q->parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) ((n + WG - 1) / WG) * WG), sycl::range<1>(WG)),
+                        [=](sycl::nd_item<1> it) {
+#pragma clang fp contract(off)
+                            const int64_t k = it.get_global_id(0);
+                            if (k >= n) {
+                                return;
+                            }
+                            const int64_t i0 = k % ne0;
+                            const int64_t i1 = (k / ne0) % ne1;
+                            const int64_t i2 = k / (ne0 * ne1);
+                            auto ld = [&](const sycl_ew_bcast & B) {
+                                return *(const float *) (B.data + (i0 % B.ne0) * B.nb0 + (i1 % B.ne1) * B.nb1 + (i2 % B.ne2) * B.nb2);
+                            };
+                            const float x  = ld(A) + ld(BI);
+                            const float sp = sycl::fmax(x, 0.0f) + sycl::log1p(sycl::exp(-sycl::fabs(x)));
+                            const float wv = ld(W);
+                            out[k]         = sp_first ? sp * wv : wv * sp;
+                        });
+        tell(2, "ADD-SOFTPLUS-MUL", mul);
+        return j2 - i;
+    }
+    return 0;
+}
+
 // GGML_SYCL_PROF=1: host time spent submitting each node group; =2: also wait for the queue after each group, so the
 // time is submission + execution (serialized). Table to stderr every GGML_SYCL_PROF_SEC seconds (default 10). Debug only.
 #include <chrono>
@@ -8852,12 +9940,67 @@ static void sycl_prof_dump_locked(uint64_t now) {
     g_sycl_prof_graphs = g_sycl_prof_graph_ns = g_sycl_prof_sync_ns = g_sycl_prof_sync_n = 0;
     g_sycl_prof_last = now;
 }
+// GGML_SYCL_HANG_SEC=S (debug, 17 Nov 2026): serialize like PROF=2 and report a node group whose wait passes S seconds
+#include <atomic>
+struct sycl_hang_rec { std::mutex mx; uint64_t t0 = 0; std::string what; bool told = false; };
+static sycl_hang_rec g_sycl_hang[16];
+static double sycl_hang_sec() {
+    static const double s = getenv("GGML_SYCL_HANG_SEC") ? atof(getenv("GGML_SYCL_HANG_SEC")) : 0.0;
+    return s;
+}
+static void sycl_hang_watchdog_start() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        std::thread([] {
+            for (;;) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(500));
+                const uint64_t now = sycl_prof_now();
+                for (int d = 0; d < 16; d++) {
+                    std::lock_guard<std::mutex> lk(g_sycl_hang[d].mx);
+                    auto & r = g_sycl_hang[d];
+                    if (r.t0 != 0 && !r.told && (now - r.t0) / 1e9 > sycl_hang_sec()) {
+                        r.told = true;
+                        fprintf(stderr, "[hang] device %d: waiting %.1f s on %s\n", d, (now - r.t0) / 1e9, r.what.c_str());
+                        fflush(stderr);
+                    }
+                }
+            }
+        }).detach();
+        fprintf(stderr, "[sycl] GGML_SYCL_HANG_SEC=%.1f: every node group is waited for, slow waits reported\n", sycl_hang_sec());
+    });
+}
 struct sycl_prof_guard {
     ggml_backend_sycl_context * ctx; const ggml_tensor * node; uint64_t t0 = 0; bool armed = false;
     sycl_prof_guard(ggml_backend_sycl_context * c, const ggml_tensor * n) : ctx(c), node(n) {}
-    void arm() { if (sycl_prof_mode() > 0) { armed = true; t0 = sycl_prof_now(); } }
+    void arm() { sycl_launch_note(node); if (sycl_prof_mode() > 0 || sycl_hang_sec() > 0) { armed = true; t0 = sycl_prof_now(); if (sycl_hang_sec() > 0) { hang_rec(); } } }
+    void hang_rec() {
+            sycl_hang_watchdog_start();
+            const int d = ctx->device & 15;
+            {
+                char w[400];
+                const ggml_tensor * a = node->src[0]; const ggml_tensor * b = node->src[1];
+                snprintf(w, sizeof(w), "%s %s [%lld,%lld,%lld,%lld] a=%s %s[%lld,%lld,%lld] b=%s %s[%lld,%lld,%lld]", ggml_op_desc(node), node->name,
+                         (long long) node->ne[0], (long long) node->ne[1], (long long) node->ne[2], (long long) node->ne[3],
+                         a ? a->name : "-", a ? ggml_type_name(a->type) : "-", a ? (long long) a->ne[0] : 0, a ? (long long) a->ne[1] : 0, a ? (long long) a->ne[2] : 0,
+                         b ? b->name : "-", b ? ggml_type_name(b->type) : "-", b ? (long long) b->ne[0] : 0, b ? (long long) b->ne[1] : 0, b ? (long long) b->ne[2] : 0);
+                std::lock_guard<std::mutex> lk(g_sycl_hang[d].mx);
+                g_sycl_hang[d].t0 = sycl_prof_now(); g_sycl_hang[d].what = w; g_sycl_hang[d].told = false;
+            }
+    }
     ~sycl_prof_guard() {
         if (!armed) return;
+        if (sycl_hang_sec() > 0) {
+            const int d = ctx->device & 15;
+            try { ctx->stream()->wait(); } catch (...) {}
+            {
+                std::lock_guard<std::mutex> lk(g_sycl_hang[d].mx);
+                if (g_sycl_hang[d].told) {
+                    fprintf(stderr, "[hang] device %d: the wait ended after %.1f s\n", d, (sycl_prof_now() - g_sycl_hang[d].t0) / 1e9);
+                }
+                g_sycl_hang[d].t0 = 0;
+            }
+            if (sycl_prof_mode() == 0) return;
+        }
         if (g_sycl_prof >= 2) { try { ctx->stream()->wait(); } catch (...) {} }
         const uint64_t dt = sycl_prof_now() - t0;
         char key[256];
@@ -8907,6 +10050,22 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
     }
 
     const uint64_t prof_g0 = sycl_prof_mode() > 0 ? sycl_prof_now() : 0;
+    std::vector<const ggml_tensor *> launch_rec;
+    {
+        std::lock_guard<std::mutex> lk(g_sycl_launch_dump_mx);
+        if (g_sycl_launch_dump_left < 0) {
+            const char * e = getenv("GGML_SYCL_LAUNCH_DUMP");
+            g_sycl_launch_dump_left = e ? atoi(e) : 0;
+        }
+        static int skip = [] { const char * e = getenv("GGML_SYCL_LAUNCH_DUMP_SKIP"); return e ? atoi(e) : 0; }();
+        if (g_sycl_launch_dump_left > 0 && cgraph->n_nodes > 40 && skip > 0) {
+            skip--;
+        } else if (g_sycl_launch_dump_left > 0 && cgraph->n_nodes > 40) {
+            g_sycl_launch_dump_left--;
+            g_sycl_launch_rec = &launch_rec;
+        }
+    }
+
     std::unordered_set<const ggml_tensor *>                       qsa_skip;
     std::unordered_map<const ggml_tensor *, sycl_qsa_pool_match> qsa_pools;
     std::unordered_map<const ggml_tensor *, sycl_qsa_memo_match> qsa_memos;
@@ -8927,6 +10086,57 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
                 fprintf(stderr, "[graph] %3d %-14s %-28s [%lld,%lld,%lld] <- %s%s%s\n", i, ggml_op_desc(n), n->name,
                         (long long) n->ne[0], (long long) n->ne[1], (long long) n->ne[2],
                         n->src[0] ? n->src[0]->name : "-", n->src[1] ? " , " : "", n->src[1] ? n->src[1]->name : "");
+            }
+        }
+    }
+    // GGML_SYCL_GDN_STATE_DIRECT=1: one-sequence GATED_DELTA_NETs that take the cache fusion read their state from the
+    // cache row the GET_ROWS before them would copy; that GET_ROWS is skipped
+    std::unordered_map<const ggml_tensor *, const ggml_tensor *> gdn_direct;  // GDN -> its GET_ROWS
+    std::unordered_set<const ggml_tensor *>                      gdn_skip;
+    {
+        static const bool on = [] { const char * e = getenv("GGML_SYCL_GDN_STATE_DIRECT"); return e && atoi(e) != 0; }();
+        static bool       told = false;
+        for (int i = 0; on && i < cgraph->n_nodes; i++) {
+            const ggml_tensor * g = cgraph->nodes[i];
+            if (g->op != GGML_OP_GATED_DELTA_NET || g->src[2] == nullptr || g->src[2]->ne[3] != 1 || g->src[5] == nullptr) {
+                continue;
+            }
+            ggml_sycl_gated_delta_net_fused_cache probe;
+            if (ggml_sycl_try_gdn_cache_fusion(cgraph, i, probe) <= 0) {
+                continue;
+            }
+            // src[5] -> RESHAPE / contiguous offset-0 VIEW hops (each used once) -> GET_ROWS (used once)
+            const ggml_tensor * t  = g->src[5];
+            bool                ok = true;
+            while (ok && (t->op == GGML_OP_RESHAPE || t->op == GGML_OP_VIEW)) {
+                ok = ewd_uses(cgraph, t) == 1 && !(t->flags & GGML_TENSOR_FLAG_OUTPUT) &&
+                     (t->op == GGML_OP_RESHAPE || (t->view_offs == 0 && ggml_is_contiguous(t))) && t->src[0] != nullptr &&
+                     ggml_nelements(t) == ggml_nelements(t->src[0]);
+                t = t->src[0];
+            }
+            if (!ok || t->op != GGML_OP_GET_ROWS || ewd_uses(cgraph, t) != 1 || (t->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+                continue;
+            }
+            bool in_graph = false;  // the GET_ROWS must run in this graph (same card), before the GDN
+            for (int j = i - 1; j >= 0 && j >= i - 1000 && !in_graph; --j) {
+                in_graph = cgraph->nodes[j] == t;
+            }
+            if (!in_graph) {
+                continue;
+            }
+            const ggml_tensor * rows = t->src[0];
+            const ggml_tensor * ids  = t->src[1];
+            if (t->type != GGML_TYPE_F32 || rows->type != GGML_TYPE_F32 || ids->type != GGML_TYPE_I32 ||
+                ggml_nelements(ids) != 1 || t->ne[1] != 1 || t->ne[2] != 1 || t->ne[3] != 1 ||
+                rows->nb[0] != sizeof(float) || rows->ne[0] != t->ne[0] || rows->nb[1] % sizeof(float) != 0 ||
+                ggml_nelements(t) != ggml_nelements(g->src[5]) || !ggml_is_contiguous(g->src[5])) {
+                continue;
+            }
+            gdn_direct[g] = t;
+            gdn_skip.insert(t);
+            if (!told) {
+                told = true;
+                fprintf(stderr, "[sycl] GGML_SYCL_GDN_STATE_DIRECT: state read from the cache (first: %s <- %s)\n", g->name, t->name);
             }
         }
     }
@@ -8963,6 +10173,9 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
         if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
             continue;
         }
+        if (!gdn_skip.empty() && gdn_skip.count(node)) {
+            continue;
+        }
         sycl_op_timer op_timer(sycl_ctx->stream(), time_this_graph, sycl_ctx->device, node);  // 27B line (OP_TIMING)
 
         prof.arm();
@@ -8970,6 +10183,13 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
         if (nodes_to_skip != 0) {
             i += nodes_to_skip;
             continue;
+        }
+        {
+            const int dag_skip = ggml_sycl_ew_dag_fused(*sycl_ctx, cgraph, i);
+            if (dag_skip > 0) {
+                i += dag_skip;
+                continue;
+            }
         }
 #ifndef NDEBUG
         assert(node->buffer->buft == ggml_backend_sycl_buffer_type(sycl_ctx->device));
@@ -8983,6 +10203,15 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
         if (node->op == GGML_OP_GATED_DELTA_NET) {
             ggml_sycl_gated_delta_net_fused_cache fused_state_cpy;
             const int gdn_nodes_to_skip = ggml_sycl_try_gdn_cache_fusion(cgraph, i, fused_state_cpy);
+            if (gdn_nodes_to_skip > 0 && !gdn_direct.empty()) {
+                const auto it = gdn_direct.find(node);
+                if (it != gdn_direct.end()) {
+                    const ggml_tensor * gr = it->second;
+                    fused_state_cpy.state_base       = (const float *) gr->src[0]->data;
+                    fused_state_cpy.state_ids        = (const int32_t *) gr->src[1]->data;
+                    fused_state_cpy.state_row_stride = (int64_t) (gr->src[0]->nb[1] / sizeof(float));
+                }
+            }
             if (gdn_nodes_to_skip > 0) {
                 ggml_sycl_op_gated_delta_net_fused_cache(*sycl_ctx, node, fused_state_cpy);
                 i += gdn_nodes_to_skip;
@@ -8995,6 +10224,28 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
                 i += mean_skip;
                 continue;
             }
+            // GGML_SYCL_CONT_CPY=1: CONT(view) -> CPY(cont, dst view) as one copy from the view into the destination
+            static const bool cc_on = [] { const char * e = getenv("GGML_SYCL_CONT_CPY"); return e && atoi(e) != 0; }();
+            const int     j  = cc_on ? ggml_sycl_next_launch(cgraph, i) : -1;
+            ggml_tensor * n1 = j >= 0 ? cgraph->nodes[j] : nullptr;
+            if (n1 && n1->op == GGML_OP_CPY && n1->src[0] == node && n1->src[1] != nullptr &&
+                ggml_node_has_n_uses(cgraph, i, 1) && node->type == GGML_TYPE_F32 && node->src[0]->type == GGML_TYPE_F32 &&
+                n1->src[1]->type == GGML_TYPE_F32 && ggml_nelements(node->src[0]) == ggml_nelements(n1->src[1])) {
+                const char * s0 = (const char *) node->src[0]->data;
+                const char * s1 = s0 + ggml_nbytes(node->src[0]);
+                const char * d0 = (const char *) n1->src[1]->data;
+                const char * d1 = d0 + ggml_nbytes(n1->src[1]);
+                if (!(s0 < d1 && d0 < s1)) {
+                    static bool told = false;
+                    if (!told) {
+                        told = true;
+                        fprintf(stderr, "[sycl] GGML_SYCL_CONT_CPY: fused (first: %s)\n", n1->name);
+                    }
+                    ggml_sycl_cpy(*sycl_ctx, node->src[0], n1->src[1]);
+                    i = j;
+                    continue;
+                }
+            }
         }
         if (node->op == GGML_OP_MUL) {
             const int moe_skip = ggml_sycl_moe_weighted_sum_fused(*sycl_ctx, cgraph, i);
@@ -9003,11 +10254,44 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
                 continue;
             }
         }
-        if (node->op == GGML_OP_SCALE || node->op == GGML_OP_MUL ||
+        if (node->op == GGML_OP_REPEAT && ewf2_defer_repeat(cgraph, i)) {
+            continue;
+        }
+        if (node->op == GGML_OP_SCALE || node->op == GGML_OP_MUL || node->op == GGML_OP_ADD ||
             (node->op == GGML_OP_UNARY && ggml_get_unary_op(node) == GGML_UNARY_OP_SIGMOID)) {
+            const int ew2_skip = ggml_sycl_ew_fused2(*sycl_ctx, cgraph, i);
+            if (ew2_skip > 0) {
+                i += ew2_skip;
+                continue;
+            }
             const int ew_skip = ggml_sycl_ew_fused(*sycl_ctx, cgraph, i);
             if (ew_skip > 0) {
                 i += ew_skip;
+                continue;
+            }
+        }
+        if (node->op == GGML_OP_RMS_NORM) {
+            static const bool rs_on = [] { const char * e = getenv("GGML_SYCL_RMS_SCALE"); return e && atoi(e) != 0; }();
+            const int     j  = rs_on ? ggml_sycl_next_launch(cgraph, i) : -1;
+            ggml_tensor * n1 = j >= 0 ? cgraph->nodes[j] : nullptr;
+            if (n1 && n1->op == GGML_OP_SCALE && n1->src[0] == node && ggml_node_has_n_uses(cgraph, i, 1) &&
+                node->type == GGML_TYPE_F32 && n1->type == GGML_TYPE_F32 && node->src[0]->type == GGML_TYPE_F32 &&
+                ggml_are_same_shape(node, n1) && ggml_is_contiguous(n1) && node->ne[0] < 1024 &&
+                node->src[0]->nb[0] == sizeof(float)) {
+                ggml_sycl_op_rms_norm_scale(*sycl_ctx, node, n1);
+                i = j;
+                continue;
+            }
+        }
+        if (node->op == GGML_OP_SSM_CONV) {
+            static const bool sc_on = [] { const char * e = getenv("GGML_SYCL_SSM_CONV_SILU"); return e && atoi(e) != 0; }();
+            const int     j  = sc_on ? ggml_sycl_next_launch(cgraph, i) : -1;
+            ggml_tensor * n1 = j >= 0 ? cgraph->nodes[j] : nullptr;
+            if (n1 && n1->op == GGML_OP_UNARY && ggml_get_unary_op(n1) == GGML_UNARY_OP_SILU && n1->src[0] == node &&
+                ggml_node_has_n_uses(cgraph, i, 1) && ggml_are_same_shape(node, n1) && ggml_is_contiguous(n1) &&
+                ggml_is_contiguous(node) && n1->type == GGML_TYPE_F32) {
+                ggml_sycl_ssm_conv_silu(*sycl_ctx, node, n1);
+                i = j;
                 continue;
             }
         }
@@ -9084,11 +10368,30 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
             continue;
         }
 
+        if (!g_ewf_deferred_repeat.empty()) {
+            for (int sidx = 0; sidx < GGML_MAX_SRC; ++sidx) {
+                const ggml_tensor * sr = node->src[sidx];
+                if (sr != nullptr && g_ewf_deferred_repeat.count(sr)) {
+                    g_ewf_deferred_repeat.erase(sr);
+                    ggml_sycl_compute_forward(*sycl_ctx, const_cast<ggml_tensor *>(sr));
+                }
+            }
+        }
         bool ok = ggml_sycl_compute_forward(*sycl_ctx, node);
         if (!ok) {
             GGML_LOG_ERROR("%s: error: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
         }
         GGML_ASSERT(ok);
+    }
+    if (g_sycl_launch_rec) {
+        g_sycl_launch_rec = nullptr;
+        std::lock_guard<std::mutex> lk(g_sycl_launch_dump_mx);
+        fprintf(stderr, "[launch] ---- device %d: %d nodes, %zu launches\n", sycl_ctx->device, cgraph->n_nodes, launch_rec.size());
+        for (size_t k = 0; k < launch_rec.size(); ++k) {
+            const ggml_tensor * n = launch_rec[k];
+            fprintf(stderr, "[launch] %d %4zu %-14s %-30s [%lld,%lld,%lld] %s\n", sycl_ctx->device, k, ggml_op_desc(n), n->name,
+                    (long long) n->ne[0], (long long) n->ne[1], (long long) n->ne[2], n->src[0] ? n->src[0]->name : "-");
+        }
     }
     // views pointed at a memo for this graph get their own buffers back
     for (auto & rv : qsa_restore) {

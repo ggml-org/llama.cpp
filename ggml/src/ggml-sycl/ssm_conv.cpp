@@ -359,3 +359,12 @@ void ggml_sycl_ssm_conv_fused(ggml_backend_sycl_context & ctx, ggml_tensor * dst
     }
     ggml_sycl_op_ssm_conv(ctx, dst, silu_dst, bias);
 }
+
+// GGML_SYCL_SSM_CONV_SILU (18 Nov 2026): the conv result goes through SiLU into the SILU node's (same-shape, contiguous) tensor.
+// unified: upstream already carries the apply_silu kernel argument (ggml_sycl_ssm_conv_fused); this entry point maps the
+// owner's pair fusion onto it (no bias).
+void ggml_sycl_ssm_conv_silu(ggml_backend_sycl_context & ctx, ggml_tensor * conv, ggml_tensor * silu_node) {
+    scope_op_debug_print scope_dbg_print(__func__, conv, /*num_src=*/2);
+    GGML_ASSERT(silu_node && ggml_are_same_shape(conv, silu_node) && silu_node->type == GGML_TYPE_F32);
+    ggml_sycl_op_ssm_conv(ctx, conv, silu_node, nullptr);
+}
