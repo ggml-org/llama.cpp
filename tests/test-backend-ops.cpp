@@ -4142,6 +4142,79 @@ struct test_rms_norm_back : public test_case {
 };
 
 // GGML_OP_RMS_NORM + GGML_OP_MUL + GGML_OP_ADD (+ GGML_OP_MUL)
+
+// EW_CHAIN (18 Nov 2026): element-wise runs as they appear in Flash Next's decode graph (GGML_SYCL_EW_DAG fuses them)
+struct test_ew_chain : public test_case {
+    const int     mode;
+    const int64_t n;   // channels
+    const int64_t t;   // tokens
+
+    std::string op_desc(ggml_tensor * t) override { GGML_UNUSED(t); return "EW_CHAIN"; }
+    bool run_whole_graph() override { return true; }
+    std::string vars() override { return VARS_TO_STR3(mode, n, t); }
+    test_ew_chain(int mode = 0, int64_t n = 256, int64_t t = 2) : mode(mode), n(n), t(t) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * out = nullptr;
+        if (mode == 0) {  // hc inject: base + repeat(x) * (sigmoid(s1*g+b1)*s2+b2)
+            ggml_tensor * base = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n, 4, t);
+            ggml_tensor * x    = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n, 1, t);
+            ggml_tensor * g    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, t);
+            ggml_set_param(base); ggml_set_param(x); ggml_set_param(g);
+            ggml_tensor * r = ggml_repeat(ctx, ggml_abs(ctx, x), base);
+            ggml_tensor * h = ggml_scale_bias(ctx, ggml_sigmoid(ctx, ggml_scale_bias(ctx, g, 0.5f, 0.1f)), 2.0f, -0.25f);
+            out = ggml_add(ctx, base, ggml_mul(ctx, r, ggml_reshape_3d(ctx, h, 1, 4, t)));
+        } else if (mode == 1) {  // PLE gate: v * sigmoid(sgn(z) * sqrt(clamp(|z|)))  with z = scale(sum_rows(a*b))
+            ggml_tensor * a = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n, 4, t);
+            ggml_tensor * b = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n, 4, t);
+            ggml_tensor * v = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n, 1, t);
+            ggml_set_param(a); ggml_set_param(b); ggml_set_param(v);
+            ggml_tensor * z  = ggml_scale(ctx, ggml_sum_rows(ctx, ggml_mul(ctx, a, b)), 0.125f);
+            ggml_tensor * sg = ggml_mul(ctx, ggml_sgn(ctx, z), ggml_sqrt(ctx, ggml_clamp(ctx, ggml_abs(ctx, z), 1e-6f, 1e6f)));
+            ggml_tensor * vr = ggml_repeat(ctx, ggml_sqr(ctx, v), a);
+            out = ggml_mul(ctx, vr, ggml_sigmoid(ctx, sg));
+        } else if (mode == 2) {  // PLE causal conv over K taps of a [K-1+t, n] state, then silu, cont, two residual adds
+            const int K = 3;
+            ggml_tensor * st  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K - 1 + t, n);
+            ggml_tensor * w   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, n);
+            ggml_tensor * gv  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n / 4, 4, t);
+            ggml_tensor * res = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n / 4, 4, t);
+            ggml_set_param(st); ggml_set_param(w); ggml_set_param(gv); ggml_set_param(res);
+            ggml_tensor * stx = ggml_abs(ctx, st);  // a computed tensor, as the CONCAT in the model
+            ggml_tensor * acc = nullptr;
+            for (int k = 0; k < K; ++k) {
+                ggml_tensor * sv = ggml_cont(ctx, ggml_transpose(ctx, ggml_view_2d(ctx, stx, t, n, stx->nb[1], k * stx->nb[0])));
+                ggml_tensor * wv = ggml_reshape_2d(ctx, ggml_cont(ctx, ggml_view_2d(ctx, w, 1, n, w->nb[1], k * w->nb[0])), n, 1);
+                ggml_tensor * p  = ggml_mul(ctx, sv, wv);
+                acc = acc ? ggml_add(ctx, acc, p) : p;
+            }
+            ggml_tensor * c = ggml_reshape_3d(ctx, ggml_cont(ctx, ggml_silu(ctx, acc)), n / 4, 4, t);
+            out = ggml_add(ctx, res, ggml_add(ctx, gv, c));
+        } else if (mode == 3) {  // dt: softplus(x + bias) * a, then sigmoid(z) * y + c with a column gate
+            ggml_tensor * x  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, t);
+            ggml_tensor * bi = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n);
+            ggml_tensor * a  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n);
+            ggml_tensor * z  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, t);
+            ggml_tensor * c  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, t);
+            ggml_set_param(x); ggml_set_param(bi); ggml_set_param(a); ggml_set_param(z); ggml_set_param(c);
+            ggml_tensor * d = ggml_mul(ctx, ggml_softplus(ctx, ggml_add(ctx, x, bi)), a);
+            out = ggml_add(ctx, c, ggml_mul(ctx, d, ggml_sigmoid(ctx, ggml_neg(ctx, z))));
+        } else {  // mean of 4 streams as views (hc mean) then scale, and a division
+            ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n, 4, t);
+            ggml_tensor * q = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, t);
+            ggml_set_param(x); ggml_set_param(q);
+            ggml_tensor * y = ggml_silu(ctx, x);
+            ggml_tensor * m = ggml_cont(ctx, ggml_view_2d(ctx, y, n, t, y->nb[2], 0));
+            for (int k = 1; k < 4; ++k) {
+                m = ggml_add(ctx, m, ggml_view_2d(ctx, y, n, t, y->nb[2], k * y->nb[1]));
+            }
+            out = ggml_div(ctx, ggml_scale(ctx, m, 0.25f), ggml_clamp(ctx, ggml_abs(ctx, q), 0.5f, 4.0f));
+        }
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 struct test_rms_norm_mul_add : public test_case {
     const ggml_type type;
     const std::array<int64_t, 4> ne;
@@ -11816,6 +11889,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_rms_norm_mul_add(GGML_TYPE_BF16, { 1536, 1, 1, 1 }, 1e-6f, false, false, true, false, false, GGML_TYPE_F32));
     // the ADD operand is the BF16 input itself, added in place
     test_cases.emplace_back(new test_rms_norm_mul_add(GGML_TYPE_BF16, { 1536, 1, 1, 1 }, 1e-6f, false, false, false, true, false, GGML_TYPE_F32));
+    for (int mode = 0; mode < 5; ++mode) {
+        for (int64_t tt : { 1, 2, 5 }) {
+            test_cases.emplace_back(new test_ew_chain(mode, 256, tt));
+            test_cases.emplace_back(new test_ew_chain(mode, 2560, tt));
+        }
+    }
 
     test_cases.emplace_back(new test_rms_norm_mul_rope({128, 4, 7, 2}));
     test_cases.emplace_back(new test_rms_norm_mul_rope({128, 4, 7, 2}, 1e-6f, false, true));
