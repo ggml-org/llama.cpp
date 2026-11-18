@@ -26,7 +26,7 @@ llama_memory_recurrent::llama_memory_recurrent(
                  uint32_t   mem_size,
                  uint32_t   n_seq_max,
                  uint32_t   n_rs_seq,
-    const layer_filter_cb & filter) : hparams(model.hparams), n_seq_max(n_seq_max), ctxs_bufs(no_alloc) {
+    const layer_filter_cb & filter) : hparams(model.hparams), n_seq_max(n_seq_max), ctxs_bufs(no_alloc), conv_rev_bufs(no_alloc) {
     const int32_t n_layer = hparams.n_layer();
 
     head = 0;
@@ -116,7 +116,9 @@ llama_memory_recurrent::llama_memory_recurrent(
     }
 
     // allocate the tensors and initialize the buffers to avoid NaNs in the padding
+    std::vector<ggml_backend_buffer_type_t> bufts;
     for (auto & [buft, ctx] : ctx_map) {
+        bufts.push_back(buft);
         ggml_backend_buffer_t buf = ctxs_bufs.emplace(std::move(ctx), buft, "rs cache");
 
         LLAMA_LOG_INFO("%s: %10s RS buffer size = %8.2f MiB\n", __func__, ggml_backend_buffer_name(buf), ggml_backend_buffer_get_size(buf)/1024.0/1024.0);
@@ -126,6 +128,32 @@ llama_memory_recurrent::llama_memory_recurrent(
         if (n_rs_seq > 0) {
             n_rs_seq = 0;
             LLAMA_LOG_INFO("%s: disabling rollback snapshots because the memory module is empty\n", __func__);
+        }
+    }
+
+    // the rollback slot order for build_conv_state_store, once per buffer type of the cache (see get_conv_slot_rev)
+    if (n_rs_seq > 0) {
+        const int64_t K = (int64_t) n_rs_seq + 1;
+        std::vector<int32_t> rev(K);
+        for (int64_t i = 0; i < K; ++i) {
+            rev[i] = (int32_t) (K - 1 - i);
+        }
+
+        for (auto buft : bufts) {
+            ggml_init_params params = { ggml_tensor_overhead(), nullptr, true };
+            ggml_context_ptr ctx { ggml_init(params) };
+            if (!ctx) {
+                throw std::runtime_error("failed to create ggml context for the conv slot order");
+            }
+
+            ggml_tensor * t = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, K);
+            ggml_set_name(t, "cache_conv_slot_rev");
+
+            conv_rev_bufs.emplace(std::move(ctx), buft, "conv slot order");
+            if (!conv_rev_bufs.no_alloc) {
+                ggml_backend_tensor_set(t, rev.data(), 0, ggml_nbytes(t));
+            }
+            conv_slot_rev[buft] = t;
         }
     }
 
@@ -432,7 +460,18 @@ void llama_memory_recurrent::set_rs_idx(llama_seq_id seq_id, uint32_t idx) {
 }
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_memory_recurrent::memory_breakdown() const {
-    return ctxs_bufs.memory_breakdown();
+    auto ret = ctxs_bufs.memory_breakdown();
+
+    for (const auto & [buft, size] : conv_rev_bufs.memory_breakdown()) {
+        ret[buft] += size;
+    }
+
+    return ret;
+}
+
+ggml_tensor * llama_memory_recurrent::get_conv_slot_rev(ggml_backend_buffer_type_t buft) const {
+    const auto it = conv_slot_rev.find(buft);
+    return it == conv_slot_rev.end() ? nullptr : it->second;
 }
 
 llama_memory_context_ptr llama_memory_recurrent::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
@@ -1368,6 +1407,10 @@ ggml_tensor * llama_memory_recurrent_context::get_s_l(int32_t il) const {
 
 ggml_tensor * llama_memory_recurrent_context::get_p_l(int32_t il) const {
     return mem->p_l[il];
+}
+
+ggml_tensor * llama_memory_recurrent_context::get_conv_slot_rev(ggml_backend_buffer_type_t buft) const {
+    return mem->get_conv_slot_rev(buft);
 }
 
 int32_t llama_memory_recurrent_context::s_copy(int i) const {

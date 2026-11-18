@@ -4148,13 +4148,28 @@ void llm_graph_context::build_conv_state_store(
 
     // every store takes the tail {Kw-1, ..., 0} of the slot order {K-1, ..., 0}; the size K never depends on the
     // ubatch, so the reserved graph covers them all
-    // LLAMA_CONV_STATE_SHARED_ROWS (default on): the order is the same I32 {K-1, ..., 0} at every store of every graph,
-    // so it is made once per graph as a host-filled input (no dispatch; the scheduler copies it to each device that
-    // reads it, as it does the state-copy rows) instead of an arange + scale_bias + cast chain at each store
-    static const bool shared_rows = [] { const char * e = getenv("LLAMA_CONV_STATE_SHARED_ROWS"); return e == nullptr || atoi(e) != 0; }();
+    // LLAMA_CONV_STATE_SHARED_ROWS: the order is the same I32 {K-1, ..., 0} at every store of every graph
+    //   unset or 1 (default): a constant that lives in the buffer type of the cache tensor (one per device, made once with
+    //     the memory, see llama_memory_recurrent::get_conv_slot_rev), so the scheduler neither copies it per graph nor
+    //     counts it as a split input, and no dispatch makes it
+    //   2: one host-filled graph input per graph (the scheduler copies it into each split that reads it: one extra input
+    //     per store view, and a blocking host copy per split)
+    //   0: an arange + scale_bias + cast chain at each store (upstream)
+    static const int shared_rows = [] { const char * e = getenv("LLAMA_CONV_STATE_SHARED_ROWS"); return e == nullptr ? 1 : atoi(e); }();
 
     ggml_tensor * s_slot_rev = nullptr;
-    if (shared_rows) {
+    if (shared_rows != 0 && shared_rows != 2) {
+        const ggml_tensor * s_base = s->view_src ? s->view_src : s;
+        if (s_base->buffer != nullptr) {
+            s_slot_rev = mctx_cur->get_conv_slot_rev(ggml_backend_buffer_get_type(s_base->buffer));
+        }
+        if (s_slot_rev != nullptr && s_slot_rev->ne[0] != K) {
+            s_slot_rev = nullptr;
+        }
+    }
+    if (s_slot_rev != nullptr) {
+        // constant, nothing to build
+    } else if (shared_rows != 0) {
         if (conv_slot_rev == nullptr) {
             conv_slot_rev = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, K);
             ggml_set_input(conv_slot_rev);
