@@ -316,6 +316,23 @@ public:
     int32_t rs_z;
 };
 
+// the slot order {K-1, ..., 0} of the conv-state stores with rollback slots, one tensor per graph (see conv_slot_rev)
+class llm_graph_input_conv_rows : public llm_graph_input_i {
+public:
+    llm_graph_input_conv_rows(ggml_tensor * rows) : rows(rows) {}
+    virtual ~llm_graph_input_conv_rows() = default;
+
+    void set_input(const llama_ubatch * ubatch) override;
+
+    // K comes from the context parameters, which a reused graph shares
+    bool can_reuse(const llm_graph_params & params) override {
+        GGML_UNUSED(params);
+        return true;
+    }
+
+    ggml_tensor * rows; // I32 [K]
+};
+
 class llm_graph_input_cross_embd : public llm_graph_input_i {
 public:
     llm_graph_input_cross_embd(
@@ -1077,6 +1094,10 @@ struct llm_graph_context {
     mutable ggml_tensor * fa_sel_idx  = nullptr;
     mutable ggml_tensor * fa_sel_live = nullptr;
     mutable ggml_tensor * fa_cmp_sel  = nullptr; // GLM5N_SEL_FA=2: index list kept next to the dense mask
+
+    // the rollback slot order {K-1, ..., 0} (I32 [K], K = n_rs_seq + 1) of build_conv_state_store, a graph input made on
+    // the first use and shared by every conv-state store of the graph (LLAMA_CONV_STATE_SHARED_ROWS=0: one chain per store)
+    mutable ggml_tensor * conv_slot_rev = nullptr;
 
     const llama_adapter_cvec     * cvec;
     const llama_adapter_loras    * loras;
