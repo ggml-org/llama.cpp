@@ -371,6 +371,29 @@ public:
         return seq_pos[seq_id];
     }
 
+    // collect the cells that carry seq_id at a position in [p0, p1), in (position, cell) order, using the seq_pos index
+    // (invariant: (pos[i], i) is in seq_pos[s] if and only if pos[i] != -1 and seq[i].test(s))
+    // costs O(log n + number of cells collected), independent of the size of the cache
+    // returns false (and the contents of out are unspecified) if more than n_max cells match: the caller must then scan
+    bool seq_cells_in(llama_seq_id seq_id, llama_pos p0, llama_pos p1, uint32_t * out, uint32_t n_max, uint32_t & n) const {
+        assert(seq_id >= 0);
+        assert(seq_id < LLAMA_MAX_SEQ);
+
+        const auto & sp = seq_pos[seq_id];
+
+        n = 0;
+
+        for (auto it = sp.lower_bound({ p0, 0 }); it != sp.end() && it->first < p1; ++it) {
+            if (n == n_max) {
+                return false;
+            }
+
+            out[n++] = it->second;
+        }
+
+        return true;
+    }
+
     // the token of the cell of sequence seq_id at the largest position <= p
     // when several cells share that position, the one with the highest index wins
     // return LLAMA_TOKEN_NULL if the sequence has no cell at or before p

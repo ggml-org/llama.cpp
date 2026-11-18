@@ -460,14 +460,75 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
 
         uint32_t new_head = cells.size();
 
-        for (uint32_t i = 0; i < cells.size(); ++i) {
-            if (!cells.pos_in(i, p0, p1)) {
-                continue;
+        // The cells to touch are exactly those with seq_has(i, seq_id) && pos_in(i, p0, p1), which is what the
+        // per-sequence (pos, cell) index of the cells holds, so a short tail (e.g. a speculative rollback) is found
+        // without scanning the whole cache. More than SEQ_RM_MAX_IDX matches: scan as before.
+        // LLAMA_KV_SEQ_RM_VERIFY=1 checks the index against the scan on every call and aborts on a mismatch.
+        static const bool seq_rm_verify = getenv("LLAMA_KV_SEQ_RM_VERIFY") != nullptr && atoi(getenv("LLAMA_KV_SEQ_RM_VERIFY")) != 0;
+
+        constexpr uint32_t SEQ_RM_MAX_IDX = 1024;
+
+        uint32_t idx[SEQ_RM_MAX_IDX];
+        uint32_t n_idx = 0;
+
+        const bool use_idx = cells.seq_cells_in(seq_id, p0, p1, idx, SEQ_RM_MAX_IDX, n_idx);
+
+        if (seq_rm_verify) {
+            std::vector<uint32_t> want;
+            for (uint32_t i = 0; i < cells.size(); ++i) {
+                if (cells.pos_in(i, p0, p1) && cells.seq_has(i, seq_id)) {
+                    want.push_back(i);
+                }
             }
 
-            if (cells.seq_has(i, seq_id) && cells.seq_rm(i, seq_id)) {
-                if (new_head == cells.size()) {
-                    new_head = i;
+            if (use_idx) {
+                std::vector<uint32_t> got(idx, idx + n_idx);
+                std::sort(got.begin(), got.end());
+
+                if (got != want) {
+                    fprintf(stderr, "%s: LLAMA_KV_SEQ_RM_VERIFY: index and scan disagree: seq %d p0 %d p1 %d, index %zu cells, scan %zu cells\n",
+                            __func__, (int) seq_id, (int) p0, (int) p1, got.size(), want.size());
+                    abort();
+                }
+            } else if (want.size() <= SEQ_RM_MAX_IDX) {
+                fprintf(stderr, "%s: LLAMA_KV_SEQ_RM_VERIFY: index gave up but the scan finds only %zu cells: seq %d p0 %d p1 %d\n",
+                        __func__, want.size(), (int) seq_id, (int) p0, (int) p1);
+                abort();
+            }
+        }
+
+        if (use_idx) {
+            for (uint32_t k = 0; k < n_idx; ++k) {
+                const uint32_t i = idx[k];
+
+                if (cells.seq_rm(i, seq_id)) {
+                    // the lowest freed cell, as the scan in index order finds it
+                    if (new_head == cells.size() || i < new_head) {
+                        new_head = i;
+                    }
+                }
+            }
+
+            if (seq_rm_verify) {
+                // nothing the scan would remove may be left
+                for (uint32_t i = 0; i < cells.size(); ++i) {
+                    if (cells.pos_in(i, p0, p1) && cells.seq_has(i, seq_id)) {
+                        fprintf(stderr, "%s: LLAMA_KV_SEQ_RM_VERIFY: cell %u of seq %d left behind (p0 %d p1 %d)\n",
+                                __func__, i, (int) seq_id, (int) p0, (int) p1);
+                        abort();
+                    }
+                }
+            }
+        } else {
+            for (uint32_t i = 0; i < cells.size(); ++i) {
+                if (!cells.pos_in(i, p0, p1)) {
+                    continue;
+                }
+
+                if (cells.seq_has(i, seq_id) && cells.seq_rm(i, seq_id)) {
+                    if (new_head == cells.size()) {
+                        new_head = i;
+                    }
                 }
             }
         }

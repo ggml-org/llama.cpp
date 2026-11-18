@@ -526,6 +526,19 @@ bool llm_graph_input_rs::can_reuse(const llm_graph_params & params) {
     return res;
 }
 
+void llm_graph_input_conv_rows::set_input(const llama_ubatch * ubatch) {
+    GGML_UNUSED(ubatch);
+
+    GGML_ASSERT(rows->buffer != nullptr);
+
+    std::vector<int32_t> data(rows->ne[0]);
+    for (int64_t i = 0; i < rows->ne[0]; ++i) {
+        data[i] = (int32_t) (rows->ne[0] - 1 - i);
+    }
+
+    ggml_backend_tensor_set(rows, data.data(), 0, ggml_nbytes(rows));
+}
+
 void llm_graph_input_cross_embd::set_input(const llama_ubatch * ubatch) {
     GGML_UNUSED(ubatch);
 
@@ -4133,12 +4146,29 @@ void llm_graph_context::build_conv_state_store(
     const int64_t K  = (int64_t) cparams.n_rs_seq + 1;
     const int64_t Kw = std::min(n, K);
 
-    // each conv layer builds its own slot order {K-1, ..., 0}, on the device of the layer, and takes its tail
-    // {Kw-1, ..., 0}; the size K never depends on the ubatch, so the reserved graph covers them all
-    ggml_tensor * s_slot_rev = ggml_arange(ctx0, 0.0f, (float) K, 1.0f);
-    s_slot_rev = ggml_scale_bias(ctx0, s_slot_rev, -1.0f, (float) (K - 1));
-    s_slot_rev = ggml_cast(ctx0, s_slot_rev, GGML_TYPE_I32);
-    cb(s_slot_rev, "s_slot_rev", -1);
+    // every store takes the tail {Kw-1, ..., 0} of the slot order {K-1, ..., 0}; the size K never depends on the
+    // ubatch, so the reserved graph covers them all
+    // LLAMA_CONV_STATE_SHARED_ROWS (default on): the order is the same I32 {K-1, ..., 0} at every store of every graph,
+    // so it is made once per graph as a host-filled input (no dispatch; the scheduler copies it to each device that
+    // reads it, as it does the state-copy rows) instead of an arange + scale_bias + cast chain at each store
+    static const bool shared_rows = [] { const char * e = getenv("LLAMA_CONV_STATE_SHARED_ROWS"); return e == nullptr || atoi(e) != 0; }();
+
+    ggml_tensor * s_slot_rev = nullptr;
+    if (shared_rows) {
+        if (conv_slot_rev == nullptr) {
+            conv_slot_rev = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, K);
+            ggml_set_input(conv_slot_rev);
+            ggml_set_name(conv_slot_rev, "s_slot_rev");
+            res->add_input(std::make_unique<llm_graph_input_conv_rows>(conv_slot_rev));
+        }
+        GGML_ASSERT(conv_slot_rev->ne[0] == K);
+        s_slot_rev = conv_slot_rev;
+    } else {
+        s_slot_rev = ggml_arange(ctx0, 0.0f, (float) K, 1.0f);
+        s_slot_rev = ggml_scale_bias(ctx0, s_slot_rev, -1.0f, (float) (K - 1));
+        s_slot_rev = ggml_cast(ctx0, s_slot_rev, GGML_TYPE_I32);
+        cb(s_slot_rev, "s_slot_rev", -1);
+    }
 
     ggml_tensor * slot_order = ggml_view_1d(ctx0, s_slot_rev, Kw, ggml_row_size(GGML_TYPE_I32, K - Kw));
 
