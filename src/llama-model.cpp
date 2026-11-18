@@ -3316,9 +3316,14 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
             {
                 // Dense MTP heads use a plain attention KV cache instead of the hybrid wrapper.
                 const bool mtp_on_hybrid_qwen =
-                    params.ctx_type == LLAMA_CONTEXT_TYPE_MTP &&
+                    (params.ctx_type == LLAMA_CONTEXT_TYPE_MTP &&
                     (arch == LLM_ARCH_QWEN3NEXT || arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE ||
-                     arch == LLM_ARCH_BAILINGMOE3);
+                     arch == LLM_ARCH_BAILINGMOE3)) ||
+                    // qwen4exp: only the windowed draft (LLAMA_MTP_DRAFT_WINDOW sets swa_type, and only for a dense
+                    // MTP block, see load_arch_hparams): a sliding-window cache of the MTP block, no indexer cache
+                    // otherwise the MTP draft stays on llama_memory_hybrid_idx below
+                    (params.ctx_type == LLAMA_CONTEXT_TYPE_MTP && arch == LLM_ARCH_QWEN4EXP &&
+                     hparams.swa_type != LLAMA_SWA_TYPE_NONE);
 
                 const bool mtp_on_hybrid_nemotron =
                     params.ctx_type == LLAMA_CONTEXT_TYPE_MTP && arch == LLM_ARCH_NEMOTRON_H_MOE;

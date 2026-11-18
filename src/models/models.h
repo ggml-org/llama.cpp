@@ -2836,7 +2836,8 @@ struct llama_model_qwen4exp : public llama_model_base {
           llm_graph_input_kpool * inp_kpool,
                     ggml_tensor * cur,
                     ggml_tensor * inp_pos,
-                            int   il);
+                            int   il,
+ llm_graph_input_attn_kv_iswa * inp_attn_iswa = nullptr); // windowed MTP draft block: dense, attention through the iswa input
 
         // dense self-attention over the cells the QSA mask keeps
         ggml_tensor * build_attn_qsa(

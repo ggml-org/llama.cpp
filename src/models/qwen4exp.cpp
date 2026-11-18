@@ -171,16 +171,34 @@ void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
         default: type = LLM_TYPE_UNKNOWN;
     }
 
-    // LLAMA_MTP_DRAFT_WINDOW=<tokens> (local, opt-in; the owner's sliding window for a draft-only MTP export) is NOT
-    // supported on this base: it needs the SWA memory (llama_memory_hybrid_iswa, chosen when swa_type != NONE) and an
-    // iswa attention input, but graph_mtp builds on llama_memory_hybrid_idx (indexer + k-pool) and its input, which
-    // asserts swa_type == NONE (build_attn_inp_kv_impl) and would mis-cast the iswa memory context. Setting swa_type
-    // here aborted --fit. FALLBACK: the variable is ignored with a warning, so the box's start scripts keep working.
+    // LLAMA_MTP_DRAFT_WINDOW=<tokens> (local, opt-in): a draft-only export (the MTP block alone) attends to the last
+    // <tokens> positions only. Its full attention over a long context dominated each MTP step (2F16); the main model
+    // verifies every drafted token, so this can change the acceptance rate but not the output.
+    // Only for an MTP block that attends densely (compress ratio 0, the shared-embedding exports): then the draft needs
+    // no indexer cache and a plain sliding-window cache (llama_kv_cache_iswa, see llama_model::create_memory and
+    // graph_mtp) is exact. A block with a compress ratio > 0 uses QSA, whose indexer and k-pool cache exist only in
+    // llama_memory_hybrid_idx, which has no window: the variable is then ignored.
     if (hparams.n_layer_nextn > 0 && ml.get_weight("blk.0.hc_attn_norm.weight") == nullptr) {
         const char * e = getenv("LLAMA_MTP_DRAFT_WINDOW");
-        if (e && atol(e) > 0) {
-            LLAMA_LOG_WARN("%s: LLAMA_MTP_DRAFT_WINDOW=%s is ignored: the windowed MTP draft is not ported to this build, "
-                           "the draft attends to the full context\n", __func__, e);
+        const long   w = e ? atol(e) : 0;
+        if (w > 0) {
+            if (hparams.dsv4_compress_ratios[hparams.n_layer()] > 0) {
+                LLAMA_LOG_WARN("%s: LLAMA_MTP_DRAFT_WINDOW=%s is ignored: this MTP block uses the QSA indexer (compress ratio %u), "
+                               "which needs the full-context indexer cache; the draft attends to the full context\n",
+                               __func__, e, hparams.dsv4_compress_ratios[hparams.n_layer()]);
+            } else {
+                hparams.n_swa    = (uint32_t) w;
+                hparams.swa_type = LLAMA_SWA_TYPE_STANDARD;
+                // the cache code takes the window only for layers marked SWA: the MTP block (il >= n_layer())
+                for (uint32_t il = hparams.n_layer(); il < hparams.n_layer_all; ++il) {
+                    hparams.is_swa_impl[il] = 1;
+                }
+                // a layer marked SWA takes its rope base and scale from the SWA values (llama_model::get_rope_freq_base),
+                // which default to 10000 / 1: keep the block's rope exactly what the unwindowed draft uses
+                hparams.rope_freq_base_train_swa  = hparams.rope_freq_base_train;
+                hparams.rope_freq_scale_train_swa = hparams.rope_freq_scale_train;
+                LLAMA_LOG_INFO("%s: MTP draft attention window: %ld tokens (LLAMA_MTP_DRAFT_WINDOW)\n", __func__, w);
+            }
         }
     }
 }
@@ -624,17 +642,27 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
 
     res->add_input(std::move(inp));
 
-    auto * inp_hyb = build_inp_mem_hybrid();
-    const auto * mctx_hyb = static_cast<const llama_memory_hybrid_idx_context *>(inp_hyb->mctx);
+    // LLAMA_MTP_DRAFT_WINDOW (hparams: swa_type != NONE, only set for a dense MTP block): the draft memory is a plain
+    // sliding-window cache (llama_kv_cache_iswa, see llama_model::create_memory) with no recurrent or indexer part
+    const bool mtp_swa = hparams.swa_type != LLAMA_SWA_TYPE_NONE;
+    GGML_ASSERT((!mtp_swa || hparams.dsv4_compress_ratios[il] == 0) && "a windowed MTP block must attend densely");
+
+    llm_graph_input_attn_kv_iswa * inp_attn_iswa = mtp_swa ? build_attn_inp_kv_iswa() : nullptr;
+
+    llm_graph_input_mem_hybrid * inp_hyb  = mtp_swa ? nullptr : build_inp_mem_hybrid();
+    const llama_memory_hybrid_idx_context * mctx_hyb = mtp_swa ? nullptr :
+            static_cast<const llama_memory_hybrid_idx_context *>(inp_hyb->mctx);
 
     // the draft memory has no recurrent layer, but its input still has to be allocated
-    ggml_build_forward_expand(gf, inp_hyb->get_recr()->s_copy);
+    if (inp_hyb) {
+        ggml_build_forward_expand(gf, inp_hyb->get_recr()->s_copy);
+    }
 
     llm_graph_input_kpool * inp_kpool = nullptr;
     // the k-pool input is only reached from the graph through a QSA layer (build_layer_attn: ratio > 0); a draft
     // file whose MTP block has compress ratio 0 (the shared-embedding exports) attends densely, and an input no
     // node reads is never allocated, so set_input would hit a null buffer
-    if (mctx_hyb->get_idx() && hparams.indexer_kpool > 0 && hparams.dsv4_compress_ratios[il] > 0) {
+    if (mctx_hyb && mctx_hyb->get_idx() && hparams.indexer_kpool > 0 && hparams.dsv4_compress_ratios[il] > 0) {
         GGML_ASSERT(mctx_hyb->get_idx()->get_n_kv() == mctx_hyb->get_attn()->get_n_kv() &&
                 "the indexer cache must track the attention cache cell for cell");
         inp_kpool = build_inp_kpool(mctx_hyb);
@@ -655,7 +683,7 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
 
     hc_mix attn_mix = build_hc_mix(res_hc, layer.hc_attn_norm, layer.hc_attn_down, layer.hc_attn_up, layer.hc_attn_inject, layer.hc_attn_down_inject, il);
     ggml_tensor * cur    = attn_mix.cur;
-    cur    = build_layer_attn(inp_hyb->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, il);
+    cur    = build_layer_attn(inp_hyb ? inp_hyb->get_attn() : nullptr, mctx_hyb, inp_kpool, cur, inp_pos, il, inp_attn_iswa);
     res_hc = build_hc_combine(res_hc, cur, attn_mix.inject, il);
 
     hc_mix ffn_mix = build_hc_mix(res_hc, layer.hc_ffn_norm, layer.hc_ffn_down, layer.hc_ffn_up, layer.hc_ffn_inject, layer.hc_ffn_down_inject, il);
@@ -1026,7 +1054,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
         llm_graph_input_kpool *   inp_kpool,
         ggml_tensor *             cur,
         ggml_tensor *             inp_pos,
-        int                       il) {
+        int                       il,
+        llm_graph_input_attn_kv_iswa * inp_attn_iswa) {
     const int64_t n_embd_head = hparams.n_embd_head_v();
     GGML_ASSERT(n_embd_head == hparams.n_embd_head_k());
 
@@ -1078,6 +1107,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
 
     if (sel) {
         cur = build_attn_qsa(inp, Qcur, Kcur, Vcur, sel, inp_kpool->n_sel, kq_scale, il);
+    } else if (inp_attn_iswa) {
+        // the windowed MTP draft block, dense by construction (graph_mtp)
+        cur = build_attn(inp_attn_iswa,
+                    nullptr, nullptr, nullptr,
+                    Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
     } else {
         cur = build_attn(inp,
                     nullptr, nullptr, nullptr,
