@@ -8650,7 +8650,8 @@ struct ewd_opnd {
     int32_t      nb[3];   // outside operand: byte strides
     int32_t      lne[3];  // shape as the consumer sees it
     int16_t      child;   // >= 0: the instruction that produces it
-    int16_t      lin;     // 1: consumer linear index = operand linear index (CONT / CPY to another shape)
+    int8_t       lin;     // 1: consumer linear index = operand linear index (CONT / CPY to another shape)
+    int8_t       rs;      // 1: run node seen through a reshape (its shape differs from lne)
 };
 struct ewd_ins {
     int32_t  op;
@@ -8867,6 +8868,8 @@ struct ewd_builder {
                 }
                 O[s].child = (int16_t) c;
                 O[s].p     = nullptr;
+                O[s].rs    = (P.ins[c].ne[0] != O[s].lne[0] || P.ins[c].ne[1] != O[s].lne[1] ||
+                              P.ins[c].ne[2] != O[s].lne[2]) ? 1 : 0;
             } else if (x->data == nullptr) {
                 fail = true;
                 return -1;
@@ -9020,7 +9023,23 @@ static inline float ewd_apply(int32_t op, float x, float y, float p0, float p1) 
     }
 }
 
-static void ewd_launch(dpct::queue_ptr q, const ewd_prog * P, float * out, int64_t n) {
+// operand coordinates from the consumer's: broadcast per dimension, or through the linear index for CONT / CPY
+static inline void ewd_map(const int32_t * c, const int32_t * ne, const ewd_opnd & O, int32_t * a) {
+    if (O.lin) {
+        int32_t l = c[0] + ne[0] * (c[1] + ne[1] * c[2]);
+        a[0]      = l % O.lne[0];
+        l /= O.lne[0];
+        a[1] = l % O.lne[1];
+        a[2] = l / O.lne[1];
+        return;
+    }
+#pragma unroll
+    for (int d = 0; d < 3; ++d) {
+        a[d] = O.lne[d] == ne[d] ? c[d] : (O.lne[d] == 1 ? 0 : c[d] % O.lne[d]);
+    }
+}
+
+static void ewd_launch(dpct::queue_ptr q, const ewd_prog * P, float * out, int64_t n, int32_t ne0, int32_t ne1) {
     constexpr int WG = 256;
     q->parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) ((n + WG - 1) / WG) * WG), sycl::range<1>(WG)),
                     [=](sycl::nd_item<1> it) {
@@ -9029,18 +9048,38 @@ static void ewd_launch(dpct::queue_ptr q, const ewd_prog * P, float * out, int64
                         if (k >= n) {
                             return;
                         }
-                        int32_t   idx[EWD_MAXI];
+                        int32_t   cc[EWD_MAXI][3];
                         float     val[EWD_MAXI];
                         const int ni = P->ni;
-                        idx[ni - 1]  = (int32_t) k;
-                        // top-down: each child's index from its parent's (children precede their parent)
+                        {
+                            const int32_t kk = (int32_t) k;
+                            const int32_t r  = kk / ne0;
+                            cc[ni - 1][0]    = kk - r * ne0;
+                            cc[ni - 1][1]    = r % ne1;
+                            cc[ni - 1][2]    = r / ne1;
+                        }
+                        // top-down: each child's coordinates from its parent's (children precede their parent)
 #pragma nounroll
                         for (int tt = ni - 1; tt > 0; --tt) {
                             const ewd_ins & I = P->ins[tt];
                             for (int s2 = 0; s2 < I.nsrc; ++s2) {
-                                const int c = I.o[s2].child;
-                                if (c >= 0) {
-                                    idx[c] = ewd_lin(idx[tt], I.ne, I.o[s2].lne, I.o[s2].lin);
+                                const ewd_opnd & O = I.o[s2];
+                                const int        ch = O.child;
+                                if (ch >= 0) {
+                                    int32_t a[3];
+                                    ewd_map(cc[tt], I.ne, O, a);
+                                    if (O.rs) {
+                                        const ewd_ins & C = P->ins[ch];
+                                        int32_t         l = a[0] + O.lne[0] * (a[1] + O.lne[1] * a[2]);
+                                        cc[ch][0]         = l % C.ne[0];
+                                        l /= C.ne[0];
+                                        cc[ch][1] = l % C.ne[1];
+                                        cc[ch][2] = l / C.ne[1];
+                                    } else {
+                                        cc[ch][0] = a[0];
+                                        cc[ch][1] = a[1];
+                                        cc[ch][2] = a[2];
+                                    }
                                 }
                             }
                         }
@@ -9054,13 +9093,10 @@ static void ewd_launch(dpct::queue_ptr q, const ewd_prog * P, float * out, int64
                                 if (O.child >= 0) {
                                     xv[s2] = val[O.child];
                                 } else {
-                                    const int32_t l  = ewd_lin(idx[tt], I.ne, O.lne, O.lin);
-                                    const int32_t j0 = l % O.lne[0];
-                                    const int32_t r  = l / O.lne[0];
-                                    const int32_t j1 = r % O.lne[1];
-                                    const int32_t j2 = r / O.lne[1];
-                                    xv[s2] = *(const float *) (O.p + (int64_t) j0 * O.nb[0] + (int64_t) j1 * O.nb[1] +
-                                                               (int64_t) j2 * O.nb[2]);
+                                    int32_t a[3];
+                                    ewd_map(cc[tt], I.ne, O, a);
+                                    xv[s2] = *(const float *) (O.p + (int64_t) a[0] * O.nb[0] + (int64_t) a[1] * O.nb[1] +
+                                                               (int64_t) a[2] * O.nb[2]);
                                 }
                             }
                             val[tt] = ewd_apply(I.op, xv[0], xv[1], I.p0, I.p1);
@@ -9169,7 +9205,7 @@ static int ggml_sycl_ew_dag_fused(ggml_backend_sycl_context & ctx, ggml_cgraph *
         return 0;
     }
     ce.len = found;
-    ewd_launch(ctx.stream(), dp, (float *) last->data, ggml_nelements(last));
+    ewd_launch(ctx.stream(), dp, (float *) last->data, ggml_nelements(last), (int32_t) last->ne[0], (int32_t) last->ne[1]);
     if (log_left > 0) {
         log_left--;
         std::string s;

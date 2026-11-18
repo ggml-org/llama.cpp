@@ -160,6 +160,11 @@ static void concat_T_sycl_non_cont(
   });
 }
 
+static bool ggml_sycl_concat_flat_on() {
+    static const bool on = [] { const char * e = getenv("GGML_SYCL_CONCAT_FLAT"); return e && atoi(e) != 0; }();
+    return on;
+}
+
 template <typename T>
 void concat_impl_sycl(ggml_backend_sycl_context & ctx, ggml_tensor *dst) {
     scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/2);
@@ -169,7 +174,8 @@ void concat_impl_sycl(ggml_backend_sycl_context & ctx, ggml_tensor *dst) {
 
     const int32_t dim = ((int32_t *) dst->op_params)[0];
 
-    if (ggml_is_contiguous(src0) && ggml_is_contiguous(src1)) {
+    const bool flat = dst->ne[0] < 32 && ggml_nelements(dst) < ((int64_t) 1 << 31) && ggml_sycl_concat_flat_on();
+    if (ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && !flat) {
         const T * src0_d = (const T *) src0->data;
         const T * src1_d = (const T *) src1->data;
         T * dst_d = (T *) dst->data;
@@ -187,10 +193,7 @@ void concat_impl_sycl(ggml_backend_sycl_context & ctx, ggml_tensor *dst) {
             SYCL_CHECK(CHECK_TRY_ERROR(stream->memcpy(dst_d, src0_d, size0)));
             SYCL_CHECK(CHECK_TRY_ERROR(stream->memcpy(dst_d + size0 / type_size, src1_d, size1)));
         }
-    } else if (dst->ne[0] < 32 && ggml_nelements(dst) < ((int64_t) 1 << 31) && [] {
-                   static const bool on = [] { const char * e = getenv("GGML_SYCL_CONCAT_FLAT"); return e && atoi(e) != 0; }();
-                   return on;
-               }()) {
+    } else if (flat) {
         const char * s0 = (const char *) src0->data;
         const char * s1 = (const char *) src1->data;
         char *       d  = (char *) dst->data;
