@@ -615,6 +615,7 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
                 auto & orig_cell = cells[seq_meta.tail];
                 empty_cell.pos = orig_cell.pos;
                 empty_cell.src = orig_cell.src;
+                empty_cell.rs_max = orig_cell.rs_max;
                 orig_cell.seq_id.erase(seq_id);
                 empty_cell.seq_id.insert(seq_id); // will be overwritten
                 GGML_ASSERT(!orig_cell.is_empty()); // has at least one remaining seq_id
@@ -645,6 +646,7 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
 
             std::swap(dst_cell.pos, src_cell.pos);
             std::swap(dst_cell.src, src_cell.src);
+            std::swap(dst_cell.rs_max, src_cell.rs_max);
             std::swap(dst_cell.seq_id, src_cell.seq_id);
 
             // swap tails
@@ -673,7 +675,15 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
                 __func__, last_pos, cell.pos, ubatch.seq_id[i][0], n_seq_tokens);
         }
         cell.pos = last_pos;
-        cell.rs_max = n_seq_tokens <= n_rs_seq + 1 ? n_seq_tokens - 1 : 0;
+        if (ubatch.rs_carry != 0 && n_rs_seq > 0) {
+            // G8 (LLAMA_LOCKSTEP_HALVE): second half of a batch cut in two. Its graph carries the first half's snapshot
+            // planes forward (glm5-next build_kda_layer), so the rollback reach is the first half's plus this ubatch's
+            // tokens, not just this ubatch's: cell.rs_max still holds the first half's value here.
+            const uint32_t reach = std::min<uint32_t>(n_rs_seq, cell.rs_max + n_seq_tokens);
+            cell.rs_max = n_seq_tokens <= n_rs_seq + 1 ? reach : 0;
+        } else {
+            cell.rs_max = n_seq_tokens <= n_rs_seq + 1 ? n_seq_tokens - 1 : 0;
+        }
         cell.seq_id.clear();
         for (int32_t j = 0; j < ubatch.n_seq_id[i]; ++j) {
             const llama_seq_id seq_id = ubatch.seq_id[i][j];
