@@ -119,6 +119,12 @@ public:
     // a second conv history that must stay replicated across devices, so it cannot share the r row
     std::vector<ggml_tensor *> p_l;
 
+    // the rollback slot order {K-1, ..., 0} (I32 [K], K = n_rs_seq + 1) of build_conv_state_store as a constant that lives
+    // in the same buffer type as the cache tensors, one per buffer type in use: a store reads it on the device that holds
+    // its cache tensors, so the scheduler makes no per-graph copy of it. nullptr without rollback slots or for a buffer
+    // type that holds no cache tensor
+    ggml_tensor * get_conv_slot_rev(ggml_backend_buffer_type_t buft) const;
+
 private:
     //const llama_model & model;
     const llama_hparams & hparams;
@@ -127,6 +133,10 @@ private:
 
     // ggml contexts for the RS cache along with the allocated backend buffers:
     llama_memory_bufs ctxs_bufs;
+
+    // the constants of get_conv_slot_rev (own buffers: clear(true) wipes the cache buffers, not these)
+    llama_memory_bufs conv_rev_bufs;
+    std::map<ggml_backend_buffer_type_t, ggml_tensor *> conv_slot_rev;
 
     // true if no layers - can happen if the layer filter removes all layers
     bool is_empty() const;
@@ -184,6 +194,8 @@ public:
     ggml_tensor * get_r_l(int32_t il) const;
     ggml_tensor * get_s_l(int32_t il) const;
     ggml_tensor * get_p_l(int32_t il) const;
+
+    ggml_tensor * get_conv_slot_rev(ggml_backend_buffer_type_t buft) const;
 
     int32_t s_copy(int i) const;
 
