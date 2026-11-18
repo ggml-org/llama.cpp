@@ -6644,6 +6644,7 @@ struct sycl_hang_state {
     uint64_t                    ring_n[16] = {};
     std::vector<sycl_hang_wait> waits;
     uint64_t                    next_id = 1;
+    uint64_t                    waits_done = 0;  // waits that ended (the heartbeat shows whether work still moves)
 };
 static sycl_hang_state & sycl_hang_st() {
     static sycl_hang_state * s = new sycl_hang_state();  // never destroyed: the watchdog thread may run at exit
@@ -6654,6 +6655,12 @@ static void sycl_hang_watchdog_start() {
     std::call_once(once, [] {
         std::thread([] {
             sycl_hang_state & st = sycl_hang_st();
+            // GGML_SYCL_HANG_BEAT=S (default 60, 0 = off): a line every S seconds with the open waits and the counters, so a
+            // loop of short waits that never ends (counters racing, no log progress) is told from one wait that never ends
+            static const double beat_sec = getenv("GGML_SYCL_HANG_BEAT") ? atof(getenv("GGML_SYCL_HANG_BEAT")) : 60.0;
+            uint64_t last_beat = sycl_hang_now();
+            uint64_t beat_done = 0;
+            uint64_t beat_nodes = 0;
             for (;;) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(1000));
                 std::string out;
@@ -6661,6 +6668,31 @@ static void sycl_hang_watchdog_start() {
                     std::lock_guard<std::mutex> lk(st.mx);
                     // the time is read under the lock and subtracted signed
                     const uint64_t now = sycl_hang_now();
+                    if (beat_sec > 0 && (double) ((int64_t) now - (int64_t) last_beat) / 1e9 >= beat_sec) {
+                        double oldest = 0.0;
+                        const char * oldest_kind = "-";
+                        for (auto & w : st.waits) {
+                            const double waited = std::max(0.0, (double) ((int64_t) now - (int64_t) w.t0) / 1e9);
+                            if (waited >= oldest) { oldest = waited; oldest_kind = w.kind; }
+                        }
+                        uint64_t nodes = 0;
+                        char per_dev[160] = {};
+                        int  pn = 0;
+                        for (int d = 0; d < 16; d++) {
+                            nodes += st.ring_n[d];
+                            if (st.ring_n[d] > 0 && pn < (int) sizeof(per_dev) - 32) {
+                                pn += snprintf(per_dev + pn, sizeof(per_dev) - pn, " d%d=%llu", d, (unsigned long long) st.ring_n[d]);
+                            }
+                        }
+                        char line[640];
+                        snprintf(line, sizeof(line), "[hang] alive: %zu waits open, oldest %.1f s (%s); waits ended %llu (+%llu since the last beat), nodes %llu (+%llu):%s\n",
+                                 st.waits.size(), oldest, oldest_kind, (unsigned long long) st.waits_done, (unsigned long long) (st.waits_done - beat_done),
+                                 (unsigned long long) nodes, (unsigned long long) (nodes - beat_nodes), per_dev);
+                        out += line;
+                        last_beat  = now;
+                        beat_done  = st.waits_done;
+                        beat_nodes = nodes;
+                    }
                     for (auto & w : st.waits) {
                         const double waited = std::max(0.0, (double) ((int64_t) now - (int64_t) w.t0) / 1e9);
                         if (waited <= sycl_hang_sec() || now < w.next_tell) {
@@ -6694,6 +6726,28 @@ static void sycl_hang_watchdog_start() {
         }).detach();
         fprintf(stderr, "[sycl] GGML_SYCL_HANG_SEC=%.1f: every node group is waited for; a timer thread reports waits longer than that\n", sycl_hang_sec());
         fflush(stderr);
+        // GGML_SYCL_HANG_SELFTEST=1: one fake wait of HANG_SEC + 3 s at start-up, to show the reporter prints without a GPU hang
+        if (getenv("GGML_SYCL_HANG_SELFTEST") && atoi(getenv("GGML_SYCL_HANG_SELFTEST")) != 0) {
+            std::thread([] {
+                sycl_hang_state & st = sycl_hang_st();
+                uint64_t id = 0;
+                {
+                    std::lock_guard<std::mutex> lk(st.mx);
+                    id = st.next_id++;
+                    st.waits.push_back({ id, 0, "self-test (GGML_SYCL_HANG_SELFTEST, no real wait)", sycl_hang_now(), 0, 0 });
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds((long long) ((sycl_hang_sec() + 3.0) * 1000.0)));
+                std::lock_guard<std::mutex> lk(st.mx);
+                for (size_t i = 0; i < st.waits.size(); i++) {
+                    if (st.waits[i].id == id) {
+                        st.waits.erase(st.waits.begin() + i);
+                        break;
+                    }
+                }
+                fprintf(stderr, "[hang] self-test wait ended\n");
+                fflush(stderr);
+            }).detach();
+        }
     });
 }
 static void sycl_hang_note_node(int device, const ggml_tensor * node, int idx) {
@@ -6748,6 +6802,7 @@ struct sycl_hang_wait_guard {
                     fflush(stderr);
                 }
                 st.waits.erase(st.waits.begin() + i);
+                st.waits_done++;
                 break;
             }
         }
