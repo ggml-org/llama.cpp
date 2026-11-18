@@ -4868,6 +4868,7 @@ private:
 
                 // drafters that fill no distribution fall back here
                 const bool use_rejection = slot.use_spec_rejection() && !slot.spec_draft_q.empty();
+                static const bool replay_verify = [] { const char * e = getenv("LLAMA_SRV_REPLAY_VERIFY"); return e != nullptr && atoi(e) != 0; }();
 
                 std::vector<llama_token> accepted;
                 if (!synth_probs.empty()) {
@@ -4875,7 +4876,10 @@ private:
                     accepted = server_sample_and_accept_synth(
                             slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft,
                             synth_probs, slot.spec_synth_rng, slot.spec_is_replay);
-                } else if (slot.spec_is_replay && slot.use_spec_rejection()) {
+                } else if (slot.spec_is_replay && (slot.use_spec_rejection() || !replay_verify)) {
+                    // a replayed draft holds only tokens the target already chose, so it is accepted whole: verifying it again
+                    // (argmax at temp 0) can disagree with the first pass (other batch shape, restored state) and restore the
+                    // checkpoint again without end, with no token emitted. LLAMA_SRV_REPLAY_VERIFY=1 restores the re-check
                     accepted = server_accept_replay(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
                 } else if (use_rejection) {
                     accepted = common_sampler_sample_and_accept_n_rejection(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, slot.spec_draft_q);
@@ -4895,6 +4899,11 @@ private:
                 // check for partial draft acceptance
                 if (n_rollback > 0) {
                     if (use_ckpt_tgt) {
+                        if (slot.spec_is_replay) {
+                            // a replay that is rolled back again: the loop candidate, so it is always logged
+                            SLT_WRN(slot, "replayed draft rejected again: accepted %zu of %zu, restoring the checkpoint once more (n_tokens = %d)\n",
+                                    accepted.size() - 1, slot.spec_draft.size(), (int) slot.spec_ckpt.n_tokens);
+                        }
                         if (trace > 0) {
                             SLT_INF(slot, "accepted %2zu/%2zu draft tokens (restore checkpoint)\n", accepted.size() - 1, slot.spec_draft.size());
                         }
