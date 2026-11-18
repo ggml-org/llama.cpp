@@ -1,8 +1,12 @@
 #include "llama-kv-cache.h"
 #include "llama-model.h"
 
+#include <algorithm>
+#include <limits>
 #include <numeric>
+#include <random>
 #include <string>
+#include <vector>
 
 static void init_model(llama_model & model, uint32_t n_layer) {
     model.hparams = {};
@@ -19,6 +23,93 @@ int main() {
     for (int bit = 0; bit < 64; ++bit) {
         GGML_ASSERT(ctz64(uint64_t{1} << bit) == bit);
         GGML_ASSERT(ctz64(UINT64_MAX << bit) == bit);
+    }
+
+    // llama_kv_cells::seq_cells_in (used by llama_kv_cache::seq_rm) has to find exactly the cells a scan finds,
+    // after any mix of the edits a cache makes to its cells
+    {
+        constexpr uint32_t n_cells = 64;
+        constexpr int      n_seq   = 4;
+
+        std::mt19937 rng(1234);
+        const auto rnd = [&](uint32_t n) { return (uint32_t) (rng() % n); };
+
+        llama_kv_cells cells;
+        cells.resize(n_cells);
+
+        const auto check = [&]() {
+            for (llama_seq_id s = 0; s < n_seq; ++s) {
+                for (int t = 0; t < 8; ++t) {
+                    llama_pos p0 = (llama_pos) rnd(20);
+                    llama_pos p1 = t == 0 ? std::numeric_limits<llama_pos>::max() : p0 + (llama_pos) rnd(20);
+                    if (t == 1) {
+                        p0 = 0;
+                    }
+
+                    std::vector<uint32_t> want;
+                    for (uint32_t i = 0; i < n_cells; ++i) {
+                        if (cells.pos_in(i, p0, p1) && cells.seq_has(i, s)) {
+                            want.push_back(i);
+                        }
+                    }
+
+                    uint32_t buf[n_cells];
+                    uint32_t n = 0;
+                    GGML_ASSERT(cells.seq_cells_in(s, p0, p1, buf, n_cells, n));
+                    std::vector<uint32_t> got(buf, buf + n);
+                    std::sort(got.begin(), got.end());
+                    GGML_ASSERT(got == want);
+
+                    // a small cap fails exactly when more cells match
+                    uint32_t buf3[3];
+                    GGML_ASSERT(cells.seq_cells_in(s, p0, p1, buf3, 3, n) == (want.size() <= 3));
+                }
+            }
+        };
+
+        for (int step = 0; step < 20000; ++step) {
+            const uint32_t i = rnd(n_cells);
+            const int op = rnd(10);
+
+            if (cells.is_empty(i)) {
+                if (op < 6) {
+                    cells.pos_set(i, (llama_pos) rnd(24));
+                    cells.seq_add(i, (llama_seq_id) rnd(n_seq));
+                    for (llama_seq_id s = 0; s < n_seq; ++s) {
+                        if (rnd(3) == 0 && !cells.seq_has(i, s)) {
+                            cells.seq_add(i, s);
+                        }
+                    }
+                }
+            } else {
+                const llama_seq_id s = (llama_seq_id) rnd(n_seq);
+                switch (op) {
+                    case 0: cells.rm(i); break;
+                    case 1: if (cells.seq_has(i, s)) { cells.seq_rm(i, s); } break;
+                    case 2: cells.seq_keep(i, s); break;
+                    case 3: cells.pos_add(i, (llama_pos) rnd(7) - 4); break;
+                    case 4: cells.pos_div(i, 2); break;
+                    case 5: if (!cells.seq_has(i, s)) { cells.seq_add(i, s); } break;
+                    case 6: {
+                        // save and restore a range around an edit, as the state / sequence copies do
+                        cells.reset_shift();
+                        const uint32_t n0 = rnd(n_cells/2);
+                        llama_kv_cells snap = cells.cp(n0, n_cells/2);
+                        for (uint32_t j = n0; j < n0 + n_cells/2; ++j) {
+                            if (!cells.is_empty(j) && rnd(2)) {
+                                cells.rm(j);
+                            }
+                        }
+                        cells.set(n0, snap);
+                        break;
+                    }
+                    default: break;
+                }
+            }
+
+            cells.reset_shift();
+            check();
+        }
     }
 
     llama_backend_init();
