@@ -116,6 +116,7 @@ int g_ggml_sycl_fa_onednn_max_kv = 0;
 int g_ggml_sycl_enable_mkl_fa = 1;
 int g_ggml_sycl_fa_dpas = 1;
 int g_ggml_sycl_fa_check = 0;
+int g_ggml_sycl_fa_q10_dispatch = 0;
 int g_ggml_sycl_memtrace = 0;
 int g_ggml_sycl_memtrace_step = 64;
 int g_ggml_sycl_enable_vmm = 1;
@@ -450,6 +451,7 @@ static void ggml_check_sycl() try {
         g_ggml_sycl_enable_mkl_fa = ggml_sycl_get_env("GGML_SYCL_ENABLE_MKL_FA", 1);
         g_ggml_sycl_fa_dpas = ggml_sycl_get_env("GGML_SYCL_FA_DPAS", 1);
         g_ggml_sycl_fa_check = ggml_sycl_get_env("GGML_SYCL_FA_CHECK", 0);
+        g_ggml_sycl_fa_q10_dispatch = ggml_sycl_get_env("GGML_SYCL_FA_Q10_DISPATCH", 0);
         g_ggml_sycl_memtrace =ggml_sycl_get_env("GGML_SYCL_MEMTRACE", 0);
         g_ggml_sycl_memtrace_step = ggml_sycl_get_env("GGML_SYCL_MEMTRACE_STEP", 64);
         g_ggml_sycl_enable_vmm = ggml_sycl_get_env("GGML_SYCL_ENABLE_VMM", 1);
@@ -571,6 +573,7 @@ static void ggml_check_sycl() try {
         GGML_LOG_INFO("  GGML_SYCL_ENABLE_MKL_FA: %d\n", g_ggml_sycl_enable_mkl_fa);
         GGML_LOG_INFO("  GGML_SYCL_FA_DPAS: %d\n", g_ggml_sycl_fa_dpas);
         GGML_LOG_INFO("  GGML_SYCL_FA_CHECK: %d\n", g_ggml_sycl_fa_check);
+        GGML_LOG_INFO("  GGML_SYCL_FA_Q10_DISPATCH: %d\n", g_ggml_sycl_fa_q10_dispatch);
         GGML_LOG_INFO("  GGML_SYCL_MEMTRACE: %d\n", g_ggml_sycl_memtrace);
         GGML_LOG_INFO("  GGML_SYCL_MEMTRACE_STEP: %d\n", g_ggml_sycl_memtrace_step);
 #ifdef SYCL_FLASH_ATTN
@@ -6612,6 +6615,147 @@ static void mmid_counting_sort_rows(
     routed_row_src.resize(expert_row_offsets[n_as]);
 }
 
+// ---------------------------------------------------------------------------------------------------------------------------
+// GGML_SYCL_HANG_SEC=S (debug, 18 Nov 2026, timer-thread reporter). A wait on a SYCL queue that never ends printed nothing
+// with the earlier watcher, which reported when a wait RETURNED. Now:
+//  - sycl_hang_note_node() keeps the last 8 nodes submitted per device (op, names, dst / src0 shapes, the FLASH_ATTN_EXT
+//    kernel path and n_kv) in a small ring;
+//  - sycl_hang_wait_guard marks a blocking host wait (queue.wait, event wait, memcpy read-back, cross-device copy job) in a
+//    registry with its kind and start time; the guard is inert when the variable is unset (one static compare);
+//  - ONE detached watchdog thread (started on first use) wakes every second and, for every wait older than S seconds, prints
+//    a "[hang]" block (device, kind, seconds, the last 8 nodes of that device); the first time at the threshold, then every
+//    30 s while the wait lasts. It only reads these records: it never calls into SYCL.
+// With the variable set every node group is also waited for (see sycl_prof_guard), so the ring names the node that hangs.
+// ---------------------------------------------------------------------------------------------------------------------------
+#include <chrono>
+#include <string>
+static inline double sycl_hang_sec() {
+    static const double s = getenv("GGML_SYCL_HANG_SEC") ? atof(getenv("GGML_SYCL_HANG_SEC")) : 0.0;
+    return s;
+}
+static inline uint64_t sycl_hang_now() {
+    return (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+struct sycl_hang_node { uint64_t seq = 0; uint64_t t = 0; char desc[400] = {}; };
+struct sycl_hang_wait { uint64_t id; int device; const char * kind; uint64_t t0; uint64_t next_tell; uint64_t tid; };
+struct sycl_hang_state {
+    std::mutex                  mx;
+    sycl_hang_node              ring[16][8];  // the last 8 nodes submitted on each device
+    uint64_t                    ring_n[16] = {};
+    std::vector<sycl_hang_wait> waits;
+    uint64_t                    next_id = 1;
+};
+static sycl_hang_state & sycl_hang_st() {
+    static sycl_hang_state * s = new sycl_hang_state();  // never destroyed: the watchdog thread may run at exit
+    return *s;
+}
+static void sycl_hang_watchdog_start() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        std::thread([] {
+            sycl_hang_state & st = sycl_hang_st();
+            for (;;) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+                std::string out;
+                {
+                    std::lock_guard<std::mutex> lk(st.mx);
+                    // the time is read under the lock and subtracted signed
+                    const uint64_t now = sycl_hang_now();
+                    for (auto & w : st.waits) {
+                        const double waited = std::max(0.0, (double) ((int64_t) now - (int64_t) w.t0) / 1e9);
+                        if (waited <= sycl_hang_sec() || now < w.next_tell) {
+                            continue;
+                        }
+                        w.next_tell = now + 30ull * 1000000000ull;
+                        const int d = w.device & 15;
+                        char head[256];
+                        snprintf(head, sizeof(head), "[hang] device %d: waiting %.1f s in %s (thread %llu, GGML_SYCL_HANG_SEC=%.1f)\n", w.device,
+                                 waited, w.kind, (unsigned long long) w.tid, sycl_hang_sec());
+                        out += head;
+                        const uint64_t n = st.ring_n[d];
+                        out += "[hang]   last nodes submitted on this device (oldest first, the newest is the last):\n";
+                        for (uint64_t i = n > 8 ? n - 8 : 0; i < n; i++) {
+                            const sycl_hang_node & h = st.ring[d][i % 8];
+                            char line[480];
+                            snprintf(line, sizeof(line), "[hang]     #%llu (%.1f s ago) %s\n", (unsigned long long) i,
+                                     std::max(0.0, (double) ((int64_t) now - (int64_t) h.t) / 1e9), h.desc);
+                            out += line;
+                        }
+                        if (n == 0) {
+                            out += "[hang]     (no node recorded on this device)\n";
+                        }
+                    }
+                }
+                if (!out.empty()) {
+                    fprintf(stderr, "%s", out.c_str());
+                    fflush(stderr);
+                }
+            }
+        }).detach();
+        fprintf(stderr, "[sycl] GGML_SYCL_HANG_SEC=%.1f: every node group is waited for; a timer thread reports waits longer than that\n", sycl_hang_sec());
+        fflush(stderr);
+    });
+}
+static void sycl_hang_note_node(int device, const ggml_tensor * node, int idx) {
+    sycl_hang_watchdog_start();
+    char desc[400];
+    int  n = snprintf(desc, sizeof(desc), "idx=%d %s %s %s [%lld,%lld,%lld,%lld]", idx, ggml_op_desc(node), node->name, ggml_type_name(node->type),
+                      (long long) node->ne[0], (long long) node->ne[1], (long long) node->ne[2], (long long) node->ne[3]);
+    const ggml_tensor * s0 = node->src[0];
+    if (s0 && n > 0 && n < (int) sizeof(desc)) {
+        n += snprintf(desc + n, sizeof(desc) - n, " src0=%s %s [%lld,%lld,%lld,%lld]", s0->name, ggml_type_name(s0->type), (long long) s0->ne[0],
+                      (long long) s0->ne[1], (long long) s0->ne[2], (long long) s0->ne[3]);
+    }
+    if (node->op == GGML_OP_FLASH_ATTN_EXT && node->src[1] && node->src[2] && n > 0 && n < (int) sizeof(desc)) {
+        const ggml_tensor * k = node->src[1];
+        const ggml_tensor * m = node->src[3];
+        n += snprintf(desc + n, sizeof(desc) - n, " FA path=%s n_kv=%lld n_q=%lld K=%s [%lld,%lld,%lld,%lld] K.view_offs=%zu mask=%s", ggml_sycl_flash_attn_ext_path_name(device, node),
+                      (long long) k->ne[1], (long long) s0->ne[1], ggml_type_name(k->type), (long long) k->ne[0], (long long) k->ne[1],
+                      (long long) k->ne[2], (long long) k->ne[3], (size_t) k->view_offs,
+                      m ? (std::to_string(m->ne[0]) + "x" + std::to_string(m->ne[1]) + "x" + std::to_string(m->ne[3])).c_str() : "none");
+    }
+    sycl_hang_state & st = sycl_hang_st();
+    std::lock_guard<std::mutex> lk(st.mx);
+    const int d = device & 15;
+    sycl_hang_node & h = st.ring[d][st.ring_n[d] % 8];
+    h.seq = st.ring_n[d]++;
+    h.t   = sycl_hang_now();
+    snprintf(h.desc, sizeof(h.desc), "%s", desc);
+}
+// RAII mark of one blocking host wait; `kind` must be a string literal
+struct sycl_hang_wait_guard {
+    uint64_t id = 0;
+    sycl_hang_wait_guard(int device, const char * kind) {
+        if (sycl_hang_sec() > 0) {
+            sycl_hang_watchdog_start();
+            sycl_hang_state & st = sycl_hang_st();
+            std::lock_guard<std::mutex> lk(st.mx);
+            id = st.next_id++;
+            st.waits.push_back({ id, device, kind, sycl_hang_now(), 0, (uint64_t) std::hash<std::thread::id>()(std::this_thread::get_id()) });
+        }
+    }
+    ~sycl_hang_wait_guard() {
+        if (id == 0) {
+            return;
+        }
+        sycl_hang_state & st = sycl_hang_st();
+        std::lock_guard<std::mutex> lk(st.mx);
+        for (size_t i = 0; i < st.waits.size(); i++) {
+            if (st.waits[i].id == id) {
+                if (st.waits[i].next_tell != 0) {  // it was reported: say that it ended
+                    fprintf(stderr, "[hang] device %d: the wait in %s ended after %.1f s\n", st.waits[i].device, st.waits[i].kind,
+                            std::max(0.0, (double) ((int64_t) sycl_hang_now() - (int64_t) st.waits[i].t0) / 1e9));
+                    fflush(stderr);
+                }
+                st.waits.erase(st.waits.begin() + i);
+                break;
+            }
+        }
+    }
+    sycl_hang_wait_guard(const sycl_hang_wait_guard &) = delete;
+    sycl_hang_wait_guard & operator=(const sycl_hang_wait_guard &) = delete;
+};
+
 // true when the device MoE schedule may handle this MUL_MAT_ID: enabled, prefill, and an
 // f32/i32 layout it accepts; ggml_sycl_grouped_dequant_gemm_device decides type and width
 static bool ggml_sycl_mul_mat_id_device_sched_eligible(const ggml_tensor * dst) {
@@ -6707,13 +6851,16 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
     std::vector<char> ids_host(ggml_nbytes(ids));
     const char * ids_dev = (const char *) ids->data;
 
-    SYCL_CHECK(CHECK_TRY_ERROR(
-        stream->memcpy(ids_host.data(), ids_dev, ggml_nbytes(ids))));
+    {
+        sycl_hang_wait_guard hw(ctx.device, "mul_mat_id ids read-back (queue::memcpy to host + queue.wait)");
+        SYCL_CHECK(CHECK_TRY_ERROR(
+            stream->memcpy(ids_host.data(), ids_dev, ggml_nbytes(ids))));
 
-    // also ensures ctx.mmid_row_mapping_host and ctx.mmid_tile_schedule_host are drained before we
-    // refill them: the grouped GEMM enqueues an async copy out of the tile schedule, so removing
-    // this wait would let the next node overwrite a buffer the device is still reading
-    SYCL_CHECK(CHECK_TRY_ERROR(stream->wait()));
+        // also ensures ctx.mmid_row_mapping_host and ctx.mmid_tile_schedule_host are drained before we
+        // refill them: the grouped GEMM enqueues an async copy out of the tile schedule, so removing
+        // this wait would let the next node overwrite a buffer the device is still reading
+        SYCL_CHECK(CHECK_TRY_ERROR(stream->wait()));
+    }
 
     ggml_tensor src0_row = *src0;
     ggml_tensor src1_row = *src1;
@@ -7607,6 +7754,7 @@ static void ggml_backend_sycl_synchronize(ggml_backend_t backend) try {
     GGML_SYCL_DEBUG("[SYCL] call %s\n", __func__);
     ggml_backend_sycl_context * sycl_ctx = (ggml_backend_sycl_context *)backend->context;
     const queue_ptr stream = sycl_ctx->stream(sycl_ctx->device, 0);
+    sycl_hang_wait_guard hw(sycl_ctx->device, "backend synchronize (worker drain + queue.wait)");
     sycl_worker_drain(sycl_ctx->device);  // GGML_SYCL_WORKER: the queued jobs first
     SYCL_CHECK(CHECK_TRY_ERROR((stream)->wait()));
 
@@ -9981,93 +10129,18 @@ static void sycl_prof_dump_locked(uint64_t now) {
     g_sycl_prof_graphs = g_sycl_prof_graph_ns = g_sycl_prof_sync_ns = g_sycl_prof_sync_n = 0;
     g_sycl_prof_last = now;
 }
-// GGML_SYCL_HANG_SEC=S (debug, 17 Nov 2026): serialize like PROF=2 and report a node group whose wait passes S seconds
-#include <atomic>
-// One record per backend context, not per device: two contexts can share a card (the main model's layers and the MTP draft
-// on the same B70), and a record per device lost a stuck wait as soon as the other context armed or finished its own.
-struct sycl_hang_rec { int device = 0; uint64_t t0 = 0; std::string what; bool told = false; };
-struct sycl_hang_node { char op[24]; char name[GGML_MAX_NAME]; int64_t ne[4]; };
-static std::mutex                                       g_sycl_hang_mx;
-static std::unordered_map<const void *, sycl_hang_rec>  g_sycl_hang;
-static sycl_hang_node                                   g_sycl_hang_ring[16][8];  // the last 8 nodes armed on each device
-static uint64_t                                         g_sycl_hang_ring_n[16];
-static double sycl_hang_sec() {
-    static const double s = getenv("GGML_SYCL_HANG_SEC") ? atof(getenv("GGML_SYCL_HANG_SEC")) : 0.0;
-    return s;
-}
-static void sycl_hang_watchdog_start() {
-    static std::once_flag once;
-    std::call_once(once, [] {
-        std::thread([] {
-            for (;;) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(500));
-                std::lock_guard<std::mutex> lk(g_sycl_hang_mx);
-                // the time is read under the lock and subtracted signed: a record armed after a time read outside the lock made
-                // (now - t0) wrap to 18446744073.7 s at start-up
-                const uint64_t now = sycl_prof_now();
-                for (auto & kv : g_sycl_hang) {
-                    auto & r = kv.second;
-                    const double waited = r.t0 == 0 ? 0.0 : std::max(0.0, (double) ((int64_t) now - (int64_t) r.t0) / 1e9);
-                    if (r.t0 != 0 && !r.told && waited > sycl_hang_sec()) {
-                        r.told = true;
-                        const int d = r.device & 15;
-                        fprintf(stderr, "[hang] device %d: waiting %.1f s on %s\n", r.device, waited, r.what.c_str());
-                        const uint64_t n = g_sycl_hang_ring_n[d];
-                        for (uint64_t i = n > 8 ? n - 8 : 0; i < n; i++) {
-                            const sycl_hang_node & h = g_sycl_hang_ring[d][i % 8];
-                            fprintf(stderr, "[hang]   device %d node #%llu (oldest first, the newest is the last armed): %s %s [%lld,%lld,%lld,%lld]\n", r.device, (unsigned long long) i,
-                                    h.op, h.name, (long long) h.ne[0], (long long) h.ne[1], (long long) h.ne[2], (long long) h.ne[3]);
-                        }
-                        fflush(stderr);
-                    }
-                }
-            }
-        }).detach();
-        fprintf(stderr, "[sycl] GGML_SYCL_HANG_SEC=%.1f: every node group is waited for, slow waits reported\n", sycl_hang_sec());
-    });
-}
+// GGML_SYCL_HANG_SEC=S: the node ring, the wait registry and the timer thread are defined above sycl_hang_wait_guard; with it
+// set every node group is waited for here (like PROF=2) so the ring names the node that does not complete
 struct sycl_prof_guard {
-    ggml_backend_sycl_context * ctx; const ggml_tensor * node; uint64_t t0 = 0; bool armed = false;
-    sycl_prof_guard(ggml_backend_sycl_context * c, const ggml_tensor * n) : ctx(c), node(n) {}
-    void arm() { sycl_launch_note(node); if (sycl_prof_mode() > 0 || sycl_hang_sec() > 0) { armed = true; t0 = sycl_prof_now(); if (sycl_hang_sec() > 0) { hang_rec(); } } }
-    void hang_rec() {
-            sycl_hang_watchdog_start();
-            const int d = ctx->device & 15;
-            {
-                // op, dst name and shape, then every source: name, type, shape
-                std::string w = std::string(ggml_op_desc(node)) + " " + node->name + " " + ggml_type_name(node->type) + " [" +
-                                std::to_string(node->ne[0]) + "," + std::to_string(node->ne[1]) + "," + std::to_string(node->ne[2]) + "," + std::to_string(node->ne[3]) + "]";
-                for (int i = 0; i < GGML_MAX_SRC; i++) {
-                    const ggml_tensor * s = node->src[i];
-                    if (!s) {
-                        continue;
-                    }
-                    w += std::string(" src") + std::to_string(i) + "=" + s->name + " " + ggml_type_name(s->type) + "[" + std::to_string(s->ne[0]) + "," +
-                         std::to_string(s->ne[1]) + "," + std::to_string(s->ne[2]) + "," + std::to_string(s->ne[3]) + "]";
-                }
-                std::lock_guard<std::mutex> lk(g_sycl_hang_mx);
-                sycl_hang_node & h = g_sycl_hang_ring[d][g_sycl_hang_ring_n[d]++ % 8];
-                snprintf(h.op, sizeof(h.op), "%s", ggml_op_desc(node));
-                snprintf(h.name, sizeof(h.name), "%s", node->name);
-                for (int i = 0; i < 4; i++) { h.ne[i] = node->ne[i]; }
-                sycl_hang_rec & r = g_sycl_hang[ctx];
-                r.device = ctx->device;
-                r.t0 = sycl_prof_now(); r.what = std::move(w); r.told = false;
-            }
-    }
+    ggml_backend_sycl_context * ctx; const ggml_tensor * node; int idx; uint64_t t0 = 0; bool armed = false;
+    sycl_prof_guard(ggml_backend_sycl_context * c, const ggml_tensor * n, int i = -1) : ctx(c), node(n), idx(i) {}
+    void arm() { sycl_launch_note(node); if (sycl_prof_mode() > 0 || sycl_hang_sec() > 0) { armed = true; t0 = sycl_prof_now(); if (sycl_hang_sec() > 0) { sycl_hang_note_node(ctx->device, node, idx); } } }
     ~sycl_prof_guard() {
         if (!armed) return;
         if (sycl_hang_sec() > 0) {
-            const int d = ctx->device & 15;
-            try { ctx->stream()->wait(); } catch (...) {}
             {
-                std::lock_guard<std::mutex> lk(g_sycl_hang_mx);
-                sycl_hang_rec & r = g_sycl_hang[ctx];
-                if (r.told) {
-                    fprintf(stderr, "[hang] device %d: the wait ended after %.1f s\n", d,
-                            std::max(0.0, (double) ((int64_t) sycl_prof_now() - (int64_t) r.t0) / 1e9));
-                }
-                r.t0 = 0; r.told = false; r.what.clear();   // the next wait is reported afresh
+                sycl_hang_wait_guard hw(ctx->device, "queue.wait after a node group (graph compute, profiling guard)");
+                try { ctx->stream()->wait(); } catch (...) {}
             }
             if (sycl_prof_mode() == 0) return;
         }
@@ -10217,7 +10290,7 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
 
     for (int i = 0; i < cgraph->n_nodes; i++) {
         ggml_tensor * node = cgraph->nodes[i];
-        sycl_prof_guard prof(sycl_ctx, node);
+        sycl_prof_guard prof(sycl_ctx, node, i);
         if (!qsa_memos.empty()) {
             const auto it = qsa_memos.find(node);
             if (it != qsa_memos.end()) {
@@ -10934,10 +11007,19 @@ static bool ggml_backend_sycl_cpy_tensor_async2(ggml_backend_t backend_src, ggml
     const queue_ptr qd    = cd->stream(cd->device, 0);
     const char *    sp    = (const char *) src->data;
     char *          dp    = (char *) dst->data;
-    const uint64_t  rseq  = ws->enqueue([qs, stage, sp, size]() { (qs)->memcpy(stage->data(), sp, size).wait(); });
-    wd->enqueue([ws, rseq, qd, stage, dp, size]() {
-        ws->wait_seq(rseq);
+    const int       dev_s = cs->device;
+    const int       dev_d = cd->device;
+    const uint64_t  rseq  = ws->enqueue([qs, stage, sp, size, dev_s]() {
+        sycl_hang_wait_guard hw(dev_s, "cpy_tensor_async read job (queue::memcpy to host staging + event wait)");
+        (qs)->memcpy(stage->data(), sp, size).wait();
+    });
+    wd->enqueue([ws, rseq, qd, stage, dp, size, dev_d]() {
+        {
+            sycl_hang_wait_guard hw(dev_d, "cpy_tensor_async write job: wait for the source device's read job (host wait_seq)");
+            ws->wait_seq(rseq);
+        }
         ggml_sycl_qsa_memo_host_write(dp, size);
+        sycl_hang_wait_guard hw(dev_d, "cpy_tensor_async write job (queue::memcpy from host staging + event wait)");
         (qd)->memcpy(dp, stage->data(), size).wait();
     });
     return true;
@@ -11101,6 +11183,8 @@ catch (sycl::exception const &exc)
 static void ggml_backend_sycl_event_wait(ggml_backend_t backend, ggml_backend_event_t event) try {
     GGML_SYCL_DEBUG("[SYCL] call %s\n", __func__);
     sycl::event* sycl_event = static_cast<sycl::event*>(event->context);
+    const int hang_dev = ggml_backend_is_sycl(backend) ? ((ggml_backend_sycl_context *) backend->context)->device : 0;
+    sycl_hang_wait_guard hw(hang_dev, "backend event wait (event wait_seq / sycl::event::wait)");
     if (sycl_event_worker_wait((const void *) event)) {  // GGML_SYCL_WORKER
         return;
     }
@@ -11746,6 +11830,7 @@ static void ggml_backend_sycl_device_event_synchronize(ggml_backend_dev_t dev, g
   GGML_SYCL_DEBUG("[SYCL] call %s\n", __func__);
 
   sycl::event *sycl_event = static_cast<sycl::event *>(event->context);
+  sycl_hang_wait_guard hw(0, "device event synchronize (event wait_seq / sycl::event::wait)");
   if (sycl_event_worker_wait((const void *) event)) {  // GGML_SYCL_WORKER
     return;
   }

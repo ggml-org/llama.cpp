@@ -204,7 +204,9 @@ llama_memory_context_ptr llama_kv_cache_iswa::init_batch(llama_batch_allocr & ba
 
         std::vector<llama_ubatch> ubatches;
         while (true) {
-            auto ubatch = embd_all ? balloc.split_seq(n_ubatch) : balloc.split_equal(n_ubatch, !unified, 0);
+            // LLAMA_MTP_DRAFT_WINDOW_Q10=1 (debug): always split_equal, as the old build-q10 branch did for this cache
+            static const bool q10_split = [] { const char * e = getenv("LLAMA_MTP_DRAFT_WINDOW_Q10"); return e && atoi(e) != 0; }();
+            auto ubatch = embd_all && !q10_split ? balloc.split_seq(n_ubatch) : balloc.split_equal(n_ubatch, !unified, 0);
 
             if (ubatch.n_tokens == 0) {
                 break;
