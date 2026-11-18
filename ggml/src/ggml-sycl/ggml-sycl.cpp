@@ -9294,6 +9294,57 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
             }
         }
     }
+    // GGML_SYCL_GDN_STATE_DIRECT=1: one-sequence GATED_DELTA_NETs that take the cache fusion read their state from the
+    // cache row the GET_ROWS before them would copy; that GET_ROWS is skipped
+    std::unordered_map<const ggml_tensor *, const ggml_tensor *> gdn_direct;  // GDN -> its GET_ROWS
+    std::unordered_set<const ggml_tensor *>                      gdn_skip;
+    {
+        static const bool on = [] { const char * e = getenv("GGML_SYCL_GDN_STATE_DIRECT"); return e && atoi(e) != 0; }();
+        static bool       told = false;
+        for (int i = 0; on && i < cgraph->n_nodes; i++) {
+            const ggml_tensor * g = cgraph->nodes[i];
+            if (g->op != GGML_OP_GATED_DELTA_NET || g->src[2] == nullptr || g->src[2]->ne[3] != 1 || g->src[5] == nullptr) {
+                continue;
+            }
+            ggml_sycl_gated_delta_net_fused_cache probe;
+            if (ggml_sycl_try_gdn_cache_fusion(cgraph, i, probe) <= 0) {
+                continue;
+            }
+            // src[5] -> RESHAPE / contiguous offset-0 VIEW hops (each used once) -> GET_ROWS (used once)
+            const ggml_tensor * t  = g->src[5];
+            bool                ok = true;
+            while (ok && (t->op == GGML_OP_RESHAPE || t->op == GGML_OP_VIEW)) {
+                ok = ewd_uses(cgraph, t) == 1 && !(t->flags & GGML_TENSOR_FLAG_OUTPUT) &&
+                     (t->op == GGML_OP_RESHAPE || (t->view_offs == 0 && ggml_is_contiguous(t))) && t->src[0] != nullptr &&
+                     ggml_nelements(t) == ggml_nelements(t->src[0]);
+                t = t->src[0];
+            }
+            if (!ok || t->op != GGML_OP_GET_ROWS || ewd_uses(cgraph, t) != 1 || (t->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+                continue;
+            }
+            bool in_graph = false;  // the GET_ROWS must run in this graph (same card), before the GDN
+            for (int j = i - 1; j >= 0 && j >= i - 1000 && !in_graph; --j) {
+                in_graph = cgraph->nodes[j] == t;
+            }
+            if (!in_graph) {
+                continue;
+            }
+            const ggml_tensor * rows = t->src[0];
+            const ggml_tensor * ids  = t->src[1];
+            if (t->type != GGML_TYPE_F32 || rows->type != GGML_TYPE_F32 || ids->type != GGML_TYPE_I32 ||
+                ggml_nelements(ids) != 1 || t->ne[1] != 1 || t->ne[2] != 1 || t->ne[3] != 1 ||
+                rows->nb[0] != sizeof(float) || rows->ne[0] != t->ne[0] || rows->nb[1] % sizeof(float) != 0 ||
+                ggml_nelements(t) != ggml_nelements(g->src[5]) || !ggml_is_contiguous(g->src[5])) {
+                continue;
+            }
+            gdn_direct[g] = t;
+            gdn_skip.insert(t);
+            if (!told) {
+                told = true;
+                fprintf(stderr, "[sycl] GGML_SYCL_GDN_STATE_DIRECT: state read from the cache (first: %s <- %s)\n", g->name, t->name);
+            }
+        }
+    }
     // cache writes mark their cells first: fusions below may step over a SET_ROWS, and the marks are only flags
     for (int i = 0; i < cgraph->n_nodes; i++) {
         ggml_sycl_qsa_memo_note_node(*sycl_ctx, cgraph->nodes[i]);
@@ -9327,6 +9378,9 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
         if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
             continue;
         }
+        if (!gdn_skip.empty() && gdn_skip.count(node)) {
+            continue;
+        }
 
         prof.arm();
         const int nodes_to_skip = ggml_sycl_fuse(*sycl_ctx, cgraph, i);
@@ -9353,6 +9407,15 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
         if (node->op == GGML_OP_GATED_DELTA_NET) {
             ggml_sycl_gated_delta_net_fused_cache fused_state_cpy;
             const int gdn_nodes_to_skip = ggml_sycl_try_gdn_cache_fusion(cgraph, i, fused_state_cpy);
+            if (gdn_nodes_to_skip > 0 && !gdn_direct.empty()) {
+                const auto it = gdn_direct.find(node);
+                if (it != gdn_direct.end()) {
+                    const ggml_tensor * gr = it->second;
+                    fused_state_cpy.state_base       = (const float *) gr->src[0]->data;
+                    fused_state_cpy.state_ids        = (const int32_t *) gr->src[1]->data;
+                    fused_state_cpy.state_row_stride = (int64_t) (gr->src[0]->nb[1] / sizeof(float));
+                }
+            }
             if (gdn_nodes_to_skip > 0) {
                 ggml_sycl_op_gated_delta_net_fused_cache(*sycl_ctx, node, fused_state_cpy);
                 i += gdn_nodes_to_skip;
