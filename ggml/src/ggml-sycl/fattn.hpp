@@ -25,6 +25,10 @@ bool ggml_sycl_flash_attn_ext_needs_sync(int device, const ggml_tensor * dst);
 // Reports if flash attention runs this node with the oneDNN kernel
 bool ggml_sycl_flash_attn_ext_uses_onednn(int device, const ggml_tensor * dst);
 
+// Name of the kernel path flash attention takes for this node (TILE, VEC, DPAS, ONEDNN, MKL, NONE); host only, no device
+// work. For the GGML_SYCL_HANG_SEC reporter.
+const char * ggml_sycl_flash_attn_ext_path_name(int device, const ggml_tensor * dst);
+
 // Scratch that flash attention needs beyond the output tensor
 struct ggml_sycl_fattn_extra {
     uintptr_t K_buffer_ptr     = 0;   // F16 copy of the K cache
