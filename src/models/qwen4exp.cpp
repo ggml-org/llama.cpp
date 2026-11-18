@@ -171,20 +171,16 @@ void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
         default: type = LLM_TYPE_UNKNOWN;
     }
 
-    // LLAMA_MTP_DRAFT_WINDOW=<tokens> (local, opt-in): a draft-only export (the MTP block alone) attends to the last
-    // <tokens> positions only. Its full attention over a long context dominated each MTP step (2F16); the main model
-    // verifies every drafted token, so this can change the acceptance rate but not the output.
+    // LLAMA_MTP_DRAFT_WINDOW=<tokens> (local, opt-in; the owner's sliding window for a draft-only MTP export) is NOT
+    // supported on this base: it needs the SWA memory (llama_memory_hybrid_iswa, chosen when swa_type != NONE) and an
+    // iswa attention input, but graph_mtp builds on llama_memory_hybrid_idx (indexer + k-pool) and its input, which
+    // asserts swa_type == NONE (build_attn_inp_kv_impl) and would mis-cast the iswa memory context. Setting swa_type
+    // here aborted --fit. FALLBACK: the variable is ignored with a warning, so the box's start scripts keep working.
     if (hparams.n_layer_nextn > 0 && ml.get_weight("blk.0.hc_attn_norm.weight") == nullptr) {
         const char * e = getenv("LLAMA_MTP_DRAFT_WINDOW");
-        const long   w = e ? atol(e) : 0;
-        if (w > 0) {
-            hparams.n_swa    = (uint32_t) w;
-            hparams.swa_type = LLAMA_SWA_TYPE_STANDARD;
-            // the cache code takes the window only for layers marked SWA: the MTP block (il >= n_layer())
-            for (uint32_t il = hparams.n_layer(); il < hparams.n_layer_all; ++il) {
-                hparams.is_swa_impl[il] = 1;
-            }
-            LLAMA_LOG_INFO("%s: MTP draft attention window: %ld tokens (LLAMA_MTP_DRAFT_WINDOW)\n", __func__, w);
+        if (e && atol(e) > 0) {
+            LLAMA_LOG_WARN("%s: LLAMA_MTP_DRAFT_WINDOW=%s is ignored: the windowed MTP draft is not ported to this build, "
+                           "the draft attends to the full context\n", __func__, e);
         }
     }
 }
