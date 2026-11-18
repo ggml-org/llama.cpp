@@ -8839,7 +8839,8 @@ struct ewd_builder {
         int32_t op; float p0, p1;
         ewd_op_of(t, op, p0, p1);
         const int nsrc = (op <= EWD_DIV) ? 2 : 1;
-        ewd_opnd  O[2] = {};
+        ewd_opnd  O[2];
+        memset(O, 0, sizeof(O));
         for (int s = 0; s < nsrc; ++s) {
             const ggml_tensor * x   = t->src[s];
             bool                bad = false;
@@ -8877,6 +8878,7 @@ struct ewd_builder {
         }
         const int ii = P.ni++;
         ewd_ins & I  = P.ins[ii];
+        memset(&I, 0, sizeof(I));
         I.op = op; I.p0 = p0; I.p1 = p1; I.nsrc = nsrc;
         for (int d = 0; d < 3; ++d) {
             I.ne[d] = (int32_t) t->ne[d];
@@ -9018,7 +9020,7 @@ static inline float ewd_apply(int32_t op, float x, float y, float p0, float p1) 
     }
 }
 
-static void ewd_launch(dpct::queue_ptr q, const ewd_prog & P, float * out, int64_t n) {
+static void ewd_launch(dpct::queue_ptr q, const ewd_prog * P, float * out, int64_t n) {
     constexpr int WG = 256;
     q->parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) ((n + WG - 1) / WG) * WG), sycl::range<1>(WG)),
                     [=](sycl::nd_item<1> it) {
@@ -9027,75 +9029,74 @@ static void ewd_launch(dpct::queue_ptr q, const ewd_prog & P, float * out, int64
                         if (k >= n) {
                             return;
                         }
-                        int32_t idx[EWD_MAXI];
-                        float   val[EWD_MAXI];
-                        const int ni = P.ni;
-#pragma unroll
-                        for (int tt = 0; tt < EWD_MAXI; ++tt) {
-                            idx[tt] = (tt == ni - 1) ? (int32_t) k : 0;
-                            val[tt] = 0.0f;
-                        }
+                        int32_t   idx[EWD_MAXI];
+                        float     val[EWD_MAXI];
+                        const int ni = P->ni;
+                        idx[ni - 1]  = (int32_t) k;
                         // top-down: each child's index from its parent's (children precede their parent)
-#pragma unroll
-                        for (int tt = EWD_MAXI - 1; tt > 0; --tt) {
-                            if (tt < ni) {
-#pragma unroll
-                                for (int s = 0; s < 2; ++s) {
-                                    const ewd_opnd & O = P.ins[tt].o[s];
-                                    if (s < P.ins[tt].nsrc && O.child >= 0) {
-                                        const int32_t li = ewd_lin(idx[tt], P.ins[tt].ne, O.lne, O.lin);
-#pragma unroll
-                                        for (int cc = 0; cc < tt; ++cc) {
-                                            if (cc == O.child) {
-                                                idx[cc] = li;
-                                            }
-                                        }
-                                    }
+#pragma nounroll
+                        for (int tt = ni - 1; tt > 0; --tt) {
+                            const ewd_ins & I = P->ins[tt];
+                            for (int s2 = 0; s2 < I.nsrc; ++s2) {
+                                const int c = I.o[s2].child;
+                                if (c >= 0) {
+                                    idx[c] = ewd_lin(idx[tt], I.ne, I.o[s2].lne, I.o[s2].lin);
                                 }
                             }
                         }
                         // bottom-up values
-#pragma unroll
-                        for (int tt = 0; tt < EWD_MAXI; ++tt) {
-                            if (tt < ni) {
-                                const ewd_ins & I     = P.ins[tt];
-                                float           xv[2] = { 0.0f, 0.0f };
-#pragma unroll
-                                for (int s = 0; s < 2; ++s) {
-                                    if (s < I.nsrc) {
-                                        const ewd_opnd & O = I.o[s];
-                                        if (O.child >= 0) {
-                                            float v = 0.0f;
-#pragma unroll
-                                            for (int cc = 0; cc < tt; ++cc) {
-                                                if (cc == O.child) {
-                                                    v = val[cc];
-                                                }
-                                            }
-                                            xv[s] = v;
-                                        } else {
-                                            const int32_t l  = ewd_lin(idx[tt], I.ne, O.lne, O.lin);
-                                            const int32_t j0 = l % O.lne[0];
-                                            const int32_t r  = l / O.lne[0];
-                                            const int32_t j1 = r % O.lne[1];
-                                            const int32_t j2 = r / O.lne[1];
-                                            xv[s] = *(const float *) (O.p + (int64_t) j0 * O.nb[0] + (int64_t) j1 * O.nb[1] +
-                                                                      (int64_t) j2 * O.nb[2]);
-                                        }
-                                    }
+#pragma nounroll
+                        for (int tt = 0; tt < ni; ++tt) {
+                            const ewd_ins & I     = P->ins[tt];
+                            float           xv[2] = { 0.0f, 0.0f };
+                            for (int s2 = 0; s2 < I.nsrc; ++s2) {
+                                const ewd_opnd & O = I.o[s2];
+                                if (O.child >= 0) {
+                                    xv[s2] = val[O.child];
+                                } else {
+                                    const int32_t l  = ewd_lin(idx[tt], I.ne, O.lne, O.lin);
+                                    const int32_t j0 = l % O.lne[0];
+                                    const int32_t r  = l / O.lne[0];
+                                    const int32_t j1 = r % O.lne[1];
+                                    const int32_t j2 = r / O.lne[1];
+                                    xv[s2] = *(const float *) (O.p + (int64_t) j0 * O.nb[0] + (int64_t) j1 * O.nb[1] +
+                                                               (int64_t) j2 * O.nb[2]);
                                 }
-                                val[tt] = ewd_apply(I.op, xv[0], xv[1], I.p0, I.p1);
                             }
+                            val[tt] = ewd_apply(I.op, xv[0], xv[1], I.p0, I.p1);
                         }
-                        float r = 0.0f;
-#pragma unroll
-                        for (int tt = 0; tt < EWD_MAXI; ++tt) {
-                            if (tt == ni - 1) {
-                                r = val[tt];
-                            }
-                        }
-                        out[k] = r;
+                        out[k] = val[ni - 1];
                     });
+}
+
+// device copies of the programs, by content (the same runs repeat every token); host copies stay alive for the async copy
+static const ewd_prog * ewd_device_prog(ggml_backend_sycl_context & ctx, const ewd_prog & P) {
+    struct ent { std::string host; ewd_prog * dev; };
+    static thread_local std::unordered_map<std::string, ent> progs[GGML_SYCL_MAX_DEVICES];
+    static thread_local size_t                               n_total = 0;
+    const size_t bytes = offsetof(ewd_prog, ins) + sizeof(ewd_ins) * (size_t) P.ni;
+    std::string  key((const char *) &P.ni, sizeof(P.ni));
+    key.append((const char *) P.ins, sizeof(ewd_ins) * (size_t) P.ni);
+    auto & m  = progs[ctx.device];
+    auto   it = m.find(key);
+    if (it != m.end()) {
+        return it->second.dev;
+    }
+    if (n_total >= 100000) {
+        return nullptr;  // bounded: past this, runs stay unfused
+    }
+    dpct::queue_ptr q   = ctx.stream();
+    ewd_prog *      dev = sycl::malloc_device<ewd_prog>(1, *q);
+    if (dev == nullptr) {
+        return nullptr;
+    }
+    ent & e = m[key];
+    e.host.assign((const char *) &P, sizeof(ewd_prog));
+    e.dev = dev;
+    n_total++;
+    q->memcpy(dev, e.host.data(), sizeof(ewd_prog));
+    GGML_UNUSED(bytes);
+    return dev;
 }
 
 // per-node outcome cache: a node that did not fuse is skipped next time with one lookup; a fused node retries its
@@ -9161,10 +9162,14 @@ static int ggml_sycl_ew_dag_fused(ggml_backend_sycl_context & ctx, ggml_cgraph *
     if (found == 0) {
         return 0;
     }
-    ce.len = found;
     ggml_tensor * last = cgraph->nodes[ids[found - 1]];
     SYCL_CHECK(ggml_sycl_set_device(ctx.device));
-    ewd_launch(ctx.stream(), B.P, (float *) last->data, ggml_nelements(last));
+    const ewd_prog * dp = ewd_device_prog(ctx, B.P);
+    if (dp == nullptr) {
+        return 0;
+    }
+    ce.len = found;
+    ewd_launch(ctx.stream(), dp, (float *) last->data, ggml_nelements(last));
     if (log_left > 0) {
         log_left--;
         std::string s;
