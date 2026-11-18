@@ -2305,6 +2305,11 @@ static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
 // e.g. a CPU split runs while a GPU split computes, if it reads only the results of the earlier splits
 static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int split_id) {
     sched->n_prefetched = 0;
+    // GGML_SCHED_PREFETCH=0 (measurement switch, 18 Nov 2026): no prefetch of the next split's inputs (default: on, as upstream)
+    static const bool prefetch_on = [] { const char * e = getenv("GGML_SCHED_PREFETCH"); return !e || atoi(e) != 0; }();
+    if (!prefetch_on) {
+        return;
+    }
     if (split_id + 1 >= sched->n_splits) {
         return;
     }
