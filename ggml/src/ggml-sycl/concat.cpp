@@ -187,6 +187,44 @@ void concat_impl_sycl(ggml_backend_sycl_context & ctx, ggml_tensor *dst) {
             SYCL_CHECK(CHECK_TRY_ERROR(stream->memcpy(dst_d, src0_d, size0)));
             SYCL_CHECK(CHECK_TRY_ERROR(stream->memcpy(dst_d + size0 / type_size, src1_d, size1)));
         }
+    } else if (dst->ne[0] < 32 && ggml_nelements(dst) < ((int64_t) 1 << 31) && [] {
+                   static const bool on = [] { const char * e = getenv("GGML_SYCL_CONCAT_FLAT"); return e && atoi(e) != 0; }();
+                   return on;
+               }()) {
+        const char * s0 = (const char *) src0->data;
+        const char * s1 = (const char *) src1->data;
+        char *       d  = (char *) dst->data;
+        const int64_t ne0 = dst->ne[0], ne1 = dst->ne[1], ne2 = dst->ne[2];
+        const int64_t ne00 = src0->ne[0], ne01 = src0->ne[1], ne02 = src0->ne[2], ne03 = src0->ne[3];
+        const size_t nb00 = src0->nb[0], nb01 = src0->nb[1], nb02 = src0->nb[2], nb03 = src0->nb[3];
+        const size_t nb10 = src1->nb[0], nb11 = src1->nb[1], nb12 = src1->nb[2], nb13 = src1->nb[3];
+        const size_t nb0 = dst->nb[0], nb1 = dst->nb[1], nb2 = dst->nb[2], nb3 = dst->nb[3];
+        int64_t o[4] = { 0, 0, 0, 0 };
+        o[dim]       = src0->ne[dim];
+        const int64_t o0 = o[0], o1 = o[1], o2 = o[2], o3 = o[3];
+        const int64_t n  = ggml_nelements(dst);
+        constexpr int WG = 256;
+        stream->parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) ((n + WG - 1) / WG) * WG), sycl::range<1>(WG)),
+                             [=](sycl::nd_item<1> it) {
+                                 const int64_t k = it.get_global_id(0);
+                                 if (k >= n) {
+                                     return;
+                                 }
+                                 const int64_t i0 = k % ne0;
+                                 const int64_t r1 = k / ne0;
+                                 const int64_t i1 = r1 % ne1;
+                                 const int64_t r2 = r1 / ne1;
+                                 const int64_t i2 = r2 % ne2;
+                                 const int64_t i3 = r2 / ne2;
+                                 const T *     x;
+                                 if (i0 < ne00 && i1 < ne01 && i2 < ne02 && i3 < ne03) {
+                                     x = (const T *) (s0 + i3 * nb03 + i2 * nb02 + i1 * nb01 + i0 * nb00);
+                                 } else {
+                                     x = (const T *) (s1 + (i3 - o3) * nb13 + (i2 - o2) * nb12 + (i1 - o1) * nb11 +
+                                                      (i0 - o0) * nb10);
+                                 }
+                                 *(T *) (d + i3 * nb3 + i2 * nb2 + i1 * nb1 + i0 * nb0) = *x;
+                             });
     } else {
         concat_T_sycl_non_cont<T>(stream, (const char *) src0->data, (const char *) src1->data, (char *) dst->data,
                                  src0->ne[0], src0->ne[1], src0->ne[2], src0->ne[3], src0->nb[0], src0->nb[1],
