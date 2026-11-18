@@ -3,7 +3,7 @@
 // still renders, just without them.
 
 import SettingsChatToolsTab from '#lib/components/app/settings/SettingsChat/SettingsChatToolsTab.svelte';
-import { DISABLED_TOOL_CATEGORIES_LOCALSTORAGE_KEY } from '#lib/constants/index.ts';
+import { DISABLED_TOOL_CATEGORIES_LOCALSTORAGE_KEY, SETTINGS_KEYS } from '#lib/constants/index.ts';
 import { ToolSource } from '#lib/enums/index.ts';
 import { BUILT_IN_EXTENSIONS } from '#lib/extensions/builtin.ts';
 import { mcpStore } from '#lib/extensions/mcp/stores/index.svelte.ts';
@@ -41,6 +41,8 @@ beforeAll(() => {
 });
 
 beforeEach(async () => {
+	// MCP is off until enabled: switch it on, so the panel can point at its servers
+	settingsStore.updateConfig(SETTINGS_KEYS.ENABLE_MCP, true);
 	settingsStore.updateConfig('mcpServers', '[]');
 	serverId = mcpStore.addServer({
 		displayName: 'Docs',
@@ -128,7 +130,7 @@ describe('tools panel', () => {
 			);
 			expect(panel.providerHints).toEqual([
 				{
-					action: 'Enable MCP Server(s) to access',
+					action: 'Your MCP Server(s) are on but have no',
 					sentence: 'To see MCP Tools you need to add / enable MCP Server(s).',
 					toolsLabel: 'MCP Tools'
 				}
