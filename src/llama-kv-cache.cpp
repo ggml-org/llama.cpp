@@ -474,6 +474,12 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
         const bool use_idx = cells.seq_cells_in(seq_id, p0, p1, idx, SEQ_RM_MAX_IDX, n_idx);
 
         if (seq_rm_verify) {
+            static bool seq_rm_verify_logged = false;
+            if (!seq_rm_verify_logged) {
+                seq_rm_verify_logged = true;
+                LLAMA_LOG_INFO("%s: seq_rm verify active (LLAMA_KV_SEQ_RM_VERIFY=1: every seq_rm is checked against a full scan)\n", __func__);
+            }
+
             std::vector<uint32_t> want;
             for (uint32_t i = 0; i < cells.size(); ++i) {
                 if (cells.pos_in(i, p0, p1) && cells.seq_has(i, seq_id)) {
