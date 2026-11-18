@@ -5690,6 +5690,21 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor
         const int64_t ncols = src1->ne[1];
         const int64_t slice_w = ggml_is_quantized(src0->type) ? ggml_sycl_mmvq_max_cols(src0->type) : MMVQ_MAX_BATCH_SIZE;
         const bool small_batch = ncols <= slice_all;
+        // GGML_SYCL_MMVQ_SLICE_DEBUG=1 (diagnostic, 18 Nov 2026): the first 40 MUL_MAT calls with 9 or more columns that
+        // reach this point, with every term of the slice condition below (which batches take or miss the slices)
+        static const bool slice_dbg = [] { const char * e = getenv("GGML_SYCL_MMVQ_SLICE_DEBUG"); return e && atoi(e) != 0; }();
+        if (slice_dbg && ncols >= 9 && dst->op == GGML_OP_MUL_MAT) {
+            static std::atomic<int> said_dbg{0};
+            if (said_dbg.fetch_add(1) < 40) {
+                fprintf(stderr, "[sycl] GGML_SYCL_MMVQ_SLICE_DEBUG: %s src0 %s [%lld x %lld] src1 %s cols=%lld dst %s: slice_on=%d split_buf=%d quant=%d "
+                        "contig=%d/%d ne23=%lld/%lld slice_all=%lld slice_max=%lld f16_bytes=%lld slice_min=%lld\n",
+                        dst->name, ggml_type_name(src0->type), (long long) src0->ne[0], (long long) src0->ne[1], ggml_type_name(src1->type),
+                        (long long) ncols, ggml_type_name(dst->type), (int) slice_on, (int) ggml_backend_buffer_is_sycl_split(src0->buffer),
+                        (int) ggml_is_quantized(src0->type), (int) ggml_is_contiguous(src1), (int) ggml_is_contiguous(dst),
+                        (long long) src1->ne[2], (long long) src1->ne[3], (long long) slice_all, (long long) slice_max,
+                        (long long) (src0->ne[0] * src0->ne[1] * (int64_t) sizeof(sycl::half)), (long long) slice_min);
+            }
+        }
         if (slice_on && dst->op == GGML_OP_MUL_MAT && !ggml_backend_buffer_is_sycl_split(src0->buffer) &&
             ggml_is_quantized(src0->type) && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
             ncols > slice_w && (ncols <= 256 || (ncols <= slice_max && !small_batch)) && src1->ne[2] == 1 && src1->ne[3] == 1 &&
