@@ -9230,6 +9230,328 @@ static inline void sycl_launch_note(const ggml_tensor * n) {
     }
 }
 
+
+// pattern G of GGML_SYCL_EW_FUSE2: at a SIGMOID z -> MUL(x, sig) whose result (through one RESHAPE) feeds the stream mean
+static int ggml_sycl_gated_stream_mean(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph, int i) {
+    ggml_tensor * sig = cgraph->nodes[i];
+    auto f32c = [](const ggml_tensor * t) { return t->type == GGML_TYPE_F32 && ggml_is_contiguous(t) && t->ne[3] == 1; };
+    if (sig->op != GGML_OP_UNARY || ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID || !f32c(sig) || !f32c(sig->src[0]) ||
+        !ggml_are_same_shape(sig, sig->src[0]) || !ggml_node_has_n_uses(cgraph, i, 1) || ggml_nelements(sig) > 10240 * 16) {
+        return 0;
+    }
+    const int j1 = ggml_sycl_next_launch(cgraph, i);
+    if (j1 < 0) {
+        return 0;
+    }
+    ggml_tensor * mul = cgraph->nodes[j1];
+    if (mul->op != GGML_OP_MUL || !f32c(mul) || !ggml_are_same_shape(mul, sig) || (mul->src[0] != sig && mul->src[1] != sig) ||
+        (mul->src[0] == sig && mul->src[1] == sig) || ewd_uses(cgraph, mul) != 1 || (mul->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+        return 0;
+    }
+    const bool          x_first = mul->src[1] == sig;
+    const ggml_tensor * x       = x_first ? mul->src[0] : mul->src[1];
+    if (!f32c(x) || !ggml_are_same_shape(x, mul)) {
+        return 0;
+    }
+    const int j2 = ggml_sycl_next_launch(cgraph, j1);
+    if (j2 < 0) {
+        return 0;
+    }
+    ggml_tensor *       cont = cgraph->nodes[j2];
+    const ggml_tensor * v0   = cont->src[0];
+    if (cont->op != GGML_OP_CONT || cont->type != GGML_TYPE_F32 || v0 == nullptr || v0->op != GGML_OP_VIEW ||
+        v0->view_src != mul || v0->nb[0] != sizeof(float) || v0->ne[2] != 1 || v0->ne[3] != 1 || !ggml_is_contiguous(cont) ||
+        !ggml_are_same_shape(cont, v0) || !ggml_node_has_n_uses(cgraph, j2, 1)) {
+        return 0;
+    }
+    const ggml_tensor * rs = v0->src[0];  // the RESHAPE of mul the views are taken from
+    if (rs == nullptr || rs->op != GGML_OP_RESHAPE || rs->src[0] != mul) {
+        return 0;
+    }
+    const int64_t E    = v0->ne[0];
+    const int64_t T    = v0->ne[1];
+    const size_t  S    = v0->nb[1];
+    const size_t  off0 = (size_t) ((const char *) v0->data - (const char *) mul->data);
+    if (S % sizeof(float) != 0 || off0 % sizeof(float) != 0) {
+        return 0;
+    }
+    int                 nv    = 1;
+    const ggml_tensor * acc   = cont;
+    ggml_tensor *       scale = nullptr;
+    int                 last  = j2;
+    for (int j = j2 + 1; j < cgraph->n_nodes; ++j) {
+        ggml_tensor * nj = cgraph->nodes[j];
+        if (ggml_is_empty(nj) || nj->op == GGML_OP_RESHAPE || nj->op == GGML_OP_TRANSPOSE || nj->op == GGML_OP_VIEW ||
+            nj->op == GGML_OP_PERMUTE || nj->op == GGML_OP_NONE || (nj->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+            continue;
+        }
+        if (nj->op == GGML_OP_ADD && nj->src[0] == acc && nj->type == GGML_TYPE_F32 && ggml_is_contiguous(nj) &&
+            ggml_are_same_shape(nj, cont)) {
+            const ggml_tensor * vj = nj->src[1];
+            if (nv >= 8 || vj == nullptr || vj->op != GGML_OP_VIEW || vj->view_src != mul || vj->src[0] != rs ||
+                vj->nb[0] != sizeof(float) || vj->nb[1] != S || vj->ne[0] != E || vj->ne[1] != T ||
+                (const char *) vj->data != (const char *) v0->data + (size_t) nv * E * sizeof(float) ||
+                !ggml_node_has_n_uses(cgraph, j, 1)) {
+                return 0;
+            }
+            acc = nj;
+            nv++;
+            continue;
+        }
+        if (nj->op == GGML_OP_SCALE && nj->src[0] == acc && nv >= 2 && nj->type == GGML_TYPE_F32 && ggml_is_contiguous(nj) &&
+            ggml_are_same_shape(nj, cont)) {
+            scale = nj;
+            last  = j;
+        }
+        break;
+    }
+    // the reshape must feed only these views (one per stream)
+    if (scale == nullptr || ewd_uses(cgraph, rs) != nv || (rs->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+        return 0;
+    }
+    {  // the output must not overlap x or z (strided reads by other work-items)
+        const char *        o0 = (const char *) scale->data;
+        const char *        o1 = o0 + ggml_nbytes(scale);
+        const ggml_tensor * ins[2] = { x, sig->src[0] };
+        for (const ggml_tensor * t : ins) {
+            const char * t0 = (const char *) t->data;
+            const char * t1 = t0 + ggml_nbytes(t);
+            if (o0 < t1 && t0 < o1) {
+                return 0;
+            }
+        }
+    }
+    float sc, bias;
+    memcpy(&sc, (const float *) scale->op_params + 0, sizeof(float));
+    memcpy(&bias, (const float *) scale->op_params + 1, sizeof(float));
+    const float * xp  = (const float *) ((const char *) x->data + off0);
+    const float * zp  = (const float *) ((const char *) sig->src[0]->data + off0);
+    float *       dst = (float *) scale->data;
+    const int64_t n   = E * T;
+    const int64_t Sf  = (int64_t) (S / sizeof(float));
+    const int     nvc = nv;
+    const bool    xf  = x_first;
+    constexpr int WG  = 256;
+    SYCL_CHECK(ggml_sycl_set_device(ctx.device));
+    ctx.stream()->parallel_for(
+        sycl::nd_range<1>(sycl::range<1>((size_t) ((n + WG - 1) / WG) * WG), sycl::range<1>(WG)), [=](sycl::nd_item<1> it) {
+#pragma clang fp contract(off)
+            const int64_t idx = it.get_global_id(0);
+            if (idx >= n) {
+                return;
+            }
+            const int64_t t = idx / E;
+            const int64_t e = idx - t * E;
+            float         a = 0.0f;
+            for (int c = 0; c < nvc; ++c) {
+                const int64_t o  = t * Sf + e + (int64_t) c * E;
+                const float   g  = 1.0f / (1.0f + sycl::exp(-zp[o]));
+                const float   pr = xf ? xp[o] * g : g * xp[o];
+                a                = c == 0 ? pr : a + pr;
+            }
+            dst[idx] = sc * a + bias;
+        });
+    static bool announced = false;
+    if (!announced) {
+        announced = true;
+        fprintf(stderr, "[sycl] GGML_SYCL_EW_FUSE2: SIGMOID-MUL-stream mean fused (first: %s, %d streams)\n", scale->name, nv);
+    }
+    return last - i;
+}
+
+// GGML_SYCL_EW_FUSE2=1 (18 Nov 2026, fuse agent): D: SCALE-SILU, E: SCALE-SIGMOID-SCALE-MUL-ADD (the gate broadcast over
+// dim 0 of the MUL), F: ADD-SOFTPLUS-MUL. Decode sizes only. Returns the nodes to skip.
+static int ggml_sycl_ew_fused2(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph, int i) {
+    static const bool on = [] { const char * e = getenv("GGML_SYCL_EW_FUSE2"); return e && atoi(e) != 0; }();
+    if (!on) {
+        return 0;
+    }
+    constexpr int64_t ew_max = 10240 * 16;
+    constexpr int     WG     = 256;
+    ggml_tensor *     n0     = cgraph->nodes[i];
+    if (n0->op == GGML_OP_UNARY) {
+        return ggml_sycl_gated_stream_mean(ctx, cgraph, i);
+    }
+    auto f32c = [](const ggml_tensor * t) { return t->type == GGML_TYPE_F32 && ggml_is_contiguous(t) && t->ne[3] == 1; };
+    if (!f32c(n0) || ggml_nelements(n0) > ew_max || !ggml_node_has_n_uses(cgraph, i, 1)) {
+        return 0;
+    }
+    const int j1 = ggml_sycl_next_launch(cgraph, i);
+    if (j1 < 0) {
+        return 0;
+    }
+    ggml_tensor * n1 = cgraph->nodes[j1];
+    SYCL_CHECK(ggml_sycl_set_device(ctx.device));
+    dpct::queue_ptr q = ctx.stream();
+    auto            sc = [](const ggml_tensor * t, float & s, float & b) {
+        memcpy(&s, (const float *) t->op_params + 0, sizeof(float));
+        memcpy(&b, (const float *) t->op_params + 1, sizeof(float));
+    };
+    static bool ann[3] = { false, false, false };
+    auto        tell   = [&](int k, const char * what, const ggml_tensor * t) {
+        if (!ann[k]) {
+            ann[k] = true;
+            fprintf(stderr, "[sycl] GGML_SYCL_EW_FUSE2: %s fused (first: %s)\n", what, t->name);
+        }
+    };
+
+    if (n0->op == GGML_OP_SCALE && f32c(n0->src[0]) && ggml_are_same_shape(n0, n0->src[0])) {
+        // D: SCALE -> SILU
+        if (n1->op == GGML_OP_UNARY && ggml_get_unary_op(n1) == GGML_UNARY_OP_SILU && n1->src[0] == n0 && f32c(n1) &&
+            ggml_are_same_shape(n0, n1)) {
+            float s1, b1;
+            sc(n0, s1, b1);
+            const float * x   = (const float *) n0->src[0]->data;
+            float *       out = (float *) n1->data;
+            const int64_t n   = ggml_nelements(n1);
+            q->parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) ((n + WG - 1) / WG) * WG), sycl::range<1>(WG)),
+                            [=](sycl::nd_item<1> it) {
+#pragma clang fp contract(off)
+                                const int64_t k = it.get_global_id(0);
+                                if (k >= n) {
+                                    return;
+                                }
+                                const float v = s1 * x[k] + b1;
+                                out[k]        = v / (1.0f + sycl::exp(-v));
+                            });
+            tell(0, "SCALE-SILU", n1);
+            return j1 - i;
+        }
+        // E: SCALE -> SIGMOID -> SCALE -> MUL(x, reshape(gate)) -> ADD(c, mul)
+        if (n1->op == GGML_OP_UNARY && ggml_get_unary_op(n1) == GGML_UNARY_OP_SIGMOID && n1->src[0] == n0 && f32c(n1) &&
+            ggml_are_same_shape(n0, n1) && ggml_node_has_n_uses(cgraph, j1, 1)) {
+            const int j2 = ggml_sycl_next_launch(cgraph, j1);
+            if (j2 < 0) {
+                return 0;
+            }
+            ggml_tensor * n2 = cgraph->nodes[j2];
+            if (n2->op != GGML_OP_SCALE || n2->src[0] != n1 || !f32c(n2) || !ggml_are_same_shape(n2, n1) ||
+                !ggml_node_has_n_uses(cgraph, j2, 1)) {
+                return 0;
+            }
+            const int j3 = ggml_sycl_next_launch(cgraph, j2);
+            if (j3 < 0) {
+                return 0;
+            }
+            ggml_tensor * mul = cgraph->nodes[j3];
+            // the MUL's gate operand: n2 seen through one RESHAPE (used only by the MUL) as [1, ne1, ne2]
+            const ggml_tensor * rg = mul->src[1];
+            if (mul->op != GGML_OP_MUL || !f32c(mul) || ggml_nelements(mul) > ew_max || rg == nullptr ||
+                rg->op != GGML_OP_RESHAPE || rg->src[0] != n2 || rg->ne[0] != 1 || rg->ne[1] != mul->ne[1] ||
+                rg->ne[2] != mul->ne[2] || rg->ne[3] != 1 || ewd_uses(cgraph, rg) != 1 || (rg->flags & GGML_TENSOR_FLAG_OUTPUT) ||
+                !ggml_node_has_n_uses(cgraph, j3, 1) || !f32c(mul->src[0]) || !ggml_are_same_shape(mul->src[0], mul)) {
+                return 0;
+            }
+            const int j4 = ggml_sycl_next_launch(cgraph, j3);
+            if (j4 < 0) {
+                return 0;
+            }
+            ggml_tensor * add = cgraph->nodes[j4];
+            if (add->op != GGML_OP_ADD || !f32c(add) || !ggml_are_same_shape(add, mul) ||
+                (add->src[0] != mul && add->src[1] != mul) || (add->src[0] == mul && add->src[1] == mul)) {
+                return 0;
+            }
+            const ggml_tensor * c = add->src[0] == mul ? add->src[1] : add->src[0];
+            if (!f32c(c) || !ggml_are_same_shape(c, add)) {
+                return 0;
+            }
+            const ggml_tensor * g = n0->src[0];
+            {  // the output must not overlap the gate input (read by many work-items)
+                const char * o0 = (const char *) add->data;
+                const char * o1 = o0 + ggml_nbytes(add);
+                const char * g0 = (const char *) g->data;
+                const char * g1 = g0 + ggml_nbytes(g);
+                if (o0 < g1 && g0 < o1) {
+                    return 0;
+                }
+            }
+            float s1, b1, s2, b2;
+            sc(n0, s1, b1);
+            sc(n2, s2, b2);
+            const bool    c_first = add->src[0] == c;
+            const float * gd      = (const float *) g->data;
+            const float * xd      = (const float *) mul->src[0]->data;
+            const float * cd      = (const float *) c->data;
+            float *       out     = (float *) add->data;
+            const int64_t ne0 = mul->ne[0];
+            const int64_t n   = ggml_nelements(add);
+            q->parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) ((n + WG - 1) / WG) * WG), sycl::range<1>(WG)),
+                            [=](sycl::nd_item<1> it) {
+#pragma clang fp contract(off)
+                                const int64_t k = it.get_global_id(0);
+                                if (k >= n) {
+                                    return;
+                                }
+                                const float a  = s1 * gd[k / ne0] + b1;  // gate element (i1, i2) = linear i1 + ne1 * i2
+                                const float sg = 1.0f / (1.0f + sycl::exp(-a));
+                                const float gv = s2 * sg + b2;
+                                const float p  = xd[k] * gv;
+                                out[k]         = c_first ? cd[k] + p : p + cd[k];
+                            });
+            tell(1, "SCALE-SIGMOID-SCALE-MUL-ADD", add);
+            return j4 - i;
+        }
+        return 0;
+    }
+    // F: ADD(a, bias) -> SOFTPLUS -> MUL(., w)
+    if (n0->op == GGML_OP_ADD && n1->op == GGML_OP_UNARY && ggml_get_unary_op(n1) == GGML_UNARY_OP_SOFTPLUS &&
+        n1->src[0] == n0 && f32c(n1) && ggml_are_same_shape(n0, n1) && ggml_node_has_n_uses(cgraph, j1, 1)) {
+        const int j2 = ggml_sycl_next_launch(cgraph, j1);
+        if (j2 < 0) {
+            return 0;
+        }
+        ggml_tensor * mul = cgraph->nodes[j2];
+        if (mul->op != GGML_OP_MUL || !f32c(mul) || !ggml_are_same_shape(mul, n1) || (mul->src[0] != n1 && mul->src[1] != n1) ||
+            (mul->src[0] == n1 && mul->src[1] == n1)) {
+            return 0;
+        }
+        const ggml_tensor * a  = n0->src[0];
+        const ggml_tensor * bi = n0->src[1];
+        const ggml_tensor * w  = mul->src[0] == n1 ? mul->src[1] : mul->src[0];
+        const bool          sp_first = mul->src[0] == n1;
+        sycl_ew_bcast       A, BI, W;
+        if (!ggml_sycl_ew_bcast_of(a, n0, A) || !ggml_sycl_ew_bcast_of(bi, n0, BI) || !ggml_sycl_ew_bcast_of(w, mul, W)) {
+            return 0;
+        }
+        {  // the output must not overlap a broadcast input
+            const char *        o0 = (const char *) mul->data;
+            const char *        o1 = o0 + ggml_nbytes(mul);
+            const ggml_tensor * ins[3] = { a, bi, w };
+            for (const ggml_tensor * t : ins) {
+                const char * t0 = (const char *) t->data;
+                const char * t1 = t0 + ggml_nbytes(t);
+                if (o0 < t1 && t0 < o1 && !(t0 == o0 && ggml_are_same_shape(t, mul) && ggml_is_contiguous(t))) {
+                    return 0;
+                }
+            }
+        }
+        float *       out = (float *) mul->data;
+        const int64_t ne0 = mul->ne[0], ne1 = mul->ne[1];
+        const int64_t n   = ggml_nelements(mul);
+        q->parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) ((n + WG - 1) / WG) * WG), sycl::range<1>(WG)),
+                        [=](sycl::nd_item<1> it) {
+#pragma clang fp contract(off)
+                            const int64_t k = it.get_global_id(0);
+                            if (k >= n) {
+                                return;
+                            }
+                            const int64_t i0 = k % ne0;
+                            const int64_t i1 = (k / ne0) % ne1;
+                            const int64_t i2 = k / (ne0 * ne1);
+                            auto ld = [&](const sycl_ew_bcast & B) {
+                                return *(const float *) (B.data + (i0 % B.ne0) * B.nb0 + (i1 % B.ne1) * B.nb1 + (i2 % B.ne2) * B.nb2);
+                            };
+                            const float x  = ld(A) + ld(BI);
+                            const float sp = sycl::fmax(x, 0.0f) + sycl::log1p(sycl::exp(-sycl::fabs(x)));
+                            const float wv = ld(W);
+                            out[k]         = sp_first ? sp * wv : wv * sp;
+                        });
+        tell(2, "ADD-SOFTPLUS-MUL", mul);
+        return j2 - i;
+    }
+    return 0;
+}
+
 // GGML_SYCL_PROF=1: host time spent submitting each node group; =2: also wait for the queue after each group, so the
 // time is submission + execution (serialized). Table to stderr every GGML_SYCL_PROF_SEC seconds (default 10). Debug only.
 #include <chrono>
@@ -9526,8 +9848,13 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
                 continue;
             }
         }
-        if (node->op == GGML_OP_SCALE || node->op == GGML_OP_MUL ||
+        if (node->op == GGML_OP_SCALE || node->op == GGML_OP_MUL || node->op == GGML_OP_ADD ||
             (node->op == GGML_OP_UNARY && ggml_get_unary_op(node) == GGML_UNARY_OP_SIGMOID)) {
+            const int ew2_skip = ggml_sycl_ew_fused2(*sycl_ctx, cgraph, i);
+            if (ew2_skip > 0) {
+                i += ew2_skip;
+                continue;
+            }
             const int ew_skip = ggml_sycl_ew_fused(*sycl_ctx, cgraph, i);
             if (ew_skip > 0) {
                 i += ew_skip;
