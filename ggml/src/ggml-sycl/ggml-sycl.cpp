@@ -1,5 +1,6 @@
 #include <map>
 #include <mutex>
+#include <set>
 //
 // MIT license
 // Copyright (C) 2024 Intel Corporation
@@ -5697,12 +5698,23 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor
         const int64_t ncols = src1->ne[1];
         const int64_t slice_w = ggml_is_quantized(src0->type) ? ggml_sycl_mmvq_max_cols(src0->type) : MMVQ_MAX_BATCH_SIZE;
         const bool small_batch = ncols <= slice_all;
-        // GGML_SYCL_MMVQ_SLICE_DEBUG=1 (diagnostic, 18 Nov 2026): the first 40 MUL_MAT calls with 9 or more columns that
+        // GGML_SYCL_MMVQ_SLICE_DEBUG=1 (diagnostic, 18 Nov 2026): the DISTINCT (dst name, cols, src0 type, rows) MUL_MAT calls (at most 400) with 9 or more columns that
         // reach this point, with every term of the slice condition below (which batches take or miss the slices)
         static const bool slice_dbg = [] { const char * e = getenv("GGML_SYCL_MMVQ_SLICE_DEBUG"); return e && atoi(e) != 0; }();
         if (slice_dbg && ncols >= 9 && dst->op == GGML_OP_MUL_MAT) {
-            static std::atomic<int> said_dbg{0};
-            if (said_dbg.fetch_add(1) < 40) {
+            // only DISTINCT shape keys (dst name, cols, src0 type, src0 rows), at most 400 lines: the 23-column warm-up
+            // batches used up the first 40 lines, request-time wide batches did not show
+            static std::mutex                 dbg_mx;
+            static std::set<std::string>      dbg_seen;
+            bool                              dbg_new = false;
+            {
+                std::lock_guard<std::mutex> lk(dbg_mx);
+                if (dbg_seen.size() < 400) {
+                    dbg_new = dbg_seen.insert(std::string(dst->name) + "|" + std::to_string(ncols) + "|" + ggml_type_name(src0->type) + "|" +
+                                              std::to_string(src0->ne[1])).second;
+                }
+            }
+            if (dbg_new) {
                 fprintf(stderr, "[sycl] GGML_SYCL_MMVQ_SLICE_DEBUG: %s src0 %s [%lld x %lld] src1 %s cols=%lld dst %s: slice_on=%d split_buf=%d quant=%d "
                         "contig=%d/%d ne23=%lld/%lld slice_all=%lld slice_max=%lld f16_bytes=%lld slice_min=%lld\n",
                         dst->name, ggml_type_name(src0->type), (long long) src0->ne[0], (long long) src0->ne[1], ggml_type_name(src1->type),
