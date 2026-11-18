@@ -2108,7 +2108,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         // shared memory and chained heads keep the host rows
         // (LLAMA_MTP_MERGE=1 defers host rows, so it keeps them on the host: the device-row path is not combined with it)
-        if (!is_mem_shared && !chain_heads && !merge_on) {
+        // LLAMA_MTP_DEV_ROWS=0 keeps the hidden rows on the host (default: on the device, as upstream).
+        // Ryzen AI Max+ APU, Radeon + Arc Pro B65 dense split, 18 Nov 2026: the device rows cost ~1.7 % of generation speed there.
+        static const bool dev_rows_env = [] { const char * e = getenv("LLAMA_MTP_DEV_ROWS"); return !e || atoi(e) != 0; }();
+        if (!is_mem_shared && !chain_heads && !merge_on && dev_rows_env) {
             dev_rows = llama_set_embeddings_nextn_dev(ctx_tgt, true) && llama_set_ctx_state_src(ctx_dft, ctx_tgt);
             if (!dev_rows) {
                 llama_set_ctx_state_src(ctx_dft, nullptr);

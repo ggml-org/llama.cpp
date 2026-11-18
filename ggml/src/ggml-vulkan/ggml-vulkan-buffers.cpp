@@ -958,7 +958,10 @@ void ggml_vk_buffer_write_n(const vk_buffer_region * regions, size_t n) {
         if (r.size == 0) {
             continue;
         }
-        if (r.buf->memory_property_flags & vk::MemoryPropertyFlagBits::eHostVisible) {
+        // same rule as ggml_vk_buffer_write_2d: with GGML_VK_BAR_WRITE=0, writes above 64 KiB to host-visible memory of a
+        // discrete GPU go through the staging buffer + copyBuffer below, not a CPU memcpy through the BAR
+        static const bool bar_write = [] { const char * e = getenv("GGML_VK_BAR_WRITE"); return !e || atoi(e) != 0; }();
+        if ((r.buf->memory_property_flags & vk::MemoryPropertyFlagBits::eHostVisible) && (bar_write || r.buf->device->uma || r.size <= 65536)) {
             GGML_ASSERT(r.buf->memory_property_flags & vk::MemoryPropertyFlagBits::eHostCoherent);
             memcpy((uint8_t *) r.buf->ptr + r.offset, r.host, r.size);
             continue;
