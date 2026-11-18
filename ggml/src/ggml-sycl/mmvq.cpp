@@ -3879,8 +3879,10 @@ static void mul_mat_vec_moe_gemv(const char * __restrict__ vx, const char * __re
     const int     e   = ids[(size_t) tok * ids_tok_stride + k];
 
     float acc = 0.0f;
-    if (valid) {
-        const block_t *    x = (const block_t *) (vx + (size_t) e * expert_stride + (size_t) row * row_stride);
+    // e == -1: skipped slot (no expert), the dst row is written as 0 like ggml-cpu and upstream's kernels do;
+    // the whole work-group takes this branch, so the sub-group reduction below stays uniform
+    if (valid && e >= 0) {
+        const block_t *    x =(const block_t *) (vx + (size_t) e * expert_stride + (size_t) row * row_stride);
         const block_q8_1 * y = (const block_q8_1 *) (vy + (size_t) tok * y_tok_stride + (size_t) k * y_row_stride);
 #pragma unroll 4
         for (int sb = s; sb < nsb; sb += S) {
@@ -3960,8 +3962,8 @@ static void mul_mat_vec_moe_q8w_tokens(const char * __restrict__ vx, const char 
     const int  e     = ids[(size_t) tok * ids_tok_stride + k];
 
     float acc = 0.0f;
-    if (valid) {
-        const uint64_t *   x = (const uint64_t *) (vx + (size_t) e * expert_stride + (size_t) row * row_stride);
+    if (valid && e >= 0) {  // e == -1: skipped slot, the dst row is written as 0
+        const uint64_t *   x =(const uint64_t *) (vx + (size_t) e * expert_stride + (size_t) row * row_stride);
         const block_q8_1 * y = (const block_q8_1 *) (vy + (size_t) tok * y_tok_stride + (size_t) k * y_row_stride);
         for (int g = s; g < ngr; g += S) {
             uint32_t w[34];
@@ -5195,6 +5197,13 @@ static void mul_mat_vec_q4k_moe_reorder_dedup(const void * __restrict__ vx_base,
     const int tok = item_ct1.get_group(0);
     const int k   = item_ct1.get_group(1);
     const int e   = ids[tok * its + k];
+    if (e < 0) {  // skipped slot (id -1): no expert, its own dst row is 0; e is uniform over the work-group
+        const int row0 = item_ct1.get_group(2) * item_ct1.get_local_range(1) + item_ct1.get_local_id(1);
+        if (row0 < nrows && item_ct1.get_sub_group().leader()) {
+            ((float *) ((char *) dst_base + (size_t) tok * dst_tok_stride + (size_t) k * dst_row_stride))[row0] = 0.0f;
+        }
+        return;
+    }
     int       kt[MAXT], kk[MAXT];
     if (!moe_dedup_chunk_sg<MAXT>(item_ct1.get_sub_group(), ids, its, n_used, ntok, tok, e, kt, kk)) {
         return;
@@ -5259,6 +5268,13 @@ static void mul_mat_vec_moe_gemv_dedup(const char * __restrict__ vx, const char 
     const int tok = kg / n_used;
     const int k   = kg % n_used;
     const int e   = ids[tok * its + k];
+    if (e < 0) {  // skipped slot (id -1): no expert, its own dst row is 0; e is uniform over the work-group
+        const int gid0 = it.get_global_id(1);
+        if (gid0 / S < nrows && gid0 % S == 0) {
+            ((float *) ((char *) dst + (size_t) tok * dst_tok_stride + (size_t) k * dst_row_stride))[gid0 / S] = 0.0f;
+        }
+        return;
+    }
     int       kt[MAXT], kk[MAXT];
     if (!moe_dedup_chunk_sg<MAXT>(it.get_sub_group(), ids, its, n_used, ntok, tok, e, kt, kk)) {
         return;
