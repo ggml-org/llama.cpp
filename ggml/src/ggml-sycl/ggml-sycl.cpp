@@ -8645,6 +8645,7 @@ static bool ewd_op_of(const ggml_tensor * t, int32_t & op, float & p0, float & p
         case GGML_OP_SQR: op = EWD_SQR; return true;
         case GGML_OP_SQRT: op = EWD_SQRT; return true;
         case GGML_OP_CONT:
+        case GGML_OP_CPY:
         case GGML_OP_REPEAT: op = EWD_COPY; return true;
         case GGML_OP_UNARY:
             switch (ggml_get_unary_op(t)) {
@@ -8681,7 +8682,7 @@ static bool ewd_node_ok(const ggml_tensor * t, int64_t max_el) {
             return false;
         }
     }
-    if (t->op == GGML_OP_CONT) {
+    if (t->op == GGML_OP_CONT || t->op == GGML_OP_CPY) {
         if (ggml_nelements(t->src[0]) != ggml_nelements(t)) {
             return false;
         }
@@ -8763,7 +8764,7 @@ struct ewd_builder {
             ewd_opnd & O = P.o[k];
             O = {};
             O.child = -1;
-            O.lin = (t->op == GGML_OP_CONT && !ggml_are_same_shape(t, x)) ? 1 : 0;
+            O.lin = ((t->op == GGML_OP_CONT || t->op == GGML_OP_CPY) && !ggml_are_same_shape(t, x)) ? 1 : 0;
             for (int d = 0; d < 3; ++d) {
                 O.lne[d] = (int32_t) x->ne[d];
                 O.nb[d]  = (int64_t) x->nb[d];
@@ -9284,6 +9285,31 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
             const int ew_skip = ggml_sycl_ew_fused(*sycl_ctx, cgraph, i);
             if (ew_skip > 0) {
                 i += ew_skip;
+                continue;
+            }
+        }
+        if (node->op == GGML_OP_RMS_NORM) {
+            static const bool rs_on = [] { const char * e = getenv("GGML_SYCL_RMS_SCALE"); return e && atoi(e) != 0; }();
+            const int     j  = rs_on ? ggml_sycl_next_launch(cgraph, i) : -1;
+            ggml_tensor * n1 = j >= 0 ? cgraph->nodes[j] : nullptr;
+            if (n1 && n1->op == GGML_OP_SCALE && n1->src[0] == node && ggml_node_has_n_uses(cgraph, i, 1) &&
+                node->type == GGML_TYPE_F32 && n1->type == GGML_TYPE_F32 && node->src[0]->type == GGML_TYPE_F32 &&
+                ggml_are_same_shape(node, n1) && ggml_is_contiguous(n1) && node->ne[0] < 1024 &&
+                node->src[0]->nb[0] == sizeof(float)) {
+                ggml_sycl_op_rms_norm_scale(*sycl_ctx, node, n1);
+                i = j;
+                continue;
+            }
+        }
+        if (node->op == GGML_OP_SSM_CONV) {
+            static const bool sc_on = [] { const char * e = getenv("GGML_SYCL_SSM_CONV_SILU"); return e && atoi(e) != 0; }();
+            const int     j  = sc_on ? ggml_sycl_next_launch(cgraph, i) : -1;
+            ggml_tensor * n1 = j >= 0 ? cgraph->nodes[j] : nullptr;
+            if (n1 && n1->op == GGML_OP_UNARY && ggml_get_unary_op(n1) == GGML_UNARY_OP_SILU && n1->src[0] == node &&
+                ggml_node_has_n_uses(cgraph, i, 1) && ggml_are_same_shape(node, n1) && ggml_is_contiguous(n1) &&
+                ggml_is_contiguous(node) && n1->type == GGML_TYPE_F32) {
+                ggml_sycl_ssm_conv_silu(*sycl_ctx, node, n1);
+                i = j;
                 continue;
             }
         }

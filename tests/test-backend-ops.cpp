@@ -4215,6 +4215,39 @@ struct test_ew_chain : public test_case {
     }
 };
 
+
+// FUSE_PAIR (18 Nov 2026): SSM_CONV -> SILU (mode 0) and RMS_NORM -> SCALE on a head view (mode 1), as in Flash Next
+struct test_fuse_pair : public test_case {
+    const int     mode;
+    const int64_t n;
+    const int64_t t;
+
+    std::string op_desc(ggml_tensor * t) override { GGML_UNUSED(t); return "FUSE_PAIR"; }
+    bool run_whole_graph() override { return true; }
+    std::string vars() override { return VARS_TO_STR3(mode, n, t); }
+    test_fuse_pair(int mode = 0, int64_t n = 256, int64_t t = 1) : mode(mode), n(n), t(t) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * out;
+        if (mode == 0) {
+            const int64_t d_conv = 4;
+            ggml_tensor * sx = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, d_conv - 1 + t, n, 1);
+            ggml_tensor * c  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d_conv, n);
+            ggml_set_param(sx); ggml_set_param(c);
+            out = ggml_silu(ctx, ggml_ssm_conv(ctx, ggml_abs(ctx, sx), c));
+        } else {
+            // x: [n_heads * 128 + extra, t]; the head view [128, 16, t] starts inside a row, as q_conv in the model
+            ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, t);
+            ggml_set_param(x);
+            ggml_tensor * y = ggml_abs(ctx, x);
+            ggml_tensor * v = ggml_view_3d(ctx, y, 128, 16, t, 128 * sizeof(float), y->nb[1], 0);
+            out = ggml_scale_bias(ctx, ggml_rms_norm(ctx, v, 1e-6f), 0.0883883f, 0.0f);
+        }
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 struct test_rms_norm_mul_add : public test_case {
     const ggml_type type;
     const std::array<int64_t, 4> ne;
@@ -11889,6 +11922,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_rms_norm_mul_add(GGML_TYPE_BF16, { 1536, 1, 1, 1 }, 1e-6f, false, false, true, false, false, GGML_TYPE_F32));
     // the ADD operand is the BF16 input itself, added in place
     test_cases.emplace_back(new test_rms_norm_mul_add(GGML_TYPE_BF16, { 1536, 1, 1, 1 }, 1e-6f, false, false, false, true, false, GGML_TYPE_F32));
+    for (int64_t tt : { 1, 2, 5 }) {
+        test_cases.emplace_back(new test_fuse_pair(0, 256, tt));
+        test_cases.emplace_back(new test_fuse_pair(0, 10240, tt));
+        test_cases.emplace_back(new test_fuse_pair(1, 2048, tt));
+        test_cases.emplace_back(new test_fuse_pair(1, 10240, tt));
+    }
     for (int mode = 0; mode < 5; ++mode) {
         for (int64_t tt : { 1, 2, 5 }) {
             test_cases.emplace_back(new test_ew_chain(mode, 256, tt));
