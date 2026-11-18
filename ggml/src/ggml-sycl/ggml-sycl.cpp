@@ -9723,8 +9723,14 @@ static void sycl_prof_dump_locked(uint64_t now) {
 }
 // GGML_SYCL_HANG_SEC=S (debug, 17 Nov 2026): serialize like PROF=2 and report a node group whose wait passes S seconds
 #include <atomic>
-struct sycl_hang_rec { std::mutex mx; uint64_t t0 = 0; std::string what; bool told = false; };
-static sycl_hang_rec g_sycl_hang[16];
+// One record per backend context, not per device: two contexts can share a card (the main model's layers and the MTP draft
+// on the same B70), and a record per device lost a stuck wait as soon as the other context armed or finished its own.
+struct sycl_hang_rec { int device = 0; uint64_t t0 = 0; std::string what; bool told = false; };
+struct sycl_hang_node { char op[24]; char name[GGML_MAX_NAME]; int64_t ne[4]; };
+static std::mutex                                       g_sycl_hang_mx;
+static std::unordered_map<const void *, sycl_hang_rec>  g_sycl_hang;
+static sycl_hang_node                                   g_sycl_hang_ring[16][8];  // the last 8 nodes armed on each device
+static uint64_t                                         g_sycl_hang_ring_n[16];
 static double sycl_hang_sec() {
     static const double s = getenv("GGML_SYCL_HANG_SEC") ? atof(getenv("GGML_SYCL_HANG_SEC")) : 0.0;
     return s;
@@ -9735,13 +9741,23 @@ static void sycl_hang_watchdog_start() {
         std::thread([] {
             for (;;) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(500));
+                std::lock_guard<std::mutex> lk(g_sycl_hang_mx);
+                // the time is read under the lock and subtracted signed: a record armed after a time read outside the lock made
+                // (now - t0) wrap to 18446744073.7 s at start-up
                 const uint64_t now = sycl_prof_now();
-                for (int d = 0; d < 16; d++) {
-                    std::lock_guard<std::mutex> lk(g_sycl_hang[d].mx);
-                    auto & r = g_sycl_hang[d];
-                    if (r.t0 != 0 && !r.told && (now - r.t0) / 1e9 > sycl_hang_sec()) {
+                for (auto & kv : g_sycl_hang) {
+                    auto & r = kv.second;
+                    const double waited = r.t0 == 0 ? 0.0 : std::max(0.0, (double) ((int64_t) now - (int64_t) r.t0) / 1e9);
+                    if (r.t0 != 0 && !r.told && waited > sycl_hang_sec()) {
                         r.told = true;
-                        fprintf(stderr, "[hang] device %d: waiting %.1f s on %s\n", d, (now - r.t0) / 1e9, r.what.c_str());
+                        const int d = r.device & 15;
+                        fprintf(stderr, "[hang] device %d: waiting %.1f s on %s\n", r.device, waited, r.what.c_str());
+                        const uint64_t n = g_sycl_hang_ring_n[d];
+                        for (uint64_t i = n > 8 ? n - 8 : 0; i < n; i++) {
+                            const sycl_hang_node & h = g_sycl_hang_ring[d][i % 8];
+                            fprintf(stderr, "[hang]   device %d node #%llu (oldest first, the newest is the last armed): %s %s [%lld,%lld,%lld,%lld]\n", r.device, (unsigned long long) i,
+                                    h.op, h.name, (long long) h.ne[0], (long long) h.ne[1], (long long) h.ne[2], (long long) h.ne[3]);
+                        }
                         fflush(stderr);
                     }
                 }
@@ -9758,14 +9774,25 @@ struct sycl_prof_guard {
             sycl_hang_watchdog_start();
             const int d = ctx->device & 15;
             {
-                char w[400];
-                const ggml_tensor * a = node->src[0]; const ggml_tensor * b = node->src[1];
-                snprintf(w, sizeof(w), "%s %s [%lld,%lld,%lld,%lld] a=%s %s[%lld,%lld,%lld] b=%s %s[%lld,%lld,%lld]", ggml_op_desc(node), node->name,
-                         (long long) node->ne[0], (long long) node->ne[1], (long long) node->ne[2], (long long) node->ne[3],
-                         a ? a->name : "-", a ? ggml_type_name(a->type) : "-", a ? (long long) a->ne[0] : 0, a ? (long long) a->ne[1] : 0, a ? (long long) a->ne[2] : 0,
-                         b ? b->name : "-", b ? ggml_type_name(b->type) : "-", b ? (long long) b->ne[0] : 0, b ? (long long) b->ne[1] : 0, b ? (long long) b->ne[2] : 0);
-                std::lock_guard<std::mutex> lk(g_sycl_hang[d].mx);
-                g_sycl_hang[d].t0 = sycl_prof_now(); g_sycl_hang[d].what = w; g_sycl_hang[d].told = false;
+                // op, dst name and shape, then every source: name, type, shape
+                std::string w = std::string(ggml_op_desc(node)) + " " + node->name + " " + ggml_type_name(node->type) + " [" +
+                                std::to_string(node->ne[0]) + "," + std::to_string(node->ne[1]) + "," + std::to_string(node->ne[2]) + "," + std::to_string(node->ne[3]) + "]";
+                for (int i = 0; i < GGML_MAX_SRC; i++) {
+                    const ggml_tensor * s = node->src[i];
+                    if (!s) {
+                        continue;
+                    }
+                    w += std::string(" src") + std::to_string(i) + "=" + s->name + " " + ggml_type_name(s->type) + "[" + std::to_string(s->ne[0]) + "," +
+                         std::to_string(s->ne[1]) + "," + std::to_string(s->ne[2]) + "," + std::to_string(s->ne[3]) + "]";
+                }
+                std::lock_guard<std::mutex> lk(g_sycl_hang_mx);
+                sycl_hang_node & h = g_sycl_hang_ring[d][g_sycl_hang_ring_n[d]++ % 8];
+                snprintf(h.op, sizeof(h.op), "%s", ggml_op_desc(node));
+                snprintf(h.name, sizeof(h.name), "%s", node->name);
+                for (int i = 0; i < 4; i++) { h.ne[i] = node->ne[i]; }
+                sycl_hang_rec & r = g_sycl_hang[ctx];
+                r.device = ctx->device;
+                r.t0 = sycl_prof_now(); r.what = std::move(w); r.told = false;
             }
     }
     ~sycl_prof_guard() {
@@ -9774,11 +9801,13 @@ struct sycl_prof_guard {
             const int d = ctx->device & 15;
             try { ctx->stream()->wait(); } catch (...) {}
             {
-                std::lock_guard<std::mutex> lk(g_sycl_hang[d].mx);
-                if (g_sycl_hang[d].told) {
-                    fprintf(stderr, "[hang] device %d: the wait ended after %.1f s\n", d, (sycl_prof_now() - g_sycl_hang[d].t0) / 1e9);
+                std::lock_guard<std::mutex> lk(g_sycl_hang_mx);
+                sycl_hang_rec & r = g_sycl_hang[ctx];
+                if (r.told) {
+                    fprintf(stderr, "[hang] device %d: the wait ended after %.1f s\n", d,
+                            std::max(0.0, (double) ((int64_t) sycl_prof_now() - (int64_t) r.t0) / 1e9));
                 }
-                g_sycl_hang[d].t0 = 0;
+                r.t0 = 0; r.told = false; r.what.clear();   // the next wait is reported afresh
             }
             if (sycl_prof_mode() == 0) return;
         }
