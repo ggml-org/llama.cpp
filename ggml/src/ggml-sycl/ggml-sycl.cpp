@@ -5455,8 +5455,57 @@ static void launch_mul_mat_f32_gemv_rc(const float * x, const float * y, float *
         });
 }
 
+// GGML_SYCL_F32_GEMV_SG (18 Nov 2026): one 16-lane sub-group per row, float4 loads, 4 rows per work-group, one column
+static void launch_mul_mat_f32_gemv_sg(const float * x, const float * y, float * dst, int ncols_x, int nrows,
+                                       dpct::queue_ptr stream) {
+    constexpr int RPW = 4;
+    const int     ngroups = (nrows + RPW - 1) / RPW;
+    stream->parallel_for(
+        sycl::nd_range<1>(sycl::range<1>((size_t) ngroups * RPW * 16), sycl::range<1>(RPW * 16)),
+        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+            const auto sg   = it.get_sub_group();
+            const int  row  = it.get_group(0) * RPW + (int) sg.get_group_linear_id();
+            const int  lane = (int) sg.get_local_linear_id();
+            if (row >= nrows) {
+                return;
+            }
+            const sycl::float4 * xr = (const sycl::float4 *) (x + (size_t) row * ncols_x);
+            const sycl::float4 * yv = (const sycl::float4 *) y;
+            const int            n4 = ncols_x / 4;
+            float                acc = 0.0f;
+            for (int k = lane; k < n4; k += 16) {
+                const sycl::float4 a = xr[k];
+                const sycl::float4 b = yv[k];
+                acc += a.x() * b.x() + a.y() * b.y() + a.z() * b.z() + a.w() * b.w();
+            }
+            acc = sycl::reduce_over_group(sg, acc, sycl::plus<float>());
+            if (lane == 0) {
+                dst[row] = acc;
+            }
+        });
+}
+
 static bool ggml_sycl_mul_mat_f32_gemv(ggml_backend_sycl_context & ctx, const ggml_tensor * src0,
                                        const ggml_tensor * src1, ggml_tensor * dst) {
+    {
+        static const int sg_mode = [] { const char * e = getenv("GGML_SYCL_F32_GEMV_SG"); return e ? atoi(e) : 0; }();
+        if (sg_mode > 0 && dst->op == GGML_OP_MUL_MAT && src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 &&
+            dst->type == GGML_TYPE_F32 && src1->ne[1] * src1->ne[2] * src1->ne[3] == 1 && src0->ne[2] == 1 &&
+            src0->ne[3] == 1 && (src0->ne[1] >= 128 || (sg_mode >= 2 && src0->ne[1] >= 16)) &&
+            src0->ne[1] <= INT_MAX && src0->ne[0] <= INT_MAX && src0->ne[0] % 4 == 0 &&
+            !ggml_backend_buffer_is_sycl_split(src0->buffer) && ggml_is_contiguous(src0) && ggml_is_contiguous(src1) &&
+            ggml_is_contiguous(dst) && ((uintptr_t) src0->data % 16) == 0 && ((uintptr_t) src1->data % 16) == 0) {
+            static bool told = false;
+            if (!told) {
+                told = true;
+                fprintf(stderr, "[sycl] GGML_SYCL_F32_GEMV_SG: in use (first: %s, k=%lld rows=%lld)\n", dst->name,
+                        (long long) src0->ne[0], (long long) src0->ne[1]);
+            }
+            launch_mul_mat_f32_gemv_sg((const float *) src0->data, (const float *) src1->data, (float *) dst->data,
+                                       (int) src0->ne[0], (int) src0->ne[1], ctx.stream());
+            return true;
+        }
+    }
     static const int rc_mode = [] {
         const char * e = getenv("GGML_SYCL_F32_GEMV_RC");
         return e ? atoi(e) : 0;
