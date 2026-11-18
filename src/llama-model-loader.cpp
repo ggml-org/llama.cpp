@@ -1211,7 +1211,8 @@ bool llama_model_loader::lazy_read::add(const std::string & name, const ggml_ten
 // declared in llama-model.h, which this file does not include
 const std::vector<std::pair<std::string, ggml_tensor *>> & llama_internal_get_tensor_map(const llama_model * model);
 
-struct ggml_tensor * llama_model_loader::borrow_shared_tensor(const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne) {
+struct ggml_tensor * llama_model_loader::borrow_shared_tensor(const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags,
+        bool * borrows_without_target) {
     // only the tensors a draft head is allowed to leave out, checked first so no other
     // tensor in any model costs a metadata lookup
     if (tn.tensor != LLM_TENSOR_TOKEN_EMBD && tn.tensor != LLM_TENSOR_OUTPUT && tn.tensor != LLM_TENSOR_OUTPUT_NORM) {
@@ -1234,6 +1235,12 @@ struct ggml_tensor * llama_model_loader::borrow_shared_tensor(const LLM_TN_IMPL 
     }
 
     if (model_shared == nullptr) {
+        // the fit opens the draft alone to price it; throwing there only makes it budget
+        // nothing for the draft, so report the borrow and let the caller stand a shape in
+        if (no_alloc && borrows_without_target != nullptr) {
+            *borrows_without_target = true;
+            return nullptr;
+        }
         throw std::runtime_error(format("%s: this model is a draft head without its own '%s'; "
                     "load it as a draft of its target model, not on its own", __func__, name.c_str()));
     }
@@ -1246,6 +1253,10 @@ struct ggml_tensor * llama_model_loader::borrow_shared_tensor(const LLM_TN_IMPL 
         }
     }
     if (src == nullptr) {
+        // e.g. a target with tied embeddings has no output.weight: the arch falls back to token_embd
+        if (flags & TENSOR_NOT_REQUIRED) {
+            return nullptr;
+        }
         throw std::runtime_error(format("%s: draft needs tensor '%s' from the target, which does not have it",
                     __func__, name.c_str()));
     }
@@ -1495,8 +1506,37 @@ struct ggml_tensor * llama_model_loader::create_tensor(
 
     // must run before check_tensor_dims: the tensor is absent from this file by design, and for
     // the lm head it must also win over the arch fallback that ties the head to token_embd
-    if (ggml_tensor * shared = borrow_shared_tensor(tn, ne)) {
+    bool borrows_without_target = false;
+    if (ggml_tensor * shared = borrow_shared_tensor(tn, ne, flags, &borrows_without_target)) {
         return shared;
+    }
+    if (borrows_without_target) {
+        // measurement load (no_alloc, no target): shape only, on CPU. the graph needs the
+        // dimensions to reserve, but the bytes are the target's and are counted in its own
+        // measurement, so charging them to a device would over-budget the draft
+        ggml_type type = GGML_TYPE_F32;
+        const int64_t tid_shared = gguf_find_tensor(metadata, tn.str().c_str());
+        if (tid_shared != -1) {
+            type = gguf_get_tensor_type(metadata, tid_shared);
+        }
+        ggml_tensor t_shared;
+        memset(&t_shared, 0, sizeof(ggml_tensor));
+        t_shared.type = type;
+        for (size_t dim = 0; dim < GGML_MAX_DIMS; dim++) {
+            t_shared.ne[dim] = dim < ne.size() ? ne.begin()[dim] : 1;
+            GGML_ASSERT(t_shared.ne[dim] >= 1);
+            if (dim == 0) {
+                t_shared.nb[dim] = ggml_type_size(type);
+            } else if (dim == 1) {
+                t_shared.nb[dim] = ggml_row_size(type, t_shared.ne[dim-1]);
+            } else {
+                t_shared.nb[dim] = t_shared.nb[dim-1]*t_shared.ne[dim-1];
+            }
+        }
+        ggml_set_name(&t_shared, tn.str().c_str());
+        ggml_tensor * ret = ggml_dup_tensor(ctx_for_buft(ggml_backend_cpu_buffer_type()), &t_shared);
+        ggml_set_name(ret, tn.str().c_str());
+        return ret;
     }
 
     LLAMA_LOG_DEBUG("%s: loading tensor %s\n", __func__, tn.str().c_str());
