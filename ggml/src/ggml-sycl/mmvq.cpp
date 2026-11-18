@@ -2356,7 +2356,14 @@ void ggml_sycl_op_mul_mat_vec_q(ggml_backend_sycl_context & ctx, const ggml_tens
                             src1_ncols, stride_col_y_bytes, stride_col_dst, stream);
                         return;
                     } else if (src1_ncols == 1 && ggml_sycl_q8_0_splitrow_ok(src0_dd_i, src1_ddq_i_bs, ne00, row_diff)) {
-                        reorder_mul_mat_vec_q8_0_q8_1_splitrow<128>(src0_dd_i, src1_ddq_i_bs, dst_dd_i_bs, ne00, row_diff, stream);
+                        static const int srwg = [] { const char * e = getenv("GGML_SYCL_Q8_0_SPLITROW_WG"); return e ? atoi(e) : 128; }();
+                        if (srwg == 64) {
+                            reorder_mul_mat_vec_q8_0_q8_1_splitrow<64>(src0_dd_i, src1_ddq_i_bs, dst_dd_i_bs, ne00, row_diff, stream);
+                        } else if (srwg == 256) {
+                            reorder_mul_mat_vec_q8_0_q8_1_splitrow<256>(src0_dd_i, src1_ddq_i_bs, dst_dd_i_bs, ne00, row_diff, stream);
+                        } else {
+                            reorder_mul_mat_vec_q8_0_q8_1_splitrow<128>(src0_dd_i, src1_ddq_i_bs, dst_dd_i_bs, ne00, row_diff, stream);
+                        }
                     } else {
                         GGML_SYCL_DEBUG("Calling reorder_mul_mat_vec_q8_0_q8_1_sycl\n");
                         reorder_mul_mat_vec_q8_0_q8_1_sycl(src0_dd_i, src1_ddq_i_bs, dst_dd_i_bs, ne00, row_diff, stream);
