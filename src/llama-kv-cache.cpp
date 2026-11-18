@@ -477,7 +477,7 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
             static bool seq_rm_verify_logged = false;
             if (!seq_rm_verify_logged) {
                 seq_rm_verify_logged = true;
-                LLAMA_LOG_INFO("%s: seq_rm verify active (LLAMA_KV_SEQ_RM_VERIFY=1: every seq_rm is checked against a full scan)\n", __func__);
+                LLAMA_LOG_WARN("%s: seq_rm verify active (LLAMA_KV_SEQ_RM_VERIFY=1: every seq_rm is checked against a full scan)\n", __func__);
             }
 
             std::vector<uint32_t> want;

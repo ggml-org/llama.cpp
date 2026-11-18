@@ -4155,7 +4155,12 @@ void llm_graph_context::build_conv_state_store(
     //   2: one host-filled graph input per graph (the scheduler copies it into each split that reads it: one extra input
     //     per store view, and a blocking host copy per split)
     //   0: an arange + scale_bias + cast chain at each store (upstream)
-    static const int shared_rows = [] { const char * e = getenv("LLAMA_CONV_STATE_SHARED_ROWS"); return e == nullptr ? 1 : atoi(e); }();
+    static const int shared_rows_env = [] { const char * e = getenv("LLAMA_CONV_STATE_SHARED_ROWS"); return e == nullptr ? 1 : atoi(e); }();
+    // LLAMA_CONV_STATE_CHAIN_MIN_TOKENS=N (default 512, 0 = never): in the default mode a graph of N or more tokens (prompt
+    // batches) builds the upstream chain instead: on the B65 GATED_DELTA_NET ran 28 % slower per call on 2048-token batches
+    // with the constant (cause not found), while single-token graphs are faster with it
+    static const int chain_min_tokens = [] { const char * e = getenv("LLAMA_CONV_STATE_CHAIN_MIN_TOKENS"); return e == nullptr ? 512 : atoi(e); }();
+    const int shared_rows = (shared_rows_env == 1 && chain_min_tokens > 0 && (int64_t) ubatch.n_tokens >= chain_min_tokens) ? 0 : shared_rows_env;
 
     ggml_tensor * s_slot_rev = nullptr;
     if (shared_rows != 0 && shared_rows != 2) {
