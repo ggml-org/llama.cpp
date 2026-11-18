@@ -5328,6 +5328,13 @@ static void opt_for_reorder_id(ggml_backend_sycl_context * ctx, const ggml_tenso
     if (no_reorder) {
         return;
     }
+    // GGML_SYCL_MMID_NO_REORDER_Q8=1 (local, opt-in): keep only the Q8_0 expert tensors in their file layout, so the
+    // q8_0 tiled MoE kernel / GGML_SYCL_MOE_Q8_WIDE / GGML_SYCL_MOE_Q8_ALIGNED stay reachable (a reordered Q8_0 expert
+    // matrix cannot use them) while every other type keeps the reorder. Default unset: Q8_0 is reordered.
+    static const bool no_reorder_q8 = [] { const char * e = getenv("GGML_SYCL_MMID_NO_REORDER_Q8"); return e && atoi(e) != 0; }();
+    if (no_reorder_q8 && src0->type == GGML_TYPE_Q8_0) {
+        return;
+    }
     if (src0->type != GGML_TYPE_Q8_0 && src0->type != GGML_TYPE_Q3_K && src0->type != GGML_TYPE_Q4_K &&
         src0->type != GGML_TYPE_Q5_K && src0->type != GGML_TYPE_Q6_K && src0->type != GGML_TYPE_MXFP4) {
         return;
