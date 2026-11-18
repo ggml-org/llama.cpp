@@ -847,6 +847,13 @@ static int llama_lockstep_max() {
 }
 
 void llama_context::ls_swap() {
+    // the second bundle's graph results are created on first use: sched_reserve() resets every entry of
+    // gf_res_prev without a null check (upstream pre-allocates them in the constructor since #32089)
+    for (auto & res : gf_res_prev_alt) {
+        if (!res) {
+            res = std::make_unique<llm_graph_result>(graph_max_nodes());
+        }
+    }
     std::swap(sched, sched_alt);
     std::swap(gf_res_prev, gf_res_prev_alt);
     std::swap(gf_res_prev_active, gf_res_prev_active_alt);
