@@ -952,6 +952,13 @@ void launch_fattn(
     const int id  = ggml_sycl_get_device();
     const int nsm = ggml_sycl_info().devices[id].nsm;
 
+    // GGML_SYCL_FA_CHECK=1: checks before anything is launched; fa_check_grid is the grid it predicts
+    int64_t fa_check_grid[3] = { 0, 0, 0 };
+    if (g_ggml_sycl_fa_check) {
+        const ggml_sycl_fa_check_launch fa_check_lp = { ncols1, ncols2, nbatch_fa, need_f16_K, need_f16_V, stream_k };
+        ggml_sycl_fa_check(dst, &fa_check_lp, fa_check_grid);
+    }
+
     const ggml_sycl_fattn_extra  extra = ggml_sycl_fattn_get_extra(dst);
     ggml_sycl_pool_alloc<int>    KV_max(pool);
     ggml_sycl_pool_alloc<float>  dst_tmp(pool);
@@ -1152,6 +1159,10 @@ void launch_fattn(
     const sycl::uint3 ne01 = init_fastdiv_values(Q->ne[1]);
 
     GGML_ASSERT(block_dim.x % warp_size == 0);
+
+    if (g_ggml_sycl_fa_check) {
+        ggml_sycl_fa_check_grid(dst, fa_check_grid, blocks_num.x, blocks_num.y, blocks_num.z);
+    }
 
     lauch_kernel<fattn_kernel, warp_size, use_large_grf>(
         blocks_num, block_dim, main_stream, (unsigned int) nbytes_shared, (const char *) Q->data, K_data, V_data,
