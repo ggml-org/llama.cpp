@@ -4199,6 +4199,21 @@ struct test_ew_chain : public test_case {
             ggml_set_param(x); ggml_set_param(bi); ggml_set_param(a); ggml_set_param(z); ggml_set_param(c);
             ggml_tensor * d = ggml_mul(ctx, ggml_softplus(ctx, ggml_add(ctx, x, bi)), a);
             out = ggml_add(ctx, c, ggml_mul(ctx, d, ggml_sigmoid(ctx, ggml_neg(ctx, z))));
+        } else if (mode == 5) {  // hc down path: scale then silu
+            ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, t);
+            ggml_set_param(x);
+            out = ggml_silu(ctx, ggml_scale_bias(ctx, ggml_abs(ctx, x), 0.7f, -0.3f));
+        } else if (mode == 6) {  // hc gate + mean: x * sigmoid(z) over 4 streams (views of one reshape), summed, scaled
+            ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4 * n, t);
+            ggml_tensor * z = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4 * n, t);
+            ggml_set_param(x); ggml_set_param(z);
+            ggml_tensor * g = ggml_mul(ctx, ggml_abs(ctx, x), ggml_sigmoid(ctx, ggml_neg(ctx, z)));
+            ggml_tensor * r = ggml_reshape_3d(ctx, g, n, 4, t);
+            ggml_tensor * m = ggml_cont(ctx, ggml_view_2d(ctx, r, n, t, r->nb[2], 0));
+            for (int k = 1; k < 4; ++k) {
+                m = ggml_add(ctx, m, ggml_view_2d(ctx, r, n, t, r->nb[2], k * r->nb[1]));
+            }
+            out = ggml_scale(ctx, m, 0.25f);
         } else {  // mean of 4 streams as views (hc mean) then scale, and a division
             ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n, 4, t);
             ggml_tensor * q = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, t);
@@ -11928,7 +11943,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_fuse_pair(1, 2048, tt));
         test_cases.emplace_back(new test_fuse_pair(1, 10240, tt));
     }
-    for (int mode = 0; mode < 5; ++mode) {
+    for (int mode = 0; mode < 7; ++mode) {
         for (int64_t tt : { 1, 2, 5 }) {
             test_cases.emplace_back(new test_ew_chain(mode, 256, tt));
             test_cases.emplace_back(new test_ew_chain(mode, 2560, tt));
