@@ -342,6 +342,10 @@ void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_tensor * dst
     }
 
     const best_fattn_kernel fk = ggml_sycl_get_best_fattn_kernel(ggml_sycl_get_device(), dst);
+    // GGML_SYCL_FA_CHECK=1: TILE and VEC are checked in launch_fattn, which knows their grid and scratch use
+    if (g_ggml_sycl_fa_check && fk != BEST_FATTN_KERNEL_TILE && fk != BEST_FATTN_KERNEL_VEC) {
+        ggml_sycl_fa_check(dst, nullptr, nullptr);
+    }
     switch (fk) {
         case BEST_FATTN_KERNEL_NONE:
             GGML_ABORT("Not support Flash-Attention");
@@ -495,4 +499,378 @@ ggml_sycl_fattn_extra ggml_sycl_fattn_get_extra(const ggml_tensor * dst) {
 size_t ggml_sycl_flash_attn_ext_get_alloc_size(const ggml_tensor * dst) {
     const ggml_sycl_fattn_extra extra = ggml_sycl_fattn_get_extra(dst);
     return (size_t) (extra.end - (uintptr_t) dst->data);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// GGML_SYCL_FA_CHECK=1 (debug, off by default; read once at backend init into g_ggml_sycl_fa_check).
+// Host-side checks before every FLASH_ATTN_EXT launch, no device work. A broken precondition prints one
+// "[sycl] FA_CHECK FAIL: ..." line and aborts, so the backtrace points at the faulty call and not at a GPU task that
+// never completes. "need" is computed here from what each kernel itself takes (launch_fattn / the oneDNN path), not by
+// ggml_sycl_fattn_get_extra(); "reserved" is the layout get_extra() hands out at run time; "alloc" is what the graph
+// allocator was told when the tensor was initialised (get_alloc_size with data == NULL).
+// ---------------------------------------------------------------------------------------------------------------
+#include <algorithm>
+#include <cstring>
+#include <map>
+#include <mutex>
+#include <set>
+#include <string>
+#include <unordered_map>
+
+namespace {
+
+struct fa_check_state {
+    std::mutex                                                         mx;
+    std::set<std::string>                                              keys;         // distinct shape keys
+    int                                                                n_key_lines    = 0;
+    int                                                                n_stream_lines = 0;
+    int                                                                n_warn_lines   = 0;
+    std::map<std::pair<int, std::string>, int64_t>                     last_nkv;     // (device, node name) -> n_kv
+    std::unordered_map<const ggml_tensor *, std::pair<size_t, size_t>> alloc;        // dst -> {scratch bytes, total bytes}
+};
+
+fa_check_state & fa_st() {
+    static fa_check_state * s = new fa_check_state();  // never destroyed: worker threads may still run at exit
+    return *s;
+}
+
+std::string fa_ne(const ggml_tensor * t) {
+    if (!t) {
+        return "none";
+    }
+    return "[" + std::to_string(t->ne[0]) + "," + std::to_string(t->ne[1]) + "," + std::to_string(t->ne[2]) + "," +
+           std::to_string(t->ne[3]) + "]";
+}
+
+std::string fa_nb(const ggml_tensor * t) {
+    if (!t) {
+        return "none";
+    }
+    return "[" + std::to_string(t->nb[0]) + "," + std::to_string(t->nb[1]) + "," + std::to_string(t->nb[2]) + "," +
+           std::to_string(t->nb[3]) + "]";
+}
+
+const char * fa_path_name(best_fattn_kernel k) {
+    switch (k) {
+        case BEST_FATTN_KERNEL_NONE:   return "NONE";
+        case BEST_FATTN_KERNEL_VEC:    return "VEC";
+        case BEST_FATTN_KERNEL_DPAS:   return "DPAS";
+        case BEST_FATTN_KERNEL_ONEDNN: return "ONEDNN";
+        case BEST_FATTN_KERNEL_TILE:   return "TILE";
+        case BEST_FATTN_KERNEL_MKL:    return "MKL";
+    }
+    return "?";
+}
+
+} // namespace
+
+void ggml_sycl_fa_check_note_alloc(const ggml_tensor * dst) {
+    ggml_tensor tmp = *dst;
+    tmp.data        = nullptr;  // the allocator sizes a node before it has an address
+    const size_t total   = ggml_sycl_flash_attn_ext_get_alloc_size(&tmp);
+    const size_t nbytes  = ggml_nbytes(dst);
+    const size_t scratch = total > nbytes ? total - nbytes : 0;
+    fa_check_state & st = fa_st();
+    std::lock_guard<std::mutex> lk(st.mx);
+    if (st.alloc.size() > 100000) {
+        st.alloc.clear();
+    }
+    st.alloc[dst] = { scratch, total };
+}
+
+void ggml_sycl_fa_check(const ggml_tensor * dst, const ggml_sycl_fa_check_launch * lp, int64_t * grid_out) {
+    const int               device = ggml_sycl_get_device();
+    const best_fattn_kernel fk     = ggml_sycl_get_best_fattn_kernel(device, dst);
+    const char *            path   = fa_path_name(fk);
+
+    const ggml_tensor * Q    = dst->src[0];
+    const ggml_tensor * K    = dst->src[1];
+    const ggml_tensor * V    = dst->src[2];
+    const ggml_tensor * mask = dst->src[3];
+
+    std::string fail;
+    auto add_fail = [&](const std::string & s) { fail += (fail.empty() ? "" : "; ") + s; };
+
+    // 1. dimensions
+    {
+        const ggml_tensor * ts[5]   = { Q, K, V, mask, dst };
+        const char *        names[] = { "Q", "K", "V", "mask", "dst" };
+        for (int t = 0; t < 5; ++t) {
+            if (!ts[t]) {
+                if (t != 3) {
+                    add_fail(std::string(names[t]) + " is null");
+                }
+                continue;
+            }
+            for (int i = 0; i < 4; ++i) {
+                if (ts[t]->ne[i] <= 0) {
+                    add_fail(std::string(names[t]) + "->ne[" + std::to_string(i) + "] = " + std::to_string(ts[t]->ne[i]));
+                }
+            }
+        }
+    }
+    if (!Q || !K || !V) {
+        fprintf(stderr, "[sycl] FA_CHECK FAIL: %s (dst %s)\n", fail.c_str(), dst->name);
+        fflush(stderr);
+        GGML_ABORT("FA_CHECK failed: %s", fail.c_str());
+    }
+    const bool dims_ok = fail.empty();
+    if (K->ne[1] == 0) {
+        add_fail("n_kv == 0");
+    }
+    if (fk == BEST_FATTN_KERNEL_NONE) {
+        add_fail("no flash-attention kernel for this node (the dispatcher would abort)");
+    }
+
+    // 2. scratch: what the kernel takes
+    const bool V_is_K_view = V->view_src && (V->view_src == K || (V->view_src == K->view_src && V->view_offs == K->view_offs));
+    size_t need_Q = 0, need_K = 0, need_V = 0, need_scale = 0, need_out = 0;
+    const bool uses_extra = fk == BEST_FATTN_KERNEL_TILE || fk == BEST_FATTN_KERNEL_VEC || fk == BEST_FATTN_KERNEL_ONEDNN;
+    if (fk == BEST_FATTN_KERNEL_TILE || fk == BEST_FATTN_KERNEL_VEC) {
+        // launch_fattn: an F16 copy of K / V when the kernel wants F16 and the cache is not F16; V reuses K's copy for a K view
+        const bool want_K = lp ? lp->need_f16_K : true;
+        const bool want_V = lp ? lp->need_f16_V : true;
+        need_K = (want_K && K->type != GGML_TYPE_F16) ? (size_t) ggml_nelements(K) * sizeof(sycl::half) : 0;
+        need_V = (want_V && V->type != GGML_TYPE_F16 && !V_is_K_view) ? (size_t) ggml_nelements(V) * sizeof(sycl::half) : 0;
+    } else if (fk == BEST_FATTN_KERNEL_ONEDNN) {
+        // fattn-onednn.cpp: dense F16 Q, a staged K / V unless an F16 cache is bound in place, the scale, the F16 output
+        const size_t hqd = (size_t) Q->ne[2] * Q->ne[1] * K->ne[0] * sizeof(sycl::half);
+        need_Q     = hqd;
+        need_out   = hqd;
+        need_scale = sizeof(sycl::half);
+        if (!ggml_sycl_fattn_onednn_binds_kv(K, V)) {
+            need_K = (size_t) ggml_nelements(K) * sizeof(sycl::half);
+            need_V = (size_t) ggml_nelements(V) * sizeof(sycl::half);
+        }
+    }
+
+    const ggml_sycl_fattn_extra extra = ggml_sycl_fattn_get_extra(dst);
+    const uintptr_t out_end  = (uintptr_t) dst->data + ggml_nbytes(dst);
+    const uintptr_t reserved = extra.end > out_end ? extra.end - out_end : 0;
+
+    struct blk_t { const char * name; size_t need; uintptr_t ptr; };
+    const blk_t blks[5] = { { "Q", need_Q, extra.Q_buffer_ptr },   { "K", need_K, extra.K_buffer_ptr },
+                            { "V", need_V, extra.V_buffer_ptr },   { "scale", need_scale, extra.scale_buffer_ptr },
+                            { "out", need_out, extra.out_buffer_ptr } };
+
+    uintptr_t need_end = out_end;
+    for (const blk_t & b : blks) {
+        if (b.need > 0) {
+            need_end = GGML_PAD(need_end, SYCL_BUFFER_ALIGNMENT);
+            need_end += b.need;
+        }
+    }
+    const size_t need_total = need_end - out_end;
+
+    // each block against the room get_extra() gave it (the next block's start, or the end)
+    std::set<uintptr_t> starts;
+    for (const blk_t & b : blks) {
+        if (b.ptr) {
+            starts.insert(b.ptr);
+        }
+    }
+    starts.insert(extra.end);
+    for (const blk_t & b : blks) {
+        if (b.need == 0) {
+            continue;
+        }
+        if (b.ptr == 0) {
+            if (fk == BEST_FATTN_KERNEL_TILE || fk == BEST_FATTN_KERNEL_VEC) {
+                add_fail(std::string("scratch block ") + b.name + " needs " + std::to_string(b.need) + " bytes but none was reserved");
+            }
+            continue;  // oneDNN falls back to the pool
+        }
+        const auto   nx  = starts.upper_bound(b.ptr);
+        const size_t cap = nx == starts.end() ? 0 : (size_t) (*nx - b.ptr);
+        if (b.need > cap) {
+            add_fail(std::string("scratch block ") + b.name + " needs " + std::to_string(b.need) + " bytes, room " + std::to_string(cap));
+        }
+        if (b.ptr % SYCL_BUFFER_ALIGNMENT != 0) {
+            add_fail(std::string("scratch block ") + b.name + " is not " + std::to_string(SYCL_BUFFER_ALIGNMENT) + "-byte aligned");
+        }
+    }
+    if (uses_extra && need_total > reserved) {
+        add_fail("scratch need " + std::to_string(need_total) + " > reserved " + std::to_string(reserved));
+    }
+
+    // what the graph allocator was told at tensor init
+    long long alloc_scratch = -1;
+    {
+        fa_check_state & st = fa_st();
+        std::lock_guard<std::mutex> lk(st.mx);
+        auto it = st.alloc.find(dst);
+        if (it != st.alloc.end()) {
+            alloc_scratch = (long long) it->second.first;
+        }
+    }
+    if (uses_extra && alloc_scratch >= 0 && (long long) need_total > alloc_scratch) {
+        add_fail("scratch need " + std::to_string(need_total) + " > the allocator's reservation " + std::to_string(alloc_scratch));
+    }
+    if (uses_extra && dst->buffer) {
+        const uintptr_t base = (uintptr_t) ggml_backend_buffer_get_base(dst->buffer);
+        const uintptr_t size = (uintptr_t) ggml_backend_buffer_get_size(dst->buffer);
+        if (need_end > base + size) {
+            add_fail("scratch end is " + std::to_string(need_end - (base + size)) + " bytes past the end of the buffer");
+        }
+    }
+
+    // 3. grid (launch_fattn only): the same arithmetic as launch_fattn
+    std::string grid = "n/a";
+    int64_t     ntiles_x = 0, ntiles_z_gqa = 0, ntiles_total = 0;
+    if (lp && dims_ok) {
+        const int64_t gqa = K->ne[2] > 0 ? Q->ne[2] / K->ne[2] : 0;
+        if (gqa < 1 || Q->ne[2] % K->ne[2] != 0) {
+            add_fail("gqa ratio " + std::to_string(gqa) + " (Q heads " + std::to_string(Q->ne[2]) + ", K heads " + std::to_string(K->ne[2]) + ")");
+        }
+        const int64_t nsm = ggml_sycl_info().devices[device].nsm;
+        const int64_t mwg = ggml_sycl_info().devices[device].max_wg_per_cu;
+        if (nsm <= 0 || mwg <= 0) {
+            add_fail("device " + std::to_string(device) + " has nsm=" + std::to_string(nsm) + " max_wg_per_cu=" + std::to_string(mwg));
+        }
+        int64_t gx = 0, gy = 1, gz = 1, pb = 1;
+        if (gqa >= 1 && nsm > 0 && mwg > 0 && lp->ncols1 > 0 && lp->ncols2 > 0 && lp->nbatch_fa > 0) {
+            ntiles_x     = (Q->ne[1] + lp->ncols1 - 1) / lp->ncols1;
+            ntiles_z_gqa = (gqa + lp->ncols2 - 1) / lp->ncols2;
+            ntiles_total = ntiles_x * ntiles_z_gqa * K->ne[2] * Q->ne[3];
+            if (lp->stream_k) {
+                gx = mwg * nsm;
+            } else {
+                const int64_t ntiles_KQ = (K->ne[1] + lp->nbatch_fa - 1) / lp->nbatch_fa;
+                pb = std::min<int64_t>(mwg, ntiles_KQ);
+                const int64_t blocks_per_wave = nsm * mwg;
+                int64_t nwaves_best = 0, eff_best = 0;
+                for (int64_t t = pb; t <= ntiles_KQ; ++t) {
+                    const int64_t nblocks_total = ntiles_total * t;
+                    const int64_t nwaves = (nblocks_total + blocks_per_wave - 1) / blocks_per_wave;
+                    const int64_t eff    = nwaves > 0 ? 100 * nblocks_total / (nwaves * blocks_per_wave) : 0;
+                    if (eff_best >= 95 && nwaves > nwaves_best) {
+                        break;
+                    }
+                    if (eff > eff_best) {
+                        nwaves_best = nwaves;
+                        eff_best    = eff;
+                        pb          = t;
+                    }
+                }
+                gx = ntiles_x;
+                gy = pb;
+                gz = ntiles_z_gqa * K->ne[2] * Q->ne[3];
+            }
+        } else {
+            add_fail("launch parameters ncols1=" + std::to_string(lp->ncols1) + " ncols2=" + std::to_string(lp->ncols2) + " nbatch_fa=" + std::to_string(lp->nbatch_fa));
+        }
+        if (grid_out) {
+            grid_out[0] = gx;
+            grid_out[1] = gy;
+            grid_out[2] = gz;
+        }
+        grid = "[" + std::to_string(gx) + "," + std::to_string(gy) + "," + std::to_string(gz) + "] parallel_blocks=" + std::to_string(pb) +
+               " tiles_x=" + std::to_string(ntiles_x) + " tiles_z_gqa=" + std::to_string(ntiles_z_gqa) + " tiles_total=" + std::to_string(ntiles_total) +
+               " stream_k=" + std::to_string(lp->stream_k ? 1 : 0) + " ncols1=" + std::to_string(lp->ncols1) + " ncols2=" + std::to_string(lp->ncols2) +
+               " nbatch_fa=" + std::to_string(lp->nbatch_fa);
+        if (gx <= 0 || gy <= 0 || gz <= 0 || ntiles_total <= 0 || pb < 1) {
+            add_fail("degenerate grid " + grid);
+        }
+    }
+
+    // 4. what the kernels read
+    long long mask_over = 0;
+    int       kvmax     = 0;
+    if (dims_ok) {
+        if (lp) {
+            // TILE / VEC index K, V by the Q stream (nb13 * sequence): no broadcast of a single K / V stream
+            if (K->ne[3] != Q->ne[3] || V->ne[3] != Q->ne[3]) {
+                add_fail("K/V streams " + std::to_string(K->ne[3]) + "/" + std::to_string(V->ne[3]) + " != Q streams " + std::to_string(Q->ne[3]));
+            }
+            kvmax = mask && K->ne[1] % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1) ? 1 : 0;
+        }
+        if (mask) {
+            if (mask->ne[0] < K->ne[1]) {
+                add_fail("mask->ne[0] " + std::to_string(mask->ne[0]) + " < n_kv " + std::to_string(K->ne[1]));
+            }
+            if (mask->ne[1] < Q->ne[1]) {
+                add_fail("mask->ne[1] " + std::to_string(mask->ne[1]) + " < n_q " + std::to_string(Q->ne[1]));
+            }
+            if (lp && ntiles_x > 0) {
+                // the kernels read ncols1 mask rows per tile with no row guard: rows past n_q on the last tile
+                const int64_t rows    = ntiles_x * lp->ncols1;
+                const int64_t seq     = (Q->ne[3] - 1) % mask->ne[3];
+                const int64_t off_end = seq * (int64_t) mask->nb[3] + (rows - 1) * (int64_t) mask->nb[1] + K->ne[1] * (int64_t) sizeof(sycl::half);
+                mask_over = (long long) (off_end - (int64_t) ggml_nbytes(mask));
+                if (mask_over > 0 && mask->buffer) {
+                    const uintptr_t base = (uintptr_t) ggml_backend_buffer_get_base(mask->buffer);
+                    const uintptr_t size = (uintptr_t) ggml_backend_buffer_get_size(mask->buffer);
+                    if ((uintptr_t) mask->data + off_end > base + size) {
+                        add_fail("mask over-read of " + std::to_string(mask_over) + " bytes crosses the end of the mask's buffer");
+                    }
+                }
+                if (mask_over < 0) {
+                    mask_over = 0;
+                }
+            }
+        }
+    }
+
+    // 5. print
+    char head[512];
+    snprintf(head, sizeof(head), "%s q=[%lld x %lld x %lld] kv=%lld ktype=%s mask=%d path=%s", dst->name, (long long) Q->ne[1], (long long) Q->ne[2],
+             (long long) Q->ne[3], (long long) K->ne[1], ggml_type_name(K->type), mask ? 1 : 0, path);
+    const std::string body = std::string(head) + " scratch need=" + std::to_string(need_total) + " reserved=" + std::to_string(reserved) + " grid=" + grid +
+                             " alloc=" + (alloc_scratch >= 0 ? std::to_string(alloc_scratch) : std::string("na")) + " kvmax=" + std::to_string(kvmax) +
+                             " mask_over=" + std::to_string(mask_over) + " dev=" + std::to_string(device);
+
+    if (!fail.empty()) {
+        fprintf(stderr, "[sycl] FA_CHECK FAIL: %s\n[sycl] FA_CHECK FAIL: node %s\n[sycl]   Q ne=%s nb=%s type=%s\n[sycl]   K ne=%s nb=%s type=%s view_offs=%zu\n"
+                        "[sycl]   V ne=%s nb=%s type=%s view_offs=%zu\n[sycl]   mask ne=%s nb=%s\n[sycl]   dst ne=%s data=%p nbytes=%zu extra.end=%p\n",
+                fail.c_str(), body.c_str(), fa_ne(Q).c_str(), fa_nb(Q).c_str(), ggml_type_name(Q->type), fa_ne(K).c_str(), fa_nb(K).c_str(),
+                ggml_type_name(K->type), K->view_offs, fa_ne(V).c_str(), fa_nb(V).c_str(), ggml_type_name(V->type), V->view_offs, fa_ne(mask).c_str(),
+                fa_nb(mask).c_str(), fa_ne(dst).c_str(), dst->data, ggml_nbytes(dst), (void *) extra.end);
+        fflush(stderr);
+        GGML_ABORT("FA_CHECK failed: %s", fail.c_str());
+    }
+
+    fa_check_state & st = fa_st();
+    std::lock_guard<std::mutex> lk(st.mx);
+
+    char key[256];
+    snprintf(key, sizeof(key), "%lld,%lld,%lld,%lld,%d,%d,%s,%d", (long long) Q->ne[1], (long long) Q->ne[2], (long long) Q->ne[3], (long long) K->ne[1],
+             (int) K->type, mask ? 1 : 0, path, device);
+    if (st.n_key_lines < 60 && st.keys.insert(key).second) {
+        st.n_key_lines++;
+        fprintf(stderr, "[sycl] FA_CHECK: %s\n", body.c_str());
+        fflush(stderr);
+    }
+
+    // a slot switch shows up as K / V with more than one stream or an n_kv that changed since the last call of this node
+    const std::pair<int, std::string> nkey(device, dst->name);
+    auto          it      = st.last_nkv.find(nkey);
+    const bool    changed = it != st.last_nkv.end() && it->second != K->ne[1];
+    const int64_t prev    = it != st.last_nkv.end() ? it->second : -1;
+    if (it != st.last_nkv.end() || st.last_nkv.size() < 4096) {
+        st.last_nkv[nkey] = K->ne[1];
+    }
+    if ((K->ne[3] > 1 || V->ne[3] > 1 || changed) && st.n_stream_lines < 200) {
+        st.n_stream_lines++;
+        const std::string mask_s = mask ? fa_ne(mask) + " nb=" + fa_nb(mask) : std::string("none");
+        fprintf(stderr, "[sycl] FA_CHECK stream: %s dev=%d path=%s streams q=%lld k=%lld v=%lld n_kv=%lld prev_n_kv=%lld%s K ne=%s nb=%s view_offs=%zu V ne=%s nb=%s view_offs=%zu mask=%s\n",
+                dst->name, device, path, (long long) Q->ne[3], (long long) K->ne[3], (long long) V->ne[3], (long long) K->ne[1], (long long) prev,
+                changed ? " CHANGED" : "", fa_ne(K).c_str(), fa_nb(K).c_str(), K->view_offs, fa_ne(V).c_str(), fa_nb(V).c_str(), V->view_offs, mask_s.c_str());
+        fflush(stderr);
+    }
+    if (mask && mask->ne[3] != 1 && mask->ne[3] != Q->ne[3] && st.n_warn_lines < 20) {
+        st.n_warn_lines++;
+        fprintf(stderr, "[sycl] FA_CHECK WARN: %s mask->ne[3] %lld is neither 1 nor the Q stream count %lld (kernels use sequence %% ne[3])\n", dst->name,
+                (long long) mask->ne[3], (long long) Q->ne[3]);
+        fflush(stderr);
+    }
+}
+
+void ggml_sycl_fa_check_grid(const ggml_tensor * dst, const int64_t * predicted, int64_t x, int64_t y, int64_t z) {
+    if (predicted[0] == x && predicted[1] == y && predicted[2] == z) {
+        return;
+    }
+    fprintf(stderr, "[sycl] FA_CHECK FAIL: launch_fattn grid [%lld,%lld,%lld] differs from the checked grid [%lld,%lld,%lld] (node %s)\n", (long long) x,
+            (long long) y, (long long) z, (long long) predicted[0], (long long) predicted[1], (long long) predicted[2], dst->name);
+    fflush(stderr);
+    GGML_ABORT("FA_CHECK failed: grid mismatch");
 }
