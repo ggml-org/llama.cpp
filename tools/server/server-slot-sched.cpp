@@ -7,7 +7,10 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
+#include <string>
+#include <unordered_set>
 
 #if defined(__GLIBC__)
 #include <malloc.h>
@@ -33,12 +36,12 @@ static std::atomic<long> g_n_releases{0};
 static std::atomic<long> g_last_trim_release{-1};
 #endif
 
-void server_malloc_diag_on_release() {
+bool server_malloc_diag_on_release() {
 #if defined(SRV_HAVE_MALLINFO2)
     static const int n_stats = srv_env_int("LLAMA_SRV_MALLOC_STATS");
     static const int n_trim  = srv_env_int("LLAMA_SRV_MALLOC_TRIM");
     if (n_stats <= 0 && n_trim <= 0) {
-        return;
+        return false;
     }
 
     const long n = ++g_n_releases;
@@ -49,8 +52,70 @@ void server_malloc_diag_on_release() {
         SRV_INF("malloc stats: heap %zu MiB, in use %zu MiB, free %zu MiB, mmapped %zu MiB in %zu blocks, top releasable %zu MiB (slot releases: %ld)\n",
                 (size_t) mi.arena / MiB, (size_t) mi.uordblks / MiB, (size_t) mi.fordblks / MiB,
                 (size_t) mi.hblkhd / MiB, (size_t) mi.hblks, (size_t) mi.keepcost / MiB, n);
+        return true;
     }
 #endif
+    return false;
+}
+
+void server_checkpoint_diag(const server_prompt_cache * cache, const std::vector<server_checkpoint_diag_slot> & slots) {
+    constexpr double MiB = 1024.0 * 1024.0;
+
+    std::unordered_set<const common_prompt_checkpoint *> in_cache;
+    std::unordered_set<const common_prompt_checkpoint *> reach;
+
+    size_t n_states      = 0;
+    size_t size_reported = 0;
+    size_t size_unique   = 0;
+    size_t size_data     = 0;
+
+    if (cache) {
+        for (const auto & state : cache->states) {
+            n_states++;
+            size_reported += state.size();
+            size_data     += state.data.size();
+            for (const auto & ckpt : state.prompt.checkpoints) {
+                if (in_cache.insert(ckpt.get()).second) {
+                    size_unique += ckpt->size();
+                }
+            }
+        }
+    }
+    reach = in_cache;
+
+    std::string per_slot;
+    size_t n_spec = 0;
+    for (const auto & s : slots) {
+        size_t n = 0, n_shared = 0, bytes = 0;
+        if (s.prompt) {
+            for (const auto & ckpt : s.prompt->checkpoints) {
+                n++;
+                bytes += ckpt->size();
+                if (in_cache.count(ckpt.get())) {
+                    n_shared++;
+                }
+                reach.insert(ckpt.get());
+            }
+        }
+        if (s.spec_ckpt) {
+            n_spec++;
+            reach.insert(s.spec_ckpt);
+        }
+        char buf[160];
+        std::snprintf(buf, sizeof(buf), "%s%d: %zu ckpts %.1f MiB (%zu also in cache)", per_slot.empty() ? "" : ", ", s.id, n, bytes / MiB, n_shared);
+        per_slot += buf;
+    }
+
+    size_t size_reach = 0;
+    for (const auto * c : reach) {
+        size_reach += c->size();
+    }
+
+    const long live = common_prompt_checkpoint_live::count.load();
+
+    SRV_INF("checkpoint stats: live %ld; cache: %zu states, reported %.1f MiB, unique %.1f MiB in %zu unique checkpoints (+ %.1f MiB state data); slots: [%s]; reachable unique total %zu checkpoints / %.1f MiB (incl. %zu slot spec checkpoints); unreachable = %ld\n",
+            live, n_states, size_reported / MiB, size_unique / MiB, in_cache.size(), size_data / MiB,
+            per_slot.c_str(), reach.size(), size_reach / MiB, n_spec, live - (long) reach.size());
 }
 
 void server_malloc_diag_after_evict() {

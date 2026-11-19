@@ -12,7 +12,9 @@
 // glibc-only heap diagnostics, off by default (no-ops elsewhere):
 //   LLAMA_SRV_MALLOC_STATS=N  log mallinfo2() every N-th slot release
 //   LLAMA_SRV_MALLOC_TRIM=N   malloc_trim(0) after the prompt cache evicted an entry, at most once per N slot releases
-void server_malloc_diag_on_release();
+//   (on the same releases it also logs a "checkpoint stats:" line, built by server_checkpoint_diag())
+// returns true when the stats line is due, so that the caller can log the checkpoint stats too
+bool server_malloc_diag_on_release();
 void server_malloc_diag_after_evict();
 
 // what a cached prompt can give to a new prompt
@@ -101,6 +103,16 @@ struct server_prompt_cache {
 
     void update();
 };
+
+// one slot as the checkpoint diagnostics see it
+struct server_checkpoint_diag_slot {
+    int id = -1;
+    const server_prompt * prompt = nullptr;
+    const common_prompt_checkpoint * spec_ckpt = nullptr; // the slot's own speculative checkpoint (held by value)
+};
+
+// logs the "checkpoint stats:" line (LLAMA_SRV_MALLOC_STATS only); call on the thread that owns the cache and the slots
+void server_checkpoint_diag(const server_prompt_cache * cache, const std::vector<server_checkpoint_diag_slot> & slots);
 
 // what the scheduler needs to know about a slot
 struct server_slot_info {

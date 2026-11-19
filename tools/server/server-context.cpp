@@ -435,6 +435,7 @@ struct server_slot {
     std::vector<uint64_t> n_accepted_per_pos;
 
     std::function<void(int /* id_slot */)>   callback_on_release;
+    std::function<void()>                    callback_on_stats; // LLAMA_SRV_MALLOC_STATS only, main loop thread
     std::function<void(const server_slot &)> callback_on_reset; // called before reset()
 
     // this is for printing timings with slot progress, not part of metrics
@@ -700,7 +701,9 @@ struct server_slot {
 
             reset();
 
-            server_malloc_diag_on_release();
+            if (server_malloc_diag_on_release() && callback_on_stats) {
+                callback_on_stats();
+            }
 
             callback_on_release(id);
         }
@@ -1568,6 +1571,15 @@ private:
 
             slot.callback_on_release = [this](int id_slot) {
                 queue_tasks.pop_deferred_task(id_slot);
+            };
+
+            slot.callback_on_stats = [this]() {
+                std::vector<server_checkpoint_diag_slot> infos;
+                infos.reserve(slots.size());
+                for (const auto & s : slots) {
+                    infos.push_back({ s.id, &s.prompt, &s.spec_ckpt });
+                }
+                server_checkpoint_diag(prompt_cache.get(), infos);
             };
 
             slot.callback_on_reset = [this](const server_slot & slot) {
