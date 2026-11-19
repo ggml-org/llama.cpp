@@ -9,6 +9,12 @@
 
 // which prompt goes to which slot: slot prompt state, prompt cache and slot selection
 
+// glibc-only heap diagnostics, off by default (no-ops elsewhere):
+//   LLAMA_SRV_MALLOC_STATS=N  log mallinfo2() every N-th slot release
+//   LLAMA_SRV_MALLOC_TRIM=N   malloc_trim(0) after the prompt cache evicted an entry, at most once per N slot releases
+void server_malloc_diag_on_release();
+void server_malloc_diag_after_evict();
+
 // what a cached prompt can give to a new prompt
 struct server_prompt_reuse {
     int32_t   n_past   = 0; // tokens to keep

@@ -700,6 +700,8 @@ struct server_slot {
 
             reset();
 
+            server_malloc_diag_on_release();
+
             callback_on_release(id);
         }
     }

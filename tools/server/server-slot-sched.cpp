@@ -5,6 +5,79 @@
 #include "log.h"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdlib>
+
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
+
+//
+// glibc heap diagnostics (off by default)
+//
+
+#if defined(__GLIBC__) && defined(__GLIBC_PREREQ)
+#if __GLIBC_PREREQ(2, 33)
+#define SRV_HAVE_MALLINFO2 1
+#endif
+#endif
+
+#if defined(SRV_HAVE_MALLINFO2)
+static int srv_env_int(const char * name) {
+    const char * s = std::getenv(name);
+    return s ? std::atoi(s) : 0;
+}
+
+static std::atomic<long> g_n_releases{0};
+static std::atomic<long> g_last_trim_release{-1};
+#endif
+
+void server_malloc_diag_on_release() {
+#if defined(SRV_HAVE_MALLINFO2)
+    static const int n_stats = srv_env_int("LLAMA_SRV_MALLOC_STATS");
+    static const int n_trim  = srv_env_int("LLAMA_SRV_MALLOC_TRIM");
+    if (n_stats <= 0 && n_trim <= 0) {
+        return;
+    }
+
+    const long n = ++g_n_releases;
+
+    if (n_stats > 0 && n % n_stats == 0) {
+        const struct mallinfo2 mi = mallinfo2();
+        constexpr size_t MiB = 1024 * 1024;
+        SRV_INF("malloc stats: heap %zu MiB, in use %zu MiB, free %zu MiB, mmapped %zu MiB in %zu blocks, top releasable %zu MiB (slot releases: %ld)\n",
+                (size_t) mi.arena / MiB, (size_t) mi.uordblks / MiB, (size_t) mi.fordblks / MiB,
+                (size_t) mi.hblkhd / MiB, (size_t) mi.hblks, (size_t) mi.keepcost / MiB, n);
+    }
+#endif
+}
+
+void server_malloc_diag_after_evict() {
+#if defined(SRV_HAVE_MALLINFO2)
+    static const int n_trim = srv_env_int("LLAMA_SRV_MALLOC_TRIM");
+    if (n_trim <= 0) {
+        return;
+    }
+
+    const long n    = g_n_releases.load();
+    const long last = g_last_trim_release.load();
+    if (last >= 0 && n - last < n_trim) {
+        return;
+    }
+    g_last_trim_release = n;
+
+    const size_t free_before = mallinfo2().fordblks;
+    const auto t0 = std::chrono::steady_clock::now();
+    const int  rc = malloc_trim(0);
+    const auto t1 = std::chrono::steady_clock::now();
+    const size_t free_after = mallinfo2().fordblks;
+
+    SRV_INF("malloc_trim(0) after cache eviction: rc = %d, %.2f ms, heap free %zu MiB -> %zu MiB (slot releases: %ld)\n",
+            rc, std::chrono::duration<double, std::milli>(t1 - t0).count(),
+            free_before / (1024 * 1024), free_after / (1024 * 1024), n);
+#endif
+}
 
 //
 // server_prompt
@@ -249,6 +322,8 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
 }
 
 void server_prompt_cache::update() {
+    const size_t n_states_before = states.size();
+
     if (limit_size > 0) {
         while (!states.empty() && size() > limit_size) {
             SRV_WRN(" - cache size limit reached, removing oldest entry (size = %.3f MiB)\n", states.front().size() / (1024.0 * 1024.0));
@@ -270,6 +345,10 @@ void server_prompt_cache::update() {
 
             states.pop_front();
         }
+    }
+
+    if (states.size() < n_states_before) {
+        server_malloc_diag_after_evict();
     }
 
     SRV_TRC(" - cache state: %zu prompts, %.3f MiB (limits: %.3f MiB, %zu tokens, %zu est)\n",
