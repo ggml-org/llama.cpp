@@ -467,8 +467,7 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
             static bool seq_rm_verify_logged = false;
             if (!seq_rm_verify_logged) {
                 seq_rm_verify_logged = true;
-                LLAMA_LOG_WARN("%s: seq_rm verify active (LLAMA_KV_SEQ_RM_VERIFY=1: every seq_rm is checked against a full scan)
-", __func__);
+                LLAMA_LOG_WARN("%s: seq_rm verify active (LLAMA_KV_SEQ_RM_VERIFY=1: every seq_rm is checked against a full scan)\n", __func__);
             }
             for (uint32_t i = 0; i < cells.size(); ++i) {
                 if (cells.pos_in(i, p0, p1) && cells.seq_has(i, seq_id) && cells.seq_count(i) == 1) {
@@ -483,15 +482,13 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
         if (seq_rm_verify) {
             for (uint32_t i = 0; i < cells.size(); ++i) {
                 if (cells.pos_in(i, p0, p1) && cells.seq_has(i, seq_id)) {
-                    fprintf(stderr, "%s: LLAMA_KV_SEQ_RM_VERIFY: cell %u of seq %d left behind (p0 %d p1 %d)
-",
+                    fprintf(stderr, "%s: LLAMA_KV_SEQ_RM_VERIFY: cell %u of seq %d left behind (p0 %d p1 %d)\n",
                             __func__, i, (int) seq_id, (int) p0, (int) p1);
                     abort();
                 }
             }
             if (new_head != want_head) {
-                fprintf(stderr, "%s: LLAMA_KV_SEQ_RM_VERIFY: new head %u, scan expects %u (seq %d p0 %d p1 %d)
-",
+                fprintf(stderr, "%s: LLAMA_KV_SEQ_RM_VERIFY: new head %u, scan expects %u (seq %d p0 %d p1 %d)\n",
                         __func__, new_head, want_head, (int) seq_id, (int) p0, (int) p1);
                 abort();
             }
