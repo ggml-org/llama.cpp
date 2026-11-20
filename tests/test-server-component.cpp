@@ -18,6 +18,7 @@
 #include <fstream>
 #include <random>
 #include <regex>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <utility>
@@ -214,6 +215,10 @@ static void test_server_tokens_get_hash(testing & t) {
 // server_prompt_cache_disk
 //
 
+static bool cache_data_equal(const common_state_data & a, const common_state_data & b) {
+    return a.size() == b.size() && (a.empty() || memcmp(a.data(), b.data(), a.size()) == 0);
+}
+
 // the prompts share the first n_tokens - 1 tokens when only "last" differs
 static server_prompt_cache_state make_cache_state(size_t n_tokens, llama_token last, size_t size_main) {
     llama_tokens toks(n_tokens);
@@ -224,14 +229,18 @@ static server_prompt_cache_state make_cache_state(size_t n_tokens, llama_token l
 
     server_prompt_cache_state res;
     res.prompt.tokens = server_tokens(toks, false);
-    res.data.main.assign(size_main, (uint8_t) last);
-    res.data.drft.assign(3, 7);
+    res.data.main.resize_for_overwrite(size_main, false);
+    std::fill_n(res.data.main.data(), size_main, (uint8_t) last);
+    res.data.drft.resize_for_overwrite(3, false);
+    std::fill_n(res.data.drft.data(), 3, 7);
 
     auto ckpt = std::make_shared<common_prompt_checkpoint>();
     ckpt->n_tokens  = n_tokens / 2;
     ckpt->pos_min   = 1;
     ckpt->pos_max   = (llama_pos) n_tokens / 2;
-    ckpt->data_tgt  = { 1, 2, 3, 4 };
+    const uint8_t data_tgt[] = { 1, 2, 3, 4 };
+    ckpt->data_tgt.resize_for_overwrite(sizeof(data_tgt), false);
+    memcpy(ckpt->data_tgt.data(), data_tgt, sizeof(data_tgt));
     ckpt->data_spec = { 5 };
     res.prompt.checkpoints.push_back(std::move(ckpt));
 
@@ -290,8 +299,8 @@ static void test_server_prompt_cache_disk(testing & t) {
         t.assert_true("load", disk.load(other.prompt.tokens, n_tok - 2, n_max, loaded));
         t.assert_equal("tokens", n_tok, loaded.prompt.tokens.get_common_prefix(tokens));
         t.assert_equal("tokens size", n_tok, loaded.prompt.tokens.size());
-        t.assert_true("state", loaded.data.main == state.data.main);
-        t.assert_true("draft state", loaded.data.drft == state.data.drft);
+        t.assert_true("state", cache_data_equal(loaded.data.main, state.data.main));
+        t.assert_true("draft state", cache_data_equal(loaded.data.drft, state.data.drft));
         t.assert_equal("checkpoints", (size_t) 1, loaded.prompt.checkpoints.size());
 
         const auto & ckpt     = *loaded.prompt.checkpoints.front();
@@ -299,7 +308,7 @@ static void test_server_prompt_cache_disk(testing & t) {
         t.assert_equal("checkpoint n_tokens", ckpt_ref.n_tokens, ckpt.n_tokens);
         t.assert_equal("checkpoint pos_min", ckpt_ref.pos_min, ckpt.pos_min);
         t.assert_equal("checkpoint pos_max", ckpt_ref.pos_max, ckpt.pos_max);
-        t.assert_true("checkpoint data", ckpt.data_tgt == ckpt_ref.data_tgt && ckpt.data_dft.empty() && ckpt.data_spec == ckpt_ref.data_spec);
+        t.assert_true("checkpoint data", cache_data_equal(ckpt.data_tgt, ckpt_ref.data_tgt) && ckpt.data_dft.empty() && ckpt.data_spec == ckpt_ref.data_spec);
 
         // same length, other last token: both are kept
         t.assert_true("save other", disk.save(make_cache_state(n_tok, 2, 1000)));
@@ -414,7 +423,8 @@ static void test_server_prompt_cache_disk(testing & t) {
             ckpt->id_task  = id_task;
             ckpt->pos_min  = 0;
             ckpt->pos_max  = (llama_pos) n;
-            ckpt->data_tgt = { 1 };
+            ckpt->data_tgt.resize_for_overwrite(1, false);
+            ckpt->data_tgt.data()[0] = 1;
             st.prompt.checkpoints.push_back(std::move(ckpt));
         }
 
@@ -500,7 +510,7 @@ static void test_server_prompt_cache_disk(testing & t) {
         t.assert_true("shared, initial miss", !reader.load(tokens, 0, 100000, loaded));
         t.assert_true("shared, write after miss", writer.save(state));
         t.assert_true("shared, discover new file", reader.load(tokens, 0, 100000, loaded));
-        t.assert_true("shared, new state", loaded.data.main == state.data.main);
+        t.assert_true("shared, new state", cache_data_equal(loaded.data.main, state.data.main));
     }
 
     {
@@ -1879,6 +1889,40 @@ static void test_server_slot_sched_paused(testing & t) {
     });
 }
 
+static void test_saved_state_buffer(testing & t) {
+    constexpr size_t size = 8 * 1024 * 1024;
+    for (const bool use_thp : {false, true}) {
+        common_state_data data;
+        data.resize_for_overwrite(3 * 1024 * 1024, use_thp);
+        data.resize_for_overwrite(size, use_thp);
+        memset(data.data(), 0x73, data.size());
+
+        const uint8_t * old = data.data();
+        common_state_data moved = std::move(data);
+        t.assert_true("move kept storage", moved.data() == old && moved.size() == size);
+
+        try {
+            moved.resize_for_overwrite(SIZE_MAX, use_thp);
+            t.assert_true("oversized allocation rejected", false);
+        } catch (const std::length_error &) {
+            if (t.assert_true("failed overwrite kept storage", moved.data() == old && moved.size() == size)) {
+                t.assert_equal("failed overwrite kept data", 0x73, int(moved.data()[size - 1]));
+            }
+        }
+
+        moved.resize_for_overwrite(17, use_thp);
+        t.assert_equal("size after shrink", size_t(17), moved.size());
+        moved.clear();
+        t.assert_true("cleared buffer is empty", moved.empty());
+    }
+}
+
+static void test_prompt_cache_empty_target(testing & t) {
+    server_prompt prompt;
+    server_prompt_cache cache(0, 0);
+    t.assert_true("empty target rejected", cache.alloc(prompt, 0, 1, false) == nullptr);
+}
+
 int main(int argc, char ** argv) {
     testing t;
 
@@ -1899,6 +1943,8 @@ int main(int argc, char ** argv) {
     t.test("json_helpers",                    test_json_helpers);
     t.test("lora_helpers",                    test_lora_helpers);
     t.test("server_prompt_reuse",             test_server_prompt_reuse);
+    t.test("saved_state_buffer",              test_saved_state_buffer);
+    t.test("prompt_cache_empty_target",       test_prompt_cache_empty_target);
     t.test("server_slot_sched_paused",        test_server_slot_sched_paused);
     t.test("server_pipe",                     test_server_pipe);
     t.test("server_response_terminate",       test_server_response_terminate);
