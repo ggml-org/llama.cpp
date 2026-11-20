@@ -13,6 +13,7 @@
 #include "ggml-opt.h"
 
 #include <array>
+#include <functional>
 #include <map>
 #include <set>
 #include <vector>
@@ -534,4 +535,7 @@ public:
 
     llama_memory_recurrent * spec_tape_mem();
     int32_t spec_tape_rebuild(llama_seq_id seq_id, uint32_t n_keep, bool keep_armed);
+    int32_t spec_tape_save(llama_seq_id seq_id);
+    int32_t spec_tape_restore(llama_seq_id seq_id);
+    int32_t spec_tape_run(const std::function<ggml_cgraph * (ggml_context *)> & build);
 };

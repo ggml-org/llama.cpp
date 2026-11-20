@@ -80,6 +80,12 @@ enum srv_ht_field {
     SRV_HT_N_TAPE_CHECK,       // mode 2: rejections checked
     SRV_HT_N_TAPE_CHECK_BAD,   // mode 2: rebuild over all rows not bitwise equal to the verify graph's final state
     SRV_HT_N_TAPE_CHECK_TOKDIFF, // mode 2: tape and replay next-token argmax differ
+    SRV_HT_N_DEVCKPT,          // LLAMA_SRV_SPEC_TAPE_DEVCKPT: checkpoints kept on the cards (no host copy)
+    SRV_HT_N_DEVCKPT_FB,       //   refused (allocation, cell): the host checkpoint was taken
+    SRV_HT_N_DEVCKPT_RESTORE,  //   device checkpoint copied back after a failed rebuild (then restore + replay)
+    SRV_HT_N_DEVCKPT_CHECK_BAD, // mode 2: device restore not bitwise equal to the host checkpoint load
+    SRV_HT_N_FAST_ROWS,        // LLAMA_SRV_SPEC_GREEDY_FAST: verify rows decided by the raw-logit argmax
+    SRV_HT_N_SLOW_ROWS,        //   rows that went through the sampler chain (tie at the top, NaN, chain not greedy)
     SRV_HT_COUNT,
 };
 
@@ -123,6 +129,26 @@ static void srv_ht_tape_fallback(int32_t rc) {
 static int srv_spec_tape_mode() {
     static const int mode = [] { const char * e = getenv("LLAMA_SRV_SPEC_TAPE"); return e ? atoi(e) : 0; }();
     return mode;
+}
+
+// LLAMA_SRV_SPEC_TAPE_DEVCKPT=1 (with LLAMA_SRV_SPEC_TAPE): keep the speculative checkpoint on the cards
+static bool srv_spec_tape_devckpt() {
+    static const bool on = [] { const char * e = getenv("LLAMA_SRV_SPEC_TAPE_DEVCKPT"); return e != nullptr && atoi(e) != 0; }();
+    return on;
+}
+
+// log the tape / device checkpoint sizes once after each new allocation (server log level: the library logs them at
+// a level the default verbosity does not print)
+static void srv_spec_tape_log_sizes(const llama_context * ctx) {
+    static size_t last_len = 0;
+    const size_t len = llama_spec_tape_describe(ctx, nullptr, 0);
+    if (len == 0 || len == last_len) {
+        return;
+    }
+    last_len = len;
+    std::vector<char> buf(len + 1);
+    llama_spec_tape_describe(ctx, buf.data(), buf.size());
+    SRV_INF("speculative tape allocated: %s\n", buf.data());
 }
 
 static int srv_spec_tape_rows() {
@@ -412,8 +438,15 @@ struct server_slot {
     bool spec_is_replay = false;
     std::mt19937 spec_synth_rng;
 
+    // LLAMA_SRV_SPEC_GREEDY_FAST: whether the sampler of the current task is greedy-equivalent (and its -inf mask)
+    int                  greedy_fast_task = -1;
+    bool                 greedy_fast_ok   = false;
+    std::vector<uint8_t> greedy_fast_mask;
+
     // LLAMA_SRV_SPEC_TAPE: the tape is armed for the draft being verified
     bool spec_tape_armed = false;
+    // LLAMA_SRV_SPEC_TAPE_DEVCKPT: its checkpoint is on the cards (in mode 1 the host checkpoint is stale)
+    bool spec_tape_devsaved = false;
 
     // LLAMA_SRV_SPEC_TAPE=2: what the tape path gave for the last rejection, compared at the replay that follows
     struct {
@@ -457,7 +490,8 @@ struct server_slot {
                 "spec-process %.1f, sample %.1f, restore %.1f (%.0f x %.1f MiB), seq_rm %.1f, spec-accept %.1f | "
                 "verify steps %.0f, restores %.0f (rejected %.0f, within n_rs_seq %.0f, avoided %.0f), replay tokens %.0f | "
                 "tape %.1f ms: armed %.0f, rebuilt %.0f, fallbacks unsup %.0f alloc %.0f long %.0f rows %.0f cell %.0f graph %.0f, "
-                "checks %.0f (not bitwise %.0f, token differs %.0f)\n",
+                "checks %.0f (not bitwise %.0f, token differs %.0f) | device checkpoints %.0f (refused %.0f, restored %.0f, "
+                "check not bitwise %.0f) | greedy rows fast %.0f, slow %.0f\n",
                 stats.t_gen_ms(),
                 s(SRV_HT_DRAFT)*ms, s(SRV_HT_CKPT_SAVE)*ms,
                 s(SRV_HT_N_CKPT_SAVE), s(SRV_HT_N_CKPT_SAVE) > 0 ? s(SRV_HT_CKPT_SAVE_BYTES)*mib/s(SRV_HT_N_CKPT_SAVE) : 0.0,
@@ -469,7 +503,9 @@ struct server_slot {
                 s(SRV_HT_TAPE)*ms, s(SRV_HT_N_TAPE_ARMED), s(SRV_HT_N_TAPE),
                 s(SRV_HT_N_TAPE_FB_UNSUP), s(SRV_HT_N_TAPE_FB_ALLOC), s(SRV_HT_N_TAPE_FB_LONG), s(SRV_HT_N_TAPE_FB_ROWS),
                 s(SRV_HT_N_TAPE_FB_CELL), s(SRV_HT_N_TAPE_FB_GRAPH),
-                s(SRV_HT_N_TAPE_CHECK), s(SRV_HT_N_TAPE_CHECK_BAD), s(SRV_HT_N_TAPE_CHECK_TOKDIFF));
+                s(SRV_HT_N_TAPE_CHECK), s(SRV_HT_N_TAPE_CHECK_BAD), s(SRV_HT_N_TAPE_CHECK_TOKDIFF),
+                s(SRV_HT_N_DEVCKPT), s(SRV_HT_N_DEVCKPT_FB), s(SRV_HT_N_DEVCKPT_RESTORE), s(SRV_HT_N_DEVCKPT_CHECK_BAD),
+                s(SRV_HT_N_FAST_ROWS), s(SRV_HT_N_SLOW_ROWS));
         SLT_INF(*this, "host-timing lib (ms): decode %.1f = prep %.1f + build %.1f (%.0f of %.0f ubatches) + inputs %.1f + compute %.1f "
                 "+ output %.1f (+ rest); sync outside decode %.1f | decodes %.0f, tokens %.0f, outputs %.0f "
                 "(server-wide: while other slots generate, their work is included)\n",
@@ -614,6 +650,7 @@ struct server_slot {
             llama_spec_tape_disarm(ctx_tgt, id);
             spec_tape_armed = false;
         }
+        spec_tape_devsaved   = false;
         spec_tape_chk.active = false;
 
         last_nl_pos    = 0;
@@ -4221,24 +4258,42 @@ private:
                 if (use_ckpt_tgt) {
                     //const int64_t t_start = ggml_time_us();
 
-                    ggml_trace("ckt0", slot.id, 0);
-                    ckpt.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
-                    ggml_trace("ckt1", slot.id, 0);
-                    srv_ht_add(SRV_HT_N_CKPT_SAVE, 1);
-                    srv_ht_add(SRV_HT_CKPT_SAVE_BYTES, (int64_t) ckpt.data_tgt.size());
-
                     // LLAMA_SRV_SPEC_TAPE: tape the recurrent inputs of this verify batch (row 0 = the sampled token
                     // at pos_next, then the draft); refused = the restore + replay path stays, counted
-                    slot.spec_tape_armed = false;
+                    slot.spec_tape_armed    = false;
+                    slot.spec_tape_devsaved = false;
                     if (srv_spec_tape_mode() > 0 && ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS) {
                         const int32_t rc = llama_spec_tape_arm(ctx_tgt, slot.id, slot.prompt.tokens.pos_next(),
                                 (int32_t) draft.size() + 1, srv_spec_tape_rows());
                         if (rc == 0) {
                             slot.spec_tape_armed = true;
                             srv_ht_add(SRV_HT_N_TAPE_ARMED, 1);
+                            srv_spec_tape_log_sizes(ctx_tgt);
                         } else {
                             srv_ht_tape_fallback(rc);
                         }
+                    }
+
+                    // LLAMA_SRV_SPEC_TAPE_DEVCKPT=1: the checkpoint stays on the cards (a copy of the recurrent rows into
+                    // a per-slot buffer); refused = the host checkpoint below, counted
+                    if (slot.spec_tape_armed && srv_spec_tape_devckpt()) {
+                        const int32_t rc = llama_spec_tape_save(ctx_tgt, slot.id);
+                        if (rc == 0) {
+                            slot.spec_tape_devsaved = true;
+                            srv_ht_add(SRV_HT_N_DEVCKPT, 1);
+                            srv_spec_tape_log_sizes(ctx_tgt);
+                        } else {
+                            srv_ht_add(SRV_HT_N_DEVCKPT_FB, 1);
+                        }
+                    }
+
+                    // the host checkpoint: always, except with a device checkpoint in mode 1 (mode 2 keeps both to compare)
+                    if (!slot.spec_tape_devsaved || srv_spec_tape_mode() == 2) {
+                        ggml_trace("ckt0", slot.id, 0);
+                        ckpt.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                        ggml_trace("ckt1", slot.id, 0);
+                        srv_ht_add(SRV_HT_N_CKPT_SAVE, 1);
+                        srv_ht_add(SRV_HT_CKPT_SAVE_BYTES, (int64_t) ckpt.data_tgt.size());
                     }
 
                     //const int64_t t_total = ggml_time_us() - t_start;
@@ -5297,6 +5352,7 @@ private:
                             llama_spec_tape_disarm(sl.ctx_tgt, sl.id);
                             sl.spec_tape_armed = false;
                         }
+                        sl.spec_tape_devsaved = false;
                     }
                 } spec_tape_guard_ { slot };
 
@@ -5376,7 +5432,25 @@ private:
                 } else if (use_rejection) {
                     accepted = common_sampler_sample_and_accept_n_rejection(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, slot.spec_draft_q);
                 } else {
-                    accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
+                    // LLAMA_SRV_SPEC_GREEDY_FAST=1: for a greedy-equivalent sampler, rows with a unique largest raw logit
+                    // take that token without the sampler chain (same tokens, see common_sampler_greedy_equivalent)
+                    static const bool greedy_fast = [] { const char * e = getenv("LLAMA_SRV_SPEC_GREEDY_FAST"); return e != nullptr && atoi(e) != 0; }();
+                    if (greedy_fast && slot.greedy_fast_task != slot.task->id) {
+                        slot.greedy_fast_task = slot.task->id;
+                        slot.greedy_fast_ok   = common_sampler_greedy_equivalent(slot.smpl.get(),
+                                llama_model_get_vocab(llama_get_model(slot.ctx_tgt)), slot.greedy_fast_mask);
+                        SLT_INF(slot, "greedy fast path: %s\n", slot.greedy_fast_ok ? "on (greedy-equivalent sampler)" : "off (sampler is not greedy-equivalent)");
+                    }
+                    if (greedy_fast && slot.greedy_fast_ok) {
+                        int64_t n_fast = 0;
+                        int64_t n_slow = 0;
+                        accepted = common_sampler_sample_and_accept_n_greedy_fast(slot.smpl.get(), slot.ctx_tgt, spec_i_batch,
+                                slot.spec_draft, slot.greedy_fast_mask, n_fast, n_slow);
+                        srv_ht_add(SRV_HT_N_FAST_ROWS, n_fast);
+                        srv_ht_add(SRV_HT_N_SLOW_ROWS, n_slow);
+                    } else {
+                        accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
+                    }
                 }
                 }
 
@@ -5422,8 +5496,12 @@ private:
                         const llama_pos pos_tk = slot.prompt.tokens.pos_next() - (llama_pos) n_rollback; // = pos0 + n_keep
 
                         if (mode == 1) {
-                            GGML_ASSERT(slot.spec_ckpt.load_tgt(slot.ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
-                            const int32_t rc = llama_spec_tape_rebuild(slot.ctx_tgt, slot.id, (int32_t) n_keep, false);
+                            if (!slot.spec_tape_devsaved) {
+                                GGML_ASSERT(slot.spec_ckpt.load_tgt(slot.ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+                            }
+                            // with a device checkpoint the rebuild reads the old state from it; keep it armed until
+                            // the rebuild is known to have worked (a failure restores from it below)
+                            const int32_t rc = llama_spec_tape_rebuild(slot.ctx_tgt, slot.id, (int32_t) n_keep, slot.spec_tape_devsaved);
                             if (rc == 0) {
                                 rolled_back = true;
                                 tape_done   = true;
@@ -5434,6 +5512,17 @@ private:
                             } else {
                                 // the restore below loads the checkpoint again and replays, as without the tape
                                 srv_ht_tape_fallback(rc);
+                                if (slot.spec_tape_devsaved) {
+                                    // the host checkpoint was not taken: copy the device checkpoint back into the cell,
+                                    // then take the host checkpoint from it, so the restore path below has a valid one
+                                    const int32_t rr = llama_spec_tape_restore(slot.ctx_tgt, slot.id);
+                                    if (rr != 0) {
+                                        GGML_ABORT("speculative tape: device checkpoint restore failed (%d) after a failed rebuild (%d)", rr, rc);
+                                    }
+                                    srv_ht_add(SRV_HT_N_DEVCKPT_RESTORE, 1);
+                                    slot.spec_ckpt.update_tgt(slot.ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                                    slot.spec_tape_devsaved = false;
+                                }
                             }
                         } else if (mode == 2) {
                             const size_t n_state = llama_spec_tape_read_state(slot.ctx_tgt, slot.id, 0, nullptr, 0);
@@ -5441,7 +5530,26 @@ private:
                             std::vector<uint8_t> s_rebuilt(n_state);
 
                             int32_t rc = -7;
-                            if (n_state > 0 && llama_spec_tape_read_state(slot.ctx_tgt, slot.id, 0, s_verify.data(), n_state) == n_state) {
+                            const bool have_verify = n_state > 0 &&
+                                llama_spec_tape_read_state(slot.ctx_tgt, slot.id, 0, s_verify.data(), n_state) == n_state;
+
+                            // C: the device checkpoint copied back must equal the host checkpoint loaded, bit for bit
+                            if (have_verify && slot.spec_tape_devsaved) {
+                                std::vector<uint8_t> s_dev(n_state);
+                                std::vector<uint8_t> s_host(n_state);
+                                const int32_t rr = llama_spec_tape_restore(slot.ctx_tgt, slot.id);
+                                const bool ok_dev = rr == 0 && llama_spec_tape_read_state(slot.ctx_tgt, slot.id, 0, s_dev.data(), n_state) == n_state;
+                                GGML_ASSERT(slot.spec_ckpt.load_tgt(slot.ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+                                const bool ok_host = llama_spec_tape_read_state(slot.ctx_tgt, slot.id, 0, s_host.data(), n_state) == n_state;
+                                const bool same = ok_dev && ok_host && memcmp(s_dev.data(), s_host.data(), n_state) == 0;
+                                if (!same) {
+                                    srv_ht_add(SRV_HT_N_DEVCKPT_CHECK_BAD, 1);
+                                }
+                                SLT_INF(slot, "tape-check C: device checkpoint restore vs host checkpoint load: %s (restore %d)\n",
+                                        same ? "bitwise identical" : "DIFFERENT", (int) rr);
+                            }
+
+                            if (have_verify) {
                                 // A: the rebuild over every row of the batch must give the verify graph's final state, bit for bit
                                 GGML_ASSERT(slot.spec_ckpt.load_tgt(slot.ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
                                 rc = llama_spec_tape_rebuild(slot.ctx_tgt, slot.id, (int32_t) n_draft + 1, true);

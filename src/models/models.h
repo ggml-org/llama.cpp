@@ -2855,7 +2855,8 @@ ggml_cgraph * llama_qwen4exp_tape_rebuild_graph(
         const llama_memory_recurrent & mem,
         llama_seq_id                   seq,
         uint32_t                       cell,
-        uint32_t                       n_keep);
+        uint32_t                       n_keep,
+        bool                           from_save); // old state from the device checkpoint instead of the cell
 
 struct llama_model_qwen4exp : public llama_model_base {
     llama_model_qwen4exp(const struct llama_model_params & params) : llama_model_base(params) {}

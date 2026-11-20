@@ -1184,6 +1184,16 @@ extern "C" {
     // tape bytes per sequence (0 before the allocation)
     LLAMA_API size_t  llama_spec_tape_bytes_per_seq(const struct llama_context * ctx);
 
+    // device checkpoint (opt-in, server LLAMA_SRV_SPEC_TAPE_DEVCKPT): with the tape armed, copy the current recurrent
+    // rows of seq_id into a per-sequence buffer on the same devices (allocated on the first call). A later
+    // llama_spec_tape_rebuild then reads the old state from it, and llama_spec_tape_restore copies it back into the
+    // cell of the sequence (the state before the verify batch, as a host checkpoint load would). Same return codes.
+    LLAMA_API int32_t llama_spec_tape_save   (struct llama_context * ctx, llama_seq_id seq_id);
+    LLAMA_API int32_t llama_spec_tape_restore(struct llama_context * ctx, llama_seq_id seq_id);
+
+    // tape and device-checkpoint sizes per buffer and per slot as text (returns the length; 0 before the allocation)
+    LLAMA_API size_t  llama_spec_tape_describe(const struct llama_context * ctx, char * buf, size_t buf_size);
+
     // Token logits obtained from the last call to llama_decode()
     // The logits for which llama_batch.logits[i] != 0 are stored contiguously
     // in the order they have appeared in the batch.
