@@ -11,6 +11,7 @@
 #include <cassert>
 #include <stdexcept>
 #include <cinttypes>
+#include <cstdlib>
 #include <set>
 #include <string>
 #include <vector>
@@ -436,6 +437,40 @@ static void common_params_fit_impl(
         assert(sum_free >= 0 && sum_projected_used >= 0);
         LOG_TRC("%s: projected to use %" PRId64 " MiB of device memory vs. %" PRId64 " MiB of free device memory\n",
             __func__, sum_projected_used/MiB, sum_free/MiB);
+
+        // LLAMA_FIT_CHECK_USER=1|2 (20 Nov 2026, off by default): a placement fixed by the user (-ts and/or -ot, e.g. a
+        // split balanced by time instead of memory) makes the fit give up quietly, at trace level, and the model loads
+        // as given. With this switch the projection of that fixed placement (it includes the -ot pins and the draft /
+        // MTP context) is printed per device at info level against the --fit-target margins; =2 refuses to start when a
+        // device would end below its margin instead of loading into an out-of-memory or a host fallback.
+        bool user_tsplit = false;
+        if (mparams->tensor_split) {
+            for (size_t id = 0; id < nd; id++) {
+                user_tsplit = user_tsplit || mparams->tensor_split[id] != 0.0f;
+            }
+        }
+        const bool user_tbo = mparams->tensor_buft_overrides && mparams->tensor_buft_overrides->pattern != nullptr;
+        const char * check_env = getenv("LLAMA_FIT_CHECK_USER");
+        const int check_user = check_env ? atoi(check_env) : 0;
+        if (check_user > 0 && (user_tsplit || user_tbo)) {
+            bool short_any = false;
+            for (size_t id = 0; id < nd; id++) {
+                const llama_device_memory_data & dmd = dmds_full[id];
+                const bool short_dev = projected_free_per_device[id] < margins[id];
+                short_any = short_any || short_dev;
+                LOG_INF("%s: fit check of the user placement: %s model %6" PRId64 " + context %6" PRId64 " + compute %6" PRId64
+                    " = %6" PRId64 " MiB, free after %6" PRId64 " MiB, target %6" PRId64 " MiB: %s\n",
+                    __func__, dev_names[id].c_str(), int64_t(dmd.mb.model/MiB), int64_t(dmd.mb.context/MiB), int64_t(dmd.mb.compute/MiB),
+                    int64_t(dmd.mb.total()/MiB), projected_free_per_device[id]/MiB, margins[id]/MiB, short_dev ? "SHORT" : "ok");
+            }
+            LOG_INF("%s: fit check of the user placement (%s%s%s): %s\n", __func__,
+                user_tsplit ? "-ts" : "", user_tsplit && user_tbo ? " + " : "", user_tbo ? "-ot" : "",
+                short_any ? "SHORT on at least one device" : "fits every device");
+            if (short_any && check_user >= 2) {
+                LOG_ERR("%s: LLAMA_FIT_CHECK_USER=2: the fixed placement misses a device's margin, refusing to start\n", __func__);
+                exit(1);
+            }
+        }
         if (nd == 1) {
             if (projected_free_per_device[0] >= margins[0]) {
                 LOG_TRC("%s: will leave %" PRId64 " >= %" PRId64 " MiB of free device memory, no changes needed\n",
