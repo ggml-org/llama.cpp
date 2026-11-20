@@ -859,7 +859,24 @@ void llama_context::ls_swap() {
     std::swap(gf_res_prev_active, gf_res_prev_active_alt);
 }
 
+// opt-in host-side phase timing (LLAMA_HOST_TIMING=1, see llama_host_timing_get): unset, no clock is read
+static bool llama_host_timing_on() {
+    static const bool on = [] { const char * e = getenv("LLAMA_HOST_TIMING"); return e != nullptr && atoi(e) != 0; }();
+    return on;
+}
+
+namespace {
+struct llama_ht_scope {
+    int64_t * acc;
+    int64_t   t0;
+    explicit llama_ht_scope(int64_t * a) : acc(a), t0(a ? ggml_time_us() : 0) {}
+    ~llama_ht_scope() { if (acc) { *acc += ggml_time_us() - t0; } }
+};
+}
+
 ggml_status llama_context::graph_compute_lockstep(bool batched) {
+    llama_ht_scope ht_compute(llama_host_timing_on() ? &ht_us[LLAMA_HOST_TIMING_COMPUTE] : nullptr);
+
     // called with the bundles swapped: sched_alt = the first ubatch's scheduler, sched = the second's
     int n_threads        = batched ? cparams.n_threads_batch : cparams.n_threads;
     ggml_threadpool_t tp = batched ? threadpool_batch        : threadpool;
@@ -1085,7 +1102,11 @@ void llama_context::synchronize() {
         return;
     }
 
-    ggml_backend_sched_synchronize(sched.get());
+    {
+        // waits inside decode() are counted in the phase they happen in
+        llama_ht_scope ht_sync(llama_host_timing_on() && !ht_in_decode ? &ht_us[LLAMA_HOST_TIMING_SYNC] : nullptr);
+        ggml_backend_sched_synchronize(sched.get());
+    }
 
     // FIXME: if multiple single tokens are evaluated without a synchronization,
     // the stats will be added to the prompt evaluation stats
@@ -1983,6 +2004,11 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     auto * res = get_gf_res_prev();
     auto * gf  = res->get_gf();
 
+    const bool ht_on = llama_host_timing_on();
+    if (ht_on) {
+        ht_us[LLAMA_HOST_TIMING_N_UBATCH]++;
+    }
+
     // the new graph parameters
     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
     const auto gparams = graph_params(res, ubatch, mctx, gtype);
@@ -2000,6 +2026,11 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
         n_reused++;
     } else {
+        llama_ht_scope ht_build(ht_on ? &ht_us[LLAMA_HOST_TIMING_BUILD] : nullptr);
+        if (ht_on) {
+            ht_us[LLAMA_HOST_TIMING_N_BUILD]++;
+        }
+
         gf_res_prev_active = nullptr;
         res->reset();
 
@@ -2030,6 +2061,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     // set the input data for the input tensors
     {
         //const auto t_start_us = ggml_time_us();
+        llama_ht_scope ht_inputs(ht_on ? &ht_us[LLAMA_HOST_TIMING_INPUTS] : nullptr);
 
         // FIXME this call causes a crash if any model inputs were not used in the graph and were therefore not allocated
         res->set_inputs(&ubatch);
@@ -2310,6 +2342,19 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         return encode(batch_inp);
     }
 
+    // LLAMA_HOST_TIMING=1: wall time of the whole call, and synchronize() calls inside it are not counted as SYNC
+    const bool ht_on = llama_host_timing_on();
+    struct ht_decode_guard {
+        bool & flag;
+        explicit ht_decode_guard(bool & fl, bool on) : flag(fl) { if (on) { flag = true; } }
+        ~ht_decode_guard() { flag = false; }
+    } ht_guard(ht_in_decode, ht_on);
+    llama_ht_scope ht_decode(ht_on ? &ht_us[LLAMA_HOST_TIMING_DECODE] : nullptr);
+    const int64_t ht_t_prep0 = ht_on ? ggml_time_us() : 0;
+    if (ht_on) {
+        ht_us[LLAMA_HOST_TIMING_N_DECODE]++;
+    }
+
     if (batch_inp.tokens.empty()) {
         LLAMA_LOG_ERROR("%s: n_tokens == 0\n", __func__);
         return -1;
@@ -2468,6 +2513,12 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         return -2;
     };
 
+    if (ht_on) {
+        ht_us[LLAMA_HOST_TIMING_PREP]      += ggml_time_us() - ht_t_prep0;
+        ht_us[LLAMA_HOST_TIMING_N_TOKENS]  += n_tokens_all;
+        ht_us[LLAMA_HOST_TIMING_N_OUTPUTS] += n_outputs_all;
+    }
+
     // start a new sampling transaction for this logical batch
     for (const auto & entry : sampling.samplers) {
         llama_sampler_backend_begin(entry.second);
@@ -2561,6 +2612,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         return -3;
     };
     const auto ls_post = [&](const llm_graph_result * res, const llama_ubatch & ubatch) {
+        llama_ht_scope ht_output(ht_on ? &ht_us[LLAMA_HOST_TIMING_OUTPUT] : nullptr);
+
         // plot the computation graph in dot format (for debugging purposes)
         //if (n_past%100 == 0) {
         //    ggml_graph_dump_dot(gf, NULL, "llama.dot");
@@ -2787,6 +2840,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
     // set output mappings
     if (n_outputs > 0) {
+        llama_ht_scope ht_output(ht_on ? &ht_us[LLAMA_HOST_TIMING_OUTPUT] : nullptr);
+
         bool sorted_output = true;
 
         auto & out_ids = balloc->get_out_ids();
@@ -3356,7 +3411,9 @@ void llama_context::sched_graph_realloc(ggml_backend_sched_t sched, ggml_cgraph 
 ggml_status llama_context::graph_compute(
             ggml_cgraph * gf,
                    bool   batched) {
-    int n_threads        = batched ? cparams.n_threads_batch : cparams.n_threads;
+    llama_ht_scope ht_compute(llama_host_timing_on() ? &ht_us[LLAMA_HOST_TIMING_COMPUTE] : nullptr);
+
+    int n_threads       = batched ? cparams.n_threads_batch : cparams.n_threads;
     ggml_threadpool_t tp = batched ? threadpool_batch        : threadpool;
 
     if (backend_cpu != nullptr) {
@@ -4936,6 +4993,17 @@ bool llama_get_causal_attn(const llama_context * ctx) {
 
 void llama_synchronize(llama_context * ctx) {
     ctx->synchronize();
+}
+
+bool llama_host_timing_get(const llama_context * ctx, int64_t * out, int32_t n) {
+    if (!llama_host_timing_on() || ctx == nullptr || out == nullptr) {
+        return false;
+    }
+    const int32_t m = std::min<int32_t>(n, LLAMA_HOST_TIMING_COUNT);
+    for (int32_t i = 0; i < m; ++i) {
+        out[i] = ctx->ht_us[i];
+    }
+    return true;
 }
 
 float * llama_get_logits(llama_context * ctx) {

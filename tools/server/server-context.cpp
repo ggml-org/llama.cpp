@@ -46,6 +46,51 @@
 
 constexpr int HTTP_POLLING_SECONDS = 1;
 
+// LLAMA_HOST_TIMING=1: host-side time of the server loop by phase (microseconds) and counts, summed over the process;
+// each slot prints the difference over its generation phase in one "host-timing" line (see print_timings)
+// unset: no clock is read and nothing is printed
+enum srv_ht_field {
+    SRV_HT_DRAFT = 0,      // common_speculative_draft (all drafting slots of the step)
+    SRV_HT_CKPT_SAVE,      // speculative checkpoint before a long draft: target state read-back + draft state
+    SRV_HT_DECODE,         // the llama_process() call (host side; the device runs on)
+    SRV_HT_SYNC,           // llama_synchronize() after it (device work + read-backs)
+    SRV_HT_SPEC_PROCESS,   // common_speculative_process (draft model / MTP catch-up on the batch)
+    SRV_HT_SAMPLE,         // sampling: single-token steps and draft verification
+    SRV_HT_RESTORE,        // checkpoint restore after a partial acceptance (state write + seq_rm)
+    SRV_HT_SEQ_RM,         // seq_rm of the rejected draft tail on the normal path
+    SRV_HT_SPEC_ACCEPT,    // common_speculative_accept
+    SRV_HT_N_CKPT_SAVE,
+    SRV_HT_CKPT_SAVE_BYTES,
+    SRV_HT_N_RESTORE,
+    SRV_HT_RESTORE_BYTES,
+    SRV_HT_N_REPLAY_TOK,   // tokens decoded again by the replays after the restores
+    SRV_HT_N_ROLLBACK,     // rejected draft tokens at the restores
+    SRV_HT_N_RESTORE_RS,   // restores whose rollback was within n_rs_seq (candidates for LLAMA_SRV_SPEC_RS_TAIL)
+    SRV_HT_N_RS_TAIL,      // restores avoided by LLAMA_SRV_SPEC_RS_TAIL
+    SRV_HT_N_VERIFY,       // verify steps that reached the acceptance bookkeeping
+    SRV_HT_COUNT,
+};
+
+static int64_t g_srv_ht[SRV_HT_COUNT] = {};
+
+static bool srv_ht_on() {
+    static const bool on = [] { const char * e = getenv("LLAMA_HOST_TIMING"); return e != nullptr && atoi(e) != 0; }();
+    return on;
+}
+
+static void srv_ht_add(srv_ht_field f, int64_t v) {
+    if (srv_ht_on()) {
+        g_srv_ht[f] += v;
+    }
+}
+
+struct srv_ht_scope {
+    int     f;
+    int64_t t0;
+    explicit srv_ht_scope(srv_ht_field fld) : f(srv_ht_on() ? (int) fld : -1), t0(f >= 0 ? ggml_time_us() : 0) {}
+    ~srv_ht_scope() { if (f >= 0) { g_srv_ht[f] += ggml_time_us() - t0; } }
+};
+
 static common_speculative_output_limits server_output_limits(const common_params & params) {
     if (!params.mmproj.path.empty()) {
         const auto mcaps = mtmd_get_cap_from_file(params.mmproj.path.c_str());
@@ -320,6 +365,56 @@ struct server_slot {
     common_prompt_checkpoint spec_ckpt;
     bool spec_is_replay = false;
     std::mt19937 spec_synth_rng;
+
+    // LLAMA_HOST_TIMING=1: counters at the start of the generation phase (server loop, library)
+    bool    ht_started = false;
+    int64_t ht_srv0[SRV_HT_COUNT] = {};
+    int64_t ht_lib0[LLAMA_HOST_TIMING_COUNT] = {};
+
+    void ht_begin() {
+        if (!srv_ht_on()) {
+            return;
+        }
+        std::copy(std::begin(g_srv_ht), std::end(g_srv_ht), std::begin(ht_srv0));
+        if (!llama_host_timing_get(ctx_tgt, ht_lib0, LLAMA_HOST_TIMING_COUNT)) {
+            std::fill(std::begin(ht_lib0), std::end(ht_lib0), 0);
+        }
+        ht_started = true;
+    }
+
+    void ht_print() const {
+        if (!srv_ht_on() || !ht_started) {
+            return;
+        }
+        int64_t lib[LLAMA_HOST_TIMING_COUNT] = {};
+        if (!llama_host_timing_get(ctx_tgt, lib, LLAMA_HOST_TIMING_COUNT)) {
+            return;
+        }
+        const auto s = [&](srv_ht_field f) { return (double) (g_srv_ht[f] - ht_srv0[f]); };
+        const auto l = [&](llama_host_timing_field f) { return (double) (lib[f] - ht_lib0[f]); };
+        const double ms = 1e-3;
+        const double mib = 1.0/(1024.0*1024.0);
+
+        SLT_INF(*this, "host-timing srv (ms): gen %.1f | draft %.1f, ckpt-save %.1f (%.0f x %.1f MiB), decode-call %.1f, sync %.1f, "
+                "spec-process %.1f, sample %.1f, restore %.1f (%.0f x %.1f MiB), seq_rm %.1f, spec-accept %.1f | "
+                "verify steps %.0f, restores %.0f (rejected %.0f, within n_rs_seq %.0f, avoided %.0f), replay tokens %.0f\n",
+                stats.t_gen_ms(),
+                s(SRV_HT_DRAFT)*ms, s(SRV_HT_CKPT_SAVE)*ms,
+                s(SRV_HT_N_CKPT_SAVE), s(SRV_HT_N_CKPT_SAVE) > 0 ? s(SRV_HT_CKPT_SAVE_BYTES)*mib/s(SRV_HT_N_CKPT_SAVE) : 0.0,
+                s(SRV_HT_DECODE)*ms, s(SRV_HT_SYNC)*ms, s(SRV_HT_SPEC_PROCESS)*ms, s(SRV_HT_SAMPLE)*ms,
+                s(SRV_HT_RESTORE)*ms, s(SRV_HT_N_RESTORE), s(SRV_HT_N_RESTORE) > 0 ? s(SRV_HT_RESTORE_BYTES)*mib/s(SRV_HT_N_RESTORE) : 0.0,
+                s(SRV_HT_SEQ_RM)*ms, s(SRV_HT_SPEC_ACCEPT)*ms,
+                s(SRV_HT_N_VERIFY), s(SRV_HT_N_RESTORE), s(SRV_HT_N_ROLLBACK), s(SRV_HT_N_RESTORE_RS), s(SRV_HT_N_RS_TAIL),
+                s(SRV_HT_N_REPLAY_TOK));
+        SLT_INF(*this, "host-timing lib (ms): decode %.1f = prep %.1f + build %.1f (%.0f of %.0f ubatches) + inputs %.1f + compute %.1f "
+                "+ output %.1f (+ rest); sync outside decode %.1f | decodes %.0f, tokens %.0f, outputs %.0f "
+                "(server-wide: while other slots generate, their work is included)\n",
+                l(LLAMA_HOST_TIMING_DECODE)*ms, l(LLAMA_HOST_TIMING_PREP)*ms, l(LLAMA_HOST_TIMING_BUILD)*ms,
+                l(LLAMA_HOST_TIMING_N_BUILD), l(LLAMA_HOST_TIMING_N_UBATCH),
+                l(LLAMA_HOST_TIMING_INPUTS)*ms, l(LLAMA_HOST_TIMING_COMPUTE)*ms, l(LLAMA_HOST_TIMING_OUTPUT)*ms,
+                l(LLAMA_HOST_TIMING_SYNC)*ms,
+                l(LLAMA_HOST_TIMING_N_DECODE), l(LLAMA_HOST_TIMING_N_TOKENS), l(LLAMA_HOST_TIMING_N_OUTPUTS));
+    }
 
     // TODO: move members that belong to the task (such as `generated`, `has_new_line`) to task_results_state
     //       see https://github.com/ggml-org/llama.cpp/pull/18283#issuecomment-3710175837
@@ -834,6 +929,8 @@ struct server_slot {
         }
 
         common_speculative_print_stats(spec);
+
+        ht_print();
     }
 
     json to_json(bool only_metrics = false) const {
@@ -3988,6 +4085,7 @@ private:
         // generate the actual drafts (if any)
         if (!drafting.empty()) {
             queue_tasks.yield_to_queue([&]() {
+                srv_ht_scope ht_draft(SRV_HT_DRAFT);
                 ggml_trace("spd0", 0, 0);
                 common_speculative_draft(spec.get());
                 ggml_trace("spd1", 0, 0);
@@ -3998,6 +4096,8 @@ private:
         iterate(drafting, [&](server_slot & slot) {
             auto & draft = slot.spec_draft;
             auto & ckpt  = slot.spec_ckpt;
+
+            srv_ht_scope ht_ckpt(SRV_HT_CKPT_SAVE);
 
             slot.stats.n_draft_tokens += draft.size();
             slot.spec_last_drafted = draft.size();
@@ -4031,6 +4131,8 @@ private:
                     ggml_trace("ckt0", slot.id, 0);
                     ckpt.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
                     ggml_trace("ckt1", slot.id, 0);
+                    srv_ht_add(SRV_HT_N_CKPT_SAVE, 1);
+                    srv_ht_add(SRV_HT_CKPT_SAVE_BYTES, (int64_t) ckpt.data_tgt.size());
 
                     //const int64_t t_total = ggml_time_us() - t_start;
                     //printf("checkpoint total: %f ms\n", t_total / 1000.0);
@@ -4817,8 +4919,12 @@ private:
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
         queue_tasks.yield_to_queue([&]() {
-            ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+            {
+                srv_ht_scope ht_decode(SRV_HT_DECODE);
+                ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+            }
             if (ret == 0 && has_output) {
+                srv_ht_scope ht_sync(SRV_HT_SYNC);
                 llama_synchronize(ctx_tgt);
             }
         });
@@ -4882,6 +4988,7 @@ private:
         if (spec) {
             bool ok = true;
             queue_tasks.yield_to_queue([&]() {
+                srv_ht_scope ht_spp(SRV_HT_SPEC_PROCESS);
                 ggml_trace("spp0", 0, 0);
                 ok = common_speculative_process(spec.get(), batch.view);
                 ggml_trace("spp1", 0, 0);
@@ -4984,6 +5091,7 @@ private:
 
                 // prompt evaluated for next-token prediction
                 slot.state = SLOT_STATE_GENERATING;
+                slot.ht_begin();
 
                 if (slot.can_speculate()) {
                     common_speculative_begin(spec.get(), slot.id, slot.prompt.tokens.get_text_tokens());
@@ -5001,6 +5109,7 @@ private:
 
             llama_token id;
             {
+                srv_ht_scope ht_sample(SRV_HT_SAMPLE);
                 scoped_timer timer(t_sampl, n_sampl);
                 id = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, tok_idx);
             }
@@ -5071,6 +5180,8 @@ private:
                 static const bool replay_verify = [] { const char * e = getenv("LLAMA_SRV_REPLAY_VERIFY"); return e != nullptr && atoi(e) != 0; }();
 
                 std::vector<llama_token> accepted;
+                {
+                srv_ht_scope ht_sample(SRV_HT_SAMPLE);
                 if (!synth_probs.empty()) {
                     // synthetic acceptance replaces verification entirely, so it comes first
                     accepted = server_sample_and_accept_synth(
@@ -5086,6 +5197,7 @@ private:
                 } else {
                     accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
                 }
+                }
 
                 GGML_ASSERT(accepted.size() >= 1);
 
@@ -5097,8 +5209,38 @@ private:
                     (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt));
 
                 // check for partial draft acceptance
-                if (n_rollback > 0) {
-                    if (use_ckpt_tgt) {
+                if (n_rollback > 0 && use_ckpt_tgt) {
+                    const bool rollback_in_rs = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS &&
+                                                n_rollback <= llama_n_rs_seq(ctx_tgt);
+
+                    // LLAMA_SRV_SPEC_RS_TAIL=1: a long draft rejected within its last n_rs_seq tokens is rolled back with the
+                    // recurrent snapshots that the verify batch wrote for its last n_rs_seq + 1 tokens, as a short MTP draft
+                    // is, instead of restoring the checkpoint and decoding the accepted part again. It takes effect only when
+                    // the memory accepts the rollback, which for a ubatch longer than n_rs_seq + 1 needs LLAMA_RS_LONG_TAIL=1
+                    // in the library; refused, nothing is changed and the checkpoint is restored as before
+                    static const bool rs_tail = [] { const char * e = getenv("LLAMA_SRV_SPEC_RS_TAIL"); return e != nullptr && atoi(e) != 0; }();
+
+                    bool rolled_back = false;
+                    if (rs_tail && rollback_in_rs && !slot.spec_is_replay) {
+                        srv_ht_scope ht_rm(SRV_HT_SEQ_RM);
+                        const llama_pos p0 = slot.prompt.tokens.pos_next() - (llama_pos) n_rollback;
+                        rolled_back = llama_memory_seq_rm(llama_get_memory(slot.ctx_tgt), slot.id, p0, -1);
+                    }
+
+                    if (rolled_back) {
+                        srv_ht_add(SRV_HT_N_RS_TAIL, 1);
+                        if (trace > 0) {
+                            SLT_INF(slot, "accepted %2zu/%2zu draft tokens (rolled back with the recurrent snapshots)\n", accepted.size() - 1, slot.spec_draft.size());
+                        }
+                        // the normal path below keeps the accepted tokens; its seq_rm repeats the target removal (a no-op now)
+                    } else {
+                        srv_ht_scope ht_restore(SRV_HT_RESTORE);
+                        srv_ht_add(SRV_HT_N_RESTORE, 1);
+                        srv_ht_add(SRV_HT_RESTORE_BYTES, (int64_t) slot.spec_ckpt.data_tgt.size());
+                        srv_ht_add(SRV_HT_N_REPLAY_TOK, (int64_t) accepted.size() + 1); // the sampled token + the accepted tokens
+                        srv_ht_add(SRV_HT_N_ROLLBACK, (int64_t) n_rollback);
+                        srv_ht_add(SRV_HT_N_RESTORE_RS, rollback_in_rs ? 1 : 0);
+
                         if (slot.spec_is_replay) {
                             // a replay that is rolled back again: the loop candidate, so it is always logged
                             SLT_WRN(slot, "replayed draft rejected again: accepted %zu of %zu, restoring the checkpoint once more (n_tokens = %d)\n",
@@ -5137,9 +5279,13 @@ private:
                     SLT_INF(slot, "accepted %2zu/%2zu draft tokens\n", accepted.size() - 1, n_draft);
                 }
 
-                ggml_trace("spa0", slot.id, 0);
-                common_speculative_accept(spec.get(), slot.id, accepted.size() - 1);
-                ggml_trace("spa1", slot.id, 0);
+                {
+                    srv_ht_scope ht_accept(SRV_HT_SPEC_ACCEPT);
+                    ggml_trace("spa0", slot.id, 0);
+                    common_speculative_accept(spec.get(), slot.id, accepted.size() - 1);
+                    ggml_trace("spa1", slot.id, 0);
+                }
+                srv_ht_add(SRV_HT_N_VERIFY, 1);
 
                 slot.spec_draft = std::move(accepted);
             }
@@ -5191,7 +5337,10 @@ private:
             slot.sampled = ids.back(); // last accepted token
             SLT_DBG(slot, "add accepted tokens: sampled=%d, ids.size=%zu, n_draft=%zu\n", slot.sampled, ids.size(), n_draft);
 
-            slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
+            {
+                srv_ht_scope ht_rm(SRV_HT_SEQ_RM);
+                slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
+            }
 
             for (size_t i = 0; i < ids.size(); ++i) {
                 completion_token_output result;

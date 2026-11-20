@@ -520,4 +520,9 @@ private:
     mutable int32_t n_eval   = 0; // number of eval calls
 
     mutable int32_t n_reused = 0; // number of times the previous graph was reused
+
+public:
+    // opt-in host-side phase timing (LLAMA_HOST_TIMING=1), indexed by llama_host_timing_field
+    mutable int64_t ht_us[LLAMA_HOST_TIMING_COUNT] = {};
+    mutable bool    ht_in_decode = false;
 };

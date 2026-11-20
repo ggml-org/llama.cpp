@@ -1120,6 +1120,27 @@ extern "C" {
     // and is not necessary to call it explicitly in most cases
     LLAMA_API void llama_synchronize(struct llama_context * ctx);
 
+    // opt-in host-side timing of decode() phases (env LLAMA_HOST_TIMING=1; off: nothing is timed)
+    // the values are cumulative since the context was made, in microseconds (counts for the N_ fields)
+    enum llama_host_timing_field {
+        LLAMA_HOST_TIMING_DECODE = 0, // wall time inside decode() (llama_decode / llama_process DECODE)
+        LLAMA_HOST_TIMING_PREP,       // batch split + memory init_batch (cell search) + output buffer reserve
+        LLAMA_HOST_TIMING_BUILD,      // graph build + scheduler alloc, for graphs that were not reused
+        LLAMA_HOST_TIMING_INPUTS,     // set_inputs (token ids, positions, masks, recurrent state ids)
+        LLAMA_HOST_TIMING_COMPUTE,    // host time inside graph_compute (submission, CPU-backend splits such as GET_ROWS, blocking copies)
+        LLAMA_HOST_TIMING_OUTPUT,     // queueing the logits / embedding read-back and the output mapping
+        LLAMA_HOST_TIMING_SYNC,       // waiting in synchronize() outside decode() (device work and read-backs still in flight)
+        LLAMA_HOST_TIMING_N_DECODE,
+        LLAMA_HOST_TIMING_N_UBATCH,
+        LLAMA_HOST_TIMING_N_BUILD,
+        LLAMA_HOST_TIMING_N_TOKENS,
+        LLAMA_HOST_TIMING_N_OUTPUTS,
+        LLAMA_HOST_TIMING_COUNT,
+    };
+
+    // copies min(n, LLAMA_HOST_TIMING_COUNT) values into out; returns false (and copies nothing) if LLAMA_HOST_TIMING is unset
+    LLAMA_API bool llama_host_timing_get(const struct llama_context * ctx, int64_t * out, int32_t n);
+
     // Token logits obtained from the last call to llama_decode()
     // The logits for which llama_batch.logits[i] != 0 are stored contiguously
     // in the order they have appeared in the batch.
