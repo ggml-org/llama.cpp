@@ -5042,18 +5042,9 @@ llama_memory_recurrent * llama_context::spec_tape_mem() {
     return spec_tape_mr;
 }
 
-int32_t llama_context::spec_tape_rebuild(llama_seq_id seq_id, uint32_t n_keep, bool keep_armed) {
-    llama_memory_recurrent * mr = spec_tape_mr;
-    if (mr == nullptr) {
-        return llama_memory_recurrent::TAPE_E_NOT_ARMED;
-    }
-
-    uint32_t cell = 0;
-    const int32_t rc = mr->tape_check(seq_id, n_keep, cell);
-    if (rc != llama_memory_recurrent::TAPE_OK) {
-        return rc;
-    }
-
+// run a small graph of the speculative tape (rebuild, device checkpoint save / restore) on the scheduler of the context;
+// the decode graph's allocation is given up, the next decode builds and allocates its graph again
+int32_t llama_context::spec_tape_run(const std::function<ggml_cgraph * (ggml_context *)> & build) {
     synchronize();
 
     const size_t n_tensors = 65536;
@@ -5066,12 +5057,11 @@ int32_t llama_context::spec_tape_rebuild(llama_seq_id seq_id, uint32_t n_keep, b
         return llama_memory_recurrent::TAPE_E_GRAPH;
     }
 
-    ggml_cgraph * gf = llama_qwen4exp_tape_rebuild_graph(ctx0.get(), model, *mr, seq_id, cell, n_keep);
+    ggml_cgraph * gf = build(ctx0.get());
     if (gf == nullptr) {
         return llama_memory_recurrent::TAPE_E_GRAPH;
     }
 
-    // the scheduler is taken from the decode graph: the next decode builds and allocates its graph again
     gf_res_prev_active = nullptr;
     spec_tape_res.clear();
 
@@ -5084,13 +5074,128 @@ int32_t llama_context::spec_tape_rebuild(llama_seq_id seq_id, uint32_t n_keep, b
     const ggml_status st = ggml_backend_sched_graph_compute(sched.get(), gf);
     ggml_backend_sched_reset(sched.get());
 
-    if (st != GGML_STATUS_SUCCESS) {
-        // the cell may be half written: the caller restores the checkpoint again (its fallback path does)
-        return llama_memory_recurrent::TAPE_E_GRAPH;
+    return st == GGML_STATUS_SUCCESS ? (int32_t) llama_memory_recurrent::TAPE_OK : (int32_t) llama_memory_recurrent::TAPE_E_GRAPH;
+}
+
+int32_t llama_context::spec_tape_rebuild(llama_seq_id seq_id, uint32_t n_keep, bool keep_armed) {
+    llama_memory_recurrent * mr = spec_tape_mr;
+    if (mr == nullptr || seq_id < 0 || (size_t) seq_id >= mr->tape_arms.size()) {
+        return llama_memory_recurrent::TAPE_E_NOT_ARMED;
+    }
+
+    // with a device checkpoint the old state is read from it (the cache holds the verify batch state);
+    // without, the host checkpoint has been loaded into the cell
+    const auto & arm = mr->tape_arms[seq_id];
+    const bool from_save = arm.on && arm.dev_saved;
+
+    uint32_t cell = 0;
+    int32_t rc = llama_memory_recurrent::TAPE_OK;
+    if (from_save) {
+        if (arm.bad || n_keep == 0 || n_keep > arm.n_seen || n_keep > arm.n_rows) {
+            return llama_memory_recurrent::TAPE_E_INCOMPLETE;
+        }
+        rc = mr->tape_check_saved(seq_id, cell);
+    } else {
+        rc = mr->tape_check(seq_id, n_keep, cell);
+    }
+    if (rc != llama_memory_recurrent::TAPE_OK) {
+        return rc;
+    }
+
+    rc = spec_tape_run([&](ggml_context * ctx0) {
+        return llama_qwen4exp_tape_rebuild_graph(ctx0, model, *mr, seq_id, cell, n_keep, from_save);
+    });
+    if (rc != llama_memory_recurrent::TAPE_OK) {
+        // the cell may be half written: the caller restores the checkpoint (host or device) before its fallback
+        return rc;
     }
 
     mr->tape_commit(seq_id, cell, n_keep, keep_armed);
 
+    return llama_memory_recurrent::TAPE_OK;
+}
+
+// copy the recurrent rows of one cache row into / out of the device checkpoint of seq_id
+static ggml_cgraph * llama_spec_tape_save_graph(ggml_context * ctx0, const llama_memory_recurrent & mr, llama_seq_id seq_id,
+        uint32_t cache_row, bool to_save) {
+    ggml_cgraph * gf = ggml_new_graph_custom(ctx0, 4096, false);
+    for (size_t il = 0; il < mr.tape.size(); ++il) {
+        const auto & t = mr.tape[il];
+        if (t.x == nullptr) {
+            continue;
+        }
+        const std::pair<ggml_tensor *, ggml_tensor *> pairs[3] = {
+            { mr.s_l[il], t.save_s }, { mr.r_l[il], t.save_r }, { mr.p_l[il], t.save_p },
+        };
+        for (const auto & [cache, save] : pairs) {
+            if (cache == nullptr) {
+                continue;
+            }
+            if (save == nullptr || save->ne[0] != cache->ne[0] || save->type != cache->type) {
+                return nullptr;
+            }
+            ggml_tensor * c = ggml_view_1d(ctx0, cache, cache->ne[0], (size_t) cache_row*cache->nb[1]);
+            ggml_tensor * v = ggml_view_1d(ctx0, save,  save->ne[0],  (size_t) seq_id*save->nb[1]);
+            ggml_build_forward_expand(gf, to_save ? ggml_cpy(ctx0, c, v) : ggml_cpy(ctx0, v, c));
+        }
+    }
+    return gf;
+}
+
+int32_t llama_context::spec_tape_save(llama_seq_id seq_id) {
+    llama_memory_recurrent * mr = spec_tape_mr;
+    if (mr == nullptr) {
+        return llama_memory_recurrent::TAPE_E_NOT_ARMED;
+    }
+    int32_t rc = mr->tape_save_alloc();
+    if (rc != llama_memory_recurrent::TAPE_OK) {
+        return rc;
+    }
+
+    uint32_t  src_row = 0;
+    uint32_t  cell    = 0;
+    llama_pos pos     = -1;
+    rc = mr->tape_save_src(seq_id, src_row, cell, pos);
+    if (rc != llama_memory_recurrent::TAPE_OK) {
+        return rc;
+    }
+
+    rc = spec_tape_run([&](ggml_context * ctx0) {
+        return llama_spec_tape_save_graph(ctx0, *mr, seq_id, src_row, true);
+    });
+    if (rc != llama_memory_recurrent::TAPE_OK) {
+        return rc;
+    }
+
+    mr->tape_save_done(seq_id, cell, pos);
+    return llama_memory_recurrent::TAPE_OK;
+}
+
+int32_t llama_context::spec_tape_restore(llama_seq_id seq_id) {
+    llama_memory_recurrent * mr = spec_tape_mr;
+    if (mr == nullptr || seq_id < 0 || (size_t) seq_id >= mr->tape_arms.size()) {
+        return llama_memory_recurrent::TAPE_E_NOT_ARMED;
+    }
+    const auto & arm = mr->tape_arms[seq_id];
+    if (!arm.on || !arm.dev_saved) {
+        return llama_memory_recurrent::TAPE_E_NOT_ARMED;
+    }
+    // the cell must still be the saved one and hold this sequence alone
+    const int32_t tail = mr->cells[seq_id].tail;
+    if (tail < 0 || (uint32_t) tail != arm.save_cell || mr->cells[tail].seq_id.size() != 1) {
+        return llama_memory_recurrent::TAPE_E_CELL;
+    }
+
+    const uint32_t save_cell = arm.save_cell;
+    const int32_t rc = spec_tape_run([&](ggml_context * ctx0) {
+        // into plane 0 of the cell
+        return llama_spec_tape_save_graph(ctx0, *mr, seq_id, save_cell, false);
+    });
+    if (rc != llama_memory_recurrent::TAPE_OK) {
+        return rc;
+    }
+
+    mr->tape_restore_done(seq_id);
     return llama_memory_recurrent::TAPE_OK;
 }
 
@@ -5128,6 +5233,25 @@ size_t llama_spec_tape_read_state(llama_context * ctx, llama_seq_id seq_id, int3
 
 size_t llama_spec_tape_bytes_per_seq(const llama_context * ctx) {
     return ctx->spec_tape_mr != nullptr ? ctx->spec_tape_mr->tape_bytes_per_seq() : 0;
+}
+
+int32_t llama_spec_tape_save(llama_context * ctx, llama_seq_id seq_id) {
+    return ctx->spec_tape_save(seq_id);
+}
+
+int32_t llama_spec_tape_restore(llama_context * ctx, llama_seq_id seq_id) {
+    return ctx->spec_tape_restore(seq_id);
+}
+
+size_t llama_spec_tape_describe(const llama_context * ctx, char * buf, size_t buf_size) {
+    if (ctx->spec_tape_mr == nullptr) {
+        return 0;
+    }
+    const std::string d = ctx->spec_tape_mr->tape_describe();
+    if (buf != nullptr && buf_size > 0) {
+        snprintf(buf, buf_size, "%s", d.c_str());
+    }
+    return d.size();
 }
 
 bool llama_host_timing_get(const llama_context * ctx, int64_t * out, int32_t n) {

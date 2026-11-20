@@ -5,6 +5,7 @@
 #include "llama-memory.h"
 
 #include <map>
+#include <string>
 #include <set>
 #include <vector>
 
@@ -138,6 +139,11 @@ public:
         ggml_tensor * g = nullptr; // [H_v, rows, n_seq_max]: gate as fed to GATED_DELTA_NET
         ggml_tensor * b = nullptr; // [H_v, rows, n_seq_max]: beta as fed to GATED_DELTA_NET
         ggml_tensor * p = nullptr; // [rows, hc_dim, n_seq_max]: PLE conv input columns (PLE layers only)
+
+        // device checkpoint (LLAMA_SRV_SPEC_TAPE_DEVCKPT): the recurrent rows of a sequence before the verify batch
+        ggml_tensor * save_s = nullptr; // [n_embd_s, n_seq_max]
+        ggml_tensor * save_r = nullptr; // [n_embd_r, n_seq_max]
+        ggml_tensor * save_p = nullptr; // [ple_conv_state, n_seq_max] (PLE layers only)
     };
 
     struct tape_seg {
@@ -151,6 +157,10 @@ public:
         llama_pos pos0   = -1;    // position of tape row 0
         uint32_t  n_rows = 0;     // rows announced by tape_arm
         uint32_t  n_seen = 0;     // rows written so far (in order)
+
+        bool      dev_saved = false; // tape_save ran: the state before row 0 is in the save tensors
+        uint32_t  save_cell = 0;     // the cell it was read from (and is restored to)
+        llama_pos save_pos  = -1;    // its position (pos0 - 1)
         std::vector<tape_seg> segs;
     };
 
@@ -169,6 +179,7 @@ public:
     std::vector<tape_layer> tape;
     std::vector<tape_arm_state> tape_arms;
     int      tape_status = 0; // 0 = not allocated yet, 1 = ready, < 0 = TAPE_E_* (permanent)
+    int      tape_save_status = 0; // the same for the device checkpoint tensors
     uint32_t tape_rows   = 0;
 
     // the ubatch the tape copies of the next graph belong to (set in apply(), see tape_on_apply)
@@ -178,6 +189,19 @@ public:
     std::vector<int64_t> tape_plan_row0; // per sequence index s of that ubatch: first tape row, or -1
 
     int32_t tape_alloc(uint32_t n_rows);
+    int32_t tape_save_alloc();
+
+    // device checkpoint: the row the current state of seq_id is read from (as state_write reads it), its cell and
+    // position; TAPE_OK or a TAPE_E_* code
+    int32_t tape_save_src(llama_seq_id seq_id, uint32_t & src_row, uint32_t & cell, llama_pos & pos) const;
+    void    tape_save_done(llama_seq_id seq_id, uint32_t cell, llama_pos pos);
+
+    // rebuild / restore from the device checkpoint: the cell must still be the saved one, alone, no pending rollback
+    int32_t tape_check_saved(llama_seq_id seq_id, uint32_t & cell) const;
+    void    tape_restore_done(llama_seq_id seq_id);
+
+    // human-readable tape and device-checkpoint sizes per buffer (per sequence), for the server log
+    std::string tape_describe() const;
     int32_t tape_arm(llama_seq_id seq_id, llama_pos pos0, uint32_t n_rows, uint32_t rows_max);
     void    tape_disarm(llama_seq_id seq_id);
     void    tape_on_apply(const llama_ubatch & ubatch);

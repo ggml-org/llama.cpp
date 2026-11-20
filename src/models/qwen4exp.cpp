@@ -1649,7 +1649,8 @@ ggml_cgraph * llama_qwen4exp_tape_rebuild_graph(
         const llama_memory_recurrent & mem,
         llama_seq_id                   seq,
         uint32_t                       cell,
-        uint32_t                       n_keep) {
+        uint32_t                       n_keep,
+        bool                           from_save) {
     const auto & hparams = model.hparams;
 
     const int64_t head_k_dim  = hparams.ssm_d_state;
@@ -1696,20 +1697,29 @@ ggml_cgraph * llama_qwen4exp_tape_rebuild_graph(
             return nullptr;
         }
 
-        // delta-net conv history: plane 0 row of the cell, [state_cols, C]
+        if (from_save && (t.save_s == nullptr || t.save_r == nullptr || (p_all != nullptr && t.save_p == nullptr))) {
+            return nullptr;
+        }
+
+        // delta-net conv history: plane 0 row of the cell, [state_cols, C] (written at the end)
         ggml_tensor * r_row = ggml_view_2d(ctx0, r_all, state_cols, C, ggml_row_size(r_all->type, state_cols),
                 (size_t) cell*r_all->nb[1]);
+        // the old history: the same row (host checkpoint loaded into the cache) or the device checkpoint
+        ggml_tensor * r_old = from_save
+            ? ggml_view_2d(ctx0, t.save_r, state_cols, C, ggml_row_size(t.save_r->type, state_cols), (size_t) seq*t.save_r->nb[1])
+            : r_row;
 
         // [state_cols + r_end, C]: old history, then the tape rows (as conv_input of the verify graph)
         ggml_tensor * x_tape = ggml_view_2d(ctx0, t.x, r_end, C, t.x->nb[1], (size_t) seq*t.x->nb[2]);
-        ggml_tensor * x_all  = ggml_concat(ctx0, r_row, x_tape, 0);
+        ggml_tensor * x_all  = ggml_concat(ctx0, r_old, x_tape, 0);
 
-        // the old state of the delta net: plane 0 row of the cell
-        ggml_tensor * state = ggml_view_4d(ctx0, s_all, head_v_dim, head_v_dim, num_v_heads, 1,
-                ggml_row_size(s_all->type, head_v_dim),
-                ggml_row_size(s_all->type, head_v_dim*head_v_dim),
-                ggml_row_size(s_all->type, head_v_dim*head_v_dim*num_v_heads),
-                (size_t) cell*s_all->nb[1]);
+        // the old state of the delta net: plane 0 row of the cell, or the device checkpoint
+        ggml_tensor * s_old_base = from_save ? t.save_s : s_all;
+        ggml_tensor * state = ggml_view_4d(ctx0, s_old_base, head_v_dim, head_v_dim, num_v_heads, 1,
+                ggml_row_size(s_old_base->type, head_v_dim),
+                ggml_row_size(s_old_base->type, head_v_dim*head_v_dim),
+                ggml_row_size(s_old_base->type, head_v_dim*head_v_dim*num_v_heads),
+                (size_t) (from_save ? (uint32_t) seq : cell)*s_old_base->nb[1]);
 
         ggml_tensor * last = nullptr; // the final GDN of the chain
 
@@ -1782,8 +1792,11 @@ ggml_cgraph * llama_qwen4exp_tape_rebuild_graph(
             const int64_t hist   = p_all->ne[0] / hc_dim;
 
             ggml_tensor * p_row  = ggml_view_2d(ctx0, p_all, hist, hc_dim, ggml_row_size(p_all->type, hist), (size_t) cell*p_all->nb[1]);
+            ggml_tensor * p_old  = from_save
+                ? ggml_view_2d(ctx0, t.save_p, hist, hc_dim, ggml_row_size(t.save_p->type, hist), (size_t) seq*t.save_p->nb[1])
+                : p_row;
             ggml_tensor * p_tape = ggml_view_2d(ctx0, t.p, n_keep, hc_dim, t.p->nb[1], (size_t) seq*t.p->nb[2]);
-            ggml_tensor * p_cat  = ggml_concat(ctx0, p_row, p_tape, 0);
+            ggml_tensor * p_cat  = ggml_concat(ctx0, p_old, p_tape, 0);
             ggml_tensor * p_new  = ggml_view_2d(ctx0, p_cat, hist, hc_dim, p_cat->nb[1], (size_t) n_keep*ggml_element_size(p_cat));
             ggml_build_forward_expand(gf, ggml_cpy(ctx0, p_new, p_row));
         }

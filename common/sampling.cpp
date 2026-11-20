@@ -856,6 +856,205 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
     return common_sampler_sample_and_accept_n(gsmpl, ctx, idxs, draft, grammar_first);
 }
 
+//
+// greedy fast path (opt-in, see common_sampler_greedy_equivalent in sampling.h)
+//
+
+// sampler names, without the "+" / "-" a backend-initialised sampler puts in front (llama_sampler_backend::get_name)
+static std::string common_sampler_base_name(const struct llama_sampler * smpl) {
+    std::string name = llama_sampler_name(smpl);
+    if (!name.empty() && (name[0] == '+' || name[0] == '-')) {
+        name.erase(0, 1);
+    }
+    return name;
+}
+
+bool common_sampler_greedy_equivalent(const struct common_sampler * gsmpl, const struct llama_vocab * vocab, std::vector<uint8_t> & mask, std::string * blocker) {
+    const auto & p = gsmpl->params;
+
+    auto block = [&](const std::string & why) {
+        if (blocker) {
+            *blocker = why;
+        }
+        return false;
+    };
+
+    // the grammar and the reasoning budget are checked per row (common_sampler_sample_and_accept_n_greedy_fast)
+    if (p.backend_sampling) {
+        return block("backend sampling");
+    }
+    if (p.n_probs > 0) {
+        return block("n_probs > 0");
+    }
+    if (p.mirostat != 0) {
+        return block("mirostat");
+    }
+
+    const int n_vocab = llama_vocab_n_tokens(vocab);
+    mask.assign(n_vocab, 0);
+
+    const int n = llama_sampler_chain_n(gsmpl->chain);
+    if (n == 0) {
+        return block("empty chain");
+    }
+    {
+        // temperature 0 with temperature last (the default order) ends the chain in greedy (common_sampler_init);
+        // a negative temperature or top-k 1 not last ends it in dist, which draws from its RNG: not accepted
+        const std::string last = common_sampler_base_name(llama_sampler_chain_get(gsmpl->chain, n - 1));
+        if (last != "greedy") {
+            return block("last sampler is " + last);
+        }
+    }
+
+    for (int i = 0; i < n - 1; ++i) {
+        const std::string name = common_sampler_base_name(llama_sampler_chain_get(gsmpl->chain, i));
+
+        if (name == "logit-bias") {
+            // only -inf biases (the model's suppressed tokens, banned tokens): they mask tokens
+            for (const auto & b : p.logit_bias) {
+                if (b.bias != -INFINITY || b.token < 0 || b.token >= n_vocab) {
+                    return block("logit-bias (a finite bias)");
+                }
+                mask[b.token] = 1;
+            }
+            int32_t n_suppress = 0;
+            const llama_token * suppress = llama_vocab_get_suppress_tokens(vocab, &n_suppress);
+            for (int32_t k = 0; k < n_suppress; ++k) {
+                if (suppress[k] >= 0 && suppress[k] < n_vocab) {
+                    mask[suppress[k]] = 1;
+                }
+            }
+        } else if (name == "penalties") {
+            // llama_sampler_penalties::is_disabled: last_n == 0 || (repeat == 1 && freq == 0 && present == 0)
+            if (!(p.penalty_last_n == 0 || (p.penalty_repeat == 1.0f && p.penalty_freq == 0.0f && p.penalty_present == 0.0f))) {
+                return block("penalties");
+            }
+        } else if (name == "dry") {
+            // llama_sampler_dry_apply returns at once: multiplier == 0 || base < 1 || penalty_last_n == 0
+            if (!(p.dry_multiplier == 0.0f || p.dry_base < 1.0f || p.dry_penalty_last_n == 0)) {
+                return block("dry");
+            }
+        } else if (name == "xtc") {
+            // llama_sample_xtc_apply returns before drawing from its RNG: probability <= 0 || threshold > 0.5
+            // (|| size < 2); otherwise it can remove the top tokens
+            if (!(p.xtc_probability <= 0.0f || p.xtc_threshold > 0.5f)) {
+                return block("xtc");
+            }
+        } else if (name == "typical") {
+            // llama_sampler_typical_apply returns at once for p >= 1; otherwise it can drop the largest logit
+            if (!(p.typ_p >= 1.0f)) {
+                return block("typical");
+            }
+        } else if (name == "temp" || name == "temp-ext") {
+            // temperature <= 0 (no dynamic range) keeps the first largest logit and sets the rest to -inf; a positive
+            // temperature divides the logits, which can make two distinct largest values equal in float
+            if (!(p.temp <= 0.0f && p.dynatemp_range <= 0.0f)) {
+                return block(name + " (temperature > 0 or dynamic range)");
+            }
+        } else if (name == "top-k" || name == "top-p" || name == "min-p" || name == "top-n-sigma") {
+            // filters that always keep the largest logit: top-k (k > 0 keeps the k largest, k <= 0 nothing),
+            // top-p (the smallest prefix of the sorted list reaching p, at least one), min-p (p >= p_min * p_max),
+            // top-n-sigma (logit >= max - n * sigma; n <= 0 nothing)
+        } else {
+            // infill, adaptive-p, mirostat, dist, anything else: not proven
+            return block(name);
+        }
+    }
+
+    return true;
+}
+
+// the unique largest unmasked logit, or LLAMA_TOKEN_NULL (tie, NaN, nothing finite)
+static llama_token common_sampler_unique_argmax(const float * logits, int n_vocab, const std::vector<uint8_t> & mask) {
+    float       best   = -INFINITY;
+    llama_token id     = LLAMA_TOKEN_NULL;
+    int         n_best = 0;
+    for (int i = 0; i < n_vocab; ++i) {
+        const float x = logits[i];
+        if (x != x) {
+            return LLAMA_TOKEN_NULL; // NaN: leave the row to the sampler
+        }
+        if (mask[i]) {
+            continue;
+        }
+        if (x > best) {
+            best   = x;
+            id     = i;
+            n_best = 1;
+        } else if (x == best) {
+            n_best++;
+        }
+    }
+    if (n_best != 1 || best == -INFINITY) {
+        return LLAMA_TOKEN_NULL;
+    }
+    return id;
+}
+
+// true if, for the next sampled token, the reasoning budget and the grammar leave the logits as they are:
+// the budget only acts in its FORCING state (common_reasoning_budget_apply); the grammar acts only when
+// grammar_should_apply() and it is not a lazy grammar still awaiting its trigger (llama_grammar_apply_impl)
+static bool common_sampler_row_passthrough(struct common_sampler * gsmpl) {
+    if (gsmpl->rbudget && common_reasoning_budget_get_state(gsmpl->rbudget) == REASONING_BUDGET_FORCING) {
+        return false;
+    }
+    if (gsmpl->grmr && grammar_should_apply(gsmpl) && !llama_sampler_grammar_awaiting_trigger(gsmpl->grmr)) {
+        return false;
+    }
+    return true;
+}
+
+std::vector<llama_token> common_sampler_sample_and_accept_n_greedy_fast(struct common_sampler * gsmpl, struct llama_context * ctx,
+        const std::vector<int> & idxs, const llama_tokens & draft, const std::vector<uint8_t> & mask, int64_t & n_fast, int64_t & n_slow) {
+    GGML_ASSERT(idxs.size() == draft.size() + 1 && "idxs.size() must be draft.size() + 1");
+
+    std::vector<llama_token> result;
+    result.reserve(idxs.size());
+
+    const llama_vocab * vocab   = llama_model_get_vocab(llama_get_model(ctx));
+    const int           n_vocab = llama_vocab_n_tokens(vocab);
+    GGML_ASSERT((int) mask.size() == n_vocab);
+
+    llama_synchronize(ctx);
+
+    auto sample_row = [&](int idx) {
+        if (common_sampler_row_passthrough(gsmpl)) {
+            const float * logits = llama_get_logits_ith(ctx, idx);
+            const llama_token id = logits != nullptr ? common_sampler_unique_argmax(logits, n_vocab, mask) : LLAMA_TOKEN_NULL;
+            if (id != LLAMA_TOKEN_NULL) {
+                n_fast++;
+                return id;
+            }
+        }
+        n_slow++;
+        return common_sampler_sample(gsmpl, ctx, idx, false);
+    };
+
+    // the same loop as common_sampler_sample_and_accept_n
+    size_t i = 0;
+    for (; i < draft.size(); i++) {
+        const llama_token id = sample_row(idxs[i]);
+
+        common_sampler_accept(gsmpl, id, true);
+
+        result.push_back(id);
+
+        if (draft[i] != id || (llama_vocab_is_eog(vocab, id) && i + 1 < draft.size())) {
+            break;
+        }
+    }
+
+    if (i == draft.size()) {
+        const llama_token id = sample_row(idxs[i]);
+
+        common_sampler_accept(gsmpl, id, true);
+
+        result.push_back(id);
+    }
+
+    return result;
+}
+
 uint32_t common_sampler_get_seed(const struct common_sampler * gsmpl) {
     return llama_sampler_get_seed(gsmpl->chain);
 }

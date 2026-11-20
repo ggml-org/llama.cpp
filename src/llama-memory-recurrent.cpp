@@ -1751,3 +1751,159 @@ size_t llama_memory_recurrent::tape_read_state(llama_seq_id seq_id, uint32_t pla
     }
     return off;
 }
+
+//
+// device checkpoint for the speculative tape (opt-in, LLAMA_SRV_SPEC_TAPE_DEVCKPT)
+//
+
+int32_t llama_memory_recurrent::tape_save_alloc() {
+    if (tape_save_status != 0) {
+        return tape_save_status > 0 ? TAPE_OK : tape_save_status;
+    }
+    if (tape_status <= 0) {
+        return tape_status < 0 ? tape_status : (int32_t) TAPE_E_NOT_ARMED;
+    }
+
+    struct ggml_backend_buft_comparator {
+        bool operator()(const ggml_backend_buffer_type_t & lhs, const ggml_backend_buffer_type_t & rhs) const {
+            return strcmp(ggml_backend_buft_name(lhs), ggml_backend_buft_name(rhs)) < 0;
+        }
+    };
+    std::map<ggml_backend_buffer_type_t, ggml_context_ptr, ggml_backend_buft_comparator> ctx_map;
+
+    struct row3 { ggml_tensor * s = nullptr; ggml_tensor * r = nullptr; ggml_tensor * p = nullptr; };
+    std::vector<row3> rows(tape.size());
+
+    for (size_t il = 0; il < tape.size(); ++il) {
+        if (tape[il].x == nullptr) {
+            continue;
+        }
+        ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(r_l[il]->buffer);
+
+        auto it = ctx_map.find(buft);
+        if (it == ctx_map.end()) {
+            ggml_init_params params = { 3u*tape.size()*ggml_tensor_overhead(), nullptr, true };
+            ggml_context * c = ggml_init(params);
+            if (!c) {
+                tape_save_status = TAPE_E_ALLOC;
+                return tape_save_status;
+            }
+            it = ctx_map.emplace(buft, ggml_context_ptr(c)).first;
+        }
+        ggml_context * ctx = it->second.get();
+
+        rows[il].s = ggml_new_tensor_2d(ctx, s_l[il]->type, s_l[il]->ne[0], n_seq_max);
+        rows[il].r = ggml_new_tensor_2d(ctx, r_l[il]->type, r_l[il]->ne[0], n_seq_max);
+        ggml_format_name(rows[il].s, "spec_save_s_l%zu", il);
+        ggml_format_name(rows[il].r, "spec_save_r_l%zu", il);
+        if (p_l[il] != nullptr) {
+            rows[il].p = ggml_new_tensor_2d(ctx, p_l[il]->type, p_l[il]->ne[0], n_seq_max);
+            ggml_format_name(rows[il].p, "spec_save_p_l%zu", il);
+        }
+    }
+
+    const size_t n_bufs_before = tape_bufs.bufs.size();
+    try {
+        for (auto & [buft, ctx] : ctx_map) {
+            tape_bufs.emplace(std::move(ctx), buft, "speculative device checkpoint");
+        }
+    } catch (const std::exception & e) {
+        LLAMA_LOG_WARN("%s: device checkpoint not allocated (%s): the host checkpoint stays in use\n", __func__, e.what());
+        tape_bufs.bufs.resize(n_bufs_before); // free what this call allocated
+        tape_save_status = TAPE_E_ALLOC;
+        return tape_save_status;
+    }
+
+    for (size_t il = 0; il < tape.size(); ++il) {
+        tape[il].save_s = rows[il].s;
+        tape[il].save_r = rows[il].r;
+        tape[il].save_p = rows[il].p;
+    }
+    tape_save_status = 1;
+
+    return TAPE_OK;
+}
+
+int32_t llama_memory_recurrent::tape_save_src(llama_seq_id seq_id, uint32_t & src_row, uint32_t & cell, llama_pos & pos) const {
+    if (seq_id < 0 || (size_t) seq_id >= tape_arms.size() || !tape_arms[seq_id].on) {
+        return TAPE_E_NOT_ARMED;
+    }
+    if ((uint32_t) seq_id >= size) {
+        return TAPE_E_CELL;
+    }
+    const int32_t tail = cells[seq_id].tail;
+    if (tail < 0 || (uint32_t) tail >= size) {
+        return TAPE_E_CELL;
+    }
+    const auto & c = cells[tail];
+    if (c.seq_id.size() != 1 || !c.has_seq_id(seq_id) || c.pos != tape_arms[seq_id].pos0 - 1) {
+        return TAPE_E_CELL;
+    }
+
+    // the row state_write would save: the pending rollback plane, of the cell's source
+    const uint32_t plane = n_rs_seq != 0 ? rs_idx[seq_id] : 0;
+    const uint32_t src   = c.src >= 0 ? (uint32_t) c.src : (uint32_t) tail;
+
+    src_row = plane*size + src;
+    cell    = (uint32_t) tail;
+    pos     = c.pos;
+
+    return TAPE_OK;
+}
+
+void llama_memory_recurrent::tape_save_done(llama_seq_id seq_id, uint32_t cell, llama_pos pos) {
+    auto & a = tape_arms[seq_id];
+    a.dev_saved = true;
+    a.save_cell = cell;
+    a.save_pos  = pos;
+}
+
+int32_t llama_memory_recurrent::tape_check_saved(llama_seq_id seq_id, uint32_t & cell) const {
+    if (seq_id < 0 || (size_t) seq_id >= tape_arms.size() || !tape_arms[seq_id].on) {
+        return TAPE_E_NOT_ARMED;
+    }
+    const auto & a = tape_arms[seq_id];
+    if (!a.dev_saved) {
+        return TAPE_E_NOT_ARMED;
+    }
+    const int32_t tail = cells[seq_id].tail;
+    if (tail < 0 || (uint32_t) tail != a.save_cell) {
+        return TAPE_E_CELL;
+    }
+    const auto & c = cells[tail];
+    if (c.seq_id.size() != 1 || !c.has_seq_id(seq_id) || (c.src >= 0 && c.src != tail) || rs_idx[seq_id] != 0) {
+        return TAPE_E_CELL;
+    }
+    cell = (uint32_t) tail;
+    return TAPE_OK;
+}
+
+void llama_memory_recurrent::tape_restore_done(llama_seq_id seq_id) {
+    const auto & a = tape_arms[seq_id];
+    auto & c = cells[a.save_cell];
+    c.pos    = a.save_pos;
+    c.rs_max = 0;
+    rs_idx[seq_id] = 0;
+}
+
+std::string llama_memory_recurrent::tape_describe() const {
+    std::map<std::string, std::pair<size_t, size_t>> per; // buffer name -> (tape, device checkpoint) bytes per seq
+    for (const auto & t : tape) {
+        for (ggml_tensor * x : { t.x, t.g, t.b, t.p, t.save_s, t.save_r, t.save_p }) {
+            if (x == nullptr || x->buffer == nullptr) {
+                continue;
+            }
+            const bool is_save = x == t.save_s || x == t.save_r || x == t.save_p;
+            auto & e = per[ggml_backend_buffer_name(x->buffer)];
+            (is_save ? e.second : e.first) += ggml_nbytes(x) / n_seq_max;
+        }
+    }
+    std::string res;
+    for (const auto & [name, b] : per) {
+        char buf[160];
+        snprintf(buf, sizeof(buf), "%s%s: tape %.1f MiB + device checkpoint %.1f MiB per slot",
+                res.empty() ? "" : "; ", name.c_str(), b.first/1024.0/1024.0, b.second/1024.0/1024.0);
+        res += buf;
+    }
+    return res;
+}
