@@ -1142,9 +1142,11 @@ extern "C" {
     // its own h_nextn device rows; the memory (KV / recurrent cache) and the scheduler with its compute buffers are
     // shared (safe only with GGML_SCHED_ORDERED + GGML_SYCL_WORKER, where every card runs its jobs in call order).
     // With GGML_SYCL_SYNC_OWN=1 llama_synchronize() then waits only for the active lane's work.
-    // llama_set_lanes(ctx, n) creates lanes 1 .. n-1 (lane 0 = the context as it was); llama_set_lane(ctx, k) makes
+    // llama_set_lanes(ctx, n, n_rows) creates lanes 1 .. n-1 (lane 0 = the context as it was); n_rows = largest batch a
+    // lane > 0 decodes (sizes its h_nextn device rows; 0 = n_batch); a larger batch on such a lane fails (returns -1).
+    // llama_set_lane(ctx, k) makes
     // lane k active for every following call (decode, logits, synchronize, ...). Returns false if not possible.
-    LLAMA_API bool llama_set_lanes(struct llama_context * ctx, int32_t n_lanes);
+    LLAMA_API bool llama_set_lanes(struct llama_context * ctx, int32_t n_lanes, int32_t n_rows);
     LLAMA_API bool llama_set_lane (struct llama_context * ctx, int32_t lane);
     LLAMA_API int32_t llama_get_lane(const struct llama_context * ctx);
 
@@ -1310,6 +1312,10 @@ extern "C" {
 
     // Copy rows of the h_nextn device buffer to or from host memory, ordered after the last decode and its readers
     LLAMA_API bool llama_get_embeddings_nextn_rows(struct llama_context * ctx, int64_t row0, int64_t n_rows, float * out);
+
+    // first of the per-sequence rows of the active lane's h_nextn device buffer (row0 + seq_id; = n_batch on lane 0)
+    // [EXPERIMENTAL, gen-overlap r3]
+    LLAMA_API int32_t llama_get_embeddings_nextn_seq_row0(const struct llama_context * ctx);
     LLAMA_API bool llama_set_embeddings_nextn_rows(struct llama_context * ctx, int64_t row0, int64_t n_rows, const float * data);
 
     // Read the state rows of batches (see llama_batch_ext_set_embd_state_row()) from the h_nextn device buffer of ctx_src.

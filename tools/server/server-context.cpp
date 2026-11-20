@@ -95,6 +95,7 @@ enum srv_ht_field {
     SRV_HT_N_STG_FB_PROMPT,    //     a slot reads a prompt / is not generating
     SRV_HT_N_STG_FB_KIND,      //     a slot of another kind (child / parent task, audio, embedding input)
     SRV_HT_N_STG_FB_ONE,       //     fewer generating slots than LLAMA_SRV_STAGGER_MIN
+    SRV_HT_N_STG_FB_MTP,       //     a slot's next step needs the MTP drafter (its last draft was not an n-gram draft)
     SRV_HT_N_STG_DRAIN,        //   in-flight steps collected before a shared-batch iteration
     SRV_HT_N_STG_COUPLED,      //   whole-queue waits (a card's worker drained) while another slot's step was in flight
     SRV_HT_STG_COUPLED_US,     //   time of the queue / collect calls in which those waits happened
@@ -171,6 +172,24 @@ static int srv_stagger_min() {
     static const int v = [] { const char * e = getenv("LLAMA_SRV_STAGGER_MIN"); return e ? std::max(1, atoi(e)) : 2; }();
     return v;
 }
+// LLAMA_SRV_STAGGER_POLICY (r3): 1 (default) = stagger only while every generating slot's last draft came from an
+// n-gram drafter (long verify steps, no MTP drafting: B70-R20 two editing 434.7 -> 522.3 t/s), else the shared batch
+// (MTP-drafted steps lose when staggered: code 118.9 -> 97.9); 0 = stagger every generating slot (r2 behaviour).
+// LLAMA_SRV_STAGGER_ROWS = largest step a lane > 0 decodes (sizes its h_nextn rows; default max(512, n-gram n_max + 1))
+static int srv_stagger_policy() {
+    static const int v = [] { const char * e = getenv("LLAMA_SRV_STAGGER_POLICY"); return e ? atoi(e) : 1; }();
+    return v;
+}
+static int srv_stagger_rows() {
+    static const int v = [] { const char * e = getenv("LLAMA_SRV_STAGGER_ROWS"); return e ? atoi(e) : 0; }();
+    return v;
+}
+static bool srv_spec_type_is_ngram(common_speculative_type t) {
+    return t == COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE || t == COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K ||
+           t == COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V || t == COMMON_SPECULATIVE_TYPE_NGRAM_MOD ||
+           t == COMMON_SPECULATIVE_TYPE_NGRAM_CACHE;
+}
+
 static bool srv_stagger_draft_direct() {
     static const bool on = [] { const char * e = getenv("LLAMA_SRV_STAGGER_DRAFT_DIRECT"); return e == nullptr || atoi(e) != 0; }();
     return on;
@@ -560,7 +579,7 @@ struct server_slot {
                 "checks %.0f (not bitwise %.0f, token differs %.0f) | device checkpoints %.0f (refused %.0f, restored %.0f, "
                 "check not bitwise %.0f) | greedy rows fast %.0f, slow %.0f | "
                 "ids rows %.0f, checked %.0f (token differs %.0f) | stagger: own steps %.0f, wait %.1f ms, "
-                "shared iterations %.0f (prompt %.0f, kind %.0f, one slot %.0f), drained %.0f, "
+                "shared iterations %.0f (prompt %.0f, kind %.0f, one slot %.0f, mtp %.0f), drained %.0f, "
                 "whole-queue waits with another step in flight %.0f (in calls of %.1f ms)\n",
                 stats.t_gen_ms(),
                 s(SRV_HT_DRAFT)*ms, s(SRV_HT_CKPT_SAVE)*ms,
@@ -578,7 +597,7 @@ struct server_slot {
                 s(SRV_HT_N_FAST_ROWS), s(SRV_HT_N_SLOW_ROWS),
                 s(SRV_HT_N_IDS_ROWS), s(SRV_HT_N_IDS_CHECK), s(SRV_HT_N_IDS_TOKDIFF),
                 s(SRV_HT_N_STG_QUEUED), s(SRV_HT_STG_WAIT)*ms, s(SRV_HT_N_STG_SHARED), s(SRV_HT_N_STG_FB_PROMPT),
-                s(SRV_HT_N_STG_FB_KIND), s(SRV_HT_N_STG_FB_ONE), s(SRV_HT_N_STG_DRAIN),
+                s(SRV_HT_N_STG_FB_KIND), s(SRV_HT_N_STG_FB_ONE), s(SRV_HT_N_STG_FB_MTP), s(SRV_HT_N_STG_DRAIN),
                 s(SRV_HT_N_STG_COUPLED), s(SRV_HT_STG_COUPLED_US)*ms);
         if (ctx_dft != nullptr) {
             int64_t dl[LLAMA_HOST_TIMING_COUNT] = {};
@@ -1977,7 +1996,9 @@ private:
                     why = "fewer than two slots";
                 } else if (mctx != nullptr) {
                     why = "multimodal projector loaded";
-                } else if (!llama_set_lanes(ctx_tgt, params_base.n_parallel)) {
+                } else if (!llama_set_lanes(ctx_tgt, params_base.n_parallel,
+                        srv_stagger_rows() > 0 ? srv_stagger_rows() :
+                        std::max({ 512, params_base.speculative.ngram_mod.n_max + 1, params_base.speculative.draft.n_max + 1 }))) {
                     why = "the target context refused the lanes";
                 }
                 if (why) {
@@ -1991,8 +2012,9 @@ private:
                         llama_set_backend_direct(ctx_dft, true);
                     }
                     stg_ok = true;
-                    SRV_INF("LLAMA_SRV_STAGGER: on, %d lanes, at least %d generating slots, draft context %s\n",
+                    SRV_INF("LLAMA_SRV_STAGGER: on, %d lanes, at least %d generating slots, policy %s, draft context %s\n",
                             params_base.n_parallel, srv_stagger_min(),
+                            srv_stagger_policy() == 1 ? "n-gram steps only" : "every step",
                             ctx_dft ? (srv_stagger_draft_direct() ? "direct (calling thread)" : "on the worker queues") : "none");
                 }
             }
@@ -4215,6 +4237,7 @@ private:
         int n_gen = 0;
         bool other = false;
         bool kind  = false;
+        bool mtp   = false; // r3: a slot whose next step needs the MTP drafter
         for (const auto & slot : slots) {
             if (!slot.is_processing()) {
                 continue;
@@ -4228,15 +4251,22 @@ private:
                 kind = true;
                 continue;
             }
+            // r3 policy: the drafter of a slot's last step predicts its next one (n-gram runs and MTP runs are long);
+            // a wrong guess costs one step on the other path. Mixed (one slot n-gram, one MTP): shared batch, because
+            // the MTP slot's draft decodes would wait behind the n-gram slot's long verify on card 3
+            if (srv_stagger_policy() == 1 && !srv_spec_type_is_ngram(common_speculative_last_type(spec.get(), slot.id))) {
+                mtp = true;
+            }
             n_gen++;
         }
-        if (!other && !kind && n_gen >= srv_stagger_min()) {
+        if (!other && !kind && !mtp && n_gen >= srv_stagger_min()) {
             return true;
         }
         if (n_gen + (other ? 1 : 0) + (kind ? 1 : 0) >= 2) {
             // only iterations where staggering could have run count as fallbacks
             srv_ht_add(SRV_HT_N_STG_SHARED, 1);
-            srv_ht_add(other ? SRV_HT_N_STG_FB_PROMPT : kind ? SRV_HT_N_STG_FB_KIND : SRV_HT_N_STG_FB_ONE, 1);
+            srv_ht_add(other ? SRV_HT_N_STG_FB_PROMPT : kind ? SRV_HT_N_STG_FB_KIND :
+                       n_gen < srv_stagger_min() ? SRV_HT_N_STG_FB_ONE : SRV_HT_N_STG_FB_MTP, 1);
         }
         return false;
     }
@@ -4300,9 +4330,9 @@ private:
         if (batch.size() == 0) {
             return; // the slot was released or has nothing to decode
         }
-        if (batch.size() > llama_n_batch(ctx_tgt)) {
-            // a generation step is 1 + draft tokens (<= 256 with n-gram drafts), far below -b: not expected
-            SLT_ERR(slot, "stagger: step of %d tokens > n_batch %d\n", batch.size(), llama_n_batch(ctx_tgt));
+        if (batch.size() > llama_get_embeddings_nextn_seq_row0(ctx_tgt)) {
+            // a generation step is 1 + draft tokens, sized for in llama_set_lanes (LLAMA_SRV_STAGGER_ROWS): not expected
+            SLT_ERR(slot, "stagger: step of %d tokens > lane rows %d\n", batch.size(), llama_get_embeddings_nextn_seq_row0(ctx_tgt));
             batch.clear();
             send_error(slot, "step larger than the batch size", ERROR_TYPE_SERVER);
             slot.release();

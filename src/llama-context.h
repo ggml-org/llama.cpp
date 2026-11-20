@@ -64,7 +64,8 @@ struct llama_context {
     void synchronize();
 
     // gen-overlap r2: lanes (llama_set_lanes / llama_set_lane) and direct backend mode (llama_set_backend_direct)
-    bool set_lanes(int32_t n_lanes);
+    bool set_lanes(int32_t n_lanes, int32_t n_rows);
+    int32_t h_nextn_seq_row0() const;
     bool set_lane(int32_t lane);
     int32_t get_lane() const { return lane_cur; }
     void set_backend_direct(bool direct);
@@ -571,6 +572,7 @@ private:
     };
     std::vector<lane_state> lanes;  // empty = lanes not in use
     int32_t                 lane_cur = 0;
+    int32_t                 lane_rows = 0; // batch rows of the h_nextn buffer of lanes > 0 (0 = n_batch)
     void lane_swap(lane_state & l);
     void lane_set_tag(int32_t tag);
 

@@ -2342,11 +2342,13 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             // i.e. we cannot have seq_id like this: [0, 0, 0, 1, 1, 0, 1, 1]
             //                                                       ^--- this is a problem
             // TODO:this is generally true, but would be nice to assert it
+            // gen-overlap r3: the per-sequence rows start after the ACTIVE lane's batch rows (= n_batch on lane 0)
+            const int32_t row0_seq = dev_rows ? llama_get_embeddings_nextn_seq_row0(ctx_tgt) : n_batch_tgt;
             if (dev_rows) {
-                GGML_ASSERT(n_tokens <= n_batch_tgt && "the target batch exceeds the h_nextn device buffer");
+                GGML_ASSERT(n_tokens <= row0_seq && "the target batch exceeds the h_nextn device buffer");
                 for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
                     if (i_batch_beg[seq_id] >= 0) {
-                        llama_set_embeddings_nextn_rows(ctx_tgt, n_batch_tgt + seq_id, 1, pending_h[seq_id].data());
+                        llama_set_embeddings_nextn_rows(ctx_tgt, row0_seq + seq_id, 1, pending_h[seq_id].data());
                     }
                 }
             }
@@ -2364,7 +2366,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     : batch.add_embd(t.embd, t.pos.data(), seq_id, false);
 
                 if (dev_rows) {
-                    batch.set_embd_state_row(idx, k == i_batch_beg[seq_id] ? n_batch_tgt + seq_id : k - 1);
+                    batch.set_embd_state_row(idx, k == i_batch_beg[seq_id] ? row0_seq + seq_id : k - 1);
                     continue;
                 }
 
@@ -4095,6 +4097,13 @@ void common_speculative_draft(common_speculative * spec) {
             dp.drafting = false;
         }
     }
+}
+
+enum common_speculative_type common_speculative_last_type(const common_speculative * spec, llama_seq_id seq_id) {
+    if (spec == nullptr || seq_id < 0 || (size_t) seq_id >= spec->impl_last.size() || spec->impl_last[seq_id] == nullptr) {
+        return COMMON_SPECULATIVE_TYPE_NONE;
+    }
+    return spec->impl_last[seq_id]->type;
 }
 
 void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, uint16_t n_accepted) {

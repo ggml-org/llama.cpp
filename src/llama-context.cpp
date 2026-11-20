@@ -1974,7 +1974,9 @@ bool llama_context::h_nextn_dev_alloc() {
     };
     ctx_h_nextn_dev.reset(ggml_init(params));
 
-    h_nextn_dev = ggml_new_tensor_2d(ctx_h_nextn_dev.get(), GGML_TYPE_F32, model.hparams.n_embd_out(), cparams.n_batch + cparams.n_seq_max);
+    // gen-overlap r3: lanes > 0 hold only the rows of their largest batch (lane_rows) + the per-sequence rows
+    const int64_t n_rows_batch = (lane_cur > 0 && lane_rows > 0) ? (int64_t) lane_rows : (int64_t) cparams.n_batch;
+    h_nextn_dev = ggml_new_tensor_2d(ctx_h_nextn_dev.get(), GGML_TYPE_F32, model.hparams.n_embd_out(), n_rows_batch + cparams.n_seq_max);
     ggml_set_name(h_nextn_dev, "h_nextn_dev");
 
     buf_h_nextn_dev.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_h_nextn_dev.get(), ggml_backend_dev_buffer_type(h_nextn_dev_dev)));
@@ -2932,6 +2934,12 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
     }
     const bool write_h_nextn = cparams.embeddings_nextn_dev && h_nextn_dev != nullptr;
+    if (write_h_nextn && (int64_t) n_tokens_all > h_nextn_dev->ne[1] - (int64_t) cparams.n_seq_max) {
+        // gen-overlap r3: a lane's h_nextn rows are sized by llama_set_lanes(n_rows)
+        LLAMA_LOG_ERROR("%s: batch of %d tokens exceeds the h_nextn rows of lane %d (%lld)\n", __func__, (int) n_tokens_all, lane_cur,
+                (long long) (h_nextn_dev->ne[1] - (int64_t) cparams.n_seq_max));
+        return -1;
+    }
     if (write_h_nextn && ev_h_nextn_read_recorded) {
         ggml_backend_event_wait(h_nextn_backend, ev_h_nextn_read.get());
     }
@@ -5519,7 +5527,11 @@ void llama_context::lane_set_tag(int32_t tag) {
     }
 }
 
-bool llama_context::set_lanes(int32_t n_lanes) {
+int32_t llama_context::h_nextn_seq_row0() const {
+    return h_nextn_dev != nullptr ? (int32_t) (h_nextn_dev->ne[1] - (int64_t) cparams.n_seq_max) : (int32_t) cparams.n_batch;
+}
+
+bool llama_context::set_lanes(int32_t n_lanes, int32_t n_rows) {
     if (n_lanes < 1 || !lanes.empty() || cparams.pipeline_parallel || layer_inp_dev != nullptr || sched_alt) {
         LLAMA_LOG_WARN("%s: lanes not available (n_lanes = %d, existing = %zu, pipeline_parallel = %d, layer input buffer = %d, lockstep = %d)\n",
                 __func__, n_lanes, lanes.size(), (int) cparams.pipeline_parallel, (int) (layer_inp_dev != nullptr), (int) (bool) sched_alt);
@@ -5530,7 +5542,8 @@ bool llama_context::set_lanes(int32_t n_lanes) {
     }
     synchronize();
     lanes.resize(n_lanes);
-    lane_cur = 0;
+    lane_cur  = 0;
+    lane_rows = n_rows > 0 ? std::min<int32_t>(n_rows, (int32_t) cparams.n_batch) : 0;
     const bool nextn_dev = cparams.embeddings_nextn_dev && h_nextn_dev != nullptr;
     for (int32_t k = 1; k < n_lanes; k++) {
         // lane k starts empty: its output buffer is allocated by its first decode (output_reserve)
@@ -5590,8 +5603,12 @@ void llama_context::set_backend_direct(bool direct) {
             cparams.ctx_state_src != nullptr ? ", h_nextn row copies of the source context follow" : "");
 }
 
-bool llama_set_lanes(llama_context * ctx, int32_t n_lanes) {
-    return ctx->set_lanes(n_lanes);
+bool llama_set_lanes(llama_context * ctx, int32_t n_lanes, int32_t n_rows) {
+    return ctx->set_lanes(n_lanes, n_rows);
+}
+
+int32_t llama_get_embeddings_nextn_seq_row0(const llama_context * ctx) {
+    return ctx->h_nextn_seq_row0();
 }
 
 bool llama_set_lane(llama_context * ctx, int32_t lane) {
@@ -5629,7 +5646,13 @@ llama_memory_recurrent * llama_context::spec_tape_mem() {
 // run a small graph of the speculative tape (rebuild, device checkpoint save / restore) on the scheduler of the context;
 // the decode graph's allocation is given up, the next decode builds and allocates its graph again
 int32_t llama_context::spec_tape_run(const std::function<ggml_cgraph * (ggml_context *)> & build) {
-    synchronize();
+    // gen-overlap r3 (B70-R20: device-checkpoint save 200-490 ms per edit request under LLAMA_SRV_STAGGER): with
+    // lanes the leading wait is not needed either (call order per card protects the shared compute buffer, as for
+    // the lanes' decodes), and it waited for this sequence's tape rebuild queued at the last collect, which sits
+    // behind the other lanes' queued verify work
+    if (lanes.size() <= 1) {
+        synchronize();
+    }
 
     const size_t n_tensors = 65536;
     const size_t buf_size  = ggml_tensor_overhead()*n_tensors + ggml_graph_overhead_custom(16384, false);
