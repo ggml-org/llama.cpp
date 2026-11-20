@@ -648,6 +648,47 @@ namespace dpct
         return ctxs.back().second;
     }
 
+    /// GGML_SYCL_CONTEXT_PER_DEVICE=1: one SYCL context per GPU (each context holds only that device). Works around
+    /// intel/llvm #23083: with several GPUs in one context the DPC++ runtime's fast kernel cache entry of one device is
+    /// erased whenever another device submits the same kernel, and every miss appends to a vector (host memory grows).
+    /// USM pointers are valid only in the context that allocated them: GPU->GPU copies must go through host memory.
+    /// Wins over GGML_SYCL_SHARED_CONTEXT.
+    inline bool per_device_context_enabled() {
+        static const bool on = [] {
+            const char * e = std::getenv("GGML_SYCL_CONTEXT_PER_DEVICE");
+            const bool   v = e != nullptr && std::atoi(e) != 0;
+            if (v) {
+                fprintf(stderr, "[sycl] GGML_SYCL_CONTEXT_PER_DEVICE: one SYCL context per GPU (works around the oneAPI fast-kernel-cache growth with several GPUs in one context)\n");
+                const char * s = std::getenv("GGML_SYCL_SHARED_CONTEXT");
+                if (s != nullptr && std::atoi(s) != 0) {
+                    fprintf(stderr, "[sycl] GGML_SYCL_SHARED_CONTEXT is ignored: GGML_SYCL_CONTEXT_PER_DEVICE takes precedence\n");
+                }
+            }
+            return v;
+        }();
+        return on;
+    }
+    /// the one context of this device, created once; all queues of the device share it
+    inline sycl::context per_device_gpu_context(const sycl::device & dev) {
+        static std::mutex m;
+        static std::vector<std::pair<sycl::device, sycl::context>> ctxs;
+        std::lock_guard<std::mutex> lock(m);
+        for (auto & dc : ctxs) {
+            if (dc.first == dev) {
+                return dc.second;
+            }
+        }
+        ctxs.emplace_back(dev, sycl::context(dev));
+        return ctxs.back().second;
+    }
+    /// true if the queues of this device are built on an explicit (shared or per-device) context
+    inline bool explicit_queue_context(const sycl::device & dev) {
+        return dev.is_gpu() && (per_device_context_enabled() || shared_context_enabled());
+    }
+    inline sycl::context explicit_queue_context_get(const sycl::device & dev) {
+        return per_device_context_enabled() ? per_device_gpu_context(dev) : shared_gpu_context(dev);
+    }
+
     /// dpct device extension
     class device_ext : public sycl::device {
       typedef std::mutex mutex_type;
@@ -830,14 +871,14 @@ namespace dpct
           eh = exception_handler;
         }
         if (getenv("GGML_SYCL_QUEUE_PROFILING") != nullptr) {   // GPU timestamps on events (GGML_SYCL_OP_TIMING=3)
-          _queues.push_back(shared_context_enabled() && is_gpu() ?
-              sycl::queue(shared_gpu_context(*this), *this, eh,
+          _queues.push_back(explicit_queue_context(*this) ?
+              sycl::queue(explicit_queue_context_get(*this), *this, eh,
                           sycl::property_list(sycl::property::queue::enable_profiling(), properties...)) :
               sycl::queue(*this, eh, sycl::property_list(sycl::property::queue::enable_profiling(), properties...)));
           return _queues.back();
         }
-        _queues.push_back(shared_context_enabled() && is_gpu() ?
-            sycl::queue(shared_gpu_context(*this), *this, eh,
+        _queues.push_back(explicit_queue_context(*this) ?
+            sycl::queue(explicit_queue_context_get(*this), *this, eh,
             sycl::property_list(
 #ifdef DPCT_PROFILING_ENABLED
                 sycl::property::queue::enable_profiling(),
@@ -863,14 +904,14 @@ namespace dpct
           eh = exception_handler;
         }
         if (getenv("GGML_SYCL_QUEUE_PROFILING") != nullptr) {   // GPU timestamps on events (GGML_SYCL_OP_TIMING=3)
-          _queues.push_back(shared_context_enabled() && device.is_gpu() ?
-              sycl::queue(shared_gpu_context(device), device, eh,
+          _queues.push_back(explicit_queue_context(device) ?
+              sycl::queue(explicit_queue_context_get(device), device, eh,
                           sycl::property_list(sycl::property::queue::enable_profiling(), properties...)) :
               sycl::queue(device, eh, sycl::property_list(sycl::property::queue::enable_profiling(), properties...)));
           return _queues.back();
         }
-        _queues.push_back(shared_context_enabled() && device.is_gpu() ?
-            sycl::queue(shared_gpu_context(device), device, eh,
+        _queues.push_back(explicit_queue_context(device) ?
+            sycl::queue(explicit_queue_context_get(device), device, eh,
                         sycl::property_list(
 #ifdef DPCT_PROFILING_ENABLED
                             sycl::property::queue::enable_profiling(),

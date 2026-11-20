@@ -1231,6 +1231,13 @@ static void memcpy_host_forward(sycl::queue &q_dst, sycl::queue &q_src, void *pt
 static void dev2dev_memcpy(int device_dst, sycl::queue &q_dst, int device_src, sycl::queue &q_src, void *ptr_dst,
                     const void *ptr_src, size_t size) {
 
+    // GGML_SYCL_CONTEXT_PER_DEVICE: a USM device pointer is valid only in its own device's context, so a
+    // GPU -> GPU copy (L0 direct, SYCL peer or push) cannot be issued; always stage through host memory.
+    if (device_src != device_dst && dpct::per_device_context_enabled()) {
+        memcpy_host_forward(q_dst, q_src, ptr_dst, ptr_src, size);
+        return;
+    }
+
 #ifdef GGML_SYCL_SUPPORT_LEVEL_ZERO_API
     if (g_ggml_sycl_dev2dev_memcpy == DEV2DEV_MEMCPY_L0) {
         // Use Level Zero direct copy for dGPU-to-dGPU transfers.
@@ -7781,6 +7788,10 @@ static bool ggml_backend_sycl_cpy_tensor_async(ggml_backend_t backend,
     ggml_backend_sycl_context * sycl_ctx = (ggml_backend_sycl_context *)backend->context;
     bool is_cpy_supported                = dst->buffer->buft == ggml_backend_sycl_buffer_type(sycl_ctx->device) &&
                             ggml_backend_buffer_is_sycl(src->buffer);
+    if (is_cpy_supported && dpct::per_device_context_enabled() &&
+        ((ggml_backend_sycl_buffer_context *) src->buffer->context)->device != sycl_ctx->device) {
+        is_cpy_supported = false;   // GGML_SYCL_CONTEXT_PER_DEVICE: src lives in another device's context
+    }
     GGML_SYCL_DEBUG("[SYCL] call %s", __func__);
     GGML_SYCL_DEBUG("%s", debug_get_tensor_str(": dst", dst).c_str());
     GGML_SYCL_DEBUG("%s", debug_get_tensor_str(" src", src).c_str());
@@ -13608,6 +13619,16 @@ static void *ggml_backend_sycl_reg_get_proc_address(ggml_backend_reg_t reg, cons
     GGML_UNUSED(reg);
 
     if (strcmp(name, "ggml_backend_split_buffer_type") == 0) {
+        if (dpct::per_device_context_enabled()) {
+            // row split copies activations/results between devices and waits on events of other devices' queues:
+            // neither works across SYCL contexts
+            static bool warned = false;
+            if (!warned) {
+                warned = true;
+                fprintf(stderr, "[sycl] GGML_SYCL_CONTEXT_PER_DEVICE: row split (--split-mode row) is disabled (cross-context copies and events)\n");
+            }
+            return nullptr;
+        }
         return (void *)ggml_backend_sycl_split_buffer_type;
     }
 
