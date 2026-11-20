@@ -125,7 +125,85 @@ public:
     // type that holds no cache tensor
     ggml_tensor * get_conv_slot_rev(ggml_backend_buffer_type_t buft) const;
 
+    //
+    // speculative tape (opt-in, LLAMA_SRV_SPEC_TAPE in the server, see llama_spec_tape_arm in llama.h)
+    //
+    // While a long draft is verified, the graph copies the inputs of every recurrent layer (the conv inputs of the
+    // delta net, its gate and beta, and the PLE conv inputs) into a per-sequence tape. After a partial acceptance the
+    // pre-batch state is restored from the checkpoint and only the recurrent layers are run again over the accepted
+    // rows (tape_rebuild in llama-context), instead of decoding them again through the whole model.
+
+    struct tape_layer {
+        ggml_tensor * x = nullptr; // [rows, conv_channels, n_seq_max]: delta-net conv input columns (qkv before the conv)
+        ggml_tensor * g = nullptr; // [H_v, rows, n_seq_max]: gate as fed to GATED_DELTA_NET
+        ggml_tensor * b = nullptr; // [H_v, rows, n_seq_max]: beta as fed to GATED_DELTA_NET
+        ggml_tensor * p = nullptr; // [rows, hc_dim, n_seq_max]: PLE conv input columns (PLE layers only)
+    };
+
+    struct tape_seg {
+        uint32_t row0; // first tape row written by one ubatch
+        uint32_t n;    // rows of this sequence in that ubatch (the n_seq_tokens the conv kernels ran with)
+    };
+
+    struct tape_arm_state {
+        bool      on     = false;
+        bool      bad    = false; // a row fell outside the tape, or the rows did not arrive in order
+        llama_pos pos0   = -1;    // position of tape row 0
+        uint32_t  n_rows = 0;     // rows announced by tape_arm
+        uint32_t  n_seen = 0;     // rows written so far (in order)
+        std::vector<tape_seg> segs;
+    };
+
+    // fallback codes (negative), shared with llama_spec_tape_* in llama.h
+    enum {
+        TAPE_OK            =  0,
+        TAPE_E_UNSUPPORTED = -1, // not a qwen4exp-style recurrent memory, non-F32 cache, no snapshots, ...
+        TAPE_E_ALLOC       = -2, // the tape buffers could not be allocated (also every later call)
+        TAPE_E_TOO_LONG    = -3, // more rows than the tape holds
+        TAPE_E_NOT_ARMED   = -4,
+        TAPE_E_INCOMPLETE  = -5, // rows missing / out of order / outside the tape
+        TAPE_E_CELL        = -6, // the sequence's state cell is shared or not where the graph would read it
+        TAPE_E_GRAPH       = -7, // the rebuild graph could not be built, allocated or computed
+    };
+
+    std::vector<tape_layer> tape;
+    std::vector<tape_arm_state> tape_arms;
+    int      tape_status = 0; // 0 = not allocated yet, 1 = ready, < 0 = TAPE_E_* (permanent)
+    uint32_t tape_rows   = 0;
+
+    // the ubatch the tape copies of the next graph belong to (set in apply(), see tape_on_apply)
+    const llama_pos * tape_plan_pos = nullptr;
+    uint32_t          tape_plan_n_tokens = 0;
+    bool              tape_plan_any = false;
+    std::vector<int64_t> tape_plan_row0; // per sequence index s of that ubatch: first tape row, or -1
+
+    int32_t tape_alloc(uint32_t n_rows);
+    int32_t tape_arm(llama_seq_id seq_id, llama_pos pos0, uint32_t n_rows, uint32_t rows_max);
+    void    tape_disarm(llama_seq_id seq_id);
+    void    tape_on_apply(const llama_ubatch & ubatch);
+
+    // tape row of the first token of sequence index s of this ubatch, or -1 if this ubatch writes no tape for it
+    int64_t tape_row0(const llama_ubatch & ubatch, uint32_t s) const;
+    bool    tape_plan_active(const llama_ubatch & ubatch) const;
+
+    // checks that rows 0..n_keep-1 of seq_id are on the tape and that its state cell can be rebuilt in place
+    int32_t tape_check(llama_seq_id seq_id, uint32_t n_keep, uint32_t & cell) const;
+
+    // after the rebuild graph ran: the cell now holds the state after tape row n_keep - 1
+    void    tape_commit(llama_seq_id seq_id, uint32_t cell, uint32_t n_keep, bool keep_armed);
+
+    // copy the recurrent rows (s, r, p of every layer) of the sequence's cell at rollback plane `plane` to dst;
+    // returns the number of bytes (dst == nullptr: only the size)
+    size_t  tape_read_state(llama_seq_id seq_id, uint32_t plane, uint8_t * dst, size_t n) const;
+
+    size_t  tape_bytes_per_seq(std::map<ggml_backend_buffer_type_t, size_t> * per_buft = nullptr) const;
+
+    const llama_hparams & get_hparams() const { return hparams; }
+    uint32_t get_n_seq_max() const { return n_seq_max; }
+
 private:
+    llama_memory_bufs tape_bufs { false };
+
     //const llama_model & model;
     const llama_hparams & hparams;
 
@@ -198,6 +276,9 @@ public:
     ggml_tensor * get_conv_slot_rev(ggml_backend_buffer_type_t buft) const;
 
     int32_t s_copy(int i) const;
+
+    // the memory module (for the speculative tape of the graph)
+    llama_memory_recurrent * get_mem() const { return mem; }
 
 private:
     const llama_memory_status status;

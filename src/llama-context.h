@@ -14,11 +14,13 @@
 
 #include <array>
 #include <map>
+#include <set>
 #include <vector>
 
 struct llama_model;
 class llama_batch_allocr;
 class llama_moe_cache;
+class llama_memory_recurrent;
 
 class llama_io_read_i;
 class llama_io_write_i;
@@ -520,4 +522,16 @@ private:
     mutable int32_t n_eval   = 0; // number of eval calls
 
     mutable int32_t n_reused = 0; // number of times the previous graph was reused
+
+public:
+    // opt-in host-side phase timing (LLAMA_HOST_TIMING=1), indexed by llama_host_timing_field
+    mutable int64_t ht_us[LLAMA_HOST_TIMING_COUNT] = {};
+    mutable bool    ht_in_decode = false;
+
+    // opt-in speculative tape (llama_spec_tape_*): the recurrent memory, set on the first arm; nullptr = never used
+    llama_memory_recurrent * spec_tape_mr = nullptr;
+    std::set<const void *> spec_tape_res; // graph results built with tape copies: never reused
+
+    llama_memory_recurrent * spec_tape_mem();
+    int32_t spec_tape_rebuild(llama_seq_id seq_id, uint32_t n_keep, bool keep_armed);
 };

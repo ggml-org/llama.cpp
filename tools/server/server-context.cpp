@@ -46,6 +46,90 @@
 
 constexpr int HTTP_POLLING_SECONDS = 1;
 
+// LLAMA_HOST_TIMING=1: host-side time of the server loop by phase (microseconds) and counts, summed over the process;
+// each slot prints the difference over its generation phase in one "host-timing" line (see print_timings)
+// unset: no clock is read and nothing is printed
+enum srv_ht_field {
+    SRV_HT_DRAFT = 0,      // common_speculative_draft (all drafting slots of the step)
+    SRV_HT_CKPT_SAVE,      // speculative checkpoint before a long draft: target state read-back + draft state
+    SRV_HT_DECODE,         // the llama_process() call (host side; the device runs on)
+    SRV_HT_SYNC,           // llama_synchronize() after it (device work + read-backs)
+    SRV_HT_SPEC_PROCESS,   // common_speculative_process (draft model / MTP catch-up on the batch)
+    SRV_HT_SAMPLE,         // sampling: single-token steps and draft verification
+    SRV_HT_RESTORE,        // checkpoint restore after a partial acceptance (state write + seq_rm)
+    SRV_HT_SEQ_RM,         // seq_rm of the rejected draft tail on the normal path
+    SRV_HT_SPEC_ACCEPT,    // common_speculative_accept
+    SRV_HT_N_CKPT_SAVE,
+    SRV_HT_CKPT_SAVE_BYTES,
+    SRV_HT_N_RESTORE,
+    SRV_HT_RESTORE_BYTES,
+    SRV_HT_N_REPLAY_TOK,   // tokens decoded again by the replays after the restores
+    SRV_HT_N_ROLLBACK,     // rejected draft tokens at the restores
+    SRV_HT_N_RESTORE_RS,   // restores whose rollback was within n_rs_seq (candidates for LLAMA_SRV_SPEC_RS_TAIL)
+    SRV_HT_N_RS_TAIL,      // restores avoided by LLAMA_SRV_SPEC_RS_TAIL
+    SRV_HT_N_VERIFY,       // verify steps that reached the acceptance bookkeeping
+    SRV_HT_TAPE,           // LLAMA_SRV_SPEC_TAPE: checkpoint load + tape rebuild (+ the self-check work in mode 2)
+    SRV_HT_N_TAPE_ARMED,   // long drafts verified with the tape armed
+    SRV_HT_N_TAPE,         // restores replaced by a tape rebuild (no replay)
+    SRV_HT_N_TAPE_FB_UNSUP,    // fallbacks to restore + replay, by reason (arm or rebuild): unsupported model / memory
+    SRV_HT_N_TAPE_FB_ALLOC,    //   the tape could not be allocated
+    SRV_HT_N_TAPE_FB_LONG,     //   draft longer than the tape
+    SRV_HT_N_TAPE_FB_ROWS,     //   rows missing / out of order / not armed
+    SRV_HT_N_TAPE_FB_CELL,     //   state cell not rebuildable in place
+    SRV_HT_N_TAPE_FB_GRAPH,    //   rebuild graph failed
+    SRV_HT_N_TAPE_CHECK,       // mode 2: rejections checked
+    SRV_HT_N_TAPE_CHECK_BAD,   // mode 2: rebuild over all rows not bitwise equal to the verify graph's final state
+    SRV_HT_N_TAPE_CHECK_TOKDIFF, // mode 2: tape and replay next-token argmax differ
+    SRV_HT_COUNT,
+};
+
+static int64_t g_srv_ht[SRV_HT_COUNT] = {};
+
+// count a tape fallback by its llama_spec_tape_* return code
+static void srv_ht_tape_fallback(int32_t rc);
+
+static bool srv_ht_on() {
+    static const bool on = [] { const char * e = getenv("LLAMA_HOST_TIMING"); return e != nullptr && atoi(e) != 0; }();
+    return on;
+}
+
+static void srv_ht_add(srv_ht_field f, int64_t v) {
+    if (srv_ht_on()) {
+        g_srv_ht[f] += v;
+    }
+}
+
+struct srv_ht_scope {
+    int     f;
+    int64_t t0;
+    explicit srv_ht_scope(srv_ht_field fld) : f(srv_ht_on() ? (int) fld : -1), t0(f >= 0 ? ggml_time_us() : 0) {}
+    ~srv_ht_scope() { if (f >= 0) { g_srv_ht[f] += ggml_time_us() - t0; } }
+};
+
+static void srv_ht_tape_fallback(int32_t rc) {
+    switch (rc) {
+        case -1: srv_ht_add(SRV_HT_N_TAPE_FB_UNSUP, 1); break;
+        case -2: srv_ht_add(SRV_HT_N_TAPE_FB_ALLOC, 1); break;
+        case -3: srv_ht_add(SRV_HT_N_TAPE_FB_LONG,  1); break;
+        case -4:
+        case -5: srv_ht_add(SRV_HT_N_TAPE_FB_ROWS,  1); break;
+        case -6: srv_ht_add(SRV_HT_N_TAPE_FB_CELL,  1); break;
+        default: srv_ht_add(SRV_HT_N_TAPE_FB_GRAPH, 1); break;
+    }
+}
+
+// LLAMA_SRV_SPEC_TAPE: 0 (unset) = checkpoint restore + replay as before, 1 = tape rebuild, 2 = self-check (both paths
+// for every rejection, the output follows the restore + replay path); LLAMA_SRV_SPEC_TAPE_ROWS = tape rows (default 256)
+static int srv_spec_tape_mode() {
+    static const int mode = [] { const char * e = getenv("LLAMA_SRV_SPEC_TAPE"); return e ? atoi(e) : 0; }();
+    return mode;
+}
+
+static int srv_spec_tape_rows() {
+    static const int rows = [] { const char * e = getenv("LLAMA_SRV_SPEC_TAPE_ROWS"); return e ? std::max(1, atoi(e)) : 256; }();
+    return rows;
+}
+
 static common_speculative_output_limits server_output_limits(const common_params & params) {
     if (!params.mmproj.path.empty()) {
         const auto mcaps = mtmd_get_cap_from_file(params.mmproj.path.c_str());
@@ -321,6 +405,74 @@ struct server_slot {
     bool spec_is_replay = false;
     std::mt19937 spec_synth_rng;
 
+    // LLAMA_SRV_SPEC_TAPE: the tape is armed for the draft being verified
+    bool spec_tape_armed = false;
+
+    // LLAMA_SRV_SPEC_TAPE=2: what the tape path gave for the last rejection, compared at the replay that follows
+    struct {
+        bool                 active = false;
+        uint32_t             n_keep = 0;
+        std::vector<uint8_t> state;   // recurrent rows after batch row n_keep - 1 (tape rebuild)
+        std::vector<float>   logits;  // next-token logits of the tape path (one-token decode of the correction token)
+        llama_token          argmax = LLAMA_TOKEN_NULL;
+    } spec_tape_chk;
+
+    // LLAMA_HOST_TIMING=1: counters at the start of the generation phase (server loop, library)
+    bool    ht_started = false;
+    int64_t ht_srv0[SRV_HT_COUNT] = {};
+    int64_t ht_lib0[LLAMA_HOST_TIMING_COUNT] = {};
+
+    void ht_begin() {
+        if (!srv_ht_on()) {
+            return;
+        }
+        std::copy(std::begin(g_srv_ht), std::end(g_srv_ht), std::begin(ht_srv0));
+        if (!llama_host_timing_get(ctx_tgt, ht_lib0, LLAMA_HOST_TIMING_COUNT)) {
+            std::fill(std::begin(ht_lib0), std::end(ht_lib0), 0);
+        }
+        ht_started = true;
+    }
+
+    void ht_print() const {
+        if (!srv_ht_on() || !ht_started) {
+            return;
+        }
+        int64_t lib[LLAMA_HOST_TIMING_COUNT] = {};
+        if (!llama_host_timing_get(ctx_tgt, lib, LLAMA_HOST_TIMING_COUNT)) {
+            return;
+        }
+        const auto s = [&](srv_ht_field f) { return (double) (g_srv_ht[f] - ht_srv0[f]); };
+        const auto l = [&](llama_host_timing_field f) { return (double) (lib[f] - ht_lib0[f]); };
+        const double ms = 1e-3;
+        const double mib = 1.0/(1024.0*1024.0);
+
+        SLT_INF(*this, "host-timing srv (ms): gen %.1f | draft %.1f, ckpt-save %.1f (%.0f x %.1f MiB), decode-call %.1f, sync %.1f, "
+                "spec-process %.1f, sample %.1f, restore %.1f (%.0f x %.1f MiB), seq_rm %.1f, spec-accept %.1f | "
+                "verify steps %.0f, restores %.0f (rejected %.0f, within n_rs_seq %.0f, avoided %.0f), replay tokens %.0f | "
+                "tape %.1f ms: armed %.0f, rebuilt %.0f, fallbacks unsup %.0f alloc %.0f long %.0f rows %.0f cell %.0f graph %.0f, "
+                "checks %.0f (not bitwise %.0f, token differs %.0f)\n",
+                stats.t_gen_ms(),
+                s(SRV_HT_DRAFT)*ms, s(SRV_HT_CKPT_SAVE)*ms,
+                s(SRV_HT_N_CKPT_SAVE), s(SRV_HT_N_CKPT_SAVE) > 0 ? s(SRV_HT_CKPT_SAVE_BYTES)*mib/s(SRV_HT_N_CKPT_SAVE) : 0.0,
+                s(SRV_HT_DECODE)*ms, s(SRV_HT_SYNC)*ms, s(SRV_HT_SPEC_PROCESS)*ms, s(SRV_HT_SAMPLE)*ms,
+                s(SRV_HT_RESTORE)*ms, s(SRV_HT_N_RESTORE), s(SRV_HT_N_RESTORE) > 0 ? s(SRV_HT_RESTORE_BYTES)*mib/s(SRV_HT_N_RESTORE) : 0.0,
+                s(SRV_HT_SEQ_RM)*ms, s(SRV_HT_SPEC_ACCEPT)*ms,
+                s(SRV_HT_N_VERIFY), s(SRV_HT_N_RESTORE), s(SRV_HT_N_ROLLBACK), s(SRV_HT_N_RESTORE_RS), s(SRV_HT_N_RS_TAIL),
+                s(SRV_HT_N_REPLAY_TOK),
+                s(SRV_HT_TAPE)*ms, s(SRV_HT_N_TAPE_ARMED), s(SRV_HT_N_TAPE),
+                s(SRV_HT_N_TAPE_FB_UNSUP), s(SRV_HT_N_TAPE_FB_ALLOC), s(SRV_HT_N_TAPE_FB_LONG), s(SRV_HT_N_TAPE_FB_ROWS),
+                s(SRV_HT_N_TAPE_FB_CELL), s(SRV_HT_N_TAPE_FB_GRAPH),
+                s(SRV_HT_N_TAPE_CHECK), s(SRV_HT_N_TAPE_CHECK_BAD), s(SRV_HT_N_TAPE_CHECK_TOKDIFF));
+        SLT_INF(*this, "host-timing lib (ms): decode %.1f = prep %.1f + build %.1f (%.0f of %.0f ubatches) + inputs %.1f + compute %.1f "
+                "+ output %.1f (+ rest); sync outside decode %.1f | decodes %.0f, tokens %.0f, outputs %.0f "
+                "(server-wide: while other slots generate, their work is included)\n",
+                l(LLAMA_HOST_TIMING_DECODE)*ms, l(LLAMA_HOST_TIMING_PREP)*ms, l(LLAMA_HOST_TIMING_BUILD)*ms,
+                l(LLAMA_HOST_TIMING_N_BUILD), l(LLAMA_HOST_TIMING_N_UBATCH),
+                l(LLAMA_HOST_TIMING_INPUTS)*ms, l(LLAMA_HOST_TIMING_COMPUTE)*ms, l(LLAMA_HOST_TIMING_OUTPUT)*ms,
+                l(LLAMA_HOST_TIMING_SYNC)*ms,
+                l(LLAMA_HOST_TIMING_N_DECODE), l(LLAMA_HOST_TIMING_N_TOKENS), l(LLAMA_HOST_TIMING_N_OUTPUTS));
+    }
+
     // TODO: move members that belong to the task (such as `generated`, `has_new_line`) to task_results_state
     //       see https://github.com/ggml-org/llama.cpp/pull/18283#issuecomment-3710175837
     std::unique_ptr<const server_task> task;
@@ -446,6 +598,12 @@ struct server_slot {
         SLT_DBG(*this, "%s", "\n");
 
         spec_is_replay = false;
+
+        if (spec_tape_armed) {
+            llama_spec_tape_disarm(ctx_tgt, id);
+            spec_tape_armed = false;
+        }
+        spec_tape_chk.active = false;
 
         last_nl_pos    = 0;
         generated      = {};
@@ -834,6 +992,8 @@ struct server_slot {
         }
 
         common_speculative_print_stats(spec);
+
+        ht_print();
     }
 
     json to_json(bool only_metrics = false) const {
@@ -3988,6 +4148,7 @@ private:
         // generate the actual drafts (if any)
         if (!drafting.empty()) {
             queue_tasks.yield_to_queue([&]() {
+                srv_ht_scope ht_draft(SRV_HT_DRAFT);
                 ggml_trace("spd0", 0, 0);
                 common_speculative_draft(spec.get());
                 ggml_trace("spd1", 0, 0);
@@ -3998,6 +4159,8 @@ private:
         iterate(drafting, [&](server_slot & slot) {
             auto & draft = slot.spec_draft;
             auto & ckpt  = slot.spec_ckpt;
+
+            srv_ht_scope ht_ckpt(SRV_HT_CKPT_SAVE);
 
             slot.stats.n_draft_tokens += draft.size();
             slot.spec_last_drafted = draft.size();
@@ -4031,6 +4194,22 @@ private:
                     ggml_trace("ckt0", slot.id, 0);
                     ckpt.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
                     ggml_trace("ckt1", slot.id, 0);
+                    srv_ht_add(SRV_HT_N_CKPT_SAVE, 1);
+                    srv_ht_add(SRV_HT_CKPT_SAVE_BYTES, (int64_t) ckpt.data_tgt.size());
+
+                    // LLAMA_SRV_SPEC_TAPE: tape the recurrent inputs of this verify batch (row 0 = the sampled token
+                    // at pos_next, then the draft); refused = the restore + replay path stays, counted
+                    slot.spec_tape_armed = false;
+                    if (srv_spec_tape_mode() > 0 && ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS) {
+                        const int32_t rc = llama_spec_tape_arm(ctx_tgt, slot.id, slot.prompt.tokens.pos_next(),
+                                (int32_t) draft.size() + 1, srv_spec_tape_rows());
+                        if (rc == 0) {
+                            slot.spec_tape_armed = true;
+                            srv_ht_add(SRV_HT_N_TAPE_ARMED, 1);
+                        } else {
+                            srv_ht_tape_fallback(rc);
+                        }
+                    }
 
                     //const int64_t t_total = ggml_time_us() - t_start;
                     //printf("checkpoint total: %f ms\n", t_total / 1000.0);
@@ -4817,8 +4996,12 @@ private:
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
         queue_tasks.yield_to_queue([&]() {
-            ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+            {
+                srv_ht_scope ht_decode(SRV_HT_DECODE);
+                ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+            }
             if (ret == 0 && has_output) {
+                srv_ht_scope ht_sync(SRV_HT_SYNC);
                 llama_synchronize(ctx_tgt);
             }
         });
@@ -4882,6 +5065,7 @@ private:
         if (spec) {
             bool ok = true;
             queue_tasks.yield_to_queue([&]() {
+                srv_ht_scope ht_spp(SRV_HT_SPEC_PROCESS);
                 ggml_trace("spp0", 0, 0);
                 ok = common_speculative_process(spec.get(), batch.view);
                 ggml_trace("spp1", 0, 0);
@@ -4984,6 +5168,7 @@ private:
 
                 // prompt evaluated for next-token prediction
                 slot.state = SLOT_STATE_GENERATING;
+                slot.ht_begin();
 
                 if (slot.can_speculate()) {
                     common_speculative_begin(spec.get(), slot.id, slot.prompt.tokens.get_text_tokens());
@@ -5001,6 +5186,7 @@ private:
 
             llama_token id;
             {
+                srv_ht_scope ht_sample(SRV_HT_SAMPLE);
                 scoped_timer timer(t_sampl, n_sampl);
                 id = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, tok_idx);
             }
@@ -5062,6 +5248,69 @@ private:
             {
                 common_sampler_ptr smpl_save(common_sampler_clone(slot.smpl.get()));
 
+                // LLAMA_SRV_SPEC_TAPE: the tape of this verify batch is disarmed when this step is done, whichever path
+                struct spec_tape_guard {
+                    server_slot & sl;
+                    ~spec_tape_guard() {
+                        if (sl.spec_tape_armed) {
+                            llama_spec_tape_disarm(sl.ctx_tgt, sl.id);
+                            sl.spec_tape_armed = false;
+                        }
+                    }
+                } spec_tape_guard_ { slot };
+
+                // LLAMA_SRV_SPEC_TAPE=2: the replay after a checked rejection: compare its state after the accepted rows
+                // (rollback plane 1: one token before the end of the replay batch) and its next-token logits (last row)
+                // with what the tape path gave
+                if (slot.spec_is_replay && slot.spec_tape_chk.active) {
+                    auto & chk = slot.spec_tape_chk;
+                    chk.active = false;
+
+                    const llama_vocab * vocab_t = llama_model_get_vocab(llama_get_model(slot.ctx_tgt));
+                    const int32_t n_vocab = llama_vocab_n_tokens(vocab_t);
+
+                    std::vector<uint8_t> s_replay(chk.state.size());
+                    const bool have_state = !chk.state.empty() && slot.spec_draft.size() == chk.n_keep &&
+                        llama_spec_tape_read_state(slot.ctx_tgt, slot.id, 1, s_replay.data(), s_replay.size()) == s_replay.size();
+
+                    double s_max = 0.0;
+                    size_t s_ndiff = 0;
+                    if (have_state) {
+                        const size_t nf = s_replay.size()/sizeof(float);
+                        const float * a = (const float *) chk.state.data();
+                        const float * b = (const float *) s_replay.data();
+                        for (size_t i = 0; i < nf; ++i) {
+                            if (memcmp(&a[i], &b[i], sizeof(float)) != 0) {
+                                s_ndiff++;
+                                s_max = std::max(s_max, (double) std::fabs(a[i] - b[i]));
+                            }
+                        }
+                    }
+
+                    const float * lr = llama_get_logits_ith(slot.ctx_tgt, spec_i_batch.back());
+                    double l_max = 0.0;
+                    llama_token arg_replay = LLAMA_TOKEN_NULL;
+                    if (lr != nullptr && (int32_t) chk.logits.size() == n_vocab) {
+                        float best = -INFINITY;
+                        for (int32_t i = 0; i < n_vocab; ++i) {
+                            l_max = std::max(l_max, (double) std::fabs(lr[i] - chk.logits[i]));
+                            if (lr[i] > best) {
+                                best = lr[i];
+                                arg_replay = i;
+                            }
+                        }
+                    }
+                    if (arg_replay != chk.argmax) {
+                        srv_ht_add(SRV_HT_N_TAPE_CHECK_TOKDIFF, 1);
+                    }
+                    SLT_INF(slot, "tape-check B (k = %u): tape vs replay: state %s (%zu floats differ, max |diff| %g), "
+                            "next-token logits max |diff| %g, argmax tape %d replay %d%s\n",
+                            chk.n_keep - 1, have_state ? "compared" : "NOT compared", s_ndiff, s_max, l_max,
+                            (int) chk.argmax, (int) arg_replay, arg_replay == chk.argmax ? "" : " (DIFFERENT)");
+                    chk.state.clear();
+                    chk.logits.clear();
+                }
+
                 GGML_ASSERT(spec_i_batch.size() == n_draft + 1);
                 GGML_ASSERT(slot.spec_draft_q.empty() || (slot.spec_draft_q.size() == slot.spec_draft.size()));
                 const auto & synth_probs = common_speculative_get_synth_probs(spec.get());
@@ -5071,6 +5320,8 @@ private:
                 static const bool replay_verify = [] { const char * e = getenv("LLAMA_SRV_REPLAY_VERIFY"); return e != nullptr && atoi(e) != 0; }();
 
                 std::vector<llama_token> accepted;
+                {
+                srv_ht_scope ht_sample(SRV_HT_SAMPLE);
                 if (!synth_probs.empty()) {
                     // synthetic acceptance replaces verification entirely, so it comes first
                     accepted = server_sample_and_accept_synth(
@@ -5086,6 +5337,7 @@ private:
                 } else {
                     accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
                 }
+                }
 
                 GGML_ASSERT(accepted.size() >= 1);
 
@@ -5097,8 +5349,141 @@ private:
                     (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt));
 
                 // check for partial draft acceptance
-                if (n_rollback > 0) {
-                    if (use_ckpt_tgt) {
+                if (n_rollback > 0 && use_ckpt_tgt) {
+                    const bool rollback_in_rs = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS &&
+                                                n_rollback <= llama_n_rs_seq(ctx_tgt);
+
+                    // LLAMA_SRV_SPEC_RS_TAIL=1: a long draft rejected within its last n_rs_seq tokens is rolled back with the
+                    // recurrent snapshots that the verify batch wrote for its last n_rs_seq + 1 tokens, as a short MTP draft
+                    // is, instead of restoring the checkpoint and decoding the accepted part again. It takes effect only when
+                    // the memory accepts the rollback, which for a ubatch longer than n_rs_seq + 1 needs LLAMA_RS_LONG_TAIL=1
+                    // in the library; refused, nothing is changed and the checkpoint is restored as before
+                    static const bool rs_tail = [] { const char * e = getenv("LLAMA_SRV_SPEC_RS_TAIL"); return e != nullptr && atoi(e) != 0; }();
+
+                    bool rolled_back = false;
+                    if (rs_tail && rollback_in_rs && !slot.spec_is_replay) {
+                        srv_ht_scope ht_rm(SRV_HT_SEQ_RM);
+                        const llama_pos p0 = slot.prompt.tokens.pos_next() - (llama_pos) n_rollback;
+                        rolled_back = llama_memory_seq_rm(llama_get_memory(slot.ctx_tgt), slot.id, p0, -1);
+                    }
+
+                    // LLAMA_SRV_SPEC_TAPE: rows 0..k of the verify batch (the sampled token and the k accepted draft
+                    // tokens, k = accepted.size() - 1) are kept. Their attention cells stay as the verify batch wrote
+                    // them; the recurrent state is restored from the checkpoint and rebuilt over the same rows from the
+                    // tape, which gives the verify graph's own state after row k. The normal path below then emits the
+                    // accepted tokens and removes the cells of rows k+1..n. Mode 2 runs both paths and keeps the replay
+                    bool tape_done = false;
+                    if (!rolled_back && slot.spec_tape_armed && !slot.spec_is_replay) {
+                        srv_ht_scope ht_tape(SRV_HT_TAPE);
+
+                        const int      mode   = srv_spec_tape_mode();
+                        const uint32_t n_keep = (uint32_t) accepted.size();
+                        const llama_pos pos_tk = slot.prompt.tokens.pos_next() - (llama_pos) n_rollback; // = pos0 + n_keep
+
+                        if (mode == 1) {
+                            GGML_ASSERT(slot.spec_ckpt.load_tgt(slot.ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+                            const int32_t rc = llama_spec_tape_rebuild(slot.ctx_tgt, slot.id, (int32_t) n_keep, false);
+                            if (rc == 0) {
+                                rolled_back = true;
+                                tape_done   = true;
+                                srv_ht_add(SRV_HT_N_TAPE, 1);
+                                if (trace > 0) {
+                                    SLT_INF(slot, "accepted %2zu/%2zu draft tokens (recurrent state rebuilt from the tape)\n", accepted.size() - 1, slot.spec_draft.size());
+                                }
+                            } else {
+                                // the restore below loads the checkpoint again and replays, as without the tape
+                                srv_ht_tape_fallback(rc);
+                            }
+                        } else if (mode == 2) {
+                            const size_t n_state = llama_spec_tape_read_state(slot.ctx_tgt, slot.id, 0, nullptr, 0);
+                            std::vector<uint8_t> s_verify(n_state);
+                            std::vector<uint8_t> s_rebuilt(n_state);
+
+                            int32_t rc = -7;
+                            if (n_state > 0 && llama_spec_tape_read_state(slot.ctx_tgt, slot.id, 0, s_verify.data(), n_state) == n_state) {
+                                // A: the rebuild over every row of the batch must give the verify graph's final state, bit for bit
+                                GGML_ASSERT(slot.spec_ckpt.load_tgt(slot.ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+                                rc = llama_spec_tape_rebuild(slot.ctx_tgt, slot.id, (int32_t) n_draft + 1, true);
+                            }
+                            if (rc == 0 && llama_spec_tape_read_state(slot.ctx_tgt, slot.id, 0, s_rebuilt.data(), n_state) == n_state) {
+                                size_t n_diff = 0;
+                                double d_max  = 0.0;
+                                const float * a = (const float *) s_verify.data();
+                                const float * b = (const float *) s_rebuilt.data();
+                                for (size_t i = 0; i < n_state/sizeof(float); ++i) {
+                                    if (memcmp(&a[i], &b[i], sizeof(float)) != 0) {
+                                        n_diff++;
+                                        d_max = std::max(d_max, (double) std::fabs(a[i] - b[i]));
+                                    }
+                                }
+                                srv_ht_add(SRV_HT_N_TAPE_CHECK, 1);
+                                if (n_diff > 0) {
+                                    srv_ht_add(SRV_HT_N_TAPE_CHECK_BAD, 1);
+                                }
+                                SLT_INF(slot, "tape-check A: rebuild over all %zu rows vs the verify graph's state: %s (%zu of %zu floats differ, max |diff| %g)\n",
+                                        n_draft + 1, n_diff == 0 ? "bitwise identical" : "DIFFERENT", n_diff, n_state/sizeof(float), d_max);
+
+                                // B: the real rebuild after row k, then the tape path's next-token logits: the correction
+                                // token decoded alone on the rebuilt state and the attention cells of rows 0..k
+                                GGML_ASSERT(slot.spec_ckpt.load_tgt(slot.ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+                                rc = llama_spec_tape_rebuild(slot.ctx_tgt, slot.id, (int32_t) n_keep, false);
+                                // the check decode replaces the context's logits: not while another slot of this batch
+                                // still has to read its own
+                                bool other_pending = false;
+                                for (const auto & other : slots) {
+                                    other_pending = other_pending || (other.id != slot.id && !other.spec_i_batch.empty());
+                                }
+                                if (rc == 0 && other_pending) {
+                                    SLT_INF(slot, "%s", "tape-check B skipped: another slot of this batch has not sampled yet\n");
+                                } else if (rc == 0) {
+                                    auto & chk = slot.spec_tape_chk;
+                                    chk.state.resize(n_state);
+                                    const bool st_ok = llama_spec_tape_read_state(slot.ctx_tgt, slot.id, 0, chk.state.data(), n_state) == n_state;
+
+                                    llama_memory_seq_rm(llama_get_memory(slot.ctx_tgt), slot.id, pos_tk, -1);
+
+                                    common_batch one(slot.ctx_tgt);
+                                    one.add(accepted.back(), pos_tk, slot.id, true);
+                                    const int32_t ret = llama_process(slot.ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, one.get());
+                                    const float * lt = ret == 0 ? llama_get_logits_ith(slot.ctx_tgt, 0) : nullptr;
+
+                                    const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(slot.ctx_tgt)));
+                                    if (st_ok && lt != nullptr) {
+                                        chk.logits.assign(lt, lt + n_vocab);
+                                        chk.argmax = (llama_token) (std::max_element(chk.logits.begin(), chk.logits.end()) - chk.logits.begin());
+                                        chk.n_keep = n_keep;
+                                        chk.active = true;
+                                    } else {
+                                        chk.state.clear();
+                                        SLT_WRN(slot, "tape-check B not run (state read %d, decode %d)\n", (int) st_ok, (int) ret);
+                                    }
+                                }
+                            }
+                            if (rc != 0) {
+                                srv_ht_tape_fallback(rc);
+                            }
+                            // the output follows the restore + replay path below (it loads the checkpoint again and
+                            // removes every cell of the batch, the check token's included)
+                        }
+                    }
+
+                    if (rolled_back) {
+                        if (!tape_done) {
+                            srv_ht_add(SRV_HT_N_RS_TAIL, 1);
+                            if (trace > 0) {
+                                SLT_INF(slot, "accepted %2zu/%2zu draft tokens (rolled back with the recurrent snapshots)\n", accepted.size() - 1, slot.spec_draft.size());
+                            }
+                        }
+                        // the normal path below keeps the accepted tokens; its seq_rm removes the attention cells of the
+                        // rejected rows (on the recurrent memory it is a no-op now: the state is already at row k)
+                    } else {
+                        srv_ht_scope ht_restore(SRV_HT_RESTORE);
+                        srv_ht_add(SRV_HT_N_RESTORE, 1);
+                        srv_ht_add(SRV_HT_RESTORE_BYTES, (int64_t) slot.spec_ckpt.data_tgt.size());
+                        srv_ht_add(SRV_HT_N_REPLAY_TOK, (int64_t) accepted.size() + 1); // the sampled token + the accepted tokens
+                        srv_ht_add(SRV_HT_N_ROLLBACK, (int64_t) n_rollback);
+                        srv_ht_add(SRV_HT_N_RESTORE_RS, rollback_in_rs ? 1 : 0);
+
                         if (slot.spec_is_replay) {
                             // a replay that is rolled back again: the loop candidate, so it is always logged
                             SLT_WRN(slot, "replayed draft rejected again: accepted %zu of %zu, restoring the checkpoint once more (n_tokens = %d)\n",
@@ -5137,9 +5522,13 @@ private:
                     SLT_INF(slot, "accepted %2zu/%2zu draft tokens\n", accepted.size() - 1, n_draft);
                 }
 
-                ggml_trace("spa0", slot.id, 0);
-                common_speculative_accept(spec.get(), slot.id, accepted.size() - 1);
-                ggml_trace("spa1", slot.id, 0);
+                {
+                    srv_ht_scope ht_accept(SRV_HT_SPEC_ACCEPT);
+                    ggml_trace("spa0", slot.id, 0);
+                    common_speculative_accept(spec.get(), slot.id, accepted.size() - 1);
+                    ggml_trace("spa1", slot.id, 0);
+                }
+                srv_ht_add(SRV_HT_N_VERIFY, 1);
 
                 slot.spec_draft = std::move(accepted);
             }
@@ -5191,7 +5580,10 @@ private:
             slot.sampled = ids.back(); // last accepted token
             SLT_DBG(slot, "add accepted tokens: sampled=%d, ids.size=%zu, n_draft=%zu\n", slot.sampled, ids.size(), n_draft);
 
-            slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
+            {
+                srv_ht_scope ht_rm(SRV_HT_SEQ_RM);
+                slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
+            }
 
             for (size_t i = 0; i < ids.size(); ++i) {
                 completion_token_output result;

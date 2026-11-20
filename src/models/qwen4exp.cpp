@@ -1258,6 +1258,41 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
 
     ggml_tensor * output = build_recurrent_attn(inp, ssm_states_all, q_conv, k_conv, v_conv, gate, beta, state, il);
 
+    // speculative tape (opt-in, armed by llama_spec_tape_arm): copy the conv input columns, gate and beta of the armed
+    // sequences. Added after the delta net and its cache store, whose nodes are already in the graph, so every node of
+    // the untaped graph keeps its place (and its fusions); the copies only read. Not armed: nothing is added
+    {
+        const llama_memory_recurrent * mem = mctx_cur->get_mem();
+        if (mem->tape_plan_active(ubatch) && (size_t) il < mem->tape.size() && mem->tape[il].x != nullptr) {
+            const auto & t = mem->tape[il];
+            const int64_t state_cols = conv_kernel_size - 1;
+            for (uint32_t s = 0; s < (uint32_t) n_seqs; ++s) {
+                const int64_t row0 = mem->tape_row0(ubatch, s);
+                if (row0 < 0) {
+                    continue;
+                }
+                const llama_seq_id seq = ubatch.seq_id[s*n_seq_tokens][0];
+
+                // conv_input is [state_cols + n_seq_tokens, channels, n_seqs], tokens on ne[0]
+                ggml_tensor * src_x = ggml_view_2d(ctx0, conv_input, n_seq_tokens, conv_channels, conv_input->nb[1],
+                        s*conv_input->nb[2] + state_cols*ggml_element_size(conv_input));
+                ggml_tensor * dst_x = ggml_view_2d(ctx0, t.x, n_seq_tokens, conv_channels, t.x->nb[1],
+                        seq*t.x->nb[2] + row0*ggml_element_size(t.x));
+                ggml_build_forward_expand(gf, ggml_cpy(ctx0, src_x, dst_x));
+
+                // gate and beta are [1, H_v, n_seq_tokens, n_seqs], contiguous
+                for (int gb = 0; gb < 2; ++gb) {
+                    ggml_tensor * src = gb == 0 ? gate : beta;
+                    ggml_tensor * dst = gb == 0 ? t.g  : t.b;
+                    ggml_tensor * src_v = ggml_view_2d(ctx0, src, num_v_heads, n_seq_tokens, src->nb[2], s*src->nb[3]);
+                    ggml_tensor * dst_v = ggml_view_2d(ctx0, dst, num_v_heads, n_seq_tokens, dst->nb[1],
+                            seq*dst->nb[2] + row0*dst->nb[1]);
+                    ggml_build_forward_expand(gf, ggml_cpy(ctx0, src_v, dst_v));
+                }
+            }
+        }
+    }
+
     ggml_tensor * z_2d = ggml_view_4d(ctx0, z, head_v_dim, num_v_heads, n_seq_tokens, n_seqs,
             ggml_row_size(z->type, head_v_dim), z->nb[1], z->nb[1] * n_seq_tokens, 0);
 
@@ -1562,5 +1597,189 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
     conv_out = ggml_reshape_3d(ctx0, ggml_cont(ctx0, conv_out), n_embd, hc, n_tokens);
     cb(conv_out, "ple_conv_out", il);
 
+    // speculative tape (opt-in, see build_layer_attn_linear): the PLE conv input columns of the armed sequences.
+    // padded is already in the graph (its history store expanded it), so the copy is appended without moving a node
+    {
+        const llama_memory_recurrent * mem = inp->mctx->get_mem();
+        if (mem->tape_plan_active(ubatch) && (size_t) il < mem->tape.size() && mem->tape[il].p != nullptr) {
+            ggml_tensor * tp = mem->tape[il].p;
+            for (uint32_t si = 0; si < (uint32_t) n_seqs; ++si) {
+                const int64_t row0 = mem->tape_row0(ubatch, si);
+                if (row0 < 0) {
+                    continue;
+                }
+                const llama_seq_id seq = ubatch.seq_id[si*n_seq_tokens][0];
+
+                ggml_tensor * src = ggml_view_2d(ctx0, padded, n_seq_tokens, hc_dim, padded->nb[1],
+                        si*padded->nb[2] + hist*ggml_element_size(padded));
+                ggml_tensor * dst = ggml_view_2d(ctx0, tp, n_seq_tokens, hc_dim, tp->nb[1],
+                        seq*tp->nb[2] + row0*ggml_element_size(tp));
+                ggml_build_forward_expand(gf, ggml_cpy(ctx0, src, dst));
+            }
+        }
+    }
+
     return ggml_add(ctx0, hidden, ggml_add(ctx0, gated, conv_out));
+}
+
+//
+// speculative tape rebuild (llama_spec_tape_rebuild, opt-in)
+//
+// On entry the rows of `cell` (plane 0) hold the recurrent state right before tape row 0 (the checkpoint was restored).
+// For every recurrent layer this graph
+//   - rebuilds the delta-net conv history after row n_keep - 1 and the PLE conv history: both are only the last
+//     columns of [old history | tape rows], copied (no arithmetic);
+//   - runs the delta net over rows 0..n_keep-1 with the ops of build_layer_attn_linear: ssm_conv + silu over each
+//     verify ubatch's rows with the same column count (the SYCL conv picks its kernel by the token count), the same
+//     l2 norm (row-wise, kernel shape set by the head size only), and GATED_DELTA_NET with the same K, chained through
+//     its final-state slot over the ubatch boundaries as the verify graph chained it through the cache;
+// and writes the state after row n_keep - 1 into plane 0 of the cell. The inputs (old state, tape rows, conv weights)
+// are the bytes the verify graph used, so the result is the verify graph's own state after row n_keep - 1.
+ggml_cgraph * llama_qwen4exp_tape_rebuild_graph(
+        ggml_context                 * ctx0,
+        const llama_model            & model,
+        const llama_memory_recurrent & mem,
+        llama_seq_id                   seq,
+        uint32_t                       cell,
+        uint32_t                       n_keep) {
+    const auto & hparams = model.hparams;
+
+    const int64_t head_k_dim  = hparams.ssm_d_state;
+    const int64_t num_k_heads = hparams.ssm_n_group;
+    const int64_t num_v_heads = hparams.ssm_dt_rank;
+    const int64_t head_v_dim  = hparams.ssm_d_state;
+    const int64_t C           = head_k_dim * num_k_heads * 2 + head_v_dim * num_v_heads;
+    const int64_t K           = (int64_t) mem.n_rs_seq + 1;
+    const float   eps_norm    = hparams.f_norm_rms_eps;
+
+    const auto & arm = mem.tape_arms[seq];
+
+    // the verify ubatches that wrote rows 0..n_keep-1
+    std::vector<llama_memory_recurrent::tape_seg> segs;
+    uint32_t r_end = 0;
+    for (const auto & sg : arm.segs) {
+        if (sg.row0 >= n_keep) {
+            break;
+        }
+        segs.push_back(sg);
+        r_end = sg.row0 + sg.n;
+    }
+    if (segs.empty() || segs.front().row0 != 0 || r_end < n_keep) {
+        return nullptr;
+    }
+
+    ggml_cgraph * gf = ggml_new_graph_custom(ctx0, 16384, false);
+
+    for (size_t il = 0; il < mem.s_l.size(); ++il) {
+        ggml_tensor * s_all = mem.s_l[il];
+        if (s_all == nullptr) {
+            continue;
+        }
+        ggml_tensor * r_all = mem.r_l[il];
+        ggml_tensor * p_all = mem.p_l[il];
+        const auto  & t     = mem.tape[il];
+
+        ggml_tensor * conv_kernel = model.layers[il].ssm_conv1d;
+        if (conv_kernel == nullptr || t.x == nullptr || t.x->ne[1] != C) {
+            return nullptr;
+        }
+        const int64_t state_cols = conv_kernel->ne[0] - 1;
+        if (state_cols * C != r_all->ne[0]) {
+            return nullptr;
+        }
+
+        // delta-net conv history: plane 0 row of the cell, [state_cols, C]
+        ggml_tensor * r_row = ggml_view_2d(ctx0, r_all, state_cols, C, ggml_row_size(r_all->type, state_cols),
+                (size_t) cell*r_all->nb[1]);
+
+        // [state_cols + r_end, C]: old history, then the tape rows (as conv_input of the verify graph)
+        ggml_tensor * x_tape = ggml_view_2d(ctx0, t.x, r_end, C, t.x->nb[1], (size_t) seq*t.x->nb[2]);
+        ggml_tensor * x_all  = ggml_concat(ctx0, r_row, x_tape, 0);
+
+        // the old state of the delta net: plane 0 row of the cell
+        ggml_tensor * state = ggml_view_4d(ctx0, s_all, head_v_dim, head_v_dim, num_v_heads, 1,
+                ggml_row_size(s_all->type, head_v_dim),
+                ggml_row_size(s_all->type, head_v_dim*head_v_dim),
+                ggml_row_size(s_all->type, head_v_dim*head_v_dim*num_v_heads),
+                (size_t) cell*s_all->nb[1]);
+
+        ggml_tensor * last = nullptr; // the final GDN of the chain
+
+        for (const auto & sg : segs) {
+            const int64_t n = sg.n;                                   // the verify ubatch's token count
+            const int64_t m = std::min<int64_t>(n, (int64_t) n_keep - sg.row0); // rows the state goes through
+
+            // this ubatch's conv input: state_cols columns before its first row, then its rows
+            ggml_tensor * conv_input = ggml_cont(ctx0, ggml_view_2d(ctx0, x_all, state_cols + n, C, x_all->nb[1],
+                    (size_t) sg.row0*ggml_element_size(x_all)));
+            conv_input = ggml_reshape_3d(ctx0, conv_input, state_cols + n, C, 1);
+
+            ggml_tensor * conv_out = ggml_ssm_conv(ctx0, conv_input, conv_kernel);
+            conv_out = ggml_silu(ctx0, conv_out);
+
+            const size_t nb1_qkv = ggml_row_size(conv_out->type, C);
+
+            ggml_tensor * q_conv = ggml_view_4d(ctx0, conv_out, head_k_dim, num_k_heads, n, 1,
+                    ggml_row_size(conv_out->type, head_k_dim), nb1_qkv, nb1_qkv*n, 0);
+            ggml_tensor * k_conv = ggml_view_4d(ctx0, conv_out, head_k_dim, num_k_heads, n, 1,
+                    ggml_row_size(conv_out->type, head_k_dim), nb1_qkv, nb1_qkv*n,
+                    head_k_dim*num_k_heads*ggml_element_size(conv_out));
+            ggml_tensor * v_conv = ggml_view_4d(ctx0, conv_out, head_v_dim, num_v_heads, n, 1,
+                    ggml_row_size(conv_out->type, head_v_dim), nb1_qkv, nb1_qkv*n,
+                    ggml_row_size(conv_out->type, 2*head_k_dim*num_k_heads));
+
+            q_conv = build_gdn_l2_norm(ctx0, q_conv, eps_norm);
+            k_conv = build_gdn_l2_norm(ctx0, k_conv, eps_norm);
+
+            // the first m rows go through the delta net
+            ggml_tensor * q = ggml_view_4d(ctx0, q_conv, head_k_dim, num_k_heads, m, 1, q_conv->nb[1], q_conv->nb[2], q_conv->nb[3], 0);
+            ggml_tensor * k = ggml_view_4d(ctx0, k_conv, head_k_dim, num_k_heads, m, 1, k_conv->nb[1], k_conv->nb[2], k_conv->nb[3], 0);
+            ggml_tensor * v = ggml_view_4d(ctx0, v_conv, head_v_dim, num_v_heads, m, 1, v_conv->nb[1], v_conv->nb[2], v_conv->nb[3], 0);
+
+            // gate and beta as taped: [1, H_v, m, 1], contiguous like the verify graph's
+            ggml_tensor * g = ggml_view_4d(ctx0, t.g, 1, num_v_heads, m, 1,
+                    ggml_element_size(t.g), t.g->nb[1], t.g->nb[1]*m,
+                    (size_t) seq*t.g->nb[2] + (size_t) sg.row0*t.g->nb[1]);
+            ggml_tensor * b = ggml_view_4d(ctx0, t.b, 1, num_v_heads, m, 1,
+                    ggml_element_size(t.b), t.b->nb[1], t.b->nb[1]*m,
+                    (size_t) seq*t.b->nb[2] + (size_t) sg.row0*t.b->nb[1]);
+
+            ggml_tensor * gdn = ggml_gated_delta_net(ctx0, q, k, v, g, b, state, K);
+
+            // slot 0 of the snapshot tail = the state after the last of the m rows
+            const size_t attn_bytes = ggml_row_size(gdn->type, head_v_dim*num_v_heads*m);
+            state = ggml_view_4d(ctx0, gdn, head_v_dim, head_v_dim, num_v_heads, 1,
+                    ggml_row_size(gdn->type, head_v_dim),
+                    ggml_row_size(gdn->type, head_v_dim*head_v_dim),
+                    ggml_row_size(gdn->type, head_v_dim*head_v_dim*num_v_heads),
+                    attn_bytes);
+            last = gdn;
+        }
+        GGML_ASSERT(last != nullptr);
+
+        // write the state after row n_keep - 1 into plane 0 of the cell
+        ggml_tensor * s_row = ggml_view_1d(ctx0, s_all, s_all->ne[0], (size_t) cell*s_all->nb[1]);
+        ggml_build_forward_expand(gf, ggml_cpy(ctx0, ggml_reshape_1d(ctx0, ggml_cont(ctx0, state), s_all->ne[0]), s_row));
+
+        // conv history after row n_keep - 1: columns n_keep .. n_keep + state_cols - 1 of x_all
+        ggml_tensor * r_new = ggml_view_2d(ctx0, x_all, state_cols, C, x_all->nb[1], (size_t) n_keep*ggml_element_size(x_all));
+        ggml_build_forward_expand(gf, ggml_cpy(ctx0, r_new, r_row));
+
+        // PLE conv history: the same with the PLE tape
+        if (p_all != nullptr) {
+            if (t.p == nullptr) {
+                return nullptr;
+            }
+            const int64_t hc_dim = t.p->ne[1];
+            const int64_t hist   = p_all->ne[0] / hc_dim;
+
+            ggml_tensor * p_row  = ggml_view_2d(ctx0, p_all, hist, hc_dim, ggml_row_size(p_all->type, hist), (size_t) cell*p_all->nb[1]);
+            ggml_tensor * p_tape = ggml_view_2d(ctx0, t.p, n_keep, hc_dim, t.p->nb[1], (size_t) seq*t.p->nb[2]);
+            ggml_tensor * p_cat  = ggml_concat(ctx0, p_row, p_tape, 0);
+            ggml_tensor * p_new  = ggml_view_2d(ctx0, p_cat, hist, hc_dim, p_cat->nb[1], (size_t) n_keep*ggml_element_size(p_cat));
+            ggml_build_forward_expand(gf, ggml_cpy(ctx0, p_new, p_row));
+        }
+    }
+
+    return gf;
 }
