@@ -2022,6 +2022,12 @@ bool llama_context::get_h_nextn_rows(int64_t row0, int64_t n_rows, float * out) 
     } else {
         synchronize();
     }
+    // gen-overlap r2: when the reader of these rows (the MTP draft context) runs direct, the copy runs direct too:
+    // in order with the reader's work on the device queue, and no whole-queue wait behind other lanes' queued work
+    std::optional<direct_scope> dsc;
+    if (h_nextn_reader != nullptr && h_nextn_reader->backend_direct) {
+        dsc.emplace(h_nextn_reader);
+    }
     ggml_backend_tensor_get(h_nextn_dev, out, row0*h_nextn_dev->nb[1], n_rows*h_nextn_dev->nb[1]);
     return true;
 }
@@ -2034,6 +2040,13 @@ bool llama_context::set_h_nextn_rows(int64_t row0, int64_t n_rows, const float *
     if (ev_h_nextn_read_recorded) {
         ggml_backend_event_synchronize(ev_h_nextn_read.get());
     }
+    // gen-overlap r2 (B70-R17 bug: drafts accepted 2 % with the direct drafter): this host write of the pending row
+    // went to card 3's worker queue as a job, the direct drafter's graph read the row before that job ran. When the
+    // reader runs direct, write direct (synchronous, on the queue the reader uses)
+    std::optional<direct_scope> dsc;
+    if (h_nextn_reader != nullptr && h_nextn_reader->backend_direct) {
+        dsc.emplace(h_nextn_reader);
+    }
     ggml_backend_tensor_set(h_nextn_dev, data, row0*h_nextn_dev->nb[1], n_rows*h_nextn_dev->nb[1]);
     return true;
 }
@@ -2041,8 +2054,14 @@ bool llama_context::set_h_nextn_rows(int64_t row0, int64_t n_rows, const float *
 bool llama_context::set_ctx_state_src(llama_context * ctx_src) {
     if (cparams.ctx_state_src != ctx_src) {
         sched_need_reserve = true;
+        if (cparams.ctx_state_src != nullptr && cparams.ctx_state_src->h_nextn_reader == this) {
+            cparams.ctx_state_src->h_nextn_reader = nullptr; // gen-overlap r2
+        }
     }
     cparams.ctx_state_src = ctx_src;
+    if (ctx_src != nullptr && backend_direct) {
+        ctx_src->h_nextn_reader = this; // gen-overlap r2: see set_backend_direct
+    }
     return supports_state_row();
 }
 
@@ -5563,7 +5582,12 @@ void llama_context::set_backend_direct(bool direct) {
         }
     }
     backend_direct = direct && !direct_fns.empty();
-    LLAMA_LOG_INFO("%s: direct backend mode %s (%zu registries)\n", __func__, backend_direct ? "on" : "off", direct_fns.size());
+    // the context whose h_nextn rows this one reads moves its row copies to the same mode (get/set_h_nextn_rows)
+    if (cparams.ctx_state_src != nullptr) {
+        cparams.ctx_state_src->h_nextn_reader = backend_direct ? this : nullptr;
+    }
+    LLAMA_LOG_INFO("%s: direct backend mode %s (%zu registries)%s\n", __func__, backend_direct ? "on" : "off", direct_fns.size(),
+            cparams.ctx_state_src != nullptr ? ", h_nextn row copies of the source context follow" : "");
 }
 
 bool llama_set_lanes(llama_context * ctx, int32_t n_lanes) {
@@ -5631,7 +5655,13 @@ int32_t llama_context::spec_tape_run(const std::function<ggml_cgraph * (ggml_con
         return llama_memory_recurrent::TAPE_E_GRAPH;
     }
 
-    const ggml_status st = ggml_backend_sched_graph_compute(sched.get(), gf);
+    // gen-overlap r2: with lanes (LLAMA_SRV_STAGGER) the tape / device-checkpoint graph is queued, not waited for: its
+    // jobs carry private copies of the graph and run in call order on every card, so the following verify or
+    // rebuild of this sequence sees its result; waiting here waited for the other lanes' work queued before it
+    // (B70-R17: ckpt-save 33 -> 689 ms per edit request)
+    const ggml_status st = lanes.size() > 1
+        ? ggml_backend_sched_graph_compute_async(sched.get(), gf)
+        : ggml_backend_sched_graph_compute(sched.get(), gf);
     ggml_backend_sched_reset(sched.get());
 
     return st == GGML_STATUS_SUCCESS ? (int32_t) llama_memory_recurrent::TAPE_OK : (int32_t) llama_memory_recurrent::TAPE_E_GRAPH;

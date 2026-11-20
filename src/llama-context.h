@@ -577,6 +577,7 @@ private:
     // gen-overlap r2: device work of this context on the calling thread (llama_set_backend_direct)
     bool backend_direct = false;
     std::vector<void (*)(bool)> direct_fns;
+    const llama_context * h_nextn_reader = nullptr; // a direct context that reads this context's h_nextn rows
     struct direct_scope {
         const llama_context * c;
         explicit direct_scope(const llama_context * c) : c(c) { if (c->backend_direct) { for (auto f : c->direct_fns) f(true);  } }

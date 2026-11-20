@@ -886,10 +886,19 @@ static sycl_worker * sycl_worker_get(int device, bool create) {
 }
 // for code that touches a device's memory directly: let that device's queued jobs finish first
 static void sycl_own_count_drain(int device, const char * why);  // GGML_SYCL_SYNC_OWN=2 diagnostics, below
+// gen-overlap r2: whole-queue waits from host threads (drains of a device's worker), counted for the server's
+// host-timing line (proc "ggml_backend_get_whole_wait_count"); each one couples the lanes in flight
+static std::atomic<uint64_t> g_sycl_n_whole_waits{ 0 };
+static uint64_t ggml_backend_sycl_get_whole_wait_count() {
+    return g_sycl_n_whole_waits.load();
+}
 static void sycl_worker_drain(int device, const char * why = "direct device access") {
     sycl_worker * w = sycl_worker_get(device, false);
     if (w != nullptr && !w->on_thread()) {
         sycl_own_count_drain(device, why);
+        if (w->seq() > 0) {
+            g_sycl_n_whole_waits++;
+        }
         w->wait_seq(w->seq());
     }
 }
@@ -905,6 +914,8 @@ static void sycl_worker_drain_for_free(int device, size_t bytes) {
     }
     sycl_worker * w = sycl_worker_get(device, false);
     if (w != nullptr && !w->on_thread()) {
+        sycl_own_count_drain(device, "free");
+        g_sycl_n_whole_waits++;
         w->wait_seq(w->seq());
         const auto t0 = std::chrono::steady_clock::now();
         dpct::get_device(device).queues_wait_and_throw();
@@ -8093,6 +8104,12 @@ static void ggml_backend_sycl_synchronize(ggml_backend_t backend) try {
     ggml_backend_sycl_context * sycl_ctx = (ggml_backend_sycl_context *)backend->context;
     const queue_ptr stream = sycl_ctx->stream(sycl_ctx->device, 0);
     sycl_hang_wait_guard hw(sycl_ctx->device, "backend synchronize (worker drain + queue.wait)");
+    if (g_sycl_direct && sycl_worker_enabled()) {
+        // gen-overlap r2: a direct thread's own work is on the in-order queue: a barrier behind it, not queue.wait()
+        // (which would also wait for kernels a worker submits to the same queue while we wait)
+        SYCL_CHECK(CHECK_TRY_ERROR(stream->ext_oneapi_submit_barrier().wait()));
+        return;
+    }
     if (sycl_sync_own_level() > 0 && sycl_own_synchronize(sycl_ctx)) {
         return;  // GGML_SYCL_SYNC_OWN: this backend's own jobs and kernels are done
     }
@@ -14028,6 +14045,9 @@ static void *ggml_backend_sycl_reg_get_proc_address(ggml_backend_reg_t reg, cons
     }
     if (strcmp(name, "ggml_backend_set_direct") == 0) {
         return (void *) ggml_backend_sycl_set_direct;
+    }
+    if (strcmp(name, "ggml_backend_get_whole_wait_count") == 0) {
+        return (void *) ggml_backend_sycl_get_whole_wait_count;
     }
 
     if (strcmp(name, "ggml_backend_split_buffer_type") == 0) {

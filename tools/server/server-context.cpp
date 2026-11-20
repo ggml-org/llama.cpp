@@ -96,6 +96,8 @@ enum srv_ht_field {
     SRV_HT_N_STG_FB_KIND,      //     a slot of another kind (child / parent task, audio, embedding input)
     SRV_HT_N_STG_FB_ONE,       //     fewer generating slots than LLAMA_SRV_STAGGER_MIN
     SRV_HT_N_STG_DRAIN,        //   in-flight steps collected before a shared-batch iteration
+    SRV_HT_N_STG_COUPLED,      //   whole-queue waits (a card's worker drained) while another slot's step was in flight
+    SRV_HT_STG_COUPLED_US,     //   time of the queue / collect calls in which those waits happened
     SRV_HT_COUNT,
 };
 
@@ -107,6 +109,25 @@ static void srv_ht_tape_fallback(int32_t rc);
 static bool srv_ht_on() {
     static const bool on = [] { const char * e = getenv("LLAMA_HOST_TIMING"); return e != nullptr && atoi(e) != 0; }();
     return on;
+}
+
+// gen-overlap r2: whole-queue waits counted by the backends (SYCL: drains of a card's worker from a host thread)
+static uint64_t srv_whole_waits() {
+    static const std::vector<uint64_t (*)()> fns = [] {
+        std::vector<uint64_t (*)()> v;
+        for (size_t i = 0; i < ggml_backend_reg_count(); ++i) {
+            auto * fn = (uint64_t (*)()) ggml_backend_reg_get_proc_address(ggml_backend_reg_get(i), "ggml_backend_get_whole_wait_count");
+            if (fn) {
+                v.push_back(fn);
+            }
+        }
+        return v;
+    }();
+    uint64_t n = 0;
+    for (auto * fn : fns) {
+        n += fn();
+    }
+    return n;
 }
 
 static void srv_ht_add(srv_ht_field f, int64_t v) {
@@ -503,6 +524,7 @@ struct server_slot {
     bool    ht_started = false;
     int64_t ht_srv0[SRV_HT_COUNT] = {};
     int64_t ht_lib0[LLAMA_HOST_TIMING_COUNT] = {};
+    int64_t ht_dft0[LLAMA_HOST_TIMING_COUNT] = {}; // the draft context's library counters (gen-overlap r2)
 
     void ht_begin() {
         if (!srv_ht_on()) {
@@ -511,6 +533,9 @@ struct server_slot {
         std::copy(std::begin(g_srv_ht), std::end(g_srv_ht), std::begin(ht_srv0));
         if (!llama_host_timing_get(ctx_tgt, ht_lib0, LLAMA_HOST_TIMING_COUNT)) {
             std::fill(std::begin(ht_lib0), std::end(ht_lib0), 0);
+        }
+        if (ctx_dft == nullptr || !llama_host_timing_get(ctx_dft, ht_dft0, LLAMA_HOST_TIMING_COUNT)) {
+            std::fill(std::begin(ht_dft0), std::end(ht_dft0), 0);
         }
         ht_started = true;
     }
@@ -533,9 +558,10 @@ struct server_slot {
                 "verify steps %.0f, restores %.0f (rejected %.0f, within n_rs_seq %.0f, avoided %.0f), replay tokens %.0f | "
                 "tape %.1f ms: armed %.0f, rebuilt %.0f, fallbacks unsup %.0f alloc %.0f long %.0f rows %.0f cell %.0f graph %.0f, "
                 "checks %.0f (not bitwise %.0f, token differs %.0f) | device checkpoints %.0f (refused %.0f, restored %.0f, "
-                "check not bitwise %.0f) | greedy rows fast %.0f, slow %.0f | ids rows %.0f, checked %.0f (token differs %.0f)\n",
-                "stagger: own steps %.0f, wait %.1f ms, "
-                "shared iterations %.0f (prompt %.0f, kind %.0f, one slot %.0f), drained %.0f\n",
+                "check not bitwise %.0f) | greedy rows fast %.0f, slow %.0f | "
+                "ids rows %.0f, checked %.0f (token differs %.0f) | stagger: own steps %.0f, wait %.1f ms, "
+                "shared iterations %.0f (prompt %.0f, kind %.0f, one slot %.0f), drained %.0f, "
+                "whole-queue waits with another step in flight %.0f (in calls of %.1f ms)\n",
                 stats.t_gen_ms(),
                 s(SRV_HT_DRAFT)*ms, s(SRV_HT_CKPT_SAVE)*ms,
                 s(SRV_HT_N_CKPT_SAVE), s(SRV_HT_N_CKPT_SAVE) > 0 ? s(SRV_HT_CKPT_SAVE_BYTES)*mib/s(SRV_HT_N_CKPT_SAVE) : 0.0,
@@ -552,7 +578,19 @@ struct server_slot {
                 s(SRV_HT_N_FAST_ROWS), s(SRV_HT_N_SLOW_ROWS),
                 s(SRV_HT_N_IDS_ROWS), s(SRV_HT_N_IDS_CHECK), s(SRV_HT_N_IDS_TOKDIFF),
                 s(SRV_HT_N_STG_QUEUED), s(SRV_HT_STG_WAIT)*ms, s(SRV_HT_N_STG_SHARED), s(SRV_HT_N_STG_FB_PROMPT),
-                s(SRV_HT_N_STG_FB_KIND), s(SRV_HT_N_STG_FB_ONE), s(SRV_HT_N_STG_DRAIN));
+                s(SRV_HT_N_STG_FB_KIND), s(SRV_HT_N_STG_FB_ONE), s(SRV_HT_N_STG_DRAIN),
+                s(SRV_HT_N_STG_COUPLED), s(SRV_HT_STG_COUPLED_US)*ms);
+        if (ctx_dft != nullptr) {
+            int64_t dl[LLAMA_HOST_TIMING_COUNT] = {};
+            if (llama_host_timing_get(ctx_dft, dl, LLAMA_HOST_TIMING_COUNT)) {
+                const auto d = [&](llama_host_timing_field f) { return (double) (dl[f] - ht_dft0[f]); };
+                SLT_INF(*this, "host-timing dft (ms): decode %.1f (build %.1f in %.0f of %.0f ubatches, compute %.1f, output %.1f), "
+                        "sync outside decode %.1f | decodes %.0f, tokens %.0f (draft context: catch-up + drafts, server-wide)\n",
+                        d(LLAMA_HOST_TIMING_DECODE)*ms, d(LLAMA_HOST_TIMING_BUILD)*ms, d(LLAMA_HOST_TIMING_N_BUILD),
+                        d(LLAMA_HOST_TIMING_N_UBATCH), d(LLAMA_HOST_TIMING_COMPUTE)*ms, d(LLAMA_HOST_TIMING_OUTPUT)*ms,
+                        d(LLAMA_HOST_TIMING_SYNC)*ms, d(LLAMA_HOST_TIMING_N_DECODE), d(LLAMA_HOST_TIMING_N_TOKENS));
+            }
+        }
         SLT_INF(*this, "host-timing lib (ms): decode %.1f = prep %.1f + build %.1f (%.0f of %.0f ubatches) + inputs %.1f + compute %.1f "
                 "+ output %.1f (+ rest); sync outside decode %.1f | decodes %.0f, tokens %.0f, outputs %.0f "
                 "(server-wide: while other slots generate, their work is included)\n",
@@ -4216,7 +4254,34 @@ private:
     }
 
     // build this slot's step with the normal code (pre_decode restricted to the slot) and queue it on its lane
+    // whole-queue waits during a queue / collect call while another slot's step is in flight (host-timing line)
+    struct stg_couple_probe {
+        bool     on;
+        uint64_t n0;
+        int64_t  t0;
+        explicit stg_couple_probe(bool other_in_flight) :
+            on(srv_ht_on() && other_in_flight), n0(on ? srv_whole_waits() : 0), t0(on ? ggml_time_us() : 0) {}
+        ~stg_couple_probe() {
+            if (on) {
+                const uint64_t n = srv_whole_waits() - n0;
+                if (n > 0) {
+                    srv_ht_add(SRV_HT_N_STG_COUPLED, (int64_t) n);
+                    srv_ht_add(SRV_HT_STG_COUPLED_US, ggml_time_us() - t0);
+                }
+            }
+        }
+    };
+    bool stg_other_in_flight(const server_slot & slot) const {
+        for (int id : stg_order) {
+            if (id != slot.id) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     void stg_queue(server_slot & slot) {
+        stg_couple_probe probe(stg_other_in_flight(slot));
         llama_set_lane(ctx_tgt, slot.id);
 
         stg_allow.assign(slots.size(), false);
@@ -4279,6 +4344,7 @@ private:
         if (!slot.stg_inflight) {
             return;
         }
+        stg_couple_probe probe(stg_other_in_flight(slot));
         slot.stg_inflight = false;
         stg_order.erase(std::remove(stg_order.begin(), stg_order.end(), slot.id), stg_order.end());
 
