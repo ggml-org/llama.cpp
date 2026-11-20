@@ -467,7 +467,79 @@ static uintptr_t ggml_sycl_fattn_reserve_halves(ggml_sycl_fattn_extra & extra, s
     return block;
 }
 
+// GGML_SYCL_FA_PER_STREAM=1 (opt-in, 0 = as before): a FLASH_ATTN_EXT over several KV streams (several slots in one
+// ubatch with a per-slot cache, e.g. -np 3 decoding together) runs as one call per stream on views of Q / K / V / mask /
+// dst. Today such a node reserves f16 staging for the K and V of ALL streams at full depth (the tile fallback of a
+// quantized cache, ggml_sycl_fattn_get_extra below), and the scheduler reserves its worst case with n_seq_max streams:
+// with a q8_0 cache that is n_seq_max * n_ctx_seq * (K + V row) * 2 bytes per card, ~391 MiB per 200K slot for Flash
+// Next (2 KV heads x 256, 4 attention layers per card share one buffer). Per stream it is one stream's worth, and a
+// single-stream decode node can take the sparse / window paths, which need K->ne[3] == 1. The kernel can differ from
+// the multi-stream call (sparse instead of dense tile, oneDNN instead of tile for a prompt), so results are not
+// bit-identical to the unset path: a box test must compare answers and speed.
+static bool fa_per_stream_applies(const ggml_tensor * dst) {
+    static const int enabled = ggml_sycl_get_env("GGML_SYCL_FA_PER_STREAM", 0);
+    if (!enabled || dst == nullptr || dst->op != GGML_OP_FLASH_ATTN_EXT) {
+        return false;
+    }
+    const ggml_tensor * Q    = dst->src[0];
+    const ggml_tensor * K    = dst->src[1];
+    const ggml_tensor * V    = dst->src[2];
+    const ggml_tensor * mask = dst->src[3];
+    if (!Q || !K || !V || dst->src[5] != nullptr) {
+        return false;
+    }
+    const int64_t ns = K->ne[3];
+    if (ns <= 1 || Q->ne[3] != ns || V->ne[3] != ns || dst->ne[3] != ns) {
+        return false;
+    }
+    if (mask && mask->ne[3] != ns) {
+        return false;
+    }
+    return true;
+}
+
+// stream <s> of a multi-stream FLASH_ATTN_EXT; d.src[] points into this struct, so it must not be moved or copied
+struct fa_stream_views {
+    ggml_tensor q, k, v, m, d;
+
+    fa_stream_views(const ggml_tensor * dst, int64_t s) {
+        auto slice = [s](ggml_tensor & t, const ggml_tensor * src) {
+            t = *src;
+            t.ne[3] = 1;
+            // uintptr arithmetic: at reserve time (get_alloc_size) the data pointers are still null
+            t.data = (void *) ((uintptr_t) src->data + (uintptr_t) (s * (int64_t) src->nb[3]));
+            if (t.view_src != nullptr) {
+                t.view_offs += (size_t) (s * (int64_t) src->nb[3]);
+            }
+        };
+        slice(q, dst->src[0]);
+        slice(k, dst->src[1]);
+        slice(v, dst->src[2]);
+        if (dst->src[3]) {
+            slice(m, dst->src[3]);
+        }
+        slice(d, dst);
+        d.src[0] = &q;
+        d.src[1] = &k;
+        d.src[2] = &v;
+        d.src[3] = dst->src[3] ? &m : nullptr;
+    }
+
+    fa_stream_views(const fa_stream_views &) = delete;
+    fa_stream_views & operator=(const fa_stream_views &) = delete;
+};
+
 ggml_sycl_fattn_extra ggml_sycl_fattn_get_extra(const ggml_tensor * dst) {
+    if (fa_per_stream_applies(dst)) {
+        // the calls run one after the other on one queue: stream s stages right after its own dst slice (over the
+        // slices of the later streams, written later), so the node needs its dst plus the extra of one stream, which
+        // is the layout of the last stream; a few alignments of slack cover a different padding at run time
+        const fa_stream_views w(dst, dst->src[1]->ne[3] - 1);
+        ggml_sycl_fattn_extra extra = ggml_sycl_fattn_get_extra(&w.d);
+        extra.end += 4 * SYCL_BUFFER_ALIGNMENT;
+        return extra;
+    }
+
     ggml_sycl_fattn_extra extra;
 
     extra.end = (uintptr_t) dst->data + ggml_nbytes(dst);
@@ -571,6 +643,16 @@ static void fa_window_range(ggml_backend_sycl_context & ctx, const ggml_tensor *
 }
 
 void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
+    // GGML_SYCL_FA_PER_STREAM=1: one call per KV stream, see fa_per_stream_applies()
+    if (fa_per_stream_applies(dst)) {
+        const int64_t ns = dst->src[1]->ne[3];
+        for (int64_t s = 0; s < ns; ++s) {
+            fa_stream_views w(dst, s);
+            ggml_sycl_flash_attn_ext(ctx, &w.d);
+        }
+        return;
+    }
+
     static const int win = ggml_sycl_get_env("GGML_SYCL_FA_WINDOW", 1);
     ggml_tensor * Q    = dst->src[0];
     ggml_tensor * K    = dst->src[1];
