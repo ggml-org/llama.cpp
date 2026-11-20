@@ -92,16 +92,18 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct com
 std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sampler * gsmpl, struct llama_context * ctx, const llama_tokens & draft, bool grammar_first = false);
 
 // greedy fast path (opt-in, server LLAMA_SRV_SPEC_GREEDY_FAST):
-// true if the sampler picks the token with the largest raw logit whenever that maximum is unique, finite and not on a
-// token biased to -inf: no grammar, no reasoning budget, no backend sampling, no probabilities requested, greedy as the
-// last sampler, and every other sampler either a no-op with its parameters (penalties, DRY, XTC, typical, adaptive
-// none) or a filter that always keeps the largest logit (top-k, top-p, min-p, top-n-sigma, temperature <= 0 without
-// dynamic range), logit biases only of -inf. mask (n_vocab entries) is set to 1 for the tokens biased to -inf.
-bool common_sampler_greedy_equivalent(const struct common_sampler * gsmpl, const struct llama_vocab * vocab, std::vector<uint8_t> & mask);
+// true if the chain picks the token with the largest raw logit whenever that maximum is unique, finite and not on a
+// token biased to -inf: no backend sampling, no probabilities requested, no mirostat, greedy as the last sampler, and
+// every other sampler either a no-op with its parameters (penalties, DRY, XTC, typical) or a filter that always keeps
+// the largest logit (top-k, top-p, min-p, top-n-sigma, temperature <= 0 without dynamic range), logit biases only of
+// -inf. The grammar and the reasoning budget are checked per row. mask (n_vocab entries) is set to 1 for the tokens
+// biased to -inf. On false, blocker (if not null) names the first reason.
+bool common_sampler_greedy_equivalent(const struct common_sampler * gsmpl, const struct llama_vocab * vocab, std::vector<uint8_t> & mask, std::string * blocker = nullptr);
 
 // as common_sampler_sample_and_accept_n, for a sampler with common_sampler_greedy_equivalent: a row whose largest
-// raw logit is unique (finite, unmasked) takes that token without running the sampler chain (fast row); any other row
-// runs common_sampler_sample (slow row). Every taken token is accepted as in common_sampler_sample_and_accept_n, so
+// raw logit is unique (finite, unmasked), while the reasoning budget is not forcing and the grammar does not apply
+// (or is a lazy grammar awaiting its trigger), takes that token without running the sampler chain (fast row); any
+// other row runs common_sampler_sample (slow row). Every taken token is accepted as in common_sampler_sample_and_accept_n, so
 // the returned tokens and the sampler state are the same. n_fast / n_slow count the rows.
 std::vector<llama_token> common_sampler_sample_and_accept_n_greedy_fast(struct common_sampler * gsmpl, struct llama_context * ctx,
         const std::vector<int> & idxs, const llama_tokens & draft, const std::vector<uint8_t> & mask, int64_t & n_fast, int64_t & n_slow);

@@ -5437,9 +5437,14 @@ private:
                     static const bool greedy_fast = [] { const char * e = getenv("LLAMA_SRV_SPEC_GREEDY_FAST"); return e != nullptr && atoi(e) != 0; }();
                     if (greedy_fast && slot.greedy_fast_task != slot.task->id) {
                         slot.greedy_fast_task = slot.task->id;
+                        std::string blocker;
                         slot.greedy_fast_ok   = common_sampler_greedy_equivalent(slot.smpl.get(),
-                                llama_model_get_vocab(llama_get_model(slot.ctx_tgt)), slot.greedy_fast_mask);
-                        SLT_INF(slot, "greedy fast path: %s\n", slot.greedy_fast_ok ? "on (greedy-equivalent sampler)" : "off (sampler is not greedy-equivalent)");
+                                llama_model_get_vocab(llama_get_model(slot.ctx_tgt)), slot.greedy_fast_mask, &blocker);
+                        if (slot.greedy_fast_ok) {
+                            SLT_INF(slot, "%s", "greedy fast path: on (greedy-equivalent sampler; grammar / reasoning budget checked per row)\n");
+                        } else {
+                            SLT_INF(slot, "greedy fast path: off (first blocking sampler: %s)\n", blocker.c_str());
+                        }
                     }
                     if (greedy_fast && slot.greedy_fast_ok) {
                         int64_t n_fast = 0;
