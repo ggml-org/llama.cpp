@@ -1073,6 +1073,7 @@ public:
     // either one map for every output (i32 [t_logits->ne[0]]) or one per output (i32 [t_logits->ne[0], n_outputs])
     ggml_tensor * t_logits_ids  = nullptr;
     ggml_tensor * t_head_chk_full = nullptr; // LLAMA_MTP_HEAD_CHECK: argmax of the full head, i32 [n_outputs]
+    ggml_tensor * t_head_chk_coarse = nullptr; // LLAMA_MTP_HEAD_CHECK with a rescore: the copy's scores [n_rows, n_outputs]
 
     std::vector<ggml_tensor *> t_layer_inp;
 

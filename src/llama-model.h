@@ -810,9 +810,12 @@ struct llama_rope_params {
 // context uses instead of the full head. Only the draft's proposals change (acceptance), never the emitted tokens.
 //   LLAMA_MTP_HEAD_SHORTLIST=N | path | all : the rows (ids [0, N), the ids listed in a file, or every row);
 //                                           control / user-defined tokens are always added
-//   LLAMA_MTP_HEAD_TYPE=q8_0 | q4_0          : storage type of the copy (default: the head's own type)
+//   LLAMA_MTP_HEAD_TYPE=q8_0 | q4_0 | hq2    : storage type of the copy (default: the head's own type); hq2 = 2-bit
+//                                           codes per 128-value group with fp16 (min, step), scanned by
+//                                           GGML_OP_HEAD_SCAN2 (ggml_head_scan2), always rescored (K default 16)
 //   LLAMA_MTP_HEAD_RESCORE=K                 : rescore the copy's top K rows per output from the original head (f32)
-//   LLAMA_MTP_HEAD_CHECK=1                   : also run the full head and count outputs whose argmax differs
+//   LLAMA_MTP_HEAD_CHECK=1                   : also run the full head and count outputs whose argmax differs, with
+//                                           the rank of the full head's argmax in the copy's own ordering
 struct llama_mtp_draft_head {
     ggml_context_ptr        ctx;
     ggml_backend_buffer_ptr buf;
@@ -821,8 +824,10 @@ struct llama_mtp_draft_head {
     ggml_tensor * ids = nullptr; // i32 [n_rows]: the vocabulary id of each row (ascending)
 
     int64_t n_rows  = 0;
+    int64_t n_embd  = 0;
     int32_t rescore = 0;     // K, 0 = off
     bool    check   = false;
+    bool    hq2     = false; // w is GGML_TYPE_I8 in the ggml_head_scan2 layout
 
     std::vector<int32_t> ids_host;
     std::vector<uint8_t> in_list; // [n_vocab_head] 1 = row present
@@ -832,6 +837,8 @@ struct llama_mtp_draft_head {
     int64_t chk_diff         = 0; // argmax differs from the full head
     int64_t chk_diff_in_list = 0; // ... although the full head's argmax is in the list (copy or rescore not exact, or a tie)
     int64_t chk_next_log     = 1000;
+    // rank of the full head's argmax among the copy's own scores: 1, 2-4, 5-16, 17-64, 65-256, > 256, not in the list
+    int64_t chk_rank[7]      = {0, 0, 0, 0, 0, 0, 0};
 
     void log_check(const char * when) const;
     ~llama_mtp_draft_head();

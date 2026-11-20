@@ -1099,6 +1099,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "TOP_K_MASK",
     "GLM5_CONV_STEP",
     "DSV4_HC_MIX",
+    "HEAD_SCAN2",
 
     "UNARY",
 
@@ -1218,6 +1219,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "top_k_mask(mask, top_k, score, blocks, extra)",
     "glm5_conv_step(x, state, w, cache)",
     "dsv4_hc_mix(x, fn, scale, base)",
+    "head_scan2(a, b)",
 
     "unary(x)",
 
@@ -6499,6 +6501,102 @@ struct ggml_tensor * ggml_glm5_conv_step(
     result->src[1] = state;
     result->src[2] = w;
     result->src[3] = cache;
+
+    return result;
+}
+
+// ggml_head_scan2
+
+size_t ggml_head_scan2_row_size(int64_t n) {
+    GGML_ASSERT(n % 128 == 0);
+    return (size_t) (n/4 + (n/128)*4);
+}
+
+void ggml_head_scan2_quantize_rows(const float * src, void * dst, int64_t n_rows, int64_t n) {
+    GGML_ASSERT(n % 128 == 0);
+    const size_t row_size = ggml_head_scan2_row_size(n);
+    for (int64_t r = 0; r < n_rows; ++r) {
+        const float * x     = src + r*n;
+        uint8_t     * codes = (uint8_t *) dst + r*row_size;
+        ggml_fp16_t * prm   = (ggml_fp16_t *) (codes + n/4);
+        memset(codes, 0, n/4);
+        for (int64_t g = 0; g < n/128; ++g) {
+            const float * xg = x + g*128;
+            float mn = xg[0], mx = xg[0];
+            for (int i = 1; i < 128; ++i) {
+                mn = xg[i] < mn ? xg[i] : mn;
+                mx = xg[i] > mx ? xg[i] : mx;
+            }
+            // start: uniform levels over [min, max]; then a few least-squares refits of (min, step) for the codes
+            float m  = mn;
+            float st = (mx - mn)/3.0f;
+            uint8_t c[128];
+            float best_err = INFINITY, best_m = m, best_st = st;
+            uint8_t best_c[128] = {0};
+            for (int it = 0; it < 4; ++it) {
+                // the stored (fp16) values define the levels
+                const float mh  = GGML_FP16_TO_FP32(GGML_FP32_TO_FP16(m));
+                const float sth = GGML_FP16_TO_FP32(GGML_FP32_TO_FP16(st));
+                float err = 0.0f;
+                for (int i = 0; i < 128; ++i) {
+                    int q = 0;
+                    if (sth > 0.0f) {
+                        q = (int) lroundf((xg[i] - mh)/sth);
+                        q = q < 0 ? 0 : (q > 3 ? 3 : q);
+                    }
+                    c[i] = (uint8_t) q;
+                    const float e = xg[i] - (mh + sth*q);
+                    err += e*e;
+                }
+                if (err < best_err) {
+                    best_err = err; best_m = mh; best_st = sth;
+                    memcpy(best_c, c, sizeof(c));
+                }
+                // refit: x ~ m + st*c
+                double sc = 0, sx = 0, scc = 0, scx = 0;
+                for (int i = 0; i < 128; ++i) {
+                    sc += c[i]; sx += xg[i]; scc += (double) c[i]*c[i]; scx += (double) c[i]*xg[i];
+                }
+                const double den = 128.0*scc - sc*sc;
+                if (den <= 0.0) {
+                    break;
+                }
+                st = (float) ((128.0*scx - sc*sx)/den);
+                m  = (float) ((sx - st*sc)/128.0);
+                if (!(st > 0.0f)) {
+                    break;
+                }
+            }
+            prm[2*g + 0] = GGML_FP32_TO_FP16(best_m);
+            prm[2*g + 1] = GGML_FP32_TO_FP16(best_st);
+            for (int i = 0; i < 128; ++i) {
+                const int64_t k = g*128 + i;
+                codes[k/4] |= (uint8_t) (best_c[i] << (2*(k%4)));
+            }
+        }
+    }
+}
+
+struct ggml_tensor * ggml_head_scan2(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a,
+        struct ggml_tensor  * b,
+        int64_t               n) {
+    GGML_ASSERT(a->type == GGML_TYPE_I8);
+    GGML_ASSERT(b->type == GGML_TYPE_F32);
+    GGML_ASSERT(n % 128 == 0);
+    GGML_ASSERT(a->ne[0] == (int64_t) ggml_head_scan2_row_size(n));
+    GGML_ASSERT(b->ne[0] == n);
+    GGML_ASSERT(ggml_is_contiguous(a) && ggml_is_contiguous(b));
+    GGML_ASSERT(a->ne[2] == 1 && a->ne[3] == 1 && b->ne[2] == 1 && b->ne[3] == 1);
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, a->ne[1], b->ne[1]);
+
+    ggml_set_op_params_i32(result, 0, (int32_t) n);
+
+    result->op     = GGML_OP_HEAD_SCAN2;
+    result->src[0] = a;
+    result->src[1] = b;
 
     return result;
 }

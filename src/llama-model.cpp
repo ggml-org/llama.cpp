@@ -2626,10 +2626,14 @@ void llama_mtp_draft_head::log_check(const char * when) const {
     if (!check || chk_rows == 0) {
         return;
     }
-    LLAMA_LOG_INFO("mtp_draft_head check (%s): %lld draft outputs, %lld argmax differ from the full head (%.3f %%), "
-            "%lld of them with the full head's argmax in the list\n", when,
+    // WARN, not INFO: the server's default verbosity hides INFO lines
+    LLAMA_LOG_WARN("mtp_draft_head check (%s): %lld draft outputs, %lld argmax differ from the full head (%.3f %%), "
+            "%lld of them with the full head's argmax in the list; rank of the full argmax in the copy's scores: "
+            "1: %lld, 2-4: %lld, 5-16: %lld, 17-64: %lld, 65-256: %lld, >256: %lld, not in list: %lld (rescore K %d)\n", when,
             (long long) chk_rows, (long long) chk_diff, 100.0 * (double) chk_diff / (double) chk_rows,
-            (long long) chk_diff_in_list);
+            (long long) chk_diff_in_list,
+            (long long) chk_rank[0], (long long) chk_rank[1], (long long) chk_rank[2], (long long) chk_rank[3],
+            (long long) chk_rank[4], (long long) chk_rank[5], (long long) chk_rank[6], (int) rescore);
 }
 
 llama_mtp_draft_head::~llama_mtp_draft_head() {
@@ -2674,23 +2678,35 @@ void llama_model::mtp_draft_head_init(const std::vector<ggml_backend_ptr> & back
     const int64_t n_vocab_h = output->ne[1];
 
     ggml_type type = output->type;
+    bool      hq2  = false;
     if (e_type && *e_type) {
-        if (strcmp(e_type, "q8_0") == 0) {
+        if (strcmp(e_type, "hq2") == 0) {
+            hq2  = true;
+            type = GGML_TYPE_I8;
+        } else if (strcmp(e_type, "q8_0") == 0) {
             type = GGML_TYPE_Q8_0;
         } else if (strcmp(e_type, "q4_0") == 0) {
             type = GGML_TYPE_Q4_0;
+        } else if (strcmp(e_type, "q2_k") == 0) {
+            type = GGML_TYPE_Q2_K; // stock 2.625-bit kernel: a comparison point for hq2 (scan + rescore only)
+        } else if (strcmp(e_type, "q3_k") == 0) {
+            type = GGML_TYPE_Q3_K;
         } else if (strcmp(e_type, "same") == 0) {
             type = output->type;
         } else {
-            LLAMA_LOG_WARN("%s: LLAMA_MTP_HEAD_TYPE=%s not supported (q8_0, q4_0, same), draft head switches ignored\n", fn, e_type);
+            LLAMA_LOG_WARN("%s: LLAMA_MTP_HEAD_TYPE=%s not supported (q8_0, q4_0, q2_k, q3_k, hq2, same), draft head switches ignored\n", fn, e_type);
             return;
         }
     }
-    if (!ggml_is_quantized(type) && type != GGML_TYPE_F16 && type != GGML_TYPE_F32) {
+    if (hq2) {
+        if (n_embd_h % 128 != 0) {
+            LLAMA_LOG_WARN("%s: hq2 needs n_embd %% 128 == 0 (n_embd %lld), draft head switches ignored\n", fn, (long long) n_embd_h);
+            return;
+        }
+    } else if (!ggml_is_quantized(type) && type != GGML_TYPE_F16 && type != GGML_TYPE_F32) {
         LLAMA_LOG_WARN("%s: type %s not supported, draft head switches ignored\n", fn, ggml_type_name(type));
         return;
-    }
-    if (n_embd_h % ggml_blck_size(type) != 0 || ggml_quantize_requires_imatrix(type)) {
+    } else if (n_embd_h % ggml_blck_size(type) != 0 || ggml_quantize_requires_imatrix(type)) {
         LLAMA_LOG_WARN("%s: type %s does not fit the head (n_embd %lld), draft head switches ignored\n", fn, ggml_type_name(type), (long long) n_embd_h);
         return;
     }
@@ -2785,14 +2801,20 @@ void llama_model::mtp_draft_head_init(const std::vector<ggml_backend_ptr> & back
     // ascending ids: rows keep the head's order, so equal logits resolve as in the full head
     std::sort(ids.begin(), ids.end());
 
-    if (all && type == output->type) {
+    if (all && type == output->type && !hq2) {
         LLAMA_LOG_WARN("%s: every row in the head's own type is the full head, draft head switches ignored\n", fn);
         return;
     }
 
     dh->n_rows   = (int64_t) ids.size();
     dh->ids_host = ids;
-    dh->rescore  = std::max(0, mtp_head_env_int("LLAMA_MTP_HEAD_RESCORE", 0));
+    dh->n_embd   = n_embd_h;
+    dh->hq2      = hq2;
+    // the hq2 scan only ranks rows: it is always rescored (default K 16)
+    dh->rescore  = std::max(0, mtp_head_env_int("LLAMA_MTP_HEAD_RESCORE", hq2 ? 16 : 0));
+    if (hq2 && dh->rescore == 0) {
+        dh->rescore = 16;
+    }
     if (dh->rescore > 0) {
         dh->rescore = (int32_t) std::min<int64_t>(std::max(16, dh->rescore), std::min<int64_t>(256, dh->n_rows));
     }
@@ -2805,7 +2827,8 @@ void llama_model::mtp_draft_head_init(const std::vector<ggml_backend_ptr> & back
             /*.no_alloc   =*/ true,
         };
         dh->ctx.reset(ggml_init(ip));
-        dh->w   = ggml_new_tensor_2d(dh->ctx.get(), type, n_embd_h, dh->n_rows);
+        dh->w   = hq2 ? ggml_new_tensor_2d(dh->ctx.get(), GGML_TYPE_I8, (int64_t) ggml_head_scan2_row_size(n_embd_h), dh->n_rows)
+                      : ggml_new_tensor_2d(dh->ctx.get(), type, n_embd_h, dh->n_rows);
         dh->ids = ggml_new_tensor_1d(dh->ctx.get(), GGML_TYPE_I32, dh->n_rows);
         ggml_set_name(dh->w,   "mtp_head_w");
         ggml_set_name(dh->ids, "mtp_head_ids");
@@ -2825,7 +2848,7 @@ void llama_model::mtp_draft_head_init(const std::vector<ggml_backend_ptr> & back
     // is bit-identical when each block's largest |q| is 127, which the reference quantizer always produces
     // (LLAMA_MTP_HEAD_CHECK counts any difference that would follow from it).
     const int64_t chunk    = 2048;
-    const size_t  row_size = ggml_row_size(type, n_embd_h);
+    const size_t  row_size = hq2 ? ggml_head_scan2_row_size(n_embd_h) : ggml_row_size(type, n_embd_h);
     std::vector<float>   f32((size_t) n_embd_h * chunk);
     std::vector<uint8_t> q(row_size * chunk);
     const int64_t t0 = ggml_time_us();
@@ -2857,7 +2880,9 @@ void llama_model::mtp_draft_head_init(const std::vector<ggml_backend_ptr> & back
         ggml_backend_synchronize(backend);
         ggml_backend_tensor_get(rows, f32.data(), 0, (size_t) nr * n_embd_h * sizeof(float));
 
-        if (type == GGML_TYPE_F32) {
+        if (hq2) {
+            ggml_head_scan2_quantize_rows(f32.data(), q.data(), nr, n_embd_h);
+        } else if (type == GGML_TYPE_F32) {
             memcpy(q.data(), f32.data(), (size_t) nr * row_size);
         } else if (type == GGML_TYPE_F16) {
             ggml_fp32_to_fp16_row(f32.data(), (ggml_fp16_t *) q.data(), nr * n_embd_h);
@@ -2867,8 +2892,9 @@ void llama_model::mtp_draft_head_init(const std::vector<ggml_backend_ptr> & back
         ggml_backend_tensor_set(dh->w, q.data(), (size_t) r0 * row_size, (size_t) nr * row_size);
     }
 
-    LLAMA_LOG_INFO("%s: MTP draft head: %lld of %lld rows (%s), %s, %.1f MiB on %s, rescore %d, check %d, built in %.2f s\n",
-            fn, (long long) dh->n_rows, (long long) n_vocab_h, src.c_str(), ggml_type_name(type),
+    // WARN, not INFO: the server's default verbosity hides INFO lines
+    LLAMA_LOG_WARN("%s: MTP draft head: %lld of %lld rows (%s), %s, %.1f MiB on %s, rescore %d, check %d, built in %.2f s\n",
+            fn, (long long) dh->n_rows, (long long) n_vocab_h, src.c_str(), hq2 ? "hq2 (2-bit scan)" : ggml_type_name(type),
             (ggml_nbytes(dh->w) + ggml_nbytes(dh->ids)) / 1048576.0, ggml_backend_buft_name(buft),
             dh->rescore, (int) dh->check, (ggml_time_us() - t0) / 1e6);
 

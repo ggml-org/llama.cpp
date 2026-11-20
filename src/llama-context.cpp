@@ -2606,7 +2606,34 @@ static void llama_mtp_head_check(ggml_backend_sched_t sched, const llm_graph_res
         ggml_backend_tensor_get(res->t_logits_ids, rid.data(), 0, rid.size()*sizeof(int32_t));
     }
 
+    // the copy's own scores over all its rows (only with a rescore; else they are the logits above)
+    const ggml_tensor * tc = res->t_head_chk_coarse != nullptr ? res->t_head_chk_coarse : tl;
+    const int64_t       nc = tc->ne[0];
+    std::vector<float> cs;
+    if (tc != tl) {
+        cs.resize((size_t) nc * n_outputs);
+        ggml_backend_tensor_get(tc, cs.data(), 0, cs.size()*sizeof(float));
+    }
+    const float * cbase = tc != tl ? cs.data() : lg.data();
+
     for (int32_t j = 0; j < n_outputs; ++j) {
+        // rank of the full head's argmax among the copy's rows (rows are in ascending id order)
+        {
+            const int32_t fid = full[j];
+            const auto it = std::lower_bound(dh->ids_host.begin(), dh->ids_host.end(), fid);
+            int bucket = 6;
+            if (nc == dh->n_rows && it != dh->ids_host.end() && *it == fid) {
+                const float * crow = cbase + (size_t) j*nc;
+                const float   v    = crow[it - dh->ids_host.begin()];
+                int64_t rank = 1;
+                for (int64_t k = 0; k < nc; ++k) {
+                    rank += crow[k] > v ? 1 : 0;
+                }
+                bucket = rank <= 1 ? 0 : rank <= 4 ? 1 : rank <= 16 ? 2 : rank <= 64 ? 3 : rank <= 256 ? 4 : 5;
+            }
+            dh->chk_rank[bucket]++;
+        }
+
         const float * row = lg.data() + (size_t) j*nr;
         int64_t best = 0;
         for (int64_t k = 1; k < nr; ++k) {

@@ -11565,6 +11565,64 @@ void ggml_compute_forward_dsv4_hc_comb(
     }
 }
 
+// ggml_compute_forward_head_scan2: the same arithmetic as the SYCL kernel (int8 activations per 32 values, an
+// integer dot per 32-value chunk, then step * scale * isum + min * sum(x) per chunk)
+
+void ggml_compute_forward_head_scan2(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * a = dst->src[0];
+    const ggml_tensor * b = dst->src[1];
+
+    const int64_t n        = ggml_get_op_params_i32(dst, 0);
+    const int64_t n_rows   = a->ne[1];
+    const int64_t n_cols   = b->ne[1];
+    const int64_t nch      = n/32;
+    const size_t  row_size = a->nb[1];
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    std::vector<int8_t> xq(n);
+    std::vector<float>  dx(nch), sx(nch);
+
+    for (int64_t c = 0; c < n_cols; ++c) {
+        const float * x = (const float *) ((const char *) b->data + c*b->nb[1]);
+        for (int64_t j = 0; j < nch; ++j) {
+            float amax = 0.0f, s = 0.0f;
+            for (int k = 0; k < 32; ++k) {
+                amax = fmaxf(amax, fabsf(x[32*j + k]));
+                s += x[32*j + k];
+            }
+            const float d = amax/127.0f;
+            for (int k = 0; k < 32; ++k) {
+                xq[32*j + k] = (int8_t) (d > 0.0f ? (int) roundf(x[32*j + k]/d) : 0);
+            }
+            dx[j] = d;
+            sx[j] = s;
+        }
+
+        float * y = (float *) ((char *) dst->data + c*dst->nb[1]);
+        for (int64_t r = ith; r < n_rows; r += nth) {
+            const uint8_t     * codes = (const uint8_t *) a->data + r*row_size;
+            const ggml_fp16_t * prm   = (const ggml_fp16_t *) (codes + n/4);
+            float acc = 0.0f;
+            for (int64_t j = 0; j < nch; ++j) {
+                const int64_t g  = j/4;
+                const float   mn = GGML_CPU_FP16_TO_FP32(prm[2*g + 0]);
+                const float   st = GGML_CPU_FP16_TO_FP32(prm[2*g + 1]);
+                int isum = 0;
+                for (int k = 0; k < 32; ++k) {
+                    const int64_t i = 32*j + k;
+                    isum += ((codes[i/4] >> (2*(i%4))) & 3) * xq[i];
+                }
+                acc += st*(dx[j]*(float) isum) + mn*sx[j];
+            }
+            y[r] = acc;
+        }
+    }
+}
+
 // ggml_compute_forward_dsv4_hc_mix
 
 void ggml_compute_forward_dsv4_hc_mix(

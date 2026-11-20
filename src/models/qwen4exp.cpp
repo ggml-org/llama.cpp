@@ -741,7 +741,8 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     const int64_t n_out = x->ne[1];
 
     // the copy: logits of its rows only, mapped to vocabulary ids by the sampler chain (candidates)
-    ggml_tensor * ls = ggml_mul_mat(ctx0, dh->w, x); // [n_rows, n_out]
+    ggml_tensor * ls = dh->hq2 ? ggml_head_scan2(ctx0, dh->w, x, dh->n_embd)  // [n_rows, n_out], coarse
+                               : ggml_mul_mat(ctx0, dh->w, x);               // [n_rows, n_out]
     cb(ls, "result_output_draft", -1);
     res->t_logits     = ls;
     res->t_logits_ids = dh->ids;
@@ -759,6 +760,8 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
         if (dh->check) {
             ggml_set_output(vid); // read back by the check
             ggml_set_output(le);
+            ggml_set_output(ls);  // the copy's own scores: rank statistic
+            res->t_head_chk_coarse = ls;
         }
         le = ggml_reshape_2d(ctx0, le, K, n_out);
         cb(le, "result_output_rescore", -1);

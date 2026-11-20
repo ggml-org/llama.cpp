@@ -1160,6 +1160,7 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
                 split_state = handle_lightning_indexer(src_ss);
             } break;
             case GGML_OP_DSV4_HC_MIX:
+            case GGML_OP_HEAD_SCAN2:
             case GGML_OP_GLM5_CONV_STEP:
             case GGML_OP_DSV4_HC_COMB:
             case GGML_OP_DSV4_HC_PRE:

@@ -36,6 +36,7 @@
 #include <memory>
 #include <mutex>
 #include <random>
+#include <tuple>
 #include <regex>
 #include <set>
 #include <sstream>
@@ -10250,6 +10251,52 @@ struct test_diag : public test_case {
     }
 };
 
+// GGML_OP_HEAD_SCAN2
+struct test_head_scan2 : public test_case {
+    const int64_t n;
+    const int64_t n_rows;
+    const int64_t n_cols;
+
+    std::string vars() override {
+        return VARS_TO_STR3(n, n_rows, n_cols);
+    }
+
+    double max_nmse_err() override {
+        return 1e-6; // same integer math on both sides, float sums in another order
+    }
+
+    test_head_scan2(int64_t n = 2560, int64_t n_rows = 1024, int64_t n_cols = 1)
+        : n(n), n_rows(n_rows), n_cols(n_cols) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor_2d(ctx, GGML_TYPE_I8, (int64_t) ggml_head_scan2_row_size(n), n_rows);
+        ggml_set_name(a, "a");
+        ggml_tensor * b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, n_cols);
+        ggml_set_name(b, "b");
+        ggml_tensor * out = ggml_head_scan2(ctx, a, b, n);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "a") == 0) {
+                std::mt19937 rng(1234);
+                std::normal_distribution<float> dist(0.0f, 0.03f);
+                std::vector<float> w((size_t) n*n_rows);
+                for (auto & v : w) {
+                    v = dist(rng);
+                }
+                std::vector<uint8_t> q(ggml_nbytes(t));
+                ggml_head_scan2_quantize_rows(w.data(), q.data(), n_rows, n);
+                ggml_backend_tensor_set(t, q.data(), 0, q.size());
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // GGML_OP_LIGHTNING_INDEXER
 struct test_lightning_indexer : public test_case {
     const int64_t hsk; // indexer K head size
@@ -14355,6 +14402,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_falcon(1));
     test_cases.emplace_back(new test_falcon(2));
 #endif
+
+    // head_scan2
+    for (auto [n, n_rows, n_cols] : { std::tuple{2560, 4096, 1}, std::tuple{2560, 4099, 2}, std::tuple{128, 300, 3},
+                                      std::tuple{4096, 777, 1}, std::tuple{512, 65536, 1}, std::tuple{2560, 248320, 1} }) {
+        test_cases.emplace_back(new test_head_scan2(n, n_rows, n_cols));
+    }
 
     // lightning_indexer
     for (int kv : { 256 }) {

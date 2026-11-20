@@ -415,6 +415,7 @@ extern "C" {
         GGML_OP_TOP_K_MASK,
         GGML_OP_GLM5_CONV_STEP,
         GGML_OP_DSV4_HC_MIX,
+        GGML_OP_HEAD_SCAN2,
 
         GGML_OP_UNARY,
 
@@ -2508,6 +2509,23 @@ extern "C" {
     //   pre  [hc, n_tokens]     = sigmoid(mixes[0..hc)*scale[0] + base[0..hc)) + hc_eps
     //   post [hc, n_tokens]     = 2*sigmoid(mixes[hc..2hc)*scale[1] + base[hc..2hc))
     //   comb [hc, hc, n_tokens] = ggml_dsv4_hc_comb(mixes, scale, base, hc_eps, n_iter)
+    // coarse scan of a matrix stored in the "head scan 2-bit" layout (draft LM heads, llama LLAMA_MTP_HEAD_TYPE=hq2):
+    //   a: GGML_TYPE_I8 [ggml_head_scan2_row_size(n), n_rows], one row per output; per row n/4 bytes of 2-bit codes
+    //      (value i in byte i/4, bits 2*(i%4)), then n/128 pairs of fp16 (min, step): w ~ min + code*step per
+    //      128-value group (ggml_head_scan2_quantize_rows)
+    //   b: f32 [n, n_cols], contiguous; quantized inside the op to int8 per 32 values (scale amax/127)
+    //   result: f32 [n_rows, n_cols], an approximation of the product (meant to rank rows, not to replace them)
+    GGML_API struct ggml_tensor * ggml_head_scan2(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            struct ggml_tensor  * b,
+            int64_t               n);
+
+    GGML_API size_t ggml_head_scan2_row_size(int64_t n);
+
+    // n % 128 == 0; src: n_rows x n floats, dst: n_rows x ggml_head_scan2_row_size(n) bytes
+    GGML_API void ggml_head_scan2_quantize_rows(const float * src, void * dst, int64_t n_rows, int64_t n);
+
     GGML_API struct ggml_tensor * ggml_dsv4_hc_mix(
             struct ggml_context * ctx,
             struct ggml_tensor  * x,

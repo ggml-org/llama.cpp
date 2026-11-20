@@ -2156,7 +2156,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         if (const char * hs = getenv("LLAMA_MTP_HEAD_STATS"); hs && *hs) {
             head_stats_path = hs;
             head_stats.assign(llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx_tgt))), 0);
-            SPC_TRC("- draft head top-1 counts to %s (LLAMA_MTP_HEAD_STATS)\n", hs);
+            SPC_WRN("- draft head top-1 counts to %s (LLAMA_MTP_HEAD_STATS)\n", hs);
         }
     }
 
