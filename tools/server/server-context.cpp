@@ -99,6 +99,14 @@ enum srv_ht_field {
     SRV_HT_N_STG_DRAIN,        //   in-flight steps collected before a shared-batch iteration
     SRV_HT_N_STG_COUPLED,      //   whole-queue waits (a card's worker drained) while another slot's step was in flight
     SRV_HT_STG_COUPLED_US,     //   time of the queue / collect calls in which those waits happened
+    SRV_HT_N_STG_DEPTH,        //   (r4) ready slots held back because LLAMA_SRV_STAGGER_DEPTH steps were in flight
+    SRV_HT_STG_DEC_BUSY_US,    //   (r4) decode-call time of steps queued while another step was in flight, of which
+    SRV_HT_STG_DEC_OWN_US,     //     backend waits by cause: own-lane synchronize
+    SRV_HT_STG_DEC_EVSEQ_US,   //     event = worker queue position
+    SRV_HT_STG_DEC_EVQ_US,     //     event = device queue barrier
+    SRV_HT_STG_DEC_QUEUE_US,   //     whole device queue (synchronize fallback / direct barrier)
+    SRV_HT_STG_DEC_DRAIN_US,   //     drain of a card's worker
+    SRV_HT_STG_DEC_FREE_US,    //     buffer free (drain + device wait)
     SRV_HT_COUNT,
 };
 
@@ -129,6 +137,30 @@ static uint64_t srv_whole_waits() {
         n += fn();
     }
     return n;
+}
+
+// gen-overlap r4: backend host waits by cause (SYCL: own sync, event seq, event queue, queue, drain, free), microseconds
+static void srv_host_waits(uint64_t us[6]) {
+    static const std::vector<void (*)(uint64_t *, uint64_t *, int)> fns = [] {
+        std::vector<void (*)(uint64_t *, uint64_t *, int)> v;
+        for (size_t i = 0; i < ggml_backend_reg_count(); ++i) {
+            auto * fn = (void (*)(uint64_t *, uint64_t *, int)) ggml_backend_reg_get_proc_address(ggml_backend_reg_get(i), "ggml_backend_get_host_waits");
+            if (fn) {
+                v.push_back(fn);
+            }
+        }
+        return v;
+    }();
+    for (int i = 0; i < 6; ++i) {
+        us[i] = 0;
+    }
+    for (auto * fn : fns) {
+        uint64_t u[6] = {}, n[6] = {};
+        fn(u, n, 6);
+        for (int i = 0; i < 6; ++i) {
+            us[i] += u[i];
+        }
+    }
 }
 
 static void srv_ht_add(srv_ht_field f, int64_t v) {
@@ -184,6 +216,14 @@ static int srv_stagger_rows() {
     static const int v = [] { const char * e = getenv("LLAMA_SRV_STAGGER_ROWS"); return e ? atoi(e) : 0; }();
     return v;
 }
+// LLAMA_SRV_STAGGER_DEPTH (r4) = most steps in flight at once (default 2; 0 = one per slot, the r3 behaviour). With
+// three slots, a ready slot waits for its turn (oldest collected first) while two steps are in flight. B70-R23b:
+// three in flight gave no gain over the shared batch (decode blocked ~300 ms per step), two in flight +17-20 %.
+static int srv_stagger_depth() {
+    static const int v = [] { const char * e = getenv("LLAMA_SRV_STAGGER_DEPTH"); return e ? atoi(e) : 2; }();
+    return v;
+}
+
 static bool srv_spec_type_is_ngram(common_speculative_type t) {
     return t == COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE || t == COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K ||
            t == COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V || t == COMMON_SPECULATIVE_TYPE_NGRAM_MOD ||
@@ -580,7 +620,9 @@ struct server_slot {
                 "check not bitwise %.0f) | greedy rows fast %.0f, slow %.0f | "
                 "ids rows %.0f, checked %.0f (token differs %.0f) | stagger: own steps %.0f, wait %.1f ms, "
                 "shared iterations %.0f (prompt %.0f, kind %.0f, one slot %.0f, mtp %.0f), drained %.0f, "
-                "whole-queue waits with another step in flight %.0f (in calls of %.1f ms)\n",
+                "whole-queue waits with another step in flight %.0f (in calls of %.1f ms), held back by depth %.0f | "
+                "decode-call with another step in flight %.1f ms: own-sync %.1f, event-seq %.1f, event-queue %.1f, queue %.1f, "
+                "drain %.1f, free %.1f\n",
                 stats.t_gen_ms(),
                 s(SRV_HT_DRAFT)*ms, s(SRV_HT_CKPT_SAVE)*ms,
                 s(SRV_HT_N_CKPT_SAVE), s(SRV_HT_N_CKPT_SAVE) > 0 ? s(SRV_HT_CKPT_SAVE_BYTES)*mib/s(SRV_HT_N_CKPT_SAVE) : 0.0,
@@ -598,7 +640,10 @@ struct server_slot {
                 s(SRV_HT_N_IDS_ROWS), s(SRV_HT_N_IDS_CHECK), s(SRV_HT_N_IDS_TOKDIFF),
                 s(SRV_HT_N_STG_QUEUED), s(SRV_HT_STG_WAIT)*ms, s(SRV_HT_N_STG_SHARED), s(SRV_HT_N_STG_FB_PROMPT),
                 s(SRV_HT_N_STG_FB_KIND), s(SRV_HT_N_STG_FB_ONE), s(SRV_HT_N_STG_FB_MTP), s(SRV_HT_N_STG_DRAIN),
-                s(SRV_HT_N_STG_COUPLED), s(SRV_HT_STG_COUPLED_US)*ms);
+                s(SRV_HT_N_STG_COUPLED), s(SRV_HT_STG_COUPLED_US)*ms, s(SRV_HT_N_STG_DEPTH),
+                s(SRV_HT_STG_DEC_BUSY_US)*ms, s(SRV_HT_STG_DEC_OWN_US)*ms, s(SRV_HT_STG_DEC_EVSEQ_US)*ms,
+                s(SRV_HT_STG_DEC_EVQ_US)*ms, s(SRV_HT_STG_DEC_QUEUE_US)*ms, s(SRV_HT_STG_DEC_DRAIN_US)*ms,
+                s(SRV_HT_STG_DEC_FREE_US)*ms);
         if (ctx_dft != nullptr) {
             int64_t dl[LLAMA_HOST_TIMING_COUNT] = {};
             if (llama_host_timing_get(ctx_dft, dl, LLAMA_HOST_TIMING_COUNT)) {
@@ -644,6 +689,7 @@ struct server_slot {
 
     // LLAMA_SRV_STAGGER: this slot's step is queued on its lane and not collected yet; its rendered batch is kept here
     bool         stg_inflight = false;
+    int64_t      stg_turn     = 0; // r4: sequence number of this slot's last collect (lower = waited longer)
     server_batch stg_batch;
     std::function<void(server_slot &)> stg_on_release; // collects the step in flight before the slot is released
 
@@ -4273,9 +4319,22 @@ private:
 
     // one staggered iteration: queue a step for every generating slot that has none in flight, collect the oldest
     void stg_step() {
+        // ready slots in turn order (the one collected longest ago first), up to LLAMA_SRV_STAGGER_DEPTH in flight
+        std::vector<server_slot *> ready;
         for (auto & slot : slots) {
             if (slot.state == SLOT_STATE_GENERATING && !slot.stg_inflight) {
-                stg_queue(slot);
+                ready.push_back(&slot);
+            }
+        }
+        std::stable_sort(ready.begin(), ready.end(), [](const server_slot * a, const server_slot * b) { return a->stg_turn < b->stg_turn; });
+        const int depth = srv_stagger_depth();
+        for (auto * slot : ready) {
+            if (depth > 0 && (int) stg_order.size() >= depth) {
+                srv_ht_add(SRV_HT_N_STG_DEPTH, 1);
+                continue;
+            }
+            if (slot->state == SLOT_STATE_GENERATING && !slot->stg_inflight) {
+                stg_queue(*slot);
             }
         }
         if (!stg_order.empty()) {
@@ -4350,8 +4409,24 @@ private:
 
         int ret = 0;
         {
+            // r4: what the decode call waits for while another step is in flight
+            const bool busy = srv_ht_on() && probe.on;
+            uint64_t   w0[6] = {}, w1[6] = {};
+            const int64_t t0 = busy ? ggml_time_us() : 0;
+            if (busy) {
+                srv_host_waits(w0);
+            }
             srv_ht_scope ht_decode(SRV_HT_DECODE);
             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+            if (busy) {
+                srv_host_waits(w1);
+                srv_ht_add(SRV_HT_STG_DEC_BUSY_US, ggml_time_us() - t0);
+                const srv_ht_field f[6] = { SRV_HT_STG_DEC_OWN_US, SRV_HT_STG_DEC_EVSEQ_US, SRV_HT_STG_DEC_EVQ_US,
+                                            SRV_HT_STG_DEC_QUEUE_US, SRV_HT_STG_DEC_DRAIN_US, SRV_HT_STG_DEC_FREE_US };
+                for (int i = 0; i < 6; ++i) {
+                    srv_ht_add(f[i], (int64_t) (w1[i] - w0[i]));
+                }
+            }
         }
         if (ret != 0) {
             SLT_ERR(slot, "stagger: decode of the step failed (ret = %d, %d tokens)\n", ret, n_tokens);
@@ -4377,6 +4452,8 @@ private:
         stg_couple_probe probe(stg_other_in_flight(slot));
         slot.stg_inflight = false;
         stg_order.erase(std::remove(stg_order.begin(), stg_order.end(), slot.id), stg_order.end());
+        static int64_t stg_turn_next = 0;
+        slot.stg_turn = ++stg_turn_next;
 
         llama_set_lane(ctx_tgt, slot.id);
         std::swap(batch, slot.stg_batch); // batch = this slot's step, rendered at offset 0

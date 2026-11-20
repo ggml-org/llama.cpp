@@ -812,6 +812,32 @@ static const char * ggml_backend_sycl_buffer_type_get_name(ggml_backend_buffer_t
 #include <functional>
 #include <unordered_map>
 #include <memory>
+// gen-overlap r4: host-thread waits by cause (time + count), read by the server through the registry proc address
+// "ggml_backend_get_host_waits"; worker threads are not counted
+enum sycl_hw_cause { SYCL_HW_OWN = 0, SYCL_HW_EVENT_SEQ, SYCL_HW_EVENT_Q, SYCL_HW_QUEUE, SYCL_HW_DRAIN, SYCL_HW_FREE, SYCL_HW_N };
+static std::atomic<uint64_t> g_sycl_hw_us[SYCL_HW_N];
+static std::atomic<uint64_t> g_sycl_hw_n [SYCL_HW_N];
+static thread_local bool     g_sycl_is_worker = false;
+struct sycl_hw_scope {
+    int     c;
+    int64_t t0;
+    explicit sycl_hw_scope(int cause) : c(g_sycl_is_worker ? -1 : cause),
+        t0(c >= 0 ? std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count() : 0) {}
+    ~sycl_hw_scope() {
+        if (c >= 0) {
+            const int64_t t1 = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+            g_sycl_hw_us[c] += (uint64_t) (t1 - t0);
+            g_sycl_hw_n[c]++;
+        }
+    }
+};
+static void ggml_backend_sycl_get_host_waits(uint64_t * us, uint64_t * n, int count) {
+    for (int i = 0; i < count && i < SYCL_HW_N; ++i) {
+        us[i] = g_sycl_hw_us[i].load();
+        n[i]  = g_sycl_hw_n[i].load();
+    }
+}
+
 struct sycl_worker {
     std::mutex                        mx;
     std::condition_variable           cv, cv_done;
@@ -824,6 +850,7 @@ struct sycl_worker {
         tid = th.get_id();
     }
     void loop() {
+        g_sycl_is_worker = true;
         for (;;) {
             std::function<void()> f;
             {
@@ -899,6 +926,7 @@ static void sycl_worker_drain(int device, const char * why = "direct device acce
         if (w->seq() > 0) {
             g_sycl_n_whole_waits++;
         }
+        sycl_hw_scope hw(SYCL_HW_DRAIN);
         w->wait_seq(w->seq());
     }
 }
@@ -916,6 +944,7 @@ static void sycl_worker_drain_for_free(int device, size_t bytes) {
     if (w != nullptr && !w->on_thread()) {
         sycl_own_count_drain(device, "free");
         g_sycl_n_whole_waits++;
+        sycl_hw_scope hw(SYCL_HW_FREE);
         w->wait_seq(w->seq());
         const auto t0 = std::chrono::steady_clock::now();
         dpct::get_device(device).queues_wait_and_throw();
@@ -942,6 +971,7 @@ static bool sycl_event_worker_wait(const void * event) {
     }
     sycl_worker * w = sycl_worker_get(device, false);
     if (w != nullptr && !w->on_thread()) {
+        sycl_hw_scope hw(SYCL_HW_EVENT_SEQ);
         w->wait_seq(seq);
     }
     return true;
@@ -1037,6 +1067,7 @@ static bool sycl_own_synchronize(const void * backend_ctx) {
     if (!st) {
         return false;
     }
+    sycl_hw_scope hw(SYCL_HW_OWN);
     uint64_t seq[GGML_SYCL_WORKER_MAX_DEV];
     {
         std::lock_guard<std::mutex> lk(st->mx);
@@ -8107,6 +8138,7 @@ static void ggml_backend_sycl_synchronize(ggml_backend_t backend) try {
     if (g_sycl_direct && sycl_worker_enabled()) {
         // gen-overlap r2: a direct thread's own work is on the in-order queue: a barrier behind it, not queue.wait()
         // (which would also wait for kernels a worker submits to the same queue while we wait)
+        sycl_hw_scope hw(SYCL_HW_QUEUE);
         SYCL_CHECK(CHECK_TRY_ERROR(stream->ext_oneapi_submit_barrier().wait()));
         return;
     }
@@ -8114,7 +8146,10 @@ static void ggml_backend_sycl_synchronize(ggml_backend_t backend) try {
         return;  // GGML_SYCL_SYNC_OWN: this backend's own jobs and kernels are done
     }
     sycl_worker_drain(sycl_ctx->device, "backend synchronize");  // GGML_SYCL_WORKER: the queued jobs first
-    SYCL_CHECK(CHECK_TRY_ERROR((stream)->wait()));
+    {
+        sycl_hw_scope hw(SYCL_HW_QUEUE);
+        SYCL_CHECK(CHECK_TRY_ERROR((stream)->wait()));
+    }
 
     GGML_UNUSED(backend);
 }
@@ -11563,6 +11598,7 @@ static void ggml_backend_sycl_event_wait(ggml_backend_t backend, ggml_backend_ev
     }
 
     if (ggml_backend_is_sycl(backend)) {
+        sycl_hw_scope hw(SYCL_HW_EVENT_Q);
         SYCL_CHECK(CHECK_TRY_ERROR(sycl_event->wait()));
     } else
         GGML_ABORT("fatal error");
@@ -12323,6 +12359,7 @@ static void ggml_backend_sycl_device_event_synchronize(ggml_backend_dev_t dev, g
   if (sycl_event_worker_wait((const void *) event)) {  // GGML_SYCL_WORKER
     return;
   }
+  sycl_hw_scope hw_c(SYCL_HW_EVENT_Q);  // gen-overlap r4
   SYCL_CHECK(CHECK_TRY_ERROR(sycl_event->wait()));
 } catch (sycl::exception const &exc) {
   std::cerr << exc.what() << "Exception caught at file:" << __FILE__
@@ -14048,6 +14085,9 @@ static void *ggml_backend_sycl_reg_get_proc_address(ggml_backend_reg_t reg, cons
     }
     if (strcmp(name, "ggml_backend_get_whole_wait_count") == 0) {
         return (void *) ggml_backend_sycl_get_whole_wait_count;
+    }
+    if (strcmp(name, "ggml_backend_get_host_waits") == 0) {
+        return (void *) ggml_backend_sycl_get_host_waits;
     }
 
     if (strcmp(name, "ggml_backend_split_buffer_type") == 0) {
