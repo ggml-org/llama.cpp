@@ -1746,6 +1746,18 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.n_ctx             = params.n_ctx;
     cparams.n_seq_max         = params.n_parallel;
     cparams.n_rs_seq          = params.speculative.need_n_rs_seq();
+    {
+        // LLAMA_RS_SEQ_CAP=<n> (opt-in, unset = n_rs_seq follows the draft cap as before): at most <n> recurrent
+        // rollback snapshots per sequence. Each snapshot is one full recurrent state per slot (Flash Next: 112.6 MiB,
+        // ~37.5 MiB per card on three cards), allocated for every slot up front. A draft longer than <n> takes the
+        // checkpoint (or tape) path that drafts longer than the snapshot count already take, so the output path is
+        // an existing one; speed and memory need the box test. Values < 1 are ignored (the tape needs >= 1).
+        const char * e = getenv("LLAMA_RS_SEQ_CAP");
+        const int cap = e ? atoi(e) : 0;
+        if (cap > 0 && cparams.n_rs_seq > (uint32_t) cap) {
+            cparams.n_rs_seq = (uint32_t) cap;
+        }
+    }
     cparams.n_outputs_max     = std::max(params.n_outputs_max, 0);
     cparams.n_outputs_max_per_seq = std::max(params.n_outputs_max_per_seq, 0);
     cparams.n_batch           = params.n_batch;
