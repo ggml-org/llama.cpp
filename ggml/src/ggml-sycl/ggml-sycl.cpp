@@ -11377,7 +11377,116 @@ static ggml_backend_buffer_t ggml_backend_sycl_device_buffer_from_host_ptr(ggml_
     return nullptr;
 }
 
+// Tensor types the SYCL backend has no code for. Ops that touch them are rejected here so that the scheduler
+// falls back to the CPU backend instead of reaching a GGML_ABORT (convert.cpp, binbcast.cpp, cpy.cpp) or a
+// kernel that reads the data as the wrong type (flash attention).
+//  * F8_E4M3: no kernel, no dequantization, no conversion. Only a plain same-type contiguous copy works (memcpy).
+//  * BF16: handled by some ops only (see ggml_sycl_op_bf16_supported below).
+static bool ggml_sycl_type_supported(enum ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_F8_E4M3:
+            return false;
+        default:
+            return true;
+    }
+}
+
+static bool ggml_sycl_is_bf16_f16_f32(enum ggml_type type) {
+    return type == GGML_TYPE_F32 || type == GGML_TYPE_F16 || type == GGML_TYPE_BF16;
+}
+
+// Early, general type check for do_ggml_backend_sycl_device_supports_op(). Returns false when the node or one of
+// its sources uses a type that the op has no SYCL code for. Only combinations that abort today are rejected.
+static bool ggml_sycl_op_types_supported(const ggml_tensor * op) {
+    switch (op->op) {
+        // no computation, never touch the data
+        case GGML_OP_NONE:
+        case GGML_OP_RESHAPE:
+        case GGML_OP_VIEW:
+        case GGML_OP_PERMUTE:
+        case GGML_OP_TRANSPOSE:
+            return true;
+        default:
+            break;
+    }
+
+    // CPY / DUP / CONT: (source, destination) pair
+    if (op->op == GGML_OP_CPY || op->op == GGML_OP_DUP || op->op == GGML_OP_CONT) {
+        const ggml_tensor * src = op->src[0];
+        const ggml_tensor * dst = op->op == GGML_OP_CPY ? op->src[1] : op;
+        if (src->type == dst->type && ggml_is_contiguous(src) && ggml_is_contiguous(dst)) {
+            return true;  // memcpy path, works for every type
+        }
+        if (!ggml_sycl_type_supported(src->type) || !ggml_sycl_type_supported(dst->type)) {
+            return false;
+        }
+#ifdef GGML_SYCL_HAS_BF16
+        // BF16 source: F32 / F16 / BF16 and the quantized types (cpy.cpp quantize_rows path)
+        if (src->type == GGML_TYPE_BF16 && !ggml_sycl_is_bf16_f16_f32(dst->type) && !ggml_is_quantized(dst->type)) {
+            return false;
+        }
+        // BF16 destination: only from F32 / F16 / BF16
+        if (dst->type == GGML_TYPE_BF16 && !ggml_sycl_is_bf16_f16_f32(src->type)) {
+            return false;
+        }
+#else
+        if (src->type == GGML_TYPE_BF16 || dst->type == GGML_TYPE_BF16) {
+            return false;
+        }
+#endif
+        return true;
+    }
+
+    // every other op: no F8 anywhere
+    if (!ggml_sycl_type_supported(op->type)) {
+        return false;
+    }
+    for (int i = 0; i < GGML_MAX_SRC; i++) {
+        if (op->src[i] && !ggml_sycl_type_supported(op->src[i]->type)) {
+            return false;
+        }
+    }
+
+    const ggml_tensor * src0 = op->src[0];
+    const ggml_tensor * src1 = op->src[1];
+    switch (op->op) {
+        case GGML_OP_ADD:
+        case GGML_OP_SUB:
+        case GGML_OP_MUL:
+        case GGML_OP_DIV:
+            // binbcast.cpp has BF16 only as (bf16, bf16 -> bf16) and (bf16, f32 -> bf16)
+            if (src0->type == GGML_TYPE_BF16 || src1->type == GGML_TYPE_BF16 || op->type == GGML_TYPE_BF16) {
+#ifdef GGML_SYCL_HAS_BF16
+                return src0->type == GGML_TYPE_BF16 && op->type == GGML_TYPE_BF16 &&
+                       (src1->type == GGML_TYPE_BF16 || src1->type == GGML_TYPE_F32);
+#else
+                return false;
+#endif
+            }
+            return true;
+        case GGML_OP_REPEAT:
+            // bin_bcast<op_repeat>(dst, src0, dst): BF16 only as bf16 -> bf16
+            if (src0->type == GGML_TYPE_BF16 || op->type == GGML_TYPE_BF16) {
+#ifdef GGML_SYCL_HAS_BF16
+                return src0->type == GGML_TYPE_BF16 && op->type == GGML_TYPE_BF16;
+#else
+                return false;
+#endif
+            }
+            return true;
+        case GGML_OP_ADD_ID:
+            // add-id.cpp asserts f32, f32, f32 -> f32 with i32 ids
+            return op->type == GGML_TYPE_F32 && src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 &&
+                   op->src[2]->type == GGML_TYPE_I32;
+        default:
+            return true;
+    }
+}
+
 static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
+    if (!ggml_sycl_op_types_supported(op)) {
+        return false;
+    }
     ggml_backend_sycl_device_context *sycl_ctx =
         (ggml_backend_sycl_device_context *)dev->context;
     int device = sycl_ctx->device;
