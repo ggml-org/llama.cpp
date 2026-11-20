@@ -1005,6 +1005,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_lightning_indexer_direct_f32[GGML_TYPE_COUNT]; // G11: decode-sized batches, GGML_VK_LID_DIRECT
     // [size_idx][kda] where size_idx: 0=d16, 1=d32, 2=d64, 3=d128
     vk_pipeline pipeline_gated_delta_net[4][2];
+    vk_pipeline pipeline_gated_delta_net_tiled[2];  // [kda]: prompt-batch GDN, S_V 128, subgroup 16 (GDN-1)
     vk_pipeline pipeline_ssm_scan_f32_d128;
     vk_pipeline pipeline_ssm_scan_f32_d256;
     vk_pipeline pipeline_ssm_conv_f32;
