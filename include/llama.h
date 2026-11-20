@@ -1557,6 +1557,9 @@ extern "C" {
     // true if smpl is a grammar sampler that leaves the logits unchanged now: no grammar, or a lazy grammar still
     // awaiting its trigger; false for any other sampler (used by the server's opt-in greedy fast path)
     LLAMA_API bool                   llama_sampler_grammar_awaiting_trigger(const struct llama_sampler * smpl);
+    // true if smpl is the placeholder a sampler init returns when its parameters make it a no-op (accept, apply and
+    // reset do nothing; its name is the sampler's with a "?" in front, e.g. "?penalties", "?top-k", "?dry")
+    LLAMA_API bool                   llama_sampler_is_noop(const struct llama_sampler * smpl);
     LLAMA_API void                   llama_sampler_accept(      struct llama_sampler * smpl, llama_token token);
     LLAMA_API void                   llama_sampler_apply (      struct llama_sampler * smpl, llama_token_data_array * cur_p);
     LLAMA_API void                   llama_sampler_reset (      struct llama_sampler * smpl);

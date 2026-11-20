@@ -527,6 +527,10 @@ struct llama_sampler * llama_sampler_init_empty(const char * name) {
     );
 }
 
+bool llama_sampler_is_noop(const struct llama_sampler * smpl) {
+    return smpl != nullptr && smpl->iface == &llama_sampler_empty_i;
+}
+
 // common backend sampler functionality
 //
 // +name : means that the sampler is support and will run on the backend

@@ -860,10 +860,11 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
 // greedy fast path (opt-in, see common_sampler_greedy_equivalent in sampling.h)
 //
 
-// sampler names, without the "+" / "-" a backend-initialised sampler puts in front (llama_sampler_backend::get_name)
+// sampler names without decoration: "+" / "-" in front of a backend-initialised sampler
+// (llama_sampler_backend::get_name), "?" in front of the no-op placeholder (llama_sampler_init_empty)
 static std::string common_sampler_base_name(const struct llama_sampler * smpl) {
     std::string name = llama_sampler_name(smpl);
-    if (!name.empty() && (name[0] == '+' || name[0] == '-')) {
+    while (!name.empty() && (name[0] == '+' || name[0] == '-' || name[0] == '?')) {
         name.erase(0, 1);
     }
     return name;
@@ -880,14 +881,20 @@ bool common_sampler_greedy_equivalent(const struct common_sampler * gsmpl, const
     };
 
     // the grammar and the reasoning budget are checked per row (common_sampler_sample_and_accept_n_greedy_fast)
+    char buf[256];
+    auto fmt = [&](const char * f, auto... args) {
+        snprintf(buf, sizeof(buf), f, args...);
+        return std::string(buf);
+    };
+
     if (p.backend_sampling) {
         return block("backend sampling");
     }
     if (p.n_probs > 0) {
-        return block("n_probs > 0");
+        return block(fmt("n_probs (%d)", p.n_probs));
     }
     if (p.mirostat != 0) {
-        return block("mirostat");
+        return block(fmt("mirostat (version %d)", p.mirostat));
     }
 
     const int n_vocab = llama_vocab_n_tokens(vocab);
@@ -900,20 +907,30 @@ bool common_sampler_greedy_equivalent(const struct common_sampler * gsmpl, const
     {
         // temperature 0 with temperature last (the default order) ends the chain in greedy (common_sampler_init);
         // a negative temperature or top-k 1 not last ends it in dist, which draws from its RNG: not accepted
-        const std::string last = common_sampler_base_name(llama_sampler_chain_get(gsmpl->chain, n - 1));
-        if (last != "greedy") {
-            return block("last sampler is " + last);
+        const struct llama_sampler * s_last = llama_sampler_chain_get(gsmpl->chain, n - 1);
+        const std::string last = common_sampler_base_name(s_last);
+        if (last != "greedy" || llama_sampler_is_noop(s_last)) {
+            return block(fmt("last sampler is %s (temp %g, dynatemp_range %g, top_k %d, n_probs %d)",
+                    last.c_str(), p.temp, p.dynatemp_range, p.top_k, p.n_probs));
         }
     }
 
     for (int i = 0; i < n - 1; ++i) {
-        const std::string name = common_sampler_base_name(llama_sampler_chain_get(gsmpl->chain, i));
+        const struct llama_sampler * s = llama_sampler_chain_get(gsmpl->chain, i);
+
+        // a placeholder that init returned because its parameters make the sampler a no-op ("?penalties" etc.):
+        // its apply does nothing, so it keeps every logit as it is
+        if (llama_sampler_is_noop(s)) {
+            continue;
+        }
+
+        const std::string name = common_sampler_base_name(s);
 
         if (name == "logit-bias") {
             // only -inf biases (the model's suppressed tokens, banned tokens): they mask tokens
             for (const auto & b : p.logit_bias) {
                 if (b.bias != -INFINITY || b.token < 0 || b.token >= n_vocab) {
-                    return block("logit-bias (a finite bias)");
+                    return block(fmt("logit-bias (token %d bias %g)", b.token, b.bias));
                 }
                 mask[b.token] = 1;
             }
@@ -927,29 +944,31 @@ bool common_sampler_greedy_equivalent(const struct common_sampler * gsmpl, const
         } else if (name == "penalties") {
             // llama_sampler_penalties::is_disabled: last_n == 0 || (repeat == 1 && freq == 0 && present == 0)
             if (!(p.penalty_last_n == 0 || (p.penalty_repeat == 1.0f && p.penalty_freq == 0.0f && p.penalty_present == 0.0f))) {
-                return block("penalties");
+                return block(fmt("penalties (last_n %d, repeat %g, freq %g, present %g)",
+                        p.penalty_last_n, p.penalty_repeat, p.penalty_freq, p.penalty_present));
             }
         } else if (name == "dry") {
             // llama_sampler_dry_apply returns at once: multiplier == 0 || base < 1 || penalty_last_n == 0
             if (!(p.dry_multiplier == 0.0f || p.dry_base < 1.0f || p.dry_penalty_last_n == 0)) {
-                return block("dry");
+                return block(fmt("dry (multiplier %g, base %g, penalty_last_n %d)",
+                        p.dry_multiplier, p.dry_base, p.dry_penalty_last_n));
             }
         } else if (name == "xtc") {
             // llama_sample_xtc_apply returns before drawing from its RNG: probability <= 0 || threshold > 0.5
             // (|| size < 2); otherwise it can remove the top tokens
             if (!(p.xtc_probability <= 0.0f || p.xtc_threshold > 0.5f)) {
-                return block("xtc");
+                return block(fmt("xtc (probability %g, threshold %g)", p.xtc_probability, p.xtc_threshold));
             }
         } else if (name == "typical") {
             // llama_sampler_typical_apply returns at once for p >= 1; otherwise it can drop the largest logit
             if (!(p.typ_p >= 1.0f)) {
-                return block("typical");
+                return block(fmt("typical (p %g)", p.typ_p));
             }
         } else if (name == "temp" || name == "temp-ext") {
             // temperature <= 0 (no dynamic range) keeps the first largest logit and sets the rest to -inf; a positive
             // temperature divides the logits, which can make two distinct largest values equal in float
             if (!(p.temp <= 0.0f && p.dynatemp_range <= 0.0f)) {
-                return block(name + " (temperature > 0 or dynamic range)");
+                return block(fmt("%s (temp %g, dynatemp_range %g)", name.c_str(), p.temp, p.dynatemp_range));
             }
         } else if (name == "top-k" || name == "top-p" || name == "min-p" || name == "top-n-sigma") {
             // filters that always keep the largest logit: top-k (k > 0 keeps the k largest, k <= 0 nothing),
