@@ -720,9 +720,60 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
-    cur = build_lora_mm(model.output, cur, model.output_s);
-    cb(cur, "result_output", -1);
-    res->t_logits = cur;
+    // LLAMA_MTP_HEAD_* (opt-in, llama_model::mtp_draft_head_init): the derived draft head, used only when every output
+    // row is sampled on the backend (its raw logits are then never read back, see needs_raw_logits)
+    const llama_mtp_draft_head * dh = model.mtp_draft_head.get();
+    bool use_dh = dh != nullptr && dh->w != nullptr && !samplers.empty() && model.output_s == nullptr;
+    for (uint32_t i = 0; use_dh && i < ubatch.n_tokens; ++i) {
+        if (ubatch.output[i] && samplers.find(ubatch.seq_id[i][0]) == samplers.end()) {
+            use_dh = false;
+        }
+    }
+
+    if (!use_dh) {
+        cur = build_lora_mm(model.output, cur, model.output_s);
+        cb(cur, "result_output", -1);
+        res->t_logits = cur;
+        return;
+    }
+
+    ggml_tensor * x = ggml_is_contiguous(cur) ? cur : ggml_cont(ctx0, cur);
+    const int64_t n_out = x->ne[1];
+
+    // the copy: logits of its rows only, mapped to vocabulary ids by the sampler chain (candidates)
+    ggml_tensor * ls = ggml_mul_mat(ctx0, dh->w, x); // [n_rows, n_out]
+    cb(ls, "result_output_draft", -1);
+    res->t_logits     = ls;
+    res->t_logits_ids = dh->ids;
+
+    if (dh->rescore > 0 && n_out > 0) {
+        // LLAMA_MTP_HEAD_RESCORE=K: the copy's K best rows per output, scored again from the original head
+        // (rows dequantized to f32 by GET_ROWS, f32 product)
+        const int64_t K = dh->rescore;
+        ggml_tensor * tk  = ggml_top_k(ctx0, ls, (int) K);                                                // i32 [K, n_out]
+        ggml_tensor * vid = ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, dh->ids, 1, dh->n_rows),
+                ggml_reshape_1d(ctx0, tk, K*n_out));                                                     // i32 [1, K*n_out]
+        ggml_tensor * wr  = ggml_get_rows(ctx0, model.output, ggml_reshape_1d(ctx0, vid, K*n_out));      // f32 [n_embd, K*n_out]
+        wr = ggml_reshape_3d(ctx0, wr, wr->ne[0], K, n_out);
+        ggml_tensor * le  = ggml_mul_mat(ctx0, wr, ggml_reshape_3d(ctx0, x, x->ne[0], 1, n_out));       // [K, 1, n_out]
+        if (dh->check) {
+            ggml_set_output(vid); // read back by the check
+            ggml_set_output(le);
+        }
+        le = ggml_reshape_2d(ctx0, le, K, n_out);
+        cb(le, "result_output_rescore", -1);
+        res->t_logits     = le;
+        res->t_logits_ids = ggml_reshape_2d(ctx0, vid, K, n_out);
+    }
+
+    if (dh->check) {
+        // LLAMA_MTP_HEAD_CHECK=1: the full head as well (costs its full time), compared in llama_context
+        ggml_tensor * full = build_lora_mm(model.output, x, model.output_s);
+        cb(full, "result_output_full", -1);
+        res->t_head_chk_full = ggml_argmax(ctx0, full);
+        ggml_set_output(res->t_head_chk_full);
+        ggml_build_forward_expand(gf, res->t_head_chk_full);
+    }
 }
 
 std::pair<ggml_tensor *, ggml_tensor *> llama_model_qwen4exp::graph::build_qkvz(

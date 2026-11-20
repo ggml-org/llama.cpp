@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <iomanip>
@@ -1844,6 +1845,38 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     };
     std::vector<deferred_rows> deferred;
 
+    // LLAMA_MTP_HEAD_STATS=path: how often each id was the draft head's top-1, written as "id count" lines (most
+    // frequent first) every 4096 draft steps and at exit; a run without LLAMA_MTP_HEAD_SHORTLIST gives the input
+    // for LLAMA_MTP_HEAD_SHORTLIST=path (llama_model::mtp_draft_head_init)
+    std::string           head_stats_path;
+    std::vector<uint32_t> head_stats;
+    uint64_t              head_stats_n = 0;
+
+    void head_stats_write() const {
+        if (head_stats_path.empty() || head_stats_n == 0) {
+            return;
+        }
+        std::vector<int32_t> order;
+        for (size_t id = 0; id < head_stats.size(); ++id) {
+            if (head_stats[id] > 0) {
+                order.push_back((int32_t) id);
+            }
+        }
+        std::stable_sort(order.begin(), order.end(), [&](int32_t a, int32_t b) { return head_stats[a] > head_stats[b]; });
+        const std::string tmp = head_stats_path + ".tmp";
+        {
+            std::ofstream f(tmp);
+            if (!f) {
+                return;
+            }
+            f << "# draft head top-1 counts: " << head_stats_n << " draft steps, " << order.size() << " distinct ids\n";
+            for (int32_t id : order) {
+                f << id << ' ' << head_stats[id] << '\n';
+            }
+        }
+        std::rename(tmp.c_str(), head_stats_path.c_str());
+    }
+
     // append the kept deferred rows of every sequence to batch (no outputs); returns rows added
     int32_t take_deferred() {
         int32_t added = 0;
@@ -2119,9 +2152,16 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
         }
         SPC_TRC("- target h rows on the device: %s\n", dev_rows ? "yes" : "no");
+
+        if (const char * hs = getenv("LLAMA_MTP_HEAD_STATS"); hs && *hs) {
+            head_stats_path = hs;
+            head_stats.assign(llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx_tgt))), 0);
+            SPC_TRC("- draft head top-1 counts to %s (LLAMA_MTP_HEAD_STATS)\n", hs);
+        }
     }
 
     ~common_speculative_impl_draft_mtp() override {
+        head_stats_write();
         auto * ctx_dft = this->params.ctx_dft;
         if (dev_rows) {
             llama_set_ctx_state_src(ctx_dft, nullptr);
@@ -2456,6 +2496,16 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 const float * h_row = llama_get_embeddings_nextn_ith(ctx_dft, i_last[seq_id]);
 
                 const auto * cur_p = common_sampler_get_candidates(smpl, true);
+
+                if (!head_stats_path.empty() && cur_p->size > 0) {
+                    const llama_token top = cur_p->data[0].id;
+                    if (top >= 0 && (size_t) top < head_stats.size()) {
+                        head_stats[top]++;
+                    }
+                    if (++head_stats_n % 4096 == 0) {
+                        head_stats_write();
+                    }
+                }
 
                 for (int k = 0; k < std::min(3, (int) cur_p->size); ++k) {
                     SPC_DBG(" - seq_id %d, draft candidate %3d, pos %3d: %6d (%8.3f) '%s'\n",

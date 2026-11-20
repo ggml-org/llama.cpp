@@ -7,6 +7,8 @@
 #include "llama-memory.h"
 #include "llama-vocab.h"
 
+#include "ggml-cpp.h"
+
 #include <map>
 #include <memory>
 #include <string>
@@ -804,6 +806,37 @@ struct llama_rope_params {
     ggml_tensor * k_norm  = nullptr; // K norm weight applied after RoPE, a K-shift has to undo it
 };
 
+// MTP draft head (opt-in, see llama_model::mtp_draft_head_init): a derived copy of rows of the LM head that a draft
+// context uses instead of the full head. Only the draft's proposals change (acceptance), never the emitted tokens.
+//   LLAMA_MTP_HEAD_SHORTLIST=N | path | all : the rows (ids [0, N), the ids listed in a file, or every row);
+//                                           control / user-defined tokens are always added
+//   LLAMA_MTP_HEAD_TYPE=q8_0 | q4_0          : storage type of the copy (default: the head's own type)
+//   LLAMA_MTP_HEAD_RESCORE=K                 : rescore the copy's top K rows per output from the original head (f32)
+//   LLAMA_MTP_HEAD_CHECK=1                   : also run the full head and count outputs whose argmax differs
+struct llama_mtp_draft_head {
+    ggml_context_ptr        ctx;
+    ggml_backend_buffer_ptr buf;
+
+    ggml_tensor * w   = nullptr; // [n_embd, n_rows]
+    ggml_tensor * ids = nullptr; // i32 [n_rows]: the vocabulary id of each row (ascending)
+
+    int64_t n_rows  = 0;
+    int32_t rescore = 0;     // K, 0 = off
+    bool    check   = false;
+
+    std::vector<int32_t> ids_host;
+    std::vector<uint8_t> in_list; // [n_vocab_head] 1 = row present
+
+    // LLAMA_MTP_HEAD_CHECK counters (decode thread only)
+    int64_t chk_rows         = 0;
+    int64_t chk_diff         = 0; // argmax differs from the full head
+    int64_t chk_diff_in_list = 0; // ... although the full head's argmax is in the list (copy or rescore not exact, or a tie)
+    int64_t chk_next_log     = 1000;
+
+    void log_check(const char * when) const;
+    ~llama_mtp_draft_head();
+};
+
 struct llama_model {
     llm_type type = LLM_TYPE_UNKNOWN;
     llm_arch arch = LLM_ARCH_UNKNOWN;
@@ -846,6 +879,9 @@ struct llama_model {
     // NVFP4 per-tensor scale2, input_scale for LM head
     struct ggml_tensor * output_s    = nullptr;
     struct ggml_tensor * output_in_s = nullptr;
+
+    // opt-in derived draft head (MTP draft contexts only), built by mtp_draft_head_init()
+    mutable std::unique_ptr<llama_mtp_draft_head> mtp_draft_head;
 
     // NextN/MTP model-level projections
     struct ggml_tensor * nextn_proj_pre  = nullptr;
@@ -1022,6 +1058,10 @@ struct llama_model {
     uint32_t n_gpu_layers() const;
     llama_split_mode split_mode() const;
     bool no_alloc() const;
+
+    // builds mtp_draft_head from the LLAMA_MTP_HEAD_* switches (no-op when none is set); backends: the context's
+    // vocab_alt: the target model's vocabulary, used when this (draft) model carries none
+    void mtp_draft_head_init(const std::vector<ggml_backend_ptr> & backends, const llama_vocab * vocab_alt) const;
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 

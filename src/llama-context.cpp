@@ -694,6 +694,11 @@ llama_context::llama_context(
             moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share);
         }
 
+        // opt-in derived draft head (LLAMA_MTP_HEAD_*), before the reserve so that the graphs are sized with it
+        if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
+            model.mtp_draft_head_init(backends, params.ctx_other ? &params.ctx_other->get_model().vocab : nullptr);
+        }
+
         sched_reserve();
 
         if (!cparams.flash_attn) {
@@ -2579,6 +2584,52 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
     return false; // all sequences use backend sampling
 }
 
+// LLAMA_MTP_HEAD_CHECK=1: argmax of the derived draft head against the full head's, per output row (debug: synchronizes)
+static void llama_mtp_head_check(ggml_backend_sched_t sched, const llm_graph_result * res, int32_t n_outputs, const llama_model & model) {
+    llama_mtp_draft_head * dh = model.mtp_draft_head.get();
+    const ggml_tensor * tl = res->t_logits;
+    if (dh == nullptr || tl == nullptr || res->t_logits_ids == nullptr || n_outputs <= 0 || tl->ne[1] != n_outputs) {
+        return;
+    }
+    ggml_backend_sched_synchronize(sched);
+
+    const int64_t nr      = tl->ne[0];
+    const bool    per_row = res->t_logits_ids != dh->ids; // rescore: one id map per output row
+
+    std::vector<int32_t> full(n_outputs);
+    std::vector<float>   lg((size_t) nr * n_outputs);
+    std::vector<int32_t> rid;
+    ggml_backend_tensor_get(res->t_head_chk_full, full.data(), 0, full.size()*sizeof(int32_t));
+    ggml_backend_tensor_get(tl, lg.data(), 0, lg.size()*sizeof(float));
+    if (per_row) {
+        rid.resize((size_t) nr * n_outputs);
+        ggml_backend_tensor_get(res->t_logits_ids, rid.data(), 0, rid.size()*sizeof(int32_t));
+    }
+
+    for (int32_t j = 0; j < n_outputs; ++j) {
+        const float * row = lg.data() + (size_t) j*nr;
+        int64_t best = 0;
+        for (int64_t k = 1; k < nr; ++k) {
+            if (row[k] > row[best]) {
+                best = k;
+            }
+        }
+        const int32_t id = per_row ? rid[(size_t) j*nr + best] : dh->ids_host[best];
+        const int32_t fid = full[j];
+        dh->chk_rows++;
+        if (id != fid) {
+            dh->chk_diff++;
+            if (fid >= 0 && (size_t) fid < dh->in_list.size() && dh->in_list[fid]) {
+                dh->chk_diff_in_list++;
+            }
+        }
+    }
+    if (dh->chk_rows >= dh->chk_next_log) {
+        dh->log_check("running");
+        dh->chk_next_log = dh->chk_rows + 1000;
+    }
+}
+
 int llama_context::decode(const llama_batch_ext & batch_inp) {
     struct trace_scope { int64_t n, c; ~trace_scope() { ggml_trace("dec1", n, c); } } trs { (int64_t) batch_inp.tokens.size(), (int64_t) (((uintptr_t) this >> 4) & 0xffff) };
     ggml_trace("dec0", trs.n, trs.c);
@@ -3030,6 +3081,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             copy_tensor_async_rows(res->t_sampled_logits, sampling.logits,     stride, n_outputs_prev, sched.get(), &sampling.logits_count);
             copy_tensor_async_rows(res->t_sampled_probs,  sampling.probs,      stride, n_outputs_prev, sched.get(), &sampling.probs_count);
             copy_tensor_async_rows(res->t_candidates,     sampling.candidates, stride, n_outputs_prev, sched.get(), &sampling.candidates_count);
+        }
+
+        if (res->t_head_chk_full != nullptr && n_outputs > 0) {
+            llama_mtp_head_check(sched.get(), res, n_outputs, model);
         }
 
         n_outputs_prev += n_outputs;

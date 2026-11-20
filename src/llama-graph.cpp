@@ -1580,6 +1580,8 @@ void llm_graph_result::reset() {
     t_embd_pooled = nullptr;
     t_h_nextn     = nullptr;
     t_ids         = nullptr;
+    t_logits_ids  = nullptr;
+    t_head_chk_full = nullptr;
 
     t_layer_inp.resize(LLAMA_MAX_LAYERS + 1);
     std::fill(t_layer_inp.begin(), t_layer_inp.end(), nullptr);
@@ -4861,11 +4863,18 @@ void llm_graph_context::build_sampling() const {
             ggml_tensor * logits_seq = ggml_view_1d(ctx0, logits_t, logits_t->ne[0], row * logits_t->nb[1]);
             ggml_format_name(logits_seq, "logits_seq_%d_%u", seq_id, i);
 
+            // MTP draft head: the logits cover a subset of the vocabulary, the candidates carry the ids
+            ggml_tensor * ids_seq = nullptr;
+            if (res->t_logits_ids != nullptr) {
+                ids_seq = ggml_n_dims(res->t_logits_ids) == 1 ? res->t_logits_ids :
+                    ggml_view_1d(ctx0, res->t_logits_ids, res->t_logits_ids->ne[0], row * res->t_logits_ids->nb[1]);
+            }
+
             struct llama_sampler_data data = {
                 /*.logits       =*/ logits_seq,
                 /*.probs        =*/ nullptr,
                 /*.sampled      =*/ nullptr,
-                /*.candidates   =*/ nullptr,
+                /*.candidates   =*/ ids_seq,
             };
 
             assert(sampler->iface->backend_apply);
