@@ -1168,6 +1168,12 @@ private:
 
     server_slot_sched slot_sched;
 
+    // srv-sched (LLAMA_SRV_SLOT_BESTMATCH_QUEUE=1): completion tasks that need a slot and arrive in one queue
+    // drain are held here (main thread only; completion tasks are declined while yielding) and assigned at the start of
+    // update_slots() best prompt match first, see bm_flush()
+    std::vector<server_task> bm_pending;
+    bool bm_flushing = false;
+
     std::string model_name; // name of the loaded model, to be used by API
     std::set<std::string> model_aliases; // additional names for the model
     std::set<std::string> model_tags;    // informational tags
@@ -3033,6 +3039,13 @@ private:
 
                     const int id_task = task.id;
 
+                    // srv-sched: hold it until all tasks of this queue drain are known (bm_flush)
+                    if (bm_queue_mode() > 0 && !bm_flushing && task.id_slot == -1 && !task.is_parent() &&
+                        (task.type == SERVER_TASK_TYPE_COMPLETION || task.type == SERVER_TASK_TYPE_INFILL)) {
+                        bm_pending.push_back(std::move(task));
+                        break;
+                    }
+
                     const auto plan = slot_sched.select(get_slot_infos(), task, get_task_lora(task), prompt_cache.get());
 
                     server_slot * slot = plan.id_slot == -1 ? nullptr : get_slot_by_id(plan.id_slot);
@@ -3102,6 +3115,10 @@ private:
                 } break;
             case SERVER_TASK_TYPE_CANCEL:
                 {
+                    // srv-sched: a task still held for best-match assignment is dropped
+                    bm_pending.erase(std::remove_if(bm_pending.begin(), bm_pending.end(),
+                        [&](const server_task & t) { return t.id == task.id_target; }), bm_pending.end());
+
                     // release slot linked with the task id
                     for (auto & slot : slots) {
                         if (slot.task && slot.task->id == task.id_target) {
@@ -3426,6 +3443,55 @@ private:
         return true;
     }
 
+    // srv-sched (20 Nov 2026): LLAMA_SRV_SLOT_BESTMATCH_QUEUE=1 assigns the tasks that arrived in the same queue
+    // drain best prompt match first instead of in arrival order. Two requests sent at once to a server whose slot 0
+    // still holds the first one's prompt: arrival order decided whether it found its own cache (match 1.000) or the
+    // other one took that slot on the shared chat-template start (0.353), so the batch shapes and with them the texts
+    // differed from run to run. Off (unset / 0) = release behaviour.
+    static int bm_queue_mode() {
+        static const int v = [] { const char * e = getenv("LLAMA_SRV_SLOT_BESTMATCH_QUEUE"); return e ? atoi(e) : 0; }();
+        return v;
+    }
+
+    // order: the task with the highest similarity to any free slot first; ties (equal similarity, incl. 0 = no match
+    // above --slot-prompt-similarity) keep arrival order. Each chosen task then goes through the normal path
+    // (slot_sched.select, prompt cache, defer when no slot is free), which picks the same best slot for it.
+    void bm_flush() {
+        if (bm_pending.empty()) {
+            return;
+        }
+        bm_flushing = true;
+        while (!bm_pending.empty()) {
+            const auto infos = get_slot_infos();
+            bool any_free = false;
+            for (const auto & si : infos) {
+                any_free |= !si.is_processing;
+            }
+            size_t i_best = 0;
+            float  f_best = -1.0f;
+            size_t l_best = 0;
+            if (any_free && bm_pending.size() > 1) {
+                for (size_t i = 0; i < bm_pending.size(); ++i) {
+                    size_t lcp = 0;
+                    const float f = slot_sched.best_free_match(infos, bm_pending[i], lcp);
+                    if (f > f_best) { // strict: the earlier arrival wins a tie
+                        f_best = f;
+                        i_best = i;
+                        l_best = lcp;
+                    }
+                }
+                if (i_best != 0) {
+                    SRV_INF("best-match queue: task %d (sim %.3f, lcp %zu) ahead of %zu earlier arrival(s)\n",
+                            bm_pending[i_best].id, f_best, l_best, i_best);
+                }
+            }
+            server_task t = std::move(bm_pending[i_best]);
+            bm_pending.erase(bm_pending.begin() + i_best);
+            process_single_task(std::move(t), false);
+        }
+        bm_flushing = false;
+    }
+
     void iterate(std::vector<server_slot> & slots, std::function<void(server_slot &)> callback) {
         for (int pass = 0; pass < 2; ++pass) {
             for (auto & slot : slots) {
@@ -3570,6 +3636,9 @@ private:
             SRV_INF("avg t_sampl       = %f ms\n", (double) t_sampl / n_sampl / 1000.0);
         }
 #endif
+
+        // srv-sched: assign the tasks held in this queue drain (LLAMA_SRV_SLOT_BESTMATCH_QUEUE)
+        bm_flush();
 
         // check if all slots are idle
         // a realtime slot waiting for audio has no work, the next audio control task wakes the loop
@@ -4146,6 +4215,18 @@ private:
             }
         }
 
+        // srv-sched (20 Nov 2026): LLAMA_SRV_PROMPT_CAP_BUSY=N caps the prompt tokens of one server
+        // pass at N (all prompt slots together) while another slot is generating. Without it the generating slot's
+        // token rides along with a full -b 2048 prompt batch, so a stream beside a long read gets one token per whole
+        // batch (8-11 s at 60-85K deep on the Ryzen AI Max+ APU). A lone read (nothing generating) is never capped; unset / 0 = off.
+        // Prefer multiples of -ub and of the MTP draft ubatch (LLAMA_MTP_UBATCH, 512 on the Ryzen AI Max+ APU): the prompt part of
+        // the pass then splits into whole ubatches / draft chunks. Composes with PROMPT_FAIR (mode 2: the shortest
+        // remaining prompt is offered the N tokens first; mode 1: its per-slot quota applies inside the N) and with
+        // GEN_STEPS (generation-only passes in between; the prompt passes carry N instead of n_batch).
+        static const int prompt_cap_busy = [] { const char * e = getenv("LLAMA_SRV_PROMPT_CAP_BUSY"); return e ? atoi(e) : 0; }();
+        const int32_t prompt_cap   = (prompt_cap_busy > 0 && !generating.empty()) ? prompt_cap_busy : INT32_MAX;
+        const int32_t n_batch_gen  = batch.size(); // the generating slots' tokens, added above
+
         // next, batch any pending prompts without exceeding n_batch
         if (params_base.cont_batching || batch.size() == 0) {
             bool add_ok = true; // false means the batch is full, skip remaining slots
@@ -4187,6 +4268,13 @@ private:
                 // this slot still has a prompt to be processed
                 if (slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_STARTED) {
                     const auto & input_tokens = slot.task->tokens;
+
+                    // LLAMA_SRV_PROMPT_CAP_BUSY: the pass's prompt share is used up, this slot waits for the next one
+                    // (checked before the STARTED setup, so a new request is set up in the pass that reads its tokens)
+                    const bool cap_this = prompt_cap != INT32_MAX && slot.can_split();
+                    if (cap_this && (int32_t) (batch.size() - n_batch_gen) >= prompt_cap) {
+                        return;
+                    }
 
                     // used to determine the number of tokens added to the batch for the current slot
                     const auto n_tokens_prev = batch.size();
@@ -4617,7 +4705,8 @@ private:
 
                     // add prompt tokens for processing in the current batch
                     while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch &&
-                           (int32_t) (batch.size() - n_tokens_prev) < prompt_quota) {
+                           (int32_t) (batch.size() - n_tokens_prev) < prompt_quota &&
+                           (!cap_this || (int32_t) (batch.size() - n_batch_gen) < prompt_cap)) {
                         // get next token to process
                         llama_token cur_tok = input_tokens[slot.prompt.n_tokens()];
                         if (cur_tok == LLAMA_TOKEN_NULL) {
