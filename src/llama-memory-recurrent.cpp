@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <map>
@@ -721,7 +722,12 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
             const uint32_t reach = std::min<uint32_t>(n_rs_seq, cell.rs_max + n_seq_tokens);
             cell.rs_max = n_seq_tokens <= n_rs_seq + 1 ? reach : 0;
         } else {
-            cell.rs_max = n_seq_tokens <= n_rs_seq + 1 ? n_seq_tokens - 1 : 0;
+            // LLAMA_RS_LONG_TAIL=1: a ubatch longer than n_rs_seq + 1 also guarantees its last n_rs_seq + 1 states. Valid
+            // only where the GATED_DELTA_NET kernel writes the snapshots of the last K tokens for any length (the SYCL
+            // token-recurrent kernel and the conv-state store of build_conv_state_store do; a chunked kernel that keeps
+            // only the final state does not), so it is off by default and meant for the 3 x Arc Pro B70 system (SYCL) only
+            static const bool long_tail = [] { const char * e = getenv("LLAMA_RS_LONG_TAIL"); return e != nullptr && atoi(e) != 0; }();
+            cell.rs_max = n_seq_tokens <= n_rs_seq + 1 ? n_seq_tokens - 1 : (long_tail ? n_rs_seq : 0);
         }
         cell.seq_id.clear();
         for (int32_t j = 0; j < ubatch.n_seq_id[i]; ++j) {
