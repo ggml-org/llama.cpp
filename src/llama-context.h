@@ -136,6 +136,10 @@ struct llama_context {
     bool get_h_nextn_rows(int64_t row0, int64_t n_rows, float * out);
     bool set_h_nextn_rows(int64_t row0, int64_t n_rows, const float * data);
 
+    // device argmax read-back, see llama_set_ids_readback() / llama_get_argmax_ith()
+    bool        set_ids_readback(int32_t mode, int32_t n_rows);
+    llama_token get_argmax_ith(int32_t i);
+
     // state rows read from the h_nextn device buffer of ctx_src, see llama_set_ctx_state_src()
     bool set_ctx_state_src(llama_context * ctx_src);
     bool supports_state_row() const;
@@ -266,6 +270,11 @@ private:
 
     // (re)allocate the device buffer for cparams.embeddings_nextn_dev, false if it does not fit
     bool h_nextn_dev_alloc();
+
+    // llama_set_ids_readback: copy row j (an output row after output_reorder) to host memory if it is still on the
+    // device; mark it as handed out (LLAMA_HOST_TIMING_N_ROWS_USED); run the mode 2 comparison once per decode
+    void ids_fetch_row(int64_t j);
+    void ids_check();
 
     ggml_backend_t backend_from_dev(ggml_backend_dev_t dev) const;
 
@@ -404,6 +413,28 @@ private:
     };
 
     std::vector<swap_info> output_swaps;
+
+    // llama_set_ids_readback (mode 0 = off: nothing below is used)
+    //   logits_dev: F32 [n_vocab, ids_cap + 1] on the output device; rows 0..ids_cap-1 hold output rows of the last
+    //   decode, row ids_cap is a scratch row for ubatches that do not fit (their logits are read back as before)
+    int32_t                 ids_mode = 0;
+    int64_t                 ids_cap  = 0;
+    ggml_context_ptr        ctx_logits_dev;
+    ggml_backend_buffer_ptr buf_logits_dev;
+    ggml_tensor *           logits_dev = nullptr;
+    int64_t                 ids_row0      = 0; // first output row of the ubatch being prepared (read by the graph input)
+    int64_t                 ids_rows_seen = 0; // output rows of the decode counted so far
+    bool                    ids_check_pending = false;
+    // per output row of the last decode (swapped with the rows by output_reorder):
+    std::vector<int32_t> ids_code;    // ggml_argmax_strict code (valid if ids_have)
+    std::vector<uint8_t> ids_have;    // 1 = a code was read back for this row
+    std::vector<int32_t> ids_dev_row; // >= 0: logits_dev row holding the logits, host copy not made yet; -1: on host
+    std::vector<uint8_t> ids_used;    // 1 = logits handed out since the decode (LLAMA_HOST_TIMING_N_ROWS_USED)
+
+    // LLAMA_HOST_TIMING=1: marker recorded on the output device just before the logits read-back of each ubatch
+    ggml_backend_event_ptr ev_ht_out;
+    ggml_backend_dev_t     ev_ht_out_dev = nullptr;
+    bool                   ev_ht_out_recorded = false;
 
     ggml_backend_sched_ptr sched;
 

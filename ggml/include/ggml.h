@@ -433,6 +433,8 @@ extern "C" {
 
         GGML_OP_SLEEP,
 
+        GGML_OP_ARGMAX_STRICT,
+
         GGML_OP_COUNT,
     };
 
@@ -890,6 +892,15 @@ extern "C" {
 
     // argmax along rows
     GGML_API struct ggml_tensor * ggml_argmax(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a);
+
+    // argmax along rows with a fixed tie-break and a flag (F32 matrix -> I32 [nrows]):
+    // id >= 0       : the largest value of the row is finite, held by exactly one element (id), and no element is NaN
+    // -1 - id (< 0) : otherwise (tie at the top, NaN anywhere in the row, largest value +-inf); id is the LOWEST index
+    //                 holding the largest non-NaN value, INT32_MAX if every element is NaN (result INT32_MIN)
+    // the result does not depend on the order in which an implementation visits the elements
+    GGML_API struct ggml_tensor * ggml_argmax_strict(
             struct ggml_context * ctx,
             struct ggml_tensor  * a);
 

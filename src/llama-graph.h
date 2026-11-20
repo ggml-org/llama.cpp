@@ -185,6 +185,23 @@ public:
     ggml_tensor * idxs = nullptr; // I64 [n_batch]
 };
 
+// llama_set_ids_readback: logits_dev row of each output row of the ubatch, from the context's running row counter;
+// a ubatch that would not fit writes all its rows to the scratch row (its logits are read back to host as before)
+class llm_graph_input_out_rows : public llm_graph_input_i {
+public:
+    llm_graph_input_out_rows(const int64_t * row0, int64_t cap) : row0(row0), cap(cap) {}
+    virtual ~llm_graph_input_out_rows() = default;
+
+    void set_input(const llama_ubatch * ubatch) override;
+
+    bool can_reuse(const llm_graph_params & params) override;
+
+    ggml_tensor * idxs = nullptr; // I64 [n_outputs]
+
+    const int64_t * row0;
+    const int64_t   cap;
+};
+
 class llm_graph_input_pos : public llm_graph_input_i {
 public:
     llm_graph_input_pos(uint32_t n_pos_per_embd, llama_rope_section_order rope_section_order = LLAMA_ROPE_SECTION_ORDER_TYXZ)
@@ -883,6 +900,10 @@ struct llm_graph_params {
     ggml_tensor * h_nextn_dev   = nullptr; // own h_nextn device buffer (write)
     ggml_tensor * h_nextn_src   = nullptr; // ctx_state_src's h_nextn device buffer (read)
 
+    // llama_set_ids_readback: logits device buffer [n_vocab, cap + 1] (write) and the context's ubatch row counter
+    ggml_tensor   * logits_dev      = nullptr;
+    const int64_t * logits_dev_row0 = nullptr;
+
     std::map<llama_seq_id, llama_sampler *> samplers;
 
     static bool samplers_equal(
@@ -980,6 +1001,7 @@ struct llm_graph_params {
             layer_inp_src == other.layer_inp_src &&
             h_nextn_dev   == other.h_nextn_dev   &&
             h_nextn_src   == other.h_nextn_src   &&
+            logits_dev    == other.logits_dev    &&
             model == other.model &&
             gtype == other.gtype &&
             cvec  == other.cvec  &&
@@ -1046,6 +1068,7 @@ public:
     ggml_tensor * t_embd        = nullptr;
     ggml_tensor * t_embd_pooled = nullptr;
     ggml_tensor * t_h_nextn     = nullptr; // [n_embd, n_outputs] hidden state before final output norm
+    ggml_tensor * t_ids         = nullptr; // llama_set_ids_readback: I32 [n_outputs] ggml_argmax_strict of t_logits
 
     std::vector<ggml_tensor *> t_layer_inp;
 
@@ -1168,6 +1191,9 @@ struct llm_graph_context {
     ggml_tensor * layer_inp_src;
     ggml_tensor * h_nextn_dev;
     ggml_tensor * h_nextn_src;
+
+    ggml_tensor   * logits_dev;
+    const int64_t * logits_dev_row0;
 
     std::map<llama_seq_id, llama_sampler *> samplers;
 
@@ -1610,6 +1636,9 @@ struct llm_graph_context {
 
     // write the unmasked h_nextn rows into h_nextn_dev at their batch rows
     void build_h_nextn_dev() const;
+
+    // llama_set_ids_readback: argmax codes of the output rows, and their logits into logits_dev
+    void build_ids_dev() const;
 
     //
     // dense (out)

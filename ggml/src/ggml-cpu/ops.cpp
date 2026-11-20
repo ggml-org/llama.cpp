@@ -1645,6 +1645,50 @@ void ggml_compute_forward_argmax(
     }
 }
 
+// ggml_compute_forward_argmax_strict (see ggml_argmax_strict; elements visited in ascending order)
+
+void ggml_compute_forward_argmax_strict(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+
+    const ggml_tensor * src0 = dst->src[0];
+
+    GGML_ASSERT(src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_I32);
+    GGML_ASSERT(src0->nb[0] == sizeof(float));
+
+    if (params->ith != 0) {
+        return;
+    }
+
+    const int64_t ne00 = src0->ne[0];
+    const int64_t ne01 = src0->ne[1];
+    const size_t  nb01 = src0->nb[1];
+
+    for (int64_t i1 = 0; i1 < ne01; i1++) {
+        const float * x = (const float *) ((const char *) src0->data + i1*nb01);
+
+        float   best = -INFINITY;
+        int32_t idx  = INT32_MAX;
+        int32_t cnt  = 0;
+        bool    nan  = false;
+        for (int64_t i0 = 0; i0 < ne00; i0++) {
+            const float v = x[i0];
+            if (v != v) {
+                nan = true;
+            } else if (v > best) {
+                best = v;
+                idx  = (int32_t) i0;
+                cnt  = 1;
+            } else if (v == best) {
+                cnt  = cnt < 2 ? cnt + 1 : 2;
+                idx  = idx < (int32_t) i0 ? idx : (int32_t) i0;
+            }
+        }
+        const bool ok = !nan && cnt == 1 && std::isfinite(best);
+        ((int32_t *) dst->data)[i1] = ok ? idx : -1 - idx;
+    }
+}
+
 // ggml_compute_forward_count_equal
 
 static void ggml_compute_forward_count_equal_i32(

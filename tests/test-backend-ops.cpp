@@ -3189,6 +3189,70 @@ struct test_argmax : public test_case {
     }
 };
 
+// GGML_OP_ARGMAX_STRICT: rows built to hit every case of the flag (unique, ties, NaN, +-inf, -0/+0) with the
+// tied elements at random columns, so that they fall into different work-items of a parallel implementation
+struct test_argmax_strict : public test_case {
+    const std::array<int64_t, 4> ne;
+
+    std::string vars() override {
+        return VARS_TO_STR1(ne);
+    }
+
+    test_argmax_strict(std::array<int64_t, 4> ne = {1000, 16, 1, 1})
+        : ne(ne) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
+        ggml_set_name(a, "a");
+
+        ggml_tensor * out = ggml_argmax_strict(ctx, a);
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::random_device rd;
+        std::default_random_engine rng(rd());
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type != GGML_TYPE_F32) {
+                init_tensor_uniform(t);
+                continue;
+            }
+            const int64_t n = t->ne[0];
+            std::uniform_int_distribution<int64_t> col(0, n - 1);
+            for (int64_t r = 0; r < ggml_nrows(t); r++) {
+                std::vector<float> data(n);
+                for (int64_t i = 0; i < n; i++) {
+                    data[i] = (float) i - (float) n; // distinct, negative
+                }
+                std::shuffle(data.begin(), data.end(), rng);
+                const int64_t a = col(rng);
+                int64_t       b = col(rng);
+                if (b == a) {
+                    b = (a + 1) % n;
+                }
+                switch (r % 9) {
+                    case 0: break;                                                   // unique
+                    case 1: data[a] = 1.0f; data[b] = 1.0f; break;                   // tie of two
+                    case 2: std::fill(data.begin(), data.end(), 1.0f); break;        // all equal
+                    case 3: data[a] = NAN; break;                                    // NaN somewhere
+                    case 4: data[a] = INFINITY; break;                               // unique +inf
+                    case 5: std::fill(data.begin(), data.end(), -INFINITY); break;   // all -inf
+                    case 6: data[a] = -0.0f; data[b] = 0.0f; break;                  // -0 == +0: a tie
+                    case 7: std::fill(data.begin(), data.end(), NAN); break;         // all NaN
+                    case 8: data[a] = 2.0f; data[b] = 1.0f; break;                   // unique, runner-up close
+                }
+                ggml_backend_tensor_set(t, data.data(), r * t->nb[1], n * sizeof(float));
+            }
+        }
+    }
+
+    double max_nmse_err() override {
+        return 0.0;
+    }
+};
+
 // GGML_OP_COUNT_EQUAL
 struct test_count_equal : public test_case {
     const ggml_type type;
@@ -11818,6 +11882,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {1024, 12, 1, 1}));
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {2000, 10, 1, 1}));
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {5438,  3, 1, 1}));
+    test_cases.emplace_back(new test_argmax_strict({1,       9, 1, 1}));
+    test_cases.emplace_back(new test_argmax_strict({32,     18, 1, 1}));
+    test_cases.emplace_back(new test_argmax_strict({1000,   27, 1, 1}));
+    test_cases.emplace_back(new test_argmax_strict({5438,   18, 1, 1}));
+    test_cases.emplace_back(new test_argmax_strict({248320, 18, 1, 1}));
 
     for (int ne3 : {1, 3}) { // CUDA backward pass only supports ne3 == 1
         test_cases.emplace_back(new test_repeat(GGML_TYPE_F32, {10, 5, 4, ne3}, {1, 1, 1, 1}));

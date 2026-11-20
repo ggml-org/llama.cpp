@@ -3442,6 +3442,87 @@ static void argmax_f32_i32_sycl(const float *x, int *dst, const int ncols,
     });
 }
 
+// GGML_OP_ARGMAX_STRICT (see ggml_argmax_strict): one work-group per row. Every work-item reduces its columns
+// (tid, tid + WG, ...) to a state (largest non-NaN value, lowest index holding it, count of that value saturated at 2,
+// NaN seen); the work-group then merges the states in a fixed tree in local memory. The merge is commutative and
+// associative (larger value wins; equal values add their counts and keep the smaller index; NaN flags are or-ed), so
+// the result is the same for any visiting order, any work-group size and any scheduling of the work-items
+#define SYCL_ARGMAX_STRICT_BLOCK_SIZE 256
+
+static void argmax_strict_f32_i32_sycl(const float * x, int32_t * dst, const int64_t ncols, const int64_t nrows,
+                                       const int64_t row_stride, queue_ptr stream) {
+    constexpr int WG = SYCL_ARGMAX_STRICT_BLOCK_SIZE;
+
+    stream->submit([&](sycl::handler & cgh) {
+        sycl::local_accessor<float,   1> s_val(sycl::range<1>(WG), cgh);
+        sycl::local_accessor<int32_t, 1> s_idx(sycl::range<1>(WG), cgh);
+        sycl::local_accessor<int32_t, 1> s_cnt(sycl::range<1>(WG), cgh); // count (0..2) | 4 if a NaN was seen
+
+        cgh.parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(nrows * WG), sycl::range<1>(WG)),
+            [=](sycl::nd_item<1> item_ct1) {
+                const int     tid = item_ct1.get_local_id(0);
+                const int64_t row = item_ct1.get_group(0);
+                const float * xr  = x + row * row_stride;
+
+                float   best = -INFINITY;
+                int32_t idx  = INT32_MAX;
+                int32_t cnt  = 0;
+                int32_t nan  = 0;
+                for (int64_t col = tid; col < ncols; col += WG) {
+                    const float v = xr[col];
+                    if (sycl::isnan(v)) {
+                        nan = 4;
+                    } else if (v > best) {
+                        best = v;
+                        idx  = (int32_t) col;
+                        cnt  = 1;
+                    } else if (v == best) {
+                        // columns of one work-item ascend, so idx only changes from INT32_MAX (a row of -inf)
+                        cnt = cnt < 2 ? cnt + 1 : 2;
+                        idx = idx < (int32_t) col ? idx : (int32_t) col;
+                    }
+                }
+                s_val[tid] = best;
+                s_idx[tid] = idx;
+                s_cnt[tid] = cnt | nan;
+                item_ct1.barrier(sycl::access::fence_space::local_space);
+
+                for (int stride = WG/2; stride > 0; stride >>= 1) {
+                    if (tid < stride) {
+                        const float   v1 = s_val[tid];
+                        const float   v2 = s_val[tid + stride];
+                        const int32_t i1 = s_idx[tid];
+                        const int32_t i2 = s_idx[tid + stride];
+                        const int32_t c1 = s_cnt[tid];
+                        const int32_t c2 = s_cnt[tid + stride];
+                        const int32_t nf = (c1 | c2) & 4;
+                        if (v2 > v1) {
+                            s_val[tid] = v2;
+                            s_idx[tid] = i2;
+                            s_cnt[tid] = (c2 & 3) | nf;
+                        } else if (v2 == v1) {
+                            const int32_t c = (c1 & 3) + (c2 & 3);
+                            s_idx[tid] = i1 < i2 ? i1 : i2;
+                            s_cnt[tid] = (c < 2 ? c : 2) | nf;
+                        } else {
+                            s_cnt[tid] = (c1 & 3) | nf;
+                        }
+                    }
+                    item_ct1.barrier(sycl::access::fence_space::local_space);
+                }
+
+                if (tid == 0) {
+                    const float   v  = s_val[0];
+                    const int32_t i  = s_idx[0];
+                    const int32_t c  = s_cnt[0];
+                    const bool    ok = (c & 4) == 0 && (c & 3) == 1 && sycl::isfinite(v);
+                    dst[row] = ok ? i : -1 - i;
+                }
+            });
+    });
+}
+
 static dpct::err0 ggml_sycl_cpy_tensor_2d(void *dst,
                                           const struct ggml_tensor *src,
                                           int64_t i3, int64_t i2,
@@ -3853,6 +3934,27 @@ inline void ggml_sycl_op_argmax(ggml_backend_sycl_context & ctx, ggml_tensor * d
     GGML_ASSERT(ncols * nrows <= INT32_MAX);
 
     argmax_f32_i32_sycl(src0_dd, dst_dd, ncols, nrows, main_stream);
+}
+
+inline void ggml_sycl_op_argmax_strict(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * src0 = dst->src[0];
+    GGML_ASSERT(src0->type == GGML_TYPE_F32);
+    GGML_ASSERT(dst->type  == GGML_TYPE_I32);
+    GGML_ASSERT(src0->nb[0] == sizeof(float) && src0->nb[1] % sizeof(float) == 0);
+    GGML_ASSERT(ggml_is_contiguous(dst));
+
+    dpct::queue_ptr main_stream = ctx.stream();
+    SYCL_CHECK(ggml_sycl_set_device(ctx.device));
+
+    const int64_t ncols = src0->ne[0];
+    const int64_t nrows = src0->ne[1];
+    GGML_ASSERT(ncols <= INT32_MAX);
+    if (nrows == 0) {
+        return;
+    }
+
+    argmax_strict_f32_i32_sycl(static_cast<const float *>(src0->data), static_cast<int32_t *>(dst->data),
+                               ncols, nrows, (int64_t) (src0->nb[1] / sizeof(float)), main_stream);
 }
 
 static void tri_f32_sycl(
@@ -7270,6 +7372,11 @@ static void ggml_sycl_argmax(ggml_backend_sycl_context & ctx, ggml_tensor * dst)
     ggml_sycl_op_argmax(ctx, dst);
 }
 
+static void ggml_sycl_argmax_strict(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
+    scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/1);
+    ggml_sycl_op_argmax_strict(ctx, dst);
+}
+
 
 static void ggml_sycl_set_main_device(const int main_device) try {
     if (get_current_device_id() == main_device) {
@@ -7304,6 +7411,9 @@ static bool ggml_sycl_compute_forward(ggml_backend_sycl_context & ctx, struct gg
     switch (dst->op) {
         case GGML_OP_ARGMAX:
             ggml_sycl_argmax(ctx, dst);
+            break;
+        case GGML_OP_ARGMAX_STRICT:
+            ggml_sycl_argmax_strict(ctx, dst);
             break;
         case GGML_OP_CONV_2D:
             ggml_sycl_op_conv2d(ctx, dst);
@@ -11782,6 +11892,9 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
                 ggml_type src0_type = op->src[0]->type;
                 return src0_type == GGML_TYPE_F32;
             }
+        case GGML_OP_ARGMAX_STRICT:
+            return op->src[0]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_I32 &&
+                   op->src[0]->nb[0] == sizeof(float) && ggml_is_contiguous(op);
         case GGML_OP_CONCAT:
         case GGML_OP_DUP:
         case GGML_OP_ARGMAX:

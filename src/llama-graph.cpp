@@ -266,6 +266,24 @@ bool llm_graph_input_batch_idxs::can_reuse(const llm_graph_params & params) {
     return idxs->ne[0] == params.ubatch.n_tokens;
 }
 
+void llm_graph_input_out_rows::set_input(const llama_ubatch * ubatch) {
+    GGML_UNUSED(ubatch);
+    GGML_ASSERT(ggml_backend_buffer_is_host(idxs->buffer));
+
+    const int64_t n  = idxs->ne[0];
+    const int64_t r0 = *row0;
+    const bool    ok = r0 >= 0 && r0 + n <= cap;
+
+    int64_t * data = (int64_t *) idxs->data;
+    for (int64_t i = 0; i < n; ++i) {
+        data[i] = ok ? r0 + i : cap;
+    }
+}
+
+bool llm_graph_input_out_rows::can_reuse(const llm_graph_params & params) {
+    return idxs->ne[0] == (int64_t) params.n_outputs && params.logits_dev_row0 == row0;
+}
+
 void llm_graph_input_pos::set_input(const llama_ubatch * ubatch) {
     if (ubatch->pos && pos) {
         const int64_t n_tokens = ubatch->n_tokens;
@@ -1561,6 +1579,7 @@ void llm_graph_result::reset() {
     t_embd        = nullptr;
     t_embd_pooled = nullptr;
     t_h_nextn     = nullptr;
+    t_ids         = nullptr;
 
     t_layer_inp.resize(LLAMA_MAX_LAYERS + 1);
     std::fill(t_layer_inp.begin(), t_layer_inp.end(), nullptr);
@@ -1734,6 +1753,8 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     layer_inp_src    (params.layer_inp_src),
     h_nextn_dev      (params.h_nextn_dev),
     h_nextn_src      (params.h_nextn_src),
+    logits_dev       (params.logits_dev),
+    logits_dev_row0  (params.logits_dev_row0),
     samplers         (params.samplers),
     cb_func          (params.cb),
     res              (params.res),
@@ -4752,6 +4773,38 @@ void llm_graph_context::build_h_nextn_dev() const {
     ggml_set_input(inp->idxs);
 
     ggml_build_forward_expand(gf, ggml_set_rows(ctx0, h_nextn_dev, ggml_reshape_2d(ctx0, src, src->ne[0], n_tokens), inp->idxs));
+
+    res->add_input(std::move(inp));
+}
+
+void llm_graph_context::build_ids_dev() const {
+    ggml_tensor * t = res->t_logits;
+    if (logits_dev == nullptr || logits_dev_row0 == nullptr || t == nullptr || !samplers.empty() || cparams.embeddings) {
+        return;
+    }
+    // single-output ubatches (token by token generation, prompt ends) keep the graph they had
+    if (n_outputs < 2 || n_outputs > logits_dev->ne[1] - 1) {
+        return;
+    }
+    if (t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t) || t->ne[0] != logits_dev->ne[0] || ggml_nrows(t) != n_outputs) {
+        return;
+    }
+
+    ggml_tensor * t2 = ggml_reshape_2d(ctx0, t, t->ne[0], n_outputs);
+
+    auto inp = std::make_unique<llm_graph_input_out_rows>(logits_dev_row0, logits_dev->ne[1] - 1);
+
+    inp->idxs = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, n_outputs);
+    ggml_set_input(inp->idxs);
+
+    // an exact F32 copy: a row fetched later is the same bytes the bulk read-back would have given
+    ggml_build_forward_expand(gf, ggml_set_rows(ctx0, logits_dev, t2, inp->idxs));
+
+    ggml_tensor * ids = ggml_argmax_strict(ctx0, t2);
+    ggml_set_name(ids, "result_ids");
+    ggml_set_output(ids);
+    ggml_build_forward_expand(gf, ids);
+    res->t_ids = ids;
 
     res->add_input(std::move(inp));
 }

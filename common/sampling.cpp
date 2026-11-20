@@ -1005,7 +1005,8 @@ static bool common_sampler_row_passthrough(struct common_sampler * gsmpl) {
 }
 
 std::vector<llama_token> common_sampler_sample_and_accept_n_greedy_fast(struct common_sampler * gsmpl, struct llama_context * ctx,
-        const std::vector<int> & idxs, const llama_tokens & draft, const std::vector<uint8_t> & mask, int64_t & n_fast, int64_t & n_slow) {
+        const std::vector<int> & idxs, const llama_tokens & draft, const std::vector<uint8_t> & mask, int ids_mode,
+        common_sampler_fast_stats & stats) {
     GGML_ASSERT(idxs.size() == draft.size() + 1 && "idxs.size() must be draft.size() + 1");
 
     std::vector<llama_token> result;
@@ -1017,17 +1018,45 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_greedy_fast(struct c
 
     llama_synchronize(ctx);
 
+    // the device code of a row: a token id when the largest raw logit is unique and finite, no NaN in the row, and
+    // the token is not masked; LLAMA_TOKEN_NULL otherwise
+    auto device_id = [&](int idx) {
+        const llama_token id = llama_get_argmax_ith(ctx, idx);
+        return id != LLAMA_TOKEN_NULL && id >= 0 && id < n_vocab && !mask[id] ? id : LLAMA_TOKEN_NULL;
+    };
+
     auto sample_row = [&](int idx) {
-        if (common_sampler_row_passthrough(gsmpl)) {
-            const float * logits = llama_get_logits_ith(ctx, idx);
-            const llama_token id = logits != nullptr ? common_sampler_unique_argmax(logits, n_vocab, mask) : LLAMA_TOKEN_NULL;
+        const bool passthrough = common_sampler_row_passthrough(gsmpl);
+        if (passthrough && ids_mode == 1) {
+            const llama_token id = device_id(idx);
             if (id != LLAMA_TOKEN_NULL) {
-                n_fast++;
+                stats.n_fast++;
+                stats.n_ids++;
                 return id;
             }
         }
-        n_slow++;
-        return common_sampler_sample(gsmpl, ctx, idx, false);
+        llama_token id = LLAMA_TOKEN_NULL;
+        if (passthrough) {
+            const float * logits = llama_get_logits_ith(ctx, idx);
+            id = logits != nullptr ? common_sampler_unique_argmax(logits, n_vocab, mask) : LLAMA_TOKEN_NULL;
+            if (id != LLAMA_TOKEN_NULL) {
+                stats.n_fast++;
+            }
+        }
+        if (id == LLAMA_TOKEN_NULL) {
+            stats.n_slow++;
+            id = common_sampler_sample(gsmpl, ctx, idx, false);
+        }
+        if (passthrough && ids_mode == 2) {
+            const llama_token id_dev = device_id(idx);
+            if (id_dev != LLAMA_TOKEN_NULL) {
+                stats.n_ids_check++;
+                if (id_dev != id) {
+                    stats.n_ids_tokdiff++;
+                }
+            }
+        }
+        return id;
     };
 
     // the same loop as common_sampler_sample_and_accept_n

@@ -86,6 +86,9 @@ enum srv_ht_field {
     SRV_HT_N_DEVCKPT_CHECK_BAD, // mode 2: device restore not bitwise equal to the host checkpoint load
     SRV_HT_N_FAST_ROWS,        // LLAMA_SRV_SPEC_GREEDY_FAST: verify rows decided by the raw-logit argmax
     SRV_HT_N_SLOW_ROWS,        //   rows that went through the sampler chain (tie at the top, NaN, chain not greedy)
+    SRV_HT_N_IDS_ROWS,         // LLAMA_SRV_SPEC_IDS_ONLY=1: fast rows decided by the device argmax code (no logits read)
+    SRV_HT_N_IDS_CHECK,        //   =2: rows whose device code was compared with the token taken
+    SRV_HT_N_IDS_TOKDIFF,      //   =2: rows where they differ
     SRV_HT_COUNT,
 };
 
@@ -128,6 +131,17 @@ static void srv_ht_tape_fallback(int32_t rc) {
 // for every rejection, the output follows the restore + replay path); LLAMA_SRV_SPEC_TAPE_ROWS = tape rows (default 256)
 static int srv_spec_tape_mode() {
     static const int mode = [] { const char * e = getenv("LLAMA_SRV_SPEC_TAPE"); return e ? atoi(e) : 0; }();
+    return mode;
+}
+
+// LLAMA_SRV_SPEC_IDS_ONLY: 0 (unset) = logits of every output row read back as before; 1 = for decodes with 2 or more
+// outputs the target graph computes each row's argmax code on the card (llama_set_ids_readback) and the logits stay on
+// the card until a reader asks for them; verify rows of a greedy-equivalent slot take the code's token when it is
+// unique, finite, unmasked and the row is a passthrough row (implies LLAMA_SRV_SPEC_GREEDY_FAST); 2 = self-check (codes
+// and logits read back, tokens as with the logits, every difference counted). LLAMA_SRV_SPEC_IDS_ROWS = rows kept on
+// the card per decode (default 512; ~0.95 MiB each for a 248K vocab), more outputs are read back as before
+static int srv_spec_ids_mode() {
+    static const int mode = [] { const char * e = getenv("LLAMA_SRV_SPEC_IDS_ONLY"); return e ? atoi(e) : 0; }();
     return mode;
 }
 
@@ -491,7 +505,7 @@ struct server_slot {
                 "verify steps %.0f, restores %.0f (rejected %.0f, within n_rs_seq %.0f, avoided %.0f), replay tokens %.0f | "
                 "tape %.1f ms: armed %.0f, rebuilt %.0f, fallbacks unsup %.0f alloc %.0f long %.0f rows %.0f cell %.0f graph %.0f, "
                 "checks %.0f (not bitwise %.0f, token differs %.0f) | device checkpoints %.0f (refused %.0f, restored %.0f, "
-                "check not bitwise %.0f) | greedy rows fast %.0f, slow %.0f\n",
+                "check not bitwise %.0f) | greedy rows fast %.0f, slow %.0f | ids rows %.0f, checked %.0f (token differs %.0f)\n",
                 stats.t_gen_ms(),
                 s(SRV_HT_DRAFT)*ms, s(SRV_HT_CKPT_SAVE)*ms,
                 s(SRV_HT_N_CKPT_SAVE), s(SRV_HT_N_CKPT_SAVE) > 0 ? s(SRV_HT_CKPT_SAVE_BYTES)*mib/s(SRV_HT_N_CKPT_SAVE) : 0.0,
@@ -505,7 +519,8 @@ struct server_slot {
                 s(SRV_HT_N_TAPE_FB_CELL), s(SRV_HT_N_TAPE_FB_GRAPH),
                 s(SRV_HT_N_TAPE_CHECK), s(SRV_HT_N_TAPE_CHECK_BAD), s(SRV_HT_N_TAPE_CHECK_TOKDIFF),
                 s(SRV_HT_N_DEVCKPT), s(SRV_HT_N_DEVCKPT_FB), s(SRV_HT_N_DEVCKPT_RESTORE), s(SRV_HT_N_DEVCKPT_CHECK_BAD),
-                s(SRV_HT_N_FAST_ROWS), s(SRV_HT_N_SLOW_ROWS));
+                s(SRV_HT_N_FAST_ROWS), s(SRV_HT_N_SLOW_ROWS),
+                s(SRV_HT_N_IDS_ROWS), s(SRV_HT_N_IDS_CHECK), s(SRV_HT_N_IDS_TOKDIFF));
         SLT_INF(*this, "host-timing lib (ms): decode %.1f = prep %.1f + build %.1f (%.0f of %.0f ubatches) + inputs %.1f + compute %.1f "
                 "+ output %.1f (+ rest); sync outside decode %.1f | decodes %.0f, tokens %.0f, outputs %.0f "
                 "(server-wide: while other slots generate, their work is included)\n",
@@ -514,6 +529,15 @@ struct server_slot {
                 l(LLAMA_HOST_TIMING_INPUTS)*ms, l(LLAMA_HOST_TIMING_COMPUTE)*ms, l(LLAMA_HOST_TIMING_OUTPUT)*ms,
                 l(LLAMA_HOST_TIMING_SYNC)*ms,
                 l(LLAMA_HOST_TIMING_N_DECODE), l(LLAMA_HOST_TIMING_N_TOKENS), l(LLAMA_HOST_TIMING_N_OUTPUTS));
+        SLT_INF(*this, "host-timing logits: read back %.1f MiB (%.1f MiB per verify step), rows used %.0f of %.0f | "
+                "sync split at the read-back marker: compute %.1f ms + copy tail %.1f ms | "
+                "ids: rows kept on the card %.0f, fetched later %.0f (%.1f ms), self-check rows %.0f (code differs %.0f)\n",
+                l(LLAMA_HOST_TIMING_LOGITS_BYTES)*mib,
+                s(SRV_HT_N_VERIFY) > 0 ? l(LLAMA_HOST_TIMING_LOGITS_BYTES)*mib/s(SRV_HT_N_VERIFY) : 0.0,
+                l(LLAMA_HOST_TIMING_N_ROWS_USED), l(LLAMA_HOST_TIMING_N_OUTPUTS),
+                l(LLAMA_HOST_TIMING_SYNC_COMPUTE)*ms, l(LLAMA_HOST_TIMING_SYNC_COPY)*ms,
+                l(LLAMA_HOST_TIMING_N_IDS_ROWS), l(LLAMA_HOST_TIMING_N_IDS_FETCH), l(LLAMA_HOST_TIMING_IDS_FETCH)*ms,
+                l(LLAMA_HOST_TIMING_N_IDS_CHECK), l(LLAMA_HOST_TIMING_N_IDS_CHECK_BAD));
     }
 
     // TODO: move members that belong to the task (such as `generated`, `has_new_line`) to task_results_state
@@ -1728,6 +1752,16 @@ private:
 
         if (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL) {
             SRV_TRC("%s", "speculative decoding will use checkpoints\n");
+        }
+
+        if (srv_spec_ids_mode() != 0) {
+            const char * e    = getenv("LLAMA_SRV_SPEC_IDS_ROWS");
+            const int    rows = e ? atoi(e) : 512;
+            if (llama_set_ids_readback(ctx_tgt, srv_spec_ids_mode(), rows)) {
+                SRV_INF("device argmax read-back: mode %d, %d rows kept on the card\n", srv_spec_ids_mode(), rows);
+            } else {
+                SRV_WRN("device argmax read-back: mode %d refused, logits are read back as before\n", srv_spec_ids_mode());
+            }
         }
 
         // setup slots
@@ -5523,7 +5557,8 @@ private:
                 } else {
                     // LLAMA_SRV_SPEC_GREEDY_FAST=1: for a greedy-equivalent sampler, rows with a unique largest raw logit
                     // take that token without the sampler chain (same tokens, see common_sampler_greedy_equivalent)
-                    static const bool greedy_fast = [] { const char * e = getenv("LLAMA_SRV_SPEC_GREEDY_FAST"); return e != nullptr && atoi(e) != 0; }();
+                    // LLAMA_SRV_SPEC_IDS_ONLY=1|2 implies it (the device codes are only used on this path)
+                    static const bool greedy_fast = [] { const char * e = getenv("LLAMA_SRV_SPEC_GREEDY_FAST"); return (e != nullptr && atoi(e) != 0) || srv_spec_ids_mode() != 0; }();
                     if (greedy_fast && slot.greedy_fast_task != slot.task->id) {
                         slot.greedy_fast_task = slot.task->id;
                         std::string blocker;
@@ -5536,12 +5571,18 @@ private:
                         }
                     }
                     if (greedy_fast && slot.greedy_fast_ok) {
-                        int64_t n_fast = 0;
-                        int64_t n_slow = 0;
+                        common_sampler_fast_stats st;
                         accepted = common_sampler_sample_and_accept_n_greedy_fast(slot.smpl.get(), slot.ctx_tgt, spec_i_batch,
-                                slot.spec_draft, slot.greedy_fast_mask, n_fast, n_slow);
-                        srv_ht_add(SRV_HT_N_FAST_ROWS, n_fast);
-                        srv_ht_add(SRV_HT_N_SLOW_ROWS, n_slow);
+                                slot.spec_draft, slot.greedy_fast_mask, srv_spec_ids_mode(), st);
+                        srv_ht_add(SRV_HT_N_FAST_ROWS,   st.n_fast);
+                        srv_ht_add(SRV_HT_N_SLOW_ROWS,   st.n_slow);
+                        srv_ht_add(SRV_HT_N_IDS_ROWS,    st.n_ids);
+                        srv_ht_add(SRV_HT_N_IDS_CHECK,   st.n_ids_check);
+                        srv_ht_add(SRV_HT_N_IDS_TOKDIFF, st.n_ids_tokdiff);
+                        if (st.n_ids_tokdiff > 0) {
+                            SLT_WRN(slot, "device argmax self-check: %lld verify rows where the device token differs\n",
+                                    (long long) st.n_ids_tokdiff);
+                        }
                     } else {
                         accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
                     }

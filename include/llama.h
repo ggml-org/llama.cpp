@@ -1152,6 +1152,17 @@ extern "C" {
         LLAMA_HOST_TIMING_N_BUILD,
         LLAMA_HOST_TIMING_N_TOKENS,
         LLAMA_HOST_TIMING_N_OUTPUTS,
+        LLAMA_HOST_TIMING_SYNC_COMPUTE, // part of SYNC until the output device passed a marker recorded just before the
+                                        // logits read-back of the last ubatch (compute still in flight)
+        LLAMA_HOST_TIMING_SYNC_COPY,    // part of SYNC after that marker (the read-back tail); SYNC_COMPUTE + SYNC_COPY
+                                        // = SYNC for the synchronize() calls that found a marker
+        LLAMA_HOST_TIMING_LOGITS_BYTES, // bytes of logits copied to host memory (bulk read-backs + rows fetched later)
+        LLAMA_HOST_TIMING_N_ROWS_USED,  // output rows whose logits were handed out (first llama_get_logits[_ith] per row)
+        LLAMA_HOST_TIMING_IDS_FETCH,    // llama_set_ids_readback: time fetching rows kept on the device
+        LLAMA_HOST_TIMING_N_IDS_ROWS,   //   output rows whose logits stayed on the device (argmax code read back instead)
+        LLAMA_HOST_TIMING_N_IDS_FETCH,  //   of those, rows fetched later because their logits were asked for
+        LLAMA_HOST_TIMING_N_IDS_CHECK,  //   mode 2: rows whose device code was compared with the host argmax
+        LLAMA_HOST_TIMING_N_IDS_CHECK_BAD, // mode 2: rows where they differ
         LLAMA_HOST_TIMING_COUNT,
     };
 
@@ -1280,6 +1291,21 @@ extern "C" {
 
     // The paired context (llama_context_params::ctx_other), e.g. the target context of a draft context; may be nullptr
     LLAMA_API struct llama_context * llama_get_ctx_other(struct llama_context * ctx);
+
+    // Device argmax read-back for decodes with 2 or more outputs (off by default; no backend samplers, no embeddings):
+    // mode 1: the graph computes ggml_argmax_strict of every output row on the device and copies the logits into a
+    //   device buffer of n_rows rows on the output device; only the argmax codes are read back. A row's logits are
+    //   copied to host memory when they are asked for (llama_get_logits_ith / llama_get_logits), so every reader gets
+    //   the same values as without this mode. Rows past n_rows (or of a ubatch with 1 output) are read back as before.
+    // mode 2: self-check: logits are read back as before AND the codes; on the first access after a decode every row's
+    //   code is compared with the host argmax of its logits (LLAMA_HOST_TIMING_N_IDS_CHECK / _BAD, a warning per row)
+    // mode 0: off (frees the buffer). Returns false if the buffer cannot be allocated (the mode stays 0).
+    LLAMA_API bool llama_set_ids_readback(struct llama_context * ctx, int32_t mode, int32_t n_rows);
+
+    // The token whose logit is the unique, finite largest of output i, with no NaN in the row (ggml_argmax_strict code
+    // >= 0) when llama_set_ids_readback is on and the row has a code; LLAMA_TOKEN_NULL otherwise (the caller then reads
+    // the logits). Synchronizes like llama_get_logits_ith.
+    LLAMA_API llama_token llama_get_argmax_ith(struct llama_context * ctx, int32_t i);
 
     //
     // backend sampling API [EXPERIMENTAL]
