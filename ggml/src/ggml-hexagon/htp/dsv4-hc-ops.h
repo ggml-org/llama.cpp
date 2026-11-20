@@ -69,9 +69,34 @@ static_assert(sizeof(struct htp_dsv4_hc_post_kernel_params) <= 128, "htp_dsv4_hc
 _Static_assert(sizeof(struct htp_dsv4_hc_post_kernel_params) <= 128, "htp_dsv4_hc_post_kernel_params is too large for kernel_params blob");
 #endif
 
+#define HTP_DSV4_HC_COMB_LANES 32   // tokens per HVX block
+#define HTP_DSV4_HC_COMB_BLOCK_SIZE (HTP_DSV4_HC_COMB_LANES * 16 * 4)  // 32 tokens x 16 comb floats
+#define HTP_DSV4_HC_COMB_VTCM_PER_HVX (2 * 2 * HTP_DSV4_HC_COMB_BLOCK_SIZE)  // 2 slots of in + out
+
+enum htp_dsv4_hc_comb_kernel_type {
+    HTP_DSV4_HC_COMB_KERNEL_SCALAR = 0,
+    HTP_DSV4_HC_COMB_KERNEL_HVX    = 1,
+};
+
+struct htp_dsv4_hc_comb_kernel_params {
+    uint32_t kernel_type;
+    uint32_t n_hvx;
+    uint32_t n_blocks;        // ceil(n_tokens / HTP_DSV4_HC_COMB_LANES)
+    uint32_t blocks_per_hvx;
+    uint32_t vtcm_size;
+    struct fastdiv_values div_n_hvx;
+};
+
+#if defined(__cplusplus)
+static_assert(sizeof(struct htp_dsv4_hc_comb_kernel_params) <= 128, "htp_dsv4_hc_comb_kernel_params is too large for kernel_params blob");
+#else
+_Static_assert(sizeof(struct htp_dsv4_hc_comb_kernel_params) <= 128, "htp_dsv4_hc_comb_kernel_params is too large for kernel_params blob");
+#endif
+
 struct htp_ops_context;
 
 int op_dsv4_hc_pre(struct htp_ops_context * octx);
 int op_dsv4_hc_post(struct htp_ops_context * octx);
+int op_dsv4_hc_comb(struct htp_ops_context * octx);
 
 #endif // HTP_DSV4_HC_OPS_H
