@@ -221,14 +221,14 @@ void main() {
                     [[unroll]] for (uint32_t it = 0; it < mask_iters; ++it) {
                         const uint32_t c = (it * WorkGroupSize + tid) % Bc;
                         const uint32_t r = (it * WorkGroupSize + tid) / Bc;
-                        uint32_t kcol, bq, bh;
-                        const bool kv_active = fa_kv_index(j * Bc + c, kcol);
-                        mact[it] = it * WorkGroupSize + tid < Bc * Br && kv_active && (!nem1_bounds_check || i * Br + r < p.nem1);
+                        uint32_t mcol, bq, bh;
+                        const bool m_active = fa_mask_index(j * Bc + c, mcol);
+                        mact[it] = it * WorkGroupSize + tid < Bc * Br && m_active && (!nem1_bounds_check || i * Br + r < p.nem1);
                         bact[it] = fa_bias_row(r, bq, bh) && mact[it];
                         const uint32_t m_row = GQA_TOK > 1 ? min(row_tok(r), p.nem1 - 1) * KV : (i * Br + r) * m_stride;
-                        mv[it] = FLOAT_TYPE(data_m[mact[it] && !mask_zero ? m_offset + m_row + kcol : 0]);
+                        mv[it] = FLOAT_TYPE(data_m[mact[it] && !mask_zero ? m_offset + m_row + mcol : 0]);
                         bin_base[it] = (bq * p.neq2 + bh) * BiasBins;
-                        bin[it] = data_bias_idx[bact[it] ? bq * p.KV + kcol : 0];
+                        bin[it] = data_bias_idx[bact[it] ? bq * p.KV + mcol : 0];
                     }
                     [[unroll]] for (uint32_t it = 0; it < mask_iters; ++it) {
                         const float t = data_bias_table[bact[it] ? bin_base[it] + uint32_t(bin[it]) : 0];
@@ -243,11 +243,10 @@ void main() {
                     uint32_t c = (idx + tid) % Bc;
                     uint32_t r = (idx + tid) / Bc;
                     if (idx + tid < Bc * Br) {
-                        uint32_t kcol;
-                        bool kv_active = fa_kv_index(j * Bc + c, kcol);
-                        if (kv_active && (!nem1_bounds_check || i * Br + r < p.nem1)) {
+                        uint32_t mcol;
+                        if (fa_mask_index(j * Bc + c, mcol) && (!nem1_bounds_check || i * Br + r < p.nem1)) {
                             const uint32_t m_row = GQA_TOK > 1 ? min(row_tok(r), p.nem1 - 1) * KV : (i * Br + r) * m_stride;
-                            FLOAT_TYPE m = USE_BIAS ? mb[idx / WorkGroupSize] : FLOAT_TYPE(data_m[m_offset + m_row + kcol]);
+                            FLOAT_TYPE m = USE_BIAS ? mb[idx / WorkGroupSize] : FLOAT_TYPE(data_m[m_offset + m_row + mcol]);
                             max_mask = max(max_mask, float(m));
                             masksh[c * masksh_stride + r] = m;
                         } else {
