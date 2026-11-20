@@ -4527,6 +4527,18 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         }
     }
 
+    // GDN-1: tiled prompt-batch gated delta net (16-wide subgroups, 256 invocations, ~25 KB shared memory)
+    if (device->subgroup_arithmetic && device->subgroup_size_control && device->subgroup_min_size <= 16u &&
+            device->subgroup_max_size >= 16u && device->subgroup_require_full_support &&
+            device->properties.limits.maxComputeSharedMemorySize >= 32768u) {
+        ggml_vk_create_pipeline(device, device->pipeline_gated_delta_net_tiled[0], "gated_delta_net_tiled_f32",
+            gated_delta_net_tiled_f32_len, gated_delta_net_tiled_f32_data, "main", 9,
+            sizeof(vk_op_gated_delta_net_push_constants), {1, 1, 16}, {}, 1, true, true, 16);
+        ggml_vk_create_pipeline(device, device->pipeline_gated_delta_net_tiled[1], "gated_delta_net_tiled_kda_f32",
+            gated_delta_net_tiled_kda_f32_len, gated_delta_net_tiled_kda_f32_data, "main", 9,
+            sizeof(vk_op_gated_delta_net_push_constants), {1, 1, 16}, {}, 1, true, true, 16);
+    }
+
     if (device->subgroup_arithmetic && device->subgroup_require_full_support) {
         ggml_vk_create_pipeline(device, device->pipeline_ssm_scan_f32_d128, "ssm_scan_128_f32", ssm_scan_subgroup_f32_len, ssm_scan_subgroup_f32_data, "main", 8, sizeof(vk_op_ssm_scan_push_constants), {1, 1, 1}, {128, device->subgroup_size}, 1, true, true);
         ggml_vk_create_pipeline(device, device->pipeline_ssm_scan_f32_d256, "ssm_scan_256_f32", ssm_scan_subgroup_f32_len, ssm_scan_subgroup_f32_data, "main", 8, sizeof(vk_op_ssm_scan_push_constants), {1, 1, 1}, {256, device->subgroup_size}, 1, true, true);
@@ -12458,6 +12470,28 @@ static const ggml_tensor * ggml_vk_gdn_wb_cpy(const ggml_cgraph * cgraph, int no
     return found;
 }
 
+// GDN-1: the tiled prompt-batch kernel (gated_delta_net_tiled.comp) for n_tokens >= GGML_VK_GDN_TILED_MIN (16).
+// GGML_VK_GDN_TILED_KDA (per-channel gate, GLM-5.3) / GGML_VK_GDN_TILED (scalar gate): 1 = on for any vendor whose
+// device allows 16-wide subgroups, 0 = off; unset = the default below (off; once on: Intel only).
+static constexpr bool GGML_VK_GDN_TILED_DEFAULT_ON = false;
+
+static bool ggml_vk_gdn_tiled_on(const vk_device & device, bool kda) {
+    static const int env[2] = {
+        [] { const char * e = getenv("GGML_VK_GDN_TILED");     return e ? atoi(e) : -1; }(),
+        [] { const char * e = getenv("GGML_VK_GDN_TILED_KDA"); return e ? atoi(e) : -1; }(),
+    };
+    const int m = env[kda ? 1 : 0];
+    if (m >= 0) {
+        return m > 0;
+    }
+    return GGML_VK_GDN_TILED_DEFAULT_ON && device->vendor_id == VK_VENDOR_ID_INTEL;
+}
+
+static uint32_t ggml_vk_gdn_tiled_min() {
+    static const uint32_t n = [] { const char * e = getenv("GGML_VK_GDN_TILED_MIN"); return e && atoi(e) > 0 ? (uint32_t) atoi(e) : 16u; }();
+    return n;
+}
+
 void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst) {
     const ggml_tensor * src_q     = dst->src[0];
     const ggml_tensor * src_v     = dst->src[2];
@@ -12477,6 +12511,13 @@ void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx, 
 
     vk_pipeline pipeline = ggml_vk_op_get_pipeline(ctx, dst->src[0], dst->src[1], dst->src[2], dst, dst->op);
     GGML_ASSERT(pipeline != nullptr);
+    {   // GDN-1: tiled kernel for prompt batches (same bindings, push constants and dispatch size)
+        const bool kda = dst->src[3]->ne[0] == (int64_t) S_v;
+        const vk_pipeline & tiled = ctx->device->pipeline_gated_delta_net_tiled[kda ? 1 : 0];
+        if (S_v == 128 && n_tokens >= ggml_vk_gdn_tiled_min() && tiled != nullptr && ggml_vk_gdn_tiled_on(ctx->device, kda)) {
+            pipeline = tiled;
+        }
+    }
 
     ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
 

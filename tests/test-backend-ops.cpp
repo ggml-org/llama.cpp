@@ -5551,6 +5551,112 @@ struct test_gated_delta_net : public test_case {
     }
 };
 
+// GGML_OP_GATED_DELTA_NET as GLM-5.3 Flash builds it (src/models/delta-net-base.cpp, K > 1 or not): state
+// GET_ROWS(cache, ids) -> reshape -> GDN -> CPY of the last min(n_tokens, K) snapshots into a cache. On Vulkan this runs
+// the state gather (GET_ROWS skipped) and, when one slot is written, the slot-0 write-back (CPY skipped).
+struct test_gated_delta_net_glm : public test_case {
+    const int64_t head_count;
+    const int64_t head_size;
+    const int64_t n_seq_tokens;
+    const int64_t n_seqs;
+    const bool    kda;
+    const int64_t K;
+
+    ggml_tensor * cpy_node  = nullptr;
+    ggml_tensor * attn_node = nullptr;
+
+    std::string vars() override {
+        return VARS_TO_STR6(head_count, head_size, n_seq_tokens, n_seqs, kda, K);
+    }
+
+    test_gated_delta_net_glm(int64_t head_count = 64, int64_t head_size = 128, int64_t n_seq_tokens = 64,
+            int64_t n_seqs = 1, bool kda = true, int64_t K = 4)
+        : head_count(head_count), head_size(head_size), n_seq_tokens(n_seq_tokens), n_seqs(n_seqs), kda(kda), K(K) {}
+
+    int64_t n_rows() const { return 2 * n_seqs + 1; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const ggml_type type = GGML_TYPE_F32;
+        const int64_t S_v = head_size;
+        const int64_t H_v = head_count;
+        const int64_t D   = S_v * S_v * H_v;
+        const int64_t n_written = std::min<int64_t>(n_seq_tokens, K);
+
+        ggml_tensor * q = ggml_new_tensor_4d(ctx, type, S_v, H_v, n_seq_tokens, n_seqs);
+        ggml_tensor * k = ggml_new_tensor_4d(ctx, type, S_v, H_v, n_seq_tokens, n_seqs);
+        ggml_tensor * v = ggml_new_tensor_4d(ctx, type, S_v, H_v, n_seq_tokens, n_seqs);
+        ggml_set_name(q, "q");
+        ggml_set_name(k, "k");
+        ggml_set_name(v, "v");
+        ggml_tensor * g    = ggml_new_tensor_4d(ctx, type, kda ? S_v : 1, H_v, n_seq_tokens, n_seqs);
+        ggml_tensor * beta = ggml_new_tensor_4d(ctx, type, 1, H_v, n_seq_tokens, n_seqs);
+        ggml_set_name(g,    "g");
+        ggml_set_name(beta, "beta");
+
+        ggml_tensor * cache_in = ggml_new_tensor_2d(ctx, type, D, n_rows());
+        ggml_tensor * ids      = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_seqs);
+        ggml_set_name(cache_in, "cache_in");
+        ggml_set_name(ids,      "ids");
+        ggml_tensor * state = ggml_get_rows(ctx, cache_in, ids);
+        state = ggml_reshape_4d(ctx, state, S_v, S_v, H_v, n_seqs);
+
+        q = ggml_l2_norm(ctx, q, 1e-6f);
+        k = ggml_l2_norm(ctx, k, 1e-6f);
+
+        ggml_tensor * gdn_out = ggml_gated_delta_net(ctx, q, k, v, g, beta, state, K);
+        ggml_set_name(gdn_out, "gdn_out");
+
+        ggml_tensor * attn = ggml_view_4d(ctx, gdn_out, S_v, H_v, n_seq_tokens, n_seqs,
+                ggml_row_size(gdn_out->type, S_v),
+                ggml_row_size(gdn_out->type, S_v * H_v),
+                ggml_row_size(gdn_out->type, S_v * H_v * n_seq_tokens), 0);
+        attn_node = ggml_cont(ctx, attn);
+        ggml_set_name(attn_node, "attn");
+
+        const int64_t attn_score_elems = S_v * H_v * n_seq_tokens * n_seqs;
+        ggml_tensor * src = ggml_view_3d(ctx, gdn_out, D, n_seqs, n_written,
+                ggml_row_size(gdn_out->type, D),
+                ggml_row_size(gdn_out->type, D * n_seqs),
+                ggml_row_size(gdn_out->type, attn_score_elems));
+        ggml_tensor * cache_out = ggml_new_tensor_3d(ctx, type, D, n_seqs, n_written);
+        ggml_set_name(cache_out, "cache_out");
+        cpy_node = ggml_cpy(ctx, src, cache_out);
+        ggml_set_name(cpy_node, "gdn_cache_cpy");
+
+        return ggml_add(ctx, ggml_sum(ctx, cpy_node), ggml_sum(ctx, attn_node));
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (ggml_is_view_op(t->op)) { continue; }
+            if (t->type == GGML_TYPE_I32) {
+                // distinct rows, not in sequence order
+                std::vector<int32_t> rows(n_seqs);
+                for (int64_t s = 0; s < n_seqs; s++) {
+                    rows[s] = (int32_t) (n_rows() - 1 - 2 * s);
+                }
+                ggml_backend_tensor_set(t, rows.data(), 0, rows.size() * sizeof(int32_t));
+            } else if (strcmp(t->name, "g") == 0) {
+                init_tensor_uniform(t, -5.0f, -1e-4f);   // GLM's gate lies in (gate_lower_bound = -5, 0)
+            } else if (strcmp(t->name, "beta") == 0) {
+                init_tensor_uniform(t, 0.0f, 1.0f);
+            } else if (strcmp(t->name, "v") == 0) {
+                init_tensor_uniform(t, -0.3f, 5.0f);
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "GATED_DELTA_NET_GLM";
+    }
+
+    bool run_whole_graph() override { return true; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return { attn_node, cpy_node }; }
+};
+
 // GGML_OP_GATED_DELTA_NET + GGML_OP_CPY (recurrent cache fusion)
 struct test_gated_delta_net_cache_fusion : public test_case {
     const ggml_type type;
@@ -14139,6 +14245,32 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 64,   4, 2, 1, false, true,  /*K=*/4));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 8, 32,   4, 2, 2, false, true,  /*K=*/4));
 
+    // GLM-5.3 Flash (GDN-1): 64 heads, S_V 128, per-channel gate, K = n_rs_seq + 1 (MTP draft 3 -> 4; 2 -> 3; none -> 1).
+    // n_tokens >= 16 take the tiled kernel on Vulkan when GGML_VK_GDN_TILED_KDA=1; 1 and 4 stay on gated_delta_net.comp.
+    for (int64_t n_seqs : {1, 2}) {
+        for (int64_t n_tok : {1, 4, 64, 1024, 2048}) {
+            test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 64, 128, n_tok, n_seqs, 1, false, true, /*K=*/4));
+        }
+    }
+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 64, 128,   16, 1, 1, false, true, /*K=*/4));
+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 64, 128,   33, 2, 1, false, true, /*K=*/3));
+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 64, 128, 1000, 1, 1, false, true, /*K=*/3));
+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 64, 128,   64, 1, 1, false, true, /*K=*/1));
+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 64, 128, 1024, 2, 1, false, true, /*K=*/1));
+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 64, 128,   64, 2, 1, true,  true, /*K=*/4));
+    // the same with the scalar gate (GGML_VK_GDN_TILED=1)
+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 64, 128,   64, 2, 1, false, false, /*K=*/4));
+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 64, 128, 1024, 1, 1, false, false, /*K=*/1));
+    // GLM's graph: gathered state, snapshots copied to the cache (K = 1: slot-0 write-back)
+    for (int64_t n_seqs : {1, 2}) {
+        for (int64_t n_tok : {1, 4, 64, 1024}) {
+            test_cases.emplace_back(new test_gated_delta_net_glm(64, 128, n_tok, n_seqs, true, 4));
+            test_cases.emplace_back(new test_gated_delta_net_glm(64, 128, n_tok, n_seqs, true, 1));
+        }
+    }
+    test_cases.emplace_back(new test_gated_delta_net_glm(64, 128, 2048, 1, true,  4));
+    test_cases.emplace_back(new test_gated_delta_net_glm(64, 128,  100, 2, false, 1));
+
     // gdn + cache cpy fusion (K > 1)
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 32,   2, 1, 2));
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 64,   4, 1, 2));
@@ -14949,6 +15081,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 128, 512, 1));  // 4h PP-512
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 128, 1024, 1)); // 4h PP-1024
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 128, 64, 1, 1, false, true)); // KDA PP-64
+    // GLM-5.3 Flash (GDN-1): 64 heads, per-channel gate, K = 4 snapshots
+    for (int64_t n_tok : {1, 4, 64, 1024, 2048}) {
+        test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 64, 128, n_tok, 1, 1, false, true, /*K=*/4));
+    }
+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 64, 128, 1024, 2, 1, false, true, /*K=*/4));
 
     // G12: GLM-5.3 dense Q6_K projections by batch width (decode, small verifies, edit verifies)
     for (int64_t nb : {1, 2, 3, 4, 6, 8, 9, 12, 16, 17, 24, 25, 32, 33, 48, 64, 65, 129, 256, 512, 2048}) {
