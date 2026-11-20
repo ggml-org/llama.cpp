@@ -63,6 +63,12 @@ struct llama_context {
 
     void synchronize();
 
+    // gen-overlap r2: lanes (llama_set_lanes / llama_set_lane) and direct backend mode (llama_set_backend_direct)
+    bool set_lanes(int32_t n_lanes);
+    bool set_lane(int32_t lane);
+    int32_t get_lane() const { return lane_cur; }
+    void set_backend_direct(bool direct);
+
     const llama_model   & get_model()   const;
     const llama_cparams & get_cparams() const;
 
@@ -535,6 +541,47 @@ private:
 
     // keep copies of the per-sequence memory on the device
     std::map<llama_seq_id, llama_memory_buffers> mem_storage;
+
+    // gen-overlap r2: the per-lane part of the context (host outputs and h_nextn device rows), swapped with the members
+    // above when the active lane changes; lanes[lane_cur] is empty while lane_cur is active
+    struct lane_state {
+        ggml_backend_buffer_ptr         buf_output;
+        buffer_view<float>              logits     = {nullptr, 0};
+        buffer_view<float>              embd       = {nullptr, 0};
+        buffer_view<float>              embd_nextn = {nullptr, 0};
+        std::vector<buffer_view<float>> embd_layer_inp;
+        std::vector<int32_t>            embd_batch_idxs;
+        buffer_view<float>              s_logits     = {nullptr, 0};
+        buffer_view<llama_token>        s_sampled    = {nullptr, 0};
+        buffer_view<float>              s_probs      = {nullptr, 0};
+        buffer_view<llama_token>        s_candidates = {nullptr, 0};
+        std::vector<uint32_t>           s_logits_count, s_probs_count, s_candidates_count;
+        uint32_t                        n_outputs = 0;
+        std::vector<int32_t>            output_ids;
+        std::vector<swap_info>          output_swaps;
+        ggml_context_ptr                ctx_h_nextn_dev;
+        ggml_backend_buffer_ptr         buf_h_nextn_dev;
+        ggml_tensor *                   h_nextn_dev = nullptr;
+        ggml_backend_event_ptr          ev_h_nextn_written;
+        ggml_backend_event_ptr          ev_h_nextn_read;
+        bool                            ev_h_nextn_written_recorded = false;
+        bool                            ev_h_nextn_read_recorded    = false;
+        int64_t                         n_queued_tokens    = 0;
+        int64_t                         t_compute_start_us = 0;
+    };
+    std::vector<lane_state> lanes;  // empty = lanes not in use
+    int32_t                 lane_cur = 0;
+    void lane_swap(lane_state & l);
+    void lane_set_tag(int32_t tag);
+
+    // gen-overlap r2: device work of this context on the calling thread (llama_set_backend_direct)
+    bool backend_direct = false;
+    std::vector<void (*)(bool)> direct_fns;
+    struct direct_scope {
+        const llama_context * c;
+        explicit direct_scope(const llama_context * c) : c(c) { if (c->backend_direct) { for (auto f : c->direct_fns) f(true);  } }
+        ~direct_scope()                                       { if (c->backend_direct) { for (auto f : c->direct_fns) f(false); } }
+    };
 
     bool has_evaluated_once = false;
 

@@ -1137,6 +1137,22 @@ extern "C" {
     // and is not necessary to call it explicitly in most cases
     LLAMA_API void llama_synchronize(struct llama_context * ctx);
 
+    // gen-overlap r2 (LLAMA_SRV_STAGGER, 20 Nov 2026) [EXPERIMENTAL]: lanes = several decodes of ONE context in flight
+    // at once, on different sequences. Each lane has its own host output buffers (logits, embeddings, output ids) and
+    // its own h_nextn device rows; the memory (KV / recurrent cache) and the scheduler with its compute buffers are
+    // shared (safe only with GGML_SCHED_ORDERED + GGML_SYCL_WORKER, where every card runs its jobs in call order).
+    // With GGML_SYCL_SYNC_OWN=1 llama_synchronize() then waits only for the active lane's work.
+    // llama_set_lanes(ctx, n) creates lanes 1 .. n-1 (lane 0 = the context as it was); llama_set_lane(ctx, k) makes
+    // lane k active for every following call (decode, logits, synchronize, ...). Returns false if not possible.
+    LLAMA_API bool llama_set_lanes(struct llama_context * ctx, int32_t n_lanes);
+    LLAMA_API bool llama_set_lane (struct llama_context * ctx, int32_t lane);
+    LLAMA_API int32_t llama_get_lane(const struct llama_context * ctx);
+
+    // gen-overlap r2: run this context's device work on the calling thread instead of the per-card worker queues
+    // (backends that support it: SYCL "ggml_backend_set_direct"); used for the MTP draft context so that its small
+    // graphs do not wait behind other conversations' queued verify work. [EXPERIMENTAL]
+    LLAMA_API void llama_set_backend_direct(struct llama_context * ctx, bool direct);
+
     // opt-in host-side timing of decode() phases (env LLAMA_HOST_TIMING=1; off: nothing is timed)
     // the values are cumulative since the context was made, in microseconds (counts for the N_ fields)
     enum llama_host_timing_field {

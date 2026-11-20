@@ -19,6 +19,7 @@
 #include "llama.h"
 
 #include <algorithm>
+#include <optional>
 #include <cinttypes>
 #include <cmath>
 #include <cstring>
@@ -1124,6 +1125,7 @@ void llama_context::synchronize() {
         // waits inside decode() are counted in the phase they happen in
         const bool ht_sync_on = llama_host_timing_on() && !ht_in_decode;
         llama_ht_scope ht_sync(ht_sync_on ? &ht_us[LLAMA_HOST_TIMING_SYNC] : nullptr);
+        direct_scope dsc(this); // gen-overlap r2: no-op unless llama_set_backend_direct
         if (ht_sync_on && ev_ht_out_recorded) {
             // split the wait at the marker recorded before the last logits read-back: the part before it is device
             // work still in flight, the part after it is the read-back (and anything queued after it)
@@ -2915,6 +2917,13 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         ggml_backend_event_wait(h_nextn_backend, ev_h_nextn_read.get());
     }
 
+    // gen-overlap r2 (llama_set_backend_direct): from here to the end of the ubatch loop the device work of this
+    // context runs on the calling thread (the waits on the source contexts above stay on the worker path)
+    std::optional<direct_scope> dsc;
+    if (backend_direct) {
+        dsc.emplace(this);
+    }
+
     // G8 lockstep: the loop body in three pieces (count the outputs, failure cleanup, output reads), so that two small
     // ubatches can be prepared one after the other, computed split by split, and read in order
     const auto ls_count = [&](const llama_ubatch & ubatch) {
@@ -3220,6 +3229,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
         ls_more = mctx->next();
     }
+
+    // gen-overlap r2: the direct scope (if any) also covers the event records below: in direct mode they are barriers
+    // on the queue (ggml_backend_sycl_event_record drops the worker position of the event)
 
     if (layer_inp_dev && ev_layer_inp_written) {
         ggml_backend_event_record(ev_layer_inp_written.get(), layer_inp_backend);
@@ -4842,6 +4854,7 @@ size_t llama_context::state_read_data(llama_io_read_i & io) {
 }
 
 size_t llama_context::state_seq_write_data(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
+    direct_scope dsc(this); // gen-overlap r2
     if (memory) {
         memory->state_write(io, seq_id, flags);
     }
@@ -4850,6 +4863,7 @@ size_t llama_context::state_seq_write_data(llama_io_write_i & io, llama_seq_id s
 }
 
 size_t llama_context::state_seq_read_data(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
+    direct_scope dsc(this); // gen-overlap r2
     if (memory) {
         memory->state_read(io, seq_id, flags);
     }
@@ -5428,6 +5442,144 @@ bool llama_get_causal_attn(const llama_context * ctx) {
 
 void llama_synchronize(llama_context * ctx) {
     ctx->synchronize();
+}
+
+//
+// gen-overlap r2 (LLAMA_SRV_STAGGER, 20 Nov 2026): lanes and direct backend mode
+//
+// A lane is a second (third, ...) set of the per-decode host state of this context: the output buffer with its views
+// and the output id mapping, and the h_nextn device rows (the MTP drafter reads the rows of the lane's last verify).
+// The memory module, the scheduler and its compute buffers are shared by all lanes. That is safe when every device runs
+// the work that touches its memory in call order (GGML_SCHED_ORDERED + GGML_SYCL_WORKER, as for the pipelined prompt
+// batches): a later lane's graph on card k runs after the earlier lane's graph on card k and after the read job that
+// copies its output to card k+1. A lane switch therefore invalidates graph reuse (the scheduler's splits belong to the
+// last allocated graph) and tells the backends the lane number as their sync tag (GGML_SYCL_SYNC_OWN), so that
+// synchronize() waits for the active lane's jobs only.
+
+void llama_context::lane_swap(lane_state & l) {
+    std::swap(buf_output,      l.buf_output);
+    std::swap(logits,          l.logits);
+    std::swap(embd,            l.embd);
+    std::swap(embd_nextn,      l.embd_nextn);
+    std::swap(embd_layer_inp,  l.embd_layer_inp);
+    std::swap(embd_batch_idxs, l.embd_batch_idxs);
+    std::swap(sampling.logits,           l.s_logits);
+    std::swap(sampling.sampled,          l.s_sampled);
+    std::swap(sampling.probs,            l.s_probs);
+    std::swap(sampling.candidates,       l.s_candidates);
+    std::swap(sampling.logits_count,     l.s_logits_count);
+    std::swap(sampling.probs_count,      l.s_probs_count);
+    std::swap(sampling.candidates_count, l.s_candidates_count);
+    std::swap(n_outputs,       l.n_outputs);
+    std::swap(output_ids,      l.output_ids);
+    std::swap(output_swaps,    l.output_swaps);
+    std::swap(ctx_h_nextn_dev, l.ctx_h_nextn_dev);
+    std::swap(buf_h_nextn_dev, l.buf_h_nextn_dev);
+    std::swap(h_nextn_dev,     l.h_nextn_dev);
+    std::swap(ev_h_nextn_written, l.ev_h_nextn_written);
+    std::swap(ev_h_nextn_read,    l.ev_h_nextn_read);
+    std::swap(ev_h_nextn_written_recorded, l.ev_h_nextn_written_recorded);
+    std::swap(ev_h_nextn_read_recorded,    l.ev_h_nextn_read_recorded);
+    std::swap(n_queued_tokens,    l.n_queued_tokens);
+    std::swap(t_compute_start_us, l.t_compute_start_us);
+}
+
+void llama_context::lane_set_tag(int32_t tag) {
+    std::vector<void (*)(int)> done;
+    for (const auto & backend : backends) {
+        ggml_backend_dev_t dev = ggml_backend_get_device(backend.get());
+        ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+        if (reg == nullptr) {
+            continue;
+        }
+        auto * fn = (void (*)(int)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_set_sync_tag");
+        if (fn && std::find(done.begin(), done.end(), fn) == done.end()) {
+            fn(tag);
+            done.push_back(fn);
+        }
+    }
+}
+
+bool llama_context::set_lanes(int32_t n_lanes) {
+    if (n_lanes < 1 || !lanes.empty() || cparams.pipeline_parallel || layer_inp_dev != nullptr || sched_alt) {
+        LLAMA_LOG_WARN("%s: lanes not available (n_lanes = %d, existing = %zu, pipeline_parallel = %d, layer input buffer = %d, lockstep = %d)\n",
+                __func__, n_lanes, lanes.size(), (int) cparams.pipeline_parallel, (int) (layer_inp_dev != nullptr), (int) (bool) sched_alt);
+        return false;
+    }
+    if (n_lanes == 1) {
+        return true;
+    }
+    synchronize();
+    lanes.resize(n_lanes);
+    lane_cur = 0;
+    const bool nextn_dev = cparams.embeddings_nextn_dev && h_nextn_dev != nullptr;
+    for (int32_t k = 1; k < n_lanes; k++) {
+        // lane k starts empty: its output buffer is allocated by its first decode (output_reserve)
+        lanes[k].embd_layer_inp.assign(embd_layer_inp.size(), buffer_view<float>{nullptr, 0});
+        if (nextn_dev) {
+            set_lane(k);
+            const bool ok = h_nextn_dev_alloc() && cparams.embeddings_nextn_dev;
+            set_lane(0);
+            if (!ok) {
+                LLAMA_LOG_ERROR("%s: lane %d: the h_nextn device rows could not be allocated\n", __func__, k);
+                return false;
+            }
+        }
+    }
+    LLAMA_LOG_INFO("%s: %d lanes (memory and compute buffers shared; per lane: outputs%s)\n", __func__, n_lanes,
+            nextn_dev ? " + h_nextn device rows" : "");
+    return true;
+}
+
+bool llama_context::set_lane(int32_t lane) {
+    if (lanes.empty()) {
+        return lane == 0;
+    }
+    if (lane < 0 || lane >= (int32_t) lanes.size()) {
+        return false;
+    }
+    if (lane == lane_cur) {
+        return true;
+    }
+    lane_swap(lanes[lane_cur]); // the active state goes to its own entry
+    lane_swap(lanes[lane]);     // and the new lane's state comes in
+    lane_cur = lane;
+    gf_res_prev_active = nullptr; // the scheduler's splits belong to the last allocated graph: no reuse across lanes
+    lane_set_tag(lane);
+    return true;
+}
+
+void llama_context::set_backend_direct(bool direct) {
+    synchronize();
+    direct_fns.clear();
+    if (direct) {
+        for (const auto & backend : backends) {
+            ggml_backend_dev_t dev = ggml_backend_get_device(backend.get());
+            ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+            auto * fn = reg ? (void (*)(bool)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_set_direct") : nullptr;
+            if (fn && std::find(direct_fns.begin(), direct_fns.end(), fn) == direct_fns.end()) {
+                direct_fns.push_back(fn);
+            }
+        }
+    }
+    backend_direct = direct && !direct_fns.empty();
+    LLAMA_LOG_INFO("%s: direct backend mode %s (%zu registries)\n", __func__, backend_direct ? "on" : "off", direct_fns.size());
+}
+
+bool llama_set_lanes(llama_context * ctx, int32_t n_lanes) {
+    return ctx->set_lanes(n_lanes);
+}
+
+bool llama_set_lane(llama_context * ctx, int32_t lane) {
+    return ctx->set_lane(lane);
+}
+
+int32_t llama_get_lane(const llama_context * ctx) {
+    return ctx->get_lane();
+}
+
+void llama_set_backend_direct(llama_context * ctx, bool direct) {
+    ctx->set_backend_direct(direct);
 }
 
 //

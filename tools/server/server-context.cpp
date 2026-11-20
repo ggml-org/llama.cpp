@@ -89,6 +89,13 @@ enum srv_ht_field {
     SRV_HT_N_IDS_ROWS,         // LLAMA_SRV_SPEC_IDS_ONLY=1: fast rows decided by the device argmax code (no logits read)
     SRV_HT_N_IDS_CHECK,        //   =2: rows whose device code was compared with the token taken
     SRV_HT_N_IDS_TOKDIFF,      //   =2: rows where they differ
+    SRV_HT_N_STG_QUEUED,       // LLAMA_SRV_STAGGER: verify steps queued as a slot's own decode (own lane)
+    SRV_HT_STG_WAIT,           //   time waiting for a staggered step's result (llama_synchronize on its lane)
+    SRV_HT_N_STG_SHARED,       //   loop iterations on the shared batch while the switch is on (fallback), by reason:
+    SRV_HT_N_STG_FB_PROMPT,    //     a slot reads a prompt / is not generating
+    SRV_HT_N_STG_FB_KIND,      //     a slot of another kind (child / parent task, audio, embedding input)
+    SRV_HT_N_STG_FB_ONE,       //     fewer generating slots than LLAMA_SRV_STAGGER_MIN
+    SRV_HT_N_STG_DRAIN,        //   in-flight steps collected before a shared-batch iteration
     SRV_HT_COUNT,
 };
 
@@ -125,6 +132,27 @@ static void srv_ht_tape_fallback(int32_t rc) {
         case -6: srv_ht_add(SRV_HT_N_TAPE_FB_CELL,  1); break;
         default: srv_ht_add(SRV_HT_N_TAPE_FB_GRAPH, 1); break;
     }
+}
+
+// LLAMA_SRV_STAGGER=1 (gen-overlap r2, 20 Nov 2026; off by default): while every busy slot is generating, each slot's
+// step (draft, verify decode, accept, tape) runs as its own decode on its own lane of the target context (llama_set_lane:
+// own output buffers and h_nextn rows, shared cache and compute buffers), and the server keeps one step per slot in
+// flight: it queues the step of every slot that has none, then collects the oldest. The three cards then work on
+// different slots' steps at once instead of passing one shared batch card by card. Needs GGML_SYCL_WORKER=1,
+// GGML_SCHED_ORDERED=1 and GGML_SYCL_SYNC_OWN=1. Any slot reading a prompt (or of another kind) sends the server back to
+// the shared batch for that iteration, after collecting what is in flight. LLAMA_SRV_STAGGER_MIN = generating slots
+// needed (default 2); LLAMA_SRV_STAGGER_DRAFT_DIRECT=0 keeps the draft context on the worker queues (default: direct).
+static bool srv_stagger_on() {
+    static const bool on = [] { const char * e = getenv("LLAMA_SRV_STAGGER"); return e != nullptr && atoi(e) != 0; }();
+    return on;
+}
+static int srv_stagger_min() {
+    static const int v = [] { const char * e = getenv("LLAMA_SRV_STAGGER_MIN"); return e ? std::max(1, atoi(e)) : 2; }();
+    return v;
+}
+static bool srv_stagger_draft_direct() {
+    static const bool on = [] { const char * e = getenv("LLAMA_SRV_STAGGER_DRAFT_DIRECT"); return e == nullptr || atoi(e) != 0; }();
+    return on;
 }
 
 // LLAMA_SRV_SPEC_TAPE: 0 (unset) = checkpoint restore + replay as before, 1 = tape rebuild, 2 = self-check (both paths
@@ -506,6 +534,8 @@ struct server_slot {
                 "tape %.1f ms: armed %.0f, rebuilt %.0f, fallbacks unsup %.0f alloc %.0f long %.0f rows %.0f cell %.0f graph %.0f, "
                 "checks %.0f (not bitwise %.0f, token differs %.0f) | device checkpoints %.0f (refused %.0f, restored %.0f, "
                 "check not bitwise %.0f) | greedy rows fast %.0f, slow %.0f | ids rows %.0f, checked %.0f (token differs %.0f)\n",
+                "stagger: own steps %.0f, wait %.1f ms, "
+                "shared iterations %.0f (prompt %.0f, kind %.0f, one slot %.0f), drained %.0f\n",
                 stats.t_gen_ms(),
                 s(SRV_HT_DRAFT)*ms, s(SRV_HT_CKPT_SAVE)*ms,
                 s(SRV_HT_N_CKPT_SAVE), s(SRV_HT_N_CKPT_SAVE) > 0 ? s(SRV_HT_CKPT_SAVE_BYTES)*mib/s(SRV_HT_N_CKPT_SAVE) : 0.0,
@@ -520,7 +550,9 @@ struct server_slot {
                 s(SRV_HT_N_TAPE_CHECK), s(SRV_HT_N_TAPE_CHECK_BAD), s(SRV_HT_N_TAPE_CHECK_TOKDIFF),
                 s(SRV_HT_N_DEVCKPT), s(SRV_HT_N_DEVCKPT_FB), s(SRV_HT_N_DEVCKPT_RESTORE), s(SRV_HT_N_DEVCKPT_CHECK_BAD),
                 s(SRV_HT_N_FAST_ROWS), s(SRV_HT_N_SLOW_ROWS),
-                s(SRV_HT_N_IDS_ROWS), s(SRV_HT_N_IDS_CHECK), s(SRV_HT_N_IDS_TOKDIFF));
+                s(SRV_HT_N_IDS_ROWS), s(SRV_HT_N_IDS_CHECK), s(SRV_HT_N_IDS_TOKDIFF),
+                s(SRV_HT_N_STG_QUEUED), s(SRV_HT_STG_WAIT)*ms, s(SRV_HT_N_STG_SHARED), s(SRV_HT_N_STG_FB_PROMPT),
+                s(SRV_HT_N_STG_FB_KIND), s(SRV_HT_N_STG_FB_ONE), s(SRV_HT_N_STG_DRAIN));
         SLT_INF(*this, "host-timing lib (ms): decode %.1f = prep %.1f + build %.1f (%.0f of %.0f ubatches) + inputs %.1f + compute %.1f "
                 "+ output %.1f (+ rest); sync outside decode %.1f | decodes %.0f, tokens %.0f, outputs %.0f "
                 "(server-wide: while other slots generate, their work is included)\n",
@@ -552,6 +584,11 @@ struct server_slot {
     int32_t n_ctx   = 0;  // context size per slot
     int32_t n_keep  = 0;
     int32_t i_batch = -1;
+
+    // LLAMA_SRV_STAGGER: this slot's step is queued on its lane and not collected yet; its rendered batch is kept here
+    bool         stg_inflight = false;
+    server_batch stg_batch;
+    std::function<void(server_slot &)> stg_on_release; // collects the step in flight before the slot is released
 
     // effective generation limit for the current task, -1 means unlimited
     int32_t n_predict_max = -1;
@@ -907,6 +944,11 @@ struct server_slot {
     }
 
     void release() {
+        if (stg_inflight && stg_on_release) {
+            // LLAMA_SRV_STAGGER: finish the step in flight first (accept, rollback), so that the cache and the prompt
+            // cache see a consistent state; it may release the slot itself
+            stg_on_release(*this);
+        }
         if (is_processing()) {
             GGML_ASSERT(task);
 
@@ -1344,6 +1386,12 @@ private:
     llama_context * ctx_tgt = nullptr;
 
     server_batch batch;
+
+    // LLAMA_SRV_STAGGER: on after a successful setup in load_model(); slots allowed in iterate() while one slot's step
+    // is built / collected (empty = all); slot ids with a step in flight, oldest first
+    bool              stg_ok = false;
+    std::vector<bool> stg_allow;
+    std::vector<int>  stg_order;
 
     llama_model   * model_dft = nullptr;
     llama_context * ctx_dft   = nullptr;
@@ -1883,6 +1931,33 @@ private:
             const int32_t n_batch = llama_n_batch(ctx_tgt);
             const int32_t n_embd  = llama_model_n_embd_inp(model_tgt);
             batch.init(ctx_tgt, std::max(n_batch, params_base.n_parallel), n_embd);
+
+            // LLAMA_SRV_STAGGER: one lane of the target context per slot, a batch per slot for its step in flight
+            if (srv_stagger_on()) {
+                const char * why = nullptr;
+                if (params_base.n_parallel < 2) {
+                    why = "fewer than two slots";
+                } else if (mctx != nullptr) {
+                    why = "multimodal projector loaded";
+                } else if (!llama_set_lanes(ctx_tgt, params_base.n_parallel)) {
+                    why = "the target context refused the lanes";
+                }
+                if (why) {
+                    SRV_WRN("LLAMA_SRV_STAGGER: off (%s)\n", why);
+                } else {
+                    for (auto & slot : slots) {
+                        slot.stg_batch.init(ctx_tgt, std::max(n_batch, params_base.n_parallel), n_embd);
+                        slot.stg_on_release = [this](server_slot & sl) { stg_collect(sl); };
+                    }
+                    if (ctx_dft && srv_stagger_draft_direct()) {
+                        llama_set_backend_direct(ctx_dft, true);
+                    }
+                    stg_ok = true;
+                    SRV_INF("LLAMA_SRV_STAGGER: on, %d lanes, at least %d generating slots, draft context %s\n",
+                            params_base.n_parallel, srv_stagger_min(),
+                            ctx_dft ? (srv_stagger_draft_direct() ? "direct (calling thread)" : "on the worker queues") : "none");
+                }
+            }
         }
 
         // decision requests rarely repeat a state, the prompt cache is opt-in for decision models
@@ -3726,6 +3801,10 @@ private:
     void iterate(std::vector<server_slot> & slots, std::function<void(server_slot &)> callback) {
         for (int pass = 0; pass < 2; ++pass) {
             for (auto & slot : slots) {
+                // LLAMA_SRV_STAGGER: while one slot's step is built or collected, the loop sees only that slot
+                if (!stg_allow.empty() && (slot.id < 0 || slot.id >= (int) stg_allow.size() || !stg_allow[slot.id])) {
+                    continue;
+                }
                 const bool is_child = slot.is_processing() && slot.task->is_child();
                 if (is_child != (pass == 1)) {
                     continue;
@@ -3897,6 +3976,19 @@ private:
                 task.id = queue_tasks.get_new_id();
                 queue_tasks.post(std::move(task));
             }
+        }
+
+        // LLAMA_SRV_STAGGER: every busy slot is generating -> staggered steps, else collect what is in flight and
+        // continue on the shared batch
+        if (stg_ok) {
+            if (stg_eligible()) {
+                stg_step();
+                return;
+            }
+            if (!stg_order.empty()) {
+                srv_ht_add(SRV_HT_N_STG_DRAIN, (int64_t) stg_order.size());
+            }
+            stg_drain();
         }
 
         try {
@@ -4076,6 +4168,180 @@ private:
                 }
             }
         });
+    }
+
+    // LLAMA_SRV_STAGGER --------------------------------------------------------------------------------------------
+
+    // true = this iteration runs staggered steps (counted otherwise, by reason)
+    bool stg_eligible() {
+        int n_gen = 0;
+        bool other = false;
+        bool kind  = false;
+        for (const auto & slot : slots) {
+            if (!slot.is_processing()) {
+                continue;
+            }
+            if (slot.state != SLOT_STATE_GENERATING) {
+                other = true;
+                continue;
+            }
+            if (!slot.task || slot.task->is_child() || slot.task->is_parent() || slot.audio_stream || !slot.inp_embd.empty() ||
+                slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME) {
+                kind = true;
+                continue;
+            }
+            n_gen++;
+        }
+        if (!other && !kind && n_gen >= srv_stagger_min()) {
+            return true;
+        }
+        if (n_gen + (other ? 1 : 0) + (kind ? 1 : 0) >= 2) {
+            // only iterations where staggering could have run count as fallbacks
+            srv_ht_add(SRV_HT_N_STG_SHARED, 1);
+            srv_ht_add(other ? SRV_HT_N_STG_FB_PROMPT : kind ? SRV_HT_N_STG_FB_KIND : SRV_HT_N_STG_FB_ONE, 1);
+        }
+        return false;
+    }
+
+    // one staggered iteration: queue a step for every generating slot that has none in flight, collect the oldest
+    void stg_step() {
+        for (auto & slot : slots) {
+            if (slot.state == SLOT_STATE_GENERATING && !slot.stg_inflight) {
+                stg_queue(slot);
+            }
+        }
+        if (!stg_order.empty()) {
+            stg_collect(slots[stg_order.front()]);
+        }
+    }
+
+    // build this slot's step with the normal code (pre_decode restricted to the slot) and queue it on its lane
+    void stg_queue(server_slot & slot) {
+        llama_set_lane(ctx_tgt, slot.id);
+
+        stg_allow.assign(slots.size(), false);
+        stg_allow[slot.id] = true;
+        try {
+            scoped_timer t(t_pre_decode, n_pre_decode);
+            pre_decode();
+        } catch (const std::exception & e) {
+            stg_allow.clear();
+            SRV_ERR("pre_decode() failed (stagger): %s\n", e.what());
+            abort_all_slots("pre_decode() failed: " + std::string(e.what()));
+            return;
+        }
+        stg_allow.clear();
+
+        if (batch.size() == 0) {
+            return; // the slot was released or has nothing to decode
+        }
+        if (batch.size() > llama_n_batch(ctx_tgt)) {
+            // a generation step is 1 + draft tokens (<= 256 with n-gram drafts), far below -b: not expected
+            SLT_ERR(slot, "stagger: step of %d tokens > n_batch %d\n", batch.size(), llama_n_batch(ctx_tgt));
+            batch.clear();
+            send_error(slot, "step larger than the batch size", ERROR_TYPE_SERVER);
+            slot.release();
+            return;
+        }
+
+        if (batch.slot_batched) {
+            common_set_adapter_lora(ctx_tgt, batch.slot_batched->lora);
+            llama_set_embeddings(ctx_tgt, batch.slot_batched->need_embd());
+        }
+
+        const int32_t n_tokens = batch.size();
+        batch.render(0, n_tokens);
+        metrics_pre_decode();
+
+        int ret = 0;
+        {
+            srv_ht_scope ht_decode(SRV_HT_DECODE);
+            ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+        }
+        if (ret != 0) {
+            SLT_ERR(slot, "stagger: decode of the step failed (ret = %d, %d tokens)\n", ret, n_tokens);
+            batch.clear();
+            send_error(slot, "decode failed", ERROR_TYPE_SERVER);
+            slot.release();
+            return;
+        }
+
+        // the slot keeps its rendered batch until its step is collected; the shared batch stays empty meanwhile
+        std::swap(batch, slot.stg_batch);
+        batch.clear();
+        slot.stg_inflight = true;
+        stg_order.push_back(slot.id);
+        srv_ht_add(SRV_HT_N_STG_QUEUED, 1);
+    }
+
+    // wait for this slot's step (its lane only, GGML_SYCL_SYNC_OWN), then the normal post-decode work for this slot
+    void stg_collect(server_slot & slot) {
+        if (!slot.stg_inflight) {
+            return;
+        }
+        slot.stg_inflight = false;
+        stg_order.erase(std::remove(stg_order.begin(), stg_order.end(), slot.id), stg_order.end());
+
+        llama_set_lane(ctx_tgt, slot.id);
+        std::swap(batch, slot.stg_batch); // batch = this slot's step, rendered at offset 0
+
+        const int32_t n_tokens = batch.size();
+        bool has_output = false;
+        for (const auto & t : batch.tokens) {
+            has_output |= t.output;
+        }
+        {
+            srv_ht_scope ht_wait(SRV_HT_STG_WAIT);
+            srv_ht_scope ht_sync(SRV_HT_SYNC);
+            if (has_output) {
+                llama_synchronize(ctx_tgt);
+            }
+        }
+        metrics_post_decode(0, n_tokens, has_output);
+
+        bool ok = true;
+        if (spec && slot.is_processing()) {
+            srv_ht_scope ht_spp(SRV_HT_SPEC_PROCESS);
+            ok = common_speculative_process(spec.get(), batch.view);
+        }
+        if (!ok) {
+            SLT_ERR(slot, "%s", "stagger: failed to process speculative batch\n");
+            std::swap(batch, slot.stg_batch);
+            batch.clear();
+            slot.stg_batch.clear();
+            send_error(slot, "failed to process speculative batch", ERROR_TYPE_SERVER);
+            slot.release();
+            return;
+        }
+
+        if (slot.is_processing()) {
+            stg_allow.assign(slots.size(), false);
+            stg_allow[slot.id] = true;
+            try {
+                scoped_timer t(t_post_decode, n_post_decode);
+                post_decode(n_tokens, 0);
+            } catch (const std::exception & e) {
+                SRV_ERR("post_decode() failed (stagger): %s\n", e.what());
+                stg_allow.clear();
+                std::swap(batch, slot.stg_batch);
+                batch.clear();
+                slot.stg_batch.clear();
+                abort_all_slots("post_decode() failed: " + std::string(e.what()));
+                return;
+            }
+            stg_allow.clear();
+        }
+
+        std::swap(batch, slot.stg_batch); // the shared batch (empty) back
+        slot.stg_batch.clear();
+    }
+
+    // collect every step in flight, oldest first, and return the target context to lane 0 for the shared batch
+    void stg_drain() {
+        while (!stg_order.empty()) {
+            stg_collect(slots[stg_order.front()]);
+        }
+        llama_set_lane(ctx_tgt, 0);
     }
 
     void pre_decode() {
