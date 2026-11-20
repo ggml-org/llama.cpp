@@ -2793,6 +2793,19 @@ struct llama_model_clef : public llama_model_qwen35 {
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
 };
 
+class llama_memory_recurrent;
+
+// speculative tape rebuild (opt-in, llama_spec_tape_rebuild): the graph that runs the recurrent layers of a qwen4exp
+// model over tape rows 0..n_keep-1 of seq and writes the state after them into plane 0 of its cell (qwen4exp.cpp);
+// nullptr if the tape does not cover the rows or a layer has a shape it does not handle
+ggml_cgraph * llama_qwen4exp_tape_rebuild_graph(
+        ggml_context                 * ctx0,
+        const llama_model            & model,
+        const llama_memory_recurrent & mem,
+        llama_seq_id                   seq,
+        uint32_t                       cell,
+        uint32_t                       n_keep);
+
 struct llama_model_qwen4exp : public llama_model_base {
     llama_model_qwen4exp(const struct llama_model_params & params) : llama_model_base(params) {}
 

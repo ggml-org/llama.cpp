@@ -1141,6 +1141,32 @@ extern "C" {
     // copies min(n, LLAMA_HOST_TIMING_COUNT) values into out; returns false (and copies nothing) if LLAMA_HOST_TIMING is unset
     LLAMA_API bool llama_host_timing_get(const struct llama_context * ctx, int64_t * out, int32_t n);
 
+    // opt-in speculative tape (qwen4exp recurrent layers; the server uses it with LLAMA_SRV_SPEC_TAPE): while a long
+    // draft is verified, the inputs of every recurrent layer are copied into a per-sequence tape; after a partial
+    // acceptance, with the pre-batch recurrent state restored (checkpoint), llama_spec_tape_rebuild runs only the
+    // recurrent layers over the first n_keep batch rows instead of decoding them again.
+    // Return codes: 0 = done; < 0 = not done, the caller keeps its restore + replay path:
+    //   -1 unsupported model / memory, -2 tape allocation failed (permanent), -3 more rows than the tape holds,
+    //   -4 not armed, -5 rows missing or out of order, -6 the state cell cannot be rebuilt in place, -7 graph failed
+    // Unused (never armed): nothing is allocated and no graph changes.
+
+    // arm the tape of seq_id for the next decode(s): batch row r of the sequence is at position pos0 + r, n_rows rows;
+    // the tape is allocated on the first call with rows_max rows per sequence (on the devices of the layers)
+    LLAMA_API int32_t llama_spec_tape_arm(struct llama_context * ctx, llama_seq_id seq_id, llama_pos pos0, int32_t n_rows, int32_t rows_max);
+    LLAMA_API void    llama_spec_tape_disarm(struct llama_context * ctx, llama_seq_id seq_id);
+
+    // the recurrent state of seq_id must be the one right before row 0 (pos0 - 1); afterwards it is the state after row
+    // n_keep - 1 (position pos0 + n_keep - 1), rollback snapshots cleared; the attention cells are not touched (seq_rm
+    // the rejected rows as usual). keep_armed: leave the tape armed (to rebuild again, self-check)
+    LLAMA_API int32_t llama_spec_tape_rebuild(struct llama_context * ctx, llama_seq_id seq_id, int32_t n_keep, bool keep_armed);
+
+    // copy the recurrent rows of seq_id at rollback plane `plane` (0 = current) into dst; returns the byte count
+    // (dst == NULL: only the size), 0 if not available
+    LLAMA_API size_t  llama_spec_tape_read_state(struct llama_context * ctx, llama_seq_id seq_id, int32_t plane, uint8_t * dst, size_t size);
+
+    // tape bytes per sequence (0 before the allocation)
+    LLAMA_API size_t  llama_spec_tape_bytes_per_seq(const struct llama_context * ctx);
+
     // Token logits obtained from the last call to llama_decode()
     // The logits for which llama_batch.logits[i] != 0 are stored contiguously
     // in the order they have appeared in the batch.

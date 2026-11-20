@@ -10,6 +10,9 @@
 #include "llama-memory.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
+#include "llama-memory-hybrid.h"
+#include "llama-memory-recurrent.h"
+#include "models/models.h"
 #include "llama-moe-cache.h"
 #include "llama-ext.h"
 #include "llama-sampler.h"
@@ -2013,7 +2016,16 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
     const auto gparams = graph_params(res, ubatch, mctx, gtype);
 
-    if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams)) {
+    // speculative tape (opt-in): a graph with tape copies is built for its ubatch only and never reused, and a ubatch
+    // that writes the tape always gets its own graph (spec_tape_mr stays nullptr unless the tape was ever armed)
+    bool spec_tape_now = false;
+    bool spec_tape_block_reuse = false;
+    if (spec_tape_mr != nullptr) {
+        spec_tape_now         = spec_tape_mr->tape_plan_active(ubatch);
+        spec_tape_block_reuse = spec_tape_now || spec_tape_res.count(res) > 0;
+    }
+
+    if (!graph_reuse_disable && !spec_tape_block_reuse && gf_res_prev_active == res && res->can_reuse(gparams)) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
 
         // with pipeline parallelism, the previous graph_compute_async may still be running
@@ -2056,6 +2068,14 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         }
 
         gf_res_prev_active = res;
+
+        if (spec_tape_mr != nullptr) {
+            if (spec_tape_now) {
+                spec_tape_res.insert(res);
+            } else {
+                spec_tape_res.erase(res);
+            }
+        }
     }
 
     // set the input data for the input tensors
@@ -4993,6 +5013,114 @@ bool llama_get_causal_attn(const llama_context * ctx) {
 
 void llama_synchronize(llama_context * ctx) {
     ctx->synchronize();
+}
+
+//
+// speculative tape (opt-in, see llama.h)
+//
+
+llama_memory_recurrent * llama_context::spec_tape_mem() {
+    if (spec_tape_mr != nullptr) {
+        return spec_tape_mr;
+    }
+    // only the qwen4exp recurrent layers (conv + gated delta net + PLE history) are handled by the rebuild graph
+    if (model.arch != LLM_ARCH_QWEN4EXP || !memory) {
+        return nullptr;
+    }
+    auto * hyb = dynamic_cast<llama_memory_hybrid *>(memory.get());
+    if (hyb == nullptr) {
+        return nullptr;
+    }
+    spec_tape_mr = hyb->get_mem_recr();
+    return spec_tape_mr;
+}
+
+int32_t llama_context::spec_tape_rebuild(llama_seq_id seq_id, uint32_t n_keep, bool keep_armed) {
+    llama_memory_recurrent * mr = spec_tape_mr;
+    if (mr == nullptr) {
+        return llama_memory_recurrent::TAPE_E_NOT_ARMED;
+    }
+
+    uint32_t cell = 0;
+    const int32_t rc = mr->tape_check(seq_id, n_keep, cell);
+    if (rc != llama_memory_recurrent::TAPE_OK) {
+        return rc;
+    }
+
+    synchronize();
+
+    const size_t n_tensors = 65536;
+    const size_t buf_size  = ggml_tensor_overhead()*n_tensors + ggml_graph_overhead_custom(16384, false);
+    std::vector<uint8_t> buf(buf_size);
+
+    ggml_init_params ip = { buf_size, buf.data(), /*no_alloc =*/ true };
+    ggml_context_ptr ctx0 { ggml_init(ip) };
+    if (!ctx0) {
+        return llama_memory_recurrent::TAPE_E_GRAPH;
+    }
+
+    ggml_cgraph * gf = llama_qwen4exp_tape_rebuild_graph(ctx0.get(), model, *mr, seq_id, cell, n_keep);
+    if (gf == nullptr) {
+        return llama_memory_recurrent::TAPE_E_GRAPH;
+    }
+
+    // the scheduler is taken from the decode graph: the next decode builds and allocates its graph again
+    gf_res_prev_active = nullptr;
+    spec_tape_res.clear();
+
+    ggml_backend_sched_reset(sched.get());
+    if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
+        ggml_backend_sched_reset(sched.get());
+        return llama_memory_recurrent::TAPE_E_GRAPH;
+    }
+
+    const ggml_status st = ggml_backend_sched_graph_compute(sched.get(), gf);
+    ggml_backend_sched_reset(sched.get());
+
+    if (st != GGML_STATUS_SUCCESS) {
+        // the cell may be half written: the caller restores the checkpoint again (its fallback path does)
+        return llama_memory_recurrent::TAPE_E_GRAPH;
+    }
+
+    mr->tape_commit(seq_id, cell, n_keep, keep_armed);
+
+    return llama_memory_recurrent::TAPE_OK;
+}
+
+int32_t llama_spec_tape_arm(llama_context * ctx, llama_seq_id seq_id, llama_pos pos0, int32_t n_rows, int32_t rows_max) {
+    llama_memory_recurrent * mr = ctx->spec_tape_mem();
+    if (mr == nullptr || n_rows <= 0 || rows_max <= 0) {
+        return llama_memory_recurrent::TAPE_E_UNSUPPORTED;
+    }
+    return mr->tape_arm(seq_id, pos0, (uint32_t) n_rows, (uint32_t) rows_max);
+}
+
+void llama_spec_tape_disarm(llama_context * ctx, llama_seq_id seq_id) {
+    if (ctx->spec_tape_mr != nullptr) {
+        ctx->spec_tape_mr->tape_disarm(seq_id);
+    }
+}
+
+int32_t llama_spec_tape_rebuild(llama_context * ctx, llama_seq_id seq_id, int32_t n_keep, bool keep_armed) {
+    if (n_keep <= 0) {
+        return llama_memory_recurrent::TAPE_E_INCOMPLETE;
+    }
+    return ctx->spec_tape_rebuild(seq_id, (uint32_t) n_keep, keep_armed);
+}
+
+size_t llama_spec_tape_read_state(llama_context * ctx, llama_seq_id seq_id, int32_t plane, uint8_t * dst, size_t size) {
+    llama_memory_recurrent * mr = ctx->spec_tape_mem();
+    if (mr == nullptr || plane < 0) {
+        return 0;
+    }
+    if (dst != nullptr) {
+        ctx->synchronize();
+    }
+    return mr->tape_read_state(seq_id, (uint32_t) plane, dst, size);
+}
+
+size_t llama_spec_tape_bytes_per_seq(const llama_context * ctx) {
+    return ctx->spec_tape_mr != nullptr ? ctx->spec_tape_mr->tape_bytes_per_seq() : 0;
 }
 
 bool llama_host_timing_get(const llama_context * ctx, int64_t * out, int32_t n) {
