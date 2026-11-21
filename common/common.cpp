@@ -1245,7 +1245,10 @@ static int64_t common_fit_host_bytes(const std::vector<std::string> & paths, con
                                      size_t n_user, std::string & layers) {
     std::vector<std::pair<std::regex, bool>> rules; // (pattern, goes to host and was written by the fit)
     for (size_t i = 0; tbo != nullptr && tbo[i].pattern != nullptr; ++i) {
-        rules.emplace_back(std::regex(tbo[i].pattern), i >= n_user && tbo[i].buft == ggml_backend_cpu_buffer_type());
+        // any host buffer type: the plain CPU one the planner writes, or a pinned host type (SYCL_Host) it may be mapped to
+        const bool to_host = tbo[i].buft != nullptr &&
+            (tbo[i].buft == ggml_backend_cpu_buffer_type() || ggml_backend_buft_is_host(tbo[i].buft));
+        rules.emplace_back(std::regex(tbo[i].pattern), i >= n_user && to_host);
     }
     bool any = false;
     for (const auto & r : rules) {
@@ -1255,9 +1258,43 @@ static int64_t common_fit_host_bytes(const std::vector<std::string> & paths, con
         return 0;
     }
 
+    // -m names the first shard only: list every shard from its split.count (as the model loader does)
+    std::vector<std::string> files;
+    for (const auto & path : paths) {
+        if (std::find(files.begin(), files.end(), path) == files.end()) {
+            files.push_back(path);
+        }
+        gguf_init_params gp0 = { /*.no_alloc =*/ true, /*.ctx =*/ nullptr };
+        gguf_context * g0 = gguf_init_from_file(path.c_str(), gp0);
+        if (g0 == nullptr) {
+            continue;
+        }
+        const int64_t kid = gguf_find_key(g0, "split.count");
+        const int n_split = kid < 0 ? 0 :
+            gguf_get_kv_type(g0, kid) == GGUF_TYPE_UINT16 ? (int) gguf_get_val_u16(g0, kid) :
+            gguf_get_kv_type(g0, kid) == GGUF_TYPE_UINT32 ? (int) gguf_get_val_u32(g0, kid) : 0;
+        gguf_free(g0);
+        if (n_split > 1) {
+            for (int idx = 0; idx < n_split; ++idx) {
+                char prefix[4096];
+                char split[4096];
+                bool found = false;
+                for (int no = 1; no <= n_split && !found; ++no) {
+                    if (llama_split_prefix(prefix, sizeof(prefix), path.c_str(), no, n_split) > 0) {
+                        found = true;
+                    }
+                }
+                if (found && llama_split_path(split, sizeof(split), prefix, idx + 1, n_split) > 0 &&
+                    std::find(files.begin(), files.end(), std::string(split)) == files.end()) {
+                    files.push_back(split);
+                }
+            }
+        }
+    }
+
     int64_t bytes = 0;
     std::set<int> il_set;
-    for (const auto & path : paths) {
+    for (const auto & path : files) {
         gguf_init_params gp = { /*.no_alloc =*/ true, /*.ctx =*/ nullptr };
         gguf_context * g = gguf_init_from_file(path.c_str(), gp);
         if (g == nullptr) {
@@ -1394,7 +1431,7 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
                 "free card memory, or unset LLAMA_FIT_NO_HOST");
         }
     } else if (fit_host_warn > 0 || fit_no_host > 0) {
-        LOG_INF("%s: the fit placed no weights in host memory (n_ctx %u, %u slots)\n", __func__, cparams.n_ctx, cparams.n_seq_max);
+        LOG_WRN("%s: the fit placed no weights in host memory (n_ctx %u, %u slots)\n", __func__, cparams.n_ctx, cparams.n_seq_max);
     }
 }
 
