@@ -1439,6 +1439,11 @@ bool llama_context::set_ids_readback(int32_t mode, int32_t n_rows) {
     if (mode == ids_mode && (mode == 0 || n_rows == ids_cap)) {
         return true;
     }
+    if (!lanes.empty()) {
+        // stagger-chain: the per-lane rows are made by llama_set_lanes from the mode set before it
+        LLAMA_LOG_WARN("%s: not after llama_set_lanes\n", __func__);
+        return false;
+    }
 
     // the graph gains or loses the ids nodes
     sched_need_reserve = true;
@@ -5509,6 +5514,66 @@ void llama_context::lane_swap(lane_state & l) {
     std::swap(ev_h_nextn_read_recorded,    l.ev_h_nextn_read_recorded);
     std::swap(n_queued_tokens,    l.n_queued_tokens);
     std::swap(t_compute_start_us, l.t_compute_start_us);
+    // stagger-chain: the release's ids read-back state (llama_set_ids_readback) and the host-timing read-back marker.
+    // Without this the lanes shared the logits_dev rows, the argmax codes and the "row still on the card" map: lane B's
+    // decode overwrote lane A's rows before A's step was collected (LLAMA_SRV_SPEC_IDS_ONLY + LLAMA_SRV_STAGGER), and
+    // synchronize() of lane A waited for lane B's marker under LLAMA_HOST_TIMING
+    std::swap(ids_cap,            l.ids_cap);
+    std::swap(ctx_logits_dev,     l.ctx_logits_dev);
+    std::swap(buf_logits_dev,     l.buf_logits_dev);
+    std::swap(logits_dev,         l.logits_dev);
+    std::swap(ids_row0,           l.ids_row0);
+    std::swap(ids_rows_seen,      l.ids_rows_seen);
+    std::swap(ids_check_pending,  l.ids_check_pending);
+    std::swap(ids_code,           l.ids_code);
+    std::swap(ids_have,           l.ids_have);
+    std::swap(ids_dev_row,        l.ids_dev_row);
+    std::swap(ids_used,           l.ids_used);
+    std::swap(ev_ht_out,          l.ev_ht_out);
+    std::swap(ev_ht_out_dev,      l.ev_ht_out_dev);
+    std::swap(ev_ht_out_recorded, l.ev_ht_out_recorded);
+}
+
+// stagger-chain: logits rows of a lane > 0 for the device argmax read-back (called with that lane active).
+// n_rows < 2: none (that lane reads its logits back as without the read-back; no argmax codes are used for it)
+bool llama_context::lane_ids_alloc(int32_t n_rows) {
+    logits_dev = nullptr;
+    buf_logits_dev.reset();
+    ctx_logits_dev.reset();
+    ids_cap = 0;
+    ids_code.clear();
+    ids_have.clear();
+    ids_dev_row.clear();
+    ids_used.clear();
+    ids_check_pending = false;
+    if (ids_mode == 0 || n_rows < 2) {
+        return true;
+    }
+    ggml_backend_dev_t dev = model.dev_output();
+    if (dev == nullptr) {
+        return false;
+    }
+    ggml_init_params params = {
+        /*.mem_size   =*/ ggml_tensor_overhead(),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ctx_logits_dev.reset(ggml_init(params));
+    logits_dev = ggml_new_tensor_2d(ctx_logits_dev.get(), GGML_TYPE_F32, model.vocab.n_tokens(), (int64_t) n_rows + 1);
+    ggml_set_name(logits_dev, "logits_dev");
+    buf_logits_dev.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_logits_dev.get(), ggml_backend_dev_buffer_type(dev)));
+    if (!buf_logits_dev) {
+        logits_dev = nullptr;
+        ctx_logits_dev.reset();
+        return false;
+    }
+    const size_t n = cparams.n_outputs_max;
+    ids_code.assign(n, 0);
+    ids_have.assign(n, 0);
+    ids_dev_row.assign(n, -1);
+    ids_used.assign(n, 0);
+    ids_cap = n_rows;
+    return true;
 }
 
 void llama_context::lane_set_tag(int32_t tag) {
@@ -5556,6 +5621,20 @@ bool llama_context::set_lanes(int32_t n_lanes, int32_t n_rows) {
                 LLAMA_LOG_ERROR("%s: lane %d: the h_nextn device rows could not be allocated\n", __func__, k);
                 return false;
             }
+        }
+        if (ids_mode != 0) {
+            // stagger-chain: own logits rows per lane for the device argmax read-back (LLAMA_LANE_IDS_ROWS, default 64,
+            // ~0.95 MiB per row for a 248K vocabulary on the output device; 0 = lanes > 0 read their logits back)
+            static const int32_t ids_rows_lane = [] { const char * e = getenv("LLAMA_LANE_IDS_ROWS"); return e ? atoi(e) : 64; }();
+            const int32_t rows = (int32_t) std::min<int64_t>(ids_rows_lane, ids_cap);
+            set_lane(k);
+            const bool ok = lane_ids_alloc(rows);
+            set_lane(0);
+            if (!ok) {
+                LLAMA_LOG_ERROR("%s: lane %d: the logits rows of the argmax read-back (%d rows) could not be allocated\n", __func__, k, (int) rows);
+                return false;
+            }
+            LLAMA_LOG_INFO("%s: lane %d: argmax read-back with %d logits rows on the card\n", __func__, k, rows >= 2 ? (int) rows : 0);
         }
     }
     LLAMA_LOG_INFO("%s: %d lanes (memory and compute buffers shared; per lane: outputs%s)\n", __func__, n_lanes,

@@ -569,11 +569,28 @@ private:
         bool                            ev_h_nextn_read_recorded    = false;
         int64_t                         n_queued_tokens    = 0;
         int64_t                         t_compute_start_us = 0;
+        // stagger-chain (gen-overlap-r3 on the release): the release's device argmax read-back and the host-timing
+        // read-back marker are per-decode state too; lanes > 0 get their own logits rows (llama_set_lanes)
+        int64_t                         ids_cap = 0;
+        ggml_context_ptr                ctx_logits_dev;
+        ggml_backend_buffer_ptr         buf_logits_dev;
+        ggml_tensor *                   logits_dev = nullptr;
+        int64_t                         ids_row0          = 0;
+        int64_t                         ids_rows_seen     = 0;
+        bool                            ids_check_pending = false;
+        std::vector<int32_t>            ids_code;
+        std::vector<uint8_t>            ids_have;
+        std::vector<int32_t>            ids_dev_row;
+        std::vector<uint8_t>            ids_used;
+        ggml_backend_event_ptr          ev_ht_out;
+        ggml_backend_dev_t              ev_ht_out_dev      = nullptr;
+        bool                            ev_ht_out_recorded = false;
     };
     std::vector<lane_state> lanes;  // empty = lanes not in use
     int32_t                 lane_cur = 0;
     int32_t                 lane_rows = 0; // batch rows of the h_nextn buffer of lanes > 0 (0 = n_batch)
     void lane_swap(lane_state & l);
+    bool lane_ids_alloc(int32_t n_rows);
     void lane_set_tag(int32_t tag);
 
     // gen-overlap r2: device work of this context on the calling thread (llama_set_backend_direct)
