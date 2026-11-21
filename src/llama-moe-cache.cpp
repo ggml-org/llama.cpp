@@ -411,16 +411,93 @@ struct llama_moe_cache::impl {
     // views used by copy_experts
     ggml_context_ptr ctx_views;
 
+    // the largest allocated bank of device id, including the scale banks and the alignment
+    static size_t max_group_size(const std::vector<group> & groups, ggml_backend_buffer_type_t buft, int32_t id) {
+        const size_t alignment = ggml_backend_buft_get_alignment(buft);
+        size_t res = 0;
+        for (const group & g : groups) {
+            if (g.id != id) {
+                continue;
+            }
+            for (const ggml_tensor * bank : g.banks) {
+                res = std::max(res, GGML_PAD(ggml_backend_buft_get_alloc_size(buft, bank), alignment));
+            }
+            for (const llama_moe_cache_scales & scales : g.scale_banks) {
+                for (const ggml_tensor * bank : scales) {
+                    if (bank != nullptr) {
+                        res = std::max(res, GGML_PAD(ggml_backend_buft_get_alloc_size(buft, bank), alignment));
+                    }
+                }
+            }
+        }
+        return res;
+    }
+
+    // the largest single allocation of the device after a bank of bank_max bytes failed, the max size of the backend may be below the limit of the driver
+    // (Vulkan reports 1 GiB, drivers allow 2 or 4 GiB): bank_max is halved until an allocation succeeds, then the sizes just under the next GiBs are tried until one fails
+    // returns 0 if an allocation within the max size of the backend fails, the device is out of memory
+    static size_t probe_alloc_limit(ggml_backend_buffer_type_t buft, size_t bank_max) {
+        auto probe = [&](size_t size) {
+            ggml_backend_buffer_t buf = ggml_backend_buft_alloc_buffer(buft, size);
+            if (buf == nullptr) {
+                return false;
+            }
+            ggml_backend_buffer_free(buf);
+            return true;
+        };
+
+        const size_t max_size  = ggml_backend_buft_get_max_size(buft);
+        const size_t alignment = ggml_backend_buft_get_alignment(buft);
+        size_t ok = 0;
+        for (size_t size = bank_max/2; size > 0; size /= 2) {
+            if (probe(size)) {
+                ok = size;
+                break;
+            }
+            if (size < max_size) {
+                return 0;
+            }
+        }
+        if (ok == 0) {
+            return 0;
+        }
+
+        // the sizes just under the following GiB boundaries are tried until an allocation fails or bank_max is reached
+        const size_t gib = (size_t) 1 << 30;
+        for (size_t next = (ok/gib + 1)*gib - alignment; next < bank_max; next += gib) {
+            if (next <= ok) {
+                continue;
+            }
+            if (!probe(next)) {
+                break;
+            }
+            ok = next;
+        }
+        return ok;
+    }
+
     // splits the groups whose biggest bank does not fit in one allocation of the device into groups of
     // contiguous layers with proportionally split slots, each with its own SLRU
     static void split_groups(std::vector<group> & groups, const std::vector<device> & devices, int32_t n_expert_used) {
+        std::vector<size_t> alloc_limit(devices.size(), SIZE_MAX);
         for (size_t ig = 0; ig < groups.size(); ++ig) {
             group & g = groups[ig];
             if (g.n_slots == 0) {
                 continue;
             }
-            const size_t max_bank_bytes = ggml_backend_buft_get_max_size(devices[g.id].buft);
+            size_t max_bank_bytes = ggml_backend_buft_get_max_size(devices[g.id].buft);
             if (max_bank_bytes == SIZE_MAX) {
+                continue;
+            }
+            const size_t group_size_max = max_group_size(groups, devices[g.id].buft, (int32_t) g.id);
+            if (group_size_max <= max_bank_bytes) {
+                continue;
+            }
+            if (alloc_limit[g.id] == SIZE_MAX) {
+                alloc_limit[g.id] = probe_alloc_limit(devices[g.id].buft, group_size_max);
+            }
+            max_bank_bytes = alloc_limit[g.id];
+            if (max_bank_bytes >= group_size_max) {
                 continue;
             }
             const char * dev_name = ggml_backend_dev_name(ggml_backend_buft_get_device(devices[g.id].buft));
