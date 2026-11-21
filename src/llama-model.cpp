@@ -492,6 +492,16 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         size_t   rotation; // when assigning tensor slices, rotate how the rounding is done for more even allocation
     };
 
+    // per-layer cache tensors are named cache_<kind>_l<layer>: the position of that "_l", or npos for a cache tensor
+    // without a layer index
+    auto cache_layer_index_start = [](const std::string & name) -> size_t {
+        const size_t pos = name.find("_l", 6);
+        if (pos == std::string::npos || pos + 2 >= name.size() || name[pos + 2] < '0' || name[pos + 2] > '9') {
+            return std::string::npos;
+        }
+        return pos;
+    };
+
     auto get_tensor_config_impl = [&](
                 const ggml_backend_meta_split_axis axis, const std::string & suffix = "", const std::string & suffix_fallback = "") -> tensor_config {
         // the layers in a tensor can be inhomogeneous, if the pattern is cleanly divided by the number of GPUs there can be aliasing effects,
@@ -517,13 +527,14 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             const bool is_attn = tensor_name.compare(prefix.size(), 5, "attn_") == 0;
             // attention heads must be on the same device as the KV of the source layer
             rotation = get_il_eff(is_attn ? hparams.kv_source(il) : il) % ud->n_devices;
-        } else if (tensor_name.substr(0, 6) == "cache_") {
-            const size_t layer_index_start = tensor_name.find("_l", 6);
-            GGML_ASSERT(layer_index_start != std::string::npos);
+        } else if (tensor_name.substr(0, 6) == "cache_" && cache_layer_index_start(tensor_name) != std::string::npos) {
+            const size_t layer_index_start = cache_layer_index_start(tensor_name);
             il = std::stoull(tensor_name.substr(layer_index_start + 2));
             prefix = "blk." + std::to_string(il) + ".";
             rotation = get_il_eff(il) % ud->n_devices;
         } else {
+            // also a cache tensor that belongs to no layer: cache_conv_slot_rev, the rollback slot order of the
+            // recurrent memory (one small I32 constant per buffer type), is replicated like any other unbound tensor
             il = 0;
             rotation = hparams.n_layer() % ud->n_devices;
         }
