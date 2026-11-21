@@ -1373,6 +1373,43 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
     std::vector<float> ts_user(params.tensor_split, params.tensor_split + 128);
     const llama_model_params   mparams_user = mparams;
 
+    // LLAMA_FIT_RESERVE_MIB="a,b,c" (opt-in, unset = as before): MiB added to each device's fit target for what is
+    // allocated after the fit and is not in its memory model (on the 3 x Arc Pro B70 system: tape + device checkpoint per slot on
+    // every card; ids-only kept logits, the hq2 / chain draft tables and the staggering lanes on the output card).
+    // A larger target on one card makes the planner move boundary tensors to the cards before it (or, if they have
+    // no room either, to the host: pair it with LLAMA_FIT_NO_HOST). One value applies to every device. The targets
+    // are restored after the fit.
+    const std::vector<size_t> fit_target_user = params.fit_params_target;
+    {
+        const char * e = getenv("LLAMA_FIT_RESERVE_MIB");
+        if (e != nullptr && *e != '\0') {
+            std::vector<long long> add;
+            std::string cur;
+            for (const char * c = e; ; ++c) {
+                if (*c == ',' || *c == '\0') {
+                    add.push_back(cur.empty() ? 0LL : atoll(cur.c_str()));
+                    cur.clear();
+                    if (*c == '\0') {
+                        break;
+                    }
+                } else {
+                    cur += *c;
+                }
+            }
+            std::string applied;
+            for (size_t id = 0; id < params.fit_params_target.size(); ++id) {
+                const long long mib = add.size() == 1 ? add[0] : (id < add.size() ? add[id] : 0LL);
+                if (mib > 0) {
+                    params.fit_params_target[id] += (size_t) mib * 1024 * 1024;
+                }
+                if (id < std::max<size_t>(add.size(), 1)) {
+                    applied += (applied.empty() ? "" : ",") + std::to_string(params.fit_params_target[id] / (1024 * 1024));
+                }
+            }
+            LOG_WRN("%s: LLAMA_FIT_RESERVE_MIB=%s: fit targets per device now %s MiB\n", __func__, e, applied.c_str());
+        }
+    }
+
     auto run_fit = [&]() {
         common_fit_params(params.model.get_paths(), &mparams, &cparams,
             params.tensor_split,
@@ -1382,6 +1419,12 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
             has_draft || spec_mtp ? &extra : nullptr,
             params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR);
     };
+
+    struct target_restore {
+        std::vector<size_t> & dst;
+        const std::vector<size_t> & src;
+        ~target_restore() { dst = src; }
+    } target_restore_guard { params.fit_params_target, fit_target_user };
 
     run_fit();
 
