@@ -1387,8 +1387,7 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
                 __func__, host_bytes / 1048576.0, host_layers.c_str(), cparams.n_ctx, cparams.n_seq_max,
                 host_bytes / 1048576.0, host_bytes / 6.0e9);
         if (fit_no_host == 1 || (fit_no_host == 2 && host_bytes > 0)) {
-            LOG_ERR("%s: LLAMA_FIT_NO_HOST=%d: stopping the load (%.0f MiB of weights would go to host memory)
-",
+            LOG_ERR("%s: LLAMA_FIT_NO_HOST=%d: stopping the load (%.0f MiB of weights would go to host memory)\n",
                     __func__, fit_no_host, host_bytes / 1048576.0);
             throw std::runtime_error("LLAMA_FIT_NO_HOST: the fit would place " + std::to_string(host_bytes / 1048576) +
                 " MiB of weights (layers " + host_layers + ") in host memory; use a smaller context, fewer slots or "
