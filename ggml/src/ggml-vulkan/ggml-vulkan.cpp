@@ -12433,12 +12433,29 @@ static bool ggml_vk_gdn_gather_elidable(const ggml_cgraph * cgraph, int i) {
     return n_gdn > 0;
 }
 
+// b65-fuse (21 Nov 2026), GGML_VK_FUSE_SMALL=1 (default off): fewer small B65 dispatches in GLM's decode graphs.
+// Currently: the scan's write-back also takes a CPY of the newest n > 1 snapshot slots (verify / lockstep halves of
+// 2-3 tokens, prompt ubatches), not only slot 0: one CPY dispatch and 2 x n x 4 MiB of copy traffic less per KDA layer.
+static bool ggml_vk_fuse_small() {
+    static const bool on = [] { const char * e = getenv("GGML_VK_FUSE_SMALL"); return e && atoi(e) != 0; }();
+    return on;
+}
+
 // The CPY (within 200 nodes) that copies exactly slot 0 of the scan's output [s_off, s_off + slot) into a contiguous f32
 // tensor, with no other node reading that region of the output; nullptr if none.
-static const ggml_tensor * ggml_vk_gdn_wb_cpy(const ggml_cgraph * cgraph, int node_idx, size_t s_off_bytes, size_t slot_bytes) {
+// With max_slots > 1 (GGML_VK_FUSE_SMALL=1) it may also be the CPY of the newest *n_slots <= max_slots slots
+// [s_off, s_off + n * slot) into a [slot, n] destination whose slots are *slot_stride bytes apart (slot rows contiguous).
+static const ggml_tensor * ggml_vk_gdn_wb_cpy(const ggml_cgraph * cgraph, int node_idx, size_t s_off_bytes, size_t slot_bytes,
+                                              uint32_t max_slots = 1, uint32_t * n_slots = nullptr, size_t * slot_stride = nullptr) {
     static const bool on = [] { const char * e = getenv("GGML_VK_GDN_WB"); return !e || atoi(e) != 0; }();
     if (!on || node_idx < 0) {
         return nullptr;
+    }
+    if (n_slots) {
+        *n_slots = 1;
+    }
+    if (slot_stride) {
+        *slot_stride = 0;
     }
     const ggml_tensor * gdn = cgraph->nodes[node_idx];
     const ggml_tensor * found = nullptr;
@@ -12461,10 +12478,26 @@ static const ggml_tensor * ggml_vk_gdn_wb_cpy(const ggml_cgraph * cgraph, int no
             }
             const bool is_wb = t->op == GGML_OP_CPY && s == 0 && lo == s_off_bytes && ggml_nbytes(src) == slot_bytes &&
                                ggml_is_contiguous(src) && t->type == GGML_TYPE_F32 && ggml_is_contiguous(t) && !found;
-            if (!is_wb) {
+            // multi-slot: src = the n newest slots [D, n_seqs, n] (contiguous), dst = the same shape with contiguous
+            // slot rows and any slot stride (GLM: the recurrent cache, slot stride mem_size * row)
+            const int64_t ms_n = src->ne[2];
+            const bool is_wb_multi = !is_wb && max_slots > 1 && !found && t->op == GGML_OP_CPY && s == 0 && lo == s_off_bytes &&
+                               src->type == GGML_TYPE_F32 && t->type == GGML_TYPE_F32 && ggml_is_contiguous(src) &&
+                               ggml_are_same_shape(src, t) && src->ne[3] == 1 && ms_n >= 2 && ms_n <= (int64_t) max_slots &&
+                               (size_t) (src->ne[0] * src->ne[1]) * sizeof(float) == slot_bytes &&
+                               t->nb[0] == sizeof(float) && t->nb[1] == (size_t) t->ne[0] * sizeof(float) &&
+                               t->nb[2] >= slot_bytes && t->nb[2] % sizeof(float) == 0;
+            if (!is_wb && !is_wb_multi) {
                 return nullptr;
             }
             found = t;
+            if (is_wb_multi) {
+                if (!n_slots || !slot_stride) {
+                    return nullptr;
+                }
+                *n_slots     = (uint32_t) ms_n;
+                *slot_stride = t->nb[2];
+            }
         }
     }
     return found;
@@ -12559,14 +12592,20 @@ void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx, 
         ggml_vk_sync_buffers(ctx, subctx);
     }
 
-    // write-back: slot 0 straight into the cache, skip the CPY
+    // write-back: slot 0 (GGML_VK_FUSE_SMALL=1: the newest min(n_tokens, K) slots) straight into the cache, skip the CPY
     vk_subbuffer wb_buf = dst_buf;
     uint32_t wb_off = 0;
+    uint32_t wb_slots = 1;
+    size_t   wb_stride_bytes = 0;
+    const uint32_t wb_max_slots = (ggml_vk_fuse_small() && K > 1) ? std::min(n_tokens, K) : 1u;
     const ggml_tensor * wb_cpy = ggml_vk_gdn_wb_cpy(ctx->gdn_cgraph, ctx->gdn_node_idx, (size_t) s_off * sizeof(float),
-                                                   (size_t) S_v * S_v * H * n_seqs * sizeof(float));
+                                                   (size_t) S_v * S_v * H * n_seqs * sizeof(float),
+                                                   wb_max_slots, &wb_slots, &wb_stride_bytes);
     if (wb_cpy) {
         wb_buf = ggml_vk_tensor_subbuffer(ctx, wb_cpy, true);
         wb_off = get_misalign_bytes(ctx, wb_cpy) / sizeof(float);
+        GGML_ASSERT(wb_slots == 1 || (uint64_t) wb_off + (uint64_t) (wb_slots - 1) * (wb_stride_bytes / sizeof(float)) +
+                    (uint64_t) S_v * S_v * H * n_seqs < UINT32_MAX);
         ctx->gdn_wb_elided.push_back(wb_cpy);
     }
 
@@ -12580,7 +12619,7 @@ void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx, 
         scale,
         K,
         gather ? 1u : 0u, state_stride, state_off, idx_off,
-        wb_cpy ? 1u : 0u, wb_off
+        wb_cpy ? wb_slots : 0u, wb_off, (uint32_t) (wb_stride_bytes / sizeof(float))
     };
 
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,

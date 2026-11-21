@@ -43,8 +43,9 @@ layout(push_constant) uniform Parameters {
     uint state_stride;
     uint state_off;
     uint idx_off;
-    uint wb;            // 1: slot 0 (newest state) goes to data_wb[wb_off + ...] instead of the dst
+    uint wb;            // slots 0 .. wb-1 go to data_wb[wb_off + slot * wb_slot_stride + ...] instead of the dst (1 = slot 0 only)
     uint wb_off;
+    uint wb_slot_stride; // b65-fuse (GGML_VK_FUSE_SMALL=1): set when wb > 1
 };
 
 layout(binding = 0) readonly  buffer QBuf     { float data_q[];     };
@@ -158,9 +159,10 @@ void main() {
                 // slot 0 = most recent state, slot s = s tokens back; slots >= n_tokens stay caller-owned
                 const int target_slot = int(n_tokens) - 1 - int(t);
                 if (target_slot >= 0 && target_slot < int(K)) {
-                    if (wb != 0u && target_slot == 0) {
+                    if (uint(target_slot) < wb) {
+                        const uint wb_base = wb_off + uint(target_slot) * wb_slot_stride + state_out_base;
                         [[unroll]] for (uint r = 0; r < ROWS; r++) {
-                            data_wb[wb_off + state_out_base + col * S_V + r * LANES + lane] = s_shard[r];
+                            data_wb[wb_base + col * S_V + r * LANES + lane] = s_shard[r];
                         }
                     } else {
                         const uint slot_base = s_off + uint(target_slot) * state_size_per_snap + state_out_base;

@@ -820,8 +820,9 @@ struct vk_op_gated_delta_net_push_constants {
     uint32_t state_stride;
     uint32_t state_off;
     uint32_t idx_off;
-    uint32_t wb;
+    uint32_t wb;            // slots 0 .. wb-1 go to the write-back buffer (0 = none, 1 = slot 0 only)
     uint32_t wb_off;
+    uint32_t wb_slot_stride; // b65-fuse: floats between consecutive slots in the write-back buffer (wb > 1)
 };
 
 struct vk_op_ssm_scan_push_constants {

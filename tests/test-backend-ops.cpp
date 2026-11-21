@@ -5626,17 +5626,18 @@ struct test_gated_delta_net_glm : public test_case {
     const int64_t n_seqs;
     const bool    kda;
     const int64_t K;
+    const int64_t pad; // b65-fuse: > 0: the snapshots go into a [D, n_seqs + pad, K] cache (slots (n_seqs + pad) rows apart, at row pad/2)
 
     ggml_tensor * cpy_node  = nullptr;
     ggml_tensor * attn_node = nullptr;
 
     std::string vars() override {
-        return VARS_TO_STR6(head_count, head_size, n_seq_tokens, n_seqs, kda, K);
+        return VARS_TO_STR7(head_count, head_size, n_seq_tokens, n_seqs, kda, K, pad);
     }
 
     test_gated_delta_net_glm(int64_t head_count = 64, int64_t head_size = 128, int64_t n_seq_tokens = 64,
-            int64_t n_seqs = 1, bool kda = true, int64_t K = 4)
-        : head_count(head_count), head_size(head_size), n_seq_tokens(n_seq_tokens), n_seqs(n_seqs), kda(kda), K(K) {}
+            int64_t n_seqs = 1, bool kda = true, int64_t K = 4, int64_t pad = 0)
+        : head_count(head_count), head_size(head_size), n_seq_tokens(n_seq_tokens), n_seqs(n_seqs), kda(kda), K(K), pad(pad) {}
 
     int64_t n_rows() const { return 2 * n_seqs + 1; }
 
@@ -5683,9 +5684,12 @@ struct test_gated_delta_net_glm : public test_case {
                 ggml_row_size(gdn_out->type, D),
                 ggml_row_size(gdn_out->type, D * n_seqs),
                 ggml_row_size(gdn_out->type, attn_score_elems));
-        ggml_tensor * cache_out = ggml_new_tensor_3d(ctx, type, D, n_seqs, n_written);
+        ggml_tensor * cache_out = ggml_new_tensor_3d(ctx, type, D, n_seqs + pad, pad > 0 ? K : n_written);
         ggml_set_name(cache_out, "cache_out");
-        cpy_node = ggml_cpy(ctx, src, cache_out);
+        ggml_tensor * cache_dst = pad > 0
+            ? ggml_view_3d(ctx, cache_out, D, n_seqs, n_written, cache_out->nb[1], cache_out->nb[2], (pad / 2) * cache_out->nb[1])
+            : cache_out;
+        cpy_node = ggml_cpy(ctx, src, cache_dst);
         ggml_set_name(cpy_node, "gdn_cache_cpy");
 
         return ggml_add(ctx, ggml_sum(ctx, cpy_node), ggml_sum(ctx, attn_node));
@@ -14386,6 +14390,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     test_cases.emplace_back(new test_gated_delta_net_glm(64, 128, 2048, 1, true,  4));
     test_cases.emplace_back(new test_gated_delta_net_glm(64, 128,  100, 2, false, 1));
+    // b65-fuse: strided cache destination (the recurrent cache layout); multi-slot write-back with GGML_VK_FUSE_SMALL=1
+    for (int64_t n_seqs : {1, 2}) {
+        for (int64_t n_tok : {1, 2, 3, 4, 7, 64}) {
+            test_cases.emplace_back(new test_gated_delta_net_glm(64, 128, n_tok, n_seqs, true, 4, 3));
+        }
+    }
+    test_cases.emplace_back(new test_gated_delta_net_glm(64, 128, 2, 2, false, 4, 1));
+    test_cases.emplace_back(new test_gated_delta_net_glm(64, 128, 3, 1, true, 3, 2));
 
     // gdn + cache cpy fusion (K > 1)
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 32,   2, 1, 2));

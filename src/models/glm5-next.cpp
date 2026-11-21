@@ -917,8 +917,13 @@ ggml_tensor * llama_model_glm5_next::graph::build_kda_layer(
     Qcur = build_gdn_l2_norm(ctx0, Qcur, l2_eps);
     Kcur = build_gdn_l2_norm(ctx0, Kcur, l2_eps);
 
+    // b65-fuse (21 Nov 2026), LLAMA_GLM_FUSE=1 (default off): drop the two CONTs of this layer that only copy an
+    // already contiguous tensor (the scan's output view at offset 0, the gated product): two dispatches less per KDA
+    // layer, same bytes (a CONT is a plain copy)
+    static const bool glm_fuse = [] { const char * e = getenv("LLAMA_GLM_FUSE"); return e && atoi(e) != 0; }();
+
     ggml_tensor * output = build_recurrent_attn(inp_rs, ssm_states_all, Qcur, Kcur, Vcur, g1, beta, state, il);
-    output = ggml_cont(ctx0, output);
+    output = (glm_fuse && ggml_is_contiguous(output)) ? output : ggml_cont(ctx0, output);
     cb(output, "kda_scan_out", il);
 
     // output gate, then RMSNorm(o) * Sigmoid(g2)
@@ -932,7 +937,8 @@ ggml_tensor * llama_model_glm5_next::graph::build_kda_layer(
     cb(normed, "kda_normed", il);
     ggml_tensor * gated = ggml_mul(ctx0, normed, ggml_sigmoid(ctx0, g2));
 
-    gated = ggml_cont_2d(ctx0, gated, d_inner, n_tokens);
+    gated = (glm_fuse && ggml_is_contiguous(gated)) ? ggml_reshape_2d(ctx0, gated, d_inner, n_tokens)
+                                                    : ggml_cont_2d(ctx0, gated, d_inner, n_tokens);
     cur   = ggml_mul_mat(ctx0, layer.wo, gated);
     cb(cur, "kda_out", il);
 
