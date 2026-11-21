@@ -10297,6 +10297,87 @@ struct test_head_scan2 : public test_case {
     }
 };
 
+// GGML_OP_LIGHTNING_INDEXER, per-sequence segments (LLAMA_KPOOL_OWN_SEQ=2, B70-C38)
+// One call over [n_row, nb, 1, ns] (each token group scores only its own segment of pooled keys) against the one-list
+// call over [n_row*ns, nb*ns] on the same data, on the same backend: the segment rows must be bit-identical to the
+// one list's own-segment rows. out = seg + 1e6*(seg - own rows of the one list), so any difference on the tested
+// backend shows as a large error against the CPU reference.
+struct test_lightning_indexer_seg : public test_case {
+    const int64_t nh;    // indexer heads
+    const int64_t n_row; // pooled keys per segment
+    const int64_t nb;    // tokens per segment
+    const int64_t ns;    // segments
+    const ggml_type type_K;
+
+    std::string vars() override {
+        return VARS_TO_STR5(nh, n_row, nb, ns, type_K);
+    }
+
+    double max_nmse_err() override {
+        return 1e-6;
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "LIGHTNING_INDEXER_SEG";
+    }
+
+    // only the output is compared: the inner difference node is all zeros on a correct backend
+    bool run_whole_graph() override { return true; }
+
+    test_lightning_indexer_seg(int64_t nh = 4, int64_t n_row = 1088, int64_t nb = 8, int64_t ns = 3, ggml_type type_K = GGML_TYPE_F16)
+        : nh(nh), n_row(n_row), nb(nb), ns(ns), type_K(type_K) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t hsk = 128;
+        ggml_tensor * q = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, hsk, nh, nb*ns);
+        ggml_set_name(q, "q");
+        ggml_tensor * k = ggml_new_tensor_3d(ctx, type_K, hsk, 1, n_row*ns);
+        ggml_set_name(k, "k");
+        ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, nh, nb*ns);
+        ggml_set_name(w, "w");
+        ggml_tensor * m_seg = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, n_row, nb*ns);
+        ggml_set_name(m_seg, "m_seg");
+        ggml_tensor * m_flat = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, n_row*ns, nb*ns);
+        ggml_set_name(m_flat, "m_flat");
+
+        ggml_tensor * seg = ggml_lightning_indexer(ctx,
+                ggml_reshape_4d(ctx, q, hsk, nh, nb, ns),
+                ggml_reshape_4d(ctx, k, hsk, 1, n_row, ns),
+                ggml_reshape_4d(ctx, w, nh, nb, 1, ns),
+                ggml_reshape_4d(ctx, m_seg, n_row, nb, 1, ns));
+        seg = ggml_reshape_2d(ctx, seg, n_row, nb*ns);
+        ggml_set_name(seg, "seg");
+
+        ggml_tensor * flat = ggml_lightning_indexer(ctx, q, k, w, m_flat); // [n_row*ns, nb*ns]
+        ggml_set_name(flat, "flat");
+
+        ggml_tensor * own = nullptr;
+        for (int64_t g = 0; g < ns; ++g) {
+            ggml_tensor * v = ggml_view_2d(ctx, flat, n_row, nb, flat->nb[1], g*nb*flat->nb[1] + g*n_row*flat->nb[0]);
+            v = ggml_cont(ctx, v);
+            own = own ? ggml_concat(ctx, own, v, 1) : v;
+        }
+
+        ggml_tensor * out = ggml_add(ctx, seg, ggml_scale(ctx, ggml_sub(ctx, seg, own), 1e6f));
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "m_seg") == 0 || strcmp(t->name, "m_flat") == 0) {
+                // every pool visible, so the one list's own rows are finite and the difference is defined
+                std::vector<ggml_fp16_t> z(ggml_nelements(t), ggml_fp32_to_fp16(0.0f));
+                ggml_backend_tensor_set(t, z.data(), 0, z.size()*sizeof(ggml_fp16_t));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // GGML_OP_LIGHTNING_INDEXER
 struct test_lightning_indexer : public test_case {
     const int64_t hsk; // indexer K head size
@@ -14447,6 +14528,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             }
         }
     }
+    // per-sequence segments (LLAMA_KPOOL_OWN_SEQ=2, B70-C38): Qwen3.8 Flash Next shapes, 4 heads; three conversations
+    // verifying 8 rows each (short and ~140K deep each), two prompts' chunks in one ubatch
+    for (ggml_type type_K : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
+        test_cases.emplace_back(new test_lightning_indexer_seg(4, 1088, 8, 3, type_K));
+    }
+    test_cases.emplace_back(new test_lightning_indexer_seg(4, 35008, 8, 3, GGML_TYPE_F16));
+    test_cases.emplace_back(new test_lightning_indexer_seg(4, 4096, 256, 2, GGML_TYPE_F16));
+    test_cases.emplace_back(new test_lightning_indexer_seg(4, 576, 1, 3, GGML_TYPE_F16));
+
     // K read in place from the cache rows (glm5-next pooled keys), every 4th row
     for (int kv : { 65, 1000, 4097 }) {
         for (int bs : { 1, 3, 5, 512 }) {
