@@ -2902,7 +2902,8 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor * cur,
                     ggml_tensor * inp_pos,
                             int   il,
- llm_graph_input_attn_kv_iswa * inp_attn_iswa = nullptr); // windowed MTP draft block: dense, attention through the iswa input
+ llm_graph_input_attn_kv_iswa * inp_attn_iswa = nullptr,  // windowed MTP draft block: dense, attention through the iswa input
+                        int64_t   chain_tok = -1);      // MTP draft chain: cur is ubatch token chain_tok alone (iswa only)
 
         // dense self-attention over the cells the QSA mask keeps
         ggml_tensor * build_attn_qsa(
@@ -2971,6 +2972,13 @@ struct llama_model_qwen4exp : public llama_model_base {
     // MTP draft head: one QSA block after the trunk, fed by the trunk's hc-wide residual
     struct graph_mtp : public graph {
         graph_mtp(const llm_graph_params & params);
+
+        // llama_set_mtp_chain: n_tokens chained draft steps in one graph
+        void build_mtp_chain(
+                ggml_tensor * tokens,
+                ggml_tensor * h_in,
+                llm_graph_input_attn_kv_iswa * inp_attn,
+                int il);
     };
 
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;

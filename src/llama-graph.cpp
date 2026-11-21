@@ -1583,6 +1583,7 @@ void llm_graph_result::reset() {
     t_logits_ids  = nullptr;
     t_head_chk_full = nullptr;
     t_head_chk_coarse = nullptr;
+    t_chain_fed   = nullptr;
 
     t_layer_inp.resize(LLAMA_MAX_LAYERS + 1);
     std::fill(t_layer_inp.begin(), t_layer_inp.end(), nullptr);
@@ -3821,7 +3822,8 @@ static ggml_tensor * build_attn_iswa_impl(
         ggml_tensor * sinks,
         ggml_tensor * v_mla,
             float     kq_scale,
-            int       il) {
+            int       il,
+            int64_t   tok = -1) { // >= 0: q/k/v are ubatch token tok alone (MTP draft chain), store it to its own cell
     ggml_context * ctx0 = gctx.ctx0;
     ggml_cgraph  * gf   = gctx.gf;
 
@@ -3872,13 +3874,20 @@ static ggml_tensor * build_attn_iswa_impl(
 
     // optionally store to KV cache
     if (store_kv && k_cur) {
-        const auto & k_idxs = is_swa ? inp->get_k_idxs_swa() : inp->get_k_idxs();
+        ggml_tensor * k_idxs = is_swa ? inp->get_k_idxs_swa() : inp->get_k_idxs();
+        if (tok >= 0) {
+            k_idxs = ggml_view_1d(ctx0, k_idxs, 1, tok*k_idxs->nb[0]);
+        }
 
         ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il));
     }
 
     if (store_kv && v_cur) {
-        const auto & v_idxs = is_swa ? inp->get_v_idxs_swa() : inp->get_v_idxs();
+        ggml_tensor * v_idxs = is_swa ? inp->get_v_idxs_swa() : inp->get_v_idxs();
+        if (tok >= 0) {
+            // flash attention only (checked by llama_set_mtp_chain): V is not transposed, one index per token
+            v_idxs = ggml_view_1d(ctx0, v_idxs, 1, tok*v_idxs->nb[0]);
+        }
 
         ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
     }
@@ -3929,6 +3938,28 @@ ggml_tensor * llm_graph_context::build_attn(
     const auto & kv_rows = is_swa ? inp->self_attn_mask_swa.rows : inp->self_attn_mask.rows;
 
     return build_attn_iswa_impl(*this, inp, wo, wo_b, wo_s, q_cur, k_cur, v_cur, kq_b, kq_mask, kv_rows, sinks, v_mla, kq_scale, il);
+}
+
+ggml_tensor * llm_graph_context::build_attn_tok(
+        llm_graph_input_attn_kv_iswa * inp,
+        ggml_tensor * q_cur,
+        ggml_tensor * k_cur,
+        ggml_tensor * v_cur,
+            float     kq_scale,
+            int       il,
+            int64_t   tok) const {
+    const bool is_swa = hparams.is_swa(il);
+
+    ggml_tensor * kq_mask = is_swa ? inp->self_attn_mask_swa.raw  : inp->self_attn_mask.raw;
+    ggml_tensor * kv_rows = is_swa ? inp->self_attn_mask_swa.rows : inp->self_attn_mask.rows;
+
+    // one sequence (one slice): the mask row of token tok, [n_kv, 1, 1, 1]
+    GGML_ASSERT(kq_mask->ne[2] == 1 && kq_mask->ne[3] == 1 && tok < kq_mask->ne[1]);
+    kq_mask = ggml_view_4d(ctx0, kq_mask, kq_mask->ne[0], 1, 1, 1, kq_mask->nb[1], kq_mask->nb[2], kq_mask->nb[3],
+            tok*kq_mask->nb[1]);
+
+    return build_attn_iswa_impl(*this, inp, nullptr, nullptr, nullptr, q_cur, k_cur, v_cur, nullptr, kq_mask, kv_rows,
+            nullptr, nullptr, kq_scale, il, tok);
 }
 
 ggml_tensor * llm_graph_context::build_attn(

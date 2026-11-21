@@ -144,6 +144,8 @@ struct llama_context {
     bool set_ctx_state_src(llama_context * ctx_src);
     bool supports_state_row() const;
     void set_nextn_layer_offset(int32_t offset);
+    bool set_mtp_chain(int32_t n);
+    int32_t get_mtp_chain_fed(int32_t * ids, int32_t n);
     void set_causal_attn(bool value);
 
     void set_adapters_lora(llama_adapter_lora ** adapters, size_t n_adapters, float * scales);
@@ -427,6 +429,7 @@ private:
     bool                    ids_check_pending = false;
     // per output row of the last decode (swapped with the rows by output_reorder):
     std::vector<int32_t> ids_code;    // ggml_argmax_strict code (valid if ids_have)
+    std::vector<int32_t> mtp_chain_fed; // llama_set_mtp_chain: read back from res->t_chain_fed
     std::vector<uint8_t> ids_have;    // 1 = a code was read back for this row
     std::vector<int32_t> ids_dev_row; // >= 0: logits_dev row holding the logits, host copy not made yet; -1: on host
     std::vector<uint8_t> ids_used;    // 1 = logits handed out since the decode (LLAMA_HOST_TIMING_N_ROWS_USED)

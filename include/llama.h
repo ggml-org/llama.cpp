@@ -1255,6 +1255,17 @@ extern "C" {
     // chain multiple trained NextN heads. Default 0 (first head).
     LLAMA_API void llama_set_nextn_layer_offset(struct llama_context * ctx, int32_t offset);
 
+    // MTP draft chain (opt-in: LLAMA_MTP_CHAIN=1 when the draft context is created). n >= 2: the next decode of the
+    // MTP draft context is ONE chained draft of n steps. Its batch holds n tokens of one sequence at consecutive
+    // positions, every one an output; token 0 (with its hidden row) is the real input, tokens 1..n-1 are placeholders:
+    // step j embeds the token step j-1 chose (argmax of its logits) and reads its hidden row, on the device.
+    // n = 0 turns it off. Returns false (and leaves it off) when the context, model or n do not support it.
+    LLAMA_API bool llama_set_mtp_chain(struct llama_context * ctx, int32_t n);
+
+    // after a chained decode: ids[j] = the token step j chose and step j + 1 was fed, or -1 when that token has no
+    // row in the device embedding table (step j + 1 and later are then not valid). Returns the count written.
+    LLAMA_API int32_t llama_get_mtp_chain_fed(struct llama_context * ctx, int32_t * ids, int32_t n);
+
     // Get all nextn embeddings, mirroring llama_get_embeddings()
     LLAMA_API float * llama_get_embeddings_nextn(struct llama_context * ctx);
 

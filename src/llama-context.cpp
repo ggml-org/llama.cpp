@@ -697,6 +697,7 @@ llama_context::llama_context(
         // opt-in derived draft head (LLAMA_MTP_HEAD_*), before the reserve so that the graphs are sized with it
         if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
             model.mtp_draft_head_init(backends, params.ctx_other ? &params.ctx_other->get_model().vocab : nullptr);
+            model.mtp_chain_init();
         }
 
         sched_reserve();
@@ -2070,6 +2071,36 @@ void llama_context::set_nextn_layer_offset(int32_t offset) {
     cparams.nextn_layer_offset = offset;
 }
 
+bool llama_context::set_mtp_chain(int32_t n) {
+    if (n <= 0) {
+        cparams.mtp_chain = 0;
+        return true;
+    }
+    // what graph_mtp's chain build needs (qwen4exp): the device embedding table, the windowed (iswa) draft memory,
+    // flash attention (untransposed V), every step an output of one sequence
+    const bool ok = model.mtp_chain_table != nullptr &&
+        cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP &&
+        model.arch == LLM_ARCH_QWEN4EXP &&
+        model.hparams.swa_type != LLAMA_SWA_TYPE_NONE &&
+        cparams.flash_attn &&
+        n >= 2 && (uint32_t) n <= cparams.n_outputs_max_per_seq && (uint32_t) n <= cparams.n_ubatch;
+    cparams.mtp_chain = ok ? (uint32_t) n : 0;
+    mtp_chain_fed.clear();
+    return ok;
+}
+
+int32_t llama_context::get_mtp_chain_fed(int32_t * ids, int32_t n) {
+    synchronize();
+    const auto * t = model.mtp_chain_table.get();
+    const int32_t m = std::min<int32_t>(n, (int32_t) mtp_chain_fed.size());
+    for (int32_t j = 0; j < m; ++j) {
+        const int32_t id = mtp_chain_fed[j];
+        const bool in = t != nullptr && id >= 0 && (size_t) id < t->in_table.size() && t->in_table[id];
+        ids[j] = in ? id : -1;
+    }
+    return m;
+}
+
 void llama_context::set_causal_attn(bool value) {
     LLAMA_LOG_DEBUG("%s: value = %d\n", __func__, value);
 
@@ -3112,6 +3143,14 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
         if (res->t_head_chk_full != nullptr && n_outputs > 0) {
             llama_mtp_head_check(sched.get(), res, n_outputs, model);
+        }
+
+        // llama_set_mtp_chain: the tokens the chained steps fed on (read by llama_get_mtp_chain_fed after a sync)
+        if (res->t_chain_fed != nullptr) {
+            mtp_chain_fed.resize(ggml_nelements(res->t_chain_fed));
+            ggml_backend_t backend_fed = ggml_backend_sched_get_tensor_backend(sched.get(), res->t_chain_fed);
+            GGML_ASSERT(backend_fed != nullptr);
+            ggml_backend_tensor_get_async(backend_fed, res->t_chain_fed, mtp_chain_fed.data(), 0, mtp_chain_fed.size()*sizeof(int32_t));
         }
 
         n_outputs_prev += n_outputs;
@@ -5716,6 +5755,14 @@ void llama_set_embeddings_layer_inp(llama_context * ctx, uint32_t lid, bool valu
 
 void llama_set_nextn_layer_offset(llama_context * ctx, int32_t offset) {
     ctx->set_nextn_layer_offset(offset);
+}
+
+bool llama_set_mtp_chain(llama_context * ctx, int32_t n) {
+    return ctx->set_mtp_chain(n);
+}
+
+int32_t llama_get_mtp_chain_fed(llama_context * ctx, int32_t * ids, int32_t n) {
+    return ctx->get_mtp_chain_fed(ids, n);
 }
 
 llama_memory_t llama_get_memory(const struct llama_context * ctx) {

@@ -20,6 +20,7 @@ struct llama_cparams {
     int32_t  n_threads_batch; // number of threads to use for batch processing
 
     int32_t  nextn_layer_offset = 0;
+    uint32_t mtp_chain          = 0; // llama_set_mtp_chain: the next decode is a chained MTP draft of this many steps
 
     float rope_freq_base;
     float rope_freq_scale;

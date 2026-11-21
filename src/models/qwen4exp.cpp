@@ -645,13 +645,26 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
 
     inp->h = build_inp_embd_state(inp.get(), hparams.n_embd_out());
 
+    ggml_tensor * inp_tokens_chain = inp->tokens;
+
+    bool all_out = true;
+    for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+        all_out = all_out && ubatch.output[i];
+    }
+    const bool use_chain = cparams.mtp_chain > 0 && (int64_t) cparams.mtp_chain == n_tokens && ubatch.token &&
+        ubatch.n_seqs_unq == 1 && all_out && hparams.swa_type != LLAMA_SWA_TYPE_NONE && model.mtp_chain_table != nullptr;
+
     ggml_tensor * tok_embd;
-    if (ubatch.token) {
+    if (use_chain) {
+        tok_embd = nullptr; // the chain embeds each step itself
+    } else if (ubatch.token) {
         tok_embd = ggml_get_rows(ctx0, model.tok_embd, inp->tokens);
     } else {
         tok_embd = inp->embd;
     }
-    cb(tok_embd, "mtp_tok_embd", il);
+    if (tok_embd) {
+        cb(tok_embd, "mtp_tok_embd", il);
+    }
 
     ggml_tensor * h = inp->h;
 
@@ -681,6 +694,14 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
         GGML_ASSERT(mctx_hyb->get_idx()->get_n_kv() == mctx_hyb->get_attn()->get_n_kv() &&
                 "the indexer cache must track the attention cache cell for cell");
         inp_kpool = build_inp_kpool(mctx_hyb);
+    }
+
+    // llama_set_mtp_chain: n_tokens chained draft steps in this one graph (see build_mtp_chain). Any other ubatch
+    // (e.g. a reserve while the switch is set) takes the normal path; the host then finds no fed tokens and keeps
+    // only step 0, which the normal path computes the same way.
+    if (use_chain) {
+        build_mtp_chain(inp_tokens_chain, h, inp_attn_iswa, il);
+        return;
     }
 
     ggml_tensor * inp_pos     = build_inp_pos();
@@ -777,6 +798,168 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
         ggml_set_output(res->t_head_chk_full);
         ggml_build_forward_expand(gf, res->t_head_chk_full);
     }
+}
+
+// llama_set_mtp_chain: the positions of the chained steps, token-major (step j's n_pos_per_embd values together), so
+// that one step reads a contiguous [n_pos_per_embd] view laid out as a one-token position input
+class llm_graph_input_mtp_chain_pos : public llm_graph_input_i {
+public:
+    llm_graph_input_mtp_chain_pos(int64_t n_pos_per_embd) : n_pos_per_embd(n_pos_per_embd) {}
+    virtual ~llm_graph_input_mtp_chain_pos() = default;
+
+    void set_input(const llama_ubatch * ubatch) override {
+        GGML_ASSERT(ubatch->pos && pos);
+        const int64_t nt = ubatch->n_tokens;
+        std::vector<int32_t> data(nt*n_pos_per_embd);
+        for (int64_t j = 0; j < nt; ++j) {
+            for (int64_t s = 0; s < n_pos_per_embd; ++s) {
+                data[j*n_pos_per_embd + s] = ubatch->pos[s*nt + j];
+            }
+        }
+        ggml_backend_tensor_set(pos, data.data(), 0, data.size()*sizeof(int32_t));
+    }
+
+    bool can_reuse(const llm_graph_params & params) override {
+        return pos->ne[0] == (int64_t) params.ubatch.n_tokens*n_pos_per_embd;
+    }
+
+    ggml_tensor * pos = nullptr; // I32 [n_tokens*n_pos_per_embd]
+
+    const int64_t n_pos_per_embd;
+};
+
+// llama_set_mtp_chain: n_tokens draft steps of the MTP block in one graph. Step j runs the block on one token at
+// position pos0 + j: step 0 on the batch's token 0 and hidden row 0 (as a one-token draft decode), step j > 0 on the
+// token step j - 1 chose (the argmax of its draft logits, embedded from the device table mtp_chain_table) and step
+// j - 1's residual. Every step stores its K/V to the cell of ubatch token j and attends through mask row j, so step j
+// sees steps 0..j - 1 exactly as the one-token decodes of the host loop do. Outputs: the draft logits of every step
+// (rows of t_logits, sampled by the backend chain as usual), their residuals (t_h_nextn) and the fed tokens
+// (t_chain_fed, which the host compares with its own choice: any difference ends the chain at that step).
+void llama_model_qwen4exp::graph_mtp::build_mtp_chain(
+        ggml_tensor * tokens,
+        ggml_tensor * h_in,
+        llm_graph_input_attn_kv_iswa * inp_attn,
+        int il) {
+    const int64_t hc  = hparams.dsv4_hc_mult;
+    const int64_t L   = n_tokens;
+    const int64_t npe = hparams.n_pos_per_embd();
+
+    const auto & layer = model.layers[il];
+    const llama_mtp_chain_table * tab = model.mtp_chain_table.get();
+    const llama_mtp_draft_head  * dh  = model.mtp_draft_head.get();
+    GGML_ASSERT(tab != nullptr);
+
+    // the draft head as in graph_mtp: the derived copy when every output row is sampled on the backend
+    bool use_dh = dh != nullptr && dh->w != nullptr && !samplers.empty() && model.output_s == nullptr;
+    for (uint32_t i = 0; use_dh && i < ubatch.n_tokens; ++i) {
+        if (ubatch.output[i] && samplers.find(ubatch.seq_id[i][0]) == samplers.end()) {
+            use_dh = false;
+        }
+    }
+
+    auto inp_pos = std::make_unique<llm_graph_input_mtp_chain_pos>(npe);
+    inp_pos->pos = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, L*npe);
+    ggml_set_input(inp_pos->pos);
+    ggml_set_name(inp_pos->pos, "mtp_chain_pos");
+    ggml_tensor * pos_all = inp_pos->pos;
+    res->add_input(std::move(inp_pos));
+
+    ggml_tensor * map2 = ggml_reshape_2d(ctx0, tab->map, 1, tab->map->ne[0]);
+    ggml_tensor * ids2 = use_dh ? ggml_reshape_2d(ctx0, dh->ids, 1, dh->n_rows) : nullptr;
+
+    ggml_tensor * h_prev   = ggml_view_2d(ctx0, h_in, h_in->ne[0], 1, h_in->nb[1], 0);
+    ggml_tensor * fed_prev = nullptr;
+
+    ggml_tensor * logits_all = nullptr;
+    ggml_tensor * ids_all    = nullptr;
+    ggml_tensor * fed_all    = nullptr;
+    ggml_tensor * flat_all   = nullptr;
+    ggml_tensor * x_last     = nullptr;
+
+    for (int64_t j = 0; j < L; ++j) {
+        // the step's token embedding: the batch's token 0 from the model's table (host), later ones on the device
+        ggml_tensor * e = nullptr;
+        if (j == 0) {
+            e = ggml_get_rows(ctx0, model.tok_embd, ggml_view_1d(ctx0, tokens, 1, 0));
+        } else {
+            ggml_tensor * slot = ggml_get_rows(ctx0, map2, fed_prev);                 // i32 [1, 1]
+            e = ggml_get_rows(ctx0, tab->emb, ggml_reshape_1d(ctx0, slot, 1));       // f32 [n_embd, 1]
+        }
+        cb(e, "mtp_chain_embd", il);
+
+        ggml_tensor * pos_j = ggml_view_1d(ctx0, pos_all, npe, j*npe*ggml_element_size(pos_all));
+
+        // the MTP block on one token: graph_mtp's body with n_tokens = 1
+        ggml_tensor * h_norm = build_norm(ggml_reshape_3d(ctx0, h_prev, n_embd, hc, 1), layer.nextn.hnorm, nullptr, LLM_NORM_RMS, il);
+        ggml_tensor * e_norm = build_norm(e, layer.nextn.enorm, nullptr, LLM_NORM_RMS, il);
+        e_norm = ggml_repeat_4d(ctx0, ggml_reshape_3d(ctx0, e_norm, n_embd, 1, 1), n_embd, hc, 1, 1);
+
+        ggml_tensor * res_hc = build_lora_mm(layer.nextn.eh_proj, ggml_concat(ctx0, e_norm, h_norm, 0)); // [n_embd, hc, 1]
+
+        hc_mix attn_mix = build_hc_mix(res_hc, layer.hc_attn_norm, layer.hc_attn_down, layer.hc_attn_up, layer.hc_attn_inject, layer.hc_attn_down_inject, il);
+        ggml_tensor * cur = build_layer_attn(nullptr, nullptr, nullptr, attn_mix.cur, pos_j, il, inp_attn, j);
+        res_hc = build_hc_combine(res_hc, cur, attn_mix.inject, il);
+
+        hc_mix ffn_mix = build_hc_mix(res_hc, layer.hc_ffn_norm, layer.hc_ffn_down, layer.hc_ffn_up, layer.hc_ffn_inject, layer.hc_ffn_down_inject, il);
+        cur    = build_layer_ffn(ffn_mix.cur, il);
+        res_hc = build_hc_combine(res_hc, cur, ffn_mix.inject, il);
+
+        ggml_tensor * flat = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, 1);
+
+        hc_mix head_mix = build_hc_mix(ggml_reshape_3d(ctx0, flat, n_embd, hc, 1),
+                layer.nextn.hc_head_norm, layer.nextn.hc_head_down, layer.nextn.hc_head_up, nullptr, nullptr, il);
+        ggml_tensor * x = ggml_is_contiguous(head_mix.cur) ? head_mix.cur : ggml_cont(ctx0, head_mix.cur);
+
+        // the head, its ids and the token this step feeds on
+        ggml_tensor * lg  = nullptr; // [rows, 1]
+        ggml_tensor * idr = nullptr; // i32 [rows] per-step ids (rescore), else nullptr
+        ggml_tensor * fed = nullptr; // i32 [1]
+        if (!use_dh) {
+            lg  = build_lora_mm(model.output, x, model.output_s);
+            fed = ggml_argmax(ctx0, lg);
+        } else {
+            ggml_tensor * ls = dh->hq2 ? ggml_head_scan2(ctx0, dh->w, x, dh->n_embd) : ggml_mul_mat(ctx0, dh->w, x);
+            if (dh->rescore > 0) {
+                const int64_t K = dh->rescore;
+                ggml_tensor * tk  = ggml_top_k(ctx0, ls, (int) K);                                        // i32 [K, 1]
+                ggml_tensor * vid = ggml_get_rows(ctx0, ids2, ggml_reshape_1d(ctx0, tk, K));              // i32 [1, K]
+                ggml_tensor * wr  = ggml_get_rows(ctx0, model.output, ggml_reshape_1d(ctx0, vid, K));     // f32 [n_embd, K]
+                lg  = ggml_mul_mat(ctx0, wr, x);                                                          // [K, 1]
+                idr = ggml_reshape_2d(ctx0, vid, K, 1);
+                fed = ggml_reshape_1d(ctx0, ggml_get_rows(ctx0, vid, ggml_argmax(ctx0, lg)), 1);         // vid [1, K] as rows of 1
+            } else {
+                lg  = ls;
+                fed = ggml_reshape_1d(ctx0, ggml_get_rows(ctx0, ids2, ggml_argmax(ctx0, ls)), 1);
+            }
+        }
+        cb(lg, "mtp_chain_logits", il);
+
+        logits_all = logits_all ? ggml_concat(ctx0, logits_all, lg, 1) : lg;
+        if (idr) {
+            ids_all = ids_all ? ggml_concat(ctx0, ids_all, idr, 1) : idr;
+        }
+        fed_all  = fed_all  ? ggml_concat(ctx0, fed_all,  fed,  0) : fed;
+        flat_all = flat_all ? ggml_concat(ctx0, flat_all, flat, 1) : flat;
+
+        h_prev   = flat;
+        fed_prev = fed;
+        x_last   = x;
+    }
+
+    res->t_h_nextn = flat_all; // the draft context extracts masked rows: one per output = per step
+    cb(res->t_h_nextn, "h_nextn", il);
+    ggml_build_forward_expand(gf, res->t_h_nextn);
+
+    res->t_embd   = x_last;
+    res->t_logits = logits_all;
+    if (use_dh) {
+        res->t_logits_ids = ids_all ? ids_all : dh->ids;
+    }
+
+    ggml_set_name(fed_all, "mtp_chain_fed");
+    ggml_set_output(fed_all);
+    ggml_build_forward_expand(gf, fed_all);
+    res->t_chain_fed = fed_all;
 }
 
 std::pair<ggml_tensor *, ggml_tensor *> llama_model_qwen4exp::graph::build_qkvz(
@@ -1124,8 +1307,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
         ggml_tensor *             cur,
         ggml_tensor *             inp_pos,
         int                       il,
-        llm_graph_input_attn_kv_iswa * inp_attn_iswa) {
+        llm_graph_input_attn_kv_iswa * inp_attn_iswa,
+        int64_t                   chain_tok) {
     const int64_t n_embd_head = hparams.n_embd_head_v();
+    // the tokens of cur: the ubatch, or one token of an MTP draft chain (equal to n_tokens on every other path)
+    const int64_t n_tokens = cur->ne[1];
     GGML_ASSERT(n_embd_head == hparams.n_embd_head_k());
 
     // indexer reads the same block input as q/k/v; no cache or no ratio means dense
@@ -1176,6 +1362,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
 
     if (sel) {
         cur = build_attn_qsa(inp, Qcur, Kcur, Vcur, sel, inp_kpool->n_sel, kq_scale, il);
+    } else if (inp_attn_iswa && chain_tok >= 0) {
+        // one step of an MTP draft chain (graph_mtp): the mask row and cache cell of that ubatch token
+        cur = build_attn_tok(inp_attn_iswa, Qcur, Kcur, Vcur, kq_scale, il, chain_tok);
     } else if (inp_attn_iswa) {
         // the windowed MTP draft block, dense by construction (graph_mtp)
         cur = build_attn(inp_attn_iswa,

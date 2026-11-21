@@ -992,6 +992,10 @@ struct llm_graph_params {
             return false;
         }
 
+        if (cparams.mtp_chain != other.cparams.mtp_chain) {
+            return false;
+        }
+
         return
             cparams.embeddings              == other.cparams.embeddings              &&
             cparams.embeddings_nextn        == other.cparams.embeddings_nextn        &&
@@ -1074,6 +1078,7 @@ public:
     ggml_tensor * t_logits_ids  = nullptr;
     ggml_tensor * t_head_chk_full = nullptr; // LLAMA_MTP_HEAD_CHECK: argmax of the full head, i32 [n_outputs]
     ggml_tensor * t_head_chk_coarse = nullptr; // LLAMA_MTP_HEAD_CHECK with a rescore: the copy's scores [n_rows, n_outputs]
+    ggml_tensor * t_chain_fed = nullptr; // llama_set_mtp_chain: i32 [L], the token each chained step chose and fed on
 
     std::vector<ggml_tensor *> t_layer_inp;
 
@@ -1504,6 +1509,17 @@ struct llm_graph_context {
                     int   il) const;
 
     llm_graph_input_attn_k_iswa * build_attn_inp_k_iswa() const;
+
+    // MTP draft chain (llama_set_mtp_chain): attention of ubatch token tok alone (q/k/v of that one token), against
+    // the cache including the cells the earlier chained steps stored; one sequence, flash attention
+    ggml_tensor * build_attn_tok(
+            llm_graph_input_attn_kv_iswa * inp,
+            ggml_tensor * q_cur, // [n_embd_head_q, n_head_q, 1]
+            ggml_tensor * k_cur, // [n_embd_head_k, n_head_k, 1]
+            ggml_tensor * v_cur, // [n_embd_head_v, n_head_v, 1]
+                  float   kq_scale,
+                    int   il,
+                int64_t   tok) const;
 
     // note: if k_cur is not provided, it will not be stored in the memory
     // note: the K cache is used as V (MLA-style attention)

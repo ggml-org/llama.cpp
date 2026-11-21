@@ -1852,6 +1852,44 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     std::vector<uint32_t> head_stats;
     uint64_t              head_stats_n = 0;
 
+    // LLAMA_MTP_CHAIN=1 (llama_set_mtp_chain): the steps of one sequence's draft as one decode of the draft context.
+    // LLAMA_MTP_CHAIN_CHECK=1 also runs the step-by-step loop after it and counts draft tokens that differ.
+    bool     chain_on       = false;
+    bool     chain_check    = false;
+    bool     chain_suppress = false; // the check's step-by-step rerun
+    uint64_t chain_calls    = 0;     // chained decodes
+    uint64_t chain_steps    = 0;     // steps decoded in them
+    uint64_t chain_used     = 0;     // draft tokens taken from chain rows
+    uint64_t chain_ends_tie = 0;     // the chain fed another token than the host chose (equal logits)
+    uint64_t chain_ends_emb = 0;     // the chosen token has no row in the device embedding table
+    uint64_t chain_fail     = 0;     // set or decode failed: step-by-step instead
+    uint64_t chain_chk_tok  = 0;     // check: draft tokens compared
+    uint64_t chain_chk_diff = 0;     // check: positions that differ (incl. a length difference)
+
+    void chain_log(const char * when) const {
+        if (!chain_on || chain_calls == 0) {
+            return;
+        }
+        SPC_WRN("MTP draft chain (%s): %llu chained decodes, %llu steps, %llu draft tokens from them, ended early: %llu "
+                "tie, %llu no embedding row, %llu failed; check: %llu tokens compared, %llu differ\n", when,
+                (unsigned long long) chain_calls, (unsigned long long) chain_steps, (unsigned long long) chain_used,
+                (unsigned long long) chain_ends_tie, (unsigned long long) chain_ends_emb, (unsigned long long) chain_fail,
+                (unsigned long long) chain_chk_tok, (unsigned long long) chain_chk_diff);
+    }
+
+    // the number of tokens the step-by-step loop drafts for this sequence when no step falls below p_min
+    int draft_cap(llama_seq_id seq_id, const common_speculative_draft_params & dp) const {
+        static const int nmax_long_ctx = std::getenv("LLAMA_MTP_NMAX_LONG_CTX") ? std::atoi(std::getenv("LLAMA_MTP_NMAX_LONG_CTX")) : 0;
+        static const int nmax_long     = std::getenv("LLAMA_MTP_NMAX_LONG")     ? std::atoi(std::getenv("LLAMA_MTP_NMAX_LONG"))     : 0;
+        const int n_max_cur = (nmax_long_ctx > 0 && nmax_long > 0 && dp.pos0 >= nmax_long_ctx)
+                ? std::min(params.n_max, nmax_long) : params.n_max;
+        int cap = std::min(adapt_cap(seq_id), n_max_cur);
+        if (dp.n_max > 0) {
+            cap = std::min(cap, dp.n_max);
+        }
+        return cap;
+    }
+
     void head_stats_write() const {
         if (head_stats_path.empty() || head_stats_n == 0) {
             return;
@@ -2153,6 +2191,16 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
         SPC_TRC("- target h rows on the device: %s\n", dev_rows ? "yes" : "no");
 
+        {
+            const char * ec = getenv("LLAMA_MTP_CHAIN");
+            const char * ek = getenv("LLAMA_MTP_CHAIN_CHECK");
+            chain_on    = ec && atoi(ec) != 0 && !is_mem_shared && !chain_heads && !merge_on && this->params.n_max > 1;
+            chain_check = chain_on && ek && atoi(ek) != 0;
+            if (chain_on) {
+                SPC_WRN("MTP draft chain on (LLAMA_MTP_CHAIN=1)%s\n", chain_check ? ", with the step-by-step check" : "");
+            }
+        }
+
         if (const char * hs = getenv("LLAMA_MTP_HEAD_STATS"); hs && *hs) {
             head_stats_path = hs;
             head_stats.assign(llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx_tgt))), 0);
@@ -2162,6 +2210,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
     ~common_speculative_impl_draft_mtp() override {
         head_stats_write();
+        chain_log("end");
         auto * ctx_dft = this->params.ctx_dft;
         if (dev_rows) {
             llama_set_ctx_state_src(ctx_dft, nullptr);
@@ -2457,6 +2506,103 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
 
         adapt_n_active = n_drafting;
+
+        // LLAMA_MTP_CHAIN: one decode for all steps of one greedy drafting sequence; the step-by-step loop below
+        // continues where the chain ended early (a tie between the device argmax and the host's choice, or a token
+        // without a device embedding row), so the drafts are those of the loop
+        llama_seq_id chain_seq  = -1;
+        llama_pos    chain_pos0 = 0;
+        if (chain_on && !chain_suppress && n_drafting == 1 && n_merged == 0 && !params.probabilistic) {
+            for (llama_seq_id s = 0; s < (llama_seq_id) n_seq; ++s) {
+                if (drafting[s]) {
+                    chain_seq = s;
+                }
+            }
+            auto & dp = dparams[chain_seq];
+            const int L = draft_cap(chain_seq, dp);
+            if (dp.result_q != nullptr || L < 2 || !llama_set_mtp_chain(ctx_dft, L)) {
+                chain_seq = -1;
+            } else {
+                chain_pos0 = dp.pos0;
+                // token 0 (id_last, pending_h) is in the batch; steps 1..L-1 get placeholders the graph replaces
+                for (int t = 1; t < L; ++t) {
+                    const int32_t idx = batch.add(dp.id_last, dp.pos0 + t, chain_seq, true);
+                    batch.set_embd_state(idx, { pending_h[chain_seq].data(), 1, (size_t) n_embd });
+                }
+                const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+                llama_set_mtp_chain(ctx_dft, 0);
+                batch.clear();
+                chain_calls++;
+                if (rc != 0) {
+                    // the failed ubatch's cells were removed by the decode; draft step by step from token 0
+                    chain_fail++;
+                    SPC_WRN("MTP draft chain: decode failed rc=%d, step by step instead\n", (int) rc);
+                    const int32_t idx = batch.add(dp.id_last, dp.pos0, chain_seq, true);
+                    batch.set_embd_state(idx, { pending_h[chain_seq].data(), 1, (size_t) n_embd });
+                    i_last[chain_seq] = idx;
+                } else {
+                    chain_steps += L;
+                    std::vector<int32_t> fed(L, -1);
+                    llama_get_mtp_chain_fed(ctx_dft, fed.data(), L);
+
+                    auto * smpl   = smpls[chain_seq].get();
+                    auto & result = *dp.result;
+                    int  j_last   = L - 1; // the last step whose input was right (its KV cell stays)
+                    bool resume   = false;
+                    for (int j = 0; j < L; ++j) {
+                        common_sampler_sample(smpl, ctx_dft, j, true);
+                        const auto * cur_p = common_sampler_get_candidates(smpl, true);
+
+                        if (!head_stats_path.empty() && cur_p->size > 0) {
+                            const llama_token top = cur_p->data[0].id;
+                            if (top >= 0 && (size_t) top < head_stats.size()) {
+                                head_stats[top]++;
+                            }
+                            if (++head_stats_n % 4096 == 0) {
+                                head_stats_write();
+                            }
+                        }
+
+                        const llama_token id = cur_p->data[0].id;
+                        if (cur_p->data[0].p < params.p_min) {
+                            j_last = j; // the loop decoded step j, then stopped
+                            break;
+                        }
+                        common_sampler_accept(smpl, id, true);
+                        result.push_back(id);
+                        adapt_drafted[chain_seq] = (int32_t) result.size();
+                        chain_used++;
+
+                        if ((int) result.size() >= L) {
+                            j_last = j;
+                            break;
+                        }
+                        if (fed[j] != id) {
+                            // step j + 1 was fed another token: continue step by step from here
+                            (fed[j] < 0 ? chain_ends_emb : chain_ends_tie)++;
+                            j_last = j;
+                            resume = true;
+                            const float * h_row = llama_get_embeddings_nextn_ith(ctx_dft, j);
+                            const int32_t idx = batch.add(id, dp.pos0 + j + 1, chain_seq, true);
+                            batch.set_embd_state(idx, { h_row, 1, (size_t) n_embd });
+                            i_last[chain_seq] = idx;
+                            i = j + 1;
+                            break;
+                        }
+                    }
+                    // the cells of the steps after j_last hold what the step-by-step loop never decodes
+                    llama_memory_seq_rm(llama_get_memory(ctx_dft), chain_seq, dp.pos0 + j_last + 1, -1);
+                    if (!resume) {
+                        drafting[chain_seq] = false;
+                        n_drafting--;
+                    }
+                    if (chain_calls % 256 == 0) {
+                        chain_log("running");
+                    }
+                }
+            }
+        }
+
         while (n_drafting > 0) {
             // each step decodes under a different head, i.e. a different decoder layer, and
             // KV is per layer. process() filled this layer's KV only for positions < pos0
@@ -2595,6 +2741,25 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
             if (dp.result->size() < (size_t) params.n_min) {
                 dp.result->clear();
+            }
+        }
+
+        // LLAMA_MTP_CHAIN_CHECK=1: the same draft step by step from token 0; its tokens and cells are the ones kept
+        if (chain_check && chain_seq >= 0) {
+            auto & dp = dparams[chain_seq];
+            const llama_tokens chained = *dp.result;
+            dp.result->clear();
+            llama_memory_seq_rm(llama_get_memory(ctx_dft), chain_seq, chain_pos0, -1);
+            chain_suppress = true;
+            draft(dparams);
+            chain_suppress = false;
+            const llama_tokens & ref = *dp.result;
+            const size_t n = std::max(chained.size(), ref.size());
+            for (size_t k = 0; k < n; ++k) {
+                chain_chk_tok++;
+                if (k >= chained.size() || k >= ref.size() || chained[k] != ref[k]) {
+                    chain_chk_diff++;
+                }
             }
         }
     }
@@ -3450,6 +3615,15 @@ common_params common_base_params_to_speculative(const common_params & params) {
     result.cache_type_v  = params_spec.cache_type_v;
     result.n_outputs_max = params.n_parallel;
     result.n_outputs_max_per_seq = 1;
+
+    // LLAMA_MTP_CHAIN=1: a chained MTP draft decodes n_max steps of one sequence as n_max outputs
+    {
+        const char * e = getenv("LLAMA_MTP_CHAIN");
+        if (e && atoi(e) != 0 && params_spec.n_max > 1) {
+            result.n_outputs_max         = params.n_parallel * params_spec.n_max;
+            result.n_outputs_max_per_seq = params_spec.n_max;
+        }
+    }
 
     if (params_spec.n_ubatch > 0) {
         result.n_ubatch = params_spec.n_ubatch;
