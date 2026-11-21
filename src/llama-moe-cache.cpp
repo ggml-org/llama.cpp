@@ -1040,25 +1040,63 @@ struct llama_moe_cache::impl {
     // views used by copy_experts
     ggml_context_ptr ctx_views;
 
+    // the largest single allocation of the device after a bank of bank_max bytes failed, the max size of the backend may be below the limit of the driver
+    // (Vulkan reports 1 GiB, drivers allow 2 or 4 GiB): bank_max is halved until an allocation succeeds, then the sizes just under the next GiBs are tried until one fails
+    // returns 0 if an allocation within the max size of the backend fails, the device is out of memory
+    static size_t probe_alloc_limit(ggml_backend_buffer_type_t buft, size_t group_size_max) {
+        auto probe = [&](size_t size) {
+            ggml_backend_buffer_t buf = ggml_backend_buft_alloc_buffer(buft, size);
+            if (buf == nullptr) {
+                return false;
+            }
+            ggml_backend_buffer_free(buf);
+            return true;
+        };
+
+        const size_t max_size  = ggml_backend_buft_get_max_size(buft);
+        const size_t alignment = ggml_backend_buft_get_alignment(buft);
+        size_t ok = max_size;
+        // the sizes just under the following GiB boundaries are tried until an allocation fails or bank_max is reached
+        const size_t gib = (size_t) 1 << 30;
+        for (size_t next = (ok/gib + 1)*gib - alignment; next < group_size_max; next += gib) {
+            if (next <= ok) {
+                continue;
+            }
+            if (!probe(next)) {
+                break;
+            }
+            ok = next;
+        }
+        return ok;
+    }
+
     // splits the groups whose biggest bank does not fit in one allocation of the device into groups of
     // contiguous layers with proportionally split slots, each with its own SLRU
-    static void split_groups(std::vector<group> & groups, const std::vector<device> & devices, int32_t n_expert_used) {
+    // cache_size is the MoE cache size in bytes, the probe does not try allocations beyond it
+    static void split_groups(std::vector<group> & groups, const std::vector<device> & devices, int32_t n_expert_used, int32_t n_zero, size_t cache_size) {
+        std::vector<size_t> alloc_limit(devices.size(), SIZE_MAX);
         for (size_t ig = 0; ig < groups.size(); ++ig) {
             group & g = groups[ig];
             if (g.n_slots == 0) {
                 continue;
             }
-            const size_t max_bank_bytes = ggml_backend_buft_get_max_size(devices[g.id].buft);
+            size_t max_bank_bytes = ggml_backend_buft_get_max_size(devices[g.id].buft);
             if (max_bank_bytes == SIZE_MAX) {
                 continue;
             }
+            if (alloc_limit[g.id] == SIZE_MAX) {
+                alloc_limit[g.id] = probe_alloc_limit(devices[g.id].buft, cache_size);
+                LLAMA_LOG_INFO("%s: %s: Max Probe allocation size %.2f MiB\n", __func__,
+                ggml_type_name(g.ref.back()->type), alloc_limit[g.id]/1024.0/1024.0);
+            }
+            max_bank_bytes = alloc_limit[g.id];
             const char * dev_name = ggml_backend_dev_name(ggml_backend_buft_get_device(devices[g.id].buft));
             // slots that fit in one allocation, including the zero and sentinel slots
             const size_t alignment = ggml_backend_buft_get_alignment(devices[g.id].buft);
             int32_t slots_max = g.n_slots;
             for (const ggml_tensor * t : g.ref) {
                 const size_t ref_slots_max = max_bank_bytes > alignment ? (max_bank_bytes - alignment)/t->nb[2] : 0;
-                slots_max = (int32_t) std::min<size_t>(slots_max, ref_slots_max > 0 ? ref_slots_max - 1 : 0);
+                slots_max = (int32_t) std::min<size_t>(slots_max, ref_slots_max > (size_t) n_zero + 1 ? ref_slots_max - n_zero - 1 : 0);
             }
             // groups needed so that every bank fits into one allocation
             const int32_t k = slots_max > 0 ? (g.n_slots + slots_max - 1)/slots_max : 1;
@@ -1245,7 +1283,7 @@ struct llama_moe_cache::impl {
         }
 
         // banks bigger than a single allocation of the device can not be allocated (4 GiB on RADV)
-        split_groups(groups, devices, n_expert_used);
+        split_groups(groups, devices, n_expert_used, n_zero, size);
 
         for (group & g : groups) {
             const int32_t n_expert  = g.ref[0]->ne[2];
