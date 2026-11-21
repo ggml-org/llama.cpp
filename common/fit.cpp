@@ -7,10 +7,12 @@
 
 #include "../src/llama-ext.h"
 
+#include <algorithm>
 #include <array>
 #include <cassert>
 #include <stdexcept>
 #include <cinttypes>
+#include <cstdlib>
 #include <set>
 #include <string>
 #include <vector>
@@ -345,6 +347,19 @@ static void common_params_fit_impl(
         }
     };
 
+    // LLAMA_FIT_USER_PINS=1 (20 Nov 2026, off by default): user -ot rules (without -ts) no longer make the fit give up.
+    // They stay first in the override list (the first matching rule wins), so the pinned tensors land where the user put
+    // them and are counted on those devices in every measurement; the planner places all other tensors as it would
+    // without them and writes its own rules after the pins. The final placement is logged as a replayable -ts / -ot set.
+    // Unset: user -ot rules end the fit as before.
+    const bool fit_user_pins = [] { const char * e = getenv("LLAMA_FIT_USER_PINS"); return e && atoi(e) > 0; }();
+    size_t tbo_base = 0; // number of user rules at the front of tensor_buft_overrides that the planner must keep
+    if (fit_user_pins && mparams->tensor_buft_overrides && tensor_buft_overrides == mparams->tensor_buft_overrides) {
+        while (tensor_buft_overrides[tbo_base].pattern != nullptr) {
+            tbo_base++;
+        }
+    }
+
     // step 1: get data for default parameters and check whether any changes are necessary in the first place
 
     LOG_TRC("%s: getting device memory data for initial parameters:\n", __func__);
@@ -436,6 +451,97 @@ static void common_params_fit_impl(
         assert(sum_free >= 0 && sum_projected_used >= 0);
         LOG_TRC("%s: projected to use %" PRId64 " MiB of device memory vs. %" PRId64 " MiB of free device memory\n",
             __func__, sum_projected_used/MiB, sum_free/MiB);
+
+        // LLAMA_FIT_CHECK_USER=1|2 (20 Nov 2026, off by default): a placement fixed by the user (-ts and/or -ot, e.g. a
+        // split balanced by time instead of memory) makes the fit give up quietly, at trace level, and the model loads
+        // as given. With this switch the projection of that fixed placement (it includes the -ot pins and the draft /
+        // MTP context) is printed per device at info level against the --fit-target margins; =2 refuses to start when a
+        // device would end below its margin instead of loading into an out-of-memory or a host fallback.
+        bool user_tsplit = false;
+        if (mparams->tensor_split) {
+            for (size_t id = 0; id < nd; id++) {
+                user_tsplit = user_tsplit || mparams->tensor_split[id] != 0.0f;
+            }
+        }
+        const bool user_tbo = mparams->tensor_buft_overrides && mparams->tensor_buft_overrides->pattern != nullptr;
+        const char * check_env = getenv("LLAMA_FIT_CHECK_USER");
+        const int check_user = check_env ? atoi(check_env) : 0;
+        // with LLAMA_FIT_USER_PINS=1 and no -ts the planner runs with the -ot rules as pins (see below): not a fixed placement
+        if (check_user > 0 && (user_tsplit || (user_tbo && !fit_user_pins))) {
+            // layers per device as the model loader assigns them from -ts (positions: layers, skipped NextN layers, output)
+            std::vector<int> il_first(nd, -1), il_last(nd, -1);
+            if (user_tsplit) {
+                const int n_pos = int(hp_ngl + hp_nsk + 1);
+                std::vector<float> splits(nd);
+                float sum = 0.0f;
+                for (size_t id = 0; id < nd; id++) {
+                    sum += mparams->tensor_split[id];
+                    splits[id] = sum;
+                }
+                for (size_t id = 0; id < nd; id++) {
+                    splits[id] /= sum;
+                }
+                for (int il = 0; il < int(hp_ngl); il++) {
+                    const size_t id = std::upper_bound(splits.begin(), splits.end(), float(il)/n_pos) - splits.begin();
+                    if (id < nd) {
+                        il_first[id] = il_first[id] < 0 ? il : il_first[id];
+                        il_last[id]  = il;
+                    }
+                }
+            }
+            bool short_any = false;
+            for (size_t id = 0; id < nd; id++) {
+                const llama_device_memory_data & dmd = dmds_full[id];
+                const bool short_dev = projected_free_per_device[id] < margins[id];
+                short_any = short_any || short_dev;
+                LOG_INF("%s: fit check of the user placement: %s layers %3d-%3d, model %6" PRId64 " + context %6" PRId64 " + compute %6" PRId64
+                    " = %6" PRId64 " MiB, free after %6" PRId64 " MiB, target %6" PRId64 " MiB: %s\n",
+                    __func__, dev_names[id].c_str(), il_first[id], il_last[id],
+                    int64_t(dmd.mb.model/MiB), int64_t(dmd.mb.context/MiB), int64_t(dmd.mb.compute/MiB),
+                    int64_t(dmd.mb.total()/MiB), projected_free_per_device[id]/MiB, margins[id]/MiB, short_dev ? "SHORT" : "ok");
+            }
+            // for each short device: how much has to leave it, and which boundary tensors could take it to a neighbour with room
+            for (size_t id = 0; id < nd; id++) {
+                const int64_t deficit = margins[id] - projected_free_per_device[id];
+                if (deficit <= 0) {
+                    continue;
+                }
+                const int n_l = il_first[id] >= 0 ? il_last[id] - il_first[id] + 1 : 0;
+                const int64_t per_layer = n_l > 0 ? int64_t(dmds_full[id].mb.model) / n_l : 0;
+                std::string hint;
+                for (int side = 0; side < 2 && hint.empty(); side++) {
+                    const int jd = side == 0 ? int(id) + 1 : int(id) - 1; // the next device first: the planner fills back to front
+                    if (jd < 0 || jd >= int(nd)) {
+                        continue;
+                    }
+                    const int64_t room = projected_free_per_device[jd] - margins[jd];
+                    if (room < deficit) {
+                        continue;
+                    }
+                    const int il = side == 0 ? il_last[id] : il_first[id];
+                    const std::string dev_j = ggml_backend_dev_name(devs[jd]);
+                    if (il >= 0) {
+                        hint = "e.g. -ot '^blk\\." + std::to_string(il) + "\\.ffn_(gate|up|down)_exps\\.weight$=" + dev_j +
+                            "' (the experts of its boundary layer " + std::to_string(il) + ", most of a ~" +
+                            std::to_string(per_layer/MiB) + " MiB layer; " + dev_j + " has " + std::to_string(room/MiB) +
+                            " MiB above its target), or one layer less in its -ts share";
+                    } else {
+                        hint = "e.g. a smaller -ts share or -ot rules to " + dev_j + " (" + std::to_string(room/MiB) + " MiB above its target)";
+                    }
+                }
+                if (hint.empty()) {
+                    hint = "no neighbouring device has that much room above its target: lower the context, the slots or a margin";
+                }
+                LOG_INF("%s: fit check: %s needs %" PRId64 " MiB less: %s\n", __func__, dev_names[id].c_str(), deficit/MiB, hint.c_str());
+            }
+            LOG_INF("%s: fit check of the user placement (%s%s%s): %s\n", __func__,
+                user_tsplit ? "-ts" : "", user_tsplit && user_tbo ? " + " : "", user_tbo ? "-ot" : "",
+                short_any ? "SHORT on at least one device" : "fits every device");
+            if (short_any && check_user >= 2) {
+                LOG_ERR("%s: LLAMA_FIT_CHECK_USER=2: the fixed placement misses a device's margin, refusing to start\n", __func__);
+                exit(1);
+            }
+        }
         if (nd == 1) {
             if (projected_free_per_device[0] >= margins[0]) {
                 LOG_TRC("%s: will leave %" PRId64 " >= %" PRId64 " MiB of free device memory, no changes needed\n",
@@ -568,8 +674,11 @@ static void common_params_fit_impl(
     if (!tensor_buft_overrides) {
         throw common_params_fit_exception("did not provide buffer to set tensor_buft_overrides, abort");
     }
-    if (mparams->tensor_buft_overrides && (mparams->tensor_buft_overrides->pattern || mparams->tensor_buft_overrides->buft)) {
+    if (tbo_base == 0 && mparams->tensor_buft_overrides && (mparams->tensor_buft_overrides->pattern || mparams->tensor_buft_overrides->buft)) {
         throw common_params_fit_exception("model_params::tensor_buft_overrides already set by user, abort");
+    }
+    if (tbo_base > 0) {
+        LOG_INF("%s: LLAMA_FIT_USER_PINS: planning around %zu user -ot rule(s) kept as pins\n", __func__, tbo_base);
     }
 
     // step 3: iteratively fill the back to front with "dense" layers
@@ -662,7 +771,7 @@ static void common_params_fit_impl(
 
         mparams.tensor_split = tensor_split;
 
-        size_t itbo = 0;
+        size_t itbo = tbo_base; // user pins (LLAMA_FIT_USER_PINS) stay in front
         for (size_t id = 0; id < nd; id++) {
             il0 += ngl_per_device[id].n_full();
             for (uint32_t il = il0; il < il0 + ngl_per_device[id].n_part; il++) {
@@ -684,6 +793,43 @@ static void common_params_fit_impl(
         tensor_buft_overrides[itbo].buft    = nullptr;
         itbo++;
         mparams.tensor_buft_overrides = tensor_buft_overrides;
+    };
+
+    // LLAMA_FIT_PRINT=1 (20 Nov 2026, off by default; always on with LLAMA_FIT_USER_PINS): the final placement as an explicit,
+    // replayable rule set (LLAMA_ARG_TENSOR_SPLIT + LLAMA_ARG_OVERRIDE_TENSOR give the same layout with the planner out of the
+    // way) and, per device, its layer range and the tensor groups of its boundary layers that sit elsewhere.
+    auto log_placement = [&](const std::vector<ngl_t> & ngl_per_device) {
+        const char * e = getenv("LLAMA_FIT_PRINT");
+        if (!(e && atoi(e) > 0) && tbo_base == 0) {
+            return;
+        }
+        std::string ts, ot;
+        for (size_t id = 0; id < nd; id++) {
+            ts += (id > 0 ? "," : "") + std::to_string(nd > 1 ? int(tensor_split[id]) : int(mparams->n_gpu_layers));
+        }
+        for (size_t i = 0; tensor_buft_overrides[i].pattern != nullptr; i++) {
+            ot += std::string(i > 0 ? "," : "") + tensor_buft_overrides[i].pattern + "=" + ggml_backend_buft_name(tensor_buft_overrides[i].buft);
+        }
+        LOG_INF("%s: fit placement: n_gpu_layers %d, replay with LLAMA_ARG_TENSOR_SPLIT=%s LLAMA_ARG_OVERRIDE_TENSOR='%s'\n",
+            __func__, mparams->n_gpu_layers, ts.c_str(), ot.c_str());
+        uint32_t il0 = hp_ngl + 1;
+        for (size_t id = 0; id < nd; id++) {
+            il0 -= std::min(il0, ngl_per_device[id].n_layer);
+        }
+        for (size_t id = 0; id < nd; id++) {
+            const ngl_t & n = ngl_per_device[id];
+            const bool has_out = id == nd - 1 || (n.n_layer > 0 && std::all_of(ngl_per_device.begin() + id + 1, ngl_per_device.end(),
+                [](const ngl_t & m) { return m.n_layer == 0; }));
+            const uint32_t n_rep = has_out && n.n_layer > 0 ? n.n_layer - 1 : n.n_layer; // the output layer is counted on the last device
+            LOG_INF("%s: fit placement: %s layers %u-%d (%u full, %u partial%s)%s\n", __func__, dev_names[id].c_str(),
+                il0, int(il0 + n_rep) - 1, n.n_full() - (has_out && n.n_layer > 0 ? 1 : 0), n.n_part,
+                n.n_part > 0 ? (n.overflow_type == LAYER_FRACTION_ATTN ? ", first partial keeps attention only" :
+                                n.overflow_type == LAYER_FRACTION_UP   ? ", first partial keeps attention + up" :
+                                n.overflow_type == LAYER_FRACTION_GATE ? ", first partial keeps attention + up + gate" :
+                                                                         ", partials keep all but the routed experts") : "",
+                has_out ? " + output" : "");
+            il0 += n_rep;
+        }
     };
 
     // utility function that returns the memory use per device for given numbers of layers per device
@@ -718,8 +864,8 @@ static void common_params_fit_impl(
     if (hp_nex > 0) {
         const static std::string pattern_moe_all = "blk\\.\\d+\\.ffn_(up|down|gate_up|gate)_(ch|)exps"; // matches all MoE tensors
         ggml_backend_buffer_type_t cpu_buft = ggml_backend_cpu_buffer_type();
-        tensor_buft_overrides[0] = {pattern_moe_all.c_str(), cpu_buft};
-        tensor_buft_overrides[1] = {nullptr, nullptr};
+        tensor_buft_overrides[tbo_base + 0] = {pattern_moe_all.c_str(), cpu_buft};
+        tensor_buft_overrides[tbo_base + 1] = {nullptr, nullptr};
         mparams->tensor_buft_overrides = tensor_buft_overrides;
 
         LOG_TRC("%s: getting device memory data with all MoE tensors moved to system memory:\n", __func__);
@@ -740,8 +886,8 @@ static void common_params_fit_impl(
                 __func__, -global_surplus_cpu_moe/MiB);
         }
 
-        // reset
-        tensor_buft_overrides[0] = {nullptr, nullptr};
+        // reset (user pins, if any, stay)
+        tensor_buft_overrides[tbo_base] = {nullptr, nullptr};
         mparams->tensor_buft_overrides = tensor_buft_overrides;
     }
 
@@ -830,6 +976,7 @@ static void common_params_fit_impl(
     }
     if (hp_nex == 0 || global_surplus_cpu_moe <= 0) {
         set_ngl_tensor_split_tbo(ngl_per_device, overflow_bufts, *mparams);
+        log_placement(ngl_per_device);
         return;
     }
 
@@ -975,6 +1122,7 @@ static void common_params_fit_impl(
     }
 
     set_ngl_tensor_split_tbo(ngl_per_device, overflow_bufts, *mparams);
+    log_placement(ngl_per_device);
 }
 
 enum common_params_fit_status common_fit_params(

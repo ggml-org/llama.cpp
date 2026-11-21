@@ -27,7 +27,9 @@
 #include <iostream>
 #include <iterator>
 #include <random>
+#include <cstdio>
 #include <regex>
+#include <set>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -1235,6 +1237,93 @@ common_gguf_info common_get_gguf_info(const std::string & fname) {
     return info;
 }
 
+// LLAMA_FIT_NO_HOST / LLAMA_FIT_HOST_WARN: the MiB of weights that the fit sent to host memory (the CPU buffer type,
+// a pinned SYCL_Host buffer on the 3 x Arc Pro B70 system) through its own override rules (the first n_user rules are the user's -ot
+// and are not counted), and the layers they belong to. Sizes come from the GGUF headers, matched like the model loader
+// does (the first rule whose pattern regex_search-matches a tensor name wins).
+static int64_t common_fit_host_bytes(const std::vector<std::string> & paths, const llama_model_tensor_buft_override * tbo,
+                                     size_t n_user, std::string & layers) {
+    std::vector<std::pair<std::regex, bool>> rules; // (pattern, goes to host and was written by the fit)
+    for (size_t i = 0; tbo != nullptr && tbo[i].pattern != nullptr; ++i) {
+        // any host buffer type: the plain CPU one the planner writes, or a pinned host type (SYCL_Host) it may be mapped to
+        const bool to_host = tbo[i].buft != nullptr &&
+            (tbo[i].buft == ggml_backend_cpu_buffer_type() || ggml_backend_buft_is_host(tbo[i].buft));
+        rules.emplace_back(std::regex(tbo[i].pattern), i >= n_user && to_host);
+    }
+    bool any = false;
+    for (const auto & r : rules) {
+        any = any || r.second;
+    }
+    if (!any) {
+        return 0;
+    }
+
+    // -m names the first shard only: list every shard from its split.count (as the model loader does)
+    std::vector<std::string> files;
+    for (const auto & path : paths) {
+        if (std::find(files.begin(), files.end(), path) == files.end()) {
+            files.push_back(path);
+        }
+        gguf_init_params gp0 = { /*.no_alloc =*/ true, /*.ctx =*/ nullptr };
+        gguf_context * g0 = gguf_init_from_file(path.c_str(), gp0);
+        if (g0 == nullptr) {
+            continue;
+        }
+        const int64_t kid = gguf_find_key(g0, "split.count");
+        const int n_split = kid < 0 ? 0 :
+            gguf_get_kv_type(g0, kid) == GGUF_TYPE_UINT16 ? (int) gguf_get_val_u16(g0, kid) :
+            gguf_get_kv_type(g0, kid) == GGUF_TYPE_UINT32 ? (int) gguf_get_val_u32(g0, kid) : 0;
+        gguf_free(g0);
+        if (n_split > 1) {
+            for (int idx = 0; idx < n_split; ++idx) {
+                char prefix[4096];
+                char split[4096];
+                bool found = false;
+                for (int no = 1; no <= n_split && !found; ++no) {
+                    if (llama_split_prefix(prefix, sizeof(prefix), path.c_str(), no, n_split) > 0) {
+                        found = true;
+                    }
+                }
+                if (found && llama_split_path(split, sizeof(split), prefix, idx + 1, n_split) > 0 &&
+                    std::find(files.begin(), files.end(), std::string(split)) == files.end()) {
+                    files.push_back(split);
+                }
+            }
+        }
+    }
+
+    int64_t bytes = 0;
+    std::set<int> il_set;
+    for (const auto & path : files) {
+        gguf_init_params gp = { /*.no_alloc =*/ true, /*.ctx =*/ nullptr };
+        gguf_context * g = gguf_init_from_file(path.c_str(), gp);
+        if (g == nullptr) {
+            continue;
+        }
+        for (int64_t it = 0; it < gguf_get_n_tensors(g); ++it) {
+            const char * name = gguf_get_tensor_name(g, it);
+            for (const auto & r : rules) {
+                if (std::regex_search(name, r.first)) {
+                    if (r.second) {
+                        bytes += (int64_t) gguf_get_tensor_size(g, it);
+                        int il = -1;
+                        if (sscanf(name, "blk.%d.", &il) == 1) {
+                            il_set.insert(il);
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+        gguf_free(g);
+    }
+    layers.clear();
+    for (int il : il_set) {
+        layers += (layers.empty() ? "" : ",") + std::to_string(il);
+    }
+    return bytes;
+}
+
 void common_fit_apply(common_params & params, llama_model_params & mparams, llama_context_params & cparams) {
     if (!params.fit_params) {
         return;
@@ -1264,13 +1353,129 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
         /*.shares_model =*/ !has_draft, // an MTP context runs on the weights of the main model
     };
 
-    common_fit_params(params.model.get_paths(), &mparams, &cparams,
-        params.tensor_split,
-        params.tensor_buft_overrides.data(),
-        params.fit_params_target.data(),
-        params.fit_params_min_ctx,
-        has_draft || spec_mtp ? &extra : nullptr,
-        params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR);
+    // LLAMA_FIT_NO_HOST (opt-in, unset/0 = as before): the fit may no longer place weights in host memory silently.
+    //   1: the load stops with an error that names the MiB and the layers.
+    //   2: the context steps down by LLAMA_FIT_NO_HOST_STEP tokens per slot (default 8192) until nothing goes to the
+    //      host, not below LLAMA_FIT_NO_HOST_MIN tokens per slot (default 131072), and the result is logged.
+    // LLAMA_FIT_HOST_WARN=1 (opt-in, implied by LLAMA_FIT_NO_HOST): one warning line with the host MiB, the layers and
+    // the expected cost. The input embeddings (token_embd, always on the host by design, read by get_rows on the CPU)
+    // and the per_layer_token_embd file are not fit rules and are not counted.
+    const int fit_no_host   = [] { const char * e = getenv("LLAMA_FIT_NO_HOST");   return e ? atoi(e) : 0; }();
+    const int fit_host_warn = [] { const char * e = getenv("LLAMA_FIT_HOST_WARN"); return e ? atoi(e) : 0; }();
+
+    size_t n_user_tbo = 0;
+    while (n_user_tbo < params.tensor_buft_overrides.size() && params.tensor_buft_overrides[n_user_tbo].pattern != nullptr) {
+        n_user_tbo++;
+    }
+
+    // what a retry restores: the fit writes tensor_split, the override list and the model / context params in place
+    const std::vector<llama_model_tensor_buft_override> tbo_user = params.tensor_buft_overrides;
+    std::vector<float> ts_user(params.tensor_split, params.tensor_split + 128);
+    const llama_model_params   mparams_user = mparams;
+
+    // LLAMA_FIT_RESERVE_MIB="a,b,c" (opt-in, unset = as before): MiB added to each device's fit target for what is
+    // allocated after the fit and is not in its memory model (on the 3 x Arc Pro B70 system: tape + device checkpoint per slot on
+    // every card; ids-only kept logits, the hq2 / chain draft tables and the staggering lanes on the output card).
+    // A larger target on one card makes the planner move boundary tensors to the cards before it (or, if they have
+    // no room either, to the host: pair it with LLAMA_FIT_NO_HOST). One value applies to every device. The targets
+    // are restored after the fit.
+    const std::vector<size_t> fit_target_user = params.fit_params_target;
+    {
+        const char * e = getenv("LLAMA_FIT_RESERVE_MIB");
+        if (e != nullptr && *e != '\0') {
+            std::vector<long long> add;
+            std::string cur;
+            for (const char * c = e; ; ++c) {
+                if (*c == ',' || *c == '\0') {
+                    add.push_back(cur.empty() ? 0LL : atoll(cur.c_str()));
+                    cur.clear();
+                    if (*c == '\0') {
+                        break;
+                    }
+                } else {
+                    cur += *c;
+                }
+            }
+            std::string applied;
+            for (size_t id = 0; id < params.fit_params_target.size(); ++id) {
+                const long long mib = add.size() == 1 ? add[0] : (id < add.size() ? add[id] : 0LL);
+                if (mib > 0) {
+                    params.fit_params_target[id] += (size_t) mib * 1024 * 1024;
+                }
+                if (id < std::max<size_t>(add.size(), 1)) {
+                    applied += (applied.empty() ? "" : ",") + std::to_string(params.fit_params_target[id] / (1024 * 1024));
+                }
+            }
+            LOG_WRN("%s: LLAMA_FIT_RESERVE_MIB=%s: fit targets per device now %s MiB\n", __func__, e, applied.c_str());
+        }
+    }
+
+    auto run_fit = [&]() {
+        common_fit_params(params.model.get_paths(), &mparams, &cparams,
+            params.tensor_split,
+            params.tensor_buft_overrides.data(),
+            params.fit_params_target.data(),
+            params.fit_params_min_ctx,
+            has_draft || spec_mtp ? &extra : nullptr,
+            params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR);
+    };
+
+    struct target_restore {
+        std::vector<size_t> & dst;
+        const std::vector<size_t> & src;
+        ~target_restore() { dst = src; }
+    } target_restore_guard { params.fit_params_target, fit_target_user };
+
+    run_fit();
+
+    if (fit_no_host <= 0 && fit_host_warn <= 0) {
+        return;
+    }
+
+    std::string host_layers;
+    int64_t host_bytes = common_fit_host_bytes(params.model.get_paths(), params.tensor_buft_overrides.data(), n_user_tbo, host_layers);
+
+    if (host_bytes > 0 && fit_no_host == 2) {
+        const uint32_t n_seq = std::max<uint32_t>(1, cparams.n_seq_max);
+        const uint32_t step  = [] { const char * e = getenv("LLAMA_FIT_NO_HOST_STEP"); return (uint32_t) (e && atoi(e) > 0 ? atoi(e) : 8192); }();
+        const uint32_t vmin  = [] { const char * e = getenv("LLAMA_FIT_NO_HOST_MIN");  return (uint32_t) (e && atoi(e) > 0 ? atoi(e) : 131072); }();
+        const uint32_t n_ctx_first = cparams.n_ctx;
+
+        while (host_bytes > 0 && cparams.n_ctx / n_seq >= vmin + step) {
+            const uint32_t n_ctx_next = (cparams.n_ctx / n_seq - step) * n_seq;
+
+            std::copy(tbo_user.begin(), tbo_user.end(), params.tensor_buft_overrides.begin());
+            std::copy(ts_user.begin(), ts_user.end(), params.tensor_split);
+            mparams = mparams_user;
+            cparams.n_ctx     = n_ctx_next;
+            cparams_dft.n_ctx = n_ctx_next;
+
+            run_fit();
+            host_bytes = common_fit_host_bytes(params.model.get_paths(), params.tensor_buft_overrides.data(), n_user_tbo, host_layers);
+        }
+
+        LOG_WRN("%s: LLAMA_FIT_NO_HOST=2: context %u -> %u (%u per slot, %u slots), %.0f MiB of weights on the host%s\n",
+                __func__, n_ctx_first, cparams.n_ctx, cparams.n_ctx / n_seq, n_seq, host_bytes / 1048576.0,
+                host_bytes > 0 ? " (minimum per slot reached)" : "");
+    }
+
+    if (host_bytes > 0) {
+        LOG_WRN("%s: the fit placed %.0f MiB of weights in host memory (layers %s, n_ctx %u, %u slots): decode runs these "
+                "tensors on the CPU backend (two more graph splits and host syncs per step; B70-R28: -8 %% edit with "
+                "852 MiB), and every prompt ubatch at or above the offload batch size copies the experts it uses over "
+                "PCIe (up to %.0f MiB per ubatch, ~%.2f s at 6 GB/s)\n",
+                __func__, host_bytes / 1048576.0, host_layers.c_str(), cparams.n_ctx, cparams.n_seq_max,
+                host_bytes / 1048576.0, host_bytes / 6.0e9);
+        if (fit_no_host == 1 || (fit_no_host == 2 && host_bytes > 0)) {
+            LOG_ERR("%s: LLAMA_FIT_NO_HOST=%d: stopping the load (%.0f MiB of weights would go to host memory)\n",
+                    __func__, fit_no_host, host_bytes / 1048576.0);
+            throw std::runtime_error("LLAMA_FIT_NO_HOST: the fit would place " + std::to_string(host_bytes / 1048576) +
+                " MiB of weights (layers " + host_layers + ") in host memory; use a smaller context, fewer slots or "
+                "free card memory, or unset LLAMA_FIT_NO_HOST");
+        }
+    } else if (fit_host_warn > 0 || fit_no_host > 0) {
+        LOG_WRN("%s: the fit placed no weights in host memory (n_ctx %u, %u slots)\n", __func__, cparams.n_ctx, cparams.n_seq_max);
+    }
 }
 
 common_init_result::common_init_result(common_params & params, bool model_only) :
@@ -1746,6 +1951,18 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.n_ctx             = params.n_ctx;
     cparams.n_seq_max         = params.n_parallel;
     cparams.n_rs_seq          = params.speculative.need_n_rs_seq();
+    {
+        // LLAMA_RS_SEQ_CAP=<n> (opt-in, unset = n_rs_seq follows the draft cap as before): at most <n> recurrent
+        // rollback snapshots per sequence. Each snapshot is one full recurrent state per slot (Flash Next: 112.6 MiB,
+        // ~37.5 MiB per card on three cards), allocated for every slot up front. A draft longer than <n> takes the
+        // checkpoint (or tape) path that drafts longer than the snapshot count already take, so the output path is
+        // an existing one; speed and memory need the box test. Values < 1 are ignored (the tape needs >= 1).
+        const char * e = getenv("LLAMA_RS_SEQ_CAP");
+        const int cap = e ? atoi(e) : 0;
+        if (cap > 0 && cparams.n_rs_seq > (uint32_t) cap) {
+            cparams.n_rs_seq = (uint32_t) cap;
+        }
+    }
     cparams.n_outputs_max     = std::max(params.n_outputs_max, 0);
     cparams.n_outputs_max_per_seq = std::max(params.n_outputs_max_per_seq, 0);
     cparams.n_batch           = params.n_batch;
