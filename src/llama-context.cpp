@@ -5417,7 +5417,7 @@ int32_t llama_context::spec_tape_run(const std::function<ggml_cgraph * (ggml_con
     synchronize();
 
     const size_t n_tensors = 65536;
-    const size_t buf_size  = ggml_tensor_overhead()*n_tensors + ggml_graph_overhead_custom(16384, false);
+    const size_t buf_size  = ggml_tensor_overhead()*n_tensors + ggml_graph_overhead_custom(LLAMA_TAPE_RB_GRAPH_NODES, false);
     std::vector<uint8_t> buf(buf_size);
 
     ggml_init_params ip = { buf_size, buf.data(), /*no_alloc =*/ true };
@@ -5475,12 +5475,37 @@ int32_t llama_context::spec_tape_rebuild(llama_seq_id seq_id, uint32_t n_keep, b
         return rc;
     }
 
-    rc = spec_tape_run([&](ggml_context * ctx0) {
-        return llama_qwen4exp_tape_rebuild_graph(ctx0, model, *mr, seq_id, cell, n_keep, from_save);
-    });
-    if (rc != llama_memory_recurrent::TAPE_OK) {
-        // the cell may be half written: the caller restores the checkpoint (host or device) before its fallback
-        return rc;
+    // B70-C43: one graph holds the ops of at most llama_tape_rb_segs_per_part() verify ubatches ("segments") over every
+    // recurrent layer; a rebuild over more runs in several parts, each its own graph compute (llama-tape-rebuild.h)
+    std::vector<llama_tape_rb_seg> segs;
+    if (!llama_qwen4exp_tape_cover(*mr, seq_id, n_keep, segs)) {
+        return llama_memory_recurrent::TAPE_E_INCOMPLETE;
+    }
+    uint32_t n_layer_tape = 0;
+    for (const auto & t : mr->tape) {
+        n_layer_tape += t.x != nullptr ? 1 : 0;
+    }
+    const auto parts = llama_tape_rb_parts((uint32_t) segs.size(), llama_tape_rb_segs_per_part(n_layer_tape, LLAMA_TAPE_RB_GRAPH_NODES));
+    if (parts.empty()) {
+        return llama_memory_recurrent::TAPE_E_GRAPH;
+    }
+
+    for (const auto & [seg0, seg1] : parts) {
+        rc = spec_tape_run([&](ggml_context * ctx0) {
+            return llama_qwen4exp_tape_rebuild_graph(ctx0, model, *mr, seq_id, cell, n_keep, from_save, seg0, seg1);
+        });
+        if (rc != llama_memory_recurrent::TAPE_OK) {
+            // the cell may be half written: the caller restores the checkpoint (host or device) before its fallback
+            return rc;
+        }
+    }
+
+    spec_tape_n_rebuilds++;
+    spec_tape_n_parts += parts.size();
+    spec_tape_n_segs  += segs.size();
+    spec_tape_max_segs = std::max<uint64_t>(spec_tape_max_segs, segs.size());
+    if (parts.size() > 1) {
+        spec_tape_n_split++;
     }
 
     mr->tape_commit(seq_id, cell, n_keep, keep_armed);
@@ -5606,6 +5631,17 @@ size_t llama_spec_tape_read_state(llama_context * ctx, llama_seq_id seq_id, int3
         ctx->synchronize();
     }
     return mr->tape_read_state(seq_id, (uint32_t) plane, dst, size);
+}
+
+void llama_spec_tape_stats(const llama_context * ctx, int64_t * out5) {
+    if (out5 == nullptr) {
+        return;
+    }
+    out5[0] = (int64_t) ctx->spec_tape_n_rebuilds;
+    out5[1] = (int64_t) ctx->spec_tape_n_parts;
+    out5[2] = (int64_t) ctx->spec_tape_n_segs;
+    out5[3] = (int64_t) ctx->spec_tape_n_split;
+    out5[4] = (int64_t) ctx->spec_tape_max_segs;
 }
 
 size_t llama_spec_tape_bytes_per_seq(const llama_context * ctx) {

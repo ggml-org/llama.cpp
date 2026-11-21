@@ -89,6 +89,9 @@ enum srv_ht_field {
     SRV_HT_N_IDS_ROWS,         // LLAMA_SRV_SPEC_IDS_ONLY=1: fast rows decided by the device argmax code (no logits read)
     SRV_HT_N_IDS_CHECK,        //   =2: rows whose device code was compared with the token taken
     SRV_HT_N_IDS_TOKDIFF,      //   =2: rows where they differ
+    SRV_HT_N_TAPE_SPLIT,       // tape rebuilds over more ubatches than one graph holds, run in several parts (B70-C43)
+    SRV_HT_N_TAPE_PARTS,       //   graph parts of all rebuilds
+    SRV_HT_N_TAPE_SEGS,        //   verify ubatches (segments) of all rebuilds
     SRV_HT_COUNT,
 };
 
@@ -114,6 +117,19 @@ struct srv_ht_scope {
     explicit srv_ht_scope(srv_ht_field fld) : f(srv_ht_on() ? (int) fld : -1), t0(f >= 0 ? ggml_time_us() : 0) {}
     ~srv_ht_scope() { if (f >= 0) { g_srv_ht[f] += ggml_time_us() - t0; } }
 };
+
+// llama_spec_tape_rebuild, with its part / segment counts added to the host-timing counters
+static int32_t srv_spec_tape_rebuild(llama_context * ctx, llama_seq_id seq_id, int32_t n_keep, bool keep_armed) {
+    int64_t a[5] = {};
+    int64_t b[5] = {};
+    llama_spec_tape_stats(ctx, a);
+    const int32_t rc = llama_spec_tape_rebuild(ctx, seq_id, n_keep, keep_armed);
+    llama_spec_tape_stats(ctx, b);
+    srv_ht_add(SRV_HT_N_TAPE_SPLIT, b[3] - a[3]);
+    srv_ht_add(SRV_HT_N_TAPE_PARTS, b[1] - a[1]);
+    srv_ht_add(SRV_HT_N_TAPE_SEGS,  b[2] - a[2]);
+    return rc;
+}
 
 static void srv_ht_tape_fallback(int32_t rc) {
     switch (rc) {
@@ -505,7 +521,8 @@ struct server_slot {
                 "verify steps %.0f, restores %.0f (rejected %.0f, within n_rs_seq %.0f, avoided %.0f), replay tokens %.0f | "
                 "tape %.1f ms: armed %.0f, rebuilt %.0f, fallbacks unsup %.0f alloc %.0f long %.0f rows %.0f cell %.0f graph %.0f, "
                 "checks %.0f (not bitwise %.0f, token differs %.0f) | device checkpoints %.0f (refused %.0f, restored %.0f, "
-                "check not bitwise %.0f) | greedy rows fast %.0f, slow %.0f | ids rows %.0f, checked %.0f (token differs %.0f)\n",
+                "check not bitwise %.0f) | greedy rows fast %.0f, slow %.0f | ids rows %.0f, checked %.0f (token differs %.0f) | "
+                "tape rebuild parts: split %.0f, parts %.0f, segments %.0f\n",
                 stats.t_gen_ms(),
                 s(SRV_HT_DRAFT)*ms, s(SRV_HT_CKPT_SAVE)*ms,
                 s(SRV_HT_N_CKPT_SAVE), s(SRV_HT_N_CKPT_SAVE) > 0 ? s(SRV_HT_CKPT_SAVE_BYTES)*mib/s(SRV_HT_N_CKPT_SAVE) : 0.0,
@@ -520,7 +537,8 @@ struct server_slot {
                 s(SRV_HT_N_TAPE_CHECK), s(SRV_HT_N_TAPE_CHECK_BAD), s(SRV_HT_N_TAPE_CHECK_TOKDIFF),
                 s(SRV_HT_N_DEVCKPT), s(SRV_HT_N_DEVCKPT_FB), s(SRV_HT_N_DEVCKPT_RESTORE), s(SRV_HT_N_DEVCKPT_CHECK_BAD),
                 s(SRV_HT_N_FAST_ROWS), s(SRV_HT_N_SLOW_ROWS),
-                s(SRV_HT_N_IDS_ROWS), s(SRV_HT_N_IDS_CHECK), s(SRV_HT_N_IDS_TOKDIFF));
+                s(SRV_HT_N_IDS_ROWS), s(SRV_HT_N_IDS_CHECK), s(SRV_HT_N_IDS_TOKDIFF),
+                s(SRV_HT_N_TAPE_SPLIT), s(SRV_HT_N_TAPE_PARTS), s(SRV_HT_N_TAPE_SEGS));
         SLT_INF(*this, "host-timing lib (ms): decode %.1f = prep %.1f + build %.1f (%.0f of %.0f ubatches) + inputs %.1f + compute %.1f "
                 "+ output %.1f (+ rest); sync outside decode %.1f | decodes %.0f, tokens %.0f, outputs %.0f "
                 "(server-wide: while other slots generate, their work is included)\n",
@@ -5636,7 +5654,7 @@ private:
                             }
                             // with a device checkpoint the rebuild reads the old state from it; keep it armed until
                             // the rebuild is known to have worked (a failure restores from it below)
-                            const int32_t rc = llama_spec_tape_rebuild(slot.ctx_tgt, slot.id, (int32_t) n_keep, slot.spec_tape_devsaved);
+                            const int32_t rc = srv_spec_tape_rebuild(slot.ctx_tgt, slot.id, (int32_t) n_keep, slot.spec_tape_devsaved);
                             if (rc == 0) {
                                 rolled_back = true;
                                 tape_done   = true;
@@ -5688,7 +5706,7 @@ private:
                             if (have_verify) {
                                 // A: the rebuild over every row of the batch must give the verify graph's final state, bit for bit
                                 GGML_ASSERT(slot.spec_ckpt.load_tgt(slot.ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
-                                rc = llama_spec_tape_rebuild(slot.ctx_tgt, slot.id, (int32_t) n_draft + 1, true);
+                                rc = srv_spec_tape_rebuild(slot.ctx_tgt, slot.id, (int32_t) n_draft + 1, true);
                             }
                             if (rc == 0 && llama_spec_tape_read_state(slot.ctx_tgt, slot.id, 0, s_rebuilt.data(), n_state) == n_state) {
                                 size_t n_diff = 0;
@@ -5711,7 +5729,7 @@ private:
                                 // B: the real rebuild after row k, then the tape path's next-token logits: the correction
                                 // token decoded alone on the rebuilt state and the attention cells of rows 0..k
                                 GGML_ASSERT(slot.spec_ckpt.load_tgt(slot.ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
-                                rc = llama_spec_tape_rebuild(slot.ctx_tgt, slot.id, (int32_t) n_keep, false);
+                                rc = srv_spec_tape_rebuild(slot.ctx_tgt, slot.id, (int32_t) n_keep, false);
                                 // the check decode replaces the context's logits: not while another slot of this batch
                                 // still has to read its own
                                 bool other_pending = false;
