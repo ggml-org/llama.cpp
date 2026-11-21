@@ -1491,6 +1491,17 @@ bool llama_context::set_ids_readback(int32_t mode, int32_t n_rows) {
         LLAMA_LOG_WARN("%s: not for an embeddings context\n", __func__);
         return false;
     }
+    // 21 Nov 2026: refused under the tensor split (-sm tensor), as backend sampling is (set_sampler). The meta backend
+    // splits output.weight on axis 1, so the logits are split along the vocab (axis 0) across the cards: the
+    // set_rows into logits_dev (a mirrored tensor) fails split_states_equal in handle_set_rows
+    // (ggml-backend-meta.cpp:873), and ggml_argmax_strict has no split rule at all (an argmax over a vocab-split row
+    // needs a cross-card combine; the meta backend only has the sum all-reduce for PARTIAL tensors). The server then
+    // reads the logits back as before (greedy fast path unchanged).
+    if (model.split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
+        LLAMA_LOG_WARN("%s: mode %d: not supported with SPLIT_MODE_TENSOR (vocab-split logits); logits are read back as before\n",
+                __func__, mode);
+        return false;
+    }
 
     ggml_backend_dev_t dev = model.dev_output();
     if (dev == nullptr) {
