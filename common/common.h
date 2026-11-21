@@ -21,6 +21,7 @@
 #include <filesystem>
 #include <fstream>
 #include <cstdio>
+#include <cstdlib>
 
 #if defined(_WIN32) && !defined(_WIN32_WINNT)
 #define _WIN32_WINNT 0x0A00
@@ -425,7 +426,19 @@ struct common_params_speculative {
                    t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR;
         });
 
-        return needs_rs_seq ? draft.n_max : 0u;
+        uint32_t n = needs_rs_seq ? (uint32_t) draft.n_max : 0u;
+
+        // LLAMA_SPEC_RS_NGRAM=N (opt-in, unset or 0 = the sizing above): with ngram-mod in the list, keep rollback
+        // snapshots for n-gram drafts of up to min(N, ngram-mod n-max) tokens as well. Without them every n-gram draft
+        // longer than the model drafter's n-max saves the slot's whole recurrent state to the host before its verify
+        // (Arc A770: ~240 ms per step on 2 cards). Costs N + 1 recurrent-state rows per sequence instead of
+        // draft n-max + 1 (the "RS buffer size" lines of the load log show it).
+        static const int rs_ngram = [] { const char * e = std::getenv("LLAMA_SPEC_RS_NGRAM"); return e ? std::max(0, std::atoi(e)) : 0; }();
+        if (rs_ngram > 0 && std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_NGRAM_MOD) != types.end()) {
+            n = std::max(n, (uint32_t) std::max(0, std::min(rs_ngram, ngram_mod.n_max)));
+        }
+
+        return n;
     }
 };
 
