@@ -107,6 +107,10 @@ enum srv_ht_field {
     SRV_HT_STG_DEC_QUEUE_US,   //     whole device queue (synchronize fallback / direct barrier)
     SRV_HT_STG_DEC_DRAIN_US,   //     drain of a card's worker
     SRV_HT_STG_DEC_FREE_US,    //     buffer free (drain + device wait)
+    SRV_HT_STG_DEC_ALONE_US,   //   (r5) decode-call time of staggered steps queued with NO other step in flight
+    SRV_HT_STG_SH_DEC_US,      //   (r5) decode-call time on the shared path while the switch is on, of which
+    SRV_HT_STG_SH_DEC_OWN_US,  //     own-lane synchronize inside the call (a host wait in the middle of the graph,
+                               //     e.g. a CPU split that needs a GPU result: sched "sync site 11")
     SRV_HT_COUNT,
 };
 
@@ -622,7 +626,7 @@ struct server_slot {
                 "shared iterations %.0f (prompt %.0f, kind %.0f, one slot %.0f, mtp %.0f), drained %.0f, "
                 "whole-queue waits with another step in flight %.0f (in calls of %.1f ms), held back by depth %.0f | "
                 "decode-call with another step in flight %.1f ms: own-sync %.1f, event-seq %.1f, event-queue %.1f, queue %.1f, "
-                "drain %.1f, free %.1f\n",
+                "drain %.1f, free %.1f | decode-call alone %.1f ms | shared-path decode-call %.1f ms (own-sync %.1f)\n",
                 stats.t_gen_ms(),
                 s(SRV_HT_DRAFT)*ms, s(SRV_HT_CKPT_SAVE)*ms,
                 s(SRV_HT_N_CKPT_SAVE), s(SRV_HT_N_CKPT_SAVE) > 0 ? s(SRV_HT_CKPT_SAVE_BYTES)*mib/s(SRV_HT_N_CKPT_SAVE) : 0.0,
@@ -643,7 +647,8 @@ struct server_slot {
                 s(SRV_HT_N_STG_COUPLED), s(SRV_HT_STG_COUPLED_US)*ms, s(SRV_HT_N_STG_DEPTH),
                 s(SRV_HT_STG_DEC_BUSY_US)*ms, s(SRV_HT_STG_DEC_OWN_US)*ms, s(SRV_HT_STG_DEC_EVSEQ_US)*ms,
                 s(SRV_HT_STG_DEC_EVQ_US)*ms, s(SRV_HT_STG_DEC_QUEUE_US)*ms, s(SRV_HT_STG_DEC_DRAIN_US)*ms,
-                s(SRV_HT_STG_DEC_FREE_US)*ms);
+                s(SRV_HT_STG_DEC_FREE_US)*ms, s(SRV_HT_STG_DEC_ALONE_US)*ms, s(SRV_HT_STG_SH_DEC_US)*ms,
+                s(SRV_HT_STG_SH_DEC_OWN_US)*ms);
         if (ctx_dft != nullptr) {
             int64_t dl[LLAMA_HOST_TIMING_COUNT] = {};
             if (llama_host_timing_get(ctx_dft, dl, LLAMA_HOST_TIMING_COUNT)) {
@@ -4412,12 +4417,16 @@ private:
             // r4: what the decode call waits for while another step is in flight
             const bool busy = srv_ht_on() && probe.on;
             uint64_t   w0[6] = {}, w1[6] = {};
-            const int64_t t0 = busy ? ggml_time_us() : 0;
+            const int64_t t0   = busy ? ggml_time_us() : 0;
+            const int64_t t_q0 = srv_ht_on() ? ggml_time_us() : 0;
             if (busy) {
                 srv_host_waits(w0);
             }
             srv_ht_scope ht_decode(SRV_HT_DECODE);
             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+            if (!busy && srv_ht_on()) {
+                srv_ht_add(SRV_HT_STG_DEC_ALONE_US, (int64_t) (ggml_time_us() - t_q0));
+            }
             if (busy) {
                 srv_host_waits(w1);
                 srv_ht_add(SRV_HT_STG_DEC_BUSY_US, ggml_time_us() - t0);
@@ -5655,8 +5664,20 @@ private:
         int ret = 0;
         queue_tasks.yield_to_queue([&]() {
             {
+                // r5: with LLAMA_SRV_STAGGER on, the shared path's decode-call time and its own-lane waits inside the call
+                const bool sh = stg_ok && srv_ht_on();
+                uint64_t   w0[6] = {}, w1[6] = {};
+                const int64_t t0 = sh ? ggml_time_us() : 0;
+                if (sh) {
+                    srv_host_waits(w0);
+                }
                 srv_ht_scope ht_decode(SRV_HT_DECODE);
                 ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+                if (sh) {
+                    srv_host_waits(w1);
+                    srv_ht_add(SRV_HT_STG_SH_DEC_US, ggml_time_us() - t0);
+                    srv_ht_add(SRV_HT_STG_SH_DEC_OWN_US, (int64_t) (w1[0] - w0[0]));
+                }
             }
             if (ret == 0 && has_output) {
                 srv_ht_scope ht_sync(SRV_HT_SYNC);
