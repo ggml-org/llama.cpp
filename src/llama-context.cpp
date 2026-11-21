@@ -1047,6 +1047,27 @@ void llama_context::sched_reserve() {
         n_input_tensors_tg = this->n_input_tensors;
     }
 
+    // three-conv: LLAMA_QSA_QCHUNK chunks the QSA mask per KV stream, so the n_seqs-stream pp graph (n_tokens / n_seqs
+    // rows per stream) needs a smaller mask than a ONE-slot prompt ubatch (chunk rows). Reserve the one-stream pp graph
+    // as well; the buffers keep the larger size of the two (ggml-alloc only grows them)
+    {
+        static const int qchunk = [] { const char * e = getenv("LLAMA_QSA_QCHUNK"); return e ? atoi(e) : 0; }();
+        if (qchunk > 0 && n_seqs > 1 && !cparams.training) {
+            // no_alloc (the fit planner's measurement): the planner reads backend_buf_exp_size, so take the larger
+            std::vector<size_t> sizes_1(backend_buf_exp_size.size(), 0);
+            auto * gf = graph_reserve(n_tokens, 1, n_outputs_pp, mctx.get(),
+                    model.no_alloc(), model.no_alloc() ? sizes_1.data() : nullptr);
+            if (!gf) {
+                throw std::runtime_error("failed to allocate compute pp buffers (one-stream reserve, LLAMA_QSA_QCHUNK)");
+            }
+            if (model.no_alloc()) {
+                for (size_t i = 0; i < sizes_1.size(); ++i) {
+                    backend_buf_exp_size[i] = std::max(backend_buf_exp_size[i], sizes_1[i]);
+                }
+            }
+        }
+    }
+
     // reserve again with pp graph to avoid ggml-alloc reallocations during inference
     {
         // TODO: the worst case graph is not always reached for `n_seqs > 1`
