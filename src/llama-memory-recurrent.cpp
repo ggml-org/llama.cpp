@@ -5,6 +5,7 @@
 #include "llama-io.h"
 #include "llama-batch.h"
 #include "llama-model.h"
+#include "llama-tape-follow-gate.h"
 
 #include <algorithm>
 #include <cassert>
@@ -1892,8 +1893,17 @@ int32_t llama_memory_recurrent::tape_follow_tail(llama_seq_id seq_id) {
     }
     static const bool follow = [] { const char * e = getenv("LLAMA_SPEC_TAPE_FOLLOW_CELL"); return e == nullptr || atoi(e) != 0; }();
     static int n_logged = 0;
-    const bool ok = follow && tail >= 0 && (uint32_t) tail < size && cells[tail].seq_id.size() == 1 &&
-                    cells[tail].has_seq_id(seq_id) && (cells[tail].src < 0 || cells[tail].src == tail) && rs_idx[seq_id] == 0;
+    llama_tape_follow_gate_in g;
+    g.follow = follow;
+    g.tail   = tail;
+    g.size   = size;
+    if (tail >= 0 && (uint32_t) tail < size) {
+        g.tail_n_seq   = cells[tail].seq_id.size();
+        g.tail_has_seq = cells[tail].has_seq_id(seq_id);
+        g.tail_src     = cells[tail].src;
+        g.rs_idx       = (size_t) seq_id < rs_idx.size() ? (uint32_t) rs_idx[seq_id] : 0u;
+    }
+    const bool ok = llama_tape_follow_ok(g);
     if (n_logged < 20) {
         n_logged++;
         const auto & old = cells[a.save_cell];

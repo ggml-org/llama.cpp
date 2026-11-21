@@ -5,6 +5,7 @@
 #include "../tools/server/server-decision.h"
 #include "../tools/server/server-schema.h"
 #include "../tools/server/server-slot-sched.h"
+#include "../src/llama-tape-follow-gate.h"
 
 #include <algorithm>
 #include <cmath>
@@ -936,6 +937,41 @@ static void test_pcm_f32_to_s16(testing & t) {
     t.assert_true ("empty",          pcm_f32_to_s16(nullptr, 0).empty());
 }
 
+// B70-C30 / C33: may a device checkpoint follow its sequence to the tail cell another ubatch's cell re-order moved it
+// to? The follow case is the state the box logged before the abort with LLAMA_SPEC_TAPE_FOLLOW_CELL=0 (B70-R42:
+// "seq 1: device checkpoint taken from cell 1, the sequence's tail is now cell 0 (... tail cell: 1 seq id(s), src 0,
+// pos 234, rs_idx 0 ...)"), three recurrent cells
+static void test_tape_follow_gate(testing & t) {
+    llama_tape_follow_gate_in box;
+    box.follow       = true;
+    box.tail         = 0;
+    box.size         = 3;
+    box.tail_n_seq   = 1;
+    box.tail_has_seq = true;
+    box.tail_src     = 0;
+    box.rs_idx       = 0;
+    t.assert_true("R42 state: the move is followed", llama_tape_follow_ok(box));
+
+    llama_tape_follow_gate_in g = box;
+    g.tail_src = -1;
+    t.assert_true("no src set: followed", llama_tape_follow_ok(g));
+
+    g = box; g.follow = false;
+    t.assert_true("LLAMA_SPEC_TAPE_FOLLOW_CELL=0: refused (old behaviour)", !llama_tape_follow_ok(g));
+    g = box; g.tail_src = 2;
+    t.assert_true("pending copy from another cell: refused", !llama_tape_follow_ok(g));
+    g = box; g.tail_n_seq = 2;
+    t.assert_true("tail cell shared: refused", !llama_tape_follow_ok(g));
+    g = box; g.tail_has_seq = false;
+    t.assert_true("tail cell without the sequence: refused", !llama_tape_follow_ok(g));
+    g = box; g.rs_idx = 2;
+    t.assert_true("rollback plane selected: refused", !llama_tape_follow_ok(g));
+    g = box; g.tail = -1;
+    t.assert_true("no tail: refused", !llama_tape_follow_ok(g));
+    g = box; g.tail = 3;
+    t.assert_true("tail out of range: refused", !llama_tape_follow_ok(g));
+}
+
 int main(int argc, char ** argv) {
     testing t;
 
@@ -965,6 +1001,7 @@ int main(int argc, char ** argv) {
     t.test("stop_strings",    test_stop_strings);
     t.test("speech_convert",  test_speech_convert);
     t.test("pcm_f32_to_s16",  test_pcm_f32_to_s16);
+    t.test("tape_follow_gate", test_tape_follow_gate);
 
     return t.summary();
 }
