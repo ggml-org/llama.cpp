@@ -84,6 +84,14 @@ public:
     // Whether pools are kpool consecutive cells in sequence order (qwen4exp) instead of kpool consecutive positions.
     bool get_kpool_by_order() const { return hparams_idx.indexer_kpool_by_order; }
 
+    // LLAMA_KPOOL_OWN_SEQ=1 (read at construction): the block scorer sees only the pools of the ubatch's sequences
+    bool get_kpool_own_seq() const { return kpool_own_seq; }
+
+    // pools selected per token at most (top_k / kpool), 0 if unknown
+    uint32_t get_kpool_top_cap() const {
+        return hparams_idx.indexer_kpool > 0 ? hparams_idx.indexer_top_k / hparams_idx.indexer_kpool : 0;
+    }
+
     // Which cells of a sequence make up which pool of kpool consecutive positions (or cells, in order mode).
     // It is kept here because it outlives the batch: pools are fixed by the positions relative to the
     // sequence's first one, so a ubatch only ever appends to it. A sequence edit drops it from the stale
@@ -116,6 +124,8 @@ private:
     // the indexer cache holds one key head per layer, so it needs its own hparams:
     // llama_kv_cache keeps a reference to what it is given
     llama_hparams hparams_idx;
+
+    const bool kpool_own_seq;
 
     const std::unique_ptr<llama_kv_cache> mem_idx;
 
