@@ -5463,6 +5463,10 @@ int32_t llama_context::spec_tape_rebuild(llama_seq_id seq_id, uint32_t n_keep, b
         if (arm.bad || n_keep == 0 || n_keep > arm.n_seen || n_keep > arm.n_rows) {
             return llama_memory_recurrent::TAPE_E_INCOMPLETE;
         }
+        // B70-C30: the tail cell may have been moved by another ubatch's cell re-order since the save
+        if (mr->tape_follow_tail(seq_id) < 0) {
+            return llama_memory_recurrent::TAPE_E_CELL;
+        }
         rc = mr->tape_check_saved(seq_id, cell);
     } else {
         rc = mr->tape_check(seq_id, n_keep, cell);
@@ -5549,7 +5553,11 @@ int32_t llama_context::spec_tape_restore(llama_seq_id seq_id) {
     if (!arm.on || !arm.dev_saved) {
         return llama_memory_recurrent::TAPE_E_NOT_ARMED;
     }
-    // the cell must still be the saved one and hold this sequence alone
+    // the cell must still be the saved one and hold this sequence alone (B70-C30: or the sequence's current tail
+    // cell after another ubatch's cell re-order moved it; tape_follow_tail checks it and updates save_cell)
+    if (mr->tape_follow_tail(seq_id) < 0) {
+        return llama_memory_recurrent::TAPE_E_CELL;
+    }
     const int32_t tail = mr->cells[seq_id].tail;
     if (tail < 0 || (uint32_t) tail != arm.save_cell || mr->cells[tail].seq_id.size() != 1) {
         return llama_memory_recurrent::TAPE_E_CELL;

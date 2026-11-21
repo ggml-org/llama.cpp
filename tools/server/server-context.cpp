@@ -5652,7 +5652,8 @@ private:
                                     // then take the host checkpoint from it, so the restore path below has a valid one
                                     const int32_t rr = llama_spec_tape_restore(slot.ctx_tgt, slot.id);
                                     if (rr != 0) {
-                                        GGML_ABORT("speculative tape: device checkpoint restore failed (%d) after a failed rebuild (%d)", rr, rc);
+                                        GGML_ABORT("speculative tape: device checkpoint restore failed (%d) after a failed rebuild (%d), slot %d "
+                                                   "(see the tape_follow_tail warning above for the cell state)", rr, rc, slot.id);
                                     }
                                     srv_ht_add(SRV_HT_N_DEVCKPT_RESTORE, 1);
                                     slot.spec_ckpt.update_tgt(slot.ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);

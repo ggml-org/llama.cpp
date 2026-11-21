@@ -1878,6 +1878,43 @@ int32_t llama_memory_recurrent::tape_check_saved(llama_seq_id seq_id, uint32_t &
     return TAPE_OK;
 }
 
+int32_t llama_memory_recurrent::tape_follow_tail(llama_seq_id seq_id) {
+    if (seq_id < 0 || (size_t) seq_id >= tape_arms.size() || !tape_arms[seq_id].on || !tape_arms[seq_id].dev_saved) {
+        return TAPE_E_NOT_ARMED;
+    }
+    auto & a = tape_arms[seq_id];
+    if ((uint32_t) seq_id >= size) {
+        return TAPE_E_CELL;
+    }
+    const int32_t tail = cells[seq_id].tail;
+    if (tail >= 0 && (uint32_t) tail == a.save_cell) {
+        return TAPE_OK;
+    }
+    static const bool follow = [] { const char * e = getenv("LLAMA_SPEC_TAPE_FOLLOW_CELL"); return e == nullptr || atoi(e) != 0; }();
+    static int n_logged = 0;
+    const bool ok = follow && tail >= 0 && (uint32_t) tail < size && cells[tail].seq_id.size() == 1 &&
+                    cells[tail].has_seq_id(seq_id) && (cells[tail].src < 0 || cells[tail].src == tail) && rs_idx[seq_id] == 0;
+    if (n_logged < 20) {
+        n_logged++;
+        const auto & old = cells[a.save_cell];
+        LLAMA_LOG_WARN("%s: seq %d: device checkpoint taken from cell %u, the sequence's tail is now cell %d "
+                "(cell %u now holds %zu seq id(s)%s, pos %d; tail cell: %zu seq id(s), src %d, pos %d, rs_idx %u, "
+                "saved pos %d): %s\n", __func__, seq_id, a.save_cell, tail, a.save_cell, old.seq_id.size(),
+                old.seq_id.empty() ? "" : (old.has_seq_id(seq_id) ? " incl. this one" : ", another sequence"), old.pos,
+                tail >= 0 && (uint32_t) tail < size ? cells[tail].seq_id.size() : (size_t) 0,
+                tail >= 0 && (uint32_t) tail < size ? cells[tail].src : -1,
+                tail >= 0 && (uint32_t) tail < size ? cells[tail].pos : -1,
+                (uint32_t) seq_id < rs_idx.size() ? (uint32_t) rs_idx[seq_id] : 0u, a.save_pos,
+                ok ? "following the move (state rows are per sequence)" : (follow ? "refused" : "refused (LLAMA_SPEC_TAPE_FOLLOW_CELL=0)"));
+    }
+    if (!ok) {
+        return TAPE_E_CELL;
+    }
+    a.save_cell = (uint32_t) tail;
+    tape_n_follow++;
+    return 1;
+}
+
 void llama_memory_recurrent::tape_restore_done(llama_seq_id seq_id) {
     const auto & a = tape_arms[seq_id];
     auto & c = cells[a.save_cell];

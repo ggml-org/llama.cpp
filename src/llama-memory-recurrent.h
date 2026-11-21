@@ -200,6 +200,15 @@ public:
     int32_t tape_check_saved(llama_seq_id seq_id, uint32_t & cell) const;
     void    tape_restore_done(llama_seq_id seq_id);
 
+    // B70-C30: find_slot's "gather and re-order" swaps cell metadata so that a ubatch's sequences sit in contiguous
+    // cells, which can move the tail cell of a sequence that is NOT in that ubatch (e.g. two slots' prompt ubatch while
+    // a third slot's verify holds a device checkpoint). The device checkpoint rows are per seq_id, not per cell, so
+    // the saved state stays valid: follow the sequence to its current tail cell when that cell holds it alone with no
+    // pending copy or rollback plane. Returns TAPE_OK (unchanged), 1 (moved, save_cell updated) or TAPE_E_CELL.
+    // LLAMA_SPEC_TAPE_FOLLOW_CELL=0 restores the old refusal (then the server aborts as before).
+    int32_t  tape_follow_tail(llama_seq_id seq_id);
+    uint64_t tape_n_follow = 0; // moves followed (diagnostics)
+
     // human-readable tape and device-checkpoint sizes per buffer (per sequence), for the server log
     std::string tape_describe() const;
     int32_t tape_arm(llama_seq_id seq_id, llama_pos pos0, uint32_t n_rows, uint32_t rows_max);
