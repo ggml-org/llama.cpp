@@ -111,6 +111,14 @@ enum srv_ht_field {
     SRV_HT_STG_SH_DEC_US,      //   (r5) decode-call time on the shared path while the switch is on, of which
     SRV_HT_STG_SH_DEC_OWN_US,  //     own-lane synchronize inside the call (a host wait in the middle of the graph,
                                //     e.g. a CPU split that needs a GPU result: sched "sync site 11")
+    SRV_HT_N_STG_MTP_STEPS,    // (stagger-chain) staggered steps whose draft was a chained MTP draft
+    SRV_HT_N_STG_MTP_EARLY,    //   of them: the chain ended early (no row / tie / failed), the step loop finished it
+    SRV_HT_N_STG_MTP_UNCHAINED,//   staggered steps of an MTP slot whose MTP draft did not chain (cap < 2, refused)
+    SRV_HT_STG_MTP_WAIT_BUSY_US,//  chain read-back wait (llama_get_mtp_chain_fed) while another slot's step was in flight
+    SRV_HT_STG_MTP_WAIT_ALONE_US,// chain read-back wait with no other step in flight
+    SRV_HT_N_STG_FB_MTP_EARLY, //   shared iterations: an MTP slot held back by its recent chain early ends (in "mtp")
+    SRV_HT_N_STG_FB_MTP_FEW,   //   shared iterations: chained MTP slots, fewer generating slots than LLAMA_SRV_STAGGER_MTP_MIN
+    SRV_HT_N_STG_FB_MTP_MIXED, //   shared iterations: chained MTP slot next to an n-gram slot (LLAMA_SRV_STAGGER_MTP_MIXED=0)
     SRV_HT_COUNT,
 };
 
@@ -237,6 +245,33 @@ static bool srv_spec_type_is_ngram(common_speculative_type t) {
 static bool srv_stagger_draft_direct() {
     static const bool on = [] { const char * e = getenv("LLAMA_SRV_STAGGER_DRAFT_DIRECT"); return e == nullptr || atoi(e) != 0; }();
     return on;
+}
+
+// LLAMA_SRV_STAGGER_MTP=1 (stagger-chain, 21 Nov 2026; off by default; needs LLAMA_SRV_STAGGER=1, the adaptive policy
+// and LLAMA_MTP_CHAIN=1): a slot whose next draft is an MTP draft that runs as ONE chained decode is staggered too. Its
+// step is the catch-up of its last verify (queued at its collect) + the chained draft on card 3 with one read-back (the
+// host waits once, while the other slots' steps stay queued), then its verify over cards 1-3 on its own lane, collected
+// once. Without the chain each of the 4-5 draft decodes waited behind the other lane's work on card 3 (R20: 38 of
+// 46 ms per step). LLAMA_SRV_STAGGER_MTP_MIN = generating slots needed when any of them MTP-drafts (default 3: two
+// conversations are marginal by the arithmetic, three are the target); LLAMA_SRV_STAGGER_MTP_MIXED=1 also staggers
+// MTP slots next to n-gram slots (default 0: shared batch, as r3); LLAMA_SRV_STAGGER_MTP_EARLY = largest share of a
+// slot's recent chains that ended early (no embedding row / tie / failed decode) for it to stay staggered (default
+// 0.25, a per-slot moving average; while held back it decays, so the slot is tried again)
+static bool srv_stagger_mtp() {
+    static const bool on = [] { const char * e = getenv("LLAMA_SRV_STAGGER_MTP"); return e != nullptr && atoi(e) != 0; }();
+    return on;
+}
+static int srv_stagger_mtp_min() {
+    static const int v = [] { const char * e = getenv("LLAMA_SRV_STAGGER_MTP_MIN"); return e ? std::max(2, atoi(e)) : 3; }();
+    return v;
+}
+static bool srv_stagger_mtp_mixed() {
+    static const bool on = [] { const char * e = getenv("LLAMA_SRV_STAGGER_MTP_MIXED"); return e != nullptr && atoi(e) != 0; }();
+    return on;
+}
+static double srv_stagger_mtp_early() {
+    static const double v = [] { const char * e = getenv("LLAMA_SRV_STAGGER_MTP_EARLY"); return e ? atof(e) : 0.25; }();
+    return v;
 }
 
 // LLAMA_SRV_SPEC_TAPE: 0 (unset) = checkpoint restore + replay as before, 1 = tape rebuild, 2 = self-check (both paths
@@ -649,6 +684,16 @@ struct server_slot {
                 s(SRV_HT_STG_DEC_EVQ_US)*ms, s(SRV_HT_STG_DEC_QUEUE_US)*ms, s(SRV_HT_STG_DEC_DRAIN_US)*ms,
                 s(SRV_HT_STG_DEC_FREE_US)*ms, s(SRV_HT_STG_DEC_ALONE_US)*ms, s(SRV_HT_STG_SH_DEC_US)*ms,
                 s(SRV_HT_STG_SH_DEC_OWN_US)*ms);
+        if (srv_stagger_mtp()) {
+            // stagger-chain (LLAMA_SRV_STAGGER_MTP): the chained MTP drafts of staggered steps and the reasons MTP slots
+            // stayed on the shared batch (sub-counts of the stagger line's "mtp", plus two reasons of their own)
+            SLT_INF(*this, "host-timing stagger-mtp: chained steps %.0f (ended early %.0f), unchained MTP steps %.0f | "
+                    "chain read-back wait %.1f ms with another step in flight + %.1f ms alone | "
+                    "shared iterations: early ends %.0f, too few slots %.0f, next to n-gram slots %.0f\n",
+                    s(SRV_HT_N_STG_MTP_STEPS), s(SRV_HT_N_STG_MTP_EARLY), s(SRV_HT_N_STG_MTP_UNCHAINED),
+                    s(SRV_HT_STG_MTP_WAIT_BUSY_US)*ms, s(SRV_HT_STG_MTP_WAIT_ALONE_US)*ms,
+                    s(SRV_HT_N_STG_FB_MTP_EARLY), s(SRV_HT_N_STG_FB_MTP_FEW), s(SRV_HT_N_STG_FB_MTP_MIXED));
+        }
         if (ctx_dft != nullptr) {
             int64_t dl[LLAMA_HOST_TIMING_COUNT] = {};
             if (llama_host_timing_get(ctx_dft, dl, LLAMA_HOST_TIMING_COUNT)) {
@@ -695,6 +740,8 @@ struct server_slot {
     // LLAMA_SRV_STAGGER: this slot's step is queued on its lane and not collected yet; its rendered batch is kept here
     bool         stg_inflight = false;
     int64_t      stg_turn     = 0; // r4: sequence number of this slot's last collect (lower = waited longer)
+    double       stg_chain_early = 0.0; // stagger-chain: moving share of this slot's staggered chains that ended early
+    int          stg_chain_task  = -1;  //   task the share belongs to (a new task starts at 0)
     server_batch stg_batch;
     std::function<void(server_slot &)> stg_on_release; // collects the step in flight before the slot is released
 
@@ -1498,6 +1545,7 @@ private:
     // LLAMA_SRV_STAGGER: on after a successful setup in load_model(); slots allowed in iterate() while one slot's step
     // is built / collected (empty = all); slot ids with a step in flight, oldest first
     bool              stg_ok = false;
+    bool              stg_mtp_ok = false; // stagger-chain: LLAMA_SRV_STAGGER_MTP accepted at load
     std::vector<bool> stg_allow;
     std::vector<int>  stg_order;
 
@@ -2067,6 +2115,27 @@ private:
                             params_base.n_parallel, srv_stagger_min(),
                             srv_stagger_policy() == 1 ? "n-gram steps only" : "every step",
                             ctx_dft ? (srv_stagger_draft_direct() ? "direct (calling thread)" : "on the worker queues") : "none");
+                    // stagger-chain: MTP slots with a chained draft join the staggering (adaptive policy only; policy 0
+                    // staggers every step anyway)
+                    if (srv_stagger_mtp()) {
+                        const char * ec = getenv("LLAMA_MTP_CHAIN");
+                        const char * why_mtp = nullptr;
+                        if (srv_stagger_policy() != 1) {
+                            why_mtp = "LLAMA_SRV_STAGGER_POLICY is not 1 (every step is staggered already)";
+                        } else if (ctx_dft == nullptr) {
+                            why_mtp = "no draft context";
+                        } else if (ec == nullptr || atoi(ec) == 0) {
+                            why_mtp = "needs LLAMA_MTP_CHAIN=1";
+                        }
+                        if (why_mtp) {
+                            SRV_WRN("LLAMA_SRV_STAGGER_MTP: off (%s)\n", why_mtp);
+                        } else {
+                            stg_mtp_ok = true;
+                            SRV_INF("LLAMA_SRV_STAGGER_MTP: on, MTP slots with a chained draft are staggered from %d generating slots, "
+                                    "next to n-gram slots: %s, held back above %.2f early chain ends\n",
+                                    srv_stagger_mtp_min(), srv_stagger_mtp_mixed() ? "yes" : "no", srv_stagger_mtp_early());
+                        }
+                    }
                 }
             }
         }
@@ -4288,8 +4357,11 @@ private:
         int n_gen = 0;
         bool other = false;
         bool kind  = false;
-        bool mtp   = false; // r3: a slot whose next step needs the MTP drafter
-        for (const auto & slot : slots) {
+        bool mtp   = false; // r3: a slot whose next step needs the MTP drafter (stagger-chain: and cannot chain it)
+        bool mtp_early = false; // stagger-chain: of those, a slot held back by its recent chain early ends
+        bool ngram = false;     // stagger-chain: a slot whose last draft was an n-gram draft
+        int  n_mtp_chain = 0;   // stagger-chain: MTP slots staggered through the chained draft
+        for (auto & slot : slots) {
             if (!slot.is_processing()) {
                 continue;
             }
@@ -4305,19 +4377,48 @@ private:
             // r3 policy: the drafter of a slot's last step predicts its next one (n-gram runs and MTP runs are long);
             // a wrong guess costs one step on the other path. Mixed (one slot n-gram, one MTP): shared batch, because
             // the MTP slot's draft decodes would wait behind the n-gram slot's long verify on card 3
-            if (srv_stagger_policy() == 1 && !srv_spec_type_is_ngram(common_speculative_last_type(spec.get(), slot.id))) {
-                mtp = true;
+            if (srv_stagger_policy() == 1) {
+                if (srv_spec_type_is_ngram(common_speculative_last_type(spec.get(), slot.id))) {
+                    ngram = true;
+                } else if (stg_mtp_ok && !slot.use_spec_rejection() &&
+                           common_speculative_mtp_chain_ready(spec.get(), slot.id, 0)) {
+                    // stagger-chain: the next MTP draft runs as one chained decode (one wait for card 3 per step)
+                    if (slot.stg_chain_task != slot.task->id) {
+                        slot.stg_chain_task  = slot.task->id;
+                        slot.stg_chain_early = 0.0;
+                    }
+                    if (slot.stg_chain_early > srv_stagger_mtp_early()) {
+                        // its chains often end early (then the step loop waits once per remaining step): shared batch;
+                        // the share decays while it waits there, so the slot is tried again
+                        slot.stg_chain_early *= 0.95;
+                        mtp       = true;
+                        mtp_early = true;
+                    } else {
+                        n_mtp_chain++;
+                    }
+                } else {
+                    mtp = true;
+                }
             }
             n_gen++;
         }
-        if (!other && !kind && !mtp && n_gen >= srv_stagger_min()) {
+        // stagger-chain: chained MTP slots only from LLAMA_SRV_STAGGER_MTP_MIN generating slots, and next to n-gram slots
+        // only with LLAMA_SRV_STAGGER_MTP_MIXED=1
+        const bool mtp_few   = n_mtp_chain > 0 && n_gen < srv_stagger_mtp_min();
+        const bool mtp_mixed = n_mtp_chain > 0 && ngram && !srv_stagger_mtp_mixed();
+        if (!other && !kind && !mtp && !mtp_few && !mtp_mixed && n_gen >= srv_stagger_min()) {
             return true;
         }
         if (n_gen + (other ? 1 : 0) + (kind ? 1 : 0) >= 2) {
             // only iterations where staggering could have run count as fallbacks
             srv_ht_add(SRV_HT_N_STG_SHARED, 1);
-            srv_ht_add(other ? SRV_HT_N_STG_FB_PROMPT : kind ? SRV_HT_N_STG_FB_KIND :
-                       n_gen < srv_stagger_min() ? SRV_HT_N_STG_FB_ONE : SRV_HT_N_STG_FB_MTP, 1);
+            const srv_ht_field why = other ? SRV_HT_N_STG_FB_PROMPT : kind ? SRV_HT_N_STG_FB_KIND :
+                                     n_gen < srv_stagger_min() ? SRV_HT_N_STG_FB_ONE :
+                                     mtp ? SRV_HT_N_STG_FB_MTP : mtp_few ? SRV_HT_N_STG_FB_MTP_FEW : SRV_HT_N_STG_FB_MTP_MIXED;
+            srv_ht_add(why, 1);
+            if (why == SRV_HT_N_STG_FB_MTP && mtp_early) {
+                srv_ht_add(SRV_HT_N_STG_FB_MTP_EARLY, 1);
+            }
         }
         return false;
     }
@@ -4378,6 +4479,11 @@ private:
         stg_couple_probe probe(stg_other_in_flight(slot));
         llama_set_lane(ctx_tgt, slot.id);
 
+        // stagger-chain: the slot's chain counters before its draft (made inside pre_decode)
+        common_speculative_chain_stats cs0;
+        const bool cs_on      = stg_mtp_ok && common_speculative_mtp_chain_stats(spec.get(), slot.id, &cs0);
+        const bool other_busy = stg_other_in_flight(slot);
+
         stg_allow.assign(slots.size(), false);
         stg_allow[slot.id] = true;
         try {
@@ -4390,6 +4496,25 @@ private:
             return;
         }
         stg_allow.clear();
+
+        common_speculative_chain_stats cs1;
+        if (cs_on && common_speculative_mtp_chain_stats(spec.get(), slot.id, &cs1)) {
+            const uint64_t n_chain = cs1.n_chain - cs0.n_chain;
+            const uint64_t n_early = cs1.n_early - cs0.n_early;
+            if (n_chain > 0) {
+                srv_ht_add(SRV_HT_N_STG_MTP_STEPS, (int64_t) n_chain);
+                srv_ht_add(SRV_HT_N_STG_MTP_EARLY, (int64_t) n_early);
+                srv_ht_add(other_busy ? SRV_HT_STG_MTP_WAIT_BUSY_US : SRV_HT_STG_MTP_WAIT_ALONE_US, cs1.wait_us - cs0.wait_us);
+                if (slot.stg_chain_task == (slot.task ? slot.task->id : -1)) {
+                    slot.stg_chain_early = 0.9*slot.stg_chain_early + (n_early > 0 ? 0.1 : 0.0);
+                }
+            } else if (slot.is_processing() && !slot.spec_draft.empty()) {
+                const common_speculative_type t = common_speculative_last_type(spec.get(), slot.id);
+                if (t != COMMON_SPECULATIVE_TYPE_NONE && !srv_spec_type_is_ngram(t)) {
+                    srv_ht_add(SRV_HT_N_STG_MTP_UNCHAINED, 1);
+                }
+            }
+        }
 
         if (batch.size() == 0) {
             return; // the slot was released or has nothing to decode

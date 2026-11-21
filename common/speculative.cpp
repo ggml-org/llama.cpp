@@ -216,6 +216,10 @@ struct common_speculative_impl {
     // (optional) serialize/restore per-seq internal state (e.g. eagle3's deferred boundary).
     virtual bool get_state(llama_seq_id /*seq_id*/, std::vector<uint8_t> & /*data*/) const { return false; }
     virtual void set_state(llama_seq_id /*seq_id*/, const std::vector<uint8_t> & /*data*/) {}
+
+    // stagger-chain: MTP draft chain state for the server's stagger policy (only the MTP drafter answers)
+    virtual bool mtp_chain_ready(llama_seq_id /*seq_id*/, int32_t /*n_max*/) const { return false; }
+    virtual bool mtp_chain_stats(llama_seq_id /*seq_id*/, common_speculative_chain_stats & /*out*/) const { return false; }
 };
 
 struct common_speculative_impl_draft_simple : public common_speculative_impl {
@@ -1866,6 +1870,37 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     uint64_t chain_chk_tok  = 0;     // check: draft tokens compared
     uint64_t chain_chk_diff = 0;     // check: positions that differ (incl. a length difference)
 
+    // stagger-chain: per-sequence chain counters (common_speculative_mtp_chain_stats) and a refusal latch
+    std::vector<common_speculative_chain_stats> chain_per_seq;
+    bool chain_refused = false; // llama_set_mtp_chain refused a chain: this context / model cannot run one
+
+    bool mtp_chain_ready(llama_seq_id seq_id, int32_t n_max) const override {
+        if (!chain_on || chain_refused || params.probabilistic || seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
+            return false;
+        }
+        // as draft_cap() without LLAMA_MTP_NMAX_LONG (that one needs the draft position; a shorter cap of 2+ still chains)
+        int cap = std::min(adapt_cap(seq_id), (int) params.n_max);
+        if (n_max > 0) {
+            cap = std::min(cap, (int) n_max);
+        }
+        return cap >= 2;
+    }
+
+    common_speculative_chain_stats & chain_seq_stats(llama_seq_id seq_id) {
+        if ((size_t) seq_id >= chain_per_seq.size()) {
+            chain_per_seq.resize((size_t) seq_id + 1);
+        }
+        return chain_per_seq[seq_id];
+    }
+
+    bool mtp_chain_stats(llama_seq_id seq_id, common_speculative_chain_stats & out) const override {
+        if (!chain_on || seq_id < 0 || (size_t) seq_id >= chain_per_seq.size()) {
+            return false;
+        }
+        out = chain_per_seq[seq_id];
+        return true;
+    }
+
     void chain_log(const char * when) const {
         if (!chain_on || chain_calls == 0) {
             return;
@@ -2196,6 +2231,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             const char * ek = getenv("LLAMA_MTP_CHAIN_CHECK");
             chain_on    = ec && atoi(ec) != 0 && !is_mem_shared && !chain_heads && !merge_on && this->params.n_max > 1;
             chain_check = chain_on && ek && atoi(ek) != 0;
+            chain_per_seq.assign(n_seq, common_speculative_chain_stats{});
             if (chain_on) {
                 SPC_WRN("MTP draft chain on (LLAMA_MTP_CHAIN=1)%s\n", chain_check ? ", with the step-by-step check" : "");
             }
@@ -2523,6 +2559,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             auto & dp = dparams[chain_seq];
             const int L = draft_cap(chain_seq, dp);
             if (dp.result_q != nullptr || L < 2 || !llama_set_mtp_chain(ctx_dft, L)) {
+                if (dp.result_q == nullptr && L >= 2) {
+                    chain_refused = true; // the context or the model cannot run a chain (fixed at load)
+                }
                 chain_seq = -1;
             } else {
                 chain_pos0 = dp.pos0;
@@ -2535,9 +2574,12 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 llama_set_mtp_chain(ctx_dft, 0);
                 batch.clear();
                 chain_calls++;
+                chain_seq_stats(chain_seq).n_chain++;
                 if (rc != 0) {
                     // the failed ubatch's cells were removed by the decode; draft step by step from token 0
                     chain_fail++;
+                    chain_seq_stats(chain_seq).n_early++;
+                    chain_seq_stats(chain_seq).n_fail++;
                     SPC_WRN("MTP draft chain: decode failed rc=%d, step by step instead\n", (int) rc);
                     const int32_t idx = batch.add(dp.id_last, dp.pos0, chain_seq, true);
                     batch.set_embd_state(idx, { pending_h[chain_seq].data(), 1, (size_t) n_embd });
@@ -2545,7 +2587,12 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 } else {
                     chain_steps += L;
                     std::vector<int32_t> fed(L, -1);
-                    llama_get_mtp_chain_fed(ctx_dft, fed.data(), L);
+                    {
+                        // the one wait for the card per chained draft (stagger-chain: counted per sequence)
+                        const int64_t t_fed0 = ggml_time_us();
+                        llama_get_mtp_chain_fed(ctx_dft, fed.data(), L);
+                        chain_seq_stats(chain_seq).wait_us += ggml_time_us() - t_fed0;
+                    }
 
                     auto * smpl   = smpls[chain_seq].get();
                     auto & result = *dp.result;
@@ -2582,6 +2629,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                         if (fed[j] != id) {
                             // step j + 1 was fed another token: continue step by step from here
                             (fed[j] < 0 ? chain_ends_emb : chain_ends_tie)++;
+                            chain_seq_stats(chain_seq).n_early++;
                             j_last = j;
                             resume = true;
                             const float * h_row = llama_get_embeddings_nextn_ith(ctx_dft, j);
@@ -4104,6 +4152,30 @@ enum common_speculative_type common_speculative_last_type(const common_speculati
         return COMMON_SPECULATIVE_TYPE_NONE;
     }
     return spec->impl_last[seq_id]->type;
+}
+
+bool common_speculative_mtp_chain_ready(const common_speculative * spec, llama_seq_id seq_id, int32_t n_max) {
+    if (spec == nullptr) {
+        return false;
+    }
+    for (const auto & impl : spec->impls) {
+        if (impl->mtp_chain_ready(seq_id, n_max)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool common_speculative_mtp_chain_stats(const common_speculative * spec, llama_seq_id seq_id, common_speculative_chain_stats * out) {
+    if (spec == nullptr || out == nullptr) {
+        return false;
+    }
+    for (const auto & impl : spec->impls) {
+        if (impl->mtp_chain_stats(seq_id, *out)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, uint16_t n_accepted) {
