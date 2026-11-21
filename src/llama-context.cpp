@@ -5623,9 +5623,9 @@ bool llama_context::set_lanes(int32_t n_lanes, int32_t n_rows) {
             }
         }
         if (ids_mode != 0) {
-            // stagger-chain: own logits rows per lane for the device argmax read-back (LLAMA_LANE_IDS_ROWS, default 64,
+            // stagger-chain: own logits rows per lane for the device argmax read-back (LLAMA_LANE_IDS_ROWS, default 8,
             // ~0.95 MiB per row for a 248K vocabulary on the output device; 0 = lanes > 0 read their logits back)
-            static const int32_t ids_rows_lane = [] { const char * e = getenv("LLAMA_LANE_IDS_ROWS"); return e ? atoi(e) : 64; }();
+            static const int32_t ids_rows_lane = [] { const char * e = getenv("LLAMA_LANE_IDS_ROWS"); return e ? atoi(e) : 8; }();
             const int32_t rows = (int32_t) std::min<int64_t>(ids_rows_lane, ids_cap);
             set_lane(k);
             const bool ok = lane_ids_alloc(rows);
