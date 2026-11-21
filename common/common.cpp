@@ -27,7 +27,9 @@
 #include <iostream>
 #include <iterator>
 #include <random>
+#include <cstdio>
 #include <regex>
+#include <set>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -1235,6 +1237,56 @@ common_gguf_info common_get_gguf_info(const std::string & fname) {
     return info;
 }
 
+// LLAMA_FIT_NO_HOST / LLAMA_FIT_HOST_WARN: the MiB of weights that the fit sent to host memory (the CPU buffer type,
+// a pinned SYCL_Host buffer on the 3 x Arc Pro B70 system) through its own override rules (the first n_user rules are the user's -ot
+// and are not counted), and the layers they belong to. Sizes come from the GGUF headers, matched like the model loader
+// does (the first rule whose pattern regex_search-matches a tensor name wins).
+static int64_t common_fit_host_bytes(const std::vector<std::string> & paths, const llama_model_tensor_buft_override * tbo,
+                                     size_t n_user, std::string & layers) {
+    std::vector<std::pair<std::regex, bool>> rules; // (pattern, goes to host and was written by the fit)
+    for (size_t i = 0; tbo != nullptr && tbo[i].pattern != nullptr; ++i) {
+        rules.emplace_back(std::regex(tbo[i].pattern), i >= n_user && tbo[i].buft == ggml_backend_cpu_buffer_type());
+    }
+    bool any = false;
+    for (const auto & r : rules) {
+        any = any || r.second;
+    }
+    if (!any) {
+        return 0;
+    }
+
+    int64_t bytes = 0;
+    std::set<int> il_set;
+    for (const auto & path : paths) {
+        gguf_init_params gp = { /*.no_alloc =*/ true, /*.ctx =*/ nullptr };
+        gguf_context * g = gguf_init_from_file(path.c_str(), gp);
+        if (g == nullptr) {
+            continue;
+        }
+        for (int64_t it = 0; it < gguf_get_n_tensors(g); ++it) {
+            const char * name = gguf_get_tensor_name(g, it);
+            for (const auto & r : rules) {
+                if (std::regex_search(name, r.first)) {
+                    if (r.second) {
+                        bytes += (int64_t) gguf_get_tensor_size(g, it);
+                        int il = -1;
+                        if (sscanf(name, "blk.%d.", &il) == 1) {
+                            il_set.insert(il);
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+        gguf_free(g);
+    }
+    layers.clear();
+    for (int il : il_set) {
+        layers += (layers.empty() ? "" : ",") + std::to_string(il);
+    }
+    return bytes;
+}
+
 void common_fit_apply(common_params & params, llama_model_params & mparams, llama_context_params & cparams) {
     if (!params.fit_params) {
         return;
@@ -1264,13 +1316,87 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
         /*.shares_model =*/ !has_draft, // an MTP context runs on the weights of the main model
     };
 
-    common_fit_params(params.model.get_paths(), &mparams, &cparams,
-        params.tensor_split,
-        params.tensor_buft_overrides.data(),
-        params.fit_params_target.data(),
-        params.fit_params_min_ctx,
-        has_draft || spec_mtp ? &extra : nullptr,
-        params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR);
+    // LLAMA_FIT_NO_HOST (opt-in, unset/0 = as before): the fit may no longer place weights in host memory silently.
+    //   1: the load stops with an error that names the MiB and the layers.
+    //   2: the context steps down by LLAMA_FIT_NO_HOST_STEP tokens per slot (default 8192) until nothing goes to the
+    //      host, not below LLAMA_FIT_NO_HOST_MIN tokens per slot (default 131072), and the result is logged.
+    // LLAMA_FIT_HOST_WARN=1 (opt-in, implied by LLAMA_FIT_NO_HOST): one warning line with the host MiB, the layers and
+    // the expected cost. The input embeddings (token_embd, always on the host by design, read by get_rows on the CPU)
+    // and the per_layer_token_embd file are not fit rules and are not counted.
+    const int fit_no_host   = [] { const char * e = getenv("LLAMA_FIT_NO_HOST");   return e ? atoi(e) : 0; }();
+    const int fit_host_warn = [] { const char * e = getenv("LLAMA_FIT_HOST_WARN"); return e ? atoi(e) : 0; }();
+
+    size_t n_user_tbo = 0;
+    while (n_user_tbo < params.tensor_buft_overrides.size() && params.tensor_buft_overrides[n_user_tbo].pattern != nullptr) {
+        n_user_tbo++;
+    }
+
+    // what a retry restores: the fit writes tensor_split, the override list and the model / context params in place
+    const std::vector<llama_model_tensor_buft_override> tbo_user = params.tensor_buft_overrides;
+    std::vector<float> ts_user(params.tensor_split, params.tensor_split + 128);
+    const llama_model_params   mparams_user = mparams;
+
+    auto run_fit = [&]() {
+        common_fit_params(params.model.get_paths(), &mparams, &cparams,
+            params.tensor_split,
+            params.tensor_buft_overrides.data(),
+            params.fit_params_target.data(),
+            params.fit_params_min_ctx,
+            has_draft || spec_mtp ? &extra : nullptr,
+            params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR);
+    };
+
+    run_fit();
+
+    if (fit_no_host <= 0 && fit_host_warn <= 0) {
+        return;
+    }
+
+    std::string host_layers;
+    int64_t host_bytes = common_fit_host_bytes(params.model.get_paths(), params.tensor_buft_overrides.data(), n_user_tbo, host_layers);
+
+    if (host_bytes > 0 && fit_no_host == 2) {
+        const uint32_t n_seq = std::max<uint32_t>(1, cparams.n_seq_max);
+        const uint32_t step  = [] { const char * e = getenv("LLAMA_FIT_NO_HOST_STEP"); return (uint32_t) (e && atoi(e) > 0 ? atoi(e) : 8192); }();
+        const uint32_t vmin  = [] { const char * e = getenv("LLAMA_FIT_NO_HOST_MIN");  return (uint32_t) (e && atoi(e) > 0 ? atoi(e) : 131072); }();
+        const uint32_t n_ctx_first = cparams.n_ctx;
+
+        while (host_bytes > 0 && cparams.n_ctx / n_seq >= vmin + step) {
+            const uint32_t n_ctx_next = (cparams.n_ctx / n_seq - step) * n_seq;
+
+            std::copy(tbo_user.begin(), tbo_user.end(), params.tensor_buft_overrides.begin());
+            std::copy(ts_user.begin(), ts_user.end(), params.tensor_split);
+            mparams = mparams_user;
+            cparams.n_ctx     = n_ctx_next;
+            cparams_dft.n_ctx = n_ctx_next;
+
+            run_fit();
+            host_bytes = common_fit_host_bytes(params.model.get_paths(), params.tensor_buft_overrides.data(), n_user_tbo, host_layers);
+        }
+
+        LOG_WRN("%s: LLAMA_FIT_NO_HOST=2: context %u -> %u (%u per slot, %u slots), %.0f MiB of weights on the host%s\n",
+                __func__, n_ctx_first, cparams.n_ctx, cparams.n_ctx / n_seq, n_seq, host_bytes / 1048576.0,
+                host_bytes > 0 ? " (minimum per slot reached)" : "");
+    }
+
+    if (host_bytes > 0) {
+        LOG_WRN("%s: the fit placed %.0f MiB of weights in host memory (layers %s, n_ctx %u, %u slots): decode runs these "
+                "tensors on the CPU backend (two more graph splits and host syncs per step; B70-R28: -8 %% edit with "
+                "852 MiB), and every prompt ubatch at or above the offload batch size copies the experts it uses over "
+                "PCIe (up to %.0f MiB per ubatch, ~%.2f s at 6 GB/s)\n",
+                __func__, host_bytes / 1048576.0, host_layers.c_str(), cparams.n_ctx, cparams.n_seq_max,
+                host_bytes / 1048576.0, host_bytes / 6.0e9);
+        if (fit_no_host == 1 || (fit_no_host == 2 && host_bytes > 0)) {
+            LOG_ERR("%s: LLAMA_FIT_NO_HOST=%d: stopping the load (%.0f MiB of weights would go to host memory)
+",
+                    __func__, fit_no_host, host_bytes / 1048576.0);
+            throw std::runtime_error("LLAMA_FIT_NO_HOST: the fit would place " + std::to_string(host_bytes / 1048576) +
+                " MiB of weights (layers " + host_layers + ") in host memory; use a smaller context, fewer slots or "
+                "free card memory, or unset LLAMA_FIT_NO_HOST");
+        }
+    } else if (fit_host_warn > 0 || fit_no_host > 0) {
+        LOG_INF("%s: the fit placed no weights in host memory (n_ctx %u, %u slots)\n", __func__, cparams.n_ctx, cparams.n_seq_max);
+    }
 }
 
 common_init_result::common_init_result(common_params & params, bool model_only) :
