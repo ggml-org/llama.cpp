@@ -6,6 +6,7 @@
 #include "../tools/server/server-schema.h"
 #include "../tools/server/server-slot-sched.h"
 #include "../src/llama-tape-follow-gate.h"
+#include "../src/llama-kpool-sel.h"
 #include "../src/llama-tape-rebuild.h"
 
 #include "ggml.h"
@@ -976,6 +977,475 @@ static void test_tape_follow_gate(testing & t) {
     t.assert_true("tail out of range: refused", !llama_tape_follow_ok(g));
 }
 
+//
+// k-pool scorer restricted to the ubatch's own sequences (LLAMA_KPOOL_OWN_SEQ, B70-C36)
+//
+
+// sizes: the restricted list is never larger than the full one, holds every own pool plus the unused last slot,
+// and selects as many pools per token as the full list
+static void test_kpool_own_seq_plan(testing & t) {
+    const uint32_t caps[] = { 0, 1, 8, 512 };
+    uint32_t mism   = 0;
+    uint32_t n_case = 0;
+    uint32_t rng    = 12345;
+    auto rnd = [&](uint32_t m) { rng = rng*1664525u + 1013904223u; return (rng >> 8) % m; };
+
+    for (int it = 0; it < 4000; ++it) {
+        uint32_t n_pools[4];
+        uint8_t  in_sel[4];
+        const uint32_t scale = it % 3 == 0 ? 40 : (it % 3 == 1 ? 700 : 40000);
+        bool any = false;
+        for (int s = 0; s < 4; ++s) {
+            n_pools[s] = rnd(scale);
+            in_sel[s]  = rnd(3) == 0;
+            any = any || in_sel[s];
+        }
+        if (!any) {
+            in_sel[rnd(4)] = 1;
+        }
+        for (uint32_t cap : caps) {
+            const auto off = llama_kpool_sel_make(n_pools, in_sel, 4, false, cap);
+            const auto on  = llama_kpool_sel_make(n_pools, in_sel, 4, true,  cap);
+            uint32_t n_all = 0;
+            uint32_t n_own = 0;
+            for (int s = 0; s < 4; ++s) {
+                n_all += n_pools[s];
+                n_own += in_sel[s] ? n_pools[s] : 0;
+            }
+            ++n_case;
+            bool ok = off.n_real == n_all && off.n_pool == llama_kpool_pad(n_all);
+            ok = ok && on.n_pool <= off.n_pool && on.n_pool >= on.n_real + 1 && on.n_pool % 64 == 0;
+            ok = ok && (cap == 0 ? on.n_real == n_all : on.n_real == n_own);
+            ok = ok && std::min(on.n_pool, cap) == std::min(off.n_pool, cap);
+            mism += ok ? 0 : 1;
+        }
+    }
+    t.assert_equal("plan properties hold in every case", 0u, mism);
+    t.assert_equal("cases run", 16000u, n_case);
+
+    // the box case of B70-R46: one 28K prompt (7,000 pools) next to two slots of ~140K (35,000 pools each), top_k 2048 / kpool 4
+    const uint32_t box_pools[3] = { 35000, 7000, 35000 };
+    const uint8_t  box_in[3]    = { 0, 1, 0 };
+    t.assert_equal("box: full list", 77056u, llama_kpool_sel_make(box_pools, box_in, 3, false, 512).n_pool);
+    t.assert_equal("box: own list",   7040u, llama_kpool_sel_make(box_pools, box_in, 3, true,  512).n_pool);
+
+    // a short own sequence keeps the top_k cap's padded size, so the graph still selects 512 pools
+    const uint32_t short_pools[2] = { 30, 35000 };
+    const uint8_t  short_in[2]    = { 1, 0 };
+    t.assert_equal("short own sequence: padded to the cap", 576u,
+            llama_kpool_sel_make(short_pools, short_in, 2, true, 512).n_pool);
+    // a short cache: the full list is below the cap's size, the restricted one is the same
+    const uint32_t tiny_pools[2] = { 30, 100 };
+    t.assert_equal("short cache: same as the full list", llama_kpool_pad(130),
+            llama_kpool_sel_make(tiny_pools, short_in, 2, true, 512).n_pool);
+}
+
+// the scorer and the selection on the CPU backend, same ubatch, with and without the other sequences' pools in the list:
+// the own pools' scores are bit-identical, the live picked pools are the same set, the score rows span only the own list
+static void test_kpool_own_seq_scores(testing & t) {
+    constexpr int64_t idx_dim = 128;
+    constexpr int64_t n_head  = 4;
+    constexpr uint32_t cap    = 8; // top_k 32 / kpool 4
+    constexpr int64_t n_tok   = 6;
+
+    // three sequences, the ubatch is sequence 1's
+    const uint32_t n_pools[3] = { 300, 40, 200 };
+    const uint8_t  in_sel[3]  = { 0, 1, 0 };
+    const auto full = llama_kpool_sel_make(n_pools, in_sel, 3, false, cap);
+    const auto own  = llama_kpool_sel_make(n_pools, in_sel, 3, true,  cap);
+    const uint32_t p0 = n_pools[0]; // sequence 1's first pool in the full list
+
+    uint32_t rng = 777;
+    auto rndf = [&]() { rng = rng*1664525u + 1013904223u; return (float) ((rng >> 8) & 0xffff) / 65536.0f; };
+
+    // positive keys and queries, so no rectified score is an exact 0 (ties at the top-k boundary)
+    std::vector<float> keys_full((size_t) full.n_pool*idx_dim);
+    for (auto & v : keys_full) { v = rndf(); }
+    std::vector<float> q((size_t) n_tok*n_head*idx_dim);
+    for (auto & v : q) { v = rndf(); }
+
+    // visible own pools per token: a prefix that grows with the token's position, more than the cap
+    uint32_t nv[n_tok];
+    for (int64_t i = 0; i < n_tok; ++i) {
+        nv[i] = 30 + (uint32_t) i*2;
+    }
+
+    struct run_out {
+        std::vector<float>   score;
+        std::vector<int32_t> top; // sequence 1's pool index of each pick, -1 for a dead pick
+        int64_t n_pool = 0;
+        int64_t n_top  = 0;
+    };
+
+    auto run = [&](bool restricted) {
+        const uint32_t n_pool = restricted ? own.n_pool : full.n_pool;
+        const uint32_t base   = restricted ? 0 : p0; // where sequence 1's pools sit in the list
+
+        ggml_init_params ip = { 64u*1024*1024, nullptr, false };
+        ggml_context * ctx = ggml_init(ip);
+
+        ggml_tensor * tq = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, idx_dim, n_head, n_tok);
+        ggml_tensor * tk = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, idx_dim, 1, n_pool);
+        ggml_tensor * tw = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_head, n_tok);
+        ggml_tensor * tm = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, n_pool, n_tok);
+
+        memcpy(tq->data, q.data(), ggml_nbytes(tq));
+        float * kd = (float *) tk->data;
+        for (uint32_t j = 0; j < n_pool; ++j) {
+            // restricted: own pool j is full-list pool p0 + j; padding rows read some finite key
+            const uint32_t src = restricted && j < n_pools[1] ? p0 + j : j;
+            memcpy(kd + (size_t) j*idx_dim, keys_full.data() + (size_t) src*idx_dim, idx_dim*sizeof(float));
+        }
+        float * wd = (float *) tw->data;
+        for (int64_t i = 0; i < n_head*n_tok; ++i) {
+            wd[i] = 1.0f/sqrtf((float) idx_dim);
+        }
+        // as set_input_kpool's fill_mask: a token sees the pools of its own sequence that end at or before it
+        ggml_fp16_t * md = (ggml_fp16_t *) tm->data;
+        for (int64_t i = 0; i < n_tok; ++i) {
+            for (uint32_t j = 0; j < n_pool; ++j) {
+                md[(size_t) i*n_pool + j] = ggml_fp32_to_fp16(j >= base && j < base + nv[i] ? 0.0f : -INFINITY);
+            }
+        }
+
+        ggml_tensor * score = ggml_lightning_indexer(ctx, tq, tk, tw, tm);
+        const int64_t n_top = std::min<int64_t>(n_pool, cap);
+        ggml_tensor * top   = ggml_top_k(ctx, score, (int) n_top);
+
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, top);
+        ggml_graph_compute_with_ctx(ctx, gf, 2);
+
+        run_out r;
+        r.n_pool = score->ne[0];
+        r.n_top  = n_top;
+        r.score.assign((float *) score->data, (float *) score->data + ggml_nelements(score));
+        r.top.assign((int32_t *) top->data, (int32_t *) top->data + ggml_nelements(top));
+        for (int64_t i = 0; i < n_tok; ++i) {
+            for (int64_t k = 0; k < n_top; ++k) {
+                int32_t & v = r.top[(size_t) (i*n_top + k)];
+                const float sc = r.score[(size_t) (i*n_pool + v)];
+                v = std::isfinite(sc) ? v - (int32_t) base : -1;
+            }
+        }
+        ggml_free(ctx);
+        return r;
+    };
+
+    const run_out rf = run(false);
+    const run_out ro = run(true);
+
+    t.assert_equal("full list spans every sequence's pools", (int64_t) full.n_pool, rf.n_pool);
+    t.assert_equal("restricted scores span the own list only", (int64_t) own.n_pool, ro.n_pool);
+    t.assert_true("restricted list is smaller", ro.n_pool < rf.n_pool);
+    t.assert_equal("same number of picks", rf.n_top, ro.n_top);
+
+    uint32_t bad_score = 0;
+    uint32_t bad_mask  = 0;
+    uint32_t bad_pick  = 0;
+    for (int64_t i = 0; i < n_tok; ++i) {
+        for (uint32_t j = 0; j < n_pools[1]; ++j) {
+            const float a = rf.score[(size_t) (i*rf.n_pool + p0 + j)];
+            const float b = ro.score[(size_t) (i*ro.n_pool + j)];
+            bad_score += memcmp(&a, &b, sizeof(float)) != 0;
+        }
+        for (int64_t j = 0; j < rf.n_pool; ++j) {
+            const bool own_vis = j >= p0 && j < p0 + nv[i];
+            bad_mask += own_vis != (bool) std::isfinite(rf.score[(size_t) (i*rf.n_pool + j)]);
+        }
+        std::vector<int32_t> a(rf.top.begin() + i*rf.n_top, rf.top.begin() + (i + 1)*rf.n_top);
+        std::vector<int32_t> b(ro.top.begin() + i*ro.n_top, ro.top.begin() + (i + 1)*ro.n_top);
+        std::sort(a.begin(), a.end());
+        std::sort(b.begin(), b.end());
+        bad_pick += a != b;
+        bad_pick += std::count(a.begin(), a.end(), -1) != 0; // nv > cap: every pick is live
+    }
+    t.assert_equal("own pool scores bit-identical", 0u, bad_score);
+    t.assert_equal("only the token's visible own pools are finite", 0u, bad_mask);
+    t.assert_equal("same live picks per token", 0u, bad_pick);
+}
+
+//
+// per-sequence segments for a ubatch of several sequences (LLAMA_KPOOL_OWN_SEQ=2, B70-C38)
+//
+
+// sizes: segments only for a segmentable ubatch, each segment holds its sequence's pools plus the unused last slot,
+// the number of pools selected per token is the one list's, never more scorer work than the one list
+static void test_kpool_seg_plan(testing & t) {
+    const uint32_t caps[] = { 0, 1, 8, 512 };
+    uint32_t bad    = 0;
+    uint32_t n_case = 0;
+    uint32_t n_segd = 0;
+    uint32_t rng    = 4242;
+    auto rnd = [&](uint32_t m) { rng = rng*1664525u + 1013904223u; return (rng >> 8) % m; };
+
+    for (int it = 0; it < 4000; ++it) {
+        uint32_t n_pools[4];
+        uint8_t  in_sel[4];
+        const uint32_t scale = it % 3 == 0 ? 40 : (it % 3 == 1 ? 700 : 40000);
+        uint32_t n_in = 0;
+        for (int s = 0; s < 4; ++s) {
+            n_pools[s] = rnd(scale);
+            in_sel[s]  = rnd(2) == 0;
+            n_in += in_sel[s];
+        }
+        if (n_in == 0) {
+            in_sel[0] = 1;
+            n_in = 1;
+        }
+        const uint32_t n_tps    = 1 + rnd(64);
+        const uint32_t n_tokens = n_tps*n_in;
+        const bool     segable  = rnd(4) != 0;
+        for (uint32_t cap : caps) {
+            const auto sp   = llama_kpool_seg_make(n_pools, in_sel, 4, cap, segable ? n_in : 0, n_tokens);
+            const auto flat = llama_kpool_sel_make(n_pools, in_sel, 4, true, cap);
+            uint32_t n_all = 0;
+            for (int s = 0; s < 4; ++s) {
+                n_all += n_pools[s];
+            }
+            ++n_case;
+            bool ok = sp.n_pool == sp.n_seg*sp.n_row;
+            if (sp.n_seg == 1) {
+                ok = ok && sp.n_pool == flat.n_pool;
+            } else {
+                ++n_segd;
+                ok = ok && segable && cap != 0 && n_in >= 2 && sp.n_seg == n_in && sp.n_row % 64 == 0;
+                ok = ok && std::min(sp.n_row, cap) == std::min(llama_kpool_pad(n_all), cap);
+                ok = ok && sp.n_row <= llama_kpool_pad(n_all);
+                for (int s = 0; s < 4; ++s) {
+                    ok = ok && (!in_sel[s] || sp.n_row >= n_pools[s] + 1);
+                }
+                ok = ok && (uint64_t) n_tokens*sp.n_row <= (uint64_t) n_tokens*flat.n_pool;
+            }
+            bad += ok ? 0 : 1;
+        }
+    }
+    t.assert_equal("plan properties hold in every case", 0u, bad);
+    t.assert_equal("cases run", 16000u, n_case);
+    t.assert_true("some cases segmented", n_segd > 1000);
+
+    // the box case: three conversations at ~140K (35,000 pools each) verifying 8 rows each in one ubatch
+    const uint32_t box_pools[3] = { 35000, 35000, 35000 };
+    const uint8_t  box_in[3]    = { 1, 1, 1 };
+    const auto box = llama_kpool_seg_make(box_pools, box_in, 3, 512, 3, 24);
+    t.assert_equal("box: three segments", 3u, box.n_seg);
+    t.assert_equal("box: segment size", 35008u, box.n_row);
+    t.assert_equal("box: one list (mode 1)", 105024u, llama_kpool_sel_make(box_pools, box_in, 3, true, 512).n_pool);
+    t.assert_equal("box, not segmentable: one list", 105024u, llama_kpool_seg_make(box_pools, box_in, 3, 512, 0, 24).n_pool);
+
+    // one deep and one short sequence with a token each: the padded short segment costs more gather than it saves
+    const uint32_t lop_pools[2] = { 35000, 10 };
+    const uint8_t  lop_in[2]    = { 1, 1 };
+    const auto lop = llama_kpool_seg_make(lop_pools, lop_in, 2, 512, 2, 2);
+    t.assert_true("deep + short, 1 token each: one list by cost", lop.n_seg == 1 && lop.by_cost);
+}
+
+// scorer + selection on the CPU backend for one ubatch of several sequences, one list (mode 1) vs segments (mode 2),
+// built with the same helpers as the qwen4exp graph: each token's own pools' scores bit-identical, the same live
+// picks, the same member cells (unfused selection) and the same fused selection mask
+static void test_kpool_seg_scores_case(testing & t, const std::vector<uint32_t> & n_pools, int64_t n_tok_s, uint32_t cap,
+                                       const char * name) {
+    constexpr int64_t idx_dim = 128;
+    constexpr int64_t n_head  = 4;
+    constexpr int64_t kpool   = 4;
+
+    const int     n_s      = (int) n_pools.size();
+    const int64_t n_tokens = n_tok_s*n_s;
+    std::vector<uint8_t> in_sel(n_s, 1);
+
+    const auto flat = llama_kpool_sel_make(n_pools.data(), in_sel.data(), n_s, true, cap);
+    const auto seg  = llama_kpool_seg_make(n_pools.data(), in_sel.data(), n_s, cap, (uint32_t) n_s, (uint32_t) n_tokens);
+
+    const std::string pre = std::string(name) + ": ";
+    t.assert_true(pre + "segmented", seg.n_seg == (uint32_t) n_s);
+    if (seg.n_seg != (uint32_t) n_s) {
+        return;
+    }
+
+    uint32_t n_max = 0;
+    std::vector<uint32_t> start(n_s, 0); // sequence g's first slot in the one list
+    for (int g = 0; g < n_s; ++g) {
+        start[g] = g == 0 ? 0 : start[g - 1] + n_pools[g - 1];
+        n_max = std::max(n_max, n_pools[g]);
+    }
+    const int64_t n_kv = kpool*n_max + 16;
+
+    uint32_t rng = 991;
+    auto rndf = [&]() { rng = rng*1664525u + 1013904223u; return (float) ((rng >> 8) & 0xffff) / 65536.0f; };
+
+    // per sequence: positive pooled keys (no rectified exact zeros, so no ties at the top-k boundary)
+    std::vector<std::vector<float>> keys(n_s);
+    for (int g = 0; g < n_s; ++g) {
+        keys[g].resize((size_t) n_pools[g]*idx_dim);
+        for (auto & v : keys[g]) { v = rndf(); }
+    }
+    std::vector<float> q((size_t) n_tokens*n_head*idx_dim);
+    for (auto & v : q) { v = rndf(); }
+
+    // visible own pools: a prefix growing with the token; some tokens see fewer than the cap (dead picks)
+    std::vector<uint32_t> nv(n_tokens);
+    for (int64_t i = 0; i < n_tokens; ++i) {
+        const int g = (int) (i / n_tok_s);
+        nv[i] = std::min<uint32_t>(n_pools[g], (uint32_t) (n_pools[g]/2 + (i % n_tok_s)*3 + (g == 1 ? 0 : 1)));
+        if (g == 1) {
+            nv[i] = std::min<uint32_t>(nv[i], cap > 2 ? cap - 2 : 1); // fewer visible than picked
+        }
+    }
+    // tails: a token's last incomplete cells, stream-local, sentinel n_kv for missing ones
+    std::vector<int32_t> tail((size_t) n_tokens*(kpool - 1));
+    for (int64_t i = 0; i < n_tokens; ++i) {
+        for (int64_t k = 0; k < kpool - 1; ++k) {
+            tail[(size_t) i*(kpool - 1) + k] = k <= (i % 3) ? (int32_t) (kpool*nv[i] + k) : (int32_t) n_kv;
+        }
+    }
+
+    struct run_out {
+        std::vector<float>       score;
+        std::vector<int32_t>     top;
+        std::vector<int32_t>     cells; // per token: sorted member cells of the live picks (unfused selection)
+        std::vector<ggml_fp16_t> fmask; // the fused selection mask [n_kv, n_tokens]
+        int64_t n_row = 0;
+        int64_t n_top = 0;
+    };
+
+    auto run = [&](bool segmented) {
+        const int64_t n_seg  = segmented ? n_s : 1;
+        const int64_t n_pool = segmented ? seg.n_pool : flat.n_pool;
+        const int64_t n_row  = n_pool / n_seg;
+        auto slot = [&](int g, uint32_t j) { return segmented ? (int64_t) g*n_row + j : (int64_t) start[g] + j; };
+
+        ggml_init_params ip = { 256u*1024*1024, nullptr, false };
+        ggml_context * ctx = ggml_init(ip);
+
+        ggml_tensor * tq = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, idx_dim, n_head, n_tokens);
+        ggml_tensor * tk = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, idx_dim, 1, n_pool);
+        ggml_tensor * tw = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_head, n_tokens);
+        ggml_tensor * tm = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, n_row, n_tokens);
+        ggml_tensor * tp = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, kpool, n_pool);
+        ggml_tensor * tt = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, kpool - 1, n_tokens);
+        ggml_tensor * tz = ggml_new_tensor_1d(ctx, GGML_TYPE_F16, n_kv);
+
+        memcpy(tq->data, q.data(), ggml_nbytes(tq));
+        memcpy(tt->data, tail.data(), ggml_nbytes(tt));
+        for (int64_t c = 0; c < n_kv; ++c) {
+            ((ggml_fp16_t *) tz->data)[c] = ggml_fp32_to_fp16(0.0f);
+        }
+        float   * kd = (float *)   tk->data;
+        int32_t * pd = (int32_t *) tp->data;
+        // padding: some finite key (as dummy_cell), sentinel members
+        for (int64_t j = 0; j < n_pool; ++j) {
+            memcpy(kd + (size_t) j*idx_dim, keys[0].data(), idx_dim*sizeof(float));
+            for (int64_t k = 0; k < kpool; ++k) {
+                pd[(size_t) j*kpool + k] = (int32_t) n_kv;
+            }
+        }
+        for (int g = 0; g < n_s; ++g) {
+            for (uint32_t j = 0; j < n_pools[g]; ++j) {
+                const int64_t ip_ = slot(g, j);
+                memcpy(kd + (size_t) ip_*idx_dim, keys[g].data() + (size_t) j*idx_dim, idx_dim*sizeof(float));
+                for (int64_t k = 0; k < kpool; ++k) {
+                    pd[(size_t) ip_*kpool + k] = (int32_t) (kpool*j + k); // stream-local member cells
+                }
+            }
+        }
+        float * wd = (float *) tw->data;
+        for (int64_t i = 0; i < n_head*n_tokens; ++i) {
+            wd[i] = 1.0f/sqrtf((float) idx_dim);
+        }
+        // as set_input_kpool's fill_mask: the token's row (its segment, or the whole list) keeps its visible own pools
+        ggml_fp16_t * md = (ggml_fp16_t *) tm->data;
+        for (int64_t i = 0; i < n_tokens; ++i) {
+            const int     g    = (int) (i / n_tok_s);
+            const int64_t base = segmented ? (int64_t) g*n_row : 0;
+            for (int64_t j = 0; j < n_row; ++j) {
+                const int64_t jl = base + j - slot(g, 0);
+                md[(size_t) i*n_row + j] = ggml_fp32_to_fp16(jl >= 0 && jl < (int64_t) nv[i] ? 0.0f : -INFINITY);
+            }
+        }
+
+        ggml_tensor * tw_f  = ggml_scale(ctx, tw, 1.0f); // a computed tensor, as the graph's ggml_fill
+        ggml_tensor * score = llama_kpool_build_score(ctx, tq, tk, tw_f, tm, n_seg);
+        const int64_t n_top = std::min<int64_t>(n_row, cap);
+        ggml_tensor * top   = ggml_top_k(ctx, score, (int) n_top);
+        ggml_tensor * sidx  = llama_kpool_build_sel_idx(ctx, tp, top, n_seg);
+        ggml_tensor * fmask = llama_kpool_build_top_k_mask(ctx, tz, top, score, tp, tt, n_seg);
+
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, sidx);
+        ggml_build_forward_expand(gf, fmask);
+        ggml_graph_compute_with_ctx(ctx, gf, 2);
+
+        run_out r;
+        r.n_row = score->ne[0];
+        r.n_top = n_top;
+        r.score.assign((float *) score->data, (float *) score->data + ggml_nelements(score));
+        r.fmask.assign((ggml_fp16_t *) fmask->data, (ggml_fp16_t *) fmask->data + ggml_nelements(fmask));
+        const int32_t * td = (const int32_t *) top->data;
+        const int32_t * sd = (const int32_t *) sidx->data;
+        for (int64_t i = 0; i < n_tokens; ++i) {
+            const int g = (int) (i / n_tok_s);
+            std::vector<int32_t> picks;
+            std::vector<int32_t> cells;
+            for (int64_t k = 0; k < n_top; ++k) {
+                const int32_t v  = td[i*n_top + k];
+                const float   sc = r.score[(size_t) (i*r.n_row + v)];
+                if (!std::isfinite(sc)) {
+                    continue;
+                }
+                // the pick as the sequence's own pool index
+                picks.push_back((int32_t) ((segmented ? (int64_t) g*n_row + v : v) - slot(g, 0)));
+                for (int64_t m = 0; m < kpool; ++m) {
+                    cells.push_back(sd[(size_t) i*kpool*n_top + k*kpool + m]);
+                }
+            }
+            std::sort(picks.begin(), picks.end());
+            std::sort(cells.begin(), cells.end());
+            r.top.push_back((int32_t) picks.size());
+            r.top.insert(r.top.end(), picks.begin(), picks.end());
+            r.cells.push_back((int32_t) cells.size());
+            r.cells.insert(r.cells.end(), cells.begin(), cells.end());
+        }
+        ggml_free(ctx);
+        return r;
+    };
+
+    const run_out rf = run(false);
+    const run_out rs = run(true);
+
+    t.assert_equal(pre + "one list row", (int64_t) flat.n_pool, rf.n_row);
+    t.assert_equal(pre + "segment row",  (int64_t) seg.n_row,   rs.n_row);
+    t.assert_true (pre + "segment row is shorter", rs.n_row < rf.n_row);
+    t.assert_equal(pre + "same number of picks", rf.n_top, rs.n_top);
+
+    uint32_t bad_score = 0;
+    uint32_t bad_vis   = 0;
+    for (int64_t i = 0; i < n_tokens; ++i) {
+        const int g = (int) (i / n_tok_s);
+        for (uint32_t j = 0; j < n_pools[g]; ++j) {
+            const float a = rf.score[(size_t) (i*rf.n_row + start[g] + j)];
+            const float b = rs.score[(size_t) (i*rs.n_row + j)];
+            bad_score += memcmp(&a, &b, sizeof(float)) != 0;
+        }
+        for (int64_t j = 0; j < rs.n_row; ++j) {
+            bad_vis += (j < (int64_t) nv[i]) != (bool) std::isfinite(rs.score[(size_t) (i*rs.n_row + j)]);
+        }
+    }
+    t.assert_equal(pre + "own pool scores bit-identical", 0u, bad_score);
+    t.assert_equal(pre + "segment: only the visible own pools are finite", 0u, bad_vis);
+    t.assert_true (pre + "same live picks per token", rf.top == rs.top);
+    t.assert_true (pre + "same member cells per token (unfused selection)", rf.cells == rs.cells);
+    t.assert_true (pre + "fused selection masks identical",
+            rf.fmask.size() == rs.fmask.size() &&
+            memcmp(rf.fmask.data(), rs.fmask.data(), rf.fmask.size()*sizeof(ggml_fp16_t)) == 0);
+}
+
+static void test_kpool_seg_scores(testing & t) {
+    // three conversations verifying 8 rows each in one ubatch
+    test_kpool_seg_scores_case(t, { 300, 40, 200 }, 8, 8, "3 seqs x 8 rows");
+    // two prompts' chunks in one ubatch, the cap larger than one sequence's list
+    test_kpool_seg_scores_case(t, { 90, 700 }, 32, 128, "2 seqs x 32 rows");
+}
+
 // B70-C43: the tape rebuild in graph parts (llama-tape-rebuild.h). The soak abort (21 Nov, build-t3c) was
 // GGML_ASSERT(cgraph->n_nodes < cgraph->size) in the rebuild graph: one 256-row n-gram verify handed out 4 rows per
 // ubatch by split_equal (three sequences in the batch) = ~64 segments x 36 recurrent layers in a 16384-node graph.
@@ -1237,6 +1707,10 @@ int main(int argc, char ** argv) {
     t.test("speech_convert",  test_speech_convert);
     t.test("pcm_f32_to_s16",  test_pcm_f32_to_s16);
     t.test("tape_follow_gate", test_tape_follow_gate);
+    t.test("kpool_own_seq_plan",   test_kpool_own_seq_plan);
+    t.test("kpool_own_seq_scores", test_kpool_own_seq_scores);
+    t.test("kpool_seg_plan",       test_kpool_seg_plan);
+    t.test("kpool_seg_scores",     test_kpool_seg_scores);
     t.test("tape_rebuild_parts", test_tape_rebuild_parts);
 
     return t.summary();

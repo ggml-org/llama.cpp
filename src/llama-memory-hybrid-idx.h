@@ -84,6 +84,21 @@ public:
     // Whether pools are kpool consecutive cells in sequence order (qwen4exp) instead of kpool consecutive positions.
     bool get_kpool_by_order() const { return hparams_idx.indexer_kpool_by_order; }
 
+    // LLAMA_KPOOL_OWN_SEQ=1 (read at construction): the block scorer sees only the pools of the ubatch's sequences
+    bool get_kpool_own_seq() const { return kpool_own_seq; }
+
+    // LLAMA_KPOOL_OWN_SEQ=2: a ubatch of several sequences scores each token against its own sequence's segment
+    // (llama-kpool-sel.h); only for pools in sequence order (qwen4exp), whose graph builds the segmented scorer
+    bool get_kpool_seg() const { return kpool_seg; }
+
+    // counts of the ubatches that held several sequences under LLAMA_KPOOL_OWN_SEQ=2, logged now and then
+    void kpool_seg_count(int kind);
+
+    // pools selected per token at most (top_k / kpool), 0 if unknown
+    uint32_t get_kpool_top_cap() const {
+        return hparams_idx.indexer_kpool > 0 ? hparams_idx.indexer_top_k / hparams_idx.indexer_kpool : 0;
+    }
+
     // Which cells of a sequence make up which pool of kpool consecutive positions (or cells, in order mode).
     // It is kept here because it outlives the batch: pools are fixed by the positions relative to the
     // sequence's first one, so a ubatch only ever appends to it. A sequence edit drops it from the stale
@@ -116,6 +131,12 @@ private:
     // the indexer cache holds one key head per layer, so it needs its own hparams:
     // llama_kv_cache keeps a reference to what it is given
     llama_hparams hparams_idx;
+
+    const bool kpool_own_seq;
+    const bool kpool_seg;
+
+    // multi-sequence ubatches: [0] all, [1] segmented, [2] one list, not segmentable, [3] one list, cheaper
+    uint64_t kpool_seg_n[4] = { 0, 0, 0, 0 };
 
     const std::unique_ptr<llama_kv_cache> mem_idx;
 
@@ -194,6 +215,7 @@ public:
 
     // glm5-next and qwen4exp, complete pools of kpool cells per sequence, scored as whole pools.
     uint32_t get_n_kpool    () const; // Padded pool count, where the last pool is always unused.
+    uint32_t get_n_kpool_seg() const; // Segments of the pool list (LLAMA_KPOOL_OWN_SEQ=2), 1 = one list.
     uint32_t get_n_kpool_new() const; // Pools to re-pool this ubatch, padded to a stable bound, never below 1.
     bool     get_kpool_reserve() const { return kpool_reserve_ctx; } // built for graph reservation (every pool counted as new)
     bool     kpool_reserve_ctx = false;
