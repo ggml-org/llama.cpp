@@ -2126,9 +2126,17 @@ static bool mmq_few_supported(const ggml_type type, const int64_t nrows, const i
     switch (type) {
         case GGML_TYPE_Q2_K:
             return nrows < 1024 || ncols < 23 || k > 3072;
+        case GGML_TYPE_Q8_0:
+            // vs the standard MMQ on gfx906: few wins at ncols 9 for all nrows below 1024,
+            // up to nrows 512 at ncols 10-12, and small nrows only at ncols 13-16;
+            // at ncols >= 20 the standard MMQ wins for regular row counts (multiple of 128)
+            // but falls back to a slow config for irregular ones
+            if (ncols >= 20) return nrows % 128 != 0;
+            if (ncols >= 13) return nrows <= 128 && k <= 4096;
+            if (ncols >= 10) return nrows <= 512;
+            return k <= 3072 || nrows < 1024;
         case GGML_TYPE_Q4_K:
         case GGML_TYPE_Q6_K:
-        case GGML_TYPE_Q8_0:
         case GGML_TYPE_Q3_K:
         case GGML_TYPE_Q5_K:
         case GGML_TYPE_IQ4_NL:
