@@ -2927,6 +2927,38 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor * inp_pos,
                             int   il);
 
+        // build_qsa_sel in two parts: the all-token part (indexer keys, pooling, indexer queries) and the
+        // per-query-row part (scores, top blocks, mask [n_kv, n_rows]); LLAMA_QSA_QCHUNK calls the second per chunk
+        ggml_tensor * build_qsa_prep(
+  const llama_memory_hybrid_idx_context * mctx_hyb,
+          llm_graph_input_kpool * inp_kpool,
+                    ggml_tensor * cur,
+                    ggml_tensor * inp_pos,
+                            int   il,
+                    ggml_tensor ** q_out);
+
+        ggml_tensor * build_qsa_sel_rows(
+          llm_graph_input_kpool * inp_kpool,
+                    ggml_tensor * q_all,
+                    ggml_tensor * pooled,
+                        int64_t   t0,
+                        int64_t   n_rows,
+                            int   il);
+
+        // LLAMA_QSA_QCHUNK: QSA attention of a wide ubatch in query-row chunks (mask and FA per chunk)
+        ggml_tensor * build_attn_qsa_qchunk(
+        llm_graph_input_attn_kv * inp,
+  const llama_memory_hybrid_idx_context * mctx_hyb,
+          llm_graph_input_kpool * inp_kpool,
+                    ggml_tensor * cur,
+                    ggml_tensor * inp_pos,
+                    ggml_tensor * q_cur,
+                    ggml_tensor * k_cur,
+                    ggml_tensor * v_cur,
+                          float   kq_scale,
+                        int64_t   chunk,
+                            int   il);
+
         ggml_tensor * build_layer_attn_linear(
              llm_graph_input_rs * inp,
                     ggml_tensor * cur,
