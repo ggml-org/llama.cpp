@@ -812,7 +812,7 @@ struct llama_rope_params {
 //                                           control / user-defined tokens are always added
 //   LLAMA_MTP_HEAD_TYPE=q8_0 | q4_0 | hq2    : storage type of the copy (default: the head's own type); hq2 = 2-bit
 //                                           codes per 128-value group with fp16 (min, step), scanned by
-//                                           GGML_OP_HEAD_SCAN2 (ggml_head_scan2), always rescored (K default 16)
+//                                           GGML_OP_HEAD_SCAN2 (ggml_head_scan2), always rescored (K default 64)
 //   LLAMA_MTP_HEAD_RESCORE=K                 : rescore the copy's top K rows per output from the original head (f32)
 //   LLAMA_MTP_HEAD_CHECK=1                   : also run the full head and count outputs whose argmax differs, with
 //                                           the rank of the full head's argmax in the copy's own ordering

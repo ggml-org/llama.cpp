@@ -31,6 +31,7 @@
 #include <cstdint>
 #include <cstring>
 #include <fstream>
+#include <thread>
 #include <cmath>
 #include <functional>
 #include <map>
@@ -2811,9 +2812,10 @@ void llama_model::mtp_draft_head_init(const std::vector<ggml_backend_ptr> & back
     dh->n_embd   = n_embd_h;
     dh->hq2      = hq2;
     // the hq2 scan only ranks rows: it is always rescored (default K 16)
-    dh->rescore  = std::max(0, mtp_head_env_int("LLAMA_MTP_HEAD_RESCORE", hq2 ? 16 : 0));
+    // hq2 default K 64 (3 x Arc Pro B70 system, 20 Nov: K 16 left 0.18 % of draft argmaxes different from the full head, K 64 0.013 %)
+    dh->rescore  = std::max(0, mtp_head_env_int("LLAMA_MTP_HEAD_RESCORE", hq2 ? 64 : 0));
     if (hq2 && dh->rescore == 0) {
-        dh->rescore = 16;
+        dh->rescore = 64;
     }
     if (dh->rescore > 0) {
         dh->rescore = (int32_t) std::min<int64_t>(std::max(16, dh->rescore), std::min<int64_t>(256, dh->n_rows));
@@ -2852,6 +2854,9 @@ void llama_model::mtp_draft_head_init(const std::vector<ggml_backend_ptr> & back
     std::vector<float>   f32((size_t) n_embd_h * chunk);
     std::vector<uint8_t> q(row_size * chunk);
     const int64_t t0 = ggml_time_us();
+    // LLAMA_MTP_HEAD_THREADS: host threads for the quantization (default: hardware threads, at most 16)
+    const int64_t n_qthreads = std::max<int64_t>(1, mtp_head_env_int("LLAMA_MTP_HEAD_THREADS",
+            (int32_t) std::min<unsigned>(16u, std::max(1u, std::thread::hardware_concurrency()))));
     for (int64_t r0 = 0; r0 < dh->n_rows; r0 += chunk) {
         const int64_t nr = std::min(chunk, dh->n_rows - r0);
 
@@ -2880,14 +2885,31 @@ void llama_model::mtp_draft_head_init(const std::vector<ggml_backend_ptr> & back
         ggml_backend_synchronize(backend);
         ggml_backend_tensor_get(rows, f32.data(), 0, (size_t) nr * n_embd_h * sizeof(float));
 
-        if (hq2) {
-            ggml_head_scan2_quantize_rows(f32.data(), q.data(), nr, n_embd_h);
-        } else if (type == GGML_TYPE_F32) {
-            memcpy(q.data(), f32.data(), (size_t) nr * row_size);
-        } else if (type == GGML_TYPE_F16) {
-            ggml_fp32_to_fp16_row(f32.data(), (ggml_fp16_t *) q.data(), nr * n_embd_h);
-        } else {
-            ggml_quantize_chunk(type, f32.data(), q.data(), 0, nr, n_embd_h, nullptr);
+        // quantize the chunk's rows on several host threads (rows are independent; the single-threaded hq2 build
+        // took 17.4 s for 248,320 rows on the 3 x Arc Pro B70 system)
+        auto quant_rows = [&](int64_t i0, int64_t i1) {
+            const float * src_r = f32.data() + (size_t) i0 * n_embd_h;
+            uint8_t     * dst_r = q.data()   + (size_t) i0 * row_size;
+            if (hq2) {
+                ggml_head_scan2_quantize_rows(src_r, dst_r, i1 - i0, n_embd_h);
+            } else if (type == GGML_TYPE_F32) {
+                memcpy(dst_r, src_r, (size_t) (i1 - i0) * row_size);
+            } else if (type == GGML_TYPE_F16) {
+                ggml_fp32_to_fp16_row(src_r, (ggml_fp16_t *) dst_r, (i1 - i0) * n_embd_h);
+            } else {
+                ggml_quantize_chunk(type, src_r, dst_r, 0, i1 - i0, n_embd_h, nullptr);
+            }
+        };
+        {
+            std::vector<std::thread> workers;
+            const int64_t per = (nr + n_qthreads - 1) / n_qthreads;
+            for (int64_t i0 = per; i0 < nr; i0 += per) {
+                workers.emplace_back(quant_rows, i0, std::min(nr, i0 + per));
+            }
+            quant_rows(0, std::min(nr, per));
+            for (auto & th : workers) {
+                th.join();
+            }
         }
         ggml_backend_tensor_set(dh->w, q.data(), (size_t) r0 * row_size, (size_t) nr * row_size);
     }
