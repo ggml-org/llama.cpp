@@ -5,6 +5,11 @@
 #include "../tools/server/server-decision.h"
 #include "../tools/server/server-schema.h"
 #include "../tools/server/server-slot-sched.h"
+#include "../src/llama-tape-follow-gate.h"
+#include "../src/llama-tape-rebuild.h"
+
+#include "ggml.h"
+#include "ggml-cpu.h"
 
 #include <algorithm>
 #include <cmath>
@@ -936,6 +941,272 @@ static void test_pcm_f32_to_s16(testing & t) {
     t.assert_true ("empty",          pcm_f32_to_s16(nullptr, 0).empty());
 }
 
+// B70-C30 / C33: may a device checkpoint follow its sequence to the tail cell another ubatch's cell re-order moved it
+// to? The follow case is the state the box logged before the abort with LLAMA_SPEC_TAPE_FOLLOW_CELL=0 (B70-R42:
+// "seq 1: device checkpoint taken from cell 1, the sequence's tail is now cell 0 (... tail cell: 1 seq id(s), src 0,
+// pos 234, rs_idx 0 ...)"), three recurrent cells
+static void test_tape_follow_gate(testing & t) {
+    llama_tape_follow_gate_in box;
+    box.follow       = true;
+    box.tail         = 0;
+    box.size         = 3;
+    box.tail_n_seq   = 1;
+    box.tail_has_seq = true;
+    box.tail_src     = 0;
+    box.rs_idx       = 0;
+    t.assert_true("R42 state: the move is followed", llama_tape_follow_ok(box));
+
+    llama_tape_follow_gate_in g = box;
+    g.tail_src = -1;
+    t.assert_true("no src set: followed", llama_tape_follow_ok(g));
+
+    g = box; g.follow = false;
+    t.assert_true("LLAMA_SPEC_TAPE_FOLLOW_CELL=0: refused (old behaviour)", !llama_tape_follow_ok(g));
+    g = box; g.tail_src = 2;
+    t.assert_true("pending copy from another cell: refused", !llama_tape_follow_ok(g));
+    g = box; g.tail_n_seq = 2;
+    t.assert_true("tail cell shared: refused", !llama_tape_follow_ok(g));
+    g = box; g.tail_has_seq = false;
+    t.assert_true("tail cell without the sequence: refused", !llama_tape_follow_ok(g));
+    g = box; g.rs_idx = 2;
+    t.assert_true("rollback plane selected: refused", !llama_tape_follow_ok(g));
+    g = box; g.tail = -1;
+    t.assert_true("no tail: refused", !llama_tape_follow_ok(g));
+    g = box; g.tail = 3;
+    t.assert_true("tail out of range: refused", !llama_tape_follow_ok(g));
+}
+
+// B70-C43: the tape rebuild in graph parts (llama-tape-rebuild.h). The soak abort (21 Nov, build-t3c) was
+// GGML_ASSERT(cgraph->n_nodes < cgraph->size) in the rebuild graph: one 256-row n-gram verify handed out 4 rows per
+// ubatch by split_equal (three sequences in the batch) = ~64 segments x 36 recurrent layers in a 16384-node graph.
+// The test builds the rebuild's per-layer ops with the shared segment builder (llama_tape_rb_segment) on the CPU
+// backend, with the qwen4exp shapes scaled down: (1) the node bounds hold, (2) the box case does not fit one graph but
+// fits in the planned parts, (3) the rebuild in parts writes bitwise the state and conv history of the one-graph
+// rebuild (the state passes between parts through the cell row, as llama_context::spec_tape_rebuild runs it).
+struct tape_rb_layer {
+    ggml_tensor * s_all; // [n_embd_s, n_cells]
+    ggml_tensor * r_all; // [state_cols*C, n_cells]
+    ggml_tensor * conv;  // [d_conv, C]
+    ggml_tensor * x;     // [rows, C, n_seq]
+    ggml_tensor * g;     // [H_v, rows, n_seq]
+    ggml_tensor * b;     // [H_v, rows, n_seq]
+};
+
+// the per-layer part of llama_qwen4exp_tape_rebuild_graph (host checkpoint case, no PLE): segments [seg0, seg1)
+static void tape_rb_build_layer(ggml_context * ctx0, ggml_cgraph * gf, const llama_tape_rb_dims & d, const tape_rb_layer & L,
+                                const std::vector<llama_tape_rb_seg> & segs, uint32_t seq, uint32_t cell, uint32_t n_keep,
+                                uint32_t seg0, uint32_t seg1) {
+    const int64_t C          = L.x->ne[1];
+    const int64_t state_cols = L.conv->ne[0] - 1;
+    const uint32_t r_end     = segs.back().row0 + segs.back().n;
+
+    ggml_tensor * r_row  = ggml_view_2d(ctx0, L.r_all, state_cols, C, ggml_row_size(L.r_all->type, state_cols), (size_t) cell*L.r_all->nb[1]);
+    ggml_tensor * x_tape = ggml_view_2d(ctx0, L.x, r_end, C, L.x->nb[1], (size_t) seq*L.x->nb[2]);
+    ggml_tensor * x_all  = ggml_concat(ctx0, r_row, x_tape, 0);
+    ggml_tensor * state  = ggml_view_4d(ctx0, L.s_all, d.head_v_dim, d.head_v_dim, d.num_v_heads, 1,
+            ggml_row_size(L.s_all->type, d.head_v_dim), ggml_row_size(L.s_all->type, d.head_v_dim*d.head_v_dim),
+            ggml_row_size(L.s_all->type, d.head_v_dim*d.head_v_dim*d.num_v_heads), (size_t) cell*L.s_all->nb[1]);
+    for (uint32_t i = seg0; i < seg1; ++i) {
+        const int64_t m = std::min<int64_t>(segs[i].n, (int64_t) n_keep - segs[i].row0);
+        state = llama_tape_rb_segment(ctx0, d, x_all, L.conv, L.g, L.b, seq, state, segs[i].row0, segs[i].n, m);
+    }
+    ggml_tensor * s_row = ggml_view_1d(ctx0, L.s_all, L.s_all->ne[0], (size_t) cell*L.s_all->nb[1]);
+    ggml_build_forward_expand(gf, ggml_cpy(ctx0, ggml_reshape_1d(ctx0, ggml_cont(ctx0, state), L.s_all->ne[0]), s_row));
+    if (seg1 == segs.size()) {
+        ggml_tensor * r_new = ggml_view_2d(ctx0, x_all, state_cols, C, x_all->nb[1], (size_t) n_keep*ggml_element_size(x_all));
+        ggml_build_forward_expand(gf, ggml_cpy(ctx0, r_new, r_row));
+    }
+}
+
+static std::vector<llama_tape_rb_seg> tape_rb_segs(uint32_t n_rows, uint32_t rows_per_ubatch) {
+    std::vector<llama_tape_rb_seg> segs;
+    for (uint32_t r = 0; r < n_rows; r += rows_per_ubatch) {
+        segs.push_back({ r, std::min(rows_per_ubatch, n_rows - r) });
+    }
+    return segs;
+}
+
+static void test_tape_rebuild_parts(testing & t) {
+    llama_tape_rb_dims d;
+    d.head_k_dim  = 4;
+    d.num_k_heads = 2;
+    d.head_v_dim  = 4;
+    d.num_v_heads = 2;
+    d.K           = 5; // n_rs_seq 4, as on the box
+    d.eps_norm    = 1e-6f;
+    const int64_t C       = d.head_k_dim*d.num_k_heads*2 + d.head_v_dim*d.num_v_heads;
+    const int64_t d_conv  = 4;
+    const int64_t n_emb_s = d.head_v_dim*d.head_v_dim*d.num_v_heads;
+    const uint32_t rows   = 256, n_seq = 3, n_cells = 3, seq = 0, cell = 0;
+
+    auto make_layer = [&](ggml_context * ctx) {
+        tape_rb_layer L;
+        L.s_all = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_emb_s, n_cells);
+        L.r_all = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, (d_conv - 1)*C, n_cells);
+        L.conv  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d_conv, C);
+        L.x     = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, rows, C, n_seq);
+        L.g     = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, d.num_v_heads, rows, n_seq);
+        L.b     = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, d.num_v_heads, rows, n_seq);
+        return L;
+    };
+
+    // (1) node bounds: nodes per segment and per layer of the real segment builder
+    {
+        ggml_init_params ip = { 64u*1024*1024, nullptr, true };
+        ggml_context * ctx = ggml_init(ip);
+        const tape_rb_layer L = make_layer(ctx);
+        const auto segs_all = tape_rb_segs(rows, 4);
+        int n_prev = -1;
+        int seg_max = 0;
+        int layer_fixed = 0;
+        for (uint32_t ns = 1; ns <= 8; ++ns) {
+            // a last part over ns segments (with the conv history write)
+            const std::vector<llama_tape_rb_seg> segs(segs_all.begin(), segs_all.begin() + ns);
+            ggml_cgraph * gf = ggml_new_graph_custom(ctx, 4096, false);
+            tape_rb_build_layer(ctx, gf, d, L, segs, seq, cell, segs.back().row0 + segs.back().n, 0, ns);
+            const int n = ggml_graph_n_nodes(gf);
+            if (n_prev >= 0) {
+                seg_max = std::max(seg_max, n - n_prev);
+            } else {
+                layer_fixed = n;
+            }
+            n_prev = n;
+        }
+        layer_fixed -= seg_max;
+        t.log("nodes per segment " + std::to_string(seg_max) + ", per layer (fixed part, no PLE) " + std::to_string(layer_fixed));
+        t.assert_true("nodes per segment <= LLAMA_TAPE_RB_NODES_SEG", seg_max > 0 && (uint32_t) seg_max <= LLAMA_TAPE_RB_NODES_SEG);
+        // the PLE history adds 6 (p_row, p_old, p_tape, concat, p_new, cpy) and the device checkpoint 1
+        t.assert_true("nodes per layer + PLE + device checkpoint <= LLAMA_TAPE_RB_NODES_LAYER",
+                layer_fixed > 0 && (uint32_t) layer_fixed + 7 <= LLAMA_TAPE_RB_NODES_LAYER);
+        ggml_free(ctx);
+    }
+
+    // (2) the box case: 36 recurrent layers, a 256-row draft in 4-row ubatches (64 segments)
+    {
+        const uint32_t n_layer = 36;
+        const auto segs = tape_rb_segs(rows, 4);
+        t.assert_equal("64 segments", (size_t) 64, segs.size());
+        t.assert_true("the old single graph (16384 nodes) cannot hold it",
+                llama_tape_rb_nodes(n_layer, (uint32_t) segs.size()) > LLAMA_TAPE_RB_GRAPH_NODES);
+
+        const uint32_t per_part = llama_tape_rb_segs_per_part(n_layer, LLAMA_TAPE_RB_GRAPH_NODES);
+        const auto parts = llama_tape_rb_parts((uint32_t) segs.size(), per_part);
+        t.log("segments per part " + std::to_string(per_part) + ", parts " + std::to_string(parts.size()));
+        t.assert_true("parts planned", per_part > 0 && parts.size() >= 2);
+
+        // the real node count of one graph over all segments exceeds 16384 (count in a larger graph), each part's fits
+        ggml_init_params ip = { 512u*1024*1024, nullptr, true };
+        ggml_context * ctx = ggml_init(ip);
+        std::vector<tape_rb_layer> layers;
+        for (uint32_t il = 0; il < n_layer; ++il) {
+            layers.push_back(make_layer(ctx));
+        }
+        ggml_cgraph * g_all = ggml_new_graph_custom(ctx, 1u << 17, false);
+        for (const auto & L : layers) {
+            tape_rb_build_layer(ctx, g_all, d, L, segs, seq, cell, rows, 0, (uint32_t) segs.size());
+        }
+        t.log("one graph over 64 segments x 36 layers: " + std::to_string(ggml_graph_n_nodes(g_all)) + " nodes");
+        t.assert_true("one graph: more than 16384 nodes (the soak abort)", ggml_graph_n_nodes(g_all) > (int) LLAMA_TAPE_RB_GRAPH_NODES);
+
+        bool parts_fit = true;
+        uint32_t covered = 0;
+        for (const auto & [s0, s1] : parts) {
+            ggml_cgraph * gp = ggml_new_graph_custom(ctx, LLAMA_TAPE_RB_GRAPH_NODES, false);
+            for (const auto & L : layers) {
+                // the builder's per-layer room check, as in llama_qwen4exp_tape_rebuild_graph
+                if ((uint64_t) ggml_graph_n_nodes(gp) + llama_tape_rb_nodes(1, s1 - s0) > (uint64_t) ggml_graph_size(gp)) {
+                    parts_fit = false;
+                    break;
+                }
+                tape_rb_build_layer(ctx, gp, d, L, segs, seq, cell, rows, s0, s1);
+            }
+            covered += s1 - s0;
+        }
+        t.assert_true("every part fits a 16384-node graph", parts_fit);
+        t.assert_equal("the parts cover every segment", (uint32_t) segs.size(), covered);
+
+        // plan edge cases
+        t.assert_equal("no room: no parts", (size_t) 0, llama_tape_rb_parts(10, llama_tape_rb_segs_per_part(36, 36*40)).size());
+        t.assert_equal("one segment, one part", (size_t) 1, llama_tape_rb_parts(1, per_part).size());
+        t.assert_equal("21 + 1 segments: two parts", (size_t) 2, llama_tape_rb_parts(per_part + 1, per_part).size());
+        ggml_free(ctx);
+    }
+
+    // segments that do not cover the rows from 0 without gaps are refused
+    {
+        std::vector<llama_tape_rb_seg> out;
+        t.assert_true("cover: 3 x 4 rows, keep 9", llama_tape_rb_cover({ {0, 4}, {4, 4}, {8, 4} }, 9, out) && out.size() == 3);
+        t.assert_true("cover: keep 4 -> one segment", llama_tape_rb_cover({ {0, 4}, {4, 4} }, 4, out) && out.size() == 1);
+        t.assert_true("cover: gap refused", !llama_tape_rb_cover({ {0, 4}, {5, 4} }, 9, out));
+        t.assert_true("cover: short refused", !llama_tape_rb_cover({ {0, 4} }, 5, out));
+        t.assert_true("cover: not from row 0 refused", !llama_tape_rb_cover({ {1, 4} }, 3, out));
+    }
+
+    // (3) bitwise: the rebuild in parts = the rebuild in one graph (2 layers, 64 segments of 4 rows, keep 250)
+    {
+        const uint32_t n_layer = 2, n_keep = 250, per_part = 7;
+        const auto segs_all = tape_rb_segs(rows, 4);
+        std::vector<llama_tape_rb_seg> segs;
+        t.assert_true("cover 250 rows", llama_tape_rb_cover(segs_all, n_keep, segs));
+        const auto parts = llama_tape_rb_parts((uint32_t) segs.size(), per_part);
+
+        std::vector<std::vector<float>> s_one, r_one, s_par, r_par;
+        for (int run = 0; run < 2; ++run) {
+            ggml_init_params ip = { 256u*1024*1024, nullptr, false };
+            ggml_context * ctx = ggml_init(ip);
+            std::vector<tape_rb_layer> layers;
+            uint32_t seed = 12345;
+            auto rnd = [&]() { seed = seed*1664525u + 1013904223u; return ((float) (seed >> 8) / 16777216.0f - 0.5f); };
+            for (uint32_t il = 0; il < n_layer; ++il) {
+                tape_rb_layer L = make_layer(ctx);
+                for (ggml_tensor * x : { L.s_all, L.r_all, L.conv, L.x, L.b }) {
+                    float * p = (float *) x->data;
+                    for (int64_t i = 0; i < ggml_nelements(x); ++i) {
+                        p[i] = 0.5f*rnd();
+                    }
+                }
+                float * pg = (float *) L.g->data;
+                for (int64_t i = 0; i < ggml_nelements(L.g); ++i) {
+                    pg[i] = -0.1f + 0.05f*rnd(); // log gate < 0, as the model's
+                }
+                layers.push_back(L);
+            }
+            const std::vector<std::pair<uint32_t, uint32_t>> plan = run == 0
+                ? std::vector<std::pair<uint32_t, uint32_t>>{ { 0u, (uint32_t) segs.size() } } : parts;
+            for (const auto & [s0, s1] : plan) {
+                ggml_cgraph * gf = ggml_new_graph_custom(ctx, 1u << 14, false);
+                for (const auto & L : layers) {
+                    tape_rb_build_layer(ctx, gf, d, L, segs, seq, cell, n_keep, s0, s1);
+                }
+                ggml_graph_compute_with_ctx(ctx, gf, 2);
+            }
+            auto & so = run == 0 ? s_one : s_par;
+            auto & ro = run == 0 ? r_one : r_par;
+            for (const auto & L : layers) {
+                const float * ps = (const float *) ((const char *) L.s_all->data + cell*L.s_all->nb[1]);
+                const float * pr = (const float *) ((const char *) L.r_all->data + cell*L.r_all->nb[1]);
+                so.emplace_back(ps, ps + L.s_all->ne[0]);
+                ro.emplace_back(pr, pr + L.r_all->ne[0]);
+            }
+            ggml_free(ctx);
+        }
+        bool same   = true;
+        bool finite = true;
+        bool moved  = false;
+        for (uint32_t il = 0; il < n_layer; ++il) {
+            same = same && memcmp(s_one[il].data(), s_par[il].data(), s_one[il].size()*sizeof(float)) == 0;
+            same = same && memcmp(r_one[il].data(), r_par[il].data(), r_one[il].size()*sizeof(float)) == 0;
+            for (float v : s_one[il]) {
+                finite = finite && std::isfinite(v);
+                moved  = moved || v != 0.0f;
+            }
+        }
+        t.log("parts " + std::to_string(parts.size()) + " of up to " + std::to_string(per_part) + " segments");
+        t.assert_true("state finite and non-zero", finite && moved);
+        t.assert_true("rebuild in parts == rebuild in one graph, bitwise", same);
+    }
+}
+
 int main(int argc, char ** argv) {
     testing t;
 
@@ -965,6 +1236,8 @@ int main(int argc, char ** argv) {
     t.test("stop_strings",    test_stop_strings);
     t.test("speech_convert",  test_speech_convert);
     t.test("pcm_f32_to_s16",  test_pcm_f32_to_s16);
+    t.test("tape_follow_gate", test_tape_follow_gate);
+    t.test("tape_rebuild_parts", test_tape_rebuild_parts);
 
     return t.summary();
 }

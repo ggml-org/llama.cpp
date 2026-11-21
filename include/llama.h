@@ -1195,6 +1195,11 @@ extern "C" {
     // tape bytes per sequence (0 before the allocation)
     LLAMA_API size_t  llama_spec_tape_bytes_per_seq(const struct llama_context * ctx);
 
+    // rebuild counters since the context was made, into out5: rebuilds done, graph parts run, segments (verify ubatches)
+    // rebuilt over, rebuilds that needed more than one graph part, most segments of one rebuild. A rebuild over many
+    // ubatches runs as several graph computes instead of one oversized graph (B70-C43)
+    LLAMA_API void    llama_spec_tape_stats(const struct llama_context * ctx, int64_t * out5);
+
     // device checkpoint (opt-in, server LLAMA_SRV_SPEC_TAPE_DEVCKPT): with the tape armed, copy the current recurrent
     // rows of seq_id into a per-sequence buffer on the same devices (allocated on the first call). A later
     // llama_spec_tape_rebuild then reads the old state from it, and llama_spec_tape_restore copies it back into the

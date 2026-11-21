@@ -3,6 +3,7 @@
 #include "llama-model.h"
 #include "llama-graph.h"
 #include "llama-model-loader.h"
+#include "llama-tape-rebuild.h"
 
 // note: almost all graphs require at least sqrtf, so include cmath globally
 #include <cmath>
@@ -2848,7 +2849,9 @@ class llama_memory_recurrent;
 
 // speculative tape rebuild (opt-in, llama_spec_tape_rebuild): the graph that runs the recurrent layers of a qwen4exp
 // model over tape rows 0..n_keep-1 of seq and writes the state after them into plane 0 of its cell (qwen4exp.cpp);
-// nullptr if the tape does not cover the rows or a layer has a shape it does not handle
+// nullptr if the tape does not cover the rows or a layer has a shape it does not handle.
+// B70-C43: only the covering segments [seg0, seg1) (llama_qwen4exp_tape_cover), so a long rebuild runs as several
+// parts (llama-tape-rebuild.h); nullptr also when the part does not fit the graph
 ggml_cgraph * llama_qwen4exp_tape_rebuild_graph(
         ggml_context                 * ctx0,
         const llama_model            & model,
@@ -2856,7 +2859,13 @@ ggml_cgraph * llama_qwen4exp_tape_rebuild_graph(
         llama_seq_id                   seq,
         uint32_t                       cell,
         uint32_t                       n_keep,
-        bool                           from_save); // old state from the device checkpoint instead of the cell
+        bool                           from_save,  // old state from the device checkpoint instead of the cell
+        uint32_t                       seg0,
+        uint32_t                       seg1);
+
+// the verify ubatches ("segments") that wrote tape rows 0..n_keep-1 of seq, in order; false if they do not cover them
+bool llama_qwen4exp_tape_cover(const llama_memory_recurrent & mem, llama_seq_id seq, uint32_t n_keep,
+                               std::vector<llama_tape_rb_seg> & segs);
 
 struct llama_model_qwen4exp : public llama_model_base {
     llama_model_qwen4exp(const struct llama_model_params & params) : llama_model_base(params) {}
