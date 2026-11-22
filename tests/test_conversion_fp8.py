@@ -14,6 +14,7 @@ from pathlib import Path
 import tempfile
 import traceback
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 import torch
@@ -21,6 +22,7 @@ from safetensors.torch import save_file
 
 from conversion.base import LazyTorchTensor, gguf
 from conversion.deepseek import DeepseekV2Model
+from conversion.gigachat import GigaChat35Model
 from conversion.inkling2 import Inkling2Model, _E4M3, _E2M1
 from conversion.llama import LlamaModel
 from conversion.nemotron import NemotronHModel
@@ -315,6 +317,47 @@ class TestFP8Conversion(unittest.TestCase):
                         else:
                             result = self.convert(Qwen2MoeModel, tensors, **kwargs)
                             np.testing.assert_array_equal(result["blk.0.attn_q.scale"][1], [scale])
+
+    def test_gigachat35_recurrent_projections(self):
+        prefix = "model.layers.0.self_attn."
+        qkvz = torch.arange(96, dtype=torch.float32).reshape(24, 4).to(torch.float8_e4m3fn)
+        ba = torch.arange(32, dtype=torch.float32).reshape(8, 4).to(torch.float8_e4m3fn)
+        norm = torch.tensor([-1., 0., 0.5, 1.]).to(torch.float8_e4m3fn)
+        tensors = {
+            prefix + "in_proj_qkvz.weight": qkvz, prefix + "in_proj_qkvz.weight_scale": torch.tensor([0.5]),
+            prefix + "in_proj_ba.weight": ba, prefix + "in_proj_ba.weight_scale": torch.tensor([0.5]),
+            prefix + "norm.weight": norm, prefix + "norm.weight_scale": torch.tensor([0.25]),
+        }
+        hparams = {"linear_num_key_heads": 2, "linear_num_value_heads": 4, "linear_key_head_dim": 2, "linear_value_head_dim": 2}
+        for eager in (False, True):
+            with self.subTest(eager=eager):
+                result = self.convert(GigaChat35Model, tensors, eager=eager, hparams_override=hparams)
+                for name, weight, rows in (
+                    ("attn_qkv", qkvz, [0, 1, 12, 13, 2, 3, 14, 15, 4, 5, 6, 7, 16, 17, 18, 19]),
+                    ("attn_gate", qkvz, [8, 9, 10, 11, 20, 21, 22, 23]),
+                    ("ssm_beta", ba, [0, 1, 4, 5]),
+                    ("ssm_alpha", ba, [2, 3, 6, 7]),
+                ):
+                    dtype, data = result[f"blk.0.{name}.weight"]
+                    np.testing.assert_array_equal(gguf.dequantize(data, dtype), weight.float()[rows].numpy() * 0.5)
+                np.testing.assert_array_equal(result["blk.0.ssm_norm.weight"][1], norm.float().numpy() * 0.25 + 1)
+
+    def test_gigachat35_mtp_shared_scale(self):
+        shared = "model.norm.gate_up_projection"
+        weight = torch.eye(4).to(torch.float8_e4m3fn)
+        tensors = {
+            shared + ".weight": weight,
+            shared + ".weight_scale": torch.tensor([0.25]),
+            "model.layers.0.input_layernorm.weight": torch.zeros(4),
+            "model.layers.1.input_layernorm.weight": torch.zeros(4),
+        }
+        for mtp_only, no_mtp, layers in ((True, False, [1]), (False, True, [0]), (False, False, [0, 1])):
+            with self.subTest(mtp_only=mtp_only, no_mtp=no_mtp), patch.multiple(GigaChat35Model, mtp_only=mtp_only, no_mtp=no_mtp):
+                result = self.convert(GigaChat35Model, tensors, hparams_override={"num_nextn_predict_layers": 1})
+                expected = {f"blk.{i}.attn_norm.weight" for i in layers}
+                self.assertEqual(set(result), expected | {"output_norm_gate_up.weight"})
+                dtype, data = result["output_norm_gate_up.weight"]
+                np.testing.assert_array_equal(gguf.dequantize(data, dtype), weight.float().numpy() * 0.25)
 
     def test_output_type_override(self):
         name = "model.layers.0.self_attn.q_proj.weight"

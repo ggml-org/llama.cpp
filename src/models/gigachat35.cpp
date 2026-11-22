@@ -1,18 +1,26 @@
 #include "models.h"
 #include "llama-memory-recurrent.h"
 
-#include <cmath>
-#include <stdexcept>
+float llama_model_gigachat35::get_yarn_attn_factor(const llama_cparams & cparams) const {
+    if (cparams.yarn_ext_factor == 0.0f || hparams.rope_yarn_log_mul == 0.0f) {
+        return llama_model::get_yarn_attn_factor(cparams);
+    }
+
+    const float factor = 1.0f / cparams.rope_freq_scale;
+    if (factor <= 1.0f) {
+        return 1.0f;
+    }
+
+    // The converter includes the 0.1 factor in the GGUF value of mscale_all_dim.
+    const float log_factor = logf(factor);
+    return (1.0f + 0.1f * log_factor) / (1.0f + hparams.rope_yarn_log_mul * log_factor);
+}
 
 void llama_model_gigachat35::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
     ml.get_key(LLM_KV_NORM_GATE_RANK, hparams.n_norm_gate_rank);
-    if (hparams.n_norm_gate_rank == 0) {
-        throw std::runtime_error("GigaChat35: norm gate rank must be positive");
-    }
     ml.get_key(LLM_KV_LEADING_DENSE_BLOCK_COUNT, hparams.n_layer_dense_lead, false);
 
-    ml.get_key(LLM_KV_NEXTN_PREDICT_LAYERS, hparams.n_layer_nextn, false);
     if (hparams.n_layer_nextn >= hparams.n_layer_all) {
         throw std::runtime_error("GigaChat35: nextn_predict_layers must be smaller than block_count");
     }
@@ -31,21 +39,24 @@ void llama_model_gigachat35::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key_or_arr(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_arr, hparams.n_layer_all);
     ml.get_key(LLM_KV_EXPERT_SHARED_FEED_FORWARD_LENGTH, hparams.n_ff_shexp);
     ml.get_key(LLM_KV_EXPERT_SHARED_COUNT,               hparams.n_expert_shared, false);
-    ml.get_key(LLM_KV_EXPERT_WEIGHTS_SCALE,              hparams.expert_weights_scale, false);
+    ml.get_key(LLM_KV_EXPERT_WEIGHTS_SCALE,              hparams.expert_weights_scale);
     ml.get_key(LLM_KV_EXPERT_WEIGHTS_NORM,               hparams.expert_weights_norm, false);
     ml.get_key(LLM_KV_EXPERT_GATING_FUNC,                hparams.expert_gating_func);
     if (hparams.expert_gating_func < LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX ||
         hparams.expert_gating_func > LLAMA_EXPERT_GATING_FUNC_TYPE_SQRT_SOFTPLUS) {
         throw std::runtime_error("GigaChat35: unsupported expert gating function");
     }
+    // the reference router runs in FP32 and normalizes the weights with sum + 1e-20
+    hparams.expert_router_f32       = true;
+    hparams.expert_weights_norm_eps = 1e-20f;
     for (uint32_t il = hparams.n_layer_dense_lead; il < hparams.n_layer(); ++il) {
         if (hparams.n_expert_used(il) == 0 || hparams.n_expert_used(il) > hparams.n_expert) {
             throw std::runtime_error("GigaChat35: active expert count must be positive and not exceed expert count");
         }
     }
 
-    ml.get_key_or_arr(LLM_KV_SWIGLU_CLAMP_EXP,   hparams.swiglu_clamp_exp,   hparams.n_layer_all, false);
-    ml.get_key_or_arr(LLM_KV_SWIGLU_CLAMP_SHEXP, hparams.swiglu_clamp_shexp, hparams.n_layer_all, false);
+    ml.get_key_or_arr(LLM_KV_SWIGLU_CLAMP_EXP,   hparams.swiglu_clamp_exp,   hparams.n_layer_all);
+    ml.get_key_or_arr(LLM_KV_SWIGLU_CLAMP_SHEXP, hparams.swiglu_clamp_shexp, hparams.n_layer_all);
 
     ml.get_key(LLM_KV_SSM_CONV_KERNEL,    hparams.ssm_d_conv);
     ml.get_key(LLM_KV_SSM_INNER_SIZE,     hparams.ssm_d_inner);
@@ -72,11 +83,7 @@ void llama_model_gigachat35::load_arch_hparams(llama_model_loader & ml) {
 
     ml.get_key_or_arr(LLM_KV_ATTENTION_RECURRENT_LAYERS, hparams.is_recr_impl, hparams.n_layer_all);
 
-    if (ml.get_key(LLM_KV_ROPE_SCALING_YARN_LOG_MUL, hparams.rope_yarn_log_mul, false)) {
-        // [TAG_DEEPSEEK2_YARN_LOG_MUL_FIX]
-        // cancel the factor from the convert script
-        hparams.rope_yarn_log_mul /= 0.1f;
-    }
+    ml.get_key(LLM_KV_ROPE_SCALING_YARN_LOG_MUL, hparams.rope_yarn_log_mul, false);
 
     switch (hparams.n_layer()) {
         case 40: type = LLM_TYPE_432B_A28B; break;
@@ -89,7 +96,7 @@ void llama_model_gigachat35::load_arch_tensors(llama_model_loader & ml) {
 
     const auto nf = nextn_flags(ml);
     const int trunk_flags = nf.trunk;
-    const int mtp_flags   = nf.mtp;
+    const int mtp_flags   = nf.mtp | (ml.load_mtp ? 0 : TENSOR_SKIP_IF_VIRTUAL);
 
     const int64_t norm_gate_rank = hparams.n_norm_gate_rank;
 
@@ -104,14 +111,7 @@ void llama_model_gigachat35::load_arch_tensors(llama_model_loader & ml) {
         output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, TENSOR_DUPLICATED);
     }
 
-    const int64_t n_ff_exp   = hparams.n_ff_exp();
     const int64_t n_ff_shexp = hparams.n_ff_shexp;
-    if (n_ff_exp <= 0) {
-        throw std::runtime_error("GigaChat35: expert feed-forward length must be positive");
-    }
-    if (n_ff_shexp <= 0) {
-        throw std::runtime_error("GigaChat35: shared expert feed-forward length must be positive");
-    }
 
     const int64_t n_embd_head_k_mla      = hparams.n_embd_head_k_mla();
     const int64_t n_embd_head_v_mla      = hparams.n_embd_head_v_mla();
@@ -128,7 +128,6 @@ void llama_model_gigachat35::load_arch_tensors(llama_model_loader & ml) {
     }
 
     const int64_t head_k_dim = hparams.ssm_d_state;
-    // assumes linear_key_head_dim == linear_value_head_dim, ssm_inner_size would disagree otherwise
     const int64_t head_v_dim = hparams.ssm_d_state;
     const int64_t n_k_heads  = hparams.ssm_n_group;
     const int64_t n_v_heads  = hparams.ssm_dt_rank;
@@ -194,11 +193,12 @@ void llama_model_gigachat35::load_arch_tensors(llama_model_loader & ml) {
         }
 
         if (il < (int) hparams.n_layer_dense_lead || is_mtp) {
+            const int64_t n_ff = hparams.n_ff(il);
             layer.ffn_gate = create_tensor(tn(LLM_TENSOR_FFN_GATE, "weight", il), { n_embd, n_ff }, flags);
             layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", il), { n_embd, n_ff }, flags);
             layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", il), { n_ff,   n_embd }, flags);
         } else {
-            // MoE branch
+            const int64_t n_ff_exp = hparams.n_ff_exp(il);
             layer.ffn_gate_inp    = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP,    "weight", il), { n_embd, n_expert }, flags);
             layer.ffn_exp_probs_b = create_tensor(tn(LLM_TENSOR_FFN_EXP_PROBS_B, "bias",   il), { n_expert }, flags);
             layer.ffn_down_exps   = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS,   "weight", il), { n_ff_exp, n_embd, n_expert }, flags);
@@ -241,8 +241,6 @@ std::unique_ptr<llm_graph_context> llama_model_gigachat35::build_arch_graph(cons
 }
 
 llama_model_gigachat35::graph::graph(const llm_graph_params & params) : llm_build_delta_net_base(params) {
-    GGML_ASSERT(hparams.is_mla());
-
     const float kq_scale = get_kq_scale();
 
     ggml_tensor * inpL = build_inp_embd(model.tok_embd);
@@ -336,12 +334,13 @@ llama_model_gigachat35::graph_mtp::graph_mtp(const llm_graph_params & params) : 
                 "nextn_layer_offset out of range [0, n_layer_nextn)");
     const auto & layer = model.layers[il];
 
-    GGML_ASSERT(layer.nextn.eh_proj && "GigaChat35 MTP block missing nextn.eh_proj");
-    GGML_ASSERT(layer.nextn.enorm   && "GigaChat35 MTP block missing nextn.enorm");
-    GGML_ASSERT(layer.nextn.hnorm   && "GigaChat35 MTP block missing nextn.hnorm");
+    GGML_ASSERT(layer.nextn.eh_proj && "MTP block missing nextn.eh_proj");
+    GGML_ASSERT(layer.nextn.enorm   && "MTP block missing nextn.enorm");
+    GGML_ASSERT(layer.nextn.hnorm   && "MTP block missing nextn.hnorm");
 
     const float kq_scale = get_kq_scale();
 
+    // TODO: extract in a common llm_graph_context::build_inp_embd_h()
     auto inp = std::make_unique<llm_graph_input_embd_h>(hparams.n_embd_inp(), hparams.n_embd);
 
     inp->tokens = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
@@ -350,7 +349,10 @@ llama_model_gigachat35::graph_mtp::graph_mtp(const llm_graph_params & params) : 
     inp->embd = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, hparams.n_embd_inp(), n_tokens);
     ggml_set_input(inp->embd);
 
+    // TODO: make static using `ggml_build_forward_select()`
+    //       see llm_graph_context::build_inp_embd() for reference
     ggml_tensor * tok_embd;
+    ASSERT_EMBD_OR_TOKEN(ubatch);
     if (ubatch.token) {
         ggml_tensor * tok_embd_w = layer.nextn.embed_tokens ? layer.nextn.embed_tokens : model.tok_embd;
         tok_embd = ggml_get_rows(ctx0, tok_embd_w, inp->tokens);
@@ -421,24 +423,15 @@ llama_model_gigachat35::graph_mtp::graph_mtp(const llm_graph_params & params) : 
         cur = ggml_get_rows(ctx0, cur, inp_out_ids);
     }
 
-    // pre-norm hidden state: seeds the next MTP draft step
+    // pre-norm hidden state is the input of the next MTP step
     res->t_h_nextn = cur;
-    cb(cur, "h_nextn", -1);
 
     if (layer.nextn.shared_head_norm) {
         cur = build_zero_centered_gated_norm(
-                cur,
-                layer.nextn.shared_head_norm,
-                layer.nextn.shared_head_norm_gate_up,
-                layer.nextn.shared_head_norm_gate_down,
-                -1);
+                cur, layer.nextn.shared_head_norm, layer.nextn.shared_head_norm_gate_up, layer.nextn.shared_head_norm_gate_down, -1);
     } else {
         cur = build_zero_centered_gated_norm(
-                cur,
-                model.output_norm,
-                model.output_norm_gate_up,
-                model.output_norm_gate_down,
-                -1);
+                cur, model.output_norm, model.output_norm_gate_up, model.output_norm_gate_down, -1);
     }
 
     if (crop_after_nextn(inp_out_ids)) {
@@ -455,20 +448,17 @@ llama_model_gigachat35::graph_mtp::graph_mtp(const llm_graph_params & params) : 
 }
 
 float llama_model_gigachat35::graph::get_kq_scale() const {
-    const int64_t n_embd_head_k_mla = hparams.n_embd_head_k_mla();
-    GGML_ASSERT(n_embd_head_k_mla > hparams.n_rot());
-
-    // We have to pre-scale kq_scale and attn_factor to make the YaRN RoPE work correctly.
-    // See https://github.com/ggml-org/llama.cpp/discussions/7416 for detailed explanation.
-    // And also: https://github.com/ggml-org/llama.cpp/pull/17945 [TAG_DEEPSEEK2_YARN_LOG_MUL_FIX]
-
-    // first cancel the adjustment from llama_hparams::yarn_attn_factor_adjust to get the original attn_factor
     GGML_ASSERT(ext_factor >= 0.0f);
-    const float attn_factor_org = attn_factor * (1.0f + 0.1f * logf(1.0f / freq_scale));
-
-    // use the original attn_factor to pre-scale the kq_scale
-    const float mscale   = attn_factor_org * (1.0f + 0.1f * hparams.rope_yarn_log_mul * logf(1.0f / freq_scale));
-    return mscale * mscale / sqrtf(float(n_embd_head_k_mla));
+    const float log_factor = logf(1.0f / freq_scale);
+    float mscale = attn_factor;
+    if (ext_factor != 0.0f) {
+        // llama_context compensates for ggml's YaRN multiplier only during extrapolation.
+        mscale *= 1.0f + 0.1f * log_factor;
+    }
+    if (freq_scale < 1.0f) {
+        mscale *= 1.0f + hparams.rope_yarn_log_mul * log_factor;
+    }
+    return mscale * mscale / sqrtf(float(hparams.n_embd_head_k_mla()));
 }
 
 ggml_tensor * llama_model_gigachat35::graph::build_zero_centered_gated_norm(
@@ -477,9 +467,6 @@ ggml_tensor * llama_model_gigachat35::graph::build_zero_centered_gated_norm(
         ggml_tensor * gate_up,
         ggml_tensor * gate_down,
         int           il) {
-    GGML_ASSERT(gate_up   != nullptr);
-    GGML_ASSERT(gate_down != nullptr);
-
     ggml_tensor * cur = build_norm(input, weight, nullptr, LLM_NORM_RMS, il);
     ggml_tensor * gate = build_lora_mm(gate_up, cur);
     gate = ggml_silu(ctx0, gate);
@@ -521,6 +508,115 @@ std::pair<ggml_tensor *, ggml_tensor *> llama_model_gigachat35::graph::build_qkv
     return { qkv, z };
 }
 
+ggml_tensor * llama_model_gigachat35::graph::build_conv_input(
+        llm_graph_input_rs * inp,
+        ggml_tensor *        state,
+        ggml_tensor *        qkv,
+        int                  il) {
+    const int64_t channels = qkv->ne[0];
+    const int64_t n_conv   = hparams.ssm_d_conv - 1;
+    if (!cparams.rs_replay) {
+        return build_conv_state(inp, state, qkv, hparams.ssm_d_conv, channels, il);
+    }
+
+    const int64_t n_seqs   = ubatch.n_seqs;
+    const int64_t n_tokens = ubatch.n_seq_tokens;
+    const int64_t n_pend   = int64_t(cparams.n_rs_seq) + 1;
+    const int64_t n_hist   = n_conv + n_pend;
+    GGML_ASSERT(state->ne[0] == channels*n_hist);
+
+    // Keep each channel's history together so tensor split assigns whole GDN heads.
+    ggml_tensor * hist = build_rs(inp, state, state->ne[0], n_seqs);
+    hist = ggml_reshape_3d(ctx0, hist, n_hist, channels, n_seqs);
+    hist = ggml_cont(ctx0, ggml_transpose(ctx0, hist));
+    cb(hist, "conv_hist", il);
+
+    ggml_tensor * cols = ggml_concat(ctx0, ggml_get_rows(ctx0, hist, inp->rep_cols_r), qkv, 1);
+    ggml_tensor * conv_input = ggml_cont(ctx0, ggml_transpose(ctx0, cols));
+    cb(conv_input, "conv_input", il);
+
+    // A short ubatch stays pending for partial rollback. [TAG_RECURRENT_REPLAY]
+    const int64_t n_dst = n_tokens >= 2 && n_tokens <= n_pend ? n_conv + n_tokens : n_conv;
+    ggml_tensor * tail = ggml_view_3d(ctx0, cols, channels, n_dst, n_seqs, cols->nb[1], cols->nb[2],
+            (n_conv + n_tokens - n_dst)*cols->nb[1]);
+    ggml_tensor * dst = ggml_view_3d(ctx0, state, n_dst, channels, n_seqs,
+            ggml_row_size(state->type, n_hist), state->nb[1], inp->mctx->get_head()*state->nb[1]);
+    ggml_build_forward_expand(gf, ggml_cpy(ctx0, ggml_transpose(ctx0, tail), dst));
+
+    return conv_input;
+}
+
+llm_graph_qkv llama_model_gigachat35::graph::build_recurrent_qkv(
+        ggml_tensor * conv_qkv_mix,
+        int           il) {
+    const float eps_norm = 1e-6f; // fixed in the reference GDN
+    const int64_t d_inner      = hparams.ssm_d_inner;
+    const int64_t n_seqs       = ubatch.n_seqs;
+    const int64_t head_k_dim   = hparams.ssm_d_state;
+    const int64_t num_k_heads  = hparams.ssm_n_group;
+    const int64_t num_v_heads  = hparams.ssm_dt_rank;
+    const int64_t head_v_dim   = d_inner / num_v_heads;
+    const int64_t n_seq_tokens = ubatch.n_seq_tokens;
+
+    const int64_t qkv_dim = head_k_dim * num_k_heads * 2 + head_v_dim * num_v_heads;
+    const int64_t nb1_qkv = ggml_row_size(conv_qkv_mix->type, qkv_dim);
+
+    ggml_tensor * q_conv = ggml_view_4d(ctx0, conv_qkv_mix, head_k_dim, num_k_heads, n_seq_tokens, n_seqs,
+            ggml_row_size(conv_qkv_mix->type, head_k_dim),
+            nb1_qkv,
+            nb1_qkv * n_seq_tokens,
+            0);
+
+    ggml_tensor * k_conv = ggml_view_4d(ctx0, conv_qkv_mix, head_k_dim, num_k_heads, n_seq_tokens, n_seqs,
+            ggml_row_size(conv_qkv_mix->type, head_k_dim),
+            nb1_qkv,
+            nb1_qkv * n_seq_tokens,
+            head_k_dim * num_k_heads * ggml_element_size(conv_qkv_mix));
+
+    ggml_tensor * v_conv = ggml_view_4d(ctx0, conv_qkv_mix, head_v_dim, num_v_heads, n_seq_tokens, n_seqs,
+            ggml_row_size(conv_qkv_mix->type, head_v_dim),
+            nb1_qkv,
+            nb1_qkv * n_seq_tokens,
+            ggml_row_size(conv_qkv_mix->type, 2 * head_k_dim * num_k_heads));
+
+    cb(q_conv, "q_conv", il);
+    cb(k_conv, "k_conv", il);
+    cb(v_conv, "v_conv", il);
+
+    if (model.split_mode() == LLAMA_SPLIT_MODE_TENSOR && num_k_heads == 1 && num_v_heads > 1) {
+        // Expand the single head before normalizing: the one-token view otherwise looks split inside the head.
+        auto repeat_head = [&](ggml_tensor * x) {
+            x = ggml_repeat_4d(ctx0, x, head_k_dim*num_v_heads, 1, n_seq_tokens, n_seqs);
+            x = ggml_reshape_4d(ctx0, x, head_k_dim, num_v_heads, n_seq_tokens, n_seqs);
+            return build_gdn_l2_norm(ctx0, x, eps_norm);
+        };
+        return { repeat_head(q_conv), repeat_head(k_conv), v_conv };
+    }
+
+    q_conv = build_gdn_l2_norm(ctx0, q_conv, eps_norm);
+    k_conv = build_gdn_l2_norm(ctx0, k_conv, eps_norm);
+
+    // TODO: avoid repeats for fused GDN, needs broadcast configuration for GDN op [TAG_GGML_GDN_BCAST]
+    if (num_k_heads != num_v_heads) {
+        GGML_ASSERT(num_v_heads % num_k_heads == 0);
+        const int64_t repeat_factor = num_v_heads / num_k_heads;
+
+        // Insert the repeat dimension before the head index to keep each group together.
+        ggml_tensor * q_reshaped = ggml_reshape_4d(ctx0, q_conv, head_k_dim, 1, num_k_heads, n_seq_tokens * n_seqs);
+        ggml_tensor * k_reshaped = ggml_reshape_4d(ctx0, k_conv, head_k_dim, 1, num_k_heads, n_seq_tokens * n_seqs);
+
+        ggml_tensor * q_repeated =
+            ggml_repeat_4d(ctx0, q_reshaped, head_k_dim, repeat_factor, num_k_heads, n_seq_tokens * n_seqs);
+        ggml_tensor * k_repeated =
+            ggml_repeat_4d(ctx0, k_reshaped, head_k_dim, repeat_factor, num_k_heads, n_seq_tokens * n_seqs);
+
+        q_conv = ggml_reshape_4d(ctx0, q_repeated, head_k_dim, num_k_heads * repeat_factor, n_seq_tokens, n_seqs);
+        k_conv = ggml_reshape_4d(ctx0, k_repeated, head_k_dim, num_k_heads * repeat_factor, n_seq_tokens, n_seqs);
+    }
+
+    return { q_conv, k_conv, v_conv };
+}
+
 ggml_tensor * llama_model_gigachat35::graph::build_layer_attn_linear(
         llm_graph_input_rs * inp,
         ggml_tensor *        cur,
@@ -530,15 +626,12 @@ ggml_tensor * llama_model_gigachat35::graph::build_layer_attn_linear(
     const int64_t d_inner      = hparams.ssm_d_inner;
     const int64_t n_seqs       = ubatch.n_seqs;
     const int64_t n_seq_tokens = ubatch.n_seq_tokens;
-    const int64_t head_k_dim   = hparams.ssm_d_state;
-    const int64_t num_k_heads  = hparams.ssm_n_group;
     const int64_t num_v_heads  = hparams.ssm_dt_rank;
     const int64_t head_v_dim   = d_inner / num_v_heads;
 
     GGML_ASSERT(n_seqs != 0);
     GGML_ASSERT(ubatch.equal_seqs());
     GGML_ASSERT(ubatch.n_tokens == n_seq_tokens * n_seqs);
-    GGML_ASSERT(d_inner == head_v_dim * num_v_heads);
 
     auto qkvz = build_qkvz(cur, il);
     ggml_tensor * qkv = qkvz.first;
@@ -562,9 +655,7 @@ ggml_tensor * llama_model_gigachat35::graph::build_layer_attn_linear(
     ggml_tensor * conv_states_all = mctx_cur->get_r_l(il);
     ggml_tensor * ssm_states_all  = mctx_cur->get_s_l(il);
 
-    const int64_t conv_kernel_size = model.layers[il].ssm_conv1d->ne[0];
-    const int64_t conv_channels    = d_inner + 2 * num_k_heads * head_k_dim;
-    ggml_tensor * conv_input = build_conv_state(inp, conv_states_all, qkv, conv_kernel_size, conv_channels, il);
+    ggml_tensor * conv_input = build_conv_input(inp, conv_states_all, qkv, il);
 
     ggml_tensor * state = build_rs(inp, ssm_states_all, hparams.n_embd_s(), n_seqs);
     state = ggml_reshape_4d(ctx0, state, head_v_dim, head_v_dim, num_v_heads, n_seqs);
@@ -574,7 +665,7 @@ ggml_tensor * llama_model_gigachat35::graph::build_layer_attn_linear(
     conv = ggml_silu(ctx0, conv);
     cb(conv, "linear_attn_conv", il);
 
-    auto [q, k, v] = build_recurrent_qkv(conv, 1e-6f, il);
+    auto [q, k, v] = build_recurrent_qkv(conv, il);
 
     cb(q, "linear_attn_q", il);
     cb(k, "linear_attn_k", il);
@@ -607,10 +698,6 @@ ggml_tensor * llama_model_gigachat35::graph::build_layer_attn_mla(
     const int64_t n_embd_head_qk_nope   = n_embd_head_k_mla - n_embd_head_qk_rope;
     const int64_t q_lora_rank           = hparams.n_lora_q;
     const int64_t kv_lora_rank          = hparams.n_lora_kv;
-
-    GGML_ASSERT(hparams.n_head_kv(il) == 1);
-    GGML_ASSERT(n_embd_head_qk_nope > 0);
-    GGML_ASSERT(kv_lora_rank > 0);
 
     ggml_tensor * gate = build_lora_mm(layer.wqkv_gate, cur);
     cb(gate, "attn_gate", il);
