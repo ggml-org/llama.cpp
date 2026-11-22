@@ -777,7 +777,9 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
         ggml_tensor * tk  = ggml_top_k(ctx0, ls, (int) K);                                                // i32 [K, n_out]
         ggml_tensor * vid = ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, dh->ids, 1, dh->n_rows),
                 ggml_reshape_1d(ctx0, tk, K*n_out));                                                     // i32 [1, K*n_out]
-        ggml_tensor * wr  = ggml_get_rows(ctx0, model.output, ggml_reshape_1d(ctx0, vid, K*n_out));      // f32 [n_embd, K*n_out]
+        // LLAMA_MTP_HEAD_DEVICE: the head's rows from the copy on the draft head's device (w_rs), else from the head
+        ggml_tensor * wsrc = dh->w_rs ? dh->w_rs : model.output;
+        ggml_tensor * wr  = ggml_get_rows(ctx0, wsrc, ggml_reshape_1d(ctx0, vid, K*n_out));              // f32 [n_embd, K*n_out]
         wr = ggml_reshape_3d(ctx0, wr, wr->ne[0], K, n_out);
         ggml_tensor * le  = ggml_mul_mat(ctx0, wr, ggml_reshape_3d(ctx0, x, x->ne[0], 1, n_out));       // [K, 1, n_out]
         if (dh->check) {
@@ -925,7 +927,8 @@ void llama_model_qwen4exp::graph_mtp::build_mtp_chain(
                 const int64_t K = dh->rescore;
                 ggml_tensor * tk  = ggml_top_k(ctx0, ls, (int) K);                                        // i32 [K, 1]
                 ggml_tensor * vid = ggml_get_rows(ctx0, ids2, ggml_reshape_1d(ctx0, tk, K));              // i32 [1, K]
-                ggml_tensor * wr  = ggml_get_rows(ctx0, model.output, ggml_reshape_1d(ctx0, vid, K));     // f32 [n_embd, K]
+                ggml_tensor * wr  = ggml_get_rows(ctx0, dh->w_rs ? dh->w_rs : model.output,
+                        ggml_reshape_1d(ctx0, vid, K));                                                   // f32 [n_embd, K]
                 lg  = ggml_mul_mat(ctx0, wr, x);                                                          // [K, 1]
                 idr = ggml_reshape_2d(ctx0, vid, K, 1);
                 fed = ggml_reshape_1d(ctx0, ggml_get_rows(ctx0, vid, ggml_argmax(ctx0, lg)), 1);         // vid [1, K] as rows of 1

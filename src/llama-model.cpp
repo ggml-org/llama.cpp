@@ -2657,6 +2657,41 @@ static int32_t mtp_head_env_int(const char * name, int32_t def) {
     return e && *e ? (int32_t) atoi(e) : def;
 }
 
+// LLAMA_MTP_HEAD_DEVICE=<device name> (opt-in, unset = as before): the device that holds the MTP draft head copy, its
+// re-score copy and the chain table, instead of the LM head's device. Meant for a draft model placed on another card
+// with -devd (the draft lane then runs on that card's queue). nullptr = unset, unknown, or the LM head's own device.
+static ggml_backend_dev_t mtp_head_device_override(const ggml_tensor * output, const char * fn) {
+    const char * e = getenv("LLAMA_MTP_HEAD_DEVICE");
+    if (e == nullptr || *e == 0) {
+        return nullptr;
+    }
+    auto same_name = [](const char * a, const char * b) {
+        for (; *a && *b; ++a, ++b) {
+            if (tolower((unsigned char) *a) != tolower((unsigned char) *b)) {
+                return false;
+            }
+        }
+        return *a == *b;
+    };
+    ggml_backend_dev_t dev = nullptr;
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        ggml_backend_dev_t d = ggml_backend_dev_get(i);
+        if (same_name(ggml_backend_dev_name(d), e)) {
+            dev = d;
+            break;
+        }
+    }
+    if (dev == nullptr || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+        LLAMA_LOG_WARN("%s: LLAMA_MTP_HEAD_DEVICE=%s is not a GPU device, kept on the LM head's device\n", fn, e);
+        return nullptr;
+    }
+    if (output != nullptr && output->buffer != nullptr &&
+        ggml_backend_buft_get_device(ggml_backend_buffer_get_type(output->buffer)) == dev) {
+        return nullptr; // already there: today's placement
+    }
+    return dev;
+}
+
 void llama_model::mtp_chain_init() const {
     if (mtp_chain_table) {
         return;
@@ -2731,8 +2766,11 @@ void llama_model::mtp_chain_init() const {
     std::sort(ids.begin(), ids.end());
     t->n_rows = (int64_t) ids.size();
 
-    // on the device of the LM head (the MTP block's device)
+    // on the device of the LM head (the MTP block's device), or LLAMA_MTP_HEAD_DEVICE
     ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(output->buffer);
+    if (ggml_backend_dev_t dev_o = mtp_head_device_override(output, fn)) {
+        buft = ggml_backend_dev_buffer_type(dev_o);
+    }
     {
         ggml_init_params ip = {
             /*.mem_size   =*/ 2*ggml_tensor_overhead(),
@@ -2787,7 +2825,8 @@ void llama_model::mtp_draft_head_init(const std::vector<ggml_backend_ptr> & back
 
     const char * e_list = getenv("LLAMA_MTP_HEAD_SHORTLIST");
     const char * e_type = getenv("LLAMA_MTP_HEAD_TYPE");
-    if ((e_list == nullptr || *e_list == 0) && (e_type == nullptr || *e_type == 0)) {
+    const char * e_hdev = getenv("LLAMA_MTP_HEAD_DEVICE");
+    if ((e_list == nullptr || *e_list == 0) && (e_type == nullptr || *e_type == 0) && (e_hdev == nullptr || *e_hdev == 0)) {
         return; // default: the full head, nothing changes
     }
 
@@ -2811,6 +2850,12 @@ void llama_model::mtp_draft_head_init(const std::vector<ggml_backend_ptr> & back
 
     const int64_t n_embd_h  = output->ne[0];
     const int64_t n_vocab_h = output->ne[1];
+
+    // LLAMA_MTP_HEAD_DEVICE: the copies live on another device than the LM head (nullptr = the head's device)
+    ggml_backend_dev_t dev_o = mtp_head_device_override(output, fn);
+    if (dev_o == nullptr && (e_list == nullptr || *e_list == 0) && (e_type == nullptr || *e_type == 0)) {
+        return; // only LLAMA_MTP_HEAD_DEVICE was set and it names the head's own device (or none): as before
+    }
 
     ggml_type type = output->type;
     bool      hq2  = false;
@@ -2936,7 +2981,7 @@ void llama_model::mtp_draft_head_init(const std::vector<ggml_backend_ptr> & back
     // ascending ids: rows keep the head's order, so equal logits resolve as in the full head
     std::sort(ids.begin(), ids.end());
 
-    if (all && type == output->type && !hq2) {
+    if (all && type == output->type && !hq2 && dev_o == nullptr) {
         LLAMA_LOG_WARN("%s: every row in the head's own type is the full head, draft head switches ignored\n", fn);
         return;
     }
@@ -2956,9 +3001,35 @@ void llama_model::mtp_draft_head_init(const std::vector<ggml_backend_ptr> & back
     }
     dh->check    = mtp_head_env_int("LLAMA_MTP_HEAD_CHECK", 0) != 0;
 
+    // LLAMA_MTP_HEAD_DEVICE: the copies go to that device. The re-score reads rows of the full head by vocabulary id,
+    // so with a re-score a copy of every row of the head goes there too (LLAMA_MTP_HEAD_RESCORE_TYPE, default the
+    // head's own type: a q8_0 head requantized to q8_0 is bit-identical, so the drafts equal those of the head's device)
+    ggml_type type_rs = output->type;
+    if (dev_o != nullptr) {
+        buft = ggml_backend_dev_buffer_type(dev_o);
+        if (const char * e_rs = getenv("LLAMA_MTP_HEAD_RESCORE_TYPE"); e_rs && *e_rs && strcmp(e_rs, "same") != 0) {
+            if (strcmp(e_rs, "q8_0") == 0) {
+                type_rs = GGML_TYPE_Q8_0;
+            } else if (strcmp(e_rs, "q4_0") == 0) {
+                type_rs = GGML_TYPE_Q4_0;
+            } else if (strcmp(e_rs, "f16") == 0) {
+                type_rs = GGML_TYPE_F16;
+            } else {
+                LLAMA_LOG_WARN("%s: LLAMA_MTP_HEAD_RESCORE_TYPE=%s not supported (q8_0, q4_0, f16, same), using the head's type\n", fn, e_rs);
+            }
+        }
+        const bool rs_ok = type_rs == GGML_TYPE_F16 || type_rs == GGML_TYPE_F32 ||
+                (ggml_is_quantized(type_rs) && n_embd_h % ggml_blck_size(type_rs) == 0 && !ggml_quantize_requires_imatrix(type_rs));
+        if (dh->rescore > 0 && !rs_ok) {
+            LLAMA_LOG_WARN("%s: re-score type %s does not fit the head, draft head switches ignored\n", fn, ggml_type_name(type_rs));
+            return;
+        }
+    }
+    const bool with_rs = dev_o != nullptr && dh->rescore > 0;
+
     {
         ggml_init_params ip = {
-            /*.mem_size   =*/ 2*ggml_tensor_overhead(),
+            /*.mem_size   =*/ 3*ggml_tensor_overhead(),
             /*.mem_buffer =*/ nullptr,
             /*.no_alloc   =*/ true,
         };
@@ -2968,10 +3039,15 @@ void llama_model::mtp_draft_head_init(const std::vector<ggml_backend_ptr> & back
         dh->ids = ggml_new_tensor_1d(dh->ctx.get(), GGML_TYPE_I32, dh->n_rows);
         ggml_set_name(dh->w,   "mtp_head_w");
         ggml_set_name(dh->ids, "mtp_head_ids");
+        if (with_rs) {
+            dh->w_rs = ggml_new_tensor_2d(dh->ctx.get(), type_rs, n_embd_h, n_vocab_h);
+            ggml_set_name(dh->w_rs, "mtp_head_rescore");
+        }
         dh->buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(dh->ctx.get(), buft));
         if (!dh->buf) {
             LLAMA_LOG_WARN("%s: cannot allocate %.1f MiB on %s, draft head switches ignored\n", fn,
-                    (ggml_nbytes(dh->w) + ggml_nbytes(dh->ids)) / 1048576.0, ggml_backend_buft_name(buft));
+                    (ggml_nbytes(dh->w) + ggml_nbytes(dh->ids) + (dh->w_rs ? ggml_nbytes(dh->w_rs) : 0)) / 1048576.0,
+                    ggml_backend_buft_name(buft));
             return;
         }
         // weights: the scheduler runs the ops that read them on this device
@@ -2979,73 +3055,90 @@ void llama_model::mtp_draft_head_init(const std::vector<ggml_backend_ptr> & back
         ggml_backend_tensor_set(dh->ids, ids.data(), 0, ggml_nbytes(dh->ids));
     }
 
-    // fill the copy: GET_ROWS of the head on its device (dequantized to f32; this reads any device layout, e.g. a
+    // fill a copy: GET_ROWS of the head on its device (dequantized to f32; this reads any device layout, e.g. a
     // SYCL reorder), read back, quantize on the host (reference quantizer), upload. A q8_0 row requantized to q8_0
     // is bit-identical when each block's largest |q| is 127, which the reference quantizer always produces
     // (LLAMA_MTP_HEAD_CHECK counts any difference that would follow from it).
-    const int64_t chunk    = 2048;
-    const size_t  row_size = hq2 ? ggml_head_scan2_row_size(n_embd_h) : ggml_row_size(type, n_embd_h);
-    std::vector<float>   f32((size_t) n_embd_h * chunk);
-    std::vector<uint8_t> q(row_size * chunk);
     const int64_t t0 = ggml_time_us();
     // LLAMA_MTP_HEAD_THREADS: host threads for the quantization (default: hardware threads, at most 16)
     const int64_t n_qthreads = std::max<int64_t>(1, mtp_head_env_int("LLAMA_MTP_HEAD_THREADS",
             (int32_t) std::min<unsigned>(16u, std::max(1u, std::thread::hardware_concurrency()))));
-    for (int64_t r0 = 0; r0 < dh->n_rows; r0 += chunk) {
-        const int64_t nr = std::min(chunk, dh->n_rows - r0);
+    auto fill = [&](ggml_tensor * dst, const std::vector<int32_t> & row_ids, bool dst_hq2, ggml_type dst_type) -> bool {
+        const int64_t n_dst    = (int64_t) row_ids.size();
+        const int64_t chunk    = 2048;
+        const size_t  row_size = dst_hq2 ? ggml_head_scan2_row_size(n_embd_h) : ggml_row_size(dst_type, n_embd_h);
+        std::vector<float>   f32((size_t) n_embd_h * chunk);
+        std::vector<uint8_t> q(row_size * chunk);
+        for (int64_t r0 = 0; r0 < n_dst; r0 += chunk) {
+            const int64_t nr = std::min(chunk, n_dst - r0);
 
-        ggml_init_params gp = {
-            /*.mem_size   =*/ 8*ggml_tensor_overhead() + ggml_graph_overhead(),
-            /*.mem_buffer =*/ nullptr,
-            /*.no_alloc   =*/ true,
-        };
-        ggml_context_ptr gctx(ggml_init(gp));
-        ggml_tensor * idx  = ggml_new_tensor_1d(gctx.get(), GGML_TYPE_I32, nr);
-        ggml_tensor * rows = ggml_get_rows(gctx.get(), output, idx);
-        ggml_set_output(rows);
-        ggml_cgraph * gf = ggml_new_graph(gctx.get());
-        ggml_build_forward_expand(gf, rows);
+            ggml_init_params gp = {
+                /*.mem_size   =*/ 8*ggml_tensor_overhead() + ggml_graph_overhead(),
+                /*.mem_buffer =*/ nullptr,
+                /*.no_alloc   =*/ true,
+            };
+            ggml_context_ptr gctx(ggml_init(gp));
+            ggml_tensor * idx  = ggml_new_tensor_1d(gctx.get(), GGML_TYPE_I32, nr);
+            ggml_tensor * rows = ggml_get_rows(gctx.get(), output, idx);
+            ggml_set_output(rows);
+            ggml_cgraph * gf = ggml_new_graph(gctx.get());
+            ggml_build_forward_expand(gf, rows);
 
-        ggml_backend_buffer_ptr gbuf(ggml_backend_alloc_ctx_tensors(gctx.get(), backend));
-        if (!gbuf || rows->type != GGML_TYPE_F32) {
-            LLAMA_LOG_WARN("%s: cannot run the row copy, draft head switches ignored\n", fn);
+            ggml_backend_buffer_ptr gbuf(ggml_backend_alloc_ctx_tensors(gctx.get(), backend));
+            if (!gbuf || rows->type != GGML_TYPE_F32) {
+                LLAMA_LOG_WARN("%s: cannot run the row copy, draft head switches ignored\n", fn);
+                return false;
+            }
+            ggml_backend_tensor_set(idx, row_ids.data() + r0, 0, ggml_nbytes(idx));
+            if (ggml_backend_graph_compute(backend, gf) != GGML_STATUS_SUCCESS) {
+                LLAMA_LOG_WARN("%s: row copy failed, draft head switches ignored\n", fn);
+                return false;
+            }
+            ggml_backend_synchronize(backend);
+            ggml_backend_tensor_get(rows, f32.data(), 0, (size_t) nr * n_embd_h * sizeof(float));
+
+            // quantize the chunk's rows on several host threads (rows are independent; the single-threaded hq2 build
+            // took 17.4 s for 248,320 rows on the 3 x Arc Pro B70 system)
+            auto quant_rows = [&](int64_t i0, int64_t i1) {
+                const float * src_r = f32.data() + (size_t) i0 * n_embd_h;
+                uint8_t     * dst_r = q.data()   + (size_t) i0 * row_size;
+                if (dst_hq2) {
+                    ggml_head_scan2_quantize_rows(src_r, dst_r, i1 - i0, n_embd_h);
+                } else if (dst_type == GGML_TYPE_F32) {
+                    memcpy(dst_r, src_r, (size_t) (i1 - i0) * row_size);
+                } else if (dst_type == GGML_TYPE_F16) {
+                    ggml_fp32_to_fp16_row(src_r, (ggml_fp16_t *) dst_r, (i1 - i0) * n_embd_h);
+                } else {
+                    ggml_quantize_chunk(dst_type, src_r, dst_r, 0, i1 - i0, n_embd_h, nullptr);
+                }
+            };
+            {
+                std::vector<std::thread> workers;
+                const int64_t per = (nr + n_qthreads - 1) / n_qthreads;
+                for (int64_t i0 = per; i0 < nr; i0 += per) {
+                    workers.emplace_back(quant_rows, i0, std::min(nr, i0 + per));
+                }
+                quant_rows(0, std::min(nr, per));
+                for (auto & th : workers) {
+                    th.join();
+                }
+            }
+            ggml_backend_tensor_set(dst, q.data(), (size_t) r0 * row_size, (size_t) nr * row_size);
+        }
+        return true;
+    };
+
+    if (!fill(dh->w, ids, hq2, type)) {
+        return;
+    }
+    if (with_rs) {
+        std::vector<int32_t> all_ids((size_t) n_vocab_h);
+        for (int64_t id = 0; id < n_vocab_h; ++id) {
+            all_ids[(size_t) id] = (int32_t) id;
+        }
+        if (!fill(dh->w_rs, all_ids, false, type_rs)) {
             return;
         }
-        ggml_backend_tensor_set(idx, ids.data() + r0, 0, ggml_nbytes(idx));
-        if (ggml_backend_graph_compute(backend, gf) != GGML_STATUS_SUCCESS) {
-            LLAMA_LOG_WARN("%s: row copy failed, draft head switches ignored\n", fn);
-            return;
-        }
-        ggml_backend_synchronize(backend);
-        ggml_backend_tensor_get(rows, f32.data(), 0, (size_t) nr * n_embd_h * sizeof(float));
-
-        // quantize the chunk's rows on several host threads (rows are independent; the single-threaded hq2 build
-        // took 17.4 s for 248,320 rows on the 3 x Arc Pro B70 system)
-        auto quant_rows = [&](int64_t i0, int64_t i1) {
-            const float * src_r = f32.data() + (size_t) i0 * n_embd_h;
-            uint8_t     * dst_r = q.data()   + (size_t) i0 * row_size;
-            if (hq2) {
-                ggml_head_scan2_quantize_rows(src_r, dst_r, i1 - i0, n_embd_h);
-            } else if (type == GGML_TYPE_F32) {
-                memcpy(dst_r, src_r, (size_t) (i1 - i0) * row_size);
-            } else if (type == GGML_TYPE_F16) {
-                ggml_fp32_to_fp16_row(src_r, (ggml_fp16_t *) dst_r, (i1 - i0) * n_embd_h);
-            } else {
-                ggml_quantize_chunk(type, src_r, dst_r, 0, i1 - i0, n_embd_h, nullptr);
-            }
-        };
-        {
-            std::vector<std::thread> workers;
-            const int64_t per = (nr + n_qthreads - 1) / n_qthreads;
-            for (int64_t i0 = per; i0 < nr; i0 += per) {
-                workers.emplace_back(quant_rows, i0, std::min(nr, i0 + per));
-            }
-            quant_rows(0, std::min(nr, per));
-            for (auto & th : workers) {
-                th.join();
-            }
-        }
-        ggml_backend_tensor_set(dh->w, q.data(), (size_t) r0 * row_size, (size_t) nr * row_size);
     }
 
     // WARN, not INFO: the server's default verbosity hides INFO lines
@@ -3053,6 +3146,25 @@ void llama_model::mtp_draft_head_init(const std::vector<ggml_backend_ptr> & back
             fn, (long long) dh->n_rows, (long long) n_vocab_h, src.c_str(), hq2 ? "hq2 (2-bit scan)" : ggml_type_name(type),
             (ggml_nbytes(dh->w) + ggml_nbytes(dh->ids)) / 1048576.0, ggml_backend_buft_name(buft),
             dh->rescore, (int) dh->check, (ggml_time_us() - t0) / 1e6);
+    if (dev_o != nullptr) {
+        char rs_txt[96] = "no re-score copy";
+        if (with_rs) {
+            snprintf(rs_txt, sizeof(rs_txt), "re-score copy %s %.1f MiB", ggml_type_name(type_rs), ggml_nbytes(dh->w_rs) / 1048576.0);
+        }
+        LLAMA_LOG_WARN("%s: LLAMA_MTP_HEAD_DEVICE=%s: draft head on %s (the LM head is on %s), %s, buffer %.1f MiB on %s "
+                "(not in the fit's model: reserve it with LLAMA_FIT_RESERVE_MIB, plus the chain table)\n",
+                fn, getenv("LLAMA_MTP_HEAD_DEVICE"), ggml_backend_dev_name(dev_o),
+                ggml_backend_dev_name(ggml_backend_buft_get_device(ggml_backend_buffer_get_type(output->buffer))),
+                rs_txt, ggml_backend_buffer_get_size(dh->buf.get()) / 1048576.0, ggml_backend_dev_name(dev_o));
+        // the MTP block of this (draft) model should sit on the same device, else every draft step crosses cards
+        const int il_mtp = (int) hparams.n_layer();
+        if (il_mtp >= 0 && il_mtp < (int) hparams.n_layer_all && pimpl->dev_layer.size() > (size_t) il_mtp &&
+            pimpl->dev_layer[il_mtp].dev != dev_o) {
+            LLAMA_LOG_WARN("%s: LLAMA_MTP_HEAD_DEVICE=%s but the MTP block (layer %d) is on %s: pass -devd %s, or every draft "
+                    "step crosses cards\n", fn, getenv("LLAMA_MTP_HEAD_DEVICE"), il_mtp,
+                    ggml_backend_dev_name(pimpl->dev_layer[il_mtp].dev), ggml_backend_dev_name(dev_o));
+        }
+    }
 
     mtp_draft_head = std::move(dh);
 }
