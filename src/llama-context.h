@@ -63,6 +63,13 @@ struct llama_context {
 
     void synchronize();
 
+    // gen-overlap r2: lanes (llama_set_lanes / llama_set_lane) and direct backend mode (llama_set_backend_direct)
+    bool set_lanes(int32_t n_lanes, int32_t n_rows);
+    int32_t h_nextn_seq_row0() const;
+    bool set_lane(int32_t lane);
+    int32_t get_lane() const { return lane_cur; }
+    void set_backend_direct(bool direct);
+
     const llama_model   & get_model()   const;
     const llama_cparams & get_cparams() const;
 
@@ -144,6 +151,8 @@ struct llama_context {
     bool set_ctx_state_src(llama_context * ctx_src);
     bool supports_state_row() const;
     void set_nextn_layer_offset(int32_t offset);
+    bool set_mtp_chain(int32_t n);
+    int32_t get_mtp_chain_fed(int32_t * ids, int32_t n);
     void set_causal_attn(bool value);
 
     void set_adapters_lora(llama_adapter_lora ** adapters, size_t n_adapters, float * scales);
@@ -427,6 +436,7 @@ private:
     bool                    ids_check_pending = false;
     // per output row of the last decode (swapped with the rows by output_reorder):
     std::vector<int32_t> ids_code;    // ggml_argmax_strict code (valid if ids_have)
+    std::vector<int32_t> mtp_chain_fed; // llama_set_mtp_chain: read back from res->t_chain_fed
     std::vector<uint8_t> ids_have;    // 1 = a code was read back for this row
     std::vector<int32_t> ids_dev_row; // >= 0: logits_dev row holding the logits, host copy not made yet; -1: on host
     std::vector<uint8_t> ids_used;    // 1 = logits handed out since the decode (LLAMA_HOST_TIMING_N_ROWS_USED)
@@ -532,6 +542,66 @@ private:
 
     // keep copies of the per-sequence memory on the device
     std::map<llama_seq_id, llama_memory_buffers> mem_storage;
+
+    // gen-overlap r2: the per-lane part of the context (host outputs and h_nextn device rows), swapped with the members
+    // above when the active lane changes; lanes[lane_cur] is empty while lane_cur is active
+    struct lane_state {
+        ggml_backend_buffer_ptr         buf_output;
+        buffer_view<float>              logits     = {nullptr, 0};
+        buffer_view<float>              embd       = {nullptr, 0};
+        buffer_view<float>              embd_nextn = {nullptr, 0};
+        std::vector<buffer_view<float>> embd_layer_inp;
+        std::vector<int32_t>            embd_batch_idxs;
+        buffer_view<float>              s_logits     = {nullptr, 0};
+        buffer_view<llama_token>        s_sampled    = {nullptr, 0};
+        buffer_view<float>              s_probs      = {nullptr, 0};
+        buffer_view<llama_token>        s_candidates = {nullptr, 0};
+        std::vector<uint32_t>           s_logits_count, s_probs_count, s_candidates_count;
+        uint32_t                        n_outputs = 0;
+        std::vector<int32_t>            output_ids;
+        std::vector<swap_info>          output_swaps;
+        ggml_context_ptr                ctx_h_nextn_dev;
+        ggml_backend_buffer_ptr         buf_h_nextn_dev;
+        ggml_tensor *                   h_nextn_dev = nullptr;
+        ggml_backend_event_ptr          ev_h_nextn_written;
+        ggml_backend_event_ptr          ev_h_nextn_read;
+        bool                            ev_h_nextn_written_recorded = false;
+        bool                            ev_h_nextn_read_recorded    = false;
+        int64_t                         n_queued_tokens    = 0;
+        int64_t                         t_compute_start_us = 0;
+        // stagger-chain (gen-overlap-r3 on the release): the release's device argmax read-back and the host-timing
+        // read-back marker are per-decode state too; lanes > 0 get their own logits rows (llama_set_lanes)
+        int64_t                         ids_cap = 0;
+        ggml_context_ptr                ctx_logits_dev;
+        ggml_backend_buffer_ptr         buf_logits_dev;
+        ggml_tensor *                   logits_dev = nullptr;
+        int64_t                         ids_row0          = 0;
+        int64_t                         ids_rows_seen     = 0;
+        bool                            ids_check_pending = false;
+        std::vector<int32_t>            ids_code;
+        std::vector<uint8_t>            ids_have;
+        std::vector<int32_t>            ids_dev_row;
+        std::vector<uint8_t>            ids_used;
+        ggml_backend_event_ptr          ev_ht_out;
+        ggml_backend_dev_t              ev_ht_out_dev      = nullptr;
+        bool                            ev_ht_out_recorded = false;
+    };
+    std::vector<lane_state> lanes;  // empty = lanes not in use
+    int32_t                 lane_cur = 0;
+    int32_t                 lane_rows = 0; // batch rows of the h_nextn buffer of lanes > 0 (0 = n_batch)
+    void lane_swap(lane_state & l);
+    bool lane_ids_alloc(int32_t n_rows);
+    void lane_set_tag(int32_t tag);
+
+    // gen-overlap r2: device work of this context on the calling thread (llama_set_backend_direct)
+    bool backend_direct = false;
+    std::vector<void (*)(bool)> direct_fns;
+    const llama_context * h_nextn_reader = nullptr; // a direct context that reads this context's h_nextn rows
+    struct direct_scope {
+        const llama_context * c;
+        explicit direct_scope(const llama_context * c) : c(c) { if (c->backend_direct) { for (auto f : c->direct_fns) f(true);  } }
+        ~direct_scope()                                       { if (c->backend_direct) { for (auto f : c->direct_fns) f(false); } }
+    };
 
     bool has_evaluated_once = false;
 

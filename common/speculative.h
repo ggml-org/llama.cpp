@@ -95,6 +95,22 @@ void common_speculative_draft(common_speculative * spec);
 // informs the speculative context that n_accepted tokens were accepted by the target model
 void common_speculative_accept(common_speculative * spec, llama_seq_id, uint16_t n_accepted);
 
+// gen-overlap r3: the drafter that produced this sequence's last draft (COMMON_SPECULATIVE_TYPE_NONE = none yet)
+enum common_speculative_type common_speculative_last_type(const common_speculative * spec, llama_seq_id seq_id);
+
+// stagger-chain (LLAMA_SRV_STAGGER_MTP): true if the MTP drafter's next draft for this sequence would run as one chained
+// decode (LLAMA_MTP_CHAIN on and supported, greedy drafting, a cap of 2 or more tokens; n_max = the caller's cap, 0 = none)
+bool common_speculative_mtp_chain_ready(const common_speculative * spec, llama_seq_id seq_id, int32_t n_max);
+
+// stagger-chain: cumulative MTP draft chain counters of one sequence (false: no MTP drafter with the chain on)
+struct common_speculative_chain_stats {
+    uint64_t n_chain = 0; // chained decodes
+    uint64_t n_early = 0; // of them ended early (no embedding row, tie, failed decode): the step loop finished the draft
+    uint64_t n_fail  = 0; //   of those: the chained decode failed
+    int64_t  wait_us = 0; // host time in the chain's read-back (llama_get_mtp_chain_fed: the wait for the card)
+};
+bool common_speculative_mtp_chain_stats(const common_speculative * spec, llama_seq_id seq_id, common_speculative_chain_stats * out);
+
 // (optional) get/set internal state
 bool common_speculative_get_state(common_speculative * spec, llama_seq_id seq_id, std::vector<uint8_t> & data);
 void common_speculative_set_state(common_speculative * spec, llama_seq_id seq_id, const std::vector<uint8_t> & data);

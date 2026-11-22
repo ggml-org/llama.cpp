@@ -89,6 +89,47 @@ enum srv_ht_field {
     SRV_HT_N_IDS_ROWS,         // LLAMA_SRV_SPEC_IDS_ONLY=1: fast rows decided by the device argmax code (no logits read)
     SRV_HT_N_IDS_CHECK,        //   =2: rows whose device code was compared with the token taken
     SRV_HT_N_IDS_TOKDIFF,      //   =2: rows where they differ
+    SRV_HT_N_STG_QUEUED,       // LLAMA_SRV_STAGGER: verify steps queued as a slot's own decode (own lane)
+    SRV_HT_STG_WAIT,           //   time waiting for a staggered step's result (llama_synchronize on its lane)
+    SRV_HT_N_STG_SHARED,       //   loop iterations on the shared batch while the switch is on (fallback), by reason:
+    SRV_HT_N_STG_FB_PROMPT,    //     a slot reads a prompt / is not generating
+    SRV_HT_N_STG_FB_KIND,      //     a slot of another kind (child / parent task, audio, embedding input)
+    SRV_HT_N_STG_FB_ONE,       //     fewer generating slots than LLAMA_SRV_STAGGER_MIN
+    SRV_HT_N_STG_FB_MTP,       //     a slot's next step needs the MTP drafter (its last draft was not an n-gram draft)
+    SRV_HT_N_STG_DRAIN,        //   in-flight steps collected before a shared-batch iteration
+    SRV_HT_N_STG_COUPLED,      //   whole-queue waits (a card's worker drained) while another slot's step was in flight
+    SRV_HT_STG_COUPLED_US,     //   time of the queue / collect calls in which those waits happened
+    SRV_HT_N_STG_DEPTH,        //   (r4) ready slots held back because LLAMA_SRV_STAGGER_DEPTH steps were in flight
+    SRV_HT_STG_DEC_BUSY_US,    //   (r4) decode-call time of steps queued while another step was in flight, of which
+    SRV_HT_STG_DEC_OWN_US,     //     backend waits by cause: own-lane synchronize
+    SRV_HT_STG_DEC_EVSEQ_US,   //     event = worker queue position
+    SRV_HT_STG_DEC_EVQ_US,     //     event = device queue barrier
+    SRV_HT_STG_DEC_QUEUE_US,   //     whole device queue (synchronize fallback / direct barrier)
+    SRV_HT_STG_DEC_DRAIN_US,   //     drain of a card's worker
+    SRV_HT_STG_DEC_FREE_US,    //     buffer free (drain + device wait)
+    SRV_HT_STG_DEC_ALONE_US,   //   (r5) decode-call time of staggered steps queued with NO other step in flight
+    SRV_HT_STG_SH_DEC_US,      //   (r5) decode-call time on the shared path while the switch is on, of which
+    SRV_HT_STG_SH_DEC_OWN_US,  //     own-lane synchronize inside the call (a host wait in the middle of the graph,
+                               //     e.g. a CPU split that needs a GPU result: sched "sync site 11")
+    SRV_HT_N_STG_MTP_STEPS,    // (stagger-chain) staggered steps whose draft was a chained MTP draft
+    SRV_HT_N_STG_MTP_EARLY,    //   of them: the chain ended early (no row / tie / failed), the step loop finished it
+    SRV_HT_N_STG_MTP_UNCHAINED,//   staggered steps of an MTP slot whose MTP draft did not chain (cap < 2, refused)
+    SRV_HT_STG_MTP_WAIT_BUSY_US,//  chain read-back wait (llama_get_mtp_chain_fed) while another slot's step was in flight
+    SRV_HT_STG_MTP_WAIT_ALONE_US,// chain read-back wait with no other step in flight
+    SRV_HT_N_STG_FB_MTP_EARLY, //   shared iterations: an MTP slot held back by its recent chain early ends (in "mtp")
+    SRV_HT_N_STG_FB_MTP_FEW,   //   shared iterations: chained MTP slots, fewer generating slots than LLAMA_SRV_STAGGER_MTP_MIN
+    SRV_HT_N_STG_FB_MTP_MIXED, //   shared iterations: chained MTP slot next to an n-gram slot (LLAMA_SRV_STAGGER_MTP_MIXED=0)
+    // LLAMA_SRV_STAGGER2 (stagger2): what a staggered step costs the server thread, and the two new fallbacks
+    SRV_HT_N_STG2_ROWS,        // rows (tokens) of the lane decodes queued by stg_queue
+    SRV_HT_N_STG2_INFL1,       // lane decodes queued with 1 / 2 / 3 or more steps in flight (this one included)
+    SRV_HT_N_STG2_INFL2,
+    SRV_HT_N_STG2_INFL3,
+    SRV_HT_STG2_PRE_US,        // pre_decode inside stg_queue (draft incl. the chain read-back wait, checkpoint, batch)
+    SRV_HT_N_STG2_CKPT,        // host checkpoints taken inside staggered steps (each drains the cards: B70-C29)
+    SRV_HT_STG2_CKPT_US,       //   their time
+    SRV_HT_STG2_WAIT_BUSY_US,  // collect waits (lane synchronize) while another slot's step was in flight
+    SRV_HT_N_STG2_FB_CKPT,     // shared iterations: a generating slot's last step needed a host checkpoint
+    SRV_HT_N_STG2_FB_MAXGEN,   // shared iterations: more generating slots than LLAMA_SRV_STAGGER2_MAX_GEN
     SRV_HT_N_TAPE_SPLIT,       // tape rebuilds over more ubatches than one graph holds, run in several parts (B70-C43)
     SRV_HT_N_TAPE_PARTS,       //   graph parts of all rebuilds
     SRV_HT_N_TAPE_SEGS,        //   verify ubatches (segments) of all rebuilds
@@ -103,6 +144,49 @@ static void srv_ht_tape_fallback(int32_t rc);
 static bool srv_ht_on() {
     static const bool on = [] { const char * e = getenv("LLAMA_HOST_TIMING"); return e != nullptr && atoi(e) != 0; }();
     return on;
+}
+
+// gen-overlap r2: whole-queue waits counted by the backends (SYCL: drains of a card's worker from a host thread)
+static uint64_t srv_whole_waits() {
+    static const std::vector<uint64_t (*)()> fns = [] {
+        std::vector<uint64_t (*)()> v;
+        for (size_t i = 0; i < ggml_backend_reg_count(); ++i) {
+            auto * fn = (uint64_t (*)()) ggml_backend_reg_get_proc_address(ggml_backend_reg_get(i), "ggml_backend_get_whole_wait_count");
+            if (fn) {
+                v.push_back(fn);
+            }
+        }
+        return v;
+    }();
+    uint64_t n = 0;
+    for (auto * fn : fns) {
+        n += fn();
+    }
+    return n;
+}
+
+// gen-overlap r4: backend host waits by cause (SYCL: own sync, event seq, event queue, queue, drain, free), microseconds
+static void srv_host_waits(uint64_t us[6]) {
+    static const std::vector<void (*)(uint64_t *, uint64_t *, int)> fns = [] {
+        std::vector<void (*)(uint64_t *, uint64_t *, int)> v;
+        for (size_t i = 0; i < ggml_backend_reg_count(); ++i) {
+            auto * fn = (void (*)(uint64_t *, uint64_t *, int)) ggml_backend_reg_get_proc_address(ggml_backend_reg_get(i), "ggml_backend_get_host_waits");
+            if (fn) {
+                v.push_back(fn);
+            }
+        }
+        return v;
+    }();
+    for (int i = 0; i < 6; ++i) {
+        us[i] = 0;
+    }
+    for (auto * fn : fns) {
+        uint64_t u[6] = {}, n[6] = {};
+        fn(u, n, 6);
+        for (int i = 0; i < 6; ++i) {
+            us[i] += u[i];
+        }
+    }
 }
 
 static void srv_ht_add(srv_ht_field f, int64_t v) {
@@ -141,6 +225,105 @@ static void srv_ht_tape_fallback(int32_t rc) {
         case -6: srv_ht_add(SRV_HT_N_TAPE_FB_CELL,  1); break;
         default: srv_ht_add(SRV_HT_N_TAPE_FB_GRAPH, 1); break;
     }
+}
+
+// LLAMA_SRV_STAGGER=1 (gen-overlap r2, 20 Nov 2026; off by default): while every busy slot is generating, each slot's
+// step (draft, verify decode, accept, tape) runs as its own decode on its own lane of the target context (llama_set_lane:
+// own output buffers and h_nextn rows, shared cache and compute buffers), and the server keeps one step per slot in
+// flight: it queues the step of every slot that has none, then collects the oldest. The three cards then work on
+// different slots' steps at once instead of passing one shared batch card by card. Needs GGML_SYCL_WORKER=1,
+// GGML_SCHED_ORDERED=1 and GGML_SYCL_SYNC_OWN=1. Any slot reading a prompt (or of another kind) sends the server back to
+// the shared batch for that iteration, after collecting what is in flight. LLAMA_SRV_STAGGER_MIN = generating slots
+// needed (default 2); LLAMA_SRV_STAGGER_DRAFT_DIRECT=0 keeps the draft context on the worker queues (default: direct).
+static bool srv_stagger_on() {
+    static const bool on = [] { const char * e = getenv("LLAMA_SRV_STAGGER"); return e != nullptr && atoi(e) != 0; }();
+    return on;
+}
+static int srv_stagger_min() {
+    static const int v = [] { const char * e = getenv("LLAMA_SRV_STAGGER_MIN"); return e ? std::max(1, atoi(e)) : 2; }();
+    return v;
+}
+// LLAMA_SRV_STAGGER_POLICY (r3): 1 (default) = stagger only while every generating slot's last draft came from an
+// n-gram drafter (long verify steps, no MTP drafting: B70-R20 two editing 434.7 -> 522.3 t/s), else the shared batch
+// (MTP-drafted steps lose when staggered: code 118.9 -> 97.9); 0 = stagger every generating slot (r2 behaviour).
+// LLAMA_SRV_STAGGER_ROWS = largest step a lane > 0 decodes (sizes its h_nextn rows; default max(512, n-gram n_max + 1))
+static int srv_stagger_policy() {
+    static const int v = [] { const char * e = getenv("LLAMA_SRV_STAGGER_POLICY"); return e ? atoi(e) : 1; }();
+    return v;
+}
+static int srv_stagger_rows() {
+    static const int v = [] { const char * e = getenv("LLAMA_SRV_STAGGER_ROWS"); return e ? atoi(e) : 0; }();
+    return v;
+}
+// LLAMA_SRV_STAGGER_DEPTH (r4) = most steps in flight at once (default 2; 0 = one per slot, the r3 behaviour). With
+// three slots, a ready slot waits for its turn (oldest collected first) while two steps are in flight. B70-R23b:
+// three in flight gave no gain over the shared batch (decode blocked ~300 ms per step), two in flight +17-20 %.
+static int srv_stagger_depth();
+
+// LLAMA_SRV_STAGGER2=1 (stagger2, B70-C29, 21 Nov 2026; off by default, needs LLAMA_SRV_STAGGER=1). The
+// accounting of B70-C29: at three conversations the default depth 2 kept one conversation waiting on nearly every
+// staggered step (held back by depth 435 of 439), so three staggered conversations ran at the two-conversation rate,
+// and the host checkpoint of an n-gram step (taken when the tape does not fit, 3 x 151K) drained every lane
+// (255 ms per save staggered against 14 ms shared). With the switch:
+//   (1) steps in flight default to one per generating slot (LLAMA_SRV_STAGGER_DEPTH still overrides);
+//   (2) while any generating slot's last step needed a host checkpoint, the iteration runs on the shared batch;
+//   (3) LLAMA_SRV_STAGGER2_MAX_GEN=N (default 0 = no limit): more than N generating slots -> shared batch (the
+//       "stagger at <= 2, share at 3" policy);
+//   (4) a host-timing line "stagger2" with rows per lane decode, steps in flight, waits by cause.
+// Unset: every branch below is skipped and the depth default stays 2.
+static bool srv_stagger2() {
+    static const bool on = [] { const char * e = getenv("LLAMA_SRV_STAGGER2"); return e != nullptr && atoi(e) != 0; }();
+    return on;
+}
+static int srv_stagger2_max_gen() {
+    static const int v = [] { const char * e = getenv("LLAMA_SRV_STAGGER2_MAX_GEN"); return e ? std::max(0, atoi(e)) : 0; }();
+    return v;
+}
+
+static int srv_stagger_depth() {
+    static const int v = [] {
+        const char * e = getenv("LLAMA_SRV_STAGGER_DEPTH");
+        return e ? atoi(e) : (srv_stagger2() ? 0 : 2);
+    }();
+    return v;
+}
+
+static bool srv_spec_type_is_ngram(common_speculative_type t) {
+    return t == COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE || t == COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K ||
+           t == COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V || t == COMMON_SPECULATIVE_TYPE_NGRAM_MOD ||
+           t == COMMON_SPECULATIVE_TYPE_NGRAM_CACHE;
+}
+
+static bool srv_stagger_draft_direct() {
+    static const bool on = [] { const char * e = getenv("LLAMA_SRV_STAGGER_DRAFT_DIRECT"); return e == nullptr || atoi(e) != 0; }();
+    return on;
+}
+
+// LLAMA_SRV_STAGGER_MTP=1 (stagger-chain, 21 Nov 2026; off by default; needs LLAMA_SRV_STAGGER=1, the adaptive policy
+// and LLAMA_MTP_CHAIN=1): a slot whose next draft is an MTP draft that runs as ONE chained decode is staggered too. Its
+// step is the catch-up of its last verify (queued at its collect) + the chained draft on card 3 with one read-back (the
+// host waits once, while the other slots' steps stay queued), then its verify over cards 1-3 on its own lane, collected
+// once. Without the chain each of the 4-5 draft decodes waited behind the other lane's work on card 3 (R20: 38 of
+// 46 ms per step). LLAMA_SRV_STAGGER_MTP_MIN = generating slots needed when any of them MTP-drafts (default 3: two
+// conversations are marginal by the arithmetic, three are the target); LLAMA_SRV_STAGGER_MTP_MIXED=1 also staggers
+// MTP slots next to n-gram slots (default 0: shared batch, as r3); LLAMA_SRV_STAGGER_MTP_EARLY = largest share of a
+// slot's recent chains that ended early (no embedding row / tie / failed decode) for it to stay staggered (default
+// 0.25, a per-slot moving average; while held back it decays, so the slot is tried again)
+static bool srv_stagger_mtp() {
+    static const bool on = [] { const char * e = getenv("LLAMA_SRV_STAGGER_MTP"); return e != nullptr && atoi(e) != 0; }();
+    return on;
+}
+static int srv_stagger_mtp_min() {
+    static const int v = [] { const char * e = getenv("LLAMA_SRV_STAGGER_MTP_MIN"); return e ? std::max(2, atoi(e)) : 3; }();
+    return v;
+}
+static bool srv_stagger_mtp_mixed() {
+    static const bool on = [] { const char * e = getenv("LLAMA_SRV_STAGGER_MTP_MIXED"); return e != nullptr && atoi(e) != 0; }();
+    return on;
+}
+static double srv_stagger_mtp_early() {
+    static const double v = [] { const char * e = getenv("LLAMA_SRV_STAGGER_MTP_EARLY"); return e ? atof(e) : 0.25; }();
+    return v;
 }
 
 // LLAMA_SRV_SPEC_TAPE: 0 (unset) = checkpoint restore + replay as before, 1 = tape rebuild, 2 = self-check (both paths
@@ -491,6 +674,7 @@ struct server_slot {
     bool    ht_started = false;
     int64_t ht_srv0[SRV_HT_COUNT] = {};
     int64_t ht_lib0[LLAMA_HOST_TIMING_COUNT] = {};
+    int64_t ht_dft0[LLAMA_HOST_TIMING_COUNT] = {}; // the draft context's library counters (gen-overlap r2)
 
     void ht_begin() {
         if (!srv_ht_on()) {
@@ -499,6 +683,9 @@ struct server_slot {
         std::copy(std::begin(g_srv_ht), std::end(g_srv_ht), std::begin(ht_srv0));
         if (!llama_host_timing_get(ctx_tgt, ht_lib0, LLAMA_HOST_TIMING_COUNT)) {
             std::fill(std::begin(ht_lib0), std::end(ht_lib0), 0);
+        }
+        if (ctx_dft == nullptr || !llama_host_timing_get(ctx_dft, ht_dft0, LLAMA_HOST_TIMING_COUNT)) {
+            std::fill(std::begin(ht_dft0), std::end(ht_dft0), 0);
         }
         ht_started = true;
     }
@@ -521,7 +708,12 @@ struct server_slot {
                 "verify steps %.0f, restores %.0f (rejected %.0f, within n_rs_seq %.0f, avoided %.0f), replay tokens %.0f | "
                 "tape %.1f ms: armed %.0f, rebuilt %.0f, fallbacks unsup %.0f alloc %.0f long %.0f rows %.0f cell %.0f graph %.0f, "
                 "checks %.0f (not bitwise %.0f, token differs %.0f) | device checkpoints %.0f (refused %.0f, restored %.0f, "
-                "check not bitwise %.0f) | greedy rows fast %.0f, slow %.0f | ids rows %.0f, checked %.0f (token differs %.0f) | "
+                "check not bitwise %.0f) | greedy rows fast %.0f, slow %.0f | "
+                "ids rows %.0f, checked %.0f (token differs %.0f) | stagger: own steps %.0f, wait %.1f ms, "
+                "shared iterations %.0f (prompt %.0f, kind %.0f, one slot %.0f, mtp %.0f), drained %.0f, "
+                "whole-queue waits with another step in flight %.0f (in calls of %.1f ms), held back by depth %.0f | "
+                "decode-call with another step in flight %.1f ms: own-sync %.1f, event-seq %.1f, event-queue %.1f, queue %.1f, "
+                "drain %.1f, free %.1f | decode-call alone %.1f ms | shared-path decode-call %.1f ms (own-sync %.1f) | "
                 "tape rebuild parts: split %.0f, parts %.0f, segments %.0f\n",
                 stats.t_gen_ms(),
                 s(SRV_HT_DRAFT)*ms, s(SRV_HT_CKPT_SAVE)*ms,
@@ -538,7 +730,51 @@ struct server_slot {
                 s(SRV_HT_N_DEVCKPT), s(SRV_HT_N_DEVCKPT_FB), s(SRV_HT_N_DEVCKPT_RESTORE), s(SRV_HT_N_DEVCKPT_CHECK_BAD),
                 s(SRV_HT_N_FAST_ROWS), s(SRV_HT_N_SLOW_ROWS),
                 s(SRV_HT_N_IDS_ROWS), s(SRV_HT_N_IDS_CHECK), s(SRV_HT_N_IDS_TOKDIFF),
+                s(SRV_HT_N_STG_QUEUED), s(SRV_HT_STG_WAIT)*ms, s(SRV_HT_N_STG_SHARED), s(SRV_HT_N_STG_FB_PROMPT),
+                s(SRV_HT_N_STG_FB_KIND), s(SRV_HT_N_STG_FB_ONE), s(SRV_HT_N_STG_FB_MTP), s(SRV_HT_N_STG_DRAIN),
+                s(SRV_HT_N_STG_COUPLED), s(SRV_HT_STG_COUPLED_US)*ms, s(SRV_HT_N_STG_DEPTH),
+                s(SRV_HT_STG_DEC_BUSY_US)*ms, s(SRV_HT_STG_DEC_OWN_US)*ms, s(SRV_HT_STG_DEC_EVSEQ_US)*ms,
+                s(SRV_HT_STG_DEC_EVQ_US)*ms, s(SRV_HT_STG_DEC_QUEUE_US)*ms, s(SRV_HT_STG_DEC_DRAIN_US)*ms,
+                s(SRV_HT_STG_DEC_FREE_US)*ms, s(SRV_HT_STG_DEC_ALONE_US)*ms, s(SRV_HT_STG_SH_DEC_US)*ms,
+                s(SRV_HT_STG_SH_DEC_OWN_US)*ms,
                 s(SRV_HT_N_TAPE_SPLIT), s(SRV_HT_N_TAPE_PARTS), s(SRV_HT_N_TAPE_SEGS));
+        if (srv_stagger_mtp()) {
+            // stagger-chain (LLAMA_SRV_STAGGER_MTP): the chained MTP drafts of staggered steps and the reasons MTP slots
+            // stayed on the shared batch (sub-counts of the stagger line's "mtp", plus two reasons of their own)
+            SLT_INF(*this, "host-timing stagger-mtp: chained steps %.0f (ended early %.0f), unchained MTP steps %.0f | "
+                    "chain read-back wait %.1f ms with another step in flight + %.1f ms alone | "
+                    "shared iterations: early ends %.0f, too few slots %.0f, next to n-gram slots %.0f\n",
+                    s(SRV_HT_N_STG_MTP_STEPS), s(SRV_HT_N_STG_MTP_EARLY), s(SRV_HT_N_STG_MTP_UNCHAINED),
+                    s(SRV_HT_STG_MTP_WAIT_BUSY_US)*ms, s(SRV_HT_STG_MTP_WAIT_ALONE_US)*ms,
+                    s(SRV_HT_N_STG_FB_MTP_EARLY), s(SRV_HT_N_STG_FB_MTP_FEW), s(SRV_HT_N_STG_FB_MTP_MIXED));
+        }
+        if (srv_stagger2()) {
+            // LLAMA_SRV_STAGGER2 (B70-C29): per lane decode, where the server thread waits (server-wide counters)
+            const double nq = s(SRV_HT_N_STG_QUEUED);
+            SLT_INF(*this, "host-timing stagger2: lane decodes %.0f, rows %.0f (%.2f per lane decode) | in flight at queue "
+                    "1: %.0f, 2: %.0f, 3+: %.0f (depth %d) | per lane decode: pre_decode %.2f ms (chain read-back wait %.2f), "
+                    "collect wait %.2f ms (%.2f with another step in flight), decode-call %.2f ms | host checkpoints in "
+                    "staggered steps %.0f (%.1f ms) | shared iterations: host checkpoint %.0f, max-gen %.0f (limit %d)\n",
+                    nq, s(SRV_HT_N_STG2_ROWS), nq > 0 ? s(SRV_HT_N_STG2_ROWS)/nq : 0.0,
+                    s(SRV_HT_N_STG2_INFL1), s(SRV_HT_N_STG2_INFL2), s(SRV_HT_N_STG2_INFL3), srv_stagger_depth(),
+                    nq > 0 ? s(SRV_HT_STG2_PRE_US)*ms/nq : 0.0,
+                    nq > 0 ? (s(SRV_HT_STG_MTP_WAIT_BUSY_US) + s(SRV_HT_STG_MTP_WAIT_ALONE_US))*ms/nq : 0.0,
+                    nq > 0 ? s(SRV_HT_STG_WAIT)*ms/nq : 0.0, nq > 0 ? s(SRV_HT_STG2_WAIT_BUSY_US)*ms/nq : 0.0,
+                    nq > 0 ? (s(SRV_HT_STG_DEC_BUSY_US) + s(SRV_HT_STG_DEC_ALONE_US))*ms/nq : 0.0,
+                    s(SRV_HT_N_STG2_CKPT), s(SRV_HT_STG2_CKPT_US)*ms,
+                    s(SRV_HT_N_STG2_FB_CKPT), s(SRV_HT_N_STG2_FB_MAXGEN), srv_stagger2_max_gen());
+        }
+        if (ctx_dft != nullptr) {
+            int64_t dl[LLAMA_HOST_TIMING_COUNT] = {};
+            if (llama_host_timing_get(ctx_dft, dl, LLAMA_HOST_TIMING_COUNT)) {
+                const auto d = [&](llama_host_timing_field f) { return (double) (dl[f] - ht_dft0[f]); };
+                SLT_INF(*this, "host-timing dft (ms): decode %.1f (build %.1f in %.0f of %.0f ubatches, compute %.1f, output %.1f), "
+                        "sync outside decode %.1f | decodes %.0f, tokens %.0f (draft context: catch-up + drafts, server-wide)\n",
+                        d(LLAMA_HOST_TIMING_DECODE)*ms, d(LLAMA_HOST_TIMING_BUILD)*ms, d(LLAMA_HOST_TIMING_N_BUILD),
+                        d(LLAMA_HOST_TIMING_N_UBATCH), d(LLAMA_HOST_TIMING_COMPUTE)*ms, d(LLAMA_HOST_TIMING_OUTPUT)*ms,
+                        d(LLAMA_HOST_TIMING_SYNC)*ms, d(LLAMA_HOST_TIMING_N_DECODE), d(LLAMA_HOST_TIMING_N_TOKENS));
+            }
+        }
         SLT_INF(*this, "host-timing lib (ms): decode %.1f = prep %.1f + build %.1f (%.0f of %.0f ubatches) + inputs %.1f + compute %.1f "
                 "+ output %.1f (+ rest); sync outside decode %.1f | decodes %.0f, tokens %.0f, outputs %.0f "
                 "(server-wide: while other slots generate, their work is included)\n",
@@ -570,6 +806,16 @@ struct server_slot {
     int32_t n_ctx   = 0;  // context size per slot
     int32_t n_keep  = 0;
     int32_t i_batch = -1;
+
+    // LLAMA_SRV_STAGGER: this slot's step is queued on its lane and not collected yet; its rendered batch is kept here
+    bool         stg_inflight = false;
+    int64_t      stg_turn     = 0; // r4: sequence number of this slot's last collect (lower = waited longer)
+    double       stg_chain_early = 0.0; // stagger-chain: moving share of this slot's staggered chains that ended early
+    int          stg_chain_task  = -1;  //   task the share belongs to (a new task starts at 0)
+    bool         stg2_host_ckpt  = false; // LLAMA_SRV_STAGGER2: this slot's last drafted step took a host checkpoint
+    int          stg2_ckpt_task  = -1;    //   task the flag belongs to (a new task starts with false)
+    server_batch stg_batch;
+    std::function<void(server_slot &)> stg_on_release; // collects the step in flight before the slot is released
 
     // effective generation limit for the current task, -1 means unlimited
     int32_t n_predict_max = -1;
@@ -925,6 +1171,11 @@ struct server_slot {
     }
 
     void release() {
+        if (stg_inflight && stg_on_release) {
+            // LLAMA_SRV_STAGGER: finish the step in flight first (accept, rollback), so that the cache and the prompt
+            // cache see a consistent state; it may release the slot itself
+            stg_on_release(*this);
+        }
         if (is_processing()) {
             GGML_ASSERT(task);
 
@@ -1362,6 +1613,13 @@ private:
     llama_context * ctx_tgt = nullptr;
 
     server_batch batch;
+
+    // LLAMA_SRV_STAGGER: on after a successful setup in load_model(); slots allowed in iterate() while one slot's step
+    // is built / collected (empty = all); slot ids with a step in flight, oldest first
+    bool              stg_ok = false;
+    bool              stg_mtp_ok = false; // stagger-chain: LLAMA_SRV_STAGGER_MTP accepted at load
+    std::vector<bool> stg_allow;
+    std::vector<int>  stg_order;
 
     llama_model   * model_dft = nullptr;
     llama_context * ctx_dft   = nullptr;
@@ -1901,6 +2159,63 @@ private:
             const int32_t n_batch = llama_n_batch(ctx_tgt);
             const int32_t n_embd  = llama_model_n_embd_inp(model_tgt);
             batch.init(ctx_tgt, std::max(n_batch, params_base.n_parallel), n_embd);
+
+            // LLAMA_SRV_STAGGER: one lane of the target context per slot, a batch per slot for its step in flight
+            if (srv_stagger_on()) {
+                const char * why = nullptr;
+                if (params_base.n_parallel < 2) {
+                    why = "fewer than two slots";
+                } else if (mctx != nullptr) {
+                    why = "multimodal projector loaded";
+                } else if (!llama_set_lanes(ctx_tgt, params_base.n_parallel,
+                        srv_stagger_rows() > 0 ? srv_stagger_rows() :
+                        std::max({ 512, params_base.speculative.ngram_mod.n_max + 1, params_base.speculative.draft.n_max + 1 }))) {
+                    why = "the target context refused the lanes";
+                }
+                if (why) {
+                    SRV_WRN("LLAMA_SRV_STAGGER: off (%s)\n", why);
+                } else {
+                    for (auto & slot : slots) {
+                        slot.stg_batch.init(ctx_tgt, std::max(n_batch, params_base.n_parallel), n_embd);
+                        slot.stg_on_release = [this](server_slot & sl) { stg_collect(sl); };
+                    }
+                    if (ctx_dft && srv_stagger_draft_direct()) {
+                        llama_set_backend_direct(ctx_dft, true);
+                    }
+                    stg_ok = true;
+                    SRV_INF("LLAMA_SRV_STAGGER: on, %d lanes, at least %d generating slots, policy %s, draft context %s\n",
+                            params_base.n_parallel, srv_stagger_min(),
+                            srv_stagger_policy() == 1 ? "n-gram steps only" : "every step",
+                            ctx_dft ? (srv_stagger_draft_direct() ? "direct (calling thread)" : "on the worker queues") : "none");
+                    // stagger-chain: MTP slots with a chained draft join the staggering (adaptive policy only; policy 0
+                    // staggers every step anyway)
+                    if (srv_stagger_mtp()) {
+                        const char * ec = getenv("LLAMA_MTP_CHAIN");
+                        const char * why_mtp = nullptr;
+                        if (srv_stagger_policy() != 1) {
+                            why_mtp = "LLAMA_SRV_STAGGER_POLICY is not 1 (every step is staggered already)";
+                        } else if (ctx_dft == nullptr) {
+                            why_mtp = "no draft context";
+                        } else if (ec == nullptr || atoi(ec) == 0) {
+                            why_mtp = "needs LLAMA_MTP_CHAIN=1";
+                        }
+                        if (why_mtp) {
+                            SRV_WRN("LLAMA_SRV_STAGGER_MTP: off (%s)\n", why_mtp);
+                        } else {
+                            stg_mtp_ok = true;
+                            SRV_INF("LLAMA_SRV_STAGGER_MTP: on, MTP slots with a chained draft are staggered from %d generating slots, "
+                                    "next to n-gram slots: %s, held back above %.2f early chain ends\n",
+                                    srv_stagger_mtp_min(), srv_stagger_mtp_mixed() ? "yes" : "no", srv_stagger_mtp_early());
+                        }
+                    }
+                    if (srv_stagger2()) {
+                        SRV_INF("LLAMA_SRV_STAGGER2: on, steps in flight %s, host-checkpoint steps on the shared batch, "
+                                "max generating slots staggered %s\n",
+                                srv_stagger_depth() == 0 ? "one per generating slot" : std::to_string(srv_stagger_depth()).c_str(),
+                                srv_stagger2_max_gen() > 0 ? std::to_string(srv_stagger2_max_gen()).c_str() : "no limit");
+                    }
+                }
+            }
         }
 
         // decision requests rarely repeat a state, the prompt cache is opt-in for decision models
@@ -3744,6 +4059,10 @@ private:
     void iterate(std::vector<server_slot> & slots, std::function<void(server_slot &)> callback) {
         for (int pass = 0; pass < 2; ++pass) {
             for (auto & slot : slots) {
+                // LLAMA_SRV_STAGGER: while one slot's step is built or collected, the loop sees only that slot
+                if (!stg_allow.empty() && (slot.id < 0 || slot.id >= (int) stg_allow.size() || !stg_allow[slot.id])) {
+                    continue;
+                }
                 const bool is_child = slot.is_processing() && slot.task->is_child();
                 if (is_child != (pass == 1)) {
                     continue;
@@ -3915,6 +4234,19 @@ private:
                 task.id = queue_tasks.get_new_id();
                 queue_tasks.post(std::move(task));
             }
+        }
+
+        // LLAMA_SRV_STAGGER: every busy slot is generating -> staggered steps, else collect what is in flight and
+        // continue on the shared batch
+        if (stg_ok) {
+            if (stg_eligible()) {
+                stg_step();
+                return;
+            }
+            if (!stg_order.empty()) {
+                srv_ht_add(SRV_HT_N_STG_DRAIN, (int64_t) stg_order.size());
+            }
+            stg_drain();
         }
 
         try {
@@ -4094,6 +4426,338 @@ private:
                 }
             }
         });
+    }
+
+    // LLAMA_SRV_STAGGER --------------------------------------------------------------------------------------------
+
+    // true = this iteration runs staggered steps (counted otherwise, by reason)
+    bool stg_eligible() {
+        int n_gen = 0;
+        bool other = false;
+        bool kind  = false;
+        bool mtp   = false; // r3: a slot whose next step needs the MTP drafter (stagger-chain: and cannot chain it)
+        bool mtp_early = false; // stagger-chain: of those, a slot held back by its recent chain early ends
+        bool ngram = false;     // stagger-chain: a slot whose last draft was an n-gram draft
+        int  n_mtp_chain = 0;   // stagger-chain: MTP slots staggered through the chained draft
+        bool host_ckpt = false; // LLAMA_SRV_STAGGER2: a generating slot's last step took a host checkpoint
+        for (auto & slot : slots) {
+            if (!slot.is_processing()) {
+                continue;
+            }
+            if (slot.state != SLOT_STATE_GENERATING) {
+                other = true;
+                continue;
+            }
+            if (!slot.task || slot.task->is_child() || slot.task->is_parent() || slot.audio_stream || !slot.inp_embd.empty() ||
+                slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME) {
+                kind = true;
+                continue;
+            }
+            // r3 policy: the drafter of a slot's last step predicts its next one (n-gram runs and MTP runs are long);
+            // a wrong guess costs one step on the other path. Mixed (one slot n-gram, one MTP): shared batch, because
+            // the MTP slot's draft decodes would wait behind the n-gram slot's long verify on card 3
+            if (srv_stagger_policy() == 1) {
+                if (srv_spec_type_is_ngram(common_speculative_last_type(spec.get(), slot.id))) {
+                    ngram = true;
+                } else if (stg_mtp_ok && !slot.use_spec_rejection() &&
+                           common_speculative_mtp_chain_ready(spec.get(), slot.id, 0)) {
+                    // stagger-chain: the next MTP draft runs as one chained decode (one wait for card 3 per step)
+                    if (slot.stg_chain_task != slot.task->id) {
+                        slot.stg_chain_task  = slot.task->id;
+                        slot.stg_chain_early = 0.0;
+                    }
+                    if (slot.stg_chain_early > srv_stagger_mtp_early()) {
+                        // its chains often end early (then the step loop waits once per remaining step): shared batch;
+                        // the share decays while it waits there, so the slot is tried again
+                        slot.stg_chain_early *= 0.95;
+                        mtp       = true;
+                        mtp_early = true;
+                    } else {
+                        n_mtp_chain++;
+                    }
+                } else {
+                    mtp = true;
+                }
+            }
+            if (srv_stagger2()) {
+                if (slot.stg2_ckpt_task != slot.task->id) {
+                    slot.stg2_ckpt_task = slot.task->id;
+                    slot.stg2_host_ckpt = false;
+                }
+                host_ckpt |= slot.stg2_host_ckpt;
+            }
+            n_gen++;
+        }
+        // stagger-chain: chained MTP slots only from LLAMA_SRV_STAGGER_MTP_MIN generating slots, and next to n-gram slots
+        // only with LLAMA_SRV_STAGGER_MTP_MIXED=1
+        const bool mtp_few   = n_mtp_chain > 0 && n_gen < srv_stagger_mtp_min();
+        const bool mtp_mixed = n_mtp_chain > 0 && ngram && !srv_stagger_mtp_mixed();
+        // LLAMA_SRV_STAGGER2: (2) host-checkpoint steps and (3) more generating slots than MAX_GEN go to the shared batch
+        const bool s2_maxgen = srv_stagger2() && srv_stagger2_max_gen() > 0 && n_gen > srv_stagger2_max_gen();
+        const bool s2_ckpt   = srv_stagger2() && host_ckpt;
+        if (!other && !kind && !mtp && !mtp_few && !mtp_mixed && !s2_maxgen && !s2_ckpt && n_gen >= srv_stagger_min()) {
+            return true;
+        }
+        if (n_gen + (other ? 1 : 0) + (kind ? 1 : 0) >= 2) {
+            // only iterations where staggering could have run count as fallbacks
+            srv_ht_add(SRV_HT_N_STG_SHARED, 1);
+            const srv_ht_field why = other ? SRV_HT_N_STG_FB_PROMPT : kind ? SRV_HT_N_STG_FB_KIND :
+                                     n_gen < srv_stagger_min() ? SRV_HT_N_STG_FB_ONE :
+                                     mtp ? SRV_HT_N_STG_FB_MTP : mtp_few ? SRV_HT_N_STG_FB_MTP_FEW :
+                                     mtp_mixed ? SRV_HT_N_STG_FB_MTP_MIXED :
+                                     s2_maxgen ? SRV_HT_N_STG2_FB_MAXGEN : SRV_HT_N_STG2_FB_CKPT;
+            srv_ht_add(why, 1);
+            if (why == SRV_HT_N_STG_FB_MTP && mtp_early) {
+                srv_ht_add(SRV_HT_N_STG_FB_MTP_EARLY, 1);
+            }
+        }
+        return false;
+    }
+
+    // one staggered iteration: queue a step for every generating slot that has none in flight, collect the oldest
+    void stg_step() {
+        // ready slots in turn order (the one collected longest ago first), up to LLAMA_SRV_STAGGER_DEPTH in flight
+        std::vector<server_slot *> ready;
+        for (auto & slot : slots) {
+            if (slot.state == SLOT_STATE_GENERATING && !slot.stg_inflight) {
+                ready.push_back(&slot);
+            }
+        }
+        std::stable_sort(ready.begin(), ready.end(), [](const server_slot * a, const server_slot * b) { return a->stg_turn < b->stg_turn; });
+        const int depth = srv_stagger_depth();
+        for (auto * slot : ready) {
+            if (depth > 0 && (int) stg_order.size() >= depth) {
+                srv_ht_add(SRV_HT_N_STG_DEPTH, 1);
+                continue;
+            }
+            if (slot->state == SLOT_STATE_GENERATING && !slot->stg_inflight) {
+                stg_queue(*slot);
+            }
+        }
+        if (!stg_order.empty()) {
+            stg_collect(slots[stg_order.front()]);
+        }
+    }
+
+    // build this slot's step with the normal code (pre_decode restricted to the slot) and queue it on its lane
+    // whole-queue waits during a queue / collect call while another slot's step is in flight (host-timing line)
+    struct stg_couple_probe {
+        bool     on;
+        uint64_t n0;
+        int64_t  t0;
+        explicit stg_couple_probe(bool other_in_flight) :
+            on(srv_ht_on() && other_in_flight), n0(on ? srv_whole_waits() : 0), t0(on ? ggml_time_us() : 0) {}
+        ~stg_couple_probe() {
+            if (on) {
+                const uint64_t n = srv_whole_waits() - n0;
+                if (n > 0) {
+                    srv_ht_add(SRV_HT_N_STG_COUPLED, (int64_t) n);
+                    srv_ht_add(SRV_HT_STG_COUPLED_US, ggml_time_us() - t0);
+                }
+            }
+        }
+    };
+    bool stg_other_in_flight(const server_slot & slot) const {
+        for (int id : stg_order) {
+            if (id != slot.id) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void stg_queue(server_slot & slot) {
+        stg_couple_probe probe(stg_other_in_flight(slot));
+        llama_set_lane(ctx_tgt, slot.id);
+
+        // stagger-chain: the slot's chain counters before its draft (made inside pre_decode)
+        common_speculative_chain_stats cs0;
+        const bool cs_on      = stg_mtp_ok && common_speculative_mtp_chain_stats(spec.get(), slot.id, &cs0);
+        const bool other_busy = stg_other_in_flight(slot);
+
+        stg_allow.assign(slots.size(), false);
+        stg_allow[slot.id] = true;
+        // LLAMA_SRV_STAGGER2: pre_decode time and the host checkpoints taken inside it (counters only)
+        const int64_t s2_ck_n0 = g_srv_ht[SRV_HT_N_CKPT_SAVE];
+        const int64_t s2_ck_t0 = g_srv_ht[SRV_HT_CKPT_SAVE];
+        const int64_t s2_t0    = srv_ht_on() && srv_stagger2() ? ggml_time_us() : 0;
+        try {
+            scoped_timer t(t_pre_decode, n_pre_decode);
+            pre_decode();
+        } catch (const std::exception & e) {
+            stg_allow.clear();
+            SRV_ERR("pre_decode() failed (stagger): %s\n", e.what());
+            abort_all_slots("pre_decode() failed: " + std::string(e.what()));
+            return;
+        }
+        stg_allow.clear();
+        if (s2_t0 != 0) {
+            srv_ht_add(SRV_HT_STG2_PRE_US, ggml_time_us() - s2_t0);
+            srv_ht_add(SRV_HT_N_STG2_CKPT, g_srv_ht[SRV_HT_N_CKPT_SAVE] - s2_ck_n0);
+            srv_ht_add(SRV_HT_STG2_CKPT_US, g_srv_ht[SRV_HT_CKPT_SAVE] - s2_ck_t0);
+        }
+
+        common_speculative_chain_stats cs1;
+        if (cs_on && common_speculative_mtp_chain_stats(spec.get(), slot.id, &cs1)) {
+            const uint64_t n_chain = cs1.n_chain - cs0.n_chain;
+            const uint64_t n_early = cs1.n_early - cs0.n_early;
+            if (n_chain > 0) {
+                srv_ht_add(SRV_HT_N_STG_MTP_STEPS, (int64_t) n_chain);
+                srv_ht_add(SRV_HT_N_STG_MTP_EARLY, (int64_t) n_early);
+                srv_ht_add(other_busy ? SRV_HT_STG_MTP_WAIT_BUSY_US : SRV_HT_STG_MTP_WAIT_ALONE_US, cs1.wait_us - cs0.wait_us);
+                if (slot.stg_chain_task == (slot.task ? slot.task->id : -1)) {
+                    slot.stg_chain_early = 0.9*slot.stg_chain_early + (n_early > 0 ? 0.1 : 0.0);
+                }
+            } else if (slot.is_processing() && !slot.spec_draft.empty()) {
+                const common_speculative_type t = common_speculative_last_type(spec.get(), slot.id);
+                if (t != COMMON_SPECULATIVE_TYPE_NONE && !srv_spec_type_is_ngram(t)) {
+                    srv_ht_add(SRV_HT_N_STG_MTP_UNCHAINED, 1);
+                }
+            }
+        }
+
+        if (batch.size() == 0) {
+            return; // the slot was released or has nothing to decode
+        }
+        if (batch.size() > llama_get_embeddings_nextn_seq_row0(ctx_tgt)) {
+            // a generation step is 1 + draft tokens, sized for in llama_set_lanes (LLAMA_SRV_STAGGER_ROWS): not expected
+            SLT_ERR(slot, "stagger: step of %d tokens > lane rows %d\n", batch.size(), llama_get_embeddings_nextn_seq_row0(ctx_tgt));
+            batch.clear();
+            send_error(slot, "step larger than the batch size", ERROR_TYPE_SERVER);
+            slot.release();
+            return;
+        }
+
+        if (batch.slot_batched) {
+            common_set_adapter_lora(ctx_tgt, batch.slot_batched->lora);
+            llama_set_embeddings(ctx_tgt, batch.slot_batched->need_embd());
+        }
+
+        const int32_t n_tokens = batch.size();
+        batch.render(0, n_tokens);
+        metrics_pre_decode();
+
+        int ret = 0;
+        {
+            // r4: what the decode call waits for while another step is in flight
+            const bool busy = srv_ht_on() && probe.on;
+            uint64_t   w0[6] = {}, w1[6] = {};
+            const int64_t t0   = busy ? ggml_time_us() : 0;
+            const int64_t t_q0 = srv_ht_on() ? ggml_time_us() : 0;
+            if (busy) {
+                srv_host_waits(w0);
+            }
+            srv_ht_scope ht_decode(SRV_HT_DECODE);
+            ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+            if (!busy && srv_ht_on()) {
+                srv_ht_add(SRV_HT_STG_DEC_ALONE_US, (int64_t) (ggml_time_us() - t_q0));
+            }
+            if (busy) {
+                srv_host_waits(w1);
+                srv_ht_add(SRV_HT_STG_DEC_BUSY_US, ggml_time_us() - t0);
+                const srv_ht_field f[6] = { SRV_HT_STG_DEC_OWN_US, SRV_HT_STG_DEC_EVSEQ_US, SRV_HT_STG_DEC_EVQ_US,
+                                            SRV_HT_STG_DEC_QUEUE_US, SRV_HT_STG_DEC_DRAIN_US, SRV_HT_STG_DEC_FREE_US };
+                for (int i = 0; i < 6; ++i) {
+                    srv_ht_add(f[i], (int64_t) (w1[i] - w0[i]));
+                }
+            }
+        }
+        if (ret != 0) {
+            SLT_ERR(slot, "stagger: decode of the step failed (ret = %d, %d tokens)\n", ret, n_tokens);
+            batch.clear();
+            send_error(slot, "decode failed", ERROR_TYPE_SERVER);
+            slot.release();
+            return;
+        }
+
+        // the slot keeps its rendered batch until its step is collected; the shared batch stays empty meanwhile
+        std::swap(batch, slot.stg_batch);
+        batch.clear();
+        slot.stg_inflight = true;
+        stg_order.push_back(slot.id);
+        srv_ht_add(SRV_HT_N_STG_QUEUED, 1);
+        if (srv_stagger2()) {
+            srv_ht_add(SRV_HT_N_STG2_ROWS, n_tokens);
+            const size_t n_fl = stg_order.size();
+            srv_ht_add(n_fl <= 1 ? SRV_HT_N_STG2_INFL1 : n_fl == 2 ? SRV_HT_N_STG2_INFL2 : SRV_HT_N_STG2_INFL3, 1);
+        }
+    }
+
+    // wait for this slot's step (its lane only, GGML_SYCL_SYNC_OWN), then the normal post-decode work for this slot
+    void stg_collect(server_slot & slot) {
+        if (!slot.stg_inflight) {
+            return;
+        }
+        stg_couple_probe probe(stg_other_in_flight(slot));
+        slot.stg_inflight = false;
+        stg_order.erase(std::remove(stg_order.begin(), stg_order.end(), slot.id), stg_order.end());
+        static int64_t stg_turn_next = 0;
+        slot.stg_turn = ++stg_turn_next;
+
+        llama_set_lane(ctx_tgt, slot.id);
+        std::swap(batch, slot.stg_batch); // batch = this slot's step, rendered at offset 0
+
+        const int32_t n_tokens = batch.size();
+        bool has_output = false;
+        for (const auto & t : batch.tokens) {
+            has_output |= t.output;
+        }
+        {
+            srv_ht_scope ht_wait(SRV_HT_STG_WAIT);
+            srv_ht_scope ht_sync(SRV_HT_SYNC);
+            const int64_t s2_w0 = srv_stagger2() && probe.on ? ggml_time_us() : 0;
+            if (has_output) {
+                llama_synchronize(ctx_tgt);
+            }
+            if (s2_w0 != 0) {
+                srv_ht_add(SRV_HT_STG2_WAIT_BUSY_US, ggml_time_us() - s2_w0);
+            }
+        }
+        metrics_post_decode(0, n_tokens, has_output);
+
+        bool ok = true;
+        if (spec && slot.is_processing()) {
+            srv_ht_scope ht_spp(SRV_HT_SPEC_PROCESS);
+            ok = common_speculative_process(spec.get(), batch.view);
+        }
+        if (!ok) {
+            SLT_ERR(slot, "%s", "stagger: failed to process speculative batch\n");
+            std::swap(batch, slot.stg_batch);
+            batch.clear();
+            slot.stg_batch.clear();
+            send_error(slot, "failed to process speculative batch", ERROR_TYPE_SERVER);
+            slot.release();
+            return;
+        }
+
+        if (slot.is_processing()) {
+            stg_allow.assign(slots.size(), false);
+            stg_allow[slot.id] = true;
+            try {
+                scoped_timer t(t_post_decode, n_post_decode);
+                post_decode(n_tokens, 0);
+            } catch (const std::exception & e) {
+                SRV_ERR("post_decode() failed (stagger): %s\n", e.what());
+                stg_allow.clear();
+                std::swap(batch, slot.stg_batch);
+                batch.clear();
+                slot.stg_batch.clear();
+                abort_all_slots("post_decode() failed: " + std::string(e.what()));
+                return;
+            }
+            stg_allow.clear();
+        }
+
+        std::swap(batch, slot.stg_batch); // the shared batch (empty) back
+        slot.stg_batch.clear();
+    }
+
+    // collect every step in flight, oldest first, and return the target context to lane 0 for the shared batch
+    void stg_drain() {
+        while (!stg_order.empty()) {
+            stg_collect(slots[stg_order.front()]);
+        }
+        llama_set_lane(ctx_tgt, 0);
     }
 
     void pre_decode() {
@@ -4352,6 +5016,7 @@ private:
 
             slot.stats.n_draft_tokens += draft.size();
             slot.spec_last_drafted = draft.size();
+            slot.stg2_host_ckpt    = false; // LLAMA_SRV_STAGGER2: set below when this step takes a host checkpoint
 
             // TODO: avoid restoring the draft context and re-evaluating the drafted tokens when not needed [TAG_SPEC_AVOID_DRAFT_REEVAL]
             const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
@@ -4415,6 +5080,7 @@ private:
                         ggml_trace("ckt1", slot.id, 0);
                         srv_ht_add(SRV_HT_N_CKPT_SAVE, 1);
                         srv_ht_add(SRV_HT_CKPT_SAVE_BYTES, (int64_t) ckpt.data_tgt.size());
+                        slot.stg2_host_ckpt = true;
                     }
 
                     //const int64_t t_total = ggml_time_us() - t_start;
@@ -5234,8 +5900,20 @@ private:
         int ret = 0;
         queue_tasks.yield_to_queue([&]() {
             {
+                // r5: with LLAMA_SRV_STAGGER on, the shared path's decode-call time and its own-lane waits inside the call
+                const bool sh = stg_ok && srv_ht_on();
+                uint64_t   w0[6] = {}, w1[6] = {};
+                const int64_t t0 = sh ? ggml_time_us() : 0;
+                if (sh) {
+                    srv_host_waits(w0);
+                }
                 srv_ht_scope ht_decode(SRV_HT_DECODE);
                 ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+                if (sh) {
+                    srv_host_waits(w1);
+                    srv_ht_add(SRV_HT_STG_SH_DEC_US, ggml_time_us() - t0);
+                    srv_ht_add(SRV_HT_STG_SH_DEC_OWN_US, (int64_t) (w1[0] - w0[0]));
+                }
             }
             if (ret == 0 && has_output) {
                 srv_ht_scope ht_sync(SRV_HT_SYNC);

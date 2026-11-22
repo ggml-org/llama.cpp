@@ -2657,6 +2657,129 @@ static int32_t mtp_head_env_int(const char * name, int32_t def) {
     return e && *e ? (int32_t) atoi(e) : def;
 }
 
+void llama_model::mtp_chain_init() const {
+    if (mtp_chain_table) {
+        return;
+    }
+    if (mtp_head_env_int("LLAMA_MTP_CHAIN", 0) == 0 || no_alloc()) {
+        return;
+    }
+    const char * fn = "mtp_chain_init";
+    if (tok_embd == nullptr || tok_embd->buffer == nullptr || output == nullptr || output->buffer == nullptr ||
+        ggml_n_dims(tok_embd) != 2) {
+        LLAMA_LOG_WARN("%s: no token embedding or LM head, LLAMA_MTP_CHAIN ignored\n", fn);
+        return;
+    }
+
+    const int64_t n_embd_e  = tok_embd->ne[0];
+    const int64_t n_vocab_e = tok_embd->ne[1];
+    const size_t  row_bytes = tok_embd->nb[1];
+
+    auto t = std::make_unique<llama_mtp_chain_table>();
+    t->in_table.assign(n_vocab_e, 0);
+
+    std::vector<int32_t> ids;
+    auto add = [&](int64_t id) {
+        if (id >= 0 && id < n_vocab_e && !t->in_table[id]) {
+            t->in_table[id] = 1;
+            ids.push_back((int32_t) id);
+        }
+    };
+
+    const char * e = getenv("LLAMA_MTP_CHAIN_EMB");
+    std::string src;
+    if (e && strcmp(e, "all") == 0) {
+        for (int64_t id = 0; id < n_vocab_e; ++id) {
+            add(id);
+        }
+        src = "all rows";
+    } else {
+        bool digits = e != nullptr && *e != 0;
+        for (const char * c = e; digits && *c; ++c) {
+            digits = *c >= '0' && *c <= '9';
+        }
+        if (e == nullptr || *e == 0 || digits) {
+            const int64_t n = std::min<int64_t>(e && *e ? atoll(e) : 65536, n_vocab_e);
+            for (int64_t id = 0; id < n; ++id) {
+                add(id);
+            }
+            src = "ids [0, " + std::to_string(n) + ")";
+        } else {
+            std::ifstream f(e);
+            if (!f) {
+                LLAMA_LOG_WARN("%s: cannot open LLAMA_MTP_CHAIN_EMB=%s, LLAMA_MTP_CHAIN ignored\n", fn, e);
+                return;
+            }
+            const int64_t cap = mtp_head_env_int("LLAMA_MTP_CHAIN_EMB_N", 0);
+            std::string line;
+            while (std::getline(f, line) && (cap <= 0 || (int64_t) ids.size() < cap)) {
+                const char * c = line.c_str();
+                while (*c == ' ' || *c == '\t') {
+                    ++c;
+                }
+                if (*c >= '0' && *c <= '9') {
+                    add(atoll(c));
+                }
+            }
+            src = std::string("file ") + e;
+        }
+    }
+    if (ids.empty()) {
+        LLAMA_LOG_WARN("%s: empty table, LLAMA_MTP_CHAIN ignored\n", fn);
+        return;
+    }
+    std::sort(ids.begin(), ids.end());
+    t->n_rows = (int64_t) ids.size();
+
+    // on the device of the LM head (the MTP block's device)
+    ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(output->buffer);
+    {
+        ggml_init_params ip = {
+            /*.mem_size   =*/ 2*ggml_tensor_overhead(),
+            /*.mem_buffer =*/ nullptr,
+            /*.no_alloc   =*/ true,
+        };
+        t->ctx.reset(ggml_init(ip));
+        t->emb = ggml_new_tensor_2d(t->ctx.get(), tok_embd->type, n_embd_e, t->n_rows);
+        t->map = ggml_new_tensor_1d(t->ctx.get(), GGML_TYPE_I32, n_vocab_e);
+        ggml_set_name(t->emb, "mtp_chain_emb");
+        ggml_set_name(t->map, "mtp_chain_map");
+        t->buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(t->ctx.get(), buft));
+        if (!t->buf) {
+            LLAMA_LOG_WARN("%s: cannot allocate %.1f MiB on %s, LLAMA_MTP_CHAIN ignored\n", fn,
+                    (ggml_nbytes(t->emb) + ggml_nbytes(t->map)) / 1048576.0, ggml_backend_buft_name(buft));
+            return;
+        }
+        ggml_backend_buffer_set_usage(t->buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    }
+
+    // the rows: the same bytes as the token embedding (a GET_ROWS of them dequantizes like the host lookup does)
+    const bool host = ggml_backend_buffer_is_host(tok_embd->buffer);
+    std::vector<int32_t> map(n_vocab_e, 0);
+    const int64_t chunk = 4096;
+    std::vector<uint8_t> rows(row_bytes * chunk);
+    for (int64_t r0 = 0; r0 < t->n_rows; r0 += chunk) {
+        const int64_t nr = std::min(chunk, t->n_rows - r0);
+        for (int64_t r = 0; r < nr; ++r) {
+            const int64_t id = ids[r0 + r];
+            map[id] = (int32_t) (r0 + r);
+            if (host) {
+                memcpy(rows.data() + r*row_bytes, (const uint8_t *) tok_embd->data + id*row_bytes, row_bytes);
+            } else {
+                ggml_backend_tensor_get(tok_embd, rows.data() + r*row_bytes, id*row_bytes, row_bytes);
+            }
+        }
+        ggml_backend_tensor_set(t->emb, rows.data(), r0*row_bytes, nr*row_bytes);
+    }
+    ggml_backend_tensor_set(t->map, map.data(), 0, ggml_nbytes(t->map));
+
+    LLAMA_LOG_WARN("%s: MTP draft chain: %lld of %lld token-embedding rows (%s), %s, %.1f MiB on %s\n", fn,
+            (long long) t->n_rows, (long long) n_vocab_e, src.c_str(), ggml_type_name(tok_embd->type),
+            (ggml_nbytes(t->emb) + ggml_nbytes(t->map)) / 1048576.0, ggml_backend_buft_name(buft));
+
+    mtp_chain_table = std::move(t);
+}
+
 void llama_model::mtp_draft_head_init(const std::vector<ggml_backend_ptr> & backends, const llama_vocab * vocab_alt) const {
     if (mtp_draft_head) {
         return;

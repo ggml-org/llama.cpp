@@ -1137,6 +1137,24 @@ extern "C" {
     // and is not necessary to call it explicitly in most cases
     LLAMA_API void llama_synchronize(struct llama_context * ctx);
 
+    // gen-overlap r2 (LLAMA_SRV_STAGGER, 20 Nov 2026) [EXPERIMENTAL]: lanes = several decodes of ONE context in flight
+    // at once, on different sequences. Each lane has its own host output buffers (logits, embeddings, output ids) and
+    // its own h_nextn device rows; the memory (KV / recurrent cache) and the scheduler with its compute buffers are
+    // shared (safe only with GGML_SCHED_ORDERED + GGML_SYCL_WORKER, where every card runs its jobs in call order).
+    // With GGML_SYCL_SYNC_OWN=1 llama_synchronize() then waits only for the active lane's work.
+    // llama_set_lanes(ctx, n, n_rows) creates lanes 1 .. n-1 (lane 0 = the context as it was); n_rows = largest batch a
+    // lane > 0 decodes (sizes its h_nextn device rows; 0 = n_batch); a larger batch on such a lane fails (returns -1).
+    // llama_set_lane(ctx, k) makes
+    // lane k active for every following call (decode, logits, synchronize, ...). Returns false if not possible.
+    LLAMA_API bool llama_set_lanes(struct llama_context * ctx, int32_t n_lanes, int32_t n_rows);
+    LLAMA_API bool llama_set_lane (struct llama_context * ctx, int32_t lane);
+    LLAMA_API int32_t llama_get_lane(const struct llama_context * ctx);
+
+    // gen-overlap r2: run this context's device work on the calling thread instead of the per-card worker queues
+    // (backends that support it: SYCL "ggml_backend_set_direct"); used for the MTP draft context so that its small
+    // graphs do not wait behind other conversations' queued verify work. [EXPERIMENTAL]
+    LLAMA_API void llama_set_backend_direct(struct llama_context * ctx, bool direct);
+
     // opt-in host-side timing of decode() phases (env LLAMA_HOST_TIMING=1; off: nothing is timed)
     // the values are cumulative since the context was made, in microseconds (counts for the N_ fields)
     enum llama_host_timing_field {
@@ -1260,6 +1278,17 @@ extern "C" {
     // chain multiple trained NextN heads. Default 0 (first head).
     LLAMA_API void llama_set_nextn_layer_offset(struct llama_context * ctx, int32_t offset);
 
+    // MTP draft chain (opt-in: LLAMA_MTP_CHAIN=1 when the draft context is created). n >= 2: the next decode of the
+    // MTP draft context is ONE chained draft of n steps. Its batch holds n tokens of one sequence at consecutive
+    // positions, every one an output; token 0 (with its hidden row) is the real input, tokens 1..n-1 are placeholders:
+    // step j embeds the token step j-1 chose (argmax of its logits) and reads its hidden row, on the device.
+    // n = 0 turns it off. Returns false (and leaves it off) when the context, model or n do not support it.
+    LLAMA_API bool llama_set_mtp_chain(struct llama_context * ctx, int32_t n);
+
+    // after a chained decode: ids[j] = the token step j chose and step j + 1 was fed, or -1 when that token has no
+    // row in the device embedding table (step j + 1 and later are then not valid). Returns the count written.
+    LLAMA_API int32_t llama_get_mtp_chain_fed(struct llama_context * ctx, int32_t * ids, int32_t n);
+
     // Get all nextn embeddings, mirroring llama_get_embeddings()
     LLAMA_API float * llama_get_embeddings_nextn(struct llama_context * ctx);
 
@@ -1288,6 +1317,10 @@ extern "C" {
 
     // Copy rows of the h_nextn device buffer to or from host memory, ordered after the last decode and its readers
     LLAMA_API bool llama_get_embeddings_nextn_rows(struct llama_context * ctx, int64_t row0, int64_t n_rows, float * out);
+
+    // first of the per-sequence rows of the active lane's h_nextn device buffer (row0 + seq_id; = n_batch on lane 0)
+    // [EXPERIMENTAL, gen-overlap r3]
+    LLAMA_API int32_t llama_get_embeddings_nextn_seq_row0(const struct llama_context * ctx);
     LLAMA_API bool llama_set_embeddings_nextn_rows(struct llama_context * ctx, int64_t row0, int64_t n_rows, const float * data);
 
     // Read the state rows of batches (see llama_batch_ext_set_embd_state_row()) from the h_nextn device buffer of ctx_src.

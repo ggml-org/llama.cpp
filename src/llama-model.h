@@ -844,6 +844,21 @@ struct llama_mtp_draft_head {
     ~llama_mtp_draft_head();
 };
 
+// MTP draft chain (opt-in, LLAMA_MTP_CHAIN=1, see llama_set_mtp_chain): a copy of token-embedding rows on the device of
+// the LM head, so that draft steps 2..L can embed the token the previous step chose without the host.
+//   LLAMA_MTP_CHAIN_EMB=N | path | all : rows (ids [0, N), the ids of a file such as LLAMA_MTP_HEAD_STATS output, or
+//                                       every row); default 65536. A token outside the table ends the chain there.
+struct llama_mtp_chain_table {
+    ggml_context_ptr        ctx;
+    ggml_backend_buffer_ptr buf;
+
+    ggml_tensor * emb = nullptr; // [n_embd, n_rows], the token embedding's own type and bytes
+    ggml_tensor * map = nullptr; // i32 [n_vocab]: row of each id in emb, 0 for an id without a row (see in_table)
+
+    int64_t n_rows = 0;
+    std::vector<uint8_t> in_table; // [n_vocab]
+};
+
 struct llama_model {
     llm_type type = LLM_TYPE_UNKNOWN;
     llm_arch arch = LLM_ARCH_UNKNOWN;
@@ -889,6 +904,8 @@ struct llama_model {
 
     // opt-in derived draft head (MTP draft contexts only), built by mtp_draft_head_init()
     mutable std::unique_ptr<llama_mtp_draft_head> mtp_draft_head;
+    // opt-in device copy of token-embedding rows for chained MTP drafts, built by mtp_chain_init()
+    mutable std::unique_ptr<llama_mtp_chain_table> mtp_chain_table;
 
     // NextN/MTP model-level projections
     struct ggml_tensor * nextn_proj_pre  = nullptr;
@@ -1069,6 +1086,9 @@ struct llama_model {
     // builds mtp_draft_head from the LLAMA_MTP_HEAD_* switches (no-op when none is set); backends: the context's
     // vocab_alt: the target model's vocabulary, used when this (draft) model carries none
     void mtp_draft_head_init(const std::vector<ggml_backend_ptr> & backends, const llama_vocab * vocab_alt) const;
+
+    // builds mtp_chain_table when LLAMA_MTP_CHAIN=1 (no-op otherwise)
+    void mtp_chain_init() const;
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 
