@@ -7,15 +7,19 @@
 #include "llama.h"
 #include "llama-cpp.h"
 #include "../src/llama-ext.h"
+#include "../ggml/src/ggml-backend-impl.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cinttypes>
+#include <cstdlib>
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <random>
 #include <regex>
@@ -1887,6 +1891,512 @@ static int test_kv_shift(const std::string & arch_filter, const size_t seed, con
     return n_failed == 0 ? 0 : 1;
 }
 
+//
+// --mtp-head-device: LLAMA_MTP_HEAD_DEVICE (B70-C48) off the box. Two fake GPU devices compute with the CPU backend but
+// own their buffers (not host buffers, and each device reads only its own), so the scheduler places every op by device
+// exactly as it does with two cards that cannot read each other's memory. The target's LM head sits on FAKE1 ("card
+// 3"), the MTP draft model on FAKE0 (the box's -devd SYCL1) and the draft head copies on FAKE0. Checked: the draft
+// context builds (before the fix: "switches ignored", then ggml_abort in the scheduler, as on the box), FAKE1 computes
+// nothing while the draft decodes (single step and chain), and the drafts (sampled tokens, candidates, logits) are
+// bit-identical to those of a reference draft context whose head is the LM head on FAKE1 (switch unset). Also: a bad
+// device name and a draft model left on the LM head's device fail the load instead of aborting.
+//
+
+// declared in llama-model.h (internal)
+const std::vector<std::pair<std::string, ggml_tensor *>> & llama_internal_get_tensor_map(const llama_model * model);
+
+namespace fakedev {
+
+struct device {
+    std::string                name;
+    ggml_backend_buffer_type   buft;
+    ggml_backend_device        dev;
+    std::atomic<int64_t>       n_graphs{0};
+    std::atomic<int64_t>       n_nodes{0};
+    std::vector<std::string>   nodes; // names of the computed nodes since the last reset (first 64)
+};
+
+struct buffer_ctx {
+    void * raw;
+    void * base;
+};
+
+struct backend_ctx {
+    device *       d;
+    ggml_backend_t cpu;
+};
+
+static std::vector<std::unique_ptr<device>> g_devs;
+static ggml_backend_reg                     g_reg;
+static ggml_backend_dev_t                   g_cpu_dev = nullptr;
+
+static ggml_guid_t guid() {
+    static ggml_guid g = { 0x6d, 0x74, 0x70, 0x2d, 0x68, 0x65, 0x61, 0x64, 0x2d, 0x64, 0x65, 0x76, 0x69, 0x63, 0x65, 0x00 };
+    return &g;
+}
+
+// buffer
+static void   buf_free(ggml_backend_buffer_t b) { auto * c = (buffer_ctx *) b->context; std::free(c->raw); delete c; }
+static void * buf_base(ggml_backend_buffer_t b) { return ((buffer_ctx *) b->context)->base; }
+static void   buf_memset(ggml_backend_buffer_t, ggml_tensor * t, uint8_t v, size_t off, size_t size) { memset((char *) t->data + off, v, size); }
+static void   buf_set(ggml_backend_buffer_t, ggml_tensor * t, const void * data, size_t off, size_t size) { memcpy((char *) t->data + off, data, size); }
+static void   buf_get(ggml_backend_buffer_t, const ggml_tensor * t, void * data, size_t off, size_t size) { memcpy(data, (const char *) t->data + off, size); }
+static bool   buf_cpy(ggml_backend_buffer_t, const ggml_tensor *, ggml_tensor *) { return false; }
+static void   buf_clear(ggml_backend_buffer_t b, uint8_t v) { memset(((buffer_ctx *) b->context)->base, v, b->size); }
+
+static const ggml_backend_buffer_i buf_iface = {
+    /* .free_buffer   = */ buf_free,
+    /* .get_base      = */ buf_base,
+    /* .init_tensor   = */ nullptr,
+    /* .memset_tensor = */ buf_memset,
+    /* .set_tensor    = */ buf_set,
+    /* .get_tensor    = */ buf_get,
+    /* .set_tensor_2d = */ nullptr,
+    /* .get_tensor_2d = */ nullptr,
+    /* .cpy_tensor    = */ buf_cpy,
+    /* .clear         = */ buf_clear,
+    /* .reset         = */ nullptr,
+    /* .set_tensor_n  = */ nullptr,
+    /* .get_tensor_n  = */ nullptr,
+    /* .cpy_tensor_n  = */ nullptr,
+};
+
+// buffer type: not host, so the CPU backend cannot read it and the other fake device neither
+static const char * buft_name(ggml_backend_buffer_type_t buft) { return ((device *) buft->context)->name.c_str(); }
+static ggml_backend_buffer_t buft_alloc(ggml_backend_buffer_type_t buft, size_t size) {
+    auto * c = new buffer_ctx;
+    c->raw  = std::malloc(size + 128);
+    c->base = (void *) (((uintptr_t) c->raw + 63) & ~(uintptr_t) 63);
+    return ggml_backend_buffer_init(buft, buf_iface, c, size);
+}
+static size_t buft_align(ggml_backend_buffer_type_t) { return 64; }
+static bool   buft_is_host(ggml_backend_buffer_type_t) { return false; }
+
+static const ggml_backend_buffer_type_i buft_iface = {
+    /* .get_name         = */ buft_name,
+    /* .alloc_buffer     = */ buft_alloc,
+    /* .alloc_buffer_n   = */ nullptr,
+    /* .get_alignment    = */ buft_align,
+    /* .get_max_size     = */ nullptr,
+    /* .get_alloc_size   = */ nullptr,
+    /* .get_alloc_size_n = */ nullptr,
+    /* .is_host          = */ buft_is_host,
+};
+
+// backend: counts what it computes, then computes it with a CPU backend
+static const char * be_name(ggml_backend_t be) { return ((backend_ctx *) be->context)->d->name.c_str(); }
+static void be_free(ggml_backend_t be) { auto * c = (backend_ctx *) be->context; ggml_backend_free(c->cpu); delete c; delete be; }
+static ggml_status be_compute(ggml_backend_t be, ggml_cgraph * gf) {
+    auto * c = (backend_ctx *) be->context;
+    c->d->n_graphs++;
+    c->d->n_nodes += ggml_graph_n_nodes(gf);
+    for (int i = 0; i < ggml_graph_n_nodes(gf) && c->d->nodes.size() < 64; ++i) {
+        c->d->nodes.push_back(ggml_graph_node(gf, i)->name);
+    }
+    return ggml_backend_graph_compute(c->cpu, gf);
+}
+
+static const ggml_backend_i be_iface = {
+    /* .get_name            = */ be_name,
+    /* .free                = */ be_free,
+    /* .set_tensor_async    = */ nullptr,
+    /* .get_tensor_async    = */ nullptr,
+    /* .set_tensor_2d_async = */ nullptr,
+    /* .get_tensor_2d_async = */ nullptr,
+    /* .cpy_tensor_async    = */ nullptr,
+    /* .synchronize         = */ nullptr,
+    /* .graph_plan_create   = */ nullptr,
+    /* .graph_plan_free     = */ nullptr,
+    /* .graph_plan_update   = */ nullptr,
+    /* .graph_plan_compute  = */ nullptr,
+    /* .graph_compute       = */ be_compute,
+    /* .event_record        = */ nullptr,
+    /* .event_wait          = */ nullptr,
+    /* .graph_optimize      = */ nullptr,
+};
+
+// device
+static device * dctx(ggml_backend_dev_t dev) { return (device *) dev->context; }
+static const char * dev_name(ggml_backend_dev_t dev) { return dctx(dev)->name.c_str(); }
+static const char * dev_desc(ggml_backend_dev_t dev) { return dctx(dev)->name.c_str(); }
+static void dev_memory(ggml_backend_dev_t, size_t * free, size_t * total) { *free = (size_t) 8 << 30; *total = (size_t) 8 << 30; }
+static enum ggml_backend_dev_type dev_type(ggml_backend_dev_t) { return GGML_BACKEND_DEVICE_TYPE_GPU; }
+static void dev_props(ggml_backend_dev_t dev, ggml_backend_dev_props * p) {
+    p->name        = dev_name(dev);
+    p->description = dev_desc(dev);
+    dev_memory(dev, &p->memory_free, &p->memory_total);
+    p->type        = GGML_BACKEND_DEVICE_TYPE_GPU;
+    p->device_id   = nullptr;
+    p->caps        = { false, false, false, false, false };
+}
+static ggml_backend_t dev_init(ggml_backend_dev_t dev, const char *) {
+    auto * c = new backend_ctx { dctx(dev), ggml_backend_dev_init(g_cpu_dev, nullptr) };
+    return new ggml_backend { guid(), be_iface, dev, c };
+}
+static ggml_backend_buffer_type_t dev_buft(ggml_backend_dev_t dev) { return &dctx(dev)->buft; }
+static bool dev_supports_op(ggml_backend_dev_t, const ggml_tensor * op) { return ggml_backend_dev_supports_op(g_cpu_dev, op); }
+static bool dev_supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) { return buft == &dctx(dev)->buft; }
+static bool dev_offload_op(ggml_backend_dev_t, const ggml_tensor *) { return false; }
+
+static const ggml_backend_device_i dev_iface = {
+    /* .get_name             = */ dev_name,
+    /* .get_description      = */ dev_desc,
+    /* .get_memory           = */ dev_memory,
+    /* .get_type             = */ dev_type,
+    /* .get_props            = */ dev_props,
+    /* .init_backend         = */ dev_init,
+    /* .get_buffer_type      = */ dev_buft,
+    /* .get_host_buffer_type = */ nullptr,
+    /* .buffer_from_host_ptr = */ nullptr,
+    /* .supports_op          = */ dev_supports_op,
+    /* .supports_buft        = */ dev_supports_buft,
+    /* .offload_op           = */ dev_offload_op,
+    /* .event_new            = */ nullptr,
+    /* .event_free           = */ nullptr,
+    /* .event_synchronize    = */ nullptr,
+};
+
+static const char *       reg_name(ggml_backend_reg_t) { return "FAKE"; }
+static size_t             reg_count(ggml_backend_reg_t) { return g_devs.size(); }
+static ggml_backend_dev_t reg_get(ggml_backend_reg_t, size_t i) { return &g_devs.at(i)->dev; }
+static void *             reg_proc(ggml_backend_reg_t, const char *) { return nullptr; }
+
+static const ggml_backend_reg_i reg_iface = { reg_name, reg_count, reg_get, reg_proc };
+
+// registers FAKE0 .. FAKE<n-1> as GPU devices (once per process)
+static std::vector<ggml_backend_dev_t> register_devices(int n) {
+    g_cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    GGML_ASSERT(g_cpu_dev != nullptr);
+    g_reg = { GGML_BACKEND_API_VERSION, reg_iface, nullptr };
+    std::vector<ggml_backend_dev_t> ret;
+    for (int i = 0; i < n; ++i) {
+        auto d = std::make_unique<device>();
+        d->name = "FAKE" + std::to_string(i);
+        d->buft = { buft_iface, nullptr, d.get() };
+        d->dev  = { dev_iface, &g_reg, d.get() };
+        d->buft.device = &d->dev;
+        g_devs.push_back(std::move(d));
+    }
+    for (auto & d : g_devs) {
+        ggml_backend_device_register(&d->dev);
+        ret.push_back(&d->dev);
+    }
+    return ret;
+}
+
+static void reset_counts() {
+    for (auto & d : g_devs) {
+        d->n_graphs = 0;
+        d->n_nodes  = 0;
+        d->nodes.clear();
+    }
+}
+
+} // namespace fakedev
+
+static void mtp_hd_setenv(const char * name, const char * value) {
+#ifdef _WIN32
+    _putenv_s(name, value ? value : "");
+#else
+    if (value) {
+        setenv(name, value, 1);
+    } else {
+        unsetenv(name);
+    }
+#endif
+}
+
+// writes the model's tensors whose name passes keep() and the KV of meta (+ extra_kv) to a GGUF file
+static void mtp_hd_write_gguf(const llama_model * model, const gguf_context * meta, const std::string & path,
+        const std::function<bool(const std::string &)> & keep, const std::function<void(gguf_context *)> & extra_kv) {
+    gguf_context_ptr out(gguf_init_empty());
+    gguf_set_kv(out.get(), meta);
+    extra_kv(out.get());
+    for (const auto & [name, t] : llama_internal_get_tensor_map(model)) {
+        if (keep(name)) {
+            GGML_ASSERT(t->buffer && ggml_backend_buffer_is_host(t->buffer));
+            gguf_add_tensor(out.get(), t);
+        }
+    }
+    if (!gguf_write_to_file(out.get(), path.c_str(), false)) {
+        throw std::runtime_error("cannot write " + path);
+    }
+}
+
+struct mtp_hd_draft_result {
+    bool                     ok = false;
+    std::vector<llama_token> tok;    // sampled token per output
+    std::vector<llama_token> cand;   // candidates per output (concatenated)
+    std::vector<float>       logits; // candidate logits per output (concatenated)
+    int64_t                  graphs[2] = {0, 0}; // graphs computed per fake device during the draft decodes
+    std::vector<std::string> nodes1;             // nodes computed on FAKE1 during the draft decodes
+};
+
+// loads the draft-only file on devs_dft, creates the MTP draft context against ctx_tgt, and runs one single-step
+// draft decode and one 3-step chained draft decode, both with a backend sampler (top-k 10, as the server's drafter)
+static mtp_hd_draft_result mtp_hd_run_draft(const std::string & path_dft, llama_model * model_tgt, llama_context * ctx_tgt,
+        const std::vector<ggml_backend_dev_t> & devs_dft, uint32_t n_embd_out, uint32_t n_vocab, size_t seed) {
+    mtp_hd_draft_result r;
+
+    llama_model_params mp = llama_model_default_params();
+    std::vector<ggml_backend_dev_t> devs = devs_dft;
+    devs.push_back(nullptr);
+    mp.devices          = devs.data();
+    mp.n_gpu_layers     = 999;
+    mp.split_mode       = LLAMA_SPLIT_MODE_LAYER;
+    mp.load_mtp         = true;
+    mp.model_shared     = model_tgt;
+    mp.progress_callback = silent_model_load_progress;
+    llama_model_ptr model_dft(llama_model_load_from_file(path_dft.c_str(), mp));
+    if (!model_dft) {
+        throw std::runtime_error("cannot load the draft model");
+    }
+
+    llama_context_params cp = llama_context_default_params();
+    cp.n_ctx                 = 256;
+    cp.n_batch               = 64;
+    cp.n_ubatch              = 64;
+    cp.n_seq_max             = 1;
+    cp.n_threads             = 2;
+    cp.n_threads_batch       = 2;
+    cp.ctx_type              = LLAMA_CONTEXT_TYPE_MTP;
+    cp.ctx_other             = ctx_tgt;
+    cp.n_rs_seq              = 0;
+    cp.n_outputs_max         = 3;
+    cp.n_outputs_max_per_seq = 3;
+    llama_context_ptr ctx(llama_init_from_model(model_dft.get(), cp));
+    if (!ctx) {
+        return r; // ok = false: the load was refused
+    }
+
+    llama_sampler * chain = llama_sampler_chain_init(llama_sampler_chain_default_params());
+    llama_sampler_chain_add(chain, llama_sampler_init_top_k(10));
+    if (!llama_set_sampler(ctx.get(), 0, chain)) {
+        llama_sampler_free(chain);
+        throw std::runtime_error("backend sampler refused");
+    }
+    llama_set_embeddings_nextn(ctx.get(), true, true);
+
+    std::mt19937 rng(seed);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::vector<float> h(n_embd_out);
+    for (auto & v : h) {
+        v = nd(rng);
+    }
+    const llama_token t0 = (llama_token) (seed % n_vocab);
+
+    auto collect = [&](int32_t n_out) {
+        for (int32_t i = 0; i < n_out; ++i) {
+            r.tok.push_back(llama_get_sampled_token_ith(ctx.get(), i));
+            const uint32_t nc = llama_get_sampled_candidates_count_ith(ctx.get(), i);
+            const llama_token * c = llama_get_sampled_candidates_ith(ctx.get(), i);
+            const uint32_t nl = llama_get_sampled_logits_count_ith(ctx.get(), i);
+            const float * l = llama_get_sampled_logits_ith(ctx.get(), i);
+            for (uint32_t k = 0; c && k < nc; ++k) {
+                r.cand.push_back(c[k]);
+            }
+            for (uint32_t k = 0; l && k < nl; ++k) {
+                r.logits.push_back(l[k]);
+            }
+        }
+    };
+
+    fakedev::reset_counts();
+    {
+        // single step: the draft decode of the server's step loop (token + the target's hidden row from the host)
+        common_batch batch(ctx.get());
+        const int32_t idx = batch.add(t0, 0, 0, true);
+        batch.set_embd_state(idx, { h.data(), 1, (size_t) n_embd_out });
+        if (llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+            throw std::runtime_error("draft decode failed");
+        }
+        collect(1);
+    }
+    {
+        // chained draft (LLAMA_MTP_CHAIN=1): 3 steps in one graph, steps 1..2 embedded from the device table
+        llama_memory_seq_rm(llama_get_memory(ctx.get()), 0, -1, -1);
+        if (!llama_set_mtp_chain(ctx.get(), 3)) {
+            throw std::runtime_error("llama_set_mtp_chain refused");
+        }
+        common_batch batch(ctx.get());
+        for (int t = 0; t < 3; ++t) {
+            const int32_t idx = batch.add(t0, t, 0, true);
+            batch.set_embd_state(idx, { h.data(), 1, (size_t) n_embd_out });
+        }
+        const int32_t rc = llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get());
+        llama_set_mtp_chain(ctx.get(), 0);
+        if (rc != 0) {
+            throw std::runtime_error("chained draft decode failed");
+        }
+        collect(3);
+    }
+    llama_synchronize(ctx.get());
+    r.graphs[0] = fakedev::g_devs[0]->n_graphs;
+    r.graphs[1] = fakedev::g_devs[1]->n_graphs;
+    r.nodes1    = fakedev::g_devs[1]->nodes;
+
+    llama_set_sampler(ctx.get(), 0, nullptr);
+    ctx.reset();
+    llama_sampler_free(chain);
+    r.ok = true;
+    return r;
+}
+
+static int test_mtp_head_device(const size_t seed, const int verbosity) {
+    struct user_data_t {
+        struct {
+            ggml_log_callback callback;
+            void * user_data;
+        } log_old;
+        int verbosity;
+        user_data_t(int verbosity) : verbosity(verbosity) {
+            llama_log_get(&log_old.callback, &log_old.user_data);
+        }
+    };
+    user_data_t ud(verbosity);
+    llama_log_set([](ggml_log_level level, const char * text, void * user_data) {
+        const user_data_t * ud = (const user_data_t *) user_data;
+        if (common_log_get_verbosity(level) <= ud->verbosity) {
+            ud->log_old.callback(level, text, ud->log_old.user_data);
+        }
+    }, &ud);
+
+    const std::vector<ggml_backend_dev_t> fake = fakedev::register_devices(2);
+
+    // the production switches of the 3 x Arc Pro B70 system, scaled down: hq2 copy of every row, K 64 re-score (64 of 128 rows here),
+    // windowed draft (dense MTP block), chained drafts with a device embedding table
+    mtp_hd_setenv("LLAMA_MTP_HEAD_SHORTLIST", "all");
+    mtp_hd_setenv("LLAMA_MTP_HEAD_TYPE",      "hq2");
+    mtp_hd_setenv("LLAMA_MTP_DRAFT_WINDOW",   "64");
+    mtp_hd_setenv("LLAMA_MTP_CHAIN",          "1");
+    mtp_hd_setenv("LLAMA_MTP_CHAIN_EMB",      "all");
+    mtp_hd_setenv("LLAMA_MTP_HEAD_DEVICE",    nullptr);
+
+    // a qwen4exp model with one MTP block (dense: compress ratio 0, as the shared-embedding exports), no PLE
+    const llm_arch arch = LLM_ARCH_QWEN4EXP;
+    gguf_context_ptr meta = get_gguf_ctx(arch, true);
+    kv_writer ms(arch, meta.get());
+    const std::string kv_blocks = llama_arch_kv_name(arch, LLM_KV_BLOCK_COUNT);
+    const uint32_t n_trunk = gguf_get_val_u32(meta.get(), gguf_find_key(meta.get(), kv_blocks.c_str()));
+    ms.add_kv(LLM_KV_BLOCK_COUNT, n_trunk + 1);
+    ms.add_kv(LLM_KV_NEXTN_PREDICT_LAYERS, uint32_t(1));
+    {
+        std::vector<uint32_t> ratios(n_trunk, 4);
+        ratios.push_back(0);
+        ms.add_kv(LLM_KV_ATTENTION_COMPRESS_RATIOS, ratios);
+    }
+    gguf_remove_key(meta.get(), llama_arch_kv_name(arch, LLM_KV_PLE_LAYERS).c_str());
+
+    const std::string path_tgt = get_tmp_gguf_path();
+    const std::string path_dft = get_tmp_gguf_path();
+    const std::string mtp_prefix = "blk." + std::to_string(n_trunk) + ".";
+    {
+        tensor_data_params tp = { seed, 0.1f };
+        llama_model_params mp = llama_model_default_params();
+        mp.progress_callback = silent_model_load_progress;
+        mp.load_mtp = true;
+        std::vector<ggml_backend_dev_t> none = { nullptr };
+        mp.devices = none.data();
+        llama_model_ptr full(llama_model_init_from_user(meta.get(), set_tensor_data, &tp, mp));
+        if (!full) {
+            throw std::runtime_error("cannot build the random qwen4exp model");
+        }
+        // the target: every tensor; the draft: the MTP block alone, borrowing token_embd and output from the target
+        mtp_hd_write_gguf(full.get(), meta.get(), path_tgt, [](const std::string &) { return true; }, [](gguf_context *) {});
+        mtp_hd_write_gguf(full.get(), meta.get(), path_dft,
+                [&](const std::string & n) { return n.rfind(mtp_prefix, 0) == 0; },
+                [&](gguf_context * g) {
+                    gguf_set_val_bool(g, llama_arch_kv_name(arch, LLM_KV_NEXTN_SHARED_TARGET_TENSORS).c_str(), true);
+                });
+    }
+
+    // the target on both fake cards: its LM head lands on FAKE1 (the box's card 3)
+    llama_model_params mp = llama_model_default_params();
+    std::vector<ggml_backend_dev_t> devs_tgt = { fake[0], fake[1], nullptr };
+    mp.devices           = devs_tgt.data();
+    mp.n_gpu_layers      = 999;
+    mp.split_mode        = LLAMA_SPLIT_MODE_LAYER;
+    mp.load_mtp          = true; // the file has the MTP block too (the target's own draft context is not used here)
+    mp.progress_callback = silent_model_load_progress;
+    llama_model_ptr model_tgt(llama_model_load_from_file(path_tgt.c_str(), mp));
+    if (!model_tgt) {
+        throw std::runtime_error("cannot load the target model");
+    }
+    llama_context_params cp = llama_context_default_params();
+    cp.n_ctx     = 256;
+    cp.n_ubatch  = 64;
+    cp.n_seq_max = 1;
+    cp.n_threads = 2;
+    cp.n_threads_batch = 2;
+    llama_context_ptr ctx_tgt(llama_init_from_model(model_tgt.get(), cp));
+    if (!ctx_tgt) {
+        throw std::runtime_error("cannot create the target context");
+    }
+    const uint32_t n_embd_out = (uint32_t) llama_model_n_embd_out(model_tgt.get());
+    const uint32_t n_vocab    = (uint32_t) llama_vocab_n_tokens(llama_model_get_vocab(model_tgt.get()));
+
+    int n_fail = 0;
+    auto check = [&](bool ok, const char * what) {
+        printf("  %-100s %s\n", what, ok ? "OK" : "FAIL");
+        n_fail += ok ? 0 : 1;
+    };
+
+    printf("%s: qwen4exp, %u trunk layers + 1 MTP block, n_vocab %u, LM head on %s\n", __func__, n_trunk, n_vocab,
+            ggml_backend_dev_name(fake[1]));
+
+    // reference: switch unset, the draft model on both cards (its head = the LM head on FAKE1)
+    const mtp_hd_draft_result ref = mtp_hd_run_draft(path_dft, model_tgt.get(), ctx_tgt.get(), { fake[0], fake[1] }, n_embd_out, n_vocab, seed);
+    check(ref.ok, "reference (switch unset, draft on FAKE0+FAKE1): draft context builds and decodes");
+    check(ref.graphs[1] > 0, "reference: the draft head runs on FAKE1 (the LM head's device)");
+
+    // the box's arm A2: LLAMA_MTP_HEAD_DEVICE=FAKE0 with the draft model on FAKE0 alone (-devd)
+    mtp_hd_setenv("LLAMA_MTP_HEAD_DEVICE", ggml_backend_dev_name(fake[0]));
+    const mtp_hd_draft_result a2 = mtp_hd_run_draft(path_dft, model_tgt.get(), ctx_tgt.get(), { fake[0] }, n_embd_out, n_vocab, seed);
+    check(a2.ok, "LLAMA_MTP_HEAD_DEVICE=FAKE0, draft on FAKE0 (-devd): draft context builds and decodes");
+    check(a2.ok && a2.graphs[1] == 0, "  ... FAKE1 computes nothing during the single-step and the chained draft decode");
+    check(a2.ok && a2.graphs[0] > 0,  "  ... FAKE0 computes the draft");
+    if (a2.ok && a2.graphs[1] != 0) {
+        for (const auto & n : a2.nodes1) {
+            printf("    FAKE1 node: %s\n", n.c_str());
+        }
+    }
+    check(a2.ok && a2.tok == ref.tok && a2.tok.size() == 4, "  ... sampled draft tokens (1 step + 3 chained) equal the reference's");
+    check(a2.ok && a2.cand == ref.cand && !a2.cand.empty(), "  ... top-10 candidates equal the reference's");
+    check(a2.ok && a2.logits.size() == ref.logits.size() && !a2.logits.empty() &&
+            memcmp(a2.logits.data(), ref.logits.data(), a2.logits.size()*sizeof(float)) == 0,
+            "  ... candidate logits bit-identical to the reference's");
+
+    // the cheap arm: q4_0 copy of every row, no re-score: the copy is the draft graphs' full head
+    mtp_hd_setenv("LLAMA_MTP_HEAD_TYPE",   "q4_0");
+    mtp_hd_setenv("LLAMA_MTP_HEAD_DEVICE", nullptr);
+    const mtp_hd_draft_result ref_q4 = mtp_hd_run_draft(path_dft, model_tgt.get(), ctx_tgt.get(), { fake[0], fake[1] }, n_embd_out, n_vocab, seed);
+    mtp_hd_setenv("LLAMA_MTP_HEAD_DEVICE", ggml_backend_dev_name(fake[0]));
+    const mtp_hd_draft_result a3 = mtp_hd_run_draft(path_dft, model_tgt.get(), ctx_tgt.get(), { fake[0] }, n_embd_out, n_vocab, seed);
+    check(ref_q4.ok && a3.ok && a3.graphs[1] == 0 && a3.graphs[0] > 0, "q4_0 copy, no re-score: builds, FAKE1 computes nothing");
+    check(ref_q4.ok && a3.ok && a3.tok == ref_q4.tok && a3.cand == ref_q4.cand &&
+            a3.logits.size() == ref_q4.logits.size() && !a3.logits.empty() &&
+            memcmp(a3.logits.data(), ref_q4.logits.data(), a3.logits.size()*sizeof(float)) == 0,
+            "  ... drafts bit-identical to the same switches with the copy on FAKE1");
+    mtp_hd_setenv("LLAMA_MTP_HEAD_TYPE", "hq2");
+
+    // refusals: a draft model left on the LM head's device, and a device name that is not a GPU
+    const mtp_hd_draft_result bad1 = mtp_hd_run_draft(path_dft, model_tgt.get(), ctx_tgt.get(), { fake[0], fake[1] }, n_embd_out, n_vocab, seed);
+    check(!bad1.ok, "LLAMA_MTP_HEAD_DEVICE=FAKE0 with the MTP block on FAKE1 (no -devd): load refused, no abort");
+    mtp_hd_setenv("LLAMA_MTP_HEAD_DEVICE", "NOSUCHDEV");
+    const mtp_hd_draft_result bad2 = mtp_hd_run_draft(path_dft, model_tgt.get(), ctx_tgt.get(), { fake[0] }, n_embd_out, n_vocab, seed);
+    check(!bad2.ok, "LLAMA_MTP_HEAD_DEVICE=NOSUCHDEV: load refused, no abort");
+    mtp_hd_setenv("LLAMA_MTP_HEAD_DEVICE", nullptr);
+
+    ctx_tgt.reset();
+    model_tgt.reset();
+    std::filesystem::remove(path_tgt);
+    std::filesystem::remove(path_dft);
+
+    llama_log_set(ud.log_old.callback, ud.log_old.user_data);
+    printf("%s: %s (%d failed)\n", __func__, n_fail == 0 ? "OK" : "FAIL", n_fail);
+    return n_fail == 0 ? 0 : 1;
+}
+
 int main(int argc, char ** argv) {
     // init the logger at max verbosity. filter with a custom callback respecting the user-configure verbosity
     common_log_set_verbosity_thold(LOG_LEVEL_DEBUG);
@@ -1901,6 +2411,7 @@ int main(int argc, char ** argv) {
     std::string out;
     const char * target_backend = nullptr;
     bool kv_shift = false;
+    bool mtp_head_device = false;
 
     int verbosity = LOG_LEVEL_ERROR;
 
@@ -1970,6 +2481,8 @@ int main(int argc, char ** argv) {
             }
         } else if (strcmp(argv[i], "--kv-shift") == 0) {
             kv_shift = true;
+        } else if (strcmp(argv[i], "--mtp-head-device") == 0) {
+            mtp_head_device = true;
         } else {
             LOG_ERR("%s: unknown argument: %s\n", __func__, argv[i]);
             usage(argv);
@@ -1990,6 +2503,9 @@ int main(int argc, char ** argv) {
         }
         if (kv_shift) {
             return test_kv_shift(arch_filter, seed, stdev, verbosity);
+        }
+        if (mtp_head_device) {
+            return test_mtp_head_device(seed, verbosity);
         }
         return test_backends(arch_filter, seed, stdev, verbosity, target_backend);
     } catch (const std::exception & err) {

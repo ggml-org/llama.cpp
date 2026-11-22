@@ -28,6 +28,7 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 
 //
 // llama_context
@@ -944,6 +945,7 @@ void llama_context::sched_reserve() {
     }
 
     sched_need_reserve = false;
+    mtp_hdev_log_pending = true; // LLAMA_MTP_HEAD_DEVICE: graph_reserve logs where the first graph's weights are
 
     LLAMA_LOG_INFO("%s: reserving ...\n", __func__);
 
@@ -1118,6 +1120,19 @@ void llama_context::sched_reserve() {
                 val(n_splits_pp, n_splits_tg).c_str(),
                 val(n_inputs_pp, n_inputs_tg).c_str(),
                 val(n_input_tensors_pp, n_input_tensors_tg).c_str());
+
+        // LLAMA_MTP_HEAD_DEVICE: the draft context's backends and splits (WARN: the server hides INFO lines). With the
+        // draft model on the head device (-devd) the backends are that device + CPU, and 2 splits = no other device
+        if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && model.mtp_draft_head && model.mtp_draft_head->dev != nullptr) {
+            std::string names;
+            for (ggml_backend_t b : backend_ptrs) {
+                names += names.empty() ? "" : ", ";
+                names += ggml_backend_name(b);
+            }
+            LLAMA_LOG_WARN("%s: LLAMA_MTP_HEAD_DEVICE: draft context backends %s, graph splits %s (%s)\n", __func__,
+                    names.c_str(), val(n_splits_pp, n_splits_tg).c_str(),
+                    sampling.samplers.empty() ? "before the backend samplers" : "with the backend samplers");
+        }
     }
 
     const int64_t t_end_us = ggml_time_us();
@@ -3800,6 +3815,71 @@ static void ubatch_prepare_reserve(
     }
 }
 
+// LLAMA_MTP_HEAD_DEVICE (draft head copies on another device than the LM head, see llama_model::mtp_draft_head_init):
+// every tensor with a buffer that a draft graph reads must be on a device this context has a backend for, else the
+// scheduler aborts ("pre-allocated tensor ... in a buffer ... that cannot run the operation"); and no weight may sit on
+// the LM head's device, else its op runs there (a hop per draft step). Throws with the tensor named instead of either.
+// Returns one line on where the graph's weights are, for the load log.
+static std::string llama_mtp_head_device_check(ggml_cgraph * gf, const std::vector<ggml_backend_t> & backends,
+        const llama_mtp_draft_head & dh) {
+    std::unordered_set<const ggml_tensor *> seen;
+    std::map<std::string, std::pair<int, size_t>> per_dev; // device name -> weight tensors, bytes
+    std::string on_head;
+    auto visit = [&](const ggml_tensor * t) {
+        if (t == nullptr || !seen.insert(t).second) {
+            return;
+        }
+        const ggml_tensor * base = t->view_src != nullptr ? t->view_src : t;
+        ggml_backend_buffer_t buf = base->buffer;
+        if (buf == nullptr) {
+            return; // a compute tensor: the scheduler places it
+        }
+        ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(buf);
+        bool readable = false;
+        for (ggml_backend_t b : backends) {
+            if (ggml_backend_supports_buft(b, buft)) {
+                readable = true;
+                break;
+            }
+        }
+        ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+        const char * dev_name = ggml_backend_buffer_is_host(buf) || dev == nullptr ? "host" : ggml_backend_dev_name(dev);
+        if (!readable) {
+            throw std::runtime_error(format("LLAMA_MTP_HEAD_DEVICE: a draft graph reads '%s' (%.1f MiB, buffer %s on %s), "
+                    "and the draft context has no backend for that device: the scheduler would abort; load refused",
+                    base->name, ggml_nbytes(base) / 1048576.0, ggml_backend_buffer_name(buf), dev_name));
+        }
+        if (ggml_backend_buffer_get_usage(buf) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+            return; // KV cache, inputs, samplers' state: on this context's own devices
+        }
+        auto & e = per_dev[dev_name];
+        e.first  += 1;
+        e.second += ggml_nbytes(base);
+        if (dev != nullptr && dev == dh.dev_head && !ggml_backend_buffer_is_host(buf)) {
+            on_head += on_head.empty() ? "" : ", ";
+            on_head += base->name;
+        }
+    };
+    for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+        ggml_tensor * node = ggml_graph_node(gf, i);
+        visit(node);
+        for (int j = 0; j < GGML_MAX_SRC; ++j) {
+            visit(node->src[j]);
+        }
+    }
+    if (!on_head.empty()) {
+        throw std::runtime_error(format("LLAMA_MTP_HEAD_DEVICE: a draft graph reads weights on %s, the LM head's device "
+                "(%s): their ops would run there every draft step; pass -devd %s so that the draft model sits on the "
+                "draft head's device; load refused", ggml_backend_dev_name(dh.dev_head), on_head.c_str(),
+                ggml_backend_dev_name(dh.dev)));
+    }
+    std::string txt;
+    for (const auto & [name, e] : per_dev) {
+        txt += format("%s%s %d (%.1f MiB)", txt.empty() ? "" : ", ", name.c_str(), e.first, e.second / 1048576.0);
+    }
+    return txt;
+}
+
 ggml_cgraph * llama_context::graph_reserve(
         uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only, size_t * sizes) {
     LLAMA_LOG_DEBUG("%s: reserving a graph for ubatch with n_tokens = %4u, n_seqs = %2u, n_outputs = %4u\n", __func__, n_tokens, n_seqs, n_outputs);
@@ -3845,6 +3925,18 @@ ggml_cgraph * llama_context::graph_reserve(
 
     this->n_input_tensors = llama_graph_n_input_tensors(gf);
     this->n_outputs = save_n_outputs;
+
+    // LLAMA_MTP_HEAD_DEVICE: before the scheduler sees the graph (it aborts on a tensor no backend can read)
+    if (gf && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && model.mtp_draft_head && model.mtp_draft_head->dev != nullptr) {
+        const std::string where = llama_mtp_head_device_check(gf, backend_ptrs, *model.mtp_draft_head);
+        if (mtp_hdev_log_pending) {
+            mtp_hdev_log_pending = false;
+            LLAMA_LOG_WARN("%s: LLAMA_MTP_HEAD_DEVICE: draft graph (%u tokens, %u outputs, %s) reads weights on: %s; none on %s "
+                    "(the LM head's device)\n", __func__, n_tokens, n_outputs,
+                    sampling.samplers.empty() ? "no backend samplers yet: full head copy" : "backend samplers: draft head copy",
+                    where.c_str(), ggml_backend_dev_name(model.mtp_draft_head->dev_head));
+        }
+    }
 
     // initialize scheduler with the specified graph
     if (split_only) {

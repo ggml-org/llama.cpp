@@ -458,6 +458,7 @@ private:
     ggml_status graph_compute_lockstep(bool batched);
 
     bool sched_need_reserve = true;
+    bool mtp_hdev_log_pending = false; // LLAMA_MTP_HEAD_DEVICE: log the next reserve graph's weight placement
 
     // whether the reserve graph has a logits tensor, set in sched_reserve()
     // true until then, because the first output_reserve() runs before any graph is reserved

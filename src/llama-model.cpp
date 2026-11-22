@@ -2659,7 +2659,8 @@ static int32_t mtp_head_env_int(const char * name, int32_t def) {
 
 // LLAMA_MTP_HEAD_DEVICE=<device name> (opt-in, unset = as before): the device that holds the MTP draft head copy, its
 // re-score copy and the chain table, instead of the LM head's device. Meant for a draft model placed on another card
-// with -devd (the draft lane then runs on that card's queue). nullptr = unset, unknown, or the LM head's own device.
+// with -devd (the draft lane then runs on that card's queue). nullptr = unset or the LM head's own device; a name that
+// is not a GPU device fails the load (the switch cannot be honoured, as in mtp_draft_head_init)
 static ggml_backend_dev_t mtp_head_device_override(const ggml_tensor * output, const char * fn) {
     const char * e = getenv("LLAMA_MTP_HEAD_DEVICE");
     if (e == nullptr || *e == 0) {
@@ -2682,8 +2683,8 @@ static ggml_backend_dev_t mtp_head_device_override(const ggml_tensor * output, c
         }
     }
     if (dev == nullptr || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
-        LLAMA_LOG_WARN("%s: LLAMA_MTP_HEAD_DEVICE=%s is not a GPU device, kept on the LM head's device\n", fn, e);
-        return nullptr;
+        throw std::runtime_error(format("%s: LLAMA_MTP_HEAD_DEVICE=%s is not a GPU device of this build "
+                "(e.g. SYCL0, SYCL1, ...): the switch cannot be honoured, load refused", fn, e));
     }
     if (output != nullptr && output->buffer != nullptr &&
         ggml_backend_buft_get_device(ggml_backend_buffer_get_type(output->buffer)) == dev) {
@@ -2835,16 +2836,30 @@ void llama_model::mtp_draft_head_init(const std::vector<ggml_backend_ptr> & back
     if (no_alloc()) {
         return; // a memory-measuring load (--fit): no data to copy
     }
+
+    // LLAMA_MTP_HEAD_DEVICE set: a switch that cannot be honoured fails the load. Ignoring it would leave the draft
+    // graphs reading the LM head on a device the draft context may have no backend for (3 x Arc Pro B70 system, 22 Nov 2026, with
+    // -devd SYCL1: "switches ignored", then ggml_abort in the scheduler), or on the card the switch is meant to free.
+    const bool hdev_set = e_hdev != nullptr && *e_hdev != 0;
+    bool       strict   = hdev_set; // after the device lookup: only when the copies really move
+    auto ignore = [&](const std::string & why) {
+        if (strict) {
+            throw std::runtime_error(format("%s: LLAMA_MTP_HEAD_DEVICE=%s cannot be honoured: %s; load refused "
+                    "(unset LLAMA_MTP_HEAD_DEVICE and -devd to run as before)", fn, e_hdev, why.c_str()));
+        }
+        LLAMA_LOG_WARN("%s: %s, draft head switches ignored\n", fn, why.c_str());
+    };
+
     if (output == nullptr || output->buffer == nullptr || output->data == nullptr) {
-        LLAMA_LOG_WARN("%s: no allocated LM head, draft head switches ignored\n", fn);
+        ignore("no allocated LM head");
         return;
     }
     if (output_s != nullptr || output_in_s != nullptr || output_b != nullptr) {
-        LLAMA_LOG_WARN("%s: the LM head has a scale or bias, draft head switches ignored\n", fn);
+        ignore("the LM head has a scale or bias");
         return;
     }
     if (ggml_n_dims(output) != 2) {
-        LLAMA_LOG_WARN("%s: the LM head is not 2-D, draft head switches ignored\n", fn);
+        ignore("the LM head is not 2-D");
         return;
     }
 
@@ -2854,7 +2869,16 @@ void llama_model::mtp_draft_head_init(const std::vector<ggml_backend_ptr> & back
     // LLAMA_MTP_HEAD_DEVICE: the copies live on another device than the LM head (nullptr = the head's device)
     ggml_backend_dev_t dev_o = mtp_head_device_override(output, fn);
     if (dev_o == nullptr && (e_list == nullptr || *e_list == 0) && (e_type == nullptr || *e_type == 0)) {
-        return; // only LLAMA_MTP_HEAD_DEVICE was set and it names the head's own device (or none): as before
+        if (hdev_set) {
+            LLAMA_LOG_WARN("%s: LLAMA_MTP_HEAD_DEVICE=%s is the LM head's own device: nothing to move\n", fn, e_hdev);
+        }
+        return; // only LLAMA_MTP_HEAD_DEVICE was set and it names the head's own device: as before
+    }
+    strict = dev_o != nullptr;
+    if (dev_o != nullptr && hdmd.rot.count(output) != 0) {
+        // the copies are plain matmul weights: a head that reads a Hadamard-rotated input would need the same rotation
+        ignore("the LM head is Hadamard-folded");
+        return;
     }
 
     ggml_type type = output->type;
@@ -2874,20 +2898,20 @@ void llama_model::mtp_draft_head_init(const std::vector<ggml_backend_ptr> & back
         } else if (strcmp(e_type, "same") == 0) {
             type = output->type;
         } else {
-            LLAMA_LOG_WARN("%s: LLAMA_MTP_HEAD_TYPE=%s not supported (q8_0, q4_0, q2_k, q3_k, hq2, same), draft head switches ignored\n", fn, e_type);
+            ignore(format("LLAMA_MTP_HEAD_TYPE=%s not supported (q8_0, q4_0, q2_k, q3_k, hq2, same)", e_type));
             return;
         }
     }
     if (hq2) {
         if (n_embd_h % 128 != 0) {
-            LLAMA_LOG_WARN("%s: hq2 needs n_embd %% 128 == 0 (n_embd %lld), draft head switches ignored\n", fn, (long long) n_embd_h);
+            ignore(format("hq2 needs n_embd %% 128 == 0 (n_embd %lld)", (long long) n_embd_h));
             return;
         }
     } else if (!ggml_is_quantized(type) && type != GGML_TYPE_F16 && type != GGML_TYPE_F32) {
-        LLAMA_LOG_WARN("%s: type %s not supported, draft head switches ignored\n", fn, ggml_type_name(type));
+        ignore(format("type %s not supported", ggml_type_name(type)));
         return;
     } else if (n_embd_h % ggml_blck_size(type) != 0 || ggml_quantize_requires_imatrix(type)) {
-        LLAMA_LOG_WARN("%s: type %s does not fit the head (n_embd %lld), draft head switches ignored\n", fn, ggml_type_name(type), (long long) n_embd_h);
+        ignore(format("type %s does not fit the head (n_embd %lld)", ggml_type_name(type), (long long) n_embd_h));
         return;
     }
 
@@ -2901,8 +2925,21 @@ void llama_model::mtp_draft_head_init(const std::vector<ggml_backend_ptr> & back
             break;
         }
     }
+    // LLAMA_MTP_HEAD_DEVICE with a draft model on another device (-devd): the draft context has no backend for the
+    // LM head's device (its backends are the draft model's devices, + CPU; llama_context only adds ctx_other's devices
+    // for the archs that set cparams.ctx_other, not for an MTP draft). The copies are read from the head once, here,
+    // through a backend of the head's device that lives only for this init; the draft graphs never read the head.
+    ggml_backend_ptr backend_tmp;
+    if (backend == nullptr && dev_o != nullptr && dev != nullptr) {
+        backend_tmp.reset(ggml_backend_dev_init(dev, nullptr));
+        backend = backend_tmp.get();
+        if (backend != nullptr) {
+            LLAMA_LOG_WARN("%s: LLAMA_MTP_HEAD_DEVICE=%s: the copies are read from the LM head on %s through a load-time "
+                    "backend (the draft context has none for %s)\n", fn, e_hdev, ggml_backend_dev_name(dev), ggml_backend_dev_name(dev));
+        }
+    }
     if (backend == nullptr) {
-        LLAMA_LOG_WARN("%s: no backend for the LM head's device, draft head switches ignored\n", fn);
+        ignore("no backend for the LM head's device");
         return;
     }
 
@@ -2935,7 +2972,7 @@ void llama_model::mtp_draft_head_init(const std::vector<ggml_backend_ptr> & back
             // start with a digit are skipped; LLAMA_MTP_HEAD_SHORTLIST_N caps how many lines are taken (in file order)
             std::ifstream f(e_list);
             if (!f) {
-                LLAMA_LOG_WARN("%s: cannot open LLAMA_MTP_HEAD_SHORTLIST=%s, draft head switches ignored\n", fn, e_list);
+                ignore(format("cannot open LLAMA_MTP_HEAD_SHORTLIST=%s", e_list));
                 return;
             }
             const int64_t cap = mtp_head_env_int("LLAMA_MTP_HEAD_SHORTLIST_N", 0);
@@ -3020,16 +3057,23 @@ void llama_model::mtp_draft_head_init(const std::vector<ggml_backend_ptr> & back
         }
         const bool rs_ok = type_rs == GGML_TYPE_F16 || type_rs == GGML_TYPE_F32 ||
                 (ggml_is_quantized(type_rs) && n_embd_h % ggml_blck_size(type_rs) == 0 && !ggml_quantize_requires_imatrix(type_rs));
-        if (dh->rescore > 0 && !rs_ok) {
-            LLAMA_LOG_WARN("%s: re-score type %s does not fit the head, draft head switches ignored\n", fn, ggml_type_name(type_rs));
+        // used by the re-score copy and by the full-head copy (with_fc below: no re-score and no full copy already)
+        if ((dh->rescore > 0 || !(all && !hq2)) && !rs_ok) {
+            ignore(format("re-score / full-head copy type %s does not fit the head", ggml_type_name(type_rs)));
             return;
         }
     }
     const bool with_rs = dev_o != nullptr && dh->rescore > 0;
+    // LLAMA_MTP_HEAD_DEVICE: every graph path that would read the LM head (a draft output without a backend sampler,
+    // the reserve graphs built before the samplers are set, LLAMA_MTP_HEAD_CHECK) reads a full head on dev_o instead
+    // (w_full), so that no draft graph node is left on the LM head's device. It is the re-score copy when there is one
+    // (all rows), else the copy itself when it holds every row in a matmul type, else one more full copy (type_rs).
+    const bool w_is_full = all && !hq2;
+    const bool with_fc   = dev_o != nullptr && !with_rs && !w_is_full;
 
     {
         ggml_init_params ip = {
-            /*.mem_size   =*/ 3*ggml_tensor_overhead(),
+            /*.mem_size   =*/ 4*ggml_tensor_overhead(),
             /*.mem_buffer =*/ nullptr,
             /*.no_alloc   =*/ true,
         };
@@ -3043,11 +3087,22 @@ void llama_model::mtp_draft_head_init(const std::vector<ggml_backend_ptr> & back
             dh->w_rs = ggml_new_tensor_2d(dh->ctx.get(), type_rs, n_embd_h, n_vocab_h);
             ggml_set_name(dh->w_rs, "mtp_head_rescore");
         }
+        ggml_tensor * w_fc = nullptr;
+        if (with_fc) {
+            w_fc = ggml_new_tensor_2d(dh->ctx.get(), type_rs, n_embd_h, n_vocab_h);
+            ggml_set_name(w_fc, "mtp_head_full");
+        }
+        if (dev_o != nullptr) {
+            dh->w_full   = with_rs ? dh->w_rs : with_fc ? w_fc : dh->w;
+            dh->dev      = dev_o;
+            dh->dev_head = dev;
+        }
         dh->buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(dh->ctx.get(), buft));
         if (!dh->buf) {
-            LLAMA_LOG_WARN("%s: cannot allocate %.1f MiB on %s, draft head switches ignored\n", fn,
-                    (ggml_nbytes(dh->w) + ggml_nbytes(dh->ids) + (dh->w_rs ? ggml_nbytes(dh->w_rs) : 0)) / 1048576.0,
-                    ggml_backend_buft_name(buft));
+            ignore(format("cannot allocate %.1f MiB on %s",
+                    (ggml_nbytes(dh->w) + ggml_nbytes(dh->ids) + (dh->w_rs ? ggml_nbytes(dh->w_rs) : 0) +
+                     (w_fc ? ggml_nbytes(w_fc) : 0)) / 1048576.0,
+                    ggml_backend_buft_name(buft)));
             return;
         }
         // weights: the scheduler runs the ops that read them on this device
@@ -3086,12 +3141,12 @@ void llama_model::mtp_draft_head_init(const std::vector<ggml_backend_ptr> & back
 
             ggml_backend_buffer_ptr gbuf(ggml_backend_alloc_ctx_tensors(gctx.get(), backend));
             if (!gbuf || rows->type != GGML_TYPE_F32) {
-                LLAMA_LOG_WARN("%s: cannot run the row copy, draft head switches ignored\n", fn);
+                ignore("cannot run the row copy");
                 return false;
             }
             ggml_backend_tensor_set(idx, row_ids.data() + r0, 0, ggml_nbytes(idx));
             if (ggml_backend_graph_compute(backend, gf) != GGML_STATUS_SUCCESS) {
-                LLAMA_LOG_WARN("%s: row copy failed, draft head switches ignored\n", fn);
+                ignore("row copy failed");
                 return false;
             }
             ggml_backend_synchronize(backend);
@@ -3129,14 +3184,14 @@ void llama_model::mtp_draft_head_init(const std::vector<ggml_backend_ptr> & back
     };
 
     if (!fill(dh->w, ids, hq2, type)) {
-        return;
+        return; // fill() reported it (and threw when LLAMA_MTP_HEAD_DEVICE moves the copies)
     }
-    if (with_rs) {
+    if (with_rs || with_fc) {
         std::vector<int32_t> all_ids((size_t) n_vocab_h);
         for (int64_t id = 0; id < n_vocab_h; ++id) {
             all_ids[(size_t) id] = (int32_t) id;
         }
-        if (!fill(dh->w_rs, all_ids, false, type_rs)) {
+        if (!fill(dh->w_full, all_ids, false, type_rs)) {
             return;
         }
     }
@@ -3147,9 +3202,16 @@ void llama_model::mtp_draft_head_init(const std::vector<ggml_backend_ptr> & back
             (ggml_nbytes(dh->w) + ggml_nbytes(dh->ids)) / 1048576.0, ggml_backend_buft_name(buft),
             dh->rescore, (int) dh->check, (ggml_time_us() - t0) / 1e6);
     if (dev_o != nullptr) {
-        char rs_txt[96] = "no re-score copy";
+        char rs_txt[160] = "";
         if (with_rs) {
-            snprintf(rs_txt, sizeof(rs_txt), "re-score copy %s %.1f MiB", ggml_type_name(type_rs), ggml_nbytes(dh->w_rs) / 1048576.0);
+            snprintf(rs_txt, sizeof(rs_txt), "re-score copy %s %.1f MiB (also the full head of the draft graphs)",
+                    ggml_type_name(type_rs), ggml_nbytes(dh->w_rs) / 1048576.0);
+        } else if (with_fc) {
+            snprintf(rs_txt, sizeof(rs_txt), "no re-score, full-head copy %s %.1f MiB for the draft graphs",
+                    ggml_type_name(type_rs), ggml_nbytes(dh->w_full) / 1048576.0);
+        } else {
+            snprintf(rs_txt, sizeof(rs_txt), "no re-score, the copy (every row, %s) is the full head of the draft graphs",
+                    ggml_type_name(type));
         }
         LLAMA_LOG_WARN("%s: LLAMA_MTP_HEAD_DEVICE=%s: draft head on %s (the LM head is on %s), %s, buffer %.1f MiB on %s "
                 "(not in the fit's model: reserve it with LLAMA_FIT_RESERVE_MIB, plus the chain table)\n",

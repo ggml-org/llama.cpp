@@ -752,9 +752,12 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
             use_dh = false;
         }
     }
+    // LLAMA_MTP_HEAD_DEVICE: the full head on the draft head's device (w_full), so no node reads the LM head's card;
+    // unset: the LM head itself, as before
+    ggml_tensor * head_full = dh != nullptr && dh->w_full != nullptr ? dh->w_full : model.output;
 
     if (!use_dh) {
-        cur = build_lora_mm(model.output, cur, model.output_s);
+        cur = build_lora_mm(head_full, cur, model.output_s);
         cb(cur, "result_output", -1);
         res->t_logits = cur;
         return;
@@ -796,7 +799,8 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
 
     if (dh->check) {
         // LLAMA_MTP_HEAD_CHECK=1: the full head as well (costs its full time), compared in llama_context
-        ggml_tensor * full = build_lora_mm(model.output, x, model.output_s);
+        // (LLAMA_MTP_HEAD_DEVICE: against w_full, bit-identical to the head with the default re-score type)
+        ggml_tensor * full = build_lora_mm(head_full, x, model.output_s);
         cb(full, "result_output_full", -1);
         res->t_head_chk_full = ggml_argmax(ctx0, full);
         ggml_set_output(res->t_head_chk_full);
@@ -861,6 +865,9 @@ void llama_model_qwen4exp::graph_mtp::build_mtp_chain(
         }
     }
 
+    // LLAMA_MTP_HEAD_DEVICE: the full head on the draft head's device (see graph_mtp), else the LM head
+    ggml_tensor * head_full = dh != nullptr && dh->w_full != nullptr ? dh->w_full : model.output;
+
     auto inp_pos = std::make_unique<llm_graph_input_mtp_chain_pos>(npe);
     inp_pos->pos = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, L*npe);
     ggml_set_input(inp_pos->pos);
@@ -919,7 +926,7 @@ void llama_model_qwen4exp::graph_mtp::build_mtp_chain(
         ggml_tensor * idr = nullptr; // i32 [rows] per-step ids (rescore), else nullptr
         ggml_tensor * fed = nullptr; // i32 [1]
         if (!use_dh) {
-            lg  = build_lora_mm(model.output, x, model.output_s);
+            lg  = build_lora_mm(head_full, x, model.output_s);
             fed = ggml_argmax(ctx0, lg);
         } else {
             ggml_tensor * ls = dh->hq2 ? ggml_head_scan2(ctx0, dh->w, x, dh->n_embd) : ggml_mul_mat(ctx0, dh->w, x);
