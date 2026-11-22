@@ -752,9 +752,12 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
             use_dh = false;
         }
     }
+    // LLAMA_MTP_HEAD_DEVICE: the full head on the draft head's device (w_full), so no node reads the LM head's card;
+    // unset: the LM head itself, as before
+    ggml_tensor * head_full = dh != nullptr && dh->w_full != nullptr ? dh->w_full : model.output;
 
     if (!use_dh) {
-        cur = build_lora_mm(model.output, cur, model.output_s);
+        cur = build_lora_mm(head_full, cur, model.output_s);
         cb(cur, "result_output", -1);
         res->t_logits = cur;
         return;
@@ -777,7 +780,9 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
         ggml_tensor * tk  = ggml_top_k(ctx0, ls, (int) K);                                                // i32 [K, n_out]
         ggml_tensor * vid = ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, dh->ids, 1, dh->n_rows),
                 ggml_reshape_1d(ctx0, tk, K*n_out));                                                     // i32 [1, K*n_out]
-        ggml_tensor * wr  = ggml_get_rows(ctx0, model.output, ggml_reshape_1d(ctx0, vid, K*n_out));      // f32 [n_embd, K*n_out]
+        // LLAMA_MTP_HEAD_DEVICE: the head's rows from the copy on the draft head's device (w_rs), else from the head
+        ggml_tensor * wsrc = dh->w_rs ? dh->w_rs : model.output;
+        ggml_tensor * wr  = ggml_get_rows(ctx0, wsrc, ggml_reshape_1d(ctx0, vid, K*n_out));              // f32 [n_embd, K*n_out]
         wr = ggml_reshape_3d(ctx0, wr, wr->ne[0], K, n_out);
         ggml_tensor * le  = ggml_mul_mat(ctx0, wr, ggml_reshape_3d(ctx0, x, x->ne[0], 1, n_out));       // [K, 1, n_out]
         if (dh->check) {
@@ -794,7 +799,8 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
 
     if (dh->check) {
         // LLAMA_MTP_HEAD_CHECK=1: the full head as well (costs its full time), compared in llama_context
-        ggml_tensor * full = build_lora_mm(model.output, x, model.output_s);
+        // (LLAMA_MTP_HEAD_DEVICE: against w_full, bit-identical to the head with the default re-score type)
+        ggml_tensor * full = build_lora_mm(head_full, x, model.output_s);
         cb(full, "result_output_full", -1);
         res->t_head_chk_full = ggml_argmax(ctx0, full);
         ggml_set_output(res->t_head_chk_full);
@@ -859,6 +865,9 @@ void llama_model_qwen4exp::graph_mtp::build_mtp_chain(
         }
     }
 
+    // LLAMA_MTP_HEAD_DEVICE: the full head on the draft head's device (see graph_mtp), else the LM head
+    ggml_tensor * head_full = dh != nullptr && dh->w_full != nullptr ? dh->w_full : model.output;
+
     auto inp_pos = std::make_unique<llm_graph_input_mtp_chain_pos>(npe);
     inp_pos->pos = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, L*npe);
     ggml_set_input(inp_pos->pos);
@@ -917,7 +926,7 @@ void llama_model_qwen4exp::graph_mtp::build_mtp_chain(
         ggml_tensor * idr = nullptr; // i32 [rows] per-step ids (rescore), else nullptr
         ggml_tensor * fed = nullptr; // i32 [1]
         if (!use_dh) {
-            lg  = build_lora_mm(model.output, x, model.output_s);
+            lg  = build_lora_mm(head_full, x, model.output_s);
             fed = ggml_argmax(ctx0, lg);
         } else {
             ggml_tensor * ls = dh->hq2 ? ggml_head_scan2(ctx0, dh->w, x, dh->n_embd) : ggml_mul_mat(ctx0, dh->w, x);
@@ -925,7 +934,8 @@ void llama_model_qwen4exp::graph_mtp::build_mtp_chain(
                 const int64_t K = dh->rescore;
                 ggml_tensor * tk  = ggml_top_k(ctx0, ls, (int) K);                                        // i32 [K, 1]
                 ggml_tensor * vid = ggml_get_rows(ctx0, ids2, ggml_reshape_1d(ctx0, tk, K));              // i32 [1, K]
-                ggml_tensor * wr  = ggml_get_rows(ctx0, model.output, ggml_reshape_1d(ctx0, vid, K));     // f32 [n_embd, K]
+                ggml_tensor * wr  = ggml_get_rows(ctx0, dh->w_rs ? dh->w_rs : model.output,
+                        ggml_reshape_1d(ctx0, vid, K));                                                   // f32 [n_embd, K]
                 lg  = ggml_mul_mat(ctx0, wr, x);                                                          // [K, 1]
                 idr = ggml_reshape_2d(ctx0, vid, K, 1);
                 fed = ggml_reshape_1d(ctx0, ggml_get_rows(ctx0, vid, ggml_argmax(ctx0, lg)), 1);         // vid [1, K] as rows of 1

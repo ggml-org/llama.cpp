@@ -2216,7 +2216,18 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         // (LLAMA_MTP_MERGE=1 defers host rows, so it keeps them on the host: the device-row path is not combined with it)
         // LLAMA_MTP_DEV_ROWS=0 keeps the hidden rows on the host (default: on the device, as upstream).
         // Ryzen AI Max+ APU, Radeon + Arc Pro B65 dense split, 18 Nov 2026: the device rows cost ~1.7 % of generation speed there.
-        static const bool dev_rows_env = [] { const char * e = getenv("LLAMA_MTP_DEV_ROWS"); return !e || atoi(e) != 0; }();
+        // LLAMA_MTP_HEAD_DEVICE (draft head + MTP block on another card than the target's LM head): the target's rows sit
+        // on the LM head's card, so by default the catch-up takes them from the host (as LLAMA_MTP_DEV_ROWS=0) instead of
+        // reading them across cards inside the draft graph; LLAMA_MTP_DEV_ROWS=1 still forces the device rows.
+        static const bool dev_rows_env = [] {
+            const char * e = getenv("LLAMA_MTP_DEV_ROWS");
+            const char * h = getenv("LLAMA_MTP_HEAD_DEVICE");
+            if (!e && h && *h) {
+                SPC_WRN("LLAMA_MTP_HEAD_DEVICE=%s: target hidden rows go through the host (LLAMA_MTP_DEV_ROWS=0 implied)\n", h);
+                return false;
+            }
+            return !e || atoi(e) != 0;
+        }();
         if (!is_mem_shared && !chain_heads && !merge_on && dev_rows_env) {
             dev_rows = llama_set_embeddings_nextn_dev(ctx_tgt, true) && llama_set_ctx_state_src(ctx_dft, ctx_tgt);
             if (!dev_rows) {
