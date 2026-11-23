@@ -16,6 +16,8 @@
 // returns true when the stats line is due, so that the caller can log the checkpoint stats too
 bool server_malloc_diag_on_release();
 void server_malloc_diag_after_evict();
+// arc/swap-restore: LLAMA_SRV_CACHE_LOG=1 (host-cache park / restore lines at info level)
+bool srv_cache_log_on();
 
 // what a cached prompt can give to a new prompt
 struct server_prompt_reuse {
