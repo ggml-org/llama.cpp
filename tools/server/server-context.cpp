@@ -692,11 +692,13 @@ struct server_slot {
         const auto d = [&](common_sampler_pf_field f) { return (long long) (c[f] - pf0[f]); };
         SLT_INF(*this, "sample prefilter rows: %lld sampled, %lld prefiltered (grammar live %lld, lazy grammar waiting %lld) | "
                 "full: sampler params %lld, grammar first %lld, budget forcing %lld, fallback %lld, other %lld | "
-                "grammar resamples after prefilter %lld, after full %lld (server-wide, target + draft)\n",
+                "grammar resamples after prefilter %lld, after full %lld | device lists used %lld, not used %lld "
+                "(server-wide, target + draft)\n",
                 d(COMMON_SAMPLER_PF_ROWS), d(COMMON_SAMPLER_PF_DONE), d(COMMON_SAMPLER_PF_DONE_GRAMMAR_LIVE),
                 d(COMMON_SAMPLER_PF_DONE_GRAMMAR_WAIT), d(COMMON_SAMPLER_PF_OFF_SAMPLER), d(COMMON_SAMPLER_PF_OFF_GRAMMAR_FIRST),
                 d(COMMON_SAMPLER_PF_OFF_FORCING), d(COMMON_SAMPLER_PF_FALLBACK), d(COMMON_SAMPLER_PF_OTHER),
-                d(COMMON_SAMPLER_PF_RESAMPLE_AFTER_PF), d(COMMON_SAMPLER_PF_RESAMPLE_OTHER));
+                d(COMMON_SAMPLER_PF_RESAMPLE_AFTER_PF), d(COMMON_SAMPLER_PF_RESAMPLE_OTHER),
+                d(COMMON_SAMPLER_PF_DONE_DEV), d(COMMON_SAMPLER_PF_DEV_FALLBACK));
     }
 
     void ht_begin() {

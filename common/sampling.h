@@ -140,6 +140,8 @@ enum common_sampler_pf_field {
     COMMON_SAMPLER_PF_OTHER,                 // backend-sampled rows
     COMMON_SAMPLER_PF_RESAMPLE_AFTER_PF,     // grammar rejections after a prefiltered row (resampled over the vocabulary)
     COMMON_SAMPLER_PF_RESAMPLE_OTHER,        // grammar rejections after a full row
+    COMMON_SAMPLER_PF_DONE_DEV,              // prefiltered rows taken from the cards' candidate lists (LLAMA_DEV_TOPK)
+    COMMON_SAMPLER_PF_DEV_FALLBACK,          // rows with a candidate list that could not be used (logits read back)
     COMMON_SAMPLER_PF_COUNT,
 };
 // false when the switch is not set

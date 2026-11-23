@@ -2710,3 +2710,43 @@ ggml_backend_t ggml_backend_meta_simple_backend(ggml_backend_t meta_backend, siz
     const ggml_backend_meta_context * backend_ctx = (const ggml_backend_meta_context *) meta_backend->context;
     return backend_ctx->backend_configs[index].backend;
 }
+
+// LLAMA_DEV_TOPK (arc/decode-step-2): see ggml-backend.h
+int ggml_backend_meta_rows_topk(ggml_backend_t backend, const struct ggml_tensor * tensor, int64_t nrows, int k, int cap,
+                                void ** outs, int max_parts) {
+    typedef bool (*rows_topk_t)(ggml_backend_t, const ggml_tensor *, int64_t, int, int, int64_t, void **);
+    if (backend == nullptr || !ggml_backend_is_meta(backend) || tensor == nullptr || tensor->buffer == nullptr ||
+            !ggml_backend_buffer_is_meta(tensor->buffer) || tensor->type != GGML_TYPE_F32 || !ggml_is_contiguous(tensor)) {
+        return 0;
+    }
+    const ggml_backend_meta_split_state split_state = ggml_backend_meta_get_split_state(tensor, /*assume_sync =*/ false);
+    if (split_state.axis != GGML_BACKEND_SPLIT_AXIS_0 || split_state.n_segments != 1 || split_state.nr[0] != 1) {
+        return 0;
+    }
+    const size_t n_backends = ggml_backend_meta_n_backends(backend);
+    if ((int) n_backends > max_parts) {
+        return 0;
+    }
+    int64_t col0 = 0;
+    int     n    = 0;
+    for (size_t j = 0; j < n_backends; j++) {
+        ggml_backend_t      simple_backend = ggml_backend_meta_simple_backend(backend, j);
+        const ggml_tensor * simple_tensor  = ggml_backend_meta_buffer_simple_tensor(tensor, j);
+        if (simple_tensor == nullptr || simple_tensor->ne[1] != tensor->ne[1]) {
+            return 0;
+        }
+        if (simple_tensor->ne[0] == 0) {
+            outs[n++] = nullptr; // an empty slice: no candidates
+            continue;
+        }
+        ggml_backend_dev_t dev = ggml_backend_get_device(simple_backend);
+        ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+        auto fn = reg ? (rows_topk_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_rows_topk") : nullptr;
+        if (fn == nullptr || !fn(simple_backend, simple_tensor, nrows, k, cap, col0, &outs[n])) {
+            return 0;
+        }
+        n++;
+        col0 += simple_tensor->ne[0];
+    }
+    return col0 == tensor->ne[0] ? n : 0;
+}

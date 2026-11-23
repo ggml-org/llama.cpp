@@ -14073,6 +14073,155 @@ bool ggml_backend_sycl_comm_allreduce_tensor(void * comm_ctx_v, struct ggml_tens
 catch (const sycl::exception &) { return false; }
 catch (...)                     { return false; }
 
+// LLAMA_DEV_TOPK (arc/decode-step-2, 23 Nov 2026): the candidates of each row of an F32 tensor on this device (one card's
+// slice of the logits). Per row, one work-group: maxima of chunks of >= 64 values, the kk-th largest chunk maximum thr
+// (bitonic sort in local memory), then every value >= thr is written as (value, col0 + column) into host memory.
+// Every value >= thr of the slice is listed (unless flags & 2), and at least kk values are >= thr (if kk <= chunks).
+// Row r of out: { int32 n, int32 flags (1 = a NaN in the row, 2 = more than cap values >= thr), float thr, int32 0 },
+// then cap x { float value, int32 id }. Enqueued on the backend's queue, valid after the backend synchronizes.
+// Returns false (nothing enqueued) when the tensor does not fit.
+static bool ggml_backend_sycl_rows_topk(ggml_backend_t backend, const ggml_tensor * t, int64_t nrows, int kk, int cap,
+                                        int64_t col0, void ** out) try {
+    constexpr int WG  = 512;
+    constexpr int NCH = 2048;
+    ggml_backend_sycl_context * sycl_ctx = (ggml_backend_sycl_context *) backend->context;
+    if (t == nullptr || t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t) || t->ne[1] < nrows || nrows <= 0 ||
+            kk <= 0 || cap <= 0 || t->buffer == nullptr || sycl_worker_get(sycl_ctx->device, false) != nullptr) {
+        return false;
+    }
+    const int64_t ne0 = t->ne[0];
+    const int64_t ch  = std::max<int64_t>(64, ((ne0 + NCH - 1) / NCH + 15) / 16 * 16);
+    const int     nch = (int) ((ne0 + ch - 1) / ch);
+    if (nch > NCH) {
+        return false;
+    }
+    kk = std::min(kk, nch);
+    const size_t stride = 16 + (size_t) cap * 8;
+    const size_t need   = stride * (size_t) nrows;
+
+    const queue_ptr stream = sycl_ctx->stream(sycl_ctx->device, 0);
+    struct topk_buf { void * p = nullptr; size_t size = 0; };
+    static std::mutex mtx;
+    static std::unordered_map<const void *, topk_buf> bufs; // per buffer of the tensor (one per context and card)
+    void * host = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(mtx);
+        topk_buf & b = bufs[(const void *) t->buffer];
+        if (b.size < need) {
+            if (b.p) {
+                stream->wait();
+                sycl::free(b.p, *stream);
+            }
+            b.p    = sycl::malloc_host(need, *stream);
+            b.size = b.p ? need : 0;
+        }
+        host = b.p;
+    }
+    if (host == nullptr) {
+        return false;
+    }
+
+    const char * data = (const char *) t->data;
+    const size_t nb1  = t->nb[1];
+    char *       base = (char *) host;
+    const int    k1   = kk;
+    const int    cap1 = cap;
+    stream->submit([&](sycl::handler & h) {
+        sycl::local_accessor<float, 1> cm(sycl::range<1>(NCH), h);
+        sycl::local_accessor<float, 1> srt(sycl::range<1>(NCH), h);
+        sycl::local_accessor<int, 1>   cnt(sycl::range<1>(2), h);
+        h.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) nrows * WG), sycl::range<1>(WG)), [=](sycl::nd_item<1> it) {
+            const int     r   = (int) it.get_group(0);
+            const int     tid = (int) it.get_local_id(0);
+            const float * x   = (const float *) (data + (size_t) r * nb1);
+            if (tid == 0) {
+                cnt[0] = 0;
+                cnt[1] = 0;
+            }
+            it.barrier(sycl::access::fence_space::local_space);
+            // chunk maxima: one sub-group per chunk, lanes read consecutive values
+            auto          sg   = it.get_sub_group();
+            const int     sgl  = (int) sg.get_local_linear_id();
+            const int     sgn  = (int) sg.get_local_linear_range();
+            const int     sgi  = (int) sg.get_group_linear_id();
+            const int     nsg  = (int) sg.get_group_linear_range();
+            int           nan  = 0;
+            for (int c = sgi; c < NCH; c += nsg) {
+                float m = -INFINITY;
+                if (c < nch) {
+                    const int64_t a = (int64_t) c * ch;
+                    const int64_t e = sycl::min(ne0, a + ch);
+                    for (int64_t i = a + sgl; i < e; i += sgn) {
+                        const float v = x[i];
+                        nan |= v != v;
+                        m = v > m ? v : m;
+                    }
+                }
+                m = sycl::reduce_over_group(sg, m, sycl::maximum<float>());
+                if (sgl == 0) {
+                    cm[c]  = m;
+                    srt[c] = m;
+                }
+            }
+            if (nan) {
+                sycl::atomic_ref<int, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
+                                 sycl::access::address_space::local_space>(cnt[1]).fetch_or(1);
+            }
+            it.barrier(sycl::access::fence_space::local_space);
+            // bitonic sort, descending
+            for (int k = 2; k <= NCH; k <<= 1) {
+                for (int j = k >> 1; j > 0; j >>= 1) {
+                    for (int i = tid; i < NCH; i += WG) {
+                        const int ixj = i ^ j;
+                        if (ixj > i) {
+                            const float a    = srt[i];
+                            const float b    = srt[ixj];
+                            const bool  desc = (i & k) == 0;
+                            if (desc ? a < b : a > b) {
+                                srt[i]   = b;
+                                srt[ixj] = a;
+                            }
+                        }
+                    }
+                    it.barrier(sycl::access::fence_space::local_space);
+                }
+            }
+            const float thr = srt[k1 - 1];
+            char * o = base + (size_t) r * (16 + (size_t) cap1 * 8);
+            for (int c = sgi; c < nch; c += nsg) {
+                if (!(cm[c] >= thr)) {
+                    continue;
+                }
+                const int64_t a = (int64_t) c * ch;
+                const int64_t e = sycl::min(ne0, a + ch);
+                for (int64_t i = a + sgl; i < e; i += sgn) {
+                    const float v = x[i];
+                    if (v >= thr) {
+                        const int p = sycl::atomic_ref<int, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
+                                                       sycl::access::address_space::local_space>(cnt[0]).fetch_add(1);
+                        if (p < cap1) {
+                            *(float *)   (o + 16 + (size_t) p * 8)     = v;
+                            *(int32_t *) (o + 16 + (size_t) p * 8 + 4) = (int32_t) (col0 + i);
+                        }
+                    }
+                }
+            }
+            it.barrier(sycl::access::fence_space::local_space);
+            if (tid == 0) {
+                const int n = cnt[0];
+                *(int32_t *) (o + 0)  = n;
+                *(int32_t *) (o + 4)  = cnt[1] | (n > cap1 ? 2 : 0);
+                *(float *)   (o + 8)  = thr;
+                *(int32_t *) (o + 12) = 0;
+            }
+        });
+    });
+    *out = host;
+    return true;
+}
+catch (const sycl::exception &) { return false; }
+catch (...)                     { return false; }
+
 static void *ggml_backend_sycl_reg_get_proc_address(ggml_backend_reg_t reg, const char *name) {
     GGML_UNUSED(reg);
 
@@ -14088,6 +14237,9 @@ static void *ggml_backend_sycl_reg_get_proc_address(ggml_backend_reg_t reg, cons
     }
     if (strcmp(name, "ggml_backend_get_host_waits") == 0) {
         return (void *) ggml_backend_sycl_get_host_waits;
+    }
+    if (strcmp(name, "ggml_backend_rows_topk") == 0) {
+        return (void *) ggml_backend_sycl_rows_topk;
     }
 
     if (strcmp(name, "ggml_backend_split_buffer_type") == 0) {
