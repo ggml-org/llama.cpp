@@ -1345,6 +1345,18 @@ extern "C" {
     // the logits). Synchronizes like llama_get_logits_ith.
     LLAMA_API llama_token llama_get_argmax_ith(struct llama_context * ctx, int32_t i);
 
+    // LLAMA_DEV_TOPK (arc/decode-step-2): k > 0: when the logits of a decode with all its outputs in one ubatch sit on a
+    // meta backend split along the vocabulary, each card lists its slice's candidates (at least k per card, see
+    // ggml_backend_meta_rows_topk) instead of the logits being read back; a row's logits are read back only when
+    // llama_get_logits_ith / llama_get_logits asks for them (one round trip). k = 0: off. Returns false if not possible.
+    LLAMA_API bool llama_set_logits_topk(struct llama_context * ctx, int32_t k);
+
+    // the candidates of output i (unordered, unique ids, raw logits): every token whose raw logit is >= *bound is among
+    // them. false = none for this row (no LLAMA_DEV_TOPK decode, a NaN in the row, too many ties): read the logits.
+    // Synchronizes like llama_get_logits_ith. The pointers are valid until the next decode.
+    LLAMA_API bool llama_get_logits_topk_ith(struct llama_context * ctx, int32_t i, int32_t * n, const int32_t ** ids,
+                                             const float ** vals, float * bound);
+
     //
     // backend sampling API [EXPERIMENTAL]
     // note: use only if the llama_context was created with at least one llama_sampler_seq_config

@@ -285,6 +285,14 @@ private:
     void ids_fetch_row(int64_t j);
     void ids_check();
 
+public:
+    // llama_set_logits_topk
+    bool set_logits_topk(int32_t k);
+    bool get_logits_topk_ith(int32_t i, int32_t * n, const int32_t ** ids, const float ** vals, float * bound);
+private:
+    void topk_fetch_full();   // read the last decode's logits back (all rows), placed after output_reorder
+    void topk_build();
+
     ggml_backend_t backend_from_dev(ggml_backend_dev_t dev) const;
 
     //
@@ -440,6 +448,23 @@ private:
     std::vector<uint8_t> ids_have;    // 1 = a code was read back for this row
     std::vector<int32_t> ids_dev_row; // >= 0: logits_dev row holding the logits, host copy not made yet; -1: on host
     std::vector<uint8_t> ids_used;    // 1 = logits handed out since the decode (LLAMA_HOST_TIMING_N_ROWS_USED)
+
+    // llama_set_logits_topk (LLAMA_DEV_TOPK): state of the last decode's rows when their candidates were listed on the cards
+    int32_t                topk_k     = 0;     // 0 = off
+    bool                   topk_live  = false; // the last decode listed candidates instead of reading the logits back
+    bool                   topk_full  = false; // its logits were read back later (all rows)
+    bool                   topk_built = false; // topk_ids / topk_vals / topk_bound built from the parts
+    int64_t                topk_nrows = 0;
+    int                    topk_nparts = 0;
+    void *                 topk_parts[16] = {};
+    ggml_tensor *          topk_t_logits = nullptr;
+    ggml_backend_t         topk_backend  = nullptr;
+    std::vector<int32_t>   topk_src;   // per output row after output_reorder: its row in the card results
+    std::vector<int32_t>   topk_off;   // per card result row: first candidate in topk_ids / topk_vals, -1 = none
+    std::vector<int32_t>   topk_cnt;
+    std::vector<float>     topk_bound;
+    std::vector<int32_t>   topk_ids;
+    std::vector<float>     topk_vals;
 
     // LLAMA_HOST_TIMING=1: marker recorded on the output device just before the logits read-back of each ubatch
     ggml_backend_event_ptr ev_ht_out;
