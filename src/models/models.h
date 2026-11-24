@@ -584,6 +584,12 @@ struct llama_model_qwen3 : public llama_model_base {
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
 };
 
+struct llama_model_aion : public llama_model_qwen3 {
+    llama_model_aion(const llama_model_params & params) : llama_model_qwen3(params) {}
+    void load_arch_hparams(llama_model_loader & ml) override;
+    llama_rope_params get_rope_params(const llama_cparams & cparams, int il) const override;
+};
+
 // Qwen3 with the decision head of vllm-sr Decision 2.0: one score per option
 struct llama_model_vllm_decision2 : public llama_model_qwen3 {
     llama_model_vllm_decision2(const struct llama_model_params & params) : llama_model_qwen3(params) {}
