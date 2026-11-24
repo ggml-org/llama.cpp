@@ -209,6 +209,27 @@ server_prompt_reuse server_prompt::get_reuse(int32_t n_prefix, bool has_new_toke
 // holds up to --ctx-checkpoints (32) of them, so they can outweigh the KV of a parked conversation. A parked
 // conversation that comes back with the same prefix restores its end state and needs none; one that diverges before
 // the oldest kept checkpoint is reprocessed from the nearest older point, as when the 32-checkpoint cap evicted it.
+// arc/swap-restore (23 Nov 2026): LLAMA_SRV_SAVE_KEEP=<fraction> (unset = 0.5 = release). A slot that a new task
+// would cut back to less than this fraction of its tokens is parked in the host prompt cache first. Claude Code
+// subagents share a ~11.4K-token start, so a young subagent (under ~23K tokens) displaced by another one kept >= 0.5
+// of itself, was cut without a save and read again from the shared start when it came back (15 Nov production log,
+// e.g. task 59317). 0.8 still leaves a rewritten tail of the same conversation (keep 0.9+) unsaved.
+static float srv_save_keep() {
+    static const float v = [] {
+        const char * e = getenv("LLAMA_SRV_SAVE_KEEP");
+        const float f = e ? (float) atof(e) : 0.5f;
+        return f > 0.0f && f <= 1.0f ? f : 0.5f;
+    }();
+    return v;
+}
+
+// arc/swap-restore: LLAMA_SRV_CACHE_LOG=1 logs each host-cache park and restore at info level (they are trace-only
+// otherwise, so a production log at -lv 3 cannot tell a restore from a re-read). Logging only.
+bool srv_cache_log_on() {
+    static const bool on = [] { const char * e = getenv("LLAMA_SRV_CACHE_LOG"); return e != nullptr && atoi(e) != 0; }();
+    return on;
+}
+
 static size_t srv_cache_ckpt_keep() {
     static const size_t v = [] { const char * e = getenv("LLAMA_SRV_CACHE_CKPT_KEEP"); return e && atoi(e) > 0 ? (size_t) atoi(e) : (size_t) 0; }();
     return v;
@@ -723,6 +744,11 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         states.erase(it_best);
 
         SRV_TRC("slot %d: prompt cache restore took %.2f ms\n", id_slot, (ggml_time_us() - t_start) / 1000.0);
+        if (srv_cache_log_on()) {
+            SRV_INF("slot %d: restored %d tokens from the host cache (lcp %d) in %.2f ms; cache now %zu prompts, %.1f MiB\n",
+                    id_slot, prompt.n_tokens(), lcp_best, (ggml_time_us() - t_start) / 1000.0, states.size(),
+                    size() / (1024.0 * 1024.0));
+        }
     }
 
     return true;
@@ -881,7 +907,12 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
             }
 
             // if we are about to lose a large portion of the existing context - save it in the prompt cache
-            if (f_keep < 0.5f) {
+            // (arc/swap-restore: the fraction is LLAMA_SRV_SAVE_KEEP, default 0.5)
+            if (f_keep < srv_save_keep()) {
+                if (f_keep >= 0.5f && srv_cache_log_on()) {
+                    SLT_INF(*ret, "slot keeps %.3f of its %zu tokens (< LLAMA_SRV_SAVE_KEEP %.2f): park it before it is cut\n",
+                            f_keep, ret->prompt->tokens.size(), srv_save_keep());
+                }
                 update_cache = true;
             }
 
