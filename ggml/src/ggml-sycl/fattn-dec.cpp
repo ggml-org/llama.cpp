@@ -309,15 +309,19 @@ static void fa_dec_launch(ggml_backend_sycl_context & ctx, ggml_tensor * dst, in
 //   V    each work-item owns 2 output dims, one 2-byte load per cell, all rows at once
 static constexpr int FA2_T  = 64;   // cells per tile
 
+// ginfo != nullptr (GGML_SYCL_FA_DEC_SEQ): the batch's tokens come in G_max token groups (a group = consecutive tokens
+// of one sequence, see fa_dec2_seq_groups): ginfo[0] = number of groups, ginfo[1 + g] = first token of group g,
+// ginfo[1 + G_max + g] = its token count; tiles_all then holds one live-tile list per group (stride n_live + 1, count at
+// [n_live]). Work-groups of group g read only the tiles its own rows see; part/meta get a leading group index.
 template <int NR, int FA2_WG, bool KQ4>
-static void fa_dec2_partial(const char * Q, size_t nbq1, size_t nbq2, const char * K, size_t nbk1, size_t nbk2,
-                            const char * V, size_t nbv1, size_t nbv2, const sycl::half * mask, size_t mask_s1,
+static void fa_dec2_partial(const char * Q_all, size_t nbq1, size_t nbq2, const char * K, size_t nbk1, size_t nbk2,
+                            const char * V, size_t nbv1, size_t nbv2, const sycl::half * mask_all, size_t mask_s1,
                             float * part, sycl::float2 * meta, int n_kv, int chunk, int n_split, int n_head_kv,
-                            const int32_t * tiles, int n_live,
-                            int gqa, int R, float scale, dpct::queue_ptr stream) {
+                            const int32_t * tiles_all, int n_live,
+                            int gqa, int R_all, float scale, dpct::queue_ptr stream,
+                            const int32_t * ginfo = nullptr, int G_max = 1) {
     static const bool skip_masked_env = [] { const char * e = getenv("GGML_SYCL_FA_SKIP_MASKED"); return !e || atoi(e) != 0; }();
     const bool        skip_masked     = skip_masked_env;  // a kernel may not read a dynamically initialized static
-    const int nq = (R + gqa - 1) / gqa;  // distinct mask rows (query tokens)
     constexpr int D   = 256;
     constexpr int NB  = D / 32;
     constexpr int SG  = 16;
@@ -332,9 +336,21 @@ static void fa_dec2_partial(const char * Q, size_t nbq1, size_t nbq2, const char
         sycl::local_accessor<float, 1> st_acc(sycl::range<1>(3 * NR), cgh);     // running max, sum, tile rescale
         sycl::local_accessor<int, 1>   qs_acc(sycl::range<1>(KQ4 ? NR * NB * 2 : 1), cgh);  // q4_0: Q code sums per half block
         cgh.parallel_for(
-            sycl::nd_range<2>(sycl::range<2>((size_t) n_head_kv, (size_t) n_split * FA2_WG), sycl::range<2>(1, FA2_WG)),
+            sycl::nd_range<2>(sycl::range<2>((size_t) n_head_kv * (ginfo ? G_max : 1), (size_t) n_split * FA2_WG),
+                              sycl::range<2>(1, FA2_WG)),
             [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(16)]] {
-                const int  hkv   = (int) it.get_group(0);
+                const int  g0    = (int) it.get_group(0);
+                const int  hkv   = ginfo ? g0 % n_head_kv : g0;
+                const int  grp   = ginfo ? g0 / n_head_kv : 0;
+                if (ginfo && grp >= ginfo[0]) {
+                    return;  // unused group slot: the whole work-group leaves before any barrier
+                }
+                const int          tq0   = ginfo ? ginfo[1 + grp] : 0;
+                const int          R     = ginfo ? ginfo[1 + G_max + grp] * gqa : R_all;
+                const int          nq    = (R + gqa - 1) / gqa;  // distinct mask rows (query tokens)
+                const char *       Q     = Q_all + (size_t) tq0 * nbq1;
+                const sycl::half * mask  = mask_all + (size_t) tq0 * mask_s1;
+                const int32_t *    tiles = ginfo ? tiles_all + (size_t) grp * (n_live + 1) : tiles_all;
                 const int  split = (int) it.get_group(1);
                 const int  tid   = (int) it.get_local_id(1);
                 const auto sg    = it.get_sub_group();
@@ -559,7 +575,7 @@ static void fa_dec2_partial(const char * Q, size_t nbq1, size_t nbq2, const char
                     sycl::group_barrier(it.get_group());
                 }
 
-                const size_t base = ((size_t) hkv * n_split + split) * NR;
+                const size_t base = ((size_t) (grp * n_head_kv + hkv) * n_split + split) * NR;
 #pragma unroll
                 for (int r = 0; r < NR; ++r) {
 #pragma unroll
@@ -680,6 +696,251 @@ static void fa_dec2_launch(ggml_backend_sycl_context & ctx, ggml_tensor * dst, i
     fa_dec_combine<256>(part.get(), meta.get(), (float *) dst->data, n_split, n_head_kv, NR, gqa, R, n_head, stream);
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// GGML_SYCL_FA_DEC_SEQ (arc/attn-seq-cells, off by default): sequence-aware passes for decode batches of several slots.
+// With --kv-unified, a batch of two generating slots (2 x (1 + 3) tokens, gqa 6 = 48 rows) ran as fixed passes of
+// 32 / gqa = 5 tokens: the first pass held slot A's 4 tokens and slot B's first, so it read the live tiles of both
+// conversations (A + B), and the second read B again. Here the batch's tokens are grouped on the device from the mask:
+// consecutive tokens whose mask rows differ in at most `diff` 64-cell tiles (the tokens of one sequence: each adds one
+// cell) stay together, up to tpc tokens; a group reads only the tiles its own rows see. Results of unmasked cells are
+// computed exactly as before; only which tiles a pass visits (and so how they are split across work-groups) changes.
+// The grouping is a pure scheduling choice: a wrong grouping costs time, never correctness (every row keeps its mask).
+static constexpr int FA_SEQ_MAX_TOK = 64;
+
+struct fa_seq_groups {
+    const int32_t * ginfo;   // [0] = groups, [1 + g] = first token, [1 + G_max + g] = tokens
+    const int32_t * tokmap;  // per token: group << 8 | token index within the group
+    const int32_t * lists;   // per group: live tiles, stride nt + 1, count at [nt]
+};
+
+static fa_seq_groups fa_dec2_seq_groups(ggml_backend_sycl_context & ctx, const ggml_tensor * mask, int ntok, int n_kv,
+                                        int tpc, int G_max, int diff) {
+    struct entry { const void * ptr = nullptr; uint64_t epoch = ~0ull; int ntok = 0, n_kv = 0, tpc = 0, G_max = 0;
+                   int32_t * buf = nullptr; uint32_t * rm = nullptr; size_t cap = 0, rcap = 0; };
+    static entry   cache[GGML_SYCL_MAX_DEVICES][4];
+    static int     next[GGML_SYCL_MAX_DEVICES] = {};
+    const uint64_t epoch = g_ggml_sycl_graph_epoch.load(std::memory_order_relaxed);
+    const int      nt    = (n_kv + FA2_T - 1) / FA2_T;
+    const size_t   hdr   = 1 + 2 * (size_t) G_max + FA_SEQ_MAX_TOK;
+    for (auto & c : cache[ctx.device]) {
+        if (c.ptr == mask->data && c.epoch == epoch && c.ntok == ntok && c.n_kv == n_kv && c.tpc == tpc && c.G_max == G_max) {
+            return { c.buf, c.buf + 1 + 2 * G_max, c.buf + hdr };
+        }
+    }
+    entry &       c    = cache[ctx.device][next[ctx.device]++ % 4];
+    sycl::queue * q    = ctx.stream();
+    const size_t  need = hdr + (size_t) G_max * (nt + 1);
+    if (need > c.cap || (size_t) 2 * nt > c.rcap) {
+        if (c.buf) {
+            q->wait();
+            sycl::free(c.buf, *q);
+            sycl::free(c.rm, *q);
+        }
+        c.cap  = need + need / 4;
+        c.rcap = (size_t) 2 * nt + nt / 2 + 2;
+        c.buf  = sycl::malloc_device<int32_t>(c.cap, *q);
+        c.rm   = sycl::malloc_device<uint32_t>(c.rcap, *q);
+    }
+    const sycl::half * m      = (const sycl::half *) mask->data;
+    const size_t       s1     = mask->nb[1] / sizeof(sycl::half);
+    uint32_t *         rm     = c.rm;
+    int32_t *          ginfo  = c.buf;
+    int32_t *          tokmap = c.buf + 1 + 2 * G_max;
+    int32_t *          lists  = c.buf + hdr;
+    // per 64-cell tile: the bit set of the token rows that see a cell of it (two 32-bit words)
+    q->parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) nt * FA2_T), sycl::range<1>(FA2_T)), [=](sycl::nd_item<1> it) {
+        const int col = (int) it.get_global_id(0);
+        uint32_t  lo = 0, hi = 0;
+        if (col < n_kv) {
+            for (int r = 0; r < ntok; ++r) {
+                if ((float) m[(size_t) r * s1 + col] != -INFINITY) {
+                    if (r < 32) { lo |= 1u << r; } else { hi |= 1u << (r - 32); }
+                }
+            }
+        }
+        lo = sycl::reduce_over_group(it.get_group(), lo, sycl::bit_or<uint32_t>());
+        hi = sycl::reduce_over_group(it.get_group(), hi, sycl::bit_or<uint32_t>());
+        if (it.get_local_id(0) == 0) {
+            rm[2 * it.get_group(0)]     = lo;
+            rm[2 * it.get_group(0) + 1] = hi;
+        }
+    });
+    // one work-group: tiles where consecutive rows differ, the groups, then one ordered live list per group
+    constexpr int CW = 1024;
+    q->submit([&](sycl::handler & cgh) {
+        sycl::local_accessor<int, 1> sd(sycl::range<1>(FA_SEQ_MAX_TOK), cgh);
+        sycl::local_accessor<int, 1> sq(sycl::range<1>(FA_SEQ_MAX_TOK + 2), cgh);
+        cgh.parallel_for(sycl::nd_range<1>(sycl::range<1>(CW), sycl::range<1>(CW)), [=](sycl::nd_item<1> it) {
+            const int tid = (int) it.get_local_id(0);
+            int *     sdp = sd.get_multi_ptr<sycl::access::decorated::no>().get();
+            int *     sqp = sq.get_multi_ptr<sycl::access::decorated::no>().get();
+            for (int r = 1; r < ntok; ++r) {
+                int cnt = 0;
+                for (int t = tid; t < nt; t += CW) {
+                    const uint64_t b = (uint64_t) rm[2 * t] | ((uint64_t) rm[2 * t + 1] << 32);
+                    cnt += (int) (((b >> r) ^ (b >> (r - 1))) & 1u);
+                }
+                cnt = sycl::reduce_over_group(it.get_group(), cnt, sycl::plus<int>());
+                if (tid == 0) {
+                    sdp[r] = cnt;
+                }
+            }
+            sycl::group_barrier(it.get_group());
+            if (tid == 0) {
+                int ng = 0, size = 0;
+                for (int r = 0; r < ntok; ++r) {
+                    if (r == 0 || sdp[r] > diff || size == tpc) {
+                        sqp[ng++] = r;
+                        size      = 0;
+                    }
+                    ++size;
+                }
+                if (ng > G_max) {  // more sequence runs than the launch has room for: fixed passes of tpc tokens
+                    ng = 0;
+                    for (int r = 0; r < ntok; r += tpc) {
+                        sqp[ng++] = r;
+                    }
+                }
+                sqp[ng]                 = ntok;
+                sqp[FA_SEQ_MAX_TOK + 1] = ng;
+                ginfo[0]                = ng;
+                for (int g = 0; g < G_max; ++g) {
+                    ginfo[1 + g]         = g < ng ? sqp[g] : 0;
+                    ginfo[1 + G_max + g] = g < ng ? sqp[g + 1] - sqp[g] : 0;
+                }
+                for (int g = 0; g < ng; ++g) {
+                    for (int r = sqp[g]; r < sqp[g + 1]; ++r) {
+                        tokmap[r] = (g << 8) | (r - sqp[g]);
+                    }
+                }
+            }
+            sycl::group_barrier(it.get_group());
+            const int ng = sqp[FA_SEQ_MAX_TOK + 1];
+            for (int g = 0; g < ng; ++g) {
+                const int      r0   = sqp[g], r1 = sqp[g + 1];
+                const uint64_t gb   = (r1 - r0 >= 64 ? ~0ull : ((1ull << (r1 - r0)) - 1)) << r0;
+                int32_t *      lg   = lists + (size_t) g * (nt + 1);
+                int            base = 0;
+                for (int t0 = 0; t0 < nt; t0 += CW) {
+                    const int t = t0 + tid;
+                    int       f = 0;
+                    if (t < nt) {
+                        const uint64_t b = (uint64_t) rm[2 * t] | ((uint64_t) rm[2 * t + 1] << 32);
+                        f                = (b & gb) != 0;
+                    }
+                    const int pos = sycl::exclusive_scan_over_group(it.get_group(), f, sycl::plus<int>());
+                    if (f) {
+                        lg[base + pos] = t;
+                    }
+                    base += sycl::reduce_over_group(it.get_group(), f, sycl::plus<int>());
+                }
+                if (tid == 0) {
+                    lg[nt] = base;
+                }
+            }
+        });
+    });
+    c.ptr = mask->data; c.epoch = epoch; c.ntok = ntok; c.n_kv = n_kv; c.tpc = tpc; c.G_max = G_max;
+    return { ginfo, tokmap, lists };
+}
+
+// fa_dec_combine for the grouped layout: row r = token q, head g of KV head hkv is local row (q - first) * gqa + g of
+// its group's slices; the merge arithmetic is fa_dec_combine's
+template <int D>
+static void fa_dec_combine_seq(const float * part, const sycl::float2 * meta, float * dst, int n_split, int n_head_kv,
+                               int NR, int gqa, int R, int n_head, const int32_t * tokmap, dpct::queue_ptr stream) {
+    stream->parallel_for(
+        sycl::nd_range<2>(sycl::range<2>((size_t) n_head_kv * R, D), sycl::range<2>(1, D)), [=](sycl::nd_item<2> it) {
+            const int    hkv = (int) it.get_group(0) / R;
+            const int    r   = (int) it.get_group(0) % R;
+            const int    d   = (int) it.get_local_id(1);
+            const int    q   = r / gqa;
+            const int    tm  = tokmap[q];
+            const int    lr  = (tm & 255) * gqa + r % gqa;
+            const size_t gb  = (size_t) ((tm >> 8) * n_head_kv + hkv) * n_split;
+            float        m   = -INFINITY;
+            for (int s = 0; s < n_split; ++s) {
+                m = sycl::fmax(m, meta[(gb + s) * NR + lr].x());
+            }
+            float num = 0.0f;
+            float den = 0.0f;
+            if (m != -INFINITY) {
+                for (int s = 0; s < n_split; ++s) {
+                    const size_t       idx = (gb + s) * NR + lr;
+                    const sycl::float2 ms  = meta[idx];
+                    if (ms.x() == -INFINITY) {
+                        continue;
+                    }
+                    const float f = sycl::exp(ms.x() - m);
+                    num += f * part[idx * D + d];
+                    den += f * ms.y();
+                }
+            }
+            const int h = hkv * gqa + r % gqa;
+            dst[((size_t) q * n_head + h) * D + d] = den > 0.0f ? num / den : 0.0f;
+        });
+}
+
+template <int NR, int WGS, bool KQ4>
+static void fa_dec2_launch_seq(ggml_backend_sycl_context & ctx, ggml_tensor * dst, int ntok, int gqa, float scale,
+                               int tpc, int G_max, int diff) {
+    const ggml_tensor * Q    = dst->src[0];
+    const ggml_tensor * K    = dst->src[1];
+    const ggml_tensor * V    = dst->src[2];
+    const ggml_tensor * mask = dst->src[3];
+
+    const int n_kv      = (int) K->ne[1];
+    const int n_head_kv = (int) K->ne[2];
+    const int n_head    = (int) Q->ne[2];
+
+    // the work-group split of fa_dec2_launch for NR rows
+    static const int split_env  = [] { const char * e = getenv("GGML_SYCL_FA_DEC2_SPLIT_MULT"); return e ? atoi(e) : 0; }();
+    const int        split_mult = split_env > 0 ? split_env : (NR <= 8 ? 16 : 8);
+    const int nsm     = ggml_sycl_info().devices[ctx.device].nsm;
+    int       n_split = std::max(1, (split_mult * nsm + n_head_kv - 1) / n_head_kv);
+    n_split           = std::min(n_split, std::max(1, n_kv / (2 * FA2_T)));
+    int chunk         = (n_kv + n_split - 1) / n_split;
+    chunk             = (chunk + FA2_T - 1) / FA2_T * FA2_T;
+    n_split           = (n_kv + chunk - 1) / chunk;
+    const int nt      = (n_kv + FA2_T - 1) / FA2_T;
+
+    const fa_seq_groups sg = fa_dec2_seq_groups(ctx, mask, ntok, n_kv, tpc, G_max, diff);
+
+    dpct::queue_ptr stream = ctx.stream();
+    ggml_sycl_pool_alloc<float>        part(ctx.pool(), (size_t) G_max * n_head_kv * n_split * NR * 256);
+    ggml_sycl_pool_alloc<sycl::float2> meta(ctx.pool(), (size_t) G_max * n_head_kv * n_split * NR);
+
+    fa_dec2_partial<NR, WGS, KQ4>((const char *) Q->data, Q->nb[1], Q->nb[2], (const char *) K->data, K->nb[1], K->nb[2],
+                        (const char *) V->data, V->nb[1], V->nb[2], (const sycl::half *) mask->data,
+                        mask->nb[1] / sizeof(sycl::half), part.get(), meta.get(), n_kv, chunk, n_split, n_head_kv,
+                        sg.lists, nt, gqa, ntok * gqa, scale, stream, sg.ginfo, G_max);
+    fa_dec_combine_seq<256>(part.get(), meta.get(), (float *) dst->data, n_split, n_head_kv, NR, gqa, ntok * gqa, n_head,
+                            sg.tokmap, stream);
+}
+
+// sequence-aware decode attention; false = not taken (the caller goes on with the other paths)
+template <bool KQ4>
+static bool fa_dec2_seq_dispatch(ggml_backend_sycl_context & ctx, ggml_tensor * dst, int ntok, int gqa, float scale, int tpc_env) {
+    static const int extra = [] { const char * e = getenv("GGML_SYCL_FA_DEC_SEQ_EXTRA"); return e ? atoi(e) : 1; }();
+    static const int diff  = [] { const char * e = getenv("GGML_SYCL_FA_DEC_SEQ_DIFF"); return e ? atoi(e) : 2; }();
+    const int tpc = tpc_env > 0 ? std::min(tpc_env, 32 / gqa) : 32 / gqa;
+    if (tpc < 1 || ntok < 2 || ntok > FA_SEQ_MAX_TOK) {
+        return false;
+    }
+    const int G_max = std::min(ntok, (ntok + tpc - 1) / tpc + std::max(0, extra));
+    const int rows  = std::min(ntok, tpc) * gqa;
+    if (rows <= 8) {
+        fa_dec2_launch_seq<8, 128, KQ4>(ctx, dst, ntok, gqa, scale, tpc, G_max, diff);
+    } else if (rows <= 16) {
+        fa_dec2_launch_seq<16, 256, KQ4>(ctx, dst, ntok, gqa, scale, tpc, G_max, diff);
+    } else if (rows <= 24) {
+        fa_dec2_launch_seq<24, 256, KQ4>(ctx, dst, ntok, gqa, scale, tpc, G_max, diff);
+    } else {
+        fa_dec2_launch_seq<32, 256, KQ4>(ctx, dst, ntok, gqa, scale, tpc, G_max, diff);
+    }
+    return true;
+}
+
 template <bool KQ4>
 static bool fa_dec2_dispatch(ggml_backend_sycl_context & ctx, ggml_tensor * dst, int R, int gqa, float scale) {
     if (R <= 8) {
@@ -761,6 +1022,22 @@ bool ggml_sycl_flash_attn_ext_dec(ggml_backend_sycl_context & ctx, ggml_tensor *
     }
     const int gqa = (int) (Q->ne[2] / K->ne[2]);
     const int R   = (int) Q->ne[1] * gqa;
+    // GGML_SYCL_FA_DEC_SEQ: 1 = sequence-aware passes for batches of > 32 rows (several slots), 2 = also for 2+ token
+    // batches of <= 32 rows (e.g. two slots with one token each); 0 (default) = the fixed passes below
+    static const int seq_mode = [] { const char * e = getenv("GGML_SYCL_FA_DEC_SEQ"); return e ? atoi(e) : 0; }();
+    if (seq_mode > 0 && dec2 && D == 256 && (K->type == GGML_TYPE_Q8_0 || q4) && (R > 32 || seq_mode >= 2) &&
+        Q->ne[1] >= 2 && Q->ne[1] <= FA_SEQ_MAX_TOK && K->ne[1] >= 8 * FA2_T && dst->ne[1] == Q->ne[2] &&
+        dst->ne[2] == Q->ne[1]) {
+        static const int tpc_env   = [] { const char * e = getenv("GGML_SYCL_FA_DEC_CHUNK_TPC"); return e ? atoi(e) : 0; }();
+        static const int chunk_tok = [] { const char * e = getenv("GGML_SYCL_FA_DEC_CHUNK_TOK"); return e ? atoi(e) : 64; }();
+        if (R <= 32 || Q->ne[1] <= chunk_tok) {
+            const bool ok = q4 ? fa_dec2_seq_dispatch<true>(ctx, dst, (int) Q->ne[1], gqa, scale, tpc_env)
+                               : fa_dec2_seq_dispatch<false>(ctx, dst, (int) Q->ne[1], gqa, scale, tpc_env);
+            if (ok) {
+                return true;
+            }
+        }
+    }
     if (R > 32) {
         static const int chunk_tok = [] { const char * e = getenv("GGML_SYCL_FA_DEC_CHUNK_TOK"); return e ? atoi(e) : 64; }();
         // tokens per dec2 pass; GGML_SYCL_FA_DEC_CHUNK_TPC (default 32 / gqa): 4 lines groups up with MTP verifies of
