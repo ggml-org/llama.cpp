@@ -10,6 +10,7 @@
 #include "ngram-mod.h"
 #include "sampling.h"
 #include "treeflash-head.h"
+#include "../src/llama-ext.h"
 
 #include <algorithm>
 #include <cassert>
@@ -1939,10 +1940,17 @@ struct common_speculative_impl_treeflash final : common_speculative_impl_draft_d
     llama_pos root_pos = 0;
     bool new_request = true;
 
+    static ggml_backend_dev_t head_device(const common_params_speculative_draft & draft) {
+        if (draft.n_gpu_layers == 0) {
+            return nullptr;
+        }
+        auto * device = llama_model_get_device(llama_get_model(draft.ctx_dft), 0);
+        return device && ggml_backend_dev_type(device) != GGML_BACKEND_DEVICE_TYPE_META ? device : nullptr;
+    }
+
     common_speculative_impl_treeflash(const common_params_speculative & config, uint32_t n_seq)
             : common_speculative_impl_draft_dflash(config, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR),
-              head(config.draft.tree_head, config.draft.devices.empty()
-                      ? ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU) : config.draft.devices.front()) {
+              head(config.draft.tree_head, head_device(config.draft)) {
         const auto * vocab = llama_model_get_vocab(llama_get_model(params.ctx_tgt));
         if (n_seq != 1 || block_size != head_t::nodes || head.hidden_size() != n_embd_dec ||
                 head.vocab_size() != llama_vocab_n_tokens(vocab) || llama_n_rs_seq(params.ctx_tgt) < head_t::depth ||

@@ -187,7 +187,8 @@ struct common_treeflash_head::impl {
     int hidden_width, vocab;
 
     impl(const std::string & path, ggml_backend_dev_t device) :
-        backend(device ? ggml_backend_dev_init(device, nullptr) : ggml_backend_init_best()) {
+        backend(device ? ggml_backend_dev_init(device, nullptr)
+                       : ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr)) {
         if (!backend) {
             throw std::runtime_error("could not initialize the TreeFlash compute backend");
         }

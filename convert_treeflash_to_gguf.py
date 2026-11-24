@@ -4,6 +4,8 @@
 import argparse
 import hashlib
 import sys
+import tempfile
+from contextlib import closing
 from pathlib import Path
 
 import numpy as np
@@ -16,6 +18,10 @@ import gguf
 
 @torch.inference_mode()
 def convert(head: Path, target: Path, outfile: Path, device: str) -> None:
+    for source in (head, target):
+        if outfile.resolve() == source.resolve() or (outfile.exists() and outfile.samefile(source)):
+            raise ValueError(f"Output must be a separate file from input {source}")
+
     checkpoint = torch.load(head, map_location="cpu", weights_only=True)
     state, cfg = checkpoint["state"], checkpoint["cfg"]
     if not (cfg.get("parent") and cfg.get("use_h") and cfg.get("mkfeat") and cfg.get("nl") == 1):
@@ -54,20 +60,22 @@ def convert(head: Path, target: Path, outfile: Path, device: str) -> None:
         utable[start:stop] = F.layer_norm(u, [u.shape[-1]]).half().cpu().numpy()
         scalar[start:stop] = F.linear(x, ws).float().flatten().cpu().numpy()
 
-    writer = gguf.GGUFWriter(outfile, "treeflash")
-    writer.add_string("treeflash.checkpoint_sha256", hashlib.sha256(head.read_bytes()).hexdigest())
-    writer.add_string("treeflash.target_file", target.name)
-    writer.add_tensor("embedding.value", vtable)
-    writer.add_tensor("embedding.parent", utable)
-    writer.add_tensor("embedding.bias", scalar)
-    for key, tensor in state.items():
-        if key in ("Wv.weight", "Wu.weight", "w.weight"):
-            continue
-        writer.add_tensor(key, tensor.float().contiguous().numpy())
-    writer.write_header_to_file()
-    writer.write_kv_data_to_file()
-    writer.write_tensors_to_file()
-    writer.close()
+    with tempfile.TemporaryDirectory(dir=outfile.parent, prefix=".treeflash-") as staging_dir:
+        staged = Path(staging_dir) / outfile.name
+        with closing(gguf.GGUFWriter(staged, "treeflash")) as writer:
+            writer.add_string("treeflash.checkpoint_sha256", hashlib.sha256(head.read_bytes()).hexdigest())
+            writer.add_string("treeflash.target_file", target.name)
+            writer.add_tensor("embedding.value", vtable)
+            writer.add_tensor("embedding.parent", utable)
+            writer.add_tensor("embedding.bias", scalar)
+            for key, tensor in state.items():
+                if key in ("Wv.weight", "Wu.weight", "w.weight"):
+                    continue
+                writer.add_tensor(key, tensor.float().contiguous().numpy())
+            writer.write_header_to_file()
+            writer.write_kv_data_to_file()
+            writer.write_tensors_to_file()
+        staged.replace(outfile)
 
 
 if __name__ == "__main__":
