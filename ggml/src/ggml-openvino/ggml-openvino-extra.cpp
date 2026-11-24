@@ -958,6 +958,18 @@ bool ggml_openvino_kv_4d_enabled() {
     return enabled;
 }
 
+bool ggml_openvino_gpu_u2_matmul_broken() {
+    // The GPU plugin of OpenVINO 2026.5 and older runs oneDNN's u2 matmul in multi-token graphs so that later
+    // kernels fault (CL_OUT_OF_RESOURCES); 2027.0 fixed it.
+    static const bool broken = [] {
+        const char * build = ov::get_openvino_version().buildNumber;
+        int major = 0;
+        int minor = 0;
+        return build == nullptr || std::sscanf(build, "%d.%d", &major, &minor) != 2 || major < 2027;
+    }();
+    return broken && ggml_openvino_is_gpu();
+}
+
 size_t ggml_openvino_max_alloc_size(const std::string & device) {
     const auto & gpu_contexts = ggml_openvino_get_device_config().gpu_contexts;
     auto it = gpu_contexts.find(device);
@@ -1001,9 +1013,24 @@ static bool is_8bit_layout(ggml_type type) {
     return type == GGML_TYPE_Q5_0 || type == GGML_TYPE_Q5_1 || type == GGML_TYPE_Q8_0;
 }
 
+size_t ggml_openvino_u2_group_size(ggml_type type) {
+    switch (type) {
+    case GGML_TYPE_Q2_0:
+        return 64;
+    default:
+        return 0;
+    }
+}
+
 // Get requantization type for a tensor type (returns nullopt if no requant needed)
 std::optional<ExtraQuantType> ggml_openvino_get_requant_type(const ggml_tensor * tensor, bool no_requant) {
     if (no_requant) {
+        return std::nullopt;
+    }
+    // 2-bit weights are carried natively as u2. Every requant target here is 4 bit or wider, so it
+    // would inflate them and also lose the ternary FullyConnected path, which is the only one that
+    // applies a fused Hadamard input transform.
+    if (ggml_openvino_u2_group_size(tensor->type) != 0) {
         return std::nullopt;
     }
     if (strncmp(tensor->name, "token_embd.weight", 17) == 0) {
@@ -1276,14 +1303,23 @@ ggml_openvino_extracted_layout ggml_openvino_get_extracted_layout(const ggml_ten
     case GGML_TYPE_Q5_K:
         break;
 
+    case GGML_TYPE_Q2_0:
+        // Codes {0,1,2,3} dequantized as (code - 1) * scale. The zero point is the same for every
+        // block, so make_int2_weights emits it as a scalar and no zp array is stored here
+        // (is_symmetric only means "no per-block zp" in this layout).
+        layout.is_u2 = true;
+        layout.weights_per_block = ggml_openvino_u2_group_size(tensor->type);
+        layout.is_symmetric = true;
+        break;
+
     default:
         // Unsupported quantization type
         return layout;
     }
 
     // Calculate sizes
-    // Weights: U4 = n_elements/2 bytes, U8 = n_elements bytes
-    layout.weights_size = layout.is_u4 ? (n_elements / 2) : n_elements;
+    // Weights: U2 = n_elements/4 bytes, U4 = n_elements/2 bytes, U8 = n_elements bytes
+    layout.weights_size = layout.is_u2 ? (n_elements / 4) : (layout.is_u4 ? (n_elements / 2) : n_elements);
 
     // Scales: F16 per block, except MXFP4 which stores one E8M0 byte per block.
     int64_t n_blocks = n_elements / layout.weights_per_block;

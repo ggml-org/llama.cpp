@@ -1057,9 +1057,11 @@ static const ggml_backend_buffer_i ggml_backend_openvino_buffer_interface = {
     /* .cpy_tensor      = */ ggml_backend_openvino_buffer_cpy_tensor,
     /* .clear           = */ ggml_backend_openvino_buffer_clear,
     /* .reset           = */ NULL,
+#ifdef GGML_OPENVINO_HAS_BUFFER_TENSOR_N
     /* .set_tensor_n    = */ NULL,
     /* .get_tensor_n    = */ NULL,
     /* .cpy_tensor_n    = */ NULL,
+#endif
 };
 
 // Buffer type interface functions
@@ -2103,9 +2105,11 @@ static ggml_openvino_op_support is_op_supported_case(const ggml_tensor * op) {
             return {false, "FLASH_ATTN_EXT gemma3n pattern is not supported"};
         }
 
+#ifdef GGML_OPENVINO_HAS_FA_BIAS
         if (ggml_flash_attn_ext_has_bias(op)) {
             return {false, "FLASH_ATTN_EXT with bias is not supported"};
         }
+#endif
 
         // K/V row lists (ggml_flash_attn_ext_rows) are not supported
         if (op->src[5] != nullptr) {
@@ -2281,6 +2285,10 @@ static ggml_openvino_op_support is_op_supported_case(const ggml_tensor * op) {
             reason = "GATED_DELTA_NET with a per-key gate needs an OpenVINO GatedDeltaNet with a rank-4 gate for state "
                      "snapshots or the native state layout";
         }
+        // without replay the translator reads src[5] as the gathered state and takes no further inputs
+        else if (op->src[6] != nullptr && ((const int32_t *) op->op_params)[1] == 0) {
+            reason = "GATED_DELTA_NET with inputs beyond the state is not supported";
+        }
         else if (op->op_params[0] > 1) {
             if (ggml_openvino_is_static()) {
                 reason = "GATED_DELTA_NET snapshots require dynamic execution";
@@ -2455,7 +2463,7 @@ static ggml_openvino_op_support ggml_backend_openvino_device_supports_op_impl(gg
     static std::unordered_set<ggml_type> supported_types{
         GGML_TYPE_F32,  GGML_TYPE_F16,  GGML_TYPE_BF16, GGML_TYPE_I64,  GGML_TYPE_I32,  GGML_TYPE_Q4_0,
         GGML_TYPE_Q4_1, GGML_TYPE_Q4_K, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1, GGML_TYPE_Q5_K, GGML_TYPE_Q8_0, GGML_TYPE_Q6_K,
-        GGML_TYPE_MXFP4};
+        GGML_TYPE_MXFP4, GGML_TYPE_Q2_0};
 
     // derive supported op sets from the op_table map, keys in
     // the map use the full macro name (e.g. "GGML_OP_ADD"), while
