@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -552,121 +553,179 @@ struct case_tree_verify : ctx_test {
         opts.n_batch = opts.n_ubatch = 16;
         opts.n_seq_max = 1;
         opts.n_rs_seq = 7;
-        auto tree = mr.ctx(opts);
-        auto serial = mr.ctx(opts);
-        CTX_REQUIRE(tree && serial, "context initialization failed");
+        auto ctx = mr.ctx(opts);
+        CTX_REQUIRE(ctx, "context initialization failed");
 
-        // Present an ordinary causal batch of the same size. Its prefix is the
-        // independent root-to-node chain. Future padding cannot affect that
-        // prefix and is removed with the normal recurrent rollback mechanism.
-        // Matching the matmul shapes avoids comparing different CUDA precisions.
-        auto ordinary_chain = [&](int root, const int32_t * parents, int count, int accepted) {
-            std::vector<int> path;
-            for (int node = accepted; node >= 0; node = parents[node]) {
-                path.push_back(node);
+        using parents_t = std::vector<int32_t>;
+        using rows_t = std::vector<std::vector<float>>;
+        enum input_kind { tree, tree_other_siblings, causal, causal_other_padding, single };
+
+        auto evaluate = [&](const std::vector<parents_t> & rounds, int accepted, input_kind kind, rows_t & output) {
+            const bool is_tree = kind == tree || kind == tree_other_siblings;
+            llama_memory_t mem = llama_get_memory(ctx.get());
+            llama_memory_clear(mem, true);
+            llama_pos root = 5;
+            if (!decode_gen(ctx.get(), n_vocab, 0, 0, root)) {
+                return false;
             }
-            common_batch batch(serial.get());
-            for (int row = 0; row < count; ++row) {
-                const int token_index = row < (int) path.size() ? path[path.size()-1-row] : count+row;
-                batch.add(gen_token(n_vocab, 0, root+token_index), root+row, 0, true);
+            for (size_t round = 0; round < rounds.size(); ++round) {
+                const auto & parents = rounds[round];
+                const bool history_enabled = rounds.size() > 1 && (!is_tree || round != 1);
+                llama_set_tree_history(ctx.get(), history_enabled);
+                const int n = (int) parents.size();
+                const int node = accepted < 0 ? n/2 : accepted;
+                std::vector<uint8_t> on_path(n, 0);
+                std::vector<int> order;
+                for (int i = node; i >= 0; i = parents[i]) {
+                    on_path[i] = 1;
+                    order.push_back(i);
+                }
+                std::reverse(order.begin(), order.end());
+                const int length = (int) order.size();
+                // An ordinary batch sees the path first and all remaining tokens as future padding.
+                for (int i = 0; i < n; ++i) {
+                    if (!on_path[i]) {
+                        order.push_back(i);
+                    }
+                }
+
+                common_batch batch(ctx.get());
+                for (int i = 0; i < (kind == single ? length : n); ++i) {
+                    int key = is_tree ? i : order[i];
+                    if (!on_path[key] && (kind == tree_other_siblings || kind == causal_other_padding)) {
+                        key += 2*n;
+                    }
+                    const llama_token token = gen_token(n_vocab, 0, root + key);
+                    if (kind == single) {
+                        if (!decode_one(ctx.get(), token, root + i)) {
+                            return false;
+                        }
+                    } else {
+                        batch.add(token, root + i, 0, true);
+                    }
+                }
+                if (kind != single) {
+                    const int rc = is_tree ? llama_decode_tree(ctx.get(), batch.get(), parents.data())
+                                           : llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get());
+                    if (rc != 0) {
+                        return false;
+                    }
+                }
+                const int row = kind == single ? -1 : (is_tree ? node : length - 1);
+                const float * logits = llama_get_logits_ith(ctx.get(), row);
+                if (!logits) {
+                    return false;
+                }
+                output.emplace_back(logits, logits + n_vocab);
+                root += length;
+                if (is_tree && llama_tree_commit(ctx.get(), node) != 0) {
+                    return false;
+                }
+                const auto * rows = llama_get_tree_history(ctx.get());
+                const bool expect_rows = is_tree && history_enabled && n_vocab >= 9 && n_vocab <= (1 << 24);
+                if ((rows != nullptr) != expect_rows) {
+                    TLOG_ERR("%s: unexpected history output in round %zu\n", __func__, round);
+                    return false;
+                }
+                for (int i = 0; rows && i < n; ++i) {
+                    const float * row_logits = llama_get_logits_ith(ctx.get(), i);
+                    const float peak = *std::max_element(row_logits, row_logits + n_vocab);
+                    double total = 0;
+                    for (int id = 0; id < n_vocab; ++id) {
+                        total += std::exp(row_logits[id] - peak);
+                    }
+                    for (int rank = 0; rank < 9; ++rank) {
+                        const int id = (int) rows[i].ids[rank];
+                        if (id < 0 || id >= n_vocab || rows[i].logits[rank] != row_logits[id]) {
+                            TLOG_ERR("%s: packed ID/logit mismatch at row %d, rank %d\n", __func__, i, rank);
+                            return false;
+                        }
+                        const double p = std::exp(row_logits[id] - peak) / total;
+                        if (!(std::abs(rows[i].probabilities[rank] - p) < 2e-7 + 2e-5 * p)) {
+                            TLOG_ERR("%s: packed probability mismatch at row %d, rank %d\n", __func__, i, rank);
+                            return false;
+                        }
+                    }
+                }
+                // Trimming an already committed tree must preserve the selected recurrent snapshot.
+                if (!llama_memory_seq_rm(mem, 0, root, -1) || llama_memory_seq_pos_max(mem, 0) != root - 1) {
+                    return false;
+                }
+                if (is_tree && accepted == 4) {
+                    std::vector<uint8_t> checkpoint(llama_state_seq_get_size(ctx.get(), 0));
+                    if (checkpoint.empty() || llama_state_seq_get_data(ctx.get(), checkpoint.data(), checkpoint.size(), 0) != checkpoint.size()) {
+                        return false;
+                    }
+                    llama_memory_clear(mem, true);
+                    if (llama_state_seq_set_data(ctx.get(), checkpoint.data(), checkpoint.size(), 0) != checkpoint.size()) {
+                        return false;
+                    }
+                }
             }
-            if (llama_process(serial.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0 ||
-                    !llama_memory_seq_rm(llama_get_memory(serial.get()), 0, root+(int)path.size(), -1)) {
-                return -1;
+            for (int i = 0; i < 3; ++i) {
+                if (!decode_one(ctx.get(), gen_token(n_vocab, 0, 20 + i), root + i) || !get_current_logits(ctx.get(), output.emplace_back())) {
+                    return false;
+                }
             }
-            return (int) path.size() - 1;
+            return true;
         };
 
-        // Includes siblings with different subtrees and noncontiguous accepted paths.
-        const int parents[][8] = {{-1,0,1,0,3,2,3,5}, {-1,0,0,2,1,2,4,6}, {-1,0,1,2,3,4,5,6}};
-        for (const auto & parent : parents) {
-            for (int accepted = 0; accepted < 8; ++accepted) {
-                llama_memory_clear(llama_get_memory(tree.get()), true);
-                llama_memory_clear(llama_get_memory(serial.get()), true);
-                const int prefix = 5;
-                CTX_REQUIRE(decode_gen(tree.get(), n_vocab, 0, 0, prefix), "tree prefill failed");
-                CTX_REQUIRE(decode_gen(serial.get(), n_vocab, 0, 0, prefix), "chain prefill failed");
-                common_batch batch(tree.get());
-                for (int i = 0; i < 8; ++i) {
-                    batch.add(gen_token(n_vocab, 0, prefix+i), prefix+i, 0, true);
+        double max_tree = 0, max_siblings = 0, max_batch = 0, max_padding = 0;
+        auto max_error = [&](const rows_t & a, const rows_t & b) {
+            double error = 0;
+            for (size_t i = 0; i < a.size(); ++i) {
+                const double nmse = compare_logits(a[i].data(), b[i].data(), n_vocab).nmse();
+                if (!std::isfinite(nmse)) {
+                    return std::numeric_limits<double>::infinity();
                 }
-                CTX_REQUIRE(llama_decode_tree(tree.get(), batch.get(), parent) == 0, "tree decode failed");
-                const int chain_row = ordinary_chain(prefix, parent, 8, accepted);
-                CTX_REQUIRE(chain_row >= 0, "ordinary causal chain failed");
-                int position = prefix + chain_row + 1;
-                auto compare = [&](int node, int reference) {
-                    return compare_logits(llama_get_logits_ith(serial.get(), reference),
-                                         llama_get_logits_ith(tree.get(), node), n_vocab).nmse();
-                };
-                const double nmse = compare(accepted, chain_row);
-                CTX_REQUIRE(nmse <= NMSE_THRESHOLD, "tree logits differ at node " + std::to_string(accepted) +
-                            ", NMSE = " + std::to_string(nmse));
-                CTX_REQUIRE(llama_tree_commit(tree.get(), accepted) == 0, "tree commit failed");
-                CTX_REQUIRE(llama_memory_seq_pos_max(llama_get_memory(tree.get()), 0) == position-1, "wrong committed position");
-                // The server trims speculation after the verifier commits. It must
-                // preserve the selected nonzero recurrent plane.
-                CTX_REQUIRE(llama_memory_seq_rm(llama_get_memory(tree.get()), 0, position, -1), "tail trim failed");
-                if (accepted == 4) {
-                    std::vector<uint8_t> checkpoint(llama_state_seq_get_size(tree.get(), 0));
-                    CTX_REQUIRE(!checkpoint.empty() && llama_state_seq_get_data(tree.get(), checkpoint.data(),
-                                checkpoint.size(), 0) == checkpoint.size(), "checkpoint write failed");
-                    llama_memory_clear(llama_get_memory(tree.get()), true);
-                    CTX_REQUIRE(llama_state_seq_set_data(tree.get(), checkpoint.data(), checkpoint.size(), 0) ==
-                                checkpoint.size(), "checkpoint restore failed");
-                }
-                for (int i = 0; i < 3; ++i) {
-                    const auto token = gen_token(n_vocab, 0, 20+i);
-                    CTX_REQUIRE(decode_one(tree.get(), token, position) && decode_one(serial.get(), token, position),
-                                "post-commit decode failed");
-                    CTX_REQUIRE(compare(-1, -1) <= NMSE_THRESHOLD, "post-commit logits differ at node " + std::to_string(accepted));
-                    ++position;
+                error = std::max(error, nmse);
+            }
+            return error;
+        };
+        auto compare = [&](const std::vector<parents_t> & rounds, int accepted, bool linear) -> case_result {
+            rows_t actual, reference;
+            CTX_REQUIRE(evaluate(rounds, accepted, tree, actual), "tree forward or commit failed");
+            CTX_REQUIRE(evaluate(rounds, accepted, causal, reference), "ordinary causal chain failed");
+            const double error = max_error(reference, actual);
+            if (linear) {
+                CTX_REQUIRE(error <= NMSE_THRESHOLD, "linear tree differs from the identical ordinary batch at node " + std::to_string(accepted));
+                return case_result::pass();
+            }
+            rows_t siblings, padding, scalar;
+            CTX_REQUIRE(evaluate(rounds, accepted, tree_other_siblings, siblings), "tree with changed siblings failed");
+            CTX_REQUIRE(evaluate(rounds, accepted, causal_other_padding, padding), "ordinary batch with changed padding failed");
+            CTX_REQUIRE(evaluate(rounds, accepted, single, scalar), "single-token causal chain failed");
+            max_tree = std::max(max_tree, error);
+            max_siblings = std::max(max_siblings, max_error(actual, siblings));
+            max_padding = std::max(max_padding, max_error(reference, padding));
+            max_batch = std::max(max_batch, max_error(reference, scalar));
+            return case_result::pass();
+        };
+
+        const parents_t linear = {-1,0,1,2,3,4,5,6};
+        const std::vector<parents_t> rounds = {
+            {-1,0,1,0,3,2,3,5}, {-1,0,0,2,1,2,4,6}, {-1,0,1,0,3,2,3,5}, linear,
+            {-1,0,0,2,1,2,4,6}, {-1,0,1,1,0}, {-1,0,1,2}, {-1,0,0}, {-1},
+        };
+        for (const parents_t & parents : { rounds[0], rounds[1], linear }) {
+            for (int node = 0; node < (int) parents.size(); ++node) {
+                const auto result = compare({parents}, node, parents == linear);
+                if (result.status != test_status::PASS) {
+                    return result;
                 }
             }
         }
-
-        // Consecutive tree forwards reuse a graph while changing its parent table.
-        // Also alternate with a truncated tree and a chain, as near a request limit.
-        const std::vector<std::vector<int32_t>> rounds = {
-            {-1,0,1,0,3,2,3,5}, {-1,0,0,2,1,2,4,6},
-            {-1,0,1,0,3,2,3,5}, {-1,0,1,2,3,4,5,6}, {-1,0,0,2,1,2,4,6}, {-1,0,1,1,0},
-            {-1,0,1,2}, {-1,0,0}, {-1},
-        };
-        llama_memory_clear(llama_get_memory(tree.get()), true);
-        llama_memory_clear(llama_get_memory(serial.get()), true);
-        int position = 0;
-        llama_set_tree_history(serial.get(), true); // ordinary batches must still expose no shortlist
-        int round_index = 0;
-        for (const auto & parent : rounds) {
-            const bool enabled = round_index++ != 1;
-            llama_set_tree_history(tree.get(), enabled);
-            common_batch batch(tree.get());
-            for (int node = 0; node < (int) parent.size(); ++node) {
-                batch.add(gen_token(n_vocab, 0, position+node), position+node, 0, true);
-            }
-            CTX_REQUIRE(llama_decode_tree(tree.get(), batch.get(), parent.data()) == 0, "consecutive tree decode failed");
-            int accepted = (int) parent.size() / 2;
-            const int chain_row = ordinary_chain(position, parent.data(), (int) parent.size(), accepted);
-            CTX_REQUIRE(chain_row >= 0, "consecutive ordinary chain failed");
-            position += chain_row + 1;
-            CTX_REQUIRE(compare_logits(llama_get_logits_ith(serial.get(), chain_row), llama_get_logits_ith(tree.get(), accepted),
-                        n_vocab).nmse() <= NMSE_THRESHOLD, "consecutive tree logits differ");
-            CTX_REQUIRE(llama_tree_commit(tree.get(), accepted) == 0, "consecutive tree commit failed");
-            CTX_REQUIRE(llama_get_tree_history(serial.get()) == nullptr, "ordinary batch produced history");
-            const auto * rows = llama_get_tree_history(tree.get());
-            CTX_REQUIRE((rows != nullptr) == (enabled && n_vocab >= 9 && n_vocab <= (1 << 24)), "history enable mismatch");
-            for (int i = 0; rows && i < (int) parent.size(); ++i) {
-                const float * logits = llama_get_logits_ith(tree.get(), i);
-                const float peak = *std::max_element(logits, logits + n_vocab);
-                double total = 0;
-                for (int id = 0; id < n_vocab; ++id) { total += std::exp(logits[id] - peak); }
-                for (int rank = 0; rank < 9; ++rank) {
-                    const int id = (int) rows[i].ids[rank];
-                    CTX_REQUIRE(id >= 0 && id < n_vocab && rows[i].logits[rank] == logits[id], "packed ID/logit mismatch");
-                    const double p = std::exp(logits[id] - peak) / total;
-                    CTX_REQUIRE(std::abs(rows[i].probabilities[rank] - p) < 2e-7 + 2e-5 * p, "packed probability mismatch");
-                }
-            }
+        // Reuse the graph with new parents, change the microbatch size, and continue after the last commit.
+        const auto result = compare(rounds, -1, false);
+        if (result.status != test_status::PASS) {
+            return result;
         }
+        TLOG_INF("%s: max NMSE: tree/causal %.6g, changed siblings %.6g, changed padding %.6g, causal/single %.6g\n",
+                __func__, max_tree, max_siblings, max_padding, max_batch);
+        // Quantized MoE kernels can change with the other rows in a batch. Measure that variation on ordinary decoding.
+        CTX_REQUIRE(std::isfinite(max_batch) && std::isfinite(max_padding), "non-finite causal control");
+        CTX_REQUIRE(max_siblings <= max_padding + NMSE_THRESHOLD, "off-path tokens affect the accepted path beyond ordinary padding variation");
+        CTX_REQUIRE(max_tree <= std::max(max_batch, max_padding) + NMSE_THRESHOLD, "tree differs from independent chains beyond ordinary batching variation");
         return case_result::pass();
     }
 };

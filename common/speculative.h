@@ -81,6 +81,7 @@ struct common_speculative_draft_params {
     uint32_t seed = LLAMA_DEFAULT_SEED;
     std::vector<int32_t> * tree_parents = nullptr; // includes the pending root
     bool tree_hedge = false;
+    uint64_t tree_sampling_pos = 0; // logical position of the root, independent of KV cache shifts
 };
 
 // Save the selected verifier rows in the drafter's context, and update its request-local proposal history.

@@ -3896,6 +3896,7 @@ private:
                         slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
 
                         const bool spec_reject = slot.use_spec_rejection();
+                        const bool tree = !params_base.speculative.draft.tree_head.empty();
 
                         common_speculative_get_draft_params(spec.get(), slot.id) = {
                             /* .drafting = */ true,
@@ -3906,10 +3907,10 @@ private:
                             /* .result   = */ &slot.spec_draft,
                             /* .result_q = */ spec_reject ? &slot.spec_draft_q : nullptr,
                             /* .temp     = */ slot.task->params.sampling.temp,
-                            /* .seed     = */ params_base.speculative.draft.tree_head.empty()
-                                    ? slot.task->params.sampling.seed : common_sampler_get_seed(slot.smpl.get()),
+                            /* .seed     = */ tree ? common_sampler_get_seed(slot.smpl.get()) : slot.task->params.sampling.seed,
                             /* .tree_parents = */ &slot.tree_parents,
-                            /* .tree_hedge   = */ !params_base.speculative.draft.tree_head.empty() && common_sampler_can_hedge_tree(slot.smpl.get()),
+                            /* .tree_hedge   = */ tree && common_sampler_can_hedge_tree(slot.smpl.get()),
+                            /* .tree_sampling_pos = */ tree ? slot.task->tokens.pos_next() + slot.stats.n_gen - 1 : 0,
                         };
 
                         drafting.push_back(&slot);
@@ -4941,12 +4942,13 @@ private:
 
                 std::vector<llama_token> accepted;
                 if (verifying_tree) {
+                    const uint64_t root_pos = common_speculative_get_draft_params(spec.get(), slot.id).tree_sampling_pos;
                     std::vector<int32_t> path{0};
                     std::vector<int32_t> sampled_rows;
                     for (;;) {
                         const int32_t node = path.back();
                         const int32_t row = spec_i_batch.at(node);
-                        const llama_pos position = batch.view.tokens.at(spec_i_batch.front()).pos[0] + int32_t(path.size() - 1);
+                        const uint64_t position = root_pos + path.size() - 1;
                         const llama_token draw = common_sampler_sample_tree(slot.smpl.get(), slot.ctx_tgt, row, position);
                         common_sampler_accept(slot.smpl.get(), draw, true);
                         accepted.push_back(draw);

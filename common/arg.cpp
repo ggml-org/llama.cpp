@@ -11,6 +11,7 @@
 #include "log.h"
 #include "sampling.h"
 #include "speculative.h"
+#include "treeflash-head.h"
 #include "preset.h"
 
 #include <algorithm>
@@ -4227,6 +4228,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                 throw std::invalid_argument("invalid value");
             }
             params.speculative.draft.n_max = value;
+            params.speculative.draft.n_max_explicit = true;
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_LOOKUP, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_N_MAX"));
     add_opt(common_arg(
@@ -4358,6 +4360,9 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "use a TreeFlash head GGUF with the LiLiCorr draft model (one server slot)",
         [](common_params & params, const std::string & value) {
             params.speculative.draft.tree_head = value;
+            if (!params.speculative.draft.n_max_explicit) {
+                params.speculative.draft.n_max = common_treeflash_head::depth;
+            }
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SPEC_TREE_HEAD"));
     add_opt(common_arg(

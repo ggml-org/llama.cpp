@@ -697,7 +697,8 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
 
 bool common_sampler_can_hedge_tree(const common_sampler * smpl) {
     const int n = llama_sampler_chain_n(smpl->chain);
-    return smpl->params.temp == 1.0f && n > 0 &&
+    // Grammar rejection can rerun the sampling chain with a different candidate set.
+    return !smpl->grmr && smpl->params.temp == 1.0f && n > 0 &&
             std::string(llama_sampler_name(llama_sampler_chain_get(smpl->chain, n - 1))) == "dist";
 }
 
@@ -708,19 +709,19 @@ static uint64_t tree_mix64(uint64_t x) {
     return x ^ (x >> 31);
 }
 
-float common_tree_gumbel(uint32_t seed, llama_pos position, llama_token token) {
-    const uint64_t counter = (uint64_t(uint32_t(position)) << 32) | uint32_t(token);
-    const uint64_t bits = tree_mix64(counter ^ tree_mix64(seed));
+float common_tree_gumbel(uint32_t seed, uint64_t position, llama_token token) {
+    const uint64_t counter = (position << 32) | uint32_t(token);
+    const uint64_t key = (position & UINT64_C(0xffffffff00000000)) | seed;
+    const uint64_t bits = tree_mix64(counter ^ tree_mix64(key));
     const double u = (double(bits >> 12) + 0.5) / 4503599627370496.0;
     return static_cast<float>(-std::log(-std::log(u)));
 }
 
-llama_token common_sampler_sample_tree(common_sampler * smpl, llama_context * ctx, int row, llama_pos position) {
+llama_token common_sampler_sample_tree(common_sampler * smpl, llama_context * ctx, int row, uint64_t position) {
     if (!common_sampler_can_hedge_tree(smpl)) {
         return common_sampler_sample(smpl, ctx, row);
     }
-    // Apply the normal filters, including grammar, before drawing from the full target distribution.
-    common_sampler_sample(smpl, ctx, row, true);
+    common_sampler_sample(smpl, ctx, row);
     auto & candidates = smpl->cur_p;
     const uint32_t seed = common_sampler_get_seed(smpl);
     double best = -std::numeric_limits<double>::infinity();
