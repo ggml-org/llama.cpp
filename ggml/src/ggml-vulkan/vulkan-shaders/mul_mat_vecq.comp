@@ -116,10 +116,8 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
     }
 
     const uint col_stride = K_PER_ITER * BLOCK_SIZE;
+    // same trip count for all invocations, so the subgroup does not split between the unrolled paths
     uint num_iters = p.ncols / col_stride;
-    if (num_iters * col_stride + K_PER_ITER * tid < p.ncols) {
-        num_iters++;
-    }
 
     const uint b_qs_idx = tid % (32 / K_PER_ITER);
     uint col = tid * K_PER_ITER;
@@ -143,6 +141,12 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
     }
 
     if (num_iters > 0) {
+        iter(temp, first_row, num_rows, col, b_qs_idx);
+        col += col_stride;
+    }
+
+    // partial last iteration
+    if (col < p.ncols) {
         iter(temp, first_row, num_rows, col, b_qs_idx);
     }
 
