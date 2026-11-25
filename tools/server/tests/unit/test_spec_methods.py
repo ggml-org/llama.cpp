@@ -210,3 +210,48 @@ def test_spec_method(case: SpecCase):
     assert (
         accept_len >= case.min_accept_len
     ), f"{case.name}: accept length {accept_len:.3f} < {case.min_accept_len}"
+
+
+@pytest.mark.skipif(not os.environ.get("SPEC_TREEFLASH_HEAD"), reason="requires a Bolt TreeFlash head GGUF")
+def test_treeflash_sampling():
+    case = next(case for case in CASES if case.name == "lilicorr")
+    server = make_server(case)
+    draft = server.model_draft
+    server.n_ctx = 256
+    server.enable_ctx_shift = True
+    server.spec_type = None
+    server.model_draft = None
+    server.start(timeout_seconds=1800)
+
+    def complete(**params):
+        res = server.make_request("POST", "/completion", data={
+            "seed": 123, "temperature": 1.0, "samplers": ["top_k", "temperature"], "top_k": 2,
+            "return_tokens": True, "cache_prompt": False, **params,
+        })
+        assert res.status_code == 200, res.body
+        assert len(res.body["tokens"]) == params["n_predict"]
+        return res.body
+
+    ids = []
+    for letter in "DEF":
+        res = server.make_request("POST", "/tokenize", data={"content": letter, "add_special": False})
+        assert res.status_code == 200
+        ids.append(res.body["tokens"][-1])
+    # At this magnitude the biased logits are equal for every target row.
+    bias = [[token, 1e20] for token in ids]
+    grammar = dict(prompt=[ids[0]], n_predict=48, grammar="root ::= [ DF]+", logit_bias=bias)
+    ordinary = complete(**grammar)
+    server.stop()
+
+    server.spec_type = case.spec_type
+    server.model_draft = draft
+    server.spec_tree_head = os.environ["SPEC_TREEFLASH_HEAD"]
+    server.start(timeout_seconds=1800)
+    tree = complete(**grammar)
+    assert tree["timings"]["draft_n"] > 0
+
+    # Both runs shift near generated token 44. Compare later draws where both can use a full tree.
+    shifted = [complete(prompt=[ids[0]] * 212, n_predict=100, n_discard=n, logit_bias=bias[:2]) for n in (64, 96)]
+    assert all(r["truncated"] and r["timings"]["draft_n"] > 0 for r in shifted)
+    assert shifted[0]["tokens"][48:84] == shifted[1]["tokens"][48:84]
+    assert tree["tokens"] == ordinary["tokens"]

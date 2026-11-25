@@ -19,7 +19,6 @@
 #include <fstream>
 #include <iomanip>
 #include <map>
-#include <numeric>
 #include <random>
 #include <cinttypes>
 
@@ -1952,18 +1951,18 @@ struct common_speculative_impl_treeflash final : common_speculative_impl_draft_d
             : common_speculative_impl_draft_dflash(config, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR),
               head(config.draft.tree_head, head_device(config.draft)) {
         const auto * vocab = llama_model_get_vocab(llama_get_model(params.ctx_tgt));
+        const int budget = std::min(params.n_max, int(head_t::depth));
         if (n_seq != 1 || block_size != head_t::nodes || head.hidden_size() != n_embd_dec ||
-                head.vocab_size() != llama_vocab_n_tokens(vocab) || llama_n_rs_seq(params.ctx_tgt) < head_t::depth ||
-                llama_n_ubatch(params.ctx_tgt) < head_t::nodes || llama_n_ubatch(params.ctx_dft) < head_t::nodes) {
-            throw std::runtime_error("TreeFlash requires one slot, a matching eight-row drafter and head, and eight-row microbatches");
+                head.vocab_size() != llama_vocab_n_tokens(vocab) || llama_n_rs_seq(params.ctx_tgt) < uint32_t(budget) ||
+                llama_n_ubatch(params.ctx_tgt) <= uint32_t(budget) || llama_n_ubatch(params.ctx_dft) < head_t::nodes) {
+            throw std::runtime_error("TreeFlash requires one slot, a matching eight-row drafter and head, and enough verifier rows for its node budget");
         }
-        params.n_max = head_t::depth;
         init({head_t::depth, false, true, false});
         if (!llama_set_draft_shortlist(params.ctx_dft, head_t::top_k)) {
             throw std::runtime_error("TreeFlash requires a LiLiCorr draft context that can return its candidate shortlist");
         }
         LOG_INF("%s: TreeFlash enabled (depth %d, %d candidates, %d verifier rows)\n",
-                __func__, head_t::depth, head_t::top_k, head_t::nodes);
+                __func__, head_t::depth, head_t::top_k, budget + 1);
     }
 
     ~common_speculative_impl_treeflash() override {
@@ -1986,7 +1985,7 @@ struct common_speculative_impl_treeflash final : common_speculative_impl_draft_d
         }
         req.tree_parents->clear();
         tree.clear();
-        if (req.n_max < head_t::depth) {
+        if (params.n_max == 0 || req.n_max < head_t::depth) {
             return; // finish short tails using ordinary target decoding
         }
         if (new_request) {
@@ -2019,11 +2018,11 @@ struct common_speculative_impl_treeflash final : common_speculative_impl_draft_d
         std::array<float, head_t::depth * head_t::top_k> noise;
         if (req.tree_hedge) {
             for (size_t i = 0; i < ids.size(); ++i) {
-                noise[i] = common_tree_gumbel(req.seed, root_pos + int32_t(i / head_t::top_k), ids[i]);
+                noise[i] = common_tree_gumbel(req.seed, req.tree_sampling_pos + i / head_t::top_k, ids[i]);
             }
         }
         tree = head.propose(req.id_last, ids.data(), logp.data(), hidden + n_embd_dec, history,
-                req.tree_hedge ? noise.data() : nullptr);
+                req.tree_hedge ? noise.data() : nullptr, params.n_max + 1);
         for (const auto & node : tree) {
             req.tree_parents->push_back(node.parent);
             if (node.parent >= 0) {
@@ -3150,7 +3149,7 @@ static uint32_t common_get_enabled_speculative_configs(const std::vector<common_
 
 int32_t common_speculative_n_max(const common_params_speculative * spec) {
     if (!spec->draft.tree_head.empty()) {
-        return common_treeflash_head::depth;
+        return std::min(spec->draft.n_max, int(common_treeflash_head::depth));
     }
     int32_t n_max = 0;
 

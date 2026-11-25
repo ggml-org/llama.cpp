@@ -4,23 +4,32 @@
 
 namespace llama_draft {
 
-inline ggml_tensor * ranked_candidates(ggml_context * ctx, ggml_tensor * logits, int64_t top_k) {
-    const int64_t rows = logits->ne[1];
-    auto * ids = ggml_top_k(ctx, logits, top_k);
-    auto * values = ggml_reshape_3d(ctx, logits, 1, logits->ne[0], rows);
-    auto * selected = ggml_reshape_2d(ctx, ggml_get_rows(ctx, values, ids), top_k, rows);
-    auto * order = ggml_argsort(ctx, selected, GGML_SORT_ORDER_DESC);
-    return ggml_reshape_2d(ctx, ggml_get_rows(ctx, ggml_reshape_3d(ctx, ids, 1, top_k, rows), order), top_k, rows);
-}
-
 inline ggml_tensor * treeflash_draft_rows(ggml_context * ctx, ggml_tensor * logits, ggml_tensor * hidden, int32_t k) {
     const int64_t d = hidden->ne[1] - 1;
     const int64_t width = hidden->ne[0];
     const int64_t vocab = logits->ne[0];
     logits = ggml_view_2d(ctx, logits, vocab, d, logits->nb[1], logits->nb[1]);
-    auto * ids = ranked_candidates(ctx, logits, k);
-    auto * selected = ggml_reshape_2d(ctx,
-            ggml_get_rows(ctx, ggml_reshape_3d(ctx, logits, 1, vocab, d), ids), k, d);
+    auto gather = [&](ggml_tensor * values, ggml_tensor * ids) {
+        auto * by_id = ggml_reshape_3d(ctx, values, 1, values->ne[0], d);
+        return ggml_reshape_2d(ctx, ggml_get_rows(ctx, by_id, ids), ids->ne[0], d);
+    };
+
+    // Any top-k gives the same cutoff score. Keep all tokens above it, then the lowest token IDs tied at the cutoff.
+    auto * top = gather(logits, ggml_top_k(ctx, logits, k));
+    auto * cutoff = gather(top, ggml_top_k(ctx, ggml_neg(ctx, top), 1));
+    auto * group = ggml_sgn(ctx, ggml_sub(ctx, logits, cutoff));
+    auto * token_ids = ggml_arange(ctx, 0, vocab, 1);
+    auto * ids = ggml_top_k(ctx, ggml_sub(ctx, ggml_scale(ctx, group, vocab), token_ids), k);
+
+    // Count strictly lower scores among the selected tokens. The position in ID order breaks ties.
+    ids = gather(ids, ggml_argsort(ctx, ggml_cast(ctx, ids, GGML_TYPE_F32), GGML_SORT_ORDER_ASC));
+    auto * values = ggml_reshape_3d(ctx, gather(logits, ids), 1, k, d);
+    auto * pairs = ggml_repeat_4d(ctx, values, k, k, d, 1);
+    auto * lower = ggml_step(ctx, ggml_sub(ctx, pairs, ggml_transpose(ctx, pairs)));
+    auto * ranks = ggml_reshape_2d(ctx, ggml_sum_rows(ctx, lower), k, d);
+    auto * keys = ggml_sub(ctx, ggml_scale(ctx, ranks, k), ggml_arange(ctx, 0, k, 1));
+    ids = gather(ids, ggml_argsort(ctx, keys, GGML_SORT_ORDER_DESC));
+    auto * selected = gather(logits, ids);
     auto * max_id = ggml_view_2d(ctx, ids, 1, d, ids->nb[1], 0);
     auto * probs = ggml_reshape_3d(ctx, ggml_soft_max(ctx, logits), 1, vocab, d);
     auto * max_p = ggml_reshape_2d(ctx, ggml_get_rows(ctx, probs, max_id), 1, d);

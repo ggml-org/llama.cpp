@@ -124,19 +124,11 @@ void common_treeflash_history::observe_logits(llama_token parent, const float * 
         prefix[j] = top_mass;
     }
     if (top_p < 1) {
-        auto keep = [&](double total) {
-            return std::min(8, 1 + int(std::lower_bound(prefix.begin(), prefix.end(), top_p*total) - prefix.begin()));
-        };
-        // The missing vocabulary mass lies between zero and (V-8) times the cutoff weight.
-        // Sum the whole row only if that interval could change which top-eight token survives.
-        int count = keep(top_mass);
-        if (count != keep(top_mass + (n_vocab - 8)*double(weights.back()))) {
-            double total = 0;
-            for (int32_t i = 0; i < n_vocab; ++i) {
-                total += std::exp(logits[i] - values[0]);
-            }
-            count = keep(total);
+        double total = 0;
+        for (int32_t i = 0; i < n_vocab; ++i) {
+            total += std::exp(logits[i] - values[0]);
         }
+        const int count = std::min(8, 1 + int(std::lower_bound(prefix.begin(), prefix.end(), top_p*total) - prefix.begin()));
         std::fill(weights.begin() + count, weights.end(), 0.0f);
     }
     // features() normalizes these values over the matching shortlist. The row's common
@@ -297,7 +289,9 @@ int32_t common_treeflash_head::vocab_size() const { return p->vocab; }
 int32_t common_treeflash_head::hidden_size() const { return p->hidden_width; }
 
 std::vector<common_treeflash_node> common_treeflash_head::propose(llama_token root, const llama_token * ids,
-        const float * logp, const float * hidden, const common_treeflash_history & history, const float * gumbels) {
+        const float * logp, const float * hidden, const common_treeflash_history & history, const float * gumbels,
+        int node_budget) {
+    GGML_ASSERT(node_budget >= 1 && node_budget <= nodes);
     if (root < 0 || root >= p->vocab ||
             std::any_of(ids, ids + D*K, [this](llama_token id) { return id < 0 || id >= p->vocab; })) {
         throw std::invalid_argument("TreeFlash candidate is outside the target embedding vocabulary");
@@ -403,7 +397,7 @@ std::vector<common_treeflash_node> common_treeflash_head::propose(llama_token ro
     }
 
     std::vector<common_treeflash_node> tree{{root, -1, 0}};
-    tree.reserve(nodes);
+    tree.reserve(node_budget);
     std::priority_queue<candidate_path> frontier;
     auto offer = [&](int parent, int slot, double prefix_score) {
         const int d = tree[parent].depth;
@@ -414,7 +408,7 @@ std::vector<common_treeflash_node> common_treeflash_head::propose(llama_token ro
         }
     };
     offer(0, K, 0);
-    while (int(tree.size()) < nodes) {
+    while (int(tree.size()) < node_budget) {
         const auto best = frontier.top();
         frontier.pop();
         const int d = tree[best.parent].depth;

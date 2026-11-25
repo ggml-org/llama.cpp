@@ -181,9 +181,10 @@ See:
 
 TreeFlash uses the LiLiCorr draft backbone and a separately trained, target-specific
 head. At each step the backbone proposes twenty candidates at each of seven future
-positions. The head chooses seven tokens and their parent links. For example, it can
+positions, breaking score ties by the lower token ID. By default the head chooses
+seven tokens and their parent links. For example, it can
 use two verifier rows for competing first tokens and spend the remaining rows on
-their likely continuations. The target processes the current token and all seven
+their likely continuations. The target processes the current token and all proposed
 candidates in one forward pass. Each candidate sees only its ancestors. The server
 keeps the branch that matches the target's sampled tokens and commits its attention
 cache and recurrent state.
@@ -201,10 +202,16 @@ llama-server -m target.gguf -md LiLiCorr.gguf --spec-type draft-lilicorr \
 This path supports one server slot, a compatible eight-row LiLiCorr draft and a
 Nemotron-H or Nemotron-H-MoE target with recurrent snapshots. Set the microbatch
 size to at least eight.
-At temperature 1 with the standard distribution sampler the proposer and target
-share position- and token-specific Gumbel noise. This helps the tree cover likely
-stochastic continuations. A fixed seed can produce different text from the stock
-sampler. At other temperatures the target uses its usual sampler. To benchmark
+Use `--spec-draft-n-max N` to limit the number of nodes proposed per round.
+Values from one through seven stop the best-first tree builder after that many
+candidates. Zero disables proposals and values above seven use the full tree.
+The draft backbone always scores all seven future positions.
+At temperature 1 with the standard distribution sampler and no configured grammar,
+the proposer and target share Gumbel noise for each token ID and logical request
+position. That position continues increasing when the context window shifts.
+This helps the tree cover likely stochastic continuations. A fixed seed can
+produce different text from the stock sampler. Grammar-constrained requests and
+other sampling modes use the target's usual sampler. To benchmark
 the stock LiLiCorr chain, use the same server command and omit `--spec-tree-head`.
 
 Verification uses the target's logits at each node. On quantized Bolt, the

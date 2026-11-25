@@ -345,6 +345,7 @@ struct common_params_model {
 struct common_params_speculative_draft {
     int32_t n_max = 3; // maximum number of tokens to draft during speculative decoding
     int32_t n_min = 0; // minimum number of draft tokens to use for speculative decoding
+    bool n_max_explicit = false;
 
     float p_split = 0.1f; // speculative decoding split probability
     float p_min   = 0.0f; // minimum speculative decoding probability (greedy)
@@ -418,7 +419,7 @@ struct common_params_speculative {
 
     uint32_t need_n_rs_seq() const {
         if (!draft.tree_head.empty()) {
-            return 7;
+            return std::min(7, draft.n_max);
         }
         bool needs_rs_seq = std::any_of(types.begin(), types.end(), [&](auto t) {
             return t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP     ||

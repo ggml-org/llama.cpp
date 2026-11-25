@@ -69,8 +69,8 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
 
 // A position-keyed categorical draw lets a tree proposer reuse the verifier's random priorities.
 bool common_sampler_can_hedge_tree(const common_sampler * smpl);
-float common_tree_gumbel(uint32_t seed, llama_pos position, llama_token token);
-llama_token common_sampler_sample_tree(common_sampler * smpl, llama_context * ctx, int row, llama_pos position);
+float common_tree_gumbel(uint32_t seed, uint64_t position, llama_token token);
+llama_token common_sampler_sample_tree(common_sampler * smpl, llama_context * ctx, int row, uint64_t position);
 
 // generalized version of common_sampler_sample
 //

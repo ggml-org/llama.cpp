@@ -52,7 +52,8 @@ public:
     // ids and logp are [7,20] in descending draft-logit order; logp uses the full vocabulary.
     // hidden is [7,hidden_size()], the final normalized input to the draft LM head. Optional Gumbels are [7,20].
     std::vector<common_treeflash_node> propose(llama_token root, const llama_token * ids, const float * logp,
-            const float * hidden, const common_treeflash_history & history, const float * gumbels = nullptr);
+            const float * hidden, const common_treeflash_history & history, const float * gumbels = nullptr,
+            int node_budget = nodes);
 
 private:
     struct impl;

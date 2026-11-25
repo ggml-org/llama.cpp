@@ -27,6 +27,15 @@ int main(int argc, char ** argv) {
     }
     // Several selected probabilities underflow in float while their true log probabilities are finite.
     scores[2 * vocab + 7] = 140.0f;
+    // All tied, then three IDs tied across the last shortlist slot.
+    std::fill_n(scores.data() + 3 * vocab, vocab, 0.0f);
+    float * boundary = scores.data() + 4 * vocab;
+    std::fill_n(boundary, vocab, -1.0f);
+    std::fill_n(boundary, k - 1, 2.0f);
+    boundary[20] = boundary[55] = boundary[91] = 1.0f;
+    // A one-ULP score difference takes priority over token ID.
+    std::copy_n(boundary, vocab, boundary + vocab);
+    boundary[vocab + 91] = std::nextafter(1.0f, 2.0f);
     std::iota(states.begin(), states.end(), -512.0f);
 
     ggml_context_ptr ctx(ggml_init({ 1024 * 1024, nullptr, true }));
@@ -53,7 +62,9 @@ int main(int argc, char ** argv) {
     std::iota(order.begin(), order.end(), 0);
     for (int row = 1; row < rows; ++row) {
         const float * x = scores.data() + row * vocab;
-        std::partial_sort(order.begin(), order.begin() + k, order.end(), [x](int a, int b) { return x[a] > x[b]; });
+        std::partial_sort(order.begin(), order.begin() + k, order.end(), [x](int a, int b) {
+            return x[a] != x[b] ? x[a] > x[b] : a < b;
+        });
         const double peak = x[order.front()];
         double sum = 0;
         for (int id = 0; id < vocab; ++id) {
