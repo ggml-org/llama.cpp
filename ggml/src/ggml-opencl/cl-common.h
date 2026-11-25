@@ -339,6 +339,12 @@ struct ggml_opencl_fa_kernels {
     std::set<std::tuple<int, int, int>>           f32_f16_mq_decode_attempted;
     ggml_cl_buffer fd_partial;
     cl_uint compute_units = 0;
+    // fused coopmat flash attention (Adreno 850), built in load_cl_kernels_coopmat
+    cl_kernel kernel_fa_coopmat_dk128 = nullptr;
+    cl_kernel kernel_fa_coopmat_dk128_sb = nullptr;
+    cl_kernel kernel_fa_coopmat_reduce = nullptr;
+    ggml_cl_buffer prealloc_fa_cm_part_o;
+    ggml_cl_buffer prealloc_fa_cm_part_ml;
     // kv-head-coalesced vec decode
     std::map<std::pair<int, int>, cl_kernel> f32_f16_q1_vec_mq;
     // kv-head-coalesced + flash-decoding split
@@ -531,6 +537,7 @@ struct ggml_backend_opencl_context {
     cl_uint fuse_moe_bias_combine;
 
     bool adreno_has_large_buffer;
+    bool fa_coopmat_possible = false;
     bool adreno_use_large_buffer;
     bool adreno_use_bin_kernels;
     get_adreno_bin_kernel_func_t get_adreno_bin_kernel_func = nullptr;
