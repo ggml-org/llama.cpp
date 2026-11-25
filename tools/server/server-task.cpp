@@ -1672,6 +1672,21 @@ std::string server_task_result_metrics::to_metrics() {
         }
     }
 
+    // labeled counter: one time series per error type
+    prometheus << "# HELP llamacpp:errors_total Number of errors, counted once per event\n"
+               << "# TYPE llamacpp:errors_total counter\n";
+    const std::vector<std::pair<const char *, uint64_t>> error_counts = {
+        { "context_full",     metrics.n_err_ctx_full },
+        { "invalid_batch",    metrics.n_err_invalid_batch },
+        { "compute_error",    metrics.n_err_compute },
+        { "prompt_too_large", metrics.n_err_prompt_too_large },
+        { "state_restore",    metrics.n_err_state_restore },
+        { "other",            metrics.n_err_other },
+    };
+    for (const auto & error_count : error_counts) {
+        prometheus << "llamacpp:errors_total{type=\"" << error_count.first << "\"} " << error_count.second << "\n";
+    }
+
     return prometheus.str();
 }
 
