@@ -41,6 +41,7 @@
 		settingsStore,
 		uiStore
 	} from '#lib/stores/index.ts';
+	import type { FileProcessingResult } from '#lib/types/index.ts';
 	import { parseFilesToMessageExtras } from '#lib/utils/browser-only.ts';
 	import { disableScrollHandling, onNavigate } from '$app/navigation';
 	import { page } from '$app/state';
@@ -116,38 +117,31 @@
 		showDeleteDialog = false;
 	}
 
-	async function handleSendMessage(message: string, files?: ChatUploadedFile[]): Promise<boolean> {
-		// before the cleared form collapses: it fades into the conversation from the bottom
-		isFormHeldAtBottom = isEmpty && uiStore.isComposerExpanded;
-
-		try {
-			return await sendMessage(message, files);
-		} finally {
-			// the send failed or was refused: the new chat stays, and so may the centering
-			if (isEmpty) isFormHeldAtBottom = false;
-		}
-	}
-
-	async function sendMessage(message: string, files?: ChatUploadedFile[]): Promise<boolean> {
-		const plainFiles = files ? $state.snapshot(files) : undefined;
-		const result = plainFiles
-			? await parseFilesToMessageExtras(plainFiles, activeModel.activeModelId ?? undefined)
+	async function handleSendMessage(
+		message: string,
+		files: ChatUploadedFile[],
+		accept: (result?: FileProcessingResult) => boolean
+	) {
+		const result = files.length
+			? await parseFilesToMessageExtras(
+					$state.snapshot(files),
+					activeModel.activeModelId ?? undefined
+				)
 			: undefined;
 
-		if (result?.emptyFiles && result.emptyFiles.length > 0) {
-			emptyFileNames = result.emptyFiles;
+		// Capture the expanded composer before an accepted send clears it.
+		const holdAtBottom = isEmpty && uiStore.isComposerExpanded;
+
+		if (!accept(result)) return;
+
+		if (result?.emptyFiles.length) {
+			emptyFileNames = [...new Set(result.emptyFiles.map((file) => file.name))];
 			showEmptyFileDialog = true;
 
-			if (files) {
-				const emptyFileNamesSet = new Set(result.emptyFiles);
-
-				fileUpload.uploadedFiles = fileUpload.uploadedFiles.filter(
-					(file) => !emptyFileNamesSet.has(file.name)
-				);
-			}
-
-			return false;
+			return;
 		}
+
+		isFormHeldAtBottom = holdAtBottom;
 
 		// Sending glides to the bottom; a new conversation's first message lands at the top instead
 		const sendLanding = conversationsStore.activeConversation ? null : { id: null };
@@ -167,9 +161,9 @@
 				landing = null;
 				stick.releaseLanding();
 			}
-		}
 
-		return true;
+			if (isEmpty) isFormHeldAtBottom = false;
+		}
 	}
 
 	let lastScrolledConversationId: string | null = null;

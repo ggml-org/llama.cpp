@@ -4,10 +4,13 @@
 	import { MessageRole } from '#lib/enums/index.ts';
 	import { useDraftMessages } from '#lib/hooks/use-draft-messages.svelte.ts';
 	import { chatStore, conversationsStore, deviceStore } from '#lib/stores/index.ts';
+	import type { FileProcessingResult } from '#lib/types/index.ts';
+	import { reportAttachmentReadFailures } from '#lib/utils/browser-only.ts';
 	import { hapticTap, shouldTypeToFocus } from '#lib/utils/index.ts';
 	import { afterNavigate } from '$app/navigation';
 	import { page } from '$app/state';
-	import { onMount, tick, untrack } from 'svelte';
+	import { onDestroy, onMount, tick, untrack } from 'svelte';
+	import { toast } from 'svelte-sonner';
 
 	interface Props {
 		class?: string;
@@ -20,7 +23,11 @@
 		onFileUpload?: (files: File[]) => void;
 		/** The message being written, on each change. Not the system message edited in its place. */
 		onMessageChange?: (message: string) => void;
-		onSend?: (message: string, files?: ChatUploadedFile[]) => Promise<boolean>;
+		onSend?: (
+			message: string,
+			files: ChatUploadedFile[],
+			accept: (result?: FileProcessingResult) => boolean
+		) => Promise<void>;
 		onStop?: () => void;
 		uploadedFiles?: ChatUploadedFile[];
 	}
@@ -95,6 +102,7 @@
 
 	let hasLoadingAttachments = $derived(isAttaching || uploadedFiles.some((f) => f.isLoading));
 	let message = $state('');
+	let pendingFiles: ChatUploadedFile[] | undefined;
 	let previousIsLoading = $derived(isLoading);
 
 	let isSystemMode = $state(false);
@@ -115,7 +123,12 @@
 	async function handleSubmit() {
 		if (isSystemMode) return handleSystemSubmit();
 
-		if ((!message.trim() && uploadedFiles.length === 0) || disabled || hasLoadingAttachments)
+		if (
+			(!message.trim() && uploadedFiles.length === 0) ||
+			disabled ||
+			hasLoadingAttachments ||
+			pendingFiles
+		)
 			return;
 
 		if (!chatFormRef?.checkModelSelected()) return;
@@ -124,28 +137,60 @@
 		// the tap or keypress that sent it, which iOS needs to play the tick
 		hapticTap();
 
-		const messageToSend = message.trim();
-		const filesToSend = [...uploadedFiles];
+		const originalMessage = message;
+		const originalChatId = chatId;
+		const files = [...uploadedFiles];
 
-		message = '';
-		uploadedFiles = [];
-		clearDraft();
+		pendingFiles = files;
 
-		// called in the same task: the page still sees the form as it was sent (expanded or not)
-		const success = await onSend?.(messageToSend, filesToSend);
+		try {
+			await onSend?.(message.trim(), files, (result) => {
+				if (pendingFiles !== files) return false;
 
-		if (!success) {
-			message = messageToSend;
-			uploadedFiles = filesToSend;
-			await tick();
-			chatFormRef?.expandForMessage();
+				// Release preparation before streaming so the user can compose the next draft.
+				pendingFiles = undefined;
+
+				if (disabled || hasLoadingAttachments || isSystemMode || chatId !== originalChatId)
+					return false;
+
+				if (result?.failedFiles.length) {
+					reportAttachmentReadFailures(result.failedFiles);
+
+					return false;
+				}
+
+				if (
+					message !== originalMessage ||
+					files.length !== uploadedFiles.length ||
+					files.some((file, index) => file !== uploadedFiles[index])
+				) {
+					toast.info('Message changed while preparing attachments. Send again.');
+
+					return false;
+				}
+
+				if (result?.emptyFiles.length) {
+					const emptyIds = new Set(result.emptyFiles.map((file) => file.id));
+
+					uploadedFiles = uploadedFiles.filter((file) => !emptyIds.has(file.id));
+				} else {
+					message = '';
+					uploadedFiles = [];
+					clearDraft();
+				}
+
+				return true;
+			});
+		} finally {
+			if (pendingFiles === files) pendingFiles = undefined;
 		}
 	}
 
 	// The form itself turns into the system message editor, whether or not the conversation
 	// shows its system message
-
 	function handleSystemPromptClick() {
+		pendingFiles = undefined;
+
 		const existing = conversationsStore.activeMessages.find((m) => m.role === MessageRole.SYSTEM);
 
 		stashedDraft = { files: uploadedFiles, message };
@@ -224,8 +269,16 @@
 		}
 	});
 
+	onDestroy(() => {
+		pendingFiles = undefined;
+	});
+
 	afterNavigate((navigation) => {
-		if (navigation?.from != null && !deviceStore.isMobile) {
+		if (navigation?.from == null) return;
+
+		pendingFiles = undefined;
+
+		if (!deviceStore.isMobile) {
 			setTimeout(focusFormUnlessCaptured, 100);
 		}
 	});
