@@ -620,6 +620,13 @@ static void ggml_cl_moe_gemm_malu_bin(
     clReleaseMemObject(buf_dst_image);
 }
 
+// Whether the register-A / packed-B build of a coopmat MoE GEMM will serve it (see ggml_cl_moe_gemm_coopmat).
+static bool ggml_cl_moe_coopmat_rp_on(const ggml_backend_opencl_context * backend_ctx, cl_kernel kernel) {
+    static const bool rp_on = [] { const char * e = getenv("GGML_OPENCL_MOE_COOPMAT_RP"); return !e || atoi(e) != 0; }();
+    return rp_on && kernel != nullptr && backend_ctx->mul_mat_id.kernel_moe_reorder_b_f16_packed != nullptr &&
+           backend_ctx->mul_mat_id.moe_coopmat_rp.count(kernel) != 0;
+}
+
 // Run a cl_qcom_kernel_cooperative_matrix MoE GEMM: f16 reorder of the activations, then the GEMM.
 // The weight buffers come first in the kernel args, in the order of the ns kernel of the same type.
 static void ggml_cl_moe_gemm_coopmat(
@@ -637,7 +644,13 @@ static void ggml_cl_moe_gemm_coopmat(
     cl_mem buf_src1_reordered = clCreateSubBuffer(backend_ctx->prealloc_act_trans.buffer, 0, CL_BUFFER_CREATE_TYPE_REGION, &region, &status);
     CL_CHECK(status);
 
-    cl_kernel rk = backend_ctx->mul_mat_id.kernel_moe_reorder_b_f16;
+    // the register-A / packed-B build where there is one; GGML_OPENCL_MOE_COOPMAT_RP=0 keeps the original
+    const bool packed = ggml_cl_moe_coopmat_rp_on(backend_ctx, kernel);
+    if (packed) {
+        kernel = backend_ctx->mul_mat_id.moe_coopmat_rp.at(kernel);
+    }
+
+    cl_kernel rk = packed ? backend_ctx->mul_mat_id.kernel_moe_reorder_b_f16_packed : backend_ctx->mul_mat_id.kernel_moe_reorder_b_f16;
     unsigned int ne00_u = ne00;
     unsigned int tile_u = n_tile_size;
     CL_CHECK(clSetKernelArg(rk, 0, sizeof(cl_mem),         &sub_buf_src1_pre));

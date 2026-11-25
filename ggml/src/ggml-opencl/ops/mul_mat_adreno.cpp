@@ -538,6 +538,15 @@ static void load_cl_kernels_coopmat(ggml_backend_opencl_context * backend_ctx) {
             CL_CHECK(clReleaseProgram(prog));
             GGML_LOG_CONT(".");
         }
+        // the same kernel with A from registers and a packed B (MOE_RP in the source)
+        cl_program prog_rp = backend_ctx->mul_mat_id.kernel_gemm_moe_q4_0_f32_ns_coopmat ? build_program_from_source(backend_ctx, kernel_src.c_str(), q4_0_coopmat_opts + " -DMOE_RP", false) : nullptr;
+        if (prog_rp) {
+            cl_kernel k_rp = clCreateKernel(prog_rp, "kernel_gemm_moe_q4_0_f32_ns_coopmat", &err);
+            CL_CHECK(err);
+            backend_ctx->mul_mat_id.moe_coopmat_rp[backend_ctx->mul_mat_id.kernel_gemm_moe_q4_0_f32_ns_coopmat] = k_rp;
+            CL_CHECK(clReleaseProgram(prog_rp));
+            GGML_LOG_CONT(".");
+        }
     }
 
     // gemm_moe_q4_1_f32_ns_coopmat, same options as the mxfp4 one
@@ -561,6 +570,15 @@ static void load_cl_kernels_coopmat(ggml_backend_opencl_context * backend_ctx) {
             CL_CHECK(clReleaseProgram(prog));
             GGML_LOG_CONT(".");
         }
+        // the same kernel with A from registers and a packed B (MOE_RP in the source)
+        cl_program prog_rp = backend_ctx->mul_mat_id.kernel_gemm_moe_q4_1_f32_ns_coopmat ? build_program_from_source(backend_ctx, kernel_src.c_str(), q4_1_coopmat_opts + " -DMOE_RP", false) : nullptr;
+        if (prog_rp) {
+            cl_kernel k_rp = clCreateKernel(prog_rp, "kernel_gemm_moe_q4_1_f32_ns_coopmat", &err);
+            CL_CHECK(err);
+            backend_ctx->mul_mat_id.moe_coopmat_rp[backend_ctx->mul_mat_id.kernel_gemm_moe_q4_1_f32_ns_coopmat] = k_rp;
+            CL_CHECK(clReleaseProgram(prog_rp));
+            GGML_LOG_CONT(".");
+        }
     }
 
     // gemm_moe_q5_0_f32_ns_coopmat, same options as the mxfp4 one
@@ -581,6 +599,15 @@ static void load_cl_kernels_coopmat(ggml_backend_opencl_context * backend_ctx) {
         if (prog) {
             CL_CHECK((backend_ctx->mul_mat_id.kernel_gemm_moe_q5_0_f32_ns_coopmat = clCreateKernel(prog, "kernel_gemm_moe_q5_0_f32_ns_coopmat", &err), err));
             CL_CHECK(clReleaseProgram(prog));
+            GGML_LOG_CONT(".");
+        }
+        // the same kernel with A from registers and a packed B (MOE_RP in the source)
+        cl_program prog_rp = backend_ctx->mul_mat_id.kernel_gemm_moe_q5_0_f32_ns_coopmat ? build_program_from_source(backend_ctx, kernel_src.c_str(), q5_0_coopmat_opts + " -DMOE_RP", false) : nullptr;
+        if (prog_rp) {
+            cl_kernel k_rp = clCreateKernel(prog_rp, "kernel_gemm_moe_q5_0_f32_ns_coopmat", &err);
+            CL_CHECK(err);
+            backend_ctx->mul_mat_id.moe_coopmat_rp[backend_ctx->mul_mat_id.kernel_gemm_moe_q5_0_f32_ns_coopmat] = k_rp;
+            CL_CHECK(clReleaseProgram(prog_rp));
             GGML_LOG_CONT(".");
         }
     }
@@ -606,6 +633,15 @@ static void load_cl_kernels_coopmat(ggml_backend_opencl_context * backend_ctx) {
             CL_CHECK(clReleaseProgram(prog));
             GGML_LOG_CONT(".");
         }
+        // the same kernel with A from registers and a packed B (MOE_RP in the source)
+        cl_program prog_rp = backend_ctx->mul_mat_id.kernel_gemm_moe_q5_1_f32_ns_coopmat ? build_program_from_source(backend_ctx, kernel_src.c_str(), q5_1_coopmat_opts + " -DMOE_RP", false) : nullptr;
+        if (prog_rp) {
+            cl_kernel k_rp = clCreateKernel(prog_rp, "kernel_gemm_moe_q5_1_f32_ns_coopmat", &err);
+            CL_CHECK(err);
+            backend_ctx->mul_mat_id.moe_coopmat_rp[backend_ctx->mul_mat_id.kernel_gemm_moe_q5_1_f32_ns_coopmat] = k_rp;
+            CL_CHECK(clReleaseProgram(prog_rp));
+            GGML_LOG_CONT(".");
+        }
     }
 
     // gemm_moe_q4_k_f32_ns_coopmat, same options as the mxfp4 one
@@ -626,6 +662,15 @@ static void load_cl_kernels_coopmat(ggml_backend_opencl_context * backend_ctx) {
         if (prog) {
             CL_CHECK((backend_ctx->mul_mat_id.kernel_gemm_moe_q4_k_f32_ns_coopmat = clCreateKernel(prog, "kernel_gemm_moe_q4_k_f32_ns_coopmat", &err), err));
             CL_CHECK(clReleaseProgram(prog));
+            GGML_LOG_CONT(".");
+        }
+        // the same kernel with A from registers and a packed B (MOE_RP in the source)
+        cl_program prog_rp = backend_ctx->mul_mat_id.kernel_gemm_moe_q4_k_f32_ns_coopmat ? build_program_from_source(backend_ctx, kernel_src.c_str(), q4_k_coopmat_opts + " -DMOE_RP", false) : nullptr;
+        if (prog_rp) {
+            cl_kernel k_rp = clCreateKernel(prog_rp, "kernel_gemm_moe_q4_k_f32_ns_coopmat", &err);
+            CL_CHECK(err);
+            backend_ctx->mul_mat_id.moe_coopmat_rp[backend_ctx->mul_mat_id.kernel_gemm_moe_q4_k_f32_ns_coopmat] = k_rp;
+            CL_CHECK(clReleaseProgram(prog_rp));
             GGML_LOG_CONT(".");
         }
     }
@@ -650,6 +695,15 @@ static void load_cl_kernels_coopmat(ggml_backend_opencl_context * backend_ctx) {
             CL_CHECK(clReleaseProgram(prog));
             GGML_LOG_CONT(".");
         }
+        // the same kernel with A from registers and a packed B (MOE_RP in the source)
+        cl_program prog_rp = backend_ctx->mul_mat_id.kernel_gemm_moe_q5_k_f32_ns_coopmat ? build_program_from_source(backend_ctx, kernel_src.c_str(), q5_k_coopmat_opts + " -DMOE_RP", false) : nullptr;
+        if (prog_rp) {
+            cl_kernel k_rp = clCreateKernel(prog_rp, "kernel_gemm_moe_q5_k_f32_ns_coopmat", &err);
+            CL_CHECK(err);
+            backend_ctx->mul_mat_id.moe_coopmat_rp[backend_ctx->mul_mat_id.kernel_gemm_moe_q5_k_f32_ns_coopmat] = k_rp;
+            CL_CHECK(clReleaseProgram(prog_rp));
+            GGML_LOG_CONT(".");
+        }
     }
 
     // gemm_moe_q6_k_f32_ns_coopmat, same options as the mxfp4 one
@@ -670,6 +724,15 @@ static void load_cl_kernels_coopmat(ggml_backend_opencl_context * backend_ctx) {
         if (prog) {
             CL_CHECK((backend_ctx->mul_mat_id.kernel_gemm_moe_q6_k_f32_ns_coopmat = clCreateKernel(prog, "kernel_gemm_moe_q6_k_f32_ns_coopmat", &err), err));
             CL_CHECK(clReleaseProgram(prog));
+            GGML_LOG_CONT(".");
+        }
+        // the same kernel with A from registers and a packed B (MOE_RP in the source)
+        cl_program prog_rp = backend_ctx->mul_mat_id.kernel_gemm_moe_q6_k_f32_ns_coopmat ? build_program_from_source(backend_ctx, kernel_src.c_str(), q6_k_coopmat_opts + " -DMOE_RP", false) : nullptr;
+        if (prog_rp) {
+            cl_kernel k_rp = clCreateKernel(prog_rp, "kernel_gemm_moe_q6_k_f32_ns_coopmat", &err);
+            CL_CHECK(err);
+            backend_ctx->mul_mat_id.moe_coopmat_rp[backend_ctx->mul_mat_id.kernel_gemm_moe_q6_k_f32_ns_coopmat] = k_rp;
+            CL_CHECK(clReleaseProgram(prog_rp));
             GGML_LOG_CONT(".");
         }
     }
