@@ -495,6 +495,29 @@ static void load_cl_kernels_coopmat(ggml_backend_opencl_context * backend_ctx) {
             GGML_LOG_CONT(".");
         }
     }
+    // gemm_moe_mxfp4_f32_ns_coopmat_rp: the same GEMM with A dequantized into registers and a packed B,
+    // in its own program for the reason given in the kernel source
+    backend_ctx->mul_mat_id.kernel_gemm_moe_mxfp4_f32_ns_coopmat_rp = nullptr;
+    {
+#ifdef GGML_OPENCL_EMBED_KERNELS
+        const std::string kernel_src {
+            #include "gemm_moe_mxfp4_f32_ns_coopmat_rp.cl.h"
+        };
+#else
+        const std::string kernel_src = read_file("gemm_moe_mxfp4_f32_ns_coopmat_rp.cl");
+#endif
+        std::string coopmat_opts =
+            " -cl-std=CL3.0 "
+            " -qcom-ray-tracing-kernel "
+            " -qcom-disable-promote-pointer-to-texture ";
+
+        cl_program prog = build_program_from_source(backend_ctx, kernel_src.c_str(), coopmat_opts, false);
+        if (prog) {
+            CL_CHECK((backend_ctx->mul_mat_id.kernel_gemm_moe_mxfp4_f32_ns_coopmat_rp = clCreateKernel(prog, "kernel_gemm_moe_mxfp4_f32_ns_coopmat_rp", &err), err));
+            CL_CHECK(clReleaseProgram(prog));
+            GGML_LOG_CONT(".");
+        }
+    }
     // gemm_moe_q4_0_f32_ns_coopmat, same options as the mxfp4 one
     if (backend_ctx->mul_mat_id.kernel_gemm_moe_q4_0_f32_ns_coopmat == nullptr) {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -3213,6 +3236,7 @@ void ggml_cl_load_kernels_mul_mat_adreno(ggml_backend_opencl_context * backend_c
 
         CL_CHECK((backend_ctx->mul_mat_id.kernel_moe_reorder_b = clCreateKernel(prog, "kernel_moe_reorder_b", &err), err));
         CL_CHECK((backend_ctx->mul_mat_id.kernel_moe_reorder_b_f16 = clCreateKernel(prog, "kernel_moe_reorder_b_f16", &err), err));
+        CL_CHECK((backend_ctx->mul_mat_id.kernel_moe_reorder_b_f16_packed = clCreateKernel(prog, "kernel_moe_reorder_b_f16_packed", &err), err));
         CL_CHECK(clReleaseProgram(prog));
         GGML_LOG_CONT(".");
     }

@@ -898,6 +898,8 @@ struct ggml_opencl_mul_mat_id_kernels {
     cl_kernel kernel_transpose_activation_q8;
     cl_kernel kernel_moe_reorder_b;
     cl_kernel kernel_moe_reorder_b_f16 = nullptr;
+    cl_kernel kernel_moe_reorder_b_f16_packed = nullptr;          // packed f16 B for the _rp coopmat mxfp4 MoE GEMM
+    cl_kernel kernel_gemm_moe_mxfp4_f32_ns_coopmat_rp = nullptr;  // register-A / packed-B coopmat mxfp4 MoE GEMM
     cl_kernel kernel_gemm_moe_mxfp4_f32_ns_coopmat = nullptr;
     cl_kernel kernel_gemm_moe_q4_0_f32_ns_coopmat = nullptr;
     cl_kernel kernel_gemm_moe_q4_1_f32_ns_coopmat = nullptr;

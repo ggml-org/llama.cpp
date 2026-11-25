@@ -3270,8 +3270,15 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
                     const bool use_moe_coopmat = !use_moe_dp4a &&
                                                  (mxfp4_moe_coopmat_env ? (atoi(mxfp4_moe_coopmat_env) != 0) : true) &&
                                                  backend_ctx->mul_mat_id.kernel_gemm_moe_mxfp4_f32_ns_coopmat != nullptr;
+                    // register-A / packed-B variant, GGML_OPENCL_MXFP4_MOE_COOPMAT_RP=0 keeps the original
+                    static const char * mxfp4_moe_coopmat_rp_env = getenv("GGML_OPENCL_MXFP4_MOE_COOPMAT_RP");
+                    const bool use_moe_coopmat_rp = use_moe_coopmat &&
+                                                    (mxfp4_moe_coopmat_rp_env ? (atoi(mxfp4_moe_coopmat_rp_env) != 0) : true) &&
+                                                    backend_ctx->mul_mat_id.kernel_gemm_moe_mxfp4_f32_ns_coopmat_rp != nullptr &&
+                                                    backend_ctx->mul_mat_id.kernel_moe_reorder_b_f16_packed != nullptr;
                     if (use_moe_coopmat) {
-                        kernel = backend_ctx->mul_mat_id.kernel_gemm_moe_mxfp4_f32_ns_coopmat;
+                        kernel = use_moe_coopmat_rp ? backend_ctx->mul_mat_id.kernel_gemm_moe_mxfp4_f32_ns_coopmat_rp
+                                                    : backend_ctx->mul_mat_id.kernel_gemm_moe_mxfp4_f32_ns_coopmat;
                     }
 
                     cl_buffer_region region;
@@ -3327,7 +3334,7 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
                             &status);
                         CL_CHECK(status);
 
-                        cl_kernel rk = backend_ctx->mul_mat_id.kernel_moe_reorder_b_f16;
+                        cl_kernel rk = use_moe_coopmat_rp ? backend_ctx->mul_mat_id.kernel_moe_reorder_b_f16_packed : backend_ctx->mul_mat_id.kernel_moe_reorder_b_f16;
                         CL_CHECK(clSetKernelArg(rk, 0, sizeof(cl_mem),         &sub_buf_src1_pre));
                         CL_CHECK(clSetKernelArg(rk, 1, sizeof(cl_mem),         &buf_src2));
                         CL_CHECK(clSetKernelArg(rk, 2, sizeof(cl_mem),         &buf_src1_reordered));
