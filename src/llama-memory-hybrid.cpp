@@ -87,7 +87,8 @@ llama_memory_context_ptr llama_memory_hybrid::init_batch(llama_batch_allocr & ba
                 //   so that the rollback snapshots remain valid
                 const uint32_t n_rs_seq = mem_recr->n_rs_seq;
 
-                ubatch = balloc.split_equal(n_ubatch, !unified, n_rs_seq > 0 ? n_rs_seq + 1 : 0);
+                // LLAMA_RS_STRIDE (rs_stride_rows > 0): a sequence of up to that many tokens stays in one ubatch
+                ubatch = balloc.split_equal(n_ubatch, !unified, n_rs_seq > 0 ? n_rs_seq + 1 : 0, mem_recr->rs_stride_rows);
             }
 
             if (ubatch.n_tokens == 0) {

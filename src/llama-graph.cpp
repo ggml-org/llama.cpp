@@ -4426,6 +4426,44 @@ void llm_graph_context::build_conv_state_store(
         cb(s_slot_rev, "s_slot_rev", -1);
     }
 
+    // LLAMA_RS_STRIDE (opt-in, llama_memory_recurrent::rs_stride_for; 1 = the store below as before): a ubatch of n > K
+    // tokens keeps the history after tokens 0, S, 2S, ... in the slots K-1, K-2, ... and the final one in slot 0, the
+    // same slots the delta-net step writes its states to (ggml_gated_delta_net_set_stride)
+    const int64_t rs_stride = (int64_t) mctx_cur->get_mem()->rs_stride_for((uint32_t) n);
+    if (rs_stride > 1) {
+        GGML_ASSERT(n > K && rs_stride*(K - 1) >= n - 1);
+
+        // the history after token t is the n_cols columns from t + 1 on; M tokens i*S < n - 1 lie on the stride
+        const int64_t M = std::min<int64_t>(K - 1, (n - 1 + rs_stride - 1)/rs_stride);
+
+        // [n_cols, slot, channel, seq] view of the cells of this ubatch
+        ggml_tensor * slots = ggml_view_4d(ctx0, s,
+                n_cols, K, channels, n_seqs,
+                (size_t) mctx_cur->get_size()*row_size, ggml_row_size(s->type, n_cols), row_size,
+                cell_offs);
+
+        // window i starts at column i*S + 1 and is slot K - 1 - i: the head {K-1, ..., K-M} of the slot order
+        ggml_tensor * order_strided = ggml_view_1d(ctx0, s_slot_rev, M, 0);
+        ggml_tensor * windows_strided = ggml_view_4d(ctx0, conv_x,
+                n_cols, M, channels, n_seqs,
+                (size_t) rs_stride*ggml_element_size(conv_x), conv_x->nb[1], conv_x->nb[2],
+                ggml_row_size(conv_x->type, 1));
+        ggml_build_forward_expand(gf, ggml_set_rows(ctx0, slots, windows_strided, order_strided));
+
+        // the final history (after token n - 1) is slot 0: the same store a one-token ubatch makes
+        ggml_tensor * order_final = ggml_view_1d(ctx0, s_slot_rev, 1, ggml_row_size(GGML_TYPE_I32, K - 1));
+        ggml_tensor * window_final = ggml_view_4d(ctx0, conv_x,
+                n_cols, 1, channels, n_seqs,
+                ggml_element_size(conv_x), conv_x->nb[1], conv_x->nb[2],
+                ggml_row_size(conv_x->type, n));
+        ggml_tensor * slots_final = ggml_view_4d(ctx0, s,
+                n_cols, K, channels, n_seqs,
+                (size_t) mctx_cur->get_size()*row_size, ggml_row_size(s->type, n_cols), row_size,
+                cell_offs);
+        ggml_build_forward_expand(gf, ggml_set_rows(ctx0, slots_final, window_final, order_final));
+        return;
+    }
+
     ggml_tensor * slot_order = ggml_view_1d(ctx0, s_slot_rev, Kw, ggml_row_size(GGML_TYPE_I32, K - Kw));
 
     // window w starts at column n - (Kw - 1) + w (ascending time) and is rollback slot Kw - 1 - w,

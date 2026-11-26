@@ -46,6 +46,10 @@ public:
     void clear(bool data) override;
 
     bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) override;
+
+    // LLAMA_RS_STRIDE: the largest position p <= p0 for which seq_rm(seq_id, p, -1) is possible with the rollback
+    // snapshots of the last ubatch (p == p0: exactly; p < p0: the tokens p..p0-1 have to be decoded again), -1 if none
+    llama_pos seq_rm_floor(llama_seq_id seq_id, llama_pos p0) const;
     void seq_cp  (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) override;
     void seq_keep(llama_seq_id seq_id)                                                          override;
     void seq_add (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, llama_pos shift) override;
@@ -78,6 +82,26 @@ public:
     // per-seq rollback index
     std::vector<uint32_t> rs_idx;
 
+    // LLAMA_RS_STRIDE=<rows> (opt-in; 0 = unset = off, then nothing below is used). Strided rollback snapshots: a ubatch
+    // of n tokens per sequence with K < n <= rows (K = n_rs_seq + 1) keeps, instead of the states after its last K
+    // tokens, the final state in plane 0 and the states after the tokens 0, S, 2S, ... in the planes K-1, K-2, ...
+    // with S = ceil((n - 1) / (K - 1)). A rollback inside such a ubatch is possible to every kept token (seq_rm), and
+    // to any other token by rolling back to the kept one before it and decoding the tokens in between again
+    // (seq_rm_floor tells the caller how many). No memory is added: the planes are the n_rs_seq ones. The batch
+    // splitter keeps a sequence of up to `rows` tokens in one ubatch (llama_batch_allocr::split_equal n_keep_whole).
+    // Only for the model graphs that store their recurrent rows through build_conv_state_store and
+    // llm_build_delta_net_base::build_recurrent_attn, and backends whose GATED_DELTA_NET reads the stride (CPU, SYCL).
+    uint32_t rs_stride_rows = 0;
+
+    // the stride S of a ubatch with n_seq_tokens tokens per sequence; 1 = the classic layout
+    uint32_t rs_stride_for(uint32_t n_seq_tokens) const {
+        const uint32_t K = n_rs_seq + 1;
+        if (rs_stride_rows == 0 || K < 2 || n_seq_tokens <= K || n_seq_tokens > rs_stride_rows) {
+            return 1;
+        }
+        return (n_seq_tokens - 1 + K - 2) / (K - 1);
+    }
+
     void set_rs_idx(llama_seq_id seq_id, uint32_t idx);
 
     // computed before each graph build
@@ -96,6 +120,12 @@ public:
         // largest rollback whose snapshot the last ubatch guarantees: a ubatch of n <= n_rs_seq + 1 tokens
         // writes snapshots 0..n-1, a longer one only guarantees the final state (ggml_gated_delta_net)
         uint32_t rs_max = 0;
+
+        // LLAMA_RS_STRIDE: the last ubatch had rs_n tokens of this sequence and kept strided snapshots (rs_stride > 1,
+        // then rs_max is 0): the state after its token t (t < rs_n - 1, t % rs_stride == 0) is in plane
+        // n_rs_seq - t / rs_stride
+        uint32_t rs_stride = 1;
+        uint32_t rs_n      = 0;
 
         std::set<llama_seq_id> seq_id;
 

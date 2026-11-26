@@ -133,6 +133,35 @@ llama_memory_recurrent::llama_memory_recurrent(
         }
     }
 
+    // LLAMA_RS_STRIDE=<rows> (opt-in, see the header): only the qwen35 graph is validated (27B on 3 x A770, tensor split)
+    {
+        const char * e    = getenv("LLAMA_RS_STRIDE");
+        const int    rows = e != nullptr ? atoi(e) : 0;
+        if (rows > 0 && !is_empty()) {
+            bool         ok  = model.arch == LLM_ARCH_QWEN35 && this->n_rs_seq >= 1 && (uint32_t) rows > this->n_rs_seq + 1;
+            const char * why = ok ? "" : "needs the qwen35 architecture, n_rs_seq >= 1 and rows > n_rs_seq + 1";
+            for (int i = 0; ok && offload && i < n_layer; i++) {
+                if (r_l[i] == nullptr) {
+                    continue;
+                }
+                // the stride is an op parameter that only the CPU and SYCL kernels read (Meta passes it to its devices)
+                const char * dn = ggml_backend_dev_name(model.dev_layer(i));
+                if (strncmp(dn, "SYCL", 4) != 0 && strncmp(dn, "Meta", 4) != 0 && strncmp(dn, "CPU", 3) != 0) {
+                    ok  = false;
+                    why = "a recurrent layer is on a backend without strided snapshots";
+                }
+            }
+            if (ok) {
+                rs_stride_rows = (uint32_t) rows;
+                LLAMA_LOG_WARN("%s: LLAMA_RS_STRIDE: strided rollback snapshots for ubatches of %u to %u tokens per sequence "
+                               "(%u planes, a rollback point every %u tokens at %u tokens)\n", __func__,
+                        this->n_rs_seq + 2, rs_stride_rows, this->n_rs_seq + 1, rs_stride_for(rs_stride_rows), rs_stride_rows);
+            } else {
+                LLAMA_LOG_WARN("%s: LLAMA_RS_STRIDE=%d ignored: %s\n", __func__, rows, why);
+            }
+        }
+    }
+
     // the rollback slot order for build_conv_state_store, once per buffer type of the cache (see get_conv_slot_rev)
     if (n_rs_seq > 0) {
         const int64_t K = (int64_t) n_rs_seq + 1;
@@ -179,6 +208,8 @@ void llama_memory_recurrent::clear(bool data) {
         cells[i].src = -1;
         cells[i].tail = -1;
         cells[i].rs_max = 0;
+        cells[i].rs_stride = 1;
+        cells[i].rs_n = 0;
     }
 
     head = 0;
@@ -244,6 +275,15 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
                     cell.pos = p0 - 1;
                     return true;
                 }
+                // LLAMA_RS_STRIDE: the last ubatch kept the states after its tokens 0, S, 2S, ... (see the header)
+                if (!pending && cell.rs_stride > 1 && rollback >= 1 && rollback < (llama_pos) cell.rs_n) {
+                    const uint32_t t_keep = cell.rs_n - 1 - (uint32_t) rollback;
+                    if (t_keep % cell.rs_stride == 0 && t_keep / cell.rs_stride < n_rs_seq) {
+                        set_rs_idx(seq_id, n_rs_seq - t_keep / cell.rs_stride);
+                        cell.pos = p0 - 1;
+                        return true;
+                    }
+                }
                 return false;
             }
             // invalidate tails which will be cleared
@@ -288,6 +328,40 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
     }
 
     return true;
+}
+
+llama_pos llama_memory_recurrent::seq_rm_floor(llama_seq_id seq_id, llama_pos p0) const {
+    if (seq_id < 0 || (uint32_t) seq_id >= n_seq_max || (uint32_t) seq_id >= size || p0 < 0) {
+        return -1;
+    }
+
+    const int32_t tail_id = cells[seq_id].tail;
+    if (tail_id < 0) {
+        return p0;
+    }
+
+    const auto & cell = cells[tail_id];
+
+    // nothing of the recurrent state has to move back (as seq_rm)
+    if (p0 > cell.pos || p0 == 0 || is_empty()) {
+        return p0;
+    }
+    if (cell.seq_id.size() > 1 || rs_idx[seq_id] != 0) {
+        return -1;
+    }
+
+    const llama_pos rollback = cell.pos - (p0 - 1);
+    if (rollback <= (llama_pos) cell.rs_max) {
+        return p0;
+    }
+    if (cell.rs_stride > 1 && rollback < (llama_pos) cell.rs_n) {
+        const uint32_t t_keep = cell.rs_n - 1 - (uint32_t) rollback;
+        if (t_keep / cell.rs_stride < n_rs_seq) {
+            return p0 - (llama_pos) (t_keep % cell.rs_stride);
+        }
+    }
+
+    return -1;
 }
 
 void llama_memory_recurrent::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
@@ -493,7 +567,7 @@ llama_memory_context_ptr llama_memory_recurrent::init_batch(llama_batch_allocr &
                 // [TAG_RECURRENT_ROLLBACK_SPLITS]
                 // the trailing (1 + n_rs_seq) tokens of each seq must stay in the same ubatch
                 //   so that the rollback snapshots remain valid
-                ubatch = balloc.split_equal(n_ubatch, true, n_rs_seq > 0 ? n_rs_seq + 1 : 0);
+                ubatch = balloc.split_equal(n_ubatch, true, n_rs_seq > 0 ? n_rs_seq + 1 : 0, rs_stride_rows);
             }
 
             if (ubatch.n_tokens == 0) {
@@ -657,6 +731,8 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
                 empty_cell.pos = orig_cell.pos;
                 empty_cell.src = orig_cell.src;
                 empty_cell.rs_max = orig_cell.rs_max;
+                empty_cell.rs_stride = orig_cell.rs_stride;
+                empty_cell.rs_n = orig_cell.rs_n;
                 orig_cell.seq_id.erase(seq_id);
                 empty_cell.seq_id.insert(seq_id); // will be overwritten
                 GGML_ASSERT(!orig_cell.is_empty()); // has at least one remaining seq_id
@@ -688,6 +764,8 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
             std::swap(dst_cell.pos, src_cell.pos);
             std::swap(dst_cell.src, src_cell.src);
             std::swap(dst_cell.rs_max, src_cell.rs_max);
+            std::swap(dst_cell.rs_stride, src_cell.rs_stride);
+            std::swap(dst_cell.rs_n, src_cell.rs_n);
             std::swap(dst_cell.seq_id, src_cell.seq_id);
 
             // swap tails
@@ -722,6 +800,8 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
             // tokens, not just this ubatch's: cell.rs_max still holds the first half's value here.
             const uint32_t reach = std::min<uint32_t>(n_rs_seq, cell.rs_max + n_seq_tokens);
             cell.rs_max = n_seq_tokens <= n_rs_seq + 1 ? reach : 0;
+            cell.rs_stride = 1;
+            cell.rs_n = 0;
         } else {
             // LLAMA_RS_LONG_TAIL=1: a ubatch longer than n_rs_seq + 1 also guarantees its last n_rs_seq + 1 states. Valid
             // only where the GATED_DELTA_NET kernel writes the snapshots of the last K tokens for any length (the SYCL
@@ -729,6 +809,14 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
             // only the final state does not), so it is off by default and meant for the 3 x Arc Pro B70 system (SYCL) only
             static const bool long_tail = [] { const char * e = getenv("LLAMA_RS_LONG_TAIL"); return e != nullptr && atoi(e) != 0; }();
             cell.rs_max = n_seq_tokens <= n_rs_seq + 1 ? n_seq_tokens - 1 : (long_tail ? n_rs_seq : 0);
+
+            // LLAMA_RS_STRIDE: the graph of this ubatch keeps strided snapshots (the same rs_stride_for in
+            // build_conv_state_store and build_recurrent_attn), not the last n_rs_seq + 1 states
+            cell.rs_stride = rs_stride_for(n_seq_tokens);
+            cell.rs_n      = cell.rs_stride > 1 ? n_seq_tokens : 0;
+            if (cell.rs_stride > 1) {
+                cell.rs_max = 0;
+            }
         }
         cell.seq_id.clear();
         for (int32_t j = 0; j < ubatch.n_seq_id[i]; ++j) {
@@ -1717,6 +1805,8 @@ void llama_memory_recurrent::tape_commit(llama_seq_id seq_id, uint32_t cell, uin
     auto & c = cells[cell];
     c.pos    = tape_arms[seq_id].pos0 + (llama_pos) n_keep - 1;
     c.rs_max = 0; // only plane 0 is rebuilt: no rollback into the older planes
+    c.rs_stride = 1;
+    c.rs_n = 0;
     rs_idx[seq_id] = 0;
 
     if (!keep_armed) {
@@ -1930,6 +2020,8 @@ void llama_memory_recurrent::tape_restore_done(llama_seq_id seq_id) {
     auto & c = cells[a.save_cell];
     c.pos    = a.save_pos;
     c.rs_max = 0;
+    c.rs_stride = 1;
+    c.rs_n = 0;
     rs_idx[seq_id] = 0;
 }
 

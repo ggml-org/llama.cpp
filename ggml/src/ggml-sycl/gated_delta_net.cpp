@@ -6,7 +6,9 @@
 #include <cmath>
 
 
-template <int S_v, bool KDA, bool keep_rs_t>
+// rs_strided_t (LLAMA_RS_STRIDE, see ggml_gated_delta_net_set_stride): slot 0 = the final state, slot K-1-i = the state
+// after token i*rs_stride; false = the last min(n_tokens, K) states as before (rs_stride is not read)
+template <int S_v, bool KDA, bool keep_rs_t, bool rs_strided_t>
 void gated_delta_net_sycl(const float *     q,
                           const float *     k,
                           const float *     v,
@@ -32,7 +34,8 @@ void gated_delta_net_sycl(const float *     q,
                           int64_t           state_slot_stride,
                           int               K,
                           const int32_t *   state_ids,
-                          int64_t           state_row_stride) {
+                          int64_t           state_row_stride,
+                          int               rs_stride) {
     auto           item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
     const uint32_t h_idx    = item_ct1.get_group(2);
     const uint32_t sequence = item_ct1.get_group(1);
@@ -147,7 +150,10 @@ void gated_delta_net_sycl(const float *     q,
 
     // Write state back to global memory
         if constexpr (keep_rs_t) {
-            const int target_slot = (int) n_tokens - 1 - t;
+            int target_slot = (int) n_tokens - 1 - t;
+            if constexpr (rs_strided_t) {
+                target_slot = t == (int) n_tokens - 1 ? 0 : (t % rs_stride == 0 ? K - 1 - t / rs_stride : -1);
+            }
             if (target_slot >= 0 && target_slot < K) {
                 float * curr_state = state + target_slot * state_slot_stride;
 #pragma unroll
@@ -168,7 +174,7 @@ void gated_delta_net_sycl(const float *     q,
     }
 }
 
-template <bool KDA, bool keep_rs_t>
+template <bool KDA, bool keep_rs_t, bool rs_strided_t = false>
 static void launch_gated_delta_net(const float *   q_d,
                                    const float *   k_d,
                                    const float *   v_d,
@@ -197,7 +203,8 @@ static void launch_gated_delta_net(const float *   q_d,
                                    int             K,
                                    dpct::queue_ptr stream,
                                    const int32_t * state_ids,
-                                   int64_t         state_row_stride) {
+                                   int64_t         state_row_stride,
+                                   int             rs_stride = 0) {
     //TODO: Add chunked kernel for even faster pre-fill
     const int warp_size = ggml_sycl_info().devices[ggml_sycl_get_device()].warp_size;
 
@@ -214,9 +221,9 @@ static void launch_gated_delta_net(const float *   q_d,
                 constexpr int sv = 16;
                 stream->parallel_for(sycl::nd_range<3>(grid_dims * block_dims, block_dims),
                                      [=](sycl::nd_item<3> /*item_ct1*/) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
-                                         gated_delta_net_sycl<sv, KDA, keep_rs_t>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H, n_tokens,
+                                         gated_delta_net_sycl<sv, KDA, keep_rs_t, rs_strided_t>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H, n_tokens,
                                                                        sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2,
-                                                                       sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, state_ids, state_row_stride);
+                                                                       sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, state_ids, state_row_stride, rs_stride);
                                      });
             }
             break;
@@ -225,9 +232,9 @@ static void launch_gated_delta_net(const float *   q_d,
                 constexpr int sv = 32;
                 stream->parallel_for(sycl::nd_range<3>(grid_dims * block_dims, block_dims),
                                      [=](sycl::nd_item<3> /*item_ct1*/) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
-                                         gated_delta_net_sycl<sv, KDA, keep_rs_t>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H, n_tokens,
+                                         gated_delta_net_sycl<sv, KDA, keep_rs_t, rs_strided_t>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H, n_tokens,
                                                                        sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2,
-                                                                       sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, state_ids, state_row_stride);
+                                                                       sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, state_ids, state_row_stride, rs_stride);
                                      });
             }
             break;
@@ -236,9 +243,9 @@ static void launch_gated_delta_net(const float *   q_d,
                 constexpr int sv = 64;
                 stream->parallel_for(sycl::nd_range<3>(grid_dims * block_dims, block_dims),
                                         [=](sycl::nd_item<3> /*item_ct1*/) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
-                                            gated_delta_net_sycl<sv, KDA, keep_rs_t>(
+                                            gated_delta_net_sycl<sv, KDA, keep_rs_t, rs_strided_t>(
                                                 q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H, n_tokens, sq1, sq2,
-                                                sq3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, state_ids, state_row_stride);
+                                                sq3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, state_ids, state_row_stride, rs_stride);
                                         });
             }
             break;
@@ -248,9 +255,9 @@ static void launch_gated_delta_net(const float *   q_d,
                 constexpr int sv = 128;
                 stream->parallel_for(sycl::nd_range<3>(grid_dims * block_dims, block_dims),
                                         [=](sycl::nd_item<3> /*item_ct1*/) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
-                                            gated_delta_net_sycl<sv, KDA, keep_rs_t>(
+                                            gated_delta_net_sycl<sv, KDA, keep_rs_t, rs_strided_t>(
                                                 q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H, n_tokens, sq1, sq2,
-                                                sq3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, state_ids, state_row_stride);
+                                                sq3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, state_ids, state_row_stride, rs_stride);
                                         });
             }
             break;
@@ -326,6 +333,8 @@ static void ggml_sycl_op_gated_delta_net_impl(ggml_backend_sycl_context & ctx, g
     // K (snapshot slot count) is an op param; state holds s0 only [S_v, S_v, H, n_seqs].
     const int K = ggml_get_op_params_i32(dst, 0);
     const bool keep_rs = K > 1;
+    // strided snapshots (ggml_gated_delta_net_set_stride, opt-in): its own kernel instance, the default one is untouched
+    const int rs_stride = ggml_get_op_params_i32(dst, 1);
 
     // recurrent state -> dst tail (after attention scores), or the cache when fusing
     float * state_d           = dst_d + S_v * H * n_tokens * n_seqs;
@@ -342,7 +351,18 @@ static void ggml_sycl_op_gated_delta_net_impl(ggml_backend_sycl_context & ctx, g
         }
     }
 
-    if (kda) {
+    if (keep_rs && rs_stride > 1) {
+        GGML_ASSERT(n_tokens > K && (int64_t) rs_stride * (K - 1) >= n_tokens - 1);
+        if (kda) {
+            launch_gated_delta_net<true, true, true>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d,
+                S_v, H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
+                sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, stream, state_ids, state_row_stride, rs_stride);
+        } else {
+            launch_gated_delta_net<false, true, true>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d,
+                S_v, H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
+                sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, stream, state_ids, state_row_stride, rs_stride);
+        }
+    } else if (kda) {
         if (keep_rs) {
             launch_gated_delta_net<true, true>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d,
                 S_v, H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,

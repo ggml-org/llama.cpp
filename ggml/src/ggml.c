@@ -6422,6 +6422,21 @@ struct ggml_tensor * ggml_gated_delta_net(
     return result;
 }
 
+void ggml_gated_delta_net_set_stride(struct ggml_tensor * gdn, int32_t stride) {
+    GGML_ASSERT(gdn->op == GGML_OP_GATED_DELTA_NET);
+
+    const int32_t K        = ggml_get_op_params_i32(gdn, 0);
+    const int64_t n_tokens = gdn->src[2]->ne[2];
+
+    if (stride > 1) {
+        // every token index t < n_tokens - 1 on the stride must have a slot: t/stride <= K - 2
+        GGML_ASSERT(K >= 2 && n_tokens > K);
+        GGML_ASSERT((int64_t) stride * (K - 1) >= n_tokens - 1);
+    }
+
+    ggml_set_op_params_i32(gdn, 1, stride > 1 ? stride : 0);
+}
+
 // ggml_lightning_indexer
 
 struct ggml_tensor * ggml_lightning_indexer(

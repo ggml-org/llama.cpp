@@ -662,7 +662,7 @@ llama_ubatch llama_batch_allocr::split_simple(uint32_t n_ubatch) {
     return ubatch_add(idxs, idxs.size(), false);
 }
 
-llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential, uint32_t n_keep_tail) {
+llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential, uint32_t n_keep_tail, uint32_t n_keep_whole) {
     if (sequential && has_cpl) {
         LLAMA_LOG_ERROR("%s: sequential split is not supported when there are coupled sequences in the input batch (you may need to use the -kvu flag)\n", __func__);
 
@@ -767,12 +767,20 @@ llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential,
             return (uint32_t) (seq_set_map[cur_seq_set[s]].size() - cur_idx[s]);
         };
 
+        // LLAMA_RS_STRIDE (n_keep_whole > 0, else as before): the tail of a seq with at most n_keep_whole tokens in the
+        // batch is the whole seq, so it is either complete in this ubatch or deferred (extended alone below)
+        n_keep_whole = std::min(n_keep_whole, n_ubatch);
+        auto n_tail = [&](uint32_t s) {
+            const uint32_t n_all = (uint32_t) seq_set_map[cur_seq_set[s]].size();
+            return n_keep_whole > 0 && n_all <= n_keep_whole ? std::max(n_all, n_keep_tail) : n_keep_tail;
+        };
+
         // keep the longest prefix of seqs that satisfy the constraint, to preserve sequential seq ids
         uint32_t n_keep = 0;
         while (n_keep < n_seqs) {
             const uint32_t remaining = n_remaining(n_keep);
 
-            if (remaining != 0 && remaining < n_keep_tail) {
+            if (remaining != 0 && remaining < n_tail(n_keep)) {
                 break;
             }
 

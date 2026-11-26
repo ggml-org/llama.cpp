@@ -8265,7 +8265,11 @@ struct sycl_op_timing {
     }
     void graph_done_dev0() {
         std::lock_guard<std::mutex> lock(mtx);
-        if (++graphs < (ggml_sycl_op_timing_mode() == 3 ? 2048 : 64)) {
+        // GGML_SYCL_OP_TIMING_GRAPHS=N (profiling only): graphs per report instead of 2048 (mode 3) / 64, for graph
+        // shapes that are rare (a 33-token verify: ~75 per 240-line edit); GGML_SYCL_OP_TIMING_KEYS=N: lines per report
+        static const int n_report = [] { const char * e = getenv("GGML_SYCL_OP_TIMING_GRAPHS"); return e && atoi(e) > 0 ? atoi(e) : (ggml_sycl_op_timing_mode() == 3 ? 2048 : 64); }();
+        static const size_t n_keys = [] { const char * e = getenv("GGML_SYCL_OP_TIMING_KEYS"); return (size_t) (e && atoi(e) > 0 ? atoi(e) : 60); }();
+        if (++graphs < n_report) {
             return;
         }
         std::vector<std::pair<std::string, std::pair<double, int64_t>>> v(acc.begin(), acc.end());
@@ -8277,7 +8281,7 @@ struct sycl_op_timing {
         fprintf(stderr, "[op-timing] %d decode graphs on card 0: %.2f ms per graph summed over cards (%s)\n", graphs,
                 1e3 * total / graphs, ggml_sycl_op_timing_mode() == 2 ? "host submit time only" :
                 ggml_sycl_op_timing_mode() == 3 ? "GPU timestamps, no host waits" : "sync around each op");
-        for (size_t j = 0; j < v.size() && j < 60; ++j) {
+        for (size_t j = 0; j < v.size() && j < n_keys; ++j) {
             fprintf(stderr, "[op-timing]   %8.3f ms/graph %5.1f%% %7.1f/graph  %s\n", 1e3 * v[j].second.first / graphs,
                     100.0 * v[j].second.first / total, (double) v[j].second.second / graphs, v[j].first.c_str());
         }

@@ -789,6 +789,15 @@ extern "C" {
                  llama_pos p0,
                  llama_pos p1);
 
+    // LLAMA_RS_STRIDE (opt-in, recurrent and hybrid memories; see llama_memory_recurrent::rs_stride_rows)
+    // llama_memory_rs_stride_rows: the largest number of tokens of one sequence in a batch for which the recurrent
+    //   state keeps strided rollback points; 0 = off, or not such a memory
+    // llama_memory_seq_rm_floor: the largest position p <= p0 for which llama_memory_seq_rm(mem, seq_id, p, -1) can
+    //   move the recurrent state back with the snapshots of the last decode; the caller then decodes the tokens
+    //   p..p0-1 again. Returns p0 when it is possible exactly or no recurrent state has to move, -1 if there is none
+    LLAMA_API uint32_t  llama_memory_rs_stride_rows(llama_memory_t mem);
+    LLAMA_API llama_pos llama_memory_seq_rm_floor(llama_memory_t mem, llama_seq_id seq_id, llama_pos p0);
+
     // Copy all tokens that belong to the specified sequence to another sequence
     // p0 < 0 : [0,  p1]
     // p1 < 0 : [p0, inf)

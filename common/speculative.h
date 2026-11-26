@@ -95,6 +95,12 @@ void common_speculative_draft(common_speculative * spec);
 // informs the speculative context that n_accepted tokens were accepted by the target model
 void common_speculative_accept(common_speculative * spec, llama_seq_id, uint16_t n_accepted);
 
+// LLAMA_RS_STRIDE (server): the next batch of seq_id starts with n_replay tokens that were accepted before and that
+// the target decodes again, ahead of the sampled token; the draft context keeps them (only what follows the last
+// accepted token is removed there). draft-mtp skips those rows in its catch-up and counts its verify rows after
+// them; call it after common_speculative_accept
+void common_speculative_set_replay(common_speculative * spec, llama_seq_id seq_id, int32_t n_replay);
+
 // gen-overlap r3: the drafter that produced this sequence's last draft (COMMON_SPECULATIVE_TYPE_NONE = none yet)
 enum common_speculative_type common_speculative_last_type(const common_speculative * spec, llama_seq_id seq_id);
 

@@ -651,6 +651,19 @@ struct server_slot {
     bool spec_is_replay = false;
     std::mt19937 spec_synth_rng;
 
+    // LLAMA_RS_STRIDE (opt-in, llama_memory_rs_stride_rows > 0): a verify batch longer than n_rs_seq + 1 rows takes no
+    // host checkpoint; the recurrent memory keeps a rollback point every few rows of it instead
+    bool spec_rs_strided = false;
+    // the last spec_replay_n tokens of prompt.tokens are not in the context memory: a rejected long draft was rolled back
+    // to the rollback point before them; they are decoded again at the start of the slot's next batch
+    int32_t spec_replay_n = 0;
+    // per task: verify batches on strided snapshots, their partial rejections, how many of those hit a rollback point,
+    // tokens decoded again
+    uint64_t n_rs_strided = 0;
+    uint64_t n_rs_rollback = 0;
+    uint64_t n_rs_rollback_exact = 0;
+    uint64_t n_rs_replay_tok = 0;
+
     // LLAMA_SRV_SPEC_GREEDY_FAST: whether the sampler of the current task is greedy-equivalent (and its -inf mask)
     int                  greedy_fast_task = -1;
     bool                 greedy_fast_ok   = false;
@@ -969,6 +982,10 @@ struct server_slot {
 
         spec_is_replay = false;
 
+        spec_rs_strided = false;
+        spec_replay_n   = 0;
+        n_rs_strided = n_rs_rollback = n_rs_rollback_exact = n_rs_replay_tok = 0;
+
         if (spec_tape_armed) {
             llama_spec_tape_disarm(ctx_tgt, id);
             spec_tape_armed = false;
@@ -1152,6 +1169,17 @@ struct server_slot {
     // add sampled token of this slot to the batch, optionally add the speculative draft tokens if any
     void handle_last_sampled_token(server_batch & batch) {
         bool add_ok = true;
+        // LLAMA_RS_STRIDE: tokens accepted from a long draft whose rollback point lies before them are decoded again
+        // first (no output rows: they are already in prompt.tokens and were sent to the client)
+        if (spec_replay_n > 0) {
+            const int32_t n_all = prompt.n_tokens();
+            GGML_ASSERT(spec_replay_n <= n_all);
+            llama_pos p = prompt.tokens.pos_next() - spec_replay_n;
+            for (int32_t i = n_all - spec_replay_n; i < n_all; i++) {
+                add_ok &= batch.add(id, prompt.tokens[i], p++, false, false);
+            }
+            spec_replay_n = 0;
+        }
         // the audio stream has no token before the first step, track the position with a dummy token
         const llama_token tok_track = sampled == LLAMA_TOKEN_NULL ? 0 : sampled;
         if (spec_draft.empty()) {
@@ -1213,6 +1241,17 @@ struct server_slot {
         }
         if (is_processing()) {
             GGML_ASSERT(task);
+
+            // LLAMA_RS_STRIDE: accepted tokens still waiting to be decoded again are not in the target's memory, so the
+            // kept prompt must end before them (the next request of the conversation reads them as prompt tokens);
+            // the draft context, which kept them, is cut at the same position
+            if (spec_replay_n > 0) {
+                prompt.tokens.keep_first(prompt.n_tokens() - spec_replay_n);
+                spec_replay_n = 0;
+                if (ctx_dft) {
+                    llama_memory_seq_rm(llama_get_memory(ctx_dft), id, prompt.tokens.pos_next(), -1);
+                }
+            }
 
             SLT_INF(*this, "stop processing: n_tokens = %d, truncated = %d\n", prompt.n_tokens(), truncated);
 
@@ -1365,6 +1404,14 @@ struct server_slot {
                     draft_ratio, n_draft_accepted, n_draft_total, mean_acc_len);
             SLT_TRC(*this,
                     "     acc per pos = (%s)\n", acceptance_rates_per_pos.c_str());
+        }
+
+        if (n_rs_strided > 0) {
+            SLT_INF(*this, "rs-stride: %llu verify batches on strided snapshots, %llu partly rejected "
+                    "(%llu at a rollback point, %llu with %llu tokens decoded again)\n",
+                    (unsigned long long) n_rs_strided, (unsigned long long) n_rs_rollback,
+                    (unsigned long long) n_rs_rollback_exact, (unsigned long long) (n_rs_rollback - n_rs_rollback_exact),
+                    (unsigned long long) n_rs_replay_tok);
         }
 
         common_speculative_print_stats(spec);
@@ -4916,6 +4963,14 @@ private:
 
                 // A: spec_cap (LLAMA_SPEC_BATCH_BUDGET) limits the draft; B: LLAMA_SPEC_ADAPT below may then set it to 0
                 int n_draft_max = std::min(slot.get_n_draft_max(), spec_cap);
+                // LLAMA_RS_STRIDE: the rows of the slot in the verify batch (tokens decoded again + the sampled token +
+                // the draft) must stay within the rows that keep strided rollback points: no host checkpoint is taken
+                if (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS) {
+                    const int rs_rows = (int) llama_memory_rs_stride_rows(llama_get_memory(ctx_tgt));
+                    if (rs_rows > 0) {
+                        n_draft_max = std::min(n_draft_max, std::max(0, rs_rows - 1 - slot.spec_replay_n));
+                    }
+                }
                 {
                     static const int spec_adapt = [] { const char * e = getenv("LLAMA_SPEC_ADAPT"); return e ? atoi(e) : 0; }();
                     if (spec_adapt == 1 && n_draft_max > 0 && slot.spec_draft.empty() && slot.spec_pause > 0) {
@@ -5064,15 +5119,30 @@ private:
                     ggml_trace("ckl1", slot.id, 0);
                 }
 
-                if (!llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, ckpt.pos_max + 1, -1)) {
+                // LLAMA_RS_STRIDE: the target lacks the spec_replay_n accepted tokens that it decodes again in this step
+                // (0 otherwise); the draft context holds them and loses only what the drafting added after them
+                if (!llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, ckpt.pos_max + 1 + slot.spec_replay_n, -1)) {
                     GGML_ABORT("failed to remove sequence %d\n", slot.id);
+                }
+            }
+
+            // LLAMA_RS_STRIDE: a verify batch of more than n_rs_seq + 1 rows of this slot keeps strided rollback points
+            // (the draft cap above keeps it within llama_memory_rs_stride_rows), so no host checkpoint is needed
+            slot.spec_rs_strided = false;
+            if (!draft.empty() && ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS) {
+                const size_t rs_rows = llama_memory_rs_stride_rows(llama_get_memory(ctx_tgt));
+                const size_t n_rows  = (size_t) slot.spec_replay_n + 1 + draft.size();
+                if (rs_rows > 0 && n_rows > (size_t) llama_n_rs_seq(ctx_tgt) + 1) {
+                    GGML_ASSERT(n_rows <= rs_rows);
+                    slot.spec_rs_strided = true;
+                    slot.n_rs_strided++;
                 }
             }
 
             if (!draft.empty()) {
                 const bool use_ckpt_tgt =
                     ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
-                   (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && draft.size() > llama_n_rs_seq(ctx_tgt));
+                   (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && !slot.spec_rs_strided && draft.size() > llama_n_rs_seq(ctx_tgt));
 
                 const bool use_ckpt_dft =
                    (ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && draft.size() > llama_n_rs_seq(ctx_dft));
@@ -6329,7 +6399,7 @@ private:
                 // the recurrent snapshots are only guaranteed for batches of up to n_rs_seq + 1 tokens, so a longer draft uses its checkpoint
                 const bool use_ckpt_tgt =
                     ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
-                    (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt));
+                    (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && !slot.spec_rs_strided && n_draft > llama_n_rs_seq(ctx_tgt));
 
                 // check for partial draft acceptance
                 if (n_rollback > 0 && use_ckpt_tgt) {
@@ -6600,7 +6670,39 @@ private:
 
             {
                 srv_ht_scope ht_rm(SRV_HT_SEQ_RM);
-                slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
+                llama_pos p_rm = slot.prompt.tokens.pos_next();
+                // LLAMA_RS_STRIDE: a partly rejected long draft. The recurrent state goes back to the rollback point at or
+                // before the last accepted token (a plane switch in the memory); the accepted tokens after that point stay
+                // in prompt.tokens and are decoded again at the start of the slot's next batch (handle_last_sampled_token)
+                if (slot.spec_rs_strided && ids.size() - 1 < n_draft) {
+                    const llama_pos p_floor = llama_memory_seq_rm_floor(llama_get_memory(slot.ctx_tgt), slot.id, p_rm);
+                    if (p_floor < 0 || p_floor > p_rm || p_rm - p_floor > slot.prompt.n_tokens()) {
+                        GGML_ABORT("LLAMA_RS_STRIDE: no rollback point for slot %d at position %d (accepted %zu of %zu draft tokens, floor %d)\n",
+                                slot.id, (int) p_rm, ids.size() - 1, n_draft, (int) p_floor);
+                    }
+                    slot.spec_replay_n = (int32_t) (p_rm - p_floor);
+                    slot.n_rs_rollback++;
+                    slot.n_rs_rollback_exact += slot.spec_replay_n == 0 ? 1 : 0;
+                    slot.n_rs_replay_tok     += (uint64_t) slot.spec_replay_n;
+                    if (slot.spec_replay_n > 0) {
+                        common_speculative_set_replay(spec.get(), slot.id, slot.spec_replay_n);
+                    }
+                    if (trace > 0) {
+                        SLT_INF(slot, "rs-stride: accepted %zu/%zu draft tokens, rolled back to position %d, %d tokens decoded again\n",
+                                ids.size() - 1, n_draft, (int) p_floor, (int) slot.spec_replay_n);
+                    }
+                    // the target goes back to the rollback point; the draft context keeps the accepted tokens (its
+                    // catch-up skips the rows decoded again, see common_speculative_set_replay)
+                    if (!llama_memory_seq_rm(llama_get_memory(slot.ctx_tgt), slot.id, p_floor, -1)) {
+                        GGML_ABORT("LLAMA_RS_STRIDE: failed to roll slot %d back to position %d\n", slot.id, (int) p_floor);
+                    }
+                    if (slot.ctx_dft && !llama_memory_seq_rm(llama_get_memory(slot.ctx_dft), slot.id, p_rm, -1)) {
+                        GGML_ABORT("LLAMA_RS_STRIDE: failed to remove the draft tokens of slot %d from position %d\n", slot.id, (int) p_rm);
+                    }
+                } else {
+                    slot.mem.seq_rm(slot.id, p_rm, -1);
+                }
+                slot.spec_rs_strided = false;
             }
 
             for (size_t i = 0; i < ids.size(); ++i) {
