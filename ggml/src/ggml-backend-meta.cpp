@@ -1960,7 +1960,7 @@ struct ggml_backend_meta_context {
     ggml_backend_comm_allreduce_tensor_t comm_allreduce = nullptr;
     ggml_backend_comm_allreduce_tensor_t comm_prepare   = nullptr;   // optional (fa27-up16)
     // optional (arc/combine-overlap): shown the sub-graphs that follow an all-reduce, right before that all-reduce
-    typedef void (*comm_next_t)(void * comm_ctx, struct ggml_cgraph ** cgraphs);
+    typedef void (*comm_next_t)(void * comm_ctx, struct ggml_cgraph ** cgraphs, int n_ahead);
     comm_next_t                          comm_next      = nullptr;
 
     ggml_backend_meta_context(ggml_backend_dev_t meta_dev, const char * params) {
@@ -2658,12 +2658,16 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                     nodes.push_back(cgraph_ij->nodes[cgraph_ij->n_nodes-1]);
                 }
                 if (backend_ctx->comm_next) {
+                    // the next two sub-graphs, [steps ahead][backend]
+                    const size_t n_ahead = std::min<size_t>(2, backend_ctx->n_subgraphs - 1 - i);
                     std::vector<ggml_cgraph *> next;
-                    next.reserve(n_backends);
-                    for (size_t j = 0; j < n_backends; j++) {
-                        next.push_back(backend_ctx->backend_configs[j].cgraphs[i + 1].cgraph_main);
+                    next.reserve(n_ahead * n_backends);
+                    for (size_t a = 1; a <= n_ahead; a++) {
+                        for (size_t j = 0; j < n_backends; j++) {
+                            next.push_back(backend_ctx->backend_configs[j].cgraphs[i + a].cgraph_main);
+                        }
                     }
-                    backend_ctx->comm_next(backend_ctx->comm_ctx, next.data());
+                    backend_ctx->comm_next(backend_ctx->comm_ctx, next.data(), (int) n_ahead);
                 }
                 backend_allreduce_success = backend_ctx->comm_allreduce(backend_ctx->comm_ctx, nodes.data());
             }
