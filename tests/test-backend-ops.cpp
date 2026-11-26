@@ -13996,6 +13996,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_flash_attn_ext_halfmask(256, 256, nh, {6, 1}, 8192, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
         }
     }
+    // arc/prompt-attn: prompt batches at the 27B's per-card layout (head size 256, 1 or 2 KV heads with 6 query heads
+    // each, q8_0 / f16 K/V, f16 mask) at key counts that take GGML_SYCL_FA_PGEMM (>= 2048 keys, >= 256 query rows),
+    // including a key count that is not a multiple of the key tile (5000) and a query count that is not a multiple of 16
+    for (int kv : {2048, 5000, 16384}) {
+        for (int nb : {256, 300, 768}) {
+            for (int nh : {1, 2}) {
+                test_cases.emplace_back(new test_flash_attn_ext(256, 256, nh, {6, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
+            }
+        }
+        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 1, {6, 1}, kv, 256, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+    }
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {16, 1},  1024,   1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {16, 1},  1024,   1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}));
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {16, 2},  1025,   1, true, true,  8, 30, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
