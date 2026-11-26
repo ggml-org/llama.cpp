@@ -1959,6 +1959,9 @@ struct ggml_backend_meta_context {
     void *                               comm_ctx       = nullptr;
     ggml_backend_comm_allreduce_tensor_t comm_allreduce = nullptr;
     ggml_backend_comm_allreduce_tensor_t comm_prepare   = nullptr;   // optional (fa27-up16)
+    // optional (arc/combine-overlap): shown the sub-graphs that follow an all-reduce, right before that all-reduce
+    typedef void (*comm_next_t)(void * comm_ctx, struct ggml_cgraph ** cgraphs, int n_ahead);
+    comm_next_t                          comm_next      = nullptr;
 
     ggml_backend_meta_context(ggml_backend_dev_t meta_dev, const char * params) {
         const size_t n_devs = ggml_backend_meta_dev_n_devs(meta_dev);
@@ -1993,6 +1996,9 @@ struct ggml_backend_meta_context {
             comm_prepare = (ggml_backend_comm_allreduce_tensor_t)
                 ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(
                     ggml_backend_get_device(simple_backends[0])), "ggml_backend_comm_allreduce_prepare");
+            comm_next = (comm_next_t)
+                ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(
+                    ggml_backend_get_device(simple_backends[0])), "ggml_backend_comm_allreduce_next");
         }
     }
 
@@ -2650,6 +2656,18 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                     auto & bcj = backend_ctx->backend_configs[j];
                     ggml_cgraph * cgraph_ij = bcj.cgraphs[i].cgraph_main;
                     nodes.push_back(cgraph_ij->nodes[cgraph_ij->n_nodes-1]);
+                }
+                if (backend_ctx->comm_next) {
+                    // the next two sub-graphs, [steps ahead][backend]
+                    const size_t n_ahead = std::min<size_t>(2, backend_ctx->n_subgraphs - 1 - i);
+                    std::vector<ggml_cgraph *> next;
+                    next.reserve(n_ahead * n_backends);
+                    for (size_t a = 1; a <= n_ahead; a++) {
+                        for (size_t j = 0; j < n_backends; j++) {
+                            next.push_back(backend_ctx->backend_configs[j].cgraphs[i + a].cgraph_main);
+                        }
+                    }
+                    backend_ctx->comm_next(backend_ctx->comm_ctx, next.data(), (int) n_ahead);
                 }
                 backend_allreduce_success = backend_ctx->comm_allreduce(backend_ctx->comm_ctx, nodes.data());
             }
