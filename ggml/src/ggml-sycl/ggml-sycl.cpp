@@ -3806,6 +3806,18 @@ catch (sycl::exception const &exc) {
 static constexpr int64_t SYCL_F32_DNNL_MIN_GEMM_FLOPS = 256 * 256 * 256;
 #endif
 
+// arc/combine-overlap (GGML_SYCL_TP_P2P_OVL=<chunks>, off when unset): the matmul that ends a tensor-split segment is
+// computed in column chunks and each chunk's partial goes around the P2P ring while the next chunk is computed. See
+// the block above ggml_sycl_comm_ovl_prepare.
+struct ggml_sycl_tp_ovl_plan {
+    int  card   = 0;
+    int  chunks = 0;
+    bool stream = false;
+};
+static bool ggml_sycl_tp_ovl_match(const ggml_tensor * dst, const float * dst_dd, int64_t rows, int64_t ncols,
+                                   ggml_sycl_tp_ovl_plan * plan);
+static void ggml_sycl_tp_ovl_chunk(const ggml_sycl_tp_ovl_plan & plan, int c);
+
 inline void ggml_sycl_op_mul_mat_sycl(
     ggml_backend_sycl_context & ctx,
     const ggml_tensor *src0, const ggml_tensor *src1, ggml_tensor *dst,
@@ -3944,9 +3956,26 @@ inline void ggml_sycl_op_mul_mat_sycl(
 
 #if GGML_SYCL_DNNL
         if (g_ggml_sycl_enable_dnn && ggml_sycl_dnnl_has_optimized_gemm(ggml_sycl_get_device())) {
+            ggml_sycl_tp_ovl_plan ovl;
+            if (ldc == row_diff && ggml_sycl_tp_ovl_match(dst, dst_dd_i, row_diff, src1_ncols, &ovl)) {
+                // arc/combine-overlap: same operands, one GEMM per column chunk; after each chunk its partial is
+                // handed to the ring (copy-engine lists) while the compute engine goes on with the next chunk
+                for (int c = 0; c < ovl.chunks; ++c) {
+                    const int64_t c0 = src1_ncols * c / ovl.chunks;
+                    const int64_t c1 = src1_ncols * (c + 1) / ovl.chunks;
+                    DnnlGemmWrapper::row_gemm(ctx, row_diff, c1 - c0, ne10, src0_ptr,
+                                              DnnlGemmWrapper::to_dt<sycl::half>(), src1_ptr + c0 * ne10,
+                                              DnnlGemmWrapper::to_dt<sycl::half>(), dst_dd_i + c0 * row_diff,
+                                              DnnlGemmWrapper::to_dt<float>(), stream);
+                    if (ovl.stream) {
+                        ggml_sycl_tp_ovl_chunk(ovl, c);
+                    }
+                }
+            } else {
                 DnnlGemmWrapper::row_gemm(ctx,row_diff, src1_ncols , ne10, src0_ptr,
                                      DnnlGemmWrapper::to_dt<sycl::half>(), src1_ptr, DnnlGemmWrapper::to_dt<sycl::half>(),
                                       dst_dd_i, DnnlGemmWrapper::to_dt<float>(), stream);
+            }
         }
         else
 #endif
@@ -12503,6 +12532,20 @@ struct ggml_backend_sycl_comm_context {
     std::vector<void *>                   p2p_buf;         // per device: n slots (n-1 receive slots + 1 send slot)
     size_t                                p2p_slot_bytes = 0;
 
+    // arc/combine-overlap (GGML_SYCL_TP_P2P_OVL=<chunks>): chunked tail matmul + streamed ring, own event sets and
+    // copy-engine lists, scratch slots shared with the plain ring
+    int                                   p2p_kind  = 0;   // previous large all-reduce: 0 none, 1 plain ring, 2 overlap
+    int                                   ovl_state = 0;   // 0 untried, 1 ready, -1 unavailable
+    int                                   ovl_sets  = 0;
+    int                                   ovl_idx   = 0;
+    int                                   ovl_last  = -1;  // set of the previous overlap call
+    bool                                  ovl_armed = false;   // a prepared call waits for its all-reduce
+    ze_event_pool_handle_t                ovl_pool  = nullptr;
+    std::vector<ze_event_handle_t>        ovl_ev;
+    std::vector<uint8_t>                  ovl_used;
+    std::vector<ze_command_list_handle_t> ovl_bcs;         // per device: copy-engine immediate list
+    uint64_t                              ovl_n_calls = 0, ovl_n_late = 0, ovl_n_other = 0;
+
     void free_hostev() {
         if (hev_host) {
             sycl::free(hev_host, ((ggml_backend_sycl_context *) backends[0]->context)->stream()->get_context());
@@ -13693,6 +13736,18 @@ static bool ggml_sycl_comm_allreduce_p2p(ggml_backend_sycl_comm_context * comm, 
     // experiments (wrong output, speed only): 1 = no forward steps, 2 = no copies at all
     static const int p2p_exp = [] { const char * e = getenv("GGML_SYCL_TP_P2P_EXP"); return e ? atoi(e) : 0; }();
 
+    if (comm->p2p_kind == 2) {
+        // arc/combine-overlap: the previous large all-reduce went through the overlap path (other event sets):
+        // drain everything, then this call has no predecessor to order against
+        for (size_t i = 0; i < n; ++i) {
+            q[i]->wait();
+        }
+        for (auto cl : comm->ovl_bcs) {
+            zeCommandListHostSynchronize(cl, UINT64_MAX);
+        }
+        comm->p2p_last = -1;
+    }
+    comm->p2p_kind = 1;
     if (comm->p2p_slot_bytes < GGML_PAD(pbyte, 256)) {
         // grow: drain every queue and copy list (no copy or add of an earlier call can still touch the old buffers)
         for (size_t i = 0; i < n; ++i) {
@@ -13700,6 +13755,9 @@ static bool ggml_sycl_comm_allreduce_p2p(ggml_backend_sycl_comm_context * comm, 
             if (bcs) {
                 zeCommandListHostSynchronize(comm->p2p_bcs[i], UINT64_MAX);
             }
+        }
+        for (auto cl : comm->ovl_bcs) {
+            zeCommandListHostSynchronize(cl, UINT64_MAX);
         }
         const size_t sb = GGML_PAD(pbyte, 256);
         for (size_t i = 0; i < n; ++i) {
@@ -13884,6 +13942,462 @@ static bool ggml_sycl_comm_allreduce_p2p(ggml_backend_sycl_comm_context * comm, 
         if (zeCommandListAppendSignalEvent(comm->p2p_cl[i], ev(k, KD, i)) != ZE_RESULT_SUCCESS) {
             GGML_ABORT("[sycl-tp] p2p: signal failed");
         }
+    }
+    return true;
+}
+
+// arc/combine-overlap: GGML_SYCL_TP_P2P_OVL=<chunks> (2..8; unset or < 2 = off; needs GGML_SYCL_TP_P2P). The P2P ring
+// above runs after the segment's last matmul: convert, two hops at the link rate, add, all on the in-order compute
+// lists, so the cards wait for the link (~0.8 ms per 768-token combine). Here the matmul that produces the partial
+// (the node the meta backend announces through ggml_backend_sycl_comm_allreduce_prepare) is computed in <chunks>
+// column ranges by the f16 GEMM route, and after each range its part of the partial is converted and pushed around the
+// same one-way ring on copy-engine lists, while the compute engine computes the next range. The all-reduce call then
+// only appends: wait for every chunk's arrival, one add kernel, add-done. Same f16 payload, same sum (own partial
+// rounded to f16, the others in ascending card order), same scratch slots as the plain ring. Ordering: native Level
+// Zero events only. Each card's chunk commands are appended by the thread that submits that card's segment
+// (GGML_META_PAR_SUBMIT) and touch only that card's lists; event sets are chosen and reset here, on the main thread,
+// before the segment is submitted.
+// GGML_SYCL_TP_P2P_OVL_MINCOLS=<n> (default 257): narrower batches take the plain ring.
+// GGML_SYCL_TP_P2P_OVL_DIAG=1: chunk the GEMM but reduce with the plain ring (cost of the chunking alone).
+static int ggml_sycl_tp_ovl_chunks() {
+    static const int v = [] {
+        const char * e = getenv("GGML_SYCL_TP_P2P_OVL");
+        const int    c = e ? atoi(e) : 0;
+        return c < 2 ? 0 : (c > 8 ? 8 : c);
+    }();
+    return v;
+}
+
+struct ggml_sycl_tp_ovl_reg {
+    std::atomic<int>                 n{ 0 };   // cards with an announced node; 0 = nothing announced
+    std::atomic<const ggml_tensor *> node[16];
+    std::atomic<int>                 sent[16]; // chunks card j has handed to the ring
+    float *                          data[16] = {};
+    ggml_backend_sycl_comm_context * comm     = nullptr;
+    int                              chunks   = 0;
+    bool                             stream   = false;
+    bool                             f16      = false;
+    int64_t                          rows     = 0;
+    int64_t                          ncols    = 0;
+    size_t                           k        = 0;    // event set of this call
+    int                              prev     = -1;   // event set of the previous overlap call, -1 = none
+};
+static ggml_sycl_tp_ovl_reg g_sycl_tp_ovl;
+
+// event index: per set (n * C + 1) kinds of n events: copy step s (0-based) of chunk c, convert-done of chunk c, add-done
+struct ggml_sycl_tp_ovl_ix {
+    size_t n, C;
+    size_t per() const { return (n * C + 1) * n; }
+    size_t cp(size_t set, size_t s, size_t c, size_t dev) const { return set * per() + (s * C + c) * n + dev; }
+    size_t sg(size_t set, size_t c, size_t dev) const { return set * per() + ((n - 1) * C + c) * n + dev; }
+    size_t dn(size_t set, size_t dev) const { return set * per() + (n * C) * n + dev; }
+};
+
+static bool ggml_sycl_tp_ovl_match(const ggml_tensor * dst, const float * dst_dd, int64_t rows, int64_t ncols,
+                                   ggml_sycl_tp_ovl_plan * plan) {
+    auto &    g = g_sycl_tp_ovl;
+    const int n = g.n.load(std::memory_order_acquire);
+    for (int j = 0; j < n; ++j) {
+        if (g.node[j].load(std::memory_order_acquire) == dst) {
+            if (dst_dd != g.data[j] || rows != g.rows || ncols != g.ncols || g.sent[j].load(std::memory_order_acquire) != 0) {
+                return false;
+            }
+            plan->card   = j;
+            plan->chunks = g.chunks;
+            plan->stream = g.stream;
+            return true;
+        }
+    }
+    return false;
+}
+
+static void ggml_sycl_tp_ovl_copy(ze_command_list_handle_t cl, void * dst, const void * src, size_t bytes, ze_event_handle_t sig,
+                                  std::initializer_list<ze_event_handle_t> waits) {
+    ze_event_handle_t w[8];
+    uint32_t          nw = 0;
+    for (auto e : waits) {
+        if (e) {
+            w[nw++] = e;
+        }
+    }
+    const ze_result_t r = zeCommandListAppendMemoryCopy(cl, dst, src, bytes, sig, nw, nw ? w : nullptr);
+    if (r != ZE_RESULT_SUCCESS) {
+        GGML_ABORT("[sycl-tp] ovl: peer copy failed (%d)", (int) r);
+    }
+}
+
+// card plan.card: chunk c of its partial is complete on its compute list (everything submitted so far): convert it into
+// the send slot, push it to the next card and forward the previous cards' chunk c
+static void ggml_sycl_tp_ovl_chunk(const ggml_sycl_tp_ovl_plan & plan, int c) {
+    auto &                           g    = g_sycl_tp_ovl;
+    ggml_backend_sycl_comm_context * comm = g.comm;
+    const size_t                     n    = comm->backends.size();
+    const size_t                     j    = (size_t) plan.card;
+    const size_t                     next = (j + 1) % n;
+    const size_t                     pj   = (j + n - 1) % n;
+    const ggml_sycl_tp_ovl_ix        ix{ n, (size_t) g.chunks };
+    const size_t                     k    = g.k;
+    const size_t                     sb   = comm->p2p_slot_bytes;
+    const int64_t                    e0   = g.rows * (g.ncols * c / g.chunks);
+    const int64_t                    e1   = g.rows * (g.ncols * (c + 1) / g.chunks);
+    const size_t                     esz  = g.f16 ? sizeof(sycl::half) : sizeof(float);
+    const size_t                     off  = (size_t) e0 * esz;
+    const size_t                     nb   = (size_t) (e1 - e0) * esz;
+    auto slot = [&](size_t holder, size_t origin) -> uint8_t * {
+        const size_t s = origin < holder ? origin : origin - 1;
+        return (uint8_t *) comm->p2p_buf[holder] + s * sb;
+    };
+    uint8_t *       send = (uint8_t *) comm->p2p_buf[j] + (n - 1) * sb;
+    const uint8_t * src  = (const uint8_t *) g.data[j] + off;
+    if (g.f16) {
+        queue_ptr     q    = ((ggml_backend_sycl_context *) comm->backends[j]->context)->stream();
+        const float * s    = g.data[j] + e0;
+        sycl::half *  d    = (sycl::half *) send + e0;
+        int *         flag = comm->f16_flag + j;
+        q->parallel_for(sycl::range<1>((size_t) (e1 - e0)), [=](sycl::id<1> i) {
+            float v = s[i];
+            if (sycl::fabs(v) > 65504.0f) {
+                v     = v > 0.0f ? 65504.0f : -65504.0f;
+                *flag = 1;
+            }
+            d[i] = (sycl::half) v;
+        });
+        src = send + off;
+    }
+    if (zeCommandListAppendSignalEvent(comm->p2p_cl[j], comm->ovl_ev[ix.sg(k, (size_t) c, j)]) != ZE_RESULT_SUCCESS) {
+        GGML_ABORT("[sycl-tp] ovl: signal failed");
+    }
+    // the next card's slots are free once its add of the previous call is done
+    ze_event_handle_t wprev = g.prev >= 0 ? comm->ovl_ev[ix.dn((size_t) g.prev, next)] : nullptr;
+    ggml_sycl_tp_ovl_copy(comm->ovl_bcs[j], slot(next, j) + off, src, nb, comm->ovl_ev[ix.cp(k, 0, (size_t) c, j)],
+                          { comm->ovl_ev[ix.sg(k, (size_t) c, j)], wprev });
+    for (size_t step = 2; step < n; ++step) {
+        const size_t origin = (j + n - (step - 1)) % n;
+        ggml_sycl_tp_ovl_copy(comm->ovl_bcs[j], slot(next, origin) + off, slot(j, origin) + off, nb,
+                              comm->ovl_ev[ix.cp(k, step - 1, (size_t) c, j)],
+                              { comm->ovl_ev[ix.cp(k, step - 2, (size_t) c, pj)], wprev });
+    }
+    g.sent[j].fetch_add(1, std::memory_order_release);
+}
+
+static bool ggml_sycl_comm_ovl_init(ggml_backend_sycl_comm_context * comm) {
+    const size_t n = comm->backends.size();
+    const size_t C = (size_t) ggml_sycl_tp_ovl_chunks();
+    std::vector<ze_device_handle_t> zdev(n);
+    ze_context_handle_t             zctx = nullptr;
+    for (size_t i = 0; i < n; ++i) {
+        queue_ptr q = ((ggml_backend_sycl_context *) comm->backends[i]->context)->stream();
+        zdev[i]     = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(q->get_device());
+        zctx        = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(q->get_context());
+    }
+    for (size_t i = 0; i < n; ++i) {
+        uint32_t ng = 0;
+        zeDeviceGetCommandQueueGroupProperties(zdev[i], &ng, nullptr);
+        std::vector<ze_command_queue_group_properties_t> gp(ng, { ZE_STRUCTURE_TYPE_COMMAND_QUEUE_GROUP_PROPERTIES });
+        zeDeviceGetCommandQueueGroupProperties(zdev[i], &ng, gp.data());
+        int ord = -1;
+        for (uint32_t g = 0; g < ng; ++g) {
+            if ((gp[g].flags & ZE_COMMAND_QUEUE_GROUP_PROPERTY_FLAG_COPY) && !(gp[g].flags & ZE_COMMAND_QUEUE_GROUP_PROPERTY_FLAG_COMPUTE)) {
+                ord = (int) g;
+                break;
+            }
+        }
+        ze_command_list_handle_t cl = nullptr;
+        ze_command_queue_desc_t  qd = { ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC };
+        qd.ordinal = ord < 0 ? 0 : (uint32_t) ord;
+        qd.index   = 0;
+        qd.flags   = ZE_COMMAND_QUEUE_FLAG_IN_ORDER;
+        qd.mode    = ZE_COMMAND_QUEUE_MODE_ASYNCHRONOUS;
+        if (ord < 0 || zeCommandListCreateImmediate(zctx, zdev[i], &qd, &cl) != ZE_RESULT_SUCCESS) {
+            fprintf(stderr, "[sycl-tp] ovl: no copy-engine list on card %zu (ordinal %d)\n", i, ord);
+            return false;
+        }
+        comm->ovl_bcs.push_back(cl);
+    }
+    comm->ovl_sets = comm->p2p_sets < 3 ? 32 : comm->p2p_sets;
+    const size_t              K = (size_t) comm->ovl_sets;
+    const ggml_sycl_tp_ovl_ix ix{ n, C };
+    ze_event_pool_desc_t      pd = { ZE_STRUCTURE_TYPE_EVENT_POOL_DESC };
+    pd.flags = ZE_EVENT_POOL_FLAG_HOST_VISIBLE;
+    pd.count = (uint32_t) (K * ix.per());
+    if (zeEventPoolCreate(zctx, &pd, (uint32_t) n, zdev.data(), &comm->ovl_pool) != ZE_RESULT_SUCCESS) {
+        return false;
+    }
+    comm->ovl_ev.assign(K * ix.per(), nullptr);
+    for (size_t e = 0; e < K * ix.per(); ++e) {
+        ze_event_desc_t ed = { ZE_STRUCTURE_TYPE_EVENT_DESC };
+        ed.index  = (uint32_t) e;
+        ed.signal = ZE_EVENT_SCOPE_FLAG_HOST;
+        ed.wait   = ZE_EVENT_SCOPE_FLAG_HOST;
+        if (zeEventCreate(comm->ovl_pool, &ed, &comm->ovl_ev[e]) != ZE_RESULT_SUCCESS) {
+            return false;
+        }
+    }
+    comm->ovl_used.assign(K, 0);
+    fprintf(stderr, "[sycl-tp] all-reduce: P2P overlap, tail matmul in %zu column chunks streamed on copy-engine lists (%zu event sets), %zu GPUs\n",
+            C, K, n);
+    return true;
+}
+
+// main thread, before the segment that ends in tensors[] is submitted
+static bool ggml_sycl_comm_ovl_prepare(ggml_backend_sycl_comm_context * comm, struct ggml_tensor ** tensors) {
+    auto & g = g_sycl_tp_ovl;
+    if (comm->ovl_armed) {
+        GGML_ABORT("[sycl-tp] ovl: a prepared all-reduce was never run");
+    }
+    g.n.store(0, std::memory_order_release);
+    const int     C       = ggml_sycl_tp_ovl_chunks();
+    const int64_t p2p_min = ggml_sycl_tp_p2p_min();
+    static const bool    tp_events = [] { const char * e = getenv("GGML_SYCL_TP_EVENTS"); return e && atoi(e) != 0; }();
+    static const bool    diag      = [] { const char * e = getenv("GGML_SYCL_TP_P2P_OVL_DIAG"); return e && atoi(e) != 0; }();
+    static const int64_t mincols   = [] { const char * e = getenv("GGML_SYCL_TP_P2P_OVL_MINCOLS"); return (int64_t) (e ? atoll(e) : 257); }();
+    if (C == 0 || p2p_min <= 0 || comm->p2p_state < 0 || comm->ovl_state < 0 || tp_events || ggml_sycl_tp_skip()) {
+        return false;
+    }
+    const size_t n = comm->backends.size();
+    if (n < 2 || n > 4 || tensors[0]->type != GGML_TYPE_F32) {
+        return false;
+    }
+    const int64_t nelem  = ggml_nelements(tensors[0]);
+    const size_t  nbytes = ggml_nbytes(tensors[0]);
+    if (nelem == 0 || (int64_t) nbytes < p2p_min) {
+        return false;
+    }
+    for (size_t i = 0; i < n; ++i) {
+        if (tensors[i]->type != GGML_TYPE_F32 || !ggml_is_contiguous(tensors[i]) || ggml_nelements(tensors[i]) != nelem ||
+            (tensors[i]->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+            return false;
+        }
+    }
+    const int64_t rows = tensors[0]->ne[0], ncols = tensors[0]->ne[1];
+    if (tensors[0]->ne[2] != 1 || tensors[0]->ne[3] != 1 || ncols < mincols || ncols < C) {
+        return false;
+    }
+    for (size_t i = 0; i < n; ++i) {
+        if (tensors[i]->op != GGML_OP_MUL_MAT || tensors[i]->ne[0] != rows || tensors[i]->ne[1] != ncols) {
+            if (comm->ovl_n_other++ == 0) {
+                fprintf(stderr, "[sycl-tp] ovl: a large all-reduce does not end in a 2D MUL_MAT (%s, op %s): plain ring for those\n",
+                        tensors[i]->name, ggml_op_name(tensors[i]->op));
+            }
+            return false;
+        }
+    }
+    auto announce = [&](bool stream) {
+        for (size_t j = 0; j < n; ++j) {
+            g.node[j].store(tensors[j], std::memory_order_release);
+            g.sent[j].store(0, std::memory_order_release);
+            g.data[j] = (float *) tensors[j]->data;
+        }
+        g.comm   = comm;
+        g.chunks = C;
+        g.stream = stream;
+        g.rows   = rows;
+        g.ncols  = ncols;
+        g.n.store((int) n, std::memory_order_release);
+    };
+    if (diag) {
+        announce(false);
+        return false;
+    }
+    if (comm->p2p_state == 0) {
+        comm->p2p_state = ggml_sycl_comm_p2p_init(comm) ? 1 : -1;
+        if (comm->p2p_state < 0) {
+            fprintf(stderr, "[sycl-tp] p2p: unavailable, using the other paths\n");
+            return false;
+        }
+    }
+    if (comm->ovl_state == 0) {
+        comm->ovl_state = ggml_sycl_comm_ovl_init(comm) ? 1 : -1;
+        if (comm->ovl_state < 0) {
+            fprintf(stderr, "[sycl-tp] ovl: unavailable, plain ring\n");
+            return false;
+        }
+    }
+    static const int64_t tp_f16_min = [] { const char * e = getenv("GGML_SYCL_TP_F16"); return e ? atoll(e) : 0; }();
+    const bool   f16   = tp_f16_min > 0 && (int64_t) nbytes >= tp_f16_min;
+    const size_t pbyte = f16 ? nelem * sizeof(sycl::half) : nbytes;
+
+    std::vector<queue_ptr> q(n);
+    for (size_t i = 0; i < n; ++i) {
+        q[i] = ((ggml_backend_sycl_context *) comm->backends[i]->context)->stream();
+    }
+    auto drain = [&]() {
+        for (size_t i = 0; i < n; ++i) {
+            q[i]->wait();
+        }
+        for (auto cl : comm->p2p_bcs) {
+            zeCommandListHostSynchronize(cl, UINT64_MAX);
+        }
+        for (auto cl : comm->ovl_bcs) {
+            zeCommandListHostSynchronize(cl, UINT64_MAX);
+        }
+    };
+    int prev = comm->ovl_last;
+    if (comm->p2p_kind != 2) {
+        // first call, or the previous large all-reduce was a plain ring call (other event sets): nothing to order against
+        // once everything has drained
+        if (comm->p2p_kind == 1) {
+            drain();
+        }
+        prev = -1;
+    }
+    if (comm->p2p_slot_bytes < GGML_PAD(pbyte, 256)) {
+        drain();
+        const size_t sb = GGML_PAD(pbyte, 256);
+        for (size_t i = 0; i < n; ++i) {
+            if (comm->p2p_buf[i]) {
+                sycl::free(comm->p2p_buf[i], *q[i]);
+            }
+            comm->p2p_buf[i] = sycl::malloc_device(n * sb, *q[i]);
+            GGML_ASSERT(comm->p2p_buf[i]);
+        }
+        comm->p2p_slot_bytes = sb;
+        fprintf(stderr, "[sycl-tp] p2p: scratch %.1f MiB per card\n", n * sb / 1048576.0);
+    }
+    // event set: before reusing one, its previous call and the call after it (which waited on its add-done events)
+    // must be complete
+    const size_t              K = (size_t) comm->ovl_sets;
+    const ggml_sycl_tp_ovl_ix ix{ n, (size_t) C };
+    const size_t              k = (size_t) comm->ovl_idx;
+    comm->ovl_idx = (comm->ovl_idx + 1) % (int) K;
+    if (comm->ovl_used[k]) {
+        const size_t k2 = (k + 1) % K;
+        for (size_t set : { k, k2 }) {
+            if (!comm->ovl_used[set]) {
+                continue;
+            }
+            for (size_t j = 0; j < n; ++j) {
+                if (zeEventHostSynchronize(comm->ovl_ev[ix.dn(set, j)], UINT64_MAX) != ZE_RESULT_SUCCESS) {
+                    GGML_ABORT("[sycl-tp] ovl: waiting for an event set failed");
+                }
+            }
+        }
+        for (size_t e = 0; e < ix.per(); ++e) {
+            if (zeEventHostReset(comm->ovl_ev[k * ix.per() + e]) != ZE_RESULT_SUCCESS) {
+                GGML_ABORT("[sycl-tp] ovl: event reset failed");
+            }
+        }
+    }
+    comm->ovl_used[k] = 1;
+    if (f16) {
+        if (comm->f16_flag == nullptr) {
+            comm->f16_flag = sycl::malloc_host<int>(16, q[0]->get_context());
+            GGML_ASSERT(comm->f16_flag);
+            for (int f = 0; f < 16; ++f) {
+                comm->f16_flag[f] = 0;
+            }
+        }
+        for (size_t j = 0; j < n; ++j) {
+            if (comm->f16_flag[j] != 0) {
+                static size_t n_over = 0;
+                fprintf(stderr, "[sycl-tp] f16 payload OVERFLOW on card %zu (%zu so far): a partial beyond +-65504 was clamped\n",
+                        j, ++n_over);
+                comm->f16_flag[j] = 0;
+            }
+        }
+    }
+    g.k    = k;
+    g.prev = prev;
+    g.f16  = f16;
+    comm->ovl_armed = true;
+    announce(true);
+    return true;
+}
+
+// main thread, after every card's segment has been submitted: the all-reduce of the prepared tensors
+static bool ggml_sycl_comm_ovl_finish(ggml_backend_sycl_comm_context * comm, struct ggml_tensor ** tensors) {
+    auto &    g  = g_sycl_tp_ovl;
+    const int gn = g.n.load(std::memory_order_acquire);
+    if (gn == 0) {
+        return false;
+    }
+    g.n.store(0, std::memory_order_release);   // no more matching
+    if (!comm->ovl_armed) {
+        return false;   // diagnostic chunking only
+    }
+    comm->ovl_armed = false;
+    const size_t              n = comm->backends.size();
+    const size_t              C = (size_t) g.chunks;
+    const size_t              k = g.k;
+    const ggml_sycl_tp_ovl_ix ix{ n, C };
+    for (size_t j = 0; j < n; ++j) {
+        if (tensors[j] != g.node[j].load(std::memory_order_acquire) || (float *) tensors[j]->data != g.data[j]) {
+            GGML_ABORT("[sycl-tp] ovl: the all-reduce is not the prepared one");
+        }
+    }
+    bool late = false;
+    for (size_t j = 0; j < n; ++j) {
+        const int sent = g.sent[j].load(std::memory_order_acquire);
+        if (sent == 0) {
+            // this card's matmul did not take the chunked route: hand the whole partial to the ring now
+            ggml_sycl_tp_ovl_plan plan;
+            plan.card   = (int) j;
+            plan.chunks = (int) C;
+            plan.stream = true;
+            for (size_t c = 0; c < C; ++c) {
+                ggml_sycl_tp_ovl_chunk(plan, (int) c);
+            }
+            late = true;
+        } else if (sent != (int) C) {
+            GGML_ABORT("[sycl-tp] ovl: card %zu streamed %d of %zu chunks", j, sent, C);
+        }
+    }
+    const size_t sb    = comm->p2p_slot_bytes;
+    const int64_t nelem = g.rows * g.ncols;
+    const bool    f16   = g.f16;
+    for (size_t i = 0; i < n; ++i) {
+        const size_t      pi = (i + n - 1) % n;
+        ze_event_handle_t w[64];
+        uint32_t          nw = 0;
+        for (size_t s = 0; s + 1 < n; ++s) {
+            for (size_t c = 0; c < C; ++c) {
+                w[nw++] = comm->ovl_ev[ix.cp(k, s, c, pi)];   // arrivals
+                w[nw++] = comm->ovl_ev[ix.cp(k, s, c, i)];    // own copy-engine reads (partial / send slot / slots)
+            }
+        }
+        if (zeCommandListAppendWaitOnEvents(comm->p2p_cl[i], nw, w) != ZE_RESULT_SUCCESS) {
+            GGML_ABORT("[sycl-tp] ovl: wait failed");
+        }
+        std::array<const uint8_t *, 16> op{};
+        int no = 0;
+        for (size_t j = 0; j < n; ++j) {
+            if (j != i) {
+                const size_t s = j < i ? j : j - 1;
+                op[no++] = (const uint8_t *) comm->p2p_buf[i] + s * sb;
+            }
+        }
+        queue_ptr q = ((ggml_backend_sycl_context *) comm->backends[i]->context)->stream();
+        float *   o = g.data[i];
+        if (f16) {
+            q->parallel_for(sycl::range<1>((size_t) nelem), [=](sycl::id<1> idx) {
+                float own = o[idx];
+                own       = own > 65504.0f ? 65504.0f : (own < -65504.0f ? -65504.0f : own);
+                float acc = (float) (sycl::half) own;
+                for (int s2 = 0; s2 < no; ++s2) {
+                    acc += (float) ((const sycl::half *) op[s2])[idx];
+                }
+                o[idx] = acc;
+            });
+        } else {
+            q->parallel_for(sycl::range<1>((size_t) nelem), [=](sycl::id<1> idx) {
+                float acc = o[idx];
+                for (int s2 = 0; s2 < no; ++s2) {
+                    acc += ((const float *) op[s2])[idx];
+                }
+                o[idx] = acc;
+            });
+        }
+        if (zeCommandListAppendSignalEvent(comm->p2p_cl[i], comm->ovl_ev[ix.dn(k, i)]) != ZE_RESULT_SUCCESS) {
+            GGML_ABORT("[sycl-tp] ovl: signal failed");
+        }
+    }
+    comm->ovl_last = (int) k;
+    comm->p2p_kind = 2;
+    comm->ovl_n_late += late ? 1 : 0;
+    const uint64_t nc = ++comm->ovl_n_calls;
+    if (nc == 512 || nc % 65536 == 0) {
+        fprintf(stderr, "[sycl-tp] ovl: %llu all-reduces streamed (%llu of them after the matmul, not overlapped), %llu large ones on the plain ring (not a MUL_MAT)\n",
+                (unsigned long long) nc, (unsigned long long) comm->ovl_n_late, (unsigned long long) comm->ovl_n_other);
     }
     return true;
 }
@@ -14192,6 +14706,9 @@ void ggml_backend_sycl_comm_free(void * comm_ctx_v) {
 // to submit. If the native small path takes it, its slot is reserved now and the tensors are registered, so the
 // matmul kernels that produce them can write the partials into the host slots (ggml_sycl_tp_mirror_take).
 bool ggml_backend_sycl_comm_allreduce_prepare(void * comm_ctx_v, struct ggml_tensor ** tensors) try {
+    if (comm_ctx_v != nullptr && ggml_sycl_tp_ovl_chunks() > 0 && !ggml_sycl_tp_mirror_enabled()) {
+        return ggml_sycl_comm_ovl_prepare(static_cast<ggml_backend_sycl_comm_context *>(comm_ctx_v), tensors);
+    }
     if (comm_ctx_v == nullptr || !ggml_sycl_tp_mirror_enabled()) {
         return false;
     }
@@ -14288,6 +14805,9 @@ bool ggml_backend_sycl_comm_allreduce_tensor(void * comm_ctx_v, struct ggml_tens
         }
     } tp_sync_guard{comm_ctx};
     static const bool tp_events = [] { const char * e = getenv("GGML_SYCL_TP_EVENTS"); return e && atoi(e) != 0; }();
+    if (ggml_sycl_tp_ovl_chunks() > 0 && ggml_sycl_comm_ovl_finish(comm_ctx, tensors)) {
+        return true;
+    }
     if (!tp_events && ggml_sycl_comm_allreduce_p2p(comm_ctx, tensors)) {
         return true;
     }
