@@ -301,14 +301,15 @@ static std::string sibling_path(const fixture & f, const std::string & name) {
     return (std::filesystem::path(f.fname_state).parent_path() / name).string();
 }
 
-// degrade-one dKL rows set at q2_K (the probe type of every scored tensor)
+// degrade-one dKL rows set at q2_K (the probe type of every scored tensor), or at the given types
 struct probe_rows {
     std::vector<std::string> names;
     std::vector<double>      dkl;
+    std::vector<ggml_type>   types; // empty for q2_K
 
     std::vector<llama_model_probe_data> list() const {
         std::vector<llama_model_probe_data> rows;
-        for (size_t i = 0; i < names.size(); i++) { rows.push_back({ names[i].c_str(), GGML_TYPE_Q2_K, dkl[i] }); }
+        for (size_t i = 0; i < names.size(); i++) { rows.push_back({ names[i].c_str(), types.empty() ? GGML_TYPE_Q2_K : types[i], dkl[i] }); }
         rows.push_back({ nullptr, GGML_TYPE_COUNT, 0.0 });
 
         return rows;
@@ -385,6 +386,15 @@ static uint64_t state_magic(const std::string & state) {
 static double type_bpw(const quant_run & run, const std::string & name) {
     const auto it = run.types.find(name);
     return it == run.types.end() ? 0.0 : 8.0 * ggml_type_size(it->second) / ggml_blck_size(it->second);
+}
+
+// the error when no probe row gives a tensor a measured score, with the rows counted by cause
+static std::string no_score_error(const size_t n_rows, const size_t n_stray, const size_t n_barred, const size_t n_bad_dkl, const size_t n_other_type) {
+    char text[512];
+    snprintf(text, sizeof(text), "no tensor has a measured score; of the %zu probe rows, %zu name no scored tensor, %zu are at a barred probe type, %zu have a dKL that is not finite and positive, %zu name a scored tensor at another type than its probe type",
+        n_rows, n_stray, n_barred, n_bad_dkl, n_other_type);
+
+    return text;
 }
 
 static void test_target_bpw(testing & t, const fixture & f) {
@@ -993,7 +1003,7 @@ static void test_probed_file(testing & t, const fixture & f) {
     const std::string n_tensors = std::to_string(errors.size()) + " tensors";
     t.log(hot + " at " + type_name_of(run, hot) + ", " + cold + " at " + type_name_of(run, cold) + "; " + std::to_string(count_row_changes(scored_barred, run)) + " rows change with iq4_xs barred");
     t.assert_equal("quantize succeeds", 0u, run.rc);
-    t.assert_equal("the summary counts every tensor as probed", (size_t) 1, count_matches(run.log, "measured scores for " + n_tensors + ", 0 unprobed, 0 probe rows name no scored tensor"));
+    t.assert_equal("the summary counts every tensor as probed", (size_t) 1, count_matches(run.log, "measured scores for " + n_tensors + ", 0 not probed, 0 probe rows name no scored tensor"));
     t.assert_equal("each scale is the dKL over the error at q2_K", errors.size(), n_scales);
     t.assert_true("the tensor scored 2^20 times higher takes 16 bits", type_bpw(run, hot) == 16.0);
     t.assert_true("the tensor scored 2^20 times lower takes under 2 bits", type_bpw(run, cold) > 0.0 && type_bpw(run, cold) < 2.0);
@@ -1036,9 +1046,9 @@ static void test_unprobed_rule(testing & t, const fixture & f) {
     }
 
     t.assert_equal("quantize succeeds", 0u, run.rc);
-    t.assert_equal("the summary counts the unprobed tensors", (size_t) 1, count_matches(run.log, "measured scores for " + std::to_string(rows.names.size()) + " tensors, 3 unprobed, 0 probe rows name no scored tensor"));
+    t.assert_equal("the summary counts the unprobed tensors", (size_t) 1, count_matches(run.log, "measured scores for " + std::to_string(rows.names.size()) + " tensors, 3 not probed, 0 probe rows name no scored tensor"));
     t.assert_equal("each unprobed tensor is logged", (size_t) 3, count_matches(run.log, "unprobed tensor "));
-    t.assert_equal("unprobed tensors keep the types of the shipped pricing", (size_t) 3, n_same);
+    t.assert_equal("unprobed tensors keep the types of the existing score", (size_t) 3, n_same);
     t.assert_equal("unprobed rows are marked", (size_t) 3, count_matches(run.log, " (unprobed)"));
     t.assert_equal("unprobed rows are not marked as pinned", (size_t) 0, count_matches(run.log, "(pinned)"));
     t.assert_equal("the pin line counts the unprobed tensors", (size_t) 1, count_matches(run.log, "pinning 3 tensors (3 unprobed)"));
@@ -1124,7 +1134,6 @@ static void test_below_taper(testing & t, const fixture & f) {
     t.assert_equal("quantize succeeds", 0u, run.rc);
     if (run.rc != 0) { return; }
 
-    // the shipped pricing with each ffn_down pinned at its measured type: a pinned row shows its error without boost or curve
     std::vector<std::string> patterns;
     std::vector<llama_model_tensor_override> pins;
     for (uint32_t il = 0; il < n_layer; il++) { patterns.push_back("^blk\\." + std::to_string(il) + "\\.ffn_down\\.weight$"); }
@@ -1156,12 +1165,73 @@ static void test_below_taper(testing & t, const fixture & f) {
         const std::string error = error_of(mix_row_of(pinned, name));
         n_low  += type_bpw(run, name) > 0.0 && type_bpw(run, name) < 3.0;
         n_same += !score.empty() && score == error;
-        t.log(name + " at " + type_name_of(run, name) + ": score " + score + ", shipped error " + error);
+        t.log(name + " at " + type_name_of(run, name) + ": score " + score + ", existing error " + error);
     }
 
     t.assert_equal("quantize succeeds", 0u, pinned.rc);
     t.assert_equal("every ffn_down takes under 3 bits", (size_t) n_layer, n_low);
     t.assert_equal("each probed ffn_down is scored at scale times its error, without the curve", (size_t) n_layer, n_same);
+}
+
+static void test_no_measured_score(testing & t, const fixture & f) {
+    const std::vector<std::string> scored = scored_names(f);
+
+    // the tensors that are not scored (all 1D), and block 0's scored names in a block the model does not have
+    probe_rows stray;
+    for (const auto & it : f.base.types) {
+        if (it.second == GGML_TYPE_F32) { stray.names.push_back(it.first); }
+    }
+    for (const auto & name : scored) {
+        if (name.rfind("blk.0.", 0) == 0) { stray.names.push_back("blk." + std::to_string(n_layer) + name.substr(5)); }
+    }
+    stray.dkl.assign(stray.names.size(), 1.0);
+
+    // every scored tensor at its probe type, with a dKL that is 0, negative, NaN or infinite
+    const double bad_dkl[] = { 0.0, -1e-3, NAN, INFINITY, -INFINITY };
+    probe_rows bad;
+    bad.names = scored;
+    for (size_t i = 0; i < scored.size(); i++) { bad.dkl.push_back(bad_dkl[i % std::size(bad_dkl)]); }
+
+    // every scored tensor at two types other than its probe type
+    probe_rows other;
+    for (const ggml_type type : { GGML_TYPE_Q4_0, GGML_TYPE_Q8_0 }) {
+        other.names.insert(other.names.end(), scored.begin(), scored.end());
+        other.types.insert(other.types.end(), scored.size(), type);
+    }
+    other.dkl.assign(other.names.size(), 1.0);
+
+    // the three lists in one, with one dKL made positive, so that one tensor has a measured score
+    probe_rows mixed;
+    for (const probe_rows * rows : { &stray, &bad, &other }) {
+        mixed.names.insert(mixed.names.end(), rows->names.begin(), rows->names.end());
+        mixed.dkl.insert(mixed.dkl.end(), rows->dkl.begin(), rows->dkl.end());
+        for (size_t i = 0; i < rows->names.size(); i++) { mixed.types.push_back(rows->types.empty() ? GGML_TYPE_Q2_K : rows->types[i]); }
+    }
+    mixed.dkl[stray.names.size()] = 1.0;
+
+    auto quantize_rows = [&](const probe_rows & rows) {
+        const auto list = rows.list();
+        llama_model_quantize_params params = base_params(f);
+        params.state_file = nullptr;
+        params.dkl_probes = list.data();
+        return quantize(f.fname_model, f.fname_out, f.im, params);
+    };
+
+    const quant_run no_tensor  = quantize_rows(stray);
+    const quant_run not_finite = quantize_rows(bad);
+    const quant_run other_type = quantize_rows(other);
+    const quant_run one_scored = quantize_rows(mixed);
+
+    const std::string one_summary = "measured scores for 1 tensors, " + std::to_string(scored.size() - 1) + " not probed, " + std::to_string(stray.names.size()) + " probe rows name no scored tensor";
+    t.log(std::to_string(stray.names.size()) + " rows name no scored tensor, " + std::to_string(bad.names.size()) + " have a dKL that is not finite and positive, " + std::to_string(other.names.size()) + " are at another type");
+    t.assert_equal("rows naming no scored tensor fail the call", 1u, no_tensor.rc);
+    t.assert_equal("the error counts the rows naming no scored tensor", (size_t) 1, count_matches(no_tensor.log, no_score_error(stray.names.size(), stray.names.size(), 0, 0, 0)));
+    t.assert_equal("rows whose dKL is not finite and positive fail the call", 1u, not_finite.rc);
+    t.assert_equal("the error counts the rows whose dKL is not finite and positive", (size_t) 1, count_matches(not_finite.log, no_score_error(bad.names.size(), 0, 0, bad.names.size(), 0)));
+    t.assert_equal("rows at another type than the probe type fail the call", 1u, other_type.rc);
+    t.assert_equal("the error counts the rows at another type than the probe type", (size_t) 1, count_matches(other_type.log, no_score_error(other.names.size(), 0, 0, 0, other.names.size())));
+    t.assert_equal("quantize succeeds", 0u, one_scored.rc);
+    t.assert_equal("one row with a measured score among the others, the summary counts it", (size_t) 1, count_matches(one_scored.log, one_summary));
 }
 
 static int run_tests(testing & t, const std::filesystem::path & dir) {
@@ -1212,6 +1282,7 @@ static int run_tests(testing & t, const std::filesystem::path & dir) {
     t.test("probe_key",            [&](testing & t) { test_probe_key(t, f); });
     t.test("no_probes",            [&](testing & t) { test_no_probes(t, f); });
     t.test("below_taper",          [&](testing & t) { test_below_taper(t, f); });
+    t.test("no_measured_score",    [&](testing & t) { test_no_measured_score(t, f); });
 
     return t.summary();
 }
