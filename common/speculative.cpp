@@ -2132,6 +2132,54 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         return true;
     }
 
+    // LLAMA_MTP_NSW=lo,hi,win,up,down (arc/draft-chain, off by default): two draft lengths that change rarely. On this
+    // box every change of the verify width rebuilds the target graph (~21 ms), so a per-step length (p-min) loses. Each
+    // request starts at lo; every win verified steps the share f of steps whose first lo drafts were all accepted decides:
+    // lo -> hi if f >= up, hi -> lo if f < down. While more than one sequence drafts, the cap is lo.
+    bool     nsw_on   = false;
+    int      nsw_lo   = 3;
+    int      nsw_hi   = 6;
+    int      nsw_win  = 32;
+    float    nsw_up   = 0.60f;
+    float    nsw_down = 0.45f;
+    std::vector<int32_t> nsw_len;   // current length per sequence
+    std::vector<int32_t> nsw_steps; // verified steps in the current window
+    std::vector<int32_t> nsw_hits;  // of them, steps with the first lo drafts accepted
+    uint64_t nsw_n_up = 0, nsw_n_down = 0, nsw_steps_hi = 0, nsw_steps_all = 0;
+
+    void nsw_reset(llama_seq_id seq_id) {
+        if (!nsw_on || seq_id < 0 || seq_id >= (llama_seq_id) nsw_len.size()) {
+            return;
+        }
+        nsw_len[seq_id]   = nsw_lo;
+        nsw_steps[seq_id] = 0;
+        nsw_hits[seq_id]  = 0;
+    }
+
+    void nsw_accept(llama_seq_id seq_id, int n_drafted, int n_accepted) {
+        if (!nsw_on || n_drafted < nsw_lo) {
+            return;
+        }
+        nsw_steps_all++;
+        if (nsw_len[seq_id] == nsw_hi) {
+            nsw_steps_hi++;
+        }
+        nsw_steps[seq_id]++;
+        nsw_hits[seq_id] += n_accepted >= nsw_lo ? 1 : 0;
+        if (nsw_steps[seq_id] >= nsw_win) {
+            const float f = (float) nsw_hits[seq_id] / (float) nsw_steps[seq_id];
+            if (nsw_len[seq_id] == nsw_lo && f >= nsw_up) {
+                nsw_len[seq_id] = nsw_hi;
+                nsw_n_up++;
+            } else if (nsw_len[seq_id] == nsw_hi && f < nsw_down) {
+                nsw_len[seq_id] = nsw_lo;
+                nsw_n_down++;
+            }
+            nsw_steps[seq_id] = 0;
+            nsw_hits[seq_id]  = 0;
+        }
+    }
+
     // G9 (LLAMA_MTP_ADAPT=1): per sequence, adapt_acc[k] estimates P(draft position k accepted | position k - 1 accepted)
     static constexpr int ADAPT_MAX = 15;
     bool  adapt_on = false;
@@ -2181,6 +2229,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     // how many tokens to draft for this sequence now
     int adapt_cap(llama_seq_id seq_id) const {
         const int n_max_p = std::min<int>(params.n_max, ADAPT_MAX);
+        if (nsw_on && !adapt_on && seq_id >= 0 && seq_id < (llama_seq_id) nsw_len.size()) {
+            return std::min<int>(params.n_max, adapt_n_active > 1 ? nsw_lo : nsw_len[seq_id]);
+        }
         if (!adapt_on) {
             return params.n_max;
         }
@@ -2344,6 +2395,20 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 SPC_TRC("G9: acceptance-driven draft length, 1..%d, threshold %.2f (LLAMA_MTP_ADAPT=1)\n", this->params.n_max, adapt_p);
             }
         }
+        if (const char * e = getenv("LLAMA_MTP_NSW"); e && *e && !adapt_on) {
+            int lo = 3, hi = 6, win = 32; float up = 0.60f, down = 0.45f;
+            const int n = sscanf(e, "%d,%d,%d,%f,%f", &lo, &hi, &win, &up, &down);
+            if (n >= 1 && lo >= 1 && hi > lo && hi <= this->params.n_max && win >= 1) {
+                nsw_on = true; nsw_lo = lo; nsw_hi = hi; nsw_win = win; nsw_up = up; nsw_down = down;
+                nsw_len.assign(n_seq, lo);
+                nsw_steps.assign(n_seq, 0);
+                nsw_hits.assign(n_seq, 0);
+                SPC_WRN("LLAMA_MTP_NSW: draft length %d or %d, window %d steps, up at %.2f, down below %.2f, %d while several sequences draft\n",
+                        lo, hi, win, (double) up, (double) down, lo);
+            } else {
+                SPC_WRN("LLAMA_MTP_NSW=%s: off (needs lo,hi,win,up,down with 1 <= lo < hi <= --spec-draft-n-max %d)\n", e, this->params.n_max);
+            }
+        }
 
         pending_h.assign(n_seq, std::vector<float>(n_embd, 0.0f));
 
@@ -2438,6 +2503,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         head_stats_write();
         chain_log("end");
         dchain_log("end");
+        if (nsw_on) {
+            SPC_WRN("LLAMA_MTP_NSW (end): %llu steps, %llu at length %d, %llu switches up, %llu down\n",
+                    (unsigned long long) nsw_steps_all, (unsigned long long) nsw_steps_hi, nsw_hi,
+                    (unsigned long long) nsw_n_up, (unsigned long long) nsw_n_down);
+        }
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) ps.size(); ++seq_id) {
             ps_log(seq_id, "end");
         }
@@ -2463,6 +2533,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         common_sampler_reset(smpls[seq_id].get());
         ps_log(seq_id, "request"); // LLAMA_MTP_POS_STATS: the previous request of this sequence
         adapt_reset(seq_id); // G9: every request starts optimistic
+        nsw_reset(seq_id);   // LLAMA_MTP_NSW: every request starts at lo
         if (seq_id >= 0 && seq_id < (llama_seq_id) deferred.size()) {
             deferred[seq_id] = {};
         }
@@ -3284,6 +3355,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
         if (ps_on && !is_other) {
             ps_accept(seq_id, adapt_drafted[seq_id], (int) n_accepted);
+        }
+        if (nsw_on && !is_other) {
+            nsw_accept(seq_id, adapt_drafted[seq_id], (int) n_accepted);
         }
         adapt_drafted[seq_id] = 0;
 
