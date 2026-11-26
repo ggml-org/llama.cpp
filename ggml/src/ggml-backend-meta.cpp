@@ -78,6 +78,19 @@ struct ggml_meta_par_pool {
 };
 ggml_meta_par_pool g_meta_par_pool;
 
+// arc/boundary (26 Nov 2026): GGML_META_SS_KEEP=1 (unset or 0 = off): when a cached split state no longer matches its
+// tensor (the tensor memory of the previous graph was reused by a tensor with other bytes), drop that one entry
+// instead of the whole cache. Today one changed tensor (e.g. a K/V view whose length grows with every prompt batch)
+// empties the cache of the compute buffer, so nearly every split state is computed again for every graph.
+// =2: as 1, and every cache hit is computed again and compared (diagnostic: counts and logs any difference).
+int ggml_meta_ss_keep() {
+    static const int v = [] { const char * e = getenv("GGML_META_SS_KEEP"); return e ? atoi(e) : 0; }();
+    return v;
+}
+// counters for the trace (GGML_TRACE "ssn" / "ssv" at the meta plan): computes, whole-cache clears, single drops, hits,
+// verified hits that differed
+int64_t g_meta_ss_n[5] = { 0, 0, 0, 0, 0 };
+
 // arc/boundary (26 Nov 2026): GGML_META_PAR_UPLOAD=<min bytes> (unset or 0 = off): a host write of at least that many
 // bytes into a MIRRORED tensor (the token embedding rows of a prompt batch, the attention mask) goes to the simple
 // buffers in parallel, one pool thread per buffer beyond the first, instead of one buffer after the other. The data
@@ -1263,12 +1276,43 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
 
     const std::pair key = std::make_pair(tensor, assume_sync);
     auto it = buf_ctx->split_state_cache.find(key);
+    const int ss_keep = ggml_meta_ss_keep();
     if (it != buf_ctx->split_state_cache.end() && memcmp(it->second.second, (const char *) tensor, sizeof(it->second.second)) != 0) {
-        buf_ctx->split_state_cache.clear();
+        if (ss_keep > 0) {
+            buf_ctx->split_state_cache.erase(it);
+            g_meta_ss_n[2]++;
+        } else {
+            buf_ctx->split_state_cache.clear();
+            g_meta_ss_n[1]++;
+        }
         it = buf_ctx->split_state_cache.end();
+    }
+    if (it != buf_ctx->split_state_cache.end()) {
+        g_meta_ss_n[3]++;
+        if (ss_keep == 2) {
+            const ggml_backend_meta_split_state fresh  = calculate_split_state();
+            const ggml_backend_meta_split_state cached = it->second.first;
+            bool same = fresh.axis == cached.axis && fresh.n_segments == cached.n_segments;
+            for (size_t s = 0; same && s < fresh.n_segments && s < 16; s++) {
+                same = fresh.nr[s] == cached.nr[s];
+                for (size_t j = 0; same && j < n_bufs; j++) {
+                    same = fresh.ne[s*n_bufs + j] == cached.ne[s*n_bufs + j];
+                }
+            }
+            if (!same) {
+                if (g_meta_ss_n[4]++ < 20) {
+                    GGML_LOG_WARN("[meta] GGML_META_SS_KEEP=2: cached split state of %s (%s, assume_sync %d) differs from a fresh one: axis %d / %d, segments %u / %u
+",
+                                  tensor->name, ggml_op_name(tensor->op), (int) assume_sync, (int) cached.axis, (int) fresh.axis,
+                                  cached.n_segments, fresh.n_segments);
+                }
+                it->second.first = fresh;
+            }
+        }
     }
 
     if (it == buf_ctx->split_state_cache.end()) {
+        g_meta_ss_n[0]++;
         buf_ctx->split_state_cache[key].first = calculate_split_state();
         memcpy(buf_ctx->split_state_cache[key].second, tensor, sizeof(buf_ctx->split_state_cache[key].second));
         if (buf_ctx->debug > 0) {
@@ -2661,6 +2705,12 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
         ? backend_ctx->backend_configs[0].cgraphs[0].cgraph_main->nodes[backend_ctx->backend_configs[0].cgraphs[0].cgraph_main->n_nodes - 1]->ne[1]
         : 0;
     ggml_trace("mp1", bt_cols, needs_rebuild ? 1 : 0);
+    if (needs_rebuild) {
+        // arc/boundary: split-state cache counters since the previous plan (computes, whole clears / single drops, hits, verify diffs)
+        ggml_trace("ssn", g_meta_ss_n[0], g_meta_ss_n[1] * 1000000 + g_meta_ss_n[2]);
+        ggml_trace("ssh", g_meta_ss_n[3], g_meta_ss_n[4]);
+        g_meta_ss_n[0] = g_meta_ss_n[1] = g_meta_ss_n[2] = g_meta_ss_n[3] = 0;
+    }
     if (backend_ctx->plan_only) {
         return GGML_STATUS_SUCCESS;
     }
