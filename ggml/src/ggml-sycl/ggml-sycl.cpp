@@ -20,6 +20,7 @@
 #include <atomic>
 #include <cctype>
 #include <cinttypes>
+#include <deque>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -13645,6 +13646,478 @@ static bool ggml_sycl_comm_p2p_init(ggml_backend_sycl_comm_context * comm) {
     return true;
 }
 
+// ---- arc/combine-fixed (26 Nov 2026): the fixed cost per ring combine. Every switch is off when unset. ----
+// GGML_SYCL_TP_P2P_STATS=<N>  diagnostic: a sampler thread polls the ring's events and prints, every N combines, where
+//                             the time of a combine goes on the cards (results unchanged; costs a polling host thread
+//                             and two more signals per card and combine)
+// GGML_SYCL_TP_P2P_OWN16=1    the add kernel reads the card's own partial as f16 from its send slot (what the convert
+//                             kernel wrote: the number the add kernel recomputes today) instead of the f32 tensor:
+//                             7.85 MB less to read per card and 768-token combine, same sum
+// GGML_SYCL_TP_P2P_OVL=<C>    convert, pushes and add in C chunks, with the pushes on a copy-engine list of the sending
+//                             card: chunk c is pushed while the compute engine converts chunk c+1, and chunk c is added
+//                             while chunk c+1 of the forward hop arrives. Same arithmetic per element, same order.
+// GGML_SYCL_TP_P2P_EXP=3/4/5  wrong-output speed probes: 3 no convert kernel, 4 no add kernel, 5 events only
+static int ggml_sycl_tp_p2p_stats_every() {
+    static const int v = [] { const char * e = getenv("GGML_SYCL_TP_P2P_STATS"); const int x = e ? atoi(e) : 0; return x < 0 ? 0 : x; }();
+    return v;
+}
+static bool ggml_sycl_tp_p2p_own16() {
+    static const bool v = [] { const char * e = getenv("GGML_SYCL_TP_P2P_OWN16"); return e && atoi(e) != 0; }();
+    return v;
+}
+static int ggml_sycl_tp_p2p_ovl_chunks() {
+    static const int v = [] { const char * e = getenv("GGML_SYCL_TP_P2P_OVL"); const int x = e ? atoi(e) : 0; return x < 0 ? 0 : (x > 16 ? 16 : x); }();
+    return v;
+}
+
+struct ggml_sycl_p2p_stats_t {
+    enum { SEG = 0, CV = 1, P1 = 2, P2 = 3, AD = 4, NK = 5, MAXN = 4 };
+    struct job {
+        ze_event_handle_t ev[NK][MAXN] = {};
+        int64_t           t[NK][MAXN]  = {};
+        int               n = 0, mode = 0, left = 0;
+        int64_t           nelem = 0;
+        uint64_t          seq   = 0;
+        bool              late = false, swept = false;
+    };
+    struct agg {
+        uint64_t cnt = 0, late = 0, nseg = 0;
+        double   skew = 0, conv = 0, push = 0, fwdw = 0, fwd = 0, addw = 0, add = 0, wall = 0, card = 0, seg = 0;
+        double   r_cv = 0, r_p1 = 0, r_p2 = 0, r_ad = 0;
+    };
+    int                   every = 0;
+    std::mutex            m;
+    std::deque<job>       pending;
+    std::atomic<uint64_t> pushed{ 0 }, done{ 0 };
+    std::atomic<int64_t>  host_ns{ 0 }, host_wait_ns{ 0 };
+    std::atomic<uint64_t> host_calls{ 0 }, host_waits{ 0 };
+    uint64_t              nseq = 0;                 // submitting thread only
+    std::vector<uint64_t> set_seq[2];               // submitting thread only: last job that used an event set, per path
+    std::map<std::string, uint64_t> shapes;         // submitting thread only
+    uint64_t              shape_calls = 0;
+
+    static int64_t now() {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
+    void push(job & jb, int path, size_t set, size_t n_sets) {
+        jb.seq  = ++nseq;
+        jb.left = NK * jb.n;
+        {
+            std::lock_guard<std::mutex> l(m);
+            pending.push_back(jb);
+        }
+        pushed.store(nseq, std::memory_order_release);
+        if (set_seq[path].size() < n_sets) {
+            set_seq[path].resize(n_sets, 0);
+        }
+        set_seq[path][set] = jb.seq;
+    }
+    // before an event set is reset: the sampler must be through with the job that used it
+    void wait_set(int path, size_t set) {
+        const uint64_t seq = set < set_seq[path].size() ? set_seq[path][set] : 0;
+        while (done.load(std::memory_order_acquire) < seq) {
+            std::this_thread::yield();
+        }
+    }
+    void shape(const ggml_tensor * t) {
+        char b[96];
+        snprintf(b, sizeof(b), "%s %lldx%lldx%lld", ggml_op_name(t->op), (long long) t->ne[0], (long long) t->ne[1], (long long) t->ne[2]);
+        shapes[b]++;
+        if (++shape_calls % (uint64_t) every == 0) {
+            std::string s;
+            for (auto & kv : shapes) {
+                s += " [" + kv.first + "] x " + std::to_string(kv.second) + ";";
+            }
+            fprintf(stderr, "[sycl-tp] p2p shapes (last node of the segment, %llu combines):%s\n", (unsigned long long) shape_calls, s.c_str());
+            shapes.clear();
+        }
+    }
+    void run() {
+        std::vector<job> act;
+        std::map<std::pair<int, int64_t>, agg> aggs;
+        int64_t  last_ad[MAXN] = {};
+        uint64_t last_seq = 0, taken = 0, n_acc = 0;
+        for (;;) {
+            if (act.size() < 3 && taken < pushed.load(std::memory_order_acquire)) {
+                std::lock_guard<std::mutex> l(m);
+                while (act.size() < 3 && !pending.empty()) {
+                    act.push_back(pending.front());
+                    pending.pop_front();
+                    taken++;
+                }
+            }
+            if (act.empty()) {
+                std::this_thread::sleep_for(std::chrono::microseconds(100));
+                continue;
+            }
+            for (auto & jb : act) {
+                const bool first = !jb.swept;
+                for (int k = 0; k < NK; ++k) {
+                    for (int j = 0; j < jb.n; ++j) {
+                        if (jb.t[k][j] == 0 && zeEventQueryStatus(jb.ev[k][j]) == ZE_RESULT_SUCCESS) {
+                            jb.t[k][j] = now();
+                            jb.left--;
+                            if (first) {
+                                jb.late = true;
+                            }
+                        }
+                    }
+                }
+                jb.swept = true;
+            }
+            while (!act.empty() && act.front().left == 0) {
+                const job & jb = act.front();
+                const int   n  = jb.n;
+                agg &       a  = aggs[{ jb.mode, jb.nelem }];
+                if (jb.late) {
+                    a.late++;
+                } else {
+                    int64_t tl = jb.t[SEG][0], tf = jb.t[SEG][0], te = jb.t[AD][0];
+                    for (int j = 1; j < n; ++j) {
+                        tl = std::max(tl, jb.t[SEG][j]);
+                        tf = std::min(tf, jb.t[SEG][j]);
+                        te = std::max(te, jb.t[AD][j]);
+                    }
+                    a.cnt++;
+                    a.skew += (double) (tl - tf);
+                    a.wall += (double) (te - tl);
+                    for (int j = 0; j < n; ++j) {
+                        const int     pj = (j + n - 1) % n;
+                        const int64_t fs = std::max(jb.t[P1][j], jb.t[P1][pj]);
+                        const int64_t as = std::max(std::max(jb.t[P2][j], jb.t[P2][pj]), jb.t[P1][pj]);
+                        a.conv += (double) (jb.t[CV][j] - jb.t[SEG][j]) / n;
+                        a.push += (double) (jb.t[P1][j] - jb.t[CV][j]) / n;
+                        a.fwdw += (double) (fs - jb.t[P1][j]) / n;
+                        a.fwd  += (double) (jb.t[P2][j] - fs) / n;
+                        a.addw += (double) (as - jb.t[P2][j]) / n;
+                        a.add  += (double) (jb.t[AD][j] - as) / n;
+                        a.card += (double) (jb.t[AD][j] - jb.t[SEG][j]) / n;
+                        a.r_cv += (double) (jb.t[CV][j] - tl) / n;
+                        a.r_p1 += (double) (jb.t[P1][j] - tl) / n;
+                        a.r_p2 += (double) (jb.t[P2][j] - tl) / n;
+                        a.r_ad += (double) (jb.t[AD][j] - tl) / n;
+                    }
+                    if (last_seq != 0 && jb.seq == last_seq + 1) {
+                        for (int j = 0; j < n; ++j) {
+                            a.seg += (double) (jb.t[SEG][j] - last_ad[j]) / n;
+                        }
+                        a.nseg++;
+                    }
+                }
+                for (int j = 0; j < n; ++j) {
+                    last_ad[j] = jb.t[AD][j];
+                }
+                last_seq = jb.late ? 0 : jb.seq;
+                done.store(jb.seq, std::memory_order_release);
+                act.erase(act.begin());
+                if (++n_acc % (uint64_t) every == 0) {
+                    const uint64_t hc = host_calls.exchange(0), hw = host_waits.exchange(0);
+                    const int64_t  hn = host_ns.exchange(0), hwn = host_wait_ns.exchange(0);
+                    fprintf(stderr, "[sycl-tp] p2p stats: %llu combines; host: %.1f us per call in the ring function, of it %.1f us in %llu waits for a free event set\n",
+                            (unsigned long long) n_acc, hc ? hn / 1e3 / hc : 0.0, hc ? hwn / 1e3 / hc : 0.0, (unsigned long long) hw);
+                    for (auto & kv : aggs) {
+                        const agg &  g = kv.second;
+                        const double c = g.cnt ? 1e3 * g.cnt : 1.0;   // -> us
+                        fprintf(stderr,
+                                "[sycl-tp] p2p stats: path %d, %lld elements x %llu (+%llu seen late): us per combine: skew of the cards %.1f, "
+                                "last card ready -> last add done %.1f; per card: convert %.1f, push %.1f, wait for the previous card %.1f, "
+                                "forward %.1f, wait before the add %.1f, add %.1f, total %.1f; from the last card ready: convert done %.1f, push done %.1f, "
+                                "forward done %.1f, add done %.1f; segment before it %.1f (n=%llu)\n",
+                                kv.first.first, (long long) kv.first.second, (unsigned long long) g.cnt, (unsigned long long) g.late,
+                                g.skew / c, g.wall / c, g.conv / c, g.push / c, g.fwdw / c, g.fwd / c, g.addw / c, g.add / c, g.card / c,
+                                g.r_cv / c, g.r_p1 / c, g.r_p2 / c, g.r_ad / c, g.nseg ? g.seg / 1e3 / g.nseg : 0.0, (unsigned long long) g.nseg);
+                    }
+                    aggs.clear();
+                }
+            }
+        }
+    }
+};
+
+static ggml_sycl_p2p_stats_t * ggml_sycl_p2p_stats() {
+    static ggml_sycl_p2p_stats_t * s = [] () -> ggml_sycl_p2p_stats_t * {
+        if (ggml_sycl_tp_p2p_stats_every() <= 0) {
+            return nullptr;
+        }
+        auto * p  = new ggml_sycl_p2p_stats_t;   // lives until the process ends
+        p->every = ggml_sycl_tp_p2p_stats_every();
+        std::thread([p] { p->run(); }).detach();
+        fprintf(stderr, "[sycl-tp] p2p stats: sampler on, a report every %d combines\n", p->every);
+        return p;
+    }();
+    return s;
+}
+
+struct ggml_sycl_p2p_ovl_t {
+    int    state = 0;   // 0 untried, 1 ready, -1 unavailable
+    size_t C = 0, K = 0, per = 0;
+    int    idx = 0, last = -1;
+    size_t last_c = 1;
+    ze_event_pool_handle_t                pool = nullptr;
+    std::vector<ze_event_handle_t>        ev;    // [set][kind][device]: C convert-done, (n-1) x C copy-done, add-done, segment-done
+    std::vector<uint8_t>                  used;
+    std::vector<ze_command_list_handle_t> bcs;   // per device: copy-engine immediate list
+};
+static ggml_sycl_p2p_ovl_t g_sycl_p2p_ovl;
+static int                 g_sycl_p2p_path = 0;   // path of the previous ring call: 1 = whole tensor, 2 = chunked
+
+static bool ggml_sycl_comm_p2p_ovl_init(ggml_backend_sycl_comm_context * comm) {
+    auto &       o = g_sycl_p2p_ovl;
+    const size_t n = comm->backends.size();
+    std::vector<ze_device_handle_t> zdev(n);
+    ze_context_handle_t zctx = nullptr;
+    try {
+        for (size_t i = 0; i < n; ++i) {
+            queue_ptr q = ((ggml_backend_sycl_context *) comm->backends[i]->context)->stream();
+            zdev[i]     = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(q->get_device());
+            zctx        = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(q->get_context());
+        }
+    } catch (const sycl::exception & e) {
+        fprintf(stderr, "[sycl-tp] p2p ovl: interop failed: %s\n", e.what());
+        return false;
+    }
+    for (size_t i = 0; i < n; ++i) {
+        uint32_t ng = 0;
+        zeDeviceGetCommandQueueGroupProperties(zdev[i], &ng, nullptr);
+        std::vector<ze_command_queue_group_properties_t> gp(ng, { ZE_STRUCTURE_TYPE_COMMAND_QUEUE_GROUP_PROPERTIES });
+        zeDeviceGetCommandQueueGroupProperties(zdev[i], &ng, gp.data());
+        int ord = -1;
+        for (uint32_t g = 0; g < ng; ++g) {
+            if ((gp[g].flags & ZE_COMMAND_QUEUE_GROUP_PROPERTY_FLAG_COPY) && !(gp[g].flags & ZE_COMMAND_QUEUE_GROUP_PROPERTY_FLAG_COMPUTE)) {
+                ord = (int) g;
+                break;
+            }
+        }
+        ze_command_list_handle_t cl = nullptr;
+        ze_command_queue_desc_t  qd = { ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC };
+        qd.ordinal = ord < 0 ? 0 : (uint32_t) ord;
+        qd.index   = 0;
+        qd.flags   = ZE_COMMAND_QUEUE_FLAG_IN_ORDER;
+        qd.mode    = ZE_COMMAND_QUEUE_MODE_ASYNCHRONOUS;
+        if (ord < 0 || zeCommandListCreateImmediate(zctx, zdev[i], &qd, &cl) != ZE_RESULT_SUCCESS) {
+            fprintf(stderr, "[sycl-tp] p2p ovl: no copy-engine list on card %zu (ordinal %d)\n", i, ord);
+            for (auto c : o.bcs) {
+                zeCommandListDestroy(c);
+            }
+            o.bcs.clear();
+            return false;
+        }
+        o.bcs.push_back(cl);
+    }
+    o.C   = (size_t) ggml_sycl_tp_p2p_ovl_chunks();
+    o.K   = (size_t) comm->p2p_sets;
+    o.per = (n * o.C + 2) * n;
+    ze_event_pool_desc_t pd = { ZE_STRUCTURE_TYPE_EVENT_POOL_DESC };
+    pd.flags = ZE_EVENT_POOL_FLAG_HOST_VISIBLE;
+    pd.count = (uint32_t) (o.K * o.per);
+    if (zeEventPoolCreate(zctx, &pd, (uint32_t) n, zdev.data(), &o.pool) != ZE_RESULT_SUCCESS) {
+        return false;
+    }
+    o.ev.assign(o.K * o.per, nullptr);
+    for (size_t k = 0; k < o.K * o.per; ++k) {
+        ze_event_desc_t ed = { ZE_STRUCTURE_TYPE_EVENT_DESC };
+        ed.index  = (uint32_t) k;
+        ed.signal = ZE_EVENT_SCOPE_FLAG_HOST;
+        ed.wait   = ZE_EVENT_SCOPE_FLAG_HOST;
+        if (zeEventCreate(o.pool, &ed, &o.ev[k]) != ZE_RESULT_SUCCESS) {
+            return false;
+        }
+    }
+    o.used.assign(o.K, 0);
+    fprintf(stderr, "[sycl-tp] p2p ovl: ring combines in %zu chunks, pushes on the copy engines (%zu event sets of %zu events)\n", o.C, o.K, o.per);
+    return true;
+}
+
+// the caller has made sure of: f16 payload, scratch large enough, every card takes part, no call of the other path pending
+static bool ggml_sycl_comm_p2p_ovl(ggml_backend_sycl_comm_context * comm, struct ggml_tensor ** tensors,
+                                   const std::vector<queue_ptr> & q, int64_t nelem) {
+    auto & o = g_sycl_p2p_ovl;
+    if (o.state < 0) {
+        return false;
+    }
+    if (o.state == 0) {
+        o.state = ggml_sycl_comm_p2p_ovl_init(comm) ? 1 : -1;
+        if (o.state < 0) {
+            fprintf(stderr, "[sycl-tp] p2p ovl: unavailable, the ring runs unchunked\n");
+            return false;
+        }
+    }
+    const size_t n  = comm->backends.size();
+    const size_t sb = comm->p2p_slot_bytes;
+    auto slot = [&](size_t holder, size_t origin) -> uint8_t * {
+        const size_t s = origin < holder ? origin : origin - 1;
+        return (uint8_t *) comm->p2p_buf[holder] + s * sb;
+    };
+    auto send_slot = [&](size_t holder) -> uint8_t * { return (uint8_t *) comm->p2p_buf[holder] + (n - 1) * sb; };
+    const size_t C = std::max<size_t>(1, std::min<size_t>(o.C, (size_t) nelem / 65536));
+    auto e_at = [&](size_t c) -> size_t { return c >= C ? (size_t) nelem : (((size_t) nelem * c / C) & ~(size_t) 127); };
+    const size_t KCP = o.C, KAD = n * o.C, KSG = n * o.C + 1;   // convert-done of chunk c = kind c; copy step s chunk c = KCP + s * o.C + c
+    auto ev = [&](size_t set, size_t kind, size_t dev) { return o.ev[set * o.per + kind * n + dev]; };
+    auto chk = [](ze_result_t r, const char * what) {
+        if (r != ZE_RESULT_SUCCESS) {
+            GGML_ABORT("[sycl-tp] p2p ovl: %s failed (%d)", what, (int) r);
+        }
+    };
+    ggml_sycl_p2p_stats_t * st = n <= ggml_sycl_p2p_stats_t::MAXN ? ggml_sycl_p2p_stats() : nullptr;
+
+    const size_t k = (size_t) o.idx;
+    o.idx = (o.idx + 1) % (int) o.K;
+    if (o.used[k]) {
+        const int64_t t0 = st ? ggml_sycl_p2p_stats_t::now() : 0;
+        const size_t  k2 = (k + 1) % o.K;
+        for (size_t set : { k, k2 }) {
+            if (!o.used[set] || (set == k2 && (int) k2 == o.last)) {
+                continue;
+            }
+            for (size_t j = 0; j < n; ++j) {
+                chk(zeEventHostSynchronize(ev(set, KAD, j), UINT64_MAX), "waiting for an event set");
+            }
+        }
+        if (st) {
+            st->wait_set(1, k);
+            st->host_wait_ns += ggml_sycl_p2p_stats_t::now() - t0;
+            st->host_waits++;
+        }
+        for (size_t e = 0; e < o.per; ++e) {
+            chk(zeEventHostReset(o.ev[k * o.per + e]), "event reset");
+        }
+    }
+    o.used[k] = 1;
+    const int    prev   = o.last;
+    const size_t prev_c = o.last_c;
+    o.last   = (int) k;
+    o.last_c = C;
+
+    if (comm->f16_flag == nullptr) {
+        comm->f16_flag = sycl::malloc_host<int>(16, q[0]->get_context());
+        GGML_ASSERT(comm->f16_flag);
+        for (int f = 0; f < 16; ++f) {
+            comm->f16_flag[f] = 0;
+        }
+    }
+    // compute lists: every card converts its partial into its send slot, chunk by chunk
+    for (size_t j = 0; j < n; ++j) {
+        if (comm->f16_flag[j] != 0) {
+            static size_t n_over = 0;
+            fprintf(stderr, "[sycl-tp] f16 payload OVERFLOW on card %zu (%zu so far): a partial beyond +-65504 was clamped\n", j, ++n_over);
+            comm->f16_flag[j] = 0;
+        }
+        if (prev >= 0) {
+            // the previous call's pushes (copy engine) may still read the send slot
+            ze_event_handle_t w = ev((size_t) prev, KCP + prev_c - 1, j);
+            chk(zeCommandListAppendWaitOnEvents(comm->p2p_cl[j], 1, &w), "wait");
+        }
+        if (st) {
+            chk(zeCommandListAppendSignalEvent(comm->p2p_cl[j], ev(k, KSG, j)), "signal");
+        }
+        int * flag = comm->f16_flag + j;
+        for (size_t c = 0; c < C; ++c) {
+            const size_t  e0 = e_at(c), e1 = e_at(c + 1);
+            const float * s  = (const float *) tensors[j]->data + e0;
+            sycl::half *  d  = (sycl::half *) send_slot(j) + e0;
+            q[j]->parallel_for(sycl::range<1>(e1 - e0), [=](sycl::id<1> i) {
+                float v = s[i];
+                if (sycl::fabs(v) > 65504.0f) {
+                    v     = v > 0.0f ? 65504.0f : -65504.0f;
+                    *flag = 1;
+                }
+                d[i] = (sycl::half) v;
+            });
+            chk(zeCommandListAppendSignalEvent(comm->p2p_cl[j], ev(k, c, j)), "signal");
+        }
+    }
+    // copy engines, step 1: push each converted chunk into the next card's slot (after that card's add of the previous call)
+    for (size_t j = 0; j < n; ++j) {
+        const size_t next = (j + 1) % n;
+        for (size_t c = 0; c < C; ++c) {
+            const size_t      b0 = e_at(c) * sizeof(sycl::half), b1 = e_at(c + 1) * sizeof(sycl::half);
+            ze_event_handle_t w[2];
+            uint32_t          nw = 0;
+            w[nw++] = ev(k, c, j);
+            if (c == 0 && prev >= 0) {
+                w[nw++] = ev((size_t) prev, KAD, next);
+            }
+            chk(zeCommandListAppendMemoryCopy(o.bcs[j], slot(next, j) + b0, send_slot(j) + b0, b1 - b0, ev(k, KCP + c, j), nw, w), "push");
+        }
+    }
+    // steps 2..n-1: forward each chunk that arrived from the previous card
+    for (size_t step = 2; step < n; ++step) {
+        for (size_t j = 0; j < n; ++j) {
+            const size_t next   = (j + 1) % n;
+            const size_t pj     = (j + n - 1) % n;
+            const size_t origin = (j + n - (step - 1)) % n;
+            for (size_t c = 0; c < C; ++c) {
+                const size_t      b0 = e_at(c) * sizeof(sycl::half), b1 = e_at(c + 1) * sizeof(sycl::half);
+                ze_event_handle_t w  = ev(k, KCP + (step - 2) * o.C + c, pj);
+                chk(zeCommandListAppendMemoryCopy(o.bcs[j], slot(next, origin) + b0, slot(j, origin) + b0, b1 - b0,
+                                                  ev(k, KCP + (step - 1) * o.C + c, j), 1, &w), "forward");
+            }
+        }
+    }
+    // compute lists: add chunk c once every copy of chunk c into this card is done (all made by the previous card); the
+    // last chunk also waits for the card's own copies, so add-done means nothing reads its slots any more
+    const bool own16 = ggml_sycl_tp_p2p_own16();
+    for (size_t i = 0; i < n; ++i) {
+        const size_t pi = (i + n - 1) % n;
+        std::array<const sycl::half *, 16> op{};
+        int no = 0;
+        for (size_t j = 0; j < n; ++j) {
+            if (j != i) {
+                op[no++] = (const sycl::half *) slot(i, j);
+            }
+        }
+        for (size_t c = 0; c < C; ++c) {
+            ze_event_handle_t w[64];
+            uint32_t          nw = 0;
+            for (size_t s = 0; s + 1 < n; ++s) {
+                w[nw++] = ev(k, KCP + s * o.C + c, pi);
+                if (c == C - 1) {
+                    w[nw++] = ev(k, KCP + s * o.C + c, i);
+                }
+            }
+            chk(zeCommandListAppendWaitOnEvents(comm->p2p_cl[i], nw, w), "wait");
+            const size_t e0 = e_at(c), e1 = e_at(c + 1);
+            float *      ob = (float *) tensors[i]->data + e0;
+            if (own16) {
+                const sycl::half * own = (const sycl::half *) send_slot(i) + e0;
+                q[i]->parallel_for(sycl::range<1>(e1 - e0), [=](sycl::id<1> idx) {
+                    float acc = (float) own[idx];
+                    for (int s2 = 0; s2 < no; ++s2) {
+                        acc += (float) op[s2][e0 + idx];
+                    }
+                    ob[idx] = acc;
+                });
+            } else {
+                q[i]->parallel_for(sycl::range<1>(e1 - e0), [=](sycl::id<1> idx) {
+                    float own = ob[idx];
+                    own       = own > 65504.0f ? 65504.0f : (own < -65504.0f ? -65504.0f : own);
+                    float acc = (float) (sycl::half) own;
+                    for (int s2 = 0; s2 < no; ++s2) {
+                        acc += (float) op[s2][e0 + idx];
+                    }
+                    ob[idx] = acc;
+                });
+            }
+        }
+        chk(zeCommandListAppendSignalEvent(comm->p2p_cl[i], ev(k, KAD, i)), "signal");
+    }
+    if (st) {
+        ggml_sycl_p2p_stats_t::job jb;
+        jb.n     = (int) n;
+        jb.mode  = 2;
+        jb.nelem = nelem;
+        for (size_t j = 0; j < n; ++j) {
+            jb.ev[ggml_sycl_p2p_stats_t::SEG][j] = ev(k, KSG, j);
+            jb.ev[ggml_sycl_p2p_stats_t::CV][j]  = ev(k, C - 1, j);
+            jb.ev[ggml_sycl_p2p_stats_t::P1][j]  = ev(k, KCP + C - 1, j);
+            jb.ev[ggml_sycl_p2p_stats_t::P2][j]  = ev(k, KCP + (n - 2) * o.C + C - 1, j);
+            jb.ev[ggml_sycl_p2p_stats_t::AD][j]  = ev(k, KAD, j);
+        }
+        st->push(jb, 1, k, o.K);
+    }
+    return true;
+}
+
 static bool ggml_sycl_comm_allreduce_p2p(ggml_backend_sycl_comm_context * comm, struct ggml_tensor ** tensors) {
     const int64_t p2p_min = ggml_sycl_tp_p2p_min();
     if (p2p_min <= 0 || comm->p2p_state < 0 || comm->prep_valid) {
@@ -13690,7 +14163,8 @@ static bool ggml_sycl_comm_allreduce_p2p(ggml_backend_sycl_comm_context * comm, 
     const size_t KB = n - 1, KS = 2 * n - 2, KD = 2 * n - 1;
     auto ev = [&](size_t set, size_t kind, size_t dev) { return comm->p2p_ev[set * per + kind * n + dev]; };
     const bool bcs = comm->p2p_bcs_pct > 0;
-    // experiments (wrong output, speed only): 1 = no forward steps, 2 = no copies at all
+    // experiments (wrong output, speed only): 1 = no forward steps, 2 = no copies at all, 3 = no convert kernel,
+    // 4 = no add kernel, 5 = events only (no convert, no copies, no add)
     static const int p2p_exp = [] { const char * e = getenv("GGML_SYCL_TP_P2P_EXP"); return e ? atoi(e) : 0; }();
 
     if (comm->p2p_slot_bytes < GGML_PAD(pbyte, 256)) {
@@ -13700,6 +14174,9 @@ static bool ggml_sycl_comm_allreduce_p2p(ggml_backend_sycl_comm_context * comm, 
             if (bcs) {
                 zeCommandListHostSynchronize(comm->p2p_bcs[i], UINT64_MAX);
             }
+        }
+        for (auto cl : g_sycl_p2p_ovl.bcs) {
+            zeCommandListHostSynchronize(cl, UINT64_MAX);
         }
         const size_t sb = GGML_PAD(pbyte, 256);
         for (size_t i = 0; i < n; ++i) {
@@ -13723,11 +14200,57 @@ static bool ggml_sycl_comm_allreduce_p2p(ggml_backend_sycl_comm_context * comm, 
     const size_t na = bcs ? std::min(pbyte, (size_t) GGML_PAD((size_t) ((double) pbyte * (100 - comm->p2p_bcs_pct) / 100.0), 256)) : pbyte;
     const size_t nb = pbyte - na;
 
+    // arc/combine-fixed: diagnostics and the chunked path
+    ggml_sycl_p2p_stats_t * st = (!bcs && n >= 2 && n <= (size_t) ggml_sycl_p2p_stats_t::MAXN) ? ggml_sycl_p2p_stats() : nullptr;
+    struct host_timer_t {
+        ggml_sycl_p2p_stats_t * st;
+        int64_t                 t0;
+        ~host_timer_t() {
+            if (st) {
+                st->host_ns += ggml_sycl_p2p_stats_t::now() - t0;
+                st->host_calls++;
+            }
+        }
+    } host_timer{ st, st ? ggml_sycl_p2p_stats_t::now() : 0 };
+    if (st) {
+        st->shape(tensors[0]);
+    }
+    {
+        // a call of the other path may still be running on the cards: its events are not the ones this path waits on
+        auto take_path = [&](int path) {
+            if (g_sycl_p2p_path != 0 && g_sycl_p2p_path != path) {
+                for (size_t i = 0; i < n; ++i) {
+                    q[i]->wait();
+                }
+                for (auto cl : g_sycl_p2p_ovl.bcs) {
+                    zeCommandListHostSynchronize(cl, UINT64_MAX);
+                }
+                comm->p2p_last      = -1;
+                g_sycl_p2p_ovl.last = -1;
+            }
+            g_sycl_p2p_path = path;
+        };
+        if (ggml_sycl_tp_p2p_ovl_chunks() > 0 && f16 && !bcs && p2p_exp == 0 && g_sycl_p2p_ovl.state >= 0) {
+            const int before = g_sycl_p2p_path;
+            take_path(2);
+            if (ggml_sycl_comm_p2p_ovl(comm, tensors, q, nelem)) {
+                return true;
+            }
+            g_sycl_p2p_path = before;   // not available: nothing was submitted
+        }
+        if (ggml_sycl_tp_p2p_ovl_chunks() > 0 || g_sycl_p2p_path != 0) {
+            take_path(1);
+        }
+    }
+    const bool own16 = f16 && p2p_exp == 0 && ggml_sycl_tp_p2p_own16();
+
     // pick an event set; before reusing one, its previous call and the call after it (which waited on its add-done
     // events) must be complete
     const size_t k = (size_t) comm->p2p_idx;
     comm->p2p_idx = (comm->p2p_idx + 1) % (int) K;
     if (comm->p2p_used[k]) {
+        ggml_sycl_p2p_stats_t * st_w    = ggml_sycl_p2p_stats();
+        const int64_t           t_wait0 = st_w ? ggml_sycl_p2p_stats_t::now() : 0;
         const size_t k2 = (k + 1) % K;
         for (size_t set : { k, k2 }) {
             if (!comm->p2p_used[set] || (set == k2 && (int) k2 == comm->p2p_last)) {
@@ -13738,6 +14261,11 @@ static bool ggml_sycl_comm_allreduce_p2p(ggml_backend_sycl_comm_context * comm, 
                     GGML_ABORT("[sycl-tp] p2p: waiting for an event set failed");
                 }
             }
+        }
+        if (st_w) {
+            st_w->wait_set(0, k);
+            st_w->host_wait_ns += ggml_sycl_p2p_stats_t::now() - t_wait0;
+            st_w->host_waits++;
         }
         for (size_t e = 0; e < per; ++e) {
             if (zeEventHostReset(comm->p2p_ev[k * per + e]) != ZE_RESULT_SUCCESS) {
@@ -13767,7 +14295,7 @@ static bool ggml_sycl_comm_allreduce_p2p(ggml_backend_sycl_comm_context * comm, 
             }
         }
         ze_result_t r;
-        if (p2p_exp == 2 || bytes == 0) {
+        if (p2p_exp == 2 || p2p_exp == 5 || bytes == 0) {
             r = nw ? zeCommandListAppendWaitOnEvents(cl, nw, w) : ZE_RESULT_SUCCESS;
             if (r == ZE_RESULT_SUCCESS) {
                 r = zeCommandListAppendSignalEvent(cl, sig);
@@ -13799,18 +14327,28 @@ static bool ggml_sycl_comm_allreduce_p2p(ggml_backend_sycl_comm_context * comm, 
                     GGML_ABORT("[sycl-tp] p2p: wait failed");
                 }
             }
+            if (st && zeCommandListAppendSignalEvent(comm->p2p_cl[j], ev(k, KB, j)) != ZE_RESULT_SUCCESS) {
+                GGML_ABORT("[sycl-tp] p2p: signal failed");   // stats: the card's segment is done (kind KB is free without BCS)
+            }
             const float * s    = (const float *) tensors[j]->data;
             sycl::half *  d    = (sycl::half *) send_slot(j);
             int *         flag = comm->f16_flag + j;
-            q[j]->parallel_for(sycl::range<1>(nelem), [=](sycl::id<1> i) {
-                float v = s[i];
-                if (sycl::fabs(v) > 65504.0f) {
-                    v     = v > 0.0f ? 65504.0f : -65504.0f;
-                    *flag = 1;
-                }
-                d[i] = (sycl::half) v;
-            });
+            if (p2p_exp != 3 && p2p_exp != 5) {
+                q[j]->parallel_for(sycl::range<1>(nelem), [=](sycl::id<1> i) {
+                    float v = s[i];
+                    if (sycl::fabs(v) > 65504.0f) {
+                        v     = v > 0.0f ? 65504.0f : -65504.0f;
+                        *flag = 1;
+                    }
+                    d[i] = (sycl::half) v;
+                });
+            }
             src = send_slot(j);
+        } else if (st && zeCommandListAppendSignalEvent(comm->p2p_cl[j], ev(k, KB, j)) != ZE_RESULT_SUCCESS) {
+            GGML_ABORT("[sycl-tp] p2p: signal failed");
+        }
+        if (st && zeCommandListAppendSignalEvent(comm->p2p_cl[j], ev(k, KS, j)) != ZE_RESULT_SUCCESS) {
+            GGML_ABORT("[sycl-tp] p2p: signal failed");       // stats: the convert is done
         }
         ze_event_handle_t wprev = prev >= 0 ? ev((size_t) prev, KD, next) : nullptr;
         if (bcs) {
@@ -13862,7 +14400,20 @@ static bool ggml_sycl_comm_allreduce_p2p(ggml_backend_sycl_comm_context * comm, 
             }
         }
         float * o = (float *) tensors[i]->data;
-        if (f16) {
+        if (p2p_exp == 4 || p2p_exp == 5) {
+            // speed probe: no add kernel
+        } else if (own16) {
+            // arc/combine-fixed: the send slot holds this card's partial clamped and rounded to f16 by the convert
+            // kernel, i.e. the value the kernel below recomputes from the f32 tensor
+            const sycl::half * own = (const sycl::half *) send_slot(i);
+            q[i]->parallel_for(sycl::range<1>(nelem), [=](sycl::id<1> idx) {
+                float acc = (float) own[idx];
+                for (int s2 = 0; s2 < no; ++s2) {
+                    acc += (float) ((const sycl::half *) op[s2])[idx];
+                }
+                o[idx] = acc;
+            });
+        } else if (f16) {
             q[i]->parallel_for(sycl::range<1>(nelem), [=](sycl::id<1> idx) {
                 float own = o[idx];
                 own       = own > 65504.0f ? 65504.0f : (own < -65504.0f ? -65504.0f : own);
@@ -13884,6 +14435,20 @@ static bool ggml_sycl_comm_allreduce_p2p(ggml_backend_sycl_comm_context * comm, 
         if (zeCommandListAppendSignalEvent(comm->p2p_cl[i], ev(k, KD, i)) != ZE_RESULT_SUCCESS) {
             GGML_ABORT("[sycl-tp] p2p: signal failed");
         }
+    }
+    if (st) {
+        ggml_sycl_p2p_stats_t::job jb;
+        jb.n     = (int) n;
+        jb.mode  = 1;
+        jb.nelem = nelem;
+        for (size_t j = 0; j < n; ++j) {
+            jb.ev[ggml_sycl_p2p_stats_t::SEG][j] = ev(k, KB, j);
+            jb.ev[ggml_sycl_p2p_stats_t::CV][j]  = ev(k, KS, j);
+            jb.ev[ggml_sycl_p2p_stats_t::P1][j]  = ev(k, 0, j);
+            jb.ev[ggml_sycl_p2p_stats_t::P2][j]  = ev(k, p2p_exp == 1 ? 0 : n - 2, j);
+            jb.ev[ggml_sycl_p2p_stats_t::AD][j]  = ev(k, KD, j);
+        }
+        st->push(jb, 0, k, K);
     }
     return true;
 }
