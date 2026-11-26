@@ -2221,6 +2221,7 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
             }
             stc.simple_tensors.clear();
         }
+        ggml_trace("mq1", (int64_t) used_buffers.size(), cgraph->n_nodes);   // arc/boundary: plan step 1 (buffers, next container cleared)
         size_t n_subgraphs  = 0;
         size_t max_tmp_size = 0;
 
@@ -2241,6 +2242,7 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                 GGML_ASSERT(bcj.nodes[i]);
             }
         }
+        ggml_trace("mq2", 0, 0);   // arc/boundary: plan step 2 (simple tensors looked up)
 
         {
             // For MoE models it may make sense to delay the AllReduce in order to reduce I/O:
@@ -2443,6 +2445,7 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
             }
             GGML_ASSERT(i_start == cgraph->n_nodes);
         }
+        ggml_trace("mq3", (int64_t) n_subgraphs, 0);   // arc/boundary: plan step 3 (segments found)
 
         backend_ctx->uid         = cgraph->uid;
         backend_ctx->n_subgraphs = n_subgraphs;

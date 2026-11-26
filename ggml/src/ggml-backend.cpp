@@ -2950,6 +2950,8 @@ bool ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgra
     sched->next_copy = (sched->next_copy + 1) % sched->n_copies;
 
     ggml_backend_sched_split_graph(sched, graph);
+    ggml_trace("sg1", graph->n_nodes, graph->n_leafs);   // arc/boundary: split done; a/b = nodes / leafs of the graph
+    ggml_trace("sg2", sched->graph.n_nodes, sched->n_splits);   // (no time) nodes of the scheduler's copy / splits
 
     if (!ggml_backend_sched_alloc_splits(sched)) {
         return false;
