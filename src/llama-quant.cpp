@@ -2551,7 +2551,7 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
         std::unordered_set<std::string> unprobed;
         std::unordered_map<std::string, ggml_type> probe_types;
         size_t n_bad_dkl = 0;
-        const size_t n_barred = 0;
+        size_t n_excluded = 0;
         for (const auto & tn : all_tensors) {
             const ggml_tensor * tensor = tn.w->tensor;
             const std::string name = ggml_get_name(tensor);
@@ -2576,7 +2576,11 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
             const auto ev = std::find_if(tn.evaluations.begin(), tn.evaluations.end(), [&](const type_scores & c) { return c.type == pt; });
             if (ev == tn.evaluations.end()) {
                 if (qs.ignored_types[pt]) {
-                    throw std::runtime_error(format("%s: --target-exclude bars %s, the probe type of %s\n", func, ggml_type_name(pt), name.c_str()));
+                    LLAMA_LOG_WARN("%s: --target-exclude bars %s, the probe type of %s, the tensor is not probed\n",
+                        func, ggml_type_name(pt), name.c_str());
+                    unprobed.insert(name);
+                    n_excluded++;
+                    continue;
                 }
 
                 throw std::runtime_error(format("%s: %s has no %s candidate to scale\n", func, name.c_str(), ggml_type_name(pt)));
@@ -2601,8 +2605,8 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
             func, probe_scale.size(), unprobed.size(), n_stray);
 
         if (probe_scale.empty()) {
-            throw std::runtime_error(format("%s: no tensor has a measured score; of the %zu probe rows, %zu name no scored tensor, %zu are at a barred probe type, %zu have a dKL that is not finite and positive, %zu name a scored tensor at another type than its probe type\n",
-                func, probe_rows.size(), n_stray, n_barred, n_bad_dkl, n_other_type));
+            throw std::runtime_error(format("%s: no tensor has a measured score; of the %zu probe rows, %zu name no scored tensor, %zu are at an excluded probe type, %zu have a dKL that is not finite and positive, %zu name a scored tensor at another type than its probe type\n",
+                func, probe_rows.size(), n_stray, n_excluded, n_bad_dkl, n_other_type));
         } else {
             if (!unprobed.empty()) {
                 llama_model_quantize_params params_t = * qs.params;
