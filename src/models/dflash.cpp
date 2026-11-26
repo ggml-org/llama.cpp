@@ -4,23 +4,6 @@
 #include "llama-kv-cache.h"
 #include "llama-kv-cache-iswa.h"
 
-static bool has_spark_tag(const gguf_context * metadata) {
-    const int tags_key = gguf_find_key(metadata, "general.tags");
-    if (tags_key < 0) {
-        return false;
-    }
-    if (gguf_get_kv_type(metadata, tags_key) != GGUF_TYPE_ARRAY ||
-        gguf_get_arr_type(metadata, tags_key) != GGUF_TYPE_STRING) {
-        throw std::runtime_error("general.tags must be a string array");
-    }
-    for (size_t i = 0; i < gguf_get_arr_n(metadata, tags_key); ++i) {
-        if (std::strcmp(gguf_get_arr_str(metadata, tags_key, i), "sparkx2_5") == 0) {
-            return true;
-        }
-    }
-    return false;
-}
-
 void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
 
     ml.get_key(LLM_KV_EMBEDDING_SCALE, hparams.f_embedding_scale, false);
@@ -70,6 +53,10 @@ void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
         load_hparams_lilicorr(ml);
     }
 
+    std::string backbone_name;
+    ml.get_key(LLM_KV_DFLASH_BACKBONE, backbone_name, false);
+    hparams.is_spark_dspark = variant == VARIANT_DSPARK && backbone_name == "spark2_5";
+
     if (!ml.get_arr(LLM_KV_TARGET_LAYERS, target_layer_ids, false)) {
         throw std::runtime_error("DFlash model requires 'target_layers' in GGUF metadata");
     }
@@ -94,7 +81,6 @@ void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
         backbone = BACKBONE_MISTRAL_LARGE4;
     } else if (ml.get_key(LLM_KV_ATTENTION_SLIDING_WINDOW, hparams.n_swa, false) && hparams.n_swa > 0) {
         // optional interleaved sliding-window attention with per-layer pattern array.
-        hparams.is_spark_dspark = variant == VARIANT_DSPARK && has_spark_tag(ml.metadata);
         // DFlash has a single rope, so the SWA rope == main rope.
         hparams.swa_type = LLAMA_SWA_TYPE_STANDARD;
         ml.get_arr(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, hparams.is_swa_impl);
@@ -240,7 +226,7 @@ llama_model_dflash::graph<true>::graph(const llm_graph_params & params) : llm_gr
         cur = build_norm(cur, model.fc_norm, nullptr, LLM_NORM_RMS, -1);
         cur = ggml_reshape_2d(ctx0, cur, model.fc->ne[0], n_tokens);
     }
-    cur = build_lora_mm(model.fc, cur, model.fc_s);
+    cur = build_lora_mm(model.fc, cur);
     cb(cur, "fc_out", -1);
 
     cur = build_norm(cur, model.output_norm_enc, NULL, LLM_NORM_RMS, -1);
@@ -285,7 +271,7 @@ ggml_tensor * llama_model_dflash::build_inject_inp(llm_graph_context & g, const 
         inp_target = g.build_norm(inp_target, model.fc_norm, nullptr, LLM_NORM_RMS, -1);
         inp_target = ggml_reshape_2d(g.ctx0, inp_target, n_embd_inp, g.n_tokens);
     }
-    ggml_tensor * inp_g = g.build_lora_mm(model.fc, inp_target, model.fc_s);
+    ggml_tensor * inp_g = g.build_lora_mm(model.fc, inp_target);
     return g.build_norm(inp_g, model.output_norm_enc, nullptr, LLM_NORM_RMS, -1);
 }
 
@@ -531,15 +517,15 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tok
         // cache-aware, non-causal attention
         ggml_tensor * wo = hparams.is_spark_dspark ? nullptr : layer.wo;
         ggml_tensor * cur = use_iswa
-            ? build_attn(inp_attn_iswa, wo, NULL, layer.wo_s, Qcur, Kcur, Vcur, nullptr, layer.attn_sinks, nullptr, kq_scale, il)
-            : build_attn(inp_attn,      wo, NULL, layer.wo_s, Qcur, Kcur, Vcur, nullptr, layer.attn_sinks, nullptr, kq_scale, il);
+            ? build_attn(inp_attn_iswa, wo, NULL, Qcur, Kcur, Vcur, nullptr, layer.attn_sinks, nullptr, kq_scale, il)
+            : build_attn(inp_attn,      wo, NULL, Qcur, Kcur, Vcur, nullptr, layer.attn_sinks, nullptr, kq_scale, il);
         if (hparams.is_spark_dspark) {
             ggml_tensor * gate = ggml_sigmoid(ctx0, build_lora_mm(layer.wqkv_gate, noise_norm));
             cur = ggml_reshape_3d(ctx0, cur, n_embd_head, n_head, n_tokens);
             gate = ggml_reshape_3d(ctx0, gate, 1, n_head, n_tokens);
             cur = ggml_mul(ctx0, cur, gate);
             cur = ggml_reshape_2d(ctx0, cur, n_embd_head * n_head, n_tokens);
-            cur = build_lora_mm(layer.wo, cur, layer.wo_s);
+            cur = build_lora_mm(layer.wo, cur);
         }
 
         if (hparams.f_attn_value_scale != 0.0f) {
