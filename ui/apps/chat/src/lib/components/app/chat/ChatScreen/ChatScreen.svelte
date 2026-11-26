@@ -423,6 +423,7 @@
 				bind:uploadedFiles={fileUpload.uploadedFiles}
 				class="pointer-events-auto conversation-chat-form"
 				disabled={hasPropsError || chatStore.isEditing()}
+				isAttaching={fileUpload.isReadingMention}
 				isLoading={isCurrentConversationLoading}
 				onFileMention={fileUpload.handleFileMention}
 				onFileRemove={fileUpload.handleFileRemove}
