@@ -466,6 +466,19 @@ static ggml_type fallback_type_for(const ggml_type target_type) {
     }
 }
 
+// if rows % blocks == 0 returns the type itself, otherwise its block-32 fallback or F16
+static ggml_type compatible_type_for(const ggml_tensor * t, const ggml_type type) {
+    auto fits = [t](const ggml_type gq) {
+        const int64_t blck = ggml_blck_size(gq);
+
+        return blck <= 1 || t->ne[0] % blck == 0;
+    };
+
+    if (fits(type)) { return type; }
+    const ggml_type fb = fallback_type_for(type);
+    return fb != GGML_TYPE_COUNT && fits(fb) ? fb : GGML_TYPE_F16;
+}
+
 // incompatible tensor shapes are handled here - fallback to a compatible type
 static ggml_type tensor_type_fallback(quantize_state_impl & qs, const ggml_tensor * t, const ggml_type target_type) {
     const int64_t ncols = t->ne[0];
@@ -839,7 +852,30 @@ static size_t llama_tensor_quantize_impl(ggml_type new_type,
     return new_size;
 }
 
-// Returns tensor type overrides that meet a global file size or bpw target
+// GGML_TYPE scores
+struct type_scores {
+    ggml_type type = GGML_TYPE_COUNT;
+    float bpw = 0.0f;
+    size_t bytes = 0;
+    double error = 0.0;
+    double mse = 0.0;
+    double wce = 0.0;
+};
+
+// Tensor quantization type choice
+struct type_choice {
+    const llama_model_loader::llama_tensor_weight * w = nullptr;
+    std::vector<type_scores> candidates;
+    std::vector<type_scores> evaluations; // candidates before hull pruning
+    int choice = -1;
+    float min_bpw = 0.0;
+    float max_bpw = 0.0;
+    size_t n_elements = 0;
+    float boost = 1.0f;
+};
+
+// Returns tensor type overrides that meet a global file size or bpw target.
+// Tensors scored by an earlier call are not scored again
 static std::unordered_map<std::string, ggml_type> target_bpw_type(
     llama_model_loader & ml,
     quantize_state_impl & qs,
@@ -850,7 +886,8 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
     const std::unordered_map<std::string, std::vector<float>> * statistics_data,
     const std::vector<std::string> * stats_schema,
     const std::unordered_map<std::string, ggml_type> * locked_tensors,
-    int nthread
+    int nthread,
+    const std::vector<type_choice> * scored = nullptr
 ) {
     bool interrupted = false;
     std::mutex interrupt_mutex;
@@ -859,27 +896,6 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
         std::lock_guard<std::mutex> lock(interrupt_mutex);
         if (!interrupted) { interrupted = qs.params->abort_callback(qs.params->abort_callback_data); }
         return interrupted;
-    };
-
-    // GGML_TYPE scores
-    struct type_scores {
-        ggml_type type = GGML_TYPE_COUNT;
-        float bpw = 0.0f;
-        size_t bytes = 0;
-        double error = 0.0;
-        double mse = 0.0;
-        double wce = 0.0;
-    };
-
-    // Tensor quantization type choice
-    struct type_choice {
-        const llama_model_loader::llama_tensor_weight * w = nullptr;
-        std::vector<type_scores> candidates;
-        int choice = -1;
-        float min_bpw = 0.0;
-        float max_bpw = 0.0;
-        size_t n_elements = 0;
-        float boost = 1.0f;
     };
 
     // Quantization types
@@ -907,9 +923,10 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
         GGML_TYPE_BF16,
     };
 
-    constexpr double EPSILON = 1e-12;
-    constexpr double INFINITE = std::numeric_limits<double>::infinity();
-    constexpr uint64_t STATE_MAGIC = 0x4250572d5632; // "BPW-V2"
+    constexpr double EPS = 1e-12;
+    constexpr double INF = std::numeric_limits<double>::infinity();
+    constexpr uint64_t BPW_STATE_MAGIC = 0x4250572d5632;    // "BPW-V2"
+    constexpr uint64_t PROBE_STATE_MAGIC = 0x444B4C2D5631;  // "DKL-V1"
     constexpr uint64_t HASH_MAGIC = 0xeabada55cafed00d;
     constexpr float ffn_down_boost = 6.0f;
     constexpr float output_boost = 3.0f;
@@ -929,6 +946,23 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
         if (all_ignored) { throw std::runtime_error(format("%s: --target-exclude bars every quant type in the selection pool\n", func)); }
     }
 
+    // Degrade-one delta-KL rows by tensor and probe type
+    std::map<std::pair<std::string, ggml_type>, double> probe_rows;
+    for (const auto * p = qs.params->dkl_probes; p && p->name != nullptr; p++) {
+        if (p->type < 0 || p->type >= GGML_TYPE_COUNT) {
+            throw std::runtime_error(format("%s: probe row for %s has an invalid type %d\n",
+                func, p->name, (int)p->type));
+        }
+
+        if (!probe_rows.emplace(std::make_pair(std::string(p->name), p->type), p->dkl).second) {
+            throw std::runtime_error(format("%s: probe rows repeat %s at %s\n",
+                func, p->name, ggml_type_name(p->type)));
+        }
+    }
+
+    const bool probed = !probe_rows.empty();
+    const uint64_t state_magic = probed ? PROBE_STATE_MAGIC : BPW_STATE_MAGIC;
+
     // Tensor size in bytes for a given type
     auto tensor_bytes = [](const ggml_tensor * gt, const ggml_type gq) -> size_t {
         return (size_t)ggml_nrows(gt) * ggml_row_size(gq, gt->ne[0]);
@@ -947,9 +981,7 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
 
     // Get suitable fallback for type
     auto make_compatible = [&](const ggml_tensor * gt, const ggml_type gq) -> ggml_type {
-        if (is_compatible(gt, gq)) { return gq; }
-        const ggml_type fb = fallback_type_for(gq);
-        return fb != GGML_TYPE_COUNT && is_compatible(gt, fb) ? fb : GGML_TYPE_F16;
+        return compatible_type_for(gt, gq);
     };
 
     // Check if tensor is an IQ type
@@ -1029,6 +1061,16 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
             hash_bytes(num.data(), num.size());
         }
 
+        // sort by tensor name, then type
+        for (const auto & [key, dkl] : probe_rows) {
+            const std::string type_name = ggml_type_name(key.second);
+            hash_size(key.first.size());
+            hash_bytes(key.first.data(), key.first.size());
+            hash_size(type_name.size());
+            hash_bytes(type_name.data(), type_name.size());
+            hash_bytes(& dkl, sizeof(dkl));
+        }
+
         return h;
     }();
 
@@ -1070,7 +1112,7 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
             LLAMA_LOG_WARN("\n\t%s: failed to save progress to %s (open error)\n", func, tmp.c_str());
             return;
         }
-        ofs.write((const char *)& STATE_MAGIC, sizeof(STATE_MAGIC));
+        ofs.write((const char *)& state_magic, sizeof(state_magic));
         ofs.write((const char *)& model_id, sizeof(model_id));
         const uint64_t n = all_tensors.size();
         ofs.write((const char *)& n, sizeof(n));
@@ -1080,7 +1122,8 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
             ofs.write((const char *)& len, sizeof(len));
             ofs.write(name.data(), len);
 
-            const uint64_t sz = tn.candidates.size();
+            const auto & saved = probed ? tn.evaluations : tn.candidates;
+            const uint64_t sz = saved.size();
             ofs.write((const char *)& sz, sizeof(sz));
             ofs.write((const char *)& tn.choice, sizeof(tn.choice));
             ofs.write((const char *)& tn.min_bpw, sizeof(tn.min_bpw));
@@ -1088,7 +1131,7 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
             const uint64_t ne = tn.n_elements;
             ofs.write((const char *)& ne, sizeof(ne));
 
-            for (const auto & c : tn.candidates) {
+            for (const auto & c : saved) {
                 const int32_t tp = c.type;
                 const uint64_t bt = c.bytes;
                 ofs.write((const char *)& tp, sizeof(tp));
@@ -1129,7 +1172,7 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
             return {};
         }
 
-        if (magic != STATE_MAGIC) {
+        if (magic != state_magic) {
             LLAMA_LOG_WARN("%s: invalid state file, ignoring\n", func);
             return {};
         }
@@ -1181,6 +1224,7 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
                 ifs.read((char *)& cd.error, sizeof(cd.error));
             }
 
+            if (probed) { si.evaluations = si.candidates; }
             out.emplace(std::move(name), std::move(si));
         }
 
@@ -1399,7 +1443,7 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
                     double cos_sim;
                     const double norm_prod = nx * ny;
 
-                    if (norm_prod <= EPSILON) { cos_sim = nx <= EPSILON && ny <= EPSILON ? 1.0 : 0.0; }
+                    if (norm_prod <= EPS) { cos_sim = nx <= EPS && ny <= EPS ? 1.0 : 0.0; }
                     else { cos_sim = dot / std::sqrt(norm_prod); }
 
                     if (cos_sim > 1.0) { cos_sim = 1.0; }
@@ -1465,8 +1509,8 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
                 }
 
                 const double rsn = (* ptr_row_sq_norm)[row_idx];
-                const double m_norm = rsn > EPSILON ? w_err / rsn : 0.0;
-                slice_mse_norm.push_back(std::isfinite(m_norm) ? m_norm : INFINITE);
+                const double m_norm = rsn > EPS ? w_err / rsn : 0.0;
+                slice_mse_norm.push_back(std::isfinite(m_norm) ? m_norm : INF);
 
                 off += (size_t)n_per_row;
             }
@@ -1611,7 +1655,7 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
             const float concentration = 1.0f - h_norm / 100.0f;
             const float energy = std::isfinite(ts[stat_pos[ENERGY]]) ? std::max(0.0f, ts[stat_pos[ENERGY]]) : 0.0f;
             const float l2_dist = std::isfinite(ts[stat_pos[L2_DIST]]) ? std::max(0.0f, ts[stat_pos[L2_DIST]]) : 0.0f;
-            const float rel_l2 = l2_dist / (std::sqrt(energy) + EPSILON);
+            const float rel_l2 = l2_dist / (std::sqrt(energy) + EPS);
             const float density = rel_l2 / (1.0f + rel_l2);
             const float fragility = 0.5f * (corr_error(ts[stat_pos[COSSIM]]) + corr_error(ts[stat_pos[PCC]]));
 
@@ -1670,9 +1714,9 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
         constexpr int64_t target_rank = 25;
         constexpr int64_t k = 20;   // 20th singular value for condition number estimation
         constexpr float eps_norm = 1e-8f;
-        constexpr float eps_eig = EPSILON;
+        constexpr float eps_eig = EPS;
         constexpr int jacobi_sweeps = 20;
-        if (total_rows_sampled < 1 || n_per_row < 1) { return INFINITE; }
+        if (total_rows_sampled < 1 || n_per_row < 1) { return INF; }
 
         const int64_t m = total_rows_sampled;
         const int64_t n = n_per_row;
@@ -1823,7 +1867,7 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
         }
 
         const int64_t valid_m = (int64_t)norm_matrix.size() / n;
-        if (valid_m < 2) { return INFINITE; }
+        if (valid_m < 2) { return INF; }
         const bool hmt_direct = valid_m >= target_rank;
         const bool hmt_transpose = !hmt_direct && n >= target_rank;
 
@@ -1833,10 +1877,10 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
 
         // Estimate the condition number (kappa)
         auto condition_number = [&](const std::vector<float> & eigenvalues) -> float {
-            if ((int64_t)eigenvalues.size() < k) { return INFINITE; }
+            if ((int64_t)eigenvalues.size() < k) { return INF; }
             const float sigma_max = std::sqrt(std::max(0.0f, eigenvalues[0]));
             const float sigma_min = std::sqrt(std::max(0.0f, eigenvalues[k - 1]));
-            if (sigma_min <= eps_eig) { return INFINITE; }
+            if (sigma_min <= eps_eig) { return INF; }
 
             return sigma_max / sigma_min;
         };
@@ -1990,6 +2034,37 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
         return 1.0f + (M - 1.0f) * std::tanh(alpha * std::log(kappa));
     };
 
+    auto simplify_pareto = [&](std::vector<type_scores> & candidates) {
+        std::sort(candidates.begin(), candidates.end(), [](const auto& a, const auto& b) {
+            return a.bytes < b.bytes || (a.bytes == b.bytes && (a.error < b.error || (a.error == b.error && a.type < b.type)));
+        });
+        candidates.erase(std::unique(candidates.begin(), candidates.end(),
+            [](const auto & a, const auto &b) { return a.bytes == b.bytes; }), candidates.end());
+
+        std::vector<type_scores> hull;
+        double min_err = INF;
+        for(const auto & c : candidates) {
+            if (c.error < min_err) {
+                min_err = c.error;
+                hull.push_back(c);
+            }
+        }
+
+        candidates = std::move(hull);
+        if (candidates.size() < 3) { return; }
+        std::vector<type_scores> convex;
+        auto cross = [](const auto& a, const auto& b, const auto& c) {
+            return ((double)b.bytes - (double)a.bytes) * (c.error - a.error) - ((double)c.bytes - (double)a.bytes) * (b.error - a.error);
+        };
+
+        for (const auto & c : candidates) {
+            while (convex.size() >= 2 && cross(convex[convex.size()-2], convex.back(), c) <= EPS) { convex.pop_back(); }
+            convex.push_back(c);
+        }
+
+        candidates = std::move(convex);
+    };
+
     // Parallelize tensor processing (courtesy of https://github.com/ddh0)
     const int n_workers = std::max(1, std::min(nthread, (int) tensors.size()));
     const size_t max_buf_worker = std::max<size_t>(1, (qs.params->max_buf_size ? qs.params->max_buf_size : LLAMA_QUANT_MAX_BUF_SIZE) / n_workers);
@@ -2047,6 +2122,15 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
                 }
 
                 tc.choice = 0;
+            }
+
+            // probed checkpoints hold candidates before pruning
+            if (probed) {
+                tc.evaluations = tc.candidates;
+                simplify_pareto(tc.candidates);
+                tc.choice = 0;
+                tc.min_bpw = tc.candidates.front().bpw;
+                tc.max_bpw = tc.candidates.back().bpw;
             }
 
             return tc;
@@ -2372,37 +2456,7 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
             ch.candidates.push_back(fb);
         }
 
-        auto simplify_pareto = [&](std::vector<type_scores> & candidates) {
-            std::sort(candidates.begin(), candidates.end(), [](const auto& a, const auto& b) {
-                return a.bytes < b.bytes || (a.bytes == b.bytes && (a.error < b.error || (a.error == b.error && a.type < b.type)));
-            });
-            candidates.erase(std::unique(candidates.begin(), candidates.end(),
-                [](const auto & a, const auto &b) { return a.bytes == b.bytes; }), candidates.end());
-
-            std::vector<type_scores> hull;
-            double min_err = INFINITE;
-            for(const auto & c : candidates) {
-                if (c.error < min_err) {
-                    min_err = c.error;
-                    hull.push_back(c);
-                }
-            }
-            candidates = std::move(hull);
-
-            if (candidates.size() < 3) { return; }
-            std::vector<type_scores> convex;
-            auto cross = [](const auto& a, const auto& b, const auto& c) {
-                return ((double)b.bytes - (double)a.bytes) * (c.error - a.error) - ((double)c.bytes - (double)a.bytes) * (b.error - a.error);
-            };
-
-            for (const auto & c : candidates) {
-                while (convex.size() >= 2 && cross(convex[convex.size()-2], convex.back(), c) <= EPSILON) { convex.pop_back(); }
-                convex.push_back(c);
-            }
-
-            candidates = std::move(convex);
-        };
-
+        ch.evaluations = ch.candidates;
         simplify_pareto(ch.candidates);
         ch.choice = 0;
         ch.min_bpw = ch.candidates.front().bpw;
@@ -2411,7 +2465,9 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
     };
 
     std::vector<type_choice> all_tensors; // this vector will be populated by the parallel workers
-    {
+    if (scored) {
+        all_tensors = * scored;
+    } else {
         std::atomic<size_t> idx{0};
         std::mutex m_load;
         std::mutex m_log;
@@ -2479,6 +2535,107 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
     }
 
     if (all_tensors.empty()) { return {}; }
+
+    // Probed tensor's errors are scaled so that its score at the probe type (default Q2_K) is the degrade-one delta-KL
+    // Unprobed tensors keep the types that the shipped pricing gives them, as pins
+    std::unordered_map<std::string, double> probe_scale;
+    std::unordered_set<std::string> unprobed_pins;
+    std::unordered_map<std::string, ggml_type> measured_pins;
+    if (probed) {
+        struct probe_price {
+            ggml_type type;
+            double dkl;
+            double error;
+        };
+
+        std::unordered_map<std::string, probe_price> prices;
+        std::unordered_set<std::string> unprobed;
+        std::unordered_set<std::string> scored_names;
+        for (const auto & tn : all_tensors) {
+            const ggml_tensor * tensor = tn.w->tensor;
+            const std::string name = ggml_get_name(tensor);
+            const std::string remapped = remap_imatrix(name, mapped);
+            const ggml_type pt = make_compatible(tensor, GGML_TYPE_Q2_K);
+            scored_names.insert(remapped);
+
+            const auto row = probe_rows.find({ remapped, pt });
+            if (row == probe_rows.end()) {
+                unprobed.insert(name);
+                continue;
+            }
+
+            if (!std::isfinite(row->second) || row->second <= 0.0) {
+                LLAMA_LOG_WARN("%s: dKL %g of %s at %s is not finite and positive, the tensor is unprobed\n",
+                    func, row->second, name.c_str(), ggml_type_name(pt));
+                unprobed.insert(name);
+                continue;
+            }
+
+            const auto ev = std::find_if(tn.evaluations.begin(), tn.evaluations.end(), [&](const type_scores & c) { return c.type == pt; });
+            if (ev == tn.evaluations.end()) {
+                if (qs.ignored_types[pt]) {
+                    throw std::runtime_error(format("%s: --target-exclude bars %s, the probe type of %s\n", func, ggml_type_name(pt), name.c_str()));
+                }
+
+                throw std::runtime_error(format("%s: %s has no %s candidate to scale\n", func, name.c_str(), ggml_type_name(pt)));
+            }
+
+            if (!std::isfinite(ev->error) || ev->error <= 0.0) {
+                throw std::runtime_error(format("%s: error %g of %s at %s is not finite and positive\n", func, ev->error, name.c_str(), ggml_type_name(pt)));
+            }
+
+            probe_scale[name] = row->second / ev->error;
+            prices[name] = { pt, row->second, ev->error };
+        }
+
+        size_t n_stray = 0;
+        for (const auto & row : probe_rows) { n_stray += scored_names.count(row.first.first) == 0; }
+        LLAMA_LOG_INFO("\t%s: measured scores for %zu tensors, %zu unprobed, %zu probe rows name no scored tensor\n",
+            func, probe_scale.size(), unprobed.size(), n_stray);
+
+        if (probe_scale.empty()) {
+            LLAMA_LOG_WARN("%s: no tensor has a probe row, using the existing scores\n", func);
+        } else {
+            if (!unprobed.empty()) {
+                // the shipped pricing on the same scored tensors, without checkpoint and probes
+                llama_model_quantize_params params_t = * qs.params;
+                params_t.state_file = nullptr;
+                params_t.dkl_probes = nullptr;
+                quantize_state_impl qs_t = qs;
+                qs_t.params = & params_t;
+                const auto mix_t = target_bpw_type(ml, qs_t, tensors, mapped, nullptr, nullptr, nullptr, nullptr, locked_tensors, nthread, & all_tensors);
+
+                if (locked_tensors) { measured_pins = * locked_tensors; }
+                for (const auto * tw : tensors) {
+                    const std::string name = ggml_get_name(tw->tensor);
+                    if (!unprobed.count(name)) { continue; }
+                    const ggml_type type = mix_t.at(name);
+                    if (measured_pins.emplace(name, type).second) { unprobed_pins.insert(name); }
+                    LLAMA_LOG_INFO("\t%s: unprobed tensor %s keeps %s\n",
+                        func, name.c_str(), ggml_type_name(type));
+                }
+
+                locked_tensors = & measured_pins;
+            }
+
+            for (auto & tn : all_tensors) {
+                const auto it = probe_scale.find(ggml_get_name(tn.w->tensor));
+                if (it == probe_scale.end()) { continue; }
+                tn.candidates = tn.evaluations;
+                for (auto & c : tn.candidates) { c.error *= it->second; }
+                simplify_pareto(tn.candidates);
+                tn.choice = 0;
+            }
+
+            for (const auto * tw : tensors) {
+                const std::string name = ggml_get_name(tw->tensor);
+                const auto it = prices.find(name);
+                if (it == prices.end()) { continue; }
+                LLAMA_LOG_INFO("\t%s: measured score: %s %s dkl=%.17g err=%.17g scale=%.17g\n",
+                    func, name.c_str(), ggml_type_name(it->second.type), it->second.dkl, it->second.error, probe_scale.at(name));
+            }
+        }
+    }
 
     // Compute total elements across all tensors and bytes for non-quantizable tensors
     size_t n_elements = 0;
@@ -2589,8 +2746,9 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
         const size_t other_fixed_bytes = total_fixed_bytes - pinned_bytes;
         const double shared_bpw = std::max(0.0, 8.0 * ((double)total_budget_bytes - (double)other_fixed_bytes) / (double)(pinned_elements + rest_elements));
         const double rest_bpw = 8.0 * (double)std::min(budget_bytes, max_total_bytes) / (double)rest_elements;
-        LLAMA_LOG_INFO("\t%s: pinning %zu tensors (%.2f%% of weights) leaves %.4f bpw available for the rest\n",
-            func, pinned_tensors.size(), 100.0 * pinned_elements / (pinned_elements + rest_elements), rest_bpw);
+        const std::string n_unprobed = unprobed_pins.empty() ? "" : format(" (%zu unprobed)", unprobed_pins.size());
+        LLAMA_LOG_INFO("\t%s: pinning %zu tensors%s (%.2f%% of weights) leaves %.4f bpw available for the rest\n",
+            func, pinned_tensors.size(), n_unprobed.c_str(), 100.0 * pinned_elements / (pinned_elements + rest_elements), rest_bpw);
 
         if (!clamped && rest_bpw < boost_taper && shared_bpw >= boost_taper) {
             LLAMA_LOG_WARN("\t%s: remaining bpw is below the %.1f safety limit; model's quality may be severely compromised\n", func, boost_taper);
@@ -2607,7 +2765,7 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
         pinned.reserve(pinned_tensors.size());
         for (const auto & tn : pinned_tensors) { pinned[ggml_get_name(tn.w->tensor)] = & tn; }
 
-        LLAMA_LOG_INFO("\t%s: tensor quantization mix:\n", func);
+        if (!scored) { LLAMA_LOG_INFO("\t%s: tensor quantization mix:\n", func); }
         for (const auto * tn : tensors) {
             const std::string name = ggml_get_name(tn->tensor);
 
@@ -2623,6 +2781,8 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
             if (tn_ptr) {
                 const auto & tp = * tn_ptr;
                 const auto & choice = tp.candidates[tp.choice];
+                quant_mix[name] = choice.type;
+                if (scored) { continue; }
 
                 LLAMA_LOG_INFO("\t%s: %45s %s\t%8s, \t%1.4f bpw,\terror: %.4f%s\n",
                     func,
@@ -2631,9 +2791,7 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
                     ggml_type_name(choice.type),
                     choice.bpw,
                     choice.error,
-                    is_pinned ? " (pinned)" : "");
-
-                quant_mix[name] = choice.type;
+                    is_pinned ? (unprobed_pins.count(name) ? " (unprobed)" : " (pinned)") : "");
             }
         }
 
@@ -2655,6 +2813,7 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
     const double global_bpw = 8.0 * (double)budget_bytes / (double)total_elements;
     for (auto & tn : all_tensors) {
         const std::string tensor_name = ggml_get_name(tn.w->tensor);
+        if (probe_scale.count(tensor_name)) { continue; } // no boosting required for dKL probed tensors
         if (tensor_name.find("ffn_down.weight") != std::string::npos) {
             if (global_bpw < boost_taper) {
                 for (auto & candidate : tn.candidates) { candidate.error *= 1.0 + std::pow(2.0, 3.0 - candidate.bpw); }
@@ -2682,9 +2841,7 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
             int best = 0;
             for(int j = 1; j < (int)tn.candidates.size(); ++j) {
                 double lr = (tn.candidates[j].error - tn.candidates[best].error) + eff_mu * ((double)tn.candidates[j].bytes - (double)tn.candidates[best].bytes) * 8.0;
-                if (lr < -EPSILON || (std::abs(lr) <= EPSILON && tn.candidates[j].bytes < tn.candidates[best].bytes)) {
-                    best = j;
-                }
+                if (lr < -EPS || (std::abs(lr) <= EPS && tn.candidates[j].bytes < tn.candidates[best].bytes)) { best = j; }
             }
 
             choices[i] = best;
@@ -2733,8 +2890,8 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
             mu_hi *= 2.0;
         } while(++safety < 60);
 
-        double gap_under = INFINITE;
-        double gap_over = INFINITE;
+        double gap_under = INF;
+        double gap_over = INF;
 
         for(int i = 0; i < 40; ++i) {
             double mu = 0.5 * (mu_lo + mu_hi);
@@ -2797,7 +2954,7 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
                 if (next < (int)tn.candidates.size()) {
                     const double err = std::max(0.0, tn.candidates[tn.choice].error - tn.candidates[next].error);
                     auto bytes = (double)(tn.candidates[next].bytes - tn.candidates[tn.choice].bytes);
-                    if (bytes > EPSILON) {
+                    if (bytes > EPS) {
                         double ratio = err / bytes;
                         ratio *= tn.boost; // boosted tensors get a higher priority
                         queue.push({i, next, ratio});
@@ -2845,7 +3002,7 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
         size_t cb = current_bytes();
         while (cb > budget) {
             int best = -1;
-            double best_score = INFINITE;
+            double best_score = INF;
             for (size_t i = 0; i < all_tensors.size(); ++i) {
                 const auto & tn = all_tensors[i];
                 if (tn.choice == 0) { continue; }
@@ -2911,7 +3068,7 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
                 };
 
                 ggml_type fill = GGML_TYPE_Q8_0;
-                double fill_bpw = INFINITE;
+                double fill_bpw = INF;
                 int fill_rank = 3;
                 for (const ggml_type t : quant_types) {
                     if (!ggml_is_quantized(t)) { continue; }
@@ -2926,8 +3083,9 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
                     }
                 }
 
-                if (fill_bpw == INFINITE && qs.ignored_types[fill]) {
-                    LLAMA_LOG_WARN("\t%s: ffn_down type %s is ignored by --target-exclude, keeping the auto-selected type\n", func, ggml_type_name(fill));
+                if (fill_bpw == INF && qs.ignored_types[fill]) {
+                    LLAMA_LOG_WARN("\t%s: ffn_down type %s is ignored by --target-exclude, keeping the auto-selected type\n",
+                        func, ggml_type_name(fill));
                 } else {
                     size_t locked_bytes = 0;
                     std::vector<type_choice> remaining;
@@ -3731,7 +3889,8 @@ llama_model_quantize_params llama_model_quantize_default_params() {
         /*.state_file                  =*/ nullptr,
         /*.target_exclude              =*/ nullptr,
         /*.abort_callback              =*/ nullptr,
-        /*.abort_callback_data         =*/ nullptr
+        /*.abort_callback_data         =*/ nullptr,
+        /*.dkl_probes                  =*/ nullptr
     };
 
     return result;
@@ -3783,6 +3942,10 @@ llama_model * llama_quant_model_from_metadata(const llama_quant_model_desc * des
 
 bool llama_quant_tensor_allows_quantization(const quantize_state_impl * qs, const ggml_tensor * tensor) {
     return tensor_allows_quantization(qs->params, qs->model.arch, tensor);
+}
+
+ggml_type llama_quant_compatible_type(const ggml_tensor * tensor, ggml_type type) {
+    return compatible_type_for(tensor, type);
 }
 
 void llama_quant_compute_types(

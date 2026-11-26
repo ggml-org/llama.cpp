@@ -2,6 +2,7 @@
 #include "common.h"
 #include "imatrix-loader.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdlib>
@@ -199,7 +200,8 @@ static int load_imatrix(const std::string & imatrix_file,
     std::unordered_map<std::string, std::vector<float>> & values_data,
     std::unordered_map<std::string, std::vector<float>> & activations_data,
     std::unordered_map<std::string, std::vector<float>> & statistics_data,
-    std::vector<std::string> & statistics_schema)
+    std::vector<std::string> & statistics_schema,
+    std::vector<common_imatrix_probe> & dkl_probes)
 {
     common_imatrix loaded;
     if (!common_imatrix_load(imatrix_file, loaded)) {
@@ -291,6 +293,7 @@ static int load_imatrix(const std::string & imatrix_file,
 
     imatrix_datasets = std::move(loaded.datasets);
     statistics_schema = std::move(loaded.stats_schema);
+    dkl_probes = std::move(loaded.probes);
 
     if (!imatrix_datasets.empty()) {
         printf("%s: imatrix datasets=['%s'", __func__, imatrix_datasets[0].c_str());
@@ -312,13 +315,26 @@ static int prepare_imatrix(const std::string & imatrix_file,
         std::unordered_map<std::string, std::vector<float>> & values_data,
         std::unordered_map<std::string, std::vector<float>> & activations_data,
         std::unordered_map<std::string, std::vector<float>> & statistics_data,
-        std::vector<std::string> & stats_schema) {
+        std::vector<std::string> & stats_schema,
+        std::vector<common_imatrix_probe> & dkl_probes) {
     int m_last_call = -1;
     if (!imatrix_file.empty()) {
-        m_last_call = load_imatrix(imatrix_file, imatrix_dataset, values_data, activations_data, statistics_data, stats_schema);
+        m_last_call = load_imatrix(imatrix_file, imatrix_dataset, values_data, activations_data, statistics_data, stats_schema, dkl_probes);
     }
     if (values_data.empty()) {
         return m_last_call;
+    }
+    auto names_any = [](const std::string & tensor, const std::vector<std::string> & names) {
+        return std::any_of(names.begin(), names.end(), [&](const std::string & name) { return tensor.find(name) != std::string::npos; });
+    };
+
+    if (!excluded_weights.empty()) {
+        dkl_probes.erase(std::remove_if(dkl_probes.begin(), dkl_probes.end(),
+            [&](const common_imatrix_probe & p) { return names_any(p.tensor, excluded_weights); }), dkl_probes.end());
+    }
+    if (!included_weights.empty()) {
+        dkl_probes.erase(std::remove_if(dkl_probes.begin(), dkl_probes.end(),
+            [&](const common_imatrix_probe & p) { return !names_any(p.tensor, included_weights); }), dkl_probes.end());
     }
     if (!excluded_weights.empty()) {
         for (const auto & name : excluded_weights) {
@@ -735,13 +751,15 @@ int llama_quantize(int argc, char ** argv) {
     std::unordered_map<std::string, std::vector<float>> activations_data;
     std::unordered_map<std::string, std::vector<float>> statistics_data;
     std::vector<std::string> stats_schema;
-    int m_last_call = prepare_imatrix(imatrix_file, imatrix_datasets, included_weights, excluded_weights, values_data, activations_data, statistics_data, stats_schema);
+    std::vector<common_imatrix_probe> probes;
+    int m_last_call = prepare_imatrix(imatrix_file, imatrix_datasets, included_weights, excluded_weights, values_data, activations_data, statistics_data, stats_schema, probes);
 
     std::vector<llama_model_imatrix_data> vdata;
     std::vector<llama_model_imatrix_data> adata;
     std::vector<llama_model_imatrix_data> sdata;
     std::vector<const char *> sschema;
     std::vector<llama_model_tensor_override> tto;
+    std::vector<llama_model_probe_data> pdata;
 
     if (!values_data.empty()) {
         vdata.reserve(values_data.size() + 1);
@@ -822,6 +840,31 @@ int llama_quantize(int argc, char ** argv) {
     }
     if (target_size != -1) {
         params.target_size = target_size;
+    }
+    if (!probes.empty() && target_bpw == -1.0f && target_size == -1) {
+        printf("%s: ignoring %zu probe rows, they need --target-bpw or --target-size\n", __func__, probes.size());
+    } else if (!probes.empty()) {
+        pdata.reserve(probes.size() + 1);
+        for (const auto & p : probes) {
+            ggml_type type = GGML_TYPE_COUNT;
+            for (int i = 0; i < GGML_TYPE_COUNT; ++i) {
+                const char * name = ggml_type_name((ggml_type) i);
+                if (name && p.type == name) { type = (ggml_type) i; break; }
+            }
+
+            if (type == GGML_TYPE_COUNT) {
+                fprintf(stderr, "%s: dropping the probe row of %s, unknown type '%s'\n", __func__, p.tensor.c_str(), p.type.c_str());
+                continue;
+            }
+
+            pdata.push_back({ p.tensor.c_str(), type, p.dkl });
+        }
+
+        printf("%s: passing %zu probe rows\n", __func__, pdata.size());
+        if (!pdata.empty()) {
+            pdata.push_back({ nullptr, GGML_TYPE_COUNT, 0.0 });  // array terminator
+            params.dkl_probes = pdata.data();
+        }
     }
 
     llama_backend_init();
