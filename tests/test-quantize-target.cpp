@@ -301,6 +301,92 @@ static std::string sibling_path(const fixture & f, const std::string & name) {
     return (std::filesystem::path(f.fname_state).parent_path() / name).string();
 }
 
+// degrade-one dKL rows set at q2_K (the probe type of every scored tensor)
+struct probe_rows {
+    std::vector<std::string> names;
+    std::vector<double>      dkl;
+
+    std::vector<llama_model_probe_data> list() const {
+        std::vector<llama_model_probe_data> rows;
+        for (size_t i = 0; i < names.size(); i++) { rows.push_back({ names[i].c_str(), GGML_TYPE_Q2_K, dkl[i] }); }
+        rows.push_back({ nullptr, GGML_TYPE_COUNT, 0.0 });
+
+        return rows;
+    }
+};
+
+static std::vector<std::string> scored_names(const fixture & f) {
+    std::vector<std::string> names;
+    for (const auto & it : f.base.types) {
+        if (it.second != GGML_TYPE_F32) { names.push_back(it.first); }
+    }
+
+    return names;
+}
+
+struct probe_scores {
+    double dkl   = 0.0;
+    double error = 0.0;
+    double scale = 0.0;
+};
+
+static std::map<std::string, probe_scores> measured_scores(const quant_run & run) {
+    std::map<std::string, probe_scores> scores;
+    const std::string tag = "measured score: ";
+    for (size_t pos = run.log.find(tag); pos != std::string::npos; pos = run.log.find(tag, pos + 1)) {
+        char name[256];
+        char type[32];
+        probe_scores p;
+        if (sscanf(run.log.c_str() + pos + tag.size(), "%255s %31s dkl=%lf err=%lf scale=%lf", name, type, &p.dkl, &p.error, &p.scale) == 5) { scores[name] = p; }
+    }
+
+    return scores;
+}
+
+static std::map<std::string, probe_scores> probe_errors(const fixture & f) {
+    probe_rows ones;
+    ones.names = scored_names(f);
+    ones.dkl.assign(ones.names.size(), 1.0);
+    const auto rows = ones.list();
+
+    llama_model_quantize_params params = base_params(f);
+    params.state_file = nullptr;
+    params.dkl_probes = rows.data();
+
+    return measured_scores(quantize(f.fname_model, f.fname_out, f.im, params));
+}
+
+static probe_rows scaled_rows(const std::map<std::string, probe_scores> & errors, const std::map<std::string, int> & exponents, const int exponent_rest) {
+    probe_rows rows;
+    for (const auto & [name, p] : errors) {
+        const auto it = exponents.find(name);
+        rows.names.push_back(name);
+        rows.dkl.push_back(std::ldexp(p.error, it == exponents.end() ? exponent_rest : it->second));
+    }
+
+    return rows;
+}
+
+static std::string mix_row_of(const quant_run & run, const std::string & name) {
+    for (const auto & row : mix_rows(run)) {
+        if (row.find(" " + name + " ") != std::string::npos) { return row; }
+    }
+
+    return "";
+}
+
+static uint64_t state_magic(const std::string & state) {
+    uint64_t magic = 0;
+    if (state.size() >= sizeof(magic)) { memcpy(&magic, state.data(), sizeof(magic)); }
+
+    return magic;
+}
+
+static double type_bpw(const quant_run & run, const std::string & name) {
+    const auto it = run.types.find(name);
+    return it == run.types.end() ? 0.0 : 8.0 * ggml_type_size(it->second) / ggml_blck_size(it->second);
+}
+
 static void test_target_bpw(testing & t, const fixture & f) {
     const double bpw = 8.0 * f.base.n_bytes / f.base.n_elements;
     t.log("final bpw " + std::to_string(bpw));
@@ -870,6 +956,214 @@ static void test_type_flags(testing & t, const fixture & f) {
     t.assert_equal("--output-tensor-type alone pins one tensor", (size_t) 1, count_matches(output_only.log, "(pinned)"));
 }
 
+static void test_probed_file(testing & t, const fixture & f) {
+    const auto errors = probe_errors(f);
+    t.assert_equal("a run with probe rows logs a measured score per scored tensor", scored_names(f).size(), errors.size());
+    if (errors.empty()) { return; }
+
+    const std::string hot  = "blk.1.attn_q.weight";
+    const std::string cold = "blk.2.ffn_up.weight";
+    const probe_rows rows = scaled_rows(errors, { { hot, 20 }, { cold, -20 } }, 0);
+    const auto list = rows.list();
+    const std::string fname = sibling_path(f, "probed.bpw_state");
+    llama_model_quantize_params params = base_params(f);
+    params.state_file = fname.c_str();
+    params.dkl_probes = list.data();
+    const quant_run run = quantize(f.fname_model, f.fname_out, f.im, params);
+    const uint64_t magic = state_magic(read_file(fname));
+    const quant_run rerun = quantize(f.fname_model, f.fname_out, f.im, params);
+
+    // a barred type, scored and loaded from the probed checkpoint
+    const ggml_type exclude[] = { GGML_TYPE_IQ4_XS, GGML_TYPE_COUNT };
+    params.target_exclude = exclude;
+    params.state_file     = nullptr;
+    const quant_run scored_barred = quantize(f.fname_model, f.fname_out, f.im, params);
+    params.state_file = fname.c_str();
+    const quant_run loaded_barred = quantize(f.fname_model, f.fname_out, f.im, params);
+
+    const auto scores = measured_scores(run);
+    size_t n_scales = 0;
+    for (const auto & [name, p] : scores) {
+        n_scales += p.scale == (name == hot ? 1048576.0 : name == cold ? 1.0 / 1048576.0 : 1.0);
+    }
+
+    size_t n_unboosted = 0;
+    for (const auto & row : mix_rows(run)) { n_unboosted += row.find(" -\t") != std::string::npos; }
+
+    const std::string n_tensors = std::to_string(errors.size()) + " tensors";
+    t.log(hot + " at " + type_name_of(run, hot) + ", " + cold + " at " + type_name_of(run, cold) + "; " + std::to_string(count_row_changes(scored_barred, run)) + " rows change with iq4_xs barred");
+    t.assert_equal("quantize succeeds", 0u, run.rc);
+    t.assert_equal("the summary counts every tensor as probed", (size_t) 1, count_matches(run.log, "measured scores for " + n_tensors + ", 0 unprobed, 0 probe rows name no scored tensor"));
+    t.assert_equal("each scale is the dKL over the error at q2_K", errors.size(), n_scales);
+    t.assert_true("the tensor scored 2^20 times higher takes 16 bits", type_bpw(run, hot) == 16.0);
+    t.assert_true("the tensor scored 2^20 times lower takes under 2 bits", type_bpw(run, cold) > 0.0 && type_bpw(run, cold) < 2.0);
+    t.assert_equal("probed tensors carry no boost", errors.size(), n_unboosted);
+    t.assert_true("the probed checkpoint is saved as DKL-V1", magic == 0x444B4C2D5631);
+    t.assert_equal("quantize succeeds", 0u, rerun.rc);
+    t.assert_equal("a rerun loads the probed checkpoint", (size_t) 1, count_matches(rerun.log, "using " + fname + " (data for " + n_tensors + " loaded)"));
+    t.assert_equal("a rerun scores no tensor", (size_t) 0, count_matches(rerun.log, "processing tensor"));
+    t.assert_equal("rerun from the probed checkpoint, mix rows that changed", (size_t) 0, count_row_changes(run, rerun));
+    t.assert_equal("quantize succeeds", 0u, scored_barred.rc);
+    t.assert_equal("quantize succeeds", 0u, loaded_barred.rc);
+    t.assert_equal("a barred run loads the probed checkpoint", (size_t) 0, count_matches(loaded_barred.log, "processing tensor"));
+    t.assert_equal("barred type, rows that differ between the scored and the loaded run", (size_t) 0, count_row_changes(scored_barred, loaded_barred));
+}
+
+static void test_unprobed_rule(testing & t, const fixture & f) {
+    const auto errors = probe_errors(f);
+    t.assert_true("a run with probe rows logs measured scores", !errors.empty());
+    if (errors.empty()) { return; }
+
+    const std::vector<std::string> unprobed = { "output.weight", "blk.0.attn_v.weight", "blk.3.ffn_down.weight" };
+    probe_rows rows = scaled_rows(errors, {}, -10);
+    for (const auto & name : unprobed) {
+        const auto it = std::find(rows.names.begin(), rows.names.end(), name);
+        if (it == rows.names.end()) { continue; }
+        rows.dkl.erase(rows.dkl.begin() + (it - rows.names.begin()));
+        rows.names.erase(it);
+    }
+
+    const auto list = rows.list();
+    llama_model_quantize_params params = base_params(f);
+    params.state_file = nullptr;
+    params.dkl_probes = list.data();
+    const quant_run run = quantize(f.fname_model, f.fname_out, f.im, params);
+
+    size_t n_same = 0;
+    for (const auto & name : unprobed) {
+        n_same += type_name_of(run, name) == type_name_of(f.base, name);
+        t.log(name + ": " + type_name_of(run, name) + ", first run " + type_name_of(f.base, name));
+    }
+
+    t.assert_equal("quantize succeeds", 0u, run.rc);
+    t.assert_equal("the summary counts the unprobed tensors", (size_t) 1, count_matches(run.log, "measured scores for " + std::to_string(rows.names.size()) + " tensors, 3 unprobed, 0 probe rows name no scored tensor"));
+    t.assert_equal("each unprobed tensor is logged", (size_t) 3, count_matches(run.log, "unprobed tensor "));
+    t.assert_equal("unprobed tensors keep the types of the shipped pricing", (size_t) 3, n_same);
+    t.assert_equal("unprobed rows are marked", (size_t) 3, count_matches(run.log, " (unprobed)"));
+    t.assert_equal("unprobed rows are not marked as pinned", (size_t) 0, count_matches(run.log, "(pinned)"));
+    t.assert_equal("the pin line counts the unprobed tensors", (size_t) 1, count_matches(run.log, "pinning 3 tensors (3 unprobed)"));
+}
+
+static void test_probe_key(testing & t, const fixture & f) {
+    probe_rows rows;
+    rows.names = scored_names(f);
+    rows.dkl.assign(rows.names.size(), 1.0);
+    const auto list_a = rows.list();
+    rows.dkl[0] = 2.0;
+    const auto list_b = rows.list();
+    const std::string n_tensors = std::to_string(rows.names.size()) + " tensors";
+
+    // rows A save a checkpoint and load it
+    const std::string fname = sibling_path(f, "key.bpw_state");
+    llama_model_quantize_params params = base_params(f);
+    params.state_file = fname.c_str();
+    params.dkl_probes = list_a.data();
+    const quant_run saved  = quantize(f.fname_model, f.fname_out, f.im, params);
+    const quant_run loaded = quantize(f.fname_model, f.fname_out, f.im, params);
+
+    // rows B on a copy of rows A's checkpoint
+    const std::string fname_b = sibling_path(f, "key-b.bpw_state");
+    write_file(fname_b, read_file(fname));
+    params.state_file = fname_b.c_str();
+    params.dkl_probes = list_b.data();
+    const quant_run other = quantize(f.fname_model, f.fname_out, f.im, params);
+
+    // rows A on a copy of the first run's checkpoint, which has no rows
+    const std::string fname_v = sibling_path(f, "key-v.bpw_state");
+    write_file(fname_v, read_file(f.fname_state));
+    params.state_file = fname_v.c_str();
+    params.dkl_probes = list_a.data();
+    const quant_run unprobed = quantize(f.fname_model, f.fname_out, f.im, params);
+
+    t.assert_equal("quantize succeeds", 0u, saved.rc);
+    t.assert_equal("a probed run saves its checkpoint", (size_t) 1, count_matches(saved.log, "saved target progress for " + n_tensors + " to " + fname));
+    t.assert_equal("quantize succeeds", 0u, loaded.rc);
+    t.assert_equal("the same rows load the probed checkpoint", (size_t) 1, count_matches(loaded.log, "using " + fname + " (data for " + n_tensors + " loaded)"));
+    t.assert_equal("the same rows score no tensor", (size_t) 0, count_matches(loaded.log, "processing tensor"));
+    t.assert_equal("quantize succeeds", 0u, other.rc);
+    t.assert_equal("a checkpoint from other rows is reported", (size_t) 1, count_matches(other.log, "state file does not match this model, imatrix or pruned layers, ignoring"));
+    t.assert_equal("a checkpoint from other rows is scored again", rows.names.size(), count_matches(other.log, "processing tensor"));
+    t.assert_equal("quantize succeeds", 0u, unprobed.rc);
+    t.assert_equal("a checkpoint without rows is reported as another key", (size_t) 1, count_matches(unprobed.log, "state file does not match this model, imatrix or pruned layers, ignoring"));
+    t.assert_equal("a checkpoint without rows is not reported as invalid", (size_t) 0, count_matches(unprobed.log, "invalid state file"));
+    t.assert_equal("a checkpoint without rows is scored again", rows.names.size(), count_matches(unprobed.log, "processing tensor"));
+}
+
+static void test_no_probes(testing & t, const fixture & f) {
+    // an empty list on a copy of the first run's checkpoint
+    const llama_model_probe_data empty[] = { { nullptr, GGML_TYPE_COUNT, 0.0 } };
+    const std::string fname = sibling_path(f, "no-probes.bpw_state");
+    write_file(fname, read_file(f.fname_state));
+    llama_model_quantize_params params = base_params(f);
+    params.state_file = fname.c_str();
+    params.dkl_probes = empty;
+    const quant_run run = quantize(f.fname_model, f.fname_out, f.im, params);
+
+    const std::string n_tensors = std::to_string(count_matches(f.base.log, "processing tensor")) + " tensors";
+    t.assert_equal("quantize succeeds", 0u, run.rc);
+    t.assert_equal("an empty list loads the first run's checkpoint", (size_t) 1, count_matches(run.log, "using " + fname + " (data for " + n_tensors + " loaded)"));
+    t.assert_equal("an empty list scores no tensor", (size_t) 0, count_matches(run.log, "processing tensor"));
+    t.assert_equal("an empty list logs no measured scores", (size_t) 0, count_matches(run.log, "measured score"));
+    t.assert_equal("an empty list, mix rows that differ from the first run", (size_t) 0, count_row_changes(f.base, run));
+    t.assert_true("an empty list saves a BPW-V2 checkpoint", state_magic(read_file(fname)) == 0x4250572d5632);
+}
+
+static void test_below_taper(testing & t, const fixture & f) {
+    const auto errors = probe_errors(f);
+    t.assert_true("a run with probe rows logs measured scores", !errors.empty());
+    if (errors.empty()) { return; }
+
+    // unit scales at 2.0 bpw, below the taper
+    const probe_rows rows = scaled_rows(errors, {}, 0);
+    const auto list = rows.list();
+    llama_model_quantize_params params = base_params(f);
+    params.target_bpw = 2.0f;
+    params.state_file = nullptr;
+    params.dkl_probes = list.data();
+    const quant_run run = quantize(f.fname_model, f.fname_out, f.im, params);
+    t.assert_equal("quantize succeeds", 0u, run.rc);
+    if (run.rc != 0) { return; }
+
+    // the shipped pricing with each ffn_down pinned at its measured type: a pinned row shows its error without boost or curve
+    std::vector<std::string> patterns;
+    std::vector<llama_model_tensor_override> pins;
+    for (uint32_t il = 0; il < n_layer; il++) { patterns.push_back("^blk\\." + std::to_string(il) + "\\.ffn_down\\.weight$"); }
+    for (uint32_t il = 0; il < n_layer; il++) {
+        const auto it = run.types.find("blk." + std::to_string(il) + ".ffn_down.weight");
+        if (it != run.types.end()) { pins.push_back({ patterns[il].c_str(), it->second }); }
+    }
+    pins.push_back({ nullptr, GGML_TYPE_COUNT });
+
+    const std::string fname = sibling_path(f, "below-taper.bpw_state");
+    write_file(fname, read_file(f.fname_state));
+    llama_model_quantize_params plain = base_params(f);
+    plain.target_bpw   = 2.0f;
+    plain.state_file   = fname.c_str();
+    plain.tt_overrides = pins.data();
+    const quant_run pinned = quantize(f.fname_model, f.fname_out, f.im, plain);
+
+    // the error column of a mix row
+    auto error_of = [](const std::string & row) {
+        const size_t pos = row.find("error: ");
+        return pos == std::string::npos ? std::string() : row.substr(pos + 7, row.find(' ', pos + 7) - pos - 7);
+    };
+
+    size_t n_low = 0;
+    size_t n_same = 0;
+    for (uint32_t il = 0; il < n_layer; il++) {
+        const std::string name = "blk." + std::to_string(il) + ".ffn_down.weight";
+        const std::string score = error_of(mix_row_of(run, name));
+        const std::string error = error_of(mix_row_of(pinned, name));
+        n_low  += type_bpw(run, name) > 0.0 && type_bpw(run, name) < 3.0;
+        n_same += !score.empty() && score == error;
+        t.log(name + " at " + type_name_of(run, name) + ": score " + score + ", shipped error " + error);
+    }
+
+    t.assert_equal("quantize succeeds", 0u, pinned.rc);
+    t.assert_equal("every ffn_down takes under 3 bits", (size_t) n_layer, n_low);
+    t.assert_equal("each probed ffn_down is scored at scale times its error, without the curve", (size_t) n_layer, n_same);
+}
+
 static int run_tests(testing & t, const std::filesystem::path & dir) {
     fixture f;
     f.fname_model = (dir / "model-f32.gguf").string();
@@ -913,6 +1207,11 @@ static int run_tests(testing & t, const std::filesystem::path & dir) {
     t.test("interrupt_first_call", [&](testing & t) { test_interrupt_first_call(t, f); });
     t.test("signal_handlers",      [&](testing & t) { test_signal_handlers(t, f); });
     t.test("type_flags",           [&](testing & t) { test_type_flags(t, f); });
+    t.test("probed_file",          [&](testing & t) { test_probed_file(t, f); });
+    t.test("unprobed_rule",        [&](testing & t) { test_unprobed_rule(t, f); });
+    t.test("probe_key",            [&](testing & t) { test_probe_key(t, f); });
+    t.test("no_probes",            [&](testing & t) { test_no_probes(t, f); });
+    t.test("below_taper",          [&](testing & t) { test_below_taper(t, f); });
 
     return t.summary();
 }
