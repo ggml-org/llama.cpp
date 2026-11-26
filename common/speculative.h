@@ -89,6 +89,11 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
 // process the batch and update the internal state of the speculative context
 bool common_speculative_process(common_speculative * spec, const common_batch & batch);
 
+// arc/read-gemm: how many prompt tokens of seq_id are still to come after the batch that is passed to the next
+// common_speculative_process() call (0 = unknown / generating). Only a hint: implementations may use it to skip work on
+// prompt tokens that cannot matter for the draft any more (LLAMA_SPEC_MTP_SKIP_PROMPT).
+void common_speculative_set_prompt_remaining(common_speculative * spec, llama_seq_id seq_id, int32_t n_remaining);
+
 // generate drafts for the sequences specified with `common_speculative_get_draft_params`
 void common_speculative_draft(common_speculative * spec);
 

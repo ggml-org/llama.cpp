@@ -6015,6 +6015,15 @@ private:
         //       ref: https://github.com/ggml-org/llama.cpp/pull/22728#issuecomment-4400925384
         if (spec) {
             bool ok = true;
+            // arc/read-gemm: tell the draft implementations how much prompt each slot still has to read after this
+            // batch (0 for a slot that is not reading a prompt); see LLAMA_SPEC_MTP_SKIP_PROMPT
+            for (auto & slot : slots) {
+                int32_t n_remaining = 0;
+                if (slot.state == SLOT_STATE_PROCESSING_PROMPT && slot.task) {
+                    n_remaining = std::max<int32_t>(0, (int32_t) slot.task->n_tokens() - (int32_t) slot.prompt.n_tokens());
+                }
+                common_speculative_set_prompt_remaining(spec.get(), slot.id, n_remaining);
+            }
             queue_tasks.yield_to_queue([&]() {
                 srv_ht_scope ht_spp(SRV_HT_SPEC_PROCESS);
                 ggml_trace("spp0", 0, 0);

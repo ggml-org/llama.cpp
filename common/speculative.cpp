@@ -183,6 +183,10 @@ struct common_speculative_impl {
     uint32_t n_seq;
     int32_t n_max; // maximum draft length after implementation-specific limits
 
+    // arc/read-gemm: prompt tokens still to come per sequence after the batch of the next process() call
+    // (common_speculative_set_prompt_remaining; empty / 0 = unknown)
+    std::vector<int32_t> prompt_remaining;
+
     size_t n_call_begin  = 0; // number of times this implementation was called for refresh.
     size_t n_call_draft  = 0; // number of times this implementation was called for generation.
     size_t n_call_accept = 0; // number of times this implementation was called for accumulation.
@@ -1838,6 +1842,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     // pending_h stays on the host: process() and accept() fetch it before the next target decode overwrites the rows
     bool    dev_rows    = false;
     int32_t n_batch_tgt = 0;
+    // arc/read-gemm (LLAMA_SPEC_MTP_SKIP_PROMPT): sequences whose draft memory has a gap before the next decoded batch
+    std::vector<bool> mtp_gap;
+    size_t            mtp_skipped_batches = 0;
+    size_t            mtp_skipped_tokens  = 0;
     std::vector<int32_t> verify_row0; // [n_seq] device row of the first verify row, see verify_h_rows
     // G3c' (LLAMA_MTP_MERGE=1): verify rows held back from process() until draft()
     bool merge_on = false;
@@ -2345,6 +2353,55 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         auto * ctx_dft = this->params.ctx_dft;
 
         const size_t row_bytes = (size_t) n_embd * sizeof(float);
+
+        // arc/read-gemm: LLAMA_SPEC_MTP_SKIP_PROMPT=<tokens> (0 / unset = off). A prompt batch that ends at least <tokens>
+        // before the end of its prompt (every sequence in the batch) is not decoded by the draft head: the draft block
+        // attends only to its window (LLAMA_MTP_DRAFT_WINDOW), so cache entries that far back are never read again.
+        // The last target row still goes to pending_h, so the first token of the next decoded batch gets its real
+        // input. When decoding resumes, the sequence's draft memory is cleared first (positions must stay consecutive).
+        // Not with a shared memory, device rows or LLAMA_MTP_MERGE.
+        {
+            static const int32_t skip_min = [] { const char * e = getenv("LLAMA_SPEC_MTP_SKIP_PROMPT"); return (int32_t) (e ? atoi(e) : 0); }();
+            if (mtp_gap.size() < (size_t) n_seq) {
+                mtp_gap.assign(n_seq, false);
+            }
+            // only for a windowed draft block whose window fits into the kept tail
+            static const int32_t dft_window = [] { const char * e = getenv("LLAMA_MTP_DRAFT_WINDOW"); return (int32_t) (e ? atoi(e) : 0); }();
+            bool skip = skip_min > 0 && dft_window > 0 && dft_window <= skip_min && !is_mem_shared && !dev_rows && !merge_on &&
+                        batch_in.has_token() && !batch_in.has_embd();
+            for (llama_seq_id seq_id = 0; skip && seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                if (i_batch_beg[seq_id] < 0) {
+                    continue;
+                }
+                if ((size_t) seq_id >= prompt_remaining.size() || prompt_remaining[seq_id] < skip_min) {
+                    skip = false;
+                }
+            }
+            if (skip) {
+                for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                    if (i_batch_beg[seq_id] < 0) {
+                        continue;
+                    }
+                    const float * h = llama_get_embeddings_nextn_ith(ctx_tgt, i_batch_end[seq_id]);
+                    std::memcpy(pending_h[seq_id].data(), h, row_bytes);
+                    verify_h_rows[seq_id] = 0;
+                    mtp_gap[seq_id] = true;
+                }
+                mtp_skipped_batches++;
+                mtp_skipped_tokens += (size_t) n_tokens;
+                if (mtp_skipped_batches == 1 || mtp_skipped_batches % 200 == 0) {
+                    SPC_INF("LLAMA_SPEC_MTP_SKIP_PROMPT: %zu prompt batches (%zu tokens) not decoded by the draft head so far\n",
+                            mtp_skipped_batches, mtp_skipped_tokens);
+                }
+                return true;
+            }
+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                if (i_batch_beg[seq_id] >= 0 && mtp_gap[seq_id]) {
+                    llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, -1, -1);
+                    mtp_gap[seq_id] = false;
+                }
+            }
+        }
 
         // G3c': small generation batches are held back and decoded together with draft step 0
         bool defer = merge_on && batch_in.has_token() && !batch_in.has_embd();
@@ -4069,6 +4126,18 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
     }
 }
 
+void common_speculative_set_prompt_remaining(common_speculative * spec, llama_seq_id seq_id, int32_t n_remaining) {
+    if (spec == nullptr || seq_id < 0) {
+        return;
+    }
+    for (auto & impl : spec->impls) {
+        if (impl->prompt_remaining.size() <= (size_t) seq_id) {
+            impl->prompt_remaining.resize((size_t) seq_id + 1, 0);
+        }
+        impl->prompt_remaining[seq_id] = n_remaining;
+    }
+}
+
 bool common_speculative_process(common_speculative * spec, const common_batch & batch) {
     bool result = true;
 
@@ -4078,6 +4147,8 @@ bool common_speculative_process(common_speculative * spec, const common_batch & 
 
     for (auto & impl : spec->impls) {
         result = result && impl->process(batch);
+        // the hint is for this call only: a call site that does not set it never skips
+        std::fill(impl->prompt_remaining.begin(), impl->prompt_remaining.end(), 0);
     }
 
     return result;
