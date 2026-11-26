@@ -219,7 +219,7 @@ struct common_speculative_impl {
     virtual void set_state(llama_seq_id /*seq_id*/, const std::vector<uint8_t> & /*data*/) {}
 
     // LLAMA_RS_STRIDE: see common_speculative_set_replay
-    virtual void set_replay(llama_seq_id /*seq_id*/, int32_t /*n_replay*/) {}
+    virtual void set_replay(llama_seq_id /*seq_id*/, int32_t /*n_replay*/, llama_pos /*pos*/) {}
 
     // stagger-chain: MTP draft chain state for the server's stagger policy (only the MTP drafter answers)
     virtual bool mtp_chain_ready(llama_seq_id /*seq_id*/, int32_t /*n_max*/) const { return false; }
@@ -1840,6 +1840,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     // catch-up skips them, and verify_h row replay_cur + N is the Nth accepted draft token
     std::vector<int32_t> replay_next;
     std::vector<int32_t> replay_cur;
+    std::vector<llama_pos> replay_pos; // position the announced replay starts at (-1: any)
 
     std::vector<int>                i_last;
     std::vector<std::vector<float>> chain_h;
@@ -2222,6 +2223,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         replay_next.assign(n_seq, 0);
         replay_cur.assign(n_seq, 0);
+        replay_pos.assign(n_seq, -1);
 
         i_last.assign(n_seq, -1);
         deferred.assign(n_seq, {});
@@ -2315,6 +2317,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             // LLAMA_RS_STRIDE: a replay announced for a batch that never came (the request ended) is void
             replay_next[seq_id] = 0;
             replay_cur[seq_id]  = 0;
+            replay_pos[seq_id]  = -1;
         }
 
         const int32_t N = (int32_t) prompt.size();
@@ -2366,15 +2369,31 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         const size_t row_bytes = (size_t) n_embd * sizeof(float);
 
         // LLAMA_RS_STRIDE: the rows of this batch that are tokens decoded again (0 without set_replay)
+        // (eldfix1) only for the batch the replay was announced for: it must start at replay_pos and hold at least one
+        // row after the replayed ones (the sampled token); anything else voids it (a stale replay of an ended request
+        // skipped every row of the next request's first prompt batch: empty draft batch, rc=-1, HTTP 500)
+        bool any_replay = false;
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             if (i_batch_beg[seq_id] >= 0) {
-                replay_cur[seq_id]  = replay_next[seq_id];
+                int32_t r = replay_next[seq_id];
+                if (r > 0) {
+                    const int32_t n_rows_seq = i_batch_end[seq_id] - i_batch_beg[seq_id] + 1;
+                    const llama_pos p_beg    = batch_in.tokens[i_batch_beg[seq_id]].pos[0];
+                    if ((replay_pos[seq_id] >= 0 && p_beg != replay_pos[seq_id]) || r >= n_rows_seq) {
+                        SPC_WRN("LLAMA_RS_STRIDE: replay of %d rows announced for seq %d at pos %d voided (batch starts at %d with %d rows)\n",
+                                (int) r, (int) seq_id, (int) replay_pos[seq_id], (int) p_beg, (int) n_rows_seq);
+                        r = 0;
+                    }
+                }
+                replay_cur[seq_id]  = r;
                 replay_next[seq_id] = 0;
+                replay_pos[seq_id]  = -1;
+                any_replay |= r > 0;
             }
         }
 
         // G3c': small generation batches are held back and decoded together with draft step 0
-        bool defer = merge_on && batch_in.has_token() && !batch_in.has_embd();
+        bool defer = merge_on && batch_in.has_token() && !batch_in.has_embd() && !any_replay;
         if (defer) {
             for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
                 if (i_batch_end[seq_id] >= 0 && i_batch_end[seq_id] - i_batch_beg[seq_id] + 1 > this->params.n_max + 1) {
@@ -2476,7 +2495,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             auto * mem_dft = llama_get_memory(ctx_dft);
 
             bool ok = true;
-            for (int head = 0; head < n_mtp_layers; ++head) {
+            for (int head = 0; head < n_mtp_layers && batch.size() > 0; ++head) {
                 if (chain_heads) {
                     // ref: https://github.com/ggml-org/llama.cpp/pull/24340/changes#r3413498544
                     for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
@@ -2915,11 +2934,12 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
     }
 
-    void set_replay(llama_seq_id seq_id, int32_t n_replay) override {
+    void set_replay(llama_seq_id seq_id, int32_t n_replay, llama_pos pos) override {
         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
             return;
         }
         replay_next[seq_id] = std::max(0, n_replay);
+        replay_pos[seq_id]  = replay_next[seq_id] > 0 ? pos : -1;
     }
 
     bool get_state(llama_seq_id seq_id, std::vector<uint8_t> & data) const override {
@@ -4345,13 +4365,13 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, u
     }
 }
 
-void common_speculative_set_replay(common_speculative * spec, llama_seq_id seq_id, int32_t n_replay) {
+void common_speculative_set_replay(common_speculative * spec, llama_seq_id seq_id, int32_t n_replay, llama_pos pos) {
     if (spec == nullptr) {
         return;
     }
 
     for (auto & impl : spec->impls) {
-        impl->set_replay(seq_id, n_replay);
+        impl->set_replay(seq_id, n_replay, pos);
     }
 }
 

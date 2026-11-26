@@ -982,6 +982,9 @@ struct server_slot {
 
         spec_is_replay = false;
 
+        if (spec_replay_n > 0) {
+            common_speculative_set_replay(spec, id, 0);
+        }
         spec_rs_strided = false;
         spec_replay_n   = 0;
         n_rs_strided = n_rs_rollback = n_rs_rollback_exact = n_rs_replay_tok = 0;
@@ -1248,6 +1251,8 @@ struct server_slot {
             if (spec_replay_n > 0) {
                 prompt.tokens.keep_first(prompt.n_tokens() - spec_replay_n);
                 spec_replay_n = 0;
+                // eldfix1: the MTP head must not skip rows of the next request's first batch
+                common_speculative_set_replay(spec, id, 0);
                 if (ctx_dft) {
                     llama_memory_seq_rm(llama_get_memory(ctx_dft), id, prompt.tokens.pos_next(), -1);
                 }
@@ -6685,7 +6690,7 @@ private:
                     slot.n_rs_rollback_exact += slot.spec_replay_n == 0 ? 1 : 0;
                     slot.n_rs_replay_tok     += (uint64_t) slot.spec_replay_n;
                     if (slot.spec_replay_n > 0) {
-                        common_speculative_set_replay(spec.get(), slot.id, slot.spec_replay_n);
+                        common_speculative_set_replay(spec.get(), slot.id, slot.spec_replay_n, p_floor);
                     }
                     if (trace > 0) {
                         SLT_INF(slot, "rs-stride: accepted %zu/%zu draft tokens, rolled back to position %d, %d tokens decoded again\n",
