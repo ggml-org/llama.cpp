@@ -3817,6 +3817,7 @@ struct ggml_sycl_tp_ovl_plan {
 static bool ggml_sycl_tp_ovl_match(const ggml_tensor * dst, const float * dst_dd, int64_t rows, int64_t ncols,
                                    ggml_sycl_tp_ovl_plan * plan);
 static void ggml_sycl_tp_ovl_chunk(const ggml_sycl_tp_ovl_plan & plan, int c, int phase);
+static int64_t ggml_sycl_tp_ovl_col(int64_t ncols, int c, int chunks);
 
 inline void ggml_sycl_op_mul_mat_sycl(
     ggml_backend_sycl_context & ctx,
@@ -3961,8 +3962,8 @@ inline void ggml_sycl_op_mul_mat_sycl(
                 // arc/combine-overlap: same operands, one GEMM per column chunk; after each chunk its partial is
                 // handed to the ring (copy-engine lists) while the compute engine goes on with the next chunk
                 for (int c = 0; c < ovl.chunks; ++c) {
-                    const int64_t c0 = src1_ncols * c / ovl.chunks;
-                    const int64_t c1 = src1_ncols * (c + 1) / ovl.chunks;
+                    const int64_t c0 = ggml_sycl_tp_ovl_col(src1_ncols, c, ovl.chunks);
+                    const int64_t c1 = ggml_sycl_tp_ovl_col(src1_ncols, c + 1, ovl.chunks);
                     DnnlGemmWrapper::row_gemm(ctx, row_diff, c1 - c0, ne10, src0_ptr,
                                               DnnlGemmWrapper::to_dt<sycl::half>(), src1_ptr + c0 * ne10,
                                               DnnlGemmWrapper::to_dt<sycl::half>(), dst_dd_i + c0 * row_diff,
@@ -13974,6 +13975,51 @@ static int ggml_sycl_tp_ovl_chunks() {
     return v;
 }
 
+// first column of chunk c (c == chunks: one past the last). Equal chunks unless GGML_SYCL_TP_P2P_OVL_SPLIT=<p0,p1,..>
+// gives one percentage per chunk (sum 100), e.g. 40,30,20,10: a small last chunk leaves less of the transfer exposed.
+static int64_t ggml_sycl_tp_ovl_col(int64_t ncols, int c, int chunks) {
+    static const std::vector<int> cum = [] {
+        std::vector<int> v;
+        const char *     e = getenv("GGML_SYCL_TP_P2P_OVL_SPLIT");
+        const int        C = ggml_sycl_tp_ovl_chunks();
+        if (e == nullptr || C == 0) {
+            return v;
+        }
+        int sum = 0;
+        v.push_back(0);
+        for (const char * p = e; *p;) {
+            const int x = atoi(p);
+            if (x <= 0) {
+                break;
+            }
+            sum += x;
+            v.push_back(sum);
+            while (*p && *p != ',') {
+                ++p;
+            }
+            if (*p == ',') {
+                ++p;
+            }
+        }
+        if ((int) v.size() != C + 1 || sum != 100) {
+            fprintf(stderr, "[sycl-tp] ovl: GGML_SYCL_TP_P2P_OVL_SPLIT ignored (needs %d positive percentages that sum to 100)
+", C);
+            v.clear();
+        } else {
+            fprintf(stderr, "[sycl-tp] ovl: chunk split %s percent
+", e);
+        }
+        return v;
+    }();
+    if (c >= chunks) {
+        return ncols;
+    }
+    if ((int) cum.size() == chunks + 1) {
+        return ncols * cum[c] / 100;
+    }
+    return ncols * c / chunks;
+}
+
 struct ggml_sycl_tp_ovl_reg {
     std::atomic<int>                 n{ 0 };   // cards with an announced node; 0 = nothing announced
     std::atomic<const ggml_tensor *> node[16];
@@ -14046,8 +14092,8 @@ static void ggml_sycl_tp_ovl_chunk(const ggml_sycl_tp_ovl_plan & plan, int c, in
     const ggml_sycl_tp_ovl_ix        ix{ n, (size_t) g.chunks };
     const size_t                     k    = g.k;
     const size_t                     sb   = comm->p2p_slot_bytes;
-    const int64_t                    e0   = g.rows * (g.ncols * c / g.chunks);
-    const int64_t                    e1   = g.rows * (g.ncols * (c + 1) / g.chunks);
+    const int64_t                    e0   = g.rows * ggml_sycl_tp_ovl_col(g.ncols, c, g.chunks);
+    const int64_t                    e1   = g.rows * ggml_sycl_tp_ovl_col(g.ncols, c + 1, g.chunks);
     const size_t                     esz  = g.f16 ? sizeof(sycl::half) : sizeof(float);
     const size_t                     off  = (size_t) e0 * esz;
     const size_t                     nb   = (size_t) (e1 - e0) * esz;
@@ -14183,8 +14229,13 @@ static bool ggml_sycl_comm_ovl_prepare(ggml_backend_sycl_comm_context * comm, st
         }
     }
     const int64_t rows = tensors[0]->ne[0], ncols = tensors[0]->ne[1];
-    if (tensors[0]->ne[2] != 1 || tensors[0]->ne[3] != 1 || ncols < mincols || ncols < C) {
+    if (tensors[0]->ne[2] != 1 || tensors[0]->ne[3] != 1 || ncols < mincols || ncols < 16 * C) {
         return false;
+    }
+    for (int c = 0; c < C; ++c) {
+        if (ggml_sycl_tp_ovl_col(ncols, c + 1, C) <= ggml_sycl_tp_ovl_col(ncols, c, C)) {
+            return false;   // an empty chunk
+        }
     }
     for (size_t i = 0; i < n; ++i) {
         if (tensors[i]->op != GGML_OP_MUL_MAT || tensors[i]->ne[0] != rows || tensors[i]->ne[1] != ncols) {
