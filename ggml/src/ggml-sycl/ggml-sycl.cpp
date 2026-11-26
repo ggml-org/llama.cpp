@@ -3816,7 +3816,7 @@ struct ggml_sycl_tp_ovl_plan {
 };
 static bool ggml_sycl_tp_ovl_match(const ggml_tensor * dst, const float * dst_dd, int64_t rows, int64_t ncols,
                                    ggml_sycl_tp_ovl_plan * plan);
-static void ggml_sycl_tp_ovl_chunk(const ggml_sycl_tp_ovl_plan & plan, int c);
+static void ggml_sycl_tp_ovl_chunk(const ggml_sycl_tp_ovl_plan & plan, int c, int phase);
 
 inline void ggml_sycl_op_mul_mat_sycl(
     ggml_backend_sycl_context & ctx,
@@ -3968,8 +3968,14 @@ inline void ggml_sycl_op_mul_mat_sycl(
                                               DnnlGemmWrapper::to_dt<sycl::half>(), dst_dd_i + c0 * row_diff,
                                               DnnlGemmWrapper::to_dt<float>(), stream);
                     if (ovl.stream) {
-                        ggml_sycl_tp_ovl_chunk(ovl, c);
+                        ggml_sycl_tp_ovl_chunk(ovl, c, 0);       // convert + convert-done, compute list
+                        if (c > 0) {
+                            ggml_sycl_tp_ovl_chunk(ovl, c - 1, 1);   // ring copies of the chunk before, copy-engine list
+                        }
                     }
+                }
+                if (ovl.stream) {
+                    ggml_sycl_tp_ovl_chunk(ovl, ovl.chunks - 1, 1);
                 }
             } else {
                 DnnlGemmWrapper::row_gemm(ctx,row_diff, src1_ncols , ne10, src0_ptr,
@@ -14026,9 +14032,11 @@ static void ggml_sycl_tp_ovl_copy(ze_command_list_handle_t cl, void * dst, const
     }
 }
 
-// card plan.card: chunk c of its partial is complete on its compute list (everything submitted so far): convert it into
-// the send slot, push it to the next card and forward the previous cards' chunk c
-static void ggml_sycl_tp_ovl_chunk(const ggml_sycl_tp_ovl_plan & plan, int c) {
+// card plan.card, phase 0 (right after chunk c's GEMM was submitted): convert chunk c into the send slot and signal
+// convert-done, both on the compute list. Phase 1 (after the NEXT chunk's GEMM was submitted, so that the compute
+// engine has work even if the driver holds an append until its wait events fire): push chunk c to the next card and
+// forward the previous cards' chunk c on the copy-engine list.
+static void ggml_sycl_tp_ovl_chunk(const ggml_sycl_tp_ovl_plan & plan, int c, int phase) {
     auto &                           g    = g_sycl_tp_ovl;
     ggml_backend_sycl_comm_context * comm = g.comm;
     const size_t                     n    = comm->backends.size();
@@ -14050,6 +14058,10 @@ static void ggml_sycl_tp_ovl_chunk(const ggml_sycl_tp_ovl_plan & plan, int c) {
     uint8_t *       send = (uint8_t *) comm->p2p_buf[j] + (n - 1) * sb;
     const uint8_t * src  = (const uint8_t *) g.data[j] + off;
     if (g.f16) {
+        src = send + off;
+    }
+    if (phase == 0) {
+      if (g.f16) {
         queue_ptr     q    = ((ggml_backend_sycl_context *) comm->backends[j]->context)->stream();
         const float * s    = g.data[j] + e0;
         sycl::half *  d    = (sycl::half *) send + e0;
@@ -14062,10 +14074,11 @@ static void ggml_sycl_tp_ovl_chunk(const ggml_sycl_tp_ovl_plan & plan, int c) {
             }
             d[i] = (sycl::half) v;
         });
-        src = send + off;
-    }
-    if (zeCommandListAppendSignalEvent(comm->p2p_cl[j], comm->ovl_ev[ix.sg(k, (size_t) c, j)]) != ZE_RESULT_SUCCESS) {
-        GGML_ABORT("[sycl-tp] ovl: signal failed");
+      }
+      if (zeCommandListAppendSignalEvent(comm->p2p_cl[j], comm->ovl_ev[ix.sg(k, (size_t) c, j)]) != ZE_RESULT_SUCCESS) {
+          GGML_ABORT("[sycl-tp] ovl: signal failed");
+      }
+      return;
     }
     // the next card's slots are free once its add of the previous call is done
     ze_event_handle_t wprev = g.prev >= 0 ? comm->ovl_ev[ix.dn((size_t) g.prev, next)] : nullptr;
@@ -14335,7 +14348,8 @@ static bool ggml_sycl_comm_ovl_finish(ggml_backend_sycl_comm_context * comm, str
             plan.chunks = (int) C;
             plan.stream = true;
             for (size_t c = 0; c < C; ++c) {
-                ggml_sycl_tp_ovl_chunk(plan, (int) c);
+                ggml_sycl_tp_ovl_chunk(plan, (int) c, 0);
+                ggml_sycl_tp_ovl_chunk(plan, (int) c, 1);
             }
             late = true;
         } else if (sent != (int) C) {
