@@ -4267,3 +4267,12 @@ uint32_t llama_model_get_tok_embd_rows(const struct llama_model * model, const l
 
     return n_tokens * (uint32_t) tensor->ne[0];
 }
+
+std::vector<ggml_tensor *> llama_model_get_tensors(const llama_model * model, const char * name) {
+    std::vector<ggml_tensor *> res;
+    for (const auto & [tname, tensor] : model->tensors_by_name) {
+        if (tname == name) { res.push_back(tensor); }
+    }
+
+    return res;
+}
