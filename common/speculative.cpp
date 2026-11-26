@@ -1912,6 +1912,84 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 (unsigned long long) chain_chk_tok, (unsigned long long) chain_chk_diff);
     }
 
+    // LLAMA_MTP_POS_STATS=1 (arc/draft-chain, off by default; counters only): per sequence and request, how often draft
+    // position k was put to the test (positions 1..k-1 accepted) and how often it passed, also split by the draft
+    // head's top probability at that position (the draft sampler's p: softmax over its top-10). One line per request,
+    // printed when the next request starts on the sequence and at exit.
+    static constexpr int PS_MAX  = 16;
+    static constexpr int PS_BINS = 8;
+    bool ps_on = false;
+    struct pos_stats {
+        uint64_t cycles = 0;
+        uint64_t drafted = 0;
+        uint64_t accepted = 0;
+        uint64_t tested[PS_MAX + 1] = {};
+        uint64_t passed[PS_MAX + 1] = {};
+        uint64_t bin_t[PS_MAX + 1][PS_BINS] = {};
+        uint64_t bin_p[PS_MAX + 1][PS_BINS] = {};
+        float    p[PS_MAX + 1] = {}; // top probability of each position of the cycle being verified
+    };
+    std::vector<pos_stats> ps;
+
+    static int ps_bin(float p) {
+        static const float edge[PS_BINS - 1] = { 0.3f, 0.5f, 0.7f, 0.8f, 0.9f, 0.95f, 0.99f };
+        int b = 0;
+        while (b < PS_BINS - 1 && p >= edge[b]) {
+            b++;
+        }
+        return b;
+    }
+
+    void ps_note_p(llama_seq_id seq_id, size_t k, float p) {
+        if (ps_on && (size_t) seq_id < ps.size() && k >= 1 && k <= (size_t) PS_MAX) {
+            ps[seq_id].p[k] = p;
+        }
+    }
+
+    void ps_accept(llama_seq_id seq_id, int n_drafted, int n_accepted) {
+        if (!ps_on || (size_t) seq_id >= ps.size() || n_drafted <= 0) {
+            return;
+        }
+        auto & s = ps[seq_id];
+        s.cycles++;
+        s.drafted  += (uint64_t) n_drafted;
+        s.accepted += (uint64_t) std::min(n_accepted, n_drafted);
+        const int n_d = std::min(n_drafted, PS_MAX);
+        for (int k = 1; k <= n_d; ++k) {
+            if (n_accepted >= k - 1) {
+                const int b = ps_bin(s.p[k]);
+                s.tested[k]++;
+                s.bin_t[k][b]++;
+                if (n_accepted >= k) {
+                    s.passed[k]++;
+                    s.bin_p[k][b]++;
+                }
+            }
+        }
+    }
+
+    void ps_log(llama_seq_id seq_id, const char * when) {
+        if (!ps_on || (size_t) seq_id >= ps.size() || ps[seq_id].cycles == 0) {
+            return;
+        }
+        auto & s = ps[seq_id];
+        std::string line = string_format("MTP pos stats (%s) seq %d: cycles %llu drafted %llu accepted %llu |", when, (int) seq_id,
+                (unsigned long long) s.cycles, (unsigned long long) s.drafted, (unsigned long long) s.accepted);
+        for (int k = 1; k <= PS_MAX && s.tested[k] > 0; ++k) {
+            line += string_format(" k%d %llu/%llu", k, (unsigned long long) s.passed[k], (unsigned long long) s.tested[k]);
+        }
+        line += " || by top p (<0.3 <0.5 <0.7 <0.8 <0.9 <0.95 <0.99 >=0.99), passed/tested:";
+        for (int k = 1; k <= PS_MAX && s.tested[k] > 0; ++k) {
+            line += string_format(" k%d", k);
+            for (int b = 0; b < PS_BINS; ++b) {
+                line += string_format(" %llu/%llu", (unsigned long long) s.bin_p[k][b], (unsigned long long) s.bin_t[k][b]);
+            }
+            line += " ;";
+        }
+        SPC_WRN("%s\n", line.c_str());
+        s = pos_stats{};
+    }
+
     // the number of tokens the step-by-step loop drafts for this sequence when no step falls below p_min
     int draft_cap(llama_seq_id seq_id, const common_speculative_draft_params & dp) const {
         static const int nmax_long_ctx = std::getenv("LLAMA_MTP_NMAX_LONG_CTX") ? std::atoi(std::getenv("LLAMA_MTP_NMAX_LONG_CTX")) : 0;
@@ -2263,6 +2341,12 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
         }
 
+        if (const char * e = getenv("LLAMA_MTP_POS_STATS"); e && atoi(e) != 0) {
+            ps_on = true;
+            ps.assign(n_seq, pos_stats{});
+            SPC_WRN("%s", "- draft acceptance per position is counted (LLAMA_MTP_POS_STATS)\n");
+        }
+
         if (const char * hs = getenv("LLAMA_MTP_HEAD_STATS"); hs && *hs) {
             head_stats_path = hs;
             head_stats.assign(llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx_tgt))), 0);
@@ -2273,6 +2357,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     ~common_speculative_impl_draft_mtp() override {
         head_stats_write();
         chain_log("end");
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) ps.size(); ++seq_id) {
+            ps_log(seq_id, "end");
+        }
         auto * ctx_dft = this->params.ctx_dft;
         if (dev_rows) {
             llama_set_ctx_state_src(ctx_dft, nullptr);
@@ -2293,6 +2380,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
         // reset here rather than per round, or two identical requests differ
         common_sampler_reset(smpls[seq_id].get());
+        ps_log(seq_id, "request"); // LLAMA_MTP_POS_STATS: the previous request of this sequence
         adapt_reset(seq_id); // G9: every request starts optimistic
         if (seq_id >= 0 && seq_id < (llama_seq_id) deferred.size()) {
             deferred[seq_id] = {};
@@ -2646,6 +2734,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                         common_sampler_accept(smpl, id, true);
                         result.push_back(id);
                         adapt_drafted[chain_seq] = (int32_t) result.size();
+                        ps_note_p(chain_seq, result.size(), cur_p->data[0].p);
                         chain_used++;
 
                         if ((int) result.size() >= L) {
@@ -2753,6 +2842,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
                 result.push_back(id);
                 adapt_drafted[seq_id] = (int32_t) result.size();
+                ps_note_p(seq_id, result.size(), cur_p->data[0].p);
 
                 if (dp.result_q) {
                     dp.result_q->emplace_back(cur_p->data, cur_p->data + cur_p->size);
@@ -2856,6 +2946,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
             adapt_cycles[seq_id]++;
             adapt_step(seq_id);
+        }
+        if (ps_on && !is_other) {
+            ps_accept(seq_id, adapt_drafted[seq_id], (int) n_accepted);
         }
         adapt_drafted[seq_id] = 0;
 
