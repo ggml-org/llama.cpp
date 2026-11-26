@@ -455,6 +455,14 @@ extern "C" {
     GGML_API ggml_backend_dev_t ggml_backend_meta_device(
         ggml_backend_dev_t * devs, size_t n_devs, ggml_backend_meta_get_split_state_t get_split_state, void * get_split_state_ud);
 
+    // LLAMA_DEV_TOPK (arc/decode-step-2): for an F32 tensor of a meta backend split along axis 0 (one slice of every row
+    // per simple backend), enqueue on every simple backend its rows' candidates (the simple backend's
+    // "ggml_backend_rows_topk" proc; layout in ggml-sycl.cpp): outs[j] = host result of part j, valid after the meta
+    // backend synchronizes. Returns the number of parts, 0 = not done (not a meta backend, another split, a simple
+    // backend without the proc, more parts than max_parts); the tensor is then read as before.
+    GGML_API int ggml_backend_meta_rows_topk(ggml_backend_t backend, const struct ggml_tensor * tensor, int64_t nrows, int k,
+                                             int cap, void ** outs, int max_parts);
+
     //
     // Utils
     //

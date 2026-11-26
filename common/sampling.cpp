@@ -8,6 +8,7 @@
 #include "ggml.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <climits>
 #include <cmath>
@@ -109,6 +110,173 @@ struct ring_buffer {
     std::vector<T> data;
 };
 
+// PF-SELECT-BEGIN
+// LLAMA_SAMPLE_PREFILTER: out = every token whose biased logit (logit + its bias; bias sorted by token, unique) is >= the
+// k-th largest biased logit, in token-id order, with its raw logit. false = not done (a NaN, fewer than k finite values,
+// more ties at the threshold than 4k + 64): the caller then fills the whole vocabulary as before.
+// One read of the logits computes the maxima of 64-token blocks; both passes then scan only blocks that can hold a candidate.
+static bool common_sampler_topk_select(const float * logits, int n_vocab, int k,
+                                       const std::vector<std::pair<llama_token, float>> & bias,
+                                       std::vector<llama_token_data> & out,
+                                       std::vector<std::pair<float, llama_token>> & h,
+                                       std::vector<float> & bmax) {
+    if (k <= 0 || k >= n_vocab) {
+        return false;
+    }
+    constexpr int B  = 64;
+    const int     nb = (n_vocab + B - 1) / B;
+    bmax.resize(nb);
+    int bad = 0;
+    for (int b = 0; b < nb; ++b) {
+        const int a = b * B;
+        const int e = std::min(n_vocab, a + B);
+        if (e - a == B) {
+            // eight independent lanes: the compiler emits packed max / compare without fast-math
+            float m8[8];
+            int   n8[8];
+            for (int l = 0; l < 8; ++l) {
+                m8[l] = logits[a + l];
+                n8[l] = m8[l] != m8[l];
+            }
+            for (int i = a + 8; i < e; i += 8) {
+                for (int l = 0; l < 8; ++l) {
+                    const float v = logits[i + l];
+                    m8[l] = v > m8[l] ? v : m8[l];
+                    n8[l] |= v != v;
+                }
+            }
+            float m = m8[0];
+            for (int l = 1; l < 8; ++l) {
+                m = m8[l] > m ? m8[l] : m;
+                bad |= n8[l];
+            }
+            bad |= n8[0];
+            bmax[b] = m;
+        } else {
+            float m = -INFINITY;
+            for (int i = a; i < e; ++i) {
+                const float v = logits[i];
+                m = v > m ? v : m;
+                bad |= v != v;
+            }
+            bmax[b] = m;
+        }
+    }
+    if (bad) {
+        return false;
+    }
+    // a block that holds a biased token gets the maximum of its biased values; -1 = no biased token in the block
+    auto biased_block = [&](int b) -> size_t {
+        const auto it = std::lower_bound(bias.begin(), bias.end(), std::make_pair((llama_token) (b * B), -INFINITY));
+        return it != bias.end() && it->first < (b + 1) * B ? (size_t) (it - bias.begin()) : (size_t) -1;
+    };
+    for (size_t j = 0; j < bias.size(); ++j) {
+        const int b = bias[j].first / B;
+        if (j > 0 && bias[j - 1].first / B == b) {
+            continue;
+        }
+        const int a = b * B;
+        const int e = std::min(n_vocab, a + B);
+        float     m = -INFINITY;
+        size_t    q = j;
+        for (int i = a; i < e; ++i) {
+            float v = logits[i];
+            if (q < bias.size() && bias[q].first == i) {
+                v += bias[q++].second;
+            }
+            m = v > m ? v : m;
+        }
+        bmax[b] = m;
+    }
+    // pass 1: the k largest values (min-heap of (value, token))
+    h.clear();
+    const auto gt  = [](const std::pair<float, llama_token> & x, const std::pair<float, llama_token> & y) { return x.first > y.first; };
+    float      thr = -INFINITY;
+    auto push = [&](float v, llama_token id) {
+        if ((int) h.size() < k) {
+            h.emplace_back(v, id);
+            std::push_heap(h.begin(), h.end(), gt);
+            if ((int) h.size() == k) {
+                thr = h.front().first;
+            }
+        } else if (v > thr) {
+            std::pop_heap(h.begin(), h.end(), gt);
+            h.back() = { v, id };
+            std::push_heap(h.begin(), h.end(), gt);
+            thr = h.front().first;
+        }
+    };
+    // calls f(token, biased value) for every token of block b
+    auto scan = [&](int b, auto && f) {
+        const int a = b * B;
+        const int e = std::min(n_vocab, a + B);
+        size_t    q = bias.empty() ? (size_t) -1 : biased_block(b);
+        if (q == (size_t) -1) {
+            for (int i = a; i < e; ++i) {
+                f(i, logits[i]);
+            }
+        } else {
+            for (int i = a; i < e; ++i) {
+                float v = logits[i];
+                if (q < bias.size() && bias[q].first == i) {
+                    v += bias[q++].second;
+                }
+                f(i, v);
+            }
+        }
+    };
+    for (int b = 0; b < nb; ++b) {
+        if ((int) h.size() < k || bmax[b] > thr) {
+            scan(b, [&](int i, float v) {
+                if ((int) h.size() < k || v > thr) {
+                    push(v, i);
+                }
+            });
+        }
+    }
+    if ((int) h.size() < k || !std::isfinite(h.front().first)) {
+        return false;
+    }
+    const float  t   = h.front().first;
+    const size_t cap = (size_t) k * 4 + 64;
+    // pass 2: every token at or above the threshold, in token-id order, with its raw logit
+    out.clear();
+    for (int b = 0; b < nb; ++b) {
+        if (bmax[b] >= t) {
+            scan(b, [&](int i, float v) {
+                if (v >= t) {
+                    out.push_back(llama_token_data{i, logits[i], 0.0f});
+                }
+            });
+            if (out.size() > cap) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+// PF-SELECT-END
+
+// LLAMA_SAMPLE_PREFILTER counters (process-wide, only counted while the switch is set; read by the server)
+static bool common_sampler_pf_switch() {
+    static const bool on = [] { const char * e = getenv("LLAMA_SAMPLE_PREFILTER"); return e != nullptr && atoi(e) != 0; }();
+    return on;
+}
+static std::atomic<int64_t> g_pf_count[COMMON_SAMPLER_PF_COUNT];
+static void pf_count(int f) {
+    g_pf_count[f].fetch_add(1, std::memory_order_relaxed);
+}
+
+bool common_sampler_prefilter_counts(int64_t * out, int n) {
+    if (!common_sampler_pf_switch()) {
+        return false;
+    }
+    for (int i = 0; i < n && i < COMMON_SAMPLER_PF_COUNT; ++i) {
+        out[i] = g_pf_count[i].load(std::memory_order_relaxed);
+    }
+    return true;
+}
+
 struct common_sampler {
     common_params_sampling params;
 
@@ -131,7 +299,125 @@ struct common_sampler {
         llama_sampler_reset(chain);
     }
 
-    void set_logits(struct llama_context * ctx, int idx) {
+    // LLAMA_SAMPLE_PREFILTER=1 (arc/decode-step, 23 Nov 2026; off by default): when the chain's first sampler that changes
+    // anything is top-k (logit bias allowed before it, penalties / DRY / top-n-sigma only when they are no-ops, no
+    // mirostat, no n_probs), set_logits hands the chain only the candidates whose biased logit is >= the k-th largest
+    // (ties included, in token-id order, raw logits as before) instead of all n_vocab tokens. Top-k then picks the same k
+    // tokens from them, so everything after it sees the same candidates. Skipped while a grammar is applied before the
+    // chain or the reasoning budget forces a token. pf_k: -1 = not decided yet, 0 = off, > 0 = top_k.
+    int32_t                                 pf_k = -1;
+    std::vector<std::pair<llama_token, float>> pf_bias = {}; // biases the chain applies before top-k, sorted by token
+    std::vector<std::pair<float, llama_token>> pf_heap = {};
+
+    void pf_init(const llama_vocab * vocab) {
+        pf_k = 0;
+        pf_bias.clear();
+        if (!common_sampler_pf_switch() || params.mirostat != 0 || params.top_k <= 0 || params.n_probs > 0) {
+            return;
+        }
+        bool found = false;
+        for (const auto t : params.samplers) {
+            if (t == COMMON_SAMPLER_TYPE_TOP_K) {
+                found = true;
+                break;
+            }
+            const bool noop =
+                (t == COMMON_SAMPLER_TYPE_PENALTIES   && (params.penalty_last_n == 0 ||
+                    (params.penalty_repeat == 1.0f && params.penalty_freq == 0.0f && params.penalty_present == 0.0f))) ||
+                (t == COMMON_SAMPLER_TYPE_DRY         && (params.dry_multiplier == 0.0f || params.dry_base < 1.0f || params.dry_penalty_last_n == 0)) ||
+                (t == COMMON_SAMPLER_TYPE_TOP_N_SIGMA && params.top_n_sigma <= 0.0f);
+            if (!noop) {
+                return;
+            }
+        }
+        if (!found) {
+            return;
+        }
+        // the logit-bias sampler of common_sampler_init: user biases + the model's suppress tokens
+        for (const auto & b : params.logit_bias) {
+            pf_bias.emplace_back(b.token, b.bias);
+        }
+        int32_t n_suppress = 0;
+        const llama_token * suppress = llama_vocab_get_suppress_tokens(vocab, &n_suppress);
+        for (int32_t i = 0; i < n_suppress; ++i) {
+            pf_bias.emplace_back(suppress[i], -INFINITY);
+        }
+        std::sort(pf_bias.begin(), pf_bias.end());
+        pf_bias_nonpos = true;
+        for (const auto & b : pf_bias) {
+            pf_bias_nonpos = pf_bias_nonpos && b.second <= 0.0f;
+        }
+        const int n_vocab = llama_vocab_n_tokens(vocab);
+        for (size_t i = 0; i < pf_bias.size(); ++i) {
+            // a token listed twice, or out of range, is applied in ways this copy does not model: stay off
+            if (pf_bias[i].first < 0 || pf_bias[i].first >= n_vocab || (i > 0 && pf_bias[i].first == pf_bias[i - 1].first)) {
+                pf_bias.clear();
+                return;
+            }
+        }
+        pf_k = params.top_k;
+    }
+
+    std::vector<float>                      pf_bmax = {};
+    // what set_logits did with the last row (for the counters): 0 = not asked, 1 = prefiltered, 2 = off for this sampler,
+    // 3 = asked but the selection fell back to the full vocabulary
+    int                                     pf_outcome = 0;
+
+    // LLAMA_DEV_TOPK: biases are all <= 0 (a biased value is never above its raw logit), so a candidate list that holds
+    // every token whose raw logit is >= bound also holds every token whose biased value is >= any threshold >= bound
+    bool                                    pf_bias_nonpos  = true;
+    bool                                    pf_dev_fallback = false; // the last row had a device list but it was not used
+    std::vector<float>                      pf_fin = {};
+
+    // the selection of common_sampler_topk_select from a device candidate list: false = not provably the same
+    bool pf_select_cand(int32_t n, const int32_t * ids, const float * vals, float bound) {
+        const int k = pf_k;
+        if (n < k) {
+            return false;
+        }
+        pf_fin.clear();
+        cur.clear();
+        for (int32_t q = 0; q < n; ++q) {
+            float v = vals[q];
+            if (v != v) {
+                return false;
+            }
+            const auto it = std::lower_bound(pf_bias.begin(), pf_bias.end(), std::make_pair((llama_token) ids[q], -INFINITY));
+            if (it != pf_bias.end() && it->first == ids[q]) {
+                v += it->second;
+            }
+            cur.push_back(llama_token_data{ ids[q], vals[q], v }); // p holds the biased value until the filter below
+            if (std::isfinite(v)) {
+                pf_fin.push_back(v);
+            }
+        }
+        if ((int) pf_fin.size() < k) {
+            return false;
+        }
+        std::nth_element(pf_fin.begin(), pf_fin.begin() + (k - 1), pf_fin.end(), std::greater<float>());
+        const float t = pf_fin[k - 1];
+        if (!std::isfinite(t) || t < bound) {
+            return false;
+        }
+        size_t m = 0;
+        for (size_t q = 0; q < cur.size(); ++q) {
+            if (cur[q].p >= t) {
+                cur[m++] = llama_token_data{ cur[q].id, cur[q].logit, 0.0f };
+            }
+        }
+        cur.resize(m);
+        if (cur.size() > (size_t) k * 4 + 64) {
+            return false;
+        }
+        std::sort(cur.begin(), cur.end(), [](const llama_token_data & a, const llama_token_data & b) { return a.id < b.id; });
+        return true;
+    }
+
+    bool pf_select(const float * logits, int n_vocab) {
+        return common_sampler_topk_select(logits, n_vocab, pf_k, pf_bias, cur, pf_heap, pf_bmax);
+    }
+
+    void set_logits(struct llama_context * ctx, int idx, bool prefilter = false) {
         const float *       sampled_probs  = llama_get_sampled_probs_ith     (ctx, idx);
         const float *       sampled_logits = llama_get_sampled_logits_ith    (ctx, idx);
         const llama_token * sampled_ids    = llama_get_sampled_candidates_ith(ctx, idx);
@@ -154,8 +440,35 @@ struct common_sampler {
                 cur[i] = llama_token_data{sampled_ids[i], sampled_logits[i], 0.0f};
             }
         } else {
+            if (prefilter) {
+                if (pf_k < 0) {
+                    pf_init(vocab);
+                }
+                // LLAMA_DEV_TOPK: the cards listed the row's candidates (llama_set_logits_topk); the same selection from
+                // them when the list provably holds every token at or above the threshold, else the logits are read back
+                int32_t             tk_n     = 0;
+                const int32_t *     tk_ids   = nullptr;
+                const float *       tk_vals  = nullptr;
+                float               tk_bound = 0.0f;
+                if (pf_k > 0 && pf_bias_nonpos && llama_get_logits_topk_ith(ctx, idx, &tk_n, &tk_ids, &tk_vals, &tk_bound)) {
+                    if (pf_select_cand(tk_n, tk_ids, tk_vals, tk_bound)) {
+                        cur_p = { cur.data(), cur.size(), -1, false };
+                        pf_outcome = 4;
+                        return;
+                    }
+                    pf_dev_fallback = true;
+                }
+            }
             const auto * logits = llama_get_logits_ith(ctx, idx);
             GGML_ASSERT(logits != nullptr);
+            if (prefilter) {
+                if (pf_k > 0 && pf_select(logits, n_vocab)) {
+                    cur_p = { cur.data(), cur.size(), -1, false };
+                    pf_outcome = 1;
+                    return;
+                }
+                pf_outcome = pf_k > 0 ? 3 : 2;
+            }
             cur.resize(n_vocab);
             for (llama_token token_id = 0; token_id < n_vocab; token_id++) {
                 cur[token_id] = llama_token_data{token_id, logits[token_id], 0.0f};
@@ -555,6 +868,7 @@ void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
     dst->cur_p.data = src->cur_p.data ? dst->cur.data() : nullptr; // re-point to dst's buffer
     dst->rng        = src->rng;
     dst->t_total_us = src->t_total_us;
+    dst->pf_k       = -1; // LLAMA_SAMPLE_PREFILTER: decided again from the copied params
 }
 
 void common_perf_print(const struct llama_context * ctx, const struct common_sampler * gsmpl) {
@@ -624,7 +938,42 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     auto & chain = gsmpl->chain;
     auto & cur_p = gsmpl->cur_p; // initialized by set_logits
 
-    gsmpl->set_logits(ctx, idx);
+    // LLAMA_SAMPLE_PREFILTER: not while a grammar runs before the chain or the reasoning budget forces a token
+    // (both act on tokens outside the top-k); the grammar-rejection resample below always takes the full vocabulary
+    const bool prefilter = gsmpl->pf_k != 0 &&
+        !(grammar_first && grammar_should_apply(gsmpl)) &&
+        !(rbudget && common_reasoning_budget_get_state(rbudget) == REASONING_BUDGET_FORCING);
+
+    gsmpl->pf_outcome      = 0;
+    gsmpl->pf_dev_fallback = false;
+    gsmpl->set_logits(ctx, idx, prefilter);
+
+    if (common_sampler_pf_switch()) {
+        pf_count(COMMON_SAMPLER_PF_ROWS);
+        if (!prefilter) {
+            pf_count(gsmpl->pf_k == 0                         ? COMMON_SAMPLER_PF_OFF_SAMPLER :
+                     grammar_first && grammar_should_apply(gsmpl) ? COMMON_SAMPLER_PF_OFF_GRAMMAR_FIRST :
+                                                                COMMON_SAMPLER_PF_OFF_FORCING);
+        } else if (gsmpl->pf_outcome == 1 || gsmpl->pf_outcome == 4) {
+            pf_count(COMMON_SAMPLER_PF_DONE);
+            if (gsmpl->pf_outcome == 4) {
+                pf_count(COMMON_SAMPLER_PF_DONE_DEV);
+            }
+            if (grmr && grammar_should_apply(gsmpl)) {
+                pf_count(llama_sampler_grammar_awaiting_trigger(grmr) ? COMMON_SAMPLER_PF_DONE_GRAMMAR_WAIT
+                                                                      : COMMON_SAMPLER_PF_DONE_GRAMMAR_LIVE);
+            }
+        } else if (gsmpl->pf_outcome == 2) {
+            pf_count(COMMON_SAMPLER_PF_OFF_SAMPLER);
+        } else if (gsmpl->pf_outcome == 3) {
+            pf_count(COMMON_SAMPLER_PF_FALLBACK);
+        } else {
+            pf_count(COMMON_SAMPLER_PF_OTHER); // backend-sampled candidates
+        }
+        if (gsmpl->pf_dev_fallback) {
+            pf_count(COMMON_SAMPLER_PF_DEV_FALLBACK);
+        }
+    }
 
     // Check if a backend sampler has already sampled a token in which case we
     // return that token id directly.
@@ -678,6 +1027,9 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
 
     // resampling:
     // if the token is not valid, sample again, but first apply the grammar sampler and then the sampling chain
+    if (common_sampler_pf_switch()) {
+        pf_count(prefilter ? COMMON_SAMPLER_PF_RESAMPLE_AFTER_PF : COMMON_SAMPLER_PF_RESAMPLE_OTHER);
+    }
     gsmpl->set_logits(ctx, idx);
 
     llama_sampler_apply(rbudget,  &cur_p);

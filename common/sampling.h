@@ -127,6 +127,26 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_greedy_fast(struct c
 
 uint32_t common_sampler_get_seed(const struct common_sampler * gsmpl);
 
+// LLAMA_SAMPLE_PREFILTER=1: process-wide row counters of common_sampler_sample (all samplers: target and draft)
+enum common_sampler_pf_field {
+    COMMON_SAMPLER_PF_ROWS = 0,              // rows sampled while the switch is set
+    COMMON_SAMPLER_PF_DONE,                  // rows prefiltered (top-k candidates only)
+    COMMON_SAMPLER_PF_DONE_GRAMMAR_LIVE,     //   of them: a grammar applied after the chain (checks the sampled token)
+    COMMON_SAMPLER_PF_DONE_GRAMMAR_WAIT,     //   of them: a lazy grammar still awaiting its trigger
+    COMMON_SAMPLER_PF_OFF_SAMPLER,           // full rows: the sampler's parameters rule it out (n_probs, penalties, ...)
+    COMMON_SAMPLER_PF_OFF_GRAMMAR_FIRST,     // full rows: a grammar applied before the chain
+    COMMON_SAMPLER_PF_OFF_FORCING,           // full rows: the reasoning budget forced a token
+    COMMON_SAMPLER_PF_FALLBACK,              // full rows: the selection fell back (NaN, too few finite, too many ties)
+    COMMON_SAMPLER_PF_OTHER,                 // backend-sampled rows
+    COMMON_SAMPLER_PF_RESAMPLE_AFTER_PF,     // grammar rejections after a prefiltered row (resampled over the vocabulary)
+    COMMON_SAMPLER_PF_RESAMPLE_OTHER,        // grammar rejections after a full row
+    COMMON_SAMPLER_PF_DONE_DEV,              // prefiltered rows taken from the cards' candidate lists (LLAMA_DEV_TOPK)
+    COMMON_SAMPLER_PF_DEV_FALLBACK,          // rows with a candidate list that could not be used (logits read back)
+    COMMON_SAMPLER_PF_COUNT,
+};
+// false when the switch is not set
+bool common_sampler_prefilter_counts(int64_t * out, int n);
+
 // force the reasoning budget sampler (if any) to begin forcing its end sequence now.
 bool common_sampler_reasoning_budget_force(struct common_sampler * gsmpl);
 

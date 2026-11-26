@@ -1317,8 +1317,15 @@ enum llama_pooling_type llama_context::pooling_type() const {
     return cparams.pooling_type;
 }
 
+// llama_set_logits_topk: candidates listed per card and row (more = fall back to reading the logits)
+static constexpr int LLAMA_TOPK_CAP = 256;
+
 float * llama_context::get_logits() {
     output_reorder();
+
+    if (topk_live && !topk_full) {
+        topk_fetch_full();
+    }
 
     if (logits.data != nullptr && (ids_mode != 0 || llama_host_timing_on())) {
         for (int64_t j = 0; j < n_outputs; ++j) {
@@ -1370,6 +1377,9 @@ float * llama_context::get_logits_ith(int32_t i) {
         if (ids_mode != 0 || llama_host_timing_on()) {
             ids_fetch_row(j);
         }
+        if (topk_live && !topk_full) {
+            topk_fetch_full();
+        }
         return logits.data + j*model.vocab.n_tokens();
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: invalid logits id %d, reason: %s\n", __func__, i, err.what());
@@ -1402,6 +1412,110 @@ static int32_t llama_argmax_strict_host(const float * x, int64_t n) {
     }
     const bool ok = !nan && cnt == 1 && std::isfinite(best);
     return ok ? idx : -1 - idx;
+}
+
+bool llama_context::set_logits_topk(int32_t k) {
+    synchronize();
+    topk_k     = std::max<int32_t>(0, k);
+    topk_live  = false;
+    topk_full  = false;
+    topk_built = false;
+    return true;
+}
+
+void llama_context::topk_fetch_full() {
+    synchronize();
+    const int64_t n_vocab = model.vocab.n_tokens();
+    std::vector<float> tmp((size_t) topk_nrows * n_vocab);
+    const bool    ht = llama_host_timing_on();
+    const int64_t t0 = ht ? ggml_time_us() : 0;
+    ggml_backend_tensor_get(topk_t_logits, tmp.data(), 0, tmp.size()*sizeof(float));
+    for (int64_t j = 0; j < topk_nrows && j < (int64_t) topk_src.size(); ++j) {
+        memcpy(logits.data + j*n_vocab, tmp.data() + (size_t) topk_src[j]*n_vocab, n_vocab*sizeof(float));
+    }
+    topk_full = true;
+    if (ht) {
+        ht_us[LLAMA_HOST_TIMING_IDS_FETCH]    += ggml_time_us() - t0;
+        ht_us[LLAMA_HOST_TIMING_N_IDS_FETCH]  += topk_nrows;
+        ht_us[LLAMA_HOST_TIMING_LOGITS_BYTES] += (int64_t) (tmp.size()*sizeof(float));
+    }
+}
+
+void llama_context::topk_build() {
+    const size_t stride = 16 + 8*(size_t) LLAMA_TOPK_CAP;
+    topk_off.assign(topk_nrows, -1);
+    topk_cnt.assign(topk_nrows, 0);
+    topk_bound.assign(topk_nrows, -INFINITY);
+    topk_ids.clear();
+    topk_vals.clear();
+    for (int64_t r = 0; r < topk_nrows; ++r) {
+        const size_t off   = topk_ids.size();
+        bool         ok    = true;
+        float        bound = -INFINITY;
+        for (int p = 0; p < topk_nparts; ++p) {
+            if (topk_parts[p] == nullptr) {
+                continue;
+            }
+            const char * h = (const char *) topk_parts[p] + (size_t) r*stride;
+            int32_t n;
+            int32_t flags;
+            float   thr;
+            memcpy(&n,     h + 0, 4);
+            memcpy(&flags, h + 4, 4);
+            memcpy(&thr,   h + 8, 4);
+            if (flags != 0 || n < 0 || n > LLAMA_TOPK_CAP || thr != thr) {
+                ok = false;
+                break;
+            }
+            bound = std::max(bound, thr);
+            for (int32_t q = 0; q < n; ++q) {
+                float   v;
+                int32_t id;
+                memcpy(&v,  h + 16 + (size_t) q*8,     4);
+                memcpy(&id, h + 16 + (size_t) q*8 + 4, 4);
+                topk_vals.push_back(v);
+                topk_ids.push_back(id);
+            }
+        }
+        if (!ok) {
+            topk_ids.resize(off);
+            topk_vals.resize(off);
+            continue;
+        }
+        topk_off[r]   = (int32_t) off;
+        topk_cnt[r]   = (int32_t) (topk_ids.size() - off);
+        topk_bound[r] = bound;
+    }
+    topk_built = true;
+}
+
+bool llama_context::get_logits_topk_ith(int32_t i, int32_t * n, const int32_t ** ids, const float ** vals, float * bound) {
+    output_reorder();
+    if (!topk_live || topk_full) {
+        return false; // after a full read the host logits are the source (the same values)
+    }
+    int64_t j = -1;
+    try {
+        j = output_resolve_row(i);
+    } catch (const std::exception &) {
+        return false;
+    }
+    if (j < 0 || (size_t) j >= topk_src.size()) {
+        return false;
+    }
+    synchronize();
+    if (!topk_built) {
+        topk_build();
+    }
+    const int32_t r = topk_src[j];
+    if (r < 0 || r >= (int32_t) topk_off.size() || topk_off[r] < 0) {
+        return false;
+    }
+    *n     = topk_cnt[r];
+    *ids   = topk_ids.data()  + topk_off[r];
+    *vals  = topk_vals.data() + topk_off[r];
+    *bound = topk_bound[r];
+    return true;
 }
 
 void llama_context::ids_fetch_row(int64_t j) {
@@ -2884,6 +2998,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     output_swaps.clear();
     embd_batch_idxs.clear();
 
+    // llama_set_logits_topk: the candidates of the previous decode are gone with its compute buffer
+    topk_live  = false;
+    topk_full  = false;
+    topk_built = false;
+
     sched_reserve();
 
     bool did_optimize = false;
@@ -3118,7 +3237,33 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 }
             }
 
-            if (n_outputs && (!ids_ub || ids_mode == 2)) {
+            // llama_set_logits_topk (LLAMA_DEV_TOPK): a decode with all its outputs in this ubatch lists each card's
+            // candidates instead of reading the logits back (they stay in the compute buffer until the next decode)
+            bool topk_ub = false;
+            if (topk_k > 0 && ids_mode == 0 && !ids_ub && n_outputs > 0 && n_outputs_prev == 0 && n_outputs == n_outputs_all &&
+                    t_logits->ne[0] == n_vocab && t_logits->ne[1] == n_outputs) {
+                const int np = ggml_backend_meta_rows_topk(backend_res, t_logits, n_outputs, topk_k, LLAMA_TOPK_CAP,
+                                                           topk_parts, (int) (sizeof(topk_parts)/sizeof(topk_parts[0])));
+                if (np > 0) {
+                    topk_ub       = true;
+                    topk_live     = true;
+                    topk_full     = false;
+                    topk_built    = false;
+                    topk_nparts   = np;
+                    topk_nrows    = n_outputs;
+                    topk_t_logits = t_logits;
+                    topk_backend  = backend_res;
+                    topk_src.resize(n_outputs);
+                    for (int64_t r = 0; r < n_outputs; ++r) {
+                        topk_src[r] = (int32_t) r;
+                    }
+                    if (ht_on) {
+                        ht_us[LLAMA_HOST_TIMING_LOGITS_BYTES] += (int64_t) np * n_outputs * (16 + 8*LLAMA_TOPK_CAP);
+                    }
+                }
+            }
+
+            if (n_outputs && (!ids_ub || ids_mode == 2) && !topk_ub) {
                 GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);
                 GGML_ASSERT((n_outputs_prev + n_outputs)*n_vocab <= (int64_t) logits.size);
                 ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
@@ -3677,6 +3822,10 @@ void llama_context::output_reorder() {
             std::swap(ids_code[i0],    ids_code[i1]);
             std::swap(ids_have[i0],    ids_have[i1]);
             std::swap(ids_dev_row[i0], ids_dev_row[i1]);
+        }
+        // llama_set_logits_topk: a row keeps its card results (its host logits, if read later, are placed by topk_src)
+        if (topk_live && !topk_full && i0 < topk_src.size() && i1 < topk_src.size()) {
+            std::swap(topk_src[i0], topk_src[i1]);
         }
     }
 
@@ -6133,6 +6282,16 @@ float * llama_get_logits(llama_context * ctx) {
 
 bool llama_set_ids_readback(llama_context * ctx, int32_t mode, int32_t n_rows) {
     return ctx->set_ids_readback(mode, n_rows);
+}
+
+bool llama_set_logits_topk(llama_context * ctx, int32_t k) {
+    return ctx->set_logits_topk(k);
+}
+
+bool llama_get_logits_topk_ith(llama_context * ctx, int32_t i, int32_t * n, const int32_t ** ids, const float ** vals, float * bound) {
+    ctx->synchronize();
+
+    return ctx->get_logits_topk_ith(i, n, ids, vals, bound);
 }
 
 llama_token llama_get_argmax_ith(llama_context * ctx, int32_t i) {

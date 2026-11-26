@@ -676,6 +676,31 @@ struct server_slot {
     int64_t ht_lib0[LLAMA_HOST_TIMING_COUNT] = {};
     int64_t ht_dft0[LLAMA_HOST_TIMING_COUNT] = {}; // the draft context's library counters (gen-overlap r2)
 
+    // LLAMA_SAMPLE_PREFILTER=1: sampler row counters at the start of the generation phase (process-wide, so rows of
+    // other slots generating at the same time are included)
+    int64_t pf0[COMMON_SAMPLER_PF_COUNT] = {};
+
+    void pf_begin() {
+        common_sampler_prefilter_counts(pf0, COMMON_SAMPLER_PF_COUNT);
+    }
+
+    void pf_print() const {
+        int64_t c[COMMON_SAMPLER_PF_COUNT] = {};
+        if (!common_sampler_prefilter_counts(c, COMMON_SAMPLER_PF_COUNT)) {
+            return;
+        }
+        const auto d = [&](common_sampler_pf_field f) { return (long long) (c[f] - pf0[f]); };
+        SLT_INF(*this, "sample prefilter rows: %lld sampled, %lld prefiltered (grammar live %lld, lazy grammar waiting %lld) | "
+                "full: sampler params %lld, grammar first %lld, budget forcing %lld, fallback %lld, other %lld | "
+                "grammar resamples after prefilter %lld, after full %lld | device lists used %lld, not used %lld "
+                "(server-wide, target + draft)\n",
+                d(COMMON_SAMPLER_PF_ROWS), d(COMMON_SAMPLER_PF_DONE), d(COMMON_SAMPLER_PF_DONE_GRAMMAR_LIVE),
+                d(COMMON_SAMPLER_PF_DONE_GRAMMAR_WAIT), d(COMMON_SAMPLER_PF_OFF_SAMPLER), d(COMMON_SAMPLER_PF_OFF_GRAMMAR_FIRST),
+                d(COMMON_SAMPLER_PF_OFF_FORCING), d(COMMON_SAMPLER_PF_FALLBACK), d(COMMON_SAMPLER_PF_OTHER),
+                d(COMMON_SAMPLER_PF_RESAMPLE_AFTER_PF), d(COMMON_SAMPLER_PF_RESAMPLE_OTHER),
+                d(COMMON_SAMPLER_PF_DONE_DEV), d(COMMON_SAMPLER_PF_DEV_FALLBACK));
+    }
+
     void ht_begin() {
         if (!srv_ht_on()) {
             return;
@@ -871,6 +896,16 @@ struct server_slot {
         }
 
         SLT_TRC(*this, "prompt cache save took %.2f ms\n", (ggml_time_us() - t_start) / 1000.0);
+        if (srv_cache_log_on()) {
+            size_t n_ckpt = 0;
+            for (const auto & ck : cur->prompt.checkpoints) {
+                n_ckpt += ck->size();
+            }
+            SLT_INF(*this, "parked %d tokens in the host cache: state %.1f MiB (draft %.1f) + %zu checkpoints %.1f MiB, %.2f ms; cache now %zu prompts, %.1f MiB\n",
+                    (int) prompt.tokens.size(), cur_size_tgt / (1024.0 * 1024.0), cur_size_dft / (1024.0 * 1024.0),
+                    cur->prompt.checkpoints.size(), n_ckpt / (1024.0 * 1024.0), (ggml_time_us() - t_start) / 1000.0,
+                    prompt_cache.states.size(), prompt_cache.size() / (1024.0 * 1024.0));
+        }
 
         return true;
     }
@@ -1335,6 +1370,7 @@ struct server_slot {
         common_speculative_print_stats(spec);
 
         ht_print();
+        pf_print();
     }
 
     json to_json(bool only_metrics = false) const {
@@ -6084,6 +6120,7 @@ private:
                 // prompt evaluated for next-token prediction
                 slot.state = SLOT_STATE_GENERATING;
                 slot.ht_begin();
+                slot.pf_begin();
 
                 if (slot.can_speculate()) {
                     common_speculative_begin(spec.get(), slot.id, slot.prompt.tokens.get_text_tokens());

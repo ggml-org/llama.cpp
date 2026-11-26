@@ -2136,6 +2136,21 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
         }
 
+        // LLAMA_DEV_TOPK=1 (arc/decode-step-2, off by default): the draft head's logits stay on the cards, each card lists
+        // its slice's candidates (llama_set_logits_topk, at least LLAMA_DEV_TOPK_K = 16 per card) and the draft samplers
+        // take them when LLAMA_SAMPLE_PREFILTER=1 can prove the selection unchanged; =2 also the target's verify rows
+        // (at least 32 per card). Without LLAMA_SAMPLE_PREFILTER every row is read back on demand (slower, same tokens).
+        if (const char * e = getenv("LLAMA_DEV_TOPK"); e != nullptr && atoi(e) > 0) {
+            const char * ek = getenv("LLAMA_DEV_TOPK_K");
+            const int    kd = ek ? std::max(1, atoi(ek)) : 16;
+            llama_set_logits_topk(ctx_dft, kd);
+            if (atoi(e) >= 2) {
+                llama_set_logits_topk(ctx_tgt, std::max(kd, 32));
+            }
+            SPC_INF("LLAMA_DEV_TOPK=%d: device candidate lists for the draft rows%s (k per card %d)\n", atoi(e),
+                    atoi(e) >= 2 ? " and the verify rows" : "", kd);
+        }
+
         is_mem_shared = llama_get_ctx_other(ctx_dft) == ctx_tgt;
         chain_heads   = n_mtp_layers > 1 && !is_mem_shared;
 
