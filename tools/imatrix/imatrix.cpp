@@ -2,17 +2,25 @@
 
 #include "arg.h"
 #include "common.h"
+#include "ggml-cpp.h"
 #include "gguf.h"
 #include "imatrix-loader.h"
 #include "log.h"
 #include "speculative.h"
+#include "../../src/llama-ext.h"
 
+#include <algorithm>
 #include <chrono>
+#include <cinttypes>
 #include <climits>
 #include <clocale>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
+#include <functional>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <thread>
@@ -28,7 +36,7 @@ static void print_usage(int, char ** argv) {
             "       -m model.gguf -f some-text.txt [-o imatrix.gguf] [--output-format {gguf,dat}] [--no-ppl] \\\n"
             "       [--process-output] [--nextn] [--model-draft draft.gguf] [--chunk 123] [--save-frequency 0] \\\n"
             "       [--output-frequency 10] [--in-file imatrix-prev-0.gguf --in-file imatrix-prev-1.gguf ...] \\\n"
-            "       [--parse-special] [--show-statistics] [...]\n" , argv[0]);
+            "       [--parse-special] [--show-statistics] [--dkl-probe] [--probe-chunks 2] [...]\n" , argv[0]);
     LOG("\n");
 }
 
@@ -36,6 +44,13 @@ struct Stats {
     std::vector<float>   activations;
     std::vector<float>   values;
     std::vector<int64_t> counts;
+};
+
+struct probe_result {
+    std::vector<common_imatrix_probe> rows;
+    int32_t     chunk_size  = 0;
+    int32_t     chunk_count = 0;
+    std::string dataset;
 };
 
 struct tensor_statistics {
@@ -76,6 +91,9 @@ public:
     const std::unordered_map<std::string, Stats> & get_mstats() const { return m_stats; }
     void set_n_layer_nextn(int32_t n_layer_nextn) { m_n_layer_nextn = n_layer_nextn; }
     int32_t get_n_layer_nextn() const { return m_n_layer_nextn; }
+    int32_t get_chunk_size() const { return e_chunk_size(); }
+    void set_probe(probe_result probe) { m_probe = std::move(probe); m_has_probe = true; }
+    const probe_result & get_loaded_probe() const { return m_loaded_probe; }
 private:
     std::unordered_map<std::string, Stats>  m_stats;
     common_params                           m_params;
@@ -84,6 +102,9 @@ private:
     int32_t                                 m_last_chunk = 0;
     int32_t                                 m_chunk_size = 0;
     int32_t                                 m_n_layer_nextn = 0;
+    probe_result                            m_probe;
+    bool                                    m_has_probe = false;
+    probe_result                            m_loaded_probe;
     std::vector<char>                       m_src1_data;
     std::vector<char>                       m_ids; // the expert ids from ggml_mul_mat_id
     int32_t e_chunk_size() const {
@@ -938,12 +959,13 @@ void IMatrixCollector::save_imatrix(int32_t n_chunk) const {
     struct gguf_context * ctx_gguf = gguf_init_empty();
 
     {
+        const bool probe_only = m_params.dkl_probe && !m_params.in_files.empty();
         std::vector<const char *> datasets;
         datasets.reserve(m_datasets.size() + 1);
         for (size_t i = 0; i < m_datasets.size(); ++i) {
             datasets.push_back(m_datasets[i].c_str());
         }
-        if (!m_params.prompt_file.empty()) {
+        if (!m_params.prompt_file.empty() && !probe_only) {
             datasets.push_back(m_params.prompt_file.c_str());
         }
 
@@ -960,6 +982,31 @@ void IMatrixCollector::save_imatrix(int32_t n_chunk) const {
             "sum_sq", "mean", "elements", "std_deviation", "skewness", "kurtosis", "gain", "h_norm", "l2_dist", "cossim", "pearson", "covariance"
         };
         gguf_set_arr_str(ctx_gguf, LLM_KV_IMATRIX_STATS_SCHEMA, stats_schema, 12);
+
+        if (m_has_probe) {
+            const size_t n = m_probe.rows.size();
+            std::vector<const char *> tensors(n);
+            std::vector<const char *> types(n);
+            std::vector<double>   dkl(n);
+            std::vector<double>   dkl_se(n);
+            std::vector<uint32_t> tokens(n);
+            for (size_t i = 0; i < n; ++i) {
+                tensors[i] = m_probe.rows[i].tensor.c_str();
+                types[i]   = m_probe.rows[i].type.c_str();
+                dkl[i]     = m_probe.rows[i].dkl;
+                dkl_se[i]  = m_probe.rows[i].dkl_se;
+                tokens[i]  = m_probe.rows[i].tokens;
+            }
+
+            gguf_set_arr_str (ctx_gguf, LLM_KV_IMATRIX_PROBE_TENSORS, tensors.data(), n);
+            gguf_set_arr_str (ctx_gguf, LLM_KV_IMATRIX_PROBE_TYPES,   types.data(),   n);
+            gguf_set_arr_data(ctx_gguf, LLM_KV_IMATRIX_PROBE_DKL,     GGUF_TYPE_FLOAT64, dkl.data(),    n);
+            gguf_set_arr_data(ctx_gguf, LLM_KV_IMATRIX_PROBE_DKL_SE,  GGUF_TYPE_FLOAT64, dkl_se.data(), n);
+            gguf_set_arr_data(ctx_gguf, LLM_KV_IMATRIX_PROBE_TOKENS,  GGUF_TYPE_UINT32,  tokens.data(), n);
+            gguf_set_val_u32 (ctx_gguf, LLM_KV_IMATRIX_PROBE_CHUNK_SIZE,  m_probe.chunk_size);
+            gguf_set_val_u32 (ctx_gguf, LLM_KV_IMATRIX_PROBE_CHUNK_COUNT, m_probe.chunk_count);
+            gguf_set_val_str (ctx_gguf, LLM_KV_IMATRIX_PROBE_DATASET,     m_probe.dataset.c_str());
+        }
     }
 
     for (const auto & name : to_store) {
@@ -1140,6 +1187,13 @@ bool IMatrixCollector::load_imatrix(const char * file_name) {
     }
 
     m_datasets.insert(m_datasets.end(), loaded.datasets.begin(), loaded.datasets.end());
+
+    if (!loaded.probes.empty()) {
+        m_loaded_probe.rows.insert(m_loaded_probe.rows.end(), loaded.probes.begin(), loaded.probes.end());
+        m_loaded_probe.chunk_size  = loaded.probe_chunk_size;
+        m_loaded_probe.chunk_count = loaded.probe_chunk_count;
+        m_loaded_probe.dataset     = loaded.probe_dataset;
+    }
 
     // Calculate the last chunk count
     int64_t max_count = 0;
@@ -1600,6 +1654,429 @@ static bool compute_imatrix(llama_context * ctx, const common_params & params, c
     return true;
 }
 
+static inline int nearest_int(float fval) {
+    //assert(fval <= 4194303.f);
+    float val = fval + 12582912.f;
+    int i; memcpy(&i, &val, sizeof(int));
+    return (i & 0x007fffff) - 0x00400000;
+}
+
+// log-probabilities of one token in 16 bits (copied from llama-perplexity)
+static double log_softmax(int n_vocab, const float * logits, uint16_t * log_prob, int tok) {
+    float max_logit = logits[0];
+    float min_logit = logits[0];
+    for (int i = 1; i < n_vocab; ++i) {
+        max_logit = std::max(max_logit, logits[i]);
+        min_logit = std::min(min_logit, logits[i]);
+    }
+
+    min_logit = std::max(min_logit, max_logit - 16);
+    double sum_exp = 0.0;
+    for (int i = 0; i < n_vocab; ++i) { sum_exp += expf(logits[i] - max_logit); }
+
+    const float log_sum_exp = log(sum_exp);
+    const float min_log_prob = min_logit - max_logit - log_sum_exp;
+    const float scale = (max_logit - min_logit)/65535.f;
+    float * d = (float *)log_prob;
+    d[0] = scale;
+    d[1] = min_log_prob;
+    log_prob += 4;
+    if (scale) {
+        const float inv_scale = 1/scale;
+        for (int i = 0; i < n_vocab; ++i) {
+            log_prob[i] = logits[i] > min_logit ? nearest_int(inv_scale*(logits[i] - min_logit)) : 0;
+        }
+    } else {
+        std::memset(log_prob, 0, n_vocab*sizeof(uint16_t));
+    }
+
+    return max_logit + log_sum_exp - logits[tok];
+}
+
+// KL divergence of one token from its 16-bit base (copied from llama-perplexity)
+static double kl_divergence(int n_vocab, const float * logits, const uint16_t * base_log_prob) {
+    float max_logit = logits[0];
+    for (int i = 1; i < n_vocab; ++i) {
+        if (logits[i] > max_logit) { max_logit = logits[i]; }
+    }
+
+    double sum_exp = 0.0;
+    for (int i = 0; i < n_vocab; ++i) { sum_exp += expf(logits[i] - max_logit); }
+
+    const float log_sum_exp = log(sum_exp);
+    const float * d = (const float *)base_log_prob;
+    const float scale = d[0];
+    const float min_log_prob = d[1];
+    base_log_prob += 4;
+
+    max_logit += log_sum_exp;
+    double sum = 0;
+    for (int i = 0; i < n_vocab; ++i) {
+        const float p_log_base = scale*base_log_prob[i] + min_log_prob;
+        if (p_log_base > -16.f) {
+            const float p_base = expf(p_log_base);
+            sum += p_base * (p_log_base - logits[i] + max_logit);
+        }
+    }
+
+    return sum;
+}
+
+// fn(i) for each i in [0, n), on the workers and this thread
+static void parallel_for(int n, std::vector<std::thread> & workers, const std::function<void(int)> & fn) {
+    std::mutex mutex;
+    int counter = 0;
+    auto compute = [&]() {
+        while (true) {
+            std::unique_lock<std::mutex> lock(mutex);
+            const int i = counter++;
+            if (i >= n) { break; }
+            lock.unlock();
+            fn(i);
+        }
+    };
+
+    for (auto & w : workers) { w = std::thread(compute); }
+
+    compute();
+    for (auto & w : workers) { w.join(); }
+}
+
+// decode the chunks as llama-perplexity --kl-divergence does
+static bool probe_decode(llama_context * ctx, const std::vector<llama_token> & tokens, int n_ctx, int n_chunk, int n_batch, const std::function<void(int, const float *)> & on_chunk) {
+    const llama_vocab * vocab = llama_model_get_vocab(llama_get_model(ctx));
+    const int n_vocab = llama_vocab_n_tokens(vocab);
+    const bool add_bos = llama_vocab_get_add_bos(vocab);
+    const int first = n_ctx/2;
+    const int num_batches = (n_ctx + n_batch - 1) / n_batch;
+    const int n_seq = std::max(1, n_batch / n_ctx);
+
+    common_batch batch(ctx);
+
+    std::vector<float> logits;
+    if (num_batches > 1) { logits.reserve(size_t(n_ctx) * n_vocab); }
+
+    for (int i = 0; i < n_chunk; i += n_seq) {
+        const int start = i * n_ctx;
+        const int end = start + n_ctx;
+        const int n_seq_batch = std::min(n_seq, n_chunk - i);
+
+        llama_memory_clear(llama_get_memory(ctx), true);
+        for (int j = 0; j < num_batches; ++j) {
+            const int batch_start = start + j * n_batch;
+            const int batch_size = std::min(end - batch_start, n_batch);
+            int n_outputs = 0;
+
+            batch.clear();
+            for (int seq = 0; seq < n_seq_batch; seq++) {
+                const int seq_start = batch_start + seq * n_ctx;
+
+                for (int k = 0; k < batch_size; ++k) {
+                    const int pos = (j * n_batch) + k;
+                    const bool need_logits = pos >= first;
+                    // BOS token for the first batch of each chunk
+                    batch.add(add_bos && j == 0 && k == 0 ? llama_vocab_bos(vocab) : tokens[seq_start + k], pos, seq, need_logits);
+                    n_outputs += need_logits;
+                }
+            }
+
+            if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+                LOG_ERR("%s : failed to decode\n", __func__);
+                return false;
+            }
+
+            if (num_batches > 1 && n_outputs > 0) {
+                const auto * batch_logits = llama_get_logits(ctx);
+                logits.insert(logits.end(), batch_logits, batch_logits + size_t(n_outputs) * n_vocab);
+            }
+        }
+
+        for (int seq = 0; seq < n_seq_batch; seq++) {
+            const float * all_logits = num_batches > 1 ? logits.data() : llama_get_logits_ith(ctx, seq*n_ctx + first);
+            if (all_logits == nullptr) {
+                LOG_ERR("%s: no logits for chunk %d\n", __func__, i + seq);
+                return false;
+            }
+
+            on_chunk(i + seq, all_logits);
+        }
+
+        logits.clear();
+    }
+
+    return true;
+}
+
+// the degrade-one dKL of each tensor the target-bpw allocator scores (the tensor quantized to q2_K or its block-32 fallback)
+// with the collected imatrix, dequantized into the model, scored against the unmodified model, then restored from the file
+static bool probe_tensors(llama_context * ctx, const common_params & params, int32_t n_ctx, probe_result & result) {
+    const llama_model * model = llama_get_model(ctx);
+    const llama_vocab * vocab = llama_model_get_vocab(model);
+    const int n_vocab = llama_vocab_n_tokens(vocab);
+    const int nv = 2 * ((n_vocab + 1) / 2) + 4;
+    const int n_chunk = params.n_probe_chunks;
+    const int first = n_ctx / 2;
+    const int n_scored = n_ctx - 1 - first;
+
+    // the token stream of the collection, after the --chunk skip
+    std::vector<llama_token> tokens = common_tokenize(ctx, params.prompt, true, params.parse_special);
+    if (params.i_chunk > 0) {
+        if (size_t(params.i_chunk)*n_ctx >= tokens.size()) {
+            LOG_ERR("%s: no tokens left after removing %d chunks\n", __func__, params.i_chunk);
+            return false;
+        }
+
+        tokens.erase(tokens.begin(), tokens.begin() + size_t(params.i_chunk)*n_ctx);
+    }
+
+    if (tokens.size() < size_t(n_chunk)*n_ctx) {
+        LOG_ERR("%s: %d chunks of %d tokens need %d tokens, the data file has %zu\n",
+            __func__, n_chunk, n_ctx, n_chunk*n_ctx, tokens.size());
+        return false;
+    }
+
+    tokens.resize(size_t(n_chunk)*n_ctx);
+
+    if (g_collector.get_chunk_size() != n_ctx) {
+        LOG_WRN("%s: the probe scores chunks of %d tokens, the imatrix was collected on chunks of %d\n",
+            __func__, n_ctx, g_collector.get_chunk_size());
+    }
+
+    std::vector<std::thread> workers(std::thread::hardware_concurrency() - 1);
+
+    LOG_INF("%s: base log-probabilities of %d chunks of %d tokens\n", __func__, n_chunk, n_ctx);
+    std::vector<uint16_t> base(size_t(n_chunk)*n_scored*nv);
+    const bool base_ok = probe_decode(ctx, tokens, n_ctx, n_chunk, params.n_batch, [&](int c, const float * logits) {
+        parallel_for(n_scored, workers, [&](int i) {
+            log_softmax(n_vocab, logits + size_t(i)*n_vocab, base.data() + (size_t(c)*n_scored + i)*nv, tokens[size_t(c)*n_ctx + first + i + 1]);
+        });
+    });
+
+    if (!base_ok) { return false; }
+
+    auto mean_and_uncertainty = [] (double sum, double sum2, size_t count) {
+        if (count < 1) { return std::make_pair(0., 0.); }
+        double f = sum / count;
+        double df = (sum2 / count) - (f * f);
+        df = df > 0 && count > 10 ? sqrt(df / (count - 1)) : 0.;
+
+        return std::make_pair(f, df);
+    };
+
+    // mean KL divergence from the baseline and its uncertainty summed in token order
+    std::vector<double> kld(size_t(n_chunk) * n_scored);
+    auto score = [&](std::pair<double, double> & kl_div) {
+        const bool ok = probe_decode(ctx, tokens, n_ctx, n_chunk, params.n_batch, [&](int c, const float * logits) {
+            parallel_for(n_scored, workers, [&](int i) {
+                kld[size_t(c)*n_scored + i] = kl_divergence(n_vocab, logits + size_t(i)*n_vocab, base.data() + (size_t(c)*n_scored + i)*nv);
+            });
+        });
+
+        if (!ok) { return false; }
+
+        double sum  = 0.0;
+        double sum2 = 0.0;
+        for (const double v : kld) {
+            sum  += v;
+            sum2 += v*v;
+        }
+
+        kl_div = mean_and_uncertainty(sum, sum2, kld.size());
+        return true;
+    };
+
+    // the unmodified model against its base, before and after the tensors
+    std::pair<double, double> floor_start;
+    if (!score(floor_start)) { return false; }
+    LOG_INF("%s: floor %.6e +- %.6e over %zu tokens\n",
+        __func__, floor_start.first, floor_start.second, kld.size());
+
+    // the tensors of the model file(s) in file order
+    std::vector<std::string> paths = { params.model.path };
+    {
+        const gguf_init_params gp = { /*.no_alloc =*/ true, /*.ctx =*/ nullptr };
+        gguf_context_ptr gguf(gguf_init_from_file(params.model.path.c_str(), gp));
+        if (!gguf) {
+            LOG_ERR("%s: failed to read %s\n", __func__, params.model.path.c_str());
+            return false;
+        }
+
+        const int64_t split_key = gguf_find_key(gguf.get(), "split.count");
+        const int n_split = split_key >= 0 && gguf_get_kv_type(gguf.get(), split_key) == GGUF_TYPE_UINT16 ? gguf_get_val_u16(gguf.get(), split_key) : 1;
+        if (n_split > 1) {
+            std::vector<char> prefix(params.model.path.size() + 1);
+            if (!llama_split_prefix(prefix.data(), prefix.size(), params.model.path.c_str(), 0, n_split)) {
+                LOG_ERR("%s: %s is not the first of %d splits\n", __func__, params.model.path.c_str(), n_split);
+                return false;
+            }
+
+            paths.clear();
+            for (int i = 0; i < n_split; ++i) {
+                std::vector<char> path(params.model.path.size() + 32);
+                llama_split_path(path.data(), path.size(), prefix.data(), i, n_split);
+                paths.emplace_back(path.data());
+            }
+        }
+    }
+
+    const llama_model_quantize_params qparams = llama_model_quantize_default_params();
+    std::unique_ptr<quantize_state_impl, decltype(&llama_quant_free)> qs(llama_quant_init(model, &qparams), llama_quant_free);
+
+    const auto & mstats = g_collector.get_mstats();
+    const int32_t n_layer = llama_model_n_layer(model);
+    const bool has_nextn = llama_model_n_layer_nextn(model) > 0;
+
+    std::vector<uint8_t> src;
+    std::vector<uint8_t> quantized;
+    std::vector<uint8_t> degraded;
+    std::vector<float>   f32;
+    std::vector<float>   weights;
+
+    for (const auto & path : paths) {
+        ggml_context * ctx_meta = nullptr;
+        const gguf_init_params gp = { /*.no_alloc =*/ true, /*.ctx =*/ &ctx_meta };
+        gguf_context_ptr gguf(gguf_init_from_file(path.c_str(), gp));
+        ggml_context_ptr meta(ctx_meta);
+        std::ifstream fin(path, std::ios::binary);
+        if (!gguf || !fin) {
+            LOG_ERR("%s: failed to read %s\n", __func__, path.c_str());
+            return false;
+        }
+
+        for (int64_t ti = 0; ti < gguf_get_n_tensors(gguf.get()); ++ti) {
+            const std::string name = gguf_get_tensor_name(gguf.get(), ti);
+            const ggml_tensor * mt = ggml_get_tensor(meta.get(), name.c_str());
+            if (ggml_n_dims(mt) < 2 || ggml_n_dims(mt) > 3 || !llama_quant_tensor_allows_quantization(qs.get(), mt)) { continue; }
+
+            int blk = -1;
+            if (name.find(".nextn.") != std::string::npos || (has_nextn && sscanf(name.c_str(), "blk.%d.", &blk) == 1 && blk >= n_layer)) {
+                LOG_INF("%s: skipping %s, a NextN tensor\n", __func__, name.c_str());
+                continue;
+            }
+
+            const std::vector<ggml_tensor *> copies = llama_model_get_tensors(model, name.c_str());
+            if (copies.empty()) {
+                LOG_INF("%s: skipping %s, the model does not load it\n", __func__, name.c_str());
+                continue;
+            }
+
+            const ggml_type src_type = mt->type;
+            if (src_type != GGML_TYPE_F32 && src_type != GGML_TYPE_F16 && src_type != GGML_TYPE_BF16) {
+                LOG_INF("%s: skipping %s, its type %s is not F32, F16 or BF16\n", __func__, name.c_str(), ggml_type_name(src_type));
+                continue;
+            }
+
+            const ggml_type type = llama_quant_compatible_type(mt, GGML_TYPE_Q2_K);
+            if (type == GGML_TYPE_F16) {
+                LOG_INF("%s: skipping %s, its rows fit no quantized type\n", __func__, name.c_str());
+                continue;
+            }
+
+            const size_t nbytes = ggml_nbytes(mt);
+            for (const ggml_tensor * c : copies) {
+                if (c->type != src_type || ggml_nbytes(c) != nbytes) {
+                    LOG_ERR("%s: the model's %s differs from the file's\n", __func__, name.c_str());
+                    return false;
+                }
+            }
+
+            src.resize(nbytes);
+            fin.seekg(gguf_get_data_offset(gguf.get()) + gguf_get_tensor_offset(gguf.get(), ti));
+            if (!fin.read((char *) src.data(), nbytes)) {
+                LOG_ERR("%s: failed to read %s from %s\n", __func__, name.c_str(), path.c_str());
+                return false;
+            }
+
+            const int64_t n_per_row = mt->ne[0];
+            const int64_t n_elements = ggml_nelements(mt);
+            f32.resize(n_elements);
+            if (src_type == GGML_TYPE_F32) {
+                memcpy(f32.data(), src.data(), nbytes);
+            } else if (src_type == GGML_TYPE_F16) {
+                ggml_fp16_to_fp32_row((const ggml_fp16_t *) src.data(), f32.data(), n_elements);
+            } else {
+                ggml_bf16_to_fp32_row((const ggml_bf16_t *) src.data(), f32.data(), n_elements);
+            }
+
+            // the weights llama-quantize reads from the saved imatrix: sum over count per expert, 1 for an expert with no count
+            const float * imatrix = nullptr;
+            const auto it = mstats.find(name);
+            if (it != mstats.end() && !it->second.counts.empty() && !it->second.values.empty()) {
+                const Stats & e = it->second;
+                const size_t ncounts = e.counts.size();
+                const size_t ne0 = e.values.size() / ncounts;
+                weights.assign(e.values.size(), 0.0f);
+                for (size_t j = 0; j < ncounts; ++j) {
+                    const float count = (float) e.counts[j];
+                    for (size_t i = 0; i < ne0; ++i) {
+                        weights[j*ne0 + i] = count > 0.0f ? e.values[j*ne0 + i] / count : 1;
+                    }
+                }
+
+                if (weights.size() == size_t(mt->ne[0]*mt->ne[2]*mt->ne[3])) {
+                    imatrix = weights.data();
+                } else if (name != "token_embd.weight" && name != "per_layer_token_embd.weight") {
+                    LOG_ERR("%s: imatrix size %zu is different from tensor size %" PRId64 " for %s\n",
+                        __func__, weights.size(), mt->ne[0]*mt->ne[2]*mt->ne[3], name.c_str());
+
+                    return false;
+                }
+            }
+
+            // rows in parallel, each expert with its own imatrix slice
+            const int64_t rows_per_expert = mt->ne[1];
+            const int64_t n_expert = mt->ne[2];
+            const int64_t rows_per_job = 64;
+            const int64_t jobs_per_expert = (rows_per_expert + rows_per_job - 1) / rows_per_job;
+            quantized.resize(ggml_row_size(type, n_per_row) * ggml_nrows(mt));
+            parallel_for((int) (n_expert*jobs_per_expert), workers, [&](int job) {
+                const int64_t ex = job / jobs_per_expert;
+                const int64_t r0 = (job % jobs_per_expert) * rows_per_job;
+                const int64_t nr = std::min(rows_per_job, rows_per_expert - r0);
+                ggml_quantize_chunk(type, f32.data(), quantized.data(), (ex*rows_per_expert + r0)*n_per_row, nr, n_per_row, imatrix ? imatrix + ex*n_per_row : nullptr);
+            });
+
+            uint64_t hash = 0xcbf29ce484222325ull; // FNV-1a
+            for (const uint8_t b : quantized) { hash = (hash ^ b) * 0x100000001b3ull; }
+            LOG_DBG("%s: %s %s bytes fnv1a64 %016" PRIx64 ", %zu copies\n", __func__, name.c_str(), ggml_type_name(type), hash, copies.size());
+
+            ggml_get_type_traits(type)->to_float(quantized.data(), f32.data(), n_elements);
+            degraded.resize(nbytes);
+            if (src_type == GGML_TYPE_F32) {
+                memcpy(degraded.data(), f32.data(), nbytes);
+            } else if (src_type == GGML_TYPE_F16) {
+                ggml_fp32_to_fp16_row(f32.data(), (ggml_fp16_t *) degraded.data(), n_elements);
+            } else {
+                ggml_fp32_to_bf16_row(f32.data(), (ggml_bf16_t *) degraded.data(), n_elements);
+            }
+
+            for (ggml_tensor * c : copies) { ggml_backend_tensor_set(c, degraded.data(), 0, nbytes); }
+            std::pair<double, double> kl_div;
+            const bool ok = score(kl_div);
+            for (ggml_tensor * c : copies) { ggml_backend_tensor_set(c, src.data(), 0, nbytes); }
+            if (!ok) { return false; }
+
+            result.rows.push_back({ name, ggml_type_name(type), kl_div.first, kl_div.second, (uint32_t) kld.size() });
+            LOG_INF("%s: [%4zu] %-40s %-6s dkl %.6e +- %.6e\n", __func__, result.rows.size(), name.c_str(), ggml_type_name(type), kl_div.first, kl_div.second);
+        }
+    }
+
+    std::pair<double, double> floor_end;
+    if (!score(floor_end)) { return false; }
+    if (memcmp(&floor_start.first, &floor_end.first, sizeof(double)) != 0 || memcmp(&floor_start.second, &floor_end.second, sizeof(double)) != 0) {
+        LOG_ERR("%s: the floor moved from %.17g to %.17g, a tensor was not restored\n", __func__, floor_start.first, floor_end.first);
+        return false;
+    }
+
+    LOG_INF("%s: %zu tensors probed, the floor is unchanged\n", __func__, result.rows.size());
+
+    result.chunk_size  = n_ctx;
+    result.chunk_count = n_chunk;
+    result.dataset     = params.prompt_file;
+
+    return true;
+}
+
 static bool show_statistics(const common_params & params) {
     constexpr auto fnan = std::numeric_limits<float>::quiet_NaN();
     g_collector.set_params(params);
@@ -1812,6 +2289,21 @@ static bool show_statistics(const common_params & params) {
         }
     }
 
+    const probe_result & probe = g_collector.get_loaded_probe();
+    if (!probe.rows.empty()) {
+        std::vector<common_imatrix_probe> rows = probe.rows;
+        std::stable_sort(rows.begin(), rows.end(), [](const common_imatrix_probe & a, const common_imatrix_probe & b) {
+            return (std::isnan(a.dkl) ? -INFINITY : a.dkl) > (std::isnan(b.dkl) ? -INFINITY : b.dkl);
+        });
+
+        printf("\nDegrade-one dKL for %s (%zu tensors, %d chunks of %d tokens)\n\n", params.in_files[0].c_str(), rows.size(), probe.chunk_count, probe.chunk_size);
+        printf("%-*s%s%-8s%s%14s%14s%8s\n", w_nam, "Tensor", sep, "Type", sep, "dKL", "SE", "Tokens");
+        printf("%s\n", std::string(w_nam + 8 + 2 * strlen(sep) + 36, '-').c_str());
+        for (const auto & r : rows) {
+            printf("%-*s%s%-8s%s%14.6e%14.6e%8u\n", w_nam, label_fmt(r.tensor, w_nam).c_str(), sep, r.type.c_str(), sep, r.dkl, r.dkl_se, r.tokens);
+        }
+    }
+
     printf("\n");
     return true;
 }
@@ -1871,6 +2363,42 @@ int main(int argc, char ** argv) {
         params.n_batch = std::min(params.n_batch, n_kv);
     }
 
+    // the probe runs after collection, or on a single --in-file without collection
+    const bool probe_only = params.dkl_probe && !params.in_files.empty();
+    if (params.dkl_probe) {
+        std::error_code ec;
+        if (params.imat_dat > 0) {
+            LOG_ERR("%s: --dkl-probe needs the GGUF output format\n", __func__);
+            return 1;
+        }
+        if (params.in_files.size() > 1) {
+            LOG_ERR("%s: --dkl-probe takes at most one --in-file\n", __func__);
+            return 1;
+        }
+        if (params.prompt.empty()) {
+            LOG_ERR("%s: --dkl-probe needs a data file (-f) to score\n", __func__);
+            return 1;
+        }
+        if (params.n_probe_chunks < 1) {
+            LOG_ERR("%s: --probe-chunks must be at least 1\n", __func__);
+            return 1;
+        }
+        if (probe_only && std::filesystem::equivalent(params.in_files[0], params.out_file, ec)) {
+            LOG_ERR("%s: --dkl-probe would overwrite its --in-file '%s', set another output with -o\n", __func__, params.out_file.c_str());
+            return 1;
+        }
+
+        // the probe writes the weights, so they must be resident and writable
+        if (params.load_mode != LLAMA_LOAD_MODE_NONE && params.load_mode != LLAMA_LOAD_MODE_AUTO) {
+            LOG_WRN("%s: --dkl-probe loads the model without mmap, ignoring --load-mode\n", __func__);
+        }
+        if (params.lazy_mode != LLAMA_LAZY_MODE_OFF && params.lazy_mode != LLAMA_LAZY_MODE_AUTO) {
+            LOG_WRN("%s: --dkl-probe keeps every tensor resident, ignoring --lazy-mode\n", __func__);
+        }
+        params.load_mode = LLAMA_LOAD_MODE_NONE;
+        params.lazy_mode = LLAMA_LAZY_MODE_OFF;
+    }
+
     g_collector.set_params(params);
 
     for (const auto & in_file : params.in_files) {
@@ -1879,6 +2407,11 @@ int main(int argc, char ** argv) {
             LOG_ERR("%s : failed to load %s\n", __func__, in_file.c_str());
             return 1;
         }
+    }
+
+    if (!g_collector.get_loaded_probe().rows.empty()) {
+        LOG_WRN("%s: dropping the %zu probe rows of the input, only a probing run writes probe rows\n",
+            __func__, g_collector.get_loaded_probe().rows.size());
     }
 
     if (params.prompt.empty()) {
@@ -1959,7 +2492,7 @@ int main(int argc, char ** argv) {
 
     // pass the callback to the backend scheduler
     // it will be executed for each node during the graph computation
-    params.cb_eval = ik_collect_imatrix;
+    params.cb_eval = probe_only ? nullptr : ik_collect_imatrix;
     params.cb_eval_user_data = NULL;
     params.warmup = false;
 
@@ -1999,7 +2532,7 @@ int main(int argc, char ** argv) {
 
     std::unique_ptr<nextn_collector> nextn;
 
-    if (params.load_mtp) {
+    if (params.load_mtp && !probe_only) {
         llama_model * model_src = use_draft ? model_draft.get() : model;
         const std::string & path_src = use_draft ? params.speculative.draft.mparams.path : params.model.path;
         const char * flag_src = use_draft ? "'-md'" : "'--nextn'";
@@ -2035,14 +2568,38 @@ int main(int argc, char ** argv) {
         LOG_INF("%s\n", common_params_get_system_info(params).c_str());
     }
 
-    if (!compute_imatrix(ctx, params, n_ctx, nextn.get())) { return 1; }
+    if (!probe_only && !compute_imatrix(ctx, params, n_ctx, nextn.get())) { return 1; }
 
-    g_collector.save_imatrix();
+    bool probe_ok = true;
+    if (params.dkl_probe) {
+        // after collection, a second context without the collection callback
+        llama_context_ptr ctx_probe;
+        llama_context * pctx = ctx;
+        if (!probe_only) {
+            auto cparams = common_context_params_to_llama(params);
+            cparams.cb_eval = nullptr;
+            cparams.cb_eval_user_data = nullptr;
+            ctx_probe.reset(llama_init_from_model(model, cparams));
+            if (!ctx_probe) {
+                LOG_ERR("%s: failed to create the probe context\n", __func__);
+                return 1;
+            }
+
+            pctx = ctx_probe.get();
+        }
+
+        probe_result probe;
+        probe_ok = probe_tensors(pctx, params, n_ctx, probe);
+        if (probe_ok) { g_collector.set_probe(std::move(probe)); }
+    }
+
+    // a failed probe still saves what was collected, without probe rows
+    if (probe_ok || !probe_only) { g_collector.save_imatrix(); }
 
     LOG("\n");
     llama_perf_context_print(ctx);
 
     llama_backend_free();
 
-    return 0;
+    return probe_ok ? 0 : 1;
 }
