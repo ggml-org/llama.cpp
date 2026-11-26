@@ -10570,10 +10570,17 @@ struct ggml_sycl_p2p_pending_t {
 };
 static ggml_sycl_p2p_pending_t g_sycl_p2p_pending[64];   // by device id; written by the all-reduce, taken by the device's next graph
 static std::atomic<int>        g_sycl_p2p_pending_n{ 0 };
-static std::atomic<uint64_t>   g_sycl_p2p_addfuse_fused{ 0 }, g_sycl_p2p_addfuse_plain{ 0 };
+static std::atomic<uint64_t>   g_sycl_p2p_addfuse_fused{ 0 }, g_sycl_p2p_addfuse_plain{ 0 }, g_sycl_p2p_addfuse_inplace{ 0 };
 
 static bool ggml_sycl_tp_p2p_addfuse() {
     static const bool v = [] { const char * e = getenv("GGML_SYCL_TP_P2P_ADDFUSE"); return e && atoi(e) != 0; }();
+    return v;
+}
+
+// GGML_SYCL_TP_P2P_K2=1: with two other cards, add kernels without the loop over a pointer table: the two partials are
+// named and added in the same order ((own + first) + second), with reassociation switched off in the kernel
+static bool ggml_sycl_tp_p2p_k2() {
+    static const bool v = [] { const char * e = getenv("GGML_SYCL_TP_P2P_K2"); return e && atoi(e) != 0; }();
     return v;
 }
 
@@ -10587,7 +10594,47 @@ static void ggml_sycl_p2p_pending_run(ggml_sycl_p2p_pending_t & p, float * h, co
     const auto    op    = p.op;
     const int     no    = p.no;
     const int64_t nelem = p.nelem;
-    if (h == nullptr) {
+    if (no == 2 && ggml_sycl_tp_p2p_k2()) {
+        const sycl::half * a = (const sycl::half *) op[0];
+        const sycl::half * b = (const sycl::half *) op[1];
+        if (h == nullptr) {
+            q->parallel_for(sycl::range<1>(nelem), [=](sycl::id<1> idx) {
+#pragma clang fp reassociate(off)
+                float own = o[idx];
+                own       = own > 65504.0f ? 65504.0f : (own < -65504.0f ? -65504.0f : own);
+                float acc = (float) (sycl::half) own;
+                acc       = acc + (float) a[idx];
+                acc       = acc + (float) b[idx];
+                o[idx]    = acc;
+            });
+            g_sycl_p2p_addfuse_plain.fetch_add(1, std::memory_order_relaxed);
+        } else if (h == o) {
+            q->parallel_for(sycl::range<1>(nelem), [=](sycl::id<1> idx) {
+#pragma clang fp reassociate(off)
+                float own = o[idx];
+                own       = own > 65504.0f ? 65504.0f : (own < -65504.0f ? -65504.0f : own);
+                float acc = (float) (sycl::half) own;
+                acc       = acc + (float) a[idx];
+                acc       = acc + (float) b[idx];
+                o[idx]    = acc + r[idx];
+            });
+            g_sycl_p2p_addfuse_fused.fetch_add(1, std::memory_order_relaxed);
+            g_sycl_p2p_addfuse_inplace.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            q->parallel_for(sycl::range<1>(nelem), [=](sycl::id<1> idx) {
+#pragma clang fp reassociate(off)
+                float own = o[idx];
+                own       = own > 65504.0f ? 65504.0f : (own < -65504.0f ? -65504.0f : own);
+                float acc = (float) (sycl::half) own;
+                acc       = acc + (float) a[idx];
+                acc       = acc + (float) b[idx];
+                const float rv = r[idx];
+                o[idx] = acc;
+                h[idx] = acc + rv;
+            });
+            g_sycl_p2p_addfuse_fused.fetch_add(1, std::memory_order_relaxed);
+        }
+    } else if (h == nullptr) {
         q->parallel_for(sycl::range<1>(nelem), [=](sycl::id<1> idx) {
             float own = o[idx];
             own       = own > 65504.0f ? 65504.0f : (own < -65504.0f ? -65504.0f : own);
@@ -10610,6 +10657,7 @@ static void ggml_sycl_p2p_pending_run(ggml_sycl_p2p_pending_t & p, float * h, co
             o[idx] = acc + r[idx];
         });
         g_sycl_p2p_addfuse_fused.fetch_add(1, std::memory_order_relaxed);
+        g_sycl_p2p_addfuse_inplace.fetch_add(1, std::memory_order_relaxed);
     } else {
         q->parallel_for(sycl::range<1>(nelem), [=](sycl::id<1> idx) {
             float own = o[idx];
@@ -10631,8 +10679,8 @@ static void ggml_sycl_p2p_pending_run(ggml_sycl_p2p_pending_t & p, float * h, co
     g_sycl_p2p_pending_n.fetch_sub(1, std::memory_order_release);
     const uint64_t nf = g_sycl_p2p_addfuse_fused.load(std::memory_order_relaxed), np = g_sycl_p2p_addfuse_plain.load(std::memory_order_relaxed);
     if ((nf + np) % 15000 == 3000) {
-        fprintf(stderr, "[sycl-tp] p2p addfuse: %llu ring adds fused with the next ADD, %llu submitted alone\n", (unsigned long long) nf,
-                (unsigned long long) np);
+        fprintf(stderr, "[sycl-tp] p2p addfuse: %llu ring adds fused with the next ADD (%llu of them written in place of the combined tensor), %llu submitted alone\n",
+                (unsigned long long) nf, (unsigned long long) g_sycl_p2p_addfuse_inplace.load(std::memory_order_relaxed), (unsigned long long) np);
     }
 }
 
@@ -13687,6 +13735,16 @@ static int64_t ggml_sycl_tp_p2p_min() {
     return v;
 }
 
+// arc/combine-fixed: GGML_SYCL_TP_P2P_NOFLUSH=<mask>. The ring's events are created with signal and wait scope HOST,
+// which asks the driver to flush caches at every signal of, and wait on, such an event. Bit 1: the add-done events get no
+// scope (they only order commands: the next push into a card's slots waits for that card's add; nothing reads data on
+// the strength of them). Bit 2: the copy-done events too (DIAGNOSTIC: these gate reads of data another card wrote).
+// Bit 4: the events only the STATS sampler uses.
+static int ggml_sycl_tp_p2p_noflush() {
+    static const int v = [] { const char * e = getenv("GGML_SYCL_TP_P2P_NOFLUSH"); return e ? atoi(e) : 0; }();
+    return v;
+}
+
 static bool ggml_sycl_comm_p2p_init(ggml_backend_sycl_comm_context * comm) {
     const size_t n = comm->backends.size();
     std::vector<ze_device_handle_t> zdev(n);
@@ -13778,6 +13836,20 @@ static bool ggml_sycl_comm_p2p_init(ggml_backend_sycl_comm_context * comm) {
         ed.index  = (uint32_t) k;
         ed.signal = ZE_EVENT_SCOPE_FLAG_HOST;
         ed.wait   = ZE_EVENT_SCOPE_FLAG_HOST;
+        {
+            // kinds: [0, n-1) compute-list copies, [n-1, 2n-2) copy-engine copies (without BCS: free, the first is the
+            // sampler's segment-done), 2n-2 convert-done (without BCS: sampler only), 2n-1 add-done
+            const size_t kind = (k % per) / n;
+            const int    nf   = ggml_sycl_tp_p2p_noflush();
+            const bool   bcs  = comm->p2p_bcs_pct > 0;
+            const bool   none = kind == 2 * n - 1 ? (nf & 1) != 0
+                              : kind < n - 1 ? (nf & 2) != 0
+                              : bcs ? (kind < 2 * n - 2 && (nf & 2) != 0) : (nf & 4) != 0;
+            if (none) {
+                ed.signal = 0;
+                ed.wait   = 0;
+            }
+        }
         if (zeEventCreate(comm->p2p_pool, &ed, &comm->p2p_ev[k]) != ZE_RESULT_SUCCESS) {
             return false;
         }
@@ -13786,6 +13858,9 @@ static bool ggml_sycl_comm_p2p_init(ggml_backend_sycl_comm_context * comm) {
     comm->p2p_buf.assign(n, nullptr);
     fprintf(stderr, "[sycl-tp] all-reduce: P2P one-way ring of peer pushes for tensors >= %lld bytes (%zu event sets), %zu GPUs\n",
             (long long) ggml_sycl_tp_p2p_min(), K, n);
+    if (ggml_sycl_tp_p2p_noflush() != 0) {
+        fprintf(stderr, "[sycl-tp] p2p: event scopes dropped, mask %d (1 add-done, 2 copy-done, 4 sampler)\n", ggml_sycl_tp_p2p_noflush());
+    }
     return true;
 }
 
@@ -14134,6 +14209,17 @@ static bool ggml_sycl_comm_p2p_ovl_init(ggml_backend_sycl_comm_context * comm) {
         ed.index  = (uint32_t) k;
         ed.signal = ZE_EVENT_SCOPE_FLAG_HOST;
         ed.wait   = ZE_EVENT_SCOPE_FLAG_HOST;
+        {
+            // kinds: [0, C) convert-done (the copy engine reads what the compute engine wrote: scope kept), then the
+            // copy-done kinds, n * C add-done, n * C + 1 segment-done (sampler)
+            const size_t kind = (k % o.per) / n;
+            const int    nf   = ggml_sycl_tp_p2p_noflush();
+            const bool   none = kind == n * o.C ? (nf & 1) != 0 : kind == n * o.C + 1 ? (nf & 4) != 0 : (kind >= o.C && (nf & 2) != 0);
+            if (none) {
+                ed.signal = 0;
+                ed.wait   = 0;
+            }
+        }
         if (zeEventCreate(o.pool, &ed, &o.ev[k]) != ZE_RESULT_SUCCESS) {
             return false;
         }
@@ -14279,6 +14365,32 @@ static bool ggml_sycl_comm_p2p_ovl(ggml_backend_sycl_comm_context * comm, struct
         for (size_t j = 0; j < n; ++j) {
             if (j != i) {
                 op[no++] = (const sycl::half *) slot(i, j);
+            }
+        }
+        {
+            // GGML_SYCL_TP_P2P_ADDFUSE: one whole add, left to this card's next graph (see ggml_sycl_p2p_pending_t); it
+            // waits for the last chunk of every copy into this card and of the card's own copies (each copy list is in order)
+            ggml_backend_sycl_context * bctx = (ggml_backend_sycl_context *) comm->backends[i]->context;
+            if (ggml_sycl_tp_p2p_addfuse() && 2 * (n - 1) <= 8 && bctx->device >= 0 && bctx->device < 64 && !sycl_worker_enabled() &&
+                !ggml_sycl_graph_cache_enabled() && !g_ggml_sycl_enable_graph && !g_sycl_p2p_pending[bctx->device].valid) {
+                ggml_sycl_p2p_pending_t & pd = g_sycl_p2p_pending[bctx->device];
+                pd.ctx = bctx;
+                pd.cl  = comm->p2p_cl[i];
+                pd.nw  = 0;
+                for (size_t s = 0; s + 1 < n; ++s) {
+                    pd.w[pd.nw++] = ev(k, KCP + s * o.C + C - 1, pi);
+                    pd.w[pd.nw++] = ev(k, KCP + s * o.C + C - 1, i);
+                }
+                pd.done = ev(k, KAD, i);
+                pd.o    = (float *) tensors[i]->data;
+                for (int x = 0; x < no; ++x) {
+                    pd.op[x] = (const uint8_t *) op[x];
+                }
+                pd.no    = no;
+                pd.nelem = nelem;
+                pd.valid = true;
+                g_sycl_p2p_pending_n.fetch_add(1, std::memory_order_release);
+                continue;
             }
         }
         for (size_t c = 0; c < C; ++c) {
@@ -14663,6 +14775,18 @@ static bool ggml_sycl_comm_allreduce_p2p(ggml_backend_sycl_comm_context * comm, 
         }
         if (p2p_exp == 4 || p2p_exp == 5) {
             // speed probe: no add kernel
+        } else if (f16 && !own16 && no == 2 && ggml_sycl_tp_p2p_k2()) {
+            const sycl::half * a = (const sycl::half *) op[0];
+            const sycl::half * b = (const sycl::half *) op[1];
+            q[i]->parallel_for(sycl::range<1>(nelem), [=](sycl::id<1> idx) {
+#pragma clang fp reassociate(off)
+                float own = o[idx];
+                own       = own > 65504.0f ? 65504.0f : (own < -65504.0f ? -65504.0f : own);
+                float acc = (float) (sycl::half) own;
+                acc       = acc + (float) a[idx];
+                acc       = acc + (float) b[idx];
+                o[idx]    = acc;
+            });
         } else if (own16) {
             // arc/combine-fixed: the send slot holds this card's partial clamped and rounded to f16 by the convert
             // kernel, i.e. the value the kernel below recomputes from the f32 tensor
