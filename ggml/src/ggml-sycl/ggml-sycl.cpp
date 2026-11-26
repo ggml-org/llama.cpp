@@ -112,6 +112,12 @@ int g_ggml_sycl_dev_debug = 0;
 int g_ggml_sycl_enable_optimize = 1;
 int g_ggml_sycl_enable_graph = 0;
 std::atomic<uint64_t> g_ggml_sycl_graph_epoch{0};
+// arc/boundary (GGML_META_EPOCH_HOLD, set by the tensor-split backend through "ggml_backend_graph_epoch_hold"): while
+// held, the segments of one prompt graph share one epoch, so the per-graph caches keyed by it survive the segments
+static std::atomic<int> g_ggml_sycl_graph_epoch_hold{0};
+static void ggml_backend_sycl_graph_epoch_hold(int hold) {
+    g_ggml_sycl_graph_epoch_hold.store(hold, std::memory_order_release);
+}
 int g_ggml_sycl_enable_dnn = 1;
 int g_ggml_sycl_fa_onednn = 1;
 int g_ggml_sycl_fa_onednn_max_kv = 0;
@@ -10761,7 +10767,9 @@ static void ggml_sycl_p2p_pending_flush_all() {
 static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * sycl_ctx, ggml_cgraph * cgraph) {
     // MERGE (unified/main): this head is the 27B line's (graph epoch, GGML_SYCL_OP_TIMING); the structs it uses are
     // defined above, before sycl_qsa_pool_match. The Flash Next line's head follows.
-    g_ggml_sycl_graph_epoch.fetch_add(1, std::memory_order_relaxed);  // fattn.cpp: KV window cache
+    if (g_ggml_sycl_graph_epoch_hold.load(std::memory_order_acquire) == 0) {
+        g_ggml_sycl_graph_epoch.fetch_add(1, std::memory_order_relaxed);  // fattn.cpp: KV window cache
+    }
     bool time_this_graph = false;
     if (ggml_sycl_op_timing_mode()) {
         for (int i = 0; i < cgraph->n_nodes; i++) {
@@ -16384,6 +16392,9 @@ static void *ggml_backend_sycl_reg_get_proc_address(ggml_backend_reg_t reg, cons
     }
     if (strcmp(name, "ggml_backend_comm_free") == 0) {
         return (void *)ggml_backend_sycl_comm_free;
+    }
+    if (strcmp(name, "ggml_backend_graph_epoch_hold") == 0) {
+        return (void *)ggml_backend_sycl_graph_epoch_hold;
     }
     if (strcmp(name, "ggml_backend_comm_allreduce_tensor") == 0) {
         return (void *)ggml_backend_sycl_comm_allreduce_tensor;

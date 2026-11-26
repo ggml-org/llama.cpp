@@ -107,6 +107,8 @@ extern "C" {
     //
 
     GGML_API bool ggml_backend_is_meta       (ggml_backend_t backend);
+    // arc/boundary: plan a graph now; the graph_compute call that follows with the same graph finds the plan
+    GGML_API void ggml_backend_meta_preplan(ggml_backend_t meta_backend, struct ggml_cgraph * cgraph);
     GGML_API bool ggml_backend_buffer_is_meta(ggml_backend_buffer_t buf);
     GGML_API bool ggml_backend_buft_is_meta  (ggml_backend_buffer_type_t buft);
 

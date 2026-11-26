@@ -2114,6 +2114,17 @@ static bool ggml_sched_ordered(ggml_backend_t backend) {
     return ggml_sched_ordered_env() && ggml_backend_dev_type(ggml_backend_get_device(backend)) != GGML_BACKEND_DEVICE_TYPE_CPU;
 }
 
+// arc/boundary (26 Nov 2026): GGML_SCHED_INPUT_NOSYNC=1 (unset = off): no host wait for the split backend before the
+// user inputs of a split are copied to it. The wait is there because the copy overwrites memory the previous graph
+// may still read; it is not needed for a backend that takes a snapshot of the host data when the copy is called and
+// runs the device write on the same in-order queue as its kernels (the SYCL upload staging does both: the write is
+// queued behind the previous graph, and a staging slot is only reused after its own write is done). Without the wait
+// the next graph's inputs, plan and first segments are queued while the cards still compute the previous graph.
+static bool ggml_sched_input_nosync(ggml_backend_t backend) {
+    static const bool on = [] { const char * e = getenv("GGML_SCHED_INPUT_NOSYNC"); return e && atoi(e) != 0; }();
+    return on && ggml_backend_dev_type(ggml_backend_get_device(backend)) != GGML_BACKEND_DEVICE_TYPE_CPU;
+}
+
 static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
     bool backend_ids_changed = false;
     for (int i = 0; i < sched->graph.n_nodes; i++) {
@@ -2230,11 +2241,13 @@ static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
         } else if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
             { static int n_ = 0; if (getenv("GGML_SCHED_WHY") && n_++ < 6) fprintf(stderr, "[sched] sync site 3 split %d of %d (backend %d)\n", split_id, sched->n_splits, split_backend_id); }
             ggml_backend_event_synchronize(sched->events[split_backend_id][sched->cur_copy]);
-        } else if (!g_sched_split_synced) {
+        } else if (!g_sched_split_synced && !ggml_sched_input_nosync(split_backend)) {
             { static int n_ = 0; if (getenv("GGML_SCHED_WHY") && n_++ < 6) fprintf(stderr, "[sched] sync site 4 split %d of %d (backend %d)\n", split_id, sched->n_splits, split_backend_id); }
             ggml_backend_synchronize(split_backend);
         }
+        ggml_trace("iw1", split_backend_id, 0);   // arc/boundary: waited for the split backend (or not)
         ggml_backend_tensor_copy(input, input_cpy);
+        ggml_trace("iu1", (int64_t) ggml_nbytes(input), strstr(input->name, "mask") != NULL ? 1 : 0);
         return;
     }
 
@@ -2260,6 +2273,17 @@ static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
             ggml_backend_tensor_set_async(split_backend, input_cpy, input->data, 0, ggml_nbytes(input));
             return;
         }
+    }
+
+    // arc/boundary: GGML_SCHED_INPUT_NOSYNC=1: the result of a host (CPU) split is copied like a user input: the
+    // backend takes a snapshot of the host data now and queues the device write behind what it already runs
+    if (ggml_sched_input_nosync(split_backend) && input_backend != NULL && input->buffer != NULL &&
+        sched->events[split_backend_id][sched->cur_copy] == NULL && !ggml_backend_sched_is_host_weight(input) &&
+        ggml_backend_dev_type(ggml_backend_get_device(input_backend)) == GGML_BACKEND_DEVICE_TYPE_CPU &&
+        ggml_backend_buffer_is_host(input->buffer)) {
+        ggml_backend_tensor_copy(input, input_cpy);
+        ggml_trace("hu1", (int64_t) ggml_nbytes(input), 0);
+        return;
     }
 
     // wait for the split backend to finish using the input before overwriting it
@@ -2298,6 +2322,7 @@ static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
         }
         ggml_backend_tensor_copy(input, input_cpy);
     }
+    ggml_trace("hu1", (int64_t) ggml_nbytes(input), 1);   // arc/boundary trace
 }
 
 // the inputs of the next split that are computed on the backend of this split before it, and copied to host memory,
@@ -2510,6 +2535,14 @@ static enum ggml_status ggml_backend_sched_compute_split_one(ggml_backend_sched_
         }
 
         ggml_trace("cp0", split_backend_id, split->n_inputs);
+        // arc/boundary: GGML_META_PREPLAN=1 (unset = off): the tensor-split backend plans this split's graph before
+        // the input copies (which may wait for the cards), so that the first segment follows the last copy at once
+        {
+            static const bool preplan = [] { const char * e = getenv("GGML_META_PREPLAN"); return e && atoi(e) != 0; }();
+            if (preplan && !sched->callback_eval && ggml_backend_is_meta(split_backend)) {
+                ggml_backend_meta_preplan(split_backend, &split->graph);
+            }
+        }
         const int64_t t_copy0 = timing ? ggml_time_us() : 0;
         // copy the input tensors to the split backend
         // the weights in host memory are copied last, so that the copy callback can read the other inputs of the split
@@ -2540,7 +2573,10 @@ static enum ggml_status ggml_backend_sched_compute_split_one(ggml_backend_sched_
                 g_sched_ran_ahead = true;
             } else {
                 ggml_trace("os0", split_backend_id, split->n_inputs);
-                ggml_backend_synchronize(split_backend);
+                if (!ggml_sched_input_nosync(split_backend)) {
+                    ggml_backend_synchronize(split_backend);
+                }
+                ggml_trace("os1", split_backend_id, split->n_inputs);
             }
             g_sched_split_synced = true;
         }

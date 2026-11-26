@@ -1962,6 +1962,9 @@ struct ggml_backend_meta_context {
     // optional (arc/combine-overlap): shown the sub-graphs that follow an all-reduce, right before that all-reduce
     typedef void (*comm_next_t)(void * comm_ctx, struct ggml_cgraph ** cgraphs, int n_ahead);
     comm_next_t                          comm_next      = nullptr;
+    bool plan_only = false;            // arc/boundary: graph_compute returns after planning (ggml_backend_meta_preplan)
+    typedef void (*epoch_hold_t)(int hold);
+    epoch_hold_t epoch_hold = nullptr; // arc/boundary: GGML_META_EPOCH_HOLD
 
     ggml_backend_meta_context(ggml_backend_dev_t meta_dev, const char * params) {
         const size_t n_devs = ggml_backend_meta_dev_n_devs(meta_dev);
@@ -1999,6 +2002,9 @@ struct ggml_backend_meta_context {
             comm_next = (comm_next_t)
                 ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(
                     ggml_backend_get_device(simple_backends[0])), "ggml_backend_comm_allreduce_next");
+            epoch_hold = (epoch_hold_t)
+                ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(
+                    ggml_backend_get_device(simple_backends[0])), "ggml_backend_graph_epoch_hold");
         }
     }
 
@@ -2598,12 +2604,27 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
         return GGML_STATUS_SUCCESS;
     };
 
+    // arc/boundary trace (GGML_TRACE): planned; a = columns of the first segment's result, b = 1 when re-planned
+    const int64_t bt_cols = backend_ctx->n_subgraphs > 0
+        ? backend_ctx->backend_configs[0].cgraphs[0].cgraph_main->nodes[backend_ctx->backend_configs[0].cgraphs[0].cgraph_main->n_nodes - 1]->ne[1]
+        : 0;
+    ggml_trace("mp1", bt_cols, needs_rebuild ? 1 : 0);
+    if (backend_ctx->plan_only) {
+        return GGML_STATUS_SUCCESS;
+    }
+    // arc/boundary: GGML_META_EPOCH_HOLD=1 (unset = off): the backend's graph epoch (the key of its per-graph caches,
+    // e.g. the attention mask probes) is advanced by the first segment of a prompt graph only, not by every segment
+    static const bool epoch_hold_on = [] { const char * e = getenv("GGML_META_EPOCH_HOLD"); return e && atoi(e) != 0; }();
+    const bool epoch_hold = epoch_hold_on && backend_ctx->epoch_hold != nullptr && bt_cols >= 256;
 
     const bool par_submit = n_backends > 1 && ggml_meta_par_submit();
     if (par_submit) {
         g_meta_par_pool.ensure(n_backends - 1);
     }
     for (size_t i = 0; i < backend_ctx->n_subgraphs; i++) {
+        if (epoch_hold && i <= 1) {
+            backend_ctx->epoch_hold((int) i);
+        }
         if (n_backends > 1 && i < backend_ctx->n_subgraphs - 1 && backend_ctx->comm_ctx && backend_ctx->comm_prepare) {
             // fa27-up16: announce the all-reduce that follows this segment, so the backend can have the segment's
             // last kernel write its partial result where the reduction reads it
@@ -2647,6 +2668,9 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
         }
         }
 
+        if (i == 0) {
+            ggml_trace("ms0", bt_cols, 0);
+        }
         if (n_backends > 1 && i < backend_ctx->n_subgraphs - 1) {
             bool backend_allreduce_success = false;
             if (backend_ctx->comm_ctx) {
@@ -2680,7 +2704,23 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
             }
         }
     }
+    if (epoch_hold) {
+        backend_ctx->epoch_hold(0);
+    }
+    ggml_trace("ms1", bt_cols, 0);
     return GGML_STATUS_SUCCESS;
+}
+
+// arc/boundary: plan a graph without submitting it; graph_compute with the same graph (same uid) then finds the plan
+void ggml_backend_meta_preplan(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
+    GGML_ASSERT(ggml_backend_is_meta(backend));
+    ggml_backend_meta_context * backend_ctx = (ggml_backend_meta_context *) backend->context;
+    if (cgraph->uid == 0 || cgraph->uid == backend_ctx->uid) {
+        return;
+    }
+    backend_ctx->plan_only = true;
+    ggml_backend_meta_graph_compute(backend, cgraph);
+    backend_ctx->plan_only = false;
 }
 
 static const ggml_backend_i ggml_backend_meta_i = {
