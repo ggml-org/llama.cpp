@@ -1301,8 +1301,7 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
             }
             if (!same) {
                 if (g_meta_ss_n[4]++ < 20) {
-                    GGML_LOG_WARN("[meta] GGML_META_SS_KEEP=2: cached split state of %s (%s, assume_sync %d) differs from a fresh one: axis %d / %d, segments %u / %u
-",
+                    GGML_LOG_WARN("[meta] GGML_META_SS_KEEP=2: cached split state of %s (%s, assume_sync %d) differs from a fresh one: axis %d / %d, segments %u / %u\n",
                                   tensor->name, ggml_op_name(tensor->op), (int) assume_sync, (int) cached.axis, (int) fresh.axis,
                                   cached.n_segments, fresh.n_segments);
                 }
