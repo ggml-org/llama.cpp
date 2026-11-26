@@ -3818,6 +3818,8 @@ static bool ggml_sycl_tp_ovl_match(const ggml_tensor * dst, const float * dst_dd
                                    ggml_sycl_tp_ovl_plan * plan);
 static void ggml_sycl_tp_ovl_chunk(const ggml_sycl_tp_ovl_plan & plan, int c, int phase);
 static int64_t ggml_sycl_tp_ovl_col(int64_t ncols, int c, int chunks);
+static const sycl::half * ggml_sycl_tp_predq_take(int device, const void * src0, ggml_type type, size_t ne,
+                                                  std::unique_ptr<ggml_sycl_pool_alloc<sycl::half>> & hold);
 
 inline void ggml_sycl_op_mul_mat_sycl(
     ggml_backend_sycl_context & ctx,
@@ -3942,7 +3944,12 @@ inline void ggml_sycl_op_mul_mat_sycl(
                 : src1_as_f16.get();
 
         ggml_sycl_pool_alloc<sycl::half> src0_as_f16(ctx.pool());
-        if (src0->type != GGML_TYPE_F16) {
+        // arc/combine-overlap: weights dequantized during the previous all-reduce (GGML_SYCL_TP_P2P_OVL)
+        std::unique_ptr<ggml_sycl_pool_alloc<sycl::half>> src0_pre;
+        const sycl::half * src0_pre_ptr = src0->type != GGML_TYPE_F16
+                ? ggml_sycl_tp_predq_take(ctx.device, src0_dd_i, src0->type, (size_t) (row_diff * ne00), src0_pre)
+                : nullptr;
+        if (src0->type != GGML_TYPE_F16 && src0_pre_ptr == nullptr) {
             scope_op_debug_print scope_dbg_print(__func__, "/to_fp16_sycl", dst, /*num_src=*/2,
                                                  " : converting src0 to fp16");
             const to_fp16_sycl_t to_fp16_sycl = ggml_get_to_fp16_sycl(src0->type, dst);
@@ -3953,7 +3960,7 @@ inline void ggml_sycl_op_mul_mat_sycl(
         }
         const sycl::half *src0_ptr = src0->type == GGML_TYPE_F16
                                          ? (const sycl::half *)src0_dd_i
-                                         : src0_as_f16.get();
+                                         : (src0_pre_ptr != nullptr ? src0_pre_ptr : src0_as_f16.get());
 
 #if GGML_SYCL_DNNL
         if (g_ggml_sycl_enable_dnn && ggml_sycl_dnnl_has_optimized_gemm(ggml_sycl_get_device())) {
@@ -12552,6 +12559,8 @@ struct ggml_backend_sycl_comm_context {
     std::vector<uint8_t>                  ovl_used;
     std::vector<ze_command_list_handle_t> ovl_bcs;         // per device: copy-engine immediate list
     uint64_t                              ovl_n_calls = 0, ovl_n_late = 0, ovl_n_other = 0;
+    uint64_t                              ovl_gen = 0, ovl_pre_n = 0, ovl_pre_stale = 0;
+    std::vector<ggml_cgraph *>            ovl_next;        // the sub-graphs that follow the coming all-reduce
 
     void free_hostev() {
         if (hev_host) {
@@ -13964,15 +13973,51 @@ static bool ggml_sycl_comm_allreduce_p2p(ggml_backend_sycl_comm_context * comm, 
 // Zero events only. Each card's chunk commands are appended by the thread that submits that card's segment
 // (GGML_META_PAR_SUBMIT) and touch only that card's lists; event sets are chosen and reset here, on the main thread,
 // before the segment is submitted.
-// GGML_SYCL_TP_P2P_OVL_MINCOLS=<n> (default 257): narrower batches take the plain ring.
+// GGML_SYCL_TP_P2P_OVL=1: no chunking; the whole partial goes to the ring on the copy-engine lists at the all-reduce call
+// (any op may end the segment). In every mode the all-reduce call then puts work that does not depend on the sum on
+// the compute lists BEFORE the add: the f16 dequantization of the weights of the next segment's first GEMM-route
+// matmuls (the meta backend passes the next sub-graphs through ggml_backend_comm_allreduce_next). The matmul finds the
+// dequantized weights by pointer and skips its own conversion: same kernels, same data, only the order changes, so
+// the ring's hops run while the cards do work they had to do anyway. GGML_SYCL_TP_P2P_OVL_PRE=<MiB> (default 32; 0 =
+// off): weights are dequantized ahead until that many MiB of f16 (at most 3 matrices, none above 128 MiB).
+// GGML_SYCL_TP_P2P_OVL_MINCOLS=<n> (default 257): narrower batches take the plain ring (chunked modes only).
 // GGML_SYCL_TP_P2P_OVL_DIAG=1: chunk the GEMM but reduce with the plain ring (cost of the chunking alone).
 static int ggml_sycl_tp_ovl_chunks() {
     static const int v = [] {
         const char * e = getenv("GGML_SYCL_TP_P2P_OVL");
         const int    c = e ? atoi(e) : 0;
-        return c < 2 ? 0 : (c > 8 ? 8 : c);
+        return c < 1 ? 0 : (c > 8 ? 8 : c);
     }();
     return v;
+}
+
+struct ggml_sycl_tp_predq_entry {
+    const void *                                      src0 = nullptr;   // the weight data the matmul will pass
+    ggml_type                                         type = GGML_TYPE_COUNT;
+    size_t                                            ne   = 0;
+    uint64_t                                          gen  = 0;
+    std::unique_ptr<ggml_sycl_pool_alloc<sycl::half>> buf;
+};
+static std::vector<ggml_sycl_tp_predq_entry> g_sycl_tp_predq[GGML_SYCL_MAX_DEVICES];
+static std::atomic<uint64_t>                 g_sycl_tp_predq_hits{ 0 };
+
+// the f16 GEMM route asks for weights that were dequantized during the previous all-reduce; the caller keeps `hold`
+// alive as long as it would keep its own conversion buffer
+static const sycl::half * ggml_sycl_tp_predq_take(int device, const void * src0, ggml_type type, size_t ne,
+                                                  std::unique_ptr<ggml_sycl_pool_alloc<sycl::half>> & hold) {
+    if (device < 0 || device >= GGML_SYCL_MAX_DEVICES) {
+        return nullptr;
+    }
+    auto & cache = g_sycl_tp_predq[device];
+    for (size_t i = 0; i < cache.size(); ++i) {
+        if (cache[i].src0 == src0 && cache[i].type == type && cache[i].ne == ne) {
+            hold = std::move(cache[i].buf);
+            cache.erase(cache.begin() + i);
+            g_sycl_tp_predq_hits.fetch_add(1, std::memory_order_relaxed);
+            return hold->get();
+        }
+    }
+    return nullptr;
 }
 
 // first column of chunk c (c == chunks: one past the last). Equal chunks unless GGML_SYCL_TP_P2P_OVL_SPLIT=<p0,p1,..>
@@ -14203,7 +14248,19 @@ static bool ggml_sycl_comm_ovl_prepare(ggml_backend_sycl_comm_context * comm, st
         GGML_ABORT("[sycl-tp] ovl: a prepared all-reduce was never run");
     }
     g.n.store(0, std::memory_order_release);
+    // dequantized-ahead weights were meant for the segment after the all-reduce that made them: drop older ones
+    ++comm->ovl_gen;
+    for (auto * b : comm->backends) {
+        auto & cache = g_sycl_tp_predq[((ggml_backend_sycl_context *) b->context)->device];
+        for (size_t i = cache.size(); i-- > 0;) {
+            if (cache[i].gen + 1 < comm->ovl_gen) {
+                cache.erase(cache.begin() + i);
+                ++comm->ovl_pre_stale;
+            }
+        }
+    }
     const int     C       = ggml_sycl_tp_ovl_chunks();
+    const bool    chunked = C >= 2;
     const int64_t p2p_min = ggml_sycl_tp_p2p_min();
     static const bool    tp_events = [] { const char * e = getenv("GGML_SYCL_TP_EVENTS"); return e && atoi(e) != 0; }();
     static const bool    diag      = [] { const char * e = getenv("GGML_SYCL_TP_P2P_OVL_DIAG"); return e && atoi(e) != 0; }();
@@ -14226,8 +14283,9 @@ static bool ggml_sycl_comm_ovl_prepare(ggml_backend_sycl_comm_context * comm, st
             return false;
         }
     }
-    const int64_t rows = tensors[0]->ne[0], ncols = tensors[0]->ne[1];
-    if (tensors[0]->ne[2] != 1 || tensors[0]->ne[3] != 1 || ncols < mincols || ncols < 16 * C) {
+    // unchunked: one "chunk" of all elements, no matmul will match it
+    const int64_t rows = chunked ? tensors[0]->ne[0] : nelem, ncols = chunked ? tensors[0]->ne[1] : 1;
+    if (chunked && (tensors[0]->ne[2] != 1 || tensors[0]->ne[3] != 1 || ncols < mincols || ncols < 16 * C)) {
         return false;
     }
     for (int c = 0; c < C; ++c) {
@@ -14235,7 +14293,7 @@ static bool ggml_sycl_comm_ovl_prepare(ggml_backend_sycl_comm_context * comm, st
             return false;   // an empty chunk
         }
     }
-    for (size_t i = 0; i < n; ++i) {
+    for (size_t i = 0; chunked && i < n; ++i) {
         if (tensors[i]->op != GGML_OP_MUL_MAT || tensors[i]->ne[0] != rows || tensors[i]->ne[1] != ncols) {
             if (comm->ovl_n_other++ == 0) {
                 fprintf(stderr, "[sycl-tp] ovl: a large all-reduce does not end in a 2D MUL_MAT (%s, op %s): plain ring for those\n",
@@ -14257,7 +14315,7 @@ static bool ggml_sycl_comm_ovl_prepare(ggml_backend_sycl_comm_context * comm, st
         g.ncols  = ncols;
         g.n.store((int) n, std::memory_order_release);
     };
-    if (diag) {
+    if (diag && chunked) {
         announce(false);
         return false;
     }
@@ -14366,6 +14424,71 @@ static bool ggml_sycl_comm_ovl_prepare(ggml_backend_sycl_comm_context * comm, st
     return true;
 }
 
+// meta backend, before each all-reduce: the per-card sub-graphs that will be submitted after it
+static void ggml_backend_sycl_comm_allreduce_next(void * comm_ctx_v, struct ggml_cgraph ** cgraphs) {
+    if (comm_ctx_v == nullptr || ggml_sycl_tp_ovl_chunks() == 0) {
+        return;
+    }
+    auto * comm = static_cast<ggml_backend_sycl_comm_context *>(comm_ctx_v);
+    comm->ovl_next.assign(cgraphs, cgraphs + comm->backends.size());
+}
+
+// main thread, inside the all-reduce call, after the partials were handed to the ring and before the adds: dequantize
+// the weights of the next segment's first GEMM-route matmuls on every card's compute list
+static void ggml_sycl_comm_ovl_predequant(ggml_backend_sycl_comm_context * comm) {
+    static const int64_t pre_bytes = [] { const char * e = getenv("GGML_SYCL_TP_P2P_OVL_PRE"); return (int64_t) (e ? atoll(e) : 32) << 20; }();
+    static const bool    gemm_f16  = [] { const char * e = getenv("GGML_SYCL_GEMM_F16"); return e && atoi(e) != 0; }();
+    const size_t n = comm->backends.size();
+    if (pre_bytes > 0 && gemm_f16 && comm->ovl_next.size() == n) {
+        for (size_t j = 0; j < n; ++j) {
+            ggml_backend_sycl_context * cj    = (ggml_backend_sycl_context *) comm->backends[j]->context;
+            auto &                      cache = g_sycl_tp_predq[cj->device];
+            ggml_cgraph *               cg    = comm->ovl_next[j];
+            int64_t                     total = 0;
+            for (int i = 0; cg != nullptr && i < cg->n_nodes && i < 64 && cache.size() < 3 && total < pre_bytes; ++i) {
+                ggml_tensor * node = cg->nodes[i];
+                if (node->op != GGML_OP_MUL_MAT || (node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+                    continue;
+                }
+                const ggml_tensor * src0 = node->src[0];
+                const ggml_tensor * src1 = node->src[1];
+                // the conditions under which ggml_sycl_mul_mat takes the dequantize-to-f16 + GEMM route for this node
+                if (src0 == nullptr || src1 == nullptr || !ggml_is_quantized(src0->type) || !ggml_is_contiguous(src0) ||
+                    src0->ne[2] != 1 || src0->ne[3] != 1 || src0->data == nullptr || node->type != GGML_TYPE_F32 ||
+                    src1->type != GGML_TYPE_F32 || src1->ne[1] < 257 || src1->ne[2] != 1 || src1->ne[3] != 1 ||
+                    ggml_backend_buffer_is_sycl_split(src0->buffer)) {
+                    continue;
+                }
+                const size_t ne = (size_t) (src0->ne[0] * src0->ne[1]);
+                if (ne == 0 || ne * sizeof(sycl::half) > ((size_t) 128 << 20)) {
+                    continue;
+                }
+                bool have = false;
+                for (auto & e : cache) {
+                    have = have || e.src0 == src0->data;
+                }
+                if (have) {
+                    continue;
+                }
+                ggml_sycl_tp_predq_entry e;
+                e.src0 = src0->data;
+                e.type = src0->type;
+                e.ne   = ne;
+                e.gen  = comm->ovl_gen;
+                e.buf  = std::make_unique<ggml_sycl_pool_alloc<sycl::half>>(cj->pool());
+                e.buf->alloc(ne);
+                const to_fp16_sycl_t to_fp16_sycl = ggml_get_to_fp16_sycl(src0->type, node);
+                GGML_ASSERT(to_fp16_sycl != nullptr);
+                to_fp16_sycl(src0->data, e.buf->get(), ne, cj->stream());
+                total += (int64_t) (ne * sizeof(sycl::half));
+                cache.push_back(std::move(e));
+                ++comm->ovl_pre_n;
+            }
+        }
+    }
+    comm->ovl_next.clear();
+}
+
 // main thread, after every card's segment has been submitted: the all-reduce of the prepared tensors
 static bool ggml_sycl_comm_ovl_finish(ggml_backend_sycl_comm_context * comm, struct ggml_tensor ** tensors) {
     auto &    g  = g_sycl_tp_ovl;
@@ -14405,6 +14528,7 @@ static bool ggml_sycl_comm_ovl_finish(ggml_backend_sycl_comm_context * comm, str
             GGML_ABORT("[sycl-tp] ovl: card %zu streamed %d of %zu chunks", j, sent, C);
         }
     }
+    ggml_sycl_comm_ovl_predequant(comm);
     const size_t sb    = comm->p2p_slot_bytes;
     const int64_t nelem = g.rows * g.ncols;
     const bool    f16   = g.f16;
@@ -14459,8 +14583,11 @@ static bool ggml_sycl_comm_ovl_finish(ggml_backend_sycl_comm_context * comm, str
     comm->ovl_n_late += late ? 1 : 0;
     const uint64_t nc = ++comm->ovl_n_calls;
     if (nc == 512 || nc % 65536 == 0) {
-        fprintf(stderr, "[sycl-tp] ovl: %llu all-reduces streamed (%llu of them after the matmul, not overlapped), %llu large ones on the plain ring (not a MUL_MAT)\n",
-                (unsigned long long) nc, (unsigned long long) comm->ovl_n_late, (unsigned long long) comm->ovl_n_other);
+        fprintf(stderr, "[sycl-tp] ovl: %llu all-reduces on the copy-engine ring (%llu handed over at the all-reduce call), %llu large ones on the plain ring (not a MUL_MAT); "
+                "weights dequantized ahead %llu, used %llu, dropped unused %llu\n",
+                (unsigned long long) nc, (unsigned long long) comm->ovl_n_late, (unsigned long long) comm->ovl_n_other,
+                (unsigned long long) comm->ovl_pre_n, (unsigned long long) g_sycl_tp_predq_hits.load(),
+                (unsigned long long) comm->ovl_pre_stale);
     }
     return true;
 }
@@ -15222,6 +15349,9 @@ static void *ggml_backend_sycl_reg_get_proc_address(ggml_backend_reg_t reg, cons
     }
     if (strcmp(name, "ggml_backend_comm_allreduce_tensor") == 0) {
         return (void *)ggml_backend_sycl_comm_allreduce_tensor;
+    }
+    if (strcmp(name, "ggml_backend_comm_allreduce_next") == 0) {
+        return (void *)ggml_backend_sycl_comm_allreduce_next;
     }
     if (strcmp(name, "ggml_backend_comm_allreduce_prepare") == 0) {
         return (void *)ggml_backend_sycl_comm_allreduce_prepare;
