@@ -6,9 +6,6 @@
 #include "ggml-openvino/openvino/utils.h"
 #include "input_model.h"
 #include "recurrent_replay_fusion.h"
-#ifdef GGML_OPENVINO_HAS_CACHE_UPDATE
-#include "recurrent_cache_fusion.h"
-#endif
 #include "pass/mark_decompression_convert_constant_folding.h"
 #include "pass/mark_dequantization_subgraph.h"
 #include "pass_registry/pipeline.h"
@@ -76,11 +73,8 @@ std::shared_ptr<ov::op::v0::Parameter> create_parameter(const std::string & name
 
 std::shared_ptr<ov::Node> create_extra_input(const std::string & name, const ModelExtraInputInfo & input_info) {
     if (input_info.is_parameter) {
-        ov::PartialShape shape = input_info.parameter_shape.rank().is_static() ? input_info.parameter_shape : ov::PartialShape(input_info.shape);
-        // One SET_ROWS emits min(tokens, snapshot capacity) windows on each batch.
-        if (name.compare(0, 11, "rs_windows_") == 0) {
-            shape[2] = ov::Dimension::dynamic();
-        }
+        const auto shape = input_info.parameter_shape.rank().is_static() ? input_info.parameter_shape :
+                                                                          ov::PartialShape(input_info.shape);
         auto param_node = std::make_shared<ov::op::v0::Parameter>(input_info.type, shape);
         param_node->set_friendly_name(name);
         param_node->output(0).get_tensor().set_names({name});
@@ -304,9 +298,6 @@ std::shared_ptr<Model> TranslateSession::translate_graph(const frontend::InputMo
         }
     }
 
-#ifdef GGML_OPENVINO_HAS_CACHE_UPDATE
-    RecurrentCacheFusion recurrent_fusion(ggml_model_decoder, tensor_map);
-#endif
     RecurrentReplayFusion replay_fusion(ggml_model_decoder, tensor_map);
     auto translate_node = [&](const std::shared_ptr<GgmlDecoder> & decoder, int node_idx) {
         auto operation_type = decoder->get_op_type(node_idx);
@@ -328,11 +319,7 @@ std::shared_ptr<Model> TranslateSession::translate_graph(const frontend::InputMo
         FRONT_END_OP_CONVERSION_CHECK(it != m_translator_map.end(), "Translation for operation type ", operation_type,
                                       " is not implemented.");
         NodeContext node_context(decoder, tensor_map, node_idx);
-        ov::OutputVector converted_outputs;
-#ifdef GGML_OPENVINO_HAS_CACHE_UPDATE
-        converted_outputs = recurrent_fusion.translate(node_idx, node_context);
-#endif
-        if (converted_outputs.empty()) converted_outputs = replay_fusion.translate(node_idx, node_context);
+        auto converted_outputs = replay_fusion.translate(node_idx, node_context);
         if (converted_outputs.empty()) {
             converted_outputs = it->second(node_context);
         }
@@ -398,12 +385,6 @@ std::shared_ptr<Model> TranslateSession::translate_graph(const frontend::InputMo
     const auto actual_decoder = std::dynamic_pointer_cast<GgmlOvDecoder>(ggml_model_decoder);
     for (const auto & updated : replay_fusion.updated_banks()) (*tensor_map)[updated.first] = updated.second;
     for (const auto & name : ggml_model_decoder->get_model_output_names()) {
-#ifdef GGML_OPENVINO_HAS_CACHE_UPDATE
-        if (recurrent_fusion.is_inplace_output(name)) {
-            // The fused kernel updates the bound cache input; no cache Result is needed.
-            continue;
-        }
-#endif
         FRONT_END_GENERAL_CHECK(tensor_map->find(name) != tensor_map->end(),
                                 "Output name not found in tensor map: ", name);
         if (const auto bank = replay_fusion.updated_banks().find(name);
