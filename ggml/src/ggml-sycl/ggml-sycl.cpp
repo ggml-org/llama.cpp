@@ -12548,7 +12548,8 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
             if (ggml_get_op_params_i32(op, 8) != 0) {
                 return false;
             }
-            return true;
+            // the kernel handles f32 and (arc/prompt-attn) f16, same type in and out
+            return op->type == op->src[0]->type && (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16);
         case GGML_OP_LEAKY_RELU:
         case GGML_OP_TIMESTEP_EMBEDDING:
         case GGML_OP_RWKV_WKV6:

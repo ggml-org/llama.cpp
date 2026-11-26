@@ -13,8 +13,9 @@
 //#include "common.hpp"
 #include "pad.hpp"
 
-static void pad_f32(const float * src, size_t s00, size_t s01, size_t s02, size_t s03,
-                    float * dst,
+template <typename T>
+static void pad_f32(const T * src, size_t s00, size_t s01, size_t s02, size_t s03,
+                    T * dst,
                     const int lp0, const int rp0, const int lp1, const int rp1,
                     const int lp2, const int rp2, const int lp3, const int rp3,
                     const int ne0, const int ne1, const int ne2, const int ne3,
@@ -42,12 +43,13 @@ static void pad_f32(const float * src, size_t s00, size_t s01, size_t s02, size_
 
         dst[dst_idx] = src[src_idx];
     } else {
-        dst[dst_idx] = 0.0f;
+        dst[dst_idx] = (T) 0.0f;
     }
 }
 
-static void pad_f32_sycl(const float * src, size_t s00, size_t s01, size_t s02, size_t s03,
-                         float * dst, const int lp0, const int rp0, const int lp1, const int rp1,
+template <typename T>
+static void pad_f32_sycl(const T * src, size_t s00, size_t s01, size_t s02, size_t s03,
+                         T * dst, const int lp0, const int rp0, const int lp1, const int rp1,
                          const int lp2, const int rp2, const int lp3, const int rp3,
                          const int ne0, const int ne1, const int ne2, const int ne3,
                          dpct::queue_ptr stream) {
@@ -64,12 +66,10 @@ static void pad_f32_sycl(const float * src, size_t s00, size_t s01, size_t s02, 
 
 void ggml_sycl_op_pad(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
-    const float * src0_d = (const float *)src0->data;
-    float * dst_d = (float *)dst->data;
     dpct::queue_ptr stream = ctx.stream();
 
-    GGML_ASSERT(src0->type == GGML_TYPE_F32);
-    GGML_ASSERT(dst->type == GGML_TYPE_F32);
+    // arc/prompt-attn: f16 as well (the LLAMA_KQ_MASK_TAIL mask); f32 unchanged
+    GGML_ASSERT(src0->type == dst->type && (dst->type == GGML_TYPE_F32 || dst->type == GGML_TYPE_F16));
 
     const size_t ts = ggml_type_size(src0->type);
     const size_t s00 = src0->nb[0] / ts;
@@ -86,9 +86,15 @@ void ggml_sycl_op_pad(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     const int32_t lp3 = ((const int32_t *)(dst->op_params))[6];
     const int32_t rp3 = ((const int32_t *)(dst->op_params))[7];
 
-    pad_f32_sycl(src0_d, s00, s01, s02, s03, dst_d,
-                 lp0, rp0, lp1, rp1, lp2, rp2, lp3, rp3,
-                 dst->ne[0], dst->ne[1], dst->ne[2], dst->ne[3], stream);
+    if (dst->type == GGML_TYPE_F16) {
+        pad_f32_sycl((const sycl::half *) src0->data, s00, s01, s02, s03, (sycl::half *) dst->data,
+                     lp0, rp0, lp1, rp1, lp2, rp2, lp3, rp3,
+                     dst->ne[0], dst->ne[1], dst->ne[2], dst->ne[3], stream);
+    } else {
+        pad_f32_sycl((const float *) src0->data, s00, s01, s02, s03, (float *) dst->data,
+                     lp0, rp0, lp1, rp1, lp2, rp2, lp3, rp3,
+                     dst->ne[0], dst->ne[1], dst->ne[2], dst->ne[3], stream);
+    }
 }
 
 void ggml_sycl_pad(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {

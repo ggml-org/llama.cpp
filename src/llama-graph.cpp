@@ -81,6 +81,11 @@ static bool can_reuse_attn_mask(
     // the current ubatch uses rows only when rows are enabled and it can split into streams
     const bool use_rows = n_kv_rows > 0 && n_slices > 0;
 
+    // arc/prompt-attn: a tail mask (LLAMA_KQ_MASK_TAIL) belongs to its ubatch's cells: never reused
+    if (attn_mask.col0 != 0) {
+        return false;
+    }
+
     // the previous mask and the current ubatch must agree on the layout
     if (use_rows != (attn_mask.rows != nullptr)) {
         return false;
@@ -102,18 +107,53 @@ static bool can_reuse_attn_mask(
 }
 
 // KQ mask over the cell lists of kv_rows, or over the whole cache if kv_rows is not used
+// arc/prompt-attn: LLAMA_KQ_MASK_TAIL=1 (off by default). For a prompt-size ubatch (>= LLAMA_KQ_MASK_TAIL_MIN_TOKENS,
+// 256) with flash attention, causal, one KV stream: the first mask column not visible to every token of the ubatch,
+// from the cells (llama_kv_cache::get_mask_visible_prefix), rounded down to 256; 0 = keep the full mask.
+static uint32_t llama_kq_mask_tail_col0(const llama_kv_cache_context * mctx, const llama_ubatch & ubatch, const llama_cparams & cparams) {
+    static const int on      = [] { const char * e = getenv("LLAMA_KQ_MASK_TAIL"); return e ? atoi(e) : 0; }();
+    static const int min_tok = [] { const char * e = getenv("LLAMA_KQ_MASK_TAIL_MIN_TOKENS"); return e ? atoi(e) : 256; }();
+    if (!on || !cparams.flash_attn || !cparams.causal_attn || !cparams.kv_unified || (int) ubatch.n_tokens < min_tok ||
+        ubatch.is_pos_2d()) {
+        return 0;
+    }
+    const uint32_t n_kv = mctx->get_n_kv();
+    const uint32_t c0   = mctx->get_mask_visible_prefix(ubatch) / 256 * 256;
+    if (c0 < 1024 || c0 >= n_kv) {
+        return 0;
+    }
+    static int n_log = 0;
+    if (n_log < 3 || (getenv("LLAMA_KQ_MASK_TAIL_LOG") && n_log < 2000)) {
+        n_log++;
+        LLAMA_LOG_INFO("%s: LLAMA_KQ_MASK_TAIL: %u tokens, n_kv %u, mask columns [%u, %u) built and uploaded\n", __func__,
+                       ubatch.n_tokens, n_kv, c0, n_kv);
+    }
+    return c0;
+}
+
 static llm_attn_mask build_attn_inp_attn_mask(
         ggml_context * ctx,
         const llama_kv_cache_context * mctx,
         const llama_ubatch & ubatch,
-        const llama_cparams & cparams) {
+        const llama_cparams & cparams,
+        bool allow_tail = false) {
     llm_attn_mask attn_mask;
 
     attn_mask.n_kv = mctx->get_n_kv();
 
     const uint32_t n_kv_rows = cparams.fused_kv_rows ? mctx->get_n_kv_rows() : 0;
 
-    if (n_kv_rows == 0) {
+    const uint32_t col0 = (n_kv_rows == 0 && allow_tail) ? llama_kq_mask_tail_col0(mctx, ubatch, cparams) : 0;
+
+    if (n_kv_rows == 0 && col0 > 0) {
+        attn_mask.rows = nullptr;
+        attn_mask.raw  = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, attn_mask.n_kv - col0, ubatch.n_tokens, 1, 1);
+        ggml_set_input(attn_mask.raw);
+        ggml_set_name(attn_mask.raw, "attn_inp_kq_mask");
+        attn_mask.dev  = ggml_pad_ext(ctx, attn_mask.raw, (int) col0, 0, 0, 0, 0, 0, 0, 0);
+        ggml_set_name(attn_mask.dev, "attn_kq_mask_full");
+        attn_mask.col0 = col0;
+    } else if (n_kv_rows == 0) {
         attn_mask.rows = nullptr;
         attn_mask.raw = build_attn_inp_kq_mask(ctx, mctx, ubatch, cparams);
     } else {
@@ -3457,7 +3497,8 @@ static std::unique_ptr<llm_graph_input_attn_kv> build_attn_inp_kv_impl(
      const llama_ubatch & ubatch,
     const llama_hparams & hparams,
     const llama_cparams & cparams,
-    const llama_kv_cache_context * mctx_cur) {
+    const llama_kv_cache_context * mctx_cur,
+    bool mask_tail = false) {
 
     auto inp = std::make_unique<llm_graph_input_attn_kv>(hparams, cparams, mctx_cur);
 
@@ -3467,7 +3508,7 @@ static std::unique_ptr<llm_graph_input_attn_kv> build_attn_inp_kv_impl(
         inp->self_k_idxs = mctx_cur->build_input_k_idxs(ctx0, ubatch);
         inp->self_v_idxs = mctx_cur->build_input_v_idxs(ctx0, ubatch);
 
-        inp->self_attn_mask = build_attn_inp_attn_mask(ctx0, mctx_cur, ubatch, cparams);
+        inp->self_attn_mask = build_attn_inp_attn_mask(ctx0, mctx_cur, ubatch, cparams, mask_tail);
     }
 
     inp->self_k_rot = mctx_cur->get_k_rot();
@@ -3580,7 +3621,7 @@ ggml_tensor * llm_graph_context::build_attn(
         v = mctx_cur->get_v(ctx0, il);
     }
 
-    const auto & kq_mask = inp->self_attn_mask.raw;
+    const auto & kq_mask = inp->self_attn_mask.kq();
     const auto & kv_rows = inp->self_attn_mask.rows;
 
     ggml_tensor * cur = build_attn_mha(q, k, v, kq_b, kq_mask, kv_rows, sinks, v_mla, 0, kq_scale, il);
@@ -3670,7 +3711,7 @@ ggml_tensor * llm_graph_context::build_attn(
         ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il));
     }
 
-    const auto & kq_mask = inp->self_attn_mask.raw;
+    const auto & kq_mask = inp->self_attn_mask.kq();
     const auto & kv_rows = inp->self_attn_mask.rows;
 
     ggml_tensor * q = q_cur;
@@ -4535,7 +4576,9 @@ llm_graph_input_mem_hybrid * llm_graph_context::build_inp_mem_hybrid() const {
     const auto * mctx_cur = static_cast<const llama_memory_hybrid_context *>(mctx);
 
     auto inp_rs   = build_rs_inp_impl     (ctx0, ubatch, mctx_cur->get_recr());
-    auto inp_attn = build_attn_inp_kv_impl(ctx0, ubatch, hparams, cparams, mctx_cur->get_attn());
+    // arc/prompt-attn: the mask tail only where the attention reads the mask through build_attn (qwen35 / qwen35moe)
+    const bool mask_tail = model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_QWEN35MOE;
+    auto inp_attn = build_attn_inp_kv_impl(ctx0, ubatch, hparams, cparams, mctx_cur->get_attn(), mask_tail);
 
     auto inp = std::make_unique<llm_graph_input_mem_hybrid>(cparams, std::move(inp_attn), std::move(inp_rs), mctx_cur);
 

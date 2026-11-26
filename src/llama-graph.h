@@ -389,6 +389,14 @@ struct llm_attn_mask {
 
     // fill every token of a sequence with the mask row of its first token (dspark draft blocks)
     bool block_uniform = false;
+
+    // arc/prompt-attn, LLAMA_KQ_MASK_TAIL=1: raw holds only mask columns [col0, n_kv) (filled and uploaded); dev is
+    // raw left-padded with col0 zero columns on the device (every cell before col0 is visible to every token of the
+    // ubatch, decided from the cells). nullptr / 0 = the full mask in raw, as before.
+    ggml_tensor * dev  = nullptr;
+    uint32_t      col0 = 0;
+
+    ggml_tensor * kq() const { return dev ? dev : raw; }
 };
 
 class llm_graph_input_attn_no_cache : public llm_graph_input_i {

@@ -1778,6 +1778,9 @@ struct args_set_input_attn_mask {
 
     // every token of a sequence reuses the mask row of the first one (dspark draft blocks)
     bool block_uniform;
+
+    // arc/prompt-attn (LLAMA_KQ_MASK_TAIL): mask column c is cell c + col0
+    uint32_t col0;
 };
 
 template<typename T, bool causal, bool swa, bool is_2d, bool alibi>
@@ -1884,7 +1887,7 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
                 }
 
                 // cell of the column, negative for padding
-                const int32_t j = rows ? rows[c] : (int32_t) c;
+                const int32_t j = rows ? rows[c] : (int32_t) (c + args.col0);
 
                 if (j < 0 || cells.is_empty(j)) {
                     goto skip;
@@ -2045,12 +2048,28 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
             /*.n_tps            =*/ n_tps,
             /*.rows             =*/ rows,
             /*.block_uniform    =*/ attn_mask.block_uniform,
+            /*.col0             =*/ attn_mask.col0,
         };
+
+        // arc/prompt-attn: LLAMA_MASK_TIMING=1 logs the host time of the mask fill (prompt-size ubatches)
+        static const bool mask_timing = getenv("LLAMA_MASK_TIMING") != nullptr;
+        const int64_t t_mask0 = mask_timing ? ggml_time_us() : 0;
 
         if (dst->type == GGML_TYPE_F16) {
             set_input_attn_mask_impl<ggml_fp16_t>(args, (ggml_fp16_t *) dst->data, causal_attn);
         } else {
             set_input_attn_mask_impl<float>(args, (float *) dst->data, causal_attn);
+        }
+
+        if (mask_timing && n_tokens >= 64) {
+            static int64_t sum_us = 0, n_calls = 0;
+            sum_us += ggml_time_us() - t_mask0;
+            if (++n_calls % 16 == 0) {
+                LLAMA_LOG_INFO("%s: LLAMA_MASK_TIMING: %lld prompt-size fills, mean %.2f ms; last: %u tokens, %lld columns from %u, %.1f MB\n",
+                               __func__, (long long) n_calls, sum_us / 1000.0 / n_calls, n_tokens, (long long) n_kv,
+                               attn_mask.col0, ggml_nbytes(dst) / 1e6);
+                sum_us = 0; n_calls = 0;
+            }
         }
 
         //const int64_t t_end = ggml_time_us();
@@ -3136,6 +3155,46 @@ uint32_t llama_kv_cache_context::get_n_kv() const {
 
 uint32_t llama_kv_cache_context::get_n_kv_rows() const {
     return n_kv_rows;
+}
+
+uint32_t llama_kv_cache_context::get_mask_visible_prefix(const llama_ubatch & ubatch) const {
+    return kv->get_mask_visible_prefix(ubatch, n_kv);
+}
+
+uint32_t llama_kv_cache::get_mask_visible_prefix(const llama_ubatch & ubatch, uint32_t n_kv) const {
+    if (n_stream != 1 || swa_type != LLAMA_SWA_TYPE_NONE || hparams.use_alibi || ubatch.n_tokens == 0) {
+        return 0;
+    }
+    llama_pos pmin[LLAMA_MAX_SEQ];
+    std::fill(pmin, pmin + LLAMA_MAX_SEQ, INT32_MAX);
+    std::vector<llama_seq_id> seqs;
+    for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+        const llama_seq_id s = ubatch.seq_id[i][0];
+        if (pmin[s] == INT32_MAX) {
+            seqs.push_back(s);
+        }
+        pmin[s] = std::min(pmin[s], ubatch.pos[i]);
+    }
+    const auto & cells = v_cells[0];
+    const uint32_t n = std::min<uint32_t>(n_kv, cells.size());
+    uint32_t j = 0;
+    for (; j < n; ++j) {
+        if (cells.is_empty(j)) {
+            break;
+        }
+        const llama_pos p0 = cells.pos_get(j);
+        bool ok = true;
+        for (const llama_seq_id s : seqs) {
+            if (!cells.seq_has(j, s) || p0 >= pmin[s]) {
+                ok = false;
+                break;
+            }
+        }
+        if (!ok) {
+            break;
+        }
+    }
+    return j;
 }
 
 ggml_type llama_kv_cache_context::type_k() const {
