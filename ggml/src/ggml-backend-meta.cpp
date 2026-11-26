@@ -31,6 +31,8 @@ struct ggml_meta_par_worker {
     ggml_backend_t     be = nullptr;
     ggml_cgraph *      cg = nullptr;
     ggml_status        st = GGML_STATUS_SUCCESS;
+    void (*fn)(void *)    = nullptr; // arc/boundary: a job other than a graph submission (set before state = 1)
+    void *             arg = nullptr;
 };
 struct ggml_meta_par_pool {
     std::vector<std::unique_ptr<ggml_meta_par_worker>> w;
@@ -43,7 +45,12 @@ struct ggml_meta_par_pool {
                 for (;;) {
                     const int s = r->state.load(std::memory_order_acquire);
                     if (s == 1) {
-                        r->st = ggml_backend_graph_compute_async(r->be, r->cg);
+                        if (r->fn != nullptr) {
+                            r->fn(r->arg);
+                            r->fn = nullptr;
+                        } else {
+                            r->st = ggml_backend_graph_compute_async(r->be, r->cg);
+                        }
                         r->state.store(0, std::memory_order_release);
                         last = std::chrono::steady_clock::now();
                     } else if (s == 2) {
@@ -70,6 +77,26 @@ struct ggml_meta_par_pool {
     }
 };
 ggml_meta_par_pool g_meta_par_pool;
+
+// arc/boundary (26 Nov 2026): GGML_META_PAR_UPLOAD=<min bytes> (unset or 0 = off): a host write of at least that many
+// bytes into a MIRRORED tensor (the token embedding rows of a prompt batch, the attention mask) goes to the simple
+// buffers in parallel, one pool thread per buffer beyond the first, instead of one buffer after the other. The data
+// written and the queue each write lands on are the same; only the host side runs concurrently (the SYCL upload copies
+// into pinned staging on the calling thread, which is what takes the time).
+size_t ggml_meta_par_upload_min() {
+    static const size_t v = [] { const char * e = getenv("GGML_META_PAR_UPLOAD"); return e ? (size_t) atoll(e) : (size_t) 0; }();
+    return v;
+}
+struct ggml_meta_upload_job {
+    ggml_tensor * t;
+    const void *  data;
+    size_t        offset;
+    size_t        size;
+};
+void ggml_meta_upload_job_run(void * p) {
+    const ggml_meta_upload_job * j = (const ggml_meta_upload_job *) p;
+    ggml_backend_tensor_set(j->t, j->data, j->offset, j->size);
+}
 bool ggml_meta_par_submit() {
     static const bool on = [] { const char * e = getenv("GGML_META_PAR_SUBMIT"); return e && atoi(e) != 0; }();
     return on;
@@ -1652,6 +1679,28 @@ static void ggml_backend_meta_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
             GGML_ASSERT(offset_j == chunk_size_full);
         } break;
         case GGML_BACKEND_SPLIT_AXIS_MIRRORED: {
+            const size_t par_min = ggml_meta_par_upload_min();
+            if (par_min > 0 && size >= par_min && n_bufs > 1 && n_bufs <= 16) {
+                ggml_meta_upload_job jobs[16];
+                g_meta_par_pool.ensure(n_bufs - 1);
+                for (size_t j = 0; j < n_bufs; j++) {
+                    jobs[j] = { ggml_backend_meta_buffer_simple_tensor(tensor, j), data, offset, size };
+                }
+                for (size_t j = 1; j < n_bufs; j++) {
+                    auto & w = *g_meta_par_pool.w[j - 1];
+                    w.arg = &jobs[j];
+                    w.fn  = ggml_meta_upload_job_run;
+                    w.state.store(1, std::memory_order_release);
+                }
+                ggml_meta_upload_job_run(&jobs[0]);
+                for (size_t j = 1; j < n_bufs; j++) {
+                    auto & w = *g_meta_par_pool.w[j - 1];
+                    while (w.state.load(std::memory_order_acquire) != 0) {
+                        std::this_thread::yield();
+                    }
+                }
+                break;
+            }
             for (size_t j = 0; j < n_bufs; j++) {
                 ggml_tensor * simple_tensor = ggml_backend_meta_buffer_simple_tensor(tensor, j);
                 ggml_backend_tensor_set(simple_tensor, data, offset, size);
