@@ -14002,12 +14002,10 @@ static int64_t ggml_sycl_tp_ovl_col(int64_t ncols, int c, int chunks) {
             }
         }
         if ((int) v.size() != C + 1 || sum != 100) {
-            fprintf(stderr, "[sycl-tp] ovl: GGML_SYCL_TP_P2P_OVL_SPLIT ignored (needs %d positive percentages that sum to 100)
-", C);
+            fprintf(stderr, "[sycl-tp] ovl: GGML_SYCL_TP_P2P_OVL_SPLIT ignored (needs %d positive percentages that sum to 100)\n", C);
             v.clear();
         } else {
-            fprintf(stderr, "[sycl-tp] ovl: chunk split %s percent
-", e);
+            fprintf(stderr, "[sycl-tp] ovl: chunk split %s percent\n", e);
         }
         return v;
     }();
