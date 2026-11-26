@@ -194,23 +194,29 @@ struct fa_pgemm_prim {
     dnnl::matmul                 prim;
 };
 
-// C[M x N] (f32, row stride ldc) (+)= A[M x K] (f16, row stride a_rs) . B[K x N] (f16, strides b_sk, b_sn)
+// C[M x N] (f32, row stride ldc) (+)= A[M x K] (f16, row stride a_rs) . B[K x N] (f16, strides b_sk, b_sn);
+// with B > 1 a batch of B such products (batch strides a_bs, b_bs, c_bs)
 static std::shared_ptr<fa_pgemm_prim> fa_pgemm_get(const dnnl::engine & eng, int64_t M, int64_t N, int64_t K, int64_t a_rs,
-                                                   int64_t b_sk, int64_t b_sn, int64_t ldc, bool sum) {
+                                                   int64_t b_sk, int64_t b_sn, int64_t ldc, bool sum, int64_t B = 1,
+                                                   int64_t a_bs = 0, int64_t b_bs = 0, int64_t c_bs = 0) {
     static std::mutex                                                      mx;
     static std::unordered_map<std::string, std::shared_ptr<fa_pgemm_prim>> cache;
-    char key[200];
-    snprintf(key, sizeof(key), "%p|%lld,%lld,%lld|%lld|%lld,%lld|%lld|%d", (void *) eng.get(), (long long) M, (long long) N,
-             (long long) K, (long long) a_rs, (long long) b_sk, (long long) b_sn, (long long) ldc, (int) sum);
+    char key[256];
+    snprintf(key, sizeof(key), "%p|%lld,%lld,%lld|%lld|%lld,%lld|%lld|%d|%lld,%lld,%lld,%lld", (void *) eng.get(), (long long) M,
+             (long long) N, (long long) K, (long long) a_rs, (long long) b_sk, (long long) b_sn, (long long) ldc, (int) sum,
+             (long long) B, (long long) a_bs, (long long) b_bs, (long long) c_bs);
     std::lock_guard<std::mutex> lk(mx);
     auto it = cache.find(key);
     if (it != cache.end()) {
         return it->second;
     }
     using dt = dnnl::memory::data_type;
-    const dnnl::memory::desc a_md({ M, K }, dt::f16, { a_rs, 1 });
-    const dnnl::memory::desc b_md({ K, N }, dt::f16, { b_sk, b_sn });
-    const dnnl::memory::desc c_md({ M, N }, dt::f32, { ldc, 1 });
+    const dnnl::memory::desc a_md = B > 1 ? dnnl::memory::desc({ B, M, K }, dt::f16, { a_bs, a_rs, 1 })
+                                          : dnnl::memory::desc({ M, K }, dt::f16, { a_rs, 1 });
+    const dnnl::memory::desc b_md = B > 1 ? dnnl::memory::desc({ B, K, N }, dt::f16, { b_bs, b_sk, b_sn })
+                                          : dnnl::memory::desc({ K, N }, dt::f16, { b_sk, b_sn });
+    const dnnl::memory::desc c_md = B > 1 ? dnnl::memory::desc({ B, M, N }, dt::f32, { c_bs, ldc, 1 })
+                                          : dnnl::memory::desc({ M, N }, dt::f32, { ldc, 1 });
     dnnl::primitive_attr attr;
     attr.set_scratchpad_mode(dnnl::scratchpad_mode::user);
     attr.set_fpmath_mode(dnnl::fpmath_mode::f16);
@@ -294,14 +300,130 @@ static void fa_pgemm_softmax(dpct::queue_ptr stream, const float * S, sycl::half
     });
 }
 
+// GGML_SYCL_FA_PGEMM_SMX=1: the same tile softmax with 4-wide loads / stores (columns j = 4 * (lane + 16 k) .. +3),
+// sycl::native::exp and a multiply by 1 / scale_div (exact for a power-of-two scale such as 1/16 at head size 256);
+// columns past the last multiple of 64 run the scalar loop. Same per-row algorithm, different exp and summation order.
+static void fa_pgemm_softmax_v(dpct::queue_ptr stream, const float * S, sycl::half * P, int64_t ld, int64_t R, int64_t Tt,
+                               int64_t q, const sycl::half * mask, int64_t mrs, float scale_div, float * Mrow, float * Lrow,
+                               float * O, int64_t d) {
+    constexpr int SG  = 16;
+    constexpr int RPW = 16;
+    const size_t  nwg = (size_t) ((R + RPW - 1) / RPW);
+    const float   inv = 1.0f / scale_div;
+    const int64_t Tv  = Tt / 64 * 64;  // vectorised part
+    stream->parallel_for(sycl::nd_range<1>(sycl::range<1>(nwg * RPW * SG), sycl::range<1>(RPW * SG)),
+                         [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+        const auto    sg   = it.get_sub_group();
+        const int     lane = (int) sg.get_local_id()[0];
+        const int64_t row  = (int64_t) (it.get_global_id(0) / SG);
+        if (row >= R) {
+            return;
+        }
+        const int64_t      t  = row % q;
+        const float *      s  = S + row * ld;
+        const sycl::half * mk = mask + t * mrs;
+        float              mx = -INFINITY;
+        for (int64_t j = 4 * lane; j < Tv; j += 4 * SG) {
+            const sycl::float4 v = *(const sycl::float4 *) (s + j);
+            const sycl::half4  m = *(const sycl::half4 *) (mk + j);
+            mx = sycl::fmax(mx, sycl::fmax(sycl::fmax(v.x() * inv + (float) m.x(), v.y() * inv + (float) m.y()),
+                                           sycl::fmax(v.z() * inv + (float) m.z(), v.w() * inv + (float) m.w())));
+        }
+        for (int64_t j = Tv + lane; j < Tt; j += SG) {
+            mx = sycl::fmax(mx, s[j] * inv + (float) mk[j]);
+        }
+        mx               = sycl::reduce_over_group(sg, mx, sycl::maximum<float>());
+        const float mo   = Mrow[row];
+        const float mn   = sycl::fmax(mo, mx);
+        sycl::half * p   = P + row * ld;
+        float        sum = 0.0f;
+        float        alpha;
+        if (mn == -INFINITY) {
+            for (int64_t j = lane; j < Tt; j += SG) {
+                p[j] = (sycl::half) 0.0f;
+            }
+            alpha = 1.0f;
+        } else {
+            for (int64_t j = 4 * lane; j < Tv; j += 4 * SG) {
+                const sycl::float4 v = *(const sycl::float4 *) (s + j);
+                const sycl::half4  m = *(const sycl::half4 *) (mk + j);
+                const float e0 = sycl::native::exp(v.x() * inv + (float) m.x() - mn);
+                const float e1 = sycl::native::exp(v.y() * inv + (float) m.y() - mn);
+                const float e2 = sycl::native::exp(v.z() * inv + (float) m.z() - mn);
+                const float e3 = sycl::native::exp(v.w() * inv + (float) m.w() - mn);
+                *(sycl::half4 *) (p + j) = sycl::half4((sycl::half) e0, (sycl::half) e1, (sycl::half) e2, (sycl::half) e3);
+                sum += (e0 + e1) + (e2 + e3);
+            }
+            for (int64_t j = Tv + lane; j < Tt; j += SG) {
+                const float e = sycl::native::exp(s[j] * inv + (float) mk[j] - mn);
+                p[j]          = (sycl::half) e;
+                sum += e;
+            }
+            alpha = mo == -INFINITY ? 0.0f : sycl::native::exp(mo - mn);
+        }
+        sum = sycl::reduce_over_group(sg, sum, sycl::plus<float>());
+        if (alpha != 1.0f) {
+            float * o = O + row * d;
+            for (int64_t e = 4 * lane; e + 3 < d; e += 4 * SG) {
+                sycl::float4 v = *(sycl::float4 *) (o + e);
+                *(sycl::float4 *) (o + e) = v * alpha;
+            }
+            for (int64_t e = d / 4 * 4 + lane; e < d; e += SG) {
+                o[e] *= alpha;
+            }
+        }
+        if (lane == 0) {
+            Mrow[row] = mn;
+            Lrow[row] = Lrow[row] * alpha + sum;
+        }
+    });
+}
+
+// GGML_SYCL_FA_PGEMM value (0 off, 1 = per-KV-head loop, 2 = all KV heads of the card in one batched matmul per tile,
+// K / V staged in the cache's own token-major layout [seq][Hkv][d] so the batch strides do not depend on the key count)
+static int fa_pgemm_mode() {
+    static const int on = fa_pgemm_env("GGML_SYCL_FA_PGEMM", 0);
+    return on;
+}
+
+static bool fa_pgemm_shape_ok(const ggml_tensor * dst) {
+    static const int min_q  = fa_pgemm_env("GGML_SYCL_FA_PGEMM_MIN_Q", 256);
+    static const int min_kv = fa_pgemm_env("GGML_SYCL_FA_PGEMM_MIN_KV", 2048);
+    const ggml_tensor * Q    = dst->src[0];
+    const ggml_tensor * K    = dst->src[1];
+    const ggml_tensor * mask = dst->src[3];
+    return Q->ne[1] >= min_q && K->ne[1] >= min_kv && Q->ne[3] == 1 && mask && mask->type == GGML_TYPE_F16 &&
+           mask->ne[1] >= Q->ne[1] && mask->ne[0] >= K->ne[1];
+}
+
+// mode 2: a quantized K / V view whose rows (all KV heads of one token) are contiguous, so one contiguous
+// dequantization gives the dense f16 [seq][Hkv][d] copy
+static bool fa_pgemm_interleaved(const ggml_tensor * dst) {
+    if (fa_pgemm_mode() < 2 || !fa_pgemm_shape_ok(dst)) {
+        return false;
+    }
+    for (int i = 1; i <= 2; ++i) {
+        const ggml_tensor * t = dst->src[i];
+        if (!ggml_is_quantized(t->type) || t->ne[3] != 1 || t->nb[2] != ggml_row_size(t->type, t->ne[0]) ||
+            t->nb[1] != (size_t) t->ne[2] * t->nb[2]) {
+            return false;
+        }
+    }
+    return dst->src[1]->ne[0] == dst->src[2]->ne[0] && dst->src[1]->ne[2] == dst->src[2]->ne[2];
+}
+
 // returns false when the call does not qualify (the caller then runs the oneDNN SDPA as before)
 static bool fa_pgemm(ggml_backend_sycl_context & ctx, ggml_tensor * dst, const sycl::half * Qf, const sycl::half * K_ptr,
                      const sycl::half * V_ptr, const std::array<int64_t, 5> & k_str, const std::array<int64_t, 5> & v_str,
                      float kq_scale, dpct::queue_ptr stream, const dnnl::engine & eng, dnnl::stream & strm) {
-    static const int on     = fa_pgemm_env("GGML_SYCL_FA_PGEMM", 0);
+    const int        on     = fa_pgemm_mode();
     static const int tile   = std::max(16, fa_pgemm_env("GGML_SYCL_FA_PGEMM_TILE", 512) / 16 * 16);
     static const int min_q  = fa_pgemm_env("GGML_SYCL_FA_PGEMM_MIN_Q", 256);
     static const int min_kv = fa_pgemm_env("GGML_SYCL_FA_PGEMM_MIN_KV", 2048);
+    static const int smx    = fa_pgemm_env("GGML_SYCL_FA_PGEMM_SMX", 0);
+    // GGML_SYCL_FA_PGEMM_PROF=1 (diagnostic; needs GGML_SYCL_QUEUE_PROFILING=1): a profiling barrier after each phase,
+    // GPU time per phase summed per call, printed every 32 calls (the barriers themselves cost a little)
+    static const int prof   = fa_pgemm_env("GGML_SYCL_FA_PGEMM_PROF", 0);
     if (!on) {
         return false;
     }
@@ -313,25 +435,33 @@ static bool fa_pgemm(ggml_backend_sycl_context & ctx, ggml_tensor * dst, const s
     const int64_t       Hkv  = K->ne[2];
     const int64_t       H    = Q->ne[2];
     const int64_t       q    = Q->ne[1];
-    if (q < min_q || seq < min_kv || Q->ne[3] != 1 || !mask || mask->type != GGML_TYPE_F16 || mask->ne[1] < q ||
-        mask->ne[0] < seq) {
+    if (!fa_pgemm_shape_ok(dst)) {
         return false;
     }
     static std::atomic<bool> logged{ false };
     if (!logged.exchange(true)) {
-        GGML_LOG_INFO("%s: GGML_SYCL_FA_PGEMM on: key tiles of %d, q >= %d, keys >= %d\n", __func__, tile, min_q, min_kv);
+        fprintf(stderr, "[sycl] %s: GGML_SYCL_FA_PGEMM=%d: key tiles of %d, q >= %d, keys >= %d, softmax %s\n", __func__, on, tile, min_q,
+                      min_kv, smx ? "SMX" : "v1");
     }
     const int64_t rep = H / Hkv;
     const int64_t R   = rep * q;
     const int64_t T   = std::min<int64_t>(tile, seq);
-    ggml_sycl_pool_alloc<float>      S(ctx.pool(), (size_t) R * T);
-    ggml_sycl_pool_alloc<sycl::half> P(ctx.pool(), (size_t) R * T);
+    const int64_t nbat = on >= 2 ? Hkv : 1;  // KV heads per matmul call
+    ggml_sycl_pool_alloc<float>      S(ctx.pool(), (size_t) nbat * R * T);
+    ggml_sycl_pool_alloc<sycl::half> P(ctx.pool(), (size_t) nbat * R * T);
     ggml_sycl_pool_alloc<float>      O(ctx.pool(), (size_t) H * q * d);
     ggml_sycl_pool_alloc<float>      ML(ctx.pool(), (size_t) 2 * H * q);
     float *                          Op = O.get();
     float *                          Mp = ML.get();
     float *                          Lp = Mp + H * q;
     const int64_t                    nr = H * q;
+    std::vector<std::pair<int, sycl::event>> marks;
+    auto mark = [&](int ph) {
+        if (prof) {
+            marks.emplace_back(ph, stream->ext_oneapi_submit_barrier());
+        }
+    };
+    mark(-1);
     stream->memset(Op, 0, (size_t) H * q * d * sizeof(float));
     stream->parallel_for(sycl::range<1>((size_t) nr), [=](sycl::id<1> i) {
         Mp[i] = -INFINITY;
@@ -341,7 +471,24 @@ static bool fa_pgemm(ggml_backend_sycl_context & ctx, ggml_tensor * dst, const s
     const sycl::half * mk        = (const sycl::half *) mask->data;
     const int64_t      mrs       = (int64_t) (mask->nb[1] / sizeof(sycl::half));
     const int64_t      khs = k_str[1], krs = k_str[3], vhs = v_str[1], vrs = v_str[3];
-    for (int64_t g = 0; g < Hkv; ++g) {
+    if (on >= 2) {
+        for (int64_t t0 = 0; t0 < seq; t0 += T) {
+            const int64_t Tt = std::min<int64_t>(T, seq - t0);
+            const auto    g1 = fa_pgemm_get(eng, R, Tt, d, d, 1, krs, T, false, nbat, R * d, khs, R * T);
+            fa_pgemm_run(ctx, eng, strm, *g1, Qf, K_ptr + t0 * krs, S.get());
+            mark(1);
+            if (smx) {
+                fa_pgemm_softmax_v(stream, S.get(), P.get(), T, nbat * R, Tt, q, mk + t0, mrs, scale_div, Mp, Lp, Op, d);
+            } else {
+                fa_pgemm_softmax(stream, S.get(), P.get(), T, nbat * R, Tt, q, mk + t0, mrs, scale_div, Mp, Lp, Op, d);
+            }
+            mark(2);
+            const auto g2 = fa_pgemm_get(eng, R, d, Tt, T, vrs, 1, d, true, nbat, R * T, vhs, R * d);
+            fa_pgemm_run(ctx, eng, strm, *g2, P.get(), V_ptr + t0 * vrs, Op);
+            mark(3);
+        }
+    }
+    for (int64_t g = 0; on < 2 && g < Hkv; ++g) {
         const sycl::half * Qg = Qf + g * R * d;
         const sycl::half * Kg = K_ptr + g * khs;
         const sycl::half * Vg = V_ptr + g * vhs;
@@ -350,9 +497,16 @@ static bool fa_pgemm(ggml_backend_sycl_context & ctx, ggml_tensor * dst, const s
             const int64_t Tt = std::min<int64_t>(T, seq - t0);
             const auto    g1 = fa_pgemm_get(eng, R, Tt, d, d, 1, krs, T, false);
             fa_pgemm_run(ctx, eng, strm, *g1, Qg, Kg + t0 * krs, S.get());
-            fa_pgemm_softmax(stream, S.get(), P.get(), T, R, Tt, q, mk + t0, mrs, scale_div, Mp + g * R, Lp + g * R, Og, d);
+            mark(1);
+            if (smx) {
+                fa_pgemm_softmax_v(stream, S.get(), P.get(), T, R, Tt, q, mk + t0, mrs, scale_div, Mp + g * R, Lp + g * R, Og, d);
+            } else {
+                fa_pgemm_softmax(stream, S.get(), P.get(), T, R, Tt, q, mk + t0, mrs, scale_div, Mp + g * R, Lp + g * R, Og, d);
+            }
+            mark(2);
             const auto g2 = fa_pgemm_get(eng, R, d, Tt, T, vrs, 1, d, true);
             fa_pgemm_run(ctx, eng, strm, *g2, P.get(), Vg + t0 * vrs, Og);
+            mark(3);
         }
     }
     float * out = (float *) dst->data;
@@ -365,6 +519,28 @@ static bool fa_pgemm(ggml_backend_sycl_context & ctx, ggml_tensor * dst, const s
         const float   l   = Lp[r];
         out[e + hq * d + t * d * H] = l > 0.0f ? Op[gid] / l : 0.0f;
     });
+    mark(4);
+    if (prof) {
+        // phase of the interval ending at each mark: 1 = init + GEMM1 (first) / GEMM1, 2 = softmax, 3 = GEMM2, 4 = output
+        static double acc[5] = {};
+        static int    n_calls = 0;
+        uint64_t      prev    = 0;
+        for (auto & m : marks) {
+            m.second.wait();
+            const uint64_t e = m.second.get_profiling_info<sycl::info::event_profiling::command_end>();
+            if (prev && m.first > 0 && e >= prev) {
+                acc[m.first] += (e - prev) / 1e6;
+            }
+            prev = e;
+        }
+        if (++n_calls % 32 == 0) {
+            GGML_LOG_INFO("%s: GGML_SYCL_FA_PGEMM_PROF: ms per call (mean of 32; keys %lld, heads %lld, tile %lld): GEMM1 %.3f softmax %.3f GEMM2 %.3f output %.3f\n",
+                          __func__, (long long) seq, (long long) Hkv, (long long) T, acc[1] / 32, acc[2] / 32, acc[3] / 32, acc[4] / 32);
+            for (double & a : acc) {
+                a = 0;
+            }
+        }
+    }
     return true;
 }
 
@@ -508,7 +684,15 @@ void ggml_sycl_flash_attn_ext_onednn(ggml_backend_sycl_context & ctx, ggml_tenso
         return std::array<int64_t, 5>{ s3, s2, s2, s1, 1 };
     };
 
-    if (ggml_sycl_fattn_onednn_binds_kv(K, V)) {
+    if (fa_pgemm_interleaved(dst)) {
+        // arc/prompt-attn GGML_SYCL_FA_PGEMM=2: dense f16 [seq][Hkv][d] (the cache's own order), one contiguous dequantization
+        K_ptr = stage_k((size_t) ggml_nelements(K));
+        V_ptr = stage_v((size_t) ggml_nelements(V));
+        ggml_get_to_fp16_sycl(K->type, dst)((const char *) K->data, K_ptr, ggml_nelements(K), stream);
+        ggml_get_to_fp16_sycl(V->type, dst)((const char *) V->data, V_ptr, ggml_nelements(V), stream);
+        k_str = { Hkv * seq * d, d, d, Hkv * d, 1 };
+        v_str = k_str;
+    } else if (ggml_sycl_fattn_onednn_binds_kv(K, V)) {
         K_ptr = (sycl::half *) K->data;
         V_ptr = (sycl::half *) V->data;
         k_str = elem_strides(K);
@@ -566,8 +750,12 @@ void ggml_sycl_flash_attn_ext_onednn(ggml_backend_sycl_context & ctx, ggml_tenso
     }
 
     // arc/prompt-attn: GGML_SYCL_FA_PGEMM=1 takes the call here (off by default)
+    // arc/prompt-attn: GGML_SYCL_FA_NOWAIT=1 (off by default) drops the multi-card host wait after the call, here and
+    // after the SDPA below: every buffer of the call is this card's (its own pool and reserved space), used on this
+    // card's single in-order queue, so a later reuse is ordered behind these kernels without the host blocking
+    static const bool fa_nowait = getenv("GGML_SYCL_FA_NOWAIT") && atoi(getenv("GGML_SYCL_FA_NOWAIT")) != 0;
     if (fa_pgemm(ctx, dst, Qf_ptr, K_ptr, V_ptr, k_str, v_str, kq_scale, stream, eng, strm)) {
-        if (ggml_sycl_info().device_count > 1) {
+        if (ggml_sycl_info().device_count > 1 && !fa_nowait) {
             stream->wait_and_throw();
         }
         return;
@@ -649,8 +837,8 @@ void ggml_sycl_flash_attn_ext_onednn(ggml_backend_sycl_context & ctx, ggml_tenso
     // serializes with the staging kernels before it and the permute/pool reuse after it. The
     // garbage output formerly blamed on the missing sync here was the scale use-after-return
     // fixed above. Keep the conservative wait for multi-GPU, where other devices' streams can
-    // race the pool:
-    if (ggml_sycl_info().device_count > 1) {
+    // race the pool (arc/prompt-attn: not with GGML_SYCL_FA_NOWAIT=1, see above):
+    if (ggml_sycl_info().device_count > 1 && !fa_nowait) {
         stream->wait_and_throw();
     }
 }

@@ -113,20 +113,31 @@ static bool can_reuse_attn_mask(
 static uint32_t llama_kq_mask_tail_col0(const llama_kv_cache_context * mctx, const llama_ubatch & ubatch, const llama_cparams & cparams) {
     static const int on      = [] { const char * e = getenv("LLAMA_KQ_MASK_TAIL"); return e ? atoi(e) : 0; }();
     static const int min_tok = [] { const char * e = getenv("LLAMA_KQ_MASK_TAIL_MIN_TOKENS"); return e ? atoi(e) : 256; }();
-    if (!on || !cparams.flash_attn || !cparams.causal_attn || !cparams.kv_unified || (int) ubatch.n_tokens < min_tok ||
-        ubatch.is_pos_2d()) {
+    // (M-RoPE / n_pos >= 3 is fine: the masks 2-D check applies only to cells at the tokens own position, and the
+    // prefix holds only cells before the first position of each sequence in the ubatch)
+    if (!on) {
+        return 0;
+    }
+    static int n_dbg = 0;
+    const bool dbg = n_dbg < 12 || (getenv("LLAMA_KQ_MASK_TAIL_LOG") && n_dbg < 2000);
+    if (!cparams.flash_attn || !cparams.causal_attn || !cparams.kv_unified || (int) ubatch.n_tokens < min_tok) {
+        if (dbg && (int) ubatch.n_tokens >= min_tok) {
+            n_dbg++;
+            fprintf(stderr, "[llama] LLAMA_KQ_MASK_TAIL: not taken: flash_attn %d causal %d kv_unified %d tokens %u\n",
+                    (int) cparams.flash_attn, (int) cparams.causal_attn, (int) cparams.kv_unified, ubatch.n_tokens);
+        }
         return 0;
     }
     const uint32_t n_kv = mctx->get_n_kv();
-    const uint32_t c0   = mctx->get_mask_visible_prefix(ubatch) / 256 * 256;
+    const uint32_t vp   = mctx->get_mask_visible_prefix(ubatch);
+    const uint32_t c0   = vp / 256 * 256;
+    if (dbg) {
+        n_dbg++;
+        fprintf(stderr, "[llama] LLAMA_KQ_MASK_TAIL: %u tokens, n_kv %u, visible prefix %u -> %s\n", ubatch.n_tokens, n_kv, vp,
+                (c0 < 1024 || c0 >= n_kv) ? "full mask" : "tail");
+    }
     if (c0 < 1024 || c0 >= n_kv) {
         return 0;
-    }
-    static int n_log = 0;
-    if (n_log < 3 || (getenv("LLAMA_KQ_MASK_TAIL_LOG") && n_log < 2000)) {
-        n_log++;
-        LLAMA_LOG_INFO("%s: LLAMA_KQ_MASK_TAIL: %u tokens, n_kv %u, mask columns [%u, %u) built and uploaded\n", __func__,
-                       ubatch.n_tokens, n_kv, c0, n_kv);
     }
     return c0;
 }

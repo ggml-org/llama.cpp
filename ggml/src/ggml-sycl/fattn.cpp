@@ -701,7 +701,7 @@ void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_tensor * dst
                 static int n_log = 0;
                 if (n_log < 2) {
                     n_log++;
-                    GGML_LOG_INFO("%s: GGML_SYCL_FA_TAIL_SKIP: mask = tail padded by %d of %lld columns, window / compact skipped\n",
+                    fprintf(stderr, "[sycl] %s: GGML_SYCL_FA_TAIL_SKIP: mask = tail padded by %d of %lld columns, window / compact skipped\n",
                                   __func__, lp0, (long long) K->ne[1]);
                 }
                 ggml_sycl_flash_attn_ext_impl(ctx, dst);
