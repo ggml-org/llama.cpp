@@ -396,6 +396,10 @@ struct llm_attn_mask {
     ggml_tensor * dev  = nullptr;
     uint32_t      col0 = 0;
 
+    // mixed prefix (some of the first col0 columns hidden from every token, e.g. another conversation's cells): one
+    // f16 row [col0] uploaded and broadcast to every token on the device; nullptr when the prefix is all visible
+    ggml_tensor * pre  = nullptr;
+
     ggml_tensor * kq() const { return dev ? dev : raw; }
 };
 

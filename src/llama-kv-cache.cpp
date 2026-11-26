@@ -2055,6 +2055,13 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
         static const bool mask_timing = getenv("LLAMA_MASK_TIMING") != nullptr;
         const int64_t t_mask0 = mask_timing ? ggml_time_us() : 0;
 
+        // arc/prompt-attn: the mixed prefix row of a tail mask, from the same cells the graph was built from
+        if (attn_mask.pre && attn_mask.pre->buffer) {
+            GGML_ASSERT(ggml_backend_buffer_is_host(attn_mask.pre->buffer) && attn_mask.pre->type == GGML_TYPE_F16);
+            const uint32_t got = get_mask_uniform_prefix(*ubatch, attn_mask.n_kv, attn_mask.col0, (ggml_fp16_t *) attn_mask.pre->data, nullptr);
+            GGML_ASSERT(got == attn_mask.col0 && "LLAMA_KQ_MASK_TAIL: the cells changed between graph build and set_input");
+        }
+
         if (dst->type == GGML_TYPE_F16) {
             set_input_attn_mask_impl<ggml_fp16_t>(args, (ggml_fp16_t *) dst->data, causal_attn);
         } else {
@@ -3159,6 +3166,69 @@ uint32_t llama_kv_cache_context::get_n_kv_rows() const {
 
 uint32_t llama_kv_cache_context::get_mask_visible_prefix(const llama_ubatch & ubatch) const {
     return kv->get_mask_visible_prefix(ubatch, n_kv);
+}
+
+uint32_t llama_kv_cache_context::get_mask_uniform_prefix(const llama_ubatch & ubatch, uint32_t limit, ggml_fp16_t * row, bool * all_visible) const {
+    return kv->get_mask_uniform_prefix(ubatch, n_kv, limit, row, all_visible);
+}
+
+// per cell and sequence of the ubatch: visible to every token of that sequence (in the sequence, before its first
+// position in the ubatch), hidden from every token (empty, or not in the sequence), or neither (stop). The prefix ends
+// at the first cell where a sequence says "neither" or the sequences disagree.
+uint32_t llama_kv_cache::get_mask_uniform_prefix(const llama_ubatch & ubatch, uint32_t n_kv, uint32_t limit, ggml_fp16_t * row,
+                                                 bool * all_visible) const {
+    if (all_visible) {
+        *all_visible = true;
+    }
+    if (n_stream != 1 || swa_type != LLAMA_SWA_TYPE_NONE || hparams.use_alibi || ubatch.n_tokens == 0) {
+        return 0;
+    }
+    llama_pos pmin[LLAMA_MAX_SEQ];
+    std::fill(pmin, pmin + LLAMA_MAX_SEQ, INT32_MAX);
+    std::vector<llama_seq_id> seqs;
+    for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+        const llama_seq_id s = ubatch.seq_id[i][0];
+        if (pmin[s] == INT32_MAX) {
+            seqs.push_back(s);
+        }
+        pmin[s] = std::min(pmin[s], ubatch.pos[i]);
+    }
+    const auto &       cells = v_cells[0];
+    const uint32_t     n     = std::min<uint32_t>(std::min<uint32_t>(n_kv, cells.size()), limit);
+    const ggml_fp16_t  keep  = ggml_fp32_to_fp16(0.0f);
+    const ggml_fp16_t  drop  = ggml_fp32_to_fp16(-INFINITY);
+    uint32_t j = 0;
+    for (; j < n; ++j) {
+        int v = -1;  // 1 visible, 0 hidden, -1 undecided
+        bool ok = true;
+        for (const llama_seq_id s : seqs) {
+            int vs;
+            if (cells.is_empty(j) || !cells.seq_has(j, s)) {
+                vs = 0;
+            } else if (cells.pos_get(j) < pmin[s]) {
+                vs = 1;
+            } else {
+                ok = false;
+                break;
+            }
+            if (v < 0) {
+                v = vs;
+            } else if (v != vs) {
+                ok = false;
+                break;
+            }
+        }
+        if (!ok) {
+            break;
+        }
+        if (row) {
+            row[j] = v == 1 ? keep : drop;
+        }
+        if (all_visible && v != 1) {
+            *all_visible = false;
+        }
+    }
+    return j;
 }
 
 uint32_t llama_kv_cache::get_mask_visible_prefix(const llama_ubatch & ubatch, uint32_t n_kv) const {

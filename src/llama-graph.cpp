@@ -110,7 +110,8 @@ static bool can_reuse_attn_mask(
 // arc/prompt-attn: LLAMA_KQ_MASK_TAIL=1 (off by default). For a prompt-size ubatch (>= LLAMA_KQ_MASK_TAIL_MIN_TOKENS,
 // 256) with flash attention, causal, one KV stream: the first mask column not visible to every token of the ubatch,
 // from the cells (llama_kv_cache::get_mask_visible_prefix), rounded down to 256; 0 = keep the full mask.
-static uint32_t llama_kq_mask_tail_col0(const llama_kv_cache_context * mctx, const llama_ubatch & ubatch, const llama_cparams & cparams) {
+static uint32_t llama_kq_mask_tail_col0(const llama_kv_cache_context * mctx, const llama_ubatch & ubatch, const llama_cparams & cparams,
+                                        bool * all_visible) {
     static const int on      = [] { const char * e = getenv("LLAMA_KQ_MASK_TAIL"); return e ? atoi(e) : 0; }();
     static const int min_tok = [] { const char * e = getenv("LLAMA_KQ_MASK_TAIL_MIN_TOKENS"); return e ? atoi(e) : 256; }();
     // (M-RoPE / n_pos >= 3 is fine: the masks 2-D check applies only to cells at the tokens own position, and the
@@ -129,15 +130,22 @@ static uint32_t llama_kq_mask_tail_col0(const llama_kv_cache_context * mctx, con
         return 0;
     }
     const uint32_t n_kv = mctx->get_n_kv();
-    const uint32_t vp   = mctx->get_mask_visible_prefix(ubatch);
+    const uint32_t vp   = mctx->get_mask_uniform_prefix(ubatch, n_kv, nullptr, nullptr);
     const uint32_t c0   = vp / 256 * 256;
+    bool all_vis = true;
+    if (c0 >= 1024 && c0 < n_kv) {
+        mctx->get_mask_uniform_prefix(ubatch, c0, nullptr, &all_vis);
+    }
     if (dbg) {
         n_dbg++;
-        fprintf(stderr, "[llama] LLAMA_KQ_MASK_TAIL: %u tokens, n_kv %u, visible prefix %u -> %s\n", ubatch.n_tokens, n_kv, vp,
-                (c0 < 1024 || c0 >= n_kv) ? "full mask" : "tail");
+        fprintf(stderr, "[llama] LLAMA_KQ_MASK_TAIL: %u tokens, n_kv %u, uniform prefix %u -> %s\n", ubatch.n_tokens, n_kv, vp,
+                (c0 < 1024 || c0 >= n_kv) ? "full mask" : all_vis ? "tail (prefix all visible: pad)" : "tail (mixed prefix: row + repeat)");
     }
     if (c0 < 1024 || c0 >= n_kv) {
         return 0;
+    }
+    if (all_visible) {
+        *all_visible = all_vis;
     }
     return c0;
 }
@@ -154,14 +162,23 @@ static llm_attn_mask build_attn_inp_attn_mask(
 
     const uint32_t n_kv_rows = cparams.fused_kv_rows ? mctx->get_n_kv_rows() : 0;
 
-    const uint32_t col0 = (n_kv_rows == 0 && allow_tail) ? llama_kq_mask_tail_col0(mctx, ubatch, cparams) : 0;
+    bool           pre_all_visible = true;
+    const uint32_t col0 = (n_kv_rows == 0 && allow_tail) ? llama_kq_mask_tail_col0(mctx, ubatch, cparams, &pre_all_visible) : 0;
 
     if (n_kv_rows == 0 && col0 > 0) {
         attn_mask.rows = nullptr;
         attn_mask.raw  = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, attn_mask.n_kv - col0, ubatch.n_tokens, 1, 1);
         ggml_set_input(attn_mask.raw);
         ggml_set_name(attn_mask.raw, "attn_inp_kq_mask");
-        attn_mask.dev  = ggml_pad_ext(ctx, attn_mask.raw, (int) col0, 0, 0, 0, 0, 0, 0, 0);
+        if (pre_all_visible) {
+            attn_mask.dev = ggml_pad_ext(ctx, attn_mask.raw, (int) col0, 0, 0, 0, 0, 0, 0, 0);
+        } else {
+            attn_mask.pre = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, col0, 1, 1, 1);
+            ggml_set_input(attn_mask.pre);
+            ggml_set_name(attn_mask.pre, "attn_inp_kq_mask_pre");
+            ggml_tensor * pre_all = ggml_repeat_4d(ctx, attn_mask.pre, col0, ubatch.n_tokens, 1, 1);
+            attn_mask.dev = ggml_concat(ctx, pre_all, attn_mask.raw, 0);
+        }
         ggml_set_name(attn_mask.dev, "attn_kq_mask_full");
         attn_mask.col0 = col0;
     } else if (n_kv_rows == 0) {
