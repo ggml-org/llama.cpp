@@ -2290,6 +2290,171 @@ int32_t llama_context::get_mtp_chain_fed(int32_t * ids, int32_t n) {
     return m;
 }
 
+// arc/draft-chain (llama_mtp_dchain_*): a chained draft of the qwen35 MTP head under the tensor split
+bool llama_context::dchain_init() {
+    if (dchain.state != 0) {
+        return dchain.state > 0;
+    }
+    dchain.state = -1;
+    const char * why = nullptr;
+    const ggml_tensor * w = nullptr;
+    const uint32_t il = model.hparams.n_layer(); // the MTP block follows the main layers (as graph_mtp of qwen35)
+    if (cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP) {
+        why = "not an MTP draft context";
+    } else if (!sampling.samplers.empty()) {
+        why = "backend samplers are attached";
+    } else if (cparams.pipeline_parallel || sched_alt) {
+        why = "pipeline parallelism or the lockstep scheduler is on";
+    } else if (il >= model.layers.size()) {
+        why = "the model has no MTP block";
+    } else {
+        w = model.layers[il].nextn.embed_tokens ? model.layers[il].nextn.embed_tokens : model.tok_embd;
+        if (w == nullptr || w->data == nullptr || w->buffer == nullptr || !ggml_backend_buffer_is_host(w->buffer)) {
+            why = "the token embedding table is not in host memory";
+        } else if (w->type != GGML_TYPE_Q8_0 || w->ne[0] % 32 != 0 || w->ne[1] != (int64_t) model.vocab.n_tokens()) {
+            why = "the token embedding table is not Q8_0 [n_embd, n_vocab]";
+        }
+    }
+    if (why == nullptr) {
+        ggml_backend_meta_dchain_params p = {};
+        p.table      = w->data;
+        p.table_size = ggml_nbytes(w);
+        p.n_vocab    = w->ne[1];
+        p.n_embd     = w->ne[0];
+        p.nrows_max  = (int) std::min<uint32_t>(std::max<uint32_t>(cparams.n_seq_max, 1), 64);
+        p.passes_max = DCHAIN_PASSES_MAX;
+        for (ggml_backend_t b : backend_ptrs) {
+            if (ggml_backend_meta_dchain_init(b, &p)) {
+                dchain.backend = b;
+                break;
+            }
+        }
+        if (dchain.backend == nullptr) {
+            why = "no tensor-split backend took it (needs -sm tensor on SYCL cards in one shared context, and the pinned memory)";
+        } else {
+            dchain.table_w = w;
+            dchain.state   = 1;
+            LLAMA_LOG_WARN("%s: draft chain ready on %s: token_embd %s, %.1f MiB copied to pinned host memory; up to %d passes x %d rows\n",
+                    __func__, ggml_backend_name(dchain.backend), ggml_type_name(w->type), ggml_nbytes(w) / 1048576.0, p.passes_max,
+                    p.nrows_max);
+        }
+    }
+    if (why != nullptr) {
+        LLAMA_LOG_WARN("%s: draft chain not available: %s\n", __func__, why);
+    }
+    return dchain.state > 0;
+}
+
+bool llama_context::dchain_begin(int32_t n_passes) {
+    if (dchain.state <= 0 || dchain.active || n_passes < 2 || n_passes > DCHAIN_PASSES_MAX) {
+        return false;
+    }
+    dchain.active   = true;
+    dchain.fail     = false;
+    dchain.n_passes = n_passes;
+    dchain.pass     = 0;
+    dchain.seqs.clear();
+    dchain.row_of_batch.assign(n_passes, {});
+    return true;
+}
+
+bool llama_context::dchain_arm(llm_graph_result * res, const llama_ubatch & ubatch) {
+    const char *  why      = nullptr;
+    const int     pass     = dchain.pass;
+    ggml_tensor * t_logits = res->get_logits();
+    ggml_tensor * t_h      = res->get_h_nextn();
+    ggml_tensor * emb_cpy  = nullptr;
+    if (dchain.fail) {
+        why = "an earlier pass of this chain failed";
+    } else if (pass >= dchain.n_passes) {
+        why = "more decodes than announced";
+    } else if (ls_defer_compute) {
+        why = "lockstep decode";
+    } else if (ubatch.token == nullptr || ubatch.embd != nullptr || ubatch.embd_state == nullptr) {
+        why = "not a token batch with hidden rows";
+    } else if ((int64_t) ubatch.n_tokens != (int64_t) n_outputs || ubatch.n_tokens != balloc->get_n_tokens()) {
+        why = "every token must be an output of the one ubatch";
+    } else if (t_logits == nullptr || t_h == nullptr || res->t_dchain_emb == nullptr || res->t_dchain_h == nullptr ||
+               res->t_dchain_emb_w != dchain.table_w || res->t_logits_ids != nullptr) {
+        why = "the graph has no chain inputs (another head, a head shortlist, device state rows or a rotated embedding table)";
+    } else if (ggml_backend_sched_get_n_splits(sched.get()) != 2) {
+        why = "the draft graph does not have exactly a host split and a card split";
+    } else if (ggml_backend_sched_get_tensor_backend(sched.get(), t_logits) != dchain.backend) {
+        why = "the logits are not on the tensor-split backend";
+    }
+    if (why == nullptr) {
+        std::vector<llama_seq_id> seqs(ubatch.n_tokens);
+        for (uint32_t i = 0; i < ubatch.n_tokens && why == nullptr; ++i) {
+            if (ubatch.n_seq_id[i] != 1) {
+                why = "a token of several sequences";
+            }
+            seqs[i] = ubatch.seq_id[i][0];
+        }
+        if (why == nullptr) {
+            if (pass == 0) {
+                dchain.seqs = seqs;
+            } else if (seqs != dchain.seqs) {
+                why = "the rows changed their sequences between passes";
+            }
+        }
+    }
+    if (why == nullptr && pass > 0) {
+        emb_cpy = ggml_backend_sched_get_tensor_copy(sched.get(), res->t_dchain_emb, dchain.backend);
+        if (emb_cpy == nullptr) {
+            why = "the token embedding rows are not computed on the host and copied to the cards";
+        } else if (ggml_backend_sched_get_tensor_backend(sched.get(), res->t_dchain_h) != dchain.backend) {
+            why = "the hidden-state input is not on the tensor-split backend";
+        }
+    }
+    if (why == nullptr) {
+        why = ggml_backend_meta_dchain_arm(dchain.backend, pass, ubatch.n_tokens, t_logits, t_h, emb_cpy,
+                                           pass > 0 ? res->t_dchain_h : nullptr);
+    }
+    if (why != nullptr) {
+        dchain.fail = true;
+        if (dchain.n_warn++ < 8) {
+            LLAMA_LOG_WARN("%s: draft chain: pass %d cannot be chained: %s\n", __func__, pass, why);
+        }
+        return false;
+    }
+    if (pass > 0) {
+        // the uploads of this pass's inputs are queued behind the previous pass instead of waiting for it
+        ggml_backend_sched_set_input_nosync(sched.get(), true);
+    }
+    return true;
+}
+
+int32_t llama_context::dchain_end() {
+    if (!dchain.active) {
+        return 0;
+    }
+    synchronize();
+    dchain.active = false;
+    ggml_backend_sched_set_input_nosync(sched.get(), false);
+    ggml_backend_meta_dchain_disarm(dchain.backend);
+    return dchain.pass;
+}
+
+bool llama_context::dchain_get(int32_t pass, int32_t i_batch, llama_mtp_dchain_tok * out, const float ** h_row) {
+    if (dchain.state <= 0 || dchain.active || pass < 0 || pass >= dchain.pass || out == nullptr ||
+            (size_t) pass >= dchain.row_of_batch.size()) {
+        return false;
+    }
+    const auto & rows = dchain.row_of_batch[pass];
+    if (i_batch < 0 || (size_t) i_batch >= rows.size() || rows[i_batch] < 0) {
+        return false;
+    }
+    ggml_backend_meta_dchain_row r;
+    if (!ggml_backend_meta_dchain_read(dchain.backend, pass, rows[i_batch], &r, h_row)) {
+        return false;
+    }
+    out->id    = r.id;
+    out->fed   = r.fed;
+    out->p     = r.p;
+    out->flags = r.flags;
+    return true;
+}
+
 void llama_context::set_causal_attn(bool value) {
     LLAMA_LOG_DEBUG("%s: value = %d\n", __func__, value);
 
@@ -2535,12 +2700,31 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
     }
 
+    // arc/draft-chain: a pass of a chained draft: the cards record its results and, after pass 0, fill its inputs
+    if (dchain.active && !dchain_arm(res, ubatch)) {
+        ret = GGML_STATUS_FAILED;
+        return nullptr;
+    }
+
     if (ls_defer_compute) {
         ret = GGML_STATUS_SUCCESS;
         return res;
     }
 
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
+    if (dchain.active) {
+        ggml_backend_sched_set_input_nosync(sched.get(), false);
+        if (ggml_backend_meta_dchain_pending(dchain.backend)) {
+            // the graph was not computed, or it never reached the armed backend
+            ggml_backend_meta_dchain_disarm(dchain.backend);
+            dchain.fail = true;
+            if (status == GGML_STATUS_SUCCESS) {
+                LLAMA_LOG_ERROR("%s: draft chain: the armed pass %d was not recorded\n", __func__, (int) dchain.pass);
+                ret = GGML_STATUS_FAILED;
+                return nullptr;
+            }
+        }
+    }
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;
@@ -3193,7 +3377,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
 
         // extract logits
-        if (logits.data && t_logits && n_outputs > 0 && needs_raw_logits(ubatch, sampling.samplers)) {
+        // arc/draft-chain: the passes of a chained draft leave their logits and hidden rows on the cards
+        if (logits.data && t_logits && n_outputs > 0 && needs_raw_logits(ubatch, sampling.samplers) && !dchain.active) {
             ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
             GGML_ASSERT(backend_res != nullptr);
             GGML_ASSERT(logits.data != nullptr);
@@ -3344,7 +3529,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             const int64_t offset = masked ? n_outputs_prev  : n_tokens_prev;
 
             // the device buffer replaces the host extraction, see build_h_nextn_dev()
-            if (embd_nextn.data && t_h_nextn && n_rows > 0 && cparams.pooling_type == LLAMA_POOLING_TYPE_NONE && !write_h_nextn) {
+            if (embd_nextn.data && t_h_nextn && n_rows > 0 && cparams.pooling_type == LLAMA_POOLING_TYPE_NONE && !write_h_nextn &&
+                    !dchain.active) {
                 ggml_backend_t backend_h = ggml_backend_sched_get_tensor_backend(sched.get(), t_h_nextn);
                 GGML_ASSERT(backend_h != nullptr);
 
@@ -3479,6 +3665,19 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         } else {
             synchronize();
         }
+    }
+
+    // arc/draft-chain: the output row of every batch index of this pass (before the reorder below)
+    if (dchain.active && !dchain.fail && dchain.pass < (int32_t) dchain.row_of_batch.size()) {
+        const auto & out_ids = balloc->get_out_ids();
+        auto &       rows    = dchain.row_of_batch[dchain.pass];
+        rows.assign(batch_inp.tokens.size(), -1);
+        for (size_t i = 0; i < out_ids.size(); ++i) {
+            if (out_ids[i] >= 0 && (size_t) out_ids[i] < rows.size()) {
+                rows[out_ids[i]] = (int32_t) i;
+            }
+        }
+        dchain.pass++;
     }
 
     // set to total number of outputs in the batch, for use in llama_get_logits_ith
@@ -6374,6 +6573,23 @@ bool llama_set_mtp_chain(llama_context * ctx, int32_t n) {
 
 int32_t llama_get_mtp_chain_fed(llama_context * ctx, int32_t * ids, int32_t n) {
     return ctx->get_mtp_chain_fed(ids, n);
+}
+
+// arc/draft-chain
+bool llama_mtp_dchain_init(llama_context * ctx) {
+    return ctx->dchain_init();
+}
+
+bool llama_mtp_dchain_begin(llama_context * ctx, int32_t n_passes) {
+    return ctx->dchain_begin(n_passes);
+}
+
+int32_t llama_mtp_dchain_end(llama_context * ctx) {
+    return ctx->dchain_end();
+}
+
+bool llama_mtp_dchain_get(llama_context * ctx, int32_t pass, int32_t i_batch, llama_mtp_dchain_tok * out, const float ** h_row) {
+    return ctx->dchain_get(pass, i_batch, out, h_row);
 }
 
 llama_memory_t llama_get_memory(const struct llama_context * ctx) {

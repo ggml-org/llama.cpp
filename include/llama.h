@@ -1289,6 +1289,31 @@ extern "C" {
     // row in the device embedding table (step j + 1 and later are then not valid). Returns the count written.
     LLAMA_API int32_t llama_get_mtp_chain_fed(struct llama_context * ctx, int32_t * ids, int32_t n);
 
+    // arc/draft-chain (the MTP drafter uses it with LLAMA_MTP_DCHAIN=1): a chained draft of the qwen35 MTP head under
+    // the tensor split. llama_mtp_dchain_init prepares the context (false = it cannot chain; the reason is logged).
+    // llama_mtp_dchain_begin(ctx, n) announces that the next n decodes of this MTP draft context are the passes of one
+    // draft: one token per drafting sequence, the same sequences in the same order in every pass, every token an
+    // output, at consecutive positions. Pass 0 carries the real token and hidden row; the tokens and hidden rows of the
+    // later passes are placeholders: the cards embed the token the previous pass chose (the argmax of its logits across
+    // the vocabulary split) and take its hidden row, without a host round trip, and the host does not wait between the
+    // decodes. No logits and no hidden rows are read back for them. A decode that cannot be chained fails (non-zero)
+    // and leaves no cells. llama_mtp_dchain_end waits for the cards and returns the number of passes recorded;
+    // llama_mtp_dchain_get then gives, for a pass and a batch index: the token, its probability (softmax over the
+    // vocabulary), the token the cards fed to the next pass (-2: there was none) and flags (1 = a NaN in the row,
+    // 2 = the maximum was not unique, 4 = a record is missing: such a pass is to be redone step by step), and the
+    // hidden row of the pass (valid until the next chain).
+    struct llama_mtp_dchain_tok {
+        llama_token id;
+        llama_token fed;
+        float       p;
+        int32_t     flags;
+    };
+    LLAMA_API bool    llama_mtp_dchain_init(struct llama_context * ctx);
+    LLAMA_API bool    llama_mtp_dchain_begin(struct llama_context * ctx, int32_t n_passes);
+    LLAMA_API int32_t llama_mtp_dchain_end(struct llama_context * ctx);
+    LLAMA_API bool    llama_mtp_dchain_get(struct llama_context * ctx, int32_t pass, int32_t i_batch,
+                                           struct llama_mtp_dchain_tok * out, const float ** h_row);
+
     // Get all nextn embeddings, mirroring llama_get_embeddings()
     LLAMA_API float * llama_get_embeddings_nextn(struct llama_context * ctx);
 

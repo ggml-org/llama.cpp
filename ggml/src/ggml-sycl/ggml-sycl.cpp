@@ -745,6 +745,16 @@ struct ggml_backend_sycl_buffer_context {
         std::vector<sycl::event> events;
         std::vector<bool> submitted;
         int next = 0;
+
+        // arc/draft-chain (GGML_SYCL_STAGING_PACK=<max bytes>, off by default): small uploads go through a ring of
+        // pinned segments of their own, many uploads per segment, see ggml_backend_sycl_buffer_set_tensor
+        static constexpr size_t small_seg_size = 1024*1024;
+        static constexpr int    small_n_seg    = 8;
+        void * small = nullptr;
+        std::vector<sycl::event> small_ev;
+        std::vector<bool> small_sub;
+        int    small_seg  = 0;
+        size_t small_used = 0;
     };
 
     int device;
@@ -774,6 +784,16 @@ struct ggml_backend_sycl_buffer_context {
         if (staging.data != nullptr) {
             sycl::free(staging.data, *stream);
             staging.data = nullptr;
+        }
+        for (size_t i = 0; i < staging.small_sub.size(); ++i) {
+            if (staging.small_sub[i]) {
+                staging.small_ev[i].wait_and_throw();
+                staging.small_sub[i] = false;
+            }
+        }
+        if (staging.small != nullptr) {
+            sycl::free(staging.small, *stream);
+            staging.small = nullptr;
         }
     }
 
@@ -1212,6 +1232,34 @@ static bool ggml_sycl_buffer_init_staging(ggml_backend_sycl_buffer_context * ctx
     return ctx->staging.data != nullptr;
 }
 
+// arc/draft-chain: GGML_SYCL_STAGING_PACK=<max bytes> (unset or 0 = off, at most 262144)
+static size_t ggml_sycl_staging_pack_max() {
+    static const size_t v = [] {
+        const char *    e = getenv("GGML_SYCL_STAGING_PACK");
+        const long long x = e ? atoll(e) : 0;
+        if (x > 0) {
+            fprintf(stderr, "[sycl] GGML_SYCL_STAGING_PACK: uploads of up to %lld bytes share pinned staging segments\n",
+                    x > 262144 ? 262144LL : x);
+        }
+        return (size_t) (x < 0 ? 0 : (x > 262144 ? 262144 : x));
+    }();
+    return v;
+}
+
+static bool ggml_sycl_buffer_init_staging_small(ggml_backend_sycl_buffer_context * ctx) {
+    auto & st = ctx->staging;
+    if (st.small == nullptr) {
+        st.small = sycl::malloc_host(st.small_seg_size * st.small_n_seg, *ctx->stream);
+        if (st.small != nullptr) {
+            st.small_ev.resize(st.small_n_seg);
+            st.small_sub.assign(st.small_n_seg, false);
+            st.small_seg  = 0;
+            st.small_used = 0;
+        }
+    }
+    return st.small != nullptr;
+}
+
 static bool ggml_sycl_fast_copy() {
     static const bool on = [] {
         const char * e = getenv("GGML_SYCL_FAST_COPY");
@@ -1290,6 +1338,28 @@ static void ggml_backend_sycl_buffer_set_tensor(ggml_backend_buffer_t buffer,
     GGML_SYCL_DEBUG(" size=%zu offset=%zu\n", size, offset);
     ggml_backend_sycl_buffer_context * ctx = ( ggml_backend_sycl_buffer_context *)buffer->context;
     ggml_sycl_set_device(ctx->device);
+
+    // arc/draft-chain (GGML_SYCL_STAGING_PACK): a small upload takes the next bytes of a pinned segment instead of a
+    // whole staging slot. The slots below are reused after four uploads, and the reuse waits for the copy that left the
+    // slot, which may sit behind work still queued on the card; a segment is reused only after ~1 MiB x 8 of uploads.
+    if (const size_t pack_max = ggml_sycl_staging_pack_max();
+            size > 0 && size <= pack_max && g_ggml_sycl_upload_staging_slots > 0 && ggml_sycl_buffer_init_staging_small(ctx)) {
+        auto &       st   = ctx->staging;
+        const size_t need = GGML_PAD(size, 64);
+        if (st.small_used + need > st.small_seg_size) {
+            st.small_seg  = (st.small_seg + 1) % st.small_n_seg;
+            st.small_used = 0;
+            if (st.small_sub[st.small_seg]) {
+                st.small_ev[st.small_seg].wait_and_throw(); // the last copy out of this segment, a ring ago
+            }
+        }
+        void * stage = (char *) st.small + (size_t) st.small_seg * st.small_seg_size + st.small_used;
+        memcpy(stage, data, size);
+        st.small_ev[st.small_seg]  = ctx->stream->memcpy((char *) tensor->data + offset, stage, size);
+        st.small_sub[st.small_seg] = true;
+        st.small_used += need;
+        return;
+    }
 
     // copy through pinned memory so the device never reads mmap()ed pages directly
     // chunks pipeline on the in-order compute queue, so no drain per tensor is needed
@@ -14596,6 +14666,193 @@ static bool ggml_backend_sycl_rows_topk(ggml_backend_t backend, const ggml_tenso
 catch (const sycl::exception &) { return false; }
 catch (...)                     { return false; }
 
+// arc/draft-chain (LLAMA_MTP_DCHAIN, 26 Nov 2026): the device side of a chained MTP draft under the tensor split. Two
+// consecutive decodes of the draft head are linked on the cards, without the host reading anything in between:
+//   post (after a pass, per card): the maximum of this card's slice of every logits row, its lowest global id, how many
+//         values equal it, a NaN flag and sum(exp(x - max)) go to host memory (one ggml_backend_dchain_rec per row);
+//         card 0 also copies the pass's hidden rows (h_nextn) to host memory.
+//   pre  (before the next pass's first kernel, per card): the winner of every row over all cards' records (largest
+//         maximum, the lowest card on equal maxima), the Q8_0 row of that token from a host copy of token_embd
+//         dequantized into the pass's token-embedding input (value = qs * d, as dequantize_row_q8_0), and the hidden
+//         rows written by card 0 copied into the pass's hidden-state input: the same bits on every card as the host
+//         path uploads. Card 0 notes the token it fed.
+// The caller (ggml-backend-meta.cpp) puts an all-reduce between post and pre: it is the cross-card barrier that makes
+// every card's records visible before any card's pre kernel runs. Kernels, not memcpy: they must stay on the compute
+// list in submission order. Host memory comes from dchain_alloc (USM host, shared context only).
+static void * ggml_backend_sycl_dchain_alloc(ggml_backend_t backend, size_t bytes, int kind) try {
+    ggml_backend_sycl_context * sycl_ctx = (ggml_backend_sycl_context *) backend->context;
+    if (bytes == 0 || sycl_worker_get(sycl_ctx->device, false) != nullptr) {
+        return nullptr;
+    }
+    const queue_ptr stream = sycl_ctx->stream(sycl_ctx->device, 0);
+    if (kind == 1) {
+        if (dpct::per_device_context_enabled()) {
+            return nullptr; // host memory of one context is not visible to the other cards
+        }
+        void * p = sycl::malloc_host(bytes, *stream);
+        if (p != nullptr) {
+            memset(p, 0, bytes);
+        }
+        return p;
+    }
+    float * p = (float *) sycl::malloc_device(GGML_PAD(bytes, sizeof(float)), *stream);
+    if (p != nullptr) {
+        const size_t n = GGML_PAD(bytes, sizeof(float)) / sizeof(float);
+        stream->parallel_for(sycl::range<1>(n), [=](sycl::id<1> i) { p[i] = 0.0f; }).wait();
+    }
+    return p;
+}
+catch (const sycl::exception &) { return nullptr; }
+catch (...)                     { return nullptr; }
+
+static void ggml_backend_sycl_dchain_free(ggml_backend_t backend, void * p) try {
+    if (p == nullptr) {
+        return;
+    }
+    ggml_backend_sycl_context * sycl_ctx = (ggml_backend_sycl_context *) backend->context;
+    const queue_ptr stream = sycl_ctx->stream(sycl_ctx->device, 0);
+    stream->wait();
+    sycl::free(p, *stream);
+}
+catch (const sycl::exception &) { }
+catch (...)                     { }
+
+static bool ggml_backend_sycl_dchain_post(ggml_backend_t backend, const ggml_tensor * logits, int64_t nrows, int64_t col0,
+                                          void * rec_host, const ggml_tensor * h_out, void * h_host) try {
+    constexpr int WG = 512;
+    ggml_backend_sycl_context * sycl_ctx = (ggml_backend_sycl_context *) backend->context;
+    if (logits == nullptr || logits->type != GGML_TYPE_F32 || !ggml_is_contiguous(logits) || nrows <= 0 || logits->ne[1] < nrows ||
+            logits->ne[0] <= 0 || logits->ne[0] > INT32_MAX / 2 || logits->data == nullptr || rec_host == nullptr ||
+            sycl_worker_get(sycl_ctx->device, false) != nullptr) {
+        return false;
+    }
+    if (h_out != nullptr && (h_out->type != GGML_TYPE_F32 || !ggml_is_contiguous(h_out) || h_out->ne[1] < nrows ||
+                             h_out->data == nullptr || h_host == nullptr)) {
+        return false;
+    }
+    const queue_ptr stream = sycl_ctx->stream(sycl_ctx->device, 0);
+    const int       ne0    = (int) logits->ne[0];
+    const char *    data   = (const char *) logits->data;
+    const size_t    nb1    = logits->nb[1];
+    const int32_t   c0     = (int32_t) col0;
+    ggml_backend_dchain_rec * rec = (ggml_backend_dchain_rec *) rec_host;
+    stream->submit([&](sycl::handler & h) {
+        h.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) nrows * WG), sycl::range<1>(WG)), [=](sycl::nd_item<1> it) {
+            const int     r   = (int) it.get_group(0);
+            const int     tid = (int) it.get_local_id(0);
+            const float * x   = (const float *) (data + (size_t) r * nb1);
+            auto          g   = it.get_group();
+            float m   = -INFINITY;
+            int   nan = 0;
+            for (int i = tid; i < ne0; i += WG) {
+                const float v = x[i];
+                nan |= v != v;
+                m = v > m ? v : m;
+            }
+            m   = sycl::reduce_over_group(g, m, sycl::maximum<float>());
+            nan = sycl::reduce_over_group(g, nan, sycl::maximum<int>());
+            int   idx = INT32_MAX;
+            int   cnt = 0;
+            float se  = 0.0f;
+            for (int i = tid; i < ne0; i += WG) {
+                const float v = x[i];
+                if (v == m) {
+                    idx = i < idx ? i : idx;
+                    cnt++;
+                }
+                se += sycl::exp(v - m);
+            }
+            idx = sycl::reduce_over_group(g, idx, sycl::minimum<int>());
+            cnt = sycl::reduce_over_group(g, cnt, sycl::plus<int>());
+            se  = sycl::reduce_over_group(g, se, sycl::plus<float>());
+            if (tid == 0) {
+                rec[r].max    = m;
+                rec[r].idx    = idx == INT32_MAX ? -1 : c0 + idx;
+                rec[r].cnt    = cnt;
+                rec[r].flags  = nan;
+                rec[r].sumexp = se;
+                rec[r].seq    = rec[r].seq + 1;
+            }
+        });
+    });
+    if (h_out != nullptr) {
+        const int64_t n_embd = h_out->ne[0];
+        const char *  hs     = (const char *) h_out->data;
+        const size_t  hnb1   = h_out->nb[1];
+        float *       hd     = (float *) h_host;
+        stream->parallel_for(sycl::range<1>((size_t) (nrows * n_embd)), [=](sycl::id<1> gi) {
+            const size_t r = gi[0] / (size_t) n_embd;
+            const size_t i = gi[0] % (size_t) n_embd;
+            hd[gi[0]] = ((const float *) (hs + r * hnb1))[i];
+        });
+    }
+    return true;
+}
+catch (const sycl::exception &) { return false; }
+catch (...)                     { return false; }
+
+static bool ggml_backend_sycl_dchain_pre(ggml_backend_t backend, ggml_tensor * emb_in, ggml_tensor * h_in, int64_t nrows,
+                                         const void * rec_prev, int n_cards, int64_t card_stride, const void * table,
+                                         int64_t n_vocab, const void * h_host, void * fed_host, void * win_dev) try {
+    ggml_backend_sycl_context * sycl_ctx = (ggml_backend_sycl_context *) backend->context;
+    if (emb_in == nullptr || h_in == nullptr || emb_in->type != GGML_TYPE_F32 || h_in->type != GGML_TYPE_F32 ||
+            !ggml_is_contiguous(emb_in) || !ggml_is_contiguous(h_in) || nrows <= 0 || emb_in->ne[1] < nrows || h_in->ne[1] < nrows ||
+            emb_in->ne[0] != h_in->ne[0] || emb_in->ne[0] <= 0 || emb_in->ne[0] % 32 != 0 || emb_in->data == nullptr ||
+            h_in->data == nullptr || rec_prev == nullptr || table == nullptr || h_host == nullptr || n_cards <= 0 || n_cards > 16 ||
+            win_dev == nullptr || sycl_worker_get(sycl_ctx->device, false) != nullptr) {
+        return false;
+    }
+    const queue_ptr stream = sycl_ctx->stream(sycl_ctx->device, 0);
+    const int64_t   n_embd = emb_in->ne[0];
+    char *          ed     = (char *) emb_in->data;
+    char *          hd     = (char *) h_in->data;
+    const size_t    enb1   = emb_in->nb[1];
+    const size_t    hnb1   = h_in->nb[1];
+    const size_t    row_bytes = (size_t) (n_embd / 32) * 34; // block_q8_0: f16 scale + 32 x int8
+    const ggml_backend_dchain_rec * rec = (const ggml_backend_dchain_rec *) rec_prev;
+    const uint8_t * tab = (const uint8_t *) table;
+    const float *   hs  = (const float *) h_host;
+    int32_t *       fed = (int32_t *) fed_host;
+    int32_t *       win = (int32_t *) win_dev; // device memory: the winner of each row
+    const int       nc  = n_cards;
+    const int64_t   cs  = card_stride;
+    const int32_t   nv  = (int32_t) n_vocab;
+    // the winner of every row, once (the records are in host memory: read them here, not per element below)
+    stream->parallel_for(sycl::range<1>((size_t) nrows), [=](sycl::id<1> ri) {
+        const size_t r = ri[0];
+        float   best = -INFINITY;
+        int32_t id   = -1;
+        for (int c = 0; c < nc; ++c) {
+            const ggml_backend_dchain_rec q = rec[(size_t) c * (size_t) cs + r];
+            if (q.idx >= 0 && (id < 0 || q.max > best)) {
+                best = q.max;
+                id   = q.idx;
+            }
+        }
+        win[r] = id >= 0 && id < nv ? id : -1;
+        if (fed != nullptr) {
+            fed[r] = id;
+        }
+    });
+    stream->parallel_for(sycl::range<1>((size_t) (nrows * n_embd)), [=](sycl::id<1> gi) {
+        const size_t  r  = gi[0] / (size_t) n_embd;
+        const size_t  i  = gi[0] % (size_t) n_embd;
+        const int32_t id = win[r];
+        float v = 0.0f;
+        if (id >= 0) {
+            const uint8_t * blk = tab + (size_t) id * row_bytes + (i >> 5) * 34;
+            const uint16_t  db  = (uint16_t) ((uint16_t) blk[0] | ((uint16_t) blk[1] << 8));
+            const float     d   = (float) sycl::bit_cast<sycl::half>(db);
+            v = (float) (int8_t) blk[2 + (i & 31)] * d;
+        }
+        ((float *) (ed + r * enb1))[i] = v;
+        ((float *) (hd + r * hnb1))[i] = hs[gi[0]];
+    });
+    return true;
+}
+catch (const sycl::exception &) { return false; }
+catch (...)                     { return false; }
+
 static void *ggml_backend_sycl_reg_get_proc_address(ggml_backend_reg_t reg, const char *name) {
     GGML_UNUSED(reg);
 
@@ -14614,6 +14871,19 @@ static void *ggml_backend_sycl_reg_get_proc_address(ggml_backend_reg_t reg, cons
     }
     if (strcmp(name, "ggml_backend_rows_topk") == 0) {
         return (void *) ggml_backend_sycl_rows_topk;
+    }
+    // arc/draft-chain (LLAMA_MTP_DCHAIN)
+    if (strcmp(name, "ggml_backend_dchain_alloc") == 0) {
+        return (void *) ggml_backend_sycl_dchain_alloc;
+    }
+    if (strcmp(name, "ggml_backend_dchain_free") == 0) {
+        return (void *) ggml_backend_sycl_dchain_free;
+    }
+    if (strcmp(name, "ggml_backend_dchain_post") == 0) {
+        return (void *) ggml_backend_sycl_dchain_post;
+    }
+    if (strcmp(name, "ggml_backend_dchain_pre") == 0) {
+        return (void *) ggml_backend_sycl_dchain_pre;
     }
 
     if (strcmp(name, "ggml_backend_split_buffer_type") == 0) {

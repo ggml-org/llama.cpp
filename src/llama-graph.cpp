@@ -1584,6 +1584,9 @@ void llm_graph_result::reset() {
     t_head_chk_full = nullptr;
     t_head_chk_coarse = nullptr;
     t_chain_fed   = nullptr;
+    t_dchain_emb   = nullptr;
+    t_dchain_emb_w = nullptr;
+    t_dchain_h     = nullptr;
 
     t_layer_inp.resize(LLAMA_MAX_LAYERS + 1);
     std::fill(t_layer_inp.begin(), t_layer_inp.end(), nullptr);

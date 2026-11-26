@@ -1079,6 +1079,10 @@ public:
     ggml_tensor * t_head_chk_full = nullptr; // LLAMA_MTP_HEAD_CHECK: argmax of the full head, i32 [n_outputs]
     ggml_tensor * t_head_chk_coarse = nullptr; // LLAMA_MTP_HEAD_CHECK with a rescore: the copy's scores [n_rows, n_outputs]
     ggml_tensor * t_chain_fed = nullptr; // llama_set_mtp_chain: i32 [L], the token each chained step chose and fed on
+    // arc/draft-chain (llama_mtp_dchain_*): the nodes a chained MTP pass replaces on the cards (set by graphs that support it)
+    ggml_tensor * t_dchain_emb   = nullptr; // token embedding rows of the batch: get_rows of t_dchain_emb_w, F32 [n_embd, n_tokens]
+    ggml_tensor * t_dchain_emb_w = nullptr; // the token embedding table it reads
+    ggml_tensor * t_dchain_h     = nullptr; // the hidden-state input, F32 [n_embd, n_tokens]
 
     std::vector<ggml_tensor *> t_layer_inp;
 

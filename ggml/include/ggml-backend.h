@@ -370,6 +370,14 @@ extern "C" {
     GGML_API void                 ggml_backend_sched_set_tensor_backend(ggml_backend_sched_t sched, struct ggml_tensor * node, ggml_backend_t backend);
     GGML_API ggml_backend_t       ggml_backend_sched_get_tensor_backend(ggml_backend_sched_t sched, struct ggml_tensor * node);
 
+    // arc/draft-chain (LLAMA_MTP_DCHAIN). set_input_nosync(true): the copies of host tensors (user inputs and tensors
+    // computed by the CPU backend) into a split's inputs no longer wait for the split backend; they are queued behind
+    // its pending work (needs a backend whose host writes are queued in order, e.g. SYCL with upload staging). Default
+    // false. get_tensor_copy: the copy of `node` that the allocated graph reads on `backend` (NULL: computed on that
+    // backend, not copied to it, more than one graph copy, or no graph allocated).
+    GGML_API void                 ggml_backend_sched_set_input_nosync(ggml_backend_sched_t sched, bool nosync);
+    GGML_API struct ggml_tensor * ggml_backend_sched_get_tensor_copy(ggml_backend_sched_t sched, struct ggml_tensor * node, ggml_backend_t backend);
+
     // Split graph without allocating it
     GGML_API void                 ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph);
 
@@ -462,6 +470,55 @@ extern "C" {
     // backend without the proc, more parts than max_parts); the tensor is then read as before.
     GGML_API int ggml_backend_meta_rows_topk(ggml_backend_t backend, const struct ggml_tensor * tensor, int64_t nrows, int k,
                                              int cap, void ** outs, int max_parts);
+
+    // arc/draft-chain (LLAMA_MTP_DCHAIN): a chained MTP draft under the tensor split. The decodes of a draft are
+    // submitted one after the other without a host wait; between two of them every card picks the previous pass's
+    // token (the argmax across the vocabulary split) and writes the next pass's token embedding and hidden-state
+    // inputs itself (the simple backend's "ggml_backend_dchain_*" procs; details in ggml-sycl.cpp).
+    // One record per pass, card and output row, written by the card into host memory:
+    struct ggml_backend_dchain_rec {
+        float   max;    // largest value of the card's slice of the row
+        int32_t idx;    // its lowest vocabulary id (-1: no value compared equal, e.g. all NaN)
+        int32_t cnt;    // values of the slice equal to max
+        int32_t flags;  // 1 = a NaN in the slice
+        float   sumexp; // sum over the slice of exp(x - max)
+        int32_t seq;    // incremented by every write (the host clears it when it arms a pass)
+        int32_t pad[2];
+    };
+    struct ggml_backend_meta_dchain_params {
+        const void * table;      // token_embd rows, GGML_TYPE_Q8_0, in host memory (copied)
+        size_t       table_size; // bytes
+        int64_t      n_vocab;
+        int64_t      n_embd;
+        int          nrows_max;  // output rows (sequences) per pass
+        int          passes_max;
+    };
+    struct ggml_backend_meta_dchain_row {
+        int32_t id;    // the token of this pass and row (the argmax over all cards), -1 = none
+        int32_t fed;   // the token the cards fed to the next pass for this row (-2: no next pass was armed)
+        float   max;   // its logit
+        float   p;     // its probability (softmax over the whole vocabulary)
+        int32_t flags; // 1 = a NaN in the row, 2 = the maximum is not unique, 4 = a card's record is missing
+    };
+    // init: copies the table to pinned host memory every card can read and allocates the records. false = not possible
+    // (not a meta backend, a simple backend without the procs, separate SYCL contexts, no memory).
+    GGML_API bool ggml_backend_meta_dchain_init(ggml_backend_t backend, const struct ggml_backend_meta_dchain_params * params);
+    GGML_API void ggml_backend_meta_dchain_free(ggml_backend_t backend);
+    // arm: the next graph computed by this backend is pass `pass` of a chain. logits (F32 [n_vocab, nrows], split along
+    // axis 0) and h_out (F32 [n_embd, nrows], mirrored) are its outputs: recorded after its last kernel is submitted.
+    // With emb_in / h_in (F32 [n_embd, nrows], mirrored inputs of this graph on the meta backend; pass > 0) the cards
+    // overwrite them, after the host's uploads and before the graph's first kernel, with the embedding of pass - 1's
+    // token and pass - 1's hidden rows. Returns NULL when armed, else the reason (nothing is queued then).
+    GGML_API const char * ggml_backend_meta_dchain_arm(ggml_backend_t backend, int pass, int64_t nrows,
+                                                       const struct ggml_tensor * logits, const struct ggml_tensor * h_out,
+                                                       struct ggml_tensor * emb_in, struct ggml_tensor * h_in);
+    // true while a pass is armed and its graph has not been computed (or its hooks failed)
+    GGML_API bool ggml_backend_meta_dchain_pending(ggml_backend_t backend);
+    GGML_API void ggml_backend_meta_dchain_disarm(ggml_backend_t backend);
+    // after the backend synchronized: the result of a pass and row; *h (if not NULL) = the row's hidden state
+    // (n_embd floats, valid until the pass index is armed again)
+    GGML_API bool ggml_backend_meta_dchain_read(ggml_backend_t backend, int pass, int row,
+                                                struct ggml_backend_meta_dchain_row * out, const float ** h);
 
     //
     // Utils

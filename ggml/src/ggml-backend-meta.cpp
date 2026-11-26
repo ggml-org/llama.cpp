@@ -9,6 +9,7 @@
 #include <cassert>
 #include <cmath>
 #include <cstddef>
+#include <cstdio>
 #include <cstdint>
 #include <cstring>
 #include <cstdlib>
@@ -1960,6 +1961,58 @@ struct ggml_backend_meta_context {
     ggml_backend_comm_allreduce_tensor_t comm_allreduce = nullptr;
     ggml_backend_comm_allreduce_tensor_t comm_prepare   = nullptr;   // optional (fa27-up16)
 
+    // arc/draft-chain (LLAMA_MTP_DCHAIN), see ggml_backend_meta_dchain_* in ggml-backend.h
+    typedef void * (*dchain_alloc_t)(ggml_backend_t, size_t, int);
+    typedef void   (*dchain_free_t)(ggml_backend_t, void *);
+    typedef bool   (*dchain_post_t)(ggml_backend_t, const ggml_tensor *, int64_t, int64_t, void *, const ggml_tensor *, void *);
+    typedef bool   (*dchain_pre_t)(ggml_backend_t, ggml_tensor *, ggml_tensor *, int64_t, const void *, int, int64_t, const void *,
+                                   int64_t, const void *, void *, void *);
+    struct dchain_state {
+        bool    init       = false;
+        int     nrows_max  = 0;
+        int     passes_max = 0;
+        int64_t n_vocab    = 0;
+        int64_t n_embd     = 0;
+        void *                    table = nullptr; // host: token_embd rows (Q8_0)
+        ggml_backend_dchain_rec * rec   = nullptr; // host: [passes_max][n_cards][nrows_max]
+        float *                   h     = nullptr; // host: [passes_max][nrows_max][n_embd]
+        int32_t *                 fed   = nullptr; // host: [passes_max][nrows_max]
+        std::vector<void *>       bar;             // per card, device: 16 floats, all-reduced as the cross-card barrier
+        std::vector<ggml_tensor>  bar_t;
+        std::vector<void *>       win;             // per card, device: int32 [nrows_max], the token each row feeds on
+        dchain_alloc_t fn_alloc = nullptr;
+        dchain_free_t  fn_free  = nullptr;
+        dchain_post_t  fn_post  = nullptr;
+        dchain_pre_t   fn_pre   = nullptr;
+        // the armed pass
+        bool    armed    = false;
+        bool    pre_done = false;
+        int     pass     = 0;
+        int64_t nrows    = 0;
+        const ggml_tensor * logits = nullptr;
+        const ggml_tensor * h_out  = nullptr;
+        ggml_tensor *       emb_in = nullptr;
+        ggml_tensor *       h_in   = nullptr;
+    } dchain;
+
+    void dchain_release() {
+        auto & dc = dchain;
+        if (dc.fn_free != nullptr && !backend_configs.empty()) {
+            ggml_backend_t b0 = backend_configs[0].backend;
+            dc.fn_free(b0, dc.table);
+            dc.fn_free(b0, dc.rec);
+            dc.fn_free(b0, dc.h);
+            dc.fn_free(b0, dc.fed);
+            for (size_t j = 0; j < dc.bar.size() && j < backend_configs.size(); j++) {
+                dc.fn_free(backend_configs[j].backend, dc.bar[j]);
+            }
+            for (size_t j = 0; j < dc.win.size() && j < backend_configs.size(); j++) {
+                dc.fn_free(backend_configs[j].backend, dc.win[j]);
+            }
+        }
+        dc = dchain_state{};
+    }
+
     ggml_backend_meta_context(ggml_backend_dev_t meta_dev, const char * params) {
         const size_t n_devs = ggml_backend_meta_dev_n_devs(meta_dev);
         n_reduce_steps = std::ceil(std::log2(n_devs));
@@ -1997,6 +2050,7 @@ struct ggml_backend_meta_context {
     }
 
     ~ggml_backend_meta_context() {
+        dchain_release();
         if (comm_ctx != nullptr) {
             ggml_backend_comm_free_t comm_free = (ggml_backend_comm_free_t) ggml_backend_reg_get_proc_address(
                 ggml_backend_dev_backend_reg(ggml_backend_get_device(backend_configs[0].backend)), "ggml_backend_comm_free");
@@ -2118,6 +2172,10 @@ static void ggml_backend_meta_synchronize(ggml_backend_t backend) {
         ggml_backend_synchronize(ggml_backend_meta_simple_backend(backend, i));
     }
 }
+
+// arc/draft-chain: the two hooks of an armed pass (defined at the end of the file)
+static bool ggml_backend_meta_dchain_run_pre(ggml_backend_t backend);
+static bool ggml_backend_meta_dchain_run_post(ggml_backend_t backend, const struct ggml_cgraph * cgraph);
 
 static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
     GGML_ASSERT(cgraph->grads == nullptr);
@@ -2593,6 +2651,14 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
     };
 
 
+    // arc/draft-chain: an armed pass that is fed by the cards: after the host's uploads of this graph's inputs (they are
+    // queued already) and before its first kernel
+    if (backend_ctx->dchain.armed && !backend_ctx->dchain.pre_done) {
+        if (!ggml_backend_meta_dchain_run_pre(backend)) {
+            return GGML_STATUS_FAILED;
+        }
+    }
+
     const bool par_submit = n_backends > 1 && ggml_meta_par_submit();
     if (par_submit) {
         g_meta_par_pool.ensure(n_backends - 1);
@@ -2660,6 +2726,12 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                     return status;
                 }
             }
+        }
+    }
+    // arc/draft-chain: an armed pass: record its results behind its last kernel (if this graph holds its logits)
+    if (backend_ctx->dchain.armed) {
+        if (!ggml_backend_meta_dchain_run_post(backend, cgraph)) {
+            return GGML_STATUS_FAILED;
         }
     }
     return GGML_STATUS_SUCCESS;
@@ -2749,4 +2821,312 @@ int ggml_backend_meta_rows_topk(ggml_backend_t backend, const struct ggml_tensor
         col0 += simple_tensor->ne[0];
     }
     return col0 == tensor->ne[0] ? n : 0;
+}
+
+// arc/draft-chain (LLAMA_MTP_DCHAIN): see ggml-backend.h
+bool ggml_backend_meta_dchain_init(ggml_backend_t backend, const struct ggml_backend_meta_dchain_params * params) {
+    if (backend == nullptr || !ggml_backend_is_meta(backend) || params == nullptr || params->table == nullptr) {
+        return false;
+    }
+    ggml_backend_meta_context * ctx = (ggml_backend_meta_context *) backend->context;
+    auto & dc = ctx->dchain;
+    if (dc.init) {
+        return dc.n_vocab == params->n_vocab && dc.n_embd == params->n_embd && dc.nrows_max >= params->nrows_max &&
+               dc.passes_max >= params->passes_max;
+    }
+    const size_t n = ctx->backend_configs.size();
+    if (n == 0 || n > 16 || params->n_embd <= 0 || params->n_embd % 32 != 0 || params->n_vocab <= 0 || params->nrows_max <= 0 ||
+            params->passes_max < 2 || params->table_size != (size_t) params->n_vocab * (size_t) (params->n_embd / 32) * 34) {
+        return false;
+    }
+    if (n > 1 && (ctx->comm_ctx == nullptr || ctx->comm_allreduce == nullptr)) {
+        return false; // no all-reduce to use as the cross-card barrier
+    }
+    ggml_backend_t     b0  = ctx->backend_configs[0].backend;
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(b0));
+    for (size_t j = 1; j < n; j++) {
+        if (ggml_backend_dev_backend_reg(ggml_backend_get_device(ctx->backend_configs[j].backend)) != reg) {
+            return false;
+        }
+    }
+    if (reg == nullptr) {
+        return false;
+    }
+    dc.fn_alloc = (ggml_backend_meta_context::dchain_alloc_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_dchain_alloc");
+    dc.fn_free  = (ggml_backend_meta_context::dchain_free_t)  ggml_backend_reg_get_proc_address(reg, "ggml_backend_dchain_free");
+    dc.fn_post  = (ggml_backend_meta_context::dchain_post_t)  ggml_backend_reg_get_proc_address(reg, "ggml_backend_dchain_post");
+    dc.fn_pre   = (ggml_backend_meta_context::dchain_pre_t)   ggml_backend_reg_get_proc_address(reg, "ggml_backend_dchain_pre");
+    if (dc.fn_alloc == nullptr || dc.fn_free == nullptr || dc.fn_post == nullptr || dc.fn_pre == nullptr) {
+        dc = ggml_backend_meta_context::dchain_state{};
+        return false;
+    }
+    dc.nrows_max  = params->nrows_max;
+    dc.passes_max = params->passes_max;
+    dc.n_vocab    = params->n_vocab;
+    dc.n_embd     = params->n_embd;
+    const size_t n_rec = (size_t) dc.passes_max * n * (size_t) dc.nrows_max;
+    const size_t n_row = (size_t) dc.passes_max * (size_t) dc.nrows_max;
+    dc.table = dc.fn_alloc(b0, params->table_size, 1);
+    dc.rec   = (ggml_backend_dchain_rec *) dc.fn_alloc(b0, n_rec * sizeof(ggml_backend_dchain_rec), 1);
+    dc.h     = (float *)   dc.fn_alloc(b0, n_row * (size_t) dc.n_embd * sizeof(float), 1);
+    dc.fed   = (int32_t *) dc.fn_alloc(b0, n_row * sizeof(int32_t), 1);
+    bool ok  = dc.table != nullptr && dc.rec != nullptr && dc.h != nullptr && dc.fed != nullptr;
+    dc.bar.assign(n, nullptr);
+    dc.bar_t.resize(n);
+    dc.win.assign(n, nullptr);
+    for (size_t j = 0; ok && j < n; j++) {
+        dc.bar[j] = dc.fn_alloc(ctx->backend_configs[j].backend, 16 * sizeof(float), 0);
+        dc.win[j] = dc.fn_alloc(ctx->backend_configs[j].backend, (size_t) dc.nrows_max * sizeof(int32_t), 0);
+        ok = dc.bar[j] != nullptr && dc.win[j] != nullptr;
+        ggml_tensor & t = dc.bar_t[j];
+        memset(&t, 0, sizeof(t));
+        t.type  = GGML_TYPE_F32;
+        t.op    = GGML_OP_NONE;
+        t.ne[0] = 16;
+        t.ne[1] = t.ne[2] = t.ne[3] = 1;
+        t.nb[0] = sizeof(float);
+        t.nb[1] = t.nb[2] = t.nb[3] = 16 * sizeof(float);
+        t.data  = dc.bar[j];
+        t.flags = GGML_TENSOR_FLAG_COMPUTE;
+        snprintf(t.name, sizeof(t.name), "dchain_barrier");
+    }
+    if (!ok) {
+        ctx->dchain_release();
+        return false;
+    }
+    memcpy(dc.table, params->table, params->table_size);
+    dc.init = true;
+    return true;
+}
+
+void ggml_backend_meta_dchain_free(ggml_backend_t backend) {
+    if (backend == nullptr || !ggml_backend_is_meta(backend)) {
+        return;
+    }
+    ((ggml_backend_meta_context *) backend->context)->dchain_release();
+}
+
+const char * ggml_backend_meta_dchain_arm(ggml_backend_t backend, int pass, int64_t nrows, const struct ggml_tensor * logits,
+                                          const struct ggml_tensor * h_out, struct ggml_tensor * emb_in, struct ggml_tensor * h_in) {
+    if (backend == nullptr || !ggml_backend_is_meta(backend)) {
+        return "not a meta backend";
+    }
+    ggml_backend_meta_context * ctx = (ggml_backend_meta_context *) backend->context;
+    auto & dc = ctx->dchain;
+    const size_t n = ctx->backend_configs.size();
+    if (!dc.init) {
+        return "not initialized";
+    }
+    if (dc.armed) {
+        return "a pass is still armed";
+    }
+    if (pass < 0 || pass >= dc.passes_max) {
+        return "pass out of range";
+    }
+    if (nrows <= 0 || nrows > dc.nrows_max) {
+        return "more rows than the records hold";
+    }
+    if ((emb_in == nullptr) != (h_in == nullptr) || (pass == 0 && emb_in != nullptr)) {
+        return "emb_in and h_in go together, and not with pass 0";
+    }
+    if (logits == nullptr || logits->buffer == nullptr || !ggml_backend_buffer_is_meta(logits->buffer) ||
+            logits->type != GGML_TYPE_F32 || !ggml_is_contiguous(logits) || logits->ne[0] != dc.n_vocab || logits->ne[1] != nrows) {
+        return "logits: not an F32 [n_vocab, nrows] tensor of this backend";
+    }
+    {
+        const ggml_backend_meta_split_state ss = ggml_backend_meta_get_split_state(logits, /*assume_sync =*/ false);
+        if (ss.axis != GGML_BACKEND_SPLIT_AXIS_0 || ss.n_segments != 1 || ss.nr[0] != 1) {
+            return "logits: not split along axis 0";
+        }
+        int64_t col = 0;
+        for (size_t j = 0; j < n; j++) {
+            const ggml_tensor * st = ggml_backend_meta_buffer_simple_tensor(logits, j);
+            if (st == nullptr || st->ne[1] != nrows || st->ne[0] <= 0 || st->type != GGML_TYPE_F32 || !ggml_is_contiguous(st) ||
+                    st->data == nullptr) {
+                return "logits: a card has no usable slice";
+            }
+            col += st->ne[0];
+        }
+        if (col != dc.n_vocab) {
+            return "logits: the slices do not add up to the vocabulary";
+        }
+    }
+    const auto mirrored = [&](const ggml_tensor * t) -> bool {
+        if (t == nullptr || t->buffer == nullptr || !ggml_backend_buffer_is_meta(t->buffer) || t->type != GGML_TYPE_F32 ||
+                !ggml_is_contiguous(t) || t->ne[0] != dc.n_embd || t->ne[1] != nrows) {
+            return false;
+        }
+        if (ggml_backend_meta_get_split_state(t, /*assume_sync =*/ false).axis != GGML_BACKEND_SPLIT_AXIS_MIRRORED) {
+            return false;
+        }
+        for (size_t j = 0; j < n; j++) {
+            const ggml_tensor * st = ggml_backend_meta_buffer_simple_tensor(t, j);
+            if (st == nullptr || st->type != GGML_TYPE_F32 || !ggml_is_contiguous(st) || st->ne[0] != dc.n_embd ||
+                    st->ne[1] != nrows || st->data == nullptr) {
+                return false;
+            }
+        }
+        return true;
+    };
+    if (!mirrored(h_out)) {
+        return "h_out: not a mirrored F32 [n_embd, nrows] tensor of this backend";
+    }
+    if (emb_in != nullptr && !mirrored(emb_in)) {
+        return "emb_in: not a mirrored F32 [n_embd, nrows] tensor of this backend";
+    }
+    if (h_in != nullptr && !mirrored(h_in)) {
+        return "h_in: not a mirrored F32 [n_embd, nrows] tensor of this backend";
+    }
+    // this pass's records: nothing on the cards writes them now (the previous chain was synchronized)
+    for (size_t j = 0; j < n; j++) {
+        for (int64_t r = 0; r < nrows; r++) {
+            ggml_backend_dchain_rec & q = dc.rec[((size_t) pass * n + j) * (size_t) dc.nrows_max + (size_t) r];
+            q     = ggml_backend_dchain_rec{};
+            q.idx = -3;
+        }
+    }
+    for (int64_t r = 0; r < nrows; r++) {
+        dc.fed[(size_t) pass * (size_t) dc.nrows_max + (size_t) r] = -2;
+    }
+    dc.pass     = pass;
+    dc.nrows    = nrows;
+    dc.logits   = logits;
+    dc.h_out    = h_out;
+    dc.emb_in   = emb_in;
+    dc.h_in     = h_in;
+    dc.pre_done = emb_in == nullptr;
+    dc.armed    = true;
+    return nullptr;
+}
+
+bool ggml_backend_meta_dchain_pending(ggml_backend_t backend) {
+    return backend != nullptr && ggml_backend_is_meta(backend) && ((ggml_backend_meta_context *) backend->context)->dchain.armed;
+}
+
+void ggml_backend_meta_dchain_disarm(ggml_backend_t backend) {
+    if (backend != nullptr && ggml_backend_is_meta(backend)) {
+        ((ggml_backend_meta_context *) backend->context)->dchain.armed = false;
+    }
+}
+
+static bool ggml_backend_meta_dchain_run_pre(ggml_backend_t backend) {
+    ggml_backend_meta_context * ctx = (ggml_backend_meta_context *) backend->context;
+    auto & dc = ctx->dchain;
+    const size_t n = ctx->backend_configs.size();
+    GGML_ASSERT(dc.armed && dc.pass > 0 && dc.emb_in != nullptr && dc.h_in != nullptr);
+    const size_t prev = (size_t) (dc.pass - 1);
+    const ggml_backend_dchain_rec * rec_prev = dc.rec + prev * n * (size_t) dc.nrows_max;
+    const float *                   h_prev   = dc.h + prev * (size_t) dc.nrows_max * (size_t) dc.n_embd;
+    int32_t *                       fed_prev = dc.fed + prev * (size_t) dc.nrows_max;
+    for (size_t j = 0; j < n; j++) {
+        ggml_tensor * e = ggml_backend_meta_buffer_simple_tensor(dc.emb_in, j);
+        ggml_tensor * h = ggml_backend_meta_buffer_simple_tensor(dc.h_in, j);
+        if (e == nullptr || h == nullptr ||
+                !dc.fn_pre(ctx->backend_configs[j].backend, e, h, dc.nrows, rec_prev, (int) n, dc.nrows_max, dc.table, dc.n_vocab,
+                           h_prev, j == 0 ? fed_prev : nullptr, dc.win[j])) {
+            return false;
+        }
+    }
+    dc.pre_done = true;
+    return true;
+}
+
+static bool ggml_backend_meta_dchain_run_post(ggml_backend_t backend, const struct ggml_cgraph * cgraph) {
+    ggml_backend_meta_context * ctx = (ggml_backend_meta_context *) backend->context;
+    auto & dc = ctx->dchain;
+    const size_t n = ctx->backend_configs.size();
+    bool found = false;
+    for (int i = cgraph->n_nodes - 1; i >= 0 && !found; i--) {
+        found = cgraph->nodes[i] == dc.logits;
+    }
+    if (!found) {
+        return true; // another split of the graph: stay armed for the one that computes the logits
+    }
+    if (!dc.pre_done) {
+        return false;
+    }
+    int64_t col0 = 0;
+    for (size_t j = 0; j < n; j++) {
+        const ggml_tensor * lt = ggml_backend_meta_buffer_simple_tensor(dc.logits, j);
+        const ggml_tensor * ht = j == 0 ? ggml_backend_meta_buffer_simple_tensor(dc.h_out, 0) : nullptr;
+        if (lt == nullptr || (j == 0 && ht == nullptr)) {
+            return false;
+        }
+        ggml_backend_dchain_rec * rec = dc.rec + ((size_t) dc.pass * n + j) * (size_t) dc.nrows_max;
+        float * hh = j == 0 ? dc.h + (size_t) dc.pass * (size_t) dc.nrows_max * (size_t) dc.n_embd : nullptr;
+        if (!dc.fn_post(ctx->backend_configs[j].backend, lt, dc.nrows, col0, rec, ht, hh)) {
+            return false;
+        }
+        col0 += lt->ne[0];
+    }
+    if (n > 1) {
+        // the cross-card barrier: every card's kernels after this all-reduce run after every card's records are written
+        std::vector<ggml_tensor *> nodes;
+        nodes.reserve(n);
+        for (size_t j = 0; j < n; j++) {
+            nodes.push_back(&dc.bar_t[j]);
+        }
+        if (!ctx->comm_allreduce(ctx->comm_ctx, nodes.data())) {
+            return false;
+        }
+    }
+    dc.armed = false;
+    return true;
+}
+
+bool ggml_backend_meta_dchain_read(ggml_backend_t backend, int pass, int row, struct ggml_backend_meta_dchain_row * out,
+                                   const float ** h) {
+    if (backend == nullptr || !ggml_backend_is_meta(backend) || out == nullptr) {
+        return false;
+    }
+    ggml_backend_meta_context * ctx = (ggml_backend_meta_context *) backend->context;
+    auto & dc = ctx->dchain;
+    const size_t n = ctx->backend_configs.size();
+    if (!dc.init || pass < 0 || pass >= dc.passes_max || row < 0 || row >= dc.nrows_max) {
+        return false;
+    }
+    const ggml_backend_dchain_rec * base = dc.rec + (size_t) pass * n * (size_t) dc.nrows_max;
+    float   best     = -INFINITY;
+    int32_t id       = -1;
+    int32_t cnt_best = 0;
+    int32_t flags    = 0;
+    for (size_t c = 0; c < n; c++) {
+        const ggml_backend_dchain_rec q = base[c * (size_t) dc.nrows_max + (size_t) row];
+        if (q.seq != 1) {
+            flags |= 4;
+        }
+        if (q.flags != 0) {
+            flags |= 1;
+        }
+        // the cards' rule (ggml_backend_sycl_dchain_pre): the largest maximum, the lowest card on equal maxima
+        if (q.idx >= 0 && (id < 0 || q.max > best)) {
+            best     = q.max;
+            id       = q.idx;
+            cnt_best = q.cnt;
+        }
+    }
+    int    n_best = 0;
+    double z      = 0.0;
+    for (size_t c = 0; c < n; c++) {
+        const ggml_backend_dchain_rec q = base[c * (size_t) dc.nrows_max + (size_t) row];
+        if (q.idx >= 0) {
+            n_best += q.max == best ? 1 : 0;
+            z      += (double) q.sumexp * exp((double) q.max - (double) best);
+        }
+    }
+    if (n_best > 1 || cnt_best > 1) {
+        flags |= 2;
+    }
+    if (id < 0) {
+        flags |= 4;
+    }
+    out->id    = id;
+    out->fed   = dc.fed[(size_t) pass * (size_t) dc.nrows_max + (size_t) row];
+    out->max   = best;
+    out->p     = z > 0.0 ? (float) (1.0 / z) : 0.0f;
+    out->flags = flags;
+    if (h != nullptr) {
+        *h = dc.h + ((size_t) pass * (size_t) dc.nrows_max + (size_t) row) * (size_t) dc.n_embd;
+    }
+    return true;
 }

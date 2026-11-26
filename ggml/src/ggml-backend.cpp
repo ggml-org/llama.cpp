@@ -1323,6 +1323,10 @@ struct ggml_backend_sched {
     int n_prefetched;
     int prefetch_split;     // the split that reads the prefetched inputs
     int prefetch_backend_id; // the backend that copies them
+
+    // arc/draft-chain (ggml_backend_sched_set_input_nosync): the copies of host inputs into a split are queued behind
+    // the split backend's pending work instead of waiting for it (false = wait, as before)
+    bool input_nosync;
 };
 
 #define hash_id(tensor) ggml_hash_find_or_insert(&sched->hash_set, tensor)
@@ -2230,6 +2234,8 @@ static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
         } else if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
             { static int n_ = 0; if (getenv("GGML_SCHED_WHY") && n_++ < 6) fprintf(stderr, "[sched] sync site 3 split %d of %d (backend %d)\n", split_id, sched->n_splits, split_backend_id); }
             ggml_backend_event_synchronize(sched->events[split_backend_id][sched->cur_copy]);
+        } else if (sched->input_nosync && input->buffer != NULL && ggml_backend_buffer_is_host(input->buffer)) {
+            // arc/draft-chain: the write is queued behind the backend's pending work (in-order queue)
         } else if (!g_sched_split_synced) {
             { static int n_ = 0; if (getenv("GGML_SCHED_WHY") && n_++ < 6) fprintf(stderr, "[sched] sync site 4 split %d of %d (backend %d)\n", split_id, sched->n_splits, split_backend_id); }
             ggml_backend_synchronize(split_backend);
@@ -2260,6 +2266,15 @@ static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
             ggml_backend_tensor_set_async(split_backend, input_cpy, input->data, 0, ggml_nbytes(input));
             return;
         }
+    }
+
+    // arc/draft-chain (ggml_backend_sched_set_input_nosync): a host tensor computed by the CPU backend is written into the
+    // split backend's input without waiting for the backend: the write is queued behind its pending work
+    if (sched->input_nosync && input->buffer != NULL && ggml_backend_buffer_is_host(input->buffer) &&
+        ggml_backend_dev_type(ggml_backend_get_device(input_backend)) == GGML_BACKEND_DEVICE_TYPE_CPU &&
+        !ggml_backend_sched_is_host_weight(input) && sched->events[split_backend_id][sched->cur_copy] == NULL) {
+        ggml_backend_tensor_copy(input, input_cpy);
+        return;
     }
 
     // wait for the split backend to finish using the input before overwriting it
@@ -3029,6 +3044,28 @@ ggml_backend_t ggml_backend_sched_get_tensor_backend(ggml_backend_sched_t sched,
         return NULL;
     }
     return sched->backends[backend_index];
+}
+
+// arc/draft-chain: see ggml-backend.h
+void ggml_backend_sched_set_input_nosync(ggml_backend_sched_t sched, bool nosync) {
+    GGML_ASSERT(sched);
+    sched->input_nosync = nosync;
+}
+
+struct ggml_tensor * ggml_backend_sched_get_tensor_copy(ggml_backend_sched_t sched, struct ggml_tensor * node, ggml_backend_t backend) {
+    GGML_ASSERT(sched);
+    if (node == NULL || backend == NULL || sched->n_copies != 1 || !sched->is_alloc) {
+        return NULL;
+    }
+    for (int b = 0; b < sched->n_backends; b++) {
+        if (sched->backends[b] == backend) {
+            if (tensor_backend_id(node) == b) {
+                return NULL; // computed on this backend: there is no copy
+            }
+            return tensor_copy(node, b, 0);
+        }
+    }
+    return NULL;
 }
 
 // utils
