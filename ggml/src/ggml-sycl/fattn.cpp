@@ -698,11 +698,10 @@ void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_tensor * dst
                 other_pad = other_pad || ggml_get_op_params_i32(mask, i) != 0;
             }
             if (!other_pad && lp0 > 0 && (int64_t) lp0 * 4 > K->ne[1] * 3) {
-                static int n_log = 0;
-                if (n_log < 2) {
-                    n_log++;
-                    fprintf(stderr, "[sycl] %s: GGML_SYCL_FA_TAIL_SKIP: mask = tail padded by %d of %lld columns, window / compact skipped\n",
-                                  __func__, lp0, (long long) K->ne[1]);
+                static std::atomic<int> n_log[GGML_SYCL_MAX_DEVICES] = {};  // two lines per card
+                if (n_log[ctx.device]++ < 2) {
+                    fprintf(stderr, "[sycl] %s: card %d: GGML_SYCL_FA_TAIL_SKIP: mask = tail padded by %d of %lld columns, window / compact skipped\n",
+                                  __func__, ctx.device, lp0, (long long) K->ne[1]);
                 }
                 ggml_sycl_flash_attn_ext_impl(ctx, dst);
                 return;

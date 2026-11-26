@@ -438,9 +438,9 @@ static bool fa_pgemm(ggml_backend_sycl_context & ctx, ggml_tensor * dst, const s
     if (!fa_pgemm_shape_ok(dst)) {
         return false;
     }
-    static std::atomic<bool> logged{ false };
-    if (!logged.exchange(true)) {
-        fprintf(stderr, "[sycl] %s: GGML_SYCL_FA_PGEMM=%d: key tiles of %d, q >= %d, keys >= %d, softmax %s\n", __func__, on, tile, min_q,
+    static std::atomic<bool> logged[GGML_SYCL_MAX_DEVICES] = {};  // one line per card
+    if (!logged[ctx.device].exchange(true)) {
+        fprintf(stderr, "[sycl] %s: card %d: GGML_SYCL_FA_PGEMM=%d: KV heads %lld, keys %lld, key tiles of %d, q >= %d, keys >= %d, softmax %s\n", __func__, ctx.device, on, (long long) Hkv, (long long) seq, tile, min_q,
                       min_kv, smx ? "SMX" : "v1");
     }
     const int64_t rep = H / Hkv;
