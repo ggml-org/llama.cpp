@@ -24,12 +24,13 @@
 #include <signal.h>
 #endif
 
-static const uint32_t n_vocab = 256;
-static const uint32_t n_embd  = 256;
-static const uint32_t n_ff    = 512;
-static const uint32_t n_head  = 2;
-static const uint32_t n_layer = 4;
-static const float target_bpw = 4.5f;
+static const uint32_t n_vocab  = 256;
+static const uint32_t n_embd   = 256;
+static const uint32_t n_ff     = 512;
+static const uint32_t n_head   = 2;
+static const uint32_t n_layer  = 4;
+static const uint32_t n_ff_odd = 288;
+static const float target_bpw  = 4.5f;
 static bool verbose = false;
 
 static void set_tensor_data(ggml_tensor * tensor, void * /*userdata*/) {
@@ -41,13 +42,13 @@ static void set_tensor_data(ggml_tensor * tensor, void * /*userdata*/) {
 }
 
 // test model
-static bool save_model(const std::string & fname) {
+static bool save_model(const std::string & fname, const uint32_t feed_forward_length) {
     gguf_context_ptr meta(gguf_init_empty());
     gguf_set_val_str(meta.get(), "general.architecture",                   "llama");
     gguf_set_val_u32(meta.get(), "llama.vocab_size",                       n_vocab);
     gguf_set_val_u32(meta.get(), "llama.context_length",                   256);
     gguf_set_val_u32(meta.get(), "llama.embedding_length",                 n_embd);
-    gguf_set_val_u32(meta.get(), "llama.feed_forward_length",              n_ff);
+    gguf_set_val_u32(meta.get(), "llama.feed_forward_length",              feed_forward_length);
     gguf_set_val_u32(meta.get(), "llama.block_count",                      n_layer);
     gguf_set_val_u32(meta.get(), "llama.attention.head_count",             n_head);
     gguf_set_val_u32(meta.get(), "llama.attention.head_count_kv",          n_head);
@@ -388,11 +389,10 @@ static double type_bpw(const quant_run & run, const std::string & name) {
     return it == run.types.end() ? 0.0 : 8.0 * ggml_type_size(it->second) / ggml_blck_size(it->second);
 }
 
-// the error when no probe row gives a tensor a measured score, with the rows counted by cause
-static std::string no_score_error(const size_t n_rows, const size_t n_stray, const size_t n_barred, const size_t n_bad_dkl, const size_t n_other_type) {
+static std::string no_score_error(const size_t n_rows, const size_t n_stray, const size_t n_excluded, const size_t n_bad_dkl, const size_t n_other_type) {
     char text[512];
-    snprintf(text, sizeof(text), "no tensor has a measured score; of the %zu probe rows, %zu name no scored tensor, %zu are at a barred probe type, %zu have a dKL that is not finite and positive, %zu name a scored tensor at another type than its probe type",
-        n_rows, n_stray, n_barred, n_bad_dkl, n_other_type);
+    snprintf(text, sizeof(text), "no tensor has a measured score; of the %zu probe rows, %zu name no scored tensor, %zu are at an excluded probe type, %zu have a dKL that is not finite and positive, %zu name a scored tensor at another type than its probe type",
+        n_rows, n_stray, n_excluded, n_bad_dkl, n_other_type);
 
     return text;
 }
@@ -932,11 +932,11 @@ static void test_type_flags(testing & t, const fixture & f) {
     params.tt_overrides = other;
     const quant_run named = quantize(f.fname_model, f.fname_out, f.im, params);
 
-    // the flags' types barred
+    // the flags' types excluded
     constexpr ggml_type exclude[] = { GGML_TYPE_Q8_0, GGML_TYPE_Q6_K, GGML_TYPE_COUNT };
     params.tt_overrides   = nullptr;
     params.target_exclude = exclude;
-    const quant_run barred = quantize(f.fname_model, f.fname_out, f.im, params);
+    const quant_run excluded = quantize(f.fname_model, f.fname_out, f.im, params);
 
     // only --output-tensor-type: the model is not tied, so the token embedding is not pinned
     params.token_embedding_type = GGML_TYPE_COUNT;
@@ -956,11 +956,11 @@ static void test_type_flags(testing & t, const fixture & f) {
     t.assert_equal("quantize succeeds", 0u, named.rc);
     t.assert_equal("--token-embedding-type beats --tensor-type", std::string("q8_0"), type_name_of(named, "token_embd.weight"));
     t.assert_equal("--output-tensor-type beats --tensor-type", std::string("q6_K"), type_name_of(named, "output.weight"));
-    t.assert_equal("quantize succeeds", 0u, barred.rc);
-    t.assert_equal("excluded --token-embedding-type is reported", (size_t) 1, count_matches(barred.log, "--token-embedding-type pins type q8_0 which is ignored by --target-exclude, keeping the pinned type"));
-    t.assert_equal("excluded --output-tensor-type is reported", (size_t) 1, count_matches(barred.log, "--output-tensor-type pins type q6_K which is ignored by --target-exclude, keeping the pinned type"));
-    t.assert_equal("excluded --token-embedding-type keeps its type", std::string("q8_0"), type_name_of(barred, "token_embd.weight"));
-    t.assert_equal("excluded --output-tensor-type keeps its type", std::string("q6_K"), type_name_of(barred, "output.weight"));
+    t.assert_equal("quantize succeeds", 0u, excluded.rc);
+    t.assert_equal("excluded --token-embedding-type is reported", (size_t) 1, count_matches(excluded.log, "--token-embedding-type pins type q8_0 which is ignored by --target-exclude, keeping the pinned type"));
+    t.assert_equal("excluded --output-tensor-type is reported", (size_t) 1, count_matches(excluded.log, "--output-tensor-type pins type q6_K which is ignored by --target-exclude, keeping the pinned type"));
+    t.assert_equal("excluded --token-embedding-type keeps its type", std::string("q8_0"), type_name_of(excluded, "token_embd.weight"));
+    t.assert_equal("excluded --output-tensor-type keeps its type", std::string("q6_K"), type_name_of(excluded, "output.weight"));
     t.assert_equal("quantize succeeds", 0u, output_only.rc);
     t.assert_equal("--output-tensor-type alone sets the output", std::string("q6_K"), type_name_of(output_only, "output.weight"));
     t.assert_equal("--output-tensor-type alone pins one tensor", (size_t) 1, count_matches(output_only.log, "(pinned)"));
@@ -983,13 +983,13 @@ static void test_probed_file(testing & t, const fixture & f) {
     const uint64_t magic = state_magic(read_file(fname));
     const quant_run rerun = quantize(f.fname_model, f.fname_out, f.im, params);
 
-    // a barred type, scored and loaded from the probed checkpoint
+    // an excluded type, scored and loaded from the probed checkpoint
     const ggml_type exclude[] = { GGML_TYPE_IQ4_XS, GGML_TYPE_COUNT };
     params.target_exclude = exclude;
     params.state_file     = nullptr;
-    const quant_run scored_barred = quantize(f.fname_model, f.fname_out, f.im, params);
+    const quant_run scored_excluded = quantize(f.fname_model, f.fname_out, f.im, params);
     params.state_file = fname.c_str();
-    const quant_run loaded_barred = quantize(f.fname_model, f.fname_out, f.im, params);
+    const quant_run loaded_excluded = quantize(f.fname_model, f.fname_out, f.im, params);
 
     const auto scores = measured_scores(run);
     size_t n_scales = 0;
@@ -1001,7 +1001,7 @@ static void test_probed_file(testing & t, const fixture & f) {
     for (const auto & row : mix_rows(run)) { n_unboosted += row.find(" -\t") != std::string::npos; }
 
     const std::string n_tensors = std::to_string(errors.size()) + " tensors";
-    t.log(hot + " at " + type_name_of(run, hot) + ", " + cold + " at " + type_name_of(run, cold) + "; " + std::to_string(count_row_changes(scored_barred, run)) + " rows change with iq4_xs barred");
+    t.log(hot + " at " + type_name_of(run, hot) + ", " + cold + " at " + type_name_of(run, cold) + "; " + std::to_string(count_row_changes(scored_excluded, run)) + " rows change with iq4_xs excluded");
     t.assert_equal("quantize succeeds", 0u, run.rc);
     t.assert_equal("the summary counts every tensor as probed", (size_t) 1, count_matches(run.log, "measured scores for " + n_tensors + ", 0 not probed, 0 probe rows name no scored tensor"));
     t.assert_equal("each scale is the dKL over the error at q2_K", errors.size(), n_scales);
@@ -1013,10 +1013,10 @@ static void test_probed_file(testing & t, const fixture & f) {
     t.assert_equal("a rerun loads the probed checkpoint", (size_t) 1, count_matches(rerun.log, "using " + fname + " (data for " + n_tensors + " loaded)"));
     t.assert_equal("a rerun scores no tensor", (size_t) 0, count_matches(rerun.log, "processing tensor"));
     t.assert_equal("rerun from the probed checkpoint, mix rows that changed", (size_t) 0, count_row_changes(run, rerun));
-    t.assert_equal("quantize succeeds", 0u, scored_barred.rc);
-    t.assert_equal("quantize succeeds", 0u, loaded_barred.rc);
-    t.assert_equal("a barred run loads the probed checkpoint", (size_t) 0, count_matches(loaded_barred.log, "processing tensor"));
-    t.assert_equal("barred type, rows that differ between the scored and the loaded run", (size_t) 0, count_row_changes(scored_barred, loaded_barred));
+    t.assert_equal("quantize succeeds", 0u, scored_excluded.rc);
+    t.assert_equal("quantize succeeds", 0u, loaded_excluded.rc);
+    t.assert_equal("an excluded run loads the probed checkpoint", (size_t) 0, count_matches(loaded_excluded.log, "processing tensor"));
+    t.assert_equal("excluded type, rows that differ between the scored and the loaded run", (size_t) 0, count_row_changes(scored_excluded, loaded_excluded));
 }
 
 static void test_unprobed_rule(testing & t, const fixture & f) {
@@ -1234,27 +1234,118 @@ static void test_no_measured_score(testing & t, const fixture & f) {
     t.assert_equal("one row with a measured score among the others, the summary counts it", (size_t) 1, count_matches(one_scored.log, one_summary));
 }
 
-static int run_tests(testing & t, const std::filesystem::path & dir) {
-    fixture f;
+static void test_excluded_probe_type(testing & t, const fixture & f) {
+    probe_rows rows;
+    rows.names = scored_names(f);
+    for (const auto & name : rows.names) {
+        const bool down = name.find("ffn_down") != std::string::npos;
+        rows.types.push_back(down ? GGML_TYPE_Q4_0 : GGML_TYPE_Q2_K);
+        rows.dkl.push_back(down ? 1048576.0 : 1.0);
+    }
+    const auto list = rows.list();
+
+    // nothing excluded; saving the measured checkpoint
+    const std::string fname = sibling_path(f, "measured.bpw_state");
+    llama_model_quantize_params params = base_params(f);
+    params.state_file = fname.c_str();
+    params.dkl_probes = list.data();
+    const quant_run run = quantize(f.fname_model, f.fname_out, f.im, params);
+
+    // q4_0 excluded without rows
+    const ggml_type exclude[] = { GGML_TYPE_Q4_0, GGML_TYPE_COUNT };
+    params.target_exclude = exclude;
+    params.state_file     = nullptr;
+    params.dkl_probes     = nullptr;
+    const quant_run estimated = quantize(f.fname_model, f.fname_out, f.im, params);
+    params.dkl_probes = list.data();
+    const quant_run excluded = quantize(f.fname_model, f.fname_out, f.im, params);
+    params.state_file = fname.c_str();
+    const quant_run loaded = quantize(f.fname_model, f.fname_out, f.im, params);
+
+    size_t n_q4_0   = 0;
+    size_t n_hot    = 0;
+    size_t n_warned = 0;
+    size_t n_marked = 0;
+    size_t n_same   = 0;
+    for (uint32_t il = 0; il < n_layer; il++) {
+        const std::string name = "blk." + std::to_string(il) + ".ffn_down.weight";
+        n_q4_0   += count_matches(run.log, "measured score: " + name + " q4_0 ");
+        n_hot    += type_bpw(run, name) == 16.0;
+        n_warned += count_matches(excluded.log, "--target-exclude excludes q4_0, the probe type of " + name + ", the tensor is not probed");
+        n_marked += mix_row_of(excluded, name).find(" (unprobed)") != std::string::npos;
+        n_same   += type_name_of(excluded, name) == type_name_of(estimated, name);
+        t.log(name + ": " + type_name_of(run, name) + " with nothing excluded; with q4_0 excluded " + type_name_of(excluded, name) + ", without rows " + type_name_of(estimated, name));
+    }
+
+    const std::string n_tensors = std::to_string(rows.names.size()) + " tensors";
+    const std::string summary = "measured scores for " + std::to_string(rows.names.size() - n_layer) + " tensors, " + std::to_string(n_layer) + " not probed, 0 probe rows name no scored tensor";
+    t.assert_equal("quantize succeeds", 0u, run.rc);
+    t.assert_equal("nothing excluded, the summary counts every tensor as probed", (size_t) 1, count_matches(run.log, "measured scores for " + n_tensors + ", 0 not probed, 0 probe rows name no scored tensor"));
+    t.assert_equal("each ffn_down, whose rows q2_K blocks do not divide, is measured at q4_0", (size_t) n_layer, n_q4_0);
+    t.assert_equal("nothing excluded, each ffn_down scored 2^20 times higher takes 16 bits", (size_t) n_layer, n_hot);
+    t.assert_equal("quantize succeeds", 0u, estimated.rc);
+    t.assert_equal("an excluded probe type does not stop the run", 0u, excluded.rc);
+    t.assert_equal("the warning names q4_0 and each tensor it leaves unprobed", (size_t) n_layer, n_warned);
+    t.assert_equal("the warning names no other tensor", (size_t) n_layer, count_matches(excluded.log, "--target-exclude excludes "));
+    t.assert_equal("the rows of the tensors left unprobed are marked", (size_t) n_layer, n_marked);
+    t.assert_equal("no other row is marked unprobed", (size_t) n_layer, count_matches(excluded.log, " (unprobed)"));
+    t.assert_equal("the tensors left unprobed keep the types of the existing score with the same exclude", (size_t) n_layer, n_same);
+    t.assert_equal("the summary counts every other tensor as measured", (size_t) 1, count_matches(excluded.log, summary));
+    t.assert_equal("loaded from the measured checkpoint, an excluded probe type does not stop the run", 0u, loaded.rc);
+    t.assert_equal("an excluded run loads the measured checkpoint", (size_t) 1, count_matches(loaded.log, "using " + fname + " (data for " + n_tensors + " loaded)"));
+    t.assert_equal("loaded from the measured checkpoint, mix rows that differ from the scored excluded run", (size_t) 0, count_row_changes(excluded, loaded));
+}
+
+static void test_all_probes_excluded(testing & t, const fixture & f) {
+    // q2_K is the probe type of every scored tensor
+    probe_rows rows;
+    rows.names = scored_names(f);
+    rows.dkl.assign(rows.names.size(), 1.0);
+    const auto list = rows.list();
+    const ggml_type exclude[] = { GGML_TYPE_Q2_K, GGML_TYPE_COUNT };
+    llama_model_quantize_params params = base_params(f);
+    params.state_file     = nullptr;
+    params.target_exclude = exclude;
+    params.dkl_probes     = list.data();
+    const quant_run run = quantize(f.fname_model, f.fname_out, f.im, params);
+
+    t.assert_equal("excluding the probe type of every tensor fails the call", 1u, run.rc);
+    t.assert_equal("the error counts every row at an excluded probe type", (size_t) 1, count_matches(run.log, no_score_error(rows.names.size(), 0, rows.names.size(), 0, 0)));
+}
+
+// the model, its imatrix and the first run, in dir
+static bool make_fixture(fixture & f, const std::filesystem::path & dir, const uint32_t feed_forward_length) {
+    std::filesystem::create_directories(dir);
     f.fname_model = (dir / "model-f32.gguf").string();
     f.fname_out   = (dir / "model-out.gguf").string();
     f.fname_state = (dir / "model.bpw_state").string();
-    if (!save_model(f.fname_model)) {
+    if (!save_model(f.fname_model, feed_forward_length)) {
         fprintf(stderr, "failed to create the model\n");
-        return 1;
+        return false;
     }
 
     f.im = make_imatrix(f.fname_model, 1234);
     if (f.im.names.empty()) {
         fprintf(stderr, "failed to read the model\n");
-        return 1;
+        return false;
     }
 
     f.base = quantize(f.fname_model, f.fname_out, f.im, base_params(f));
     if (f.base.rc != 0) {
         fprintf(stderr, "the first quantization failed:\n%s", f.base.log.c_str());
-        return 1;
+        return false;
     }
+
+    return true;
+}
+
+static int run_tests(testing & t, const std::filesystem::path & dir) {
+    fixture f;
+    if (!make_fixture(f, dir, n_ff)) { return 1; }
+
+    // ffn_down rows of n_ff_odd elements, which probe at q4_0
+    fixture odd;
+    if (!make_fixture(odd, dir / "odd", n_ff_odd)) { return 1; }
 
     t.test("target_bpw",           [&](testing & t) { test_target_bpw(t, f); });
     t.test("target_size",          [&](testing & t) { test_target_size(t, f); });
@@ -1283,6 +1374,8 @@ static int run_tests(testing & t, const std::filesystem::path & dir) {
     t.test("no_probes",            [&](testing & t) { test_no_probes(t, f); });
     t.test("below_taper",          [&](testing & t) { test_below_taper(t, f); });
     t.test("no_measured_score",    [&](testing & t) { test_no_measured_score(t, f); });
+    t.test("excluded_probe_type",  [&](testing & t) { test_excluded_probe_type(t, odd); });
+    t.test("all_probes_excluded",  [&](testing & t) { test_all_probes_excluded(t, f); });
 
     return t.summary();
 }

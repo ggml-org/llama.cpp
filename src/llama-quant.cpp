@@ -943,7 +943,7 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
             if (!qs.ignored_types[t]) { all_ignored = false; break; }
         }
 
-        if (all_ignored) { throw std::runtime_error(format("%s: --target-exclude bars every quant type in the selection pool\n", func)); }
+        if (all_ignored) { throw std::runtime_error(format("%s: --target-exclude excludes every quant type in the selection pool\n", func)); }
     }
 
     // Degrade-one delta-KL rows by tensor and probe type
@@ -2576,7 +2576,7 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
             const auto ev = std::find_if(tn.evaluations.begin(), tn.evaluations.end(), [&](const type_scores & c) { return c.type == pt; });
             if (ev == tn.evaluations.end()) {
                 if (qs.ignored_types[pt]) {
-                    LLAMA_LOG_WARN("%s: --target-exclude bars %s, the probe type of %s, the tensor is not probed\n",
+                    LLAMA_LOG_WARN("%s: --target-exclude excludes %s, the probe type of %s, the tensor is not probed\n",
                         func, ggml_type_name(pt), name.c_str());
                     unprobed.insert(name);
                     n_excluded++;
