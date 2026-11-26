@@ -3223,6 +3223,20 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_IMATRIX}));
     add_opt(common_arg(
+        {"--dkl-probe"},
+        string_format("measure the degrade-one delta-KL of each tensor at Q2_K (default: %s)", params.dkl_probe ? "true" : "false"),
+        [](common_params & params) {
+            params.dkl_probe = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_IMATRIX}));
+    add_opt(common_arg(
+        {"--probe-chunks"}, "N",
+        string_format("number of chunks the probe scores per tensor (default: %d)", params.n_probe_chunks),
+        [](common_params & params, int value) {
+            params.n_probe_chunks = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_IMATRIX}));
+    add_opt(common_arg(
         {"--ids"},
         string_format("only print the token IDs, in a Python-parseable list form like [1, 2, 3] (default: %s)", params.tokenize_ids ? "true" : "false"),
         [](common_params & params) {
