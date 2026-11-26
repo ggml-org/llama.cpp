@@ -683,6 +683,32 @@ void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_tensor * dst
         ggml_sycl_flash_attn_ext_impl(ctx, dst);
         return;
     }
+    // arc/prompt-attn: GGML_SYCL_FA_TAIL_SKIP (default 1, =0 off). Only a mask made by LLAMA_KQ_MASK_TAIL=1 can take
+    // it (without that switch no FA mask is a PAD node, so the path below is unchanged): the mask is the uploaded tail
+    // left-padded with lp0 zero columns, i.e. columns [0, lp0) are visible to every row, from the cells on the host.
+    // Hidden columns can then only lie in [lp0, n_kv); with lp0 * 4 > 3 * n_kv the window keeps more than three
+    // quarters (w0 = 0, w1 >= lp0) and compaction keeps n_kv_g >= lp0 columns, so both are certain to decline: skip
+    // their mask scans and host waits and run the same kernel they would fall through to.
+    {
+        static const int tail_skip = ggml_sycl_get_env("GGML_SYCL_FA_TAIL_SKIP", 1);
+        if (tail_skip && mask->op == GGML_OP_PAD && mask->src[0] != nullptr && ggml_get_op_params_i32(mask, 8) == 0) {
+            const int32_t lp0 = ggml_get_op_params_i32(mask, 0);
+            bool          other_pad = ggml_get_op_params_i32(mask, 1) != 0;
+            for (int i = 2; i < 8; ++i) {
+                other_pad = other_pad || ggml_get_op_params_i32(mask, i) != 0;
+            }
+            if (!other_pad && lp0 > 0 && (int64_t) lp0 * 4 > K->ne[1] * 3) {
+                static int n_log = 0;
+                if (n_log < 2) {
+                    n_log++;
+                    GGML_LOG_INFO("%s: GGML_SYCL_FA_TAIL_SKIP: mask = tail padded by %d of %lld columns, window / compact skipped\n",
+                                  __func__, lp0, (long long) K->ne[1]);
+                }
+                ggml_sycl_flash_attn_ext_impl(ctx, dst);
+                return;
+            }
+        }
+    }
     if (ggml_sycl_flash_attn_ext_compact(ctx, dst)) {
         return;
     }
