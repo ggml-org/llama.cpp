@@ -2364,6 +2364,7 @@ bool llama_context::dchain_arm(llm_graph_result * res, const llama_ubatch & ubat
     ggml_tensor * t_logits = res->get_logits();
     ggml_tensor * t_h      = res->get_h_nextn();
     ggml_tensor * emb_cpy  = nullptr;
+    ggml_tensor * h_cpy    = nullptr;
     if (dchain.fail) {
         why = "an earlier pass of this chain failed";
     } else if (pass >= dchain.n_passes) {
@@ -2402,13 +2403,19 @@ bool llama_context::dchain_arm(llm_graph_result * res, const llama_ubatch & ubat
         emb_cpy = ggml_backend_sched_get_tensor_copy(sched.get(), res->t_dchain_emb, dchain.backend);
         if (emb_cpy == nullptr) {
             why = "the token embedding rows are not computed on the host and copied to the cards";
-        } else if (ggml_backend_sched_get_tensor_backend(sched.get(), res->t_dchain_h) != dchain.backend) {
-            why = "the hidden-state input is not on the tensor-split backend";
+        } else {
+            // the hidden-state input is a graph input: the scheduler keeps it on the host backend ("1.inp") and copies it
+            // into the card split; the chain fills that copy
+            h_cpy = ggml_backend_sched_get_tensor_backend(sched.get(), res->t_dchain_h) == dchain.backend
+                ? res->t_dchain_h
+                : ggml_backend_sched_get_tensor_copy(sched.get(), res->t_dchain_h, dchain.backend);
+            if (h_cpy == nullptr) {
+                why = "the hidden-state input has no copy on the tensor-split backend";
+            }
         }
     }
     if (why == nullptr) {
-        why = ggml_backend_meta_dchain_arm(dchain.backend, pass, ubatch.n_tokens, t_logits, t_h, emb_cpy,
-                                           pass > 0 ? res->t_dchain_h : nullptr);
+        why = ggml_backend_meta_dchain_arm(dchain.backend, pass, ubatch.n_tokens, t_logits, t_h, emb_cpy, h_cpy);
     }
     if (why != nullptr) {
         dchain.fail = true;
