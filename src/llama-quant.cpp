@@ -2537,26 +2537,27 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
     if (all_tensors.empty()) { return {}; }
 
     // Probed tensor's errors are scaled so that its score at the probe type (default Q2_K) is the degrade-one delta-KL
-    // Unprobed tensors keep the types that the shipped pricing gives them, as pins
     std::unordered_map<std::string, double> probe_scale;
     std::unordered_set<std::string> unprobed_pins;
     std::unordered_map<std::string, ggml_type> measured_pins;
     if (probed) {
-        struct probe_price {
+        struct probe_scores {
             ggml_type type;
             double dkl;
             double error;
         };
 
-        std::unordered_map<std::string, probe_price> prices;
+        std::unordered_map<std::string, probe_scores> scores;
         std::unordered_set<std::string> unprobed;
-        std::unordered_set<std::string> scored_names;
+        std::unordered_map<std::string, ggml_type> probe_types;
+        size_t n_bad_dkl = 0;
+        const size_t n_barred = 0;
         for (const auto & tn : all_tensors) {
             const ggml_tensor * tensor = tn.w->tensor;
             const std::string name = ggml_get_name(tensor);
             const std::string remapped = remap_imatrix(name, mapped);
             const ggml_type pt = make_compatible(tensor, GGML_TYPE_Q2_K);
-            scored_names.insert(remapped);
+            probe_types[remapped] = pt;
 
             const auto row = probe_rows.find({ remapped, pt });
             if (row == probe_rows.end()) {
@@ -2565,9 +2566,10 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
             }
 
             if (!std::isfinite(row->second) || row->second <= 0.0) {
-                LLAMA_LOG_WARN("%s: dKL %g of %s at %s is not finite and positive, the tensor is unprobed\n",
+                LLAMA_LOG_WARN("%s: dKL %g of %s at %s is not finite and positive, the tensor is not probed\n",
                     func, row->second, name.c_str(), ggml_type_name(pt));
                 unprobed.insert(name);
+                n_bad_dkl++;
                 continue;
             }
 
@@ -2585,19 +2587,24 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
             }
 
             probe_scale[name] = row->second / ev->error;
-            prices[name] = { pt, row->second, ev->error };
+            scores[name] = { pt, row->second, ev->error };
         }
 
         size_t n_stray = 0;
-        for (const auto & row : probe_rows) { n_stray += scored_names.count(row.first.first) == 0; }
-        LLAMA_LOG_INFO("\t%s: measured scores for %zu tensors, %zu unprobed, %zu probe rows name no scored tensor\n",
+        size_t n_other_type = 0;
+        for (const auto & row : probe_rows) {
+            const auto it = probe_types.find(row.first.first);
+            n_stray      += it == probe_types.end();
+            n_other_type += it != probe_types.end() && it->second != row.first.second;
+        }
+        LLAMA_LOG_INFO("\t%s: measured scores for %zu tensors, %zu not probed, %zu probe rows name no scored tensor\n",
             func, probe_scale.size(), unprobed.size(), n_stray);
 
         if (probe_scale.empty()) {
-            LLAMA_LOG_WARN("%s: no tensor has a probe row, using the existing scores\n", func);
+            throw std::runtime_error(format("%s: no tensor has a measured score; of the %zu probe rows, %zu name no scored tensor, %zu are at a barred probe type, %zu have a dKL that is not finite and positive, %zu name a scored tensor at another type than its probe type\n",
+                func, probe_rows.size(), n_stray, n_barred, n_bad_dkl, n_other_type));
         } else {
             if (!unprobed.empty()) {
-                // the shipped pricing on the same scored tensors, without checkpoint and probes
                 llama_model_quantize_params params_t = * qs.params;
                 params_t.state_file = nullptr;
                 params_t.dkl_probes = nullptr;
@@ -2629,8 +2636,8 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
 
             for (const auto * tw : tensors) {
                 const std::string name = ggml_get_name(tw->tensor);
-                const auto it = prices.find(name);
-                if (it == prices.end()) { continue; }
+                const auto it = scores.find(name);
+                if (it == scores.end()) { continue; }
                 LLAMA_LOG_INFO("\t%s: measured score: %s %s dkl=%.17g err=%.17g scale=%.17g\n",
                     func, name.c_str(), ggml_type_name(it->second.type), it->second.dkl, it->second.error, probe_scale.at(name));
             }
