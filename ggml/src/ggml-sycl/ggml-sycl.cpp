@@ -10551,6 +10551,122 @@ struct sycl_prof_guard {
     }
 };
 
+// arc/combine-fixed (GGML_SYCL_TP_P2P_ADDFUSE=1): the ring combine does not submit its add kernel; the card's next
+// graph does. If that graph starts with a plain ADD of the combined tensor and another tensor (the residual add), one
+// kernel forms the sum exactly as the ring's add kernel does (own partial clamped and rounded to f16, the other cards'
+// f16 partials added in ascending card order, in f32), stores it, and writes sum + other to the ADD's output; the ADD
+// node is then skipped. Otherwise the ring's add kernel is submitted unchanged before the graph's first node.
+struct ggml_sycl_p2p_pending_t {
+    bool                            valid = false;
+    ggml_backend_sycl_context *     ctx   = nullptr;
+    ze_command_list_handle_t        cl    = nullptr;
+    ze_event_handle_t               w[8]  = {};
+    uint32_t                        nw    = 0;
+    ze_event_handle_t               done  = nullptr;
+    float *                         o     = nullptr;   // the card's partial = the combined tensor
+    std::array<const uint8_t *, 16> op{};              // the other cards' f16 partials on this card, ascending card order
+    int                             no    = 0;
+    int64_t                         nelem = 0;
+};
+static ggml_sycl_p2p_pending_t g_sycl_p2p_pending[64];   // by device id; written by the all-reduce, taken by the device's next graph
+static std::atomic<int>        g_sycl_p2p_pending_n{ 0 };
+static std::atomic<uint64_t>   g_sycl_p2p_addfuse_fused{ 0 }, g_sycl_p2p_addfuse_plain{ 0 };
+
+static bool ggml_sycl_tp_p2p_addfuse() {
+    static const bool v = [] { const char * e = getenv("GGML_SYCL_TP_P2P_ADDFUSE"); return e && atoi(e) != 0; }();
+    return v;
+}
+
+// h == nullptr: the ring's add kernel as it is; else also h = sum + r (h may be the partial's or r's own memory)
+static void ggml_sycl_p2p_pending_run(ggml_sycl_p2p_pending_t & p, float * h, const float * r) {
+    if (zeCommandListAppendWaitOnEvents(p.cl, p.nw, p.w) != ZE_RESULT_SUCCESS) {
+        GGML_ABORT("[sycl-tp] p2p: wait failed");
+    }
+    queue_ptr     q     = p.ctx->stream();
+    float *       o     = p.o;
+    const auto    op    = p.op;
+    const int     no    = p.no;
+    const int64_t nelem = p.nelem;
+    if (h == nullptr) {
+        q->parallel_for(sycl::range<1>(nelem), [=](sycl::id<1> idx) {
+            float own = o[idx];
+            own       = own > 65504.0f ? 65504.0f : (own < -65504.0f ? -65504.0f : own);
+            float acc = (float) (sycl::half) own;
+            for (int s2 = 0; s2 < no; ++s2) {
+                acc += (float) ((const sycl::half *) op[s2])[idx];
+            }
+            o[idx] = acc;
+        });
+        g_sycl_p2p_addfuse_plain.fetch_add(1, std::memory_order_relaxed);
+    } else if (h == o) {
+        // the ADD writes in place of the combined tensor: nothing else reads the sum
+        q->parallel_for(sycl::range<1>(nelem), [=](sycl::id<1> idx) {
+            float own = o[idx];
+            own       = own > 65504.0f ? 65504.0f : (own < -65504.0f ? -65504.0f : own);
+            float acc = (float) (sycl::half) own;
+            for (int s2 = 0; s2 < no; ++s2) {
+                acc += (float) ((const sycl::half *) op[s2])[idx];
+            }
+            o[idx] = acc + r[idx];
+        });
+        g_sycl_p2p_addfuse_fused.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        q->parallel_for(sycl::range<1>(nelem), [=](sycl::id<1> idx) {
+            float own = o[idx];
+            own       = own > 65504.0f ? 65504.0f : (own < -65504.0f ? -65504.0f : own);
+            float acc = (float) (sycl::half) own;
+            for (int s2 = 0; s2 < no; ++s2) {
+                acc += (float) ((const sycl::half *) op[s2])[idx];
+            }
+            const float rv = r[idx];
+            o[idx] = acc;
+            h[idx] = acc + rv;
+        });
+        g_sycl_p2p_addfuse_fused.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (zeCommandListAppendSignalEvent(p.cl, p.done) != ZE_RESULT_SUCCESS) {
+        GGML_ABORT("[sycl-tp] p2p: signal failed");
+    }
+    p.valid = false;
+    g_sycl_p2p_pending_n.fetch_sub(1, std::memory_order_release);
+    const uint64_t nf = g_sycl_p2p_addfuse_fused.load(std::memory_order_relaxed), np = g_sycl_p2p_addfuse_plain.load(std::memory_order_relaxed);
+    if ((nf + np) % 15000 == 3000) {
+        fprintf(stderr, "[sycl-tp] p2p addfuse: %llu ring adds fused with the next ADD, %llu submitted alone\n", (unsigned long long) nf,
+                (unsigned long long) np);
+    }
+}
+
+// the first node a graph launches (nullptr: the graph launches nothing): a pending ring add of this device goes first.
+// Returns true if the node (an ADD) was computed here.
+static bool ggml_sycl_p2p_pending_first_node(ggml_backend_sycl_context & ctx, const ggml_tensor * node, bool may_fuse) {
+    const int dev = ctx.device;
+    if (dev < 0 || dev >= 64 || !g_sycl_p2p_pending[dev].valid) {
+        return false;
+    }
+    ggml_sycl_p2p_pending_t & p = g_sycl_p2p_pending[dev];
+    float *       h = nullptr;
+    const float * r = nullptr;
+    if (may_fuse && node != nullptr && p.ctx == &ctx && node->op == GGML_OP_ADD && node->type == GGML_TYPE_F32 &&
+        node->src[0] != nullptr && node->src[1] != nullptr && node->src[0]->type == GGML_TYPE_F32 &&
+        node->src[1]->type == GGML_TYPE_F32 && ggml_nelements(node) == p.nelem && ggml_are_same_shape(node, node->src[0]) &&
+        ggml_are_same_shape(node, node->src[1]) && ggml_is_contiguous(node) && ggml_is_contiguous(node->src[0]) &&
+        ggml_is_contiguous(node->src[1]) && node->data != nullptr &&
+        ((node->src[0]->data == (void *) p.o) != (node->src[1]->data == (void *) p.o))) {
+        r = (const float *) (node->src[0]->data == (void *) p.o ? node->src[1]->data : node->src[0]->data);
+        h = (float *) node->data;
+    }
+    ggml_sycl_p2p_pending_run(p, h, r);
+    return h != nullptr;
+}
+
+static void ggml_sycl_p2p_pending_flush_all() {
+    for (int d = 0; d < 64; ++d) {
+        if (g_sycl_p2p_pending[d].valid) {
+            ggml_sycl_p2p_pending_run(g_sycl_p2p_pending[d], nullptr, nullptr);
+        }
+    }
+}
+
 static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * sycl_ctx, ggml_cgraph * cgraph) {
     // MERGE (unified/main): this head is the 27B line's (graph epoch, GGML_SYCL_OP_TIMING); the structs it uses are
     // defined above, before sycl_qsa_pool_match. The Flash Next line's head follows.
@@ -10682,8 +10798,35 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
         ggml_sycl_qsa_memo_note_node(*sycl_ctx, cgraph->nodes[i]);
     }
 
+    // arc/combine-fixed: a ring add left to this graph by the all-reduce (GGML_SYCL_TP_P2P_ADDFUSE) goes before the first
+    // node the graph launches; if the graph launches nothing, when it ends
+    struct p2p_pending_guard_t {
+        ggml_backend_sycl_context * c;
+        bool                        checked = false;
+        ~p2p_pending_guard_t() {
+            if (!checked && g_sycl_p2p_pending_n.load(std::memory_order_acquire) > 0) {
+                ggml_sycl_p2p_pending_first_node(*c, nullptr, false);
+            }
+        }
+    } p2p_pending_guard{ sycl_ctx };
     for (int i = 0; i < cgraph->n_nodes; i++) {
         ggml_tensor * node = cgraph->nodes[i];
+        if (!p2p_pending_guard.checked && !ggml_sycl_is_view_or_noop(node) && (node->flags & GGML_TENSOR_FLAG_COMPUTE) != 0) {
+            p2p_pending_guard.checked = true;
+            if (g_sycl_p2p_pending_n.load(std::memory_order_acquire) > 0) {
+                // only an ADD that the code below would run as a plain ADD
+                const bool plain_add =
+                    node->op == GGML_OP_ADD && qsa_memos.find(node) == qsa_memos.end() && qsa_skip.count(node) == 0 &&
+                    qsa_pools.find(node) == qsa_pools.end() && gdn_skip.count(node) == 0 && getenv("GGML_SYCL_EW_FUSE") == nullptr &&
+                    getenv("GGML_SYCL_EW_FUSE2") == nullptr && getenv("GGML_SYCL_EW_DAG") == nullptr &&
+                    !ggml_sycl_can_fuse(cgraph, i, { GGML_OP_ADD, GGML_OP_ADD }, {}) &&
+                    !(i + 2 < cgraph->n_nodes && cgraph->nodes[i + 1]->op == GGML_OP_UNARY &&
+                      ggml_sycl_can_fuse(cgraph, i, { GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_MUL }, { ggml_get_unary_op(cgraph->nodes[i + 1]) }));
+                if (ggml_sycl_p2p_pending_first_node(*sycl_ctx, node, plain_add)) {
+                    continue;
+                }
+            }
+        }
         sycl_prof_guard prof(sycl_ctx, node, i);
         if (!qsa_memos.empty()) {
             const auto it = qsa_memos.find(node);
@@ -14192,6 +14335,9 @@ static bool ggml_sycl_comm_p2p_ovl(ggml_backend_sycl_comm_context * comm, struct
 }
 
 static bool ggml_sycl_comm_allreduce_p2p(ggml_backend_sycl_comm_context * comm, struct ggml_tensor ** tensors) {
+    if (g_sycl_p2p_pending_n.load(std::memory_order_acquire) > 0) {
+        ggml_sycl_p2p_pending_flush_all();   // a deferred ring add that no graph took (not expected)
+    }
     const int64_t p2p_min = ggml_sycl_tp_p2p_min();
     if (p2p_min <= 0 || comm->p2p_state < 0 || comm->prep_valid) {
         return false;
@@ -14481,9 +14627,6 @@ static bool ggml_sycl_comm_allreduce_p2p(ggml_backend_sycl_comm_context * comm, 
                 w[nw++] = ev(k, KB + s, i);   // own copy-engine reads (of the partial or a slot) are over
             }
         }
-        if (zeCommandListAppendWaitOnEvents(comm->p2p_cl[i], nw, w) != ZE_RESULT_SUCCESS) {
-            GGML_ABORT("[sycl-tp] p2p: wait failed");
-        }
         std::array<const uint8_t *, 16> op{};
         int no = 0;
         for (size_t j = 0; j < n; ++j) {
@@ -14492,6 +14635,32 @@ static bool ggml_sycl_comm_allreduce_p2p(ggml_backend_sycl_comm_context * comm, 
             }
         }
         float * o = (float *) tensors[i]->data;
+        {
+            // arc/combine-fixed: leave the add to this card's next graph (see ggml_sycl_p2p_pending_t)
+            ggml_backend_sycl_context * bctx = (ggml_backend_sycl_context *) comm->backends[i]->context;
+            if (ggml_sycl_tp_p2p_addfuse() && f16 && !bcs && p2p_exp == 0 && nw <= 8 && bctx->device >= 0 && bctx->device < 64 &&
+                !sycl_worker_enabled() && !ggml_sycl_graph_cache_enabled() && !g_ggml_sycl_enable_graph &&
+                !g_sycl_p2p_pending[bctx->device].valid) {
+                ggml_sycl_p2p_pending_t & pd = g_sycl_p2p_pending[bctx->device];
+                pd.ctx = bctx;
+                pd.cl  = comm->p2p_cl[i];
+                pd.nw  = nw;
+                for (uint32_t x = 0; x < nw; ++x) {
+                    pd.w[x] = w[x];
+                }
+                pd.done  = ev(k, KD, i);
+                pd.o     = o;
+                pd.op    = op;
+                pd.no    = no;
+                pd.nelem = nelem;
+                pd.valid = true;
+                g_sycl_p2p_pending_n.fetch_add(1, std::memory_order_release);
+                continue;
+            }
+        }
+        if (zeCommandListAppendWaitOnEvents(comm->p2p_cl[i], nw, w) != ZE_RESULT_SUCCESS) {
+            GGML_ABORT("[sycl-tp] p2p: wait failed");
+        }
         if (p2p_exp == 4 || p2p_exp == 5) {
             // speed probe: no add kernel
         } else if (own16) {
