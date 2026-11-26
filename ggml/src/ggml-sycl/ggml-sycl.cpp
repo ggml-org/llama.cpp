@@ -13653,7 +13653,7 @@ static bool ggml_sycl_comm_p2p_init(ggml_backend_sycl_comm_context * comm) {
 // GGML_SYCL_TP_P2P_OWN16=1    the add kernel reads the card's own partial as f16 from its send slot (what the convert
 //                             kernel wrote: the number the add kernel recomputes today) instead of the f32 tensor:
 //                             7.85 MB less to read per card and 768-token combine, same sum
-// GGML_SYCL_TP_P2P_OVL=<C>    convert, pushes and add in C chunks, with the pushes on a copy-engine list of the sending
+// GGML_SYCL_TP_P2P_CHUNK=<C>    convert, pushes and add in C chunks, with the pushes on a copy-engine list of the sending
 //                             card: chunk c is pushed while the compute engine converts chunk c+1, and chunk c is added
 //                             while chunk c+1 of the forward hop arrives. Same arithmetic per element, same order.
 // GGML_SYCL_TP_P2P_EXP=3/4/5  wrong-output speed probes: 3 no convert kernel, 4 no add kernel, 5 events only
@@ -13666,7 +13666,7 @@ static bool ggml_sycl_tp_p2p_own16() {
     return v;
 }
 static int ggml_sycl_tp_p2p_ovl_chunks() {
-    static const int v = [] { const char * e = getenv("GGML_SYCL_TP_P2P_OVL"); const int x = e ? atoi(e) : 0; return x < 0 ? 0 : (x > 16 ? 16 : x); }();
+    static const int v = [] { const char * e = getenv("GGML_SYCL_TP_P2P_CHUNK"); const int x = e ? atoi(e) : 0; return x < 0 ? 0 : (x > 16 ? 16 : x); }();
     return v;
 }
 
@@ -13678,12 +13678,16 @@ struct ggml_sycl_p2p_stats_t {
         int               n = 0, mode = 0, left = 0;
         int64_t           nelem = 0;
         uint64_t          seq   = 0;
+        int64_t           t_enter = 0, t_push = 0;   // host: entry into the ring function, all commands appended
         bool              late = false, swept = false;
     };
     struct agg {
         uint64_t cnt = 0, late = 0, nseg = 0;
         double   skew = 0, conv = 0, push = 0, fwdw = 0, fwd = 0, addw = 0, add = 0, wall = 0, card = 0, seg = 0;
         double   r_cv = 0, r_p1 = 0, r_p2 = 0, r_ad = 0;
+        double   slack = 0, bgap = 0;
+        uint64_t nbgap = 0;
+        double   early[MAXN] = {}, c_seg[MAXN] = {}, c_conv[MAXN] = {}, c_push[MAXN] = {}, c_fwd[MAXN] = {}, c_add[MAXN] = {};
     };
     int                   every = 0;
     std::mutex            m;
@@ -13691,6 +13695,10 @@ struct ggml_sycl_p2p_stats_t {
     std::atomic<uint64_t> pushed{ 0 }, done{ 0 };
     std::atomic<int64_t>  host_ns{ 0 }, host_wait_ns{ 0 };
     std::atomic<uint64_t> host_calls{ 0 }, host_waits{ 0 };
+    std::atomic<int64_t>  host_gap_ns{ 0 }, host_bgap_ns{ 0 };   // host time between two ring calls (< 20 ms / longer)
+    std::atomic<uint64_t> host_gaps{ 0 }, host_bgaps{ 0 };
+    int64_t               last_exit = 0, last_enter = 0;   // submitting thread only
+    uint64_t              dump_first = 0, dump_n = 0;
     uint64_t              nseq = 0;                 // submitting thread only
     std::vector<uint64_t> set_seq[2];               // submitting thread only: last job that used an event set, per path
     std::map<std::string, uint64_t> shapes;         // submitting thread only
@@ -13700,8 +13708,9 @@ struct ggml_sycl_p2p_stats_t {
         return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
     }
     void push(job & jb, int path, size_t set, size_t n_sets) {
-        jb.seq  = ++nseq;
-        jb.left = NK * jb.n;
+        jb.seq    = ++nseq;
+        jb.left   = NK * jb.n;
+        jb.t_push = now();
         {
             std::lock_guard<std::mutex> l(m);
             pending.push_back(jb);
@@ -13797,12 +13806,50 @@ struct ggml_sycl_p2p_stats_t {
                         a.r_p2 += (double) (jb.t[P2][j] - tl) / n;
                         a.r_ad += (double) (jb.t[AD][j] - tl) / n;
                     }
-                    if (last_seq != 0 && jb.seq == last_seq + 1) {
-                        for (int j = 0; j < n; ++j) {
-                            a.seg += (double) (jb.t[SEG][j] - last_ad[j]) / n;
-                        }
-                        a.nseg++;
+                    a.slack += (double) (tf - jb.t_push);
+                    for (int j = 0; j < n; ++j) {
+                        const int     pj = (j + n - 1) % n;
+                        const int64_t fs = std::max(jb.t[P1][j], jb.t[P1][pj]);
+                        const int64_t as = std::max(std::max(jb.t[P2][j], jb.t[P2][pj]), jb.t[P1][pj]);
+                        a.early[j]  += (double) (tl - jb.t[SEG][j]);
+                        a.c_conv[j] += (double) (jb.t[CV][j] - jb.t[SEG][j]);
+                        a.c_push[j] += (double) (jb.t[P1][j] - jb.t[CV][j]);
+                        a.c_fwd[j]  += (double) (jb.t[P2][j] - fs);
+                        a.c_add[j]  += (double) (jb.t[AD][j] - as);
                     }
+                    if (last_seq != 0 && jb.seq == last_seq + 1) {
+                        int64_t la = last_ad[0];
+                        for (int j = 1; j < n; ++j) {
+                            la = std::max(la, last_ad[j]);
+                        }
+                        if (tf - la > 20000000) {
+                            a.bgap += (double) (tf - la);   // a batch boundary (or an idle server), not a segment
+                            a.nbgap++;
+                        } else {
+                            for (int j = 0; j < n; ++j) {
+                                a.seg      += (double) (jb.t[SEG][j] - last_ad[j]) / n;
+                                a.c_seg[j] += (double) (jb.t[SEG][j] - last_ad[j]);
+                            }
+                            a.nseg++;
+                        }
+                    }
+                }
+                if (jb.seq >= dump_first && jb.seq < dump_first + dump_n) {
+                    int64_t la = last_ad[0];
+                    for (int j = 1; j < n; ++j) {
+                        la = std::max(la, last_ad[j]);
+                    }
+                    char b[512];
+                    int  o = snprintf(b, sizeof(b), "[sycl-tp] p2p dump: %llu path %d ne %lld late %d host enter %lld push %lld |",
+                                      (unsigned long long) jb.seq, jb.mode, (long long) jb.nelem, (int) jb.late,
+                                      (long long) ((jb.t_enter - la) / 1000), (long long) ((jb.t_push - la) / 1000));
+                    for (int j = 0; j < n && o < (int) sizeof(b) - 80; ++j) {
+                        o += snprintf(b + o, sizeof(b) - o, " c%d seg %lld cv %lld p1 %lld p2 %lld ad %lld |", j,
+                                      (long long) ((jb.t[SEG][j] - la) / 1000), (long long) ((jb.t[CV][j] - la) / 1000),
+                                      (long long) ((jb.t[P1][j] - la) / 1000), (long long) ((jb.t[P2][j] - la) / 1000),
+                                      (long long) ((jb.t[AD][j] - la) / 1000));
+                    }
+                    fprintf(stderr, "%s\n", b);
                 }
                 for (int j = 0; j < n; ++j) {
                     last_ad[j] = jb.t[AD][j];
@@ -13813,8 +13860,12 @@ struct ggml_sycl_p2p_stats_t {
                 if (++n_acc % (uint64_t) every == 0) {
                     const uint64_t hc = host_calls.exchange(0), hw = host_waits.exchange(0);
                     const int64_t  hn = host_ns.exchange(0), hwn = host_wait_ns.exchange(0);
-                    fprintf(stderr, "[sycl-tp] p2p stats: %llu combines; host: %.1f us per call in the ring function, of it %.1f us in %llu waits for a free event set\n",
-                            (unsigned long long) n_acc, hc ? hn / 1e3 / hc : 0.0, hc ? hwn / 1e3 / hc : 0.0, (unsigned long long) hw);
+                    const uint64_t hg = host_gaps.exchange(0), hb = host_bgaps.exchange(0);
+                    const int64_t  hgn = host_gap_ns.exchange(0), hbn = host_bgap_ns.exchange(0);
+                    fprintf(stderr, "[sycl-tp] p2p stats: %llu combines; host: %.1f us per call in the ring function, of it %.1f us in %llu waits for a free event set; "
+                                    "host time between two ring calls %.1f us (n=%llu), longer than 20 ms: %llu x %.1f ms\n",
+                            (unsigned long long) n_acc, hc ? hn / 1e3 / hc : 0.0, hc ? hwn / 1e3 / hc : 0.0, (unsigned long long) hw,
+                            hg ? hgn / 1e3 / hg : 0.0, (unsigned long long) hg, (unsigned long long) hb, hb ? hbn / 1e6 / hb : 0.0);
                     for (auto & kv : aggs) {
                         const agg &  g = kv.second;
                         const double c = g.cnt ? 1e3 * g.cnt : 1.0;   // -> us
@@ -13826,6 +13877,20 @@ struct ggml_sycl_p2p_stats_t {
                                 kv.first.first, (long long) kv.first.second, (unsigned long long) g.cnt, (unsigned long long) g.late,
                                 g.skew / c, g.wall / c, g.conv / c, g.push / c, g.fwdw / c, g.fwd / c, g.addw / c, g.add / c, g.card / c,
                                 g.r_cv / c, g.r_p1 / c, g.r_p2 / c, g.r_ad / c, g.nseg ? g.seg / 1e3 / g.nseg : 0.0, (unsigned long long) g.nseg);
+                        std::string pc;
+                        for (int j = 0; j < MAXN; ++j) {
+                            if (g.c_push[j] == 0) {
+                                continue;
+                            }
+                            char b[200];
+                            snprintf(b, sizeof(b), " card %d: ready %.1f before the last, segment %.1f, convert %.1f, push %.1f, forward %.1f, add %.1f;", j,
+                                     g.early[j] / c, g.nseg ? g.c_seg[j] / 1e3 / g.nseg : 0.0, g.c_conv[j] / c, g.c_push[j] / c, g.c_fwd[j] / c, g.c_add[j] / c);
+                            pc += b;
+                        }
+                        fprintf(stderr, "[sycl-tp] p2p stats: path %d, %lld elements, per card (us):%s host commands appended %.1f us before the first card was ready; "
+                                        "gaps over 20 ms between two combines: %llu x %.1f ms\n",
+                                kv.first.first, (long long) kv.first.second, pc.c_str(), g.slack / c, (unsigned long long) g.nbgap,
+                                g.nbgap ? g.bgap / 1e6 / g.nbgap : 0.0);
                     }
                     aggs.clear();
                 }
@@ -13841,6 +13906,13 @@ static ggml_sycl_p2p_stats_t * ggml_sycl_p2p_stats() {
         }
         auto * p  = new ggml_sycl_p2p_stats_t;   // lives until the process ends
         p->every = ggml_sycl_tp_p2p_stats_every();
+        if (const char * e = getenv("GGML_SYCL_TP_P2P_STATS_DUMP")) {   // <first combine>:<count>: one raw line per combine
+            unsigned long long a = 0, b = 0;
+            if (sscanf(e, "%llu:%llu", &a, &b) == 2) {
+                p->dump_first = a;
+                p->dump_n     = b;
+            }
+        }
         std::thread([p] { p->run(); }).detach();
         fprintf(stderr, "[sycl-tp] p2p stats: sampler on, a report every %d combines\n", p->every);
         return p;
@@ -13873,7 +13945,7 @@ static bool ggml_sycl_comm_p2p_ovl_init(ggml_backend_sycl_comm_context * comm) {
             zctx        = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(q->get_context());
         }
     } catch (const sycl::exception & e) {
-        fprintf(stderr, "[sycl-tp] p2p ovl: interop failed: %s\n", e.what());
+        fprintf(stderr, "[sycl-tp] p2p chunk: interop failed: %s\n", e.what());
         return false;
     }
     for (size_t i = 0; i < n; ++i) {
@@ -13895,7 +13967,7 @@ static bool ggml_sycl_comm_p2p_ovl_init(ggml_backend_sycl_comm_context * comm) {
         qd.flags   = ZE_COMMAND_QUEUE_FLAG_IN_ORDER;
         qd.mode    = ZE_COMMAND_QUEUE_MODE_ASYNCHRONOUS;
         if (ord < 0 || zeCommandListCreateImmediate(zctx, zdev[i], &qd, &cl) != ZE_RESULT_SUCCESS) {
-            fprintf(stderr, "[sycl-tp] p2p ovl: no copy-engine list on card %zu (ordinal %d)\n", i, ord);
+            fprintf(stderr, "[sycl-tp] p2p chunk: no copy-engine list on card %zu (ordinal %d)\n", i, ord);
             for (auto c : o.bcs) {
                 zeCommandListDestroy(c);
             }
@@ -13924,7 +13996,7 @@ static bool ggml_sycl_comm_p2p_ovl_init(ggml_backend_sycl_comm_context * comm) {
         }
     }
     o.used.assign(o.K, 0);
-    fprintf(stderr, "[sycl-tp] p2p ovl: ring combines in %zu chunks, pushes on the copy engines (%zu event sets of %zu events)\n", o.C, o.K, o.per);
+    fprintf(stderr, "[sycl-tp] p2p chunk: ring combines in %zu chunks, pushes on the copy engines (%zu event sets of %zu events)\n", o.C, o.K, o.per);
     return true;
 }
 
@@ -13938,7 +14010,7 @@ static bool ggml_sycl_comm_p2p_ovl(ggml_backend_sycl_comm_context * comm, struct
     if (o.state == 0) {
         o.state = ggml_sycl_comm_p2p_ovl_init(comm) ? 1 : -1;
         if (o.state < 0) {
-            fprintf(stderr, "[sycl-tp] p2p ovl: unavailable, the ring runs unchunked\n");
+            fprintf(stderr, "[sycl-tp] p2p chunk: unavailable, the ring runs unchunked\n");
             return false;
         }
     }
@@ -13955,7 +14027,7 @@ static bool ggml_sycl_comm_p2p_ovl(ggml_backend_sycl_comm_context * comm, struct
     auto ev = [&](size_t set, size_t kind, size_t dev) { return o.ev[set * o.per + kind * n + dev]; };
     auto chk = [](ze_result_t r, const char * what) {
         if (r != ZE_RESULT_SUCCESS) {
-            GGML_ABORT("[sycl-tp] p2p ovl: %s failed (%d)", what, (int) r);
+            GGML_ABORT("[sycl-tp] p2p chunk: %s failed (%d)", what, (int) r);
         }
     };
     ggml_sycl_p2p_stats_t * st = n <= ggml_sycl_p2p_stats_t::MAXN ? ggml_sycl_p2p_stats() : nullptr;
@@ -14104,8 +14176,9 @@ static bool ggml_sycl_comm_p2p_ovl(ggml_backend_sycl_comm_context * comm, struct
     if (st) {
         ggml_sycl_p2p_stats_t::job jb;
         jb.n     = (int) n;
-        jb.mode  = 2;
-        jb.nelem = nelem;
+        jb.mode    = 2;
+        jb.nelem   = nelem;
+        jb.t_enter = st->last_enter;
         for (size_t j = 0; j < n; ++j) {
             jb.ev[ggml_sycl_p2p_stats_t::SEG][j] = ev(k, KSG, j);
             jb.ev[ggml_sycl_p2p_stats_t::CV][j]  = ev(k, C - 1, j);
@@ -14207,12 +14280,24 @@ static bool ggml_sycl_comm_allreduce_p2p(ggml_backend_sycl_comm_context * comm, 
         int64_t                 t0;
         ~host_timer_t() {
             if (st) {
-                st->host_ns += ggml_sycl_p2p_stats_t::now() - t0;
+                st->last_exit = ggml_sycl_p2p_stats_t::now();
+                st->host_ns  += st->last_exit - t0;
                 st->host_calls++;
             }
         }
     } host_timer{ st, st ? ggml_sycl_p2p_stats_t::now() : 0 };
     if (st) {
+        if (st->last_exit != 0) {
+            const int64_t gap = host_timer.t0 - st->last_exit;
+            if (gap > 20000000) {
+                st->host_bgap_ns += gap;
+                st->host_bgaps++;
+            } else {
+                st->host_gap_ns += gap;
+                st->host_gaps++;
+            }
+        }
+        st->last_enter = host_timer.t0;
         st->shape(tensors[0]);
     }
     {
@@ -14330,6 +14415,13 @@ static bool ggml_sycl_comm_allreduce_p2p(ggml_backend_sycl_comm_context * comm, 
             if (st && zeCommandListAppendSignalEvent(comm->p2p_cl[j], ev(k, KB, j)) != ZE_RESULT_SUCCESS) {
                 GGML_ABORT("[sycl-tp] p2p: signal failed");   // stats: the card's segment is done (kind KB is free without BCS)
             }
+            // diagnostic (with STATS only): m more kernel launches of 16 elements before the convert, to read the cost of
+            // one launch off the convert time; the convert overwrites what they write
+            static const int diag_nop = [] { const char * e = getenv("GGML_SYCL_TP_P2P_DIAG_NOP"); return e ? atoi(e) : 0; }();
+            for (int m = 0; st && m < diag_nop; ++m) {
+                sycl::half * dn = (sycl::half *) send_slot(j);
+                q[j]->parallel_for(sycl::range<1>(16), [=](sycl::id<1> i) { dn[i] = (sycl::half) 0.0f; });
+            }
             const float * s    = (const float *) tensors[j]->data;
             sycl::half *  d    = (sycl::half *) send_slot(j);
             int *         flag = comm->f16_flag + j;
@@ -14439,8 +14531,9 @@ static bool ggml_sycl_comm_allreduce_p2p(ggml_backend_sycl_comm_context * comm, 
     if (st) {
         ggml_sycl_p2p_stats_t::job jb;
         jb.n     = (int) n;
-        jb.mode  = 1;
-        jb.nelem = nelem;
+        jb.mode    = 1;
+        jb.nelem   = nelem;
+        jb.t_enter = host_timer.t0;
         for (size_t j = 0; j < n; ++j) {
             jb.ev[ggml_sycl_p2p_stats_t::SEG][j] = ev(k, KB, j);
             jb.ev[ggml_sycl_p2p_stats_t::CV][j]  = ev(k, KS, j);
