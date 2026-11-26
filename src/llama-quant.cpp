@@ -3111,7 +3111,7 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
                         const ggml_tensor * tensor = tn.w->tensor;
                         const ggml_type mc = make_compatible(tensor, fill);
                         if (qs.ignored_types[mc]) {
-                            // the fill resolution is barred - keep the auction-chosen type
+                            // the found resolution is excluded; keep the auction-chosen type
                             remaining.push_back(std::move(tn));
                             continue;
                         }
@@ -3595,15 +3595,15 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
             }
 
             if (qs.has_ignored_types) {
-                std::string barred;
+                std::string excluded;
                 for (size_t i = 0; i < qs.ignored_types.size(); ++i) {
                     if (qs.ignored_types[i]) {
-                        if (!barred.empty()) { barred += ", "; }
-                        barred += ggml_type_name((ggml_type)i);
+                        if (!excluded.empty()) { excluded += ", "; }
+                        excluded += ggml_type_name((ggml_type)i);
                     }
                 }
 
-                LLAMA_LOG_INFO("%s: --target-exclude ignores quant types: %s\n", __func__, barred.c_str());
+                LLAMA_LOG_INFO("%s: --target-exclude ignores quant types: %s\n", __func__, excluded.c_str());
 
                 // pinned types have precedence over ignored
                 for (const auto & p : qs.tensor_type_patterns) {
