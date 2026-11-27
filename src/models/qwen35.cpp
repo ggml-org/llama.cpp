@@ -584,6 +584,11 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
                 }
             }
         }
+        // arc/draft-chain (llama_mtp_dchain_*): the plain table lookup is what a chained pass replaces on the cards
+        if (tok_embd->op == GGML_OP_GET_ROWS && tok_embd->src[0] == tok_embd_w) {
+            res->t_dchain_emb   = tok_embd;
+            res->t_dchain_emb_w = tok_embd_w;
+        }
     } else {
         tok_embd = inp->embd;
     }
@@ -592,6 +597,7 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
     inp->h = build_inp_embd_state(inp.get(), hparams.n_embd);
 
     ggml_tensor * h_embd = inp->h;
+    res->t_dchain_h = inp->h_rows == nullptr ? inp->h : nullptr; // arc/draft-chain: only the host-fed hidden-state input
 
     res->add_input(std::move(inp));
 

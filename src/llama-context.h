@@ -153,6 +153,12 @@ struct llama_context {
     void set_nextn_layer_offset(int32_t offset);
     bool set_mtp_chain(int32_t n);
     int32_t get_mtp_chain_fed(int32_t * ids, int32_t n);
+    // arc/draft-chain, see llama_mtp_dchain_*
+    bool    dchain_init();
+    bool    dchain_begin(int32_t n_passes);
+    int32_t dchain_end();
+    bool    dchain_get(int32_t pass, int32_t i_batch, llama_mtp_dchain_tok * out, const float ** h_row);
+    bool    dchain_arm(llm_graph_result * res, const llama_ubatch & ubatch);
     void set_causal_attn(bool value);
 
     void set_adapters_lora(llama_adapter_lora ** adapters, size_t n_adapters, float * scales);
@@ -445,6 +451,20 @@ private:
     // per output row of the last decode (swapped with the rows by output_reorder):
     std::vector<int32_t> ids_code;    // ggml_argmax_strict code (valid if ids_have)
     std::vector<int32_t> mtp_chain_fed; // llama_set_mtp_chain: read back from res->t_chain_fed
+    // arc/draft-chain (llama_mtp_dchain_*)
+    static constexpr int32_t DCHAIN_PASSES_MAX = 16;
+    struct dchain_t {
+        int      state  = 0;       // 0 = not tried, 1 = available, -1 = not available
+        bool     active = false;   // between begin and end
+        bool     fail   = false;   // a decode of the chain could not be armed
+        int32_t  n_passes = 0;     // announced by begin
+        int32_t  pass     = 0;     // passes decoded so far
+        uint64_t n_warn   = 0;
+        ggml_backend_t      backend = nullptr; // the tensor-split backend that holds the chain state
+        const ggml_tensor * table_w = nullptr; // the token embedding table copied for the cards
+        std::vector<llama_seq_id>         seqs;         // sequence of each row, fixed by pass 0
+        std::vector<std::vector<int32_t>> row_of_batch; // per pass: output row of each batch index
+    } dchain;
     std::vector<uint8_t> ids_have;    // 1 = a code was read back for this row
     std::vector<int32_t> ids_dev_row; // >= 0: logits_dev row holding the logits, host copy not made yet; -1: on host
     std::vector<uint8_t> ids_used;    // 1 = logits handed out since the decode (LLAMA_HOST_TIMING_N_ROWS_USED)

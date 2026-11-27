@@ -1920,6 +1920,124 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 (unsigned long long) chain_chk_tok, (unsigned long long) chain_chk_diff);
     }
 
+    // LLAMA_MTP_DCHAIN=1 (arc/draft-chain, off by default; llama_mtp_dchain_*): the draft passes of all drafting
+    // sequences are decoded one after the other without a host wait in between; the cards pick each pass's token (the
+    // argmax across the vocabulary split) and feed the next pass. One wait and a few bytes read back per draft. A pass
+    // with a tie at the top, a NaN or a missing record ends the chain: the step-by-step loop below redoes it, so the
+    // draft tokens are those of the loop. Greedy drafting without p_min only.
+    // LLAMA_MTP_DCHAIN_CHECK=1 reruns every chained draft step by step and counts differing draft tokens (the loop's
+    // tokens are kept). LLAMA_MTP_DCHAIN_PMIN=<p> (chain only): a sequence's draft stops before the first token whose
+    // probability (softmax over the whole vocabulary) is below p; the passes behind it were computed for nothing, but
+    // no verify row is spent on them.
+    bool     dchain_on        = false;
+    bool     dchain_check     = false;
+    bool     dchain_suppress  = false; // the check's step-by-step rerun
+    float    dchain_pmin      = 0.0f;
+    int      dchain_fail0     = 0;     // chains whose first decode failed in a row
+    uint64_t dchain_calls     = 0;     // chained drafts
+    uint64_t dchain_passes    = 0;     // passes decoded in them
+    uint64_t dchain_tokens    = 0;     // draft tokens taken from them
+    uint64_t dchain_cut_tie   = 0;     // ended at a pass whose maximum was not unique
+    uint64_t dchain_cut_other = 0;     // ended at a pass with a NaN or without a record
+    uint64_t dchain_cut_fed   = 0;     // the cards fed another token than the host read
+    uint64_t dchain_fail      = 0;     // a decode of a chain failed
+    uint64_t dchain_stops     = 0;     // confidence stops (LLAMA_MTP_DCHAIN_PMIN)
+    uint64_t dchain_chk_tok   = 0;     // check: draft tokens compared
+    uint64_t dchain_chk_diff  = 0;     // check: positions that differ (incl. a length difference)
+    int64_t  dchain_wait_us   = 0;     // host time in the one wait per chain
+
+    void dchain_log(const char * when) const {
+        if (dchain_calls == 0) {
+            return;
+        }
+        SPC_WRN("MTP dchain (%s): %llu chained drafts, %llu passes, %llu draft tokens from them, wait %.3f ms per draft | ended "
+                "early: %llu tie, %llu NaN / no record, %llu fed mismatch, %llu failed decodes | confidence stops %llu | check: "
+                "%llu tokens compared, %llu differ\n", when,
+                (unsigned long long) dchain_calls, (unsigned long long) dchain_passes, (unsigned long long) dchain_tokens,
+                dchain_wait_us / 1000.0 / (double) dchain_calls,
+                (unsigned long long) dchain_cut_tie, (unsigned long long) dchain_cut_other, (unsigned long long) dchain_cut_fed,
+                (unsigned long long) dchain_fail, (unsigned long long) dchain_stops,
+                (unsigned long long) dchain_chk_tok, (unsigned long long) dchain_chk_diff);
+    }
+
+    // LLAMA_MTP_POS_STATS=1 (arc/draft-chain, off by default; counters only): per sequence and request, how often draft
+    // position k was put to the test (positions 1..k-1 accepted) and how often it passed, also split by the draft
+    // head's top probability at that position (the draft sampler's p: softmax over its top-10). One line per request,
+    // printed when the next request starts on the sequence and at exit.
+    static constexpr int PS_MAX  = 16;
+    static constexpr int PS_BINS = 8;
+    bool ps_on = false;
+    struct pos_stats {
+        uint64_t cycles = 0;
+        uint64_t drafted = 0;
+        uint64_t accepted = 0;
+        uint64_t tested[PS_MAX + 1] = {};
+        uint64_t passed[PS_MAX + 1] = {};
+        uint64_t bin_t[PS_MAX + 1][PS_BINS] = {};
+        uint64_t bin_p[PS_MAX + 1][PS_BINS] = {};
+        float    p[PS_MAX + 1] = {}; // top probability of each position of the cycle being verified
+    };
+    std::vector<pos_stats> ps;
+
+    static int ps_bin(float p) {
+        static const float edge[PS_BINS - 1] = { 0.3f, 0.5f, 0.7f, 0.8f, 0.9f, 0.95f, 0.99f };
+        int b = 0;
+        while (b < PS_BINS - 1 && p >= edge[b]) {
+            b++;
+        }
+        return b;
+    }
+
+    void ps_note_p(llama_seq_id seq_id, size_t k, float p) {
+        if (ps_on && (size_t) seq_id < ps.size() && k >= 1 && k <= (size_t) PS_MAX) {
+            ps[seq_id].p[k] = p;
+        }
+    }
+
+    void ps_accept(llama_seq_id seq_id, int n_drafted, int n_accepted) {
+        if (!ps_on || (size_t) seq_id >= ps.size() || n_drafted <= 0) {
+            return;
+        }
+        auto & s = ps[seq_id];
+        s.cycles++;
+        s.drafted  += (uint64_t) n_drafted;
+        s.accepted += (uint64_t) std::min(n_accepted, n_drafted);
+        const int n_d = std::min(n_drafted, PS_MAX);
+        for (int k = 1; k <= n_d; ++k) {
+            if (n_accepted >= k - 1) {
+                const int b = ps_bin(s.p[k]);
+                s.tested[k]++;
+                s.bin_t[k][b]++;
+                if (n_accepted >= k) {
+                    s.passed[k]++;
+                    s.bin_p[k][b]++;
+                }
+            }
+        }
+    }
+
+    void ps_log(llama_seq_id seq_id, const char * when) {
+        if (!ps_on || (size_t) seq_id >= ps.size() || ps[seq_id].cycles == 0) {
+            return;
+        }
+        auto & s = ps[seq_id];
+        std::string line = string_format("MTP pos stats (%s) seq %d: cycles %llu drafted %llu accepted %llu |", when, (int) seq_id,
+                (unsigned long long) s.cycles, (unsigned long long) s.drafted, (unsigned long long) s.accepted);
+        for (int k = 1; k <= PS_MAX && s.tested[k] > 0; ++k) {
+            line += string_format(" k%d %llu/%llu", k, (unsigned long long) s.passed[k], (unsigned long long) s.tested[k]);
+        }
+        line += " || by top p (<0.3 <0.5 <0.7 <0.8 <0.9 <0.95 <0.99 >=0.99), passed/tested:";
+        for (int k = 1; k <= PS_MAX && s.tested[k] > 0; ++k) {
+            line += string_format(" k%d", k);
+            for (int b = 0; b < PS_BINS; ++b) {
+                line += string_format(" %llu/%llu", (unsigned long long) s.bin_p[k][b], (unsigned long long) s.bin_t[k][b]);
+            }
+            line += " ;";
+        }
+        SPC_WRN("%s\n", line.c_str());
+        s = pos_stats{};
+    }
+
     // the number of tokens the step-by-step loop drafts for this sequence when no step falls below p_min
     int draft_cap(llama_seq_id seq_id, const common_speculative_draft_params & dp) const {
         static const int nmax_long_ctx = std::getenv("LLAMA_MTP_NMAX_LONG_CTX") ? std::atoi(std::getenv("LLAMA_MTP_NMAX_LONG_CTX")) : 0;
@@ -2271,6 +2389,28 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
         }
 
+        if (const char * e = getenv("LLAMA_MTP_DCHAIN"); e && atoi(e) != 0) {
+            const char * ek = getenv("LLAMA_MTP_DCHAIN_CHECK");
+            const char * ep = getenv("LLAMA_MTP_DCHAIN_PMIN");
+            if (is_mem_shared || chain_heads || merge_on || this->params.n_max < 2 || this->params.p_min > 0.0f) {
+                SPC_WRN("%s", "LLAMA_MTP_DCHAIN: off (needs a single MTP head, no LLAMA_MTP_MERGE, n-max >= 2, no p-min)\n");
+            } else if (!llama_mtp_dchain_init(ctx_dft)) {
+                SPC_WRN("%s", "LLAMA_MTP_DCHAIN: off (the draft context cannot chain, see the line above)\n");
+            } else {
+                dchain_on    = true;
+                dchain_check = ek && atoi(ek) != 0;
+                dchain_pmin  = ep ? (float) atof(ep) : 0.0f;
+                SPC_WRN("LLAMA_MTP_DCHAIN=1: draft passes chained on the cards%s, confidence stop %.3f\n",
+                        dchain_check ? ", with the step-by-step check" : "", (double) dchain_pmin);
+            }
+        }
+
+        if (const char * e = getenv("LLAMA_MTP_POS_STATS"); e && atoi(e) != 0) {
+            ps_on = true;
+            ps.assign(n_seq, pos_stats{});
+            SPC_WRN("%s", "- draft acceptance per position is counted (LLAMA_MTP_POS_STATS)\n");
+        }
+
         if (const char * hs = getenv("LLAMA_MTP_HEAD_STATS"); hs && *hs) {
             head_stats_path = hs;
             head_stats.assign(llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx_tgt))), 0);
@@ -2281,6 +2421,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     ~common_speculative_impl_draft_mtp() override {
         head_stats_write();
         chain_log("end");
+        dchain_log("end");
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) ps.size(); ++seq_id) {
+            ps_log(seq_id, "end");
+        }
         auto * ctx_dft = this->params.ctx_dft;
         if (dev_rows) {
             llama_set_ctx_state_src(ctx_dft, nullptr);
@@ -2301,6 +2445,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
         // reset here rather than per round, or two identical requests differ
         common_sampler_reset(smpls[seq_id].get());
+        ps_log(seq_id, "request"); // LLAMA_MTP_POS_STATS: the previous request of this sequence
         adapt_reset(seq_id); // G9: every request starts optimistic
         if (seq_id >= 0 && seq_id < (llama_seq_id) deferred.size()) {
             deferred[seq_id] = {};
@@ -2703,6 +2848,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                         common_sampler_accept(smpl, id, true);
                         result.push_back(id);
                         adapt_drafted[chain_seq] = (int32_t) result.size();
+                        ps_note_p(chain_seq, result.size(), cur_p->data[0].p);
                         chain_used++;
 
                         if ((int) result.size() >= L) {
@@ -2732,6 +2878,148 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     if (chain_calls % 256 == 0) {
                         chain_log("running");
                     }
+                }
+            }
+        }
+
+        // LLAMA_MTP_DCHAIN (arc/draft-chain): all passes of this draft, for every drafting sequence, without a host wait
+        // in between. Pass 0 is in the batch (id_last + pending_h per sequence); the later passes get placeholders that
+        // the cards replace. The loop below continues where the chain ended (a flagged pass, a failed decode, or a
+        // sequence whose cap is larger than the chain).
+        std::vector<llama_seq_id> dchain_seqs; // the sequences of this call's chain (empty: no chain)
+        if (dchain_on && !dchain_suppress && chain_seq < 0 && n_drafting > 0 && n_merged == 0 && !params.probabilistic) {
+            int  L  = llama_n_batch(ctx_dft);
+            bool ok = true;
+            for (llama_seq_id s = 0; s < (llama_seq_id) n_seq; ++s) {
+                if (drafting[s]) {
+                    ok = ok && dparams[s].result_q == nullptr;
+                    L  = std::min(L, draft_cap(s, dparams[s]));
+                }
+            }
+            L = std::min(L, 16);
+            if (ok && L >= 2 && llama_mtp_dchain_begin(ctx_dft, L)) {
+                for (llama_seq_id s = 0; s < (llama_seq_id) n_seq; ++s) {
+                    if (drafting[s]) {
+                        dchain_seqs.push_back(s);
+                    }
+                }
+                const std::vector<int> idx0 = i_last; // the batch index of each sequence's token, the same in every pass
+                dchain_calls++;
+                int n_dec = 0;
+                for (int p = 0; p < L; ++p) {
+                    if (p > 0) {
+                        batch.clear();
+                        bool same = true;
+                        for (llama_seq_id s : dchain_seqs) {
+                            auto & dp = dparams[s];
+                            const int32_t idx = batch.add(dp.id_last, dp.pos0 + p, s, true);
+                            batch.set_embd_state(idx, { pending_h[s].data(), 1, (size_t) n_embd });
+                            same = same && idx == idx0[s];
+                        }
+                        if (!same) {
+                            break;
+                        }
+                    }
+                    if (llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+                        dchain_fail++; // the failed pass left no cells
+                        break;
+                    }
+                    n_dec++;
+                }
+                {
+                    // the one wait for the cards per chained draft
+                    const int64_t t_w0  = ggml_time_us();
+                    const int     n_rec = llama_mtp_dchain_end(ctx_dft);
+                    dchain_wait_us += ggml_time_us() - t_w0;
+                    n_dec = std::min(n_dec, n_rec);
+                }
+                batch.clear();
+                dchain_passes += (uint64_t) n_dec;
+                if (n_dec == 0) {
+                    if (++dchain_fail0 >= 3) {
+                        dchain_on = false;
+                        SPC_WRN("%s", "LLAMA_MTP_DCHAIN: the first pass could not be chained three times in a row: off\n");
+                    }
+                } else {
+                    dchain_fail0 = 0;
+                }
+
+                // n_ok: the passes whose tokens stand for every sequence
+                std::vector<std::vector<llama_mtp_dchain_tok>> tok(n_dec, std::vector<llama_mtp_dchain_tok>(n_seq, llama_mtp_dchain_tok{ -1, -2, 0.0f, 4 }));
+                std::vector<std::vector<const float *>>        hrow(n_dec, std::vector<const float *>(n_seq, nullptr));
+                int n_ok = n_dec;
+                for (int p = 0; p < n_ok; ++p) {
+                    for (llama_seq_id s : dchain_seqs) {
+                        auto & t = tok[p][s];
+                        if (!llama_mtp_dchain_get(ctx_dft, p, idx0[s], &t, &hrow[p][s]) || t.flags != 0 || t.id < 0 || hrow[p][s] == nullptr) {
+                            // a tie at the top, a NaN or no record: the step-by-step loop decides this pass
+                            ((t.flags & 2) != 0 && (t.flags & 5) == 0 ? dchain_cut_tie : dchain_cut_other)++;
+                            n_ok = p;
+                            break;
+                        }
+                        if (p + 1 < n_dec && t.fed != t.id) {
+                            // the cards fed the next pass another token than the one read here: it does not stand
+                            dchain_cut_fed++;
+                            n_ok = std::min(n_ok, p + 1);
+                        }
+                    }
+                }
+
+                auto * mem_dft = llama_get_memory(ctx_dft);
+                for (llama_seq_id s : dchain_seqs) {
+                    auto & dp     = dparams[s];
+                    auto & result = *dp.result;
+                    auto * smpl   = smpls[s].get();
+                    int  n_take  = n_ok;
+                    bool stopped = false;
+                    for (int p = 0; p < n_ok && dchain_pmin > 0.0f; ++p) {
+                        if (tok[p][s].p < dchain_pmin) {
+                            n_take  = p;
+                            stopped = true;
+                            dchain_stops++;
+                            break;
+                        }
+                    }
+                    for (int p = 0; p < n_take; ++p) {
+                        const llama_token id = tok[p][s].id;
+                        if (!head_stats_path.empty() && id >= 0 && (size_t) id < head_stats.size()) {
+                            head_stats[id]++;
+                            if (++head_stats_n % 4096 == 0) {
+                                head_stats_write();
+                            }
+                        }
+                        common_sampler_accept(smpl, id, true);
+                        result.push_back(id);
+                        ps_note_p(s, result.size(), tok[p][s].p);
+                        dchain_tokens++;
+                    }
+                    adapt_drafted[s] = (int32_t) result.size();
+                    if (stopped) {
+                        // as the loop with p_min: pass n_take was decoded, then the draft stopped: its cell stays
+                        llama_memory_seq_rm(mem_dft, s, dp.pos0 + n_take + 1, -1);
+                        drafting[s] = false;
+                        n_drafting--;
+                        continue;
+                    }
+                    if (n_ok < n_dec) {
+                        // the cells of the passes that do not stand
+                        llama_memory_seq_rm(mem_dft, s, dp.pos0 + n_ok, -1);
+                    }
+                    if (n_ok >= draft_cap(s, dp)) {
+                        drafting[s] = false;
+                        n_drafting--;
+                        continue;
+                    }
+                    // the loop goes on with pass n_ok of this sequence
+                    const llama_token tk  = n_ok == 0 ? dp.id_last : tok[n_ok - 1][s].id;
+                    const float *     h   = n_ok == 0 ? pending_h[s].data() : hrow[n_ok - 1][s];
+                    const int32_t     idx = batch.add(tk, dp.pos0 + n_ok, s, true);
+                    batch.set_embd_state(idx, { h, 1, (size_t) n_embd });
+                    i_last[s] = idx;
+                }
+                i = n_ok;
+                if (dchain_calls % 512 == 0) {
+                    dchain_log("running");
                 }
             }
         }
@@ -2810,6 +3098,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
                 result.push_back(id);
                 adapt_drafted[seq_id] = (int32_t) result.size();
+                ps_note_p(seq_id, result.size(), cur_p->data[0].p);
 
                 if (dp.result_q) {
                     dp.result_q->emplace_back(cur_p->data, cur_p->data + cur_p->size);
@@ -2877,6 +3166,31 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
         }
 
+        // LLAMA_MTP_DCHAIN_CHECK=1: the same drafts step by step from token 0; their tokens and cells are the ones kept
+        if (dchain_check && !dchain_seqs.empty()) {
+            std::vector<llama_tokens> chained(n_seq);
+            for (llama_seq_id s : dchain_seqs) {
+                auto & dp = dparams[s];
+                chained[s] = *dp.result;
+                dp.result->clear();
+                llama_memory_seq_rm(llama_get_memory(ctx_dft), s, dp.pos0, -1);
+            }
+            dchain_suppress = true;
+            draft(dparams);
+            dchain_suppress = false;
+            for (llama_seq_id s : dchain_seqs) {
+                const llama_tokens & ref = *dparams[s].result;
+                // with a confidence stop the chained draft is a prefix of the loop's
+                const size_t n = dchain_pmin > 0.0f ? chained[s].size() : std::max(chained[s].size(), ref.size());
+                for (size_t k = 0; k < n; ++k) {
+                    dchain_chk_tok++;
+                    if (k >= chained[s].size() || k >= ref.size() || chained[s][k] != ref[k]) {
+                        dchain_chk_diff++;
+                    }
+                }
+            }
+        }
+
         // LLAMA_MTP_CHAIN_CHECK=1: the same draft step by step from token 0; its tokens and cells are the ones kept
         if (chain_check && chain_seq >= 0) {
             auto & dp = dparams[chain_seq];
@@ -2913,6 +3227,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
             adapt_cycles[seq_id]++;
             adapt_step(seq_id);
+        }
+        if (ps_on && !is_other) {
+            ps_accept(seq_id, adapt_drafted[seq_id], (int) n_accepted);
         }
         adapt_drafted[seq_id] = 0;
 
