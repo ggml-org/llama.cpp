@@ -1450,9 +1450,8 @@ class IQ4_XS(__Quant, qtype=GGMLQuantizationType.IQ4_XS):
 
 
 class JQ2_K(__Quant, qtype=GGMLQuantizationType.JQ2_K):
-    kvalues = (-19, -4, 8, 26)
-    phase = 5
-
+    kvalues = (-18, -4, 8, 24)
+    phase = 7
     @classmethod
     def dequantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
         n_blocks = blocks.shape[0]
