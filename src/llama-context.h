@@ -556,6 +556,24 @@ private:
     std::array<llm_graph_result_ptr, 2> gf_res_prev_alt;
     llm_graph_result * gf_res_prev_active_alt = nullptr;
 
+    // arc/graph-reuse: keyed graph results on top of the scheduler graph cache (GGML_SCHED_GRAPH_CACHE=<N>). Used only
+    // when the scheduler's cache is on (_size > 0), with one lane and without lockstep; otherwise gf_res_prev as before.
+    // Each entry's graph is stored in the scheduler under `key` (unique per build; 0 = nothing stored).
+    struct gc_entry {
+        llm_graph_result_ptr res;
+        uint64_t key      = 0;
+        uint64_t last_use = 0;
+    };
+    std::vector<gc_entry> gc_pool;
+    uint64_t gc_next_key = 0;
+    uint64_t gc_tick     = 0;
+    int32_t  gc_n_hit_active = 0; // matched the graph the scheduler already holds (as today's reuse)
+    int32_t  gc_n_hit_cache  = 0; // matched another entry, restored by _use
+    int32_t  gc_n_use_fail   = 0; // matched, but _use refused (entry dropped by the scheduler): rebuilt
+    int32_t  gc_n_build      = 0; // built (miss)
+    int  gc_size();               // pool size N (0 = off for this call)
+    void gc_clear();              // drop every entry (scheduler side too) and reset the results
+
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;
 

@@ -722,9 +722,23 @@ llama_context::llama_context(
     }
 }
 
+// arc/graph-reuse: LLAMA_GRAPH_CACHE_STATS=1 prints the keyed-reuse counters every 1024 ubatches and at the end
+static bool llama_gc_stats_on() {
+    static const bool on = [] { const char * e = getenv("LLAMA_GRAPH_CACHE_STATS"); return e != nullptr && atoi(e) != 0; }();
+    return on;
+}
+
 llama_context::~llama_context() {
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
+
+    if (!gc_pool.empty()) {
+        if (llama_gc_stats_on()) {
+            LLAMA_LOG_WARN("%s: LLAMA_GRAPH_CACHE (end): ubatches %llu, hit active %d, hit cache %d, use refused %d, built %d, entries %zu\n",
+                    __func__, (unsigned long long) gc_tick, gc_n_hit_active, gc_n_hit_cache, gc_n_use_fail, gc_n_build, gc_pool.size());
+        }
+        gc_clear();
+    }
 
     // when training, ggml_opt allocates extra buffers through the scheduler, so the sizes no longer match the expectation
     if (!model.no_alloc() && !opt_ctx) {
@@ -961,6 +975,7 @@ void llama_context::sched_reserve() {
     LLAMA_LOG_DEBUG("%s: max_nodes = %zu\n", __func__, max_nodes);
 
     gf_res_prev_active = nullptr;
+    gc_clear();
 
     gf_res_reserve->set_max_nodes(max_nodes);
     gf_res_reserve->reset();
@@ -1284,6 +1299,7 @@ bool llama_context::memory_update(bool optimize) {
             res->reset();
         }
         gf_res_prev_active = nullptr;
+        gc_clear();
         for (auto & res : gf_res_prev_alt) {
             if (res) {
                 res->reset();
@@ -2534,6 +2550,7 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
         // a reused graph would still hold the previous chain's tensors (and a new chain may sit at the old address)
         gf_res_prev_active = nullptr;
         gf_res_prev_active_alt = nullptr;
+        gc_clear();
 
         return true;
     }
@@ -2556,6 +2573,7 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
     sampling.samplers.erase(seq_id);
     gf_res_prev_active = nullptr;
     gf_res_prev_active_alt = nullptr;
+    gc_clear();
 
     return true;
 }
@@ -2619,6 +2637,36 @@ bool llama_context::set_adapter_cvec(
     return res;
 }
 
+// arc/graph-reuse: the llama side of the scheduler graph cache (GGML_SCHED_GRAPH_CACHE=<N>, ggml-backend.h). Off (0)
+// when the scheduler's cache is off, graph reuse is disabled, lanes (LLAMA_SRV_STAGGER) or lockstep (LLAMA_LOCKSTEP)
+// are in use: those swap per-lane device buffers or the scheduler itself, and keep today's gf_res_prev path.
+int llama_context::gc_size() {
+    if (graph_reuse_disable || !sched) {
+        return 0;
+    }
+    const int n = ggml_backend_sched_graph_cache_size(sched.get());
+    if (n <= 0 || lanes.size() > 1 || llama_lockstep_max() > 0) {
+        if (!gc_pool.empty()) {
+            gc_clear();
+        }
+        return 0;
+    }
+    // at least 2: the result of the previous ubatch stays alive across one more build, as with the two arenas
+    return std::max(n, 2);
+}
+
+void llama_context::gc_clear() {
+    for (auto & e : gc_pool) {
+        if (e.key != 0 && sched) {
+            ggml_backend_sched_graph_cache_drop(sched.get(), e.key);
+        }
+        if (e.res.get() == gf_res_prev_active) {
+            gf_res_prev_active = nullptr;
+        }
+    }
+    gc_pool.clear();
+}
+
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
     if (mctx && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
@@ -2628,13 +2676,123 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
     ggml_trace("pa1", ubatch.n_tokens, ubatch.n_tokens > 0 && ubatch.pos != nullptr ? (int64_t) ubatch.pos[0] : -1);   // arc/boundary: memory applied
 
-    auto * res = get_gf_res_prev();
-    auto * gf  = res->get_gf();
-
     const bool ht_on = llama_host_timing_on();
     if (ht_on) {
         ht_us[LLAMA_HOST_TIMING_N_UBATCH]++;
     }
+
+    const int gc_n = gc_size();
+    llm_graph_result * res = nullptr;
+
+    if (gc_n > 0) {
+        // keyed reuse: the entry whose graph fits these parameters (the one the scheduler holds first), else build into
+        // a free or the least recently used entry and store it under a fresh key
+        gc_tick++;
+        const bool tape_now = spec_tape_mr != nullptr && spec_tape_mr->tape_plan_active(ubatch);
+
+        gc_entry * hit = nullptr;
+        if (!tape_now) {
+            for (int pass = 0; pass < 2 && hit == nullptr; ++pass) {
+                for (auto & e : gc_pool) {
+                    if (e.key == 0 || !e.res || ((e.res.get() == gf_res_prev_active) != (pass == 0))) {
+                        continue;
+                    }
+                    if (e.res->can_reuse(graph_params(e.res.get(), ubatch, mctx, gtype))) {
+                        hit = &e;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (hit != nullptr && hit->res.get() == gf_res_prev_active) {
+            gc_n_hit_active++;
+            n_reused++;
+            res = hit->res.get();
+        } else if (hit != nullptr && ggml_backend_sched_graph_cache_use(sched.get(), hit->res->get_gf(), hit->key)) {
+            gc_n_hit_cache++;
+            n_reused++;
+            res = hit->res.get();
+            gf_res_prev_active = res;
+        } else {
+            gc_entry * e = hit;
+            if (e != nullptr) {
+                gc_n_use_fail++;
+            } else if ((int) gc_pool.size() < gc_n) {
+                gc_pool.emplace_back();
+                e = &gc_pool.back();
+                e->res = std::make_unique<llm_graph_result>(graph_max_nodes());
+            } else {
+                for (auto & c : gc_pool) {
+                    if (e == nullptr || c.last_use < e->last_use) {
+                        e = &c;
+                    }
+                }
+            }
+            gc_n_build++;
+
+            llama_ht_scope ht_build(ht_on ? &ht_us[LLAMA_HOST_TIMING_BUILD] : nullptr);
+            if (ht_on) {
+                ht_us[LLAMA_HOST_TIMING_N_BUILD]++;
+            }
+
+            // drop before the reset: the graph's memory is reused and its pointer can repeat
+            if (e->key != 0) {
+                ggml_backend_sched_graph_cache_drop(sched.get(), e->key);
+                e->key = 0;
+            }
+            res = e->res.get();
+            gf_res_prev_active = nullptr;
+            res->reset();
+
+            ggml_backend_sched_reset(sched.get());
+            ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
+
+            ggml_cgraph * gf = model.build_graph(graph_params(res, ubatch, mctx, gtype));
+            if (!gf) {
+                LLAMA_LOG_ERROR("%s: failed to initialize graph\n", __func__);
+                ret = GGML_STATUS_FAILED;
+                return nullptr;
+            }
+
+            if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
+                LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
+                ret = GGML_STATUS_ALLOC_FAILED;
+                return nullptr;
+            }
+
+            gf_res_prev_active = res;
+
+            // a graph with tape copies is for its ubatch only: never stored, never reused (as spec_tape_res below)
+            if (!tape_now) {
+                e->key = ++gc_next_key;
+                ggml_backend_sched_graph_cache_store(sched.get(), gf, e->key);
+            }
+            if (spec_tape_mr != nullptr) {
+                if (tape_now) {
+                    spec_tape_res.insert(res);
+                } else {
+                    spec_tape_res.erase(res);
+                }
+            }
+            hit = e;
+        }
+        hit->last_use = gc_tick;
+
+        // as the reuse path below: a previous async compute may still read the inputs (the cache is off with pipeline
+        // copies, so this is only a guard)
+        if (res->get_gf() != nullptr && gf_res_prev_active == res && cparams.pipeline_parallel) {
+            ggml_backend_sched_synchronize(sched.get());
+        }
+
+        if (llama_gc_stats_on() && gc_tick % 1024 == 0) {
+            LLAMA_LOG_WARN("%s: LLAMA_GRAPH_CACHE: ubatches %llu, hit active %d, hit cache %d, use refused %d, built %d, entries %zu of %d\n",
+                    __func__, (unsigned long long) gc_tick, gc_n_hit_active, gc_n_hit_cache, gc_n_use_fail, gc_n_build, gc_pool.size(), gc_n);
+        }
+    } else {
+
+    res = get_gf_res_prev();
+    auto * gf  = res->get_gf();
 
     // the new graph parameters
     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
@@ -2705,6 +2863,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             }
         }
     }
+
+    } // gc_n == 0
 
     // set the input data for the input tensors
     {
@@ -4277,6 +4437,7 @@ ggml_cgraph * llama_context::graph_reserve(
         res->reset();
     }
     gf_res_prev_active = nullptr;
+    gc_clear();
 
     // store the n_outputs as it is, and restore it afterwards
     // TODO: not sure if needed, might simplify in the future by removing this
@@ -5607,6 +5768,7 @@ void llama_context::opt_epoch_iter(
 
             // the optimizer graph is allocated outside sched, so the next decode must rebuild
             gf_res_prev_active = nullptr;
+            gc_clear();
             res->reset();
 
             auto * gf = model.build_graph(gparams);
