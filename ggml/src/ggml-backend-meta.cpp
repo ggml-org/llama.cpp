@@ -14,6 +14,7 @@
 #include <cstring>
 #include <cstdlib>
 #include <map>
+#include <unordered_map>
 #include <memory>
 #include <set>
 #include <string>
@@ -86,6 +87,14 @@ ggml_meta_par_pool g_meta_par_pool;
 // =2: as 1, and every cache hit is computed again and compared (diagnostic: counts and logs any difference).
 int ggml_meta_ss_keep() {
     static const int v = [] { const char * e = getenv("GGML_META_SS_KEEP"); return e ? atoi(e) : 0; }();
+    return v;
+}
+// arc/boundary GGML_META_SS_FAST=1 (unset = off): split-state cache hits through one hash lookup (tensor pointer,
+// assume_sync) checked by the same full compare of the tensor bytes, tried before the container lookup; a stale entry
+// is dropped alone (as GGML_META_SS_KEEP=1). Replaces the std::map find + std::map operator[] + container map find of
+// every hit (~1.5 us each, ~3,200 hits per prompt graph, P6).
+bool ggml_meta_ss_fast() {
+    static const bool v = [] { const char * e = getenv("GGML_META_SS_FAST"); return e && atoi(e) != 0; }();
     return v;
 }
 // counters for the trace (GGML_TRACE "ssn" / "ssv" at the meta plan): computes, whole-cache clears, single drops, hits,
@@ -561,6 +570,13 @@ struct ggml_backend_meta_buffer_context {
     static constexpr size_t nbtc = GGML_TENSOR_SIZE - sizeof(ggml_tensor::padding);
     std::map<std::pair<const ggml_tensor *, bool>, std::pair<ggml_backend_meta_split_state, char[nbtc]>> split_state_cache;
 
+    // GGML_META_SS_FAST: key = tensor pointer * 2 + assume_sync
+    struct ss_fast_entry {
+        ggml_backend_meta_split_state ss;
+        char bytes[nbtc];
+    };
+    std::unordered_map<uintptr_t, ss_fast_entry> ss_fast;
+
     int debug;
 
     ggml_backend_meta_buffer_context(
@@ -576,6 +592,9 @@ struct ggml_backend_meta_buffer_context {
         const char * GGML_META_DEBUG = getenv("GGML_META_DEBUG");
         debug = GGML_META_DEBUG ? atoi(GGML_META_DEBUG) : 0;
         g_meta_gc_bufs.insert(this);
+        if (ggml_meta_ss_fast()) {
+            ss_fast.reserve(16384);
+        }
     }
 
     ~ggml_backend_meta_buffer_context() {
@@ -1403,6 +1422,28 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
         return split_state;
     };
 
+    if (ggml_meta_ss_fast()) {
+        constexpr size_t nb = ggml_backend_meta_buffer_context::nbtc;
+        const uintptr_t fk = (uintptr_t) tensor * 2 + (assume_sync ? 1 : 0);
+        auto fit = buf_ctx->ss_fast.find(fk);
+        if (fit != buf_ctx->ss_fast.end()) {
+            if (memcmp(fit->second.bytes, (const char *) tensor, nb) == 0) {
+                g_meta_ss_n[3]++;
+                return fit->second.ss;
+            }
+            buf_ctx->ss_fast.erase(fit);
+            g_meta_ss_n[2]++;
+        }
+        g_meta_ss_n[0]++;
+        ggml_meta_tscope bt_tsf(g_meta_t_ns[1], g_meta_t_depth[1]);
+        const ggml_backend_meta_split_state st = calculate_split_state();
+        GGML_ASSERT(st.axis != GGML_BACKEND_SPLIT_AXIS_NONE);
+        auto & fe = buf_ctx->ss_fast[fk];   // inserted after the computation (it inserts its sources' entries)
+        fe.ss = st;
+        memcpy(fe.bytes, (const char *) tensor, nb);
+        return st;
+    }
+
     const std::pair key = std::make_pair(tensor, assume_sync);
     auto it = buf_ctx->split_state_cache.find(key);
     const int ss_keep = ggml_meta_ss_keep();
@@ -1535,6 +1576,15 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(co
     }
 
     ggml_backend_meta_buffer_context * buf_ctx = (ggml_backend_meta_buffer_context *) tensor->buffer->context;
+    if (ggml_meta_ss_fast()) {
+        // GGML_META_SS_FAST: a valid hit needs no container lookup
+        auto fit = buf_ctx->ss_fast.find((uintptr_t) tensor * 2 + (assume_sync ? 1 : 0));
+        if (fit != buf_ctx->ss_fast.end() &&
+                memcmp(fit->second.bytes, (const char *) tensor, ggml_backend_meta_buffer_context::nbtc) == 0) {
+            g_meta_ss_n[3]++;
+            return fit->second.ss;
+        }
+    }
     return ggml_backend_meta_get_split_state(buf_ctx->get_simple_tensor_container(tensor), tensor, assume_sync);
 }
 
