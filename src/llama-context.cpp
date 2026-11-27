@@ -732,10 +732,10 @@ llama_context::~llama_context() {
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
 
-    if (!gc_pool.empty()) {
+    if (!gc_pool.empty() || gc_scratch.res) {
         if (llama_gc_stats_on()) {
-            LLAMA_LOG_WARN("%s: LLAMA_GRAPH_CACHE (end): ubatches %llu, hit active %d, hit cache %d, use refused %d, built %d, entries %zu\n",
-                    __func__, (unsigned long long) gc_tick, gc_n_hit_active, gc_n_hit_cache, gc_n_use_fail, gc_n_build, gc_pool.size());
+            LLAMA_LOG_WARN("%s: LLAMA_GRAPH_CACHE (end): ubatches %llu, hit active %d, hit cache %d, use refused %d, built %d (unstored %d), entries %zu\n",
+                    __func__, (unsigned long long) gc_tick, gc_n_hit_active, gc_n_hit_cache, gc_n_use_fail, gc_n_build, gc_n_nostore, gc_pool.size());
         }
         gc_clear();
     }
@@ -2665,6 +2665,10 @@ void llama_context::gc_clear() {
         }
     }
     gc_pool.clear();
+    if (gc_scratch.res.get() == gf_res_prev_active && gf_res_prev_active != nullptr) {
+        gf_res_prev_active = nullptr;
+    }
+    gc_scratch.res.reset();
 }
 
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
@@ -2689,9 +2693,13 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         // a free or the least recently used entry and store it under a fresh key
         gc_tick++;
         const bool tape_now = spec_tape_mr != nullptr && spec_tape_mr->tape_plan_active(ubatch);
+        // prompt chunks rarely repeat (n_kv grows) and would push the decode graphs out of the cache: ubatches with
+        // more rows than LLAMA_GRAPH_CACHE_MAX_TOKENS (default 64, 0 = no limit) are built in a scratch entry, unstored
+        static const int gc_max_tok = [] { const char * e = getenv("LLAMA_GRAPH_CACHE_MAX_TOKENS"); return e ? atoi(e) : 64; }();
+        const bool no_store = tape_now || (gc_max_tok > 0 && (int) ubatch.n_tokens > gc_max_tok);
 
         gc_entry * hit = nullptr;
-        if (!tape_now) {
+        if (!no_store) {
             for (int pass = 0; pass < 2 && hit == nullptr; ++pass) {
                 for (auto & e : gc_pool) {
                     if (e.key == 0 || !e.res || ((e.res.get() == gf_res_prev_active) != (pass == 0))) {
@@ -2718,6 +2726,12 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             gc_entry * e = hit;
             if (e != nullptr) {
                 gc_n_use_fail++;
+            } else if (no_store) {
+                e = &gc_scratch;
+                if (!e->res) {
+                    e->res = std::make_unique<llm_graph_result>(graph_max_nodes());
+                }
+                gc_n_nostore++;
             } else if ((int) gc_pool.size() < gc_n) {
                 gc_pool.emplace_back();
                 e = &gc_pool.back();
@@ -2763,8 +2777,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
             gf_res_prev_active = res;
 
-            // a graph with tape copies is for its ubatch only: never stored, never reused (as spec_tape_res below)
-            if (!tape_now) {
+            // a graph with tape copies is for its ubatch only: never stored, never reused (as spec_tape_res below);
+            // nor is a large ubatch's (scratch entry, key stays 0)
+            if (!no_store) {
                 e->key = ++gc_next_key;
                 ggml_backend_sched_graph_cache_store(sched.get(), gf, e->key);
             }
@@ -2786,8 +2801,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         }
 
         if (llama_gc_stats_on() && gc_tick % 1024 == 0) {
-            LLAMA_LOG_WARN("%s: LLAMA_GRAPH_CACHE: ubatches %llu, hit active %d, hit cache %d, use refused %d, built %d, entries %zu of %d\n",
-                    __func__, (unsigned long long) gc_tick, gc_n_hit_active, gc_n_hit_cache, gc_n_use_fail, gc_n_build, gc_pool.size(), gc_n);
+            LLAMA_LOG_WARN("%s: LLAMA_GRAPH_CACHE: ubatches %llu, hit active %d, hit cache %d, use refused %d, built %d (unstored %d), entries %zu of %d\n",
+                    __func__, (unsigned long long) gc_tick, gc_n_hit_active, gc_n_hit_cache, gc_n_use_fail, gc_n_build, gc_n_nostore, gc_pool.size(), gc_n);
         }
     } else {
 
