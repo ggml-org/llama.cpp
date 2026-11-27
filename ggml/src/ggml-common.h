@@ -1175,7 +1175,7 @@ GGML_TABLE_BEGIN(int8_t, kvalues_iq4nl, 16)
 GGML_TABLE_END()
 
 GGML_TABLE_BEGIN(int8_t, kvalues_jq2k, 4)
-    -19, -4, 8, 26,
+    -18, -4, 8, 24,
 GGML_TABLE_END()
 
 GGML_TABLE_BEGIN(int8_t, kvalues_jq3k, 8)
@@ -1198,7 +1198,7 @@ GGML_TABLE_BEGIN(int8_t, kvalues_jq6k, 64)
       47,   51,   55,   59,   64,  68,  72,  77,  81,  86,  91,  98, 102, 110, 116, 121,
 GGML_TABLE_END()
 
-#define JQ2K_PHASE 5
+#define JQ2K_PHASE 7
 #define JQ3K_PHASE 5
 #define JQ4K_PHASE 15
 #define JQ5K_PHASE 12
