@@ -81,6 +81,9 @@ class UiStore {
 	/** Set when a flow outside the chat wants the composer focused once it can take it. */
 	composerFocusRequested = $state(false);
 
+	/** Conversation the archive dialog asks about, `null` while closed. */
+	conversationArchiveId = $state<string | null>(null);
+
 	/** Conversation the delete dialog asks about, `null` while closed. */
 	conversationDeleteId = $state<string | null>(null);
 
@@ -206,6 +209,11 @@ class UiStore {
 
 	isSidebarSectionOpen(id: string): boolean {
 		return !this.collapsedSidebarSections.has(id);
+	}
+
+	/** Ask to file a conversation away, from any of its menus. */
+	openConversationArchive(conversationId: string): void {
+		this.conversationArchiveId = conversationId;
 	}
 
 	/** Ask to delete a conversation, from any of its menus. */

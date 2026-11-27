@@ -227,7 +227,43 @@ class ConversationsStore implements ConversationsPreferencesHost {
 	}
 
 	/**
-	 * Toggles the pinned state of each conversation individually.
+	 * Sets the archived state of each conversation, filing them away out of the
+	 * sidebar's sections or bringing them back. A chat's pin and group are kept
+	 * as they are, so restoring one puts it back where it was.
+	 *
+	 * @param convIds - Conversation IDs to set
+	 * @param archived - True to file them away, false to bring them back
+	 */
+	async bulkSetConversationsArchived(convIds: string[], archived: boolean): Promise<void> {
+		if (convIds.length === 0) return;
+
+		try {
+			await DatabaseService.bulkSetConversationsArchived(convIds, archived);
+
+			for (const convId of convIds) {
+				this.applyConversationUpdate(convId, { archived });
+			}
+
+			if (convIds.length === 1) {
+				toast.success(archived ? 'Conversation archived' : 'Conversation restored');
+
+				return;
+			}
+
+			toast.success(
+				archived
+					? `Archived ${convIds.length} conversations`
+					: `Restored ${convIds.length} conversations`
+			);
+		} catch (error) {
+			console.error('Failed to bulk set archived state:', error);
+			toast.error(archived ? 'Failed to archive conversations' : 'Failed to restore conversations');
+		}
+	}
+
+	/**
+	 * Toggles the pinned state of each conversation individually. A chat that
+	 * becomes pinned is brought back from the archive, as Pinned shows none.
 	 * Mixed-pin selections are intentionally not normalised here; the bulk
 	 * action UI surfaces them as a disabled mixed-state instead.
 	 * @param convIds - Conversation IDs to toggle
@@ -237,16 +273,13 @@ class ConversationsStore implements ConversationsPreferencesHost {
 
 		try {
 			const updates = await DatabaseService.bulkToggleConversationPins(convIds);
-			const activeId = this.activeConversation?.id;
 
-			if (this.activeConversation && activeId && updates.has(activeId)) {
-				this.activeConversation.pinned = updates.get(activeId)!;
-			}
-
-			for (let i = 0; i < this.conversations.length; i++) {
-				const newPinned = updates.get(this.conversations[i].id);
-
-				if (newPinned !== undefined) this.conversations[i].pinned = newPinned;
+			for (const [convId, newPinned] of updates) {
+				// a pinned chat shows under Pinned, which files no archived chat away
+				this.applyConversationUpdate(
+					convId,
+					newPinned ? { archived: false, pinned: true } : { pinned: false }
+				);
 			}
 
 			toast.success(
@@ -705,9 +738,29 @@ class ConversationsStore implements ConversationsPreferencesHost {
 	}
 
 	/**
+	 * Files a conversation away out of the sidebar's sections, or brings it back.
+	 * Archiving keeps the chat's pin and group, so restoring it puts it back where it
+	 * was; no section shows a filed-away chat, and its own menu - or the search
+	 * dialog, the one place that finds it - is what restores it.
+	 *
+	 * @param convId - The conversation to file away or bring back
+	 * @param archived - True to archive, false to restore
+	 */
+	async setConversationArchived(convId: string, archived: boolean): Promise<void> {
+		try {
+			await DatabaseService.updateConversation(convId, { archived });
+
+			this.applyConversationUpdate(convId, { archived });
+		} catch (error) {
+			console.error('Failed to archive conversation:', error);
+		}
+	}
+
+	/**
 	 * Moves a conversation with its whole fork family into a group, or out of one
 	 * when `groupId` is null: a family never splits across sections. A pinned chat
-	 * that joins a group leaves Pinned, since group sections do not show pinned chats.
+	 * that joins a group leaves Pinned, since group sections do not show pinned chats,
+	 * and an archived one comes back, since they do not show archived chats either.
 	 *
 	 * @param convId - Conversation to move
 	 * @param groupId - Target group, null to take the conversations out of their group
@@ -723,7 +776,8 @@ class ConversationsStore implements ConversationsPreferencesHost {
 
 				this.applyConversationUpdate(conversation.id, {
 					groupId: groupId ?? undefined,
-					...(groupId && conversation.pinned ? { pinned: false } : {})
+					...(groupId && conversation.pinned ? { pinned: false } : {}),
+					...(groupId && conversation.archived ? { archived: false } : {})
 				});
 			}
 		} catch (error) {
@@ -739,13 +793,18 @@ class ConversationsStore implements ConversationsPreferencesHost {
 	}
 
 	/**
-	 * Toggles the pinned status of a conversation.
+	 * Toggles the pinned status of a conversation. Pinning one that is archived
+	 * brings it back, since the Pinned section is where a pinned chat shows.
+	 *
 	 * @param convId - The conversation ID to toggle
 	 * @returns The new pinned status
 	 */
 	async toggleConversationPin(convId: string): Promise<boolean> {
 		try {
 			const newPinnedState = await DatabaseService.toggleConversationPin(convId);
+
+			if (newPinnedState && this.conversations.find((c) => c.id === convId)?.archived)
+				await this.setConversationArchived(convId, false);
 
 			this.applyConversationUpdate(convId, { pinned: newPinnedState });
 

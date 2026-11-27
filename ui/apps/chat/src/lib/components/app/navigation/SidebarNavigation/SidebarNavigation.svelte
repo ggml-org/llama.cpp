@@ -3,6 +3,7 @@
 	import { PanelLeftClose, PanelLeftOpen, Search, Settings, SquarePen } from '@lucide/svelte';
 	import {
 		ActionIcon,
+		DialogConversationArchive,
 		DialogConversationDelete,
 		DialogConversationRename,
 		DialogConversationShare,
@@ -219,6 +220,21 @@
 		return false;
 	});
 
+	// the whole selection filed away is the only selection Restore answers to
+	const allSelectedArchived = $derived.by(() => {
+		if (selectedIds.size === 0) return false;
+
+		const convs = conversationsStore.conversations;
+
+		for (const id of selectedIds) {
+			const c = convs.find((conv) => conv.id === id);
+
+			if (!c || !c.archived) return false;
+		}
+
+		return true;
+	});
+
 	const visibleSelectionStats = $derived.by(() => {
 		const visibleIds = conversationsStore.conversations.map((c) => c.id);
 
@@ -281,6 +297,15 @@
 		if (ids.length === 0) return;
 
 		await conversationsStore.bulkToggleConversationPin(ids);
+	}
+
+	/** Files the selection away, or brings it all back once every one of it rests in the archive. */
+	async function handleBulkArchiveToggle() {
+		const ids = Array.from(selectedIds);
+
+		if (ids.length === 0) return;
+
+		await conversationsStore.bulkSetConversationsArchived(ids, !allSelectedArchived);
 	}
 
 	async function handleBulkExport() {
@@ -362,6 +387,20 @@
 
 	function handleDeleteCancel() {
 		uiStore.conversationDeleteId = null;
+	}
+
+	async function handleArchiveConfirm() {
+		const id = uiStore.conversationArchiveId;
+
+		uiStore.conversationArchiveId = null;
+
+		if (!id) return;
+
+		await conversationsStore.setConversationArchived(id, true);
+	}
+
+	function handleArchiveCancel() {
+		uiStore.conversationArchiveId = null;
 	}
 
 	function handleStopGeneration(id: string) {
@@ -668,6 +707,7 @@
 					class="flex min-h-0 flex-1 flex-col overflow-y-auto opacity-(--sidebar-fade) max-md:pb-6 max-md:mask-[linear-gradient(to_bottom,black_calc(100%-1.5rem),transparent)]"
 				>
 					<SidebarNavigationConversationList
+						{allSelectedArchived}
 						{allSelectedArePinned}
 						allVisibleSelected={visibleSelectionStats.visibleCount > 0 &&
 							visibleSelectionStats.selectedVisibleCount === visibleSelectionStats.visibleCount}
@@ -675,6 +715,7 @@
 						conversations={conversationsStore.conversations}
 						{currentChatId}
 						{isSelectionMode}
+						onBulkArchiveToggle={handleBulkArchiveToggle}
 						onBulkDelete={handleBulkDelete}
 						onBulkExport={handleBulkExport}
 						onBulkPinToggle={handleBulkPinToggle}
@@ -765,6 +806,12 @@
 	currentTitle={renameOriginalTitle}
 	onCancel={handleRenameCancel}
 	onConfirm={handleRenameConfirm}
+/>
+
+<DialogConversationArchive
+	bind:open={() => uiStore.conversationArchiveId !== null, (open) => !open && handleArchiveCancel()}
+	onCancel={handleArchiveCancel}
+	onConfirm={handleArchiveConfirm}
 />
 
 <DialogConversationDelete

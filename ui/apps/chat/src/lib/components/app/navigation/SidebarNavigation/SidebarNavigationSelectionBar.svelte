@@ -1,7 +1,11 @@
 <script lang="ts">
 	import { Checkbox } from '@ggml-org/llama-ui/ui/checkbox';
-	import { Download, Pin, PinOff, Trash2, X } from '@lucide/svelte';
-	import { ActionIcon, DialogConfirmation } from '#lib/components/app/index.ts';
+	import { Archive, ArchiveRestore, Download, Pin, PinOff, Trash2, X } from '@lucide/svelte';
+	import {
+		ActionIcon,
+		DialogConfirmation,
+		DialogConversationArchive
+	} from '#lib/components/app/index.ts';
 	import { TooltipSide } from '#lib/enums/index.ts';
 
 	interface Props {
@@ -10,9 +14,11 @@
 		visibleCount: number;
 		allVisibleSelected: boolean;
 		someVisibleSelected: boolean;
+		allSelectedArchived: boolean;
 		someSelectedPinned: boolean;
 		pinStateIsMixed: boolean;
 		onSelectAllToggle: () => void;
+		onBulkArchiveToggle: () => void;
 		onBulkPinToggle: () => void;
 		onBulkExport: () => void;
 		onBulkDelete: () => void;
@@ -20,8 +26,10 @@
 	}
 
 	let {
+		allSelectedArchived,
 		allVisibleSelected,
 		class: className = '',
+		onBulkArchiveToggle,
 		onBulkDelete,
 		onBulkExport,
 		onBulkPinToggle,
@@ -35,9 +43,22 @@
 	}: Props = $props();
 
 	let showDeleteDialog = $state(false);
+	let showArchiveDialog = $state(false);
 
 	function handleDeleteClick() {
 		showDeleteDialog = true;
+	}
+
+	// filing a selection away takes it out of the sidebar, so it asks first;
+	// restoring it does not
+	function handleArchiveClick() {
+		if (allSelectedArchived) {
+			onBulkArchiveToggle();
+
+			return;
+		}
+
+		showArchiveDialog = true;
 	}
 
 	function handleDeleteConfirm() {
@@ -68,6 +89,20 @@
 	);
 
 	const pinDisabled = $derived(!hasSelection || pinStateIsMixed);
+
+	// a selection entirely filed away offers Restore, any other one offers Archive,
+	// so the action is never ambiguous about what it will do to the selection
+	const archiveTooltip = $derived(
+		!hasSelection
+			? 'Archive'
+			: allSelectedArchived
+				? selectedCount === 1
+					? 'Restore'
+					: 'Restore all'
+				: selectedCount === 1
+					? 'Archive'
+					: 'Archive all'
+	);
 </script>
 
 <div
@@ -100,6 +135,20 @@
 			onclick={onBulkPinToggle}
 			size="sm"
 			tooltip={pinTooltip}
+			tooltipSide={TooltipSide.TOP}
+		/>
+
+		<ActionIcon
+			ariaLabel={archiveTooltip}
+			class="size-7 rounded-md bg-transparent backdrop-blur-none hover:bg-accent! {hasSelection
+				? 'opacity-100'
+				: 'opacity-40'}"
+			disabled={!hasSelection}
+			icon={allSelectedArchived ? ArchiveRestore : Archive}
+			iconSize="size-icon-sm"
+			onclick={handleArchiveClick}
+			size="sm"
+			tooltip={archiveTooltip}
 			tooltipSide={TooltipSide.TOP}
 		/>
 
@@ -145,6 +194,15 @@
 		/>
 	</div>
 </div>
+
+<DialogConversationArchive
+	bind:open={showArchiveDialog}
+	onCancel={() => (showArchiveDialog = false)}
+	onConfirm={() => {
+		showArchiveDialog = false;
+		onBulkArchiveToggle();
+	}}
+/>
 
 <DialogConfirmation
 	bind:open={showDeleteDialog}
