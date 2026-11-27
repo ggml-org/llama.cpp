@@ -173,8 +173,10 @@ static void permute_sdpa_out_sycl(const sycl::half * out, float * dst,
 // Build + compile the contiguous-input GQA SDPA graph (MatMul->Divide->[Add]->SoftMax->MatMul), f32 out.
 // The Add node is only present with a mask.
 // Mirrors the hardware-verified scratch/onednn_sdpa_probe.cpp build_gqa (partitions=1, sdp_primitive_kernel_t).
+// m_rs = the mask's row stride in elements (mask->nb[1] / 2): a FA_WINDOW view keeps the full row stride of the
+// unwindowed mask while its ne[0] is the window, so the mask must not be declared dense (fix, arc/prompt-attn)
 static sdpa_partition build_sdpa(const engine & eng, int H, int Hkv, int q, int seq, int d, bool has_mask,
-                                 const std::array<int64_t, 5> & k_str, const std::array<int64_t, 5> & v_str) try {
+                                 const std::array<int64_t, 5> & k_str, const std::array<int64_t, 5> & v_str, int64_t m_rs) try {
     using ltype = logical_tensor::layout_type;
     using dt    = logical_tensor::data_type;
     using ldims = logical_tensor::dims;
@@ -203,7 +205,7 @@ static sdpa_partition build_sdpa(const engine & eng, int H, int Hkv, int q, int 
     logical_tensor    smax_in = scaled;
     std::optional<op> madd;
     if (has_mask) {
-        mask    = logical_tensor(id++, t,  msk,  ltype::strided);
+        mask    = logical_tensor(id++, t,  msk,  ldims{ (int64_t) q * m_rs, (int64_t) q * m_rs, (int64_t) q * m_rs, m_rs, 1 });
         smax_in = logical_tensor(id++, fi, s_sz, ltype::strided);
         madd.emplace(id++, op::kind::Add, "mask_add");
         madd->add_inputs({scaled, mask}); madd->add_outputs({smax_in});
@@ -394,10 +396,11 @@ void ggml_sycl_flash_attn_ext_onednn(ggml_backend_sycl_context & ctx, ggml_tenso
     // Stride 2 always repeats stride 1 and stride 4 is always 1, so the key covers every entry that can differ.
     const bool has_mask = mask != nullptr;
     char keyb[256];
-    snprintf(keyb, sizeof(keyb), "%lld:%lld:%lld:%lld:%lld:%d:%lld:%lld:%lld:%lld:%lld:%lld",
+    const int64_t m_rs = has_mask ? (int64_t) (mask->nb[1] / sizeof(sycl::half)) : (int64_t) seq;
+    snprintf(keyb, sizeof(keyb), "%lld:%lld:%lld:%lld:%lld:%d:%lld:%lld:%lld:%lld:%lld:%lld:%lld",
              (long long) H, (long long) Hkv, (long long) q, (long long) seq, (long long) d, (int) has_mask,
              (long long) k_str[0], (long long) k_str[1], (long long) k_str[3],
-             (long long) v_str[0], (long long) v_str[1], (long long) v_str[3]);
+             (long long) v_str[0], (long long) v_str[1], (long long) v_str[3], (long long) m_rs);
     auto it = ctx.sdpa_partitions.find(keyb);
     if (it == ctx.sdpa_partitions.end()) {
         // fa27-up19: GGML_SYCL_FA_CACHE_MAX=<n> (0 = unlimited, as before). The key holds the KV length, so a long
@@ -410,7 +413,7 @@ void ggml_sycl_flash_attn_ext_onednn(ggml_backend_sycl_context & ctx, ggml_tenso
         if (cache_max > 0 && ggml_sycl_info().device_count > 1 && ctx.sdpa_partitions.size() >= cache_max) {
             ctx.sdpa_partitions.clear();
         }
-        it = ctx.sdpa_partitions.emplace(keyb, build_sdpa(eng, (int) H, (int) Hkv, (int) q, (int) seq, (int) d, has_mask, k_str, v_str)).first;
+        it = ctx.sdpa_partitions.emplace(keyb, build_sdpa(eng, (int) H, (int) Hkv, (int) q, (int) seq, (int) d, has_mask, k_str, v_str, m_rs)).first;
     }
     sdpa_partition & E = it->second;
     if (!E.ok) {
