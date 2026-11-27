@@ -46,7 +46,7 @@ constexpr constant static float kvalues_mxfp4_f[16] = {
 };
 
 constexpr constant static float kvalues_jq2k_f[4] = {
-    -19.f, -4.f, 8.f, 26.f
+    -18.f, -4.f, 8.f, 24.f
 };
 
 constexpr constant static float kvalues_jq3k_f[8] = {
@@ -69,7 +69,7 @@ constexpr constant static float kvalues_jq6k_f[64] = {
       47.f,   51.f,   55.f,   59.f,   64.f,  68.f,  72.f,  77.f,  81.f,  86.f,  91.f,  98.f, 102.f, 110.f, 116.f, 121.f
 };
 
-constexpr constant static float JQ2K_PHASE_F =  5.f;
+constexpr constant static float JQ2K_PHASE_F =  7.f;
 constexpr constant static float JQ3K_PHASE_F =  5.f;
 constexpr constant static float JQ4K_PHASE_F = 15.f;
 constexpr constant static float JQ5K_PHASE_F = 12.f;
