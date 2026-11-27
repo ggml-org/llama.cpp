@@ -248,7 +248,7 @@ static void fa_pgemm_run(ggml_backend_sycl_context & ctx, const dnnl::engine & e
 // one 16-lane sub-group per row of the tile; rows are (query head j, token t) with t fastest, so t = row % q
 static void fa_pgemm_softmax(dpct::queue_ptr stream, const float * S, sycl::half * P, int64_t ld, int64_t R, int64_t Tt,
                              int64_t q, const sycl::half * mask, int64_t mrs, float scale_div, float * Mrow, float * Lrow,
-                             float * O, int64_t d) {
+                             float * O, int64_t d, int64_t row0 = 0) {
     constexpr int SG  = 16;
     constexpr int RPW = 16;
     const size_t  nwg = (size_t) ((R + RPW - 1) / RPW);
@@ -260,7 +260,7 @@ static void fa_pgemm_softmax(dpct::queue_ptr stream, const float * S, sycl::half
         if (row >= R) {
             return;  // uniform over the sub-group
         }
-        const int64_t      t  = row % q;
+        const int64_t      t  = (row0 + row) % q;
         const float *      s  = S + row * ld;
         const sycl::half * mk = mask + t * mrs;
         float              mx = -INFINITY;
@@ -305,7 +305,7 @@ static void fa_pgemm_softmax(dpct::queue_ptr stream, const float * S, sycl::half
 // columns past the last multiple of 64 run the scalar loop. Same per-row algorithm, different exp and summation order.
 static void fa_pgemm_softmax_v(dpct::queue_ptr stream, const float * S, sycl::half * P, int64_t ld, int64_t R, int64_t Tt,
                                int64_t q, const sycl::half * mask, int64_t mrs, float scale_div, float * Mrow, float * Lrow,
-                               float * O, int64_t d) {
+                               float * O, int64_t d, int64_t row0 = 0) {
     constexpr int SG  = 16;
     constexpr int RPW = 16;
     const size_t  nwg = (size_t) ((R + RPW - 1) / RPW);
@@ -319,7 +319,7 @@ static void fa_pgemm_softmax_v(dpct::queue_ptr stream, const float * S, sycl::ha
         if (row >= R) {
             return;
         }
-        const int64_t      t  = row % q;
+        const int64_t      t  = (row0 + row) % q;
         const float *      s  = S + row * ld;
         const sycl::half * mk = mask + t * mrs;
         float              mx = -INFINITY;
@@ -424,6 +424,11 @@ static bool fa_pgemm(ggml_backend_sycl_context & ctx, ggml_tensor * dst, const s
     // GGML_SYCL_FA_PGEMM_PROF=1 (diagnostic; needs GGML_SYCL_QUEUE_PROFILING=1): a profiling barrier after each phase,
     // GPU time per phase summed per call, printed every 32 calls (the barriers themselves cost a little)
     static const int prof   = fa_pgemm_env("GGML_SYCL_FA_PGEMM_PROF", 0);
+    // GGML_SYCL_FA_PGEMM_RB=N (mode 1 only; 0 / unset = off = one block of all R rows, the path as before): the rows of a
+    // KV head are processed in blocks of N rows, each block with its own pass over the key tiles, so that the block's
+    // S (N x T f32), P (N x T f16) and O (N x d f32) stay in the L2 and a larger key tile (GGML_SYCL_FA_PGEMM_TILE)
+    // fits. Rows are independent in the online softmax, so only the GEMM shapes change.
+    static const int rb_env = fa_pgemm_env("GGML_SYCL_FA_PGEMM_RB", 0);
     if (!on) {
         return false;
     }
@@ -440,15 +445,16 @@ static bool fa_pgemm(ggml_backend_sycl_context & ctx, ggml_tensor * dst, const s
     }
     static std::atomic<bool> logged[GGML_SYCL_MAX_DEVICES] = {};  // one line per card
     if (!logged[ctx.device].exchange(true)) {
-        fprintf(stderr, "[sycl] %s: card %d: GGML_SYCL_FA_PGEMM=%d: KV heads %lld, keys %lld, key tiles of %d, q >= %d, keys >= %d, softmax %s\n", __func__, ctx.device, on, (long long) Hkv, (long long) seq, tile, min_q,
-                      min_kv, smx ? "SMX" : "v1");
+        fprintf(stderr, "[sycl] %s: card %d: GGML_SYCL_FA_PGEMM=%d: KV heads %lld, keys %lld, key tiles of %d, q >= %d, keys >= %d, softmax %s, row blocks %d\n", __func__, ctx.device, on, (long long) Hkv, (long long) seq, tile, min_q,
+                      min_kv, smx ? "SMX" : "v1", on < 2 ? rb_env : 0);
     }
     const int64_t rep = H / Hkv;
     const int64_t R   = rep * q;
     const int64_t T   = std::min<int64_t>(tile, seq);
     const int64_t nbat = on >= 2 ? Hkv : 1;  // KV heads per matmul call
-    ggml_sycl_pool_alloc<float>      S(ctx.pool(), (size_t) nbat * R * T);
-    ggml_sycl_pool_alloc<sycl::half> P(ctx.pool(), (size_t) nbat * R * T);
+    const int64_t RB   = (on < 2 && rb_env > 0) ? std::min<int64_t>(R, rb_env) : R;  // rows per block
+    ggml_sycl_pool_alloc<float>      S(ctx.pool(), (size_t) nbat * RB * T);
+    ggml_sycl_pool_alloc<sycl::half> P(ctx.pool(), (size_t) nbat * RB * T);
     ggml_sycl_pool_alloc<float>      O(ctx.pool(), (size_t) H * q * d);
     ggml_sycl_pool_alloc<float>      ML(ctx.pool(), (size_t) 2 * H * q);
     float *                          Op = O.get();
@@ -493,20 +499,27 @@ static bool fa_pgemm(ggml_backend_sycl_context & ctx, ggml_tensor * dst, const s
         const sycl::half * Kg = K_ptr + g * khs;
         const sycl::half * Vg = V_ptr + g * vhs;
         float *            Og = Op + g * R * d;
-        for (int64_t t0 = 0; t0 < seq; t0 += T) {
-            const int64_t Tt = std::min<int64_t>(T, seq - t0);
-            const auto    g1 = fa_pgemm_get(eng, R, Tt, d, d, 1, krs, T, false);
-            fa_pgemm_run(ctx, eng, strm, *g1, Qg, Kg + t0 * krs, S.get());
-            mark(1);
-            if (smx) {
-                fa_pgemm_softmax_v(stream, S.get(), P.get(), T, R, Tt, q, mk + t0, mrs, scale_div, Mp + g * R, Lp + g * R, Og, d);
-            } else {
-                fa_pgemm_softmax(stream, S.get(), P.get(), T, R, Tt, q, mk + t0, mrs, scale_div, Mp + g * R, Lp + g * R, Og, d);
+        for (int64_t r0 = 0; r0 < R; r0 += RB) {
+            const int64_t      Rb = std::min<int64_t>(RB, R - r0);
+            const sycl::half * Qb = Qg + r0 * d;
+            float *            Ob = Og + r0 * d;
+            float *            Mb = Mp + g * R + r0;
+            float *            Lb = Lp + g * R + r0;
+            for (int64_t t0 = 0; t0 < seq; t0 += T) {
+                const int64_t Tt = std::min<int64_t>(T, seq - t0);
+                const auto    g1 = fa_pgemm_get(eng, Rb, Tt, d, d, 1, krs, T, false);
+                fa_pgemm_run(ctx, eng, strm, *g1, Qb, Kg + t0 * krs, S.get());
+                mark(1);
+                if (smx) {
+                    fa_pgemm_softmax_v(stream, S.get(), P.get(), T, Rb, Tt, q, mk + t0, mrs, scale_div, Mb, Lb, Ob, d, r0);
+                } else {
+                    fa_pgemm_softmax(stream, S.get(), P.get(), T, Rb, Tt, q, mk + t0, mrs, scale_div, Mb, Lb, Ob, d, r0);
+                }
+                mark(2);
+                const auto g2 = fa_pgemm_get(eng, Rb, d, Tt, T, vrs, 1, d, true);
+                fa_pgemm_run(ctx, eng, strm, *g2, P.get(), Vg + t0 * vrs, Ob);
+                mark(3);
             }
-            mark(2);
-            const auto g2 = fa_pgemm_get(eng, R, d, Tt, T, vrs, 1, d, true);
-            fa_pgemm_run(ctx, eng, strm, *g2, P.get(), Vg + t0 * vrs, Og);
-            mark(3);
         }
     }
     float * out = (float *) dst->data;
