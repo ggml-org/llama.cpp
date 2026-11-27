@@ -462,6 +462,24 @@ static void test_excluded_type(testing & t, const fixture & f) {
     t.assert_equal("checkpoint is not saved while types are excluded", (size_t) 0, count_matches(loaded.log, "saved target progress"));
 }
 
+static void test_all_types_excluded(testing & t, const fixture & f) {
+    // every quantized type, F16 and BF16: a superset of the selection pool
+    std::vector<ggml_type> exclude;
+    for (int i = 0; i < GGML_TYPE_COUNT; i++) {
+        const ggml_type type = (ggml_type) i;
+        if (ggml_is_quantized(type) || type == GGML_TYPE_F16 || type == GGML_TYPE_BF16) { exclude.push_back(type); }
+    }
+    exclude.push_back(GGML_TYPE_COUNT);
+
+    llama_model_quantize_params params = base_params(f);
+    params.state_file     = nullptr;
+    params.target_exclude = exclude.data();
+    const quant_run run = quantize(f.fname_model, f.fname_out, f.im, params);
+
+    t.assert_equal("excluding every type of the selection pool fails the call", 1u, run.rc);
+    t.assert_equal("the error says every type of the pool is excluded", (size_t) 1, count_matches(run.log, "--target-exclude excludes every quant type in the selection pool"));
+}
+
 static void test_unknown_type(testing & t, const fixture & f) {
     std::string state = read_file(f.fname_state);
     const size_t offset = first_count_offset(state);
@@ -1389,6 +1407,7 @@ static int run_tests(testing & t, const std::filesystem::path & dir) {
     t.test("target_size",          [&](testing & t) { test_target_size(t, f); });
     t.test("state_checkpoint",     [&](testing & t) { test_state_checkpoint(t, f); });
     t.test("excluded_type",        [&](testing & t) { test_excluded_type(t, f); });
+    t.test("all_types_excluded",   [&](testing & t) { test_all_types_excluded(t, f); });
     t.test("unknown_type",         [&](testing & t) { test_unknown_type(t, f); });
     t.test("zero_candidates",      [&](testing & t) { test_zero_candidates(t, f); });
     t.test("truncated",            [&](testing & t) { test_truncated(t, f); });
