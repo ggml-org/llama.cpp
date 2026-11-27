@@ -1279,6 +1279,25 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
     const int ss_keep = ggml_meta_ss_keep();
     if (it != buf_ctx->split_state_cache.end() && memcmp(it->second.second, (const char *) tensor, sizeof(it->second.second)) != 0) {
         if (ss_keep > 0) {
+            if (ss_keep == 3) {
+                static int n_logged = 0;
+                if (n_logged < 60) {
+                    n_logged++;
+                    const char * a = it->second.second;
+                    const char * b = (const char *) tensor;
+                    std::string offs;
+                    for (size_t o = 0; o < sizeof(it->second.second); o++) {
+                        if (a[o] != b[o] && offs.size() < 120) {
+                            offs += std::to_string(o) + " ";
+                        }
+                    }
+                    GGML_LOG_WARN("[meta] SS_KEEP=3 drop: %s (%s) ne %lld %lld %lld %lld, differing bytes at: %s (ne at %zu, nb at %zu, op_params at %zu, data at %zu, name at %zu, view_offs at %zu, extra at %zu)\n",
+                                  tensor->name, ggml_op_name(tensor->op), (long long) tensor->ne[0], (long long) tensor->ne[1],
+                                  (long long) tensor->ne[2], (long long) tensor->ne[3], offs.c_str(), offsetof(ggml_tensor, ne),
+                                  offsetof(ggml_tensor, nb), offsetof(ggml_tensor, op_params), offsetof(ggml_tensor, data),
+                                  offsetof(ggml_tensor, name), offsetof(ggml_tensor, view_offs), offsetof(ggml_tensor, extra));
+                }
+            }
             buf_ctx->split_state_cache.erase(it);
             g_meta_ss_n[2]++;
         } else {
@@ -1289,8 +1308,12 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
     }
     if (it != buf_ctx->split_state_cache.end()) {
         g_meta_ss_n[3]++;
-        if (ss_keep == 2) {
+        static thread_local int ss_verify_depth = 0;
+        if (ss_keep == 2 && ss_verify_depth == 0) {
+            // only the outermost hit is verified (the sources' hits inside the fresh computation are not: recursion)
+            ss_verify_depth++;
             const ggml_backend_meta_split_state fresh  = calculate_split_state();
+            ss_verify_depth--;
             const ggml_backend_meta_split_state cached = it->second.first;
             bool same = fresh.axis == cached.axis && fresh.n_segments == cached.n_segments;
             for (size_t s = 0; same && s < fresh.n_segments && s < 16; s++) {
