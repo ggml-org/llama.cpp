@@ -1519,8 +1519,8 @@ class JQ3_K(__Quant, qtype=GGMLQuantizationType.JQ3_K):
 
 
 class JQ4_K(__Quant, qtype=GGMLQuantizationType.JQ4_K):
-    kvalues = (-127, -97, -78, -62, -48, -35, -23, -12, -1, 11, 23, 36, 51, 67, 87, 105)
-    phase = 18
+    kvalues = (-127, -96, -78, -62, -47, -34, -22, -11, -1, 11, 23, 36, 51, 67, 85, 104)
+    phase = 15
 
     @classmethod
     def dequantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
@@ -1553,9 +1553,9 @@ class JQ4_K(__Quant, qtype=GGMLQuantizationType.JQ4_K):
 
 
 class JQ5_K(__Quant, qtype=GGMLQuantizationType.JQ5_K):
-    kvalues = (-115, -105, -94, -83, -73, -65, -58, -51, -45, -39, -33, -27, -22, -17, -11, -6,
-               -1, 4, 9, 15, 20, 26, 32, 39, 46, 53, 61, 69, 77, 86, 103, 111)
-    phase = 15
+    kvalues = (-117, -107, -96, -85, -75, -66, -59, -52, -46, -39, -33, -28, -22, -17, -12,  -7,
+                 -2,    3,   9,  14,  20,  26,  32,  39,  46,  53,  61,  69,  78,  87, 106, 114)
+    phase = 12
 
     @classmethod
     def dequantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
@@ -1592,11 +1592,11 @@ class JQ5_K(__Quant, qtype=GGMLQuantizationType.JQ5_K):
 
 
 class JQ6_K(__Quant, qtype=GGMLQuantizationType.JQ6_K):
-    kvalues = (-120, -115, -108, -103, -99, -93, -88, -83, -79, -75, -70, -66, -62, -59, -55, -51,
-               -48, -45, -41, -38, -35, -32, -29, -26, -24, -21, -18, -15, -13, -10, -7, -5,
-               -2, 0, 3, 6, 8, 11, 14, 16, 19, 22, 25, 28, 31, 34, 38, 41,
-               44, 48, 52, 56, 60, 64, 68, 73, 77, 82, 86, 93, 97, 104, 109, 114)
-    phase = 13
+    kvalues = (-127, -122, -114, -109, -105, -99, -93, -88, -84, -80, -74, -70, -66, -62, -58, -54,
+                -51,  -47,  -44,  -40,  -37, -34, -31, -28, -25, -22, -19, -16, -14, -11,  -8,  -5,
+                 -2,    0,    3,    6,    9,  12,  14,  17,  20,  23,  26,  30,  33,  36,  40,  43,
+                 47,   51,   55,   59,   64,  68,  72,  77,  81,  86,  91,  98, 102, 110, 116, 121)
+    phase = 4
 
     @classmethod
     def dequantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
