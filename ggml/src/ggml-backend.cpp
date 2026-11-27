@@ -3200,15 +3200,29 @@ void ggml_backend_sched_graph_cache_store(ggml_backend_sched_t sched, struct ggm
     e->ctxbuf.assign(sched->context_buffer, sched->context_buffer + used);
 
     const int nbc = sched->n_backends * sched->n_copies;
-    for (size_t i = 0; i < sched->hash_set.size; i++) {
-        if (!ggml_bitset_get(sched->hash_set.used, i)) {
-            continue;
+    // used hash slots, 32 at a time
+    const size_t nw = (sched->hash_set.size + 31) / 32;
+    size_t n_used = 0;
+    for (size_t w = 0; w < nw; w++) {
+        n_used += (size_t) __builtin_popcount(sched->hash_set.used[w]);
+    }
+    e->h_idx.reserve(n_used);
+    e->h_key.reserve(n_used);
+    e->h_bid.reserve(n_used);
+    e->h_copies.reserve(n_used * nbc);
+    e->h_req.reserve(n_used);
+    for (size_t w = 0; w < nw; w++) {
+      for (uint32_t m = sched->hash_set.used[w]; m != 0; m &= m - 1) {
+        const size_t i = w * 32 + (size_t) __builtin_ctz(m);
+        if (i >= sched->hash_set.size) {
+            break;
         }
         e->h_idx.push_back(i);
         e->h_key.push_back(sched->hash_set.keys[i]);
         e->h_bid.push_back(sched->hv_tensor_backend_ids[i]);
         e->h_copies.insert(e->h_copies.end(), sched->hv_tensor_copies + i * nbc, sched->hv_tensor_copies + (i + 1) * nbc);
         e->h_req.push_back(sched->hv_tensor_requires_copy[i] ? 1 : 0);
+      }
     }
 
     ents.push_back(e);

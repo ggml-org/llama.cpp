@@ -2359,7 +2359,13 @@ struct ggml_backend_meta_context {
     };
     std::map<uint64_t, gc_plan> gc_plans;
     std::set<uint64_t>          gc_keep;
-    gc_plan                     gc_spare;   // storage of the last unkept live plan, reused by the next rebuild
+    std::vector<gc_plan>        gc_pool;    // storage of unkept / dropped plans, reused by the next rebuilds (at most 4)
+
+    void gc_recycle(gc_plan && p) {
+        if (p.max_nnodes > 0 && gc_pool.size() < 4) {
+            gc_pool.push_back(std::move(p));
+        }
+    }
 
     void gc_swap(gc_plan & p) {
         p.cgraphs.resize(backend_configs.size());
@@ -2386,16 +2392,18 @@ struct ggml_backend_meta_context {
             gc_plans[live_uid] = std::move(p);
             g_meta_gc_n[1]++;
         } else if (max_nnodes > 0) {
-            gc_spare = gc_plan();
-            gc_swap(gc_spare);                   // live storage -> spare, live empty
+            gc_plan p;
+            gc_swap(p);                          // live storage -> pool, live empty
+            gc_recycle(std::move(p));
         }
         auto it = gc_plans.find(new_uid);
         if (it != gc_plans.end()) {
             gc_swap(it->second);                 // kept plan -> live (the empty live goes into the map entry)
             gc_plans.erase(it);
             g_meta_gc_n[0]++;
-        } else if (max_nnodes == 0 && gc_spare.max_nnodes > 0) {
-            gc_swap(gc_spare);                   // reuse the spare storage for the rebuild
+        } else if (max_nnodes == 0 && !gc_pool.empty()) {
+            gc_swap(gc_pool.back());             // reuse pooled storage for the rebuild (no new plan context)
+            gc_pool.pop_back();
             uid = 0;
         }
     }
@@ -3208,7 +3216,11 @@ void ggml_backend_meta_gc_keep_plan(ggml_backend_t backend, uint64_t uid, bool k
         return;
     }
     backend_ctx->gc_keep.erase(uid);
-    backend_ctx->gc_plans.erase(uid);
+    auto it = backend_ctx->gc_plans.find(uid);
+    if (it != backend_ctx->gc_plans.end()) {
+        backend_ctx->gc_recycle(std::move(it->second));   // a dropped plan's storage serves the next rebuild
+        backend_ctx->gc_plans.erase(it);
+    }
 }
 
 void ggml_backend_meta_gc_stats(int64_t * out3) {
