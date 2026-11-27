@@ -117,6 +117,12 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
 
     // state s is 4D [S_v, S_v, H_v, n_seqs]; K snapshot slots are written into the output.
     ggml_tensor * gdn_out = ggml_gated_delta_net(ctx0, q, k, v, g, b, s, K);
+    // LLAMA_RS_STRIDE (opt-in): a ubatch longer than K tokens keeps the states after tokens 0, S, 2S, ... and the final
+    // one instead of the last K (llama_memory_recurrent::rs_stride_for; 1 = as before)
+    const uint32_t rs_stride = mctx_cur->get_mem()->rs_stride_for((uint32_t) n_seq_tokens);
+    if (rs_stride > 1) {
+        ggml_gated_delta_net_set_stride(gdn_out, (int32_t) rs_stride);
+    }
     const int64_t attn_score_elems    = S_v * H_v * n_seq_tokens * n_seqs;
     const int64_t state_size_per_snap = S_v * S_v * H_v * n_seqs;
 

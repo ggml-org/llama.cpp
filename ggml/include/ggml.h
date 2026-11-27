@@ -2457,6 +2457,12 @@ extern "C" {
             struct ggml_tensor  * state,
             int64_t               K);
 
+    // strided snapshots (opt-in, LLAMA_RS_STRIDE in llama; CPU and SYCL only): with stride S > 1 a gated_delta_net of
+    // n_tokens > K >= 2 tokens, S*(K-1) >= n_tokens - 1, writes slot 0 = the final state and slot K-1-i = the state
+    // after token i*S for every i*S < n_tokens - 1 (so slot K-1 = after token 0); the other slots are left unwritten.
+    // stride <= 1 (the default) keeps the slot order described above.
+    GGML_API void ggml_gated_delta_net_set_stride(struct ggml_tensor * gdn, int32_t stride);
+
     // DSA lightning indexer
     //
     // q:       [n_embd_idx, n_head_idx, n_batch, ne3 ]

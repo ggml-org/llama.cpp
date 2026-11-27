@@ -6750,6 +6750,27 @@ bool llama_memory_seq_rm(
     return mem->seq_rm(seq_id, p0, p1);
 }
 
+// LLAMA_RS_STRIDE (opt-in, see llama.h): the recurrent part of a memory, if it has one
+static const llama_memory_recurrent * llama_memory_recr_part(llama_memory_t mem) {
+    if (mem == nullptr) {
+        return nullptr;
+    }
+    if (const auto * hyb = dynamic_cast<const llama_memory_hybrid *>(mem)) {
+        return hyb->get_mem_recr();
+    }
+    return dynamic_cast<const llama_memory_recurrent *>(mem);
+}
+
+uint32_t llama_memory_rs_stride_rows(llama_memory_t mem) {
+    const llama_memory_recurrent * mr = llama_memory_recr_part(mem);
+    return mr != nullptr ? mr->rs_stride_rows : 0;
+}
+
+llama_pos llama_memory_seq_rm_floor(llama_memory_t mem, llama_seq_id seq_id, llama_pos p0) {
+    const llama_memory_recurrent * mr = llama_memory_recr_part(mem);
+    return mr != nullptr ? mr->seq_rm_floor(seq_id, p0) : -1;
+}
+
 void llama_memory_seq_cp(
         llama_memory_t mem,
           llama_seq_id seq_id_src,

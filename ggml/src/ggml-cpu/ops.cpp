@@ -11189,6 +11189,8 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
     // K (snapshot slot count) is an op param; state holds s0 only [S_v, S_v, H, n_seqs].
     const int64_t K = ggml_get_op_params_i32(dst, 0);
     GGML_ASSERT(K >= 1);
+    // strided snapshots (ggml_gated_delta_net_set_stride): 0 / 1 = the last min(n_tokens, K) states
+    const int64_t rs_stride = ggml_get_op_params_i32(dst, 1);
     // per-seq stride in floats (seq s starts at state + s * seq_stride)
     const int64_t state_seq_stride = src_state->nb[3] / sizeof(float);
 
@@ -11288,7 +11290,11 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
             attn_data += S_v * H; // advance to next token
 
             if (K > 1) {
-                const int64_t target_slot = n_tokens - 1 - t;
+                int64_t target_slot = n_tokens - 1 - t;
+                if (rs_stride > 1) {
+                    // slot 0 = the final state, slot K-1-i = the state after token i*stride
+                    target_slot = t == n_tokens - 1 ? 0 : (t % rs_stride == 0 ? K - 1 - t / rs_stride : -1);
+                }
                 if (target_slot >= 0 && target_slot < K) {
                     float * curr_state_o = state_out_base + target_slot * state_size_per_snap +
                                      (iv3 * H + iv1) * S_v * S_v;

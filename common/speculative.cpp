@@ -8,6 +8,7 @@
 #include "ngram-cache.h"
 #include "ngram-map.h"
 #include "ngram-mod.h"
+#include "ngram-resync.h"
 #include "sampling.h"
 
 #include <algorithm>
@@ -220,6 +221,9 @@ struct common_speculative_impl {
     // (optional) serialize/restore per-seq internal state (e.g. eagle3's deferred boundary).
     virtual bool get_state(llama_seq_id /*seq_id*/, std::vector<uint8_t> & /*data*/) const { return false; }
     virtual void set_state(llama_seq_id /*seq_id*/, const std::vector<uint8_t> & /*data*/) {}
+
+    // LLAMA_RS_STRIDE: see common_speculative_set_replay
+    virtual void set_replay(llama_seq_id /*seq_id*/, int32_t /*n_replay*/, llama_pos /*pos*/) {}
 
     // stagger-chain: MTP draft chain state for the server's stagger policy (only the MTP drafter answers)
     virtual bool mtp_chain_ready(llama_seq_id /*seq_id*/, int32_t /*n_max*/) const { return false; }
@@ -1834,6 +1838,14 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     std::vector<std::vector<float>> verify_h;
     std::vector<int32_t> verify_h_rows;
 
+    // LLAMA_RS_STRIDE (set_replay; all zero without it): rows the next batch of a sequence starts with before its
+    // sampled token (accepted tokens the target decodes again), and the same for the batch processed last. Those rows
+    // are still in the draft context (the server removes only what follows the last accepted token there), so the
+    // catch-up skips them, and verify_h row replay_cur + N is the Nth accepted draft token
+    std::vector<int32_t> replay_next;
+    std::vector<int32_t> replay_cur;
+    std::vector<llama_pos> replay_pos; // position the announced replay starts at (-1: any)
+
     std::vector<int>                i_last;
     std::vector<std::vector<float>> chain_h;
 
@@ -2335,6 +2347,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         pending_h.assign(n_seq, std::vector<float>(n_embd, 0.0f));
 
+        replay_next.assign(n_seq, 0);
+        replay_cur.assign(n_seq, 0);
+        replay_pos.assign(n_seq, -1);
+
         i_last.assign(n_seq, -1);
         deferred.assign(n_seq, {});
         {
@@ -2450,6 +2466,12 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         if (seq_id >= 0 && seq_id < (llama_seq_id) deferred.size()) {
             deferred[seq_id] = {};
         }
+        if (seq_id >= 0 && seq_id < (llama_seq_id) replay_next.size()) {
+            // LLAMA_RS_STRIDE: a replay announced for a batch that never came (the request ended) is void
+            replay_next[seq_id] = 0;
+            replay_cur[seq_id]  = 0;
+            replay_pos[seq_id]  = -1;
+        }
 
         const int32_t N = (int32_t) prompt.size();
         if (N <= 0) {
@@ -2499,6 +2521,31 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         const size_t row_bytes = (size_t) n_embd * sizeof(float);
 
+        // LLAMA_RS_STRIDE: the rows of this batch that are tokens decoded again (0 without set_replay)
+        // (eldfix1) only for the batch the replay was announced for: it must start at replay_pos and hold at least one
+        // row after the replayed ones (the sampled token); anything else voids it (a stale replay of an ended request
+        // skipped every row of the next request's first prompt batch: empty draft batch, rc=-1, HTTP 500)
+        bool any_replay = false;
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+            if (i_batch_beg[seq_id] >= 0) {
+                int32_t r = replay_next[seq_id];
+                if (r > 0) {
+                    const int32_t n_rows_seq = i_batch_end[seq_id] - i_batch_beg[seq_id] + 1;
+                    const llama_pos p_beg    = batch_in.tokens[i_batch_beg[seq_id]].pos[0];
+                    if ((replay_pos[seq_id] >= 0 && p_beg != replay_pos[seq_id]) || r >= n_rows_seq) {
+                        SPC_WRN("LLAMA_RS_STRIDE: replay of %d rows announced for seq %d at pos %d voided (batch starts at %d with %d rows)\n",
+                                (int) r, (int) seq_id, (int) replay_pos[seq_id], (int) p_beg, (int) n_rows_seq);
+                        r = 0;
+                    }
+                }
+                replay_cur[seq_id]  = r;
+                replay_next[seq_id] = 0;
+                replay_pos[seq_id]  = -1;
+                any_replay |= r > 0;
+            }
+        }
+
+        // arc/stack-1126: LLAMA_SPEC_MTP_SKIP_PROMPT after the LLAMA_RS_STRIDE replay bookkeeping above
         // arc/read-gemm: LLAMA_SPEC_MTP_SKIP_PROMPT=<tokens> (0 / unset = off). A prompt batch that ends at least <tokens>
         // before the end of its prompt (every sequence in the batch) is not decoded by the draft head: the draft block
         // attends only to its window (LLAMA_MTP_DRAFT_WINDOW), so cache entries that far back are never read again.
@@ -2549,7 +2596,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
 
         // G3c': small generation batches are held back and decoded together with draft step 0
-        bool defer = merge_on && batch_in.has_token() && !batch_in.has_embd();
+        bool defer = merge_on && batch_in.has_token() && !batch_in.has_embd() && !any_replay;
         if (defer) {
             for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
                 if (i_batch_end[seq_id] >= 0 && i_batch_end[seq_id] - i_batch_beg[seq_id] + 1 > this->params.n_max + 1) {
@@ -2624,6 +2671,13 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
                 const llama_seq_id seq_id = t.seq_id;
 
+                // LLAMA_RS_STRIDE: the first replay_cur rows of the sequence are accepted tokens that only the target
+                // decodes again; the draft context still holds them. The row after them pairs with the h row before
+                // it (k - 1) of this target decode, as every row but the first one of a sequence does
+                if (k < i_batch_beg[seq_id] + replay_cur[seq_id]) {
+                    continue;
+                }
+
                 // vision tokens carry an embedding instead of an id
                 const int32_t idx = t.id != LLAMA_TOKEN_NULL
                     ? batch.add(t.id, t.pos[0], seq_id, false)
@@ -2644,7 +2698,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             auto * mem_dft = llama_get_memory(ctx_dft);
 
             bool ok = true;
-            for (int head = 0; head < n_mtp_layers; ++head) {
+            for (int head = 0; head < n_mtp_layers && batch.size() > 0; ++head) {
                 if (chain_heads) {
                     // ref: https://github.com/ggml-org/llama.cpp/pull/24340/changes#r3413498544
                     for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
@@ -3238,7 +3292,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             return;
         }
 
-        const int32_t i_h = std::min<int32_t>(n_accepted, n_rows - 1);
+        // LLAMA_RS_STRIDE: the verify rows start after replay_cur rows of tokens decoded again (0 without set_replay)
+        const int32_t i_h = std::min<int32_t>(n_accepted + replay_cur[seq_id], n_rows - 1);
         if (dev_rows) {
             // process() already fetched the last row
             if (i_h != n_rows - 1) {
@@ -3252,6 +3307,14 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         if (merge_on && !deferred[seq_id].tok.empty()) {
             deferred[seq_id].n_keep = (int32_t) n_accepted + 1; // the previously sampled token + accepted drafts
         }
+    }
+
+    void set_replay(llama_seq_id seq_id, int32_t n_replay, llama_pos pos) override {
+        if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
+            return;
+        }
+        replay_next[seq_id] = std::max(0, n_replay);
+        replay_pos[seq_id]  = replay_next[seq_id] > 0 ? pos : -1;
     }
 
     bool get_state(llama_seq_id seq_id, std::vector<uint8_t> & data) const override {
@@ -3404,6 +3467,9 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
         // LLAMA_NGRAM_MOD_COOL: rounds left without n-gram drafts, and the current streak of missed drafts
         int n_cool = 0;
         int n_miss = 0;
+
+        // LLAMA_NGRAM_MOD_RESYNC: the source-aligned key that keeps a copy going across edit points
+        common_ngram_resync rs;
     };
 
     std::vector<seq_info> sinfos;
@@ -3412,10 +3478,26 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
     // full. A long draft that the model does not follow costs a whole verify batch (B70: ~4 ms per token); with the ramp
     // a divergence costs N tokens and a real copy reaches n_max after a few rounds.
     const int ramp_start = [] { const char * e = std::getenv("LLAMA_NGRAM_MOD_RAMP"); return e ? std::max(0, atoi(e)) : 0; }();
+    // LLAMA_NGRAM_MOD_RAMP_MULT=M (default 2, the doubling above): the factor of the ramp. Where a verify batch costs
+    // little per token and much per batch (very long drafts through the prompt-size kernels), 4 or 8 reaches n_max in
+    // fewer batches
+    const int ramp_mult = [] { const char * e = std::getenv("LLAMA_NGRAM_MOD_RAMP_MULT"); return e ? std::max(2, atoi(e)) : 2; }();
     // LLAMA_NGRAM_MOD_COOL=K (0 = off): after a draft of which less than half was accepted, hand out no n-gram draft for
     // K rounds (the next drafter in the list works meanwhile); K doubles with each further miss in a row (up to 16 K)
     // and the streak ends with a fully accepted draft. For text that resembles, but does not repeat, earlier text.
     const int cool_rounds = [] { const char * e = std::getenv("LLAMA_NGRAM_MOD_COOL"); return e ? std::max(0, atoi(e)) : 0; }();
+    // LLAMA_NGRAM_MOD_RESYNC=T (0 = off): copy drafting across edit points (common/ngram-resync.h). After a draft that
+    // followed the source for a while is rejected at a token, the drafter follows the source behind that token and
+    // drafts from it again as soon as the text is seen to join it (2 or more tokens in a row), instead of waiting until
+    // the last n_match tokens of the text match again; T = draft rounds to wait for that at one edit point (6 is a good
+    // value; the other drafter works meanwhile). A draft counts as a copy when LLAMA_NGRAM_MOD_RESYNC_RUN drafted
+    // tokens (default 16) were accepted in a row up to the rejection. LLAMA_NGRAM_MOD_RESYNC_BLIND=B (default 0): the
+    // first round after an edit point drafts B tokens on the guess that one token replaced one token.
+    // With the switch the drafter applies the caller's draft limit itself, so the ramp and the statistics see the
+    // length that was really verified.
+    const int resync_tries = [] { const char * e = std::getenv("LLAMA_NGRAM_MOD_RESYNC"); return e ? std::max(0, atoi(e)) : 0; }();
+    const int resync_run   = [] { const char * e = std::getenv("LLAMA_NGRAM_MOD_RESYNC_RUN"); return e ? std::max(1, atoi(e)) : 16; }();
+    const int resync_blind = [] { const char * e = std::getenv("LLAMA_NGRAM_MOD_RESYNC_BLIND"); return e ? std::max(0, atoi(e)) : 0; }();
 
     common_speculative_impl_ngram_mod(
             const common_params_speculative & params,
@@ -3448,6 +3530,7 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
         sinfo.n_cap = ramp_start;
         sinfo.n_cool = 0;
         sinfo.n_miss = 0;
+        sinfo.rs.reset();
 
         const size_t n = mod.get_n();
         if (prompt.size() < n) {
@@ -3480,6 +3563,9 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
         const auto & prompt = *dparams.prompt;
 
         sinfo.n_draft_last = 0;
+        if (resync_tries > 0) {
+            sinfo.rs.on_no_draft();
+        }
 
         if (sinfo.n_cool > 0) {
             sinfo.n_cool--;
@@ -3513,6 +3599,19 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
             if (token == common_ngram_mod::EMPTY) {
                 if (i < params.n_min) {
                     result.clear();
+                    if (resync_tries > 0) {
+                        // LLAMA_NGRAM_MOD_RESYNC: the text itself gives no draft; behind an edit point of a copy the
+                        // source-aligned key does (at the ramp's current length, within the caller's limit)
+                        size_t cap = ramp_start > 0 ? (size_t) std::max(sinfo.n_cap, ramp_start) : (size_t) params.n_max;
+                        if (dparams.n_max > 0) {
+                            cap = std::min(cap, (size_t) dparams.n_max);
+                        }
+                        common_ngram_resync::tokens probe;
+                        if (sinfo.rs.draft_probe(mod, prompt.data(), cur_len, dparams.id_last, cap, (size_t) resync_blind, probe)) {
+                            result.assign(probe.begin(), probe.end());
+                            sinfo.n_draft_last = result.size();
+                        }
+                    }
                     return;
                 }
 
@@ -3521,6 +3620,9 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
             }
             result[n + i] = token;
         }
+
+        // LLAMA_NGRAM_MOD_RESYNC: the n tokens this draft continues
+        const llama_tokens rs_key = resync_tries > 0 ? llama_tokens(result.begin(), result.begin() + n) : llama_tokens();
 
         // only return the m tokens that were drafted
         for (size_t i = 0; n + i < result.size(); ++i) {
@@ -3536,6 +3638,14 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
             if (result.size() > (size_t) sinfo.n_cap) {
                 result.resize(sinfo.n_cap);
             }
+        }
+
+        if (resync_tries > 0) {
+            // the caller's limit is applied here, so that the length that is verified is known (see accept)
+            if (dparams.n_max > 0 && result.size() > (size_t) dparams.n_max) {
+                result.resize(dparams.n_max);
+            }
+            sinfo.rs.on_draft(rs_key.data(), n, result);
         }
 
         // store length of drafted n-gram for later acceptance analysis
@@ -3562,10 +3672,26 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
 
     void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
         if (is_other) {
+            // LLAMA_NGRAM_MOD_RESYNC: another drafter's draft ends a run of copied tokens
+            if (resync_tries > 0 && !sinfos[seq_id].rs.active) {
+                sinfos[seq_id].rs.run = 0;
+            }
             return;
         }
 
         auto & sinfo = sinfos[seq_id];
+
+        // LLAMA_NGRAM_MOD_RESYNC: move the source-aligned key along the verified draft
+        bool rs_edit = false;
+        if (resync_tries > 0 && sinfo.n_draft_last > 0) {
+            const auto ev = sinfo.rs.on_accept(n_accepted, (size_t) resync_run, resync_tries);
+            if (ev == common_ngram_resync::EV_BLIND_MISS) {
+                // a guess that came too early says nothing about the table or the ramp
+                return;
+            }
+            // a draft that ends at an edit point of a copy is no sign of a bad table (the low-acceptance reset below)
+            rs_edit = ev == common_ngram_resync::EV_EDIT;
+        }
 
         // compute acceptance fraction if we have a recorded draft length
         if (sinfo.n_draft_last > 0) {
@@ -3580,12 +3706,12 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
             }
             if (ramp_start > 0) {
                 if ((size_t) n_accepted >= sinfo.n_draft_last) {
-                    sinfo.n_cap = std::min<int>(params.n_max, std::max(sinfo.n_cap, ramp_start) * 2);
+                    sinfo.n_cap = std::min<int>(params.n_max, std::max(sinfo.n_cap, ramp_start) * ramp_mult);
                 } else if (f_acc < 0.5) {
                     sinfo.n_cap = ramp_start;
                 }
             }
-            if (f_acc < 0.25) {
+            if (f_acc < 0.25 && !rs_edit) {
                 sinfo.n_low++;
                 if (sinfo.n_low >= 5) {
                     if (verbose) {
@@ -4625,6 +4751,16 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, u
         if (impl_other.get() != impl) {
             impl_other->accept(seq_id, n_accepted, true);
         }
+    }
+}
+
+void common_speculative_set_replay(common_speculative * spec, llama_seq_id seq_id, int32_t n_replay, llama_pos pos) {
+    if (spec == nullptr) {
+        return;
+    }
+
+    for (auto & impl : spec->impls) {
+        impl->set_replay(seq_id, n_replay, pos);
     }
 }
 
