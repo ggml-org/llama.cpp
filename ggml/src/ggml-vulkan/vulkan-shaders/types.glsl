@@ -2052,7 +2052,7 @@ i32vec2 iq4nl_to_i8x8(uint32_t vui) {
 #endif
 #endif
 
-#define JQ2K_PHASE 5
+#define JQ2K_PHASE 7
 #define JQ3K_PHASE 5
 #define JQ4K_PHASE 15
 #define JQ5K_PHASE 12
@@ -2060,7 +2060,7 @@ i32vec2 iq4nl_to_i8x8(uint32_t vui) {
 
 #if defined(DATA_A_JQ2_K)
 const int8_t kvalues_jq2k_const[4] = {
-    int8_t(-19), int8_t(-4), int8_t(8), int8_t(26)
+    int8_t(-18), int8_t(-4), int8_t(8), int8_t(24)
 };
 
 shared FLOAT_TYPE kvalues_jq2k[4];
