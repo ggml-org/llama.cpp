@@ -91,6 +91,22 @@ int ggml_meta_ss_keep() {
 // counters for the trace (GGML_TRACE "ssn" / "ssv" at the meta plan): computes, whole-cache clears, single drops, hits,
 // verified hits that differed
 int64_t g_meta_ss_n[5] = { 0, 0, 0, 0, 0 };
+// arc/boundary diagnostic timers (GGML_TRACE set): [0] get_split_state outermost, [1] computes outermost, [2] init_tensor_impl
+int64_t g_meta_t_ns[3] = { 0, 0, 0 };
+bool ggml_meta_timers_on() {
+    static const bool on = [] { const char * e = getenv("GGML_TRACE"); return e && *e; }();
+    return on;
+}
+struct ggml_meta_tscope {
+    int64_t & acc; int & depth; int64_t t0 = 0;
+    ggml_meta_tscope(int64_t & a, int & d) : acc(a), depth(d) {
+        if (depth++ == 0 && ggml_meta_timers_on()) { t0 = (int64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+    }
+    ~ggml_meta_tscope() {
+        if (--depth == 0 && t0 != 0) { acc += (int64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count() - t0; }
+    }
+};
+thread_local int g_meta_t_depth[3] = { 0, 0, 0 };
 
 // arc/boundary (26 Nov 2026): GGML_META_PAR_UPLOAD=<min bytes> (unset or 0 = off): a host write of at least that many
 // bytes into a MIRRORED tensor (the token embedding rows of a prompt batch, the attention mask) goes to the simple
@@ -617,6 +633,7 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(co
 
 static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
         ggml_backend_meta_simple_tensor_container & stc, const struct ggml_tensor * tensor, bool assume_sync) {
+    ggml_meta_tscope bt_tss(g_meta_t_ns[0], g_meta_t_depth[0]);
     // FIXME Currently this function preserves/erases the information in n_segments and nr in an inconsistent way.
     // Since the operations in question are developed specifically for llama.cpp this currently does not manifest as a bug there.
     // However, in a broader ggml context with arbitrary ggml graphs this can lead to unexpected results.
@@ -1336,6 +1353,7 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
 
     if (it == buf_ctx->split_state_cache.end()) {
         g_meta_ss_n[0]++;
+        ggml_meta_tscope bt_tsc(g_meta_t_ns[1], g_meta_t_depth[1]);
         buf_ctx->split_state_cache[key].first = calculate_split_state();
         memcpy(buf_ctx->split_state_cache[key].second, tensor, sizeof(buf_ctx->split_state_cache[key].second));
         if (buf_ctx->debug > 0) {
@@ -1415,6 +1433,7 @@ static void * ggml_backend_meta_buffer_get_base(ggml_backend_buffer_t buffer) {
 }
 
 static enum ggml_status ggml_backend_meta_buffer_init_tensor_impl(ggml_backend_meta_simple_tensor_container & stc, ggml_tensor * tensor) {
+    ggml_meta_tscope bt_tsi(g_meta_t_ns[2], g_meta_t_depth[2]);
     GGML_ASSERT(ggml_backend_buffer_is_meta(tensor->buffer));
     ggml_backend_meta_buffer_context * buf_ctx = (ggml_backend_meta_buffer_context *) tensor->buffer->context;
     const size_t n_simple_bufs = ggml_backend_meta_buffer_n_bufs(tensor->buffer);
@@ -2797,6 +2816,9 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
         // arc/boundary: split-state cache counters since the previous plan (computes, whole clears / single drops, hits, verify diffs)
         ggml_trace("ssn", g_meta_ss_n[0], g_meta_ss_n[1] * 1000000 + g_meta_ss_n[2]);
         ggml_trace("ssh", g_meta_ss_n[3], g_meta_ss_n[4]);
+        ggml_trace("sst", g_meta_t_ns[0] / 1000, g_meta_t_ns[1] / 1000);
+        ggml_trace("sit", g_meta_t_ns[2] / 1000, 0);
+        g_meta_t_ns[0] = g_meta_t_ns[1] = g_meta_t_ns[2] = 0;
         g_meta_ss_n[0] = g_meta_ss_n[1] = g_meta_ss_n[2] = g_meta_ss_n[3] = 0;
     }
     if (backend_ctx->plan_only) {
