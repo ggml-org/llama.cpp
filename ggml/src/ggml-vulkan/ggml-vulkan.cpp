@@ -1498,6 +1498,11 @@ static std::vector<uint32_t> get_fa_spec_constants(const vk_fa_pipeline_state& s
     };
 }
 
+static bool ggml_vk_is_mesa_xe1_igpu(const vk::PhysicalDeviceProperties& props, vk::DriverId driver_id, vk_device_architecture arch) {
+    return props.vendorID == VK_VENDOR_ID_INTEL && arch == vk_device_architecture::INTEL_XE1 &&
+           props.deviceType == vk::PhysicalDeviceType::eIntegratedGpu && driver_id == vk::DriverId::eIntelOpenSourceMESA;
+}
+
 static vk_xe_fa_tuning_params get_xe_fa_tuning_params(const vk_device_struct * device, const vk_xe_fa_pipeline_state& pipeline_state, bool use_prefill) {
     vk_xe_fa_tuning_params params {};
     size_t shmem_sz = 0;
@@ -5461,6 +5466,19 @@ vk_device ggml_vk_get_device(size_t idx) {
             device_extensions.push_back("VK_KHR_cooperative_matrix");
         }
 #endif
+#if defined(VK_KHR_cooperative_matrix) && defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT)
+        device->xe_fa_support = device->coopmat_support && device->properties.limits.maxComputeSharedMemorySize >= 48 * 1024 &&
+                                device->workgroup_memory_explicit_layout && device->workgroup_memory_explicit_layout_16bit &&
+                                ((device->vendor_id == VK_VENDOR_ID_INTEL && (device->architecture == INTEL_XE2 || (device->architecture == INTEL_XE1 && device->uma))) ||
+                                 (device->subgroup_size == 32 && device->coopmat_support_16x16x16_f32acc && (getenv("GGML_VK_FORCE_XE_FA") != nullptr)));
+#endif
+        if (ggml_vk_is_mesa_xe1_igpu(device->properties, device->driver_id, device->architecture)) {
+            // Keep the coopmat matmuls off on Mesa Xe1, they are slower there (#24404)
+            device->coopmat_support = false;
+            device->coopmat1_fa_support = false;
+            device->coopmat_int_support = false;
+            device->coopmat_bf16_support = false;
+        }
         device->name = GGML_VK_NAME + std::to_string(idx);
 
         device_create_info
@@ -5574,13 +5592,6 @@ vk_device ggml_vk_get_device(size_t idx) {
             dsl_binding);
         descriptor_set_layout_create_info.setPNext(&dslbfci);
         device->dsl = device->device.createDescriptorSetLayout(descriptor_set_layout_create_info);
-
-#if defined(VK_KHR_cooperative_matrix) && defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT)
-        device->xe_fa_support = device->coopmat_support && device->properties.limits.maxComputeSharedMemorySize >= 48 * 1024 &&
-                                device->workgroup_memory_explicit_layout && device->workgroup_memory_explicit_layout_16bit &&
-                                ((device->vendor_id == VK_VENDOR_ID_INTEL && (device->architecture == INTEL_XE2 || (device->architecture == INTEL_XE1 && device->uma))) ||
-                                 (device->subgroup_size == 32 && device->coopmat_support_16x16x16_f32acc && (getenv("GGML_VK_FORCE_XE_FA") != nullptr)));
-#endif
 
         ggml_vk_load_shaders(device);
 
@@ -17717,8 +17728,10 @@ bool ggml_vk_khr_cooperative_matrix_support(const vk::PhysicalDeviceProperties& 
     switch (props.vendorID) {
     case VK_VENDOR_ID_INTEL:
         // Only allowing Xe2/Xe3 GPU and integrated Xe GPUs at the moment since older hardware (ex. Arc A770) has performance regressions.
+        // On Mesa Xe1 the extension is for the Xe FA kernels only.
         return (arch == vk_device_architecture::INTEL_XE2) ||
-            (arch == vk_device_architecture::INTEL_XE1 && props.deviceType == vk::PhysicalDeviceType::eIntegratedGpu && driver_props.driverID == vk::DriverId::eIntelProprietaryWindows);
+            (arch == vk_device_architecture::INTEL_XE1 && props.deviceType == vk::PhysicalDeviceType::eIntegratedGpu && driver_props.driverID == vk::DriverId::eIntelProprietaryWindows) ||
+            ggml_vk_is_mesa_xe1_igpu(props, driver_props.driverID, arch);
     case VK_VENDOR_ID_AMD:
         if (driver_props.driverID == vk::DriverId::eAmdProprietary || driver_props.driverID == vk::DriverId::eAmdOpenSource) {
             // Workaround for AMD proprietary driver reporting support on all GPUs
