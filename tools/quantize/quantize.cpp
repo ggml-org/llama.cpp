@@ -589,13 +589,13 @@ static bool parse_target_exclude(const char * data, std::vector<ggml_type> & tar
     return true;
 }
 
-static bool parse_target_pricing(const char * data, std::string & target_pricing) {
+static bool parse_target_scoring(const char * data, std::string & target_scoring) {
     if (strcmp(data, "auto") != 0 && strcmp(data, "estimated") != 0 && strcmp(data, "measured") != 0) {
-        printf("\n%s: invalid pricing '%s' for --target-scoring\n\n", __func__, data);
+        printf("\n%s: invalid scoring '%s' for --target-scoring\n\n", __func__, data);
         return false;
     }
 
-    target_pricing = data;
+    target_scoring = data;
     return true;
 }
 
@@ -651,7 +651,7 @@ int llama_quantize(int argc, char ** argv) {
     std::vector<tensor_type_option> tensor_type_opts;
     std::vector<int> prune_layers;
     std::vector<ggml_type> target_exclude;
-    std::string target_pricing;
+    std::string target_scoring;
     float target_bpw = -1.0f;
     int64_t target_size = -1;
 
@@ -697,7 +697,7 @@ int llama_quantize(int argc, char ** argv) {
                 usage(argv[0]);
             }
         } else if (strcmp(argv[arg_idx], "--target-scoring") == 0) {
-            if (arg_idx == argc-1 || !parse_target_pricing(argv[++arg_idx], target_pricing)) {
+            if (arg_idx == argc-1 || !parse_target_scoring(argv[++arg_idx], target_scoring)) {
                 usage(argv[0]);
             }
         } else if (strcmp(argv[arg_idx], "--state-file") == 0) {
@@ -766,7 +766,7 @@ int llama_quantize(int argc, char ** argv) {
     if (target_bpw != -1.0f && target_size != -1) {
         usage(argv[0]);
     }
-    if (!target_pricing.empty() && target_bpw == -1.0f && target_size == -1) {
+    if (!target_scoring.empty() && target_bpw == -1.0f && target_size == -1) {
         fprintf(stderr, "%s: --target-scoring needs --target-bpw or --target-size\n", __func__);
         return 1;
     }
@@ -885,20 +885,20 @@ int llama_quantize(int argc, char ** argv) {
             pdata.push_back({ p.tensor.c_str(), type, p.dkl });
         }
 
-        if (target_pricing == "measured" && pdata.empty()) {
+        if (target_scoring == "measured" && pdata.empty()) {
             fprintf(stderr, "%s: --target-scoring measured needs an imatrix with probe rows (llama-imatrix --dkl-probe)\n", __func__);
             return 1;
         }
 
         // auto (the default) and measured pass the probe rows if any are left
-        if (target_pricing != "estimated" && !pdata.empty()) {
-            printf("%s: target pricing: measured (%zu probe rows)\n", __func__, pdata.size());
+        if (target_scoring != "estimated" && !pdata.empty()) {
+            printf("%s: target scoring: measured (%zu probe rows)\n", __func__, pdata.size());
             pdata.push_back({ nullptr, GGML_TYPE_COUNT, 0.0 });  // array terminator
             params.dkl_probes = pdata.data();
         } else if (pdata.empty()) {
-            printf("%s: target pricing: estimated (no probe rows)\n", __func__);
+            printf("%s: target scoring: estimated (no probe rows)\n", __func__);
         } else {
-            printf("%s: target pricing: estimated (--target-scoring estimated, %zu probe rows ignored)\n", __func__, pdata.size());
+            printf("%s: target scoring: estimated (--target-scoring estimated, %zu probe rows ignored)\n", __func__, pdata.size());
         }
     }
 
