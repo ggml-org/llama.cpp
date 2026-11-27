@@ -123,8 +123,8 @@ static bool try_parse_ftype(const std::string & ftype_str_in, llama_ftype & ftyp
 static void usage(const char * executable) {
     printf("usage: %s [--help] [--allow-requantize] [--leave-output-tensor] [--pure] [--imatrix] [--include-weights]\n", executable);
     printf("       [--exclude-weights] [--output-tensor-type] [--token-embedding-type] [--tensor-type] [--tensor-type-file] [--prune-layers]\n");
-    printf("       [--keep-split] [--override-kv] [--dry-run] [--max-buffer-size] [--target-bpw] [--target-size] [--target-exclude] [--state-file]\n");
-    printf("       model-f32.gguf [model-quant.gguf] type [nthreads]\n\n");
+    printf("       [--keep-split] [--override-kv] [--dry-run] [--max-buffer-size] [--target-bpw] [--target-size] [--target-exclude]\n");
+    printf("       [--target-scoring] [--state-file] model-f32.gguf [model-quant.gguf] type [nthreads]\n\n");
     printf("  --allow-requantize\n");
     printf("                                      allow requantizing tensors that have already been quantized\n");
     printf("                                      WARNING: this can severely reduce quality compared to quantizing\n");
@@ -178,6 +178,12 @@ static void usage(const char * executable) {
     printf("  --target-exclude type[,type...]\n");
     printf("                                      comma-separated ggml_type (names or ordinals) that automatic quant type selection must ignore\n");
     printf("                                      advanced option for --target-bpw/--target-size; may be specified multiple times\n\n");
+    printf("  --target-scoring auto|estimated|measured\n");
+    printf("                                      how automatic quant type selection scores each tensor (default: auto)\n");
+    printf("                                      estimated: from tensor's weights and the imatrix statistics\n");
+    printf("                                      measured: from degrade-one dKLs (llama-imatrix --dkl-probe stores them in the imatrix)\n");
+    printf("                                      auto: measured if the imatrix has them, estimated otherwise\n");
+    printf("                                      advanced option for --target-bpw/--target-size\n\n");
     printf("note: --include-weights and --exclude-weights cannot be used together\n");
     printf("      --target-bpw and --target-size cannot be used together\n");
     printf("      --exclude-weights excludes tensor NAMES, while --target-exclude excludes quant TYPES\n\n");
@@ -583,6 +589,16 @@ static bool parse_target_exclude(const char * data, std::vector<ggml_type> & tar
     return true;
 }
 
+static bool parse_target_pricing(const char * data, std::string & target_pricing) {
+    if (strcmp(data, "auto") != 0 && strcmp(data, "estimated") != 0 && strcmp(data, "measured") != 0) {
+        printf("\n%s: invalid pricing '%s' for --target-scoring\n\n", __func__, data);
+        return false;
+    }
+
+    target_pricing = data;
+    return true;
+}
+
 static const char * get_ftype(const float bpw) {
     const std::map<float, const char *> quant_bpw = {
         {1.5625, "IQ1_S"},
@@ -635,6 +651,7 @@ int llama_quantize(int argc, char ** argv) {
     std::vector<tensor_type_option> tensor_type_opts;
     std::vector<int> prune_layers;
     std::vector<ggml_type> target_exclude;
+    std::string target_pricing;
     float target_bpw = -1.0f;
     int64_t target_size = -1;
 
@@ -677,6 +694,10 @@ int llama_quantize(int argc, char ** argv) {
             }
         } else if (strcmp(argv[arg_idx], "--target-exclude") == 0) {
             if (arg_idx == argc-1 || !parse_target_exclude(argv[++arg_idx], target_exclude)) {
+                usage(argv[0]);
+            }
+        } else if (strcmp(argv[arg_idx], "--target-scoring") == 0) {
+            if (arg_idx == argc-1 || !parse_target_pricing(argv[++arg_idx], target_pricing)) {
                 usage(argv[0]);
             }
         } else if (strcmp(argv[arg_idx], "--state-file") == 0) {
@@ -744,6 +765,10 @@ int llama_quantize(int argc, char ** argv) {
     }
     if (target_bpw != -1.0f && target_size != -1) {
         usage(argv[0]);
+    }
+    if (!target_pricing.empty() && target_bpw == -1.0f && target_size == -1) {
+        fprintf(stderr, "%s: --target-scoring needs --target-bpw or --target-size\n", __func__);
+        return 1;
     }
 
     std::vector<std::string> imatrix_datasets;
@@ -843,7 +868,7 @@ int llama_quantize(int argc, char ** argv) {
     }
     if (!probes.empty() && target_bpw == -1.0f && target_size == -1) {
         printf("%s: ignoring %zu probe rows, they need --target-bpw or --target-size\n", __func__, probes.size());
-    } else if (!probes.empty()) {
+    } else if (target_bpw != -1.0f || target_size != -1) {
         pdata.reserve(probes.size() + 1);
         for (const auto & p : probes) {
             ggml_type type = GGML_TYPE_COUNT;
@@ -860,10 +885,20 @@ int llama_quantize(int argc, char ** argv) {
             pdata.push_back({ p.tensor.c_str(), type, p.dkl });
         }
 
-        printf("%s: passing %zu probe rows\n", __func__, pdata.size());
-        if (!pdata.empty()) {
+        if (target_pricing == "measured" && pdata.empty()) {
+            fprintf(stderr, "%s: --target-scoring measured needs an imatrix with probe rows (llama-imatrix --dkl-probe)\n", __func__);
+            return 1;
+        }
+
+        // auto (the default) and measured pass the probe rows if any are left
+        if (target_pricing != "estimated" && !pdata.empty()) {
+            printf("%s: target pricing: measured (%zu probe rows)\n", __func__, pdata.size());
             pdata.push_back({ nullptr, GGML_TYPE_COUNT, 0.0 });  // array terminator
             params.dkl_probes = pdata.data();
+        } else if (pdata.empty()) {
+            printf("%s: target pricing: estimated (no probe rows)\n", __func__);
+        } else {
+            printf("%s: target pricing: estimated (--target-scoring estimated, %zu probe rows ignored)\n", __func__, pdata.size());
         }
     }
 
