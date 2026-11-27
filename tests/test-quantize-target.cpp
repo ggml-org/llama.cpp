@@ -1094,8 +1094,8 @@ static void test_probe_key(testing & t, const fixture & f) {
     t.assert_equal("a checkpoint from other rows is reported", (size_t) 1, count_matches(other.log, "state file does not match this model, imatrix or pruned layers, ignoring"));
     t.assert_equal("a checkpoint from other rows is scored again", rows.names.size(), count_matches(other.log, "processing tensor"));
     t.assert_equal("quantize succeeds", 0u, unprobed.rc);
-    t.assert_equal("a checkpoint without rows is reported as another key", (size_t) 1, count_matches(unprobed.log, "state file does not match this model, imatrix or pruned layers, ignoring"));
-    t.assert_equal("a checkpoint without rows is not reported as invalid", (size_t) 0, count_matches(unprobed.log, "invalid state file"));
+    t.assert_equal("a checkpoint without rows is reported as holding scores without probe rows", (size_t) 1, count_matches(unprobed.log, fname_v + " holds scores from a previous run without probe rows, rescoring"));
+    t.assert_equal("a checkpoint without rows is not reported as invalid or as another key", (size_t) 0, count_matches(unprobed.log, "invalid state file") + count_matches(unprobed.log, "state file does not match"));
     t.assert_equal("a checkpoint without rows is scored again", rows.names.size(), count_matches(unprobed.log, "processing tensor"));
 }
 
@@ -1313,6 +1313,44 @@ static void test_all_probes_excluded(testing & t, const fixture & f) {
     t.assert_equal("the error counts every row at an excluded probe type", (size_t) 1, count_matches(run.log, no_score_error(rows.names.size(), 0, rows.names.size(), 0, 0)));
 }
 
+static void test_scoring_other(testing & t, const fixture & f) {
+    probe_rows rows;
+    rows.names = scored_names(f);
+    rows.dkl.assign(rows.names.size(), 1.0);
+    const auto list = rows.list();
+
+    // an estimated run on a copy of a measured run's checkpoint
+    const std::string fname = sibling_path(f, "scoring.bpw_state");
+    llama_model_quantize_params params = base_params(f);
+    params.state_file = fname.c_str();
+    params.dkl_probes = list.data();
+    const quant_run measured = quantize(f.fname_model, f.fname_out, f.im, params);
+    const std::string fname_m = sibling_path(f, "scoring-m.bpw_state");
+    write_file(fname_m, read_file(fname));
+    params.state_file = fname_m.c_str();
+    params.dkl_probes = nullptr;
+    const quant_run estimated = quantize(f.fname_model, f.fname_out, f.im, params);
+
+    // run on a copy of the first run's checkpoint but with an older version's magic
+    const uint64_t old_magic = 0x4250572d5631; // "BPW-V1"
+    std::string state = read_file(f.fname_state);
+    state.replace(0, sizeof(old_magic), (const char *) &old_magic, sizeof(old_magic));
+    const std::string fname_u = sibling_path(f, "scoring-u.bpw_state");
+    write_file(fname_u, state);
+    params.state_file = fname_u.c_str();
+    const quant_run unknown = quantize(f.fname_model, f.fname_out, f.im, params);
+
+    const size_t n_scored = count_matches(f.base.log, "processing tensor");
+    t.assert_equal("quantize succeeds", 0u, measured.rc);
+    t.assert_equal("quantize succeeds", 0u, estimated.rc);
+    t.assert_equal("a checkpoint with rows is reported as holding scores with probe rows", (size_t) 1, count_matches(estimated.log, fname_m + " holds scores from a previous run with probe rows, rescoring"));
+    t.assert_equal("a checkpoint with rows is not reported as invalid or as another key", (size_t) 0, count_matches(estimated.log, "invalid state file") + count_matches(estimated.log, "state file does not match"));
+    t.assert_equal("a checkpoint with rows is scored again", n_scored, count_matches(estimated.log, "processing tensor"));
+    t.assert_equal("quantize succeeds", 0u, unknown.rc);
+    t.assert_equal("a checkpoint with an unknown magic is reported as invalid", (size_t) 1, count_matches(unknown.log, "invalid state file, ignoring"));
+    t.assert_equal("a checkpoint with an unknown magic is scored again", n_scored, count_matches(unknown.log, "processing tensor"));
+}
+
 // the model, its imatrix and the first run, in dir
 static bool make_fixture(fixture & f, const std::filesystem::path & dir, const uint32_t feed_forward_length) {
     std::filesystem::create_directories(dir);
@@ -1376,6 +1414,7 @@ static int run_tests(testing & t, const std::filesystem::path & dir) {
     t.test("no_measured_score",    [&](testing & t) { test_no_measured_score(t, f); });
     t.test("excluded_probe_type",  [&](testing & t) { test_excluded_probe_type(t, odd); });
     t.test("all_probes_excluded",  [&](testing & t) { test_all_probes_excluded(t, f); });
+    t.test("scoring_other",        [&](testing & t) { test_scoring_other(t, f); });
 
     return t.summary();
 }
