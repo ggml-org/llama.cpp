@@ -335,8 +335,8 @@ static bool htp_kparams_solve_flash_attn(
         return false;
     }
 
-    // K/V row lists and bias are not supported
-    if (op->src[5] != nullptr || ggml_flash_attn_ext_has_bias(op)) {
+    // K/V row lists and dense (non-indexed) bias are not supported
+    if (op->src[5] != nullptr || (ggml_flash_attn_ext_has_bias(op) && !ggml_flash_attn_ext_bias_is_indexed(op))) {
         return false;
     }
 
@@ -362,6 +362,22 @@ static bool htp_kparams_solve_flash_attn(
     }
     if (dst->type != GGML_TYPE_F32 && dst->type != GGML_TYPE_F16) {
         return false;
+    }
+
+    const bool has_bias = ggml_flash_attn_ext_bias_is_indexed(op);
+    uint32_t   n_bins   = 0;
+    bool       bias_f32 = false;
+    if (has_bias) {
+        const struct ggml_tensor * table = op->src[6];
+        if (table->type != GGML_TYPE_F32 && table->type != GGML_TYPE_F16) {
+            return false;
+        }
+        // F16 bins are gathered with u16 byte offsets (bin * 2)
+        if (table->ne[0] > 32768) {
+            return false;
+        }
+        n_bins   = (uint32_t) table->ne[0];
+        bias_f32 = (table->type == GGML_TYPE_F32);
     }
 
     const uint32_t n_hvx     = htp_session_n_hvx(sess);
@@ -395,6 +411,13 @@ static bool htp_kparams_solve_flash_attn(
     kparams->logit_softcap = logit_softcap;
     kparams->flags         = (opt_fa_split != 0) ? HTP_FA_FLAG_HEAD_SPLIT : 0;
     kparams->G             = G;
+    kparams->n_bins        = n_bins;
+    if (has_bias) {
+        kparams->flags |= HTP_FA_FLAG_INDEXED_BIAS;
+        if (bias_f32) {
+            kparams->flags |= HTP_FA_FLAG_BIAS_F32;
+        }
+    }
 
     // team-split only when a team has >1 member (n_kv_heads < N_cores)
     uint32_t fa_teams = 1, fa_team_size = 1;
@@ -434,6 +457,9 @@ static bool htp_kparams_solve_flash_attn(
         lp.has_mask       = has_mask;
         lp.mask_broadcast = mask_broadcast;
         lp.has_sinks      = (sinks != nullptr);
+        lp.has_bias       = has_bias;
+        lp.n_bins         = n_bins;
+        lp.bias_es        = bias_f32 ? 4 : 2;
 
         if (hmx_fa_find_chunk_size(&lp, neq1, nek1, vtcm_size, fa_team_size) == 0 &&
             (nek1 + lp.Bc - 1) / lp.Bc <= FA_MAX_KV_BLOCKS) {
@@ -494,6 +520,9 @@ static bool htp_kparams_solve_flash_attn(
     hvx_lp.n_hvx     = n_hvx;
     hvx_lp.has_mask  = (mask != nullptr);
     hvx_lp.has_sinks = (sinks != nullptr);
+    hvx_lp.has_bias  = has_bias;
+    hvx_lp.n_bins    = n_bins;
+    hvx_lp.bias_es   = bias_f32 ? 4 : 2;
 
     kparams->vtcm_size = hvx_fa_compute_vtcm_usage(&hvx_lp);
     if ((size_t) kparams->vtcm_size > vtcm_size) {
