@@ -3498,6 +3498,11 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
     const int resync_tries = [] { const char * e = std::getenv("LLAMA_NGRAM_MOD_RESYNC"); return e ? std::max(0, atoi(e)) : 0; }();
     const int resync_run   = [] { const char * e = std::getenv("LLAMA_NGRAM_MOD_RESYNC_RUN"); return e ? std::max(1, atoi(e)) : 16; }();
     const int resync_blind = [] { const char * e = std::getenv("LLAMA_NGRAM_MOD_RESYNC_BLIND"); return e ? std::max(0, atoi(e)) : 0; }();
+    // LLAMA_NGRAM_MOD_SOFT=S (0 = off; with LLAMA_NGRAM_MOD_RAMP): a soft cap below n_max. The ramp stops at S until a draft
+    // of at least S tokens was fully accepted, and a partly accepted draft longer than S sends it back to S (a rejection
+    // under half still goes back to the ramp start). For n_max 255 on verbatim copies without the long rejected drafts
+    // of edits with scattered changes.
+    const int ramp_soft = [] { const char * e = std::getenv("LLAMA_NGRAM_MOD_SOFT"); return e ? std::max(0, atoi(e)) : 0; }();
 
     common_speculative_impl_ngram_mod(
             const common_params_speculative & params,
@@ -3707,8 +3712,13 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
             if (ramp_start > 0) {
                 if ((size_t) n_accepted >= sinfo.n_draft_last) {
                     sinfo.n_cap = std::min<int>(params.n_max, std::max(sinfo.n_cap, ramp_start) * ramp_mult);
+                    if (ramp_soft > 0 && sinfo.n_draft_last < (size_t) ramp_soft) {
+                        sinfo.n_cap = std::min(sinfo.n_cap, ramp_soft);
+                    }
                 } else if (f_acc < 0.5) {
                     sinfo.n_cap = ramp_start;
+                } else if (ramp_soft > 0 && sinfo.n_cap > ramp_soft) {
+                    sinfo.n_cap = ramp_soft;
                 }
             }
             if (f_acc < 0.25 && !rs_edit) {
