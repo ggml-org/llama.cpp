@@ -23,6 +23,7 @@
 #include <unordered_map>
 #include <vector>
 #include <mutex>
+#include <atomic>
 
 #ifdef __APPLE__
 #include <sys/types.h>
@@ -1249,6 +1250,9 @@ struct ggml_backend_sched_split {
     struct ggml_cgraph graph;
 };
 
+struct ggml_sched_gc_entry;
+static std::atomic<uint64_t> g_sched_gc_tag_next{1}; // GGML_SCHED_GRAPH_CACHE graph tags, unique across schedulers
+
 struct ggml_backend_sched {
     bool is_reset; // true if the scheduler has been reset since the last graph split
     bool is_alloc;
@@ -1327,6 +1331,39 @@ struct ggml_backend_sched {
     // arc/draft-chain (ggml_backend_sched_set_input_nosync): the copies of host inputs into a split are queued behind
     // the split backend's pending work instead of waiting for it (false = wait, as before)
     bool input_nosync;
+    // arc/boundary GGML_SCHED_GRAPH_CACHE (unset = off), see ggml_backend_sched_graph_cache_store
+    bool                  gc_env;      // switch set: every alloc_graph gets a tag that selects the meta backend's per-graph containers
+    int                   gc_max;      // entry limit (0 = no caching on this scheduler)
+    uint64_t              gc_tag;      // tag of the graph the scheduler holds now
+    struct ggml_cgraph *  gc_last_gf;  // graph of the last alloc_graph / _use
+    int                   gc_gen;      // galloc realloc count the entries are valid for
+    uint64_t              gc_clock;
+    std::vector<struct ggml_sched_gc_entry *> * gc_entries;
+    int64_t               gc_n[6];     // hits, misses, stores, evictions, clears, stale
+};
+
+// one cached graph (GGML_SCHED_GRAPH_CACHE)
+struct ggml_sched_gc_entry {
+    uint64_t             key;
+    struct ggml_cgraph * gf;
+    int                  gf_n_nodes, gf_n_leafs;
+    uint64_t             gf_uid;   // set by the split at gf's alloc; a gf rebuilt and allocated again has a new one
+    uint64_t             tag;
+    int                  gen;
+    uint64_t             last_use;
+    std::vector<ggml_backend_sched_split>      splits;        // inputs / inputs_capacity fields not used
+    std::vector<std::vector<ggml_tensor *>>    split_inputs;
+    std::vector<ggml_tensor *>                 gnodes, gleafs; // the scheduler's graph copy
+    std::vector<int>                           node_ids, leaf_ids;
+    int                                        graph_size;
+    std::vector<ggml_tensor *>                 graph_inputs;
+    std::vector<char>                          ctxbuf;        // used part of context_buffer (input copies, deps)
+    std::vector<size_t>                        h_idx;         // hash entries
+    std::vector<ggml_tensor *>                 h_key;
+    std::vector<int>                           h_bid;
+    std::vector<ggml_tensor *>                 h_copies;      // [entry][n_backends * n_copies]
+    std::vector<char>                          h_req;
+    std::vector<std::pair<ggml_backend_t, uint64_t>> meta_uids; // meta splits whose plan is kept
 };
 
 #define hash_id(tensor) ggml_hash_find_or_insert(&sched->hash_set, tensor)
@@ -2868,6 +2905,21 @@ ggml_backend_sched_t ggml_backend_sched_new(
     sched->galloc = ggml_gallocr_new_n(sched->bufts, n_backends);
     sched->op_offload = op_offload;
 
+    {
+        // arc/boundary GGML_SCHED_GRAPH_CACHE=<N> (unset / 0 = off)
+        const char * e = getenv("GGML_SCHED_GRAPH_CACHE");
+        const int n = e ? atoi(e) : 0;
+        sched->gc_env = n > 0;
+        sched->gc_max = (n > 0 && sched->n_copies == 1) ? n : 0;
+        if (sched->gc_max > 0) {
+            sched->gc_entries = new std::vector<ggml_sched_gc_entry *>();
+        }
+        if (n > 0) {
+            GGML_LOG_INFO("%s: GGML_SCHED_GRAPH_CACHE=%d: graph cache %s (n_copies %d)\n", __func__, n,
+                          sched->gc_max > 0 ? "on" : "off", sched->n_copies);
+        }
+    }
+
     ggml_backend_sched_reset(sched);
 
     return sched;
@@ -2876,6 +2928,11 @@ ggml_backend_sched_t ggml_backend_sched_new(
 void ggml_backend_sched_free(ggml_backend_sched_t sched) {
     if (sched == NULL) {
         return;
+    }
+    if (sched->gc_entries != NULL) {
+        ggml_backend_sched_graph_cache_clear(sched);
+        delete sched->gc_entries;
+        sched->gc_entries = NULL;
     }
     for (int b = 0; b < sched->n_backends; b++) {
         for (int c = 0; c < sched->n_copies; c++) {
@@ -2956,6 +3013,13 @@ bool ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgra
     sched->cur_copy = sched->next_copy;
     sched->next_copy = (sched->next_copy + 1) % sched->n_copies;
 
+    if (sched->gc_env) {
+        // arc/boundary GGML_SCHED_GRAPH_CACHE: a new tag for this graph's per-card tensors
+        sched->gc_tag = g_sched_gc_tag_next.fetch_add(1);
+        ggml_backend_meta_gc_set_tag(sched->gc_tag);
+    }
+    sched->gc_last_gf = NULL;
+
     ggml_backend_sched_split_graph(sched, graph);
     ggml_trace("sg1", graph->n_nodes, graph->n_leafs);   // arc/boundary: split done; a/b = nodes / leafs of the graph
     ggml_trace("sg2", sched->graph.n_nodes, sched->n_splits);   // (no time) nodes of the scheduler's copy / splits
@@ -2963,6 +3027,18 @@ bool ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgra
     if (!ggml_backend_sched_alloc_splits(sched)) {
         return false;
     }
+
+    if (sched->gc_entries != NULL) {
+        const int gen = ggml_gallocr_get_n_reallocs(sched->galloc);
+        if (gen != sched->gc_gen) {
+            // the compute buffer moved: the cached graphs' tensor addresses are gone
+            if (!sched->gc_entries->empty()) {
+                ggml_backend_sched_graph_cache_clear(sched);
+            }
+            sched->gc_gen = gen;
+        }
+    }
+    sched->gc_last_gf = graph;
 
     sched->is_alloc = true;
 
@@ -2987,7 +3063,272 @@ enum ggml_status ggml_backend_sched_graph_compute_async(ggml_backend_sched_t sch
         }
     }
 
+    if (sched->gc_env) {
+        ggml_backend_meta_gc_set_tag(sched->gc_tag);   // GGML_SCHED_GRAPH_CACHE: this graph's per-card tensors
+    }
+
     return ggml_backend_sched_compute_splits(sched);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// arc/boundary GGML_SCHED_GRAPH_CACHE (26 Nov 2026; unset = off): keyed graph cache for decode widths, see ggml-backend.h
+
+static void ggml_sched_gc_report(ggml_backend_sched_t sched) {
+    const int64_t n = sched->gc_n[0] + sched->gc_n[1];
+    if (n == 0 || (n % 1000) != 0) {
+        return;
+    }
+    int64_t m[3];
+    ggml_backend_meta_gc_stats(m);
+    GGML_LOG_INFO("sched graph cache: %lld hits, %lld misses, %lld stores, %lld evictions, %lld clears, %lld stale; "
+                  "%zu entries; meta plans restored %lld, parked %lld, tags released %lld\n",
+                  (long long) sched->gc_n[0], (long long) sched->gc_n[1], (long long) sched->gc_n[2],
+                  (long long) sched->gc_n[3], (long long) sched->gc_n[4], (long long) sched->gc_n[5],
+                  sched->gc_entries->size(), (long long) m[0], (long long) m[1], (long long) m[2]);
+}
+
+static void ggml_sched_gc_free_entry(ggml_sched_gc_entry * e) {
+    ggml_backend_meta_gc_pin_tag(e->tag, false);
+    for (auto & mu : e->meta_uids) {
+        ggml_backend_meta_gc_keep_plan(mu.first, mu.second, false);
+    }
+    delete e;
+}
+
+int ggml_backend_sched_graph_cache_size(ggml_backend_sched_t sched) {
+    return sched->gc_max;
+}
+
+void ggml_backend_sched_graph_cache_drop(ggml_backend_sched_t sched, uint64_t key) {
+    if (sched->gc_entries == NULL) {
+        return;
+    }
+    auto & ents = *sched->gc_entries;
+    for (size_t i = 0; i < ents.size(); i++) {
+        if (ents[i]->key == key) {
+            ggml_sched_gc_free_entry(ents[i]);
+            ents.erase(ents.begin() + i);
+            return;
+        }
+    }
+}
+
+void ggml_backend_sched_graph_cache_clear(ggml_backend_sched_t sched) {
+    if (sched->gc_entries == NULL) {
+        return;
+    }
+    for (ggml_sched_gc_entry * e : *sched->gc_entries) {
+        ggml_sched_gc_free_entry(e);
+    }
+    if (!sched->gc_entries->empty()) {
+        sched->gc_n[4]++;
+    }
+    sched->gc_entries->clear();
+}
+
+void ggml_backend_sched_graph_cache_store(ggml_backend_sched_t sched, struct ggml_cgraph * gf, uint64_t key) {
+    if (sched->gc_entries == NULL || !sched->is_alloc || gf == NULL || gf != sched->gc_last_gf) {
+        return;
+    }
+    auto & ents = *sched->gc_entries;
+
+    // the graph the scheduler holds is already an entry (stored before, or just restored by _use): only rename it
+    for (size_t i = 0; i < ents.size(); i++) {
+        if (ents[i]->tag == sched->gc_tag) {
+            if (ents[i]->key != key) {
+                ggml_backend_sched_graph_cache_drop(sched, key);
+                for (ggml_sched_gc_entry * e : ents) {
+                    if (e->tag == sched->gc_tag) {
+                        e->key = key;
+                    }
+                }
+            }
+            return;
+        }
+    }
+
+    ggml_backend_sched_graph_cache_drop(sched, key);
+    while (!ents.empty() && (int) ents.size() >= sched->gc_max) {
+        size_t lru = 0;
+        for (size_t i = 1; i < ents.size(); i++) {
+            if (ents[i]->last_use < ents[lru]->last_use) {
+                lru = i;
+            }
+        }
+        ggml_sched_gc_free_entry(ents[lru]);
+        ents.erase(ents.begin() + lru);
+        sched->gc_n[3]++;
+    }
+
+    ggml_sched_gc_entry * e = new ggml_sched_gc_entry();
+    e->key        = key;
+    e->gf         = gf;
+    e->gf_n_nodes = gf->n_nodes;
+    e->gf_n_leafs = gf->n_leafs;
+    e->gf_uid     = gf->uid;
+    e->tag        = sched->gc_tag;
+    e->gen        = sched->gc_gen;
+    e->last_use   = ++sched->gc_clock;
+
+    e->splits.assign(sched->splits, sched->splits + sched->n_splits);
+    e->split_inputs.resize(sched->n_splits);
+    for (int i = 0; i < sched->n_splits; i++) {
+        const ggml_backend_sched_split & s = sched->splits[i];
+        e->split_inputs[i].assign(s.inputs, s.inputs + s.n_inputs);
+        e->splits[i].inputs          = NULL;
+        e->splits[i].inputs_capacity = 0;
+        if (ggml_backend_is_meta(sched->backends[s.backend_id])) {
+            e->meta_uids.emplace_back(sched->backends[s.backend_id], s.graph.uid);
+        }
+    }
+    e->gnodes.assign(sched->graph.nodes, sched->graph.nodes + sched->graph.n_nodes);
+    e->gleafs.assign(sched->graph.leafs, sched->graph.leafs + sched->graph.n_leafs);
+    e->node_ids.assign(sched->node_backend_ids, sched->node_backend_ids + sched->graph.n_nodes);
+    e->leaf_ids.assign(sched->leaf_backend_ids, sched->leaf_backend_ids + sched->graph.n_leafs);
+    e->graph_size = sched->graph_size;
+    e->graph_inputs.assign(sched->graph_inputs, sched->graph_inputs + sched->n_graph_inputs);
+
+    const size_t used = ggml_used_mem(sched->ctx);
+    GGML_ASSERT(used <= sched->context_buffer_size);
+    e->ctxbuf.assign(sched->context_buffer, sched->context_buffer + used);
+
+    const int nbc = sched->n_backends * sched->n_copies;
+    for (size_t i = 0; i < sched->hash_set.size; i++) {
+        if (!ggml_bitset_get(sched->hash_set.used, i)) {
+            continue;
+        }
+        e->h_idx.push_back(i);
+        e->h_key.push_back(sched->hash_set.keys[i]);
+        e->h_bid.push_back(sched->hv_tensor_backend_ids[i]);
+        e->h_copies.insert(e->h_copies.end(), sched->hv_tensor_copies + i * nbc, sched->hv_tensor_copies + (i + 1) * nbc);
+        e->h_req.push_back(sched->hv_tensor_requires_copy[i] ? 1 : 0);
+    }
+
+    ents.push_back(e);
+    ggml_backend_meta_gc_pin_tag(e->tag, true);
+    for (auto & mu : e->meta_uids) {
+        ggml_backend_meta_gc_keep_plan(mu.first, mu.second, true);
+    }
+    sched->gc_n[2]++;
+}
+
+bool ggml_backend_sched_graph_cache_use(ggml_backend_sched_t sched, struct ggml_cgraph * gf, uint64_t key) {
+    if (sched->gc_entries == NULL) {
+        return false;
+    }
+    auto & ents = *sched->gc_entries;
+    ggml_sched_gc_entry * e = NULL;
+    size_t ie = 0;
+    for (size_t i = 0; i < ents.size(); i++) {
+        if (ents[i]->key == key) {
+            e  = ents[i];
+            ie = i;
+            break;
+        }
+    }
+    if (e == NULL) {
+        sched->gc_n[1]++;
+        ggml_sched_gc_report(sched);
+        return false;
+    }
+    if (e->gf != gf || e->gf_n_nodes != gf->n_nodes || e->gf_n_leafs != gf->n_leafs || e->gf_uid != gf->uid ||
+            e->gen != ggml_gallocr_get_n_reallocs(sched->galloc)) {
+        ggml_sched_gc_free_entry(e);
+        ents.erase(ents.begin() + ie);
+        sched->gc_n[5]++;
+        sched->gc_n[1]++;
+        ggml_sched_gc_report(sched);
+        return false;
+    }
+
+    // as ggml_backend_sched_reset: clear the hash set and its values (only if a graph was split since the last reset)
+    ggml_backend_sched_reset(sched);
+
+    const int nbc = sched->n_backends * sched->n_copies;
+    for (size_t k = 0; k < e->h_idx.size(); k++) {
+        const size_t i = e->h_idx[k];
+        ggml_bitset_set(sched->hash_set.used, i);
+        sched->hash_set.keys[i]           = e->h_key[k];
+        sched->hv_tensor_backend_ids[i]   = e->h_bid[k];
+        memcpy(sched->hv_tensor_copies + i * nbc, e->h_copies.data() + k * nbc, nbc * sizeof(struct ggml_tensor *));
+        sched->hv_tensor_requires_copy[i] = e->h_req[k] != 0;
+    }
+
+    memcpy(sched->context_buffer, e->ctxbuf.data(), e->ctxbuf.size());
+
+    const int n_splits = (int) e->splits.size();
+    if (n_splits > sched->splits_capacity) {
+        const int old_cap = sched->splits_capacity;
+        int new_cap = old_cap;
+        while (new_cap < n_splits) {
+            new_cap *= 2;
+        }
+        sched->splits = (ggml_backend_sched_split *) realloc(sched->splits, new_cap * sizeof(struct ggml_backend_sched_split));
+        GGML_ASSERT(sched->splits != NULL);
+        for (int k = old_cap; k < new_cap; k++) {
+            memset(&sched->splits[k], 0, sizeof(struct ggml_backend_sched_split));
+        }
+        sched->splits_capacity = new_cap;
+    }
+    for (int i = 0; i < n_splits; i++) {
+        ggml_backend_sched_split * s = &sched->splits[i];
+        struct ggml_tensor ** inputs = s->inputs;
+        const int inputs_capacity    = s->inputs_capacity;
+        *s = e->splits[i];
+        s->inputs          = inputs;
+        s->inputs_capacity = inputs_capacity;
+        while (s->inputs_capacity < s->n_inputs) {
+            ggml_backend_sched_split_inputs_grow(s);
+        }
+        if (s->n_inputs > 0) {
+            memcpy(s->inputs, e->split_inputs[i].data(), s->n_inputs * sizeof(struct ggml_tensor *));
+        }
+    }
+    sched->n_splits = n_splits;
+
+    const int gn = (int) e->gnodes.size();
+    const int gl = (int) e->gleafs.size();
+    if (sched->graph.size < std::max(gn, gl)) {
+        sched->graph.size  = std::max(gn, gl);
+        sched->graph.nodes = (ggml_tensor **) realloc(sched->graph.nodes, sched->graph.size * sizeof(struct ggml_tensor *));
+        sched->graph.leafs = (ggml_tensor **) realloc(sched->graph.leafs, sched->graph.size * sizeof(struct ggml_tensor *));
+        GGML_ASSERT(sched->graph.nodes != NULL && sched->graph.leafs != NULL);
+    }
+    if (gn > 0) {
+        memcpy(sched->graph.nodes, e->gnodes.data(), gn * sizeof(struct ggml_tensor *));
+        memcpy(sched->node_backend_ids, e->node_ids.data(), gn * sizeof(int));
+    }
+    if (gl > 0) {
+        memcpy(sched->graph.leafs, e->gleafs.data(), gl * sizeof(struct ggml_tensor *));
+        memcpy(sched->leaf_backend_ids, e->leaf_ids.data(), gl * sizeof(int));
+    }
+    sched->graph.n_nodes = gn;
+    sched->graph.n_leafs = gl;
+    sched->prev_graph_size = sched->graph_size;
+    sched->graph_size      = e->graph_size;
+
+    const int ngi = (int) e->graph_inputs.size();
+    while (sched->graph_inputs_capacity < ngi) {
+        ggml_backend_sched_graph_inputs_grow(sched);
+    }
+    if (ngi > 0) {
+        memcpy(sched->graph_inputs, e->graph_inputs.data(), ngi * sizeof(struct ggml_tensor *));
+    }
+    sched->n_graph_inputs = ngi;
+
+    sched->n_prefetched = 0;
+    sched->cur_copy     = 0;
+    sched->next_copy    = 0;
+    sched->is_reset     = false;
+    sched->is_alloc     = true;
+    sched->gc_last_gf   = gf;
+    sched->gc_tag       = e->tag;
+    ggml_backend_meta_gc_set_tag(e->tag);
+
+    e->last_use = ++sched->gc_clock;
+    sched->gc_n[0]++;
+    ggml_sched_gc_report(sched);
+    return true;
 }
 
 void ggml_backend_sched_synchronize(ggml_backend_sched_t sched) {

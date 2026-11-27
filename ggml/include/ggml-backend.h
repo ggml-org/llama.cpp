@@ -402,6 +402,25 @@ extern "C" {
     // The correct way to use this API is to discard the deallocated tensors and create new ones.
     GGML_API void                 ggml_backend_sched_reset(ggml_backend_sched_t sched);
 
+    // arc/boundary graph cache, all off unless GGML_SCHED_GRAPH_CACHE=<N> (N entries, LRU; unset/0 = off; also off with
+    // pipeline copies, n_copies > 1).
+    // _store: right after ggml_backend_sched_alloc_graph(sched, gf) succeeded (before the next alloc_graph / _use): keep
+    // gf's split state (splits and their inputs, the scheduler's graph copy and its tensors, backend ids, hash entries),
+    // its allocation (tensor addresses in the one compute buffer) and, through the meta backend, its per-card tensors
+    // and per-card plan, under `key`. gf and its tensors must stay alive and unchanged (the caller keeps the graph's
+    // context) until the entry is dropped. Storing a key again replaces its entry. Ignored when off.
+    GGML_API void                 ggml_backend_sched_graph_cache_store(ggml_backend_sched_t sched, struct ggml_cgraph * gf, uint64_t key);
+    // _use: instead of reset + build + alloc. True if `key` is cached with this same gf and the compute buffer has not
+    // moved since: the scheduler then holds gf's state again (as if gf had just been allocated); set the inputs and
+    // compute as usual. False = do the full path (reset, build, alloc_graph, then _store).
+    GGML_API bool                 ggml_backend_sched_graph_cache_use(ggml_backend_sched_t sched, struct ggml_cgraph * gf, uint64_t key);
+    // _drop: drop one key (call before freeing that gf's context); _clear: drop everything (the scheduler clears by
+    // itself when a reserve moves the compute buffer). Both no-ops when off or not cached.
+    GGML_API void                 ggml_backend_sched_graph_cache_drop(ggml_backend_sched_t sched, uint64_t key);
+    GGML_API void                 ggml_backend_sched_graph_cache_clear(ggml_backend_sched_t sched);
+    // the entry limit N when the cache is on for this scheduler (GGML_SCHED_GRAPH_CACHE > 0 and n_copies == 1), else 0
+    GGML_API int                  ggml_backend_sched_graph_cache_size(ggml_backend_sched_t sched);
+
     // Set a callback to be called for each resulting node during graph compute
     GGML_API void                 ggml_backend_sched_set_eval_callback(ggml_backend_sched_t sched, ggml_backend_sched_eval_callback callback, void * user_data);
 

@@ -511,7 +511,13 @@ struct ggml_gallocr {
 
     struct leaf_alloc * leaf_allocs; // [n_leafs]
     int n_leafs;
+
+    int n_reallocs; // arc/boundary GGML_SCHED_GRAPH_CACHE: buffers freed / allocated by a reserve (tensor addresses moved)
 };
+
+int ggml_gallocr_get_n_reallocs(ggml_gallocr_t galloc) {
+    return galloc->n_reallocs;
+}
 
 ggml_gallocr_t ggml_gallocr_new_n(ggml_backend_buffer_type_t * bufts, int n_bufs) {
     ggml_gallocr_t galloc = (ggml_gallocr_t)calloc(1, sizeof(struct ggml_gallocr));
@@ -961,6 +967,7 @@ static bool ggml_gallocr_reserve_n_impl(
             }
 #endif
             ggml_vbuffer_free(galloc->buffers[i]);
+            galloc->n_reallocs++;
             if (no_alloc) {
                 galloc->buffers[i] = NULL;
             } else {

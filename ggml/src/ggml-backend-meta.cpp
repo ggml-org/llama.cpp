@@ -528,6 +528,19 @@ struct ggml_backend_meta_simple_tensor_container {
     ggml_backend_meta_simple_tensor_container() {}
 };
 
+// arc/boundary GGML_SCHED_GRAPH_CACHE (26 Nov 2026; unset = off): once a scheduler drives graph tags
+// (ggml_backend_meta_gc_set_tag, called at every alloc_graph), the per-graph tensors of every meta buffer live in one
+// container per tag instead of the two rotating stc_compute containers, so a graph the scheduler keeps (pinned tag)
+// keeps its per-card tensors. An unpinned tag that stops being current is released at the next plan, which is when the
+// rotation cleared the previous graph's container too.
+struct ggml_backend_meta_buffer_context;
+static bool                                          g_meta_gc_driven = false;
+static uint64_t                                      g_meta_gc_tag    = 0;
+static std::set<uint64_t>                            g_meta_gc_pinned;
+static std::vector<uint64_t>                         g_meta_gc_pending;
+static std::set<ggml_backend_meta_buffer_context *>  g_meta_gc_bufs;
+static int64_t                                       g_meta_gc_n[3] = {0, 0, 0}; // plans restored, plans kept, tags released
+
 struct ggml_backend_meta_buffer_context {
     // FIXME
     // Most tensors can simply be stored statically in their own buffer.
@@ -562,15 +575,112 @@ struct ggml_backend_meta_buffer_context {
         }
         const char * GGML_META_DEBUG = getenv("GGML_META_DEBUG");
         debug = GGML_META_DEBUG ? atoi(GGML_META_DEBUG) : 0;
+        g_meta_gc_bufs.insert(this);
+    }
+
+    ~ggml_backend_meta_buffer_context() {
+        g_meta_gc_bufs.erase(this);
+        for (auto & it : gc_stc) {
+            delete it.second;
+        }
+        for (auto * c : gc_free) {
+            delete c;
+        }
+    }
+
+    // GGML_SCHED_GRAPH_CACHE: containers per graph tag (see g_meta_gc_driven)
+    ggml_init_params gc_params = { 0, nullptr, true };
+    std::map<uint64_t, ggml_backend_meta_simple_tensor_container *> gc_stc;
+    std::vector<ggml_backend_meta_simple_tensor_container *>        gc_free;
+    uint64_t                                    gc_last_tag = UINT64_MAX;
+    ggml_backend_meta_simple_tensor_container * gc_last     = nullptr;
+
+    ggml_backend_meta_simple_tensor_container & gc_container(uint64_t tag) {
+        if (tag == gc_last_tag && gc_last != nullptr) {
+            return *gc_last;
+        }
+        ggml_backend_meta_simple_tensor_container * c = nullptr;
+        auto it = gc_stc.find(tag);
+        if (it != gc_stc.end()) {
+            c = it->second;
+        } else {
+            if (!gc_free.empty()) {
+                c = gc_free.back();
+                gc_free.pop_back();
+            } else {
+                GGML_ASSERT(gc_params.mem_size > 0);
+                c = new ggml_backend_meta_simple_tensor_container(gc_params, (int) bufs.size());
+            }
+            gc_stc[tag] = c;
+        }
+        gc_last_tag = tag;
+        gc_last     = c;
+        return *c;
+    }
+
+    void gc_release(uint64_t tag) {
+        auto it = gc_stc.find(tag);
+        if (it == gc_stc.end()) {
+            return;
+        }
+        ggml_backend_meta_simple_tensor_container * c = it->second;
+        gc_stc.erase(it);
+        for (ggml_context_ptr & ctx : c->ctxs) {
+            ggml_reset(ctx.get());
+        }
+        c->simple_tensors.clear();
+        gc_free.push_back(c);
+        if (gc_last == c) {
+            gc_last     = nullptr;
+            gc_last_tag = UINT64_MAX;
+        }
     }
 
     ggml_backend_meta_simple_tensor_container & get_simple_tensor_container(const ggml_tensor * tensor) {
         if (stc_static.simple_tensors.find(tensor) != stc_static.simple_tensors.end()) {
             return stc_static;
         }
+        if (g_meta_gc_driven) {
+            return gc_container(g_meta_gc_tag);
+        }
         return stc_compute[stc_compute_index];
     }
 };
+
+// GGML_SCHED_GRAPH_CACHE: release the containers of tags that are neither current nor pinned (called at a plan)
+static void ggml_meta_gc_flush_pending() {
+    for (uint64_t tag : g_meta_gc_pending) {
+        if (tag == g_meta_gc_tag || g_meta_gc_pinned.count(tag) != 0) {
+            continue;
+        }
+        for (ggml_backend_meta_buffer_context * b : g_meta_gc_bufs) {
+            b->gc_release(tag);
+        }
+        g_meta_gc_n[2]++;
+    }
+    g_meta_gc_pending.clear();
+}
+
+void ggml_backend_meta_gc_set_tag(uint64_t tag) {
+    if (g_meta_gc_driven && tag == g_meta_gc_tag) {
+        return;
+    }
+    if (g_meta_gc_driven && g_meta_gc_pinned.count(g_meta_gc_tag) == 0) {
+        g_meta_gc_pending.push_back(g_meta_gc_tag);
+    }
+    g_meta_gc_driven = true;
+    g_meta_gc_tag    = tag;
+}
+
+void ggml_backend_meta_gc_pin_tag(uint64_t tag, bool pin) {
+    if (pin) {
+        g_meta_gc_pinned.insert(tag);
+        return;
+    }
+    if (g_meta_gc_pinned.erase(tag) != 0 && tag != g_meta_gc_tag) {
+        g_meta_gc_pending.push_back(tag);
+    }
+}
 
 static void ggml_backend_meta_buffer_free_buffer(ggml_backend_buffer_t buffer) {
     GGML_ASSERT(ggml_backend_buffer_is_meta(buffer));
@@ -2001,6 +2111,7 @@ static ggml_backend_buffer_t ggml_backend_meta_buffer_type_alloc_buffer(ggml_bac
         max_size = std::max(max_size, ggml_backend_buffer_get_size(bufs.back()));
     }
     ggml_backend_meta_buffer_context * buf_ctx = new ggml_backend_meta_buffer_context(stc_static, stc_compute_0, stc_compute_1, bufs);
+    buf_ctx->gc_params = params;
 
     return ggml_backend_buffer_init(buft, ggml_backend_meta_buffer_iface, buf_ctx, max_size);
 }
@@ -2026,6 +2137,7 @@ static ggml_backend_buffer_t ggml_backend_meta_buffer_type_alloc_buffer_n(ggml_b
 
     std::vector<ggml_backend_buffer_t> bufs(n_simple_bufts, nullptr);
     ggml_backend_meta_buffer_context * meta_buf_ctx = new ggml_backend_meta_buffer_context(stc_static, stc_compute_0, stc_compute_1, bufs);
+    meta_buf_ctx->gc_params = params_compute;
 
     ggml_backend_buffer_t meta_buf = ggml_backend_buffer_init(buft, ggml_backend_meta_buffer_iface, meta_buf_ctx, 0);
     for (int i = 0; i < n_tensors; i++) {
@@ -2160,6 +2272,62 @@ struct ggml_backend_meta_context {
             }
         }
         dc = dchain_state{};
+    }
+
+    // arc/boundary GGML_SCHED_GRAPH_CACHE: plans of graphs the scheduler keeps, by graph uid (the live plan is the one
+    // in backend_configs / ctx / ...; a kept plan is moved out when another graph is planned and back when it returns)
+    struct gc_plan {
+        std::vector<std::vector<cgraph_config>> cgraphs;   // [backend]
+        std::vector<std::vector<ggml_tensor *>> nodes;     // [backend]
+        ggml_context_ptr           ctx;
+        std::vector<ggml_cgraph *> cgraphs_aux;
+        std::vector<ggml_tensor *> nodes_aux;
+        int      max_nnodes    = 0;
+        size_t   max_subgraphs = 0;
+        size_t   n_subgraphs   = 0;
+        uint64_t uid           = 0;
+    };
+    std::map<uint64_t, gc_plan> gc_plans;
+    std::set<uint64_t>          gc_keep;
+    gc_plan                     gc_spare;   // storage of the last unkept live plan, reused by the next rebuild
+
+    void gc_swap(gc_plan & p) {
+        p.cgraphs.resize(backend_configs.size());
+        p.nodes.resize(backend_configs.size());
+        for (size_t j = 0; j < backend_configs.size(); j++) {
+            std::swap(backend_configs[j].cgraphs, p.cgraphs[j]);
+            std::swap(backend_configs[j].nodes,   p.nodes[j]);
+        }
+        std::swap(ctx,           p.ctx);
+        std::swap(cgraphs_aux,   p.cgraphs_aux);
+        std::swap(nodes_aux,     p.nodes_aux);
+        std::swap(max_nnodes,    p.max_nnodes);
+        std::swap(max_subgraphs, p.max_subgraphs);
+        std::swap(n_subgraphs,   p.n_subgraphs);
+        std::swap(uid,           p.uid);
+    }
+
+    // called before planning graph `new_uid` (!= the live uid): park the live plan if it is kept, restore new_uid's
+    void gc_switch(uint64_t new_uid) {
+        if (uid != 0 && gc_keep.count(uid) != 0) {
+            const uint64_t live_uid = uid;
+            gc_plan p;
+            gc_swap(p);                          // live -> p, live empty
+            gc_plans[live_uid] = std::move(p);
+            g_meta_gc_n[1]++;
+        } else if (max_nnodes > 0) {
+            gc_spare = gc_plan();
+            gc_swap(gc_spare);                   // live storage -> spare, live empty
+        }
+        auto it = gc_plans.find(new_uid);
+        if (it != gc_plans.end()) {
+            gc_swap(it->second);                 // kept plan -> live (the empty live goes into the map entry)
+            gc_plans.erase(it);
+            g_meta_gc_n[0]++;
+        } else if (max_nnodes == 0 && gc_spare.max_nnodes > 0) {
+            gc_swap(gc_spare);                   // reuse the spare storage for the rebuild
+            uid = 0;
+        }
     }
 
     ggml_backend_meta_context(ggml_backend_dev_t meta_dev, const char * params) {
@@ -2337,6 +2505,11 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
     const size_t n_backends = ggml_backend_meta_n_backends(backend);
     ggml_backend_meta_context * backend_ctx = (ggml_backend_meta_context *) backend->context;
 
+    // arc/boundary GGML_SCHED_GRAPH_CACHE: a graph the scheduler keeps finds its plan again
+    if (g_meta_gc_driven && cgraph->uid != 0 && cgraph->uid != backend_ctx->uid) {
+        backend_ctx->gc_switch(cgraph->uid);
+    }
+
     // If the previous cgraph had a defined UID it can be used to skip rebuilding the subgraphs per simple backend.
     const bool needs_rebuild = (cgraph->uid == 0) || (cgraph->uid != backend_ctx->uid);
 
@@ -2363,6 +2536,11 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
             if (ggml_backend_buffer_is_meta(cgraph->nodes[i]->buffer)) {
                 used_buffers.emplace(cgraph->nodes[i]->buffer);
             }
+        }
+        if (g_meta_gc_driven) {
+            // GGML_SCHED_GRAPH_CACHE: per-tag containers instead of the rotation; release the replaced unkept tags
+            used_buffers.clear();
+            ggml_meta_gc_flush_pending();
         }
         for (ggml_backend_buffer_t buf : used_buffers) {
             ggml_backend_meta_buffer_context * buf_ctx = (ggml_backend_meta_buffer_context *) buf->context;
@@ -2949,6 +3127,24 @@ void ggml_backend_meta_preplan(ggml_backend_t backend, struct ggml_cgraph * cgra
     backend_ctx->plan_only = true;
     ggml_backend_meta_graph_compute(backend, cgraph);
     backend_ctx->plan_only = false;
+}
+
+// arc/boundary GGML_SCHED_GRAPH_CACHE: keep (or stop keeping) the plan of graph `uid` when another graph is planned
+void ggml_backend_meta_gc_keep_plan(ggml_backend_t backend, uint64_t uid, bool keep) {
+    GGML_ASSERT(ggml_backend_is_meta(backend));
+    ggml_backend_meta_context * backend_ctx = (ggml_backend_meta_context *) backend->context;
+    if (keep) {
+        backend_ctx->gc_keep.insert(uid);
+        return;
+    }
+    backend_ctx->gc_keep.erase(uid);
+    backend_ctx->gc_plans.erase(uid);
+}
+
+void ggml_backend_meta_gc_stats(int64_t * out3) {
+    out3[0] = g_meta_gc_n[0];
+    out3[1] = g_meta_gc_n[1];
+    out3[2] = g_meta_gc_n[2];
 }
 
 static const ggml_backend_i ggml_backend_meta_i = {
