@@ -1167,6 +1167,12 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
         uint64_t id = 0;
         ifs.read((char *)& magic, sizeof(magic));
         ifs.read((char *)& id, sizeof(id));
+        if (magic == (probed ? BPW_STATE_MAGIC : PROBE_STATE_MAGIC)) {
+            LLAMA_LOG_WARN("%s: %s holds scores from a previous run %s, rescoring\n",
+                func, checkpoint_file.c_str(), probed ? "without probe rows" : "with probe rows");
+            return {};
+        }
+
         if (id != model_id) {
             LLAMA_LOG_WARN("%s: state file does not match this model, imatrix or pruned layers, ignoring\n", func);
             return {};
