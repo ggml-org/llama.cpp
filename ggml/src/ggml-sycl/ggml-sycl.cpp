@@ -3762,7 +3762,7 @@ static void ggml_sycl_op_mul_mat(ggml_backend_sycl_context & ctx, const ggml_ten
     GGML_TENSOR_LOCALS(int64_t, ne1, src1, ne);
     const int64_t nrows1 = ggml_nrows(src1);
 
-    GGML_ASSERT(ne03 == ne13);
+    GGML_ASSERT(ne13 % ne03 == 0);
 
     const int64_t ne0 = dst->ne[0];
     const int64_t ne1 = dst->ne[1];
@@ -3776,6 +3776,7 @@ static void ggml_sycl_op_mul_mat(ggml_backend_sycl_context & ctx, const ggml_ten
     GGML_ASSERT(ne12 >= ne02 && ne12 % ne02 == 0);
 
     const int64_t i02_divisor = ne12 / ne02;
+    const int64_t i03_divisor = ne13 / ne03;
 
     const size_t src0_ts = ggml_type_size(src0->type);
     const size_t src0_bs = ggml_blck_size(src0->type);
@@ -3938,7 +3939,8 @@ static void ggml_sycl_op_mul_mat(ggml_backend_sycl_context & ctx, const ggml_ten
                 const size_t src1_ddq_i_offset = (i0*ne11 + src1_col_0) * src1_padded_col_size*q8_1_ts/q8_1_bs;
 
                 // for split tensors the data begins at i0 == i0_offset_low
-                char  *  src0_dd_i =  dev[i].src0_dd + (i0/i02_divisor) * (ne01*ne00*src0_ts)/src0_bs;
+                const int64_t i0_src0    = (i03 / i03_divisor) * ne02 + i02 / i02_divisor;
+                char *        src0_dd_i  = dev[i].src0_dd + i0_src0 * (ne01 * ne00 * src0_ts) / src0_bs;
                 float * src1_ddf_i = (float *) ((char *) dev[i].src1_ddf +
                     (i0*ne11 + src1_col_0) * ne10 * ggml_type_size(src1->type));
                 char  * src1_ddq_i = dev[i].src1_ddq +  src1_ddq_i_offset;
@@ -3993,7 +3995,8 @@ static void ggml_sycl_op_mul_mat(ggml_backend_sycl_context & ctx, const ggml_ten
                 }
 
                 if (src1_col_0 == 0 && !src0_is_contiguous && i02 % i02_divisor == 0) {
-                    SYCL_CHECK(ggml_sycl_cpy_tensor_2d(src0_dd_i, src0, i03, i02/i02_divisor, dev[i].row_low, dev[i].row_high, stream));
+                    SYCL_CHECK(ggml_sycl_cpy_tensor_2d(src0_dd_i, src0, i03 / i03_divisor, i02 / i02_divisor,
+                                                       dev[i].row_low, dev[i].row_high, stream));
                 }
                 if (src1->type == GGML_TYPE_F16) {
                     src1_padded_col_size = (i0 * ne11 + src1_col_0) * ne10;
@@ -4331,7 +4334,7 @@ static void ggml_sycl_mul_mat_batched_sycl(ggml_backend_sycl_context & ctx, cons
             const bool cont_batches_dim2_b = nb12 * ne12 == nb13;
             const bool cont_batches_dim3_a = ne02 == 1 && nb02 * ne01 == nb03;
             const bool cont_batches_dim3_b = ne12 == 1 && nb12 * ne11 == nb13;
-            if (cont_batches_dim2_a && cont_batches_dim2_b) {
+            if (r3 == 1 && cont_batches_dim2_a && cont_batches_dim2_b) {
                 // A batch is considered contiguous if the dimension 2 is not strided
                 int64_t batches0 = ne02 * ne03;
                 int64_t batches1 = ne12 * ne13;
@@ -4348,12 +4351,10 @@ static void ggml_sycl_mul_mat_batched_sycl(ggml_backend_sycl_context & ctx, cons
                         ne10, ne11, batches1, str_a0, str_a1, str_a3, str_b0, str_b1,
                         str_b3, nb2 / sizeof(float));
             } else {
-                for (int64_t b_a = 0; b_a < ne03; b_a++) {
-                    const sycl::half *src0_f16_shifted
-                            = src0_f16 + (nb03 * b_a / type_size_src0);
-                    const sycl::half *src1_f16_shifted
-                            = src1_f16 + (nb13 * b_a / type_size_src1);
-                    float *dst_shifted = dst_ddf + (nb3 * b_a / sizeof(float));
+                for (int64_t i13 = 0; i13 < ne13; i13++) {
+                    const sycl::half * src0_f16_shifted = src0_f16 + (nb03 * (i13 / r3) / type_size_src0);
+                    const sycl::half * src1_f16_shifted = src1_f16 + (nb13 * i13 / type_size_src1);
+                    float *            dst_shifted      = dst_ddf + (nb3 * i13 / sizeof(float));
                     int64_t batches0 = ne02;
                     int64_t batches1 = ne12;
                     launch_gemm_for_batches(src0_f16_shifted, src1_f16_shifted, dst_shifted,
@@ -6554,9 +6555,6 @@ static bool ggml_sycl_compute_forward(ggml_backend_sycl_context & ctx, struct gg
             ggml_sycl_l2_norm(ctx, dst);
             break;
         case GGML_OP_MUL_MAT:
-            if (dst->src[0]->ne[3] != dst->src[1]->ne[3]) {
-                return false;
-            }
             /* ggml_sycl_mul_mat_id is dependent on ggml_sycl_mul_mat */
             ggml_sycl_mul_mat(ctx, dst->src[0], dst->src[1], dst);
             if (ggml_get_src_scale(dst, 0) != nullptr) {
@@ -7722,7 +7720,7 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
                 struct ggml_tensor * a = op->src[0];
                 struct ggml_tensor * b = op->src[1];
 
-                if (a->ne[3] != b->ne[3]) {
+                if (op->op == GGML_OP_MUL_MAT_ID ? a->ne[3] != b->ne[3] : b->ne[3] % a->ne[3] != 0) {
                     return false;
                 }
 
