@@ -707,6 +707,14 @@ struct server_slot {
     uint64_t n_rs_rollback = 0;
     uint64_t n_rs_rollback_exact = 0;
     uint64_t n_rs_replay_tok = 0;
+    // LLAMA_SPEC_COPY_ONLY=N (opt-in, unset / 0 = off): with N or more slots generating, a draft longer than the target's
+    // n_rs_seq is allowed only while the slot copies: its last verify was an n-gram draft of at least n_rs_seq tokens,
+    // fully accepted. Otherwise the draft is cut to n_rs_seq tokens, so the slot's rows stay within the plain rollback
+    // planes (no strided snapshots, no tokens decoded again) and equal to the other slots' MTP rows (one ubatch per step
+    // instead of one per slot, see LLAMA_SRV_EQ_ROWS). Token selection is untouched; only the draft length changes.
+    bool     spec_copy_run   = false;
+    uint64_t n_copy_capped   = 0; // per task: drafts cut to n_rs_seq
+    uint64_t n_copy_long     = 0; // per task: steps allowed a long draft because the slot copies
 
     // LLAMA_SRV_SPEC_GREEDY_FAST: whether the sampler of the current task is greedy-equivalent (and its -inf mask)
     int                  greedy_fast_task = -1;
@@ -1044,6 +1052,8 @@ struct server_slot {
         spec_rs_strided = false;
         spec_replay_n   = 0;
         n_rs_strided = n_rs_rollback = n_rs_rollback_exact = n_rs_replay_tok = 0;
+        spec_copy_run = false;
+        n_copy_capped = n_copy_long = 0;
 
         if (spec_tape_armed) {
             llama_spec_tape_disarm(ctx_tgt, id);
@@ -1479,6 +1489,10 @@ struct server_slot {
                     (unsigned long long) n_rs_strided, (unsigned long long) n_rs_rollback,
                     (unsigned long long) n_rs_rollback_exact, (unsigned long long) (n_rs_rollback - n_rs_rollback_exact),
                     (unsigned long long) n_rs_replay_tok);
+        }
+        if (n_copy_capped + n_copy_long > 0) {
+            SLT_INF(*this, "copy-only: %llu drafts cut to n_rs_seq (other slots generating, no copy run), %llu long drafts allowed in a copy run\n",
+                    (unsigned long long) n_copy_capped, (unsigned long long) n_copy_long);
         }
 
         common_speculative_print_stats(spec);
@@ -4992,6 +5006,16 @@ private:
         // fa27-up10: draft budget (LLAMA_SPEC_BATCH_BUDGET): slots x (1 + draft) tokens per verify batch
         static const int spec_budget = [] { const char * e = getenv("LLAMA_SPEC_BATCH_BUDGET"); return e ? atoi(e) : 0; }();
         int spec_cap = INT32_MAX;
+        // LLAMA_SPEC_COPY_ONLY (see server_slot::spec_copy_run)
+        static const int spec_copy_only = [] { const char * e = getenv("LLAMA_SPEC_COPY_ONLY"); return e ? std::max(0, atoi(e)) : 0; }();
+        int n_gen_copy = 0;
+        if (spec && spec_copy_only > 0) {
+            iterate(slots, [&](server_slot & slot) {
+                if (slot.state == SLOT_STATE_GENERATING) {
+                    n_gen_copy++;
+                }
+            });
+        }
         if (spec && spec_budget > 0) {
             int n_gen = 0;
             iterate(slots, [&](server_slot & slot) {
@@ -5037,6 +5061,17 @@ private:
                     const int rs_rows = (int) llama_memory_rs_stride_rows(llama_get_memory(ctx_tgt));
                     if (rs_rows > 0) {
                         n_draft_max = std::min(n_draft_max, std::max(0, rs_rows - 1 - slot.spec_replay_n));
+                    }
+                    if (spec_copy_only > 0 && n_gen_copy >= spec_copy_only && slot.spec_draft.empty()) {
+                        const int n_rs = (int) llama_n_rs_seq(ctx_tgt);
+                        if (n_draft_max > n_rs) {
+                            if (slot.spec_copy_run) {
+                                slot.n_copy_long++;
+                            } else {
+                                n_draft_max = n_rs;
+                                slot.n_copy_capped++;
+                            }
+                        }
                     }
                 }
                 {
@@ -6741,6 +6776,7 @@ private:
                         slot.prompt.tokens.keep_first(ckpt.n_tokens);
                         common_sampler_copy(smpl_save.get(), slot.smpl.get());
 
+                        slot.spec_copy_run = false;
                         return;
                     }
                 }
@@ -6748,6 +6784,11 @@ private:
                 if (trace > 0) {
                     SLT_INF(slot, "accepted %2zu/%2zu draft tokens\n", accepted.size() - 1, n_draft);
                 }
+
+                // LLAMA_SPEC_COPY_ONLY: the slot copies while its n-gram drafts of at least n_rs_seq tokens are fully accepted
+                slot.spec_copy_run = n_draft > 0 && accepted.size() - 1 == n_draft &&
+                        n_draft >= (size_t) llama_n_rs_seq(slot.ctx_tgt) &&
+                        srv_spec_type_is_ngram(common_speculative_last_type(spec.get(), slot.id));
 
                 {
                     srv_ht_scope ht_accept(SRV_HT_SPEC_ACCEPT);
