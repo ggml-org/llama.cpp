@@ -91,6 +91,7 @@ int ggml_meta_ss_keep() {
 // counters for the trace (GGML_TRACE "ssn" / "ssv" at the meta plan): computes, whole-cache clears, single drops, hits,
 // verified hits that differed
 int64_t g_meta_ss_n[5] = { 0, 0, 0, 0, 0 };
+int64_t g_meta_n_plans = 0;   // arc/boundary: re-plans so far (SS_KEEP=3 logs drops only after the first 8)
 // arc/boundary diagnostic timers (GGML_TRACE set): [0] get_split_state outermost, [1] computes outermost, [2] init_tensor_impl
 int64_t g_meta_t_ns[3] = { 0, 0, 0 };
 bool ggml_meta_timers_on() {
@@ -1299,7 +1300,7 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
         if (ss_keep > 0) {
             if (ss_keep == 3) {
                 static int n_logged = 0;
-                if (n_logged < 60) {
+                if (g_meta_n_plans >= 8 && n_logged < 400) {
                     n_logged++;
                     const char * a = it->second.second;
                     const char * b = (const char *) tensor;
@@ -2820,6 +2821,7 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
         ggml_trace("sit", g_meta_t_ns[2] / 1000, 0);
         g_meta_t_ns[0] = g_meta_t_ns[1] = g_meta_t_ns[2] = 0;
         g_meta_ss_n[0] = g_meta_ss_n[1] = g_meta_ss_n[2] = g_meta_ss_n[3] = 0;
+        g_meta_n_plans++;
     }
     if (backend_ctx->plan_only) {
         return GGML_STATUS_SUCCESS;
