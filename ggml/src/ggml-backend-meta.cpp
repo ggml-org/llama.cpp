@@ -655,21 +655,40 @@ struct ggml_backend_meta_buffer_context {
         }
     }
 
+    // lookup of an existing tensor: the current tag's container first, then (another scheduler's graph, e.g. the
+    // draft head's, allocated in between) the other live containers of this buffer
     ggml_backend_meta_simple_tensor_container & get_simple_tensor_container(const ggml_tensor * tensor) {
         if (stc_static.simple_tensors.find(tensor) != stc_static.simple_tensors.end()) {
             return stc_static;
         }
         if (g_meta_gc_driven) {
-            return gc_container(g_meta_gc_tag);
+            ggml_backend_meta_simple_tensor_container & cur = gc_container(g_meta_gc_tag);
+            if (cur.simple_tensors.find(tensor) != cur.simple_tensors.end()) {
+                return cur;
+            }
+            for (auto & it : gc_stc) {
+                if (it.second != &cur && it.second->simple_tensors.find(tensor) != it.second->simple_tensors.end()) {
+                    return *it.second;
+                }
+            }
+            return cur;
         }
         return stc_compute[stc_compute_index];
     }
+
+    // container a new tensor is initialized into
+    ggml_backend_meta_simple_tensor_container & get_init_container(const ggml_tensor * tensor) {
+        if (g_meta_gc_driven && stc_static.simple_tensors.find(tensor) == stc_static.simple_tensors.end()) {
+            return gc_container(g_meta_gc_tag);
+        }
+        return get_simple_tensor_container(tensor);
+    }
 };
 
-// GGML_SCHED_GRAPH_CACHE: release the containers of tags that are neither current nor pinned (called at a plan)
+// GGML_SCHED_GRAPH_CACHE: release the containers of tags their scheduler gave up (and nobody pins; called at a plan)
 static void ggml_meta_gc_flush_pending() {
     for (uint64_t tag : g_meta_gc_pending) {
-        if (tag == g_meta_gc_tag || g_meta_gc_pinned.count(tag) != 0) {
+        if (g_meta_gc_pinned.count(tag) != 0) {
             continue;
         }
         for (ggml_backend_meta_buffer_context * b : g_meta_gc_bufs) {
@@ -680,24 +699,25 @@ static void ggml_meta_gc_flush_pending() {
     g_meta_gc_pending.clear();
 }
 
+// the tag whose containers receive new tensors and are searched first (each scheduler sets its own before alloc,
+// _use and compute)
 void ggml_backend_meta_gc_set_tag(uint64_t tag) {
-    if (g_meta_gc_driven && tag == g_meta_gc_tag) {
-        return;
-    }
-    if (g_meta_gc_driven && g_meta_gc_pinned.count(g_meta_gc_tag) == 0) {
-        g_meta_gc_pending.push_back(g_meta_gc_tag);
-    }
     g_meta_gc_driven = true;
     g_meta_gc_tag    = tag;
+}
+
+// a scheduler stopped holding this tag (it allocated or restored another graph): released at the next plan unless pinned
+void ggml_backend_meta_gc_release_tag(uint64_t tag) {
+    if (tag != 0) {
+        g_meta_gc_pending.push_back(tag);
+    }
 }
 
 void ggml_backend_meta_gc_pin_tag(uint64_t tag, bool pin) {
     if (pin) {
         g_meta_gc_pinned.insert(tag);
-        return;
-    }
-    if (g_meta_gc_pinned.erase(tag) != 0 && tag != g_meta_gc_tag) {
-        g_meta_gc_pending.push_back(tag);
+    } else {
+        g_meta_gc_pinned.erase(tag);
     }
 }
 
@@ -1731,7 +1751,7 @@ static enum ggml_status ggml_backend_meta_buffer_init_tensor(ggml_backend_buffer
     GGML_ASSERT(ggml_backend_buffer_is_meta(buffer));
     ggml_backend_meta_buffer_context * buf_ctx = (ggml_backend_meta_buffer_context *) buffer->context;
     buf_ctx->stc_compute_index = buf_ctx->stc_compute_index_next;
-    return ggml_backend_meta_buffer_init_tensor_impl(buf_ctx->get_simple_tensor_container(tensor), tensor);
+    return ggml_backend_meta_buffer_init_tensor_impl(buf_ctx->get_init_container(tensor), tensor);
 }
 
 static void ggml_backend_meta_buffer_memset_tensor(

@@ -2934,6 +2934,9 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
         delete sched->gc_entries;
         sched->gc_entries = NULL;
     }
+    if (sched->gc_env) {
+        ggml_backend_meta_gc_release_tag(sched->gc_tag);
+    }
     for (int b = 0; b < sched->n_backends; b++) {
         for (int c = 0; c < sched->n_copies; c++) {
             ggml_backend_event_free(sched->events[b][c]);
@@ -3015,6 +3018,7 @@ bool ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgra
 
     if (sched->gc_env) {
         // arc/boundary GGML_SCHED_GRAPH_CACHE: a new tag for this graph's per-card tensors
+        ggml_backend_meta_gc_release_tag(sched->gc_tag);   // the previous graph's (kept if an entry pins it)
         sched->gc_tag = g_sched_gc_tag_next.fetch_add(1);
         ggml_backend_meta_gc_set_tag(sched->gc_tag);
     }
@@ -3087,8 +3091,11 @@ static void ggml_sched_gc_report(ggml_backend_sched_t sched) {
                   sched->gc_entries->size(), (long long) m[0], (long long) m[1], (long long) m[2]);
 }
 
-static void ggml_sched_gc_free_entry(ggml_sched_gc_entry * e) {
+static void ggml_sched_gc_free_entry(ggml_backend_sched_t sched, ggml_sched_gc_entry * e) {
     ggml_backend_meta_gc_pin_tag(e->tag, false);
+    if (e->tag != sched->gc_tag) {
+        ggml_backend_meta_gc_release_tag(e->tag);   // (the graph the scheduler holds is released when it moves on)
+    }
     for (auto & mu : e->meta_uids) {
         ggml_backend_meta_gc_keep_plan(mu.first, mu.second, false);
     }
@@ -3106,7 +3113,7 @@ void ggml_backend_sched_graph_cache_drop(ggml_backend_sched_t sched, uint64_t ke
     auto & ents = *sched->gc_entries;
     for (size_t i = 0; i < ents.size(); i++) {
         if (ents[i]->key == key) {
-            ggml_sched_gc_free_entry(ents[i]);
+            ggml_sched_gc_free_entry(sched, ents[i]);
             ents.erase(ents.begin() + i);
             return;
         }
@@ -3118,7 +3125,7 @@ void ggml_backend_sched_graph_cache_clear(ggml_backend_sched_t sched) {
         return;
     }
     for (ggml_sched_gc_entry * e : *sched->gc_entries) {
-        ggml_sched_gc_free_entry(e);
+        ggml_sched_gc_free_entry(sched, e);
     }
     if (!sched->gc_entries->empty()) {
         sched->gc_n[4]++;
@@ -3155,7 +3162,7 @@ void ggml_backend_sched_graph_cache_store(ggml_backend_sched_t sched, struct ggm
                 lru = i;
             }
         }
-        ggml_sched_gc_free_entry(ents[lru]);
+        ggml_sched_gc_free_entry(sched, ents[lru]);
         ents.erase(ents.begin() + lru);
         sched->gc_n[3]++;
     }
@@ -3233,7 +3240,7 @@ bool ggml_backend_sched_graph_cache_use(ggml_backend_sched_t sched, struct ggml_
     }
     if (e->gf != gf || e->gf_n_nodes != gf->n_nodes || e->gf_n_leafs != gf->n_leafs || e->gf_uid != gf->uid ||
             e->gen != ggml_gallocr_get_n_reallocs(sched->galloc)) {
-        ggml_sched_gc_free_entry(e);
+        ggml_sched_gc_free_entry(sched, e);
         ents.erase(ents.begin() + ie);
         sched->gc_n[5]++;
         sched->gc_n[1]++;
@@ -3322,6 +3329,9 @@ bool ggml_backend_sched_graph_cache_use(ggml_backend_sched_t sched, struct ggml_
     sched->is_reset     = false;
     sched->is_alloc     = true;
     sched->gc_last_gf   = gf;
+    if (sched->gc_tag != e->tag) {
+        ggml_backend_meta_gc_release_tag(sched->gc_tag);
+    }
     sched->gc_tag       = e->tag;
     ggml_backend_meta_gc_set_tag(e->tag);
 

@@ -112,6 +112,7 @@ extern "C" {
     // arc/boundary GGML_SCHED_GRAPH_CACHE (driven by the scheduler, see ggml_backend_sched_graph_cache_store)
     GGML_API void ggml_backend_meta_gc_set_tag  (uint64_t tag);             // per-graph containers of the graph being allocated / used
     GGML_API void ggml_backend_meta_gc_pin_tag  (uint64_t tag, bool pin);   // a pinned tag's containers are kept
+    GGML_API void ggml_backend_meta_gc_release_tag(uint64_t tag);           // a scheduler gave the tag up (released at the next plan unless pinned)
     GGML_API void ggml_backend_meta_gc_keep_plan(ggml_backend_t meta_backend, uint64_t uid, bool keep);
     GGML_API void ggml_backend_meta_gc_stats    (int64_t * out3);           // plans restored, plans parked, tags released
     GGML_API bool ggml_backend_buffer_is_meta(ggml_backend_buffer_t buf);
