@@ -2464,6 +2464,8 @@ ggml_backend_buffer_type_t ggml_backend_sycl_host_buffer_type() {
 
 // buffer pool for sycl (legacy)
 static std::atomic<uint64_t> ggml_sycl_pool_free_events{0};
+// arc/pool-margin: f16 bytes each card holds dequantized ahead (GGML_SYCL_TP_P2P_OVL_PRE), for the GGML_SYCL_POOL_STATS line
+static std::atomic<int64_t> g_sycl_tp_predq_bytes[GGML_SYCL_MAX_DEVICES];
 static thread_local const ggml_tensor * g_sycl_cur_node = nullptr;   // node in ggml_sycl_compute_forward (pool trace)
 
 static void ggml_sycl_pool_trace(const char * pool, int device, size_t request, size_t grow, size_t total) {
@@ -2633,8 +2635,9 @@ struct ggml_sycl_pool_leg : public ggml_sycl_pool {
                         ++nfree;
                     }
                 }
-                fprintf(stderr, "[sycl-pool] dev %d: new %.1f MiB, pool now %.0f MiB; %d free buffers too small: %s\n", device,
-                        look_ahead_size / 1048576.0, pool_size / 1048576.0, nfree, held.c_str());
+                fprintf(stderr, "[sycl-pool] dev %d: new %.1f MiB, pool now %.0f MiB; %d free buffers too small: %s; dequantized ahead %.1f MiB\n", device,
+                        look_ahead_size / 1048576.0, pool_size / 1048576.0, nfree, held.c_str(),
+                        (device >= 0 && device < GGML_SYCL_MAX_DEVICES ? g_sycl_tp_predq_bytes[device].load() : 0) / 1048576.0);
             }
         }
         ggml_sycl_pool_trace("pool_leg", device, size, look_ahead_size, pool_size);
@@ -12835,6 +12838,7 @@ struct ggml_backend_sycl_comm_context {
     std::vector<ze_command_list_handle_t> ovl_bcs;         // per device: copy-engine immediate list
     uint64_t                              ovl_n_calls = 0, ovl_n_late = 0, ovl_n_other = 0;
     uint64_t                              ovl_pre_n = 0, ovl_pre_stale = 0, ovl_stat_n = 0;
+    uint64_t                              ovl_pre_fa_stop = 0;   // arc/pool-margin: look-aheads ended at a deep attention
     double                                ovl_stat[4] = { 0, 0, 0, 0 };
     std::vector<ggml_cgraph *>            ovl_next;        // the sub-graphs that follow the coming all-reduce
 
@@ -15050,6 +15054,7 @@ static const sycl::half * ggml_sycl_tp_predq_take(int device, const void * src0,
     auto & cache = g_sycl_tp_predq[device];
     for (size_t i = 0; i < cache.size(); ++i) {
         if (cache[i].src0 == src0 && cache[i].type == type && cache[i].ne == ne) {
+            g_sycl_tp_predq_bytes[device].fetch_sub((int64_t) (cache[i].ne * sizeof(sycl::half)));
             hold = std::move(cache[i].buf);
             cache.erase(cache.begin() + i);
             g_sycl_tp_predq_hits.fetch_add(1, std::memory_order_relaxed);
@@ -15293,6 +15298,7 @@ static bool ggml_sycl_comm_ovl_prepare(ggml_backend_sycl_comm_context * comm, st
         auto & cache = g_sycl_tp_predq[((ggml_backend_sycl_context *) b->context)->device];
         for (size_t i = cache.size(); i-- > 0;) {
             if (cache[i].gen + 3 < g_sycl_tp_predq_gen) {
+                g_sycl_tp_predq_bytes[((ggml_backend_sycl_context *) b->context)->device].fetch_sub((int64_t) (cache[i].ne * sizeof(sycl::half)));
                 cache.erase(cache.begin() + i);
                 ++comm->ovl_pre_stale;
             }
@@ -15490,6 +15496,13 @@ static void ggml_backend_sycl_comm_allreduce_next(void * comm_ctx_v, struct ggml
 static void ggml_sycl_comm_ovl_predequant(ggml_backend_sycl_comm_context * comm) {
     static const int64_t pre_bytes = [] { const char * e = getenv("GGML_SYCL_TP_P2P_OVL_PRE"); return (int64_t) (e ? atoll(e) : 64) << 20; }();
     static const bool    gemm_f16  = [] { const char * e = getenv("GGML_SYCL_GEMM_F16"); return e && atoi(e) != 0; }();
+    // arc/pool-margin: GGML_SYCL_TP_P2P_OVL_PRE_FA=<n> (unset / 0 = off). The look-ahead ends at a FLASH_ATTN_EXT node whose
+    // K holds >= n positions: weights after it are not dequantized ahead. Otherwise the f16 copies of the matrices after
+    // the attention (attn_output, the next sub-graph's ffn_gate: ~80 MiB per card at OVL_PRE=128) are held in the pool
+    // while the attention allocates its scratch, whose size grows with the window: at a full 475K pool that is ~+80 MiB
+    // per card at the peak. Matrices before the attention (q / k / v) still go ahead; the f16 values are the same
+    // either way (the matmul dequantizes them itself with the same kernel).
+    static const int64_t pre_fa    = [] { const char * e = getenv("GGML_SYCL_TP_P2P_OVL_PRE_FA"); return (int64_t) (e ? atoll(e) : 0); }();
     const size_t n = comm->backends.size();
     const size_t n_ahead = n > 0 ? comm->ovl_next.size() / n : 0;
     if (pre_bytes > 0 && gemm_f16 && n_ahead > 0) {
@@ -15505,6 +15518,11 @@ static void ggml_sycl_comm_ovl_predequant(ggml_backend_sycl_comm_context * comm)
             ggml_cgraph * cg = comm->ovl_next[a * n + j];
             for (int i = 0; cg != nullptr && i < cg->n_nodes && i < 96 && !full; ++i) {
                 ggml_tensor * node = cg->nodes[i];
+                if (pre_fa > 0 && node->op == GGML_OP_FLASH_ATTN_EXT && node->src[1] != nullptr && node->src[1]->ne[1] >= pre_fa) {
+                    full = true;
+                    ++comm->ovl_pre_fa_stop;
+                    break;
+                }
                 if (node->op != GGML_OP_MUL_MAT || (node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
                     continue;
                 }
@@ -15544,6 +15562,7 @@ static void ggml_sycl_comm_ovl_predequant(ggml_backend_sycl_comm_context * comm)
                 GGML_ASSERT(to_fp16_sycl != nullptr);
                 to_fp16_sycl(src0->data, e.buf->get(), ne, cj->stream());
                 total += (int64_t) (ne * sizeof(sycl::half));
+                g_sycl_tp_predq_bytes[cj->device].fetch_add((int64_t) (ne * sizeof(sycl::half)));
                 cache.push_back(std::move(e));
                 ++comm->ovl_pre_n;
             }
@@ -15711,10 +15730,10 @@ static bool ggml_sycl_comm_ovl_finish(ggml_backend_sycl_comm_context * comm, str
     }
     if (nc == 512 || nc % 65536 == 0) {
         fprintf(stderr, "[sycl-tp] ovl: %llu all-reduces on the copy-engine ring (%llu handed over at the all-reduce call), %llu large ones on the plain ring (not a MUL_MAT); "
-                "weights dequantized ahead %llu, used %llu, dropped unused %llu\n",
+                "weights dequantized ahead %llu, used %llu, dropped unused %llu; look-aheads ended at a deep attention %llu\n",
                 (unsigned long long) nc, (unsigned long long) comm->ovl_n_late, (unsigned long long) comm->ovl_n_other,
                 (unsigned long long) comm->ovl_pre_n, (unsigned long long) g_sycl_tp_predq_hits.load(),
-                (unsigned long long) comm->ovl_pre_stale);
+                (unsigned long long) comm->ovl_pre_stale, (unsigned long long) comm->ovl_pre_fa_stop);
     }
     return true;
 }
