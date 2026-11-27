@@ -15323,6 +15323,12 @@ static bool ggml_sycl_comm_ovl_prepare(ggml_backend_sycl_comm_context * comm, st
         }
     }
     // unchunked: one "chunk" of all elements, no matmul will match it
+    // arc/decode-rt2: GGML_SYCL_TP_P2P_OVL_MINBYTES=<bytes> (unset / 0 = off): smaller all-reduces skip the overlap path
+    // and take the plain ring of GGML_SYCL_TP_P2P (so the ring can serve decode sizes while prompts keep the overlap)
+    static const int64_t ovl_minbytes = [] { const char * e = getenv("GGML_SYCL_TP_P2P_OVL_MINBYTES"); return (int64_t) (e ? atoll(e) : 0); }();
+    if (ovl_minbytes > 0 && (int64_t) nbytes < ovl_minbytes) {
+        return false;
+    }
     const int64_t rows = chunked ? tensors[0]->ne[0] : nelem, ncols = chunked ? tensors[0]->ne[1] : 1;
     if (chunked && (tensors[0]->ne[2] != 1 || tensors[0]->ne[3] != 1 || ncols < mincols || ncols < 16 * C)) {
         return false;
