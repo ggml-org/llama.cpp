@@ -54,26 +54,26 @@ constexpr constant static float kvalues_jq3k_f[8] = {
 };
 
 constexpr constant static float kvalues_jq4k_f[16] = {
-    -127.f, -97.f, -78.f, -62.f, -48.f, -35.f, -23.f, -12.f, -1.f, 11.f, 23.f, 36.f, 51.f, 67.f, 87.f, 105.f
+    -127.f, -96.f, -78.f, -62.f, -47.f, -34.f, -22.f, -11.f, -1.f, 11.f, 23.f, 36.f, 51.f, 67.f, 85.f, 104.f
 };
 
 constexpr constant static float kvalues_jq5k_f[32] = {
-    -115.f, -105.f, -94.f, -83.f, -73.f, -65.f, -58.f, -51.f, -45.f, -39.f, -33.f, -27.f, -22.f, -17.f, -11.f,  -6.f,
-      -1.f,    4.f,   9.f,  15.f,  20.f,  26.f,  32.f,  39.f,  46.f,  53.f,  61.f,  69.f,  77.f,  86.f, 103.f, 111.f
+    -117.f, -107.f, -96.f, -85.f, -75.f, -66.f, -59.f, -52.f, -46.f, -39.f, -33.f, -28.f, -22.f, -17.f, -12.f,  -7.f,
+      -2.f,    3.f,   9.f,  14.f,  20.f,  26.f,  32.f,  39.f,  46.f,  53.f,  61.f,  69.f,  78.f,  87.f, 106.f, 114.f
 };
 
 constexpr constant static float kvalues_jq6k_f[64] = {
-    -120.f, -115.f, -108.f, -103.f, -99.f, -93.f, -88.f, -83.f, -79.f, -75.f, -70.f, -66.f, -62.f, -59.f, -55.f, -51.f,
-     -48.f,  -45.f,  -41.f,  -38.f, -35.f, -32.f, -29.f, -26.f, -24.f, -21.f, -18.f, -15.f, -13.f, -10.f,  -7.f,  -5.f,
-      -2.f,    0.f,    3.f,    6.f,   8.f,  11.f,  14.f,  16.f,  19.f,  22.f,  25.f,  28.f,  31.f,  34.f,  38.f,  41.f,
-      44.f,   48.f,   52.f,   56.f,  60.f,  64.f,  68.f,  73.f,  77.f,  82.f,  86.f,  93.f,  97.f, 104.f, 109.f, 114.f
+    -127.f, -122.f, -114.f, -109.f, -105.f, -99.f, -93.f, -88.f, -84.f, -80.f, -74.f, -70.f, -66.f, -62.f, -58.f, -54.f,
+     -51.f,  -47.f,  -44.f,  -40.f,  -37.f, -34.f, -31.f, -28.f, -25.f, -22.f, -19.f, -16.f, -14.f, -11.f,  -8.f,  -5.f,
+      -2.f,    0.f,    3.f,    6.f,    9.f,  12.f,  14.f,  17.f,  20.f,  23.f,  26.f,  30.f,  33.f,  36.f,  40.f,  43.f,
+      47.f,   51.f,   55.f,   59.f,   64.f,  68.f,  72.f,  77.f,  81.f,  86.f,  91.f,  98.f, 102.f, 110.f, 116.f, 121.f
 };
 
-constexpr constant static float JQ2K_PHASE_F = 5.f;
-constexpr constant static float JQ3K_PHASE_F = 5.f;
-constexpr constant static float JQ4K_PHASE_F = 18.f;
-constexpr constant static float JQ5K_PHASE_F = 15.f;
-constexpr constant static float JQ6K_PHASE_F = 13.f;
+constexpr constant static float JQ2K_PHASE_F =  5.f;
+constexpr constant static float JQ3K_PHASE_F =  5.f;
+constexpr constant static float JQ4K_PHASE_F = 15.f;
+constexpr constant static float JQ5K_PHASE_F = 12.f;
+constexpr constant static float JQ6K_PHASE_F =  4.f;
 
 static inline int best_index_int8(int n, constant float * val, float x) {
     // val is sorted, so x picks level i once it reaches the midpoint of val[i-1] and val[i].
