@@ -136,7 +136,7 @@ void rms_norm(uint num_iters) {
             #endif
 
             const FLOAT_TYPE mean = sum / FLOAT_TYPE(ncols);
-            const FLOAT_TYPE scale = inversesqrt(mean + FLOAT_TYPE(p.param1));
+            const FLOAT_TYPE scale = inversesqrt(mean + FLOAT_TYPE(p.param1)) * FLOAT_TYPE(p.param2);
 
 #if RMS_NORM_ROPE_FUSION
             for (uint col = tid; col < ncols; col += BLOCK_SIZE) {

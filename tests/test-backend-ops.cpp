@@ -5649,6 +5649,33 @@ struct test_ssm_conv_concat_fusion : public test_case {
     }
 };
 
+// GGML_OP_RMS_NORM + GGML_OP_SCALE, as in the L2 norm of the GDN models (build_gdn_l2_norm)
+struct test_rms_norm_scale : public test_case {
+    const std::array<int64_t, 4> ne;
+    const float eps;
+    const float scale;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "RMS_NORM_SCALE";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override {
+        return VARS_TO_STR3(ne, eps, scale);
+    }
+
+    test_rms_norm_scale(std::array<int64_t, 4> ne = {128, 16, 1, 1}, float eps = 1e-6f, float scale = 0.25f)
+        : ne(ne), eps(eps), scale(scale) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
+        ggml_set_param(a);
+        return ggml_scale(ctx, ggml_rms_norm(ctx, a, eps), scale);
+    }
+};
+
 // GGML_OP_SSM_SCAN
 struct test_ssm_scan : public test_case {
     const ggml_type type;
@@ -15464,6 +15491,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 32,   8, 1));
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 64,   1, 1, false, 4));
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 64,  64, 1, false, 4));
+
+    for (std::array<int64_t, 4> ne : std::initializer_list<std::array<int64_t, 4>>{ {128, 16, 1, 1}, {128, 16, 5, 1}, {64, 4, 3, 2}, {2048, 1, 1, 1}, {4097, 2, 1, 1} }) {
+        for (float scale : {0.0883883f, 2.0f}) {
+            test_cases.emplace_back(new test_rms_norm_scale(ne, 1e-6f / ne[0], scale));
+        }
+    }
 
 #if 0
     // these tests are disabled to save execution time, sbut they can be handy for debugging
