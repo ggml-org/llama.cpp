@@ -1651,8 +1651,7 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::share
                     blob_path.c_str());
                 return GGML_STATUS_FAILED;
             }
-            if (!imported && ggml_openvino_weight_buffers_released()) {
-                GGML_LOG_ERROR("ggml-openvino: cannot compile a new graph after releasing host weights\n");
+            if (!imported && !ggml_openvino_restore_weight_buffers()) {
                 return GGML_STATUS_FAILED;
             }
             if (imported) {
@@ -1967,17 +1966,14 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::share
         }
     }
 
-    // GGML_OPENVINO_RELEASE_WEIGHTS (or GGML_OPENVINO_MEMORY_OPTIMIZE on GPU): the plugin holds its own device copy of
+    // GGML_OPENVINO_RELEASE_WEIGHTS (GPU): the plugin holds its own device copy of
     // every weight after compile, so the host weight buffers can be dropped to reclaim
     // RSS. Release only while holding the compilation mutex so another context cannot
-    // be reading host weights during conversion/compilation. Pin the shared compiled
-    // models across backend teardown; a later context can create its own request without
-    // reading the dropped pages. A new, uncached graph still fails fast above.
+    // be reading host weights during conversion/compilation. A new, uncached graph
+    // writes them again from the model file first (see above).
     if (cache_hit && ggml_openvino_release_weights_enabled()) {
         std::lock_guard<std::mutex> compile_lock(r_ctx->compiled_cache->mutex);
-        if (!ggml_openvino_weight_buffers_released()) {
-            ggml_openvino_release_weight_buffers();
-        }
+        ggml_openvino_release_weight_buffers();
     }
 
     return GGML_STATUS_SUCCESS;
@@ -2490,10 +2486,9 @@ static void static_load_variants(const static_graph_args & a,
     }
     const size_t n_compile = std::count_if(pending.begin(), pending.end(), [](const auto & p) { return !p.import; });
     if (n_compile != 0) {
-        // Same fail-fast as the dynamic path: once the host weight pages have been dropped they read as zeros, so a
-        // compile here would bake garbage into the new model.
-        if (ggml_openvino_weight_buffers_released()) {
-            throw std::runtime_error("ggml-openvino: cannot compile a new graph after releasing host weights");
+        // as in the dynamic path: write the released host weights again before they are read for the compile
+        if (!ggml_openvino_restore_weight_buffers()) {
+            throw std::runtime_error("ggml-openvino: cannot write the released host weights again");
         }
         std::map<ov_static_variant_key, static_converted> converted;
         if (a.weightless_bank && !e.weights_layout) {

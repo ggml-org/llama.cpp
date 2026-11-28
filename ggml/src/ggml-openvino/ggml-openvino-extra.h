@@ -274,13 +274,11 @@ int ggml_openvino_gdn_decompose_chunk();
 size_t ggml_openvino_max_alloc_size(const std::string & device);
 
 // Host weight-buffer release (GGML_OPENVINO_RELEASE_WEIGHTS, GPU only).
-// register: record a host weight buffer (idempotent per data pointer).
-// release:  madvise(MADV_DONTNEED) all registered buffers, dropping their RSS.
-// released: true once release has run (used to fail-fast on post-release recompile).
-void ggml_openvino_register_weight_buffer(void * data, size_t size);
+// release: madvise(MADV_DONTNEED) the buffers whose weights all came from the model file, dropping their RSS.
+// restore: write the released buffers again from the model file; false (logged) if the file cannot be read.
 void ggml_openvino_unregister_weight_buffer(const void * data);
 void ggml_openvino_release_weight_buffers();
-bool ggml_openvino_weight_buffers_released();
+bool ggml_openvino_restore_weight_buffers();
 
 // Get requantization type for a tensor type (returns nullopt if no requant needed)
 std::optional<ExtraQuantType> ggml_openvino_get_requant_type(const ggml_tensor * tensor, bool no_requant = false);

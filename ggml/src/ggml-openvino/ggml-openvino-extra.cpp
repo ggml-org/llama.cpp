@@ -618,9 +618,10 @@ bool ggml_openvino_reduce_compile_mem_enabled() {
 }
 
 bool ggml_openvino_release_weights_enabled() {
+    // the weights are written again from the model file before a new compile, so release by default
     return ggml_openvino_is_gpu() &&
            ggml_openvino_getenv_int("GGML_OPENVINO_RELEASE_WEIGHTS",
-                                    ggml_openvino_getenv_int("GGML_OPENVINO_MEMORY_OPTIMIZE")) != 0;
+                                    ggml_openvino_getenv_int("GGML_OPENVINO_MEMORY_OPTIMIZE", 1)) != 0;
 }
 
 // Check if running on NPU
