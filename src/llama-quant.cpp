@@ -558,7 +558,7 @@ static ggml_type llama_tensor_get_type_impl(quantize_state_impl & qs, ggml_type 
 
     // raon1_mini: at Q6_K and Q8_0, where the floors below do not apply, keep the MLA latent projections at source precision:
     // quantizing them costs +5.8% mean KL in Q8_0 for 44 MB. --pure and --tensor-type bypass this, as for the floors
-    if (arch == LLM_ARCH_RAON1_MINI && (ftype == LLAMA_FTYPE_MOSTLY_Q6_K || ftype == LLAMA_FTYPE_MOSTLY_Q8_0) && (
+    if (arch == LLM_ARCH_RAON1_MINI && (ftype == LLAMA_FTYPE_MOSTLY_Q6_K || ftype == LLAMA_FTYPE_MOSTLY_JQ6_K || ftype == LLAMA_FTYPE_MOSTLY_Q8_0) && (
         name.find("attn_kv_a_mqa.weight") != std::string::npos ||
         name.find("attn_k_b.weight")      != std::string::npos ||
         name.find("attn_v_b.weight")      != std::string::npos)) {
@@ -777,12 +777,14 @@ static ggml_type llama_tensor_get_type_impl(quantize_state_impl & qs, ggml_type 
     // only raise to a floor, after the counters above are updated, so the rest of the mixture does not change
     if (arch == LLM_ARCH_RAON1_MINI && ggml_is_quantized(new_type)) {
         const bool k_4_5 = ftype == LLAMA_FTYPE_MOSTLY_Q4_K_S || ftype == LLAMA_FTYPE_MOSTLY_Q4_K_M ||
+                           ftype == LLAMA_FTYPE_MOSTLY_JQ4_K  || ftype == LLAMA_FTYPE_MOSTLY_JQ5_K  ||
                            ftype == LLAMA_FTYPE_MOSTLY_Q5_K_S || ftype == LLAMA_FTYPE_MOSTLY_Q5_K_M;
         // IQ4_XS/NL and the 1-3 bit K and IQ mixtures (not Q2_0, TQ1_0, TQ2_0 or Q1_0)
         const bool low   = ftype == LLAMA_FTYPE_MOSTLY_IQ4_XS  || ftype == LLAMA_FTYPE_MOSTLY_IQ4_NL ||
                            ftype == LLAMA_FTYPE_MOSTLY_Q3_K_S  || ftype == LLAMA_FTYPE_MOSTLY_Q3_K_M || ftype == LLAMA_FTYPE_MOSTLY_Q3_K_L ||
                            ftype == LLAMA_FTYPE_MOSTLY_IQ3_XXS || ftype == LLAMA_FTYPE_MOSTLY_IQ3_XS || ftype == LLAMA_FTYPE_MOSTLY_IQ3_S  ||
                            ftype == LLAMA_FTYPE_MOSTLY_IQ3_M   || ftype == LLAMA_FTYPE_MOSTLY_Q2_K   || ftype == LLAMA_FTYPE_MOSTLY_Q2_K_S ||
+                           ftype == LLAMA_FTYPE_MOSTLY_JQ2_K   || ftype == LLAMA_FTYPE_MOSTLY_JQ3_K  ||
                            ftype == LLAMA_FTYPE_MOSTLY_IQ2_XXS || ftype == LLAMA_FTYPE_MOSTLY_IQ2_XS || ftype == LLAMA_FTYPE_MOSTLY_IQ2_S  ||
                            ftype == LLAMA_FTYPE_MOSTLY_IQ2_M   || ftype == LLAMA_FTYPE_MOSTLY_IQ1_S  || ftype == LLAMA_FTYPE_MOSTLY_IQ1_M;
         ggml_type floor_type = GGML_TYPE_COUNT;
@@ -795,6 +797,9 @@ static ggml_type llama_tensor_get_type_impl(quantize_state_impl & qs, ggml_type 
         } else if (category == TENSOR_CATEGORY_ATTENTION_Q || category == TENSOR_CATEGORY_ATTENTION_K ||
                    category == TENSOR_CATEGORY_ATTENTION_V || name.find("ssm_g.weight") != std::string::npos) {
             floor_type = k_4_5 ? GGML_TYPE_Q6_K : GGML_TYPE_COUNT;
+        }
+        if (floor_type == GGML_TYPE_Q6_K && (ftype == LLAMA_FTYPE_MOSTLY_JQ2_K || ftype == LLAMA_FTYPE_MOSTLY_JQ3_K || ftype == LLAMA_FTYPE_MOSTLY_JQ4_K || ftype == LLAMA_FTYPE_MOSTLY_JQ5_K)) {
+            floor_type = GGML_TYPE_JQ6_K;
         }
         if (floor_type != GGML_TYPE_COUNT && bits_per_weight(new_type) < bits_per_weight(floor_type)) {
             new_type = floor_type;
