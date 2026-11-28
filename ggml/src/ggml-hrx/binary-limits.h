@@ -29,6 +29,13 @@ inline constexpr uint64_t kBinaryF32MaxElements = uint64_t{ 1 } << 29;
 // ne0..ne2 and both source counts in range(1, 2^27). Unchanged by #3521.
 inline constexpr uint64_t kBinaryBcF32MaxElements = uint64_t{ 1 } << 27;
 
+// ggml_scale_f32, ggml_scale_bias_f32, ggml_unary_f32 (ops/ and ops/elementwise/ copies): one f32 element per lane over a
+// 1-D view, the launch ASSUMING element_count in range(1, 2^29) and the lane index in range(0, 2^29 + 255). These are
+// index.assume, not config.decl: a count past them is not rejected, it is undefined behaviour inside the kernel, so the
+// placement predicates and the matchers must never hand them more (engine#3521: they admitted up to 2^32 against a
+// 2^27 assume). 2^29 for the same reason as kBinaryF32MaxElements: the largest count whose f32 byte offsets stay < 2^31.
+inline constexpr uint64_t kElementwiseF32MaxElements = uint64_t{ 1 } << 29;
+
 // Every value a binary launch hands the kernel as a ranged parameter. Unused fields stay 1 (inside every range).
 struct binary_launch_facts {
     uint64_t element_count  = 1;

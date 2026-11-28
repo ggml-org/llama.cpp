@@ -1,4 +1,5 @@
 #include "dispatch-scale.h"
+#include "../../binary-limits.h"
 
 #include "ggml.h"
 #include "kernel-corpus/kernel-corpus-catalog-verify.h"
@@ -90,7 +91,7 @@ static bool match_scale_f32_dispatch(const DispatchMatchContext & context, Dispa
         !positive_shape(*output) || !output->contiguous || !input->contiguous || !packed_f32_layout(*output) ||
         !packed_f32_layout(*input) || output->alias_source.value >= 0 ||
         !supported_source_layout(context.graph, *input) || !distinct_storage(*input, *output) ||
-        static_cast<uint64_t>(output->element_count) > std::numeric_limits<uint32_t>::max()) {
+        static_cast<uint64_t>(output->element_count) > ggml::hrx::kElementwiseF32MaxElements) {   // engine#3521
         return false;
     }
 
