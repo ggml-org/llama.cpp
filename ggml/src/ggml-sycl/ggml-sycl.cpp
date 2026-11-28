@@ -1433,8 +1433,10 @@ static void ggml_backend_sycl_buffer_set_tensor_2d(ggml_backend_buffer_t buffer,
     // slot, one 2-D copy per slot. One row to all: staged once into row 0, then doubled on the device (row 0 -> 1,
     // rows 0-1 -> 2-3, ...), all on the in-order queue. Byte copies only.
     static const bool mt2d = [] { const char * e = getenv("LLAMA_KQ_MASK_TAIL"); return e && atoi(e) == 2; }();
-    if (mt2d && n_copies > 1 && size > 0 && stride_tensor > size && size <= ctx->staging_slot_size &&
-            ggml_sycl_buffer_init_staging(ctx)) {
+    // (only the mask tail's two shapes: dst and src rows with the same pitch, or one source row; the split-weight uploads
+    // at load have a source pitch of the full tensor and keep their path)
+    if (mt2d && n_copies > 1 && size > 0 && stride_tensor > size && (stride_data == stride_tensor || stride_data == 0) &&
+            size <= ctx->staging_slot_size && ggml_sycl_buffer_init_staging(ctx)) {
         queue_ptr stream = ctx->stream;
         char *    dst    = (char *) tensor->data + offset;
         ggml_sycl_qsa_memo_host_write(dst, (n_copies - 1) * stride_tensor + size);
@@ -1455,7 +1457,14 @@ static void ggml_backend_sycl_buffer_set_tensor_2d(ggml_backend_buffer_t buffer,
                                                   : stream->ext_oneapi_memcpy2d(dst + i0 * stride_tensor, stride_tensor, stage, size, size, n);
             ctx->staging.submitted[slot] = true;
         }
-        if (stride_data == 0) {
+        if (stride_data == 0 && size % 16 == 0 && stride_tensor % 16 == 0 && ((uintptr_t) dst) % 16 == 0) {
+            // row 0 -> rows 1 .. n_copies-1 in one kernel, 16-byte words (the 2-D device copy ran at ~0.1 GB/s here)
+            const size_t   nv = size / 16, pv = stride_tensor / 16;
+            sycl::uint4 *  d  = (sycl::uint4 *) dst;
+            stream->parallel_for(sycl::range<2>(n_copies - 1, nv), [=](sycl::id<2> id) {
+                d[(id[0] + 1) * pv + id[1]] = d[id[1]];
+            });
+        } else if (stride_data == 0) {
             for (size_t done = 1; done < n_copies;) {
                 const size_t k = std::min(done, n_copies - done);
                 stream->ext_oneapi_memcpy2d(dst + done * stride_tensor, stride_tensor, dst, stride_tensor, size, k);
@@ -1465,7 +1474,7 @@ static void ggml_backend_sycl_buffer_set_tensor_2d(ggml_backend_buffer_t buffer,
         static std::atomic<int> n_dbg{0};
         if (n_dbg.fetch_add(1) < 6) {
             fprintf(stderr, "[SYCL] LLAMA_KQ_MASK_TAIL=2: device %d 2-D write %zu rows x %zu bytes, pitch %zu, %s\n", ctx->device,
-                    n_copies, size, stride_tensor, stride_data == 0 ? "one row to all (device doubling)" : "strided rows (staged)");
+                    n_copies, size, stride_tensor, stride_data == 0 ? "one row to all (device broadcast)" : "strided rows (staged)");
         }
         return;
     }
