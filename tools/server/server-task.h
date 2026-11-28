@@ -96,6 +96,8 @@ struct task_params {
 
     std::map<int, float> lora; // mapping adapter ID -> scale
 
+    float control_vector_scale = 1.0f; // multiplier for startup control vector(s); 0.0 disables steering
+
     std::vector<std::string> antiprompt;
     std::vector<std::string> response_fields;
 

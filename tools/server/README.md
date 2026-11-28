@@ -621,6 +621,8 @@ These words will not be included in the completion, so make sure to add them to 
 
 `lora`: A list of LoRA adapters to be applied to this specific request. Each object in the list must contain `id` and `scale` fields. For example: `[{"id": 0, "scale": 0.5}, {"id": 1, "scale": 1.1}]`. If a LoRA adapter is not specified in the list, its scale will default to `0.0`. Please note that requests with different LoRA configurations will not be batched together, which may result in performance degradation.
 
+`control_vector_scale`: A finite float multiplier applied to the control vector(s) loaded at startup via `--control-vector` or `--control-vector-scaled` for this request. Set to `0.0` to disable steering for the request, or omit (or pass `1.0`) to keep the startup scale. Passing this field when no control vector was loaded at startup returns HTTP 400. Requests with different `control_vector_scale` values do not share KV or prompt cache entries and will not be batched together, which may result in performance degradation.
+
 **Response format**
 
 - Note: In streaming mode (`stream`), only `content`, `tokens` and `stop` will be returned until end of completion. Responses are sent using the [Server-sent events](https://html.spec.whatwg.org/multipage/server-sent-events.html) standard. Note: the browser's `EventSource` interface cannot be used due to its lack of `POST` request support.
