@@ -2014,6 +2014,59 @@ static void ggml_backend_meta_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
     }
 }
 
+// arc/mask-tail-mem (LLAMA_KQ_MASK_TAIL=2): a 2-D host write into a MIRRORED meta tensor, the same rows to every
+// simple tensor (one pool thread per card beyond the first when GGML_META_PAR_UPLOAD is set). Used only by the mask
+// tail upload (ggml_backend_tensor_copy); returns false (nothing written) when the tensor is not a mirrored meta tensor.
+struct ggml_meta_upload2d_job {
+    ggml_tensor * t;
+    const void *  data;
+    size_t        offset, size, n_copies, stride_tensor, stride_data;
+};
+static void ggml_meta_upload2d_job_run(void * p) {
+    const ggml_meta_upload2d_job * j = (const ggml_meta_upload2d_job *) p;
+    ggml_backend_tensor_set_2d(j->t, j->data, j->offset, j->size, j->n_copies, j->stride_tensor, j->stride_data);
+}
+bool ggml_backend_meta_mirrored_set_2d(ggml_tensor * tensor, const void * data, size_t offset, size_t size, size_t n_copies,
+                                       size_t stride_tensor, size_t stride_data) {
+    if (tensor->buffer == nullptr || !ggml_backend_buffer_is_meta(tensor->buffer)) {
+        return false;
+    }
+    const ggml_backend_meta_split_state split_state = ggml_backend_meta_get_split_state(tensor, /*assume_sync =*/ false);
+    if (split_state.axis != GGML_BACKEND_SPLIT_AXIS_MIRRORED) {
+        return false;
+    }
+    const size_t n_bufs = ggml_backend_meta_buffer_n_bufs(tensor->buffer);
+    if (n_bufs < 1 || n_bufs > 16) {
+        return false;
+    }
+    ggml_meta_upload2d_job jobs[16];
+    for (size_t j = 0; j < n_bufs; j++) {
+        jobs[j] = { ggml_backend_meta_buffer_simple_tensor(tensor, j), data, offset, size, n_copies, stride_tensor, stride_data };
+        GGML_ASSERT(jobs[j].t != nullptr);
+    }
+    if (ggml_meta_par_upload_min() > 0 && n_bufs > 1) {
+        g_meta_par_pool.ensure(n_bufs - 1);
+        for (size_t j = 1; j < n_bufs; j++) {
+            auto & w = *g_meta_par_pool.w[j - 1];
+            w.arg = &jobs[j];
+            w.fn  = ggml_meta_upload2d_job_run;
+            w.state.store(1, std::memory_order_release);
+        }
+        ggml_meta_upload2d_job_run(&jobs[0]);
+        for (size_t j = 1; j < n_bufs; j++) {
+            auto & w = *g_meta_par_pool.w[j - 1];
+            while (w.state.load(std::memory_order_acquire) != 0) {
+                std::this_thread::yield();
+            }
+        }
+        return true;
+    }
+    for (size_t j = 0; j < n_bufs; j++) {
+        ggml_meta_upload2d_job_run(&jobs[j]);
+    }
+    return true;
+}
+
 static void ggml_backend_meta_buffer_get_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
     const size_t n_bufs = ggml_backend_meta_buffer_n_bufs(buffer);
     const ggml_backend_meta_split_state split_state = ggml_backend_meta_get_split_state(tensor, /*assume_sync =*/ false);

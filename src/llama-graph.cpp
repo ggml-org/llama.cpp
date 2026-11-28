@@ -165,7 +165,23 @@ static llm_attn_mask build_attn_inp_attn_mask(
     bool           pre_all_visible = true;
     const uint32_t col0 = (n_kv_rows == 0 && allow_tail) ? llama_kq_mask_tail_col0(mctx, ubatch, cparams, &pre_all_visible) : 0;
 
-    if (n_kv_rows == 0 && col0 > 0) {
+    // arc/mask-tail-mem: LLAMA_KQ_MASK_TAIL=2 keeps the graph of the full mask (the same input tensor, the same compute
+    // buffer); only the host fill and the upload shrink: the host fills columns >= col0 and row 0's prefix (the uniform
+    // prefix row), and the upload writes the tail of every row plus row 0's prefix broadcast to every row, on the
+    // device (ggml_backend_tensor_copy reads the hint below). The device mask is byte for byte the full mask.
+    static const int tail_mode = [] { const char * e = getenv("LLAMA_KQ_MASK_TAIL"); return e ? atoi(e) : 0; }();
+
+    if (n_kv_rows == 0 && col0 > 0 && tail_mode == 2) {
+        attn_mask.rows = nullptr;
+        attn_mask.raw  = build_attn_inp_kq_mask(ctx, mctx, ubatch, cparams);
+        GGML_ASSERT(attn_mask.raw->type == GGML_TYPE_F16 && attn_mask.raw->ne[0] == (int64_t) attn_mask.n_kv &&
+                    attn_mask.raw->ne[1] == (int64_t) ubatch.n_tokens && attn_mask.raw->ne[2] == 1 && attn_mask.raw->ne[3] == 1);
+        // upload hint on the host input (a leaf: its op_params are otherwise unused); see GGML_BACKEND_MASK_TAIL_HINT
+        attn_mask.raw->op_params[14] = 0x4D4B5432;
+        attn_mask.raw->op_params[15] = (int32_t) col0;
+        attn_mask.col0      = col0;
+        attn_mask.full_tail = true;
+    } else if (n_kv_rows == 0 && col0 > 0) {
         attn_mask.rows = nullptr;
         attn_mask.raw  = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, attn_mask.n_kv - col0, ubatch.n_tokens, 1, 1);
         ggml_set_input(attn_mask.raw);

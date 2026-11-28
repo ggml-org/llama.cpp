@@ -1781,6 +1781,9 @@ struct args_set_input_attn_mask {
 
     // arc/prompt-attn (LLAMA_KQ_MASK_TAIL): mask column c is cell c + col0
     uint32_t col0;
+
+    // arc/mask-tail-mem (LLAMA_KQ_MASK_TAIL=2): elements between the starts of two mask rows (n_kv otherwise)
+    int64_t row_stride;
 };
 
 template<typename T, bool causal, bool swa, bool is_2d, bool alibi>
@@ -1842,7 +1845,7 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
             const llama_pos p1_x = is_2d ? ubatch->pos[iq + ubatch->n_tokens*2] : 0;
             const llama_pos p1_y = is_2d ? ubatch->pos[iq + ubatch->n_tokens]   : 0;
 
-            const uint64_t idst = n_kv*i;
+            const uint64_t idst = args.row_stride*i;
 
             // for tokens of the same sequence, the mask is mostly the same, so we can reuse it
             // the only cells that could change are the ones that are with similar positions as the
@@ -1858,7 +1861,7 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
                 if (seq_srct.find(seq_id) != seq_srct.end()) {
                     const uint32_t srct = seq_srct[seq_id];
 
-                    const uint64_t idst_prev = n_kv*srct;
+                    const uint64_t idst_prev = args.row_stride*srct;
 
                     std::copy(data + idst_prev, data + idst_prev + n_kv, data + idst);
 
@@ -2011,7 +2014,10 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
 
         const uint32_t n_tokens = ubatch->n_tokens;
 
-        const int64_t n_kv     = dst->ne[0];
+        // arc/mask-tail-mem (LLAMA_KQ_MASK_TAIL=2): dst is the full mask, only columns >= col0 are filled here (the
+        // upload sends those plus row 0's prefix, broadcast to every row; see ggml_backend_tensor_copy)
+        const bool    full_tail = attn_mask.full_tail && attn_mask.col0 > 0;
+        const int64_t n_kv     = dst->ne[0] - (full_tail ? (int64_t) attn_mask.col0 : 0);
         const int64_t n_stream = dst->ne[3]; // num streams in the current ubatch
 
         GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
@@ -2049,6 +2055,7 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
             /*.rows             =*/ rows,
             /*.block_uniform    =*/ attn_mask.block_uniform,
             /*.col0             =*/ attn_mask.col0,
+            /*.row_stride       =*/ dst->ne[0],
         };
 
         // arc/prompt-attn: LLAMA_MASK_TIMING=1 logs the host time of the mask fill (prompt-size ubatches)
@@ -2062,7 +2069,13 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
             GGML_ASSERT(got == attn_mask.col0 && "LLAMA_KQ_MASK_TAIL: the cells changed between graph build and set_input");
         }
 
-        if (dst->type == GGML_TYPE_F16) {
+        // arc/mask-tail-mem: row 0's prefix = the uniform prefix row (0 / -inf per column), from the same cells
+        if (full_tail) {
+            GGML_ASSERT(dst->type == GGML_TYPE_F16 && n_stream == 1 && !rows);
+            const uint32_t got = get_mask_uniform_prefix(*ubatch, attn_mask.n_kv, attn_mask.col0, (ggml_fp16_t *) dst->data, nullptr);
+            GGML_ASSERT(got == attn_mask.col0 && "LLAMA_KQ_MASK_TAIL=2: the cells changed between graph build and set_input");
+            set_input_attn_mask_impl<ggml_fp16_t>(args, (ggml_fp16_t *) dst->data + attn_mask.col0, causal_attn);
+        } else if (dst->type == GGML_TYPE_F16) {
             set_input_attn_mask_impl<ggml_fp16_t>(args, (ggml_fp16_t *) dst->data, causal_attn);
         } else {
             set_input_attn_mask_impl<float>(args, (float *) dst->data, causal_attn);

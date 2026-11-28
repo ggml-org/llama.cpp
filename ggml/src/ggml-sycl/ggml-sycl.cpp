@@ -1428,6 +1428,48 @@ static void ggml_backend_sycl_buffer_set_tensor_2d(ggml_backend_buffer_t buffer,
     const char * src = (const char *) data;
     ggml_sycl_set_device(ctx->device);
 
+    // arc/mask-tail-mem (LLAMA_KQ_MASK_TAIL=2, off otherwise): the mask tail upload writes strided rows (the tail of
+    // every mask row) and one row to every row (stride_data 0, the uniform prefix). Strided rows: packed into a staging
+    // slot, one 2-D copy per slot. One row to all: staged once into row 0, then doubled on the device (row 0 -> 1,
+    // rows 0-1 -> 2-3, ...), all on the in-order queue. Byte copies only.
+    static const bool mt2d = [] { const char * e = getenv("LLAMA_KQ_MASK_TAIL"); return e && atoi(e) == 2; }();
+    if (mt2d && n_copies > 1 && size > 0 && stride_tensor > size && size <= ctx->staging_slot_size &&
+            ggml_sycl_buffer_init_staging(ctx)) {
+        queue_ptr stream = ctx->stream;
+        char *    dst    = (char *) tensor->data + offset;
+        ggml_sycl_qsa_memo_host_write(dst, (n_copies - 1) * stride_tensor + size);
+        const size_t rows_per_slot = stride_data == 0 ? 1 : ctx->staging_slot_size / size;
+        const size_t n_stage       = stride_data == 0 ? 1 : n_copies;
+        for (size_t i0 = 0; i0 < n_stage; i0 += rows_per_slot) {
+            const size_t n    = std::min(rows_per_slot, n_stage - i0);
+            const int    slot = ctx->staging.next;
+            ctx->staging.next = (ctx->staging.next + 1) % (int) ctx->staging.submitted.size();
+            if (ctx->staging.submitted[slot]) {
+                ctx->staging.events[slot].wait_and_throw();
+            }
+            char * stage = (char *) ctx->staging.data + slot * ctx->staging_slot_size;
+            for (size_t i = 0; i < n; ++i) {
+                memcpy(stage + i * size, src + (i0 + i) * stride_data, size);
+            }
+            ctx->staging.events[slot]    = n == 1 ? stream->memcpy(dst + i0 * stride_tensor, stage, size)
+                                                  : stream->ext_oneapi_memcpy2d(dst + i0 * stride_tensor, stride_tensor, stage, size, size, n);
+            ctx->staging.submitted[slot] = true;
+        }
+        if (stride_data == 0) {
+            for (size_t done = 1; done < n_copies;) {
+                const size_t k = std::min(done, n_copies - done);
+                stream->ext_oneapi_memcpy2d(dst + done * stride_tensor, stride_tensor, dst, stride_tensor, size, k);
+                done += k;
+            }
+        }
+        static std::atomic<int> n_dbg{0};
+        if (n_dbg.fetch_add(1) < 6) {
+            fprintf(stderr, "[SYCL] LLAMA_KQ_MASK_TAIL=2: device %d 2-D write %zu rows x %zu bytes, pitch %zu, %s\n", ctx->device,
+                    n_copies, size, stride_tensor, stride_data == 0 ? "one row to all (device doubling)" : "strided rows (staged)");
+        }
+        return;
+    }
+
     if (stride_tensor != size || size > ctx->staging_slot_size || !ggml_sycl_buffer_init_staging(ctx)) {
         // dst rows not contiguous, row larger than a staging slot, or no staging: same as the generic fallback
         for (size_t i = 0; i < n_copies; ++i) {

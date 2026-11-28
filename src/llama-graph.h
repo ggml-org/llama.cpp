@@ -400,6 +400,10 @@ struct llm_attn_mask {
     // f16 row [col0] uploaded and broadcast to every token on the device; nullptr when the prefix is all visible
     ggml_tensor * pre  = nullptr;
 
+    // arc/mask-tail-mem, LLAMA_KQ_MASK_TAIL=2: raw is the full [n_kv, n_tokens] mask; set_input fills only columns
+    // >= col0 and row 0's prefix, the upload completes the rest on the device (dev and pre stay nullptr)
+    bool          full_tail = false;
+
     ggml_tensor * kq() const { return dev ? dev : raw; }
 };
 

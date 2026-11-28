@@ -896,10 +896,58 @@ ggml_backend_dev_t ggml_backend_get_device(ggml_backend_t backend) {
 
 // backend copy
 
+// arc/mask-tail-mem (28 Nov 2026), LLAMA_KQ_MASK_TAIL=2: a host attention mask [ne0, ne1] f16 with this hint in
+// op_params[14] and the first tail column col0 in op_params[15] holds valid data only in columns >= col0 of every row
+// and in row 0's columns < col0 (a prefix that is the same for every row). Its copy to a device buffer writes the
+// tail of every row and row 0's prefix to every row (set_tensor_2d with stride_data 0), so the device tensor is the
+// full mask byte for byte while only the tail and one prefix row cross the bus (when the buffer has a 2-D path).
+#define GGML_BACKEND_MASK_TAIL_HINT 0x4D4B5432
+// ggml-backend-meta.cpp: the same 2-D write to every card of a mirrored meta tensor (false: not one)
+bool ggml_backend_meta_mirrored_set_2d(struct ggml_tensor * tensor, const void * data, size_t offset, size_t size, size_t n_copies,
+                                       size_t stride_tensor, size_t stride_data);
+
+static bool ggml_backend_mask_tail_copy(const struct ggml_tensor * src, struct ggml_tensor * dst) {
+    if (src->op != GGML_OP_NONE || src->op_params[14] != GGML_BACKEND_MASK_TAIL_HINT || src->type != GGML_TYPE_F16 ||
+        ggml_backend_buffer_is_host(dst->buffer) || !ggml_is_contiguous(src) || !ggml_is_contiguous(dst) ||
+        src->ne[2] != 1 || src->ne[3] != 1) {
+        return false;
+    }
+    const int64_t col0 = src->op_params[15];
+    if (col0 <= 0 || col0 >= src->ne[0]) {
+        return false;
+    }
+    const size_t es   = ggml_element_size(src);
+    const size_t nb1  = src->nb[1];
+    const size_t nrow = (size_t) src->ne[1];
+    {
+        static int n_dbg = 0;
+        if (n_dbg++ < 4 || (getenv("LLAMA_KQ_MASK_TAIL_LOG") && n_dbg < 2000)) {
+            fprintf(stderr, "[backend] LLAMA_KQ_MASK_TAIL=2 upload: %lld x %lld mask, tail from column %lld (%.2f MB of %.2f MB), prefix row broadcast to %s
+",
+                    (long long) src->ne[0], (long long) src->ne[1], (long long) col0,
+                    (double) (src->ne[0] - col0) * es * nrow / 1e6, (double) ggml_nbytes(src) / 1e6, ggml_backend_buffer_name(dst->buffer));
+        }
+    }
+    // tail of every row, then row 0's prefix to every row (disjoint bytes; each card's writes are queued in order)
+    const char * tail = (const char *) src->data + col0*es;
+    const size_t tsz  = (src->ne[0] - col0)*es;
+    if (!ggml_backend_meta_mirrored_set_2d(dst, tail, col0*es, tsz, nrow, nb1, nb1)) {
+        ggml_backend_tensor_set_2d(dst, tail, col0*es, tsz, nrow, nb1, nb1);
+    }
+    if (!ggml_backend_meta_mirrored_set_2d(dst, src->data, 0, col0*es, nrow, nb1, 0)) {
+        ggml_backend_tensor_set_2d(dst, src->data, 0, col0*es, nrow, nb1, 0);
+    }
+    return true;
+}
+
 void ggml_backend_tensor_copy(const struct ggml_tensor * src, struct ggml_tensor * dst) {
     GGML_ASSERT(ggml_are_same_layout(src, dst) && "cannot copy tensors with different layouts");
 
     if (src == dst) {
+        return;
+    }
+
+    if (ggml_backend_buffer_is_host(src->buffer) && ggml_backend_mask_tail_copy(src, dst)) {
         return;
     }
 
