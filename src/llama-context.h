@@ -14,6 +14,7 @@
 
 #include <array>
 #include <map>
+#include <unordered_set>
 #include <vector>
 
 struct llama_model;
@@ -425,6 +426,9 @@ private:
     };
 
     copy_experts_info copy_experts;
+
+    // expert weights read by more than one MUL_MAT_ID node of the current graph, sched_copy_experts copies all their experts
+    std::unordered_set<const ggml_tensor *> experts_shared;
 
     // graph reallocations during inference where the backend assignments did not change, split by whether the
     // graph size is the same as the previously scheduled one (unexpected) or different

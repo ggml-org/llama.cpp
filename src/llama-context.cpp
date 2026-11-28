@@ -1861,6 +1861,18 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             return nullptr;
         }
 
+        // find the expert weights read by several nodes before the scheduler replaces them with device copies
+        {
+            experts_shared.clear();
+            std::unordered_set<const ggml_tensor *> seen;
+            for (int i = 0; i < ggml_graph_n_nodes(gf); i++) {
+                const ggml_tensor * node = ggml_graph_node(gf, i);
+                if (node->op == GGML_OP_MUL_MAT_ID && !seen.insert(node->src[0]).second) {
+                    experts_shared.insert(node->src[0]);
+                }
+            }
+        }
+
         if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
             LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
             ret = GGML_STATUS_ALLOC_FAILED;
@@ -3161,9 +3173,8 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         return false;
     }
 
-    // Later loop passes can select different experts from the same device copy.
-    // TODO: copy only the experts needed by each pass (see #32807 and #32809).
-    if (lctx->model.arch == LLM_ARCH_INKLING2_LOOP) {
+    // other nodes read the same device copy later (e.g. a looped layer) and can select other experts
+    if (lctx->experts_shared.count(src) > 0) {
         return false;
     }
 
