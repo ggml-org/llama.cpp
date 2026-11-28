@@ -2340,6 +2340,14 @@ int main(int argc, char ** argv) {
         return 0;
     }
 
+    if (params.dkl_probe && params.in_files.size() == 1) {
+        common_imatrix loaded;
+        if (common_imatrix_load(params.in_files[0], loaded) && loaded.chunk_size > 0 && loaded.chunk_size != params.n_ctx) {
+            LOG_INF("%s: using chunk size of %s, %d tokens\n", __func__, params.in_files[0].c_str(), loaded.chunk_size);
+            params.n_ctx = loaded.chunk_size;
+        }
+    }
+
     const int32_t n_ctx = params.n_ctx;
 
     if (n_ctx <= 0) {
