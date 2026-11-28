@@ -235,7 +235,7 @@ static void llama_tensor_dequantize_impl(ggml_type type,
     const int nthread
 ) {
     const ggml_type_traits * qtype = ggml_get_type_traits(type);
-    if (ggml_is_quantized(type) || type == GGML_TYPE_F8_E4M3) {
+    if (ggml_is_quantized(type) || ggml_needs_scale(type)) {
         if (qtype->to_float == nullptr) {
             throw std::runtime_error(format("type %s unsupported for integer quantization: no dequantization available", ggml_type_name(type)));
         }
@@ -246,7 +246,7 @@ static void llama_tensor_dequantize_impl(ggml_type type,
     if (nthread < 2) {
         if (type == GGML_TYPE_F16) { ggml_fp16_to_fp32_row((const ggml_fp16_t *)data, f32_output, nelements); }
         else if (type == GGML_TYPE_BF16) { ggml_bf16_to_fp32_row((const ggml_bf16_t *)data, f32_output, nelements); }
-        else if (ggml_is_quantized(type) || type == GGML_TYPE_F8_E4M3) { qtype->to_float(data, f32_output, nelements); }
+        else if (ggml_is_quantized(type) || ggml_needs_scale(type)) { qtype->to_float(data, f32_output, nelements); }
         else { GGML_ABORT("fatal error"); }
 
         return;
@@ -310,6 +310,13 @@ static bool tensor_allows_quantization(const llama_model_quantize_params * param
     // Engram gate is an elementwise weight (ggml_mul), not a matmul operand
     quantize &= name.find("engram_gate.weight") == std::string::npos;
 
+    // hy_v4_flash: these are ggml_add operands
+    if (arch == LLM_ARCH_HY_V4_FLASH) {
+        quantize &= name.find("engram_kv_b.weight")            == std::string::npos;
+        quantize &= name.find("engram_hc_scale.weight")        == std::string::npos;
+        quantize &= name.find("indexer_compressor_ape.weight") == std::string::npos;
+    }
+
     // these are very small (e.g. 4x4)
     quantize &= name.find("altup")  == std::string::npos;
     quantize &= name.find("laurel") == std::string::npos;
@@ -324,12 +331,13 @@ static bool tensor_allows_quantization(const llama_model_quantize_params * param
         quantize &= name.find("mudd_")               == std::string::npos;
     }
 
-    // inkling2: short conv kernels, clip scales, residual mix queries and the relative bias projection
-    if (arch == LLM_ARCH_INKLING2) {
+    // inkling2: short conv kernels, clip scales, residual mix queries, the relative bias projection and the loop tensors
+    if (arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP) {
         quantize &= name.find("_conv.weight")         == std::string::npos;
         quantize &= name.find("_clip.weight")         == std::string::npos;
         quantize &= name.find("_res_query.weight")    == std::string::npos;
         quantize &= name.find("attn_rel_bias.weight") == std::string::npos;
+        quantize &= name.find(".loop_")               == std::string::npos;
     }
 
     // zaya1: the top-1 router and the grouped conv kernels stay F32
@@ -397,6 +405,15 @@ static bool tensor_allows_quantization(const llama_model_quantize_params * param
     // (the 1D hc_*_base / hc_*_scale tensors are already excluded by the n_dims < 2 rule)
     if (arch == LLM_ARCH_XING4_0) {
         quantize &= name.find("hc_") == std::string::npos;
+    }
+
+    // raon1_mini: mHC selectors and small RDA gate projections
+    if (arch == LLM_ARCH_RAON1_MINI) {
+        quantize &= name.find("hc_")             == std::string::npos;
+        quantize &= name.find("ssm_f_a.weight")  == std::string::npos;
+        quantize &= name.find("ssm_f_b.weight")  == std::string::npos;
+        quantize &= name.find("ssm_beta.weight") == std::string::npos;
+        quantize &= name.find("ssm_rda.weight")  == std::string::npos;
     }
 
     // the decision head of vllm-decision2 is small and computed in F32
@@ -505,6 +522,10 @@ static ggml_type tensor_type_fallback(quantize_state_impl & qs, const ggml_tenso
     return fallback_type;
 }
 
+static double bits_per_weight(ggml_type t) {
+    return 8.0 * ggml_type_size(t) / ggml_blck_size(t);
+}
+
 // select the target tensor type based on tensor category, ftype, and model arch
 static ggml_type llama_tensor_get_type_impl(quantize_state_impl & qs, ggml_type new_type, const ggml_tensor * tensor, llama_ftype ftype, tensor_category category) {
     const std::string name = ggml_get_name(tensor);
@@ -543,11 +564,19 @@ static ggml_type llama_tensor_get_type_impl(quantize_state_impl & qs, ggml_type 
         }
     }
 
+    // raon1_mini: at Q6_K and Q8_0, where the floors below do not apply, keep the MLA latent projections at source precision:
+    // quantizing them costs +5.8% mean KL in Q8_0 for 44 MB. --pure and --tensor-type bypass this, as for the floors
+    if (arch == LLM_ARCH_RAON1_MINI && (ftype == LLAMA_FTYPE_MOSTLY_Q6_K || ftype == LLAMA_FTYPE_MOSTLY_Q8_0) && (
+        name.find("attn_kv_a_mqa.weight") != std::string::npos ||
+        name.find("attn_k_b.weight")      != std::string::npos ||
+        name.find("attn_v_b.weight")      != std::string::npos)) {
+        return tensor->type;
+    }
+
     // bumping to q8_0 is preferred since these tensors are not really big
     // TODO: nemotron 3 super shares ffn_latent and afmoe, bailingmoe3, dots3note, hy-v4, kimi-k3 and laguna share attn_gate.
     //       Widening the guard is likely a win there too, but it changes their files, so it wants a perplexity comparison per architecture first.
     if (arch == LLM_ARCH_MUSE_SPARK && (category == TENSOR_CATEGORY_FFN_LATENT || category == TENSOR_CATEGORY_ATTENTION_GATE)) {
-        auto bits_per_weight = [](ggml_type t) { return 8.0 * ggml_type_size(t) / ggml_blck_size(t); };
         if (ggml_is_quantized(new_type) && bits_per_weight(new_type) < bits_per_weight(GGML_TYPE_Q8_0)) { new_type = GGML_TYPE_Q8_0; }
     }
 
@@ -729,6 +758,34 @@ static ggml_type llama_tensor_get_type_impl(quantize_state_impl & qs, ggml_type 
         ++qs.i_ffn_up;
     }
 
+    // raon1_mini: the dense attention projections and the shared expert carry most of the low-bit loss, attn_output and attn_gate most of all
+    // only raise to a floor, after the counters above are updated, so the rest of the mixture does not change
+    if (arch == LLM_ARCH_RAON1_MINI && ggml_is_quantized(new_type)) {
+        const bool k_4_5 = ftype == LLAMA_FTYPE_MOSTLY_Q4_K_S || ftype == LLAMA_FTYPE_MOSTLY_Q4_K_M ||
+                           ftype == LLAMA_FTYPE_MOSTLY_Q5_K_S || ftype == LLAMA_FTYPE_MOSTLY_Q5_K_M;
+        // IQ4_XS/NL and the 1-3 bit K and IQ mixtures (not Q2_0, TQ1_0, TQ2_0 or Q1_0)
+        const bool low   = ftype == LLAMA_FTYPE_MOSTLY_IQ4_XS  || ftype == LLAMA_FTYPE_MOSTLY_IQ4_NL ||
+                           ftype == LLAMA_FTYPE_MOSTLY_Q3_K_S  || ftype == LLAMA_FTYPE_MOSTLY_Q3_K_M || ftype == LLAMA_FTYPE_MOSTLY_Q3_K_L ||
+                           ftype == LLAMA_FTYPE_MOSTLY_IQ3_XXS || ftype == LLAMA_FTYPE_MOSTLY_IQ3_XS || ftype == LLAMA_FTYPE_MOSTLY_IQ3_S  ||
+                           ftype == LLAMA_FTYPE_MOSTLY_IQ3_M   || ftype == LLAMA_FTYPE_MOSTLY_Q2_K   || ftype == LLAMA_FTYPE_MOSTLY_Q2_K_S ||
+                           ftype == LLAMA_FTYPE_MOSTLY_IQ2_XXS || ftype == LLAMA_FTYPE_MOSTLY_IQ2_XS || ftype == LLAMA_FTYPE_MOSTLY_IQ2_S  ||
+                           ftype == LLAMA_FTYPE_MOSTLY_IQ2_M   || ftype == LLAMA_FTYPE_MOSTLY_IQ1_S  || ftype == LLAMA_FTYPE_MOSTLY_IQ1_M;
+        ggml_type floor_type = GGML_TYPE_COUNT;
+        if (category == TENSOR_CATEGORY_ATTENTION_OUTPUT || category == TENSOR_CATEGORY_ATTENTION_GATE) {
+            floor_type = k_4_5 ? GGML_TYPE_Q8_0 : low ? GGML_TYPE_Q6_K : GGML_TYPE_COUNT;
+        } else if (name.find("attn_q_a.weight") != std::string::npos || name.find("attn_q_b.weight")      != std::string::npos ||
+                   name.find("attn_k_b.weight") != std::string::npos || name.find("attn_kv_a_mqa.weight") != std::string::npos ||
+                   name.find("attn_v_b.weight") != std::string::npos || name.find("_shexp.weight")        != std::string::npos) {
+            floor_type = k_4_5 || low ? GGML_TYPE_Q6_K : GGML_TYPE_COUNT;
+        } else if (category == TENSOR_CATEGORY_ATTENTION_Q || category == TENSOR_CATEGORY_ATTENTION_K ||
+                   category == TENSOR_CATEGORY_ATTENTION_V || name.find("ssm_g.weight") != std::string::npos) {
+            floor_type = k_4_5 ? GGML_TYPE_Q6_K : GGML_TYPE_COUNT;
+        }
+        if (floor_type != GGML_TYPE_COUNT && bits_per_weight(new_type) < bits_per_weight(floor_type)) {
+            new_type = floor_type;
+        }
+    }
+
     return new_type;
 }
 
@@ -899,7 +956,7 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
     };
 
     // Quantization types
-    constexpr ggml_type quant_types[] = {
+    static constexpr ggml_type quant_types[] = {
         GGML_TYPE_IQ1_S,
         GGML_TYPE_IQ1_M,
         GGML_TYPE_IQ2_XXS,
@@ -923,17 +980,17 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
         GGML_TYPE_BF16,
     };
 
-    constexpr double EPS = 1e-12;
-    constexpr double INF = std::numeric_limits<double>::infinity();
-    constexpr uint64_t BPW_STATE_MAGIC = 0x4250572d5632;    // "BPW-V2"
-    constexpr uint64_t PROBE_STATE_MAGIC = 0x444B4C2D5631;  // "DKL-V1"
-    constexpr uint64_t HASH_MAGIC = 0xeabada55cafed00d;
-    constexpr float ffn_down_boost = 6.0f;
-    constexpr float output_boost = 3.0f;
-    constexpr float tied_embd_boost = 2.5f;
-    constexpr float attn_v_boost = 1.25f;
-    constexpr float boost_taper = 2.2f; // boost starves other tensors below 2.2 bpw
-    constexpr double downward_threshold = 0.08; // potential gains smaller than 8% are not trusted
+    static constexpr double EPS = 1e-12;
+    static constexpr double INF = std::numeric_limits<double>::infinity();
+    static constexpr uint64_t BPW_STATE_MAGIC = 0x4250572d5632;    // "BPW-V2"
+    static constexpr uint64_t PROBE_STATE_MAGIC = 0x444B4C2D5631;  // "DKL-V1"
+    static constexpr uint64_t HASH_MAGIC = 0xeabada55cafed00d;
+    static constexpr float ffn_down_boost = 6.0f;
+    static constexpr float output_boost = 3.0f;
+    static constexpr float tied_embd_boost = 2.5f;
+    static constexpr float attn_v_boost = 1.25f;
+    static constexpr float boost_taper = 2.2f; // boost starves other tensors below 2.2 bpw
+    static constexpr double downward_threshold = 0.08; // potential gains smaller than 8% are not trusted
     const char * func = __func__;
 
     // --target-exclude must leave at least one quant type in the pool
@@ -3532,6 +3589,11 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
             metadata[i].target_type = tensor_type_fallback(qs, tensor, GGML_TYPE_Q4_0);
             LLAMA_LOG_INFO("%s: unused tensor (%s shares an earlier layer's kv cache) - converting to %s\n",
                 __func__, metadata[i].name.c_str(), ggml_type_name(metadata[i].target_type));
+        }
+
+        if (metadata[i].target_type != tensor->type && ggml_needs_scale(metadata[i].target_type)) {
+            throw std::runtime_error(format("cannot quantize %s to %s: this type needs a weight scale that llama-quantize does not compute",
+                metadata[i].name.c_str(), ggml_type_name(metadata[i].target_type)));
         }
 
         metadata[i].requires_imatrix = tensor_requires_imatrix(tensor->name, metadata[i].target_type, ftype);
