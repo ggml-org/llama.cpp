@@ -922,8 +922,7 @@ static bool ggml_backend_mask_tail_copy(const struct ggml_tensor * src, struct g
     {
         static int n_dbg = 0;
         if (n_dbg++ < 4 || (getenv("LLAMA_KQ_MASK_TAIL_LOG") && n_dbg < 2000)) {
-            fprintf(stderr, "[backend] LLAMA_KQ_MASK_TAIL=2 upload: %lld x %lld mask, tail from column %lld (%.2f MB of %.2f MB), prefix row broadcast to %s
-",
+            fprintf(stderr, "[backend] LLAMA_KQ_MASK_TAIL=2 upload: %lld x %lld mask, tail from column %lld (%.2f MB of %.2f MB), prefix row broadcast to %s\n",
                     (long long) src->ne[0], (long long) src->ne[1], (long long) col0,
                     (double) (src->ne[0] - col0) * es * nrow / 1e6, (double) ggml_nbytes(src) / 1e6, ggml_backend_buffer_name(dst->buffer));
         }
