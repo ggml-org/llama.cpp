@@ -2177,6 +2177,72 @@ static webgpu_encoded_op ggml_webgpu_mul_mat_id(webgpu_context & ctx,
     return ggml_backend_webgpu_build_multi(ctx, dispatches);
 }
 
+static webgpu_encoded_op ggml_webgpu_mul_mat_scale(webgpu_context & ctx, ggml_tensor * dst) {
+    ggml_tensor *       scale = const_cast<ggml_tensor *>(ggml_get_src_scale(dst, 0));
+    const ggml_tensor * src0  = dst->src[0];
+    ggml_tensor *       ids   = dst->op == GGML_OP_MUL_MAT_ID ? dst->src[2] : nullptr;
+
+    GGML_ASSERT(scale->type == GGML_TYPE_F32);
+    GGML_ASSERT(dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous_rows(dst));
+
+    const bool per_channel_expert = ids && scale->ne[0] == dst->ne[0] && scale->ne[1] == src0->ne[2];
+    const bool per_expert         = ids && (ggml_nelements(scale) == src0->ne[2] || per_channel_expert);
+    const bool per_channel = per_expert ? per_channel_expert : scale->ne[0] == dst->ne[0] && ggml_nelements(scale) > 1;
+
+    ggml_webgpu_shader_lib_context shader_lib_ctx = {};
+    shader_lib_ctx.max_wg_size = ctx->global_ctx->capabilities.limits.maxComputeInvocationsPerWorkgroup;
+
+    webgpu_pipeline pipeline = ctx->shader_lib->get_mul_mat_scale_pipeline(shader_lib_ctx, per_expert);
+
+    const size_t   s_ts   = ggml_type_size(scale->type);
+    const uint32_t n_rows = (uint32_t) (dst->ne[1] * dst->ne[2] * dst->ne[3]);
+
+    std::vector<uint32_t> params = {
+        (uint32_t) (ggml_webgpu_tensor_misalignment(ctx, scale) / s_ts),
+        per_expert ? (uint32_t) (ggml_webgpu_tensor_misalignment(ctx, ids) / ggml_type_size(ids->type)) : 0,
+        (uint32_t) (ggml_webgpu_tensor_misalignment(ctx, dst) / ggml_type_size(dst->type)),
+        per_channel ? (uint32_t) (scale->nb[0] / s_ts) : 0,
+        per_expert ? (uint32_t) ((per_channel_expert ? scale->nb[1] : scale->nb[0]) / s_ts) : 0,
+        per_expert ? (uint32_t) (ids->nb[0] / ggml_type_size(ids->type)) : 0,
+        per_expert ? (uint32_t) (ids->nb[1] / ggml_type_size(ids->type)) : 0,
+        (uint32_t) (dst->nb[1] / ggml_type_size(dst->type)),
+        (uint32_t) (dst->nb[2] / ggml_type_size(dst->type)),
+        (uint32_t) (dst->nb[3] / ggml_type_size(dst->type)),
+        (uint32_t) dst->ne[0],
+        (uint32_t) dst->ne[1],
+        (uint32_t) dst->ne[2],
+        n_rows,
+    };
+
+    std::vector<wgpu::BindGroupEntry> entries;
+    entries.push_back(ggml_webgpu_make_tensor_bind_group_entry(ctx, 0, scale));
+    if (per_expert) {
+        entries.push_back(ggml_webgpu_make_tensor_bind_group_entry(ctx, 1, ids));
+    }
+    entries.push_back(ggml_webgpu_make_tensor_bind_group_entry(ctx, entries.size(), dst));
+
+    uint32_t wg_x = 1;
+    uint32_t wg_y = 1;
+    compute_2d_workgroups(n_rows, ctx->global_ctx->capabilities.limits.maxComputeWorkgroupsPerDimension, wg_x, wg_y);
+
+    return ggml_backend_webgpu_build(ctx, pipeline, params, entries, wg_x, wg_y);
+}
+
+static webgpu_encoded_op ggml_webgpu_apply_mul_mat_scale(webgpu_context &  ctx,
+                                                         ggml_tensor *     dst,
+                                                         webgpu_encoded_op op) {
+    if (ggml_get_src_scale(dst, 0) == nullptr) {
+        return op;
+    }
+    webgpu_encoded_op scale_op = ggml_webgpu_mul_mat_scale(ctx, dst);
+    op.num_kernels += scale_op.num_kernels;
+#ifdef GGML_WEBGPU_GPU_PROFILE
+    op.pipeline_names.insert(op.pipeline_names.end(), scale_op.pipeline_names.begin(), scale_op.pipeline_names.end());
+#endif
+    return op;
+}
+
 struct ggml_webgpu_flash_attn_op {
     ggml_webgpu_shader_lib_context    shader_lib_ctx = {};
     std::vector<uint32_t>             params;
@@ -3788,9 +3854,9 @@ static std::optional<webgpu_encoded_op> ggml_webgpu_encode(webgpu_context ctx,
         case GGML_OP_GET_ROWS:
             return ggml_webgpu_get_rows(ctx, src0, src1, node);
         case GGML_OP_MUL_MAT:
-            return ggml_webgpu_mul_mat(ctx, src0, src1, node);
+            return ggml_webgpu_apply_mul_mat_scale(ctx, node, ggml_webgpu_mul_mat(ctx, src0, src1, node));
         case GGML_OP_MUL_MAT_ID:
-            return ggml_webgpu_mul_mat_id(ctx, src0, src1, src2, node);
+            return ggml_webgpu_apply_mul_mat_scale(ctx, node, ggml_webgpu_mul_mat_id(ctx, src0, src1, src2, node));
         case GGML_OP_FLASH_ATTN_EXT:
             return ggml_webgpu_flash_attn(ctx, src0, src1, src2, node->src[3], node->src[4], node);
         case GGML_OP_ADD:
@@ -5053,10 +5119,6 @@ static bool ggml_backend_webgpu_device_supports_op(ggml_backend_dev_t dev, const
     ggml_tensor * src0 = op->src[0];
     ggml_tensor * src1 = op->src[1];
     ggml_tensor * src2 = op->src[2];
-
-    if (ggml_get_src_scale(op, 0)) {
-        return false;
-    }
 
     // on smaller devices (or CI), tensors may be larger than the max storage buffer size
     if (ggml_nbytes(op) > ctx->webgpu_global_ctx->capabilities.limits.maxStorageBufferBindingSize ||
