@@ -510,8 +510,10 @@ struct sdpa_partition {
 };
 #endif
 
+struct ggml_sycl_q8c;  // arc/decode-kernels: GGML_SYCL_Q8_CACHE state of one context (ggml-sycl.cpp)
 struct ggml_backend_sycl_context {
     int device;
+    std::shared_ptr<ggml_sycl_q8c> q8c;  // GGML_SYCL_Q8_CACHE (null when off)
     std::string name;
     optimize_feature opt_feature;
 

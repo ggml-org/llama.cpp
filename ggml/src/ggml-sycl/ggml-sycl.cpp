@@ -4402,6 +4402,122 @@ static void ggml_sycl_set_peer_access(const int n_tokens, [[maybe_unused]] int m
     peer_access_enabled = enable_peer_access;
 }
 
+// GGML_SYCL_Q8_CACHE=<N> (arc/decode-kernels, 28 Nov 2026; off by default / 0 = off): a MUL_MAT whose input (src1) has at
+// most N rows (tokens) reuses the q8_1 copy of that input that an earlier MUL_MAT of the same graph made, instead of
+// quantizing it again (qkv / z / alpha / beta, q / k / v, gate / up read one normed input each). The q8_1 bytes are a
+// pure function of (input bytes, ne10, rows, padded row size, layout), so a reuse is bit-identical as long as the input
+// bytes did not change in between. Correctness rules:
+//  - the cache lives in the backend context (one per card and model context) and only inside ONE call of
+//    graph_compute_impl: emptied when the call starts and when it ends (nothing survives into the next graph, where
+//    buffers are reused and the combine rewrites tensors);
+//  - an entry is keyed by the input's data address, byte size, ne10, rows, padded row size and q8_1 layout (reordered
+//    SoA or plain), and remembers the graph node index of the matmul that made it;
+//  - a hit is accepted only if no node of this graph between that node and the current one (executed or fused, views /
+//    no-ops / not-computed nodes excepted) has an output range overlapping the input's bytes; otherwise the entry is
+//    dropped and the input quantized again;
+//  - only matmuls that ARE the node the graph loop is at (or a column slice of it) take part: a matmul run from inside
+//    another op's fusion is bypassed; graphs with QSA memos / pools (which write outside node outputs) are bypassed;
+//  - only an on-device, contiguous, non-split input (the decode path); entries hold their pool buffer until the end of
+//    the graph call (in-order queue: the buffer is reused only by later kernels, as for every pool allocation).
+// Counters every 200,000 lookups: "[sycl] GGML_SYCL_Q8_CACHE: ... hits, ... quantized, ... bypassed".
+static int ggml_sycl_q8c_max_rows() {
+    static const int v = [] { const char * e = getenv("GGML_SYCL_Q8_CACHE"); return e ? std::max(0, atoi(e)) : 0; }();
+    return v;
+}
+struct ggml_sycl_q8c_entry {
+    std::unique_ptr<ggml_sycl_pool_alloc<char>> buf;
+    const char * src       = nullptr;
+    size_t       src_bytes = 0;
+    int64_t      ne10 = 0, nrows1 = 0, padded = 0;
+    int          fmt  = 0;
+    int          node = -1;
+};
+struct ggml_sycl_q8c {
+    const ggml_cgraph * graph = nullptr;
+    int                 node  = -1;
+    bool                on    = false;
+    ggml_sycl_q8c_entry e[4];
+    int                 next = 0;
+    void reset() {
+        for (auto & x : e) {
+            x = ggml_sycl_q8c_entry();
+        }
+        next  = 0;
+        graph = nullptr;
+        node  = -1;
+        on    = false;
+    }
+};
+static std::atomic<uint64_t> g_q8c_hits{0}, g_q8c_miss{0}, g_q8c_bypass{0}, g_q8c_stale{0};
+static void ggml_sycl_q8c_count(std::atomic<uint64_t> & c) {
+    c.fetch_add(1, std::memory_order_relaxed);
+    const uint64_t h = g_q8c_hits.load(std::memory_order_relaxed), m = g_q8c_miss.load(std::memory_order_relaxed),
+                   b = g_q8c_bypass.load(std::memory_order_relaxed);
+    if ((h + m + b) % 200000 == 0) {
+        fprintf(stderr, "[sycl] GGML_SYCL_Q8_CACHE: %llu hits, %llu quantized, %llu bypassed, %llu dropped as stale\n",
+                (unsigned long long) h, (unsigned long long) m, (unsigned long long) b,
+                (unsigned long long) g_q8c_stale.load(std::memory_order_relaxed));
+    }
+}
+static bool ggml_sycl_q8c_noop(const ggml_tensor * t) {
+    return t->op == GGML_OP_NONE || t->op == GGML_OP_VIEW || t->op == GGML_OP_RESHAPE || t->op == GGML_OP_PERMUTE ||
+           t->op == GGML_OP_TRANSPOSE || (t->flags & GGML_TENSOR_FLAG_COMPUTE) == 0;
+}
+// returns the cached q8_1 copy (hit), or sets *slot to a fresh entry to quantize into (miss), or neither (bypass)
+static char * ggml_sycl_q8c_lookup(ggml_backend_sycl_context & ctx, const ggml_tensor * src1, const ggml_tensor * dst,
+                                   int64_t ne10, int64_t nrows1, int64_t padded, int fmt, ggml_sycl_q8c_entry ** slot) {
+    *slot = nullptr;
+    if (!ctx.q8c || !ctx.q8c->on || ctx.q8c->graph == nullptr) {
+        return nullptr;
+    }
+    ggml_sycl_q8c & c   = *ctx.q8c;
+    const int       cur = c.node;
+    if (fmt == 0 || nrows1 > ggml_sycl_q8c_max_rows() || cur < 0 || cur >= c.graph->n_nodes) {
+        ggml_sycl_q8c_count(g_q8c_bypass);
+        return nullptr;
+    }
+    const ggml_tensor * nd = c.graph->nodes[cur];
+    const char *        d0 = (const char *) nd->data;
+    const char *        dd = (const char *) dst->data;
+    if (nd->op != GGML_OP_MUL_MAT || d0 == nullptr || dd < d0 || dd + ggml_nbytes(dst) > d0 + ggml_nbytes(nd)) {
+        ggml_sycl_q8c_count(g_q8c_bypass);
+        return nullptr;
+    }
+    const char * s  = (const char *) src1->data;
+    const size_t sb = ggml_nbytes(src1);
+    for (auto & x : c.e) {
+        if (!x.buf || x.src != s || x.src_bytes != sb || x.ne10 != ne10 || x.nrows1 != nrows1 || x.padded != padded ||
+            x.fmt != fmt) {
+            continue;
+        }
+        bool clean = x.node >= 0 && x.node < cur;
+        for (int j = x.node + 1; clean && j < cur; ++j) {
+            const ggml_tensor * n = c.graph->nodes[j];
+            if (ggml_sycl_q8c_noop(n) || n->data == nullptr) {
+                continue;
+            }
+            const char * w0 = (const char *) n->data;
+            const char * w1 = w0 + ggml_nbytes(n);
+            if (w0 < s + sb && s < w1) {
+                clean = false;
+            }
+        }
+        if (clean) {
+            ggml_sycl_q8c_count(g_q8c_hits);
+            return x.buf->get();
+        }
+        x = ggml_sycl_q8c_entry();
+        g_q8c_stale.fetch_add(1, std::memory_order_relaxed);
+    }
+    ggml_sycl_q8c_entry & x = c.e[c.next];
+    c.next                  = (c.next + 1) % 4;
+    x                       = ggml_sycl_q8c_entry();
+    x.src = s; x.src_bytes = sb; x.ne10 = ne10; x.nrows1 = nrows1; x.padded = padded; x.fmt = fmt; x.node = cur;
+    *slot = &x;
+    ggml_sycl_q8c_count(g_q8c_miss);
+    return nullptr;
+}
+
 template <template <int> typename quantize_f>
 static void ggml_sycl_op_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor *src0,
                                  const ggml_tensor *src1, ggml_tensor *dst,
@@ -4527,9 +4643,24 @@ static void ggml_sycl_op_mul_mat(ggml_backend_sycl_context & ctx, const ggml_ten
         }
 
         if constexpr(quantize_enabled) {
-            dev[i].src1_ddq = dev[i].src1_ddq_alloc.alloc(ctx.pool(i), nrows1*src1_padded_col_size*q8_1_ts/q8_1_bs);
+            // GGML_SYCL_Q8_CACHE (off by default): reuse this graph's q8_1 copy of the same unchanged input
+            constexpr int q8c_fmt = std::is_same_v<quantize_f<QK8_1 / WARP_SIZE>, quantize_and_reorder_q8_1_soa<QK8_1 / WARP_SIZE>> ? 1 :
+                                    std::is_same_v<quantize_f<QK8_1 / WARP_SIZE>, quantize_q8_1<QK8_1 / WARP_SIZE>> ? 2 : 0;
+            ggml_sycl_q8c_entry * q8c_slot = nullptr;
+            char *                q8c_hit  = nullptr;
+            if (ggml_sycl_q8c_max_rows() > 0 && !split && src1_on_device && src1_is_contiguous) {
+                q8c_hit = ggml_sycl_q8c_lookup(ctx, src1, dst, ne10, nrows1, src1_padded_col_size, q8c_fmt, &q8c_slot);
+            }
+            if (q8c_hit != nullptr) {
+                dev[i].src1_ddq = q8c_hit;
+            } else if (q8c_slot != nullptr) {
+                q8c_slot->buf.reset(new ggml_sycl_pool_alloc<char>());
+                dev[i].src1_ddq = q8c_slot->buf->alloc(ctx.pool(i), nrows1*src1_padded_col_size*q8_1_ts/q8_1_bs);
+            } else {
+                dev[i].src1_ddq = dev[i].src1_ddq_alloc.alloc(ctx.pool(i), nrows1*src1_padded_col_size*q8_1_ts/q8_1_bs);
+            }
 
-            if (src1_on_device && src1_is_contiguous) {
+            if (src1_on_device && src1_is_contiguous && q8c_hit == nullptr) {
                 scope_op_debug_print scope_dbg_print(__func__, "/quantize_row_q8_1_sycl", dst,
                                                      /*num_src=*/2, " : converting src1 to Q8_1");
                 try {
@@ -10901,6 +11032,23 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
     std::vector<std::pair<ggml_tensor *, void *>>                 qsa_restore;
     ggml_sycl_find_qsa_memos(cgraph, qsa_skip, qsa_memos);
     ggml_sycl_find_qsa_pools(cgraph, qsa_skip, qsa_pools);
+    // GGML_SYCL_Q8_CACHE: one cache per graph call (see ggml_sycl_q8c_lookup)
+    if (ggml_sycl_q8c_max_rows() > 0) {
+        if (!sycl_ctx->q8c) {
+            sycl_ctx->q8c = std::make_shared<ggml_sycl_q8c>();
+        }
+        sycl_ctx->q8c->reset();
+        sycl_ctx->q8c->graph = cgraph;
+        sycl_ctx->q8c->on    = qsa_memos.empty() && qsa_pools.empty();
+    }
+    struct q8c_end_t {
+        ggml_backend_sycl_context * c;
+        ~q8c_end_t() {
+            if (c->q8c) {
+                c->q8c->reset();
+            }
+        }
+    } q8c_end{ sycl_ctx };
     // GGML_SYCL_DUMP_GRAPH=1 (debug): print the first decode-sized graph of more than 200 nodes once
     {
         static const bool dump = getenv("GGML_SYCL_DUMP_GRAPH") != nullptr;
@@ -10987,6 +11135,9 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
     } p2p_pending_guard{ sycl_ctx };
     for (int i = 0; i < cgraph->n_nodes; i++) {
         ggml_tensor * node = cgraph->nodes[i];
+        if (sycl_ctx->q8c) {
+            sycl_ctx->q8c->node = i;  // GGML_SYCL_Q8_CACHE: the node the loop is at
+        }
         if (!p2p_pending_guard.checked && !ggml_sycl_is_view_or_noop(node) && (node->flags & GGML_TENSOR_FLAG_COMPUTE) != 0) {
             p2p_pending_guard.checked = true;
             if (g_sycl_p2p_pending_n.load(std::memory_order_acquire) > 0) {
