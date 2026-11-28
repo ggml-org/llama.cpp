@@ -965,8 +965,10 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
         GGML_TYPE_IQ2_XXS,
         GGML_TYPE_IQ2_XS,
         GGML_TYPE_IQ2_S,
+        GGML_TYPE_IQ2_NL,
         GGML_TYPE_IQ3_XXS,
         GGML_TYPE_IQ3_S,
+        GGML_TYPE_IQ3_NL,
         GGML_TYPE_IQ4_XS,
         GGML_TYPE_IQ4_NL,
         GGML_TYPE_Q2_K,
@@ -1036,8 +1038,10 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
             case GGML_TYPE_IQ2_XXS:
             case GGML_TYPE_IQ2_XS:
             case GGML_TYPE_IQ2_S:
+            case GGML_TYPE_IQ2_NL:
             case GGML_TYPE_IQ3_XXS:
             case GGML_TYPE_IQ3_S:
+            case GGML_TYPE_IQ3_NL:
             case GGML_TYPE_IQ4_NL:
             case GGML_TYPE_IQ4_XS:
                 return true;
