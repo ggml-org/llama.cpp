@@ -85,6 +85,7 @@ GgmlOvDecoder::GgmlOvDecoder(ggml_cgraph * cgraph,
     validate_cgraph();
 
     m_built_output_names = collect_graph_output_names(cgraph);
+    m_built_from_single_token = m_compute_params.input_len == 1;
 
     set_input_output();
     compute_node_dynamic_dims();

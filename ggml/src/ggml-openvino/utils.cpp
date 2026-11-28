@@ -1359,6 +1359,11 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::share
             if (cache_hit && !ggml_decoder->has_same_graph_io(cgraph)) {
                 cache_hit = false;
             }
+            // A model converted from a one-token graph may have the token dim in the wrong place for more tokens
+            // (GLM-4.7-Flash -fa off: a warm-up decode, then a prompt). Convert again; that model also runs decode.
+            if (cache_hit && !ggml_decoder->can_run_tokens(c_params.input_len)) {
+                cache_hit = false;
+            }
         }
 
         std::vector<std::string> ov_input_names;
