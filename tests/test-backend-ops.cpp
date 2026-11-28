@@ -12617,6 +12617,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }) {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_IQ3_S, GGML_TYPE_F32, m, 1, k, { 1, 1 }, { 1, 1 }));
     }
+    // a weight view is not reordered
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_IQ3_S, GGML_TYPE_F32, 16, 1, 256, { 1, 1 }, { 1, 1 },
+                                             { 0, 1, 2, 3 }, 0, 1, false, 17));
 
     // few src1 rows (speculative verify): odd m, a single K block, long K, every tile width, broadcast batches
     for (int64_t n : {2, 3, 5, 8, 9, 13, 16}) {
