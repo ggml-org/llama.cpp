@@ -984,6 +984,40 @@ static void test_type_flags(testing & t, const fixture & f) {
     t.assert_equal("--output-tensor-type alone pins one tensor", (size_t) 1, count_matches(output_only.log, "(pinned)"));
 }
 
+static void test_needs_scale_pin(testing & t, const fixture & f) {
+    const std::string error = "this type needs a weight scale that llama-quantize can't compute";
+
+    const llama_model_tensor_override pin[] = { { "^blk\\.0\\.attn_q\\.weight$", GGML_TYPE_NVFP4 }, { nullptr, GGML_TYPE_COUNT } };
+    llama_model_quantize_params params = base_params(f);
+    params.state_file   = nullptr;
+    params.tt_overrides = pin;
+    const quant_run by_pattern = quantize(f.fname_model, f.fname_out, f.im, params);
+
+    params.tt_overrides         = nullptr;
+    params.token_embedding_type = GGML_TYPE_F8_E4M3;
+    const quant_run by_token_embd = quantize(f.fname_model, f.fname_out, f.im, params);
+
+    params.token_embedding_type = GGML_TYPE_COUNT;
+    params.output_tensor_type   = GGML_TYPE_NVFP4;
+    const quant_run by_output = quantize(f.fname_model, f.fname_out, f.im, params);
+
+    params.output_tensor_type = GGML_TYPE_COUNT;
+    params.tt_overrides       = pin;
+    params.target_bpw         = -1.0f;
+    params.ftype              = LLAMA_FTYPE_MOSTLY_Q4_K_M;
+    const quant_run no_target = quantize(f.fname_model, f.fname_out, f.im, params);
+
+    t.assert_equal("a --tensor-type pin to nvfp4 fails the call", 1u, by_pattern.rc);
+    t.assert_equal("the error names the pinned tensor and nvfp4", (size_t) 1, count_matches(by_pattern.log, "can't quantize blk.0.attn_q.weight to nvfp4: " + error));
+    t.assert_equal("the call fails before any tensor is scored", (size_t) 0, count_matches(by_pattern.log, "processing tensor"));
+    t.assert_equal("--token-embedding-type f8_e4m3 fails the call", 1u, by_token_embd.rc);
+    t.assert_equal("the error names the token embedding and f8_e4m3", (size_t) 1, count_matches(by_token_embd.log, "can't quantize token_embd.weight to f8_e4m3: " + error));
+    t.assert_equal("--output-tensor-type nvfp4 fails the call", 1u, by_output.rc);
+    t.assert_equal("the error names the output and nvfp4", (size_t) 1, count_matches(by_output.log, "can't quantize output.weight to nvfp4: " + error));
+    t.assert_equal("without a target, the same pin fails the call", 1u, no_target.rc);
+    t.assert_equal("without a target, the preliminary check gives the error", (size_t) 1, count_matches(no_target.log, "cannot quantize blk.0.attn_q.weight to nvfp4: this type needs a weight scale that llama-quantize does not compute"));
+}
+
 static void test_probed_file(testing & t, const fixture & f) {
     const auto errors = probe_errors(f);
     t.assert_equal("a run with probe rows logs a measured score per scored tensor", scored_names(f).size(), errors.size());
@@ -1425,6 +1459,7 @@ static int run_tests(testing & t, const std::filesystem::path & dir) {
     t.test("interrupt_first_call", [&](testing & t) { test_interrupt_first_call(t, f); });
     t.test("signal_handlers",      [&](testing & t) { test_signal_handlers(t, f); });
     t.test("type_flags",           [&](testing & t) { test_type_flags(t, f); });
+    t.test("needs_scale_pin",      [&](testing & t) { test_needs_scale_pin(t, f); });
     t.test("probed_file",          [&](testing & t) { test_probed_file(t, f); });
     t.test("unprobed_rule",        [&](testing & t) { test_unprobed_rule(t, f); });
     t.test("probe_key",            [&](testing & t) { test_probe_key(t, f); });
