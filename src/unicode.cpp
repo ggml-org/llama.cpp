@@ -1,5 +1,4 @@
 #include "unicode.h"
-
 #include "unicode-data.h"
 
 #include <algorithm>
