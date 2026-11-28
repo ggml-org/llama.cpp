@@ -419,6 +419,15 @@ static size_t ggml_webgpu_tensor_binding_size(webgpu_context & ctx, const ggml_t
     return ggml_webgpu_tensor_binding_size(t, ctx->global_ctx->capabilities.limits.minStorageBufferOffsetAlignment);
 }
 
+static size_t ggml_webgpu_tensor_max_binding_size(const ggml_tensor * t, size_t alignment) {
+    const ggml_tensor * base = t->view_src ? t->view_src : t;
+    if (base->buffer) {
+        return ggml_webgpu_tensor_binding_size(t, alignment);
+    }
+    const size_t misalignment = t->view_offs & (alignment - 1);
+    return ROUNDUP_POW2(ggml_nbytes(t) + misalignment, WEBGPU_STORAGE_BUF_BINDING_MULT);
+}
+
 static bool ggml_webgpu_tensor_binding_overlap(const webgpu_global_context & global_ctx,
                                                const ggml_tensor *           a,
                                                const ggml_tensor *           b) {
@@ -431,6 +440,34 @@ static bool ggml_webgpu_tensor_binding_overlap(const webgpu_global_context & glo
     const size_t b_offset  = ggml_webgpu_tensor_align_offset(b, alignment);
     return a_offset < b_offset + ggml_webgpu_tensor_binding_size(b, alignment) &&
            b_offset < a_offset + ggml_webgpu_tensor_binding_size(a, alignment);
+}
+
+static bool ggml_webgpu_tensors_may_overlap(const webgpu_global_context & global_ctx,
+                                            const ggml_tensor *           a,
+                                            const ggml_tensor *           b) {
+    const ggml_tensor * base_a    = a->view_src ? a->view_src : a;
+    const ggml_tensor * base_b    = b->view_src ? b->view_src : b;
+    const size_t        alignment = global_ctx->capabilities.limits.minStorageBufferOffsetAlignment;
+
+    if (base_a->buffer && base_b->buffer) {
+        if (base_a->buffer != base_b->buffer) {
+            return false;
+        }
+        const size_t a_offset = ggml_webgpu_tensor_align_offset(a, alignment);
+        const size_t b_offset = ggml_webgpu_tensor_align_offset(b, alignment);
+        return a_offset < b_offset + ggml_webgpu_tensor_binding_size(b, alignment) &&
+               b_offset < a_offset + ggml_webgpu_tensor_binding_size(a, alignment);
+    }
+
+    if (base_a != base_b) {
+        return false;
+    }
+
+    const size_t a_offset = a->view_offs & ~(alignment - 1);
+    const size_t b_offset = b->view_offs & ~(alignment - 1);
+    const size_t a_size   = ROUNDUP_POW2(ggml_nbytes(a) + (a->view_offs - a_offset), WEBGPU_STORAGE_BUF_BINDING_MULT);
+    const size_t b_size   = ROUNDUP_POW2(ggml_nbytes(b) + (b->view_offs - b_offset), WEBGPU_STORAGE_BUF_BINDING_MULT);
+    return a_offset < b_offset + b_size && b_offset < a_offset + a_size;
 }
 
 static bool ggml_webgpu_tensor_binding_overlap_range(const webgpu_global_context & global_ctx,
@@ -1567,6 +1604,32 @@ static webgpu_encoded_op ggml_webgpu_ssm_scan(webgpu_context & ctx,
     compute_2d_workgroups(total_wg, max_wg_per_dim, wg_x, wg_y);
 
     return ggml_backend_webgpu_build(ctx, pipeline, params, entries, wg_x, wg_y);
+}
+
+static webgpu_encoded_op ggml_webgpu_rwkv_wkv7(webgpu_context & ctx, ggml_tensor * dst) {
+    ggml_webgpu_shader_lib_context shader_lib_ctx = {};
+    shader_lib_ctx.src2                           = dst->src[2];
+    webgpu_pipeline pipeline                      = ctx->shader_lib->get_rwkv_wkv7_pipeline(shader_lib_ctx);
+
+    const uint32_t n_heads  = dst->src[2]->ne[1];
+    const uint32_t n_tokens = dst->src[2]->ne[2];
+    const uint32_t n_seqs   = dst->src[6]->ne[1];
+
+    ggml_tensor *                     tensors[8] = { dst->src[0], dst->src[1], dst->src[2], dst->src[3],
+                                                     dst->src[4], dst->src[5], dst->src[6], dst };
+    std::vector<uint32_t>             params     = { n_heads, n_tokens, n_tokens / n_seqs };
+    std::vector<wgpu::BindGroupEntry> entries;
+    entries.reserve(8);
+
+    for (uint32_t i = 0; i < 8; ++i) {
+        for (uint32_t j = 0; j < i; ++j) {
+            GGML_ASSERT(!ggml_webgpu_tensor_binding_overlap(ctx->global_ctx, tensors[i], tensors[j]));
+        }
+        params.push_back(ggml_webgpu_tensor_misalignment(ctx, tensors[i]) / sizeof(float));
+        entries.push_back(ggml_webgpu_make_tensor_bind_group_entry(ctx, i, tensors[i]));
+    }
+
+    return ggml_backend_webgpu_build(ctx, pipeline, std::move(params), std::move(entries), n_heads, n_seqs);
 }
 
 // storage buffers of the gated delta net shader: q, k, v, g, beta, state and dst, the fused cache, then the replay inputs
@@ -3843,6 +3906,8 @@ static std::optional<webgpu_encoded_op> ggml_webgpu_encode(webgpu_context ctx,
         case GGML_OP_SSM_SCAN:
             return ggml_webgpu_ssm_scan(ctx, src0, src1, src2, node->src[3], node->src[4], node->src[5], node->src[6],
                                         node);
+        case GGML_OP_RWKV_WKV7:
+            return ggml_webgpu_rwkv_wkv7(ctx, node);
         case GGML_OP_GATED_DELTA_NET:
             if (ggml_webgpu_gated_delta_net_n_storage_buffers(node, true) <=
                     ctx->global_ctx->capabilities.limits.maxStorageBuffersPerShaderStage &&
@@ -5389,6 +5454,35 @@ static bool ggml_backend_webgpu_device_supports_op(ggml_backend_dev_t dev, const
         case GGML_OP_SSM_SCAN:
             supports_op = op->type == GGML_TYPE_F32 &&
                           src0->ne[0] <= ctx->webgpu_global_ctx->capabilities.limits.maxComputeInvocationsPerWorkgroup;
+            break;
+        case GGML_OP_RWKV_WKV7:
+            {
+                const auto &        global     = ctx->webgpu_global_ctx;
+                const auto &        limits     = global->capabilities.limits;
+                const int64_t       head_size  = src2->ne[0];
+                const int64_t       n_heads    = src2->ne[1];
+                const int64_t       n_tokens   = src2->ne[2];
+                const int64_t       n_seqs     = op->src[6]->ne[1];
+                const ggml_tensor * tensors[8] = { op->src[0], op->src[1], op->src[2], op->src[3],
+                                                   op->src[4], op->src[5], op->src[6], op };
+
+                supports_op = (head_size == 64 || head_size == 128) &&
+                              head_size <= limits.maxComputeInvocationsPerWorkgroup && n_heads > 0 &&
+                              n_heads <= limits.maxComputeWorkgroupsPerDimension && n_tokens > 0 && n_seqs > 0 &&
+                              n_seqs <= limits.maxComputeWorkgroupsPerDimension && n_tokens % n_seqs == 0 &&
+                              ggml_are_same_shape(src0, src2) && op->src[6]->ne[2] == 1 &&
+                              limits.maxStorageBuffersPerShaderStage >= 8;
+
+                for (int i = 0; supports_op && i < 8; ++i) {
+                    const ggml_tensor * t = tensors[i];
+                    supports_op = t->type == GGML_TYPE_F32 && (i == 7 || t->ne[3] == 1) &&
+                                  ggml_webgpu_tensor_max_binding_size(t, limits.minStorageBufferOffsetAlignment) <=
+                                      limits.maxStorageBufferBindingSize;
+                    for (int j = 0; supports_op && j < i; ++j) {
+                        supports_op = !ggml_webgpu_tensors_may_overlap(global, t, tensors[j]);
+                    }
+                }
+            }
             break;
         case GGML_OP_GATED_DELTA_NET:
             {
