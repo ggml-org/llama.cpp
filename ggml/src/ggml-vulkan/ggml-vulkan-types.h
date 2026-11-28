@@ -588,6 +588,8 @@ static constexpr std::initializer_list<ggml_op> rms_norm_view_set_rows_pattern {
 
 static constexpr std::initializer_list<ggml_op> rope_view_set_rows_pattern { GGML_OP_ROPE, GGML_OP_VIEW, GGML_OP_SET_ROWS };
 
+static constexpr std::initializer_list<ggml_op> mul_mat_reshape_add_pattern { GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_ADD };
+
 // scale_out*sigmoid(scale_in*x) as the hc_post weights (qwen4exp hc_combine)
 static constexpr std::initializer_list<ggml_op> hc_post_gate_pattern { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST };
 
@@ -692,6 +694,11 @@ static constexpr std::initializer_list<std::array<int, 3>> rms_norm_mul_rope_vie
 static constexpr std::initializer_list<std::array<int, 3>> rms_norm_view_set_rows_edges {
     { 1, 0, 0 }, // view->src[0]     == rms_norm
     { 2, 0, 1 }, // set_rows->src[0] == view
+};
+
+static constexpr std::initializer_list<std::array<int, 3>> mul_mat_reshape_add_edges {
+    { 1, 0, 0 }, // reshape->src[0] == mul_mat
+    { 2, 0, 1 }, // add->src[0]     == reshape
 };
 
 static constexpr std::array<ggml_type, 9> lightning_indexer_k_types = {

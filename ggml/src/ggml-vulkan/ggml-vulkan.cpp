@@ -7781,8 +7781,14 @@ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context&
 
     uint32_t fusion_flags = 0;
 
+    // MUL_MAT_RESHAPE_ADD: the bias is added to a reshape of the result
+    const bool reshape_add = ctx->num_additional_fused_ops == 2 && cgraph->nodes[node_idx + 1]->op == GGML_OP_RESHAPE;
+
     vk_subbuffer d_F0 = d_D;
-    if (ctx->num_additional_fused_ops > 0) {
+    if (reshape_add) {
+        d_F0 = ggml_vk_tensor_subbuffer(ctx, cgraph->nodes[node_idx + 2]->src[1]);
+        fusion_flags |= MAT_VEC_FUSION_FLAGS_BIAS0;
+    } else if (ctx->num_additional_fused_ops > 0) {
         const ggml_tensor * add = cgraph->nodes[node_idx + 1];
         const ggml_tensor * bias = add->src[0] == dst ? add->src[1] : add->src[0];
 
@@ -7791,7 +7797,7 @@ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context&
     }
 
     vk_subbuffer d_F1 = d_D;
-    if (ctx->num_additional_fused_ops == 2) {
+    if (ctx->num_additional_fused_ops == 2 && !reshape_add) {
         const ggml_tensor * add = cgraph->nodes[node_idx + 2];
         const ggml_tensor * bias = add->src[0] == cgraph->nodes[node_idx + 1] ? add->src[1] : add->src[0];
 
@@ -14848,6 +14854,39 @@ static bool ggml_vk_can_fuse_hc_post_gate(const struct ggml_cgraph * cgraph, int
            ggml_are_same_shape(scale_in->src[0], scale_out);
 }
 
+static bool ggml_vk_mul_mat_add_ok(const ggml_backend_vk_context * ctx, const ggml_tensor * mul, const ggml_tensor * add) {
+    const ggml_tensor *bias = add->src[0] == mul ? add->src[1] : add->src[0];
+
+    // mat-vec only
+    if (ggml_nrows(mul) != 1) {
+        return false;
+    }
+    // shaders assume the types match
+    if (mul->type != bias->type) {
+        return false;
+    }
+    // shaders reuse the D shape for bias
+    if (!ggml_are_same_shape(mul, bias) ||
+        !ggml_are_same_stride(mul, bias)) {
+        return false;
+    }
+    // unaligned bias isn't handled
+    if (get_misalign_bytes(ctx, bias) != 0) {
+        return false;
+    }
+    return true;
+}
+
+// MUL_MAT + RESHAPE + ADD (GDN decay gate + dt bias): MUL_MAT_ADD with the bias added to a reshape of the result
+static bool ggml_vk_can_fuse_mul_mat_reshape_add(const ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx) {
+    const ggml_tensor * mul = cgraph->nodes[node_idx];
+    // the p021/nc mat-vecs (non-contiguous src0) don't handle the reshape; a weight scale (ggml_mul_mat_ext) would need the bias slot
+    if (!ggml_is_contiguous(mul->src[0]) || mul->src[2] != nullptr) {
+        return false;
+    }
+    return ggml_vk_mul_mat_add_ok(ctx, cgraph->nodes[node_idx + 1], cgraph->nodes[node_idx + 2]);
+}
+
 bool ggml_vk_can_fuse(const ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx, std::initializer_list<enum ggml_op> ops) {
     if (ops.size() == 2 && ops.begin()[0] == GGML_OP_UNARY && ops.begin()[1] == GGML_OP_MUL) {
         return ggml_vk_can_fuse_unary_mul_pair(cgraph, node_idx);
@@ -14931,42 +14970,19 @@ bool ggml_vk_can_fuse(const ggml_backend_vk_context * ctx, const struct ggml_cgr
         }
     }
 
-    auto const &mm_add_ok = [&](const ggml_tensor *mul, const ggml_tensor *add) {
-        const ggml_tensor *bias = add->src[0] == mul ? add->src[1] : add->src[0];
-
-        // mat-vec only
-        if (ggml_nrows(mul) != 1) {
-            return false;
-        }
-        // shaders assume the types match
-        if (mul->type != bias->type) {
-            return false;
-        }
-        // shaders reuse the D shape for bias
-        if (!ggml_are_same_shape(mul, bias) ||
-            !ggml_are_same_stride(mul, bias)) {
-            return false;
-        }
-        // unaligned bias isn't handled
-        if (get_misalign_bytes(ctx, bias) != 0) {
-            return false;
-        }
-        return true;
-    };
-
     if ((ops.size() == 2 || ops.size() == 3) && ops.begin()[0] == GGML_OP_MUL_MAT && ops.begin()[1] == GGML_OP_ADD) {
         // additional constraints specific to this fusion
         const ggml_tensor *mul = cgraph->nodes[node_idx];
         const ggml_tensor *add = cgraph->nodes[node_idx + 1];
 
-        if (!mm_add_ok(mul, add)) {
+        if (!ggml_vk_mul_mat_add_ok(ctx, mul, add)) {
             return false;
         }
         if (ops.size() == 3) {
             if (ops.begin()[2] != GGML_OP_ADD) {
                 return false;
             }
-            if (!mm_add_ok(add, cgraph->nodes[node_idx + 2])) {
+            if (!ggml_vk_mul_mat_add_ok(ctx, add, cgraph->nodes[node_idx + 2])) {
                 return false;
             }
         }
@@ -15722,6 +15738,14 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 ctx->num_additional_fused_ops = num_adds - 1;
                 fusion_string = "MULTI_ADD";
                 std::fill_n(op_srcs_fused_elementwise, ctx->num_additional_fused_ops + 1, true);
+            } else if (ggml_can_fuse_subgraph(cgraph, i, mul_mat_reshape_add_pattern, { i + 2 }) &&
+                       ggml_check_edges(cgraph, i, mul_mat_reshape_add_edges) &&
+                       ggml_vk_can_fuse_mul_mat_reshape_add(ctx, cgraph, i)) {
+                ctx->num_additional_fused_ops = 2;
+                fusion_string = "MUL_MAT_RESHAPE_ADD";
+                op_srcs_fused_elementwise[0] = false;
+                op_srcs_fused_elementwise[1] = true;
+                op_srcs_fused_elementwise[2] = true;
             } else if (ggml_vk_can_fuse(ctx, cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_ADD, GGML_OP_ADD })) {
                 ctx->num_additional_fused_ops = 2;
                 fusion_string = "MUL_MAT_ADD_ADD";
@@ -16222,6 +16246,10 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
         if (keep_pattern(rope_view_set_rows_pattern)) {
             continue;
         }
+        // only mat-vecs fuse; keeping a larger MUL_MAT out of its set costs prefill concurrency
+        if (ggml_nrows(graph->nodes[first_unused]) == 1 && keep_pattern(mul_mat_reshape_add_pattern)) {
+            continue;
+        }
         if (match_pattern(hc_post_gate_pattern, first_unused)) {
             add_pattern_alloc_deps(hc_post_gate_pattern, first_unused + (int) hc_post_gate_pattern.size() - 1);
             keep_pattern(hc_post_gate_pattern);
@@ -16267,6 +16295,7 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                 match_pattern(rms_norm_mul_rope_view_set_rows_pattern, j) ||
                 match_pattern(rms_norm_view_set_rows_pattern, j) ||
                 match_pattern(rope_view_set_rows_pattern, j) ||
+                (ggml_nrows(graph->nodes[j]) == 1 && match_pattern(mul_mat_reshape_add_pattern, j)) ||
                 match_pattern(hc_post_gate_pattern, j)) {
                 continue;
             }
