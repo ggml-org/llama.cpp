@@ -547,6 +547,52 @@ static void run_pad_tail_schedule_checks() {
     REQUIRE(long_input.integer_parameters.at("source_ne2") == 200);
 }
 
+// engine#3491: Inkling's MoE SITU activation scales and sigmoids `gate` / `up`, views of the fused gate_up output
+// (1152 of every 2304 columns). common.scale_strided_f32 / common.unary_strided_f32 densify the view and run the packed
+// kernel; a packed input keeps the packed matcher. Host only: the plan is built for gfx1151 without a device.
+static void run_strided_elementwise_schedule_checks() {
+    const auto plan_for = [](bool view, bool sigmoid, std::vector<std::string> & kernels) {
+        ggml_init_params params = {};
+        params.mem_size         = 1024 * 1024;
+        params.no_alloc         = true;
+        ggml_context * ctx      = ggml_init(params);
+        REQUIRE(ctx != nullptr);
+        ggml_tensor * x = nullptr;
+        if (view) {
+            ggml_tensor * gate_up = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2304, 8);
+            x = ggml_view_2d(ctx, gate_up, 1152, 8, gate_up->nb[1], 0);
+        } else {
+            x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1152, 8);
+        }
+        ggml_tensor * out   = sigmoid ? ggml_sigmoid(ctx, x) : ggml_scale(ctx, x, 0.04f);
+        ggml_cgraph * graph = ggml_new_graph(ctx);
+        ggml_build_forward_expand(graph, out);
+        ggml::hrx::GraphImportResult imported = ggml::hrx::import_ggml_graph(*graph);
+        REQUIRE(imported.valid());
+        ggml::hrx::DispatchScheduler scheduler;
+        const bool scheduled = scheduler.schedule_graph(imported.graph, { "gfx1151" });
+        kernels.clear();
+        if (scheduled) {
+            for (const ggml::hrx::Dispatch & dispatch : scheduler.plan().dispatches) {
+                kernels.push_back(kernel_name_for_id(dispatch.kernel.kernel_id));
+            }
+        }
+        ggml_free(ctx);
+        return scheduled;
+    };
+    const auto ends_with = [](const std::vector<std::string> & kernels, const char * last) {
+        return !kernels.empty() && kernels.back() == last;
+    };
+    std::vector<std::string> kernels;
+    // the view: a densify copy, then the packed kernel
+    REQUIRE(plan_for(true, false, kernels) && kernels.size() == 2 &&
+            ends_with(kernels, "loom_libs:ggml_scale_bias_f32"));
+    REQUIRE(plan_for(true, true, kernels) && kernels.size() == 2 && ends_with(kernels, "loom_libs:ggml_unary_f32"));
+    // packed: one dispatch, as before (no densify)
+    REQUIRE(plan_for(false, false, kernels) && kernels.size() == 1);
+    REQUIRE(plan_for(false, true, kernels) && kernels.size() == 1 && ends_with(kernels, "loom_libs:ggml_unary_f32"));
+}
+
 // engine#3491: common.softmax_rows_f32 takes a SOFT_MAX with a positive scale and no mask (Inkling's loop controller
 // softmaxes 2..5 logits at scale 1/48); a non-positive scale, a mask or ALiBi stay off it. Host only: the plan is built
 // for gfx1151 without a device.
@@ -9592,6 +9638,7 @@ static void register_basic_ops_cases(Suite & suite) {
     suite.host_case("support.route_outcome", [] { run_route_outcome_checks(); });   // engine#3120: the route decision
     suite.host_case("support.rmsnorm", [] { run_rmsnorm_support_checks(); });
     suite.host_case("softmax_rows.scale.schedule", [] { run_softmax_rows_scale_schedule_checks(); });   // engine#3491
+    suite.host_case("strided_elementwise.schedule", [] { run_strided_elementwise_schedule_checks(); });   // engine#3491
     suite.host_case("pad_tail.schedule", [] { run_pad_tail_schedule_checks(); });   // engine#3577
     // engine#3383: the fallback takes an alternate only through a full ordered layout alias, never through a reordering
     // view or a write that reuses the storage.
