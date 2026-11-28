@@ -44,6 +44,7 @@ static constexpr KernelCatalogRef kRopeRotateHalfKernel   = GGML_HRX_KERNEL_REF(
 static constexpr KernelCatalogRef kGegluStridedKernel     = GGML_HRX_KERNEL_REF("loom_libs", "ggml_geglu_strided_f32");
 static constexpr KernelCatalogRef kMulMatSmallF16Kernel = GGML_HRX_KERNEL_REF("loom_libs", "ggml_mul_mat_small_f16_f32");
 static constexpr KernelCatalogRef kMulMatSmallF32Kernel = GGML_HRX_KERNEL_REF("loom_libs", "ggml_mul_mat_small_f32_f32");
+static constexpr KernelCatalogRef kMulMatSmallF16F16Kernel = GGML_HRX_KERNEL_REF("loom_libs", "ggml_mul_mat_small_f16_f16");
 static constexpr KernelCatalogRef kMulMatSmallQ8Kernel  = GGML_HRX_KERNEL_REF("loom_libs", "ggml_mul_mat_small_q8_0_f32");
 static constexpr KernelCatalogRef kMulMatRowsQ8Kernel   = GGML_HRX_KERNEL_REF("loom_libs", "ggml_mul_mat_rows_q8_0_f32");
 
@@ -515,7 +516,8 @@ static bool match_attention_strided(const DispatchMatchContext & context, Dispat
 
 // MUL_MAT of a small F16/F32 weight [K, N] (rows packed, any K) or Q8_0 weight (K a multiple of 32) with F32 columns [K, T] into a
 // packed [N, T]: heads and projections the tiled matmul kernels refuse (K not a multiple of 256).
-// Registered below them; one workitem per output, so it is for small N x T only.
+// Registered below them; one workitem per output, so it is for small N x T only. With an F16 weight the columns may be F16
+// too (engine#3549: a vision projector's patch-embed conv_2d, im2col columns x the f16 kernel).
 static bool match_mul_mat_small(const DispatchMatchContext & context, DispatchMatch & match) {
     const GraphNode * node = context.root_node;
     if (node == nullptr || node->op != GGML_OP_MUL_MAT || node->inputs.size() != 2) {
@@ -525,17 +527,20 @@ static bool match_mul_mat_small(const DispatchMatchContext & context, DispatchMa
     const Value * x   = context.graph.values().find(node->inputs[1]);
     const Value * out = context.graph.values().find(node->output);
     const bool q8 = w != nullptr && w->type == GGML_TYPE_Q8_0;
+    // F16 columns only with an F16 weight (the one kernel that reads them)
+    const bool x16 = w != nullptr && x != nullptr && w->type == GGML_TYPE_F16 && x->type == GGML_TYPE_F16;
     if (w == nullptr || x == nullptr || out == nullptr ||
-        (w->type != GGML_TYPE_F16 && w->type != GGML_TYPE_F32 && !q8) || x->type != GGML_TYPE_F32 ||
+        (w->type != GGML_TYPE_F16 && w->type != GGML_TYPE_F32 && !q8) || (x->type != GGML_TYPE_F32 && !x16) ||
         out->type != GGML_TYPE_F32 || !packed(*out, sizeof(float))) {
         return false;
     }
+    const size_t xsz = x16 ? sizeof(ggml_fp16_t) : sizeof(float);
     // element size, or for Q8_0 the block size (w_s1 then counts blocks)
     const size_t  wsz = q8 ? ggml_type_size(GGML_TYPE_Q8_0) : ggml_type_size(w->type);
     const int64_t k = w->ne[0], n = w->ne[1], t = x->ne[1];
     if (x->ne[0] != k || w->ne[2] != 1 || w->ne[3] != 1 || x->ne[2] != 1 || x->ne[3] != 1 || out->ne[0] != n ||
         out->ne[1] != t || out->ne[2] != 1 || out->ne[3] != 1 || (!q8 && w->nb[0] != wsz) || w->nb[1] % wsz != 0 ||
-        (q8 && k % 32 != 0) || x->nb[0] != sizeof(float) || x->nb[1] % sizeof(float) != 0 || n * t > (1 << 22) ||
+        (q8 && k % 32 != 0) || x->nb[0] != xsz || x->nb[1] % xsz != 0 || n * t > (1 << 22) ||
         k > 1048576) {
         return false;
     }
@@ -544,15 +549,16 @@ static bool match_mul_mat_small(const DispatchMatchContext & context, DispatchMa
     const bool rows = q8 && k >= 32 * 64 && std::getenv("ONEBIT_HRX_Q8_PER_OUTPUT") == nullptr;
     dispatch.kernel = make_kernel_specialization(rows ? kMulMatRowsQ8Kernel
                                                  : q8 ? kMulMatSmallQ8Kernel
+                                                 : x16 ? kMulMatSmallF16F16Kernel
                                                  : w->type == GGML_TYPE_F16 ? kMulMatSmallF16Kernel : kMulMatSmallF32Kernel);
     auto & ip = dispatch.kernel.integer_parameters;
     ip.emplace("k_size", k);
     ip.emplace("n_size", n);
     ip.emplace("t_count", t);
     ip.emplace("w_s1", static_cast<int64_t>(w->nb[1] / wsz));
-    ip.emplace("x_s1", static_cast<int64_t>(x->nb[1] / sizeof(float)));
+    ip.emplace("x_s1", static_cast<int64_t>(x->nb[1] / xsz));
     ip.emplace("w_extent", static_cast<int64_t>(w->byte_count / wsz));
-    ip.emplace("x_extent", static_cast<int64_t>(x->byte_count / sizeof(float)));
+    ip.emplace("x_extent", static_cast<int64_t>(x->byte_count / xsz));
     for (const Value * b : { w, x, out }) {
         dispatch.bindings.push_back({ b->id, 0, b->byte_count });
     }

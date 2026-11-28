@@ -1593,6 +1593,110 @@ static void run_strided_cont_cpu_reference_case(int64_t token_count) {
     ggml_backend_free(hrx_backend);
 }
 
+// engine#3549: a vision projector's patch-embed conv_2d is a MUL_MAT of its f16 im2col columns [K, N] (src0) with the f16
+// kernel [K, T] (src1) into f32 [N, T] - both operands f16, which only common.mul_mat_small_f32's F16 x F16 form takes
+// (Qwen3.5's mmproj-F16, 96x96 image: K = 3*16*16 = 768, N = 36 patches, T = 768 channels).
+static void run_vision_patch_embed_mul_mat_f16_case(int64_t k, int64_t n, int64_t t) {
+    ggml_backend_t cpu_backend = init_cpu_backend();
+    ggml_backend_t hrx_backend = ggml_backend_hrx_init(0);
+    REQUIRE(hrx_backend != nullptr);
+    ggml_init_params params = {};
+    params.mem_size         = 1024 * 1024;
+    params.no_alloc         = true;
+    ggml_context * cpu_ctx  = ggml_init(params);
+    ggml_context * hrx_ctx  = ggml_init(params);
+    REQUIRE(cpu_ctx != nullptr && hrx_ctx != nullptr);
+    ggml_tensor * cpu_w   = ggml_new_tensor_2d(cpu_ctx, GGML_TYPE_F16, k, n);
+    ggml_tensor * cpu_x   = ggml_new_tensor_2d(cpu_ctx, GGML_TYPE_F16, k, t);
+    ggml_tensor * cpu_out = ggml_mul_mat(cpu_ctx, cpu_w, cpu_x);
+    ggml_tensor * hrx_w   = ggml_new_tensor_2d(hrx_ctx, GGML_TYPE_F16, k, n);
+    ggml_tensor * hrx_x   = ggml_new_tensor_2d(hrx_ctx, GGML_TYPE_F16, k, t);
+    ggml_tensor * hrx_out = ggml_mul_mat(hrx_ctx, hrx_w, hrx_x);
+    ggml_cgraph * cpu_graph = ggml_new_graph(cpu_ctx);
+    ggml_cgraph * hrx_graph = ggml_new_graph(hrx_ctx);
+    ggml_build_forward_expand(cpu_graph, cpu_out);
+    ggml_build_forward_expand(hrx_graph, hrx_out);
+    require_kernel_subsequence(scheduled_kernel_sequence(hrx_graph), { "loom_libs:ggml_mul_mat_small_f16_f16" });
+
+    ggml_backend_buffer_t cpu_buffer = ggml_backend_alloc_ctx_tensors(cpu_ctx, cpu_backend);
+    ggml_backend_buffer_t hrx_buffer = ggml_backend_alloc_ctx_tensors(hrx_ctx, hrx_backend);
+    REQUIRE(cpu_buffer != nullptr && hrx_buffer != nullptr);
+    const auto to_f16 = [](const std::vector<float> & v) {
+        std::vector<ggml_fp16_t> h(v.size());
+        for (size_t i = 0; i < v.size(); ++i) {
+            h[i] = ggml_fp32_to_fp16(v[i]);
+        }
+        return h;
+    };
+    const std::vector<ggml_fp16_t> w = to_f16(make_pattern_f32(static_cast<size_t>(k * n), 61, 0.05f));
+    const std::vector<ggml_fp16_t> x = to_f16(make_pattern_f32(static_cast<size_t>(k * t), 67, 0.05f));
+    set_tensor_pair_bytes(cpu_backend, cpu_w, hrx_backend, hrx_w, w.data(), w.size() * sizeof(ggml_fp16_t));
+    set_tensor_pair_bytes(cpu_backend, cpu_x, hrx_backend, hrx_x, x.data(), x.size() * sizeof(ggml_fp16_t));
+    REQUIRE(ggml_backend_graph_compute(cpu_backend, cpu_graph) == GGML_STATUS_SUCCESS);
+    REQUIRE(ggml_backend_graph_compute(hrx_backend, hrx_graph) == GGML_STATUS_SUCCESS);
+    ggml_backend_synchronize(cpu_backend);
+    ggml_backend_synchronize(hrx_backend);
+    // both widen f16 to f32 and accumulate in f32; only the summation order differs
+    require_close(get_f32_tensor(hrx_backend, hrx_out), get_f32_tensor(cpu_backend, cpu_out), 2e-3f, 2e-3f);
+
+    ggml_backend_buffer_free(cpu_buffer);
+    ggml_backend_buffer_free(hrx_buffer);
+    ggml_free(cpu_ctx);
+    ggml_free(hrx_ctx);
+    ggml_backend_free(cpu_backend);
+    ggml_backend_free(hrx_backend);
+}
+
+// engine#3549: qwen3vl's spatial merge (tools/mtmd/models/qwen3vl.cpp) on the patch-embed output [w, h, c]:
+// cont_4d(permute(x, 1,2,0,3)) -> [2c, w/2, h], then cont_3d(permute(reshape_4d(..., 2c, w/2, 2, h/2), 0,2,1,3)) ->
+// [c, w*h]. Both CONTs read permuted views; each must be the strided-source copy, and the result exact.
+static void run_vision_spatial_merge_cont_case(int64_t w, int64_t h, int64_t c) {
+    ggml_backend_t cpu_backend = init_cpu_backend();
+    ggml_backend_t hrx_backend = ggml_backend_hrx_init(0);
+    REQUIRE(hrx_backend != nullptr);
+    ggml_init_params params = {};
+    params.mem_size         = 1024 * 1024;
+    params.no_alloc         = true;
+    ggml_context * cpu_ctx  = ggml_init(params);
+    ggml_context * hrx_ctx  = ggml_init(params);
+    REQUIRE(cpu_ctx != nullptr && hrx_ctx != nullptr);
+    const auto merge = [=](ggml_context * ctx, ggml_tensor * inp) {
+        ggml_tensor * a = ggml_permute(ctx, inp, 1, 2, 0, 3);           // [w, h, c, 1] -> [c, w, h, 1]
+        a = ggml_cont_4d(ctx, a, c * 2, w / 2, h, 1);
+        a = ggml_reshape_4d(ctx, a, c * 2, w / 2, 2, h / 2);
+        a = ggml_permute(ctx, a, 0, 2, 1, 3);
+        return ggml_cont_3d(ctx, a, c, w * h, 1);
+    };
+    ggml_tensor * cpu_in  = ggml_new_tensor_3d(cpu_ctx, GGML_TYPE_F32, w, h, c);
+    ggml_tensor * hrx_in  = ggml_new_tensor_3d(hrx_ctx, GGML_TYPE_F32, w, h, c);
+    ggml_tensor * cpu_out = merge(cpu_ctx, cpu_in);
+    ggml_tensor * hrx_out = merge(hrx_ctx, hrx_in);
+    ggml_cgraph * cpu_graph = ggml_new_graph(cpu_ctx);
+    ggml_cgraph * hrx_graph = ggml_new_graph(hrx_ctx);
+    ggml_build_forward_expand(cpu_graph, cpu_out);
+    ggml_build_forward_expand(hrx_graph, hrx_out);
+    require_kernel_subsequence(scheduled_kernel_sequence(hrx_graph),
+                               { "loom_libs:ggml_copy_strided_source_f32", "loom_libs:ggml_copy_strided_source_f32" });
+
+    ggml_backend_buffer_t cpu_buffer = ggml_backend_alloc_ctx_tensors(cpu_ctx, cpu_backend);
+    ggml_backend_buffer_t hrx_buffer = ggml_backend_alloc_ctx_tensors(hrx_ctx, hrx_backend);
+    REQUIRE(cpu_buffer != nullptr && hrx_buffer != nullptr);
+    const std::vector<float> in = make_pattern_f32(static_cast<size_t>(w * h * c), 71, 0.01f);
+    set_tensor_pair_bytes(cpu_backend, cpu_in, hrx_backend, hrx_in, in.data(), in.size() * sizeof(float));
+    REQUIRE(ggml_backend_graph_compute(cpu_backend, cpu_graph) == GGML_STATUS_SUCCESS);
+    REQUIRE(ggml_backend_graph_compute(hrx_backend, hrx_graph) == GGML_STATUS_SUCCESS);
+    ggml_backend_synchronize(cpu_backend);
+    ggml_backend_synchronize(hrx_backend);
+    require_close(get_f32_tensor(hrx_backend, hrx_out), get_f32_tensor(cpu_backend, cpu_out), 0.0f);
+
+    ggml_backend_buffer_free(cpu_buffer);
+    ggml_backend_buffer_free(hrx_buffer);
+    ggml_free(cpu_ctx);
+    ggml_free(hrx_ctx);
+    ggml_backend_free(cpu_backend);
+    ggml_backend_free(hrx_backend);
+}
+
 static void run_rmsnorm_mul_cpu_reference_case(int64_t hidden_size, int64_t token_count, float epsilon) {
     ggml_backend_t cpu_backend = init_cpu_backend();
     ggml_backend_t hrx_backend = ggml_backend_hrx_init(0);
@@ -5949,6 +6053,12 @@ static void add_cases(test_runner::Suite & suite) {
         [=] { run_strided_cont_cpu_reference_case(2); });
     add(suite, "strided_cont.23",
         [=] { run_strided_cont_cpu_reference_case(23); });
+    add(suite, "vision_patch_embed_mul_mat_f16",
+        [=] { run_vision_patch_embed_mul_mat_f16_case(768, 36, 768); });
+    add(suite, "vision_patch_embed_mul_mat_f16.odd_k",
+        [=] { run_vision_patch_embed_mul_mat_f16_case(100, 7, 5); });
+    add(suite, "vision_spatial_merge_cont",
+        [=] { run_vision_spatial_merge_cont_case(6, 6, 768); });
     add(suite, "glu_split.reglu",
         [=] { run_glu_split_f32_cpu_reference_case(GGML_GLU_OP_REGLU); });
     add(suite, "glu_split.swiglu",

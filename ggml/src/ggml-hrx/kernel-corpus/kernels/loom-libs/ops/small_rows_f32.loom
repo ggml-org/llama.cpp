@@ -671,6 +671,61 @@ kernel.def target(@ggml_small_rows_f32_gfx11_wave64) export("ggml_mul_mat_small_
   kernel.return
 }
 
+// engine#3549: the same with F16 columns [K, T] too (both operands f16, an f32 accumulator and output): a vision
+// projector's patch-embed conv_2d contracts im2col columns (f16) with its f16 kernel - 36 x 768 x K=768 for a
+// 96x96 image on Qwen3.5's mmproj-F16. Widened to f32 before the multiply-add, as the weight already is.
+kernel.def target(@ggml_small_rows_f32_gfx11_wave64) export("ggml_mul_mat_small_f16_f16") @ggml_mul_mat_small_f16_f16(%k_size: index, %n_size: index, %t_count: index, %w_s1: index, %x_s1: index, %w_extent: index, %x_extent: index) {
+  %one = index.constant 1 : index
+  %sixtyfour = index.constant 64 : index
+  %rounding = index.constant 63 : index
+  %outputs = index.mul %n_size, %t_count : index
+  %rounded = index.add %outputs, %rounding : index
+  %groups = index.div %rounded, %sixtyfour : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%sixtyfour, %one, %one) : index
+} launch(%k_size: index, %n_size: index, %t_count: index, %w_s1: index, %x_s1: index, %w_extent: index, %x_extent: index, %weight: buffer, %input: buffer, %output: buffer) {
+  %k = index.assume %k_size [range(%k_size, 1, 1048576)] : index
+  %n = index.assume %n_size [range(%n_size, 1, 1048576)] : index
+  %t = index.assume %t_count [range(%t_count, 1, 1048576)] : index
+  %we = index.assume %w_extent [range(%w_extent, 1, 268435456)] : index
+  %xe = index.assume %x_extent [range(%x_extent, 1, 268435456)] : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c64 = index.constant 64 : index
+  %f0 = scalar.constant 0.0 : f32
+  %zero_offset = index.constant 0 : offset
+  %group = kernel.workgroup.id<x> : index
+  %lane = kernel.workitem.id<x> : index
+  %base = index.mul %group, %c64 : index
+  %o0 = index.add %base, %lane : index
+  %outputs = index.mul %n, %t : index
+  %valid = index.cmp ult, %o0, %outputs : index
+  %o = scf.select %valid, %o0, %c0 : index
+  %col = index.rem %o, %n : index
+  %tok = index.div %o, %n : index
+  %w_na, %x_na, %out_na = buffer.assume.noalias %weight, %input, %output : buffer, buffer, buffer
+  %w_view = buffer.view %w_na[%zero_offset] : buffer -> view<[%we]xf16>
+  %x_view = buffer.view %x_na[%zero_offset] : buffer -> view<[%xe]xf16>
+  %out_view = buffer.view %out_na[%zero_offset] : buffer -> view<[%outputs]xf32>
+  %w_base = index.mul %col, %w_s1 : index
+  %x_base = index.mul %tok, %x_s1 : index
+  %dot = scf.for %i = [%c0 to %k step %c1](%sum = %f0 : f32) -> (f32) {
+    %wi0 = index.add %w_base, %i : index
+    %wi = index.assume %wi0 [range(%wi0, 0, 268435455)] : index
+    %xi0 = index.add %x_base, %i : index
+    %xi = index.assume %xi0 [range(%xi0, 0, 268435455)] : index
+    %w16 = view.load %w_view[%wi] : view<[%we]xf16> -> f16
+      %w = scalar.extf %w16 : f16 to f32
+    %x16 = view.load %x_view[%xi] : view<[%xe]xf16> -> f16
+    %x = scalar.extf %x16 : f16 to f32
+    %next = scalar.fmaf %w, %x, %sum : f32
+    scf.yield %next : f32
+  }
+  scf.if %valid {
+    view.store %dot, %out_view[%o] : f32, view<[%outputs]xf32>
+  }
+  kernel.return
+}
+
 // MUL_MAT of a small F32 weight [K, N] (any K, such as a classification head's) with F32 columns
 // [K, T] (any element strides), into a packed [N, T]: one workitem per output, a loop over K.
 kernel.def target(@ggml_small_rows_f32_gfx11_wave64) export("ggml_mul_mat_small_f32_f32") @ggml_mul_mat_small_f32_f32(%k_size: index, %n_size: index, %t_count: index, %w_s1: index, %x_s1: index, %w_extent: index, %x_extent: index) {

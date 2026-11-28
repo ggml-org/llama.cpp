@@ -13136,6 +13136,91 @@
    "compile_dependencies": []
   },
   {
+   "name": "ggml_mul_mat_small_f16_f16",
+   "family": "loom_libs",
+   "symbol": "ggml_mul_mat_small_f16_f16",
+   "source": "ops/small_rows_f32.loom",
+   "workload_parameters": [
+    {
+     "name": "k_size",
+     "type": "index"
+    },
+    {
+     "name": "n_size",
+     "type": "index"
+    },
+    {
+     "name": "t_count",
+     "type": "index"
+    },
+    {
+     "name": "w_s1",
+     "type": "index"
+    },
+    {
+     "name": "x_s1",
+     "type": "index"
+    },
+    {
+     "name": "w_extent",
+     "type": "index"
+    },
+    {
+     "name": "x_extent",
+     "type": "index"
+    }
+   ],
+   "launch_parameters": [
+    {
+     "name": "k_size",
+     "type": "index"
+    },
+    {
+     "name": "n_size",
+     "type": "index"
+    },
+    {
+     "name": "t_count",
+     "type": "index"
+    },
+    {
+     "name": "w_s1",
+     "type": "index"
+    },
+    {
+     "name": "x_s1",
+     "type": "index"
+    },
+    {
+     "name": "w_extent",
+     "type": "index"
+    },
+    {
+     "name": "x_extent",
+     "type": "index"
+    }
+   ],
+   "bindings": [
+    "weight",
+    "input",
+    "output"
+   ],
+   "binding_access": [
+    "read",
+    "read",
+    "read_write"
+   ],
+   "target_selector": "",
+   "compile_recipe": {
+    "mode": "direct",
+    "primary_sources": [
+     "ops/small_rows_f32.loom"
+    ],
+    "library_sources": []
+   },
+   "compile_dependencies": []
+  },
+  {
    "name": "ggml_mul_mat_small_f32_f32",
    "family": "loom_libs",
    "symbol": "ggml_mul_mat_small_f32_f32",
