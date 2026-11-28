@@ -603,6 +603,7 @@ size_t ggml_sycl_flash_attn_ext_get_alloc_size(const ggml_tensor * dst) {
 }
 
 extern std::atomic<uint64_t> g_ggml_sycl_graph_epoch;  // ggml-sycl.cpp, bumped at every graph compute
+bool ggml_sycl_mask_tail_prefix(int device, const ggml_tensor * mask, int64_t * col0);  // ggml-sycl.cpp (arc/mask-tail-mem)
 
 // first and last mask column (over the first nq rows) with any entry above -inf; lo > hi when everything is masked
 static void fa_window_range(ggml_backend_sycl_context & ctx, const ggml_tensor * mask, int64_t nq, int64_t n_kv, int & lo, int & hi) {
@@ -706,6 +707,18 @@ void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_tensor * dst
                 ggml_sycl_flash_attn_ext_impl(ctx, dst);
                 return;
             }
+        }
+        // arc/mask-tail-mem: the same decision for a LLAMA_KQ_MASK_TAIL=2 mask (a full input whose first col0 columns
+        // were written as one all-visible row broadcast to every row; see ggml_sycl_mask_tail_prefix)
+        int64_t mt_col0 = 0;
+        if (tail_skip && ggml_sycl_mask_tail_prefix(ctx.device, mask, &mt_col0) && mt_col0 > 0 && mt_col0 * 4 > K->ne[1] * 3) {
+            static std::atomic<int> n_log2[GGML_SYCL_MAX_DEVICES] = {};
+            if (n_log2[ctx.device]++ < 2) {
+                fprintf(stderr, "[sycl] %s: card %d: GGML_SYCL_FA_TAIL_SKIP: mask tail =2, prefix of %lld of %lld columns all visible, window / compact skipped\n",
+                              __func__, ctx.device, (long long) mt_col0, (long long) K->ne[1]);
+            }
+            ggml_sycl_flash_attn_ext_impl(ctx, dst);
+            return;
         }
     }
     if (ggml_sycl_flash_attn_ext_compact(ctx, dst)) {

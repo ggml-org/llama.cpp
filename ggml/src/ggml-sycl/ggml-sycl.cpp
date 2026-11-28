@@ -1321,10 +1321,47 @@ static void ggml_sycl_fast_h2d(int device, sycl::queue & q, void * dst, const vo
 // QSA indexer key memo: a host write into a cached indexer key buffer drops that memo (defined further down)
 static void ggml_sycl_qsa_memo_host_write(const void * p, size_t n);
 
+// arc/mask-tail-mem (LLAMA_KQ_MASK_TAIL=2): per card, the last mask whose prefix was written by the one-row-to-all
+// upload (base, pitch, rows, prefix bytes, whether that row is all visible = all zero bytes). FLASH_ATTN_EXT reads it
+// (ggml_sycl_mask_tail_prefix) to take the same GGML_SYCL_FA_TAIL_SKIP decision that a LLAMA_KQ_MASK_TAIL=1 mask (a PAD
+// node) takes; any other host write, memset or copy into that memory drops the record first.
+struct ggml_sycl_mt_rec { const char * base = nullptr; size_t pitch = 0, rows = 0, pre = 0; bool zero = false; };
+static ggml_sycl_mt_rec g_mt_rec[GGML_SYCL_MAX_DEVICES];
+static std::mutex       g_mt_rec_mutex;
+static std::atomic<int> g_mt_rec_n{0};
+static void ggml_sycl_mt_rec_write(const void * p, size_t n) {
+    if (g_mt_rec_n.load(std::memory_order_relaxed) == 0 || p == nullptr || n == 0) {
+        return;
+    }
+    const char * a = (const char *) p;
+    std::lock_guard<std::mutex> lock(g_mt_rec_mutex);
+    for (auto & r : g_mt_rec) {
+        if (r.base != nullptr && a < r.base + r.rows * r.pitch && r.base < a + n) {
+            r.base = nullptr;
+            g_mt_rec_n.fetch_sub(1, std::memory_order_relaxed);
+        }
+    }
+}
+bool ggml_sycl_mask_tail_prefix(int device, const ggml_tensor * mask, int64_t * col0) {
+    if (g_mt_rec_n.load(std::memory_order_relaxed) == 0 || mask == nullptr || device < 0 || device >= GGML_SYCL_MAX_DEVICES) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(g_mt_rec_mutex);
+    const ggml_sycl_mt_rec & r = g_mt_rec[device];
+    if (r.base == nullptr || !r.zero || (const char *) mask->data != r.base || mask->type != GGML_TYPE_F16 ||
+        (size_t) mask->nb[1] != r.pitch || (size_t) mask->ne[1] != r.rows || (size_t) mask->ne[0] * 2 != r.pitch ||
+        mask->ne[2] != 1 || mask->ne[3] != 1) {
+        return false;
+    }
+    *col0 = (int64_t) (r.pre / 2);
+    return true;
+}
+
 static void ggml_backend_sycl_buffer_set_tensor(ggml_backend_buffer_t buffer,
                                                 ggml_tensor *tensor,
                                                 const void *data, size_t offset,
                                                 size_t size) try {
+    ggml_sycl_mt_rec_write((const char *) tensor->data + offset, size);
     {   // GGML_SYCL_WORKER: a write from another thread is queued behind the device's jobs (data snapshotted)
         sycl_worker * w = sycl_worker_get(((ggml_backend_sycl_buffer_context *) buffer->context)->device, false);
         if (w != nullptr && !w->on_thread()) {
@@ -1427,6 +1464,7 @@ static void ggml_backend_sycl_buffer_set_tensor_2d(ggml_backend_buffer_t buffer,
     sycl_worker_drain(ctx->device);
     const char * src = (const char *) data;
     ggml_sycl_set_device(ctx->device);
+    ggml_sycl_mt_rec_write((const char *) tensor->data + offset, n_copies > 0 ? (n_copies - 1) * stride_tensor + size : 0);
 
     // arc/mask-tail-mem (LLAMA_KQ_MASK_TAIL=2, off otherwise): the mask tail upload writes strided rows (the tail of
     // every mask row) and one row to every row (stride_data 0, the uniform prefix). Strided rows: packed into a staging
@@ -1470,6 +1508,18 @@ static void ggml_backend_sycl_buffer_set_tensor_2d(ggml_backend_buffer_t buffer,
                 stream->ext_oneapi_memcpy2d(dst + done * stride_tensor, stride_tensor, dst, stride_tensor, size, k);
                 done += k;
             }
+        }
+        if (stride_data == 0 && ctx->device >= 0 && ctx->device < GGML_SYCL_MAX_DEVICES) {
+            bool zero = true;
+            for (size_t i = 0; i < size && zero; ++i) {
+                zero = src[i] == 0;
+            }
+            std::lock_guard<std::mutex> lock(g_mt_rec_mutex);
+            ggml_sycl_mt_rec & r = g_mt_rec[ctx->device];
+            if (r.base == nullptr) {
+                g_mt_rec_n.fetch_add(1, std::memory_order_relaxed);
+            }
+            r = { dst, stride_tensor, n_copies, size, zero };
         }
         static std::atomic<int> n_dbg{0};
         if (n_dbg.fetch_add(1) < 6) {
@@ -1628,6 +1678,7 @@ ggml_backend_sycl_buffer_cpy_tensor(ggml_backend_buffer_t buffer,
     }
     bool is_cpy_supported = ggml_backend_buffer_is_sycl(src->buffer);
     ggml_sycl_qsa_memo_host_write(dst->data, ggml_nbytes(dst));
+    ggml_sycl_mt_rec_write(dst->data, ggml_nbytes(dst));
     GGML_SYCL_DEBUG("[SYCL] call %s", __func__);
     GGML_SYCL_DEBUG("%s", debug_get_tensor_str(": dst", dst).c_str());
     GGML_SYCL_DEBUG("%s", debug_get_tensor_str(" src", src).c_str());
@@ -1718,6 +1769,7 @@ catch (sycl::exception const &exc) {
 static void ggml_backend_sycl_buffer_memset_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, uint8_t value,
                                                    size_t offset, size_t size) {
     sycl_worker_drain(((ggml_backend_sycl_buffer_context *) buffer->context)->device);  // GGML_SYCL_WORKER
+    ggml_sycl_mt_rec_write((const char *) tensor->data + offset, size);
     GGML_SYCL_DEBUG("[SYCL] call %s", __func__);
     GGML_SYCL_DEBUG("%s", debug_get_tensor_str(": tensor", tensor).c_str());
     GGML_SYCL_DEBUG(" size=%zu offset=%zu value=%u\n", size, offset, value);
