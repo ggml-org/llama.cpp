@@ -84,7 +84,7 @@ int main() {
 
     const std::vector<std::string> regex_exprs_bytes    = { "\\p{L}+", "\\p{N}+", "\\s+" };
     const std::string              byte_encode_text     = "\xc4\x80\xc4\xb1\xe0\xa4\x95\xf0\x9f\x98\x80";
-    const auto                     actual_byte_encode   = unicode_regex_split(byte_encode_text, regex_exprs_bytes);
+    const auto                     actual_byte_encode   = unicode_regex_split(byte_encode_text, regex_exprs_bytes, true);
     // GPT-2 byte-level encoding of byte_encode_text, independent of unicode_byte_to_utf8().
     const std::vector<std::string> expected_byte_encode = {
         "\xc3\x84\xc4\xa2\xc3\x84\xc2\xb1\xc3\xa0\xc2\xa4\xc4\xb7",
