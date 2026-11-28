@@ -1617,15 +1617,62 @@ template <typename traits> struct esimd_reorder_slm_words<traits, std::void_t<de
     static constexpr int value = traits::SLM_WORDS;
 };
 
-// generic reordered dequantize-matvec: each work-group owns a pair of rows chosen by the policy
-// and updates one 32-wide accumulator per row
+// one row pair of the generic reordered dequantize-matvec: one 32-wide accumulator per row (small footprint, no
+// spill), the per-thread sums through the reduction slots at red
+template <ggml_type T, typename Policy, typename Ptrs>
+ESIMD_INLINE void dequantize_mul_mat_vec_reorder_esimd_rows(
+        const Policy & policy, const float * y, const int num_blocks_per_row, const int nrows, const Ptrs & pa,
+        const Ptrs & pb, sycl::local_accessor<float, 1> lmem, const sycl::nd_item<1> & it, const int g,
+        const int red) {
+    using namespace sycl::ext::intel::esimd;
+    using traits = ggml_sycl_esimd::esimd_reorder_q_traits<T>;
+    constexpr int slm = esimd_reorder_slm_words<traits>::value;
+
+    const int  tid   = it.get_local_id(0);
+    const int  row_a = policy.row_a(g);
+    const int  row_b = policy.row_b(g);
+    const bool has_b = policy.has_b(g, nrows);
+
+    simd<float, 32> acc_a = 0.0f;
+    simd<float, 32> acc_b = 0.0f;
+
+    for (int ib = tid; ib < num_blocks_per_row; ib += GGML_SYCL_DMMV_ESIMD_WG_SIZE) {
+        simd<float, 256> y_vec = block_load<float, 256>(y + (size_t) ib * QK_K);
+
+        const size_t bi_a = (size_t) row_a * num_blocks_per_row + ib;
+        const size_t bi_b = (size_t) row_b * num_blocks_per_row + ib;
+
+        if constexpr (slm > 0) {
+            traits::mac_pair(lmem, pa, bi_a, pb, bi_b, has_b, y_vec, acc_a, acc_b);
+        } else {
+            traits::mac_pair(pa, bi_a, pb, bi_b, has_b, y_vec, acc_a, acc_b);
+        }
+    }
+
+    lmem[red + tid * 2 + 0] = reduce<float>(acc_a, std::plus<>{});
+    lmem[red + tid * 2 + 1] = reduce<float>(acc_b, std::plus<>{});
+    it.barrier(sycl::access::fence_space::local_space);
+
+    if (tid == 0) {
+        float sum_a = 0.0f;
+        float sum_b = 0.0f;
+        for (int p = 0; p < GGML_SYCL_DMMV_ESIMD_WG_SIZE; ++p) {
+            sum_a += lmem[red + p * 2 + 0];
+            sum_b += lmem[red + p * 2 + 1];
+        }
+
+        policy.epilogue(g, nrows, sum_a, sum_b);
+    }
+}
+
+// generic reordered dequantize-matvec: each work-group owns a pair of rows chosen by the policy, or with staged
+// traits loops over several row pairs
 template <ggml_type T, typename Policy>
 ESIMD_INLINE void dequantize_mul_mat_vec_reorder_esimd(
         const Policy & policy, const float * y,
         const int ncols, const int nrows,
         sycl::local_accessor<float, 1> lmem,
         const sycl::nd_item<1> & it) {
-    using namespace sycl::ext::intel::esimd;
     using traits = ggml_sycl_esimd::esimd_reorder_q_traits<T>;
     constexpr int slm = esimd_reorder_slm_words<traits>::value;
 
@@ -1634,54 +1681,26 @@ ESIMD_INLINE void dequantize_mul_mat_vec_reorder_esimd(
     const auto   pa = traits::make_ptrs(policy.w_a(), nb);
     const auto   pb = traits::make_ptrs(policy.w_b(), nb);
 
-    const int tid = it.get_local_id(0);
-
-    if constexpr (slm > 0) {
-        traits::stage(lmem, tid);
-        it.barrier(sycl::access::fence_space::local_space);
-    }
-
-    // staged traits loop over several row pairs; alternating reduction slots avoid a second barrier
-    int parity = 0;
-    for (int g = it.get_group(0); g < policy.ngroups(nrows); g += it.get_group_range(0), parity ^= 1) {
-        const int  row_a = policy.row_a(g);
-        const int  row_b = policy.row_b(g);
-        const bool has_b = policy.has_b(g, nrows);
-        const int  red   = slm > 0 ? slm + parity * GGML_SYCL_DMMV_ESIMD_WG_SIZE * 2 : 0;
-
-        // one 32-wide accumulator per row (small footprint, no spill)
-        simd<float, 32> acc_a = 0.0f;
-        simd<float, 32> acc_b = 0.0f;
-
-        for (int ib = tid; ib < num_blocks_per_row; ib += GGML_SYCL_DMMV_ESIMD_WG_SIZE) {
-            simd<float, 256> y_vec = block_load<float, 256>(y + (size_t) ib * QK_K);
-
-            const size_t bi_a = (size_t) row_a * num_blocks_per_row + ib;
-            const size_t bi_b = (size_t) row_b * num_blocks_per_row + ib;
-
-            if constexpr (slm > 0) {
-                traits::mac_pair(lmem, pa, bi_a, pb, bi_b, has_b, y_vec, acc_a, acc_b);
-            } else {
-                traits::mac_pair(pa, bi_a, pb, bi_b, has_b, y_vec, acc_a, acc_b);
-            }
-        }
-
-        lmem[red + tid * 2 + 0] = reduce<float>(acc_a, std::plus<>{});
-        lmem[red + tid * 2 + 1] = reduce<float>(acc_b, std::plus<>{});
+    if constexpr (slm == 0) {
+        dequantize_mul_mat_vec_reorder_esimd_rows<T>(policy, y, num_blocks_per_row, nrows, pa, pb, lmem, it,
+                                                     it.get_group(0), 0);
+    } else {
+        traits::stage(lmem, it.get_local_id(0));
         it.barrier(sycl::access::fence_space::local_space);
 
-        if (tid == 0) {
-            float sum_a = 0.0f;
-            float sum_b = 0.0f;
-            for (int p = 0; p < GGML_SYCL_DMMV_ESIMD_WG_SIZE; ++p) {
-                sum_a += lmem[red + p * 2 + 0];
-                sum_b += lmem[red + p * 2 + 1];
+        // two row pairs a step, each with its own reduction slots, so one barrier a row pair suffices. The slots
+        // alternating through a loop-carried parity crash IGC's vector compiler at JIT
+        // (intel/intel-graphics-compiler#490)
+        constexpr int s1   = slm + GGML_SYCL_DMMV_ESIMD_WG_SIZE * 2;
+        const int     ng   = policy.ngroups(nrows);
+        const int     step = it.get_group_range(0);
+        for (int g = it.get_group(0); g < ng; g += 2 * step) {
+            dequantize_mul_mat_vec_reorder_esimd_rows<T>(policy, y, num_blocks_per_row, nrows, pa, pb, lmem, it, g,
+                                                         slm);
+            if (g + step < ng) {
+                dequantize_mul_mat_vec_reorder_esimd_rows<T>(policy, y, num_blocks_per_row, nrows, pa, pb, lmem,
+                                                             it, g + step, s1);
             }
-
-            policy.epilogue(g, nrows, sum_a, sum_b);
-        }
-        if constexpr (slm == 0) {
-            break;
         }
     }
 }
