@@ -5126,6 +5126,9 @@ private:
         // LLAMA_SPEC_COPY_STRICT=2: as 1, except that while every generating slot copies, COPY_ONLY applies as without
         // STRICT (long drafts in the copy runs; their rows differ, so such a step is split into one ubatch per slot)
         const bool copy_strict_now = spec_copy_strict == 1 || (spec_copy_strict >= 2 && !all_copy);
+        // LLAMA_SPEC_COPY_STRICT_CAP=C (with STRICT; unset / 0 = n_rs_seq): the strict cap is min(n_rs_seq, C) rows of draft,
+        // e.g. 3 on the base recipe (9 planes) so that n-gram drafts match the MTP drafts in a pair and need no padding
+        static const int spec_copy_strict_cap = [] { const char * e = getenv("LLAMA_SPEC_COPY_STRICT_CAP"); return e ? std::max(0, atoi(e)) : 0; }();
         if (spec && spec_budget > 0) {
             int n_gen = 0;
             iterate(slots, [&](server_slot & slot) {
@@ -5174,7 +5177,8 @@ private:
                     }
                     if (copy_strict_now && spec_copy_only > 0 && n_gen_copy >= spec_copy_only && slot.spec_draft.empty()) {
                         // rows of this slot = tokens decoded again + the sampled token + the draft <= n_rs_seq + 1
-                        const int n_rs  = (int) llama_n_rs_seq(ctx_tgt);
+                        const int n_rs  = spec_copy_strict_cap > 0 ? std::min((int) llama_n_rs_seq(ctx_tgt), spec_copy_strict_cap)
+                                                                   : (int) llama_n_rs_seq(ctx_tgt);
                         const int n_cap = std::max(0, n_rs - slot.spec_replay_n);
                         if (n_draft_max > n_cap) {
                             if (n_cap < n_rs) {
