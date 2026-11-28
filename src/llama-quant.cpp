@@ -3710,6 +3710,11 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
                     locked = params->output_tensor_type;
                 }
 
+                if (locked != GGML_TYPE_COUNT && locked != tensors[i]->tensor->type && ggml_needs_scale(locked)) {
+                    throw std::runtime_error(format("can't quantize %s to %s: this type needs a weight scale that llama-quantize can't compute",
+                        name, ggml_type_name(locked)));
+                }
+
                 if (locked != GGML_TYPE_COUNT) { locked_tensors[name] = locked; }
             }
 
