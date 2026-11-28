@@ -2602,6 +2602,93 @@ private:
         return res;
     }
 
+    // arc/router-return: LLAMA_SRV_COPY_OTHER=<n> (unset / 0 = off). The task's slot (pinned by id_slot, e.g. the
+    // router's spare slot for a conversation's second request) may hold far less of the task's prompt than another
+    // slot does, which is busy generating that same conversation's turn, or idle: a restore only looks at the slot
+    // itself and the host cache, so the conversation was read again from the shared start (swaprr "router":
+    // 9,251 tokens in 21.8 s). With the switch, a copy of that other slot is parked in the host cache first (a
+    // read of its state; the slot itself is not changed) and the normal load restores it into the task's slot.
+    // Only when the copy shares >= n more tokens with the task than the slot and every host-cache entry, the gain
+    // is >= 1/8 of the other slot's length (the copy costs ~40 KiB per token in both directions), the load would
+    // pick the copy, and the other slot is idle or generating (not in the middle of a prompt).
+    static int srv_copy_other_min() {
+        static const int v = [] { const char * e = getenv("LLAMA_SRV_COPY_OTHER"); return e ? std::max(0, atoi(e)) : 0; }();
+        return v;
+    }
+
+    // returns the slot to copy from, or nullptr
+    server_slot * copy_other_source(const server_slot & dst, const server_task & task) {
+        const int n_min = srv_copy_other_min();
+        if (n_min <= 0 || !prompt_cache || task.is_stateless() || task.tokens.size() == 0) {
+            return nullptr;
+        }
+        const auto lora = get_task_lora(task);
+
+        const bool dst_empty = dst.prompt.tokens.empty() || lora_should_clear_cache(dst.prompt.lora, lora);
+        const size_t lcp_dst = dst_empty ? 0 : dst.prompt.tokens.get_common_prefix(task.tokens);
+        const size_t n_new   = task.tokens.size();
+
+        // the load's choice, as server_prompt_cache::load makes it (strictly better f_keep and f_sim, f_keep >= 0.25)
+        float f_keep_best = dst_empty ? -1.0f : float(lcp_dst) / dst.prompt.tokens.size();
+        float f_sim_best  = float(lcp_dst) / n_new;
+        size_t lcp_cache  = 0;
+        auto scan = [&](const std::list<server_prompt_cache_state> & lst) {
+            for (const auto & st : lst) {
+                if (st.prompt.tokens.empty() || lora_should_clear_cache(st.prompt.lora, lora)) {
+                    continue;
+                }
+                const size_t lcp = st.prompt.tokens.get_common_prefix(task.tokens);
+                lcp_cache = std::max(lcp_cache, lcp);
+                const float fk = float(lcp) / st.prompt.tokens.size();
+                const float fs = float(lcp) / n_new;
+                if (fk >= 0.25f && f_keep_best < fk && f_sim_best < fs) {
+                    f_keep_best = fk;
+                    f_sim_best  = fs;
+                }
+            }
+        };
+        scan(prompt_cache->states);
+        scan(prompt_cache->spilled);
+
+        server_slot * best = nullptr;
+        size_t lcp_best = std::max(lcp_dst, lcp_cache);
+        for (auto & other : slots) {
+            if (other.id == dst.id || other.prompt.tokens.empty()) {
+                continue;
+            }
+            if (other.is_processing() && other.state != SLOT_STATE_GENERATING) {
+                continue;
+            }
+            if (lora_should_clear_cache(other.prompt.lora, lora)) {
+                continue;
+            }
+            const size_t lcp = other.prompt.tokens.get_common_prefix(task.tokens);
+            const size_t n_src = other.prompt.tokens.size();
+            if (lcp < lcp_best + (size_t) n_min || (lcp - lcp_best) * 8 < n_src) {
+                continue;
+            }
+            const float fk = float(lcp) / n_src;
+            const float fs = float(lcp) / n_new;
+            if (fk < 0.25f || !(f_keep_best < fk && f_sim_best < fs)) {
+                continue;
+            }
+            best     = &other;
+            lcp_best = lcp;
+        }
+        if (best) {
+            SLT_INF(dst, "LLAMA_SRV_COPY_OTHER: slot %d (%s, %zu tokens) shares %zu tokens with the task, this slot %zu, host cache %zu: park a copy of it\n",
+                    best->id, best->is_processing() ? "generating" : "idle", best->prompt.tokens.size(), lcp_best, lcp_dst, lcp_cache);
+        }
+        return best;
+    }
+
+    void park_copy_of(const server_slot & src) {
+        const int64_t t0 = ggml_time_us();
+        const bool ok = src.prompt_save(*prompt_cache);
+        SLT_INF(src, "LLAMA_SRV_COPY_OTHER: copy of %zu tokens %s in %.2f ms\n", src.prompt.tokens.size(),
+                ok ? "parked in the host cache" : "NOT parked", (ggml_time_us() - t0) / 1000.0);
+    }
+
     // call only when the task is sure to launch on the slot
     void update_prompt_cache(server_slot & slot, const server_task & task) {
         SRV_TRC("%s", "updating prompt cache\n");
@@ -3810,7 +3897,11 @@ private:
                     }
 
                     // the task is not deferred past this point
-                    if (plan.update_cache && prompt_cache) {
+                    server_slot * copy_src = srv_copy_other_min() > 0 ? copy_other_source(*slot, task) : nullptr;
+                    if (copy_src) {
+                        park_copy_of(*copy_src);
+                    }
+                    if ((plan.update_cache || copy_src) && prompt_cache) {
                         update_prompt_cache(*slot, task);
                     }
 
