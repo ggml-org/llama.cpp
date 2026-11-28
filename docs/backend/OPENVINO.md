@@ -86,7 +86,7 @@ Although OpenVINO supports a wide range of [Intel hardware](https://docs.openvin
 - `Q4_0`
 - `Q4_1`
 - `Q4_K`
-- `Q5_0` (converted at runtime, see the details below)
+- `Q5_0`
 - `Q5_1`
 - `Q5_K` (converted at runtime, see the details below)
 - `Q6_K` (converted at runtime, see the details below)
@@ -101,9 +101,8 @@ Although OpenVINO supports a wide range of [Intel hardware](https://docs.openvin
 - A quantized token embedding (`token_embd.weight`) and output weight (`output.weight`) are converted to `Q8_0_C`.
 
 **CPU and GPU:**
-- `Q4_0`, `Q4_1`, `Q4_K`, `Q5_1` and `Q8_0` tensors keep their layout: weights, scales and zero points are extracted directly.
+- `Q4_0`, `Q4_1`, `Q4_K`, `Q5_0`, `Q5_1` and `Q8_0` tensors keep their layout: weights, scales and zero points are extracted directly.
 - `Q5_K` and `Q6_K` tensors are converted to `Q8_0_C`. `GGML_OPENVINO_REQUANT_KQUANT` selects a 4-bit layout instead.
-- `Q5_0` tensors are converted to `Q4_0_64`.
 
 **GPU:**
 - `Q4_K`, `Q5_K` and `Q6_K` MoE expert tensors are converted to `Q4_1_64`. This lets the GPU plugin use its fused MoE op, which is much faster for prompt processing. `GGML_OPENVINO_REQUANT_KQUANT` does not change this. `GGML_OPENVINO_MOE_OP=0` turns the fused MoE op off.

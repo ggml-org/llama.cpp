@@ -995,6 +995,11 @@ clEnqueueMemcpyINTEL_fn ggml_openvino_get_clEnqueueMemcpyINTEL() {
     return ggml_openvino_get_device_config().cl_mem_cpy_fn;
 }
 
+// Q5_0, Q5_1 and Q8_0 keep their weights as 8-bit values and follow the same rules.
+static bool is_8bit_layout(ggml_type type) {
+    return type == GGML_TYPE_Q5_0 || type == GGML_TYPE_Q5_1 || type == GGML_TYPE_Q8_0;
+}
+
 // Get requantization type for a tensor type (returns nullopt if no requant needed)
 std::optional<ExtraQuantType> ggml_openvino_get_requant_type(const ggml_tensor * tensor, bool no_requant) {
     if (no_requant) {
@@ -1023,12 +1028,12 @@ std::optional<ExtraQuantType> ggml_openvino_get_requant_type(const ggml_tensor *
     // GGML_OPENVINO_REQUANT_KQUANT selects a 4-bit target instead. Names are
     // q4_<sym|asym><group>[_all]: <sym|asym> says whether a per-group zero point is kept, <group>
     // is the group size. The _all suffix includes Q4_K; q4_asym64_all also includes
-    // ordinary Q8_0/Q5_1 linear weights, matching the INT4_ASYM/group-64 primary precision
+    // ordinary Q8_0/Q5_1/Q5_0 linear weights, matching the INT4_ASYM/group-64 primary precision
     // used by NNCF with ratio=1.0. Embedding/output retain the channel-wise INT8 overrides above:
     //   q4_sym128      Q6_K/Q5_K -> Q4_0_128 (u4, group 128, symmetric)
     //   q4_sym128_all  and Q4_K too -- drops Q4_K's per-32 zero point, which costs some accuracy
     //   q4_asym64      Q6_K/Q5_K -> Q4_1_64 (u4, group 64, asymmetric)
-    //   q4_asym64_all  Q6_K/Q5_K/Q4_K/Q8_0/Q5_1 -> Q4_1_64 (u4, group 64, asymmetric)
+    //   q4_asym64_all  Q6_K/Q5_K/Q4_K/Q8_0/Q5_1/Q5_0 -> Q4_1_64 (u4, group 64, asymmetric)
     //   native         no requantization at all (keep Q6_K/Q5_K as they are)
     //
     // q4_asym64 leaves Q4_K at its native group 32. Use q4_asym64_all to keep the group size uniform.
@@ -1061,22 +1066,19 @@ std::optional<ExtraQuantType> ggml_openvino_get_requant_type(const ggml_tensor *
             return ExtraQuantType::Q4_1_64;
         }
     }
-    // Include dense Q8_0/Q5_1 in the explicit all-asymmetric policy. Keep the default GPU
+    // Include dense Q8_0/Q5_1/Q5_0 in the explicit all-asymmetric policy. Keep the default GPU
     // workaround below restricted to MoE experts: ordinary grouped INT8 MatMul is supported.
-    if (asym64_all && (tensor->type == GGML_TYPE_Q5_1 || tensor->type == GGML_TYPE_Q8_0)) {
+    if (asym64_all && is_8bit_layout(tensor->type)) {
         // A group must fit within each row. Use backup channel-wise INT8 for incompatible
-        // widths (Q8_0/Q5_1 allow rows of 32 weights); every affected Qwen3.6 row is divisible by 64.
+        // widths (Q8_0/Q5_1/Q5_0 allow rows of 32 weights); every affected Qwen3.6 row is divisible by 64.
         return tensor->ne[0] % 64 == 0 ? ExtraQuantType::Q4_1_64 : ExtraQuantType::Q8_0_C;
     }
-    if (tensor->type == GGML_TYPE_Q5_0) {
-        return group64(ExtraQuantType::Q4_0_64);
-    }
-    // MoE expert weights (3D, ne[2] = n_expert) stored as Q5_1/Q8_0 are the expert-side
+    // MoE expert weights (3D, ne[2] = n_expert) stored as Q5_1/Q8_0/Q5_0 are the expert-side
     // equivalent of Q6_K/Q5_K: kept at 8 bits by default while the rest of the model is at 4
     // (gemma-4 26B-A4B keeps its down projection there). Send them to 4 bits under the same
     // option, at group 64 rather than 128: the down expert has k=704, which 64 divides
     // (704/64 = 11) and 128 does not.
-    if (tensor->ne[2] > 1 && (tensor->type == GGML_TYPE_Q5_1 || tensor->type == GGML_TYPE_Q8_0)) {
+    if (tensor->ne[2] > 1 && is_8bit_layout(tensor->type)) {
         if (sym128 || sym128_all) {
             return group64(ExtraQuantType::Q4_0_64);
         }
