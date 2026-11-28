@@ -3366,7 +3366,12 @@ void GgmlOvDecoder::compute_node_dynamic_dims() {
             }
             break;
         }
-        case GGML_OP_TRANSPOSE:
+        case GGML_OP_TRANSPOSE: {
+            // dims 0 and 1 swap, also when they have the same size (MLA: 512 head dim and 512 KV cells)
+            const int src_dim = m_node_dynamic_dims[node->src[0]];
+            m_node_dynamic_dims[node] = src_dim == 0 || src_dim == 1 ? 1 - src_dim : src_dim;
+            break;
+        }
         case GGML_OP_RESHAPE: {
             if (is_same_shape(node->src[0], node)) {
                 m_node_dynamic_dims[node] = m_node_dynamic_dims[node->src[0]];
