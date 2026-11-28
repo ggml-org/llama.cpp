@@ -715,6 +715,13 @@ struct server_slot {
     bool     spec_copy_run   = false;
     uint64_t n_copy_capped   = 0; // per task: drafts cut to n_rs_seq
     uint64_t n_copy_long     = 0; // per task: steps allowed a long draft because the slot copies
+    // LLAMA_SPEC_COPY_STRICT=1 (opt-in, needs LLAMA_SPEC_COPY_ONLY=N; unset / 0 = COPY_ONLY as above): with N or more slots
+    // generating, no slot verifies more than n_rs_seq + 1 rows, also not in a copy run: the draft is cut to
+    // n_rs_seq - (tokens decoded again in front of it), so every pair step stays on the plain rollback planes (no strided
+    // snapshots, no new replay) and can be padded to equal rows. Long drafts resume when fewer than N slots generate.
+    // LLAMA_SPEC_COPY_STRICT=2: the same, except in steps where every generating slot is in a copy run (see below).
+    uint64_t n_strict_copy   = 0; // per task: copy-run drafts cut (COPY_ONLY alone would have allowed them long)
+    uint64_t n_strict_replay = 0; // per task: drafts cut below n_rs_seq because of tokens decoded again
 
     // LLAMA_SRV_SPEC_GREEDY_FAST: whether the sampler of the current task is greedy-equivalent (and its -inf mask)
     int                  greedy_fast_task = -1;
@@ -1054,6 +1061,7 @@ struct server_slot {
         n_rs_strided = n_rs_rollback = n_rs_rollback_exact = n_rs_replay_tok = 0;
         spec_copy_run = false;
         n_copy_capped = n_copy_long = 0;
+        n_strict_copy = n_strict_replay = 0;
 
         if (spec_tape_armed) {
             llama_spec_tape_disarm(ctx_tgt, id);
@@ -1493,6 +1501,10 @@ struct server_slot {
         if (n_copy_capped + n_copy_long > 0) {
             SLT_INF(*this, "copy-only: %llu drafts cut to n_rs_seq (other slots generating, no copy run), %llu long drafts allowed in a copy run\n",
                     (unsigned long long) n_copy_capped, (unsigned long long) n_copy_long);
+        }
+        if (n_strict_copy + n_strict_replay > 0) {
+            SLT_INF(*this, "copy-strict: %llu copy-run drafts cut to n_rs_seq, %llu drafts cut below n_rs_seq for tokens decoded again\n",
+                    (unsigned long long) n_strict_copy, (unsigned long long) n_strict_replay);
         }
 
         common_speculative_print_stats(spec);
@@ -5099,14 +5111,21 @@ private:
         int spec_cap = INT32_MAX;
         // LLAMA_SPEC_COPY_ONLY (see server_slot::spec_copy_run)
         static const int spec_copy_only = [] { const char * e = getenv("LLAMA_SPEC_COPY_ONLY"); return e ? std::max(0, atoi(e)) : 0; }();
+        // LLAMA_SPEC_COPY_STRICT (see server_slot::n_strict_copy)
+        static const int spec_copy_strict = [] { const char * e = getenv("LLAMA_SPEC_COPY_STRICT"); return e ? std::max(0, atoi(e)) : 0; }();
         int n_gen_copy = 0;
+        bool all_copy  = true; // LLAMA_SPEC_COPY_STRICT=2: every generating slot is in a copy run
         if (spec && spec_copy_only > 0) {
             iterate(slots, [&](server_slot & slot) {
                 if (slot.state == SLOT_STATE_GENERATING) {
                     n_gen_copy++;
+                    all_copy = all_copy && slot.spec_copy_run;
                 }
             });
         }
+        // LLAMA_SPEC_COPY_STRICT=2: as 1, except that while every generating slot copies, COPY_ONLY applies as without
+        // STRICT (long drafts in the copy runs; their rows differ, so such a step is split into one ubatch per slot)
+        const bool copy_strict_now = spec_copy_strict == 1 || (spec_copy_strict >= 2 && !all_copy);
         if (spec && spec_budget > 0) {
             int n_gen = 0;
             iterate(slots, [&](server_slot & slot) {
@@ -5153,7 +5172,21 @@ private:
                     if (rs_rows > 0) {
                         n_draft_max = std::min(n_draft_max, std::max(0, rs_rows - 1 - slot.spec_replay_n));
                     }
-                    if (spec_copy_only > 0 && n_gen_copy >= spec_copy_only && slot.spec_draft.empty()) {
+                    if (copy_strict_now && spec_copy_only > 0 && n_gen_copy >= spec_copy_only && slot.spec_draft.empty()) {
+                        // rows of this slot = tokens decoded again + the sampled token + the draft <= n_rs_seq + 1
+                        const int n_rs  = (int) llama_n_rs_seq(ctx_tgt);
+                        const int n_cap = std::max(0, n_rs - slot.spec_replay_n);
+                        if (n_draft_max > n_cap) {
+                            if (n_cap < n_rs) {
+                                slot.n_strict_replay++;
+                            } else if (slot.spec_copy_run) {
+                                slot.n_strict_copy++;
+                            } else {
+                                slot.n_copy_capped++;
+                            }
+                            n_draft_max = n_cap;
+                        }
+                    } else if (spec_copy_only > 0 && n_gen_copy >= spec_copy_only && slot.spec_draft.empty()) {
                         const int n_rs = (int) llama_n_rs_seq(ctx_tgt);
                         if (n_draft_max > n_rs) {
                             if (slot.spec_copy_run) {
