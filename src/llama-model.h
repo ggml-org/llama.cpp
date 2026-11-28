@@ -787,6 +787,11 @@ struct llama_hadamard {
 
     std::map<uint32_t, std::vector<int32_t>> sign_data;
 
+    // MACaQ (github.com/huawei-csl/MACaQ): the block width comes from the "macaq.hadamard_block" key and every
+    // folded weight has its own F32 diagonal in a "<weight>.pre_scale" tensor, see load_tensors_macaq
+    uint32_t macaq_block = 0;
+    std::unordered_map<std::string, ggml_tensor *> prescale; // folded weight name -> pre_scale tensor
+
     bool gdn_v_grouped = false;
     bool tied_output = false;
 
@@ -1131,6 +1136,9 @@ struct llama_model_base : public llama_model {
 
     // helper: make the prism.hadamard rotation and sign tensors for the folded weights
     void load_tensors_hadamard();
+
+    // helper: MACaQ - create the "<weight>.pre_scale" tensors of the folded weights, before done_getting_tensors
+    void load_tensors_macaq(llama_model_loader & ml);
 
     // helper: read the SWA pattern as one flag per layer, or as a period expanded by set_swa_pattern
     void load_swa_pattern(llama_model_loader & ml, uint32_t n_pattern, bool dense_first = false);

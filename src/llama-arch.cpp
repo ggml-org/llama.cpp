@@ -3,6 +3,7 @@
 #include "llama-ext.h"
 #include "llama-impl.h"
 
+#include <cstring>
 #include <map>
 #include <vector>
 
@@ -535,6 +536,7 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
     { LLM_KV_PRISM_HADAMARD_WEIGHT_NAMES,         "prism.hadamard.weight_names"         },
     { LLM_KV_PRISM_HADAMARD_INVERSE_WEIGHT_NAMES, "prism.hadamard.inverse_weight_names" },
     { LLM_KV_PRISM_HADAMARD_GDN_V_GROUPED,        "prism.hadamard.gdn_v_grouped"        },
+    { LLM_KV_MACAQ_HADAMARD_BLOCK,                "macaq.hadamard_block"                },
 
     // deprecated
     { LLM_KV_TOKENIZER_PREFIX_ID, "tokenizer.ggml.prefix_token_id" },
@@ -1437,6 +1439,37 @@ std::string LLM_TN_IMPL::str() const {
     }
 
     return name;
+}
+
+bool llm_tensor_from_name(const std::string & name, llm_tensor & tensor, int & bid) {
+    bid = -1;
+
+    // block tensors are named "blk.<n>.<kind>", the name pattern is formatted with the block index
+    int block = -1;
+    if (name.compare(0, 4, "blk.") == 0) {
+        size_t pos = 4;
+        while (pos < name.size() && name[pos] >= '0' && name[pos] <= '9') {
+            pos++;
+        }
+        if (pos == 4 || pos > 4 + 9 || pos >= name.size() || name[pos] != '.') {
+            return false;
+        }
+        block = std::stoi(name.substr(4, pos - 4));
+    }
+
+    for (const auto & [tid, pattern] : LLM_TENSOR_NAMES) {
+        const bool has_block = strstr(pattern, "%d") != nullptr;
+        if (has_block != (block >= 0)) {
+            continue;
+        }
+        if (::format(pattern, block, -1) == name) {
+            tensor = tid;
+            bid    = block;
+            return true;
+        }
+    }
+
+    return false;
 }
 
 std::vector<llm_arch> llm_arch_all() {

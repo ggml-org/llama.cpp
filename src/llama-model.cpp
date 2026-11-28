@@ -37,6 +37,7 @@
 #include <numeric>
 #include <regex>
 #include <sstream>
+#include <unordered_set>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -1977,6 +1978,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             }
         }
         post_arch_tensors(ml);
+
+        // MACaQ: the pre_scale tensors of the folded weights have to be claimed before done_getting_tensors
+        load_tensors_macaq(ml);
     }
 
     ml.done_getting_tensors();
@@ -2162,7 +2166,59 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     return true;
 }
 
-// read and check the prism.hadamard metadata, and record the folded weights (load_tensors_hadamard makes the tensors)
+// only build_lora_mm/build_lora_mm_id apply the Hadamard activation transform: these archs route every foldable weight through them
+static bool hadamard_arch_verified(llm_arch arch) {
+    switch (arch) {
+        case LLM_ARCH_LLAMA:
+        case LLM_ARCH_QWEN3:
+        case LLM_ARCH_QWEN3MOE:
+        case LLM_ARCH_QWEN35:
+        case LLM_ARCH_QWEN35MOE:
+        case LLM_ARCH_QWEN3NEXT:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static const std::string prescale_suffix = ".pre_scale";
+
+// a matmul weight kind that build_lora_mm/build_lora_mm_id consume in every verified arch
+static bool is_hadamard_foldable_weight(const std::string & name) {
+    static const char * kinds[] = {
+        "attn_q", "attn_k", "attn_v", "attn_qkv", "attn_gate", "attn_output",
+        "ffn_gate", "ffn_up", "ffn_down",
+        "ffn_gate_exps", "ffn_up_exps", "ffn_down_exps", "ffn_gate_up_exps",
+        "ffn_gate_shexp", "ffn_up_shexp", "ffn_down_shexp",
+        "ssm_out", "ssm_alpha", "ssm_beta",
+    };
+
+    if (name == "output.weight") {
+        return true; // the output head is built through build_lora_mm in every arch
+    }
+    if (name.compare(0, 4, "blk.") != 0) {
+        return false;
+    }
+    size_t pos = 4;
+    while (pos < name.size() && isdigit((unsigned char) name[pos])) {
+        pos++;
+    }
+    if (pos == 4 || pos >= name.size() || name[pos] != '.') {
+        return false;
+    }
+    pos++;
+
+    for (const char * kind : kinds) {
+        const std::string suffix = std::string(kind) + ".weight";
+        if (name.compare(pos, std::string::npos, suffix) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// read and check the prism.hadamard and MACaQ metadata, and record the folded weights (load_tensors_macaq and
+// load_tensors_hadamard make the tensors)
 void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
     uint32_t hadamard_version = 0;
     ml.get_key(LLM_KV_PRISM_HADAMARD_TIED_OUTPUT, hdmd.tied_output, false);
@@ -2246,55 +2302,14 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
         ml.get_key(LLM_KV_PRISM_HADAMARD_GDN_V_GROUPED, hdmd.gdn_v_grouped, false);
 
         // only build_lora_mm/build_lora_mm_id apply the transform: refuse archs and tensor kinds that can skip them
-        switch (arch) {
-            case LLM_ARCH_LLAMA:
-            case LLM_ARCH_QWEN3:
-            case LLM_ARCH_QWEN3MOE:
-            case LLM_ARCH_QWEN35:
-            case LLM_ARCH_QWEN35MOE:
-            case LLM_ARCH_QWEN3NEXT:
-                break;
-            default:
-                throw std::runtime_error(format(
-                    "prism.hadamard: arch '%s' is not verified to apply the activation transform to all folded weights",
-                    llm_arch_name(arch)));
+        if (!hadamard_arch_verified(arch)) {
+            throw std::runtime_error(format(
+                "prism.hadamard: arch '%s' is not verified to apply the activation transform to all folded weights",
+                llm_arch_name(arch)));
         }
 
-        // a folded weight W_f = W*D*H is the weight W with the +1/-1 signs D and the normalized block Hadamard H folded in
-        // H*H = I and D*D = I, so W*x = W_f*(H*(D*x)): the graph applies D, then H, to the matmul input
-        const auto is_foldable_weight = [](const std::string & name) {
-            static const char * kinds[] = {
-                "attn_q", "attn_k", "attn_v", "attn_qkv", "attn_gate", "attn_output",
-                "ffn_gate", "ffn_up", "ffn_down",
-                "ffn_gate_exps", "ffn_up_exps", "ffn_down_exps", "ffn_gate_up_exps",
-                "ffn_gate_shexp", "ffn_up_shexp", "ffn_down_shexp",
-                "ssm_out",
-            };
-            if (name == "output.weight") {
-                return true; // the output head is built through build_lora_mm in every arch
-            }
-            if (name.compare(0, 4, "blk.") != 0) {
-                return false;
-            }
-            size_t pos = 4;
-            while (pos < name.size() && isdigit((unsigned char) name[pos])) {
-                pos++;
-            }
-            if (pos == 4 || pos >= name.size() || name[pos] != '.') {
-                return false;
-            }
-            pos++;
-            for (const char * kind : kinds) {
-                const std::string suffix = std::string(kind) + ".weight";
-                if (name.compare(pos, std::string::npos, suffix) == 0) {
-                    return true;
-                }
-            }
-            return false;
-        };
-
         for (const auto & weight_name : weight_names) {
-            if (!is_foldable_weight(weight_name)) {
+            if (!is_hadamard_foldable_weight(weight_name)) {
                 throw std::runtime_error(format(
                     "prism.hadamard: weight '%s' is not on a verified Hadamard-aware matmul path", weight_name.c_str()));
             }
@@ -2330,6 +2345,114 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
     } else if (hdmd.inverse_blocks.count("token_embd.weight") && !ml.get_weight("output.weight")) {
         throw std::runtime_error("a tied Hadamard output requires version 2 and tied_output=true");
     }
+
+    // MACaQ: the fold is W_f = (W / p) * H with p the per-weight pre_scale diagonal and H the block Hadamard of width
+    // macaq.hadamard_block, so the graph applies p then H to the matmul input. The folded weights are the ones that
+    // have a pre_scale tensor.
+    if (ml.get_key(LLM_KV_MACAQ_HADAMARD_BLOCK, hdmd.macaq_block, false)) {
+        if (hadamard_version != 0 || hdmd.tied_output) {
+            throw std::runtime_error("a model cannot be both prism.hadamard and MACaQ folded");
+        }
+        if (hdmd.macaq_block == 0 || (hdmd.macaq_block & (hdmd.macaq_block - 1)) != 0) {
+            throw std::runtime_error(format("invalid macaq.hadamard_block: %u", hdmd.macaq_block));
+        }
+        if (split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
+            throw std::runtime_error("LLAMA_SPLIT_MODE_TENSOR is not supported for MACaQ models, use -sm layer");
+        }
+        if (!hadamard_arch_verified(arch)) {
+            throw std::runtime_error(format(
+                "MACaQ: arch '%s' is not verified to apply the activation transform to all folded weights",
+                llm_arch_name(arch)));
+        }
+    } else {
+        // without the key the pre_scale tensors would never be claimed: fail with the actual cause
+        for (const auto & [name, w] : ml.weights_map) {
+            if (name.size() > prescale_suffix.size() && name.compare(name.size() - prescale_suffix.size(), prescale_suffix.size(), prescale_suffix) == 0) {
+                throw std::runtime_error("model has '" + name + "' but no macaq.hadamard_block key");
+            }
+        }
+    }
+}
+
+// MACaQ stores a quantized linear as W_f = (W / p) * H. p is kept in the GGUF as a sibling "<weight>.pre_scale"
+// tensor and acts as the per-weight "signs" of the transform that load_tensors_hadamard() makes.
+void llama_model_base::load_tensors_macaq(llama_model_loader & ml) {
+    if (hdmd.macaq_block == 0) {
+        return;
+    }
+
+    const auto tn = LLM_TN(arch);
+
+    // the tensors the arch created, by name: a pre_scale follows its weight, so it is skipped when the weight is
+    // skipped (e.g. an MTP block that is not loaded)
+    std::unordered_set<std::string> created;
+    for (const auto & [_, ctx] : ml.ctx_map) {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx.get()); t; t = ggml_get_next_tensor(ctx.get(), t)) {
+            created.emplace(ggml_get_name(t));
+        }
+    }
+
+    size_t n_prescale = 0;
+
+    for (const auto & [name, w] : ml.weights_map) {
+        if (name.size() <= prescale_suffix.size() || name.compare(name.size() - prescale_suffix.size(), prescale_suffix.size(), prescale_suffix) != 0) {
+            continue;
+        }
+
+        // "<kind>.pre_scale" belongs to the weight "<kind>.weight"
+        const std::string base_name   = name.substr(0, name.size() - prescale_suffix.size());
+        const std::string weight_name = base_name + ".weight";
+
+        if (!is_hadamard_foldable_weight(weight_name)) {
+            throw std::runtime_error(format(
+                "MACaQ: weight '%s' is not on a verified Hadamard-aware matmul path", weight_name.c_str()));
+        }
+
+        const ggml_tensor * meta  = w.tensor;
+        const ggml_tensor * wmeta = ml.get_tensor_meta(weight_name.c_str());
+        if (wmeta == nullptr) {
+            throw std::runtime_error(format("MACaQ: '%s' has no weight '%s' in the model file", name.c_str(), weight_name.c_str()));
+        }
+
+        llm_tensor tid;
+        int bid = -1;
+        if (!llm_tensor_from_name(base_name, tid, bid)) {
+            throw std::runtime_error(format("MACaQ: unknown weight name '%s'", weight_name.c_str()));
+        }
+
+        const bool skipped = created.find(weight_name) == created.end();
+        if (!skipped) {
+            // one scale per input channel of a 2D weight: per-expert scales would need a gather per token
+            if (meta->type != GGML_TYPE_F32 || ggml_n_dims(meta) != 1 || meta->ne[0] != wmeta->ne[0] || wmeta->ne[2] > 1) {
+                throw std::runtime_error(format(
+                    "MACaQ: '%s' must be an F32 vector with one entry per input channel of '%s'", name.c_str(), weight_name.c_str()));
+            }
+            if (wmeta->ne[0] % hdmd.macaq_block != 0) {
+                throw std::runtime_error(format(
+                    "MACaQ: input width %lld of '%s' is not a multiple of macaq.hadamard_block %u",
+                    (long long) wmeta->ne[0], weight_name.c_str(), hdmd.macaq_block));
+            }
+        }
+
+        // same name pattern and block as the weight, hence same device and buffer type
+        ggml_tensor * ps = create_tensor(tn(tid, "pre_scale", bid), {meta->ne[0]},
+                skipped ? llama_model_loader::TENSOR_SKIP : 0);
+        if (ps == nullptr) {
+            continue;
+        }
+
+        hdmd.prescale[weight_name] = ps;
+        if (!hdmd.weight_blocks.emplace(weight_name, hdmd.macaq_block).second) {
+            throw std::runtime_error(format("duplicate MACaQ weight: %s", weight_name.c_str()));
+        }
+        n_prescale++;
+    }
+
+    if (n_prescale == 0) {
+        throw std::runtime_error("macaq.hadamard_block is set but the model has no *.pre_scale tensor");
+    }
+
+    LLAMA_LOG_INFO("%s: MACaQ: %zu folded weight(s), Hadamard block %u\n", __func__, n_prescale, hdmd.macaq_block);
 }
 
 // make one Hadamard matrix per block size and one sign vector per width (the GGUF does not contain them)
@@ -2440,7 +2563,13 @@ void llama_model_base::load_tensors_hadamard() {
             }
 
             ggml_tensor * sign_tensor = nullptr;
-            if (!hdmd.sign_data.empty()) {
+            if (hdmd.macaq_block) {
+                const auto ps = hdmd.prescale.find(weight_name);
+                if (ps == hdmd.prescale.end()) {
+                    throw std::runtime_error(format("MACaQ: no pre_scale tensor for the folded weight %s", weight_name.c_str()));
+                }
+                sign_tensor = ps->second;
+            } else if (!hdmd.sign_data.empty()) {
                 const uint32_t width = (uint32_t) weight->ne[0];
                 const auto sd = hdmd.sign_data.find(width);
                 if (sd == hdmd.sign_data.end()) {
@@ -2495,8 +2624,9 @@ void llama_model_base::load_tensors_hadamard() {
         }
     }
 
-    LLAMA_LOG_INFO("%s: loaded %zu Hadamard-folded weight(s) (%zu inverse-lookup) using %zu rotation(s) and %zu sign vector(s)\n",
-            __func__, hdmd.rot.size() + hdmd.inv.size(), hdmd.inv.size(), rotations.size(), sign_tensors.size());
+    LLAMA_LOG_INFO("%s: loaded %zu Hadamard-folded weight(s) (%zu inverse-lookup) using %zu rotation(s) and %zu sign vector(s)%s\n",
+            __func__, hdmd.rot.size() + hdmd.inv.size(), hdmd.inv.size(), rotations.size(), sign_tensors.size(),
+            hdmd.macaq_block ? " (MACaQ)" : "");
 }
 
 ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
