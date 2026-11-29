@@ -52,7 +52,7 @@ const DispatchTarget kTarget{ "gfx1151" };
 // real graph) or a second external leaf (what can_execute_standalone_op_as_graph builds).
 enum class ViewKind { NoOpAlias, OffsetAlias, StridedView, WideWindow };
 
-bool plans_with_view(ViewKind kind, bool produced) {
+bool plans_with_view(ViewKind kind, bool produced, size_t * dispatch_count = nullptr) {
     ggml_init_params params = { /*mem_size*/ 32 * 1024 * 1024, /*mem_buffer*/ nullptr, /*no_alloc*/ false };
     ggml_context *  ctx     = ggml_init(params);
     REQUIRE(ctx != nullptr);
@@ -111,6 +111,9 @@ bool plans_with_view(ViewKind kind, bool produced) {
 
     DispatchScheduler sched;
     const bool        planned = sched.schedule_graph(graph, kTarget);
+    if (dispatch_count != nullptr) {
+        *dispatch_count = planned ? sched.plan().dispatches.size() : 0;
+    }
     if (!planned) {
         // print whatever the scheduler recorded, so the diagnostic added for engine #1467 is visible here
         for (const std::string & e : sched.plan().status.errors()) {
@@ -129,7 +132,10 @@ int main() {
     const bool noop_external = plans_with_view(ViewKind::NoOpAlias, false);
     const bool noop_produced = plans_with_view(ViewKind::NoOpAlias, true);
     const bool offset        = plans_with_view(ViewKind::OffsetAlias, true);
-    const bool strided       = plans_with_view(ViewKind::StridedView, true);
+    size_t     noop_dispatches    = 0;
+    size_t     strided_dispatches = 0;
+    (void) plans_with_view(ViewKind::NoOpAlias, true, &noop_dispatches);
+    const bool strided = plans_with_view(ViewKind::StridedView, true, &strided_dispatches);
 
     std::printf("no-op alias, external input : %s\n", noop_external ? "plans" : "REFUSED");
     std::printf("no-op alias, produced input : %s\n", noop_produced ? "plans" : "REFUSED");
@@ -147,10 +153,15 @@ int main() {
     // An offset alias is still one storage root, so it is elided too.
     REQUIRE(offset);
     // A STRIDED view of the same shape is elided as well - same_storage() compares the storage root, not the layout -
-    // and the refusal then lands on the CONSUMER (see the status line: "unsupported HRX node 2: SCALE"). Pinned as
-    // the safe outcome it is today: the plan is refused, not silently computed through a wrong layout. If a consumer
-    // ever accepts a strided alias, THIS assertion is where it should become visible.
-    REQUIRE(!strided);
+    // so the question lands on the CONSUMER. Until engine#3491's fork #520 no SCALE matcher took a strided input and
+    // the plan was refused ("unsupported HRX node 2: SCALE"); this assertion was where a consumer accepting it would
+    // become visible, and it did: common.scale_strided_f32 copies the view through its own strides into a packed
+    // transient (the strided-source copy) and scales that. Pinned now as: it plans, and through ONE extra dispatch
+    // over the no-op alias (ADD, densify, SCALE vs ADD, SCALE) - the copy that reads the view's real layout, not the
+    // storage root's - so it is never silently computed through the wrong layout.
+    REQUIRE(strided);
+    REQUIRE(noop_dispatches == 2);
+    REQUIRE(strided_dispatches == noop_dispatches + 1);
     // This fixture registers the wide-window view as a TRANSIENT, a value the graph must fill, and nothing can fill it:
     // no registration takes a layout-alias op. So it stays refused. The importer never builds this combination: a view
     // whose storage root is not a node of the graph is External there, and the scheduler now skips that node because
