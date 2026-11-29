@@ -652,7 +652,7 @@ static __device__ __forceinline__ T warp_prefix_inclusive_sum(T x) {
             const float sum_32 = __int_as_float(__builtin_amdgcn_readlane(__float_as_int(x), 31));
             x += ggml_hip_dpp_update<GGML_HIP_DPP_QUAD_PERM_ID, 0xc, false>(sum_32);
         }
-#endif
+#endif // defined(GCN) || defined(CDNA)
         return x;
     }
 #endif // defined(GGML_USE_HIP)
