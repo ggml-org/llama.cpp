@@ -268,8 +268,14 @@ llama_context::llama_context(
         cparams.yarn_ext_factor = cparams.rope_scaling_type == LLAMA_ROPE_SCALING_TYPE_YARN ? 1.0f : 0.0f;
     }
 
-    // models may override to interpret legacy GGUF rope.scaling.* keys
     cparams.yarn_attn_factor = model.get_yarn_attn_factor(cparams);
+    if (cparams.yarn_ext_factor != 0) {
+        const float factor = 1.0f / cparams.rope_freq_scale;
+        // ggml re-applies mscale * (1 + 0.1f * logf(1.0f / freq_scale)) when ext_factor != 0, so cancel it here
+        // ref: https://github.com/ggml-org/llama.cpp/discussions/7416
+        cparams.yarn_attn_factor *= 1.0f / (1.0f + 0.1f * logf(factor));
+    }
+    cparams.yarn_attn_factor *= hparams.rope_attn_factor;
 
     if (cparams.pooling_type == LLAMA_POOLING_TYPE_UNSPECIFIED) {
         if (hparams.pooling_type == LLAMA_POOLING_TYPE_UNSPECIFIED) {

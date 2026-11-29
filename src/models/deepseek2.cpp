@@ -9,18 +9,10 @@ float llama_model_deepseek2::get_yarn_attn_factor(const llama_cparams & cparams)
         return llama_model::get_yarn_attn_factor(cparams);
     }
 
-    const float factor = 1.0f / cparams.rope_freq_scale;
-    auto get_mscale = [](float scale, float mscale) {
-        return scale <= 1.0f ? 1.0f : (0.1f * mscale * logf(scale) + 1.0f);
-    };
-
-    const float mscale = mscale_all_dims;
-    const float yarn   = get_mscale(factor, mscale) / get_mscale(factor, mscale_all_dims);
-
     LLAMA_LOG_WARN("%s: setting new yarn_attn_factor = %.4f (mscale == %.1f, mscale_all_dim = %.1f)\n",
-            __func__, yarn, mscale, mscale_all_dims);
+            __func__, 1.0f, mscale_all_dims, mscale_all_dims);
 
-    return yarn * (1.0f / (1.0f + 0.1f * logf(factor))) * hparams.rope_attn_factor;
+    return 1.0f;
 }
 
 void llama_model_deepseek2::load_arch_hparams(llama_model_loader & ml) {

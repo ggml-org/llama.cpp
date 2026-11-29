@@ -1047,7 +1047,7 @@ struct llama_model {
     // same, for the keys of the lightning indexer
     virtual llama_rope_params get_rope_params_indexer(const llama_cparams & cparams, int il) const;
 
-    // the YaRN attention factor for cparams, used by the graph and the K-shift
+    // the YaRN attention factor before the ggml cancellation and rope_attn_factor multiplier
     // models override it to interpret legacy GGUF rope.scaling.* keys
     virtual float get_yarn_attn_factor(const llama_cparams & cparams) const;
 

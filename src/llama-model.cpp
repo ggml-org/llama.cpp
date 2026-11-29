@@ -2962,7 +2962,7 @@ float llama_model::get_yarn_attn_factor(const llama_cparams & cparams) const {
     };
 
     if (cparams.yarn_ext_factor == 0.0f) {
-        return cparams.yarn_attn_factor * hparams.rope_attn_factor;
+        return cparams.yarn_attn_factor;
     }
 
     const float factor = 1.0f / cparams.rope_freq_scale;
@@ -2983,10 +2983,7 @@ float llama_model::get_yarn_attn_factor(const llama_cparams & cparams) const {
         yarn = get_mscale(factor, 1.0f);
     }
 
-    // ggml re-applies mscale * (1 + 0.1f * logf(1.0f / freq_scale)) when ext_factor != 0, so cancel it here
-    // ref: https://github.com/ggml-org/llama.cpp/discussions/7416
-    yarn *= 1.0f / (1.0f + 0.1f * logf(factor));
-    return yarn * hparams.rope_attn_factor;
+    return yarn;
 }
 
 float llama_model::get_rope_freq_base (const llama_cparams & cparams, int il) const {

@@ -1,7 +1,7 @@
 #include "models.h"
 
 float llama_model_olmo2::get_yarn_attn_factor(const llama_cparams & cparams) const {
-    // old OLMo 3 converters stored the final YaRN magnitude in rope.scaling.attn_factor, not an extra multiplier
+    // old OLMo 3 converters stored the final YaRN magnitude in rope.scaling.attn_factor, so skip the default magnitude
     // ref: https://github.com/ggml-org/llama.cpp/issues/33191
     const float rope_attn_factor = hparams.rope_attn_factor;
     if (cparams.yarn_ext_factor == 0.0f || rope_attn_factor == 1.0f ||
@@ -13,8 +13,7 @@ float llama_model_olmo2::get_yarn_attn_factor(const llama_cparams & cparams) con
     LLAMA_LOG_WARN("%s: applying legacy rope.scaling.attn_factor = %.4f as the final YaRN magnitude\n",
             __func__, rope_attn_factor);
 
-    // cancel the term that ggml re-applies when ext_factor != 0
-    return rope_attn_factor * (1.0f / (1.0f + 0.1f * logf(1.0f / cparams.rope_freq_scale)));
+    return 1.0f;
 }
 
 void llama_model_olmo2::load_arch_hparams(llama_model_loader & ml) {
