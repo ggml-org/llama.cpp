@@ -5467,6 +5467,15 @@ static bool validate_e_e8m0(uint8_t e, size_t i) {
     return true;
 }
 
+static bool validate_ue4m3(uint8_t d, size_t i) {
+    if ((d & 0x80) || (d & 0x7f) == 0x7f) {
+        fprintf(stderr, "ggml_validate_row_data: found invalid UE4M3 scale %d at block %zu\n", d, i);
+        return false;
+    }
+
+    return true;
+}
+
 #define VALIDATE_ROW_DATA_D_F16_IMPL(type, data, nb) \
     const type * q = (const type *) (data); \
     for (size_t i = 0; i < (nb); ++i) { \
@@ -5658,9 +5667,14 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
             } break;
         case GGML_TYPE_NVFP4:
             {
-                // TODO: validate each unsigned E4M3 scale; NaN encodings and scales with the sign bit set are invalid.
-                GGML_UNUSED(data);
-                GGML_UNUSED(nb);
+                const block_nvfp4 * q = (const block_nvfp4 *) data;
+                for (size_t i = 0; i < nb; ++i) {
+                    for (size_t j = 0; j < sizeof(q[i].d); ++j) {
+                        if (!validate_ue4m3(q[i].d[j], i)) {
+                            return false;
+                        }
+                    }
+                }
             } break;
         case GGML_TYPE_F8_E4M3:
             {
