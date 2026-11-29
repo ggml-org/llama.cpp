@@ -14892,10 +14892,12 @@ static bool ggml_vk_can_fuse_mul_mat_reshape_add(const ggml_backend_vk_context *
     const ggml_tensor * add = cgraph->nodes[node_idx + 2];
     const ggml_tensor * bias = add->src[1];
 
+    // only the plain mat-vec path handles the reshape; a weight scale (src[2]) would need the bias slot
     if (ggml_nrows(mul) != 1 || !ggml_is_contiguous(mul->src[0]) || mul->src[2] != nullptr ||
         ggml_vk_mul_mat_needs_split(ctx->device, mul) || ggml_vk_use_mul_mat_vec_p021(ctx->device, mul)) {
         return false;
     }
+    // the bias can't be the elided result
     return bias != mul && bias != reshape && ggml_vk_mul_mat_add_ok(ctx, reshape, add);
 }
 
