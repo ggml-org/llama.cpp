@@ -3977,13 +3977,10 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
     // Resolve domain info for all configured devices
     ggml_hexagon_discover_devices();
 
-    size_t total_sessions = opt_ndev;
-    for (size_t i = 0; i < opt_ndev; i++) {
-        total_sessions += opt_device_configs[i].mdev_group.size();
-    }
-    if (!str_fa_select && hw_arch == 73 && total_sessions > 1) {
+    // v73: FP16 HMX flash attention is faster and more accurate than INT-HMX W8A8 with Q8_0 K/V
+    if (!str_fa_select && hw_arch == 73) {
         opt_fa_select = 2;
-        GGML_LOG_INFO("ggml-hex: defaulting FA_SELECT=2 on multi-session v73 hardware\n");
+        GGML_LOG_INFO("ggml-hex: defaulting FA_SELECT=2 on v73 hardware\n");
     }
 
     if (str_profile) {
