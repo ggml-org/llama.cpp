@@ -142,7 +142,7 @@ Aggregated metrics per block/layer:
 #### Probe rows
 Available when the imatrix was generated with `--dkl-probe`.
 
-* **Degrade-one delta-KL**: $\Delta\mathrm{KL}_t = \frac{1}{N} \sum_{c,j} \sum_{v} P_{c,j}(v) \log \frac{P_{c,j}(v)}{Q^{(t)}_{c,j}(v)}$, where $P_{c,j}$ and $Q^{(t)}_{c,j}$ are the next-token distributions at position $j$ of probe chunk $c$ of the unmodified model and of the model with only tensor $t$ quantized, and $N$ is the number of tokens scored.
+* **Degrade-one delta-KL**: $`\Delta\mathrm{KL}_t = \frac{1}{N} \sum_{c,j} \sum_{v} P_{c,j}(v) \log \frac{P_{c,j}(v)}{Q^{(t)}_{c,j}(v)}`$, where $`P_{c,j}`$ and $`Q^{(t)}_{c,j}`$ are the next-token distributions at position $j$ of probe chunk $c$ of the unmodified model and of the model with only tensor $t$ quantized, and $N$ is the number of tokens scored.
   - Measures the average KL divergence from the unmodified model's output when a single tensor is quantized to its probe type (`q2_K`, or `q4_0`). A high value indicates that the tensor is sensitive to quantization and may require higher precision.
 
 More information is available in https://github.com/ggml-org/llama.cpp/pull/14891
