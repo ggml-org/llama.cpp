@@ -5688,7 +5688,8 @@ static void run_qwen_decode_split_flash_attention_scheduling_case(int64_t query_
 
 // engine#3580: phi-2's value head is 80 wide. The next_q8 decode-split kernel packs its q8 alternate per query head in
 // 32-value blocks from the head's channel 0, which only lines up with the flattened row's blocks when the head width is
-// a multiple of 32: a head of 80 (or Zamba's 464) keeps the kernel (its f32 output is right, and it stays on HRX) but
+// a multiple of 32; the matcher publishes it only for a multiple of 64 (the q8 publish motif's declared contract, PR
+// #532 review). A head of 80 or 96 (Phi-3) keeps the kernel (its f32 output is right, and it stays on HRX) but
 // publishes no q8 alternate, while 64 and 128 keep the alternate. Host only: the plan is built for gfx1151 without a
 // device.
 static void run_decode_split_next_q8_head_size_checks() {
@@ -5732,8 +5733,9 @@ static void run_decode_split_next_q8_head_size_checks() {
     };
     const std::string next_q8 = "loom_libs:ggml_flash_attention_decode_split_f32_f16_wmma_next_q8";
     bool              q8      = false;
-    // phi-2: 80 wide - the same kernel on HRX, but no q8 alternate for the projection to read
+    // phi-2: 80 wide, Phi-3: 96 wide - the same kernel on HRX, but no q8 alternate for the projection to read
     REQUIRE(attention_kernel(80, q8) == next_q8 && !q8);
+    REQUIRE(attention_kernel(96, q8) == next_q8 && !q8);
     // multiples of 32 keep next_q8 and its q8 alternate, as before
     REQUIRE(attention_kernel(64, q8) == next_q8 && q8);
     REQUIRE(attention_kernel(128, q8) == next_q8 && q8);

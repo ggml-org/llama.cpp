@@ -727,7 +727,11 @@ static bool match_flash_attention_decode_split_next_q8_dispatch(const DispatchMa
     // straddling the next head's first values, so the projection would read a corrupt q8 row and the text is wrong,
     // silently. The f32 output is right for any width this matcher takes, so for such a head the alternate is not
     // published: the projection quantizes the f32 row itself, and the attention stays on this kernel (on HRX).
-    if (match.value_head_size % 32 == 0 && has_qualified_q8_consumer(context.graph, *match.output)) {
+    // The bound is 64, not 32 (PR #532 review): the q8 publish motif AMD's refactor carries
+    // (motifs/flash_attention/publish_q8.loom) declares value_head_size multiple_of(64); the shipped export keeps its
+    // own pack (multiple_of(16)), but a pin that moves it onto the motif must not inherit a wider claim. 96 (Phi-3)
+    // loses the alternate too: one extra quantize on wo's input.
+    if (match.value_head_size % 64 == 0 && has_qualified_q8_consumer(context.graph, *match.output)) {
         Status metadata_status;
         if (!dispatch_match.metadata.append_alternate_value({ match.output->id, q8_output, GGML_TYPE_Q8_1,
                                                               q8_output_bytes,
