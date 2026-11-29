@@ -62,6 +62,40 @@ static void add_concat_strided_source_parameters(KernelSpecialization & kernel, 
     }
 }
 
+// engine#3549: the storage span a strided copy source reaches. Unlike strided_f32_storage_span_bytes (layout-utils),
+// any whole-element innermost stride is allowed: copy_strided_source_f32 indexes every axis with its own stride
+// (offset = sum coord_i * stride_i), so a source whose innermost axis is strided -- qwen3vl / qwen2vl's spatial merge,
+// ggml_cont of ggml_permute(inp, 1, 2, 0, 3) -- copies correctly. The shared helper keeps nb[0] == 4: its other
+// callers' kernels assume a unit innermost stride.
+static bool copy_source_span_bytes(const Value & value, size_t & byte_count) {
+    if (value.type != GGML_TYPE_F32) {
+        return false;
+    }
+    size_t max_offset = 0;
+    for (int i = 0; i < GGML_MAX_DIMS; ++i) {
+        if (value.ne[i] <= 0 || value.nb[i] == 0 || value.nb[i] % sizeof(float) != 0) {
+            return false;
+        }
+        const size_t extent = static_cast<size_t>(value.ne[i] - 1);
+        if (extent != 0 && value.nb[i] > std::numeric_limits<size_t>::max() / extent) {
+            return false;
+        }
+        const size_t dim_offset = extent * value.nb[i];
+        if (max_offset > std::numeric_limits<size_t>::max() - dim_offset) {
+            return false;
+        }
+        max_offset += dim_offset;
+    }
+    if (max_offset > std::numeric_limits<size_t>::max() - sizeof(float)) {
+        return false;
+    }
+    byte_count = max_offset + sizeof(float);
+    if (value.storage_offset > std::numeric_limits<size_t>::max() - byte_count) {
+        return false;
+    }
+    return value.storage_offset + byte_count <= value.storage_byte_count;
+}
+
 // engine#3382: a packed copy takes element_count as a workload argument, so one program serves any count
 static bool make_copy_f32_dispatch(const Value & source, const Value & output, Dispatch & dispatch) {
     if (source.type != GGML_TYPE_F32 || output.type != GGML_TYPE_F32 || !output.contiguous ||
@@ -76,7 +110,7 @@ static bool make_copy_f32_dispatch(const Value & source, const Value & output, D
         dispatch.kernel = make_kernel_specialization(kCopyF32Kernel);
         dispatch.kernel.workload_specialization = WorkloadSpecialization::Dynamic;
     } else {
-        if (!strided_f32_storage_span_bytes(source, source_span)) {
+        if (!copy_source_span_bytes(source, source_span)) {
             return false;
         }
         const size_t source_span_elements = source_span / sizeof(float);
@@ -116,7 +150,7 @@ bool append_f32_densify_dispatch(const Value & source, ValueId destination, size
     if (packed_f32_layout(source)) {
         dispatch.kernel = make_kernel_specialization(kCopyF32Kernel);
     } else {
-        if (!strided_f32_storage_span_bytes(source, source_span)) {
+        if (!copy_source_span_bytes(source, source_span)) {
             return false;
         }
         const size_t source_span_elements = source_span / sizeof(float);

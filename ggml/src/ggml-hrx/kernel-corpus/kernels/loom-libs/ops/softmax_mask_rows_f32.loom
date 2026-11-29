@@ -1,0 +1,103 @@
+// Copyright 2026 bong-water-water-bong
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// GGML_OP_SOFT_MAX with an f32 mask, no ALiBi, no sinks (engine#3549: a Qwen2.5-VL vision tower's window attention,
+// ZAYA1-VL-8B, softmaxes [n_kv, n_q, n_head] scores with a [n_kv, n_q] window mask). One lane per row, three passes,
+// as common.softmax_rows_f32 (fork #521, which refuses a mask). Same arithmetic as ggml-cpu's
+// ggml_compute_forward_soft_max_f32: w = x * scale + mask[q_row, :], max over w, exp(w - max), times 1 / sum. The mask
+// row is the query row (row mod q_rows) and is shared by every head, as the CPU's i11 = i01 with a mask of ne12 = ne13
+// = 1 (the matcher requires it). Rows, columns, the query-row count and the mask's row stride follow the image, so they
+// are launch arguments: one program per scale.
+
+amdgpu.target<gfx11-generic> @ggml_softmax_mask_rows_f32_gfx11_wave64 {subgroup_size = 64}
+
+config.decl @ggml.softmax_mask_rows_f32.scale : f32
+
+kernel.def target(@ggml_softmax_mask_rows_f32_gfx11_wave64) export("ggml_softmax_mask_rows_f32") @ggml_softmax_mask_rows_f32(%column_count: index, %row_count: index, %q_row_count: index, %mask_stride: index, %mask_span: index) {
+  %one = index.constant 1 : index
+  %sixtyfour = index.constant 64 : index
+  %rounding = index.constant 63 : index
+  %rounded = index.add %row_count, %rounding : index
+  %groups = index.div %rounded, %sixtyfour : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%sixtyfour, %one, %one) : index
+} launch(%column_count: index, %row_count: index, %q_row_count: index, %mask_stride: index, %mask_span: index, %input: buffer, %mask: buffer, %output: buffer) {
+  %cols = index.assume %column_count [range(%column_count, 1, 65536)] : index
+  %rows = index.assume %row_count [range(%row_count, 1, 16777216)] : index
+  %q_rows = index.assume %q_row_count [range(%q_row_count, 1, 16777216)] : index
+  %m_stride = index.assume %mask_stride [range(%mask_stride, 1, 1073741824)] : index
+  %m_span = index.assume %mask_span [range(%mask_span, 1, 1073741824)] : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c64 = index.constant 64 : index
+  %c0_f32 = scalar.constant 0.0 : f32
+  %c1_f32 = scalar.constant 1.0 : f32
+  %lowest = scalar.constant -3.40282347e+38 : f32
+  %scale = config.get @ggml.softmax_mask_rows_f32.scale : f32
+  %zero_offset = index.constant 0 : offset
+  %group = kernel.workgroup.id<x> : index
+  %lane = kernel.workitem.id<x> : index
+  %base = index.mul %group, %c64 : index
+  %row0 = index.add %base, %lane : index
+  %valid = index.cmp ult, %row0, %rows : index
+  %input_noalias, %mask_noalias, %output_noalias = buffer.assume.noalias %input, %mask, %output : buffer, buffer, buffer
+  %input_view = buffer.view %input_noalias[%zero_offset] : buffer -> view<[%rows]x[%cols]xf32>
+  %output_view = buffer.view %output_noalias[%zero_offset] : buffer -> view<[%rows]x[%cols]xf32>
+  // every load sits under the row guard, so the row index is proven < rows (the device JIT's bounds check)
+  scf.if %valid {
+    %row = index.assume %row0 [lt(%row0, %rows)] : index
+    %q_row = index.rem %row, %q_rows : index
+    %mask_row_base = index.mul %q_row, %m_stride : index
+    %maximum = scf.for %column = [%c0 to %cols step %c1](%running = %lowest : f32) -> (f32) {
+      %value = view.load %input_view[%row, %column] : view<[%rows]x[%cols]xf32> -> f32
+      %m_index0 = index.add %mask_row_base, %column : index
+      %m_index, %m_bound = index.assume %m_index0, %m_span [lt(%m_index0, %m_span)] : index, index
+      %m_view = buffer.view %mask_noalias[%zero_offset] : buffer -> view<[%m_bound]xf32>
+      %m = view.load %m_view[%m_index] : view<[%m_bound]xf32> -> f32
+      %scaled = scalar.mulf %value, %scale : f32
+      %w = scalar.addf %scaled, %m : f32
+      %next = scalar.maxnumf %running, %w : f32
+      scf.yield %next : f32
+    }
+    %total = scf.for %column = [%c0 to %cols step %c1](%running = %c0_f32 : f32) -> (f32) {
+      %value = view.load %input_view[%row, %column] : view<[%rows]x[%cols]xf32> -> f32
+      %m_index0 = index.add %mask_row_base, %column : index
+      %m_index, %m_bound = index.assume %m_index0, %m_span [lt(%m_index0, %m_span)] : index, index
+      %m_view = buffer.view %mask_noalias[%zero_offset] : buffer -> view<[%m_bound]xf32>
+      %m = view.load %m_view[%m_index] : view<[%m_bound]xf32> -> f32
+      %scaled = scalar.mulf %value, %scale : f32
+      %w = scalar.addf %scaled, %m : f32
+      %shifted = scalar.subf %w, %maximum : f32
+      %exponential = scalar.expf<afn> %shifted : f32
+      %next = scalar.addf %running, %exponential : f32
+      scf.yield %next : f32
+    }
+    %inverse = scalar.divf %c1_f32, %total : f32
+    %unused = scf.for %column = [%c0 to %cols step %c1](%carry = %c0_f32 : f32) -> (f32) {
+      %value = view.load %input_view[%row, %column] : view<[%rows]x[%cols]xf32> -> f32
+      %m_index0 = index.add %mask_row_base, %column : index
+      %m_index, %m_bound = index.assume %m_index0, %m_span [lt(%m_index0, %m_span)] : index, index
+      %m_view = buffer.view %mask_noalias[%zero_offset] : buffer -> view<[%m_bound]xf32>
+      %m = view.load %m_view[%m_index] : view<[%m_bound]xf32> -> f32
+      %scaled = scalar.mulf %value, %scale : f32
+      %w = scalar.addf %scaled, %m : f32
+      %shifted = scalar.subf %w, %maximum : f32
+      %exponential = scalar.expf<afn> %shifted : f32
+      %probability = scalar.mulf %exponential, %inverse : f32
+      view.store %probability, %output_view[%row, %column] : f32, view<[%rows]x[%cols]xf32>
+      scf.yield %carry : f32
+    }
+  }
+  kernel.return
+}

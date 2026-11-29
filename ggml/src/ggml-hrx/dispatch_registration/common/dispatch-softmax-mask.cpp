@@ -1,0 +1,99 @@
+// Copyright 2026 bong-water-water-bong
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#include "dispatch-softmax-mask.h"
+
+#include "dispatch-mul-mat-common.h"
+#include "graph/op-params.h"
+#include "kernel-corpus/kernel-corpus-catalog-verify.h"
+
+#include <cmath>
+#include <cstdint>
+#include <string>
+#include <utility>
+
+// engine#3549: GGML_OP_SOFT_MAX with an f32 mask, as a Qwen2.5-VL vision tower's window attention (ZAYA1-VL-8B) runs it
+// on the non-flash-attention path: scores [n_kv, n_q, n_head] with a [n_kv, n_q] mask shared by every head.
+// common.softmax_rows_f32 (fork #521) refuses a mask; this one takes only a mask, so the two never compete.
+namespace ggml::hrx {
+
+namespace {
+
+static constexpr KernelCatalogRef kSoftmaxMaskRowsF32Kernel =
+    GGML_HRX_KERNEL_REF("loom_libs", "ggml_softmax_mask_rows_f32");
+
+bool match_softmax_mask_rows_f32(const DispatchMatchContext & context, DispatchMatch & dispatch_match) {
+    const GraphNode * node = context.root_node;
+    if (node == nullptr || node->inputs.size() != 2) {
+        return false;  // no mask: common.softmax_rows_f32; a third input (sinks): the CPU
+    }
+    const SoftMaxParams * params = op_params_as<SoftMaxParams>(node->params);
+    if (params == nullptr || !std::isfinite(params->scale) || params->max_bias != 0.0f) {
+        return false;  // ALiBi stays on the CPU
+    }
+    const Value * input  = context.graph.values().find(node->inputs[0]);
+    const Value * mask   = context.graph.values().find(node->inputs[1]);
+    const Value * output = context.graph.values().find(node->output);
+    if (input == nullptr || mask == nullptr || output == nullptr || input->type != GGML_TYPE_F32 ||
+        mask->type != GGML_TYPE_F32 || output->type != GGML_TYPE_F32 || !input->contiguous || !output->contiguous ||
+        input->ne != output->ne) {
+        return false;  // an f16 mask (the flash-attention path's) is not taken here
+    }
+    const int64_t cols = input->ne[0], q_rows = input->ne[1];
+    const int64_t rows = input->ne[1] * input->ne[2] * input->ne[3];
+    // the CPU reads mask row i01 (columns 0..ne00-1) for every head: one mask plane, at least as wide and as tall
+    if (cols < 1 || cols > 65535 || rows < 1 || rows > 16777215 || mask->nb[0] != sizeof(float) ||
+        mask->ne[0] < cols || mask->ne[1] < q_rows || mask->ne[2] != 1 || mask->ne[3] != 1 ||
+        mask->nb[1] % sizeof(float) != 0) {
+        return false;
+    }
+    const int64_t mask_stride = static_cast<int64_t>(mask->nb[1] / sizeof(float));
+    const int64_t mask_span   = (q_rows - 1) * mask_stride + cols;
+    if (mask_stride < cols || mask_span > (int64_t{ 1 } << 30)) {
+        return false;
+    }
+    Dispatch dispatch;
+    dispatch.kernel                         = make_kernel_specialization(kSoftmaxMaskRowsF32Kernel);
+    // every size follows the image (fork #530 review): one program per scale
+    dispatch.kernel.workload_specialization = WorkloadSpecialization::Dynamic;
+    dispatch.kernel.compile_parameters.emplace("ggml.softmax_mask_rows_f32.scale",
+                                               common_to_config_value(params->scale));
+    dispatch.kernel.integer_parameters.emplace("column_count", cols);
+    dispatch.kernel.integer_parameters.emplace("row_count", rows);
+    dispatch.kernel.integer_parameters.emplace("q_row_count", q_rows);
+    dispatch.kernel.integer_parameters.emplace("mask_stride", mask_stride);
+    dispatch.kernel.integer_parameters.emplace("mask_span", mask_span);
+    dispatch.bindings.push_back({ input->storage_root, input->storage_offset, input->byte_count });
+    dispatch.bindings.push_back({ mask->storage_root, mask->storage_offset, static_cast<size_t>(mask_span) * sizeof(float) });
+    dispatch.bindings.push_back({ output->id, 0, output->byte_count });
+    dispatch_match.covered_nodes.push_back(context.root_index);
+    dispatch_match.dispatches.push_back(std::move(dispatch));
+    return true;
+}
+
+}  // namespace
+
+void register_softmax_mask_dispatches(DispatchRegistryBuilder & registry) {
+    registry.add({
+        "common.softmax_mask_rows_f32",
+        GGML_OP_SOFT_MAX,
+        DispatchMatchKind::SingleOp,
+        0,
+        DispatchSource::Common,
+        match_softmax_mask_rows_f32,
+    });
+}
+
+}  // namespace ggml::hrx
