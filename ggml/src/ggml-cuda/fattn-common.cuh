@@ -7,6 +7,8 @@
 #include "vecdotq.cuh"
 
 #include <cstdint>
+#include <cstdlib>
+#include <climits>
 
 #define FATTN_KQ_STRIDE       256
 #define HALF_MAX_HALF         __float2half(65504.0f/2) // Use neg. of this instead of -INFINITY to initialize KQ max vals to avoid NaN upon subtraction.
@@ -1567,6 +1569,20 @@ void launch_fattn(
                 parallel_blocks = parallel_blocks_test;
             }
         }
+
+#if defined(GGML_USE_HIP)
+        if (GGML_CUDA_CC_IS_GCN(cc)) {
+            const char * value = std::getenv("GGML_HIP_FATTN_PARALLEL_BLOCKS");
+            if (value && value[0] >= '1' && value[0] <= '9') {
+                char * end = nullptr;
+                const long requested = std::strtol(value, &end, 10);
+                const int64_t max_blocks = std::min<int64_t>({ntiles_KV, 65535, int64_t(ggml_cuda_info().devices[id].smpb / sizeof(float2)), INT_MAX / ggml_nelements(KQV)});
+                if (*end == '\0' && requested > 0 && requested <= INT_MAX && max_blocks > 0) {
+                    parallel_blocks = int(std::min<int64_t>(requested, max_blocks));
+                }
+            }
+        }
+#endif
 
         blocks_num.x = ntiles_x;
         blocks_num.y = parallel_blocks;
