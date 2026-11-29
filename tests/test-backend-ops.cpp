@@ -10950,6 +10950,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_im2col(GGML_TYPE_F32, GGML_TYPE_F32, GGML_TYPE_F16));
     test_cases.emplace_back(new test_im2col(GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_F32));
     test_cases.emplace_back(new test_im2col(GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+    // engine#3549: a vision projector's patch embedding (16x16 patches, stride 16, f16 columns)
+    test_cases.emplace_back(new test_im2col(GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_F16, {96, 64, 3, 1}, {16, 16, 3, 768}, 16, 16, 0, 0, 1, 1, true));
+    // engine#3549: ZAYA1-VL-8B's window attention (Qwen2.5-VL tower), 16 heads sharing one f32 mask plane, 336 px image
+    test_cases.emplace_back(new test_soft_max(GGML_TYPE_F32, {576, 576, 1, 1}, true, false, GGML_TYPE_F32, {16, 1}, 0.125f, 0.0f));
+    test_cases.emplace_back(new test_soft_max(GGML_TYPE_F32, {100, 37, 1, 1}, true, false, GGML_TYPE_F32, {3, 2}, 0.3f, 0.0f));
     for (int s0 : {1, 3}) {
         for (int s1 : {1, 3}) {
             for (int p0 : {0, 3}) {
@@ -11529,6 +11534,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
     // in-place tests
     test_cases.emplace_back(new test_rms_norm(GGML_TYPE_F32, {64, 5, 4, 3}, false, 1e-6f, true));
+    // engine#3554: a per-head view whose head and token strides do not line up (OpenELM's q/k norm reads a view
+    // of the fused QKV row): the view halves every dim, so rows of 64 / 128 at the kernel's sizes
+    for (int64_t n : { 128, 256 }) {
+        test_cases.emplace_back(new test_rms_norm(GGML_TYPE_F32, { n, 32, 4, 2 }, true, 1e-6f));
+    }
     // shapes below exceed the CUDA gridDim.y/gridDim.z limit of 65535 (#27901)
     test_cases.emplace_back(new test_norm        (GGML_TYPE_F32, {4, 1, 65536, 1}, false, 1e-6f));
     test_cases.emplace_back(new test_rms_norm    (GGML_TYPE_F32, {4, 1, 65536, 1}, false, 1e-6f, false));
@@ -12485,6 +12495,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_soft_max(GGML_TYPE_F32, {16, 2, 32, 1}, mask, sinks, GGML_TYPE_F16, {1, 1}, 0.1f, 0.0f, true));
         }
     }
+    // engine#3491: Inkling's loop controller softmaxes 2..5 logits per row at scale 1/48, no mask (HRX softmax_rows)
+    for (int64_t ne0 : {2, 3, 4, 5}) {
+        for (int64_t ne1 : {1, 3, 4}) {
+            test_cases.emplace_back(new test_soft_max(GGML_TYPE_F32, {ne0, ne1, 369, 1}, false, false, GGML_TYPE_F32, {1, 1}, 1.0f/48.0f, 0.0f));
+        }
+    }
     test_cases.emplace_back(new test_soft_max(GGML_TYPE_F32, {16, 2, 32, 1}, true,  true,  GGML_TYPE_F32, {1, 1}, 0.1f, 0.0f));
     test_cases.emplace_back(new test_soft_max(GGML_TYPE_F32, {16, 2, 32, 1}, true,  false, GGML_TYPE_F16, {1, 1}, 0.1f, 0.0f));
     test_cases.emplace_back(new test_soft_max(GGML_TYPE_F32, {16, 2, 32, 1}, false, true,  GGML_TYPE_F32, {1, 1}, 0.1f, 0.0f));
@@ -12559,6 +12575,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                                     // the per-section position read is checked on a batch-sized launch
                                     test_cases.emplace_back(new test_rope(type, {128,  16, 300, 1}, 128, GGML_ROPE_TYPE_IMROPE,  512, fs, ef, af, ff, v, fw));
                                     test_cases.emplace_back(new test_rope(type, { 80,  16, 2, 1},  80, GGML_ROPE_TYPE_VISION, 512, fs, ef, af, ff, v, fw)); // rope_multi,m-rope (qwen2vl ViT)
+                                    // engine#3549: the Qwen3.5 vision encoder's rotation (head 64, 12 heads, 256 patches)
+                                    test_cases.emplace_back(new test_rope(type, { 64,  12, 256, 1},  64, GGML_ROPE_TYPE_VISION, 512, fs, ef, af, ff, v, fw));
                                     test_cases.emplace_back(new test_rope(type, {128,  16, 2, 1}, 128, GGML_ROPE_TYPE_IMROPE, 512, fs, ef, af, ff, v, fw)); // rope_multi,m-rope (qwen3vl)
                                     test_cases.emplace_back(new test_rope(type, {16, 16, 8192, 1}, 16, GGML_ROPE_TYPE_IMROPE, 512, fs, ef, af, ff, v, fw));
                                 }
@@ -12769,6 +12787,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_interpolate(GGML_TYPE_F32, {2, 5, 7, 11}, {5, 7, 11, 13}, (ggml_scale_mode)(mode | (int) GGML_SCALE_FLAG_ALIGN_CORNERS)));
         test_cases.emplace_back(new test_interpolate(GGML_TYPE_F32, {1, 4, 3, 2}, {2, 8, 3, 2}, (ggml_scale_mode)(mode | (int) GGML_SCALE_FLAG_ALIGN_CORNERS)));
         test_cases.emplace_back(new test_interpolate(GGML_TYPE_F32, {4, 1, 3, 2}, {1, 1, 3, 2}, (ggml_scale_mode)(mode | (int) GGML_SCALE_FLAG_ALIGN_CORNERS)));
+        // engine#3549: a vision projector's position-embedding resize (bilinear | align corners, dims 0 and 1 only)
+        test_cases.emplace_back(new test_interpolate(GGML_TYPE_F32, {48, 48, 768, 1}, {6, 6, 768, 1}, (ggml_scale_mode)(mode | (int) GGML_SCALE_FLAG_ALIGN_CORNERS)));
     }
 
     test_cases.emplace_back(new test_sum());

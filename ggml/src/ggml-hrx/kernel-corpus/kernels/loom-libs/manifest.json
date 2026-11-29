@@ -810,6 +810,15 @@
    "path": "ops/softplus_f32.loom"
   },
   {
+   "path": "ops/upscale_bilinear_f32.loom"
+  },
+  {
+   "path": "ops/im2col_f32_f16.loom"
+  },
+  {
+   "path": "ops/rope_vision_f32.loom"
+  },
+  {
    "path": "ops/ssm_conv/decode_dconv4_silu_f32.loom"
   },
   {
@@ -847,6 +856,9 @@
   },
   {
    "path": "ops/zaya_cca_qk_norm_decode_f32.loom"
+  },
+  {
+   "path": "ops/softmax_mask_rows_f32.loom"
   }
  ],
  "exports": [
@@ -14420,6 +14432,217 @@
    "compile_dependencies": []
   },
   {
+   "name": "ggml_upscale_bilinear_f32",
+   "family": "loom_libs",
+   "symbol": "ggml_upscale_bilinear_f32",
+   "source": "ops/upscale_bilinear_f32.loom",
+   "workload_parameters": [
+    {
+     "name": "element_count",
+     "type": "index"
+    },
+    {
+     "name": "source_span",
+     "type": "index"
+    },
+    {
+     "name": "out_ne0",
+     "type": "index"
+    },
+    {
+     "name": "out_ne1",
+     "type": "index"
+    }
+   ],
+   "launch_parameters": [
+    {
+     "name": "element_count",
+     "type": "index"
+    },
+    {
+     "name": "source_span",
+     "type": "index"
+    },
+    {
+     "name": "out_ne0",
+     "type": "index"
+    },
+    {
+     "name": "out_ne1",
+     "type": "index"
+    }
+   ],
+   "bindings": [
+    "source",
+    "output"
+   ],
+   "binding_access": [
+    "read",
+    "read_write"
+   ],
+   "target_selector": "",
+   "compile_recipe": {
+    "mode": "direct",
+    "primary_sources": [
+     "ops/upscale_bilinear_f32.loom"
+    ],
+    "library_sources": []
+   },
+   "compile_dependencies": []
+  },
+  {
+   "name": "ggml_im2col_f32_f16",
+   "family": "loom_libs",
+   "symbol": "ggml_im2col_f32_f16",
+   "source": "ops/im2col_f32_f16.loom",
+   "workload_parameters": [
+    {
+     "name": "element_count",
+     "type": "index"
+    },
+    {
+     "name": "source_span",
+     "type": "index"
+    },
+    {
+     "name": "img_w",
+     "type": "index"
+    },
+    {
+     "name": "img_h",
+     "type": "index"
+    },
+    {
+     "name": "out_w",
+     "type": "index"
+    },
+    {
+     "name": "out_h",
+     "type": "index"
+    },
+    {
+     "name": "stride_c",
+     "type": "index"
+    },
+    {
+     "name": "stride_n",
+     "type": "index"
+    }
+   ],
+   "launch_parameters": [
+    {
+     "name": "element_count",
+     "type": "index"
+    },
+    {
+     "name": "source_span",
+     "type": "index"
+    },
+    {
+     "name": "img_w",
+     "type": "index"
+    },
+    {
+     "name": "img_h",
+     "type": "index"
+    },
+    {
+     "name": "out_w",
+     "type": "index"
+    },
+    {
+     "name": "out_h",
+     "type": "index"
+    },
+    {
+     "name": "stride_c",
+     "type": "index"
+    },
+    {
+     "name": "stride_n",
+     "type": "index"
+    }
+   ],
+   "bindings": [
+    "source",
+    "output"
+   ],
+   "binding_access": [
+    "read",
+    "read_write"
+   ],
+   "target_selector": "",
+   "compile_recipe": {
+    "mode": "direct",
+    "primary_sources": [
+     "ops/im2col_f32_f16.loom"
+    ],
+    "library_sources": []
+   },
+   "compile_dependencies": []
+  },
+  {
+   "name": "ggml_rope_vision_f32",
+   "family": "loom_libs",
+   "symbol": "ggml_rope_vision_f32",
+   "source": "ops/rope_vision_f32.loom",
+   "workload_parameters": [
+    {
+     "name": "pair_count",
+     "type": "index"
+    },
+    {
+     "name": "source_span",
+     "type": "index"
+    },
+    {
+     "name": "position_count",
+     "type": "index"
+    },
+    {
+     "name": "token_count",
+     "type": "index"
+    }
+   ],
+   "launch_parameters": [
+    {
+     "name": "pair_count",
+     "type": "index"
+    },
+    {
+     "name": "source_span",
+     "type": "index"
+    },
+    {
+     "name": "position_count",
+     "type": "index"
+    },
+    {
+     "name": "token_count",
+     "type": "index"
+    }
+   ],
+   "bindings": [
+    "source",
+    "positions",
+    "output"
+   ],
+   "binding_access": [
+    "read",
+    "read",
+    "read_write"
+   ],
+   "target_selector": "",
+   "compile_recipe": {
+    "mode": "direct",
+    "primary_sources": [
+     "ops/rope_vision_f32.loom"
+    ],
+    "library_sources": []
+   },
+   "compile_dependencies": []
+  },
+  {
    "name": "ggml_hadamard_f32",
    "family": "loom_libs",
    "symbol": "ggml_hadamard_f32",
@@ -14614,6 +14837,75 @@
     "mode": "direct",
     "primary_sources": [
      "ops/attention_sink_f32.loom"
+    ],
+    "library_sources": []
+   },
+   "compile_dependencies": []
+  },
+  {
+   "name": "ggml_softmax_mask_rows_f32",
+   "family": "loom_libs",
+   "symbol": "ggml_softmax_mask_rows_f32",
+   "source": "ops/softmax_mask_rows_f32.loom",
+   "workload_parameters": [
+    {
+     "name": "column_count",
+     "type": "index"
+    },
+    {
+     "name": "row_count",
+     "type": "index"
+    },
+    {
+     "name": "q_row_count",
+     "type": "index"
+    },
+    {
+     "name": "mask_stride",
+     "type": "index"
+    },
+    {
+     "name": "mask_span",
+     "type": "index"
+    }
+   ],
+   "launch_parameters": [
+    {
+     "name": "column_count",
+     "type": "index"
+    },
+    {
+     "name": "row_count",
+     "type": "index"
+    },
+    {
+     "name": "q_row_count",
+     "type": "index"
+    },
+    {
+     "name": "mask_stride",
+     "type": "index"
+    },
+    {
+     "name": "mask_span",
+     "type": "index"
+    }
+   ],
+   "bindings": [
+    "input",
+    "mask",
+    "output"
+   ],
+   "binding_access": [
+    "read",
+    "read",
+    "read_write"
+   ],
+   "target_selector": "",
+   "compile_recipe": {
+    "mode": "direct",
+    "primary_sources": [
+     "ops/softmax_mask_rows_f32.loom"
     ],
     "library_sources": []
    },

@@ -300,6 +300,10 @@ ggml_add_backend_library(ggml-hrx
     dispatch_registration/common/dispatch-pad.h
     dispatch_registration/common/dispatch-small-rows.cpp
     dispatch_registration/common/dispatch-small-rows.h
+    dispatch_registration/common/dispatch-strided-elementwise.cpp
+    dispatch_registration/common/dispatch-strided-elementwise.h
+    dispatch_registration/common/dispatch-rmsnorm-strided.cpp
+    dispatch_registration/common/dispatch-rmsnorm-strided.h
     dispatch_registration/common/dispatch-mul-mat-id-decode.cpp
     dispatch_registration/common/dispatch-mul-mat-id-decode.h
     dispatch_registration/common/dispatch-res-scale-pair.cpp
@@ -322,6 +326,14 @@ ggml_add_backend_library(ggml-hrx
     dispatch_registration/common/dispatch-attention-sink.h
     dispatch_registration/common/dispatch-softplus.cpp
     dispatch_registration/common/dispatch-softplus.h
+    dispatch_registration/common/dispatch-upscale.cpp
+    dispatch_registration/common/dispatch-upscale.h
+    dispatch_registration/common/dispatch-im2col.cpp
+    dispatch_registration/common/dispatch-im2col.h
+    dispatch_registration/common/dispatch-rope-vision.cpp
+    dispatch_registration/common/dispatch-rope-vision.h
+    dispatch_registration/common/dispatch-softmax-mask.cpp
+    dispatch_registration/common/dispatch-softmax-mask.h
     dispatch_registration/common/dispatch-flash-attention-streams.cpp
     dispatch_registration/common/dispatch-flash-attention-streams.h
     dispatch_registration/common/dispatch-scale.h

@@ -1,4 +1,5 @@
 #include "dispatch-unary.h"
+#include "../../binary-limits.h"
 
 #include "ggml.h"
 #include "kernel-corpus/kernel-corpus-catalog-verify.h"
@@ -64,7 +65,7 @@ static bool match_scale_bias_f32_dispatch(const DispatchMatchContext & context, 
         !std::isfinite(params->bias) || input->type != GGML_TYPE_F32 || output->type != GGML_TYPE_F32 ||
         !input->contiguous || !output->contiguous || !same_shape(*input, *output) ||
         !scale_storage_is_safe(*input, *output) || output->element_count <= 0 ||
-        static_cast<uint64_t>(output->element_count) > std::numeric_limits<uint32_t>::max()) {
+        static_cast<uint64_t>(output->element_count) > ggml::hrx::kElementwiseF32MaxElements) {   // engine#3521
         return false;
     }
 
@@ -100,7 +101,7 @@ static bool match_unary_f32_dispatch(const DispatchMatchContext & context, Dispa
 
     if (output->type != GGML_TYPE_F32 || input->type != GGML_TYPE_F32 || !same_shape(*output, *input) ||
         !output->contiguous || !input->contiguous || output->element_count <= 0 ||
-        static_cast<uint64_t>(output->element_count) > std::numeric_limits<uint32_t>::max()) {
+        static_cast<uint64_t>(output->element_count) > ggml::hrx::kElementwiseF32MaxElements) {   // engine#3521
         return false;
     }
 

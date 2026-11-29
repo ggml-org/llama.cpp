@@ -20,6 +20,8 @@
 #include <memory>
 #include <sstream>
 #include <string>
+#include <array>
+#include <map>
 #include <functional>
 #include <utility>
 #include <vector>
@@ -1255,6 +1257,99 @@ static void run_binary_span_cap_placement_case() {
     ggml_backend_free(hrx_backend);
 }
 
+// engine#3521, part 2: a same-shape ADD whose input is a MUL_MAT output (attention's KQ path) used to be claimed by
+// supported_qwen_attention_residual_add_tensor with no size bound: past 2^29 the binary predicate declined it, this one
+// claimed it, and graph_compute failed ("unsupported HRX node ... ADD f32[44032,512,24]", Compute error on a 45k-token
+// Inkling prompt). Claimed inside the range, declined past it. No allocation: supports_op only.
+static void run_qwen_add_span_cap_placement_case() {
+    ggml_backend_t hrx_backend = ggml_backend_hrx_init(0);
+    REQUIRE(hrx_backend != nullptr);
+    ggml_init_params params = {};
+    params.mem_size         = 1024 * 1024;
+    params.no_alloc         = true;
+    ggml_context * ctx      = ggml_init(params);
+    REQUIRE(ctx != nullptr);
+    auto kq_add = [&](int64_t n_kv) {   // KQ = mul_mat(K, Q): [n_kv, 512 tokens, 24 heads], then + a same-shape term
+        ggml_tensor * k  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 64, n_kv, 24);
+        ggml_tensor * q  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 64, 512, 24);
+        ggml_tensor * kq = ggml_mul_mat(ctx, k, q);
+        return ggml_add(ctx, kq, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_kv, 512, 24));
+    };
+    ggml_tensor * inside  = kq_add(11264);   // 138,412,032 elements (the issue's original shape)
+    ggml_tensor * outside = kq_add(44032);   // 541,065,216: just past 2^29 (the measured failure)
+    REQUIRE(inside->src[0]->op == GGML_OP_MUL_MAT);
+    REQUIRE(ggml_nelements(outside) > (int64_t{ 1 } << 29));
+    REQUIRE(ggml_backend_supports_op(hrx_backend, inside));
+    REQUIRE(!ggml_backend_supports_op(hrx_backend, outside));
+    ggml_free(ctx);
+    ggml_backend_free(hrx_backend);
+}
+
+// engine#3521, part 2: ggml_scale_f32 / ggml_unary_f32 ASSUME their element count is in range (now 2^29; it was 2^27
+// while the host admitted up to 2^32 - undefined behaviour, not an error). SCALE and NEG are claimed at 276,824,064
+// elements and declined at 542,113,792. No allocation.
+static void run_elementwise_span_cap_placement_case() {
+    ggml_backend_t hrx_backend = ggml_backend_hrx_init(0);
+    REQUIRE(hrx_backend != nullptr);
+    ggml_init_params params = {};
+    params.mem_size         = 1024 * 1024;
+    params.no_alloc         = true;
+    ggml_context * ctx      = ggml_init(params);
+    REQUIRE(ctx != nullptr);
+    auto x = [&](int64_t ne2) { return ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 11264, 512, ne2); };
+    REQUIRE(ggml_backend_supports_op(hrx_backend, ggml_scale(ctx, x(48), 0.5f)));
+    REQUIRE(!ggml_backend_supports_op(hrx_backend, ggml_scale(ctx, x(94), 0.5f)));
+    REQUIRE(ggml_backend_supports_op(hrx_backend, ggml_neg(ctx, x(48))));
+    REQUIRE(!ggml_backend_supports_op(hrx_backend, ggml_neg(ctx, x(94))));
+    ggml_free(ctx);
+    ggml_backend_free(hrx_backend);
+}
+
+// engine#3521, part 2: SCALE (x 0.5) and NEG of 276,824,064 elements on HRX against the CPU at tolerance 0 (halving and
+// negating the pattern's multiples of 1/8 are exact). Before the fix these ran past the kernels' 2^27 assume. ~6.6 GB:
+// registered only with HRX_OPS_LONG=1.
+static void run_unary_f32_long_span_cpu_reference_case(bool scale) {
+    const int64_t ne0 = 11264, ne1 = 512, ne2 = 48;
+    ggml_backend_t cpu_backend = init_cpu_backend();
+    ggml_backend_t hrx_backend = ggml_backend_hrx_init(0);
+    REQUIRE(hrx_backend != nullptr);
+    ggml_init_params params = {};
+    params.mem_size         = 1024 * 1024;
+    params.no_alloc         = true;
+    ggml_context * cpu_ctx  = ggml_init(params);
+    ggml_context * hrx_ctx  = ggml_init(params);
+    REQUIRE(cpu_ctx != nullptr && hrx_ctx != nullptr);
+    ggml_tensor * cpu_x      = ggml_new_tensor_3d(cpu_ctx, GGML_TYPE_F32, ne0, ne1, ne2);
+    ggml_tensor * hrx_x      = ggml_new_tensor_3d(hrx_ctx, GGML_TYPE_F32, ne0, ne1, ne2);
+    ggml_tensor * cpu_output = scale ? ggml_scale(cpu_ctx, cpu_x, 0.5f) : ggml_neg(cpu_ctx, cpu_x);
+    ggml_tensor * hrx_output = scale ? ggml_scale(hrx_ctx, hrx_x, 0.5f) : ggml_neg(hrx_ctx, hrx_x);
+    REQUIRE(ggml_nelements(hrx_output) > (int64_t{ 1 } << 28));
+    ggml_cgraph * cpu_graph = ggml_new_graph(cpu_ctx);
+    ggml_cgraph * hrx_graph = ggml_new_graph(hrx_ctx);
+    ggml_build_forward_expand(cpu_graph, cpu_output);
+    ggml_build_forward_expand(hrx_graph, hrx_output);
+    require_kernel_subsequence(scheduled_kernel_sequence(hrx_graph),
+                               { scale ? "loom_libs:ggml_scale_f32" : "loom_libs:ggml_unary_f32" });
+    ggml_backend_buffer_t cpu_buffer = ggml_backend_alloc_ctx_tensors(cpu_ctx, cpu_backend);
+    ggml_backend_buffer_t hrx_buffer = ggml_backend_alloc_ctx_tensors(hrx_ctx, hrx_backend);
+    REQUIRE(cpu_buffer != nullptr && hrx_buffer != nullptr);
+    {
+        const std::vector<float> x = make_pattern_f32(static_cast<size_t>(ggml_nelements(hrx_x)), 3, 0.125f);
+        set_tensor_pair_bytes(cpu_backend, cpu_x, hrx_backend, hrx_x, x.data(), x.size() * sizeof(float));
+    }
+    REQUIRE(ggml_backend_graph_compute(cpu_backend, cpu_graph) == GGML_STATUS_SUCCESS);
+    REQUIRE(ggml_backend_graph_compute(hrx_backend, hrx_graph) == GGML_STATUS_SUCCESS);
+    ggml_backend_synchronize(cpu_backend);
+    ggml_backend_synchronize(hrx_backend);
+    require_close(get_f32_tensor(hrx_backend, hrx_output), get_f32_tensor(cpu_backend, cpu_output), 0.0f);
+    ggml_backend_buffer_free(cpu_buffer);
+    ggml_backend_buffer_free(hrx_buffer);
+    ggml_free(cpu_ctx);
+    ggml_free(hrx_ctx);
+    ggml_backend_free(cpu_backend);
+    ggml_backend_free(hrx_backend);
+}
+
 static void run_rmsnorm_binary_add_cpu_reference_case() {
     ggml_backend_t cpu_backend = init_cpu_backend();
     ggml_backend_t hrx_backend = ggml_backend_hrx_init(0);
@@ -1638,56 +1733,6 @@ static void run_vision_patch_embed_mul_mat_f16_case(int64_t k, int64_t n, int64_
     ggml_backend_synchronize(hrx_backend);
     // both widen f16 to f32 and accumulate in f32; only the summation order differs
     require_close(get_f32_tensor(hrx_backend, hrx_out), get_f32_tensor(cpu_backend, cpu_out), 2e-3f, 2e-3f);
-
-    ggml_backend_buffer_free(cpu_buffer);
-    ggml_backend_buffer_free(hrx_buffer);
-    ggml_free(cpu_ctx);
-    ggml_free(hrx_ctx);
-    ggml_backend_free(cpu_backend);
-    ggml_backend_free(hrx_backend);
-}
-
-// engine#3549: qwen3vl's spatial merge (tools/mtmd/models/qwen3vl.cpp) on the patch-embed output [w, h, c]:
-// cont_4d(permute(x, 1,2,0,3)) -> [2c, w/2, h], then cont_3d(permute(reshape_4d(..., 2c, w/2, 2, h/2), 0,2,1,3)) ->
-// [c, w*h]. Both CONTs read permuted views; each must be the strided-source copy, and the result exact.
-static void run_vision_spatial_merge_cont_case(int64_t w, int64_t h, int64_t c) {
-    ggml_backend_t cpu_backend = init_cpu_backend();
-    ggml_backend_t hrx_backend = ggml_backend_hrx_init(0);
-    REQUIRE(hrx_backend != nullptr);
-    ggml_init_params params = {};
-    params.mem_size         = 1024 * 1024;
-    params.no_alloc         = true;
-    ggml_context * cpu_ctx  = ggml_init(params);
-    ggml_context * hrx_ctx  = ggml_init(params);
-    REQUIRE(cpu_ctx != nullptr && hrx_ctx != nullptr);
-    const auto merge = [=](ggml_context * ctx, ggml_tensor * inp) {
-        ggml_tensor * a = ggml_permute(ctx, inp, 1, 2, 0, 3);           // [w, h, c, 1] -> [c, w, h, 1]
-        a = ggml_cont_4d(ctx, a, c * 2, w / 2, h, 1);
-        a = ggml_reshape_4d(ctx, a, c * 2, w / 2, 2, h / 2);
-        a = ggml_permute(ctx, a, 0, 2, 1, 3);
-        return ggml_cont_3d(ctx, a, c, w * h, 1);
-    };
-    ggml_tensor * cpu_in  = ggml_new_tensor_3d(cpu_ctx, GGML_TYPE_F32, w, h, c);
-    ggml_tensor * hrx_in  = ggml_new_tensor_3d(hrx_ctx, GGML_TYPE_F32, w, h, c);
-    ggml_tensor * cpu_out = merge(cpu_ctx, cpu_in);
-    ggml_tensor * hrx_out = merge(hrx_ctx, hrx_in);
-    ggml_cgraph * cpu_graph = ggml_new_graph(cpu_ctx);
-    ggml_cgraph * hrx_graph = ggml_new_graph(hrx_ctx);
-    ggml_build_forward_expand(cpu_graph, cpu_out);
-    ggml_build_forward_expand(hrx_graph, hrx_out);
-    require_kernel_subsequence(scheduled_kernel_sequence(hrx_graph),
-                               { "loom_libs:ggml_copy_strided_source_f32", "loom_libs:ggml_copy_strided_source_f32" });
-
-    ggml_backend_buffer_t cpu_buffer = ggml_backend_alloc_ctx_tensors(cpu_ctx, cpu_backend);
-    ggml_backend_buffer_t hrx_buffer = ggml_backend_alloc_ctx_tensors(hrx_ctx, hrx_backend);
-    REQUIRE(cpu_buffer != nullptr && hrx_buffer != nullptr);
-    const std::vector<float> in = make_pattern_f32(static_cast<size_t>(w * h * c), 71, 0.01f);
-    set_tensor_pair_bytes(cpu_backend, cpu_in, hrx_backend, hrx_in, in.data(), in.size() * sizeof(float));
-    REQUIRE(ggml_backend_graph_compute(cpu_backend, cpu_graph) == GGML_STATUS_SUCCESS);
-    REQUIRE(ggml_backend_graph_compute(hrx_backend, hrx_graph) == GGML_STATUS_SUCCESS);
-    ggml_backend_synchronize(cpu_backend);
-    ggml_backend_synchronize(hrx_backend);
-    require_close(get_f32_tensor(hrx_backend, hrx_out), get_f32_tensor(cpu_backend, cpu_out), 0.0f);
 
     ggml_backend_buffer_free(cpu_buffer);
     ggml_backend_buffer_free(hrx_buffer);
@@ -6026,6 +6071,334 @@ static void add(test_runner::Suite & suite, const std::string & name,
     suite.device_case(name, run);
 }
 
+// engine#3549 (a vision projector's CLIP graph on HRX): one ggml op on the CPU and on HRX from the same inputs. Input 0
+// may be a strided view of a wider storage tensor (view_ne0 < ne0), so the matchers' stride handling is exercised.
+struct VisionOpInput {
+    ggml_type               type;
+    std::array<int64_t, 4>  ne;
+    int64_t                 view_ne0 = 0;  // > 0: the op reads a [view_ne0, ne1, ne2, ne3] view at element offset view_off
+    int64_t                 view_off = 0;
+    std::vector<int32_t>    i32 = {};      // explicit data for an I32 input
+    std::vector<float>      f32 = {};      // explicit data for an F32 input (empty: a pattern)
+};
+
+static void run_vision_op_cpu_reference_case(
+    const std::vector<VisionOpInput> & inputs,
+    const std::function<ggml_tensor *(ggml_context *, const std::vector<ggml_tensor *> &)> & build,
+    const char * kernel, float abs_tolerance, float rel_tolerance) {
+    ggml_backend_t cpu_backend = init_cpu_backend();
+    ggml_backend_t hrx_backend = ggml_backend_hrx_init(0);
+    REQUIRE(hrx_backend != nullptr);
+    ggml_init_params params = {};
+    params.mem_size         = 1024 * 1024;
+    params.no_alloc         = true;
+    ggml_context * ctx[2]   = { ggml_init(params), ggml_init(params) };
+    REQUIRE(ctx[0] != nullptr && ctx[1] != nullptr);
+    std::vector<ggml_tensor *> storage[2], operands[2];
+    ggml_tensor *              output[2];
+    for (int b = 0; b < 2; ++b) {
+        for (const VisionOpInput & in : inputs) {
+            ggml_tensor * t = ggml_new_tensor_4d(ctx[b], in.type, in.ne[0], in.ne[1], in.ne[2], in.ne[3]);
+            storage[b].push_back(t);
+            operands[b].push_back(in.view_ne0 > 0 ? ggml_view_4d(ctx[b], t, in.view_ne0, in.ne[1], in.ne[2], in.ne[3],
+                                                                 t->nb[1], t->nb[2], t->nb[3],
+                                                                 static_cast<size_t>(in.view_off) * ggml_type_size(in.type))
+                                                  : t);
+        }
+        output[b] = build(ctx[b], operands[b]);
+        REQUIRE(output[b] != nullptr);
+    }
+    ggml_cgraph * graph[2] = { ggml_new_graph(ctx[0]), ggml_new_graph(ctx[1]) };
+    ggml_build_forward_expand(graph[0], output[0]);
+    ggml_build_forward_expand(graph[1], output[1]);
+    require_kernel_subsequence(scheduled_kernel_sequence(graph[1]), { kernel });
+    ggml_backend_buffer_t buffer[2] = { ggml_backend_alloc_ctx_tensors(ctx[0], cpu_backend),
+                                        ggml_backend_alloc_ctx_tensors(ctx[1], hrx_backend) };
+    REQUIRE(buffer[0] != nullptr && buffer[1] != nullptr);
+    for (size_t i = 0; i < inputs.size(); ++i) {
+        const size_t n = static_cast<size_t>(ggml_nelements(storage[0][i]));
+        if (inputs[i].type == GGML_TYPE_I32) {
+            REQUIRE(inputs[i].i32.size() == n);
+            set_tensor_pair_bytes(cpu_backend, storage[0][i], hrx_backend, storage[1][i], inputs[i].i32.data(),
+                                  n * sizeof(int32_t));
+        } else if (inputs[i].type == GGML_TYPE_F16) {
+            const std::vector<float> f32 = make_pattern_f32(n, 71 + static_cast<int>(i), 0.02f);
+            std::vector<ggml_fp16_t> f16(n);
+            for (size_t k = 0; k < n; ++k) {
+                f16[k] = ggml_fp32_to_fp16(f32[k]);
+            }
+            set_tensor_pair_bytes(cpu_backend, storage[0][i], hrx_backend, storage[1][i], f16.data(),
+                                  n * sizeof(ggml_fp16_t));
+        } else {
+            REQUIRE(inputs[i].type == GGML_TYPE_F32);
+            REQUIRE(inputs[i].f32.empty() || inputs[i].f32.size() == n);
+            const std::vector<float> f32 =
+                inputs[i].f32.empty() ? make_pattern_f32(n, 61 + static_cast<int>(i), 0.02f) : inputs[i].f32;
+            set_tensor_pair_bytes(cpu_backend, storage[0][i], hrx_backend, storage[1][i], f32.data(),
+                                  n * sizeof(float));
+        }
+    }
+    REQUIRE(ggml_backend_graph_compute(cpu_backend, graph[0]) == GGML_STATUS_SUCCESS);
+    REQUIRE(ggml_backend_graph_compute(hrx_backend, graph[1]) == GGML_STATUS_SUCCESS);
+    ggml_backend_synchronize(cpu_backend);
+    ggml_backend_synchronize(hrx_backend);
+    require_close(get_f32_tensor(hrx_backend, output[1]), get_f32_tensor(cpu_backend, output[0]), abs_tolerance,
+                  rel_tolerance);
+    ggml_backend_buffer_free(buffer[0]);
+    ggml_backend_buffer_free(buffer[1]);
+    ggml_free(ctx[0]);
+    ggml_free(ctx[1]);
+    ggml_backend_free(cpu_backend);
+    ggml_backend_free(hrx_backend);
+}
+
+static void run_vision_upscale_case(int64_t src, int64_t dst, int64_t channels, bool align_corners, bool strided) {
+    const int32_t mode = GGML_SCALE_MODE_BILINEAR | (align_corners ? GGML_SCALE_FLAG_ALIGN_CORNERS : 0);
+    VisionOpInput in{ GGML_TYPE_F32, { strided ? src + 5 : src, src, channels, 1 } };
+    if (strided) {
+        in.view_ne0 = src;
+        in.view_off = 3;
+    }
+    run_vision_op_cpu_reference_case(
+        { in },
+        [=](ggml_context * c, const std::vector<ggml_tensor *> & x) {
+            return ggml_interpolate(c, x[0], dst, dst, channels, 1, mode);
+        },
+        "loom_libs:ggml_upscale_bilinear_f32", 1e-5f, 1e-5f);
+}
+
+static void run_vision_im2col_case(int64_t iw, int64_t ih, int64_t ic, int64_t k, int s, int p, int d) {
+    // input 0 is the conv kernel (only its shape is read), input 1 the f32 image
+    run_vision_op_cpu_reference_case(
+        { { GGML_TYPE_F16, { k, k, ic, 4 } }, { GGML_TYPE_F32, { iw, ih, ic, 1 } } },
+        [=](ggml_context * c, const std::vector<ggml_tensor *> & x) {
+            return ggml_im2col(c, x[0], x[1], s, s, p, p, d, d, true, GGML_TYPE_F16);
+        },
+        "loom_libs:ggml_im2col_f32_f16", 0.0f, 0.0f);
+}
+
+static void run_vision_rope_case(int64_t head_dim, int64_t heads, int64_t tokens, bool strided) {
+    std::vector<int32_t> positions(static_cast<size_t>(4 * tokens));
+    for (size_t i = 0; i < positions.size(); ++i) {
+        positions[i] = static_cast<int32_t>((i * 7) % 29);  // four position streams (t, h, w, e), any values
+    }
+    VisionOpInput q{ GGML_TYPE_F32, { strided ? 3 * head_dim : head_dim, heads, tokens, 1 } };
+    if (strided) {  // the projector ropes Q and K as views into a fused QKV row
+        q.view_ne0 = head_dim;
+        q.view_off = head_dim;
+    }
+    VisionOpInput pos{ GGML_TYPE_I32, { 4 * tokens, 1, 1, 1 } };
+    pos.i32 = positions;
+    const int n_dims = static_cast<int>(head_dim / 2);
+    run_vision_op_cpu_reference_case(
+        { q, pos },
+        [=](ggml_context * c, const std::vector<ggml_tensor *> & x) {
+            int sections[4] = { n_dims / 2, n_dims / 2, n_dims / 2, n_dims / 2 };
+            return ggml_rope_multi(c, x[0], x[1], nullptr, n_dims, sections, GGML_ROPE_TYPE_VISION, 0, 10000.0f, 1.0f,
+                                   0.0f, 1.0f, 0.0f, 0.0f);
+        },
+        "loom_libs:ggml_rope_vision_f32", 1e-5f, 1e-4f);
+}
+
+
+// engine#3549: qwen3vl / qwen2vl's spatial merge (tools/mtmd/models/qwen3vl.cpp:19-30), exactly: the two CONTs copy a
+// permuted view whose INNERMOST axis is strided (permute(inp, 1, 2, 0, 3)), then a reshaped one. Both must plan to the
+// strided copy, and match the CPU bit for bit (a copy).
+static ggml_tensor * vision_spatial_merge(ggml_context * c, ggml_tensor * inp, int64_t n_embd, int64_t px, int64_t py) {
+    ggml_tensor * x = ggml_permute(c, inp, 1, 2, 0, 3);  // [w, h, c, b] -> [c, w, h, b]
+    x               = ggml_cont_4d(c, x, n_embd * 2, px / 2, py, 1);
+    x               = ggml_reshape_4d(c, x, n_embd * 2, px / 2, 2, py / 2);
+    x               = ggml_permute(c, x, 0, 2, 1, 3);
+    return ggml_cont_3d(c, x, n_embd, px * py, 1);
+}
+
+static void run_vision_spatial_merge_case(int64_t n_embd, int64_t px, int64_t py) {
+    run_vision_op_cpu_reference_case(
+        { { GGML_TYPE_F32, { px, py, n_embd, 1 } } },
+        [=](ggml_context * c, const std::vector<ggml_tensor *> & x) { return vision_spatial_merge(c, x[0], n_embd, px, py); },
+        "loom_libs:ggml_copy_strided_source_f32", 0.0f, 0.0f);
+}
+
+static void run_vision_spatial_merge_plans_case() {
+    ggml_init_params params = {};
+    params.mem_size         = 4 * 1024 * 1024;
+    params.no_alloc         = true;
+    ggml_context * ctx      = ggml_init(params);
+    REQUIRE(ctx != nullptr);
+    ggml_tensor * inp   = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 6, 6, 768, 1);
+    ggml_cgraph * graph = ggml_new_graph(ctx);
+    ggml_build_forward_expand(graph, vision_spatial_merge(ctx, inp, 768, 6, 6));
+    // scheduled_kernel_sequence requires every node to plan on HRX; both CONTs are strided copies
+    std::vector<std::string> sequence = scheduled_kernel_sequence(graph);
+    size_t copies = 0;
+    for (const std::string & name : sequence) {
+        copies += name == "loom_libs:ggml_copy_strided_source_f32" ? 1 : 0;
+    }
+    REQUIRE(copies == 2);
+    ggml_free(ctx);
+}
+
+// The private HIP add-on registers hip.softmax_mask_f32 above the Loom mask kernel (priority 50 vs 0), so in a build
+// that carries it the HIP route takes these nodes. The cases that test the Loom kernel switch the HIP route off for
+// their own process (each case runs in its own; the switch is read once, at the first match).
+static void use_loom_softmax_mask_route() {
+    setenv("GGML_HRX_DISABLE_DISPATCH", "hip.softmax_mask_f32", 1);
+}
+
+// engine#3549: ZAYA1-VL's window attention softmax, scores [n_kv, n_q, heads] with one f32 mask plane whose
+// out-of-window entries are -INF (window = blocks of `window` positions along both axes), as clip's window mask is
+static void run_vision_softmax_mask_case(int64_t n_pos, int64_t heads, int64_t window, float scale) {
+    use_loom_softmax_mask_route();
+    std::vector<float> mask(static_cast<size_t>(n_pos * n_pos));
+    for (int64_t q = 0; q < n_pos; ++q) {
+        for (int64_t k = 0; k < n_pos; ++k) {
+            mask[static_cast<size_t>(q * n_pos + k)] = q / window == k / window ? 0.0f : -INFINITY;
+        }
+    }
+    VisionOpInput m{ GGML_TYPE_F32, { n_pos, n_pos, 1, 1 } };
+    m.f32 = mask;
+    run_vision_op_cpu_reference_case(
+        { { GGML_TYPE_F32, { n_pos, n_pos, heads, 1 } }, m },
+        [=](ggml_context * c, const std::vector<ggml_tensor *> & x) {
+            return ggml_soft_max_ext(c, x[0], x[1], scale, 0.0f);
+        },
+        "loom_libs:ggml_softmax_mask_rows_f32", 1e-6f, 1e-4f);
+}
+
+// fork #530 review (cl-hrxtest): the vision ops' image-dependent values are launch arguments, so two image sizes must plan
+// to the SAME program (compile parameters and kernel). Host only: the scheduler plans for gfx1151 without a device.
+static std::map<std::string, std::string> vision_op_program_key(
+    const std::function<ggml_tensor *(ggml_context *)> & build, const char * kernel) {
+    ggml_init_params params = {};
+    params.mem_size         = 1024 * 1024;
+    params.no_alloc         = true;
+    ggml_context * ctx      = ggml_init(params);
+    REQUIRE(ctx != nullptr);
+    ggml_cgraph * graph = ggml_new_graph(ctx);
+    ggml_build_forward_expand(graph, build(ctx));
+    ggml::hrx::GraphImportResult imported = ggml::hrx::import_ggml_graph(*graph);
+    REQUIRE(imported.valid());
+    ggml::hrx::DispatchScheduler           scheduler;
+    ggml::hrx::DispatchScheduleDiagnostics diagnostics;
+    REQUIRE(scheduler.schedule_graph(imported.graph, { "gfx1151" }, &diagnostics));
+    const ggml::hrx::CommandPlan & plan = scheduler.plan();
+    REQUIRE(plan.valid());
+    REQUIRE(plan.dispatches.size() == 1);
+    const auto & dispatch = plan.dispatches[0];
+    REQUIRE(kernel_name_for_id(dispatch.kernel.kernel_id) == kernel);
+    REQUIRE(dispatch.kernel.workload_specialization == ggml::hrx::WorkloadSpecialization::Dynamic);
+    std::map<std::string, std::string> key(dispatch.kernel.compile_parameters.begin(),
+                                           dispatch.kernel.compile_parameters.end());
+    ggml_free(ctx);
+    return key;
+}
+
+static void require_same_program(const std::map<std::string, std::string> & a,
+                                 const std::map<std::string, std::string> & b) {
+    for (const auto & [name, value] : a) {
+        const auto it = b.find(name);
+        if (it == b.end() || it->second != value) {
+            std::fprintf(stderr, "compile parameter %s differs between image sizes: %s vs %s\n", name.c_str(),
+                         value.c_str(), it == b.end() ? "(absent)" : it->second.c_str());
+            std::abort();
+        }
+    }
+    REQUIRE(a.size() == b.size());
+}
+
+static void run_vision_ops_one_program_per_model_case() {
+    use_loom_softmax_mask_route();  // before the first plan: the disable list is read once per process
+    // the Qwen3.5 projector at two image sizes: 96x96 (6x6 patches) and 160x128 (10x8 patches)
+    const auto im2col = [](int64_t w, int64_t h) {
+        return vision_op_program_key([=](ggml_context * c) {
+            ggml_tensor * k   = ggml_new_tensor_4d(c, GGML_TYPE_F16, 16, 16, 3, 768);
+            ggml_tensor * img = ggml_new_tensor_4d(c, GGML_TYPE_F32, w, h, 3, 1);
+            return ggml_im2col(c, k, img, 16, 16, 0, 0, 1, 1, true, GGML_TYPE_F16);
+        }, "loom_libs:ggml_im2col_f32_f16");
+    };
+    require_same_program(im2col(96, 96), im2col(160, 128));
+    const auto upscale = [](int64_t gw, int64_t gh) {
+        return vision_op_program_key([=](ggml_context * c) {
+            ggml_tensor * pos = ggml_new_tensor_4d(c, GGML_TYPE_F32, 48, 48, 768, 1);
+            return ggml_interpolate(c, pos, gw, gh, 768, 1,
+                                    static_cast<uint32_t>(GGML_SCALE_MODE_BILINEAR) | static_cast<uint32_t>(GGML_SCALE_FLAG_ALIGN_CORNERS));
+        }, "loom_libs:ggml_upscale_bilinear_f32");
+    };
+    require_same_program(upscale(6, 6), upscale(10, 8));
+    const auto rope = [](int64_t tokens) {
+        return vision_op_program_key([=](ggml_context * c) {
+            ggml_tensor * qkv = ggml_new_tensor_3d(c, GGML_TYPE_F32, 3 * 64 * 12, tokens, 1);
+            ggml_tensor * q   = ggml_view_3d(c, qkv, 64, 12, tokens, 64 * sizeof(float), qkv->nb[1], 0);
+            ggml_tensor * pos = ggml_new_tensor_1d(c, GGML_TYPE_I32, 4 * tokens);
+            int sections[4]   = { 16, 16, 16, 16 };
+            return ggml_rope_multi(c, q, pos, nullptr, 32, sections, GGML_ROPE_TYPE_VISION, 0, 10000.0f, 1.0f, 0.0f,
+                                   1.0f, 0.0f, 0.0f);
+        }, "loom_libs:ggml_rope_vision_f32");
+    };
+    require_same_program(rope(36), rope(80));
+    const auto softmax = [](int64_t n_pos) {
+        return vision_op_program_key([=](ggml_context * c) {
+            ggml_tensor * kq   = ggml_new_tensor_3d(c, GGML_TYPE_F32, n_pos, n_pos, 16);
+            ggml_tensor * mask = ggml_new_tensor_2d(c, GGML_TYPE_F32, n_pos, n_pos);
+            return ggml_soft_max_ext(c, kq, mask, 0.125f, 0.0f);
+        }, "loom_libs:ggml_softmax_mask_rows_f32");
+    };
+    require_same_program(softmax(64), softmax(576));
+}
+
+// fork #530 review (cl-qat): a zero rope section is left to the CPU (ggml_mrope_cache_init's else-if reset quirk)
+static void run_vision_rope_zero_section_declined_case() {
+    ggml_init_params params = {};
+    params.mem_size         = 1024 * 1024;
+    params.no_alloc         = true;
+    ggml_context * ctx      = ggml_init(params);
+    REQUIRE(ctx != nullptr);
+    ggml_tensor * q   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 64, 12, 36);
+    ggml_tensor * pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 4 * 36);
+    int sections[4]   = { 16, 16, 0, 16 };
+    ggml_cgraph * graph = ggml_new_graph(ctx);
+    ggml_build_forward_expand(graph, ggml_rope_multi(ctx, q, pos, nullptr, 32, sections, GGML_ROPE_TYPE_VISION, 0,
+                                                     10000.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f));
+    ggml::hrx::GraphImportResult imported = ggml::hrx::import_ggml_graph(*graph);
+    REQUIRE(imported.valid());
+    ggml::hrx::DispatchScheduler           scheduler;
+    ggml::hrx::DispatchScheduleDiagnostics diagnostics;
+    if (scheduler.schedule_graph(imported.graph, { "gfx1151" }, &diagnostics)) {
+        for (const auto & dispatch : scheduler.plan().dispatches) {
+            REQUIRE(kernel_name_for_id(dispatch.kernel.kernel_id) != "loom_libs:ggml_rope_vision_f32");
+        }
+    }
+    ggml_free(ctx);
+}
+
+// the mask kernel takes only an f32 mask with no ALiBi; no mask (fork #521), an f16 mask and max_bias stay elsewhere
+static void run_vision_softmax_mask_declines_case() {
+    ggml_init_params params = {};
+    params.mem_size         = 4 * 1024 * 1024;
+    params.no_alloc         = true;
+    ggml_context * ctx      = ggml_init(params);
+    REQUIRE(ctx != nullptr);
+    ggml_tensor * kq       = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 64, 64, 4);
+    ggml_tensor * mask_f16 = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 64, 64);
+    ggml_tensor * mask_f32 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 64, 64);
+    for (ggml_tensor * out : { ggml_soft_max_ext(ctx, kq, nullptr, 0.125f, 0.0f),
+                               ggml_soft_max_ext(ctx, kq, mask_f16, 0.125f, 0.0f),
+                               ggml_soft_max_ext(ctx, kq, mask_f32, 0.125f, 8.0f) }) {
+        ggml_cgraph * graph = ggml_new_graph(ctx);
+        ggml_build_forward_expand(graph, out);
+        ggml::hrx::GraphImportResult imported = ggml::hrx::import_ggml_graph(*graph);
+        REQUIRE(imported.valid());
+        ggml::hrx::DispatchScheduler           scheduler;
+        ggml::hrx::DispatchScheduleDiagnostics diagnostics;
+        if (scheduler.schedule_graph(imported.graph, { "gfx1151" }, &diagnostics)) {
+            for (const auto & dispatch : scheduler.plan().dispatches) {
+                REQUIRE(kernel_name_for_id(dispatch.kernel.kernel_id) != "loom_libs:ggml_softmax_mask_rows_f32");
+            }
+        }
+    }
+    ggml_free(ctx);
+}
+
 // One entry per case: the runner gives every case its own process, so one failure no longer hides the
 // rest of the run and a run reports real per-case totals (engine #444).
 static void add_cases(test_runner::Suite & suite) {
@@ -6057,8 +6430,23 @@ static void add_cases(test_runner::Suite & suite) {
         [=] { run_vision_patch_embed_mul_mat_f16_case(768, 36, 768); });
     add(suite, "vision_patch_embed_mul_mat_f16.odd_k",
         [=] { run_vision_patch_embed_mul_mat_f16_case(100, 7, 5); });
-    add(suite, "vision_spatial_merge_cont",
-        [=] { run_vision_spatial_merge_cont_case(6, 6, 768); });
+    // engine#3549: the Qwen3.5 vision projector's shapes (scaled-down channels), plus border/stride variants
+    add(suite, "vision_upscale.align_corners_48_to_6", [=] { run_vision_upscale_case(48, 6, 8, true, false); });
+    add(suite, "vision_upscale.align_corners_6_to_48_strided", [=] { run_vision_upscale_case(6, 48, 3, true, true); });
+    add(suite, "vision_upscale.half_pixel_7_to_12", [=] { run_vision_upscale_case(7, 12, 5, false, false); });
+    add(suite, "vision_im2col.patch16_96", [=] { run_vision_im2col_case(96, 96, 3, 16, 16, 0, 1); });
+    add(suite, "vision_im2col.k3_s2_p1_d2", [=] { run_vision_im2col_case(17, 13, 2, 3, 2, 1, 2); });
+    add(suite, "vision_rope.qwen35_packed", [=] { run_vision_rope_case(64, 12, 36, false); });
+    add(suite, "vision_rope.qwen35_qkv_view", [=] { run_vision_rope_case(64, 12, 36, true); });
+    suite.host_case("vision_ops.one_program_per_model", [=] { run_vision_ops_one_program_per_model_case(); });
+    suite.host_case("vision_rope.zero_section_declined", [=] { run_vision_rope_zero_section_declined_case(); });
+    suite.host_case("vision_softmax_mask.declines", [=] { run_vision_softmax_mask_declines_case(); });
+    add(suite, "vision_softmax_mask.zaya_336px_window", [=] { run_vision_softmax_mask_case(576, 16, 64, 0.125f); });
+    add(suite, "vision_softmax_mask.odd_window", [=] { run_vision_softmax_mask_case(100, 3, 7, 0.3f); });
+    suite.host_case("vision_spatial_merge.plans", [=] { run_vision_spatial_merge_plans_case(); });
+    add(suite, "vision_spatial_merge.qwen35_6x6", [=] { run_vision_spatial_merge_case(768, 6, 6); });
+    add(suite, "vision_spatial_merge.zaya_6x6", [=] { run_vision_spatial_merge_case(1280, 6, 6); });
+    add(suite, "vision_spatial_merge.qwen35_10x8", [=] { run_vision_spatial_merge_case(768, 10, 8); });
     add(suite, "glu_split.reglu",
         [=] { run_glu_split_f32_cpu_reference_case(GGML_GLU_OP_REGLU); });
     add(suite, "glu_split.swiglu",
@@ -6972,6 +7360,16 @@ static void add_cases(test_runner::Suite & suite) {
     }
     add(suite, "binary_span_cap_placement",
         [=] { run_binary_span_cap_placement_case(); });
+    add(suite, "qwen_add_span_cap_placement",
+        [=] { run_qwen_add_span_cap_placement_case(); });
+    add(suite, "elementwise_span_cap_placement",
+        [=] { run_elementwise_span_cap_placement_case(); });
+    if (std::getenv("HRX_OPS_LONG") != nullptr) {   // ~6.6 GB each: opt-in, absent (not a silent pass) without it
+        add(suite, "scale_f32_long_span_cpu_reference",
+            [=] { run_unary_f32_long_span_cpu_reference_case(true); });
+        add(suite, "neg_f32_long_span_cpu_reference",
+            [=] { run_unary_f32_long_span_cpu_reference_case(false); });
+    }
     add(suite, "rmsnorm_gate.128.1.7.silu",
         [=] { run_rmsnorm_gate_cpu_reference_case(128, 1, 7, GGML_UNARY_OP_SILU); });
     add(suite, "rmsnorm_gate.256.3.3.gelu",

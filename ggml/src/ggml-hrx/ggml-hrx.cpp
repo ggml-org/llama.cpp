@@ -1329,6 +1329,8 @@ static bool eager_capability_declared(enum ggml_op op) {
         case GGML_OP_SUM_ROWS:
         case GGML_OP_TRANSPOSE:
         case GGML_OP_UNARY:
+        case GGML_OP_UPSCALE:  // bilinear only, common/dispatch-upscale.cpp (engine#3549)
+        case GGML_OP_IM2COL:   // 2-D f32 -> f16 only, common/dispatch-im2col.cpp (engine#3549)
         case GGML_OP_VIEW:
             return true;
         default:
@@ -1690,7 +1692,7 @@ static bool supported_scale_f32_tensor(const ggml_tensor * op) {
            op->src[0]->type == GGML_TYPE_F32 && ggml_are_same_shape(op, op->src[0]) && tensor_has_positive_shape(op) &&
            ggml_is_contiguous(op) && ggml_is_contiguous(op->src[0]) && tensor_has_packed_f32_layout(op) &&
            tensor_has_packed_f32_layout(op->src[0]) && scale_storage_is_safe(op->src[0], op) &&
-           static_cast<uint64_t>(ggml_nelements(op)) <= std::numeric_limits<uint32_t>::max();
+           static_cast<uint64_t>(ggml_nelements(op)) <= ggml::hrx::kElementwiseF32MaxElements;   // engine#3521: the kernel's assume
 }
 
 static bool supported_repeat_scalar_3d_f32_tensor(const ggml_tensor * op) {
@@ -1721,11 +1723,22 @@ static bool supported_qwen_attention_projection_get_rows_tensor(const ggml_tenso
     return true;
 }
 
+// engine#3521: a same-shape contiguous f32 ADD claimed by the fused predicates below still runs on ggml_binary_f32
+// when no fused matcher takes it, so it must fit that kernel's declared range. Without this, a KQ-shaped ADD past
+// 2^29 (Inkling-2-Mini at n_kv 44,032: 44032 x 512 x 24 = 541,065,216) was declined by supported_binary_f32_tensor,
+// claimed here (its input is a MUL_MAT), and failed at graph_compute ("unsupported HRX node", Compute error) instead
+// of running on the CPU. Same-shape and contiguous, so every stride and span is at most the element count.
+static bool same_shape_add_within_binary_range(const ggml_tensor * op) {
+    const int64_t n = ggml_nelements(op);
+    return n >= 1 && static_cast<uint64_t>(n) <= ggml::hrx::kBinaryF32MaxElements;
+}
+
 static bool supported_qwen_attention_residual_add_tensor(const ggml_tensor * op) {
     if (op == nullptr || op->op != GGML_OP_ADD || op->src[0] == nullptr || op->src[1] == nullptr ||
         op->type != GGML_TYPE_F32 || op->src[0]->type != GGML_TYPE_F32 || op->src[1]->type != GGML_TYPE_F32 ||
         !ggml_is_contiguous(op) || !ggml_is_contiguous(op->src[0]) || !ggml_is_contiguous(op->src[1]) ||
-        !ggml_are_same_shape(op, op->src[0]) || !ggml_are_same_shape(op, op->src[1])) {
+        !ggml_are_same_shape(op, op->src[0]) || !ggml_are_same_shape(op, op->src[1]) ||
+        !same_shape_add_within_binary_range(op)) {
         return false;
     }
 
@@ -1737,7 +1750,7 @@ static bool supported_qwen_routed_ffn_reduce_add_tensor(const ggml_tensor * op) 
     if (op == nullptr || op->op != GGML_OP_ADD || op->src[0] == nullptr || op->src[1] == nullptr ||
         op->type != GGML_TYPE_F32 || op->src[0]->type != GGML_TYPE_F32 || op->src[1]->type != GGML_TYPE_F32 ||
         !ggml_is_contiguous(op) || !ggml_are_same_shape(op, op->src[0]) || !ggml_are_same_shape(op, op->src[1]) ||
-        op->ne[0] != 2048 || op->ne[3] != 1 ||
+        op->ne[0] != 2048 || op->ne[3] != 1 || !same_shape_add_within_binary_range(op) ||
         !((op->ne[1] > 0 && op->ne[2] == 1) || (op->ne[1] == 1 && op->ne[2] > 0))) {
         return false;
     }
@@ -1749,6 +1762,11 @@ static bool supported_qwen_routed_ffn_reduce_add_tensor(const ggml_tensor * op) 
 static bool supported_unary_f32_tensor(const ggml_tensor * op) {
     if (op == nullptr || op->src[0] == nullptr || op->type != GGML_TYPE_F32 || op->src[0]->type != GGML_TYPE_F32 ||
         !ggml_are_same_shape(op, op->src[0]) || !ggml_is_contiguous(op) || !ggml_is_contiguous(op->src[0])) {
+        return false;
+    }
+
+    // engine#3521: ggml_unary_f32 assumes at most kElementwiseF32MaxElements; past it the node stays off HRX
+    if (static_cast<uint64_t>(ggml_nelements(op)) > ggml::hrx::kElementwiseF32MaxElements) {
         return false;
     }
 

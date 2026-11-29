@@ -17,6 +17,7 @@ using ggml::hrx::binary_launch_facts;
 using ggml::hrx::binary_launch_fits;
 using ggml::hrx::kBinaryBcF32MaxElements;
 using ggml::hrx::kBinaryF32MaxElements;
+using ggml::hrx::kElementwiseF32MaxElements;
 
 static int failures = 0;
 static int arms     = 0;
@@ -129,7 +130,26 @@ int main() {
             ++failures;
         }
     }
-    if (seen < 2 * 12 + 2) {
+    // engine#3521, part 2: scale / scale_bias / unary assume element_count in range(1, kElementwiseF32MaxElements), and the
+    // lane index in range(0, kElementwiseF32MaxElements + 255). The host bounds use the constant, so the kernels must say it.
+    int elementwise_seen = 0;
+    for (const char * f : { "/scale_f32.loom", "/elementwise/scale_f32.loom", "/scale_bias_f32.loom", "/elementwise/scale_bias_f32.loom",
+                            "/unary_f32.loom", "/elementwise/unary_f32.loom" }) {
+        const std::string p = dir + f;
+        ++arms;
+        if (!every_bound_is(p.c_str(), R"(%count = index\.assume %element_count)", kElementwiseF32MaxElements, elementwise_seen) ||
+            !every_bound_is(p.c_str(), R"(%linear = index\.assume %linear0)", kElementwiseF32MaxElements + 255, elementwise_seen)) {
+            ++failures;
+        }
+    }
+    if (elementwise_seen != 12) {
+        std::printf("FAIL the elementwise drift guard read %d declared bounds (want 12): the kernel text changed shape\n",
+                    elementwise_seen);
+        ++failures;
+    }
+    seen += elementwise_seen;
+
+    if (seen - elementwise_seen < 2 * 12 + 2) {
         std::printf("FAIL the drift guard read only %d declared bounds (want >= 26): the kernel text changed shape\n", seen);
         ++failures;
     }

@@ -8,13 +8,11 @@
 
 namespace ggml::hrx {
 
-// require_unit_inner=false: for kernels that read every dim through its stride (copy_strided_source_f32), so a
-// permute that moves an outer dim innermost (vision spatial merge, engine#3549) is a valid source
-inline bool strided_f32_storage_span_bytes(const Value & value, size_t & byte_count, bool require_unit_inner = true) {
-    if (value.type != GGML_TYPE_F32 || value.nb[0] == 0 || (require_unit_inner && value.nb[0] != sizeof(float))) {
+inline bool strided_f32_storage_span_bytes(const Value & value, size_t & byte_count) {
+    if (value.type != GGML_TYPE_F32 || value.nb[0] != sizeof(float)) {
         return false;
     }
-    for (int i = 0; i < GGML_MAX_DIMS; ++i) {
+    for (int i = 1; i < GGML_MAX_DIMS; ++i) {
         if (value.nb[i] % sizeof(float) != 0) {
             return false;
         }

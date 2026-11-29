@@ -18,6 +18,8 @@
 #include "dispatch-grouped-mul-mat.h"
 #include "dispatch-pad.h"
 #include "dispatch-small-rows.h"
+#include "dispatch-strided-elementwise.h"
+#include "dispatch-rmsnorm-strided.h"
 #include "dispatch-mul-mat-id-decode.h"
 #include "dispatch-res-scale-pair.h"
 #include "dispatch-hadamard.h"
@@ -28,6 +30,10 @@
 #include "dispatch-softplus.h"
 #include "dispatch-swiglu-oai.h"
 #include "dispatch-unary.h"
+#include "dispatch-im2col.h"
+#include "dispatch-rope-vision.h"
+#include "dispatch-softmax-mask.h"
+#include "dispatch-upscale.h"
 #include "hip/hip-dispatches.h"
 
 namespace ggml::hrx {
@@ -50,6 +56,8 @@ void register_common_dispatches(DispatchRegistryBuilder & registry) {
     register_scale_dispatch(registry);
     register_small_rows_dispatches(registry);
     register_pad_dispatches(registry);
+    register_strided_elementwise_dispatches(registry);
+    register_rmsnorm_strided_dispatches(registry);
     register_mul_mat_id_decode_dispatches(registry);
     register_res_scale_pair_dispatches(registry);
     register_hadamard_dispatches(registry);
@@ -60,6 +68,10 @@ void register_common_dispatches(DispatchRegistryBuilder & registry) {
     register_add_id_dispatches(registry);
     register_swiglu_oai_dispatches(registry);
     register_unary_dispatch(registry);
+    register_upscale_dispatches(registry);
+    register_im2col_dispatches(registry);
+    register_rope_vision_dispatches(registry);
+    register_softmax_mask_dispatches(registry);
     register_rmsnorm_dispatches(registry);
     register_hip_dispatches(registry);
 }
