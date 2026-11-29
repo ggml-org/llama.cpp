@@ -318,6 +318,10 @@ struct common_chat_templates {
     std::unique_ptr<common_chat_template> template_default;  // always set (defaults to chatml)
     std::unique_ptr<common_chat_template> template_tool_use;
     std::unique_ptr<common_chat_template> template_tts;  // the prompt of a text to speak
+
+    const common_chat_template & select(bool with_tools) const {
+        return with_tools && template_tool_use ? *template_tool_use : *template_default;
+    }
 };
 
 common_chat_tool_choice common_chat_tool_choice_parse_oaicompat(const std::string & tool_choice) {
@@ -348,7 +352,11 @@ bool common_chat_templates_support_enable_thinking(const common_chat_templates *
     return params.supports_thinking;
 }
 
-std::vector<common_chat_msg> common_chat_msgs_parse_oaicompat(const json & messages) {
+bool common_chat_templates_allow_empty_assistant(const common_chat_templates * tmpls, bool with_tools) {
+    return tmpls->select(with_tools).params_init == common_chat_params_init_gigachat4;
+}
+
+std::vector<common_chat_msg> common_chat_msgs_parse_oaicompat(const json & messages, bool allow_empty_assistant) {
     std::vector<common_chat_msg> msgs;
 
     try {
@@ -427,13 +435,17 @@ std::vector<common_chat_msg> common_chat_msgs_parse_oaicompat(const json & messa
                     msg.tool_calls.push_back(tc);
                 }
             }
-            if (!has_content && !has_tool_calls) {
+            const bool allow_empty = allow_empty_assistant && msg.role == "assistant";
+            if (!has_content && !has_tool_calls && !allow_empty) {
                 throw std::invalid_argument(
                     "Expected 'content' or 'tool_calls' (ref: https://github.com/ggml-org/llama.cpp/issues/8367 & "
                     "https://github.com/ggml-org/llama.cpp/issues/12279)");
             }
             if (message.contains("reasoning_content")) {
-                msg.reasoning_content = message.at("reasoning_content");
+                const auto & reasoning = message.at("reasoning_content");
+                if (!allow_empty || !reasoning.is_null()) {
+                    msg.reasoning_content = reasoning;
+                }
             }
             if (message.contains("name")) {
                 msg.tool_name = message.at("name");
@@ -1502,10 +1514,11 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
                                                             const struct common_chat_templates_inputs & inputs) {
     autoparser::generation_params params;
     params.tools = common_chat_tools_to_json_oaicompat(inputs.tools);
-    const auto & tmpl =
-        params.tools.is_array() && tmpls->template_tool_use ? *tmpls->template_tool_use : *tmpls->template_default;
-    const auto & src             = tmpl.source();
-    const auto & caps            = tmpl.original_caps();
+
+    const auto & tmpl = tmpls->select(params.tools.is_array());
+    const auto & src  = tmpl.source();
+    const auto & caps = tmpl.original_caps();
+
     std::vector<common_chat_msg>        trimmed_messages;
     const std::vector<common_chat_msg> * messages_to_render = &inputs.messages;
     if (src.find("You have access to the following functions in JSONSchema format") != std::string::npos) {

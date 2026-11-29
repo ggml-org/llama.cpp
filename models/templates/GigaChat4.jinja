@@ -979,14 +979,8 @@
             {%- set ns_state.previous_tool_names = ns_names_update.vals -%}
         {%- endif -%}
 
-        {#- Validate: chatml v5 forbids empty assistants and "reasoning-only" turns.
-           A think block must always be followed by response text and/or tool_calls
-           — otherwise the assistant produced no answer. -#}
         {%- if (ns_parts.blocks | length) == 0 -%}
             {{- raise_exception("chatml v5: assistant turn is empty (no reasoning_content, no content, no tool_calls).") -}}
-        {%- endif -%}
-        {%- if ns_think.present and not ns_text.value and not ns_combined.calls -%}
-            {{- raise_exception("chatml v5: assistant turn must not contain only <think>...</think>. Add response text and/or tool_calls.") -}}
         {%- endif -%}
 
         {%- set composite_content = ns_parts.blocks | join('\n\n') -%}

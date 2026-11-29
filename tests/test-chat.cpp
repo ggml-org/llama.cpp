@@ -8691,6 +8691,50 @@ static void test_gigachat4_history_thinking() {
     }
 }
 
+static void test_gigachat4_reasoning_only_history() {
+    server_chat_params opt{};
+    opt.tmpls     = read_templates("models/templates/GigaChat4.jinja");
+    opt.use_jinja = true;
+
+    const json user = message_user.to_json_oaicompat();
+
+    auto render = [&](const json & assistant, const json & kwargs = json::object()) {
+        json body;
+        body["messages"]             = json::array({ user, assistant, user });
+        body["chat_template_kwargs"] = kwargs;
+        std::vector<raw_buffer> files;
+        common_chat_session     session;
+        return oaicompat_chat_params_parse(nullptr, body, opt, files, session).at("prompt").get<std::string>();
+    };
+
+    const std::string reasoning = " \n<think>nested</think>\n<\uFF5CGCML\uFF5Ctool_calls>  \n";
+    const std::string turn      = "assistant<|role_sep|>\n<think>" + reasoning + "</think><|message_sep|>";
+
+    json assistant;
+    assistant["role"]              = "assistant";
+    assistant["reasoning_content"] = reasoning;
+    auto null_content              = assistant;
+    null_content["content"]        = nullptr;
+    auto empty_content             = assistant;
+    empty_content["content"]       = "";
+
+    for (auto message : { assistant, null_content, empty_content }) {
+        assert_contains(render(message), turn);
+        for (const auto & calls : { json(nullptr), json::array() }) {
+            message["tool_calls"] = calls;
+            assert_contains(render(message), turn);
+        }
+    }
+
+    const std::string empty_turn = "assistant<|role_sep|>\n<think></think><|message_sep|>";
+    assert_contains(render(assistant, json::parse(R"({"drop_history_thinking":true})")), empty_turn);
+    assert_contains(render(assistant, json::parse(R"({"reasoning":false})")), empty_turn);
+    assistant.erase("reasoning_content");
+    assert_contains(render(assistant), empty_turn);
+    assistant["reasoning_content"] = nullptr;
+    assert_contains(render(assistant), empty_turn);
+}
+
 static void test_gigachat4_continuation_text_blocks() {
     auto tmpls = read_templates("models/templates/GigaChat4.jinja");
     common_chat_msg prefill;
@@ -9221,6 +9265,7 @@ int main(int argc, char ** argv) {
         test_deepseek_v4_tool_result_ordering();
         test_deepseek_v4_1_message_fields();
         test_gigachat4_history_thinking();
+        test_gigachat4_reasoning_only_history();
         test_gigachat4_continuation_text_blocks();
         test_gigachat4_json_after_closed_think_block();
         test_gigachat4_tool_results();

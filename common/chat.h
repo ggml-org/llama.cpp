@@ -455,9 +455,11 @@ common_reasoning_format common_reasoning_format_from_name(const std::string & fo
 common_chat_tool_choice common_chat_tool_choice_parse_oaicompat(const std::string & tool_choice);
 
 bool common_chat_templates_support_enable_thinking(const common_chat_templates * chat_templates);
+bool common_chat_templates_allow_empty_assistant(const common_chat_templates * tmpls, bool with_tools);
 
 // Parses a JSON array of messages in OpenAI's chat completion API format.
-std::vector<common_chat_msg> common_chat_msgs_parse_oaicompat(const common_json & messages);
+std::vector<common_chat_msg> common_chat_msgs_parse_oaicompat(const common_json & messages,
+                                                              bool                allow_empty_assistant = false);
 
 std::vector<common_chat_tool> common_chat_tools_parse_oaicompat(const common_json & tools);
 
