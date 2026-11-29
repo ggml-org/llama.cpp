@@ -5855,6 +5855,7 @@ struct VisionOpInput {
     int64_t                 view_ne0 = 0;  // > 0: the op reads a [view_ne0, ne1, ne2, ne3] view at element offset view_off
     int64_t                 view_off = 0;
     std::vector<int32_t>    i32 = {};      // explicit data for an I32 input
+    std::vector<float>      f32 = {};      // explicit data for an F32 input (empty: a pattern)
 };
 
 static void run_vision_op_cpu_reference_case(
@@ -5906,7 +5907,9 @@ static void run_vision_op_cpu_reference_case(
                                   n * sizeof(ggml_fp16_t));
         } else {
             REQUIRE(inputs[i].type == GGML_TYPE_F32);
-            const std::vector<float> f32 = make_pattern_f32(n, 61 + static_cast<int>(i), 0.02f);
+            REQUIRE(inputs[i].f32.empty() || inputs[i].f32.size() == n);
+            const std::vector<float> f32 =
+                inputs[i].f32.empty() ? make_pattern_f32(n, 61 + static_cast<int>(i), 0.02f) : inputs[i].f32;
             set_tensor_pair_bytes(cpu_backend, storage[0][i], hrx_backend, storage[1][i], f32.data(),
                                   n * sizeof(float));
         }
@@ -5974,6 +5977,33 @@ static void run_vision_rope_case(int64_t head_dim, int64_t heads, int64_t tokens
 }
 
 
+// The private HIP add-on registers hip.softmax_mask_f32 above the Loom mask kernel (priority 50 vs 0), so in a build
+// that carries it the HIP route takes these nodes. The cases that test the Loom kernel switch the HIP route off for
+// their own process (each case runs in its own; the switch is read once, at the first match).
+static void use_loom_softmax_mask_route() {
+    setenv("GGML_HRX_DISABLE_DISPATCH", "hip.softmax_mask_f32", 1);
+}
+
+// engine#3549: ZAYA1-VL's window attention softmax, scores [n_kv, n_q, heads] with one f32 mask plane whose
+// out-of-window entries are -INF (window = blocks of `window` positions along both axes), as clip's window mask is
+static void run_vision_softmax_mask_case(int64_t n_pos, int64_t heads, int64_t window, float scale) {
+    use_loom_softmax_mask_route();
+    std::vector<float> mask(static_cast<size_t>(n_pos * n_pos));
+    for (int64_t q = 0; q < n_pos; ++q) {
+        for (int64_t k = 0; k < n_pos; ++k) {
+            mask[static_cast<size_t>(q * n_pos + k)] = q / window == k / window ? 0.0f : -INFINITY;
+        }
+    }
+    VisionOpInput m{ GGML_TYPE_F32, { n_pos, n_pos, 1, 1 } };
+    m.f32 = mask;
+    run_vision_op_cpu_reference_case(
+        { { GGML_TYPE_F32, { n_pos, n_pos, heads, 1 } }, m },
+        [=](ggml_context * c, const std::vector<ggml_tensor *> & x) {
+            return ggml_soft_max_ext(c, x[0], x[1], scale, 0.0f);
+        },
+        "loom_libs:ggml_softmax_mask_rows_f32", 1e-6f, 1e-4f);
+}
+
 // fork #530 review (cl-hrxtest): the vision ops' image-dependent values are launch arguments, so two image sizes must plan
 // to the SAME program (compile parameters and kernel). Host only: the scheduler plans for gfx1151 without a device.
 static std::map<std::string, std::string> vision_op_program_key(
@@ -6016,6 +6046,7 @@ static void require_same_program(const std::map<std::string, std::string> & a,
 }
 
 static void run_vision_ops_one_program_per_model_case() {
+    use_loom_softmax_mask_route();  // before the first plan: the disable list is read once per process
     // the Qwen3.5 projector at two image sizes: 96x96 (6x6 patches) and 160x128 (10x8 patches)
     const auto im2col = [](int64_t w, int64_t h) {
         return vision_op_program_key([=](ggml_context * c) {
@@ -6044,6 +6075,14 @@ static void run_vision_ops_one_program_per_model_case() {
         }, "loom_libs:ggml_rope_vision_f32");
     };
     require_same_program(rope(36), rope(80));
+    const auto softmax = [](int64_t n_pos) {
+        return vision_op_program_key([=](ggml_context * c) {
+            ggml_tensor * kq   = ggml_new_tensor_3d(c, GGML_TYPE_F32, n_pos, n_pos, 16);
+            ggml_tensor * mask = ggml_new_tensor_2d(c, GGML_TYPE_F32, n_pos, n_pos);
+            return ggml_soft_max_ext(c, kq, mask, 0.125f, 0.0f);
+        }, "loom_libs:ggml_softmax_mask_rows_f32");
+    };
+    require_same_program(softmax(64), softmax(576));
 }
 
 // fork #530 review (cl-qat): a zero rope section is left to the CPU (ggml_mrope_cache_init's else-if reset quirk)
@@ -6066,6 +6105,34 @@ static void run_vision_rope_zero_section_declined_case() {
     if (scheduler.schedule_graph(imported.graph, { "gfx1151" }, &diagnostics)) {
         for (const auto & dispatch : scheduler.plan().dispatches) {
             REQUIRE(kernel_name_for_id(dispatch.kernel.kernel_id) != "loom_libs:ggml_rope_vision_f32");
+        }
+    }
+    ggml_free(ctx);
+}
+
+// the mask kernel takes only an f32 mask with no ALiBi; no mask (fork #521), an f16 mask and max_bias stay elsewhere
+static void run_vision_softmax_mask_declines_case() {
+    ggml_init_params params = {};
+    params.mem_size         = 4 * 1024 * 1024;
+    params.no_alloc         = true;
+    ggml_context * ctx      = ggml_init(params);
+    REQUIRE(ctx != nullptr);
+    ggml_tensor * kq       = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 64, 64, 4);
+    ggml_tensor * mask_f16 = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 64, 64);
+    ggml_tensor * mask_f32 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 64, 64);
+    for (ggml_tensor * out : { ggml_soft_max_ext(ctx, kq, nullptr, 0.125f, 0.0f),
+                               ggml_soft_max_ext(ctx, kq, mask_f16, 0.125f, 0.0f),
+                               ggml_soft_max_ext(ctx, kq, mask_f32, 0.125f, 8.0f) }) {
+        ggml_cgraph * graph = ggml_new_graph(ctx);
+        ggml_build_forward_expand(graph, out);
+        ggml::hrx::GraphImportResult imported = ggml::hrx::import_ggml_graph(*graph);
+        REQUIRE(imported.valid());
+        ggml::hrx::DispatchScheduler           scheduler;
+        ggml::hrx::DispatchScheduleDiagnostics diagnostics;
+        if (scheduler.schedule_graph(imported.graph, { "gfx1151" }, &diagnostics)) {
+            for (const auto & dispatch : scheduler.plan().dispatches) {
+                REQUIRE(kernel_name_for_id(dispatch.kernel.kernel_id) != "loom_libs:ggml_softmax_mask_rows_f32");
+            }
         }
     }
     ggml_free(ctx);
@@ -6108,6 +6175,9 @@ static void add_cases(test_runner::Suite & suite) {
     add(suite, "vision_rope.qwen35_qkv_view", [=] { run_vision_rope_case(64, 12, 36, true); });
     suite.host_case("vision_ops.one_program_per_model", [=] { run_vision_ops_one_program_per_model_case(); });
     suite.host_case("vision_rope.zero_section_declined", [=] { run_vision_rope_zero_section_declined_case(); });
+    suite.host_case("vision_softmax_mask.declines", [=] { run_vision_softmax_mask_declines_case(); });
+    add(suite, "vision_softmax_mask.zaya_336px_window", [=] { run_vision_softmax_mask_case(576, 16, 64, 0.125f); });
+    add(suite, "vision_softmax_mask.odd_window", [=] { run_vision_softmax_mask_case(100, 3, 7, 0.3f); });
     add(suite, "glu_split.reglu",
         [=] { run_glu_split_f32_cpu_reference_case(GGML_GLU_OP_REGLU); });
     add(suite, "glu_split.swiglu",
