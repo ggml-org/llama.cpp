@@ -22,8 +22,11 @@ class GPTNeoXModel(TextModel):
         self.gguf_writer.add_embedding_length(self.hparams["hidden_size"])
         self.gguf_writer.add_block_count(self.block_count)
         self.gguf_writer.add_feed_forward_length(self.hparams["intermediate_size"])
+        # transformers >= 5 loads config.json's rotary_pct as rope_parameters.partial_rotary_factor (engine HF audit,
+        # EleutherAI/gpt-neox-20b: KeyError 'rotary_pct' on transformers 5.24.1)
+        rotary_pct = self.hparams.get("rotary_pct", self.rope_parameters.get("partial_rotary_factor"))
         self.gguf_writer.add_rope_dimension_count(
-            int(self.hparams["rotary_pct"] * (self.hparams["hidden_size"] // self.hparams["num_attention_heads"])),
+            int(rotary_pct * (self.hparams["hidden_size"] // self.hparams["num_attention_heads"])),
         )
         self.gguf_writer.add_head_count(self.hparams["num_attention_heads"])
         self.gguf_writer.add_parallel_residual(self.hparams.get("use_parallel_residual", True))
