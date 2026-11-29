@@ -385,6 +385,47 @@ static __device__ __forceinline__ void flash_attn_tile_load_row(T_rsrc rsrc, hal
         flash_attn_tile_load_row<j0 + 64, R>(rsrc, tile, lane, row_bytes);
     }
 }
+
+#if __has_builtin(__builtin_amdgcn_raw_buffer_load_b128)
+template <int warp_size, int nwarps, int I, int R, int S>
+static __device__ __forceinline__ void flash_attn_tile_load_buffer128(const half2 * KV, half2 * tile, const uint32_t stride, const int k_VKQ_0) {
+    constexpr int cpy_ne = 4;
+    constexpr int chunks_per_row = R/cpy_ne;
+    static_assert(R % cpy_ne == 0 && S % cpy_ne == 0, "bad tile alignment");
+    const auto rsrc = cp_async_buffer_rsrc(KV + int64_t(k_VKQ_0)*stride, ((I-1)*stride + R)*4);
+
+    auto load_step = [&] __device__ (const int n) {
+        const int stride_k = warp_size >> n;
+        if (stride_k == 0) {
+            return;
+        }
+        const int k0_start = stride_k == warp_size ? 0 : chunks_per_row - chunks_per_row % (2*stride_k);
+        const int k0_stop  =                             chunks_per_row - chunks_per_row % (1*stride_k);
+        const int stride_i = warp_size / stride_k;
+        if (k0_start == k0_stop) {
+            return;
+        }
+        const int di = threadIdx.y*stride_i + (stride_k == warp_size ? 0 : threadIdx.x / stride_k);
+        const int dk = stride_k == warp_size ? threadIdx.x : threadIdx.x % stride_k;
+        const uint32_t voffset = (uint32_t(di)*stride + dk*cpy_ne)*4;
+
+#pragma unroll
+        for (int i0 = 0; i0 < I; i0 += nwarps*stride_i) {
+            const int i = i0 + di;
+            if (i0 + nwarps*stride_i > I && i >= I) {
+                break;
+            }
+#pragma unroll
+            for (int k0 = k0_start; k0 < k0_stop; k0 += stride_k) {
+                const uint32_t soffset = (uint32_t(i0)*stride + k0*cpy_ne)*4;
+                alignas(16) const auto data = __builtin_amdgcn_raw_buffer_load_b128(rsrc, voffset, soffset, 0);
+                ggml_cuda_memcpy_1<16>(tile + i*S + (k0 + dk)*cpy_ne, &data);
+            }
+        }
+    };
+    ggml_cuda_unroll<7>{}(load_step);
+}
+#endif
 #endif // GCN_BUFFER_TO_LDS_AVAILABLE
 
 template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_check, bool indexed_bias, int direct_mode, bool v_contiguous, typename T_src, typename T_dst>
@@ -395,7 +436,15 @@ static __device__ __forceinline__ void flash_attn_tile_load_KV(
     constexpr int wave_size = ggml_cuda_get_physical_warp_size();
     constexpr int R = J/2;
     constexpr int S = stride_tile;
-    if constexpr (direct_mode != 0 && !indexed_bias && !oob_check && std::is_same_v<T_src, half2> && std::is_same_v<T_dst, half2> &&
+#if __has_builtin(__builtin_amdgcn_raw_buffer_load_b128)
+    if constexpr (direct_mode == 3 && !indexed_bias && !oob_check && std::is_same_v<T_src, half2> && std::is_same_v<T_dst, half2> &&
+                  R % 4 == 0 && S % 4 == 0) {
+        const uint32_t stride = v_contiguous && S == R ? R : stride_KV;
+        flash_attn_tile_load_buffer128<warp_size, nwarps, I, R, S>(KV, tile, stride, k_VKQ_0);
+        return;
+    }
+#endif
+    if constexpr ((direct_mode == 1 || direct_mode == 2) && !indexed_bias && !oob_check && std::is_same_v<T_src, half2> && std::is_same_v<T_dst, half2> &&
                   wave_size == 64 && nthreads >= wave_size && nthreads % wave_size == 0) {
         constexpr bool row_ok = R % wave_size == 0 && I % (nthreads/wave_size) == 0;
         constexpr bool flat_ok = S == R && I*R % nthreads == 0;
@@ -466,7 +515,7 @@ static __device__ __forceinline__ void flash_attn_tile_iter_KQ(
     constexpr int np    = nwarps > ncols ? nwarps/ncols : 1; // number of parallel warps per Q column
 
     constexpr int stride_tile_K = std::is_same_v<T_vec_dot, half2> ? nbatch_K/2 + cpy_ne : nbatch_K + cpy_ne;
-    constexpr int direct_mode_K = direct_mode == 3 ? 2 : direct_mode == 4 ? 0 : direct_mode;
+    constexpr int direct_mode_K = direct_mode == 3 || direct_mode == 7 ? 2 : direct_mode == 4 ? 0 : direct_mode == 5 || direct_mode == 6 ? 3 : direct_mode;
     flash_attn_tile_load_KV<warp_size, nwarps, nbatch_fa, nbatch_K, stride_tile_K, oob_check, indexed_bias, direct_mode_K, false>
         (K_h2 + k_KQ_0/2, KV_tmp, stride_K2, k_VKQ_0, k_VKQ_sup, rows);
     __syncthreads();
@@ -692,7 +741,7 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
     static_assert(nbatch_fa % nbatch_V == 0, "bad nbatch_V");
     static_assert(nbatch_V % np == 0, "bad nbatch_V");
     constexpr int stride_tile_V = std::is_same_v<T_vec_dot, half2> ? DV/2 : DV;
-    constexpr int direct_mode_V = direct_mode == 3 ? 0 : direct_mode == 4 ? 1 : direct_mode;
+    constexpr int direct_mode_V = direct_mode == 3 ? 0 : direct_mode == 4 || direct_mode == 6 ? 1 : direct_mode == 5 || direct_mode == 7 ? 3 : direct_mode;
 #pragma unroll
     for (int k0 = 0; k0 < nbatch_fa; k0 += nbatch_V) {
         flash_attn_tile_load_KV<warp_size, nwarps, nbatch_V, DV, stride_tile_V, oob_check, indexed_bias, direct_mode_V, v_contiguous>
@@ -1147,6 +1196,10 @@ static bool flash_attn_tile_buffer_span_valid(const ggml_tensor * tensor, size_t
         tensor->nb[2]/sizeof(half2) <= INT32_MAX &&
         nbatch_fa > 1 && tensor->nb[1] <= (UINT32_MAX - row_bytes)/(nbatch_fa - 1);
 }
+
+static bool flash_attn_tile_buffer128_aligned(const ggml_tensor * tensor) {
+    return uintptr_t(tensor->data) % 16 == 0 && tensor->nb[1] % 16 == 0 && tensor->nb[2] % 16 == 0 && tensor->nb[3] % 16 == 0;
+}
 #endif // GGML_USE_HIP
 
 template <int DKQ, int DV, int ncols1, int ncols2, bool use_logit_softcap, bool indexed_bias, ggml_type type_K, ggml_type type_V, bool use_kv_rows>
@@ -1174,12 +1227,30 @@ static fattn_kernel_t flash_attn_tile_get_kernel(const ggml_tensor * dst, int cc
         static const char * mode = std::getenv("GGML_HIP_FATTN_DIRECT_LDS");
         const ggml_tensor * K = dst->src[1];
         const ggml_tensor * V = dst->src[2];
-        if (mode && GGML_CUDA_CC_IS_GCN(cc) && mode[0] >= '1' && mode[0] <= '4' && mode[1] == '\0' &&
+        if (mode && GGML_CUDA_CC_IS_GCN(cc) && mode[0] >= '1' && mode[0] <= '7' && mode[1] == '\0' &&
             !dst->src[5] && K->ne[1] == V->ne[1] &&
             (ncols2 == 1 || (K->ne[1] % nbatch_fa == 0 && FATTN_KQ_STRIDE % nbatch_fa == 0)) &&
             flash_attn_tile_buffer_span_valid(K, DKQ*sizeof(half), nbatch_fa) &&
             flash_attn_tile_buffer_span_valid(V, DV*sizeof(half), nbatch_fa)) {
             const bool contiguous = V->nb[1] == DV*sizeof(half);
+            if (mode[0] >= '5') {
+                // Limit experimental instantiations to the measured MHA cases.
+                if constexpr (ncols2 == 1 && !use_logit_softcap) {
+                    if (flash_attn_tile_buffer128_aligned(K) && flash_attn_tile_buffer128_aligned(V)) {
+                        if (mode[0] == '5') {
+                            return contiguous ? flash_attn_tile<DKQ, DV, ncols1, ncols2, use_logit_softcap, indexed_bias, type_K, type_V, use_kv_rows, 5, true> :
+                                flash_attn_tile<DKQ, DV, ncols1, ncols2, use_logit_softcap, indexed_bias, type_K, type_V, use_kv_rows, 5, false>;
+                        }
+                        if (mode[0] == '6') {
+                            return contiguous ? flash_attn_tile<DKQ, DV, ncols1, ncols2, use_logit_softcap, indexed_bias, type_K, type_V, use_kv_rows, 6, true> :
+                                flash_attn_tile<DKQ, DV, ncols1, ncols2, use_logit_softcap, indexed_bias, type_K, type_V, use_kv_rows, 6, false>;
+                        }
+                        return contiguous ? flash_attn_tile<DKQ, DV, ncols1, ncols2, use_logit_softcap, indexed_bias, type_K, type_V, use_kv_rows, 7, true> :
+                            flash_attn_tile<DKQ, DV, ncols1, ncols2, use_logit_softcap, indexed_bias, type_K, type_V, use_kv_rows, 7, false>;
+                    }
+                }
+                return flash_attn_tile<DKQ, DV, ncols1, ncols2, use_logit_softcap, indexed_bias, type_K, type_V, use_kv_rows>;
+            }
             if (std::strcmp(mode, "3") == 0) {
                 return flash_attn_tile<DKQ, DV, ncols1, ncols2, use_logit_softcap, indexed_bias, type_K, type_V, use_kv_rows, 3, false>;
             }
