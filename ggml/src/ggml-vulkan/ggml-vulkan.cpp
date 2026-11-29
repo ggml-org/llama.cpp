@@ -8237,6 +8237,27 @@ void ggml_vk_top_k_mask(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_
         { (uint32_t)dst->ne[1], (uint32_t)dst->ne[2], (uint32_t)dst->ne[3] });
 }
 
+static bool ggml_vk_mul_mat_needs_split(const vk_device & device, const ggml_tensor * dst) {
+    return dst->ne[2] == 1 && dst->ne[3] == 1 && ggml_nbytes(dst->src[0]) > device->properties.limits.maxStorageBufferRange;
+}
+
+static bool ggml_vk_use_mul_mat_vec_p021(const vk_device & device, const ggml_tensor * dst) {
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+    return src0->type == GGML_TYPE_F16 && src1->type == GGML_TYPE_F32 &&
+           ggml_is_permuted(src0) && ggml_is_permuted(src1) && dst->ne[1] == 1 &&
+           src0->nb[0] <= src0->nb[2] &&
+           src0->nb[2] <= src0->nb[1] &&
+           src0->nb[1] <= src0->nb[3] &&
+           src1->nb[0] <= src1->nb[2] &&
+           src1->nb[2] <= src1->nb[1] &&
+           src1->nb[1] <= src1->nb[3] &&
+           src0->ne[3] == 1 &&
+           src1->ne[3] == 1 &&
+           src0->ne[1] <= device->properties.limits.maxComputeWorkGroupCount[1] &&
+           src1->ne[2] <= device->properties.limits.maxComputeWorkGroupCount[2];
+}
+
 void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx) {
     ggml_tensor * dst = cgraph->nodes[node_idx];
     ggml_tensor * src0 = dst->src[0];
@@ -8247,9 +8268,7 @@ void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, const st
     // where the M dimension is very large.
     // Split_k doesn't work with M splitting.
     // This only supports batchsize == 1.
-    const size_t nbytes = ggml_nbytes(src0);
-    const bool needs_split = dst->ne[2] == 1 && dst->ne[3] == 1 && nbytes > ctx->device->properties.limits.maxStorageBufferRange;
-    if (needs_split) {
+    if (ggml_vk_mul_mat_needs_split(ctx->device, dst)) {
         // Choose the number of rows that can fit (and divide by two, to allow for any additional offsets)
         const uint32_t M_split = ctx->device->properties.limits.maxStorageBufferRange / (2 * src0->nb[1]);
         uint32_t m_offset = 0;
@@ -8272,18 +8291,7 @@ void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, const st
         }
     } else if (ggml_vk_can_use_fwht(ctx, src1, dst)) {
         ggml_vk_fwht(ctx, subctx, src1, dst);
-    } else if (src0->type == GGML_TYPE_F16 && src1->type == GGML_TYPE_F32 && ggml_is_permuted(src0) && ggml_is_permuted(src1) && dst->ne[1] == 1 &&
-        // detect 0213 permutation, and batch size of 1
-        src0->nb[0] <= src0->nb[2] &&
-        src0->nb[2] <= src0->nb[1] &&
-        src0->nb[1] <= src0->nb[3] &&
-        src1->nb[0] <= src1->nb[2] &&
-        src1->nb[2] <= src1->nb[1] &&
-        src1->nb[1] <= src1->nb[3] &&
-        src0->ne[3] == 1 &&
-        src1->ne[3] == 1 &&
-        src0->ne[1] <= ctx->device->properties.limits.maxComputeWorkGroupCount[1] &&
-        src1->ne[2] <= ctx->device->properties.limits.maxComputeWorkGroupCount[2]) {
+    } else if (ggml_vk_use_mul_mat_vec_p021(ctx->device, dst)) {
         ggml_vk_mul_mat_vec_p021_f16_f32(ctx, subctx, cgraph, node_idx);
     } else if (src0->type == GGML_TYPE_F16 && src1->type == GGML_TYPE_F32 && !ggml_is_contiguous(src0) && !ggml_is_transposed(src1) && dst->ne[1] == 1 &&
                !ggml_is_permuted(src0) && !ggml_is_permuted(src1) && src0->ne[3] == src1->ne[3] &&
@@ -14880,11 +14888,15 @@ static bool ggml_vk_mul_mat_add_ok(const ggml_backend_vk_context * ctx, const gg
 // MUL_MAT + RESHAPE + ADD (GDN decay gate + dt bias): MUL_MAT_ADD with the bias added to a reshape of the result
 static bool ggml_vk_can_fuse_mul_mat_reshape_add(const ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx) {
     const ggml_tensor * mul = cgraph->nodes[node_idx];
-    // the p021/nc mat-vecs (non-contiguous src0) don't handle the reshape; a weight scale (ggml_mul_mat_ext) would need the bias slot
-    if (!ggml_is_contiguous(mul->src[0]) || mul->src[2] != nullptr) {
+    const ggml_tensor * reshape = cgraph->nodes[node_idx + 1];
+    const ggml_tensor * add = cgraph->nodes[node_idx + 2];
+    const ggml_tensor * bias = add->src[1];
+
+    if (ggml_nrows(mul) != 1 || !ggml_is_contiguous(mul->src[0]) || mul->src[2] != nullptr ||
+        ggml_vk_mul_mat_needs_split(ctx->device, mul) || ggml_vk_use_mul_mat_vec_p021(ctx->device, mul)) {
         return false;
     }
-    return ggml_vk_mul_mat_add_ok(ctx, cgraph->nodes[node_idx + 1], cgraph->nodes[node_idx + 2]);
+    return bias != mul && bias != reshape && ggml_vk_mul_mat_add_ok(ctx, reshape, add);
 }
 
 bool ggml_vk_can_fuse(const ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx, std::initializer_list<enum ggml_op> ops) {
