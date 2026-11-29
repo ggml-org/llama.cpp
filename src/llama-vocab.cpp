@@ -1001,7 +1001,7 @@ private:
 //
 
 struct llm_tokenizer_ugm : llm_tokenizer {
-    llm_tokenizer_ugm(const llama_vocab & vocab, const std::vector<char> & precompiled_charsmap) {
+    llm_tokenizer_ugm(const llama_vocab & vocab, const std::vector<char> & precompiled_charsmap, bool normalizer_only = false) {
         if (precompiled_charsmap.size() > 0) {
             size_t charsmap_offset = 0;
 
@@ -1020,6 +1020,10 @@ struct llm_tokenizer_ugm : llm_tokenizer {
             // replacement strings for prefixes matched by the XCDA.
             prefix_replacements = &precompiled_charsmap[charsmap_offset];
             prefix_replacements_size = precompiled_charsmap.size() - charsmap_offset;
+        }
+
+        if (normalizer_only) {
+            return;
         }
 
         for (uint32_t id = 0; id < vocab.n_tokens(); ++id) {
@@ -1176,7 +1180,7 @@ struct llm_tokenizer_ugm_session {
         std::reverse(output.begin() + output_size, output.end());
     }
 
-private:
+public:
 
     // helper structure for returning normalization results
     struct normalization_result {
@@ -2176,6 +2180,7 @@ struct llama_vocab::impl {
     std::unique_ptr<llm_tokenizer> tokenizer;
 
     std::vector<char> precompiled_charsmap;
+    std::unique_ptr<llm_tokenizer_ugm> spm_normalizer;
 
     impl(const llama_vocab & vocab) : vocab(vocab) {
     }
@@ -2367,38 +2372,6 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
             special_pad_id  = 0;
             special_mask_id = LLAMA_TOKEN_NULL;
 
-            const int precompiled_charsmap_keyidx = gguf_find_key(ctx, kv(LLM_KV_TOKENIZER_PRECOMPILED_CHARSMAP).c_str());
-            if (precompiled_charsmap_keyidx != -1) {
-                if (gguf_get_kv_type(ctx, precompiled_charsmap_keyidx) != GGUF_TYPE_ARRAY) {
-                    throw std::runtime_error(format("invalid gguf type for %s", kv(LLM_KV_TOKENIZER_PRECOMPILED_CHARSMAP).c_str()));
-                }
-                const gguf_type pc_type = gguf_get_arr_type(ctx, precompiled_charsmap_keyidx);
-                if (pc_type != GGUF_TYPE_INT8 && pc_type != GGUF_TYPE_UINT8) {
-                    throw std::runtime_error(format("invalid gguf type for %s", kv(LLM_KV_TOKENIZER_PRECOMPILED_CHARSMAP).c_str()));
-                }
-
-                const size_t n_precompiled_charsmap = gguf_get_arr_n(ctx, precompiled_charsmap_keyidx);
-                const char * pc = (const char *) gguf_get_arr_data(ctx, precompiled_charsmap_keyidx);
-                precompiled_charsmap.assign(pc, pc + n_precompiled_charsmap);
-                if (precompiled_charsmap.size() < sizeof(uint32_t)) {
-                    throw std::runtime_error("precompiled_charsmap too small for xcda_blob_size header!");
-                }
-                uint32_t * xcda_blob_size = (uint32_t *) &precompiled_charsmap[0];
-#if defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
-                *xcda_blob_size = __builtin_bswap32(*xcda_blob_size);
-#endif
-                if (*xcda_blob_size + sizeof(uint32_t) >= precompiled_charsmap.size()) {
-                    throw std::runtime_error("Index out of array bounds in precompiled charsmap!");
-                }
-#if defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
-                // correct endianness of data in precompiled_charsmap binary blob
-                size_t xcda_array_size = *xcda_blob_size / sizeof(uint32_t);
-                uint32_t * xcda_array = (uint32_t *) &precompiled_charsmap[sizeof(uint32_t)];
-                for (size_t i = 0; i < xcda_array_size; ++i) {
-                    xcda_array[i] = __builtin_bswap32(xcda_array[i]);
-                }
-#endif
-            }
         } else if (tokenizer_model == "rwkv") {
             type = LLAMA_VOCAB_TYPE_RWKV;
 
@@ -2811,6 +2784,42 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
         ml.get_key(LLM_KV_TOKENIZER_ADD_PREFIX,      add_space_prefix,         false);
         ml.get_key(LLM_KV_TOKENIZER_REMOVE_EXTRA_WS, remove_extra_whitespaces, false);
         ml.get_key(LLM_KV_TOKENIZER_CLEAN_SPACES,    clean_spaces,             false);
+    }
+
+    if (type == LLAMA_VOCAB_TYPE_SPM || type == LLAMA_VOCAB_TYPE_UGM) {
+        const int precompiled_charsmap_keyidx = gguf_find_key(ctx, kv(LLM_KV_TOKENIZER_PRECOMPILED_CHARSMAP).c_str());
+        if (precompiled_charsmap_keyidx != -1) {
+            if (gguf_get_kv_type(ctx, precompiled_charsmap_keyidx) != GGUF_TYPE_ARRAY) {
+                throw std::runtime_error(format("invalid gguf type for %s", kv(LLM_KV_TOKENIZER_PRECOMPILED_CHARSMAP).c_str()));
+            }
+            const gguf_type pc_type = gguf_get_arr_type(ctx, precompiled_charsmap_keyidx);
+            if (pc_type != GGUF_TYPE_INT8 && pc_type != GGUF_TYPE_UINT8) {
+                throw std::runtime_error(format("invalid gguf type for %s", kv(LLM_KV_TOKENIZER_PRECOMPILED_CHARSMAP).c_str()));
+            }
+
+            const size_t n_precompiled_charsmap = gguf_get_arr_n(ctx, precompiled_charsmap_keyidx);
+            const char * pc = (const char *) gguf_get_arr_data(ctx, precompiled_charsmap_keyidx);
+            precompiled_charsmap.assign(pc, pc + n_precompiled_charsmap);
+            if (precompiled_charsmap.size() < sizeof(uint32_t)) {
+                throw std::runtime_error("precompiled_charsmap too small for xcda_blob_size header!");
+            }
+            uint32_t * xcda_blob_size = (uint32_t *) &precompiled_charsmap[0];
+#if defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+            *xcda_blob_size = __builtin_bswap32(*xcda_blob_size);
+#endif
+            if (*xcda_blob_size >= precompiled_charsmap.size() - sizeof(uint32_t) ||
+                *xcda_blob_size % sizeof(uint32_t) != 0) {
+                throw std::runtime_error("Index out of array bounds in precompiled charsmap!");
+            }
+#if defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+            // correct endianness of data in precompiled_charsmap binary blob
+            size_t xcda_array_size = *xcda_blob_size / sizeof(uint32_t);
+            uint32_t * xcda_array = (uint32_t *) &precompiled_charsmap[sizeof(uint32_t)];
+            for (size_t i = 0; i < xcda_array_size; ++i) {
+                xcda_array[i] = __builtin_bswap32(xcda_array[i]);
+            }
+#endif
+        }
     }
 
     const int token_idx = gguf_find_key(ctx, kv(LLM_KV_TOKENIZER_LIST).c_str());
@@ -3615,6 +3624,9 @@ void llama_vocab::impl::init_tokenizer(enum llama_vocab_type type) {
     switch (type) {
         case LLAMA_VOCAB_TYPE_SPM:
             tokenizer = std::make_unique<llm_tokenizer_spm>(vocab);
+            if (!precompiled_charsmap.empty()) {
+                spm_normalizer = std::make_unique<llm_tokenizer_ugm>(vocab, precompiled_charsmap, true);
+            }
             break;
         case LLAMA_VOCAB_TYPE_BPE:
             tokenizer = std::make_unique<llm_tokenizer_bpe>(vocab);
@@ -3845,17 +3857,36 @@ std::vector<llama_token> llama_vocab::impl::tokenize(
                 for (const auto & fragment : fragment_buffer) {
                     if (fragment.type == FRAGMENT_BUFFER_VARIANT_TYPE_RAW_TEXT) {
                         std::string text = fragment.raw_text.substr(fragment.offset, fragment.length);
-                        llama_escape_whitespace(text);
+                        if (spm_normalizer) {
+                            llm_tokenizer_ugm_session normalizer(vocab, *spm_normalizer);
+                            std::string normalized;
+                            if (remove_extra_whitespaces) {
+                                normalizer.normalize(text, &normalized);
+                            } else {
+                                for (size_t offset = 0; offset < text.size();) {
+                                    const auto prefix = normalizer.normalize_prefix(text, offset);
+                                    normalized.append(prefix.normalized, prefix.normalized_len);
+                                    offset += prefix.consumed_input;
+                                }
+                            }
+                            text = std::move(normalized);
+                        }
+                        if (!spm_normalizer || !remove_extra_whitespaces) {
+                            llama_escape_whitespace(text);
+                        }
 
-                        if (prepend_space && (!prepend_first || text.rfind(escaped_space, 0) != 0)) {
+                        if ((!spm_normalizer || !remove_extra_whitespaces) &&
+                            prepend_space && (!prepend_first || text.rfind(escaped_space, 0) != 0)) {
                             text.insert(0, escaped_space);
                         }
 
 #ifdef PRETOKENIZERDEBUG
                         LLAMA_LOG_WARN("TT: (%ld %ld %ld) '%s'\n", text.length(), fragment.offset, fragment.length, text.c_str());
 #endif
-                        llm_tokenizer_spm_session session(vocab);
-                        session.tokenize(text, output);
+                        if (!text.empty()) {
+                            llm_tokenizer_spm_session session(vocab);
+                            session.tokenize(text, output);
+                        }
                         prepend_space = false;
                     } else { // if (fragment.type == FRAGMENT_BUFFER_VARIANT_TYPE_TOKEN)
                         output.push_back(fragment.token);
