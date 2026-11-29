@@ -5468,7 +5468,7 @@ static bool validate_e_e8m0(uint8_t e, size_t i) {
 }
 
 static bool validate_ue4m3(uint8_t d, size_t i) {
-    if ((d & 0x80) || (d & 0x7f) == 0x7f) {
+    if ((d & 0x80) || ((d & 0x7f) == 0x7f)) {
         fprintf(stderr, "ggml_validate_row_data: found invalid UE4M3 scale %d at block %zu\n", d, i);
         return false;
     }
