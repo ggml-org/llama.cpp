@@ -37,6 +37,9 @@ void llama_model_bert::load_arch_tensors(llama_model_loader &) {
     cls_out   = create_tensor(tn(LLM_TENSOR_CLS_OUT, "weight"), {n_embd, hparams.n_cls_out}, TENSOR_NOT_REQUIRED);
     cls_out_b = create_tensor(tn(LLM_TENSOR_CLS_OUT, "bias"),   {hparams.n_cls_out},         TENSOR_NOT_REQUIRED);
 
+    const int dense_2_flags = hparams.n_embd_out() == n_embd ? TENSOR_NOT_REQUIRED : 0;
+    dense_2_out_layers = create_tensor(tn(LLM_TENSOR_DENSE_2_OUT, "weight"), {n_embd, hparams.n_embd_out()}, dense_2_flags);
+
     tok_norm   = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD_NORM, "weight", 0), {n_embd}, 0);
     tok_norm_b = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD_NORM, "bias",   0), {n_embd}, 0);
 
@@ -90,7 +93,10 @@ llama_model_bert::graph::graph(const llm_graph_params & params) : llm_graph_cont
     // token types are hardcoded to zero ("Sentence A")
     if (model.type_embd) {
         ggml_tensor * type_row0 = ggml_view_1d(ctx0, model.type_embd, n_embd, 0);
-        inpL                    = ggml_add(ctx0, inpL, type_row0);
+        if (type_row0->type != inpL->type) {
+            type_row0 = ggml_cast(ctx0, type_row0, inpL->type);
+        }
+        inpL = ggml_add(ctx0, inpL, type_row0);
     }
     if (model.arch == LLM_ARCH_BERT) {
         inpL = ggml_add(ctx0, embd_pos, inpL);
