@@ -21,6 +21,7 @@ from safetensors.torch import save_file
 
 from conversion.base import LazyTorchTensor, gguf
 from conversion.deepseek import DeepseekV2Model
+from conversion.deepseek41 import DeepseekV41Model
 from conversion.inkling2 import Inkling2Model, _E4M3, _E2M1
 from conversion.llama import LlamaModel
 from conversion.nemotron import NemotronHModel
@@ -586,6 +587,143 @@ class TestFP8Conversion(unittest.TestCase):
                 for proj in ("gate", "up", "down"):
                     np.testing.assert_array_equal(result[f"blk.0.ffn_{proj}_exps.scale"][1], [1.0, 1.0])
                     self.assertNotIn(f"blk.0.ffn_{proj}_exps.input_scale", result)
+
+
+class TestDeepseekV41Mxfp8Conversion(unittest.TestCase):
+    """Tiny on-disk Engram checkpoints; exercise the real V4.1 writer, not a mock."""
+
+    @staticmethod
+    def checkpoint():
+        tensors = {"embed.weight": torch.zeros((2, 64), dtype=torch.bfloat16)}
+        for bid, rows in ((0, 2), (2, 1)):
+            # Distinct finite E4M3 codes across both 32-element blocks.
+            codes = ((torch.arange(rows * 64).reshape(rows, 64) * 13 + bid + 3) % 256).to(torch.uint8)
+            codes[(codes & 0x7f) == 0x7f] = 0x7e
+            tensors[f"layers.{bid}.engram.embed.weight"] = codes.view(torch.float8_e4m3fn)
+            tensors[f"layers.{bid}.engram.embed.scale"] = torch.tensor(
+                [[125 + bid, 127] for _ in range(rows)], dtype=torch.uint8)
+        return tensors
+
+    def model(self, path, tensors, ftype=gguf.LlamaFileType.GUESSED, **kwargs):
+        hparams = {
+            "model_type": "deepseek_v41",
+            "architectures": ["DeepseekV41ForCausalLM"],
+            "num_hidden_layers": 3,
+            "hidden_size": 64,
+            "num_attention_heads": 1,
+            "engram_num_embeddings": [2, 1],
+            "quantization_config": {"weight_block_size": [32, 32], "scale_fmt": "ue8m0"},
+        }
+        (path / "config.json").write_text(json.dumps(hparams))
+        save_file(tensors, str(path / "model.safetensors"))
+        return DeepseekV41Model(path, ftype, path / "out.gguf", hparams=hparams, **kwargs)
+
+    @staticmethod
+    def packed_bytes(tensors):
+        parts = []
+        for bid in (0, 2):
+            q = tensors[f"layers.{bid}.engram.embed.weight"].view(torch.uint8).numpy().reshape(-1, 32)
+            e = tensors[f"layers.{bid}.engram.embed.scale"].numpy().reshape(-1, 1)
+            parts.append(np.concatenate((e, q), axis=1))
+        return np.concatenate(parts).tobytes()
+
+    @staticmethod
+    def dequant_bytes(tensors, ftype):
+        parts = []
+        for bid in (0, 2):
+            q = tensors[f"layers.{bid}.engram.embed.weight"].float()
+            e = tensors[f"layers.{bid}.engram.embed.scale"].float()
+            values = q * torch.exp2(e - 127).repeat_interleave(32, dim=1)
+            if ftype == gguf.GGMLQuantizationType.BF16:
+                values = values.bfloat16()
+            parts.append(values.view(torch.uint8).numpy().tobytes())
+        return b"".join(parts)
+
+    def write_table(self, model, path):
+        model._write_engram_tables([0, 2])
+        info = model.gguf_writer.tensors[0]["per_layer_token_embd.weight"]
+        with (path / "engram.bin").open("wb") as fout:
+            info.tensor.tofile(fout)
+        raw = (path / "engram.bin").read_bytes()
+        self.assertEqual(len(raw), info.nbytes)
+        return info, raw
+
+    def test_auto_keeps_mxfp8_bytes_and_tensor_shape(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            tensors = self.checkpoint()
+            model = self.model(path, tensors)
+            # AUTO may resolve to BF16 from ordinary weights, but still preserves packed FP8.
+            self.assertEqual(model.ftype, gguf.LlamaFileType.MOSTLY_BF16)
+            self.assertTrue(model._preserve_fp8)
+            info, raw = self.write_table(model, path)
+            self.assertEqual(info.dtype, gguf.GGMLQuantizationType.MXFP8)
+            self.assertEqual(tuple(info.shape), (3, 64))
+            self.assertEqual(info.nbytes, 3 * 2 * 33)
+            self.assertEqual(raw, self.packed_bytes(tensors))
+
+    def test_explicit_types_decode_instead_of_preserving(self):
+        for ftype, qtype in (
+            (gguf.LlamaFileType.MOSTLY_BF16, gguf.GGMLQuantizationType.BF16),
+            (gguf.LlamaFileType.ALL_F32, gguf.GGMLQuantizationType.F32),
+        ):
+            with self.subTest(ftype=ftype), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory)
+                tensors = self.checkpoint()
+                model = self.model(path, tensors, ftype=ftype)
+                self.assertFalse(model._preserve_fp8)
+                info, raw = self.write_table(model, path)
+                self.assertEqual(info.dtype, qtype)
+                self.assertEqual(tuple(info.shape), (3, 64))
+                self.assertEqual(raw, self.dequant_bytes(tensors, qtype))
+
+    def test_fp8_as_q8_disables_passthrough(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            tensors = self.checkpoint()
+            model = self.model(path, tensors, fp8_as_q8=True)
+            self.assertFalse(model._preserve_fp8)
+            info, raw = self.write_table(model, path)
+            self.assertEqual(info.dtype, gguf.GGMLQuantizationType.BF16)
+            self.assertEqual(raw, self.dequant_bytes(tensors, info.dtype))
+
+    def test_rejects_invalid_mxfp8_bytes(self):
+        for field, code in (("scale", 0xff), ("weight", 0x7f), ("weight", 0xff)):
+            with self.subTest(field=field, code=code), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory)
+                tensors = self.checkpoint()
+                name = f"layers.0.engram.embed.{field}"
+                if field == "weight":
+                    raw = tensors[name].view(torch.uint8).clone()
+                    raw[0, 0] = code
+                    tensors[name] = raw.view(torch.float8_e4m3fn)
+                else:
+                    tensors[name] = tensors[name].clone()
+                    tensors[name][0, 0] = code
+                model = self.model(path, tensors)
+                with self.assertRaisesRegex(ValueError, "NaN E8M0 scale or E4M3 code"):
+                    self.write_table(model, path)
+
+    def test_rejects_incorrect_scale_shape(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            tensors = self.checkpoint()
+            tensors["layers.0.engram.embed.scale"] = torch.ones((2, 1), dtype=torch.uint8)
+            model = self.model(path, tensors)
+            with self.assertRaisesRegex(ValueError, "one e8m0 scale per 32 elements"):
+                model._write_engram_tables([0, 2])
+
+    def test_deepseek_dot_scale_name_is_recognized(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            tensors = self.checkpoint()
+            name = "layers.0.attn.wkv.weight"
+            tensors[name] = torch.ones((4, 64)).to(torch.float8_e4m3fn)
+            tensors["layers.0.attn.wkv.scale"] = torch.full((1, 2), 127, dtype=torch.uint8)
+            model = self.model(path, tensors)
+            self.assertTrue(model._has_fp8_source_scale(name))
+            del model.model_tensors["layers.0.attn.wkv.scale"]
+            self.assertFalse(model._has_fp8_source_scale(name))
 
 
 class TestInkling2PackedConversion(unittest.TestCase):
