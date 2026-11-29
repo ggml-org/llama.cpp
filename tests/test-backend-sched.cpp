@@ -170,6 +170,49 @@ static ggml_backend_sched_ptr create_test_scheduler(std::vector<ggml_backend_t> 
                 graph_size, parallel, /*op_offload =*/ false));
 }
 
+static test_result test_sched_hash_growth(ggml_backend_t cpu, bool preassign) {
+    ggml_context_ptr ctx(ggml_init({ 65536, nullptr, true }));
+    ggml_backend_sched_ptr sched = create_test_scheduler({ cpu }, 2, false);
+
+    ggml_tensor * assignments[3] = {};
+    if (preassign) {
+        // Fill the initial table before the graph is built.
+        for (ggml_tensor * & tensor : assignments) {
+            tensor = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 1);
+            ggml_backend_sched_set_tensor_backend(sched.get(), tensor, cpu);
+        }
+    }
+
+    ggml_tensor * a = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 1);
+    ggml_tensor * b = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 1);
+    ggml_tensor * sum = ggml_add(ctx.get(), a, b);
+    ggml_set_output(sum);
+    ggml_cgraph * graph = ggml_new_graph_custom(ctx.get(), 4, false);
+    ggml_build_forward_expand(graph, sum);
+
+    if (!ggml_backend_sched_alloc_graph(sched.get(), graph)) {
+        return fail("could not allocate graph");
+    }
+    if (preassign) {
+        for (ggml_tensor * tensor : assignments) {
+            if (ggml_backend_sched_get_tensor_backend(sched.get(), tensor) != cpu) {
+                return fail("lost a backend assignment after growing the hash table");
+            }
+        }
+    }
+
+    const float lhs = 2.0f;
+    const float rhs = 3.0f;
+    ggml_backend_tensor_set(a, &lhs, 0, sizeof(lhs));
+    ggml_backend_tensor_set(b, &rhs, 0, sizeof(rhs));
+    if (ggml_backend_sched_graph_compute(sched.get(), graph) != GGML_STATUS_SUCCESS) {
+        return fail("could not compute graph");
+    }
+    float result;
+    ggml_backend_tensor_get(sum, &result, 0, sizeof(result));
+    return result == 5.0f ? TEST_OK : fail("expected 5, got %g", result);
+}
+
 // the nodes of the graph together with the backend each of them is assigned to
 struct helper_graph {
     ggml_cgraph *              gf;
@@ -1058,11 +1101,21 @@ int main(int argc, char ** argv) {
 
     ggml_backend_load_all();
 
+    {
+        ggml_backend_ptr cpu(ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr));
+        if (cpu) {
+            for (bool preassign : { false, true }) {
+                case_begin("test_sched_hash_growth               preassign = %d", preassign);
+                case_end(test_sched_hash_growth(cpu.get(), preassign));
+            }
+        }
+    }
+
     std::vector<ggml_backend_ptr> backends;
 
-    // nothing to test with synchronous CPU backend only
+    // Remaining tests require a non-CPU backend.
     if (!initialize_backends(backends)) {
-        return 0;
+        return n_ok + n_skip == n_test ? 0 : 1;
     }
 
     // the tests only borrow the backends, the ownership stays with this vector
