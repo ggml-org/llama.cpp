@@ -279,7 +279,7 @@ bool llama_batch_allocr::init(
         const auto & tok = batch_inp.tokens[i];
         if (tok.span != 0) {
             span.resize(n_tok, 0);
-            span_type.resize(n_tok, LLAMA_SPAN_TYPE_DEFAULT);
+            span_type.resize(n_tok, LLAMA_POOL_SPAN_TYPE_DEFAULT);
             span[i] = tok.span;
             const auto it = batch_inp.span_types.find(tok.span);
             if (it != batch_inp.span_types.end()) {
@@ -292,7 +292,7 @@ bool llama_batch_allocr::init(
         }
     }
 
-    // a span is one run of entries of the same sequences
+    // a span is one run of entries in one sequence
     if (!span.empty()) {
         std::unordered_set<int32_t> seen;
         for (int32_t i = 0; i < n_tok; ++i) {
@@ -311,6 +311,7 @@ bool llama_batch_allocr::init(
                 return false;
             }
         }
+        n_spans = seen.size();
     }
 
     //
@@ -661,6 +662,10 @@ bool llama_batch_allocr::has_spans() const {
     return !span.empty();
 }
 
+uint32_t llama_batch_allocr::get_n_spans() const {
+    return n_spans;
+}
+
 std::vector<int32_t> & llama_batch_allocr::get_out_ids() {
     return out_ids;
 }
@@ -947,6 +952,7 @@ void llama_batch_allocr::clear() {
     seq_id_unq  .clear();
     output      .clear();
     span        .clear();
+    n_spans = 0;
     span_type   .clear();
     attn_scope  .clear();
 
@@ -1506,7 +1512,7 @@ bool llama_batch_ext::set_span(int32_t idx, int32_t span) {
 }
 
 bool llama_batch_ext::set_span_type(int32_t span, int32_t type) {
-    if (span <= 0 || type < LLAMA_SPAN_TYPE_DEFAULT || type > LLAMA_SPAN_TYPE_DECISION_OPTION) {
+    if (span <= 0 || type < LLAMA_POOL_SPAN_TYPE_DEFAULT || type > LLAMA_POOL_SPAN_TYPE_DECISION_OPTION) {
         return false;
     }
     span_types[span] = type;
@@ -1600,11 +1606,11 @@ bool llama_batch_ext_set_output_logits(llama_batch_ext * batch, int32_t idx, boo
     return batch->set_output(idx, value);
 }
 
-bool llama_batch_ext_set_span(llama_batch_ext * batch, int32_t idx, int32_t span) {
+bool llama_batch_ext_set_pool_span(llama_batch_ext * batch, int32_t idx, int32_t span) {
     return batch->set_span(idx, span);
 }
 
-bool llama_batch_ext_set_span_type(llama_batch_ext * batch, int32_t span, llama_span_type type) {
+bool llama_batch_ext_set_pool_span_type(llama_batch_ext * batch, int32_t span, llama_pool_span_type type) {
     return batch->set_span_type(span, type);
 }
 

@@ -17,7 +17,7 @@
 #include "common.h"
 #include "fit.h"
 #include "llama.h"
-#include "../../src/llama-ext.h" // staging API: llama_get_embeddings_span
+#include "../../src/llama-ext.h" // staging API: llama_get_embeddings_pool_span
 #include "log.h"
 #include "sampling.h"
 #include "speculative.h"
@@ -545,7 +545,7 @@ struct server_slot {
         return false;
     }
 
-    // tag the last entry of the batch with the span and the attention scope of prompt token i
+    // set the span and attn scope of the last entry from prompt token i
     void set_batch_decision(server_batch & batch, int32_t i) const {
         const auto & decision = task->decision;
         if (!decision.span.empty() && decision.span[i] != 0) {
@@ -2560,10 +2560,10 @@ private:
 
             // joint head (decision model): one score per option span
             for (size_t i = 0; i < decision.span_types.size(); i++) {
-                if (decision.span_types[i] != LLAMA_SPAN_TYPE_DECISION_OPTION) {
+                if (decision.span_types[i] != LLAMA_POOL_SPAN_TYPE_DECISION_OPTION) {
                     continue;
                 }
-                const float * embd = llama_get_embeddings_span(slot.ctx_tgt, i + 1);
+                const float * embd = llama_get_embeddings_pool_span(slot.ctx_tgt, i + 1);
                 if (embd == nullptr) {
                     send_error(slot, "failed to get embeddings", ERROR_TYPE_SERVER);
                     return;

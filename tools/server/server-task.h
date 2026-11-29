@@ -234,9 +234,9 @@ struct server_task {
             return pos;
         }
 
-        // for a joint head: the span of each prompt token, see llama_batch_ext_set_span()
+        // joint head: span id of each prompt token, see llama_batch_ext_set_pool_span()
         std::vector<int32_t> span;
-        // llama_span_type of span k at index k - 1, the scores are read from the option spans
+        // llama_pool_span_type of span k at index k - 1
         std::vector<int32_t> span_types;
 
         // one value per prompt token, see llama_batch_ext_set_attn_scope()

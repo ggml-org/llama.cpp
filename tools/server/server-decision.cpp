@@ -1,6 +1,6 @@
 #include "server-decision.h"
 
-#include "../../src/llama-ext.h" // staging API: llama_span_type
+#include "../../src/llama-ext.h" // staging API: llama_pool_span_type
 
 #include <algorithm>
 #include <cctype>
@@ -1596,25 +1596,25 @@ void server_decision_context::fill_task_joint(
     size_t n_scores   = 0;
     for (; i_piece < pieces.size(); i_piece++) {
         std::string piece = pieces[i_piece];
-        int32_t type = LLAMA_SPAN_TYPE_DEFAULT;
+        int32_t type = LLAMA_POOL_SPAN_TYPE_DEFAULT;
         if (string_starts_with(piece, CLEF_MARK_QUESTION)) {
             piece = piece.substr(CLEF_MARK_QUESTION.size());
             if (i_question >= questions.size()) {
                 throw invalid;
             }
             switch (questions[i_question++].type) {
-                case SERVER_DECISION_QUESTION_NOUL:   type = LLAMA_SPAN_TYPE_DECISION_QUESTION_NOUL;   break;
-                case SERVER_DECISION_QUESTION_CHOICE: type = LLAMA_SPAN_TYPE_DECISION_QUESTION_CHOICE; break;
-                case SERVER_DECISION_QUESTION_SCORE:  type = LLAMA_SPAN_TYPE_DECISION_QUESTION_SCORE;  break;
+                case SERVER_DECISION_QUESTION_NOUL:   type = LLAMA_POOL_SPAN_TYPE_DECISION_QUESTION_NOUL;   break;
+                case SERVER_DECISION_QUESTION_CHOICE: type = LLAMA_POOL_SPAN_TYPE_DECISION_QUESTION_CHOICE; break;
+                case SERVER_DECISION_QUESTION_SCORE:  type = LLAMA_POOL_SPAN_TYPE_DECISION_QUESTION_SCORE;  break;
             }
         } else if (string_starts_with(piece, CLEF_MARK_OPTION)) {
             piece = piece.substr(CLEF_MARK_OPTION.size());
-            type = LLAMA_SPAN_TYPE_DECISION_OPTION;
+            type = LLAMA_POOL_SPAN_TYPE_DECISION_OPTION;
             n_scores++;
         }
 
         const llama_tokens piece_tokens = common_tokenize(vocab, piece, false, true);
-        if (type != LLAMA_SPAN_TYPE_DEFAULT && piece_tokens.empty()) {
+        if (type != LLAMA_POOL_SPAN_TYPE_DEFAULT && piece_tokens.empty()) {
             throw std::invalid_argument("the instructions and the options of a question must not be empty");
         }
         for (const llama_token token : piece_tokens) {
@@ -1623,7 +1623,7 @@ void server_decision_context::fill_task_joint(
 
         // each question and each option is one span
         int32_t span = 0;
-        if (type != LLAMA_SPAN_TYPE_DEFAULT) {
+        if (type != LLAMA_POOL_SPAN_TYPE_DEFAULT) {
             task.decision.span_types.push_back(type);
             span = task.decision.span_types.size();
         }

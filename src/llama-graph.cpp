@@ -431,13 +431,19 @@ bool llm_graph_input_moe_ids::can_reuse(const llm_graph_params & params) {
     return res;
 }
 
-std::vector<llama_ubatch_span> llm_graph_pooling_spans(const llama_cparams & cparams, const llama_ubatch & ubatch) {
-    const bool per_span = cparams.embeddings && (
+bool llm_graph_pools_spans(const llama_cparams & cparams) {
+    return cparams.embeddings && (
         cparams.pooling_type == LLAMA_POOLING_TYPE_MEAN ||
         cparams.pooling_type == LLAMA_POOLING_TYPE_CLS  ||
         cparams.pooling_type == LLAMA_POOLING_TYPE_LAST);
+}
 
-    return per_span ? llama_ubatch_get_spans(ubatch) : std::vector<llama_ubatch_span>();
+int64_t llm_graph_n_pooled(const llama_cparams & cparams, const llama_ubatch & ubatch) {
+    return llm_graph_pools_spans(cparams) ? std::max<int64_t>(LLAMA_MAX_POOL_SPANS, cparams.n_seq_max) : ubatch.n_seqs_unq;
+}
+
+std::vector<llama_ubatch_span> llm_graph_pooling_spans(const llama_cparams & cparams, const llama_ubatch & ubatch) {
+    return llm_graph_pools_spans(cparams) ? llama_ubatch_get_spans(ubatch) : std::vector<llama_ubatch_span>();
 }
 
 void llm_graph_input_mean::set_input(const llama_ubatch * ubatch) {
@@ -454,9 +460,11 @@ void llm_graph_input_mean::set_input(const llama_ubatch * ubatch) {
 
         float * data = (float *) mean->data;
 
+        memset(mean->data, 0, ggml_nbytes(mean));
+
         const auto spans = llm_graph_pooling_spans(cparams, *ubatch);
         if (!spans.empty()) {
-            memset(mean->data, 0, ggml_nbytes(mean));
+            GGML_ASSERT((int64_t) spans.size() <= mean->ne[1]);
             for (size_t s = 0; s < spans.size(); ++s) {
                 for (int32_t i = spans[s].start; i < spans[s].end; ++i) {
                     data[s*n_tokens + i] = 1.0f/float(spans[s].end - spans[s].start);
@@ -464,8 +472,6 @@ void llm_graph_input_mean::set_input(const llama_ubatch * ubatch) {
             }
             return;
         }
-
-        memset(mean->data, 0, n_tokens*n_seqs_unq*ggml_element_size(mean));
 
         std::vector<uint64_t> sums(n_seqs_unq, 0);
         for (int i = 0; i < n_tokens; i += n_seq_tokens) {
@@ -517,15 +523,16 @@ void llm_graph_input_cls::set_input(const llama_ubatch * ubatch) {
             (cparams.pooling_type == LLAMA_POOLING_TYPE_RANK && cparams.causal_attn)
         );
 
+        memset(cls->data, 0, ggml_nbytes(cls));
+
         const auto spans = llm_graph_pooling_spans(cparams, *ubatch);
         if (!spans.empty()) {
+            GGML_ASSERT((int64_t) spans.size() <= cls->ne[0]);
             for (size_t s = 0; s < spans.size(); ++s) {
                 data[s] = last ? spans[s].end - 1 : spans[s].start;
             }
             return;
         }
-
-        memset(cls->data, 0, n_seqs_unq*ggml_element_size(cls));
 
         std::vector<int> target_pos(n_seqs_unq, -1);
         std::vector<int> target_row(n_seqs_unq, -1);
@@ -3053,9 +3060,7 @@ ggml_tensor * llm_graph_context::build_inp_mean() const {
 
     auto & cur = inp->mean;
 
-    const auto spans = llm_graph_pooling_spans(cparams, ubatch);
-
-    cur = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_tokens, spans.empty() ? ubatch.n_seqs_unq : spans.size());
+    cur = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_tokens, llm_graph_n_pooled(cparams, ubatch));
     ggml_set_input(cur);
     ggml_set_name(cur, "mean");
 
@@ -3069,9 +3074,7 @@ ggml_tensor * llm_graph_context::build_inp_cls() const {
 
     auto & cur = inp->cls;
 
-    const auto spans = llm_graph_pooling_spans(cparams, ubatch);
-
-    cur = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, spans.empty() ? ubatch.n_seqs_unq : spans.size());
+    cur = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, llm_graph_n_pooled(cparams, ubatch));
     ggml_set_input(cur);
     ggml_set_name(cur, "cls");
 
@@ -4636,6 +4639,9 @@ void llm_graph_context::build_pooling(
             {
                 ggml_tensor * inp_mean = build_inp_mean();
                 cur = ggml_mul_mat(ctx0, ggml_cont(ctx0, ggml_transpose(ctx0, inp)), inp_mean);
+                // keep F32, a mat-mat kernel can compute in F16
+                ggml_prec_set_acc(cur, GGML_PREC_F32);
+                ggml_prec_set_src(cur, GGML_PREC_F32, 1);
             } break;
         case LLAMA_POOLING_TYPE_CLS:
         case LLAMA_POOLING_TYPE_LAST:

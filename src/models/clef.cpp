@@ -19,7 +19,7 @@ void llama_model_clef::load_arch_hparams(llama_model_loader & ml) {
     // used by the head
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_EPS, hparams.f_norm_eps);
 
-    // the output is one score per span, see llama_batch_ext_set_span_type()
+    // the output is one score per span, see llama_batch_ext_set_pool_span_type()
     hparams.n_embd_out_impl = 1;
 }
 
@@ -116,12 +116,12 @@ struct clef_spans {
     };
     std::vector<question> questions;
     std::vector<option>   options;
-    std::vector<int32_t>  span_option; // for each span, the index of its option, -1 if it is not an option
+    std::vector<int32_t>  span_option; // option index of each span, -1 if not an option
     bool valid = false;
 };
 
-// see llama_batch_ext_set_span_type()
-// if the batch has no usable spans, returns one empty question with one empty option
+// see llama_batch_ext_set_pool_span_type()
+// if no usable spans, return one empty question and one empty option
 static clef_spans clef_get_spans(const llama_ubatch & ubatch) {
     clef_spans res;
     std::vector<bool> has_option;
@@ -134,14 +134,14 @@ static clef_spans clef_get_spans(const llama_ubatch & ubatch) {
     for (size_t i = 0; ok && i < spans.size(); i++) {
         const auto & span = spans[i];
         switch (span.type) {
-            case LLAMA_SPAN_TYPE_DECISION_QUESTION_NOUL:
-            case LLAMA_SPAN_TYPE_DECISION_QUESTION_CHOICE:
-            case LLAMA_SPAN_TYPE_DECISION_QUESTION_SCORE:
-                res.questions.push_back({ span.type - LLAMA_SPAN_TYPE_DECISION_QUESTION_NOUL, span.start, span.end });
+            case LLAMA_POOL_SPAN_TYPE_DECISION_QUESTION_NOUL:
+            case LLAMA_POOL_SPAN_TYPE_DECISION_QUESTION_CHOICE:
+            case LLAMA_POOL_SPAN_TYPE_DECISION_QUESTION_SCORE:
+                res.questions.push_back({ span.type - LLAMA_POOL_SPAN_TYPE_DECISION_QUESTION_NOUL, span.start, span.end });
                 res.span_option.push_back(-1);
                 has_option.push_back(false);
                 break;
-            case LLAMA_SPAN_TYPE_DECISION_OPTION:
+            case LLAMA_POOL_SPAN_TYPE_DECISION_OPTION:
                 ok = !res.questions.empty();
                 if (ok) {
                     res.span_option.push_back(res.options.size());
@@ -202,11 +202,11 @@ public:
         }
         ggml_backend_tensor_set(question_mask, q_mask.data(), 0, ggml_nbytes(question_mask));
 
-        // the scores are NaN if the batch has spans that cannot be used
+        // scores are NaN if the spans cannot be used
         const float status_data = spans.valid || ubatch->span == nullptr ? 0.0f : NAN;
         ggml_backend_tensor_set(status, &status_data, 0, ggml_nbytes(status));
 
-        // row n_options of the padded scores is 0, used for the questions and the padding spans
+        // row n_options is 0, used by non-option and padding spans
         std::vector<int32_t> span_option_data(n_tokens, n_options);
         for (size_t i = 0; i < spans.span_option.size(); i++) {
             span_option_data[i] = spans.span_option[i] < 0 ? n_options : spans.span_option[i];
@@ -257,7 +257,7 @@ public:
     ggml_tensor * option_mask     = nullptr; // F32 [n_options, n_questions], 0 if the option belongs to the question, else -inf
     ggml_tensor * question_mask   = nullptr; // F32 [n_questions, n_questions], -inf for the padding questions
     ggml_tensor * status          = nullptr; // F32 [1], added to the scores: 0, or NaN on invalid input
-    ggml_tensor * span_option     = nullptr; // I32 [n_tokens], the max number of spans
+    ggml_tensor * span_option     = nullptr; // I32 [n_tokens], n_tokens is the max number of spans
 
     const int64_t n_tokens;
     const size_t  n_questions;
@@ -336,7 +336,7 @@ llama_model_clef::graph::graph(const llm_graph_params & params) :
         ggml_build_forward_expand(gf, span);
     }
 
-    // a batch without spans has no result, the output is kept so that the graph is never empty
+    // unused without spans, kept so the graph is never empty
     cur = ggml_pad(ctx0, cur, 0, n_tokens - cur->ne[1], 0, 0);
     cur = ggml_add(ctx0, cur, inp_decision->status);
 

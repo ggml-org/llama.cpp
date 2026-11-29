@@ -60,7 +60,7 @@ struct llama_ubatch {
     int32_t      *  seq_idx;    // [LLAMA_MAX_SEQ]    | -   | seq_idx
     int8_t       *  output;     // [n_tokens]         | i   | -
     int8_t       *  type;       // [n_tokens]         | i   | -     (mixed ubatch only, 0 - token, 1 - embd)
-    int32_t      *  span;       // [n_tokens], NULL if no entry has one, see llama_batch_ext_set_span()
+    int32_t      *  span;       // [n_tokens], NULL if no entry has one, see llama_batch_ext_set_pool_span()
     int32_t      *  span_type;  // [n_tokens], NULL if no entry has a span
     int32_t      *  attn_scope; // [n_tokens], NULL if no entry has one, see llama_batch_ext_set_attn_scope()
 
@@ -89,10 +89,10 @@ struct llama_ubatch {
     std::shared_ptr<data_t> data;
 };
 
-// a span of a ubatch, see llama_batch_ext_set_span()
+// a span of a ubatch, see llama_batch_ext_set_pool_span()
 struct llama_ubatch_span {
     int32_t id;
-    int32_t type;  // see llama_span_type
+    int32_t type;  // see llama_pool_span_type
     int32_t start; // [start, end) in ubatch token indices
     int32_t end;
 };
@@ -135,7 +135,7 @@ struct llama_batch_ext {
         int32_t      embd_row = -1; // row of ctx_other's layer input device buffer used as embd, -1 if none
         int32_t      state_row = -1; // row of ctx_state_src's h_nextn device buffer used as state, -1 if none
         bool         output = false; // TODO: have dedicated output flags
-        int32_t      span = 0; // see llama_batch_ext_set_span()
+        int32_t      span = 0; // see llama_batch_ext_set_pool_span()
         int32_t      attn_scope = 0; // see llama_batch_ext_set_attn_scope()
         std::unordered_set<llama_seq_id> seq_ids;
         std::array<llama_pos, GGML_MROPE_SECTIONS> pos = {0, 0, 0, 0};
@@ -143,7 +143,7 @@ struct llama_batch_ext {
     std::vector<token> tokens;
     std::vector<float> embd;
     std::vector<float> state;
-    std::unordered_map<int32_t, int32_t> span_types; // span id -> llama_span_type, a span without entry is LLAMA_SPAN_TYPE_DEFAULT
+    std::unordered_map<int32_t, int32_t> span_types; // span id -> llama_pool_span_type, default if missing
 
     llama_batch_ext(llama_context * ctx);
 
@@ -193,7 +193,8 @@ public:
     uint32_t get_n_outputs() const;
     uint32_t get_n_used()    const;
 
-    bool has_spans() const;
+    bool     has_spans()   const;
+    uint32_t get_n_spans() const;
 
     // the array of output indices in the order they were encountered during the ubatch splitting
     std::vector<int32_t> & get_out_ids();
@@ -262,6 +263,7 @@ private:
     std::vector<int32_t>        seq_idx;
     std::vector<int8_t>         output;
     std::vector<int32_t>        span;       // empty if no entry has one
+    uint32_t                    n_spans = 0;
     std::vector<int32_t>        span_type;  // empty if no entry has a span
     std::vector<int32_t>        attn_scope; // empty if no entry has one
 

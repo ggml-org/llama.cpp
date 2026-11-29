@@ -252,7 +252,7 @@ private:
 
     void output_reorder();
 
-    // copy the rows of t_embd_span to embd_span, in the order of llama_ubatch_get_spans()
+    // copy t_embd_span rows to embd_span, see llama_ubatch_get_spans()
     void output_embd_spans(const llama_ubatch & ubatch, ggml_tensor * t_embd_span);
 
     // map the output row index `i` to batch index
@@ -390,7 +390,7 @@ private:
     // populated only when pooling_type != LLAMA_POOLING_TYPE_NONE
     std::map<llama_seq_id, std::vector<float>> embd_seq;
 
-    // span embeddings output, see llama_get_embeddings_span()
+    // span embeddings output, see llama_get_embeddings_pool_span()
     std::map<int32_t, std::vector<float>> embd_span;
 
     // reuse the batch_allocr to avoid unnecessary memory allocations
