@@ -413,7 +413,7 @@ struct llama_moe_cache::impl {
 
     // splits the groups whose biggest bank does not fit in one allocation of the device into groups of
     // contiguous layers with proportionally split slots, each with its own SLRU
-    static void split_groups(std::vector<group> & groups, const std::vector<device> & devices, int32_t n_expert_used) {
+    static void split_groups(std::vector<group> & groups, const std::vector<device> & devices, int32_t n_expert_used, int32_t n_zero) {
         for (size_t ig = 0; ig < groups.size(); ++ig) {
             group & g = groups[ig];
             if (g.n_slots == 0) {
@@ -424,12 +424,21 @@ struct llama_moe_cache::impl {
                 continue;
             }
             const char * dev_name = ggml_backend_dev_name(ggml_backend_buft_get_device(devices[g.id].buft));
-            // slots that fit in one allocation: the biggest bank, padded, plus the extra slot
+            // slots that fit in one allocation, including the zero and sentinel slots
             const size_t alignment = ggml_backend_buft_get_alignment(devices[g.id].buft);
             int32_t slots_max = g.n_slots;
-            for (const ggml_tensor * t : g.ref) {
-                const size_t ref_slots_max = max_bank_bytes > alignment ? (max_bank_bytes - alignment)/t->nb[2] : 0;
-                slots_max = (int32_t) std::min<size_t>(slots_max, ref_slots_max > 0 ? ref_slots_max - 1 : 0);
+            auto get_slots_max = [&](size_t bytes_per_slot) {
+                const size_t bank_slots_max = max_bank_bytes > alignment ? (max_bank_bytes - alignment)/bytes_per_slot : 0;
+                const size_t extra_slots = (size_t) n_zero + 1;
+                return bank_slots_max > extra_slots ? bank_slots_max - extra_slots : 0;
+            };
+            for (size_t ip = 0; ip < g.ref.size(); ++ip) {
+                slots_max = (int32_t) std::min<size_t>(slots_max, get_slots_max(g.ref[ip]->nb[2]));
+                for (int64_t rows : g.scale_rows[ip]) {
+                    if (rows > 0) {
+                        slots_max = (int32_t) std::min<size_t>(slots_max, get_slots_max(rows*sizeof(float)));
+                    }
+                }
             }
             // groups needed so that every bank fits into one allocation
             const int32_t k = slots_max > 0 ? (g.n_slots + slots_max - 1)/slots_max : 1;
@@ -454,12 +463,15 @@ struct llama_moe_cache::impl {
                 group & p = parts.emplace_back();
                 p.id  = g.id;
                 p.ref = g.ref;
+                p.scale_rows = g.scale_rows;
+                p.n_scalar = g.n_scalar;
                 const int32_t l0 = (int32_t) ((int64_t) n_layers*i/k);
                 const int32_t l1 = (int32_t) ((int64_t) n_layers*(i + 1)/k);
                 const int32_t s0 = (int32_t) ((int64_t) n_slots*i/k);
                 const int32_t s1 = (int32_t) ((int64_t) n_slots*(i + 1)/k);
                 p.layers.assign(g.layers.begin() + l0, g.layers.begin() + l1);
                 p.n_slots = s1 - s0;
+                p.host_bytes = g.host_bytes*(l1 - l0)/n_layers;
             }
             g = std::move(parts[0]);
             groups.insert(groups.begin() + ig + 1, parts.begin() + 1, parts.end());
@@ -594,7 +606,6 @@ struct llama_moe_cache::impl {
             }
             write_trace_header(split_sum);
         }
-
         std::vector<size_t> n_tensors(devices.size(), 0);
         size_t n_tensors_host = 0;
         for (group & g : groups) {
@@ -608,7 +619,7 @@ struct llama_moe_cache::impl {
         }
 
         // banks bigger than a single allocation of the device can not be allocated (4 GiB on RADV)
-        split_groups(groups, devices, n_expert_used);
+        split_groups(groups, devices, n_expert_used, n_zero);
 
         for (group & g : groups) {
             const int32_t n_expert  = g.ref[0]->ne[2];
