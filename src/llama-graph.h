@@ -1034,8 +1034,8 @@ public:
 
     void add_fused_node(llm_graph_fused_node result);
 
-    // Hadamard-transformed activations, keyed by (input, rotation, signs): folded weights that read the same activation
-    // with the same transform share one node
+    // Hadamard-transformed activations, keyed by (input, rotation, signs).
+    // Folded weights that read the same activation with the same transform share one node.
     ggml_tensor * get_hdmd_input(const ggml_tensor * cur, const ggml_tensor * rot, const ggml_tensor * signs) const;
     void          set_hdmd_input(const ggml_tensor * cur, const ggml_tensor * rot, const ggml_tensor * signs, ggml_tensor * res);
 

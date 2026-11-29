@@ -598,8 +598,8 @@ class Keys:
         GDN_V_GROUPED        = "prism.hadamard.gdn_v_grouped"
 
     class Macaq:
-        # github.com/huawei-csl/MACaQ: width of the block Hadamard folded into every linear that has a
-        # sibling "<weight>.pre_scale" tensor (the per-input-channel diagonal applied to the activations)
+        # github.com/huawei-csl/MACaQ: width of the block Hadamard folded into every linear that has a sibling "<weight>.pre_scale" tensor.
+        # The pre_scale is the per-input-channel diagonal applied to the activations.
         HADAMARD_BLOCK       = "macaq.hadamard_block"
 
 

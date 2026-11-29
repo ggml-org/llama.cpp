@@ -2217,8 +2217,7 @@ static bool is_hadamard_foldable_weight(const std::string & name) {
     return false;
 }
 
-// read and check the prism.hadamard and MACaQ metadata, and record the folded weights (load_tensors_macaq and
-// load_tensors_hadamard make the tensors)
+// read and check the prism.hadamard and MACaQ metadata, and record the folded weights (load_tensors_macaq and load_tensors_hadamard make the tensors)
 void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
     uint32_t hadamard_version = 0;
     ml.get_key(LLM_KV_PRISM_HADAMARD_TIED_OUTPUT, hdmd.tied_output, false);
@@ -2346,9 +2345,8 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
         throw std::runtime_error("a tied Hadamard output requires version 2 and tied_output=true");
     }
 
-    // MACaQ: the fold is W_f = (W / p) * H with p the per-weight pre_scale diagonal and H the block Hadamard of width
-    // macaq.hadamard_block, so the graph applies p then H to the matmul input. The folded weights are the ones that
-    // have a pre_scale tensor.
+    // MACaQ: the fold is W_f = (W / p) * H with p the per-weight pre_scale diagonal and H the block Hadamard of width macaq.hadamard_block.
+    // The graph applies p then H to the matmul input. The folded weights are the ones that have a pre_scale tensor.
     if (ml.get_key(LLM_KV_MACAQ_HADAMARD_BLOCK, hdmd.macaq_block, false)) {
         if (hadamard_version != 0 || hdmd.tied_output) {
             throw std::runtime_error("a model cannot be both prism.hadamard and MACaQ folded");
@@ -2374,8 +2372,8 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
     }
 }
 
-// MACaQ stores a quantized linear as W_f = (W / p) * H. p is kept in the GGUF as a sibling "<weight>.pre_scale"
-// tensor and acts as the per-weight "signs" of the transform that load_tensors_hadamard() makes.
+// MACaQ stores a quantized linear as W_f = (W / p) * H.
+// p is kept in the GGUF as a sibling "<weight>.pre_scale" tensor and acts as the per-weight "signs" of the transform that load_tensors_hadamard() makes.
 void llama_model_base::load_tensors_macaq(llama_model_loader & ml) {
     if (hdmd.macaq_block == 0) {
         return;
@@ -2383,8 +2381,8 @@ void llama_model_base::load_tensors_macaq(llama_model_loader & ml) {
 
     const auto tn = LLM_TN(arch);
 
-    // the tensors the arch created, by name: a pre_scale follows its weight, so it is skipped when the weight is
-    // skipped (e.g. an MTP block that is not loaded)
+    // the tensors the arch created, by name.
+    // A pre_scale follows its weight, so it is skipped when the weight is skipped (e.g. an MTP block that is not loaded).
     std::unordered_set<std::string> created;
     for (const auto & [_, ctx] : ml.ctx_map) {
         for (ggml_tensor * t = ggml_get_first_tensor(ctx.get()); t; t = ggml_get_next_tensor(ctx.get(), t)) {

@@ -787,8 +787,8 @@ struct llama_hadamard {
 
     std::map<uint32_t, std::vector<int32_t>> sign_data;
 
-    // MACaQ (github.com/huawei-csl/MACaQ): the block width comes from the "macaq.hadamard_block" key and every
-    // folded weight has its own F32 diagonal in a "<weight>.pre_scale" tensor, see load_tensors_macaq
+    // MACaQ (github.com/huawei-csl/MACaQ): the block width comes from the "macaq.hadamard_block" key.
+    // Every folded weight has its own F32 diagonal in a "<weight>.pre_scale" tensor, see load_tensors_macaq.
     uint32_t macaq_block = 0;
     std::unordered_map<std::string, ggml_tensor *> prescale; // folded weight name -> pre_scale tensor
 

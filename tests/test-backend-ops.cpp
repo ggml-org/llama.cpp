@@ -6684,8 +6684,8 @@ struct test_mul_mat_hadamard : public test_mul_mat {
     }
 };
 
-// a per-input-channel scale, then the hinted Hadamard MUL_MAT, then a quantized matmul: the graph that
-// build_hadamard_input() emits for a folded weight with a pre-scale (MACaQ)
+// a per-input-channel scale, then the hinted Hadamard MUL_MAT, then a quantized matmul.
+// This is the graph that build_hadamard_input() emits for a folded weight with a pre-scale (MACaQ).
 struct test_mul_mat_hadamard_prescale : public test_mul_mat_hadamard {
     const int block, rows, variant;
     const ggml_type codec;
