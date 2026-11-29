@@ -5977,6 +5977,43 @@ static void run_vision_rope_case(int64_t head_dim, int64_t heads, int64_t tokens
 }
 
 
+// engine#3549: qwen3vl / qwen2vl's spatial merge (tools/mtmd/models/qwen3vl.cpp:19-30), exactly: the two CONTs copy a
+// permuted view whose INNERMOST axis is strided (permute(inp, 1, 2, 0, 3)), then a reshaped one. Both must plan to the
+// strided copy, and match the CPU bit for bit (a copy).
+static ggml_tensor * vision_spatial_merge(ggml_context * c, ggml_tensor * inp, int64_t n_embd, int64_t px, int64_t py) {
+    ggml_tensor * x = ggml_permute(c, inp, 1, 2, 0, 3);  // [w, h, c, b] -> [c, w, h, b]
+    x               = ggml_cont_4d(c, x, n_embd * 2, px / 2, py, 1);
+    x               = ggml_reshape_4d(c, x, n_embd * 2, px / 2, 2, py / 2);
+    x               = ggml_permute(c, x, 0, 2, 1, 3);
+    return ggml_cont_3d(c, x, n_embd, px * py, 1);
+}
+
+static void run_vision_spatial_merge_case(int64_t n_embd, int64_t px, int64_t py) {
+    run_vision_op_cpu_reference_case(
+        { { GGML_TYPE_F32, { px, py, n_embd, 1 } } },
+        [=](ggml_context * c, const std::vector<ggml_tensor *> & x) { return vision_spatial_merge(c, x[0], n_embd, px, py); },
+        "loom_libs:ggml_copy_strided_source_f32", 0.0f, 0.0f);
+}
+
+static void run_vision_spatial_merge_plans_case() {
+    ggml_init_params params = {};
+    params.mem_size         = 4 * 1024 * 1024;
+    params.no_alloc         = true;
+    ggml_context * ctx      = ggml_init(params);
+    REQUIRE(ctx != nullptr);
+    ggml_tensor * inp   = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 6, 6, 768, 1);
+    ggml_cgraph * graph = ggml_new_graph(ctx);
+    ggml_build_forward_expand(graph, vision_spatial_merge(ctx, inp, 768, 6, 6));
+    // scheduled_kernel_sequence requires every node to plan on HRX; both CONTs are strided copies
+    std::vector<std::string> sequence = scheduled_kernel_sequence(graph);
+    size_t copies = 0;
+    for (const std::string & name : sequence) {
+        copies += name == "loom_libs:ggml_copy_strided_source_f32" ? 1 : 0;
+    }
+    REQUIRE(copies == 2);
+    ggml_free(ctx);
+}
+
 // The private HIP add-on registers hip.softmax_mask_f32 above the Loom mask kernel (priority 50 vs 0), so in a build
 // that carries it the HIP route takes these nodes. The cases that test the Loom kernel switch the HIP route off for
 // their own process (each case runs in its own; the switch is read once, at the first match).
@@ -6178,6 +6215,10 @@ static void add_cases(test_runner::Suite & suite) {
     suite.host_case("vision_softmax_mask.declines", [=] { run_vision_softmax_mask_declines_case(); });
     add(suite, "vision_softmax_mask.zaya_336px_window", [=] { run_vision_softmax_mask_case(576, 16, 64, 0.125f); });
     add(suite, "vision_softmax_mask.odd_window", [=] { run_vision_softmax_mask_case(100, 3, 7, 0.3f); });
+    suite.host_case("vision_spatial_merge.plans", [=] { run_vision_spatial_merge_plans_case(); });
+    add(suite, "vision_spatial_merge.qwen35_6x6", [=] { run_vision_spatial_merge_case(768, 6, 6); });
+    add(suite, "vision_spatial_merge.zaya_6x6", [=] { run_vision_spatial_merge_case(1280, 6, 6); });
+    add(suite, "vision_spatial_merge.qwen35_10x8", [=] { run_vision_spatial_merge_case(768, 10, 8); });
     add(suite, "glu_split.reglu",
         [=] { run_glu_split_f32_cpu_reference_case(GGML_GLU_OP_REGLU); });
     add(suite, "glu_split.swiglu",
