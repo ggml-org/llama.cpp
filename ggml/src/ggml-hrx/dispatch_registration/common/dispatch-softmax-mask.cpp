@@ -13,10 +13,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// UPSCALE, GGML_SCALE_MODE_BILINEAR without antialias, f32, over dims 0 and 1 (ops/upscale_bilinear_f32.loom).
-// engine#3549: a vision projector resizes its position embeddings with BILINEAR | ALIGN_CORNERS; with no HRX
-// UPSCALE the node ran on the CPU and strict placement aborted the image encode.
-
 #include "dispatch-softmax-mask.h"
 
 #include "dispatch-mul-mat-common.h"
