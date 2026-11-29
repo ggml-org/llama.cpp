@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 import math
-import os
 import re
 from pathlib import Path
 from typing import Any, Callable, Iterable, TYPE_CHECKING, cast
@@ -134,10 +133,6 @@ class DeepseekV41Model(DeepseekV4Model):
         super().__init__(*args, **kwargs)
         self.hparams.setdefault("num_hash_layers", 0)  # no hash-routed layers in V4.1
         self._f32 = self.ftype == gguf.LlamaFileType.ALL_F32
-        engram_type = os.environ.get("DSV41_ENGRAM_TYPE", "bf16").lower()
-        if engram_type not in ("bf16", "mxfp8"):
-            raise ValueError("DSV41_ENGRAM_TYPE must be bf16 or mxfp8")
-        self._engram_mxfp8 = engram_type == "mxfp8"
         qc = self.hparams.get("quantization_config") or {}
         self._fp8_block = tuple(qc.get("weight_block_size") or (32, 32))
         if qc.get("scale_fmt", "ue8m0") != "ue8m0":
@@ -228,7 +223,7 @@ class DeepseekV41Model(DeepseekV4Model):
         self.gguf_writer.add_tensor(self.format_tensor_name(key, bid), data, raw_dtype=gguf.GGMLQuantizationType.MXFP4)
 
     def _write_engram_tables(self, layer_ids: list[int]) -> None:
-        # Preserve source E4M3+E8M0 bytes on request; BF16 remains the default.
+        # Preserve native MXFP8 with --outtype auto; explicit output types dequantize.
         parts, dim = [], None
         for bid in layer_ids:
             wn, sn = f"layers.{bid}.engram.embed.weight", f"layers.{bid}.engram.embed.scale"
@@ -242,7 +237,7 @@ class DeepseekV41Model(DeepseekV4Model):
         assert dim is not None
         name = self.format_tensor_name(gguf.MODEL_TENSOR.PER_LAYER_TOKEN_EMBD)
         n_rows = sum(p[2] for p in parts)
-        if self._engram_mxfp8:
+        if self._preserve_fp8:
             def blocks() -> Iterable[np.ndarray]:
                 from safetensors import safe_open
                 for wn, sn, rows, wpart, spart in parts:

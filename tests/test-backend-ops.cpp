@@ -12313,6 +12313,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int n : {1, 3, 257}) {
         test_cases.emplace_back(new test_get_rows(GGML_TYPE_F8_E4M3, n, 5, 3, 1, 1, false));
     }
+    // MXFP8 is used for packed Engram lookup tables (GET_ROWS only, no MUL_MAT).
+    // Exercise single/multiple blocks, batched indices, and a view of the indices.
+    for (int n : {32, 64, 160}) {
+        test_cases.emplace_back(new test_get_rows(GGML_TYPE_MXFP8, n, 13, 7, 1, 1, false));
+        test_cases.emplace_back(new test_get_rows(GGML_TYPE_MXFP8, n, 13, 7, 2, 1, true));
+    }
+    for (int r : {1, 128}) {
+        test_cases.emplace_back(new test_get_rows(GGML_TYPE_MXFP8, 160, 4096, r, 1, 1, false));
+    }
     // many rows of a wide table, as a per-layer embedding lookup does
     test_cases.emplace_back(new test_get_rows(GGML_TYPE_F8_E4M3, 160, 100000, 32768, 1, 1, false));
     // past the fused dequant GEMM's column limit the reordered weight goes through the conversion kernels
