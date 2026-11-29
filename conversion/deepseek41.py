@@ -147,6 +147,12 @@ class DeepseekV41Model(DeepseekV4Model):
         # num_hidden_layers lives in text_config, which is merged only after indexing; MTP stages are skipped anyway
         return TextModel.index_tensors(self, remote_hf_model_id=remote_hf_model_id)
 
+    def _has_fp8_source_scale(self, name: str) -> bool:
+        # DeepSeek-V4.1 stores FP8 E8M0 block scales as "<stem>.scale",
+        # not the generic "<stem>.weight_scale[_inv]" spelling.
+        return (name.removesuffix(".weight") + ".scale" in self.model_tensors
+                or super()._has_fp8_source_scale(name))
+
     def set_gguf_parameters(self):
         super().set_gguf_parameters()
         hp = self.hparams
