@@ -230,3 +230,62 @@ class SarvamMoEModel(BailingMoeV2Model):
                 t = inner()
                 return t - t.mean()
         return super().filter_tensors((name, gen))
+
+
+@ModelBase.register("LoopedBailingMoeV2ForCausalLM")
+@ModelBase.example("webbrain-one/WebBrain-RingLoop-16B-A1.4B")
+class LoopedBailingMoeV2Model(BailingMoeV2Model):
+    model_arch = gguf.MODEL_ARCH.BAILINGMOE2_LOOP
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.core_start = int(self.hparams["loop_core_start"])
+        self.core_end   = int(self.hparams["loop_core_end"])
+        self.num_passes = int(self.hparams["loop_num_passes"])
+        self.gate_rank  = int(self.hparams["loop_gate_rank"])
+        self._loop_queries: dict[int, dict[str, Tensor]] = {}
+
+    def set_gguf_parameters(self):
+        super().set_gguf_parameters()
+        self.gguf_writer.add_loop_start(self.core_start)
+        self.gguf_writer.add_loop_end(self.core_end)
+        self.gguf_writer.add_loop_count(self.num_passes)
+        self.gguf_writer.add_loop_gate_rank(self.gate_rank)
+
+    def tensor_force_quant(self, name: str, new_name: str, bid: int | None, n_dims: int) -> gguf.GGMLQuantizationType | bool:
+        if new_name.endswith(("loop_msg_query.weight", "_ctrl_down.weight", "_ctrl_gain.weight", "_ctrl_forget.weight")):
+            return gguf.GGMLQuantizationType.F32
+        return super().tensor_force_quant(name, new_name, bid, n_dims)
+
+    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+        if name.startswith("loop_adapter."):
+            parts = name.split(".")
+            kind = parts[1]
+            idx = int(parts[2])
+            phys_bid = self.core_start + idx
+
+            if kind in ("attn_readers", "mlp_readers") and parts[3] == "q":
+                site = "attn" if kind == "attn_readers" else "mlp"
+                entry = self._loop_queries.setdefault(idx, {})
+                entry[site] = data_torch.float()
+                if "attn" in entry and "mlp" in entry:
+                    stacked = torch.stack([entry["attn"], entry["mlp"]], dim=0)
+                    yield self.format_tensor_name(gguf.MODEL_TENSOR.LOOP_MSG_QUERY, phys_bid, ".weight"), stacked
+                return
+
+            gate_map = {
+                ("attn_gates", "w_down"):   gguf.MODEL_TENSOR.LOOP_ATTN_CTRL_DOWN,
+                ("attn_gates", "w_gain"):   gguf.MODEL_TENSOR.LOOP_ATTN_CTRL_GAIN,
+                ("attn_gates", "w_forget"): gguf.MODEL_TENSOR.LOOP_ATTN_CTRL_FORGET,
+                ("mlp_gates",  "w_down"):   gguf.MODEL_TENSOR.LOOP_FFN_CTRL_DOWN,
+                ("mlp_gates",  "w_gain"):   gguf.MODEL_TENSOR.LOOP_FFN_CTRL_GAIN,
+                ("mlp_gates",  "w_forget"): gguf.MODEL_TENSOR.LOOP_FFN_CTRL_FORGET,
+            }
+            if (kind, parts[3]) in gate_map:
+                yield self.format_tensor_name(gate_map[(kind, parts[3])], phys_bid, ".weight"), data_torch.float()
+                return
+
+            raise ValueError(f"Unrecognized loop_adapter tensor: {name}")
+
+        yield from super().modify_tensors(data_torch, name, bid)
+
