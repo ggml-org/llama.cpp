@@ -258,6 +258,7 @@ class DeepseekV41Model(DeepseekV4Model):
             data = cast(np.ndarray, _StreamedBytes((n_rows, dim // 32 * 33), blocks))
             self.gguf_writer.add_tensor(name, data, raw_dtype=gguf.GGMLQuantizationType.MXFP8)
             return
+
         def chunks() -> Iterable[np.ndarray]:
             from safetensors import safe_open
             for wn, sn, rows, wpart, spart in parts:
