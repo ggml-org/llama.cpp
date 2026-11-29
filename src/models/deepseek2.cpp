@@ -9,9 +9,6 @@ float llama_model_deepseek2::get_yarn_attn_factor(const llama_cparams & cparams)
         return llama_model::get_yarn_attn_factor(cparams);
     }
 
-    LLAMA_LOG_WARN("%s: setting new yarn_attn_factor = %.4f (mscale == %.1f, mscale_all_dim = %.1f)\n",
-            __func__, 1.0f, mscale_all_dims, mscale_all_dims);
-
     return 1.0f;
 }
 
