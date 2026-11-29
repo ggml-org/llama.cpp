@@ -241,6 +241,10 @@ minicpm             ,1   ,any     ,MUL+ADD                     ,      4
 minicpm             ,1   ,any     ,RMS_NORM+MUL                ,      5
 minicpm             ,1   ,any     ,SOFT_MAX+ARGSORT+GET_ROWS+SUM_ROWS+CLAMP+DIV,      2
 minicpm3            ,0   ,any     ,RMS_NORM+MUL                ,      9
+minicpm5_moe        ,1   ,any     ,ADD+ADD                     ,      1
+minicpm5_moe        ,1   ,any     ,MUL+ADD                     ,      2
+minicpm5_moe        ,1   ,any     ,RMS_NORM+MUL                ,      5
+minicpm5_moe        ,1   ,any     ,UNARY+ADD+ARGSORT+GET_ROWS+SUM_ROWS+CLAMP+DIV+SCALE,      1
 minimax-01          ,1   ,any     ,MUL+ADD                     ,      4
 minimax-01          ,1   ,any     ,RMS_NORM+MUL                ,      6
 minimax-01          ,1   ,any     ,SOFT_MAX+ARGSORT+GET_ROWS+SUM_ROWS+CLAMP+DIV,      2
