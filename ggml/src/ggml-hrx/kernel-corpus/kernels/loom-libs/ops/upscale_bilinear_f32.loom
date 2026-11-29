@@ -162,10 +162,16 @@ kernel.def target(@ggml_upscale_bilinear_f32_gfx11_wave64) export("ggml_upscale_
     %y1_i32 = scalar.fptosi %y1_f : f32 to i32
     %x0_i32 = scalar.fptosi %x0_f : f32 to i32
     %x1_i32 = scalar.fptosi %x1_f : f32 to i32
-    %y0 = index.cast %y0_i32 : i32 to index
-    %y1 = index.cast %y1_i32 : i32 to index
-    %x0 = index.cast %x0_i32 : i32 to index
-    %x1 = index.cast %x1_i32 : i32 to index
+    // the four coordinates were clamped to [0, src - 1] in f32 above; say so, since the prover cannot see it through
+    // fptosi (the device JIT rejected the loads with SUBRANGE/023, a lower bound not proven)
+    %y0c = index.cast %y0_i32 : i32 to index
+    %y1c = index.cast %y1_i32 : i32 to index
+    %x0c = index.cast %x0_i32 : i32 to index
+    %x1c = index.cast %x1_i32 : i32 to index
+    %y0 = index.assume %y0c [range(%y0c, 0, 1073741823)] : index
+    %y1 = index.assume %y1c [range(%y1c, 0, 1073741823)] : index
+    %x0 = index.assume %x0c [range(%x0c, 0, 1073741823)] : index
+    %x1 = index.assume %x1c [range(%x1c, 0, 1073741823)] : index
     // element offsets of the four neighbours in the (possibly strided) source
     %plane2 = index.mul %i2, %s2 : index
     %plane3 = index.mul %i3, %s3 : index

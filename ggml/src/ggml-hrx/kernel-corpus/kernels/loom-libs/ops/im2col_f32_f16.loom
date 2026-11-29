@@ -98,8 +98,11 @@ kernel.def target(@ggml_im2col_f32_f16_gfx11_wave64) export("ggml_im2col_f32_f16
     %h_ok = scalar.andi %h_lo, %h_hi : i1
     %inside = scalar.andi %w_ok, %h_ok : i1
     %value = scf.if %inside -> (f32) {
-      %iiw = index.sub %w_raw, %p0 : index
-      %iih = index.sub %h_raw, %p1 : index
+      // inside the image test, so w_raw >= p0 and h_raw >= p1; stated, since the prover does not carry branch facts
+      %iiw0 = index.sub %w_raw, %p0 : index
+      %iih0 = index.sub %h_raw, %p1 : index
+      %iiw = index.assume %iiw0 [range(%iiw0, 0, 1073741823)] : index
+      %iih = index.assume %iih0 [range(%iih0, 0, 1073741823)] : index
       %row = index.mul %iih, %st_h : index
       %chan = index.mul %ic, %st_c : index
       %batch = index.mul %n, %st_n : index
