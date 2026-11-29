@@ -93,10 +93,7 @@ llama_model_bert::graph::graph(const llm_graph_params & params) : llm_graph_cont
     // token types are hardcoded to zero ("Sentence A")
     if (model.type_embd) {
         ggml_tensor * type_row0 = ggml_view_1d(ctx0, model.type_embd, n_embd, 0);
-        if (type_row0->type != inpL->type) {
-            type_row0 = ggml_cast(ctx0, type_row0, inpL->type);
-        }
-        inpL = ggml_add(ctx0, inpL, type_row0);
+        inpL                    = ggml_add(ctx0, inpL, type_row0);
     }
     if (model.arch == LLM_ARCH_BERT) {
         inpL = ggml_add(ctx0, embd_pos, inpL);
