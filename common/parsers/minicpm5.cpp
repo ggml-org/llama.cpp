@@ -67,17 +67,26 @@ struct named_tag {
 };
 
 // Accept whitespace, either quote, and attributes after name.
-std::optional<named_tag> read_named_tag(std::string_view text, std::string_view tag, size_t pos) {
+std::optional<named_tag> read_named_tag(std::string_view text, std::string_view tag, size_t pos, bool * partial = nullptr) {
     if (!starts_with(text.substr(pos), tag)) {
         return std::nullopt;
     }
     pos += tag.size();
     const size_t spaces = skip_space(text.substr(pos));
+    if (partial && (pos + spaces == text.size() ||
+            common_parse_utf8_codepoint(text, pos + spaces).status == utf8_parse_result::INCOMPLETE)) {
+        *partial = true;
+        return std::nullopt;
+    }
     if (!spaces) {
         return std::nullopt;
     }
     pos += spaces;
     constexpr std::string_view attribute = "name=";
+    if (partial && starts_with(attribute, text.substr(pos))) {
+        *partial = true;
+        return std::nullopt;
+    }
     if (!starts_with(text.substr(pos), attribute)) {
         return std::nullopt;
     }
@@ -87,12 +96,19 @@ std::optional<named_tag> read_named_tag(std::string_view text, std::string_view 
     }
 
     const size_t first = pos + 1;
-    const size_t last  = text.find(text[pos], first);
-    if (last == text.npos || first == last) {
+    const auto delimiters = text[pos] == '"' ? "\"<>" : "'<>";
+    const size_t last = text.find_first_of(delimiters, first);
+    if (last == text.npos && partial) {
+        *partial = true;
+    }
+    if (last == text.npos || first == last || text[last] != text[pos]) {
         return std::nullopt;
     }
-    const size_t end = text.find('>', last + 1);
-    if (end == text.npos) {
+    const size_t end = text.find_first_of("<>", last + 1);
+    if (end == text.npos && partial) {
+        *partial = true;
+    }
+    if (end == text.npos || text[end] != '>') {
         return std::nullopt;
     }
     return named_tag{std::string(trim_space(text.substr(first, last - first))), end + 1};
@@ -109,24 +125,6 @@ size_t find_function_close(std::string_view text, size_t begin, bool is_partial)
             return close;
         }
         const size_t end = text.find(cdata_close, cdata + cdata_open.size());
-        // A fresh CDATA parameter after a closed function marks a new call.
-        // Literal function markup without a fresh CDATA remains parameter text.
-        for (size_t next = text.find(function_open, close + function_close.size());
-             next != text.npos && (end == text.npos || next < end);
-             next = text.find(function_open, next + function_open.size())) {
-            const auto function = read_named_tag(text, function_open, next);
-            if (!function) {
-                continue;
-            }
-            const size_t param_pos = function->end + skip_space(text.substr(function->end));
-            const auto param = read_named_tag(text, param_open, param_pos);
-            if (param) {
-                const size_t value = param->end + skip_space(text.substr(param->end));
-                if ((end == text.npos || value < end) && starts_with(text.substr(value), cdata_open)) {
-                    return close;
-                }
-            }
-        }
         if (end == text.npos) {
             return is_partial ? text.npos : close;
         }
@@ -164,40 +162,45 @@ std::string_view read_param_value(std::string_view text, size_t & pos) {
     return value;
 }
 
-json get_schema_properties(const json & schema, size_t depth = 0) {
-    if (depth > COMMON_RECURSIVE_LIMIT) {
-        throw std::invalid_argument("Tool schema nesting is too deep");
-    }
-    if (!schema.is_object()) {
-        return json::object();
-    }
-    if (schema.contains("properties") && schema.at("properties").is_object()) {
-        return schema.at("properties");
-    }
-
-    json merged = json::object();
-    for (const char * keyword : {"anyOf", "oneOf", "allOf"}) {
-        if (!schema.contains(keyword) || !schema.at(keyword).is_array()) {
-            continue;
-        }
-        for (const auto & branch : schema.at(keyword)) {
-            const auto nested = get_schema_properties(branch, depth + 1);
-            for (const auto & item : nested.items()) {
-                if (!merged.contains(item.key())) {
-                    merged[item.key()] = item.value();
-                }
-            }
-        }
-    }
-    return merged;
-}
-
 struct tool_schema {
-    json properties;
+    std::map<std::string, common_chat_schema::type_set> types;
     std::vector<std::string> required;
+
+    void collect_properties(const common_chat_schema & schema) {
+        switch (schema.kind()) {
+            case common_chat_schema::KIND_OBJECT:
+                for (const auto & prop : schema.as<common_chat_schema_object>().properties) {
+                    types.emplace(prop.name, prop.schema->value_types());
+                }
+                break;
+            case common_chat_schema::KIND_ANY_OF:
+                for (const auto & branch : schema.as<common_chat_schema_any_of>().children) {
+                    collect_properties(*branch);
+                }
+                break;
+            case common_chat_schema::KIND_ALL_OF:
+                for (const auto & branch : schema.as<common_chat_schema_all_of>().children) {
+                    collect_properties(*branch);
+                }
+                break;
+            default:
+                break;
+        }
+    }
 };
 
-std::optional<json> parse_arguments(std::string_view text, size_t pos, size_t body_end, const tool_schema & schema) {
+json convert_argument(std::string_view value, const common_chat_schema::type_set & types) {
+    if (types == common_chat_schema::type_set::all() || types.is_only(common_chat_schema::TYPE_STRING)) {
+        return std::string(value);
+    }
+    auto decoded = common_chat_parse_minicpm5_value(value);
+    if (types.has(common_chat_schema::TYPE_STRING) && !types.has(common_chat_schema::json_type(decoded))) {
+        return std::string(value);
+    }
+    return decoded;
+}
+
+json parse_arguments(std::string_view text, size_t pos, size_t body_end, const tool_schema & schema) {
     json arguments = json::object();
     while (pos < body_end) {
         pos += skip_space(text.substr(pos, body_end - pos));
@@ -209,20 +212,12 @@ std::optional<json> parse_arguments(std::string_view text, size_t pos, size_t bo
         if (param) {
             pos = param->end;
             const auto value = read_param_value(text, pos);
-            const auto & properties = schema.properties;
-            const auto * prop = properties.contains(param->name) ? &properties.at(param->name) : nullptr;
-            if (arguments.contains(param->name) || (!properties.empty() && !prop)) {
+            const auto type = schema.types.find(param->name);
+            if (arguments.contains(param->name) || (!schema.types.empty() && type == schema.types.end())) {
                 continue;
             }
-            if (prop && !prop->is_object()) {
-                return std::nullopt;
-            }
-            const auto type = prop ? prop->value("type", json()) : json();
-            if (!type.is_null() && type != "string") {
-                arguments[param->name] = common_chat_parse_minicpm5_value(value);
-            } else {
-                arguments[param->name] = std::string(value);
-            }
+            arguments[param->name] = type == schema.types.end() ? json(std::string(value)) :
+                convert_argument(value, type->second);
         } else if (starts_with(text.substr(pos), param_open)) {
             const size_t end = text.find(param_close, pos);
             if (end == text.npos || end + param_close.size() > body_end) {
@@ -259,8 +254,10 @@ struct common_chat_minicpm5_xml {
                 return;
             }
 
-            const auto params = function.value("parameters", json());
-            tool_schema schema{get_schema_properties(params), {}};
+            const auto params = common_chat_tool_parameters(function);
+            tool_schema schema;
+            auto doc = common_chat_schema_from_json(params);
+            schema.collect_properties(*doc.root);
             if (params.is_object() && params.contains("required")) {
                 const auto & required = params.at("required");
                 if (required.is_array()) {
@@ -294,10 +291,11 @@ static void parse_xml(std::string_view text, bool is_partial, const common_chat_
         }
 
         msg.content += text.substr(pos, start - pos);
-        const auto opening = read_named_tag(text, function_open, start);
+        bool partial = false;
+        const auto opening = read_named_tag(text, function_open, start, &partial);
         if (!opening) {
             // A split opening tag may still become a tool call.
-            if (is_partial && text.find('>', start) == text.npos) {
+            if (is_partial && partial) {
                 return;
             }
             msg.content += function_open;
@@ -320,15 +318,9 @@ static void parse_xml(std::string_view text, bool is_partial, const common_chat_
         }
 
         const auto args = parse_arguments(text.substr(0, close), opening->end, close, tool->second);
-        if (!args) {
-            // Keep the original text if a supplied property is not a schema object.
-            msg.content = text;
-            msg.tool_calls.clear();
-            return;
-        }
         const auto & required = tool->second.required;
-        if (std::all_of(required.begin(), required.end(), [&](const std::string & key) { return args->contains(key); })) {
-            msg.tool_calls.push_back({opening->name, args->dump(), {}});
+        if (std::all_of(required.begin(), required.end(), [&](const std::string & key) { return args.contains(key); })) {
+            msg.tool_calls.push_back({opening->name, args.dump(), {}});
         }
     }
 }

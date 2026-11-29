@@ -8159,33 +8159,32 @@ static void test_minicpm5_xml_recovery() {
     }
 
     inputs.enable_thinking = false;
-    const std::string broken = "<function name='search'><param name='query'><![CDATA[first</param></function>";
-    const std::string following = "<function name='search'><param name='query'><![CDATA[second]]></param></function>";
     for (const std::string & gap : {std::string(), std::string(" Next: ")}) {
-        const std::string text = broken + gap + following;
-        common_chat_session complete(tmpls.get(), nullptr, inputs);
-        const auto expected = complete.finish(common_chat_input(text));
-        assert_equals(size_t(2), expected.tool_calls.size());
-        assert_equals(gap, expected.content);
-        assert_equals(std::string("first"), common_json::parse(expected.tool_calls[0].arguments).at("query").get<std::string>());
-        assert_equals(std::string("second"), common_json::parse(expected.tool_calls[1].arguments).at("query").get<std::string>());
+        const std::string value = "first</param></function>" + gap + "<function name='search'><param name='query'><![CDATA[second";
+        const std::string text = "<function name='search'><param name='query'><![CDATA[" + value + "]]></param></function>";
         for (size_t chunk_size : {size_t(1), size_t(7), text.size()}) {
             common_chat_session session(tmpls.get(), nullptr, inputs);
-            common_chat_msg previous;
             for (size_t pos = 0; pos < text.size(); pos += chunk_size) {
                 const auto & next = session.feed(common_chat_input(text.substr(pos, chunk_size)));
-                assert_equals(previous.content, next.content.substr(0, previous.content.size()));
-                for (size_t i = 0; i < previous.tool_calls.size(); ++i) {
-                    assert_equals(previous.tool_calls[i].arguments, next.tool_calls[i].arguments);
+                if (pos + chunk_size < text.size()) {
+                    assert_equals(size_t(0), next.tool_calls.size());
                 }
-                previous = next;
             }
             const auto & result = session.finish();
-            assert_equals(size_t(2), result.tool_calls.size());
-            assert_equals(gap, result.content);
-            assert_equals(expected.tool_calls[0].arguments, result.tool_calls[0].arguments);
-            assert_equals(expected.tool_calls[1].arguments, result.tool_calls[1].arguments);
+            assert_equals(size_t(1), result.tool_calls.size());
+            assert_equals(std::string(), result.content);
+            assert_equals(value, common_json::parse(result.tool_calls[0].arguments).at("query").get<std::string>());
         }
+    }
+    {
+        common_chat_session session(tmpls.get(), nullptr, inputs);
+        const auto & first = session.feed(common_chat_input(call + " Between. <func"));
+        assert_equals(std::string(" Between. "), first.content);
+        assert_equals(size_t(1), first.tool_calls.size());
+        const auto & second = session.feed(common_chat_input(call.substr(5) + " After. <functionality <fun"));
+        assert_equals(std::string(" Between.  After. <functionality "), second.content);
+        assert_equals(size_t(2), second.tool_calls.size());
+        assert_equals(std::string(" Between.  After. <functionality <fun"), session.finish().content);
     }
     const std::string literal = "start </function><function name='search'><param name='query'>literal</param></function> end";
     const std::string quoted = "<function name='search'><param name='query'><![CDATA[" + literal + "]]></param></function>";
@@ -8198,6 +8197,25 @@ static void test_minicpm5_xml_recovery() {
         assert_equals(size_t(1), result.tool_calls.size());
         assert_equals(literal, common_json::parse(result.tool_calls[0].arguments).at("query").get<std::string>());
     }
+    inputs.tools = {{"f", "", R"({
+        "type":"object","properties":{
+            "n":{"anyOf":[{"type":"integer"},{"type":"null"}]},
+            "s":{"type":["string","null"]},
+            "t":{"anyOf":[{"type":"string"},{"type":"null"}]},
+            "b":{"oneOf":[{"type":"boolean"},{"type":"null"}]},
+            "i":{"allOf":[{"type":"integer"},{"minimum":0}]},
+            "a":{"items":{"type":"integer"}}
+        }
+    })"}};
+    const std::string typed =
+        "<function name='f'><param name='n'>5</param><param name='s'>5</param><param name='t'>5</param>"
+        "<param name='b'>true</param><param name='i'>5</param><param name='a'>[1,2]</param></function>";
+    common_chat_session session(tmpls.get(), nullptr, inputs);
+    const auto & result = session.finish(common_chat_input(typed));
+    assert_equals(size_t(1), result.tool_calls.size());
+    assert_equals(true, common_json::parse(result.tool_calls[0].arguments) ==
+        common_json::parse(R"({"n":5,"s":"5","t":"5","b":true,"i":5,"a":[1,2]})"));
+
 }
 
 static void test_template_generation_prompt() {

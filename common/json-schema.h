@@ -79,6 +79,7 @@ struct common_chat_schema {
     virtual node_kind kind() const = 0;
 
     type_set value_types() const;
+    static value_type json_type(const common_json & value);
 
     // Whether a value matching the schema may be a string, through any branch of it.
     bool may_be_string() const;
