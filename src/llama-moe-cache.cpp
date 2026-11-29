@@ -424,7 +424,7 @@ struct llama_moe_cache::impl {
                 continue;
             }
             const char * dev_name = ggml_backend_dev_name(ggml_backend_buft_get_device(devices[g.id].buft));
-            // slots that fit in one allocation: the biggest bank, padded, plus the extra slot
+            // slots that fit in one allocation, including the zero and sentinel slots
             const size_t alignment = ggml_backend_buft_get_alignment(devices[g.id].buft);
             int32_t slots_max = g.n_slots;
             for (const ggml_tensor * t : g.ref) {
@@ -454,12 +454,15 @@ struct llama_moe_cache::impl {
                 group & p = parts.emplace_back();
                 p.id  = g.id;
                 p.ref = g.ref;
+                p.scale_rows = g.scale_rows;
+                p.n_scalar = g.n_scalar;
                 const int32_t l0 = (int32_t) ((int64_t) n_layers*i/k);
                 const int32_t l1 = (int32_t) ((int64_t) n_layers*(i + 1)/k);
                 const int32_t s0 = (int32_t) ((int64_t) n_slots*i/k);
                 const int32_t s1 = (int32_t) ((int64_t) n_slots*(i + 1)/k);
                 p.layers.assign(g.layers.begin() + l0, g.layers.begin() + l1);
                 p.n_slots = s1 - s0;
+                p.host_bytes = g.host_bytes*(l1 - l0)/n_layers;
             }
             g = std::move(parts[0]);
             groups.insert(groups.begin() + ig + 1, parts.begin() + 1, parts.end());
@@ -594,7 +597,6 @@ struct llama_moe_cache::impl {
             }
             write_trace_header(split_sum);
         }
-
         std::vector<size_t> n_tensors(devices.size(), 0);
         size_t n_tensors_host = 0;
         for (group & g : groups) {
