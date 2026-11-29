@@ -637,7 +637,7 @@ static __device__ __forceinline__ T warp_prefix_inclusive_sum(T x) {
         x += ggml_hip_dpp_update<GGML_HIP_DPP_ROW_SHR_4, 0xf, false>(x);
         x += ggml_hip_dpp_update<GGML_HIP_DPP_ROW_SHR_8, 0xf, false>(x);
 
-#if defined(GCN) || defined(CDNA1) || defined(CDNA2) || defined(CDNA3) || defined(CDNA4)
+#if defined(GCN) || defined(CDNA)
         x += ggml_hip_dpp_update<GGML_HIP_DPP_ROW_BCAST_15, 0xa, false>(x);
         if constexpr (width == 64) {
             x += ggml_hip_dpp_update<GGML_HIP_DPP_ROW_BCAST_31, 0xc, false>(x);
