@@ -76,7 +76,7 @@ static bool make_copy_f32_dispatch(const Value & source, const Value & output, D
         dispatch.kernel = make_kernel_specialization(kCopyF32Kernel);
         dispatch.kernel.workload_specialization = WorkloadSpecialization::Dynamic;
     } else {
-        if (!strided_f32_storage_span_bytes(source, source_span)) {
+        if (!strided_f32_storage_span_bytes(source, source_span, /*require_unit_inner=*/false)) {
             return false;
         }
         const size_t source_span_elements = source_span / sizeof(float);
@@ -116,7 +116,7 @@ bool append_f32_densify_dispatch(const Value & source, ValueId destination, size
     if (packed_f32_layout(source)) {
         dispatch.kernel = make_kernel_specialization(kCopyF32Kernel);
     } else {
-        if (!strided_f32_storage_span_bytes(source, source_span)) {
+        if (!strided_f32_storage_span_bytes(source, source_span, /*require_unit_inner=*/false)) {
             return false;
         }
         const size_t source_span_elements = source_span / sizeof(float);
