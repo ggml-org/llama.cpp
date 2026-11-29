@@ -1462,7 +1462,7 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
         }
 
         // the ops that use the host experts run on a GPU and read the experts from a cache
-        // the cache has only a few slots (4 for 288 KiB experts), so the experts are evicted and uploaded again
+        // the cache has a limited number of slots, so experts may be evicted and uploaded again
         if (!devices_meta.empty()) {
             const enum ggml_backend_dev_type type = ggml_backend_dev_type(devices_meta[0]);
             if (type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
