@@ -1,0 +1,4 @@
+[submodule "ggml"]
+	path = ggml
+	url = https://github.com/l0caldadmin/ggml.git
+	branch = llama
