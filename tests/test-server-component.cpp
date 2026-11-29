@@ -536,6 +536,12 @@ static void test_cvec_prompt_cache_and_sched(testing & t) {
 
         // a slot holding a prompt from scale 1.5 counts as empty for scale 0.0, so cache hit for 0.0 wins
         t.assert_true("has_better across mismatched slot", cache.has_better(p1, query, {}, 0.0f));
+
+        // legacy slot restored with unknown (NaN) scale must never be cached and must count as empty
+        const auto p_unknown = make_prompt(toks, std::numeric_limits<float>::quiet_NaN());
+        t.assert_true("skip caching unknown NaN scale", cache.alloc(p_unknown, 16, 0) == nullptr);
+        t.assert_equal("cache size unchanged after NaN alloc", (size_t) 2, cache.states.size());
+        t.assert_true("has_better treats NaN scale slot as empty", cache.has_better(p_unknown, query, {}, 0.0f));
     });
 
     t.test("slot_sched_isolation", [&](testing & t) {

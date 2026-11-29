@@ -28,8 +28,8 @@ struct server_prompt {
     // TODO: slot files do not store it
     std::vector<common_adapter_lora_info> lora;
 
-    // the control vector scale that the tokens were processed with, it follows the state to the prompt cache and back
-    // TODO: slot files do not store it
+    // the control vector scale that the tokens were processed with; follows the state to prompt cache and slot files
+    // NaN marks a legacy slot file restored without scale metadata so it is cleared before reuse
     float cvec_scale = 1.0f;
 
     void clear() {
@@ -105,12 +105,12 @@ struct server_prompt_cache {
     // the cached state that is a better starting point than `prompt` for `tokens_new`, states.end() if none
     // lcp: the common prefix of that state with `tokens_new`
     // lora_new, cvec_scale_new: the adapter config of the new prompt, states made with another config are skipped
-    std::list<server_prompt_cache_state>::const_iterator find_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int & lcp, float cvec_scale_new = 1.0f) const;
+    std::list<server_prompt_cache_state>::const_iterator find_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int & lcp, float cvec_scale_new) const;
 
-    bool has_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, float cvec_scale_new = 1.0f) const;
+    bool has_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, float cvec_scale_new) const;
 
     // restore the result of find_better into the slot `id_slot`
-    bool load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, float cvec_scale_new = 1.0f);
+    bool load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, float cvec_scale_new);
 
     void update();
 };
@@ -143,5 +143,5 @@ struct server_slot_sched {
 
     // lora, cvec_scale: the adapter config of the task
     // prompt_cache: nullptr if disabled
-    server_slot_plan select(const std::vector<server_slot_info> & slots, const server_task & task, const std::vector<common_adapter_lora_info> & lora, const server_prompt_cache * prompt_cache, float cvec_scale = 1.0f) const;
+    server_slot_plan select(const std::vector<server_slot_info> & slots, const server_task & task, const std::vector<common_adapter_lora_info> & lora, const server_prompt_cache * prompt_cache, float cvec_scale) const;
 };

@@ -249,7 +249,7 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
             }
             const double scale_d = val.get<double>();
             if (!std::isfinite(scale_d) || std::fabs(scale_d) > static_cast<double>(std::numeric_limits<float>::max())) {
-                throw std::invalid_argument("must be a finite float");
+                throw std::invalid_argument("must be a finite value in 32-bit float range");
             }
             if (!has_cvec) {
                 throw std::invalid_argument("no control vector loaded at startup");

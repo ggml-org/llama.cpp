@@ -3040,6 +3040,59 @@ private:
         return n_read;
     }
 
+    // optional trailing control vector scale metadata, appended only when a startup cvec is active
+    static constexpr uint32_t SLOT_CVEC_MAGIC   = 0x43455643; // "CVEC"
+    static constexpr uint32_t SLOT_CVEC_VERSION = 1;
+
+    bool save_slot_cvec(const std::string & filepath, const server_slot & slot, size_t & n_written) const {
+        n_written = 0;
+        if (cvec_base.data.empty() || !std::isfinite(slot.prompt.cvec_scale)) {
+            return true;
+        }
+        std::ofstream ofs(filepath, std::ios::binary | std::ios::app);
+        if (!ofs) {
+            SLT_WRN(slot, "failed to append control vector scale metadata to '%s'\n", filepath.c_str());
+            return false;
+        }
+        const uint32_t magic   = SLOT_CVEC_MAGIC;
+        const uint32_t version = SLOT_CVEC_VERSION;
+        const float    scale   = (slot.prompt.cvec_scale == 0.0f) ? 0.0f : slot.prompt.cvec_scale;
+        ckpt_write(ofs, &magic,   sizeof(magic),   n_written);
+        ckpt_write(ofs, &version, sizeof(version), n_written);
+        ckpt_write(ofs, &scale,   sizeof(scale),   n_written);
+        ofs.flush();
+        if (!ofs) {
+            SLT_WRN(slot, "failed to append control vector scale metadata to '%s' - incomplete write\n", filepath.c_str());
+            return false;
+        }
+        return true;
+    }
+
+    size_t load_slot_cvec(const std::string & filepath, size_t offset, server_slot & slot) const {
+        std::ifstream ifs(filepath, std::ios::binary | std::ios::ate);
+        const size_t file_size = ifs ? (size_t) ifs.tellg() : 0;
+        if (ifs && file_size >= offset + sizeof(uint32_t) * 2 + sizeof(float) && ifs.seekg(offset)) {
+            size_t   n_read  = 0;
+            uint32_t magic   = 0;
+            uint32_t version = 0;
+            float    scale   = 1.0f;
+            if (ckpt_read(ifs, &magic,   sizeof(magic),   n_read) && magic == SLOT_CVEC_MAGIC &&
+                ckpt_read(ifs, &version, sizeof(version), n_read) && version == SLOT_CVEC_VERSION &&
+                ckpt_read(ifs, &scale,   sizeof(scale),   n_read) && std::isfinite(scale)) {
+                slot.prompt.cvec_scale = (scale == 0.0f) ? 0.0f : scale;
+                return n_read;
+            }
+        }
+        if (cvec_base.data.empty()) {
+            slot.prompt.cvec_scale = 1.0f;
+        } else {
+            // legacy slot file without cvec metadata: mark scale unknown (NaN) so next launch clears instead of mixing scales
+            slot.prompt.cvec_scale = std::numeric_limits<float>::quiet_NaN();
+            SLT_WRN(slot, "slot file '%s' has no control vector scale metadata - prompt will be re-evaluated on next request\n", filepath.c_str());
+        }
+        return 0;
+    }
+
     // returns false to decline the task, it is offered again after the decode is done
     bool process_single_task(server_task && task, bool is_yielding) {
         // while yielding, an encode / decode is running and only reading the server state is safe
@@ -3298,6 +3351,12 @@ private:
                         break;
                     }
 
+                    size_t nwrite_cvec = 0;
+                    if (!save_slot_cvec(filepath, *slot, nwrite_cvec)) {
+                        send_error(task, "Unable to save slot: incomplete control vector metadata", ERROR_TYPE_SERVER);
+                        break;
+                    }
+
                     const int64_t t_end = ggml_time_us();
                     const double t_save_ms = (t_end - t_start) / 1000.0;
 
@@ -3307,7 +3366,7 @@ private:
                     res->filename = filename;
                     res->is_save  = true;
                     res->n_tokens = slot->prompt.tokens.size();
-                    res->n_bytes  = nwrite + nwrite_ckpt + nwrite_dft;
+                    res->n_bytes  = nwrite + nwrite_ckpt + nwrite_dft + nwrite_cvec;
                     res->t_ms     = t_save_ms;
                     queue_results.send(std::move(res));
                 } break;
@@ -3357,7 +3416,6 @@ private:
 
                         slot->prompt.clear();
                         slot->prompt.tokens = std::move(restored);
-                        slot->prompt.cvec_scale = 1.0f;
                     } catch (const std::exception & err) {
                         slot->prompt_clear();
                         send_error(task, std::string("Unable to restore slot: ") + err.what(), ERROR_TYPE_INVALID_REQUEST);
@@ -3367,6 +3425,8 @@ private:
                     // nread is the end offset of the llama state payload within the file
                     const size_t nread_ckpt = load_slot_checkpoints(filepath, nread, *slot);
                     const size_t nread_dft  = load_slot_draft(filepath, nread + nread_ckpt, *slot);
+                    const size_t nread_cvec = load_slot_cvec(filepath, nread + nread_ckpt + nread_dft, *slot);
+                    (void) nread_cvec;
 
                     const int64_t t_end = ggml_time_us();
                     const double t_restore_ms = (t_end - t_start) / 1000.0;
@@ -3662,6 +3722,7 @@ private:
             // apply lora and control vector scale, only need to do it once per batch
             common_set_adapter_lora(ctx_tgt, slot_batched->lora);
             if (!apply_cvec_scale(slot_batched->cvec_scale)) {
+                // shared batch is already partially constructed; fail closed for all active slots
                 abort_all_slots("failed to apply control vector scale");
                 return;
             }
