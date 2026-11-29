@@ -1888,7 +1888,7 @@ static bool probe_tensors(llama_context * ctx, const common_params & params, int
     // the unmodified model against its base, before and after the tensors
     std::pair<double, double> floor_start;
     if (!score(floor_start)) { return false; }
-    LOG_INF("%s: floor %.6e +- %.6e over %zu tokens\n",
+    LOG_INF("%s: the error floor is %.6e ±%.6e over %zu tokens\n",
         __func__, floor_start.first, floor_start.second, kld.size());
 
     // the tensors of the model file(s) in file order
@@ -2057,7 +2057,7 @@ static bool probe_tensors(llama_context * ctx, const common_params & params, int
             if (!ok) { return false; }
 
             result.rows.push_back({ name, ggml_type_name(type), kl_div.first, kl_div.second, (uint32_t) kld.size() });
-            LOG_INF("%s: [%4zu] %-40s %-6s dkl %.6e +- %.6e\n", __func__, result.rows.size(), name.c_str(), ggml_type_name(type), kl_div.first, kl_div.second);
+            LOG_INF("%s: [%4zu] %-40s %-6s %.6e ±%.6e\n", __func__, result.rows.size(), name.c_str(), ggml_type_name(type), kl_div.first, kl_div.second);
         }
     }
 
@@ -2068,7 +2068,7 @@ static bool probe_tensors(llama_context * ctx, const common_params & params, int
         return false;
     }
 
-    LOG_INF("%s: %zu tensors probed, the floor is unchanged\n", __func__, result.rows.size());
+    LOG_INF("%s: %zu tensors probed, the error floor is unchanged\n", __func__, result.rows.size());
 
     result.chunk_size  = n_ctx;
     result.chunk_count = n_chunk;
@@ -2297,7 +2297,7 @@ static bool show_statistics(const common_params & params) {
         });
 
         printf("\nDegrade-one dKL for %s (%zu tensors, %d chunks of %d tokens)\n\n", params.in_files[0].c_str(), rows.size(), probe.chunk_count, probe.chunk_size);
-        printf("%-*s%s%-8s%s%14s%14s%8s\n", w_nam, "Tensor", sep, "Type", sep, "dKL", "SE", "Tokens");
+        printf("%-*s%s%-8s%s%14s%14s%8s\n", w_nam, "Tensor", sep, "Type", sep, "delta-KL", "Standard Err", "Tokens");
         printf("%s\n", std::string(w_nam + 8 + 2 * strlen(sep) + 36, '-').c_str());
         for (const auto & r : rows) {
             printf("%-*s%s%-8s%s%14.6e%14.6e%8u\n", w_nam, label_fmt(r.tensor, w_nam).c_str(), sep, r.type.c_str(), sep, r.dkl, r.dkl_se, r.tokens);

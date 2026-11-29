@@ -2705,7 +2705,7 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
                 const std::string name = ggml_get_name(tw->tensor);
                 const auto it = scores.find(name);
                 if (it == scores.end()) { continue; }
-                LLAMA_LOG_INFO("\t%s: measured score: %s %s dkl=%.17g err=%.17g scale=%.17g\n",
+                LLAMA_LOG_INFO("\t%s: measured score: %-30.30s\t%-10.8sdkl=%-30.18gerr=%-25.18gscale=%-25.18g\n",
                     func, name.c_str(), ggml_type_name(it->second.type), it->second.dkl, it->second.error, probe_scale.at(name));
             }
         }
