@@ -162,9 +162,9 @@ llama_model_plamo2::graph::graph(const llm_graph_params & params) :
 
         // feed-forward network
         cur = build_ffn(cur,
-                model.layers[il].ffn_up, NULL, NULL,
-                NULL, NULL, NULL,
-                model.layers[il].ffn_down, NULL, NULL,
+                model.layers[il].ffn_up, NULL,
+                NULL, NULL,
+                model.layers[il].ffn_down, NULL,
                 NULL, LLM_FFN_SWIGLU, LLM_FFN_SEQ, il);
         cb(cur, "ffn_out", il);
 
@@ -189,7 +189,7 @@ llama_model_plamo2::graph::graph(const llm_graph_params & params) :
     res->t_embd = cur;
 
     // lm_head
-    cur = build_lora_mm(model.output, cur, model.output_s);
+    cur = build_lora_mm(model.output, cur);
     cb(cur, "result_output", -1);
 
     // Explicitly mark as output tensor to ensure proper backend assignment
@@ -241,7 +241,7 @@ ggml_tensor * llama_model_plamo2::graph::build_plamo2_attn_layer(llm_graph_input
         Kcur = build_rope(Kcur, inp_pos, il);
 
         cur = build_attn(inp,
-            model.layers[il].wo, NULL, model.layers[il].wo_s,
+            model.layers[il].wo, NULL,
             Qcur, Kcur, Vcur, NULL, NULL, NULL, 1.0f / sqrtf(float(n_embd_head_v)), il);
     }
 
@@ -318,7 +318,6 @@ ggml_tensor * llama_model_plamo2::graph::build_plamo2_mamba_layer(llm_graph_inpu
                                                             (d_conv - 1) * (d_inner + 2 * n_group * d_state) * (n_seqs),
                                                             kv_head * (d_conv - 1) * (d_inner + 2 * n_group * d_state) *
                                                                 ggml_element_size(conv_states_all))));
-        cb(conv_states_all, "mamba_conv1d_state", il);
 
         // 1D convolution
         x = ggml_ssm_conv(ctx0, conv_x, model.layers[il].ssm_conv1d);
@@ -390,7 +389,6 @@ ggml_tensor * llama_model_plamo2::graph::build_plamo2_mamba_layer(llm_graph_inpu
                                  n_heads * head_dim * n_seq_tokens * n_seqs * ggml_element_size(y_ssm)),
                     ggml_view_1d(ctx0, ssm_states_all, n_heads * head_dim * d_state * n_seqs,
                                  kv_head * n_seqs * n_heads * head_dim * d_state * ggml_element_size(ssm_states_all))));
-        cb(ssm_states_all, "mamba_ssm_states", il);
 
         ggml_tensor * y = ggml_view_4d(ctx0, y_ssm, head_dim, n_heads, n_seq_tokens, n_seqs,
                                        head_dim * ggml_element_size(x), head_dim * n_heads * ggml_element_size(x),

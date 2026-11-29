@@ -95,7 +95,15 @@ static int64_t ggml_zdnn_mul_mat_min_batch(ggml_type type, int32_t n_threads) {
     }
 }
 
+static bool ggml_zdnn_is_tensor_own(const ggml_tensor * tensor) {
+    return tensor->buffer != nullptr && tensor->buffer->buft == ggml_backend_zdnn_buffer_type();
+}
+
 static bool ggml_zdnn_supports_op(const ggml_backend_zdnn_device_context * ctx_dev, const ggml_tensor * op) {
+    if (ggml_get_src_scale(op, 0)) {
+        return false;
+    }
+
     switch (op->op) {
         case GGML_OP_NONE:
         case GGML_OP_RESHAPE:
@@ -115,6 +123,10 @@ static bool ggml_zdnn_supports_op(const ggml_backend_zdnn_device_context * ctx_d
 
                 const int64_t max_batch = ctx_dev->max_size;
 
+                if (ggml_prec_get_src(op, 1) == GGML_PREC_BF16 || ggml_prec_get_src(op, 1) == GGML_PREC_F32) {
+                    return false;
+                }
+
                 if (!ggml_is_matrix(weights) || !ggml_is_matrix(inputs) ||
                     !ggml_is_contiguous(weights) || !ggml_is_contiguous(inputs) ||
                     weights->view_src != nullptr ||
@@ -127,14 +139,24 @@ static bool ggml_zdnn_supports_op(const ggml_backend_zdnn_device_context * ctx_d
                     return false;
                 }
 
+                // tensors with no buffer yet get a zDNN buffer, computed or graph input weights and tensors in other buffers have no ztensor
+                if (weights->op != GGML_OP_NONE || (weights->flags & GGML_TENSOR_FLAG_INPUT) ||
+                    (weights->buffer != nullptr && !ggml_zdnn_is_tensor_own(weights)) ||
+                    (op->buffer      != nullptr && !ggml_zdnn_is_tensor_own(op))) {
+                    return false;
+                }
+
+                // training writes allocated weights through ->data, test-backend-ops sets PARAM before it allocates and uses set_tensor
+                if ((weights->flags & GGML_TENSOR_FLAG_PARAM) && weights->buffer != nullptr) {
+                    return false;
+                }
+
                 switch (weights->type) {
                     case GGML_TYPE_F32:
                     case GGML_TYPE_F16:
                     case GGML_TYPE_BF16:
-                        // the inputs ztensor is used, and views have none
-                        return inputs->view_src == nullptr;
+                        return true;
                     case GGML_TYPE_Q8_0:
-                        // the inputs are quantized from their data, so views work as well
                         return ctx_dev->has_parmblkformat_1 && inputs->type == GGML_TYPE_F32;
                     default:
                         return false;
@@ -248,7 +270,9 @@ static void ggml_backend_zdnn_buffer_free_buffer(ggml_backend_buffer_t buffer) {
 
         // Free any extra buffer allocated for the tensor. E.g., bias for GGML_OP_MUL_MAT
         if (buf->extra != nullptr) free(buf->extra->data);
-        if (buf->ztensor.buffer_size > 0) ZDNN_CHECK(zdnn_free_ztensor_buffer(&buf->ztensor));
+        if (buf->ztensor.buffer_size > 0 && !buf->ztensor_in_buffer) {
+            ZDNN_CHECK(zdnn_free_ztensor_buffer(&buf->ztensor));
+        }
     }
 
     if (ctx->owned) {
@@ -271,6 +295,11 @@ static enum ggml_status ggml_backend_zdnn_buffer_init_tensor(ggml_backend_buffer
 
     // reject empty tensors to avoid zDNN crash
     if (ggml_is_empty(tensor)) {
+        return GGML_STATUS_SUCCESS;
+    }
+
+    // ops read other compute tensors through ->data
+    if (tensor->op != GGML_OP_NONE && tensor->op != GGML_OP_MUL_MAT) {
         return GGML_STATUS_SUCCESS;
     }
 
@@ -324,8 +353,19 @@ static enum ggml_status ggml_backend_zdnn_buffer_init_tensor(ggml_backend_buffer
     GGML_UNUSED(buffer_idx);
 }
 
+static void ggml_zdnn_reset_tensor(const ggml_tensor * tensor) {
+    const ggml_tensor * src = tensor->view_src != nullptr ? tensor->view_src : tensor;
+
+    ggml_backend_zdnn_buffer * extra = (ggml_backend_zdnn_buffer *)src->extra;
+    if (extra != nullptr) {
+        zdnn_reset_ztensor(&extra->ztensor);
+    }
+}
+
 static void ggml_backend_zdnn_buffer_memset_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, uint8_t value, size_t offset, size_t size) {
     memset((char *)tensor->data + offset, value, size);
+
+    ggml_zdnn_reset_tensor(tensor);
 
     GGML_UNUSED(buffer);
 }
@@ -333,14 +373,7 @@ static void ggml_backend_zdnn_buffer_memset_tensor(ggml_backend_buffer_t buffer,
 static void ggml_backend_zdnn_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
     memcpy((char *)tensor->data + offset, data, size);
 
-    // views share the ztensor of their source, which is now stale, and empty tensors have none
-    if (tensor->view_src != nullptr) {
-        ggml_backend_zdnn_buffer * src_extra = (ggml_backend_zdnn_buffer *)tensor->view_src->extra;
-        if (src_extra != nullptr && src_extra->ztensor.is_transformed) {
-            zdnn_reset_ztensor(&src_extra->ztensor);
-        }
-        return;
-    }
+    ggml_zdnn_reset_tensor(tensor);
 
     ggml_backend_zdnn_buffer * extra = (ggml_backend_zdnn_buffer *)tensor->extra;
     if (extra == nullptr) {
@@ -355,12 +388,10 @@ static void ggml_backend_zdnn_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
 
     // Fixes the LLAMA_SET_ROWS bug
     // see: https://github.com/ggml-org/llama.cpp/issues/15414
-    // only weights are transformed here, others on first use, as not every op reads the ztensor and some data (masks) is not finite
-    if (tensor->buffer->usage != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
-        zdnn_reset_ztensor(&extra->ztensor);
-        return;
+    // only complete writes to weights are transformed here, others on first use, as not every op reads the ztensor and some data (masks) is not finite
+    if (tensor->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS && size == ggml_nbytes(tensor)) {
+        ggml_zdnn_load_tensor(extra->ztensor, tensor->data);
     }
-    if (extra->ztensor.is_transformed == false) ggml_zdnn_load_tensor(extra->ztensor, tensor->data);
 
     GGML_UNUSED(buffer);
 }
@@ -375,6 +406,17 @@ static void ggml_backend_zdnn_buffer_clear(ggml_backend_buffer_t buffer, uint8_t
     ggml_backend_zdnn_buffer_context * ctx = (ggml_backend_zdnn_buffer_context *)buffer->context;
 
     memset(ctx->all_data, value, ctx->all_size);
+
+    for (const auto & buf_ptr : ctx->buffers) {
+        zdnn_reset_ztensor(&buf_ptr->ztensor);
+    }
+
+    // the bias has its own data, and no op transforms it on first use
+    for (const auto & buf_ptr : ctx->buffers) {
+        if (buf_ptr->extra != nullptr) {
+            ggml_zdnn_load_tensor(buf_ptr->extra->ztensor, buf_ptr->extra->data);
+        }
+    }
 }
 
 static void ggml_backend_zdnn_buffer_reset(ggml_backend_buffer_t buffer) {
@@ -387,7 +429,7 @@ static void ggml_backend_zdnn_buffer_reset(ggml_backend_buffer_t buffer) {
             free(buf->extra->data);
         }
 
-        if (buf->ztensor.buffer_size > 0) {
+        if (buf->ztensor.buffer_size > 0 && !buf->ztensor_in_buffer) {
             ZDNN_CHECK(zdnn_free_ztensor_buffer(&buf->ztensor));
         }
     }
@@ -469,6 +511,22 @@ static size_t ggml_backend_zdnn_buffer_type_get_alignment(ggml_backend_buffer_ty
     GGML_UNUSED(buft);
 }
 
+static size_t ggml_backend_zdnn_buffer_type_get_alloc_size(ggml_backend_buffer_type_t buft, const ggml_tensor * tensor) {
+    // views share the ztensor of their source, empty tensors have none, and the rest cannot grow
+    if (tensor->view_src != nullptr || ggml_is_empty(tensor) || !ggml_zdnn_ztensor_in_alloc(tensor)) {
+        return ggml_nbytes(tensor);
+    }
+
+    zdnn_tensor_desc pre_tfm_desc;
+    zdnn_tensor_desc tfm_desc;
+    ggml_zdnn_init_tensor_desc(pre_tfm_desc, tfm_desc, tensor);
+
+    // room for the ztensor after the tensor data, at the next 4K boundary
+    return ggml_nbytes(tensor) + GGML_ZDNN_ZTENSOR_ALIGN - 1 + zdnn_getsize_ztensor(&tfm_desc);
+
+    GGML_UNUSED(buft);
+}
+
 static bool ggml_backend_zdnn_buffer_type_is_host(ggml_backend_buffer_type_t buft) {
     return true;
 
@@ -483,7 +541,7 @@ ggml_backend_buffer_type_t ggml_backend_zdnn_buffer_type(void) {
             /* .alloc_buffer_n      = */ NULL,
             /* .get_alignment       = */ ggml_backend_zdnn_buffer_type_get_alignment,
             /* .get_max_size        = */ NULL,
-            /* .get_alloc_size      = */ NULL,  // defaults to ggml_nbytes
+            /* .get_alloc_size      = */ ggml_backend_zdnn_buffer_type_get_alloc_size,  // used with autofitting
             /* .get_alloc_size_n    = */ NULL,
             /* .is_host             = */ ggml_backend_zdnn_buffer_type_is_host,
         },
@@ -579,11 +637,12 @@ static void ggml_backend_zdnn_device_get_props(ggml_backend_dev_t dev, ggml_back
     props->type        = ggml_backend_zdnn_device_get_type(dev);
     ggml_backend_zdnn_device_get_memory(dev, &props->memory_free, &props->memory_total);
     props->caps = {
-        /* .async                = */ false,
-        /* .host_buffer          = */ false,
-        /* .buffer_from_host_ptr = */ false,
-        /* .events               = */ false,
-        /* .mmap_support         = */ true,
+        /* .async                 = */ false,
+        /* .host_buffer           = */ false,
+        /* .buffer_from_host_ptr  = */ false,
+        /* .events                = */ false,
+        /* .mmap_support          = */ true,
+        /* .fast_async_host_input = */ false,
     };
 }
 
@@ -620,8 +679,7 @@ static bool ggml_backend_zdnn_device_supports_op(ggml_backend_dev_t dev, const g
 }
 
 static bool ggml_backend_zdnn_device_supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) {
-    return
-        buft->iface.get_name == ggml_backend_zdnn_buffer_type_get_name;
+    return ggml_backend_buft_is_host(buft);
 
     GGML_UNUSED(dev);
 }
@@ -728,7 +786,7 @@ ggml_backend_reg_t ggml_backend_zdnn_reg(void) {
 
     {
         g_ggml_backend_zdnn_reg = {
-            /* .api_version = */ GGML_ZDNN_VERSION,
+            /* .api_version = */ GGML_BACKEND_API_VERSION,
             /* .iface       = */ ggml_backend_zdnn_reg_i,
             /* .context     = */ NULL
         };
