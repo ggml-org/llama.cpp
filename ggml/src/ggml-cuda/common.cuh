@@ -655,7 +655,7 @@ static __device__ __forceinline__ T warp_prefix_inclusive_sum(T x) {
 #endif
         return x;
     }
-#endif
+#endif // defined(GGML_USE_HIP)
     const int lane_id = threadIdx.x % width;
 #pragma unroll
     for (int offset = 1; offset < width; offset <<= 1) {
