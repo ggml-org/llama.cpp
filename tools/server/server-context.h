@@ -78,6 +78,10 @@ struct server_context {
     // terminate main loop (will unblock start_loop)
     void terminate();
 
+    // wake up readers waiting on in-flight tasks, they receive an error result
+    // note: not signal-safe (locks the response queue), call it after start_loop() returns
+    void terminate_responses();
+
     // get the underlaying llama_context, can return nullptr if sleeping
     // not thread-safe, should only be used from the main thread
     llama_context * get_llama_context() const;

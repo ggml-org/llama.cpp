@@ -572,6 +572,7 @@ server_task_result_ptr server_response_reader::next(const std::function<bool()> 
             }
             if (!queue_results.is_running()) {
                 // server is shutting down, no more results will arrive
+                GGML_ASSERT(!id_tasks.empty());
                 auto err = std::make_unique<server_task_result_error>();
                 err->id       = *id_tasks.begin();
                 err->err_type = ERROR_TYPE_UNAVAILABLE;

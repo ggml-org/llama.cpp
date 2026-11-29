@@ -686,6 +686,7 @@ static int server_run_instance(common_params & params, server_role & role, commo
         sse_stopping.store(true); // disconnect the SSE clients
         ctx_http.stop();
         ctx_server.terminate();
+        ctx_server.terminate_responses(); // inference has stopped, no more results will arrive
         mcp_mgr.shutdown();
         llama_backend_free();
     };
