@@ -344,6 +344,34 @@ static inline int best_index_mxfp4(float x, float e) {
     return best_index;
 }
 
+// Reference encoder for a 32-value OCP MXFP8 block (E8M0 + 32 E4M3).
+void quantize_row_mxfp8_ref(const float * GGML_RESTRICT x, block_mxfp8 * GGML_RESTRICT y, int64_t k) {
+    static const int qk = QK_MXFP8;
+
+    assert(k % qk == 0);
+
+    const int64_t nb = k / qk;
+    for (int64_t i = 0; i < nb; i++) {
+        float amax = 0.0f;
+        for (int j = 0; j < qk; j++) {
+            amax = MAX(amax, fabsf(x[i*qk + j]));
+        }
+        // Smallest power-of-two scale with amax / scale <= 448 (largest finite E4M3).
+        int e = 0;
+        if (amax > 0.0f) {
+            e = (int) ceilf(log2f(amax / 448.0f)) + 127;
+            e = MAX(0, MIN(254, e));
+        }
+        const float d  = GGML_E8M0_TO_FP32((uint8_t) e);
+        const float id = 1.0f/d;
+
+        y[i].e = (uint8_t) e;
+        for (int j = 0; j < qk; ++j) {
+            // Upstream's E4M3 encoder replaces the equivalent fork-local helper.
+            y[i].qs[j] = ggml_fp32_to_f8_e4m3(x[i*qk + j]*id);
+        }
+    }
+}
 void quantize_row_mxfp4_ref(const float * GGML_RESTRICT x, block_mxfp4 * GGML_RESTRICT y, int64_t k) {
     static const int qk = QK_MXFP4;
 
@@ -589,6 +617,17 @@ void dequantize_row_mxfp4(const block_mxfp4 * GGML_RESTRICT x, float * GGML_REST
     }
 }
 
+// MXFP8 stores one E8M0 scale followed by 32 OCP E4M3 bytes per block.
+// Unlike MXFP4, the E4M3 values are *not* stored doubled.
+void dequantize_row_mxfp8(const block_mxfp8 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_MXFP8 == 0);
+    for (int64_t i = 0; i < k / QK_MXFP8; ++i) {
+        const float scale = x[i].e == 0xFF ? NAN : GGML_E8M0_TO_FP32(x[i].e);
+        for (int j = 0; j < QK_MXFP8; ++j) {
+            y[i*QK_MXFP8 + j] = ggml_f8_e4m3_to_fp32(x[i].qs[j]) * scale;
+        }
+    }
+}
 void dequantize_row_nvfp4(const block_nvfp4 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
     static const int qk = QK_NVFP4;
     static const int qk_sub = QK_NVFP4_SUB;
