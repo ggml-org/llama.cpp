@@ -1140,7 +1140,6 @@ void ggml_compute_forward_add1(
         case GGML_TYPE_Q8_0:
         case GGML_TYPE_Q8_1:
         case GGML_TYPE_MXFP4:
-        case GGML_TYPE_MXFP8:
         case GGML_TYPE_NVFP4:
         case GGML_TYPE_F8_E4M3:
         case GGML_TYPE_Q2_K:
@@ -1161,6 +1160,10 @@ void ggml_compute_forward_add1(
         case GGML_TYPE_IQ2_S:
             {
                 ggml_compute_forward_add1_q_f32(params, dst);
+            } break;
+        case GGML_TYPE_MXFP8:
+            {
+                GGML_ABORT("ADD1 not supported for MXFP8");
             } break;
         default:
             {
