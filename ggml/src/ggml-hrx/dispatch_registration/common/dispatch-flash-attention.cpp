@@ -721,7 +721,13 @@ static bool match_flash_attention_decode_split_next_q8_dispatch(const DispatchMa
     // engine#3380: publish the alternate only when a qualified q8 projection reads this value. The q8 output stays a
     // private transient either way -- it is a kernel binding, and only the next_q8 kernel exists for this shape -- so
     // an unqualified graph keeps the dispatch and loses only the (unread) alternate registration.
-    if (has_qualified_q8_consumer(context.graph, *match.output)) {
+    // engine#3580: the kernel packs the q8 alternate per query head in 32-value Q8_1 blocks that start at the head's
+    // channel 0, published at head * value_head_size + channel; the consumer reads blocks aligned to the flattened
+    // row. A head whose width is not a multiple of 32 (phi-2's 80, Zamba's 464) leaves its last, part-empty block
+    // straddling the next head's first values, so the projection would read a corrupt q8 row and the text is wrong,
+    // silently. The f32 output is right for any width this matcher takes, so for such a head the alternate is not
+    // published: the projection quantizes the f32 row itself, and the attention stays on this kernel (on HRX).
+    if (match.value_head_size % 32 == 0 && has_qualified_q8_consumer(context.graph, *match.output)) {
         Status metadata_status;
         if (!dispatch_match.metadata.append_alternate_value({ match.output->id, q8_output, GGML_TYPE_Q8_1,
                                                               q8_output_bytes,
