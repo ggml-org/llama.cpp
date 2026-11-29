@@ -1255,6 +1255,99 @@ static void run_binary_span_cap_placement_case() {
     ggml_backend_free(hrx_backend);
 }
 
+// engine#3521, part 2: a same-shape ADD whose input is a MUL_MAT output (attention's KQ path) used to be claimed by
+// supported_qwen_attention_residual_add_tensor with no size bound: past 2^29 the binary predicate declined it, this one
+// claimed it, and graph_compute failed ("unsupported HRX node ... ADD f32[44032,512,24]", Compute error on a 45k-token
+// Inkling prompt). Claimed inside the range, declined past it. No allocation: supports_op only.
+static void run_qwen_add_span_cap_placement_case() {
+    ggml_backend_t hrx_backend = ggml_backend_hrx_init(0);
+    REQUIRE(hrx_backend != nullptr);
+    ggml_init_params params = {};
+    params.mem_size         = 1024 * 1024;
+    params.no_alloc         = true;
+    ggml_context * ctx      = ggml_init(params);
+    REQUIRE(ctx != nullptr);
+    auto kq_add = [&](int64_t n_kv) {   // KQ = mul_mat(K, Q): [n_kv, 512 tokens, 24 heads], then + a same-shape term
+        ggml_tensor * k  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 64, n_kv, 24);
+        ggml_tensor * q  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 64, 512, 24);
+        ggml_tensor * kq = ggml_mul_mat(ctx, k, q);
+        return ggml_add(ctx, kq, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_kv, 512, 24));
+    };
+    ggml_tensor * inside  = kq_add(11264);   // 138,412,032 elements (the issue's original shape)
+    ggml_tensor * outside = kq_add(44032);   // 541,065,216: just past 2^29 (the measured failure)
+    REQUIRE(inside->src[0]->op == GGML_OP_MUL_MAT);
+    REQUIRE(ggml_nelements(outside) > (int64_t{ 1 } << 29));
+    REQUIRE(ggml_backend_supports_op(hrx_backend, inside));
+    REQUIRE(!ggml_backend_supports_op(hrx_backend, outside));
+    ggml_free(ctx);
+    ggml_backend_free(hrx_backend);
+}
+
+// engine#3521, part 2: ggml_scale_f32 / ggml_unary_f32 ASSUME their element count is in range (now 2^29; it was 2^27
+// while the host admitted up to 2^32 - undefined behaviour, not an error). SCALE and NEG are claimed at 276,824,064
+// elements and declined at 542,113,792. No allocation.
+static void run_elementwise_span_cap_placement_case() {
+    ggml_backend_t hrx_backend = ggml_backend_hrx_init(0);
+    REQUIRE(hrx_backend != nullptr);
+    ggml_init_params params = {};
+    params.mem_size         = 1024 * 1024;
+    params.no_alloc         = true;
+    ggml_context * ctx      = ggml_init(params);
+    REQUIRE(ctx != nullptr);
+    auto x = [&](int64_t ne2) { return ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 11264, 512, ne2); };
+    REQUIRE(ggml_backend_supports_op(hrx_backend, ggml_scale(ctx, x(48), 0.5f)));
+    REQUIRE(!ggml_backend_supports_op(hrx_backend, ggml_scale(ctx, x(94), 0.5f)));
+    REQUIRE(ggml_backend_supports_op(hrx_backend, ggml_neg(ctx, x(48))));
+    REQUIRE(!ggml_backend_supports_op(hrx_backend, ggml_neg(ctx, x(94))));
+    ggml_free(ctx);
+    ggml_backend_free(hrx_backend);
+}
+
+// engine#3521, part 2: SCALE (x 0.5) and NEG of 276,824,064 elements on HRX against the CPU at tolerance 0 (halving and
+// negating the pattern's multiples of 1/8 are exact). Before the fix these ran past the kernels' 2^27 assume. ~6.6 GB:
+// registered only with HRX_OPS_LONG=1.
+static void run_unary_f32_long_span_cpu_reference_case(bool scale) {
+    const int64_t ne0 = 11264, ne1 = 512, ne2 = 48;
+    ggml_backend_t cpu_backend = init_cpu_backend();
+    ggml_backend_t hrx_backend = ggml_backend_hrx_init(0);
+    REQUIRE(hrx_backend != nullptr);
+    ggml_init_params params = {};
+    params.mem_size         = 1024 * 1024;
+    params.no_alloc         = true;
+    ggml_context * cpu_ctx  = ggml_init(params);
+    ggml_context * hrx_ctx  = ggml_init(params);
+    REQUIRE(cpu_ctx != nullptr && hrx_ctx != nullptr);
+    ggml_tensor * cpu_x      = ggml_new_tensor_3d(cpu_ctx, GGML_TYPE_F32, ne0, ne1, ne2);
+    ggml_tensor * hrx_x      = ggml_new_tensor_3d(hrx_ctx, GGML_TYPE_F32, ne0, ne1, ne2);
+    ggml_tensor * cpu_output = scale ? ggml_scale(cpu_ctx, cpu_x, 0.5f) : ggml_neg(cpu_ctx, cpu_x);
+    ggml_tensor * hrx_output = scale ? ggml_scale(hrx_ctx, hrx_x, 0.5f) : ggml_neg(hrx_ctx, hrx_x);
+    REQUIRE(ggml_nelements(hrx_output) > (int64_t{ 1 } << 28));
+    ggml_cgraph * cpu_graph = ggml_new_graph(cpu_ctx);
+    ggml_cgraph * hrx_graph = ggml_new_graph(hrx_ctx);
+    ggml_build_forward_expand(cpu_graph, cpu_output);
+    ggml_build_forward_expand(hrx_graph, hrx_output);
+    require_kernel_subsequence(scheduled_kernel_sequence(hrx_graph),
+                               { scale ? "loom_libs:ggml_scale_f32" : "loom_libs:ggml_unary_f32" });
+    ggml_backend_buffer_t cpu_buffer = ggml_backend_alloc_ctx_tensors(cpu_ctx, cpu_backend);
+    ggml_backend_buffer_t hrx_buffer = ggml_backend_alloc_ctx_tensors(hrx_ctx, hrx_backend);
+    REQUIRE(cpu_buffer != nullptr && hrx_buffer != nullptr);
+    {
+        const std::vector<float> x = make_pattern_f32(static_cast<size_t>(ggml_nelements(hrx_x)), 3, 0.125f);
+        set_tensor_pair_bytes(cpu_backend, cpu_x, hrx_backend, hrx_x, x.data(), x.size() * sizeof(float));
+    }
+    REQUIRE(ggml_backend_graph_compute(cpu_backend, cpu_graph) == GGML_STATUS_SUCCESS);
+    REQUIRE(ggml_backend_graph_compute(hrx_backend, hrx_graph) == GGML_STATUS_SUCCESS);
+    ggml_backend_synchronize(cpu_backend);
+    ggml_backend_synchronize(hrx_backend);
+    require_close(get_f32_tensor(hrx_backend, hrx_output), get_f32_tensor(cpu_backend, cpu_output), 0.0f);
+    ggml_backend_buffer_free(cpu_buffer);
+    ggml_backend_buffer_free(hrx_buffer);
+    ggml_free(cpu_ctx);
+    ggml_free(hrx_ctx);
+    ggml_backend_free(cpu_backend);
+    ggml_backend_free(hrx_backend);
+}
+
 static void run_rmsnorm_binary_add_cpu_reference_case() {
     ggml_backend_t cpu_backend = init_cpu_backend();
     ggml_backend_t hrx_backend = ggml_backend_hrx_init(0);
@@ -6862,6 +6955,16 @@ static void add_cases(test_runner::Suite & suite) {
     }
     add(suite, "binary_span_cap_placement",
         [=] { run_binary_span_cap_placement_case(); });
+    add(suite, "qwen_add_span_cap_placement",
+        [=] { run_qwen_add_span_cap_placement_case(); });
+    add(suite, "elementwise_span_cap_placement",
+        [=] { run_elementwise_span_cap_placement_case(); });
+    if (std::getenv("HRX_OPS_LONG") != nullptr) {   // ~6.6 GB each: opt-in, absent (not a silent pass) without it
+        add(suite, "scale_f32_long_span_cpu_reference",
+            [=] { run_unary_f32_long_span_cpu_reference_case(true); });
+        add(suite, "neg_f32_long_span_cpu_reference",
+            [=] { run_unary_f32_long_span_cpu_reference_case(false); });
+    }
     add(suite, "rmsnorm_gate.128.1.7.silu",
         [=] { run_rmsnorm_gate_cpu_reference_case(128, 1, 7, GGML_UNARY_OP_SILU); });
     add(suite, "rmsnorm_gate.256.3.3.gelu",
