@@ -412,10 +412,11 @@ static void test_lora_helpers(testing & t) {
     auto * p0 = reinterpret_cast<llama_adapter_lora *>(0x10);
     auto * p1 = reinterpret_cast<llama_adapter_lora *>(0x20);
 
-    auto make = [](llama_adapter_lora * ptr, float scale) {
+    auto make = [](llama_adapter_lora * ptr, float scale, bool gated = false) {
         common_adapter_lora_info info;
         info.scale = scale;
         info.ptr   = ptr;
+        info.gated = gated;
         return info;
     };
 
@@ -446,11 +447,15 @@ static void test_lora_helpers(testing & t) {
         t.assert_true("both empty", !lora_should_clear_cache({}, {}));
         t.assert_true("same",       !lora_should_clear_cache({make(p0, 1.0f)}, {make(p0, 1.0f)}));
         t.assert_true("to no lora", lora_should_clear_cache({make(p0, 0.0f)}, {}));
+        t.assert_true("gated on",   !lora_should_clear_cache({make(p0, 1.0f), make(p1, 0.0f, true)}, {make(p0, 1.0f), make(p1, 1.0f, true)}));
     });
 
     t.test("lora_get_enabled_ids", [&](testing & t) {
         auto ids = lora_get_enabled_ids({make(p0, 0.0f), make(p1, 0.5f), make(p0, -1.0f), make(p1, 2.0f)});
         t.assert_true("ids", ids == std::vector<size_t>({1, 3}));
+
+        auto ids_gated = lora_get_enabled_ids({make(p0, 1.0f), make(p1, 1.0f, true)});
+        t.assert_true("gated", ids_gated == std::vector<size_t>({0}));
     });
 }
 

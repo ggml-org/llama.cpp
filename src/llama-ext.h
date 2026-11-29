@@ -143,6 +143,11 @@ LLAMA_API bool llama_batch_ext_set_decision_order(struct llama_batch_ext * batch
 // 0 (default) is the state, k > 0 the k-th question; full attention layers hide other questions from a question
 LLAMA_API bool llama_batch_ext_set_decision_group(struct llama_batch_ext * batch, int32_t idx, int32_t group);
 
+// Gated LoRA (https://huggingface.co/papers/2507.11851): an adapter with "adapter.lora.gated" applies only to the entries marked here, the default is false
+// Used by self-speculative drafters, where the draft rows use the adapter and the other rows use the base weights
+LLAMA_API bool llama_batch_ext_set_lora_gate(struct llama_batch_ext * batch, int32_t idx, bool gate);
+LLAMA_API bool llama_adapter_lora_is_gated(const struct llama_adapter_lora * adapter);
+
 // Label of option i of a decision model ("<arch>.decision.labels"), nullptr past the last one
 LLAMA_API const char * llama_model_decision_label(const struct llama_model * model, uint32_t i);
 

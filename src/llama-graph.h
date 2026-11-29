@@ -248,6 +248,21 @@ public:
     const llama_kv_cache_context * mctx;
 };
 
+class llm_graph_input_lora_gate : public llm_graph_input_i {
+public:
+    llm_graph_input_lora_gate(uint32_t n_outputs) : n_outputs(n_outputs) {}
+    virtual ~llm_graph_input_lora_gate() = default;
+
+    void set_input(const llama_ubatch * ubatch) override;
+
+    bool can_reuse(const llm_graph_params & params) override;
+
+    ggml_tensor * gate     = nullptr; // F32 [1, n_tokens]
+    ggml_tensor * gate_out = nullptr; // F32 [1, n_outputs], the rows kept by out_ids
+
+    const uint32_t n_outputs;
+};
+
 class llm_graph_input_out_ids : public llm_graph_input_i {
 public:
     llm_graph_input_out_ids(
@@ -986,6 +1001,7 @@ struct llm_graph_params {
             gtype == other.gtype &&
             cvec  == other.cvec  &&
             loras == other.loras &&
+            (ubatch.lora_gate == nullptr) == (other.ubatch.lora_gate == nullptr) &&
             cross == other.cross;
     }
 };
@@ -1172,6 +1188,10 @@ struct llm_graph_context {
     ggml_context * ctx0 = nullptr;
     ggml_cgraph  * gf   = nullptr;
 
+    // per-token gate of the gated adapters, NULL if the ubatch has no gate
+    ggml_tensor * inp_lora_gate     = nullptr;
+    ggml_tensor * inp_lora_gate_out = nullptr;
+
     llm_graph_context(const llm_graph_params & params);
     virtual ~llm_graph_context() = default;
 
@@ -1203,6 +1223,9 @@ struct llm_graph_context {
     // scale tensor of a weight, nullptr if it has none
     ggml_tensor * get_weight_scale(const ggml_tensor * w) const;
     ggml_tensor * get_input_scale(const ggml_tensor * w) const;
+
+    // gate of the gated lora adapters for n_rows rows, the last layer may only keep the output rows
+    ggml_tensor * build_lora_gate(int64_t n_rows) const;
 
     // do mat_mul, while optionally apply lora and the weight scale
     ggml_tensor * build_lora_mm(
