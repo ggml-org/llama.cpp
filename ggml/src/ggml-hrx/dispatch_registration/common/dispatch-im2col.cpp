@@ -47,7 +47,8 @@ bool match_im2col_f32_f16(const DispatchMatchContext & context, DispatchMatch & 
     const Value * output = context.graph.values().find(node->output);     // [IC*KH*KW, OW, OH, N]
     if (kernel == nullptr || image == nullptr || output == nullptr || image->type != GGML_TYPE_F32 ||
         output->type != GGML_TYPE_F16 || !output->contiguous || output->element_count <= 0 ||
-        static_cast<uint64_t>(output->element_count) > kMaximumElements || image->nb[0] != sizeof(float)) {
+        static_cast<uint64_t>(output->element_count) > kMaximumElements || image->nb[0] != sizeof(float) ||
+        image->nb[1] != static_cast<size_t>(image->ne[0]) * sizeof(float)) {  // packed rows, as the CPU assumes (fork #530 review)
         return false;
     }
     const int64_t kw = kernel->ne[0], kh = kernel->ne[1];
@@ -75,19 +76,22 @@ bool match_im2col_f32_f16(const DispatchMatchContext & context, DispatchMatch & 
     set("kw", kw);
     set("kh", kh);
     set("ic", ic);
-    set("ow", ow);
-    set("oh", oh);
-    set("iw", iw);
-    set("ih", ih);
     set("s0", params->s0);
     set("s1", params->s1);
     set("p0", params->p0);
     set("p1", params->p1);
     set("d0", params->d0);
     set("d1", params->d1);
-    set("stride_h", static_cast<int64_t>(image->nb[1] / sizeof(float)));
-    set("stride_c", static_cast<int64_t>(image->nb[2] / sizeof(float)));
-    set("stride_n", static_cast<int64_t>(image->nb[3] / sizeof(float)));
+    // fork #530 review (cl-hrxtest): everything that follows the image is a launch argument under Dynamic, so one program
+    // serves every image size; the kernel shape, IC, stride, pad and dilation (per model) compile in. A size-1 batch
+    // axis passes stride 0 (its stride carries the image size).
+    dispatch.kernel.workload_specialization = WorkloadSpecialization::Dynamic;
+    dispatch.kernel.integer_parameters.emplace("img_w", iw);
+    dispatch.kernel.integer_parameters.emplace("img_h", ih);
+    dispatch.kernel.integer_parameters.emplace("out_w", ow);
+    dispatch.kernel.integer_parameters.emplace("out_h", oh);
+    dispatch.kernel.integer_parameters.emplace("stride_c", static_cast<int64_t>(image->nb[2] / sizeof(float)));
+    dispatch.kernel.integer_parameters.emplace("stride_n", n == 1 ? int64_t{ 0 } : static_cast<int64_t>(image->nb[3] / sizeof(float)));
     dispatch.kernel.integer_parameters.emplace("element_count", output->element_count);
     dispatch.kernel.integer_parameters.emplace("source_span", static_cast<int64_t>(span));
     dispatch.bindings.push_back({ image->storage_root, image->storage_offset, static_cast<size_t>(span) * sizeof(float) });

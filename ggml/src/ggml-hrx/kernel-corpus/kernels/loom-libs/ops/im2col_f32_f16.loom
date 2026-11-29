@@ -15,7 +15,10 @@
 
 // GGML_OP_IM2COL, 2-D, f32 source -> f16 output (engine#3549: a vision projector's patch embedding, ggml_conv_2d with
 // an f16 kernel over the f32 image). One work-item per output element. The output is packed [N, OH, OW, IC*KH*KW]
-// (kw fastest); the source [N, IC, IH, IW] may be strided (strides in elements, IW's is 1). Same arithmetic as
+// (kw fastest); the source [N, IC, IH, IW] has packed rows, as the CPU assumes (src[iih*IW + iiw] in a channel), and its
+// channel and batch strides are honoured (in elements). The image and output sizes follow the image, so they are launch
+// arguments (fork #530 review: one program for every image size); kernel shape, stride, pad and dilation compile in.
+// Same arithmetic as
 // ggml-cpu's ggml_compute_forward_im2col_f16: iiw = ow*s0 + kw*d0 - p0, iih = oh*s1 + kh*d1 - p1, 0 outside the image.
 
 amdgpu.target<gfx11-generic> @ggml_im2col_f32_f16_gfx11_wave64 {subgroup_size = 64}
@@ -23,47 +26,40 @@ amdgpu.target<gfx11-generic> @ggml_im2col_f32_f16_gfx11_wave64 {subgroup_size = 
 config.decl @ggml.im2col_f32_f16.kw : %value: index where [range(%value, 1, 65536)]
 config.decl @ggml.im2col_f32_f16.kh : %value: index where [range(%value, 1, 65536)]
 config.decl @ggml.im2col_f32_f16.ic : %value: index where [range(%value, 1, 1073741824)]
-config.decl @ggml.im2col_f32_f16.ow : %value: index where [range(%value, 1, 1073741824)]
-config.decl @ggml.im2col_f32_f16.oh : %value: index where [range(%value, 1, 1073741824)]
-config.decl @ggml.im2col_f32_f16.iw : %value: index where [range(%value, 1, 1073741824)]
-config.decl @ggml.im2col_f32_f16.ih : %value: index where [range(%value, 1, 1073741824)]
 config.decl @ggml.im2col_f32_f16.s0 : %value: index where [range(%value, 1, 65536)]
 config.decl @ggml.im2col_f32_f16.s1 : %value: index where [range(%value, 1, 65536)]
 config.decl @ggml.im2col_f32_f16.p0 : %value: index where [range(%value, 0, 65536)]
 config.decl @ggml.im2col_f32_f16.p1 : %value: index where [range(%value, 0, 65536)]
 config.decl @ggml.im2col_f32_f16.d0 : %value: index where [range(%value, 1, 65536)]
 config.decl @ggml.im2col_f32_f16.d1 : %value: index where [range(%value, 1, 65536)]
-config.decl @ggml.im2col_f32_f16.stride_h : %value: index where [range(%value, 1, 1073741824)]
-config.decl @ggml.im2col_f32_f16.stride_c : %value: index where [range(%value, 1, 1073741824)]
-config.decl @ggml.im2col_f32_f16.stride_n : %value: index where [range(%value, 1, 1073741824)]
 
-kernel.def target(@ggml_im2col_f32_f16_gfx11_wave64) export("ggml_im2col_f32_f16") @ggml_im2col_f32_f16(%element_count: index, %source_span: index) {
+kernel.def target(@ggml_im2col_f32_f16_gfx11_wave64) export("ggml_im2col_f32_f16") @ggml_im2col_f32_f16(%element_count: index, %source_span: index, %img_w: index, %img_h: index, %out_w: index, %out_h: index, %stride_c: index, %stride_n: index) {
   %one = index.constant 1 : index
   %twofiftysix = index.constant 256 : index
   %rounding = index.constant 255 : index
   %rounded = index.add %element_count, %rounding : index
   %workgroup_count = index.div %rounded, %twofiftysix : index
   kernel.launch.config workgroups(%workgroup_count, %one, %one) workgroup_size(%twofiftysix, %one, %one) : index
-} launch(%element_count: index, %source_span: index, %source: buffer, %output: buffer) {
+} launch(%element_count: index, %source_span: index, %img_w: index, %img_h: index, %out_w: index, %out_h: index, %stride_c: index, %stride_n: index, %source: buffer, %output: buffer) {
   %twofiftysix = index.constant 256 : index
   %count = index.assume %element_count [range(%element_count, 1, 1073741824)] : index
   %span = index.assume %source_span [range(%source_span, 1, 1073741824)] : index
   %kw_n = config.get @ggml.im2col_f32_f16.kw : index
   %kh_n = config.get @ggml.im2col_f32_f16.kh : index
   %ic_n = config.get @ggml.im2col_f32_f16.ic : index
-  %ow_n = config.get @ggml.im2col_f32_f16.ow : index
-  %oh_n = config.get @ggml.im2col_f32_f16.oh : index
-  %iw_n = config.get @ggml.im2col_f32_f16.iw : index
-  %ih_n = config.get @ggml.im2col_f32_f16.ih : index
+  %ow_n = index.assume %out_w [range(%out_w, 1, 1073741824)] : index
+  %oh_n = index.assume %out_h [range(%out_h, 1, 1073741824)] : index
+  %iw_n = index.assume %img_w [range(%img_w, 1, 1073741824)] : index
+  %ih_n = index.assume %img_h [range(%img_h, 1, 1073741824)] : index
   %s0 = config.get @ggml.im2col_f32_f16.s0 : index
   %s1 = config.get @ggml.im2col_f32_f16.s1 : index
   %p0 = config.get @ggml.im2col_f32_f16.p0 : index
   %p1 = config.get @ggml.im2col_f32_f16.p1 : index
   %d0 = config.get @ggml.im2col_f32_f16.d0 : index
   %d1 = config.get @ggml.im2col_f32_f16.d1 : index
-  %st_h = config.get @ggml.im2col_f32_f16.stride_h : index
-  %st_c = config.get @ggml.im2col_f32_f16.stride_c : index
-  %st_n = config.get @ggml.im2col_f32_f16.stride_n : index
+  %st_h = index.assume %img_w [range(%img_w, 1, 1073741824)] : index
+  %st_c = index.assume %stride_c [range(%stride_c, 1, 1073741824)] : index
+  %st_n = index.assume %stride_n [range(%stride_n, 0, 1073741824)] : index
   %workgroup = kernel.workgroup.id<x> : index
   %workitem = kernel.workitem.id<x> : index
   %base = index.mul %workgroup, %twofiftysix : index

@@ -21,6 +21,7 @@
 #include <sstream>
 #include <string>
 #include <array>
+#include <map>
 #include <functional>
 #include <utility>
 #include <vector>
@@ -5846,8 +5847,6 @@ static void add(test_runner::Suite & suite, const std::string & name,
     suite.device_case(name, run);
 }
 
-// One entry per case: the runner gives every case its own process, so one failure no longer hides the
-// rest of the run and a run reports real per-case totals (engine #444).
 // engine#3549 (a vision projector's CLIP graph on HRX): one ggml op on the CPU and on HRX from the same inputs. Input 0
 // may be a strided view of a wider storage tensor (view_ne0 < ne0), so the matchers' stride handling is exercised.
 struct VisionOpInput {
@@ -5974,6 +5973,106 @@ static void run_vision_rope_case(int64_t head_dim, int64_t heads, int64_t tokens
         "loom_libs:ggml_rope_vision_f32", 1e-5f, 1e-4f);
 }
 
+
+// fork #530 review (cl-hrxtest): the vision ops' image-dependent values are launch arguments, so two image sizes must plan
+// to the SAME program (compile parameters and kernel). Host only: the scheduler plans for gfx1151 without a device.
+static std::map<std::string, std::string> vision_op_program_key(
+    const std::function<ggml_tensor *(ggml_context *)> & build, const char * kernel) {
+    ggml_init_params params = {};
+    params.mem_size         = 1024 * 1024;
+    params.no_alloc         = true;
+    ggml_context * ctx      = ggml_init(params);
+    REQUIRE(ctx != nullptr);
+    ggml_cgraph * graph = ggml_new_graph(ctx);
+    ggml_build_forward_expand(graph, build(ctx));
+    ggml::hrx::GraphImportResult imported = ggml::hrx::import_ggml_graph(*graph);
+    REQUIRE(imported.valid());
+    ggml::hrx::DispatchScheduler           scheduler;
+    ggml::hrx::DispatchScheduleDiagnostics diagnostics;
+    REQUIRE(scheduler.schedule_graph(imported.graph, { "gfx1151" }, &diagnostics));
+    const ggml::hrx::CommandPlan & plan = scheduler.plan();
+    REQUIRE(plan.valid());
+    REQUIRE(plan.dispatches.size() == 1);
+    const auto & dispatch = plan.dispatches[0];
+    REQUIRE(kernel_name_for_id(dispatch.kernel.kernel_id) == kernel);
+    REQUIRE(dispatch.kernel.workload_specialization == ggml::hrx::WorkloadSpecialization::Dynamic);
+    std::map<std::string, std::string> key(dispatch.kernel.compile_parameters.begin(),
+                                           dispatch.kernel.compile_parameters.end());
+    ggml_free(ctx);
+    return key;
+}
+
+static void require_same_program(const std::map<std::string, std::string> & a,
+                                 const std::map<std::string, std::string> & b) {
+    for (const auto & [name, value] : a) {
+        const auto it = b.find(name);
+        if (it == b.end() || it->second != value) {
+            std::fprintf(stderr, "compile parameter %s differs between image sizes: %s vs %s\n", name.c_str(),
+                         value.c_str(), it == b.end() ? "(absent)" : it->second.c_str());
+            std::abort();
+        }
+    }
+    REQUIRE(a.size() == b.size());
+}
+
+static void run_vision_ops_one_program_per_model_case() {
+    // the Qwen3.5 projector at two image sizes: 96x96 (6x6 patches) and 160x128 (10x8 patches)
+    const auto im2col = [](int64_t w, int64_t h) {
+        return vision_op_program_key([=](ggml_context * c) {
+            ggml_tensor * k   = ggml_new_tensor_4d(c, GGML_TYPE_F16, 16, 16, 3, 768);
+            ggml_tensor * img = ggml_new_tensor_4d(c, GGML_TYPE_F32, w, h, 3, 1);
+            return ggml_im2col(c, k, img, 16, 16, 0, 0, 1, 1, true, GGML_TYPE_F16);
+        }, "loom_libs:ggml_im2col_f32_f16");
+    };
+    require_same_program(im2col(96, 96), im2col(160, 128));
+    const auto upscale = [](int64_t gw, int64_t gh) {
+        return vision_op_program_key([=](ggml_context * c) {
+            ggml_tensor * pos = ggml_new_tensor_4d(c, GGML_TYPE_F32, 48, 48, 768, 1);
+            return ggml_interpolate(c, pos, gw, gh, 768, 1,
+                                    static_cast<uint32_t>(GGML_SCALE_MODE_BILINEAR) | static_cast<uint32_t>(GGML_SCALE_FLAG_ALIGN_CORNERS));
+        }, "loom_libs:ggml_upscale_bilinear_f32");
+    };
+    require_same_program(upscale(6, 6), upscale(10, 8));
+    const auto rope = [](int64_t tokens) {
+        return vision_op_program_key([=](ggml_context * c) {
+            ggml_tensor * qkv = ggml_new_tensor_3d(c, GGML_TYPE_F32, 3 * 64 * 12, tokens, 1);
+            ggml_tensor * q   = ggml_view_3d(c, qkv, 64, 12, tokens, 64 * sizeof(float), qkv->nb[1], 0);
+            ggml_tensor * pos = ggml_new_tensor_1d(c, GGML_TYPE_I32, 4 * tokens);
+            int sections[4]   = { 16, 16, 16, 16 };
+            return ggml_rope_multi(c, q, pos, nullptr, 32, sections, GGML_ROPE_TYPE_VISION, 0, 10000.0f, 1.0f, 0.0f,
+                                   1.0f, 0.0f, 0.0f);
+        }, "loom_libs:ggml_rope_vision_f32");
+    };
+    require_same_program(rope(36), rope(80));
+}
+
+// fork #530 review (cl-qat): a zero rope section is left to the CPU (ggml_mrope_cache_init's else-if reset quirk)
+static void run_vision_rope_zero_section_declined_case() {
+    ggml_init_params params = {};
+    params.mem_size         = 1024 * 1024;
+    params.no_alloc         = true;
+    ggml_context * ctx      = ggml_init(params);
+    REQUIRE(ctx != nullptr);
+    ggml_tensor * q   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 64, 12, 36);
+    ggml_tensor * pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 4 * 36);
+    int sections[4]   = { 16, 16, 0, 16 };
+    ggml_cgraph * graph = ggml_new_graph(ctx);
+    ggml_build_forward_expand(graph, ggml_rope_multi(ctx, q, pos, nullptr, 32, sections, GGML_ROPE_TYPE_VISION, 0,
+                                                     10000.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f));
+    ggml::hrx::GraphImportResult imported = ggml::hrx::import_ggml_graph(*graph);
+    REQUIRE(imported.valid());
+    ggml::hrx::DispatchScheduler           scheduler;
+    ggml::hrx::DispatchScheduleDiagnostics diagnostics;
+    if (scheduler.schedule_graph(imported.graph, { "gfx1151" }, &diagnostics)) {
+        for (const auto & dispatch : scheduler.plan().dispatches) {
+            REQUIRE(kernel_name_for_id(dispatch.kernel.kernel_id) != "loom_libs:ggml_rope_vision_f32");
+        }
+    }
+    ggml_free(ctx);
+}
+
+// One entry per case: the runner gives every case its own process, so one failure no longer hides the
+// rest of the run and a run reports real per-case totals (engine #444).
 static void add_cases(test_runner::Suite & suite) {
     // These two need no HRX device: they check the support predicate and the alternate-value lookup.
     suite.host_case("rmsnorm_support", run_rmsnorm_support_checks);
@@ -6007,6 +6106,8 @@ static void add_cases(test_runner::Suite & suite) {
     add(suite, "vision_im2col.k3_s2_p1_d2", [=] { run_vision_im2col_case(17, 13, 2, 3, 2, 1, 2); });
     add(suite, "vision_rope.qwen35_packed", [=] { run_vision_rope_case(64, 12, 36, false); });
     add(suite, "vision_rope.qwen35_qkv_view", [=] { run_vision_rope_case(64, 12, 36, true); });
+    suite.host_case("vision_ops.one_program_per_model", [=] { run_vision_ops_one_program_per_model_case(); });
+    suite.host_case("vision_rope.zero_section_declined", [=] { run_vision_rope_zero_section_declined_case(); });
     add(suite, "glu_split.reglu",
         [=] { run_glu_split_f32_cpu_reference_case(GGML_GLU_OP_REGLU); });
     add(suite, "glu_split.swiglu",

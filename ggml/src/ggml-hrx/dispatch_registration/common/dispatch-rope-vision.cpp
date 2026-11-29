@@ -58,8 +58,8 @@ bool match_rope_vision_f32(const DispatchMatchContext & context, DispatchMatch &
         return false;
     }
     const int s0 = params->sections[0], s1 = params->sections[1], s2 = params->sections[2], s3 = params->sections[3];
-    if (s0 < 0 || s1 < 0 || s2 < 0 || s3 < 0 || s0 + s1 + s2 + s3 <= 0) {
-        return false;
+    if (s0 <= 0 || s1 <= 0 || s2 <= 0 || s3 <= 0) {
+        return false;  // fork #530 review (cl-qat): a zero section hits ggml_mrope_cache_init's else-if quirk; CPU keeps it
     }
     uint64_t span = 1;
     for (int i = 0; i < GGML_MAX_DIMS; ++i) {
@@ -80,11 +80,13 @@ bool match_rope_vision_f32(const DispatchMatchContext & context, DispatchMatch &
         dispatch.kernel.compile_parameters.emplace(k + name, std::to_string(value));
     };
     set_i("n_dims", params->n_dims);
+    // fork #530 review (cl-hrxtest): the patch count ne2 follows the image, so it is a launch argument under Dynamic; a
+    // size-1 batch axis passes stride 0 (nb3 = nb2 * ne2 would carry the image size into the program key)
+    dispatch.kernel.workload_specialization = WorkloadSpecialization::Dynamic;
     set_i("ne1", source->ne[1]);
-    set_i("ne2", source->ne[2]);
     set_i("stride1", static_cast<int64_t>(source->nb[1] / sizeof(float)));
     set_i("stride2", static_cast<int64_t>(source->nb[2] / sizeof(float)));
-    set_i("stride3", static_cast<int64_t>(source->nb[3] / sizeof(float)));
+    set_i("stride3", source->ne[3] == 1 ? int64_t{ 0 } : static_cast<int64_t>(source->nb[3] / sizeof(float)));
     set_i("sect_dims", s0 + s1 + s2 + s3);
     set_i("sec_h", s0);
     set_i("sec_w", s0 + s1);
@@ -95,6 +97,7 @@ bool match_rope_vision_f32(const DispatchMatchContext & context, DispatchMatch &
     dispatch.kernel.integer_parameters.emplace("pair_count", output->element_count / 2);
     dispatch.kernel.integer_parameters.emplace("source_span", static_cast<int64_t>(span));
     dispatch.kernel.integer_parameters.emplace("position_count", positions->element_count);
+    dispatch.kernel.integer_parameters.emplace("token_count", source->ne[2]);
     dispatch.bindings.push_back({ source->storage_root, source->storage_offset, static_cast<size_t>(span) * sizeof(float) });
     dispatch.bindings.push_back({ positions->id, 0, positions->byte_count });
     dispatch.bindings.push_back({ output->id, 0, output->byte_count });

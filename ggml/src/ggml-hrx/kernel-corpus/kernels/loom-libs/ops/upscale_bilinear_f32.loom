@@ -19,37 +19,36 @@
 // takes ne2 == ne02 and ne3 == ne03). The arithmetic is ggml-cpu's ggml_compute_forward_upscale_f32 BILINEAR branch:
 //   y = (i1 + po) / sf1 - po; y0 = clamp(floor(y)); y1 = clamp(floor(y) + 1); dy = clamp(y - y0, 0, 1)  (x likewise)
 //   out = a(1-dx)(1-dy) + b dx(1-dy) + c(1-dx)dy + d dx dy
-// with po = 0.5 and sf = ne / ne_src, or po = 0 and sf = (ne - 1) / (ne_src - 1) under ALIGN_CORNERS; the matcher
-// computes both on the host exactly as the CPU does and passes them in.
+// with po = 0.5 and sf = ne / ne_src, or po = 0 and sf = (ne - 1) / (ne_src - 1) under ALIGN_CORNERS (when ne > 1 and
+// ne_src > 1). The output grid (ne0, ne1) follows the image, so it is a launch argument (fork #530 review: one program
+// for every image size); sf is formed here from those integers with the CPU's float division. The source (a model's
+// learned position embedding) and the mode are per-model compile parameters.
 
 amdgpu.target<gfx11-generic> @ggml_upscale_bilinear_f32_gfx11_wave64 {subgroup_size = 64}
 
-config.decl @ggml.upscale_bilinear_f32.ne0 : %value: index where [range(%value, 1, 1073741824)]
-config.decl @ggml.upscale_bilinear_f32.ne1 : %value: index where [range(%value, 1, 1073741824)]
 config.decl @ggml.upscale_bilinear_f32.ne2 : %value: index where [range(%value, 1, 1073741824)]
 config.decl @ggml.upscale_bilinear_f32.src_ne0 : %value: index where [range(%value, 1, 1073741824)]
 config.decl @ggml.upscale_bilinear_f32.src_ne1 : %value: index where [range(%value, 1, 1073741824)]
 config.decl @ggml.upscale_bilinear_f32.stride0 : %value: index where [range(%value, 1, 1073741824)]
 config.decl @ggml.upscale_bilinear_f32.stride1 : %value: index where [range(%value, 1, 1073741824)]
 config.decl @ggml.upscale_bilinear_f32.stride2 : %value: index where [range(%value, 1, 1073741824)]
-config.decl @ggml.upscale_bilinear_f32.stride3 : %value: index where [range(%value, 1, 1073741824)]
-config.decl @ggml.upscale_bilinear_f32.sf0 : f32
-config.decl @ggml.upscale_bilinear_f32.sf1 : f32
+config.decl @ggml.upscale_bilinear_f32.stride3 : %value: index where [range(%value, 0, 1073741824)]
+config.decl @ggml.upscale_bilinear_f32.align_corners : %value: index where [range(%value, 0, 1)]
 config.decl @ggml.upscale_bilinear_f32.pixel_offset : f32
 
-kernel.def target(@ggml_upscale_bilinear_f32_gfx11_wave64) export("ggml_upscale_bilinear_f32") @ggml_upscale_bilinear_f32(%element_count: index, %source_span: index) {
+kernel.def target(@ggml_upscale_bilinear_f32_gfx11_wave64) export("ggml_upscale_bilinear_f32") @ggml_upscale_bilinear_f32(%element_count: index, %source_span: index, %out_ne0: index, %out_ne1: index) {
   %one = index.constant 1 : index
   %twofiftysix = index.constant 256 : index
   %rounding = index.constant 255 : index
   %rounded = index.add %element_count, %rounding : index
   %workgroup_count = index.div %rounded, %twofiftysix : index
   kernel.launch.config workgroups(%workgroup_count, %one, %one) workgroup_size(%twofiftysix, %one, %one) : index
-} launch(%element_count: index, %source_span: index, %source: buffer, %output: buffer) {
+} launch(%element_count: index, %source_span: index, %out_ne0: index, %out_ne1: index, %source: buffer, %output: buffer) {
   %twofiftysix = index.constant 256 : index
   %count = index.assume %element_count [range(%element_count, 1, 1073741824)] : index
   %span = index.assume %source_span [range(%source_span, 1, 1073741824)] : index
-  %n0 = config.get @ggml.upscale_bilinear_f32.ne0 : index
-  %n1 = config.get @ggml.upscale_bilinear_f32.ne1 : index
+  %n0 = index.assume %out_ne0 [range(%out_ne0, 1, 1073741824)] : index
+  %n1 = index.assume %out_ne1 [range(%out_ne1, 1, 1073741824)] : index
   %n2 = config.get @ggml.upscale_bilinear_f32.ne2 : index
   %src_n0 = config.get @ggml.upscale_bilinear_f32.src_ne0 : index
   %src_n1 = config.get @ggml.upscale_bilinear_f32.src_ne1 : index
@@ -57,9 +56,61 @@ kernel.def target(@ggml_upscale_bilinear_f32_gfx11_wave64) export("ggml_upscale_
   %s1 = config.get @ggml.upscale_bilinear_f32.stride1 : index
   %s2 = config.get @ggml.upscale_bilinear_f32.stride2 : index
   %s3 = config.get @ggml.upscale_bilinear_f32.stride3 : index
-  %sf0 = config.get @ggml.upscale_bilinear_f32.sf0 : f32
-  %sf1 = config.get @ggml.upscale_bilinear_f32.sf1 : f32
+  %align = config.get @ggml.upscale_bilinear_f32.align_corners : index
   %po = config.get @ggml.upscale_bilinear_f32.pixel_offset : f32
+  // sf as ggml_compute_forward_upscale_f32: (float)ne / ne_src, or (float)(ne - 1) / (ne_src - 1) under align corners
+  // when both sides exceed 1
+  %one_i = index.constant 1 : index
+  %zero_i = index.constant 0 : index
+  %align_on = index.cmp ne, %align, %zero_i : index
+  %n0_gt1 = index.cmp ugt, %n0, %one_i : index
+  %n1_gt1 = index.cmp ugt, %n1, %one_i : index
+  %src0_gt1 = index.cmp ugt, %src_n0, %one_i : index
+  %src1_gt1 = index.cmp ugt, %src_n1, %one_i : index
+  %bias0 = scf.if %align_on -> (index) {
+    %b0 = scf.if %n0_gt1 -> (index) {
+      %b0s = scf.if %src0_gt1 -> (index) {
+        scf.yield %one_i : index
+      } else {
+        scf.yield %zero_i : index
+      }
+      scf.yield %b0s : index
+    } else {
+      scf.yield %zero_i : index
+    }
+    scf.yield %b0 : index
+  } else {
+    scf.yield %zero_i : index
+  }
+  %bias1 = scf.if %align_on -> (index) {
+    %b1 = scf.if %n1_gt1 -> (index) {
+      %b1s = scf.if %src1_gt1 -> (index) {
+        scf.yield %one_i : index
+      } else {
+        scf.yield %zero_i : index
+      }
+      scf.yield %b1s : index
+    } else {
+      scf.yield %zero_i : index
+    }
+    scf.yield %b1 : index
+  } else {
+    scf.yield %zero_i : index
+  }
+  %num0_i = index.sub %n0, %bias0 : index
+  %num1_i = index.sub %n1, %bias1 : index
+  %den0_i = index.sub %src_n0, %bias0 : index
+  %den1_i = index.sub %src_n1, %bias1 : index
+  %num0_32 = index.cast %num0_i : index to i32
+  %num1_32 = index.cast %num1_i : index to i32
+  %den0_32 = index.cast %den0_i : index to i32
+  %den1_32 = index.cast %den1_i : index to i32
+  %num0_f = scalar.sitofp %num0_32 : i32 to f32
+  %num1_f = scalar.sitofp %num1_32 : i32 to f32
+  %den0_f = scalar.sitofp %den0_32 : i32 to f32
+  %den1_f = scalar.sitofp %den1_32 : i32 to f32
+  %sf0 = scalar.divf %num0_f, %den0_f : f32
+  %sf1 = scalar.divf %num1_f, %den1_f : f32
   %workgroup = kernel.workgroup.id<x> : index
   %workitem = kernel.workitem.id<x> : index
   %base = index.mul %workgroup, %twofiftysix : index

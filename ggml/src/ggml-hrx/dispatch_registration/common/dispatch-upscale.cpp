@@ -67,31 +67,25 @@ bool match_upscale_bilinear_f32(const DispatchMatchContext & context, DispatchMa
     if (span > kMaximumElements) {
         return false;
     }
-    // the scale factors and pixel offset exactly as ggml_compute_forward_upscale_f32 computes them
-    const int64_t ne0 = output->ne[0], ne1 = output->ne[1], ne00 = input->ne[0], ne01 = input->ne[1];
-    float         sf0 = static_cast<float>(ne0) / static_cast<float>(ne00);
-    float         sf1 = static_cast<float>(ne1) / static_cast<float>(ne01);
-    float         po  = 0.5f;
-    if (flags & GGML_SCALE_FLAG_ALIGN_CORNERS) {
-        po  = 0.0f;
-        sf0 = ne0 > 1 && ne00 > 1 ? static_cast<float>(ne0 - 1) / static_cast<float>(ne00 - 1) : sf0;
-        sf1 = ne1 > 1 && ne01 > 1 ? static_cast<float>(ne1 - 1) / static_cast<float>(ne01 - 1) : sf1;
-    }
+    // fork #530 review (cl-hrxtest): the output grid follows the image, so it is a launch argument under Dynamic and the
+    // kernel forms the scale factors from it; only the source (a per-model position embedding) and the mode compile in.
+    // A size-1 axis passes stride 0, so its stride (which carries the shape) never enters the program key.
     Dispatch          dispatch;
     const std::string k = "ggml.upscale_bilinear_f32.";
     dispatch.kernel     = make_kernel_specialization(kUpscaleBilinearF32Kernel);
-    dispatch.kernel.compile_parameters.emplace(k + "ne0", std::to_string(ne0));
-    dispatch.kernel.compile_parameters.emplace(k + "ne1", std::to_string(ne1));
+    dispatch.kernel.workload_specialization = WorkloadSpecialization::Dynamic;
     dispatch.kernel.compile_parameters.emplace(k + "ne2", std::to_string(output->ne[2]));
-    dispatch.kernel.compile_parameters.emplace(k + "src_ne0", std::to_string(ne00));
-    dispatch.kernel.compile_parameters.emplace(k + "src_ne1", std::to_string(ne01));
+    dispatch.kernel.compile_parameters.emplace(k + "src_ne0", std::to_string(input->ne[0]));
+    dispatch.kernel.compile_parameters.emplace(k + "src_ne1", std::to_string(input->ne[1]));
     for (int i = 0; i < GGML_MAX_DIMS; ++i) {
-        dispatch.kernel.compile_parameters.emplace(k + "stride" + std::to_string(i),
-                                                   std::to_string(input->nb[i] / sizeof(float)));
+        const int64_t stride = input->ne[i] == 1 && i == 3 ? 0 : static_cast<int64_t>(input->nb[i] / sizeof(float));
+        dispatch.kernel.compile_parameters.emplace(k + "stride" + std::to_string(i), std::to_string(stride));
     }
-    dispatch.kernel.compile_parameters.emplace(k + "sf0", common_to_config_value(sf0));
-    dispatch.kernel.compile_parameters.emplace(k + "sf1", common_to_config_value(sf1));
-    dispatch.kernel.compile_parameters.emplace(k + "pixel_offset", common_to_config_value(po));
+    const bool align_corners = (flags & GGML_SCALE_FLAG_ALIGN_CORNERS) != 0;
+    dispatch.kernel.compile_parameters.emplace(k + "align_corners", align_corners ? "1" : "0");
+    dispatch.kernel.compile_parameters.emplace(k + "pixel_offset", common_to_config_value(align_corners ? 0.0f : 0.5f));
+    dispatch.kernel.integer_parameters.emplace("out_ne0", output->ne[0]);
+    dispatch.kernel.integer_parameters.emplace("out_ne1", output->ne[1]);
     dispatch.kernel.integer_parameters.emplace("element_count", output->element_count);
     dispatch.kernel.integer_parameters.emplace("source_span", static_cast<int64_t>(span));
     dispatch.bindings.push_back({ input->storage_root, input->storage_offset, static_cast<size_t>(span) * sizeof(float) });

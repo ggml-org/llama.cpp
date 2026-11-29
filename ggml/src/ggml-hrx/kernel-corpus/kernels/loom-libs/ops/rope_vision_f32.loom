@@ -19,16 +19,18 @@
 // n_dims, ...). Its angle is ggml_mrope_cache_init's with independent sections: sector = k mod sect_dims picks the
 // position stream (t, h, w, e) and the section start, and theta = p * theta_scale^(sector - start), built by repeated
 // multiplication as the CPU does. ext_factor is 0 (the matcher requires it), so theta * freq_scale is the angle and
-// attn_factor the magnitude. Source strided (innermost stride 1), output packed [ne0, ne1, ne2, ne3].
+// attn_factor the magnitude. Source strided (innermost stride 1), output packed [ne0, ne1, ne2, ne3]. ne2 (the patch
+// count) follows the image, so it is a launch argument (fork #530 review: one program for every image size); a size-1
+// axis passes stride 0. Every section is > 0 (the matcher requires it): with a zero section ggml_mrope_cache_init's
+// else-if reset chain restarts a different stream than the one that begins there, which this kernel does not copy.
 
 amdgpu.target<gfx11-generic> @ggml_rope_vision_f32_gfx11_wave64 {subgroup_size = 64}
 
 config.decl @ggml.rope_vision_f32.n_dims : %value: index where [range(%value, 1, 65536)]
 config.decl @ggml.rope_vision_f32.ne1 : %value: index where [range(%value, 1, 1073741824)]
-config.decl @ggml.rope_vision_f32.ne2 : %value: index where [range(%value, 1, 1073741824)]
 config.decl @ggml.rope_vision_f32.stride1 : %value: index where [range(%value, 1, 1073741824)]
 config.decl @ggml.rope_vision_f32.stride2 : %value: index where [range(%value, 1, 1073741824)]
-config.decl @ggml.rope_vision_f32.stride3 : %value: index where [range(%value, 1, 1073741824)]
+config.decl @ggml.rope_vision_f32.stride3 : %value: index where [range(%value, 0, 1073741824)]
 config.decl @ggml.rope_vision_f32.sect_dims : %value: index where [range(%value, 1, 65536)]
 config.decl @ggml.rope_vision_f32.sec_h : %value: index where [range(%value, 0, 65536)]
 config.decl @ggml.rope_vision_f32.sec_w : %value: index where [range(%value, 0, 65536)]
@@ -37,21 +39,21 @@ config.decl @ggml.rope_vision_f32.theta_scale : f32
 config.decl @ggml.rope_vision_f32.freq_scale : f32
 config.decl @ggml.rope_vision_f32.attn_factor : f32
 
-kernel.def target(@ggml_rope_vision_f32_gfx11_wave64) export("ggml_rope_vision_f32") @ggml_rope_vision_f32(%pair_count: index, %source_span: index, %position_count: index) {
+kernel.def target(@ggml_rope_vision_f32_gfx11_wave64) export("ggml_rope_vision_f32") @ggml_rope_vision_f32(%pair_count: index, %source_span: index, %position_count: index, %token_count: index) {
   %one = index.constant 1 : index
   %twofiftysix = index.constant 256 : index
   %rounding = index.constant 255 : index
   %rounded = index.add %pair_count, %rounding : index
   %workgroup_count = index.div %rounded, %twofiftysix : index
   kernel.launch.config workgroups(%workgroup_count, %one, %one) workgroup_size(%twofiftysix, %one, %one) : index
-} launch(%pair_count: index, %source_span: index, %position_count: index, %source: buffer, %positions: buffer, %output: buffer) {
+} launch(%pair_count: index, %source_span: index, %position_count: index, %token_count: index, %source: buffer, %positions: buffer, %output: buffer) {
   %twofiftysix = index.constant 256 : index
   %pairs = index.assume %pair_count [range(%pair_count, 1, 536870912)] : index
   %span = index.assume %source_span [range(%source_span, 1, 1073741824)] : index
   %pos_n = index.assume %position_count [range(%position_count, 1, 1073741824)] : index
   %n_dims = config.get @ggml.rope_vision_f32.n_dims : index
   %n1 = config.get @ggml.rope_vision_f32.ne1 : index
-  %n2 = config.get @ggml.rope_vision_f32.ne2 : index
+  %n2 = index.assume %token_count [range(%token_count, 1, 1073741824)] : index
   %s1 = config.get @ggml.rope_vision_f32.stride1 : index
   %s2 = config.get @ggml.rope_vision_f32.stride2 : index
   %s3 = config.get @ggml.rope_vision_f32.stride3 : index
