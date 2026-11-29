@@ -466,7 +466,8 @@ static __device__ __forceinline__ void flash_attn_tile_iter_KQ(
     constexpr int np    = nwarps > ncols ? nwarps/ncols : 1; // number of parallel warps per Q column
 
     constexpr int stride_tile_K = std::is_same_v<T_vec_dot, half2> ? nbatch_K/2 + cpy_ne : nbatch_K + cpy_ne;
-    flash_attn_tile_load_KV<warp_size, nwarps, nbatch_fa, nbatch_K, stride_tile_K, oob_check, indexed_bias, direct_mode, false>
+    constexpr int direct_mode_K = direct_mode == 3 ? 2 : direct_mode == 4 ? 0 : direct_mode;
+    flash_attn_tile_load_KV<warp_size, nwarps, nbatch_fa, nbatch_K, stride_tile_K, oob_check, indexed_bias, direct_mode_K, false>
         (K_h2 + k_KQ_0/2, KV_tmp, stride_K2, k_VKQ_0, k_VKQ_sup, rows);
     __syncthreads();
 
@@ -691,9 +692,10 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
     static_assert(nbatch_fa % nbatch_V == 0, "bad nbatch_V");
     static_assert(nbatch_V % np == 0, "bad nbatch_V");
     constexpr int stride_tile_V = std::is_same_v<T_vec_dot, half2> ? DV/2 : DV;
+    constexpr int direct_mode_V = direct_mode == 3 ? 0 : direct_mode == 4 ? 1 : direct_mode;
 #pragma unroll
     for (int k0 = 0; k0 < nbatch_fa; k0 += nbatch_V) {
-        flash_attn_tile_load_KV<warp_size, nwarps, nbatch_V, DV, stride_tile_V, oob_check, indexed_bias, direct_mode, v_contiguous>
+        flash_attn_tile_load_KV<warp_size, nwarps, nbatch_V, DV, stride_tile_V, oob_check, indexed_bias, direct_mode_V, v_contiguous>
             (V_h2, KV_tmp, stride_V2, k_VKQ_0 + k0, k_VKQ_sup - k0, rows);
         __syncthreads();
 
@@ -1150,18 +1152,41 @@ static bool flash_attn_tile_buffer_span_valid(const ggml_tensor * tensor, size_t
 template <int DKQ, int DV, int ncols1, int ncols2, bool use_logit_softcap, bool indexed_bias, ggml_type type_K, ggml_type type_V, bool use_kv_rows>
 static fattn_kernel_t flash_attn_tile_get_kernel(const ggml_tensor * dst, int cc, int nbatch_fa) {
 #ifdef GGML_USE_HIP
+    // Extend Q3 only to the remaining tile shapes for the generalization experiment.
+    if constexpr (!indexed_bias && !use_kv_rows && !use_logit_softcap && type_K == GGML_TYPE_F16 && type_V == GGML_TYPE_F16 &&
+                  !(DKQ == DV && (DKQ == 72 || DKQ == 80 || DKQ == 96 || DKQ == 128 || DKQ == 256))) {
+        static const char * mode = std::getenv("GGML_HIP_FATTN_DIRECT_LDS");
+        const ggml_tensor * K = dst->src[1];
+        const ggml_tensor * V = dst->src[2];
+        if (mode && std::strcmp(mode, "2") == 0 && GGML_CUDA_CC_IS_GCN(cc) && !dst->src[5] && K->ne[1] == V->ne[1] &&
+            (ncols2 == 1 || (K->ne[1] % nbatch_fa == 0 && FATTN_KQ_STRIDE % nbatch_fa == 0)) &&
+            flash_attn_tile_buffer_span_valid(K, DKQ*sizeof(half), nbatch_fa) &&
+            flash_attn_tile_buffer_span_valid(V, DV*sizeof(half), nbatch_fa)) {
+            const bool contiguous = V->nb[1] == DV*sizeof(half);
+            return contiguous ? flash_attn_tile<DKQ, DV, ncols1, ncols2, use_logit_softcap, indexed_bias, type_K, type_V, use_kv_rows, 2, true> :
+                flash_attn_tile<DKQ, DV, ncols1, ncols2, use_logit_softcap, indexed_bias, type_K, type_V, use_kv_rows, 2, false>;
+        }
+    }
+
     // Restrict experimental variants to the head sizes covered by the reproducer.
     if constexpr (!indexed_bias && !use_kv_rows && type_K == GGML_TYPE_F16 && type_V == GGML_TYPE_F16 && DKQ == DV &&
                   (DKQ == 72 || DKQ == 80 || DKQ == 96 || DKQ == 128 || DKQ == 256)) {
         static const char * mode = std::getenv("GGML_HIP_FATTN_DIRECT_LDS");
         const ggml_tensor * K = dst->src[1];
         const ggml_tensor * V = dst->src[2];
-        if (mode && GGML_CUDA_CC_IS_GCN(cc) && (std::strcmp(mode, "1") == 0 || std::strcmp(mode, "2") == 0) &&
+        if (mode && GGML_CUDA_CC_IS_GCN(cc) && mode[0] >= '1' && mode[0] <= '4' && mode[1] == '\0' &&
             !dst->src[5] && K->ne[1] == V->ne[1] &&
             (ncols2 == 1 || (K->ne[1] % nbatch_fa == 0 && FATTN_KQ_STRIDE % nbatch_fa == 0)) &&
             flash_attn_tile_buffer_span_valid(K, DKQ*sizeof(half), nbatch_fa) &&
             flash_attn_tile_buffer_span_valid(V, DV*sizeof(half), nbatch_fa)) {
             const bool contiguous = V->nb[1] == DV*sizeof(half);
+            if (std::strcmp(mode, "3") == 0) {
+                return flash_attn_tile<DKQ, DV, ncols1, ncols2, use_logit_softcap, indexed_bias, type_K, type_V, use_kv_rows, 3, false>;
+            }
+            if (std::strcmp(mode, "4") == 0) {
+                return contiguous ? flash_attn_tile<DKQ, DV, ncols1, ncols2, use_logit_softcap, indexed_bias, type_K, type_V, use_kv_rows, 4, true> :
+                    flash_attn_tile<DKQ, DV, ncols1, ncols2, use_logit_softcap, indexed_bias, type_K, type_V, use_kv_rows, 4, false>;
+            }
             if (std::strcmp(mode, "2") == 0) {
                 return contiguous ? flash_attn_tile<DKQ, DV, ncols1, ncols2, use_logit_softcap, indexed_bias, type_K, type_V, use_kv_rows, 2, true> :
                     flash_attn_tile<DKQ, DV, ncols1, ncols2, use_logit_softcap, indexed_bias, type_K, type_V, use_kv_rows, 2, false>;
