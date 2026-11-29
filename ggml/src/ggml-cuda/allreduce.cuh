@@ -10,9 +10,11 @@ struct ggml_cuda_ar_pipeline;
 
 // Allocate a pipeline for n_devices GPUs.
 // devices[] holds the GPU device IDs in rank order.
+// peer_access tells whether peer access between the GPUs is enabled (GGML_CUDA_P2P),
+// which the P2P mailbox (HIP) needs.
 // Returns nullptr on allocation failure.
 ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(
-    const int * devices, size_t n_devices);
+    const int * devices, size_t n_devices, bool peer_access);
 
 // Release all resources owned by the pipeline.
 void ggml_cuda_ar_pipeline_free(ggml_cuda_ar_pipeline * pipeline);
