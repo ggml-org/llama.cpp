@@ -2,7 +2,6 @@
 
 #include "common.h"
 #include "download.h"
-#include "../providers/hf/hf_plan.h"
 
 #include <set>
 #include <map>
@@ -140,10 +139,19 @@ bool common_params_to_map(int argc, char ** argv, llama_example ex, std::map<com
 // see: https://github.com/ggml-org/llama.cpp/issues/18163
 void common_params_add_preset_options(std::vector<common_arg> & args);
 
+struct common_models_handler_impl;
+
 struct common_models_handler {
-    hf_plan::hf_plan_result plan;
-    hf_plan::hf_plan_result plan_spec;
-    common_download_opts opts;
+    common_models_handler();
+    ~common_models_handler();
+
+    common_models_handler(common_models_handler &&) noexcept;
+    common_models_handler & operator=(common_models_handler &&) noexcept;
+
+    common_models_handler(const common_models_handler &) = delete;
+    common_models_handler & operator=(const common_models_handler &) = delete;
+
+    std::unique_ptr<common_models_handler_impl> impl;
 };
 
 // initialize downloading opts and hf_plan if needed, but does not download anything yet

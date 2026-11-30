@@ -345,10 +345,26 @@ static bool spec_types_is_default(const common_params & params) {
     return params.speculative.types == std::vector<enum common_speculative_type>{COMMON_SPECULATIVE_TYPE_NONE};
 }
 
-common_models_handler common_models_handler_init(const common_params & params, llama_example curr_ex) {
+struct common_models_handler_impl {
     hf_plan::hf_plan_result plan;
     hf_plan::hf_plan_result plan_spec;
     common_download_opts opts;
+};
+
+common_models_handler::common_models_handler()
+    : impl(std::make_unique<common_models_handler_impl>()) {}
+
+common_models_handler::~common_models_handler() = default;
+
+common_models_handler::common_models_handler(common_models_handler &&) noexcept = default;
+
+common_models_handler & common_models_handler::operator=(common_models_handler &&) noexcept = default;
+
+common_models_handler common_models_handler_init(const common_params & params, llama_example curr_ex) {
+    common_models_handler handler;
+    auto & plan      = handler.impl->plan;
+    auto & plan_spec = handler.impl->plan_spec;
+    auto & opts      = handler.impl->opts;
 
     const bool spec_type_draft_mtp = std::find(params.speculative.types.begin(),
                                         params.speculative.types.end(),
@@ -411,11 +427,11 @@ common_models_handler common_models_handler_init(const common_params & params, l
         plan_spec = hf_plan::get_plan(params.speculative.draft.mparams, opts_spec);
     }
 
-    return common_models_handler{plan, plan_spec, opts};
+    return handler;
 }
 
 bool common_models_handler_is_preset_repo(const common_models_handler & handler) {
-    return !handler.plan.plan.preset.url.empty();
+    return !handler.impl->plan.plan.preset.url.empty();
 }
 
 static common_download_opts download_opts_for_url(const common_download_opts & opts, const std::string & url) {
@@ -478,12 +494,13 @@ static std::vector<common_download_task> build_url_tasks(const common_params_mod
 void common_models_handler_apply(common_models_handler & handler, common_params & params, common_download_callback * callback) {
     std::vector<common_download_task> tasks;
 
-    auto & plan          = handler.plan.plan;
-    auto & plan_spec     = handler.plan_spec.plan;
-    auto & plan_ctx      = handler.plan.context;
-    auto & plan_spec_ctx = handler.plan_spec.context;
+    auto & impl          = *handler.impl;
+    auto & plan          = impl.plan.plan;
+    auto & plan_spec     = impl.plan_spec.plan;
+    auto & plan_ctx      = impl.plan.context;
+    auto & plan_spec_ctx = impl.plan_spec.context;
 
-    auto opts = handler.opts; // copy
+    auto opts = impl.opts; // copy
     opts.callback = callback;
 
     // another process may hold the cache lock during finalization:
@@ -647,12 +664,12 @@ void common_models_handler_apply(common_models_handler & handler, common_params 
 
     // handle plan_spec (e.g. --spec-draft-hf)
     if (!plan_spec.model_files.empty() && !had_spec_url && !spec_sidecar_found) {
-        add_tasks(handler.plan_spec, params.speculative.draft.mparams);
+        add_tasks(impl.plan_spec, params.speculative.draft.mparams);
         had_spec_url = true;
     }
 
     if (!plan.model_files.empty()) {
-        add_tasks(handler.plan, params.model);
+        add_tasks(impl.plan, params.model);
     }
     if (!plan.mmproj.local_path.empty()) {
         tasks.push_back(hf_plan::make_task(plan_ctx, plan.mmproj, opts, [&]() {
