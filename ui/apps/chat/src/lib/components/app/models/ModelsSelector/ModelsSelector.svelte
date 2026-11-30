@@ -39,6 +39,8 @@
 		onModelChange?: (modelId: string, modelName: string) => Promise<boolean> | boolean | void;
 		/** The chat's reasoning effort at the foot of the picker (the chat form's selector). */
 		showReasoning?: boolean;
+		/** The trigger's look: clear under the chat form, a secondary button beside a message. */
+		triggerVariant?: 'ghost' | 'secondary';
 		useGlobalSelection?: boolean;
 	}
 
@@ -48,8 +50,18 @@
 		forceForegroundText = false,
 		onModelChange,
 		showReasoning = false,
+		triggerVariant = 'ghost',
 		useGlobalSelection = false
 	}: Props = $props();
+
+	// clear means no fill and no blur at rest, so it shows the colour behind it
+	const triggerClass = $derived(
+		buttonVariants({
+			class: triggerVariant === 'ghost' ? MODEL_TRIGGER_CLEAR_CLASS : undefined,
+			size: 'xs',
+			variant: triggerVariant
+		})
+	);
 
 	// a phone opens the picker in a drawer, a desktop keeps the anchored dropdown
 	let isMobile = $derived(deviceStore.isMobile);
@@ -284,10 +296,7 @@
 {:else if ms.isMultiModel}
 	{#if isMobile}
 		<button
-			class={[
-				buttonVariants({ class: MODEL_TRIGGER_CLEAR_CLASS, size: 'xs', variant: 'ghost' }),
-				MODEL_TRIGGER_PHONE_CLASS
-			]}
+			class={[triggerClass, MODEL_TRIGGER_PHONE_CLASS]}
 			disabled={disabled || ms.updating}
 			onclick={() => ms.handleOpenChange(true)}
 			style="max-width: min(calc(100vw-4rem), 32rem)"
@@ -327,16 +336,14 @@
 			onSearchKeyDown={handleSearchKeyDown}
 			{showOrgName}
 			{showReasoning}
+			{triggerVariant}
 		/>
 	{/if}
 {:else if isMobile}
 	<!-- a phone has no manager: the single model still gets the drawer, so its
 	     load control, actions and information stay reachable -->
 	<button
-		class={[
-			buttonVariants({ class: MODEL_TRIGGER_CLEAR_CLASS, size: 'xs', variant: 'ghost' }),
-			MODEL_TRIGGER_PHONE_CLASS
-		]}
+		class={[triggerClass, MODEL_TRIGGER_PHONE_CLASS]}
 		disabled={disabled || ms.updating}
 		onclick={() => ms.handleOpenChange(true)}
 		style="max-width: min(calc(100vw-4rem), 32rem)"
@@ -376,7 +383,7 @@
 				<button
 					{...props}
 					class={[
-						buttonVariants({ class: MODEL_TRIGGER_CLEAR_CLASS, size: 'xs', variant: 'ghost' }),
+						triggerClass,
 						uiStore.isModelsManagerShown
 							? 'cursor-pointer hover:bg-muted-foreground/20'
 							: 'cursor-default',

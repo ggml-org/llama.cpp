@@ -1035,7 +1035,7 @@
 		{/if}
 
 		<!-- across from the folder: the model and its context -->
-		<div class="ml-auto flex items-center gap-1">
+		<div class="ml-auto flex items-center gap-0.5">
 			{#if isModelSelectorShown}
 				<!-- the reasoning effort sits in the model picker, under the models -->
 				<div class="mt-1.5 flex">

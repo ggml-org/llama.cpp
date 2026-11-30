@@ -36,6 +36,8 @@
 		onSearchKeyDown?: (event: KeyboardEvent) => void;
 		/** The chat's reasoning effort in place of the manager entry at the foot. */
 		showReasoning?: boolean;
+		/** The trigger's look: clear under the chat form, a secondary button beside a message. */
+		triggerVariant?: 'ghost' | 'secondary';
 	}
 
 	let {
@@ -49,8 +51,18 @@
 		onSearchKeyDown,
 		open = $bindable(false),
 		showOrgName = true,
-		showReasoning = false
+		showReasoning = false,
+		triggerVariant = 'ghost'
 	}: Props = $props();
+
+	// clear means no fill and no blur at rest, so it shows the colour behind it
+	const triggerClass = $derived(
+		buttonVariants({
+			class: triggerVariant === 'ghost' ? MODEL_TRIGGER_CLEAR_CLASS : undefined,
+			size: 'xs',
+			variant: triggerVariant
+		})
+	);
 
 	const selectedOption = $derived(ms.getDisplayOption());
 	const triggerModel = $derived(selectedOption?.model ?? null);
@@ -157,7 +169,7 @@
 				<DropdownMenu.Trigger
 					{...props}
 					class={[
-						buttonVariants({ class: MODEL_TRIGGER_CLEAR_CLASS, size: 'xs', variant: 'ghost' }),
+						triggerClass,
 						'relative max-md:h-8 max-md:px-2.25 max-md:text-body-sm',
 						!ms.isCurrentModelInCache
 							? 'border-line-danger-soft bg-surface-danger !text-fg-danger hover:bg-surface-danger/80'

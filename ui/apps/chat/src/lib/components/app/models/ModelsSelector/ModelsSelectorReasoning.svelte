@@ -36,7 +36,7 @@
 
 	<span class="flex-1">{REASONING_EFFORT_ROW_LABEL}</span>
 
-	<span class="text-caption text-muted-foreground">{current}</span>
+	<span class="text-caption-lg text-muted-foreground">{current}</span>
 {/snippet}
 
 <!-- the phone row, laid out as an InsetListRow: the icon outside the body, the value at its end -->
@@ -66,7 +66,7 @@
 	<span class="min-w-0 flex-1 truncate">{level.label}</span>
 
 	{#if tokenLabel}
-		<span class="shrink-0 text-caption text-muted-foreground opacity-60">{tokenLabel}</span>
+		<span class="shrink-0 text-caption-lg text-muted-foreground opacity-60">{tokenLabel}</span>
 	{/if}
 {/snippet}
 
@@ -108,7 +108,7 @@
 					<span class="min-w-0 flex-1 truncate">{level.label}</span>
 
 					{#if tokenLabel}
-						<span class="shrink-0 text-caption text-muted-foreground">{tokenLabel}</span>
+						<span class="shrink-0 text-caption-lg text-muted-foreground">{tokenLabel}</span>
 					{/if}
 				</InsetListRow>
 			{/each}
