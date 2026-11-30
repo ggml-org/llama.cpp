@@ -1,5 +1,7 @@
 #include "ggml-vulkan-common.h"
 
+static constexpr uint32_t topk_moe_rows_per_wg = 4;
+
 static vk_device_architecture get_device_architecture(const vk::PhysicalDevice& device) {
     vk::PhysicalDeviceProperties props = device.getProperties();
 
@@ -2007,11 +2009,12 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 
     uint32_t l_align, m_align, s_align;
 
+    const bool amd_supports_wave32 = device->vendor_id == VK_VENDOR_ID_AMD &&
+                                     device->subgroup_size_control &&
+                                     device->subgroup_min_size <= 32 && device->subgroup_max_size >= 32;
+
     // RDNA3.5 preferred wave32 here
-    const bool cm1_use_wave32 = device->vendor_id == VK_VENDOR_ID_AMD &&
-                                device->subgroup_size_control &&
-                                device->subgroup_min_size <= 32 && device->subgroup_max_size >= 32;
-    const uint32_t cm1_sg = cm1_use_wave32 ? 32 : device->subgroup_size;
+    const uint32_t cm1_sg = amd_supports_wave32 ? 32 : device->subgroup_size;
 
     vk_pipeline wait_pipeline;
     CompileTask claimed_task {};
@@ -4477,9 +4480,11 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_conv2d_dw_whcn_f16_f32, "conv2d_dw_whcn_f16_f32", conv2d_dw_whcn_f16_f32_len, conv2d_dw_whcn_f16_f32_data, "main", 3, sizeof(vk_op_conv2d_dw_push_constants), {512, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_conv2d_dw_cwhn_f16_f32, "conv2d_dw_cwhn_f16_f32", conv2d_dw_cwhn_f16_f32_len, conv2d_dw_cwhn_f16_f32_data, "main", 3, sizeof(vk_op_conv2d_dw_push_constants), {512, 1, 1}, {}, 1);
 
+    // The top-k sort path requires wave32.
+    const uint32_t topk_moe_subgroup_size = amd_supports_wave32 ? 32 : device->subgroup_size;
     for (uint32_t use_push = 0; use_push < 2; ++use_push) {
         for (uint32_t i = 0; i < num_topk_moe_pipelines; ++i) {
-            ggml_vk_create_pipeline2(device, device->pipeline_topk_moe[i][use_push], "topk_moe_f32_"+std::to_string(i), topk_moe_f32_len, topk_moe_f32_data, "main", 4, sizeof(vk_op_topk_moe_push_constants), {1, 1, 1}, {device->subgroup_size, 1u<<i, use_push}, 1, true, true, device->subgroup_size);
+            ggml_vk_create_pipeline2(device, device->pipeline_topk_moe[i][use_push], "topk_moe_f32_"+std::to_string(i), topk_moe_f32_len, topk_moe_f32_data, "main", 4, sizeof(vk_op_topk_moe_push_constants), {topk_moe_rows_per_wg, 1, 1}, {topk_moe_subgroup_size, 1u<<i, use_push, topk_moe_rows_per_wg}, 1, true, true, topk_moe_subgroup_size);
         }
     }
 
@@ -12292,7 +12297,6 @@ void ggml_vk_topk_moe(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_cg
     GGML_ASSERT(ids->type == GGML_TYPE_I32);
 
     const int n_experts = logits->ne[0];
-    const int n_rows    = logits->ne[1];
     const int n_expert_used = weights->ne[1];
 
     GGML_ASSERT(ids->nb[1] / ggml_type_size(ids->type) == (size_t) n_experts);
@@ -12307,7 +12311,7 @@ void ggml_vk_topk_moe(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_cg
     vk_subbuffer ids_buf = ggml_vk_tensor_subbuffer(ctx, ids);
 
     vk_op_topk_moe_push_constants pc {};
-    pc.n_rows = n_rows;
+    pc.n_rows = ggml_nrows(logits);
     pc.n_experts_push = n_experts;
     pc.n_expert_used = n_expert_used;
     pc.clamp_min = -std::numeric_limits<float>::infinity();
@@ -12353,10 +12357,7 @@ void ggml_vk_topk_moe(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_cg
 
     GGML_ASSERT(n_expert_used <= n_experts);
 
-    const uint32_t rows_per_block = 4;
-    std::array<uint32_t, 3> elements = { CEIL_DIV(n_rows, rows_per_block), 1, 1 };
-
-    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, {logits_buf, bias_buf, weights_buf, ids_buf}, pc, elements);
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, {logits_buf, bias_buf, weights_buf, ids_buf}, pc, {pc.n_rows, 1, 1});
 }
 
 void ggml_vk_rope(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_cgraph * cgraph, int node_idx, bool backprop) {
@@ -14986,6 +14987,7 @@ bool ggml_vk_can_fuse_topk_moe(ggml_backend_vk_context * ctx, const struct ggml_
     const ggml_tensor * weights;
     const ggml_tensor * get_rows;
     const ggml_tensor * argsort;
+    const ggml_tensor * bias = nullptr;
 
     switch (mode) {
     case TOPK_MOE_EARLY_SOFTMAX_NORM:
@@ -15002,11 +15004,7 @@ bool ggml_vk_can_fuse_topk_moe(ggml_backend_vk_context * ctx, const struct ggml_
         if (ggml_get_unary_op(softmax) != GGML_UNARY_OP_SIGMOID) {
             return false;
         }
-        // bias is expected to be 1D
-        if (ggml_nrows(cgraph->nodes[node_idx + 2]->src[1]) != 1 ||
-            !ggml_is_contiguous(cgraph->nodes[node_idx + 2]->src[1])) {
-            return false;
-        }
+        bias = cgraph->nodes[node_idx + 2]->src[1];
         // sigmoid fusion seems to generate infinities on moltenvk
         if (ctx->device->driver_id == vk::DriverId::eMoltenvk) {
             return false;
@@ -15020,11 +15018,7 @@ bool ggml_vk_can_fuse_topk_moe(ggml_backend_vk_context * ctx, const struct ggml_
         if (ggml_get_unary_op(softmax) != GGML_UNARY_OP_SOFTPLUS) {
             return false;
         }
-        // bias is expected to be 1D
-        if (ggml_nrows(cgraph->nodes[node_idx + 3]->src[1]) != 1 ||
-            !ggml_is_contiguous(cgraph->nodes[node_idx + 3]->src[1])) {
-            return false;
-        }
+        bias = cgraph->nodes[node_idx + 3]->src[1];
         break;
     case TOPK_MOE_EARLY_SOFTMAX:
         softmax = cgraph->nodes[node_idx + 0];
@@ -15075,8 +15069,18 @@ bool ggml_vk_can_fuse_topk_moe(ggml_backend_vk_context * ctx, const struct ggml_
         }
     }
 
-    const int n_expert = softmax->ne[0];
-    if (n_expert > (1 << (num_topk_moe_pipelines-1))) {
+    const int64_t n_expert = selection_probs->ne[0];
+    if (n_expert > (1u << (num_topk_moe_pipelines - 1))) {
+        return false;
+    }
+
+    if (bias && (bias->type != GGML_TYPE_F32 || bias->ne[0] != n_expert || !ggml_is_vector(bias) || !ggml_is_contiguous(bias))) {
+        return false;
+    }
+
+    const ggml_tensor * logits = cgraph->nodes[node_idx]->src[0];
+    if (!ggml_is_contiguous(logits) || ggml_nelements(logits) > std::numeric_limits<uint32_t>::max() ||
+        CEIL_DIV(ggml_nrows(logits), topk_moe_rows_per_wg) > ctx->device->properties.limits.maxComputeWorkGroupCount[0]) {
         return false;
     }
 

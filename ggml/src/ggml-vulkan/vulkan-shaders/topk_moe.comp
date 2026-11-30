@@ -26,7 +26,7 @@ layout (push_constant) uniform parameter
     float output_bias;
 };
 
-layout(local_size_x_id = 0, local_size_y = 4, local_size_z = 1) in;
+layout(local_size_x_id = 0, local_size_y_id = 3, local_size_z = 1) in;
 
 layout(constant_id = 0) const uint WARP_SIZE = 32;
 layout(constant_id = 1) const uint n_experts_spec = 512;
@@ -242,19 +242,31 @@ void main() {
         [[unroll]]
         for (int i = 0; i < experts_per_thread; i++) {
             output_weights[i] = 0.f;
+            if (isnan(selection_probs[i])) {
+                selection_probs[i] = -INFINITY;
+            }
         }
+    }
+
+    // An unselected expert can have a score of -INFINITY.
+    const uint selected_word_bits = 32;
+    uint selected[CEIL_DIV(experts_per_thread, selected_word_bits)];
+    [[unroll]]
+    for (uint i = 0; i < selected.length(); ++i) {
+        selected[i] = 0;
     }
 
     const uint n_rounds = sorted ? 0u : n_expert_used;
     for (uint k = 0; k < n_rounds; ++k) {
-        float max_val    = probs[0];
-        float max_val_s  = selection_probs[0];
-        uint   max_expert = lane;
+        float max_val    = 0.f;
+        float max_val_s  = -INFINITY;
+        uint   max_expert = 0xffffffffu;
 
         [[unroll]]
-        for (uint i = 1; i < experts_per_thread; ++i) {
+        for (uint i = 0; i < experts_per_thread; ++i) {
             const uint expert = i * WARP_SIZE + lane;
-            if (expert < n_experts && selection_probs[i] > max_val_s) {
+            const bool is_selected = (selected[i / selected_word_bits] & (1u << (i % selected_word_bits))) != 0;
+            if (expert < n_experts && !is_selected && (selection_probs[i] > max_val_s || max_expert == 0xffffffffu)) {
                 max_val    = probs[i];
                 max_val_s  = selection_probs[i];
                 max_expert = expert;
@@ -289,7 +301,7 @@ void main() {
             [[unroll]]
             for (uint i = 0; i < experts_per_thread; ++i) {
                 if (max_expert == i * WARP_SIZE + lane) {
-                    selection_probs[i] = -INFINITY;
+                    selected[i / selected_word_bits] |= 1u << (i % selected_word_bits);
                 }
             }
         }
