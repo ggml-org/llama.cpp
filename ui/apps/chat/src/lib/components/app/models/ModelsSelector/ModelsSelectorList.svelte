@@ -1,6 +1,6 @@
 <script lang="ts">
 	import ModelsSelectorDownloadItem from './ModelsSelectorDownloadItem.svelte';
-	import { DialogConfirmDownload } from '#lib/components/app/dialogs/index.ts';
+	import { DialogConfirmation, DialogConfirmDownload } from '#lib/components/app/dialogs/index.ts';
 	import {
 		GroupedList,
 		ModelAvatar,
@@ -11,7 +11,8 @@
 		LOCAL_BACKEND_ID,
 		MODEL_ROW_WINDOW,
 		SELECTOR_GROUP_STICKY_OFFSET,
-		SETTINGS_KEYS
+		SETTINGS_KEYS,
+		VOICE_DICTATION_SWITCH_TEXT
 	} from '#lib/constants/index.ts';
 	import { ModelDownloadConfirmAction } from '#lib/enums/index.ts';
 	import { modelsStore, settingsStore, voiceStore } from '#lib/stores/index.ts';
@@ -51,12 +52,17 @@
 		showOrgName = true
 	}: Props = $props();
 	let render = $derived(renderOption ?? defaultOption);
-	// a loaded model that only transcribes dictation is listed apart from the chat models;
-	// the conversation's own model stays with them, even when it also dictates
+	// a loaded model that only transcribes dictation hangs under the conversation's own model, whose
+	// microphone it serves; the conversation's model stays with the chat models, even when it dictates
 	const isDictationOnly = (item: ModelItem) =>
 		item.option.model === voiceStore.dictationModel && item.option.model !== currentModel;
 	let loadedForDictation = $derived(loaded.filter(isDictationOnly));
 	let loadedForChat = $derived(loaded.filter((item) => !isDictationOnly(item)));
+	// the models are paged in a window, so the parent row is not always on screen: without it the
+	// dictation model still hangs at the end of the section, rather than disappearing
+	let hasDictationParent = $derived(
+		loadedForChat.some((item) => item.option.model === currentModel)
+	);
 	// a large catalog mounts a window at a time: the sentinel at the end of the list
 	// grows the window when it scrolls into view
 	let visibleCount = $state(MODEL_ROW_WINDOW);
@@ -110,6 +116,22 @@
 		pendingCancel = repoWithTag;
 		cancelOpen = true;
 	}
+
+	// a model that only transcribes is not an ordinary pick: the conversation changes what it is
+	// for, so the branch asks first. The target stays while the dialog closes, so its copy holds.
+	let pendingDictation = $state<ModelItem | null>(null);
+	let dictationOpen = $state(false);
+
+	function requestDictationSwitch(item: ModelItem) {
+		pendingDictation = item;
+		dictationOpen = true;
+	}
+
+	function confirmDictationSwitch() {
+		dictationOpen = false;
+
+		if (pendingDictation) onSelect(pendingDictation.option.id);
+	}
 </script>
 
 {#snippet familyHeading({ group: family }: { group: ModelFamilyGroup<ModelItem> })}
@@ -155,6 +177,28 @@
 	{/if}
 {/snippet}
 
+{#snippet dictationBranch(item: ModelItem, hideOrgName: boolean)}
+	<!-- the model that transcribes for this conversation hangs off its model's row: it is there for
+	     the microphone rather than to chat with, and choosing it is asked about first -->
+	<div class="relative pl-5" data-slot="model-dictation-branch">
+		<span
+			aria-hidden="true"
+			class="absolute top-0 left-3 h-1/2 w-2 rounded-bl-md border-l border-b border-border/70"
+		></span>
+
+		<ModelsSelectorOption
+			{hideOrgName}
+			isFav={modelsStore.favoriteModelIds.has(item.option.model)}
+			isHighlighted={false}
+			isSelected={false}
+			onKeyDown={() => {}}
+			onMouseEnter={() => {}}
+			onSelect={() => requestDictationSwitch(item)}
+			option={item.option}
+		/>
+	</div>
+{/snippet}
+
 {#snippet defaultOption(item: ModelItem, hideOrgName: boolean)}
 	{@const { option } = item}
 	{@const isSelected = currentModel === option.model || activeId === option.id}
@@ -182,21 +226,17 @@
 	>
 		{#each loadedForChat as item (item.option.id)}
 			{@render render(item, !showOrgName)}
+
+			{#if item.option.model === currentModel && loadedForDictation.length > 0}
+				{#each loadedForDictation as child (child.option.id)}
+					{@render dictationBranch(child, !showOrgName)}
+				{/each}
+			{/if}
 		{/each}
 
-		{#if loadedForDictation.length > 0}
-			<!-- the model that transcribes dictation, apart from the ones to chat with -->
-			{#if loadedForChat.length > 0}
-				<p
-					class="m-0 px-2 pt-2 pb-1 text-label-sm text-muted-foreground/70 select-none"
-					data-slot="models-loaded-dictation-heading"
-				>
-					For dictation
-				</p>
-			{/if}
-
-			{#each loadedForDictation as item (item.option.id)}
-				{@render render(item, !showOrgName)}
+		{#if loadedForDictation.length > 0 && !hasDictationParent}
+			{#each loadedForDictation as child (child.option.id)}
+				{@render dictationBranch(child, !showOrgName)}
 			{/each}
 		{/if}
 	</ModelsSection>
@@ -247,6 +287,16 @@
 		{@render localRows()}
 	{/if}
 {/if}
+
+<DialogConfirmation
+	cancelText={VOICE_DICTATION_SWITCH_TEXT.CANCEL}
+	confirmText={VOICE_DICTATION_SWITCH_TEXT.CONFIRM}
+	description={VOICE_DICTATION_SWITCH_TEXT.BODY(pendingDictation?.option.model ?? '')}
+	onCancel={() => (dictationOpen = false)}
+	onConfirm={confirmDictationSwitch}
+	open={dictationOpen}
+	title={VOICE_DICTATION_SWITCH_TEXT.TITLE}
+/>
 
 <DialogConfirmDownload
 	action={ModelDownloadConfirmAction.CANCEL}

@@ -30,6 +30,18 @@ export const VOICE_SUGGESTION_TEXT = {
 	USE: 'Use for dictation'
 } as const;
 
+/**
+ * What switching the conversation to the model listed under it for dictation asks first: that
+ * model transcribes rather than chats, so the switch is more than another model pick.
+ */
+export const VOICE_DICTATION_SWITCH_TEXT = {
+	BODY: (model: string) =>
+		`${model} is listed for dictation. Switch to it as the main model and it will work as the conversation's voice model as well.`,
+	CANCEL: 'Keep the current model',
+	CONFIRM: 'Switch to it',
+	TITLE: 'Switch to this model?'
+} as const;
+
 /** The status of a server that has no such route for the model, e.g. a live-only model asked over HTTP. */
 export const VOICE_NOT_SUPPORTED_STATUS = 501;
 
