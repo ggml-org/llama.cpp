@@ -62,6 +62,7 @@ struct ggml_backend_vk_comm_context {
     vk_comm_sync                mode     = vk_comm_sync::host_bridge;
     size_t                      align    = 4096;
     size_t                      cap      = 0;
+    size_t                      prev     = 0;
     uint64_t                    round    = 0;
     ggml_context *              tctx     = nullptr;
     ggml_tensor *               slot     = nullptr;
@@ -93,8 +94,16 @@ static bool ggml_backend_vk_comm_ensure(ggml_backend_vk_comm_context * comm, siz
     if (comm->disabled) {
         return false;
     }
-    if (nbytes <= comm->cap) {
-        return true;
+    size_t cap = GGML_PAD(nbytes, comm->align);
+    // MoE alternates 1x residual and 8x expert all-reduces, so track both size classes and reuse the allocation
+    // while they fit within 2x; otherwise follow them, because importing a span much larger than the tensor is slow.
+    const size_t recent = std::max(cap, comm->prev);
+    comm->prev = cap;
+    if (cap <= comm->cap) {
+        if (2 * recent >= comm->cap) {
+            return true;
+        }
+        cap = recent;
     }
     auto fail = [comm]() {
         GGML_LOG_WARN("ggml_vulkan: shared host buffer allocation failed, using generic all-reduce\n");
@@ -106,8 +115,7 @@ static bool ggml_backend_vk_comm_ensure(ggml_backend_vk_comm_context * comm, siz
     }
     ggml_vk_comm_free_buffers(comm);
 
-    const size_t n   = comm->devs.size();
-    const size_t cap = GGML_PAD(nbytes, comm->align);
+    const size_t n = comm->devs.size();
     for (size_t i = 0; i < n; i++) {
         vk_comm_device & d = comm->devs[i];
         if (posix_memalign(&d.host_ptr, comm->align, 2 * cap) != 0) {
