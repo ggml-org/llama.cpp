@@ -23,6 +23,13 @@ export const VOICE_MODE_MESSAGE = {
 	voiceMessage: 'Send a voice message'
 } as const;
 
+/** The microphone's hover card while no model takes a recording but one could. */
+export const VOICE_SUGGESTION_TEXT = {
+	BODY: (model: string) => `${model} can transcribe what you say. Use it for dictation?`,
+	TITLE: 'Turn on voice input',
+	USE: 'Use for dictation'
+} as const;
+
 /** The status of a server that has no such route for the model, e.g. a live-only model asked over HTTP. */
 export const VOICE_NOT_SUPPORTED_STATUS = 501;
 

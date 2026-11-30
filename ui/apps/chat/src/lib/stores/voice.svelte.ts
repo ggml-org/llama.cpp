@@ -78,6 +78,25 @@ class VoiceStore {
 		});
 	});
 
+	/**
+	 * A model that could take dictation while none does: a speech-to-text model first, else a
+	 * chat model that hears. Null when the microphone already works or no model can hear.
+	 */
+	readonly suggestedDictationModel = $derived.by(() => {
+		void modelsStore.props.cacheVersion;
+
+		if (!serverStore.isRouterMode || this.dictationModel) return null;
+
+		const hearing = modelsStore.models.filter((option) => this.hasAudio(option.model));
+
+		return (
+			(
+				hearing.find((option) => this.roleOf(option.model) === VoiceModelRole.TRANSCRIPTION) ??
+				hearing[0]
+			)?.model ?? null
+		);
+	});
+
 	/** Whether a model has audio input, as far as its props say. */
 	hasAudio(model: string | null): boolean {
 		void modelsStore.props.cacheVersion;
