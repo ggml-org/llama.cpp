@@ -1212,6 +1212,18 @@ static void test_filters(testing & t) {
         "{\"a\": 1, \"b\": [1, 2]}"
     );
 
+    test_template(t, "tojson on undefined",
+        "{{ x | tojson }}",
+        json::object(),
+        "null"
+    );
+
+    test_template(t, "tojson on undefined after normalizing to none",
+        "{%- if not tools is defined %}{%- set tools = none %}{%- endif -%}{%- if tools is none -%}NO_TOOLS{%- else -%}TOOLS:{{- tools | tojson -}}{%- endif -%}",
+        json::object(),
+        "NO_TOOLS"
+    );
+
     test_template(t, "tojson indent=4",
         "{{ data|tojson(indent=4) }}",
         {{"data", {{"a", 1}, {"b", json::array({1, 2})}}}},
