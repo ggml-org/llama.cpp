@@ -266,6 +266,31 @@ static std::string json_ensure_ascii_preserving_format(const std::string & json_
 
 static std::string float_repr(double val);
 
+// many-to-one: true only if every string inside val is input; keys and other scalars are ignored
+static bool all_strings_are_input(const value & val, bool & has_string, int depth = 0) {
+    if (is_val<value_string>(val)) {
+        has_string = true;
+        return val->as_string().all_parts_are_input();
+    }
+    if (depth >= JINJA_RECURSIVE_LIMIT) {
+        return false;
+    }
+    if (is_val<value_array>(val)) {
+        for (const auto & item : val->as_array()) {
+            if (!all_strings_are_input(item, has_string, depth + 1)) {
+                return false;
+            }
+        }
+    } else if (is_val<value_object>(val)) {
+        for (const auto & pair : val->as_ordered_object()) {
+            if (!all_strings_are_input(pair.second, has_string, depth + 1)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 static value tojson(const func_args & args) {
     args.ensure_count(1, 5);
     value val_ascii      = args.get_kwarg_or_pos("ensure_ascii", 1);
@@ -290,7 +315,12 @@ static value tojson(const func_args & args) {
     if (ensure_ascii) {
         json_str = json_ensure_ascii_preserving_format(json_str);
     }
-    return mk_val<value_string>(json_str);
+    auto res = mk_val<value_string>(json_str);
+    bool has_string = false;
+    if (all_strings_are_input(args.get_pos(0), has_string) && has_string) {
+        res->mark_input();
+    }
+    return res;
 }
 
 static value & get_attribute(const value & val, const value & attr, value & default_val) {
@@ -827,18 +857,20 @@ const func_builtins & value_string_t::get_builtins() const {
                 throw raised_exception("empty separator");
             }
             int64_t maxsplit = (args.count() > 2) ? args.get_pos(2)->as_int() : -1;
+            const auto & input_str = cast_val<value_string>(val_input)->val_str;
+            auto mk_token = [&input_str](const std::string & token) {
+                auto res = mk_val<value_string>(token);
+                res->val_str.mark_input_based_on(input_str);
+                return res;
+            };
             auto result = mk_val<value_array>();
             size_t pos = 0;
-            std::string token;
             while ((pos = str.find(delim)) != std::string::npos && maxsplit != 0) {
-                token = str.substr(0, pos);
-                result->push_back(mk_val<value_string>(token));
+                result->push_back(mk_token(str.substr(0, pos)));
                 str.erase(0, pos + delim.length());
                 --maxsplit;
             }
-            auto res = mk_val<value_string>(str);
-            res->val_str.mark_input_based_on(cast_val<value_string>(args.get_pos(0))->val_str);
-            result->push_back(std::move(res));
+            result->push_back(mk_token(str));
             return result;
         }},
         {"rsplit", [](const func_args & args) -> value {
@@ -854,18 +886,20 @@ const func_builtins & value_string_t::get_builtins() const {
                 throw raised_exception("empty separator");
             }
             int64_t maxsplit = (args.count() > 2) ? args.get_pos(2)->as_int() : -1;
+            const auto & input_str = cast_val<value_string>(val_input)->val_str;
+            auto mk_token = [&input_str](const std::string & token) {
+                auto res = mk_val<value_string>(token);
+                res->val_str.mark_input_based_on(input_str);
+                return res;
+            };
             auto result = mk_val<value_array>();
             size_t pos = 0;
-            std::string token;
             while ((pos = str.rfind(delim)) != std::string::npos && maxsplit != 0) {
-                token = str.substr(pos + delim.length());
-                result->push_back(mk_val<value_string>(token));
+                result->push_back(mk_token(str.substr(pos + delim.length())));
                 str.erase(pos);
                 --maxsplit;
             }
-            auto res = mk_val<value_string>(str);
-            res->val_str.mark_input_based_on(cast_val<value_string>(args.get_pos(0))->val_str);
-            result->push_back(std::move(res));
+            result->push_back(mk_token(str));
             result->reverse();
             return result;
         }},
@@ -1198,6 +1232,7 @@ const func_builtins & value_array_t::get_builtins() const {
             const auto & arr = args.get_pos(0)->as_array();
             const std::string delim = val_delim->is_undefined() ? "" : val_delim->as_string().str();
             std::string result;
+            bool all_input = !arr.empty();
             for (size_t i = 0; i < arr.size(); ++i) {
                 value val_arr = arr[i];
                 if (!attribute->is_undefined()) {
@@ -1206,12 +1241,17 @@ const func_builtins & value_array_t::get_builtins() const {
                 if (!is_val<value_string>(val_arr) && !is_val<value_int>(val_arr) && !is_val<value_float>(val_arr)) {
                     throw raised_exception("join() can only join arrays of strings or numerics");
                 }
+                all_input = all_input && is_val<value_string>(val_arr) && val_arr->as_string().all_parts_are_input();
                 result += val_arr->as_string().str();
                 if (i < arr.size() - 1) {
                     result += delim;
                 }
             }
-            return mk_val<value_string>(result);
+            auto res = mk_val<value_string>(result);
+            if (all_input) {
+                res->mark_input();
+            }
+            return res;
         }},
         {"string", [](const func_args & args) -> value {
             args.ensure_vals<value_array>();

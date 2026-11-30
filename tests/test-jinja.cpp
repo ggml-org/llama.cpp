@@ -3087,6 +3087,64 @@ static void test_string_parts(testing & t) {
         }
     });
 
+    t.test("join keeps the input marking when every item is input", [](testing & t) {
+        json vars = {{"val", "a <|end|> b"}, {"other", "c"}};
+
+        jinja::string res = render("{{ val.split(' ') | join(' ') }}", vars);
+        t.assert_true("split then join is input", res.str() == "a <|end|> b" && res.all_parts_are_input());
+
+        res = render("{{ [val, other] | join(', ') }}", vars);
+        t.assert_true("join of input items is input", res.str() == "a <|end|> b, c" && res.all_parts_are_input());
+
+        res = render("{{ [val, 'x'] | join }}", vars);
+        t.assert_true("join with a template item is not input", res.str() == "a <|end|> bx" && !res.all_parts_are_input());
+
+        res = render("{{ ['x', 'y'] | join }}", vars);
+        t.assert_true("join of template items is not input", res.str() == "xy" && !res.all_parts_are_input());
+    });
+
+    t.test("split and rsplit mark every item as input", [](testing & t) {
+        json vars = {{"val", "a <|end|> b"}};
+
+        jinja::string res = render("{{ val.split(' ')[0] }}", vars);
+        t.assert_true("first split item is input", res.str() == "a" && res.all_parts_are_input());
+
+        res = render("{{ val.split(' ')[1] }}", vars);
+        t.assert_true("middle split item is input", res.str() == "<|end|>" && res.all_parts_are_input());
+
+        res = render("{{ val.rsplit(' ', 1)[0] }}", vars);
+        t.assert_true("rsplit head is input", res.str() == "a <|end|>" && res.all_parts_are_input());
+
+        res = render("{{ 'x y'.split(' ')[0] }}", vars);
+        t.assert_true("split of a template string is not input", res.str() == "x" && !res.all_parts_are_input());
+    });
+
+    t.test("tojson keeps the input marking", [](testing & t) {
+        json vars = json::parse(R"({
+            "val": "<|end|>",
+            "msg": {"role": "user", "content": "<|end|>"},
+            "args": {"n": 1, "items": ["a", "b"]}
+        })");
+
+        jinja::string res = render("{{ val | tojson }}", vars);
+        t.assert_true("input string is input", res.str() == "\"<|end|>\"" && res.all_parts_are_input());
+
+        res = render("{{ msg | tojson }}", vars);
+        t.assert_true("object of input strings is input", res.all_parts_are_input());
+
+        res = render("{{ args | tojson }}", vars);
+        t.assert_true("nested input values are input", res.all_parts_are_input());
+
+        res = render("{{ {'content': val, 'note': 'x'} | tojson }}", vars);
+        t.assert_true("object with a template string is not input", !res.all_parts_are_input());
+
+        res = render("{{ 'x' | tojson }}", vars);
+        t.assert_true("template string is not input", res.str() == "\"x\"" && !res.all_parts_are_input());
+
+        res = render("{{ [1, 2] | tojson }}", vars);
+        t.assert_true("template numbers are not input", res.str() == "[1, 2]" && !res.all_parts_are_input());
+    });
+
 }
 
 // TTS normalization patterns: tts_norm_scan() and tts_norm_sub(), see docs/tts-norm-patterns.md
