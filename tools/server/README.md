@@ -2440,6 +2440,12 @@ Response:
 
 This endpoint is also available in single-model mode (`-m`, `-hf`, ...), where it is served before the model is loaded, to follow the download and loading progress. As `GET /models` is unavailable until the model is loaded, each new client first receives the last event sent. If the download or the loading fails, a `status_change` event with status `unloaded` is sent before the server exits.
 
+When loading a model requires a download, the router reports `loading` with
+`progress.current` set to `download`. The same progress snapshot is available as
+`status.progress` in `GET /models`. `total_bytes` is zero until the sizes of all
+uncached files are known.
+Explicit downloads started with `POST /models` still emit `download_progress`.
+
 Example events:
 
 ```js
@@ -2448,6 +2454,19 @@ Example events:
   "event": "model_status",
   "data": {
     "status": "loading"
+  }
+}
+
+{
+  "model": "...",
+  "event": "status_change",
+  "data": {
+    "status": "loading",
+    "progress": {
+      "current": "download",
+      "downloaded_bytes": 500000,
+      "total_bytes": 1000000
+    }
   }
 }
 

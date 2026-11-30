@@ -1231,6 +1231,7 @@ void server_models::load(const std::string & name, const load_options & opts) {
     inst.meta.port        = common_http_get_free_port();
     inst.meta.status      = SERVER_MODEL_STATUS_LOADING;
     inst.meta.loaded_info = json{};
+    inst.meta.progress    = json{};
     inst.meta.last_used   = ggml_time_ms();
 
     if (inst.meta.port <= 0) {
@@ -1443,9 +1444,7 @@ void server_models::update_status(const std::string & name, const update_status_
                 }
             }
         }
-        if (!args.progress.is_null()) {
-            meta.progress = args.progress;
-        }
+        meta.progress = args.progress;
         switch (args.status) {
             case SERVER_MODEL_STATUS_LOADED:   sched->on_ready(lk, name, args.memory); break;
             case SERVER_MODEL_STATUS_SLEEPING: sched->on_sleeping(lk, name);           break;
@@ -2231,6 +2230,9 @@ void server_models_routes::init_routes() {
                 {"value",  server_model_status_to_string(meta.status)},
                 {"args",   meta.args},
             };
+            if (meta.status == SERVER_MODEL_STATUS_LOADING && !meta.progress.is_null()) {
+                status["progress"] = meta.progress;
+            }
             if (!meta.preset.name.empty()) {
                 common_preset preset_copy = meta.preset;
                 unset_reserved_args(preset_copy, false);
