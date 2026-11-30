@@ -2568,10 +2568,14 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
                 n_tasks = n_threads;
             } break;
         case GGML_OP_POOL_1D:
-        case GGML_OP_POOL_2D:
         case GGML_OP_POOL_2D_BACK:
             {
                 n_tasks = 1;
+            } break;
+        case GGML_OP_POOL_2D:
+            {
+                const int64_t n_rows = node->ne[1] * node->ne[2] * node->ne[3];
+                n_tasks = MIN(n_threads, (int) MAX(1, n_rows));
             } break;
         case GGML_OP_UPSCALE:
         case GGML_OP_PAD:

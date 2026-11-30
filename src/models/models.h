@@ -2315,7 +2315,8 @@ struct llama_model_maxwell_moe : public llama_model_base {
                 ggml_tensor * k,
                 ggml_tensor * v,
                 ggml_tensor * mask,
-                int64_t Gp, float kq_scale, int il) const;
+                int64_t Gp, float kq_scale, int il,
+                ggml_tensor * kv_rows = nullptr) const;
     };
 
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;

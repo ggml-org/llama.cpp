@@ -6,11 +6,34 @@
 // hyper-connection helpers (same math as DeepSeek-V4.1's mHC)
 // ---------------------------------------------------------------------------
 
+// tracks whether the graph was built in dense-prefix or sparse mode so crossing the
+// dense_prefix_tokens boundary always triggers a graph rebuild
+class llm_graph_input_maxwell_prefix : public llm_graph_input_i {
+public:
+    llm_graph_input_maxwell_prefix(int64_t dense_prefix, bool in_dense_prefix) :
+        dense_prefix(dense_prefix), in_dense_prefix(in_dense_prefix) {}
+
+    void set_input(const llama_ubatch *) override {}
+
+    bool can_reuse(const llm_graph_params & params) override {
+        int64_t pos_min = INT64_MAX;
+        if (params.ubatch.pos) {
+            for (uint32_t i = 0; i < params.ubatch.n_tokens; ++i) {
+                pos_min = std::min(pos_min, (int64_t) params.ubatch.pos[i]);
+            }
+        }
+        return (pos_min < dense_prefix) == in_dense_prefix;
+    }
+
+    int64_t dense_prefix;
+    bool    in_dense_prefix;
+};
+
 // per-graph MSA state: block selection happens in position space, K/V live in cell space
 class llm_graph_input_maxwell_msa : public llm_graph_input_i {
 public:
-    llm_graph_input_maxwell_msa(const llama_kv_cache_msa_context * mctx, int blk, int local, int prefix) :
-        mctx(mctx), blk(blk), local(local), prefix(prefix) {}
+    llm_graph_input_maxwell_msa(const llama_kv_cache_msa_context * mctx, int blk, int local, int prefix, bool decode, bool identity_pos) :
+        mctx(mctx), blk(blk), local(local), prefix(prefix), decode(decode), identity_pos(identity_pos) {}
 
     void set_input(const llama_ubatch * ubatch) override {
         if (pos_slot_i) { mctx->set_input_pos_slot(pos_slot_i, ubatch); }
@@ -42,19 +65,22 @@ public:
         const auto * mctx_new = static_cast<const llama_kv_cache_msa_context *>(params.mctx);
         this->mctx = mctx_new;
 
-        const int64_t n_ps = GGML_PAD((int64_t) mctx_new->get_n_pos(), blk);
-        const int64_t ns   = params.cparams.kv_unified ? 1 : params.ubatch.n_seqs_unq;
-        const bool decode  = params.ubatch.n_tokens == ns;
+        const int64_t n_ps       = GGML_PAD((int64_t) mctx_new->get_n_pos(), blk);
+        const int64_t ns         = params.cparams.kv_unified ? 1 : params.ubatch.n_seqs_unq;
+        const bool    decode_new = params.ubatch.n_tokens == ns;
+        const bool    ident_new  = decode_new && ns == 1 && mctx_new->is_pos_identity(&params.ubatch, n_ps);
 
         bool res = true;
         res &= bias->ne[0] * blk == n_ps;
         res &= bias->ne[1]       == params.ubatch.n_tokens;
         res &= pos_mask->ne[0] == n_ps;
         res &= pos_mask->ne[1] == params.ubatch.n_tokens;
-        res &= pos_slot_i->ne[0] == n_ps;
-        res &= pos_slot_i->ne[1] == ns;
-        res &= decode == (pos_slot_f != nullptr);
-        res &= decode == (cell_blk   == nullptr);
+        res &= decode_new == decode;
+        res &= ident_new  == identity_pos;
+        if (pos_slot_i) {
+            res &= pos_slot_i->ne[0] == n_ps;
+            res &= pos_slot_i->ne[1] == ns;
+        }
         if (pos_slot_f) {
             res &= pos_slot_f->ne[0] == n_ps;
             res &= pos_slot_f->ne[1] == ns;
@@ -68,15 +94,17 @@ public:
 
     ggml_tensor * bias       = nullptr; // F32 [nblk, n_tokens] forced-block bias
     ggml_tensor * pos_mask   = nullptr; // F32 [n_ps, n_tokens] 0/-inf visibility
-    ggml_tensor * pos_slot_i = nullptr; // I32 [n_ps, ns]       pos -> cell
-    ggml_tensor * pos_slot_f = nullptr; // F32 [n_ps, ns]       pos -> cell (decode)
+    ggml_tensor * pos_slot_i = nullptr; // I32 [n_ps, ns]       pos -> cell (when !identity_pos)
+    ggml_tensor * pos_slot_f = nullptr; // F32 [n_ps, ns]       pos -> cell (decode && !identity_pos)
     ggml_tensor * cell_blk   = nullptr; // I32 [n_kv, ns]       cell -> position block
 
     const llama_kv_cache_msa_context * mctx;
 
-    int blk;
-    int local;
-    int prefix;
+    int  blk;
+    int  local;
+    int  prefix;
+    bool decode;
+    bool identity_pos;
 };
 
 void llama_model_maxwell_moe::load_arch_hparams(llama_model_loader & ml) {
@@ -225,14 +253,15 @@ std::unique_ptr<llm_graph_context> llama_model_maxwell_moe::build_arch_graph(con
 
 ggml_tensor * llama_model_maxwell_moe::graph::build_attn_msa_fa(
         ggml_tensor * q_cur,   // [D, HQ, T]
-        ggml_tensor * k,       // [D, n_keys, 1, C]
-        ggml_tensor * v,       // [D, n_keys, 1, C]
+        ggml_tensor * k,       // [D, n_keys, 1, C] or [D, n_rows, 1, 1] when kv_rows != nullptr
+        ggml_tensor * v,       // [D, n_keys, 1, C] or [D, n_rows, 1, 1] when kv_rows != nullptr
         ggml_tensor * mask,    // [n_keys, R, 1, C] f16
-        int64_t Gp, float kq_scale, int il) const {
+        int64_t Gp, float kq_scale, int il,
+        ggml_tensor * kv_rows) const {
     const int64_t D  = q_cur->ne[0];
     const int64_t HQ = q_cur->ne[1];
     const int64_t T  = q_cur->ne[2];
-    const int64_t C  = k->ne[3];
+    const int64_t C  = kv_rows ? kv_rows->ne[1] : k->ne[3];
     const int64_t R  = HQ*T/(Gp*C);
     GGML_ASSERT(Gp*C*R == HQ*T);
     GGML_ASSERT(mask->type == GGML_TYPE_F16);
@@ -240,8 +269,12 @@ ggml_tensor * llama_model_maxwell_moe::graph::build_attn_msa_fa(
     ggml_tensor * q = ggml_reshape_4d(ctx0, q_cur, D, Gp, C, R);
     q = ggml_permute(ctx0, q, 0, 2, 3, 1);
 
-    ggml_tensor * o = ggml_flash_attn_ext(ctx0, q, k, v, mask, kq_scale,
-                                          hparams.f_max_alibi_bias, 0.0f);
+    ggml_tensor * o = kv_rows
+        ? ggml_flash_attn_ext_rows(ctx0, q, k, v, mask, kv_rows, kq_scale,
+                                   hparams.f_max_alibi_bias, 0.0f)
+        : ggml_flash_attn_ext(ctx0, q, k, v, mask, kq_scale,
+                              hparams.f_max_alibi_bias, 0.0f);
+    res->add_fused_node({kv_rows ? LLM_FUSED_OP_FLASH_ATTN_KV_ROWS : LLM_FUSED_OP_FLASH_ATTN, o, il});
     ggml_prec_set_acc(o, GGML_PREC_F32);
     cb(o, "msa_fattn", il);
 
@@ -300,12 +333,17 @@ llama_model_maxwell_moe::graph::graph(const llm_graph_params & params) : llm_gra
         ? static_cast<llm_graph_input_attn_kv *>(build_attn_inp_kv_msa(msa_available))
         : build_attn_inp_kv();
 
+    if (msa_available) {
+        res->add_input(std::make_unique<llm_graph_input_maxwell_prefix>(dense_prefix, in_dense_prefix));
+    }
+
     // hoisted per-graph MSA state
     llm_graph_input_maxwell_msa * msa = nullptr;
     ggml_tensor * msa_kqm = nullptr;
     ggml_tensor * msa_mf  = nullptr;
     int64_t n_kv = 0, n_ps = 0, nblk = 0, ns = 1, n_tps = 0;
     bool msa_decode = false;
+    bool msa_identity_pos = false;
     const int     blk    = (int) hparams.indexer_block_size;
     const int     local  = (int) hparams.indexer_local_blocks;
     const int     prefix = (int) hparams.indexer_prefix_blocks;
@@ -324,19 +362,25 @@ llama_model_maxwell_moe::graph::graph(const llm_graph_params & params) : llm_gra
         n_ps = GGML_PAD((int64_t) mctx_msa->get_n_pos(), blk);
         nblk = n_ps / blk;
         msa_decode = n_tps == 1;
+        msa_identity_pos = msa_decode && ns == 1 && mctx_msa->is_pos_identity(&params.ubatch, n_ps);
 
-        auto inp = std::make_unique<llm_graph_input_maxwell_msa>(mctx_msa, blk, local, prefix);
+        auto inp = std::make_unique<llm_graph_input_maxwell_msa>(mctx_msa, blk, local, prefix, msa_decode, msa_identity_pos);
 
         inp->bias = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, nblk, n_tokens);
         ggml_set_input(inp->bias);
         inp->pos_mask = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_ps, n_tokens);
         ggml_set_input(inp->pos_mask);
-        inp->pos_slot_i = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, n_ps, ns);
-        ggml_set_input(inp->pos_slot_i);
+
+        if (!msa_identity_pos) {
+            inp->pos_slot_i = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, n_ps, ns);
+            ggml_set_input(inp->pos_slot_i);
+        }
 
         if (msa_decode) {
-            inp->pos_slot_f = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_ps, ns);
-            ggml_set_input(inp->pos_slot_f);
+            if (!msa_identity_pos) {
+                inp->pos_slot_f = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_ps, ns);
+                ggml_set_input(inp->pos_slot_f);
+            }
         } else {
             inp->cell_blk = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, n_kv, ns);
             ggml_set_input(inp->cell_blk);
@@ -432,12 +476,19 @@ llama_model_maxwell_moe::graph::graph(const llm_graph_params & params) : llm_gra
                     const int K = std::min<int>((int) (prefix + local + hparams.indexer_top_k), (int) nblk);
 
                     if (msa_decode) {
-                        ggml_tensor * ik3 = ggml_view_3d(ctx0, ik_kv, n_idx_dim, n_kv, ns,
-                                ik_kv->nb[2], ik_kv->nb[3], 0);
-                        ggml_tensor * ikp = ggml_get_rows(ctx0, ik3, msa->pos_slot_i);
                         ggml_tensor * iq4 = ggml_reshape_4d(ctx0, iq, n_idx_dim, Hd, 1, ns);
-                        ggml_tensor * sc  = ggml_mul_mat(ctx0,
-                                ggml_reshape_4d(ctx0, ikp, n_idx_dim, n_ps, 1, ns), iq4);
+                        ggml_tensor * ik_mat = nullptr;
+                        if (msa_identity_pos) {
+                            // cells sit at cell_idx == pos: multiply ik_kv directly in its compact KV type
+                            ik_mat = ggml_view_4d(ctx0, ik_kv, n_idx_dim, n_ps, 1, ns,
+                                    ik_kv->nb[2], ik_kv->nb[3], ik_kv->nb[3], 0);
+                        } else {
+                            ggml_tensor * ik3 = ggml_view_3d(ctx0, ik_kv, n_idx_dim, n_kv, ns,
+                                    ik_kv->nb[2], ik_kv->nb[3], 0);
+                            ggml_tensor * ikp = ggml_get_rows(ctx0, ik3, msa->pos_slot_i);
+                            ik_mat = ggml_reshape_4d(ctx0, ikp, n_idx_dim, n_ps, 1, ns);
+                        }
+                        ggml_tensor * sc  = ggml_mul_mat(ctx0, ik_mat, iq4);
                         ggml_prec_set_acc(sc, GGML_PREC_F32);
                         sc = ggml_add_inplace(ctx0, sc,
                                 ggml_reshape_4d(ctx0, msa->pos_mask, n_ps, 1, 1, ns));
@@ -454,9 +505,14 @@ llama_model_maxwell_moe::graph::graph(const llm_graph_params & params) : llm_gra
                         ggml_tensor * tokj = ggml_cast(ctx0,
                                 ggml_reshape_2d(ctx0, tj, (int64_t) blk*K*Hd, ns), GGML_TYPE_I32);
 
-                        ggml_tensor * cs = ggml_get_rows(ctx0,
-                                ggml_reshape_3d(ctx0, msa->pos_slot_f, 1, n_ps, ns), tokj);
-                        cs = ggml_reshape_4d(ctx0, cs, blk, K, Hd, ns);
+                        ggml_tensor * cs = nullptr;
+                        if (msa_identity_pos) {
+                            cs = tj;
+                        } else {
+                            cs = ggml_get_rows(ctx0,
+                                    ggml_reshape_3d(ctx0, msa->pos_slot_f, 1, n_ps, ns), tokj);
+                            cs = ggml_reshape_4d(ctx0, cs, blk, K, Hd, ns);
+                        }
 
                         ggml_tensor * tr = ggml_add(ctx0,
                                 ggml_scale(ctx0, cs, (float) HKV),
@@ -464,24 +520,38 @@ llama_model_maxwell_moe::graph::graph(const llm_graph_params & params) : llm_gra
                         ggml_tensor * tokr = ggml_cast(ctx0,
                                 ggml_reshape_2d(ctx0, tr, (int64_t) blk*K*Hd, ns), GGML_TYPE_I32);
 
-                        ggml_tensor * k3 = ggml_view_3d(ctx0, k, D, HKV*n_kv, ns, k->nb[1], k->nb[3], 0);
-                        ggml_tensor * v3 = ggml_view_3d(ctx0, v, D, HKV*n_kv, ns, v->nb[1], v->nb[3], 0);
                         ggml_tensor * mp = ggml_reshape_3d(ctx0, msa->pos_mask, 1, n_ps, ns);
-
-                        ggml_tensor * kg = ggml_get_rows(ctx0, k3, tokr);
-                        ggml_tensor * vg = ggml_get_rows(ctx0, v3, tokr);
                         ggml_tensor * mg = ggml_get_rows(ctx0, mp, tokj);
-
-                        const ggml_type kt = ggml_is_quantized(k->type) ? GGML_TYPE_F16 : k->type;
-                        const ggml_type vt = ggml_is_quantized(v->type) ? GGML_TYPE_F16 : v->type;
-                        ggml_tensor * kfa = ggml_reshape_4d(ctx0, kg, D, (int64_t) blk*K, 1, Hd*ns);
-                        ggml_tensor * vfa = ggml_reshape_4d(ctx0, vg, D, (int64_t) blk*K, 1, Hd*ns);
-                        if (kfa->type != kt) { kfa = ggml_cast(ctx0, kfa, kt); }
-                        if (vfa->type != vt) { vfa = ggml_cast(ctx0, vfa, vt); }
                         ggml_tensor * mfa = ggml_cast(ctx0,
                                 ggml_reshape_4d(ctx0, mg, (int64_t) blk*K, 1, 1, Hd*ns), GGML_TYPE_F16);
 
-                        cur = build_attn_msa_fa(Qcur, kfa, vfa, mfa, Gp, kq_scale, il);
+                        if (cparams.fused_kv_rows && ns == 1) {
+                            // read K/V directly from the cache through kv_rows without materializing F32 gathers
+                            const size_t kv_plane_k = k->nb[1] * (size_t) (HKV * n_kv);
+                            const size_t kv_plane_v = v->nb[1] * (size_t) (HKV * n_kv);
+                            ggml_tensor * k_rows = ggml_view_4d(ctx0, k, D, HKV*n_kv, 1, 1,
+                                    k->nb[1], kv_plane_k, kv_plane_k, 0);
+                            ggml_tensor * v_rows = ggml_view_4d(ctx0, v, D, HKV*n_kv, 1, 1,
+                                    v->nb[1], kv_plane_v, kv_plane_v, 0);
+                            ggml_tensor * kv_rows = ggml_reshape_2d(ctx0, tokr, (int64_t) blk*K, Hd);
+
+                            cur = build_attn_msa_fa(Qcur, k_rows, v_rows, mfa, Gp, kq_scale, il, kv_rows);
+                        } else {
+                            ggml_tensor * k3 = ggml_view_3d(ctx0, k, D, HKV*n_kv, ns, k->nb[1], k->nb[3], 0);
+                            ggml_tensor * v3 = ggml_view_3d(ctx0, v, D, HKV*n_kv, ns, v->nb[1], v->nb[3], 0);
+
+                            ggml_tensor * kg = ggml_get_rows(ctx0, k3, tokr);
+                            ggml_tensor * vg = ggml_get_rows(ctx0, v3, tokr);
+
+                            const ggml_type kt = ggml_is_quantized(k->type) ? GGML_TYPE_F16 : k->type;
+                            const ggml_type vt = ggml_is_quantized(v->type) ? GGML_TYPE_F16 : v->type;
+                            ggml_tensor * kfa = ggml_reshape_4d(ctx0, kg, D, (int64_t) blk*K, 1, Hd*ns);
+                            ggml_tensor * vfa = ggml_reshape_4d(ctx0, vg, D, (int64_t) blk*K, 1, Hd*ns);
+                            if (kfa->type != kt) { kfa = ggml_cast(ctx0, kfa, kt); }
+                            if (vfa->type != vt) { vfa = ggml_cast(ctx0, vfa, vt); }
+
+                            cur = build_attn_msa_fa(Qcur, kfa, vfa, mfa, Gp, kq_scale, il);
+                        }
                     } else {
                         // batch: per-stream loop (mask based selection)
                         std::vector<ggml_tensor *> outs(ns);
