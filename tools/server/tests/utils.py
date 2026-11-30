@@ -120,6 +120,7 @@ class ServerProcess:
     reasoning: Literal['on', 'off', 'auto'] | None = None
     chat_template: str | None = None
     chat_template_file: str | None = None
+    json_schema: str | None = None
     server_path: str | None = None
     mmproj_url: str | None = None
     no_mmproj: bool | None = None
@@ -141,6 +142,7 @@ class ServerProcess:
     mcp_servers_json: str | None = None
     cors_origins: str | None = None
     llama_cache: str | None = None
+    share_console: bool = False  # Windows: console control events only reach a server on the console of the tests
 
     # session variables
     process: subprocess.Popen | None = None
@@ -299,6 +301,8 @@ class ServerProcess:
             server_args.extend(["--chat-template", self.chat_template])
         if self.chat_template_file:
             server_args.extend(["--chat-template-file", self.chat_template_file])
+        if self.json_schema:
+            server_args.extend(["--json-schema", self.json_schema])
         if self.mmproj_url:
             server_args.extend(["--mmproj-url", self.mmproj_url])
         if self.no_mmproj:
@@ -340,9 +344,10 @@ class ServerProcess:
 
         flags = 0
         if "nt" == os.name:
-            flags |= subprocess.DETACHED_PROCESS
             flags |= subprocess.CREATE_NEW_PROCESS_GROUP
-            flags |= subprocess.CREATE_NO_WINDOW
+            if not self.share_console:
+                flags |= subprocess.DETACHED_PROCESS
+                flags |= subprocess.CREATE_NO_WINDOW
 
         if self.log_path:
             self._log = open(self.log_path, "w")
@@ -566,6 +571,24 @@ class ServerProcess:
 
 server_instances: Set[ServerProcess] = set()
 
+# tiny decision models for the /v1/systemone tests, by decision type, see ServerPreset.tinydecision()
+TINY_DECISION_MODELS = {
+    "lfm3-d1":                 "ggml-org-dev/tiny-d1-2B-for-testing-GGUF:Q4_0",
+    "lfm3-d1-omni":            "ggml-org-dev/tiny-d1-Omni-2B-for-testing-GGUF:Q4_0",
+    "lfm2-d1":                 "ggml-org-dev/tiny-d1-3B-for-testing-GGUF:Q4_0",
+    "lfm2-d1-omni":            "ggml-org-dev/tiny-d1-omni-600M-for-testing-GGUF:Q4_0",
+    "lev":                     "ggml-org-dev/tiny-lev-for-testing-GGUF:Q4_0",
+    "kev":                     "ggml-org-dev/tiny-kev-4b-for-testing-GGUF:Q4_0",
+    "nimble":                  "ggml-org-dev/tiny-Bespoke-Nimble-9B-v3-for-testing-GGUF:Q4_0",
+    "pplx-decider":            "ggml-org-dev/tiny-pplx-decider-v1-27b-for-testing-GGUF:Q4_0",
+    "vllm-d3":                 "ggml-org-dev/tiny-d3-nano-for-testing-GGUF:Q4_0",
+    "h2o-lightning":           "ggml-org-dev/tiny-h2o-lightning-4b-for-testing-GGUF:Q4_0",
+    "vllm-decision2":          "ggml-org-dev/tiny-Decision-2.0-Kai-0.6B-for-testing-GGUF:Q4_0",
+    "granite-switch":          "ggml-org-dev/tiny-granite-switch-4.1-8b-for-testing-GGUF:Q4_0",
+    "clef":                    "ggml-org-dev/tiny-clef-for-testing-GGUF:Q4_0",
+    "openbmb-minicpm-ocr-jev": "ggml-org-dev/tiny-MiniCPM-OCR-Jev-for-testing-GGUF:Q4_0",
+}
+
 
 class ServerPreset:
     @staticmethod
@@ -574,8 +597,9 @@ class ServerPreset:
         servers: List[ServerProcess] = [
             method()
             for name, method in ServerPreset.__dict__.items()
-            if callable(method) and name != "load_all"
+            if callable(method) and name not in ("load_all", "tinydecision")
         ]
+        servers += [ServerPreset.tinydecision(decision_type) for decision_type in TINY_DECISION_MODELS]
         for server in servers:
             server.offline = False
             server.start()
@@ -702,6 +726,21 @@ class ServerPreset:
         return server
 
     @staticmethod
+    def tinydecision(decision_type: str) -> ServerProcess:
+        server = ServerProcess()
+        server.offline = True # will be downloaded by load_all()
+        # mmproj is already provided by HF registry API
+        server.model_hf_file = None
+        server.model_hf_repo = TINY_DECISION_MODELS[decision_type]
+        server.n_ctx = 4096
+        # non-causal models: the whole prompt must fit in one ubatch
+        server.n_batch = 1024
+        server.n_ubatch = 1024
+        server.n_slots = 2
+        server.seed = 42
+        return server
+
+    @staticmethod
     def tinygemma3() -> ServerProcess:
         server = ServerProcess()
         server.offline = True # will be downloaded by load_all()
@@ -757,6 +796,23 @@ class ServerPreset:
         server.n_ctx = 1024
         server.n_batch = 512
         server.n_slots = 1
+        server.seed = 42
+        return server
+
+    @staticmethod
+    def small_test() -> ServerProcess:
+        # ~95M Qwen3.5 based VLM with MTP head: chat, tool calling, OCR and draft-mtp in one fixture
+        server = ServerProcess()
+        server.offline = True # will be downloaded by load_all()
+        # mmproj is already provided by HF registry API
+        server.model_hf_file = None
+        server.model_hf_repo = "ggml-org-dev/small-test:F16"
+        server.model_alias = "small-test"
+        server.jinja = True
+        server.n_ctx = 8192
+        server.n_batch = 2048
+        server.n_slots = 2
+        server.n_predict = 512
         server.seed = 42
         return server
 
@@ -866,6 +922,11 @@ def get_lan_ip(server: ServerProcess) -> str | None:
 
 def is_slow_test_allowed():
     return os.environ.get("SLOW_TESTS") == "1" or os.environ.get("SLOW_TESTS") == "ON"
+
+
+# [TAG_MTMD_NO_REALLOC] TODO @ngxson : remove when mtmd side is fixed
+def is_no_realloc():
+    return os.environ.get("GGML_SCHED_NO_REALLOC") in ("1", "ON") or os.environ.get("GGML_SCHED_DEBUG_REALLOC", "0") != "0"
 
 
 def make_pcm16(seconds: float = 1.0, rate: int = 16000, freq: float = 440.0) -> bytes:
