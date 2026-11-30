@@ -227,8 +227,7 @@ struct subprocess_job_result {
     int  exit_code = -1;
 };
 
-// runs args as a job, a process group on POSIX and a Job Object on Windows, killed with everything it started
-// once the command exits, times out, or sink or should_stop asks to stop, so a job leaves nothing running
+// runs args as a job (process group on POSIX, Job Object on Windows), killed with everything it started once it exits, times out, or sink or should_stop asks to stop
 // sink takes the output as it arrives, false stops the job; a timeout_secs of 0 or less means no deadline
 // combine_stderr=false when the raw stdout bytes must not be tainted by stderr, e.g. reading file contents
 static subprocess_job_result run_job(
@@ -1657,9 +1656,8 @@ struct server_tool_grep_search : server_tool {
 };
 
 //
-// tasks: every exec_shell_command runs as a task of the registry, attached to the call that waits for it
-// a detached task outlives its call, owned by a conversation, until it exits or is stopped: started with background = true,
-// moved there while it runs, or on its timeout when detach_on_timeout is set
+// tasks: every exec_shell_command runs as a task, attached to the call that waits for it
+// a detached task outlives its call, owned by a conversation: started with background = true, moved there while it runs, or on its timeout with detach_on_timeout
 // everything still running is stopped when the server exits
 //
 
@@ -1670,19 +1668,19 @@ static constexpr size_t SERVER_TOOL_TASKS_MAX             = 32;         // detac
 static constexpr int    SERVER_TOOL_TASK_OUTPUT_EVENT_MS  = 500;        // at most one output event per task in this time
 static constexpr int    SERVER_TOOL_TASK_FIRST_OUTPUT_MS  = 1000;       // output a background start waits for, so early errors show
 
-enum class tools_task_status {
-    running,
-    exited,
-    stopped,
+enum tools_task_status {
+    TOOLS_TASK_STATUS_RUNNING,
+    TOOLS_TASK_STATUS_EXITED,
+    TOOLS_TASK_STATUS_STOPPED,
 };
 
-static const char * tools_task_status_name(tools_task_status status) {
+static std::string tools_task_status_to_string(tools_task_status status) {
     switch (status) {
-        case tools_task_status::running: return "running";
-        case tools_task_status::exited:  return "exited";
-        case tools_task_status::stopped: return "stopped";
+        case TOOLS_TASK_STATUS_RUNNING: return "running";
+        case TOOLS_TASK_STATUS_EXITED:  return "exited";
+        case TOOLS_TASK_STATUS_STOPPED: return "stopped";
+        default:                        return "unknown";
     }
-    return "unknown";
 }
 
 static int64_t tools_task_now_ms() {
@@ -1708,7 +1706,7 @@ struct tools_task {
 
     // under tools_tasks::mutex
     bool              timed_out    = false;
-    tools_task_status status       = tools_task_status::running;
+    tools_task_status status       = TOOLS_TASK_STATUS_RUNNING;
     int               exit_code    = -1;
     size_t            model_offset = 0; // output the model has already read
 
@@ -1721,10 +1719,10 @@ struct tools_task {
             {"cwd",         cwd},
             {"notify",      notify},
             {"started_at",  started_at},
-            {"status",      tools_task_status_name(status)},
+            {"status",      tools_task_status_to_string(status)},
             {"offset",      output.total_size()},
         };
-        if (status != tools_task_status::running) {
+        if (status != TOOLS_TASK_STATUS_RUNNING) {
             j["exit_code"] = exit_code;
         }
         if (timed_out) {
@@ -1831,7 +1829,7 @@ struct tools_tasks {
                 reason = "a background task belongs to a conversation: the client must send the X-Conversation-Id header";
                 return false;
             }
-            if (task.status != tools_task_status::running) {
+            if (task.status != TOOLS_TASK_STATUS_RUNNING) {
                 reason = "the command already finished";
                 return false;
             }
@@ -1943,7 +1941,7 @@ private:
                 continue;
             }
             detached++;
-            if (t->conv_id == conv_id && t->status == tools_task_status::running) {
+            if (t->conv_id == conv_id && t->status == TOOLS_TASK_STATUS_RUNNING) {
                 running_in_conv++;
             }
         }
@@ -1954,7 +1952,7 @@ private:
             return nullptr;
         }
         auto it = std::find_if(tasks.begin(), tasks.end(), [](const tools_task_ptr & t) {
-            return !t->attached && t->status != tools_task_status::running;
+            return !t->attached && t->status != TOOLS_TASK_STATUS_RUNNING;
         });
         if (it == tasks.end()) {
             throw std::runtime_error(string_format("the server already runs %zu background tasks", SERVER_TOOL_TASKS_MAX));
@@ -2020,7 +2018,7 @@ private:
         bool attached;
         {
             std::lock_guard<std::mutex> lock(mutex);
-            task.status    = task.timed_out || !task.stop ? tools_task_status::exited : tools_task_status::stopped;
+            task.status    = task.timed_out || !task.stop ? TOOLS_TASK_STATUS_EXITED : TOOLS_TASK_STATUS_STOPPED;
             task.exit_code = job.exit_code;
             attached       = task.attached;
         }

@@ -264,6 +264,22 @@ or, if `invoke()` threw:
 
 There is no `[DONE]` sentinel (unlike `/chat/completions`), the stream ends after the `done`
 
+**Background tasks**
+
+`exec_shell_command` runs every command as a task. With an `X-Conversation-Id` header, set by the client and never by the model, a task can move to the background: owned by that conversation, it keeps running after its call returns. Without the header, commands run and block as before.
+
+- `params.background: true` starts the command in the background, the call returns after about 1 s with the first output and a `task_id`
+- `params.detach_on_timeout: true` moves the command to the background when it reaches its timeout, instead of killing it
+- with `stream: true`, the first event carries the id of the command: `{"chunk": "", "exec_id": 3}`
+
+Routes, all scoped to the conversation the request names:
+- `POST /tools/tasks` with `{"conv_id": "c", "from_exec_id": 3}`: move a running command to the background, its call returns at once and the task keeps the same id
+- `GET /tools/tasks/events?conv_ids=a,b`: SSE, a `snapshot` of the background tasks of these conversations, then `task_started`, `task_output` (`id` and `offset`, at most one every 500 ms per task) and `task_exited`
+- `GET /tools/tasks/output?conv_id=c&id=3&from=0`: the task, its `output` since `from`, `next` for the next read, and `skipped` when older output was dropped (256 KB kept per task)
+- `DELETE /tools/tasks?conv_id=c&id=3`: stop a task and everything it started
+
+The model gets the `background_task` tool (`list`, `output`, `stop`) for the tasks of its conversation. Everything still running is stopped when the server exits.
+
 ### Router mode: how child <--> router communicates
 
 Upon spawning a new child process using `subprocess`, both child and router listen to the stdout/stderr (combined)
