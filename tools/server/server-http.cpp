@@ -443,7 +443,16 @@ bool server_http_context::init_listener(const common_params & params) {
         } else if (params.cors_origins == "localhost") {
             // special case: same-origin only, no CORS header needed
         } else {
-            res.set_header("Access-Control-Allow-Origin", params.cors_origins);
+            // a list of origins: the header takes one origin, never the list, so the request's
+            // own origin is echoed back when it is one of them, and left out otherwise
+            const std::string origin = req.get_header_value("Origin");
+            for (const auto & allowed : string_split<std::string>(params.cors_origins, ',')) {
+                if (!origin.empty() && string_strip(allowed) == origin) {
+                    res.set_header("Access-Control-Allow-Origin", origin);
+                    res.set_header("Vary", "Origin");
+                    break;
+                }
+            }
         }
         // If this is OPTIONS request, skip validation because browsers don't include Authorization header
         if (req.method == "OPTIONS") {
