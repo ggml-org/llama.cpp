@@ -108,24 +108,29 @@ static inline uint32_t htp_int_hmx_min_k(int wtype) {
 
 // Op-specific struct for precomputed matmul params
 struct htp_mm_kernel_params {
+    // Kernel selection and mode variants
     uint8_t  kernel_type;        // enum htp_mm_kernel_type
     uint8_t  pipeline;           // 1 = pipelined execution, 0 = standard
-    uint8_t  n_hmx;              // 1 = use HMX, 0 = use HVX
-    uint8_t  n_hvx;              // Number of HVX threads
-
-    uint8_t  n_act_hvx;          // Number of HVX for activation preparation
-    uint8_t  n_prefetch;         // Prefetch lookahead buffers/rows in VTCM
-    uint8_t  n_weights;          // Number of weights for fused NX
+    uint8_t  hadamard;           // 1 = online block-32 FWHT rotation along K
     uint8_t  glu_op;             // HTP_OP_GLU_* for fused MUL_MAT_NX_GLU (0 if none)
 
-    int32_t  m_chunk;            // Row chunk size (M chunk)
-    int32_t  n_chunk;            // Col chunk size (N chunk)
-    int32_t  tile_size;          // Weight tile size
-    int32_t  aligned_tile_size;  // Aligned weight tile size (padded to 128)
-    int32_t  act_row_size;       // Row size for activation scratchpad
-    int32_t  vtcm_size;          // Total required scratchpad size in VTCM
-    int32_t  vtcm_bias_size;     // bias scratchpad size in VTCM (fused only)
-    int32_t  hmx_n_groups;       // Number of K superblocks for INT HMX kernels (1 for FP16)
+    // Execution resources and fusion counts
+    uint8_t  n_hmx;              // 1 = use HMX, 0 = use HVX
+    uint8_t  n_hvx;              // Number of HVX threads
+    uint8_t  n_act_hvx;          // Number of HVX threads for activation preparation
+    uint8_t  n_prefetch;         // Prefetch lookahead buffers/rows in VTCM
+    uint8_t  n_weights;          // Number of weights for fused NX
+    uint8_t  _pad[3];
+
+    // Tiling and VTCM layout
+    uint32_t m_chunk;            // Row chunk size (M chunk)
+    uint32_t n_chunk;            // Col chunk size (N chunk)
+    uint32_t tile_size;          // Weight tile size
+    uint32_t aligned_tile_size;  // Aligned weight tile size (padded to 128)
+    uint32_t act_row_size;       // Row size for activation scratchpad
+    uint32_t vtcm_size;          // Total required scratchpad size in VTCM
+    uint32_t vtcm_bias_size;     // Bias scratchpad size in VTCM (fused only)
+    uint32_t hmx_n_groups;       // Number of K superblocks for W8A8 HMX kernels (1 for FP16)
 
     // Precomputed division values
     struct fastdiv_values div_ne12_ne1;

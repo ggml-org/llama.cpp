@@ -30,7 +30,7 @@
 
 #include "flash-attn-ops.h"
 #include "hvx-fa-kernels.h"
-#include "hmx-fa-kernels.h"
+#include "hmx-fa-fp16-kernels.h"
 #include "hmx-fa-w8a8-kernels.h"
 
 // Must be multiple of 32

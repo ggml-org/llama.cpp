@@ -1326,7 +1326,7 @@ static void transfer_activation_row_pair_fp32_to_fp16(
 }
 
 // F16-input variant of transfer_activation_row_pair_fp32_to_fp16, for F16 activation
-// (src1). Same shape as the F16 Q-prep in hmx-fa-kernels.h: one 128-byte load carries 64 f16
+// (src1). Same shape as the F16 Q-prep in hmx-fa-fp16-kernels.h: one 128-byte load carries 64 f16
 // = two tile columns, and Q6_W_vshuff_VVR interleaves the two rows straight into the HMX tile
 // layout, so no F32 round-trip is needed. Rows are only 64-byte aligned when k_block is an odd
 // multiple of the tile width, hence the unaligned load type.

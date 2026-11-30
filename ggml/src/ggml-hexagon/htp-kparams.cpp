@@ -836,6 +836,7 @@ static bool htp_kparams_solve_hmx_mm(
     kparams->div_n_k_tiles      = init_fastdiv_values(n_k_tiles);
     kparams->vtcm_bias_size     = (int32_t) bias_size;
     kparams->kernel_type        = kernel_type;
+    kparams->hadamard           = (htp_mm_kernel_is_hmx_w8a8(kernel_type) && opt_mm_fwht != 0) ? 1 : 0;
     return true;
 }
 

@@ -179,8 +179,8 @@ static inline void hvx_mm_iq2xxs_lut_init(uint8_t * restrict base, const struct 
 // hvx kernels first: the HMX Q6_K dequantizer reuses unpack_q6_k_group from there
 #include "hvx-mm-kernels-tiled.h"
 #include "hvx-mm-kernels-float.h"
-#include "hmx-mm-kernels-tiled-fp.h"
-#include "hmx-mm-kernels-tiled-int.h"
+#include "hmx-mm-fp16-kernels.h"
+#include "hmx-mm-w8a8-kernels.h"
 
 struct htp_mm_context {
     const char * type;
@@ -415,20 +415,21 @@ static void hvx_mv_2d_tiled(const htp_thread_t * th, unsigned int nth, unsigned 
         }
     }
 
-    int copy_cnt = (int)MIN(src0_end_row, ne0) - (int)src0_start_row;
-    if (copy_cnt > 0) {
+    const uint32_t end_row = (uint32_t) MIN(src0_end_row, ne0);
+    if (end_row > src0_start_row) {
+        const uint32_t copy_cnt = end_row - src0_start_row;
         htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, ct_end);
         const hvx_tiled_store_row_fn_t store_row = mmctx->store_row;
         const uint8_t * bias_in = bias ? (mmctx->vtcm_bias + (size_t) src0_start_row * bias_elem_size) : NULL;
         if (bias_in) {
-            for (int c = 0; c < copy_cnt; c += 32) {
-                const uint32_t valid_c = (uint32_t) MIN(32, copy_cnt - c);
+            for (uint32_t c = 0; c < copy_cnt; c += 32) {
+                const uint32_t valid_c = MIN(32u, copy_cnt - c);
                 HVX_Vector v_sum = *(const HVX_UVector *) (tmp + c);
                 store_row(vtcm_dst_ptr + (size_t) c * dst_elem_size, valid_c, v_sum, bias_in + (size_t) c * bias_elem_size);
             }
         } else if (dst_elem_size != sizeof(float)) {
-            for (int c = 0; c < copy_cnt; c += 32) {
-                const uint32_t valid_c = (uint32_t) MIN(32, copy_cnt - c);
+            for (uint32_t c = 0; c < copy_cnt; c += 32) {
+                const uint32_t valid_c = MIN(32u, copy_cnt - c);
                 HVX_Vector v_sum = *(const HVX_UVector *) (tmp + c);
                 store_row(vtcm_dst_ptr + (size_t) c * dst_elem_size, valid_c, v_sum, NULL);
             }
@@ -1221,20 +1222,20 @@ static void hvx_mv_2d_flat(const htp_thread_t * th, unsigned int nth, unsigned i
         htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, ir0);
     }
 
-    int copy_cnt = src0_end_row - src0_start_row;
-    if (copy_cnt > 0) {
+    if (src0_end_row > src0_start_row) {
+        const uint32_t copy_cnt = src0_end_row - src0_start_row;
         htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, src0_end_row);
         const hvx_tiled_store_row_fn_t store_row = mmctx->store_row;
         const uint8_t * bias_in = bias ? (mmctx->vtcm_bias + (size_t) src0_start_row * bias_elem_size) : NULL;
         if (bias_in) {
-            for (int c = 0; c < copy_cnt; c += 32) {
-                const uint32_t valid_c = (uint32_t) MIN(32, copy_cnt - c);
+            for (uint32_t c = 0; c < copy_cnt; c += 32) {
+                const uint32_t valid_c = MIN(32u, copy_cnt - c);
                 HVX_Vector v_sum = *(const HVX_UVector *) (tmp + c);
                 store_row(vtcm_dst_ptr + (size_t) c * dst_elem_size, valid_c, v_sum, bias_in + (size_t) c * bias_elem_size);
             }
         } else if (dst_elem_size != sizeof(float)) {
-            for (int c = 0; c < copy_cnt; c += 32) {
-                const uint32_t valid_c = (uint32_t) MIN(32, copy_cnt - c);
+            for (uint32_t c = 0; c < copy_cnt; c += 32) {
+                const uint32_t valid_c = MIN(32u, copy_cnt - c);
                 HVX_Vector v_sum = *(const HVX_UVector *) (tmp + c);
                 store_row(vtcm_dst_ptr + (size_t) c * dst_elem_size, valid_c, v_sum, NULL);
             }
@@ -2883,13 +2884,33 @@ static void rescale_int_weight_worker_loop(const htp_thread_t * th, unsigned int
     int_weight_rescale_state_t * state = (int_weight_rescale_state_t *) data;
     struct htp_thread_trace * tr = th->trace;
     htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_W_DEQUANT, i);
-    for (unsigned int task_id = i; task_id < state->n_tasks; task_id += n) {
-        uint32_t start = task_id * state->n_units_per_task;
-        if (start >= state->n_tot_units) {
-            break;
+    const uint32_t n_tasks     = state->n_tasks;
+    const uint32_t n_tot_units = state->n_tot_units;
+    const uint32_t n_groups    = state->n_groups;
+    const uint32_t n_col_tiles = state->n_col_tiles;
+    if (n_groups > 1u && state->tail_tiles < HTP_MM_HMX_W8A8_KGROUP_TILES && n_tot_units > n_tasks) {
+        // Assign shorter tail superblocks first in strided order so threads with an extra unit get a tail unit.
+        const uint32_t n_groups_m1 = n_groups - 1u;
+        for (uint32_t idx = i; idx < n_tot_units; idx += n) {
+            uint32_t ct, g;
+            if (idx < n_col_tiles) {
+                ct = idx;
+                g  = n_groups_m1;
+            } else {
+                const uint32_t j = idx - n_col_tiles;
+                ct = fastdiv(j, &state->n_groups_m1_div);
+                g  = j - ct * n_groups_m1;
+            }
+            rescale_int_weight_unit(state, ct, g, ct * n_groups + g);
         }
-        uint32_t end = hex_smin(start + state->n_units_per_task, state->n_tot_units);
-        rescale_int_weight_to_int8_task(state, start, end);
+    } else {
+        const uint32_t base = state->n_units_base;
+        const uint32_t rem  = state->n_units_rem;
+        for (unsigned int task_id = i; task_id < n_tasks; task_id += n) {
+            const uint32_t start = task_id * base + (task_id < rem ? task_id : rem);
+            const uint32_t count = base + (task_id < rem ? 1u : 0u);
+            rescale_int_weight_to_int8_task(state, start, start + count);
+        }
     }
     htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_W_DEQUANT, i);
 }
@@ -2900,42 +2921,47 @@ static void rescale_int_weight_chunk_to_int8_tiles_scales(
         size_t weight_bias_offset,
         float * dst_scales,
         const void * weight_src_raw,
-        int n_cols,
-        int k_block,
-        int n_groups,
+        uint32_t n_cols,
+        uint32_t k_block,
+        uint32_t n_groups,
         const struct fastdiv_values * n_groups_div,
-        int aligned_tile_size,
+        uint32_t aligned_tile_size,
         int32_t weight_type) {
 
-    const int n_hvx            = (int) octx->n_hvx;
+    const uint32_t n_hvx       = octx->n_hvx;
     const uint32_t n_col_tiles = (uint32_t) hmx_ceil_div(n_cols, 32);
-    const uint32_t n_k_tiles   = (uint32_t) (k_block >> 5);
-    const uint32_t tail_tiles  = n_k_tiles - ((uint32_t) n_groups - 1u) * HTP_MM_HMX_W8A8_KGROUP_TILES;
-    const uint32_t n_tot_units = n_col_tiles * (uint32_t) n_groups;
+    const uint32_t n_k_tiles   = k_block >> 5;
+    const uint32_t tail_tiles  = n_k_tiles - (n_groups - 1u) * HTP_MM_HMX_W8A8_KGROUP_TILES;
+    const uint32_t n_tot_units = n_col_tiles * n_groups;
     if (n_tot_units == 0) {
         return;
     }
 
-    const uint32_t n_units_per_task = (n_hvx <= 1) ? n_tot_units
-                                    : fastdiv(n_tot_units + (uint32_t) n_hvx - 1, &octx->n_hvx_div);
+    const uint32_t n_tasks      = hex_smin(n_tot_units, n_hvx);
+    const uint32_t n_units_base = (n_tasks <= 1u) ? n_tot_units
+                                : ((n_tasks == n_hvx) ? fastdiv(n_tot_units, &octx->n_hvx_div) : 1u);
+    const uint32_t n_units_rem  = n_tot_units - n_units_base * n_tasks;
 
+    const bool use_fwht = ((const struct htp_mm_kernel_params *) octx->kernel_params)->hadamard != 0;
     int_weight_rescale_state_t state;
-    resolve_int_weight_rescale_fns(weight_type, &state.rescale_2k_fn, &state.rescale_tail_fn);
+    resolve_int_weight_rescale_fns(weight_type, use_fwht, &state.rescale_2k_fn, &state.rescale_tail_fn);
     state.dst_wt_base       = (uint8_t *) vtcm_weight_buf;
     state.dst_bias_base     = (uint8_t *) vtcm_weight_buf + weight_bias_offset;
     state.dst_scales_base   = dst_scales;
     state.src_raw           = (const uint8_t *) weight_src_raw;
     state.n_col_tiles       = n_col_tiles;
     state.n_k_tiles         = n_k_tiles;
-    state.n_groups          = (uint32_t) n_groups;
+    state.n_groups          = n_groups;
     state.tail_tiles        = tail_tiles;
-    state.aligned_tile_size = (uint32_t) aligned_tile_size;
+    state.aligned_tile_size = aligned_tile_size;
     state.raw_shift         = (weight_type == HTP_TYPE_Q1_0) ? 2u
                             : ((weight_type == HTP_TYPE_Q2_0) ? 1u : 0u);
     state.n_tot_units       = n_tot_units;
-    state.n_units_per_task  = n_units_per_task;
-    state.n_tasks           = hex_smin(n_tot_units, (uint32_t) n_hvx);
+    state.n_units_base      = n_units_base;
+    state.n_units_rem       = n_units_rem;
+    state.n_tasks           = n_tasks;
     state.n_groups_div      = *n_groups_div;
+    state.n_groups_m1_div   = (n_groups > 1u) ? init_fastdiv_values(n_groups - 1u) : (struct fastdiv_values){0, 0};
 
     work_queue_run(octx->ctx->hvx_queue, rescale_int_weight_worker_loop, &state, (int) state.n_tasks);
 }
@@ -2946,11 +2972,11 @@ static void rescale_int_weight_chunk_to_int8_tiles(
         size_t weight_bias_offset,
         size_t weight_scales_offset,
         const void * weight_src_raw,
-        int n_cols,
-        int k_block,
-        int n_groups,
+        uint32_t n_cols,
+        uint32_t k_block,
+        uint32_t n_groups,
         const struct fastdiv_values * n_groups_div,
-        int aligned_tile_size,
+        uint32_t aligned_tile_size,
         int32_t weight_type) {
     float * dst_scales = (float *) ((uint8_t *) vtcm_weight_buf + weight_scales_offset);
     rescale_int_weight_chunk_to_int8_tiles_scales(
@@ -2973,6 +2999,7 @@ typedef void (*int_act_dma_pipelined_fn_t)(
         uint32_t n_groups,
         uint8_t * act_spad,
         size_t scratch_bytes_per_hvx,
+        bool use_fwht,
         struct htp_thread_trace * tr);
 
 typedef struct {
@@ -2990,6 +3017,7 @@ typedef struct {
     uint32_t                   k_valid;
     uint32_t                   n_groups;
     size_t                     vtcm_f32_act_bytes_per_hvx;
+    bool                       use_fwht;
 } int_activation_transfer_task_state_t;
 
 #define DEFINE_TRANSFER_ACT_CHUNK_DMA_PIPELINED(SFX, ACT_T)                                                    \
@@ -3008,6 +3036,7 @@ static void transfer_activation_chunk_##SFX##_dma_pipelined(                    
         uint32_t n_groups,                                                                                     \
         uint8_t * act_spad,                                                                                    \
         size_t scratch_bytes_per_hvx,                                                                          \
+        bool use_fwht,                                                                                     \
         struct htp_thread_trace * tr) {                                                                        \
     const uint32_t step_rows     = 4u;                                                                         \
     const size_t   row_bytes     = (size_t) k_block * sizeof(ACT_T);                                           \
@@ -3045,7 +3074,7 @@ static void transfer_activation_chunk_##SFX##_dma_pipelined(                    
         htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_A_QUANT, r);                                               \
         quantize_act_step_rows_##SFX(                                                                          \
             vtcm_act_dst, vtcm_act_scales, curr_buf, row_bytes,                                                \
-            r, valid_rows, mc_pad, n_k_tiles, n_groups, k_valid);                                              \
+            r, valid_rows, mc_pad, n_k_tiles, n_groups, k_valid, use_fwht);                                \
         htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_A_QUANT, r);                                                \
         if (double_buf) {                                                                                      \
             uint32_t next_r = r + 2 * step_rows;                                                               \
@@ -3081,7 +3110,7 @@ static void transfer_activation_chunk_int_worker_fn(const htp_thread_t * th, uns
             th->dma_q, st->vtcm_act_dst, st->vtcm_act_scales, st->act_dma_addr,
             row_start, row_end, st->n_rows, st->mc_pad,
             st->k_block, st->k_stride, st->k_valid, st->n_groups,
-            act_spad, st->vtcm_f32_act_bytes_per_hvx, tr);
+            act_spad, st->vtcm_f32_act_bytes_per_hvx, st->use_fwht, tr);
     }
 }
 
@@ -3099,7 +3128,8 @@ static void transfer_activation_chunk_int_threaded(
         const struct fastdiv_values * act_hvx_div,
         float * vtcm_f32_act,
         size_t vtcm_f32_act_bytes,
-        uint32_t act_elem_size) {
+        uint32_t act_elem_size,
+        bool use_fwht) {
 
     if (n_rows <= 0) {
         return;
@@ -3125,6 +3155,7 @@ static void transfer_activation_chunk_int_threaded(
     state.k_valid                    = (uint32_t) k_valid;
     state.n_groups                   = (uint32_t) n_groups;
     state.vtcm_f32_act_bytes_per_hvx = hex_align_down(fastdiv(vtcm_f32_act_bytes, act_hvx_div), 128);
+    state.use_fwht               = use_fwht;
 
     work_queue_run(ctx->hvx_queue, transfer_activation_chunk_int_worker_fn, &state, (int) state.n_tasks);
 }
@@ -3384,6 +3415,7 @@ typedef struct {
     struct fastdiv_values           ne11_div;
     size_t                          nb11;
     size_t                          nb12;
+    bool                            use_fwht;
 } int_activation_transfer_gathered_state_t;
 
 static void transfer_activation_chunk_int_gathered_worker_fn(const htp_thread_t * th, unsigned int n, unsigned int i, void * data) {
@@ -3441,11 +3473,11 @@ static void transfer_activation_chunk_int_gathered_worker_fn(const htp_thread_t 
         if (act_is_f16) {
             quantize_act_step_rows_f16_w8a8(
                 st->vtcm_act_dst, st->vtcm_act_scales, curr_buf, row_bytes,
-                r, valid_rows, st->mc_pad, n_k_tiles, st->n_groups, st->k_valid);
+                r, valid_rows, st->mc_pad, n_k_tiles, st->n_groups, st->k_valid, st->use_fwht);
         } else {
             quantize_act_step_rows_f32_w8a8(
                 st->vtcm_act_dst, st->vtcm_act_scales, curr_buf, row_bytes,
-                r, valid_rows, st->mc_pad, n_k_tiles, st->n_groups, st->k_valid);
+                r, valid_rows, st->mc_pad, n_k_tiles, st->n_groups, st->k_valid, st->use_fwht);
         }
         htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_A_QUANT, r);
 
@@ -3481,7 +3513,8 @@ static void transfer_activation_chunk_int_gathered_threaded(
         int n_hvx,
         const struct fastdiv_values * act_hvx_div,
         float * vtcm_f32_act,
-        size_t vtcm_f32_act_bytes) {
+        size_t vtcm_f32_act_bytes,
+        bool use_fwht) {
     if (n_rows <= 0) {
         return;
     }
@@ -3510,6 +3543,7 @@ static void transfer_activation_chunk_int_gathered_threaded(
         .ne11_div                   = ne11 > 1 ? init_fastdiv_values(ne11) : (struct fastdiv_values){0, 0},
         .nb11                       = nb11,
         .nb12                       = nb12,
+        .use_fwht               = use_fwht,
     };
 
     work_queue_run(ctx->hvx_queue, transfer_activation_chunk_int_gathered_worker_fn, &state, (int) state.n_tasks);
@@ -3717,7 +3751,7 @@ static int hmx_mm_2d_f32(struct htp_ops_context *octx,
     FARF(HIGH, "hmx-mm-2d: ktype %d m %d k %d n %d wtype %d mc %zu nc %zu vtcm %zu/%zu",
          (int) kernel_type, m, k, n, weight_type, m_chunk_n_rows, n_chunk_n_cols, vtcm_used, vtcm_budget);
 
-    int n_chunk_cnt = hmx_ceil_div(n, n_chunk_n_cols);
+    const uint32_t n_chunk_cnt = (uint32_t) hmx_ceil_div(n, n_chunk_n_cols);
     const uint32_t m_tile_rows = is_int_hmx ? 64u : HTP_MM_HMX_TILE_N_ROWS;
 
     htp_trace_event_stop(tr, HTP_TRACE_EVT_INIT, 0);
@@ -3763,7 +3797,8 @@ static int hmx_mm_2d_f32(struct htp_ops_context *octx,
                     ctx, (uint8_t *) vtcm_f16_act, vtcm_act_scales,
                     act_dma_addr + (size_t) mr * act_stride * act_elem_size,
                     (int) n_rows, k, act_stride, k_valid, n_groups,
-                    act_hvx, act_hvx_div, vtcm_f32_act, L.act_f32_bytes, act_elem_size);
+                    act_hvx, act_hvx_div, vtcm_f32_act, L.act_f32_bytes, act_elem_size,
+                    ((const struct htp_mm_kernel_params *) octx->kernel_params)->hadamard != 0);
             } else {
                 struct activation_transfer_params act_params = {
                     .ctx = ctx,
@@ -3803,7 +3838,7 @@ static int hmx_mm_2d_f32(struct htp_ops_context *octx,
                                res_in_stride_bytes, bias_row_bytes, cbytes, cbytes ? n_rows : 0);
             }
 
-            for (int i = 0; i < n_chunk_cnt; ++i) {
+            for (uint32_t i = 0; i < n_chunk_cnt; ++i) {
                 const size_t nc     = (size_t) i * n_chunk_n_cols;
                 const size_t n_cols = hex_smin((size_t) n - nc, n_chunk_n_cols);
 
@@ -3998,7 +4033,8 @@ static int hmx_mm_2d_f32(struct htp_ops_context *octx,
                     ctx, (uint8_t *) vtcm_f16_act, vtcm_act_scales,
                     act_dma_addr + (size_t) mr * act_stride * act_elem_size,
                     (int) n_rows, k, act_stride, k_valid, n_groups,
-                    act_hvx, act_hvx_div, vtcm_f32_act, L.act_f32_bytes, act_elem_size);
+                    act_hvx, act_hvx_div, vtcm_f32_act, L.act_f32_bytes, act_elem_size,
+                    ((const struct htp_mm_kernel_params *) octx->kernel_params)->hadamard != 0);
             } else {
                 struct activation_transfer_params act_params = {
                     .ctx = ctx,
@@ -4024,7 +4060,7 @@ static int hmx_mm_2d_f32(struct htp_ops_context *octx,
                 dma_queue_push(weight_dma, dma_make_data(vtcm_raw_bufs[0], weight), dma_dst_stride, dma_src_stride, dma_width_bytes, height);
             }
 
-            for (int i = 0; i < n_chunk_cnt; ++i) {
+            for (uint32_t i = 0; i < n_chunk_cnt; ++i) {
                 const size_t nc = (size_t) i * n_chunk_n_cols;
                 const size_t n_cols = hex_smin((size_t) n - nc, n_chunk_n_cols);
                 const size_t n_row_tiles = hmx_ceil_div(n_rows, m_tile_rows);
@@ -4234,7 +4270,7 @@ static int hmx_mm_nx_glu_int_2d(struct htp_ops_context * octx, const struct htp_
     const int        dst_cols             = (int) dst->ne[0];
     const size_t     res_out_stride_bytes = hex_align_up((size_t) n_chunk_n_cols * dst_elem_size, 128);
     const int        res_out_stride_elems = (int) (res_out_stride_bytes / dst_elem_size);
-    const int        n_chunk_cnt          = hmx_ceil_div(n, n_chunk_n_cols);
+    const uint32_t   n_chunk_cnt          = (uint32_t) hmx_ceil_div(n, n_chunk_n_cols);
     dma_queue *      weight_dma           = octx->ctx->dma[0];
 
     glu_state.vtcm_act_scales = vtcm_act_scales;
@@ -4263,7 +4299,8 @@ static int hmx_mm_nx_glu_int_2d(struct htp_ops_context * octx, const struct htp_
                 ctx, vtcm_act, vtcm_act_scales,
                 act_dma_addr + (size_t) mr * act_stride * act_elem_size,
                 (int) n_rows, k, act_stride, k_valid, n_groups,
-                act_hvx, act_hvx_div, vtcm_f32_act, L.act_f32_bytes, act_elem_size);
+                act_hvx, act_hvx_div, vtcm_f32_act, L.act_f32_bytes, act_elem_size,
+                kparams->hadamard != 0);
 
             // Prologue: push gate_0 (if not preissued) and up_0
             {
@@ -4277,7 +4314,7 @@ static int hmx_mm_nx_glu_int_2d(struct htp_ops_context * octx, const struct htp_
                                aligned_tile_size, tile_size, tile_size, height0);
             }
 
-            for (int s = 0; s < n_chunk_cnt; ++s) {
+            for (uint32_t s = 0; s < n_chunk_cnt; ++s) {
                 const int    cur         = s & 1;
                 const int    prev        = (s - 1) & 1;
                 const size_t nc          = (size_t) s * n_chunk_n_cols;
@@ -4394,9 +4431,10 @@ static int hmx_mm_nx_glu_int_2d(struct htp_ops_context * octx, const struct htp_
                 ctx, vtcm_act, vtcm_act_scales,
                 act_dma_addr + (size_t) mr * act_stride * act_elem_size,
                 (int) n_rows, k, act_stride, k_valid, n_groups,
-                act_hvx, act_hvx_div, vtcm_f32_act, L.act_f32_bytes, act_elem_size);
+                act_hvx, act_hvx_div, vtcm_f32_act, L.act_f32_bytes, act_elem_size,
+                kparams->hadamard != 0);
 
-            for (int s = 0; s < n_chunk_cnt; ++s) {
+            for (uint32_t s = 0; s < n_chunk_cnt; ++s) {
                 const size_t   nc          = (size_t) s * n_chunk_n_cols;
                 const size_t   n_cols      = hex_smin(n - nc, (size_t) n_chunk_n_cols);
                 const size_t   n_col_tiles = hmx_ceil_div(n_cols, HTP_MM_HMX_TILE_N_COLS);
@@ -4571,7 +4609,7 @@ static int hmx_mm_nx_glu_fp16_2d(struct htp_ops_context * octx, const struct htp
     const int        dst_cols             = (int) dst->ne[0];
     const size_t     res_out_stride_bytes = hex_align_up((size_t) n_chunk_n_cols * dst_elem_size, 128);
     const int        res_out_stride_elems = (int) (res_out_stride_bytes / dst_elem_size);
-    const int        n_chunk_cnt          = hmx_ceil_div(n, n_chunk_n_cols);
+    const uint32_t   n_chunk_cnt          = (uint32_t) hmx_ceil_div(n, n_chunk_n_cols);
     const uint32_t   dma_dst_stride       = is_tiled ? (uint32_t) aligned_tile_size : (uint32_t) row_stride;
     const uint32_t   dma_width_bytes      = is_tiled ? (uint32_t) tile_size : (uint32_t) row_stride;
     const uint32_t   dma_src_stride_g     = is_tiled ? (uint32_t) tile_size : (uint32_t) w_gate_stride;
@@ -4625,7 +4663,7 @@ static int hmx_mm_nx_glu_fp16_2d(struct htp_ops_context * octx, const struct htp
                                dma_dst_stride, dma_src_stride_u, dma_width_bytes, height0);
             }
 
-            for (int s = 0; s < n_chunk_cnt; ++s) {
+            for (uint32_t s = 0; s < n_chunk_cnt; ++s) {
                 const int    cur         = s & 1;
                 const int    next        = (s + 1) & 1;
                 const int    prev        = (s - 1) & 1;
@@ -4755,7 +4793,7 @@ static int hmx_mm_nx_glu_fp16_2d(struct htp_ops_context * octx, const struct htp
             };
             transfer_activation_chunk_threaded(&act_params);
 
-            for (int s = 0; s < n_chunk_cnt; ++s) {
+            for (uint32_t s = 0; s < n_chunk_cnt; ++s) {
                 const size_t   nc          = (size_t) s * n_chunk_n_cols;
                 const size_t   n_cols      = hex_smin(n - nc, (size_t) n_chunk_n_cols);
                 const size_t   n_col_tiles = hmx_ceil_div(n_cols, HTP_MM_HMX_TILE_N_COLS);
@@ -4965,7 +5003,8 @@ static int hmx_mm_nx_2d_f32(struct htp_ops_context * octx, const struct htp_mm_k
                     ctx, (uint8_t *) vtcm_f16_act, vtcm_act_scales,
                     act_dma_addr + (size_t) mr * act_stride * act_elem_size,
                     (int) n_rows, k, act_stride, k_valid, n_groups,
-                    act_hvx, act_hvx_div, vtcm_f32_act, L.act_f32_bytes, act_elem_size);
+                    act_hvx, act_hvx_div, vtcm_f32_act, L.act_f32_bytes, act_elem_size,
+                    ((const struct htp_mm_kernel_params *) octx->kernel_params)->hadamard != 0);
             } else {
                 struct activation_transfer_params act_params = {
                     .ctx = ctx,
@@ -5002,7 +5041,7 @@ static int hmx_mm_nx_2d_f32(struct htp_ops_context * octx, const struct htp_mm_k
                 const size_t res_out_stride_bytes = hex_align_up((size_t) n_chunk_n_cols * dst_elem_size, 128);
                 const int    res_out_stride_elems = (int) (res_out_stride_bytes / dst_elem_size);
                 const int dst_cols            = (int) dst->ne[0];
-                const int n_chunk_cnt         = hmx_ceil_div(n, n_chunk_n_cols);
+                const uint32_t n_chunk_cnt    = (uint32_t) hmx_ceil_div(n, n_chunk_n_cols);
 
                 const uint32_t dma_src_stride = is_tiled ? tile_size : weight_stride;
                 const bool     p_preissued    = (p == 0 && preissue_p0);
@@ -5021,7 +5060,7 @@ static int hmx_mm_nx_2d_f32(struct htp_ops_context * octx, const struct htp_mm_k
                                    dma_dst_stride, dma_src_stride, dma_width_bytes, height_A1);
                 }
 
-                for (int i = 0; i < n_chunk_cnt; ++i) {
+                for (uint32_t i = 0; i < n_chunk_cnt; ++i) {
                     const size_t nc     = (size_t) i * n_chunk_n_cols;
                     const size_t n_cols = hex_smin(n - nc, (size_t) n_chunk_n_cols);
 
@@ -5169,7 +5208,8 @@ static int hmx_mm_nx_2d_f32(struct htp_ops_context * octx, const struct htp_mm_k
                     ctx, (uint8_t *) vtcm_f16_act, vtcm_act_scales,
                     act_dma_addr + (size_t) mr * act_stride * act_elem_size,
                     (int) n_rows, k, act_stride, k_valid, n_groups,
-                    act_hvx, act_hvx_div, vtcm_f32_act, L.act_f32_bytes, act_elem_size);
+                    act_hvx, act_hvx_div, vtcm_f32_act, L.act_f32_bytes, act_elem_size,
+                    ((const struct htp_mm_kernel_params *) octx->kernel_params)->hadamard != 0);
             } else {
                 struct activation_transfer_params act_params = {
                     .ctx = ctx,
@@ -5206,7 +5246,7 @@ static int hmx_mm_nx_2d_f32(struct htp_ops_context * octx, const struct htp_mm_k
                 const size_t res_out_stride_bytes = hex_align_up((size_t) n_chunk_n_cols * dst_elem_size, 128);
                 const int    res_out_stride_elems = (int) (res_out_stride_bytes / dst_elem_size);
                 const int dst_cols            = (int) dst->ne[0];
-                const int n_chunk_cnt         = hmx_ceil_div(n, n_chunk_n_cols);
+                const uint32_t n_chunk_cnt    = (uint32_t) hmx_ceil_div(n, n_chunk_n_cols);
 
                 const uint32_t dma_src_stride = is_tiled ? tile_size : weight_stride;
 
@@ -5216,7 +5256,7 @@ static int hmx_mm_nx_2d_f32(struct htp_ops_context * octx, const struct htp_mm_k
                     dma_queue_push(weight_dma, dma_make_data(vtcm_raw_bufs[0], weight), dma_dst_stride, dma_src_stride, dma_width_bytes, height);
                 }
 
-                for (int i = 0; i < n_chunk_cnt; ++i) {
+                for (uint32_t i = 0; i < n_chunk_cnt; ++i) {
                     const size_t nc = (size_t) i * n_chunk_n_cols;
                     const size_t n_cols = hex_smin(n - nc, (size_t) n_chunk_n_cols);
                     const size_t n_row_tiles = hmx_ceil_div(n_rows, m_tile_rows);
@@ -5652,7 +5692,7 @@ static __attribute__((noinline)) int hmx_mm_id_2d_int(
     htp_trace_event_stop(tr, HTP_TRACE_EVT_INIT, 0);
 
     const struct fastdiv_values act_hvx_div = init_fastdiv_values((uint32_t) act_hvx);
-    const int n_chunk_cnt = hmx_ceil_div(n, n_chunk_n_cols);
+    const uint32_t n_chunk_cnt = (uint32_t) hmx_ceil_div(n, n_chunk_n_cols);
     const size_t res_out_stride_bytes = hex_align_up(n_chunk_n_cols * dst_elem_size, 128);
     const int    res_out_stride_elems = (int) (res_out_stride_bytes / dst_elem_size);
     hmx_matmul_task_t task;
@@ -5675,7 +5715,8 @@ static __attribute__((noinline)) int hmx_mm_id_2d_int(
             ctx, vtcm_act, vtcm_act_scales, activation, (uint32_t) act_elem_size,
             (int) mr, (int) n_rows, k, k_valid, (int) n_groups,
             matrix_rows, cur_a, mapping_stride, ne11, act_nb1, act_nb2,
-            act_hvx, &act_hvx_div, vtcm_f32_act, L.act_f32_bytes);
+            act_hvx, &act_hvx_div, vtcm_f32_act, L.act_f32_bytes,
+            ((const struct htp_mm_kernel_params *) octx->kernel_params)->hadamard != 0);
 
         for (uint32_t p = 0; p < n_weights; ++p) {
             const dma_addr_t weight_p    = weights[p];
@@ -5689,7 +5730,7 @@ static __attribute__((noinline)) int hmx_mm_id_2d_int(
                                aligned_tile_size, tile_size, tile_size, height);
             }
 
-            for (int i = 0; i < n_chunk_cnt; ++i) {
+            for (uint32_t i = 0; i < n_chunk_cnt; ++i) {
                 const size_t nc          = (size_t) i * n_chunk_n_cols;
                 const size_t n_cols      = hex_smin((size_t) n - nc, n_chunk_n_cols);
                 const size_t n_col_tiles = hmx_ceil_div(n_cols, HTP_MM_HMX_TILE_N_COLS);
@@ -5870,7 +5911,7 @@ static int hmx_mm_id_2d_f32(struct htp_ops_context *octx,
     hmx_matmul_task_t task;
     void *vtcm_raw_bufs[2] = { vtcm_weight, dequant_worker_fn ? vtcm_weight : vtcm_scratch0 };
     void *vtcm_weight_bufs[2] = { dequant_worker_fn ? vtcm_scratch0 : vtcm_weight, vtcm_scratch0 };
-    const int n_chunk_cnt = hmx_ceil_div(n, n_chunk_n_cols);
+    const uint32_t n_chunk_cnt = (uint32_t) hmx_ceil_div(n, n_chunk_n_cols);
     const size_t res_out_stride_bytes = hex_align_up(n_chunk_n_cols * dst_elem_size, 128);
     const int    res_out_stride_elems = (int) (res_out_stride_bytes / dst_elem_size);
 
@@ -5891,7 +5932,7 @@ static int hmx_mm_id_2d_f32(struct htp_ops_context *octx,
                            dma_dst_stride, dma_src_stride, dma_width_bytes, height);
         }
 
-        for (int i = 0; i < n_chunk_cnt; ++i) {
+        for (uint32_t i = 0; i < n_chunk_cnt; ++i) {
             const size_t nc = (size_t) i * n_chunk_n_cols;
             const size_t n_cols = hex_smin((size_t) n - nc, n_chunk_n_cols);
             const size_t n_col_tiles = hmx_ceil_div(n_cols, HTP_MM_HMX_TILE_N_COLS);
