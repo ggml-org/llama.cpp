@@ -249,7 +249,7 @@ ggml_tensor * llama_model_dory1_5::graph::build_layer(llm_graph_input_mem_hybrid
             break;
         case '*': {
             auto [q, k, v] = build_qkv(l, cur, hparams.n_embd_head_k(), hparams.n_head(il), hparams.n_head_kv(il), il);
-            cur = build_attn(inp->get_attn(), l.wo, nullptr, nullptr, q, k, v, nullptr, nullptr, nullptr, 1.0f/sqrtf(hparams.n_embd_head_k()), model.cache_layer[il]);
+            cur = build_attn(inp->get_attn(), l.wo, nullptr, q, k, v, nullptr, nullptr, nullptr, 1.0f/sqrtf(hparams.n_embd_head_k()), model.cache_layer[il]);
         } break;
         case 'M':
             cur = build_gdp(inp->get_recr(), cur, il);
