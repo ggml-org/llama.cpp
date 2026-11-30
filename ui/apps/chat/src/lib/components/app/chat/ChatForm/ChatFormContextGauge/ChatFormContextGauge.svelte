@@ -5,6 +5,7 @@
 	import { buttonVariants } from '@ggml-org/llama-ui/ui/button';
 	import * as Popover from '@ggml-org/llama-ui/ui/popover';
 	import { cn } from '@ggml-org/llama-ui/utils';
+	import { Loader2 } from '@lucide/svelte';
 	import GlassKey from '#lib/components/app/actions/GlassKey.svelte';
 	import { useContextGauge } from '#lib/hooks/use-context-gauge.svelte.ts';
 	import { chatStore, conversationsStore, deviceStore } from '#lib/stores/index.ts';
@@ -50,7 +51,12 @@
 </script>
 
 {#snippet dial(size: 'sm' | 'md' | 'key')}
-	<ContextGaugeDial level={gauge.colorLevel} percent={gauge.contextPercent} {size} />
+	<!-- a spinner in the dial's place while the model loads: the popover shows its progress -->
+	{#if gauge.isActiveModelLoading}
+		<Loader2 aria-label="Loading model" class="size-3.5 animate-spin text-muted-foreground" />
+	{:else}
+		<ContextGaugeDial level={gauge.colorLevel} percent={gauge.contextPercent} {size} />
+	{/if}
 {/snippet}
 
 <!-- a phone's tap opens the drawer the chat form renders; elsewhere a click opens the popover -->

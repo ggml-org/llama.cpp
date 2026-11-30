@@ -47,6 +47,8 @@
 		};
 		showAddButton?: boolean;
 		showModelSelector?: boolean;
+		/** Draws the context gauge and model selector here; off when the form shows them below. */
+		showModelControls?: boolean;
 		/** The chat's working directory, which the + menu names. */
 		workingDirectory?: string | null;
 		onFileUpload?: () => void;
@@ -76,6 +78,7 @@
 		onToolsClick,
 		onWorkingDirectoryClick,
 		showAddButton = true,
+		showModelControls = true,
 		showModelSelector = true,
 		voice,
 		workingDirectory = null
@@ -176,7 +179,7 @@
 		</div>
 	{/if}
 
-	<div class="flex items-center gap-1.5">
+	<div class={['flex items-center gap-1.5', !showModelControls && 'hidden']}>
 		<!-- a phone shows the gauge pinned to the chat screen's top right instead -->
 		{#if showContextGauge.current && !deviceStore.isMobile}
 			<ChatFormContextGauge />

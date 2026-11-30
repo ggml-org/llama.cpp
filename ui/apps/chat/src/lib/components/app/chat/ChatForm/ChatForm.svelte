@@ -9,6 +9,7 @@
 		ChatFormActions,
 		ChatFormActionsRecording,
 		ChatFormBackgroundTasks,
+		ChatFormContextGauge,
 		ChatFormCurrentWorkingDirectory,
 		ChatFormInput,
 		ChatFormInputFileInputInvisible,
@@ -17,7 +18,8 @@
 		ChatFormSystemMessageAttachment,
 		ChatFormSystemMessageChip,
 		ChatFormToolsPopover,
-		DialogMcpResourcesBrowser
+		DialogMcpResourcesBrowser,
+		ModelsSelector
 	} from '#lib/components/app/index.ts';
 	import {
 		CHAT_FORM_SINGLE_ROW_MAX_TEXT_LINES,
@@ -47,6 +49,7 @@
 	} from '#lib/hooks/use-chat-form-voice.svelte.ts';
 	import {
 		chatStore,
+		contextStatsStore,
 		conversationsStore,
 		deviceStore,
 		mcpStore,
@@ -140,6 +143,8 @@
 	// Component References
 
 	let chatFormActionsRef: ChatFormActions | undefined = $state(undefined);
+	// under the form, with the context gauge, at all times
+	let modelSelectorRef: ModelsSelector | undefined = $state(undefined);
 	let fileInputRef: ChatFormInputFileInputInvisible | undefined = $state(undefined);
 	let pickersRef: { handleKeydown: (event: KeyboardEvent) => boolean } | undefined =
 		$state(undefined);
@@ -220,7 +225,7 @@
 		},
 		onCompact: () => chatStore.compactConversation(),
 		onSystemMessage: () => onSystemPromptClick?.({ files: uploadedFiles, message: value }),
-		openModelSelector: () => chatFormActionsRef?.openModelSelector(),
+		openModelSelector: () => modelSelectorRef?.open(),
 		// TODO: no typed pickers with an on-screen keyboard for now: each mobile browser moves
 		// the page its own way as it opens, so a list by the form can not stay clear of the
 		// text. A drawer with its own search field (as the directory picker is) could.
@@ -433,12 +438,12 @@
 	}
 
 	export function openModelSelector() {
-		chatFormActionsRef?.openModelSelector();
+		modelSelectorRef?.open();
 	}
 
 	export function checkModelSelected(): boolean {
 		if (!hasModelSelected) {
-			chatFormActionsRef?.openModelSelector();
+			modelSelectorRef?.open();
 
 			return false;
 		}
@@ -963,6 +968,7 @@
 							? pickers.handleWorkingDirectoryOpen
 							: undefined}
 						{showAddButton}
+						showModelControls={false}
 						showModelSelector={isModelSelectorShown}
 						voice={{
 							action: voice.label,
@@ -1027,6 +1033,30 @@
 		{#if showBackgroundTasks}
 			<ChatFormBackgroundTasks />
 		{/if}
+
+		<!-- across from the folder: the model and its context -->
+		<div class="ml-auto flex items-center gap-1">
+			{#if isModelSelectorShown}
+				<!-- the reasoning effort sits in the model picker, under the models -->
+				<div class="mt-1.5 flex">
+					<ModelsSelector
+						bind:this={modelSelectorRef}
+						{disabled}
+						forceForegroundText
+						showReasoning
+						useGlobalSelection
+					/>
+				</div>
+			{/if}
+
+			<!-- right of the model: its spinner while it loads, how full the context is once it
+			     has (empty on a new chat), nothing while it is not loaded -->
+			{#if !deviceStore.isMobile}
+				{#if contextStatsStore.isActiveModelLoading || contextStatsStore.isActiveModelLoaded}
+					<ChatFormContextGauge class="mt-1.5" />
+				{/if}
+			{/if}
+		</div>
 	</div>
 </form>
 

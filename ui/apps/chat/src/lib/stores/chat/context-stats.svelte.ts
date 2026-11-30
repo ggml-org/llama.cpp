@@ -220,8 +220,9 @@ class ContextStatsStore {
 			(!serverStore.isRouterMode || modelsStore.isModelLoaded(this.activeModelId))
 	);
 
+	// loading as the server reports it too, not only a load this page started
 	isActiveModelLoading = $derived(
-		this.activeModelId !== null && modelsStore.status.isOperationInProgress(this.activeModelId)
+		this.activeModelId !== null && modelsStore.isModelLoading(this.activeModelId)
 	);
 
 	kvTotal = $derived(this.currentRead + this.currentOutput);
