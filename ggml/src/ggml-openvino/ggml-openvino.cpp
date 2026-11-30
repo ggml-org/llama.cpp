@@ -2477,7 +2477,15 @@ struct supports_op_tally {
 }  // namespace
 
 static bool ggml_backend_openvino_device_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
-    if (ggml_get_src_scale(op, 0)) {
+    // A matmul with scale tensors (ggml_mul_mat_ext / ggml_mul_mat_id_ext, #28898) is supported as long as:
+    //   - it is a MUL_MAT_ID,
+    //   - only the weight scale (ggml_get_src_scale(op, 0)) is set, not the activation scale, and
+    //   - the expert weights are not MXFP4.
+    // translate_mul_mat_id then multiplies the weight scale into the result, e.g. the per-expert
+    // ffn_down_exps.scale of gemma-4 26B-A4B. Any other scaled matmul is rejected and runs on another
+    // backend: translate_mulmat and the MXFP4 path of translate_mul_mat_id do not apply scales.
+    if (ggml_get_src_scale(op, 1) ||
+        (ggml_get_src_scale(op, 0) && (op->op != GGML_OP_MUL_MAT_ID || op->src[0]->type == GGML_TYPE_MXFP4))) {
         return false;
     }
 
