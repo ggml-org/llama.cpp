@@ -27,6 +27,7 @@
 	} from '../screen/fixtures';
 	import { defineMeta } from '@storybook/addon-svelte-csf';
 	import ChatAttachmentsList from '#lib/components/app/chat/ChatAttachments/ChatAttachmentsList/ChatAttachmentsList.svelte';
+	import ChatFormSystemMessageAttachment from '#lib/components/app/chat/ChatForm/ChatFormSystemMessageAttachment.svelte';
 	import { CHAT_FORM_ATTACHMENT_IMAGE_HEIGHT_CLASS } from '#lib/constants/index.ts';
 	import StateGallery from '$llama-ui-stories/helpers/StateGallery.svelte';
 	import StateGalleryItem from '$llama-ui-stories/helpers/StateGalleryItem.svelte';
@@ -76,9 +77,20 @@
 		</StateGalleryItem>
 
 		<StateGalleryItem
-			label="PDF as pages, sent"
-			note="a message has the room for the page count"
+			label="Form row, with a system message"
+			note="the row insets itself once, whatever leads it"
 		>
+			<ChatAttachmentsList
+				class="w-[40rem]"
+				imageHeight={CHAT_FORM_ATTACHMENT_IMAGE_HEIGHT_CLASS}
+				leading={systemMessageLeading}
+				limitToSingleRow
+				{onFileRemove}
+				uploadedFiles={[uploadedImage, uploadedPdfPages]}
+			/>
+		</StateGalleryItem>
+
+		<StateGalleryItem label="PDF as pages, sent" note="a message has the room for the page count">
 			<ChatAttachmentsList
 				attachments={[pdfAsImagesAttachment]}
 				class="w-[40rem]"
@@ -166,3 +178,7 @@
 		</StateGalleryItem>
 	</StateGallery>
 </Story>
+
+{#snippet systemMessageLeading()}
+	<ChatFormSystemMessageAttachment content="Answer as a senior reviewer." />
+{/snippet}
