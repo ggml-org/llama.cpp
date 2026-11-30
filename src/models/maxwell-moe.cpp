@@ -277,23 +277,28 @@ llama_model_maxwell_moe::graph::graph(const llm_graph_params & params) : llm_gra
         }
     }
     const bool in_dense_prefix = pos_min < dense_prefix;
+    // when n_ctx_seq cannot exceed the dense prefix, sparse mode is unreachable and create_memory
+    // allocates a plain KV cache without an indexer cache
+    const bool needs_msa     = cparams.n_ctx_seq > (uint32_t) dense_prefix;
     // flash attention and per-sequence cache streams are prerequisites for the indexer; without them
     // the model attends dense and the indexer key cache does not exist
-    const bool msa_available = fa_on && streams_ok;
+    const bool msa_available = needs_msa && fa_on && streams_ok;
     const bool sparse_mode   = msa_available && !in_dense_prefix;
 
     static bool warned_no_fa = false;
-    if (!fa_on && !warned_no_fa) {
+    if (needs_msa && !fa_on && !warned_no_fa) {
         LLAMA_LOG_WARN("%s: flash attention disabled; block sparse attention requires it -> DENSE attention\n", __func__);
         warned_no_fa = true;
     }
     static bool warned_unified = false;
-    if (fa_on && !streams_ok && !warned_unified) {
+    if (needs_msa && fa_on && !streams_ok && !warned_unified) {
         LLAMA_LOG_WARN("%s: unified KV cache with n_seq_max > 1 -> DENSE attention; use -np 1\n", __func__);
         warned_unified = true;
     }
 
-    auto * inp_attn = build_attn_inp_kv_msa(msa_available);
+    llm_graph_input_attn_kv * inp_attn = needs_msa
+        ? static_cast<llm_graph_input_attn_kv *>(build_attn_inp_kv_msa(msa_available))
+        : build_attn_inp_kv();
 
     // hoisted per-graph MSA state
     llm_graph_input_maxwell_msa * msa = nullptr;
@@ -395,7 +400,8 @@ llama_model_maxwell_moe::graph::graph(const llm_graph_params & params) : llm_gra
                 ik = ggml_reshape_3d(ctx0, ik, n_idx_dim, 1, n_tokens);
                 ik = build_norm(ik, layer.index_k_norm, NULL, LLM_NORM_RMS, il);
                 ik = build_rope(ik, inp_pos, il);
-                ggml_build_forward_expand(gf, mctx_idx->cpy_k(ctx0, ik, inp_attn->get_k_idxs_idx(), il));
+                auto * inp_attn_msa = static_cast<llm_graph_input_attn_kv_msa *>(inp_attn);
+                ggml_build_forward_expand(gf, mctx_idx->cpy_k(ctx0, ik, inp_attn_msa->get_k_idxs_idx(), il));
 
                 if (!sparse_mode) {
                     cur = build_attn(inp_attn, layer.wo, NULL, Qcur, Kcur, Vcur,
