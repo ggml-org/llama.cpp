@@ -412,7 +412,15 @@ class GGUFWriter:
     def write_padding(self, fp: IO[bytes], n: int, align: int | None = None) -> None:
         pad = GGUFWriter.ggml_pad(n, align if align is not None else self.data_alignment) - n
         if pad != 0:
-            fp.write(bytes([0] * pad))
+            # Stream the padding in bounded chunks instead of materializing
+            # the whole gap at once: bytes([0] * pad) first builds a list of
+            # pad elements (~8 bytes of address space per pad byte), which
+            # can exhaust memory when the alignment is large.
+            zeros = bytes(8 * 1024 * 1024)
+            while pad > 0:
+                chunk = zeros if pad >= len(zeros) else zeros[:pad]
+                fp.write(chunk)
+                pad -= len(chunk)
 
     def write_tensor_data(self, tensor: np.ndarray[Any, Any], tensor_endianess: GGUFEndian | None = None) -> None:
         if self.state is not WriterState.TI_DATA and self.state is not WriterState.WEIGHTS:

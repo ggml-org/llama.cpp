@@ -206,6 +206,26 @@ def main() -> None:
 
     alignment = get_field_data(reader, gguf.Keys.General.ALIGNMENT)
     if alignment is not None:
+        # --- begin fix: reject an implausible declared alignment ---
+        # The declared alignment is copied into the writer and then
+        # materialized once per tensor, so the output size grows with
+        # n_tensors * alignment. A legitimate file's alignment is always
+        # far smaller than the file itself, so reject a declared alignment
+        # that exceeds the size of the source file. Sparse files are
+        # measured by the space they actually occupy on disk, not by
+        # their logical length, so a mostly-empty file cannot use a huge
+        # declared layout to amplify the output.
+        input_stat = os.stat(args.input)
+        input_size = input_stat.st_size
+        blocks_size = getattr(input_stat, 'st_blocks', 0) * 512
+        if blocks_size:
+            input_size = min(input_size, blocks_size)
+        if alignment > input_size:
+            raise ValueError(
+                f'Declared general.alignment ({alignment}) exceeds the size of '
+                f'the input file ({input_size} bytes); refusing to convert'
+            )
+        # --- end fix ---
         logger.debug(f'Setting custom alignment: {alignment}')
         writer.data_alignment = alignment
 
