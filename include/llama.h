@@ -437,7 +437,7 @@ extern "C" {
         // can be utilized in various ways, for example by sharing results or llama_memory between 2 contexts
         struct llama_context * ctx_other;
 
-        // [EXPERIMENTAL] draft contexts: LM head computes only these ids and the end-of-generation ids, others get -inf (read at creation only)
+        // [EXPERIMENTAL] draft contexts: LM head computes only these ids and the end-of-generation ids, others get -inf before any final logit softcap (read at creation only)
         const llama_token * vocab_subset;
         size_t              n_vocab_subset;
     };

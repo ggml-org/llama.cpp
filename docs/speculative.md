@@ -286,7 +286,7 @@ Use exactly one of these options:
 
 ### Reduced Draft Vocabulary
 
-`--spec-draft-vocab FNAME` makes the draft compute only the token ids in `FNAME` (JSON array or one id per line) and the end-of-generation ids. Their LM head rows are copied at load, so each draft token reads a smaller head. Unlisted ids are never drafted; the target still verifies every token, so the output distribution does not change. A draft without a full-vocabulary LM head ignores the option with a warning.
+`--spec-draft-vocab FNAME` makes the draft compute only the token ids in `FNAME` (JSON array or one id per line) and the end-of-generation ids. Their LM head rows are copied at load, so each draft token reads a smaller head. Unlisted ids get -inf logits (the softcap floor in drafts that softcap their logits), so they are practically never drafted; the target still verifies every token, so the output distribution does not change. A draft whose LM head cannot be reduced ignores the option with a warning.
 
 Build the list from text like the expected requests, ideally the target model's own outputs:
 

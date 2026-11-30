@@ -1870,16 +1870,15 @@ ggml_tensor * llm_graph_context::build_lora_mm(
           ggml_tensor * cur) const {
     // a Hadamard-folded weight reads the transformed input; a LoRA delta lives in the primal basis and reads `cur`
     ggml_tensor * cur_mm = build_hadamard_input(w, cur);
-    ggml_tensor * w_s    = get_weight_scale(w);
 
     // reduced draft LM head: multiply by the copy of the listed rows, then scatter into -inf logits (no LoRA)
     ggml_tensor * rows = nullptr;
-    if (vocab_subset != nullptr && ggml_n_dims(cur_mm) <= 2 && cur_mm->ne[1] > 0 && (w_s == nullptr || ggml_nelements(w_s) == 1)) {
+    if (vocab_subset != nullptr && ggml_n_dims(cur_mm) <= 2 && cur_mm->ne[1] > 0) {
         const auto it = vocab_subset->heads.find(w);
         rows = it != vocab_subset->heads.end() ? it->second : nullptr;
     }
 
-    ggml_tensor * res = ggml_mul_mat_ext(ctx0, rows ? rows : w, cur_mm, w_s, get_input_scale(w));
+    ggml_tensor * res = ggml_mul_mat_ext(ctx0, rows ? rows : w, cur_mm, get_weight_scale(w), get_input_scale(w));
 
     if (w->type == GGML_TYPE_NVFP4) {
         ggml_prec_set_acc(res, GGML_PREC_BF16);

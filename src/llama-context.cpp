@@ -2934,7 +2934,7 @@ uint32_t llama_context::graph_max_nodes() const {
         res += llama_sampler_backend_n_nodes(sampler) * cparams.n_outputs_max_per_seq;
     }
 
-    // build_lora_mm() adds up to 8 graph entries per reduced head: 5 nodes (ggml_fill, ggml_set_rows, three reshapes) and up to 3 leafs (the tensor ggml_fill takes its shape from, the ids, and the row copy when the head is also the token embedding)
+    // build_lora_mm() adds up to 8 entries per reduced head to the scheduler's hash set (sized by max_nodes, holds nodes and leafs): 5 nodes (ggml_fill, ggml_set_rows, three reshapes) and up to 3 leafs (ggml_fill's shape tensor, the ids, and the row copy when the head is also the token embedding)
     if (vocab_subset) {
         res += 8*(uint32_t) vocab_subset->heads.size();
     }
@@ -3172,11 +3172,22 @@ void llama_context::vocab_subset_init(const llama_token * list, size_t n_list) {
             continue;
         }
 
-        // the rows are copied as they are stored, so skip repacked and split weights
+        // the rows are read by byte offset, so skip repacked, row-split and tensor-parallel (meta device) weights
         ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(w->buffer);
         ggml_backend_dev_t         dev  = ggml_backend_buft_get_device(buft);
-        if (!ggml_backend_buft_is_host(buft) && (dev == nullptr || ggml_backend_dev_buffer_type(dev) != buft)) {
+        if ((!ggml_backend_buft_is_host(buft) && (dev == nullptr || ggml_backend_dev_buffer_type(dev) != buft)) ||
+                (dev != nullptr && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_META)) {
             LLAMA_LOG_WARN("%s: %s is in buffer type %s, not supported\n", __func__, w->name, ggml_backend_buft_name(buft));
+            continue;
+        }
+
+        // the rows are copied without their per-row weight scale, so such heads keep the full head (same lookup as get_weight_scale)
+        const ggml_tensor * w_s = model.w_scales.get(w);
+        if (w_s == nullptr && cparams.ctx_other != nullptr) {
+            w_s = llama_get_model(cparams.ctx_other)->w_scales.get(w);
+        }
+        if (w_s != nullptr && !ggml_is_scalar(w_s)) {
+            LLAMA_LOG_WARN("%s: %s has a per-row weight scale, not supported\n", __func__, w->name);
             continue;
         }
 
