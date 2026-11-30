@@ -2203,69 +2203,145 @@ static void ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
     }
 }
 
-static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
-    GGML_TENSOR_BINARY_OP_LOCALS
+enum class ggml_cuda_mul_mat_path {
+    cublas,
+    mmvf,
+    mmvf_transposed,
+    mmf,
+    mmvq,
+    mmq_few,
+    mmq,
+    fp8,
+};
 
-    if (ggml_cuda_op_mul_mat_use_fwht(dst) && ggml_cuda_op_fwht(ctx, src1, dst)) {
-        return;
-    }
-
-    // If src0 is a temporary compute buffer it may have some padding that needs to be cleared for mul_mat_vec_q or mul_mat_q.
-    // But if src0 is also a view of another tensor then this cannot be done safely because it may overwrite valid tensor data.
-    // Therefore, in such cases use cuBLAS.
+static ggml_cuda_mul_mat_path ggml_cuda_mul_mat_select(
+        const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, int device) {
+    // Clearing padding on a weight view can overwrite its parent.
     const bool bad_padding_clear = ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE
         && ggml_nbytes(src0) != ggml_backend_buffer_get_alloc_size(src0->buffer, src0) && src0->view_src;
-    // MMVQ, MMQ and MMVF (BF16 and FP8 weights) also read a BF16 src1, MMF only an F32 src1
     if (bad_padding_clear || (src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_BF16) || dst->type != GGML_TYPE_F32) {
-        ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
-        return;
+        return ggml_cuda_mul_mat_path::cublas;
     }
 
-    const int cc        = ggml_cuda_info().devices[ctx.device].cc;
-    const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
+    const int cc        = ggml_cuda_info().devices[device].cc;
+    const int warp_size = ggml_cuda_info().devices[device].warp_size;
+    const int64_t ne11  = src1->ne[1];
 
     if (ggml_cuda_should_use_mmvf(src0, src1->type, cc, warp_size, ne11, /*mul_mat_id =*/ false)) {
-        // The custom vector kernel can be used over batched cuBLAS GEMM.
-        // But this is only faster for GPUs without tensor cores or with a thin src0 matrix (particularly KQV in attention)
-        ggml_cuda_mul_mat_vec_f(ctx, src0, src1, nullptr, dst);
-        return;
+        return ggml_cuda_mul_mat_path::mmvf;
     }
     // A transposed vector can still use MMVF (i.e. ne01 == 1)
-    if (ne01 == 1 && ne11 > MMVF_MAX_BATCH_SIZE && ne2 == 1 && ne3 == 1
+    if (src0->ne[1] == 1 && ne11 > MMVF_MAX_BATCH_SIZE && dst->ne[2] == 1 && dst->ne[3] == 1
             && src0->type == GGML_TYPE_F32
             && ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst)
             && ggml_cuda_should_use_mmvf(src1, src0->type, cc, warp_size, /*ne11 =*/ 1, /*mul_mat_id =*/ false)) {
-        ggml_tensor dst_vec = *dst;
-        dst_vec.ne[0] = ne11;
-        dst_vec.ne[1] = 1;
-        dst_vec.nb[1] = dst_vec.nb[0]*ne11;
-        dst_vec.nb[2] = dst_vec.nb[1];
-        dst_vec.nb[3] = dst_vec.nb[1];
-        ggml_cuda_mul_mat_vec_f(ctx, src1, src0, nullptr, &dst_vec);
-        return;
+        return ggml_cuda_mul_mat_path::mmvf_transposed;
     }
     if (src1->type == GGML_TYPE_F32 && ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, ne11, /*mul_mat_id =*/ false)) {
-        ggml_cuda_mul_mat_f(ctx, src0, src1, nullptr, dst);
-        return;
+        return ggml_cuda_mul_mat_path::mmf;
     }
-    // from a per-type number of src1 columns up to 24, few-row MMQ is faster than MMVQ and MMQ
-    const bool use_mmq_few = ggml_cuda_should_use_mmq_few(src0, src1, nullptr, cc);
-    if (!use_mmq_few && ggml_cuda_should_use_mmvq(src0->type, cc, ne11)) {
-        ggml_cuda_mul_mat_vec_q(ctx, src0, src1, nullptr, dst);
-        return;
+    // Few-row MMQ takes priority over both MMVQ and regular MMQ.
+    if (ggml_cuda_should_use_mmq_few(src0, src1, nullptr, cc)) {
+        return ggml_cuda_mul_mat_path::mmq_few;
     }
-    if (use_mmq_few) {
-        ggml_cuda_mul_mat_q_few(ctx, src0, src1, nullptr, dst);
-        return;
+    if (ggml_cuda_should_use_mmvq(src0->type, cc, ne11)) {
+        return ggml_cuda_mul_mat_path::mmvq;
     }
     if (ggml_cuda_should_use_mmq(src0->type, cc, ne11, /*n_experts =*/ 0)) {
-        ggml_cuda_mul_mat_q(ctx, src0, src1, nullptr, dst);
+        return ggml_cuda_mul_mat_path::mmq;
+    }
+    return src0->type == GGML_TYPE_F8_E4M3 ? ggml_cuda_mul_mat_path::fp8 : ggml_cuda_mul_mat_path::cublas;
+}
+
+static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+    if (ggml_cuda_op_mul_mat_use_fwht(dst) && ggml_cuda_op_fwht(ctx, src1, dst)) {
         return;
     }
-    if (src0->type == GGML_TYPE_F8_E4M3 && ggml_cuda_mul_mat_fp8(ctx, src0, src1, dst)) {
-        return;
+    switch (ggml_cuda_mul_mat_select(src0, src1, dst, ctx.device)) {
+        case ggml_cuda_mul_mat_path::mmvf:
+            ggml_cuda_mul_mat_vec_f(ctx, src0, src1, nullptr, dst);
+            return;
+        case ggml_cuda_mul_mat_path::mmvf_transposed: {
+            ggml_tensor dst_vec = *dst;
+            dst_vec.ne[0] = src1->ne[1];
+            dst_vec.ne[1] = 1;
+            dst_vec.nb[1] = dst_vec.nb[0]*dst_vec.ne[0];
+            dst_vec.nb[2] = dst_vec.nb[1];
+            dst_vec.nb[3] = dst_vec.nb[2];
+            ggml_cuda_mul_mat_vec_f(ctx, src1, src0, nullptr, &dst_vec);
+            return;
+        }
+        case ggml_cuda_mul_mat_path::mmf:
+            ggml_cuda_mul_mat_f(ctx, src0, src1, nullptr, dst);
+            return;
+        case ggml_cuda_mul_mat_path::mmvq:
+            ggml_cuda_mul_mat_vec_q(ctx, src0, src1, nullptr, dst);
+            return;
+        case ggml_cuda_mul_mat_path::mmq_few:
+            ggml_cuda_mul_mat_q_few(ctx, src0, src1, nullptr, dst);
+            return;
+        case ggml_cuda_mul_mat_path::mmq:
+            ggml_cuda_mul_mat_q(ctx, src0, src1, nullptr, dst);
+            return;
+        case ggml_cuda_mul_mat_path::fp8:
+            if (ggml_cuda_mul_mat_fp8(ctx, src0, src1, dst)) {
+                return;
+            }
+            break;
+        case ggml_cuda_mul_mat_path::cublas:
+            break;
     }
     ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
+}
+
+static bool ggml_cuda_swiglu_mmq_matches(const ggml_cgraph * cgraph, int i, int device) {
+    if (i + 1 >= cgraph->n_nodes) {
+        return false;
+    }
+    const ggml_tensor * glu  = cgraph->nodes[i];
+    const ggml_tensor * down = cgraph->nodes[i + 1];
+    if (glu->op != GGML_OP_GLU || ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU ||
+            down->op != GGML_OP_MUL_MAT || down->src[1] != glu || glu->type != GGML_TYPE_F32 ||
+            !ggml_is_matrix(glu) || glu->ne[0] <= 0 || glu->ne[0] % 4 != 0 || glu->ne[1] <= 0) {
+        return false;
+    }
+
+    const ggml_tensor * gate    = glu->src[0];
+    const ggml_tensor * up      = glu->src[1];
+    const ggml_tensor * weights = down->src[0];
+    if (!gate || !up || gate->type != GGML_TYPE_F32 || up->type != GGML_TYPE_F32 ||
+            !ggml_are_same_shape(gate, glu) || !ggml_are_same_shape(up, glu) ||
+            !ggml_is_contiguous(gate) || !ggml_is_contiguous(up) || !ggml_is_contiguous(glu) ||
+            !weights->buffer || !ggml_is_matrix(weights) || !ggml_is_quantized(weights->type) ||
+            !ggml_backend_buft_is_cuda(weights->buffer->buft) || ggml_cuda_op_mul_mat_use_fwht(down)) {
+        return false;
+    }
+    return ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_GLU, GGML_OP_MUL_MAT }, { i + 1 }) &&
+        ggml_cuda_mul_mat_select(weights, glu, down, device) == ggml_cuda_mul_mat_path::mmq;
+}
+
+static const ggml_tensor * ggml_cuda_swiglu_mmq_scratch(const ggml_cgraph * cgraph, int i) {
+    const ggml_tensor * glu = cgraph->nodes[i];
+    // Only scheduler splits own scratch. Callback views have no UID and can expose F32.
+    if (cgraph->size != 0 || !cgraph->uid || glu->op != GGML_OP_GLU || !glu->extra || i + 1 >= cgraph->n_nodes) {
+        return nullptr;
+    }
+    const ggml_tensor * scratch = static_cast<const ggml_tensor *>(glu->extra);
+    return scratch->extra == cgraph->nodes[i + 1] ? scratch : nullptr;
+}
+
+static bool ggml_cuda_try_fuse_swiglu_mmq(ggml_backend_cuda_context * ctx, ggml_cgraph * cgraph, int i) {
+    const ggml_tensor * scratch = ggml_cuda_swiglu_mmq_scratch(cgraph, i);
+    if (!scratch || !scratch->data || !ggml_cuda_swiglu_mmq_matches(cgraph, i, ctx->device)) {
+        return false;
+    }
+    ggml_tensor * glu  = cgraph->nodes[i];
+    ggml_tensor * down = cgraph->nodes[i + 1];
+    if (!ggml_cuda_is_aligned(glu->src[0], 16) || !ggml_cuda_is_aligned(glu->src[1], 16)) {
+        return false;
+    }
+    ggml_cuda_mul_mat_q(*ctx, down->src[0], glu, nullptr, down, nullptr, scratch);
+    return true;
 }
 
 // returns true when ggml_cuda_mul_mat_id takes the fallback path that requires stream synchronization
@@ -3038,6 +3114,9 @@ static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx
     for (int i = 0; i < cgraph->n_nodes; i++) {
         ggml_cuda_graph::node_properties prop = {};
         memcpy(&prop.node, cgraph->nodes[i], sizeof(ggml_tensor));
+        if (const ggml_tensor * scratch = ggml_cuda_swiglu_mmq_scratch(cgraph, i)) {
+            prop.scratch_data = scratch->data;
+        }
 
         for (int j = 0; j < GGML_MAX_SRC; ++j) {
             if (cgraph->nodes[i]->src[j]) {
@@ -3315,7 +3394,10 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     continue;
                 }
 
-                int nodes_to_skip = ggml_cuda_fusion_disabled() ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
+                int nodes_to_skip = 0;
+                if (!ggml_cuda_fusion_disabled()) {
+                    nodes_to_skip = ggml_cuda_try_fuse_swiglu_mmq(cuda_ctx, cgraph, i) ? 1 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
+                }
 
                 if (nodes_to_skip != 0) {
 #ifdef GGML_CUDA_DEBUG
@@ -3498,10 +3580,37 @@ static void ggml_backend_cuda_event_wait(ggml_backend_t backend, ggml_backend_ev
 static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
 
+    static bool enable_graph_optimization = [] {
+        const char * env = getenv("GGML_CUDA_GRAPH_OPT");
+        return env != nullptr && atoi(env) == 1;
+    }();
+
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        ggml_tensor * glu = cgraph->nodes[i];
+        if (glu->op == GGML_OP_GLU) {
+            glu->extra = nullptr;
+        }
+    }
     if (!ggml_cuda_fusion_disabled()) {
         // add alloc deps for performance positive fusions. This may increase the overall compute buffer size.
         // TODO: consolidate fusion paths in graph_optimize and graph_compute
         ggml_cuda_fusion_add_alloc_deps(cuda_ctx, cgraph, params);
+
+        // The scratch pair executes on a single stream.
+        if (!enable_graph_optimization && params->add_scratch) {
+            for (int i = 0; i + 1 < cgraph->n_nodes; ++i) {
+                if (ggml_cuda_swiglu_mmq_matches(cgraph, i, cuda_ctx->device)) {
+                    ggml_tensor * glu  = cgraph->nodes[i];
+                    ggml_tensor * down = cgraph->nodes[i + 1];
+                    const size_t nbytes = ggml_cuda_mmq_swiglu_scratch_size(down, cuda_ctx->device);
+                    if (nbytes > 0) {
+                        ggml_tensor * scratch = params->add_scratch(params->user_data, nbytes, glu, down);
+                        scratch->extra = down;
+                        glu->extra = scratch;
+                    }
+                }
+            }
+        }
     }
 
 #ifdef USE_CUDA_GRAPH
@@ -3512,11 +3621,6 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
     GGML_UNUSED(cuda_ctx);
     GGML_UNUSED(cgraph);
 #endif
-
-    static bool enable_graph_optimization = [] {
-        const char * env     = getenv("GGML_CUDA_GRAPH_OPT");
-        return env != nullptr && atoi(env) == 1;
-    }();
 
     if (!enable_graph_optimization) {
         return;

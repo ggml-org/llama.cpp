@@ -161,9 +161,41 @@ static int ggml_cuda_mmq_get_J_best(
     return J_best;
 }
 
+static size_t ggml_cuda_mmq_src1_padding(int tile_cols, int nthreads) {
+    // A tile can read up to tile_cols - 1 extra columns.
+    const size_t load_chunk = nthreads * sizeof(int);
+    return ((tile_cols * sizeof(block_q8_1_mmq) + load_chunk - 1) / load_chunk) * load_chunk;
+}
+
+static size_t ggml_cuda_mmq_dense_src1_size(
+        int64_t row_size, int64_t nrows, size_t block_size, size_t block_elements, size_t padding) {
+    return nrows * (row_size / block_elements) * block_size + padding;
+}
+
+size_t ggml_cuda_mmq_swiglu_scratch_size(const ggml_tensor * dst, int device) {
+    const ggml_tensor * weights = dst->src[0];
+    const ggml_tensor * glu     = dst->src[1];
+    const auto & dev = ggml_cuda_info().devices[device];
+    const ggml_prec prec = ggml_cuda_mmq_get_prec_src1(weights->type, ggml_prec_get_src(dst, 1), dev.cc);
+    if (prec != GGML_PREC_Q8 || glu->ne[0] > INT_MAX - MATRIX_ROW_PADDING || glu->ne[1] > INT_MAX) {
+        return 0;
+    }
+
+    int nthreads = 0;
+    const int tile_cols = ggml_cuda_mmq_get_J_best(
+            weights->type, glu->ne[1], ggml_cuda_mmq_needs_fallback(weights->ne[1]), dev.cc, dev.smpbo, prec, &nthreads);
+    if (!tile_cols) {
+        return 0;
+    }
+
+    const int64_t row_size = GGML_PAD(glu->ne[0], MATRIX_ROW_PADDING);
+    return ggml_cuda_mmq_dense_src1_size(
+            row_size, glu->ne[1], sizeof(block_q8_1_mmq), QK8_1_MMQ, ggml_cuda_mmq_src1_padding(tile_cols, nthreads));
+}
+
 void ggml_cuda_mul_mat_q(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
-        const ggml_cuda_mm_fusion_args_host * fusion) {
+        const ggml_cuda_mm_fusion_args_host * fusion, const ggml_tensor * swiglu_scratch) {
     GGML_ASSERT(        src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16);
     GGML_ASSERT(        dst->type  == GGML_TYPE_F32);
     GGML_ASSERT(!ids || ids->type  == GGML_TYPE_I32); // Optional, used for batched GGML_MUL_MAT_ID.
@@ -259,23 +291,29 @@ void ggml_cuda_mul_mat_q(
     }
     GGML_ASSERT(J_best > 0);
 
-    // A tile of size J can read in at most J - 1 extra columns.
-    // For simplicity, round up the padding of a full tile to a multiple of the number of bytes that nthreads can load in parallel.
-    const size_t src1_load_chunk_size = nthreads_best * sizeof(int);
-    const size_t src1_q8_1_padding = ((J_best * sizeof(block_q8_1_mmq) + src1_load_chunk_size - 1) / src1_load_chunk_size)
-        * src1_load_chunk_size;
+    const size_t src1_q8_1_padding = ggml_cuda_mmq_src1_padding(J_best, nthreads_best);
 
     if (!ids) {
         const int ntj = (ne1 + J_best - 1) / J_best;
 
-        const size_t nbytes_src1_q8_1 = ne13*ne12 * ne11*ne10_padded * y_block_size/y_values_per_block + src1_q8_1_padding;
-        ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool(), nbytes_src1_q8_1);
+        const size_t nbytes_src1_q8_1 = ggml_cuda_mmq_dense_src1_size(
+                ne10_padded, ne13*ne12*ne11, y_block_size, y_values_per_block, src1_q8_1_padding);
+        ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool());
         ggml_cuda_pool_alloc<float> src1_scale(ctx.pool());
-        if (src0->type == GGML_TYPE_NVFP4 && use_native_fp4) {
-            src1_scale.alloc(ne13*ne12*ne11);
-        }
 
-        {
+        void * src1_packed = nullptr;
+        if (swiglu_scratch) {
+            GGML_ASSERT(!fusion && !use_native_fp4 && ne12 == 1 && ne13 == 1);
+            GGML_ASSERT(ggml_nbytes(swiglu_scratch) >= nbytes_src1_q8_1);
+            src1_packed = swiglu_scratch->data;
+            quantize_mmq_q8_1_swiglu_cuda((const float *) src1->src[0]->data, (const float *) src1->src[1]->data,
+                    src1_packed, src0->type, ne10, ne11, ne10_padded, stream);
+        } else {
+            src1_q8_1.alloc(nbytes_src1_q8_1);
+            src1_packed = src1_q8_1.get();
+            if (src0->type == GGML_TYPE_NVFP4 && use_native_fp4) {
+                src1_scale.alloc(ne13*ne12*ne11);
+            }
             const int64_t s11 = src1->nb[1] / ts_src1;
             const int64_t s12 = src1->nb[2] / ts_src1;
             const int64_t s13 = src1->nb[3] / ts_src1;
@@ -290,8 +328,8 @@ void ggml_cuda_mul_mat_q(
                 quantize_mmq_q8_1_cuda(src1->data, src1->type, nullptr, src1_q8_1.get(), src0->type, ne10, s11, s12, s13, ne10_padded,
                                        ne11, ne12, ne13, stream);
             }
-            CUDA_CHECK(cudaGetLastError());
         }
+        CUDA_CHECK(cudaGetLastError());
 
         // Stride depends on quantization format
         const int64_t s12 = use_native_fp4 ?
@@ -300,7 +338,7 @@ void ggml_cuda_mul_mat_q(
         const int64_t s13 = ne12*s12;
 
         const mmq_args args = {
-            src0_d, src0->type, (const int *) src1_q8_1.ptr, nullptr, nullptr, dst_d,
+            src0_d, src0->type, (const int *) src1_packed, nullptr, nullptr, dst_d,
             src0->type == GGML_TYPE_NVFP4 && use_native_fp4 ? src1_scale.ptr : nullptr,
             ne00, ne01, ne1, s01, ne11, s1,
             ne02, ne12, s02, s12, s2,
