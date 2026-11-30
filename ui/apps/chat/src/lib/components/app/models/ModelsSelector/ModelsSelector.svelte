@@ -75,6 +75,12 @@
 	);
 	let isOffline = $derived(!!serverStore.error);
 
+	// the button carries the model's name alone unless asked for more: the quant and draft badges
+	// stay in the list, where there is room for them
+	let showTriggerBadges = $derived(
+		(settingsStore.config[SETTINGS_KEYS.SHOW_MODEL_BADGES_IN_SELECTOR] ?? false) === true
+	);
+
 	/** A phone's trigger: a finger's size, and the body text a phone reads. */
 	const MODEL_TRIGGER_PHONE_CLASS =
 		'relative max-md:h-7 max-md:gap-1.5 max-md:px-2.25 max-md:text-body-sm';
@@ -257,8 +263,9 @@
 		{#if selectedOption}
 			<ModelId
 				class="min-w-0 overflow-hidden"
-				draftSidecars={selectedOption.draftSidecars}
+				draftSidecars={showTriggerBadges ? selectedOption.draftSidecars : []}
 				hideOrgName={!showOrgName || isDefaultOrgModel(selectedOption.model)}
+				hideQuantization={showTriggerBadges ? undefined : true}
 				modelId={selectedOption.model}
 			/>
 
@@ -338,6 +345,7 @@
 			onSearchKeyDown={handleSearchKeyDown}
 			{showOrgName}
 			{showReasoning}
+			{showTriggerBadges}
 			{triggerVariant}
 		/>
 	{/if}
@@ -404,8 +412,9 @@
 					{#if selectedOption}
 						<ModelId
 							class="{MODEL_TRIGGER_CONTENT_CLASS} min-w-0 overflow-hidden"
-							draftSidecars={selectedOption.draftSidecars}
+							draftSidecars={showTriggerBadges ? selectedOption.draftSidecars : []}
 							hideOrgName={!showOrgName || isDefaultOrgModel(selectedOption.model)}
+							hideQuantization={showTriggerBadges ? undefined : true}
 							modelId={selectedOption.model}
 						/>
 					{/if}

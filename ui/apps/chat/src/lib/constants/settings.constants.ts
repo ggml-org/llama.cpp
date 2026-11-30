@@ -410,6 +410,13 @@ export const SETTINGS_REGISTRY: SettingsSectionEntry[] = [
 			},
 			{
 				defaultValue: false,
+				help: 'Keep the quantization and draft badges (e.g. Q8_0, MTP) on the model shown in the selector button. Off keeps the button to the model name alone; the badges stay in the list.',
+				key: SETTINGS_KEYS.SHOW_MODEL_BADGES_IN_SELECTOR,
+				label: 'Show quant and draft badges in the models selector button',
+				type: SettingsFieldType.CHECKBOX
+			},
+			{
+				defaultValue: false,
 				help: 'Display the organization name alongside model names in the models selector: its button, and the rows of its dropdown and sheet.',
 				key: SETTINGS_KEYS.SHOW_MODEL_ORG_NAME,
 				label: 'Show organization name in model selector',
