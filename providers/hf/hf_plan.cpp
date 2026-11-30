@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <functional>
 #include <regex>
 #include <string>
 #include <vector>
@@ -205,6 +206,27 @@ common_download_hf_plan get_plan(
     }
 
     return plan;
+}
+
+common_download_task make_task(
+    const hf_cache::hf_file & file,
+    const common_download_opts & opts,
+    std::function<void()> on_done) {
+    common_download_task task;
+    task.opts       = opts;
+    task.url        = file.url;
+    task.local_path = file.local_path;
+    task.on_done    = std::move(on_done);
+    task.skip_etag  = true;
+    task.lock_path  = hf_cache::get_lock_path(file.repo_id, file.oid);
+    task.alt_path   = file.final_path;
+    return task;
+}
+
+std::string finalize(
+    const hf_cache::hf_file & file,
+    const std::function<bool()> & keep_waiting) {
+    return hf_cache::finalize_file(file, keep_waiting);
 }
 
 } // namespace hf_plan

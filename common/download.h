@@ -70,16 +70,9 @@ struct common_download_task {
     std::string url;
     std::string local_path;
     std::function<void()> on_done;
-    bool is_hf = false;
+    bool skip_etag = false;
     std::string lock_path;
     std::string alt_path; // HF snapshot path, also treated as cached (the blob may be moved there)
-
-    common_download_task() = default;
-    common_download_task(hf_cache::hf_file f,
-            const common_download_opts & opts,
-            std::function<void()> on_done = nullptr)
-        : opts(opts), url(f.url), local_path(f.local_path), on_done(on_done), is_hf(true),
-          lock_path(hf_cache::get_lock_path(f.repo_id, f.oid)), alt_path(f.final_path) {}
 };
 
 void common_download_run_tasks(const std::vector<common_download_task> & tasks);

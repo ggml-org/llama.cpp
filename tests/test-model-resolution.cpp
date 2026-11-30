@@ -6,6 +6,7 @@
 #include "arg.h"
 #include "common.h"
 #include "download.h"
+#include "hf_plan.h"
 #include "http.h"
 #include "log.h"
 
@@ -444,6 +445,46 @@ static void test_plan_partials() {
     REQUIRE(fs::path(parts[1].path).lexically_normal() == (blobs / "0000000000000000000000000000000000000003.downloadInProgress").lexically_normal());
 
     fs::remove_all(cache_dir / "models--test--partial");
+    g_repos.clear();
+}
+
+//
+// the provider task DTO and finalization: the fields the generic downloader
+// consumes, and the cancel callback the finalize wait honors
+//
+
+static void test_hf_plan_task() {
+    namespace fs = std::filesystem;
+
+    printf("test-model-resolution: HF plan task\n");
+
+    g_context = "HF plan task";
+    g_repos.clear();
+    g_repos["test/task"] = { "model-Q4_0.gguf" };
+
+    const auto plan = common_download_get_hf_plan(model_ref("test/task:Q4_0"), {});
+    const auto & file = plan.primary;
+
+    const common_download_opts opts;
+    const auto task = hf_plan::make_task(file, opts);
+
+    REQUIRE(task.url == file.url);
+    REQUIRE(task.local_path == file.local_path);
+    REQUIRE(task.skip_etag);
+    REQUIRE(task.lock_path == hf_cache::get_lock_path(file.repo_id, file.oid));
+    REQUIRE(task.alt_path == file.final_path);
+
+    common_download_task url_task;
+    REQUIRE(!url_task.skip_etag);
+
+    cache_put("test/task", "model-Q4_0.gguf");
+    REQUIRE(hf_plan::finalize(file) == file.final_path);
+
+    bool cancelled = true;
+    const std::function<bool()> keep_waiting = [&cancelled]() { return !cancelled; };
+    REQUIRE(hf_plan::finalize(file, keep_waiting) == file.final_path);
+
+    fs::remove_all(cache_dir / "models--test--task");
     g_repos.clear();
 }
 
@@ -2950,6 +2991,7 @@ int main(void) {
 
     test_plan_resolution();
     test_plan_partials();
+    test_hf_plan_task();
     test_sidecar_removal();
     test_shared_removal();
     test_real_repos();

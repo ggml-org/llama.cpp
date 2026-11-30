@@ -716,7 +716,7 @@ void common_download_run_tasks(const std::vector<common_download_task> & tasks) 
     for (const auto & task : tasks) {
         futures.push_back(std::async(std::launch::async,
             [&task]() {
-                return common_download_file_single(task.url, task.local_path, task.opts, task.is_hf, task.lock_path, task.alt_path);
+                return common_download_file_single(task.url, task.local_path, task.opts, task.skip_etag, task.lock_path, task.alt_path);
             }
         ));
     }
