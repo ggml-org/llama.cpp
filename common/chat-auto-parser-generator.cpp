@@ -8,6 +8,7 @@
 #include "parsers/parsers.h"
 #include "peg-parser.h"
 
+#include <algorithm>
 #include <stdexcept>
 #include <string>
 
@@ -31,10 +32,44 @@ common_chat_params peg_generator::generate_parser(const common_chat_template &  
 common_chat_params peg_generator::generate_parser(const common_chat_template &    tmpl,
                                                   const struct generation_params & inputs,
                                                   const autoparser &              autoparser) {
+    const auto & hint = inputs.tool_choice.prompt_hint;
+    auto message_index = inputs.add_generation_prompt && !hint.empty() ? inputs.messages.size() : 0;
+    while (message_index > 0) {
+        const auto & role = inputs.messages.at(message_index - 1).at("role");
+        if (role == "user" || role == "system") {
+            break;
+        }
+        --message_index;
+    }
+
+    std::optional<generation_params> hinted_inputs;
+    if (message_index > 0) {
+        auto & message = hinted_inputs.emplace(inputs).messages.at(message_index - 1);
+        auto & content = message.at("content");
+        auto * text = &content;
+        if (content.is_array()) {
+            if (message.at("role") == "user") {
+                text = !content.empty() && content.back().at("type") == "text" ? &content.back().at("text") : nullptr;
+            } else {
+                const auto first_text = std::find_if(content.begin(), content.end(), [](const json & part) {
+                    return part.at("type") == "text";
+                });
+                text = first_text != content.end() ? &first_text.value().at("text") : nullptr;
+            }
+        }
+        if (text) {
+            const auto message_text = text->get<std::string>();
+            *text = message_text.empty() ? hint : message_text + "\n\n" + hint;
+        } else {
+            content.push_back({{"type", "text"}, {"text", hint}});
+        }
+    }
+
+    const auto & render_inputs = hinted_inputs ? *hinted_inputs : inputs;
     // Create the result structure
     common_chat_params data;
-    data.prompt            = common_chat_template_direct_apply(tmpl, inputs);
-    data.generation_prompt = common_chat_template_generation_prompt(tmpl, inputs);
+    data.prompt            = common_chat_template_direct_apply(tmpl, render_inputs);
+    data.generation_prompt = common_chat_template_generation_prompt(tmpl, render_inputs);
     data.format            = COMMON_CHAT_FORMAT_PEG_NATIVE;
     data.preserved_tokens  = autoparser.preserved_tokens;
     data.additional_stops.insert(data.additional_stops.end(),
@@ -64,7 +99,7 @@ common_chat_params peg_generator::generate_parser(const common_chat_template &  
     data.parser = autoparser.build_parser(inputs, parser_generation_prompt);
 
     // Build grammar if tools are present
-    bool has_tools =
+    const bool has_tools =
         autoparser.tools.format.mode != tool_format::NONE && inputs.tools.is_array() && !inputs.tools.empty();
     std::string trigger_marker = !autoparser.tools.format.section_start.empty() ? autoparser.tools.format.section_start :
                                                                                   autoparser.tools.format.per_call_start;

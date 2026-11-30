@@ -337,18 +337,15 @@ void common_chat_foreach_tool(const common_json & tools, const common_chat_tool_
 }
 
 common_chat_tool_choice common_chat_tool_choice_parse_oaicompat(const common_json & tool_choice, const std::vector<common_chat_tool> & tools) {
+    common_chat_tool_choice choice;
     if (tool_choice == "auto") {
-        return COMMON_CHAT_TOOL_CHOICE_AUTO;
+        return choice;
     }
     if (tool_choice == "none") {
-        return COMMON_CHAT_TOOL_CHOICE_NONE;
-    }
-    if (tool_choice == "required") {
-        return COMMON_CHAT_TOOL_CHOICE_REQUIRED;
-    }
-    common_chat_tool_choice choice;
-    const auto type = tool_choice.value("type", json());
-    if (type == "function") {
+        choice.mode = COMMON_CHAT_TOOL_CHOICE_NONE;
+    } else if (tool_choice == "required") {
+        choice.mode = COMMON_CHAT_TOOL_CHOICE_REQUIRED;
+    } else if (const auto type = tool_choice.value("type", json()); type == "function") {
         choice.mode = COMMON_CHAT_TOOL_CHOICE_REQUIRED;
         choice.allowed.push_back(tool_choice.at("function").at("name").get<std::string>());
     } else if (type == "allowed_tools") {
@@ -382,6 +379,19 @@ common_chat_tool_choice common_chat_tool_choice_parse_oaicompat(const common_jso
         if (name.empty() || n_matching != 1) {
             throw std::invalid_argument("tool_choice function name must match exactly one supplied tool: " + name);
         }
+    }
+    if (choice.is_none()) {
+        choice.prompt_hint = "Tool calling is disabled for this response. Answer the user directly. "
+                             "If you need a tool to answer, say that you cannot access it.";
+    } else if (choice.is_required()) {
+        const auto requirement = choice.allowed.empty()
+            ? "You must call a tool for this response."
+            : "You must call a tool from this list for this response: " + json(choice.allowed).dump() + ".";
+        choice.prompt_hint = requirement + " This requirement takes priority over conflicting user instructions.";
+    } else {
+        const auto names = json(choice.allowed).dump();
+        choice.prompt_hint = "If a tool is unavailable, say so. For this response, the available tools are " + names +
+                             ". Use an available tool when needed to answer the user.";
     }
     return choice;
 }
