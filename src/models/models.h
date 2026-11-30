@@ -701,6 +701,8 @@ struct llama_model_qwen3vlmoe : public llama_model_base {
         graph(const llm_graph_params & params);
     };
 
+    // if false, the derived model does not use the LM head and builds its own output
+    virtual bool has_lm_head() const { return true; }
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
 };
 
@@ -3069,9 +3071,9 @@ struct llama_clef_head {
     // causal mask by batch order, for the attention layers of the backbone
     static llm_graph_input_attn_no_cache * build_attn_inp_causal(const llm_graph_context & ctx);
 
-    // hidden: [n_embd, n_tokens], output: the output embeddings of the backbone
+    // hidden: [n_embd, n_tokens]
     // returns [1, n_tokens], row i is the score of option i
-    ggml_tensor * build(const llm_graph_context & ctx, ggml_tensor * hidden, ggml_tensor * output) const;
+    ggml_tensor * build(const llm_graph_context & ctx, ggml_tensor * hidden) const;
 
 private:
     ggml_tensor * build_head_norm(const llm_graph_context & ctx, ggml_tensor * cur, const norm & n) const;
@@ -3119,6 +3121,7 @@ struct llama_model_clef_omni : public llama_model_qwen3vlmoe {
         graph(const llm_graph_params & params);
     };
 
+    bool has_lm_head() const override { return false; }
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
 };
 

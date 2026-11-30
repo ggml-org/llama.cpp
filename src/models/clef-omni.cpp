@@ -89,7 +89,7 @@ llama_model_clef_omni::graph::graph(const llm_graph_params & params) : llm_graph
     cb(cur, "result_norm", -1);
 
     // the head is always evaluated, so that the graph has the same nodes for every batch
-    cur = model.head.build(*this, cur, model.head.output_lexical);
+    cur = model.head.build(*this, cur);
 
     res->t_embd = cur;
 
