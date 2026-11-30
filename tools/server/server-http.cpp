@@ -537,7 +537,9 @@ bool server_http_context::init_listener(const common_params & params) {
                         return false;
                     }
                     if (isolation) {
-                        res.set_header("Cross-Origin-Embedder-Policy", "require-corp");
+                        // credentialless, not require-corp: remote images such as MCP server icons
+                        // load straight from their host, without credentials
+                        res.set_header("Cross-Origin-Embedder-Policy", "credentialless");
                         res.set_header("Cross-Origin-Opener-Policy",   "same-origin");
                     }
                     res.set_header("Cache-Control", cache_control);
