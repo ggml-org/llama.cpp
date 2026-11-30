@@ -42,7 +42,6 @@
 		readonly = false
 	}: Props = $props();
 
-	const scrollClasses = $derived(limitToSingleRow ? 'first:ml-4 last:mr-4' : '');
 	// Carousel items must keep their width; wrapped attachments (message bubbles)
 	// shrink so wide images fit the bubble instead of overflowing it
 	const layoutClasses = $derived(limitToSingleRow ? 'flex-shrink-0' : 'min-w-0');
@@ -79,7 +78,7 @@
 				: null}
 	{#if mcpPrompt}
 		<ChatAttachmentsListItemMcpPrompt
-			class="max-w-75 min-w-50 flex-shrink-0 {className} {scrollClasses}"
+			class="max-w-75 min-w-50 flex-shrink-0 {className}"
 			isLoading={item.isLoading}
 			loadError={item.loadError}
 			onRemove={onFileRemove ? () => onFileRemove(item.id) : undefined}
@@ -92,13 +91,13 @@
 
 	<ChatAttachmentsListItemMcpResource
 		attachment={toMcpResourceAttachment(mcpResource, item.id)}
-		class="flex-shrink-0 {className} {scrollClasses}"
+		class="flex-shrink-0 {className}"
 		onclick={() => onMcpResourcePreview?.(mcpResource)}
 	/>
 {:else if isAudioFile(item.attachment, item.uploadedFile)}
 	<!-- a clip plays where it is: the waveform takes the presses a chip would -->
 	<ChatAttachmentsListItemVoice
-		class="{layoutClasses} {className} {scrollClasses}"
+		class="{layoutClasses} {className}"
 		{item}
 		onRemove={onFileRemove}
 		{readonly}
@@ -106,7 +105,7 @@
 	/>
 {:else if item.isImage && item.preview}
 	<ChatAttachmentsListItemThumbnailImage
-		class="{layoutClasses} cursor-pointer {className} {scrollClasses}"
+		class="{layoutClasses} cursor-pointer {className}"
 		height={imageHeight}
 		id={item.id}
 		{imageClass}
@@ -132,7 +131,7 @@
 			: `PDF, ${pageCount} ${pageCount === 1 ? 'page' : 'pages'}`}
 
 	<ChatAttachmentsListItemThumbnailImage
-		class="{layoutClasses} cursor-pointer {className} {scrollClasses}"
+		class="{layoutClasses} cursor-pointer {className}"
 		height={imageHeight}
 		id={item.id}
 		{imageClass}
@@ -147,7 +146,7 @@
 {:else}
 	<ChatAttachmentsListItemThumbnailFile
 		attachment={item.attachment}
-		class="flex-shrink-0 cursor-pointer {className} {scrollClasses}"
+		class="flex-shrink-0 cursor-pointer {className}"
 		id={item.id}
 		name={item.name}
 		onRemove={onFileRemove}
