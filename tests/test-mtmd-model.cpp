@@ -32,6 +32,9 @@
 // random data
 //
 
+// M_PI is not defined on Windows without _USE_MATH_DEFINES
+static const float TEST_PI = 3.14159265358979323846f;
+
 static std::vector<float> g_normal_pool;
 static const size_t NORMAL_POOL_SIZE = 4 * 1024 * 1024;
 
@@ -1664,7 +1667,7 @@ static void g4_add_mel_frontend(mmproj_writer & w, uint32_t n_mel, int n_fft, in
     g4_tensor_data(w, TN_MEL_FILTERS, filters);
     std::vector<float> window(n_window);
     for (int i = 0; i < n_window; i++) {
-        window[i] = 0.5f - 0.5f * cosf(2.0f * (float) M_PI * i / n_window);
+        window[i] = 0.5f - 0.5f * cosf(2.0f * TEST_PI * i / n_window);
     }
     g4_tensor_data(w, TN_WINDOW, window);
 }
@@ -4529,7 +4532,7 @@ static std::vector<test_input> make_inputs(const test_model & tm) {
     auto add_audio = [&](float seconds) {
         std::vector<float> pcm((size_t) (seconds * 16000));
         for (size_t i = 0; i < pcm.size(); i++) {
-            pcm[i] = 0.3f * sinf(2.0f * (float) M_PI * 440.0f * i / 16000.0f) + 0.05f * g_normal_pool[i % NORMAL_POOL_SIZE];
+            pcm[i] = 0.3f * sinf(2.0f * TEST_PI * 440.0f * i / 16000.0f) + 0.05f * g_normal_pool[i % NORMAL_POOL_SIZE];
         }
         res.push_back({fmt("audio %.1fs", seconds), mtmd::bitmap(mtmd_bitmap_init_from_audio(pcm.size(), pcm.data()))});
     };
@@ -4687,7 +4690,7 @@ static void run_stream(run_ctx & rc, const test_model & tm) {
     const int sample_rate = mtmd_get_audio_sample_rate(rc.ctx);
     std::vector<float> pcm((size_t) sample_rate * 3);
     for (size_t i = 0; i < pcm.size(); i++) {
-        pcm[i] = 0.3f * sinf(2.0f * (float) M_PI * 440.0f * i / sample_rate) + 0.05f * g_normal_pool[i % NORMAL_POOL_SIZE];
+        pcm[i] = 0.3f * sinf(2.0f * TEST_PI * 440.0f * i / sample_rate) + 0.05f * g_normal_pool[i % NORMAL_POOL_SIZE];
     }
 
     std::vector<float> out;
