@@ -6936,7 +6936,10 @@ struct test_mul_mat_id : public test_case {
             ggml_backend_tensor_set(storage, prefix.data(), 0, prefix.size()*sizeof(float));
         }
         if (scale_gran == 3) {
-            // skipped slots stay zero with an infinite scale
+            // skipped slots stay zero with an infinite scale, positive inputs keep the other slots at +inf
+            for (const char * name : {"as", "b"}) {
+                init_tensor_uniform(ggml_get_tensor(ctx, name), 0.1f, 1.0f);
+            }
             const float inf = INFINITY;
             ggml_backend_tensor_set(ggml_get_tensor(ctx, "s"), &inf, 0, sizeof(float));
         }
