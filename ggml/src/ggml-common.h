@@ -1138,11 +1138,11 @@ GGML_TABLE_BEGIN(uint32_t, iq3s_grid, 512)
 GGML_TABLE_END()
 
 GGML_TABLE_BEGIN(int8_t, kvalues_iq2nl, 4)
-    -127, -49, 9, 88,
+    -127, -45, 10, 78,
 GGML_TABLE_END()
 
 GGML_TABLE_BEGIN(int8_t, kvalues_iq3nl, 8)
-    -127, -78, -45, -18, 3, 30, 62, 107,
+    -127, -80, -46, -18, 5, 32, 64, 109,
 GGML_TABLE_END()
 
 // TODO: fix name to kvalues_iq4_nl
