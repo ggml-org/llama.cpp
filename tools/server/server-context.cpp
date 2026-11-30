@@ -306,6 +306,7 @@ struct server_slot {
     std::vector<std::vector<llama_token_data>> spec_draft_q;
     llama_tokens spec_prompt;
     std::vector<int32_t> spec_i_batch;
+    int32_t spec_dead_rows = 0;
     common_prompt_checkpoint spec_ckpt;
     bool spec_is_replay = false;
     std::mt19937 spec_synth_rng;
@@ -438,6 +439,7 @@ struct server_slot {
         SLT_DBG(*this, "%s", "\n");
 
         spec_is_replay = false;
+        spec_dead_rows = 0;
 
         last_nl_pos    = 0;
         generated      = {};
@@ -659,6 +661,10 @@ struct server_slot {
             add_ok &= batch.add(id, sampled, pos0++, true, false);
             for (auto token : spec_draft) {
                 add_ok &= batch.add(this->id, token, pos0++, true, false);
+            }
+            // Causal tail rows do not affect live logits. Rollback removes them with the rejected suffix.
+            for (int32_t i = 0; i < spec_dead_rows; ++i) {
+                add_ok &= batch.add(this->id, spec_draft.back(), pos0++, true, false);
             }
         }
 
@@ -3835,6 +3841,7 @@ private:
             }
 
             generating.push_back(&slot);
+            slot.spec_dead_rows = 0;
 
             if (spec) {
                 common_speculative_get_draft_params(spec.get(), slot.id).drafting = false;
@@ -3900,6 +3907,12 @@ private:
         iterate(drafting, [&](server_slot & slot) {
             auto & draft = slot.spec_draft;
             auto & ckpt  = slot.spec_ckpt;
+
+            if (params_base.speculative.has_ans() && !draft.empty()) {
+                const auto & dp = common_speculative_get_draft_params(spec.get(), slot.id);
+                const int32_t draft_limit = std::min(dp.n_max, (int32_t) params_base.speculative.ans_cycle_times.size() - 1);
+                slot.spec_dead_rows = draft_limit - (int32_t) draft.size();
+            }
 
             slot.stats.n_draft_tokens += draft.size();
 
@@ -4623,6 +4636,34 @@ private:
         return true;
     }
 
+    uint32_t ans_verifier_live_rows() const {
+        const auto & sp = params_base.speculative;
+        if (!spec || !sp.has_ans() || batch.view.size() != batch.size()) {
+            return 0;
+        }
+
+        const auto & slot = *batch.slot_batched;
+        const int32_t n_live = (int32_t) slot.spec_i_batch.size();
+        if (n_live < 2 || n_live + slot.spec_dead_rows != batch.size() ||
+                slot.spec_is_replay || slot.task->params.sampling.temp != 0.0f) {
+            return 0;
+        }
+
+        // A KV cache retry can keep the full view after dropping its padding.
+        const auto & dp = common_speculative_get_draft_params(spec.get(), slot.id);
+        const int32_t draft_limit = std::min(dp.n_max, (int32_t) (sp.ans_cycle_times.size() - 1));
+        if (batch.size() - 1 != draft_limit) {
+            return 0;
+        }
+
+        const bool needs_full_rows = slot.need_embd() || params_base.cb_eval ||
+            params_base.sampling.backend_sampling || slot.task->params.sampling.backend_sampling;
+        if (needs_full_rows) {
+            return 0;
+        }
+        return n_live;
+    }
+
     // returns true = success ; false = retry with smaller batch size
     // throw std::runtime_error on fatal error
     bool decode(int32_t & n_batch, int32_t off) {
@@ -4656,11 +4697,13 @@ private:
             has_output |= batch.tokens[i].output;
         }
 
+        const uint32_t live_rows = ans_verifier_live_rows();
+
         // yield to the queue, so we can still handle metrics tasks while decoding
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
         queue_tasks.yield_to_queue([&]() {
-            ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+            ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get(live_rows));
             if (ret == 0 && has_output) {
                 llama_synchronize(ctx_tgt);
             }
@@ -4723,6 +4766,12 @@ private:
         //       for now, always re-evaluate for simplicity
         //       ref: https://github.com/ggml-org/llama.cpp/pull/22728#issuecomment-4400925384
         if (spec) {
+            // Only inject live rows into the drafter.
+            if (batch.slot_batched->spec_dead_rows) {
+                const int32_t n_live = batch.size() - batch.slot_batched->spec_dead_rows;
+                batch.view.tokens.resize(std::clamp(n_live - off, 0, batch.view.size()));
+            }
+
             bool ok = true;
             queue_tasks.yield_to_queue([&]() {
                 ok = common_speculative_process(spec.get(), batch.view);
@@ -4926,7 +4975,7 @@ private:
 
                 GGML_ASSERT(accepted.size() >= 1);
 
-                const uint32_t n_rollback = slot.spec_draft.size() + 1 - accepted.size();
+                const uint32_t n_rollback = slot.spec_draft.size() + 1 + slot.spec_dead_rows - accepted.size();
 
                 // the recurrent snapshots are only guaranteed for batches of up to n_rs_seq + 1 tokens, so a longer draft uses its checkpoint
                 const bool use_ckpt_tgt =

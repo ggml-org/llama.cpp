@@ -161,9 +161,41 @@ static int ggml_cuda_mmq_get_J_best(
     return J_best;
 }
 
-void ggml_cuda_mul_mat_q(
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// The stock planner emits an increasing token ordinal within each expert's columns.
+// Keep its tile coordinates, K splits, route IDs, and quantized activations intact.
+static __global__ void clip_nvfp4_dead_routes(
+        const int32_t * live_rows, const int32_t * ids_dst, ggml_cuda_mm_id_tile_spec * tile_spec,
+        float4 * dst, const int ntiles, const int physical, const int experts_per_token,
+        const int64_t vectors_per_token) {
+    const int active = *live_rows;
+    if (active <= 0 || active >= physical) {
+        return;
+    }
+    const int thread = blockIdx.x*blockDim.x + threadIdx.x;
+    const int threads = blockDim.x*gridDim.x;
+    const int first_dead_route = active*experts_per_token;
+    for (int tile = thread; tile < ntiles; tile += threads) {
+        const int low = tile_spec[tile].col_low;
+        int high = tile_spec[tile].col_high;
+        const int original_high = high;
+        while (high > low && ids_dst[high - 1] >= first_dead_route) {
+            --high;
+        }
+        if (high != original_high) {
+            tile_spec[tile].col_high = high;
+        }
+    }
+    for (int64_t i = active*vectors_per_token + thread; i < physical*vectors_per_token; i += threads) {
+        dst[i] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+}
+#endif
+
+static void ggml_cuda_mul_mat_q_impl(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
-        const ggml_cuda_mm_fusion_args_host * fusion) {
+        const ggml_cuda_mm_fusion_args_host * fusion, const int32_t * live_rows) {
     GGML_ASSERT(        src1->type == GGML_TYPE_F32);
     GGML_ASSERT(        dst->type  == GGML_TYPE_F32);
     GGML_ASSERT(!ids || ids->type  == GGML_TYPE_I32); // Optional, used for batched GGML_MUL_MAT_ID.
@@ -380,6 +412,19 @@ void ggml_cuda_mul_mat_q(
                                          ne11 * ne10_padded * sizeof(block_q8_1) / (QK8_1 * sizeof(int));
     const int64_t s13 = ne12*s12;
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (live_rows && cc == GGML_CUDA_CC_GB10 && src0->type == GGML_TYPE_NVFP4 && use_native_fp4 &&
+            !fallback && ne12 >= 2 && ne12 <= 16 && ne2 == ne12 && ne0 == ne01 && ne3 == 1 &&
+            ggml_is_contiguous(dst) && (ne0*n_expert_used) % 4 == 0 &&
+            reinterpret_cast<uintptr_t>(dst_d) % alignof(float4) == 0) {
+        clip_nvfp4_dead_routes<<<128, 256, 0, stream>>>(live_rows, ids_dst.get(), tile_spec.get(),
+                reinterpret_cast<float4 *>(dst_d), ntj, int(ne12), int(n_expert_used), ne0*n_expert_used/4);
+        CUDA_CHECK(cudaGetLastError());
+    }
+#else
+    GGML_UNUSED(live_rows);
+#endif
+
     // Note that ne02 is used instead of ne12 because the number of y channels determines the z dimension of the CUDA grid.
     const mmq_args args = {
         src0_d, src0->type, (const int *) src1_q8_1.get(), ids_dst.get(), tile_spec.get(), dst_d,
@@ -390,6 +435,18 @@ void ggml_cuda_mul_mat_q(
         ntj, J_best, fusion_device};
 
     ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
+}
+
+void ggml_cuda_mul_mat_q(
+        ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
+        const ggml_cuda_mm_fusion_args_host * fusion) {
+    ggml_cuda_mul_mat_q_impl(ctx, src0, src1, ids, dst, fusion, nullptr);
+}
+
+void ggml_cuda_mul_mat_q_ans_live(
+        ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
+        const ggml_cuda_mm_fusion_args_host * fusion, const int32_t * live_rows) {
+    ggml_cuda_mul_mat_q_impl(ctx, src0, src1, ids, dst, fusion, live_rows);
 }
 
 bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t n_experts) {
