@@ -46,6 +46,18 @@ std::string output_dir = "/tmp";
 std::string target_hpp = "";
 std::string target_cpp = "";
 
+// --source-info: also record how each variant was compiled (source file, defines, flags), so that
+// ggml-vulkan-codegen can recompile it at runtime with generated code.
+bool emit_source_info = false;
+
+struct shader_source_info {
+    std::string source;
+    bool spv16;
+    bool optimize;
+    std::map<std::string, std::string> defines;
+};
+std::map<std::string, shader_source_info> shader_source_infos;
+
 const std::vector<std::string> type_names = {
     "f32",
     "f16",
@@ -364,7 +376,8 @@ void string_to_spv_func(std::string name, std::string in_path, std::string out_p
     // disable spirv-opt for bf16 shaders for https://github.com/ggml-org/llama.cpp/issues/15344
     // disable spirv-opt for rope shaders for https://github.com/ggml-org/llama.cpp/issues/16860
     // disable spirv-opt for dot2 shaders (spirv-opt doesn't recognize SPV_VALVE_mixed_float_dot_product capability)
-    if (!coopmat && name.find("bf16") == std::string::npos && name.find("rope") == std::string::npos && name.find("_dot2") == std::string::npos) {
+    const bool optimize = !coopmat && name.find("bf16") == std::string::npos && name.find("rope") == std::string::npos && name.find("_dot2") == std::string::npos;
+    if (optimize) {
         cmd.push_back("-O");
     }
 
@@ -424,6 +437,7 @@ void string_to_spv_func(std::string name, std::string in_path, std::string out_p
 
         std::lock_guard<std::mutex> guard(lock);
         shader_fnames.push_back(std::make_pair(name, out_path));
+        shader_source_infos[name] = { basename(in_path), needs_spv16, optimize, defines };
     } catch (const std::exception& e) {
         std::cerr << "Error executing command for " << name << ": " << e.what() << std::endl;
         compile_failed = true;
@@ -1273,8 +1287,19 @@ void write_output_files() {
     std::stringstream hdr = make_generic_stringstream();
     std::stringstream src = make_generic_stringstream();
 
-    hdr << "#include <cstdint>\n\n";
+    hdr << "#include <cstdint>\n#include <cstddef>\n\n";
     src << "#include \"" << basename(target_hpp) << "\"\n\n";
+
+    // How a shader variant was compiled, for recompiling it at runtime with extra code.
+    hdr << "struct ggml_vk_shader_source_info {\n"
+           "    const void * spv_data;  // the variant's SPIR-V, identifies the variant\n"
+           "    const char * name;\n"
+           "    const char * source;    // .comp file name\n"
+           "    bool spv16;             // vulkan1.3 / SPIR-V 1.6 target\n"
+           "    bool optimize;          // compiled with -O\n"
+           "    const char * defines;   // NAME=VALUE lines\n"
+           "};\n"
+           "void ggml_vk_register_shader_source_infos(const ggml_vk_shader_source_info * infos, size_t count);\n\n";
 
     std::sort(shader_fnames.begin(), shader_fnames.end());
     for (const auto& pair : shader_fnames) {
@@ -1408,6 +1433,24 @@ void write_output_files() {
     }
 #endif
 
+    if (emit_source_info && input_filepath != "" && !shader_source_infos.empty()) {
+        std::string table = "shader_source_infos_" + basename(input_filepath);
+        std::replace(table.begin(), table.end(), '.', '_');
+        src << "static const ggml_vk_shader_source_info " << table << "[] = {\n";
+        for (const auto & [name, info] : shader_source_infos) {
+            std::string defines;
+            for (const auto & d : info.defines) {
+                defines += d.first + "=" + d.second + "\\n";
+            }
+            src << "    { " << name << "_data, \"" << name << "\", \"" << info.source << "\", "
+                << (info.spv16 ? "true" : "false") << ", " << (info.optimize ? "true" : "false") << ", \"" << defines << "\" },\n";
+        }
+        src << "};\n";
+        src << "static const struct " << table << "_registrar {\n"
+            << "    " << table << "_registrar() { ggml_vk_register_shader_source_infos(" << table << ", sizeof(" << table << ") / sizeof(" << table << "[0])); }\n"
+            << "} " << table << "_registrar_instance;\n";
+    }
+
     if (input_filepath == "") {
         write_file_if_changed(target_hpp, hdr.str());
     }
@@ -1446,6 +1489,9 @@ int main(int argc, char** argv) {
     }
     if (args.find("--target-cpp") != args.end()) {
         target_cpp = args["--target-cpp"]; // Path to generated cpp file
+    }
+    if (args.find("--source-info") != args.end()) {
+        emit_source_info = true;
     }
 
     if (!directory_exists(output_dir)) {

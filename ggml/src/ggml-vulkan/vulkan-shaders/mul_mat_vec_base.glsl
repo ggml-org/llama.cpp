@@ -38,7 +38,15 @@ layout (push_constant) uniform parameter
     uint broadcast2;
     uint broadcast3;
 #endif
+
+#ifdef EPILOGUE
+    // element offsets into the tensors a generated epilogue reads and writes (see store_hook.glsl)
+    uint epilogue_offs[EPILOGUE_NUM_SLOTS];
+#endif
 } p;
+
+#define STORE_DEFAULT(idx, v) data_d[idx] = D_TYPE(v)
+#include "store_hook.glsl"
 
 #ifdef MUL_MAT_ID
 uint expert_id;
@@ -138,7 +146,7 @@ void reduce_result(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t 
                     temp[j][n] += FLOAT_TYPE(data_fuse1[j*p.batch_stride_d + d_offset + first_row + n]);
                 }
 #endif
-                data_d[j*p.batch_stride_d + d_offset + first_row + n] = D_TYPE(temp[j][n]);
+                store_result(j*p.batch_stride_d + d_offset + first_row + n, temp[j][n]);
             }
         }
     }
@@ -197,7 +205,7 @@ void reduce_result(FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t d_offs
                     temp[j][n] += FLOAT_TYPE(data_fuse1[j*p.batch_stride_d + d_offset + first_row + n]);
                 }
 #endif
-                data_d[j*p.batch_stride_d + d_offset + first_row + n] = D_TYPE(temp[j][n]);
+                store_result(j*p.batch_stride_d + d_offset + first_row + n, temp[j][n]);
             }
         }
     }
@@ -246,7 +254,7 @@ void reduce_result(FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t d_offs
                     tmpsh[j][n][0] += FLOAT_TYPE(data_fuse1[j*p.batch_stride_d + d_offset + first_row + n]);
                 }
 #endif
-                data_d[j*p.batch_stride_d + d_offset + first_row + n] = D_TYPE(tmpsh[j][n][0]);
+                store_result(j*p.batch_stride_d + d_offset + first_row + n, tmpsh[j][n][0]);
             }
         }
     }

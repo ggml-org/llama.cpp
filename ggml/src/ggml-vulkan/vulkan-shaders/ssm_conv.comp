@@ -21,7 +21,17 @@ layout(push_constant) uniform PushConstants {
     uint nb11;
     uint dst_nb0; uint dst_nb1; uint dst_nb2;
     uint nc; uint ncs; uint nr; uint n_t; uint n_s;
+#ifdef EPILOGUE
+    uint epilogue_offs[EPILOGUE_NUM_SLOTS];
+#endif
 };
+
+// The store hook for generated epilogues (see store_hook.glsl). Without an epilogue the shader
+// stores directly, which avoids computing a flat index.
+#ifdef EPILOGUE
+#define EPILOGUE_OFFS(i) epilogue_offs[i]
+#include "store_hook.glsl"
+#endif
 
 void main() {
     const uint i1 = gl_GlobalInvocationID.x;
@@ -55,6 +65,10 @@ void main() {
         sum = sum / (1.0f + exp(-sum));
     }
 
+#ifdef EPILOGUE
+    store_result((i3 * n_t + i2) * nr + i1, sum);
+#else
     const uint dst_idx = i3 * (dst_nb2 / 4) + i2 * (dst_nb1 / 4) + i1;
     dst[dst_idx] = sum;
+#endif
 }

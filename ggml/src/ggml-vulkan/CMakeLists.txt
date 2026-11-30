@@ -134,6 +134,50 @@ if (Vulkan_FOUND)
     target_link_libraries(ggml-vulkan PRIVATE Vulkan::Vulkan SPIRV-Headers::SPIRV-Headers)
     target_include_directories(ggml-vulkan PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
 
+    # Runtime shader generation: generated epilogue code is spliced into the existing shaders and
+    # compiled with glslang (see ggml-vulkan-codegen.cpp). It needs glslang and the SPIRV-Tools
+    # optimizer, as in the Vulkan SDK. If they aren't found, the backend is built without it.
+    set(_ggml_vk_source_info_arg "")
+    set(_ggml_vk_codegen OFF)
+    if (GGML_VULKAN_CODEGEN)
+        get_filename_component(_ggml_vk_sdk_lib_dir ${Vulkan_LIBRARY} DIRECTORY)
+        set(_ggml_vk_codegen_libs "")
+        set(_ggml_vk_codegen_missing "")
+        foreach (lib glslang glslang-default-resource-limits SPIRV-Tools-opt SPIRV-Tools)
+            find_library(GGML_VULKAN_CODEGEN_${lib}_LIBRARY NAMES ${lib} HINTS ${_ggml_vk_sdk_lib_dir})
+            if (NOT GGML_VULKAN_CODEGEN_${lib}_LIBRARY)
+                list(APPEND _ggml_vk_codegen_missing ${lib})
+                continue()
+            endif()
+            # The Vulkan SDK for Windows also has debug builds of these (e.g. glslangd), which MSVC
+            # debug builds need.
+            find_library(GGML_VULKAN_CODEGEN_${lib}_DEBUG_LIBRARY NAMES ${lib}d HINTS ${_ggml_vk_sdk_lib_dir})
+            if (MSVC AND GGML_VULKAN_CODEGEN_${lib}_DEBUG_LIBRARY)
+                list(APPEND _ggml_vk_codegen_libs optimized ${GGML_VULKAN_CODEGEN_${lib}_LIBRARY} debug ${GGML_VULKAN_CODEGEN_${lib}_DEBUG_LIBRARY})
+            else()
+                list(APPEND _ggml_vk_codegen_libs ${GGML_VULKAN_CODEGEN_${lib}_LIBRARY})
+            endif()
+        endforeach()
+        find_path(GGML_VULKAN_CODEGEN_GLSLANG_INCLUDE_DIR glslang/Include/glslang_c_interface.h HINTS ${Vulkan_INCLUDE_DIRS})
+        find_path(GGML_VULKAN_CODEGEN_SPIRV_TOOLS_INCLUDE_DIR spirv-tools/optimizer.hpp HINTS ${Vulkan_INCLUDE_DIRS})
+        if (NOT GGML_VULKAN_CODEGEN_GLSLANG_INCLUDE_DIR)
+            list(APPEND _ggml_vk_codegen_missing "glslang headers")
+        endif()
+        if (NOT GGML_VULKAN_CODEGEN_SPIRV_TOOLS_INCLUDE_DIR)
+            list(APPEND _ggml_vk_codegen_missing "SPIRV-Tools headers")
+        endif()
+        if (_ggml_vk_codegen_missing)
+            message(WARNING "Vulkan runtime shader generation (GGML_VULKAN_CODEGEN) is disabled, not found: ${_ggml_vk_codegen_missing}")
+        else()
+            set(_ggml_vk_codegen ON)
+            target_link_libraries(ggml-vulkan PRIVATE ${_ggml_vk_codegen_libs})
+            target_include_directories(ggml-vulkan PRIVATE ${GGML_VULKAN_CODEGEN_GLSLANG_INCLUDE_DIR} ${GGML_VULKAN_CODEGEN_SPIRV_TOOLS_INCLUDE_DIR})
+            target_sources(ggml-vulkan PRIVATE ggml-vulkan-codegen.cpp ggml-vulkan-codegen.h)
+            target_compile_definitions(ggml-vulkan PRIVATE GGML_VULKAN_CODEGEN)
+            set(_ggml_vk_source_info_arg --source-info)
+        endif()
+    endif()
+
     # Workaround to the "can't dereference invalidated vector iterator" bug in clang-cl debug build
     # Possibly relevant: https://stackoverflow.com/questions/74748276/visual-studio-no-displays-the-correct-length-of-stdvector
     if (MSVC AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
@@ -260,6 +304,7 @@ if (Vulkan_FOUND)
                 --output-dir ${_ggml_vk_output_dir}
                 --target-hpp ${_ggml_vk_header}
                 --target-cpp ${_ggml_vk_target_cpp}
+                ${_ggml_vk_source_info_arg}
             DEPENDS ${file_full}
                     ${_ggml_vk_shaders_gen_sources}
                     vulkan-shaders-gen
@@ -268,6 +313,21 @@ if (Vulkan_FOUND)
         target_sources(ggml-vulkan PRIVATE ${_ggml_vk_target_cpp})
         list(APPEND _ggml_vk_generated_shader_files ${_ggml_vk_target_cpp})
     endforeach()
+
+    if (_ggml_vk_codegen)
+        # embed the shader sources, so shader variants can be recompiled with generated code
+        set (_ggml_vk_sources_cpp "${CMAKE_CURRENT_BINARY_DIR}/ggml-vulkan-shader-sources.cpp")
+        file(GLOB _ggml_vk_shader_text_files CONFIGURE_DEPENDS "${_ggml_vk_input_dir}/*.comp" "${_ggml_vk_input_dir}/*.glsl")
+        add_custom_command(
+            OUTPUT ${_ggml_vk_sources_cpp}
+            COMMAND ${CMAKE_COMMAND} -DINPUT_DIR=${_ggml_vk_input_dir} -DOUTPUT=${_ggml_vk_sources_cpp}
+                    -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed-shader-sources.cmake
+            DEPENDS ${_ggml_vk_shader_text_files} ${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed-shader-sources.cmake
+            COMMENT "Embed vulkan shader sources"
+        )
+        target_sources(ggml-vulkan PRIVATE ${_ggml_vk_sources_cpp})
+        list(APPEND _ggml_vk_generated_shader_files ${_ggml_vk_sources_cpp})
+    endif()
 
     source_group("Vulkan shaders" FILES ${_ggml_vk_shader_files})
     source_group("Generated Vulkan shaders" FILES ${_ggml_vk_generated_shader_files})
