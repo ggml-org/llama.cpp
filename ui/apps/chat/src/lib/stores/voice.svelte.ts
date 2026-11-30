@@ -97,6 +97,11 @@ class VoiceStore {
 		);
 	});
 
+	/** The conversation's own model cannot hear, so another model has to transcribe for it. */
+	get dictationIsNeeded(): boolean {
+		return !this.hasAudio(modelsStore.activeModelId);
+	}
+
 	/** Whether a model has audio input, as far as its props say. */
 	hasAudio(model: string | null): boolean {
 		void modelsStore.props.cacheVersion;
@@ -109,27 +114,52 @@ class VoiceStore {
 		return this.dictationModel === model;
 	}
 
+	/**
+	 * Links a model to the conversation's dictation, as a press on its microphone does. A
+	 * conversation whose model cannot hear has no use for a link to a model that is not loaded,
+	 * so the link loads it too.
+	 */
+	linkDictation(model: string): void {
+		this.useForDictation(model);
+
+		if (this.dictationIsNeeded && !modelsStore.isModelLoaded(model)) {
+			void modelsStore.status
+				.load(model)
+				.catch((error) => console.error('Unable to load the dictation model:', error));
+		}
+	}
+
 	/** What kind of model with audio input a model is, null when it cannot hear. */
 	roleOf(model: string): VoiceModelRole | null {
 		return voiceModelRole(model, this.hasAudio(model));
 	}
 
 	/**
-	 * What a click on a model's microphone does: makes it the model that transcribes
-	 * dictation, or, on the one already chosen, hands the choice back to Automatic.
+	 * Unlinks a model from the conversation's dictation, handing the choice back to Automatic, and
+	 * unloads it when the conversation was the reason it was loaded. The caller asks first.
 	 */
-	toggleDictation(model: string): void {
-		const chosen = !this.dictationIsAutomatic && this.transcriptionSetting.trim() === model;
+	unlinkDictation(model: string): void {
+		this.useForDictation(VOICE_TRANSCRIPTION_MODEL_AUTO);
 
-		settingsStore.updateConfig(
-			SETTINGS_KEYS.VOICE_TRANSCRIPTION_MODEL,
-			chosen ? VOICE_TRANSCRIPTION_MODEL_AUTO : model
-		);
+		if (this.wouldUnloadOnUnlink(model)) {
+			void modelsStore.status
+				.unload(model)
+				.catch((error) => console.error('Unable to unload the dictation model:', error));
+		}
 	}
 
 	/** Makes a model the one that transcribes dictation (Settings > Voice > Transcription model). */
 	useForDictation(model: string): void {
 		settingsStore.updateConfig(SETTINGS_KEYS.VOICE_TRANSCRIPTION_MODEL, model);
+	}
+
+	/**
+	 * Whether unlinking a model from dictation would free its memory: the conversation needed a
+	 * model that hears, so this one was loaded for no other reason. What a press on the
+	 * microphone asks about before it unlinks.
+	 */
+	wouldUnloadOnUnlink(model: string): boolean {
+		return this.dictationIsNeeded && modelsStore.isModelLoaded(model);
 	}
 }
 

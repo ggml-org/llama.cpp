@@ -114,6 +114,15 @@ export { default as DialogConfirmDownload } from './DialogConfirmDownload.svelte
 export { default as DialogConversationArchive } from './DialogConversationArchive.svelte';
 
 /**
+ * **DialogConfirmDictationUnlink** - Confirm that a model stops transcribing dictation
+ *
+ * The conversation's model cannot hear, so the dictation model is loaded for the microphone
+ * alone and unlinking it unloads it too. Rendered by the model row's microphone and by the
+ * phone's row menu, while the surface keeps the pending model so its copy stays rendered.
+ */
+export { default as DialogConfirmDictationUnlink } from './DialogConfirmDictationUnlink.svelte';
+
+/**
  * **DialogConversationDelete** - Confirm deleting a conversation
  *
  * Destructive confirmation shared by every conversation delete entry point

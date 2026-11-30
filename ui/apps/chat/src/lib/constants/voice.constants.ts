@@ -134,13 +134,26 @@ export const VOICE_MODEL_ROLE_LABEL = {
  */
 export const VOICE_DICTATION_MODEL_LABEL = {
 	automatic: 'Transcribes dictation, picked automatically. Click to keep it',
-	chosen: 'Transcribes dictation. Click to pick automatically',
+	chosen: 'Transcribes dictation. Click to unlink it and unload the model',
 	current: 'transcribes dictation',
 	/** The phone menu's keep on the model Automatic picked. */
 	keep: 'Keep for dictation',
 	/** The phone menu's way back from a chosen model to Automatic. */
-	pickAutomatically: 'Pick dictation model automatically',
+	pickAutomatically: 'Unlink the dictation model and unload it',
 	use: 'Use for dictation'
+} as const;
+
+/**
+ * What unlinking the model chosen for dictation asks about first: the conversation needed a
+ * model that hears, so that model is loaded for the microphone alone and unlinking it puts the
+ * memory back.
+ */
+export const VOICE_DICTATION_UNLINK_TEXT = {
+	BODY: (model: string) =>
+		`${model} stops transcribing what you say, and it is unloaded as well: the conversation's own model cannot hear, so this model was loaded for the microphone alone.`,
+	CANCEL: 'Keep transcribing',
+	CONFIRM: 'Unlink and unload',
+	TITLE: 'Unlink the dictation model?'
 } as const;
 
 /** What each kind means, in the badge's tooltip. */

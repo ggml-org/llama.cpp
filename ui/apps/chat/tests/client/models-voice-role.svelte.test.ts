@@ -1,14 +1,15 @@
 // Guards how the model picker shows each model's part in voice input: a badge for a
 // speech-to-text model and for a chat model that hears, nothing for one that can't, and a
-// microphone among the row's actions that is lit on the model that transcribes dictation
-// and picks it on any other model that hears; and that a loaded model kept only for dictation
-// hangs under the conversation's own row, behind a branch stroke, and asks before the
-// conversation switches to it.
+// microphone among the row's actions that links a model to the conversation's dictation and
+// unlinks the chosen one again; the model that is lit is the one linked, and it hangs under the
+// conversation's own row, behind a branch stroke, which asks before the conversation switches
+// to it. Unlinking frees the model's memory, so it asks as well.
 
 import ModelsSelectorListWrapper from './components/ModelsSelectorListWrapper.svelte';
 import {
 	SETTINGS_KEYS,
 	VOICE_DICTATION_SWITCH_TEXT,
+	VOICE_DICTATION_UNLINK_TEXT,
 	VOICE_TRANSCRIPTION_MODEL_AUTO
 } from '#lib/constants/index.ts';
 import { ServerModelStatus, ServerRole } from '#lib/enums/index.ts';
@@ -149,8 +150,14 @@ describe('voice roles in the model picker', () => {
 		expect(microphone(screen.container, CHAT.model)).toBeNull();
 	});
 
-	it('picks the dictation model with a click, and hands it back to Automatic with another', async () => {
+	it('links a model to dictation with a click, and unlinks the chosen one after asking', async () => {
 		useTranscriptionModel(OMNI.model);
+
+		const unloaded: string[] = [];
+
+		vi.spyOn(modelsStore.status, 'unload').mockImplementation(async (model) => {
+			unloaded.push(model);
+		});
 
 		const screen = renderList(CHAT.model);
 		const click = (model: string) =>
@@ -160,10 +167,34 @@ describe('voice roles in the model picker', () => {
 		await expect.poll(() => dictating(screen.container)).toEqual([ASR.model]);
 		expect(settingsStore.config[SETTINGS_KEYS.VOICE_TRANSCRIPTION_MODEL]).toBe(ASR.model);
 
+		// the model hears for a conversation that cannot, so it was loaded for the microphone alone
 		click(ASR.model);
-		await expect
-			.poll(() => settingsStore.config[SETTINGS_KEYS.VOICE_TRANSCRIPTION_MODEL])
-			.toBe(VOICE_TRANSCRIPTION_MODEL_AUTO);
+		await expect.poll(() => document.body.textContent).toContain(VOICE_DICTATION_UNLINK_TEXT.TITLE);
+		expect(settingsStore.config[SETTINGS_KEYS.VOICE_TRANSCRIPTION_MODEL]).toBe(ASR.model);
+		expect(unloaded).toEqual([]);
+
+		await page.getByRole('button', { name: VOICE_DICTATION_UNLINK_TEXT.CONFIRM }).click();
+
+		expect(settingsStore.config[SETTINGS_KEYS.VOICE_TRANSCRIPTION_MODEL]).toBe(
+			VOICE_TRANSCRIPTION_MODEL_AUTO
+		);
+		expect(unloaded).toEqual([ASR.model]);
+	});
+
+	it('loads a model that is linked to dictation while it is not loaded', async () => {
+		const loaded: string[] = [];
+
+		vi.spyOn(modelsStore.status, 'load').mockImplementation(async (model) => {
+			loaded.push(model);
+		});
+		vi.spyOn(modelsStore, 'isModelLoaded').mockReturnValue(false);
+
+		const screen = renderList(CHAT.model);
+
+		microphone(screen.container, ASR.model)!.querySelector('button')!.click();
+
+		expect(settingsStore.config[SETTINGS_KEYS.VOICE_TRANSCRIPTION_MODEL]).toBe(ASR.model);
+		expect(loaded).toEqual([ASR.model]);
 	});
 
 	it('hangs a model kept only for dictation under the conversation\u2019s model', () => {

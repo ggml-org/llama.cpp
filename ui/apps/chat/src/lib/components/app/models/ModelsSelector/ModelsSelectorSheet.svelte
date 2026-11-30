@@ -23,6 +23,7 @@
 	import { SHEET_CONTENT_CLASS } from '@ggml-org/llama-ui/constants';
 	import * as Drawer from '@ggml-org/llama-ui/ui/drawer';
 	import { Check, Info, Loader2, Mic, MicOff, MoreHorizontal, PowerOff } from '@lucide/svelte';
+	import { DialogConfirmDictationUnlink } from '#lib/components/app/dialogs/index.ts';
 	import DropdownMenuActions from '#lib/components/app/navigation/DropdownMenuActions.svelte';
 	import {
 		MODELS_SHEET_GROUP_KEYS,
@@ -110,6 +111,10 @@
 	const reasoning = useReasoningMenu();
 
 	let scrollEl = $state<HTMLDivElement | null>(null);
+	// unlinking the model chosen for dictation gives its memory back, so it asks first; the model
+	// is kept while the dialog closes, so its copy stays rendered
+	let pendingUnlink = $state('');
+	let unlinkOpen = $state(false);
 
 	let isSearching = $derived(searchTerm.trim().length > 0);
 	// the full list: its own page or a search's results; the sheet opens on the short view even
@@ -213,7 +218,22 @@
 			actions.push({
 				icon: chosen ? MicOff : Mic,
 				label,
-				onclick: () => voiceStore.toggleDictation(model)
+				onclick: () => {
+					if (!chosen) {
+						voiceStore.linkDictation(model);
+
+						return;
+					}
+
+					if (voiceStore.wouldUnloadOnUnlink(model)) {
+						pendingUnlink = model;
+						unlinkOpen = true;
+
+						return;
+					}
+
+					voiceStore.unlinkDictation(model);
+				}
 			});
 		}
 
@@ -434,3 +454,7 @@
 		</div>
 	</Drawer.Content>
 </Drawer.Root>
+
+{#if unlinkOpen}
+	<DialogConfirmDictationUnlink model={pendingUnlink} onClose={() => (unlinkOpen = false)} />
+{/if}

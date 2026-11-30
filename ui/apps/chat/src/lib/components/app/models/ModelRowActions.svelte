@@ -1,5 +1,6 @@
 <script lang="ts">
-	import { Heart, HeartOff, Info, Mic } from '@lucide/svelte';
+	import { Heart, HeartOff, Info, Mic, MicOff } from '@lucide/svelte';
+	import { DialogConfirmDictationUnlink } from '#lib/components/app/dialogs/index.ts';
 	import { ActionIcon } from '#lib/components/app/index.ts';
 	import { VOICE_DICTATION_MODEL_LABEL } from '#lib/constants/index.ts';
 	import { modelsStore, serverStore, uiStore, voiceStore } from '#lib/stores/index.ts';
@@ -19,6 +20,29 @@
 	// any router model that hears can be the one that transcribes dictation
 	let canDictate = $derived(serverStore.isRouterMode && voiceStore.roleOf(option.model) !== null);
 	let dictates = $derived(voiceStore.isDictationModel(option.model));
+	// the model this conversation chose for dictation, rather than the one Automatic picked
+	let chosen = $derived(dictates && !voiceStore.dictationIsAutomatic);
+	// unlinking gives the model's memory back to the conversation, so it asks first; the model is
+	// kept while the dialog closes, so its copy stays rendered
+	let pendingUnlink = $state('');
+	let unlinkOpen = $state(false);
+
+	function handleDictation() {
+		if (!chosen) {
+			voiceStore.linkDictation(option.model);
+
+			return;
+		}
+
+		if (voiceStore.wouldUnloadOnUnlink(option.model)) {
+			pendingUnlink = option.model;
+			unlinkOpen = true;
+
+			return;
+		}
+
+		voiceStore.unlinkDictation(option.model);
+	}
 	let dictationLabel = $derived.by(() => {
 		if (!dictates) return VOICE_DICTATION_MODEL_LABEL.use;
 
@@ -49,7 +73,8 @@
 	</span>
 
 	{#if canDictate}
-		<!-- like the heart: lit on the model that dictates, among the hover actions on the others -->
+		<!-- like the heart: lit on the model that dictates, among the hover actions on the others;
+		     a press links a model to the conversation's dictation, or unlinks the chosen one -->
 		<span
 			class={!dictates && revealOnHover ? revealClass : ''}
 			data-dictates={dictates || undefined}
@@ -59,9 +84,9 @@
 				class={dictates
 					? 'size-icon-lg text-destructive hover:text-destructive'
 					: 'size-icon-lg hover:text-foreground'}
-				icon={Mic}
+				icon={chosen ? MicOff : Mic}
 				iconSize="size-icon-md"
-				onclick={() => voiceStore.toggleDictation(option.model)}
+				onclick={handleDictation}
 				tooltip={dictationLabel}
 				tooltipAsTitle
 			/>
@@ -105,3 +130,7 @@
 		</span>
 	{/if}
 </div>
+
+{#if unlinkOpen}
+	<DialogConfirmDictationUnlink model={pendingUnlink} onClose={() => (unlinkOpen = false)} />
+{/if}
