@@ -5413,6 +5413,81 @@
    ]
   },
   {
+   "name": "ggml_mul_mat_f32_f32_decode_planes_wave64",
+   "family": "loom_libs",
+   "symbol": "ggml_mul_mat_f32_f32_decode_planes_wave64",
+   "source": "ops/mul_mat_f32_f32_decode.loom",
+   "workload_parameters": [
+    {
+     "name": "token_count",
+     "type": "index"
+    },
+    {
+     "name": "input_size",
+     "type": "index"
+    },
+    {
+     "name": "output_size",
+     "type": "index"
+    }
+   ],
+   "launch_parameters": [
+    {
+     "name": "token_count",
+     "type": "index"
+    },
+    {
+     "name": "input_size",
+     "type": "index"
+    },
+    {
+     "name": "output_size",
+     "type": "index"
+    }
+   ],
+   "bindings": [
+    "input",
+    "weight",
+    "output"
+   ],
+   "binding_access": [
+    "read",
+    "read",
+    "read_write"
+   ],
+   "target_selector": "",
+   "compile_recipe": {
+    "mode": "direct",
+    "primary_sources": [
+     "ops/mul_mat_f32_f32_decode.loom"
+    ],
+    "library_sources": [
+     "motifs/dequant.loom",
+     "motifs/q4_k_f16.loom",
+     "motifs/q6_k_f16.loom",
+     "motifs/q8_0_f16.loom",
+     "motifs/q8_1_f16.loom",
+     "motifs/f16_f16.loom",
+     "motifs/bf16_f16.loom",
+     "motifs/f32_f16.loom",
+     "motifs/dequant_1bit.loom",
+     "motifs/dequant_prism.loom"
+    ]
+   },
+   "compile_dependencies": [
+    "motifs/dequant.loom",
+    "motifs/q4_k_f16.loom",
+    "motifs/q6_k_f16.loom",
+    "motifs/q8_0_f16.loom",
+    "motifs/q8_1_f16.loom",
+    "motifs/f16_f16.loom",
+    "motifs/bf16_f16.loom",
+    "motifs/f32_f16.loom",
+    "motifs/dequant_1bit.loom",
+    "motifs/dequant_prism.loom"
+   ]
+  },
+  {
    "name": "ggml_mul_mat_add_f32_f32_decode_wave64",
    "family": "loom_libs",
    "symbol": "ggml_mul_mat_add_f32_f32_decode_wave64",

@@ -36,6 +36,13 @@ static constexpr KernelCatalogRef kMulMatF32F32NarrowSplitK4Kernel =
     GGML_HRX_KERNEL_REF("loom_libs", "ggml_mul_mat_f32_f32_narrow_split_k4");
 static constexpr KernelCatalogRef kMulMatF32F32DecodeWave64Kernel =
     GGML_HRX_KERNEL_REF("loom_libs", "ggml_mul_mat_f32_f32_decode_wave64");
+// Decode matvec over batch planes in one dispatch: token_count is the plane count, workgroup.id<y> is the plane, and the
+// weight carries one contiguous matrix per plane (ops/mul_mat_f32_f32_decode.loom).
+static constexpr KernelCatalogRef kMulMatF32F32DecodePlanesWave64Kernel =
+    GGML_HRX_KERNEL_REF("loom_libs", "ggml_mul_mat_f32_f32_decode_planes_wave64");
+// Past this many planes the per-plane loop is the safer shape: the grid dimension is fine, but a single dispatch this
+// wide would be one launch whose tail decides the whole layer.
+static constexpr int64_t kMulMatDecodePlanesMax = 512;
 static constexpr KernelCatalogRef kMulMatAddF32F32DecodeWave64Kernel =
     GGML_HRX_KERNEL_REF("loom_libs", "ggml_mul_mat_add_f32_f32_decode_wave64");
 static constexpr KernelCatalogRef kMulMatBiasF32F32WmmaKernel =
@@ -1776,13 +1783,89 @@ static bool match_batched_mul_mat_dispatch(const DispatchMatchContext & context,
 }
 
 static bool match_batched_decode_mul_mat_dispatch(const DispatchMatchContext & context,
-                                                  DispatchMatch &              dispatch_match) {
+                                                  DispatchMatch & dispatch_match) {
     CommonMulMatMatch match = common_match_mul_mat_any_format(context.graph, context.root_node,
                                                               kMulMatF32F32DecodeWave64Kernel, true, true, true);
     if (!match.matched()) {
         return false;
     }
     return build_batched_mul_mat_dispatch(context, match, dispatch_match, true);
+}
+
+// engine#3721: a batched decode matvec is one independent 128x128 matvec per plane, and the per-plane loop above turns
+// each of them into its own dispatch: 10 dispatches of a 64-workgroup grid per cca_conv_grp node, 880 per ZAYA token,
+// 4.2 us and 19 GB/s each (8.5% of the streaming roof) because one small grid cannot fill the machine, plus one launch
+// of the ~1 us per-dispatch overhead for every one of them. Nothing in the arithmetic ties the planes together: the
+// weight has one contiguous matrix per plane and the activation has one row per plane, so plane p is weight rows
+// [p * output_size, (p + 1) * output_size) contracted with activation row p. One dispatch with grid (row pairs, planes)
+// runs the same row-pair body, the same K-block loop and the same workgroup reduce per (plane, row), so the values are
+// identical bit for bit while 20 launches per layer become 2.
+static bool decode_planes_layout(const CommonMulMatMatch & match) {
+    if (match.token_count != 1 || !match.batched_weight || match.plane_count <= 1 ||
+        match.plane_count > kMulMatDecodePlanesMax) {
+        return false;
+    }
+    const Value & weight = *match.weight;
+    const Value & input  = *match.input;
+    const Value & output = *match.output;
+    if (weight.type != GGML_TYPE_F16 && weight.type != GGML_TYPE_BF16) {
+        return false;
+    }
+    if (!weight.contiguous || !input.contiguous || !output.contiguous) {
+        return false;
+    }
+
+    const size_t planes        = static_cast<size_t>(match.plane_count);
+    const size_t weight_row    = static_cast<size_t>(match.input_size) * sizeof(uint16_t);
+    const size_t input_plane   = static_cast<size_t>(match.input_size) * sizeof(float);
+    const size_t output_plane  = static_cast<size_t>(match.output_size) * sizeof(float);
+    // One matrix per plane, packed: the row stride is the row, the plane stride is the matrix, and nothing is padded.
+    // A padded or transposed plane stride would make weight plane p start somewhere the kernel's row offset cannot name.
+    if (weight.nb[1] != weight_row || weight.nb[2] != static_cast<size_t>(match.output_size) * weight_row ||
+        weight.nb[3] != planes * weight.nb[2]) {
+        return false;
+    }
+    // One activation row and one output row per plane, packed in the same order.
+    if (input.nb[1] != input_plane || input.nb[2] != input_plane || input.nb[3] != planes * input_plane ||
+        output.nb[1] != output_plane || output.nb[2] != output_plane || output.nb[3] != planes * output_plane) {
+        return false;
+    }
+    return true;
+}
+
+static bool build_plane_batched_decode_mul_mat_dispatch(const DispatchMatchContext & context,
+                                                        const CommonMulMatMatch &    match,
+                                                        DispatchMatch &              dispatch_match) {
+    Dispatch dispatch;
+    dispatch.kernel = make_kernel_specialization(kMulMatF32F32DecodePlanesWave64Kernel);
+    // token_count is the plane count: the kernel reads the plane from workgroup.id<y> and turns it into the weight
+    // matrix offset, so the one activation "token row" of each plane stays one token row.
+    dispatch.kernel.integer_parameters.emplace("token_count", match.plane_count);
+    dispatch.kernel.integer_parameters.emplace("input_size", match.input_size);
+    dispatch.kernel.integer_parameters.emplace("output_size", match.output_size);
+    dispatch.kernel.compile_parameters.emplace("ggml.mul_mat_f32_f32_decode.token_capacity",
+                                               common_to_config_value(match.plane_count));
+    dispatch.kernel.compile_parameters.emplace("ggml.mul_mat_f32_f32_decode.output_capacity",
+                                               common_to_config_value(match.output_size));
+    dispatch.kernel.compile_parameters.emplace(
+        "ggml.mul_mat_f32_f32_decode.weight_format",
+        common_to_config_value(common_mul_mat_format_config_value(match.weight_format)));
+    dispatch.bindings.push_back({ match.input->id, 0, match.input->byte_count });
+    dispatch.bindings.push_back({ match.weight->id, 0, match.weight->byte_count });
+    dispatch.bindings.push_back({ match.output->id, 0, match.output->byte_count });
+    dispatch_match.covered_nodes.push_back(context.root_index);
+    dispatch_match.dispatches.push_back(std::move(dispatch));
+    return true;
+}
+
+static bool match_plane_batched_decode_mul_mat_dispatch(const DispatchMatchContext & context,
+                                                        DispatchMatch &              dispatch_match) {
+    CommonMulMatMatch match = common_match_mul_mat_any_format(context.graph, context.root_node,
+                                                              kMulMatF32F32DecodePlanesWave64Kernel, true, true, true);
+    if (!match.matched() || !decode_planes_layout(match)) {
+        return false;
+    }
+    return build_plane_batched_decode_mul_mat_dispatch(context, match, dispatch_match);
 }
 
 static bool match_mul_mat_dispatch(const DispatchMatchContext & context, DispatchMatch & dispatch_match) {
@@ -2048,6 +2131,14 @@ registry.add({
         82,
         DispatchSource::Common,
         match_batched_mul_mat_dispatch,
+    });
+    registry.add({
+        "common.mul_mat.f32_f32_decode_planes",
+        GGML_OP_MUL_MAT,
+        DispatchMatchKind::Fused,
+        63,
+        DispatchSource::Common,
+        match_plane_batched_decode_mul_mat_dispatch,
     });
     registry.add({
         "common.mul_mat.f32_f32_decode_batched",
