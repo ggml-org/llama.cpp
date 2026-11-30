@@ -7364,12 +7364,12 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     const bool is_coopmat = ctx->device->coopmat_support || ctx->device->coopmat2;
     const vk_pipeline tiledk_pipeline = ctx->device->pipeline_matmul_tiledk_f16[src0->type];
     // TileK column strips cannot use the generic N-chunk buffer offset.
-    const uint64_t tilek_max_n = tiledk_pipeline != nullptr ?
+    const uint64_t tiledk_max_n = tiledk_pipeline != nullptr ?
         uint64_t(ctx->device->properties.limits.maxComputeWorkGroupCount[1]) * tiledk_pipeline->wg_denoms[1] : 0;
     const bool tiledk_b = ctx->device->tiledK_support &&
                          tiledk_pipeline != nullptr &&
                          ctx->device->pipeline_contig_cpy_f32_f16_tiledk != nullptr &&
-                         ne11 <= tilek_max_n &&
+                         ne11 <= tiledk_max_n &&
                          src1->type == GGML_TYPE_F32 &&
                          ggml_vk_dim01_contiguous(src0) &&
                          ggml_is_contiguous(src1) &&
