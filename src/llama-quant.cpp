@@ -363,8 +363,11 @@ static bool tensor_allows_quantization(const llama_model_quantize_params * param
     quantize &= name.rfind("a.gen.wav.quant.", 0) != 0;
 
     // do not quantize MiniMax's indexer projection weights, they are tiny
-    quantize &= name.find("indexer.k_proj.weight") == std::string::npos;
-    quantize &= name.find("indexer.q_proj.weight") == std::string::npos;
+    // (maxwell-moe floors them at Q8_0 in llama_tensor_get_type_impl to avoid un-repacked BF16 on CPU)
+    if (arch != LLM_ARCH_MAXWELL_MOE) {
+        quantize &= name.find("indexer.k_proj.weight") == std::string::npos;
+        quantize &= name.find("indexer.q_proj.weight") == std::string::npos;
+    }
 
     // metis16: small control tensors that steer every layer; the stream and hc_ tables (ne[0] = 4) would fall back to F16
     if (arch == LLM_ARCH_METIS16) {
@@ -416,10 +419,8 @@ static bool tensor_allows_quantization(const llama_model_quantize_params * param
         quantize &= name.find("ssm_rda.weight")  == std::string::npos;
     }
 
-    // maxwell-moe: the mHC mixing matrices are small and the reference runs them in fp32
-    if (arch == LLM_ARCH_MAXWELL_MOE) {
-        quantize &= name.find("hc_") == std::string::npos;
-    }
+    // maxwell-moe: 1D hc_*_base / hc_*_scale stay F32 via n_dims < 2; 2D hc_*_fn and indexer.{k,q}_proj
+    // are floored at Q8_0 in llama_tensor_get_type_impl (CPU-repacked, avoids scalar/un-repacked BF16)
 
     // the decision head of vllm-decision2 is small and computed in F32
     if (arch == LLM_ARCH_VLLM_DECISION2) {
@@ -570,6 +571,16 @@ static ggml_type llama_tensor_get_type_impl(quantize_state_impl & qs, ggml_type 
     //       Widening the guard is likely a win there too, but it changes their files, so it wants a perplexity comparison per architecture first.
     if (arch == LLM_ARCH_MUSE_SPARK && (category == TENSOR_CATEGORY_FFN_LATENT || category == TENSOR_CATEGORY_ATTENTION_GATE)) {
         if (ggml_is_quantized(new_type) && bits_per_weight(new_type) < bits_per_weight(GGML_TYPE_Q8_0)) { new_type = GGML_TYPE_Q8_0; }
+    }
+
+    // maxwell-moe: keep 2D mHC mixing matrices and indexer projections at >= Q8_0 instead of raw BF16
+    if (arch == LLM_ARCH_MAXWELL_MOE && (
+        name.find("hc_")             != std::string::npos ||
+        name.find("indexer.k_proj.") != std::string::npos ||
+        name.find("indexer.q_proj.") != std::string::npos)) {
+        if (ggml_is_quantized(new_type) && bits_per_weight(new_type) < bits_per_weight(GGML_TYPE_Q8_0)) {
+            new_type = GGML_TYPE_Q8_0;
+        }
     }
 
     // for arches that share the same tensor between the token embeddings and the output,
