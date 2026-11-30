@@ -1208,9 +1208,10 @@ extern "C" {
     // If masked == false, output the embeddings for all tokens in the batch regardless of batch.logits
     LLAMA_API void llama_set_embeddings_nextn(struct llama_context * ctx, bool value, bool masked);
 
-    // For a full, single-sequence LiLiCorr block without anchor features, return normalized draft
-    // states in nextn rows 1..K. Row 0 contains [top_k token IDs, top_k log probabilities] for each
-    // of the K draft positions. Disables vocabulary-logit readback on these blocks. Zero disables.
+    // For full, single-sequence blocks in TreeFlash or in LiLiCorr without anchor features,
+    // return normalized draft states in nextn rows 1..K. Row 0 contains [top_k token IDs,
+    // top_k log probabilities] for each draft position. Disables vocabulary-logit readback
+    // on these blocks. Zero disables the shortlist.
     LLAMA_API bool llama_set_draft_shortlist(struct llama_context * ctx, int32_t top_k);
 
     // Read the embedded depth-7 / top-20 TreeFlash head's F32 calibration tensors.

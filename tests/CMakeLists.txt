@@ -379,6 +379,7 @@ llama_build_and_test(test-backend-sched.cpp LINK ggml)
 llama_build_and_test(test-draft-shortlist.cpp LABEL "behavior backend" LINK ggml)
 llama_build_and_test(test-treeflash-backend-history.cpp LABEL "behavior backend")
 llama_build_and_test(test-treeflash-history.cpp LABEL behavior)
+llama_build_and_test(test-treeflash-quantization.cpp LABEL behavior LINK llama)
 
 if (BUILD_SHARED_LIBS)
     llama_build_and_test(test-llama-mmap.cpp ${PROJECT_SOURCE_DIR}/src/llama-impl.cpp ${PROJECT_SOURCE_DIR}/src/llama-mmap.cpp LABEL behavior)
