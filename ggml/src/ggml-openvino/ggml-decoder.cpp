@@ -222,6 +222,32 @@ bool GgmlOvDecoder::is_conv_state_snapshot_writeback(const ggml_tensor * node) {
            dest->view_offs / row <= dest->nb[1] / row - size_t(dest->ne[3]);
 }
 
+bool GgmlOvDecoder::is_rs_cache_gather(const ggml_tensor * node) {
+    if (node == nullptr || node->op != GGML_OP_GET_ROWS || node->src[0] == nullptr ||
+        node->src[0]->op != GGML_OP_RESHAPE || !is_recurrent_cache(node->src[0]->src[0])) {
+        return false;
+    }
+    const ggml_tensor * rows = node->src[1];
+    return rows != nullptr && rows->op == GGML_OP_VIEW && rows->view_offs == 0 && rows->src[0] != nullptr &&
+           rows->src[0]->op == GGML_OP_NONE && (rows->ne[0] == 0 || rows->ne[0] == rows->src[0]->ne[0]);
+}
+
+bool GgmlOvDecoder::is_rs_cache_read(const ggml_cgraph * cgraph, const ggml_tensor * node) {
+    if (node == nullptr || node->op != GGML_OP_VIEW || node->src[0] == nullptr || node->src[0]->op != GGML_OP_RESHAPE ||
+        !is_recurrent_cache(node->src[0]->src[0]) || node->ne[0] != node->src[0]->ne[0] || node->ne[1] < 1 ||
+        node->ne[2] != 1 || node->ne[3] != 1 || node->nb[1] != node->src[0]->nb[1] ||
+        node->view_offs % node->src[0]->nb[1] != 0) {
+        return false;
+    }
+    for (int i = 0; i < cgraph->n_nodes; i++) {
+        const ggml_tensor * user = cgraph->nodes[i];
+        if (is_inplace_op(user) && (user->op == GGML_OP_CPY ? user->src[1] : user->src[0]) == node) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // MoE expert aggregation (build_moe_ffn in llama-graph.cpp): each expert plane is
 // `ggml_view_2d(experts, n_embd, n_tokens, experts->nb[2], i*experts->nb[1])` and the planes
 // are summed with a chain of ADDs: moe_out = ((view_0 + view_1) + view_2) + ... + view_{n-1}.
@@ -813,6 +839,11 @@ int GgmlOvDecoder::compute_op_case(const ggml_tensor * node) const {
             if (node->src[1]->op == GGML_OP_VIEW) {
                 op_case = node->src[1]->view_offs == 0 ? 1 : 2;
             }
+            // op_case 3: every s_copy row (is_rs_cache_gather). States in place map the ubatch cells to
+            // themselves, so the whole gather moves nothing, like the empty one.
+            if (!m_is_static && m_compute_params.s_copy_active_slot_len != -1 && is_rs_cache_gather(node)) {
+                op_case = 3;
+            }
         } else if (is_get_rows_batched_4d(node)) {
             // with one token the batch dims look like a 3D gather; the tracked token dim tells them apart
             const auto it = m_node_dynamic_dims.find(const_cast<ggml_tensor *>(node));
@@ -857,12 +888,18 @@ int GgmlOvDecoder::compute_op_case(const ggml_tensor * node) const {
         if (m_moe_tiled_replaced.count(node)) {
             return 1;  // identity: expert-plane view of an expert sum replaced by translate_moe_tiled
         }
-        if (node->view_offs == 0 && node->src[0]->op == GGML_OP_GET_ROWS &&
-            is_recurrent_cache(node->src[0]->src[0]) && node->ne[0] == node->src[0]->ne[0] &&
-            node->ne[2] == 1 && node->ne[3] == 1 && m_compute_params.s_copy_active_slot_len != -1) {
+        if (node->view_offs == 0 && node->src[0]->op == GGML_OP_GET_ROWS && is_recurrent_cache(node->src[0]->src[0]) &&
+            node->ne[0] == node->src[0]->ne[0] && node->ne[2] == 1 && node->ne[3] == 1 &&
+            m_compute_params.s_copy_active_slot_len != -1 && (m_is_static || !is_rs_cache_gather(node->src[0]))) {
             // build_rs gathers active and inactive rows together; consumers need only the
             // active prefix, whose length changes independently of the gather's row count.
+            // The rows moved into the cache are sliced by the writeback (rs_src_begin) instead.
             return 4;
+        }
+        if (!m_is_static && m_compute_params.s_copy_active_slot_len != -1 &&
+            m_compute_params.rs_read_slots.count(get_tensor_ov_name(m_cgraph, node)) != 0) {
+            // the ubatch states read from the cache, at a first slot that moves with the batch
+            return 6;
         }
         if (is_direct_gdn_view(node)) {
             // The GDN translator publishes native attention/state outputs under these VIEW names.
@@ -1628,6 +1665,10 @@ std::pair<ModelParams, ComputeParams> GgmlOvDecoder::compute_llm_params(ggml_cgr
             compute_params.cache_rs_reset_len = ggml_nelements(node) / node->view_src->ne[0];
             compute_params.cache_rs_reset_idx = node->src[0]->view_offs / node->view_src->nb[1];
         }
+        if (!is_static && is_rs_cache_read(cgraph, node)) {
+            compute_params.rs_read_slots[get_tensor_ov_name(cgraph, node)] =
+                (int64_t) (node->view_offs / node->src[0]->nb[1]);
+        }
         // Capture the destination slot block of every recurrent state cache writeback, plus the
         // source window needed by conv state and packed GDN rollback writes. The active sequences
         // occupy a contiguous slot block [begin, begin + n_seqs) of the cache; these offsets move
@@ -1662,6 +1703,11 @@ std::pair<ModelParams, ComputeParams> GgmlOvDecoder::compute_llm_params(ggml_cgr
                     writeback.src_begin = (int) (node->src[0]->view_offs / node->src[0]->view_src->nb[1]);
                 } else if (is_extra_view) {
                     writeback.src_begin = (int) (node->src[0]->view_offs / row_bytes);
+                    if (!is_static && is_rs_cache_gather(node->src[0]->src[0])) {
+                        // the OV gather keeps the n_rs - rows states that build_rs skips (GET_ROWS op_case 3)
+                        const ggml_tensor * rows = node->src[0]->src[0]->src[1];
+                        writeback.src_begin += (int) (rows->src[0]->ne[0] - rows->ne[0]);
+                    }
                 }
                 compute_params.rs_writebacks[get_tensor_ov_name(cgraph, node)] = writeback;
             }
@@ -2094,6 +2140,11 @@ void GgmlOvDecoder::add_extra_inputs() {
         }
     }
 
+    if (m_compute_params.s_copy_active_slot_len != -1) {
+        for (const auto & [node_name, slot] : m_compute_params.rs_read_slots) {
+            create_1d_input("rs_slot_begin_" + node_name, slot);
+        }
+    }
     for (const auto & [node_name, writeback] : m_compute_params.rs_writebacks) {
         create_1d_input("rs_slot_begin_" + node_name, writeback.slot_begin);
         if (!m_is_static && writeback.src_begin >= 0) {

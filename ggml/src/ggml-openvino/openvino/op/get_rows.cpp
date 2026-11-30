@@ -70,6 +70,9 @@ OutputVector translate_get_rows(const NodeContext & context) {
             auto end = ov::op::v0::Constant::create(ov::element::i64, {1}, {INT_MAX});
             indices = std::make_shared<ov::op::v8::Slice>(s_copy, len, end, step, axis);
         }
+    } else if (op_case == 3) {
+        // every s_copy row, also when the VIEW is empty (ggml-decoder.cpp, is_rs_cache_gather)
+        indices = context.get_input(1);
     } else {
         indices = process_view_input_new(context, 1);
     }

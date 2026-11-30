@@ -144,6 +144,8 @@ struct ComputeParams {
     // GGML layout metadata that cannot be recovered after flattening a vision grid.
     std::map<std::string, std::vector<int64_t>> vision_shapes;
     std::map<std::string, std::vector<float>> vision_projections;
+    // First cache slot of each read of the ubatch states from the cache (is_rs_cache_read), per batch.
+    std::map<std::string, int64_t> rs_read_slots;
 };
 
 // defined below; declared here because GgmlOvDecoder uses it inline
@@ -606,6 +608,14 @@ public:
         const bool is_scale_or_fill = node->op == GGML_OP_SCALE || node->op == GGML_OP_FILL;
         return is_scale_or_fill && node->view_src != nullptr && is_recurrent_cache(node->view_src);
     }
+
+    // build_rs gathers the states to move into the ubatch cells from the cache: the index list is an offset-0
+    // VIEW of the s_copy leaf with all its rows, or none when the states are already in place
+    static bool is_rs_cache_gather(const ggml_tensor * node);
+
+    // build_rs reads the ubatch states from the cache after the move: a whole-row VIEW of the reshaped cache.
+    // The zeroed state and the move destination are views of the same shape, written by an in-place op.
+    static bool is_rs_cache_read(const ggml_cgraph * cgraph, const ggml_tensor * node);
 
     static bool is_gdn_snapshot_writeback(const ggml_tensor * node) {
         if (!(node != nullptr && node->op == GGML_OP_CPY && node->src[0] != nullptr &&
