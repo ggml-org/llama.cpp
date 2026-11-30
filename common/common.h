@@ -187,6 +187,7 @@ enum common_speculative_type {
     COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V,  // self-speculative decoding with n-gram keys and 4 m-gram values
     COMMON_SPECULATIVE_TYPE_NGRAM_MOD,
     COMMON_SPECULATIVE_TYPE_NGRAM_CACHE,    // self-speculative decoding with 3-level n-gram cache
+    COMMON_SPECULATIVE_TYPE_DRAFT_TREEFLASH, // block draft with an embedded TreeFlash scorer
     COMMON_SPECULATIVE_TYPE_COUNT           // number of types, unknown type
 };
 
@@ -417,8 +418,13 @@ struct common_params_speculative {
         return synth_len != -1.0 || !synth_rates.empty();
     }
 
+    bool has_tree() const {
+        return !draft.tree_head.empty() ||
+                std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_TREEFLASH) != types.end();
+    }
+
     uint32_t need_n_rs_seq() const {
-        if (!draft.tree_head.empty()) {
+        if (has_tree()) {
             return std::min(7, draft.n_max);
         }
         bool needs_rs_seq = std::any_of(types.begin(), types.end(), [&](auto t) {

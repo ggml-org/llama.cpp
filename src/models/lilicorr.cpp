@@ -1,5 +1,4 @@
 #include "models.h"
-#include "draft-shortlist.h"
 
 void llama_model_dflash::load_hparams_lilicorr(llama_model_loader & ml) {
     ml.get_key(LLM_KV_LILICORR_CANDIDATE_TOPK, hparams.lilicorr_candidate_topk);
@@ -271,9 +270,7 @@ llama_model_dflash::graph_lilicorr::graph_lilicorr(const llm_graph_params & para
 
     if (is_block) {
         build_lilicorr_scores(*this, model, get_tok_embd(*this, model), inp_anchor);
-    } else if (cparams.draft_shortlist && ubatch.n_seqs_unq == 1 && n_tokens == hparams.dflash_block_size) {
-        res->t_h_nextn = llama_draft::treeflash_draft_rows(ctx0, res->t_logits, cur, cparams.draft_shortlist);
-        ggml_build_forward_expand(gf, res->t_h_nextn);
-        res->t_logits = nullptr;
+    } else {
+        build_shortlist(cur);
     }
 }

@@ -1,4 +1,5 @@
 #include "models.h"
+#include "draft-shortlist.h"
 
 #include "llama-impl.h"
 #include "llama-kv-cache.h"
@@ -39,7 +40,12 @@ void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
     const bool has_markov   = ml.get_tensor_meta("markov_w1.weight")       != nullptr;
     const bool has_selector = ml.get_tensor_meta("selector_hidden.weight") != nullptr;
     const bool has_lilicorr = ml.get_key(LLM_KV_LILICORR_HIDDEN_SIZE, hparams.lilicorr_hidden_size, false);
-    if (has_markov) {
+    if (ml.get_tensor_meta("treeflash.Wh.weight")) {
+        if (has_markov || has_selector || has_lilicorr || hparams.dflash_block_size != llama_treeflash::depth + 1) {
+            throw std::runtime_error("TreeFlash requires one head and an eight-row DFlash block");
+        }
+        variant = VARIANT_TREEFLASH;
+    } else if (has_markov) {
         variant = VARIANT_DSPARK;
         ml.get_key(LLM_KV_DFLASH_HAS_MARKOV_CONTEXT, hparams.dspark_f_rnn, false);
         if (!hparams.dspark_f_rnn && ml.get_tensor_meta("markov_ctx_norm.weight")) {
@@ -86,6 +92,10 @@ void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
 
     ml.get_key_or_arr(LLM_KV_ATTENTION_ROPE_PATTERN, hparams.rope_pattern, hparams.n_layer(), false);
 
+    if (variant == VARIANT_TREEFLASH && backbone != BACKBONE_BASE) {
+        throw std::runtime_error("this DFlash backbone does not expose a TreeFlash candidate block");
+    }
+
     type = LLM_TYPE_UNKNOWN;
 }
 
@@ -109,6 +119,7 @@ void llama_model_dflash::load_arch_tensors(llama_model_loader &) {
         case VARIANT_DSPARK:   load_tensors_dspark(n_vocab_draft); break;
         case VARIANT_DFLASH2:  load_tensors_dflash2();             break;
         case VARIANT_LILICORR: load_tensors_lilicorr();            break;
+        case VARIANT_TREEFLASH: load_tensors_treeflash();          break;
         case VARIANT_DFLASH:                                       break;
     }
 
@@ -599,6 +610,14 @@ ggml_tensor * llama_model_dflash::graph_base::build_logits(ggml_tensor * cur) {
     return cur;
 }
 
+void llama_model_dflash::graph_base::build_shortlist(ggml_tensor * hidden) {
+    if (cparams.draft_shortlist && ubatch.n_seqs_unq == 1 && n_tokens == hparams.dflash_block_size) {
+        res->t_h_nextn = llama_draft::treeflash_draft_rows(ctx0, res->t_logits, hidden, cparams.draft_shortlist);
+        ggml_build_forward_expand(gf, res->t_h_nextn);
+        res->t_logits = nullptr;
+    }
+}
+
 llama_model_dflash::graph_dflash::graph_dflash(const llm_graph_params & params) : graph_base(params) {
     ASSERT_EMBD_OR_TOKEN(ubatch);
     if (ubatch.embd || ubatch.embd_row) {
@@ -629,6 +648,7 @@ std::unique_ptr<llm_graph_context> llama_model_dflash::build_arch_graph(const ll
                 case VARIANT_DFLASH2:  return std::make_unique<graph_dflash2>(params);
                 case VARIANT_DSPARK:   return std::make_unique<graph_dspark>(params);
                 case VARIANT_LILICORR: return std::make_unique<graph_lilicorr>(params);
+                case VARIANT_TREEFLASH: return std::make_unique<graph_treeflash>(params);
             }
             GGML_ABORT("invalid DFlash variant");
         default:

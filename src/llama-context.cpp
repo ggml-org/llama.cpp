@@ -1422,7 +1422,8 @@ void llama_context::set_embeddings(bool value) {
 
 bool llama_context::set_draft_shortlist(int32_t top_k) {
     const auto & hp = model.hparams;
-    if (top_k < 0 || (top_k > 0 && (llama_model_dflash_variant(&model) != LLAMA_DFLASH_VARIANT_LILICORR ||
+    const auto variant = llama_model_dflash_variant(&model);
+    if (top_k < 0 || (top_k > 0 && ((variant != LLAMA_DFLASH_VARIANT_LILICORR && variant != LLAMA_DFLASH_VARIANT_TREEFLASH) ||
             !cparams.embeddings_nextn || hp.dflash_block_size < 2 || uint32_t(top_k) > model.vocab.n_tokens() ||
             int64_t(top_k) * 2 * (hp.dflash_block_size - 1) > hp.n_embd || model.vocab.n_tokens() > (1u << 24)))) {
         return false;

@@ -1536,7 +1536,7 @@ private:
                 spec.reset(common_speculative_init(params_base.speculative, params_base.n_parallel));
             } catch (const std::exception & e) {
                 SRV_ERR("failed to initialize speculative decoding context: %s\n", e.what());
-                if (params_base.speculative.has_synth() || !params_base.speculative.draft.tree_head.empty()) {
+                if (params_base.speculative.has_synth() || params_base.speculative.has_tree()) {
                     return false;
                 }
             }
@@ -1549,7 +1549,7 @@ private:
         if (spec) {
             SRV_TRC("%s", "speculative decoding context initialized\n");
         } else {
-            if (!params_base.speculative.draft.tree_head.empty()) {
+            if (params_base.speculative.has_tree()) {
                 SRV_ERR("%s", "could not initialize TreeFlash\n");
                 return false;
             }
@@ -2071,7 +2071,7 @@ private:
             const bool need_pre_sample_logits = task.params.sampling.n_probs > 0 && !task.params.post_sampling_probs;
 
             bool use_backend_sampling = task.params.sampling.backend_sampling;
-            use_backend_sampling &= params_base.speculative.draft.tree_head.empty();
+            use_backend_sampling &= !params_base.speculative.has_tree();
 
             // TODO: getting pre sampling logits is not yet supported with backend sampling
             use_backend_sampling &= !need_pre_sample_logits;
@@ -3896,7 +3896,7 @@ private:
                         slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
 
                         const bool spec_reject = slot.use_spec_rejection();
-                        const bool tree = !params_base.speculative.draft.tree_head.empty();
+                        const bool tree = params_base.speculative.has_tree();
 
                         common_speculative_get_draft_params(spec.get(), slot.id) = {
                             /* .drafting = */ true,

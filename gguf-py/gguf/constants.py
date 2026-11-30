@@ -1581,6 +1581,21 @@ class MODEL_TENSOR(IntEnum):
     LILICORR_OUT_HEAD             = auto()
     LILICORR_IN_HEAD              = auto()
     LILICORR_ANCHOR_OUT_HEAD      = auto()
+    TREEFLASH_EMBEDDING           = auto()
+    TREEFLASH_WH                  = auto()
+    TREEFLASH_WM                  = auto()
+    TREEFLASH_M                   = auto()
+    TREEFLASH_G                   = auto()
+    TREEFLASH_GH                  = auto()
+    TREEFLASH_MK_IN               = auto()
+    TREEFLASH_MLP_0               = auto()
+    TREEFLASH_MLP_2               = auto()
+    TREEFLASH_Q                   = auto()
+    TREEFLASH_T                   = auto()
+    TREEFLASH_LOG_A               = auto()
+    TREEFLASH_BN                  = auto()
+    TREEFLASH_EQ                  = auto()
+    TREEFLASH_ALPHA               = auto()
     # zaya1
     CCA_CONV_GRP           = auto()
     CCA_TEMP               = auto()
@@ -2654,6 +2669,21 @@ TENSOR_NAMES: dict[MODEL_TENSOR, str] = {
     MODEL_TENSOR.LILICORR_OUT_HEAD:                     "lilicorr.out_head",
     MODEL_TENSOR.LILICORR_IN_HEAD:                      "lilicorr.in_head",
     MODEL_TENSOR.LILICORR_ANCHOR_OUT_HEAD:              "lilicorr.anchor_out_head",
+    MODEL_TENSOR.TREEFLASH_EMBEDDING:                   "treeflash.embedding",
+    MODEL_TENSOR.TREEFLASH_WH:                          "treeflash.Wh",
+    MODEL_TENSOR.TREEFLASH_WM:                          "treeflash.Wm",
+    MODEL_TENSOR.TREEFLASH_M:                           "treeflash.M",
+    MODEL_TENSOR.TREEFLASH_G:                           "treeflash.g",
+    MODEL_TENSOR.TREEFLASH_GH:                          "treeflash.gh",
+    MODEL_TENSOR.TREEFLASH_MK_IN:                       "treeflash.mk_in",
+    MODEL_TENSOR.TREEFLASH_MLP_0:                       "treeflash.mlp.0",
+    MODEL_TENSOR.TREEFLASH_MLP_2:                       "treeflash.mlp.2",
+    MODEL_TENSOR.TREEFLASH_Q:                           "treeflash.q",
+    MODEL_TENSOR.TREEFLASH_T:                           "treeflash.T",
+    MODEL_TENSOR.TREEFLASH_LOG_A:                       "treeflash.log_a",
+    MODEL_TENSOR.TREEFLASH_BN:                          "treeflash.bn",
+    MODEL_TENSOR.TREEFLASH_EQ:                          "treeflash.eq",
+    MODEL_TENSOR.TREEFLASH_ALPHA:                       "treeflash.alpha",
     MODEL_TENSOR.CCA_CONV_GRP:              "blk.{bid}.cca_conv_grp",
     MODEL_TENSOR.CCA_TEMP:                  "blk.{bid}.cca_temp",
     MODEL_TENSOR.RES_SCALE_IN:              "res_scale_in",
@@ -6740,6 +6770,21 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
         MODEL_TENSOR.LILICORR_OUT_HEAD,
         MODEL_TENSOR.LILICORR_IN_HEAD,
         MODEL_TENSOR.LILICORR_ANCHOR_OUT_HEAD,
+        MODEL_TENSOR.TREEFLASH_EMBEDDING,
+        MODEL_TENSOR.TREEFLASH_WH,
+        MODEL_TENSOR.TREEFLASH_WM,
+        MODEL_TENSOR.TREEFLASH_M,
+        MODEL_TENSOR.TREEFLASH_G,
+        MODEL_TENSOR.TREEFLASH_GH,
+        MODEL_TENSOR.TREEFLASH_MK_IN,
+        MODEL_TENSOR.TREEFLASH_MLP_0,
+        MODEL_TENSOR.TREEFLASH_MLP_2,
+        MODEL_TENSOR.TREEFLASH_Q,
+        MODEL_TENSOR.TREEFLASH_T,
+        MODEL_TENSOR.TREEFLASH_LOG_A,
+        MODEL_TENSOR.TREEFLASH_BN,
+        MODEL_TENSOR.TREEFLASH_EQ,
+        MODEL_TENSOR.TREEFLASH_ALPHA,
     ],
     MODEL_ARCH.MISTRAL4: [
         MODEL_TENSOR.TOKEN_EMBD,

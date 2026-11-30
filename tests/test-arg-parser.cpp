@@ -306,6 +306,8 @@ static void test(void) {
     assert_tree_budget({"server", "--spec-draft-n-max", "3", "--spec-tree-head", "head.gguf"}, 3);
     assert_tree_budget({"server", "--spec-tree-head", "head.gguf", "--spec-draft-n-max", "20"}, 7);
     assert_tree_budget({"server", "--spec-tree-head", "head.gguf", "--spec-draft-n-max", "0"}, 0);
+    assert_tree_budget({"server", "--spec-type", "draft-treeflash"}, 7);
+    assert_tree_budget({"server", "--spec-draft-n-max", "3", "--spec-type", "draft-treeflash"}, 3);
 
     {
         common_params synth_params;

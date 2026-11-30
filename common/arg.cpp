@@ -366,6 +366,10 @@ common_models_handler common_models_handler_init(const common_params & params, l
                                              params.speculative.types.end(),
                                              COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR) != params.speculative.types.end();
 
+    const bool spec_type_draft_treeflash = std::find(params.speculative.types.begin(),
+                                             params.speculative.types.end(),
+                                             COMMON_SPECULATIVE_TYPE_DRAFT_TREEFLASH) != params.speculative.types.end();
+
     const bool spec_type_draft_eagle3 = std::find(params.speculative.types.begin(),
                                            params.speculative.types.end(),
                                            COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3) != params.speculative.types.end();
@@ -390,7 +394,7 @@ common_models_handler common_models_handler_init(const common_params & params, l
     opts.offline         = params.offline;
     opts.download_mtp    = spec_type_draft_mtp;
     opts.download_eagle3 = spec_type_draft_eagle3;
-    opts.download_dflash = spec_type_draft_dflash || spec_type_draft_dflash2 || spec_type_draft_lilicorr;
+    opts.download_dflash = spec_type_draft_dflash || spec_type_draft_dflash2 || spec_type_draft_lilicorr || spec_type_draft_treeflash;
     opts.download_dspark = spec_type_draft_dspark;
     opts.download_mmproj = use_mmproj && !params.no_mmproj
                         && params.mmproj.path.empty() && params.mmproj.url.empty();
@@ -585,15 +589,6 @@ void common_models_handler_apply(common_models_handler & handler, common_params 
         }
     }
 
-    // infer the speculative type from the draft GGUF metadata when none is requested
-    // note: reads only the first split - sharded drafts need an explicit --spec-type
-    if (spec_types_is_default(params) && !params.speculative.draft.mparams.path.empty()) {
-        const auto types_gguf = common_speculative_types_from_gguf(params.speculative.draft.mparams.path);
-        if (!types_gguf.empty()) {
-            params.speculative.types = types_gguf;
-        }
-    }
-
     // when a sidecar type is requested, the draft repo resolves to its sidecar instead of a full model
     const bool spec_sidecar_found = !plan_spec.mtp.local_path.empty() ||
                                     !plan_spec.dflash.local_path.empty() ||
@@ -734,6 +729,22 @@ void common_models_handler_apply(common_models_handler & handler, common_params 
         if (task.on_done) {
             task.on_done();
         }
+    }
+
+    // Resolve the draft after downloads, before sizing the target's recurrent rollback buffer.
+    auto & types = params.speculative.types;
+    const bool automatic = spec_types_is_default(params);
+    const auto dflash = std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH);
+    if ((automatic || dflash != types.end()) && !params.speculative.draft.mparams.path.empty()) {
+        const auto detected = common_speculative_types_from_gguf(params.speculative.draft.mparams.path);
+        if (automatic && !detected.empty()) {
+            types = detected;
+        } else if (dflash != types.end() && detected.size() == 1 && detected.front() == COMMON_SPECULATIVE_TYPE_DRAFT_TREEFLASH) {
+            *dflash = COMMON_SPECULATIVE_TYPE_DRAFT_TREEFLASH;
+        }
+    }
+    if (params.speculative.has_tree() && !params.speculative.draft.n_max_explicit) {
+        params.speculative.draft.n_max = common_treeflash_head::depth;
     }
 }
 
@@ -4373,6 +4384,9 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             const auto types_str = string_split<std::string>(value, ',');
             auto types = common_speculative_types_from_names(types_str);
             params.speculative.types.insert(params.speculative.types.end(), types.begin(), types.end());
+            if (params.speculative.has_tree() && !params.speculative.draft.n_max_explicit) {
+                params.speculative.draft.n_max = common_treeflash_head::depth;
+            }
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_TYPE"));
     add_opt(common_arg(

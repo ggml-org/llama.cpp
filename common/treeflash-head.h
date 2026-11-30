@@ -43,6 +43,7 @@ public:
     static constexpr int depth = 7, top_k = 20, slots = 21, nodes = 8;
     // Produced by convert_treeflash_to_gguf.py using the same target GGUF as inference.
     explicit common_treeflash_head(const std::string & path, ggml_backend_dev_t device = nullptr);
+    common_treeflash_head(llama_context * draft, const std::string & sidecar, ggml_backend_dev_t device);
     ~common_treeflash_head();
     common_treeflash_head(const common_treeflash_head &) = delete;
     common_treeflash_head & operator=(const common_treeflash_head &) = delete;

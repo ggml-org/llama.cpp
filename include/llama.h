@@ -235,6 +235,7 @@ extern "C" {
         LLAMA_DFLASH_VARIANT_DFLASH2  = 1,
         LLAMA_DFLASH_VARIANT_DSPARK   = 2,
         LLAMA_DFLASH_VARIANT_LILICORR = 3,
+        LLAMA_DFLASH_VARIANT_TREEFLASH = 4,
     };
 
     // TODO: simplify (https://github.com/ggml-org/llama.cpp/pull/9294#pullrequestreview-2286561979)
@@ -1211,6 +1212,17 @@ extern "C" {
     // states in nextn rows 1..K. Row 0 contains [top_k token IDs, top_k log probabilities] for each
     // of the K draft positions. Disables vocabulary-logit readback on these blocks. Zero disables.
     LLAMA_API bool llama_set_draft_shortlist(struct llama_context * ctx, int32_t top_k);
+
+    // Read the embedded depth-7 / top-20 TreeFlash head's F32 calibration tensors.
+    // Output lengths: vocabulary size, 42, 7*21*20, 7, 7, 7, 7.
+    LLAMA_API bool llama_treeflash_get_calibration(const struct llama_model * model, float * token_bias,
+            float * rank_bias, float * offsets, float * scale, float * outside, float * same, float * alpha);
+
+    // Evaluate the model's learned candidate scorer after request-local history lookup.
+    // Row-major inputs: [7, n_embd], [7, 20], [7, 21], [7, 21, 91], [7, 21, 20].
+    // result: [7, 21, 42] (pair interactions, candidate logits and two normalization parameters).
+    LLAMA_API bool llama_treeflash_score(struct llama_context * ctx, const float * hidden, const llama_token * candidates,
+            const llama_token * parents, const float * features, const float * historical, float * result);
 
     // Select which appended NextN block the DECODER_MTP graph runs (offset past
     // the trunk: il = n_layer() + offset). Used by the speculative NextN driver to

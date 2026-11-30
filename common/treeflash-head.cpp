@@ -1,6 +1,7 @@
 #include "treeflash-head.h"
 
 #include "ggml-cpp.h"
+#include "../src/models/treeflash-head.h"
 
 #include <algorithm>
 #include <cmath>
@@ -211,6 +212,7 @@ void common_treeflash_history::features(llama_token parent, const llama_token * 
 }
 
 struct common_treeflash_head::impl {
+    llama_context * draft = nullptr;
     ggml_backend_ptr backend;
     ggml_context_ptr weights_ctx, graph_ctx;
     ggml_backend_buffer_ptr weights_buf;
@@ -219,6 +221,23 @@ struct common_treeflash_head::impl {
     ggml_tensor * hidden, * candidates, * parents, * feature_tensor, * historical, * result;
     std::vector<float> token_bias, rank_bias, offsets, scale, outside, same, alpha;
     int hidden_width, vocab;
+
+    explicit impl(llama_context * ctx) : draft(ctx) {
+        const auto * model = llama_get_model(ctx);
+        vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
+        hidden_width = llama_model_n_embd(model);
+        token_bias.resize(vocab);
+        rank_bias.resize(2*(K+1));
+        offsets.resize(K*S*D);
+        scale.resize(D);
+        outside.resize(D);
+        same.resize(D);
+        alpha.resize(D);
+        if (!llama_treeflash_get_calibration(model, token_bias.data(), rank_bias.data(), offsets.data(),
+                    scale.data(), outside.data(), same.data(), alpha.data())) {
+            throw std::runtime_error("could not read embedded TreeFlash score calibration");
+        }
+    }
 
     impl(const std::string & path, ggml_backend_dev_t device) :
         backend(device ? ggml_backend_dev_init(device, nullptr)
@@ -301,20 +320,8 @@ struct common_treeflash_head::impl {
         for (auto * input : {hidden, candidates, parents, feature_tensor, historical}) {
             ggml_set_input(input);
         }
-        auto * h = ggml_norm(ctx, ggml_mul_mat(ctx, wh, ggml_rms_norm(ctx, hidden, 1e-5f)), 1e-5f);
-        auto * hsmall = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, wm, h), mh, 1, D);
-        auto * features = ggml_concat(ctx, feature_tensor, ggml_repeat_4d(ctx, hsmall, mh, S, D, 1), 0);
-        auto * first = ggml_mul_mat(ctx, mlp0, ggml_reshape_2d(ctx, features, N_FEATURES + mh, ROWS));
-        first = ggml_silu(ctx, ggml_add(ctx, ggml_add(ctx, first, b0), ggml_mul_mat(ctx, mk, historical)));
-        auto * logits = ggml_reshape_3d(ctx, ggml_add(ctx, ggml_mul_mat(ctx, mlp2, first), b2), K+2, S, D);
-
-        auto * pv = ggml_reshape_3d(ctx, ggml_get_rows(ctx, parent, parents), rank, S, D);
-        auto * cv = ggml_reshape_3d(ctx, ggml_get_rows(ctx, value, candidates), rank, K, D);
-        auto * interaction = ggml_reshape_3d(ctx, ggml_add(ctx, ggml_mul_mat(ctx, mp, h), g), rank, 1, D);
-        auto * hquery = ggml_reshape_3d(ctx, ggml_mul(ctx, h, gh), rank, 1, D);
-        auto * query = ggml_add(ctx, ggml_mul(ctx, pv, interaction), hquery);
-        auto * pairs = ggml_scale(ctx, ggml_mul_mat(ctx, cv, query), 1.0f/std::sqrt(float(rank)));
-        result = ggml_concat(ctx, pairs, logits, 0);
+        const llama_treeflash::weights weights{value, parent, wh, wm, mlp0, mp, g, gh, mk, b0, mlp2, b2};
+        result = llama_treeflash::build_scores(ctx, weights, hidden, candidates, parents, feature_tensor, historical);
         ggml_set_output(result);
         ggml_build_forward_expand(graph, result);
         allocator.reset(ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend.get())));
@@ -326,6 +333,8 @@ struct common_treeflash_head::impl {
 
 common_treeflash_head::common_treeflash_head(const std::string & path, ggml_backend_dev_t device) :
     p(new impl(path, device)) {}
+common_treeflash_head::common_treeflash_head(llama_context * draft, const std::string & sidecar, ggml_backend_dev_t device) :
+    p(sidecar.empty() ? new impl(draft) : new impl(sidecar, device)) {}
 common_treeflash_head::~common_treeflash_head() = default;
 int32_t common_treeflash_head::vocab_size() const { return p->vocab; }
 int32_t common_treeflash_head::hidden_size() const { return p->hidden_width; }
@@ -371,19 +380,25 @@ std::vector<common_treeflash_node> common_treeflash_head::propose(llama_token ro
             f[2*K+2+D+S+rank_of(row, parent)] = 1;
         }
     }
-    auto upload = [&](ggml_tensor * tensor, const void * data) {
-        ggml_backend_tensor_set(tensor, data, 0, ggml_nbytes(tensor));
-    };
-    upload(p->hidden, hidden);
-    upload(p->candidates, ids);
-    upload(p->parents, parents.data());
-    upload(p->historical, historical.data());
-    upload(p->feature_tensor, features.data());
-    if (ggml_backend_graph_compute(p->backend.get(), p->graph) != GGML_STATUS_SUCCESS) {
-        throw std::runtime_error("TreeFlash head graph execution failed");
-    }
     std::array<float, (2*K+2)*ROWS> network;
-    ggml_backend_tensor_get(p->result, network.data(), 0, sizeof(network));
+    if (p->draft) {
+        if (!llama_treeflash_score(p->draft, hidden, ids, parents.data(), features.data(), historical.data(), network.data())) {
+            throw std::runtime_error("embedded TreeFlash head graph execution failed");
+        }
+    } else {
+        auto upload = [](ggml_tensor * tensor, const void * data) {
+            ggml_backend_tensor_set(tensor, data, 0, ggml_nbytes(tensor));
+        };
+        upload(p->hidden, hidden);
+        upload(p->candidates, ids);
+        upload(p->parents, parents.data());
+        upload(p->historical, historical.data());
+        upload(p->feature_tensor, features.data());
+        if (ggml_backend_graph_compute(p->backend.get(), p->graph) != GGML_STATUS_SUCCESS) {
+            throw std::runtime_error("TreeFlash head graph execution failed");
+        }
+        ggml_backend_tensor_get(p->result, network.data(), 0, sizeof(network));
+    }
     std::array<double, K*ROWS> scores;
     for (int d = 0; d < D; ++d) {
         int keep = K;

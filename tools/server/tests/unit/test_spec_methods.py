@@ -212,8 +212,10 @@ def test_spec_method(case: SpecCase):
     ), f"{case.name}: accept length {accept_len:.3f} < {case.min_accept_len}"
 
 
-@pytest.mark.skipif(not os.environ.get("SPEC_TREEFLASH_HEAD"), reason="requires a Bolt TreeFlash head GGUF")
-def test_treeflash_sampling():
+@pytest.mark.parametrize("tree_model", ["SPEC_TREEFLASH_HEAD", "SPEC_TREEFLASH_DRAFT"])
+def test_treeflash_sampling(tree_model):
+    if not os.environ.get(tree_model):
+        pytest.skip(f"requires {tree_model}")
     case = next(case for case in CASES if case.name == "lilicorr")
     server = make_server(case)
     draft = server.model_draft
@@ -243,9 +245,12 @@ def test_treeflash_sampling():
     ordinary = complete(**grammar)
     server.stop()
 
-    server.spec_type = case.spec_type
-    server.model_draft = draft
-    server.spec_tree_head = os.environ["SPEC_TREEFLASH_HEAD"]
+    if tree_model == "SPEC_TREEFLASH_DRAFT":
+        server.model_draft = os.environ[tree_model]
+    else:
+        server.spec_type = case.spec_type
+        server.model_draft = draft
+        server.spec_tree_head = os.environ[tree_model]
     server.start(timeout_seconds=1800)
     tree = complete(**grammar)
     assert tree["timings"]["draft_n"] > 0
