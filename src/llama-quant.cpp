@@ -340,6 +340,13 @@ static bool tensor_allows_quantization(const llama_model_quantize_params * param
         quantize &= name.find(".loop_")               == std::string::npos;
     }
 
+    // olala: the Mamba-3 B/C biases and MIMO projections are elementwise, they stay F32
+    if (arch == LLM_ARCH_OLALA) {
+        quantize &= name.find("ssm_b.")    == std::string::npos;
+        quantize &= name.find("ssm_c.")    == std::string::npos;
+        quantize &= name.find("ssm_mimo_") == std::string::npos;
+    }
+
     // zaya1: the top-1 router and the grouped conv kernels stay F32
     if (arch == LLM_ARCH_ZAYA1) {
         quantize &= name.find("ffn_router_")  == std::string::npos;

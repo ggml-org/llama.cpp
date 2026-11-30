@@ -207,6 +207,7 @@ class Keys:
         CAUSAL                       = "{arch}.attention.causal"
         Q_LORA_RANK                  = "{arch}.attention.q_lora_rank"
         KV_LORA_RANK                 = "{arch}.attention.kv_lora_rank"
+        TPA_RANK                     = "{arch}.attention.tpa_rank"
         DECAY_LORA_RANK              = "{arch}.attention.decay_lora_rank"
         ICLR_LORA_RANK               = "{arch}.attention.iclr_lora_rank"
         VALUE_RESIDUAL_MIX_LORA_RANK = "{arch}.attention.value_residual_mix_lora_rank"
@@ -349,6 +350,7 @@ class Keys:
         STATE_SIZE     = "{arch}.ssm.state_size"
         TIME_STEP_RANK = "{arch}.ssm.time_step_rank"
         GROUP_COUNT    = "{arch}.ssm.group_count"
+        MIMO_RANK      = "{arch}.ssm.mimo_rank"
         DT_B_C_RMS     = "{arch}.ssm.dt_b_c_rms"
         NORM_EPSILON   = "{arch}.ssm.norm_epsilon"
 
@@ -753,6 +755,7 @@ class MODEL_ARCH(IntEnum):
     LFM2MOE          = auto()
     LFM3             = auto()
     ZAYA1            = auto()
+    OLALA            = auto()
     DREAM            = auto()
     SMALLTHINKER     = auto()
     LLADA            = auto()
@@ -1592,6 +1595,21 @@ class MODEL_TENSOR(IntEnum):
     ROUTER_FC1             = auto()
     ROUTER_FC2             = auto()
     ROUTER_OUT             = auto()
+    # olala
+    SSM_B                  = auto()
+    SSM_C                  = auto()
+    SSM_MIMO_X             = auto()
+    SSM_MIMO_Z             = auto()
+    SSM_MIMO_OUT           = auto()
+    ATTN_TPA_K_A           = auto()
+    ATTN_TPA_K_B           = auto()
+    ATTN_TPA_V_A           = auto()
+    ATTN_TPA_V_B           = auto()
+    ATTN_SHIFT_K           = auto()
+    ATTN_SHIFT_V           = auto()
+    ATTN_DIFF_LAMBDA       = auto()
+    ATTN_GEO               = auto()
+    FFN_GEO                = auto()
     # lfm2 audio
     A_ENC_NORM_CONV        = auto()
     A_ENC_LINEAR_POS       = auto()
@@ -1788,6 +1806,7 @@ MODEL_ARCH_NAMES: dict[MODEL_ARCH, str] = {
     MODEL_ARCH.LFM2MOE:          "lfm2moe",
     MODEL_ARCH.LFM3:             "lfm3",
     MODEL_ARCH.ZAYA1:            "zaya1",
+    MODEL_ARCH.OLALA:            "olala",
     MODEL_ARCH.DREAM:            "dream",
     MODEL_ARCH.SMALLTHINKER:     "smallthinker",
     MODEL_ARCH.LLADA:            "llada",
@@ -2664,12 +2683,64 @@ TENSOR_NAMES: dict[MODEL_TENSOR, str] = {
     MODEL_TENSOR.ROUTER_FC1:                "blk.{bid}.ffn_router_fc1",
     MODEL_TENSOR.ROUTER_FC2:                "blk.{bid}.ffn_router_fc2",
     MODEL_TENSOR.ROUTER_OUT:                "blk.{bid}.ffn_router_out",
+    MODEL_TENSOR.SSM_B:                     "blk.{bid}.ssm_b",
+    MODEL_TENSOR.SSM_C:                     "blk.{bid}.ssm_c",
+    MODEL_TENSOR.SSM_MIMO_X:                "blk.{bid}.ssm_mimo_x",
+    MODEL_TENSOR.SSM_MIMO_Z:                "blk.{bid}.ssm_mimo_z",
+    MODEL_TENSOR.SSM_MIMO_OUT:              "blk.{bid}.ssm_mimo_out",
+    MODEL_TENSOR.ATTN_TPA_K_A:              "blk.{bid}.attn_tpa_k_a",
+    MODEL_TENSOR.ATTN_TPA_K_B:              "blk.{bid}.attn_tpa_k_b",
+    MODEL_TENSOR.ATTN_TPA_V_A:              "blk.{bid}.attn_tpa_v_a",
+    MODEL_TENSOR.ATTN_TPA_V_B:              "blk.{bid}.attn_tpa_v_b",
+    MODEL_TENSOR.ATTN_SHIFT_K:              "blk.{bid}.attn_shift_k",
+    MODEL_TENSOR.ATTN_SHIFT_V:              "blk.{bid}.attn_shift_v",
+    MODEL_TENSOR.ATTN_DIFF_LAMBDA:          "blk.{bid}.attn_diff_lambda",
+    MODEL_TENSOR.ATTN_GEO:                  "blk.{bid}.attn_geo",
+    MODEL_TENSOR.FFN_GEO:                   "blk.{bid}.ffn_geo",
     MODEL_TENSOR.D2T:                       "d2t",
     MODEL_TENSOR.ATTN_V_GATE:               "blk.{bid}.attn_v_gate",
     MODEL_TENSOR.ATTN_V_EXP:                "blk.{bid}.attn_v_exps",
 }
 
 MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
+    MODEL_ARCH.OLALA: [
+        MODEL_TENSOR.TOKEN_EMBD,
+        MODEL_TENSOR.OUTPUT,
+        MODEL_TENSOR.SSM_IN,
+        MODEL_TENSOR.SSM_DT,
+        MODEL_TENSOR.SSM_B_NORM,
+        MODEL_TENSOR.SSM_C_NORM,
+        MODEL_TENSOR.SSM_B,
+        MODEL_TENSOR.SSM_C,
+        MODEL_TENSOR.SSM_D,
+        MODEL_TENSOR.SSM_MIMO_X,
+        MODEL_TENSOR.SSM_MIMO_Z,
+        MODEL_TENSOR.SSM_MIMO_OUT,
+        MODEL_TENSOR.SSM_OUT,
+        MODEL_TENSOR.ATTN_Q,
+        MODEL_TENSOR.ATTN_Q_NORM,
+        MODEL_TENSOR.ATTN_K_NORM,
+        MODEL_TENSOR.ATTN_TPA_K_A,
+        MODEL_TENSOR.ATTN_TPA_K_B,
+        MODEL_TENSOR.ATTN_TPA_V_A,
+        MODEL_TENSOR.ATTN_TPA_V_B,
+        MODEL_TENSOR.ATTN_SHIFT_K,
+        MODEL_TENSOR.ATTN_SHIFT_V,
+        MODEL_TENSOR.ATTN_SSMAX,
+        MODEL_TENSOR.ATTN_DIFF_LAMBDA,
+        MODEL_TENSOR.ATTN_GATE,
+        MODEL_TENSOR.ATTN_OUT,
+        MODEL_TENSOR.ATTN_GEO,
+        MODEL_TENSOR.FFN_GATE_INP,
+        MODEL_TENSOR.FFN_EXP_PROBS_B,
+        MODEL_TENSOR.MOE_LATENT_DOWN,
+        MODEL_TENSOR.FFN_UP_EXP,
+        MODEL_TENSOR.FFN_DOWN_EXP,
+        MODEL_TENSOR.MOE_LATENT_UP,
+        MODEL_TENSOR.FFN_UP_SHEXP,
+        MODEL_TENSOR.FFN_DOWN_SHEXP,
+        MODEL_TENSOR.FFN_GEO,
+    ],
     MODEL_ARCH.MMPROJ: [
         MODEL_TENSOR.V_MMPROJ,
         MODEL_TENSOR.V_MMPROJ_FC,

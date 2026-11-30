@@ -244,6 +244,30 @@ struct llama_layer_zaya1 {
     struct ggml_tensor * router_out     = nullptr;
 };
 
+struct llama_layer_olala {
+    // Mamba-3 MIMO
+    struct ggml_tensor * ssm_b_b      = nullptr;
+    struct ggml_tensor * ssm_c_b      = nullptr;
+    struct ggml_tensor * ssm_mimo_x   = nullptr;
+    struct ggml_tensor * ssm_mimo_z   = nullptr;
+    struct ggml_tensor * ssm_mimo_out = nullptr;
+
+    // differential tensor product attention
+    struct ggml_tensor * tpa_k_a     = nullptr;
+    struct ggml_tensor * tpa_k_b     = nullptr;
+    struct ggml_tensor * tpa_v_a     = nullptr;
+    struct ggml_tensor * tpa_v_b     = nullptr;
+    struct ggml_tensor * shift_k     = nullptr;
+    struct ggml_tensor * shift_v     = nullptr;
+    struct ggml_tensor * diff_lambda = nullptr;
+
+    // geodesic residual updates
+    struct ggml_tensor * attn_geo   = nullptr;
+    struct ggml_tensor * attn_geo_b = nullptr;
+    struct ggml_tensor * ffn_geo    = nullptr;
+    struct ggml_tensor * ffn_geo_b  = nullptr;
+};
+
 struct llama_layer_nextn {
     struct ggml_tensor * eh_proj               = nullptr;
     struct ggml_tensor * embed_tokens          = nullptr;
@@ -685,6 +709,8 @@ struct llama_layer {
     struct llama_layer_shortconv shortconv;
 
     struct llama_layer_zaya1 zaya1;
+
+    struct llama_layer_olala olala;
 
     struct llama_layer_nextn nextn;
 
