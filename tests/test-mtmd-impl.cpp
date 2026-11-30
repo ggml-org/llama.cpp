@@ -405,7 +405,7 @@ MAKE_TEST(test_decoder_pos_minicpmv4_7) {
     struct test_case {
         int ov_nx, ov_ny, n_col, n_row, nx, ny;
         llama_pos pos_text; // T, H and W of the first text token after the image are all this value
-        std::vector<std::array<uint32_t, 3>> pos; // {T, H, W} for every token of the chunk, stored later as z, y, x
+        std::vector<std::array<uint32_t, 3>> pos; // {Z, H, W} for every token of the chunk. Z is the RoPE origin, not the KV slot t
     };
     const llama_pos pos_0 = 6;
     const std::vector<test_case> cases = {
@@ -450,7 +450,7 @@ MAKE_TEST(test_decoder_pos_minicpmv4_7) {
         for (size_t i = 0; i < n_tokens; i++) {
             const mtmd_decoder_pos got = mtmd_image_tokens_get_decoder_pos(image_tokens, pos_0, i);
             const auto & want = tc.pos[i];
-            t.assert_equal(name + " T " + std::to_string(i), want[0], got.z);
+            t.assert_equal(name + " Z " + std::to_string(i), want[0], got.z);
             t.assert_equal(name + " H " + std::to_string(i), want[1], got.y);
             t.assert_equal(name + " W " + std::to_string(i), want[2], got.x);
             if (i > 0) {

@@ -1699,6 +1699,19 @@ static void mtmd_canvas_assign_suffixes(mtmd_image_preproc_out & preproc) {
     }
 }
 
+// Overview first, then slices row by row. nx and ny are the token grid of the last entry.
+static void mtmd_canvas_fill_tokens(mtmd_image_tokens & image_tokens, mtmd_image_preproc_out && preproc, uint32_t nx, uint32_t ny) {
+    mtmd_canvas_assign_suffixes(preproc);
+    image_tokens.pos = MTMD_POS_TYPE_CANVAS;
+    image_tokens.nx = nx;
+    image_tokens.ny = ny;
+    auto & entries = image_tokens.batch_f32.entries;
+    entries.push_back(std::move(preproc.overview));
+    for (auto & slice : preproc.entries) {
+        entries.push_back(std::move(slice));
+    }
+}
+
 struct mtmd_tokenizer {
     const mtmd_context * ctx;
 
@@ -2426,22 +2439,17 @@ struct mtmd_tokenizer {
     void add_canvas_chunk(mtmd_image_preproc_out && preproc_out, const std::string & id) {
         GGML_ASSERT(preproc_out.has_overview());
         GGML_ASSERT((int) preproc_out.entries.size() == preproc_out.grid_x * preproc_out.grid_y);
-        mtmd_canvas_assign_suffixes(preproc_out);
+        // token grid of the last entry, the grids of the other entries are scaled from it
+        const mtmd_image_f32 * ref = preproc_out.entries.empty() ? &preproc_out.overview : &preproc_out.entries.back();
+        const uint32_t nx = ctx->ctx_v->model.n_output_tokens_x(ref);
+        const uint32_t ny = ctx->ctx_v->model.n_output_tokens_y(ref);
 
         mtmd_image_tokens_ptr image_tokens(new mtmd_image_tokens);
-        image_tokens->pos = MTMD_POS_TYPE_CANVAS;
-        image_tokens->id  = id;
-        auto & entries = image_tokens->batch_f32.entries;
-        entries.push_back(std::move(preproc_out.overview));
-        for (auto & slice : preproc_out.entries) {
-            entries.push_back(std::move(slice));
-        }
-        // token grid of the last entry, the grids of the other entries are scaled from it
-        image_tokens->nx = ctx->ctx_v->model.n_output_tokens_x(&entries.back());
-        image_tokens->ny = ctx->ctx_v->model.n_output_tokens_y(&entries.back());
+        image_tokens->id = id;
+        mtmd_canvas_fill_tokens(*image_tokens, std::move(preproc_out), nx, ny);
 
         size_t n_tokens = 0;
-        for (const auto & entry : entries) {
+        for (const auto & entry : image_tokens->batch_f32.entries) {
             n_tokens += ctx->ctx_v->model.n_output_tokens(&entry);
         }
         GGML_ASSERT(n_tokens == image_tokens->n_tokens());
@@ -5102,7 +5110,8 @@ static mtmd_decoder_pos mtmd_canvas_decoder_pos(const mtmd_image_tokens * image_
         const size_t n_content = (size_t) gw * (size_t) gh;
         const auto [h0, w0] = mtmd_canvas_coord(image_tokens, entry, 0, 0);
         const auto [h1, w1] = mtmd_canvas_coord(image_tokens, entry, gh - 1, gw - 1);
-        // Cells inside one tile increase in (h, w), so they share the t of the first cell.
+        // Cells of a crop increase strictly in (h, w) and share the first cell's t.
+        // An overview only stays non-decreasing: a very wide or tall image can put two tokens on the same (h, w).
         // The following marker is compared against the last cell.
         advance(h0, w0);
         if (index < n_content) {
@@ -5234,7 +5243,6 @@ llama_pos mtmd_image_tokens_get_n_pos(const mtmd_image_tokens * image_tokens) {
                 const llama_pos n_canvas = std::max(canvas_w, canvas_h);
                 const llama_pos n_kv = mtmd_canvas_decoder_pos(image_tokens, 1, image_tokens->n_tokens() - 1).t;
                 if (n_kv > n_canvas) {
-                    LOG_WRN("%s: the %ux%u canvas has fewer positions than the %d KV cache positions of the image, the text after it starts %d positions late\n", __func__, canvas_w, canvas_h, n_kv, n_kv - n_canvas);
                     return n_kv;
                 }
                 return n_canvas;
@@ -5256,18 +5264,13 @@ mtmd_input_chunk * mtmd_test_create_canvas_chunk(int ov_nx, int ov_ny, int n_col
         slice.set_size({ nx, ny }, true, false);
         preproc_out.entries.push_back(std::move(slice));
     }
-    mtmd_canvas_assign_suffixes(preproc_out);
     const bool has_slices = n_col * n_row > 0;
 
     // create a canvas chunk
     mtmd_image_tokens_ptr image_tokens(new mtmd_image_tokens);
-    image_tokens->pos = MTMD_POS_TYPE_CANVAS;
-    image_tokens->nx = has_slices ? nx : ov_nx;
-    image_tokens->ny = has_slices ? ny : ov_ny;
-    image_tokens->batch_f32.entries.push_back(std::move(preproc_out.overview));
-    for (auto & slice : preproc_out.entries) {
-        image_tokens->batch_f32.entries.push_back(std::move(slice));
-    }
+    mtmd_canvas_fill_tokens(*image_tokens, std::move(preproc_out),
+                            has_slices ? (uint32_t) nx : (uint32_t) ov_nx,
+                            has_slices ? (uint32_t) ny : (uint32_t) ov_ny);
     return new mtmd_input_chunk{
         MTMD_INPUT_CHUNK_TYPE_IMAGE,
         {}, // text tokens
