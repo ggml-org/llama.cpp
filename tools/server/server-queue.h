@@ -159,6 +159,8 @@ private:
 struct server_response {
 private:
     bool running = true;
+    bool failing = false;
+    std::string failing_msg;
 
     // for keeping track of all tasks waiting for the result
     std::unordered_set<int> waiting_task_ids;
@@ -197,6 +199,9 @@ public:
     // broadcast a new result to all waiting tasks
     // (used by router mode)
     void broadcast(server_task_result_ptr && result);
+
+    // send an error result to all waiting tasks, and to tasks added later (used on shutdown)
+    void fail_all_waiting(const std::string & msg);
 
     // terminate the waiting loop
     void terminate();

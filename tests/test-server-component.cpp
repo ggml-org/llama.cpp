@@ -3,10 +3,12 @@
 #include "../tools/server/server-chat.h"
 #include "../tools/server/server-common.h"
 #include "../tools/server/server-decision.h"
+#include "../tools/server/server-queue.h"
 #include "../tools/server/server-schema.h"
 #include "../tools/server/server-slot-sched.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -541,6 +543,43 @@ static void test_server_pipe(testing & t) {
 }
 
 //
+// server_response
+//
+
+static void test_server_response_shutdown(testing & t) {
+    auto is_unavailable = [](const server_task_result_ptr & res) {
+        const auto * err = dynamic_cast<const server_task_result_error *>(res.get());
+        return err != nullptr && err->err_type == ERROR_TYPE_UNAVAILABLE;
+    };
+
+    server_queue    queue_tasks;
+    server_response queue_results;
+
+    // the task loop is not running, so the task never gets a result; the client keeps the connection open
+    server_response_reader rd(queue_tasks, queue_results, 1);
+    server_task task(SERVER_TASK_TYPE_COMPLETION);
+    task.id = rd.get_new_id();
+    rd.post_task(std::move(task));
+
+    // the deadline only prevents a hang if the waiting task is not released
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    server_task_result_ptr res;
+    std::thread handler([&]() {
+        res = rd.next([&]() { return std::chrono::steady_clock::now() > deadline; });
+    });
+
+    queue_results.fail_all_waiting("server is shutting down");
+    handler.join();
+    t.assert_true("waiting task gets an error", is_unavailable(res));
+
+    server_response_reader rd_late(queue_tasks, queue_results, 1);
+    server_task task_late(SERVER_TASK_TYPE_COMPLETION);
+    task_late.id = rd_late.get_new_id();
+    rd_late.post_task(std::move(task_late));
+    t.assert_true("task added later gets an error", is_unavailable(rd_late.next([]() { return true; })));
+}
+
+//
 // server_decision_escape_special_tokens
 //
 
@@ -956,6 +995,7 @@ int main(int argc, char ** argv) {
     t.test("lora_helpers",  test_lora_helpers);
     t.test("server_prompt_reuse", test_server_prompt_reuse);
     t.test("server_pipe",   test_server_pipe);
+    t.test("server_response_shutdown", test_server_response_shutdown);
     t.test("decision_escape", test_decision_escape);
     t.test("rerank_template", test_rerank_template);
     t.test("decision_class_scores", test_decision_class_scores);

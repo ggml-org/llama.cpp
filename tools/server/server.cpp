@@ -770,6 +770,8 @@ static int server_run_instance(common_params & params, server_role & role, commo
     }
 
     shutdown_handler = [&](int) {
+        ctx_http.is_stopping.store(true);
+        ctx_http.is_ready.store(false);
         sse_stopping.store(true);
         mcp_mgr.shutdown();
         // this will unblock start_loop()

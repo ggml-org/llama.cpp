@@ -405,7 +405,7 @@ bool server_http_context::init_listener(const common_params & params) {
             res.set_content(
                 safe_json_to_str(json {
                     {"error", {
-                        {"message", "Loading model"},
+                        {"message", is_stopping.load() ? "server is shutting down" : "Loading model"},
                         {"type", "unavailable_error"},
                         {"code", 503}
                     }}

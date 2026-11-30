@@ -391,11 +391,23 @@ void server_queue::cleanup_pending_task(int id_target) {
 // server_response
 //
 
+static server_task_result_ptr make_shutdown_error(int id_task, const std::string & msg) {
+    auto res = std::make_unique<server_task_result_error>();
+    res->id       = id_task;
+    res->err_type = ERROR_TYPE_UNAVAILABLE;
+    res->err_msg  = msg;
+    return res;
+}
+
 void server_response::add_waiting_task_id(int id_task) {
     RES_DBG("add task %d to waiting list. current waiting = %d (before add)\n", id_task, (int) waiting_task_ids.size());
 
     std::unique_lock<std::mutex> lock(mutex_results);
     waiting_task_ids.insert(id_task);
+    if (failing) {
+        queue_results.emplace_back(make_shutdown_error(id_task, failing_msg));
+        condition_results.notify_all();
+    }
 }
 
 void server_response::add_waiting_task_ids(const std::unordered_set<int> & id_tasks) {
@@ -404,7 +416,23 @@ void server_response::add_waiting_task_ids(const std::unordered_set<int> & id_ta
     for (const auto & id_task : id_tasks) {
         RES_DBG("add task %d to waiting list. current waiting = %d (before add)\n", id_task, (int) waiting_task_ids.size());
         waiting_task_ids.insert(id_task);
+        if (failing) {
+            queue_results.emplace_back(make_shutdown_error(id_task, failing_msg));
+        }
     }
+    if (failing) {
+        condition_results.notify_all();
+    }
+}
+
+void server_response::fail_all_waiting(const std::string & msg) {
+    std::unique_lock<std::mutex> lock(mutex_results);
+    failing     = true;
+    failing_msg = msg;
+    for (const auto & id_task : waiting_task_ids) {
+        queue_results.emplace_back(make_shutdown_error(id_task, msg));
+    }
+    condition_results.notify_all();
 }
 
 void server_response::remove_waiting_task_id(int id_task) {
@@ -427,6 +455,12 @@ void server_response::remove_waiting_task_ids(const std::unordered_set<int> & id
         RES_DBG("remove task %d from waiting list. current waiting = %d (before remove)\n", id_task, (int) waiting_task_ids.size());
         waiting_task_ids.erase(id_task);
     }
+    // drop the results that were not read (e.g. shutdown errors)
+    queue_results.erase(
+        std::remove_if(queue_results.begin(), queue_results.end(), [&id_tasks](const server_task_result_ptr & res) {
+            return id_tasks.count(res->id) > 0;
+        }),
+        queue_results.end());
 }
 
 server_task_result_ptr server_response::recv(const std::unordered_set<int> & id_tasks) {
