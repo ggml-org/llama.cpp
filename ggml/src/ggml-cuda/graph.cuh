@@ -57,6 +57,8 @@ struct ggml_cuda_graph {
     struct node_properties {
         ggml_tensor node;
         void *   scratch_data;
+        const ggml_tensor * scratch_consumer;
+        int32_t scratch_options[2];
         void *   node_src_data_ptrs[GGML_MAX_SRC];
         int64_t  node_src_ne[GGML_MAX_SRC][GGML_MAX_DIMS];
         size_t   node_src_nb[GGML_MAX_SRC][GGML_MAX_DIMS];

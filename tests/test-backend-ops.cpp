@@ -1446,10 +1446,10 @@ struct test_case {
         return false;
     }
 
-    test_status_t eval(ggml_backend_t backend1,
-                       ggml_backend_t backend2,
-                       const char *   op_names_filter,
-                       printer *      output_printer) {
+    virtual test_status_t eval(ggml_backend_t backend1,
+                               ggml_backend_t backend2,
+                               const char *   op_names_filter,
+                               printer *      output_printer) {
         mode = MODE_TEST;
 
         ggml_init_params params = {
@@ -6811,6 +6811,185 @@ static void init_mul_mat_id_tensors(ggml_context * ctx, int n_mats, bool skip = 
     init_mul_mat_id_ids(ctx, n_mats, skip);
 }
 
+// CUDA can only plan activation scratch through the scheduler. Compare the
+// scheduled graph against direct execution on the same device and inputs.
+struct test_sched_prequant : public test_case {
+    const ggml_type type;
+    const int n_tokens;
+    const bool routed;
+    const bool swiglu;
+    const bool late_ids;
+    const int width;
+
+    static constexpr int n_out = 128;
+    static constexpr int n_experts = 4;
+    static constexpr int n_used = 2;
+
+    test_sched_prequant(ggml_type type, int n_tokens, bool routed, bool swiglu, bool late_ids = false, int width = 512)
+        : type(type), n_tokens(n_tokens), routed(routed), swiglu(swiglu), late_ids(late_ids), width(width) {}
+
+    std::string op_desc(ggml_tensor *) override { return "MUL_MAT_SCHED_PREQUANT"; }
+    std::string vars() override { return VARS_TO_STR6(type, n_tokens, routed, swiglu, late_ids, width); }
+    bool run_whole_graph() override { return true; }
+    bool use_weight_context() override { return true; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override { return build_graph(ctx, ctx); }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        return build_graph_with_inputs(ctx, ctx_weights, ctx);
+    }
+
+    ggml_tensor * build_graph_with_inputs(ggml_context * ctx, ggml_context * ctx_weights, ggml_context * ctx_inputs) {
+        ggml_tensor * x = routed ? ggml_new_tensor_3d(ctx_inputs, GGML_TYPE_F32, width, late_ids ? 1 : n_used, n_tokens) :
+                                   ggml_new_tensor_2d(ctx_inputs, GGML_TYPE_F32, width, n_tokens);
+        ggml_tensor * activation;
+        if (swiglu) {
+            activation = ggml_swiglu_split(ctx, x, ggml_dup_tensor(ctx_inputs, x));
+        } else {
+            ggml_tensor * scale = ggml_new_tensor_1d(ctx_inputs, GGML_TYPE_F32, width);
+            activation = ggml_mul(ctx, ggml_rms_norm(ctx, x, 1e-5f), scale);
+        }
+        ggml_set_name(activation, swiglu ? "swiglu" : "rms_scaled");
+
+        ggml_tensor * out;
+        if (routed) {
+            ggml_tensor * w = ggml_new_tensor_3d(ctx_weights, type, width, n_out, n_experts);
+            ggml_tensor * ids;
+            if (late_ids) {
+                // The router observes F32 before IDs can define compact expert order.
+                ggml_tensor * scores = ggml_view_2d(ctx, activation, n_experts, n_tokens, activation->nb[2], 0);
+                ids = ggml_top_k(ctx, ggml_cont(ctx, scores), n_used);
+            } else {
+                ids = ggml_new_tensor_2d(ctx_inputs, GGML_TYPE_I32, n_used, n_tokens);
+            }
+            out = ggml_mul_mat_id(ctx, w, activation, ids);
+        } else {
+            ggml_tensor * w = ggml_new_tensor_2d(ctx_weights, type, width, n_out);
+            out = ggml_mul_mat(ctx, w, activation);
+        }
+        if (type == GGML_TYPE_NVFP4) {
+            ggml_prec_set_src(out, GGML_PREC_Q4, 1);
+        }
+        ggml_set_output(out);
+        return out;
+    }
+
+    static void set_inputs(ggml_context * ctx, std::minstd_rand & rng) {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op != GGML_OP_NONE) {
+                continue;
+            }
+            if (t->type == GGML_TYPE_I32) {
+                std::vector<int32_t> ids(ggml_nelements(t));
+                for (int64_t token = 0; token < t->ne[1]; ++token) {
+                    for (int64_t slot = 0; slot < t->ne[0]; ++slot) {
+                        ids[token * t->ne[0] + slot] = (token + slot) % n_experts;
+                    }
+                }
+                ggml_backend_tensor_set(t, ids.data(), 0, ggml_nbytes(t));
+                continue;
+            }
+
+            std::vector<float> values(ggml_nelements(t));
+            for (float & value : values) {
+                value = (int(rng() % 257) - 128) / 128.0f;
+            }
+            if (t->type == GGML_TYPE_F32) {
+                ggml_backend_tensor_set(t, values.data(), 0, ggml_nbytes(t));
+            } else {
+                std::vector<uint8_t> packed(ggml_nbytes(t));
+                ggml_quantize_chunk(t->type, values.data(), packed.data(), 0, ggml_nrows(t), t->ne[0], nullptr);
+                ggml_backend_tensor_set(t, packed.data(), 0, packed.size());
+            }
+        }
+    }
+
+    test_status_t eval(ggml_backend_t backend, ggml_backend_t cpu, const char * op_names_filter,
+                       printer * output_printer) override {
+        if (!op_names_filter || !matches_filter(nullptr, op_names_filter)) {
+            return test_status_t::SKIPPED;
+        }
+
+        const std::string backend_name = ggml_backend_name(backend);
+        const auto report = [&](test_status_t status, const char * message) {
+            print_test_result_locked(output_printer, test_result(backend_name, op_desc(nullptr), vars(), "test",
+                status != test_status_t::NOT_SUPPORTED, status == test_status_t::OK, message));
+            return status;
+        };
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+        if (strcmp(ggml_backend_reg_name(reg), "CUDA") != 0 ||
+                (type == GGML_TYPE_NVFP4 && !backend_has_feature(backend, "BLACKWELL_NATIVE_FP4"))) {
+            return report(test_status_t::NOT_SUPPORTED, "requires CUDA with the selected activation precision");
+        }
+
+        constexpr size_t graph_size = 32;
+        const ggml_init_params params = {
+            ggml_tensor_overhead() * 16 + ggml_graph_overhead_custom(graph_size, false), nullptr, true
+        };
+        std::vector<float> results[2];
+        for (int scheduled = 0; scheduled < 2; ++scheduled) {
+            ggml_context_ptr ctx(ggml_init(params));
+            ggml_context_ptr ctx_weights(ggml_init(params));
+            ggml_context_ptr ctx_inputs(ggml_init(params));
+            GGML_ASSERT(ctx && ctx_weights && ctx_inputs);
+            ggml_tensor * out = build_graph_with_inputs(ctx.get(), ctx_weights.get(), ctx_inputs.get());
+            ggml_cgraph * graph = ggml_new_graph_custom(ctx.get(), graph_size, false);
+            ggml_build_forward_expand(graph, out);
+
+            ggml_backend_buffer_ptr weights(ggml_backend_alloc_ctx_tensors(ctx_weights.get(), backend));
+            if (!weights) {
+                return report(test_status_t::FAIL, "weight allocation failed");
+            }
+            ggml_backend_buffer_set_usage(weights.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            ggml_backend_buffer_ptr inputs(ggml_backend_alloc_ctx_tensors(ctx_inputs.get(), backend));
+            if (!inputs) {
+                return report(test_status_t::FAIL, "input allocation failed");
+            }
+            for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
+                if (!ggml_backend_supports_op(backend, ggml_graph_node(graph, i))) {
+                    return report(test_status_t::NOT_SUPPORTED, "graph operation is unsupported");
+                }
+            }
+
+            ggml_backend_buffer_ptr buffer;
+            ggml_backend_sched_ptr sched;
+            if (scheduled) {
+                ggml_backend_t backends[] = { backend, cpu };
+                sched.reset(ggml_backend_sched_new(backends, nullptr, 2, graph_size, false, false));
+                for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
+                    ggml_backend_sched_set_tensor_backend(sched.get(), ggml_graph_node(graph, i), backend);
+                }
+                if (!ggml_backend_sched_alloc_graph(sched.get(), graph)) {
+                    return report(test_status_t::FAIL, "scheduled graph allocation failed");
+                }
+            } else {
+                buffer.reset(ggml_backend_alloc_ctx_tensors(ctx.get(), backend));
+                if (!buffer) {
+                    return report(test_status_t::FAIL, "direct graph allocation failed");
+                }
+            }
+
+            std::minstd_rand rng(1);
+            set_inputs(ctx_inputs.get(), rng);
+            set_inputs(ctx_weights.get(), rng);
+            const ggml_status status = scheduled ? ggml_backend_sched_graph_compute(sched.get(), graph) :
+                                                  ggml_backend_graph_compute(backend, graph);
+            if (status != GGML_STATUS_SUCCESS) {
+                return report(test_status_t::FAIL, scheduled ? "scheduled execution failed" : "direct execution failed");
+            }
+            results[scheduled].resize(ggml_nelements(out));
+            ggml_backend_tensor_get(out, results[scheduled].data(), 0, ggml_nbytes(out));
+        }
+
+        const double error = nmse(results[0].data(), results[1].data(), results[0].size());
+        if (!(error <= 1e-7)) {
+            const std::string message = "scheduled output differs from direct CUDA output, NMSE=" + std::to_string(error);
+            return report(test_status_t::FAIL, message.c_str());
+        }
+        return report(test_status_t::OK, "");
+    }
+};
+
 // GGML_OP_MUL_MAT_ID
 struct test_mul_mat_id : public test_case {
     const ggml_type type_a;
@@ -11969,6 +12148,18 @@ static const ggml_type other_types[] = {
 static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     std::vector<std::unique_ptr<test_case>> test_cases;
     std::default_random_engine rng(0);
+
+    for (bool routed : {false, true}) {
+        test_cases.emplace_back(new test_sched_prequant(GGML_TYPE_Q4_K, 1,  routed, false));
+        test_cases.emplace_back(new test_sched_prequant(GGML_TYPE_Q4_K, 65, routed, false));
+        test_cases.emplace_back(new test_sched_prequant(GGML_TYPE_Q4_K, 65, routed, true));
+        test_cases.emplace_back(new test_sched_prequant(GGML_TYPE_NVFP4, 65, routed, true));
+    }
+    test_cases.emplace_back(new test_sched_prequant(GGML_TYPE_Q4_K, 1,  true, false, true));
+    test_cases.emplace_back(new test_sched_prequant(GGML_TYPE_Q4_K, 65, true, false, true));
+    test_cases.emplace_back(new test_sched_prequant(GGML_TYPE_Q8_0, 65, false, false));
+    test_cases.emplace_back(new test_sched_prequant(GGML_TYPE_Q2_K, 65, false, false));
+    test_cases.emplace_back(new test_sched_prequant(GGML_TYPE_Q4_0, 65, false, false, false, 544));
 
     // unary ops
     test_cases.emplace_back(new test_unary_softplus_neg());
