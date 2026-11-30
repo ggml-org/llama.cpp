@@ -1989,7 +1989,7 @@ public:
         // the last prompt token picks the mode, see generate() of the reference
         const llama_token last = prompt_tokens.back();
         mode = last == tok_audio_start ? MODE_AUDIO : last == tok_mixed_start ? MODE_MIXED : MODE_TEXT;
-        slots_left = n_text_block;
+        slots_left = info.interleaved_n_text;
         if (!continuing && mode != MODE_AUDIO) {
             LOG_ERR("mtmd_helper_gen_audio: the prompt must come from the \"tts\" chat template of the model\n");
             return 1;
@@ -2055,7 +2055,7 @@ public:
                     mode = MODE_AUDIO;
                 } else if (sampled == tok_mixed_start) {
                     mode       = MODE_MIXED;
-                    slots_left = n_text_block;
+                    slots_left = info.interleaved_n_text;
                     speaking   = false;
                     text_done  = false;
                 }
@@ -2104,7 +2104,7 @@ public:
         // a slot emitted while interleaving counts down the block, the switching token itself does not
         if (interleaving && !text_done && --slots_left == 0) {
             speaking   = !speaking;
-            slots_left = speaking ? n_audio_block : n_text_block;
+            slots_left = speaking ? info.interleaved_n_audio : info.interleaved_n_text;
         }
 
         const float * he = llama_get_embeddings_ith(lctx, -1);
@@ -2322,9 +2322,6 @@ private:
 
     // generate() modes: text, audio until end of audio, interleaved until <|text_end|>
     enum gen_mode { MODE_TEXT, MODE_AUDIO, MODE_MIXED };
-    // checked by the converter
-    static constexpr int n_text_block  = 6;  // interleaved_n_text
-    static constexpr int n_audio_block = 12; // interleaved_n_audio
 
     llama_token tok_audio_start = LLAMA_TOKEN_NULL;
     llama_token tok_mixed_start = LLAMA_TOKEN_NULL;
