@@ -1512,7 +1512,7 @@ void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor 
     // fusion: only the scale of an NVFP4 or F8_E4M3 src0
     const ggml_tensor * x_scale = fusion ? fusion->x_scale : nullptr;
     GGML_ASSERT(!fusion || (!ids && (src0->type == GGML_TYPE_NVFP4 || src0->type == GGML_TYPE_F8_E4M3) &&
-        !fusion->x_bias && !fusion->gate && !fusion->gate_bias && !fusion->gate_scale && !fusion->shared_up && !fusion->shared_gate && !fusion->shared_dst));
+        !fusion->x_bias && !fusion->x_res && !fusion->gate && !fusion->gate_bias && !fusion->gate_scale && !fusion->shared_up && !fusion->shared_gate && !fusion->shared_dst));
     GGML_ASSERT(!x_scale || (x_scale->type == GGML_TYPE_F32 && ggml_nelements(x_scale) == 1));
     const float * x_scale_d = x_scale ? (const float *) x_scale->data : nullptr;
 
