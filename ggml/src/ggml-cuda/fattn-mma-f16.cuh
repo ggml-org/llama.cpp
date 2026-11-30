@@ -1460,10 +1460,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
 #endif // defined(TURING_MMA_AVAILABLE)
 #pragma unroll
         for (int col = 0; col < cols_per_thread; ++col) {
-#pragma unroll
-            for (int offset = offset_first; offset >= offset_last; offset >>= 1) {
-                KQ_rowsum[col] += ggml_cuda_shfl_xor(KQ_rowsum[col], offset, warp_size);
-            }
+            KQ_rowsum[col] = warp_reduce_sum<2*offset_first/offset_last, false, offset_last>(KQ_rowsum[col]);
         }
     }
 
@@ -1619,7 +1616,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
         }
     }
 
-    if (np > 1) {
+    if constexpr (np > 1) {
         constexpr int nmeta = np*cols_per_warp >= warp_size ? np*cols_per_warp/warp_size : 1;
 
         float KQ_cmn;
@@ -1659,12 +1656,10 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
             for (int imeta = 1; imeta < nmeta; ++imeta) {
                 KQ_crs += KQ_cms[imeta]*meta[imeta].y;
             }
-#pragma unroll
-            for (int offset = np*cols_per_warp/2; offset >= cols_per_warp; offset >>= 1) {
-                if (offset < warp_size) {
-                    KQ_crs += ggml_cuda_shfl_xor(KQ_crs, offset, warp_size);
-                }
-            }
+            static_assert(np > 0 && (np & (np - 1)) == 0, "np must be a power of two");
+            static_assert(cols_per_warp > 0 && (cols_per_warp & (cols_per_warp - 1)) == 0 && warp_size % cols_per_warp == 0, "bad cols_per_warp");
+            constexpr int width = np < warp_size/cols_per_warp ? np : warp_size/cols_per_warp;
+            KQ_crs = warp_reduce_sum<width, false, cols_per_warp>(KQ_crs);
         }
 
         __syncthreads();
