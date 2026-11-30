@@ -7,6 +7,7 @@
 #include "graph/graph.h"
 #include "kernel-corpus/kernel-corpus.h"
 #include "runtime/graph-executor.h"
+#include "runtime/graph-program-cache.h"
 
 #include "testing_suite.h"
 
@@ -2186,6 +2187,217 @@ static void run_split_local_view_alias_import_case() {
     ggml_backend_buffer_free(buffer);
     ggml_free(ctx);
     ggml_backend_free(hrx_backend);
+}
+
+// engine#3660: ZAYA's previous-hidden-state shift, concat(prev_hs [2048, 1], cur[:, :T-1], dim 1) (zaya.cpp), had no HRX
+// matcher, so strict placement refused every ZAYA file on its 40 per multi-token graph. Host side: the gfx1151 registry
+// claims it at the counts ZAYA builds (2 and 4 are the warm-up / reserve graphs, 512 a prompt batch).
+static void run_zaya_hidden_shift_concat_claim_checks() {
+    for (int64_t tokens : { int64_t{ 2 }, int64_t{ 4 }, int64_t{ 512 } }) {
+        ggml_init_params params = {};
+        params.mem_size         = 1024 * 1024;
+        params.no_alloc         = true;
+        ggml_context * ctx      = ggml_init(params);
+        REQUIRE(ctx != nullptr);
+        ggml_tensor * prev  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2048, 1);
+        ggml_tensor * cur   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2048, tokens);
+        ggml_tensor * shift = ggml_view_2d(ctx, cur, 2048, tokens - 1, cur->nb[1], 0);
+        ggml_tensor * cat   = ggml_concat(ctx, prev, shift, 1);
+        const bool claimed  = ggml::hrx::can_execute_standalone_op_as_graph(cat, "gfx1151");
+        std::fprintf(stderr, "zaya hidden-shift concat claim tokens=%" PRId64 ": %d\n", tokens, claimed);
+        REQUIRE(claimed);
+        ggml_free(ctx);
+    }
+}
+
+// engine#3660, device: the same concat's values (bit-exact: it is two copies).
+static void run_zaya_hidden_shift_concat_case(int64_t tokens) {
+    ggml_backend_t backend = ggml_backend_hrx_init(0);
+    REQUIRE(backend != nullptr);
+    ggml_init_params params = {};
+    params.mem_size         = 1024 * 1024;
+    params.no_alloc         = true;
+    ggml_context * ctx      = ggml_init(params);
+    REQUIRE(ctx != nullptr);
+    ggml_tensor * prev  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2048, 1);
+    ggml_tensor * cur   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2048, tokens);
+    ggml_tensor * shift = ggml_view_2d(ctx, cur, 2048, tokens - 1, cur->nb[1], 0);
+    ggml_tensor * cat   = ggml_concat(ctx, prev, shift, 1);
+    REQUIRE(ggml_backend_dev_supports_op(ggml_backend_get_device(backend), cat));
+    ggml_cgraph * graph = ggml_new_graph(ctx);
+    ggml_build_forward_expand(graph, cat);
+    ggml_backend_buffer_t buffer = ggml_backend_alloc_ctx_tensors(ctx, backend);
+    REQUIRE(buffer != nullptr);
+    std::vector<float> prev_data(2048), cur_data(static_cast<size_t>(2048 * tokens));
+    for (size_t i = 0; i < prev_data.size(); ++i) {
+        prev_data[i] = -1.0f - static_cast<float>(i);
+    }
+    for (size_t i = 0; i < cur_data.size(); ++i) {
+        cur_data[i] = static_cast<float>(i) * 0.5f;
+    }
+    ggml_backend_tensor_set(prev, prev_data.data(), 0, prev_data.size() * sizeof(float));
+    ggml_backend_tensor_set(cur, cur_data.data(), 0, cur_data.size() * sizeof(float));
+    REQUIRE(ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS);
+    ggml_backend_synchronize(backend);
+    std::vector<float> actual(static_cast<size_t>(2048 * tokens));
+    ggml_backend_tensor_get(cat, actual.data(), 0, actual.size() * sizeof(float));
+    for (size_t i = 0; i < actual.size(); ++i) {
+        const float expected = i < 2048 ? prev_data[i] : cur_data[i - 2048];
+        if (actual[i] != expected) {
+            std::fprintf(stderr, "hidden-shift concat tokens=%" PRId64 ": [%zu] = %f, expected %f\n", tokens, i, actual[i], expected);
+        }
+        REQUIRE(actual[i] == expected);
+    }
+    ggml_backend_buffer_free(buffer);
+    ggml_free(ctx);
+    ggml_backend_free(backend);
+}
+
+// engine#3660, host side (no device: ryzen's gfx1201 has no dispatch registry, the box has gfx1151): the gfx1151 registry
+// executes ZAYA1-8B's tied 262,147 x 2048 F16 / BF16 head - mul_mat -> cast to F32 -> cont, zaya.cpp's tail - at one token
+// and at every multi-token count up to past the 2^29-element chunk boundary.
+static void run_tied_lm_head_claim_checks() {
+    for (ggml_type type : { GGML_TYPE_F16, GGML_TYPE_BF16 }) {
+        for (int64_t tokens : { int64_t{ 1 }, int64_t{ 2 }, int64_t{ 4 }, int64_t{ 512 }, int64_t{ 2047 }, int64_t{ 2048 },
+                                int64_t{ 4096 } }) {
+            ggml_init_params params = {};
+            params.mem_size         = 1024 * 1024;
+            params.no_alloc         = true;
+            ggml_context * ctx      = ggml_init(params);
+            REQUIRE(ctx != nullptr);
+            ggml_tensor * weight = ggml_new_tensor_2d(ctx, type, 2048, 262147);
+            ggml_tensor * input  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2048, tokens);
+            ggml_tensor * logits = ggml_mul_mat(ctx, weight, input);
+            ggml_tensor * cast   = ggml_cast(ctx, logits, GGML_TYPE_F32);
+            ggml_tensor * output = ggml_cont(ctx, cast);
+            ggml_tensor * ids  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, tokens);
+            ggml_tensor * embd = ggml_get_rows(ctx, weight, ids);   // the same tied table, read as the token embedding
+            const bool rows = ggml::hrx::can_execute_standalone_op_as_graph(embd, "gfx1151");
+            const bool mm   = ggml::hrx::can_execute_standalone_op_as_graph(logits, "gfx1151");
+            const bool cpy  = ggml::hrx::can_execute_standalone_op_as_graph(cast, "gfx1151");
+            const bool cont = ggml::hrx::can_execute_standalone_op_as_graph(output, "gfx1151");
+            std::fprintf(stderr, "tied_lm_head claim %s tokens=%" PRId64 ": MUL_MAT %d CPY %d CONT %d (GET_ROWS of the table %d)\n",
+                         ggml_type_name(type), tokens, mm, cpy, cont, rows);
+            REQUIRE(mm);
+            // the copy kernels stop at 2^30 elements (kMaximumCopyElements): past every served batch (outputs <=
+            // ubatch), so 4096 tokens checks only the MUL_MAT's third token chunk
+            if (tokens <= 2048) {
+                REQUIRE(cpy);
+                REQUIRE(cont);
+            }
+            ggml_free(ctx);
+        }
+    }
+}
+
+// engine#3660: ZAYA1-8B ties its output layer to the token embedding, a 262,147 x 2048 matrix. Kept at F16 or BF16 (the
+// only heads that hold its quant above 95 % same-top-1), the head has to be claimed and computed on HRX: under strict
+// placement `1bit serve --device hrx` refused the model ("result_output (copy)" CPY / MUL_MAT / CONT off HRX). The graph is
+// zaya.cpp's tail exactly: mul_mat(output, cur) -> cast to F32 -> cont. 262,147 is 3 rows past 2^18, so the rows that
+// matter most are the ones around that boundary; the reference checks every row for one token, and for more tokens a
+// stride of rows plus the full last 1,024 rows (which straddle 2^18) so the host loop stays seconds.
+static void run_tied_lm_head_case(ggml_type weight_type, int64_t token_count) {
+    static constexpr int64_t kHidden = 2048;
+    static constexpr int64_t kVocab  = 262147;
+
+    ggml_backend_t backend = ggml_backend_hrx_init(0);
+    REQUIRE(backend != nullptr);
+    ggml_backend_dev_t device = ggml_backend_get_device(backend);
+    REQUIRE(device != nullptr);
+
+    ggml_init_params params = {};
+    params.mem_size         = 1024 * 1024;
+    params.no_alloc         = true;
+    ggml_context * ctx      = ggml_init(params);
+    REQUIRE(ctx != nullptr);
+
+    ggml_tensor * weight = ggml_new_tensor_2d(ctx, weight_type, kHidden, kVocab);
+    ggml_tensor * input  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, kHidden, token_count);
+    ggml_tensor * logits = ggml_mul_mat(ctx, weight, input);
+    ggml_tensor * cast   = ggml_cast(ctx, logits, GGML_TYPE_F32);
+    ggml_tensor * output = ggml_cont(ctx, cast);
+    REQUIRE(output != nullptr);
+
+    // what strict placement asks: every node of the head is claimed by the device
+    REQUIRE(ggml_backend_dev_supports_op(device, logits));
+    REQUIRE(ggml_backend_dev_supports_op(device, cast));
+    REQUIRE(ggml_backend_dev_supports_op(device, output));
+
+    ggml_cgraph * graph = ggml_new_graph(ctx);
+    REQUIRE(graph != nullptr);
+    ggml_build_forward_expand(graph, output);
+
+    ggml_backend_buffer_t buffer = ggml_backend_alloc_ctx_tensors(ctx, backend);
+    REQUIRE(buffer != nullptr);
+
+    // deterministic values in the range of a real embedding (|w| < 0.1) and a post-norm hidden state (|x| < 2)
+    std::vector<float> weight_f32(static_cast<size_t>(kHidden));
+    std::vector<uint16_t> weight_bits(static_cast<size_t>(kHidden * kVocab));
+    std::vector<float> weight_rounded(static_cast<size_t>(kHidden * kVocab));
+    uint32_t state = 3660u;
+    auto next = [&state]() {
+        state = state * 1664525u + 1013904223u;
+        return static_cast<float>(state >> 8) / 16777216.0f - 0.5f;   // [-0.5, 0.5)
+    };
+    for (int64_t row = 0; row < kVocab; ++row) {
+        for (int64_t k = 0; k < kHidden; ++k) {
+            weight_f32[static_cast<size_t>(k)] = 0.2f * next();
+        }
+        uint16_t * bits = weight_bits.data() + row * kHidden;
+        if (weight_type == GGML_TYPE_F16) {
+            ggml_fp32_to_fp16_row(weight_f32.data(), reinterpret_cast<ggml_fp16_t *>(bits), kHidden);
+            ggml_fp16_to_fp32_row(reinterpret_cast<const ggml_fp16_t *>(bits), weight_rounded.data() + row * kHidden, kHidden);
+        } else {
+            ggml_fp32_to_bf16_row(weight_f32.data(), reinterpret_cast<ggml_bf16_t *>(bits), kHidden);
+            ggml_bf16_to_fp32_row(reinterpret_cast<const ggml_bf16_t *>(bits), weight_rounded.data() + row * kHidden, kHidden);
+        }
+    }
+    std::vector<float> input_data(static_cast<size_t>(kHidden * token_count));
+    for (float & value : input_data) {
+        value = 4.0f * next();
+    }
+    ggml_backend_tensor_set(weight, weight_bits.data(), 0, weight_bits.size() * sizeof(uint16_t));
+    ggml_backend_tensor_set(input, input_data.data(), 0, input_data.size() * sizeof(float));
+
+    REQUIRE(ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS);
+    ggml_backend_synchronize(backend);
+
+    std::vector<float> actual(static_cast<size_t>(kVocab * token_count));
+    ggml_backend_tensor_get(output, actual.data(), 0, actual.size() * sizeof(float));
+
+    // HRX may narrow the activation to f16 (the WMMA path does): the tolerance is that rounding over a 2,048-term dot
+    // product of |w| < 0.1, |x| < 2, i.e. ~2^-11 relative per term -> well under 0.02 absolute; a wrong row is O(1) off.
+    const int64_t stride = token_count == 1 ? 1 : 61;
+    double worst = 0.0;
+    int64_t checked = 0;
+    for (int64_t token = 0; token < token_count; ++token) {
+        const float * x = input_data.data() + token * kHidden;
+        for (int64_t row = 0; row < kVocab; ++row) {
+            if (row % stride != 0 && row < kVocab - 1024) {
+                continue;
+            }
+            const float * w = weight_rounded.data() + row * kHidden;
+            double sum = 0.0;
+            for (int64_t k = 0; k < kHidden; ++k) {
+                sum += static_cast<double>(w[k]) * static_cast<double>(x[k]);
+            }
+            const double diff = std::fabs(static_cast<double>(actual[static_cast<size_t>(token * kVocab + row)]) - sum);
+            worst = std::max(worst, diff);
+            if (!(diff <= 2.0e-2)) {
+                std::fprintf(stderr, "tied_lm_head %s tokens=%" PRId64 ": row %" PRId64 " token %" PRId64 " = %f, expected %f\n",
+                             ggml_type_name(weight_type), token_count, row, token,
+                             actual[static_cast<size_t>(token * kVocab + row)], sum);
+            }
+            REQUIRE(diff <= 2.0e-2);
+            ++checked;
+        }
+    }
+    std::fprintf(stderr, "tied_lm_head %s tokens=%" PRId64 ": %" PRId64 " logits checked, worst |diff| %.3g\n",
+                 ggml_type_name(weight_type), token_count, checked, worst);
+
+    ggml_backend_buffer_free(buffer);
+    ggml_free(ctx);
+    ggml_backend_free(backend);
 }
 
 static void run_router_projection_case(int64_t token_count) {
@@ -6405,7 +6617,25 @@ static void add_cases(test_runner::Suite & suite) {
     // These two need no HRX device: they check the support predicate and the alternate-value lookup.
     suite.host_case("rmsnorm_support", run_rmsnorm_support_checks);
     suite.host_case("alternate_value_alias_lookup", run_alternate_value_alias_lookup_checks);
+    suite.host_case("tied_lm_head_262147_claim", run_tied_lm_head_claim_checks);
+    suite.host_case("zaya_hidden_shift_concat_claim", run_zaya_hidden_shift_concat_claim_checks);
 
+    for (int64_t tokens : { int64_t{ 2 }, int64_t{ 4 }, int64_t{ 512 } }) {   // engine#3660
+        add(suite, "zaya_hidden_shift_concat.t" + std::to_string(tokens), [=] { run_zaya_hidden_shift_concat_case(tokens); });
+    }
+    // engine#3660: ZAYA1-8B's tied 262,147 x 2048 head at F16 / BF16 (~1 GB weight + host copies each)
+    for (ggml_type type : { GGML_TYPE_F16, GGML_TYPE_BF16 }) {
+        for (int64_t tokens : { int64_t{ 1 }, int64_t{ 2 }, int64_t{ 8 }, int64_t{ 512 } }) {
+            add(suite, std::string("tied_lm_head_262147.") + ggml_type_name(type) + ".t" + std::to_string(tokens),
+                [=] { run_tied_lm_head_case(type, tokens); });
+        }
+        // 2048 tokens x 262,147 rows is past 2^29 f32 elements, so the head is split into two token chunks; ~2 GB of
+        // output plus a ~30 s host reference: opt-in, absent (not a silent pass) without HRX_OPS_LONG
+        if (std::getenv("HRX_OPS_LONG") != nullptr) {
+            add(suite, std::string("tied_lm_head_262147.") + ggml_type_name(type) + ".t2048",
+                [=] { run_tied_lm_head_case(type, 2048); });
+        }
+    }
     add(suite, "add_f32_cpu_reference",
         [=] { run_add_f32_cpu_reference_case(); });
     add(suite, "ssm_conv.q4_k",

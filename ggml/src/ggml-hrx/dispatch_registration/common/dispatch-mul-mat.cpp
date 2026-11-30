@@ -15,6 +15,7 @@
 #include "graph/graph-matcher.h"
 #include "kernel-corpus/kernel-corpus-catalog-verify.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <limits>
 #include <utility>
@@ -1820,6 +1821,84 @@ static bool match_decode_mul_mat_dispatch(const DispatchMatchContext & context, 
     return true;
 }
 
+// engine#3660: an output layer wider than the dense prefill tile (`common_is_supported_dense_output_size`, 2^18 rows;
+// the WMMA kernel declares the same range) has no multi-token MUL_MAT, so every graph that computes logits for more than
+// one row - llama.cpp's reserve graph with several output slots, a batch over several sequences, a request for all logits -
+// put the head on the CPU, and strict placement refused the model. ZAYA1-8B's tied 262,147 x 2048 head is the case: 3 rows
+// past 2^18. The decode kernel declares 2048 tokens and 2^20 output rows, so it takes these heads at any token count:
+//   - tokens per dispatch are capped so its [token][row] output index stays inside 2^29 f32 elements (signed-32 byte
+//     offsets; 2048 x 262,147 is 536,877,056, just past 2^29 = 536,870,912) and inside the kernel's 2048-token range;
+//   - a longer batch is chunked over tokens (each chunk rebinds its activation and output rows);
+//   - the weight's own byte span must fit a signed-32 offset too (262,147 x 4,096 B = 1.07 GB at F16 / BF16).
+// It reads the weight once per token, so it is a bandwidth path, not a prefill tile; it applies only to heads the tile
+// cannot take, so no shape that has a multi-token kernel today changes route.
+static constexpr int64_t kWideOutputMaxElements = int64_t{ 1 } << 29;
+static constexpr int64_t kWideOutputMaxWeightBytes = (int64_t{ 1 } << 31) - 1;
+
+static bool match_wide_output_mul_mat_dispatch(const DispatchMatchContext & context, DispatchMatch & dispatch_match) {
+    const GraphNode * node = context.root_node;
+    if (node == nullptr || node->op != GGML_OP_MUL_MAT || node->inputs.size() != 2) {
+        return false;
+    }
+    const Value * weight = common_graph_value(context.graph, node->inputs[0]);
+    const Value * input  = common_graph_value(context.graph, node->inputs[1]);
+    const Value * output = common_graph_value(context.graph, node->output);
+    if (weight == nullptr || input == nullptr || output == nullptr || !weight->contiguous || !input->contiguous ||
+        !output->contiguous || input->type != GGML_TYPE_F32 || output->type != GGML_TYPE_F32 ||
+        !common_is_2d(*weight) || !common_is_2d(*input) || !common_is_2d(*output)) {
+        return false;
+    }
+    CommonMulMatWeightFormat format = CommonMulMatWeightFormat::Q4K;
+    if (!common_mul_mat_format_for_type(weight->type, format)) {
+        return false;
+    }
+    const int64_t input_size  = weight->ne[0];
+    const int64_t output_size = weight->ne[1];
+    const int64_t token_count = input->ne[1];
+    if (input->ne[0] != input_size || output->ne[0] != output_size || output->ne[1] != token_count || token_count < 2 ||
+        token_count > kCommonMaxChunkedTokens || common_is_supported_dense_output_size(output_size) ||
+        !common_is_supported_dense_input_size(format, input_size) ||
+        !common_is_supported_dense_decode_output_size(format, input_size, output_size) ||
+        weight->byte_count > static_cast<size_t>(kWideOutputMaxWeightBytes)) {
+        return false;
+    }
+    const int64_t max_tokens = std::min<int64_t>(kMulMatPrefillMaxTokens, kWideOutputMaxElements / output_size);
+    if (max_tokens < 1) {
+        return false;
+    }
+
+    CommonMulMatMatch match;
+    match.input         = input;
+    match.weight        = weight;
+    match.output        = output;
+    match.kernel        = kMulMatF32F32DecodeWave64Kernel;
+    match.input_size    = input_size;
+    match.output_size   = output_size;
+    match.token_count   = token_count;
+    match.weight_format = format;
+    if (token_count <= max_tokens) {
+        build_decode_mul_mat_dispatch(match, dispatch_match, context.root_index);
+        return true;
+    }
+    DispatchMatch whole_match;
+    build_decode_mul_mat_dispatch(match, whole_match, context.root_index);
+    const size_t input_row   = static_cast<size_t>(input->nb[1]);
+    const size_t output_row  = static_cast<size_t>(output->nb[1]);
+    const size_t input_last  = static_cast<size_t>(input_size) * sizeof(float);
+    const size_t output_last = static_cast<size_t>(output_size) * sizeof(float);
+    if (!append_token_chunked_dispatches(whole_match.dispatches.front(), token_count, max_tokens,
+                                         { { 0, input_row, input_last }, { 2, output_row, output_last } }, "token_count",
+                                         [](Dispatch & part, int64_t count) {
+                                             part.kernel.compile_parameters["ggml.mul_mat_f32_f32_decode.token_capacity"] =
+                                                 common_to_config_value(count);
+                                         },
+                                         dispatch_match)) {
+        return false;
+    }
+    dispatch_match.covered_nodes.push_back(context.root_index);
+    return true;
+}
+
 static bool match_decode_mul_mat_add_dispatch(const DispatchMatchContext & context, DispatchMatch & dispatch_match) {
     const DecodeMulMatAddMatch match = match_decode_mul_mat_add(context);
     if (!match.matched()) {
@@ -2001,6 +2080,14 @@ registry.add({
         60,
         DispatchSource::Common,
         match_decode_mul_mat_dispatch,
+    });
+    registry.add({
+        "common.mul_mat.wide_output_decode",   // engine#3660: heads past 2^18 rows at more than one token
+        GGML_OP_MUL_MAT,
+        DispatchMatchKind::Fused,
+        60,
+        DispatchSource::Common,
+        match_wide_output_mul_mat_dispatch,
     });
 }
 

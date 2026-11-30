@@ -1,6 +1,7 @@
 #include "dispatch-copy.h"
 
 #include "dispatch-layout-utils.h"
+#include "ggml-impl.h"
 #include "ggml.h"
 #include "kernel-corpus/kernel-corpus-catalog-verify.h"
 
@@ -282,6 +283,61 @@ static bool match_concat_dim0_f32_dispatch(const DispatchMatchContext & context,
     return true;
 }
 
+// engine#3660: ZAYA's previous-hidden-state shift is concat(prev_hs [n_embd, 1], cur[:, :T-1] [n_embd, T-1], dim 1) in
+// every multi-token graph (zaya.cpp), 40 per graph, and no HRX matcher took a dim-1 concat, so strict placement refused
+// every ZAYA file. With one plane and the output's rows packed, a dim-1 concat is the two inputs' rows back to back: two
+// copies, the second written at the first's byte length. Only one plane (ne2 = ne3 = 1, the shape ZAYA builds per
+// sequence); several planes would interleave and are left to the CPU.
+static bool match_concat_dim1_f32_dispatch(const DispatchMatchContext & context, DispatchMatch & match) {
+    const GraphNode * node = context.root_node;
+    if (node == nullptr || node->op != GGML_OP_CONCAT || node->inputs.size() != 2) {
+        return false;
+    }
+    const Value * lhs    = graph_value(context.graph, node->inputs[0]);
+    const Value * rhs    = graph_value(context.graph, node->inputs[1]);
+    const Value * output = graph_value(context.graph, node->output);
+    if (lhs == nullptr || rhs == nullptr || output == nullptr || output->tensor == nullptr ||
+        ggml_get_op_params_i32(output->tensor, 0) != 1 || lhs->type != GGML_TYPE_F32 || rhs->type != GGML_TYPE_F32 ||
+        output->type != GGML_TYPE_F32 || !output->contiguous || !packed_f32_layout(*output)) {
+        return false;
+    }
+    for (const Value * value : { lhs, rhs, output }) {
+        if (value->ne[2] != 1 || value->ne[3] != 1) {
+            return false;
+        }
+    }
+    if (lhs->ne[0] <= 0 || lhs->ne[0] != rhs->ne[0] || lhs->ne[0] != output->ne[0] || lhs->ne[1] <= 0 ||
+        rhs->ne[1] <= 0 || output->ne[1] != lhs->ne[1] + rhs->ne[1]) {
+        return false;
+    }
+
+    // the output rows each input fills, as a Value of that input's shape over the output's storage
+    auto part_of_output = [&](const Value & input) {
+        Value part         = *output;
+        part.ne[1]         = input.ne[1];
+        part.element_count = input.ne[0] * input.ne[1];
+        part.byte_count    = static_cast<size_t>(part.element_count) * sizeof(float);
+        return part;
+    };
+    const Value lhs_rows = part_of_output(*lhs);
+    const Value rhs_rows = part_of_output(*rhs);
+    Dispatch    first;
+    Dispatch    second;
+    if (!make_copy_f32_dispatch(*lhs, lhs_rows, first) || !make_copy_f32_dispatch(*rhs, rhs_rows, second)) {
+        return false;
+    }
+    // make_copy_f32_dispatch binds its destination at offset 0; the second input's rows start after the first's
+    second.bindings[1].offset = lhs_rows.byte_count;
+    if (second.bindings[1].offset + second.bindings[1].length > output->byte_count) {
+        return false;
+    }
+
+    match.covered_nodes.push_back(context.root_index);
+    match.dispatches.push_back(std::move(first));
+    match.dispatches.push_back(std::move(second));
+    return true;
+}
+
 }  // namespace
 
 void register_copy_dispatch(DispatchRegistryBuilder & registry) {
@@ -316,6 +372,14 @@ void register_copy_dispatch(DispatchRegistryBuilder & registry) {
         0,
         DispatchSource::Common,
         match_concat_dim0_f32_dispatch,
+    });
+    registry.add({
+        "common.concat_dim1_f32",   // engine#3660
+        GGML_OP_CONCAT,
+        DispatchMatchKind::SingleOp,
+        0,
+        DispatchSource::Common,
+        match_concat_dim1_f32_dispatch,
     });
 }
 

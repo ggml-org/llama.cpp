@@ -386,13 +386,13 @@ kernel.def target(@ggml_mul_mat_f32_f32_decode_gfx11_wave64) @ggml_mul_mat_f32_f
   %output_capacity = config.get @ggml.mul_mat_f32_f32_decode.output_capacity : index
   %c1 = index.constant 1 : index
   %c2 = index.constant 2 : index
-  %c63 = index.constant 63 : index
   %c64 = index.constant 64 : index
   %padded_output_size = index.add %output_capacity, %c1 : index
   %output_pairs = index.div %padded_output_size, %c2 : index
-  %padded_token_count = index.add %token_capacity, %c63 : index
-  %launch_tokens = index.div %padded_token_count, %c64 : index
-  kernel.launch.config workgroups(%output_pairs, %launch_tokens, %c1) workgroup_size(%c64, %c1, %c1) : index
+  // engine#3660: one workgroup per token (the body reads the token from workgroup.id<y>, as the launch template above
+  // does), not one per 64 tokens - the old ceil(token_capacity / 64) computed only that many tokens and left the rest
+  // unwritten. Identical at one token, the only count this entry was dispatched with before.
+  kernel.launch.config workgroups(%output_pairs, %token_capacity, %c1) workgroup_size(%c64, %c1, %c1) : index
 } launch(%token_count: index, %input_size: index, %output_size: index, %input: buffer, %weight: buffer, %output: buffer) {
   %weight_format = config.get @ggml.mul_mat_f32_f32_decode.weight_format : index
   template.apply<@ggml.mul_mat_f32_f32_decode.dispatch>(%weight_format, %token_count, %input_size, %output_size, %input, %weight, %output, %output, %output, %output, %output) : (index, index, index, index, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
