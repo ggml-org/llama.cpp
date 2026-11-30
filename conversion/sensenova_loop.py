@@ -22,7 +22,11 @@ class SenseNovaLoopModel(Qwen3_5TextModel):
         hparams = kwargs.pop("hparams", None)
         if hparams is None:
             hparams = ModelBase.load_hparams(dir_model, self.is_mistral_format)
-        n_mtp = hparams.get("text_config", hparams).get("mtp_num_hidden_layers", 0)
+        text_config = hparams.get("text_config", hparams)
+        for key in ("loop_settings", "mhc", "layer_types"):
+            if key not in hparams and key not in text_config:
+                raise ValueError(f"SenseNova Loop checkpoint config is missing {key!r}")
+        n_mtp = text_config.get("mtp_num_hidden_layers", 0)
         if type(n_mtp) is not int or not 0 <= n_mtp <= 1:
             raise ValueError("SenseNova Loop supports at most one MTP layer")
         if n_mtp == 0:
