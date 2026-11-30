@@ -143,17 +143,12 @@ struct hc_graph {
         ggml_tensor * base_post = hc_view_1d(ctx, hc_base, hc, hc);
         ggml_tensor * base_comb = hc_view_1d(ctx, hc_base, hc*hc, 2*hc);
 
-        ggml_tensor * pre = hc_view_2d(ctx, mixes, hc, nt, 0);
-        pre = hc_affine(ctx, pre, scale_pre, base_pre);
-        pre = ggml_sigmoid(ctx, pre);
-        pre = ggml_scale_bias(ctx, pre, 1.0f, hparams.dsv4_hc_eps);
-        self_.cb(pre, "hc_pre", il);
-
-        ggml_tensor * post = hc_view_2d(ctx, mixes, hc, nt, hc);
-        post = hc_affine(ctx, post, scale_post, base_post);
-        post = ggml_sigmoid(ctx, post);
-        post = ggml_scale(ctx, post, 2.0f);
-        self_.cb(post, "hc_post", il);
+        // hoist view nodes and comb before the pre/post chains so backends can fuse
+        // [MUL, ADD, SIGMOID, SCALE] directly into DSV4_HC_PRE / DSV4_HC_POST
+        ggml_build_forward_expand(self_.gf, scale_pre);
+        ggml_build_forward_expand(self_.gf, base_pre);
+        ggml_build_forward_expand(self_.gf, scale_post);
+        ggml_build_forward_expand(self_.gf, base_post);
 
         ggml_tensor * comb = nullptr;
         if (cparams.fused_dsv4_hc_comb) {
@@ -167,6 +162,19 @@ struct hc_graph {
             comb = build_hc_sinkhorn(comb, il);
         }
         self_.cb(comb, "hc_comb", il);
+        ggml_build_forward_expand(self_.gf, comb);
+
+        ggml_tensor * pre = hc_view_2d(ctx, mixes, hc, nt, 0);
+        pre = hc_affine(ctx, pre, scale_pre, base_pre);
+        pre = ggml_sigmoid(ctx, pre);
+        pre = ggml_scale_bias(ctx, pre, 1.0f, hparams.dsv4_hc_eps);
+        self_.cb(pre, "hc_pre", il);
+
+        ggml_tensor * post = hc_view_2d(ctx, mixes, hc, nt, hc);
+        post = hc_affine(ctx, post, scale_post, base_post);
+        post = ggml_sigmoid(ctx, post);
+        post = ggml_scale(ctx, post, 2.0f);
+        self_.cb(post, "hc_post", il);
 
         return { pre, post, comb };
     }
