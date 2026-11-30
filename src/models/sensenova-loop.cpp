@@ -1,5 +1,6 @@
 #include "models.h"
 
+#include <algorithm>
 #include <cmath>
 #include <stdexcept>
 
@@ -9,25 +10,12 @@ void llama_model_sensenova_loop::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_LOOP_START, hparams.loop_start);
     ml.get_key(LLM_KV_LOOP_END,   hparams.loop_end);
     ml.get_key(LLM_KV_LOOP_COUNT, hparams.loop_count);
-    // The published SenseNova-Loop-9B-GGUF files use the legacy mhc.* keys.
-    if (!ml.get_key(ml.arch_name + ".mhc.start", hparams.mhc_start, false)) {
-        ml.get_key(LLM_KV_HYPER_CONNECTION_START, hparams.mhc_start);
-    }
-    if (!ml.get_key(ml.arch_name + ".mhc.end", hparams.mhc_end, false)) {
-        ml.get_key(LLM_KV_HYPER_CONNECTION_END, hparams.mhc_end);
-    }
-    if (!ml.get_key(ml.arch_name + ".mhc.streams", hparams.dsv4_hc_mult, false)) {
-        ml.get_key(LLM_KV_HYPER_CONNECTION_COUNT, hparams.dsv4_hc_mult);
-    }
-    if (!ml.get_key(ml.arch_name + ".mhc.iterations", hparams.dsv4_hc_sinkhorn_iters, false)) {
-        ml.get_key(LLM_KV_HYPER_CONNECTION_SINKHORN_ITERATIONS, hparams.dsv4_hc_sinkhorn_iters);
-    }
-    if (!ml.get_key(ml.arch_name + ".mhc.pre_scale", hparams.mhc_pre_scale, false)) {
-        ml.get_key(LLM_KV_HYPER_CONNECTION_PRE_SCALE, hparams.mhc_pre_scale);
-    }
-    if (!ml.get_key(ml.arch_name + ".mhc.fixed_identity", hparams.mhc_fixed_identity, false)) {
-        ml.get_key(LLM_KV_HYPER_CONNECTION_FIXED_IDENTITY, hparams.mhc_fixed_identity);
-    }
+    ml.get_key(LLM_KV_HYPER_CONNECTION_START,               hparams.mhc_start);
+    ml.get_key(LLM_KV_HYPER_CONNECTION_END,                 hparams.mhc_end);
+    ml.get_key(LLM_KV_HYPER_CONNECTION_COUNT,               hparams.dsv4_hc_mult);
+    ml.get_key(LLM_KV_HYPER_CONNECTION_SINKHORN_ITERATIONS, hparams.dsv4_hc_sinkhorn_iters);
+    ml.get_key(LLM_KV_HYPER_CONNECTION_PRE_SCALE,           hparams.mhc_pre_scale);
+    ml.get_key(LLM_KV_HYPER_CONNECTION_FIXED_IDENTITY,      hparams.mhc_fixed_identity);
 
     const uint32_t n_layer = hparams.n_layer();
     if (hparams.n_layer_nextn > 1 || hparams.loop_count == 0 || hparams.loop_start >= hparams.loop_end || hparams.loop_end > n_layer) {
@@ -59,7 +47,18 @@ void llama_model_sensenova_loop::load_arch_hparams(llama_model_loader & ml) {
             throw std::runtime_error("SenseNova Loop visits have different attention types");
         }
     }
-    type = n_physical == 32 ? LLM_TYPE_9B : LLM_TYPE_UNKNOWN;
+    type = LLM_TYPE_UNKNOWN;
+}
+
+uint32_t llama_model_sensenova_loop::graph_nodes_per_tensor() const {
+    uint32_t n_mhc = hparams.mhc_end - hparams.mhc_start;
+    if (hparams.mhc_start >= hparams.loop_start && hparams.mhc_end <= hparams.loop_end) {
+        n_mhc *= hparams.loop_count;
+    }
+    // Budget for every logical visit and both Sinkhorn graphs per mHC layer even when visits share weights.
+    const uint32_t layer_nodes = 128u * hparams.n_layer() + 48u * hparams.dsv4_hc_sinkhorn_iters * n_mhc;
+    const size_t n_weights = std::max<size_t>(1, n_tensors());
+    return 64u + uint32_t((layer_nodes + n_weights - 1) / n_weights);
 }
 
 uint32_t llama_model_sensenova_loop::physical_layer(uint32_t il) const {
@@ -84,16 +83,6 @@ void llama_model_sensenova_loop::load_arch_tensors(llama_model_loader & ml) {
     }
     llama_model_qwen35::load_arch_tensors(ml);
     LLAMA_LOAD_LOCALS;
-    if (hparams.n_layer_nextn > 0 && !ml.load_mtp) {
-        // The shared scale loader only visits tensors whose weights were loaded.
-        const int skip = TENSOR_NOT_REQUIRED | TENSOR_SKIP;
-        for (llm_tensor weight : {LLM_TENSOR_ATTN_Q, LLM_TENSOR_ATTN_K, LLM_TENSOR_ATTN_V, LLM_TENSOR_ATTN_QKV,
-                LLM_TENSOR_ATTN_OUT, LLM_TENSOR_FFN_GATE, LLM_TENSOR_FFN_DOWN, LLM_TENSOR_FFN_UP,
-                LLM_TENSOR_NEXTN_EH_PROJ, LLM_TENSOR_NEXTN_SHARED_HEAD_HEAD}) {
-            create_tensor(tn(weight, "scale", n_layer), {1}, skip);
-            create_tensor(tn(weight, "input_scale", n_layer), {1}, skip);
-        }
-    }
     const int flags = nextn_flags(ml).trunk;
     for (int il = 0; il < n_layer; ++il) {
         const uint32_t physical = physical_layer(il);
@@ -135,6 +124,7 @@ llama_model_sensenova_loop::graph::routing llama_model_sensenova_loop::graph::bu
         ggml_tensor * residual, ggml_tensor * weight, ggml_tensor * bias, int il) {
     const int64_t nt = residual->ne[2];
     ggml_tensor * flat = ggml_reshape_2d(ctx0, residual, 2*n_embd, nt);
+    // The reference uses a separate RMS epsilon for the mHC router.
     flat = ggml_rms_norm(ctx0, flat, 1e-6f);
     ggml_tensor * logits = build_lora_mm(weight, flat);
     if (logits->op == GGML_OP_MUL_MAT) {
@@ -197,6 +187,7 @@ llama_model_sensenova_loop::graph::graph(const llm_graph_params & params) : grap
         const uint32_t physical = loop.physical_layer(il);
         const bool mhc = physical >= hparams.mhc_start && physical < hparams.mhc_end;
         res->t_layer_inp[il] = cur;
+        // Start each visit to the mHC range from the reduced output of the previous visit.
         if (mhc && physical == hparams.mhc_start) {
             streams = ggml_reshape_3d(ctx0, ggml_concat(ctx0, cur, cur, 0), n_embd, 2, cur->ne[1]);
         }
@@ -214,7 +205,6 @@ llama_model_sensenova_loop::graph::graph(const llm_graph_params & params) : grap
         }
         if (il == n_layer - 1 && crop_before_nextn(inp_out_ids)) {
             cur = ggml_get_rows(ctx0, cur, inp_out_ids);
-            residual = ggml_get_rows(ctx0, residual, inp_out_ids);
             if (mhc) {
                 streams = ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, streams, 2*n_embd, streams->ne[2]), inp_out_ids);
                 streams = ggml_reshape_3d(ctx0, streams, n_embd, 2, cur->ne[1]);
@@ -222,6 +212,8 @@ llama_model_sensenova_loop::graph::graph(const llm_graph_params & params) : grap
                 if (attn_route.mix) {
                     attn_route.mix = ggml_get_rows(ctx0, attn_route.mix, inp_out_ids);
                 }
+            } else {
+                residual = ggml_get_rows(ctx0, residual, inp_out_ids);
             }
         }
         if (mhc) {

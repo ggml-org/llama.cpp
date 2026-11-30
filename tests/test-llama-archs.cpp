@@ -1467,6 +1467,14 @@ static void save_mtp_only(const std::string & source_path, const std::string & d
             gguf_add_tensor(draft.get(), ggml_get_tensor(weights.get(), name));
         }
     }
+    ggml_context_ptr scales(ggml_init({2*(ggml_tensor_overhead() + GGML_MEM_ALIGN), nullptr, false}));
+    GGML_ASSERT(scales);
+    for (const char * suffix : {"scale", "input_scale"}) {
+        ggml_tensor * scale = ggml_new_tensor_1d(scales.get(), GGML_TYPE_F32, 1);
+        ggml_set_name(scale, (prefix + "nextn.eh_proj." + suffix).c_str());
+        *ggml_get_data_f32(scale) = 1.0f;
+        gguf_add_tensor(draft.get(), scale);
+    }
     GGML_ASSERT(gguf_write_to_file(draft.get(), draft_path.c_str(), false));
 }
 

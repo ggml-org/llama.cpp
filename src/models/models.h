@@ -3029,6 +3029,7 @@ struct llama_model_sensenova_loop : public llama_model_qwen35 {
     llama_model_sensenova_loop(const llama_model_params & params) : llama_model_qwen35(params) {}
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
+    uint32_t graph_nodes_per_tensor() const override;
     uint32_t physical_layer(uint32_t il) const;
 
     struct graph : public llama_model_qwen35::graph_base {
