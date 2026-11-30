@@ -6279,7 +6279,283 @@ static void run_ssm_conv_prefill_recurrent_case(ggml_type type, bool gathered, b
     ggml_backend_free(backend);
 }
 
-static void add(test_runner::Suite & suite, const std::string & name,
+// ---------------------------------------------------------------------------------------------------------------
+// Gated DeltaNet (GDN): the chunked delta-rule scan, the depthwise causal convolution and its state store. Shapes
+// follow the GDN hybrids: head_dim 128, 24 value heads against 8 q/k heads (the 3:1 group Qwen3-Next and Inkling 2
+// Mini's looped layers run), conv kernel 4 and the 2304-channel conv of the post-attention / FFN branch. Every case
+// builds the model's own graph (L2-normalised q/k, the softplus gate chain, the conv window and tail copy), runs it
+// on the CPU backend and on HRX, and compares the attention output and the recurrent state written back.
+// ---------------------------------------------------------------------------------------------------------------
+static void report_op_error(const char * label, const std::vector<float> & actual, const std::vector<float> & expected) {
+    REQUIRE(actual.size() == expected.size());
+    double max_abs = 0.0;
+    double sq_err  = 0.0;
+    double sq_ref  = 0.0;
+    size_t worst   = 0;
+    for (size_t i = 0; i < actual.size(); ++i) {
+        const double diff = std::fabs(static_cast<double>(actual[i]) - static_cast<double>(expected[i]));
+        if (diff > max_abs) {
+            max_abs = diff;
+            worst   = i;
+        }
+        sq_err += diff * diff;
+        sq_ref += static_cast<double>(expected[i]) * static_cast<double>(expected[i]);
+    }
+    const double rms_rel = sq_ref > 0.0 ? std::sqrt(sq_err / sq_ref) : std::sqrt(sq_err);
+    std::fprintf(stderr, "MEASURED %s max_abs=%.3e rms_rel=%.3e n=%zu worst_index=%zu actual=%g expected=%g\n",
+                 label, max_abs, rms_rel, actual.size(), worst,
+                 actual.empty() ? 0.0f : actual[worst], expected.empty() ? 0.0f : expected[worst]);
+}
+
+struct GdnCase {
+    int64_t tokens;
+    int64_t head_dim;
+    int64_t value_heads;
+    int64_t query_heads;
+};
+
+struct GdnPrefillFixture {
+    ggml_context *        ctx       = nullptr;
+    ggml_cgraph *         graph     = nullptr;
+    ggml_tensor *         raw       = nullptr;  // [hidden, tokens]: the projection's q|k|v rows
+    ggml_tensor *         gate_raw  = nullptr;  // [value_heads, tokens]: alpha logits
+    ggml_tensor *         beta_raw  = nullptr;  // [value_heads, tokens]: beta logits
+    ggml_tensor *         bias      = nullptr;  // [value_heads]: dt bias
+    ggml_tensor *         decay     = nullptr;  // [value_heads]: -A_log per head
+    ggml_tensor *         state     = nullptr;  // [head_dim * head_dim * value_heads]
+    ggml_tensor *         pool      = nullptr;  // the recurrent state row the op writes back
+    ggml_tensor *         attention = nullptr;  // [head_dim, value_heads, tokens, 1]
+    ggml_tensor *         new_state = nullptr;  // [head_dim, head_dim, value_heads, 1]
+    ggml_backend_buffer_t buffer    = nullptr;
+};
+
+static GdnPrefillFixture build_gdn_prefill(ggml_backend_t backend, const GdnCase & c) {
+    GdnPrefillFixture f;
+    ggml_init_params params = {};
+    params.mem_size = 96 * 1024 * 1024;
+    params.no_alloc = true;
+    f.ctx = ggml_init(params);
+    REQUIRE(f.ctx != nullptr);
+
+    const int64_t width  = c.head_dim;
+    const int64_t heads  = c.value_heads;
+    const int64_t qheads = c.query_heads;
+    const int64_t tokens = c.tokens;
+    const int64_t hidden = width * (2 * qheads + heads);
+
+    f.raw = ggml_new_tensor_2d(f.ctx, GGML_TYPE_F32, hidden, tokens);
+    const auto view = [&](size_t offset, int64_t view_heads) {
+        return ggml_view_4d(f.ctx, f.raw, width, view_heads, tokens, 1, width * sizeof(float),
+                            hidden * sizeof(float), hidden * tokens * sizeof(float), offset);
+    };
+    ggml_tensor * q = view(0, qheads);
+    ggml_tensor * k = view(width * qheads * sizeof(float), qheads);
+    ggml_tensor * v = view(2 * width * qheads * sizeof(float), heads);
+
+    f.gate_raw = ggml_new_tensor_2d(f.ctx, GGML_TYPE_F32, heads, tokens);
+    f.beta_raw = ggml_new_tensor_2d(f.ctx, GGML_TYPE_F32, heads, tokens);
+    f.bias     = ggml_new_tensor_1d(f.ctx, GGML_TYPE_F32, heads);
+    f.decay    = ggml_new_tensor_1d(f.ctx, GGML_TYPE_F32, heads);
+
+    // the model's gate chain: softplus(alpha + dt) * A, sigmoid(beta), L2-normalised q / k
+    ggml_tensor * gate = ggml_mul(
+        f.ctx, ggml_softplus(f.ctx, ggml_add(f.ctx, ggml_reshape_3d(f.ctx, f.gate_raw, heads, tokens, 1), f.bias)), f.decay);
+    gate               = ggml_reshape_4d(f.ctx, gate, 1, heads, tokens, 1);
+    ggml_tensor * beta = ggml_sigmoid(f.ctx, ggml_reshape_4d(f.ctx, f.beta_raw, 1, heads, tokens, 1));
+
+    q = ggml_l2_norm(f.ctx, q, 1.0e-6f);
+    k = ggml_l2_norm(f.ctx, k, 1.0e-6f);
+
+    const int64_t state_size = width * width * heads;
+    f.state                  = ggml_new_tensor_2d(f.ctx, GGML_TYPE_F32, state_size, 1);
+    f.pool                   = ggml_new_tensor_2d(f.ctx, GGML_TYPE_F32, state_size, 1);
+
+    ggml_tensor * gdn = ggml_gated_delta_net(f.ctx, q, k, v, gate, beta,
+                                             ggml_reshape_4d(f.ctx, f.state, width, width, heads, 1), /*K=*/1);
+    f.attention = ggml_view_4d(f.ctx, gdn, width, heads, tokens, 1, width * sizeof(float),
+                               width * heads * sizeof(float), width * heads * tokens * sizeof(float), 0);
+    f.new_state = ggml_view_4d(f.ctx, gdn, width, width, heads, 1, width * sizeof(float), width * width * sizeof(float),
+                               state_size * sizeof(float), width * heads * tokens * sizeof(float));
+    // the model copies the op's state back into the recurrent cache row
+    ggml_tensor * cache = ggml_view_2d(f.ctx, f.pool, state_size, 1, f.pool->nb[1], 0);
+
+    f.graph = ggml_new_graph(f.ctx);
+    REQUIRE(f.graph != nullptr);
+    ggml_build_forward_expand(f.graph, ggml_cpy(f.ctx, f.new_state, cache));
+    ggml_build_forward_expand(f.graph, f.attention);
+    f.buffer = ggml_backend_alloc_ctx_tensors(f.ctx, backend);
+    REQUIRE(f.buffer != nullptr);
+    return f;
+}
+
+static void run_gdn_prefill_cpu_reference_case(const GdnCase & c) {
+    ggml_backend_t cpu = init_cpu_backend();
+    ggml_backend_t hrx = ggml_backend_hrx_init(0);
+    REQUIRE(hrx != nullptr);
+
+    GdnPrefillFixture cf = build_gdn_prefill(cpu, c);
+    GdnPrefillFixture hf = build_gdn_prefill(hrx, c);
+
+    // the recurrent layer has to reach the fused chunked scan, not a per-op fallback
+    const auto sequence = scheduled_kernel_sequence(hf.graph);
+    const bool fused    = std::any_of(sequence.begin(), sequence.end(), [](const std::string & name) {
+        return name.find("loom_libs:llm_gated_delta_net_f32_wmma_head128") != std::string::npos;
+    });
+    if (!fused) {
+        for (const std::string & name : sequence) {
+            std::fprintf(stderr, "  scheduled %s\n", name.c_str());
+        }
+    }
+    REQUIRE(fused);
+
+    const int64_t width      = c.head_dim;
+    const int64_t heads      = c.value_heads;
+    const int64_t qheads     = c.query_heads;
+    const int64_t tokens     = c.tokens;
+    const int64_t hidden     = width * (2 * qheads + heads);
+    const int64_t state_size = width * width * heads;
+
+    const auto set = [&](ggml_tensor * ct, ggml_tensor * ht, const std::vector<float> & values) {
+        set_tensor_pair_bytes(cpu, ct, hrx, ht, values.data(), values.size() * sizeof(float));
+    };
+    set(cf.raw, hf.raw, make_pattern_f32(static_cast<size_t>(hidden * tokens), 7, 0.03125f));
+    set(cf.gate_raw, hf.gate_raw, make_pattern_f32(static_cast<size_t>(heads * tokens), 31, 0.05f));
+    set(cf.beta_raw, hf.beta_raw, make_pattern_f32(static_cast<size_t>(heads * tokens), 17, 0.05f));
+    set(cf.bias, hf.bias, std::vector<float>(static_cast<size_t>(heads), 0.0f));
+    set(cf.state, hf.state, make_pattern_f32(static_cast<size_t>(state_size), 23, 0.015625f));
+    std::vector<float> decay(static_cast<size_t>(heads));
+    for (int64_t h = 0; h < heads; ++h) {
+        decay[static_cast<size_t>(h)] = -0.005f - 0.002f * static_cast<float>(h);
+    }
+    set(cf.decay, hf.decay, decay);
+
+    REQUIRE(ggml_backend_graph_compute(cpu, cf.graph) == GGML_STATUS_SUCCESS);
+    REQUIRE(ggml_backend_graph_compute(hrx, hf.graph) == GGML_STATUS_SUCCESS);
+    ggml_backend_synchronize(cpu);
+    ggml_backend_synchronize(hrx);
+
+    const auto attn_ref = get_f32_tensor(cpu, cf.attention);
+    const auto attn_hrx = get_f32_tensor(hrx, hf.attention);
+    const auto state_ref = get_f32_tensor(cpu, cf.pool);
+    const auto state_hrx = get_f32_tensor(hrx, hf.pool);
+
+    std::string label = "gdn.tokens=" + std::to_string(tokens) + ",head_dim=" + std::to_string(width) +
+                        ",v_heads=" + std::to_string(heads) + ",q_heads=" + std::to_string(qheads);
+    report_op_error((label + " attention").c_str(), attn_hrx, attn_ref);
+    report_op_error((label + " state").c_str(), state_hrx, state_ref);
+
+    require_close(attn_hrx, attn_ref, 5.0e-4f, 5.0e-3f);
+    require_close(state_hrx, state_ref, 5.0e-4f, 5.0e-3f);
+
+    ggml_backend_buffer_free(cf.buffer);
+    ggml_backend_buffer_free(hf.buffer);
+    ggml_free(cf.ctx);
+    ggml_free(hf.ctx);
+    ggml_backend_free(cpu);
+    ggml_backend_free(hrx);
+}
+
+struct SsmConvCase {
+    int64_t tokens;
+    int64_t channels;
+};
+
+struct SsmConvFixture {
+    ggml_context *        ctx     = nullptr;
+    ggml_cgraph *         graph   = nullptr;
+    ggml_tensor *         x       = nullptr;  // [channels, tokens]
+    ggml_tensor *         filter  = nullptr;  // [4, channels]
+    ggml_tensor *         past    = nullptr;  // [3, channels]
+    ggml_tensor *         pool    = nullptr;  // the recurrent state row
+    ggml_tensor *         output  = nullptr;  // [channels, tokens]
+    ggml_backend_buffer_t buffer  = nullptr;
+};
+
+// the model's conv: concat the carried (d_conv - 1) inputs with the transposed activations, convolve, silu, store the
+// last (d_conv - 1) inputs back into the state row
+static SsmConvFixture build_ssm_conv(ggml_backend_t backend, const SsmConvCase & c) {
+    SsmConvFixture f;
+    ggml_init_params params = {};
+    params.mem_size = 96 * 1024 * 1024;
+    params.no_alloc = true;
+    f.ctx = ggml_init(params);
+    REQUIRE(f.ctx != nullptr);
+
+    const int64_t channels = c.channels;
+    const int64_t tokens   = c.tokens;
+
+    f.x      = ggml_new_tensor_2d(f.ctx, GGML_TYPE_F32, channels, tokens);
+    f.filter = ggml_new_tensor_2d(f.ctx, GGML_TYPE_F32, 4, channels);
+    f.past   = ggml_new_tensor_3d(f.ctx, GGML_TYPE_F32, 3, channels, 1);
+    f.pool   = ggml_new_tensor_2d(f.ctx, GGML_TYPE_F32, 3 * channels, 1);
+
+    ggml_tensor * window = ggml_concat(f.ctx, f.past, ggml_transpose(f.ctx, f.x), 0);
+    // the model's tail view (delta-net-base.cpp: ggml_row_size(type, s_idx), s_idx = token_count)
+    ggml_tensor * tail   = ggml_view_3d(f.ctx, window, 3, channels, 1, window->nb[1], window->nb[2],
+                                        static_cast<size_t>(tokens) * sizeof(float));
+    ggml_tensor * cache  = ggml_view_2d(f.ctx, f.pool, 3 * channels, 1, f.pool->nb[1], 0);
+    f.graph              = ggml_new_graph(f.ctx);
+    REQUIRE(f.graph != nullptr);
+    ggml_build_forward_expand(f.graph, ggml_cpy(f.ctx, tail, cache));
+    f.output = ggml_silu(f.ctx, ggml_ssm_conv(f.ctx, window, f.filter));
+    ggml_set_output(f.output);
+    ggml_build_forward_expand(f.graph, f.output);
+    f.buffer = ggml_backend_alloc_ctx_tensors(f.ctx, backend);
+    REQUIRE(f.buffer != nullptr);
+    return f;
+}
+
+static void run_ssm_conv_cpu_reference_case(const SsmConvCase & c) {
+    ggml_backend_t cpu = init_cpu_backend();
+    ggml_backend_t hrx = ggml_backend_hrx_init(0);
+    REQUIRE(hrx != nullptr);
+
+    SsmConvFixture cf = build_ssm_conv(cpu, c);
+    SsmConvFixture hf = build_ssm_conv(hrx, c);
+
+    const auto sequence = scheduled_kernel_sequence(hf.graph);
+    const bool fused    = std::any_of(sequence.begin(), sequence.end(), [](const std::string & name) {
+        return name.find("loom_libs:llm_ssm_conv") != std::string::npos;
+    });
+    if (!fused) {
+        for (const std::string & name : sequence) {
+            std::fprintf(stderr, "  scheduled %s\n", name.c_str());
+        }
+    }
+    REQUIRE(fused);
+
+    const auto set = [&](ggml_tensor * ct, ggml_tensor * ht, const std::vector<float> & values) {
+        set_tensor_pair_bytes(cpu, ct, hrx, ht, values.data(), values.size() * sizeof(float));
+    };
+    set(cf.x, hf.x, make_pattern_f32(static_cast<size_t>(c.channels * c.tokens), 13, 0.0625f));
+    set(cf.filter, hf.filter, make_pattern_f32(static_cast<size_t>(4 * c.channels), 11, 0.0625f));
+    set(cf.past, hf.past, make_pattern_f32(static_cast<size_t>(3 * c.channels), 19, 0.0625f));
+    set(cf.pool, hf.pool, std::vector<float>(static_cast<size_t>(3 * c.channels), 0.0f));
+
+    REQUIRE(ggml_backend_graph_compute(cpu, cf.graph) == GGML_STATUS_SUCCESS);
+    REQUIRE(ggml_backend_graph_compute(hrx, hf.graph) == GGML_STATUS_SUCCESS);
+    ggml_backend_synchronize(cpu);
+    ggml_backend_synchronize(hrx);
+
+    const auto out_ref  = get_f32_tensor(cpu, cf.output);
+    const auto out_hrx  = get_f32_tensor(hrx, hf.output);
+    const auto conv_ref = get_f32_tensor(cpu, cf.pool);
+    const auto conv_hrx = get_f32_tensor(hrx, hf.pool);
+
+    std::string label = "ssm_conv.dconv4.tokens=" + std::to_string(c.tokens) + ",channels=" + std::to_string(c.channels);
+    report_op_error((label + " output").c_str(), out_hrx, out_ref);
+    report_op_error((label + " state").c_str(), conv_hrx, conv_ref);
+
+    require_close(out_hrx, out_ref, 5.0e-5f, 5.0e-4f);
+    require_close(conv_hrx, conv_ref, 0.0f, 0.0f);
+
+    ggml_backend_buffer_free(cf.buffer);
+    ggml_backend_buffer_free(hf.buffer);
+    ggml_free(cf.ctx);
+    ggml_free(hf.ctx);
+    ggml_backend_free(cpu);
+    ggml_backend_free(hrx);
+}static void add(test_runner::Suite & suite, const std::string & name,
                 const std::function<void()> & run) {
     suite.device_case(name, run);
 }
@@ -6688,6 +6964,20 @@ static void add_cases(test_runner::Suite & suite) {
     }
     add(suite, "add_f32_cpu_reference",
         [=] { run_add_f32_cpu_reference_case(); });
+    // GDN: the chunked delta-rule scan and the depthwise conv state store at the hybrid shapes (head_dim 128, 24 value
+    // heads against 8 q/k heads, conv kernel 4, the 2304-channel post/FFN conv).
+    for (const GdnCase & gdn_case : { GdnCase{ 16, 128, 24, 8 }, GdnCase{ 64, 128, 24, 8 }, GdnCase{ 256, 128, 24, 8 },
+                                      GdnCase{ 64, 128, 24, 24 } }) {
+        const std::string name = "gdn_prefill.cpu_reference.t" + std::to_string(gdn_case.tokens) + ".h" +
+                                 std::to_string(gdn_case.value_heads) + "_q" + std::to_string(gdn_case.query_heads);
+        add(suite, name, [gdn_case] { run_gdn_prefill_cpu_reference_case(gdn_case); });
+    }
+    for (const SsmConvCase & conv_case : { SsmConvCase{ 16, 1024 }, SsmConvCase{ 64, 1024 }, SsmConvCase{ 256, 1024 },
+                                           SsmConvCase{ 64, 2304 }, SsmConvCase{ 256, 2304 } }) {
+        const std::string name = "ssm_conv_cpu_reference.t" + std::to_string(conv_case.tokens) + ".c" +
+                                 std::to_string(conv_case.channels);
+        add(suite, name, [conv_case] { run_ssm_conv_cpu_reference_case(conv_case); });
+    }
     add(suite, "ssm_conv.q4_k",
         [=] { run_ssm_conv_prefill_recurrent_case(GGML_TYPE_Q4_K, false, false); });
     add(suite, "ssm_conv.q4_k.true",
