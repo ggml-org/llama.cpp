@@ -2091,10 +2091,15 @@ static bool mmq_few_supported(const ggml_type type, const int64_t nrows, const i
             if (ncols >= 13) return nrows <= 128 && k <= 4096;
             if (ncols >= 10) return nrows <= 512;
             return k <= 3072 || nrows < 1024;
+        case GGML_TYPE_Q5_K:
+            // Standard MMQ wins on larger row counts and long reductions on gfx906.
+            return (nrows <= 256 && k <= 8192) ||
+                   (nrows <= 512 && ncols <= 16 && k <= 4096) ||
+                   (nrows <= 512 && ncols <= 9 && k <= 8192) ||
+                   (nrows <= 128 && ncols <= 9);
         case GGML_TYPE_Q4_K:
         case GGML_TYPE_Q6_K:
         case GGML_TYPE_Q3_K:
-        case GGML_TYPE_Q5_K:
         case GGML_TYPE_IQ4_NL:
         case GGML_TYPE_IQ4_XS:
         case GGML_TYPE_IQ3_S:
