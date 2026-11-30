@@ -117,6 +117,7 @@
 		{#if selectedOption}
 			<ModelId
 				class="min-w-0 overflow-hidden"
+				draftSidecars={selectedOption.draftSidecars}
 				hideOrgName={!showOrgName || isDefaultOrgModel(selectedOption.model)}
 				modelId={selectedOption.model}
 			/>
