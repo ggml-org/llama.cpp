@@ -287,7 +287,12 @@
 	<div
 		style:--chat-form-bottom-position={chatFormBottomPosition}
 		style:--chat-form-side-inset={chatFormSideInset}
-		class="chat-screen flex grow flex-col min-h-[calc(100dvh-1rem)] md:min-h-[calc(100dvh-var(--chat-tabs-offset,0px))] px-4 md:py-0 pt-(--page-top) pb-48 md:pb-4"
+		class={[
+			'chat-screen flex grow flex-col min-h-[calc(100dvh-1rem)] md:min-h-[calc(100dvh-var(--chat-tabs-offset,0px))] px-4 md:py-0 pt-(--page-top) pb-48 md:pb-4',
+			// the lifted form's row hangs below it; measured from the sticky form's place at the
+			// bottom, it would make an empty page scroll
+			isFormLifted && 'md:overflow-y-clip'
+		]}
 		ondragenter={dragAndDrop.dragHandlers.dragenter}
 		ondragleave={dragAndDrop.dragHandlers.dragleave}
 		ondragover={dragAndDrop.dragHandlers.dragover}
