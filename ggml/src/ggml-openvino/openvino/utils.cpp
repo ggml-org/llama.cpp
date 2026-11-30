@@ -647,6 +647,7 @@ ov::Output<ov::Node> process_view_input_new(const NodeContext & context, int inp
         const auto source_stride = context.get_view_input_src_stride(input_index, 0);
         const auto view_stride = context.get_view_input_stride(input_index, 0);
         if (source.size() == 4 && view.size() == 4 && source_stride.size() == 4 && view_stride.size() == 4 &&
+            input.get_partial_shape().rank().is_static() && input.get_partial_shape().rank().get_length() == 4 &&
             source[0] == 1 && view[0] == source[1] && view[1] == source[2] && view[3] > 0 &&
             view[2] <= source[3] / view[3] &&
             view_stride[0] == source_stride[1] && view_stride[1] == source_stride[2] &&
