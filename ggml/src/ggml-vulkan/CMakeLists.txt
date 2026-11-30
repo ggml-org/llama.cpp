@@ -99,7 +99,7 @@ if (Vulkan_FOUND)
         test_shader_extension_support(
             "GL_QCOM_cooperative_matrix_conversion"
             "${CMAKE_CURRENT_SOURCE_DIR}/vulkan-shaders/feature-tests/coopmat_tilek_conversion.comp"
-            "GGML_VULKAN_TILEK_GLSLC_SUPPORT"
+            "GGML_VULKAN_TILEDK_GLSLC_SUPPORT"
         )
     endif()
 
