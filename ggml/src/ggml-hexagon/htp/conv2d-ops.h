@@ -58,11 +58,15 @@ struct htp_conv2d_window_params {
     struct fastdiv_values div_cs;
 };
 
+enum htp_conv2d_flags {
+    HTP_CONV2D_FLAG_CWHN     = (1u << 0),
+    HTP_CONV2D_FLAG_W_KMAJOR = (1u << 1),
+};
+
 struct htp_conv2d_kernel_params {
     uint8_t  kernel_type;
+    uint8_t  flags;              // bitmask of enum htp_conv2d_flags
     uint8_t  n_hvx;
-    uint8_t  cwhn;
-    uint8_t  w_kmajor;
 
     uint32_t total_rows;
     uint32_t n_row_tiles;
@@ -96,18 +100,21 @@ enum htp_conv2d_dw_kernel_type {
     HTP_CONV2D_DW_KERNEL_COUNT,
 };
 
+enum htp_conv2d_dw_flags {
+    HTP_CONV2D_DW_FLAG_CWHN = (1u << 0),
+    HTP_CONV2D_DW_FLAG_F16  = (1u << 1),
+};
+
 struct htp_conv2d_dw_kernel_params {
     uint8_t  kernel_type;
+    uint8_t  flags;              // bitmask of enum htp_conv2d_dw_flags
     uint8_t  n_hvx;
-    uint8_t  cwhn;
-    uint8_t  is_f16;
 
     uint32_t total_tasks;
     uint32_t vtcm_size;
     uint32_t w;
     uint32_t h;
     uint32_t c;
-    uint32_t n;
     uint32_t kw;
     uint32_t kh;
     uint32_t ow;

@@ -2,6 +2,8 @@ import os
 import re
 import shutil
 import subprocess
+import sys
+import time
 
 import pytest
 from utils import *
@@ -16,6 +18,9 @@ GREP_MARKER = "llama_cpp_test_tools_builtin_marker_grep_search"
 
 # image the container runtime tests run their shell in
 CONTAINER_IMAGE = "busybox"
+
+COMMAND_LEAVING_A_PROCESS = "start /b ping -n 30 127.0.0.1 & echo started" if os.name == "nt" else "sleep 30 & echo started"
+COMMAND_OUTLIVING_THE_TIMEOUT = "ping -n 30 127.0.0.1 & echo done" if os.name == "nt" else "sleep 30; echo done"
 
 
 @pytest.fixture(autouse=True)
@@ -224,6 +229,37 @@ def test_tools_builtin_exec_shell_command_stream():
     chunks = "".join(e["chunk"] for e in events[:-1])
     assert "hello" in chunks
     assert "[exit code: 0]" in chunks
+
+
+def test_tools_builtin_exec_shell_command_double_quotes():
+    global server
+    server.start()
+
+    res = call_tool("exec_shell_command", {"command": f"\"{sys.executable}\" -c \"print('quoted arg')\""})
+    assert "quoted arg" in res["plain_text_response"]
+    assert "[exit code: 0]" in res["plain_text_response"]
+
+
+def test_tools_builtin_exec_shell_command_returns_when_the_shell_exits():
+    global server
+    server.start()
+
+    start = time.monotonic()
+    res = call_tool("exec_shell_command", {"command": COMMAND_LEAVING_A_PROCESS, "timeout": 20})
+    assert time.monotonic() - start < 10
+    assert "started" in res["plain_text_response"]
+    assert "[exit code: 0]" in res["plain_text_response"]
+
+
+def test_tools_builtin_exec_shell_command_timeout_ends_the_command():
+    global server
+    server.start()
+
+    start = time.monotonic()
+    res = call_tool("exec_shell_command", {"command": COMMAND_OUTLIVING_THE_TIMEOUT, "timeout": 2})
+    assert time.monotonic() - start < 10
+    assert "[exit due to timed out]" in res["plain_text_response"]
+    assert "done" not in res["plain_text_response"]
 
 
 def test_tools_builtin_cwd_header(tmp_path):
