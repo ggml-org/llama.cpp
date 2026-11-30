@@ -19,6 +19,8 @@ export const CHAT_FORM_PICKER_WIDTH_CLASS =
  * resize as the results change with every keystroke.
  */
 export const CHAT_FORM_PATH_PICKER_WIDTH_CLASS = 'w-[min(36rem,var(--bits-popover-anchor-width))]';
+/** The folder picker opened from its chip: as wide as the model selector's menu, not the chip. */
+export const CHAT_FORM_PATH_PICKER_CHIP_WIDTH_CLASS = 'w-md max-w-[calc(100vw-2rem)]';
 export const NEW_CHAT_DRAFT_KEY = '__new_chat__';
 /** Lines of text from which the main chat form expands into its large editor. */
 export const CHAT_FORM_EXPAND_MIN_LINES = 4;

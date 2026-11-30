@@ -8,6 +8,7 @@
 	import {
 		CHAT_FORM_CHIP_SPLIT,
 		CHAT_FORM_CHIP_TRANSITION_MS,
+		CHAT_FORM_PATH_PICKER_CHIP_WIDTH_CLASS,
 		CHAT_FORM_PATH_PICKER_WIDTH_CLASS,
 		DEFAULT_MOBILE_BREAKPOINT,
 		HOME_TILDE,
@@ -93,6 +94,12 @@
 	);
 
 	let searchInputRef: HTMLInputElement | null = $state(null);
+	// opened from the chip, the picker hangs from it as the model and permission menus do
+	let chipRef: HTMLButtonElement | null = $state(null);
+
+	/** The gap to the form's top edge for `/cwd`, and to the chip it opened from. */
+	const INLINE_SIDE_OFFSET = 12;
+	const CHIP_SIDE_OFFSET = 4;
 
 	let queryResults = $state<string[]>([]);
 	let searchError = $state<string | null>(null);
@@ -377,6 +384,15 @@
 		};
 	}
 
+	// what the picker lists above the search scope: its search field, results, Browse or Clear
+	const hasRowsAbove = $derived(
+		!inline ||
+			!fileSearchEnabled ||
+			(!!query.trim() && (search.isSearching || queryResults.length > 0 || !!searchError)) ||
+			pickerSupported ||
+			!!directory
+	);
+
 	let innerWidth = $state(0);
 	const showTooltip = $derived(innerWidth > DEFAULT_MOBILE_BREAKPOINT);
 </script>
@@ -384,6 +400,7 @@
 {#if showChip}
 	<div transition:chipTransition class="grid">
 		<button
+			bind:this={chipRef}
 			class={[
 				'justify-self-start flex min-w-0 w-auto items-center gap-1 mt-1.5 py-1 px-2 backdrop-blur-2xl rounded-md',
 				className
@@ -412,13 +429,7 @@
 			? 'flex flex-col gap-1 px-4'
 			: ['flex flex-col justify-between p-2', !inline && 'min-h-22']}
 	>
-		{#if inline}
-			{#if fileSearchEnabled && !query.trim()}
-				<div class="px-2 py-1.5 text-body-sm text-muted-foreground">
-					Type a folder name or path after <span class="font-mono">/cwd</span>
-				</div>
-			{/if}
-		{:else}
+		{#if !inline}
 			<SearchInput
 				bind:ref={searchInputRef}
 				bind:value={query}
@@ -478,10 +489,13 @@
 		{/if}
 
 		{#if homeBase && fileSearchEnabled}
-			<div
-				aria-hidden="true"
-				class={['h-px', inDrawer ? 'my-1 bg-border/60' : '-mx-2 my-2 bg-border/20']}
-			></div>
+			<!-- a line only under something: an inline `/cwd` with nothing typed shows the scope alone -->
+			{#if hasRowsAbove}
+				<div
+					aria-hidden="true"
+					class={['h-px', inDrawer ? 'my-1 bg-border/60' : '-mx-2 my-2 bg-border/20']}
+				></div>
+			{/if}
 
 			<span
 				class={['font-mono', inDrawer ? 'px-2 py-2 text-caption' : 'px-2 py-1.5 text-caption-sm']}
@@ -527,15 +541,18 @@
 		     pull it into the list as the + menu closes -->
 		<Popover.Content
 			align="start"
-			class={[CHAT_FORM_PATH_PICKER_WIDTH_CLASS, 'rounded-xl p-0']}
-			{customAnchor}
+			class={[
+				inline ? CHAT_FORM_PATH_PICKER_WIDTH_CLASS : CHAT_FORM_PATH_PICKER_CHIP_WIDTH_CLASS,
+				'rounded-xl p-0'
+			]}
+			customAnchor={inline ? customAnchor : (chipRef ?? customAnchor)}
 			onCloseAutoFocus={(event) => event.preventDefault()}
 			onInteractOutside={handleInteractOutside}
 			onOpenAutoFocus={(event) => event.preventDefault()}
 			onkeydown={handlePickerKeydown}
 			preventScroll={false}
 			side="top"
-			sideOffset={12}
+			sideOffset={inline ? INLINE_SIDE_OFFSET : CHIP_SIDE_OFFSET}
 			trapFocus={!inline}
 		>
 			{@render picker(false)}
