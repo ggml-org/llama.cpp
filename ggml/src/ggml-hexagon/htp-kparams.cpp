@@ -758,7 +758,8 @@ static bool htp_kparams_solve_hmx_mm(
     size_t vtcm_budget,
     struct htp_mm_kernel_params * kparams,
     bool is_glu = false,
-    size_t scale_size = 0
+    size_t scale_size = 0,
+    bool has_norm = false
 ) {
     GGML_UNUSED(act);
     const bool     bias_is_2d        = bias && (bias->ne[1] > 1);
@@ -805,10 +806,14 @@ static bool htp_kparams_solve_hmx_mm(
     if (is_glu && !htp_mm_kernel_is_hmx_2d(kernel_type)) {
         return false;
     }
+    if (has_norm && (ne00_padded % 64) != 0) {
+        return false;
+    }
 
+    const size_t norm_size = has_norm ? htp_mm_fused_norm_vtcm_bytes((uint32_t) ne00_padded) : 0;
     size_t bias_size = bias ? hex_round_up(ggml_nbytes(bias), 128) : 0;
     const size_t res_out_elem_size = dst ? ggml_type_size(dst->type) : sizeof(float);
-    if (!is_glu && is_batched_val && wtype == GGML_TYPE_F16 && !is_tiled && group_size > 1 && !bias_batched) {
+    if (!is_glu && !has_norm && is_batched_val && wtype == GGML_TYPE_F16 && !is_tiled && group_size > 1 && !bias_batched) {
         if (htp_mm_hmx_solve_batched_params(wtype, ne00_padded, ne01_padded, m_for_solver, group_size, n_hvx, pipeline, bias_size, res_out_elem_size, vtcm_budget, &m_chunk, &n_chunk, &act_hvx_selected, &vtcm_size)) {
             use_grouped = true;
         }
@@ -835,20 +840,20 @@ static bool htp_kparams_solve_hmx_mm(
         // Non-grouped HMX_BATCHED dispatches to hmx_mm_2d_f32 (full 2D layout, not grouped-batched layout).
         const uint8_t solve_ktype = htp_mm_kernel_is_hmx_int(kernel_type) ? kernel_type : HTP_MM_KERNEL_HMX_2D;
         if (is_glu) {
-            if (!htp_mm_hmx_solve_2d_params_glu(solve_ktype, wtype, ne00_padded, ne01_padded, m_for_solver_padded, cost_m, n_hvx, pipeline, aligned_tile_size, res_out_elem_size, scale_size, vtcm_budget, &m_chunk, &n_chunk, &act_hvx_selected, &vtcm_size)) {
+            if (!htp_mm_hmx_solve_2d_params_glu(solve_ktype, wtype, ne00_padded, ne01_padded, m_for_solver_padded, cost_m, n_hvx, pipeline, aligned_tile_size, res_out_elem_size, scale_size, norm_size, vtcm_budget, &m_chunk, &n_chunk, &act_hvx_selected, &vtcm_size)) {
                 if (htp_mm_kernel_is_hmx_int(kernel_type) && !(needs_scale && !has_fused_scale)) {
                     kernel_type = HTP_MM_KERNEL_HMX_2D;
-                    if (!htp_mm_hmx_solve_2d_params_glu(HTP_MM_KERNEL_HMX_2D, wtype, ne00_padded, ne01_padded, m_for_solver_padded, cost_m, n_hvx, pipeline, aligned_tile_size, res_out_elem_size, scale_size, vtcm_budget, &m_chunk, &n_chunk, &act_hvx_selected, &vtcm_size)) {
+                    if (!htp_mm_hmx_solve_2d_params_glu(HTP_MM_KERNEL_HMX_2D, wtype, ne00_padded, ne01_padded, m_for_solver_padded, cost_m, n_hvx, pipeline, aligned_tile_size, res_out_elem_size, scale_size, norm_size, vtcm_budget, &m_chunk, &n_chunk, &act_hvx_selected, &vtcm_size)) {
                         return false;
                     }
                 } else {
                     return false;
                 }
             }
-        } else if (!htp_mm_hmx_solve_2d_params_ex_scaled(solve_ktype, wtype, ne00_padded, m_id_rows, ne01_padded, m_for_solver_padded, cost_m, n_hvx, pipeline, is_matmul_id, aligned_tile_size, bias_size, scale_size, res_in_elem_size, res_out_elem_size, vtcm_budget, &m_chunk, &n_chunk, &act_hvx_selected, &vtcm_size)) {
+        } else if (!htp_mm_hmx_solve_2d_params_ex_scaled(solve_ktype, wtype, ne00_padded, m_id_rows, ne01_padded, m_for_solver_padded, cost_m, n_hvx, pipeline, is_matmul_id, aligned_tile_size, bias_size, scale_size, norm_size, res_in_elem_size, res_out_elem_size, vtcm_budget, &m_chunk, &n_chunk, &act_hvx_selected, &vtcm_size)) {
             if (htp_mm_kernel_is_hmx_int(kernel_type) && !(needs_scale && !has_fused_scale)) {
                 kernel_type = fp16_kernel_type;
-                if (!htp_mm_hmx_solve_2d_params_ex_scaled(HTP_MM_KERNEL_HMX_2D, wtype, ne00_padded, m_id_rows, ne01_padded, m_for_solver_padded, cost_m, n_hvx, pipeline, is_matmul_id, aligned_tile_size, bias_size, scale_size, res_in_elem_size, res_out_elem_size, vtcm_budget, &m_chunk, &n_chunk, &act_hvx_selected, &vtcm_size)) {
+                if (!htp_mm_hmx_solve_2d_params_ex_scaled(HTP_MM_KERNEL_HMX_2D, wtype, ne00_padded, m_id_rows, ne01_padded, m_for_solver_padded, cost_m, n_hvx, pipeline, is_matmul_id, aligned_tile_size, bias_size, scale_size, norm_size, res_in_elem_size, res_out_elem_size, vtcm_budget, &m_chunk, &n_chunk, &act_hvx_selected, &vtcm_size)) {
                     return false;
                 }
             } else {
@@ -1029,7 +1034,8 @@ static bool htp_kparams_solve_matmul_impl(
     struct htp_mm_kernel_params * kparams,
     enum htp_mm_scale_mode scale_mode = HTP_MM_SCALE_NONE,
     size_t hmx_scale_size_override = 0,
-    size_t hvx_scale_size_override = 0
+    size_t hvx_scale_size_override = 0,
+    bool has_norm = false
 ) {
     memset(kparams, 0, sizeof(*kparams));
 
@@ -1057,9 +1063,12 @@ static bool htp_kparams_solve_matmul_impl(
 
     const bool hmx_enabled = (htp_session_n_hmx(sess) > 0) && (opt_mm_select >= 2);
     if (hmx_enabled && htp_matmul_is_hmx_eligible(src0, src1, dst, is_matmul_id, is_batched)) {
-        if (htp_kparams_solve_hmx_mm(sess, src0, src1, bias, dst, wtype, ne00_padded, ne01_tiled, ne02, ne11, ne12, ne11_padded, is_matmul_id, is_batched, vtcm_budget, kparams, false, hmx_scale_size)) {
+        if (htp_kparams_solve_hmx_mm(sess, src0, src1, bias, dst, wtype, ne00_padded, ne01_tiled, ne02, ne11, ne12, ne11_padded, is_matmul_id, is_batched, vtcm_budget, kparams, false, hmx_scale_size, has_norm)) {
             goto finalize;
         }
+    }
+    if (has_norm) {
+        return false;
     }
 
     htp_kparams_solve_hvx_mm(sess, src0, src1, dst, wtype, is_tiled, ne02, ne03, ne10, ne11, ne12, ne13, is_matmul_id, bias ? bias->nb[1] : 0, vtcm_budget, kparams, hvx_scale_size);
@@ -1274,7 +1283,8 @@ bool htp_kparams_solve_mmnx(
     int32_t n_weights,
     struct htp_mm_kernel_params * kparams,
     size_t hmx_scale_size,
-    size_t hvx_scale_size
+    size_t hvx_scale_size,
+    bool has_norm
 ) {
     const uint32_t n_hvx       = htp_session_n_hvx(sess);
     const uint32_t n_hmx       = htp_session_n_hmx(sess);
@@ -1302,10 +1312,13 @@ bool htp_kparams_solve_mmnx(
 
     const bool hmx_enabled = (n_hmx > 0) && (opt_mm_select >= 2);
     if (hmx_enabled && htp_matmul_is_hmx_eligible(src0, act, dst, false, is_batched)) {
-        if (htp_kparams_solve_hmx_mm(sess, src0, act, nullptr, dst, wtype, ne00_padded, ne01_tiled, ne02, ne11, ne12, ne11_padded, false, is_batched, vtcm_budget, kparams, false, hmx_scale_size)) {
+        if (htp_kparams_solve_hmx_mm(sess, src0, act, nullptr, dst, wtype, ne00_padded, ne01_tiled, ne02, ne11, ne12, ne11_padded, false, is_batched, vtcm_budget, kparams, false, hmx_scale_size, has_norm)) {
             kparams->n_weights = n_weights;
             goto finalize;
         }
+    }
+    if (has_norm) {
+        return false;
     }
 
     if (!is_tiled || (act->type != GGML_TYPE_F32 && act->type != GGML_TYPE_F16) || ne10 % 32 != 0) {
@@ -1375,7 +1388,8 @@ bool htp_kparams_solve_mmnx_glu(
     const struct ggml_tensor * dst,
     uint8_t glu_op,
     struct htp_mm_kernel_params * kparams,
-    size_t scale_size
+    size_t scale_size,
+    bool has_norm
 ) {
     if (htp_session_n_hmx(sess) == 0 || opt_mm_select < 2) {
         return false;
@@ -1415,7 +1429,7 @@ bool htp_kparams_solve_mmnx_glu(
         !htp_matmul_is_hmx_eligible(w_gate, act, dst, false, false)) {
         return false;
     }
-    if (!htp_kparams_solve_hmx_mm(sess, w_gate, act, nullptr, dst, wtype, ne00_padded, ne01_tiled, ne02, ne11, ne12, ne11_padded, false, false, vtcm_budget, kparams, /*is_glu=*/ true, scale_size)) {
+    if (!htp_kparams_solve_hmx_mm(sess, w_gate, act, nullptr, dst, wtype, ne00_padded, ne01_tiled, ne02, ne11, ne12, ne11_padded, false, false, vtcm_budget, kparams, /*is_glu=*/ true, scale_size, has_norm)) {
         return false;
     }
 
@@ -5954,22 +5968,38 @@ bool htp_kparams_solve(
             return false;
         }
         const auto * cur_kp = tmp.kparams<htp_mm_kernel_params>();
-        const bool had_fused_scale = (cur_kp->scale_mask != 0);
-        const bool try_fuse_scale  = (cur_kp->kernel_type == HTP_MM_KERNEL_UNSUPPORTED) || had_fused_scale;
-        const ggml_tensor * scale  = try_fuse_scale ? ggml_get_src_scale(tmp.node, 0) : nullptr;
+        const bool    had_fused_scale = (cur_kp->scale_mask != 0);
+        const uint8_t norm_w_idx      = cur_kp->norm_w_idx;
+        const float   norm_eps        = cur_kp->norm_eps;
+        const bool    has_norm        = (norm_w_idx != 0);
+        const bool    try_fuse_scale  = (cur_kp->kernel_type == HTP_MM_KERNEL_UNSUPPORTED) || had_fused_scale;
+        const ggml_tensor * scale     = try_fuse_scale ? ggml_get_src_scale(tmp.node, 0) : nullptr;
+        auto * kp = tmp.kparams<htp_mm_kernel_params>();
         if (scale && htp_mm_can_fuse_scale(src0, scale)) {
             const enum htp_mm_scale_mode mode = htp_get_mm_scale_mode(tmp.node);
-            if (htp_kparams_solve_matmul_impl(sess, src0, src1, nullptr, dst, tmp.kparams<htp_mm_kernel_params>(), mode)) {
+            if (htp_kparams_solve_matmul_impl(sess, src0, src1, nullptr, dst, kp, mode, 0, 0, has_norm)) {
+                kp->norm_w_idx = norm_w_idx;
+                kp->norm_eps   = norm_eps;
                 return commit(true);
             }
         }
         if (had_fused_scale) {
             return false;
         }
-        return commit(htp_kparams_solve_matmul_impl(sess, src0, src1, nullptr, dst, tmp.kparams<htp_mm_kernel_params>()));
+        if (!htp_kparams_solve_matmul_impl(sess, src0, src1, nullptr, dst, kp, HTP_MM_SCALE_NONE, 0, 0, has_norm)) {
+            return false;
+        }
+        kp->norm_w_idx = norm_w_idx;
+        kp->norm_eps   = norm_eps;
+        return commit(true);
     }
     if (tmp.opcode == HTP_OP_MUL_MAT_ADD) {
-        if (tmp.inputs.size() != 3 && tmp.inputs.size() != 4) {
+        const auto * cur_kp = tmp.kparams<htp_mm_kernel_params>();
+        const uint8_t norm_w_idx = cur_kp->norm_w_idx;
+        const float   norm_eps   = cur_kp->norm_eps;
+        const bool    has_norm   = (norm_w_idx != 0);
+        const size_t  norm_extra = has_norm ? 1 : 0;
+        if (tmp.inputs.size() != 3 + norm_extra && tmp.inputs.size() != 4 + norm_extra) {
             return false;
         }
         const ggml_tensor * bias = tmp.inputs[2];
@@ -5978,18 +6008,28 @@ bool htp_kparams_solve(
             !htp_matmul_check_types(src0, src1, dst)) {
             return false;
         }
-        const bool has_scale = (tmp.inputs.size() == 4 && tmp.inputs[3] != nullptr);
+        const bool has_scale = (cur_kp->scale_mask != 0) || (!has_norm && tmp.inputs.size() == 4 && tmp.inputs[3] != nullptr);
         const enum htp_mm_scale_mode smode = has_scale ? htp_get_mm_scale_mode(tmp.node) : HTP_MM_SCALE_NONE;
-        return commit(htp_kparams_solve_matmul_impl(sess, src0, src1, bias, dst, tmp.kparams<htp_mm_kernel_params>(), smode));
+        auto * kp = tmp.kparams<htp_mm_kernel_params>();
+        if (!htp_kparams_solve_matmul_impl(sess, src0, src1, bias, dst, kp, smode, 0, 0, has_norm)) {
+            return false;
+        }
+        kp->norm_w_idx = norm_w_idx;
+        kp->norm_eps   = norm_eps;
+        return commit(true);
     }
     if (tmp.opcode == HTP_OP_MUL_MAT_NX) {
         const size_t n_w = tmp.outputs.size();
-        if (n_w == 0 || (tmp.inputs.size() != n_w + 1 && tmp.inputs.size() != 2 * n_w + 1)) {
-            return false;
-        }
         const auto * orig_kp = tmp.kparams<htp_mm_kernel_params>();
         const uint8_t  scale_mask = orig_kp->scale_mask;
         const uint16_t scale_mode = orig_kp->scale_mode;
+        const uint8_t  norm_w_idx = orig_kp->norm_w_idx;
+        const float    norm_eps   = orig_kp->norm_eps;
+        const bool     has_norm   = (norm_w_idx != 0);
+        const size_t   norm_extra = has_norm ? 1 : 0;
+        if (n_w == 0 || (tmp.inputs.size() != n_w + 1 + norm_extra && tmp.inputs.size() != 2 * n_w + 1 + norm_extra)) {
+            return false;
+        }
         const ggml_tensor * act = tmp.inputs[n_w];
         const ggml_tensor * w_for_solve   = tmp.inputs[0];
         const ggml_tensor * dst_for_solve = tmp.outputs[0];
@@ -6017,25 +6057,31 @@ bool htp_kparams_solve(
         }
         ggml_tensor d_for_solve = *dst_for_solve;
         d_for_solve.type = max_dst_type;
-        if (!htp_kparams_solve_mmnx(sess, w_for_solve, act, &d_for_solve, (int32_t) n_w, tmp.kparams<htp_mm_kernel_params>(), hmx_scale_sz, hvx_scale_sz)) {
+        if (!htp_kparams_solve_mmnx(sess, w_for_solve, act, &d_for_solve, (int32_t) n_w, tmp.kparams<htp_mm_kernel_params>(), hmx_scale_sz, hvx_scale_sz, has_norm)) {
             return false;
         }
         auto * kp = tmp.kparams<htp_mm_kernel_params>();
         kp->scale_mask = scale_mask;
         kp->scale_mode = scale_mode;
+        kp->norm_w_idx = norm_w_idx;
+        kp->norm_eps   = norm_eps;
         const bool ok = kp->n_hmx ? htp_mm_kernel_is_hmx_2d(kp->kernel_type)
                                   : (ggml_hexagon_tensor_is_tiled(tmp.inputs[0]) &&
                                      (kp->kernel_type == HTP_MM_KERNEL_HVX_QUANT_ROW || kp->kernel_type == HTP_MM_KERNEL_HVX_QUANT_BLOCK));
         return commit(ok);
     }
     if (tmp.opcode == HTP_OP_MUL_MAT_NX_GLU) {
-        if ((tmp.inputs.size() != 3 && tmp.inputs.size() != 5) || tmp.outputs.size() != 1) {
-            return false;
-        }
         const auto * orig_kp = tmp.kparams<htp_mm_kernel_params>();
-        const uint8_t glu_op     = orig_kp->glu_op;
+        const uint8_t  glu_op     = orig_kp->glu_op;
         const uint8_t  scale_mask = orig_kp->scale_mask;
         const uint16_t scale_mode = orig_kp->scale_mode;
+        const uint8_t  norm_w_idx = orig_kp->norm_w_idx;
+        const float    norm_eps   = orig_kp->norm_eps;
+        const bool     has_norm   = (norm_w_idx != 0);
+        const size_t   norm_extra = has_norm ? 1 : 0;
+        if ((tmp.inputs.size() != 3 + norm_extra && tmp.inputs.size() != 5 + norm_extra) || tmp.outputs.size() != 1) {
+            return false;
+        }
         size_t scale_size = 0;
         for (uint32_t i = 0; i < 2; ++i) {
             if ((scale_mask >> i) & 1u) {
@@ -6043,12 +6089,14 @@ bool htp_kparams_solve(
                 scale_size += htp_mm_fused_scale_vtcm_bytes((uint32_t) tmp.inputs[i]->ne[1], (uint32_t) tmp.inputs[i]->ne[2], sm, true);
             }
         }
-        if (!htp_kparams_solve_mmnx_glu(sess, tmp.inputs[0], tmp.inputs[1], tmp.inputs[2], tmp.outputs[0], glu_op, tmp.kparams<htp_mm_kernel_params>(), scale_size)) {
+        if (!htp_kparams_solve_mmnx_glu(sess, tmp.inputs[0], tmp.inputs[1], tmp.inputs[2], tmp.outputs[0], glu_op, tmp.kparams<htp_mm_kernel_params>(), scale_size, has_norm)) {
             return false;
         }
         auto * kp = tmp.kparams<htp_mm_kernel_params>();
         kp->scale_mask = scale_mask;
         kp->scale_mode = scale_mode;
+        kp->norm_w_idx = norm_w_idx;
+        kp->norm_eps   = norm_eps;
         return commit(true);
     }
     if (tmp.opcode == HTP_OP_MUL_MAT_ID_NX) {

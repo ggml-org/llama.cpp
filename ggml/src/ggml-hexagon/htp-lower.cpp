@@ -497,8 +497,9 @@ void htp_lower_opnode(const struct ggml_hexagon_session * sess, htp_opnode & nod
             }
         }
     } else if (node.opcode == HTP_OP_MUL_MAT_NX) {
-        const size_t n_w = n_out;
-        if (n_w > 0 && (n_in == n_w + 1 || n_in == 2 * n_w + 1)) {
+        const size_t n_w        = n_out;
+        const size_t norm_extra = (node.kparams<htp_mm_kernel_params>()->norm_w_idx != 0) ? 1 : 0;
+        if (n_w > 0 && (n_in == n_w + 1 + norm_extra || n_in == 2 * n_w + 1 + norm_extra)) {
             bool can_collapse = true;
             for (size_t i = 0; i < n_w; ++i) {
                 if (!htp_matmul_can_collapse(&in_mat[i], &in_mat[n_w], &out_mat[i])) {
@@ -516,7 +517,8 @@ void htp_lower_opnode(const struct ggml_hexagon_session * sess, htp_opnode & nod
             }
         }
     } else if (node.opcode == HTP_OP_MUL_MAT_NX_GLU) {
-        if ((n_in == 3 || n_in == 5) && n_out == 1 &&
+        const size_t norm_extra = (node.kparams<htp_mm_kernel_params>()->norm_w_idx != 0) ? 1 : 0;
+        if ((n_in == 3 + norm_extra || n_in == 5 + norm_extra) && n_out == 1 &&
             htp_matmul_can_collapse(&in_mat[0], &in_mat[2], &out_mat[0]) &&
             htp_matmul_can_collapse(&in_mat[1], &in_mat[2], &out_mat[0])) {
             in_mat[2]    = htp_tensor_collapse_rows(&in_mat[2]);

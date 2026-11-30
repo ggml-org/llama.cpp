@@ -1441,11 +1441,123 @@ static void htp_fuse_mul_mat_nx_glu(const struct ggml_hexagon_session * sess, st
     }
 }
 
+static void htp_fuse_rms_norm_mul_mm(const struct ggml_hexagon_session * sess, std::vector<struct htp_opnode> & nodes) {
+    for (size_t c = 0; c < nodes.size(); ++c) {
+        const htp_op_code op = nodes[c].opcode;
+        if (op != HTP_OP_MUL_MAT && op != HTP_OP_MUL_MAT_ADD &&
+            op != HTP_OP_MUL_MAT_NX && op != HTP_OP_MUL_MAT_NX_GLU) {
+            continue;
+        }
+        const auto * cur_kp = nodes[c].kparams<htp_mm_kernel_params>();
+        if (!cur_kp->n_hmx || cur_kp->norm_w_idx != 0) {
+            continue;
+        }
+        if (nodes[c].inputs.size() >= HTP_OP_MAX_INPUTS) {
+            continue;
+        }
+
+        const size_t act_idx = (op == HTP_OP_MUL_MAT_NX) ? nodes[c].outputs.size()
+                                                         : (op == HTP_OP_MUL_MAT_NX_GLU ? 2 : 1);
+        if (act_idx >= nodes[c].inputs.size()) {
+            continue;
+        }
+        const ggml_tensor * act = nodes[c].inputs[act_idx];
+        if (!act || (act->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+            continue;
+        }
+
+        size_t p = c;
+        for (size_t i = c; i > 0; --i) {
+            const size_t idx = i - 1;
+            if (nodes[idx].opcode == HTP_OP_RMS_NORM_MUL &&
+                nodes[idx].inputs.size() == 2 && nodes[idx].outputs.size() == 1 &&
+                nodes[idx].outputs[0] == act) {
+                p = idx;
+                break;
+            }
+        }
+        if (p == c) {
+            continue;
+        }
+        if (nodes[c].fused.size() + 1 + nodes[p].fused.size() > HTP_OP_MAX_FUSED) {
+            continue;
+        }
+
+        float norm_eps   = 0.0f;
+        float norm_scale = 0.0f;
+        memcpy(&norm_eps,   &nodes[p].params[0], sizeof(float));
+        memcpy(&norm_scale, &nodes[p].params[1], sizeof(float));
+        if (norm_scale != 0.0f) {
+            continue;
+        }
+
+        const ggml_tensor * norm_x   = nodes[p].inputs[0];
+        const ggml_tensor * norm_w   = nodes[p].inputs[1];
+        const ggml_tensor * norm_out = nodes[p].outputs[0];
+        if (!ggml_is_vector(norm_w)) {
+            continue;
+        }
+
+        bool safe = true;
+        for (const ggml_tensor * out : nodes[c].outputs) {
+            if (out && (htp_tensors_overlap(out, norm_x) || htp_tensors_overlap(out, norm_w))) {
+                safe = false;
+                break;
+            }
+        }
+        for (size_t k = 0; k < nodes.size() && safe; ++k) {
+            if (k == p || k == c) {
+                continue;
+            }
+            for (const ggml_tensor * in : nodes[k].inputs) {
+                if (htp_tensor_is_view_of(in, norm_out)) {
+                    safe = false;
+                    break;
+                }
+            }
+            if (safe && k > p && k < c) {
+                for (const ggml_tensor * out : nodes[k].outputs) {
+                    if (out && (htp_tensors_overlap(out, norm_x) || htp_tensors_overlap(out, norm_w) ||
+                                htp_tensors_overlap(out, norm_out))) {
+                        safe = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if (!safe) {
+            continue;
+        }
+
+        htp_opnode cand = nodes[c];
+        const uint8_t norm_w_idx = (uint8_t) cand.inputs.size();
+        cand.inputs[act_idx] = norm_x;
+        cand.inputs.push_back(norm_w);
+        cand.fused.push_back(nodes[p].node);
+        for (const ggml_tensor * f : nodes[p].fused) {
+            cand.fused.push_back(f);
+        }
+        auto * cand_kp      = cand.kparams<htp_mm_kernel_params>();
+        cand_kp->norm_eps   = norm_eps;
+        cand_kp->norm_w_idx = norm_w_idx;
+        if (!htp_kparams_solve(sess, cand)) {
+            continue;
+        }
+
+        nodes[c] = std::move(cand);
+        nodes.erase(nodes.begin() + (ptrdiff_t) p);
+        --c;
+    }
+}
+
 void htp_fusion_optimize_nodes(const struct ggml_hexagon_session * sess, const struct ggml_cgraph * graph, std::vector<struct htp_opnode> & nodes) {
     GGML_UNUSED(graph);
 
     if (htp_fusion_enabled(HTP_FUSE_MUL_MAT_NX_GLU)) {
         htp_fuse_mul_mat_nx_glu(sess, nodes);
+    }
+    if (htp_fusion_enabled(HTP_FUSE_RMS_NORM_MUL_MM)) {
+        htp_fuse_rms_norm_mul_mm(sess, nodes);
     }
     if (htp_fusion_enabled(HTP_FUSE_GDN_STATE)) {
         htp_fuse_gdn_state(sess, nodes);

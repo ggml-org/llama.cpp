@@ -115,7 +115,8 @@ bool htp_kparams_solve_mmnx(
     int32_t n_weights,
     struct htp_mm_kernel_params * kparams,
     size_t hmx_scale_size = 0,
-    size_t hvx_scale_size = 0
+    size_t hvx_scale_size = 0,
+    bool has_norm = false
 );
 
 bool htp_kparams_solve_mmnx_glu(
@@ -126,7 +127,8 @@ bool htp_kparams_solve_mmnx_glu(
     const struct ggml_tensor * dst,
     uint8_t glu_op,
     struct htp_mm_kernel_params * kparams,
-    size_t scale_size = 0
+    size_t scale_size = 0,
+    bool has_norm = false
 );
 
 bool htp_kparams_solve_mmidnx(
