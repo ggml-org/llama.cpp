@@ -14,6 +14,8 @@ export function colorLevelFromPercent(percent: number | null): ColorLevel {
 	return ColorLevel.OK;
 }
 
+// The gauge is a meter, not a verdict: it fills blue while the context is simply being used,
+// and only turns yellow, then red, as it runs short. A full circle is no success to celebrate.
 export function colorLevelTextClass(level: ColorLevel): string {
 	switch (level) {
 		case ColorLevel.CRITICAL:
@@ -21,7 +23,7 @@ export function colorLevelTextClass(level: ColorLevel): string {
 		case ColorLevel.WARNING:
 			return 'text-fg-warning';
 		case ColorLevel.OK:
-			return 'text-muted-foreground';
+			return 'text-fg-info';
 		default:
 			return 'text-muted-foreground';
 	}
@@ -34,7 +36,7 @@ export function colorLevelBgClass(level: ColorLevel): string {
 		case ColorLevel.WARNING:
 			return 'bg-fill-warning';
 		case ColorLevel.OK:
-			return 'bg-fill-success';
+			return 'bg-fill-info';
 		default:
 			return 'bg-muted';
 	}
