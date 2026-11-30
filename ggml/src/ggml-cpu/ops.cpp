@@ -8123,10 +8123,6 @@ void ggml_compute_forward_pool_2d(
 
     assert(src->type == GGML_TYPE_F32 || src->type == GGML_TYPE_F16);
 
-    if (params->ith != 0) {
-        return;
-    }
-
     const int32_t * opts = (const int32_t *)dst->op_params;
 
     ggml_op_pool op = static_cast<ggml_op_pool>(opts[0]);
@@ -8136,67 +8132,93 @@ void ggml_compute_forward_pool_2d(
     const int s1 = opts[4];
     const int p0 = opts[5];
     const int p1 = opts[6];
-    const char * cdata = (const char*)src->data;
-    const char * const data_end = cdata + ggml_nbytes(src);
 
-    const int64_t px = dst->ne[0];
-    const int64_t py = dst->ne[1];
-    const int64_t pa = px * py;
+    const int64_t px      = dst->ne[0];
+    const int64_t py      = dst->ne[1];
+    const int64_t nplanes = dst->ne[2] * dst->ne[3];
+    const int64_t total_rows = nplanes * py;
 
-    float * dplane = (float *)dst->data;
+    const int ith = params->ith;
+    const int nth = params->nth;
+    const int64_t r0 = (ith * total_rows) / nth;
+    const int64_t r1 = ((ith + 1) * total_rows) / nth;
 
     const int ka = k0 * k1;
     const int offset0 = -p0;
     const int offset1 = -p1;
 
-    while (cdata < data_end) {
-        for (int oy = 0; oy < py; ++oy) {
-            float * const drow = dplane + oy * px;
-            float * const out  = drow;
+    const char * src_base = (const char *) src->data;
+    float      * dst_base = (float *) dst->data;
 
-            for (int ox = 0; ox < px; ++ox) {
-                float res = 0;
-                switch (op) {
-                    case GGML_OP_POOL_AVG: res = 0;        break;
-                    case GGML_OP_POOL_MAX: res = -FLT_MAX; break;
-                    case GGML_OP_POOL_COUNT: GGML_ABORT("fatal error");
+    const bool fast_max_1d_f32 = (op == GGML_OP_POOL_MAX) && (src->type == GGML_TYPE_F32) &&
+                                 (k1 == 1) && (p0 == 0) && (p1 == 0) &&
+                                 (px > 0) && ((px - 1) * s0 + k0 <= src->ne[0]);
+
+    for (int64_t r = r0; r < r1; ++r) {
+        const int64_t plane = r / py;
+        const int64_t oy    = r % py;
+        const char  * cdata = src_base + plane * src->nb[2];
+        float       * out   = dst_base + r * px;
+
+        if (fast_max_1d_f32) {
+            const int iy = (int) oy * s1;
+            if (iy >= 0 && iy < src->ne[1]) {
+                const float * srow = (const float *)(cdata + src->nb[1] * iy);
+                for (int64_t ox = 0; ox < px; ++ox) {
+                    const float * p = srow + ox * s0;
+                    float res = -FLT_MAX;
+                    for (int kx = 0; kx < k0; ++kx) {
+                        res = p[kx] > res ? p[kx] : res;
+                    }
+                    out[ox] = res;
+                }
+            } else {
+                for (int64_t ox = 0; ox < px; ++ox) {
+                    out[ox] = -FLT_MAX;
+                }
+            }
+            continue;
+        }
+
+        for (int64_t ox = 0; ox < px; ++ox) {
+            float res = 0;
+            switch (op) {
+                case GGML_OP_POOL_AVG: res = 0;        break;
+                case GGML_OP_POOL_MAX: res = -FLT_MAX; break;
+                case GGML_OP_POOL_COUNT: GGML_ABORT("fatal error");
+            }
+
+            const int ix = offset0 + (int) ox * s0;
+            const int iy = offset1 + (int) oy * s1;
+
+            for (int ky = 0; ky < k1; ++ky) {
+                if (iy + ky < 0 || iy + ky >= src->ne[1]) {
+                    continue;
                 }
 
-                const int ix = offset0 + ox * s0;
-                const int iy = offset1 + oy * s1;
-
-                for (int ky = 0; ky < k1; ++ky) {
-                    if (iy + ky < 0 || iy + ky >= src->ne[1]) {
+                const void * srow = (const void *)(cdata + src->nb[1] * (iy + ky));
+                for (int kx = 0; kx < k0; ++kx) {
+                    int j = ix + kx;
+                    if (j < 0 || j >= src->ne[0]) {
                         continue;
                     }
 
-                    const void * srow = (const void *)(cdata + src->nb[1] * (iy + ky));
-                    for (int kx = 0; kx < k0; ++kx) {
-                        int j = ix + kx;
-                        if (j < 0 || j >= src->ne[0]) {
-                            continue;
-                        }
-
-                        const float srow_j = (src->type == GGML_TYPE_F32) ? ((const float*)srow)[j] : GGML_CPU_FP16_TO_FP32(((const ggml_fp16_t*)srow)[j]);
-                        switch (op) {
-                            case GGML_OP_POOL_AVG: res += srow_j;                break;
-                            case GGML_OP_POOL_MAX: res =  std::max(srow_j, res); break;
-                            case GGML_OP_POOL_COUNT:               GGML_ABORT("fatal error");
-                        }
+                    const float srow_j = (src->type == GGML_TYPE_F32) ? ((const float*)srow)[j] : GGML_CPU_FP16_TO_FP32(((const ggml_fp16_t*)srow)[j]);
+                    switch (op) {
+                        case GGML_OP_POOL_AVG: res += srow_j;                break;
+                        case GGML_OP_POOL_MAX: res =  std::max(srow_j, res); break;
+                        case GGML_OP_POOL_COUNT:               GGML_ABORT("fatal error");
                     }
                 }
-                switch (op) {
-                    case GGML_OP_POOL_AVG:           res /= ka; break;
-                    case GGML_OP_POOL_MAX:                      break;
-                    case GGML_OP_POOL_COUNT: GGML_ABORT("fatal error");
-                }
-
-                out[ox] = res;
             }
-        }
+            switch (op) {
+                case GGML_OP_POOL_AVG:           res /= ka; break;
+                case GGML_OP_POOL_MAX:                      break;
+                case GGML_OP_POOL_COUNT: GGML_ABORT("fatal error");
+            }
 
-        cdata  += src->nb[2];
-        dplane += pa;
+            out[ox] = res;
+        }
     }
 }
 
