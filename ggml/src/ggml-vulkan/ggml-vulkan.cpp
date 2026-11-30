@@ -1772,8 +1772,9 @@ static bool ggml_vk_matmul_int_shmem_support(const vk_device& device, const std:
             return false;
     }
 
-    // IQ3_S also copies its 512-entry grid into shared memory (types.glsl, init_iq_shmem)
-    const uint32_t lut_size = (src0_type == GGML_TYPE_IQ3_S) ? 4*512 : 0;
+    // IQ3_S also copies its 512-entry grid into shared memory, and IQ4_NL its 16 int8 kvalues (types.glsl, init_iq_shmem)
+    const uint32_t lut_size = (src0_type == GGML_TYPE_IQ3_S)  ? 4*512 :
+                              (src0_type == GGML_TYPE_IQ4_NL) ? 16    : 0;
 
     // block_b_cache: { int32_t qs[8]; FLOAT_TYPEV2 ds; }
     const uint32_t block_b_size = std430_size({{32, 4}, {fp2_size, fp2_align}});
