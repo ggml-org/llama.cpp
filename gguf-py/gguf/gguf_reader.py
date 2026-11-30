@@ -187,31 +187,8 @@ class GGUFReader:
             # Ensure alignment is a non-zero power of two
             if self.alignment == 0 or (self.alignment & (self.alignment - 1)) != 0:
                 raise ValueError('Invalid alignment: must be a non-zero power of two')
-            # --- begin fix: reject an implausible declared alignment ---
-            # Writers materialize the declared alignment once per tensor, so
-            # a crafted file can make a converter's output grow with
-            # n_tensors * alignment (and crash it while padding). A legitimate
-            # file's alignment is always far smaller than the file itself, so
-            # reject a declared alignment that exceeds the size of the source
-            # file. Sparse files are measured by the space they actually
-            # occupy on disk, not by their logical length, so a mostly-empty
-            # file cannot use a huge declared layout to amplify the output.
-            # If the file's size cannot be determined, the check is skipped.
-            try:
-                file_stat = os.stat(path)
-            except (OSError, TypeError, ValueError):
-                file_stat = None
-            if file_stat is not None:
-                file_size = file_stat.st_size
-                blocks_size = getattr(file_stat, 'st_blocks', 0) * 512
-                if blocks_size:
-                    file_size = min(file_size, blocks_size)
-                if self.alignment > file_size:
-                    raise ValueError(
-                        f'Declared general.alignment ({self.alignment}) exceeds the size of '
-                        f'the input file ({file_size} bytes)'
-                    )
-            # --- end fix ---
+            if self.alignment > self.data.nbytes:
+                raise ValueError(f'Declared general.alignment ({self.alignment}) exceeds the size of the input file ({self.data.nbytes} bytes)')
         padding = offs % self.alignment
         if padding != 0:
             offs += int(self.alignment - padding)
