@@ -1932,7 +1932,7 @@ struct block_nvfp4_packed32
 
 #if defined(DATA_A_IQ2_NL)
 const int8_t kvalues_iq2nl_const[4] = {
-    int8_t(-127), int8_t(-49), int8_t(9), int8_t(88)
+    int8_t(-127), int8_t(-45), int8_t(10), int8_t(78)
 };
 
 shared FLOAT_TYPE kvalues_iq2nl[4];
@@ -1950,7 +1950,7 @@ void init_iq_shmem(uvec3 wgsize)
 
 #if defined(DATA_A_IQ3_NL)
 const int8_t kvalues_iq3nl_const[8] = {
-    int8_t(-127), int8_t(-78), int8_t(-45), int8_t(-18), int8_t(3), int8_t(30), int8_t(62), int8_t(107)
+    int8_t(-127), int8_t(-80), int8_t(-46), int8_t(-18), int8_t(5), int8_t(32), int8_t(64), int8_t(109)
 };
 
 shared FLOAT_TYPE kvalues_iq3nl[8];
