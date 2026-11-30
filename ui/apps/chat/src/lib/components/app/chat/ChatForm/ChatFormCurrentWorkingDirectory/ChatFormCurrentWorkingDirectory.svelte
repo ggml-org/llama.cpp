@@ -488,7 +488,8 @@
 			</button>
 		{/if}
 
-		{#if homeBase && fileSearchEnabled}
+		<!-- where it searched, only beside results it found -->
+		{#if homeBase && fileSearchEnabled && queryResults.length > 0}
 			<!-- a line only under something: an inline `/cwd` with nothing typed shows the scope alone -->
 			{#if hasRowsAbove}
 				<div
@@ -528,7 +529,8 @@
 		</Drawer.Content>
 	</Drawer.Root>
 {:else}
-	<Popover.Root onOpenChange={handleOpenChange} open={isOpen}>
+	<!-- `/cwd` opens nothing until a first character follows it -->
+	<Popover.Root onOpenChange={handleOpenChange} open={isOpen && (!inline || !!query.trim())}>
 		<Popover.Trigger
 			aria-hidden="true"
 			class="pointer-events-none absolute inset-0 opacity-0"
