@@ -124,12 +124,19 @@
 			? (item.attachment.images?.length ?? 0)
 			: (item.uploadedFile?.pdfPageCount ?? 0)}
 
+	{@const label =
+		// the form's row is thumb-sized and its mention already names the file, so the tag there
+		// says only PDF; a message's larger thumbnail has the room for the page count as well
+		limitToSingleRow || pageCount === 0
+			? 'PDF'
+			: `PDF, ${pageCount} ${pageCount === 1 ? 'page' : 'pages'}`}
+
 	<ChatAttachmentsListItemThumbnailImage
 		class="{layoutClasses} cursor-pointer {className} {scrollClasses}"
 		height={imageHeight}
 		id={item.id}
 		{imageClass}
-		label={pageCount > 0 ? `PDF, ${pageCount} ${pageCount === 1 ? 'page' : 'pages'}` : 'PDF'}
+		{label}
 		name={item.name}
 		onRemove={onFileRemove}
 		onclick={() => onPreview?.(item)}
