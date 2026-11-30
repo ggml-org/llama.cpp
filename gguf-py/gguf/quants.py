@@ -1400,7 +1400,7 @@ class IQ1_M(__Quant, qtype=GGMLQuantizationType.IQ1_M):
 
 
 class IQ2_NL(__Quant, qtype=GGMLQuantizationType.IQ2_NL):
-    kvalues = (-127, -49, 9, 88)
+    kvalues = (-127, -45, 10, 78)
 
     @classmethod
     def dequantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
@@ -1420,7 +1420,7 @@ class IQ2_NL(__Quant, qtype=GGMLQuantizationType.IQ2_NL):
 
 
 class IQ3_NL(__Quant, qtype=GGMLQuantizationType.IQ3_NL):
-    kvalues = (-127, -78, -45, -18, 3, 30, 62, 107)
+    kvalues = (-127, -80, -46, -18, 5, 32, 64, 109)
 
     @classmethod
     def dequantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
