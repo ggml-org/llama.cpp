@@ -14,6 +14,7 @@
 		DROPDOWN_MENU_CONTENT_SEARCH_SELECTOR,
 		MODEL_ICON,
 		MODEL_TRIGGER_CLEAR_CLASS,
+		MODEL_TRIGGER_CONTENT_CLASS,
 		MODELS_SHEET_QUICK_COUNT,
 		SETTINGS_KEYS
 	} from '#lib/constants/index.ts';
@@ -252,7 +253,7 @@
 </script>
 
 {#snippet selectorTriggerInner()}
-	<span class="flex min-w-0 items-center gap-0.5">
+	<span class="{MODEL_TRIGGER_CONTENT_CLASS} flex min-w-0 items-center gap-0.5">
 		{#if selectedOption}
 			<ModelId
 				class="min-w-0 overflow-hidden"
@@ -402,7 +403,7 @@
 				>
 					{#if selectedOption}
 						<ModelId
-							class="min-w-0 overflow-hidden"
+							class="{MODEL_TRIGGER_CONTENT_CLASS} min-w-0 overflow-hidden"
 							draftSidecars={selectedOption.draftSidecars}
 							hideOrgName={!showOrgName || isDefaultOrgModel(selectedOption.model)}
 							modelId={selectedOption.model}

@@ -11,7 +11,11 @@
 		ModelsSelectorList,
 		ModelsSelectorOption
 	} from '#lib/components/app/index.ts';
-	import { MODEL_ICON, MODEL_TRIGGER_CLEAR_CLASS } from '#lib/constants/index.ts';
+	import {
+		MODEL_ICON,
+		MODEL_TRIGGER_CLEAR_CLASS,
+		MODEL_TRIGGER_CONTENT_CLASS
+	} from '#lib/constants/index.ts';
 	import { KeyboardKey, ServerModelStatus } from '#lib/enums/index.ts';
 	import type { UseModelsSelectorReturn } from '#lib/hooks/use-models-selector.svelte.ts';
 	import { ModelsService } from '#lib/services/models.service.ts';
@@ -113,7 +117,7 @@
 </script>
 
 {#snippet selectorTriggerInner()}
-	<span class="flex min-w-0 items-center gap-0.5">
+	<span class="{MODEL_TRIGGER_CONTENT_CLASS} flex min-w-0 items-center gap-0.5">
 		{#if selectedOption}
 			<ModelId
 				class="min-w-0 overflow-hidden"
