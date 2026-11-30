@@ -5855,10 +5855,6 @@ static bool htp_kparams_solve_dsv4_hc_comb_impl(
     const struct ggml_tensor * dst,
     struct htp_dsv4_hc_comb_kernel_params * kparams
 ) {
-    if (!mixes || !scale || !base || !dst) {
-        return false;
-    }
-
     memset(kparams, 0, sizeof(*kparams));
 
     if (mixes->type != GGML_TYPE_F32 || scale->type != GGML_TYPE_F32 || base->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
@@ -5873,6 +5869,9 @@ static bool htp_kparams_solve_dsv4_hc_comb_impl(
     if (dst->ne[0] != 4 || dst->ne[1] != 4 || dst->ne[2] != mixes->ne[1] || dst->ne[3] != 1) {
         return false;
     }
+    if (dst->nb[0] != sizeof(float) || dst->nb[1] != 4*sizeof(float)) {
+        return false;
+    }
 
     int32_t n_iter;
     memcpy(&n_iter, (const int32_t *) dst->op_params + 1, sizeof(n_iter));
@@ -5885,19 +5884,26 @@ static bool htp_kparams_solve_dsv4_hc_comb_impl(
         return true;
     }
 
-    kparams->kernel_type    = HTP_DSV4_HC_COMB_KERNEL_SCALAR;
-    kparams->n_blocks       = (n_tokens + HTP_DSV4_HC_COMB_LANES - 1) / HTP_DSV4_HC_COMB_LANES;
-    kparams->n_hvx          = (std::min)(htp_session_n_hvx(sess), kparams->n_blocks);
-    kparams->blocks_per_hvx = (kparams->n_blocks + kparams->n_hvx - 1) / kparams->n_hvx;
-    kparams->div_n_hvx      = init_fastdiv_values(kparams->n_hvx);
-
-    // HVX path: DMA moves 16-float comb rows per token, so the inner dims must be packed
-    const bool hvx_layout = mixes->nb[0] == sizeof(float) && dst->nb[0] == sizeof(float) && dst->nb[1] == 4*sizeof(float);
-    const uint32_t vtcm_size = HTP_DSV4_HC_COMB_VTCM_PER_HVX * kparams->n_hvx;
-    if (hvx_layout && vtcm_size <= htp_session_vtcm_size(sess)) {
-        kparams->kernel_type = HTP_DSV4_HC_COMB_KERNEL_HVX;
-        kparams->vtcm_size   = vtcm_size;
+    if (mixes->nb[0] == sizeof(float)) {
+        kparams->in_layout = HTP_DSV4_HC_COMB_IN_ROWS;
+    } else if (mixes->nb[1] == sizeof(float)) {
+        kparams->in_layout = HTP_DSV4_HC_COMB_IN_LANES;
+    } else {
+        kparams->in_layout = HTP_DSV4_HC_COMB_IN_GATHER;
     }
+
+    const uint32_t n_blocks = (n_tokens + HTP_DSV4_HC_COMB_LANES - 1) / HTP_DSV4_HC_COMB_LANES;
+    const uint32_t vtcm_hvx = (uint32_t) (htp_session_vtcm_size(sess) / HTP_DSV4_HC_COMB_VTCM_PER_HVX);
+    const uint32_t n_hvx    = (std::min)((std::min)(htp_session_n_hvx(sess), n_blocks), vtcm_hvx);
+    if (n_hvx == 0) {
+        return false;
+    }
+
+    kparams->n_hvx          = n_hvx;
+    kparams->n_blocks       = n_blocks;
+    kparams->blocks_per_hvx = (n_blocks + n_hvx - 1) / n_hvx;
+    kparams->vtcm_size      = HTP_DSV4_HC_COMB_VTCM_PER_HVX * n_hvx;
+    kparams->div_n_hvx      = init_fastdiv_values(n_hvx);
 
     return true;
 }

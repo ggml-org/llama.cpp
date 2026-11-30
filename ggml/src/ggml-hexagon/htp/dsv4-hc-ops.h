@@ -73,13 +73,15 @@ _Static_assert(sizeof(struct htp_dsv4_hc_post_kernel_params) <= 128, "htp_dsv4_h
 #define HTP_DSV4_HC_COMB_BLOCK_SIZE (HTP_DSV4_HC_COMB_LANES * 16 * 4)  // 32 tokens x 16 comb floats
 #define HTP_DSV4_HC_COMB_VTCM_PER_HVX (2 * 2 * HTP_DSV4_HC_COMB_BLOCK_SIZE)  // 2 slots of in + out
 
-enum htp_dsv4_hc_comb_kernel_type {
-    HTP_DSV4_HC_COMB_KERNEL_SCALAR = 0,
-    HTP_DSV4_HC_COMB_KERNEL_HVX    = 1,
+// how mixes is DMA'd into VTCM
+enum htp_dsv4_hc_comb_in_layout {
+    HTP_DSV4_HC_COMB_IN_ROWS   = 0,  // nb0 == 4: one 2D DMA of 16-float rows per token
+    HTP_DSV4_HC_COMB_IN_LANES  = 1,  // nb1 == 4: one 2D DMA of token-contiguous entries
+    HTP_DSV4_HC_COMB_IN_GATHER = 2,  // other strides: one 2D DMA of 4-byte rows per entry
 };
 
 struct htp_dsv4_hc_comb_kernel_params {
-    uint32_t kernel_type;
+    uint32_t in_layout;
     uint32_t n_hvx;
     uint32_t n_blocks;        // ceil(n_tokens / HTP_DSV4_HC_COMB_LANES)
     uint32_t blocks_per_hvx;
