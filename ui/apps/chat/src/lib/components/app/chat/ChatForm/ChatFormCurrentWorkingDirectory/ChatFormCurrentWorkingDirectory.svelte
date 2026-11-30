@@ -8,8 +8,6 @@
 	import {
 		CHAT_FORM_CHIP_SPLIT,
 		CHAT_FORM_CHIP_TRANSITION_MS,
-		CHAT_FORM_PATH_PICKER_CHIP_WIDTH_CLASS,
-		CHAT_FORM_PATH_PICKER_WIDTH_CLASS,
 		DEFAULT_MOBILE_BREAKPOINT,
 		HOME_TILDE,
 		SEARCH,
@@ -46,8 +44,8 @@
 		inline?: boolean;
 		/** Two-way bound query, kept in sync with the text after `/cwd `. */
 		query: string;
-		/** Anchor at the form's top edge so the popover floats above the box. */
-		customAnchor?: HTMLElement | null;
+		/** The chat form's card: the panel opens under it, as wide as it is. */
+		anchor?: HTMLElement | null;
 		onChange?: (directory: string | null) => void;
 		/** Lets the host refocus the chat input after the popover closes. */
 		onClose?: () => void;
@@ -58,8 +56,8 @@
 	}
 
 	let {
+		anchor = null,
 		class: className = '',
-		customAnchor = null,
 		directory = null,
 		disabled = false,
 		inline = false,
@@ -94,12 +92,9 @@
 	);
 
 	let searchInputRef: HTMLInputElement | null = $state(null);
-	// opened from the chip, the picker hangs from it as the model and permission menus do
-	let chipRef: HTMLButtonElement | null = $state(null);
 
-	/** The gap to the form's top edge for `/cwd`, and to the chip it opened from. */
-	const INLINE_SIDE_OFFSET = 12;
-	const CHIP_SIDE_OFFSET = 4;
+	/** The gap to the chat form's card, the tools panel's gap. */
+	const PANEL_SIDE_OFFSET = 12;
 
 	let queryResults = $state<string[]>([]);
 	let searchError = $state<string | null>(null);
@@ -311,7 +306,7 @@
 	function handleInteractOutside(event: PointerEvent) {
 		const target = event.target;
 
-		if (inline && target instanceof Node && customAnchor?.closest('form')?.contains(target)) {
+		if (inline && target instanceof Node && anchor?.closest('form')?.contains(target)) {
 			event.preventDefault();
 		}
 	}
@@ -400,7 +395,6 @@
 {#if showChip}
 	<div transition:chipTransition class="grid">
 		<button
-			bind:this={chipRef}
 			class={[
 				'justify-self-start flex min-w-0 w-auto items-center gap-1 mt-1.5 py-1 px-2 backdrop-blur-2xl rounded-md',
 				className
@@ -424,11 +418,7 @@
      lined up with the search results, and text sized for a phone -->
 {#snippet picker(inDrawer: boolean)}
 	<!-- inline there is no search field to keep room for, only the rows below the line -->
-	<div
-		class={inDrawer
-			? 'flex flex-col gap-1 px-4'
-			: ['flex flex-col justify-between p-2', !inline && 'min-h-22']}
-	>
+	<div class={inDrawer ? 'flex flex-col gap-1 px-4' : 'flex flex-col gap-1 p-2'}>
 		{#if !inline}
 			<SearchInput
 				bind:ref={searchInputRef}
@@ -454,13 +444,14 @@
 			/>
 		{/if}
 
-		{#if pickerSupported && fileSearchEnabled}
+		<!-- a popover shows only its search field until something is typed; a phone's drawer keeps them -->
+		{#if pickerSupported && fileSearchEnabled && (inDrawer || !!query.trim())}
 			<button
 				class={[
 					'flex cursor-pointer items-center outline-hidden select-none hover:bg-accent hover:text-accent-foreground',
 					inDrawer
 						? 'mt-1 gap-2 rounded-lg px-2 py-2.5 text-body'
-						: '-mt-1 gap-2 rounded-sm px-2 py-1.5 text-body-sm'
+						: 'gap-2 rounded-sm px-2 py-1.5 text-body-sm'
 				]}
 				onclick={browseNative}
 				type="button"
@@ -471,7 +462,7 @@
 			</button>
 		{/if}
 
-		{#if directory}
+		{#if directory && (inDrawer || !!query.trim())}
 			<button
 				class={[
 					'flex cursor-pointer items-center outline-hidden select-none hover:bg-accent hover:text-accent-foreground',
@@ -511,7 +502,8 @@
 	</div>
 {/snippet}
 
-<!-- a phone picks in a drawer from the screen's bottom; elsewhere a popover above the form -->
+<!-- a phone picks in a drawer from the screen's bottom; elsewhere a panel under the chat form
+     and as wide as it, above it where there is no room -->
 {#if deviceStore.isMobile}
 	<Drawer.Root onOpenChange={handleOpenChange} open={isOpen}>
 		<Drawer.Content class="gap-0" onkeydown={handlePickerKeydown}>
@@ -543,18 +535,15 @@
 		     pull it into the list as the + menu closes -->
 		<Popover.Content
 			align="start"
-			class={[
-				inline ? CHAT_FORM_PATH_PICKER_WIDTH_CLASS : CHAT_FORM_PATH_PICKER_CHIP_WIDTH_CLASS,
-				'rounded-xl p-0'
-			]}
-			customAnchor={inline ? customAnchor : (chipRef ?? customAnchor)}
+			class="max-h-(--bits-popover-content-available-height) w-(--bits-popover-anchor-width) overflow-y-auto rounded-xl p-0"
+			customAnchor={anchor}
 			onCloseAutoFocus={(event) => event.preventDefault()}
 			onInteractOutside={handleInteractOutside}
 			onOpenAutoFocus={(event) => event.preventDefault()}
 			onkeydown={handlePickerKeydown}
 			preventScroll={false}
-			side="top"
-			sideOffset={inline ? INLINE_SIDE_OFFSET : CHIP_SIDE_OFFSET}
+			side="bottom"
+			sideOffset={PANEL_SIDE_OFFSET}
 			trapFocus={!inline}
 		>
 			{@render picker(false)}

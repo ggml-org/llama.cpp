@@ -98,12 +98,15 @@
 			{@render dial('sm')}
 		</Popover.Trigger>
 
+		<!-- under the dial, and above it where the form sits at the screen's bottom, as the model and
+		     permission menus do; the dial ends the chip row, so the panel hangs from its right edge -->
 		<!-- bits-ui sets aria-haspopup="dialog" on the trigger but gives the content no role -->
 		<Popover.Content
+			align="end"
 			aria-label="Context"
 			class="w-64 rounded-xl p-1.5 text-body-sm"
 			role="dialog"
-			side="top"
+			side="bottom"
 			sideOffset={8}
 		>
 			<ContextGaugePanel />
