@@ -216,6 +216,49 @@ static bool can_elide_node(const Graph & graph, const GraphNode & node, const st
            can_elide_zero_output_node(graph, node, covered_nodes);
 }
 
+// A CONT of a value that already carries the copy's layout is a byte-identical duplicate: the copy writes the same
+// bytes, in the same order, into a fresh transient, so every reader of the copy would read the same values out of the
+// source. Hand the readers the source value (a storage alias) and drop the node, which removes a dispatch and the
+// barrier that separated the copy from its readers. A dimension of extent 1 has no layout - its stride is never read -
+// so a stride that differs only there still addresses the same elements; that is the case for most of ZAYA's decode
+// copies ("QK_dw-0 (view) (permuted) (cont)" is [128,1,1,10] off a wide plane stride, and the deepstack-style
+// [n,1,1,1] copies that carry a parent row stride). Copies whose addressed order really differs (a strided view's
+// true densify, e.g. the interleaved SSM conv state) are left to the strided-source kernel, and a layout view of the
+// copy's output (RESHAPE / VIEW / PERMUTE / TRANSPOSE) records its storage when the graph is imported, so re-pointing
+// the copy's value would leave that view on storage nothing writes: those chains keep their copy.
+static bool elide_identity_cont_node(Graph & graph, const GraphNode & node, const std::vector<bool> & covered_nodes) {
+    if (node.op != GGML_OP_CONT || node.inputs.size() != 1) {
+        return false;
+    }
+    const Value * source = graph.values().find(node.inputs[0]);
+    const Value * output = graph.values().find(node.output);
+    if (source == nullptr || output == nullptr || output->kind != ValueKind::Transient ||
+        source->type != output->type || source->element_count != output->element_count ||
+        source->byte_count < output->byte_count) {
+        return false;
+    }
+    for (int i = 0; i < GGML_MAX_DIMS; ++i) {
+        if (source->ne[i] != output->ne[i]) {
+            return false;
+        }
+        if (source->ne[i] > 1 && source->nb[i] != output->nb[i]) {
+            return false;
+        }
+    }
+    if (source->storage == output->storage) {
+        return true;
+    }
+    if (!value_is_available(graph, node.inputs[0], covered_nodes)) {
+        return false;
+    }
+    for (const GraphNode * consumer : graph.index().consumers(node.output)) {
+        if (consumer != nullptr && is_layout_alias_op(consumer->op)) {
+            return false;
+        }
+    }
+    return graph.values().alias_storage(node.output, node.inputs[0], true).success();
+}
+
 static bool apply_value_aliases(Graph & graph, const DispatchMatch & match, Status & status) {
     for (const DispatchValueAliasRequest & alias : match.value_aliases) {
         Status alias_status = graph.values().alias_storage(alias.target_value, alias.source_value);
@@ -281,6 +324,10 @@ bool DispatchScheduler::schedule_graph(Graph &                       graph,
             continue;
         }
         if (can_elide_zero_output_node(graph, *node, covered_nodes)) {
+            covered_nodes[i] = true;
+            continue;
+        }
+        if (elide_identity_cont_node(graph, *node, covered_nodes)) {
             covered_nodes[i] = true;
             continue;
         }

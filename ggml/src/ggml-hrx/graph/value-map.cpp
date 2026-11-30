@@ -213,7 +213,7 @@ std::vector<ValueId> ValueMap::external_value_ids() const {
     return ids;
 }
 
-Status ValueMap::alias_storage(ValueId target, ValueId source) {
+Status ValueMap::alias_storage(ValueId target, ValueId source, bool ignore_unit_dim_strides) {
     Status status;
     if (target.value < 0 || static_cast<size_t>(target.value) >= values_.size()) {
         status.log("value alias target %d does not exist", target.value);
@@ -237,14 +237,29 @@ Status ValueMap::alias_storage(ValueId target, ValueId source) {
         status.log("value alias target %d is not transient", target.value);
         return status;
     }
-    if (target_value.type != source_value.type || target_value.byte_count != source_value.byte_count ||
-        target_value.element_count != source_value.element_count ||
-        target_value.contiguous != source_value.contiguous) {
+    // byte_count and contiguous are layout products: with the unit-dimension strides ignored below, the two values
+    // address exactly the same elements and only the (never-read) strides of extent-1 dimensions differ, which also
+    // moves the product of the strides. The element counts and the extent of every dimension still have to agree.
+    const bool layout_matches = ignore_unit_dim_strides
+                                    ? target_value.type == source_value.type &&
+                                          target_value.element_count == source_value.element_count
+                                    : target_value.type == source_value.type &&
+                                          target_value.byte_count == source_value.byte_count &&
+                                          target_value.element_count == source_value.element_count &&
+                                          target_value.contiguous == source_value.contiguous;
+    if (!layout_matches) {
         status.log("value alias target %d is incompatible with source %d", target.value, source.value);
         return status;
     }
     for (int i = 0; i < GGML_MAX_DIMS; ++i) {
-        if (target_value.ne[i] != source_value.ne[i] || target_value.nb[i] != source_value.nb[i]) {
+        if (target_value.ne[i] != source_value.ne[i]) {
+            status.log("value alias target %d has a different layout than source %d", target.value, source.value);
+            return status;
+        }
+        if (ignore_unit_dim_strides && target_value.ne[i] <= 1) {
+            continue;
+        }
+        if (target_value.nb[i] != source_value.nb[i]) {
             status.log("value alias target %d has a different layout than source %d", target.value, source.value);
             return status;
         }

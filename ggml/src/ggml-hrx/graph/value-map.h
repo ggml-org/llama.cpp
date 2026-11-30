@@ -123,7 +123,10 @@ class ValueMap {
     bool                              bind_buffer(ValueId id, ValueBufferBinding binding);
     std::optional<ValueBufferBinding> resolve_buffer_binding(ValueId id) const;
     std::vector<ValueId>              external_value_ids() const;
-    Status                            alias_storage(ValueId target, ValueId source);
+    // ignore_unit_dim_strides: a dimension of extent 1 has no layout (its stride is never read), so a target and a
+    // source whose strides differ only there still address the same elements in the same order. The copy of such a
+    // source is byte-identical to it, and the eliding match in dispatch-scheduler.cpp relies on that.
+    Status alias_storage(ValueId target, ValueId source, bool ignore_unit_dim_strides = false);
     ValueId                           storage_root(ValueId id) const;
     bool                              same_storage(ValueId lhs, ValueId rhs) const;
 
