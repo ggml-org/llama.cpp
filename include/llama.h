@@ -1151,10 +1151,10 @@ extern "C" {
     // TODO: deprecate in favor of llama_get_logits_ith() (ref: https://github.com/ggml-org/llama.cpp/pull/14853#issuecomment-3113143522)
     LLAMA_API float * llama_get_logits(struct llama_context * ctx);
 
-    // Logits for the ith token. For positive indices, Equivalent to:
+    // Pre-sampling logits for the ith token, also when a backend sampler ran. For positive indices, Equivalent to:
     // llama_get_logits(ctx) + ctx->output_ids[i]*n_vocab
     // Negative indices can be used to access logits in reverse order, -1 is the last logit.
-    // returns NULL for invalid ids.
+    // returns NULL for invalid ids, and may return NULL for a backend-sampled row not read before a later llama_set_sampler() call.
     LLAMA_API float * llama_get_logits_ith(struct llama_context * ctx, int32_t i);
 
     // Get all output token embeddings.
@@ -1258,10 +1258,6 @@ extern "C" {
     // Returns NULL if no candidates were sampled.
     LLAMA_API llama_token * llama_get_sampled_candidates_ith      (struct llama_context * ctx, int32_t i);
     LLAMA_API uint32_t      llama_get_sampled_candidates_count_ith(struct llama_context * ctx, int32_t i);
-
-    // Full-vocabulary logits for the ith token, also when a backend sampler ran for it. Valid until the next decode.
-    // Returns NULL for invalid ids, and may return NULL for a backend-sampled row not read before a later llama_set_sampler() call.
-    LLAMA_API float * llama_get_raw_logits_ith(struct llama_context * ctx, int32_t i);
 
     //
     // Vocab

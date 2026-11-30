@@ -1826,11 +1826,14 @@ static void test_multi_output_multi_sequence_dist(const test_params & params) {
         const uint32_t n_logits = llama_get_sampled_logits_count_ith(test_ctx.ctx.get(), i);
         const uint32_t n_probs = llama_get_sampled_probs_count_ith(test_ctx.ctx.get(), i);
         const float * reference_logits = llama_get_logits_ith(reference_ctx.ctx.get(), i);
+        // the pre-sampling logits, also for a backend-sampled output
+        const float * logits = llama_get_logits_ith(test_ctx.ctx.get(), i);
 
         GGML_ASSERT(backend_token >= 0 && backend_token < n_vocab);
         GGML_ASSERT(sampled_logits != nullptr);
         GGML_ASSERT(sampled_probs != nullptr);
         GGML_ASSERT(reference_logits != nullptr);
+        GGML_ASSERT(logits != nullptr);
         GGML_ASSERT(n_logits == (uint32_t) n_vocab);
         GGML_ASSERT(n_probs == (uint32_t) n_vocab);
 
@@ -1840,6 +1843,7 @@ static void test_multi_output_multi_sequence_dist(const test_params & params) {
             const float expected_logit = reference_logits[token] / temp;
             const float tolerance = 1e-4f * std::max(1.0f, std::fabs(expected_logit));
             GGML_ASSERT(std::fabs(sampled_logits[token] - expected_logit) <= tolerance);
+            GGML_ASSERT(std::fabs(logits[token] - reference_logits[token]) <= tolerance * temp);
             GGML_ASSERT(std::isfinite(sampled_probs[token]));
             GGML_ASSERT(sampled_probs[token] >= 0.0f);
 
@@ -2140,7 +2144,7 @@ static bool is_digits(const std::string & s) {
 
 // greedy over the full logits: no token the digits grammar allows scores higher than the sampled one
 static void check_digits_greedy(const test_context & test_ctx, int32_t idx, llama_token token) {
-    const float * logits = llama_get_raw_logits_ith(test_ctx.ctx.get(), idx);
+    const float * logits = llama_get_logits_ith(test_ctx.ctx.get(), idx);
     GGML_ASSERT(logits != nullptr);
     for (llama_token t = 0; t < test_ctx.n_vocab; ++t) {
         if (is_digits(test_ctx.token_to_piece(t, false))) {
