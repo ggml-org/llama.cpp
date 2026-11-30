@@ -116,6 +116,7 @@ extern "C" {
 
     // model file types
     enum llama_ftype {
+        LLAMA_FTYPE_UNKNOWN              = -1, // never in a file; mirrors enum ggml_ftype
         LLAMA_FTYPE_ALL_F32              = 0,
         LLAMA_FTYPE_MOSTLY_F16           = 1,  // except 1d tensors
         LLAMA_FTYPE_MOSTLY_Q4_0          = 2,  // except 1d tensors

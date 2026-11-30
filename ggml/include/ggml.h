@@ -459,37 +459,58 @@ extern "C" {
     };
 
     // model file types
+    //
+    // These values are general.file_type in a GGUF file, and a file writes the llama_ftype of the
+    // quantization (include/llama.h, llama-quant.cpp, gguf-py/gguf/constants.py LlamaFileType). This
+    // enum is the ggml-side spelling of the same numbers and it is kept IDENTICAL to llama_ftype on
+    // purpose: it used to carry its own older numbering (MXFP4 = 25, NVFP4 = 26, no TQ1_0/TQ2_0, one
+    // Q3_K instead of the three), so ggml_ftype_to_ggml_type((enum ggml_ftype) file_type) -- the way a
+    // caller decodes a real file_type -- returned IQ4_NL for an MXFP4 file and assorted values for the
+    // rest, and 39 (NVFP4) was not a case at all. The engine's tests/ftype_enum_agree_test.py parses
+    // this enum, include/llama.h and gguf-py/gguf/constants.py and fails if they drift apart again.
     enum ggml_ftype {
         GGML_FTYPE_UNKNOWN        = -1,
         GGML_FTYPE_ALL_F32        = 0,
         GGML_FTYPE_MOSTLY_F16     = 1,  // except 1d tensors
         GGML_FTYPE_MOSTLY_Q4_0    = 2,  // except 1d tensors
         GGML_FTYPE_MOSTLY_Q4_1    = 3,  // except 1d tensors
-        GGML_FTYPE_MOSTLY_Q4_1_SOME_F16 = 4, // tok_embeddings.weight and output.weight are F16
+        // GGML_FTYPE_MOSTLY_Q4_1_SOME_F16 = 4, // retired with include/llama.h: nothing writes it
         GGML_FTYPE_MOSTLY_Q8_0    = 7,  // except 1d tensors
         GGML_FTYPE_MOSTLY_Q5_0    = 8,  // except 1d tensors
         GGML_FTYPE_MOSTLY_Q5_1    = 9,  // except 1d tensors
         GGML_FTYPE_MOSTLY_Q2_K    = 10, // except 1d tensors
-        GGML_FTYPE_MOSTLY_Q3_K    = 11, // except 1d tensors
-        GGML_FTYPE_MOSTLY_Q4_K    = 12, // except 1d tensors
-        GGML_FTYPE_MOSTLY_Q5_K    = 13, // except 1d tensors
-        GGML_FTYPE_MOSTLY_Q6_K    = 14, // except 1d tensors
-        GGML_FTYPE_MOSTLY_IQ2_XXS = 15, // except 1d tensors
-        GGML_FTYPE_MOSTLY_IQ2_XS  = 16, // except 1d tensors
-        GGML_FTYPE_MOSTLY_IQ3_XXS = 17, // except 1d tensors
-        GGML_FTYPE_MOSTLY_IQ1_S   = 18, // except 1d tensors
-        GGML_FTYPE_MOSTLY_IQ4_NL  = 19, // except 1d tensors
-        GGML_FTYPE_MOSTLY_IQ3_S   = 20, // except 1d tensors
-        GGML_FTYPE_MOSTLY_IQ2_S   = 21, // except 1d tensors
-        GGML_FTYPE_MOSTLY_IQ4_XS  = 22, // except 1d tensors
-        GGML_FTYPE_MOSTLY_IQ1_M   = 23, // except 1d tensors
-        GGML_FTYPE_MOSTLY_BF16    = 24, // except 1d tensors
-        GGML_FTYPE_MOSTLY_MXFP4   = 25, // except 1d tensors
-        GGML_FTYPE_MOSTLY_NVFP4   = 26, // except 1d tensors
-        GGML_FTYPE_MOSTLY_Q1_0    = 27, // except 1d tensors
-        GGML_FTYPE_MOSTLY_Q2_0    = 28, // except 1d tensors
-        GGML_FTYPE_MOSTLY_PQ2_0   = 128, // except 1d tensors (PrismML)
-        GGML_FTYPE_MOSTLY_PTQ1_0  = 129, // except 1d tensors (PrismML)
+        GGML_FTYPE_MOSTLY_Q3_K_S  = 11, // except 1d tensors
+        GGML_FTYPE_MOSTLY_Q3_K_M  = 12, // except 1d tensors
+        GGML_FTYPE_MOSTLY_Q3_K_L  = 13, // except 1d tensors
+        GGML_FTYPE_MOSTLY_Q4_K_S  = 14, // except 1d tensors
+        GGML_FTYPE_MOSTLY_Q4_K_M  = 15, // except 1d tensors
+        GGML_FTYPE_MOSTLY_Q5_K_S  = 16, // except 1d tensors
+        GGML_FTYPE_MOSTLY_Q5_K_M  = 17, // except 1d tensors
+        GGML_FTYPE_MOSTLY_Q6_K    = 18, // except 1d tensors
+        GGML_FTYPE_MOSTLY_IQ2_XXS = 19, // except 1d tensors
+        GGML_FTYPE_MOSTLY_IQ2_XS  = 20, // except 1d tensors
+        GGML_FTYPE_MOSTLY_Q2_K_S  = 21, // except 1d tensors
+        GGML_FTYPE_MOSTLY_IQ3_XS  = 22, // except 1d tensors
+        GGML_FTYPE_MOSTLY_IQ3_XXS = 23, // except 1d tensors
+        GGML_FTYPE_MOSTLY_IQ1_S   = 24, // except 1d tensors
+        GGML_FTYPE_MOSTLY_IQ4_NL  = 25, // except 1d tensors
+        GGML_FTYPE_MOSTLY_IQ3_S   = 26, // except 1d tensors
+        GGML_FTYPE_MOSTLY_IQ3_M   = 27, // except 1d tensors
+        GGML_FTYPE_MOSTLY_IQ2_S   = 28, // except 1d tensors
+        GGML_FTYPE_MOSTLY_IQ2_M   = 29, // except 1d tensors
+        GGML_FTYPE_MOSTLY_IQ4_XS  = 30, // except 1d tensors
+        GGML_FTYPE_MOSTLY_IQ1_M   = 31, // except 1d tensors
+        GGML_FTYPE_MOSTLY_BF16    = 32, // except 1d tensors
+        GGML_FTYPE_MOSTLY_TQ1_0   = 36, // except 1d tensors
+        GGML_FTYPE_MOSTLY_TQ2_0   = 37, // except 1d tensors
+        GGML_FTYPE_MOSTLY_MXFP4_MOE = 38, // except 1d tensors
+        GGML_FTYPE_MOSTLY_NVFP4   = 39, // except 1d tensors
+        GGML_FTYPE_MOSTLY_Q1_0    = 40, // except 1d tensors
+        GGML_FTYPE_MOSTLY_Q2_0    = 41, // except 1d tensors
+        GGML_FTYPE_MOSTLY_PQ2_0   = 141, // except 1d tensors (PrismML)
+        GGML_FTYPE_MOSTLY_PQ2_0_LEGACY = 142, // the same, as older PrismML files mark it
+        GGML_FTYPE_MOSTLY_PTQ1_0  = 143, // except 1d tensors (PrismML)
+        GGML_FTYPE_GUESSED        = 1024, // not specified in the model file
     };
 
     // available tensor operations:

@@ -6841,8 +6841,14 @@ class ExpertGatingFuncType(IntEnum):
 
 
 # from llama_ftype in llama.h
-# ALL VALUES SHOULD BE THE SAME HERE AS THEY ARE OVER THERE.
+# ALL VALUES SHOULD BE THE SAME HERE AS THEY ARE OVER THERE -- and as they are in `enum ggml_ftype`
+# (ggml/include/ggml.h), which is the same numbering on purpose: general.file_type in a GGUF file is
+# one of these numbers, and ggml_ftype_to_ggml_type() is how C decodes it. They disagreed (ggml had
+# MXFP4 = 25 / NVFP4 = 26 and one Q3_K, python had MXFP4_MOE = 38 / NVFP4 = 39), so a file this module
+# wrote as NVFP4 decoded as another quantization entirely. The engine's tests/ftype_enum_agree_test.py
+# parses all three and fails on drift; it is the reason this comment is allowed to say "should".
 class LlamaFileType(IntEnum):
+    UNKNOWN              = -1  # not a value in a file, the "we could not tell" sentinel
     ALL_F32              = 0
     MOSTLY_F16           = 1   # except 1d tensors
     MOSTLY_Q4_0          = 2   # except 1d tensors
@@ -6886,6 +6892,7 @@ class LlamaFileType(IntEnum):
     MOSTLY_Q1_0          = 40  # except 1d tensors
     MOSTLY_Q2_0          = 41  # except 1d tensors
     MOSTLY_PQ2_0         = 141  # except 1d tensors (PrismML)
+    MOSTLY_PQ2_0_LEGACY  = 142  # the same, as older PrismML files mark it
     MOSTLY_PTQ1_0        = 143  # except 1d tensors (PrismML)
 
     GUESSED              = 1024  # not specified in the model file
