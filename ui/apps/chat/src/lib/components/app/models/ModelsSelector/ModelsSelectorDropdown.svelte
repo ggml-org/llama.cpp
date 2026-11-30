@@ -233,8 +233,9 @@ manager's other entry points -->
 	{#if showReasoning}
 		<ModelsSelectorReasoning />
 	{:else}
-		<DropdownMenu.Group class="px-2">
-			<DropdownMenu.Item class="gap-2" onSelect={handleManageModels}>
+		<!-- the same inset and padding as the rows above, so the foot reads as part of the list -->
+		<DropdownMenu.Group class="px-1.5">
+			<DropdownMenu.Item class="gap-2 p-2" onSelect={handleManageModels}>
 				<MODEL_ICON class="size-icon-md shrink-0 text-muted-foreground" />
 
 				Manage models
