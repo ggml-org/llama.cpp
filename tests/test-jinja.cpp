@@ -670,6 +670,24 @@ static void test_expressions(testing & t) {
         "fedc"
     );
 
+    test_template(t, "string index negative",
+        "{{ 'abc'[-1] }}{{ 'abc'[-2] }}{{ 'abc'[-3] }}",
+        json::object(),
+        "cba"
+    );
+
+    test_template(t, "string index negative out of range",
+        "{{ 'abc'[-4] is undefined }}{{ 'abc'[3] is undefined }}",
+        json::object(),
+        "TrueTrue"
+    );
+
+    test_template(t, "string index negative on multipart string",
+        "{% set s = a + 'bc' %}{{ s[-1] }}{{ s[-3] }}",
+        {{"a", "a"}},
+        "ca"
+    );
+
     test_template(t, "string slice negative start, stop and step",
         "{{ 'abcdef'[-1:-5:-1] }}",
         json::object(),
