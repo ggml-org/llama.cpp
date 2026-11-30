@@ -1175,7 +1175,7 @@ static std::vector<size_t> unicode_regex_split_custom_afmoe(const std::string & 
 }
 
 // \p{N}{1,3}: digit runs in groups of 3 from the left, other text stays one chunk
-// shared by the flint, deepseek3, hunyuan-dense, joyai, hy-v4, spark2_5 and youtu pre-tokenizers
+// shared by the flint, jais2, deepseek3, hunyuan-dense, joyai, hy-v4, spark2_5, gpt4o, minimax_m2, granite_emb_multi, tiny_aya, minicpm5 and zonos3 pre-tokenizers
 static std::vector<size_t> unicode_regex_split_custom_digits(const std::string & text, const std::vector<size_t> & offsets) {
     std::vector<size_t> bpe_offsets;
     bpe_offsets.reserve(offsets.size());
@@ -1259,7 +1259,7 @@ static std::vector<size_t> unicode_regex_split_custom_digit(const std::string & 
 }
 
 // \p{N}+: whole digit runs
-// shared by deepseek-llm, superbpe, minicpm5
+// shared by deepseek-llm, superbpe, minicpm5 and the default BPE pre-tokenizer
 static std::vector<size_t> unicode_regex_split_custom_digit_run(const std::string & text, const std::vector<size_t> & offsets) {
     std::vector<size_t> bpe_offsets;
     bpe_offsets.reserve(offsets.size());
@@ -1300,7 +1300,8 @@ static std::vector<size_t> unicode_regex_split_custom_digit_run(const std::strin
     return bpe_offsets;
 }
 
-// CJK runs: Hiragana, Katakana and CJK unified ideographs ranges; same shared pre-tokenizers as digits
+// CJK runs: Hiragana, Katakana and CJK unified ideographs ranges
+// shared by the flint, deepseek3, hunyuan-dense, joyai, hy-v4 and spark2_5 pre-tokenizers
 static std::vector<size_t> unicode_regex_split_custom_cjk(const std::string & text, const std::vector<size_t> & offsets) {
     std::vector<size_t> bpe_offsets;
     bpe_offsets.reserve(offsets.size());
