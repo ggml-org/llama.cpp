@@ -6,6 +6,7 @@
 #include "arg.h"
 #include "common.h"
 #include "download.h"
+#include "hf-cache.h"
 #include "hf_plan.h"
 #include "http.h"
 #include "log.h"
@@ -462,27 +463,36 @@ static void test_hf_plan_task() {
     g_repos.clear();
     g_repos["test/task"] = { "model-Q4_0.gguf" };
 
-    const auto plan = common_download_get_hf_plan(model_ref("test/task:Q4_0"), {});
-    const auto & file = plan.primary;
+    const auto result = hf_plan::get_plan(model_ref("test/task:Q4_0"), {});
+    const auto & file = result.plan.primary;
+
+    // the neutral plan is a field-by-field projection of the HF listing
+    const auto hf_files_list = hf_cache::get_repo_files("test/task", "");
+    REQUIRE(hf_files_list.size() == 1);
+    const auto & hf_file = hf_files_list.front();
+    REQUIRE(file.path       == hf_file.path);
+    REQUIRE(file.url        == hf_file.url);
+    REQUIRE(file.local_path == hf_file.local_path);
+    REQUIRE(file.final_path == hf_file.final_path);
 
     const common_download_opts opts;
-    const auto task = hf_plan::make_task(file, opts);
+    const auto task = hf_plan::make_task(result.context, file, opts);
 
     REQUIRE(task.url == file.url);
     REQUIRE(task.local_path == file.local_path);
     REQUIRE(task.skip_etag);
-    REQUIRE(task.lock_path == hf_cache::get_lock_path(file.repo_id, file.oid));
+    REQUIRE(task.lock_path == hf_cache::get_lock_path(hf_file.repo_id, hf_file.oid));
     REQUIRE(task.alt_path == file.final_path);
 
     common_download_task url_task;
     REQUIRE(!url_task.skip_etag);
 
     cache_put("test/task", "model-Q4_0.gguf");
-    REQUIRE(hf_plan::finalize(file) == file.final_path);
+    REQUIRE(hf_plan::finalize(result.context, file) == file.final_path);
 
     bool cancelled = true;
     const std::function<bool()> keep_waiting = [&cancelled]() { return !cancelled; };
-    REQUIRE(hf_plan::finalize(file, keep_waiting) == file.final_path);
+    REQUIRE(hf_plan::finalize(result.context, file, keep_waiting) == file.final_path);
 
     fs::remove_all(cache_dir / "models--test--task");
     g_repos.clear();

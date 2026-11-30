@@ -593,11 +593,11 @@ gguf_split_info get_gguf_split_info(const std::string & path) {
 }
 
 static const std::vector<common_download_sidecar> sidecars = {
-    { "mmproj", "mmproj",  false, &common_download_opts::download_mmproj, &common_download_hf_plan::mmproj },
-    { "mtp",    "mtp-",    true,  &common_download_opts::download_mtp,    &common_download_hf_plan::mtp    },
-    { "dflash", "dflash-", true,  &common_download_opts::download_dflash, &common_download_hf_plan::dflash },
-    { "eagle3", "eagle3-", true,  &common_download_opts::download_eagle3, &common_download_hf_plan::eagle3 },
-    { "dspark", "dspark-", true,  &common_download_opts::download_dspark, &common_download_hf_plan::dspark },
+    { "mmproj", "mmproj",  false, &common_download_opts::download_mmproj, &common_model_plan::mmproj },
+    { "mtp",    "mtp-",    true,  &common_download_opts::download_mtp,    &common_model_plan::mtp    },
+    { "dflash", "dflash-", true,  &common_download_opts::download_dflash, &common_model_plan::dflash },
+    { "eagle3", "eagle3-", true,  &common_download_opts::download_eagle3, &common_model_plan::eagle3 },
+    { "dspark", "dspark-", true,  &common_download_opts::download_dspark, &common_model_plan::dspark },
 };
 
 const std::vector<common_download_sidecar> & common_download_sidecars() {
@@ -614,7 +614,7 @@ bool common_download_opts_add_sidecar(common_download_opts & opts, const std::st
     return false;
 }
 
-std::vector<std::string> common_download_plan_sidecars(const common_download_hf_plan & plan) {
+std::vector<std::string> common_download_plan_sidecars(const common_model_plan & plan) {
     std::vector<std::string> out;
     for (const auto & s : sidecars) {
         if (!(plan.*s.file).path.empty()) {
@@ -624,11 +624,11 @@ std::vector<std::string> common_download_plan_sidecars(const common_download_hf_
     return out;
 }
 
-std::vector<common_download_partial> common_download_plan_partials(const common_download_hf_plan & plan) {
+std::vector<common_download_partial> common_download_plan_partials(const common_model_plan & plan) {
     std::vector<common_download_partial> out;
 
     // a file in the cache resolves to its snapshot entry, a file still to download to its blob
-    auto add = [&](const std::string & kind, const hf_cache::hf_file & f) {
+    auto add = [&](const std::string & kind, const common_model_file & f) {
         if (!f.local_path.empty() && f.local_path != f.final_path) {
             out.push_back({ kind, f.local_path + PARTIAL_SUFFIX });
         }
@@ -707,8 +707,8 @@ hf_cache::hf_file find_best_model(const hf_cache::hf_files & files,
     return {};
 }
 
-common_download_hf_plan common_download_get_hf_plan(const common_params_model & model, const common_download_opts & opts) {
-    return hf_plan::get_plan(model, opts);
+common_model_plan common_download_get_hf_plan(const common_params_model & model, const common_download_opts & opts) {
+    return hf_plan::get_plan(model, opts).plan;
 }
 
 void common_download_run_tasks(const std::vector<common_download_task> & tasks) {

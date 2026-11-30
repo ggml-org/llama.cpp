@@ -346,8 +346,8 @@ static bool spec_types_is_default(const common_params & params) {
 }
 
 common_models_handler common_models_handler_init(const common_params & params, llama_example curr_ex) {
-    common_download_hf_plan plan;
-    common_download_hf_plan plan_spec;
+    hf_plan::hf_plan_result plan;
+    hf_plan::hf_plan_result plan_spec;
     common_download_opts opts;
 
     const bool spec_type_draft_mtp = std::find(params.speculative.types.begin(),
@@ -396,7 +396,7 @@ common_models_handler common_models_handler_init(const common_params & params, l
                         && params.mmproj.path.empty() && params.mmproj.url.empty();
 
     if (!params.model.hf_repo.empty()) {
-        plan = common_download_get_hf_plan(params.model, opts);
+        plan = hf_plan::get_plan(params.model, opts);
     }
 
     if (!params.speculative.draft.mparams.hf_repo.empty()) {
@@ -408,14 +408,14 @@ common_models_handler common_models_handler_init(const common_params & params, l
             opts_spec.download_eagle3 = true;
             opts_spec.download_dspark = true;
         }
-        plan_spec = common_download_get_hf_plan(params.speculative.draft.mparams, opts_spec);
+        plan_spec = hf_plan::get_plan(params.speculative.draft.mparams, opts_spec);
     }
 
     return common_models_handler{plan, plan_spec, opts};
 }
 
 bool common_models_handler_is_preset_repo(const common_models_handler & handler) {
-    return !handler.plan.preset.url.empty();
+    return !handler.plan.plan.preset.url.empty();
 }
 
 static common_download_opts download_opts_for_url(const common_download_opts & opts, const std::string & url) {
@@ -478,16 +478,18 @@ static std::vector<common_download_task> build_url_tasks(const common_params_mod
 void common_models_handler_apply(common_models_handler & handler, common_params & params, common_download_callback * callback) {
     std::vector<common_download_task> tasks;
 
-    auto & plan      = handler.plan;
-    auto & plan_spec = handler.plan_spec;
+    auto & plan          = handler.plan.plan;
+    auto & plan_spec     = handler.plan_spec.plan;
+    auto & plan_ctx      = handler.plan.context;
+    auto & plan_spec_ctx = handler.plan_spec.context;
 
     auto opts = handler.opts; // copy
     opts.callback = callback;
 
     // another process may hold the cache lock during finalization:
     // let the download callback cancel that wait too
-    auto finalize = [callback](const hf_cache::hf_file & f) {
-        return hf_plan::finalize(f, [callback]() {
+    auto finalize = [callback](const hf_plan::hf_plan_context & ctx, const common_model_file & f) {
+        return hf_plan::finalize(ctx, f, [callback]() {
             return !(callback && callback->is_cancelled());
         });
     };
@@ -540,18 +542,16 @@ void common_models_handler_apply(common_models_handler & handler, common_params 
     }
 
     // handle hf_plan tasks
-    auto add_tasks = [&opts, &tasks, &finalize](const hf_cache::hf_files  & model_files,
-                                    const hf_cache::hf_file    & primary,
-                                    common_params_model        & model) {
-        for (size_t i = 0; i < model_files.size(); ++i) {
-            auto & model_file = model_files[i];
-            bool is_primary = (model_file.path == primary.path);
-            tasks.push_back(hf_plan::make_task(model_file, opts, [&, is_primary]() {
+    auto add_tasks = [&opts, &tasks, &finalize](const hf_plan::hf_plan_result & result, common_params_model & model) {
+        for (size_t i = 0; i < result.plan.model_files.size(); ++i) {
+            auto & model_file = result.plan.model_files[i];
+            bool is_primary = (model_file.path == result.plan.primary.path);
+            tasks.push_back(hf_plan::make_task(result.context, model_file, opts, [&, is_primary]() {
                 if (is_primary) {
                     // the primary file is the first split (00001-of), use it as model path
-                    model.path = finalize(model_file);
+                    model.path = finalize(result.context, model_file);
                 } else {
-                    finalize(model_file);
+                    finalize(result.context, model_file);
                 }
             }));
         }
@@ -600,42 +600,42 @@ void common_models_handler_apply(common_models_handler & handler, common_params 
                                     !plan_spec.eagle3.local_path.empty() ||
                                     !plan_spec.dspark.local_path.empty();
     if (!plan_spec.mtp.local_path.empty() && !had_spec_url) {
-        tasks.push_back(hf_plan::make_task(plan_spec.mtp, opts, [&]() {
+        tasks.push_back(hf_plan::make_task(plan_spec_ctx, plan_spec.mtp, opts, [&]() {
             // only use the discovered MTP head when no draft path is set yet
             if (params.speculative.draft.mparams.path.empty()) {
-                params.speculative.draft.mparams.path = finalize(plan_spec.mtp);
+                params.speculative.draft.mparams.path = finalize(plan_spec_ctx, plan_spec.mtp);
             } else {
-                finalize(plan_spec.mtp);
+                finalize(plan_spec_ctx, plan_spec.mtp);
             }
         }));
     }
     if (!plan_spec.dflash.local_path.empty() && !had_spec_url) {
-        tasks.push_back(hf_plan::make_task(plan_spec.dflash, opts, [&]() {
+        tasks.push_back(hf_plan::make_task(plan_spec_ctx, plan_spec.dflash, opts, [&]() {
             // only use the discovered DFlash sidecar when no draft path is set yet
             if (params.speculative.draft.mparams.path.empty()) {
-                params.speculative.draft.mparams.path = finalize(plan_spec.dflash);
+                params.speculative.draft.mparams.path = finalize(plan_spec_ctx, plan_spec.dflash);
             } else {
-                finalize(plan_spec.dflash);
+                finalize(plan_spec_ctx, plan_spec.dflash);
             }
         }));
     }
     if (!plan_spec.eagle3.local_path.empty() && !had_spec_url) {
-        tasks.push_back(hf_plan::make_task(plan_spec.eagle3, opts, [&]() {
+        tasks.push_back(hf_plan::make_task(plan_spec_ctx, plan_spec.eagle3, opts, [&]() {
             // only use the discovered Eagle3 sidecar when no draft path is set yet
             if (params.speculative.draft.mparams.path.empty()) {
-                params.speculative.draft.mparams.path = finalize(plan_spec.eagle3);
+                params.speculative.draft.mparams.path = finalize(plan_spec_ctx, plan_spec.eagle3);
             } else {
-                finalize(plan_spec.eagle3);
+                finalize(plan_spec_ctx, plan_spec.eagle3);
             }
         }));
     }
     if (!plan_spec.dspark.local_path.empty() && !had_spec_url) {
-        tasks.push_back(hf_plan::make_task(plan_spec.dspark, opts, [&]() {
+        tasks.push_back(hf_plan::make_task(plan_spec_ctx, plan_spec.dspark, opts, [&]() {
             // only use the discovered DSpark sidecar when no draft path is set yet
             if (params.speculative.draft.mparams.path.empty()) {
-                params.speculative.draft.mparams.path = finalize(plan_spec.dspark);
+                params.speculative.draft.mparams.path = finalize(plan_spec_ctx, plan_spec.dspark);
             } else {
-                finalize(plan_spec.dspark);
+                finalize(plan_spec_ctx, plan_spec.dspark);
             }
         }));
     }
@@ -647,63 +647,63 @@ void common_models_handler_apply(common_models_handler & handler, common_params 
 
     // handle plan_spec (e.g. --spec-draft-hf)
     if (!plan_spec.model_files.empty() && !had_spec_url && !spec_sidecar_found) {
-        add_tasks(plan_spec.model_files, plan_spec.primary, params.speculative.draft.mparams);
+        add_tasks(handler.plan_spec, params.speculative.draft.mparams);
         had_spec_url = true;
     }
 
     if (!plan.model_files.empty()) {
-        add_tasks(plan.model_files, plan.primary, params.model);
+        add_tasks(handler.plan, params.model);
     }
     if (!plan.mmproj.local_path.empty()) {
-        tasks.push_back(hf_plan::make_task(plan.mmproj, opts, [&]() {
-            params.mmproj.path = finalize(plan.mmproj);
+        tasks.push_back(hf_plan::make_task(plan_ctx, plan.mmproj, opts, [&]() {
+            params.mmproj.path = finalize(plan_ctx, plan.mmproj);
         }));
     }
     if (!plan.mtp.local_path.empty() && !had_spec_url) {
-        tasks.push_back(hf_plan::make_task(plan.mtp, opts, [&]() {
+        tasks.push_back(hf_plan::make_task(plan_ctx, plan.mtp, opts, [&]() {
             // only fall back to the discovered MTP head when no draft was explicitly provided
             if (params.speculative.draft.mparams.empty()) {
-                params.speculative.draft.mparams.path = finalize(plan.mtp);
+                params.speculative.draft.mparams.path = finalize(plan_ctx, plan.mtp);
             } else {
-                finalize(plan.mtp);
+                finalize(plan_ctx, plan.mtp);
             }
         }));
     }
     if (!plan.dflash.local_path.empty() && !had_spec_url) {
-        tasks.push_back(hf_plan::make_task(plan.dflash, opts, [&]() {
+        tasks.push_back(hf_plan::make_task(plan_ctx, plan.dflash, opts, [&]() {
             // only fall back to the discovered DFlash sidecar when no draft was explicitly provided
             if (params.speculative.draft.mparams.empty()) {
-                params.speculative.draft.mparams.path = finalize(plan.dflash);
+                params.speculative.draft.mparams.path = finalize(plan_ctx, plan.dflash);
             } else {
-                finalize(plan.dflash);
+                finalize(plan_ctx, plan.dflash);
             }
         }));
     }
     if (!plan.eagle3.local_path.empty() && !had_spec_url) {
-        tasks.push_back(hf_plan::make_task(plan.eagle3, opts, [&]() {
+        tasks.push_back(hf_plan::make_task(plan_ctx, plan.eagle3, opts, [&]() {
             // only fall back to the discovered Eagle3 sidecar when no draft was explicitly provided
             if (params.speculative.draft.mparams.empty()) {
-                params.speculative.draft.mparams.path = finalize(plan.eagle3);
+                params.speculative.draft.mparams.path = finalize(plan_ctx, plan.eagle3);
             } else {
-                finalize(plan.eagle3);
+                finalize(plan_ctx, plan.eagle3);
             }
         }));
     }
     if (!plan.dspark.local_path.empty() && !had_spec_url) {
-        tasks.push_back(hf_plan::make_task(plan.dspark, opts, [&]() {
+        tasks.push_back(hf_plan::make_task(plan_ctx, plan.dspark, opts, [&]() {
             // only fall back to the discovered DSpark sidecar when no draft was explicitly provided
             if (params.speculative.draft.mparams.empty()) {
-                params.speculative.draft.mparams.path = finalize(plan.dspark);
+                params.speculative.draft.mparams.path = finalize(plan_ctx, plan.dspark);
             } else {
-                finalize(plan.dspark);
+                finalize(plan_ctx, plan.dspark);
             }
         }));
     }
     if (!plan.preset.local_path.empty()) {
-        tasks.push_back(hf_plan::make_task(plan.preset, opts, [&]() {
+        tasks.push_back(hf_plan::make_task(plan_ctx, plan.preset, opts, [&]() {
             // if HF repo is a preset repo, we simply run server in router mode with the preset.ini file
             params.models_preset_hf = params.model.hf_repo; // only for showing a warning
-            params.models_preset    = finalize(plan.preset);
+            params.models_preset    = finalize(plan_ctx, plan.preset);
             // clear the model so the server starts in router mode
             params.model.path.clear();
             params.model.hf_repo.clear();

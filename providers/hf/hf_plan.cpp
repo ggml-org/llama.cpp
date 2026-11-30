@@ -9,10 +9,20 @@
 #include <cmath>
 #include <functional>
 #include <regex>
+#include <utility>
 #include <string>
 #include <vector>
 
 namespace {
+
+common_model_file to_model_file(const hf_cache::hf_file & f) {
+    common_model_file file;
+    file.path       = f.path;
+    file.url        = f.url;
+    file.local_path = f.local_path;
+    file.final_path = f.final_path;
+    return file;
+}
 
 // Q4_0 -> 4, F16 -> 16, NVFP4 -> 4, Q8_K_M -> 8, etc
 int extract_quant_bits(const std::string & filename) {
@@ -123,10 +133,24 @@ void list_available_gguf_files(const hf_cache::hf_files & files) {
 
 namespace hf_plan {
 
-common_download_hf_plan get_plan(
+namespace {
+
+const hf_cache::hf_file * find_context_file(const hf_plan_context & context, const common_model_file & file) {
+    for (const auto & hf : context.files) {
+        if (hf.path == file.path) {
+            return &hf;
+        }
+    }
+    return nullptr;
+}
+
+} // namespace
+
+hf_plan_result get_plan(
     const common_params_model & model,
     const common_download_opts & opts) {
-    common_download_hf_plan plan;
+    hf_plan_result result;
+    common_model_plan & plan = result.plan;
     hf_cache::hf_files all;
 
     auto [repo, tag] = common_download_split_repo_tag(model.hf_repo);
@@ -138,14 +162,16 @@ common_download_hf_plan get_plan(
         all = hf_cache::get_cached_files(repo);
     }
     if (all.empty()) {
-        return plan;
+        return result;
     }
+
+    result.context.files = all;
 
     // if preset.ini exists in the repo root, download only that file
     for (const auto & f : all) {
         if (f.path == "preset.ini") {
-            plan.preset = f;
-            return plan;
+            plan.preset = to_model_file(f);
+            return result;
         }
     }
 
@@ -161,7 +187,7 @@ common_download_hf_plan get_plan(
         if (primary.path.empty()) {
             LOG_ERR("%s: file '%s' not found in repository\n", "common_download_get_hf_plan", model.hf_file.c_str());
             list_available_gguf_files(all);
-            return plan;
+            return result;
         }
     } else {
         primary = find_best_model(all, tag);
@@ -174,13 +200,15 @@ common_download_hf_plan get_plan(
         if (primary.path.empty() && !want_draft) {
             LOG_ERR("%s: no GGUF files found in repository %s\n", "common_download_get_hf_plan", repo.c_str());
             list_available_gguf_files(all);
-            return plan;
+            return result;
         }
     }
 
     if (!primary.path.empty()) {
-        plan.primary = primary;
-        plan.model_files = get_split_files(all, primary);
+        plan.primary = to_model_file(primary);
+        for (const auto & f : get_split_files(all, primary)) {
+            plan.model_files.push_back(to_model_file(f));
+        }
     }
 
     // a draft resolves at the tag, the mmproj pairs with the model
@@ -189,9 +217,9 @@ common_download_hf_plan get_plan(
             continue;
         }
         if (s.draft) {
-            plan.*s.file = find_best_sibling(all, primary.path, s.keyword, tag);
+            plan.*s.file = to_model_file(find_best_sibling(all, primary.path, s.keyword, tag));
         } else if (!primary.path.empty()) {
-            plan.*s.file = find_best_sibling(all, primary.path, s.keyword);
+            plan.*s.file = to_model_file(find_best_sibling(all, primary.path, s.keyword));
         }
     }
 
@@ -205,28 +233,39 @@ common_download_hf_plan get_plan(
         list_available_gguf_files(all);
     }
 
-    return plan;
+    return result;
 }
 
 common_download_task make_task(
-    const hf_cache::hf_file & file,
+    const hf_plan_context & context,
+    const common_model_file & file,
     const common_download_opts & opts,
     std::function<void()> on_done) {
     common_download_task task;
     task.opts       = opts;
-    task.url        = file.url;
-    task.local_path = file.local_path;
     task.on_done    = std::move(on_done);
     task.skip_etag  = true;
-    task.lock_path  = hf_cache::get_lock_path(file.repo_id, file.oid);
-    task.alt_path   = file.final_path;
+    if (const auto * hf = find_context_file(context, file)) {
+        task.url        = hf->url;
+        task.local_path = hf->local_path;
+        task.lock_path  = hf_cache::get_lock_path(hf->repo_id, hf->oid);
+        task.alt_path   = hf->final_path;
+    } else {
+        task.url        = file.url;
+        task.local_path = file.local_path;
+        task.alt_path   = file.final_path;
+    }
     return task;
 }
 
 std::string finalize(
-    const hf_cache::hf_file & file,
+    const hf_plan_context & context,
+    const common_model_file & file,
     const std::function<bool()> & keep_waiting) {
-    return hf_cache::finalize_file(file, keep_waiting);
+    if (const auto * hf = find_context_file(context, file)) {
+        return hf_cache::finalize_file(*hf, keep_waiting);
+    }
+    return file.final_path;
 }
 
 } // namespace hf_plan
