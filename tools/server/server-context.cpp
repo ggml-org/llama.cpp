@@ -4,6 +4,7 @@
 #include "base64.hpp"
 #include "server-chat.h"
 #include "server-common.h"
+#include "server-connect.h"
 #include "server-decision.h"
 #include "server-http.h"
 #include "server-task.h"
@@ -5685,7 +5686,9 @@ static json get_res_props(const server_context_meta & meta, const common_params 
         { "ui_agent",                    params.ui_agent },
     };
 
-    if (!params.server_connect_code.empty()) {
+    // the share code is a credential and /props answers unauthenticated callers when no key is set,
+    // so only publish it while an API key guards this endpoint (GET /connect is the dedicated route)
+    if (server_connect::serves_code(params)) {
         props["connect_code"] = params.server_connect_code;
     }
     if (!meta.tts_voices.empty()) {

@@ -1055,6 +1055,30 @@ To use this endpoint with POST method, you need to start server with `--props`
 
 - None yet
 
+### GET `/connect`: Get the llama-connect share code.
+
+Only available with `--connect`. A remote browser enters this code to reach the server over the peer-to-peer
+tunnel, so it is a credential: like the rest of the API it is only served to a request carrying `--api-key`,
+and the answer is marked `Cache-Control: no-store`. Without an API key the request cannot be authenticated at
+all, so the endpoint answers `403` and the code stays where it is logged when llama-connect starts. For the
+same reason, `GET /props` only includes `connect_code` while an API key is set.
+
+*Options:*
+
+- None
+
+**Response format**
+
+```json
+{
+  "code": "VAUy6njAPBD7S9s5CybcwnhCfr28D3e8vk3QZT4X",
+  "code_formatted": "VAUy6njA PBD7S9s5 CybcwnhC fr28D3e8 vk3QZT4X"
+}
+```
+
+`code` is the bare code, ready to be drawn as a QR code; `code_formatted` breaks it into groups of 8, the way
+Llama Chat shows it. Enter it in Llama Chat under Settings -> Remote Access.
+
 ### POST `/embeddings`: non-OpenAI-compatible embeddings API
 
 This endpoint supports all poolings, including `--pooling none`. When the pooling is `none`, the responses will contain the *unnormalized* embeddings for *all* input tokens. For all other pooling types, only the pooled embeddings are returned, normalized using Euclidean norm.

@@ -277,6 +277,9 @@ static bool server_setup_features(
     }
 
     if (params.server_connect) {
+        // not a public endpoint: the API key middleware in front of it is what authenticates the
+        // caller, /connect is how a client (the UI, a QR page) reads back the share code
+        ctx_http.get("/connect", ex_wrapper(server_connect::make_code_handler(params)));
         warn_names.push_back("peer-to-peer tunnel (llama-connect, experimental)");
     }
 

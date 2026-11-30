@@ -1,5 +1,6 @@
 #include "server-common.h"
 #include "http.h"
+#include "server-connect.h"
 #include "server-models.h"
 #include "server-context.h"
 #include "server-stream.h"
@@ -2121,7 +2122,8 @@ void server_models_routes::init_routes() {
                 {"cors_proxy_enabled",   params.ui_mcp_proxy},
                 {"ui_agent",             params.ui_agent},
             };
-            if (!params.server_connect_code.empty()) {
+            // the code is a credential, see the note in get_res_props
+            if (server_connect::serves_code(params)) {
                 props["connect_code"] = params.server_connect_code;
             }
             res_ok(res, props);

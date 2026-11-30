@@ -191,6 +191,34 @@ std::string server_connect::resolve_code(const std::string & code) {
     return code.empty() ? gen_share_code() : normalize_share_code(code);
 }
 
+server_http_context::handler_t server_connect::make_code_handler(const common_params & params) {
+    return [&params](const server_http_req &) -> server_http_res_ptr {
+        auto res = std::make_unique<server_http_res>();
+
+        // the middleware only checks a key when there is one, so an open server still ends up here
+        if (params.api_keys.empty()) {
+            res->status = 403;
+            res->data = safe_json_to_str({
+                {"error", {
+                    {"message", "the share code is not served to unauthenticated requests, start llama-server with --api-key\n"
+                               "    it is also printed in the log when llama-connect starts"},
+                    {"type", "permission_error"},
+                    {"code", 403},
+                }}
+            });
+            SRV_WRN("%s", "connect: refused GET /connect, no API key is configured\n");
+            return res;
+        }
+
+        res->headers["Cache-Control"] = "no-store";
+        res->data = safe_json_to_str({
+            {"code",           params.server_connect_code},
+            {"code_formatted", format_share_code(params.server_connect_code)},
+        });
+        return res;
+    };
+}
+
 bool server_connect::start(const common_params & params, int port) {
     const std::string bin = find_binary();
     if (bin.empty()) {
