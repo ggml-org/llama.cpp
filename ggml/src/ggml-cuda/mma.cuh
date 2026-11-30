@@ -708,9 +708,15 @@ namespace ggml_cuda_mma {
         T x[ne] = {0};
 
         static constexpr __device__ bool supported() {
-            if (dl == DATA_LAYOUT_I_MAJOR && J == 1 && NB * I == 64) return true;
-            if (dl == DATA_LAYOUT_J_MAJOR && NB ==  4 && I == 16 && J == 16) return true;
-            if (dl == DATA_LAYOUT_J_MAJOR && NB == 16 && I ==  4 && J ==  4) return true;
+            if (dl == DATA_LAYOUT_I_MAJOR && J == 1 && NB * I == 64) {
+                return true;
+            }
+            if (dl == DATA_LAYOUT_J_MAJOR && NB ==  4 && I == 16 && J == 16) {
+                return true;
+            }
+            if (dl == DATA_LAYOUT_J_MAJOR && NB == 16 && I ==  4 && J ==  4) {
+                return true;
+            }
             return false;
         }
 
