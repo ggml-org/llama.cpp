@@ -106,6 +106,38 @@ static inline uint32_t htp_int_hmx_min_k(int wtype) {
     }
 }
 
+enum htp_mm_fused_scale_mode {
+    HTP_MM_FUSED_SCALE_PER_TENSOR         = 0,
+    HTP_MM_FUSED_SCALE_PER_CHANNEL        = 1,
+    HTP_MM_FUSED_SCALE_PER_EXPERT         = 2,
+    HTP_MM_FUSED_SCALE_PER_CHANNEL_EXPERT = 3,
+};
+
+static inline uint32_t htp_mm_scale_mode_get(uint16_t packed_mode, uint32_t w_idx) {
+    return (packed_mode >> (2u * w_idx)) & 3u;
+}
+
+static inline bool htp_mm_scale_is_per_channel(uint32_t mode) {
+    return mode == HTP_MM_FUSED_SCALE_PER_CHANNEL || mode == HTP_MM_FUSED_SCALE_PER_CHANNEL_EXPERT;
+}
+
+static inline size_t htp_mm_fused_scale_vtcm_bytes(uint32_t ne01, uint32_t ne02, uint32_t smode, bool for_hmx) {
+    switch (smode) {
+        case HTP_MM_FUSED_SCALE_PER_TENSOR:
+            return 128;
+        case HTP_MM_FUSED_SCALE_PER_CHANNEL:
+            return hex_round_up((size_t) ne01 * sizeof(float), 128);
+        case HTP_MM_FUSED_SCALE_PER_EXPERT:
+            return for_hmx ? 128 : hex_round_up((size_t) ne02 * sizeof(float), 128);
+        case HTP_MM_FUSED_SCALE_PER_CHANNEL_EXPERT:
+            return for_hmx
+                ? hex_round_up((size_t) ne01 * sizeof(float), 128)
+                : hex_round_up((size_t) ne01 * (size_t) ne02 * sizeof(float), 128);
+        default:
+            return 0;
+    }
+}
+
 // Op-specific struct for precomputed matmul params
 struct htp_mm_kernel_params {
     // Kernel selection and mode variants
@@ -120,7 +152,8 @@ struct htp_mm_kernel_params {
     uint8_t  n_act_hvx;          // Number of HVX threads for activation preparation
     uint8_t  n_prefetch;         // Prefetch lookahead buffers/rows in VTCM
     uint8_t  n_weights;          // Number of weights for fused NX
-    uint8_t  _pad[3];
+    uint8_t  scale_mask;         // Bitmask of weights 0..n_weights-1 with fused scale
+    uint16_t scale_mode;         // Packed 2-bit mode per weight (enum htp_mm_fused_scale_mode)
 
     // Tiling and VTCM layout
     uint32_t m_chunk;            // Row chunk size (M chunk)
@@ -130,6 +163,7 @@ struct htp_mm_kernel_params {
     uint32_t act_row_size;       // Row size for activation scratchpad
     uint32_t vtcm_size;          // Total required scratchpad size in VTCM
     uint32_t vtcm_bias_size;     // Bias scratchpad size in VTCM (fused only)
+    uint32_t vtcm_scale_size;    // Weight scale scratchpad size in VTCM (fused only)
     uint32_t hmx_n_groups;       // Number of K superblocks for W8A8 HMX kernels (1 for FP16)
 
     // Precomputed division values
@@ -146,8 +180,10 @@ struct htp_mm_kernel_params {
 
 #if defined(__cplusplus)
 static_assert(sizeof(struct htp_mm_kernel_params) <= 128, "htp_matmul_kernel_params is too large for kernel_params blob");
+static_assert(HTP_OP_MAX_OUTPUTS <= 8, "HTP_OP_MAX_OUTPUTS exceeds scale_mask (8 bits) and scale_mode (8 x 2 bits)");
 #else
 _Static_assert(sizeof(struct htp_mm_kernel_params) <= 128, "htp_matmul_kernel_params is too large for kernel_params blob");
+_Static_assert(HTP_OP_MAX_OUTPUTS <= 8, "HTP_OP_MAX_OUTPUTS exceeds scale_mask (8 bits) and scale_mode (8 x 2 bits)");
 #endif
 
 struct mmid_row_mapping {
@@ -356,6 +392,7 @@ struct htp_mm_hmx_vtcm_layout {
     size_t off_scratch[2];    // dequantization scratch pads
     size_t off_scales;        // HMX scales (256 bytes)
     size_t off_bias;          // bias in VTCM
+    size_t off_scale;         // weight scale in VTCM
     size_t off_lut;           // IQ2_XXS grid + sign tables (2D only)
 
     // Cached sizes of regions for HMX kernel use
@@ -373,6 +410,7 @@ struct htp_mm_hmx_vtcm_layout {
     size_t weight_scales_offset;
     size_t act_head_stride;
     size_t bias_bytes;
+    size_t scale_bytes;
     size_t lut_bytes;
 
     size_t total_bytes;
@@ -384,6 +422,7 @@ struct htp_mm_hvx_vtcm_layout {
     size_t off_act;           // vtcm_act (activation)
     size_t off_src0;          // vtcm_src0 (weight/Wk)
     size_t off_bias;          // vtcm_bias (bias / fused add only)
+    size_t off_scale;         // vtcm_scale (fused weight scale)
     size_t off_dst;           // vtcm_dst (output scratch)
     size_t off_act_raw;       // vtcm_act_raw (raw activation DMA staging)
     size_t off_lut;           // vtcm_lut (IQ2_XXS grid + sign tables)
@@ -392,6 +431,7 @@ struct htp_mm_hvx_vtcm_layout {
     size_t src0_bytes;
     size_t act_bytes;
     size_t bias_bytes;
+    size_t scale_bytes;
     size_t dst_bytes;
     size_t act_raw_bytes;
     size_t lut_bytes;
@@ -413,11 +453,14 @@ static inline void htp_mm_hmx_vtcm_layout_build_core(
     size_t bias_size,
     size_t res_in_elem_size,
     size_t res_out_elem_size,
-    bool is_glu
+    bool is_glu,
+    size_t scale_size
 ) {
     size_t off = 0;
     L->lut_bytes             = 0;
     L->off_lut               = 0;
+    L->off_scale             = 0;
+    L->scale_bytes           = 0;
     L->off_act_scales        = 0;
     L->can_preissue_weight   = false;
     L->act_scales_bytes      = 0;
@@ -541,6 +584,7 @@ static inline void htp_mm_hmx_vtcm_layout_build_core(
         VTCM_LAYOUT_ALLOC(off_group_a, off_act, act_area_size);
         VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_a, off_act_scales, act_scales_size, act_scales_size > 0);
         VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_a, off_bias, hex_align_up(bias_size, HTP_MM_HMX_TILE_SIZE), bias_size > 0);
+        VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_a, off_scale, hex_align_up(scale_size, HTP_MM_HMX_TILE_SIZE), scale_size > 0);
 
         // Group B: Compute-only buffers (starts at off_group_a)
         size_t off_group_b = off_group_a;
@@ -593,6 +637,7 @@ static inline void htp_mm_hmx_vtcm_layout_build_core(
         L->scratch_bytes[1]  = scratch1_size;
         L->act_head_stride   = 0;
         L->bias_bytes        = bias_size;
+        L->scale_bytes       = scale_size;
 
         off = off_group_a + hex_smax(group_b_size, group_c_size);
 
@@ -601,6 +646,25 @@ static inline void htp_mm_hmx_vtcm_layout_build_core(
     }
 
     L->total_bytes = off;
+}
+
+static inline void htp_mm_hmx_vtcm_layout_build_ex_scaled(
+    struct htp_mm_hmx_vtcm_layout * L,
+    int kernel_type,
+    int wtype,
+    uint32_t k,
+    size_t mc,
+    size_t nc,
+    uint32_t group_size,
+    bool pipeline,
+    uint32_t act_hvx,
+    uint32_t aligned_tile_size,
+    size_t bias_size,
+    size_t scale_size,
+    size_t res_in_elem_size,
+    size_t res_out_elem_size
+) {
+    htp_mm_hmx_vtcm_layout_build_core(L, kernel_type, wtype, k, mc, nc, group_size, pipeline, act_hvx, aligned_tile_size, bias_size, res_in_elem_size, res_out_elem_size, false, scale_size);
 }
 
 static inline void htp_mm_hmx_vtcm_layout_build_ex(
@@ -618,7 +682,7 @@ static inline void htp_mm_hmx_vtcm_layout_build_ex(
     size_t res_in_elem_size,
     size_t res_out_elem_size
 ) {
-    htp_mm_hmx_vtcm_layout_build_core(L, kernel_type, wtype, k, mc, nc, group_size, pipeline, act_hvx, aligned_tile_size, bias_size, res_in_elem_size, res_out_elem_size, false);
+    htp_mm_hmx_vtcm_layout_build_core(L, kernel_type, wtype, k, mc, nc, group_size, pipeline, act_hvx, aligned_tile_size, bias_size, res_in_elem_size, res_out_elem_size, false, 0);
 }
 
 static inline void htp_mm_hmx_vtcm_layout_build_glu(
@@ -631,9 +695,10 @@ static inline void htp_mm_hmx_vtcm_layout_build_glu(
     bool pipeline,
     uint32_t act_hvx,
     uint32_t aligned_tile_size,
-    size_t res_out_elem_size
+    size_t res_out_elem_size,
+    size_t scale_size
 ) {
-    htp_mm_hmx_vtcm_layout_build_core(L, kernel_type, wtype, k, mc, nc, 1, pipeline, act_hvx, aligned_tile_size, 0, 0, res_out_elem_size, true);
+    htp_mm_hmx_vtcm_layout_build_core(L, kernel_type, wtype, k, mc, nc, 1, pipeline, act_hvx, aligned_tile_size, 0, 0, res_out_elem_size, true, scale_size);
 }
 
 static inline void htp_mm_hmx_vtcm_layout_build(
@@ -652,7 +717,7 @@ static inline void htp_mm_hmx_vtcm_layout_build(
     htp_mm_hmx_vtcm_layout_build_ex(L, kernel_type, wtype, k, mc, nc, group_size, pipeline, act_hvx, aligned_tile_size, bias_size, 0, 0);
 }
 
-static inline void htp_mm_hvx_vtcm_layout_build(
+static inline void htp_mm_hvx_vtcm_layout_build_ex(
     struct htp_mm_hvx_vtcm_layout * L,
     int kernel_type,
     int wtype,
@@ -663,6 +728,7 @@ static inline void htp_mm_hvx_vtcm_layout_build(
     size_t src0_row_size,
     size_t act_elem_size,
     size_t bias_row_size,
+    size_t scale_size,
     uint32_t n_prefetch,
     bool is_matmul_id,
     bool is_fused_nx
@@ -672,6 +738,7 @@ static inline void htp_mm_hvx_vtcm_layout_build(
     size_t src0_sz    = 0;
     size_t act_sz     = 0;
     size_t bias_sz    = bias_row_size > 0 ? htp_mm_round_up(bias_row_size, 128) : 0;
+    const size_t scale_sz = scale_size > 0 ? htp_mm_round_up(scale_size, 128) : 0;
     size_t dst_sz     = 0;
     size_t act_raw_sz = 0;
     const size_t lut_sz = (wtype == HTP_TYPE_IQ2_XXS) ? HTP_IQ2XXS_LUT_BYTES : 0;
@@ -764,6 +831,7 @@ static inline void htp_mm_hvx_vtcm_layout_build(
     size_t off_group_a = 0;
     VTCM_LAYOUT_ALLOC(off_group_a, off_act, act_sz);
     VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_a, off_bias, bias_sz, bias_sz > 0);
+    VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_a, off_scale, scale_sz, scale_sz > 0);
     VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_a, off_lut, lut_sz, lut_sz > 0);
 
     // Group B: Compute-only buffers (starts at off_group_a)
@@ -780,13 +848,35 @@ static inline void htp_mm_hvx_vtcm_layout_build(
     L->src0_bytes    = src0_sz;
     L->act_bytes     = act_sz;
     L->bias_bytes    = bias_sz;
+    L->scale_bytes   = scale_sz;
     L->dst_bytes     = dst_sz;
     L->act_raw_bytes = act_raw_sz;
     L->lut_bytes     = lut_sz;
     L->total_bytes   = off_group_a + hex_smax(group_b_size, group_c_size);
 }
 
-static inline bool htp_mm_hvx_solve_vtcm_params(
+static inline void htp_mm_hvx_vtcm_layout_build(
+    struct htp_mm_hvx_vtcm_layout * L,
+    int kernel_type,
+    int wtype,
+    uint32_t ne10,       // k
+    uint32_t act_nrows,  // m_total
+    uint32_t n_hvx,
+    size_t dst_row_size,
+    size_t src0_row_size,
+    size_t act_elem_size,
+    size_t bias_row_size,
+    uint32_t n_prefetch,
+    bool is_matmul_id,
+    bool is_fused_nx
+) {
+    htp_mm_hvx_vtcm_layout_build_ex(
+        L, kernel_type, wtype, ne10, act_nrows, n_hvx,
+        dst_row_size, src0_row_size, act_elem_size, bias_row_size, 0, n_prefetch, is_matmul_id, is_fused_nx
+    );
+}
+
+static inline bool htp_mm_hvx_solve_vtcm_params_ex(
     int kernel_type,
     int wtype,
     uint32_t ne10,
@@ -796,6 +886,7 @@ static inline bool htp_mm_hvx_solve_vtcm_params(
     size_t src0_row_size,
     size_t act_elem_size,
     size_t bias_row_size,
+    size_t scale_size,
     uint32_t n_prefetch,
     size_t vtcm_budget,
     struct htp_mm_hvx_vtcm_layout * L_out,
@@ -803,9 +894,9 @@ static inline bool htp_mm_hvx_solve_vtcm_params(
 ) {
     const size_t raw_elem_size = (act_elem_size == sizeof(__fp16)) ? sizeof(__fp16) : sizeof(float);
     struct htp_mm_hvx_vtcm_layout L;
-    htp_mm_hvx_vtcm_layout_build(
+    htp_mm_hvx_vtcm_layout_build_ex(
         &L, kernel_type, wtype, ne10, act_nrows, n_hvx,
-        dst_row_size, src0_row_size, raw_elem_size, bias_row_size, n_prefetch, false, false
+        dst_row_size, src0_row_size, raw_elem_size, bias_row_size, scale_size, n_prefetch, false, false
     );
 
     if (L.total_bytes <= vtcm_budget) {
@@ -814,7 +905,7 @@ static inline bool htp_mm_hvx_solve_vtcm_params(
         return true;
     }
 
-    const size_t fixed_bytes = L.src0_bytes + L.bias_bytes + L.dst_bytes + L.lut_bytes;
+    const size_t fixed_bytes = L.src0_bytes + L.bias_bytes + L.scale_bytes + L.dst_bytes + L.lut_bytes;
     if (vtcm_budget <= fixed_bytes) {
         return false;
     }
@@ -848,24 +939,24 @@ static inline bool htp_mm_hvx_solve_vtcm_params(
         return false;
     }
 
-    htp_mm_hvx_vtcm_layout_build(
+    htp_mm_hvx_vtcm_layout_build_ex(
         &L, kernel_type, wtype, ne10, m_chunk, n_hvx,
-        dst_row_size, src0_row_size, raw_elem_size, bias_row_size, n_prefetch, false, false
+        dst_row_size, src0_row_size, raw_elem_size, bias_row_size, scale_size, n_prefetch, false, false
     );
 
     while (m_chunk > 2 && L.total_bytes > vtcm_budget) {
         m_chunk -= 2;
-        htp_mm_hvx_vtcm_layout_build(
+        htp_mm_hvx_vtcm_layout_build_ex(
             &L, kernel_type, wtype, ne10, m_chunk, n_hvx,
-            dst_row_size, src0_row_size, raw_elem_size, bias_row_size, n_prefetch, false, false
+            dst_row_size, src0_row_size, raw_elem_size, bias_row_size, scale_size, n_prefetch, false, false
         );
     }
 
     if (m_chunk > 1 && L.total_bytes > vtcm_budget) {
         m_chunk = 1;
-        htp_mm_hvx_vtcm_layout_build(
+        htp_mm_hvx_vtcm_layout_build_ex(
             &L, kernel_type, wtype, ne10, m_chunk, n_hvx,
-            dst_row_size, src0_row_size, raw_elem_size, bias_row_size, n_prefetch, false, false
+            dst_row_size, src0_row_size, raw_elem_size, bias_row_size, scale_size, n_prefetch, false, false
         );
     }
 
@@ -878,12 +969,34 @@ static inline bool htp_mm_hvx_solve_vtcm_params(
     return false;
 }
 
+static inline bool htp_mm_hvx_solve_vtcm_params(
+    int kernel_type,
+    int wtype,
+    uint32_t ne10,
+    uint32_t act_nrows,
+    uint32_t n_hvx,
+    size_t dst_row_size,
+    size_t src0_row_size,
+    size_t act_elem_size,
+    size_t bias_row_size,
+    uint32_t n_prefetch,
+    size_t vtcm_budget,
+    struct htp_mm_hvx_vtcm_layout * L_out,
+    uint32_t * m_chunk_out
+) {
+    return htp_mm_hvx_solve_vtcm_params_ex(
+        kernel_type, wtype, ne10, act_nrows, n_hvx,
+        dst_row_size, src0_row_size, act_elem_size, bias_row_size, 0, n_prefetch, vtcm_budget,
+        L_out, m_chunk_out
+    );
+}
+
 static inline size_t htp_mm_hmx_get_2d_vtcm_size_core(
     int kernel_type, int wtype, uint32_t k, size_t mc, size_t nc, bool pipeline, uint32_t act_hvx, uint32_t aligned_tile_size, size_t bias_size,
-    size_t res_in_elem_size, size_t res_out_elem_size, bool is_glu
+    size_t res_in_elem_size, size_t res_out_elem_size, bool is_glu, size_t scale_size
 ) {
     struct htp_mm_hmx_vtcm_layout L;
-    htp_mm_hmx_vtcm_layout_build_core(&L, kernel_type, wtype, k, mc, nc, 1, pipeline, act_hvx, aligned_tile_size, bias_size, res_in_elem_size, res_out_elem_size, is_glu);
+    htp_mm_hmx_vtcm_layout_build_core(&L, kernel_type, wtype, k, mc, nc, 1, pipeline, act_hvx, aligned_tile_size, bias_size, res_in_elem_size, res_out_elem_size, is_glu, scale_size);
     return L.total_bytes;
 }
 
@@ -891,7 +1004,7 @@ static inline size_t htp_mm_hmx_get_2d_vtcm_size_ex(
     int kernel_type, int wtype, uint32_t k, size_t mc, size_t nc, bool pipeline, uint32_t act_hvx, uint32_t aligned_tile_size, size_t bias_size,
     size_t res_in_elem_size, size_t res_out_elem_size
 ) {
-    return htp_mm_hmx_get_2d_vtcm_size_core(kernel_type, wtype, k, mc, nc, pipeline, act_hvx, aligned_tile_size, bias_size, res_in_elem_size, res_out_elem_size, false);
+    return htp_mm_hmx_get_2d_vtcm_size_core(kernel_type, wtype, k, mc, nc, pipeline, act_hvx, aligned_tile_size, bias_size, res_in_elem_size, res_out_elem_size, false, 0);
 }
 
 static inline size_t htp_mm_hmx_get_2d_vtcm_size(
@@ -986,6 +1099,7 @@ static inline bool htp_mm_hmx_solve_2d_params_core(
     bool is_matmul_id,
     uint32_t aligned_tile_size,
     size_t bias_size,
+    size_t scale_size,
     size_t res_in_elem_size,
     size_t res_out_elem_size,
     bool is_glu,
@@ -1016,7 +1130,8 @@ static inline bool htp_mm_hmx_solve_2d_params_core(
     const size_t base_overhead = htp_mm_hmx_get_2d_overhead(wtype, pipeline, is_matmul_id) +
                                  (is_int_hmx ? (HTP_MM_HMX_TILE_SIZE + (pipeline ? 2u : 1u) * 768u) : 0u) +
                                  ((is_glu && is_int_hmx) ? ((pipeline ? 4u : 2u) * HTP_MM_HMX_TILE_SIZE) : 0u) +
-                                 (bias_size > 0 ? hex_align_up(bias_size, HTP_MM_HMX_TILE_SIZE) : 0u);
+                                 (bias_size > 0 ? hex_align_up(bias_size, HTP_MM_HMX_TILE_SIZE) : 0u) +
+                                 (scale_size > 0 ? hex_align_up(scale_size, HTP_MM_HMX_TILE_SIZE) : 0u);
     if (vtcm_budget <= base_overhead || per_n_approx == 0 || per_m_approx == 0 || per_mn_approx == 0) {
         return false;
     }
@@ -1072,7 +1187,7 @@ static inline bool htp_mm_hmx_solve_2d_params_core(
             mc = hex_smin(mc, m_target);
             while (mc >= m_align) {
                 size_t exact = htp_mm_hmx_get_2d_vtcm_size_core(
-                    kernel_type, wtype, k, mc, nc, pipeline, layout_act_hvx, aligned_tile_size, bias_size, res_in_elem_size, res_out_elem_size, is_glu);
+                    kernel_type, wtype, k, mc, nc, pipeline, layout_act_hvx, aligned_tile_size, bias_size, res_in_elem_size, res_out_elem_size, is_glu, scale_size);
                 if (exact <= vtcm_budget) {
                     const size_t mblocks = (m_rows + mc - 1u) / mc;
                     size_t mc_tight = (mblocks > 1u)
@@ -1080,7 +1195,7 @@ static inline bool htp_mm_hmx_solve_2d_params_core(
                         : mc;
                     if (mc_tight != mc) {
                         size_t exact_tight = htp_mm_hmx_get_2d_vtcm_size_core(
-                            kernel_type, wtype, k, mc_tight, nc, pipeline, layout_act_hvx, aligned_tile_size, bias_size, res_in_elem_size, res_out_elem_size, is_glu);
+                            kernel_type, wtype, k, mc_tight, nc, pipeline, layout_act_hvx, aligned_tile_size, bias_size, res_in_elem_size, res_out_elem_size, is_glu, scale_size);
                         if (exact_tight <= vtcm_budget) {
                             mc    = mc_tight;
                             exact = exact_tight;
@@ -1130,6 +1245,33 @@ static inline bool htp_mm_hmx_solve_2d_params_core(
     return false;
 }
 
+static inline bool htp_mm_hmx_solve_2d_params_ex_scaled(
+    int kernel_type,
+    int wtype,
+    uint32_t k,
+    uint32_t m_id_rows,
+    uint32_t ne01_padded,
+    uint32_t ne11_padded,
+    uint32_t m_for_cost,
+    int n_hvx,
+    bool pipeline,
+    bool is_matmul_id,
+    uint32_t aligned_tile_size,
+    size_t bias_size,
+    size_t scale_size,
+    size_t res_in_elem_size,
+    size_t res_out_elem_size,
+    size_t vtcm_budget,
+    size_t * m_chunk_out,
+    size_t * n_chunk_out,
+    int * act_hvx_out,
+    size_t * vtcm_size_out
+) {
+    return htp_mm_hmx_solve_2d_params_core(kernel_type, wtype, k, m_id_rows, ne01_padded, ne11_padded, m_for_cost,
+                                           n_hvx, pipeline, is_matmul_id, aligned_tile_size, bias_size, scale_size, res_in_elem_size,
+                                           res_out_elem_size, false, vtcm_budget, m_chunk_out, n_chunk_out, act_hvx_out, vtcm_size_out);
+}
+
 static inline bool htp_mm_hmx_solve_2d_params_ex(
     int kernel_type,
     int wtype,
@@ -1152,7 +1294,7 @@ static inline bool htp_mm_hmx_solve_2d_params_ex(
     size_t * vtcm_size_out
 ) {
     return htp_mm_hmx_solve_2d_params_core(kernel_type, wtype, k, m_id_rows, ne01_padded, ne11_padded, m_for_cost,
-                                           n_hvx, pipeline, is_matmul_id, aligned_tile_size, bias_size, res_in_elem_size,
+                                           n_hvx, pipeline, is_matmul_id, aligned_tile_size, bias_size, 0, res_in_elem_size,
                                            res_out_elem_size, false, vtcm_budget, m_chunk_out, n_chunk_out, act_hvx_out, vtcm_size_out);
 }
 
@@ -1167,6 +1309,7 @@ static inline bool htp_mm_hmx_solve_2d_params_glu(
     bool pipeline,
     uint32_t aligned_tile_size,
     size_t res_out_elem_size,
+    size_t scale_size,
     size_t vtcm_budget,
     size_t * m_chunk_out,
     size_t * n_chunk_out,
@@ -1174,7 +1317,7 @@ static inline bool htp_mm_hmx_solve_2d_params_glu(
     size_t * vtcm_size_out
 ) {
     return htp_mm_hmx_solve_2d_params_core(kernel_type, wtype, k, 0, ne01_padded, ne11_padded, m_for_cost,
-                                           n_hvx, pipeline, false, aligned_tile_size, 0, 0,
+                                           n_hvx, pipeline, false, aligned_tile_size, 0, scale_size, 0,
                                            res_out_elem_size, true, vtcm_budget, m_chunk_out, n_chunk_out, act_hvx_out, vtcm_size_out);
 }
 

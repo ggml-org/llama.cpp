@@ -2663,8 +2663,30 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
 
             htp_opnode node(opcode, n);
             GGML_ASSERT(htp_kparams_solve(sess, node));
+            const ggml_tensor * scale = ggml_get_src_scale(n, 0);
+            const bool fused_scale = scale != nullptr &&
+                                     (opcode == HTP_OP_MUL_MAT || opcode == HTP_OP_MUL_MAT_ID) &&
+                                     (node.kparams<htp_mm_kernel_params>()->scale_mask != 0);
+            if (fused_scale) {
+                node.inputs.push_back(scale);
+            }
             if (nodes.empty() || !opt_opfusion || !htp_fusion_try_fuse(sess, nodes.back(), node)) {
                 nodes.push_back(std::move(node));
+            }
+
+            if (scale && !fused_scale) {
+                const enum htp_mm_scale_mode mode = htp_get_mm_scale_mode(n);
+                const bool use_mul_id = (mode == HTP_MM_SCALE_PER_EXPERT || mode == HTP_MM_SCALE_PER_CHANNEL_EXPERT);
+                htp_opnode scale_node(use_mul_id ? HTP_OP_MUL_ID : HTP_OP_MUL);
+                scale_node.inputs.push_back(n);
+                scale_node.inputs.push_back(scale);
+                if (use_mul_id) {
+                    scale_node.inputs.push_back(n->src[2]);
+                    scale_node.params[0] = (mode == HTP_MM_SCALE_PER_EXPERT) ? 1 : 0;
+                }
+                scale_node.outputs.push_back(n);
+                GGML_ASSERT(htp_kparams_solve(sess, scale_node));
+                nodes.push_back(std::move(scale_node));
             }
         }
 
@@ -3231,10 +3253,6 @@ static bool ggml_backend_hexagon_device_supports_op(ggml_backend_dev_t dev, cons
 
     // reject ops that match the filter
     if (opt_opfilter && std::regex_match(ggml_op_desc(op), *opt_opfilter)) {
-        return false;
-    }
-
-    if (ggml_get_src_scale(op, 0)) {
         return false;
     }
 

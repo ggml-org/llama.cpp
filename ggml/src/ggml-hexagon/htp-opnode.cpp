@@ -48,6 +48,7 @@ std::string htp_opnode::name() const {
             }
         }
         case HTP_OP_MUL_MAT_ID_NX:  return "MUL_MAT_ID_NX";
+        case HTP_OP_MUL_ID:         return "MUL_ID";
         case HTP_OP_ADD:
         case HTP_OP_SUB:
         case HTP_OP_MUL:
@@ -62,6 +63,15 @@ std::string htp_opnode::name() const {
                         case HTP_OP_DIV: return "DIV_NX";
                         default: break;
                     }
+                }
+            }
+            if (!node) {
+                switch (opcode) {
+                    case HTP_OP_ADD: return "ADD";
+                    case HTP_OP_SUB: return "SUB";
+                    case HTP_OP_MUL: return "MUL";
+                    case HTP_OP_DIV: return "DIV";
+                    default: break;
                 }
             }
             break;
@@ -236,7 +246,7 @@ static std::string format_kernel_params(const htp_opnode & node) {
                  (unsigned int) kparams->n_hvx, (unsigned int) kparams->n_tokens_tile,
                  (unsigned int) kparams->kv_block, (unsigned int) kparams->vtcm_size);
     } else if (node.opcode == HTP_OP_MUL || node.opcode == HTP_OP_ADD || node.opcode == HTP_OP_ADD_ID ||
-               node.opcode == HTP_OP_SUB || node.opcode == HTP_OP_DIV) {
+               node.opcode == HTP_OP_MUL_ID || node.opcode == HTP_OP_SUB || node.opcode == HTP_OP_DIV) {
         const auto * kparams = node.kparams<htp_binary_kernel_params>();
         snprintf(str, max_size, "nhvx %u vtcm %u", (unsigned int) kparams->n_hvx, (unsigned int) kparams->vtcm_size);
     } else if (node.opcode == HTP_OP_ARGSORT || node.opcode == HTP_OP_TOP_K) {

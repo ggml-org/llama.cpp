@@ -16,6 +16,8 @@ typedef struct {
     uint8_t *                   dst_wt_base;
     uint8_t *                   dst_bias_base;
     float *                     dst_scales_base;
+    const float *               w_scale;
+    uint32_t                    w_scale_ct_stride;
     const uint8_t *             src_raw;
     uint32_t                    n_col_tiles;
     uint32_t                    n_k_tiles;
@@ -1488,6 +1490,10 @@ static inline void rescale_int_weight_unit(
     HVX_Vector * bias_out   = (HVX_Vector *) (state->dst_bias_base + (size_t) u * (2 * HTP_MM_HMX_BIAS_BANK_SIZE));
 
     fn(src_base, dst_wt, dst_scales, bias_out, tiles_in_group, dst_tile_stride);
+    if (state->w_scale) {
+        HVX_Vector v_ws = hvx_vmem(state->w_scale + (size_t) ct * state->w_scale_ct_stride);
+        *(HVX_Vector *) dst_scales = hvx_vec_mul_f32_f32(*(const HVX_Vector *) dst_scales, v_ws);
+    }
 }
 
 static void rescale_int_weight_to_int8_task(

@@ -103,7 +103,8 @@ bool htp_kparams_solve_matmul_add(
     const struct ggml_tensor * src1,
     const struct ggml_tensor * bias,
     const struct ggml_tensor * dst,
-    struct htp_mm_kernel_params * kparams
+    struct htp_mm_kernel_params * kparams,
+    enum htp_mm_scale_mode scale_mode = HTP_MM_SCALE_NONE
 );
 
 bool htp_kparams_solve_mmnx(
@@ -112,7 +113,9 @@ bool htp_kparams_solve_mmnx(
     const struct ggml_tensor * act,
     const struct ggml_tensor * dst,
     int32_t n_weights,
-    struct htp_mm_kernel_params * kparams
+    struct htp_mm_kernel_params * kparams,
+    size_t hmx_scale_size = 0,
+    size_t hvx_scale_size = 0
 );
 
 bool htp_kparams_solve_mmnx_glu(
@@ -122,7 +125,8 @@ bool htp_kparams_solve_mmnx_glu(
     const struct ggml_tensor * act,
     const struct ggml_tensor * dst,
     uint8_t glu_op,
-    struct htp_mm_kernel_params * kparams
+    struct htp_mm_kernel_params * kparams,
+    size_t scale_size = 0
 );
 
 bool htp_kparams_solve_mmidnx(
@@ -131,7 +135,9 @@ bool htp_kparams_solve_mmidnx(
     const struct ggml_tensor * act,
     const struct ggml_tensor * dst,
     int32_t n_weights,
-    struct htp_mm_kernel_params * kparams
+    struct htp_mm_kernel_params * kparams,
+    size_t hmx_scale_size = 0,
+    size_t hvx_scale_size = 0
 );
 
 bool htp_kparams_solve_repeat_get_rows(
