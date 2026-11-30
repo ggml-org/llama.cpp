@@ -6,7 +6,7 @@
 #include <stdint.h>
 
 #include "hex-fastdiv.h"
-#include "hmx-int-utils.h"
+#include "hmx-w8a8-utils.h"
 #include "hmx-utils.h"
 #include "hvx-utils.h"
 
@@ -406,7 +406,7 @@ static inline HVX_Vector hmx_fa_w8a8_k_pack4(const uint8_t * p, size_t stride) {
     return Q6_V_lo_W(Q6_W_vshuff_VVR(p23, p01, -8));
 }
 
-// Same math as int_hmx_rescale_pair_wb, using vadd(-1) instead of vcombine+vmpyacc to avoid Vdd pair spills.
+// Same math as hmx_w8a8_rescale_pair_wb, using vadd(-1) instead of vcombine+vmpyacc to avoid Vdd pair spills.
 static inline void hmx_fa_w8a8_k_rescale_pair(
         HVX_Vector v_q0,
         HVX_Vector v_q1,
@@ -431,7 +431,7 @@ static inline void hmx_fa_w8a8_k_rescale_pair(
     HVX_Vector v_W1 = Q6_Vb_vround_VhVh_sat(Q6_Vh_vasl_VhR(v_p23_hi, 1),
                                             Q6_Vh_vasl_VhR(v_p23_lo, 1));
 #endif
-    int_hmx_store_and_accum_pair(tile_dst, pair_idx, v_W0, v_W1, v_sum_w, v_l1_w);
+    hmx_w8a8_store_and_accum_pair(tile_dst, pair_idx, v_W0, v_W1, v_sum_w, v_l1_w);
 }
 
 // Q8_0 K -> S8 weight.b 32x32 tiles for one column tile (32 KV rows).
@@ -469,10 +469,10 @@ static __attribute__((noinline)) void hmx_fa_w8a8_k_prep_tile(
     }
 
     HVX_Vector v_max_sf, v_inv127_qf;
-    int_hmx_inv127_from_max_f16(v_max_sc, &v_max_sf, &v_inv127_qf);
+    hmx_w8a8_inv127_from_max_f16(v_max_sc, &v_max_sf, &v_inv127_qf);
 
     for (uint32_t kt = 0; kt < n_dot; ++kt) {
-        tile_dst_all[kt * 8 + 7] = int_hmx_m_b4_from_f16(tile_dst_all[kt * 8 + 7], v_inv127_qf);
+        tile_dst_all[kt * 8 + 7] = hmx_w8a8_m_b4_from_f16(tile_dst_all[kt * 8 + 7], v_inv127_qf);
     }
 
     // Step 2: 32x32-byte vshuffvdd transpose of int8 quants and rescale in-place to weight.b
@@ -527,7 +527,7 @@ static __attribute__((noinline)) void hmx_fa_w8a8_k_prep_tile(
     }
 
     // Step 3: emit per-channel scales and HMX bias banks
-    emit_int_hmx_scales_and_bias(v_max_sf, 128.0f / 127.0f, v_sum_w, v_l1_w, dst_scales, bias_out);
+    hmx_w8a8_emit_scales_and_bias(v_max_sf, 128.0f / 127.0f, v_sum_w, v_l1_w, dst_scales, bias_out);
 }
 
 // Decode one 4-row x 32-col W8A8 S tile (out_hi + out_lo) into 4 FP32 vectors.
@@ -657,7 +657,7 @@ static __attribute__((noinline)) void hmx_fa_w8a8_v_prep_tile(
     v_max_sc = hvx_vec_reduce_max_f16(v_max_sc);
 
     HVX_Vector v_max_sf, v_inv127_qf;
-    int_hmx_inv127_from_max_f16(v_max_sc, &v_max_sf, &v_inv127_qf);
+    hmx_w8a8_inv127_from_max_f16(v_max_sc, &v_max_sf, &v_inv127_qf);
 
     // Pass 2: 4-row vshuff interleave + per-KV-row int8 scale multiply -> S8 weight.b
     const HVX_Vector v_one_f16 = hvx_vec_splat_f16(1.0f);
@@ -700,7 +700,7 @@ static __attribute__((noinline)) void hmx_fa_w8a8_v_prep_tile(
     }
 
     // Pass 3: emit zp=0 per-channel scales and HMX bias banks
-    emit_int_hmx_scales_and_bias_zp0(v_max_sf, 128.0f / 127.0f, v_l1_w, dst_scales, bias_out);
+    hmx_w8a8_emit_scales_and_bias_zp0(v_max_sf, 128.0f / 127.0f, v_l1_w, dst_scales, bias_out);
 }
 
 static inline void hmx_fa_w8a8_gemm_run(

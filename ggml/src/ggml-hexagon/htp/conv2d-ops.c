@@ -455,7 +455,7 @@ static uint32_t conv2d_hmx_issue_seg(const struct htp_ops_context * octx, const 
     const uint32_t n     = fastdiv(row, &kp->tiled.div_oh);
     const uint32_t oh    = row - n * OH;
 
-    if (kp->cwhn) {
+    if (kp->flags & HTP_CONV2D_FLAG_CWHN) {
         conv2d_hmx_stage_cwhn(octx, kp, dmaq, stage, n, oh, owt * 32, G);
     } else {
         conv2d_hmx_stage(octx, kp, g, dmaq, stage, n, oh, owt * 32, G);
@@ -813,7 +813,7 @@ static void conv2d_hmx_pack(const struct htp_conv2d_hmx_context * hc, const htp_
 
     // Reuse output staging after unpack has drained its DMA.
     HVX_Vector *     gather_tmp = (HVX_Vector *) (thr + (size_t) n_stage * kp->stage_size);
-    const HVX_Vector offsets    = kp->cwhn || s0 <= 2 ? Q6_V_vzero() : hvx_vec_gather_offsets_w(s0 * sizeof(float));
+    const HVX_Vector offsets    = (kp->flags & HTP_CONV2D_FLAG_CWHN) || s0 <= 2 ? Q6_V_vzero() : hvx_vec_gather_offsets_w(s0 * sizeof(float));
 
     uint32_t ng[2] = { 0, 0 };
     uint32_t tq    = t0;
@@ -832,7 +832,7 @@ static void conv2d_hmx_pack(const struct htp_conv2d_hmx_context * hc, const htp_
         }
 
         htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_A_PREP, (uint16_t) t);
-        if (kp->cwhn) {
+        if (kp->flags & HTP_CONV2D_FLAG_CWHN) {
             const uint32_t Wb = 32 * G * s0 + (KW - 1) * d0;
             conv2d_hmx_cwhn_f16(stage16, stage, KH, kp->tiled.stage_row, Wb * Cin);
             for (uint32_t g = 0; g < G; g++) {
@@ -1020,7 +1020,7 @@ static int conv2d_hmx_tiled(struct htp_ops_context * octx, const struct htp_conv
     for (uint32_t rt0 = 0; rt0 < kp->n_row_tiles; rt0 += kp->rt_block) {
         hc.rt0  = rt0;
         hc.n_rt = MIN(kp->rt_block, kp->n_row_tiles - rt0);
-        work_queue_run(octx->ctx->hvx_queue, kp->w_kmajor ? conv2d_hmx_wpack_kmajor_thread : conv2d_hmx_wpack_thread, &hc, nth);
+        work_queue_run(octx->ctx->hvx_queue, (kp->flags & HTP_CONV2D_FLAG_W_KMAJOR) ? conv2d_hmx_wpack_kmajor_thread : conv2d_hmx_wpack_thread, &hc, nth);
 
         conv2d_hmx_run_phase(&hc, 0, -1, nth);
 
@@ -1550,7 +1550,7 @@ static void conv2d_hmx_win_wpack_rows(const struct htp_conv2d_win_context * wc, 
 static void conv2d_hmx_win_wpack_thread(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
     const struct htp_conv2d_win_context * wc = (const struct htp_conv2d_win_context *) data;
 
-    if (wc->kp->w_kmajor) {
+    if (wc->kp->flags & HTP_CONV2D_FLAG_W_KMAJOR) {
         conv2d_hmx_win_wpack_kmajor(wc, th, nth, ith);
     } else {
         conv2d_hmx_win_wpack_rows(wc, th, nth, ith);
@@ -1573,7 +1573,7 @@ static uint32_t conv2d_hmx_win_stage(const struct htp_conv2d_win_context * wc, d
     const uint32_t p0   = octx->op_params[2];
     const uint32_t p1   = octx->op_params[3];
     const uint32_t span = kp->window.seg_b * 32;
-    const bool     cwhn = kp->cwhn;
+    const bool     cwhn = (kp->flags & HTP_CONV2D_FLAG_CWHN) != 0;
 
     // rows of one image are contiguous when there is no column padding
     const bool rows_contig = p0 == 0 && input->nb[1] == (size_t) IW * input->nb[0];
@@ -1693,7 +1693,7 @@ static uint32_t conv2d_hmx_win_stage_fold(const struct htp_conv2d_win_context * 
         // rows of one image are contiguous in DDR
         const uint32_t nr = cont ? MIN(vr_b - vr, (uint32_t) (IH - ih)) : 1;
         const dma_addr_t src = input->data + (size_t) n * input->nb[3] + (size_t) ih * input->nb[1];
-        if (kp->cwhn) {
+        if (kp->flags & HTP_CONV2D_FLAG_CWHN) {
             // raw[vr - vr_a][iw][c]
             const size_t sz = (size_t) nr * IW * Cin * sizeof(float);
             dma_queue_push(dmaq, dma_make_data(raw + (size_t) (vr - vr_a) * IW * Cin, src), sz, sz, sz, 1);
@@ -1734,7 +1734,7 @@ static void conv2d_hmx_win_croutons(const struct htp_conv2d_win_context * wc, co
         return;
     }
 
-    if (kp->cwhn) {
+    if (kp->flags & HTP_CONV2D_FLAG_CWHN) {
         for (uint32_t cc = 0; cc < n_cc; cc++) {
             const uint32_t       nc = MIN(32, Cin - cc * 32);
             const HVX_VectorPred qc = Q6_Q_vsetq2_R(nc * sizeof(float));
@@ -2040,7 +2040,7 @@ static void conv2d_hmx_win_pack(const struct htp_conv2d_win_context * wc, const 
         }
 
         htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_A_PREP, (uint16_t) b);
-        if (kp->window.fold && kp->cwhn) {
+        if (kp->window.fold && (kp->flags & HTP_CONV2D_FLAG_CWHN)) {
             conv2d_hmx_win_croutons_fold_cwhn(wc, stages[si], act, b, nb, (ts + b) * 32);
         } else if (kp->window.fold) {
             conv2d_hmx_win_croutons_fold(wc, stages[si], act, b, nb, (ts + b) * 32);
@@ -2287,7 +2287,7 @@ static int conv2d_hmx_win(struct htp_ops_context * octx, const struct htp_conv2d
 
     // small Cin: croutons are built by scattering the staged values into zeroed croutons
     const uint32_t n_ch = octx->src[1]->ne[2] * (kp->window.fold ? KW : 1);
-    if (!kp->cwhn && n_ch <= 2 * CONV2D_WIN_SCAT_MAX) {
+    if (!(kp->flags & HTP_CONV2D_FLAG_CWHN) && n_ch <= 2 * CONV2D_WIN_SCAT_MAX) {
         wctx.n_scat = (n_ch + 1) / 2;
         work_queue_run(octx->ctx->hvx_queue, conv2d_hmx_win_zero_thread, &wctx, kp->n_hvx);
     }
@@ -2395,7 +2395,7 @@ static inline void conv2d_dw_get_slice(
     uint32_t n;
     uint32_t c = 0;
 
-    if (kp->cwhn) {
+    if (kp->flags & HTP_CONV2D_DW_FLAG_CWHN) {
         n = fastdiv(task, &kp->div_n_chunks);
         chunk_idx = task - n * kp->n_chunks;
     } else {
@@ -2428,7 +2428,7 @@ static inline void conv2d_dw_get_slice(
     slice->ih_first  = ih_first;
     slice->c         = c;
 
-    if (kp->cwhn) {
+    if (kp->flags & HTP_CONV2D_DW_FLAG_CWHN) {
         slice->src_addr = src1->data + (size_t) n * src1->nb[3] + (size_t) ih_first * src1->nb[1];
         slice->dst_addr = dst->data  + (size_t) n * dst->nb[3]  + (size_t) oh_start * dst->nb[1];
     } else {
@@ -3201,7 +3201,7 @@ static void conv2d_dw_dma_thread(const htp_thread_t * th, unsigned int nth, unsi
     dma_queue_flush(dma_q);
 
     FARF(HIGH, "conv2d_dw-f32-dma %d/%d: %ux%ux%ux%u -> %ux%ux%ux%u (%u:%u)\n",
-         ith, nth, kp->w, kp->h, kp->c, kp->n, kp->ow, kp->oh, kp->c, kp->n, first, last);
+         ith, nth, kp->w, kp->h, kp->c, dst->ne[3], kp->ow, kp->oh, kp->c, dst->ne[3], first, last);
 }
 
 int op_conv_2d_dw(struct htp_ops_context * octx) {
@@ -3223,7 +3223,8 @@ int op_conv_2d_dw(struct htp_ops_context * octx) {
     const uint32_t max_dst_bytes = kp->oh_chunk * kp->row_dst_bytes + 128;
 
     const struct htp_tensor * src0 = octx->src[0];
-    const uint32_t elem_size       = kp->is_f16 ? sizeof(__fp16) : sizeof(float);
+    const bool     is_f16          = (kp->flags & HTP_CONV2D_DW_FLAG_F16) != 0;
+    const uint32_t elem_size       = is_f16 ? sizeof(__fp16) : sizeof(float);
     const uint32_t w_size          = src0->size;
 
     struct htp_conv2d_dw_vtcm_layout layout;
@@ -3262,7 +3263,7 @@ int op_conv_2d_dw(struct htp_ops_context * octx) {
         .kp               = kp,
         .layout           = layout,
         .w_vtcm           = w_vtcm,
-        .compute_fn       = conv2d_dw_kernels[kp->kernel_type][kp->is_f16 ? 1 : 0],
+        .compute_fn       = conv2d_dw_kernels[kp->kernel_type][is_f16 ? 1 : 0],
         .task_start       = task_start,
         .task_count       = task_count,
         .tasks_per_hvx    = tasks_per_hvx,
