@@ -336,7 +336,7 @@ struct ggml_backend_rpc_device_context {
     std::mutex                         supports_op_mutex;
     std::unordered_map<uint64_t, bool> supports_op_cache;
     // AND of the answers for all ops with the same coarse key
-    std::unordered_map<uint64_t, bool> supports_op_coarse_cache;
+    std::unordered_map<uint64_t, bool> supports_op_cache_coarse;
 };
 
 struct ggml_backend_rpc_buffer_type_context {
@@ -2975,7 +2975,7 @@ static void ggml_backend_rpc_device_supports_op_prefetch(ggml_backend_dev_t dev,
         const bool supported = response[i] != 0;
         ctx->supports_op_cache[keys[i]] = supported;
         const uint64_t coarse_key = supports_op_coarse_key(graph->nodes[i]);
-        auto res = ctx->supports_op_coarse_cache.emplace(coarse_key, supported);
+        auto res = ctx->supports_op_cache_coarse.emplace(coarse_key, supported);
         res.first->second = res.first->second && supported;
     }
 }
@@ -2990,8 +2990,8 @@ static bool ggml_backend_rpc_device_supports_op(ggml_backend_dev_t dev, const st
         if (it != ctx->supports_op_cache.end()) {
             return it->second;
         }
-        auto it_coarse = ctx->supports_op_coarse_cache.find(supports_op_coarse_key(op));
-        if (it_coarse != ctx->supports_op_coarse_cache.end()) {
+        auto it_coarse = ctx->supports_op_cache_coarse.find(supports_op_coarse_key(op));
+        if (it_coarse != ctx->supports_op_cache_coarse.end()) {
             return it_coarse->second;
         }
     }
@@ -3006,6 +3006,7 @@ static bool ggml_backend_rpc_device_supports_op(ggml_backend_dev_t dev, const st
         return false;
     }
     ggml_cgraph * graph = ggml_new_graph_custom(ctx_ptr.get(), 1, false);
+    // TODO: consider adding a dedicated single-op command to avoid the const_cast here
     ggml_graph_add_node(graph, const_cast<ggml_tensor *>(op));
     ggml_backend_rpc_device_supports_op_prefetch(dev, graph);
 
@@ -3310,7 +3311,7 @@ ggml_backend_reg_t ggml_backend_rpc_add_server(const char * endpoint) {
             /* .description              = */ dev_desc,
             /* .supports_op_mutex        = */ {},
             /* .supports_op_cache        = */ {},
-            /* .supports_op_coarse_cache = */ {},
+            /* .supports_op_cache_coarse = */ {},
         };
 
         ggml_backend_dev_t dev = new ggml_backend_device {
