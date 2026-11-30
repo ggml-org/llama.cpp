@@ -3028,6 +3028,7 @@ struct test_rms_norm_mul_rope : public test_case {
     const std::string layout;
     const ggml_op reused_op; // reuse RMS_NORM as the weight or MUL as the frequency factors
     const ggml_type type_cast; // the rope result is cast to this type, GGML_TYPE_COUNT = no cast
+    const bool ff; // rope freq factors
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -3050,6 +3051,9 @@ struct test_rms_norm_mul_rope : public test_case {
         if (type_cast != GGML_TYPE_COUNT) {
             s += "," + VAR_TO_STR(type_cast);
         }
+        if (ff) {
+            s += "," + VAR_TO_STR(ff);
+        }
         return s;
     }
 
@@ -3058,10 +3062,10 @@ struct test_rms_norm_mul_rope : public test_case {
                            bool mul = true, bool rope = true, ggml_type set_rows_type = GGML_TYPE_F16,
                            bool yarn = false, bool truncate = true, ggml_type type = GGML_TYPE_F32,
                            int n_rot = 0, const std::string & layout = "contiguous", ggml_op reused_op = GGML_OP_NONE,
-                           ggml_type type_cast = GGML_TYPE_COUNT)
+                           ggml_type type_cast = GGML_TYPE_COUNT, bool ff = false)
         : ne(ne), eps(eps), multi_add(multi_add), mul(mul), rope(rope), set_rows(set_rows), broadcast(broadcast),
           set_rows_type(set_rows_type), mode(mode), yarn(yarn), truncate(truncate), type(type), n_rot(n_rot), layout(layout), reused_op(reused_op),
-          type_cast(type_cast) {}
+          type_cast(type_cast), ff(ff) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * a;
@@ -3122,6 +3126,10 @@ struct test_rms_norm_mul_rope : public test_case {
 
             const int n_dims = n_rot > 0 ? n_rot : (int) ne[0];
             ggml_tensor * freq = reused_op == GGML_OP_MUL ? a : nullptr;
+            if (ff) {
+                freq = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_dims/2);
+                ggml_set_name(freq, "freq_factors");
+            }
             if (unaligned_rope) {
                 pos = ggml_view_1d(ctx, pos, n_pos, sizeof(int32_t));
                 // The CPU reference builds its frequency cache for the full head.
@@ -14002,10 +14010,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             }
         }
     }
-    // BF16 x with the rope: 3 and 5 ops for one token, an F16 cache for more tokens, M-RoPE with partial rotation, and an F32 cache (not fused)
+    // BF16 x with the rope: 3 and 5 ops for one token, an F16 cache for more tokens (also with freq factors), M-RoPE with partial rotation, and an F32 cache (not fused)
     test_cases.emplace_back(new test_rms_norm_mul_rope({128, 8, 1, 1}, 1e-6f, false, false, true, GGML_ROPE_TYPE_NEOX,   true, true, GGML_TYPE_F16,  false, true, GGML_TYPE_BF16));
     test_cases.emplace_back(new test_rms_norm_mul_rope({128, 8, 1, 1}, 1e-6f, false, true,  true, GGML_ROPE_TYPE_NEOX,   true, true, GGML_TYPE_BF16, false, true, GGML_TYPE_BF16));
     test_cases.emplace_back(new test_rms_norm_mul_rope({128, 4, 3, 1}, 1e-6f, false, true,  true, GGML_ROPE_TYPE_NEOX,   true, true, GGML_TYPE_F16,  false, true, GGML_TYPE_BF16));
+    test_cases.emplace_back(new test_rms_norm_mul_rope({128, 4, 3, 1}, 1e-6f, false, true,  true, GGML_ROPE_TYPE_NEOX,   true, true, GGML_TYPE_F16,  false, true, GGML_TYPE_BF16, 0,  "contiguous", GGML_OP_NONE, GGML_TYPE_COUNT, true));
     test_cases.emplace_back(new test_rms_norm_mul_rope({256, 8, 5, 1}, 1e-6f, false, true,  true, GGML_ROPE_TYPE_IMROPE, true, true, GGML_TYPE_F16,  false, true, GGML_TYPE_BF16, 64));
     test_cases.emplace_back(new test_rms_norm_mul_rope({128, 4, 3, 1}, 1e-6f, false, true,  true, GGML_ROPE_TYPE_NEOX,   true, true, GGML_TYPE_F32,  false, true, GGML_TYPE_BF16));
     // the same cast to F32 (CUDA fuses the cast too), and a cast to F16, which does not fuse
