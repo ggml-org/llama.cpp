@@ -101,9 +101,56 @@ mtmd_backends::mtmd_backends(ggml_backend_dev_t device, int n_threads, int max_n
     bufts.push_back(ggml_backend_get_default_buffer_type(backend_cpu));
 
     sched.reset(ggml_backend_sched_new(ptrs.data(), bufts.data(), ptrs.size(), max_nodes, false, true));
+    ggml_backend_sched_set_realloc_callback(sched.get(), [](ggml_backend_sched_t, ggml_cgraph *, bool backend_ids_changed, bool graph_size_changed, void * user_data) {
+        if (!backend_ids_changed && !graph_size_changed) {
+            static_cast<mtmd_backends *>(user_data)->n_reallocs_unexpected++;
+        }
+    }, this);
     if (cb_eval != nullptr) {
         ggml_backend_sched_set_eval_callback(sched.get(), cb_eval, cb_eval_user_data);
     }
+}
+
+// hash of the op, type and shape of every node and its sources
+// TODO: this is a stopgap: no single input is the worst case of every node (e.g. wide vs tall images),
+//       so a graph with the same node count can need another layout than the last one
+//       remove it once gallocr keeps the per-node max size over several reserved graphs of the same topology,
+//       then the warmup can reserve a few extreme shapes (see also the n_seqs > 1 TODO in llama_context::sched_reserve)
+static uint64_t mtmd_graph_signature(ggml_cgraph * gf) {
+    uint64_t sig = 0xcbf29ce484222325ull; // FNV-1a
+    auto mix = [&sig](uint64_t v) {
+        sig = (sig ^ v) * 1099511628211ull;
+    };
+    auto mix_tensor = [&mix](const ggml_tensor * t) {
+        mix((uint64_t) t->op);
+        mix((uint64_t) t->type);
+        for (int i = 0; i < GGML_MAX_DIMS; i++) {
+            mix((uint64_t) t->ne[i]);
+        }
+    };
+    const int n_nodes = ggml_graph_n_nodes(gf);
+    mix((uint64_t) n_nodes);
+    for (int i = 0; i < n_nodes; i++) {
+        const ggml_tensor * node = ggml_graph_node(gf, i);
+        mix_tensor(node);
+        for (int j = 0; j < GGML_MAX_SRC && node->src[j]; j++) {
+            mix_tensor(node->src[j]);
+        }
+    }
+    return sig;
+}
+
+ggml_cgraph * mtmd_backends::alloc_graph(const std::function<ggml_cgraph * ()> & build) {
+    ggml_cgraph * gf = build();
+    const uint64_t sig = mtmd_graph_signature(gf);
+    if (sig != last_graph_sig) {
+        if (!ggml_backend_sched_reserve(sched.get(), gf)) {
+            return nullptr;
+        }
+        last_graph_sig = sig;
+        gf = build();
+    }
+    return ggml_backend_sched_alloc_graph(sched.get(), gf) ? gf : nullptr;
 }
 
 mtmd_backends::~mtmd_backends() {
@@ -245,6 +292,7 @@ void mtmd_subcontext::warmup(const mtmd_image_f32_batch & batch) {
 
 void mtmd_subcontext::reserve_step(const mtmd_image_f32_batch & imgs, const mtmd_subctx_encode_params & params) {
     ggml_backend_sched_reserve(backends.sched.get(), mtmd_get_graph_builder(this, imgs, &params)->build());
+    backends.last_graph_sig = 0;
 }
 
 void mtmd_subcontext::warmup_steps() {
@@ -521,6 +569,7 @@ void mtmd_subcontext::warmup_steps() {
 mtmd_subcontext::support_info_graph mtmd_subcontext::reserve_compute_meta(const mtmd_image_f32_batch & batch) {
     ggml_cgraph * gf = mtmd_get_graph_builder(this, batch)->build();
     ggml_backend_sched_reserve(backends.sched.get(), gf);
+    backends.last_graph_sig = 0;
 
     const int n_splits = ggml_backend_sched_get_n_splits(backends.sched.get());
     const int n_nodes  = ggml_graph_n_nodes(gf);
@@ -641,6 +690,12 @@ bool mtmd_audio_log_mel(const mtmd_audio_mel_config & config, const float * samp
         }
     }
 
+    // the graph is small, plan its layout every time: the last graph on the shared scheduler can have the same size
+    // the reserve splits the graph in place, so the graph to allocate is built again
+    if (!ggml_backend_sched_reserve(sched, mtmd_log_mel_build(config).gf)) {
+        LOG_ERR("%s: failed to reserve compute graph\n", __func__);
+        return false;
+    }
     auto g = mtmd_log_mel_build(config);
     ggml_backend_sched_reset(sched);
     if (!ggml_backend_sched_alloc_graph(sched, g.gf)) {
@@ -1020,14 +1075,16 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
     }
 
     // build the inference graph
-    ggml_backend_sched_reset(backends.sched.get());
-    ggml_cgraph * gf = mtmd_get_graph_builder(this, imgs, params)->build();
-
     // the last node is the embedding tensor, code2wav has no out_embd
     // read it before scheduling: backends may reorder the nodes of graphs with several outputs (Metal)
-    ggml_tensor * embeddings = params->out_embd ? ggml_graph_node(gf, -1) : nullptr;
-
-    if (!ggml_backend_sched_alloc_graph(backends.sched.get(), gf)) {
+    ggml_tensor * embeddings = nullptr;
+    ggml_backend_sched_reset(backends.sched.get());
+    ggml_cgraph * gf = backends.alloc_graph([&]() {
+        ggml_cgraph * g = mtmd_get_graph_builder(this, imgs, params)->build();
+        embeddings = params->out_embd ? ggml_graph_node(g, -1) : nullptr;
+        return g;
+    });
+    if (!gf) {
         LOG_ERR("%s: failed to allocate compute graph\n", __func__);
         return false;
     }

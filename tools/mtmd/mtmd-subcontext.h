@@ -12,6 +12,7 @@
 #include <map>
 #include <memory>
 #include <random>
+#include <functional>
 #include <vector>
 
 // !!! Internal header, to be used by mtmd only !!!
@@ -45,6 +46,18 @@ struct mtmd_backends {
 
     // its buffers fit the largest graph reserved by the subcontexts
     ggml_backend_sched_ptr sched;
+
+    // reallocations of a graph with the same size as the previous one, the GGML_SCHED_NO_REALLOC builds abort on them
+    int32_t n_reallocs_unexpected = 0;
+
+    // shapes of the last allocated graph, see alloc_graph()
+    uint64_t last_graph_sig = 0;
+
+    // build a graph and allocate it in the buffers reserved by the warmup
+    // the graphs change shape with the input, so a graph can need another layout than the last graph with the same size:
+    // in that case its layout is planned first, the buffers only grow if the graph is bigger than the warmup graphs
+    // the reserve splits the graph in place, so the graph to allocate is built again after it
+    ggml_cgraph * alloc_graph(const std::function<ggml_cgraph * ()> & build);
 
     // device nullptr means CPU
     mtmd_backends(ggml_backend_dev_t device, int n_threads, int max_nodes,

@@ -5473,6 +5473,10 @@ static void stub_log_callback(enum ggml_log_level, const char *, void *) {
     // do nothing
 }
 
+int32_t mtmd_get_n_reallocs_unexpected(const mtmd_context * ctx) {
+    return ctx->backends->n_reallocs_unexpected;
+}
+
 size_t mtmd_get_compute_buffer_size(const mtmd_context * ctx) {
     size_t res = 0;
     for (const auto & [dev, size] : ctx->backends->get_mem_compute()) {

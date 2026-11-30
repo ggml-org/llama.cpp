@@ -2206,7 +2206,6 @@ static bool make_mmproj_g4(projector_type proj, mmproj_writer & w, test_model & 
                 w.tensor(fmt(TN_MM_AUDIO_MLP, 1, "weight"), {n_stack * hp.n_embd, hp.n_proj});
                 w.tensor(fmt(TN_MM_AUDIO_MLP, 2, "weight"), {hp.n_proj, hp.n_proj});
                 tm.stream = true;
-                tm.todo   = "runner: mtmd_audio_stream_init needs a [STREAMING_PAD] token, the test text model (vocab type test) has none, so the stream steps (known realloc) are not reached";
             } break;
         case PROJECTOR_TYPE_VIBEVOICE_ASR:
             {
@@ -2333,7 +2332,6 @@ static bool make_mmproj_g4(projector_type proj, mmproj_writer & w, test_model & 
                 // one extra row per table for the initial code
                 w.tensor(fmt(TN_MM_A_CODE_EMBD, "weight"), {hp.n_proj, n_bins + 1, n_q});
                 tm.stream = true;
-                tm.todo   = "runner: mtmd_audio_stream_init needs a <|text_start|> token, the test text model (vocab type test) has none";
             } break;
         default:
             return false;
@@ -4482,15 +4480,24 @@ static llama_model_ptr make_text_model(uint32_t n_embd, bool mrope) {
         gguf_set_arr_data(g.get(), key("rope.dimension_sections").c_str(), GGUF_TYPE_INT32, sections, 4);
     }
     gguf_set_val_str(g.get(), "tokenizer.ggml.model", "test");
+    // control tokens looked up by name, e.g. by the audio streams
+    const std::vector<std::string> specials = { "<s>", "[STREAMING_PAD]", "<|text_start|>" };
     std::vector<std::string> list(n_vocab);
     std::vector<const char *> ptrs(n_vocab);
     std::vector<float> scores(n_vocab, 0.0f);
+    std::vector<int32_t> types(n_vocab, LLAMA_TOKEN_TYPE_NORMAL);
     for (uint32_t i = 0; i < n_vocab; i++) {
         list[i] = "tok_" + std::to_string(i);
+        if (i < specials.size()) {
+            list[i]  = specials[i];
+            types[i] = LLAMA_TOKEN_TYPE_CONTROL;
+        }
         ptrs[i] = list[i].c_str();
     }
     gguf_set_arr_str (g.get(), "tokenizer.ggml.tokens", ptrs.data(), ptrs.size());
     gguf_set_arr_data(g.get(), "tokenizer.ggml.scores", GGUF_TYPE_FLOAT32, scores.data(), scores.size());
+    gguf_set_arr_data(g.get(), "tokenizer.ggml.token_type", GGUF_TYPE_INT32, types.data(), types.size());
+    gguf_set_val_u32 (g.get(), "tokenizer.ggml.bos_token_id", 0);
 
     llama_model_params mparams = llama_model_default_params();
     mparams.n_gpu_layers = 0;
@@ -4619,11 +4626,11 @@ struct run_ctx {
         for (float v : out) {
             finite = finite && std::isfinite(v);
         }
-        const bool realloc = buf_size != buf_size_warmup;
+        const bool realloc = buf_size != buf_size_warmup || mtmd_get_n_reallocs_unexpected(ctx) != 0;
         if (g_verbosity > 0 || realloc || !finite) {
-            printf("    %s: %-20s rows = %8zu, compute buffer = %8.2f MiB (warmup %8.2f MiB)%s%s\n",
+            printf("    %s: %-20s rows = %8zu, compute buffer = %8.2f MiB (warmup %8.2f MiB), unexpected reallocs = %d%s%s\n",
                 bc.name.c_str(), name.c_str(), n_rows,
-                buf_size / 1024.0 / 1024.0, buf_size_warmup / 1024.0 / 1024.0,
+                buf_size / 1024.0 / 1024.0, buf_size_warmup / 1024.0 / 1024.0, mtmd_get_n_reallocs_unexpected(ctx),
                 realloc ? " REALLOC" : "", finite ? "" : (out.empty() ? " EMPTY" : " NON-FINITE"));
         }
         ok = ok && !realloc && finite;
