@@ -39834,6 +39834,8 @@ static void ggml_cl_mul_mat_ext(ggml_backend_t backend, const ggml_tensor * src0
     const cl_ulong ids_nb0 = ids ? ids->nb[0] : 0;
     const cl_ulong ids_nb1 = ids ? ids->nb[1] : 0;
     const cl_long n_expert = src0->ne[2];
+    const int ne0 = dst->ne[0];
+    const int ne1 = dst->ne[1];
 
     cl_kernel kernel = backend_ctx->kernel_mul_mat_scale;
     CL_CHECK(clSetKernelArg(kernel,  0, sizeof(cl_mem),   &ed->data_device));
@@ -39847,9 +39849,17 @@ static void ggml_cl_mul_mat_ext(ggml_backend_t backend, const ggml_tensor * src0
     CL_CHECK(clSetKernelArg(kernel,  8, sizeof(cl_ulong), &ids_nb0));
     CL_CHECK(clSetKernelArg(kernel,  9, sizeof(cl_ulong), &ids_nb1));
     CL_CHECK(clSetKernelArg(kernel, 10, sizeof(cl_long),  &n_expert));
+    CL_CHECK(clSetKernelArg(kernel, 11, sizeof(int),      &ne0));
+    CL_CHECK(clSetKernelArg(kernel, 12, sizeof(int),      &ne1));
 
-    size_t global_work_size[] = { (size_t) dst->ne[0], (size_t) dst->ne[1], (size_t) (dst->ne[2]*dst->ne[3]) };
-    backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, nullptr, dst);
+    // few rows (decode): 1 element per work-item to keep enough work-items, else 8
+    const size_t nth   = 128;
+    const size_t nrows = (size_t) ne1*dst->ne[2]*dst->ne[3];
+    const size_t elems_per_item = nrows < 32 ? 1 : 8;
+    const size_t nwg   = CEIL_DIV((size_t) ne0, nth*elems_per_item);
+    size_t global_work_size[] = { nwg*nth, (size_t) ne1, (size_t) (dst->ne[2]*dst->ne[3]) };
+    size_t local_work_size[]  = { nth, 1, 1 };
+    backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, dst);
 }
 
 static void ggml_cl_scale(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
