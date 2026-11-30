@@ -78,20 +78,24 @@
 >
 	<ModelAvatar {option} size="size-5 max-md:size-7" />
 
-	<ModelId
-		aliases={option.aliases}
-		class="min-w-0 flex-1"
-		draftSidecars={option.draftSidecars}
-		hideCapabilities
-		hideModalities
-		{hideOrgName}
-		{modalities}
-		modelId={option.model}
-		tags={option.tags}
-		title={option.model}
-	/>
+	<!-- the voice role says what kind of model this is, which is what the badges beside the name
+	     say: it rides with them, where a wide name cannot push it down to the row's actions -->
+	<span class="flex min-w-0 flex-1 items-center gap-1.5">
+		<ModelId
+			aliases={option.aliases}
+			class="min-w-0"
+			draftSidecars={option.draftSidecars}
+			hideCapabilities
+			hideModalities
+			{hideOrgName}
+			{modalities}
+			modelId={option.model}
+			tags={option.tags}
+			title={option.model}
+		/>
 
-	<ModelVoiceRole model={option.model} />
+		<ModelVoiceRole model={option.model} />
+	</span>
 
 	{#if showCapabilities}
 		<ModelCapabilities {option} />
