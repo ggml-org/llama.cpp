@@ -2886,14 +2886,14 @@ static inline uint32_t (*stage_act_scales_to_l1d(
 static inline HVX_Vector hmx_pack_f32_to_f16_bias_f16(
         HVX_Vector v_lo, HVX_Vector v_hi, const uint8_t * bias_row, size_t c) {
     const HVX_VectorPair vp_b = hmx_load_bias_f32_64_f16(bias_row, c);
-    return hmx_pack_f32_to_f16_clamped(
+    return hvx_vec_f32_to_f16_clamped(
             hvx_vec_add_f32_f32(v_lo, Q6_V_lo_W(vp_b)),
             hvx_vec_add_f32_f32(v_hi, Q6_V_hi_W(vp_b)));
 }
 
 static inline HVX_Vector hmx_pack_f32_to_f16_bias_f32(
         HVX_Vector v_lo, HVX_Vector v_hi, const uint8_t * bias_row, size_t c) {
-    return hmx_pack_f32_to_f16_clamped(
+    return hvx_vec_f32_to_f16_clamped(
             hvx_vec_add_f32_f32(v_lo, hmx_load_bias_f32_32_f32(bias_row, c)),
             hvx_vec_add_f32_f32(v_hi, hmx_load_bias_f32_32_f32(bias_row, c + 32)));
 }
@@ -2903,25 +2903,25 @@ static inline HVX_Vector hmx_pack_f32_to_f16_tail_bias_f16(
     const HVX_VectorPair vp_b = hmx_load_bias_f32_64_f16(bias_row, c);
     const HVX_Vector     s0   = hvx_vec_add_f32_f32(v_lo, Q6_V_lo_W(vp_b));
     const HVX_Vector     s1   = (valid_c > 32) ? hvx_vec_add_f32_f32(v_hi, Q6_V_hi_W(vp_b)) : Q6_V_vzero();
-    return hmx_pack_f32_to_f16_clamped(s0, s1);
+    return hvx_vec_f32_to_f16_clamped(s0, s1);
 }
 
 static inline HVX_Vector hmx_pack_f32_to_f16_tail_bias_f32(
         HVX_Vector v_lo, HVX_Vector v_hi, const uint8_t * bias_row, size_t c, size_t valid_c) {
     const HVX_Vector s0 = hvx_vec_add_f32_f32(v_lo, hmx_load_bias_f32_32_f32(bias_row, c));
     const HVX_Vector s1 = (valid_c > 32) ? hvx_vec_add_f32_f32(v_hi, hmx_load_bias_f32_32_f32(bias_row, c + 32)) : Q6_V_vzero();
-    return hmx_pack_f32_to_f16_clamped(s0, s1);
+    return hvx_vec_f32_to_f16_clamped(s0, s1);
 }
 
 #define HMX_INT_PACK_FP16_ROW_none(v_lo, v_hi, bias_base, bias_rb, row_idx, c) \
-    hmx_pack_f32_to_f16_clamped((v_lo), (v_hi))
+    hvx_vec_f32_to_f16_clamped((v_lo), (v_hi))
 #define HMX_INT_PACK_FP16_ROW_f16(v_lo, v_hi, bias_base, bias_rb, row_idx, c) \
     hmx_pack_f32_to_f16_bias_f16((v_lo), (v_hi), (bias_base) + (row_idx) * (bias_rb), (c))
 #define HMX_INT_PACK_FP16_ROW_f32(v_lo, v_hi, bias_base, bias_rb, row_idx, c) \
     hmx_pack_f32_to_f16_bias_f32((v_lo), (v_hi), (bias_base) + (row_idx) * (bias_rb), (c))
 
 #define HMX_INT_PACK_FP16_TAIL_none(v_lo, v_hi, bias_base, bias_rb, row_idx, c, valid_c) \
-    hmx_pack_f32_to_f16_clamped((v_lo), (v_hi))
+    hvx_vec_f32_to_f16_clamped((v_lo), (v_hi))
 #define HMX_INT_PACK_FP16_TAIL_f16(v_lo, v_hi, bias_base, bias_rb, row_idx, c, valid_c) \
     hmx_pack_f32_to_f16_tail_bias_f16((v_lo), (v_hi), (bias_base) + (row_idx) * (bias_rb), (c), (valid_c))
 #define HMX_INT_PACK_FP16_TAIL_f32(v_lo, v_hi, bias_base, bias_rb, row_idx, c, valid_c) \
@@ -3930,10 +3930,10 @@ DEFINE_W8A8_COL_CHUNK(fp16, __fp16, ~63u, W8A8_COL_STEP_1G_FP16, W8A8_COL_STEP_2
                                        NULL, 0, n_rows, r, false, &v0_lo, &v1_lo, &v2_lo, &v3_lo);           \
         w8a8_sm_eval_tile_quad_1g_none(tile_base, dw_base, c + 32, da,                                       \
                                        NULL, 0, n_rows, r, false, &v0_hi, &v1_hi, &v2_hi, &v3_hi);           \
-        hvx_vmemu(out_row0 + c) = hmx_pack_f32_to_f16_clamped(v0_lo, v0_hi);                                 \
-        if (out_row1) hvx_vmemu(out_row1 + c) = hmx_pack_f32_to_f16_clamped(v1_lo, v1_hi);                   \
-        if (out_row2) hvx_vmemu(out_row2 + c) = hmx_pack_f32_to_f16_clamped(v2_lo, v2_hi);                   \
-        if (out_row3) hvx_vmemu(out_row3 + c) = hmx_pack_f32_to_f16_clamped(v3_lo, v3_hi);                   \
+        hvx_vmemu(out_row0 + c) = hvx_vec_f32_to_f16_clamped(v0_lo, v0_hi);                                  \
+        if (out_row1) hvx_vmemu(out_row1 + c) = hvx_vec_f32_to_f16_clamped(v1_lo, v1_hi);                    \
+        if (out_row2) hvx_vmemu(out_row2 + c) = hvx_vec_f32_to_f16_clamped(v2_lo, v2_hi);                    \
+        if (out_row3) hvx_vmemu(out_row3 + c) = hvx_vec_f32_to_f16_clamped(v3_lo, v3_hi);                    \
     }                                                                                                        \
     if (limit_c_aligned < limit_c) {                                                                         \
         const size_t c           = limit_c_aligned;                                                          \
@@ -3947,10 +3947,10 @@ DEFINE_W8A8_COL_CHUNK(fp16, __fp16, ~63u, W8A8_COL_STEP_1G_FP16, W8A8_COL_STEP_2
             w8a8_sm_eval_tile_quad_1g_none(tile_base, dw_base, c + 32, da,                                   \
                                            NULL, 0, n_rows, r, false, &v0_hi, &v1_hi, &v2_hi, &v3_hi);       \
         }                                                                                                    \
-        hvx_vec_store_u(out_row0 + c, valid_bytes, hmx_pack_f32_to_f16_clamped(v0_lo, v0_hi));               \
-        if (out_row1) hvx_vec_store_u(out_row1 + c, valid_bytes, hmx_pack_f32_to_f16_clamped(v1_lo, v1_hi)); \
-        if (out_row2) hvx_vec_store_u(out_row2 + c, valid_bytes, hmx_pack_f32_to_f16_clamped(v2_lo, v2_hi)); \
-        if (out_row3) hvx_vec_store_u(out_row3 + c, valid_bytes, hmx_pack_f32_to_f16_clamped(v3_lo, v3_hi)); \
+        hvx_vec_store_u(out_row0 + c, valid_bytes, hvx_vec_f32_to_f16_clamped(v0_lo, v0_hi));                \
+        if (out_row1) hvx_vec_store_u(out_row1 + c, valid_bytes, hvx_vec_f32_to_f16_clamped(v1_lo, v1_hi));  \
+        if (out_row2) hvx_vec_store_u(out_row2 + c, valid_bytes, hvx_vec_f32_to_f16_clamped(v2_lo, v2_hi));  \
+        if (out_row3) hvx_vec_store_u(out_row3 + c, valid_bytes, hvx_vec_f32_to_f16_clamped(v3_lo, v3_hi));  \
     }
 
 #define W8A8_SCAT_STEP_2G_FP16                                                                               \
@@ -3961,10 +3961,10 @@ DEFINE_W8A8_COL_CHUNK(fp16, __fp16, ~63u, W8A8_COL_STEP_1G_FP16, W8A8_COL_STEP_2
                                        NULL, 0, n_rows, r, false, &v0_lo, &v1_lo, &v2_lo, &v3_lo);           \
         w8a8_sm_eval_tile_quad_2g_none(tile_base0, tile_base1, dw_base, c + 32, da0, da1,                    \
                                        NULL, 0, n_rows, r, false, &v0_hi, &v1_hi, &v2_hi, &v3_hi);           \
-        hvx_vmemu(out_row0 + c) = hmx_pack_f32_to_f16_clamped(v0_lo, v0_hi);                                 \
-        if (out_row1) hvx_vmemu(out_row1 + c) = hmx_pack_f32_to_f16_clamped(v1_lo, v1_hi);                   \
-        if (out_row2) hvx_vmemu(out_row2 + c) = hmx_pack_f32_to_f16_clamped(v2_lo, v2_hi);                   \
-        if (out_row3) hvx_vmemu(out_row3 + c) = hmx_pack_f32_to_f16_clamped(v3_lo, v3_hi);                   \
+        hvx_vmemu(out_row0 + c) = hvx_vec_f32_to_f16_clamped(v0_lo, v0_hi);                                  \
+        if (out_row1) hvx_vmemu(out_row1 + c) = hvx_vec_f32_to_f16_clamped(v1_lo, v1_hi);                    \
+        if (out_row2) hvx_vmemu(out_row2 + c) = hvx_vec_f32_to_f16_clamped(v2_lo, v2_hi);                    \
+        if (out_row3) hvx_vmemu(out_row3 + c) = hvx_vec_f32_to_f16_clamped(v3_lo, v3_hi);                    \
     }                                                                                                        \
     if (limit_c_aligned < limit_c) {                                                                         \
         const size_t c           = limit_c_aligned;                                                          \
@@ -3978,10 +3978,10 @@ DEFINE_W8A8_COL_CHUNK(fp16, __fp16, ~63u, W8A8_COL_STEP_1G_FP16, W8A8_COL_STEP_2
             w8a8_sm_eval_tile_quad_2g_none(tile_base0, tile_base1, dw_base, c + 32, da0, da1,                \
                                            NULL, 0, n_rows, r, false, &v0_hi, &v1_hi, &v2_hi, &v3_hi);       \
         }                                                                                                    \
-        hvx_vec_store_u(out_row0 + c, valid_bytes, hmx_pack_f32_to_f16_clamped(v0_lo, v0_hi));               \
-        if (out_row1) hvx_vec_store_u(out_row1 + c, valid_bytes, hmx_pack_f32_to_f16_clamped(v1_lo, v1_hi)); \
-        if (out_row2) hvx_vec_store_u(out_row2 + c, valid_bytes, hmx_pack_f32_to_f16_clamped(v2_lo, v2_hi)); \
-        if (out_row3) hvx_vec_store_u(out_row3 + c, valid_bytes, hmx_pack_f32_to_f16_clamped(v3_lo, v3_hi)); \
+        hvx_vec_store_u(out_row0 + c, valid_bytes, hvx_vec_f32_to_f16_clamped(v0_lo, v0_hi));                \
+        if (out_row1) hvx_vec_store_u(out_row1 + c, valid_bytes, hvx_vec_f32_to_f16_clamped(v1_lo, v1_hi));  \
+        if (out_row2) hvx_vec_store_u(out_row2 + c, valid_bytes, hvx_vec_f32_to_f16_clamped(v2_lo, v2_hi));  \
+        if (out_row3) hvx_vec_store_u(out_row3 + c, valid_bytes, hvx_vec_f32_to_f16_clamped(v3_lo, v3_hi));  \
     }
 
 #define W8A8_SCAT_STEP_NG_FP16                                                                                 \
@@ -3992,10 +3992,10 @@ DEFINE_W8A8_COL_CHUNK(fp16, __fp16, ~63u, W8A8_COL_STEP_1G_FP16, W8A8_COL_STEP_2
                                        NULL, c, 0, n_rows, r, false, &v0_lo, &v1_lo, &v2_lo, &v3_lo);          \
         w8a8_sm_eval_tile_quad_ng_none(tile_base, dw_base, group_stride, n_groups, da_quad_base, sign_80,      \
                                        NULL, c + 32, 0, n_rows, r, false, &v0_hi, &v1_hi, &v2_hi, &v3_hi);     \
-        hvx_vmemu(out_row0 + c) = hmx_pack_f32_to_f16_clamped(v0_lo, v0_hi);                                   \
-        if (out_row1) hvx_vmemu(out_row1 + c) = hmx_pack_f32_to_f16_clamped(v1_lo, v1_hi);                     \
-        if (out_row2) hvx_vmemu(out_row2 + c) = hmx_pack_f32_to_f16_clamped(v2_lo, v2_hi);                     \
-        if (out_row3) hvx_vmemu(out_row3 + c) = hmx_pack_f32_to_f16_clamped(v3_lo, v3_hi);                     \
+        hvx_vmemu(out_row0 + c) = hvx_vec_f32_to_f16_clamped(v0_lo, v0_hi);                                    \
+        if (out_row1) hvx_vmemu(out_row1 + c) = hvx_vec_f32_to_f16_clamped(v1_lo, v1_hi);                      \
+        if (out_row2) hvx_vmemu(out_row2 + c) = hvx_vec_f32_to_f16_clamped(v2_lo, v2_hi);                      \
+        if (out_row3) hvx_vmemu(out_row3 + c) = hvx_vec_f32_to_f16_clamped(v3_lo, v3_hi);                      \
     }                                                                                                          \
     if (limit_c_aligned < limit_c) {                                                                           \
         const size_t c           = limit_c_aligned;                                                            \
@@ -4009,10 +4009,10 @@ DEFINE_W8A8_COL_CHUNK(fp16, __fp16, ~63u, W8A8_COL_STEP_1G_FP16, W8A8_COL_STEP_2
             w8a8_sm_eval_tile_quad_ng_none(tile_base, dw_base, group_stride, n_groups, da_quad_base, sign_80,  \
                                            NULL, c + 32, 0, n_rows, r, false, &v0_hi, &v1_hi, &v2_hi, &v3_hi); \
         }                                                                                                      \
-        hvx_vec_store_u(out_row0 + c, valid_bytes, hmx_pack_f32_to_f16_clamped(v0_lo, v0_hi));                 \
-        if (out_row1) hvx_vec_store_u(out_row1 + c, valid_bytes, hmx_pack_f32_to_f16_clamped(v1_lo, v1_hi));   \
-        if (out_row2) hvx_vec_store_u(out_row2 + c, valid_bytes, hmx_pack_f32_to_f16_clamped(v2_lo, v2_hi));   \
-        if (out_row3) hvx_vec_store_u(out_row3 + c, valid_bytes, hmx_pack_f32_to_f16_clamped(v3_lo, v3_hi));   \
+        hvx_vec_store_u(out_row0 + c, valid_bytes, hvx_vec_f32_to_f16_clamped(v0_lo, v0_hi));                  \
+        if (out_row1) hvx_vec_store_u(out_row1 + c, valid_bytes, hvx_vec_f32_to_f16_clamped(v1_lo, v1_hi));    \
+        if (out_row2) hvx_vec_store_u(out_row2 + c, valid_bytes, hvx_vec_f32_to_f16_clamped(v2_lo, v2_hi));    \
+        if (out_row3) hvx_vec_store_u(out_row3 + c, valid_bytes, hvx_vec_f32_to_f16_clamped(v3_lo, v3_hi));    \
     }
 
 #define W8A8_SCAT_STEP_CHUNKED_FP16                                                                               \
@@ -4025,10 +4025,10 @@ DEFINE_W8A8_COL_CHUNK(fp16, __fp16, ~63u, W8A8_COL_STEP_1G_FP16, W8A8_COL_STEP_2
         w8a8_sm_eval_tile_quad_chunked_none(tile_base, dw_base, act_scales_blk_base, group_stride, mc_pad,        \
                                             n_groups, lane, da_ptr, sign_80, NULL, c + 32, 0, n_rows, r, false,   \
                                             &v0_hi, &v1_hi, &v2_hi, &v3_hi);                                      \
-        hvx_vmemu(out_row0 + c) = hmx_pack_f32_to_f16_clamped(v0_lo, v0_hi);                                      \
-        if (out_row1) hvx_vmemu(out_row1 + c) = hmx_pack_f32_to_f16_clamped(v1_lo, v1_hi);                        \
-        if (out_row2) hvx_vmemu(out_row2 + c) = hmx_pack_f32_to_f16_clamped(v2_lo, v2_hi);                        \
-        if (out_row3) hvx_vmemu(out_row3 + c) = hmx_pack_f32_to_f16_clamped(v3_lo, v3_hi);                        \
+        hvx_vmemu(out_row0 + c) = hvx_vec_f32_to_f16_clamped(v0_lo, v0_hi);                                       \
+        if (out_row1) hvx_vmemu(out_row1 + c) = hvx_vec_f32_to_f16_clamped(v1_lo, v1_hi);                         \
+        if (out_row2) hvx_vmemu(out_row2 + c) = hvx_vec_f32_to_f16_clamped(v2_lo, v2_hi);                         \
+        if (out_row3) hvx_vmemu(out_row3 + c) = hvx_vec_f32_to_f16_clamped(v3_lo, v3_hi);                         \
     }                                                                                                             \
     if (limit_c_aligned < limit_c) {                                                                              \
         const size_t c           = limit_c_aligned;                                                               \
@@ -4044,13 +4044,13 @@ DEFINE_W8A8_COL_CHUNK(fp16, __fp16, ~63u, W8A8_COL_STEP_1G_FP16, W8A8_COL_STEP_2
                                                 n_groups, lane, da_ptr, sign_80, NULL, c + 32, 0, n_rows, r,      \
                                                 false, &v0_hi, &v1_hi, &v2_hi, &v3_hi);                           \
         }                                                                                                         \
-        hvx_vec_store_u(out_row0 + c, valid_bytes, hmx_pack_f32_to_f16_clamped(v0_lo, v0_hi));                    \
-        if (out_row1) hvx_vec_store_u(out_row1 + c, valid_bytes, hmx_pack_f32_to_f16_clamped(v1_lo, v1_hi));      \
-        if (out_row2) hvx_vec_store_u(out_row2 + c, valid_bytes, hmx_pack_f32_to_f16_clamped(v2_lo, v2_hi));      \
-        if (out_row3) hvx_vec_store_u(out_row3 + c, valid_bytes, hmx_pack_f32_to_f16_clamped(v3_lo, v3_hi));      \
+        hvx_vec_store_u(out_row0 + c, valid_bytes, hvx_vec_f32_to_f16_clamped(v0_lo, v0_hi));                     \
+        if (out_row1) hvx_vec_store_u(out_row1 + c, valid_bytes, hvx_vec_f32_to_f16_clamped(v1_lo, v1_hi));       \
+        if (out_row2) hvx_vec_store_u(out_row2 + c, valid_bytes, hvx_vec_f32_to_f16_clamped(v2_lo, v2_hi));       \
+        if (out_row3) hvx_vec_store_u(out_row3 + c, valid_bytes, hvx_vec_f32_to_f16_clamped(v3_lo, v3_hi));       \
     }
 
-typedef void (*int_output_col_chunk_fn_t)(
+typedef void (*w8a8_output_col_chunk_fn_t)(
         void * restrict dst,
         const void * restrict bias,
         const void * restrict vtcm_src,
@@ -4068,7 +4068,7 @@ typedef void (*int_output_col_chunk_fn_t)(
         uint32_t dst_cols,
         size_t bias_elem_size);
 
-#define HMX_SELECT_INT_COL_FN(DST_SFX, GRP_SFX, bias, bias_f16, dst_aligned_nt)                                \
+#define HMX_SELECT_W8A8_COL_FN(DST_SFX, GRP_SFX, bias, bias_f16, dst_aligned_nt)                               \
     ((dst_aligned_nt)                                                                                          \
         ? (!(bias) ? transfer_output_chunk_w8a8_sm_to_##DST_SFX##_col_chunk_##GRP_SFX##_none_nt                \
                    : ((bias_f16) ? transfer_output_chunk_w8a8_sm_to_##DST_SFX##_col_chunk_##GRP_SFX##_f16_nt   \
@@ -4077,7 +4077,7 @@ typedef void (*int_output_col_chunk_fn_t)(
                    : ((bias_f16) ? transfer_output_chunk_w8a8_sm_to_##DST_SFX##_col_chunk_##GRP_SFX##_f16_u    \
                                  : transfer_output_chunk_w8a8_sm_to_##DST_SFX##_col_chunk_##GRP_SFX##_f32_u)))
 
-static inline int_output_col_chunk_fn_t resolve_int_output_col_chunk_fn(
+static inline w8a8_output_col_chunk_fn_t resolve_w8a8_output_col_chunk_fn(
         uint32_t n_groups,
         size_t dst_elem_size,
         const void * bias,
@@ -4087,26 +4087,26 @@ static inline int_output_col_chunk_fn_t resolve_int_output_col_chunk_fn(
     const bool bias_f16 = (bias_elem_size == sizeof(__fp16));
     if (dst_f16) {
         if (n_groups <= 1u) {
-            return HMX_SELECT_INT_COL_FN(fp16, 1g, bias, bias_f16, dst_aligned_nt);
+            return HMX_SELECT_W8A8_COL_FN(fp16, 1g, bias, bias_f16, dst_aligned_nt);
         }
         if (n_groups == 2u) {
-            return HMX_SELECT_INT_COL_FN(fp16, 2g, bias, bias_f16, dst_aligned_nt);
+            return HMX_SELECT_W8A8_COL_FN(fp16, 2g, bias, bias_f16, dst_aligned_nt);
         }
         if (n_groups <= 16u) {
-            return HMX_SELECT_INT_COL_FN(fp16, ng, bias, bias_f16, dst_aligned_nt);
+            return HMX_SELECT_W8A8_COL_FN(fp16, ng, bias, bias_f16, dst_aligned_nt);
         }
-        return HMX_SELECT_INT_COL_FN(fp16, chunked, bias, bias_f16, dst_aligned_nt);
+        return HMX_SELECT_W8A8_COL_FN(fp16, chunked, bias, bias_f16, dst_aligned_nt);
     }
     if (n_groups <= 1u) {
-        return HMX_SELECT_INT_COL_FN(fp32, 1g, bias, bias_f16, dst_aligned_nt);
+        return HMX_SELECT_W8A8_COL_FN(fp32, 1g, bias, bias_f16, dst_aligned_nt);
     }
     if (n_groups == 2u) {
-        return HMX_SELECT_INT_COL_FN(fp32, 2g, bias, bias_f16, dst_aligned_nt);
+        return HMX_SELECT_W8A8_COL_FN(fp32, 2g, bias, bias_f16, dst_aligned_nt);
     }
     if (n_groups <= 16u) {
-        return HMX_SELECT_INT_COL_FN(fp32, ng, bias, bias_f16, dst_aligned_nt);
+        return HMX_SELECT_W8A8_COL_FN(fp32, ng, bias, bias_f16, dst_aligned_nt);
     }
-    return HMX_SELECT_INT_COL_FN(fp32, chunked, bias, bias_f16, dst_aligned_nt);
+    return HMX_SELECT_W8A8_COL_FN(fp32, chunked, bias, bias_f16, dst_aligned_nt);
 }
 
 // --- Fused W8A8 GLU Epilogue (paired gate/up -> f(gate) * up) ---
@@ -4137,10 +4137,10 @@ static __attribute__((noinline)) void w8a8_sm_glu_eval_1g_pair_hf(
     HVX_Vector lo0, lo1, lo2, lo3, hi0, hi1, hi2, hi3;
     w8a8_sm_eval_tile_quad_1g_none(tp, dwp, 0,  da0, NULL, 0, 4, 0, true, &lo0, &lo1, &lo2, &lo3);
     w8a8_sm_eval_tile_quad_1g_none(tp, dwp, 32, da0, NULL, 0, 4, 0, true, &hi0, &hi1, &hi2, &hi3);
-    out_hf[0] = hmx_pack_f32_to_f16_clamped(lo0, hi0);
-    out_hf[1] = hmx_pack_f32_to_f16_clamped(lo1, hi1);
-    out_hf[2] = hmx_pack_f32_to_f16_clamped(lo2, hi2);
-    out_hf[3] = hmx_pack_f32_to_f16_clamped(lo3, hi3);
+    out_hf[0] = hvx_vec_f32_to_f16_clamped(lo0, hi0);
+    out_hf[1] = hvx_vec_f32_to_f16_clamped(lo1, hi1);
+    out_hf[2] = hvx_vec_f32_to_f16_clamped(lo2, hi2);
+    out_hf[3] = hvx_vec_f32_to_f16_clamped(lo3, hi3);
 }
 
 static __attribute__((noinline)) void w8a8_sm_glu_eval_1g_strip_hf(
@@ -4156,10 +4156,10 @@ static __attribute__((noinline)) void w8a8_sm_glu_eval_1g_strip_hf(
         HVX_Vector lo0, lo1, lo2, lo3, hi0, hi1, hi2, hi3;
         w8a8_sm_eval_tile_quad_1g_none(tp, dwp, c,      da0, NULL, 0, 4, 0, true, &lo0, &lo1, &lo2, &lo3);
         w8a8_sm_eval_tile_quad_1g_none(tp, dwp, c + 32, da0, NULL, 0, 4, 0, true, &hi0, &hi1, &hi2, &hi3);
-        hvx_vmem(dst + c + 0 * dst_stride) = hmx_pack_f32_to_f16_clamped(lo0, hi0);
-        hvx_vmem(dst + c + 1 * dst_stride) = hmx_pack_f32_to_f16_clamped(lo1, hi1);
-        hvx_vmem(dst + c + 2 * dst_stride) = hmx_pack_f32_to_f16_clamped(lo2, hi2);
-        hvx_vmem(dst + c + 3 * dst_stride) = hmx_pack_f32_to_f16_clamped(lo3, hi3);
+        hvx_vmem(dst + c + 0 * dst_stride) = hvx_vec_f32_to_f16_clamped(lo0, hi0);
+        hvx_vmem(dst + c + 1 * dst_stride) = hvx_vec_f32_to_f16_clamped(lo1, hi1);
+        hvx_vmem(dst + c + 2 * dst_stride) = hvx_vec_f32_to_f16_clamped(lo2, hi2);
+        hvx_vmem(dst + c + 3 * dst_stride) = hvx_vec_f32_to_f16_clamped(lo3, hi3);
     }
 }
 
@@ -4183,10 +4183,10 @@ static __attribute__((noinline)) void w8a8_sm_glu_eval_2g_pair_hf(
     HVX_Vector lo0, lo1, lo2, lo3, hi0, hi1, hi2, hi3;
     w8a8_sm_eval_tile_quad_2g_none(tp0, tp1, dwp, 0,  da0, da1, NULL, 0, 4, 0, true, &lo0, &lo1, &lo2, &lo3);
     w8a8_sm_eval_tile_quad_2g_none(tp0, tp1, dwp, 32, da0, da1, NULL, 0, 4, 0, true, &hi0, &hi1, &hi2, &hi3);
-    out_hf[0] = hmx_pack_f32_to_f16_clamped(lo0, hi0);
-    out_hf[1] = hmx_pack_f32_to_f16_clamped(lo1, hi1);
-    out_hf[2] = hmx_pack_f32_to_f16_clamped(lo2, hi2);
-    out_hf[3] = hmx_pack_f32_to_f16_clamped(lo3, hi3);
+    out_hf[0] = hvx_vec_f32_to_f16_clamped(lo0, hi0);
+    out_hf[1] = hvx_vec_f32_to_f16_clamped(lo1, hi1);
+    out_hf[2] = hvx_vec_f32_to_f16_clamped(lo2, hi2);
+    out_hf[3] = hvx_vec_f32_to_f16_clamped(lo3, hi3);
 }
 
 static __attribute__((noinline)) void w8a8_sm_glu_eval_2g_strip_hf(
@@ -4204,10 +4204,10 @@ static __attribute__((noinline)) void w8a8_sm_glu_eval_2g_strip_hf(
         HVX_Vector lo0, lo1, lo2, lo3, hi0, hi1, hi2, hi3;
         w8a8_sm_eval_tile_quad_2g_none(tp0, tp1, dwp, c,      da0, da1, NULL, 0, 4, 0, true, &lo0, &lo1, &lo2, &lo3);
         w8a8_sm_eval_tile_quad_2g_none(tp0, tp1, dwp, c + 32, da0, da1, NULL, 0, 4, 0, true, &hi0, &hi1, &hi2, &hi3);
-        hvx_vmem(dst + c + 0 * dst_stride) = hmx_pack_f32_to_f16_clamped(lo0, hi0);
-        hvx_vmem(dst + c + 1 * dst_stride) = hmx_pack_f32_to_f16_clamped(lo1, hi1);
-        hvx_vmem(dst + c + 2 * dst_stride) = hmx_pack_f32_to_f16_clamped(lo2, hi2);
-        hvx_vmem(dst + c + 3 * dst_stride) = hmx_pack_f32_to_f16_clamped(lo3, hi3);
+        hvx_vmem(dst + c + 0 * dst_stride) = hvx_vec_f32_to_f16_clamped(lo0, hi0);
+        hvx_vmem(dst + c + 1 * dst_stride) = hvx_vec_f32_to_f16_clamped(lo1, hi1);
+        hvx_vmem(dst + c + 2 * dst_stride) = hvx_vec_f32_to_f16_clamped(lo2, hi2);
+        hvx_vmem(dst + c + 3 * dst_stride) = hvx_vec_f32_to_f16_clamped(lo3, hi3);
     }
 }
 
@@ -4235,10 +4235,10 @@ static __attribute__((noinline)) void w8a8_sm_glu_eval_chunked_quad(
 }
 
 static __attribute__((noinline)) void w8a8_sm_glu_pack_quad_hf(const HVX_Vector * restrict q, HVX_Vector * restrict out_hf) {
-    out_hf[0] = hmx_pack_f32_to_f16_clamped(q[0], q[4]);
-    out_hf[1] = hmx_pack_f32_to_f16_clamped(q[1], q[5]);
-    out_hf[2] = hmx_pack_f32_to_f16_clamped(q[2], q[6]);
-    out_hf[3] = hmx_pack_f32_to_f16_clamped(q[3], q[7]);
+    out_hf[0] = hvx_vec_f32_to_f16_clamped(q[0], q[4]);
+    out_hf[1] = hvx_vec_f32_to_f16_clamped(q[1], q[5]);
+    out_hf[2] = hvx_vec_f32_to_f16_clamped(q[2], q[6]);
+    out_hf[3] = hvx_vec_f32_to_f16_clamped(q[3], q[7]);
 }
 
 static __attribute__((noinline)) void w8a8_sm_glu_pack_and_store_tail_fp16(
@@ -4252,24 +4252,24 @@ static __attribute__((noinline)) void w8a8_sm_glu_pack_and_store_tail_fp16(
     HVX_Vector g_hf[4] __attribute__((aligned(128)));
     HVX_Vector u_hf[4] __attribute__((aligned(128)));
     if (valid_c > 32) {
-        g_hf[0] = hmx_pack_f32_to_f16_clamped(g_q[0], g_q[4]);
-        g_hf[1] = hmx_pack_f32_to_f16_clamped(g_q[1], g_q[5]);
-        g_hf[2] = hmx_pack_f32_to_f16_clamped(g_q[2], g_q[6]);
-        g_hf[3] = hmx_pack_f32_to_f16_clamped(g_q[3], g_q[7]);
-        u_hf[0] = hmx_pack_f32_to_f16_clamped(u_q[0], u_q[4]);
-        u_hf[1] = hmx_pack_f32_to_f16_clamped(u_q[1], u_q[5]);
-        u_hf[2] = hmx_pack_f32_to_f16_clamped(u_q[2], u_q[6]);
-        u_hf[3] = hmx_pack_f32_to_f16_clamped(u_q[3], u_q[7]);
+        g_hf[0] = hvx_vec_f32_to_f16_clamped(g_q[0], g_q[4]);
+        g_hf[1] = hvx_vec_f32_to_f16_clamped(g_q[1], g_q[5]);
+        g_hf[2] = hvx_vec_f32_to_f16_clamped(g_q[2], g_q[6]);
+        g_hf[3] = hvx_vec_f32_to_f16_clamped(g_q[3], g_q[7]);
+        u_hf[0] = hvx_vec_f32_to_f16_clamped(u_q[0], u_q[4]);
+        u_hf[1] = hvx_vec_f32_to_f16_clamped(u_q[1], u_q[5]);
+        u_hf[2] = hvx_vec_f32_to_f16_clamped(u_q[2], u_q[6]);
+        u_hf[3] = hvx_vec_f32_to_f16_clamped(u_q[3], u_q[7]);
     } else {
         const HVX_Vector z = Q6_V_vzero();
-        g_hf[0] = hmx_pack_f32_to_f16_clamped(g_q[0], z);
-        g_hf[1] = hmx_pack_f32_to_f16_clamped(g_q[1], z);
-        g_hf[2] = hmx_pack_f32_to_f16_clamped(g_q[2], z);
-        g_hf[3] = hmx_pack_f32_to_f16_clamped(g_q[3], z);
-        u_hf[0] = hmx_pack_f32_to_f16_clamped(u_q[0], z);
-        u_hf[1] = hmx_pack_f32_to_f16_clamped(u_q[1], z);
-        u_hf[2] = hmx_pack_f32_to_f16_clamped(u_q[2], z);
-        u_hf[3] = hmx_pack_f32_to_f16_clamped(u_q[3], z);
+        g_hf[0] = hvx_vec_f32_to_f16_clamped(g_q[0], z);
+        g_hf[1] = hvx_vec_f32_to_f16_clamped(g_q[1], z);
+        g_hf[2] = hvx_vec_f32_to_f16_clamped(g_q[2], z);
+        g_hf[3] = hvx_vec_f32_to_f16_clamped(g_q[3], z);
+        u_hf[0] = hvx_vec_f32_to_f16_clamped(u_q[0], z);
+        u_hf[1] = hvx_vec_f32_to_f16_clamped(u_q[1], z);
+        u_hf[2] = hvx_vec_f32_to_f16_clamped(u_q[2], z);
+        u_hf[3] = hvx_vec_f32_to_f16_clamped(u_q[3], z);
     }
     const uint32_t valid_bytes = (uint32_t) (valid_c * sizeof(__fp16));
     st->store_tail_fn(dst, dst_stride, g_hf, u_hf, (valid_rows << 16) | valid_bytes);
@@ -4574,7 +4574,7 @@ static __attribute__((noinline)) void transfer_output_chunk_w8a8_sm_glu_##DST_SF
 DEFINE_W8A8_GLU_COL_CHUNKS(fp16, __fp16, ~63u, W8A8_GLU_LOOP_FP16_1G, W8A8_GLU_LOOP_FP16_2G, W8A8_GLU_LOOP_FP16_NG, W8A8_GLU_LOOP_FP16_CHK)
 DEFINE_W8A8_GLU_COL_CHUNKS(fp32, float,  ~31u, W8A8_GLU_LOOP_FP32_1G, W8A8_GLU_LOOP_FP32_2G, W8A8_GLU_LOOP_FP32_NG, W8A8_GLU_LOOP_FP32_CHK)
 
-static inline bool resolve_int_output_glu_fns(
+static inline bool resolve_w8a8_output_glu_fns(
         uint32_t n_groups,
         uint8_t glu_op,
         size_t dst_elem_size,

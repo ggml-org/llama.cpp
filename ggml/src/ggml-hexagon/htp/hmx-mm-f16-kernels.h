@@ -460,24 +460,7 @@ static void dequantize_tiled_weight_to_fp16_task_q6_k(
     }
 }
 
-#define NVFP4_UE4M3_F16_MAN_SHIFT  7       // 10 - 3 mantissa bits
-#define NVFP4_UE4M3_F16_REBIAS     0x2000  // (15 - 7) << 10
-#define NVFP4_UE4M3_F16_SUB_SCALE  0x1800  // 2^-9 as fp16 bits
 #define IQ2XXS_D_SCALE_F16         0x3000  // 0.125 as fp16 bits
-
-// UE4M3 codes in the low byte of each halfword -> fp16
-static inline HVX_Vector nvfp4_ue4m3_to_f16(HVX_Vector v_code) {
-    HVX_Vector v_mask = Q6_Vh_vsplat_R(NVFP4_UE4M3_MASK);
-    HVX_Vector v_x    = Q6_V_vand_VV(v_code, v_mask);
-
-    HVX_Vector v_norm = Q6_Vh_vadd_VhVh(Q6_Vh_vasl_VhR(v_x, NVFP4_UE4M3_F16_MAN_SHIFT), Q6_Vh_vsplat_R(NVFP4_UE4M3_F16_REBIAS));
-    HVX_Vector v_sub  = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(v_x), Q6_Vh_vsplat_R(NVFP4_UE4M3_F16_SUB_SCALE)));
-
-    HVX_VectorPred q_sub = Q6_Q_vcmp_gt_VhVh(Q6_Vh_vsplat_R(NVFP4_UE4M3_MIN_NORMAL), v_x);
-    HVX_VectorPred q_nan = Q6_Q_vcmp_eq_VhVh(v_x, v_mask);
-
-    return Q6_V_vmux_QVV(q_nan, Q6_V_vzero(), Q6_V_vmux_QVV(q_sub, v_sub, v_norm));
-}
 
 // NVFP4 tiles are MXFP4 quants with one UE4M3 scale per 16 k (sub-block 0: k 0..15, sub-block 1: k 16..31)
 static void dequantize_tiled_weight_to_fp16_task_nvfp4(
@@ -1031,42 +1014,14 @@ static void core_dot_chunk_fp16(__fp16 *restrict output, const __fp16 *restrict 
     }
 }
 
-// output : fp16 -> f32 / f16
-
-static inline HVX_Vector hmx_load_bias_f32_32_f16(const void * bias_row_base, size_t c) {
-    const __fp16 * p = (const __fp16 *) bias_row_base + c;
-    return Q6_V_lo_W(hvx_vec_f16_to_f32(hvx_vmemu(p)));
-}
-
-static inline HVX_Vector hmx_load_bias_f32_32_f32(const void * bias_row_base, size_t c) {
-    const float * p = (const float *) bias_row_base + c;
-    return hvx_vmemu(p);
-}
-
-static inline HVX_VectorPair hmx_load_bias_f32_64_f16(const void * bias_row_base, size_t c) {
-    const __fp16 * p = (const __fp16 *) bias_row_base + c;
-    return hvx_vec_f16_to_f32(hvx_vmemu(p));
-}
-
-static inline HVX_VectorPair hmx_load_bias_f32_64_f32(const void * bias_row_base, size_t c) {
-    const float * p = (const float *) bias_row_base + c;
-    return Q6_W_vcombine_VV(hvx_vmemu(p + 32), hvx_vmemu(p));
-}
-
-static inline HVX_Vector hmx_pack_f32_to_f16_clamped(HVX_Vector v0, HVX_Vector v1) {
-    const HVX_Vector max_f16 = hvx_vec_splat_f32(65504.0f);
-    const HVX_Vector min_f16 = hvx_vec_splat_f32(-65504.0f);
-    v0 = Q6_Vsf_vmax_VsfVsf(min_f16, Q6_Vsf_vmin_VsfVsf(max_f16, v0));
-    v1 = Q6_Vsf_vmax_VsfVsf(min_f16, Q6_Vsf_vmin_VsfVsf(max_f16, v1));
-    return hvx_vec_f32_to_f16(v0, v1);
-}
+// output : f16 -> f32 / f16
 
 static inline HVX_Vector hmx_add_bias_to_f16_vec64_f16(HVX_Vector v_f16, const void * bias_row_base, size_t c) {
     HVX_VectorPair vp_dst  = hvx_vec_f16_to_f32(v_f16);
     HVX_VectorPair vp_bias = hmx_load_bias_f32_64_f16(bias_row_base, c);
     HVX_Vector v0 = hvx_vec_add_f32_f32(Q6_V_lo_W(vp_dst), Q6_V_lo_W(vp_bias));
     HVX_Vector v1 = hvx_vec_add_f32_f32(Q6_V_hi_W(vp_dst), Q6_V_hi_W(vp_bias));
-    return hmx_pack_f32_to_f16_clamped(v0, v1);
+    return hvx_vec_f32_to_f16_clamped(v0, v1);
 }
 
 static inline HVX_Vector hmx_add_bias_to_f16_vec64_f32(HVX_Vector v_f16, const void * bias_row_base, size_t c) {
@@ -1074,7 +1029,7 @@ static inline HVX_Vector hmx_add_bias_to_f16_vec64_f32(HVX_Vector v_f16, const v
     HVX_VectorPair vp_bias = hmx_load_bias_f32_64_f32(bias_row_base, c);
     HVX_Vector v0 = hvx_vec_add_f32_f32(Q6_V_lo_W(vp_dst), Q6_V_lo_W(vp_bias));
     HVX_Vector v1 = hvx_vec_add_f32_f32(Q6_V_hi_W(vp_dst), Q6_V_hi_W(vp_bias));
-    return hmx_pack_f32_to_f16_clamped(v0, v1);
+    return hvx_vec_f32_to_f16_clamped(v0, v1);
 }
 
 static inline HVX_Vector hmx_add_bias_to_f16_tail_f16(HVX_Vector v_f16, const void * bias_row_base, size_t c, size_t valid_c) {
@@ -1082,28 +1037,28 @@ static inline HVX_Vector hmx_add_bias_to_f16_tail_f16(HVX_Vector v_f16, const vo
     HVX_VectorPair vp_bias = hmx_load_bias_f32_64_f16(bias_row_base, c);
     HVX_Vector v0 = hvx_vec_add_f32_f32(Q6_V_lo_W(vp_dst), Q6_V_lo_W(vp_bias));
     HVX_Vector v1 = (valid_c > 32) ? hvx_vec_add_f32_f32(Q6_V_hi_W(vp_dst), Q6_V_hi_W(vp_bias)) : Q6_V_vzero();
-    return hmx_pack_f32_to_f16_clamped(v0, v1);
+    return hvx_vec_f32_to_f16_clamped(v0, v1);
 }
 
 static inline HVX_Vector hmx_add_bias_to_f16_tail_f32(HVX_Vector v_f16, const void * bias_row_base, size_t c, size_t valid_c) {
     HVX_VectorPair vp_dst = hvx_vec_f16_to_f32(v_f16);
     HVX_Vector v0 = hvx_vec_add_f32_f32(Q6_V_lo_W(vp_dst), hmx_load_bias_f32_32_f32(bias_row_base, c));
     HVX_Vector v1 = (valid_c > 32) ? hvx_vec_add_f32_f32(Q6_V_hi_W(vp_dst), hmx_load_bias_f32_32_f32(bias_row_base, c + 32)) : Q6_V_vzero();
-    return hmx_pack_f32_to_f16_clamped(v0, v1);
+    return hvx_vec_f32_to_f16_clamped(v0, v1);
 }
 
 static inline HVX_Vector hmx_scale_f16_vec64_f32(HVX_Vector v_f16, const float * restrict w_scale, size_t c, uint32_t c_mask) {
     HVX_VectorPair vp = hvx_vec_f16_to_f32(v_f16);
     HVX_Vector v0 = hvx_vec_mul_f32_f32(Q6_V_lo_W(vp), hvx_vmem(w_scale + (c & c_mask)));
     HVX_Vector v1 = hvx_vec_mul_f32_f32(Q6_V_hi_W(vp), hvx_vmem(w_scale + ((c + 32) & c_mask)));
-    return hmx_pack_f32_to_f16_clamped(v0, v1);
+    return hvx_vec_f32_to_f16_clamped(v0, v1);
 }
 
 static inline HVX_Vector hmx_scale_f16_tail_f32(HVX_Vector v_f16, const float * restrict w_scale, size_t c, uint32_t c_mask, size_t valid_c) {
     HVX_VectorPair vp = hvx_vec_f16_to_f32(v_f16);
     HVX_Vector v0 = hvx_vec_mul_f32_f32(Q6_V_lo_W(vp), hvx_vmem(w_scale + (c & c_mask)));
     HVX_Vector v1 = (valid_c > 32) ? hvx_vec_mul_f32_f32(Q6_V_hi_W(vp), hvx_vmem(w_scale + ((c + 32) & c_mask))) : Q6_V_vzero();
-    return hmx_pack_f32_to_f16_clamped(v0, v1);
+    return hvx_vec_f32_to_f16_clamped(v0, v1);
 }
 
 static inline HVX_Vector hmx_scale_add_bias_to_f16_vec64_f16(
@@ -1112,7 +1067,7 @@ static inline HVX_Vector hmx_scale_add_bias_to_f16_vec64_f16(
     HVX_VectorPair vp_bias = hvx_vec_f16_to_f32(hvx_vmemu((const __fp16 *) bias_row_base + c));
     HVX_Vector v0 = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(Q6_V_lo_W(vp_dst), hvx_vmem(w_scale + (c & c_mask))), Q6_V_lo_W(vp_bias));
     HVX_Vector v1 = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(Q6_V_hi_W(vp_dst), hvx_vmem(w_scale + ((c + 32) & c_mask))), Q6_V_hi_W(vp_bias));
-    return hmx_pack_f32_to_f16_clamped(v0, v1);
+    return hvx_vec_f32_to_f16_clamped(v0, v1);
 }
 
 static inline HVX_Vector hmx_scale_add_bias_to_f16_vec64_f32(
@@ -1120,7 +1075,7 @@ static inline HVX_Vector hmx_scale_add_bias_to_f16_vec64_f32(
     HVX_VectorPair vp_dst = hvx_vec_f16_to_f32(v_f16);
     HVX_Vector v0 = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(Q6_V_lo_W(vp_dst), hvx_vmem(w_scale + (c & c_mask))), hmx_load_bias_f32_32_f32(bias_row_base, c));
     HVX_Vector v1 = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(Q6_V_hi_W(vp_dst), hvx_vmem(w_scale + ((c + 32) & c_mask))), hmx_load_bias_f32_32_f32(bias_row_base, c + 32));
-    return hmx_pack_f32_to_f16_clamped(v0, v1);
+    return hvx_vec_f32_to_f16_clamped(v0, v1);
 }
 
 static inline HVX_Vector hmx_scale_add_bias_to_f16_tail_f16(
@@ -1130,7 +1085,7 @@ static inline HVX_Vector hmx_scale_add_bias_to_f16_tail_f16(
     HVX_Vector v1 = (valid_c > 32)
         ? hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(Q6_V_hi_W(vp_dst), hvx_vmem(w_scale + ((c + 32) & c_mask))), hmx_load_bias_f32_32_f16(bias_row_base, c + 32))
         : Q6_V_vzero();
-    return hmx_pack_f32_to_f16_clamped(v0, v1);
+    return hvx_vec_f32_to_f16_clamped(v0, v1);
 }
 
 static inline HVX_Vector hmx_scale_add_bias_to_f16_tail_f32(
@@ -1140,7 +1095,7 @@ static inline HVX_Vector hmx_scale_add_bias_to_f16_tail_f32(
     HVX_Vector v1 = (valid_c > 32)
         ? hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(Q6_V_hi_W(vp_dst), hvx_vmem(w_scale + ((c + 32) & c_mask))), hmx_load_bias_f32_32_f32(bias_row_base, c + 32))
         : Q6_V_vzero();
-    return hmx_pack_f32_to_f16_clamped(v0, v1);
+    return hvx_vec_f32_to_f16_clamped(v0, v1);
 }
 
 #define HMX_FP16_ADD_BIAS_F32_NONE(v_out, row_ptr, c)        (v_out)
@@ -1728,351 +1683,7 @@ static void transfer_activation_row_pair_f16_to_f16_col_chunk(
     }
 }
 
-static inline HVX_Vector hvx_vec_load_u(const void * restrict src, uint32_t n) {
-    const HVX_Vector * restrict vsrc = (const HVX_Vector *) ((uintptr_t) src & ~(uintptr_t) 127);
-    const uint32_t left_off  = (uint32_t) ((uintptr_t) src & 127);
-    const uint32_t right_off = left_off + n;
-    HVX_Vector v = (right_off > 128) ? Q6_V_valign_VVR(vsrc[1], vsrc[0], left_off) : Q6_V_vror_VR(vsrc[0], left_off);
-    return Q6_V_vand_QV(Q6_Q_vsetq2_R(n), v);
-}
-
-// --- Shared HMX GLU Store Helpers & FP16-HMX GLU Epilogue ---
-
-static inline HVX_Vector hmx_glu_geglu_arg_f16(HVX_Vector x) {
-    // 0.5 * x * (1 + tanh(inner)) = x * sigmoid(2 * inner)
-    const HVX_Vector v_c0 = hvx_vec_splat_f16(2.0f * 0.7978845608028654f * 0.044715f);
-    const HVX_Vector v_c1 = hvx_vec_splat_f16(2.0f * 0.7978845608028654f);
-    const HVX_Vector x2   = hvx_vec_mul_f16_f16(x, x);
-    const HVX_Vector poly = hvx_vec_add_f16_f16(hvx_vec_mul_f16_f16(x2, v_c0), v_c1);
-    return hvx_vec_mul_f16_f16(x, poly);
-}
-
-static inline HVX_Vector hmx_glu_geglu_arg_f32(HVX_Vector x) {
-    const HVX_Vector v_c0 = hvx_vec_splat_f32(2.0f * 0.7978845608028654f * 0.044715f);
-    const HVX_Vector v_c1 = hvx_vec_splat_f32(2.0f * 0.7978845608028654f);
-    const HVX_Vector x2   = hvx_vec_mul_f32_f32(x, x);
-    const HVX_Vector poly = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(x2, v_c0), v_c1);
-    return hvx_vec_mul_f32_f32(x, poly);
-}
-
-#define HMX_GLU_ARG_SWIGLU_F16(x)       (x)
-#define HMX_GLU_ARG_SWIGLU_F32(x)       (x)
-#define HMX_GLU_ARG_GEGLU_F16(x)        hmx_glu_geglu_arg_f16(x)
-#define HMX_GLU_ARG_GEGLU_F32(x)        hmx_glu_geglu_arg_f32(x)
-#define HMX_GLU_ARG_GEGLU_QUICK_F16(x)  hvx_vec_mul_f16_f16((x), hvx_vec_splat_f16(1.702f))
-#define HMX_GLU_ARG_GEGLU_QUICK_F32(x)  hvx_vec_mul_f32_f32((x), hvx_vec_splat_f32(1.702f))
-
-// Sigmoid-based GLU stores: out = g * sigmoid(ARG(g)) * u (vtcm_res_out is always 128B aligned).
-#define DEFINE_HMX_SIG_GLU_STORE(NAME, ARG_F16, ARG_F32)                                                         \
-static __attribute__((noinline)) void hmx_glu_##NAME##_store_tail_fp16(                                          \
-        void * restrict dst_ptr,                                                                                 \
-        size_t dst_stride,                                                                                       \
-        const HVX_Vector * restrict g_hf,                                                                        \
-        const HVX_Vector * restrict u_hf,                                                                        \
-        uint32_t rows_and_bytes) {                                                                               \
-    __fp16 * restrict dst         = (__fp16 *) dst_ptr;                                                          \
-    const uint32_t    valid_rows  = rows_and_bytes >> 16;                                                        \
-    const size_t      valid_bytes = rows_and_bytes & 0xffffu;                                                    \
-    _Pragma("clang loop pipeline(disable) unroll(disable)")                                                      \
-    for (uint32_t k = 0; k < valid_rows; ++k) {                                                                  \
-        const HVX_Vector g   = g_hf[k];                                                                          \
-        const HVX_Vector sig = hvx_vec_fast_sigmoid_f16(ARG_F16(g));                                             \
-        const HVX_Vector out = hvx_vec_mul_f16_f16(hvx_vec_mul_f16_f16(g, sig), u_hf[k]);                        \
-        hvx_vec_store_u(dst + k * dst_stride, valid_bytes, out);                                                 \
-    }                                                                                                            \
-}                                                                                                                \
-static __attribute__((noinline)) void hmx_glu_##NAME##_store_quad_fp16(                                          \
-        void * restrict dst_ptr,                                                                                 \
-        size_t dst_stride,                                                                                       \
-        const HVX_Vector * restrict g_hf,                                                                        \
-        const HVX_Vector * restrict u_hf,                                                                        \
-        uint32_t valid_rows) {                                                                                   \
-    __fp16 * restrict dst = (__fp16 *) dst_ptr;                                                                  \
-    if (valid_rows == 4u) {                                                                                      \
-        const HVX_Vector     g0  = g_hf[0];                                                                      \
-        const HVX_Vector     g1  = g_hf[1];                                                                      \
-        const HVX_VectorPair s01 = hvx_vec_fast_sigmoid_f16_pair(ARG_F16(g0), ARG_F16(g1));                      \
-        hvx_vmem(dst + 0 * dst_stride) = hvx_vec_mul_f16_f16(hvx_vec_mul_f16_f16(g0, Q6_V_lo_W(s01)), u_hf[0]);  \
-        hvx_vmem(dst + 1 * dst_stride) = hvx_vec_mul_f16_f16(hvx_vec_mul_f16_f16(g1, Q6_V_hi_W(s01)), u_hf[1]);  \
-        const HVX_Vector     g2  = g_hf[2];                                                                      \
-        const HVX_Vector     g3  = g_hf[3];                                                                      \
-        const HVX_VectorPair s23 = hvx_vec_fast_sigmoid_f16_pair(ARG_F16(g2), ARG_F16(g3));                      \
-        hvx_vmem(dst + 2 * dst_stride) = hvx_vec_mul_f16_f16(hvx_vec_mul_f16_f16(g2, Q6_V_lo_W(s23)), u_hf[2]);  \
-        hvx_vmem(dst + 3 * dst_stride) = hvx_vec_mul_f16_f16(hvx_vec_mul_f16_f16(g3, Q6_V_hi_W(s23)), u_hf[3]);  \
-        return;                                                                                                  \
-    }                                                                                                            \
-    hmx_glu_##NAME##_store_tail_fp16(dst, dst_stride, g_hf, u_hf, (valid_rows << 16) | 128u);                    \
-}                                                                                                                \
-static __attribute__((noinline)) void hmx_glu_##NAME##_store_tail_fp32(                                          \
-        void * restrict dst_ptr,                                                                                 \
-        size_t dst_stride,                                                                                       \
-        const HVX_Vector * restrict g_q,                                                                         \
-        const HVX_Vector * restrict u_q,                                                                         \
-        uint32_t rows_and_bytes) {                                                                               \
-    float * restrict dst         = (float *) dst_ptr;                                                            \
-    const uint32_t   valid_rows  = rows_and_bytes >> 16;                                                         \
-    const size_t     valid_bytes = rows_and_bytes & 0xffffu;                                                     \
-    const HVX_Vector v_one       = hvx_vec_splat_f32(1.0f);                                                      \
-    const HVX_Vector v_max_exp   = hvx_vec_splat_f32(87.0f);                                                     \
-    const HVX_Vector v_min_exp   = hvx_vec_splat_f32(-87.0f);                                                    \
-    _Pragma("clang loop unroll(disable)")                                                                        \
-    for (uint32_t k = 0; k < valid_rows; ++k) {                                                                  \
-        const HVX_Vector g   = g_q[k];                                                                           \
-        const HVX_Vector sig = hvx_vec_fast_sigmoid_f32_guard(ARG_F32(g), v_one, v_max_exp, v_min_exp);          \
-        const HVX_Vector out = hvx_vec_mul_f32_f32(hvx_vec_mul_f32_f32(g, sig), u_q[k]);                         \
-        hvx_vec_store_u(dst + k * dst_stride, valid_bytes, out);                                                 \
-    }                                                                                                            \
-}                                                                                                                \
-static __attribute__((noinline)) void hmx_glu_##NAME##_store_quad_fp32(                                          \
-        void * restrict dst_ptr,                                                                                 \
-        size_t dst_stride,                                                                                       \
-        const HVX_Vector * restrict g_q,                                                                         \
-        const HVX_Vector * restrict u_q,                                                                         \
-        uint32_t valid_rows) {                                                                                   \
-    float * restrict dst       = (float *) dst_ptr;                                                              \
-    const HVX_Vector v_one     = hvx_vec_splat_f32(1.0f);                                                        \
-    const HVX_Vector v_max_exp = hvx_vec_splat_f32(87.0f);                                                       \
-    const HVX_Vector v_min_exp = hvx_vec_splat_f32(-87.0f);                                                      \
-    if (valid_rows == 4u) {                                                                                      \
-        const HVX_Vector     g0  = g_q[0];                                                                       \
-        const HVX_Vector     g1  = g_q[1];                                                                       \
-        const HVX_VectorPair s01 = hvx_vec_fast_sigmoid_f32_guard_pair(ARG_F32(g0), ARG_F32(g1),                 \
-                                                                       v_one, v_max_exp, v_min_exp);             \
-        hvx_vmem(dst + 0 * dst_stride) = hvx_vec_mul_f32_f32(hvx_vec_mul_f32_f32(g0, Q6_V_lo_W(s01)), u_q[0]);   \
-        hvx_vmem(dst + 1 * dst_stride) = hvx_vec_mul_f32_f32(hvx_vec_mul_f32_f32(g1, Q6_V_hi_W(s01)), u_q[1]);   \
-        const HVX_Vector     g2  = g_q[2];                                                                       \
-        const HVX_Vector     g3  = g_q[3];                                                                       \
-        const HVX_VectorPair s23 = hvx_vec_fast_sigmoid_f32_guard_pair(ARG_F32(g2), ARG_F32(g3),                 \
-                                                                       v_one, v_max_exp, v_min_exp);             \
-        hvx_vmem(dst + 2 * dst_stride) = hvx_vec_mul_f32_f32(hvx_vec_mul_f32_f32(g2, Q6_V_lo_W(s23)), u_q[2]);   \
-        hvx_vmem(dst + 3 * dst_stride) = hvx_vec_mul_f32_f32(hvx_vec_mul_f32_f32(g3, Q6_V_hi_W(s23)), u_q[3]);   \
-        return;                                                                                                  \
-    }                                                                                                            \
-    hmx_glu_##NAME##_store_tail_fp32(dst, dst_stride, g_q, u_q, (valid_rows << 16) | 128u);                      \
-}
-
-DEFINE_HMX_SIG_GLU_STORE(swiglu,      HMX_GLU_ARG_SWIGLU_F16,      HMX_GLU_ARG_SWIGLU_F32)
-DEFINE_HMX_SIG_GLU_STORE(geglu,       HMX_GLU_ARG_GEGLU_F16,       HMX_GLU_ARG_GEGLU_F32)
-DEFINE_HMX_SIG_GLU_STORE(geglu_quick, HMX_GLU_ARG_GEGLU_QUICK_F16, HMX_GLU_ARG_GEGLU_QUICK_F32)
-
-#define DEFINE_HMX_SIG_GLU_STRIP_FP16(NAME, ARG_F16)                                                 \
-static __attribute__((noinline)) void hmx_glu_##NAME##_store_strip_fp16(                             \
-        void * restrict dst_ptr,                                                                     \
-        size_t dst_stride,                                                                           \
-        const __fp16 * restrict u_buf,                                                               \
-        size_t u_stride,                                                                             \
-        size_t n_pairs) {                                                                            \
-    __fp16 * restrict dst = (__fp16 *) dst_ptr;                                                      \
-    _Pragma("clang loop unroll(disable)")                                                            \
-    for (size_t p = 0; p < n_pairs; ++p) {                                                           \
-        __fp16 *       d0        = dst + (p << 6);                                                   \
-        const __fp16 * u0        = u_buf + (p << 6);                                                 \
-        const HVX_Vector     g0  = hvx_vmem(d0 + 0 * dst_stride);                                    \
-        const HVX_Vector     g1  = hvx_vmem(d0 + 1 * dst_stride);                                    \
-        const HVX_VectorPair s01 = hvx_vec_fast_sigmoid_f16_pair(ARG_F16(g0), ARG_F16(g1));          \
-        hvx_vmem(d0 + 0 * dst_stride) = hvx_vec_mul_f16_f16(hvx_vec_mul_f16_f16(g0, Q6_V_lo_W(s01)), \
-                                                            hvx_vmem(u0 + 0 * u_stride));            \
-        hvx_vmem(d0 + 1 * dst_stride) = hvx_vec_mul_f16_f16(hvx_vec_mul_f16_f16(g1, Q6_V_hi_W(s01)), \
-                                                            hvx_vmem(u0 + 1 * u_stride));            \
-        const HVX_Vector     g2  = hvx_vmem(d0 + 2 * dst_stride);                                    \
-        const HVX_Vector     g3  = hvx_vmem(d0 + 3 * dst_stride);                                    \
-        const HVX_VectorPair s23 = hvx_vec_fast_sigmoid_f16_pair(ARG_F16(g2), ARG_F16(g3));          \
-        hvx_vmem(d0 + 2 * dst_stride) = hvx_vec_mul_f16_f16(hvx_vec_mul_f16_f16(g2, Q6_V_lo_W(s23)), \
-                                                            hvx_vmem(u0 + 2 * u_stride));            \
-        hvx_vmem(d0 + 3 * dst_stride) = hvx_vec_mul_f16_f16(hvx_vec_mul_f16_f16(g3, Q6_V_hi_W(s23)), \
-                                                            hvx_vmem(u0 + 3 * u_stride));            \
-    }                                                                                                \
-}
-
-DEFINE_HMX_SIG_GLU_STRIP_FP16(swiglu,      HMX_GLU_ARG_SWIGLU_F16)
-DEFINE_HMX_SIG_GLU_STRIP_FP16(geglu,       HMX_GLU_ARG_GEGLU_F16)
-DEFINE_HMX_SIG_GLU_STRIP_FP16(geglu_quick, HMX_GLU_ARG_GEGLU_QUICK_F16)
-
-static __attribute__((noinline)) void hmx_glu_reglu_store_tail_fp16(
-        void * restrict dst_ptr,
-        size_t dst_stride,
-        const HVX_Vector * restrict g_hf,
-        const HVX_Vector * restrict u_hf,
-        uint32_t rows_and_bytes) {
-    __fp16 * restrict dst         = (__fp16 *) dst_ptr;
-    const uint32_t    valid_rows  = rows_and_bytes >> 16;
-    const size_t      valid_bytes = rows_and_bytes & 0xffffu;
-    const HVX_Vector  v_zero      = Q6_V_vzero();
-    for (uint32_t k = 0; k < valid_rows; ++k) {
-        const HVX_Vector out = hvx_vec_mul_f16_f16(Q6_Vhf_vmax_VhfVhf(g_hf[k], v_zero), u_hf[k]);
-        hvx_vec_store_u(dst + k * dst_stride, valid_bytes, out);
-    }
-}
-
-static __attribute__((noinline)) void hmx_glu_reglu_store_quad_fp16(
-        void * restrict dst_ptr,
-        size_t dst_stride,
-        const HVX_Vector * restrict g_hf,
-        const HVX_Vector * restrict u_hf,
-        uint32_t valid_rows) {
-    __fp16 * restrict dst    = (__fp16 *) dst_ptr;
-    const HVX_Vector  v_zero = Q6_V_vzero();
-    for (uint32_t k = 0; k < valid_rows; ++k) {
-        hvx_vmem(dst + k * dst_stride) = hvx_vec_mul_f16_f16(Q6_Vhf_vmax_VhfVhf(g_hf[k], v_zero), u_hf[k]);
-    }
-}
-
-static __attribute__((noinline)) void hmx_glu_reglu_store_strip_fp16(
-        void * restrict dst_ptr,
-        size_t dst_stride,
-        const __fp16 * restrict u_buf,
-        size_t u_stride,
-        size_t n_pairs) {
-    __fp16 * restrict dst    = (__fp16 *) dst_ptr;
-    const HVX_Vector  v_zero = Q6_V_vzero();
-    _Pragma("clang loop unroll(disable)")
-    for (size_t p = 0; p < n_pairs; ++p) {
-        __fp16 *       d0 = dst + (p << 6);
-        const __fp16 * u0 = u_buf + (p << 6);
-        hvx_vmem(d0 + 0 * dst_stride) = hvx_vec_mul_f16_f16(Q6_Vhf_vmax_VhfVhf(hvx_vmem(d0 + 0 * dst_stride), v_zero), hvx_vmem(u0 + 0 * u_stride));
-        hvx_vmem(d0 + 1 * dst_stride) = hvx_vec_mul_f16_f16(Q6_Vhf_vmax_VhfVhf(hvx_vmem(d0 + 1 * dst_stride), v_zero), hvx_vmem(u0 + 1 * u_stride));
-        hvx_vmem(d0 + 2 * dst_stride) = hvx_vec_mul_f16_f16(Q6_Vhf_vmax_VhfVhf(hvx_vmem(d0 + 2 * dst_stride), v_zero), hvx_vmem(u0 + 2 * u_stride));
-        hvx_vmem(d0 + 3 * dst_stride) = hvx_vec_mul_f16_f16(Q6_Vhf_vmax_VhfVhf(hvx_vmem(d0 + 3 * dst_stride), v_zero), hvx_vmem(u0 + 3 * u_stride));
-    }
-}
-
-static __attribute__((noinline)) void hmx_glu_reglu_store_tail_fp32(
-        void * restrict dst_ptr,
-        size_t dst_stride,
-        const HVX_Vector * restrict g_q,
-        const HVX_Vector * restrict u_q,
-        uint32_t rows_and_bytes) {
-    float * restrict dst         = (float *) dst_ptr;
-    const uint32_t   valid_rows  = rows_and_bytes >> 16;
-    const size_t     valid_bytes = rows_and_bytes & 0xffffu;
-    const HVX_Vector v_zero      = Q6_V_vzero();
-    for (uint32_t k = 0; k < valid_rows; ++k) {
-        const HVX_Vector out = hvx_vec_mul_f32_f32(Q6_Vsf_vmax_VsfVsf(g_q[k], v_zero), u_q[k]);
-        hvx_vec_store_u(dst + k * dst_stride, valid_bytes, out);
-    }
-}
-
-static __attribute__((noinline)) void hmx_glu_reglu_store_quad_fp32(
-        void * restrict dst_ptr,
-        size_t dst_stride,
-        const HVX_Vector * restrict g_q,
-        const HVX_Vector * restrict u_q,
-        uint32_t valid_rows) {
-    float * restrict dst    = (float *) dst_ptr;
-    const HVX_Vector v_zero = Q6_V_vzero();
-    for (uint32_t k = 0; k < valid_rows; ++k) {
-        hvx_vmem(dst + k * dst_stride) = hvx_vec_mul_f32_f32(Q6_Vsf_vmax_VsfVsf(g_q[k], v_zero), u_q[k]);
-    }
-}
-
-typedef void (*hmx_glu_store_quad_fn_t)(
-        void * restrict dst_ptr,
-        size_t dst_stride,
-        const HVX_Vector * restrict g_vec,
-        const HVX_Vector * restrict u_vec,
-        uint32_t valid_rows);
-
-typedef void (*hmx_glu_store_tail_fn_t)(
-        void * restrict dst_ptr,
-        size_t dst_stride,
-        const HVX_Vector * restrict g_vec,
-        const HVX_Vector * restrict u_vec,
-        uint32_t rows_and_bytes);
-
-typedef void (*hmx_glu_store_strip_fn_t)(
-        void * restrict dst_ptr,
-        size_t dst_stride,
-        const __fp16 * restrict u_buf,
-        size_t u_stride,
-        size_t n_pairs);
-
-typedef void (*hmx_output_glu_col_chunk_fn_t)(
-        const void * st_void,
-        void * restrict dst_ptr,
-        uint32_t start_row,
-        uint32_t n_rows,
-        uint32_t c_first,
-        uint32_t c_len_and_dst_cols);
-
-typedef struct {
-    void *                        dst;
-    const uint8_t *               vtcm_gate;
-    const uint8_t *               vtcm_up;
-    const float *                 vtcm_act_scales;
-    const float *                 vtcm_wt_scales_gate;
-    const float *                 vtcm_wt_scales_up;
-    uint32_t                      w_scale_gate_c_mask;
-    uint32_t                      w_scale_up_c_mask;
-    uint32_t                      n_rows;
-    uint32_t                      mc_pad;
-    uint32_t                      n_cols;
-    uint32_t                      n_groups;
-    uint32_t                      dst_stride;
-    uint32_t                      dst_cols;
-    size_t                        dst_elem_size;
-    uint32_t                      n_tasks;
-    uint32_t                      n_chunks_per_task;
-    struct fastdiv_values         n_hvx_div;
-    hmx_output_glu_col_chunk_fn_t col_chunk_fn;
-    hmx_glu_store_quad_fn_t       store_quad_fn;
-    hmx_glu_store_tail_fn_t       store_tail_fn;
-    hmx_glu_store_strip_fn_t      store_strip_fn;
-} hmx_output_glu_state_t;
-
-static inline bool resolve_hmx_glu_store_fns(
-        uint8_t glu_op,
-        size_t dst_elem_size,
-        hmx_glu_store_quad_fn_t * store_quad_fn,
-        hmx_glu_store_tail_fn_t * store_tail_fn,
-        hmx_glu_store_strip_fn_t * store_strip_fn) {
-    if (dst_elem_size == sizeof(__fp16)) {
-        switch (glu_op) {
-            case HTP_OP_GLU_SWIGLU:
-                *store_quad_fn  = hmx_glu_swiglu_store_quad_fp16;
-                *store_tail_fn  = hmx_glu_swiglu_store_tail_fp16;
-                *store_strip_fn = hmx_glu_swiglu_store_strip_fp16;
-                return true;
-            case HTP_OP_GLU_GEGLU:
-                *store_quad_fn  = hmx_glu_geglu_store_quad_fp16;
-                *store_tail_fn  = hmx_glu_geglu_store_tail_fp16;
-                *store_strip_fn = hmx_glu_geglu_store_strip_fp16;
-                return true;
-            case HTP_OP_GLU_GEGLU_QUICK:
-                *store_quad_fn  = hmx_glu_geglu_quick_store_quad_fp16;
-                *store_tail_fn  = hmx_glu_geglu_quick_store_tail_fp16;
-                *store_strip_fn = hmx_glu_geglu_quick_store_strip_fp16;
-                return true;
-            case HTP_OP_GLU_REGLU:
-                *store_quad_fn  = hmx_glu_reglu_store_quad_fp16;
-                *store_tail_fn  = hmx_glu_reglu_store_tail_fp16;
-                *store_strip_fn = hmx_glu_reglu_store_strip_fp16;
-                return true;
-            default:
-                return false;
-        }
-    }
-    *store_strip_fn = NULL;
-    switch (glu_op) {
-        case HTP_OP_GLU_SWIGLU:
-            *store_quad_fn = hmx_glu_swiglu_store_quad_fp32;
-            *store_tail_fn = hmx_glu_swiglu_store_tail_fp32;
-            return true;
-        case HTP_OP_GLU_GEGLU:
-            *store_quad_fn = hmx_glu_geglu_store_quad_fp32;
-            *store_tail_fn = hmx_glu_geglu_store_tail_fp32;
-            return true;
-        case HTP_OP_GLU_GEGLU_QUICK:
-            *store_quad_fn = hmx_glu_geglu_quick_store_quad_fp32;
-            *store_tail_fn = hmx_glu_geglu_quick_store_tail_fp32;
-            return true;
-        case HTP_OP_GLU_REGLU:
-            *store_quad_fn = hmx_glu_reglu_store_quad_fp32;
-            *store_tail_fn = hmx_glu_reglu_store_tail_fp32;
-            return true;
-        default:
-            return false;
-    }
-}
+// --- F16-HMX GLU Epilogue ---
 
 static __attribute__((noinline)) void transfer_output_chunk_fp16_glu_fp16(
         const void * st_void,

@@ -582,14 +582,36 @@ static bool fuse_mul_mat_id_nx(const ggml_hexagon_session * sess, htp_opnode & p
         }
     }
 
+    const ggml_tensor * prev_w        = prev.inputs[0];
+    ggml_type           prev_dst_type = prev.outputs[0]->type;
+    for (uint32_t i = 1; i < curr_n; ++i) {
+        if (prev.inputs[i]->ne[1] > prev_w->ne[1]) {
+            prev_w = prev.inputs[i];
+        }
+        if (ggml_type_size(prev.outputs[i]->type) > ggml_type_size(prev_dst_type)) {
+            prev_dst_type = prev.outputs[i]->type;
+        }
+    }
+    const ggml_tensor * w_for_solve  = (w_in->ne[1] > prev_w->ne[1]) ? w_in : prev_w;
+    const ggml_type     max_dst_type = (ggml_type_size(d_in->type) > ggml_type_size(prev_dst_type)) ? d_in->type : prev_dst_type;
+    const size_t        req_scale_sz = orig_kparams->n_hmx ? hmx_scale_size : hvx_scale_size;
+
     struct htp_mm_kernel_params kparams;
-    if (d_in->nb[1] == prev.node->nb[1] && !any_scale) {
+    if (prev.opcode == HTP_OP_MUL_MAT_ID_NX && w_for_solve == prev_w &&
+        ggml_type_size(max_dst_type) == ggml_type_size(prev_dst_type) &&
+        req_scale_sz <= orig_kparams->vtcm_scale_size) {
         kparams = *orig_kparams;
         kparams.n_weights = new_n;
-    } else if (!htp_kparams_solve_mmidnx(sess, w0, x, d_in, new_n, &kparams, hmx_scale_size, hvx_scale_size)) {
-        return false;
+    } else {
+        ggml_tensor d_for_solve = *prev.outputs[0];
+        d_for_solve.type = max_dst_type;
+        if (!htp_kparams_solve_mmidnx(sess, w_for_solve, x, &d_for_solve, new_n, &kparams, hmx_scale_size, hvx_scale_size)) {
+            return false;
+        }
+        if (!is_supported_mul_mat_id_nx_kernel(w0, &kparams)) {
+            return false;
+        }
     }
-    if (!is_supported_mul_mat_id_nx_kernel(w0, &kparams)) return false;
 
     kparams.scale_mask = new_scale_mask;
     kparams.scale_mode = new_scale_mode;
@@ -1494,12 +1516,21 @@ static void htp_fuse_rms_norm_mul_mm(const struct ggml_hexagon_session * sess, s
         const ggml_tensor * norm_x   = nodes[p].inputs[0];
         const ggml_tensor * norm_w   = nodes[p].inputs[1];
         const ggml_tensor * norm_out = nodes[p].outputs[0];
-        if (!ggml_is_vector(norm_w)) {
+        if (!ggml_is_vector(norm_w) || ggml_is_view(norm_out)) {
             continue;
         }
 
         bool safe = true;
+        for (size_t j = 0; j < nodes[c].inputs.size(); ++j) {
+            if (j != act_idx && htp_tensor_reads_from(nodes[c].inputs[j], norm_out)) {
+                safe = false;
+                break;
+            }
+        }
         for (const ggml_tensor * out : nodes[c].outputs) {
+            if (!safe) {
+                break;
+            }
             if (out && (htp_tensors_overlap(out, norm_x) || htp_tensors_overlap(out, norm_w))) {
                 safe = false;
                 break;
