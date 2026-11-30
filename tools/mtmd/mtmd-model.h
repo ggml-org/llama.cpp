@@ -279,14 +279,19 @@ struct mtmd_hparams {
         }
     }
 
-    void set_warmup_n_tokens(int n_tokens) {
-        int n_tok_per_side = static_cast<int>(std::sqrt(n_tokens));
-        GGML_ASSERT(n_tok_per_side * n_tok_per_side == n_tokens && "n_tokens must be n*n");
-        // do not warmup with more tokens than the max allowed
-        if (custom_image_max_tokens > 0 && n_tokens > custom_image_max_tokens) {
-            n_tok_per_side = std::max(1, static_cast<int>(std::sqrt(custom_image_max_tokens)));
+    // cap the max image tokens to n_tokens, unless the user sets a custom max
+    // warmup reserves the final max, so no image needs a bigger compute buffer than the warmup
+    void set_default_max_tokens(int n_tokens) {
+        GGML_ASSERT(n_tokens > 0);
+        const int merge      = std::max(1, n_merge);
+        const int patch_area = patch_size * patch_size * merge * merge;
+        if (custom_image_max_tokens <= 0 && (image_max_pixels <= 0 || image_max_pixels > n_tokens * patch_area)) {
+            image_max_pixels = n_tokens * patch_area;
         }
-        warmup_image_size = n_tok_per_side * patch_size * n_merge;
+        image_min_pixels = std::min(image_min_pixels, image_max_pixels);
+        const int n_max_tokens   = image_max_pixels > 0 ? image_max_pixels / patch_area : n_tokens;
+        const int n_tok_per_side = static_cast<int>(std::ceil(std::sqrt(static_cast<double>(n_max_tokens))));
+        warmup_image_size = n_tok_per_side * patch_size * merge;
     }
     // sam vit deepseek-ocr
     std::vector<int32_t> global_attn_indices() const {

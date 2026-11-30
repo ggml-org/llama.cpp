@@ -62,6 +62,9 @@ struct mtmd_backends {
 struct mtmd_audio_mel_config;
 bool mtmd_audio_log_mel(const mtmd_audio_mel_config & config, const float * samples, const float * window, int64_t n_frames, float * out);
 
+// reserve the compute buffer of the log-mel graph, call it during the warmup
+void mtmd_audio_log_mel_reserve(const mtmd_audio_mel_config & config);
+
 enum mtmd_subctx_gen_process {
     MTMD_SUBCTX_GEN_PROCESS_GEN_UNKNOWN,
     MTMD_SUBCTX_GEN_PROCESS_GEN_CODE, // h_state to codes

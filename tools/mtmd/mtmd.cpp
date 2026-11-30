@@ -1039,7 +1039,7 @@ struct mtmd_context {
             init_vision();
         }
         if (ctx_a) {
-            init_audio();
+            init_audio(ctx_params.warmup);
         }
     }
 
@@ -1427,7 +1427,7 @@ struct mtmd_context {
         GGML_ASSERT(image_preproc != nullptr);
     }
 
-    void init_audio() {
+    void init_audio(bool warmup) {
         GGML_ASSERT(ctx_a != nullptr);
         audio_preproc.reset();
 
@@ -1581,6 +1581,10 @@ struct mtmd_context {
             audio_preproc->mel_config.n_threads = n_threads;
             audio_preproc->mel_config.sched     = backends->sched.get();
             audio_preproc->initialize();
+            // only the preprocessors that use the log-mel graph fill n_fft_bins
+            if (audio_preproc->mel_config.n_fft_bins > 0 && warmup) {
+                mtmd_audio_log_mel_reserve(audio_preproc->mel_config);
+            }
         }
     }
 
@@ -5364,6 +5368,14 @@ void mtmd_debug_preprocess_audio(mtmd_context * ctx, const std::vector<float> & 
 
 static void stub_log_callback(enum ggml_log_level, const char *, void *) {
     // do nothing
+}
+
+size_t mtmd_get_compute_buffer_size(const mtmd_context * ctx) {
+    size_t res = 0;
+    for (const auto & [dev, size] : ctx->backends->get_mem_compute()) {
+        res += size;
+    }
+    return res;
 }
 
 mtmd_memory_usage mtmd_get_memory_usage(const char * mmproj_fname,

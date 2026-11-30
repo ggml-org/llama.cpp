@@ -271,6 +271,75 @@ mtmd_subcontext::support_info_graph mtmd_subcontext::reserve_compute_meta(const 
     return res;
 }
 
+// the log-mel graph always has this many frames, so its compute buffer does not depend on the audio length
+static const int64_t MTMD_LOG_MEL_N_FRAMES = 2048;
+
+struct mtmd_log_mel_graph {
+    ggml_context_ptr ctx;
+    ggml_cgraph * gf          = nullptr;
+    ggml_tensor * inp_samples = nullptr;
+    ggml_tensor * inp_dft     = nullptr;
+    ggml_tensor * inp_filters = nullptr;
+    ggml_tensor * out         = nullptr; // [MTMD_LOG_MEL_N_FRAMES, n_mel]
+};
+
+static mtmd_log_mel_graph mtmd_log_mel_build(const mtmd_audio_mel_config & config) {
+    const int64_t n_fft_bins = config.n_fft_bins;
+    const int64_t frame_size = (n_fft_bins - 1) * 2;
+    const int64_t n_mel      = config.n_mel;
+    const int64_t n_frames   = MTMD_LOG_MEL_N_FRAMES;
+
+    mtmd_log_mel_graph g;
+    ggml_init_params params = {
+        /*.mem_size   =*/ ggml_tensor_overhead() * 32 + ggml_graph_overhead(),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    g.ctx.reset(ggml_init(params));
+    ggml_context * ctx0 = g.ctx.get();
+
+    g.inp_samples = ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, (n_frames - 1) * config.hop_length + frame_size);
+    g.inp_dft     = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, frame_size, 2 * n_fft_bins);
+    g.inp_filters = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_fft_bins, n_mel);
+    ggml_set_input(g.inp_samples);
+    ggml_set_input(g.inp_dft);
+    ggml_set_input(g.inp_filters);
+
+    ggml_tensor * cur = ggml_cont(ctx0, ggml_view_2d(ctx0, g.inp_samples, frame_size, n_frames, config.hop_length * ggml_element_size(g.inp_samples), 0));
+    cur = ggml_mul_mat(ctx0, g.inp_dft, cur); // [2 * n_fft_bins, n_frames]
+    ggml_prec_set_src(cur, GGML_PREC_F32, 1);
+
+    cur = ggml_sqr(ctx0, cur);
+    cur = ggml_add(ctx0,
+            ggml_view_2d(ctx0, cur, n_fft_bins, n_frames, cur->nb[1], 0),
+            ggml_view_2d(ctx0, cur, n_fft_bins, n_frames, cur->nb[1], n_fft_bins * ggml_element_size(cur)));
+    if (config.use_magnitude) {
+        cur = ggml_sqrt(ctx0, cur);
+    }
+
+    cur = ggml_mul_mat(ctx0, cur, g.inp_filters); // [n_frames, n_mel]
+    ggml_prec_set_src(cur, GGML_PREC_F32, 1);
+    cur = config.mel_floor_add
+        ? ggml_scale_bias(ctx0, cur, 1.0f, config.mel_floor)
+        : ggml_clamp(ctx0, cur, config.mel_floor, FLT_MAX);
+    cur = ggml_log(ctx0, cur);
+    if (!config.use_natural_log) {
+        cur = ggml_scale(ctx0, cur, 1.0f / logf(10.0f));
+    }
+    ggml_set_output(cur);
+    g.out = cur;
+
+    g.gf = ggml_new_graph(ctx0);
+    ggml_build_forward_expand(g.gf, cur);
+    return g;
+}
+
+void mtmd_audio_log_mel_reserve(const mtmd_audio_mel_config & config) {
+    GGML_ASSERT(config.sched != nullptr && config.n_fft_bins > 0 && config.n_mel > 0 && config.hop_length > 0);
+    auto g = mtmd_log_mel_build(config);
+    ggml_backend_sched_reserve(config.sched, g.gf);
+}
+
 bool mtmd_audio_log_mel(const mtmd_audio_mel_config & config, const float * samples, const float * window, int64_t n_frames, float * out) {
     ggml_backend_sched_t sched = config.sched;
     ggml_backend_t backend_cpu = ggml_backend_sched_get_backend(sched, ggml_backend_sched_get_n_backends(sched) - 1);
@@ -294,71 +363,33 @@ bool mtmd_audio_log_mel(const mtmd_audio_mel_config & config, const float * samp
         }
     }
 
-    // the spectrum is several times larger than the result, so long audio is processed in blocks
-    const int64_t n_frames_max = 8192;
+    auto g = mtmd_log_mel_build(config);
+    ggml_backend_sched_reset(sched);
+    if (!ggml_backend_sched_alloc_graph(sched, g.gf)) {
+        LOG_ERR("%s: failed to allocate compute graph\n", __func__);
+        return false;
+    }
 
-    for (int64_t off = 0; off < n_frames; off += n_frames_max) {
-        const int64_t n_cur = std::min(n_frames_max, n_frames - off);
+    // the last block is zero-padded, only its first n_cur frames are read back
+    std::vector<float> block(ggml_nelements(g.inp_samples));
+    for (int64_t off = 0; off < n_frames; off += MTMD_LOG_MEL_N_FRAMES) {
+        const int64_t n_cur     = std::min(MTMD_LOG_MEL_N_FRAMES, n_frames - off);
+        const size_t  n_samples = (size_t) ((n_cur - 1) * config.hop_length + frame_size);
+        std::fill(block.begin(), block.end(), 0.0f);
+        std::copy(samples + off * config.hop_length, samples + off * config.hop_length + n_samples, block.begin());
+        ggml_backend_tensor_set(g.inp_samples, block.data(), 0, ggml_nbytes(g.inp_samples));
+        // the input buffers may be reused by later nodes, so set all the inputs for each block
+        ggml_backend_tensor_set(g.inp_dft,     dft.data(),     0, ggml_nbytes(g.inp_dft));
+        ggml_backend_tensor_set(g.inp_filters, filters.data(), 0, ggml_nbytes(g.inp_filters));
 
-        ggml_init_params params = {
-            /*.mem_size   =*/ ggml_tensor_overhead() * 32 + ggml_graph_overhead(),
-            /*.mem_buffer =*/ nullptr,
-            /*.no_alloc   =*/ true,
-        };
-        ggml_context_ptr ctx_ptr(ggml_init(params));
-        ggml_context * ctx0 = ctx_ptr.get();
-
-        ggml_tensor * inp_samples = ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, (n_cur - 1) * config.hop_length + frame_size);
-        ggml_tensor * inp_dft     = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, frame_size, 2 * n_fft_bins);
-        ggml_tensor * inp_filters = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_fft_bins, n_mel);
-        ggml_set_input(inp_samples);
-        ggml_set_input(inp_dft);
-        ggml_set_input(inp_filters);
-
-        ggml_tensor * cur = ggml_cont(ctx0, ggml_view_2d(ctx0, inp_samples, frame_size, n_cur, config.hop_length * ggml_element_size(inp_samples), 0));
-        cur = ggml_mul_mat(ctx0, inp_dft, cur); // [2 * n_fft_bins, n_cur]
-        ggml_prec_set_src(cur, GGML_PREC_F32, 1);
-
-        cur = ggml_sqr(ctx0, cur);
-        cur = ggml_add(ctx0,
-                ggml_view_2d(ctx0, cur, n_fft_bins, n_cur, cur->nb[1], 0),
-                ggml_view_2d(ctx0, cur, n_fft_bins, n_cur, cur->nb[1], n_fft_bins * ggml_element_size(cur)));
-        if (config.use_magnitude) {
-            cur = ggml_sqrt(ctx0, cur);
-        }
-
-        cur = ggml_mul_mat(ctx0, cur, inp_filters); // [n_cur, n_mel]
-        ggml_prec_set_src(cur, GGML_PREC_F32, 1);
-        cur = config.mel_floor_add
-            ? ggml_scale_bias(ctx0, cur, 1.0f, config.mel_floor)
-            : ggml_clamp(ctx0, cur, config.mel_floor, FLT_MAX);
-        cur = ggml_log(ctx0, cur);
-        if (!config.use_natural_log) {
-            cur = ggml_scale(ctx0, cur, 1.0f / logf(10.0f));
-        }
-        ggml_set_output(cur);
-
-        ggml_cgraph * gf = ggml_new_graph(ctx0);
-        ggml_build_forward_expand(gf, cur);
-
-        ggml_backend_sched_reset(sched);
-        if (!ggml_backend_sched_alloc_graph(sched, gf)) {
-            LOG_ERR("%s: failed to allocate compute graph\n", __func__);
-            return false;
-        }
-
-        ggml_backend_tensor_set(inp_samples, samples + off * config.hop_length, 0, ggml_nbytes(inp_samples));
-        ggml_backend_tensor_set(inp_dft,     dft.data(),                        0, ggml_nbytes(inp_dft));
-        ggml_backend_tensor_set(inp_filters, filters.data(),                    0, ggml_nbytes(inp_filters));
-
-        auto status = ggml_backend_sched_graph_compute(sched, gf);
+        auto status = ggml_backend_sched_graph_compute(sched, g.gf);
         if (status != GGML_STATUS_SUCCESS) {
             LOG_ERR("%s: ggml_backend_sched_graph_compute failed with error %d\n", __func__, status);
             return false;
         }
 
         for (int64_t j = 0; j < n_mel; j++) {
-            ggml_backend_tensor_get(cur, out + j * n_frames + off, j * cur->nb[1], n_cur * ggml_element_size(cur));
+            ggml_backend_tensor_get(g.out, out + j * n_frames + off, j * g.out->nb[1], n_cur * ggml_element_size(g.out));
         }
     }
 
