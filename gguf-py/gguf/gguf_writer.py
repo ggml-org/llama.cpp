@@ -1075,6 +1075,9 @@ class GGUFWriter:
     def add_kv_lora_rank(self, length: int) -> None:
         self.add_uint32(Keys.Attention.KV_LORA_RANK.format(arch=self.arch), length)
 
+    def add_tpa_rank(self, length: int) -> None:
+        self.add_uint32(Keys.Attention.TPA_RANK.format(arch=self.arch), length)
+
     def add_decay_lora_rank(self, length: int) -> None:
         self.add_uint32(Keys.Attention.DECAY_LORA_RANK.format(arch=self.arch), length)
 
@@ -1342,6 +1345,9 @@ class GGUFWriter:
 
     def add_ssm_group_count(self, value: int) -> None:
         self.add_uint32(Keys.SSM.GROUP_COUNT.format(arch=self.arch), value)
+
+    def add_ssm_mimo_rank(self, value: int) -> None:
+        self.add_uint32(Keys.SSM.MIMO_RANK.format(arch=self.arch), value)
 
     def add_ssm_dt_b_c_rms(self, value: bool) -> None:
         self.add_bool(Keys.SSM.DT_B_C_RMS.format(arch=self.arch), value)

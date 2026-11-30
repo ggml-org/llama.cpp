@@ -142,6 +142,7 @@ static const std::map<llm_arch, const char *> LLM_ARCH_NAMES = {
     { LLM_ARCH_LFM2MOE,          "lfm2moe"          },
     { LLM_ARCH_LFM3,             "lfm3"             },
     { LLM_ARCH_ZAYA1,            "zaya1"            },
+    { LLM_ARCH_OLALA,            "olala"            },
     { LLM_ARCH_DREAM,            "dream"            },
     { LLM_ARCH_SMALLTHINKER,     "smallthinker"     },
     { LLM_ARCH_LLADA,            "llada"            },
@@ -317,6 +318,7 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
     { LLM_KV_ATTENTION_CAUSAL,                       "%s.attention.causal"                       },
     { LLM_KV_ATTENTION_Q_LORA_RANK,                  "%s.attention.q_lora_rank"                  },
     { LLM_KV_ATTENTION_KV_LORA_RANK,                 "%s.attention.kv_lora_rank"                 },
+    { LLM_KV_ATTENTION_TPA_RANK,                     "%s.attention.tpa_rank"                     },
     { LLM_KV_ATTENTION_DECAY_LORA_RANK,              "%s.attention.decay_lora_rank"              },
     { LLM_KV_ATTENTION_ICLR_LORA_RANK,               "%s.attention.iclr_lora_rank"               },
     { LLM_KV_ATTENTION_VALUE_RESIDUAL_MIX_LORA_RANK, "%s.attention.value_residual_mix_lora_rank" },
@@ -422,6 +424,7 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
     { LLM_KV_SSM_STATE_SIZE,     "%s.ssm.state_size"     },
     { LLM_KV_SSM_TIME_STEP_RANK, "%s.ssm.time_step_rank" },
     { LLM_KV_SSM_GROUP_COUNT,    "%s.ssm.group_count"    },
+    { LLM_KV_SSM_MIMO_RANK,      "%s.ssm.mimo_rank"      },
     { LLM_KV_SSM_DT_B_C_RMS,     "%s.ssm.dt_b_c_rms"     },
     { LLM_KV_SSM_NORM_EPS,       "%s.ssm.norm_epsilon"   },
 
@@ -964,6 +967,20 @@ static const std::map<llm_tensor, const char *> LLM_TENSOR_NAMES = {
     { LLM_TENSOR_ROUTER_FC1,                             "blk.%d.ffn_router_fc1" },
     { LLM_TENSOR_ROUTER_FC2,                             "blk.%d.ffn_router_fc2" },
     { LLM_TENSOR_ROUTER_OUT,                             "blk.%d.ffn_router_out" },
+    { LLM_TENSOR_SSM_B,                                  "blk.%d.ssm_b" },
+    { LLM_TENSOR_SSM_C,                                  "blk.%d.ssm_c" },
+    { LLM_TENSOR_SSM_MIMO_X,                             "blk.%d.ssm_mimo_x" },
+    { LLM_TENSOR_SSM_MIMO_Z,                             "blk.%d.ssm_mimo_z" },
+    { LLM_TENSOR_SSM_MIMO_OUT,                           "blk.%d.ssm_mimo_out" },
+    { LLM_TENSOR_ATTN_TPA_K_A,                           "blk.%d.attn_tpa_k_a" },
+    { LLM_TENSOR_ATTN_TPA_K_B,                           "blk.%d.attn_tpa_k_b" },
+    { LLM_TENSOR_ATTN_TPA_V_A,                           "blk.%d.attn_tpa_v_a" },
+    { LLM_TENSOR_ATTN_TPA_V_B,                           "blk.%d.attn_tpa_v_b" },
+    { LLM_TENSOR_ATTN_SHIFT_K,                           "blk.%d.attn_shift_k" },
+    { LLM_TENSOR_ATTN_SHIFT_V,                           "blk.%d.attn_shift_v" },
+    { LLM_TENSOR_ATTN_DIFF_LAMBDA,                       "blk.%d.attn_diff_lambda" },
+    { LLM_TENSOR_ATTN_GEO,                               "blk.%d.attn_geo" },
+    { LLM_TENSOR_FFN_GEO,                                "blk.%d.ffn_geo" },
     { LLM_TENSOR_ATTN_V_GATE,                            "blk.%d.attn_v_gate" },
     { LLM_TENSOR_ATTN_V_EXPS,                            "blk.%d.attn_v_exps" },
     { LLM_TENSOR_OUTPUT_LEXICAL,                         "output" },
@@ -1407,6 +1424,21 @@ static const std::map<llm_tensor, llm_tensor_info> LLM_TENSOR_INFOS = {
     {LLM_TENSOR_ROUTER_FC2,                 {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
     {LLM_TENSOR_ROUTER_OUT,                 {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
 
+    {LLM_TENSOR_SSM_B,                      {LLM_TENSOR_LAYER_REPEATING, GGML_OP_ADD}},
+    {LLM_TENSOR_SSM_C,                      {LLM_TENSOR_LAYER_REPEATING, GGML_OP_ADD}},
+    {LLM_TENSOR_SSM_MIMO_X,                 {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+    {LLM_TENSOR_SSM_MIMO_Z,                 {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+    {LLM_TENSOR_SSM_MIMO_OUT,               {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+    {LLM_TENSOR_ATTN_TPA_K_A,               {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_ATTN_TPA_K_B,               {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_ATTN_TPA_V_A,               {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_ATTN_TPA_V_B,               {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_ATTN_SHIFT_K,               {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_ATTN_SHIFT_V,               {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_ATTN_DIFF_LAMBDA,           {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_ATTN_GEO,                   {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+    {LLM_TENSOR_FFN_GEO,                    {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+
     {LLM_TENSOR_ATTN_V_GATE,                {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
     {LLM_TENSOR_ATTN_V_EXPS,                {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT_ID}},
     {LLM_TENSOR_OUTPUT_LEXICAL,             {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_GET_ROWS}},
@@ -1497,6 +1529,7 @@ bool llm_arch_is_hybrid(const llm_arch & arch) {
         case LLM_ARCH_LFM2MOE:
         case LLM_ARCH_LFM3:
         case LLM_ARCH_ZAYA1:
+        case LLM_ARCH_OLALA:
         case LLM_ARCH_NEMOTRON_H:
         case LLM_ARCH_NEMOTRON_H_MOE:
         case LLM_ARCH_METIS16:
@@ -1584,6 +1617,7 @@ bool llm_arch_supports_sm_tensor(const llm_arch & arch) {
     switch (arch) {
         case LLM_ARCH_CLOVER_MOE:
         case LLM_ARCH_ZAYA1:
+        case LLM_ARCH_OLALA:
         case LLM_ARCH_GROK:
         case LLM_ARCH_MPT:
         case LLM_ARCH_BLOOM:  // ALiBi
