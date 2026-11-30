@@ -232,15 +232,30 @@ class MaxwellMoeModel(TextModel):
             self._experts[il][rest] = data_torch
             if len(self._experts[il]) < n_experts * 3:
                 return
-            for proj, tn in (("w1", gguf.MODEL_TENSOR.FFN_GATE_EXP),
-                             ("w3", gguf.MODEL_TENSOR.FFN_UP_EXP),
-                             ("w2", gguf.MODEL_TENSOR.FFN_DOWN_EXP)):
-                stacked = torch.stack([
-                    self._experts[il].pop(f"block_sparse_moe.experts.{e}.{proj}.weight")
+            if self.fuse_gate_up_exps:
+                gate_up = torch.stack([
+                    torch.cat([
+                        self._experts[il].pop(f"block_sparse_moe.experts.{e}.w1.weight"),
+                        self._experts[il].pop(f"block_sparse_moe.experts.{e}.w3.weight"),
+                    ], dim=0)
+                    for e in range(n_experts)
+                ], dim=0)  # [n_expert, 2*n_out, n_in]
+                yield (self.format_tensor_name(gguf.MODEL_TENSOR.FFN_GATE_UP_EXP, il), gate_up.contiguous())
+                down = torch.stack([
+                    self._experts[il].pop(f"block_sparse_moe.experts.{e}.w2.weight")
                     for e in range(n_experts)
                 ], dim=0)  # [n_expert, n_out, n_in]
-                # llama.cpp layout is [n_in, n_out, n_expert]
-                yield (self.format_tensor_name(tn, il), stacked.contiguous())
+                yield (self.format_tensor_name(gguf.MODEL_TENSOR.FFN_DOWN_EXP, il), down.contiguous())
+            else:
+                for proj, tn in (("w1", gguf.MODEL_TENSOR.FFN_GATE_EXP),
+                                 ("w3", gguf.MODEL_TENSOR.FFN_UP_EXP),
+                                 ("w2", gguf.MODEL_TENSOR.FFN_DOWN_EXP)):
+                    stacked = torch.stack([
+                        self._experts[il].pop(f"block_sparse_moe.experts.{e}.{proj}.weight")
+                        for e in range(n_experts)
+                    ], dim=0)  # [n_expert, n_out, n_in]
+                    # llama.cpp layout is [n_in, n_out, n_expert]
+                    yield (self.format_tensor_name(tn, il), stacked.contiguous())
             return
 
         raise ValueError(f"unhandled tensor: {name}")

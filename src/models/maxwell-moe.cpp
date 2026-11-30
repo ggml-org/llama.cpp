@@ -228,9 +228,8 @@ void llama_model_maxwell_moe::load_arch_tensors(llama_model_loader &) {
             layer.ffn_gate_inp    = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP,    "weight", i), {n_embd, n_expert}, 0);
             layer.ffn_exp_probs_b = create_tensor(tn(LLM_TENSOR_FFN_EXP_PROBS_B, "bias",   i), {n_expert},         0);
 
-            layer.ffn_gate_exps = create_tensor(tn(LLM_TENSOR_FFN_GATE_EXPS, "weight", i), {n_embd,   n_ff_exp, n_expert}, 0);
+            create_tensor_gate_up_exps(layer, i, n_embd, n_ff_exp, n_expert, 0);
             layer.ffn_down_exps = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", i), {n_ff_exp, n_embd,   n_expert}, 0);
-            layer.ffn_up_exps   = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS,   "weight", i), {n_embd,   n_ff_exp, n_expert}, 0);
 
             layer.ffn_gate_shexp = create_tensor(tn(LLM_TENSOR_FFN_GATE_SHEXP, "weight", i), {n_embd, n_ff_shexp}, 0);
             layer.ffn_down_shexp = create_tensor(tn(LLM_TENSOR_FFN_DOWN_SHEXP, "weight", i), {n_ff_shexp, n_embd}, 0);
@@ -655,7 +654,8 @@ llama_model_maxwell_moe::graph::graph(const llm_graph_params & params) : llm_gra
                     layer.ffn_exp_probs_b,
                     n_expert, n_expert_used,
                     LLM_FFN_SILU, hparams.expert_weights_norm, hparams.expert_weights_scale,
-                    LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID, il);
+                    LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID, il,
+                    nullptr, layer.ffn_gate_up_exps);
 
             ggml_tensor * shexp_out = build_ffn(cur,
                     layer.ffn_up_shexp,   NULL,
@@ -787,7 +787,8 @@ llama_model_maxwell_moe::graph_mtp::graph_mtp(const llm_graph_params & params) :
                 layer.ffn_exp_probs_b,
                 n_expert, n_expert_used,
                 LLM_FFN_SILU, hparams.expert_weights_norm, hparams.expert_weights_scale,
-                LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID, il);
+                LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID, il,
+                nullptr, layer.ffn_gate_up_exps);
 
         ggml_tensor * shexp_out = build_ffn(cur,
                 layer.ffn_up_shexp,   NULL,
