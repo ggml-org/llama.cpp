@@ -11,9 +11,41 @@
 #include <random>
 #include <unordered_map>
 
+// After a restore the server re-accepts the tokens without verifying, so the next verification must make new random draws
+static bool test_restore_does_not_rewind_rng(common_sampler * smpl, llama_context * ctx, llama_token draft_tok, int n_trials) {
+    // All of q on the draft token: each verification draws an accept test, and a residual token on rejection
+    const llama_tokens draft = { draft_tok };
+    const std::vector<std::vector<llama_token_data>> draft_q = { { { draft_tok, 0.0f, 1.0f } } };
+    const std::vector<int> idxs = { -1, -1 };
+
+    // Only the token at the draft position comes from the verifier's draws
+    auto verify = [&](common_sampler * s) {
+        return common_sampler_sample_and_accept_n_rejection(s, ctx, idxs, draft, draft_q, false)[0];
+    };
+
+    // Never restored, so it shows where the stream must continue
+    common_sampler_ptr smpl_ref(common_sampler_clone(smpl));
+
+    for (int trial = 0; trial < n_trials; ++trial) {
+        common_sampler_ptr smpl_save(common_sampler_clone(smpl));
+        verify(smpl);
+        common_sampler_copy(smpl_save.get(), smpl);
+        const llama_token id = verify(smpl);
+
+        verify(smpl_ref.get());
+        const llama_token id_ref = verify(smpl_ref.get());
+
+        if (id != id_ref) {
+            LOG_ERR("trial %d: token %d after a restore, %d without one\n", trial, id, id_ref);
+            return false;
+        }
+    }
+
+    return true;
+}
+
 // Tests that common_sampler_sample_and_accept_n_rejection preserves the target
 // distribution regardless of what the draft distribution Q looks like.
-
 static int test_speculative_rejection_sampling(common_params & params, int n_trials) {
     params.sampling.backend_sampling = false;
     auto llama_init = common_init_from_params(params);
@@ -153,6 +185,11 @@ static int test_speculative_rejection_sampling(common_params & params, int n_tri
     if (covered != (size_t) n_trials) {
         LOG_ERR("%zu of %d trials produced a token outside dist_tgt's candidates\n",
                 (size_t) n_trials - covered, n_trials);
+        ok = false;
+    }
+
+    // The least likely token is nearly always rejected, so nearly every verification also draws a residual token
+    if (!test_restore_does_not_rewind_rng(smpl_verify.get(), ctx_tgt, dist_tgt->data[dist_tgt->size - 1].id, n_trials)) {
         ok = false;
     }
 
