@@ -3113,6 +3113,30 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             nullptr);
                     break;
                 }
+                if (arch == LLM_ARCH_MAXWELL_MOE && cparams.n_ctx_seq <= hparams.indexer_dense_prefix_tokens) {
+                    // query positions never cross the dense prefix; skip the unused indexer cache
+                    llama_kv_cache::layer_filter_cb filter_trunk =
+                        [&](int32_t il) { return (uint32_t) il < hparams.n_layer(); };
+
+                    res = new llama_kv_cache(
+                            *this,
+                            params.no_alloc,
+                            hparams,
+                            params.type_k,
+                            params.type_v,
+                            !cparams.flash_attn,
+                            cparams.offload_kqv,
+                            cparams.kv_unified,
+                            cparams.n_ctx_seq,
+                            cparams.n_seq_max,
+                            hparams.n_swa,
+                            hparams.swa_type,
+                            nullptr,
+                            filter_trunk,
+                            nullptr,
+                            nullptr);
+                    break;
+                }
                 // only sparse (MSA) layers carry an indexer key cache
                 llama_kv_cache::layer_filter_cb filter_idx =
                     [&](int32_t il) { return (uint32_t) il < hparams.n_layer() && hparams.is_indexer_full(il); };
