@@ -86,6 +86,7 @@ struct ggml_webgpu_shader_lib_context {
     ggml_tensor * dst_fuse;
 
     uint32_t    max_wg_size;
+    uint32_t    max_storage_buffers      = 0;
     size_t      wg_mem_limit_bytes       = 0;
     bool        supports_subgroups       = false;
     bool        supports_subgroup_matrix = false;
@@ -448,16 +449,26 @@ struct ggml_webgpu_im2col_pipeline_key_hash {
 };
 
 /** Gated Delta Net **/
+
+// check whether the replay of pending tokens runs in a separate pass
+// the single pass binds 7 inputs (q, k, v, g, beta, dst, state), the fused cache and the 4 replay inputs
+inline bool ggml_webgpu_gated_delta_net_split_replay(const ggml_tensor * op,
+                                                     bool                fused_cache,
+                                                     uint32_t            max_storage_buffers) {
+    return op->src[6] != nullptr && 7u + (fused_cache ? 1u : 0u) + 4u > max_storage_buffers;
+}
+
 struct ggml_webgpu_gated_delta_net_pipeline_key {
     int  type;
     int  s_v;
     int  kda;
     bool fused_cache;
     bool replay;
+    bool replay_split;
 
     bool operator==(const ggml_webgpu_gated_delta_net_pipeline_key & other) const {
         return type == other.type && s_v == other.s_v && kda == other.kda && fused_cache == other.fused_cache &&
-               replay == other.replay;
+               replay == other.replay && replay_split == other.replay_split;
     }
 };
 
@@ -468,6 +479,7 @@ struct ggml_webgpu_gated_delta_net_pipeline_key_hash {
         ggml_webgpu_hash_combine(seed, key.s_v);
         ggml_webgpu_hash_combine(seed, key.kda);
         ggml_webgpu_hash_combine(seed, key.replay);
+        ggml_webgpu_hash_combine(seed, key.replay_split);
         return seed;
     }
 };
@@ -2048,6 +2060,8 @@ class ggml_webgpu_shader_lib {
         key.kda                                      = context.src3->ne[0] == context.src2->ne[0];
         key.fused_cache                              = context.dst_fuse != nullptr;
         key.replay                                   = context.dst->src[6] != nullptr;
+        key.replay_split =
+            ggml_webgpu_gated_delta_net_split_replay(context.dst, key.fused_cache, context.max_storage_buffers);
 
         auto it = gated_delta_net_pipelines.find(key);
         if (it != gated_delta_net_pipelines.end()) {
@@ -2075,7 +2089,10 @@ class ggml_webgpu_shader_lib {
             variant += "_fused_cache";
         }
 
-        if (key.replay) {
+        if (key.replay_split) {
+            defines.push_back("REPLAY_SPLIT");
+            variant += "_replay_split";
+        } else if (key.replay) {
             defines.push_back("REPLAY");
             variant += "_replay";
         }
