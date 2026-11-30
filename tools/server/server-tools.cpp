@@ -1702,11 +1702,11 @@ struct tools_task {
     stream_session       output{"", SERVER_TOOL_TASK_OUTPUT_MAX_BYTES};
     std::atomic<bool>    stop{false};
     std::atomic<int64_t> deadline_ms{0}; // steady clock, 0 for none
+    std::atomic<bool>    attached{true}; // written under tools_tasks::mutex, read without it
     std::thread          pump;
     std::mutex           pump_mutex; // guards pump, one joiner at a time
 
     // under tools_tasks::mutex
-    bool              attached     = true;
     bool              timed_out    = false;
     tools_task_status status       = tools_task_status::running;
     int               exit_code    = -1;
@@ -1878,8 +1878,8 @@ struct tools_tasks {
         return task.to_json();
     }
 
-    bool is_attached(const tools_task & task) {
-        std::lock_guard<std::mutex> lock(mutex);
+    // lock free, so it can be checked while holding the lock of the task output
+    bool is_attached(const tools_task & task) const {
         return task.attached;
     }
 
