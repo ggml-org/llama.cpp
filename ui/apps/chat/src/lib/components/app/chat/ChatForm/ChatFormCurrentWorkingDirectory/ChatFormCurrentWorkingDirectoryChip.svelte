@@ -30,7 +30,7 @@
 
 <span
 	class={[
-		'text-muted-foreground inline-flex items-center gap-1 text-caption group',
+		'text-muted-foreground inline-flex items-center gap-1.5 text-caption group',
 		directory && 'text-foreground'
 	]}
 >
