@@ -9,7 +9,7 @@ const uint num_threads = 128;
 
 layout(local_size_x = num_threads, local_size_y = 1, local_size_z = 1) in;
 
-#if defined(DST_TILEK)
+#if defined(DST_TILEDK)
 #include "tiledk_layout.glsl"
 
 uint dst_idx_contig(uint idx) {
