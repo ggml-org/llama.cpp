@@ -569,6 +569,10 @@ int op_dsv4_hc_pre(struct htp_ops_context * octx) {
     const struct htp_dsv4_hc_pre_kernel_params * kparams =
         (const struct htp_dsv4_hc_pre_kernel_params *) octx->kernel_params;
 
+    if (kparams->total_jobs == 0) {
+        return HTP_STATUS_OK;
+    }
+
     const uint32_t n_hvx = kparams->n_hvx;
     if (!htp_ops_context_set_n_hvx_div(octx, n_hvx, kparams->div_n_hvx)) {
         return HTP_STATUS_INVAL_PARAMS;
@@ -1019,6 +1023,11 @@ int op_dsv4_hc_post(struct htp_ops_context * octx) {
 
     const struct htp_dsv4_hc_post_kernel_params * kparams =
         (const struct htp_dsv4_hc_post_kernel_params *) octx->kernel_params;
+
+    if (kparams->total_jobs == 0) {
+        return HTP_STATUS_OK;
+    }
+
     const struct htp_tensor * comb = kparams->has_comb ? octx->src[3] : NULL;
 
     const uint32_t n_hvx = kparams->n_hvx;

@@ -143,13 +143,19 @@ static inline size_t htp_mm_fused_norm_vtcm_bytes(uint32_t k) {
     return hex_align_up((size_t) k * sizeof(float), 128);
 }
 
+enum htp_mm_flags {
+    HTP_MM_FLAG_PIPELINE = (1u << 0), // Pipelined execution
+    HTP_MM_FLAG_FWHT     = (1u << 1), // Online block-32 FWHT rotation along K
+    HTP_MM_FLAG_GROUPED  = (1u << 2), // Grouped batched HMX-F16 layout
+};
+
 // Op-specific struct for precomputed matmul params
 struct htp_mm_kernel_params {
     // Kernel selection and mode variants
     uint8_t  kernel_type;        // enum htp_mm_kernel_type
-    uint8_t  pipeline;           // 1 = pipelined execution, 0 = standard
-    uint8_t  hadamard;           // 1 = online block-32 FWHT rotation along K
+    uint8_t  flags;              // bitmask of enum htp_mm_flags
     uint8_t  glu_op;             // HTP_OP_GLU_* for fused MUL_MAT_NX_GLU (0 if none)
+    uint8_t  norm_w_idx;         // Input index of norm weight in octx->src[] (0 if none)
 
     // Execution resources and fusion counts
     uint8_t  n_hmx;              // 1 = use HMX, 0 = use HVX
@@ -182,9 +188,8 @@ struct htp_mm_kernel_params {
     struct fastdiv_values div_hmx_n_groups;
     struct fastdiv_values div_n_k_tiles;
 
-    // Fused RMS_NORM_MUL -> W8A8 HMX activation prep
+    // Fused RMS_NORM_MUL -> HMX activation prep
     float    norm_eps;           // RMSNorm epsilon
-    uint8_t  norm_w_idx;         // Input index of norm weight in octx->src[] (0 if none)
 };
 
 #if defined(__cplusplus)

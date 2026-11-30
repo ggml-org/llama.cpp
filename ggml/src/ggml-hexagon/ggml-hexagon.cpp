@@ -366,7 +366,7 @@ struct ggml_hexagon_session {
     std::unordered_map<uint64_t, volatile uint32_t *> cpy_fence_slots;
 
     void enqueue_mdev_group();
-    void enqueue_op(const htp_opnode & node, bool allow_fuse = true);
+    void enqueue_op(const htp_opnode & node, bool fusable = false);
     void enqueue_cpy(const ggml_tensor * src, ggml_tensor * dst, const ggml_tensor * sync_tensor = nullptr, uint32_t fence_seq = 0);
     void enqueue_fence(const ggml_tensor * sync_tensor, uint32_t fence_seq = 0, bool wait = true);
     void enqueue_allreduce(const ggml_tensor * dst, const std::vector<const ggml_tensor *> & src_tensors,
@@ -1343,25 +1343,26 @@ struct ggml_hexagon_tensor_map {
 };
 
 struct ggml_hexagon_opbatch {
-    ggml_hexagon_session*            sess;
+    ggml_hexagon_session*      sess;
 
-    std::vector<htp_opnode>          ops;       // htp_opnode of ops
-    std::vector<htp_buf_desc>        h_bufs;    // htp buffer descriptors
-    std::vector<htp_tensor>          h_tens;    // htp tensor descriptors
-    std::vector<htp_op_desc>         h_ops;     // htp op descriptors
+    std::vector<htp_opnode>    ops;       // htp_opnode of ops
+    std::vector<htp_buf_desc>  h_bufs;    // htp buffer descriptors
+    std::vector<htp_tensor>    h_tens;    // htp tensor descriptors
+    std::vector<htp_op_desc>   h_ops;     // htp op descriptors
 
-    ggml_hexagon_tensor_map          t_map;     // tensor hash to index
+    ggml_hexagon_tensor_map    t_map;     // tensor hash to index
 
-    unsigned int n_bufs;     // num buffers in the batch
-    unsigned int n_tens;     // num tensors ...
-    unsigned int n_ops;      // num ops ...
-    size_t       b_vmem;     // sum of non-extended buffer sizes
-    bool         last_op_fusable;
+    unsigned int               n_bufs;    // num buffers in the batch
+    unsigned int               n_tens;    // num tensors ...
+    unsigned int               n_ops;     // num ops ...
+    size_t                     b_vmem;    // sum of non-extended buffer sizes
 
     unsigned int n_bufs_max;
     unsigned int n_tens_max;
     unsigned int n_ops_max;
     size_t       b_vmem_max;
+
+    bool         last_op_fusable;
 
     void reset() {
         n_bufs = 0;
@@ -1587,14 +1588,14 @@ struct ggml_hexagon_opbatch {
     }
 
     // caller must ensure the op fits
-    void add_op(const htp_opnode & node, bool save_op = true) {
+    void add_op(const htp_opnode & node, bool save_op = true, bool fusable = false) {
         unsigned int n = n_ops++;
         GGML_ASSERT(n_ops <= n_ops_max);
 
         if (save_op) {
             ops[n] = node;
         }
-        last_op_fusable = save_op;
+        last_op_fusable = fusable;
         h_ops[n].flags = 0;
 
         if (opt_verbose) {
@@ -1657,6 +1658,7 @@ struct ggml_hexagon_opbatch {
 
         htp_lower_opnode(sess, last_node);
         sync_op_desc(n_ops - 1, last_node);
+        last_op_fusable = false;
         HEX_VERBOSE("ggml-hex: %s fused %s (N=%zu, #%u)\n",
                     sess->c_name(), last_node.name().c_str(), last_node.fused.size() + 1, n_ops - 1);
         return true;
@@ -1971,7 +1973,7 @@ void ggml_hexagon_session::flush_batch(size_t min_ops) {
     op_batch->reset();
 }
 
-void ggml_hexagon_session::enqueue_op(const htp_opnode & node, bool allow_fuse) {
+void ggml_hexagon_session::enqueue_op(const htp_opnode & node, bool fusable) {
     auto register_tensor = [&](const ggml_tensor * t) {
         if (!t) return;
         auto * sbuf = static_cast<ggml_hexagon_shared_buffer *>(t->buffer->context);
@@ -2001,7 +2003,7 @@ void ggml_hexagon_session::enqueue_op(const htp_opnode & node, bool allow_fuse) 
     }
 
     const bool fits_tensors = op_batch->fit_tensors(node);
-    if (opt_opfusion && allow_fuse && fits_tensors && op_batch->try_fuse(node)) {
+    if (opt_opfusion && fits_tensors && op_batch->try_fuse(node)) {
         return;
     }
 
@@ -2016,7 +2018,8 @@ void ggml_hexagon_session::enqueue_op(const htp_opnode & node, bool allow_fuse) 
         }
     }
 
-    op_batch->add_op(node, opt_profile || (opt_opfusion && allow_fuse));
+    const bool mark_fusable = opt_opfusion && fusable;
+    op_batch->add_op(node, opt_profile || mark_fusable, mark_fusable);
 }
 
 void ggml_hexagon_session::enqueue_mdev_group() {
@@ -2105,7 +2108,7 @@ void ggml_hexagon_session::enqueue_allreduce(
         this, dst, rank, n_ranks, false, false, /*is_shard_ok=*/ false,
         ar_node.kparams<htp_allreduce_kernel_params>());
 
-    this->enqueue_op(ar_node);
+    this->enqueue_op(ar_node, /*fusable=*/ true);
 }
 
 void ggml_hexagon_session::mmap_buffers() {
@@ -2630,6 +2633,30 @@ static void ggml_hexagon_graph_repack(const ggml_cgraph * graph, ggml_hexagon_se
     }
 }
 
+static void ggml_hexagon_graph_append_opnode(
+    const ggml_hexagon_session * sess,
+    std::vector<htp_opnode> & nodes,
+    htp_opnode && node
+) {
+    const ggml_tensor * n     = node.node;
+    const ggml_tensor * scale = ggml_get_src_scale(n, 0);
+    const bool fused_scale = scale != nullptr &&
+                             (node.opcode == HTP_OP_MUL_MAT || node.opcode == HTP_OP_MUL_MAT_ID) &&
+                             (node.kparams<htp_mm_kernel_params>()->scale_mask != 0);
+    if (fused_scale) {
+        node.inputs.push_back(scale);
+    }
+    if (nodes.empty() || !opt_opfusion || !htp_fusion_try_fuse(sess, nodes.back(), node)) {
+        nodes.push_back(std::move(node));
+    }
+
+    if (scale && !fused_scale) {
+        htp_opnode scale_node = htp_mm_make_scale_opnode(n, scale);
+        GGML_ASSERT(htp_kparams_solve(sess, scale_node));
+        nodes.push_back(std::move(scale_node));
+    }
+}
+
 static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, ggml_cgraph * graph) {
     auto sess = static_cast<ggml_hexagon_session *>(backend->context);
 
@@ -2663,31 +2690,7 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
 
             htp_opnode node(opcode, n);
             GGML_ASSERT(htp_kparams_solve(sess, node));
-            const ggml_tensor * scale = ggml_get_src_scale(n, 0);
-            const bool fused_scale = scale != nullptr &&
-                                     (opcode == HTP_OP_MUL_MAT || opcode == HTP_OP_MUL_MAT_ID) &&
-                                     (node.kparams<htp_mm_kernel_params>()->scale_mask != 0);
-            if (fused_scale) {
-                node.inputs.push_back(scale);
-            }
-            if (nodes.empty() || !opt_opfusion || !htp_fusion_try_fuse(sess, nodes.back(), node)) {
-                nodes.push_back(std::move(node));
-            }
-
-            if (scale && !fused_scale) {
-                const enum htp_mm_scale_mode mode = htp_get_mm_scale_mode(n);
-                const bool use_mul_id = (mode == HTP_MM_SCALE_PER_EXPERT || mode == HTP_MM_SCALE_PER_CHANNEL_EXPERT);
-                htp_opnode scale_node(use_mul_id ? HTP_OP_MUL_ID : HTP_OP_MUL);
-                scale_node.inputs.push_back(n);
-                scale_node.inputs.push_back(scale);
-                if (use_mul_id) {
-                    scale_node.inputs.push_back(n->src[2]);
-                    scale_node.params[0] = (mode == HTP_MM_SCALE_PER_EXPERT) ? 1 : 0;
-                }
-                scale_node.outputs.push_back(n);
-                GGML_ASSERT(htp_kparams_solve(sess, scale_node));
-                nodes.push_back(std::move(scale_node));
-            }
+            ggml_hexagon_graph_append_opnode(sess, nodes, std::move(node));
         }
 
         if (opt_opfusion) {
@@ -2700,7 +2703,7 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
     }
 
     for (const auto & node : sess->cached_nodes) {
-        sess->enqueue_op(node, false);
+        sess->enqueue_op(node);
     }
 
     if (sess->last_error > HTP_STATUS_OK) {
@@ -3256,6 +3259,7 @@ static bool ggml_backend_hexagon_device_supports_op(ggml_backend_dev_t dev, cons
         return false;
     }
 
+    // src_scale(op, 1) is an activation quantization hint for quantized-activation backends, ignored for F32/F16 activations
     bool supp = false;
     if (ggml_op_is_empty(op->op) || ggml_is_empty(op)) {
         supp = true;

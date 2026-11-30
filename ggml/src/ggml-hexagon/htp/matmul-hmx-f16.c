@@ -749,6 +749,7 @@ typedef struct {
     int                             k_valid;
     int                             n_hvx;
     const struct fastdiv_values *   act_hvx_div;
+    const struct fastdiv_values *   ne11_div;
     float *                         vtcm_f32_act;
     size_t                          vtcm_f32_act_bytes;
 } hmx_f16_act_gathered_params_t;
@@ -780,7 +781,7 @@ static void hmx_f16_transfer_act_gathered(
         .cur_a                      = (uint32_t) p->cur_a,
         .mapping_stride             = (uint32_t) p->mapping_stride,
         .ne11                       = (uint32_t) p->ne11,
-        .ne11_div                   = p->ne11 > 1 ? init_fastdiv_values(p->ne11) : (struct fastdiv_values){0, 0},
+        .ne11_div                   = *p->ne11_div,
         .nb11                       = p->nb11,
         .nb12                       = p->nb12,
         .start_row                  = (uint32_t) p->start_row,
@@ -1215,7 +1216,7 @@ int hmx_f16_mm_2d(
 
     const int                   m_chunk           = kparams->m_chunk;
     const int                   n_chunk           = kparams->n_chunk;
-    const int                   pipeline          = kparams->pipeline;
+    const int                   pipeline          = (kparams->flags & HTP_MM_FLAG_PIPELINE) != 0;
     const int                   act_hvx           = kparams->n_act_hvx;
     const struct fastdiv_values * act_hvx_div     = &kparams->div_n_act_hvx;
     const struct fastdiv_values * k_div           = &kparams->div_ne00_padded;
@@ -1428,14 +1429,11 @@ int hmx_f16_mm_batched(
     const struct fastdiv_values * act_hvx_div = &kparams->div_n_act_hvx;
     const struct fastdiv_values * k_div       = &kparams->div_ne00_padded;
     const int                     vtcm_size   = kparams->vtcm_size;
-    const int                     tile_size   = kparams->tile_size;
 
     const int    group_size  = params->r2;
     const size_t vtcm_budget = ctx->vtcm_size;
 
-    bool run_grouped = (params->weight_type == HTP_TYPE_F16 && tile_size == 0 && group_size > 1 &&
-                        kparams->norm_w_idx == 0 && params->bias_nb2 == 0 && params->bias_nb3 == 0 &&
-                        (size_t) vtcm_size <= vtcm_budget);
+    bool run_grouped = ((kparams->flags & HTP_MM_FLAG_GROUPED) != 0 && (size_t) vtcm_size <= vtcm_budget);
     if (!run_grouped) {
         return hmx_f16_mm_batched_simple(octx, kparams, params);
     }
@@ -1936,7 +1934,7 @@ int hmx_f16_mm_nx_glu_2d(struct htp_ops_context * octx, const struct htp_mm_kern
     const size_t vtcm_budget                  = ctx->vtcm_size;
     const int    m_chunk_n_rows               = kparams->m_chunk;
     const int    n_chunk_n_cols               = kparams->n_chunk;
-    const int    pipeline                     = kparams->pipeline;
+    const int    pipeline                     = (kparams->flags & HTP_MM_FLAG_PIPELINE) != 0;
     const int    act_hvx                      = kparams->n_act_hvx;
     const struct fastdiv_values * act_hvx_div = &kparams->div_n_act_hvx;
     const struct fastdiv_values * k_div       = &kparams->div_ne00_padded;
@@ -2490,7 +2488,7 @@ int hmx_f16_mm_nx_2d(struct htp_ops_context * octx, const struct htp_mm_kernel_p
 
     const int                     m_chunk_n_rows = kparams->m_chunk;
     const int                     n_chunk_n_cols = kparams->n_chunk;
-    const int                     pipeline       = kparams->pipeline;
+    const int                     pipeline       = (kparams->flags & HTP_MM_FLAG_PIPELINE) != 0;
     const int                     act_hvx        = kparams->n_act_hvx;
     const struct fastdiv_values * act_hvx_div    = &kparams->div_n_act_hvx;
     const struct fastdiv_values * k_div          = &kparams->div_ne00_padded;
@@ -2677,7 +2675,7 @@ int hmx_f16_mm_id_2d(
 
     const int                   n_k_tiles      = k / HTP_MM_HMX_TILE_N_COLS;
     const uint32_t              n_weight_tiles = k / htp_tensor_get_tile_k(weight_type);
-    const struct fastdiv_values n_k_tiles_div  = init_fastdiv_values(n_k_tiles);
+    const struct fastdiv_values n_k_tiles_div  = kparams->div_n_k_tiles;
     const size_t                vtcm_budget    = ctx->vtcm_size;
     size_t                      vtcm_used      = 0;
 
@@ -2756,6 +2754,7 @@ int hmx_f16_mm_id_2d(
         .k_valid            = k_valid,
         .n_hvx              = act_hvx,
         .act_hvx_div        = &act_hvx_div,
+        .ne11_div           = &kparams->div_ne1,
         .vtcm_f32_act       = vtcm_f32_act,
         .vtcm_f32_act_bytes = L.act_f32_bytes,
     };

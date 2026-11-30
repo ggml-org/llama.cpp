@@ -28,7 +28,6 @@ struct htp_binary_context {
     uint8_t * vtcm_base;
 
     struct fastdiv_values src0_dim1_div; // ne01
-    struct fastdiv_values src0_dim2_div; // ne02
     struct fastdiv_values src0_dim12_div;// ne03
 
     struct fastdiv_values src1_dim1_div; // ne11
@@ -1433,7 +1432,7 @@ static int execute_op_binary(struct htp_ops_context * octx) {
     const uint32_t table_type_key = type_key == 0 ? 0 : (type_key | 2);
 
     if (kparams->kernel_type == HTP_BINARY_KERNEL_CHUNKED) {
-        const bool is_scalar = kparams->is_scalar;
+        const bool is_scalar = (kparams->flags & HTP_BINARY_FLAG_SCALAR) != 0;
 
         compute_binary_chunked_t compute = NULL;
         compute_binary_scalar_chunked_f32_t compute_scalar_f32 = NULL;
@@ -1801,7 +1800,7 @@ static int execute_op_binary(struct htp_ops_context * octx) {
     dma_queue * dma_q = octx->ctx->dma[0];
     uint8_t * vtcm_src1 = VTCM_LAYOUT_PTR(uint8_t, bctx.vtcm_base, bctx.vtcm_layout.off_src1);
     if (kparams->kernel_type == HTP_BINARY_KERNEL_ROW_BCAST) {
-        if (!kparams->src1_strided) {
+        if (!(kparams->flags & HTP_BINARY_FLAG_SRC1_STRIDED)) {
             dma_queue_push(dma_q, dma_make_data(vtcm_src1, src1->data), bctx.vtcm_layout.src1_size, 0, src1->ne[0] * src1_elem_size, 1);
         } else {
             dma_queue_push(dma_q, dma_make_data(vtcm_src1, src1->data), src1_elem_size, src1->nb[0], src1_elem_size, src1->ne[0]);
@@ -1809,7 +1808,7 @@ static int execute_op_binary(struct htp_ops_context * octx) {
     } else if (kparams->kernel_type == HTP_BINARY_KERNEL_SCALAR ||
                kparams->kernel_type == HTP_BINARY_KERNEL_REPEAT ||
                kparams->kernel_type == HTP_BINARY_KERNEL_COMPLEX) {
-        if (!kparams->src1_strided) {
+        if (!(kparams->flags & HTP_BINARY_FLAG_SRC1_STRIDED)) {
             const size_t src1_bytes = (size_t) src1->ne[0] * src1->ne[1] * src1->ne[2] * src1->ne[3] * src1_elem_size;
             dma_queue_push(dma_q, dma_make_data(vtcm_src1, src1->data), bctx.vtcm_layout.src1_size, 0, src1_bytes, 1);
             if (kparams->kernel_type == HTP_BINARY_KERNEL_SCALAR && octx->src[2] != NULL) {
@@ -1851,7 +1850,7 @@ static int execute_op_binary(struct htp_ops_context * octx) {
                kparams->kernel_type == HTP_BINARY_KERNEL_MUL_ID) {
         const struct htp_tensor * src2 = octx->src[2];
         uint8_t * vtcm_src2 = VTCM_LAYOUT_PTR(uint8_t, bctx.vtcm_base, bctx.vtcm_layout.off_src2);
-        if (!kparams->src1_strided) {
+        if (!(kparams->flags & HTP_BINARY_FLAG_SRC1_STRIDED)) {
             dma_queue_push(dma_q, dma_make_data(vtcm_src1, src1->data),
                            kparams->src1_row_size_aligned, src1->nb[1],
                            src1->ne[0] * src1_elem_size, src1->ne[1]);
@@ -1874,7 +1873,7 @@ static int execute_op_binary(struct htp_ops_context * octx) {
     } else if (kparams->kernel_type == HTP_BINARY_KERNEL_MUL_ID_SCALAR) {
         const struct htp_tensor * src2 = octx->src[2];
         uint8_t * vtcm_src2 = VTCM_LAYOUT_PTR(uint8_t, bctx.vtcm_base, bctx.vtcm_layout.off_src2);
-        if (!kparams->src1_strided) {
+        if (!(kparams->flags & HTP_BINARY_FLAG_SRC1_STRIDED)) {
             dma_queue_push(dma_q, dma_make_data(vtcm_src1, src1->data),
                            bctx.vtcm_layout.src1_size, 0,
                            src1->ne[0] * src1_elem_size, 1);
@@ -1906,15 +1905,14 @@ static int execute_op_binary(struct htp_ops_context * octx) {
     bctx.src1_table_elem_size  = table_type_key == 0 ? sizeof(_Float16) : sizeof(float);
 
     bctx.src0_dim1_div  = kparams->div_ne01;
-    bctx.src0_dim2_div  = kparams->div_ne02;
     bctx.src0_dim12_div = kparams->div_ne012;
 
     bctx.src1_dim1_div  = kparams->div_ne11;
     bctx.src1_dim2_div  = kparams->div_ne12;
     bctx.src1_dim3_div  = kparams->div_ne13;
 
-    bctx.split_at_ne01  = kparams->split_at_ne01;
-    bctx.split_at_ne02  = kparams->split_at_ne02;
+    bctx.split_at_ne01  = (kparams->flags & HTP_BINARY_FLAG_SPLIT_NE01) != 0;
+    bctx.split_at_ne02  = (kparams->flags & HTP_BINARY_FLAG_SPLIT_NE02) != 0;
     bctx.compute        = compute_func;
 
     if (kparams->kernel_type == HTP_BINARY_KERNEL_ROW_BCAST ||
