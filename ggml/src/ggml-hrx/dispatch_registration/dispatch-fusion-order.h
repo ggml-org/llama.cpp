@@ -36,6 +36,11 @@ namespace ggml::hrx {
 // Checks 2 and 3 apply, as in verify_command_program, to read-only bindings of transient storage.
 // Leaves, zero-byte values, plan transients and storages rooted at a graph input are always available.
 //
+// The candidate's own coverage gets the same treatment (engine #3693): a node it covers, other than its root, whose
+// value no dispatch of the candidate writes (and no earlier dispatch wrote, and no value alias of the candidate binds
+// to a written storage) may only have readers inside the match. A reader outside would find no producer for it, and
+// the check above would then refuse *that* node's own dispatch and abort the graph.
+//
 // GGML_HRX_FUSION_ORDER_GUARD=0 disables the guard (A/B and bisection); GGML_HRX_LOG_FUSION_ORDER=1 prints every
 // refusal to stderr. The refusal reason is also appended to match.status.
 bool fusion_order_accepts(const DispatchMatchContext & context, DispatchMatch & match, const char * registration_name);

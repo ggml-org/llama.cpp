@@ -105,6 +105,28 @@ inline bool common_has_qualified_q8_projection_consumer(const Graph & graph, con
     return false;
 }
 
+// The same question with the quantifier the producer needs when it *covers* the value's node: "will every reader
+// take the alternate", not "will someone". A matcher that covers a node undertakes to write its value; when its only
+// output form is the q8 alternate, a reader that would have bound the f32 finds a buffer nothing wrote, refuses its
+// own dispatch as a read-before-write, and the graph aborts (engine#3693: a Q5_K projection at one token, where no
+// q8 decode kernel exists, read the f32 row behind a covered rms_norm+mul). Deliberately conservative in the same
+// direction as the helpers above: no readers at all is not "every reader qualified", because nothing would consume
+// the alternate either.
+inline bool common_every_q8_consumer_is_qualified_projection(const Graph & graph, const Value & value) {
+    if (!graph.has_index() || value.type != GGML_TYPE_F32 || !value.contiguous) {
+        return false;
+    }
+    bool any_reader = false;
+    bool every      = true;
+    common_for_each_q8_consumer(graph, value, [&](const GraphNode & consumer, const Value & activation) {
+        any_reader = true;
+        if (!common_q8_consumer_is_qualified_projection(graph, consumer, activation)) {
+            every = false;
+        }
+    });
+    return any_reader && every;
+}
+
 // Routed-MoE qualification. A routed gate/up projection can consume the q8 hidden only when the whole
 // routed FFN around it is the fused shape: the same route ids feed the down projection through the
 // GLU, with the profile's expert geometry. A different route tensor (or a different route count) means

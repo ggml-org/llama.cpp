@@ -1,5 +1,6 @@
 #include "backend-context.h"
 #include "dispatch/dispatch-scheduler.h"
+#include "dispatch_registration/common/dispatch-q8-publication.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "ggml-hrx.h"
@@ -6611,11 +6612,60 @@ static void run_vision_softmax_mask_declines_case() {
     ggml_free(ctx);
 }
 
+// engine#3693: the decode "next" fusion (llm.routed_ffn.decode_down_next_q8) covers the next layer's rms_norm and its
+// mul and publishes only a Q8_1 x4 alternate of the normalized row, so it is sound only when EVERY reader of that row
+// binds the alternate. The reviewer's model (Qwen3-Coder-30B-A3B-Instruct-UD-Q4_K_XL) reads it with a Q5_K projection
+// at one token, where no q8 decode kernel exists: that reader's dispatch bound the f32 row, nothing had written it,
+// the fusion-order guard refused the reader and the graph aborted as
+//   unsupported HRX node 67: MUL_MAT output=86:f32[4096,1,1,1]<-MUL_MAT inputs=[85:q5_K[2048,4096], 84:f32[2048,1,1,1]]
+// This pins the quantifier the matcher now asks for: one qualified reader is enough for the "has a qualified consumer"
+// predicate (and was all it asked), not for "every reader is qualified".
+static void run_q8_publication_every_reader_checks() {
+    const int64_t hidden   = 2048;
+    const int64_t features = 4096;
+    auto every_reader_is_qualified = [&](bool add_q5k_projection, bool add_non_projection_reader) {
+        ggml_init_params params = {};
+        params.mem_size         = 32 * 1024 * 1024;
+        params.no_alloc         = true;
+        ggml_context * ctx      = ggml_init(params);
+        REQUIRE(ctx != nullptr);
+        ggml_tensor * input  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hidden, 1);
+        ggml_tensor * scale  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hidden, 1);
+        ggml_tensor * normed = ggml_mul(ctx, ggml_rms_norm(ctx, input, 1.0e-6f), scale);
+        REQUIRE(normed != nullptr);
+        // The positive control: a Q4_K projection at one token is a qualified q8 decode consumer.
+        ggml_tensor * q4k_weight = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, hidden, features);
+        ggml_cgraph * graph      = ggml_new_graph(ctx);
+        REQUIRE(graph != nullptr);
+        ggml_build_forward_expand(graph, ggml_mul_mat(ctx, q4k_weight, normed));
+        if (add_q5k_projection) {
+            // The failing shape: Q5_K at one token is a prefill-only q8 consumer, so it binds the f32 row.
+            ggml_tensor * q5k_weight = ggml_new_tensor_2d(ctx, GGML_TYPE_Q5_K, hidden, features);
+            ggml_build_forward_expand(graph, ggml_mul_mat(ctx, q5k_weight, normed));
+        }
+        if (add_non_projection_reader) {
+            ggml_build_forward_expand(graph, ggml_add(ctx, normed, input));
+        }
+        const ggml::hrx::GraphImportResult imported = ggml::hrx::import_ggml_graph(*graph);
+        REQUIRE(imported.valid());
+        const ggml::hrx::Value * value = imported.graph.values().find_tensor(normed);
+        REQUIRE(value != nullptr);
+        const bool every = ggml::hrx::common_every_q8_consumer_is_qualified_projection(imported.graph, *value);
+        ggml_free(ctx);
+        return every;
+    };
+
+    REQUIRE(every_reader_is_qualified(false, false));
+    REQUIRE(!every_reader_is_qualified(true, false));
+    REQUIRE(!every_reader_is_qualified(false, true));
+}
+
 // One entry per case: the runner gives every case its own process, so one failure no longer hides the
 // rest of the run and a run reports real per-case totals (engine #444).
 static void add_cases(test_runner::Suite & suite) {
     // These two need no HRX device: they check the support predicate and the alternate-value lookup.
     suite.host_case("rmsnorm_support", run_rmsnorm_support_checks);
+    suite.host_case("q8_publication_every_reader", run_q8_publication_every_reader_checks);
     suite.host_case("alternate_value_alias_lookup", run_alternate_value_alias_lookup_checks);
     suite.host_case("tied_lm_head_262147_claim", run_tied_lm_head_claim_checks);
     suite.host_case("zaya_hidden_shift_concat_claim", run_zaya_hidden_shift_concat_claim_checks);

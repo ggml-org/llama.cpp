@@ -23,6 +23,7 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 namespace ggml::hrx {
 namespace {
@@ -196,6 +197,98 @@ class PlanWrites {
     std::unordered_set<int32_t> storages_;
 };
 
+// The first reader of `value` that the match does not cover, or nullptr when every reader is inside it. Layout
+// aliases carry no bytes of their own - an alias's output shares its input's storage - so a reader of an alias is a
+// reader of the value: an alias the match covers is followed instead of counted. A reader the index cannot place
+// counts as outside, so an unknown shape of this graph declines the candidate rather than risking the read.
+static const GraphNode * first_reader_outside_match(const Graph &                     graph,
+                                                    ValueId                           value,
+                                                    const std::unordered_set<size_t> & internal) {
+    std::vector<ValueId>        pending{value};
+    std::unordered_set<int32_t> visited;
+    while (!pending.empty()) {
+        const ValueId current = pending.back();
+        pending.pop_back();
+        if (!visited.insert(current.value).second) {
+            continue;
+        }
+        for (const GraphNode * consumer : graph.index().consumers(current)) {
+            size_t consumer_index = 0;
+            if (consumer == nullptr) {
+                continue;
+            }
+            if (!graph.index().node_index(consumer, consumer_index) || internal.count(consumer_index) == 0) {
+                return consumer;
+            }
+            if (is_layout_alias_op(consumer->op)) {
+                pending.push_back(consumer->output);
+            }
+        }
+    }
+    return nullptr;
+}
+
+// The storage `value` ends up in once the candidate's own aliases are applied. apply_value_aliases() runs after this
+// guard, so a match that binds a covered node's value to its own output through DispatchValueAliasRequest has not
+// touched the graph yet; following the request here is what keeps that (sound) form from being refused.
+static int32_t effective_storage(const Graph & graph, ValueId value,
+                                 const std::vector<DispatchValueAliasRequest> & aliases) {
+    ValueId current = value;
+    for (size_t step = 0; step <= aliases.size(); ++step) {
+        const DispatchValueAliasRequest * next = nullptr;
+        for (const DispatchValueAliasRequest & alias : aliases) {
+            if (alias.target_value == current) {
+                next = &alias;
+                break;
+            }
+        }
+        if (next == nullptr) {
+            break;
+        }
+        current = next->source_value;
+    }
+    const Value * resolved = graph.values().find(current);
+    return resolved != nullptr ? resolved->storage.value : -1;
+}
+
+static bool refuse_cover(const DispatchMatchContext & context,
+                         DispatchMatch &              match,
+                         const char *                 registration_name,
+                         size_t                       covered_index,
+                         const GraphNode &            covered,
+                         const Value &                value,
+                         const GraphNode &            reader,
+                         size_t                       reader_index,
+                         const char *                 reason) {
+    match.status.log("fusion order: %s at node %zu (%s) refused: it covers node %zu (%s), %s (%d), and reader node "
+                     "%zu (%s) is outside the match",
+                     registration_name != nullptr ? registration_name : "", context.root_index,
+                     ggml_op_name(context.root_node->op), covered_index, ggml_op_name(covered.op), reason,
+                     value.id.value, reader_index, ggml_op_name(reader.op));
+    if (log_enabled()) {
+        std::fprintf(stderr, "ggml_hrx %s\n", match.status.errors().back().c_str());
+    }
+    return false;
+}
+
+// A match may publish a substitute form of a value it folds away instead of writing the value itself
+// (CommandPlanMetadata::append_alternate_value / append_generated_resource: a q8_1 x4 or f16 copy a later
+// projection binds). A substitute is what keeps such a fold from being a swallow: the readers that take it are
+// served, and the value's own buffer is expected to stay untouched.
+static bool value_has_published_substitute(const DispatchMatch & match, ValueId value) {
+    for (const CommandPlanAlternateValue & alternate : match.metadata.alternate_values()) {
+        if (alternate.graph_value == value) {
+            return true;
+        }
+    }
+    for (const CommandPlanGeneratedResource & resource : match.metadata.generated_resources()) {
+        if (resource.source_value == value) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static bool refuse(const DispatchMatchContext & context,
                    DispatchMatch &              match,
                    const char *                 registration_name,
@@ -286,6 +379,47 @@ bool fusion_order_accepts(const DispatchMatchContext & context, DispatchMatch & 
             }
         }
         add_written_storages(graph, dispatch, written_by_match);
+    }
+
+    // A node the candidate covers must have a value the graph can still read afterwards. The reads below only check
+    // values the *candidate's own* dispatches read; this checks the other direction - a value the candidate swallows.
+    // A fused programme may compute a covered node's arithmetic into its own output and leave the node's own buffer
+    // untouched, which is sound exactly while every reader of that buffer is inside the match (the usual rms_norm +
+    // mul pair: the mul reads the norm, and the programme writes the mul). A reader OUTSIDE the match then has no
+    // producer at all: the read-before-write rule above refuses *that* node's dispatch ("whose programme did not
+    // write it") and the graph aborts - engine#3693, where a covered MUL left value 84 f32[2048,1,1,1] unwritten and
+    // the following mul_mat became "unsupported HRX node 67". The rule here is the missing half of the invariant:
+    // a fusion may fold a node only when it also consumes everything that reads it.
+    for (const size_t covered_index : match.covered_nodes) {
+        if (covered_index == context.root_index) {
+            continue;  // a match always writes its root's output
+        }
+        if (covered_index >= graph.nodes().size()) {
+            continue;
+        }
+        const GraphNode & covered = graph.nodes()[covered_index];
+        if (covered.op == GGML_OP_NONE || is_layout_alias_op(covered.op)) {
+            continue;  // a leaf or an elided layout alias: the bytes belong to its producer, checked on its own
+        }
+        const Value * value = graph.values().find(covered.output);
+        if (value == nullptr || value->byte_count == 0) {
+            continue;  // an elided empty node produces nothing to read
+        }
+        const int32_t storage = effective_storage(graph, value->id, match.value_aliases);
+        if (storage >= 0 && (written_by_match.count(storage) != 0 || written_by_plan.count(storage) != 0)) {
+            continue;  // the programme (or an earlier dispatch) writes this value
+        }
+        if (value_has_published_substitute(match, value->id)) {
+            continue;  // the fold published an alternate form of the value that its readers bind
+        }
+        const GraphNode * reader = first_reader_outside_match(graph, value->id, internal);
+        if (reader == nullptr) {
+            continue;  // every reader is inside the match: the fold is confined and sound
+        }
+        size_t reader_index = 0;
+        graph.index().node_index(reader, reader_index);
+        return refuse_cover(context, match, registration_name, covered_index, covered, *value, *reader, reader_index,
+                            "nothing in the programme writes that value");
     }
     return true;
 }

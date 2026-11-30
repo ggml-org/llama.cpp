@@ -1099,6 +1099,15 @@ static DecodeRoutedDownMatch match_decode_routed_ffn_down_next_q8(const Dispatch
     if (has_uncovered_q6_k_final_projection_consumer(context, reduce.next_rmsnorm.output->id)) {
         return {};
     }
+    // engine#3693: this registration covers the next layer's rms_norm and its mul, so it owns the f32 row that the
+    // two of them would have written, and its only output form is the Q8_1 x4 alternate of that row. A reader that
+    // would bind the f32 instead - a Q5_K projection at one token, where no q8 decode kernel exists
+    // (common_q8_consumer_is_qualified_projection) - then has a value nothing writes: its own match is refused as a
+    // read-before-write and the whole graph aborts ("unsupported HRX node 67"). The q6_K final-projection check above
+    // is this same failure for one weight type; the rule is that EVERY reader has to take the alternate.
+    if (!common_every_q8_consumer_is_qualified_projection(context.graph, *reduce.next_rmsnorm.output)) {
+        return {};
+    }
 
     const bool                        input_is_q8 = weight->type == GGML_TYPE_Q4_K;
     const CommandPlanAlternateValue * input_alternate =
