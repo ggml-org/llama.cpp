@@ -233,6 +233,14 @@ private:
     // kokoro GEN_WAV: codes are the phoneme tokens, feats the voice row followed by the backbone state of each token
     bool encode_kokoro(mtmd_subctx_encode_params * params);
 
+    // GEN_WAV input longer than the reserved graph: n_piece input values per graph
+    bool encode_gen_wav_pieces(mtmd_subctx_encode_params * params, size_t n_piece);
+
     // only initialize backend buffers, but do not allocate them yet
     support_info_graph reserve_compute_meta(const mtmd_image_f32_batch & batch);
+
+    // reserve the worst-case graph of every step the model can run, besides the one of get_dummy_batch()
+    // each step is reserved with reserve_step(), so that no encode() needs a bigger compute buffer than the warmup
+    void warmup_steps();
+    void reserve_step(const mtmd_image_f32_batch & imgs, const mtmd_subctx_encode_params & params);
 };

@@ -1844,7 +1844,6 @@ static bool make_mmproj_g4(projector_type proj, mmproj_writer & w, test_model & 
                     w.tensor(fmt(TN_MM_AUDIO_MLP, 1, "bias"),   {hp.n_proj});
                     w.tensor(fmt(TN_MM_AUDIO_MLP, 3, "weight"), {hp.n_proj, hp.n_proj});
                     w.tensor(fmt(TN_MM_AUDIO_MLP, 3, "bias"),   {hp.n_proj});
-                    tm.todo = "REALLOC: dots3note_a uses 60 s chunks (6000 mel frames) but the warmup reserves the default 3000 frames, a 45 s clip grows the compute buffer";
                 }
                 tm.audio = true;
             } break;
@@ -1886,7 +1885,7 @@ static bool make_mmproj_g4(projector_type proj, mmproj_writer & w, test_model & 
                 w.tensor(fmt(TN_MM_AUDIO_MLP, 1, "weight"), {n_group * hp.n_embd, hp.n_proj});
                 w.tensor(fmt(TN_MM_AUDIO_MLP, 2, "weight"), {hp.n_proj, hp.n_proj});
                 tm.audio = true;
-                tm.todo  = "REALLOC: mimo_audio does not chunk the audio, the warmup reserves 3000 mel frames, a longer clip (3001 frames) grows the Metal compute buffer";
+                tm.todo  = "Metal vs CPU mismatch: the RVQ argmax flips a few codes of the 30 s and 45 s clips (NMSE ~4.5e-3), the 1 s clip matches";
             } break;
         case PROJECTOR_TYPE_LFM2A:
         case PROJECTOR_TYPE_D1OMNI_A:
@@ -1906,7 +1905,6 @@ static bool make_mmproj_g4(projector_type proj, mmproj_writer & w, test_model & 
                 if (proj == PROJECTOR_TYPE_LFM2A) {
                     // the audio code embeddings, only used for n_mmproj_embd and a length check
                     w.tensor(fmt(TN_POS_EMBD, "a"), {hp.n_proj, 4096});
-                    tm.todo = "REALLOC: lfm2a does not chunk the audio, the warmup reserves 3000 mel frames, a 30 s clip (3001 frames) or 45 s clip grows the compute buffer";
                 } else {
                     w.norm(fmt(TN_MM_AUDIO_MLP, 4, "weight"), hp.n_proj);
                     w.tensor(fmt(TN_MM_AUDIO_MLP, 4, "bias"), {hp.n_proj});
@@ -1935,7 +1933,6 @@ static bool make_mmproj_g4(projector_type proj, mmproj_writer & w, test_model & 
                     w.tensor(fmt(TN_MVLM_PROJ_MLP, i, "weight"), {hp.n_embd, hp.n_embd});
                 }
                 tm.audio = true;
-                tm.todo  = "REALLOC: parakeet does not chunk the audio, the warmup reserves 3000 mel frames, a 30 s clip (3001 frames) or 45 s clip grows the compute buffer";
             } break;
         case PROJECTOR_TYPE_NEMOTRON_TRANSCRIBE:
             {
@@ -2184,7 +2181,6 @@ static bool make_mmproj_g4(projector_type proj, mmproj_writer & w, test_model & 
                 w.tensor(fmt(TN_MM_AUDIO_MLP, 3, "bias"),   {hp.n_proj});
                 tm.audio  = true;
                 tm.stream = true;
-                tm.todo   = "REALLOC: lfm3a chunk encoding does not split the clip, the warmup reserves 3000 mel frames, a 45 s clip (4500 frames) grows the compute buffer (the stream alone passes)";
             } break;
         case PROJECTOR_TYPE_VOXTRAL_RT:
             {
@@ -2293,7 +2289,6 @@ static bool make_mmproj_g4(projector_type proj, mmproj_writer & w, test_model & 
                 w.tensor(fmt(TN_MM_AUDIO_FC, "bias"),   {hp.n_proj});
                 w.norm(fmt(TN_LN_POST, "a", "weight"), hp.n_proj);
                 tm.audio = true;
-                tm.todo  = "REALLOC: muse-spark-audio warmup reserves one token (3200 samples) and the clip is not chunked, a 1 s clip already grows the compute buffer";
             } break;
         case PROJECTOR_TYPE_MOSHI:
             {
@@ -2662,7 +2657,6 @@ static bool make_mmproj_g5(projector_type proj, mmproj_writer & w, test_model & 
             {
                 g5_add_pockettts_spkenc(w, hp, false);
                 tm.audio = true;
-                tm.todo  = "REALLOC: warmup uses the default 3000 samples, a 1 s clip already grows the buffer (up to 30 s of reference are accepted)";
             } break;
         case PROJECTOR_TYPE_SOPRANO:
             {
@@ -2699,7 +2693,6 @@ static bool make_mmproj_g5(projector_type proj, mmproj_writer & w, test_model & 
                     fill_normal(feats.data(), feats.size(), "soprano.feats", 0.0f, 1.0f);
                     return g5_gen_wav_feats(ctx, st.get(), feats, out);
                 };
-                tm.todo = "REALLOC: GEN_WAV warmup graph has 2 frames, 8 frames grow it from 0.10 to 0.57 MiB (passes with 2 frames)";
             } break;
         case PROJECTOR_TYPE_POCKETTTS_GEN:
             {
@@ -2769,7 +2762,6 @@ static bool make_mmproj_g5(projector_type proj, mmproj_writer & w, test_model & 
                     }
                     return true;
                 };
-                tm.todo = "REALLOC: warmup reserves only the GEN_CODE graph (0.00 MiB), GEN_WAV of 8 latents needs 2.7 MiB (GEN_CODE alone passes)";
             } break;
         case PROJECTOR_TYPE_QWEN3TTS_GEN:
             {
@@ -2826,7 +2818,6 @@ static bool make_mmproj_g5(projector_type proj, mmproj_writer & w, test_model & 
                     }
                     return true;
                 };
-                tm.todo = "REALLOC: Metal with flash attn (d_head 32): the GEN_WAV branch grows the buffer from 42.37 to 43.36 MiB (GEN_CODE alone, CPU, and d_head 4 without flash attn pass)";
             } break;
         case PROJECTOR_TYPE_MOSHI_GEN:
             {
@@ -2905,7 +2896,6 @@ static bool make_mmproj_g5(projector_type proj, mmproj_writer & w, test_model & 
                     }
                     return true;
                 };
-                tm.todo = "REALLOC: warmup reserves only the sampling GEN_CODE graph; greedy GEN_CODE grows it on Metal, GEN_WAV of one frame grows CPU 0.01 -> 4.64 MiB";
             } break;
         case PROJECTOR_TYPE_LFM3A_GEN:
             {
@@ -3013,7 +3003,6 @@ static bool make_mmproj_g5(projector_type proj, mmproj_writer & w, test_model & 
                     out.insert(out.end(), res.audio, res.audio + res.n_samples);
                     return true;
                 };
-                tm.todo = "REALLOC: warmup reserves only the GEN_CODE graph, GEN_WAV of one frame grows CPU 0.02 -> 0.24 MiB (GEN_CODE alone passes)";
             } break;
         case PROJECTOR_TYPE_DRAMA3_GEN:
             {
@@ -3087,7 +3076,6 @@ static bool make_mmproj_g5(projector_type proj, mmproj_writer & w, test_model & 
                     }
                     return true;
                 };
-                tm.todo = "REALLOC on Metal: tower rows at pos > 0 grow 40.06 -> 40.07 MiB (the KV view grows with pos), GEN_WAV of 3 frames grows to 49.40 MiB (CPU passes)";
             } break;
         case PROJECTOR_TYPE_KOKORO:
             {
@@ -3191,7 +3179,6 @@ static bool make_mmproj_g5(projector_type proj, mmproj_writer & w, test_model & 
                     out.insert(out.end(), res.audio, res.audio + res.n_samples);
                     return true;
                 };
-                tm.todo = "REALLOC: warmup reserves a 2-frame decoder graph only, the text/F0 graphs and a 14-frame decoder grow CPU 0.15 -> 1.07 MiB (3 frames already grow it)";
             } break;
         case PROJECTOR_TYPE_TINY_VOCA:
             {
@@ -3262,7 +3249,6 @@ static bool make_mmproj_g5(projector_type proj, mmproj_writer & w, test_model & 
                     out.insert(out.end(), res.audio, res.audio + res.n_samples);
                     return true;
                 };
-                tm.todo = "REALLOC: warmup reserves the 1-row LATENT_OUT graph only, the duration graph and the heads over 7 tokens / 7 frames grow it (0.00 -> 0.01 MiB)";
             } break;
         default:
             return false;
@@ -3809,7 +3795,6 @@ static bool make_mmproj_g6(projector_type proj, mmproj_writer & w, test_model & 
                 add_audio_kv(w, proj, ha, 80);
                 g6_zonos3_spkenc(w, hp.n_proj);
                 tm.audio = true;
-                tm.todo  = "REALLOC: warmup reserves 1000 frames (10 s), the preprocessor keeps up to 60 s (30 s clip: 88 -> 264 MiB)";
             } break;
         case PROJECTOR_TYPE_ZONOS3_GEN:
             {
@@ -3872,7 +3857,6 @@ static bool make_mmproj_g6(projector_type proj, mmproj_writer & w, test_model & 
                 w.tensor(p + ".head.out.bias", {736 + 2208 + 4});
                 w.tensor(p + ".mixer.weight", {5, 2});
                 w.tensor(p + ".resample.weight", {738, 735});
-                tm.todo = "REALLOC: warmup reserves only the GEN_CODE graph, the GEN_WAV codec graph (4 frames) grows 0.01 -> 2.05 MiB";
                 tm.gen = [](mtmd_context * ctx, std::vector<float> & out) {
                     auto st = g6_gen_state(ctx);
                     if (!st) {
@@ -3985,7 +3969,6 @@ static bool make_mmproj_g6(projector_type proj, mmproj_writer & w, test_model & 
                 w.norm(fmt(TN_A_GEN_WAV_DAC_POST_SNAKE, "beta"),  ch[4]);
                 w.tensor(fmt(TN_A_GEN_WAV_DAC_POST_CONV, "weight"), {7, ch[4], 1});
                 w.tensor(fmt(TN_A_GEN_WAV_DAC_POST_CONV, "bias"),   {1});
-                tm.todo = "REALLOC: warmup reserves only the GEN_CODE graph, the GEN_WAV codec graph (3 frames) grows 0.02 -> 6.86 MiB";
                 tm.gen = [](mtmd_context * ctx, std::vector<float> & out) {
                     auto st = g6_gen_state(ctx);
                     if (!st) {
@@ -4085,13 +4068,12 @@ static bool make_mmproj_g6(projector_type proj, mmproj_writer & w, test_model & 
                 w.tensor(fmt(TN_A_CODEC_VQ_REST_CB,  "weight"), {n_vq, 16, g6_fish_n_cb - 1});
                 g6_fish_tables(w, hp.n_proj);
                 tm.audio = true;
-                tm.todo  = "REALLOC: warmup reserves 215 frames (10 s), the preprocessor keeps up to 30 s (352 frames: 42 -> 61 MiB); Metal flips VQ codes (NMSE 1e-2)";
+                tm.todo  = "Metal vs CPU: residual VQ codes flip on the 30 s and 45 s clips (NMSE 8.6e-3 and 1.4e-2), the 1 s clip matches; see the fast-math sin TODO in fish-s2-spkenc.cpp";
             } break;
         case PROJECTOR_TYPE_VOXCPM2_GEN:
             {
                 g6_voxcpm2_gen(w, hp, false);
                 tm.gen  = g6_voxcpm2_run;
-                tm.todo = "REALLOC: warmup reserves only the GEN_CODE flow graph, the GEN_WAV AudioVAE graph (2 frames) grows 0.05 -> 6.25 MiB";
             } break;
         case PROJECTOR_TYPE_VOXCPM2_SPKENC:
             {
@@ -4118,7 +4100,6 @@ static bool make_mmproj_g6(projector_type proj, mmproj_writer & w, test_model & 
                 w.tensor(p + ".fc_mu.weight", {3, ch[4], 64});
                 w.tensor(p + ".fc_mu.bias", {64});
                 tm.audio = true;
-                tm.todo  = "REALLOC: warmup reserves 63 rows (10 s), the preprocessor keeps up to 30 s (188 rows: 27.7 -> 82.6 MiB)";
             } break;
         case PROJECTOR_TYPE_YUE2_GEN:
             {
@@ -4155,7 +4136,6 @@ static bool make_mmproj_g6(projector_type proj, mmproj_writer & w, test_model & 
                 w.norm("a.gen.nar.output_norm.weight", n_embd);
                 // 1920 samples per latent
                 g6_snake_vae(w, n_lat, 2, {8, 8, 5, 6});
-                tm.todo = "REALLOC: warmup reserves LATENT_IN of 1 row, GEN_CODE (LATENT_IN/OUT of n_frames + 2 rows) and the GEN_WAV VAE graph grow 0.00 -> 2.38 MiB";
                 tm.gen = [](mtmd_context * ctx, std::vector<float> & out) {
                     auto st = g6_gen_state(ctx);
                     const int n_past = 6;
@@ -4236,7 +4216,6 @@ static bool make_mmproj_g6(projector_type proj, mmproj_writer & w, test_model & 
                 }());
                 // each channel is a mono stream of 64 latents, 512 samples per latent
                 g6_snake_vae(w, 64, 1, {8, 8, 8});
-                tm.todo = "REALLOC: warmup reserves GEN_CODE of 1 row, GEN_CODE with guidance (2 rows) grows 0.02 -> 0.03 MiB, the GEN_WAV window graphs (5 frames) to 2.79 MiB";
                 tm.gen = [](mtmd_context * ctx, std::vector<float> & out) {
                     auto st = g6_gen_state(ctx);
                     if (!st) {
@@ -4288,7 +4267,6 @@ static bool make_mmproj_g6(projector_type proj, mmproj_writer & w, test_model & 
                 g6_tensor_data(w, "voice.v0.ref_tokens", {n_tok}, std::vector<float>(ids.begin(), ids.end()));
                 g6_tensor_data(w, "voice.v0.ref_feat", {80, 2 * n_tok}, g6_normal(80 * 2 * n_tok, "cbx.voice.feat"));
                 g6_tensor_data(w, "voice.v0.ref_spk", {192}, g6_normal(192, "cbx.voice.spk"));
-                tm.todo = "REALLOC: warmup reserves a stub graph, the TTS (flow + cfm) and TTS_VOCODE graphs grow 0.00 -> 0.29 MiB";
                 tm.gen = [](mtmd_context * ctx, std::vector<float> & out) {
                     auto st = g6_gen_state(ctx);
                     mtmd::bitmap voice(mtmd_gen_audio_get_voice(ctx, "v0"));
@@ -4394,7 +4372,7 @@ static bool make_mmproj_g6(projector_type proj, mmproj_writer & w, test_model & 
                 w.tensor("a.cenc.spkr_enc.weight", {256, hp.n_proj});
                 w.tensor("a.cenc.spkr_enc.bias", {hp.n_proj});
                 tm.audio = true;
-                tm.todo  = "REALLOC: the CAMPPlus fbank is not capped, warmup reserves 3000 frames (45 s: 129.6 -> 194.3 MiB); Metal flips s3 tokenizer FSQ codes (NMSE 5e-3 at 30 s)";
+                tm.todo  = "Metal vs CPU: the s3 tokenizer FSQ values of the 10 s / 15 s clips fall within 3e-5..1e-3 of the rounding boundary (|h| = 0.5), so Metal flips some codes and their t3 rows (NMSE 5e-3 at 30 s, 1.6e-2 at 45 s); 1 s matches";
             } break;
         default:
             return false;
@@ -4588,6 +4566,45 @@ struct backend_config {
 
 static int g_verbosity = 0;
 
+// dump the outputs to a dir, or compare them with a previous dump, to check that a change keeps the outputs
+static std::string g_dump_dir;
+static std::string g_cmp_dir;
+
+static std::string get_dump_path(const std::string & dir, const std::string & proj, const std::string & backend, size_t i) {
+    return (std::filesystem::path(dir) / (proj + "-" + backend + "-" + std::to_string(i) + ".bin")).string();
+}
+
+// returns false if the output does not match the dump
+static bool dump_or_compare(const std::string & proj, const std::string & backend, size_t i, const std::vector<float> & out) {
+    if (!g_dump_dir.empty()) {
+        FILE * f = fopen(get_dump_path(g_dump_dir, proj, backend, i).c_str(), "wb");
+        GGML_ASSERT(f != nullptr);
+        fwrite(out.data(), sizeof(float), out.size(), f);
+        fclose(f);
+    }
+    if (!g_cmp_dir.empty()) {
+        const std::string path = get_dump_path(g_cmp_dir, proj, backend, i);
+        FILE * f = fopen(path.c_str(), "rb");
+        if (f == nullptr) {
+            printf("    %s: output %zu: no dump to compare with (%s)\n", backend.c_str(), i, path.c_str());
+            return true;
+        }
+        std::vector<float> ref(std::filesystem::file_size(path) / sizeof(float));
+        const size_t n_read = fread(ref.data(), sizeof(float), ref.size(), f);
+        fclose(f);
+        if (n_read != ref.size() || ref.size() != out.size()) {
+            printf("    %s: output %zu: size %zu vs dump %zu\n", backend.c_str(), i, out.size(), ref.size());
+            return false;
+        }
+        const double err = nmse(ref, out);
+        if (g_verbosity > 0 || !(err <= 1e-6)) {
+            printf("    %s: output %zu: NMSE vs dump = %.3e\n", backend.c_str(), i, err);
+        }
+        return err <= 1e-6;
+    }
+    return true;
+}
+
 struct run_ctx {
     const backend_config & bc;
     mtmd_context * ctx;
@@ -4735,18 +4752,28 @@ static bool run_model(const std::string & fname, llama_model * text_model, const
 }
 
 static void usage(char ** argv) {
-    printf("usage: %s [-p <projector regex>] [-v] [-s <seed>]\n", argv[0]);
+    printf("usage: %s [-p <projector regex>] [-v] [-s <seed>] [-t] [-d <dir>] [-c <dir>]\n", argv[0]);
+    printf("  -t      also run the cases marked TODO\n");
+    printf("  -d DIR  dump the outputs to DIR\n");
+    printf("  -c DIR  compare the outputs with the dump in DIR (NMSE <= 1e-6)\n");
     printf("  -v      print one line per input and the warnings, -v -v also prints the info logs\n");
 }
 
 int main(int argc, char ** argv) {
     std::string filter;
     size_t seed = 1234;
+    bool run_todo = false;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-p") == 0 && i + 1 < argc) {
             filter = argv[++i];
         } else if (strcmp(argv[i], "-v") == 0) {
             g_verbosity++;
+        } else if (strcmp(argv[i], "-t") == 0) {
+            run_todo = true;
+        } else if (strcmp(argv[i], "-d") == 0 && i + 1 < argc) {
+            g_dump_dir = argv[++i];
+        } else if (strcmp(argv[i], "-c") == 0 && i + 1 < argc) {
+            g_cmp_dir = argv[++i];
         } else if (strcmp(argv[i], "-s") == 0 && i + 1 < argc) {
             seed = std::stoul(argv[++i]);
         } else {
@@ -4789,7 +4816,7 @@ int main(int argc, char ** argv) {
             continue;
         }
         printf("%s\n", name.c_str());
-        if (!tm.todo.empty()) {
+        if (!tm.todo.empty() && !run_todo) {
             printf("  TODO: %s\n", tm.todo.c_str());
             n_todo++;
             continue;
@@ -4810,6 +4837,9 @@ int main(int argc, char ** argv) {
                 printf("    %s: exception: %s\n", backends[ib].name.c_str(), e.what());
             }
             ok = ok && res;
+            for (size_t i = 0; i < out.size(); i++) {
+                ok = dump_or_compare(name, backends[ib].name, i, out[i]) && ok;
+            }
             if (!res) {
                 continue;
             }

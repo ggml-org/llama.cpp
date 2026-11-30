@@ -219,6 +219,8 @@ struct mtmd_hparams {
     static constexpr int32_t fish_s2_max_spk_seconds = 30;
     // voxcpm2: the AudioVAE encoder runs at 16 kHz, memory grows with the clip
     static constexpr int32_t voxcpm2_max_spk_seconds = 30;
+    // zonos3: the reference uses the first 60 s
+    static constexpr int32_t zonos3_max_spk_seconds = 60;
     int32_t seanet_n_stage    = 0;
     std::vector<int32_t> seanet_ratios; // encoder order (reversed compared to the config)
     int32_t mimi_downsample   = 0;      // encoder frame rate / model frame rate

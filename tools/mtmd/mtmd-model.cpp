@@ -384,11 +384,13 @@ struct mtmd_model_loader {
                         get_u32(KEY_A_CONV_KERNEL_SIZE,       hparams.audio_conv_kernel_size);
                         GGML_ASSERT(hparams.audio_conv_kernel_size > 0 && hparams.audio_conv_kernel_size % 2 == 1 &&
                             "audio_conv_kernel_size must be a positive odd integer");
-                        hparams.audio_chunk_len    = 0;
+                        hparams.audio_chunk_len    = mtmd_graph_parakeet::max_chunk_seconds;
                         hparams.audio_sample_rate  = 16000;
                         hparams.audio_n_fft        = 512;
                         hparams.audio_window_len   = 400;
                         hparams.audio_hop_len      = 160;
+                        // centered padding adds one frame
+                        hparams.warmup_audio_size  = hparams.audio_chunk_len * hparams.audio_sample_rate / hparams.audio_hop_len + 1;
                     } break;
                 case PROJECTOR_TYPE_NEMOTRON_TRANSCRIBE:
                     {
@@ -536,6 +538,7 @@ struct mtmd_model_loader {
                         hparams.audio_n_fft       = 400;
                         hparams.audio_window_len  = 400;
                         hparams.audio_hop_len     = 160;
+                        hparams.warmup_audio_size = hparams.audio_chunk_len * hparams.audio_sample_rate / hparams.audio_hop_len;
                     } break;
                 case PROJECTOR_TYPE_KIMIVL:
                     {
@@ -775,16 +778,29 @@ struct mtmd_model_loader {
                         GGML_ASSERT(hparams.n_mel_bins == 1);
                         GGML_ASSERT(hparams.audio_conv_kernel_size >= 1);
 
+                        // receptive field: the causal depthwise convs of the blocks, each at the hop of its stage
+                        const int64_t k   = hparams.audio_conv_kernel_size;
+                        int64_t       hop = 1;
+                        int64_t       rf  = 0;
                         int64_t n_blocks = 0;
                         for (size_t i = 0; i < n_stage; ++i) {
                             GGML_ASSERT(hparams.audio_hidden_sizes[i] >= 1);
                             GGML_ASSERT(hparams.audio_depths[i] >= 0);
+                            GGML_ASSERT(hparams.audio_patch_sizes[i] >= 1);
                             n_blocks += hparams.audio_depths[i];
+                            hop *= hparams.audio_patch_sizes[i];
+                            GGML_ASSERT(hop <= (1 << 20));
+                            rf  += hparams.audio_depths[i] * (k - 1) * hop;
                         }
                         if (n_blocks != hparams.n_layer) {
                             throw std::runtime_error(mtmd_format("%s: sum of audio depths (%" PRId64 ") does not match n_layer (%d)\n", __func__, n_blocks, hparams.n_layer));
                         }
-                        hparams.warmup_audio_size = hparams.audio_samples_per_token();
+                        if (rf > 60 * hparams.audio_sample_rate) {
+                            throw std::runtime_error(mtmd_format("%s: muse spark audio receptive field of %" PRId64 " samples is too long\n", __func__, rf));
+                        }
+                        hparams.audio_chunk_len   = mtmd_graph_muse_spark_audio::chunk_seconds;
+                        hparams.audio_n_ctx       = (int32_t) ((rf + hop - 1) / hop * hop);
+                        hparams.warmup_audio_size = (int32_t) ((int64_t) hparams.audio_chunk_len * hparams.audio_sample_rate / hop * hop) + hparams.audio_n_ctx;
                     } break;
                 case PROJECTOR_TYPE_VIBEVOICE_ASR:
                     {
@@ -994,10 +1010,12 @@ struct mtmd_model_loader {
                         hparams.rope_theta = 10000.0f;
 
                         // audio preprocessing params (mel spectrogram)
+                        hparams.audio_chunk_len   = mtmd_graph_mimo_audio::segment_seconds;
                         hparams.audio_sample_rate = 24000;
                         hparams.audio_n_fft       = 960;
                         hparams.audio_window_len  = 960;
                         hparams.audio_hop_len     = 240;
+                        hparams.warmup_audio_size = hparams.audio_chunk_len * hparams.audio_sample_rate / hparams.audio_hop_len;
 
                         get_u32(KEY_A_ATTN_WINDOW_SIZE, hparams.attn_window_size);
                         std::vector<int> wa_pattern;
@@ -1023,7 +1041,8 @@ struct mtmd_model_loader {
                         hparams.audio_n_fft       = 512;
                         hparams.audio_window_len  = 400;
                         hparams.audio_hop_len     = 160;
-                        hparams.warmup_audio_size = 1000;
+                        // fbank frames of the longest reference
+                        hparams.warmup_audio_size = 1 + (mtmd_hparams::zonos3_max_spk_seconds * hparams.audio_sample_rate - hparams.audio_window_len) / hparams.audio_hop_len;
                     } break;
                 case PROJECTOR_TYPE_QWEN3TTS_SPKENC:
                     {
@@ -1040,6 +1059,8 @@ struct mtmd_model_loader {
                         hparams.audio_n_fft       = 512;
                         hparams.audio_window_len  = 400;
                         hparams.audio_hop_len     = 160;
+                        // the fbank clip is capped like the flow reference
+                        hparams.warmup_audio_size = 1 + (mtmd_graph_chatterbox::ref_sec_max * hparams.audio_sample_rate - hparams.audio_window_len) / hparams.audio_hop_len;
                     } break;
                 case PROJECTOR_TYPE_LFM3A_GEN:
                     {
@@ -1148,6 +1169,15 @@ struct mtmd_model_loader {
                         // matches the reference transformer's "context"
                         hparams.mimi_tfm_context = 250;
                         hparams.rope_theta       = 10000.0f;
+                        {
+                            // the longest reference kept by the preprocessor, padded to whole frames
+                            int32_t frame_size = hparams.mimi_downsample;
+                            for (int32_t r : hparams.seanet_ratios) {
+                                frame_size *= r;
+                            }
+                            const int32_t max_samples = mtmd_hparams::pockettts_max_spk_seconds * hparams.audio_sample_rate;
+                            hparams.warmup_audio_size = (max_samples + frame_size - 1) / frame_size * frame_size;
+                        }
                         // flow_lm defaults, see pocket_tts/default_parameters.py
                         hparams.flow_n_step       = 1;
                         hparams.gen_eos_threshold = -4.0f;
@@ -1171,8 +1201,9 @@ struct mtmd_model_loader {
                         // AudioVAE encoder, one backbone row per patch of latents (checked against the strides at load)
                         hparams.audio_sample_rate = 16000;
                         hparams.audio_patch_sizes = { 2, 5, 8, 8, mtmd_graph_voxcpm2_gen::n_patch };
-                        // whole patches, about 10 s like a typical reference clip
-                        hparams.warmup_audio_size = hparams.audio_samples_per_token() * 63;
+                        // whole patches of the longest reference
+                        const int32_t fold = hparams.audio_samples_per_token();
+                        hparams.warmup_audio_size = (mtmd_hparams::voxcpm2_max_spk_seconds * hparams.audio_sample_rate + fold - 1) / fold * fold;
                     } break;
                 case PROJECTOR_TYPE_FISH_S2_SPKENC:
                     {
@@ -1180,8 +1211,9 @@ struct mtmd_model_loader {
                         // one row per 2048 samples: encoder strides, then the quantizer downsample
                         hparams.audio_sample_rate = 44100;
                         hparams.audio_patch_sizes = { 2, 4, 8, 8, 2, 2 };
-                        // whole frames, about 10 s like a typical reference clip
-                        hparams.warmup_audio_size = hparams.audio_samples_per_token() * 215;
+                        // whole frames of the longest reference
+                        const int32_t fold = hparams.audio_samples_per_token();
+                        hparams.warmup_audio_size = (mtmd_hparams::fish_s2_max_spk_seconds * hparams.audio_sample_rate + fold - 1) / fold * fold;
                         hparams.wav_tfm_n_head     = 16;
                         hparams.wav_tfm_n_head_kv  = 16;
                         hparams.wav_tfm_eps        = 1e-5f;
@@ -1285,11 +1317,13 @@ struct mtmd_model_loader {
                 case PROJECTOR_TYPE_D1OMNI_A:
                     {
                         // audio preprocessing params
-                        hparams.audio_chunk_len        = 1; // in seconds
+                        hparams.audio_chunk_len        = mtmd_graph_conformer::max_chunk_seconds;
                         hparams.audio_sample_rate      = 16000;
                         hparams.audio_n_fft            = 512;
                         hparams.audio_window_len       = 400;
                         hparams.audio_hop_len          = 160;
+                        // centered padding adds one frame
+                        hparams.warmup_audio_size      = hparams.audio_chunk_len * hparams.audio_sample_rate / hparams.audio_hop_len + 1;
                     } break;
                 case PROJECTOR_TYPE_LFM3A:
                     {
@@ -1304,6 +1338,7 @@ struct mtmd_model_loader {
                         hparams.audio_n_fft            = 400;
                         hparams.audio_window_len       = 400;
                         hparams.audio_hop_len          = 160;
+                        hparams.warmup_audio_size      = mtmd_graph_lfm3a::max_frames;
                     } break;
                 case PROJECTOR_TYPE_EXAONE4_5:
                     {
@@ -4953,7 +4988,7 @@ int mtmd_model::n_output_tokens(const mtmd_image_f32 * img) const {
         case PROJECTOR_TYPE_MUSE_SPARK_AUDIO:
             {
                 const int64_t fold = hparams.audio_samples_per_token();
-                n_patches = (int) ((img->nx() + fold - 1) / fold);
+                n_patches = (int) ((img->nx() - img->audio_n_ctx + fold - 1) / fold);
             } break;
         case PROJECTOR_TYPE_VIBEVOICE_ASR:
             {
