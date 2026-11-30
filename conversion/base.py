@@ -1086,10 +1086,9 @@ class ModelBase:
             r"|ffn_gate_exps|ffn_up_exps|ffn_down_exps|ffn_gate_up_exps"
             r"|ffn_gate_shexp|ffn_up_shexp|ffn_down_shexp"
             r"|ssm_out"
+            r"|shortconv\.in_proj|shortconv\.out_proj"
             r")\.weight"
         )
-        # LFM3 builds its short-convolution projections through build_lora_mm
-        _HADAMARD_KINDS_LFM3 = re.compile(r"blk\.\d+\.shortconv\.(in_proj|out_proj)\.weight")
         weight_names: list[str] = []
         inverse_weight_names: list[str] = []
         for record in tensor_records:
@@ -1113,7 +1112,7 @@ class ModelBase:
                     )
                 inverse_weight_names.append(mapped)
             else:
-                if not (_HADAMARD_KINDS.fullmatch(mapped) or (self.model_arch == gguf.MODEL_ARCH.LFM3 and _HADAMARD_KINDS_LFM3.fullmatch(mapped))):
+                if not _HADAMARD_KINDS.fullmatch(mapped):
                     raise ValueError(
                         f"Hadamard tensor {record['name']!r} maps to {mapped!r}, which is not on a "
                         "verified Hadamard-aware matmul path"

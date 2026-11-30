@@ -2265,13 +2265,14 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
 
         // a folded weight W_f = W*D*H is the weight W with the +1/-1 signs D and the normalized block Hadamard H folded in
         // H*H = I and D*D = I, so W*x = W_f*(H*(D*x)): the graph applies D, then H, to the matmul input
-        const auto is_foldable_weight = [this](const std::string & name) {
+        const auto is_foldable_weight = [](const std::string & name) {
             static const char * kinds[] = {
                 "attn_q", "attn_k", "attn_v", "attn_qkv", "attn_gate", "attn_output",
                 "ffn_gate", "ffn_up", "ffn_down",
                 "ffn_gate_exps", "ffn_up_exps", "ffn_down_exps", "ffn_gate_up_exps",
                 "ffn_gate_shexp", "ffn_up_shexp", "ffn_down_shexp",
                 "ssm_out",
+                "shortconv.in_proj", "shortconv.out_proj",
             };
             if (name == "output.weight") {
                 return true; // the output head is built through build_lora_mm in every arch
@@ -2287,10 +2288,6 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
                 return false;
             }
             pos++;
-            if (arch == LLM_ARCH_LFM3 && (name.compare(pos, std::string::npos, "shortconv.in_proj.weight") == 0 ||
-                                         name.compare(pos, std::string::npos, "shortconv.out_proj.weight") == 0)) {
-                return true;
-            }
             for (const char * kind : kinds) {
                 const std::string suffix = std::string(kind) + ".weight";
                 if (name.compare(pos, std::string::npos, suffix) == 0) {
