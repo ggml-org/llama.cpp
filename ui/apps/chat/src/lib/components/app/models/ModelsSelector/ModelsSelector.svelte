@@ -245,7 +245,6 @@
 			<ModelId
 				class="min-w-0 overflow-hidden"
 				hideOrgName={!showOrgName || isDefaultOrgModel(selectedOption.model)}
-				hideQuantization
 				modelId={selectedOption.model}
 			/>
 
@@ -369,7 +368,8 @@
 	<!-- a lone llama.cpp server has nothing to choose from: the trigger opens the
 	     manager instead, so the button is its own affordance. With the manager hidden
 	     there is nothing to open, so it is only a label: no pointer, hover or focus -->
-	<Tooltip.Root>
+	<!-- focus coming back from the menu after a pick shows no tooltip; a keyboard's still does -->
+	<Tooltip.Root ignoreNonKeyboardFocus>
 		<Tooltip.Trigger>
 			<!-- prevent another nested button element -->
 			{#snippet child({ props })}
@@ -396,7 +396,6 @@
 						<ModelId
 							class="min-w-0 overflow-hidden"
 							hideOrgName={!showOrgName || isDefaultOrgModel(selectedOption.model)}
-							hideQuantization
 							modelId={selectedOption.model}
 						/>
 					{/if}

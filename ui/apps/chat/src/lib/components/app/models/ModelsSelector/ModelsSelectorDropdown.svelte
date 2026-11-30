@@ -106,7 +106,6 @@
 			<ModelId
 				class="min-w-0 overflow-hidden"
 				hideOrgName={!showOrgName || isDefaultOrgModel(selectedOption.model)}
-				hideQuantization
 				modelId={selectedOption.model}
 			/>
 
@@ -150,7 +149,8 @@
 {/snippet}
 
 <DropdownMenu.Root bind:open onOpenChange={ms.handleOpenChange}>
-	<Tooltip.Root>
+	<!-- focus coming back from the menu after a pick shows no tooltip; a keyboard's still does -->
+	<Tooltip.Root ignoreNonKeyboardFocus>
 		<Tooltip.Trigger>
 			<!-- prevent another nested button element -->
 			{#snippet child({ props })}
