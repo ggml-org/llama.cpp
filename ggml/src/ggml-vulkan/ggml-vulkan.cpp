@@ -8191,6 +8191,7 @@ static void ggml_vk_mul_mat_scale(ggml_backend_vk_context * ctx, vk_context& sub
         is_id ? (uint32_t)(ids->nb[0] / sizeof(int32_t)) : 0u,
         is_id ? (uint32_t)(ids->nb[1] / sizeof(int32_t)) : 0u,
         is_id ? get_misalign_bytes(ctx, ids) / (uint32_t)sizeof(int32_t) : 0u,
+        0, 0, 0, 0, 0, 0,
     };
     init_fastdiv_values(pc.ne0 * pc.ne1 * pc.ne2, pc.ne_012mp, pc.ne_012L);
     init_fastdiv_values(pc.ne0 * pc.ne1,          pc.ne_01mp,  pc.ne_01L);
