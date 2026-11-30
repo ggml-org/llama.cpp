@@ -150,7 +150,13 @@ export {
 } from './modality-file-validation';
 
 // Model name utilities
-export { isValidModelName, normalizeModelName, orgOf, repoOf } from './model-names';
+export {
+	isDefaultOrgModel,
+	isValidModelName,
+	normalizeModelName,
+	orgOf,
+	repoOf
+} from './model-names';
 
 // Sidecar token utilities
 export {

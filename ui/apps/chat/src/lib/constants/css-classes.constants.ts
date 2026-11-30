@@ -64,3 +64,9 @@ export const ICON_CLASS_SM = 'size-icon-sm';
 
 /** Extra-small Tailwind size class for inline icons. */
 export const ICON_CLASS_XS = 'size-icon-xs';
+
+/**
+ * The model selector's trigger, a ghost button under the chat form: no fill and no blur at rest,
+ * so it shows exactly the colour behind it.
+ */
+export const MODEL_TRIGGER_CLEAR_CLASS = 'bg-transparent backdrop-blur-none';

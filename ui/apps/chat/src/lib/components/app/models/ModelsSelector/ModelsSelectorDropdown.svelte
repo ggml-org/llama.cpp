@@ -2,24 +2,23 @@
 	import ModelLoadHighlight from '../ModelLoadHighlight.svelte';
 	import ModelsSelectorReasoning from './ModelsSelectorReasoning.svelte';
 	import ModelsSelectorReasoningBadge from './ModelsSelectorReasoningBadge.svelte';
+	import { buttonVariants } from '@ggml-org/llama-ui/ui/button';
 	import * as DropdownMenu from '@ggml-org/llama-ui/ui/dropdown-menu';
 	import * as Tooltip from '@ggml-org/llama-ui/ui/tooltip';
-	import { ChevronDown, Loader2 } from '@lucide/svelte';
 	import {
 		DropdownMenuSearchable,
 		ModelId,
 		ModelsSelectorList,
-		ModelsSelectorOption,
-		ModelsSelectorTriggerIcon
+		ModelsSelectorOption
 	} from '#lib/components/app/index.ts';
-	import { MODEL_ICON } from '#lib/constants/index.ts';
+	import { MODEL_ICON, MODEL_TRIGGER_CLEAR_CLASS } from '#lib/constants/index.ts';
 	import { KeyboardKey, ServerModelStatus } from '#lib/enums/index.ts';
 	import type { UseModelsSelectorReturn } from '#lib/hooks/use-models-selector.svelte.ts';
 	import { ModelsService } from '#lib/services/models.service.ts';
 	import { modelsStore, uiStore } from '#lib/stores/index.ts';
 	import type { ModelOption, ModelSidecarBadge } from '#lib/types/models.js';
 	import type { ModelItem } from '#lib/utils/index.ts';
-	import { modelLoadFraction, repoOf } from '#lib/utils/index.ts';
+	import { isDefaultOrgModel, modelLoadFraction, repoOf } from '#lib/utils/index.ts';
 
 	interface Props {
 		/** The selector state this shell renders; the owner derives it once. */
@@ -102,18 +101,16 @@
 </script>
 
 {#snippet selectorTriggerInner()}
-	<ModelsSelectorTriggerIcon class="mr-0.375 size-icon-sm shrink-0" option={selectedOption} />
-
 	<span class="flex min-w-0 items-center gap-0.5">
 		{#if selectedOption}
 			<ModelId
 				class="min-w-0 overflow-hidden"
-				hideOrgName={!showOrgName}
+				hideOrgName={!showOrgName || isDefaultOrgModel(selectedOption.model)}
 				hideQuantization
 				modelId={selectedOption.model}
 			/>
 
-			<!-- in the model's column: the trigger is a grid of icon, model and chevron -->
+			<!-- in the model's column -->
 			{#if showReasoning}
 				<ModelsSelectorReasoningBadge />
 			{/if}
@@ -122,11 +119,7 @@
 		{/if}
 	</span>
 
-	{#if ms.updating || ms.isLoadingModel || triggerLoading}
-		<Loader2 class="h-3 w-3.5 shrink-0 animate-spin" />
-	{:else}
-		<ChevronDown class="h-3 w-3.5 shrink-0" />
-	{/if}
+	<!-- just the model's name: the chat form shows its loading spinner where the context gauge sits -->
 
 	{#if triggerLoading}
 		<ModelLoadHighlight percent={triggerLoadPercent} />
@@ -164,7 +157,8 @@
 				<DropdownMenu.Trigger
 					{...props}
 					class={[
-						`relative inline-grid cursor-pointer grid-cols-[1fr_auto_1fr] items-center gap-1 rounded-sm bg-background px-1.5 py-1 text-caption shadow-(--elevation-key) transition hover:bg-muted-foreground/20 max-md:h-8 max-md:px-2.25 max-md:py-1.25 max-md:text-body-sm focus:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-60 dark:bg-muted-foreground/15 dark:text-secondary-foreground`,
+						buttonVariants({ class: MODEL_TRIGGER_CLEAR_CLASS, size: 'xs', variant: 'ghost' }),
+						'relative max-md:h-8 max-md:px-2.25 max-md:text-body-sm',
 						!ms.isCurrentModelInCache
 							? 'border-line-danger-soft bg-surface-danger !text-fg-danger hover:bg-surface-danger/80'
 							: 'text-foreground',
