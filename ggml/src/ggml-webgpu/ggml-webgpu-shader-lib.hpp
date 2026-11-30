@@ -304,12 +304,14 @@ struct ggml_webgpu_row_norm_pipeline_key_hash {
 /** RMS_NORM + MUL **/
 
 struct ggml_webgpu_rms_norm_mul_pipeline_key {
-    bool inplace;      // rn_src == dst
-    bool overlap;      // mul_src == dst
-    bool src_overlap;  // rn_src binding overlaps mul_src binding
+    bool     inplace;      // rn_src == dst
+    bool     overlap;      // mul_src == dst
+    bool     src_overlap;  // rn_src binding overlaps mul_src binding
+    uint32_t wg_size;
 
     bool operator==(const ggml_webgpu_rms_norm_mul_pipeline_key & other) const {
-        return inplace == other.inplace && overlap == other.overlap && src_overlap == other.src_overlap;
+        return inplace == other.inplace && overlap == other.overlap && src_overlap == other.src_overlap &&
+               wg_size == other.wg_size;
     }
 };
 
@@ -319,6 +321,7 @@ struct ggml_webgpu_rms_norm_mul_pipeline_key_hash {
         ggml_webgpu_hash_combine(seed, key.inplace);
         ggml_webgpu_hash_combine(seed, key.overlap);
         ggml_webgpu_hash_combine(seed, key.src_overlap);
+        ggml_webgpu_hash_combine(seed, key.wg_size);
         return seed;
     }
 };
@@ -594,6 +597,22 @@ struct ggml_webgpu_add_id_pipeline_key_hash {
     size_t operator()(const ggml_webgpu_add_id_pipeline_key & key) const {
         size_t seed = 0;
         ggml_webgpu_hash_combine(seed, key.inplace);
+        return seed;
+    }
+};
+
+/** Mul_Mat scale **/
+
+struct ggml_webgpu_mul_mat_scale_pipeline_key {
+    bool use_ids;
+
+    bool operator==(const ggml_webgpu_mul_mat_scale_pipeline_key & other) const { return use_ids == other.use_ids; }
+};
+
+struct ggml_webgpu_mul_mat_scale_pipeline_key_hash {
+    size_t operator()(const ggml_webgpu_mul_mat_scale_pipeline_key & key) const {
+        size_t seed = 0;
+        ggml_webgpu_hash_combine(seed, key.use_ids);
         return seed;
     }
 };
@@ -1001,10 +1020,12 @@ struct ggml_webgpu_mul_mat_vec_pipeline_key {
     uint32_t  num_cols;
     bool      use_mmvq;
     bool      src_overlap;
+    uint32_t  wg_size;
 
     bool operator==(const ggml_webgpu_mul_mat_vec_pipeline_key & other) const {
         return src0_type == other.src0_type && src1_type == other.src1_type && vectorized == other.vectorized &&
-               num_cols == other.num_cols && use_mmvq == other.use_mmvq && src_overlap == other.src_overlap;
+               num_cols == other.num_cols && use_mmvq == other.use_mmvq && src_overlap == other.src_overlap &&
+               wg_size == other.wg_size;
     }
 };
 
@@ -1017,6 +1038,7 @@ struct ggml_webgpu_mul_mat_vec_pipeline_key_hash {
         ggml_webgpu_hash_combine(seed, key.num_cols);
         ggml_webgpu_hash_combine(seed, key.use_mmvq);
         ggml_webgpu_hash_combine(seed, key.src_overlap);
+        ggml_webgpu_hash_combine(seed, key.wg_size);
         return seed;
     }
 };
@@ -1304,10 +1326,14 @@ class ggml_webgpu_shader_lib {
         binary_pipelines;           // type/op/inplace/overlap/src_overlap
     std::unordered_map<ggml_webgpu_add_id_pipeline_key, webgpu_pipeline, ggml_webgpu_add_id_pipeline_key_hash>
         add_id_pipelines;           // inplace
+    std::unordered_map<ggml_webgpu_mul_mat_scale_pipeline_key,
+                       webgpu_pipeline,
+                       ggml_webgpu_mul_mat_scale_pipeline_key_hash>
+        mul_mat_scale_pipelines;  // use_ids
     std::unordered_map<ggml_webgpu_concat_pipeline_key, webgpu_pipeline, ggml_webgpu_concat_pipeline_key_hash>
-        concat_pipelines;           // type
+        concat_pipelines;         // type
     std::unordered_map<ggml_webgpu_repeat_pipeline_key, webgpu_pipeline, ggml_webgpu_repeat_pipeline_key_hash>
-        repeat_pipelines;           // type
+        repeat_pipelines;         // type
     std::unordered_map<ggml_webgpu_flash_attn_vec_pipeline_key,
                        webgpu_pipeline,
                        ggml_webgpu_flash_attn_vec_pipeline_key_hash>
@@ -2249,6 +2275,40 @@ class ggml_webgpu_shader_lib {
                                                    context.supports_dot_product, context.vendor);
         key.src_overlap = src_overlap;
 
+        // short rows leave most threads idle (K = 1024 = 4 Q4_K blocks of 16 threads)
+        // use the smallest power-of-two workgroup that covers the row
+        key.wg_size = WEBGPU_MUL_MAT_VEC_WG_SIZE;
+        if (!key.use_mmvq) {
+            uint32_t threads_per_block = 0;
+            switch (key.src0_type) {
+                case GGML_TYPE_Q4_0:
+                case GGML_TYPE_Q4_1:
+                case GGML_TYPE_Q5_0:
+                case GGML_TYPE_Q5_1:
+                case GGML_TYPE_Q8_0:
+                    threads_per_block = 4;
+                    break;
+                case GGML_TYPE_Q2_K:
+                case GGML_TYPE_Q3_K:
+                case GGML_TYPE_Q4_K:
+                case GGML_TYPE_Q5_K:
+                case GGML_TYPE_Q6_K:
+                    threads_per_block = 16;
+                    break;
+                default:
+                    break;
+            }
+            if (threads_per_block > 0) {
+                const uint64_t threads =
+                    (uint64_t) (context.src0->ne[0] / ggml_blck_size(key.src0_type)) * threads_per_block;
+                uint32_t wg = 64;
+                while (wg < threads && wg < WEBGPU_MUL_MAT_VEC_WG_SIZE) {
+                    wg <<= 1;
+                }
+                key.wg_size = wg;
+            }
+        }
+
         auto it = mul_mat_vec_pipelines.find(key);
         if (it != mul_mat_vec_pipelines.end()) {
             return it->second;
@@ -2358,8 +2418,11 @@ class ggml_webgpu_shader_lib {
         // VEC/SCALAR controls
         defines.push_back(key.vectorized ? "VEC" : "SCALAR");
 
-        uint32_t wg_size        = WEBGPU_MUL_MAT_VEC_WG_SIZE;
+        uint32_t wg_size        = key.wg_size;
         uint32_t outputs_per_wg = WEBGPU_MUL_MAT_VEC_FLOAT_OUTPUTS_PER_WG;
+        if (wg_size != WEBGPU_MUL_MAT_VEC_WG_SIZE) {
+            variant += "_wg" + std::to_string(wg_size);
+        }
 
         if (key.src0_type == GGML_TYPE_Q1_0) {
             outputs_per_wg = WEBGPU_MUL_MAT_VEC_LEGACY_Q_OUTPUTS_PER_WG;
@@ -2938,6 +3001,8 @@ class ggml_webgpu_shader_lib {
         key.inplace                               = ggml_webgpu_tensor_equal(context.src0, context.dst);
         key.overlap                               = ggml_webgpu_tensor_equal(context.src1, context.dst);
         key.src_overlap                           = src_overlap;
+        // many short rows (prompt, per-head q/k norm): a big workgroup is mostly idle
+        key.wg_size = ggml_nrows(context.src0) >= 64 ? std::min(context.max_wg_size, 128u) : context.max_wg_size;
 
         auto it = rms_norm_mul_pipelines.find(key);
         if (it != rms_norm_mul_pipelines.end()) {
@@ -2959,11 +3024,13 @@ class ggml_webgpu_shader_lib {
             variant += "_src_overlap";
         }
 
-        defines.push_back(std::string("WG_SIZE=") + std::to_string(context.max_wg_size));
+        const uint32_t wg_size = key.wg_size;
+        defines.push_back(std::string("WG_SIZE=") + std::to_string(wg_size));
+        variant += "_wg" + std::to_string(wg_size);
 
         auto processed                  = preprocessor.preprocess(wgsl_rms_norm_mul, defines);
         auto pipeline_decisions         = std::make_shared<ggml_webgpu_rms_norm_mul_shader_decisions>();
-        pipeline_decisions->wg_size     = context.max_wg_size;
+        pipeline_decisions->wg_size     = wg_size;
         pipeline_decisions->inplace     = key.inplace;
         pipeline_decisions->overlap     = key.overlap;
         pipeline_decisions->src_overlap = key.src_overlap;
@@ -3059,6 +3126,35 @@ class ggml_webgpu_shader_lib {
         webgpu_pipeline pipeline = ggml_webgpu_create_pipeline(device, processed, variant);
         pipeline.context         = pipeline_decisions;
         add_id_pipelines[key]    = pipeline;
+        return pipeline;
+    }
+
+    webgpu_pipeline get_mul_mat_scale_pipeline(const ggml_webgpu_shader_lib_context & context, bool use_ids) {
+        ggml_webgpu_mul_mat_scale_pipeline_key key = {};
+        key.use_ids                                = use_ids;
+
+        auto it = mul_mat_scale_pipelines.find(key);
+        if (it != mul_mat_scale_pipelines.end()) {
+            return it->second;
+        }
+
+        std::vector<std::string> defines;
+        std::string              variant = "mul_mat_scale";
+
+        if (key.use_ids) {
+            defines.push_back("USE_IDS");
+            variant += "_ids";
+        }
+
+        defines.push_back(std::string("WG_SIZE=") + std::to_string(context.max_wg_size));
+
+        auto processed              = preprocessor.preprocess(wgsl_mul_mat_scale, defines);
+        auto pipeline_decisions     = std::make_shared<ggml_webgpu_generic_shader_decisions>();
+        pipeline_decisions->wg_size = context.max_wg_size;
+
+        webgpu_pipeline pipeline     = ggml_webgpu_create_pipeline(device, processed, variant);
+        pipeline.context             = pipeline_decisions;
+        mul_mat_scale_pipelines[key] = pipeline;
         return pipeline;
     }
 
