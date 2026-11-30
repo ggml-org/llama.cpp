@@ -1,6 +1,6 @@
 #include "hf_plan.h"
 
-#include "arg.h"
+#include "common.h"
 #include "download-internal.h"
 #include "hf-cache.h"
 #include "log.h"
@@ -9,6 +9,7 @@
 #include <cmath>
 #include <functional>
 #include <regex>
+#include <stdexcept>
 #include <utility>
 #include <string>
 #include <vector>
@@ -251,9 +252,7 @@ common_download_task make_task(
         task.lock_path  = hf_cache::get_lock_path(hf->repo_id, hf->oid);
         task.alt_path   = hf->final_path;
     } else {
-        task.url        = file.url;
-        task.local_path = file.local_path;
-        task.alt_path   = file.final_path;
+        throw std::runtime_error("file not found in HF plan context: " + file.path);
     }
     return task;
 }
@@ -265,7 +264,7 @@ std::string finalize(
     if (const auto * hf = find_context_file(context, file)) {
         return hf_cache::finalize_file(*hf, keep_waiting);
     }
-    return file.final_path;
+    throw std::runtime_error("file not found in HF plan context: " + file.path);
 }
 
 } // namespace hf_plan

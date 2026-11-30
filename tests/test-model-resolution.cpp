@@ -494,6 +494,26 @@ static void test_hf_plan_task() {
     const std::function<bool()> keep_waiting = [&cancelled]() { return !cancelled; };
     REQUIRE(hf_plan::finalize(result.context, file, keep_waiting) == file.final_path);
 
+    // a context miss is a provider wiring bug, so it must fail loudly
+    common_model_file missing;
+    missing.path = "missing.gguf";
+
+    bool task_missed = false;
+    try {
+        hf_plan::make_task(result.context, missing, opts);
+    } catch (const std::exception &) {
+        task_missed = true;
+    }
+    REQUIRE(task_missed);
+
+    bool finalize_missed = false;
+    try {
+        hf_plan::finalize(result.context, missing);
+    } catch (const std::exception &) {
+        finalize_missed = true;
+    }
+    REQUIRE(finalize_missed);
+
     fs::remove_all(cache_dir / "models--test--task");
     g_repos.clear();
 }
