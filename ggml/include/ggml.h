@@ -607,6 +607,7 @@ extern "C" {
     GGML_API size_t  ggml_element_size(const struct ggml_tensor * tensor);
 
     GGML_API bool    ggml_is_quantized(enum ggml_type type);
+    GGML_API bool    ggml_needs_scale(enum ggml_type type);
 
     // TODO: temporary until model loading of ggml examples is refactored
     GGML_API enum ggml_type ggml_ftype_to_ggml_type(enum ggml_ftype ftype);
@@ -1322,6 +1323,16 @@ extern "C" {
             struct ggml_tensor  * a,
             struct ggml_tensor  * b);
 
+    // scale_weight is F32, either a scalar or one value per output channel.
+    // scale_activations is an optional F32 scalar for activation quantization.
+    // Divide activations by the scale before quantization, then multiply the matmul result by the scale.
+    GGML_API struct ggml_tensor * ggml_mul_mat_ext(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            struct ggml_tensor  * b,
+            struct ggml_tensor  * scale_weight,
+            struct ggml_tensor  * scale_activations);
+
     // change the hint of a matrix multiplication
     GGML_API void ggml_mul_mat_set_hint(
             struct ggml_tensor * a,
@@ -1334,6 +1345,16 @@ extern "C" {
             struct ggml_tensor  * as,
             struct ggml_tensor  * b,
             struct ggml_tensor  * ids);
+
+    // scale_weight:      [1], [n_as] or [n_out, n_as], selected by ids
+    // scale_activations: [1] or [n_as], selected by ids
+    GGML_API struct ggml_tensor * ggml_mul_mat_id_ext(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * as,
+            struct ggml_tensor  * b,
+            struct ggml_tensor  * ids,
+            struct ggml_tensor  * scale_weight,
+            struct ggml_tensor  * scale_activations);
 
     // A: m columns, n rows,
     // B: p columns, n rows,
@@ -2288,18 +2309,32 @@ extern "C" {
             struct ggml_tensor * a,
             int32_t              n_kv_max);
 
-    GGML_API void ggml_flash_attn_ext_add_sinks(
+    GGML_API void ggml_flash_attn_ext_set_sinks(
             struct ggml_tensor * a,
             struct ggml_tensor * sinks);
 
-    GGML_API bool ggml_flash_attn_ext_has_indexed_bias(const struct ggml_tensor * a);
-
-    // Add table[indices[key, query], head, query] to the mask, in F32.
-    // Queries from all streams are flattened in stream order. Indices must be in [0, table->ne[0]).
-    GGML_API void ggml_flash_attn_ext_add_indexed_bias(
+    GGML_DEPRECATED(GGML_API void ggml_flash_attn_ext_add_sinks(
             struct ggml_tensor * a,
-            struct ggml_tensor * table,
-            struct ggml_tensor * indices);
+            struct ggml_tensor * sinks),
+            "use ggml_flash_attn_ext_set_sinks instead");
+
+    // Add bias[bias_idxs[key, query], head, query] to the mask, in F32.
+    // The bias is added after the KQ scaling.
+    // Queries from all streams are flattened in stream order. Indices must be in [0, bias->ne[0]).
+    // If bias_idxs is NULL, bias is a dense K*Q bias with shape [n_kv, n_batch, n_head_kv, n_stream].
+    GGML_API void ggml_flash_attn_ext_set_bias(
+            struct ggml_tensor * a,
+            struct ggml_tensor * bias,
+            struct ggml_tensor * bias_idxs);
+
+    GGML_DEPRECATED(GGML_API bool ggml_flash_attn_ext_has_indexed_bias(const struct ggml_tensor * a),
+            "use ggml_flash_attn_ext_bias_is_indexed instead");
+
+    GGML_DEPRECATED(GGML_API void ggml_flash_attn_ext_add_indexed_bias(
+            struct ggml_tensor * a,
+            struct ggml_tensor * bias,
+            struct ggml_tensor * bias_idxs),
+            "use ggml_flash_attn_ext_set_bias instead");
 
     // TODO: needs to be adapted to ggml_flash_attn_ext
     GGML_API struct ggml_tensor * ggml_flash_attn_back(
@@ -2813,12 +2848,14 @@ extern "C" {
     typedef void (*ggml_to_float_t)  (const void  * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
     typedef void (*ggml_from_float_t)(const float * GGML_RESTRICT x, void  * GGML_RESTRICT y, int64_t k);
 
+    // TODO: deprecate struct definition from the public API, replace with functions [TAG_GGML_AVOID_PUBLIC_STRUCTS]
     struct ggml_type_traits {
         const char             * type_name;
         int64_t                  blck_size;
         int64_t                  blck_size_interleave; // interleave elements in blocks
         size_t                   type_size;
-        bool                     is_quantized;
+        bool                     is_quantized; // whether it's a block-quantized data-type
+        //bool                     needs_scale; // add this flag in the next update [TAG_GGML_VERSION_MAJOR_UPDATE]
         ggml_to_float_t          to_float;
         ggml_from_float_t        from_float_ref;
     };
@@ -2840,6 +2877,7 @@ extern "C" {
 
     // threadpool params
     // Use ggml_threadpool_params_default() or ggml_threadpool_params_init() to populate the defaults
+    // TODO: deprecate struct definition from the public API, replace with functions [TAG_GGML_AVOID_PUBLIC_STRUCTS]
     struct ggml_threadpool_params {
         bool                cpumask[GGML_MAX_N_THREADS]; // mask of cpu cores (all-zeros means use default affinity settings)
         int                 n_threads;                   // number of threads

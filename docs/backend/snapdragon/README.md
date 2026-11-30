@@ -304,6 +304,31 @@ Unlike host-level tensor-splitting, row-splitting is executed entirely inside th
 You can also combine row-splitting with layer-splitting across multiple grouped devices (e.g. `--devices 'HTP0[0-1],HTP1[2-3]'`
 on 4 physical NPUs, or `--devices 'HTP0[0-1:0],HTP1[0-1:1]'` on 2 physical NPUs using virtual sessions 0 and 1).
 
+## Numerical Precision and End-to-End Accuracy
+
+By default, the Hexagon backend is tuned for higher NPU throughput and lower memory bandwidth while preserving strong
+end-to-end accuracy across typical models. Specifically, batched matrix multiplications default to `W8A8` integer HMX
+(`--hex-mm-select 3`), which dynamically quantizes activations into 8-bit (`uint8` x `int8`) blocks with a 2048-element
+`K`-group scale (using HVX when `M <= 4`), and internal `FP32` activation tensors within each HTP subgraph are automatically
+lowered in-place to `FP16` (`--hex-oplower 1`).
+
+If a particular model or workload exhibits accuracy degradation (for example due to large activation outliers or `FP16` residual overflow),
+try stepping down to higher-precision configurations in the following order:
+
+| MMSEL | FWHT | OPLWR | Matmul          | Intermediates | Notes                                                                               |
+| :---: | :--: | :---: | --------------- | :-----------: | ----------------------------------------------------------------------------------- |
+|   3   |  0   |   1   | `W8A8` HMX      |    `FP16`     | Default; maximum prefill speed                                                      |
+|   3   |  1   |   1   | `W8A8` HMX+FWHT |    `FP16`     | Higher accuracy on models with activation outliers                                  |
+|   3   |  1   |   0   | `W8A8` HMX+FWHT |    `FP32`     | Avoids `FP16` activation/residual overflow while keeping `W8A8` HMX (higher DDR BW) |
+|   2   |  -   |   1   | `FP16` HMX      |    `FP16`     | Higher matmul precision without `W8A8` quantization                                 |
+|   2   |  -   |   0   | `FP16` HMX      |    `FP32`     | Maximum HMX precision (`FP16` HMX + `FP32` intermediates)                           |
+
+Notes:
+- `MMSEL`: `GGML_HEXAGON_MM_SELECT` (`--hex-mm-select` in `run.py`); see `GGML_HEXAGON_MM_SELECT` below for `W8A8` integer HMX mode details
+- `FWHT`: `GGML_HEXAGON_MM_FWHT` (`--hex-mm-fwht` in `run.py`)
+- `OPLWR`: `GGML_HEXAGON_OPLOWER` (`--hex-oplower` in `run.py`)
+- Under `MMSEL=3`, projections tagged with `GGML_PREC_F32` automatically use `FP16` HMX.
+
 ## Environment variables
 
 - `GGML_HEXAGON_DEVICES` (default: not set, defaults to HTP0 session)
@@ -353,14 +378,8 @@ on 4 physical NPUs, or `--devices 'HTP0[0-1:0],HTP1[0-1:1]'` on 2 physical NPUs 
 
   Unknown values are logged as a warning and fall back to `burst`.
 
-  This must be set in the environment before the process initializes the backend registry, so
-  there is no `llama-*` CLI flag for it. The `run.py` runner exposes it as `--hex-power-mode`.
-
-  Examples:
-
-      `GGML_HEXAGON_POWER_MODE=balanced llama-completion ...`
-      `./scripts/snapdragon/run.py --hex-power-mode sustained_high_performance ...`
-
+  This must be set in the environment before the process initializes the backend registry.
+  The `run.py` runner exposes it as `--hex-power-mode`.
 
 - `GGML_HEXAGON_VERBOSE=1`
   Enables verbose logging of Ops from the backend. Example output:
@@ -398,3 +417,35 @@ on 4 physical NPUs, or `--devices 'HTP0[0-1:0],HTP1[0-1:1]'` on 2 physical NPUs 
   # Disable ADD and SUB on Hexagon (fall back to CPU or GPU)
   ./scripts/snapdragon/run.py --target adb --hex-opfilter "ADD|SUB" -- llama-cli ...
   ```
+
+- `GGML_HEXAGON_OPLOWER=N`
+  Controls internal FP32-to-FP16 activation tensor lowering inside HTP opbatches (configurable via `--hex-oplower` in `run.py`):
+
+  - `0`: Disabled - keep internal activations in FP32
+  - `1`: Enabled (default) - lower internal `FP32` activation tensors across the opbatch to `FP16` while respecting `GGML_PREC_F32` hints
+
+- `GGML_HEXAGON_MM_SELECT=N`
+  Selects the matrix multiplication engine on HTP (configurable via `--hex-mm-select` in `run.py`):
+
+  - `0`: Disabled (falls back to CPU or GPU)
+  - `1`: HVX vector kernels only
+  - `2`: `FP16` HMX matrix engine
+  - `3`: `W8A8` integer HMX matrix engine (default)
+
+  All HMX modes fall back to HVX vector kernels for small batch sizes (`M <= 4`).
+
+- `GGML_HEXAGON_MM_FWHT=0|1`
+  Enables online block-32 Fast Walsh-Hadamard Transform (FWHT) rotation along `K` in `W8A8` HMX matmul (configurable via `--hex-mm-fwht` in `run.py`):
+
+  - `0`: Disabled (default)
+  - `1`: Enabled - higher accuracy on models with activation outliers
+
+- `GGML_HEXAGON_OPPOLL=N`
+  Controls host polling while waiting for HTP opbatch completion (configurable via `--hex-oppoll` in `run.py`):
+
+  - `0`: Blocking wait (lowest host CPU usage)
+  - `1`: Full polling (keeps the host CPU awake for minimum wakeup latency; best for peak benchmarking and profiling)
+  - `> 1`: Hybrid polling budget in milliseconds - polls for up to `N` ms per opbatch before falling back to a blocking wait (default: `50` when supported by the FastRPC driver, `0` otherwise)
+
+  The default (`50`) is tuned for general performance and thermal/power balance (covers decode batches while letting the CPU sleep during longer prefills).
+  For benchmarking, consider more aggressive settings like `10`-`20` or `1` for full polling.
