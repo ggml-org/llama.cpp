@@ -78,6 +78,7 @@ add_library(${TARGET}
     debug.h
     download.cpp
     download.h
+    download-internal.h
     fit.cpp
     fit.h
     file-lock.cpp
@@ -130,6 +131,9 @@ add_library(${TARGET}
     jinja/caps.cpp
     jinja/caps.h
     )
+
+target_sources(${TARGET} PRIVATE ../providers/hf/hf_plan.cpp)
+target_include_directories(${TARGET} PRIVATE ../providers/hf)
 
 set_target_properties(${TARGET} PROPERTIES
     VERSION ${LLAMA_VERSION_BASE}
