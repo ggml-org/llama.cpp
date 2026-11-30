@@ -533,6 +533,7 @@ enum llm_kv {
     LLM_KV_PRISM_HADAMARD_WEIGHT_NAMES,
     LLM_KV_PRISM_HADAMARD_INVERSE_WEIGHT_NAMES,
     LLM_KV_PRISM_HADAMARD_GDN_V_GROUPED,
+    LLM_KV_MACAQ_HADAMARD_BLOCK,
 
     // deprecated:
     LLM_KV_TOKENIZER_PREFIX_ID,
@@ -1047,6 +1048,9 @@ const char * llm_arch_name(llm_arch arch);
 llm_arch llm_arch_from_string(const std::string & name);
 
 const llm_tensor_info & llm_tensor_info_for(llm_tensor tensor);
+
+// reverse of LLM_TN_IMPL::str(): false if no name pattern matches
+bool llm_tensor_from_name(const std::string & name, llm_tensor & tensor, int & bid);
 
 bool llm_arch_is_recurrent      (const llm_arch & arch);
 bool llm_arch_is_hybrid         (const llm_arch & arch);

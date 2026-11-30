@@ -6686,6 +6686,57 @@ struct test_mul_mat_hadamard : public test_mul_mat {
     }
 };
 
+// a per-input-channel scale, then the hinted Hadamard MUL_MAT, then a quantized matmul.
+// This is the graph that build_hadamard_input() emits for a folded weight with a pre-scale (MACaQ).
+struct test_mul_mat_hadamard_prescale : public test_mul_mat_hadamard {
+    const int block, rows, variant;
+    const ggml_type codec;
+    ggml_tensor * rotated = nullptr;
+    ggml_tensor * result = nullptr;
+
+    test_mul_mat_hadamard_prescale(int block, int rows, ggml_type codec, int variant)
+        : test_mul_mat_hadamard(), block(block), rows(rows), variant(variant), codec(codec) {}
+
+    std::string vars() override { return VARS_TO_STR4(block, rows, codec, variant); }
+    std::string op_desc(ggml_tensor *) override { return "MUL_MAT_HADAMARD_PRESCALE"; }
+    bool use_weight_context() override { return true; }
+    bool run_whole_graph() override { return true; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return { rotated, result }; }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        const int64_t width = 256;
+        ggml_tensor * input   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, width, rows);
+        ggml_tensor * x       = ggml_scale(ctx, input, 1.0f);
+        ggml_tensor * scales  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, width);
+        ggml_tensor * h       = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, block, block);
+        ggml_set_name(h, "a");
+        ggml_tensor * weights = ggml_new_tensor_2d(ctx_weights, codec, width, width);
+        ggml_tensor * scaled  = ggml_mul(ctx, x, scales);
+        rotated = ggml_mul_mat(ctx, h, ggml_reshape_3d(ctx, scaled, block, width / block, rows));
+        ggml_mul_mat_set_hint(rotated, GGML_HINT_SRC0_IS_HADAMARD);
+        ggml_tensor * flat = ggml_reshape_2d(ctx, rotated, width, rows);
+        ggml_tensor * mm   = ggml_mul_mat(ctx, weights, flat);
+        if (variant >= 4) {
+            // model allocators may reuse the pre-transform activation for the projection output
+            mm->view_src = x;
+            mm->view_offs = 0;
+        }
+        result = mm;
+        if (variant == 1 || variant == 5) {
+            result = ggml_add(ctx, mm, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, width, rows));
+        } else if (variant == 2 || variant == 3) {
+            // a retained consumer of the rotation or of the scaled input must see its own data
+            result = ggml_add(ctx, mm, ggml_scale(ctx, variant == 2 ? flat : scaled, 0.1f));
+        }
+        return result;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_case::initialize_tensors(ctx);
+        test_mul_mat_hadamard::initialize_tensors(ctx);
+    }
+};
+
 // FP4 W4A8 path (GGML_PREC_Q8 on src1 disallows 4-bit activations)
 struct test_mul_mat_w4a8 : public test_mul_mat {
     test_mul_mat_w4a8(ggml_type type_a = GGML_TYPE_NVFP4, ggml_type type_b = GGML_TYPE_F32,
@@ -13451,6 +13502,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat_hadamard(GGML_TYPE_F32, GGML_TYPE_F32, 128, 32, 128));
     test_cases.emplace_back(new test_mul_mat_hadamard(GGML_TYPE_F32, GGML_TYPE_F32, 128, 4, 128, {2, 3}));
     test_cases.emplace_back(new test_mul_mat_hadamard(GGML_TYPE_F32, GGML_TYPE_F32, 256, 512, 256)); // many rows
+    test_cases.emplace_back(new test_mul_mat_hadamard(GGML_TYPE_F32, GGML_TYPE_F32, 64, 80, 64));
+    test_cases.emplace_back(new test_mul_mat_hadamard(GGML_TYPE_F32, GGML_TYPE_F32, 32, 512, 32));
+    for (int block : {32, 64}) {
+        for (int rows : {1, 3, 16}) {
+            for (ggml_type codec : {GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ3_XXS,
+                                   GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS}) {
+                for (int variant = 0; variant < 6; ++variant) {
+                    test_cases.emplace_back(new test_mul_mat_hadamard_prescale(block, rows, codec, variant));
+                }
+            }
+        }
+    }
     test_cases.emplace_back(new test_mul_mat_hadamard(GGML_TYPE_F32, GGML_TYPE_F16, 64, 1, 64));
     test_cases.emplace_back(new test_mul_mat_hadamard(GGML_TYPE_F32, GGML_TYPE_F16, 128, 1, 128));
     test_cases.emplace_back(new test_mul_mat_hadamard(GGML_TYPE_F32, GGML_TYPE_F16, 256, 1, 256));

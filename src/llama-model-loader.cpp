@@ -1285,7 +1285,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         const bool is_matmul = info.op == GGML_OP_MUL_MAT || info.op == GGML_OP_MUL_MAT_ID;
         const bool is_matmul_weight = is_matmul && tn.suffix != nullptr && strcmp(tn.suffix, "weight") == 0 && !(flags & TENSOR_NO_SCALE);
         const bool is_matmul_scale  = is_matmul && tn.suffix != nullptr &&
-            (strcmp(tn.suffix, "scale") == 0 || strcmp(tn.suffix, "input_scale") == 0);
+            (strcmp(tn.suffix, "scale") == 0 || strcmp(tn.suffix, "input_scale") == 0 || strcmp(tn.suffix, "pre_scale") == 0);
 
         if ((flags & TENSOR_NO_SCALE) && ggml_needs_scale(t_meta->type)) {
             throw std::runtime_error(format("tensor '%s' takes no weight scale, so type %s is not supported; re-convert the model",
