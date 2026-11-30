@@ -11671,14 +11671,18 @@ void ggml_compute_forward_dsv4_hc_comb(
 
 // ggml_compute_forward_dsv4_hc_pre
 
-static void ggml_compute_forward_dsv4_hc_pre_f32(
+static void ggml_compute_forward_dsv4_hc_pre_f32_impl(
         const ggml_compute_params * params,
-        ggml_tensor * dst) {
+        ggml_tensor * dst,
+        const ggml_tensor * raw_affine,
+        const ggml_tensor * scale_in,
+        const ggml_tensor * base_in,
+        float scale_out,
+        float bias_out) {
     const ggml_tensor * x       = dst->src[0];
     const ggml_tensor * weights = dst->src[1];
 
     GGML_ASSERT(x->type == GGML_TYPE_F32);
-    GGML_ASSERT(weights->type == GGML_TYPE_F32);
     GGML_ASSERT(dst->type == GGML_TYPE_F32);
 
     const int64_t n_embd   = x->ne[0];
@@ -11690,45 +11694,103 @@ static void ggml_compute_forward_dsv4_hc_pre_f32(
 
     GGML_ASSERT(dst->ne[0] == n_embd);
     GGML_ASSERT(dst->ne[1] == n_tokens);
-    if (gated) {
-        GGML_ASSERT(weights->ne[0] == n_embd);
-        GGML_ASSERT(weights->ne[1] == hc);
-        GGML_ASSERT(weights->ne[2] == n_tokens);
-    } else {
-        GGML_ASSERT(weights->ne[0] == hc);
-        GGML_ASSERT(weights->ne[1] == n_tokens);
-    }
+    GGML_ASSERT(!raw_affine || !gated);
 
-    GGML_TENSOR_LOCALS(size_t, nbx, x,       nb);
-    GGML_TENSOR_LOCALS(size_t, nbw, weights, nb);
-    GGML_TENSOR_LOCALS(size_t, nbd, dst,     nb);
+    GGML_TENSOR_LOCALS(size_t, nbx, x,   nb);
+    GGML_TENSOR_LOCALS(size_t, nbd, dst, nb);
 
     const int ith = params->ith;
     const int nth = params->nth;
 
-    const int64_t nr  = n_embd * n_tokens;
-    const int64_t dr  = (nr + nth - 1) / nth;
-    const int64_t ir0 = dr * ith;
-    const int64_t ir1 = MIN(ir0 + dr, nr);
+    const bool cont_i0 = (nbx0 == sizeof(float)) && (nbd0 == sizeof(float));
 
-    for (int64_t ir = ir0; ir < ir1; ++ir) {
-        const int64_t i0 = ir % n_embd;
-        const int64_t it = ir / n_embd;
-
-        float sum = 0.0f;
-        for (int64_t ih = 0; ih < hc; ++ih) {
-            const float xv = *(const float *) ((const char *) x->data + i0*nbx0 + ih*nbx1 + it*nbx2);
-            float wv;
-            if (gated) {
-                const float gv = *(const float *) ((const char *) weights->data + i0*nbw0 + ih*nbw1 + it*nbw2);
-                wv = 1.0f / (1.0f + expf(-gv));
+    if (gated) {
+        GGML_ASSERT(weights->type == GGML_TYPE_F32);
+        GGML_TENSOR_LOCALS(size_t, nbw, weights, nb);
+        const bool cont_w = cont_i0 && (nbw0 == sizeof(float));
+        for (int64_t it = 0; it < n_tokens; ++it) {
+            const int64_t i0_start = (ith * n_embd) / nth;
+            const int64_t i0_end   = ((ith + 1) * n_embd) / nth;
+            if (cont_w) {
+                float * GGML_RESTRICT dp = (float *) ((char *) dst->data + it*nbd1);
+                for (int64_t i0 = i0_start; i0 < i0_end; ++i0) {
+                    float sum = 0.0f;
+                    for (int64_t ih = 0; ih < hc; ++ih) {
+                        const float xv = ((const float *) ((const char *) x->data       + ih*nbx1 + it*nbx2))[i0];
+                        const float gv = ((const float *) ((const char *) weights->data + ih*nbw1 + it*nbw2))[i0];
+                        sum += xv / (1.0f + expf(-gv));
+                    }
+                    dp[i0] = scale * sum;
+                }
             } else {
-                wv = *(const float *) ((const char *) weights->data + ih*nbw0 + it*nbw1);
+                for (int64_t i0 = i0_start; i0 < i0_end; ++i0) {
+                    float sum = 0.0f;
+                    for (int64_t ih = 0; ih < hc; ++ih) {
+                        const float xv = *(const float *) ((const char *) x->data       + i0*nbx0 + ih*nbx1 + it*nbx2);
+                        const float gv = *(const float *) ((const char *) weights->data + i0*nbw0 + ih*nbw1 + it*nbw2);
+                        sum += xv / (1.0f + expf(-gv));
+                    }
+                    *(float *) ((char *) dst->data + i0*nbd0 + it*nbd1) = scale * sum;
+                }
             }
-            sum += xv * wv;
         }
+        return;
+    }
 
-        *(float *) ((char *) dst->data + i0*nbd0 + it*nbd1) = scale * sum;
+    const float s_in = scale_in ? *(const float *) scale_in->data : 1.0f;
+
+    // Partition across tokens when n_tokens >= nth, else partition contiguous i0 ranges per token
+    const bool split_tokens = n_tokens >= nth;
+    const int64_t it0 = split_tokens ? (ith * n_tokens) / nth : 0;
+    const int64_t it1 = split_tokens ? ((ith + 1) * n_tokens) / nth : n_tokens;
+    const int64_t i0_start = split_tokens ? 0 : (ith * n_embd) / nth;
+    const int64_t i0_end   = split_tokens ? n_embd : ((ith + 1) * n_embd) / nth;
+
+    for (int64_t it = it0; it < it1; ++it) {
+        if (hc == 4 && cont_i0) {
+            float w[4];
+            if (raw_affine) {
+                const char * rrow = (const char *) raw_affine->data + it*raw_affine->nb[1];
+                const char * bptr = (const char *) base_in->data;
+                for (int ih = 0; ih < 4; ++ih) {
+                    const float rv = *(const float *) (rrow + ih*raw_affine->nb[0]);
+                    const float bv = *(const float *) (bptr + ih*base_in->nb[0]);
+                    const float sig = 1.0f / (1.0f + expf(-(rv * s_in + bv)));
+                    w[ih] = scale * (sig * scale_out + bias_out);
+                }
+            } else {
+                const char * wrow = (const char *) weights->data + it*weights->nb[1];
+                for (int ih = 0; ih < 4; ++ih) {
+                    w[ih] = scale * (*(const float *) (wrow + ih*weights->nb[0]));
+                }
+            }
+            const float w0 = w[0], w1 = w[1], w2 = w[2], w3 = w[3];
+            const float * GGML_RESTRICT x0 = (const float *) ((const char *) x->data + 0*nbx1 + it*nbx2);
+            const float * GGML_RESTRICT x1 = (const float *) ((const char *) x->data + 1*nbx1 + it*nbx2);
+            const float * GGML_RESTRICT x2 = (const float *) ((const char *) x->data + 2*nbx1 + it*nbx2);
+            const float * GGML_RESTRICT x3 = (const float *) ((const char *) x->data + 3*nbx1 + it*nbx2);
+            float       * GGML_RESTRICT dp = (float *)       ((char *)       dst->data + it*nbd1);
+            for (int64_t i0 = i0_start; i0 < i0_end; ++i0) {
+                dp[i0] = x0[i0]*w0 + x1[i0]*w1 + x2[i0]*w2 + x3[i0]*w3;
+            }
+        } else {
+            for (int64_t i0 = i0_start; i0 < i0_end; ++i0) {
+                float sum = 0.0f;
+                for (int64_t ih = 0; ih < hc; ++ih) {
+                    const float xv = *(const float *) ((const char *) x->data + i0*nbx0 + ih*nbx1 + it*nbx2);
+                    float wv;
+                    if (raw_affine) {
+                        const float rv = *(const float *) ((const char *) raw_affine->data + ih*raw_affine->nb[0] + it*raw_affine->nb[1]);
+                        const float bv = *(const float *) ((const char *) base_in->data    + ih*base_in->nb[0]);
+                        wv = (1.0f / (1.0f + expf(-(rv * s_in + bv)))) * scale_out + bias_out;
+                    } else {
+                        wv = *(const float *) ((const char *) weights->data + ih*weights->nb[0] + it*weights->nb[1]);
+                    }
+                    sum += xv * wv;
+                }
+                *(float *) ((char *) dst->data + i0*nbd0 + it*nbd1) = scale * sum;
+            }
+        }
     }
 }
 
@@ -11740,7 +11802,7 @@ void ggml_compute_forward_dsv4_hc_pre(
     switch (src0->type) {
         case GGML_TYPE_F32:
             {
-                ggml_compute_forward_dsv4_hc_pre_f32(params, dst);
+                ggml_compute_forward_dsv4_hc_pre_f32_impl(params, dst, nullptr, nullptr, nullptr, 1.0f, 0.0f);
             } break;
         default:
             {
@@ -11749,11 +11811,27 @@ void ggml_compute_forward_dsv4_hc_pre(
     }
 }
 
+void ggml_compute_forward_dsv4_hc_pre_affine_fused(
+        const ggml_compute_params * params,
+        ggml_tensor * dst,
+        const ggml_tensor * raw,
+        const ggml_tensor * scale_in,
+        const ggml_tensor * base,
+        float scale_out,
+        float bias_out) {
+    ggml_compute_forward_dsv4_hc_pre_f32_impl(params, dst, raw, scale_in, base, scale_out, bias_out);
+}
+
 // ggml_compute_forward_dsv4_hc_post
 
-static void ggml_compute_forward_dsv4_hc_post_f32(
+static void ggml_compute_forward_dsv4_hc_post_f32_impl(
         const ggml_compute_params * params,
-        ggml_tensor * dst) {
+        ggml_tensor * dst,
+        const ggml_tensor * raw_affine,
+        const ggml_tensor * scale_in,
+        const ggml_tensor * base_in,
+        float scale_out,
+        float bias_out) {
     const ggml_tensor * x        = dst->src[0];
     const ggml_tensor * residual = dst->src[1];
     const ggml_tensor * post     = dst->src[2];
@@ -11761,7 +11839,6 @@ static void ggml_compute_forward_dsv4_hc_post_f32(
 
     GGML_ASSERT(x->type == GGML_TYPE_F32);
     GGML_ASSERT(residual->type == GGML_TYPE_F32);
-    GGML_ASSERT(post->type == GGML_TYPE_F32);
     GGML_ASSERT(dst->type == GGML_TYPE_F32);
 
     const int64_t n_embd   = x->ne[0];
@@ -11773,10 +11850,7 @@ static void ggml_compute_forward_dsv4_hc_post_f32(
     GGML_ASSERT(dst->ne[2] == n_tokens);
     GGML_ASSERT(residual->ne[0] == n_embd);
     GGML_ASSERT(residual->ne[2] == n_tokens);
-    GGML_ASSERT(post->ne[0] == hc);
-    GGML_ASSERT(post->ne[1] == n_tokens);
 
-    // comb == NULL: identity mixing, each stream keeps its own residual
     size_t nbc0 = 0;
     size_t nbc1 = 0;
     size_t nbc2 = 0;
@@ -11792,37 +11866,113 @@ static void ggml_compute_forward_dsv4_hc_post_f32(
 
     GGML_TENSOR_LOCALS(size_t, nbx, x,        nb);
     GGML_TENSOR_LOCALS(size_t, nbr, residual, nb);
-    GGML_TENSOR_LOCALS(size_t, nbp, post,     nb);
     GGML_TENSOR_LOCALS(size_t, nbd, dst,      nb);
 
     const int ith = params->ith;
     const int nth = params->nth;
 
-    const int64_t nr  = n_embd * hc * n_tokens;
-    const int64_t dr  = (nr + nth - 1) / nth;
-    const int64_t ir0 = dr * ith;
-    const int64_t ir1 = MIN(ir0 + dr, nr);
+    const float s_in = scale_in ? *(const float *) scale_in->data : 1.0f;
+    const bool cont_i0 = (nbx0 == sizeof(float)) && (nbr0 == sizeof(float)) && (nbd0 == sizeof(float));
 
-    for (int64_t ir = ir0; ir < ir1; ++ir) {
-        const int64_t i0     = ir % n_embd;
-        const int64_t idst   = (ir / n_embd) % hc;
-        const int64_t it     = ir / (n_embd * hc);
+    const bool split_tokens = n_tokens >= nth;
+    const int64_t it0 = split_tokens ? (ith * n_tokens) / nth : 0;
+    const int64_t it1 = split_tokens ? ((ith + 1) * n_tokens) / nth : n_tokens;
+    const int64_t i0_start = split_tokens ? 0 : (ith * n_embd) / nth;
+    const int64_t i0_end   = split_tokens ? n_embd : ((ith + 1) * n_embd) / nth;
 
-        const float xv = *(const float *) ((const char *) x->data    + i0*nbx0 + it*nbx1);
-        const float pv = *(const float *) ((const char *) post->data + idst*nbp0 + it*nbp1);
+    for (int64_t it = it0; it < it1; ++it) {
+        if (hc == 4 && cont_i0) {
+            float p[4];
+            if (raw_affine) {
+                const char * rrow = (const char *) raw_affine->data + it*raw_affine->nb[1];
+                const char * bptr = (const char *) base_in->data;
+                for (int idst = 0; idst < 4; ++idst) {
+                    const float rv = *(const float *) (rrow + idst*raw_affine->nb[0]);
+                    const float bv = *(const float *) (bptr + idst*base_in->nb[0]);
+                    p[idst] = (1.0f / (1.0f + expf(-(rv * s_in + bv)))) * scale_out + bias_out;
+                }
+            } else {
+                const char * prow = (const char *) post->data + it*post->nb[1];
+                for (int idst = 0; idst < 4; ++idst) {
+                    p[idst] = *(const float *) (prow + idst*post->nb[0]);
+                }
+            }
+            const float p0 = p[0], p1 = p[1], p2 = p[2], p3 = p[3];
+            const float * GGML_RESTRICT xp = (const float *) ((const char *) x->data        + it*nbx1);
+            const float * GGML_RESTRICT r0 = (const float *) ((const char *) residual->data + 0*nbr1 + it*nbr2);
+            const float * GGML_RESTRICT r1 = (const float *) ((const char *) residual->data + 1*nbr1 + it*nbr2);
+            const float * GGML_RESTRICT r2 = (const float *) ((const char *) residual->data + 2*nbr1 + it*nbr2);
+            const float * GGML_RESTRICT r3 = (const float *) ((const char *) residual->data + 3*nbr1 + it*nbr2);
+            float       * GGML_RESTRICT d0 = (float *)       ((char *)       dst->data      + 0*nbd1 + it*nbd2);
+            float       * GGML_RESTRICT d1 = (float *)       ((char *)       dst->data      + 1*nbd1 + it*nbd2);
+            float       * GGML_RESTRICT d2 = (float *)       ((char *)       dst->data      + 2*nbd1 + it*nbd2);
+            float       * GGML_RESTRICT d3 = (float *)       ((char *)       dst->data      + 3*nbd1 + it*nbd2);
 
-        float sum = xv * pv;
-        if (comb) {
-            for (int64_t isrc = 0; isrc < hc; ++isrc) {
-                const float rv = *(const float *) ((const char *) residual->data + i0*nbr0 + isrc*nbr1 + it*nbr2);
-                const float cv = *(const float *) ((const char *) comb->data     + idst*nbc0 + isrc*nbc1 + it*nbc2);
-                sum += rv * cv;
+            if (comb) {
+                const char * cb = (const char *) comb->data + it*nbc2;
+                const float c00 = *(const float *) (cb + 0*nbc0 + 0*nbc1);
+                const float c01 = *(const float *) (cb + 0*nbc0 + 1*nbc1);
+                const float c02 = *(const float *) (cb + 0*nbc0 + 2*nbc1);
+                const float c03 = *(const float *) (cb + 0*nbc0 + 3*nbc1);
+                const float c10 = *(const float *) (cb + 1*nbc0 + 0*nbc1);
+                const float c11 = *(const float *) (cb + 1*nbc0 + 1*nbc1);
+                const float c12 = *(const float *) (cb + 1*nbc0 + 2*nbc1);
+                const float c13 = *(const float *) (cb + 1*nbc0 + 3*nbc1);
+                const float c20 = *(const float *) (cb + 2*nbc0 + 0*nbc1);
+                const float c21 = *(const float *) (cb + 2*nbc0 + 1*nbc1);
+                const float c22 = *(const float *) (cb + 2*nbc0 + 2*nbc1);
+                const float c23 = *(const float *) (cb + 2*nbc0 + 3*nbc1);
+                const float c30 = *(const float *) (cb + 3*nbc0 + 0*nbc1);
+                const float c31 = *(const float *) (cb + 3*nbc0 + 1*nbc1);
+                const float c32 = *(const float *) (cb + 3*nbc0 + 2*nbc1);
+                const float c33 = *(const float *) (cb + 3*nbc0 + 3*nbc1);
+
+                for (int64_t i0 = i0_start; i0 < i0_end; ++i0) {
+                    const float xv  = xp[i0];
+                    const float rv0 = r0[i0];
+                    const float rv1 = r1[i0];
+                    const float rv2 = r2[i0];
+                    const float rv3 = r3[i0];
+                    d0[i0] = xv*p0 + rv0*c00 + rv1*c01 + rv2*c02 + rv3*c03;
+                    d1[i0] = xv*p1 + rv0*c10 + rv1*c11 + rv2*c12 + rv3*c13;
+                    d2[i0] = xv*p2 + rv0*c20 + rv1*c21 + rv2*c22 + rv3*c23;
+                    d3[i0] = xv*p3 + rv0*c30 + rv1*c31 + rv2*c32 + rv3*c33;
+                }
+            } else {
+                for (int64_t i0 = i0_start; i0 < i0_end; ++i0) {
+                    const float xv = xp[i0];
+                    d0[i0] = xv*p0 + r0[i0];
+                    d1[i0] = xv*p1 + r1[i0];
+                    d2[i0] = xv*p2 + r2[i0];
+                    d3[i0] = xv*p3 + r3[i0];
+                }
             }
         } else {
-            sum += *(const float *) ((const char *) residual->data + i0*nbr0 + idst*nbr1 + it*nbr2);
+            for (int64_t idst = 0; idst < hc; ++idst) {
+                float pv;
+                if (raw_affine) {
+                    const float rv = *(const float *) ((const char *) raw_affine->data + idst*raw_affine->nb[0] + it*raw_affine->nb[1]);
+                    const float bv = *(const float *) ((const char *) base_in->data    + idst*base_in->nb[0]);
+                    pv = (1.0f / (1.0f + expf(-(rv * s_in + bv)))) * scale_out + bias_out;
+                } else {
+                    pv = *(const float *) ((const char *) post->data + idst*post->nb[0] + it*post->nb[1]);
+                }
+                for (int64_t i0 = i0_start; i0 < i0_end; ++i0) {
+                    const float xv = *(const float *) ((const char *) x->data + i0*nbx0 + it*nbx1);
+                    float sum = xv * pv;
+                    if (comb) {
+                        for (int64_t isrc = 0; isrc < hc; ++isrc) {
+                            const float rv = *(const float *) ((const char *) residual->data + i0*nbr0 + isrc*nbr1 + it*nbr2);
+                            const float cv = *(const float *) ((const char *) comb->data     + idst*nbc0 + isrc*nbc1 + it*nbc2);
+                            sum += rv * cv;
+                        }
+                    } else {
+                        sum += *(const float *) ((const char *) residual->data + i0*nbr0 + idst*nbr1 + it*nbr2);
+                    }
+                    *(float *) ((char *) dst->data + i0*nbd0 + idst*nbd1 + it*nbd2) = sum;
+                }
+            }
         }
-
-        *(float *) ((char *) dst->data + i0*nbd0 + idst*nbd1 + it*nbd2) = sum;
     }
 }
 
@@ -11834,12 +11984,48 @@ void ggml_compute_forward_dsv4_hc_post(
     switch (src0->type) {
         case GGML_TYPE_F32:
             {
-                ggml_compute_forward_dsv4_hc_post_f32(params, dst);
+                ggml_compute_forward_dsv4_hc_post_f32_impl(params, dst, nullptr, nullptr, nullptr, 1.0f, 0.0f);
             } break;
         default:
             {
                 GGML_ABORT("fatal error");
             }
+    }
+}
+
+void ggml_compute_forward_dsv4_hc_post_affine_fused(
+        const ggml_compute_params * params,
+        ggml_tensor * dst,
+        const ggml_tensor * raw,
+        const ggml_tensor * scale_in,
+        const ggml_tensor * base,
+        float scale_out,
+        float bias_out) {
+    ggml_compute_forward_dsv4_hc_post_f32_impl(params, dst, raw, scale_in, base, scale_out, bias_out);
+}
+
+void ggml_compute_forward_affine_sigmoid_scale_fused(
+        const ggml_compute_params * params,
+        ggml_tensor * dst,
+        const ggml_tensor * raw,
+        const ggml_tensor * scale_in,
+        const ggml_tensor * base,
+        float scale_out,
+        float bias_out) {
+    const int64_t ne0 = raw->ne[0];
+    const int64_t ne1 = raw->ne[1];
+    const int ith = params->ith;
+    const int nth = params->nth;
+    const int64_t it0 = (ith * ne1) / nth;
+    const int64_t it1 = ((ith + 1) * ne1) / nth;
+    const float s_in = *(const float *) scale_in->data;
+    for (int64_t it = it0; it < it1; ++it) {
+        for (int64_t i0 = 0; i0 < ne0; ++i0) {
+            const float rv = *(const float *) ((const char *) raw->data  + i0*raw->nb[0] + it*raw->nb[1]);
+            const float bv = *(const float *) ((const char *) base->data + i0*base->nb[0]);
+            const float sig = 1.0f / (1.0f + expf(-(rv * s_in + bv)));
+            *(float *) ((char *) dst->data + i0*dst->nb[0] + it*dst->nb[1]) = sig * scale_out + bias_out;
+        }
     }
 }
 
