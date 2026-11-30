@@ -84,7 +84,9 @@ export const PDF_RENDERING = {
 	DEFAULT_DPI: 108,
 	MAX_DPI: 600,
 	MIN_DPI: 72,
-	POINTS_PER_INCH: 72
+	POINTS_PER_INCH: 72,
+	/** DPI of a PDF's first page drawn as a thumbnail: the page's own scale, plenty for a chip. */
+	THUMBNAIL_DPI: 72
 } as const;
 
 /** `content` that messages stored before the text was kept carry for a PDF sent as images. */
