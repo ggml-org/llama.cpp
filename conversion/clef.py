@@ -25,7 +25,7 @@ def _load_clef_hparams(dir_model: Path) -> dict[str, Any]:
     logger.info("gguf: detected Clef checkpoint")
     hparams = ModelBase.load_hparams(dir_model, False, guess=False)
     # clef-omni has the same head on the Qwen3-Omni thinker
-    is_omni = hparams["architectures"][0] == "Qwen3OmniMoeForConditionalGeneration"
+    is_omni = "thinker_config" in hparams
     hparams["architectures"] = ["ClefOmniModel" if is_omni else "ClefModel"]
     with open(dir_model / "joint_head_config.json", encoding="utf-8") as f:
         hparams["decision"] = json.load(f)
