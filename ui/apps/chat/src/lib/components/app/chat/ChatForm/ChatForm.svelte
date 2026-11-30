@@ -261,10 +261,8 @@
 	// On a desktop the folder shows under the form while its tools are on, set or not, and the
 	// + menu repeats it. A phone has no chip: a chat shows the folder in its header (see
 	// ChatScreenMobileHeader), and a new chat, which has no header yet, in the + menu
-	// only tools beyond the browser's own ever wait for an approval
-	let showPermissionMode = $derived(
-		toolsStore.toolGroups.some((group) => group.source !== ToolSource.BROWSER)
-	);
+	// the mode is for llama-server's own tools: without them, MCP servers' calls ask as in Auto
+	let showPermissionMode = $derived(conversationsStore.preferences.areServerToolsOn());
 	let showWorkingDirectoryChip = $derived(showWorkingDirectory && !deviceStore.isMobile);
 	let isWorkingDirectoryInAddMenu = $derived(
 		showWorkingDirectory && (!deviceStore.isMobile || !conversationsStore.activeConversation)

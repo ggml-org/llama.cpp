@@ -76,11 +76,11 @@ class PermissionsStore {
 		this.persist();
 	}
 
-	/** Whether a call of the tool runs without asking, under the current mode. */
-	runsWithoutAsking(key: string | null): boolean {
-		if (this._mode === ToolPermissionMode.BYPASS) return true;
+	/** Whether a call of the tool runs without asking, under the given mode. */
+	runsWithoutAsking(key: string | null, mode: ToolPermissionMode = this._mode): boolean {
+		if (mode === ToolPermissionMode.BYPASS) return true;
 
-		if (this._mode === ToolPermissionMode.ASK) return false;
+		if (mode === ToolPermissionMode.ASK) return false;
 
 		return !!key && this.hasTool(key);
 	}

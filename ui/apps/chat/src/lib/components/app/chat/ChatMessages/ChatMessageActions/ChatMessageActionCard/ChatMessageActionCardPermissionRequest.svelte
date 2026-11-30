@@ -10,7 +10,7 @@
 		TOOL_SERVER_LABELS
 	} from '#lib/constants/index.ts';
 	import { ToolPermissionDecision, ToolPermissionMode, ToolSource } from '#lib/enums/index.ts';
-	import { permissionsStore } from '#lib/stores/permissions.svelte.ts';
+	import { conversationsStore } from '#lib/stores/index.ts';
 
 	interface Props {
 		toolName: string;
@@ -47,7 +47,7 @@
 
 	{#snippet actions()}
 		<!-- Always ask keeps no approvals: there is only this call to allow -->
-		{#if permissionsStore.mode === ToolPermissionMode.ASK}
+		{#if conversationsStore.preferences.permissionMode() === ToolPermissionMode.ASK}
 			{@render allowOnce()}
 		{:else}
 			<DropdownMenu.Root>
