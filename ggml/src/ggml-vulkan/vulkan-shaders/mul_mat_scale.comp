@@ -13,7 +13,8 @@ layout(push_constant) uniform parameter {
     uint sne0; uint sne1; uint sne2; uint sne3;
     uint snb0; uint snb1; uint snb2; uint snb3;
     uint per_expert;
-    uint ids_s0; uint ids_s1;
+    uint has_ids;
+    uint ids_s0; uint ids_s1; uint ids_offset;
 } p;
 
 void main() {
@@ -26,12 +27,17 @@ void main() {
         const uint i2 = (i / (p.ne0 * p.ne1)) % p.ne2;
         const uint i3 = i / (p.ne0 * p.ne1 * p.ne2);
 
-        uint si;
-        if (p.per_expert != 0) {
-            const int32_t expert = data_ids[i1 * p.ids_s0 + i2 * p.ids_s1];
+        int32_t expert = 0;
+        if (p.has_ids != 0) {
+            expert = data_ids[p.ids_offset + i1 * p.ids_s0 + i2 * p.ids_s1];
+            // skipped slots keep their zeroed output
             if (expert < 0) {
                 continue;
             }
+        }
+
+        uint si;
+        if (p.per_expert != 0) {
             si = (p.per_expert == 2) ? i0 * p.snb0 + uint(expert) * p.snb1 : uint(expert) * p.snb0;
         } else {
             si = (i0 % p.sne0) * p.snb0

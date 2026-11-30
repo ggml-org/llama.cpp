@@ -8180,15 +8180,19 @@ static void ggml_vk_mul_mat_scale(ggml_backend_vk_context * ctx, vk_context& sub
 
     vk_subbuffer d_D = ggml_vk_tensor_subbuffer(ctx, dst);
     vk_subbuffer d_S = ggml_vk_tensor_subbuffer(ctx, scale);
-    vk_subbuffer d_I = per_expert ? ggml_vk_tensor_subbuffer(ctx, ids) : d_S;
+    // MUL_MAT_ID binds the ids for every scale layout so skipped slots keep their zeroed output.
+    // The shader applies ids_offset for misaligned ids views.
+    vk_subbuffer d_I = is_id ? ggml_vk_tensor_subbuffer(ctx, ids, true) : d_S;
 
     const vk_op_mul_mat_scale_push_constants pc = {
         (uint32_t)dst->ne[0], (uint32_t)dst->ne[1], (uint32_t)dst->ne[2], (uint32_t)dst->ne[3],
         (uint32_t)scale->ne[0], (uint32_t)scale->ne[1], (uint32_t)scale->ne[2], (uint32_t)scale->ne[3],
         ggml_vk_nb_elem(scale, 0), ggml_vk_nb_elem(scale, 1), ggml_vk_nb_elem(scale, 2), ggml_vk_nb_elem(scale, 3),
         per_channel_expert ? 2u : per_expert ? 1u : 0u,
-        per_expert ? (uint32_t)(ids->nb[0] / sizeof(int32_t)) : 0u,
-        per_expert ? (uint32_t)(ids->nb[1] / sizeof(int32_t)) : 0u,
+        is_id ? 1u : 0u,
+        is_id ? (uint32_t)(ids->nb[0] / sizeof(int32_t)) : 0u,
+        is_id ? (uint32_t)(ids->nb[1] / sizeof(int32_t)) : 0u,
+        is_id ? get_misalign_bytes(ctx, ids) / (uint32_t)sizeof(int32_t) : 0u,
     };
 
     const uint64_t total = (uint64_t)ggml_nelements(dst);

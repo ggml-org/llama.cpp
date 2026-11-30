@@ -50,7 +50,8 @@ struct vk_op_mul_mat_scale_push_constants {
     uint32_t sne0; uint32_t sne1; uint32_t sne2; uint32_t sne3;
     uint32_t snb0; uint32_t snb1; uint32_t snb2; uint32_t snb3;
     uint32_t per_expert;
-    uint32_t ids_s0; uint32_t ids_s1;
+    uint32_t has_ids;
+    uint32_t ids_s0; uint32_t ids_s1; uint32_t ids_offset;
 };
 
 struct vk_mat_vec_push_constants {

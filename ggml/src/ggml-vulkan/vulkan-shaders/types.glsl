@@ -1993,7 +1993,9 @@ float e4m3_to_fp32(uint x) {
     const uint e = (x >> 3) & 0xFu;
     const uint m = x & 0x7u;
     float val;
-    if (e == 0u) {
+    if (e == 0xFu && m == 0x7u) {
+        return uintBitsToFloat(0x7FC00000u | (s << 31)); // NaN
+    } else if (e == 0u) {
         val = float(m) * (1.0 / 512.0); // 2^-6 * m/8
     } else {
         val = uintBitsToFloat(((e + 120u) << 23) | (m << 20));
