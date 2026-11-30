@@ -2838,6 +2838,13 @@ class TextModel(ModelBase):
 
         assert len(tokens) == vocab.vocab_size
 
+        # pad to the embedding size, as in _set_vocab_sentencepiece
+        vocab_size = self.hparams.get("vocab_size", len(tokens))
+        for i in range(len(tokens), vocab_size):
+            tokens.append(f"[PAD{i}]".encode("utf-8"))
+            scores.append(-1000.0)
+            toktypes.append(gguf.TokenType.UNUSED)
+
         self.gguf_writer.add_tokenizer_model("llama")
         self.gguf_writer.add_tokenizer_pre("default")
         self.gguf_writer.add_token_list(tokens)
