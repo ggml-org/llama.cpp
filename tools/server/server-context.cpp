@@ -4918,7 +4918,7 @@ private:
                             slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft,
                             synth_probs, slot.spec_synth_rng, slot.spec_is_replay);
                 } else if (slot.spec_is_replay) {
-                    // also at temp 0: a new verify can pick a different near-tied token and fail at the same position again
+// re-verifying a near tie can trigger another rollback even at temp 0, see https://github.com/ggml-org/llama.cpp/issues/23268#issuecomment-7279033682
                     accepted = server_accept_replay(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
                 } else if (use_rejection) {
                     accepted = common_sampler_sample_and_accept_n_rejection(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, slot.spec_draft_q);
