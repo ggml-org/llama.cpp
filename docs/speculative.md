@@ -259,11 +259,36 @@ Example Video:
 
 - See #19164
 
+### n-gram Suffix (`ngram-suffix`)
+
+Keeps a hashed index of the whole history (prompt + output) of each sequence, for match lengths 64, 48, 32, 24 and 16 (down to `--spec-ngram-suffix-min-match`):
+
+- The draft copies what followed the most recent occurrence of the longest suffix of the history that occurred before
+- No draft when the longest match is shorter than `--spec-ngram-suffix-min-match` (default: 16), so the drafts that are made are long and almost always accepted
+- When the copy reaches the current position, it repeats with the period of the match (loops)
+- The index grows by the new tokens only: O(number of match lengths) per token
+- Earlier conversations are kept in one index shared by all slots (the last `--spec-ngram-suffix-shared` tokens, default: 262144, 0 = off). At each match length the current conversation is searched first, then the shared index, so a repeated request copies the earlier answer
+
+It is meant to be put in front of a draft model or MTP: it drafts when the output repeats a long part of the history (code edits, quotes, summaries, structured data), and the draft model drafts otherwise. On hybrid models the target rolls back the recurrent state of `--spec-ngram-suffix-n-max` tokens in place, without a checkpoint.
+
+The drafts have `--spec-ngram-suffix-n-short` tokens (default: 16), and `--spec-ngram-suffix-n-max` tokens (default: 64) when the match is at least `--spec-ngram-suffix-long-match` tokens (default: 48), the last draft was fully accepted, or the draft is a copy from an earlier conversation. A long draft that is rejected early costs a long verification, so the full length is used only when the copy is likely to go on.
+
+**Sample usage:**
+
+```
+# notes:
+# - fixed draft length: --spec-ngram-suffix-n-short 0
+# - no copies from earlier conversations: --spec-ngram-suffix-shared 0
+
+llama-server ... --spec-type ngram-suffix,draft-dflash2 -md draft.gguf --spec-draft-n-max 7
+```
+
 ### Differences between ngram-simple, ngram-map and ngram-mod
 
 - ngram-simple looks for a previous matching n-gram and inserts the following m-gram.
 - ngram-map-k looks for a previous matching n-gram and inserts the following m-gram but uses an internal hash-map of n-grams in the current context window.
 - ngram-mod uses a hash pool which is shared across all server slots. The hash pool is a map from n-gram hash to the next token (not the next m-gram as in ngram-map).
+- ngram-suffix keeps an exact index of the history per sequence, plus a shared index of earlier conversations, and drafts only after a long match (16+ tokens), from the longest match.
 
 ## Command-Line Options
 
@@ -287,7 +312,7 @@ Use exactly one of these options:
 ### General Speculative Parameters
 
 ```
---spec-type [none|draft-simple|draft-eagle3|draft-dflash|draft-dflash2|draft-dspark|draft-lilicorr|draft-mtp|ngram-cache|ngram-simple|ngram-map-k|ngram-map-k4v|ngram-mod]
+--spec-type [none|draft-simple|draft-eagle3|draft-dflash|draft-dflash2|draft-dspark|draft-lilicorr|draft-mtp|ngram-cache|ngram-simple|ngram-map-k|ngram-map-k4v|ngram-mod|ngram-suffix]
                                         comma-separated list of types of speculative decoding to use
                                         (default: none)
                                         (env: LLAMA_ARG_SPEC_TYPE)
@@ -388,6 +413,26 @@ Use exactly one of these options:
                                         maximum number of ngram tokens to use for ngram-based speculative decoding (default: 64)
 ```
 
+### n-gram Suffix Parameters
+
+```
+--spec-ngram-suffix-min-match           N
+                                        shortest suffix match of the history (prompt + output) that gives an ngram-suffix draft (default: 16)
+                                        (env: LLAMA_ARG_SPEC_NGRAM_SUFFIX_MIN_MATCH)
+--spec-ngram-suffix-n-max               N
+                                        number of tokens of an ngram-suffix draft (default: 64)
+                                        (env: LLAMA_ARG_SPEC_NGRAM_SUFFIX_N_MAX)
+--spec-ngram-suffix-n-short             N
+                                        adaptive ngram-suffix draft length: drafts of N tokens, and of --spec-ngram-suffix-n-max tokens only when the match is >= --spec-ngram-suffix-long-match or the last draft was fully accepted, 0 = off (default: 16)
+                                        (env: LLAMA_ARG_SPEC_NGRAM_SUFFIX_N_SHORT)
+--spec-ngram-suffix-long-match          N
+                                        suffix match from which an adaptive ngram-suffix draft has the full length (default: 48)
+                                        (env: LLAMA_ARG_SPEC_NGRAM_SUFFIX_LONG_MATCH)
+--spec-ngram-suffix-shared              N
+                                        ngram-suffix drafts also copy from the last N tokens of earlier conversations, shared by all slots, 0 = off (default: 262144)
+                                        (env: LLAMA_ARG_SPEC_NGRAM_SUFFIX_SHARED)
+```
+
 ### n-gram Simple Parameters
 
 ```
@@ -440,6 +485,7 @@ Specifies a comma-separated list of speculative decoding types to use.
 | `ngram-map-k` | Use n-gram pattern matching with n-gram-keys |
 | `ngram-map-k4v` | Use n-gram pattern matching with n-gram-keys and up to four m-gram values (experimental) |
 | `ngram-mod` | Use basic ngram hasher for speculative decoding with shared pool |
+| `ngram-suffix` | Use the longest suffix match (16+ tokens) of the history, from a hashed index per sequence |
 
 **Example:** Server-instance used to refactor source code.
 ```bash
