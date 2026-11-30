@@ -470,7 +470,7 @@ struct mtmd_model_loader {
                         hparams.image_resize_algo = RESIZE_ALGO_BILINEAR;
                         get_u32(KEY_IMAGE_MIN_PIXELS, hparams.image_min_pixels);
                         get_u32(KEY_IMAGE_MAX_PIXELS, hparams.image_max_pixels);
-                        hparams.set_default_max_tokens(16*16);
+                        hparams.set_default_max_patches();
                     } break;
                 case PROJECTOR_TYPE_PIXTRAL:
                     {
@@ -497,7 +497,7 @@ struct mtmd_model_loader {
                         } else {
                             hparams.set_limit_image_tokens(8, 1024);
                         }
-                        hparams.set_default_max_tokens(256);
+                        hparams.set_default_max_patches();
                     } break;
                 case PROJECTOR_TYPE_LIGHTONOCR:
                     {
@@ -508,7 +508,7 @@ struct mtmd_model_loader {
                         hparams.image_longest_edge = hparams.image_size;
                         get_u32(KEY_PREPROC_IMAGE_SIZE, hparams.image_longest_edge, false);
                         hparams.set_limit_image_tokens();
-                        hparams.set_default_max_tokens(256);
+                        hparams.set_default_max_patches();
                     } break;
                 case PROJECTOR_TYPE_DOTS_OCR:
                     {
@@ -547,7 +547,7 @@ struct mtmd_model_loader {
                         get_u32(KEY_PROJ_SCALE_FACTOR, hparams.n_merge, false);
                         // TODO: check kimivl preprocessor for exact values
                         hparams.set_limit_image_tokens(8, 1024);
-                        hparams.set_default_max_tokens(256);
+                        hparams.set_default_max_patches();
                     } break;
                 case PROJECTOR_TYPE_KIMIK25:
                 case PROJECTOR_TYPE_KIMIK31:
@@ -592,7 +592,7 @@ struct mtmd_model_loader {
                         // a small custom max token count also lowers the min-pixel upscale threshold
                         hparams.image_min_pixels = std::min(hparams.image_min_pixels, hparams.image_max_pixels);
                         // the preprocessor reads dsv4_max_n_token, keep it in sync with the default cap
-                        hparams.set_default_max_tokens(256);
+                        hparams.set_default_max_patches();
                         hparams.dsv4_max_n_token = hparams.image_max_pixels / patch_area;
                     } break;
                 case PROJECTOR_TYPE_DEEPSEEK41V:
@@ -617,7 +617,7 @@ struct mtmd_model_loader {
                         hparams.image_max_pixels = hparams.dsv4_max_n_token * patch_area;
                         hparams.image_min_pixels = std::min(hparams.image_min_pixels, hparams.image_max_pixels);
                         // the preprocessor reads dsv4_max_n_token, keep it in sync with the default cap
-                        hparams.set_default_max_tokens(256);
+                        hparams.set_default_max_patches();
                         hparams.dsv4_max_n_token = hparams.image_max_pixels / patch_area;
                     } break;
                 case PROJECTOR_TYPE_GEMMA3:
@@ -646,7 +646,7 @@ struct mtmd_model_loader {
                             hparams.n_merge = 1;
                         }
                         hparams.set_limit_image_tokens(70, 1120);
-                        hparams.set_default_max_tokens(256);
+                        hparams.set_default_max_tokens(280); // max_soft_tokens of the HF processor
                     } break;
 
                 case PROJECTOR_TYPE_GEMMA3NV:
@@ -713,7 +713,7 @@ struct mtmd_model_loader {
                         if (hparams.n_merge != 2) {
                             throw std::runtime_error(mtmd_format("%s: SenseNova U1 requires spatial_merge_size=2, got %u", __func__, hparams.n_merge));
                         }
-                        hparams.set_default_max_tokens(16*16);
+                        hparams.set_default_max_patches();
                     } break;
                 case PROJECTOR_TYPE_LFM3VL:
                     {
@@ -760,7 +760,7 @@ struct mtmd_model_loader {
                         hparams.rope_theta = 10000.0f; // vision_config.rope_theta
                         // MiniMax-M3: max_pixels 451584 (=672^2) -> 576 merged tokens (image_seq_length)
                         hparams.set_limit_image_tokens(8, 576);
-                        hparams.set_default_max_tokens(16*16);
+                        hparams.set_default_max_tokens(576); // image_seq_length, fixed by the model
                     } break;
                 case PROJECTOR_TYPE_MUSE_SPARK_AUDIO:
                     {
@@ -906,7 +906,7 @@ struct mtmd_model_loader {
                         }
                         // support max_height * max_width = 8000 * 8000. 8000/16/2 = 250 image tokens
                         hparams.set_limit_image_tokens(1, 62500);
-                        hparams.set_default_max_tokens(16*16);
+                        hparams.set_default_max_patches();
                     } break;
                 case PROJECTOR_TYPE_YASA2:
                     {
@@ -1249,7 +1249,7 @@ struct mtmd_model_loader {
                         get_u32(KEY_IMAGE_MIN_PIXELS, hparams.image_min_pixels);
                         get_u32(KEY_IMAGE_MAX_PIXELS, hparams.image_max_pixels);
 
-                        hparams.set_default_max_tokens(28*28);
+                        hparams.set_default_max_patches();
                     } break;
                 case PROJECTOR_TYPE_DEEPSEEKOCR:
                 case PROJECTOR_TYPE_DEEPSEEKOCR2:
@@ -1294,7 +1294,7 @@ struct mtmd_model_loader {
                         get_u32(KEY_SPATIAL_MERGE_SIZE, hparams.n_merge, false);
                         get_u32(KEY_IMAGE_MIN_PIXELS, hparams.image_min_pixels, false);
                         get_u32(KEY_IMAGE_MAX_PIXELS, hparams.image_max_pixels, false);
-                        hparams.set_default_max_tokens(32*32);
+                        hparams.set_default_max_patches();
                     } break;
                     case PROJECTOR_TYPE_HY_V4_FLASH:
                     {

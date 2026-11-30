@@ -284,6 +284,15 @@ struct mtmd_hparams {
         }
     }
 
+    // encoder patches of the default image cap: the cost of qwen-vl at 46x46 merged tokens
+    static constexpr int default_max_patches = 46 * 46 * 4;
+
+    // cap the max image tokens so that the encoder sees at most default_max_patches patches
+    void set_default_max_patches() {
+        const int merge = std::max(1, n_merge);
+        set_default_max_tokens(default_max_patches / (merge * merge));
+    }
+
     // cap the max image tokens to n_tokens, unless the user sets a custom max
     // warmup reserves the final max, so no image needs a bigger compute buffer than the warmup
     void set_default_max_tokens(int n_tokens) {
