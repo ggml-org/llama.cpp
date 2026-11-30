@@ -1,0 +1,2943 @@
+{
+  "command_count": 3323,
+  "dispatch_count": 63,
+  "dispatches": [
+    {
+      "benchmark": "@zaya1_8b_zq8l0b_tg1_000_ggml_scale_bias_f32",
+      "compile_parameters": {
+        "ggml.scale.bias": "0",
+        "ggml.scale.scale": "0"
+      },
+      "corpus_dir": "kernel-corpus/kernels/loom-libs",
+      "count": 40,
+      "integer_parameters": {
+        "element_count": 2560
+      },
+      "kernel": "loom_libs:ggml_scale_bias_f32",
+      "library_sources": [],
+      "primary_sources": [
+        "ops/scale_bias_f32.loom"
+      ],
+      "sources": [
+        "ops/scale_bias_f32.loom"
+      ],
+      "symbol": "ggml_scale_bias_f32",
+      "workload_parameters": [
+        {
+          "name": "element_count",
+          "type": "index"
+        }
+      ]
+    },
+    {
+      "benchmark": "@zaya1_8b_zq8l0b_tg1_001_ggml_get_rows_f32",
+      "compile_parameters": {
+        "ggml.get_rows_f32.hidden_capacity": "2560",
+        "ggml.get_rows_f32.token_capacity": "1",
+        "ggml.get_rows_f32.weight_format": "32"
+      },
+      "corpus_dir": "kernel-corpus/kernels/loom-libs",
+      "count": 40,
+      "integer_parameters": {
+        "hidden_size": 2560,
+        "row_count": 1,
+        "token_count": 1
+      },
+      "kernel": "loom_libs:ggml_get_rows_f32",
+      "library_sources": [
+        "motifs/dequant.loom",
+        "motifs/dequant_prism.loom",
+        "motifs/dequant_1bit.loom",
+        "motifs/publish_f32.loom",
+        "motifs/quantize_q8_1_x4.loom",
+        "motifs/q4_k_f16.loom",
+        "motifs/q6_k_f16.loom",
+        "motifs/q8_0_f16.loom",
+        "motifs/q8_1_f16.loom",
+        "motifs/f16_f16.loom",
+        "motifs/bf16_f16.loom",
+        "motifs/f32_f16.loom"
+      ],
+      "primary_sources": [
+        "ops/get_rows_f32.loom"
+      ],
+      "sources": [
+        "ops/get_rows_f32.loom",
+        "motifs/dequant.loom",
+        "motifs/dequant_prism.loom",
+        "motifs/dequant_1bit.loom",
+        "motifs/publish_f32.loom",
+        "motifs/quantize_q8_1_x4.loom",
+        "motifs/q4_k_f16.loom",
+        "motifs/q6_k_f16.loom",
+        "motifs/q8_0_f16.loom",
+        "motifs/q8_1_f16.loom",
+        "motifs/f16_f16.loom",
+        "motifs/bf16_f16.loom",
+        "motifs/f32_f16.loom"
+      ],
+      "symbol": "ggml_get_rows_f32",
+      "workload_parameters": [
+        {
+          "name": "token_count",
+          "type": "index"
+        },
+        {
+          "name": "row_count",
+          "type": "index"
+        },
+        {
+          "name": "hidden_size",
+          "type": "index"
+        }
+      ]
+    },
+    {
+      "benchmark": "@zaya1_8b_zq8l0b_tg1_002_ggml_scale_bias_f32",
+      "compile_parameters": {
+        "ggml.scale.bias": "0",
+        "ggml.scale.scale": "0"
+      },
+      "corpus_dir": "kernel-corpus/kernels/loom-libs",
+      "count": 40,
+      "integer_parameters": {
+        "element_count": 2048
+      },
+      "kernel": "loom_libs:ggml_scale_bias_f32",
+      "library_sources": [],
+      "primary_sources": [
+        "ops/scale_bias_f32.loom"
+      ],
+      "sources": [
+        "ops/scale_bias_f32.loom"
+      ],
+      "symbol": "ggml_scale_bias_f32",
+      "workload_parameters": [
+        {
+          "name": "element_count",
+          "type": "index"
+        }
+      ]
+    },
+    {
+      "benchmark": "@zaya1_8b_zq8l0b_tg1_003_ggml_get_rows_f32",
+      "compile_parameters": {
+        "ggml.get_rows_f32.hidden_capacity": "2048",
+        "ggml.get_rows_f32.token_capacity": "1",
+        "ggml.get_rows_f32.weight_format": "32"
+      },
+      "corpus_dir": "kernel-corpus/kernels/loom-libs",
+      "count": 40,
+      "integer_parameters": {
+        "hidden_size": 2048,
+        "row_count": 1,
+        "token_count": 1
+      },
+      "kernel": "loom_libs:ggml_get_rows_f32",
+      "library_sources": [
+        "motifs/dequant.loom",
+        "motifs/dequant_prism.loom",
+        "motifs/dequant_1bit.loom",
+        "motifs/publish_f32.loom",
+        "motifs/quantize_q8_1_x4.loom",
+        "motifs/q4_k_f16.loom",
+        "motifs/q6_k_f16.loom",
+        "motifs/q8_0_f16.loom",
+        "motifs/q8_1_f16.loom",
+        "motifs/f16_f16.loom",
+        "motifs/bf16_f16.loom",
+        "motifs/f32_f16.loom"
+      ],
+      "primary_sources": [
+        "ops/get_rows_f32.loom"
+      ],
+      "sources": [
+        "ops/get_rows_f32.loom",
+        "motifs/dequant.loom",
+        "motifs/dequant_prism.loom",
+        "motifs/dequant_1bit.loom",
+        "motifs/publish_f32.loom",
+        "motifs/quantize_q8_1_x4.loom",
+        "motifs/q4_k_f16.loom",
+        "motifs/q6_k_f16.loom",
+        "motifs/q8_0_f16.loom",
+        "motifs/q8_1_f16.loom",
+        "motifs/f16_f16.loom",
+        "motifs/bf16_f16.loom",
+        "motifs/f32_f16.loom"
+      ],
+      "symbol": "ggml_get_rows_f32",
+      "workload_parameters": [
+        {
+          "name": "token_count",
+          "type": "index"
+        },
+        {
+          "name": "row_count",
+          "type": "index"
+        },
+        {
+          "name": "hidden_size",
+          "type": "index"
+        }
+      ]
+    },
+    {
+      "benchmark": "@zaya1_8b_zq8l0b_tg1_004_ggml_copy_f32",
+      "compile_parameters": {},
+      "corpus_dir": "kernel-corpus/kernels/loom-libs",
+      "count": 200,
+      "integer_parameters": {
+        "element_count": 2048
+      },
+      "kernel": "loom_libs:ggml_copy_f32",
+      "library_sources": [],
+      "primary_sources": [
+        "ops/copy_f32.loom"
+      ],
+      "sources": [
+        "ops/copy_f32.loom"
+      ],
+      "symbol": "ggml_copy_f32",
+      "workload_parameters": [
+        {
+          "name": "element_count",
+          "type": "index"
+        }
+      ]
+    },
+    {
+      "benchmark": "@zaya1_8b_zq8l0b_tg1_005_ggml_res_scale_pair_f32",
+      "compile_parameters": {
+        "ggml.res_scale_pair_f32.has_addend": "0",
+        "ggml.res_scale_pair_f32.has_bias": "1"
+      },
+      "corpus_dir": "kernel-corpus/kernels/loom-libs",
+      "count": 81,
+      "integer_parameters": {
+        "element_count": 2048,
+        "row_count": 1,
+        "row_size": 2048
+      },
+      "kernel": "loom_libs:ggml_res_scale_pair_f32",
+      "library_sources": [],
+      "primary_sources": [
+        "ops/res_scale_pair_f32.loom"
+      ],
+      "sources": [
+        "ops/res_scale_pair_f32.loom"
+      ],
+      "symbol": "ggml_res_scale_pair_f32",
+      "workload_parameters": [
+        {
+          "name": "element_count",
+          "type": "index"
+        },
+        {
+          "name": "row_size",
+          "type": "index"
+        },
+        {
+          "name": "row_count",
+          "type": "index"
+        }
+      ]
+    },
+    {
+      "benchmark": "@zaya1_8b_zq8l0b_tg1_006_ggml_rmsnorm_binary_f32",
+      "compile_parameters": {
+        "ggml.rmsnorm_binary_f32.hidden_size": "2048",
+        "ggml.rmsnorm_binary_f32.op": "2",
+        "ggml.rmsnorm_binary_f32.rms_epsilon": "9.99999975e-06"
+      },
+      "corpus_dir": "kernel-corpus/kernels/loom-libs",
+      "count": 80,
+      "integer_parameters": {
+        "token_count": 1
+      },
+      "kernel": "loom_libs:ggml_rmsnorm_binary_f32",
+      "library_sources": [
+        "motifs/rmsnorm_f32.loom",
+        "motifs/elementwise/binary_apply.loom",
+        "motifs/elementwise/unary_apply.loom",
+        "motifs/quantize_q8_1_x4.loom"
+      ],
+      "primary_sources": [
+        "ops/rmsnorm_binary_f32.loom"
+      ],
+      "sources": [
+        "ops/rmsnorm_binary_f32.loom",
+        "motifs/rmsnorm_f32.loom",
+        "motifs/elementwise/binary_apply.loom",
+        "motifs/elementwise/unary_apply.loom",
+        "motifs/quantize_q8_1_x4.loom"
+      ],
+      "symbol": "ggml_rmsnorm_binary_f32",
+      "workload_parameters": [
+        {
+          "name": "token_count",
+          "type": "index"
+        }
+      ]
+    },
+    {
+      "benchmark": "@zaya1_8b_zq8l0b_tg1_007_ggml_mul_mat_f32_f32_decode_wave64",
+      "compile_parameters": {
+        "ggml.mul_mat_f32_f32_decode.output_capacity": "1024",
+        "ggml.mul_mat_f32_f32_decode.token_capacity": "1",
+        "ggml.mul_mat_f32_f32_decode.weight_format": "30"
+      },
+      "corpus_dir": "kernel-corpus/kernels/loom-libs",
+      "count": 40,
+      "integer_parameters": {
+        "input_size": 2048,
+        "output_size": 1024,
+        "token_count": 1
+      },
+      "kernel": "loom_libs:ggml_mul_mat_f32_f32_decode_wave64",
+      "library_sources": [
+        "motifs/dequant.loom",
+        "motifs/q4_k_f16.loom",
+        "motifs/q6_k_f16.loom",
+        "motifs/q8_0_f16.loom",
+        "motifs/q8_1_f16.loom",
+        "motifs/f16_f16.loom",
+        "motifs/bf16_f16.loom",
+        "motifs/f32_f16.loom",
+        "motifs/dequant_1bit.loom",
+        "motifs/dequant_prism.loom"
+      ],
+      "primary_sources": [
+        "ops/mul_mat_f32_f32_decode.loom"
+      ],
+      "sources": [
+        "ops/mul_mat_f32_f32_decode.loom",
+        "motifs/dequant.loom",
+        "motifs/q4_k_f16.loom",
+        "motifs/q6_k_f16.loom",
+        "motifs/q8_0_f16.loom",
+        "motifs/q8_1_f16.loom",
+        "motifs/f16_f16.loom",
+        "motifs/bf16_f16.loom",
+        "motifs/f32_f16.loom",
+        "motifs/dequant_1bit.loom",
+        "motifs/dequant_prism.loom"
+      ],
+      "symbol": "ggml_mul_mat_f32_f32_decode_wave64",
+      "workload_parameters": [
+        {
+          "name": "token_count",
+          "type": "index"
+        },
+        {
+          "name": "input_size",
+          "type": "index"
+        },
+        {
+          "name": "output_size",
+          "type": "index"
+        }
+      ]
+    },
+    {
+      "benchmark": "@zaya1_8b_zq8l0b_tg1_008_ggml_mul_mat_f32_f32_decode_wave64",
+      "compile_parameters": {
+        "ggml.mul_mat_f32_f32_decode.output_capacity": "256",
+        "ggml.mul_mat_f32_f32_decode.token_capacity": "1",
+        "ggml.mul_mat_f32_f32_decode.weight_format": "30"
+      },
+      "corpus_dir": "kernel-corpus/kernels/loom-libs",
+      "count": 40,
+      "integer_parameters": {
+        "input_size": 2048,
+        "output_size": 256,
+        "token_count": 1
+      },
+      "kernel": "loom_libs:ggml_mul_mat_f32_f32_decode_wave64",
+      "library_sources": [
+        "motifs/dequant.loom",
+        "motifs/q4_k_f16.loom",
+        "motifs/q6_k_f16.loom",
+        "motifs/q8_0_f16.loom",
+        "motifs/q8_1_f16.loom",
+        "motifs/f16_f16.loom",
+        "motifs/bf16_f16.loom",
+        "motifs/f32_f16.loom",
+        "motifs/dequant_1bit.loom",
+        "motifs/dequant_prism.loom"
+      ],
+      "primary_sources": [
+        "ops/mul_mat_f32_f32_decode.loom"
+      ],
+      "sources": [
+        "ops/mul_mat_f32_f32_decode.loom",
+        "motifs/dequant.loom",
+        "motifs/q4_k_f16.loom",
+        "motifs/q6_k_f16.loom",
+        "motifs/q8_0_f16.loom",
+        "motifs/q8_1_f16.loom",
+        "motifs/f16_f16.loom",
+        "motifs/bf16_f16.loom",
+        "motifs/f32_f16.loom",
+        "motifs/dequant_1bit.loom",
+        "motifs/dequant_prism.loom"
+      ],
+      "symbol": "ggml_mul_mat_f32_f32_decode_wave64",
+      "workload_parameters": [
+        {
+          "name": "token_count",
+          "type": "index"
+        },
+        {
+          "name": "input_size",
+          "type": "index"
+        },
+        {
+          "name": "output_size",
+          "type": "index"
+        }
+      ]
+    },
+    {
+      "benchmark": "@zaya1_8b_zq8l0b_tg1_009_ggml_mul_mat_f32_f32_decode_wave64",
+      "compile_parameters": {
+        "ggml.mul_mat_f32_f32_decode.output_capacity": "128",
+        "ggml.mul_mat_f32_f32_decode.token_capacity": "1",
+        "ggml.mul_mat_f32_f32_decode.weight_format": "30"
+      },
+      "corpus_dir": "kernel-corpus/kernels/loom-libs",
+      "count": 80,
+      "integer_parameters": {
+        "input_size": 2048,
+        "output_size": 128,
+        "token_count": 1
+      },
+      "kernel": "loom_libs:ggml_mul_mat_f32_f32_decode_wave64",
+      "library_sources": [
+        "motifs/dequant.loom",
+        "motifs/q4_k_f16.loom",
+        "motifs/q6_k_f16.loom",
+        "motifs/q8_0_f16.loom",
+        "motifs/q8_1_f16.loom",
+        "motifs/f16_f16.loom",
+        "motifs/bf16_f16.loom",
+        "motifs/f32_f16.loom",
+        "motifs/dequant_1bit.loom",
+        "motifs/dequant_prism.loom"
+      ],
+      "primary_sources": [
+        "ops/mul_mat_f32_f32_decode.loom"
+      ],
+      "sources": [
+        "ops/mul_mat_f32_f32_decode.loom",
+        "motifs/dequant.loom",
+        "motifs/q4_k_f16.loom",
+        "motifs/q6_k_f16.loom",
+        "motifs/q8_0_f16.loom",
+        "motifs/q8_1_f16.loom",
+        "motifs/f16_f16.loom",
+        "motifs/bf16_f16.loom",
+        "motifs/f32_f16.loom",
+        "motifs/dequant_1bit.loom",
+        "motifs/dequant_prism.loom"
+      ],
+      "symbol": "ggml_mul_mat_f32_f32_decode_wave64",
+      "workload_parameters": [
+        {
+          "name": "token_count",
+          "type": "index"
+        },
+        {
+          "name": "input_size",
+          "type": "index"
+        },
+        {
+          "name": "output_size",
+          "type": "index"
+        }
+      ]
+    },
+    {
+      "benchmark": "@zaya1_8b_zq8l0b_tg1_010_ggml_concat_dim0_f32",
+      "compile_parameters": {
+        "ggml.concat_dim0_f32.lhs_width": "1024",
+        "ggml.concat_dim0_f32.rhs_width": "256",
+        "ggml.concat_dim0_f32.row_count": "1"
+      },
+      "corpus_dir": "kernel-corpus/kernels/loom-libs",
+      "count": 40,
+      "integer_parameters": {},
+      "kernel": "loom_libs:ggml_concat_dim0_f32",
+      "library_sources": [],
+      "primary_sources": [
+        "ops/copy_f32.loom"
+      ],
+      "sources": [
+        "ops/copy_f32.loom"
+      ],
+      "symbol": "ggml_concat_dim0_f32",
+      "workload_parameters": []
+    },
+    {
+      "benchmark": "@zaya1_8b_zq8l0b_tg1_011_ggml_concat_dim0_f32",
+      "compile_parameters": {
+        "ggml.concat_dim0_f32.lhs_width": "2",
+        "ggml.concat_dim0_f32.rhs_width": "1",
+        "ggml.concat_dim0_f32.row_count": "1280"
+      },
+      "corpus_dir": "kernel-corpus/kernels/loom-libs",
+      "count": 40,
+      "integer_parameters": {},
+      "kernel": "loom_libs:ggml_concat_dim0_f32",
+      "library_sources": [],
+      "primary_sources": [
+        "ops/copy_f32.loom"
+      ],
+      "sources": [
+        "ops/copy_f32.loom"
+      ],
+      "symbol": "ggml_concat_dim0_f32",
+      "workload_parameters": []
+    },
+    {
+      "benchmark": "@zaya1_8b_zq8l0b_tg1_012_llm_ssm_conv_f32",
+      "compile_parameters": {
+        "llm.ssm_conv.generic.d_conv": "2",
+        "llm.ssm_conv.generic.d_inner": "1280",
+        "llm.ssm_conv.generic.n_s": "1",
+        "llm.ssm_conv.generic.n_t": "2",
+        "llm.ssm_conv.generic.unary_op": "23",
+        "llm.ssm_conv.generic.workgroup_size": "256"
+      },
+      "corpus_dir": "kernel-corpus/kernels/loom-libs",
+      "count": 40,
+      "integer_parameters": {},
+      "kernel": "loom_libs:llm_ssm_conv_f32",
+      "library_sources": [
+        "motifs/elementwise/unary_apply.loom",
+        "motifs/elementwise/binary_apply.loom"
+      ],
+      "primary_sources": [
+        "ops/ssm_conv_generic_f32.loom"
+      ],
+      "sources": [
+        "ops/ssm_conv_generic_f32.loom",
+        "motifs/elementwise/unary_apply.loom",
+        "motifs/elementwise/binary_apply.loom"
+      ],
+      "symbol": "llm_ssm_conv_f32",
+      "workload_parameters": []
+    },
+    {
+      "benchmark": "@zaya1_8b_zq8l0b_tg1_013_ggml_copy_strided_source_f32",
+      "compile_parameters": {
+        "ggml.copy_strided_source_f32.ne0": "2",
+        "ggml.copy_strided_source_f32.ne1": "1280",
+        "ggml.copy_strided_source_f32.ne2": "1",
+        "ggml.copy_strided_source_f32.stride0": "1",
+        "ggml.copy_strided_source_f32.stride1": "3",
+        "ggml.copy_strided_source_f32.stride2": "3840",
+        "ggml.copy_strided_source_f32.stride3": "3840"
+      },
+      "corpus_dir": "kernel-corpus/kernels/loom-libs",
+      "count": 40,
+      "integer_parameters": {
+        "element_count": 2560,
+        "source_span": 3839
+      },
+      "kernel": "loom_libs:ggml_copy_strided_source_f32",
+      "library_sources": [],
+      "primary_sources": [
+        "ops/copy_f32.loom"
+      ],
+      "sources": [
+        "ops/copy_f32.loom"
+      ],
+      "symbol": "ggml_copy_strided_source_f32",
+      "workload_parameters": [
+        {
+          "name": "element_count",
+          "type": "index"
+        },
+        {
+          "name": "source_span",
+          "type": "index"
+        }
+      ]
+    },
+    {
+      "benchmark": "@zaya1_8b_zq8l0b_tg1_014_ggml_copy_f32",
+      "compile_parameters": {},
+      "corpus_dir": "kernel-corpus/kernels/loom-libs",
+      "count": 40,
+      "integer_parameters": {
+        "element_count": 2560
+      },
+      "kernel": "loom_libs:ggml_copy_f32",
+      "library_sources": [],
+      "primary_sources": [
+        "ops/copy_f32.loom"
+      ],
+      "sources": [
+        "ops/copy_f32.loom"
+      ],
+      "symbol": "ggml_copy_f32",
+      "workload_parameters": [
+        {
+          "name": "element_count",
+          "type": "index"
+        }
+      ]
+    },
+    {
+      "benchmark": "@zaya1_8b_zq8l0b_tg1_015_ggml_binary_bc_f32",
+      "compile_parameters": {
+        "ggml.binary_bc_f32.op": "0",
+        "ggml.binary_bc_f32.src0_broadcast_dim0": "0",
+        "ggml.binary_bc_f32.src0_broadcast_dim1": "0",
+        "ggml.binary_bc_f32.src0_broadcast_dim2": "0",
+        "ggml.binary_bc_f32.src0_broadcast_dim3": "0",
+        "ggml.binary_bc_f32.src1_broadcast_dim0": "0",
+        "ggml.binary_bc_f32.src1_broadcast_dim1": "1",
+        "ggml.binary_bc_f32.src1_broadcast_dim2": "0",
+        "ggml.binary_bc_f32.src1_broadcast_dim3": "0"
+      },
+      "corpus_dir": "kernel-corpus/kernels/loom-libs",
+      "count": 40,
+      "integer_parameters": {
+        "element_count": 2560,
+        "ne0": 1280,
+        "ne1": 2,
+        "ne2": 1,
+        "ne3": 1,
+        "src0_element_count": 2560,
+        "src1_element_count": 1280
+      },
+      "kernel": "loom_libs:ggml_binary_bc_f32",
+      "library_sources": [
+        "motifs/elementwise/binary_apply.loom"
+      ],
+      "primary_sources": [
+        "ops/binary_bc_f32.loom"
+      ],
+      "sources": [
+        "ops/binary_bc_f32.loom",
+        "motifs/elementwise/binary_apply.loom"
+      ],
+      "symbol": "ggml_binary_bc_f32",
+      "workload_parameters": [
+        {
+          "name": "element_count",
+          "type": "index"
+        },
+        {
+          "name": "ne0",
+          "type": "index"
+        },
+        {
+          "name": "ne1",
+          "type": "index"
+        },
+        {
+          "name": "ne2",
+          "type": "index"
+        },
+        {
+          "name": "ne3",
+          "type": "index"
+        },
+        {
+          "name": "src0_element_count",
+          "type": "index"
+        },
+        {
+          "name": "src1_element_count",
+          "type": "index"
+        }
+      ]
+    },
+    {
+      "benchmark": "@zaya1_8b_zq8l0b_tg1_016_ggml_copy_f32",
+      "compile_parameters": {},
+      "corpus_dir": "kernel-corpus/kernels/loom-libs",
+      "count": 120,
+      "integer_parameters": {
+        "element_count": 1280
+      },
+      "kernel": "loom_libs:ggml_copy_f32",
+      "library_sources": [],
+      "primary_sources": [
+        "ops/copy_f32.loom"
+      ],
+      "sources": [
+        "ops/copy_f32.loom"
+      ],
+      "symbol": "ggml_copy_f32",
+      "workload_parameters": [
+        {
+          "name": "element_count",
+          "type": "index"
+        }
+      ]
+    },
+    {
+      "benchmark": "@zaya1_8b_zq8l0b_tg1_017_ggml_mul_mat_f32_f32_decode_wave64",
+      "compile_parameters": {
+        "ggml.mul_mat_f32_f32_decode.output_capacity": "128",
+        "ggml.mul_mat_f32_f32_decode.token_capacity": "1",
+        "ggml.mul_mat_f32_f32_decode.weight_format": "30"
+      },
+      "corpus_dir": "kernel-corpus/kernels/loom-libs",
+      "count": 80,
+      "integer_parameters": {
+        "input_size": 128,
+        "output_size": 128,
+        "token_count": 1
+      },
+      "kernel": "loom_libs:ggml_mul_mat_f32_f32_decode_wave64",
+      "library_sources": [
+        "motifs/dequant.loom",
+        "motifs/q4_k_f16.loom",
+        "motifs/q6_k_f16.loom",
+        "motifs/q8_0_f16.loom",
+        "motifs/q8_1_f16.loom",
+        "motifs/f16_f16.loom",
+        "motifs/bf16_f16.loom",
+        "motifs/f32_f16.loom",
+        "motifs/dequant_1bit.loom",
+        "motifs/dequant_prism.loom"
+      ],
+      "primary_sources": [
+        "ops/mul_mat_f32_f32_decode.loom"
+      ],
+      "sources": [
+        "ops/mul_mat_f32_f32_decode.loom",
+        "motifs/dequant.loom",
+        "motifs/q4_k_f16.loom",
+        "motifs/q6_k_f16.loom",
+        "motifs/q8_0_f16.loom",
+        "motifs/q8_1_f16.loom",
+        "motifs/f16_f16.loom",
+        "motifs/bf16_f16.loom",
+        "motifs/f32_f16.loom",
+        "motifs/dequant_1bit.loom",
+        "motifs/dequant_prism.loom"
+      ],
+      "symbol": "ggml_mul_mat_f32_f32_decode_wave64",
+      "workload_parameters": [
+        {
+          "name": "token_count",
+          "type": "index"
+        },
+        {
+          "name": "input_size",
+          "type": "index"
+        },
+        {
+          "name": "output_size",
+          "type": "index"
+        }
+      ]
+    },
+    {
+      "benchmark": "@zaya1_8b_zq8l0b_tg1_018_ggml_mul_mat_f32_f32_decode_wave64",
+      "compile_parameters": {
+        "ggml.mul_mat_f32_f32_decode.output_capacity": "128",
+        "ggml.mul_mat_f32_f32_decode.token_capacity": "1",
+        "ggml.mul_mat_f32_f32_decode.weight_format": "30"
+      },
+      "corpus_dir": "kernel-corpus/kernels/loom-libs",
+      "count": 80,
+      "integer_parameters": {
+        "input_size": 128,
+        "output_size": 128,
+        "token_count": 1
+      },
+      "kernel": "loom_libs:ggml_mul_mat_f32_f32_decode_wave64",
+      "library_sources": [
+        "motifs/dequant.loom",
+        "motifs/q4_k_f16.loom",
+        "motifs/q6_k_f16.loom",
+        "motifs/q8_0_f16.loom",
+        "motifs/q8_1_f16.loom",
+        "motifs/f16_f16.loom",
+        "motifs/bf16_f16.loom",
+        "motifs/f32_f16.loom",
+        "motifs/dequant_1bit.loom",
+        "motifs/dequant_prism.loom"
+      ],
+      "primary_sources": [
+        "ops/mul_mat_f32_f32_decode.loom"
+      ],
+      "sources": [
+        "ops/mul_mat_f32_f32_decode.loom",
+        "motifs/dequant.loom",
+        "motifs/q4_k_f16.loom",
+        "motifs/q6_k_f16.loom",
+        "motifs/q8_0_f16.loom",
+        "motifs/q8_1_f16.loom",
+        "motifs/f16_f16.loom",
+        "motifs/bf16_f16.loom",
+        "motifs/f32_f16.loom",
+        "motifs/dequant_1bit.loom",
+        "motifs/dequant_prism.loom"
+      ],
+      "symbol": "ggml_mul_mat_f32_f32_decode_wave64",
+      "workload_parameters": [
+        {
+          "name": "token_count",
+          "type": "index"
+        },
+        {
+          "name": "input_size",
+          "type": "index"
+        },
+        {
+          "name": "output_size",
+          "type": "index"
+        }
+      ]
+    },
+    {
+      "benchmark": "@zaya1_8b_zq8l0b_tg1_019_ggml_mul_mat_f32_f32_decode_wave64",
+      "compile_parameters": {
+        "ggml.mul_mat_f32_f32_decode.output_capacity": "128",
+        "ggml.mul_mat_f32_f32_decode.token_capacity": "1",
+        "ggml.mul_mat_f32_f32_decode.weight_format": "30"
+      },
+      "corpus_dir": "kernel-corpus/kernels/loom-libs",
+      "count": 80,
+      "integer_parameters": {
+        "input_size": 128,
+        "output_size": 128,
+        "token_count": 1
+      },
+      "kernel": "loom_libs:ggml_mul_mat_f32_f32_decode_wave64",
+      "library_sources": [
+        "motifs/dequant.loom",
+        "motifs/q4_k_f16.loom",
+        "motifs/q6_k_f16.loom",
+        "motifs/q8_0_f16.loom",
+        "motifs/q8_1_f16.loom",
+        "motifs/f16_f16.loom",
+        "motifs/bf16_f16.loom",
+        "motifs/f32_f16.loom",
+        "motifs/dequant_1bit.loom",
+        "motifs/dequant_prism.loom"
+      ],
+      "primary_sources": [
+        "ops/mul_mat_f32_f32_decode.loom"
+      ],
+      "sources": [
+        "ops/mul_mat_f32_f32_decode.loom",
+        "motifs/dequant.loom",
+        "motifs/q4_k_f16.loom",
+        "motifs/q6_k_f16.loom",
+        "motifs/q8_0_f16.loom",
+        "motifs/q8_1_f16.loom",
+        "motifs/f16_f16.loom",
+        "motifs/bf16_f16.loom",
+        "motifs/f32_f16.loom",
+        "motifs/dequant_1bit.loom",
+        "motifs/dequant_prism.loom"
+      ],
+      "symbol": "ggml_mul_mat_f32_f32_decode_wave64",
+      "workload_parameters": [
+        {
+          "name": "token_count",
+          "type": "index"
+        },
+        {
+          "name": "input_size",
+          "type": "index"
+        },
+        {
+          "name": "output_size",
+          "type": "index"
+        }
+      ]
+    },
+    {
+      "benchmark": "@zaya1_8b_zq8l0b_tg1_020_ggml_mul_mat_f32_f32_decode_wave64",
+      "compile_parameters": {
+        "ggml.mul_mat_f32_f32_decode.output_capacity": "128",
+        "ggml.mul_mat_f32_f32_decode.token_capacity": "1",
+        "ggml.mul_mat_f32_f32_decode.weight_format": "30"
+      },
+      "corpus_dir": "kernel-corpus/kernels/loom-libs",
+      "count": 80,
+      "integer_parameters": {
+        "input_size": 128,
+        "output_size": 128,
+        "token_count": 1
+      },
+      "kernel": "loom_libs:ggml_mul_mat_f32_f32_decode_wave64",
+      "library_sources": [
+        "motifs/dequant.loom",
+        "motifs/q4_k_f16.loom",
+        "motifs/q6_k_f16.loom",
+        "motifs/q8_0_f16.loom",
+        "motifs/q8_1_f16.loom",
+        "motifs/f16_f16.loom",
+        "motifs/bf16_f16.loom",
+        "motifs/f32_f16.loom",
+        "motifs/dequant_1bit.loom",
+        "motifs/dequant_prism.loom"
+      ],
+      "primary_sources": [
+        "ops/mul_mat_f32_f32_decode.loom"
+      ],
+      "sources": [
+        "ops/mul_mat_f32_f32_decode.loom",
+        "motifs/dequant.loom",
+        "motifs/q4_k_f16.loom",
+        "motifs/q6_k_f16.loom",
+        "motifs/q8_0_f16.loom",
+        "motifs/q8_1_f16.loom",
+        "motifs/f16_f16.loom",
+        "motifs/bf16_f16.loom",
+        "motifs/f32_f16.loom",
+        "motifs/dequant_1bit.loom",
+        "motifs/dequant_prism.loom"
+      ],
+      "symbol": "ggml_mul_mat_f32_f32_decode_wave64",
+      "workload_parameters": [
+        {
+          "name": "token_count",
+          "type": "index"
+        },
+        {
+          "name": "input_size",
+          "type": "index"
+        },
+        {
+          "name": "output_size",
+          "type": "index"
+        }
+      ]
+    },
+    {
+      "benchmark": "@zaya1_8b_zq8l0b_tg1_021_ggml_mul_mat_f32_f32_decode_wave64",
+      "compile_parameters": {
+        "ggml.mul_mat_f32_f32_decode.output_capacity": "128",
+        "ggml.mul_mat_f32_f32_decode.token_capacity": "1",
+        "ggml.mul_mat_f32_f32_decode.weight_format": "30"
+      },
+      "corpus_dir": "kernel-corpus/kernels/loom-libs",
+      "count": 80,
+      "integer_parameters": {
+        "input_size": 128,
+        "output_size": 128,
+        "token_count": 1
+      },
+      "kernel": "loom_libs:ggml_mul_mat_f32_f32_decode_wave64",
+      "library_sources": [
+        "motifs/dequant.loom",
+        "motifs/q4_k_f16.loom",
+        "motifs/q6_k_f16.loom",
+        "motifs/q8_0_f16.loom",
+        "motifs/q8_1_f16.loom",
+        "motifs/f16_f16.loom",
+        "motifs/bf16_f16.loom",
+        "motifs/f32_f16.loom",
+        "motifs/dequant_1bit.loom",
+        "motifs/dequant_prism.loom"
+      ],
+      "primary_sources": [
+        "ops/mul_mat_f32_f32_decode.loom"
+      ],
+      "sources": [
+        "ops/mul_mat_f32_f32_decode.loom",
+        "motifs/dequant.loom",
+        "motifs/q4_k_f16.loom",
+        "motifs/q6_k_f16.loom",
+        "motifs/q8_0_f16.loom",
+        "motifs/q8_1_f16.loom",
+        "motifs/f16_f16.loom",
+        "motifs/bf16_f16.loom",
+        "motifs/f32_f16.loom",
+        "motifs/dequant_1bit.loom",
+        "motifs/dequant_prism.loom"
+      ],
+      "symbol": "ggml_mul_mat_f32_f32_decode_wave64",
+      "workload_parameters": [
+        {
+          "name": "token_count",
+          "type": "index"
+        },
+        {
+          "name": "input_size",
+          "type": "index"
+        },
+        {
+          "name": "output_size",
+          "type": "index"
+        }
+      ]
+    },
+    {
+      "benchmark": "@zaya1_8b_zq8l0b_tg1_022_ggml_mul_mat_f32_f32_decode_wave64",
+      "compile_parameters": {
+        "ggml.mul_mat_f32_f32_decode.output_capacity": "128",
+        "ggml.mul_mat_f32_f32_decode.token_capacity": "1",
+        "ggml.mul_mat_f32_f32_decode.weight_format": "30"
+      },
+      "corpus_dir": "kernel-corpus/kernels/loom-libs",
+      "count": 80,
+      "integer_parameters": {
+        "input_size": 128,
+        "output_size": 128,
+        "token_count": 1
+      },
+      "kernel": "loom_libs:ggml_mul_mat_f32_f32_decode_wave64",
+      "library_sources": [
+        "motifs/dequant.loom",
+        "motifs/q4_k_f16.loom",
+        "motifs/q6_k_f16.loom",
+        "motifs/q8_0_f16.loom",
+        "motifs/q8_1_f16.loom",
+        "motifs/f16_f16.loom",
+        "motifs/bf16_f16.loom",
+        "motifs/f32_f16.loom",
+        "motifs/dequant_1bit.loom",
+        "motifs/dequant_prism.loom"
+      ],
+      "primary_sources": [
+        "ops/mul_mat_f32_f32_decode.loom"
+      ],
+      "sources": [
+        "ops/mul_mat_f32_f32_decode.loom",
+        "motifs/dequant.loom",
+        "motifs/q4_k_f16.loom",
+        "motifs/q6_k_f16.loom",
+        "motifs/q8_0_f16.loom",
+        "motifs/q8_1_f16.loom",
+        "motifs/f16_f16.loom",
+        "motifs/bf16_f16.loom",
+        "motifs/f32_f16.loom",
+        "motifs/dequant_1bit.loom",
+        "motifs/dequant_prism.loom"
+      ],
+      "symbol": "ggml_mul_mat_f32_f32_decode_wave64",
+      "workload_parameters": [
+        {
+          "name": "token_count",
+          "type": "index"
+        },
+        {
+          "name": "input_size",
+          "type": "index"
+        },
+        {
+          "name": "output_size",
+          "type": "index"
+        }
+      ]
+    },
+    {
+      "benchmark": "@zaya1_8b_zq8l0b_tg1_023_ggml_mul_mat_f32_f32_decode_wave64",
+      "compile_parameters": {
+        "ggml.mul_mat_f32_f32_decode.output_capacity": "128",
+        "ggml.mul_mat_f32_f32_decode.token_capacity": "1",
+        "ggml.mul_mat_f32_f32_decode.weight_format": "30"
+      },
+      "corpus_dir": "kernel-corpus/kernels/loom-libs",
+      "count": 80,
+      "integer_parameters": {
+        "input_size": 128,
+        "output_size": 128,
+        "token_count": 1
+      },
+      "kernel": "loom_libs:ggml_mul_mat_f32_f32_decode_wave64",
+      "library_sources": [
+        "motifs/dequant.loom",
+        "motifs/q4_k_f16.loom",
+        "motifs/q6_k_f16.loom",
+        "motifs/q8_0_f16.loom",
+        "motifs/q8_1_f16.loom",
+        "motifs/f16_f16.loom",
+        "motifs/bf16_f16.loom",
+        "motifs/f32_f16.loom",
+        "motifs/dequant_1bit.loom",
+        "motifs/dequant_prism.loom"
+      ],
+      "primary_sources": [
+        "ops/mul_mat_f32_f32_decode.loom"
+      ],
+      "sources": [
+        "ops/mul_mat_f32_f32_decode.loom",
+        "motifs/dequant.loom",
+        "motifs/q4_k_f16.loom",
+        "motifs/q6_k_f16.loom",
+        "motifs/q8_0_f16.loom",
+        "motifs/q8_1_f16.loom",
+        "motifs/f16_f16.loom",
+        "motifs/bf16_f16.loom",
+        "motifs/f32_f16.loom",
+        "motifs/dequant_1bit.loom",
+        "motifs/dequant_prism.loom"
+      ],
+      "symbol": "ggml_mul_mat_f32_f32_decode_wave64",
+      "workload_parameters": [
+        {
+          "name": "token_count",
+          "type": "index"
+        },
+        {
+          "name": "input_size",
+          "type": "index"
+        },
+        {
+          "name": "output_size",
+          "type": "index"
+        }
+      ]
+    },
+    {
+      "benchmark": "@zaya1_8b_zq8l0b_tg1_024_ggml_mul_mat_f32_f32_decode_wave64",
+      "compile_parameters": {
+        "ggml.mul_mat_f32_f32_decode.output_capacity": "128",
+        "ggml.mul_mat_f32_f32_decode.token_capacity": "1",
+        "ggml.mul_mat_f32_f32_decode.weight_format": "30"
+      },
+      "corpus_dir": "kernel-corpus/kernels/loom-libs",
+      "count": 80,
+      "integer_parameters": {
+        "input_size": 128,
+        "output_size": 128,
+        "token_count": 1
+      },
+      "kernel": "loom_libs:ggml_mul_mat_f32_f32_decode_wave64",
+      "library_sources": [
+        "motifs/dequant.loom",
+        "motifs/q4_k_f16.loom",
+        "motifs/q6_k_f16.loom",
+        "motifs/q8_0_f16.loom",
+        "motifs/q8_1_f16.loom",
+        "motifs/f16_f16.loom",
+        "motifs/bf16_f16.loom",
+        "motifs/f32_f16.loom",
+        "motifs/dequant_1bit.loom",
+        "motifs/dequant_prism.loom"
+      ],
+      "primary_sources": [
+        "ops/mul_mat_f32_f32_decode.loom"
+      ],
+      "sources": [
+        "ops/mul_mat_f32_f32_decode.loom",
+        "motifs/dequant.loom",
+        "motifs/q4_k_f16.loom",
+        "motifs/q6_k_f16.loom",
+        "motifs/q8_0_f16.loom",
+        "motifs/q8_1_f16.loom",
+        "motifs/f16_f16.loom",
+        "motifs/bf16_f16.loom",
+        "motifs/f32_f16.loom",
+        "motifs/dequant_1bit.loom",
+        "motifs/dequant_prism.loom"
+      ],
+      "symbol": "ggml_mul_mat_f32_f32_decode_wave64",
+      "workload_parameters": [
+        {
+          "name": "token_count",
+          "type": "index"
+        },
+        {
+          "name": "input_size",
+          "type": "index"
+        },
+        {
+          "name": "output_size",
+          "type": "index"
+        }
+      ]
+    },
+    {
+      "benchmark": "@zaya1_8b_zq8l0b_tg1_025_ggml_mul_mat_f32_f32_decode_wave64",
+      "compile_parameters": {
+        "ggml.mul_mat_f32_f32_decode.output_capacity": "128",
+        "ggml.mul_mat_f32_f32_decode.token_capacity": "1",
+        "ggml.mul_mat_f32_f32_decode.weight_format": "30"
+      },
+      "corpus_dir": "kernel-corpus/kernels/loom-libs",
+      "count": 80,
+      "integer_parameters": {
+        "input_size": 128,
+        "output_size": 128,
+        "token_count": 1
+      },
+      "kernel": "loom_libs:ggml_mul_mat_f32_f32_decode_wave64",
+      "library_sources": [
+        "motifs/dequant.loom",
+        "motifs/q4_k_f16.loom",
+        "motifs/q6_k_f16.loom",
+        "motifs/q8_0_f16.loom",
+        "motifs/q8_1_f16.loom",
+        "motifs/f16_f16.loom",
+        "motifs/bf16_f16.loom",
+        "motifs/f32_f16.loom",
+        "motifs/dequant_1bit.loom",
+        "motifs/dequant_prism.loom"
+      ],
+      "primary_sources": [
+        "ops/mul_mat_f32_f32_decode.loom"
+      ],
+      "sources": [
+        "ops/mul_mat_f32_f32_decode.loom",
+        "motifs/dequant.loom",
+        "motifs/q4_k_f16.loom",
+        "motifs/q6_k_f16.loom",
+        "motifs/q8_0_f16.loom",
+        "motifs/q8_1_f16.loom",
+        "motifs/f16_f16.loom",
+        "motifs/bf16_f16.loom",
+        "motifs/f32_f16.loom",
+        "motifs/dequant_1bit.loom",
+        "motifs/dequant_prism.loom"
+      ],
+      "symbol": "ggml_mul_mat_f32_f32_decode_wave64",
+      "workload_parameters": [
+        {
+          "name": "token_count",
+          "type": "index"
+        },
+        {
+          "name": "input_size",
+          "type": "index"
+        },
+        {
+          "name": "output_size",
+          "type": "index"
+        }
+      ]
+    },
+    {
+      "benchmark": "@zaya1_8b_zq8l0b_tg1_026_ggml_mul_mat_f32_f32_decode_wave64",
+      "compile_parameters": {
+        "ggml.mul_mat_f32_f32_decode.output_capacity": "128",
+        "ggml.mul_mat_f32_f32_decode.token_capacity": "1",
+        "ggml.mul_mat_f32_f32_decode.weight_format": "30"
+      },
+      "corpus_dir": "kernel-corpus/kernels/loom-libs",
+      "count": 80,
+      "integer_parameters": {
+        "input_size": 128,
+        "output_size": 128,
+        "token_count": 1
+      },
+      "kernel": "loom_libs:ggml_mul_mat_f32_f32_decode_wave64",
+      "library_sources": [
+        "motifs/dequant.loom",
+        "motifs/q4_k_f16.loom",
+        "motifs/q6_k_f16.loom",
+        "motifs/q8_0_f16.loom",
+        "motifs/q8_1_f16.loom",
+        "motifs/f16_f16.loom",
+        "motifs/bf16_f16.loom",
+        "motifs/f32_f16.loom",
+        "motifs/dequant_1bit.loom",
+        "motifs/dequant_prism.loom"
+      ],
+      "primary_sources": [
+        "ops/mul_mat_f32_f32_decode.loom"
+      ],
+      "sources": [
+        "ops/mul_mat_f32_f32_decode.loom",
+        "motifs/dequant.loom",
+        "motifs/q4_k_f16.loom",
+        "motifs/q6_k_f16.loom",
+        "motifs/q8_0_f16.loom",
+        "motifs/q8_1_f16.loom",
+        "motifs/f16_f16.loom",
+        "motifs/bf16_f16.loom",
+        "motifs/f32_f16.loom",
+        "motifs/dequant_1bit.loom",
+        "motifs/dequant_prism.loom"
+      ],
+      "symbol": "ggml_mul_mat_f32_f32_decode_wave64",
+      "workload_parameters": [
+        {
+          "name": "token_count",
+          "type": "index"
+        },
+        {
+          "name": "input_size",
+          "type": "index"
+        },
+        {
+          "name": "output_size",
+          "type": "index"
+        }
+      ]
+    },
+    {
+      "benchmark": "@zaya1_8b_zq8l0b_tg1_027_ggml_binary_f32",
+      "compile_parameters": {
+        "ggml.binary_f32.ne0": "128",
+        "ggml.binary_f32.ne1": "1",
+        "ggml.binary_f32.ne2": "10",
+        "ggml.binary_f32.op": "0",
+        "ggml.binary_f32.src0_span": "1280",
+        "ggml.binary_f32.src0_stride1": "128",
+        "ggml.binary_f32.src0_stride2": "128",
+        "ggml.binary_f32.src0_stride3": "1280",
+        "ggml.binary_f32.src1_span": "1280",
+        "ggml.binary_f32.src1_stride1": "128",
+        "ggml.binary_f32.src1_stride2": "128",
+        "ggml.binary_f32.src1_stride3": "1280"
+      },
+      "corpus_dir": "kernel-corpus/kernels/loom-libs",
+      "count": 40,
+      "integer_parameters": {
+        "element_count": 1280
+      },
+      "kernel": "loom_libs:ggml_binary_f32",
+      "library_sources": [
+        "motifs/elementwise/binary_apply.loom"
+      ],
+      "primary_sources": [
+        "ops/binary_f32.loom"
+      ],
+      "sources": [
+        "ops/binary_f32.loom",
+        "motifs/elementwise/binary_apply.loom"
+      ],
+      "symbol": "ggml_binary_f32",
+      "workload_parameters": [
+        {
+          "name": "element_count",
+          "type": "index"
+        }
+      ]
+    },
+    {
+      "benchmark": "@zaya1_8b_zq8l0b_tg1_028_ggml_binary_f32",
+      "compile_parameters": {
+        "ggml.binary_f32.ne0": "1280",
+        "ggml.binary_f32.ne1": "1",
+        "ggml.binary_f32.ne2": "1",
+        "ggml.binary_f32.op": "0",
+        "ggml.binary_f32.src0_span": "1280",
+        "ggml.binary_f32.src0_stride1": "1280",
+        "ggml.binary_f32.src0_stride2": "1280",
+        "ggml.binary_f32.src0_stride3": "1280",
+        "ggml.binary_f32.src1_span": "1280",
+        "ggml.binary_f32.src1_stride1": "1280",
+        "ggml.binary_f32.src1_stride2": "1280",
+        "ggml.binary_f32.src1_stride3": "1280"
+      },
+      "corpus_dir": "kernel-corpus/kernels/loom-libs",
+      "count": 40,
+      "integer_parameters": {
+        "element_count": 1280
+      },
+      "kernel": "loom_libs:ggml_binary_f32",
+      "library_sources": [
+        "motifs/elementwise/binary_apply.loom"
+      ],
+      "primary_sources": [
+        "ops/binary_f32.loom"
+      ],
+      "sources": [
+        "ops/binary_f32.loom",
+        "motifs/elementwise/binary_apply.loom"
+      ],
+      "symbol": "ggml_binary_f32",
+      "workload_parameters": [
+        {
+          "name": "element_count",
+          "type": "index"
+        }
+      ]
+    },
+    {
+      "benchmark": "@zaya1_8b_zq8l0b_tg1_029_ggml_zaya_cca_qk_norm_decode_f32",
+      "compile_parameters": {
+        "ggml.zaya_cca_qk_norm.gqa": "4",
+        "ggml.zaya_cca_qk_norm.head_dim": "128",
+        "ggml.zaya_cca_qk_norm.n_head": "8",
+        "ggml.zaya_cca_qk_norm.n_head_kv": "2",
+        "ggml.zaya_cca_qk_norm.rms_epsilon": "1.00000002e-24"
+      },
+      "corpus_dir": "kernel-corpus/kernels/loom-libs",
+      "count": 40,
+      "integer_parameters": {},
+      "kernel": "loom_libs:ggml_zaya_cca_qk_norm_decode_f32",
+      "library_sources": [],
+      "primary_sources": [
+        "ops/zaya_cca_qk_norm_decode_f32.loom"
+      ],
+      "sources": [
+        "ops/zaya_cca_qk_norm_decode_f32.loom"
+      ],
+      "symbol": "ggml_zaya_cca_qk_norm_decode_f32",
+      "workload_parameters": []
+    },
+    {
+      "benchmark": "@zaya1_8b_zq8l0b_tg1_030_ggml_rope_f32",
+      "compile_parameters": {
+        "ggml.rope_f32.head_count": "8",
+        "ggml.rope_f32.head_size": "128",
+        "ggml.rope_f32.input_span": "1024",
+        "ggml.rope_f32.input_stride1": "128",
+        "ggml.rope_f32.input_stride2": "1024",
+        "ggml.rope_f32.mode": "2",
+        "ggml.rope_f32.mscale": "1",
+        "ggml.rope_f32.n_dims": "64",
+        "ggml.rope_f32.section_dims": "1",
+        "ggml.rope_f32.section_h3": "0",
+        "ggml.rope_f32.section_stride": "1",
+        "ggml.rope_f32.section_t3": "0",
+        "ggml.rope_f32.section_w3": "0",
+        "ggml.rope_f32.token_base": "0",
+        "ggml.rope_f32.token_capacity": "1"
+      },
+      "corpus_dir": "kernel-corpus/kernels/loom-libs",
+      "count": 40,
+      "integer_parameters": {
+        "token_count": 1
+      },
+      "kernel": "loom_libs:ggml_rope_f32",
+      "library_sources": [
+        "motifs/rope_f32.loom"
+      ],
+      "primary_sources": [
+        "ops/rope_f32.loom"
+      ],
+      "sources": [
+        "ops/rope_f32.loom",
+        "motifs/rope_f32.loom"
+      ],
+      "symbol": "ggml_rope_f32",
+      "workload_parameters": [
+        {
+          "name": "token_count",
+          "type": "index"
+        }
+      ]
+    },
+    {
+      "benchmark": "@zaya1_8b_zq8l0b_tg1_031_ggml_concat_dim0_f32",
+      "compile_parameters": {
+        "ggml.concat_dim0_f32.lhs_width": "128",
+        "ggml.concat_dim0_f32.rhs_width": "128",
+        "ggml.concat_dim0_f32.row_count": "1"
+      },
+      "corpus_dir": "kernel-corpus/kernels/loom-libs",
+      "count": 40,
+      "integer_parameters": {},
+      "kernel": "loom_libs:ggml_concat_dim0_f32",
+      "library_sources": [],
+      "primary_sources": [
+        "ops/copy_f32.loom"
+      ],
+      "sources": [
+        "ops/copy_f32.loom"
+      ],
+      "symbol": "ggml_concat_dim0_f32",
+      "workload_parameters": []
+    },
+    {
+      "benchmark": "@zaya1_8b_zq8l0b_tg1_032_ggml_rope_set_rows_f32",
+      "compile_parameters": {
+        "ggml.rope_set_rows_f32.head_count": "2",
+        "ggml.rope_set_rows_f32.head_size": "128",
+        "ggml.rope_set_rows_f32.input_span": "256",
+        "ggml.rope_set_rows_f32.input_stride1": "128",
+        "ggml.rope_set_rows_f32.input_stride2": "256",
+        "ggml.rope_set_rows_f32.mode": "2",
+        "ggml.rope_set_rows_f32.mscale": "1",
+        "ggml.rope_set_rows_f32.n_dims": "64",
+        "ggml.rope_set_rows_f32.output_format": "16",
+        "ggml.rope_set_rows_f32.section_dims": "1",
+        "ggml.rope_set_rows_f32.section_h3": "0",
+        "ggml.rope_set_rows_f32.section_stride": "1",
+        "ggml.rope_set_rows_f32.section_t3": "0",
+        "ggml.rope_set_rows_f32.section_w3": "0",
+        "ggml.rope_set_rows_f32.token_base": "0",
+        "ggml.rope_set_rows_f32.token_capacity": "1"
+      },
+      "corpus_dir": "kernel-corpus/kernels/loom-libs",
+      "count": 40,
+      "integer_parameters": {
+        "cache_row_count": 256,
+        "token_count": 1
+      },
+      "kernel": "loom_libs:ggml_rope_set_rows_f32",
+      "library_sources": [
+        "motifs/rope_f32.loom"
+      ],
+      "primary_sources": [
+        "ops/rope_set_rows_f32.loom"
+      ],
+      "sources": [
+        "ops/rope_set_rows_f32.loom",
+        "motifs/rope_f32.loom"
+      ],
+      "symbol": "ggml_rope_set_rows_f32",
+      "workload_parameters": [
+        {
+          "name": "token_count",
+          "type": "index"
+        },
+        {
+          "name": "cache_row_count",
+          "type": "index"
+        }
+      ]
+    },
+    {
+      "benchmark": "@zaya1_8b_zq8l0b_tg1_033_ggml_set_rows",
+      "compile_parameters": {
+        "ggml.set_rows.hidden_capacity": "256",
+        "ggml.set_rows.input_format": "32",
+        "ggml.set_rows.input_stride": "256",
+        "ggml.set_rows.output_format": "16",
+        "ggml.set_rows.output_stride": "0",
+        "ggml.set_rows.token_capacity": "1"
+      },
+      "corpus_dir": "kernel-corpus/kernels/loom-libs",
+      "count": 40,
+      "integer_parameters": {
+        "cache_row_count": 256,
+        "hidden_size": 256,
+        "token_count": 1
+      },
+      "kernel": "loom_libs:ggml_set_rows",
+      "library_sources": [],
+      "primary_sources": [
+        "ops/set_rows.loom"
+      ],
+      "sources": [
+        "ops/set_rows.loom"
+      ],
+      "symbol": "ggml_set_rows",
+      "workload_parameters": [
+        {
+          "name": "token_count",
+          "type": "index"
+        },
+        {
+          "name": "cache_row_count",
+          "type": "index"
+        },
+        {
+          "name": "hidden_size",
+          "type": "index"
+        }
+      ]
+    },
+    {
+      "benchmark": "@zaya1_8b_zq8l0b_tg1_034_ggml_flash_attention_decode_split_f32_f16_wmma_next_q8",
+      "compile_parameters": {
+        "ggml.flash_attention.attention_scale": "0.0883883461",
+        "ggml.flash_attention.decode.key_value_token_capacity": "256",
+        "ggml.flash_attention.key_value_head_count": "2",
+        "ggml.flash_attention.qk_head_size": "128",
+        "ggml.flash_attention.query_head_count": "8",
+        "ggml.flash_attention.value_head_size": "128"
+      },
+      "corpus_dir": "kernel-corpus/kernels/loom-libs",
+      "count": 40,
+      "integer_parameters": {
+        "key_value_token_count": 256
+      },
+      "kernel": "loom_libs:ggml_flash_attention_decode_split_f32_f16_wmma_next_q8",
+      "library_sources": [
+        "motifs/quantize_q8_1_x4.loom"
+      ],
+      "primary_sources": [
+        "ops/flash_attention_decode_split_f32_f16_wmma.loom"
+      ],
+      "sources": [
+        "ops/flash_attention_decode_split_f32_f16_wmma.loom",
+        "motifs/quantize_q8_1_x4.loom"
+      ],
+      "symbol": "ggml_flash_attention_decode_split_f32_f16_wmma_next_q8",
+      "workload_parameters": [
+        {
+          "name": "key_value_token_count",
+          "type": "index"
+        }
+      ]
+    },
+    {
+      "benchmark": "@zaya1_8b_zq8l0b_tg1_035_ggml_mul_mat_add_f32_f32_decode_wave64",
+      "compile_parameters": {
+        "ggml.mul_mat_f32_f32_decode.output_capacity": "2048",
+        "ggml.mul_mat_f32_f32_decode.token_capacity": "1",
+        "ggml.mul_mat_f32_f32_decode.weight_format": "30"
+      },
+      "corpus_dir": "kernel-corpus/kernels/loom-libs",
+      "count": 40,
+      "integer_parameters": {
+        "input_size": 1024,
+        "output_size": 2048,
+        "token_count": 1
+      },
+      "kernel": "loom_libs:ggml_mul_mat_add_f32_f32_decode_wave64",
+      "library_sources": [
+        "ops/mul_mat_f32_f32_decode.loom",
+        "motifs/dequant.loom",
+        "motifs/q4_k_f16.loom",
+        "motifs/q6_k_f16.loom",
+        "motifs/q8_0_f16.loom",
+        "motifs/q8_1_f16.loom",
+        "motifs/f16_f16.loom",
+        "motifs/bf16_f16.loom",
+        "motifs/f32_f16.loom",
+        "motifs/dequant_1bit.loom",
+        "motifs/dequant_prism.loom"
+      ],
+      "primary_sources": [
+        "ops/mul_mat_add_f32_f32_decode.loom"
+      ],
+      "sources": [
+        "ops/mul_mat_add_f32_f32_decode.loom",
+        "ops/mul_mat_f32_f32_decode.loom",
+        "motifs/dequant.loom",
+        "motifs/q4_k_f16.loom",
+        "motifs/q6_k_f16.loom",
+        "motifs/q8_0_f16.loom",
+        "motifs/q8_1_f16.loom",
+        "motifs/f16_f16.loom",
+        "motifs/bf16_f16.loom",
+        "motifs/f32_f16.loom",
+        "motifs/dequant_1bit.loom",
+        "motifs/dequant_prism.loom"
+      ],
+      "symbol": "ggml_mul_mat_add_f32_f32_decode_wave64",
+      "workload_parameters": [
+        {
+          "name": "token_count",
+          "type": "index"
+        },
+        {
+          "name": "input_size",
+          "type": "index"
+        },
+        {
+          "name": "output_size",
+          "type": "index"
+        }
+      ]
+    },
+    {
+      "benchmark": "@zaya1_8b_zq8l0b_tg1_036_ggml_res_scale_pair_f32",
+      "compile_parameters": {
+        "ggml.res_scale_pair_f32.has_addend": "1",
+        "ggml.res_scale_pair_f32.has_bias": "0"
+      },
+      "corpus_dir": "kernel-corpus/kernels/loom-libs",
+      "count": 40,
+      "integer_parameters": {
+        "element_count": 2048,
+        "row_count": 1,
+        "row_size": 2048
+      },
+      "kernel": "loom_libs:ggml_res_scale_pair_f32",
+      "library_sources": [],
+      "primary_sources": [
+        "ops/res_scale_pair_f32.loom"
+      ],
+      "sources": [
+        "ops/res_scale_pair_f32.loom"
+      ],
+      "symbol": "ggml_res_scale_pair_f32",
+      "workload_parameters": [
+        {
+          "name": "element_count",
+          "type": "index"
+        },
+        {
+          "name": "row_size",
+          "type": "index"
+        },
+        {
+          "name": "row_count",
+          "type": "index"
+        }
+      ]
+    },
+    {
+      "benchmark": "@zaya1_8b_zq8l0b_tg1_037_ggml_mul_mat_add_f32_f32_decode_wave64",
+      "compile_parameters": {
+        "ggml.mul_mat_f32_f32_decode.output_capacity": "256",
+        "ggml.mul_mat_f32_f32_decode.token_capacity": "1",
+        "ggml.mul_mat_f32_f32_decode.weight_format": "32"
+      },
+      "corpus_dir": "kernel-corpus/kernels/loom-libs",
+      "count": 40,
+      "integer_parameters": {
+        "input_size": 2048,
+        "output_size": 256,
+        "token_count": 1
+      },
+      "kernel": "loom_libs:ggml_mul_mat_add_f32_f32_decode_wave64",
+      "library_sources": [
+        "ops/mul_mat_f32_f32_decode.loom",
+        "motifs/dequant.loom",
+        "motifs/q4_k_f16.loom",
+        "motifs/q6_k_f16.loom",
+        "motifs/q8_0_f16.loom",
+        "motifs/q8_1_f16.loom",
+        "motifs/f16_f16.loom",
+        "motifs/bf16_f16.loom",
+        "motifs/f32_f16.loom",
+        "motifs/dequant_1bit.loom",
+        "motifs/dequant_prism.loom"
+      ],
+      "primary_sources": [
+        "ops/mul_mat_add_f32_f32_decode.loom"
+      ],
+      "sources": [
+        "ops/mul_mat_add_f32_f32_decode.loom",
+        "ops/mul_mat_f32_f32_decode.loom",
+        "motifs/dequant.loom",
+        "motifs/q4_k_f16.loom",
+        "motifs/q6_k_f16.loom",
+        "motifs/q8_0_f16.loom",
+        "motifs/q8_1_f16.loom",
+        "motifs/f16_f16.loom",
+        "motifs/bf16_f16.loom",
+        "motifs/f32_f16.loom",
+        "motifs/dequant_1bit.loom",
+        "motifs/dequant_prism.loom"
+      ],
+      "symbol": "ggml_mul_mat_add_f32_f32_decode_wave64",
+      "workload_parameters": [
+        {
+          "name": "token_count",
+          "type": "index"
+        },
+        {
+          "name": "input_size",
+          "type": "index"
+        },
+        {
+          "name": "output_size",
+          "type": "index"
+        }
+      ]
+    },
+    {
+      "benchmark": "@zaya1_8b_zq8l0b_tg1_038_ggml_binary_f32",
+      "compile_parameters": {
+        "ggml.binary_f32.ne0": "256",
+        "ggml.binary_f32.ne1": "1",
+        "ggml.binary_f32.ne2": "1",
+        "ggml.binary_f32.op": "2",
+        "ggml.binary_f32.src0_span": "256",
+        "ggml.binary_f32.src0_stride1": "256",
+        "ggml.binary_f32.src0_stride2": "256",
+        "ggml.binary_f32.src0_stride3": "256",
+        "ggml.binary_f32.src1_span": "256",
+        "ggml.binary_f32.src1_stride1": "256",
+        "ggml.binary_f32.src1_stride2": "256",
+        "ggml.binary_f32.src1_stride3": "256"
+      },
+      "corpus_dir": "kernel-corpus/kernels/loom-libs",
+      "count": 39,
+      "integer_parameters": {
+        "element_count": 256
+      },
+      "kernel": "loom_libs:ggml_binary_f32",
+      "library_sources": [
+        "motifs/elementwise/binary_apply.loom"
+      ],
+      "primary_sources": [
+        "ops/binary_f32.loom"
+      ],
+      "sources": [
+        "ops/binary_f32.loom",
+        "motifs/elementwise/binary_apply.loom"
+      ],
+      "symbol": "ggml_binary_f32",
+      "workload_parameters": [
+        {
+          "name": "element_count",
+          "type": "index"
+        }
+      ]
+    },
+    {
+      "benchmark": "@zaya1_8b_zq8l0b_tg1_039_ggml_rmsnorm_binary_f32",
+      "compile_parameters": {
+        "ggml.rmsnorm_binary_f32.hidden_size": "256",
+        "ggml.rmsnorm_binary_f32.op": "2",
+        "ggml.rmsnorm_binary_f32.rms_epsilon": "9.99999975e-06"
+      },
+      "corpus_dir": "kernel-corpus/kernels/loom-libs",
+      "count": 40,
+      "integer_parameters": {
+        "token_count": 1
+      },
+      "kernel": "loom_libs:ggml_rmsnorm_binary_f32",
+      "library_sources": [
+        "motifs/rmsnorm_f32.loom",
+        "motifs/elementwise/binary_apply.loom",
+        "motifs/elementwise/unary_apply.loom",
+        "motifs/quantize_q8_1_x4.loom"
+      ],
+      "primary_sources": [
+        "ops/rmsnorm_binary_f32.loom"
+      ],
+      "sources": [
+        "ops/rmsnorm_binary_f32.loom",
+        "motifs/rmsnorm_f32.loom",
+        "motifs/elementwise/binary_apply.loom",
+        "motifs/elementwise/unary_apply.loom",
+        "motifs/quantize_q8_1_x4.loom"
+      ],
+      "symbol": "ggml_rmsnorm_binary_f32",
+      "workload_parameters": [
+        {
+          "name": "token_count",
+          "type": "index"
+        }
+      ]
+    },
+    {
+      "benchmark": "@zaya1_8b_zq8l0b_tg1_040_ggml_mul_mat_add_f32_f32_decode_wave64",
+      "compile_parameters": {
+        "ggml.mul_mat_f32_f32_decode.output_capacity": "256",
+        "ggml.mul_mat_f32_f32_decode.token_capacity": "1",
+        "ggml.mul_mat_f32_f32_decode.weight_format": "30"
+      },
+      "corpus_dir": "kernel-corpus/kernels/loom-libs",
+      "count": 80,
+      "integer_parameters": {
+        "input_size": 256,
+        "output_size": 256,
+        "token_count": 1
+      },
+      "kernel": "loom_libs:ggml_mul_mat_add_f32_f32_decode_wave64",
+      "library_sources": [
+        "ops/mul_mat_f32_f32_decode.loom",
+        "motifs/dequant.loom",
+        "motifs/q4_k_f16.loom",
+        "motifs/q6_k_f16.loom",
+        "motifs/q8_0_f16.loom",
+        "motifs/q8_1_f16.loom",
+        "motifs/f16_f16.loom",
+        "motifs/bf16_f16.loom",
+        "motifs/f32_f16.loom",
+        "motifs/dequant_1bit.loom",
+        "motifs/dequant_prism.loom"
+      ],
+      "primary_sources": [
+        "ops/mul_mat_add_f32_f32_decode.loom"
+      ],
+      "sources": [
+        "ops/mul_mat_add_f32_f32_decode.loom",
+        "ops/mul_mat_f32_f32_decode.loom",
+        "motifs/dequant.loom",
+        "motifs/q4_k_f16.loom",
+        "motifs/q6_k_f16.loom",
+        "motifs/q8_0_f16.loom",
+        "motifs/q8_1_f16.loom",
+        "motifs/f16_f16.loom",
+        "motifs/bf16_f16.loom",
+        "motifs/f32_f16.loom",
+        "motifs/dequant_1bit.loom",
+        "motifs/dequant_prism.loom"
+      ],
+      "symbol": "ggml_mul_mat_add_f32_f32_decode_wave64",
+      "workload_parameters": [
+        {
+          "name": "token_count",
+          "type": "index"
+        },
+        {
+          "name": "input_size",
+          "type": "index"
+        },
+        {
+          "name": "output_size",
+          "type": "index"
+        }
+      ]
+    },
+    {
+      "benchmark": "@zaya1_8b_zq8l0b_tg1_041_ggml_unary_f32",
+      "compile_parameters": {
+        "ggml.unary_f32.op": "13"
+      },
+      "corpus_dir": "kernel-corpus/kernels/loom-libs",
+      "count": 80,
+      "integer_parameters": {
+        "element_count": 256
+      },
+      "kernel": "loom_libs:ggml_unary_f32",
+      "library_sources": [
+        "motifs/elementwise/unary_apply.loom"
+      ],
+      "primary_sources": [
+        "ops/elementwise/unary_f32.loom"
+      ],
+      "sources": [
+        "ops/elementwise/unary_f32.loom",
+        "motifs/elementwise/unary_apply.loom"
+      ],
+      "symbol": "ggml_unary_f32",
+      "workload_parameters": [
+        {
+          "name": "element_count",
+          "type": "index"
+        }
+      ]
+    },
+    {
+      "benchmark": "@zaya1_8b_zq8l0b_tg1_042_ggml_mul_mat_f32_f32_decode_wave64",
+      "compile_parameters": {
+        "ggml.mul_mat_f32_f32_decode.output_capacity": "17",
+        "ggml.mul_mat_f32_f32_decode.token_capacity": "1",
+        "ggml.mul_mat_f32_f32_decode.weight_format": "30"
+      },
+      "corpus_dir": "kernel-corpus/kernels/loom-libs",
+      "count": 40,
+      "integer_parameters": {
+        "input_size": 256,
+        "output_size": 17,
+        "token_count": 1
+      },
+      "kernel": "loom_libs:ggml_mul_mat_f32_f32_decode_wave64",
+      "library_sources": [
+        "motifs/dequant.loom",
+        "motifs/q4_k_f16.loom",
+        "motifs/q6_k_f16.loom",
+        "motifs/q8_0_f16.loom",
+        "motifs/q8_1_f16.loom",
+        "motifs/f16_f16.loom",
+        "motifs/bf16_f16.loom",
+        "motifs/f32_f16.loom",
+        "motifs/dequant_1bit.loom",
+        "motifs/dequant_prism.loom"
+      ],
+      "primary_sources": [
+        "ops/mul_mat_f32_f32_decode.loom"
+      ],
+      "sources": [
+        "ops/mul_mat_f32_f32_decode.loom",
+        "motifs/dequant.loom",
+        "motifs/q4_k_f16.loom",
+        "motifs/q6_k_f16.loom",
+        "motifs/q8_0_f16.loom",
+        "motifs/q8_1_f16.loom",
+        "motifs/f16_f16.loom",
+        "motifs/bf16_f16.loom",
+        "motifs/f32_f16.loom",
+        "motifs/dequant_1bit.loom",
+        "motifs/dequant_prism.loom"
+      ],
+      "symbol": "ggml_mul_mat_f32_f32_decode_wave64",
+      "workload_parameters": [
+        {
+          "name": "token_count",
+          "type": "index"
+        },
+        {
+          "name": "input_size",
+          "type": "index"
+        },
+        {
+          "name": "output_size",
+          "type": "index"
+        }
+      ]
+    },
+    {
+      "benchmark": "@zaya1_8b_zq8l0b_tg1_043_ggml_softmax_rows_f32",
+      "compile_parameters": {
+        "ggml.softmax_rows_f32.scale": "1"
+      },
+      "corpus_dir": "kernel-corpus/kernels/loom-libs",
+      "count": 40,
+      "integer_parameters": {
+        "column_count": 17,
+        "row_count": 1
+      },
+      "kernel": "loom_libs:ggml_softmax_rows_f32",
+      "library_sources": [],
+      "primary_sources": [
+        "ops/small_rows_f32.loom"
+      ],
+      "sources": [
+        "ops/small_rows_f32.loom"
+      ],
+      "symbol": "ggml_softmax_rows_f32",
+      "workload_parameters": [
+        {
+          "name": "column_count",
+          "type": "index"
+        },
+        {
+          "name": "row_count",
+          "type": "index"
+        }
+      ]
+    },
+    {
+      "benchmark": "@zaya1_8b_zq8l0b_tg1_044_ggml_binary_f32",
+      "compile_parameters": {
+        "ggml.binary_f32.ne0": "17",
+        "ggml.binary_f32.ne1": "1",
+        "ggml.binary_f32.ne2": "1",
+        "ggml.binary_f32.op": "0",
+        "ggml.binary_f32.src0_span": "17",
+        "ggml.binary_f32.src0_stride1": "17",
+        "ggml.binary_f32.src0_stride2": "17",
+        "ggml.binary_f32.src0_stride3": "17",
+        "ggml.binary_f32.src1_span": "17",
+        "ggml.binary_f32.src1_stride1": "17",
+        "ggml.binary_f32.src1_stride2": "17",
+        "ggml.binary_f32.src1_stride3": "17"
+      },
+      "corpus_dir": "kernel-corpus/kernels/loom-libs",
+      "count": 40,
+      "integer_parameters": {
+        "element_count": 17
+      },
+      "kernel": "loom_libs:ggml_binary_f32",
+      "library_sources": [
+        "motifs/elementwise/binary_apply.loom"
+      ],
+      "primary_sources": [
+        "ops/binary_f32.loom"
+      ],
+      "sources": [
+        "ops/binary_f32.loom",
+        "motifs/elementwise/binary_apply.loom"
+      ],
+      "symbol": "ggml_binary_f32",
+      "workload_parameters": [
+        {
+          "name": "element_count",
+          "type": "index"
+        }
+      ]
+    },
+    {
+      "benchmark": "@zaya1_8b_zq8l0b_tg1_045_ggml_copy_f32",
+      "compile_parameters": {},
+      "corpus_dir": "kernel-corpus/kernels/loom-libs",
+      "count": 80,
+      "integer_parameters": {
+        "element_count": 16
+      },
+      "kernel": "loom_libs:ggml_copy_f32",
+      "library_sources": [],
+      "primary_sources": [
+        "ops/copy_f32.loom"
+      ],
+      "sources": [
+        "ops/copy_f32.loom"
+      ],
+      "symbol": "ggml_copy_f32",
+      "workload_parameters": [
+        {
+          "name": "element_count",
+          "type": "index"
+        }
+      ]
+    },
+    {
+      "benchmark": "@zaya1_8b_zq8l0b_tg1_046_ggml_binary_f32",
+      "compile_parameters": {
+        "ggml.binary_f32.ne0": "16",
+        "ggml.binary_f32.ne1": "1",
+        "ggml.binary_f32.ne2": "1",
+        "ggml.binary_f32.op": "0",
+        "ggml.binary_f32.src0_span": "16",
+        "ggml.binary_f32.src0_stride1": "16",
+        "ggml.binary_f32.src0_stride2": "16",
+        "ggml.binary_f32.src0_stride3": "16",
+        "ggml.binary_f32.src1_span": "16",
+        "ggml.binary_f32.src1_stride1": "16",
+        "ggml.binary_f32.src1_stride2": "16",
+        "ggml.binary_f32.src1_stride3": "16"
+      },
+      "corpus_dir": "kernel-corpus/kernels/loom-libs",
+      "count": 40,
+      "integer_parameters": {
+        "element_count": 16
+      },
+      "kernel": "loom_libs:ggml_binary_f32",
+      "library_sources": [
+        "motifs/elementwise/binary_apply.loom"
+      ],
+      "primary_sources": [
+        "ops/binary_f32.loom"
+      ],
+      "sources": [
+        "ops/binary_f32.loom",
+        "motifs/elementwise/binary_apply.loom"
+      ],
+      "symbol": "ggml_binary_f32",
+      "workload_parameters": [
+        {
+          "name": "element_count",
+          "type": "index"
+        }
+      ]
+    },
+    {
+      "benchmark": "@zaya1_8b_zq8l0b_tg1_047_ggml_argsort_rows_f32",
+      "compile_parameters": {},
+      "corpus_dir": "kernel-corpus/kernels/loom-libs",
+      "count": 80,
+      "integer_parameters": {
+        "column_count": 16,
+        "descending": 1,
+        "row_count": 1
+      },
+      "kernel": "loom_libs:ggml_argsort_rows_f32",
+      "library_sources": [],
+      "primary_sources": [
+        "ops/small_rows_f32.loom"
+      ],
+      "sources": [
+        "ops/small_rows_f32.loom"
+      ],
+      "symbol": "ggml_argsort_rows_f32",
+      "workload_parameters": [
+        {
+          "name": "column_count",
+          "type": "index"
+        },
+        {
+          "name": "row_count",
+          "type": "index"
+        },
+        {
+          "name": "descending",
+          "type": "index"
+        }
+      ]
+    },
+    {
+      "benchmark": "@zaya1_8b_zq8l0b_tg1_048_ggml_get_rows_small_f32",
+      "compile_parameters": {},
+      "corpus_dir": "kernel-corpus/kernels/loom-libs",
+      "count": 80,
+      "integer_parameters": {
+        "batch_count": 1,
+        "id_count": 1,
+        "id_stride": 16,
+        "source_rows": 16,
+        "width": 1
+      },
+      "kernel": "loom_libs:ggml_get_rows_small_f32",
+      "library_sources": [],
+      "primary_sources": [
+        "ops/small_rows_f32.loom"
+      ],
+      "sources": [
+        "ops/small_rows_f32.loom"
+      ],
+      "symbol": "ggml_get_rows_small_f32",
+      "workload_parameters": [
+        {
+          "name": "width",
+          "type": "index"
+        },
+        {
+          "name": "id_count",
+          "type": "index"
+        },
+        {
+          "name": "batch_count",
+          "type": "index"
+        },
+        {
+          "name": "source_rows",
+          "type": "index"
+        },
+        {
+          "name": "id_stride",
+          "type": "index"
+        }
+      ]
+    },
+    {
+      "benchmark": "@zaya1_8b_zq8l0b_tg1_049_ggml_mul_mat_id_decode_f32_wave64",
+      "compile_parameters": {
+        "ggml.mul_mat_id_decode.output_capacity": "4096",
+        "ggml.mul_mat_id_decode.row_capacity": "1",
+        "ggml.mul_mat_id_decode.weight_format": "30"
+      },
+      "corpus_dir": "kernel-corpus/kernels/loom-libs",
+      "count": 8,
+      "integer_parameters": {
+        "expert_count": 16,
+        "input_rows": 1,
+        "input_size": 2048,
+        "output_size": 4096,
+        "route_stride": 1,
+        "slot_count": 1,
+        "token_count": 1
+      },
+      "kernel": "loom_libs:ggml_mul_mat_id_decode_f32_wave64",
+      "library_sources": [
+        "ops/mul_mat_f32_f32_decode.loom",
+        "motifs/dequant.loom",
+        "motifs/dequant_prism.loom",
+        "motifs/dequant_1bit.loom",
+        "motifs/q4_k_f16.loom",
+        "motifs/q6_k_f16.loom",
+        "motifs/q8_0_f16.loom",
+        "motifs/q8_1_f16.loom",
+        "motifs/f16_f16.loom",
+        "motifs/bf16_f16.loom",
+        "motifs/f32_f16.loom"
+      ],
+      "primary_sources": [
+        "ops/mul_mat_id_decode_f32.loom"
+      ],
+      "sources": [
+        "ops/mul_mat_id_decode_f32.loom",
+        "ops/mul_mat_f32_f32_decode.loom",
+        "motifs/dequant.loom",
+        "motifs/dequant_prism.loom",
+        "motifs/dequant_1bit.loom",
+        "motifs/q4_k_f16.loom",
+        "motifs/q6_k_f16.loom",
+        "motifs/q8_0_f16.loom",
+        "motifs/q8_1_f16.loom",
+        "motifs/f16_f16.loom",
+        "motifs/bf16_f16.loom",
+        "motifs/f32_f16.loom"
+      ],
+      "symbol": "ggml_mul_mat_id_decode_f32_wave64",
+      "workload_parameters": [
+        {
+          "name": "token_count",
+          "type": "index"
+        },
+        {
+          "name": "slot_count",
+          "type": "index"
+        },
+        {
+          "name": "input_rows",
+          "type": "index"
+        },
+        {
+          "name": "input_size",
+          "type": "index"
+        },
+        {
+          "name": "output_size",
+          "type": "index"
+        },
+        {
+          "name": "expert_count",
+          "type": "index"
+        },
+        {
+          "name": "route_stride",
+          "type": "index"
+        }
+      ]
+    },
+    {
+      "benchmark": "@zaya1_8b_zq8l0b_tg1_050_ggml_binary_f32",
+      "compile_parameters": {
+        "ggml.binary_f32.ne0": "2048",
+        "ggml.binary_f32.ne1": "1",
+        "ggml.binary_f32.ne2": "1",
+        "ggml.binary_f32.op": "4",
+        "ggml.binary_f32.src0_span": "2048",
+        "ggml.binary_f32.src0_stride1": "4096",
+        "ggml.binary_f32.src0_stride2": "4096",
+        "ggml.binary_f32.src0_stride3": "4096",
+        "ggml.binary_f32.src1_span": "2048",
+        "ggml.binary_f32.src1_stride1": "4096",
+        "ggml.binary_f32.src1_stride2": "4096",
+        "ggml.binary_f32.src1_stride3": "4096"
+      },
+      "corpus_dir": "kernel-corpus/kernels/loom-libs",
+      "count": 40,
+      "integer_parameters": {
+        "element_count": 2048
+      },
+      "kernel": "loom_libs:ggml_binary_f32",
+      "library_sources": [
+        "motifs/elementwise/binary_apply.loom"
+      ],
+      "primary_sources": [
+        "ops/binary_f32.loom"
+      ],
+      "sources": [
+        "ops/binary_f32.loom",
+        "motifs/elementwise/binary_apply.loom"
+      ],
+      "symbol": "ggml_binary_f32",
+      "workload_parameters": [
+        {
+          "name": "element_count",
+          "type": "index"
+        }
+      ]
+    },
+    {
+      "benchmark": "@zaya1_8b_zq8l0b_tg1_051_ggml_mul_mat_id_decode_f32_wave64",
+      "compile_parameters": {
+        "ggml.mul_mat_id_decode.output_capacity": "2048",
+        "ggml.mul_mat_id_decode.row_capacity": "1",
+        "ggml.mul_mat_id_decode.weight_format": "30"
+      },
+      "corpus_dir": "kernel-corpus/kernels/loom-libs",
+      "count": 8,
+      "integer_parameters": {
+        "expert_count": 16,
+        "input_rows": 1,
+        "input_size": 2048,
+        "output_size": 2048,
+        "route_stride": 1,
+        "slot_count": 1,
+        "token_count": 1
+      },
+      "kernel": "loom_libs:ggml_mul_mat_id_decode_f32_wave64",
+      "library_sources": [
+        "ops/mul_mat_f32_f32_decode.loom",
+        "motifs/dequant.loom",
+        "motifs/dequant_prism.loom",
+        "motifs/dequant_1bit.loom",
+        "motifs/q4_k_f16.loom",
+        "motifs/q6_k_f16.loom",
+        "motifs/q8_0_f16.loom",
+        "motifs/q8_1_f16.loom",
+        "motifs/f16_f16.loom",
+        "motifs/bf16_f16.loom",
+        "motifs/f32_f16.loom"
+      ],
+      "primary_sources": [
+        "ops/mul_mat_id_decode_f32.loom"
+      ],
+      "sources": [
+        "ops/mul_mat_id_decode_f32.loom",
+        "ops/mul_mat_f32_f32_decode.loom",
+        "motifs/dequant.loom",
+        "motifs/dequant_prism.loom",
+        "motifs/dequant_1bit.loom",
+        "motifs/q4_k_f16.loom",
+        "motifs/q6_k_f16.loom",
+        "motifs/q8_0_f16.loom",
+        "motifs/q8_1_f16.loom",
+        "motifs/f16_f16.loom",
+        "motifs/bf16_f16.loom",
+        "motifs/f32_f16.loom"
+      ],
+      "symbol": "ggml_mul_mat_id_decode_f32_wave64",
+      "workload_parameters": [
+        {
+          "name": "token_count",
+          "type": "index"
+        },
+        {
+          "name": "slot_count",
+          "type": "index"
+        },
+        {
+          "name": "input_rows",
+          "type": "index"
+        },
+        {
+          "name": "input_size",
+          "type": "index"
+        },
+        {
+          "name": "output_size",
+          "type": "index"
+        },
+        {
+          "name": "expert_count",
+          "type": "index"
+        },
+        {
+          "name": "route_stride",
+          "type": "index"
+        }
+      ]
+    },
+    {
+      "benchmark": "@zaya1_8b_zq8l0b_tg1_052_ggml_binary_bc_f32",
+      "compile_parameters": {
+        "ggml.binary_bc_f32.op": "2",
+        "ggml.binary_bc_f32.src0_broadcast_dim0": "0",
+        "ggml.binary_bc_f32.src0_broadcast_dim1": "0",
+        "ggml.binary_bc_f32.src0_broadcast_dim2": "0",
+        "ggml.binary_bc_f32.src0_broadcast_dim3": "0",
+        "ggml.binary_bc_f32.src1_broadcast_dim0": "1",
+        "ggml.binary_bc_f32.src1_broadcast_dim1": "0",
+        "ggml.binary_bc_f32.src1_broadcast_dim2": "0",
+        "ggml.binary_bc_f32.src1_broadcast_dim3": "0"
+      },
+      "corpus_dir": "kernel-corpus/kernels/loom-libs",
+      "count": 80,
+      "integer_parameters": {
+        "element_count": 2048,
+        "ne0": 2048,
+        "ne1": 1,
+        "ne2": 1,
+        "ne3": 1,
+        "src0_element_count": 2048,
+        "src1_element_count": 1
+      },
+      "kernel": "loom_libs:ggml_binary_bc_f32",
+      "library_sources": [
+        "motifs/elementwise/binary_apply.loom"
+      ],
+      "primary_sources": [
+        "ops/binary_bc_f32.loom"
+      ],
+      "sources": [
+        "ops/binary_bc_f32.loom",
+        "motifs/elementwise/binary_apply.loom"
+      ],
+      "symbol": "ggml_binary_bc_f32",
+      "workload_parameters": [
+        {
+          "name": "element_count",
+          "type": "index"
+        },
+        {
+          "name": "ne0",
+          "type": "index"
+        },
+        {
+          "name": "ne1",
+          "type": "index"
+        },
+        {
+          "name": "ne2",
+          "type": "index"
+        },
+        {
+          "name": "ne3",
+          "type": "index"
+        },
+        {
+          "name": "src0_element_count",
+          "type": "index"
+        },
+        {
+          "name": "src1_element_count",
+          "type": "index"
+        }
+      ]
+    },
+    {
+      "benchmark": "@zaya1_8b_zq8l0b_tg1_053_ggml_copy_f32",
+      "compile_parameters": {},
+      "corpus_dir": "kernel-corpus/kernels/loom-libs",
+      "count": 40,
+      "integer_parameters": {
+        "element_count": 1
+      },
+      "kernel": "loom_libs:ggml_copy_f32",
+      "library_sources": [],
+      "primary_sources": [
+        "ops/copy_f32.loom"
+      ],
+      "sources": [
+        "ops/copy_f32.loom"
+      ],
+      "symbol": "ggml_copy_f32",
+      "workload_parameters": [
+        {
+          "name": "element_count",
+          "type": "index"
+        }
+      ]
+    },
+    {
+      "benchmark": "@zaya1_8b_zq8l0b_tg1_054_ggml_binary_f32",
+      "compile_parameters": {
+        "ggml.binary_f32.ne0": "1",
+        "ggml.binary_f32.ne1": "1",
+        "ggml.binary_f32.ne2": "1",
+        "ggml.binary_f32.op": "1",
+        "ggml.binary_f32.src0_span": "1",
+        "ggml.binary_f32.src0_stride1": "1",
+        "ggml.binary_f32.src0_stride2": "1",
+        "ggml.binary_f32.src0_stride3": "1",
+        "ggml.binary_f32.src1_span": "1",
+        "ggml.binary_f32.src1_stride1": "1",
+        "ggml.binary_f32.src1_stride2": "1",
+        "ggml.binary_f32.src1_stride3": "1"
+      },
+      "corpus_dir": "kernel-corpus/kernels/loom-libs",
+      "count": 40,
+      "integer_parameters": {
+        "element_count": 1
+      },
+      "kernel": "loom_libs:ggml_binary_f32",
+      "library_sources": [
+        "motifs/elementwise/binary_apply.loom"
+      ],
+      "primary_sources": [
+        "ops/binary_f32.loom"
+      ],
+      "sources": [
+        "ops/binary_f32.loom",
+        "motifs/elementwise/binary_apply.loom"
+      ],
+      "symbol": "ggml_binary_f32",
+      "workload_parameters": [
+        {
+          "name": "element_count",
+          "type": "index"
+        }
+      ]
+    },
+    {
+      "benchmark": "@zaya1_8b_zq8l0b_tg1_055_ggml_unary_f32",
+      "compile_parameters": {
+        "ggml.unary_f32.op": "3"
+      },
+      "corpus_dir": "kernel-corpus/kernels/loom-libs",
+      "count": 40,
+      "integer_parameters": {
+        "element_count": 1
+      },
+      "kernel": "loom_libs:ggml_unary_f32",
+      "library_sources": [
+        "motifs/elementwise/unary_apply.loom"
+      ],
+      "primary_sources": [
+        "ops/elementwise/unary_f32.loom"
+      ],
+      "sources": [
+        "ops/elementwise/unary_f32.loom",
+        "motifs/elementwise/unary_apply.loom"
+      ],
+      "symbol": "ggml_unary_f32",
+      "workload_parameters": [
+        {
+          "name": "element_count",
+          "type": "index"
+        }
+      ]
+    },
+    {
+      "benchmark": "@zaya1_8b_zq8l0b_tg1_056_ggml_res_scale_pair_f32",
+      "compile_parameters": {
+        "ggml.res_scale_pair_f32.has_addend": "1",
+        "ggml.res_scale_pair_f32.has_bias": "1"
+      },
+      "corpus_dir": "kernel-corpus/kernels/loom-libs",
+      "count": 40,
+      "integer_parameters": {
+        "element_count": 2048,
+        "row_count": 1,
+        "row_size": 2048
+      },
+      "kernel": "loom_libs:ggml_res_scale_pair_f32",
+      "library_sources": [],
+      "primary_sources": [
+        "ops/res_scale_pair_f32.loom"
+      ],
+      "sources": [
+        "ops/res_scale_pair_f32.loom"
+      ],
+      "symbol": "ggml_res_scale_pair_f32",
+      "workload_parameters": [
+        {
+          "name": "element_count",
+          "type": "index"
+        },
+        {
+          "name": "row_size",
+          "type": "index"
+        },
+        {
+          "name": "row_count",
+          "type": "index"
+        }
+      ]
+    },
+    {
+      "benchmark": "@zaya1_8b_zq8l0b_tg1_057_ggml_binary_f32",
+      "compile_parameters": {
+        "ggml.binary_f32.ne0": "256",
+        "ggml.binary_f32.ne1": "1",
+        "ggml.binary_f32.ne2": "1",
+        "ggml.binary_f32.op": "0",
+        "ggml.binary_f32.src0_span": "256",
+        "ggml.binary_f32.src0_stride1": "256",
+        "ggml.binary_f32.src0_stride2": "256",
+        "ggml.binary_f32.src0_stride3": "256",
+        "ggml.binary_f32.src1_span": "256",
+        "ggml.binary_f32.src1_stride1": "256",
+        "ggml.binary_f32.src1_stride2": "256",
+        "ggml.binary_f32.src1_stride3": "256"
+      },
+      "corpus_dir": "kernel-corpus/kernels/loom-libs",
+      "count": 39,
+      "integer_parameters": {
+        "element_count": 256
+      },
+      "kernel": "loom_libs:ggml_binary_f32",
+      "library_sources": [
+        "motifs/elementwise/binary_apply.loom"
+      ],
+      "primary_sources": [
+        "ops/binary_f32.loom"
+      ],
+      "sources": [
+        "ops/binary_f32.loom",
+        "motifs/elementwise/binary_apply.loom"
+      ],
+      "symbol": "ggml_binary_f32",
+      "workload_parameters": [
+        {
+          "name": "element_count",
+          "type": "index"
+        }
+      ]
+    },
+    {
+      "benchmark": "@zaya1_8b_zq8l0b_tg1_058_ggml_mul_mat_id_decode_f32_wave64",
+      "compile_parameters": {
+        "ggml.mul_mat_id_decode.output_capacity": "4096",
+        "ggml.mul_mat_id_decode.row_capacity": "1",
+        "ggml.mul_mat_id_decode.weight_format": "80"
+      },
+      "corpus_dir": "kernel-corpus/kernels/loom-libs",
+      "count": 32,
+      "integer_parameters": {
+        "expert_count": 16,
+        "input_rows": 1,
+        "input_size": 2048,
+        "output_size": 4096,
+        "route_stride": 1,
+        "slot_count": 1,
+        "token_count": 1
+      },
+      "kernel": "loom_libs:ggml_mul_mat_id_decode_f32_wave64",
+      "library_sources": [
+        "ops/mul_mat_f32_f32_decode.loom",
+        "motifs/dequant.loom",
+        "motifs/dequant_prism.loom",
+        "motifs/dequant_1bit.loom",
+        "motifs/q4_k_f16.loom",
+        "motifs/q6_k_f16.loom",
+        "motifs/q8_0_f16.loom",
+        "motifs/q8_1_f16.loom",
+        "motifs/f16_f16.loom",
+        "motifs/bf16_f16.loom",
+        "motifs/f32_f16.loom"
+      ],
+      "primary_sources": [
+        "ops/mul_mat_id_decode_f32.loom"
+      ],
+      "sources": [
+        "ops/mul_mat_id_decode_f32.loom",
+        "ops/mul_mat_f32_f32_decode.loom",
+        "motifs/dequant.loom",
+        "motifs/dequant_prism.loom",
+        "motifs/dequant_1bit.loom",
+        "motifs/q4_k_f16.loom",
+        "motifs/q6_k_f16.loom",
+        "motifs/q8_0_f16.loom",
+        "motifs/q8_1_f16.loom",
+        "motifs/f16_f16.loom",
+        "motifs/bf16_f16.loom",
+        "motifs/f32_f16.loom"
+      ],
+      "symbol": "ggml_mul_mat_id_decode_f32_wave64",
+      "workload_parameters": [
+        {
+          "name": "token_count",
+          "type": "index"
+        },
+        {
+          "name": "slot_count",
+          "type": "index"
+        },
+        {
+          "name": "input_rows",
+          "type": "index"
+        },
+        {
+          "name": "input_size",
+          "type": "index"
+        },
+        {
+          "name": "output_size",
+          "type": "index"
+        },
+        {
+          "name": "expert_count",
+          "type": "index"
+        },
+        {
+          "name": "route_stride",
+          "type": "index"
+        }
+      ]
+    },
+    {
+      "benchmark": "@zaya1_8b_zq8l0b_tg1_059_ggml_mul_mat_id_decode_f32_wave64",
+      "compile_parameters": {
+        "ggml.mul_mat_id_decode.output_capacity": "2048",
+        "ggml.mul_mat_id_decode.row_capacity": "1",
+        "ggml.mul_mat_id_decode.weight_format": "80"
+      },
+      "corpus_dir": "kernel-corpus/kernels/loom-libs",
+      "count": 32,
+      "integer_parameters": {
+        "expert_count": 16,
+        "input_rows": 1,
+        "input_size": 2048,
+        "output_size": 2048,
+        "route_stride": 1,
+        "slot_count": 1,
+        "token_count": 1
+      },
+      "kernel": "loom_libs:ggml_mul_mat_id_decode_f32_wave64",
+      "library_sources": [
+        "ops/mul_mat_f32_f32_decode.loom",
+        "motifs/dequant.loom",
+        "motifs/dequant_prism.loom",
+        "motifs/dequant_1bit.loom",
+        "motifs/q4_k_f16.loom",
+        "motifs/q6_k_f16.loom",
+        "motifs/q8_0_f16.loom",
+        "motifs/q8_1_f16.loom",
+        "motifs/f16_f16.loom",
+        "motifs/bf16_f16.loom",
+        "motifs/f32_f16.loom"
+      ],
+      "primary_sources": [
+        "ops/mul_mat_id_decode_f32.loom"
+      ],
+      "sources": [
+        "ops/mul_mat_id_decode_f32.loom",
+        "ops/mul_mat_f32_f32_decode.loom",
+        "motifs/dequant.loom",
+        "motifs/dequant_prism.loom",
+        "motifs/dequant_1bit.loom",
+        "motifs/q4_k_f16.loom",
+        "motifs/q6_k_f16.loom",
+        "motifs/q8_0_f16.loom",
+        "motifs/q8_1_f16.loom",
+        "motifs/f16_f16.loom",
+        "motifs/bf16_f16.loom",
+        "motifs/f32_f16.loom"
+      ],
+      "symbol": "ggml_mul_mat_id_decode_f32_wave64",
+      "workload_parameters": [
+        {
+          "name": "token_count",
+          "type": "index"
+        },
+        {
+          "name": "slot_count",
+          "type": "index"
+        },
+        {
+          "name": "input_rows",
+          "type": "index"
+        },
+        {
+          "name": "input_size",
+          "type": "index"
+        },
+        {
+          "name": "output_size",
+          "type": "index"
+        },
+        {
+          "name": "expert_count",
+          "type": "index"
+        },
+        {
+          "name": "route_stride",
+          "type": "index"
+        }
+      ]
+    },
+    {
+      "benchmark": "@zaya1_8b_zq8l0b_tg1_060_ggml_get_rows_rmsnorm_binary_q8_1_x4_f16",
+      "compile_parameters": {
+        "ggml.get_rows_f32.hidden_capacity": "2048",
+        "ggml.get_rows_f32.token_capacity": "1",
+        "ggml.get_rows_f32.weight_format": "32",
+        "ggml.get_rows_rmsnorm.rms_epsilon": "9.99999975e-06"
+      },
+      "corpus_dir": "kernel-corpus/kernels/loom-libs",
+      "count": 1,
+      "integer_parameters": {
+        "hidden_size": 2048,
+        "row_count": 1,
+        "token_count": 1
+      },
+      "kernel": "loom_libs:ggml_get_rows_rmsnorm_binary_q8_1_x4_f16",
+      "library_sources": [
+        "motifs/rows/get_rows_decode.loom",
+        "motifs/dequant.loom",
+        "motifs/normalization/publish_q8.loom",
+        "motifs/quantize_q8_1_x4.loom",
+        "motifs/q4_k_f16.loom",
+        "motifs/q6_k_f16.loom",
+        "motifs/q8_0_f16.loom",
+        "motifs/q8_1_f16.loom",
+        "motifs/f16_f16.loom",
+        "motifs/bf16_f16.loom",
+        "motifs/f32_f16.loom",
+        "motifs/dequant_1bit.loom",
+        "motifs/dequant_prism.loom"
+      ],
+      "primary_sources": [
+        "ops/rows/get_rows_rmsnorm_binary_q8_1_x4_f16.loom"
+      ],
+      "sources": [
+        "ops/rows/get_rows_rmsnorm_binary_q8_1_x4_f16.loom",
+        "motifs/rows/get_rows_decode.loom",
+        "motifs/dequant.loom",
+        "motifs/normalization/publish_q8.loom",
+        "motifs/quantize_q8_1_x4.loom",
+        "motifs/q4_k_f16.loom",
+        "motifs/q6_k_f16.loom",
+        "motifs/q8_0_f16.loom",
+        "motifs/q8_1_f16.loom",
+        "motifs/f16_f16.loom",
+        "motifs/bf16_f16.loom",
+        "motifs/f32_f16.loom",
+        "motifs/dequant_1bit.loom",
+        "motifs/dequant_prism.loom"
+      ],
+      "symbol": "ggml_get_rows_rmsnorm_binary_q8_1_x4_f16",
+      "workload_parameters": [
+        {
+          "name": "token_count",
+          "type": "index"
+        },
+        {
+          "name": "row_count",
+          "type": "index"
+        },
+        {
+          "name": "hidden_size",
+          "type": "index"
+        }
+      ]
+    },
+    {
+      "benchmark": "@zaya1_8b_zq8l0b_tg1_061_ggml_mul_mat_f32_f32_decode_wave64",
+      "compile_parameters": {
+        "ggml.mul_mat_f32_f32_decode.output_capacity": "262147",
+        "ggml.mul_mat_f32_f32_decode.token_capacity": "1",
+        "ggml.mul_mat_f32_f32_decode.weight_format": "30"
+      },
+      "corpus_dir": "kernel-corpus/kernels/loom-libs",
+      "count": 1,
+      "integer_parameters": {
+        "input_size": 2048,
+        "output_size": 262147,
+        "token_count": 1
+      },
+      "kernel": "loom_libs:ggml_mul_mat_f32_f32_decode_wave64",
+      "library_sources": [
+        "motifs/dequant.loom",
+        "motifs/q4_k_f16.loom",
+        "motifs/q6_k_f16.loom",
+        "motifs/q8_0_f16.loom",
+        "motifs/q8_1_f16.loom",
+        "motifs/f16_f16.loom",
+        "motifs/bf16_f16.loom",
+        "motifs/f32_f16.loom",
+        "motifs/dequant_1bit.loom",
+        "motifs/dequant_prism.loom"
+      ],
+      "primary_sources": [
+        "ops/mul_mat_f32_f32_decode.loom"
+      ],
+      "sources": [
+        "ops/mul_mat_f32_f32_decode.loom",
+        "motifs/dequant.loom",
+        "motifs/q4_k_f16.loom",
+        "motifs/q6_k_f16.loom",
+        "motifs/q8_0_f16.loom",
+        "motifs/q8_1_f16.loom",
+        "motifs/f16_f16.loom",
+        "motifs/bf16_f16.loom",
+        "motifs/f32_f16.loom",
+        "motifs/dequant_1bit.loom",
+        "motifs/dequant_prism.loom"
+      ],
+      "symbol": "ggml_mul_mat_f32_f32_decode_wave64",
+      "workload_parameters": [
+        {
+          "name": "token_count",
+          "type": "index"
+        },
+        {
+          "name": "input_size",
+          "type": "index"
+        },
+        {
+          "name": "output_size",
+          "type": "index"
+        }
+      ]
+    },
+    {
+      "benchmark": "@zaya1_8b_zq8l0b_tg1_062_ggml_copy_f32",
+      "compile_parameters": {},
+      "corpus_dir": "kernel-corpus/kernels/loom-libs",
+      "count": 2,
+      "integer_parameters": {
+        "element_count": 262147
+      },
+      "kernel": "loom_libs:ggml_copy_f32",
+      "library_sources": [],
+      "primary_sources": [
+        "ops/copy_f32.loom"
+      ],
+      "sources": [
+        "ops/copy_f32.loom"
+      ],
+      "symbol": "ggml_copy_f32",
+      "workload_parameters": [
+        {
+          "name": "element_count",
+          "type": "index"
+        }
+      ]
+    }
+  ],
+  "generated_count": 63,
+  "kernel_counts": {
+    "loom_libs:ggml_argsort_rows_f32": 80,
+    "loom_libs:ggml_binary_bc_f32": 120,
+    "loom_libs:ggml_binary_f32": 318,
+    "loom_libs:ggml_concat_dim0_f32": 120,
+    "loom_libs:ggml_copy_f32": 482,
+    "loom_libs:ggml_copy_strided_source_f32": 40,
+    "loom_libs:ggml_flash_attention_decode_split_f32_f16_wmma_next_q8": 40,
+    "loom_libs:ggml_get_rows_f32": 80,
+    "loom_libs:ggml_get_rows_rmsnorm_binary_q8_1_x4_f16": 1,
+    "loom_libs:ggml_get_rows_small_f32": 80,
+    "loom_libs:ggml_mul_mat_add_f32_f32_decode_wave64": 160,
+    "loom_libs:ggml_mul_mat_f32_f32_decode_wave64": 1001,
+    "loom_libs:ggml_mul_mat_id_decode_f32_wave64": 80,
+    "loom_libs:ggml_res_scale_pair_f32": 161,
+    "loom_libs:ggml_rmsnorm_binary_f32": 120,
+    "loom_libs:ggml_rope_f32": 40,
+    "loom_libs:ggml_rope_set_rows_f32": 40,
+    "loom_libs:ggml_scale_bias_f32": 80,
+    "loom_libs:ggml_set_rows": 40,
+    "loom_libs:ggml_softmax_rows_f32": 40,
+    "loom_libs:ggml_unary_f32": 120,
+    "loom_libs:ggml_zaya_cca_qk_norm_decode_f32": 40,
+    "loom_libs:llm_ssm_conv_f32": 40
+  },
+  "loom_source": "benchmarks/loom/zaya1_8b_zq8l0b.loom",
+  "model": "zaya1_8b_zq8l0b",
+  "scenario": "tg1",
+  "schema": "ggml-hrx-model-loom-benchmarks-v2"
+}
