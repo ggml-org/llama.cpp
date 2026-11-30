@@ -54,6 +54,11 @@ set_target_properties(ggml-vulkan PROPERTIES
 target_link_libraries(ggml-vulkan PRIVATE Vulkan::Vulkan)
 target_include_directories(ggml-vulkan PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
 
+if (GGML_VULKAN_CODEGEN)
+    target_sources(ggml-vulkan PRIVATE ggml-vulkan-codegen.cpp ggml-vulkan-codegen.h)
+    target_compile_definitions(ggml-vulkan PRIVATE GGML_VULKAN_CODEGEN)
+endif()
+
 if (GGML_VULKAN_CHECK_RESULTS)
     add_compile_definitions(GGML_VULKAN_CHECK_RESULTS)
     # the result-checking path computes a CPU reference graph via
@@ -171,7 +176,7 @@ target_include_directories(ggml-vulkan PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 source_group("Generated Vulkan shaders" FILES ${_ggml_vk_header} ${variants} ${sources})
 
 if (GGML_VULKAN_SHADERC_SHARED)
-    # A shared library exports only ggml_vk_compile_shader, so the Shaderc, glslang and SPIRV-Tools symbols cannot clash with other copies in a static link.
+    # A shared library exports only the compile functions, so the Shaderc, glslang and SPIRV-Tools symbols cannot clash with other copies in a static link.
     add_library(ggml-vulkan-shaderc SHARED ggml-vulkan-shaderc.cpp ${sources})
     target_compile_definitions(ggml-vulkan-shaderc PRIVATE GGML_VK_SHADERC_BUILD PUBLIC GGML_VK_SHADERC_SHARED)
     set_target_properties(ggml-vulkan-shaderc PROPERTIES CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)

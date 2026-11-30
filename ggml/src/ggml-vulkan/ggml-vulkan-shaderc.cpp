@@ -18,13 +18,25 @@
 namespace {
 
 class shader_includer : public shaderc::CompileOptions::IncluderInterface {
+public:
+    shader_includer(const char * epilogue, size_t size) : epilogue(epilogue), epilogue_size(size) {}
+
+private:
+    const char * epilogue;
+    size_t epilogue_size;
+
     struct include_result : shaderc_include_result {
         std::string name;
     };
 
     shaderc_include_result * GetInclude(const char * name, shaderc_include_type, const char *, size_t) override {
         auto * result = new include_result{};
-        result->content = ggml_vk_embedded_shader_source(name, &result->content_length);
+        if (epilogue_size && strcmp(name, "epilogue.glsl") == 0) {
+            result->content = epilogue;
+            result->content_length = epilogue_size;
+        } else {
+            result->content = ggml_vk_embedded_shader_source(name, &result->content_length);
+        }
         if (result->content) {
             result->name = name;
         } else {
@@ -41,7 +53,8 @@ class shader_includer : public shaderc::CompileOptions::IncluderInterface {
     }
 };
 
-std::vector<uint32_t> compile_variant(size_t size, const char * data, std::string & error) {
+std::vector<uint32_t> compile_variant(size_t size, const char * data, std::string & error,
+                                      const char * epilogue = nullptr, size_t epilogue_size = 0, size_t n_slots = 0) {
     // The generator writes a header line followed by one NAME=VALUE macro per line.
     std::istringstream recipe(std::string(data, size));
     std::string name, filename;
@@ -75,7 +88,7 @@ std::vector<uint32_t> compile_variant(size_t size, const char * data, std::strin
 #ifdef GGML_VULKAN_SHADER_DEBUG_INFO
     options.SetGenerateDebugInfo();
 #endif
-    options.SetIncluder(std::make_unique<shader_includer>());
+    options.SetIncluder(std::make_unique<shader_includer>(epilogue, epilogue_size));
     for (std::string line; std::getline(recipe, line);) {
         size_t eq = line.find('=');
         if (eq == std::string::npos || eq == 0) {
@@ -83,6 +96,17 @@ std::vector<uint32_t> compile_variant(size_t size, const char * data, std::strin
             return {};
         }
         options.AddMacroDefinition(line.substr(0, eq), line.substr(eq + 1));
+    }
+
+    std::string fused_source;
+    if (epilogue_size) {
+        options.AddMacroDefinition("EPILOGUE", "1");
+        options.AddMacroDefinition("EPILOGUE_NUM_SLOTS", std::to_string(n_slots));
+        // Catch anchors that would silently discard the generated epilogue.
+        fused_source.assign(source, source_size);
+        fused_source += "\n#ifndef STORE_HOOK_INCLUDED\n#error missing store hook\n#endif\n";
+        source = fused_source.data();
+        source_size = fused_source.size();
     }
 
     auto result = compiler.CompileGlslToSpv(source, source_size, shaderc_compute_shader, filename.c_str(), options);
@@ -129,4 +153,11 @@ const uint32_t * ggml_vk_compile_shader(size_t size, const char * data, size_t *
     }
     *word_count = shader->spirv.size();
     return shader->spirv.data();
+}
+
+void ggml_vk_compile_shader_variant(size_t size, const char * data, const char * epilogue, size_t epilogue_size, size_t n_slots,
+                                    void (*receive)(void *, const uint32_t *, size_t, const char *), void * user) {
+    std::string error;
+    auto spirv = compile_variant(size, data, error, epilogue, epilogue_size, n_slots);
+    receive(user, spirv.data(), spirv.size(), error.empty() ? nullptr : error.c_str());
 }
