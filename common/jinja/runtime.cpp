@@ -952,15 +952,15 @@ value member_expression::execute_impl(context & ctx) const {
                 }
             } else { // value_string
                 const auto * str = cast_val<value_string>(object);
-                const auto len = static_cast<int64_t>(str->val_str.length());
+                const auto len = str->val_str.length();
                 if (index < 0) {
                     // Avoid negating INT64_MIN.
                     const uint64_t distance = static_cast<uint64_t>(-(index + 1)) + 1;
-                    index = distance <= static_cast<uint64_t>(len)
-                        ? len - static_cast<int64_t>(distance)
+                    index = distance <= len
+                        ? static_cast<int64_t>(len - distance)
                         : -1;
                 }
-                if (index >= 0 && index < len) {
+                if (index >= 0 && static_cast<uint64_t>(index) < len) {
                     const auto byte = str->val_str.byte_at(static_cast<size_t>(index));
                     if (byte) {
                         val = mk_val<value_string>(std::string(1, *byte));
