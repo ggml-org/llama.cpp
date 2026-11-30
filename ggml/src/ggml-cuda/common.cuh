@@ -517,23 +517,38 @@ struct ggml_cuda_unroll<1> {
     }
 };
 
-// If only_lane0_is_used is set to true, then the performance can be better but only lane 0 is guaranteed to have the correct result.
-template<typename T, int width, bool only_lane0_is_used = false>
+// Reduce width lanes spaced by stride, independently for each lane group.
+// For example, width = 4 and stride = 2 reduces lanes {0, 2, 4, 6} and {1, 3, 5, 7} separately.
+// If only_lane0_is_used is true, only the first lane of each group is guaranteed to have the correct result.
+template<typename T, int width, bool only_lane0_is_used = false, int stride = 1>
 static __device__ __forceinline__ T warp_reduce_sum_impl(T x) {
+    static_assert(width > 0 && (width & (width - 1)) == 0, "width must be a power of two");
+    static_assert(stride > 0 && (stride & (stride - 1)) == 0, "stride must be a power of two");
+    static_assert(width*stride <= 64, "reduction group exceeds maximum warp size");
 #if defined(GGML_USE_HIP)
-    if constexpr (width <= 64 && width <= ggml_cuda_get_physical_warp_size()) {
-        static_assert(width >= 2 && width <= 64 && (width & (width - 1)) == 0, "width must be a power of two between 2 and 64");
-        x += ggml_hip_dpp_update<GGML_HIP_DPP_QUAD_PERM_1032>(x);
-        if constexpr (width >= 4) {
+    if constexpr (width*stride <= ggml_cuda_get_physical_warp_size()) {
+        constexpr int offset_first = width*stride/2;
+        if constexpr (stride == 1 && offset_first >= 1) {
+            x += ggml_hip_dpp_update<GGML_HIP_DPP_QUAD_PERM_1032>(x);
+        }
+        if constexpr (stride <= 2 && offset_first >= 2) {
             x += ggml_hip_dpp_update<GGML_HIP_DPP_QUAD_PERM_2301>(x);
         }
-        if constexpr (width >= 8) {
+        if constexpr (stride == 1 && offset_first >= 4) {
             x += ggml_hip_dpp_update<GGML_HIP_DPP_ROW_HALF_MIRROR>(x);
         }
-        if constexpr (width >= 16) {
+        if constexpr (stride <= 8 && offset_first >= 8) {
             x += ggml_hip_dpp_update<GGML_HIP_DPP_ROW_ROR_8>(x);
         }
-        if constexpr (width == 64) {
+        if constexpr (stride > 1 && stride <= 4 && offset_first >= 4) {
+            if constexpr (offset_first >= 8) {
+                // row_ror:4 is equivalent to XOR4 after the XOR8 reduction.
+                x += ggml_hip_dpp_update<GGML_HIP_DPP_ROW_ROR_4>(x);
+            } else {
+                x += ggml_cuda_shfl_xor(x, 4, width*stride);
+            }
+        }
+        if constexpr (width == 64 && stride == 1) {
             x += ggml_hip_dpp_update<GGML_HIP_DPP_ROW_BCAST_15>(x);
             x += ggml_hip_dpp_update<GGML_HIP_DPP_ROW_BCAST_31>(x);
             if constexpr (only_lane0_is_used) {
@@ -542,48 +557,55 @@ static __device__ __forceinline__ T warp_reduce_sum_impl(T x) {
                 return ggml_cuda_shfl(x, 63, 64);
             }
         }
-        if constexpr (width == 32) {
-            return x + ggml_hip_swizzle<GGML_HIP_SWIZZLE_SWAP16>(x);
+        if constexpr (stride <= 16 && offset_first >= 16) {
+            x += ggml_hip_swizzle<GGML_HIP_SWIZZLE_SWAP16>(x);
+        }
+        if constexpr (stride <= 32 && offset_first >= 32) {
+            x += ggml_cuda_shfl_xor(x, 32, width*stride);
         }
         return x;
     } else
 #endif // defined(GGML_USE_HIP)
     {
 #pragma unroll
-        for (int offset = width/2; offset > 0; offset >>= 1) {
-            x += ggml_cuda_shfl_xor(x, offset, width);
+        for (int offset = width*stride/2; offset >= stride; offset >>= 1) {
+            x += ggml_cuda_shfl_xor(x, offset, width*stride);
         }
         return x;
     }
 }
 
-template<int width = WARP_SIZE, bool only_lane0_is_used = false>
+template<int width = WARP_SIZE, bool only_lane0_is_used = false, int stride = 1>
 static __device__ __forceinline__ int warp_reduce_sum(int x) {
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
-    return __reduce_add_sync(GGML_CUDA_FULL_THREAD_MASK, x);
-#else
-    return warp_reduce_sum_impl<int, width, only_lane0_is_used>(x);
+    if constexpr (width == ggml_cuda_get_physical_warp_size() && stride == 1) {
+        return __reduce_add_sync(GGML_CUDA_FULL_THREAD_MASK, x);
+    }
 #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
+    return warp_reduce_sum_impl<int, width, only_lane0_is_used, stride>(x);
 }
 
-template<int width = WARP_SIZE, bool only_lane0_is_used = false>
+template<int width = WARP_SIZE, bool only_lane0_is_used = false, int stride = 1>
 static __device__ __forceinline__ float warp_reduce_sum(float x) {
-    return warp_reduce_sum_impl<float, width, only_lane0_is_used>(x);
+    return warp_reduce_sum_impl<float, width, only_lane0_is_used, stride>(x);
 }
 
-template<int width = WARP_SIZE, bool only_lane0_is_used = false>
+template<int width = WARP_SIZE, bool only_lane0_is_used = false, int stride = 1>
 static __device__ __forceinline__ float2 warp_reduce_sum(float2 a) {
-    a.x = warp_reduce_sum_impl<float, width, only_lane0_is_used>(a.x);
-    a.y = warp_reduce_sum_impl<float, width, only_lane0_is_used>(a.y);
+    a.x = warp_reduce_sum_impl<float, width, only_lane0_is_used, stride>(a.x);
+    a.y = warp_reduce_sum_impl<float, width, only_lane0_is_used, stride>(a.y);
     return a;
 }
 
-template<int width = WARP_SIZE>
+template<int width = WARP_SIZE, bool only_lane0_is_used = false, int stride = 1>
 static __device__ __forceinline__ half2 warp_reduce_sum(half2 a) {
+    static_assert(width > 0 && (width & (width - 1)) == 0, "width must be a power of two");
+    static_assert(stride > 0 && (stride & (stride - 1)) == 0, "stride must be a power of two");
+    static_assert(width*stride <= 64, "reduction group exceeds maximum warp size");
 #ifdef FP16_AVAILABLE
 #pragma unroll
-    for (int offset = width/2; offset > 0; offset >>= 1) {
-        a = __hadd2(a, ggml_cuda_shfl_xor(a, offset, width));
+    for (int offset = width*stride/2; offset >= stride; offset >>= 1) {
+        a = __hadd2(a, ggml_cuda_shfl_xor(a, offset, width*stride));
     }
     return a;
 
