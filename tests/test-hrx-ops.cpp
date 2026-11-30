@@ -6514,9 +6514,14 @@ static void run_ssm_conv_cpu_reference_case(const SsmConvCase & c) {
     SsmConvFixture hf = build_ssm_conv(hrx, c);
 
     const auto sequence = scheduled_kernel_sequence(hf.graph);
-    const bool fused    = std::any_of(sequence.begin(), sequence.end(), [](const std::string & name) {
-        return name.find("loom_libs:llm_ssm_conv") != std::string::npos;
-    });
+    // The name, not a prefix: check_stale_expectations.py (engine#2774) requires a literal that some
+    // GGML_HRX_KERNEL_REF registers, and a prefix is not a name -- `loom_libs:llm_ssm_conv` matched at
+    // runtime but reads as a kernel no dispatch can select. Every case in this matrix takes the rollback
+    // path in match_ssm_conv_prefill_dispatch (1 < tokens <= 512, one cache update, no conv4 edges), which
+    // a device run with GGML_HRX_DUMP_COMMAND_PROGRAM_DIR confirmed at both ends of the matrix (t64.c1024,
+    // t256.c2304): the only loom_libs kernel in the dumped programs is this one.
+    const bool fused    = std::find(sequence.begin(), sequence.end(),
+                                    "loom_libs:llm_ssm_conv_dconv4_silu_rollback_f32") != sequence.end();
     if (!fused) {
         for (const std::string & name : sequence) {
             std::fprintf(stderr, "  scheduled %s\n", name.c_str());
