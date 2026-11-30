@@ -665,10 +665,10 @@ def test_router_preset_download_progress(tmp_path):
         ready = threading.Event()
         events = []
 
-        def get_status(name):
+        def get_model(name):
             res = server.make_request("GET", "/models")
             assert res.status_code == 200
-            return next(row["status"] for row in res.body["data"] if row["id"] == name)
+            return next(row for row in res.body["data"] if row["id"] == name)
 
         def check_progress(name, downloaded, total):
             progress = {
@@ -689,7 +689,8 @@ def test_router_preset_download_progress(tmp_path):
             else:
                 pytest.fail(f"Missing progress for {name}: {progress}")
 
-            status = get_status(name)
+            model = get_model(name)
+            status = model["status"]
             assert status["value"] == "loading"
             assert status["progress"] == progress
 
@@ -698,6 +699,7 @@ def test_router_preset_download_progress(tmp_path):
             threading.Thread(target=_listen_sse, args=(server, events, stop, ready), daemon=True).start()
             assert ready.wait(10)
             for name in (model_id, other_id):
+                assert get_model(name)["status"]["value"] == "requires_download"
                 res = server.make_request("POST", "/models/load", data={"model": name})
                 assert res.status_code == 200
 
@@ -709,7 +711,11 @@ def test_router_preset_download_progress(tmp_path):
             release.set()
             for name in (model_id, other_id):
                 _wait_for_model_status(name, {"unloaded"}, timeout=10)
-                assert "progress" not in get_status(name)
+                model = get_model(name)
+                assert "progress" not in model["status"]
+
+            (tmp_path / "cache" / second_shard.lstrip("/")).unlink()
+            assert get_model(model_id)["status"]["value"] == "requires_download"
         finally:
             reveal_shard_size.set()
             release.set()

@@ -16,7 +16,8 @@ import {
 	ModelAuxSidecar,
 	ModelDownloadStopRequest,
 	ServerModelsSseEventType,
-	ServerModelStatus
+	ServerModelStatus,
+	ServerModelSource
 } from '#lib/enums/index.ts';
 import { HuggingFaceService } from '#lib/services/huggingface.service.ts';
 import { ModelsService } from '#lib/services/models.service.ts';
@@ -781,6 +782,13 @@ export class ModelStatusManager {
 
 		if (status === ServerModelStatus.LOADED) {
 			void this.host.props.updateModelModalities(model);
+		} else if (
+			status === ServerModelStatus.UNLOADED &&
+			this.host.routerModels.some(
+				(entry) => entry.id === model && entry.source === ServerModelSource.PRESET
+			)
+		) {
+			void this.host.fetchRouterModels();
 		}
 
 		const failed =

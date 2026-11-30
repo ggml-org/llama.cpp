@@ -38,6 +38,7 @@ enum server_model_status {
     SERVER_MODEL_STATUS_INCOMPLETE, // a download that never finished, listed without an instance
     SERVER_MODEL_STATUS_DOWNLOADED,
     SERVER_MODEL_STATUS_UNLOADED,
+    SERVER_MODEL_STATUS_REQUIRES_DOWNLOAD,
     SERVER_MODEL_STATUS_LOADING,
     SERVER_MODEL_STATUS_LOADED,
     SERVER_MODEL_STATUS_SLEEPING
@@ -51,14 +52,15 @@ enum server_model_source {
 
 static std::string server_model_status_to_string(server_model_status status) {
     switch (status) {
-        case SERVER_MODEL_STATUS_DOWNLOADING: return "downloading";
-        case SERVER_MODEL_STATUS_INCOMPLETE:  return "incomplete";
-        case SERVER_MODEL_STATUS_DOWNLOADED:  return "downloaded";
-        case SERVER_MODEL_STATUS_UNLOADED:    return "unloaded";
-        case SERVER_MODEL_STATUS_LOADING:     return "loading";
-        case SERVER_MODEL_STATUS_LOADED:      return "loaded";
-        case SERVER_MODEL_STATUS_SLEEPING:    return "sleeping";
-        default:                              return "unknown";
+        case SERVER_MODEL_STATUS_DOWNLOADING:       return "downloading";
+        case SERVER_MODEL_STATUS_INCOMPLETE:        return "incomplete";
+        case SERVER_MODEL_STATUS_DOWNLOADED:        return "downloaded";
+        case SERVER_MODEL_STATUS_UNLOADED:          return "unloaded";
+        case SERVER_MODEL_STATUS_REQUIRES_DOWNLOAD: return "requires_download";
+        case SERVER_MODEL_STATUS_LOADING:           return "loading";
+        case SERVER_MODEL_STATUS_LOADED:            return "loaded";
+        case SERVER_MODEL_STATUS_SLEEPING:          return "sleeping";
+        default:                                    return "unknown";
     }
 }
 
@@ -105,7 +107,8 @@ struct server_model_meta {
     }
 
     bool is_failed() const {
-        return status == SERVER_MODEL_STATUS_UNLOADED && exit_code != 0;
+        if (exit_code == 0) return false;
+        return status == SERVER_MODEL_STATUS_UNLOADED || status == SERVER_MODEL_STATUS_REQUIRES_DOWNLOAD;
     }
 
     void update_args(common_preset_context & ctx_presets, std::string bin_path);
