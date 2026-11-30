@@ -898,7 +898,7 @@ void process_shaders() {
     string_to_spv("contig_cpy_f32_i32", "contig_copy.comp", {{"A_TYPE", "float"}, {"D_TYPE", "int"}});
     string_to_spv("contig_cpy_i32_f32", "contig_copy.comp", {{"A_TYPE", "int"}, {"D_TYPE", "float"}});
 #if defined(GGML_VULKAN_TILEDK_GLSLC_SUPPORT)
-    string_to_spv("contig_cpy_f32_f16_tilek", "contig_copy.comp", {{"A_TYPE", "float"}, {"D_TYPE", "float16_t"}, {"DST_TILEK", "1"}});
+    string_to_spv("contig_cpy_f32_f16_tiledk", "contig_copy.comp", {{"A_TYPE", "float"}, {"D_TYPE", "float16_t"}, {"DST_TILEK", "1"}});
 #endif
     string_to_spv("contig_cpy_f32_f16", "contig_copy.comp", {{"A_TYPE", "float"}, {"D_TYPE", "float16_t"}});
     string_to_spv("contig_cpy_16", "contig_copy.comp", {{"A_TYPE", "uint16_t"}, {"D_TYPE", "uint16_t"}});

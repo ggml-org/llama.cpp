@@ -2769,21 +2769,21 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         spec_fn_t cm1_spec = [&](const std::vector<uint32_t>& wt, bool a) { return ggml_vk_mul_mm_spec(wt, a); };
 
 #if defined(GGML_VULKAN_TILEDK_GLSLC_SUPPORT)
-        auto tilek_create = [&](ggml_type type, const char * name, size_t len, const void * data) {
-            const uint32_t tilek_bk = ggml_blck_size(type);
-            const std::vector<uint32_t> tilek_warptile = {
-                device->subgroup_size, device->coopmat_m, device->coopmat_n, tilek_bk,
+        auto tiledk_create = [&](ggml_type type, const char * name, size_t len, const void * data) {
+            const uint32_t tiledk_bk = ggml_blck_size(type);
+            const std::vector<uint32_t> tiledk_warptile = {
+                device->subgroup_size, device->coopmat_m, device->coopmat_n, tiledk_bk,
                 device->coopmat_m, device->coopmat_n, 1,
                 device->coopmat_m, device->coopmat_n, device->coopmat_k, device->subgroup_size,
             };
             ggml_vk_create_pipeline(device, device->pipeline_matmul_tiledk_f16[type], name,
                 len, data, "main", 4, sizeof(vk_mat_mat_push_constants),
-                { device->coopmat_m, device->coopmat_n, 1 }, cm1_spec(tilek_warptile, true),
-                tilek_bk, false, true, device->subgroup_size);
+                { device->coopmat_m, device->coopmat_n, 1 }, cm1_spec(tiledk_warptile, true),
+                tiledk_bk, false, true, device->subgroup_size);
         };
 
         if (device->tiledK_support) {
-            tilek_create(GGML_TYPE_Q4_0, "matmul_q4_0_f16_tiledk_f16acc", matmul_q4_0_f16_tiledk_f16acc_cm1_len, matmul_q4_0_f16_tiledk_f16acc_cm1_data);
+            tiledk_create(GGML_TYPE_Q4_0, "matmul_q4_0_f16_tiledk_f16acc", matmul_q4_0_f16_tiledk_f16acc_cm1_len, matmul_q4_0_f16_tiledk_f16acc_cm1_data);
         }
 #endif
 
@@ -3745,7 +3745,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_contig_cpy_f32_f16, "contig_cpy_f32_f16", contig_cpy_f32_f16_len, contig_cpy_f32_f16_data, "main", 2, sizeof(vk_op_unary_push_constants), {512, 1, 1}, {}, 1);
 #if defined(GGML_VULKAN_TILEDK_GLSLC_SUPPORT)
     if (device->tiledK_support) {
-        ggml_vk_create_pipeline(device, device->pipeline_contig_cpy_f32_f16_tiledk, "contig_cpy_f32_f16_tilek", contig_cpy_f32_f16_tilek_len, contig_cpy_f32_f16_tilek_data, "main", 2, sizeof(vk_op_unary_push_constants), {512, 1, 1}, {}, 1);
+        ggml_vk_create_pipeline(device, device->pipeline_contig_cpy_f32_f16_tiledk, "contig_cpy_f32_f16_tiledk", contig_cpy_f32_f16_tiledk_len, contig_cpy_f32_f16_tiledk_data, "main", 2, sizeof(vk_op_unary_push_constants), {512, 1, 1}, {}, 1);
     }
 #endif
     ggml_vk_create_pipeline(device, device->pipeline_contig_cpy_16, "contig_cpy_16", contig_cpy_16_len, contig_cpy_16_data, "main", 2, sizeof(vk_op_unary_push_constants), {512, 1, 1}, {}, 1);
@@ -7271,12 +7271,12 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     ggml_type f16_type = src0->type == GGML_TYPE_BF16 ? GGML_TYPE_BF16 : GGML_TYPE_F16;
 
     const bool is_coopmat = ctx->device->coopmat_support || ctx->device->coopmat2;
-    const vk_pipeline tilek_pipeline = ctx->device->pipeline_matmul_tiledk_f16[src0->type];
+    const vk_pipeline tiledk_pipeline = ctx->device->pipeline_matmul_tiledk_f16[src0->type];
     // TileK column strips cannot use the generic N-chunk buffer offset.
-    const uint64_t tilek_max_n = tilek_pipeline != nullptr ?
-        uint64_t(ctx->device->properties.limits.maxComputeWorkGroupCount[1]) * tilek_pipeline->wg_denoms[1] : 0;
-    const bool tilek_b = ctx->device->tiledK_support &&
-                         tilek_pipeline != nullptr &&
+    const uint64_t tilek_max_n = tiledk_pipeline != nullptr ?
+        uint64_t(ctx->device->properties.limits.maxComputeWorkGroupCount[1]) * tiledk_pipeline->wg_denoms[1] : 0;
+    const bool tiledk_b = ctx->device->tiledK_support &&
+                         tiledk_pipeline != nullptr &&
                          ctx->device->pipeline_contig_cpy_f32_f16_tiledk != nullptr &&
                          ne11 <= tilek_max_n &&
                          src1->type == GGML_TYPE_F32 &&
@@ -7285,13 +7285,13 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
                          ne10 % ggml_blck_size(src0->type) == 0 &&
                          ne10 % ctx->device->coopmat_k == 0 &&
                          ggml_vk_get_mul_mat_mat_f16acc(ctx, src0->type, GGML_TYPE_F16, ggml_prec_get_acc(dst));
-    const bool can_quantize_y = !tilek_b &&
+    const bool can_quantize_y = !tiledk_b &&
                                 (ctx->device->integer_dot_product || ctx->device->coopmat_int_support) &&
                                 src1->type == GGML_TYPE_F32 && ggml_is_contiguous(src1) && (ne11 * ne10) % 4 == 0 && ggml_vk_src1_prec_allows_q8(dst);
     // coopmat shaders are fast enough that memory bandwidth reduction from f16 activations helps
     const bool prefer_f16_b = is_coopmat && ggml_is_quantized(src0->type) && src1->type == GGML_TYPE_F32;
 
-    const ggml_type y_kernel_type = tilek_b ? GGML_TYPE_F16 :
+    const ggml_type y_kernel_type = tiledk_b ? GGML_TYPE_F16 :
         ggml_vk_mul_mat_b_type(ctx, src0->type, src1, f16_type,
                               ggml_prec_get_acc(dst), false, can_quantize_y, prefer_f16_b);
 
@@ -7301,10 +7301,10 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
 
     ggml_type mmp_type_a = src0->type;
     const ggml_type mmp_type_b = y_kernel_type;
-    const std::vector<vk_matmul_pipeline_pair> * mmp_map = tilek_b ? nullptr :
+    const std::vector<vk_matmul_pipeline_pair> * mmp_map = tiledk_b ? nullptr :
         ggml_vk_get_mul_mat_mat_pipeline_map(ctx, mmp_type_a, mmp_type_b, ggml_prec_get_acc(dst));
 
-    const bool qx_needs_dequant = !tilek_b && (mmp_map == nullptr || x_non_contig);
+    const bool qx_needs_dequant = !tiledk_b && (mmp_map == nullptr || x_non_contig);
     const bool qy_needs_dequant = y_needs_reformat;
 
     if (qx_needs_dequant) {
@@ -7316,8 +7316,8 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     vk_pipeline pipeline;
     uint32_t split_k;
     uint32_t stream_k_groups = 0;
-    if (tilek_b) {
-        pipeline = tilek_pipeline;
+    if (tiledk_b) {
+        pipeline = tiledk_pipeline;
         GGML_ASSERT(ne10 % pipeline->align == 0);
         split_k = ggml_vk_guess_split_k(ctx, ne01, ne11, ne10, disable_split_k, pipeline, false);
     } else {
@@ -7377,7 +7377,7 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     } else {
         to_fp16_vk_0 = ggml_vk_get_to_fp16(ctx, src0->type);
     }
-    if (tilek_b) {
+    if (tiledk_b) {
         to_fp16_vk_1 = ctx->device->pipeline_contig_cpy_f32_f16_tiledk;
     } else if (y_needs_reformat) {
         to_fp16_vk_1 = ggml_vk_get_cpy_pipeline(ctx, src1, nullptr, y_kernel_type);
