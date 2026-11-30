@@ -1296,6 +1296,7 @@ class ggml_webgpu_shader_lib {
     std::unordered_map<int, webgpu_pipeline> arange_pipelines;              // key is fixed, no variants yet
     std::unordered_map<int, webgpu_pipeline> count_equal_pipelines;         // key is src_overlap
     std::unordered_map<int, webgpu_pipeline> timestep_embedding_pipelines;  // key is fixed, no variants yet
+    std::unordered_map<int, webgpu_pipeline> rwkv_wkv7_pipelines;           // key is head_size
     std::unordered_map<int, webgpu_pipeline> pool1d_pipelines;
     std::unordered_map<int, webgpu_pipeline> pool2d_pipelines;              // key is ggml_op_pool
     std::unordered_map<ggml_webgpu_row_norm_pipeline_key, webgpu_pipeline, ggml_webgpu_row_norm_pipeline_key_hash>
@@ -2035,6 +2036,20 @@ class ggml_webgpu_shader_lib {
         pipeline.context           = decisions;
         ssm_scan_pipelines[key]    = pipeline;
         return ssm_scan_pipelines[key];
+    }
+
+    webgpu_pipeline get_rwkv_wkv7_pipeline(const ggml_webgpu_shader_lib_context & context) {
+        const int head_size = (int) context.src2->ne[0];
+        auto      it        = rwkv_wkv7_pipelines.find(head_size);
+        if (it != rwkv_wkv7_pipelines.end()) {
+            return it->second;
+        }
+
+        const std::vector<std::string> defines   = { "HEAD_SIZE=" + std::to_string(head_size) };
+        auto                           processed = preprocessor.preprocess(wgsl_rwkv_wkv7, defines);
+        webgpu_pipeline                pipeline =
+            ggml_webgpu_create_pipeline(device, processed, "rwkv_wkv7_" + std::to_string(head_size));
+        return rwkv_wkv7_pipelines.emplace(head_size, std::move(pipeline)).first->second;
     }
 
     webgpu_pipeline get_gated_delta_net_pipeline(const ggml_webgpu_shader_lib_context & context) {
