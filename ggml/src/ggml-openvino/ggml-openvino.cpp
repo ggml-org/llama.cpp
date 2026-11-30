@@ -22,6 +22,7 @@
 #include <memory>
 #include <mutex>
 #include <openvino/core/type/element_type.hpp>
+#include <openvino/core/version.hpp>
 #include <openvino/op/constant.hpp>
 #include <openvino/op/convert.hpp>
 #include <openvino/op/parameter.hpp>
@@ -1720,6 +1721,21 @@ static bool tensor_name_starts_with(const ggml_tensor * tensor, const char * pre
     return tensor != nullptr && strncmp(tensor->name, prefix, strlen(prefix)) == 0;
 }
 
+// The GPU plugin of OpenVINO 2026.5 computes some convolutions wrongly when the kernel is a runtime input, as in
+// test-backend-ops: CONV_TRANSPOSE_1D and CONV_TRANSPOSE_2D with stride 1, and CONV_2D with a 1x1 f16 kernel and
+// padding. 2026.4 computes them right. Such ops run on another backend. Remove this check once a fixed OpenVINO
+// release is pinned.
+static bool gpu_has_conv_defect() {
+    static const bool affected_version = [] {
+        const char * build = ov::get_openvino_version().buildNumber;
+        int major = 0;
+        int minor = 0;
+        return build != nullptr && std::sscanf(build, "%d.%d", &major, &minor) == 2 &&
+               (major > 2026 || (major == 2026 && minor >= 5));
+    }();
+    return affected_version && ggml_openvino_is_gpu();
+}
+
 static bool is_msa_block_mask_expansion(const ggml_tensor * op) {
     if (tensor_name_starts_with(op, "msa_")) {
         return true;
@@ -2183,6 +2199,10 @@ static ggml_openvino_op_support is_op_supported_case(const ggml_tensor * op) {
         if (padded_w < dilated_kw || padded_h < dilated_kh) {
             return {false, "CONV_2D padded input is smaller than kernel"};
         }
+        if (op->op == GGML_OP_CONV_2D && op->src[0]->ne[0] == 1 && op->src[0]->ne[1] == 1 &&
+            op->src[0]->type == GGML_TYPE_F16 && (p0 > 0 || p1 > 0) && gpu_has_conv_defect()) {
+            return {false, "CONV_2D with a padded 1x1 f16 kernel is wrong on this OpenVINO GPU plugin"};
+        }
         break;
     }
     case GGML_OP_CONV_3D: {
@@ -2223,6 +2243,9 @@ static ggml_openvino_op_support is_op_supported_case(const ggml_tensor * op) {
         }
         if (has_non_contiguous_view_input(op)) {
             return {false, "CONV_TRANSPOSE with non-contiguous view input is not supported"};
+        }
+        if (op->op_params[0] == 1 && gpu_has_conv_defect()) {
+            return {false, "CONV_TRANSPOSE with stride 1 is wrong on this OpenVINO GPU plugin"};
         }
         break;
     }
