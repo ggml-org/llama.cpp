@@ -320,6 +320,36 @@ def test_tools_builtin_background_task_stop():
     assert stopped.body["status"] == "stopped"
 
 
+def test_tools_builtin_exec_moved_to_the_background_while_running():
+    global server
+    server.start()
+
+    events = server.make_stream_request("POST", "/tools", data={
+        "tool": "exec_shell_command",
+        "params": {"command": COMMAND_RUNNING_UNTIL_STOPPED, "timeout": 20},
+        "stream": True,
+    }, headers={"X-Conversation-Id": BACKGROUND_CONV_ID})
+    exec_id = next(events)["exec_id"]
+
+    res = server.make_request("POST", "/tools/tasks", data={"conv_id": BACKGROUND_CONV_ID, "from_exec_id": exec_id})
+    assert res.status_code == 200, res.body
+    assert "moved to the background" in "".join(e.get("chunk", "") for e in events)
+
+    stopped = server.make_request("DELETE", f"/tools/tasks?conv_id={BACKGROUND_CONV_ID}&id={exec_id}")
+    assert stopped.body["status"] == "stopped"
+
+
+def test_tools_builtin_exec_moved_to_the_background_on_timeout():
+    global server
+    server.start()
+
+    res = call_tool_in_conversation("exec_shell_command", {"command": COMMAND_RUNNING_UNTIL_STOPPED, "timeout": 1, "detach_on_timeout": True})
+    assert "moved to the background" in res["plain_text_response"]
+
+    stopped = server.make_request("DELETE", f"/tools/tasks?conv_id={BACKGROUND_CONV_ID}&id={res['task_id']}")
+    assert stopped.body["status"] == "stopped"
+
+
 def test_tools_builtin_cwd_header(tmp_path):
     global server
     server.start()

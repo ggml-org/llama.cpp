@@ -25,6 +25,7 @@ struct server_tool {
         int id;
         std::function<bool()> alive;
         void push(const std::string & chunk);
+        void push_data(const json & data);
     };
     // should_stop: true once the caller stopped waiting, e.g. the client dropped the connection; a null should_stop means "never stop"
     virtual json invoke(json params, stream * st = nullptr, const std::function<bool()> & should_stop = nullptr) const = 0;
@@ -55,6 +56,7 @@ struct server_tools {
     server_http_context::handler_t handle_get;
     server_http_context::handler_t handle_post;
     server_http_context::handler_t handle_tasks_events; // GET    /tools/tasks/events?conv_ids=a,b
+    server_http_context::handler_t handle_tasks_create; // POST   /tools/tasks {"conv_id": c, "from_exec_id": n}
     server_http_context::handler_t handle_tasks_output; // GET    /tools/tasks/output?conv_id=c&id=n&from=offset
     server_http_context::handler_t handle_tasks_stop;   // DELETE /tools/tasks?conv_id=c&id=n
 

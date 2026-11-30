@@ -310,6 +310,7 @@ static bool server_setup_features(
         ctx_http.post("/tools",           ex_wrapper(tools.handle_post));
         ctx_http.get ("/tools/tasks/events", ex_wrapper(tools.handle_tasks_events));
         ctx_http.get ("/tools/tasks/output", ex_wrapper(tools.handle_tasks_output));
+        ctx_http.post("/tools/tasks",        ex_wrapper(tools.handle_tasks_create));
         ctx_http.del ("/tools/tasks",        ex_wrapper(tools.handle_tasks_stop));
         if (!params.server_tools.empty()) {
             warn_names.push_back("server tools (experimental)");
@@ -325,6 +326,7 @@ static bool server_setup_features(
         ctx_http.post("/tools",           ex_wrapper(res_403));
         ctx_http.get ("/tools/tasks/events", ex_wrapper(res_403));
         ctx_http.get ("/tools/tasks/output", ex_wrapper(res_403));
+        ctx_http.post("/tools/tasks",        ex_wrapper(res_403));
         ctx_http.del ("/tools/tasks",        ex_wrapper(res_403));
     }
 

@@ -1657,17 +1657,18 @@ struct server_tool_grep_search : server_tool {
 };
 
 //
-// background tasks: commands started by exec_shell_command with background = true, owned by a conversation
-// each runs as a job like any tool command, but outlives the call that starts it, until it exits or is stopped
+// tasks: every exec_shell_command runs as a task of the registry, attached to the call that waits for it
+// a detached task outlives its call, owned by a conversation, until it exits or is stopped: started with background = true,
+// moved there while it runs, or on its timeout when detach_on_timeout is set
 // everything still running is stopped when the server exits
 //
 
 static constexpr size_t SERVER_TOOL_TASK_OUTPUT_MAX_BYTES = 256 * 1024;
 static constexpr size_t SERVER_TOOL_TASK_READ_MAX_BYTES   = 16 * 1024;  // tail a read gives the model
-static constexpr size_t SERVER_TOOL_TASKS_MAX_PER_CONV    = 8;          // running tasks of one conversation
-static constexpr size_t SERVER_TOOL_TASKS_MAX             = 32;         // tasks kept, running and finished
+static constexpr size_t SERVER_TOOL_TASKS_MAX_PER_CONV    = 8;          // detached tasks running in one conversation
+static constexpr size_t SERVER_TOOL_TASKS_MAX             = 32;         // detached tasks kept, running and finished
 static constexpr int    SERVER_TOOL_TASK_OUTPUT_EVENT_MS  = 500;        // at most one output event per task in this time
-static constexpr int    SERVER_TOOL_TASK_FIRST_OUTPUT_MS  = 1000;       // output the starting call waits for, so early errors show
+static constexpr int    SERVER_TOOL_TASK_FIRST_OUTPUT_MS  = 1000;       // output a background start waits for, so early errors show
 
 enum class tools_task_status {
     running,
@@ -1684,20 +1685,29 @@ static const char * tools_task_status_name(tools_task_status status) {
     return "unknown";
 }
 
+static int64_t tools_task_now_ms() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
 struct tools_task {
     int         id = 0;
-    std::string conv_id;
+    std::string conv_id; // empty when the client sent none: the task can not be detached
     std::string command;
     std::string description;
     std::string cwd;
     std::string notify;
-    int64_t     started_at = 0; // unix seconds
+    int64_t     started_at        = 0; // unix seconds
+    bool        detach_on_timeout = false;
 
-    stream_session    output{"", SERVER_TOOL_TASK_OUTPUT_MAX_BYTES};
-    std::atomic<bool> stop{false};
-    std::thread       pump;
+    stream_session       output{"", SERVER_TOOL_TASK_OUTPUT_MAX_BYTES};
+    std::atomic<bool>    stop{false};
+    std::atomic<int64_t> deadline_ms{0}; // steady clock, 0 for none
+    std::thread          pump;
+    std::mutex           pump_mutex; // guards pump, one joiner at a time
 
     // under tools_tasks::mutex
+    bool              attached     = true;
+    bool              timed_out    = false;
     tools_task_status status       = tools_task_status::running;
     int               exit_code    = -1;
     size_t            model_offset = 0; // output the model has already read
@@ -1716,6 +1726,9 @@ struct tools_task {
         };
         if (status != tools_task_status::running) {
             j["exit_code"] = exit_code;
+        }
+        if (timed_out) {
+            j["timed_out"] = true;
         }
         return j;
     }
@@ -1764,38 +1777,28 @@ struct tools_tasks {
         }
     }
 
-    // starts args as a task of conv_id, or throws when the limits are reached
-    tools_task_ptr start(const std::vector<std::string> & args, const std::string & conv_id, const json & params) {
+    // starts args as a task, detached at once or attached to the calling exec until timeout_secs (0 for none)
+    // throws when a detached task does not fit the limits
+    tools_task_ptr start(const std::vector<std::string> & args, const std::string & conv_id, const json & params, bool detached, int timeout_secs) {
         auto task = std::make_shared<tools_task>();
-        task->conv_id     = conv_id;
-        task->command     = json_value(params, "command",     std::string());
-        task->description = json_value(params, "description", std::string());
-        task->cwd         = json_value(params, "cwd",         std::string());
-        task->notify      = json_value(params, "notify",      std::string("exit"));
-        task->started_at  = (int64_t) std::chrono::duration_cast<std::chrono::seconds>(
+        task->conv_id           = conv_id;
+        task->command           = json_value(params, "command",     std::string());
+        task->description       = json_value(params, "description", std::string());
+        task->cwd               = json_value(params, "cwd",         std::string());
+        task->notify            = json_value(params, "notify",      std::string("exit"));
+        task->detach_on_timeout = json_value(params, "detach_on_timeout", false) && !conv_id.empty();
+        task->started_at        = (int64_t) std::chrono::duration_cast<std::chrono::seconds>(
             std::chrono::system_clock::now().time_since_epoch()).count();
+        task->attached          = !detached;
+        if (!detached && timeout_secs > 0) {
+            task->deadline_ms = tools_task_now_ms() + (int64_t) timeout_secs * 1000;
+        }
 
         tools_task_ptr evicted;
         {
             std::lock_guard<std::mutex> lock(mutex);
-            size_t running_in_conv = 0;
-            for (const auto & t : tasks) {
-                if (t->conv_id == conv_id && t->status == tools_task_status::running) {
-                    running_in_conv++;
-                }
-            }
-            if (running_in_conv >= SERVER_TOOL_TASKS_MAX_PER_CONV) {
-                throw std::runtime_error(string_format("this conversation already runs %zu background tasks, stop one first", SERVER_TOOL_TASKS_MAX_PER_CONV));
-            }
-            if (tasks.size() >= SERVER_TOOL_TASKS_MAX) {
-                auto it = std::find_if(tasks.begin(), tasks.end(), [](const tools_task_ptr & t) {
-                    return t->status != tools_task_status::running;
-                });
-                if (it == tasks.end()) {
-                    throw std::runtime_error(string_format("the server already runs %zu background tasks", SERVER_TOOL_TASKS_MAX));
-                }
-                evicted = *it;
-                tasks.erase(it);
+            if (detached) {
+                evicted = make_room(conv_id);
             }
             task->id = next_id++;
             tasks.push_back(task);
@@ -1803,10 +1806,11 @@ struct tools_tasks {
         if (evicted) {
             join(*evicted);
         }
-
-        notify_event("task_started", task);
+        if (detached) {
+            notify_event("task_started", *task);
+        }
         {
-            std::lock_guard<std::mutex> lock(join_mutex);
+            std::lock_guard<std::mutex> lock(task->pump_mutex);
             task->pump = std::thread([this, task, args]() {
                 run_task(task, args);
             });
@@ -1814,10 +1818,44 @@ struct tools_tasks {
         return task;
     }
 
-    tools_task_ptr get(int id, const std::string & conv_id) {
+    // moves a running attached task to the background: its exec stops waiting and the task outlives it
+    // false with the reason when it can not
+    bool detach(tools_task & task, std::string & reason) {
+        tools_task_ptr evicted;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (!task.attached) {
+                return true;
+            }
+            if (task.conv_id.empty()) {
+                reason = "a background task belongs to a conversation: the client must send the X-Conversation-Id header";
+                return false;
+            }
+            if (task.status != tools_task_status::running) {
+                reason = "the command already finished";
+                return false;
+            }
+            try {
+                evicted = make_room(task.conv_id);
+            } catch (const std::exception & e) {
+                reason = e.what();
+                return false;
+            }
+            task.attached    = false;
+            task.deadline_ms = 0;
+        }
+        if (evicted) {
+            join(*evicted);
+        }
+        notify_event("task_started", task);
+        return true;
+    }
+
+    // a task of the conversation, attached ones only when asked for, to detach them
+    tools_task_ptr get(int id, const std::string & conv_id, bool include_attached = false) {
         std::lock_guard<std::mutex> lock(mutex);
         for (const auto & t : tasks) {
-            if (t->id == id && t->conv_id == conv_id) {
+            if (t->id == id && t->conv_id == conv_id && (include_attached || !t->attached)) {
                 return t;
             }
         }
@@ -1828,7 +1866,7 @@ struct tools_tasks {
         std::lock_guard<std::mutex> lock(mutex);
         json result = json::array();
         for (const auto & t : tasks) {
-            if (conv_ids.count(t->conv_id)) {
+            if (!t->attached && conv_ids.count(t->conv_id)) {
                 result.push_back(t->to_json());
             }
         }
@@ -1838,6 +1876,11 @@ struct tools_tasks {
     json to_json(const tools_task & task) {
         std::lock_guard<std::mutex> lock(mutex);
         return task.to_json();
+    }
+
+    bool is_attached(const tools_task & task) {
+        std::lock_guard<std::mutex> lock(mutex);
+        return task.attached;
     }
 
     // the output the model has not read yet, marked as read
@@ -1853,37 +1896,82 @@ struct tools_tasks {
         return r;
     }
 
+    void mark_read(tools_task & task, size_t offset) {
+        std::lock_guard<std::mutex> lock(mutex);
+        task.model_offset = offset;
+    }
+
     // stops the task and waits for its job to end
     void stop(tools_task & task) {
         task.stop = true;
         join(task);
     }
 
-    // SSE events of the tasks of some conversations, see make_events_handler
+    // drops a finished attached task, once its exec has its result
+    void remove(tools_task & task) {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            tasks.erase(std::remove_if(tasks.begin(), tasks.end(), [&task](const tools_task_ptr & t) {
+                return t.get() == &task;
+            }), tasks.end());
+        }
+        join(task);
+    }
+
+    // SSE events of the detached tasks, see setup_tasks_routes
     server_response events;
     std::atomic<int> next_client_id{0};
 
 private:
     std::mutex mutex;
-    std::mutex join_mutex; // guards the pump threads, one joiner at a time
     std::vector<tools_task_ptr> tasks;
     int next_id = 1;
 
     void join(tools_task & task) {
-        std::lock_guard<std::mutex> lock(join_mutex);
+        std::lock_guard<std::mutex> lock(task.pump_mutex);
         if (task.pump.joinable()) {
             task.pump.join();
         }
     }
 
-    void notify_event(const std::string & event, const tools_task_ptr & task, json data = json::object()) {
+    // room for one more detached task of conv_id, evicting the oldest finished one when needed; under mutex
+    tools_task_ptr make_room(const std::string & conv_id) {
+        size_t running_in_conv = 0;
+        size_t detached        = 0;
+        for (const auto & t : tasks) {
+            if (t->attached) {
+                continue;
+            }
+            detached++;
+            if (t->conv_id == conv_id && t->status == tools_task_status::running) {
+                running_in_conv++;
+            }
+        }
+        if (running_in_conv >= SERVER_TOOL_TASKS_MAX_PER_CONV) {
+            throw std::runtime_error(string_format("this conversation already runs %zu background tasks, stop one first", SERVER_TOOL_TASKS_MAX_PER_CONV));
+        }
+        if (detached < SERVER_TOOL_TASKS_MAX) {
+            return nullptr;
+        }
+        auto it = std::find_if(tasks.begin(), tasks.end(), [](const tools_task_ptr & t) {
+            return !t->attached && t->status != tools_task_status::running;
+        });
+        if (it == tasks.end()) {
+            throw std::runtime_error(string_format("the server already runs %zu background tasks", SERVER_TOOL_TASKS_MAX));
+        }
+        tools_task_ptr evicted = *it;
+        tasks.erase(it);
+        return evicted;
+    }
+
+    void notify_event(const std::string & event, const tools_task & task, json data = json::object()) {
         auto result = std::make_unique<server_task_result_router>();
-        data["event"] = event;
-        data["conv_id"] = task->conv_id;
+        data["event"]   = event;
+        data["conv_id"] = task.conv_id;
         if (event == "task_output") {
-            data["id"] = task->id;
+            data["id"] = task.id;
         } else {
-            data["task"] = to_json(*task);
+            data["task"] = to_json(task);
         }
         result->data = std::move(data);
         events.broadcast(std::move(result));
@@ -1894,13 +1982,13 @@ private:
         using clock = std::chrono::steady_clock;
         auto last_event = clock::time_point();
         bool dirty = false;
-        // one output event per task at most every SERVER_TOOL_TASK_OUTPUT_EVENT_MS, the reader fetches the rest by offset
+        // one output event per detached task at most every SERVER_TOOL_TASK_OUTPUT_EVENT_MS, the reader fetches the rest by offset
         auto flush = [&](bool force) {
             const auto now = clock::now();
-            if (dirty && (force || now - last_event >= std::chrono::milliseconds(SERVER_TOOL_TASK_OUTPUT_EVENT_MS))) {
+            if (dirty && (force || now - last_event >= std::chrono::milliseconds(SERVER_TOOL_TASK_OUTPUT_EVENT_MS)) && !is_attached(task)) {
                 dirty = false;
                 last_event = now;
-                notify_event("task_output", task_ptr, {{"offset", task.output.total_size()}});
+                notify_event("task_output", task, {{"offset", task.output.total_size()}});
             }
         };
 
@@ -1912,6 +2000,15 @@ private:
                 return true;
             }, [&]() {
                 flush(false);
+                const int64_t deadline = task.deadline_ms.load();
+                if (deadline > 0 && tools_task_now_ms() >= deadline) {
+                    std::string reason;
+                    if (!task.detach_on_timeout || !detach(task, reason)) {
+                        std::lock_guard<std::mutex> lock(mutex);
+                        task.timed_out = true;
+                        return true;
+                    }
+                }
                 return task.stop.load();
             });
         if (!job.spawned) {
@@ -1920,13 +2017,17 @@ private:
             dirty = true;
         }
         flush(true);
+        bool attached;
         {
             std::lock_guard<std::mutex> lock(mutex);
-            task.status    = task.stop ? tools_task_status::stopped : tools_task_status::exited;
+            task.status    = task.timed_out || !task.stop ? tools_task_status::exited : tools_task_status::stopped;
             task.exit_code = job.exit_code;
+            attached       = task.attached;
         }
         task.output.finalize();
-        notify_event("task_exited", task_ptr);
+        if (!attached) {
+            notify_event("task_exited", task);
+        }
     }
 };
 
@@ -1989,6 +2090,7 @@ struct server_tool_exec_shell_command : server_tool {
                         {"max_output_size", {{"type", "integer"}, {"description", string_format("Maximum output size in bytes (default %zu)", SERVER_TOOL_EXEC_SHELL_COMMAND_MAX_OUTPUT_SIZE)}}},
                         {"background",      {{"type", "boolean"}, {"description", "Run the command as a background task (default false), for long-running commands such as dev servers, watchers, builds or downloads. The call returns at once with a task id and the first output; read the new output and stop the task with background_task. Do not add `&` or `nohup` yourself."}}},
                         {"notify",          {{"type", "string"},  {"enum", json::array({"exit", "progress", "none"})}, {"description", "For a background task: when you want to get an update without asking, on exit (default), on new output too, or never"}}},
+                        {"detach_on_timeout", {{"type", "boolean"}, {"description", "When the timeout is reached, move the command to the background instead of stopping it (default false)"}}},
                     }},
                     {"required", json::array({"description", "command"})},
                 }},
@@ -2014,10 +2116,37 @@ struct server_tool_exec_shell_command : server_tool {
         std::vector<std::string> args = {"sh", "-c", command};
 #endif
 
-        if (json_value(params, "background", false)) {
-            return start_background(args, params, st);
+        const std::string conv_id    = json_value(params, "conversation_id", std::string());
+        const bool        background = json_value(params, "background", false);
+
+        // a tools runtime runs the command in an isolate, where a task can not follow it
+        if (!json_value(params, "runtime", std::string()).empty()) {
+            if (background) {
+                return {{"error", "background tasks do not run in a tools runtime yet"}};
+            }
+            return run_in_runtime(args, params, max_output, timeout, st, should_stop);
+        }
+        if (background && conv_id.empty()) {
+            return {{"error", "a background task belongs to a conversation: the client must send the X-Conversation-Id header"}};
         }
 
+        tools_task_ptr task;
+        try {
+            task = tasks->start(args, conv_id, params, background, timeout);
+        } catch (const std::exception & e) {
+            return {{"error", e.what()}};
+        }
+        if (st) {
+            st->push_data({{"exec_id", task->id}});
+        }
+        if (background) {
+            return report_background(*task, st);
+        }
+        return wait_attached(*task, max_output, st, should_stop);
+    }
+
+    json run_in_runtime(const std::vector<std::string> & args, const json & params, size_t max_output, int timeout,
+                        server_tool::stream * st, const std::function<bool()> & should_stop) const {
         auto io = make_tools_io(params);
 
         if (st) {
@@ -2049,27 +2178,72 @@ struct server_tool_exec_shell_command : server_tool {
         return {{"plain_text_response", text_output}};
     }
 
-    json start_background(const std::vector<std::string> & args, const json & params, server_tool::stream * st) const {
-        const std::string conv_id = json_value(params, "conversation_id", std::string());
-        if (conv_id.empty()) {
-            return {{"error", "a background task belongs to a conversation: the client must send the X-Conversation-Id header"}};
+    // waits for the command of an attached task, streaming its output, until it ends, the client leaves, or it is moved to the background
+    json wait_attached(tools_task & task, size_t max_output, server_tool::stream * st, const std::function<bool()> & should_stop) const {
+        auto client_gone = [&]() {
+            return st ? (st->alive && !st->alive()) : (should_stop && should_stop());
+        };
+        std::function<bool(const std::string &)> on_chunk = nullptr;
+        if (st) {
+            on_chunk = [st](const std::string & chunk) {
+                st->push(chunk);
+                return !st->alive || st->alive();
+            };
         }
-        if (!json_value(params, "runtime", std::string()).empty()) {
-            return {{"error", "background tasks do not run in a tools runtime yet"}};
-        }
-        tools_task_ptr task = tasks->start(args, conv_id, params);
+        subprocess_output out(max_output, on_chunk);
+        size_t consumed = 0;
+        task.output.read_from(0, [&](const char * buf, size_t len) {
+            out.add(buf, len);
+            consumed += len;
+            return true;
+        }, [&]() {
+            return !tasks->is_attached(task) || client_gone();
+        });
 
-        // the first output, so the model sees an early error without a second call
+        std::string text = console_output_to_utf8(out.text);
+        if (out.truncated) {
+            text += "\n[output truncated]";
+        }
+        if (!tasks->is_attached(task)) {
+            tasks->mark_read(task, consumed);
+            const std::string tail = string_format("\n[moved to the background as task %d: read its output and stop it with background_task]", task.id);
+            if (st) {
+                st->push(tail);
+                return json();
+            }
+            return {{"plain_text_response", text + tail}, {"task_id", task.id}};
+        }
+        if (!task.output.is_done()) {
+            tasks->stop(task);
+            tasks->remove(task);
+            return json();
+        }
+
+        const json result = tasks->to_json(task);
+        tasks->remove(task);
+        std::string tail = string_format("\n[exit code: %d]", result.at("exit_code").get<int>());
+        if (result.contains("timed_out")) {
+            tail += " [exit due to timed out]";
+        }
+        if (st) {
+            st->push(tail);
+            return json();
+        }
+        return {{"plain_text_response", text + tail}};
+    }
+
+    // the first output of a task started in the background, so the model sees an early error without a second call
+    json report_background(tools_task & task, server_tool::stream * st) const {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(SERVER_TOOL_TASK_FIRST_OUTPUT_MS);
-        task->output.read_from(0, [](const char *, size_t) { return true; }, [deadline]() {
+        task.output.read_from(0, [](const char *, size_t) { return true; }, [deadline]() {
             return std::chrono::steady_clock::now() >= deadline;
         });
-        const std::string text = tools_task_report(tasks->read_for_model(*task), tasks->to_json(*task));
+        const std::string text = tools_task_report(tasks->read_for_model(task), tasks->to_json(task));
         if (st) {
             st->push(text);
             return json();
         }
-        return {{"plain_text_response", text}, {"task_id", task->id}};
+        return {{"plain_text_response", text}, {"task_id", task.id}};
     }
 };
 
@@ -2575,12 +2749,19 @@ struct server_tool_get_info : server_tool {
 
 struct server_tool_stream_result : server_task_result {
     std::string chunk;
+    json data; // fields sent beside the chunk, e.g. the exec_id of a command
     bool done = false;
     std::string error_msg;
 
     json to_json() override {
         if (!done) {
-            return {{"chunk", chunk}};
+            json result = {{"chunk", chunk}};
+            if (data.is_object()) {
+                for (const auto & item : data.items()) {
+                    result[item.key()] = item.value();
+                }
+            }
+            return result;
         } else {
             json result = {{"done", true}};
             if (!error_msg.empty()) {
@@ -2596,6 +2777,13 @@ void server_tool::stream::push(const std::string & chunk) {
     auto r = std::make_unique<server_tool_stream_result>();
     r->id    = id;
     r->chunk = chunk;
+    qr.send(std::move(r));
+}
+
+void server_tool::stream::push_data(const json & data) {
+    auto r = std::make_unique<server_tool_stream_result>();
+    r->id   = id;
+    r->data = data;
     qr.send(std::move(r));
 }
 
@@ -3106,6 +3294,30 @@ void server_tools::setup_tasks_routes() {
         data["skipped"] = r.skipped;
         auto res = std::make_unique<server_http_res>();
         res->data = safe_json_to_str(data);
+        return res;
+    };
+
+    // POST /tools/tasks {"conv_id": c, "from_exec_id": n}: move a running command to the background, its call returns at once
+    handle_tasks_create = [this, res_error](const server_http_req & req) -> server_http_res_ptr {
+        std::string conv_id;
+        int exec_id = 0;
+        try {
+            const json body = json::parse(req.body);
+            conv_id = tools_task_conv_id(body.at("conv_id").get<std::string>());
+            exec_id = body.at("from_exec_id").get<int>();
+        } catch (...) {
+            return res_error(400, "expected a JSON body with conv_id and from_exec_id");
+        }
+        tools_task_ptr task = tasks ? tasks->get(exec_id, conv_id, true) : nullptr;
+        if (!task) {
+            return res_error(404, "no such command in this conversation");
+        }
+        std::string reason;
+        if (!tasks->detach(*task, reason)) {
+            return res_error(400, reason);
+        }
+        auto res = std::make_unique<server_http_res>();
+        res->data = safe_json_to_str(tasks->to_json(*task));
         return res;
     };
 
