@@ -407,7 +407,14 @@ static __global__ void mul_mat_vec_f(
             value *= x_scale[ids ? channel_x : 0];
         }
         if (use_bias) {
-            value += x_bias[tid*stride_col_dst + row];
+            if constexpr (std::is_same_v<T_dst, nv_bfloat16>) {
+                // a BF16 bias (the residual of BF16 activations, dense only) has the layout of dst
+                value += fusion.x_bias_bf16 ?
+                    ggml_cuda_cast<float>(((const nv_bfloat16 *) fusion.x_bias)[(dst - dst_ptr) + tid*stride_col_dst + row]) :
+                    x_bias[tid*stride_col_dst + row];
+            } else {
+                value += x_bias[tid*stride_col_dst + row];
+            }
         }
 
         if (use_gate) {
@@ -736,10 +743,13 @@ void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor 
         GGML_ASSERT(  ids || dst->ne[1] == 1);
         GGML_ASSERT((fusion->x_scale == nullptr && fusion->gate_scale == nullptr) || src0->type == GGML_TYPE_F8_E4M3);
         if (fusion->x_bias) {
-            GGML_ASSERT(fusion->x_bias->type == GGML_TYPE_F32);
+            // a BF16 bias (the residual of BF16 activations) is read with the layout of dst
+            GGML_ASSERT(fusion->x_bias->type == GGML_TYPE_F32 || (fusion->x_bias->type == GGML_TYPE_BF16 && dst->type == GGML_TYPE_BF16 &&
+                        !ids && ggml_are_same_layout(fusion->x_bias, dst)));
             GGML_ASSERT(fusion->x_bias->ne[0] == dst->ne[0]);
             GGML_ASSERT(!ids || fusion->x_bias->ne[1] == src0->ne[2]);
-            fusion_local.x_bias = fusion->x_bias->data;
+            fusion_local.x_bias      = fusion->x_bias->data;
+            fusion_local.x_bias_bf16 = fusion->x_bias->type == GGML_TYPE_BF16;
         }
         if (fusion->gate) {
             GGML_ASSERT(fusion->gate->type == src0->type && ggml_are_same_stride(fusion->gate, src0));

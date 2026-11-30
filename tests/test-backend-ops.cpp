@@ -9535,10 +9535,11 @@ struct test_mul_mat_add : public test_case {
     const int64_t k;
     const mul_mat_add_mode mode;
     const ggml_type type_dst; // type of the mat-mul results
+    const ggml_type type_res; // type of the residual
 
     test_mul_mat_add(ggml_type type_a, int64_t m, int64_t n, int64_t k, mul_mat_add_mode mode = MUL_MAT_ADD_MM_RES,
-            ggml_type type_dst = GGML_TYPE_F32)
-        : type_a(type_a), m(m), n(n), k(k), mode(mode), type_dst(type_dst) {
+            ggml_type type_dst = GGML_TYPE_F32, ggml_type type_res = GGML_TYPE_F32)
+        : type_a(type_a), m(m), n(n), k(k), mode(mode), type_dst(type_dst), type_res(type_res) {
         GGML_ASSERT(mode != MUL_MAT_ADD_B_INPLACE || m == k);
     }
 
@@ -9546,6 +9547,9 @@ struct test_mul_mat_add : public test_case {
         std::string s = VARS_TO_STR5(type_a, m, n, k, mode);
         if (type_dst != GGML_TYPE_F32) {
             s += "," + VAR_TO_STR(type_dst);
+        }
+        if (type_res != GGML_TYPE_F32) {
+            s += "," + VAR_TO_STR(type_res);
         }
         return s;
     }
@@ -9564,7 +9568,7 @@ struct test_mul_mat_add : public test_case {
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * a   = ggml_new_tensor_2d(ctx, type_a,        k, m);
         ggml_tensor * b   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
-        ggml_tensor * res = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, m, mode == MUL_MAT_ADD_ROW ? 1 : n);
+        ggml_tensor * res = ggml_new_tensor_2d(ctx, type_res, m, mode == MUL_MAT_ADD_ROW ? 1 : n);
 
         ggml_set_compute_type(ctx, type_dst);
         ggml_tensor * mm  = ggml_mul_mat(ctx, a, b);
@@ -15790,10 +15794,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q4_K,     GGML_GLU_OP_SWIGLU,   1,  256, 256, true, 16, 8, true,  false, true, false, { 1, 1 }, false, GGML_TYPE_BF16, GGML_TYPE_BF16));
     test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_BF16,     GGML_GLU_OP_SWIGLU,   1, 1024, 256, true, 16, 8, false, false, true, false, { 1, 1 }, false, GGML_TYPE_BF16, GGML_TYPE_BF16));
     test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q4_K,     GGML_GLU_OP_SWIGLU,  17, 5120, 256, true, 16, 8, true,  false, true, false, { 4, 2 }, false, GGML_TYPE_BF16, GGML_TYPE_BF16));
-    // BF16 result plus an F32 residual (fused into MMVQ/MMVF) and plus another BF16 result (not fused, the kernels read an F32 bias)
+    // BF16 result plus an F32 residual and plus another BF16 result (both fused into MMVQ/MMVF)
     test_cases.emplace_back(new test_mul_mat_add(GGML_TYPE_Q4_0, 1000, 1, 1024, MUL_MAT_ADD_MM_RES, GGML_TYPE_BF16));
     test_cases.emplace_back(new test_mul_mat_add(GGML_TYPE_BF16, 1000, 1, 1024, MUL_MAT_ADD_MM_RES, GGML_TYPE_BF16));
     test_cases.emplace_back(new test_mul_mat_add(GGML_TYPE_Q4_0, 1000, 1, 1024, MUL_MAT_ADD_MM_MM,  GGML_TYPE_BF16));
+    // BF16 result plus a BF16 residual, fused into MMVQ/MMVF. An F32 result plus a BF16 residual is not fused.
+    test_cases.emplace_back(new test_mul_mat_add(GGML_TYPE_Q4_0, 1000, 1, 1024, MUL_MAT_ADD_MM_RES, GGML_TYPE_BF16, GGML_TYPE_BF16));
+    test_cases.emplace_back(new test_mul_mat_add(GGML_TYPE_BF16, 1000, 1, 1024, MUL_MAT_ADD_MM_RES, GGML_TYPE_BF16, GGML_TYPE_BF16));
+    test_cases.emplace_back(new test_mul_mat_add(GGML_TYPE_Q4_0, 1000, 1, 1024, MUL_MAT_ADD_RES_MM, GGML_TYPE_F32,  GGML_TYPE_BF16));
     // BF16 results of the routed and the shared expert, fused into one MMVQ launch
     test_cases.emplace_back(new test_mul_mat_id_shared(GGML_TYPE_Q4_K, 1, GGML_TYPE_BF16));
 

@@ -816,6 +816,35 @@ static bool ggml_cuda_topk_moe_fusion(const struct ggml_cgraph * cgraph, int nod
     return true;
 }
 
+static bool ggml_cuda_nodes_overlap(const ggml_tensor * a, const ggml_tensor * b) {
+    const int64_t a_start = (int64_t) a->data;
+    const int64_t a_end   = a_start + ggml_backend_buft_get_alloc_size(a->buffer->buft, a);
+
+    const int64_t b_start = (int64_t) b->data;
+    const int64_t b_end   = b_start + ggml_backend_buft_get_alloc_size(b->buffer->buft, b);
+
+    if ((b_start <= a_start && a_start < b_end) || (a_start <= b_start && b_start < a_end)) {
+        return true;
+    }
+
+    return false;
+}
+
+// the fused mat-vec kernels read a bias with the element strides of the result
+static bool ggml_cuda_bias_has_dst_strides(const ggml_tensor * bias, const ggml_tensor * dst) {
+    const size_t ts_bias = ggml_type_size(bias->type);
+    const size_t ts_dst  = ggml_type_size(dst->type);
+    if (bias->nb[0] != ts_bias || dst->nb[0] != ts_dst) {
+        return false;
+    }
+    for (int i = 1; i < GGML_MAX_DIMS; ++i) {
+        if (bias->nb[i] / ts_bias != dst->nb[i] / ts_dst) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // returns whether the write (out) nodes overwrite the read nodes in operation
 static bool ggml_cuda_check_fusion_memory_ranges(const ggml_cgraph * cgraph,
                                                  const int           node_idx,
@@ -823,19 +852,7 @@ static bool ggml_cuda_check_fusion_memory_ranges(const ggml_cgraph * cgraph,
                                                  const int *         out_nodes,
                                                  const int           out_count,
                                                  const bool          is_topk_moe = false) {
-    auto nodes_overlap = [&](const ggml_tensor * a, const ggml_tensor * b) {
-        const int64_t a_start = (int64_t) a->data;
-        const int64_t a_end   = a_start + ggml_backend_buft_get_alloc_size(a->buffer->buft, a);
-
-        const int64_t b_start = (int64_t) b->data;
-        const int64_t b_end   = b_start + ggml_backend_buft_get_alloc_size(b->buffer->buft, b);
-
-        if ((b_start <= a_start && a_start < b_end) || (a_start <= b_start && b_start < a_end)) {
-            return true;
-        }
-
-        return false;
-    };
+    auto nodes_overlap = ggml_cuda_nodes_overlap;
 
     bool is_ok = true;
     // one block reads all logits before it writes, so logits may alias the out nodes
@@ -2392,19 +2409,24 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
             continue;
         }
 
-        if (bias_op == GGML_OP_ADD && !ggml_are_same_shape(bias_node->src[0], bias_node->src[1])) {
+        if (bias_op == GGML_OP_ADD && (!ggml_are_same_shape(bias_node->src[0], bias_node->src[1]) ||
+                !ggml_cuda_bias_has_dst_strides(bias_tensor, bias_node))) {
             continue;
         }
 
-        // the fused kernels read an F32 bias
-        if (bias_tensor->type != GGML_TYPE_F32) {
+        // the fused kernels read an F32 bias, MMVQ and MMVF also a BF16 one added to a BF16 result (the residual of BF16
+        // activations); the bias is read, not computed, by them
+        const bool bias_bf16 = bias_tensor->type == GGML_TYPE_BF16 && bias_op == GGML_OP_ADD &&
+            mm_node->type == GGML_TYPE_BF16 && bias_node->type == GGML_TYPE_BF16;
+        if ((bias_tensor->type != GGML_TYPE_F32 && !bias_bf16) || bias_tensor == mm_node) {
             continue;
         }
 
         ggml_cuda_mm_fusion_args_host fusion_data{};
         fusion_data.x_bias = bias_tensor;
 
-        if (ggml_cuda_should_fuse_mul_mat_vec_f(mm_node)) {
+        // MMVF reads all of src1 while it writes the result
+        if (ggml_cuda_should_fuse_mul_mat_vec_f(mm_node) && !ggml_cuda_nodes_overlap(bias_node, src1)) {
             ggml_cuda_mul_mat_vec_f(*cuda_ctx, src0, src1, ids, bias_node, &fusion_data);
             fused_mul_mat_vec = true;
             fused_node_count  = 2;
