@@ -87,7 +87,8 @@ static inline bool htp_is_int_hmx_weight_type(int wtype) {
            wtype == HTP_TYPE_Q3_K    || wtype == HTP_TYPE_Q6_K  ||
            wtype == HTP_TYPE_IQ2_XXS || wtype == HTP_TYPE_Q4_1  ||
            wtype == HTP_TYPE_Q4_K    || wtype == HTP_TYPE_Q5_1  ||
-           wtype == HTP_TYPE_Q5_K    || wtype == HTP_TYPE_Q2_K;
+           wtype == HTP_TYPE_Q5_K    || wtype == HTP_TYPE_Q2_K  ||
+           wtype == HTP_TYPE_F8_E4M3;
 }
 
 static inline uint32_t htp_int_hmx_min_k(int wtype) {
@@ -302,7 +303,7 @@ static inline size_t htp_mm_f16_tiled_row_size(uint32_t ne) {
 }
 
 static inline size_t htp_mm_tiled_act_row_size(int weight_type, uint32_t ne) {
-    if (weight_type == HTP_TYPE_F16) {
+    if (weight_type == HTP_TYPE_F16 || weight_type == HTP_TYPE_F8_E4M3) {
         return htp_mm_f16_tiled_row_size(ne);
     }
     return htp_mm_weight_has_offset(weight_type) ? htp_mm_q8_1_tiled_row_size(ne) : htp_mm_q8_0_tiled_row_size(ne);

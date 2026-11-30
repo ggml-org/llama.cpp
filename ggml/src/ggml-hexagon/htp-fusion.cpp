@@ -1,5 +1,6 @@
 #include "htp-fusion.h"
 #include "htp-kparams.h"
+#include "htp-repack.h"
 #include "ggml-impl.h"
 
 #include <algorithm>
@@ -944,11 +945,11 @@ bool htp_fusion_can_stack(const struct ggml_tensor * a) {
             if (!htp_fusion_enabled(HTP_FUSE_MUL_MAT_NX)) return false;
             if (htp_is_hadamard(a)) return false;
             if (a->src[0]->ne[2] != 1 || a->src[0]->ne[3] != 1) return false;
-            return ggml_is_quantized(a->src[0]->type) ||
+            return htp_is_quantized_weight_type(a->src[0]->type) ||
                    (a->src[0]->type == GGML_TYPE_F16 && a->src[0]->ne[0] % 32 == 0);
         case GGML_OP_MUL_MAT_ID:
             if (!htp_fusion_enabled(HTP_FUSE_MUL_MAT_ID_NX)) return false;
-            return a->src[2] != nullptr && ggml_is_quantized(a->src[0]->type);
+            return a->src[2] != nullptr && htp_is_quantized_weight_type(a->src[0]->type);
         default:
             return false;
     }

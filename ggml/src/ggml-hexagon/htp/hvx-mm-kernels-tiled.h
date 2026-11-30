@@ -2425,6 +2425,74 @@ static void tiled_vec_dot_nvfp4_32x2(const uint32_t n, void * restrict s0, void 
     store_row(s1, valid_rows, v_sum_float_c1, sz1);
 }
 
+#define F8_E4M3_SIGN_MASK      0x80    // sign bit in FP8 E4M3
+#define F8_E4M3_F16_MAN_SHIFT  7       // 10 - 3 mantissa bits
+#define F8_E4M3_F16_REBIAS     0x2000  // (15 - 7) << 10
+#define F8_E4M3_F16_SUB_SCALE  0x1800  // 2^-9 as fp16 bits
+
+// Signed F8_E4M3 codes in the low byte of each halfword -> fp16 (0x7F/0xFF NaN -> 0)
+static inline HVX_Vector f8_e4m3_to_f16(HVX_Vector v_code) {
+    HVX_Vector v_mask = Q6_Vh_vsplat_R(NVFP4_UE4M3_MASK);
+    HVX_Vector v_abs  = Q6_V_vand_VV(v_code, v_mask);
+    HVX_Vector v_sign = Q6_Vh_vasl_VhR(Q6_V_vand_VV(v_code, Q6_Vh_vsplat_R(F8_E4M3_SIGN_MASK)), 8);
+
+    HVX_Vector v_norm = Q6_Vh_vadd_VhVh(Q6_Vh_vasl_VhR(v_abs, F8_E4M3_F16_MAN_SHIFT), Q6_Vh_vsplat_R(F8_E4M3_F16_REBIAS));
+    HVX_Vector v_sub  = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(v_abs), Q6_Vh_vsplat_R(F8_E4M3_F16_SUB_SCALE)));
+
+    HVX_VectorPred q_sub = Q6_Q_vcmp_gt_VhVh(Q6_Vh_vsplat_R(NVFP4_UE4M3_MIN_NORMAL), v_abs);
+    HVX_VectorPred q_nan = Q6_Q_vcmp_eq_VhVh(v_abs, v_mask);
+
+    return Q6_V_vmux_QVV(q_nan, Q6_V_vzero(), Q6_V_vor_VV(Q6_V_vmux_QVV(q_sub, v_sub, v_norm), v_sign));
+}
+
+static void tiled_vec_dot_f8_e4m3_32x1(const uint32_t n, void * restrict s, const void * restrict vx, const void * restrict vy, uint32_t valid_rows, const void * restrict sz, hvx_tiled_store_row_fn_t store_row) {
+    const HVX_Vector * restrict vptr  = (const HVX_Vector *) vx;
+    const HVX_Vector * restrict v_act = (const HVX_Vector *) vy;
+    const uint32_t n_vecs = ((n + 31) / 32) * 8;
+
+    HVX_VectorPair acc = Q6_W_vzero();
+
+    for (uint32_t i = 0; i < n_vecs; i++) {
+        HVX_VectorPair vp_u16 = Q6_Wuh_vunpack_Vub(vptr[i]);
+        HVX_VectorPair vp_k   = Q6_W_vdeal_VVR(Q6_V_hi_W(vp_u16), Q6_V_lo_W(vp_u16), -4);
+        HVX_Vector     v_w0   = f8_e4m3_to_f16(Q6_V_lo_W(vp_k));
+        HVX_Vector     v_w1   = f8_e4m3_to_f16(Q6_V_hi_W(vp_k));
+        acc = hvx_vec_mpyacc_f32_f16(acc, v_w0, v_act[2 * i + 0]);
+        acc = hvx_vec_mpyacc_f32_f16(acc, v_w1, v_act[2 * i + 1]);
+    }
+
+    HVX_Vector v_sum = hvx_vec_add_f32_f32(Q6_V_lo_W(acc), Q6_V_hi_W(acc));
+
+    store_row(s, valid_rows, v_sum, sz);
+}
+
+static void tiled_vec_dot_f8_e4m3_32x2(const uint32_t n, void * restrict s0, void * restrict s1, const void * restrict vx, const void * restrict vy0, const void * restrict vy1, uint32_t valid_rows, const void * restrict sz0, const void * restrict sz1, hvx_tiled_store_row_fn_t store_row) {
+    const HVX_Vector * restrict vptr   = (const HVX_Vector *) vx;
+    const HVX_Vector * restrict v_act0 = (const HVX_Vector *) vy0;
+    const HVX_Vector * restrict v_act1 = (const HVX_Vector *) vy1;
+    const uint32_t n_vecs = ((n + 31) / 32) * 8;
+
+    HVX_VectorPair acc0 = Q6_W_vzero();
+    HVX_VectorPair acc1 = Q6_W_vzero();
+
+    for (uint32_t i = 0; i < n_vecs; i++) {
+        HVX_VectorPair vp_u16 = Q6_Wuh_vunpack_Vub(vptr[i]);
+        HVX_VectorPair vp_k   = Q6_W_vdeal_VVR(Q6_V_hi_W(vp_u16), Q6_V_lo_W(vp_u16), -4);
+        HVX_Vector     v_w0   = f8_e4m3_to_f16(Q6_V_lo_W(vp_k));
+        HVX_Vector     v_w1   = f8_e4m3_to_f16(Q6_V_hi_W(vp_k));
+        acc0 = hvx_vec_mpyacc_f32_f16(acc0, v_w0, v_act0[2 * i + 0]);
+        acc1 = hvx_vec_mpyacc_f32_f16(acc1, v_w0, v_act1[2 * i + 0]);
+        acc0 = hvx_vec_mpyacc_f32_f16(acc0, v_w1, v_act0[2 * i + 1]);
+        acc1 = hvx_vec_mpyacc_f32_f16(acc1, v_w1, v_act1[2 * i + 1]);
+    }
+
+    HVX_Vector v_sum0 = hvx_vec_add_f32_f32(Q6_V_lo_W(acc0), Q6_V_hi_W(acc0));
+    HVX_Vector v_sum1 = hvx_vec_add_f32_f32(Q6_V_lo_W(acc1), Q6_V_hi_W(acc1));
+
+    store_row(s0, valid_rows, v_sum0, sz0);
+    store_row(s1, valid_rows, v_sum1, sz1);
+}
+
 static void tiled_vec_dot_f16_32x1(const uint32_t n, void * restrict s, const void * restrict vx, const void * restrict vy, uint32_t valid_rows, const void * restrict sz, hvx_tiled_store_row_fn_t store_row) {
     const HVX_Vector * restrict vptr  = (const HVX_Vector *) vx;
     const HVX_Vector * restrict v_act = (const HVX_Vector *) vy;

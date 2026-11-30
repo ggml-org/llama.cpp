@@ -687,7 +687,7 @@ static bool htp_matmul_is_hmx_eligible(
     }
 
     const bool is_tiled = ggml_hexagon_tensor_will_tile(src0);
-    if (ggml_is_quantized((ggml_type) wtype) && !is_tiled) {
+    if (htp_is_quantized_weight_type((ggml_type) wtype) && !is_tiled) {
         return false;
     }
     if (!is_matmul_id && is_batched && is_tiled) {
@@ -1129,6 +1129,12 @@ static bool htp_matmul_check_types(
                 }
                 return true;
 
+            case GGML_TYPE_F8_E4M3:
+                if (!ggml_is_contiguous(src0) || ggml_is_permuted(src0) || ggml_is_view(src0)) {
+                    return false;
+                }
+                return src0->ne[0] >= 32 && (src0->ne[0] % 32 == 0) && src0->ne[3] == 1;
+
             case GGML_TYPE_F16:
             case GGML_TYPE_F32:
             case GGML_TYPE_BF16:
@@ -1171,6 +1177,12 @@ static bool htp_matmul_check_types(
                 return false;
             }
             return src0->ne[0] % ggml_blck_size(src0->type) == 0;
+
+        case GGML_TYPE_F8_E4M3:
+            if (!ggml_is_contiguous(src0) || ggml_is_permuted(src0) || ggml_is_view(src0)) {
+                return false;
+            }
+            return src0->ne[0] >= 32 && (src0->ne[0] % 32 == 0) && src0->ne[3] == 1;
 
         case GGML_TYPE_F32:
         case GGML_TYPE_F16:

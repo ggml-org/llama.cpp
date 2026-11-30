@@ -920,10 +920,10 @@ static void quantize_f16_q8_1_s16_tiled_block(const htp_thread_t * th, unsigned 
     htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_A_QUANT, mmctx->quant_ib_first[ith]);
 }
 
-// q8_1 for weight types with offsets (q8_1_s16 for Q2_K), f16_tiled for F16, otherwise q8_0
+// q8_1 for weight types with offsets (q8_1_s16 for Q2_K), f16_tiled for F16/F8_E4M3, otherwise q8_0
 static inline work_queue_func_t htp_mm_act_quant_row_func(int weight_type, int act_type) {
     const bool act_f16 = (act_type == HTP_TYPE_F16);
-    if (weight_type == HTP_TYPE_F16) {
+    if (weight_type == HTP_TYPE_F16 || weight_type == HTP_TYPE_F8_E4M3) {
         return act_f16 ? quantize_f16_f16_tiled : quantize_f32_f16_tiled;
     }
     if (weight_type == HTP_TYPE_Q2_K) {
@@ -937,7 +937,7 @@ static inline work_queue_func_t htp_mm_act_quant_row_func(int weight_type, int a
 
 static inline work_queue_func_t htp_mm_act_quant_block_func(int weight_type, int act_type) {
     const bool act_f16 = (act_type == HTP_TYPE_F16);
-    if (weight_type == HTP_TYPE_F16) {
+    if (weight_type == HTP_TYPE_F16 || weight_type == HTP_TYPE_F8_E4M3) {
         return act_f16 ? quantize_f16_f16_tiled_block : quantize_f32_f16_tiled_block;
     }
     if (weight_type == HTP_TYPE_Q2_K) {
@@ -1885,6 +1885,11 @@ static int hvx_mm_init_tiled_vec_dot(struct htp_mm_context * mmctx, enum htp_dat
             mmctx->vec_dot_32x1 = tiled_vec_dot_nvfp4_32x1;
             mmctx->vec_dot_32x2 = tiled_vec_dot_nvfp4_32x2;
             return 0;
+        case HTP_TYPE_F8_E4M3:
+            mmctx->type         = "f8_e4m3_tiled-f16";
+            mmctx->vec_dot_32x1 = tiled_vec_dot_f8_e4m3_32x1;
+            mmctx->vec_dot_32x2 = tiled_vec_dot_f8_e4m3_32x2;
+            return 0;
         case HTP_TYPE_Q1_0:
             mmctx->type         = "q1_0_tiled-f32";
             mmctx->vec_dot_32x1 = tiled_vec_dot_q1_0_32x1;
@@ -2658,6 +2663,7 @@ static inline tiled_dequant_task_fn_t hmx_get_dequant_worker_fn(int weight_type,
         case HTP_TYPE_Q4_K:   return dequantize_tiled_weight_to_fp16_task_q4_1;
         case HTP_TYPE_MXFP4:  return dequantize_tiled_weight_to_fp16_task_mxfp4;
         case HTP_TYPE_NVFP4:  return dequantize_tiled_weight_to_fp16_task_nvfp4;
+        case HTP_TYPE_F8_E4M3: return dequantize_tiled_weight_to_fp16_task_f8_e4m3;
         case HTP_TYPE_IQ2_XXS: return dequantize_tiled_weight_to_fp16_task_iq2_xxs;
         case HTP_TYPE_Q8_0:   return dequantize_tiled_weight_to_fp16_task_q8_0;
         case HTP_TYPE_Q5_0:   return dequantize_tiled_weight_to_fp16_task_q5_0;
@@ -2673,6 +2679,10 @@ static inline tiled_dequant_task_fn_t hmx_get_dequant_worker_fn(int weight_type,
         case HTP_TYPE_F32:    return quantize_f32_weight_to_fp16_tiles_task;
         default:              return NULL;
     }
+}
+
+static inline bool hmx_fp16_scales_in_dequant(int weight_type) {
+    return weight_type == HTP_TYPE_NVFP4 || weight_type == HTP_TYPE_F8_E4M3;
 }
 
 static void dequantize_tiled_weight_chunk_to_fp16_tiles_scaled(
@@ -2707,7 +2717,9 @@ static void dequantize_tiled_weight_chunk_to_fp16_tiles_scaled(
     state.n_tiles_per_task  = n_tiles_per_task;
     state.dst               = vtcm_dst;
     state.src               = (const uint8_t *)weight_src_ddr;
-    state.task_fn           = (weight_type == HTP_TYPE_NVFP4 && w_scale) ? dequantize_tiled_weight_to_fp16_task_nvfp4_scaled : dequant_worker_fn;
+    state.task_fn           = (weight_type == HTP_TYPE_NVFP4 && w_scale) ? dequantize_tiled_weight_to_fp16_task_nvfp4_scaled
+                            : (weight_type == HTP_TYPE_F8_E4M3 && w_scale) ? dequantize_tiled_weight_to_fp16_task_f8_e4m3_scaled
+                            : dequant_worker_fn;
     state.n_cols            = n_cols;
     state.k_block           = k_block;
     state.row_stride        = row_stride;
@@ -3853,7 +3865,7 @@ static int hmx_mm_2d_f32(struct htp_ops_context *octx,
     if (has_scale) {
         htp_mm_dma_load_scale(weight_dma, vtcm_scale, scale_addr, scale_bytes, !scale_per_channel);
     }
-    const bool     scale_in_dequant  = has_scale && !is_int_hmx && (weight_type == HTP_TYPE_NVFP4);
+    const bool     scale_in_dequant  = has_scale && !is_int_hmx && hmx_fp16_scales_in_dequant(weight_type);
     const bool     scale_in_epilogue = has_scale && !is_int_hmx && !scale_in_dequant;
     const uint32_t scale_ct_stride   = scale_per_channel ? 32u : 0u;
     const uint32_t scale_c_mask      = scale_per_channel ? ~0u : 0u;
@@ -4671,7 +4683,7 @@ static int hmx_mm_nx_glu_fp16_2d(struct htp_ops_context * octx, const struct htp
     const struct htp_tensor * s_gate = ((kparams->scale_mask & 1u) != 0) ? octx->src[3] : NULL;
     const struct htp_tensor * s_up   = ((kparams->scale_mask & 2u) != 0) ? octx->src[4] : NULL;
     const bool     has_any_scale     = (s_gate != NULL || s_up != NULL);
-    const bool     scale_in_dequant  = has_any_scale && (weight_type == HTP_TYPE_NVFP4);
+    const bool     scale_in_dequant  = has_any_scale && hmx_fp16_scales_in_dequant(weight_type);
     const bool     scale_in_epilogue = has_any_scale && !scale_in_dequant;
 
     hmx_output_glu_state_t glu_state;
@@ -5238,7 +5250,7 @@ static int hmx_mm_nx_2d_f32(struct htp_ops_context * octx, const struct htp_mm_k
                 const bool     p_per_ch          = p_scale && htp_mm_scale_is_per_channel(htp_mm_scale_mode_get(kparams->scale_mode, p));
                 const uint32_t p_ct_stride       = p_per_ch ? 32u : 0u;
                 const uint32_t p_c_mask          = p_per_ch ? ~0u : 0u;
-                const bool     p_scale_in_deq    = p_scale && !is_int_hmx && (weight_type == HTP_TYPE_NVFP4);
+                const bool     p_scale_in_deq    = p_scale && !is_int_hmx && hmx_fp16_scales_in_dequant(weight_type);
                 const bool     p_scale_in_ep     = p_scale && !is_int_hmx && !p_scale_in_deq;
                 if (p_scale) {
                     const size_t p_sbytes = p_per_ch ? (n * sizeof(float)) : sizeof(float);
@@ -5459,7 +5471,7 @@ static int hmx_mm_nx_2d_f32(struct htp_ops_context * octx, const struct htp_mm_k
                 const bool     p_per_ch          = p_scale && htp_mm_scale_is_per_channel(htp_mm_scale_mode_get(kparams->scale_mode, p));
                 const uint32_t p_ct_stride       = p_per_ch ? 32u : 0u;
                 const uint32_t p_c_mask          = p_per_ch ? ~0u : 0u;
-                const bool     p_scale_in_deq    = p_scale && !is_int_hmx && (weight_type == HTP_TYPE_NVFP4);
+                const bool     p_scale_in_deq    = p_scale && !is_int_hmx && hmx_fp16_scales_in_dequant(weight_type);
                 const bool     p_scale_in_ep     = p_scale && !is_int_hmx && !p_scale_in_deq;
                 if (p_scale) {
                     const size_t p_sbytes = p_per_ch ? (n * sizeof(float)) : sizeof(float);
@@ -6160,7 +6172,7 @@ static int hmx_mm_id_2d_f32(struct htp_ops_context *octx,
     if (has_scale) {
         htp_mm_dma_load_scale(weight_dma, vtcm_scale, scale_addr, scale_bytes, !scale_per_channel);
     }
-    const bool     scale_in_dequant  = has_scale && (weight_type == HTP_TYPE_NVFP4);
+    const bool     scale_in_dequant  = has_scale && hmx_fp16_scales_in_dequant(weight_type);
     const bool     scale_in_epilogue = has_scale && !scale_in_dequant;
     const uint32_t scale_ct_stride   = scale_per_channel ? 32u : 0u;
     const uint32_t scale_c_mask      = scale_per_channel ? ~0u : 0u;
