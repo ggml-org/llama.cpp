@@ -127,6 +127,9 @@ static inline int32x4_t ggml_hsum_4x_s16(const int16x8_t * acc) {
 // Sum each of 4 int32 accumulators into one int32 lane
 static inline int32x4_t ggml_hsum_4x_s32(const int32x4_t * acc) {
     return vpaddq_s32(vpaddq_s32(acc[0], acc[1]), vpaddq_s32(acc[2], acc[3]));
+}
+#endif
+
 #if defined(__aarch64__) && defined(__ARM_FEATURE_SVE)
 // Widening operation
 static inline svfloat32_t load_f16_as_f32_sve(const __fp16 * p, svbool_t pg32) {
