@@ -13,6 +13,7 @@ export * from './recommended-mcp-servers.constants';
 export * from './storage.constants';
 export * from './icons.constants';
 export * from './attachment-menu.constants';
+export * from './tool-permission-mode.constants';
 export * from './auto-scroll.constants';
 export * from './context-gauge-dial.constants';
 export * from './conversation-import.constants';

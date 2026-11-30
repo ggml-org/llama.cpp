@@ -124,11 +124,13 @@ export {
 	BackgroundTaskStatus,
 	BackgroundTasksServerEvent,
 	BuiltInTool,
+	BypassConfirmStep,
 	GlobSearchType,
 	SearchChatsMessageSelection,
 	SearchChatsOrder,
 	ToolSource,
 	ToolPermissionDecision,
+	ToolPermissionMode,
 	ToolResponseField
 } from './tools.enums';
 

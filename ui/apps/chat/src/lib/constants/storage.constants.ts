@@ -14,6 +14,7 @@ export const STORAGE_APP_NAME_DEPRECATED = 'LlamaCppWebui';
 /** @deprecated Deprecated IndexedDB name — will be removed after all users have migrated */
 export const DB_APP_NAME_DEPRECATED = 'LlamacppWebui';
 
+export const TOOL_PERMISSION_MODE_LOCALSTORAGE_KEY = `${STORAGE_APP_NAME}.toolPermissionMode`;
 export const ALWAYS_ALLOWED_TOOLS_LOCALSTORAGE_KEY = `${STORAGE_APP_NAME}.alwaysAllowedTools`;
 
 export const CONFIG_LOCALSTORAGE_KEY = `${STORAGE_APP_NAME}.config`;

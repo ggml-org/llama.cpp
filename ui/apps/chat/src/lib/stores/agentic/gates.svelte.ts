@@ -137,7 +137,7 @@ export class AgenticGates {
 	): Promise<ToolPermissionDecision> {
 		const permissionKey = toolsStore.getPermissionKey(toolName);
 
-		if (permissionKey && permissionsStore.hasTool(permissionKey)) {
+		if (permissionsStore.runsWithoutAsking(permissionKey)) {
 			return ToolPermissionDecision.ONCE;
 		}
 
