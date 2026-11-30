@@ -3039,6 +3039,7 @@ struct test_rms_norm_mul_rope : public test_case {
     const ggml_type type; // type of a, the weights are F32
     const int n_rot;
     const ggml_type type_cast; // the rope result is cast to this type, GGML_TYPE_COUNT = no cast
+    const bool ff; // rope freq factors
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -3058,6 +3059,9 @@ struct test_rms_norm_mul_rope : public test_case {
         if (type_cast != GGML_TYPE_COUNT) {
             s += "," + VAR_TO_STR(type_cast);
         }
+        if (ff) {
+            s += "," + VAR_TO_STR(ff);
+        }
         return s;
     }
 
@@ -3065,9 +3069,9 @@ struct test_rms_norm_mul_rope : public test_case {
                            bool set_rows = false, bool broadcast = false, int mode = GGML_ROPE_TYPE_NORMAL,
                            bool mul = true, bool rope = true, ggml_type set_rows_type = GGML_TYPE_F16,
                            bool yarn = false, bool truncate = true, ggml_type type = GGML_TYPE_F32,
-                           int n_rot = 0, ggml_type type_cast = GGML_TYPE_COUNT)
+                           int n_rot = 0, ggml_type type_cast = GGML_TYPE_COUNT, bool ff = false)
         : ne(ne), eps(eps), multi_add(multi_add), mul(mul), rope(rope), set_rows(set_rows), broadcast(broadcast),
-          set_rows_type(set_rows_type), mode(mode), yarn(yarn), truncate(truncate), type(type), n_rot(n_rot), type_cast(type_cast) {}
+          set_rows_type(set_rows_type), mode(mode), yarn(yarn), truncate(truncate), type(type), n_rot(n_rot), type_cast(type_cast), ff(ff) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * a = ggml_new_tensor_4d(ctx, type, ne[0], ne[1], ne[2], ne[3]);
@@ -3106,6 +3110,12 @@ struct test_rms_norm_mul_rope : public test_case {
 
             const int n_dims = n_rot > 0 ? n_rot : (int) ne[0];
 
+            ggml_tensor * freq = nullptr;
+            if (ff) {
+                freq = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_dims/2);
+                ggml_set_name(freq, "freq");
+            }
+
             if (is_mrope) {
                 const int pairs = n_dims / 2;
                 int sections[4] = {
@@ -3114,9 +3124,9 @@ struct test_rms_norm_mul_rope : public test_case {
                     n_rot > 0 ? pairs / 3               : n_dims / 3,
                     0
                 };
-                a = ggml_rope_multi(ctx, a, pos, nullptr, n_dims, sections, mode, n_ctx_orig, freq_base, freq_scale, ext_factor, 1.0f, 32.0f, 1.0f);
-            } else if (yarn) {
-                a = ggml_rope_ext(ctx, a, pos, nullptr, n_dims, mode, n_ctx_orig, freq_base, freq_scale, ext_factor, 1.0f, 32.0f, 1.0f);
+                a = ggml_rope_multi(ctx, a, pos, freq, n_dims, sections, mode, n_ctx_orig, freq_base, freq_scale, ext_factor, 1.0f, 32.0f, 1.0f);
+            } else if (yarn || ff) {
+                a = ggml_rope_ext(ctx, a, pos, freq, n_dims, mode, n_ctx_orig, freq_base, freq_scale, ext_factor, 1.0f, 32.0f, 1.0f);
             } else {
                 a = ggml_rope(ctx, a, pos, n_dims, mode);
             }
@@ -3153,6 +3163,9 @@ struct test_rms_norm_mul_rope : public test_case {
                     data[i] = yarn ? 127 + i * 67 : rand() % 512;
                 }
                 ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
+            } else if (strcmp(t->name, "freq") == 0) {
+                // freq factors in the range [0.9f, 1.1f], as in test_rope
+                init_tensor_uniform(t, 0.9f, 1.1f);
             } else {
                 init_tensor_uniform(t);
             }
@@ -13250,10 +13263,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             }
         }
     }
-    // BF16 x with the rope: 3 and 5 ops for one token, an F16 cache for more tokens, M-RoPE with partial rotation, and an F32 cache (not fused)
+    // BF16 x with the rope: 3 and 5 ops for one token, an F16 cache for more tokens (also with freq factors), M-RoPE with partial rotation, and an F32 cache (not fused)
     test_cases.emplace_back(new test_rms_norm_mul_rope({128, 8, 1, 1}, 1e-6f, false, false, true, GGML_ROPE_TYPE_NEOX,   true, true, GGML_TYPE_F16,  false, true, GGML_TYPE_BF16));
     test_cases.emplace_back(new test_rms_norm_mul_rope({128, 8, 1, 1}, 1e-6f, false, true,  true, GGML_ROPE_TYPE_NEOX,   true, true, GGML_TYPE_BF16, false, true, GGML_TYPE_BF16));
     test_cases.emplace_back(new test_rms_norm_mul_rope({128, 4, 3, 1}, 1e-6f, false, true,  true, GGML_ROPE_TYPE_NEOX,   true, true, GGML_TYPE_F16,  false, true, GGML_TYPE_BF16));
+    test_cases.emplace_back(new test_rms_norm_mul_rope({128, 4, 3, 1}, 1e-6f, false, true,  true, GGML_ROPE_TYPE_NEOX,   true, true, GGML_TYPE_F16,  false, true, GGML_TYPE_BF16, 0,  GGML_TYPE_COUNT, true));
     test_cases.emplace_back(new test_rms_norm_mul_rope({256, 8, 5, 1}, 1e-6f, false, true,  true, GGML_ROPE_TYPE_IMROPE, true, true, GGML_TYPE_F16,  false, true, GGML_TYPE_BF16, 64));
     test_cases.emplace_back(new test_rms_norm_mul_rope({128, 4, 3, 1}, 1e-6f, false, true,  true, GGML_ROPE_TYPE_NEOX,   true, true, GGML_TYPE_F32,  false, true, GGML_TYPE_BF16));
     // the same cast to F32 (CUDA fuses the cast too), and a cast to F16, which does not fuse
