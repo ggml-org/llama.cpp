@@ -258,6 +258,9 @@ struct mtmd_hparams {
     int32_t custom_image_min_tokens = -1;
     int32_t custom_image_max_tokens = -1;
 
+    // max image tokens of the model, set if set_default_max_tokens() lowered it, -1 otherwise
+    int32_t model_image_max_tokens = -1;
+
     void set_image_resize_algo(resize_algo algo, bool torch = false) {
         GGML_ASSERT(!(torch && algo == RESIZE_ALGO_LANCZOS) && "torchvision has no lanczos");
         image_resize_algo = static_cast<resize_algo>(torch ? algo | RESIZE_ALGO_FLAG_TORCH : algo);
@@ -288,6 +291,9 @@ struct mtmd_hparams {
         const int merge      = std::max(1, n_merge);
         const int patch_area = patch_size * patch_size * merge * merge;
         if (custom_image_max_tokens <= 0 && (image_max_pixels <= 0 || image_max_pixels > n_tokens * patch_area)) {
+            if (image_max_pixels > 0) {
+                model_image_max_tokens = image_max_pixels / patch_area;
+            }
             image_max_pixels = n_tokens * patch_area;
         }
         image_min_pixels = std::min(image_min_pixels, image_max_pixels);

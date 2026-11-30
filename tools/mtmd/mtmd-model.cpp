@@ -1475,6 +1475,11 @@ struct mtmd_model_loader {
                 if (hparams.image_max_pixels > 0) {
                     LOG_INF("%s: image_max_pixels:   %d%s\n", __func__, hparams.image_max_pixels, hparams.custom_image_max_tokens > 0 ? " (custom value)" : "");
                 }
+                if (hparams.model_image_max_tokens > 0) {
+                    LOG_WRN("%s: image max tokens is capped to %d by default, the model supports up to %d\n",
+                        __func__, model.image_max_tokens(), hparams.model_image_max_tokens);
+                    LOG_WRN("%s: use --image-max-tokens to raise it, this needs more memory\n", __func__);
+                }
                 if (hparams.preproc_max_tiles > 0) {
                     LOG_INF("%s: preproc_tiles:      %d - %d\n", __func__, hparams.preproc_min_tiles, hparams.preproc_max_tiles);
                 }
