@@ -212,6 +212,14 @@ export const uploadedPdf = createUploadedFile('attention-is-all-you-need.pdf', '
 	textContent: samplePdfText
 });
 
+// the form draws a page of a PDF it is about to send as images, so its chip previews like an image
+export const uploadedPdfPages = createUploadedFile('scanned-invoice.pdf', 'application/pdf', {
+	pdfPageCount: 3,
+	preview: photoUrl,
+	size: 351_048,
+	textContent: samplePdfText
+});
+
 export const uploadedAudio = createUploadedFile('voice-memo.wav', 'audio/wav', {
 	preview: toneAudioUrl,
 	size: 8_078

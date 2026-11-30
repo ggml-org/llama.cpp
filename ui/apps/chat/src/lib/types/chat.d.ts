@@ -40,6 +40,8 @@ export interface ChatUploadedFile {
 	type: string;
 	file: File;
 	preview?: string;
+	/** Pages of a PDF whose first page `preview` shows, so a thumbnail can count the rest. */
+	pdfPageCount?: number;
 	textContent?: string;
 	mcpPrompt?: {
 		serverName: string;

@@ -20,6 +20,7 @@
 		uploadedMcpPromptLoading,
 		uploadedNotes,
 		uploadedPdf,
+		uploadedPdfPages,
 		uploadedText,
 		uploadedVideo,
 		videoAttachment
@@ -57,6 +58,14 @@
 				imageHeight="h-48"
 				imageWidth="max-w-72"
 				readonly
+			/>
+		</StateGalleryItem>
+
+		<StateGalleryItem label="PDFs" note="one sent as text, one whose pages the model will see">
+			<ChatAttachmentsList
+				class="w-[40rem]"
+				{onFileRemove}
+				uploadedFiles={[uploadedPdf, uploadedPdfPages]}
 			/>
 		</StateGalleryItem>
 

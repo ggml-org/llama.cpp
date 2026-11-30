@@ -119,7 +119,10 @@
 	/>
 {:else if isPdfFile(item.attachment, item.uploadedFile) && item.preview}
 	{@const pageCount =
-		item.attachment?.type === AttachmentType.PDF ? (item.attachment.images?.length ?? 0) : 0}
+		// a sent PDF counts the pages the model got; one being written counts its own
+		item.attachment?.type === AttachmentType.PDF
+			? (item.attachment.images?.length ?? 0)
+			: (item.uploadedFile?.pdfPageCount ?? 0)}
 
 	<ChatAttachmentsListItemThumbnailImage
 		class="{layoutClasses} cursor-pointer {className} {scrollClasses}"
