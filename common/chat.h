@@ -244,9 +244,6 @@ struct common_chat_tool_choice {
     // Names of the tools the model may call, every tool when empty.
     std::vector<std::string> allowed;
 
-    // Hint derived from the parsed tool choice for the automatic parser.
-    std::string prompt_hint;
-
     common_chat_tool_choice() = default;
     common_chat_tool_choice(common_chat_tool_choice_mode mode) : mode(mode) {}
 
@@ -254,6 +251,12 @@ struct common_chat_tool_choice {
     bool operator!=(common_chat_tool_choice_mode other) const { return mode != other; }
 
     bool allows(const std::string & name) const;
+
+    // Instruction telling the model what this tool choice asks of it, empty when there is nothing to say.
+    std::string prompt_hint() const;
+
+    // Insert the prompt hint into the last user message.
+    void apply_prompt_hint(common_json & messages) const;
 
     bool is_auto() const { return mode == COMMON_CHAT_TOOL_CHOICE_AUTO; }
     bool is_required() const { return mode == COMMON_CHAT_TOOL_CHOICE_REQUIRED; }
