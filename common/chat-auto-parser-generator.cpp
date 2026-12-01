@@ -36,49 +36,49 @@ static void append_tool_choice_hint(const common_chat_template & tmpl, generatio
         --message_index;
         auto & message = inputs.messages.at(message_index);
         const auto & role = message.at("role");
-        const bool is_user = role == "user";
-        if (!is_user && role != "system") {
-            continue;
-        }
         auto & content = message.at("content");
-        if (!content.is_string() && !content.is_array()) {
-            if (is_user) {
+        auto * target = &content;
+        if (role == "user") {
+            if (content.is_array()) {
+                if (content.empty() || content.back().at("type") != "text") {
+                    content.push_back({{"type", "text"}, {"text", hint}});
+                    return;
+                }
+                target = &content.back().at("text");
+            } else if (!content.is_string()) {
                 return;
             }
-            continue;
-        }
 
-        if (is_user && content.is_string() && string_starts_with(content.get<std::string>(), "<tool_response>")) {
-            continue;
-        }
-
-        auto * target = &content;
-        if (content.is_array()) {
-            if (is_user) {
-                target = !content.empty() && content.back().at("type") == "text" ? &content.back().at("text") : nullptr;
-            } else {
-                const auto first_text = std::find_if(content.begin(), content.end(), [](const json & part) {
-                    return part.at("type") == "text";
-                });
-                target = first_text != content.end() ? &first_text.value().at("text") : nullptr;
-            }
-        }
-        if (!is_user) {
-            const auto system_text = target ? trim_whitespace(target->get<std::string>()) : std::string();
-            if (system_text.empty() || system_text == "/think" || system_text == "/no_think" || system_text == "/nothink") {
+            const auto message_text = target->get<std::string>();
+            if (string_ends_with(message_text, "</tool_response>")) {
                 continue;
             }
-        }
-        if (target) {
-            const auto message_text = target->get<std::string>();
-            if (is_user && string_ends_with(message_text, "/nothink") && tmpl.source().find("/nothink") != std::string::npos) {
+            if (string_ends_with(message_text, "/nothink") && tmpl.source().find("/nothink") != std::string::npos) {
                 return;
             }
             *target = message_text.empty() ? hint : message_text + "\n\n" + hint;
-        } else {
-            content.push_back({{"type", "text"}, {"text", hint}});
+            return;
+        } else if (role == "system") {
+            if (content.is_array()) {
+                const auto first_text = std::find_if(content.begin(), content.end(), [](const json & part) {
+                    return part.at("type") == "text";
+                });
+                if (first_text == content.end()) {
+                    continue;
+                }
+                target = &first_text.value().at("text");
+            } else if (!content.is_string()) {
+                continue;
+            }
+
+            const auto message_text = target->get<std::string>();
+            const auto system_text = trim_whitespace(message_text);
+            if (system_text.empty() || system_text == "/think" || system_text == "/no_think" || system_text == "/nothink") {
+                continue;
+            }
+            *target = message_text + "\n\n" + hint;
+            return;
         }
-        return;
     }
 }
 
