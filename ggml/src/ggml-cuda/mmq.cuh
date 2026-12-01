@@ -1727,5 +1727,11 @@ void ggml_cuda_mul_mat_q(
 
 bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t n_experts);
 
+// [TAG_GGML_PREC] true if MMQ keeps the src1 scales in fp32 for this type (D4 layout), MMVQ and the other layouts use fp16 scales
+bool ggml_cuda_mmq_has_f32_scale(enum ggml_type type);
+
+// [TAG_GGML_PREC] quantized src0 with a src1 that must not go below bf16 (values beyond the half range)
+bool ggml_cuda_mul_mat_src1_wide(const ggml_tensor * src0, const ggml_tensor * dst);
+
 // prec_requested: the src1 precision requested by the fused MUL_MATs.
 bool ggml_cuda_mmq_fusion_is_efficient(ggml_type type, ggml_prec prec_requested, int64_t nrows_x, int64_t ncols, int64_t nchannels, int device);

@@ -90,6 +90,18 @@ static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, con
     }
 }
 
+bool ggml_cuda_mmq_has_f32_scale(enum ggml_type type) {
+    return ggml_is_quantized(type) && mmq_get_q8_1_ds_layout(type) == MMQ_Q8_1_DS_LAYOUT_D4;
+}
+
+bool ggml_cuda_mul_mat_src1_wide(const ggml_tensor * src0, const ggml_tensor * dst) {
+    if (!ggml_is_quantized(src0->type)) {
+        return false;
+    }
+    const ggml_prec prec = ggml_prec_get_src(dst, 1);
+    return prec == GGML_PREC_F32 || prec == GGML_PREC_BF16;
+}
+
 // overrides the src1 precision requested by the graph, "auto" keeps the requested one
 static ggml_prec ggml_cuda_mmq_get_prec_env() {
     const char * env_c = getenv("GGML_CUDA_MMQ_PREC");
@@ -120,6 +132,11 @@ static ggml_prec ggml_cuda_mmq_get_prec_src1(const ggml_type type, const ggml_pr
     ggml_prec prec = prec_env;
     if (prec == GGML_PREC_UNDEFINED) {
         prec = prec_requested;
+    }
+
+    // [TAG_GGML_PREC] a float request only reaches MMQ for the types with fp32 src1 scales, see ggml_cuda_mmq_has_f32_scale
+    if (prec == GGML_PREC_F32 || prec == GGML_PREC_BF16 || prec == GGML_PREC_F16) {
+        return GGML_PREC_Q8;
     }
 
     // Q4 only for the FP4 types on Blackwell
