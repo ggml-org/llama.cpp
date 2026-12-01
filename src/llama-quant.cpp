@@ -529,7 +529,7 @@ static ggml_type llama_tensor_get_type_impl(quantize_state_impl & qs, ggml_type 
             // Experts may not be consecutive and simply dividing i_ffn_down by n_expert does not work,
             // so we need to parse the tensor name
             if (sscanf(tname, "blk.%d.", &i_layer) != 1) {
-                // the blocks of a decision head use their own numbering, they count as one layer
+                // the blocks of a decision head use their own numbering, block N is treated like backbone layer N
                 if (sscanf(tname, "dec.blk.%d.", &i_layer) == 1) {
                     return std::make_pair(i_layer, n_layer);
                 }
