@@ -222,7 +222,7 @@
 		<ModelsSelectorOption
 			baseOrgAvatar={dress.baseOrgAvatar}
 			hideOrgName={dress.hideOrgName}
-			isFav={modelsStore.favoriteModelIds.has(item.option.model)}
+			isFav={modelsStore.isFavorite(item.option.model)}
 			isHighlighted={false}
 			isSelected={false}
 			onKeyDown={() => {}}
@@ -236,7 +236,7 @@
 {#snippet defaultOption(item: ModelItem, dress: ModelRowDress)}
 	{@const { option } = item}
 	{@const isSelected = currentModel === option.model || activeId === option.id}
-	{@const isFav = modelsStore.favoriteModelIds.has(option.model)}
+	{@const isFav = modelsStore.isFavorite(option.model)}
 
 	<ModelsSelectorOption
 		baseOrgAvatar={dress.baseOrgAvatar}

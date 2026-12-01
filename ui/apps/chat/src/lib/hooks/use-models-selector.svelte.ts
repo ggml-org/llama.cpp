@@ -96,16 +96,17 @@ export function useModelsSelector(opts: UseModelsSelectorOptions): UseModelsSele
 	const loadedIds = $derived(new SvelteSet(loadedItems.map((item) => item.option.id)));
 	// loaded models lead the list: their own sections list them once, so a
 	// loaded favorite shows there and not twice
+	// a favorite is a model, not one of its quants: every quant of a favorited model comes along
 	const favoriteItems = $derived(
 		groupFavoriteOptions(
 			filteredOptions.filter((option) => !loadedIds.has(option.id)),
-			modelsStore.favoriteModelIds
+			modelsStore.favoriteRepoIds
 		)
 	);
 	// loaded models and favorites are listed once, at the top: the sections skip both
 	const sectionOptions = $derived(
 		filteredOptions.filter(
-			(option) => !modelsStore.favoriteModelIds.has(option.model) && !loadedIds.has(option.id)
+			(option) => !modelsStore.isFavorite(option.model) && !loadedIds.has(option.id)
 		)
 	);
 	const groupedFilteredOptions = $derived(groupModelOptions(sectionOptions));
@@ -255,7 +256,7 @@ export function useModelsSelector(opts: UseModelsSelectorOptions): UseModelsSele
 		},
 
 		isFavorite(model: string) {
-			return modelsStore.favoriteModelIds.has(model);
+			return modelsStore.isFavorite(model);
 		},
 
 		get isHighlightedCurrentModelActive() {

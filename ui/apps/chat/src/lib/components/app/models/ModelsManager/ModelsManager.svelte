@@ -48,9 +48,8 @@
 		findModelOption(uiStore.modelDetailsFocus, allModels, downloads)?.id ?? null
 	);
 
-	let isFavorite = $derived((option: ModelOption) =>
-		modelsStore.favoriteModelIds.has(option.model)
-	);
+	// the heart belongs to the model, not to the quant it was pressed on
+	let isFavorite = $derived((option: ModelOption) => modelsStore.isFavorite(option.model));
 	let matching = $derived.by(() => {
 		// the term matches what the selector search matches: name, model, aliases and tags
 		const searched = filterModelOptions(allModels, filter);
@@ -118,25 +117,14 @@
 			if (remaining.length > 0) rest.push({ ...entry, base: remaining[0], quants: remaining });
 		}
 
-		// a favorite quant stands on its own, listed flat like a loaded one, and the
-		// quants left behind stay with their repo in the local block
+		// a favorited model carries all of its quants into the favorites block with it: the heart is
+		// the model's, so a family never splits between the blocks
 		const favorites: ModelQuantGroup[] = [];
 		const localRest: ModelQuantGroup[] = [];
 
 		for (const entry of rest) {
-			for (const quant of entry.quants) {
-				if (modelsStore.favoriteModelIds.has(quant.model)) {
-					favorites.push({ ...entry, base: quant, key: quant.id, quants: [quant] });
-				}
-			}
-
-			const remaining = entry.quants.filter(
-				(quant) => !modelsStore.favoriteModelIds.has(quant.model)
-			);
-
-			if (remaining.length > 0) {
-				localRest.push({ ...entry, base: remaining[0], quants: remaining });
-			}
+			if (isFavorite(entry.base)) favorites.push(entry);
+			else localRest.push(entry);
 		}
 
 		const { hidden, local } = splitHiddenQuants(localRest, (option) =>

@@ -126,7 +126,7 @@
 		pickQuickModels({
 			activeId: ms.activeId,
 			dictationModel: voiceStore.dictationModel,
-			favoriteIds: modelsStore.favoriteModelIds,
+			favoriteIds: modelsStore.favoriteRepoIds,
 			limit: MODELS_SHEET_QUICK_COUNT,
 			loadedIds: new Set(ms.loadedItems.map((item) => item.option.id)),
 			options: ms.options.filter((option) => !modelsStore.isHidden(option.id)),
