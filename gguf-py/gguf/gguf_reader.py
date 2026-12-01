@@ -26,6 +26,7 @@ from gguf.constants import (
     GGML_QUANT_SIZES,
     GGUF_DEFAULT_ALIGNMENT,
     GGUF_MAGIC,
+    GGUF_MAGIC_BIG_ENDIAN,
     GGUF_VERSION,
     GGMLQuantizationType,
     GGUFValueType,
@@ -138,8 +139,12 @@ class GGUFReader:
         self.data = np.memmap(path, mode = mode)
         offs = 0
 
-        # Check for GGUF magic
-        if self._get(offs, np.uint32, override_order = '<')[0] != GGUF_MAGIC:
+        # Check for GGUF magic. Big-endian files use the byte-swapped magic
+        # ("FUGG") so the endianness can be determined from the file itself.
+        magic = self._get(offs, np.uint32, override_order = '<')[0]
+        if magic == GGUF_MAGIC_BIG_ENDIAN:
+            self.byte_order = 'S'
+        elif magic != GGUF_MAGIC:
             raise ValueError('GGUF magic invalid')
         offs += 4
 

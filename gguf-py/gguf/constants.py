@@ -8,6 +8,8 @@ from typing import Any
 #
 
 GGUF_MAGIC             = 0x46554747  # "GGUF"
+GGUF_MAGIC_BIG_ENDIAN  = 0x47475546  # "FUGG" - big-endian files use this magic so a reader of
+                                      # the opposite byte order can detect it from the magic itself
 GGUF_VERSION           = 3
 GGUF_DEFAULT_ALIGNMENT = 32
 GGML_QUANT_VERSION     = 2  # GGML_QNT_VERSION from ggml.h
