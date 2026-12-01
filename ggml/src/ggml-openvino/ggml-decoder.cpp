@@ -335,6 +335,12 @@ bool match_moe_block(const ggml_tensor * sum_add, moe_block & block) {
         gate->src[1] != up->src[1] || gate->src[2] != ids || up->src[2] != ids) {
         return false;
     }
+    // translate_moe_tiled applies no scale of ggml_mul_mat_id_ext
+    for (const ggml_tensor * mm : {gate, up, down}) {
+        if (ggml_get_src_scale(mm, 0) || ggml_get_src_scale(mm, 1)) {
+            return false;
+        }
+    }
     // ids = view(argsort(probs)) or top_k(probs)
     const ggml_tensor * selection = ids;
     while (selection != nullptr && selection->op == GGML_OP_VIEW) {
