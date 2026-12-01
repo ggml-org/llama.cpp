@@ -39,6 +39,13 @@ export {
 	buildSiblingInfoMap
 } from './branching';
 
+// Conversation traces (sharing to Hugging Face)
+export {
+	buildConversationTrace,
+	buildTracePreview,
+	type ConversationTraceOptions
+} from './conversation-trace';
+
 // Code
 export {
 	highlightCode,
@@ -248,7 +255,7 @@ export {
 	type PathQuery
 } from './working-directory';
 
-export { resolveTabTarget, resolveTabView, type TabView } from './chat-tabs';
+export { resolveTabTarget, resolveTabView, resolveWindowCloseTab, type TabView } from './chat-tabs';
 
 // Shared `file_glob_search` runner with a short-lived result cache
 export { runFolderSearch, runGlobSearch, runGlobSearchWithChildren } from './glob-search';
@@ -288,6 +295,7 @@ export {
 	getMentionBadgeIconPaths,
 	getMentionBadgeLabel,
 	splitMentionSegments,
+	stripMentionLinks,
 	buildMentionInsertion
 } from './mention-badge';
 

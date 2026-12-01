@@ -905,10 +905,11 @@ static __global__ void mul_mat_vec_q(
                     }
                 }
             }
-            tmp[j][i] = warp_reduce_sum<warp_size>(tmp[j][i]);
+
+            tmp[j][i] = i == 0 ? warp_reduce_sum<warp_size, true>(tmp[j][i]) : warp_reduce_sum<warp_size>(tmp[j][i]);
             if constexpr (has_fusion) {
                 if (use_gate) {
-                    tmp_gate[j][i] = warp_reduce_sum<warp_size>(tmp_gate[j][i]);
+                    tmp_gate[j][i] = i == 0 ? warp_reduce_sum<warp_size, true>(tmp_gate[j][i]) : warp_reduce_sum<warp_size>(tmp_gate[j][i]);
                 }
             }
 
@@ -1054,10 +1055,10 @@ static __global__ void mul_mat_vec_q_moe(
     // Warp-level reduction only - no shared memory needed
 #pragma unroll
     for (int i = 0; i < c_rows_per_block; ++i) {
-        tmp[i] = warp_reduce_sum<warp_size>(tmp[i]);
+        tmp[i] = i == 0 ? warp_reduce_sum<warp_size, true>(tmp[i]) : warp_reduce_sum<warp_size>(tmp[i]);
         if constexpr (has_fusion) {
             if (use_gate) {
-                tmp_gate[i] = warp_reduce_sum<warp_size>(tmp_gate[i]);
+                tmp_gate[i] = i == 0 ? warp_reduce_sum<warp_size, true>(tmp_gate[i]) : warp_reduce_sum<warp_size>(tmp_gate[i]);
             }
         }
     }
@@ -1657,7 +1658,9 @@ void ggml_cuda_mul_mat_vec_q(
     ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool());
     const char * src1_packed;
     if (rms_scratch) {
-        GGML_ASSERT(!fusion && dst->src[1] == src1 && rms_scratch->data);
+        GGML_ASSERT(dst->src[1] == src1 && rms_scratch->data);
+        GGML_ASSERT(!fusion || (fusion->x_scale && !fusion->gate && !fusion->x_bias &&
+            !fusion->gate_bias && !fusion->gate_scale && !fusion->shared_up));
         const size_t scratch_size = ggml_cuda_mmvq_rms_norm_scratch_size(dst);
         GGML_ASSERT(scratch_size > 0 && ggml_nbytes(rms_scratch) >= scratch_size);
         src1_packed = static_cast<const char *>(rms_scratch->data);

@@ -404,6 +404,7 @@ static ggml_cuda_device_info ggml_cuda_init() {
         info.default_tensor_split[id] = total_vram;
         total_vram += device_vram;
         info.devices[id].integrated = false; // Temporarily disabled due to issues with corrupted output (e.g. #15034)
+        info.devices[id].type       = prop.integrated ? GGML_BACKEND_DEVICE_TYPE_IGPU : GGML_BACKEND_DEVICE_TYPE_GPU;
         info.devices[id].nsm        = prop.multiProcessorCount;
         info.devices[id].smpb       = prop.sharedMemPerBlock;
         info.devices[id].warp_size  = prop.warpSize;
@@ -482,8 +483,14 @@ static ggml_cuda_device_info ggml_cuda_init() {
             GGML_LOG_INFO(
                 "  Device %d: %s\n", turing_devices_without_mma[device_pos].first, turing_devices_without_mma[device_pos].second.c_str());
         }
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 13000
+        // CUDA 13 dropped compute_61, so the Pascal code can only be compiled with an older toolkit
         GGML_LOG_INFO(
-            "Consider compiling with CMAKE_CUDA_ARCHITECTURES=61-virtual;80-virtual and DGGML_CUDA_FORCE_MMQ to force the use of the Pascal code for Turing.\n");
+            "Consider compiling with CUDA 12, -DCMAKE_CUDA_ARCHITECTURES=\"61-virtual;80-virtual\" and -DGGML_CUDA_FORCE_MMQ=ON to force the use of the Pascal code for Turing (CUDA 13 cannot compile for compute_61).\n");
+#else
+        GGML_LOG_INFO(
+            "Consider compiling with -DCMAKE_CUDA_ARCHITECTURES=\"61-virtual;80-virtual\" and -DGGML_CUDA_FORCE_MMQ=ON to force the use of the Pascal code for Turing.\n");
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 13000
     }
 
     for (int id = 0; id < info.device_count; ++id) {
@@ -2123,7 +2130,7 @@ static void ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
     const ggml_prec prec = ggml_prec_get_acc(dst);
     ggml_type compute_type = src0->type;
-    if (ggml_is_quantized(compute_type) || compute_type == GGML_TYPE_F8_E4M3) {
+    if (ggml_is_quantized(compute_type) || ggml_needs_scale(compute_type)) {
         compute_type = fast_fp16_hardware_available(cc) ? GGML_TYPE_F16 : GGML_TYPE_F32;
         if (ggml_cuda_info().devices[ctx.device].prefer_fp32_acc) {
             compute_type = GGML_TYPE_BF16;
@@ -2250,17 +2257,45 @@ static ggml_cuda_mul_mat_path ggml_cuda_mul_mat_select(
     if (ggml_cuda_should_use_mmq(src0->type, cc, ne11, /*n_experts =*/ 0)) {
         return ggml_cuda_mul_mat_path::mmq;
     }
-    return src0->type == GGML_TYPE_F8_E4M3 ? ggml_cuda_mul_mat_path::fp8 : ggml_cuda_mul_mat_path::cublas;
+    if (src0->type == GGML_TYPE_F8_E4M3 && ggml_prec_get_acc(dst) != GGML_PREC_F32) {
+        return ggml_cuda_mul_mat_path::fp8;
+    }
+    return ggml_cuda_mul_mat_path::cublas;
 }
 
-static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
-    if (ggml_cuda_op_mul_mat_use_fwht(dst) && ggml_cuda_op_fwht(ctx, src1, dst)) {
-        return;
+static ggml_cuda_mm_fusion_args_host ggml_cuda_mul_mat_scale_fusion(const ggml_tensor * src0, const ggml_tensor * dst) {
+    const ggml_tensor * scale = ggml_get_src_scale(dst, 0);
+    ggml_cuda_mm_fusion_args_host fusion = {};
+    const bool routed = dst->op == GGML_OP_MUL_MAT_ID;
+    if (scale && src0->type == GGML_TYPE_NVFP4 &&
+            ggml_nelements(scale) == (routed ? src0->ne[2] : 1) && (!routed || ggml_is_contiguous(scale))) {
+        fusion.x_scale = scale;
+        fusion.prec_src1 = ggml_prec_get_src(dst, 1);
     }
-    switch (ggml_cuda_mul_mat_select(src0, src1, dst, ctx.device)) {
+    return fusion;
+}
+
+static bool ggml_cuda_run_mmq(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
+        const ggml_tensor * ids, ggml_tensor * dst, const ggml_cuda_mm_fusion_args_host & fusion, const ggml_tensor * scratch) {
+    const ggml_tensor * swiglu_scratch = src1->op == GGML_OP_GLU ? scratch : nullptr;
+    ggml_cuda_mul_mat_q(ctx, src0, src1, ids, dst, fusion.x_scale ? &fusion : nullptr,
+        swiglu_scratch, swiglu_scratch ? nullptr : scratch);
+    return fusion.x_scale != nullptr;
+}
+
+// Returns true if the kernel applied the weight scale.
+static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
+        ggml_tensor * dst, const ggml_tensor * scratch = nullptr) {
+    if (!scratch && ggml_cuda_op_mul_mat_use_fwht(dst) && ggml_cuda_op_fwht(ctx, src1, dst)) {
+        return false;
+    }
+    const ggml_cuda_mm_fusion_args_host fusion = ggml_cuda_mul_mat_scale_fusion(src0, dst);
+    const auto path = ggml_cuda_mul_mat_select(src0, src1, dst, ctx.device);
+    GGML_ASSERT(!scratch || path == ggml_cuda_mul_mat_path::mmvq || path == ggml_cuda_mul_mat_path::mmq);
+    switch (path) {
         case ggml_cuda_mul_mat_path::mmvf:
             ggml_cuda_mul_mat_vec_f(ctx, src0, src1, nullptr, dst);
-            return;
+            return false;
         case ggml_cuda_mul_mat_path::mmvf_transposed: {
             ggml_tensor dst_vec = *dst;
             dst_vec.ne[0] = src1->ne[1];
@@ -2269,29 +2304,34 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
             dst_vec.nb[2] = dst_vec.nb[1];
             dst_vec.nb[3] = dst_vec.nb[2];
             ggml_cuda_mul_mat_vec_f(ctx, src1, src0, nullptr, &dst_vec);
-            return;
+            return false;
         }
         case ggml_cuda_mul_mat_path::mmf:
             ggml_cuda_mul_mat_f(ctx, src0, src1, nullptr, dst);
-            return;
-        case ggml_cuda_mul_mat_path::mmvq:
-            ggml_cuda_mul_mat_vec_q(ctx, src0, src1, nullptr, dst);
-            return;
+            return false;
+        case ggml_cuda_mul_mat_path::mmvq: {
+            const bool fold = fusion.x_scale && ggml_cuda_should_fuse_mul_mat_vec_q(dst);
+            ggml_cuda_mul_mat_vec_q(ctx, src0, src1, nullptr, dst, fold ? &fusion : nullptr, scratch);
+            return fold;
+        }
         case ggml_cuda_mul_mat_path::mmq_few:
             ggml_cuda_mul_mat_q_few(ctx, src0, src1, nullptr, dst);
-            return;
+            return false;
         case ggml_cuda_mul_mat_path::mmq:
-            ggml_cuda_mul_mat_q(ctx, src0, src1, nullptr, dst);
-            return;
-        case ggml_cuda_mul_mat_path::fp8:
-            if (ggml_cuda_mul_mat_fp8(ctx, src0, src1, dst)) {
-                return;
+            return ggml_cuda_run_mmq(ctx, src0, src1, nullptr, dst, fusion, scratch);
+        case ggml_cuda_mul_mat_path::fp8: {
+            const ggml_tensor * scale = ggml_get_src_scale(dst, 0);
+            const ggml_tensor * weight_scale = scale && ggml_nelements(scale) == 1 ? scale : nullptr;
+            if (ggml_cuda_mul_mat_fp8(ctx, src0, src1, dst, weight_scale)) {
+                return weight_scale != nullptr;
             }
             break;
+        }
         case ggml_cuda_mul_mat_path::cublas:
             break;
     }
     ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
+    return false;
 }
 
 static ggml_cuda_mul_mat_path ggml_cuda_mul_mat_id_select(const ggml_tensor * dst, int device) {
@@ -2385,6 +2425,8 @@ static const ggml_tensor * ggml_cuda_activation_scratch(const ggml_cgraph * cgra
     return static_cast<const ggml_tensor *>(producer->extra);
 }
 
+static void ggml_cuda_run_matmul(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_tensor * scratch = nullptr);
+
 static bool ggml_cuda_try_fuse_swiglu_mmq(ggml_backend_cuda_context * ctx, ggml_cgraph * cgraph, int i) {
     if (cgraph->nodes[i]->op != GGML_OP_GLU || i + 1 >= cgraph->n_nodes) {
         return false;
@@ -2398,8 +2440,7 @@ static bool ggml_cuda_try_fuse_swiglu_mmq(ggml_backend_cuda_context * ctx, ggml_
     if (!ggml_cuda_is_aligned(glu->src[0], 16) || !ggml_cuda_is_aligned(glu->src[1], 16)) {
         return false;
     }
-    const ggml_tensor * ids = down->op == GGML_OP_MUL_MAT_ID ? down->src[2] : nullptr;
-    ggml_cuda_mul_mat_q(*ctx, down->src[0], glu, ids, down, nullptr, scratch);
+    ggml_cuda_run_matmul(*ctx, down, scratch);
     return true;
 }
 
@@ -2506,18 +2547,8 @@ static const ggml_tensor * ggml_cuda_try_pack_rms_norm(ggml_backend_cuda_context
     return scratch;
 }
 
-static void ggml_cuda_matmul_from_rms_scratch(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_tensor * scratch) {
-    const ggml_tensor * ids = dst->op == GGML_OP_MUL_MAT_ID ? dst->src[2] : nullptr;
-    const auto path = static_cast<ggml_cuda_mul_mat_path>(ggml_get_op_params_i32(scratch, 0));
-    if (path == ggml_cuda_mul_mat_path::mmvq) {
-        ggml_cuda_mul_mat_vec_q(ctx, dst->src[0], dst->src[1], ids, dst, nullptr, scratch);
-    } else {
-        GGML_ASSERT(path == ggml_cuda_mul_mat_path::mmq);
-        ggml_cuda_mul_mat_q(ctx, dst->src[0], dst->src[1], ids, dst, nullptr, nullptr, scratch);
-    }
-}
-
-static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+// Returns true if the kernel applied the per-expert weight scale.
+static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_tensor * scratch) {
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
     const ggml_tensor * ids  = dst->src[2];
@@ -2527,23 +2558,27 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
 
     GGML_TENSOR_BINARY_OP_LOCALS
 
+    const ggml_cuda_mm_fusion_args_host fusion = ggml_cuda_mul_mat_scale_fusion(src0, dst);
     // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
-    switch (ggml_cuda_mul_mat_id_select(dst, ctx.device)) {
-        case ggml_cuda_mul_mat_path::mmvq:
-            ggml_cuda_mul_mat_vec_q(ctx, src0, src1, ids, dst);
-            return;
+    const auto path = ggml_cuda_mul_mat_id_select(dst, ctx.device);
+    GGML_ASSERT(!scratch || path == ggml_cuda_mul_mat_path::mmvq || path == ggml_cuda_mul_mat_path::mmq);
+    switch (path) {
+        case ggml_cuda_mul_mat_path::mmvq: {
+            const bool fold = fusion.x_scale && ggml_cuda_should_fuse_mul_mat_vec_q(dst);
+            ggml_cuda_mul_mat_vec_q(ctx, src0, src1, ids, dst, fold ? &fusion : nullptr, scratch);
+            return fold;
+        }
         case ggml_cuda_mul_mat_path::mmvf:
             ggml_cuda_mul_mat_vec_f(ctx, src0, src1, ids, dst);
-            return;
+            return false;
         case ggml_cuda_mul_mat_path::mmq_few:
             ggml_cuda_mul_mat_q_few(ctx, src0, src1, ids, dst);
-            return;
+            return false;
         case ggml_cuda_mul_mat_path::mmq:
-            ggml_cuda_mul_mat_q(ctx, src0, src1, ids, dst);
-            return;
+            return ggml_cuda_run_mmq(ctx, src0, src1, ids, dst, fusion, scratch);
         case ggml_cuda_mul_mat_path::mmf:
             ggml_cuda_mul_mat_f(ctx, src0, src1, ids, dst);
-            return;
+            return false;
         default:
             break;
     }
@@ -2557,7 +2592,7 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     GGML_ASSERT(nb2  % nb1  == 0);
 
     const ggml_type type_src1_sorted = (src0->type == GGML_TYPE_F16 && !fast_fp16_hardware_available(cc))
-        || ggml_is_quantized(src0->type) || src0->type == GGML_TYPE_F8_E4M3 ? GGML_TYPE_F32 : src0->type;
+        || ggml_is_quantized(src0->type) || ggml_needs_scale(src0->type) ? GGML_TYPE_F32 : src0->type;
     const ggml_type type_dst_sorted  = GGML_TYPE_F32;
     const size_t ts_src1_sorted = ggml_type_size(type_src1_sorted);
     const size_t ts_dst_sorted  = ggml_type_size(type_dst_sorted);
@@ -2666,6 +2701,87 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
         ne0, ne0*ts_dst_sorted, ne_get_rows*ne0*ts_dst_sorted, ne_get_rows*ne0*ts_dst_sorted,
         ne_get_rows, 1, 1, sizeof(int32_t), ne_get_rows*sizeof(int32_t), ne_get_rows*sizeof(int32_t),
         nb1, nb2, nb3, stream);
+    return false;
+}
+
+// epilogue for a scaled MUL_MAT/MUL_MAT_ID (weight scale in src[2] dense / src[3] id)
+#define CUDA_MUL_MAT_SCALE_BLOCK_SIZE 256
+static __global__ void mul_mat_scale_dense(float * dst, const float * scale,
+        int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3,
+        int64_t sne0, int64_t sne1, int64_t sne2, int64_t sne3,
+        size_t snb0, size_t snb1, size_t snb2, size_t snb3) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= ne0*ne1*ne2*ne3) {
+        return;
+    }
+    const int64_t i0 = i % ne0;
+    const int64_t i1 = (i / ne0) % ne1;
+    const int64_t i2 = (i / (ne0*ne1)) % ne2;
+    const int64_t i3 = i / (ne0*ne1*ne2);
+    const size_t si = (i0 % sne0)*snb0 + (i1 % sne1)*snb1 + (i2 % sne2)*snb2 + (i3 % sne3)*snb3;
+    dst[i] *= *(const float *) ((const char *) scale + si);
+}
+
+// strides are in bytes; channel_stride is zero for per-expert scalar scales
+static __global__ void mul_mat_scale_id(float * dst, const float * scale, const int32_t * ids,
+        int64_t ne0, int64_t ne1, int64_t ne2, int64_t ids_s0, int64_t ids_s1,
+        size_t channel_stride, size_t expert_stride) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= ne0*ne1*ne2) {
+        return;
+    }
+    const int64_t i0 = i % ne0;
+    const int64_t i1 = (i / ne0) % ne1;
+    const int64_t i2 = i / (ne0*ne1);
+    const int64_t expert = ids[i1*ids_s0 + i2*ids_s1];
+    if (expert < 0) {
+        return;
+    }
+    dst[i] *= *(const float *) ((const char *) scale + i0*channel_stride + expert*expert_stride);
+}
+
+static void ggml_cuda_op_mul_mat_scale(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const bool is_id = dst->op == GGML_OP_MUL_MAT_ID;
+    const ggml_tensor * scale = ggml_get_src_scale(dst, 0);
+    GGML_ASSERT(scale != NULL && scale->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous(dst));
+
+    float       * dst_d   = (float       *) dst->data;
+    const float * scale_d = (const float *) scale->data;
+    cudaStream_t  stream  = ctx.stream();
+
+    const int64_t ne0 = dst->ne[0], ne1 = dst->ne[1], ne2 = dst->ne[2], ne3 = dst->ne[3];
+
+    // per-expert scale is indexed through ids (scalar [n_expert] or 2D per-channel [n_out, n_expert]);
+    // per-tensor / dense scale is a plain broadcast
+    const bool per_channel_expert = is_id && scale->ne[0] == ne0 && scale->ne[1] == dst->src[0]->ne[2];
+    const bool per_expert = is_id && (ggml_nelements(scale) == dst->src[0]->ne[2] || per_channel_expert);
+
+    if (per_expert) {
+        const ggml_tensor * ids = dst->src[2];
+        const int64_t total  = ne0*ne1*ne2;
+        const int64_t blocks = (total + CUDA_MUL_MAT_SCALE_BLOCK_SIZE - 1) / CUDA_MUL_MAT_SCALE_BLOCK_SIZE;
+        mul_mat_scale_id<<<blocks, CUDA_MUL_MAT_SCALE_BLOCK_SIZE, 0, stream>>>(
+            dst_d, scale_d, (const int32_t *) ids->data, ne0, ne1, ne2,
+            ids->nb[0]/sizeof(int32_t), ids->nb[1]/sizeof(int32_t),
+            per_channel_expert ? scale->nb[0] : 0, per_channel_expert ? scale->nb[1] : scale->nb[0]);
+    } else {
+        const int64_t total  = ne0*ne1*ne2*ne3;
+        const int64_t blocks = (total + CUDA_MUL_MAT_SCALE_BLOCK_SIZE - 1) / CUDA_MUL_MAT_SCALE_BLOCK_SIZE;
+        mul_mat_scale_dense<<<blocks, CUDA_MUL_MAT_SCALE_BLOCK_SIZE, 0, stream>>>(
+            dst_d, scale_d, ne0, ne1, ne2, ne3,
+            scale->ne[0], scale->ne[1], scale->ne[2], scale->ne[3],
+            scale->nb[0], scale->nb[1], scale->nb[2], scale->nb[3]);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+static void ggml_cuda_run_matmul(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_tensor * scratch) {
+    const bool scale_folded = dst->op == GGML_OP_MUL_MAT_ID ? ggml_cuda_mul_mat_id(ctx, dst, scratch) :
+        ggml_cuda_mul_mat(ctx, dst->src[0], dst->src[1], dst, scratch);
+    if (!scale_folded && ggml_get_src_scale(dst, 0)) {
+        ggml_cuda_op_mul_mat_scale(ctx, dst);
+    }
 }
 
 static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tensor * dst) {
@@ -2860,10 +2976,8 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             ggml_cuda_op_rms_norm_back(ctx, dst);
             break;
         case GGML_OP_MUL_MAT:
-            ggml_cuda_mul_mat(ctx, dst->src[0], dst->src[1], dst);
-            break;
         case GGML_OP_MUL_MAT_ID:
-            ggml_cuda_mul_mat_id(ctx, dst);
+            ggml_cuda_run_matmul(ctx, dst);
             break;
         case GGML_OP_OUT_PROD:
             ggml_cuda_out_prod(ctx, dst);
@@ -3529,7 +3643,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                         auto packed = std::find_if(pending_rms_scratch.begin(), pending_rms_scratch.end(),
                             [node](const ggml_tensor * scratch) { return scratch->extra == node; });
                         if (packed != pending_rms_scratch.end()) {
-                            ggml_cuda_matmul_from_rms_scratch(*cuda_ctx, node, *packed);
+                            ggml_cuda_run_matmul(*cuda_ctx, node, *packed);
                             pending_rms_scratch.erase(packed);
                             continue;
                         }
@@ -4245,12 +4359,7 @@ static void ggml_backend_cuda_device_get_memory(ggml_backend_dev_t dev, size_t *
 static enum ggml_backend_dev_type ggml_backend_cuda_device_get_type(ggml_backend_dev_t dev) {
     ggml_backend_cuda_device_context * ctx = (ggml_backend_cuda_device_context *) dev->context;
 
-    cudaDeviceProp prop;
-    CUDA_CHECK(cudaGetDeviceProperties(&prop, ggml_cuda_get_physical_device(ctx->device)));
-
-    return prop.integrated
-        ? GGML_BACKEND_DEVICE_TYPE_IGPU
-        : GGML_BACKEND_DEVICE_TYPE_GPU;
+    return ggml_cuda_info().devices[ctx->device].type;
 }
 
 static void ggml_backend_cuda_device_get_props(ggml_backend_dev_t dev, ggml_backend_dev_props * props) {

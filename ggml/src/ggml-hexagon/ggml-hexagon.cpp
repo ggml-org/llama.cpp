@@ -134,7 +134,8 @@ size_t opt_mbuf_dyn    = 512ul * 1024 * 1024;      // max dynamic (compute) buff
 size_t opt_mbuf_static = 1ul * 1024 * 1024 * 1024; // max static (weight/KV) buffer size
 size_t opt_mbuf_total  = 0;                        // total buffer space limit (0 = unconstrained)
 
-int    opt_mm_select     = 3; // 4 = pure W8A8, 3 = hybrid W8A8 + FP16 post-GLU (default), 2 = FP16 HMX -> HVX -> CPU, 1 = HVX -> CPU, 0 = CPU
+int    opt_mm_select     = 3; // 3 = W8A8 INT HMX -> FP16 HMX -> HVX -> CPU (default), 2 = FP16 HMX -> HVX -> CPU, 1 = HVX -> CPU, 0 = CPU
+int    opt_mm_fwht       = 0; // 1 = enable online block-32 FWHT rotation in W8A8 HMX matmul, 0 = off (default)
 int    opt_fa_select     = 3; // 3 = INT HMX W8A8 (default) -> FP16 HMX -> HVX -> CPU, 2 = FP16 HMX -> HVX -> CPU, 1 = HVX -> CPU, 0 = CPU
 int    opt_fa_split      = 1; // 1 = head-split + team-split when n_kv_heads < N_cores (default), 0 = off
 int    opt_li_select     = 2; // 2 = HMX -> HVX, 1 = HVX, 0 = CPU (unsupported)
@@ -365,7 +366,7 @@ struct ggml_hexagon_session {
     std::unordered_map<uint64_t, volatile uint32_t *> cpy_fence_slots;
 
     void enqueue_mdev_group();
-    void enqueue_op(const htp_opnode & node, bool allow_fuse = true);
+    void enqueue_op(const htp_opnode & node, bool fusable = false);
     void enqueue_cpy(const ggml_tensor * src, ggml_tensor * dst, const ggml_tensor * sync_tensor = nullptr, uint32_t fence_seq = 0);
     void enqueue_fence(const ggml_tensor * sync_tensor, uint32_t fence_seq = 0, bool wait = true);
     void enqueue_allreduce(const ggml_tensor * dst, const std::vector<const ggml_tensor *> & src_tensors,
@@ -1342,25 +1343,26 @@ struct ggml_hexagon_tensor_map {
 };
 
 struct ggml_hexagon_opbatch {
-    ggml_hexagon_session*            sess;
+    ggml_hexagon_session*      sess;
 
-    std::vector<htp_opnode>          ops;       // htp_opnode of ops
-    std::vector<htp_buf_desc>        h_bufs;    // htp buffer descriptors
-    std::vector<htp_tensor>          h_tens;    // htp tensor descriptors
-    std::vector<htp_op_desc>         h_ops;     // htp op descriptors
+    std::vector<htp_opnode>    ops;       // htp_opnode of ops
+    std::vector<htp_buf_desc>  h_bufs;    // htp buffer descriptors
+    std::vector<htp_tensor>    h_tens;    // htp tensor descriptors
+    std::vector<htp_op_desc>   h_ops;     // htp op descriptors
 
-    ggml_hexagon_tensor_map          t_map;     // tensor hash to index
+    ggml_hexagon_tensor_map    t_map;     // tensor hash to index
 
-    unsigned int n_bufs;     // num buffers in the batch
-    unsigned int n_tens;     // num tensors ...
-    unsigned int n_ops;      // num ops ...
-    size_t       b_vmem;     // sum of non-extended buffer sizes
-    bool         last_op_fusable;
+    unsigned int               n_bufs;    // num buffers in the batch
+    unsigned int               n_tens;    // num tensors ...
+    unsigned int               n_ops;     // num ops ...
+    size_t                     b_vmem;    // sum of non-extended buffer sizes
 
     unsigned int n_bufs_max;
     unsigned int n_tens_max;
     unsigned int n_ops_max;
     size_t       b_vmem_max;
+
+    bool         last_op_fusable;
 
     void reset() {
         n_bufs = 0;
@@ -1586,14 +1588,14 @@ struct ggml_hexagon_opbatch {
     }
 
     // caller must ensure the op fits
-    void add_op(const htp_opnode & node, bool save_op = true) {
+    void add_op(const htp_opnode & node, bool save_op = true, bool fusable = false) {
         unsigned int n = n_ops++;
         GGML_ASSERT(n_ops <= n_ops_max);
 
         if (save_op) {
             ops[n] = node;
         }
-        last_op_fusable = save_op;
+        last_op_fusable = fusable;
         h_ops[n].flags = 0;
 
         if (opt_verbose) {
@@ -1656,6 +1658,7 @@ struct ggml_hexagon_opbatch {
 
         htp_lower_opnode(sess, last_node);
         sync_op_desc(n_ops - 1, last_node);
+        last_op_fusable = false;
         HEX_VERBOSE("ggml-hex: %s fused %s (N=%zu, #%u)\n",
                     sess->c_name(), last_node.name().c_str(), last_node.fused.size() + 1, n_ops - 1);
         return true;
@@ -1970,7 +1973,7 @@ void ggml_hexagon_session::flush_batch(size_t min_ops) {
     op_batch->reset();
 }
 
-void ggml_hexagon_session::enqueue_op(const htp_opnode & node, bool allow_fuse) {
+void ggml_hexagon_session::enqueue_op(const htp_opnode & node, bool fusable) {
     auto register_tensor = [&](const ggml_tensor * t) {
         if (!t) return;
         auto * sbuf = static_cast<ggml_hexagon_shared_buffer *>(t->buffer->context);
@@ -2000,7 +2003,7 @@ void ggml_hexagon_session::enqueue_op(const htp_opnode & node, bool allow_fuse) 
     }
 
     const bool fits_tensors = op_batch->fit_tensors(node);
-    if (opt_opfusion && allow_fuse && fits_tensors && op_batch->try_fuse(node)) {
+    if (opt_opfusion && fits_tensors && op_batch->try_fuse(node)) {
         return;
     }
 
@@ -2015,7 +2018,8 @@ void ggml_hexagon_session::enqueue_op(const htp_opnode & node, bool allow_fuse) 
         }
     }
 
-    op_batch->add_op(node, opt_profile || (opt_opfusion && allow_fuse));
+    const bool mark_fusable = opt_opfusion && fusable;
+    op_batch->add_op(node, opt_profile || mark_fusable, mark_fusable);
 }
 
 void ggml_hexagon_session::enqueue_mdev_group() {
@@ -2104,7 +2108,7 @@ void ggml_hexagon_session::enqueue_allreduce(
         this, dst, rank, n_ranks, false, false, /*is_shard_ok=*/ false,
         ar_node.kparams<htp_allreduce_kernel_params>());
 
-    this->enqueue_op(ar_node);
+    this->enqueue_op(ar_node, /*fusable=*/ true);
 }
 
 void ggml_hexagon_session::mmap_buffers() {
@@ -2629,6 +2633,30 @@ static void ggml_hexagon_graph_repack(const ggml_cgraph * graph, ggml_hexagon_se
     }
 }
 
+static void ggml_hexagon_graph_append_opnode(
+    const ggml_hexagon_session * sess,
+    std::vector<htp_opnode> & nodes,
+    htp_opnode && node
+) {
+    const ggml_tensor * n     = node.node;
+    const ggml_tensor * scale = ggml_get_src_scale(n, 0);
+    const bool fused_scale = scale != nullptr &&
+                             (node.opcode == HTP_OP_MUL_MAT || node.opcode == HTP_OP_MUL_MAT_ID) &&
+                             (node.kparams<htp_mm_kernel_params>()->scale_mask != 0);
+    if (fused_scale) {
+        node.inputs.push_back(scale);
+    }
+    if (nodes.empty() || !opt_opfusion || !htp_fusion_try_fuse(sess, nodes.back(), node)) {
+        nodes.push_back(std::move(node));
+    }
+
+    if (scale && !fused_scale) {
+        htp_opnode scale_node = htp_mm_make_scale_opnode(n, scale);
+        GGML_ASSERT(htp_kparams_solve(sess, scale_node));
+        nodes.push_back(std::move(scale_node));
+    }
+}
+
 static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, ggml_cgraph * graph) {
     auto sess = static_cast<ggml_hexagon_session *>(backend->context);
 
@@ -2662,9 +2690,7 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
 
             htp_opnode node(opcode, n);
             GGML_ASSERT(htp_kparams_solve(sess, node));
-            if (nodes.empty() || !opt_opfusion || !htp_fusion_try_fuse(sess, nodes.back(), node)) {
-                nodes.push_back(std::move(node));
-            }
+            ggml_hexagon_graph_append_opnode(sess, nodes, std::move(node));
         }
 
         if (opt_opfusion) {
@@ -2677,7 +2703,7 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
     }
 
     for (const auto & node : sess->cached_nodes) {
-        sess->enqueue_op(node, false);
+        sess->enqueue_op(node);
     }
 
     if (sess->last_error > HTP_STATUS_OK) {
@@ -3233,6 +3259,7 @@ static bool ggml_backend_hexagon_device_supports_op(ggml_backend_dev_t dev, cons
         return false;
     }
 
+    // src_scale(op, 1) is an activation quantization hint for quantized-activation backends, ignored for F32/F16 activations
     bool supp = false;
     if (ggml_op_is_empty(op->op) || ggml_is_empty(op)) {
         supp = true;
@@ -3632,6 +3659,8 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
                   "please update hexagon_type to match ggml_type");
     static_assert((unsigned int) HTP_TYPE_Q2_0 == (unsigned int) GGML_TYPE_Q2_0,
                   "please update hexagon_type to match ggml_type");
+    static_assert((unsigned int) HTP_TYPE_F8_E4M3 == (unsigned int) GGML_TYPE_F8_E4M3,
+                  "please update hexagon_type to match ggml_type");
     static_assert((unsigned int) HTP_TYPE_BF16 == (unsigned int) GGML_TYPE_BF16,
                   "please update hexagon_type to match ggml_type");
 
@@ -3649,6 +3678,7 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
     const char * str_nhmx     = getenv("GGML_HEXAGON_NHMX");
     const char * str_vtcm_size = getenv("GGML_HEXAGON_VTCM_SIZE");
     const char * str_mm_select = getenv("GGML_HEXAGON_MM_SELECT");
+    const char * str_mm_fwht   = getenv("GGML_HEXAGON_MM_FWHT");
     const char * str_fa_select = getenv("GGML_HEXAGON_FA_SELECT");
     const char * str_fa_split  = getenv("GGML_HEXAGON_FA_SPLIT");
     const char * str_li_select = getenv("GGML_HEXAGON_LI_SELECT");
@@ -3723,6 +3753,7 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
     opt_nhmx      = str_nhmx     ? atoi(str_nhmx)                         : opt_nhmx;
     opt_vtcm_size = str_vtcm_size ? parse_size(str_vtcm_size)                 : opt_vtcm_size;
     opt_mm_select = str_mm_select ? atoi(str_mm_select)                   : opt_mm_select;
+    opt_mm_fwht   = str_mm_fwht   ? atoi(str_mm_fwht)                     : opt_mm_fwht;
     opt_fa_select = str_fa_select ? atoi(str_fa_select)                   : opt_fa_select;
     opt_fa_split  = str_fa_split  ? atoi(str_fa_split)                   : opt_fa_split;
     opt_li_select = str_li_select ? atoi(str_li_select)                   : opt_li_select;
@@ -3949,10 +3980,6 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
     size_t total_sessions = opt_ndev;
     for (size_t i = 0; i < opt_ndev; i++) {
         total_sessions += opt_device_configs[i].mdev_group.size();
-    }
-    if (!str_mm_select && hw_arch == 73 && total_sessions > 1) {
-        opt_mm_select = 2;
-        GGML_LOG_INFO("ggml-hex: defaulting MM_SELECT=2 on multi-session v73 hardware\n");
     }
     if (!str_fa_select && hw_arch == 73 && total_sessions > 1) {
         opt_fa_select = 2;

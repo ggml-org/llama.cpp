@@ -21,6 +21,7 @@ extern size_t opt_mbuf_static;
 extern size_t opt_mbuf_total;
 
 extern int    opt_mm_select;
+extern int    opt_mm_fwht;
 extern int    opt_fa_select;
 extern int    opt_fa_split;
 extern int    opt_li_select;
@@ -153,5 +154,39 @@ uint32_t     htp_session_n_hmx(const struct ggml_hexagon_session * sess);
 uint32_t     htp_session_mdev_count(const struct ggml_hexagon_session * sess);
 
 htp_op_code  htp_op_remap(const struct ggml_tensor * t);
+
+enum htp_mm_scale_mode {
+    HTP_MM_SCALE_NONE = 0,
+    HTP_MM_SCALE_PER_TENSOR,
+    HTP_MM_SCALE_PER_CHANNEL,
+    HTP_MM_SCALE_PER_EXPERT,
+    HTP_MM_SCALE_PER_CHANNEL_EXPERT,
+};
+
+// classify weight scale (src_scale(op, 0)) of GGML_OP_MUL_MAT / GGML_OP_MUL_MAT_ID
+static inline enum htp_mm_scale_mode htp_get_mm_scale_mode(const struct ggml_tensor * op) {
+    const struct ggml_tensor * scale = ggml_get_src_scale(op, 0);
+    if (!scale) {
+        return HTP_MM_SCALE_NONE;
+    }
+    if (ggml_is_scalar(scale)) {
+        return HTP_MM_SCALE_PER_TENSOR;
+    }
+    if (op->op == GGML_OP_MUL_MAT_ID) {
+        const int64_t n_out    = op->src[0]->ne[1];
+        const int64_t n_expert = op->src[0]->ne[2];
+        if (scale->ne[0] == n_out && scale->ne[1] == n_expert && scale->ne[2] == 1 && scale->ne[3] == 1) {
+            return HTP_MM_SCALE_PER_CHANNEL_EXPERT;
+        }
+        if (ggml_is_vector(scale) && scale->ne[0] == n_expert) {
+            return HTP_MM_SCALE_PER_EXPERT;
+        }
+        GGML_ABORT("invalid MUL_MAT_ID weight scale shape");
+    }
+    if (ggml_is_vector(scale) && scale->ne[0] == op->src[0]->ne[1]) {
+        return HTP_MM_SCALE_PER_CHANNEL;
+    }
+    GGML_ABORT("invalid MUL_MAT weight scale shape");
+}
 
 #endif // HTP_COMMON_H

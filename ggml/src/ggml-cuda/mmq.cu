@@ -220,7 +220,8 @@ static size_t ggml_cuda_mmq_scratch_size(const ggml_tensor * dst, int device, bo
         ggml_cuda_mmq_src1_size(row_size, packed_rows, sizeof(block_q8_1_mmq), QK8_1_MMQ, padding);
 
     if (native_fp4) {
-        return GGML_PAD(packed_size, alignof(float)) + packed_rows * sizeof(float);
+        // The last tile can read activation scales beyond the logical row count.
+        return GGML_PAD(packed_size, alignof(float)) + (packed_rows + tile_cols - 1) * sizeof(float);
     }
     if (rms_norm && ids) {
         const size_t logical_size = ggml_cuda_mmq_src1_size(row_size, logical_rows, sizeof(block_q8_1_mmq), QK8_1_MMQ, 0);
@@ -239,13 +240,13 @@ size_t ggml_cuda_mmq_rms_norm_scratch_size(const ggml_tensor * dst, int device) 
 
 static float * ggml_cuda_mmq_quantize_swiglu(
         const ggml_tensor * src1, ggml_type weight_type, const int32_t * ids, const ggml_tensor * scratch,
-        int64_t nrows, int64_t row_size, size_t packed_size, bool native_fp4, cudaStream_t stream) {
+        int64_t nrows, int64_t row_size, int tile_cols, size_t packed_size, bool native_fp4, cudaStream_t stream) {
     const float * gate = static_cast<const float *>(src1->src[0]->data);
     const float * up   = static_cast<const float *>(src1->src[1]->data);
     if (native_fp4) {
         GGML_ASSERT(weight_type == GGML_TYPE_NVFP4);
         const size_t scale_offset = GGML_PAD(packed_size, alignof(float));
-        GGML_ASSERT(ggml_nbytes(scratch) >= scale_offset + nrows * sizeof(float));
+        GGML_ASSERT(ggml_nbytes(scratch) >= scale_offset + (nrows + tile_cols - 1) * sizeof(float));
         float * scales = reinterpret_cast<float *>(static_cast<char *>(scratch->data) + scale_offset);
         quantize_mmq_nvfp4_swiglu_cuda(gate, up, ids, scratch->data, scales, src1->ne[0], nrows, row_size, stream);
         return scales;
@@ -277,10 +278,11 @@ void ggml_cuda_mul_mat_q(
     GGML_ASSERT(        dst->type  == GGML_TYPE_F32);
     GGML_ASSERT(!ids || ids->type  == GGML_TYPE_I32); // Optional, used for batched GGML_MUL_MAT_ID.
     GGML_ASSERT(!(swiglu_scratch && rms_scratch));
-    GGML_ASSERT(!fusion || (!swiglu_scratch && !rms_scratch));
+    // An attached weight scale can still fold into the scratch-fed matmul epilogue.
+    GGML_ASSERT(!fusion || !fusion->gate || (!swiglu_scratch && !rms_scratch));
 
     // Fused gate/up/GLU: src0 is the up weight, dst the GLU output.
-    // Fused scale (no gate): dst is the MUL that applies the weight scale to the MUL_MAT.
+    // Fused scale (no gate): dst is the MUL_MAT whose attached weight scale is applied.
     const ggml_tensor * gate = fusion ? fusion->gate : nullptr;
     ggml_cuda_mm_fusion_args_device fusion_device = {};
     if (fusion) {
@@ -347,7 +349,7 @@ void ggml_cuda_mul_mat_q(
 
     const bool fallback = ggml_cuda_mmq_needs_fallback(ne01);
 
-    // With fusion dst is the GLU output or the scale node, not a MUL_MAT; the src1 precision requested by the fused MUL_MATs is in the fusion args.
+    // With fusion dst can be the GLU output, not a MUL_MAT; the src1 precision requested by the fused MUL_MATs is in the fusion args.
     const ggml_prec prec_src1 = ggml_cuda_mmq_get_prec_src1(src0->type, fusion ? fusion->prec_src1 : ggml_prec_get_src(dst, 1), cc);
 
     const bool use_native_fp4 = prec_src1 == GGML_PREC_Q4;
@@ -379,12 +381,12 @@ void ggml_cuda_mul_mat_q(
             GGML_ASSERT(ne12 == 1 && ne13 == 1);
             src1_packed = swiglu_scratch->data;
             scales = ggml_cuda_mmq_quantize_swiglu(
-                    src1, src0->type, nullptr, swiglu_scratch, ne11, ne10_padded, nbytes_src1_q8_1, use_native_fp4, stream);
+                    src1, src0->type, nullptr, swiglu_scratch, ne11, ne10_padded, J_best, nbytes_src1_q8_1, use_native_fp4, stream);
         } else {
             src1_q8_1.alloc(nbytes_src1_q8_1);
             src1_packed = src1_q8_1.get();
             if (src0->type == GGML_TYPE_NVFP4 && use_native_fp4) {
-                src1_scale.alloc(ne13*ne12*ne11);
+                src1_scale.alloc(ne13*ne12*ne11 + J_best-1); // Needs to be padded for unconditional memory access.
                 scales = src1_scale.ptr;
             }
             const int64_t s11 = src1->nb[1] / ts_src1;
@@ -474,12 +476,12 @@ void ggml_cuda_mul_mat_q(
         GGML_ASSERT(ne11 == n_expert_used);
         src1_packed = swiglu_scratch->data;
         scales = ggml_cuda_mmq_quantize_swiglu(
-                src1, src0->type, ids_src1.get(), swiglu_scratch, ne_get_rows, ne10_padded, nbytes_src1_q8_1, use_native_fp4, stream);
+                src1, src0->type, ids_src1.get(), swiglu_scratch, ne_get_rows, ne10_padded, J_best, nbytes_src1_q8_1, use_native_fp4, stream);
     } else {
         src1_q8_1.alloc(nbytes_src1_q8_1);
         src1_packed = src1_q8_1.get();
         if (src0->type == GGML_TYPE_NVFP4 && use_native_fp4) {
-            src1_scale.alloc(ne_get_rows);
+            src1_scale.alloc(ne_get_rows + J_best-1); // Needs to be padded for unconditional memory access.
             scales = src1_scale.ptr;
         }
 
