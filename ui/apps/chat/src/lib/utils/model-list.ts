@@ -8,6 +8,33 @@ export interface ModelItem {
 	option: ModelOption;
 }
 
+/** One model of the selector's list, with every file of it the section lists. */
+export interface ModelItemGroup {
+	/** The line the files hang under: the first of them, as the listing gives them. */
+	base: ModelItem;
+	/** Every file of the model, in the order the listing gives them. */
+	items: ModelItem[];
+	key: string;
+}
+
+/**
+ * Gather a section's rows by the model they belong to, so a model shows as one line with its files
+ * under it rather than a line per file. A family keeps the place its first file has in the list.
+ */
+export function modelItemGroups(items: ModelItem[]): ModelItemGroup[] {
+	const byRepo = new Map<string, ModelItemGroup>();
+
+	for (const item of items) {
+		const key = repoOf(item.option.model);
+		const group = byRepo.get(key);
+
+		if (group) group.items.push(item);
+		else byRepo.set(key, { base: item, items: [item], key });
+	}
+
+	return [...byRepo.values()];
+}
+
 export interface OrgGroup {
 	orgName: string | null;
 	items: ModelItem[];

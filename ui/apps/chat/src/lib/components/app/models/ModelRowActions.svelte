@@ -16,7 +16,7 @@ The model's details are not among these actions - the row's right-click menu
 		isFav: boolean;
 		option: ModelOption;
 		/** A press on the microphone; the row decides between linking and unlinking, and asking. */
-		onDictation: (model: string) => void;
+		onDictation?: (model: string) => void;
 		/** Selector rows reveal the actions on hover, table rows keep them visible. */
 		revealOnHover?: boolean;
 		/** The heart, which belongs to the model rather than to one of its quants. */
@@ -53,6 +53,11 @@ The model's details are not among these actions - the row's right-click menu
 
 	const revealClass =
 		'pointer-events-none opacity-0 group-hover:pointer-events-auto group-hover:opacity-100 [@media(pointer:coarse)]:pointer-events-auto [@media(pointer:coarse)]:opacity-100';
+
+	/** A press on the microphone, whose two faces do the same thing. */
+	function pressDictation(): void {
+		onDictation?.(option.model);
+	}
 </script>
 
 <div
@@ -81,7 +86,7 @@ The model's details are not among these actions - the row's right-click menu
 						class={micClass}
 						icon={Mic}
 						iconSize="size-icon-md"
-						onclick={() => onDictation(option.model)}
+						onclick={pressDictation}
 						tooltip={dictationLabel}
 						tooltipAsTitle
 					/>
@@ -92,7 +97,7 @@ The model's details are not among these actions - the row's right-click menu
 						class={micClass}
 						icon={MicOff}
 						iconSize="size-icon-md"
-						onclick={() => onDictation(option.model)}
+						onclick={pressDictation}
 						tooltip={dictationLabel}
 						tooltipAsTitle
 					/>
@@ -102,7 +107,7 @@ The model's details are not among these actions - the row's right-click menu
 					class={micClass}
 					icon={Mic}
 					iconSize="size-icon-md"
-					onclick={() => onDictation(option.model)}
+					onclick={pressDictation}
 					tooltip={dictationLabel}
 					tooltipAsTitle
 				/>

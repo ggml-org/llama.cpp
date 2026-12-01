@@ -95,6 +95,8 @@ export interface ModelRowDress {
 	baseOrgAvatar: boolean;
 	/** Leave the organization's name out of the model's id. */
 	hideOrgName: boolean;
+	/** The model's only file: the row says the model itself, there being no line above it. */
+	standalone?: boolean;
 }
 
 /** Sidecar file a listing reports as its own model entry, paired back to its model. */

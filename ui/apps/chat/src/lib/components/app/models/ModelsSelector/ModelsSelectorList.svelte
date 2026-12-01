@@ -1,5 +1,6 @@
 <script lang="ts">
 	import ModelsSelectorDownloadItem from './ModelsSelectorDownloadItem.svelte';
+	import ModelsSelectorModelRow from './ModelsSelectorModelRow.svelte';
 	import { DialogConfirmation, DialogConfirmDownload } from '#lib/components/app/dialogs/index.ts';
 	import {
 		GroupedList,
@@ -17,11 +18,14 @@
 	import { ModelDownloadConfirmAction } from '#lib/enums/index.ts';
 	import { modelsStore, settingsStore, voiceStore } from '#lib/stores/index.ts';
 	import type { ModelRowDress } from '#lib/types/models.js';
+	import type { ModelOption } from '#lib/types/models.js';
 	import {
 		type GroupedModelOptions,
 		groupModelFamilies,
 		type ModelFamilyGroup,
 		type ModelItem,
+		type ModelItemGroup,
+		modelItemGroups,
 		modelsUnderSharedFamilies,
 		NO_SHARED_FAMILY_MODELS,
 		repoOf,
@@ -34,8 +38,12 @@
 		activeId: string | null;
 		sectionHeaderClass?: string;
 		onSelect: (modelId: string) => void;
+		/**
+		 * One file of a model: hung under the line naming it, or standing on its own when it is that
+		 * model's only file, which the dress says.
+		 */
 		renderOption?: import('svelte').Snippet<[ModelItem, ModelRowDress]>;
-		/** Favorite models of every backend, listed in their own section. */
+		/** Favorite models of every backend, listed after the loaded ones. */
 		favorites?: ModelItem[];
 		/** Loaded models of every llama-compat backend, leading the list. */
 		loaded?: ModelItem[];
@@ -74,23 +82,36 @@
 
 	/**
 	 * How a row is dressed. A model alone — with no family heading above it — wears its base org's
-	 * avatar and needs no org name, unless the setting keeps organization names on at all times.
+	 * avatar; the org name follows the setting on every row. A model with one file has no line
+	 * above it either, so its row says the model itself.
 	 */
-	function dressOf(item: ModelItem): ModelRowDress {
+	function dressOf(item: ModelItem, standalone = false): ModelRowDress {
 		const grouped = groupedIds.has(item.option.id);
 
-		return { baseOrgAvatar: !grouped, hideOrgName: !showOrgName && !grouped };
+		return { baseOrgAvatar: !grouped, hideOrgName: !showOrgName, standalone };
 	}
+
+	/** The files a model's line stands over, which each get a row of their own. */
+	function filesOf(group: ModelItemGroup): ModelOption[] {
+		return group.items.map((item) => item.option);
+	}
+
+	// the list holds models with the files they come in, so one model is one line with its quants
+	// under it rather than a line per file
+	const loadedGroups = $derived(modelItemGroups(loaded));
+	const favoriteGroups = $derived(modelItemGroups(favorites));
 	// a loaded model that only transcribes dictation hangs under the conversation's own model, whose
-	// microphone it serves; the conversation's model stays with the chat models, even when it dictates
-	const isDictationOnly = (item: ModelItem) =>
-		item.option.model === voiceStore.dictationModel && item.option.model !== currentModel;
-	let loadedForDictation = $derived(loaded.filter(isDictationOnly));
-	let loadedForChat = $derived(loaded.filter((item) => !isDictationOnly(item)));
+	// microphone it serves; a model the conversation chats with stays with the chat models, even when
+	// one of its files also takes the dictation
+	const isDictationOnly = (group: ModelItemGroup) =>
+		!group.items.some((item) => item.option.model === currentModel) &&
+		group.items.some((item) => item.option.model === voiceStore.dictationModel);
+	let loadedForDictation = $derived(loadedGroups.filter(isDictationOnly));
+	let loadedForChat = $derived(loadedGroups.filter((group) => !isDictationOnly(group)));
 	// the models are paged in a window, so the parent row is not always on screen: without it the
 	// dictation model still hangs at the end of the section, rather than disappearing
 	let hasDictationParent = $derived(
-		loadedForChat.some((item) => item.option.model === currentModel)
+		loadedForChat.some((group) => group.items.some((item) => item.option.model === currentModel))
 	);
 	// a large catalog mounts a window at a time: the sentinel at the end of the list
 	// grows the window when it scrolls into view
@@ -163,13 +184,13 @@
 	}
 </script>
 
-{#snippet familyHeading({ group: family }: { group: ModelFamilyGroup<ModelItem> })}
+{#snippet familyHeading({ group: family }: { group: ModelFamilyGroup<ModelItemGroup> })}
 	<!-- a family of one needs no heading: the row below says all the heading would, and the row
 	     dresses for the absence (its base org's avatar, no org name in its id) -->
 	{#if family.entries.length > 1}
 		<div class="flex items-center gap-2 px-2 py-1.5 select-none max-md:py-2.5">
 			<ModelAvatar
-				option={family.entries[0].option}
+				option={family.entries[0].base.option}
 				showBaseModelAvatar
 				showQuantBadge={false}
 				size="size-6"
@@ -186,39 +207,8 @@
 	{/if}
 {/snippet}
 
-{#snippet listItem({ depth, entry }: { depth: number; entry: ModelItem })}
-	<div style="padding-left: {depth * 16}px">{@render render(entry, dressOf(entry))}</div>
-{/snippet}
-
-{#snippet listRows(items: ModelItem[], prefix: string)}
-	{#if groupedByFamily}
-		<GroupedList
-			group={familyHeading}
-			groups={groupModelFamilies(items, (row) => row.option.model).map((family) => ({
-				entries: family.entries,
-				group: family,
-				key: `${prefix}-${family.key}`
-			}))}
-			initialCollapsed={modelsStore.collapsedGroupsUnder(prefix)}
-			item={listItem}
-			keyOf={(row) => `${prefix}-${row.option.id}`}
-			onCollapsedChange={(key, collapsed) => modelsStore.setGroupCollapsed(prefix, key, collapsed)}
-			stickyStyle={SELECTOR_GROUP_STICKY_OFFSET}
-		/>
-	{:else}
-		<GroupedList item={listItem} {items} keyOf={(row) => `${prefix}-${row.option.id}`} />
-	{/if}
-{/snippet}
-
-{#snippet dictationBranch(item: ModelItem, dress: ModelRowDress)}
-	<!-- the model that transcribes for this conversation hangs off its model's row: it is there for
-	     the microphone rather than to chat with, and choosing it is asked about first -->
-	<div class="relative pl-5" data-slot="model-dictation-branch">
-		<span
-			aria-hidden="true"
-			class="absolute top-0 left-3 h-1/2 w-2 rounded-bl-md border-l border-b border-border/70"
-		></span>
-
+{#snippet fileRow(item: ModelItem, dress: ModelRowDress, onPick?: (item: ModelItem) => void)}
+	{#if onPick}
 		<ModelsSelectorOption
 			baseOrgAvatar={dress.baseOrgAvatar}
 			hideOrgName={dress.hideOrgName}
@@ -227,9 +217,99 @@
 			isSelected={false}
 			onKeyDown={() => {}}
 			onMouseEnter={() => {}}
-			onSelect={() => requestDictationSwitch(item)}
+			onSelect={() => onPick(item)}
 			option={item.option}
+			standalone={dress.standalone ?? false}
 		/>
+	{:else}
+		{@render render(item, dress)}
+	{/if}
+{/snippet}
+
+{#snippet quantRows(
+	group: ModelItemGroup,
+	dress: ModelRowDress,
+	onPick?: (item: ModelItem) => void
+)}
+	<!-- the files hang off the line naming their model, joined to it by a rail down the gutter its
+	     avatar sits above: the quant and its drafts are all these rows say, the name is above -->
+	{#each group.items as item, i (item.option.id)}
+		<div class="relative pl-7" data-slot="model-quant-branch">
+			<span
+				aria-hidden="true"
+				class="absolute top-0 left-4.5 w-px bg-border/70 {i === group.items.length - 1
+					? 'h-1/2'
+					: 'bottom-0'}"
+			></span>
+
+			<span aria-hidden="true" class="absolute top-1/2 left-4.5 h-px w-2 bg-border/70"></span>
+
+			{@render fileRow(item, { ...dress, standalone: false }, onPick)}
+		</div>
+	{/each}
+{/snippet}
+
+{#snippet modelGroup(
+	group: ModelItemGroup,
+	dress: ModelRowDress,
+	onPick?: (item: ModelItem) => void
+)}
+	{@const files = filesOf(group)}
+
+	{#if files.length > 1}
+		<!-- a model that comes in several files is one line naming it, with the files under it; one
+		     file needs no such pair, its own row says the name and the quant alike -->
+		<ModelsSelectorModelRow
+			baseOrgAvatar={dress.baseOrgAvatar}
+			hideOrgName={dress.hideOrgName}
+			isFav={modelsStore.isFavorite(group.base.option.model)}
+			models={files}
+			option={group.base.option}
+		/>
+
+		{@render quantRows(group, dress, onPick)}
+	{:else}
+		{@render fileRow(group.base, dressOf(group.base, true), onPick)}
+	{/if}
+{/snippet}
+
+{#snippet listItem({ depth, entry }: { depth: number; entry: ModelItemGroup })}
+	<div style="padding-left: {depth * 16}px">
+		{@render modelGroup(entry, dressOf(entry.base))}
+	</div>
+{/snippet}
+
+{#snippet listRows(models: ModelItemGroup[], prefix: string)}
+	{#if groupedByFamily}
+		<GroupedList
+			group={familyHeading}
+			groups={groupModelFamilies(models, (model) => model.base.option.model).map((family) => ({
+				entries: family.entries,
+				group: family,
+				key: `${prefix}-${family.key}`
+			}))}
+			initialCollapsed={modelsStore.collapsedGroupsUnder(prefix)}
+			item={listItem}
+			keyOf={(model) => `${prefix}-${model.key}`}
+			onCollapsedChange={(key, collapsed) => modelsStore.setGroupCollapsed(prefix, key, collapsed)}
+			stickyStyle={SELECTOR_GROUP_STICKY_OFFSET}
+		/>
+	{:else}
+		<GroupedList item={listItem} items={models} keyOf={(model) => `${prefix}-${model.key}`} />
+	{/if}
+{/snippet}
+
+{#snippet dictationBranch(group: ModelItemGroup, dress: ModelRowDress)}
+	<!-- the model that transcribes for this conversation hangs off the line of the model it serves:
+	     it is there for the microphone rather than to chat with, and taking one of its files as the
+	     conversation's model is asked about first -->
+	<div class="relative pl-7" data-slot="model-dictation-branch">
+		<!-- the elbow into the line naming this model, at the height its own row is -->
+		<span aria-hidden="true" class="absolute top-0 left-4.5 h-4.5 w-px bg-border/70"></span>
+
+		<span aria-hidden="true" class="absolute top-4.5 left-4.5 h-px w-2 bg-border/70"></span>
+
+		{@render modelGroup(group, dress, requestDictationSwitch)}
 	</div>
 {/snippet}
 
@@ -248,30 +328,31 @@
 		onMouseEnter={() => {}}
 		{onSelect}
 		{option}
+		standalone={dress.standalone ?? false}
 	/>
 {/snippet}
 
 {#if loaded.length > 0}
 	<ModelsSection
-		count={loaded.length}
+		count={loadedGroups.length}
 		label="Loaded models"
 		persistKey="loaded"
 		revealChevronOnHover
 		sticky
 	>
-		{#each loadedForChat as item (item.option.id)}
-			{@render render(item, dressOf(item))}
+		{#each loadedForChat as group (group.key)}
+			{@render modelGroup(group, dressOf(group.base))}
 
-			{#if item.option.model === currentModel && loadedForDictation.length > 0}
-				{#each loadedForDictation as child (child.option.id)}
-					{@render dictationBranch(child, dressOf(child))}
+			{#if group.items.some((item) => item.option.model === currentModel) && loadedForDictation.length > 0}
+				{#each loadedForDictation as child (child.key)}
+					{@render dictationBranch(child, dressOf(child.base))}
 				{/each}
 			{/if}
 		{/each}
 
 		{#if loadedForDictation.length > 0 && !hasDictationParent}
-			{#each loadedForDictation as child (child.option.id)}
-				{@render dictationBranch(child, dressOf(child))}
+			{#each loadedForDictation as child (child.key)}
+				{@render dictationBranch(child, dressOf(child.base))}
 			{/each}
 		{/if}
 	</ModelsSection>
@@ -279,9 +360,15 @@
 
 {#if favorites.length > 0}
 	<!-- Favorites come first; the sections below skip them -->
-	<ModelsSection label="Favorites" persistKey="favorites" revealChevronOnHover sticky>
-		{#each favorites as item (`fav-${item.option.id}`)}
-			{@render render(item, dressOf(item))}
+	<ModelsSection
+		count={favoriteGroups.length}
+		label="Favorites"
+		persistKey="favorites"
+		revealChevronOnHover
+		sticky
+	>
+		{#each favoriteGroups as group (`fav-${group.key}`)}
+			{@render modelGroup(group, dressOf(group.base))}
 		{/each}
 	</ModelsSection>
 {/if}
@@ -301,7 +388,7 @@
 
 {#snippet localRows()}
 	{@render listRows(
-		localGroups.available.flatMap((group) => group.items),
+		modelItemGroups(localGroups.available.flatMap((group) => group.items)),
 		'local'
 	)}
 

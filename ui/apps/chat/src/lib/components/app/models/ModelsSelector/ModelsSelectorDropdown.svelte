@@ -167,6 +167,7 @@
 		onMouseEnter={() => onHighlight?.(option.id)}
 		onSelect={ms.handleSelect}
 		{option}
+		standalone={dress.standalone ?? false}
 	/>
 {/snippet}
 

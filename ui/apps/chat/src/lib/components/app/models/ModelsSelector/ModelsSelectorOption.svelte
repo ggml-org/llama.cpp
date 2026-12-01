@@ -1,5 +1,13 @@
+<!--
+	One file of a model, hanging under the line that names it (ModelsSelectorModelRow): its quant and
+	the drafts that came with it, the microphone that links it to the conversation's dictation and the
+	control that loads it. The heart is not here - a favorite is the model, not one of its files - and
+	neither is its name, which the line above already says.
+-->
 <script lang="ts">
 	import ModelLoadHighlight from '../ModelLoadHighlight.svelte';
+	import { ModelDraftSidecars } from '@ggml-org/llama-ui/models';
+	import { Badge } from '@ggml-org/llama-ui/ui/badge';
 	import { Heart, HeartOff, Info, Mic, MicOff } from '@lucide/svelte';
 	import { DialogConfirmDictationUnlink } from '#lib/components/app/dialogs/index.ts';
 	import {
@@ -22,16 +30,19 @@
 	} from '#lib/stores/index.ts';
 	import type { MenuAction } from '#lib/types/index.ts';
 	import type { ModelOption } from '#lib/types/models.js';
-	import { modelLoadFraction, modelLoadProgressText } from '#lib/utils/index.ts';
+	import { isAuxSidecar, modelLoadFraction, modelLoadProgressText } from '#lib/utils/index.ts';
+	import { nameOf, repoOf } from '#lib/utils/model-names.ts';
 
 	interface Props {
 		option: ModelOption;
 		isSelected: boolean;
 		isHighlighted: boolean;
 		isFav: boolean;
-		hideOrgName?: boolean;
-		/** The base organization's avatar, for a row no family heading stands over. */
+		/** The model's only file, so this row carries its avatar, name and heart as well. */
+		standalone?: boolean;
+		/** The base organization's avatar, for a model no family heading stands over. */
 		baseOrgAvatar?: boolean;
+		hideOrgName?: boolean;
 		onSelect: (modelId: string) => void;
 		onMouseEnter: () => void;
 		onKeyDown: (e: KeyboardEvent) => void;
@@ -46,7 +57,8 @@
 		onKeyDown,
 		onMouseEnter,
 		onSelect,
-		option
+		option,
+		standalone = false
 	}: Props = $props();
 
 	let serverStatus = $derived(modelsStore.getModelStatus(option.model));
@@ -59,17 +71,18 @@
 	let loadProgress = $derived(isLoading ? modelsStore.status.getLoadProgress(option.model) : null);
 	let loadPercent = $derived(Math.round(modelLoadFraction(loadProgress) * 100));
 	let loadTitle = $derived(modelLoadProgressText(loadProgress));
-	// the row's tooltip carries the model's full raw name - the row itself shortens it and truncates
-	// what is left - and the load's progress while one is running
+	// the row's tooltip carries the file's full raw name, since the row itself shows only its quant,
+	// and the load's progress while one is running
 	let rowTitle = $derived(loadTitle ? `${loadTitle} · ${option.model}` : option.model);
-	let modalities = $derived(option.modalities);
-	// the part this model plays in voice input, which its row says with a badge and its menu with a
-	// microphone: the model transcribing for this conversation is picked from the menu, not marked
-	// out in its row, since the badge already says what kind of model it is
-	let voiceRole = $derived(voiceStore.roleOf(option.model));
+	let quant = $derived(option.parsedId?.quantization ?? nameOf(repoOf(option.model)));
+	let draftBadges = $derived(
+		option.draftSidecars?.filter((badge) => !isAuxSidecar(badge.kind)) ?? []
+	);
 	let showCapabilities = $derived(
 		settingsStore.config[SETTINGS_KEYS.SHOW_MODEL_CAPABILITIES_IN_SELECTOR] ?? false
 	);
+	// the part this model plays in voice input, which its line above badges and this row's menu names
+	let voiceRole = $derived(voiceStore.roleOf(option.model));
 
 	// the row's right-click menu: what its icons do, in words, and the way into the model's
 	// details, which no icon carries any longer
@@ -126,6 +139,7 @@
 			);
 		}
 
+		// the heart is the model's, so the menu offers it on the model's behalf
 		list.push({
 			icon: isFav ? HeartOff : Heart,
 			label: isFav ? 'Remove from favorites' : 'Add to favorites',
@@ -157,10 +171,12 @@
 		aria-selected={isSelected || isHighlighted}
 		class={[
 			// a menu item's corner, as the reasoning row under the list has: one rounding for the lot
-			'group relative flex w-full items-center gap-2 rounded-md p-2 text-left text-body-sm transition focus:outline-none',
+			'group relative flex w-full items-center gap-2 rounded-md px-2 text-left text-body-sm transition focus:outline-none',
+			// a file hanging under its model keeps a shorter line than a row standing on its own
+			standalone ? 'py-2' : 'py-1',
 			'cursor-pointer',
 			// skip layout and paint for rows scrolled out of the long lists
-			'[content-visibility:auto] [contain-intrinsic-size:auto_2.25rem] max-md:[contain-intrinsic-size:auto_3rem]',
+			'[content-visibility:auto] [contain-intrinsic-size:auto_2rem] max-md:[contain-intrinsic-size:auto_3rem]',
 			// a phone gives the row and its tappable area room to breathe
 			'max-md:gap-2.5 max-md:px-2.5 max-md:py-2.5',
 			isSelected && !isHighlighted && 'bg-accent/50',
@@ -179,37 +195,48 @@
 		tabindex="0"
 		title={rowTitle}
 	>
-		<!-- a family heading already carries the base org, so a row under it wears the quantizer's;
-		     a row standing alone wears the base org itself -->
-		<ModelAvatar {option} showBaseModelAvatar={baseOrgAvatar} size="size-5 max-md:size-7" />
+		{#if standalone}
+			<!-- one file, so this row is the model's line too: it wears the avatar, the name and the
+			     heart a model with several files leaves to the line above them -->
+			<ModelAvatar {option} showBaseModelAvatar={baseOrgAvatar} size="size-5 max-md:size-7" />
 
-		<!-- the voice role says what kind of model this is, which is what the badges beside the name
-		     say: it rides with them, where a wide name cannot push it down to the row's actions -->
-		<span class="flex min-w-0 flex-1 items-center gap-1.5">
-			<ModelId
-				aliases={option.aliases}
-				class="min-w-0"
-				draftSidecars={option.draftSidecars}
-				hideCapabilities
-				hideModalities
-				{hideOrgName}
-				{modalities}
-				modelId={option.model}
-				tags={option.tags}
-			/>
+			<span class="flex min-w-0 flex-1 items-center gap-1.5">
+				<ModelId
+					aliases={option.aliases}
+					class="min-w-0"
+					draftSidecars={draftBadges}
+					hideCapabilities
+					hideModalities
+					{hideOrgName}
+					hideQuantization
+					modalities={option.modalities}
+					modelId={option.model}
+					tags={option.tags}
+				/>
 
-			<ModelVoiceRole model={option.model} />
-		</span>
+				<ModelVoiceRole model={option.model} />
+			</span>
 
-		{#if showCapabilities}
-			<ModelCapabilities {option} />
+			{#if showCapabilities}
+				<ModelCapabilities {option} />
+			{/if}
+		{:else}
+			<Badge class="h-5 shrink-0 px-1.5 text-caption-sm" variant="secondary">{quant}</Badge>
+
+			{#if draftBadges.length > 0}
+				<!-- each draft wears its own quant, which is what tells two of them apart once the
+				     model's name is not there to carry them -->
+				<ModelDraftSidecars draftSidecars={draftBadges} showQuant />
+			{/if}
+
+			<span class="min-w-0 flex-1"></span>
 		{/if}
 
-		<div class="flex shrink-0 items-center gap-1 max-md:gap-2.5">
-			<ModelRowActions {isFav} onDictation={handleDictation} {option} />
+		<span class="flex shrink-0 items-center gap-1 max-md:gap-2.5">
+			<ModelRowActions {isFav} onDictation={handleDictation} {option} showFavorite={standalone} />
 
 			<ModelLoadControl {isFailed} {isLoaded} {isLoading} {isSleeping} {option} />
-		</div>
+		</span>
 
 		{#if isLoading}
 			<ModelLoadHighlight percent={loadPercent} />
