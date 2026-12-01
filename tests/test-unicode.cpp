@@ -1,6 +1,9 @@
 #include "../src/unicode.h"
+#include "../src/llama-vocab-regex.h"
+#include "../src/llama-vocab.h"
 
 #include <cstdio>
+#include <exception>
 #include <string>
 #include <utility>
 #include <vector>
@@ -67,59 +70,105 @@ int main() {
         }
     }
 
-    const std::vector<std::string> regex_exprs = {
-        "[~][A-Za-z]+| ?[\\p{S}]+|\\s+",
-    };
-    const std::vector<std::string> expected = { " ~", "foo" };
-    const auto actual = unicode_regex_split(" ~foo", regex_exprs, false);
+    using namespace llama_vocab_regex_dsl;
 
-    if (actual != expected) {
-        fprintf(stderr, "unexpected split:");
-        for (const auto & piece : actual) {
-            fprintf(stderr, " [%s]", piece.c_str());
+    auto check = [&](const char * name, const std::string & text, const std::vector<llama_vocab_regex> & regexes, bool byte_encode, const std::vector<std::string> & expected) {
+        const auto actual = unicode_regex_split(text, regexes, byte_encode);
+        if (actual != expected) {
+            fprintf(stderr, "%s: unexpected split:", name);
+            for (const auto & piece : actual) {
+                fprintf(stderr, " [");
+                for (const unsigned char byte : piece) {
+                    fprintf(stderr, "%02x", byte);
+                }
+                fprintf(stderr, "]");
+            }
+            fprintf(stderr, "\n");
+            success = false;
         }
-        fprintf(stderr, "\n");
-        success = false;
-    }
+    };
+
+    // [~][A-Za-z]+| ?[\p{S}]+|\s+
+    check("symbols", " ~foo", { ('~' + plus(range("A", "Z") | range("a", "z"))) | (opt(' ') + plus(S)) | plus(space) }, false, { " ~", "foo" });
 
     // \p{Lu} and \p{Ll} must split on case, expected output from HF tokenizers
-    const std::vector<std::string> regex_exprs_case = {
-        "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
-    };
-    const std::vector<std::string> expected_case = {
-        "get", "User", "By", "ID", " HTTPServer", " \xc3\x80" "bc", "D\xc3\x89" "f", " stra\xc3\x9f" "e", "\xc3\x96" "l",
-    };
-    const auto actual_case = unicode_regex_split("getUserByID HTTPServer \xc3\x80" "bcD\xc3\x89" "f stra\xc3\x9f" "e\xc3\x96" "l", regex_exprs_case, false);
-
-    if (actual_case != expected_case) {
-        fprintf(stderr, "unexpected case split:");
-        for (const auto & piece : actual_case) {
-            fprintf(stderr, " [%s]", piece.c_str());
-        }
-        fprintf(stderr, "\n");
-        success = false;
+    {
+        const cset upper = any_of({Lu, Lt, Lm, Lo, M});
+        const cset lower = any_of({Ll, Lm, Lo, M});
+        const expr prefix = opt(none_of({'\r', '\n', L, N}));
+        check("case", "getUserByID HTTPServer \xc3\x80" "bcD\xc3\x89" "f stra\xc3\x9f" "e\xc3\x96" "l",
+            { (prefix + star(upper) + plus(lower)) | (prefix + plus(upper) + star(lower)) | plus(space) }, false,
+            { "get", "User", "By", "ID", " HTTPServer", " \xc3\x80" "bc", "D\xc3\x89" "f", " stra\xc3\x9f" "e", "\xc3\x96" "l" });
     }
 
-    const std::vector<std::string> regex_exprs_bytes    = { "\\p{L}+", "\\p{N}+", "\\s+" };
-    const std::string              byte_encode_text     = "\xc4\x80\xc4\xb1\xe0\xa4\x95\xf0\x9f\x98\x80";
-    const auto                     actual_byte_encode   = unicode_regex_split(byte_encode_text, regex_exprs_bytes, true);
-    // GPT-2 byte-level encoding of byte_encode_text, independent of unicode_byte_to_utf8().
-    const std::vector<std::string> expected_byte_encode = {
+    // GPT-2 byte-level encoding of byte_encode_text, independent of unicode_byte_to_utf8()
+    check("byte encode", "\xc4\x80\xc4\xb1\xe0\xa4\x95\xf0\x9f\x98\x80", { plus(L), plus(N), plus(space) }, true, {
         "\xc3\x84\xc4\xa2\xc3\x84\xc2\xb1\xc3\xa0\xc2\xa4\xc4\xb7",
         "\xc3\xb0\xc5\x81\xc4\xba\xc4\xa2",
-    };
+    });
 
-    if (actual_byte_encode != expected_byte_encode) {
-        fprintf(stderr, "unexpected byte-encoded split:");
-        for (const auto & piece : actual_byte_encode) {
-            fprintf(stderr, " [");
-            for (const unsigned char byte : piece) {
-                fprintf(stderr, "%02x", byte);
+    // (?i:...) uses Unicode simple case folding: long s (U+017F) matches s, Kelvin sign (U+212A) matches k, not the Turkic i (U+0130, U+0131); expected output from HF tokenizers
+    check("icase", "it'S it'\xc5\xbf kK\xe2\x84\xaa i\xc4\xb0\xc4\xb1", { icase(lit("'s")) | icase(plus('k')) | icase(plus('i')) | plus(L) | plus(space) }, false,
+        { "i", "t", "'S", " ", "i", "t", "'\xc5\xbf", " ", "kK\xe2\x84\xaa", " ", "i", "\xc4\xb0\xc4\xb1" });
+
+    // lookahead and empty matches: digits grouped by 3 from the right
+    check("lookahead", "1234567 12", { ahead(plus(rep(digit, 3, 3)) + not_ahead(digit)) }, false, { "1", "234", "567 12" });
+
+    // text made of many scripts, to compare the hand-written splitters with the regex engine
+    std::vector<std::vector<uint32_t>> texts;
+    {
+        const std::vector<std::string> pool = {
+            "a", "b", "z", "A", "B", "Z", "0", "1", "9", " ", " ", " ", "\t", "\n", "\r\n", "\n\n", "  ", ".", ",", "!", "?", "'", "\"", "-", "_", "/", "(", ")", "$", "+", "<", "|", "~",
+            "'s", "'T", "'re", "'LL", "'ve", "'D", "'m", "\xc3\x80", "\xc3\xa9", "\xc3\x9f", "\xc5\xbf", "\xe2\x84\xaa", "'\xc5\xbf", "\xc4\xb1", "\xca\xb0", "\xf0\x9d\x90\x80",
+            "\xce\x91", "\xce\xb1", "\xd0\x96", "\xd0\xb6", "\xe4\xb8\xad", "\xe6\x96\x87", "\xe3\x81\xb2", "\xe3\x82\xab", "\xed\x95\x9c", "\xe3\x84\xb1",
+            "\xef\xbc\x81", "\xe3\x80\x82", "\xe2\x80\xa6", "\xd8\xb9", "\xe0\xa4\xb9", "\xe0\xa4\xbf", "\xe0\xb8\x97", "\xe0\xb8\xb1", "\xcc\x81",
+            "\xe2\x80\x8c", "\xe2\x80\x8d", "\xc2\xa0", "\xe3\x80\x80", "\xc2\x85", "\xf0\x9f\x98\x80", "\xef\xbc\x91", "\xd9\xa3", "\xc2\xb2",
+        };
+        uint32_t seed = 42;
+        auto rnd = [&]() { seed = seed * 1664525u + 1013904223u; return seed >> 8; };
+        for (int i = 0; i < 300; ++i) {
+            std::string t;
+            const uint32_t len = 1 + rnd() % 60;
+            for (uint32_t j = 0; j < len; ++j) {
+                t += pool[rnd() % pool.size()];
             }
-            fprintf(stderr, "]");
+            texts.push_back(unicode_cpts_from_utf8(t));
         }
-        fprintf(stderr, "\n");
-        success = false;
+    }
+
+    for (int type = 0; type <= LLAMA_VOCAB_PRE_TYPE_RAON; ++type) {
+        llama_vocab_bpe_pre pre;
+        try {
+            pre = llama_vocab_get_bpe_pre((llama_vocab_pre_type) type);
+        } catch (const std::exception & e) {
+            fprintf(stderr, "pre-tokenizer type %d: %s\n", type, e.what());
+            success = false;
+            continue;
+        }
+        // the afmoe splitter keeps the text before the digits in the same piece, it is not the same as its regex
+        if (type == LLAMA_VOCAB_PRE_TYPE_AFMOE || type == LLAMA_VOCAB_PRE_TYPE_TINY_AYA) {
+            continue;
+        }
+        for (size_t r = 0; r < pre.regexes.size(); ++r) {
+            if (!pre.regexes[r].has_fast()) {
+                continue;
+            }
+            for (const auto & cpts : texts) {
+                const std::vector<size_t> offsets = { cpts.size() };
+                if (pre.regexes[r].split(cpts, offsets) != pre.regexes[r].split_slow(cpts, offsets)) {
+                    fprintf(stderr, "pre-tokenizer type %d, regex %zu: fast path is not the same as the regex\n", type, r);
+                    success = false;
+                    break;
+                }
+            }
+        }
+    }
+
+    // long runs must not overflow the stack
+    {
+        const auto pre = llama_vocab_get_bpe_pre(LLAMA_VOCAB_PRE_TYPE_GPT4O);
+        const std::string long_run(200000, 'x');
+        check("long run", long_run, pre.regexes, false, { long_run });
     }
 
     return success ? 0 : 1;

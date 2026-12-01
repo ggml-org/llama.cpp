@@ -110,4 +110,18 @@ uint32_t unicode_tolower(uint32_t cpt);
 
 bool unicode_cpt_is_han(uint32_t cpt);
 
-std::vector<std::string> unicode_regex_split(const std::string & text, const std::vector<std::string> & regex_exprs, bool byte_encode = true);
+class llama_vocab_regex;
+
+// apply the regexes in order, each one splits the pieces of the previous one
+std::vector<std::string> unicode_regex_split(const std::string & text, const std::vector<llama_vocab_regex> & regexes, bool byte_encode = true);
+
+// hand-written splitters, used as fast paths of llama_vocab_regex
+std::vector<size_t> unicode_split_gpt2      (const std::vector<uint32_t> & cpts, const std::vector<size_t> & offsets);
+std::vector<size_t> unicode_split_llama3    (const std::vector<uint32_t> & cpts, const std::vector<size_t> & offsets);
+std::vector<size_t> unicode_split_k2_horizon(const std::vector<uint32_t> & cpts, const std::vector<size_t> & offsets);
+std::vector<size_t> unicode_split_qwen2     (const std::vector<uint32_t> & cpts, const std::vector<size_t> & offsets);
+std::vector<size_t> unicode_split_qwen35    (const std::vector<uint32_t> & cpts, const std::vector<size_t> & offsets);
+std::vector<size_t> unicode_split_kimi_k2   (const std::vector<uint32_t> & cpts, const std::vector<size_t> & offsets);
+std::vector<size_t> unicode_split_afmoe     (const std::vector<uint32_t> & cpts, const std::vector<size_t> & offsets);
+std::vector<size_t> unicode_split_newlines  (const std::vector<uint32_t> & cpts, const std::vector<size_t> & offsets);
+std::vector<size_t> unicode_split_raon      (const std::vector<uint32_t> & cpts, const std::vector<size_t> & offsets);
