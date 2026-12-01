@@ -13,7 +13,8 @@ static constexpr bool ggml_hrx_tune_valid(const ggml_hrx_tune & t) {
     }
     const bool wg_size = t.elementwise_wg_size >= 64 && t.elementwise_wg_size <= 1024 && t.elementwise_wg_size % 64 == 0;
     const bool stream  = t.stream_wg_per_cu >= 0 && t.stream_wg_per_cu <= 16;
-    return wg_size && stream;
+    const bool concat  = t.concat_tile == 16 || t.concat_tile == 32 || t.concat_tile == 64;
+    return wg_size && concat && stream;
 }
 
 // Tuned on gfx1151.
@@ -31,6 +32,7 @@ static constexpr ggml_hrx_tune ggml_hrx_tune_rdna3_5 = [] {
         };
     }
     t.elementwise_wg_size = 256;
+    t.concat_tile         = 32;
     t.stream_wg_per_cu    = 0;
     return t;
 }();

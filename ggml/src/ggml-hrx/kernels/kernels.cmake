@@ -4,6 +4,11 @@ set(GGML_HRX_KERNEL_SOURCES
     rows/set_rows_f32.loom
     matmul/mul_mat.loom
     matmul/mul_mat_wmma.loom
+    copy/concat_f32.loom
+    copy/pad_f32.loom
+    elementwise/binary_f32.loom
+    elementwise/swiglu_f32.loom
+    elementwise/unary_f32.loom
 )
 
 set(GGML_HRX_KERNEL_LIBS
