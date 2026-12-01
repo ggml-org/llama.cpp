@@ -443,7 +443,7 @@ bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11) {
     }
     // VEGA20 devices are the only devices with dense MMQ -> ggml_cuda_should_use_mmq()
     if (cc == GGML_CUDA_CC_VEGA20) {
-        switch (type) { // tuned on MI50 (gfx906) for speculative verify (ne11=4..8)
+        switch (type) { // tuned on MI50 (gfx906)
             case GGML_TYPE_Q4_0:
             case GGML_TYPE_Q4_1:
                 return ne11 <= 4;
