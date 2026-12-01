@@ -8,7 +8,6 @@
 #include "parsers/parsers.h"
 #include "peg-parser.h"
 
-#include <algorithm>
 #include <stdexcept>
 #include <string>
 
@@ -29,72 +28,13 @@ common_chat_params peg_generator::generate_parser(const common_chat_template &  
     return generate_parser(tmpl, inputs, autoparser);
 }
 
-static void append_tool_choice_hint(const common_chat_template & tmpl, generation_params & inputs) {
-    const auto & hint = inputs.tool_choice.prompt_hint;
-    auto message_index = inputs.messages.size();
-    while (message_index > 0) {
-        --message_index;
-        auto & message = inputs.messages.at(message_index);
-        const auto & role = message.at("role");
-        auto & content = message.at("content");
-        auto * target = &content;
-        if (role == "user") {
-            if (content.is_array()) {
-                if (content.empty() || content.back().at("type") != "text") {
-                    content.push_back({{"type", "text"}, {"text", hint}});
-                    return;
-                }
-                target = &content.back().at("text");
-            } else if (!content.is_string()) {
-                return;
-            }
-
-            const auto message_text = target->get<std::string>();
-            if (string_ends_with(message_text, "</tool_response>")) {
-                continue;
-            }
-            if (string_ends_with(message_text, "/nothink") && tmpl.source().find("/nothink") != std::string::npos) {
-                return;
-            }
-            *target = message_text.empty() ? hint : message_text + "\n\n" + hint;
-            return;
-        } else if (role == "system") {
-            if (content.is_array()) {
-                const auto first_text = std::find_if(content.begin(), content.end(), [](const json & part) {
-                    return part.at("type") == "text";
-                });
-                if (first_text == content.end()) {
-                    continue;
-                }
-                target = &first_text.value().at("text");
-            } else if (!content.is_string()) {
-                continue;
-            }
-
-            const auto message_text = target->get<std::string>();
-            const auto system_text = trim_whitespace(message_text);
-            if (system_text.empty() || system_text == "/think" || system_text == "/no_think" || system_text == "/nothink") {
-                continue;
-            }
-            *target = message_text + "\n\n" + hint;
-            return;
-        }
-    }
-}
-
 common_chat_params peg_generator::generate_parser(const common_chat_template &    tmpl,
                                                   const struct generation_params & inputs,
                                                   const autoparser &              autoparser) {
-    std::optional<generation_params> hinted_inputs;
-    if (inputs.add_generation_prompt && !inputs.tool_choice.prompt_hint.empty()) {
-        append_tool_choice_hint(tmpl, hinted_inputs.emplace(inputs));
-    }
-    const auto & render_inputs = hinted_inputs ? *hinted_inputs : inputs;
-
     // Create the result structure
     common_chat_params data;
-    data.prompt            = common_chat_template_direct_apply(tmpl, render_inputs);
-    data.generation_prompt = common_chat_template_generation_prompt(tmpl, render_inputs);
+    data.prompt            = common_chat_template_direct_apply(tmpl, inputs);
+    data.generation_prompt = common_chat_template_generation_prompt(tmpl, inputs);
     data.format            = COMMON_CHAT_FORMAT_PEG_NATIVE;
     data.preserved_tokens  = autoparser.preserved_tokens;
     data.additional_stops.insert(data.additional_stops.end(),
@@ -124,7 +64,7 @@ common_chat_params peg_generator::generate_parser(const common_chat_template &  
     data.parser = autoparser.build_parser(inputs, parser_generation_prompt);
 
     // Build grammar if tools are present
-    const bool has_tools =
+    bool has_tools =
         autoparser.tools.format.mode != tool_format::NONE && inputs.tools.is_array() && !inputs.tools.empty();
     std::string trigger_marker = !autoparser.tools.format.section_start.empty() ? autoparser.tools.format.section_start :
                                                                                   autoparser.tools.format.per_call_start;
