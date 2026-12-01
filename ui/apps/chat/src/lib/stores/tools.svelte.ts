@@ -360,6 +360,10 @@ class ToolsStore {
 		});
 	}
 
+	hasServerTool(name: BuiltInTool): boolean {
+		return this._serverTools.some((def) => def.function.name === name);
+	}
+
 	/**
 	 * Load persisted disabled tools and fetch the builtin tool list.
 	 * Called by initStores() after migrations have run.
@@ -522,10 +526,6 @@ class ToolsStore {
 			default:
 				return TOOL_GROUP_LABELS[ToolSource.SERVER];
 		}
-	}
-
-	private hasServerTool(name: BuiltInTool): boolean {
-		return this._serverTools.some((def) => def.function.name === name);
 	}
 
 	private inferTypeFromDefault(value: unknown): string | undefined {

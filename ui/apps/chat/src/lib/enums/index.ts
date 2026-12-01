@@ -121,6 +121,8 @@ export {
 export { KeyboardKey } from './keyboard.enums';
 
 export {
+	BackgroundTaskStatus,
+	BackgroundTasksServerEvent,
 	BuiltInTool,
 	GlobSearchType,
 	SearchChatsMessageSelection,
