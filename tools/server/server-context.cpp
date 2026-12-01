@@ -1995,6 +1995,7 @@ private:
 
             info.is_running = slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_DONE_PROMPT || slot.state == SLOT_STATE_GENERATING;
             info.is_paused = slot.state == SLOT_STATE_PREEMPTED;
+            info.is_alora = lora_all_alora(slot.lora);
             info.is_text_only = slot.prompt.tokens.n_media() == 0;
             info.audio_wait = slot.audio_wait;
             info.preempt_epoch = slot.preempt_epoch;
