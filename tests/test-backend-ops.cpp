@@ -15730,6 +15730,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         test_cases.emplace_back(new test_concat(type, {2050, 8, 256, 1}, 255, 0, 0));
     }
 
+    for (int64_t ne3 : { 1, 128, 1024 }) {
+        test_cases.emplace_back(new test_concat(GGML_TYPE_F32, {32, 18, 2, ne3}, 5, 2, 0));
+    }
+    test_cases.emplace_back(new test_concat(GGML_TYPE_F32, {64, 36, 2, 128}, 5, 2, 0));
+    test_cases.emplace_back(new test_concat(GGML_TYPE_Q8_0, {512, 1, 2, 1024}, 5, 2, 0));
+
     // CONT of a 0<->2 permute at DeepSeek-V4 lightning-indexer shapes:
     // indexer_kq is [n_kv, n_tokens, n_head=64] and gets ggml_cont(ggml_permute(.., 2,1,0,3)).
     for (int64_t n_kv : { 1024, 1280, 2048, 2304 }) {
