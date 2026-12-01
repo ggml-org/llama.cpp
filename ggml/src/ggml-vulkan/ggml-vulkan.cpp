@@ -1658,6 +1658,10 @@ static vk_xe_fa_tuning_params get_xe_fa_tuning_params(const vk_device_struct * d
         shmem_ph2_sz = shmem_lf_sz + shmem_global_max_sz;
         // Shmem of p/group max is reused with output accumulation, calculate the max size
         shmem_ph2_sz += std::max(shmem_reuse_sz, shmem_o_sz);
+        // quantized V is decoded into a separate per-subgroup tile
+        if (pipeline_state.v_type != GGML_TYPE_F16) {
+            shmem_ph2_sz += shmem_oob_staging_sz;
+        }
         shmem_sz = std::max(shmem_ph1_sz, shmem_ph2_sz);
 
         params.workgroup_size = { group_sz_ph1, group_sz_ph2 };
@@ -3704,11 +3708,11 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             std::vector<uint32_t> sc_ph1 = { xe_fa_params.workgroup_size[0], pipeline_state.qk_ratio, pipeline_state.HSK,
                                              xe_fa_params.subgroup_size[0], xe_fa_params.decode_params.p_chunk_ph1,
                                              xe_fa_params.decode_params.out_per_wg_ph1, xe_fa_params.decode_params.p_chunk_ph1 / xe_fa_params.tm,
-                                             xe_fa_params.tm, xe_fa_params.tn, shmem_sz, pipeline_state.bias_bins };
+                                             xe_fa_params.tm, xe_fa_params.tn, shmem_sz, pipeline_state.bias_bins, pipeline_state.k_type };
             std::vector<uint32_t> sc_ph2 = { xe_fa_params.workgroup_size[1], pipeline_state.pv_ratio, pipeline_state.HSV,
                                              xe_fa_params.decode_params.out_row_per_wg_ph2, xe_fa_params.subgroup_size[1], xe_fa_params.decode_params.split_p_per_iter_ph2,
                                              xe_fa_params.decode_params.p_chunk_ph1, xe_fa_params.decode_params.out_col_per_wg_ph2,
-                                             xe_fa_params.tm, xe_fa_params.tn, xe_fa_params.decode_params.pipeline_flag_ph2 };
+                                             xe_fa_params.tm, xe_fa_params.tn, xe_fa_params.decode_params.pipeline_flag_ph2, pipeline_state.v_type };
             ggml_vk_create_pipeline(device, pipelines.first, "xe_fa_decode_ph1", fa_decode_ph1_cm1_len, fa_decode_ph1_cm1_data, "main", 7, sizeof(vk_xe_fa_push_constants), { 1, xe_fa_params.decode_params.p_chunk_ph1, 1 }, sc_ph1, 1, false, true, xe_fa_params.subgroup_size[0]);
             ggml_vk_create_pipeline(device, pipelines.second, "xe_fa_decode_ph2", fa_decode_ph2_cm1_len, fa_decode_ph2_cm1_data, "main", 5, sizeof(vk_xe_fa_push_constants), { 1, 1, 1 }, sc_ph2, 1, false, true, xe_fa_params.subgroup_size[0]);
         }
@@ -9511,9 +9515,22 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     bool xe_fa_opt = false;
     bool xe_fa_use_2phases = false;
     bool xe_fa_supported_platform = vk_dev->xe_fa_support && vk_dev->properties.deviceID != 0xFD80 && vk_dev->properties.deviceID != 0xFD81;
+    const bool xe_fa_prefill = neq1 > 8 || neq2 / nev2 > 64;
+    // quantized K/V: prefill runs on the f16 copy made by the dequant pass (decode also uses prealloc_x),
+    // decode dequantizes in the shader
+    const bool xe_fa_dequant_kv = use_dequant_kv && !kv_raw_strided && xe_fa_prefill;
+    auto xe_fa_kv_type_ok = [&](ggml_type t) {
+        return t == GGML_TYPE_F16 || (!xe_fa_prefill && (t == GGML_TYPE_Q4_0 || t == GGML_TYPE_Q4_1 ||
+               t == GGML_TYPE_Q5_0 || t == GGML_TYPE_Q5_1 || t == GGML_TYPE_Q8_0));
+    };
+    // f16 K/V are read as 16-byte vectors, quantized K/V as whole blocks
+    auto xe_fa_kv_aligned = [&](const ggml_tensor * t) {
+        return t->type != GGML_TYPE_F16 || tensor_aligned_with(t, 16u);
+    };
     bool xe_fa_supported_usage = neq0 % 32 == 0 && nev0 % 16 == 0 && mask != nullptr && !use_sparse && max_bias == 0.0f && logit_softcap == 0.0f &&
-                                 tensor_aligned_with(k, 16u) && tensor_aligned_with(v, 16u);
-    bool xe_fa_supported_dtype = q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16 &&
+                                 (xe_fa_dequant_kv || (xe_fa_kv_aligned(k) && xe_fa_kv_aligned(v)));
+    bool xe_fa_supported_dtype = q->type == GGML_TYPE_F32 &&
+                                 ((xe_fa_kv_type_ok(k->type) && xe_fa_kv_type_ok(v->type)) || xe_fa_dequant_kv) &&
                                  mask != nullptr && mask->type == GGML_TYPE_F16;
     xe_fa_opt = xe_fa_supported_platform && xe_fa_supported_usage && xe_fa_supported_dtype;
     std::pair<vk_pipeline, vk_pipeline> xe_fa_pipeline_dual_phases = { nullptr , nullptr };
@@ -9528,7 +9545,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     {
         std::lock_guard<std::mutex> guard(ctx->device->compile_mutex);
         if (xe_fa_opt) {
-            if (neq1 > 8 || pv_ratio > 64) {
+            if (xe_fa_prefill) {
                 uint32_t head_stride_q = uint32_t(nbq2 / ggml_type_size(q->type));
                 uint32_t batch_stride_q = uint32_t(nbq3 / ggml_type_size(q->type));
                 vk_xe_fa_pipeline_state prefill_state = { (uint32_t)neq0, (uint32_t)nev0, qk_ratio, pv_ratio, 0, false, false, false, false, bias_bins };
@@ -9551,6 +9568,8 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
             } else {
                 vk_xe_fa_pipeline_state decode_state = { (uint32_t)neq0, (uint32_t)nev0, qk_ratio, pv_ratio, (uint32_t)neq1, false, false, false, false, bias_bins };
                 decode_state.unaligned_seq_len = nek1 % 256 != 0;
+                decode_state.k_type = k->type;
+                decode_state.v_type = v->type;
                 xe_fa_params = get_xe_fa_tuning_params(vk_dev, decode_state, false);
                 const uint32_t split_p_size = xe_fa_params.decode_params.p_chunk_ph1;
                 const size_t max_dim = std::max<size_t>(CEIL_DIV(nek1, split_p_size), 1);
@@ -9842,17 +9861,22 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
 
     if (xe_fa_opt) {
         uint32_t head_stride_q = uint32_t(nbq2 / ggml_type_size(q->type));
-        uint32_t head_stride_k = uint32_t(nbk2 / ggml_type_size(k->type));
-        uint32_t head_stride_v = uint32_t(nbv2 / ggml_type_size(v->type));
+        // K/V strides in elements; the dequant pass leaves an f16 copy, quantized K/V count block elements
+        const size_t k_blck = use_dequant_kv ? 1 : ggml_blck_size(k->type);
+        const size_t v_blck = use_dequant_kv ? 1 : ggml_blck_size(v->type);
+        const size_t k_ts = use_dequant_kv ? sizeof(ggml_fp16_t) : ggml_type_size(k->type);
+        const size_t v_ts = use_dequant_kv ? sizeof(ggml_fp16_t) : ggml_type_size(v->type);
+        uint32_t head_stride_k = uint32_t((use_dequant_kv ? nbk2_eff : nbk2) / k_ts * k_blck);
+        uint32_t head_stride_v = uint32_t((use_dequant_kv ? nbv2_eff : nbv2) / v_ts * v_blck);
         uint32_t batch_stride_q = uint32_t(nbq3 / ggml_type_size(q->type));
-        uint32_t batch_stride_k = uint32_t(nbk3 / ggml_type_size(k->type));
-        uint32_t batch_stride_v = uint32_t(nbv3 / ggml_type_size(v->type));
+        uint32_t batch_stride_k = uint32_t((use_dequant_kv ? nbk3_eff : nbk3) / k_ts * k_blck);
+        uint32_t batch_stride_v = uint32_t((use_dequant_kv ? nbv3_eff : nbv3) / v_ts * v_blck);
         uint32_t batch_stride_o = uint32_t(nb3 / ggml_type_size(dst->type));
 
         vk_xe_fa_push_constants pc_xe_fa = { (uint32_t)neq1, (uint32_t)neq2, (uint32_t)neq3,
                                              (uint32_t)nek1, (uint32_t)nek2, (uint32_t)nek3, (uint32_t)nev2, (uint32_t)nev3,
                                              (uint32_t)nem1, (uint32_t)nem2, (uint32_t)nem3,
-                                             q_stride, head_stride_q, k_stride, head_stride_k, v_stride, head_stride_v,
+                                             q_stride, head_stride_q, uint32_t(k_stride * k_blck), head_stride_k, uint32_t(v_stride * v_blck), head_stride_v,
                                              batch_stride_q, batch_stride_k, batch_stride_v, batch_stride_o,
                                              (sinks != nullptr) ? (1u << 16) : 0u, scale };
 

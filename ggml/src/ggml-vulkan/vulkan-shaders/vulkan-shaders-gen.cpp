@@ -977,8 +977,10 @@ void process_shaders() {
     string_to_spv("fa_mask_opt", "flash_attn_mask_opt.comp", {});
 
 #if defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT)
-    string_to_spv("fa_decode_ph1", "flash_attn_decode_phase_1.comp", {}, true, true, false, false);
-    string_to_spv("fa_decode_ph2", "flash_attn_decode_phase_2.comp", {}, true, true, false, false);
+    // f16 types for the shared K/V dequant helper
+    const std::map<std::string, std::string> xe_fa_dict = {{"FLOAT_TYPE", "float16_t"}, {"FLOAT_TYPEV2", "f16vec2"}, {"FLOAT_TYPEV4", "f16vec4"}};
+    string_to_spv("fa_decode_ph1", "flash_attn_decode_phase_1.comp", xe_fa_dict, true, true, false, false);
+    string_to_spv("fa_decode_ph2", "flash_attn_decode_phase_2.comp", xe_fa_dict, true, true, false, false);
     string_to_spv("fa_prefill", "flash_attn_prefill.comp", {}, true, true, false, false);
 #endif
 

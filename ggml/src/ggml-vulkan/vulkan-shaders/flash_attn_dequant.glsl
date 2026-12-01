@@ -3,8 +3,10 @@
 // switches on FaTypeK / FaTypeV. After spec-constant specialization the driver
 // folds away every path except the one matching the K/V type for this pipeline.
 //
-// Included by flash_attn.comp and flash_attn_cm1.comp. Not included by
-// flash_attn_cm2.comp, which has its own buffer_reference-based decode path.
+// Included by flash_attn.comp, flash_attn_cm1.comp and the Intel decode shaders
+// flash_attn_decode_phase_1/2.comp. Not included by flash_attn_cm2.comp, which has
+// its own buffer_reference-based decode path. IQ4_NL needs DATA_A_IQ4_NL for its
+// shared table; the Intel shaders leave it out and never get IQ4_NL K/V.
 //
 // We use macros (rather than per-quant decode functions taking a struct) on
 // purpose: the FA shaders don't enable GL_EXT_shader_explicit_arithmetic_types_float16
@@ -104,6 +106,7 @@ layout (binding = 1) readonly buffer K_PACKED_Q5_1_P32 { block_q5_1_packed32 dat
     return FLOAT_TYPE(BUF.data[a_offset + ib].d) * FLOAT_TYPEV4(v0.x, v0.y, v1.x, v1.y);          \
 }
 
+#if defined(DATA_A_IQ4_NL)
 #define FA_DEQUANT4_IQ4_NL(BUF) {                                                                 \
     const uint shift = (iqs & 0x10) >> 2;                                                         \
     const uint qs_i = (iqs & 0xC) >> 1;                                                           \
@@ -114,6 +117,7 @@ layout (binding = 1) readonly buffer K_PACKED_Q5_1_P32 { block_q5_1_packed32 dat
     return d * FLOAT_TYPEV4(kvalues_iq4nl[q.x], kvalues_iq4nl[q.y],                               \
                             kvalues_iq4nl[q.z], kvalues_iq4nl[q.w]);                              \
 }
+#endif
 
 #define FA_DEQUANT4_BF16(BUF) \
     return FLOAT_TYPEV4(bf16_to_fp32(uvec4(BUF.data[(a_offset + ib) / 4])));
@@ -127,7 +131,9 @@ FLOAT_TYPEV4 dequantize4(uint ib, uint iqs, uint a_offset, uint binding_idx) {
             case GGML_TYPE_Q5_0: FA_DEQUANT4_Q5_0(k_packed_q5_0)
             case GGML_TYPE_Q5_1: FA_DEQUANT4_Q5_1(k_packed_q5_1)
             case GGML_TYPE_Q8_0: FA_DEQUANT4_Q8_0(k_packed_q8_0)
+#if defined(DATA_A_IQ4_NL)
             case GGML_TYPE_IQ4_NL: FA_DEQUANT4_IQ4_NL(k_packed_iq4_nl)
+#endif
             case GGML_TYPE_BF16: FA_DEQUANT4_BF16(k_packed_bf16)
         }
     } else {
@@ -138,7 +144,9 @@ FLOAT_TYPEV4 dequantize4(uint ib, uint iqs, uint a_offset, uint binding_idx) {
             case GGML_TYPE_Q5_0: FA_DEQUANT4_Q5_0(v_packed_q5_0)
             case GGML_TYPE_Q5_1: FA_DEQUANT4_Q5_1(v_packed_q5_1)
             case GGML_TYPE_Q8_0: FA_DEQUANT4_Q8_0(v_packed_q8_0)
+#if defined(DATA_A_IQ4_NL)
             case GGML_TYPE_IQ4_NL: FA_DEQUANT4_IQ4_NL(v_packed_iq4_nl)
+#endif
             case GGML_TYPE_BF16: FA_DEQUANT4_BF16(v_packed_bf16)
         }
     }
