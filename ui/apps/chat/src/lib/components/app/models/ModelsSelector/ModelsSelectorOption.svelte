@@ -1,6 +1,9 @@
 <script lang="ts">
 	import ModelLoadHighlight from '../ModelLoadHighlight.svelte';
+	import { Heart, HeartOff, Info, Mic, MicOff } from '@lucide/svelte';
+	import { DialogConfirmDictationUnlink } from '#lib/components/app/dialogs/index.ts';
 	import {
+		ContextMenuActions,
 		ModelAvatar,
 		ModelCapabilities,
 		ModelId,
@@ -8,9 +11,20 @@
 		ModelRowActions,
 		ModelVoiceRole
 	} from '#lib/components/app/index.ts';
-	import { SETTINGS_KEYS } from '#lib/constants/index.ts';
+	import {
+		MODEL_LOAD_ICONS,
+		SETTINGS_KEYS,
+		VOICE_DICTATION_MODEL_LABEL
+	} from '#lib/constants/index.ts';
 	import { ServerModelStatus } from '#lib/enums/index.ts';
-	import { modelsStore, settingsStore } from '#lib/stores/index.ts';
+	import {
+		modelsStore,
+		serverStore,
+		settingsStore,
+		uiStore,
+		voiceStore
+	} from '#lib/stores/index.ts';
+	import type { MenuAction } from '#lib/types/index.ts';
 	import type { ModelOption } from '#lib/types/models.js';
 	import { modelLoadFraction, modelLoadProgressText } from '#lib/utils/index.ts';
 
@@ -50,64 +64,161 @@
 	let showCapabilities = $derived(
 		settingsStore.config[SETTINGS_KEYS.SHOW_MODEL_CAPABILITIES_IN_SELECTOR] ?? false
 	);
+
+	// the row's right-click menu: what its icons do, in words, and the way into the model's
+	// details, which no icon carries any longer
+	let contextMenuOpen = $state(false);
+	// the model this conversation chose for dictation, rather than the one Automatic picked
+	let dictationChosen = $derived(
+		voiceStore.isDictationModel(option.model) && !voiceStore.dictationIsAutomatic
+	);
+	// unlinking gives the model's memory back to the conversation, so it asks first; the model is
+	// kept while the dialog closes, so its copy stays rendered
+	let pendingUnlink = $state('');
+	let unlinkOpen = $state(false);
+
+	function handleDictation() {
+		if (!dictationChosen) {
+			voiceStore.linkDictation(option.model);
+
+			return;
+		}
+
+		if (voiceStore.wouldUnloadOnUnlink(option.model)) {
+			pendingUnlink = option.model;
+			unlinkOpen = true;
+
+			return;
+		}
+
+		voiceStore.unlinkDictation(option.model);
+	}
+
+	let dictationLabel = $derived.by(() => {
+		if (!voiceStore.isDictationModel(option.model)) return VOICE_DICTATION_MODEL_LABEL.use;
+
+		return voiceStore.dictationIsAutomatic
+			? VOICE_DICTATION_MODEL_LABEL.automatic
+			: VOICE_DICTATION_MODEL_LABEL.chosen;
+	});
+
+	const actions = $derived.by((): MenuAction[] => {
+		const list: MenuAction[] = [];
+
+		// a router loads and unloads on request; a lone server keeps its one model loaded
+		if (serverStore.isRouterMode) {
+			list.push(
+				isLoading
+					? {
+							icon: MODEL_LOAD_ICONS.cancel,
+							label: 'Cancel loading',
+							onclick: () => void modelsStore.status.cancelLoad(option.model)
+						}
+					: isLoaded || isSleeping
+						? {
+								icon: MODEL_LOAD_ICONS.unload,
+								label: 'Unload',
+								onclick: () => void modelsStore.status.unload(option.model)
+							}
+						: {
+								icon: MODEL_LOAD_ICONS.load,
+								label: 'Load',
+								onclick: () => void modelsStore.status.load(option.model)
+							}
+			);
+		}
+
+		list.push({
+			icon: isFav ? HeartOff : Heart,
+			label: isFav ? 'Remove from favorites' : 'Add to favorites',
+			onclick: () => modelsStore.toggleFavorite(option.model)
+		});
+
+		if (serverStore.isRouterMode && voiceStore.roleOf(option.model) !== null) {
+			list.push({
+				icon: dictationChosen ? MicOff : Mic,
+				label: dictationLabel,
+				onclick: handleDictation
+			});
+		}
+
+		// the details sit last, behind a divider: they leave the row rather than change it
+		list.push({
+			icon: Info,
+			label: 'Manage model',
+			onclick: () => uiStore.openModelDetails(option.id),
+			separator: true
+		});
+
+		return list;
+	});
 </script>
 
-<div
-	aria-selected={isSelected || isHighlighted}
-	class={[
-		// a menu item's corner, as the reasoning row under the list has: one rounding for the lot
-		'group relative flex w-full items-center gap-2 rounded-md p-2 text-left text-body-sm transition focus:outline-none',
-		'cursor-pointer',
-		// skip layout and paint for rows scrolled out of the long lists
-		'[content-visibility:auto] [contain-intrinsic-size:auto_2.25rem] max-md:[contain-intrinsic-size:auto_3rem]',
-		// a phone gives the row and its tappable area room to breathe
-		'max-md:gap-2.5 max-md:px-2.5 max-md:py-2.5',
-		isSelected && !isHighlighted && 'bg-accent/50',
-		isHighlighted && 'bg-accent',
-		(isSelected || isHighlighted) && 'text-accent-foreground',
-		'hover:bg-accent',
-		'focus:bg-accent',
-		isLoaded ? 'text-popover-foreground' : 'text-muted-foreground'
-	]}
-	onclick={() => onSelect(option.id)}
-	onkeydown={onKeyDown}
-	onmouseenter={onMouseEnter}
-	role="option"
-	tabindex="0"
-	title={loadTitle}
->
-	<ModelAvatar {option} size="size-5 max-md:size-7" />
+<ContextMenuActions bind:open={contextMenuOpen} {actions}>
+	<div
+		aria-selected={isSelected || isHighlighted}
+		class={[
+			// a menu item's corner, as the reasoning row under the list has: one rounding for the lot
+			'group relative flex w-full items-center gap-2 rounded-md p-2 text-left text-body-sm transition focus:outline-none',
+			'cursor-pointer',
+			// skip layout and paint for rows scrolled out of the long lists
+			'[content-visibility:auto] [contain-intrinsic-size:auto_2.25rem] max-md:[contain-intrinsic-size:auto_3rem]',
+			// a phone gives the row and its tappable area room to breathe
+			'max-md:gap-2.5 max-md:px-2.5 max-md:py-2.5',
+			isSelected && !isHighlighted && 'bg-accent/50',
+			isHighlighted && 'bg-accent',
+			(isSelected || isHighlighted) && 'text-accent-foreground',
+			'hover:bg-accent',
+			'focus:bg-accent',
+			// the row stays lit while its menu is open, as the sidebar's rows do
+			contextMenuOpen && !isSelected && !isHighlighted && 'bg-accent/50',
+			isLoaded ? 'text-popover-foreground' : 'text-muted-foreground'
+		]}
+		onclick={() => onSelect(option.id)}
+		onkeydown={onKeyDown}
+		onmouseenter={onMouseEnter}
+		role="option"
+		tabindex="0"
+		title={loadTitle}
+	>
+		<ModelAvatar {option} size="size-5 max-md:size-7" />
 
-	<!-- the voice role says what kind of model this is, which is what the badges beside the name
+		<!-- the voice role says what kind of model this is, which is what the badges beside the name
 	     say: it rides with them, where a wide name cannot push it down to the row's actions -->
-	<span class="flex min-w-0 flex-1 items-center gap-1.5">
-		<ModelId
-			aliases={option.aliases}
-			class="min-w-0"
-			draftSidecars={option.draftSidecars}
-			hideCapabilities
-			hideModalities
-			{hideOrgName}
-			{modalities}
-			modelId={option.model}
-			tags={option.tags}
-			title={option.model}
-		/>
+		<span class="flex min-w-0 flex-1 items-center gap-1.5">
+			<ModelId
+				aliases={option.aliases}
+				class="min-w-0"
+				draftSidecars={option.draftSidecars}
+				hideCapabilities
+				hideModalities
+				{hideOrgName}
+				{modalities}
+				modelId={option.model}
+				tags={option.tags}
+				title={option.model}
+			/>
 
-		<ModelVoiceRole model={option.model} />
-	</span>
+			<ModelVoiceRole model={option.model} />
+		</span>
 
-	{#if showCapabilities}
-		<ModelCapabilities {option} />
-	{/if}
+		{#if showCapabilities}
+			<ModelCapabilities {option} />
+		{/if}
 
-	<div class="flex shrink-0 items-center gap-1 max-md:gap-2.5">
-		<ModelRowActions {isFav} {option} />
+		<div class="flex shrink-0 items-center gap-1 max-md:gap-2.5">
+			<ModelRowActions {isFav} onDictation={handleDictation} {option} />
 
-		<ModelLoadControl {isFailed} {isLoaded} {isLoading} {isSleeping} {option} />
+			<ModelLoadControl {isFailed} {isLoaded} {isLoading} {isSleeping} {option} />
+		</div>
+
+		{#if isLoading}
+			<ModelLoadHighlight percent={loadPercent} />
+		{/if}
 	</div>
+</ContextMenuActions>
 
-	{#if isLoading}
-		<ModelLoadHighlight percent={loadPercent} />
-	{/if}
-</div>
+<!-- the unlink the row's microphone and its menu's item both lead to -->
+{#if unlinkOpen}
+	<DialogConfirmDictationUnlink model={pendingUnlink} onClose={() => (unlinkOpen = false)} />
+{/if}

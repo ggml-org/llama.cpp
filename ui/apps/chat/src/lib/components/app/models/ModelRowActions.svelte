@@ -1,19 +1,25 @@
+<!--
+	The row's hover actions: the favorite's heart and, on a model that hears, the microphone that
+	links it to the conversation's dictation. The model's details are not among them - the row's
+	right-click menu carries that, beside the load and unload the row's own control does.
+-->
 <script lang="ts">
-	import { Heart, HeartOff, Info, Mic, MicOff } from '@lucide/svelte';
-	import { DialogConfirmDictationUnlink } from '#lib/components/app/dialogs/index.ts';
+	import { Heart, HeartOff, Mic, MicOff } from '@lucide/svelte';
 	import { ActionIcon } from '#lib/components/app/index.ts';
 	import { VOICE_DICTATION_MODEL_LABEL } from '#lib/constants/index.ts';
-	import { modelsStore, serverStore, uiStore, voiceStore } from '#lib/stores/index.ts';
+	import { modelsStore, serverStore, voiceStore } from '#lib/stores/index.ts';
 	import type { ModelOption } from '#lib/types/models.js';
 
 	interface Props {
 		isFav: boolean;
 		option: ModelOption;
+		/** A press on the microphone; the row decides between linking and unlinking, and asking. */
+		onDictation: (model: string) => void;
 		/** Selector rows reveal the actions on hover, table rows keep them visible. */
 		revealOnHover?: boolean;
 	}
 
-	let { isFav, option, revealOnHover = true }: Props = $props();
+	let { isFav, onDictation, option, revealOnHover = true }: Props = $props();
 
 	// the favorite heart and the dictation model's microphone stay visible, so the reveal
 	// applies to the other icons
@@ -22,27 +28,6 @@
 	let dictates = $derived(voiceStore.isDictationModel(option.model));
 	// the model this conversation chose for dictation, rather than the one Automatic picked
 	let chosen = $derived(dictates && !voiceStore.dictationIsAutomatic);
-	// unlinking gives the model's memory back to the conversation, so it asks first; the model is
-	// kept while the dialog closes, so its copy stays rendered
-	let pendingUnlink = $state('');
-	let unlinkOpen = $state(false);
-
-	function handleDictation() {
-		if (!chosen) {
-			voiceStore.linkDictation(option.model);
-
-			return;
-		}
-
-		if (voiceStore.wouldUnloadOnUnlink(option.model)) {
-			pendingUnlink = option.model;
-			unlinkOpen = true;
-
-			return;
-		}
-
-		voiceStore.unlinkDictation(option.model);
-	}
 	let micClass = $derived(
 		dictates
 			? 'size-icon-lg text-destructive hover:text-destructive'
@@ -66,17 +51,6 @@
 	onkeydown={(event) => event.stopPropagation()}
 	role="presentation"
 >
-	<span class={revealOnHover ? revealClass : ''}>
-		<ActionIcon
-			class="size-icon-lg hover:text-foreground"
-			icon={Info}
-			iconSize="size-icon-md"
-			onclick={() => uiStore.openModelDetails(option.id)}
-			tooltip="Manage model"
-			tooltipAsTitle
-		/>
-	</span>
-
 	{#if canDictate}
 		<!-- like the heart: lit on the model that dictates, among the hover actions on the others;
 		     a press links a model to the conversation's dictation, or unlinks the chosen one -->
@@ -98,7 +72,7 @@
 						class={micClass}
 						icon={Mic}
 						iconSize="size-icon-md"
-						onclick={handleDictation}
+						onclick={() => onDictation(option.model)}
 						tooltip={dictationLabel}
 						tooltipAsTitle
 					/>
@@ -109,7 +83,7 @@
 						class={micClass}
 						icon={MicOff}
 						iconSize="size-icon-md"
-						onclick={handleDictation}
+						onclick={() => onDictation(option.model)}
 						tooltip={dictationLabel}
 						tooltipAsTitle
 					/>
@@ -119,7 +93,7 @@
 					class={micClass}
 					icon={Mic}
 					iconSize="size-icon-md"
-					onclick={handleDictation}
+					onclick={() => onDictation(option.model)}
 					tooltip={dictationLabel}
 					tooltipAsTitle
 				/>
@@ -164,7 +138,3 @@
 		</span>
 	{/if}
 </div>
-
-{#if unlinkOpen}
-	<DialogConfirmDictationUnlink model={pendingUnlink} onClose={() => (unlinkOpen = false)} />
-{/if}
