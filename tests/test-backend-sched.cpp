@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <cinttypes>
+#include <cmath>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
@@ -257,6 +258,145 @@ static test_result run_and_check(ggml_backend_sched_t sched, const helper_graph 
         for (int64_t i = 0; i < ne; i++) {
             if (data[i] != c.expected) {
                 return fail("%s[%" PRId64 "] = %f, expected %f", ggml_get_name(c.tensor), i, data[i], c.expected);
+            }
+        }
+    }
+
+    return TEST_OK;
+}
+
+static test_result test_swiglu_down(ggml_backend_t backend, ggml_backend_t cpu) {
+    constexpr int64_t n_ff       = 768;
+    constexpr int64_t n_out      = 128;
+    constexpr int64_t n_tokens   = 65;
+    constexpr size_t graph_size = 16;
+    constexpr float reader_scale = -0.5f;
+
+    enum swiglu_down_mode {
+        SWIGLU_DOWN_READER,
+        SWIGLU_DOWN_CALLBACK,
+        SWIGLU_DOWN_ONLY,
+    };
+
+    struct callback_data {
+        ggml_tensor * glu;
+        float * data;
+        bool read = false;
+    };
+
+    std::vector<float> gate_data(n_ff*n_tokens);
+    std::vector<float> up_data(n_ff*n_tokens);
+    for (size_t i = 0; i < gate_data.size(); ++i) {
+        gate_data[i] = float(int(i % 31) - 15) / 8.0f;
+        up_data[i]   = float(int(i % 23) - 11) / 16.0f;
+    }
+
+    std::vector<float> weight_data(n_ff*n_out);
+    for (size_t i = 0; i < weight_data.size(); ++i) {
+        weight_data[i] = float(int(i % 47) - 23) / 32.0f;
+    }
+    std::vector<uint8_t> packed_weight(ggml_row_size(GGML_TYPE_Q4_K, n_ff)*n_out);
+    ggml_quantize_chunk(GGML_TYPE_Q4_K, weight_data.data(), packed_weight.data(), 0, n_out, n_ff, nullptr);
+
+    ggml_context_ptr weight_ctx(ggml_init({ ggml_tensor_overhead(), nullptr, true }));
+    ggml_tensor * weight = ggml_new_tensor_2d(weight_ctx.get(), GGML_TYPE_Q4_K, n_ff, n_out);
+    ggml_backend_buffer_ptr weight_buf(ggml_backend_alloc_ctx_tensors(weight_ctx.get(), backend));
+    if (!weight_buf) {
+        return fail("failed to allocate SwiGLU down weights");
+    }
+    ggml_backend_buffer_set_usage(weight_buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    ggml_backend_tensor_set(weight, packed_weight.data(), 0, packed_weight.size());
+
+    std::vector<float> reference(n_out*n_tokens);
+    std::vector<float> result(n_out*n_tokens);
+    for (swiglu_down_mode mode : { SWIGLU_DOWN_READER, SWIGLU_DOWN_CALLBACK, SWIGLU_DOWN_ONLY }) {
+        ggml_context_ptr ctx(ggml_init({
+            /*.mem_size   =*/ 8*ggml_tensor_overhead() + ggml_graph_overhead_custom(graph_size, false),
+            /*.mem_buffer =*/ nullptr,
+            /*.no_alloc   =*/ true,
+        }));
+        ggml_tensor * gate = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, n_ff, n_tokens);
+        ggml_tensor * up = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, n_ff, n_tokens);
+        ggml_tensor * glu = ggml_swiglu_split(ctx.get(), gate, up);
+        ggml_tensor * down = ggml_mul_mat(ctx.get(), weight, glu);
+        ggml_set_output(down);
+
+        helper_graph graph(ctx.get(), graph_size);
+        graph.add(glu, 0);
+        graph.add(down, 0);
+
+        ggml_tensor * reader = nullptr;
+        if (mode == SWIGLU_DOWN_READER) {
+            reader = graph.add(ggml_scale(ctx.get(), glu, reader_scale), 0);
+            ggml_set_output(reader);
+        }
+
+        std::vector<float> observed_data(gate_data.size());
+        callback_data callback = { glu, observed_data.data() };
+        auto sched = create_test_scheduler({ backend, cpu }, graph_size, /*use_device_host_buft=*/ false);
+        if (mode == SWIGLU_DOWN_CALLBACK) {
+            ggml_backend_sched_set_eval_callback(sched.get(), [](ggml_tensor * node, bool ask, void * user_data) {
+                auto & state = *static_cast<callback_data *>(user_data);
+                if (node != state.glu) {
+                    return false;
+                }
+                if (!ask) {
+                    ggml_backend_tensor_get(node, state.data, 0, ggml_nbytes(node));
+                    state.read = true;
+                }
+                return true;
+            }, &callback);
+        }
+        for (ggml_tensor * node : graph.nodes) {
+            if (!backend_supports_op(backend, node)) {
+                return skip("%s does not support %s", ggml_backend_name(backend), ggml_op_name(node->op));
+            }
+            ggml_backend_sched_set_tensor_backend(sched.get(), node, backend);
+        }
+        if (!ggml_backend_sched_alloc_graph(sched.get(), graph.gf)) {
+            return fail("failed to allocate SwiGLU graph");
+        }
+
+        ggml_backend_tensor_set(up, up_data.data(), 0, ggml_nbytes(up));
+        if (mode == SWIGLU_DOWN_ONLY) {
+            // Warm up capture with different data from the final execution.
+            ggml_backend_tensor_set(gate, observed_data.data(), 0, ggml_nbytes(gate));
+            for (int i = 0; i < 3; ++i) {
+                if (ggml_backend_sched_graph_compute(sched.get(), graph.gf) != GGML_STATUS_SUCCESS) {
+                    return fail("failed to warm up SwiGLU graph");
+                }
+            }
+        }
+        ggml_backend_tensor_set(gate, gate_data.data(), 0, ggml_nbytes(gate));
+
+        if (ggml_backend_sched_graph_compute(sched.get(), graph.gf) != GGML_STATUS_SUCCESS) {
+            return fail("failed to compute SwiGLU graph");
+        }
+
+        if (reader) {
+            ggml_backend_tensor_get(reader, observed_data.data(), 0, ggml_nbytes(reader));
+        }
+        if (mode == SWIGLU_DOWN_CALLBACK && !callback.read) {
+            return fail("scheduler did not expose SwiGLU to the callback");
+        }
+        if (mode != SWIGLU_DOWN_ONLY) {
+            const float scale = reader ? reader_scale : 1.0f;
+            for (size_t i = 0; i < observed_data.size(); ++i) {
+                const float gate_value = gate_data[i];
+                const float expected = (gate_value / (1.0f + std::exp(-gate_value))) * up_data[i] * scale;
+                if (!(std::abs(observed_data[i] - expected) <= 1e-6f)) {
+                    return fail("observed SwiGLU value[%zu] = %f, expected %f", i, observed_data[i], expected);
+                }
+            }
+        }
+
+        ggml_backend_tensor_get(down, result.data(), 0, ggml_nbytes(down));
+        if (mode == SWIGLU_DOWN_READER) {
+            reference = result;
+        }
+        for (size_t i = 0; i < result.size(); ++i) {
+            if (!std::isfinite(result[i]) || result[i] != reference[i]) {
+                return fail("SwiGLU down output[%zu] = %f, expected %f", i, result[i], reference[i]);
             }
         }
     }
@@ -1078,6 +1218,11 @@ int main(int argc, char ** argv) {
     for (size_t b_id = 0; b_id < n_non_cpu_backends; b_id++) {
         ggml_backend_t backend      = backend_ptrs[b_id];
         const char *   name_backend = ggml_backend_name(backend);
+
+        if (strncmp(name_backend, "CUDA", 4) == 0) {
+            case_begin("test_swiglu_down                     %s", name_backend);
+            case_end(test_swiglu_down(backend, cpu));
+        }
 
         for (bool use_device_host_buft : { false, true }) {
             // without a host buffer type this case is a duplicate of the pageable one

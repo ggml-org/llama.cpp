@@ -23,6 +23,15 @@ void quantize_mmq_q8_1_cuda(
         ggml_type type_src0, int64_t ne00, int64_t s01, int64_t s02, int64_t s03,
         int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3, cudaStream_t stream);
 
+// Both inputs are contiguous. Optional ids gather rows in expert order.
+void quantize_mmq_q8_1_swiglu_cuda(
+        const float * gate, const float * up, const int32_t * ids, void * packed, ggml_type down_weight_type,
+        int64_t n_features, int64_t n_rows, int64_t n_features_padded, cudaStream_t stream);
+
+void quantize_mmq_nvfp4_swiglu_cuda(
+        const float * gate, const float * up, const int32_t * ids, void * packed, float * scales,
+        int64_t n_features, int64_t n_rows, int64_t n_features_padded, cudaStream_t stream);
+
 // src1 of the few-row MMQ in the layout of the MMA fragments. Per channel, 256 values and group of MMQ_FEW_NCOLS columns:
 //   qs: int4[4][32], [j][lane] holds the B fragments of sub-blocks 2j and 2j+1 of lane (g, t): the values [4t, 4t + 4) and [16 + 4t, 16 + 4t + 4) of column g.
 //   ds: int4[4][4], [t][j] holds d (D4, float) or (d, sum) (DS4, half2) of the columns 2t and 2t+1 for sub-block 2j, then 2j+1.
