@@ -1688,40 +1688,17 @@ static uint32_t ggml_vk_gated_delta_net_shmem_size(uint32_t v, bool coopmat2) {
     return qk + state + p_inv + delta_solved + lower + scan;
 }
 
-// Specialization constants of ssm_scan_cm2.comp (for d_state 96 and 128) and
-// ssm_scan_prefill.comp.
-#define GGML_VK_SSM_CM2_WG_SIZE 128u
-#define GGML_VK_SSM_CM2_T 32u
-#define GGML_VK_SSM_CM2_ROWS 32u
-#define GGML_VK_SSM_CM2_PAD 8u
-#define GGML_VK_SSM_PREFILL_WG_SIZE 128u
-#define GGML_VK_SSM_PREFILL_LPR 16u
-#define GGML_VK_SSM_PREFILL_R 2u
-// The prefill shader's tokens per chunk (T) are the largest power of two that
-// keeps a chunk of B and C within this many values.
-#define GGML_VK_SSM_PREFILL_CHUNK_VALUES 2048u
+// Specialization constants of ssm_scan_cm2.comp and ssm_scan_prefill.comp.
+static constexpr uint32_t GGML_VK_SSM_CM2_T = 32;
+static constexpr uint32_t GGML_VK_SSM_CM2_ROWS = 32;
+static constexpr uint32_t GGML_VK_SSM_PREFILL_WG_SIZE = 128;
+static constexpr uint32_t GGML_VK_SSM_PREFILL_LPR = 16;
+static constexpr uint32_t GGML_VK_SSM_PREFILL_R = 2;
 
-// Lanes per row group of ssm_scan_prefill.comp. Each lane keeps whole vec4s of
-// a row's state, so d_state must be a multiple of 4 * LPR: 96 uses 8 lanes.
-static constexpr uint32_t ggml_vk_ssm_scan_prefill_lpr(uint32_t d_state) {
-    return d_state % (4 * GGML_VK_SSM_PREFILL_LPR) == 0 ? GGML_VK_SSM_PREFILL_LPR : GGML_VK_SSM_PREFILL_LPR / 2;
-}
+#if defined(VK_NV_cooperative_matrix2) && defined(GGML_VULKAN_COOPMAT2_GLSLC_SUPPORT)
+static constexpr uint32_t GGML_VK_SSM_CM2_WG_SIZE = 128;
+static constexpr uint32_t GGML_VK_SSM_CM2_PAD = 8;
 
-static constexpr uint32_t ggml_vk_ssm_scan_prefill_rows(uint32_t d_state) {
-    return GGML_VK_SSM_PREFILL_WG_SIZE / ggml_vk_ssm_scan_prefill_lpr(d_state) * GGML_VK_SSM_PREFILL_R;
-}
-
-static constexpr uint32_t ggml_vk_ssm_scan_prefill_tokens(uint32_t d_state) {
-    uint32_t T = 1;
-    while (2 * T * d_state <= GGML_VK_SSM_PREFILL_CHUNK_VALUES) {
-        T *= 2;
-    }
-    return T;
-}
-
-// Shared memory of ssm_scan_cm2.comp: fp16 C, B [T x d_state],
-// S [rows x d_state], X_dt (two buffers) and X_w [T x rows], M [T x T], with
-// padded rows, and two float arrays.
 static uint32_t ggml_vk_ssm_scan_cm2_shmem_size(uint32_t d_state) {
     const uint32_t T = GGML_VK_SSM_CM2_T;
     const uint32_t rows = GGML_VK_SSM_CM2_ROWS;
@@ -1736,9 +1713,22 @@ static uint32_t ggml_vk_ssm_scan_cm2_shmem_size(uint32_t d_state) {
 
     return c_b + s + x + m + scan;
 }
+#endif
 
-// Shared memory of ssm_scan_prefill.comp: two buffers of B, C [T x d_state],
-// x [T x ROWS] and dA [T].
+// d_state must be a multiple of 4 * LPR.
+static constexpr uint32_t ggml_vk_ssm_scan_prefill_lpr(uint32_t d_state) {
+    return d_state % (4 * GGML_VK_SSM_PREFILL_LPR) == 0 ? GGML_VK_SSM_PREFILL_LPR : GGML_VK_SSM_PREFILL_LPR / 2;
+}
+
+static constexpr uint32_t ggml_vk_ssm_scan_prefill_rows(uint32_t d_state) {
+    return GGML_VK_SSM_PREFILL_WG_SIZE / ggml_vk_ssm_scan_prefill_lpr(d_state) * GGML_VK_SSM_PREFILL_R;
+}
+
+// Tokens per chunk. 16 at d_state 128 uses enough shared memory to lower the occupancy on AMD.
+static constexpr uint32_t ggml_vk_ssm_scan_prefill_tokens(uint32_t d_state) {
+    return d_state == 96 ? 16 : 8;
+}
+
 template <uint32_t d_state>
 static constexpr uint32_t ggml_vk_ssm_scan_prefill_shmem_size() {
     constexpr uint32_t T = ggml_vk_ssm_scan_prefill_tokens(d_state);
@@ -4349,8 +4339,9 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         ggml_vk_create_pipeline(device, device->pipeline_ssm_scan_f32_d256, "ssm_scan_256_f32", ssm_scan_f32_len, ssm_scan_f32_data, "main", 8, sizeof(vk_op_ssm_scan_push_constants), {1, 1, 1}, {256, device->subgroup_size, 256}, 1, true, true);
     }
 
-    // Multi-token SSM scans. The prefill shader reduces over shuffle clusters.
-    if (device->subgroup_shuffle && device->subgroup_require_full_support &&
+    // The prefill shader spills and is slower than the per-token shader on Intel.
+    if (device->vendor_id != VK_VENDOR_ID_INTEL &&
+        device->subgroup_shuffle && device->subgroup_require_full_support &&
         device->subgroup_size >= GGML_VK_SSM_PREFILL_LPR &&
         device->properties.limits.maxComputeWorkGroupInvocations >= GGML_VK_SSM_PREFILL_WG_SIZE &&
         device->properties.limits.maxComputeWorkGroupSize[0] >= GGML_VK_SSM_PREFILL_WG_SIZE) {
@@ -5331,8 +5322,7 @@ vk_device ggml_vk_get_device(size_t idx) {
                                     found_fp32_128 = true;
                                 }
                             }
-                            // The SSM scan uses fp16 x fp16 -> fp32; every matrix dimension is
-                            // d_state (96 or 128), T or ROWS.
+                            // The SSM scan's matrix dimensions are d_state (96 or 128), T and ROWS.
                             const auto ssm_dims_ok = [](uint32_t g) {
                                 return g != 0 && 96 % g == 0 && 128 % g == 0 && GGML_VK_SSM_CM2_T % g == 0 && GGML_VK_SSM_CM2_ROWS % g == 0;
                             };
@@ -11613,8 +11603,7 @@ void ggml_vk_ssm_scan(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_te
     bool is_mamba2 = (src3->nb[1] == sizeof(float));
     GGML_ASSERT(is_mamba2);
 
-    // The sources can be views at any offset: each is bound at an aligned
-    // offset at or below its data, and the shaders add the difference.
+    // The shaders add each source's offset from its aligned binding.
     vk_subbuffer dst_buf = ggml_vk_tensor_subbuffer(ctx, dst);
     vk_subbuffer src_buf[7] = {};
     uint32_t src_off[7] = {};
@@ -11626,17 +11615,14 @@ void ggml_vk_ssm_scan(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_te
     const uint32_t d_state = src0->ne[0];
     const uint32_t K = (uint32_t) ggml_get_op_params_i32(dst, 0);
 
-    // Multi-token scans without intermediate states use the prefill shaders,
-    // which read x, B and C as vec4: the chunked coopmat2 one from 32 tokens,
-    // the recurrent one from 8. Shorter scans, and x, B or C not aligned to
-    // 16 bytes, use the per-token shader.
+    // The prefill shaders read x, B and C as vec4.
     auto vec4_aligned = [&](int i) {
         const ggml_tensor * t = dst->src[i];
-        return src_buf[i].offset % 16 == 0 && src_off[i] % 16 == 0 && t->nb[2] % 16 == 0 && t->nb[3] % 16 == 0;
+        return src_off[i] % 16 == 0 && t->nb[2] % 16 == 0 && t->nb[3] % 16 == 0;
     };
     const bool vec4 = head_dim % 4 == 0 && vec4_aligned(1) && vec4_aligned(4) && vec4_aligned(5);
     vk_pipeline pipeline = ggml_vk_op_get_pipeline(ctx, src0, src1, src2, dst, dst->op);
-    uint32_t prefill_rows = 0; // rows per workgroup of the prefill shaders
+    uint32_t prefill_rows = 0;
     if (vec4 && K <= 1 && n_tok >= 8) {
         vk_pipeline cm2 = d_state == 96  ? ctx->device->pipeline_ssm_scan_cm2_f32_d96 :
                           d_state == 128 ? ctx->device->pipeline_ssm_scan_cm2_f32_d128 : nullptr;
@@ -17403,7 +17389,6 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
             }
         case GGML_OP_SSM_SCAN:
             {
-                // The shaders read s, x, dt, A, B and C as float.
                 for (int i = 0; i < 6; i++) {
                     if (op->src[i]->type != GGML_TYPE_F32) {
                         return false;

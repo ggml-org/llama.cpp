@@ -4,15 +4,10 @@
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 
-// Mamba-2 selective scan over several tokens, one token at a time (fp32).
-//
-// A workgroup owns ROWS rows of one head of one sequence. Each thread keeps
-// R rows x S state values in registers, and the LPR consecutive lanes of a
-// row group cover the D_STATE values of its rows. The inputs of each chunk of
-// T tokens are staged in shared memory while the previous chunk is computed.
-// A chunk is fully unrolled and the per-lane sums are reduced only at its
-// end, so only the state update is a dependency from one token to the next.
-// B, C and x must be 16-byte aligned.
+// Mamba-2 selective scan over several tokens (fp32). A workgroup computes ROWS
+// rows of one head, and the LPR lanes of a row group keep the state of R rows
+// in registers. Chunks of T tokens are staged in shared memory, and the sums
+// are reduced once per chunk.
 
 layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 layout(constant_id = 0) const uint WG_SIZE = 128;
@@ -35,10 +30,7 @@ layout(binding = 5) readonly buffer Src5 { vec4 C[]; };
 layout(binding = 6) readonly buffer Src6 { int ids[]; };
 layout(binding = 7) writeonly buffer Dst { float d[]; };
 
-// The nb* strides and offsets are in bytes: indices divide them by 4 for
-// floats and by 16 for vec4s (x, B and C are read as vec4). off0 .. off6 are
-// the offsets of the sources from their bindings, and s_off the offset of the
-// states in d.
+// Strides and offsets are in bytes.
 layout(push_constant) uniform PushConstants {
     uint nb02; uint nb03; uint nb12; uint nb13;
     uint nb21; uint nb22; uint nb31;
@@ -62,15 +54,12 @@ float softplus(float v) {
     return v <= 20.0 ? log(1.0 + exp(v)) : v;
 }
 
-// The next chunk's inputs, loaded into registers while the current chunk is
-// computed.
+// The next chunk's inputs.
 vec4 next_b[NB], next_c[NB], next_x;
 float next_dt;
 
-// Loads the inputs of the chunk starting at token t0. Reads past the last
-// token or row clamp to the last valid one: store_chunk() gives tokens past
-// the end dt = 0 and dA = 1, so they leave the state unchanged, and rows past
-// the end are never stored.
+// Reads past the end clamp to the last token and row. store_chunk gives
+// tokens past the end dt = 0 and dA = 1.
 void load_chunk(const uint t0, const uint B_base, const uint C_base, const uint x_base, const uint dt_base, const uint row0) {
     const uint tid = gl_LocalInvocationIndex;
     [[unroll]] for (uint i = 0; i < NB; ++i) {
@@ -88,7 +77,6 @@ void load_chunk(const uint t0, const uint B_base, const uint C_base, const uint 
     }
 }
 
-// Stores the loaded chunk into shared buffer b, with x scaled by its token's dt.
 void store_chunk(const uint b, const uint t0, const float a) {
     const uint tid = gl_LocalInvocationIndex;
     [[unroll]] for (uint i = 0; i < NB; ++i) {
@@ -109,9 +97,8 @@ void store_chunk(const uint b, const uint t0, const float a) {
     }
 }
 
-// Column of the k-th state value of a row kept by lane ln of a row group: each
-// lane keeps every LPR-th vec4 of the row, so the B and C reads of a row group
-// in the main loop are contiguous vec4s.
+// Lane ln keeps every LPR-th vec4 of a row, so a row group reads contiguous
+// vec4s of B and C.
 uint state_col(const uint k, const uint ln) {
     return ((k / 4) * LPR + ln) * 4 + k % 4;
 }
@@ -176,9 +163,8 @@ void main() {
             }
         }
 
-        // Reduce the T * R partial sums over the LPR lanes of the row group.
-        // Each butterfly step halves the values a lane keeps, so lane ln ends
-        // with the sums of entries ln * NF .. ln * NF + NF - 1 (t * R + j).
+        // Butterfly reduction over the row group. Lane ln ends with the sums
+        // ln * NF .. ln * NF + NF - 1 of part.
         [[unroll]] for (uint l = 0; (LPR >> l) > 1; ++l) {
             const uint m = LPR >> (l + 1);
             const uint h = (T * R) >> (l + 1);

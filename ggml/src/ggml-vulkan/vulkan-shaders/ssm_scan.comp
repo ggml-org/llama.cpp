@@ -25,8 +25,7 @@ layout(binding = 5) readonly buffer Src5 { float C[]; };
 layout(binding = 6) readonly buffer Src6 { int ids[]; };
 layout(binding = 7) buffer Dst { float d[]; };
 
-// The nb* strides and offsets are in bytes. off0 .. off6 are the offsets of
-// the sources from their bindings, and s_off the offset of the states in d.
+// Strides and offsets are in bytes.
 layout(push_constant) uniform PushConstants {
     uint nb02; uint nb03; uint nb12; uint nb13;
     uint nb21; uint nb22; uint nb31;

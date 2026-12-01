@@ -5037,12 +5037,8 @@ struct test_ssm_conv_bias_silu : public test_case {
 };
 
 // GGML_OP_SSM_SCAN
-//
-// x, B and C are separate tensors, or with xbc_overlap overlapping views of one
-// tensor, or with xbc_graph views of one xBC tensor laid out like the Mamba-2
-// graph: rows [xbc_off | x | B | C | pad], sequence-major with seq_major, and
-// more state slots in s than sequences. s, dt, A and ids are views that start
-// off elements into their tensors.
+// xbc_graph: x, B and C are views of one tensor with rows [xbc_off | x | B | C | pad], as in the Mamba-2 graph.
+// off: s, dt, A and ids start off elements into their tensors.
 struct test_ssm_scan : public test_case {
     const ggml_type type;
 
