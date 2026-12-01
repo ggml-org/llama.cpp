@@ -174,6 +174,8 @@ struct decoder_runtime_ctx {
 
     std::shared_ptr<std::mutex> mutex;
     std::shared_ptr<GgmlOvDecoder> ptr;
+    // key of ptr's model in ov_compiled_model_cache, to drop it when the graph is converted again
+    std::string shared_key;
     std::vector<std::pair<std::string, ov::VariableState>> replay_writebacks;
 
     // Static path: the compiled models of this graph with their requests (ov_graph_compute_static).

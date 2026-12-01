@@ -78,6 +78,19 @@ struct ModelParams {
     }
 
     bool kv_buffer_changed(const ModelParams & other) const { return kv_buffer_ctx_id != other.kv_buffer_ctx_id; }
+
+    // one KV head in some layer (MLA's compressed KV, MQA)
+    bool has_single_kv_head() const {
+        if (n_heads_kv == 1) {
+            return true;
+        }
+        for (const auto & layer : n_heads_kv_per_layer) {
+            if (layer.second == 1) {
+                return true;
+            }
+        }
+        return false;
+    }
 };
 
 struct ComputeParams {
@@ -518,9 +531,9 @@ public:
     // as outputs, and the compiled model's Results are fixed at compile time.
     bool has_same_graph_io(const ggml_cgraph * cgraph) const;
 
-    // Can this decoder run a graph with n_tokens tokens? The dynamic dims are read from the shapes, and a one-token
-    // graph cannot tell the token dim from a size-1 dim (MLA's reshape_3d(kv, n, 1, n_tokens)).
-    bool can_run_tokens(int n_tokens) const { return !m_built_from_single_token || n_tokens == 1; }
+    // Can this decoder run a graph with n_tokens tokens? The dynamic dims are read from the shapes. With one token and
+    // one KV head, the head dim and the token dim have the same size and stride (MLA's reshape_3d(kv, n, 1, n_tokens)).
+    bool can_run_tokens(int n_tokens) const { return !m_token_dim_ambiguous || n_tokens == 1; }
 
     static bool is_inp_tok(const ggml_tensor * tensor, const ggml_tensor * op) {
         return op->op == GGML_OP_GET_ROWS && tensor == op->src[1] && op->src[0]->op == GGML_OP_NONE;
@@ -823,8 +836,8 @@ private:
     std::set<std::string> m_model_output_names;
     // The output set the compiled model was built from, for has_same_graph_io().
     std::set<std::string> m_built_output_names;
-    // The graph the model was converted from had one token, for can_run_tokens().
-    bool m_built_from_single_token = false;
+    // The model was converted from a one-token graph of a model with one KV head, for can_run_tokens().
+    bool m_token_dim_ambiguous = false;
     bool m_kv_only_outputs = false;
     std::map<std::string, const ggml_tensor *> m_host_gather_rows;
     std::vector<NodeInfo> m_node_info_list;

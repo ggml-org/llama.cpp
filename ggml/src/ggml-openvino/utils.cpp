@@ -1314,6 +1314,7 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::share
     {
         std::shared_ptr<decoder_runtime_ctx> entry;
         ModelParams old_m_params;
+        bool reconvert = false;
 
         const int64_t cache_lookup_start_time = ggml_time_us();
         if (cache_enabled) {
@@ -1363,6 +1364,7 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::share
             // (GLM-4.7-Flash -fa off: a warm-up decode, then a prompt). Convert again; that model also runs decode.
             if (cache_hit && !ggml_decoder->can_run_tokens(c_params.input_len)) {
                 cache_hit = false;
+                reconvert = true;
             }
         }
 
@@ -1488,6 +1490,14 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::share
             // The lock is released before binding tensors or running inference.
             auto shared_cache = r_ctx->compiled_cache;
             std::unique_lock<std::mutex> compile_lock(shared_cache->mutex);
+            if (reconvert) {
+                // release the one-token model before compiling, so the device does not hold two copies of the weights
+                shared_cache->graphs.erase(entry->shared_key);
+                entry->ptr.reset();
+                entry->replay_writebacks.clear();
+                std::lock_guard<std::mutex> map_lock(r_ctx->ctx_mutex);
+                r_ctx->infer_request_cache.erase(key);
+            }
             auto weight_names = get_weight_names(cgraph);
             ggml_decoder = std::make_shared<GgmlOvDecoder>(cgraph, m_params, c_params, weight_names,
                                                           is_static, r_ctx->stateful, model_is_splitted);
@@ -1754,6 +1764,7 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::share
                 }
             }
             entry->ptr = ggml_decoder;
+            entry->shared_key = shared_key;
             if (!shared_key.empty() && shared_it == shared_cache->graphs.end()) {
                 ov_compiled_graph graph;
                 graph.decode = shared_model;
