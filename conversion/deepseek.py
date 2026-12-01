@@ -47,7 +47,7 @@ class DeepseekOCRVisionModel(MmprojModel):
         # @bluebread: there's no window_size in config but just add it here anyway
         self.gguf_writer.add_vision_window_size(self.hparams.get("window_size", 14))
 
-        self.gguf_writer.add_vision_preproc_min_tiles(2)
+        self.gguf_writer.add_vision_preproc_min_tiles(min(2, self.preproc_max_tiles))
         self.gguf_writer.add_vision_preproc_max_tiles(self.preproc_max_tiles)
 
         # SAM configuration
@@ -108,8 +108,45 @@ class UnlimitedOCRVisionModel(DeepseekOCRVisionModel):
 
 @ModelBase.register("UnlimitedSVGForCausalLM")
 @ModelBase.example("baidu/Unlimited-SVG")
-class UnlimitedSVGVisionModel(UnlimitedOCRVisionModel):
-    pass
+class UnlimitedSVGVisionModel(DeepseekOCRVisionModel):
+    # the reference runs one 2048x2048 global view and no tiles (base_size=2048, crop_mode=False)
+    preproc_max_tiles = 0
+    preproc_image_size = 2048
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        # own projector type, so a build without the single-view path refuses the file
+        self.clip_projector_type = gguf.VisionProjectorType.UNLIMITEDSVG
+
+    def set_gguf_parameters(self):
+        super().set_gguf_parameters()
+        self.gguf_writer.add_vision_preproc_image_size(self.preproc_image_size)
+
+    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+        # store the position tables at the 2048 view size, resized as the reference does at run time
+        grid = self.preproc_image_size // 16
+        dtype = data_torch.dtype
+        if name.endswith(("sam_model.pos_embed", "sam_model.pos_embed.weight")) and data_torch.shape[1] != grid:
+            data_torch = torch.nn.functional.interpolate(
+                data_torch.to(torch.float32).permute(0, 3, 1, 2), size=(grid, grid), mode="bicubic",
+                antialias=True, align_corners=False).to(dtype).permute(0, 2, 3, 1)
+        elif ".rel_pos_" in name and data_torch.shape[0] == 2 * (1024 // 16) - 1:
+            # global attention blocks only, the windowed blocks keep 2 * 14 - 1 rows
+            n = 2 * grid - 1
+            data_torch = torch.nn.functional.interpolate(
+                data_torch.to(torch.float32).reshape(1, data_torch.shape[0], -1).permute(0, 2, 1),
+                size=n, mode="linear").to(dtype).reshape(-1, n).permute(1, 0)
+        elif name.endswith("vision_model.embeddings.position_embedding.weight"):
+            src = int((data_torch.shape[0] - 1) ** 0.5)
+            tgt = grid // 4
+            if src != tgt:
+                dim = data_torch.shape[-1]
+                grid_embd = data_torch[1:].to(torch.float32).view(1, src, src, dim).permute(0, 3, 1, 2)
+                grid_embd = torch.nn.functional.interpolate(
+                    grid_embd, size=(tgt, tgt), mode="bicubic", antialias=True,
+                    align_corners=False).to(dtype).permute(0, 2, 3, 1).reshape(tgt * tgt, dim)
+                data_torch = torch.cat([data_torch[:1], grid_embd], dim=0)
+        yield from super().modify_tensors(data_torch, name, bid)
 
 
 @ModelBase.register("DeepseekOCR2ForCausalLM")
