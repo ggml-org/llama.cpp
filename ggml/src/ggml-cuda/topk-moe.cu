@@ -165,39 +165,39 @@ __global__ void topk_moe_cuda(const float *         logits,
                               const topk_moe_config config) {
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
 
-#if defined(GGML_USE_MUSA)
-    // MUSA: every warp of a partially filled block must reach the barrier below.
-    const int row = MIN(blockIdx.x * blockDim.y + threadIdx.y, n_rows - 1);
-#else
-    const int row = blockIdx.x * blockDim.y + threadIdx.y;
-#endif // defined(GGML_USE_MUSA)
-    if (row >= n_rows) {
-        return;
-    }
-
-    logits += n_experts * row;
-    weights += n_expert_used * row;
-    ids += n_experts * row;
+    const int  row       = blockIdx.x * blockDim.y + threadIdx.y;
+    const bool valid_row = row < n_rows;
 
     constexpr int experts_per_thread = calc_experts_per_thread(n_experts, warp_size);
 
     float wt[experts_per_thread];
 
-    // Initialize all slots to -INFINITY
+    if (valid_row) {
+        // Initialize all slots to -INFINITY
 #pragma unroll
-    for (int i = 0; i < experts_per_thread; i++) {
-        wt[i] = -INFINITY;
-    }
+        for (int i = 0; i < experts_per_thread; i++) {
+            wt[i] = -INFINITY;
+        }
 
-    ggml_cuda_pdl_sync();
+        const float * row_logits = logits + n_experts * row;
+
+        ggml_cuda_pdl_sync();
 #pragma unroll
-    for (int i = 0; i < n_experts; i += warp_size) {
-        const int expert  = i + threadIdx.x;
-        wt[i / warp_size] = (n_experts % warp_size == 0 || expert < n_experts) ? logits[expert] : -INFINITY;
+        for (int i = 0; i < n_experts; i += warp_size) {
+            const int expert  = i + threadIdx.x;
+            wt[i / warp_size] = (n_experts % warp_size == 0 || expert < n_experts) ? row_logits[expert] : -INFINITY;
+        }
     }
 
     // Weights and IDs can alias logits, so wait until every row in the block reads its logits.
     __syncthreads();
+
+    if (!valid_row) {
+        return;
+    }
+
+    weights += n_expert_used * row;
+    ids += n_experts * row;
 
     if (!config.delayed_softmax) {
         if (config.use_sigmoid) {
