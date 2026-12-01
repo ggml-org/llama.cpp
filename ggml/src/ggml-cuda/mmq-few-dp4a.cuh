@@ -713,8 +713,13 @@ static void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_
 static bool mmq_few_supported(const ggml_type type, const int64_t nrows, const int64_t ncols, const int64_t k) {
     switch (type) {
         case GGML_TYPE_Q2_K:
-            // Tiled MMQ wins near the upper row and column limits at short K on gfx906.
-            return nrows < 1024 || ncols < 23 || k > 3072;
+        case GGML_TYPE_Q6_K:
+            // Tiled MMQ wins on larger shapes on gfx906; the small-row K limit depends on the type.
+            return (nrows <= 128 && k <= (type == GGML_TYPE_Q2_K ? 8192 : 4096)) ||
+                   (nrows <= 256 && ncols <= 16 && k <= 4096) ||
+                   (nrows <= 256 && ncols <= 9 && k <= 8192) ||
+                   (nrows <= 512 && ncols <= 12 && k <= 4096) ||
+                   (nrows <= 1024 && ncols <= 9 && k <= 2048);
         case GGML_TYPE_Q8_0:
             // On gfx906, tiled MMQ wins on aligned rows at large N; the unaligned tile uses a slower fallback.
             if (ncols >= 20) return nrows % 128 != 0;
@@ -727,14 +732,20 @@ static bool mmq_few_supported(const ggml_type type, const int64_t nrows, const i
                    (nrows <= 512 && ncols <= 16 && k <= 4096) ||
                    (nrows <= 512 && ncols <= 9 && k <= 8192) ||
                    (nrows <= 128 && ncols <= 9);
+        case GGML_TYPE_Q4_0:
+        case GGML_TYPE_Q4_1:
+            // Tiled MMQ wins as the row count or K increases on gfx906.
+            return (nrows <= 128 && k <= 8192) ||
+                   (nrows <= 256 && k <= 4096) ||
+                   (nrows <= 256 && ncols <= 16 && k <= 8192) ||
+                   (nrows <= 512 && ncols <= 12 && k <= 4096) ||
+                   (nrows <= 512 && ncols <= 16 && k <= 2048) ||
+                   (nrows <= 1024 && ncols <= 9 && k <= 2048);
         case GGML_TYPE_Q4_K:
-        case GGML_TYPE_Q6_K:
         case GGML_TYPE_Q3_K:
         case GGML_TYPE_IQ4_NL:
         case GGML_TYPE_IQ4_XS:
         case GGML_TYPE_IQ3_S:
-        case GGML_TYPE_Q4_0:
-        case GGML_TYPE_Q4_1:
         case GGML_TYPE_Q5_0:
         case GGML_TYPE_Q5_1:
         case GGML_TYPE_MXFP4:
