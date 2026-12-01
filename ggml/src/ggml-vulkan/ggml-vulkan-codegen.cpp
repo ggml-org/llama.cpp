@@ -2,16 +2,13 @@
 #include "ggml-vulkan-common.h"
 #include "ggml-impl.h"
 
-#include <spirv-tools/optimizer.hpp>
-
-#include <glslang/Include/glslang_c_interface.h>
-#include <glslang/Public/resource_limits_c.h>
+#include <shaderc/shaderc.hpp>
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstring>
-#include <map>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <sstream>
@@ -24,13 +21,6 @@ bool ggml_vk_codegen_enabled(const vk_device & device) {
     GGML_UNUSED(device);
     static const bool env = getenv("GGML_VK_DISABLE_CODEGEN") == nullptr;
     return env;
-}
-
-std::string ggml_vk_codegen_library_versions() {
-    glslang_version_t v;
-    glslang_get_version(&v);
-    return "glslang " + std::to_string(v.major) + "." + std::to_string(v.minor) + "." + std::to_string(v.patch) +
-           (v.flavor[0] ? "-" : "") + v.flavor + " | " + spvSoftwareVersionDetailsString();
 }
 
 std::vector<vk_epilogue> & vk_epilogue_cache::get(uint64_t uid, int n_nodes) {
@@ -83,51 +73,48 @@ static const ggml_vk_shader_source_info * find_shader_source_info(const void * s
 }
 
 //
-// Compiling GLSL with glslang
+// Compiling GLSL with Shaderc
 //
 
-// Resolves #include: the generated files (the epilogue) first, then the embedded shader sources.
-struct include_context {
-    const std::map<std::string, std::string> * generated_files;
-};
+struct shader_includer : shaderc::CompileOptions::IncluderInterface {
+    explicit shader_includer(const std::string & epilogue) : epilogue(epilogue) {}
 
-static glsl_include_result_t * include_file(void * ctx, const char * header_name, const char * /*includer_name*/, size_t /*depth*/) {
-    const auto * files = static_cast<include_context *>(ctx)->generated_files;
-    auto * result = new glsl_include_result_t{};
-    auto it = files->find(header_name);
-    if (it != files->end()) {
-        result->header_name   = it->first.c_str();
-        result->header_data   = it->second.c_str();
-        result->header_length = it->second.size();
+    shaderc_include_result * GetInclude(const char * name, shaderc_include_type, const char *, size_t) override {
+        auto * result = new include_result{};
+        if (!epilogue.empty() && strcmp(name, "epilogue.glsl") == 0) {
+            result->content        = epilogue.data();
+            result->content_length = epilogue.size();
+        } else {
+            result->content = ggml_vk_embedded_shader_source(name, &result->content_length);
+        }
+        if (result->content) {
+            result->name = name;
+        } else {
+            result->content        = "shader source not embedded";
+            result->content_length = strlen(result->content);
+        }
+        result->source_name        = result->name.c_str();
+        result->source_name_length = result->name.size();
         return result;
     }
-    size_t size = 0;
-    const char * text = ggml_vk_embedded_shader_source(header_name, &size);
-    if (text) {
-        result->header_name   = header_name;
-        result->header_data   = text;
-        result->header_length = size;
-    }
-    return result;
-}
 
-static int free_include_result(void * /*ctx*/, glsl_include_result_t * result) {
-    delete result;
-    return 0;
-}
+    void ReleaseInclude(shaderc_include_result * result) override {
+        delete static_cast<include_result *>(result);
+    }
+
+private:
+    struct include_result : shaderc_include_result {
+        std::string name;
+    };
+    const std::string & epilogue;
+};
 
 static double ms_since(std::chrono::steady_clock::time_point t) {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
 }
 
-// Compiles a shader variant from its source and defines, plus extra defines and generated include
-// files. opt_ms receives the time spirv-opt took.
-static bool compile_variant(const ggml_vk_shader_source_info & info, const std::string & extra_defines,
-                            const std::map<std::string, std::string> & generated_files,
-                            std::vector<uint32_t> & spirv, std::string & log, double * opt_ms = nullptr) {
-    static std::once_flag init;
-    std::call_once(init, [] { glslang_initialize_process(); });
-
+static bool compile_variant(const ggml_vk_shader_source_info & info, const std::string & epilogue, size_t n_slots,
+                            std::vector<uint32_t> & spirv, std::string & log) {
     size_t size = 0;
     const char * source = ggml_vk_embedded_shader_source(info.source, &size);
     if (!source) {
@@ -135,83 +122,40 @@ static bool compile_variant(const ggml_vk_shader_source_info & info, const std::
         return false;
     }
 
-    // Insert what glslc would add after #version: the include extension and the -D defines.
-    std::string prologue = "#extension GL_GOOGLE_include_directive : enable\n";
+    static const shaderc::Compiler compiler;
+    if (!compiler.IsValid()) {
+        log = "failed to initialize Shaderc";
+        return false;
+    }
+    shaderc::CompileOptions options;
+    options.SetTargetEnvironment(shaderc_target_env_vulkan, info.spv16 ? shaderc_env_version_vulkan_1_3 : shaderc_env_version_vulkan_1_2);
+    options.SetTargetSpirv(info.spv16 ? shaderc_spirv_version_1_6 : shaderc_spirv_version_1_5);
+    if (info.optimize) {
+        options.SetOptimizationLevel(shaderc_optimization_level_performance);
+    }
+    options.SetIncluder(std::make_unique<shader_includer>(epilogue));
     std::istringstream defines(info.defines);
     for (std::string line; std::getline(defines, line);) {
         const size_t eq = line.find('=');
         if (eq != std::string::npos) {
-            prologue += "#define " + line.substr(0, eq) + " " + line.substr(eq + 1) + "\n";
+            options.AddMacroDefinition(line.substr(0, eq), line.substr(eq + 1));
         }
     }
-    prologue += extra_defines;
 
     std::string code(source, size);
-    const size_t version = code.find("#version");
-    const size_t insert_at = version == std::string::npos ? 0 : code.find('\n', version) + 1;
-    code.insert(insert_at, prologue);
-    // Fail clearly if the shader has no store hook, since the epilogue would never run.
-    code += "\n#if defined(EPILOGUE) && !defined(STORE_HOOK_INCLUDED)\n#error \"this shader has no store hook (store_hook.glsl)\"\n#endif\n";
-
-    include_context ictx = { &generated_files };
-    glslang_input_t input = {};
-    input.language                = GLSLANG_SOURCE_GLSL;
-    input.stage                   = GLSLANG_STAGE_COMPUTE;
-    input.client                  = GLSLANG_CLIENT_VULKAN;
-    input.client_version          = info.spv16 ? GLSLANG_TARGET_VULKAN_1_3 : GLSLANG_TARGET_VULKAN_1_2;
-    input.target_language         = GLSLANG_TARGET_SPV;
-    input.target_language_version = info.spv16 ? GLSLANG_TARGET_SPV_1_6 : GLSLANG_TARGET_SPV_1_5;
-    input.code                    = code.c_str();
-    input.default_version         = 450;
-    input.default_profile         = GLSLANG_NO_PROFILE;
-    input.messages                = (glslang_messages_t)(GLSLANG_MSG_SPV_RULES_BIT | GLSLANG_MSG_VULKAN_RULES_BIT);
-    input.resource                = glslang_default_resource();
-    input.callbacks.include_system      = include_file;
-    input.callbacks.include_local       = include_file;
-    input.callbacks.free_include_result = free_include_result;
-    input.callbacks_ctx           = &ictx;
-
-    glslang_shader_t * shader = glslang_shader_create(&input);
-    glslang_program_t * program = nullptr;
-    bool ok = glslang_shader_preprocess(shader, &input) && glslang_shader_parse(shader, &input);
-    if (!ok) {
-        log = glslang_shader_get_info_log(shader);
-    } else {
-        program = glslang_program_create();
-        glslang_program_add_shader(program, shader);
-        ok = glslang_program_link(program, input.messages);
-        if (!ok) {
-            log = glslang_program_get_info_log(program);
-        } else {
-            glslang_spv_options_t options = {};
-            options.disable_optimizer = true;
-            glslang_program_SPIRV_generate_with_options(program, GLSLANG_STAGE_COMPUTE, &options);
-            spirv.resize(glslang_program_SPIRV_get_size(program));
-            glslang_program_SPIRV_get(program, spirv.data());
-
-            // Optimize like the build does (glslc -O). Without it, mat-vec epilogues ran 2.5-6% slower.
-            if (info.optimize) {
-                const auto t_opt = std::chrono::steady_clock::now();
-                spvtools::Optimizer optimizer(info.spv16 ? SPV_ENV_VULKAN_1_3 : SPV_ENV_VULKAN_1_2);
-                optimizer.RegisterPerformancePasses();
-                std::vector<uint32_t> optimized;
-                if (optimizer.Run(spirv.data(), spirv.size(), &optimized)) {
-                    spirv = std::move(optimized);
-                } else {
-                    log = "spirv-opt failed";
-                    ok = false;
-                }
-                if (opt_ms) {
-                    *opt_ms = ms_since(t_opt);
-                }
-            }
-        }
+    if (!epilogue.empty()) {
+        options.AddMacroDefinition("EPILOGUE", "1");
+        options.AddMacroDefinition("EPILOGUE_NUM_SLOTS", std::to_string(n_slots));
+        // The epilogue would never run if the anchor omitted the store hook.
+        code += "\n#ifndef STORE_HOOK_INCLUDED\n#error \"this shader has no store hook (store_hook.glsl)\"\n#endif\n";
     }
-    if (program) {
-        glslang_program_delete(program);
+    const auto result = compiler.CompileGlslToSpv(code, shaderc_compute_shader, info.source, options);
+    if (result.GetCompilationStatus() != shaderc_compilation_status_success) {
+        log = result.GetErrorMessage();
+        return false;
     }
-    glslang_shader_delete(shader);
-    return ok;
+    spirv.assign(result.cbegin(), result.cend());
+    return true;
 }
 
 //
@@ -1388,9 +1332,10 @@ vk_pipeline ggml_vk_codegen_recompiled_pipeline(vk_device & device, const vk_pip
     GGML_ASSERT(info != nullptr);
     std::vector<uint32_t> spirv;
     std::string log;
-    if (!compile_variant(*info, "", {}, spirv, log)) {
-        GGML_LOG_ERROR("ggml_vulkan: codegen failed to recompile %s:\n%s\n", info->name, log.c_str());
-        GGML_ABORT("codegen compile failed");
+    if (!compile_variant(*info, "", 0, spirv, log)) {
+        GGML_LOG_WARN("ggml_vulkan: using the precompiled shader for %s: %s\n", info->name, log.c_str());
+        cache[std::string()] = nullptr;
+        return nullptr;
     }
     vk_pipeline pipeline = ggml_vk_create_pipeline_variant(device, anchor, anchor->name + "_rc", spirv,
                                                            anchor->push_constant_size, anchor->parameter_count);
@@ -1455,15 +1400,16 @@ static vk_pipeline find_or_compile_pipeline(vk_device & device, const vk_pipelin
     const ggml_vk_shader_source_info * info = find_shader_source_info(anchor->spv_data);
     GGML_ASSERT(info != nullptr && "anchor shader variant has no source info (build with GGML_VULKAN_CODEGEN)");
 
-    const std::string defines = "#define EPILOGUE 1\n#define EPILOGUE_NUM_SLOTS " + std::to_string(ep.tensors.size()) + "\n";
-
     std::vector<uint32_t> spirv;
     std::string log;
-    double opt_ms = 0;
-    if (!compile_variant(*info, defines, { { "epilogue.glsl", epilogue } }, spirv, log, &opt_ms)) {
-        GGML_LOG_ERROR("ggml_vulkan: codegen failed to compile %s:\n%s\n--- generated epilogue.glsl ---\n%s\n",
-                       info->name, log.c_str(), epilogue.c_str());
-        GGML_ABORT("codegen compile failed");
+    if (!compile_variant(*info, epilogue, ep.tensors.size(), spirv, log)) {
+        GGML_LOG_WARN("ggml_vulkan: skipping fusion for %s: %s\n", info->name, log.c_str());
+        if (codegen_verbose()) {
+            fprintf(stderr, "%s\n", epilogue.c_str());
+        }
+        cache[epilogue] = nullptr;
+        by_signature[signature] = nullptr;
+        return nullptr;
     }
 
     const double compile_ms = ms_since(t_start);
@@ -1476,8 +1422,8 @@ static vk_pipeline find_or_compile_pipeline(vk_device & device, const vk_pipelin
 
     if (codegen_verbose()) {
         // print to stderr directly, since some tools filter the ggml log
-        fprintf(stderr, "ggml_vulkan: codegen %s from %s in %.1f ms (glslang %.1f, spirv-opt %.1f, pipeline %.1f)\n%s",
-                name.c_str(), info->name, ms_since(t_start), compile_ms - opt_ms, opt_ms, ms_since(t_driver), epilogue.c_str());
+        fprintf(stderr, "ggml_vulkan: codegen %s from %s in %.1f ms (shaderc %.1f, pipeline %.1f)\n%s",
+                name.c_str(), info->name, ms_since(t_start), compile_ms, ms_since(t_driver), epilogue.c_str());
     }
     return pipeline;
 }
