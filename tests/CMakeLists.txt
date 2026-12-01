@@ -371,6 +371,11 @@ if (GGML_METAL AND NOT GGML_BACKEND_DL)
     target_include_directories(test-metal-graph-optimize PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src ${PROJECT_SOURCE_DIR}/ggml/src/ggml-metal)
 endif()
 
+if (TARGET ggml-metal)
+    llama_build_and_test(test-metal-mxfp4-f16.cpp LABEL "main behavior backend" LINK ggml)
+    set_tests_properties(test-metal-mxfp4-f16 PROPERTIES SKIP_RETURN_CODE 77)
+endif()
+
 llama_build(test-backend-ops.cpp LINK ggml Threads::Threads)
 
 llama_build_and_test(test-backend-tensor.cpp LINK ggml)
