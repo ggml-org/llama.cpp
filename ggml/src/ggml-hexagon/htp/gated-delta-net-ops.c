@@ -16,7 +16,7 @@
 #include "htp-tensor.h"
 #include "htp-vtcm.h"
 #include "hmx-utils.h"
-#include "hmx-fa-kernels.h"
+#include "hmx-fa-fp16-kernels.h"
 #include "hmx-queue.h"
 #include "gated-delta-net-ops.h"
 
