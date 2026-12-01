@@ -331,8 +331,6 @@ llama_model_clef::graph::graph(const llm_graph_params & params) :
     cur = model.head.build(*this, cur);
 
     res->t_embd = cur;
-
-    ggml_build_forward_expand(gf, cur);
 }
 
 // causal mask by batch order: the tokens of an image share the same position

@@ -15,7 +15,7 @@ std::unique_ptr<llm_graph_context> llama_model_clef_omni::build_arch_graph(const
 }
 
 // the backbone is copied from llama_model_qwen3vlmoe::graph, without the memory module
-// it also drops the inp_out_ids pruning, as the decision head needs all tokens, and build_cvec(), like clef
+// it also drops inp_out_ids (the head reads all tokens) and build_cvec(), as clef does
 llama_model_clef_omni::graph::graph(const llm_graph_params & params) : llm_graph_context(params) {
     const auto & model = static_cast<const llama_model_clef_omni &>(*params.model);
 
