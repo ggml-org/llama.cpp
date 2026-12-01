@@ -886,10 +886,10 @@ static const char * glsl_type(ggml_type type) {
 
 // GLSL expression for an element of entry i of vk_epilogue::tensors, read or written through the
 // binding of its buffer. offset is a GLSL expression in elements, relative to the entry's own offset
-// from the push constants. slot is a GLSL expression for the entry, if it isn't i itself.
-static std::string element(const vk_epilogue & ep, int i, const std::string & offset, const std::string & slot = "") {
-    return "epilogue_buffer" + std::to_string(ep.tensors[i].buffer) + ".v[EPILOGUE_OFFS(" +
-           (slot.empty() ? std::to_string(i) : slot) + ") + " + offset + "]";
+// from the push constants, or to base, a GLSL expression for another offset in the same binding.
+static std::string element(const vk_epilogue & ep, int i, const std::string & offset, const std::string & base = "") {
+    return "epilogue_buffer" + std::to_string(ep.tensors[i].buffer) + ".v[" +
+           (base.empty() ? "EPILOGUE_OFFS(" + std::to_string(i) + ")" : base) + " + " + offset + "]";
 }
 
 static std::string u32(int64_t v) {
@@ -987,11 +987,11 @@ static std::string offset_of(const ggml_tensor * t, const std::string coord[GGML
     return offset.empty() ? "0u" : offset;
 }
 
-// GLSL expression that loads an index from an I32 tensor, or the low word from an I64 tensor. slot
-// selects another entry than the tensor's own, if given (see element).
-static std::string load_index(const vk_epilogue & ep, int tensor, const std::string & offset, const std::string & slot = "") {
+// GLSL expression that loads an index from an I32 tensor, or the low word from an I64 tensor. base
+// replaces the tensor's own offset, if given (see element).
+static std::string load_index(const vk_epilogue & ep, int tensor, const std::string & offset, const std::string & base = "") {
     const bool i64 = ep.tensors[tensor].tensor->type == GGML_TYPE_I64;
-    return element(ep, tensor, i64 ? "(" + offset + ") * 2u" : offset, slot);
+    return element(ep, tensor, i64 ? "(" + offset + ") * 2u" : offset, base);
 }
 
 static std::string load(const vk_epilogue & ep, int tensor, const int64_t ne[GGML_MAX_DIMS]) {
@@ -1193,7 +1193,7 @@ static void emit_row_phase(std::ostringstream & c, const vk_epilogue & ep, const
     }
     // The four position components of mrope and imrope are consecutive entries.
     const std::string position = load_index(ep, s.operand, coordinate(2, s.ne) + " * " + u32(element_stride(pos, 0)),
-                                            multi ? std::to_string(s.operand) + "u + component" : "");
+                                            multi ? "pos_offs" : "");
     if (multi) {
         // Pick the position component for pair j as rope_multi in rope_funcs.glsl does: by section
         // (mrope) or interleaved (imrope).
@@ -1207,6 +1207,12 @@ static void emit_row_phase(std::ostringstream & c, const vk_epilogue & ep, const
             c << "    const uint component = sector < " << u32(sec[0]) << " ? 0u : sector < " << u32(sec[0] + sec[1]) <<
                  " ? 1u : sector < " << u32(sec[0] + sec[1] + sec[2]) << " ? 2u : 3u;\n";
         }
+        // The component differs between lanes, and Vulkan requires a dynamically uniform index into the push
+        // constants, so the offset is selected from the four entries instead of indexed.
+        c << "    const uint pos_offs = component == 0u ? EPILOGUE_OFFS(" << s.operand << ") : component == 1u ? EPILOGUE_OFFS(" <<
+             s.operand + 1 << ") :\n"
+             "                          component == 2u ? EPILOGUE_OFFS(" << s.operand + 2 << ") : EPILOGUE_OFFS(" << s.operand + 3 <<
+             ");\n";
     }
     c << "    float theta = float(" << position << ") * pow(" << float_literal(r.theta_scale) << ", float(j));\n";
     if (s.index >= 0) {
