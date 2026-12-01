@@ -261,17 +261,13 @@ ggml_tensor * llama_model_olala::graph::build_mamba3_layer(const llama_model & m
 
     // rotates the pairs (i, i + d_state/2) for i < n_angle
     auto rotate = [&](ggml_tensor * t) {
-        const int64_t half = d_state/2;
-        auto part = [&](int64_t ne0, int64_t off) {
-            return ggml_view_4d(ctx0, t, ne0, t->ne[1], t->ne[2], t->ne[3], t->nb[1], t->nb[2], t->nb[3], off*ggml_element_size(t));
-        };
-        ggml_tensor * t0 = part(n_angle, 0);
-        ggml_tensor * t1 = part(n_angle, half);
+        const size_t off_hi = (d_state/2)*ggml_element_size(t);
+        ggml_tensor * t0 = ggml_view_4d(ctx0, t, n_angle, t->ne[1], t->ne[2], t->ne[3], t->nb[1], t->nb[2], t->nb[3], 0);
+        ggml_tensor * t1 = ggml_view_4d(ctx0, t, n_angle, t->ne[1], t->ne[2], t->ne[3], t->nb[1], t->nb[2], t->nb[3], off_hi);
         ggml_tensor * r0 = ggml_sub(ctx0, ggml_mul(ctx0, t0, cos_a), ggml_mul(ctx0, t1, sin_a));
         ggml_tensor * r1 = ggml_add(ctx0, ggml_mul(ctx0, t0, sin_a), ggml_mul(ctx0, t1, cos_a));
-        ggml_tensor * lo = ggml_concat(ctx0, r0, part(half - n_angle, n_angle), 0);
-        ggml_tensor * hi = ggml_concat(ctx0, r1, part(half - n_angle, half + n_angle), 0);
-        return ggml_concat(ctx0, lo, hi, 0);
+        t = ggml_set(ctx0, t, r0, t->nb[1], t->nb[2], t->nb[3], 0);
+        return ggml_set_inplace(ctx0, t, r1, t->nb[1], t->nb[2], t->nb[3], off_hi);
     };
     k = rotate(k);
     q = rotate(q);
@@ -289,83 +285,108 @@ ggml_tensor * llama_model_olala::graph::build_mamba3_layer(const llama_model & m
     ggml_tensor * k_prev = k_state;
     ggml_tensor * x_prev = x_state;
     if (n_seq_tokens > 1) {
-        k_prev = ggml_concat(ctx0, k_state, ggml_view_4d(ctx0, k, d_state, n_mimo, n_seq_tokens - 1, n_hs, k->nb[1], k->nb[2], k->nb[3], 0), 2);
+        k_prev = ggml_concat(ctx0, ggml_reshape_3d(ctx0, k_state, d_state*n_mimo, 1, n_hs),
+                ggml_view_3d(ctx0, k, d_state*n_mimo, n_seq_tokens - 1, n_hs, k->nb[2], k->nb[3], 0), 1);
         x_prev = ggml_concat(ctx0, x_state, ggml_view_3d(ctx0, x, head_dim, n_seq_tokens - 1, n_hs, x->nb[1], x->nb[2], 0), 1);
     }
 
     ggml_tensor * v      = expand_mimo(x,      o.ssm_mimo_x);
     ggml_tensor * v_prev = expand_mimo(x_prev, o.ssm_mimo_x);
 
-    // the trapezoid rule makes the state update a rank 2*n_mimo product
+    // the trapezoid rule makes the state update a rank 2*n_mimo product, {ne0, 2*n_mimo, n_seq_tokens*n_hs}
+    const int64_t n_kx = 2*n_mimo;
     ggml_tensor * gam4 = ggml_reshape_4d(ctx0, gam, 1, 1, n_seq_tokens, n_hs);
     ggml_tensor * dlt4 = ggml_reshape_4d(ctx0, dlt, 1, 1, n_seq_tokens, n_hs);
-    ggml_tensor * kx = ggml_concat(ctx0, k, k_prev, 1);
-    ggml_tensor * vx = ggml_concat(ctx0, ggml_mul(ctx0, v, gam4), ggml_mul(ctx0, v_prev, dlt4), 1);
+    ggml_tensor * kx = ggml_concat(ctx0,
+            ggml_reshape_3d(ctx0, k,      d_state, n_mimo, n_seq_tokens*n_hs),
+            ggml_reshape_3d(ctx0, k_prev, d_state, n_mimo, n_seq_tokens*n_hs), 1);
+    ggml_tensor * vx = ggml_concat(ctx0,
+            ggml_reshape_3d(ctx0, ggml_mul(ctx0, v,      gam4), head_dim, n_mimo, n_seq_tokens*n_hs),
+            ggml_reshape_3d(ctx0, ggml_mul(ctx0, v_prev, dlt4), head_dim, n_mimo, n_seq_tokens*n_hs), 1);
 
-    // chunked scan, the zero padding leaves the state unchanged
-    const int64_t chunk    = std::min(n_seq_tokens, OLALA_CHUNK);
-    const int64_t n_chunks = (n_seq_tokens + chunk - 1)/chunk;
-    const int64_t n_pad    = n_chunks*chunk - n_seq_tokens;
-    const int64_t n_b      = n_chunks*n_hs;
-    const int64_t n_kx     = 2*n_mimo;
+    ggml_tensor * y;
+    ggml_tensor * state;
+    if (n_seq_tokens == 1) {
+        // one step: h = exp(adt) h + kx vx^T, y = h^T q
+        kx = ggml_cont(ctx0, ggml_transpose(ctx0, kx));
+        vx = ggml_cont(ctx0, ggml_transpose(ctx0, vx));
+        state = ggml_mul(ctx0, ssm_state, ggml_reshape_3d(ctx0, ggml_exp(ctx0, adt), 1, 1, n_hs));
+        state = ggml_add(ctx0, state, ggml_mul_mat(ctx0, kx, vx));
+        y = ggml_mul_mat(ctx0, state, ggml_reshape_3d(ctx0, q, d_state, n_mimo, n_hs));
+        y = ggml_reshape_4d(ctx0, y, head_dim, n_mimo, 1, n_hs);
+    } else {
+        // chunked scan, the zero padding leaves the state unchanged
+        const int64_t chunk    = std::min(n_seq_tokens, OLALA_CHUNK);
+        const int64_t n_chunks = (n_seq_tokens + chunk - 1)/chunk;
+        const int64_t n_pad    = n_chunks*chunk - n_seq_tokens;
+        const int64_t n_b      = n_chunks*n_hs;
 
-    ggml_tensor * qc = q;
-    if (n_pad > 0) {
-        qc  = ggml_pad(ctx0, qc,  0, 0, n_pad, 0);
-        kx  = ggml_pad(ctx0, kx,  0, 0, n_pad, 0);
-        vx  = ggml_pad(ctx0, vx,  0, 0, n_pad, 0);
-        adt = ggml_pad(ctx0, adt, 0, n_pad, 0, 0);
-    }
-    qc = ggml_reshape_3d(ctx0, qc, d_state, n_mimo*chunk, n_b);
-    kx = ggml_reshape_3d(ctx0, kx, d_state, n_kx*chunk,   n_b);
-    vx = ggml_reshape_4d(ctx0, vx, head_dim, n_kx, chunk, n_b);
-    vx = ggml_cont(ctx0, ggml_permute(ctx0, vx, 2, 0, 1, 3));
-    vx = ggml_reshape_3d(ctx0, vx, n_kx*chunk, head_dim, n_b);
+        ggml_tensor * qc = q;
+        kx = ggml_reshape_4d(ctx0, kx, d_state,  n_kx, n_seq_tokens, n_hs);
+        vx = ggml_reshape_4d(ctx0, vx, head_dim, n_kx, n_seq_tokens, n_hs);
+        if (n_pad > 0) {
+            qc  = ggml_pad(ctx0, qc,  0, 0, n_pad, 0);
+            kx  = ggml_pad(ctx0, kx,  0, 0, n_pad, 0);
+            vx  = ggml_pad(ctx0, vx,  0, 0, n_pad, 0);
+            adt = ggml_pad(ctx0, adt, 0, n_pad, 0, 0);
+        }
+        qc = ggml_reshape_3d(ctx0, qc, d_state, n_mimo*chunk, n_b);
+        kx = ggml_reshape_3d(ctx0, kx, d_state, n_kx*chunk,   n_b);
+        vx = ggml_reshape_4d(ctx0, vx, head_dim, n_kx, chunk, n_b);
+        vx = ggml_cont(ctx0, ggml_permute(ctx0, vx, 2, 0, 1, 3));
+        vx = ggml_reshape_3d(ctx0, vx, n_kx*chunk, head_dim, n_b);
 
-    // decay[s, t] = exp(cs_t - cs_s) for s <= t
-    ggml_tensor * cs = ggml_cumsum(ctx0, ggml_reshape_2d(ctx0, adt, chunk, n_b));
-    ggml_tensor * decay = ggml_repeat_4d(ctx0, ggml_reshape_3d(ctx0, cs, 1, chunk, n_b), chunk, chunk, n_b, 1);
-    decay = ggml_sub(ctx0, decay, ggml_reshape_3d(ctx0, cs, chunk, 1, n_b));
-    decay = ggml_tri(ctx0, ggml_exp(ctx0, ggml_tri(ctx0, decay, GGML_TRI_TYPE_LOWER_DIAG)), GGML_TRI_TYPE_LOWER_DIAG);
+        // decay[s, t] = exp(cs_t - cs_s) for s <= t, from the cumulated log decays cs {n, nb}
+        auto build_decay = [&](ggml_tensor * cs) {
+            const int64_t n  = cs->ne[0];
+            const int64_t nb = cs->ne[1];
+            ggml_tensor * decay = ggml_repeat_4d(ctx0, ggml_reshape_3d(ctx0, cs, 1, n, nb), n, n, nb, 1);
+            decay = ggml_sub(ctx0, decay, ggml_reshape_3d(ctx0, cs, n, 1, nb));
+            return ggml_tri(ctx0, ggml_exp(ctx0, ggml_tri(ctx0, decay, GGML_TRI_TYPE_LOWER_DIAG)), GGML_TRI_TYPE_LOWER_DIAG);
+        };
+        ggml_tensor * cs    = ggml_cumsum(ctx0, ggml_reshape_2d(ctx0, adt, chunk, n_b));
+        ggml_tensor * decay = build_decay(cs);
 
-    // within the chunk
-    ggml_tensor * kq = ggml_mul_mat(ctx0, kx, qc);
-    kq = ggml_reshape_4d(ctx0, kq, n_kx, chunk, n_mimo, chunk*n_b);
-    kq = ggml_mul(ctx0, kq, ggml_reshape_4d(ctx0, decay, 1, chunk, 1, chunk*n_b));
-    kq = ggml_reshape_3d(ctx0, kq, n_kx*chunk, n_mimo*chunk, n_b);
-    ggml_tensor * y = ggml_mul_mat(ctx0, vx, kq);
+        // within the chunk
+        ggml_tensor * kq = ggml_mul_mat(ctx0, kx, qc);
+        kq = ggml_reshape_4d(ctx0, kq, n_kx, chunk, n_mimo, chunk*n_b);
+        kq = ggml_mul(ctx0, kq, ggml_reshape_4d(ctx0, decay, 1, chunk, 1, chunk*n_b));
+        kq = ggml_reshape_3d(ctx0, kq, n_kx*chunk, n_mimo*chunk, n_b);
+        y = ggml_mul_mat(ctx0, vx, kq);
 
-    // state of each chunk alone, carried from chunk to chunk below
-    ggml_tensor * cs_end = ggml_view_2d(ctx0, cs, 1, n_b, cs->nb[1], (chunk - 1)*ggml_element_size(cs));
-    ggml_tensor * to_end = ggml_exp(ctx0, ggml_neg(ctx0, ggml_sub(ctx0, cs, cs_end)));
-    ggml_tensor * kw = ggml_mul(ctx0, ggml_reshape_4d(ctx0, kx, d_state, n_kx, chunk, n_b), ggml_reshape_4d(ctx0, to_end, 1, 1, chunk, n_b));
-    kw = ggml_cont(ctx0, ggml_permute(ctx0, kw, 2, 0, 1, 3));
-    kw = ggml_reshape_3d(ctx0, kw, n_kx*chunk, d_state, n_b);
-    ggml_tensor * s_chunk = ggml_mul_mat(ctx0, kw, vx);
-    ggml_tensor * g_chunk = ggml_exp(ctx0, cs_end);
+        // state that each chunk alone leaves at its end
+        ggml_tensor * cs_end = ggml_view_2d(ctx0, cs, 1, n_b, cs->nb[1], (chunk - 1)*ggml_element_size(cs));
+        ggml_tensor * to_end = ggml_exp(ctx0, ggml_neg(ctx0, ggml_sub(ctx0, cs, cs_end)));
+        ggml_tensor * kw = ggml_mul(ctx0, ggml_reshape_4d(ctx0, kx, d_state, n_kx, chunk, n_b), ggml_reshape_4d(ctx0, to_end, 1, 1, chunk, n_b));
+        kw = ggml_cont(ctx0, ggml_permute(ctx0, kw, 2, 0, 1, 3));
+        kw = ggml_reshape_3d(ctx0, kw, n_kx*chunk, d_state, n_b);
+        ggml_tensor * s_chunk = ggml_mul_mat(ctx0, kw, vx);
 
-    ggml_tensor * state  = ssm_state;
-    ggml_tensor * states = nullptr;
-    for (int64_t c = 0; c < n_chunks; ++c) {
-        ggml_tensor * st = ggml_reshape_4d(ctx0, state, d_state, head_dim, 1, n_hs);
-        states = states ? ggml_concat(ctx0, states, st, 2) : st;
+        // the state at the start of each chunk and at the end, as the same decay product over the chunks:
+        // the initial state is a source with no decay, then each chunk alone with the decay up to its end
+        ggml_tensor * cs_chunk = ggml_cumsum(ctx0, ggml_reshape_2d(ctx0, ggml_cont(ctx0, cs_end), n_chunks, n_hs));
+        cs_chunk = ggml_concat(ctx0, ggml_scale(ctx0, ggml_view_2d(ctx0, cs_chunk, 1, n_hs, cs_chunk->nb[1], 0), 0.0f), cs_chunk, 0);
+        ggml_tensor * sources = ggml_concat(ctx0,
+                ggml_reshape_3d(ctx0, ssm_state, d_state*head_dim, 1,        n_hs),
+                ggml_reshape_3d(ctx0, s_chunk,   d_state*head_dim, n_chunks, n_hs), 1);
+        sources = ggml_cont(ctx0, ggml_transpose(ctx0, sources));
+        ggml_tensor * states = ggml_mul_mat(ctx0, sources, build_decay(cs_chunk));
 
-        ggml_tensor * s_c = ggml_view_3d(ctx0, s_chunk, d_state, head_dim, n_hs, s_chunk->nb[1], n_chunks*s_chunk->nb[2], c*s_chunk->nb[2]);
-        ggml_tensor * g_c = ggml_view_3d(ctx0, g_chunk, 1, 1, n_hs, g_chunk->nb[1], n_chunks*g_chunk->nb[1], c*g_chunk->nb[1]);
-        state = ggml_add(ctx0, ggml_mul(ctx0, state, g_c), s_c);
+        state = ggml_view_3d(ctx0, states, d_state, head_dim, n_hs, ggml_row_size(states->type, d_state), states->nb[2], n_chunks*states->nb[1]);
+        states = ggml_cont(ctx0, ggml_view_3d(ctx0, states, d_state*head_dim, n_chunks, n_hs, states->nb[1], states->nb[2], 0));
+
+        // from the state at the chunk start
+        states = ggml_reshape_3d(ctx0, states, d_state, head_dim, n_b);
+        ggml_tensor * y_state = ggml_mul_mat(ctx0, states, qc);
+        y_state = ggml_mul(ctx0, ggml_reshape_4d(ctx0, y_state, head_dim, n_mimo, chunk, n_b), ggml_reshape_4d(ctx0, ggml_exp(ctx0, cs), 1, 1, chunk, n_b));
+        y = ggml_add(ctx0, ggml_reshape_4d(ctx0, y, head_dim, n_mimo, chunk, n_b), y_state);
+
+        y = ggml_reshape_4d(ctx0, y, head_dim, n_mimo, n_seq_tokens + n_pad, n_hs);
+        if (n_pad > 0) {
+            y = ggml_view_4d(ctx0, y, head_dim, n_mimo, n_seq_tokens, n_hs, y->nb[1], y->nb[2], y->nb[3], 0);
+        }
     }
     cb(state, "ssm_state", il);
-
-    // from the state at the chunk start
-    states = ggml_reshape_3d(ctx0, states, d_state, head_dim, n_b);
-    ggml_tensor * y_state = ggml_mul_mat(ctx0, states, qc);
-    y_state = ggml_mul(ctx0, ggml_reshape_4d(ctx0, y_state, head_dim, n_mimo, chunk, n_b), ggml_reshape_4d(ctx0, ggml_exp(ctx0, cs), 1, 1, chunk, n_b));
-    y = ggml_add(ctx0, ggml_reshape_4d(ctx0, y, head_dim, n_mimo, chunk, n_b), y_state);
-
-    y = ggml_reshape_4d(ctx0, y, head_dim, n_mimo, n_seq_tokens + n_pad, n_hs);
-    if (n_pad > 0) {
-        y = ggml_view_4d(ctx0, y, head_dim, n_mimo, n_seq_tokens, n_hs, y->nb[1], y->nb[2], y->nb[3], 0);
-    }
 
     // skip connection, gate and the sum over the ranks
     y = ggml_add(ctx0, y, ggml_mul(ctx0, v, ggml_reshape_4d(ctx0, layer.ssm_d, 1, 1, 1, n_head)));
