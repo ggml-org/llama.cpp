@@ -1,4 +1,5 @@
 #include "mmvq.cuh"
+#include "mmid.cuh"
 #include "quantize.cuh"
 #include "unary.cuh"
 #include "vecdotq.cuh"
@@ -1556,12 +1557,14 @@ static void mul_mat_vec_q_switch_type(
     }
 }
 
-static void ggml_cuda_mul_mat_vec_q_impl(
+void ggml_cuda_mul_mat_vec_q(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
-        const ggml_cuda_mm_fusion_args_host * fusion, const int32_t * live_rows) {
+        const ggml_cuda_mm_fusion_args_host * fusion, const ggml_tensor * node, const ggml_tensor * gate) {
     GGML_ASSERT(        src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16);
     GGML_ASSERT(        dst->type  == GGML_TYPE_F32);
     GGML_ASSERT(!ids || ids->type  == GGML_TYPE_I32); // Optional, used for batched GGML_MUL_MAT_ID.
+
+    const int32_t * live_rows = node ? ggml_cuda_mul_mat_id_live_rows(ctx, node, gate) : nullptr;
 
     GGML_TENSOR_BINARY_OP_LOCALS;
 
@@ -1687,18 +1690,6 @@ static void ggml_cuda_mul_mat_vec_q_impl(
         ne01,              ncols_dst,     s01, stride_col_y,     stride_col_dst,
         ne02, nchannels_y, nchannels_dst, s02, stride_channel_y, stride_channel_dst,
         ne03,              ne3,           s03, s13,              s3,               ids_stride, stream, live_rows);
-}
-
-void ggml_cuda_mul_mat_vec_q(
-        ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
-        const ggml_cuda_mm_fusion_args_host * fusion) {
-    ggml_cuda_mul_mat_vec_q_impl(ctx, src0, src1, ids, dst, fusion, nullptr);
-}
-
-void ggml_cuda_mul_mat_vec_q_ans_live(
-        ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
-        const ggml_cuda_mm_fusion_args_host * fusion, const int32_t * live_rows) {
-    ggml_cuda_mul_mat_vec_q_impl(ctx, src0, src1, ids, dst, fusion, live_rows);
 }
 
 void ggml_cuda_op_mul_mat_vec_q(

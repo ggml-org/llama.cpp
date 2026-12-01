@@ -33,6 +33,7 @@
 #include "ggml-cuda/getrows.cuh"
 #include "ggml-cuda/im2col.cuh"
 #include "ggml-cuda/mmf.cuh"
+#include "ggml-cuda/mmid.cuh"
 #include "ggml-cuda/mmq.cuh"
 #include "ggml-cuda/mmq-few.cuh"
 #include "ggml-cuda/mmvf.cuh"
@@ -2328,10 +2329,10 @@ static bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int c
     return true;
 }
 
-static const int32_t * ggml_cuda_ans_nvfp4_live_rows(
-        ggml_backend_cuda_context & ctx, const ggml_tensor * node, const ggml_tensor * gate) {
+const int32_t * ggml_cuda_mul_mat_id_live_rows(
+        const ggml_backend_cuda_context & ctx, const ggml_tensor * node, const ggml_tensor * gate) {
     // MUL_MAT_ID uses src[3] and src[4] for weight and activation scales.
-    if (node->op != GGML_OP_MUL_MAT_ID || !node->src[5] || node->src[0]->type != GGML_TYPE_NVFP4 ||
+    if (node->op != GGML_OP_MUL_MAT_ID || !node->src[2] || !node->src[5] || node->src[0]->type != GGML_TYPE_NVFP4 ||
             node->ne[2] < 2 || node->ne[2] > 16 || node->ne[3] != 1) {
         return nullptr;
     }
@@ -2346,36 +2347,6 @@ static const int32_t * ggml_cuda_ans_nvfp4_live_rows(
         return nullptr;
     }
     return static_cast<const int32_t *>(live->data);
-}
-
-void ggml_cuda_mul_mat_q_ans_live(
-        ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
-        const ggml_cuda_mm_fusion_args_host * fusion, const int32_t * live_rows);
-
-void ggml_cuda_mul_mat_q_ans_dispatch(
-        ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
-        const ggml_cuda_mm_fusion_args_host * fusion, const ggml_tensor * node, const ggml_tensor * gate) {
-    const auto * live_rows = ids ? ggml_cuda_ans_nvfp4_live_rows(ctx, node, gate) : nullptr;
-    if (live_rows) {
-        ggml_cuda_mul_mat_q_ans_live(ctx, src0, src1, ids, dst, fusion, live_rows);
-    } else {
-        ggml_cuda_mul_mat_q(ctx, src0, src1, ids, dst, fusion);
-    }
-}
-
-void ggml_cuda_mul_mat_vec_q_ans_live(
-        ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
-        const ggml_cuda_mm_fusion_args_host * fusion, const int32_t * live_rows);
-
-void ggml_cuda_mul_mat_vec_q_ans_dispatch(
-        ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
-        const ggml_cuda_mm_fusion_args_host * fusion, const ggml_tensor * node, const ggml_tensor * gate) {
-    const auto * live_rows = ids ? ggml_cuda_ans_nvfp4_live_rows(ctx, node, gate) : nullptr;
-    if (live_rows) {
-        ggml_cuda_mul_mat_vec_q_ans_live(ctx, src0, src1, ids, dst, fusion, live_rows);
-    } else {
-        ggml_cuda_mul_mat_vec_q(ctx, src0, src1, ids, dst, fusion);
-    }
 }
 
 // returns true if a scaled matmul applied its weight scale in-kernel (mmvq/mmq epilogue fold)
@@ -2413,7 +2384,7 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
                 const int mmvq_mmid_max = get_mmvq_mmid_max_batch(src0->type, cc);
                 if (ne2 <= mmvq_mmid_max) {
                     const bool fold = scale_fold && ggml_cuda_should_fuse_mul_mat_vec_q(dst);
-                    ggml_cuda_mul_mat_vec_q_ans_dispatch(ctx, src0, src1, ids, dst, fold ? &fusion : nullptr, dst);
+                    ggml_cuda_mul_mat_vec_q(ctx, src0, src1, ids, dst, fold ? &fusion : nullptr, dst);
                     return fold;
                 }
             } else if (ggml_cuda_should_use_mmvf(src0, src1->type, cc, warp_size, ne2, /*mul_mat_id =*/ true)) {
@@ -2428,7 +2399,7 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
         }
 
         if (ggml_cuda_should_use_mmq(src0->type, cc, ne12, /*n_experts=*/ne02)) {
-            ggml_cuda_mul_mat_q_ans_dispatch(ctx, src0, src1, ids, dst, scale_fold ? &fusion : nullptr, dst);
+            ggml_cuda_mul_mat_q(ctx, src0, src1, ids, dst, scale_fold ? &fusion : nullptr, dst);
             return scale_fold;
         }
 

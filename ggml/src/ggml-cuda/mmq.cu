@@ -193,12 +193,14 @@ static __global__ void clip_nvfp4_dead_routes(
 }
 #endif
 
-static void ggml_cuda_mul_mat_q_impl(
+void ggml_cuda_mul_mat_q(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
-        const ggml_cuda_mm_fusion_args_host * fusion, const int32_t * live_rows) {
+        const ggml_cuda_mm_fusion_args_host * fusion, const ggml_tensor * node, const ggml_tensor * gate_node) {
     GGML_ASSERT(        src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16);
     GGML_ASSERT(        dst->type  == GGML_TYPE_F32);
     GGML_ASSERT(!ids || ids->type  == GGML_TYPE_I32); // Optional, used for batched GGML_MUL_MAT_ID.
+
+    const int32_t * live_rows = node ? ggml_cuda_mul_mat_id_live_rows(ctx, node, gate_node) : nullptr;
 
     // Fused gate/up/GLU: src0 is the up weight, dst the GLU output.
     // Fused scale (no gate): dst is the MUL_MAT whose attached weight scale is applied.
@@ -434,18 +436,6 @@ static void ggml_cuda_mul_mat_q_impl(
         ntj, J_best, fusion_device};
 
     ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
-}
-
-void ggml_cuda_mul_mat_q(
-        ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
-        const ggml_cuda_mm_fusion_args_host * fusion) {
-    ggml_cuda_mul_mat_q_impl(ctx, src0, src1, ids, dst, fusion, nullptr);
-}
-
-void ggml_cuda_mul_mat_q_ans_live(
-        ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
-        const ggml_cuda_mm_fusion_args_host * fusion, const int32_t * live_rows) {
-    ggml_cuda_mul_mat_q_impl(ctx, src0, src1, ids, dst, fusion, live_rows);
 }
 
 bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t n_experts) {
