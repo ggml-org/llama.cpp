@@ -138,7 +138,9 @@
 	{/if}
 {/snippet}
 
-<div class={['flex flex-col gap-2', inDrawer ? 'px-4 pb-4 max-md:gap-3.5' : 'px-2 py-1.5']}>
+<!-- the shell's padding is the panel's only margin, as in the form's other panels, rather than the
+     two stacking; a drawer brings its own frame and so asks the panel for a wider one -->
+<div class={['flex flex-col gap-2', inDrawer && 'px-4 pb-4 max-md:gap-3.5']}>
 	{#if inDrawer}
 		{@render usage()}
 	{:else}

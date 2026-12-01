@@ -44,7 +44,7 @@
 				<div class="flex flex-col gap-2">
 					{#if cumulativeRead > 0}
 						<ContextGaugeDetailRow
-							label="Prompt tokens evaluated"
+							label="Prefill tokens"
 							subtitle={cumulativeCacheTotal > 0
 								? `${cumulativeCacheTotal.toLocaleString()} reused from KV cache`
 								: undefined}
@@ -54,7 +54,7 @@
 
 					{#if cumulativeOutput > 0}
 						<ContextGaugeDetailRow
-							label="Tokens generated"
+							label="Decode tokens"
 							value={`${cumulativeOutput.toLocaleString()} tok`}
 						/>
 					{/if}
@@ -73,7 +73,7 @@
 				<div class="flex flex-col gap-2">
 					{#if currentRead > 0}
 						<ContextGaugeDetailRow
-							label="Prompt"
+							label="Prefill"
 							subtitle={currentCache > 0
 								? `${currentFresh.toLocaleString()} fresh + ${currentCache.toLocaleString()} cached`
 								: undefined}
@@ -82,10 +82,7 @@
 					{/if}
 
 					{#if currentOutput > 0}
-						<ContextGaugeDetailRow
-							label="Generated"
-							value={`${currentOutput.toLocaleString()} tok`}
-						/>
+						<ContextGaugeDetailRow label="Decode" value={`${currentOutput.toLocaleString()} tok`} />
 					{/if}
 
 					<div class="pt-1 mt-0.5 border-t border-border/30">

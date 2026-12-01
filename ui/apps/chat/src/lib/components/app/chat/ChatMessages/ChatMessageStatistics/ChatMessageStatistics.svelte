@@ -244,14 +244,14 @@
 			<ChatMessageStatisticsBadge
 				class="bg-transparent"
 				icon={WholeWord}
-				tooltipLabel="Generated tokens"
+				tooltipLabel="Decoded tokens"
 				value="{predictedTokens?.toLocaleString()} tokens"
 			/>
 
 			<ChatMessageStatisticsBadge
 				class="bg-transparent"
 				icon={Clock}
-				tooltipLabel="Generation time"
+				tooltipLabel="Decode time"
 				value={formattedTime}
 			/>
 
@@ -267,7 +267,7 @@
 			<ChatMessageStatisticsBadge
 				class="bg-transparent"
 				icon={Gauge}
-				tooltipLabel="Generation speed"
+				tooltipLabel="Decode speed"
 				value="{fixedFormatter.format(tokensPerSecond)} t/s"
 			/>
 		{:else if activeView === ChatMessageStatsView.TOOLS && hasAgenticStats}
@@ -302,7 +302,7 @@
 			<ChatMessageStatisticsBadge
 				class="bg-transparent"
 				icon={WholeWord}
-				tooltipLabel="Total tokens generated"
+				tooltipLabel="Total tokens decoded"
 				value="{agenticTimings!.llm.predicted_n.toLocaleString()} tokens"
 			/>
 
@@ -316,21 +316,21 @@
 			<ChatMessageStatisticsBadge
 				class="bg-transparent"
 				icon={WholeWord}
-				tooltipLabel="Prompt tokens"
+				tooltipLabel="Prefill tokens"
 				value="{promptTokens?.toLocaleString()} tokens"
 			/>
 
 			<ChatMessageStatisticsBadge
 				class="bg-transparent"
 				icon={Clock}
-				tooltipLabel="Prompt processing time"
+				tooltipLabel="Prefill time"
 				value={formattedPromptTime ?? '0s'}
 			/>
 
 			<ChatMessageStatisticsBadge
 				class="bg-transparent"
 				icon={Gauge}
-				tooltipLabel="Prompt processing speed"
+				tooltipLabel="Prefill speed"
 				value="{fixedFormatter.format(promptTokensPerSecond!)} tokens/s"
 			/>
 		{/if}

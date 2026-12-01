@@ -104,7 +104,7 @@
 		<Popover.Content
 			align="end"
 			aria-label="Context"
-			class="w-64 rounded-xl p-1.5 text-body-sm"
+			class="w-80 rounded-xl p-2 text-body-sm"
 			role="dialog"
 			side="bottom"
 			sideOffset={8}
