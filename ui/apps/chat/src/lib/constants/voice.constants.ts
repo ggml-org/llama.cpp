@@ -138,6 +138,8 @@ export const VOICE_DICTATION_MODEL_LABEL = {
 	current: 'transcribes dictation',
 	/** A menu's keep on the model Automatic picked. */
 	keep: 'Keep for dictation',
+	/** The mark at the head of the row of the model that transcribes what the conversation dictates. */
+	mark: 'Transcribes dictation',
 	/** A menu's way back from the model the conversation chose; the confirm says what it frees. */
 	unlink: 'Unlink from dictation',
 	use: 'Use for dictation'

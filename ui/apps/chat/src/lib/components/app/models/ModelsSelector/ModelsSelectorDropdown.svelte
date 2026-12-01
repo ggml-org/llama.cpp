@@ -20,7 +20,7 @@
 	import type { UseModelsSelectorReturn } from '#lib/hooks/use-models-selector.svelte.ts';
 	import { ModelsService } from '#lib/services/models.service.ts';
 	import { modelsStore, uiStore } from '#lib/stores/index.ts';
-	import type { ModelOption, ModelSidecarBadge } from '#lib/types/models.js';
+	import type { ModelOption, ModelRowDress, ModelSidecarBadge } from '#lib/types/models.js';
 	import type { ModelItem } from '#lib/utils/index.ts';
 	import { isDefaultOrgModel, modelLoadFraction, repoOf } from '#lib/utils/index.ts';
 
@@ -56,7 +56,7 @@
 		onModelKeyAction,
 		onSearchKeyDown,
 		open = $bindable(false),
-		showOrgName = true,
+		showOrgName = false,
 		showReasoning = false,
 		showTriggerBadges = false,
 		triggerVariant = 'ghost'
@@ -146,14 +146,15 @@
 	{/if}
 {/snippet}
 
-{#snippet modelOption(item: ModelItem, hideOrgName: boolean)}
+{#snippet modelOption(item: ModelItem, dress: ModelRowDress)}
 	{@const { option } = item}
 	{@const isSelected = currentModel === option.model || ms.activeId === option.id}
 	{@const isHighlighted = option.id === highlightedId}
 	{@const isFav = ms.isFavorite(option.model)}
 
 	<ModelsSelectorOption
-		{hideOrgName}
+		baseOrgAvatar={dress.baseOrgAvatar}
+		hideOrgName={dress.hideOrgName}
 		{isFav}
 		{isHighlighted}
 		{isSelected}

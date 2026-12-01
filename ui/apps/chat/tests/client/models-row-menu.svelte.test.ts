@@ -68,8 +68,9 @@ function renderList() {
 
 /** The row that names a model, which is what a right-click opens a menu on. */
 function rowFor(container: HTMLElement, model: string): HTMLElement {
-	const row = [...container.querySelectorAll<HTMLElement>('[role="option"]')].find((row) =>
-		row.querySelector(`[title="${model}"]`)
+	// the row's own tooltip names the model in full, raw
+	const row = [...container.querySelectorAll<HTMLElement>('[role="option"]')].find(
+		(row) => row.getAttribute('title') === model
 	);
 
 	if (!row) throw new Error(`no row for ${model}`);

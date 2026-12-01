@@ -131,7 +131,8 @@ export {
 	formatElapsedTime,
 	formatPerformanceTime,
 	formatRelativeTime,
-	formatAttachmentText
+	formatAttachmentText,
+	formatTokensPerSecond
 } from './formatters';
 
 // IME utilities
@@ -432,7 +433,13 @@ export { remToPx } from './css';
 
 // Audio format helper (used by agentic store and chat service)
 export { getAudioInputFormat } from './audio-format';
-export { groupModelFamilies, modelFamilyKey, type ModelFamilyGroup } from './model-families';
+export {
+	groupModelFamilies,
+	modelFamilyKey,
+	modelsUnderSharedFamilies,
+	type ModelFamilyGroup,
+	NO_SHARED_FAMILY_MODELS
+} from './model-families';
 
 // Svelte actions
 export { nearViewport } from './near-viewport';

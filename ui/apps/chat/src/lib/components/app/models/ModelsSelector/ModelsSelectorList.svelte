@@ -16,11 +16,14 @@
 	} from '#lib/constants/index.ts';
 	import { ModelDownloadConfirmAction } from '#lib/enums/index.ts';
 	import { modelsStore, settingsStore, voiceStore } from '#lib/stores/index.ts';
+	import type { ModelRowDress } from '#lib/types/models.js';
 	import {
 		type GroupedModelOptions,
 		groupModelFamilies,
 		type ModelFamilyGroup,
 		type ModelItem,
+		modelsUnderSharedFamilies,
+		NO_SHARED_FAMILY_MODELS,
 		repoOf,
 		windowLocalGroups
 	} from '#lib/utils/index.ts';
@@ -31,12 +34,12 @@
 		activeId: string | null;
 		sectionHeaderClass?: string;
 		onSelect: (modelId: string) => void;
-		renderOption?: import('svelte').Snippet<[ModelItem, boolean]>;
+		renderOption?: import('svelte').Snippet<[ModelItem, ModelRowDress]>;
 		/** Favorite models of every backend, listed in their own section. */
 		favorites?: ModelItem[];
 		/** Loaded models of every llama-compat backend, leading the list. */
 		loaded?: ModelItem[];
-		/** Show the organization name in every model id of the list. */
+		/** Keep the organization name on every model id, whether or not it tells models apart. */
 		showOrgName?: boolean;
 	}
 
@@ -49,9 +52,35 @@
 		onSelect,
 		renderOption,
 		sectionHeaderClass = 'm-0 px-2 py-2 text-body-sm font-semibold text-muted-foreground/70 select-none',
-		showOrgName = true
+		showOrgName = false
 	}: Props = $props();
 	let render = $derived(renderOption ?? defaultOption);
+	// models are grouped into families only where the setting asks for it; elsewhere every row
+	// stands on its own, and dresses like it
+	const groupedByFamily = $derived(
+		settingsStore.config[SETTINGS_KEYS.GROUP_MODELS_BY_FAMILY] === true
+	);
+	// the models that share a family heading with another: the heading carries the base org and
+	// names the family for all of them, so their rows take the quantizer's avatar and no org name
+	const groupedIds = $derived(
+		groupedByFamily
+			? modelsUnderSharedFamilies(
+					groups.available.flatMap((group) => group.items),
+					(row) => row.option.model,
+					(row) => row.option.id
+				)
+			: NO_SHARED_FAMILY_MODELS
+	);
+
+	/**
+	 * How a row is dressed. A model alone — with no family heading above it — wears its base org's
+	 * avatar and needs no org name, unless the setting keeps organization names on at all times.
+	 */
+	function dressOf(item: ModelItem): ModelRowDress {
+		const grouped = groupedIds.has(item.option.id);
+
+		return { baseOrgAvatar: !grouped, hideOrgName: !showOrgName && !grouped };
+	}
 	// a loaded model that only transcribes dictation hangs under the conversation's own model, whose
 	// microphone it serves; the conversation's model stays with the chat models, even when it dictates
 	const isDictationOnly = (item: ModelItem) =>
@@ -135,30 +164,34 @@
 </script>
 
 {#snippet familyHeading({ group: family }: { group: ModelFamilyGroup<ModelItem> })}
-	<div class="flex items-center gap-2 px-2 py-1.5 select-none max-md:py-2.5">
-		<ModelAvatar
-			option={family.entries[0].option}
-			showBaseModelAvatar
-			showQuantBadge={false}
-			size="size-6"
-		/>
+	<!-- a family of one needs no heading: the row below says all the heading would, and the row
+	     dresses for the absence (its base org's avatar, no org name in its id) -->
+	{#if family.entries.length > 1}
+		<div class="flex items-center gap-2 px-2 py-1.5 select-none max-md:py-2.5">
+			<ModelAvatar
+				option={family.entries[0].option}
+				showBaseModelAvatar
+				showQuantBadge={false}
+				size="size-6"
+			/>
 
-		<span class="truncate text-body-sm font-semibold text-muted-foreground/70">
-			{family.label}
-		</span>
+			<span class="truncate text-body-sm font-semibold text-muted-foreground/70">
+				{family.label}
+			</span>
 
-		<span class="text-caption text-muted-foreground">
-			{family.entries.length} model{family.entries.length === 1 ? '' : 's'}
-		</span>
-	</div>
+			<span class="text-caption text-muted-foreground">
+				{family.entries.length} models
+			</span>
+		</div>
+	{/if}
 {/snippet}
 
 {#snippet listItem({ depth, entry }: { depth: number; entry: ModelItem })}
-	<div style="padding-left: {depth * 16}px">{@render render(entry, !showOrgName)}</div>
+	<div style="padding-left: {depth * 16}px">{@render render(entry, dressOf(entry))}</div>
 {/snippet}
 
 {#snippet listRows(items: ModelItem[], prefix: string)}
-	{#if settingsStore.config[SETTINGS_KEYS.GROUP_MODELS_BY_FAMILY]}
+	{#if groupedByFamily}
 		<GroupedList
 			group={familyHeading}
 			groups={groupModelFamilies(items, (row) => row.option.model).map((family) => ({
@@ -177,7 +210,7 @@
 	{/if}
 {/snippet}
 
-{#snippet dictationBranch(item: ModelItem, hideOrgName: boolean)}
+{#snippet dictationBranch(item: ModelItem, dress: ModelRowDress)}
 	<!-- the model that transcribes for this conversation hangs off its model's row: it is there for
 	     the microphone rather than to chat with, and choosing it is asked about first -->
 	<div class="relative pl-5" data-slot="model-dictation-branch">
@@ -187,7 +220,8 @@
 		></span>
 
 		<ModelsSelectorOption
-			{hideOrgName}
+			baseOrgAvatar={dress.baseOrgAvatar}
+			hideOrgName={dress.hideOrgName}
 			isFav={modelsStore.favoriteModelIds.has(item.option.model)}
 			isHighlighted={false}
 			isSelected={false}
@@ -199,13 +233,14 @@
 	</div>
 {/snippet}
 
-{#snippet defaultOption(item: ModelItem, hideOrgName: boolean)}
+{#snippet defaultOption(item: ModelItem, dress: ModelRowDress)}
 	{@const { option } = item}
 	{@const isSelected = currentModel === option.model || activeId === option.id}
 	{@const isFav = modelsStore.favoriteModelIds.has(option.model)}
 
 	<ModelsSelectorOption
-		{hideOrgName}
+		baseOrgAvatar={dress.baseOrgAvatar}
+		hideOrgName={dress.hideOrgName}
 		{isFav}
 		isHighlighted={false}
 		{isSelected}
@@ -225,18 +260,18 @@
 		sticky
 	>
 		{#each loadedForChat as item (item.option.id)}
-			{@render render(item, !showOrgName)}
+			{@render render(item, dressOf(item))}
 
 			{#if item.option.model === currentModel && loadedForDictation.length > 0}
 				{#each loadedForDictation as child (child.option.id)}
-					{@render dictationBranch(child, !showOrgName)}
+					{@render dictationBranch(child, dressOf(child))}
 				{/each}
 			{/if}
 		{/each}
 
 		{#if loadedForDictation.length > 0 && !hasDictationParent}
 			{#each loadedForDictation as child (child.option.id)}
-				{@render dictationBranch(child, !showOrgName)}
+				{@render dictationBranch(child, dressOf(child))}
 			{/each}
 		{/if}
 	</ModelsSection>
@@ -246,7 +281,7 @@
 	<!-- Favorites come first; the sections below skip them -->
 	<ModelsSection label="Favorites" persistKey="favorites" revealChevronOnHover sticky>
 		{#each favorites as item (`fav-${item.option.id}`)}
-			{@render render(item, !showOrgName)}
+			{@render render(item, dressOf(item))}
 		{/each}
 	</ModelsSection>
 {/if}

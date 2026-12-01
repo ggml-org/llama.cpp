@@ -67,10 +67,12 @@
 	// a phone opens the picker in a drawer, a desktop keeps the anchored dropdown
 	let isMobile = $derived(deviceStore.isMobile);
 
-	// one setting for every model id in the selector: the trigger and the rows. A phone, where
-	// the selector is narrow, drops it too unless its own setting keeps it
+	// one setting for every model id in the selector: the trigger and the rows, and it asks for them
+	// always - left off, a model's org name shows only where it tells models apart, which the list
+	// decides row by row (ModelsSelectorList). A phone, where the selector is narrow, needs its own
+	// setting too
 	let showOrgName = $derived(
-		(settingsStore.config[SETTINGS_KEYS.SHOW_MODEL_ORG_NAME] ?? true) &&
+		(settingsStore.config[SETTINGS_KEYS.SHOW_MODEL_ORG_NAME] ?? false) &&
 			(!isMobile || settingsStore.config[SETTINGS_KEYS.SHOW_MODEL_ORG_NAME_ON_MOBILE] === true)
 	);
 	let isOffline = $derived(!!serverStore.error);

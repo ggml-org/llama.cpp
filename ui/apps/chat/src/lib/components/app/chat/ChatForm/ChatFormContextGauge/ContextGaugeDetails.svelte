@@ -1,6 +1,7 @@
 <script lang="ts">
 	import ContextGaugeDetailRow from './ContextGaugeDetailRow.svelte';
 	import { STATS_UNITS } from '#lib/constants/index.ts';
+	import { formatTokensPerSecond } from '#lib/utils/index.ts';
 
 	interface Props {
 		currentRead: number;
@@ -14,10 +15,13 @@
 		transientDetails: string[];
 		/** What the conversation has averaged at generating, over every turn it has taken. */
 		averageDecodeSpeed: number | null;
+		/** What it has averaged at reading prompts, over the same turns. */
+		averagePrefillSpeed: number | null;
 	}
 
 	let {
 		averageDecodeSpeed = null,
+		averagePrefillSpeed = null,
 		cumulativeCacheTotal,
 		cumulativeOutput,
 		cumulativeRead,
@@ -32,6 +36,17 @@
 	const hasCumulative = $derived(cumulativeRead > 0 || cumulativeOutput > 0);
 	const hasCurrent = $derived(currentRead > 0 || currentOutput > 0);
 </script>
+
+{#snippet speedRow(label: string, tokensPerSecond: number)}
+	<div class="flex justify-between">
+		<span class="text-muted-foreground">{label}</span>
+
+		<span class="font-mono font-medium">
+			{formatTokensPerSecond(tokensPerSecond)}
+			{STATS_UNITS.TOKENS_PER_SECOND}
+		</span>
+	</div>
+{/snippet}
 
 <div class="mt-3 border-t border-border/50 pt-4">
 	<p class="text-caption text-muted-foreground max-md:text-body-sm">Token usage details</p>
@@ -104,18 +119,17 @@
 			<div class="font-mono text-muted-foreground">{detail}</div>
 		{/each}
 
-		<!-- the run's own summary at the foot of the details: not one turn's speed but every token
-		     generated over every millisecond spent generating them -->
-		{#if averageDecodeSpeed !== null}
-			<div class="pt-1.5 mt-0.5 border-t border-border/30">
-				<div class="flex justify-between">
-					<span class="text-muted-foreground">Average decode speed</span>
+		<!-- the run's own summary at the foot of the details: not one turn's speed but every token of
+		     that phase over every millisecond the run spent on it -->
+		{#if averagePrefillSpeed !== null || averageDecodeSpeed !== null}
+			<div class="flex flex-col gap-1 pt-1.5 mt-0.5 border-t border-border/30">
+				{#if averagePrefillSpeed !== null}
+					{@render speedRow('Average prefill speed', averagePrefillSpeed)}
+				{/if}
 
-					<span class="font-mono font-medium">
-						{averageDecodeSpeed.toFixed(1)}
-						{STATS_UNITS.TOKENS_PER_SECOND}
-					</span>
-				</div>
+				{#if averageDecodeSpeed !== null}
+					{@render speedRow('Average decode speed', averageDecodeSpeed)}
+				{/if}
 			</div>
 		{/if}
 	</div>

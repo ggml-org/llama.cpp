@@ -115,6 +115,7 @@
 	{#if gauge.hasAnyUsage}
 		<ContextGaugeDetails
 			averageDecodeSpeed={gauge.averageTokensPerSecond}
+			averagePrefillSpeed={gauge.averagePrefillTokensPerSecond}
 			cumulativeCacheTotal={gauge.cumulativeCacheTotal}
 			cumulativeOutput={gauge.cumulativeOutput}
 			cumulativeRead={gauge.cumulativeRead}

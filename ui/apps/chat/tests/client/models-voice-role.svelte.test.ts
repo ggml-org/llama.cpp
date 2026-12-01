@@ -88,8 +88,9 @@ function branch(container: HTMLElement): HTMLElement | null {
 
 /** The conversation's own row, which the dictation model hangs under. */
 function chatRow(container: HTMLElement): HTMLElement | undefined {
-	return [...container.querySelectorAll<HTMLElement>('[role="option"]')].find((row) =>
-		row.querySelector(`[title="${CHAT.model}"]`)
+	// the row's own tooltip names the model in full, raw
+	return [...container.querySelectorAll<HTMLElement>('[role="option"]')].find(
+		(row) => row.getAttribute('title') === CHAT.model
 	);
 }
 
@@ -98,7 +99,7 @@ function roles(container: HTMLElement): Record<string, string | null> {
 	const out: Record<string, string | null> = {};
 
 	for (const row of container.querySelectorAll<HTMLElement>('[role="option"]')) {
-		const model = [CHAT, OMNI, ASR].find((entry) => row.querySelector(`[title="${entry.model}"]`));
+		const model = [CHAT, OMNI, ASR].find((entry) => row.getAttribute('title') === entry.model);
 
 		if (model)
 			out[model.model] =
@@ -111,7 +112,7 @@ function roles(container: HTMLElement): Record<string, string | null> {
 /** The microphone action of a model's row, null when the row has none. */
 function microphone(container: HTMLElement, model: string): HTMLElement | null {
 	for (const row of container.querySelectorAll<HTMLElement>('[role="option"]')) {
-		if (row.querySelector(`[title="${model}"]`)) {
+		if (row.getAttribute('title') === model) {
 			return row.querySelector<HTMLElement>('[data-slot="model-dictation-action"]');
 		}
 	}
@@ -211,9 +212,9 @@ describe('voice roles in the model picker', () => {
 		// it waits hidden until the pointer arrives: the link is what a press would undo, not what
 		// the row advertises
 		expect(mics).toHaveLength(2);
-		expect(mics[0].className).toContain('group-hover:hidden');
+		expect(mics[0].className).toContain('group-hover/mic:hidden');
 		expect(mics[1].classList.contains('hidden')).toBe(true);
-		expect(mics[1].className).toContain('group-hover:flex');
+		expect(mics[1].className).toContain('group-hover/mic:flex');
 	});
 
 	it('hangs a model kept only for dictation under the conversation\u2019s model', () => {
