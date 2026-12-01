@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <clocale>
 #include <exception>
 #include <mutex>
@@ -24,11 +25,16 @@
 
 #if defined(_WIN32)
 #include <windows.h>
+#else
+#include <fcntl.h>
+#include <unistd.h>
 #endif
 
 static std::function<void(int)> shutdown_handler;
 static std::atomic_flag is_terminating = ATOMIC_FLAG_INIT;
 
+#if defined(_WIN32)
+// the console control handler runs on its own thread, not in a signal context
 static inline void signal_handler(int signal) {
     if (is_terminating.test_and_set()) {
         // in case it hangs, we can force terminate the server by hitting Ctrl+C twice
@@ -39,6 +45,23 @@ static inline void signal_handler(int signal) {
 
     shutdown_handler(signal);
 }
+#else
+// shutdown_handler locks mutexes, so it must not run in the signal handler: a watcher thread runs it
+static int shutdown_pipe[2] = {-1, -1};
+
+static void signal_handler(int signal) {
+    const int saved_errno = errno;
+    if (is_terminating.test_and_set()) {
+        // in case it hangs, we can force terminate the server by hitting Ctrl+C twice
+        static const char msg[] = "Received second interrupt, terminating immediately.\n";
+        (void) !write(STDERR_FILENO, msg, sizeof(msg) - 1);
+        _exit(1);
+    }
+    const char sig = (char) signal;
+    (void) !write(shutdown_pipe[1], &sig, 1);
+    errno = saved_errno;
+}
+#endif
 
 // how the server is run; everything is on when it is the llama-server binary
 struct server_run_opts {
@@ -342,8 +365,37 @@ static bool server_setup_features(
     return true;
 }
 
-static void server_install_signal_handlers() {
+// stops the watcher thread, destroy it before the objects that shutdown_handler uses
+struct server_signal_watcher {
+    std::thread thread;
+
+    ~server_signal_watcher() {
+#if !defined(_WIN32)
+        if (thread.joinable()) {
+            const char sig = 0; // wake up the watcher without a shutdown
+            (void) !write(shutdown_pipe[1], &sig, 1);
+            thread.join();
+        }
+#endif
+    }
+};
+
+static void server_install_signal_handlers(server_signal_watcher & watcher) {
 #if defined (__unix__) || (defined (__APPLE__) && defined (__MACH__))
+    if (pipe(shutdown_pipe) != 0) {
+        SRV_ERR("%s", "failed to create the signal pipe\n");
+        return;
+    }
+    for (int fd : shutdown_pipe) {
+        fcntl(fd, F_SETFD, FD_CLOEXEC);
+    }
+    watcher.thread = std::thread([]() {
+        char sig = 0;
+        while (read(shutdown_pipe[0], &sig, 1) < 0 && errno == EINTR) {}
+        if (sig != 0) {
+            shutdown_handler(sig);
+        }
+    });
     struct sigaction sigint_action;
     sigint_action.sa_handler = signal_handler;
     sigemptyset (&sigint_action.sa_mask);
@@ -351,6 +403,7 @@ static void server_install_signal_handlers() {
     sigaction(SIGINT, &sigint_action, NULL);
     sigaction(SIGTERM, &sigint_action, NULL);
 #elif defined (_WIN32)
+    GGML_UNUSED(watcher);
     auto console_ctrl_handler = +[](DWORD ctrl_type) -> BOOL {
         return (ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT) ? (signal_handler(SIGINT), true) : false;
     };
@@ -611,8 +664,9 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
         return 1;
     }
 
+    server_signal_watcher signal_watcher;
     if (opts.install_signal_handlers) {
-        server_install_signal_handlers();
+        server_install_signal_handlers(signal_watcher);
     }
 
     server_connect connect_proc;
@@ -784,8 +838,9 @@ static int server_run_instance(common_params & params, server_role & role, commo
         ctx_server.terminate();
     };
 
+    server_signal_watcher signal_watcher;
     if (opts.install_signal_handlers) {
-        server_install_signal_handlers();
+        server_install_signal_handlers(signal_watcher);
     }
 
     server_connect connect_proc;
