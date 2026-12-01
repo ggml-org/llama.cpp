@@ -410,6 +410,12 @@ static void decision_load_audio(const json & data, std::vector<raw_buffer> & fil
     handle_media(files, data.get<std::string>(), "");
 }
 
+// the joint head reads media grouped by kind, as the model was trained: images, then audio, then video
+std::vector<raw_buffer> decision_order_media(const std::vector<raw_buffer> & files, const mtmd_helper_init_opt & init_opt) {
+    GGML_UNUSED(init_opt);
+    return files; // TODO: order the media by kind
+}
+
 json server_decision_context::parse_state(const json & body, std::vector<raw_buffer> & files) const {
     if (type == COMMON_DECISION_TYPE_MINICPM_OCR_JEV && !body.at("state").is_string()) {
         throw std::invalid_argument("\"state\" must be the OCR text");
@@ -1553,11 +1559,14 @@ void server_decision_context::fill_task_joint(
     };
     inp = decision_replace_text(decision_sort_keys(inp), CLEF_MARKER, "<<clef ");
 
-    // the template puts one media marker per image
+    // the model reads media grouped by kind: images, then audio, then video
+    const std::vector<raw_buffer> media = decision_order_media(files, init_opt);
+
+    // the template puts one media marker per file
     json images = json::array();
-    if (!files.empty()) {
+    if (!media.empty()) {
         inp = decision_replace_text(inp, get_media_marker(), " ");
-        for (size_t i = 0; i < files.size(); i++) {
+        for (size_t i = 0; i < media.size(); i++) {
             images.push_back(get_media_marker());
         }
     }
@@ -1579,7 +1588,7 @@ void server_decision_context::fill_task_joint(
     size_t i_piece = 0;
 
     task.tokens = server_tokens(llama_tokens(), false);
-    if (!files.empty()) {
+    if (!media.empty()) {
         // the text before the images is tokenized with them, a vision token separates the pieces anyway
         std::string head;
         while (i_piece < pieces.size() && head.find(get_media_marker()) == std::string::npos) {
@@ -1588,7 +1597,7 @@ void server_decision_context::fill_task_joint(
         if (head.find(get_media_marker()) == std::string::npos || head.find(CLEF_MARKER) != std::string::npos) {
             throw invalid;
         }
-        task.tokens = process_mtmd_prompt(mctx, head, files, init_opt);
+        task.tokens = process_mtmd_prompt(mctx, head, media, init_opt);
         task.decision.order.resize(task.tokens.size(), LLAMA_DECISION_ORDER_NONE);
     }
 

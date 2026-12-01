@@ -798,6 +798,61 @@ static void test_decision_depth(testing & t) {
     });
 }
 
+//
+// server_decision_context: the joint head reads media grouped by kind (images, then audio, then video)
+//
+
+static std::vector<uint8_t> make_wav_16khz(size_t n_samples) {
+    std::vector<uint8_t> b(44 + 2 * n_samples, 0);
+    const auto put32 = [&](size_t o, uint32_t v) { b[o] = v; b[o + 1] = v >> 8; b[o + 2] = v >> 16; b[o + 3] = v >> 24; };
+    const auto put16 = [&](size_t o, uint16_t v) { b[o] = v; b[o + 1] = v >> 8; };
+    memcpy(b.data(),      "RIFF", 4);
+    put32(4,  36 + (uint32_t) (2 * n_samples));
+    memcpy(b.data() +  8, "WAVEfmt ", 8);
+    put32(16, 16);             // fmt chunk size
+    put16(20, 1);              // PCM
+    put16(22, 1);              // channels
+    put32(24, 16000);          // sample rate
+    put32(28, 16000 * 2);      // byte rate
+    put16(32, 2);              // block align
+    put16(34, 16);             // bits per sample
+    memcpy(b.data() + 36, "data", 4);
+    put32(40, (uint32_t) (2 * n_samples));
+    return b;
+}
+
+static void test_decision_media_order(testing & t) {
+    const mtmd_helper_init_opt opt = mtmd_helper_init_opt_default();
+
+    const std::vector<uint8_t> png = { // a 1x1 grayscale PNG
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x00, 0x00, 0x00, 0x00, 0x3a, 0x7e, 0x9b,
+        0x55, 0x00, 0x00, 0x00, 0x0a, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x60, 0x00, 0x00, 0x00,
+        0x02, 0x00, 0x01, 0x48, 0xaf, 0xa4, 0x71, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae,
+        0x42, 0x60, 0x82,
+    };
+    const raw_buffer image   = png;
+    const raw_buffer audio_a = make_wav_16khz(16);
+    const raw_buffer audio_b = make_wav_16khz(32);
+
+    // the detector recognizes the buffers, so the test exercises the real grouping
+    mtmd_helper_media_meta meta;
+    t.assert_true("image detected", mtmd_helper_get_media_meta(image.data(),   image.size(),   opt, &meta) == 0 && meta.type == MTMD_HELPER_MEDIA_TYPE_IMAGE);
+    t.assert_true("audio detected", mtmd_helper_get_media_meta(audio_a.data(), audio_a.size(), opt, &meta) == 0 && meta.type == MTMD_HELPER_MEDIA_TYPE_AUDIO);
+
+    // images come first even when the request lists audio first
+    const std::vector<raw_buffer> grouped = decision_order_media({audio_a, image}, opt);
+    t.assert_equal("count", (size_t) 2, grouped.size());
+    t.assert_true("image first", grouped[0] == image);
+    t.assert_true("audio last",  grouped[1] == audio_a);
+
+    // the order within a kind is kept
+    const std::vector<raw_buffer> stable = decision_order_media({audio_b, image, audio_a}, opt);
+    t.assert_equal("stable count", (size_t) 3, stable.size());
+    t.assert_true("stable image first", stable[0] == image);
+    t.assert_true("stable audio order", stable[1] == audio_b && stable[2] == audio_a);
+}
+
 // DRY sequence breakers
 //
 
@@ -993,6 +1048,7 @@ int main(int argc, char ** argv) {
     t.test("decision_class_scores", test_decision_class_scores);
     t.test("decision_ocr_jev_validation", test_decision_ocr_jev_validation);
     t.test("decision_depth",  test_decision_depth);
+    t.test("decision_media_order", test_decision_media_order);
     t.test("glob_match",      test_glob_match);
     t.test("dry_sequence_breakers", test_dry_sequence_breakers);
     t.test("stop_strings",    test_stop_strings);
