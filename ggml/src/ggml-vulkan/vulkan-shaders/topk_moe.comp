@@ -6,6 +6,7 @@
 #extension GL_KHR_shader_subgroup_shuffle : enable
 
 #include "types.glsl"
+#include "utils.glsl"
 
 #define GATING_FUNC_SOFTMAX 0
 #define GATING_FUNC_SIGMOID 1
@@ -127,7 +128,7 @@ void main() {
         for (uint i = 0; i < n_experts; i += WARP_SIZE) {
             const uint expert = i + lane;
             const float val = probs[i / WARP_SIZE];
-            probs[i / WARP_SIZE] = (n_experts % WARP_SIZE == 0 || expert < n_experts) ? sqrt(val > 20.0f ? val : log(1.0f + exp(val))) : -INFINITY;
+            probs[i / WARP_SIZE] = (n_experts % WARP_SIZE == 0 || expert < n_experts) ? sqrt(val > 20.0f ? val : log1p(exp(val))) : -INFINITY;
         }
     }
 
