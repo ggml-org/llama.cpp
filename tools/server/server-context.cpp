@@ -4873,8 +4873,9 @@ private:
                     // a failing batch is retried in halves, so here the token at `off` is the one that cannot
                     // get a cell and no smaller batch can fit: make room by pausing a request
                     // TODO: should a request be paused before n_batch is halved down to 1?
-                    if (params_base.kv_unified && preempt_slot(off)) {
-                        return false; // retry, the paused request freed its cells
+                    // idle slots keep their cells until the next task, free them before pausing a running request
+                    if (params_base.kv_unified && (try_clear_idle_slots() || preempt_slot(off))) {
+                        return false; // retry, cells were freed
                     }
 
                     // TODO: try to terminate only the largest active slot/sequence and continue with the rest
