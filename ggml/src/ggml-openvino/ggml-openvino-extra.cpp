@@ -949,8 +949,8 @@ bool ggml_openvino_kv_4d_enabled() {
             return ggml_openvino_getenv_int("GGML_OPENVINO_ENABLE_KV_4D") > 0;
         }
         const char * build = ov::get_openvino_version().buildNumber;
-        int          major = 0;
-        int          minor = 0;
+        int major = 0;
+        int minor = 0;
         return build != nullptr && std::sscanf(build, "%d.%d", &major, &minor) == 2 &&
                (major > 2026 || (major == 2026 && minor >= 5));
     }();
