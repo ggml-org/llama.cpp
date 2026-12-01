@@ -542,8 +542,6 @@ value for_statement::execute_impl(context & ctx) const {
     }
 
     if (is_val<value_string>(iterable_val)) {
-        // jinja2 iterates a string one character at a time; string indexing here is byte-based,
-        // so this matches the existing subscript and slice semantics
         // FIXME: byte-based iteration splits UTF-8 codepoints in multibyte strings
         // iterable_val is rebound below, so hold an explicit reference to the source
         const value str_owner = iterable_val;
