@@ -1550,8 +1550,10 @@ int op_ssm_conv_f32(struct htp_ops_context * octx) {
     const size_t   src0_elem_size  = (src0->type == HTP_TYPE_F16) ? sizeof(__fp16) : sizeof(float);
     const size_t   dst_elem_size   = (dst->type  == HTP_TYPE_F16) ? sizeof(__fp16) : sizeof(float);
 
+    const bool token_major = (kparams->flags & HTP_SSM_CONV_FLAG_TOKEN_MAJOR) != 0;
+
     struct htp_ssm_conv_vtcm_layout L;
-    if (kparams->token_major) {
+    if (token_major) {
         const size_t x_elem_size = (src2->type == HTP_TYPE_F16) ? sizeof(__fp16) : sizeof(float);
         htp_ssm_conv_token_vtcm_layout_build(&L, d_inner_per_hvx, kparams->d_conv, kparams->n_t_tile,
                                              kparams->d_inner_tile, n_hvx, x_elem_size, dst_elem_size);
@@ -1564,9 +1566,9 @@ int op_ssm_conv_f32(struct htp_ops_context * octx) {
 
     const bool src0_f16   = (src0->type == HTP_TYPE_F16);
     const bool dst_f16    = (dst->type  == HTP_TYPE_F16);
-    const bool apply_silu = kparams->silu != 0;
+    const bool apply_silu = (kparams->flags & HTP_SSM_CONV_FLAG_SILU) != 0;
 
-    if (kparams->token_major) {
+    if (token_major) {
         const bool x_f16      = (src2->type == HTP_TYPE_F16);
         const bool dst_st_f16 = (dst_state && dst_state->type == HTP_TYPE_F16);
         const bool is_d4      = (kparams->d_conv == 4);
