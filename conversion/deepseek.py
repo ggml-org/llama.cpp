@@ -695,6 +695,9 @@ class DeepseekV4Model(TextModel):
         if self.mtp_only and (num_nextn_predict_layers := hparams.get("num_nextn_predict_layers", 0)) > 0:
             self.gguf_writer.add_nextn_predict_layers(num_nextn_predict_layers)
 
+    def _has_fp8_source_scale(self, name: str) -> bool:
+        return name.removesuffix(".weight") + ".scale" in self.model_tensors or super()._has_fp8_source_scale(name)
+
     def dequant_model(self):
         fp8_dtypes = self._float8_dtypes()
         tensors_to_remove: list[str] = []
