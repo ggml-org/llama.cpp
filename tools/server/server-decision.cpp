@@ -412,8 +412,32 @@ static void decision_load_audio(const json & data, std::vector<raw_buffer> & fil
 
 // the joint head reads media grouped by kind, as the model was trained: images, then audio, then video
 std::vector<raw_buffer> decision_order_media(const std::vector<raw_buffer> & files, const mtmd_helper_init_opt & init_opt) {
-    GGML_UNUSED(init_opt);
-    return files; // TODO: order the media by kind
+    auto rank_of = [&](const raw_buffer & file) -> int {
+        mtmd_helper_media_meta meta;
+        if (mtmd_helper_get_media_meta(file.data(), file.size(), init_opt, &meta) == 0) {
+            switch (meta.type) {
+                case MTMD_HELPER_MEDIA_TYPE_IMAGE: return 0;
+                case MTMD_HELPER_MEDIA_TYPE_AUDIO: return 1;
+                case MTMD_HELPER_MEDIA_TYPE_VIDEO: return 2;
+                default:                           break;
+            }
+        }
+        return 3; // mtmd reports the error when the prompt is tokenized
+    };
+
+    std::vector<std::pair<int, const raw_buffer *>> ranked;
+    ranked.reserve(files.size());
+    for (const auto & file : files) {
+        ranked.emplace_back(rank_of(file), &file);
+    }
+    std::stable_sort(ranked.begin(), ranked.end(), [](const auto & a, const auto & b) { return a.first < b.first; });
+
+    std::vector<raw_buffer> out;
+    out.reserve(files.size());
+    for (const auto & entry : ranked) {
+        out.push_back(*entry.second);
+    }
+    return out;
 }
 
 json server_decision_context::parse_state(const json & body, std::vector<raw_buffer> & files) const {
