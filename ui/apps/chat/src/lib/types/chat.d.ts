@@ -1,4 +1,4 @@
-import type { ApiChatCompletionToolCall } from './api';
+import type { ApiChatCompletionToolCall, ApiChatMessageData } from './api';
 import type { DatabaseMessage, DatabaseMessageExtra } from './database';
 import type {
 	AttachmentAction,
@@ -180,6 +180,13 @@ export interface ChatStreamCallbacks {
 	onFlowComplete?: (timings?: ChatMessageTimings) => void;
 	onError?: (error: Error) => void;
 	onTurnComplete?: (intermediateTimings: ChatMessageTimings) => void;
+	/**
+	 * Before each step of the run, with the last request's timings: resolve the messages the step
+	 * sends instead, e.g. once the conversation was compacted, or nothing to send them as they are.
+	 */
+	prepareTurn?: (
+		lastTimings: ChatMessageTimings | undefined
+	) => Promise<ApiChatMessageData[] | undefined>;
 }
 
 /**

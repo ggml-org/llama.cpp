@@ -20,6 +20,7 @@ import type {
 	ChatMessageTimings,
 	DatabaseMessage
 } from '#lib/types/index.ts';
+import { percentOfContext } from '#lib/utils/index.ts';
 
 interface LiveStats {
 	freshTokens: number;
@@ -208,11 +209,7 @@ class ContextStatsStore {
 		this.contextTotal !== null ? this.contextTotal - this.contextUsed : null
 	);
 
-	contextPercent = $derived.by(() => {
-		if (this.contextTotal === null || this.contextTotal <= 0) return null;
-
-		return Math.round((this.contextUsed / this.contextTotal) * 100);
-	});
+	contextPercent = $derived(percentOfContext(this.contextUsed, this.contextTotal));
 
 	cumulativeCacheTotal = $derived(this.cumulative.cacheTotal);
 

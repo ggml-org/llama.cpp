@@ -11,6 +11,8 @@
  */
 
 import {
+	ContextOverflowError,
+	type ContextOverflowInfo,
 	createHarness,
 	type InferenceClient,
 	type InferenceEvent,
@@ -20,7 +22,12 @@ import {
 	type ToolContext,
 	type ToolResult
 } from '@ggml-org/llama-harness';
-import { DEFAULT_AGENTIC_CONFIG, NEWLINE, SETTINGS_KEYS } from '#lib/constants/index.ts';
+import {
+	COMPACTION,
+	DEFAULT_AGENTIC_CONFIG,
+	NEWLINE,
+	SETTINGS_KEYS
+} from '#lib/constants/index.ts';
 import {
 	AUDIO_MIME_TO_EXTENSION,
 	DATA_URI_BASE64_REGEX,
@@ -77,10 +84,28 @@ import {
 	executeBrowserInfoTool,
 	executeGetDatetimeTool,
 	isAbortError,
-	throwIfAborted
+	throwIfAborted,
+	timingsTokens
 } from '#lib/utils/index.ts';
 import { toolResultMediaParts } from '#lib/utils/media-content-parts.ts';
 import { SvelteMap } from 'svelte/reactivity';
+
+/** A server error about the context's size, as the harness's overflow error a run recovers from. */
+function asContextOverflow(error: unknown): unknown {
+	const contextInfo = (error as { contextInfo?: ContextOverflowInfo } | null)?.contextInfo;
+
+	return contextInfo ? new ContextOverflowError((error as Error).message, contextInfo) : error;
+}
+
+/**
+ * Whether a response's timings show it filled the context of `model`, the run's, or else the active
+ * conversation's: the server stops one token short of it.
+ */
+function fillsContext(timings: ChatMessageTimings | undefined, model?: string): boolean {
+	const contextTotal = model ? modelsStore.contextSizeOf(model) : modelsStore.activeContextSize;
+
+	return !!timings && contextTotal !== null && timingsTokens(timings) + 1 >= contextTotal;
+}
 
 function createDefaultSession(): AgenticSession {
 	return {
@@ -534,6 +559,7 @@ class AgenticStore {
 			onTimings,
 			onToolCallsStreaming,
 			onTurnComplete,
+			prepareTurn,
 			updateToolResultMessage
 		} = callbacks;
 		// the task's wall time, waits included, is stamped on every timings the run reports
@@ -547,6 +573,10 @@ class AgenticStore {
 		}));
 		// result messages of streaming tools, created while the tool runs, by tool call id
 		const streamedResults = new SvelteMap<string, { content: string; messageId: string }>();
+
+		// what the last request read and wrote, to measure the context before the next one
+		let lastTimings: ChatMessageTimings | undefined;
+
 		const events = harness.run(toAgenticMessages(messages) as Message[], harnessTools, signal, {
 			interrupted: () => this.gates.hasPendingSteeringMessage(conversationId),
 			maxTurns: agenticConfig.maxTurns,
@@ -558,6 +588,11 @@ class AgenticStore {
 				await new Promise((r) => setTimeout(r, 0));
 
 				return shouldContinue;
+			},
+			prepareTurn: async () => {
+				const prepared = await prepareTurn?.(lastTimings);
+
+				return prepared && (toAgenticMessages(prepared) as Message[]);
 			}
 		});
 
@@ -614,6 +649,8 @@ class AgenticStore {
 
 				case HarnessEventType.TIMINGS:
 					onTimings?.(event.timings, event.progress);
+
+					if (event.timings) lastTimings = event.timings;
 
 					// completed turns + in-flight turn live counts
 					if (event.llm) this.updateSession(conversationId, { liveLlm: event.llm });
@@ -708,6 +745,10 @@ class AgenticStore {
 
 				case HarnessEventType.DONE:
 					onFlowComplete?.(withTotalTime(event.timings, startedAt));
+
+					// the output limit cut a tool call short, so it never ran: say so rather than end quietly
+					if (event.reason === COMPACTION.FINISH_CUT && lastStreamingToolCallName)
+						throw new Error(COMPACTION.TOOL_CALL_CUT_ERROR);
 
 					break;
 
@@ -861,14 +902,27 @@ class AgenticStore {
 			stream: ({ messages, signal, tools }) => {
 				const events = createAsyncQueue<InferenceEvent>();
 
+				// a response the server stopped at the end of the context did not fit: no answer
+				let reachedContextEnd = false;
+
 				ChatService.sendMessage(
 					messages as ApiChatMessageData[],
 					{
 						...options,
 						onChunk: (chunk: string) =>
 							events.push({ delta: chunk, type: InferenceEventType.TEXT }),
-						onComplete: () => {
-							/* Completion handled after sendMessage resolves */
+						onComplete: (
+							_content: string,
+							_reasoning?: string,
+							timings?: ChatMessageTimings,
+							_toolCalls?: string,
+							finishReason?: string
+						) => {
+							if (!finishReason) return;
+
+							events.push({ reason: finishReason, type: InferenceEventType.FINISH });
+							reachedContextEnd =
+								finishReason === COMPACTION.FINISH_CUT && fillsContext(timings, options.model);
 						},
 						onCompletionId: (id: string) =>
 							events.push({ id, type: InferenceEventType.COMPLETION_ID }),
@@ -896,8 +950,11 @@ class AgenticStore {
 					conversationId,
 					signal
 				).then(
-					() => events.close(),
-					(error: unknown) => events.fail(error)
+					() =>
+						reachedContextEnd
+							? events.fail(new ContextOverflowError(COMPACTION.CONTEXT_END_ERROR))
+							: events.close(),
+					(error: unknown) => events.fail(asContextOverflow(error))
 				);
 
 				return events;

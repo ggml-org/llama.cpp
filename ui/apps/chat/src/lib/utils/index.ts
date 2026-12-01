@@ -392,9 +392,17 @@ export { getChatCommands } from './chat-commands';
 export {
 	canCompactMessages,
 	compactionCut,
+	compactionThreshold,
 	compactionTokensBefore,
+	contextTokensOf,
+	estimateTokens,
+	keptSteps,
 	lastContextBearingMessage,
-	sliceAtLastCompaction
+	overflowKeptSteps,
+	percentOfContext,
+	shouldAutoCompact,
+	sliceAtLastCompaction,
+	timingsTokens
 } from './compaction';
 
 // Sandbox tool definition

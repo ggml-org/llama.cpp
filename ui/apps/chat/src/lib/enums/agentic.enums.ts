@@ -69,6 +69,7 @@ type AssertTrue<T extends true> = T;
  */
 export enum InferenceEventType {
 	COMPLETION_ID = 'completion_id',
+	FINISH = 'finish',
 	MODEL = 'model',
 	REASONING = 'reasoning',
 	TEXT = 'text',
