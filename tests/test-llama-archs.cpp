@@ -249,7 +249,8 @@ struct kv_writer {
     }
 };
 
-static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const uint32_t n_layer_min = 0) {
+static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const uint32_t n_layer_min = 0,
+        bool expert_scales = false) {
     gguf_context_ptr ret(gguf_init_empty());
     kv_writer ms(arch, ret.get());
     const uint32_t n_ctx = 256;
@@ -938,6 +939,15 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         ggml_format_name(&t, "convnext.%" PRIu32 ".dw.weight", il);
         gguf_add_tensor(ms.gguf_ctx, &t);
     }
+    if (expert_scales) {
+        ggml_context_ptr ctx(ggml_init({ 3*ggml_tensor_overhead(), nullptr, true }));
+        auto * gate = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 2);
+        auto * up   = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, n_ff, 2);
+        auto * down = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 1);
+        gguf_add_tensor(ret.get(), ggml_set_name(gate, "blk.0.ffn_gate_exps.scale"));
+        gguf_add_tensor(ret.get(), ggml_set_name(up,   "blk.0.ffn_up_exps.scale"));
+        gguf_add_tensor(ret.get(), ggml_set_name(down, "blk.0.ffn_down_exps.scale"));
+    }
     return ret;
 }
 
@@ -954,7 +964,7 @@ static llama_model_ptr get_model(
         struct gguf_context * gguf_ctx, FILE * file, const size_t seed, const float stdev,
         const std::vector<ggml_backend_dev_t> & devs,
         const llama_split_mode split_mode = LLAMA_SPLIT_MODE_LAYER,
-        const llama_model_tensor_buft_override * tensor_buft_overrides = nullptr) {
+        const llama_model_tensor_buft_override * tensor_buft_overrides = nullptr, bool no_alloc = false) {
     GGML_ASSERT((gguf_ctx == nullptr) != (file == nullptr));
     llama_model_params model_params = llama_model_default_params();
     model_params.progress_callback = silent_model_load_progress;
@@ -963,6 +973,16 @@ static llama_model_ptr get_model(
     model_params.devices = devs_copy.data();
     model_params.split_mode = split_mode;
     model_params.tensor_buft_overrides = tensor_buft_overrides;
+    model_params.no_alloc = no_alloc;
+    std::vector<float> split;
+    if (split_mode == LLAMA_SPLIT_MODE_TENSOR && devs.size() > 1 &&
+            std::all_of(devs.begin(), devs.end(), [&](ggml_backend_dev_t dev) { return dev == devs.front(); })) {
+        split.resize(llama_max_devices());
+        for (size_t i = 0; i < devs.size(); ++i) {
+            split[i] = i + 1;
+        }
+        model_params.tensor_split = split.data();
+    }
 
     tensor_data_params tensor_params = { seed, stdev };
     llama_model_ptr model(gguf_ctx != nullptr ?
@@ -978,8 +998,9 @@ static std::pair<llama_model_ptr, llama_context_ptr> get_model_and_ctx(
         struct gguf_context * gguf_ctx, FILE * file, const size_t seed, const float stdev,
         const std::vector<ggml_backend_dev_t> & devs,
         const llama_split_mode split_mode = LLAMA_SPLIT_MODE_LAYER, bool encode = false,
-        const llama_model_tensor_buft_override * tensor_buft_overrides = nullptr, const size_t moe_cache_size = 0) {
-    llama_model_ptr model = get_model(gguf_ctx, file, seed, stdev, devs, split_mode, tensor_buft_overrides);
+        const llama_model_tensor_buft_override * tensor_buft_overrides = nullptr, const size_t moe_cache_size = 0,
+        const float cpu_share = 0.0f, bool no_alloc = false) {
+    llama_model_ptr model = get_model(gguf_ctx, file, seed, stdev, devs, split_mode, tensor_buft_overrides, no_alloc);
 
     llama_context_params ctx_params = llama_context_default_params();
     ctx_params.n_ctx = 0;
@@ -991,6 +1012,7 @@ static std::pair<llama_model_ptr, llama_context_ptr> get_model_and_ctx(
     if (moe_cache_size > 0) {
         // the MoE cache is only used for small ubatches
         ctx_params.moe_cache_size = moe_cache_size;
+        ctx_params.moe_cache_cpu_share = cpu_share;
         ctx_params.n_ubatch = 2;
     }
 
@@ -1456,6 +1478,16 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
         if (target_backend == nullptr) {
             dev_configs.emplace_back(devices_meta, "Meta", LLAMA_SPLIT_MODE_TENSOR);
         }
+        if (target_backend != nullptr && strcmp(target_backend, "CPU") == 0) {
+            auto * cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+            for (size_t ranks : { 1, 2, 3 }) {
+                dev_configs.emplace_back(std::vector<ggml_backend_dev_t>(ranks, cpu),
+                    "MoE cache TP " + std::to_string(ranks), LLAMA_SPLIT_MODE_TENSOR, true, 16*1024*1024);
+            }
+            dev_configs.emplace_back(std::vector<ggml_backend_dev_t>{cpu, cpu},
+                "TP resident experts", LLAMA_SPLIT_MODE_TENSOR, false, 16*1024*1024);
+            max_device_label_length = std::max(max_device_label_length, dev_configs.back().label.length());
+        }
 
         // the ops that use the experts are offloaded to the first device and the scheduler copies the used experts
         if (!devices_meta.empty()) {
@@ -1522,14 +1554,19 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                 continue;
             }
             const std::string config_name = moe ? "MoE" : "Dense";
-            gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, moe);
+            gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, moe, 0,
+                target_backend != nullptr && strcmp(target_backend, "CPU") == 0 && arch == LLM_ARCH_QWEN3MOE);
             if (arch == LLM_ARCH_BAILINGMOE3) {
                 GGML_ASSERT(gguf_remove_key(gguf_ctx.get(), "bailingmoe3.kda.safe_gate") >= 0);
             }
             std::pair<llama_model_ptr, llama_context_ptr> model_and_ctx_cpu;
             std::vector<float> logits_cpu;
             for (device_config & dc : dev_configs) {
-                if (dc.host_experts && (!moe || !host_experts_test(arch))) {
+                const bool cache_tp = dc.split_mode == LLAMA_SPLIT_MODE_TENSOR && dc.moe_cache_size > 0;
+                if (cache_tp && (!moe || (arch != LLM_ARCH_QWEN3MOE && arch != LLM_ARCH_GEMMA4))) {
+                    continue;
+                }
+                if (dc.host_experts && !cache_tp && (!moe || !host_experts_test(arch))) {
                     continue;
                 }
                 const llama_model_tensor_buft_override * overrides = dc.host_experts ? host_experts_overrides : nullptr;
@@ -1556,7 +1593,30 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                     }
                     if (dc.split_mode != LLAMA_SPLIT_MODE_TENSOR || llama_arch_supports_sm_tensor(arch)) {
                         test_executed = true;
-                        model_and_ctx_dev = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, stdev, dc.devs, dc.split_mode, encode, overrides, dc.moe_cache_size);
+                        const float cpu_share = cache_tp && arch == LLM_ARCH_GEMMA4 ? 0.75f : 0.0f;
+                        model_and_ctx_dev = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, stdev, dc.devs, dc.split_mode, encode,
+                                overrides, dc.moe_cache_size, cpu_share);
+                        if (cache_tp && dc.host_experts) {
+                            auto meta_size = [](const llama_context * ctx) {
+                                for (const auto & [buft, mb] : llama_get_memory_breakdown(ctx)) {
+                                    auto * dev = ggml_backend_buft_get_device(buft);
+                                    if (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_META) {
+                                        return mb.context;
+                                    }
+                                }
+                                return size_t(0);
+                            };
+                            const auto uncached = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, stdev, dc.devs, dc.split_mode, encode, overrides);
+                            const auto projected = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, stdev, dc.devs, dc.split_mode, encode,
+                                overrides, dc.moe_cache_size, cpu_share, true);
+                            const auto projected_uncached = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, stdev, dc.devs, dc.split_mode, encode,
+                                overrides, 0, 0.0f, true);
+                            const size_t actual = meta_size(model_and_ctx_dev.second.get()) - meta_size(uncached.second.get());
+                            const size_t planned = meta_size(projected.second.get()) - meta_size(projected_uncached.second.get());
+                            if (!actual || actual != planned || actual > dc.moe_cache_size) {
+                                throw std::runtime_error("MoE cache memory projection differs from allocation");
+                            }
+                        }
                         logits_dev = get_logits(model_and_ctx_dev.first.get(), model_and_ctx_dev.second.get(), tokens, encode);
                         const double nmse_val = nmse(logits_cpu, logits_dev);
                         snprintf(nmse_str, sizeof(nmse_str), "(%.2e)", nmse_val);

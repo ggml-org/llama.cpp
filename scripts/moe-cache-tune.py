@@ -5,6 +5,7 @@
 # routing through a copy of the cache logic (src/llama-moe-cache.cpp) to predict other sizes and shares.
 
 import argparse
+from bisect import bisect_right
 import json
 import logging
 import math
@@ -55,13 +56,15 @@ class Group:
     dev_host_bytes: int
     alignment: int
     nb2: list
+    alloc_sizes: list
     expert_bytes: int
 
 
 def read_trace(path):
     with open(path, "rb") as f:
         data = f.read()
-    if data[:4] != b"MCT1":
+    magic = data[:4]
+    if magic not in (b"MCT1", b"MCT2"):
         sys.exit(f"{path}: not a MoE cache trace")
     pos = 4
 
@@ -78,10 +81,19 @@ def read_trace(path):
         _, g.n_expert, n_layers = take("3I")
         g.layers = list(take(f"{n_layers}I"))
         g.split, g.split_sum = take("2d")
-        g.host_bytes, g.dev_host_bytes, g.alignment = take("3Q")
-        (n_tensors,) = take("I")
-        g.nb2 = list(take(f"{n_tensors}Q"))
-        g.expert_bytes = sum(g.nb2)
+        g.host_bytes, g.dev_host_bytes = take("2Q")
+        if magic == b"MCT1":
+            g.alignment, = take("Q")
+            (n_tensors,) = take("I")
+            g.nb2 = list(take(f"{n_tensors}Q"))
+            g.expert_bytes = sum(g.nb2)
+            g.alloc_sizes = []
+        else:
+            g.alloc_sizes = []
+            for _ in range(2):
+                (n_sizes,) = take("I")
+                g.alloc_sizes.append(take(f"{n_sizes}Q"))
+            g.expert_bytes = g.host_bytes // (len(g.layers) * g.n_expert)
         groups.append(g)
 
     records = []
@@ -112,6 +124,10 @@ def n_slots_of(g, size_mib, n_zero, n_expert_used):
     def alloc(n):
         return sum(pad(nb2 * (n + n_zero + 1), g.alignment) for nb2 in g.nb2)
 
+    if g.alloc_sizes:
+        sizes = g.alloc_sizes[int(n_zero != 0)]
+        return max(0, bisect_right(sizes, budget) - 1) if len(sizes) > n_expert_used and sizes[n_expert_used] <= budget else 0
+
     if alloc(0) > budget:
         return 0
     lo, hi = 0, len(g.layers) * g.n_expert
@@ -125,12 +141,16 @@ def n_slots_of(g, size_mib, n_zero, n_expert_used):
 
 
 def full_mib(trace, share):
-    """smallest cache that holds all experts"""
+    """Smallest cache that holds all slots allowed by the device set."""
     _, n_expert_used, groups, _ = trace
     n_zero = min(n_expert_used, 64) if f32(share) > 0.0 else 0
     res = 0.0
     for g in groups:
-        alloc = sum(pad(nb2 * (len(g.layers) * g.n_expert + n_zero + 1), g.alignment) for nb2 in g.nb2)
+        if g.alloc_sizes:
+            sizes = g.alloc_sizes[int(n_zero != 0)]
+            alloc = sizes[-1] if len(sizes) > n_expert_used else 0
+        else:
+            alloc = sum(pad(nb2 * (len(g.layers) * g.n_expert + n_zero + 1), g.alignment) for nb2 in g.nb2)
         res = max(res, alloc / (g.split / g.split_sum * g.host_bytes / g.dev_host_bytes))
     return math.ceil(res / 2**20) + 1
 
