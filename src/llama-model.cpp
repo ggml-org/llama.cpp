@@ -2861,6 +2861,20 @@ ggml_backend_dev_t llama_model::dev_layer(int il) const {
     return pimpl->dev_layer.at(il).dev;
 }
 
+ggml_backend_dev_t llama_model::dev_layer_attn(int il) const {
+    if (il >= 0 && (size_t) il < layers.size()) {
+        const auto & layer = layers[il];
+        for (const ggml_tensor * t : { layer.wk, layer.wv, layer.wqkv, layer.wkv_a_mqa, layer.wkv, layer.wq, layer.wo }) {
+            if (t && t->buffer) {
+                if (ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(t->buffer))) {
+                    return dev;
+                }
+            }
+        }
+    }
+    return dev_layer(il);
+}
+
 ggml_backend_dev_t llama_model::dev_output() const {
     return pimpl->dev_output.dev;
 }
