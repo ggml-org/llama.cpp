@@ -4,6 +4,8 @@
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 
+#include "utils.glsl"
+
 // Mamba-2 selective scan over several tokens (fp32). A workgroup computes ROWS
 // rows of one head, and the LPR lanes of a row group keep the state of R rows
 // in registers. Chunks of T tokens are staged in shared memory, and the sums
@@ -51,7 +53,7 @@ shared float sh_x[2][T][ROWS];      // x * dt
 shared float sh_da[2][T];           // exp(dt * A)
 
 float softplus(float v) {
-    return v <= 20.0 ? log(1.0 + exp(v)) : v;
+    return v <= 20.0 ? log1p(exp(v)) : v;
 }
 
 // The next chunk's inputs.

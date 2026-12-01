@@ -10,6 +10,8 @@
 #extension GL_KHR_cooperative_matrix : require
 #extension GL_NV_cooperative_matrix2 : require
 
+#include "utils.glsl"
+
 // Mamba-2 selective scan in chunks of T tokens (SSD form). A workgroup computes
 // ROWS rows of one head, with the state S in an accumulator. Per chunk, with cs
 // the cumulative sum of dt * A:
@@ -72,7 +74,7 @@ shared float sh_ecs[T];                     // exp(cs_t)
 #define COL  gl_CooperativeMatrixLayoutColumnMajor
 
 float softplus(float v) {
-    return v <= 20.0 ? log(1.0 + exp(v)) : v;
+    return v <= 20.0 ? log1p(exp(v)) : v;
 }
 
 float DecayMask(const in uint32_t r, const in uint32_t c, const in float cb) {

@@ -7,6 +7,7 @@
 #endif
 
 #include "types.glsl"
+#include "utils.glsl"
 
 layout(constant_id = 0) const uint BLOCK_SIZE = 128;
 layout(constant_id = 1) const uint SUBGROUP_SIZE = 32;
@@ -42,7 +43,7 @@ layout(push_constant) uniform PushConstants {
 
 float softplus(float x) {
     if (x <= 20.0) {
-        return log(1.0 + exp(x));
+        return log1p(exp(x));
     } else {
         return x;
     }
