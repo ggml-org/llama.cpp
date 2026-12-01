@@ -1004,60 +1004,64 @@
 	<ChatFormToolsPopover bind:open={isToolsPanelOpen} anchor={cardEl} />
 
 	<!-- The chips sit under the card. On a new chat, where the page centres the form, they
-	     hang below it and take no room: the card stays where it is as they come and go -->
-	<div
-		class="flex flex-wrap items-center gap-x-1 self-start md:group-data-[chat-form-lifted]/chat-form-host:absolute md:group-data-[chat-form-lifted]/chat-form-host:top-full"
-	>
-		{#if showWorkingDirectory}
-			<!-- opened from the chip, the + menu, a phone chat's header or `/cwd` -->
-			<ChatFormCurrentWorkingDirectory
-				bind:query={pickers.workingDirectoryQuery}
-				bind:this={workingDirectoryRef}
-				anchor={cardEl}
-				class="self-start"
-				directory={cwd}
-				{disabled}
-				inline={pickers.isWorkingDirectoryInline}
-				isOpen={pickers.isWorkingDirectoryPickerOpen}
-				onChange={handleWorkingDirectoryChange}
-				onClose={pickers.handleWorkingDirectoryClose}
-				onOpen={pickers.handleWorkingDirectoryOpen}
-				showChip={showWorkingDirectoryChip}
-			/>
-		{/if}
-
-		{#if systemMessageChip}
-			<ChatFormSystemMessageChip content={systemMessageChip} {disabled} />
-		{/if}
-
-		{#if showBackgroundTasks}
-			<ChatFormBackgroundTasks />
-		{/if}
-
-		<!-- across from the folder: the model and its context -->
-		<div class="ml-auto flex items-center gap-0.5">
-			{#if isModelSelectorShown}
-				<!-- the reasoning effort sits in the model picker, under the models -->
-				<div class="mt-1.5 flex">
-					<ModelsSelector
-						bind:this={modelSelectorRef}
-						{disabled}
-						forceForegroundText
-						showReasoning
-						useGlobalSelection
-					/>
-				</div>
+	     hang below it and take no room: the card stays where it is as they come and go. Writing a
+	     system message is about that message alone, so the folder, the model and its context step
+	     out with it -->
+	{#if !systemMode}
+		<div
+			class="flex w-full flex-wrap items-center gap-x-1 px-1 md:group-data-[chat-form-lifted]/chat-form-host:absolute md:group-data-[chat-form-lifted]/chat-form-host:top-full"
+		>
+			{#if showWorkingDirectory}
+				<!-- opened from the chip, the + menu, a phone chat's header or `/cwd` -->
+				<ChatFormCurrentWorkingDirectory
+					bind:query={pickers.workingDirectoryQuery}
+					bind:this={workingDirectoryRef}
+					anchor={cardEl}
+					class="self-start"
+					directory={cwd}
+					{disabled}
+					inline={pickers.isWorkingDirectoryInline}
+					isOpen={pickers.isWorkingDirectoryPickerOpen}
+					onChange={handleWorkingDirectoryChange}
+					onClose={pickers.handleWorkingDirectoryClose}
+					onOpen={pickers.handleWorkingDirectoryOpen}
+					showChip={showWorkingDirectoryChip}
+				/>
 			{/if}
 
-			<!-- right of the model: its spinner while it loads, how full the context is once it
-			     has (empty on a new chat), nothing while it is not loaded -->
-			{#if !deviceStore.isMobile}
-				{#if contextStatsStore.isActiveModelLoading || contextStatsStore.isActiveModelLoaded}
-					<ChatFormContextGauge class="mt-1.5" />
+			{#if systemMessageChip}
+				<ChatFormSystemMessageChip content={systemMessageChip} {disabled} />
+			{/if}
+
+			{#if showBackgroundTasks}
+				<ChatFormBackgroundTasks />
+			{/if}
+
+			<!-- across from the folder: the model and its context -->
+			<div class="ml-auto flex items-center gap-0.5">
+				{#if isModelSelectorShown}
+					<!-- the reasoning effort sits in the model picker, under the models -->
+					<div class="mt-1.5 flex">
+						<ModelsSelector
+							bind:this={modelSelectorRef}
+							{disabled}
+							forceForegroundText
+							showReasoning
+							useGlobalSelection
+						/>
+					</div>
 				{/if}
-			{/if}
+
+				<!-- right of the model: its spinner while it loads, how full the context is once it
+				     has (empty on a new chat), nothing while it is not loaded -->
+				{#if !deviceStore.isMobile}
+					{#if contextStatsStore.isActiveModelLoading || contextStatsStore.isActiveModelLoaded}
+						<ChatFormContextGauge class="mt-1.5" />
+					{/if}
+				{/if}
+			</div>
 		</div>
-	</div>
+	{/if}
 </form>
 
 <DialogMcpResourcesBrowser
