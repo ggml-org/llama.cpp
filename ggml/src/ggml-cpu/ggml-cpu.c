@@ -1450,8 +1450,28 @@ UseGgmlGemm2:;
     }
 
     // The number of elements in each chunk
-    const int64_t dr0 = (nr0 + nchunk0 - 1) / nchunk0;
+    int64_t dr0 = (nr0 + nchunk0 - 1) / nchunk0;
     const int64_t dr1 = (nr1 + nchunk1 - 1) / nchunk1;
+
+    // A single src1 row turns this op into a plain streaming read of src0: every
+    // src0 row costs the same, and the op is bound by how much of the weights a
+    // thread can keep in flight. The default 64-row chunks make each thread jump
+    // to an unrelated address every dr0*nb01 bytes (69 KB for a Q8_0 1024-wide
+    // row), which restarts the hardware prefetch stream and leaves the memory bus
+    // idle; measured on a Ryzen 9800X3D that costs ~25% of the attainable DRAM
+    // bandwidth at 2 threads, and the penalty vanishes once the bus is saturated
+    // at 8 threads. When the op is small enough that per-thread runs would still
+    // be short, hand each thread one contiguous run of rows instead. This makes no
+    // assumption about nth beyond "one run each", and is skipped when the chunk
+    // already spans several MB (nothing to gain, keep the dynamic balancing).
+    if (nr1 == 1 && nth > 1 && nchunk0 > nth) {
+        const size_t chunk_bytes = (size_t) dr0 * (size_t) nb01;
+        if (chunk_bytes < (size_t) 4 << 20) {
+            nchunk0 = nth;
+            nchunk1 = 1;
+            dr0 = (nr0 + nchunk0 - 1) / nchunk0;
+        }
+    }
 
     // The first chunk comes from our thread_id, the rest will get auto-assigned.
     int current_chunk = ith;
