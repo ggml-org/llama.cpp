@@ -297,7 +297,7 @@ template.def<@ggml.mul_mat_f32_f32_decode.body> device @ggml_mul_mat_f32_f32_dec
   template.return
 }
 
-template.def<@ggml.mul_mat_f32_f32_decode.planes_body> device @ggml_mul_mat_f32_f32_decode_planes_body(%weight_format: index, %publish_output: i1, %token_count: index, %token0: index, %pair: index, %input_size: index, %output_size: index, %input: buffer, %weight: buffer, %output: buffer, %aux0: buffer, %aux1: buffer, %aux2: buffer, %aux3: buffer) {
+template.def<@ggml.mul_mat_f32_f32_decode.planes_body> device @ggml_mul_mat_f32_f32_decode_planes_body(%weight_format: index, %publish_output: i1, %token_count: index, %token0: index, %group: index, %input_size: index, %output_size: index, %input: buffer, %weight: buffer, %output: buffer, %aux0: buffer, %aux1: buffer, %aux2: buffer, %aux3: buffer) {
   %bounded_token_count = index.assume %token_count [range(%token_count, 1, 2048)] : index
   %bounded_input_size = index.assume %input_size [range(%input_size, 4, 32768), multiple_of(%input_size, 4)] : index
   %bounded_output_size = index.assume %output_size [range(%output_size, 1, 1048576)] : index
@@ -305,51 +305,130 @@ template.def<@ggml.mul_mat_f32_f32_decode.planes_body> device @ggml_mul_mat_f32_
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
   %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
   %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
   %c16 = index.constant 16 : index
   %c255 = index.constant 255 : index
   %c256 = index.constant 256 : index
   %c0_f32 = scalar.constant 0.0 : f32
-  %c0_offset = index.constant 0 : offset
   %token, %launch_token_count = index.assume %token0, %bounded_token_count [lt(%token0, %bounded_token_count)] : index, index
   %lane = index.assume %lane0 [range(%lane0, 0, 63)] : index
-  %row00 = index.mul %pair, %c2 : index
-  %row0, %launch_output_size = index.assume %row00, %bounded_output_size [lt(%row00, %bounded_output_size)] : index, index
+  // Four 16-lane cohorts per workgroup. Each cohort owns one row pair, so the 64 workitems cover eight rows
+  // instead of two; the cohort's own K-block stream is the one the 64-lane workgroup reduce used to split four
+  // ways. Plane-batched decode: the activation and the output carry one row per plane and the weight carries
+  // one matrix per plane, so plane p's matrix is rows [p * output_size, (p + 1) * output_size) of the single
+  // contiguous weight binding.
+  %cohort = index.div %lane, %c16 : index
+  %cohort_base_lane = index.mul %cohort, %c16 : index
+  %cohort_lane = index.sub %lane, %cohort_base_lane : index
+  %group_row = index.mul %group, %c8 : index
+  %cohort_row = index.mul %cohort, %c2 : index
+  %row00 = index.add %group_row, %cohort_row : index
+  %row0_ok = index.cmp ult, %row00, %bounded_output_size : index
+  %row0_safe = scf.select %row0_ok, %row00, %c0 : index
+  %row0, %launch_output_size = index.assume %row0_safe, %bounded_output_size [lt(%row0_safe, %bounded_output_size)] : index, index
   %row1 = index.add %row0, %c1 : index
   %row1_valid = index.cmp ult, %row1, %launch_output_size : index
-  // Plane-batched decode: the activation and the output carry one row per plane and the weight carries one
-  // matrix per plane, so plane p's matrix is rows [p * output_size, (p + 1) * output_size) of the single
-  // contiguous weight binding. Each (plane, row) contract is the same K-block loop with the same workgroup
-  // reduce as the one-plane dispatch, so the values are identical; only the weight row offset is added.
   %plane_base = index.mul %token, %bounded_output_size : index
   %weight_row0 = index.add %plane_base, %row0 : index
   %weight_row1 = index.add %plane_base, %row1 : index
   %padded_input_size = index.add %bounded_input_size, %c255 : index
   %block_count = index.div %padded_input_size, %c256 : index
-  %cohort = index.div %lane, %c16 : index
+  %padded_iterations = index.add %block_count, %c3 : index
+  %iteration_count = index.div %padded_iterations, %c4 : index
+  %publish_pair = scalar.andi %publish_output, %row0_ok : i1
   scf.if %publish_output {
     %input_noalias, %weight_noalias, %output_noalias = buffer.assume.noalias %input, %weight, %output : buffer, buffer, buffer
     %iq4nl_table = func.call @ggml_iq4nl_table_i8() : () -> (vector<16xi8>)
     %iq3s_grid_low0, %iq3s_grid_low1, %iq3s_grid_low2, %iq3s_grid_low3, %iq3s_grid_low4, %iq3s_grid_low5, %iq3s_grid_low6, %iq3s_grid_low7, %iq3s_grid_low8, %iq3s_grid_low9, %iq3s_grid_low10, %iq3s_grid_low11, %iq3s_grid_low12, %iq3s_grid_low13, %iq3s_grid_low14, %iq3s_grid_low15, %iq3s_grid_high0, %iq3s_grid_high1, %iq3s_grid_high2, %iq3s_grid_high3, %iq3s_grid_high4, %iq3s_grid_high5, %iq3s_grid_high6, %iq3s_grid_high7, %iq3s_grid_high8, %iq3s_grid_high9, %iq3s_grid_high10, %iq3s_grid_high11, %iq3s_grid_high12, %iq3s_grid_high13, %iq3s_grid_high14, %iq3s_grid_high15 = func.call @ggml_iq3s_grid_f32_halves() : () -> (vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>)
-    %acc0, %acc1 = scf.for %block_base = [%c0 to %block_count step %c4](%row_acc0 = %c0_f32 : f32, %row_acc1 = %c0_f32 : f32) -> (f32, f32) {
-      %block = index.add %block_base, %cohort : index
-      %input0, %input1, %input2, %input3 = func.call @ggml_mul_mat_decode_load_f32_block(%launch_token_count, %bounded_input_size, %token, %block, %lane, %input_noalias) : (index, index, index, index, index, buffer) -> (vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>)
-      %contribution0 = func.call @ggml_mul_mat_decode_f32_block_row(%iq4nl_table, %iq3s_grid_low0, %iq3s_grid_low1, %iq3s_grid_low2, %iq3s_grid_low3, %iq3s_grid_low4, %iq3s_grid_low5, %iq3s_grid_low6, %iq3s_grid_low7, %iq3s_grid_low8, %iq3s_grid_low9, %iq3s_grid_low10, %iq3s_grid_low11, %iq3s_grid_low12, %iq3s_grid_low13, %iq3s_grid_low14, %iq3s_grid_low15, %iq3s_grid_high0, %iq3s_grid_high1, %iq3s_grid_high2, %iq3s_grid_high3, %iq3s_grid_high4, %iq3s_grid_high5, %iq3s_grid_high6, %iq3s_grid_high7, %iq3s_grid_high8, %iq3s_grid_high9, %iq3s_grid_high10, %iq3s_grid_high11, %iq3s_grid_high12, %iq3s_grid_high13, %iq3s_grid_high14, %iq3s_grid_high15, %weight_format, %bounded_input_size, %weight_row0, %block, %lane, %weight_noalias, %input0, %input1, %input2, %input3) : (vector<16xi8>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, index, index, index, index, index, buffer, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>) -> (f32)
-      %contribution1 = scf.if %row1_valid -> (f32) {
-        %row1_contribution = func.call @ggml_mul_mat_decode_f32_block_row(%iq4nl_table, %iq3s_grid_low0, %iq3s_grid_low1, %iq3s_grid_low2, %iq3s_grid_low3, %iq3s_grid_low4, %iq3s_grid_low5, %iq3s_grid_low6, %iq3s_grid_low7, %iq3s_grid_low8, %iq3s_grid_low9, %iq3s_grid_low10, %iq3s_grid_low11, %iq3s_grid_low12, %iq3s_grid_low13, %iq3s_grid_low14, %iq3s_grid_low15, %iq3s_grid_high0, %iq3s_grid_high1, %iq3s_grid_high2, %iq3s_grid_high3, %iq3s_grid_high4, %iq3s_grid_high5, %iq3s_grid_high6, %iq3s_grid_high7, %iq3s_grid_high8, %iq3s_grid_high9, %iq3s_grid_high10, %iq3s_grid_high11, %iq3s_grid_high12, %iq3s_grid_high13, %iq3s_grid_high14, %iq3s_grid_high15, %weight_format, %bounded_input_size, %weight_row1, %block, %lane, %weight_noalias, %input0, %input1, %input2, %input3) : (vector<16xi8>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, index, index, index, index, index, buffer, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>) -> (f32)
-        scf.yield %row1_contribution : f32
+    %acc00, %acc01, %acc10, %acc11, %acc20, %acc21, %acc30, %acc31 = scf.for %iteration = [%c0 to %iteration_count step %c1](%acc00 = %c0_f32 : f32, %acc01 = %c0_f32 : f32, %acc10 = %c0_f32 : f32, %acc11 = %c0_f32 : f32, %acc20 = %c0_f32 : f32, %acc21 = %c0_f32 : f32, %acc30 = %c0_f32 : f32, %acc31 = %c0_f32 : f32) -> (f32, f32, f32, f32, f32, f32, f32, f32) {
+      %block_base = index.mul %iteration, %c4 : index
+      %blk0 = index.add %block_base, %c0 : index
+      %blk_ok0 = index.cmp ult, %blk0, %block_count : index
+      %next00, %next01 = scf.if %blk_ok0 -> (f32, f32) {
+        %input0, %input1, %input2, %input3 = func.call @ggml_mul_mat_decode_load_f32_block(%launch_token_count, %bounded_input_size, %token, %blk0, %lane, %input_noalias) : (index, index, index, index, index, buffer) -> (vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>)
+        %ct00 = func.call @ggml_mul_mat_decode_f32_block_row(%iq4nl_table, %iq3s_grid_low0, %iq3s_grid_low1, %iq3s_grid_low2, %iq3s_grid_low3, %iq3s_grid_low4, %iq3s_grid_low5, %iq3s_grid_low6, %iq3s_grid_low7, %iq3s_grid_low8, %iq3s_grid_low9, %iq3s_grid_low10, %iq3s_grid_low11, %iq3s_grid_low12, %iq3s_grid_low13, %iq3s_grid_low14, %iq3s_grid_low15, %iq3s_grid_high0, %iq3s_grid_high1, %iq3s_grid_high2, %iq3s_grid_high3, %iq3s_grid_high4, %iq3s_grid_high5, %iq3s_grid_high6, %iq3s_grid_high7, %iq3s_grid_high8, %iq3s_grid_high9, %iq3s_grid_high10, %iq3s_grid_high11, %iq3s_grid_high12, %iq3s_grid_high13, %iq3s_grid_high14, %iq3s_grid_high15, %weight_format, %bounded_input_size, %weight_row0, %blk0, %lane, %weight_noalias, %input0, %input1, %input2, %input3) : (vector<16xi8>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, index, index, index, index, index, buffer, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>) -> (f32)
+        %ct01 = scf.if %row1_valid -> (f32) {
+          %row1_ct0 = func.call @ggml_mul_mat_decode_f32_block_row(%iq4nl_table, %iq3s_grid_low0, %iq3s_grid_low1, %iq3s_grid_low2, %iq3s_grid_low3, %iq3s_grid_low4, %iq3s_grid_low5, %iq3s_grid_low6, %iq3s_grid_low7, %iq3s_grid_low8, %iq3s_grid_low9, %iq3s_grid_low10, %iq3s_grid_low11, %iq3s_grid_low12, %iq3s_grid_low13, %iq3s_grid_low14, %iq3s_grid_low15, %iq3s_grid_high0, %iq3s_grid_high1, %iq3s_grid_high2, %iq3s_grid_high3, %iq3s_grid_high4, %iq3s_grid_high5, %iq3s_grid_high6, %iq3s_grid_high7, %iq3s_grid_high8, %iq3s_grid_high9, %iq3s_grid_high10, %iq3s_grid_high11, %iq3s_grid_high12, %iq3s_grid_high13, %iq3s_grid_high14, %iq3s_grid_high15, %weight_format, %bounded_input_size, %weight_row1, %blk0, %lane, %weight_noalias, %input0, %input1, %input2, %input3) : (vector<16xi8>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, index, index, index, index, index, buffer, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>) -> (f32)
+          scf.yield %row1_ct0 : f32
+        } else {
+          scf.yield %c0_f32 : f32
+        }
+        scf.yield %ct00, %ct01 : f32, f32
       } else {
-        scf.yield %c0_f32 : f32
+        scf.yield %c0_f32, %c0_f32 : f32, f32
       }
-      %next0 = scalar.addf<reassoc|nnan|ninf|nsz> %row_acc0, %contribution0 : f32
-      %next1 = scalar.addf<reassoc|nnan|ninf|nsz> %row_acc1, %contribution1 : f32
-      scf.yield %next0, %next1 : f32, f32
+      %blk1 = index.add %block_base, %c1 : index
+      %blk_ok1 = index.cmp ult, %blk1, %block_count : index
+      %next10, %next11 = scf.if %blk_ok1 -> (f32, f32) {
+        %input0, %input1, %input2, %input3 = func.call @ggml_mul_mat_decode_load_f32_block(%launch_token_count, %bounded_input_size, %token, %blk1, %lane, %input_noalias) : (index, index, index, index, index, buffer) -> (vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>)
+        %ct10 = func.call @ggml_mul_mat_decode_f32_block_row(%iq4nl_table, %iq3s_grid_low0, %iq3s_grid_low1, %iq3s_grid_low2, %iq3s_grid_low3, %iq3s_grid_low4, %iq3s_grid_low5, %iq3s_grid_low6, %iq3s_grid_low7, %iq3s_grid_low8, %iq3s_grid_low9, %iq3s_grid_low10, %iq3s_grid_low11, %iq3s_grid_low12, %iq3s_grid_low13, %iq3s_grid_low14, %iq3s_grid_low15, %iq3s_grid_high0, %iq3s_grid_high1, %iq3s_grid_high2, %iq3s_grid_high3, %iq3s_grid_high4, %iq3s_grid_high5, %iq3s_grid_high6, %iq3s_grid_high7, %iq3s_grid_high8, %iq3s_grid_high9, %iq3s_grid_high10, %iq3s_grid_high11, %iq3s_grid_high12, %iq3s_grid_high13, %iq3s_grid_high14, %iq3s_grid_high15, %weight_format, %bounded_input_size, %weight_row0, %blk1, %lane, %weight_noalias, %input0, %input1, %input2, %input3) : (vector<16xi8>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, index, index, index, index, index, buffer, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>) -> (f32)
+        %ct11 = scf.if %row1_valid -> (f32) {
+          %row1_ct1 = func.call @ggml_mul_mat_decode_f32_block_row(%iq4nl_table, %iq3s_grid_low0, %iq3s_grid_low1, %iq3s_grid_low2, %iq3s_grid_low3, %iq3s_grid_low4, %iq3s_grid_low5, %iq3s_grid_low6, %iq3s_grid_low7, %iq3s_grid_low8, %iq3s_grid_low9, %iq3s_grid_low10, %iq3s_grid_low11, %iq3s_grid_low12, %iq3s_grid_low13, %iq3s_grid_low14, %iq3s_grid_low15, %iq3s_grid_high0, %iq3s_grid_high1, %iq3s_grid_high2, %iq3s_grid_high3, %iq3s_grid_high4, %iq3s_grid_high5, %iq3s_grid_high6, %iq3s_grid_high7, %iq3s_grid_high8, %iq3s_grid_high9, %iq3s_grid_high10, %iq3s_grid_high11, %iq3s_grid_high12, %iq3s_grid_high13, %iq3s_grid_high14, %iq3s_grid_high15, %weight_format, %bounded_input_size, %weight_row1, %blk1, %lane, %weight_noalias, %input0, %input1, %input2, %input3) : (vector<16xi8>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, index, index, index, index, index, buffer, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>) -> (f32)
+          scf.yield %row1_ct1 : f32
+        } else {
+          scf.yield %c0_f32 : f32
+        }
+        scf.yield %ct10, %ct11 : f32, f32
+      } else {
+        scf.yield %c0_f32, %c0_f32 : f32, f32
+      }
+      %blk2 = index.add %block_base, %c2 : index
+      %blk_ok2 = index.cmp ult, %blk2, %block_count : index
+      %next20, %next21 = scf.if %blk_ok2 -> (f32, f32) {
+        %input0, %input1, %input2, %input3 = func.call @ggml_mul_mat_decode_load_f32_block(%launch_token_count, %bounded_input_size, %token, %blk2, %lane, %input_noalias) : (index, index, index, index, index, buffer) -> (vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>)
+        %ct20 = func.call @ggml_mul_mat_decode_f32_block_row(%iq4nl_table, %iq3s_grid_low0, %iq3s_grid_low1, %iq3s_grid_low2, %iq3s_grid_low3, %iq3s_grid_low4, %iq3s_grid_low5, %iq3s_grid_low6, %iq3s_grid_low7, %iq3s_grid_low8, %iq3s_grid_low9, %iq3s_grid_low10, %iq3s_grid_low11, %iq3s_grid_low12, %iq3s_grid_low13, %iq3s_grid_low14, %iq3s_grid_low15, %iq3s_grid_high0, %iq3s_grid_high1, %iq3s_grid_high2, %iq3s_grid_high3, %iq3s_grid_high4, %iq3s_grid_high5, %iq3s_grid_high6, %iq3s_grid_high7, %iq3s_grid_high8, %iq3s_grid_high9, %iq3s_grid_high10, %iq3s_grid_high11, %iq3s_grid_high12, %iq3s_grid_high13, %iq3s_grid_high14, %iq3s_grid_high15, %weight_format, %bounded_input_size, %weight_row0, %blk2, %lane, %weight_noalias, %input0, %input1, %input2, %input3) : (vector<16xi8>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, index, index, index, index, index, buffer, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>) -> (f32)
+        %ct21 = scf.if %row1_valid -> (f32) {
+          %row1_ct2 = func.call @ggml_mul_mat_decode_f32_block_row(%iq4nl_table, %iq3s_grid_low0, %iq3s_grid_low1, %iq3s_grid_low2, %iq3s_grid_low3, %iq3s_grid_low4, %iq3s_grid_low5, %iq3s_grid_low6, %iq3s_grid_low7, %iq3s_grid_low8, %iq3s_grid_low9, %iq3s_grid_low10, %iq3s_grid_low11, %iq3s_grid_low12, %iq3s_grid_low13, %iq3s_grid_low14, %iq3s_grid_low15, %iq3s_grid_high0, %iq3s_grid_high1, %iq3s_grid_high2, %iq3s_grid_high3, %iq3s_grid_high4, %iq3s_grid_high5, %iq3s_grid_high6, %iq3s_grid_high7, %iq3s_grid_high8, %iq3s_grid_high9, %iq3s_grid_high10, %iq3s_grid_high11, %iq3s_grid_high12, %iq3s_grid_high13, %iq3s_grid_high14, %iq3s_grid_high15, %weight_format, %bounded_input_size, %weight_row1, %blk2, %lane, %weight_noalias, %input0, %input1, %input2, %input3) : (vector<16xi8>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, index, index, index, index, index, buffer, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>) -> (f32)
+          scf.yield %row1_ct2 : f32
+        } else {
+          scf.yield %c0_f32 : f32
+        }
+        scf.yield %ct20, %ct21 : f32, f32
+      } else {
+        scf.yield %c0_f32, %c0_f32 : f32, f32
+      }
+      %blk3 = index.add %block_base, %c3 : index
+      %blk_ok3 = index.cmp ult, %blk3, %block_count : index
+      %next30, %next31 = scf.if %blk_ok3 -> (f32, f32) {
+        %input0, %input1, %input2, %input3 = func.call @ggml_mul_mat_decode_load_f32_block(%launch_token_count, %bounded_input_size, %token, %blk3, %lane, %input_noalias) : (index, index, index, index, index, buffer) -> (vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>)
+        %ct30 = func.call @ggml_mul_mat_decode_f32_block_row(%iq4nl_table, %iq3s_grid_low0, %iq3s_grid_low1, %iq3s_grid_low2, %iq3s_grid_low3, %iq3s_grid_low4, %iq3s_grid_low5, %iq3s_grid_low6, %iq3s_grid_low7, %iq3s_grid_low8, %iq3s_grid_low9, %iq3s_grid_low10, %iq3s_grid_low11, %iq3s_grid_low12, %iq3s_grid_low13, %iq3s_grid_low14, %iq3s_grid_low15, %iq3s_grid_high0, %iq3s_grid_high1, %iq3s_grid_high2, %iq3s_grid_high3, %iq3s_grid_high4, %iq3s_grid_high5, %iq3s_grid_high6, %iq3s_grid_high7, %iq3s_grid_high8, %iq3s_grid_high9, %iq3s_grid_high10, %iq3s_grid_high11, %iq3s_grid_high12, %iq3s_grid_high13, %iq3s_grid_high14, %iq3s_grid_high15, %weight_format, %bounded_input_size, %weight_row0, %blk3, %lane, %weight_noalias, %input0, %input1, %input2, %input3) : (vector<16xi8>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, index, index, index, index, index, buffer, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>) -> (f32)
+        %ct31 = scf.if %row1_valid -> (f32) {
+          %row1_ct3 = func.call @ggml_mul_mat_decode_f32_block_row(%iq4nl_table, %iq3s_grid_low0, %iq3s_grid_low1, %iq3s_grid_low2, %iq3s_grid_low3, %iq3s_grid_low4, %iq3s_grid_low5, %iq3s_grid_low6, %iq3s_grid_low7, %iq3s_grid_low8, %iq3s_grid_low9, %iq3s_grid_low10, %iq3s_grid_low11, %iq3s_grid_low12, %iq3s_grid_low13, %iq3s_grid_low14, %iq3s_grid_low15, %iq3s_grid_high0, %iq3s_grid_high1, %iq3s_grid_high2, %iq3s_grid_high3, %iq3s_grid_high4, %iq3s_grid_high5, %iq3s_grid_high6, %iq3s_grid_high7, %iq3s_grid_high8, %iq3s_grid_high9, %iq3s_grid_high10, %iq3s_grid_high11, %iq3s_grid_high12, %iq3s_grid_high13, %iq3s_grid_high14, %iq3s_grid_high15, %weight_format, %bounded_input_size, %weight_row1, %blk3, %lane, %weight_noalias, %input0, %input1, %input2, %input3) : (vector<16xi8>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, index, index, index, index, index, buffer, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>) -> (f32)
+          scf.yield %row1_ct3 : f32
+        } else {
+          scf.yield %c0_f32 : f32
+        }
+        scf.yield %ct30, %ct31 : f32, f32
+      } else {
+        scf.yield %c0_f32, %c0_f32 : f32, f32
+      }
+      %n00 = scalar.addf<reassoc|nnan|ninf|nsz> %acc00, %next00 : f32
+      %n01 = scalar.addf<reassoc|nnan|ninf|nsz> %acc01, %next01 : f32
+      %n10 = scalar.addf<reassoc|nnan|ninf|nsz> %acc10, %next10 : f32
+      %n11 = scalar.addf<reassoc|nnan|ninf|nsz> %acc11, %next11 : f32
+      %n20 = scalar.addf<reassoc|nnan|ninf|nsz> %acc20, %next20 : f32
+      %n21 = scalar.addf<reassoc|nnan|ninf|nsz> %acc21, %next21 : f32
+      %n30 = scalar.addf<reassoc|nnan|ninf|nsz> %acc30, %next30 : f32
+      %n31 = scalar.addf<reassoc|nnan|ninf|nsz> %acc31, %next31 : f32
+      scf.yield %n00, %n01, %n10, %n11, %n20, %n21, %n30, %n31 : f32, f32, f32, f32, f32, f32, f32, f32
     }
-    %sum0 = kernel.workgroup.reduce<addf> %acc0 : f32
-    %sum1 = kernel.workgroup.reduce<addf> %acc1 : f32
-    %is_lane_zero = index.cmp eq, %lane, %c0 : index
-    %publish_pair = scalar.andi %publish_output, %is_lane_zero : i1
-    template.apply<@ggml.mul_mat_f32_f32_decode.publish_pair2>(%publish_pair, %token, %row0, %launch_token_count, %launch_output_size, %row1_valid, %sum0, %sum1, %output_noalias, %aux0, %aux1, %aux2, %aux3) : (i1, index, index, index, index, i1, f32, f32, buffer, buffer, buffer, buffer, buffer)
+    // Reproduce the wave-wide tree the 64-lane workgroup reduce built over the four cohort accumulators:
+    // its cross-row stages are XOR 16 then XOR 32, so lane i of the wave folded (cohort0 + cohort1) and
+    // added (cohort2 + cohort3). Doing the same fold here and reducing the remaining 16 lanes reproduces
+    // the same association order with a 16-lane cohort reduce instead of a wave reduce.
+    %fold01_0 = scalar.addf %acc00, %acc10 : f32
+    %fold01_1 = scalar.addf %acc01, %acc11 : f32
+    %fold23_0 = scalar.addf %acc20, %acc30 : f32
+    %fold23_1 = scalar.addf %acc21, %acc31 : f32
+    %row_total0 = scalar.addf %fold01_0, %fold23_0 : f32
+    %row_total1 = scalar.addf %fold01_1, %fold23_1 : f32
+    %sum0 = kernel.subgroup.reduce<addf> %row_total0 {cluster_size = 16} : f32
+    %sum1 = kernel.subgroup.reduce<addf> %row_total1 {cluster_size = 16} : f32
+    %is_lane_zero = index.cmp eq, %cohort_lane, %c0 : index
+    %publish_row = scalar.andi %publish_pair, %is_lane_zero : i1
+    template.apply<@ggml.mul_mat_f32_f32_decode.publish_pair2>(%publish_row, %token, %row0, %launch_token_count, %launch_output_size, %row1_valid, %sum0, %sum1, %output_noalias, %aux0, %aux1, %aux2, %aux3) : (i1, index, index, index, index, i1, f32, f32, buffer, buffer, buffer, buffer, buffer)
   }
   template.return
 }
@@ -360,16 +439,17 @@ template.def<@ggml.mul_mat_f32_f32_decode.planes_dispatch> device @ggml_mul_mat_
   %bounded_token_count = index.assume %token_count [range(%token_count, 1, 2048), le(%token_count, %token_capacity)] : index
   %bounded_output_size = index.assume %output_size [range(%output_size, 1, 1048576), le(%output_size, %output_capacity)] : index
   %c0 = index.constant 0 : index
-  %c2 = index.constant 2 : index
-  %pair = kernel.workgroup.id<x> : index
+  %c8 = index.constant 8 : index
+  // One workgroup per four row pairs (eight rows): the body reads the row pair from its cohort.
+  %group = kernel.workgroup.id<x> : index
   %token = kernel.workgroup.id<y> : index
-  %row0 = index.mul %pair, %c2 : index
+  %group_row0 = index.mul %group, %c8 : index
   %valid_token = index.cmp ult, %token, %bounded_token_count : index
-  %valid_row = index.cmp ult, %row0, %bounded_output_size : index
+  %valid_row = index.cmp ult, %group_row0, %bounded_output_size : index
   %publish_output = scalar.andi %valid_token, %valid_row : i1
   %safe_token = scf.select %valid_token, %token, %c0 : index
-  %safe_pair = scf.select %valid_row, %pair, %c0 : index
-  template.apply<@ggml.mul_mat_f32_f32_decode.planes_body>(%weight_format, %publish_output, %bounded_token_count, %safe_token, %safe_pair, %input_size, %bounded_output_size, %input, %weight, %output, %aux0, %aux1, %aux2, %aux3) : (index, i1, index, index, index, index, index, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  %safe_group = scf.select %valid_row, %group, %c0 : index
+  template.apply<@ggml.mul_mat_f32_f32_decode.planes_body>(%weight_format, %publish_output, %bounded_token_count, %safe_token, %safe_group, %input_size, %bounded_output_size, %input, %weight, %output, %aux0, %aux1, %aux2, %aux3) : (index, i1, index, index, index, index, index, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
   template.return
 }
 
@@ -507,12 +587,17 @@ kernel.def target(@ggml_mul_mat_f32_f32_decode_gfx11_wave64) @ggml_mul_mat_f32_f
   %output_capacity = config.get @ggml.mul_mat_f32_f32_decode.output_capacity : index
   %c1 = index.constant 1 : index
   %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
   %c64 = index.constant 64 : index
   %padded_output_size = index.add %output_capacity, %c1 : index
   %output_pairs = index.div %padded_output_size, %c2 : index
+  %padded_groups = index.add %output_pairs, %c3 : index
+  %output_groups = index.div %padded_groups, %c4 : index
   // Plane-batched decode: token_capacity is the number of planes (one activation row and one weight matrix each) and
-  // workgroup.id<y> is the plane, so the grid is (row pairs, planes). Same row-pair body, same K loop, same reduce.
-  kernel.launch.config workgroups(%output_pairs, %token_capacity, %c1) workgroup_size(%c64, %c1, %c1) : index
+  // workgroup.id<y> is the plane, so the grid is (row-pair groups, planes). Each of the four 16-lane cohorts in a
+  // workgroup owns one row pair; the K-block loop and the reduce are the ones the row-pair body always ran.
+  kernel.launch.config workgroups(%output_groups, %token_capacity, %c1) workgroup_size(%c64, %c1, %c1) : index
 } launch(%token_count: index, %input_size: index, %output_size: index, %input: buffer, %weight: buffer, %output: buffer) {
   %weight_format = config.get @ggml.mul_mat_f32_f32_decode.weight_format : index
   template.apply<@ggml.mul_mat_f32_f32_decode.planes_dispatch>(%weight_format, %token_count, %input_size, %output_size, %input, %weight, %output, %output, %output, %output, %output) : (index, index, index, index, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
