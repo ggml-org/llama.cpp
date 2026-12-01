@@ -165,6 +165,10 @@ bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
     if (cc < GGML_CUDA_CC_VOLTA) {
         return false;
     }
+    // [TAG_GGML_PREC] MMVQ uses fp16 src1 scales
+    if (ggml_cuda_mul_mat_src1_wide(src0, dst)) {
+        return false;
+    }
     //we only support fusion for ncols_dst = 1
     if (tensor->op == GGML_OP_MUL_MAT && dst->ne[1] != 1) {
         return false;
@@ -299,6 +303,11 @@ static bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_t
         return false;
     }
     if (use_mmvq || !ggml_cuda_should_use_mmq(x_up->type, cc, ncols, /*n_experts =*/ is_id ? x_up->ne[2] : 0)) {
+        return false;
+    }
+    // [TAG_GGML_PREC] the fused kernel is MMQ: with a src1 that must not go below bf16 only for the types with fp32 scales
+    if ((ggml_cuda_mul_mat_src1_wide(x_up, up)           && !ggml_cuda_mmq_has_f32_scale(x_up->type)) ||
+        (ggml_cuda_mul_mat_src1_wide(gate->src[0], gate) && !ggml_cuda_mmq_has_f32_scale(gate->src[0]->type))) {
         return false;
     }
 

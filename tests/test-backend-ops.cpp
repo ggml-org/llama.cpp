@@ -6839,6 +6839,50 @@ static void init_mul_mat_id_tensors(ggml_context * ctx, int n_mats, bool skip = 
     init_mul_mat_id_ids(ctx, n_mats, skip);
 }
 
+// GGML_OP_MUL_MAT with src1 beyond the half range, tagged so that it is not converted below bf16 [TAG_GGML_PREC]
+struct test_mul_mat_wide : public test_case {
+    const ggml_type type_a;
+    const int64_t m;
+    const int64_t n;
+    const int64_t k;
+    const float amax; // magnitude of src1
+
+    std::string vars() override {
+        return VARS_TO_STR5(type_a, m, n, k, amax);
+    }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    test_mul_mat_wide(ggml_type type_a = GGML_TYPE_Q8_0, int64_t m = 64, int64_t n = 32, int64_t k = 256, float amax = 1e6f)
+        : type_a(type_a), m(m), n(n), k(k), amax(amax) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor_2d(ctx, type_a, k, m);
+        ggml_set_name(a, "a");
+
+        ggml_tensor * b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+        ggml_set_name(b, "b");
+
+        ggml_tensor * out = ggml_mul_mat(ctx, a, b);
+        ggml_prec_set_src(out, GGML_PREC_BF16, 1);
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type == GGML_TYPE_F32) {
+                init_tensor_uniform(t, -amax, amax);
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // GGML_OP_MUL_MAT_ID
 struct test_mul_mat_id : public test_case {
     const ggml_type type_a;
@@ -6984,6 +7028,35 @@ struct test_mul_mat_id_dup : public test_mul_mat_id {
                 init_tensor_uniform(t);
             }
         }
+    }
+};
+
+// src1 beyond the half range, tagged as Olala does: not converted below bf16 [TAG_GGML_PREC]
+struct test_mul_mat_id_wide : public test_mul_mat_id {
+    const float amax; // magnitude of src1
+
+    test_mul_mat_id_wide(ggml_type type_a, int n_mats, int n_used, int64_t m, int64_t n, int64_t k, float amax = 1e6f)
+        : test_mul_mat_id(type_a, GGML_TYPE_F32, n_mats, n_used, false, m, n, k), amax(amax) {}
+
+    std::string vars() override {
+        return test_mul_mat_id::vars() + ",amax=" + std::to_string(amax) + ",src1_prec=bf16";
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * out = test_mul_mat_id::build_graph(ctx);
+        ggml_prec_set_src(out, GGML_PREC_BF16, 1);
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type == GGML_TYPE_F32) {
+                init_tensor_uniform(t, -amax, amax);
+            } else if (t->type != GGML_TYPE_I32) {
+                init_tensor_uniform(t);
+            }
+        }
+        init_mul_mat_id_ids(ctx, n_mats, false);
     }
 };
 
@@ -14053,6 +14126,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // as is a view whose experts are strided by more rows than it uses
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F32, GGML_TYPE_F32, 4, 2, false, 8,  1, 64, 64));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F16, GGML_TYPE_F32, 4, 2, false, 8, 16, 64, 64));
+
+    // src1 beyond the half range (e.g. Olala activations), vector and matrix paths [TAG_GGML_PREC]
+    for (ggml_type type_a : {GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) {
+        for (int64_t n : {1, 8, 64}) {
+            test_cases.emplace_back(new test_mul_mat_wide(type_a, 64, n, 256, 1e6f));
+            test_cases.emplace_back(new test_mul_mat_id_wide(type_a, 8, 2, 64, n, 256, 1e6f));
+        }
+    }
+
 
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_0, GGML_TYPE_F32, 576, 512, 576, {1,1}, {1,1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_0, GGML_TYPE_F32, 1, 2048, 8192, {1,  1}, {1, 1}));
