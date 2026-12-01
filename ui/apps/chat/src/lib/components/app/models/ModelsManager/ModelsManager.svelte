@@ -96,7 +96,6 @@
 	// one entry per repo, so a model with several quants takes a single table row
 	let entries = $derived(byRecency(groupModelQuants(matching)));
 	let groups = $derived.by(() => {
-		// a loaded quant is a model of its own: its repo keeps the quants left behind
 		const isLoaded = (option: ModelOption) => modelsStore.isModelLoaded(option.model);
 		// a tracked download stands in its own section, so it is not listed twice
 		const isDownload = (option: ModelOption) =>
@@ -105,16 +104,17 @@
 		const loaded: ModelQuantGroup[] = [];
 		const rest: ModelQuantGroup[] = [];
 
+		// one quant up moves the whole model to the loaded block, the quants still down hanging under
+		// it: as in the selector, a family is placed once, by what any of it is doing
 		for (const entry of entries) {
-			const remaining = entry.quants.filter((quant) => !isLoaded(quant) && !isDownload(quant));
+			const quants = entry.quants.filter((quant) => !isDownload(quant));
 
-			for (const quant of entry.quants) {
-				if (!isLoaded(quant)) continue;
+			if (quants.length === 0) continue;
 
-				loaded.push({ ...entry, base: quant, key: quant.id, quants: [quant] });
-			}
+			const family = { ...entry, base: quants[0], quants };
 
-			if (remaining.length > 0) rest.push({ ...entry, base: remaining[0], quants: remaining });
+			if (quants.some(isLoaded)) loaded.push(family);
+			else rest.push(family);
 		}
 
 		// a favorited model carries all of its quants into the favorites block with it: the heart is
