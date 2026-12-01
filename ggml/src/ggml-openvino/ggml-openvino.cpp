@@ -2508,6 +2508,10 @@ static ggml_openvino_op_support ggml_backend_openvino_device_supports_op_impl(gg
         if (op->type == GGML_TYPE_F32 && ggml_get_unary_op(op) == GGML_UNARY_OP_EXPM1) {
             return {false, "UNARY_EXPM1 with F32 type is not supported"};
         }
+        // The result is copied back densely, so an in-place UNARY on a strided view would be written wrongly.
+        if (op->view_src != nullptr && !ggml_is_contiguous(op)) {
+            return {false, "UNARY in place on a non-contiguous view is not supported"};
+        }
         break;
     }
     case GGML_OP_GLU: {
