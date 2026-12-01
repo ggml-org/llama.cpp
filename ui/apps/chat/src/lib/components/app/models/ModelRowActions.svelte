@@ -43,6 +43,11 @@
 
 		voiceStore.unlinkDictation(option.model);
 	}
+	let micClass = $derived(
+		dictates
+			? 'size-icon-lg text-destructive hover:text-destructive'
+			: 'size-icon-lg hover:text-foreground'
+	);
 	let dictationLabel = $derived.by(() => {
 		if (!dictates) return VOICE_DICTATION_MODEL_LABEL.use;
 
@@ -76,20 +81,49 @@
 		<!-- like the heart: lit on the model that dictates, among the hover actions on the others;
 		     a press links a model to the conversation's dictation, or unlinks the chosen one -->
 		<span
-			class={!dictates && revealOnHover ? revealClass : ''}
+			class={[
+				!dictates && revealOnHover ? revealClass : '',
+				// a linked model keeps its place while the icon changes under the pointer
+				chosen && 'flex size-5 items-center justify-center'
+			]}
 			data-dictates={dictates || undefined}
 			data-slot="model-dictation-action"
 		>
-			<ActionIcon
-				class={dictates
-					? 'size-icon-lg text-destructive hover:text-destructive'
-					: 'size-icon-lg hover:text-foreground'}
-				icon={chosen ? MicOff : Mic}
-				iconSize="size-icon-md"
-				onclick={handleDictation}
-				tooltip={dictationLabel}
-				tooltipAsTitle
-			/>
+			{#if chosen}
+				<!-- the crossed microphone waits for the pointer, as the broken heart of a favorite
+				     does: the row shows the lit microphone, and what a press would undo only once the
+				     pointer is on it — on touch, where nothing hovers, it stays -->
+				<span class="group-hover:hidden [@media(pointer:coarse)]:hidden">
+					<ActionIcon
+						class={micClass}
+						icon={Mic}
+						iconSize="size-icon-md"
+						onclick={handleDictation}
+						tooltip={dictationLabel}
+						tooltipAsTitle
+					/>
+				</span>
+
+				<span class="hidden group-hover:flex [@media(pointer:coarse)]:flex">
+					<ActionIcon
+						class={micClass}
+						icon={MicOff}
+						iconSize="size-icon-md"
+						onclick={handleDictation}
+						tooltip={dictationLabel}
+						tooltipAsTitle
+					/>
+				</span>
+			{:else}
+				<ActionIcon
+					class={micClass}
+					icon={Mic}
+					iconSize="size-icon-md"
+					onclick={handleDictation}
+					tooltip={dictationLabel}
+					tooltipAsTitle
+				/>
+			{/if}
 		</span>
 	{/if}
 
