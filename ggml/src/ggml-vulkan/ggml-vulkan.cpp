@@ -9186,7 +9186,7 @@ bool ggml_vk_flash_attn_scalar_shmem_support(const vk_device& device, const vk_f
 
     const uint32_t occupancy_limiter = std::max(params.limit_occupancy_shmem, 1u) * 4 * sizeof(float);
 
-    const uint32_t kv_rows_sh = params.kv_rows ? std::max(Bc, 128u) * (uint32_t)sizeof(uint32_t) : 0;
+    const uint32_t kv_rows_sh = (params.kv_rows ? std::max(Bc, 128u) : 4u) * (uint32_t)sizeof(uint32_t);
 
     const uint32_t total_size = tmpsh + tmpshv4 + masksh + iq_shmem + Qf + kvsh + kblocksh_size + occupancy_limiter + kv_rows_sh;
     const bool supported = total_size <= device->properties.limits.maxComputeSharedMemorySize;
@@ -9239,7 +9239,7 @@ bool ggml_vk_flash_attn_coopmat_shmem_support(const vk_device& device, const vk_
         pvsh = Br * osh_stride * pvsh_elem_size;
     }
 
-    const uint32_t kv_rows_sh = params.kv_rows ? std::max(Bc, 128u) * (uint32_t)sizeof(uint32_t) : 0;
+    const uint32_t kv_rows_sh = (params.kv_rows ? std::max(Bc, 128u) : 4u) * (uint32_t)sizeof(uint32_t);
 
     uint32_t total_size = tmpsh + iq_shmem + Qf + Psh + sfsh + ksh + pvsh + slope + kv_rows_sh + params.limit_occupancy_shmem * 16;
 
