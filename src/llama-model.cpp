@@ -1298,20 +1298,20 @@ static llama_rope_section_order llama_rope_section_order_from_string(const std::
 }
 
 // Maps GGUF activation names to the FFN op type used by the graph builders.
-static const std::map<std::string, llm_ffn_op_type> LLM_FFN_OP_TYPES_FROM_STRING = {
-    { "gelu",              LLM_FFN_GEGLU_ERF },
-    { "gelu_python",       LLM_FFN_GEGLU_ERF },
-    { "gelu_pytorch_tanh", LLM_FFN_GEGLU     },
-    { "gelu_new",          LLM_FFN_GEGLU     },
-    { "gelu_fast",         LLM_FFN_GEGLU     },
-    { "gelu_accurate",     LLM_FFN_GEGLU     },
-    { "gelu_python_tanh",  LLM_FFN_GEGLU     },
-    { "geglu",             LLM_FFN_GEGLU     },
-    { "silu",              LLM_FFN_SWIGLU    },
-    { "swish",             LLM_FFN_SWIGLU    },
-    { "swiglu",            LLM_FFN_SWIGLU    },
-    { "relu",              LLM_FFN_RELU      },
-    { "reglu",             LLM_FFN_REGLU     },
+static const std::map<std::string, std::pair<llm_ffn_op_type, llm_ffn_op_type>> LLM_FFN_OP_TYPES_FROM_STRING = {
+    { "gelu",              { LLM_FFN_GEGLU_ERF, LLM_FFN_GELU_ERF } },
+    { "gelu_python",       { LLM_FFN_GEGLU_ERF, LLM_FFN_GELU_ERF } },
+    { "gelu_pytorch_tanh", { LLM_FFN_GEGLU,     LLM_FFN_GELU } },
+    { "gelu_new",          { LLM_FFN_GEGLU,     LLM_FFN_GELU } },
+    { "gelu_fast",         { LLM_FFN_GEGLU,     LLM_FFN_GELU } },
+    { "gelu_accurate",     { LLM_FFN_GEGLU,     LLM_FFN_GELU } },
+    { "gelu_python_tanh",  { LLM_FFN_GEGLU,     LLM_FFN_GELU } },
+    { "geglu",             { LLM_FFN_GEGLU,     LLM_FFN_GEGLU } },
+    { "silu",              { LLM_FFN_SWIGLU,    LLM_FFN_SILU } },
+    { "swish",             { LLM_FFN_SWIGLU,    LLM_FFN_SILU } },
+    { "swiglu",            { LLM_FFN_SWIGLU,    LLM_FFN_SWIGLU } },
+    { "relu",              { LLM_FFN_REGLU,     LLM_FFN_RELU } },
+    { "reglu",             { LLM_FFN_REGLU,     LLM_FFN_REGLU } },
 };
 
 // transformers names, "gelu" is the exact (erf) variant
@@ -1321,10 +1321,11 @@ static const std::map<std::string, ggml_unary_op> LLM_CLS_ACT_TYPES_FROM_STRING 
     { "tanh", GGML_UNARY_OP_TANH     },
 };
 
-llm_ffn_op_type llm_ffn_op_type_from_string(const std::string & name, llm_ffn_op_type fallback) {
+llm_ffn_op_type llm_ffn_op_type_from_string(const std::string & name, llm_ffn_op_type fallback, bool force_gated) {
     const auto it = LLM_FFN_OP_TYPES_FROM_STRING.find(name);
     if (it != LLM_FFN_OP_TYPES_FROM_STRING.end()) {
-        return it->second;
+        auto op = it->second;
+        return force_gated ? op.first : op.second;
     }
     return fallback;
 }
