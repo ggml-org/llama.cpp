@@ -469,6 +469,11 @@ static bool can_preempt(const server_slot_info & slot) {
         return false;
     }
 
+    // the tokens before the invocation of an aLoRA are processed without the adapter, the recompute does not
+    if (slot.is_alora) {
+        return false;
+    }
+
     if (slot.is_paused) {
         // only when the recompute is under way, otherwise it holds no cells
         if (slot.prompt->n_tokens() == 0) {
