@@ -4694,6 +4694,11 @@ private:
             return false;
         }
 
+        // the tokens before the invocation of an aLoRA are processed without the adapter, the recompute does not
+        if (lora_all_alora(slot.lora)) {
+            return false;
+        }
+
         if (slot.state == SLOT_STATE_PREEMPTED) {
             // only when the recompute is under way, otherwise it holds no cells
             if (slot.prompt.n_tokens() == 0) {
