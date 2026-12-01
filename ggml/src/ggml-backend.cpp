@@ -2219,6 +2219,17 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
     return false;
 }
 
+// true if two tensors in host memory share bytes
+static bool ggml_backend_sched_host_overlap(const struct ggml_tensor * a, const struct ggml_tensor * b) {
+    if (a == NULL || b == NULL || a->data == NULL || b->data == NULL || a->buffer == NULL || b->buffer == NULL ||
+            !ggml_backend_buffer_is_host(a->buffer) || !ggml_backend_buffer_is_host(b->buffer)) {
+        return false;
+    }
+    const char * a_data = (const char *) a->data;
+    const char * b_data = (const char *) b->data;
+    return a_data < b_data + ggml_nbytes(b) && b_data < a_data + ggml_nbytes(a);
+}
+
 // the inputs of the next split that are computed on the backend of this split before it, and copied to host memory,
 // are copied before this split computes, so that the next split waits for these copies instead of this split
 // e.g. a CPU split runs while a GPU split computes, if it reads only the results of the earlier splits
@@ -2258,6 +2269,20 @@ static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int s
             written = !ggml_is_view_op(node->op) && (node == base || node->view_src == base);
         }
         if (written) {
+            continue;
+        }
+
+        // not if this split uses the memory of the copy: ggml-alloc allocates the copy at the start of the next split,
+        // so it can share memory with a host tensor that this split reads or writes
+        bool in_use = false;
+        for (int j = 0; j < split->graph.n_nodes && !in_use; j++) {
+            const struct ggml_tensor * node = split->graph.nodes[j];
+            in_use = ggml_backend_sched_host_overlap(node, input_cpy);
+            for (int s = 0; s < GGML_MAX_SRC && !in_use; s++) {
+                in_use = ggml_backend_sched_host_overlap(node->src[s], input_cpy);
+            }
+        }
+        if (in_use) {
             continue;
         }
 
