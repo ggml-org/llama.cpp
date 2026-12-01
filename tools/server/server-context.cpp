@@ -3785,6 +3785,10 @@ private:
                 SLT_INF(slot, "recomputed %d tokens, resuming the request\n", slot.prompt.n_tokens());
                 slot.state = slot.preempt_state;
                 slot.preempt_tokens.clear();
+
+                if (slot.state == SLOT_STATE_GENERATING && slot.can_speculate()) {
+                    common_speculative_begin(spec.get(), slot.id, slot.prompt.tokens.get_text_tokens());
+                }
             }
         });
 
@@ -4042,7 +4046,7 @@ private:
 
                     while (slot.prompt.n_tokens() < (int32_t) slot.preempt_tokens.size() && batch.size() < n_batch) {
                         const llama_token cur_tok = slot.preempt_tokens[slot.prompt.n_tokens()];
-                        add_ok &= batch.add(slot.id, cur_tok, slot.prompt.tokens.pos_next(), false, true);
+                        add_ok &= batch.add(slot.id, cur_tok, slot.prompt.tokens.pos_next(), slot.need_embd(), true);
                         slot.prompt.tokens.push_back(cur_tok);
                     }
 
@@ -4794,12 +4798,24 @@ private:
             if (slot.i_batch >= 0) {
                 slot.i_batch -= n_removed_before(slot.i_batch);
             }
+            for (auto & i : slot.spec_i_batch) {
+                i -= n_removed_before(i);
+            }
         }
 
         const int32_t n_removed = n_removed_before(batch.size());
         batch.remove_slot(victim->id, off);
 
         victim->prompt.tokens.keep_first(victim->prompt.n_tokens() - n_removed);
+
+        // the drafts were in the entries removed above, they are made again after resuming
+        if (victim->can_speculate()) {
+            victim->spec_draft.clear();
+            victim->spec_draft_q.clear();
+            victim->spec_i_batch.clear();
+            victim->spec_ckpt.clear();
+            victim->spec_is_replay = false;
+        }
 
         SLT_WRN(*victim, "KV cache is full, pausing the request to recompute it later, n_tokens = %d, n_slots_busy = %d\n",
                 victim->prompt.n_tokens(), n_candidates);
@@ -4885,18 +4901,22 @@ private:
         });
 
         if (ret != 0) {
+            // a failing batch is retried in halves, so with a single token the one at `off` is the one that cannot
+            // get a cell and no smaller batch can fit: make room by pausing a request.
+            // A smaller batch splits the drafts of a slot, which is not supported, so with speculative decoding
+            // a request is paused at the first failure
+            // TODO: should a request be paused before n_batch is halved down to 1?
+            if (ret == 1 && params_base.kv_unified && (n_batch == 1 || spec)) {
+                // idle slots keep their cells until the next task, free them before pausing a running request
+                if (try_clear_idle_slots() || preempt_slot(off)) {
+                    return false; // retry, cells were freed
+                }
+            }
+
             {
                 std::string err;
 
                 if (n_batch == 1 && ret == 1) {
-                    // a failing batch is retried in halves, so here the token at `off` is the one that cannot
-                    // get a cell and no smaller batch can fit: make room by pausing a request
-                    // TODO: should a request be paused before n_batch is halved down to 1?
-                    // idle slots keep their cells until the next task, free them before pausing a running request
-                    if (params_base.kv_unified && (try_clear_idle_slots() || preempt_slot(off))) {
-                        return false; // retry, cells were freed
-                    }
-
                     // TODO: try to terminate only the largest active slot/sequence and continue with the rest
                     //       need to remove the tokens from the current batch too
                     err = "Context size has been exceeded.";

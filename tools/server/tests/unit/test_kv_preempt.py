@@ -86,3 +86,28 @@ def test_kv_preempt_waits_for_group():
         assert group.status_code == 200
         assert single.status_code == 200
         assert single.body["timings"]["predicted_n"] == 90
+
+
+MODEL_DRAFT_FILE_URL = "https://huggingface.co/ggml-org-dev/tiny-llamas/resolve/main/stories15M-q4_0.gguf"
+
+
+@pytest.mark.parametrize("spec_type", ["draft-simple", "ngram-mod"])
+@pytest.mark.parametrize("n_predict_vals", [[70, 70, 70, 70], [90, 90, 90, 90]])
+def test_kv_preempt_with_speculative_decoding(spec_type, n_predict_vals):
+    global server
+    server = ServerPreset.stories15m_moe()
+    server.n_slots = N_SLOTS
+    server.n_ctx = N_CTX
+    server.kv_unified = True
+    server.fa = "off"
+    server.temperature = 0.0
+    server.spec_type = spec_type
+    server.spec_draft_n_min = 4
+    server.spec_draft_n_max = 8
+    if spec_type == "draft-simple":
+        server.model_draft = download_file(MODEL_DRAFT_FILE_URL)
+    server.start()
+    results = run_completions(n_predict_vals)
+    for res, n_predict in zip(results, n_predict_vals):
+        assert res.status_code == 200
+        assert res.body["timings"]["predicted_n"] == n_predict
