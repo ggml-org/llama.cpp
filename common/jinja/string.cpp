@@ -206,6 +206,7 @@ string string::titlecase() {
         return res;
     });
 }
+// mirrors Python str.isspace() (CPython Py_UNICODE_ISSPACE)
 static bool is_unicode_whitespace(uint32_t cp) {
     return (cp >= 0x0009 && cp <= 0x000D) ||
            (cp >= 0x001C && cp <= 0x0020) ||
@@ -229,6 +230,7 @@ static std::vector<uint32_t> decode_utf8_cpts(std::string_view s) {
             cpts.push_back(parsed.codepoint);
             pos += parsed.bytes_consumed;
         } else {
+            // skip invalid UTF-8 bytes so they never match non-strippable raw bytes in the input
             pos += 1;
         }
     }
