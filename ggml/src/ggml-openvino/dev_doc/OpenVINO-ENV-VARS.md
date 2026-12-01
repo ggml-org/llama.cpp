@@ -66,7 +66,7 @@ Each variable turns off an optimization that is on by default, or sets its stren
 | `GGML_OPENVINO_DISABLE_REMOTE_OUTPUTS` | GPU | Boolean | `0` | By default an output tensor in a GPU buffer is bound directly to the infer request when its shape and type match. `1` turns this off. |
 | `GGML_OPENVINO_DISABLE_FUSED_RECURRENCE` | GPU | Boolean | `0` | `1` disables the OpenVINO backend's recurrent replay translation, so replay ops require another eligible GGML backend. For an unfused OpenVINO replay graph, leave this at `0` and use a GPU plugin without the replay fusion pass. |
 | `GGML_OPENVINO_DISABLE_ELTWISE_RANK_ALIGN` | GPU | Boolean | `0` | By default the operands of an element-wise op get the same rank, which works around a GPU plugin defect when the op is fused into RMS norm (gemma-4 in stateful execution gave wrong output). `1` turns the workaround off. |
-| `GGML_OPENVINO_ENABLE_KV_4D` | GPU | Boolean | auto | Bind the KV cache as `[1, ctx, n_heads_kv, head_size]`, so the GPU plugin can update and read it in place. Unset: on with OpenVINO 2026.5 or later, off with older versions (much slower there). `0` forces it off, a positive value forces it on. With OpenVINO 2026.5, `0` can stop a process that runs two models on the GPU at the same time (`CL_OUT_OF_RESOURCES`). |
+| `GGML_OPENVINO_ENABLE_KV_4D` | GPU | Boolean | auto | Bind the KV cache as `[1, ctx, n_heads_kv, head_size]`, so the GPU plugin can update and read it in place. Unset: on with OpenVINO 2026.5 or later, off with older versions (much slower there). `0` forces it off, a positive value forces it on. With OpenVINO 2026.5, `GGML_OPENVINO_ENABLE_KV_4D=0` can stop a process that runs two models on the GPU at the same time (`CL_OUT_OF_RESOURCES`). |
 
 ```bash
 # Find out whether an optimization causes a wrong result: turn it off and compare the output
@@ -76,7 +76,7 @@ GGML_OPENVINO_DEVICE=NPU GGML_OPENVINO_NPU_FAST_MASK=0 \
 
 ## Experimental options
 
-These options are off by default. They are not validated for general use: some help on one model or device and give a wrong or slower result on another.
+Most of these options are off by default. They are not validated for general use: some help on one model or device and give a wrong or slower result on another.
 
 | Variable | Device | Type | Default | Description |
 |---|---|---|---|---|
