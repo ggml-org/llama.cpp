@@ -279,32 +279,95 @@ size_t ggml_vk_codegen_max_tensors(const vk_device & device, size_t anchor_push_
     return limit > base ? (limit - base) / 4 : 0;
 }
 
-// Whether node is a reshape of x, or a view that covers all of x in the same layout (which amounts to
-// a reshape).
-static bool is_reshape_of(const ggml_tensor * node, const ggml_tensor * x) {
-    if (node->src[0] != x) {
+// The part of make_step that depends on the shapes, the layouts and the sizes of the tensors: it
+// checks them, and fills in the step's shape and the offsets that depend on them. Only graph_compute
+// calls it. graph_optimize plans the order and the allocation dependencies without it, so that the
+// plan is the same for every batch (see vk_epilogue_rules::plan). row_size is as for make_step.
+static bool step_layout(const ggml_tensor * node, const ggml_tensor * x, int64_t row_size, vk_epilogue & ep,
+                        vk_epilogue_step & step) {
+    // An empty tensor has nothing to compute, and the shape math would divide by zero.
+    if (ggml_is_empty(node) || ggml_is_empty(x)) {
         return false;
     }
-    if (node->op == GGML_OP_RESHAPE) {
-        return true;
+    // The shape of a step is that of its result. For SET_ROWS and CONCAT, which store x, it is x's.
+    const bool stores_x = node->op == GGML_OP_SET_ROWS || node->op == GGML_OP_CONCAT;
+    for (int d = 0; d < GGML_MAX_DIMS; ++d) {
+        step.ne[d] = stores_x ? x->ne[d] : node->ne[d];
     }
-    // view_offs is relative to the base tensor, and x may itself be a view of it
-    return node->op == GGML_OP_VIEW && node->view_offs == (x->view_src ? x->view_offs : 0) &&
-           ggml_nelements(node) == ggml_nelements(x) && ggml_is_contiguous(node);
+    // A step's result is only written to memory if it's an output, and then emit_store uses its
+    // strides. So the layout doesn't matter, only that the strides are whole elements.
+    auto const whole_elements = [](const ggml_tensor * t) {
+        for (int d = 0; d < GGML_MAX_DIMS; ++d) {
+            if (t->nb[d] % ggml_type_size(t->type) != 0) {
+                return false;
+            }
+        }
+        return true;
+    };
+    switch (node->op) {
+        case GGML_OP_RESHAPE:
+            return true;
+        case GGML_OP_VIEW:
+            // A view that covers all of x in the same layout amounts to a reshape. view_offs is
+            // relative to the base tensor, and x may itself be a view of it.
+            return node->view_offs == (x->view_src ? x->view_offs : 0) && ggml_nelements(node) == ggml_nelements(x) &&
+                   ggml_is_contiguous(node);
+        case GGML_OP_SET_ROWS:
+            return whole_elements(node->src[2]);
+        case GGML_OP_CONCAT: {
+            // Each thread also copies some elements of the other input. Only allow a few per thread
+            // (e.g. a conv state); for more, a separate dispatch is better. An empty other part would
+            // get a binding of size zero.
+            const ggml_tensor * other      = node->src[0] == x ? node->src[1] : node->src[0];
+            const int           dim        = ggml_get_op_params_i32(node, 0);
+            const int64_t       max_copies = 8;
+            return whole_elements(node) && whole_elements(other) && !ggml_is_empty(other) &&
+                   (other->ne[dim] + x->ne[dim] - 1) / x->ne[dim] <= max_copies;
+        }
+        case GGML_OP_CONT:
+        case GGML_OP_DUP:
+        case GGML_OP_CPY:
+            return whole_elements(node) && ggml_nelements(node) == ggml_nelements(x);
+        case GGML_OP_GLU:
+        case GGML_OP_ADD:
+        case GGML_OP_SUB:
+        case GGML_OP_MUL:
+        case GGML_OP_DIV: {
+            // The other input may be broadcast to x's shape, but x itself is never broadcast.
+            const bool          x_is_src0 = node->src[0] == x;
+            const ggml_tensor * other     = x_is_src0 ? node->src[1] : node->src[0];
+            return whole_elements(node) && whole_elements(other) &&
+                   (x_is_src0 ? ggml_can_repeat(other, x) : ggml_are_same_shape(other, x));
+        }
+        case GGML_OP_ROPE: {
+            // The row step needs the whole row in shared memory.
+            const int mode   = ggml_get_op_params_i32(node, 2);
+            const int n_dims = ggml_get_op_params_i32(node, 1);
+            const int n_offs = ggml_get_op_params_i32(node, 15);
+            if (!whole_elements(node) || x->ne[0] != row_size || n_offs + n_dims > x->ne[0]) {
+                return false;
+            }
+            // The four position components of mrope and imrope are n_tokens apart, in the entries that
+            // make_step_ops added after the first.
+            if (mode == GGML_ROPE_TYPE_MROPE || mode == GGML_ROPE_TYPE_IMROPE) {
+                for (int i = 1; i < 4; ++i) {
+                    ep.tensors[step.operand + i].offset += i * x->ne[2] * node->src[1]->nb[0];
+                }
+            }
+            return true;
+        }
+        default:
+            return whole_elements(node);
+    }
 }
 
-// Makes a step from node node_idx, which reads x, the current value, and adds the tensors it reads
-// to ep. Returns false if the node can't be fused. The node's other inputs must be ready, i.e.
-// computed before the anchor. row_size is the row length a row step may use, or 0 if a row step
-// isn't allowed here. The caller checks that the tensors fit. max_binding_size is the most bytes a
-// binding may cover (see vk_epilogue::add_tensor).
-static bool make_step(const ggml_cgraph * cgraph, int anchor_idx, int node_idx, const ggml_tensor * x,
-                      int64_t row_size, const std::function<bool(const ggml_tensor *)> & ready,
-                      uint64_t max_binding_size, vk_epilogue & ep, vk_epilogue_step & step) {
+// The part of make_step that checks the op, its parameters, the types and which tensors the node
+// reads, and fills in the step. It must not look at shapes, layouts or sizes, which can depend on the
+// batch (see step_layout).
+static bool make_step_ops(const ggml_cgraph * cgraph, int anchor_idx, int node_idx, const ggml_tensor * x,
+                          int64_t row_size, const std::function<bool(const ggml_tensor *)> & ready,
+                          uint64_t max_binding_size, vk_epilogue & ep, vk_epilogue_step & step) {
     const ggml_tensor * node = cgraph->nodes[node_idx];
-    if (ggml_is_empty(node) || ggml_is_empty(x)) {
-        return false; // nothing to compute, and the shape math would divide by zero
-    }
     memset(&step, 0, sizeof(step)); // the padding too, since the pipeline signature includes the raw bytes
     step.node = node_idx - anchor_idx;
     step.branch = -1;
@@ -312,12 +375,9 @@ static bool make_step(const ggml_cgraph * cgraph, int anchor_idx, int node_idx, 
     step.type = node->type;
     step.operand = -1;
     step.index = -1;
-    for (int d = 0; d < GGML_MAX_DIMS; ++d) {
-        step.ne[d] = node->ne[d];
-    }
 
     if (node->op == GGML_OP_RESHAPE || node->op == GGML_OP_VIEW) {
-        return is_reshape_of(node, x);
+        return node->src[0] == x;
     }
 
     // the tensors it reads belong to this step, which will be at this index
@@ -332,12 +392,6 @@ static bool make_step(const ggml_cgraph * cgraph, int anchor_idx, int node_idx, 
             (rows->type != GGML_TYPE_I32 && rows->type != GGML_TYPE_I64) || !ready(rows)) {
             return false;
         }
-        for (int d = 0; d < GGML_MAX_DIMS; ++d) {
-            if (dst->nb[d] % ggml_type_size(dst->type) != 0) {
-                return false;
-            }
-            step.ne[d] = x->ne[d]; // the shape of the stored rows
-        }
         step.index = add_tensor(rows);
         return true;
     }
@@ -347,44 +401,22 @@ static bool make_step(const ggml_cgraph * cgraph, int anchor_idx, int node_idx, 
         const bool x_is_src0 = node->src[0] == x;
         const bool x_is_src1 = node->src[1] == x;
         const ggml_tensor * other = x_is_src0 ? node->src[1] : node->src[0];
-        // (an empty other part would get a binding of size zero)
-        if (x_is_src0 == x_is_src1 || !supported_type(node->type) || other->type != node->type || !ready(other) ||
-            ggml_is_empty(other)) {
-            return false;
-        }
-        for (int d = 0; d < GGML_MAX_DIMS; ++d) {
-            if (node->nb[d] % ggml_type_size(node->type) != 0 || other->nb[d] % ggml_type_size(other->type) != 0) {
-                return false;
-            }
-            step.ne[d] = x->ne[d]; // the shape of x's part
-        }
-        // Each thread also copies some elements of the other input. Only allow a few per thread (e.g.
-        // a conv state); for more, a separate dispatch is better.
-        const int     dim        = ggml_get_op_params_i32(node, 0);
-        const int64_t max_copies = 8;
-        if ((other->ne[dim] + x->ne[dim] - 1) / x->ne[dim] > max_copies) {
+        if (x_is_src0 == x_is_src1 || !supported_type(node->type) || other->type != node->type || !ready(other)) {
             return false;
         }
         step.operand   = add_tensor(other);
         step.x_is_src1 = x_is_src1;
-        step.dim       = dim;
+        step.dim       = ggml_get_op_params_i32(node, 0);
         return true;
     }
 
-    // A step's result is only written to memory if it's an output, and then emit_store uses its strides.
-    // So the layout doesn't matter here, only that the strides are whole elements.
     if (!supported_type(node->type)) {
         return false;
-    }
-    for (int d = 0; d < GGML_MAX_DIMS; ++d) {
-        if (node->nb[d] % ggml_type_size(node->type) != 0) {
-            return false;
-        }
     }
 
     // CONT and DUP don't change the value. CPY is a store, in the layout and type of its destination.
     if (node->op == GGML_OP_CONT || node->op == GGML_OP_DUP || node->op == GGML_OP_CPY) {
-        return node->src[0] == x && ggml_nelements(node) == ggml_nelements(x);
+        return node->src[0] == x;
     }
 
     switch (node->op) {
@@ -409,15 +441,6 @@ static bool make_step(const ggml_cgraph * cgraph, int anchor_idx, int node_idx, 
             const ggml_tensor * other = x_is_src0 ? node->src[1] : node->src[0];
             if (!supported_type(other->type)) {
                 return false;
-            }
-            // The other input may be broadcast to x's shape, but x itself is never broadcast.
-            if (x_is_src0 ? !ggml_can_repeat(other, x) : !ggml_are_same_shape(other, x)) {
-                return false;
-            }
-            for (int d = 0; d < GGML_MAX_DIMS; ++d) {
-                if (other->nb[d] % ggml_type_size(other->type) != 0) {
-                    return false;
-                }
             }
             if (!ready(other)) {
                 return false;
@@ -462,13 +485,13 @@ static bool make_step(const ggml_cgraph * cgraph, int anchor_idx, int node_idx, 
             const int mode = ip[2], n_dims = ip[1], n_offs = ip[15];
             const ggml_tensor * pos = node->src[1];
             const ggml_tensor * ff  = node->src[2];
-            // mrope and imrope have four position components of n_tokens each. Each gets its own entry, with
-            // its own offset, and they share one binding.
+            // mrope and imrope have four position components of n_tokens each. Each gets its own entry, and
+            // they share one binding. step_layout sets the offsets of the entries after the first.
             const bool multi = mode == GGML_ROPE_TYPE_MROPE || mode == GGML_ROPE_TYPE_IMROPE;
             const size_t n_pos = multi ? 4 : 1;
-            if (row_size == 0 || node->src[0] != x || x->ne[0] != row_size ||
+            if (row_size == 0 || node->src[0] != x ||
                 (mode != GGML_ROPE_TYPE_NORMAL && mode != GGML_ROPE_TYPE_NEOX && !multi) || n_dims % 2 != 0 || n_offs % 2 != 0 ||
-                n_offs + n_dims > x->ne[0] || pos->type != GGML_TYPE_I32 || !ready(pos) ||
+                pos->type != GGML_TYPE_I32 || !ready(pos) ||
                 (ff && (ff->type != GGML_TYPE_F32 || !ready(ff)))) {
                 return false;
             }
@@ -480,7 +503,7 @@ static bool make_step(const ggml_cgraph * cgraph, int anchor_idx, int node_idx, 
             }
             step.operand = add_tensor(pos);
             for (size_t i = 1; i < n_pos; ++i) {
-                ep.add_tensor(pos, step_idx, false, i * x->ne[2] * pos->nb[0], max_binding_size);
+                ep.add_tensor(pos, step_idx, false, 0, max_binding_size);
             }
             step.index   = ff ? add_tensor(ff) : -1;
             return true;
@@ -488,6 +511,25 @@ static bool make_step(const ggml_cgraph * cgraph, int anchor_idx, int node_idx, 
         default:
             return false;
     }
+}
+
+// Makes a step from node node_idx, which reads x, the current value, and adds the tensors it reads
+// to ep. Returns false if the node can't be fused. The node's other inputs must be ready, i.e.
+// computed before the anchor. row_size is the row length a row step may use, or 0 if a row step
+// isn't allowed here. The caller checks that the tensors fit. max_binding_size is the most bytes a
+// binding may cover (see vk_epilogue::add_tensor). In planning mode (graph_optimize), only the op, its
+// parameters, the types and which tensors the node reads are checked (make_step_ops); otherwise also
+// the shapes and the layouts (step_layout).
+static bool make_step(const ggml_cgraph * cgraph, int anchor_idx, int node_idx, const ggml_tensor * x,
+                      int64_t row_size, const std::function<bool(const ggml_tensor *)> & ready,
+                      uint64_t max_binding_size, bool plan, vk_epilogue & ep, vk_epilogue_step & step) {
+    const size_t n_tensors = ep.tensors.size();
+    if (!make_step_ops(cgraph, anchor_idx, node_idx, x, row_size, ready, max_binding_size, ep, step) ||
+        (!plan && !step_layout(cgraph->nodes[node_idx], x, row_size, ep, step))) {
+        ep.truncate_tensors(n_tensors);
+        return false;
+    }
+    return true;
 }
 
 // Drops the last step of the trunk, and the tensors it added.
@@ -508,12 +550,18 @@ static void drop_last_trunk_step(vk_epilogue & ep) {
 // Describes v as a view of x. Fails unless x is contiguous, so that an element's position in memory
 // is its index in the trunk, and each element of x appears at most once in v. That holds when each
 // stride, in increasing order, is larger than the extent covered by the smaller strides.
-static bool view_of(const ggml_tensor * v, const ggml_tensor * x, vk_epilogue_view & view) {
-    const ggml_tensor * base      = x->view_src ? x->view_src : x;
-    const size_t        base_offs = x->view_src ? x->view_offs : 0;
-    const size_t        esize     = ggml_type_size(x->type);
-    if (!ggml_is_contiguous(x) || v->type != x->type || v->view_src != base || v->view_offs < base_offs ||
-        (v->view_offs - base_offs) % esize != 0 || ggml_is_empty(v)) {
+// In planning mode (graph_optimize), only the type and the base tensor are checked.
+static bool view_of(const ggml_tensor * v, const ggml_tensor * x, vk_epilogue_view & view, bool plan = false) {
+    const ggml_tensor * base = x->view_src ? x->view_src : x;
+    if (v->type != x->type || v->view_src != base) {
+        return false;
+    }
+    if (plan) {
+        return true;
+    }
+    const size_t base_offs = x->view_src ? x->view_offs : 0;
+    const size_t esize     = ggml_type_size(x->type);
+    if (!ggml_is_contiguous(x) || v->view_offs < base_offs || (v->view_offs - base_offs) % esize != 0 || ggml_is_empty(v)) {
         return false;
     }
     view.offset = (int64_t) ((v->view_offs - base_offs) / esize);
@@ -574,7 +622,7 @@ struct epilogue_search {
     bool make(int i, const ggml_tensor * x, size_t outputs, bool trunk, vk_epilogue_step & step) const {
         const int64_t row_size = trunk && ep.row_step < 0 ? rules.row_size : 0;
         const size_t n_tensors = ep.tensors.size();
-        if (!make_step(cgraph, anchor_idx, i, x, row_size, rules.ready, rules.max_binding_size, ep, step)) {
+        if (!make_step(cgraph, anchor_idx, i, x, row_size, rules.ready, rules.max_binding_size, rules.plan, ep, step)) {
             return false;
         }
         if (ep.tensors.size() + outputs > rules.max_tensors || ep.buffers.size() + outputs > rules.max_buffers) {
@@ -653,7 +701,7 @@ static std::vector<branch_value> find_branches(epilogue_search & s, int x_idx) {
             if (cur.branch < 0 && ggml_op_is_empty(node->op)) {
                 // A view of the trunk's result: its readers may start branches.
                 vk_epilogue_view view;
-                if (view_of(node, x, view)) {
+                if (view_of(node, x, view, s.rules.plan)) {
                     values.push_back({ node, j, -1 });
                 }
                 continue;
@@ -666,7 +714,7 @@ static std::vector<branch_value> find_branches(epilogue_search & s, int x_idx) {
                 vk_epilogue_branch branch;
                 branch.has_view = cur.t != x;
                 if (branch.has_view) {
-                    view_of(cur.t, x, branch.view);
+                    view_of(cur.t, x, branch.view, s.rules.plan);
                 }
                 step.branch = (int) s.ep.branches.size();
                 s.ep.branches.push_back(branch);
@@ -770,8 +818,12 @@ static bool finish_trunk(epilogue_search & s, std::vector<int> & idxs) {
 // Checks the in-place nodes, whose result is a view of the memory they overwrite. The generated code
 // keeps values in registers and only writes the outputs to memory, so an in-place node's write is
 // lost unless it is an output. And a later fused node that reads that memory other than through the
-// in-place node would get the old value. Returns true if either happens.
-static bool in_place_lost(const ggml_cgraph * cgraph, const vk_epilogue & ep, const std::vector<int> & nodes) {
+// in-place node would get the old value. Returns true if either happens. In planning mode, views of
+// one tensor count as overlapping, because their offsets can depend on the batch.
+static bool in_place_lost(const ggml_cgraph * cgraph, const vk_epilogue & ep, const std::vector<int> & nodes, bool plan) {
+    auto const shares = [](const ggml_tensor * a, const ggml_tensor * b) {
+        return (a->view_src ? a->view_src : a) == (b->view_src ? b->view_src : b);
+    };
     for (size_t i = 0; i < nodes.size(); ++i) {
         const ggml_tensor * w = cgraph->nodes[nodes[i]];
         if (ggml_op_is_empty(w->op) || !w->view_src) {
@@ -787,7 +839,7 @@ static bool in_place_lost(const ggml_cgraph * cgraph, const vk_epilogue & ep, co
                 while (ggml_op_is_empty(t->op) && t->src[0] && t != w) {
                     t = t->src[0];
                 }
-                if (t != w && ggml_vk_codegen_views_overlap(r->src[s], w)) {
+                if (t != w && (plan ? shares(r->src[s], w) : ggml_vk_codegen_views_overlap(r->src[s], w))) {
                     return true;
                 }
             }
@@ -801,10 +853,12 @@ bool ggml_vk_codegen_find_epilogue(const ggml_cgraph * cgraph, int anchor_idx, c
     ep.clear();
     nodes.clear();
     const ggml_tensor * anchor = cgraph->nodes[anchor_idx];
-    // An empty anchor is never dispatched, and the shape math would divide by zero.
-    if (anchor->type != GGML_TYPE_F32 || !ggml_is_contiguous(anchor) || ggml_is_empty(anchor)) {
+    // An empty anchor is never dispatched, and the shape math would divide by zero. In planning mode,
+    // the layout isn't checked (see step_layout).
+    if (anchor->type != GGML_TYPE_F32 || (!rules.plan && (!ggml_is_contiguous(anchor) || ggml_is_empty(anchor)))) {
         return false;
     }
+    ep.plan = rules.plan;
     epilogue_search s = { cgraph, anchor_idx, rules, ep };
 
     const int x_idx = find_trunk(s);
@@ -825,7 +879,7 @@ bool ggml_vk_codegen_find_epilogue(const ggml_cgraph * cgraph, int anchor_idx, c
     // There must be something to compute, not just a store.
     const bool computes = std::any_of(ep.steps.begin(), ep.steps.end(),
         [](const vk_epilogue_step & t) { return t.op != GGML_OP_RESHAPE && t.op != GGML_OP_VIEW; });
-    if (!ok || !computes || in_place_lost(cgraph, ep, nodes)) {
+    if (!ok || !computes || in_place_lost(cgraph, ep, nodes, rules.plan)) {
         ep.clear();
         nodes.clear();
         return false;
