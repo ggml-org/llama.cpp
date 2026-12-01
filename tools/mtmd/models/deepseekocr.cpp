@@ -205,20 +205,43 @@ ggml_tensor * mtmd_graph_deepseekocr::build_sam(ggml_tensor * inp_raw) {
                               ggml_cont(ctx0, ggml_permute(ctx0, qr, 0, 2, 1, 3))); // [B*n_heads, W, H, W]
             rw   = ggml_cont(ctx0, ggml_permute(ctx0, rw, 0, 2, 1, 3)); // [B*n_heads, H, W, W]
             rw   = ggml_reshape_4d(ctx0, rw, W, 1, W * H, n_heads * B);
-            rw   = ggml_repeat_4d(ctx0, rw, W, H, W * H, n_heads * B);
             rh   = ggml_mul_mat(ctx0, rh, qr); // [B*n_heads, H, W, H]
             rh   = ggml_reshape_4d(ctx0, rh, 1, H, W * H, n_heads * B);
-            mask = ggml_add(ctx0, rw, rh); // [B*n_heads, H*W, H, W]
-            mask = ggml_reshape_4d(ctx0, mask, W * H, W * H, n_heads, B);
-            // casting mask to F16 only required when flash-attn is enabled
-            if (flash_attn_type == MTMD_FLASH_ATTN_TYPE_ENABLED) {
-                mask = ggml_cast(ctx0, mask, GGML_TYPE_F16);
-            }
 
             const float scale = 1.0f / sqrtf(static_cast<float>(d_heads));
 
-            cur = build_attn(layer.o_w, layer.o_b, Q, K, V, mask, scale,
-                             il); // [B, H*W, n_embd]
+            if (B == 1 && W * H > 64 * 64) {
+                // large global view (2048 px: 16384 positions): the full bias is n_heads x 16384 x 16384,
+                // so attend in blocks of whole query rows, each block holding about 256 MiB of f32 scores
+                const int64_t n_pos   = W * H;
+                const int64_t n_block = std::max<int64_t>(W, (64ll * 1024 * 1024 / (n_pos * n_heads)) / W * W);
+                ggml_tensor * out = nullptr;
+                for (int64_t q0 = 0; q0 < n_pos; q0 += n_block) {
+                    const int64_t nq = std::min(n_block, n_pos - q0);
+                    ggml_tensor * q_b  = ggml_view_4d(ctx0, Q, d_heads, n_heads, nq, B, Q->nb[1], Q->nb[2], Q->nb[3], q0 * Q->nb[2]);
+                    ggml_tensor * rw_b = ggml_view_4d(ctx0, rw, W, 1, nq, n_heads, rw->nb[1], rw->nb[2], rw->nb[3], q0 * rw->nb[2]);
+                    ggml_tensor * rh_b = ggml_view_4d(ctx0, rh, 1, H, nq, n_heads, rh->nb[1], rh->nb[2], rh->nb[3], q0 * rh->nb[2]);
+                    mask = ggml_add(ctx0, ggml_repeat_4d(ctx0, ggml_cont(ctx0, rw_b), W, H, nq, n_heads), ggml_cont(ctx0, rh_b));
+                    mask = ggml_reshape_4d(ctx0, mask, n_pos, nq, n_heads, B);
+                    if (flash_attn_type == MTMD_FLASH_ATTN_TYPE_ENABLED) {
+                        mask = ggml_cast(ctx0, mask, GGML_TYPE_F16);
+                    }
+                    ggml_tensor * o = build_attn(nullptr, nullptr, q_b, K, V, mask, scale, il); // [n_embd, nq]
+                    out = out ? ggml_concat(ctx0, out, o, 1) : o;
+                }
+                cur = ggml_add(ctx0, build_mm(layer.o_w, out), layer.o_b);
+            } else {
+                rw   = ggml_repeat_4d(ctx0, rw, W, H, W * H, n_heads * B);
+                mask = ggml_add(ctx0, rw, rh); // [B*n_heads, H*W, H, W]
+                mask = ggml_reshape_4d(ctx0, mask, W * H, W * H, n_heads, B);
+                // casting mask to F16 only required when flash-attn is enabled
+                if (flash_attn_type == MTMD_FLASH_ATTN_TYPE_ENABLED) {
+                    mask = ggml_cast(ctx0, mask, GGML_TYPE_F16);
+                }
+
+                cur = build_attn(layer.o_w, layer.o_b, Q, K, V, mask, scale,
+                                 il); // [B, H*W, n_embd]
+            }
             cur = ggml_reshape_4d(ctx0, ggml_cont(ctx0, cur), n_embd, W, H, B);
         }
 
