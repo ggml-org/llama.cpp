@@ -544,16 +544,17 @@ value for_statement::execute_impl(context & ctx) const {
     if (is_val<value_string>(iterable_val)) {
         // jinja2 iterates a string one character at a time; string indexing here is byte-based,
         // so this matches the existing subscript and slice semantics
-        auto chars = mk_val<value_array>();
         // iterable_val is rebound below, so hold an explicit reference to the source
         const value str_owner = iterable_val;
         const auto * str_val = cast_val<value_string>(str_owner);
+        std::vector<value> chars;
+        chars.reserve(str_val->val_str.length());
         for (size_t i = 0; i < str_val->val_str.length(); ++i) {
             if (auto byte = str_val->val_str.byte_at(i)) {
-                chars->push_back(mk_val<value_string>(std::string(1, *byte)));
+                chars.push_back(mk_val<value_string>(std::string(1, *byte)));
             }
         }
-        iterable_val = chars;
+        iterable_val = mk_val<value_array>(std::move(chars));
     }
 
     std::vector<value> items;
