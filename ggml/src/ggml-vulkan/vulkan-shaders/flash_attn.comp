@@ -563,7 +563,7 @@ void main() {
 
             FLOAT_TYPE Pf[rows_per_thread];
             [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
-                Pf[r] = FLOAT_TYPE(exp(float(Sf[r][c]) - Mf[r]));
+                Pf[r] = kv_active ? FLOAT_TYPE(exp(float(Sf[r][c]) - Mf[r])) : FLOAT_TYPE(0);
                 Lf[r] += Pf[r];
             }
 

@@ -17535,9 +17535,10 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                         op->src[1]->ne[3] != 1 || op->src[2]->ne[3] != 1) {
                         return false;
                     }
-                    // f16 K/V rows are read with 8-byte loads
+                    // f16/f32 K/V rows are read as vec4
                     auto misaligned = [](const ggml_tensor * t) {
-                        return (t->type == GGML_TYPE_F16 || t->type == GGML_TYPE_BF16) && (t->nb[1] | t->nb[2]) % (4 * sizeof(ggml_fp16_t)) != 0;
+                        return (t->type == GGML_TYPE_F16 || t->type == GGML_TYPE_BF16 || t->type == GGML_TYPE_F32) &&
+                               (t->nb[1] | t->nb[2]) % (4 * ggml_type_size(t->type)) != 0;
                     };
                     if (misaligned(op->src[1]) || misaligned(op->src[2])) {
                         return false;
