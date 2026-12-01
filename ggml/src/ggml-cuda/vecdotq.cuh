@@ -112,16 +112,10 @@ static __device__ __forceinline__ uint32_t unpack_ksigns(const uint8_t v) {
 #define VDR_Q2_0_Q8_1_MMVQ 1  // Process one 32-element chunk at a time for parallelism
 #define VDR_Q2_0_Q8_1_MMQ  2  // Q2_0 group 64: 128 bits (4 ints) per block, 2 32-element chunks
 
-// Ternary: one 32-element chunk per vec_dot call (QK_K = 256 elements per block, 8 chunks).
 #define VDR_TQ1_0_Q8_1_MMVQ 1
-// MMQ unpacks the trits to signed bytes in the tile loader, so the tile row has the Q8_0 shape:
-// 8 ints (32 bytes) per 32-element chunk, consumed by the regular q8_0 vec_dot (dp4a or mma).
 #define VDR_TQ1_0_Q8_1_MMQ  8
 
-// TQ2_0: same shape as TQ1_0 (QK_K = 256 elements per block, 8 chunks of 32 elements).
 #define VDR_TQ2_0_Q8_1_MMVQ 1
-// MMQ expands the digits to signed bytes in the tile loader, so the tile row has the Q8_0 shape:
-// 8 ints (32 bytes) per 32-element chunk, consumed by the regular q8_0 vec_dot (dp4a or mma).
 #define VDR_TQ2_0_Q8_1_MMQ  8
 
 #define VDR_Q4_0_Q8_1_MMVQ 2
@@ -809,24 +803,28 @@ static __device__ __forceinline__ float vec_dot_q2_0_q8_1(
     return d2 * d8 * sumi;
 }
 
-// Load 4 bytes from a 2-byte-aligned TQ block using 4-byte-aligned reads.
-// Callers shift p back by 2 bytes when kbx is odd so all word accesses stay 4-byte aligned.
+static __device__ __forceinline__ int ggml_cuda_tq_funnelshift_r(
+    const uint32_t lo, const uint32_t hi, const int odd) {
+#if defined(GGML_USE_MUSA)
+    return odd ? (int) ((lo >> 16) | (hi << 16)) : (int) lo;
+#else
+    return (int) __funnelshift_r(lo, hi, 16 * odd);
+#endif // defined(GGML_USE_MUSA)
+}
+
+// Load 4 bytes from a 2-byte-aligned TQ block via 4-byte-aligned reads.
 static __device__ __forceinline__ int ggml_cuda_tq_load_u32(
     const uint32_t * p, const int idx, const int odd) {
     const uint32_t p0 = p[idx];
     const uint32_t p1 = odd ? p[idx + 1] : 0u;
-#if defined(GGML_USE_MUSA)
-    return odd ? (int) ((p0 >> 16) | (p1 << 16)) : (int) p0;
-#else
-    return (int) __funnelshift_r(p0, p1, 16 * odd);
-#endif // defined(GGML_USE_MUSA)
+    return ggml_cuda_tq_funnelshift_r(p0, p1, odd);
 }
 
 static __device__ __forceinline__ float vec_dot_tq1_0_q8_1(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
 
-    const int odd = kbx & 1;
     const block_tq1_0 * bq = (const block_tq1_0 *) vbq + kbx;
+    const int odd = ((uintptr_t) bq->qs >> 1) & 1;
     const uint32_t * p = (const uint32_t *)((const char *) bq->qs - 2 * odd);
 
     const int w_04 = ggml_cuda_tq_load_u32(p, iqs, odd);
@@ -839,7 +837,6 @@ static __device__ __forceinline__ float vec_dot_tq1_0_q8_1(
     float sumf = 0.0f;
     float sumy = 0.0f;
 
-    // Elements 0..159 (chunks k = 0..4): sequential *3 unpack across all 8 threads.
 #pragma unroll
     for (int k = 0; k < 5; ++k) {
         const int u = get_int_b4(bq8_1[k].qs, iqs);
@@ -857,7 +854,6 @@ static __device__ __forceinline__ float vec_dot_tq1_0_q8_1(
         sumf += ds8f.x * sumi;
     }
 
-    // Elements 160..191 (chunk k = 5).
     {
         const int p3_5 = (iqs < 4) ? 1 : 3;
         const int u5 = get_int_b4(bq8_1[5].qs, iqs);
@@ -876,7 +872,6 @@ static __device__ __forceinline__ float vec_dot_tq1_0_q8_1(
         sumf += ds8f.x * sumi;
     }
 
-    // Elements 192..223 (chunk k = 6): advance trit position by +2.
     {
         const int u6 = get_int_b4(bq8_1[6].qs, iqs);
         const float2 ds8f = __half22float2(bq8_1[6].ds);
@@ -892,7 +887,6 @@ static __device__ __forceinline__ float vec_dot_tq1_0_q8_1(
         sumf += ds8f.x * sumi;
     }
 
-    // Elements 224..255 (chunk k = 7): qs[32..47]*81 for iqs < 4, qh[0..3]*{1,3,9,27} for iqs >= 4.
     {
         static constexpr int p3_7_table[8] = {81, 81, 81, 81, 1, 3, 9, 27};
         const int u7 = get_int_b4(bq8_1[7].qs, iqs);
@@ -904,7 +898,7 @@ static __device__ __forceinline__ float vec_dot_tq1_0_q8_1(
         sumf += ds8f.x * sumi;
     }
 
-    // All 8 threads accumulate all 8 chunks of y, so divide y bias by 8.
+    // Divide y bias by 8 (shared by 8 threads).
     return (float) bq->d * (sumf - 0.125f * sumy);
 }
 
@@ -916,21 +910,16 @@ static __device__ __forceinline__ float vec_dot_tq2_0_q8_1(
     const int j    = 2 * iqs;
     const block_q8_1 * bq8_half = bq8_1 + 4 * c;
 
-    const int odd = kbx & 1;
     const block_tq2_0 * bq = (const block_tq2_0 *) vbq + kbx;
+    const int odd = ((uintptr_t) bq->qs >> 1) & 1;
     const uint32_t * p = (const uint32_t *)((const char *) bq->qs - 2 * odd);
 
     const uint32_t p0 = p[j + 0];
     const uint32_t p1 = p[j + 1];
     const uint32_t p2 = odd ? p[j + 2] : 0u;
 
-#if defined(GGML_USE_MUSA)
-    const int my_w0 = odd ? (int) ((p0 >> 16) | (p1 << 16)) : (int) p0;
-    const int my_w1 = odd ? (int) ((p1 >> 16) | (p2 << 16)) : (int) p1;
-#else
-    const int my_w0 = (int) __funnelshift_r(p0, p1, 16 * odd);
-    const int my_w1 = (int) __funnelshift_r(p1, p2, 16 * odd);
-#endif // defined(GGML_USE_MUSA)
+    const int my_w0 = ggml_cuda_tq_funnelshift_r(p0, p1, odd);
+    const int my_w1 = ggml_cuda_tq_funnelshift_r(p1, p2, odd);
 
     float sumf = 0.0f;
     float sumy = 0.0f;
@@ -949,7 +938,7 @@ static __device__ __forceinline__ float vec_dot_tq2_0_q8_1(
         sumf    += ds8f.x * sumi;
     }
 
-    // 4 lanes share each 4-block half of y, so divide y bias by 4.
+    // Divide y bias by 4 (shared by 4 lanes).
     return (float) bq->d * (sumf - 0.25f * sumy);
 }
 

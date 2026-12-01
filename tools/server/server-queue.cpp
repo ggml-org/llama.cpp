@@ -114,9 +114,7 @@ void server_queue::pop_deferred_task(int id_slot) {
 
 void server_queue::wait_until_no_sleep() {
     std::unique_lock<std::mutex> lock(mutex_tasks);
-    if (!sleeping) {
-        return;
-    } else {
+    if (sleeping) {
         if (!req_stop_sleeping) {
             QUE_DBG("%s", "requesting to stop sleeping\n");
             req_stop_sleeping = true;
@@ -127,6 +125,13 @@ void server_queue::wait_until_no_sleep() {
             return !sleeping;
         });
     }
+    n_inflight++;
+}
+
+void server_queue::release_inflight() {
+    std::unique_lock<std::mutex> lock(mutex_tasks);
+    GGML_ASSERT(n_inflight > 0);
+    n_inflight--;
 }
 
 void server_queue::terminate() {
@@ -289,7 +294,7 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
     constexpr auto max_wait_time = std::chrono::seconds(1);
     auto should_sleep = [&]() -> bool {
         // caller must hold mutex_tasks
-        if (idle_sleep_ms < 0) {
+        if (idle_sleep_ms < 0 || n_inflight > 0) {
             return false;
         }
         int64_t now = ggml_time_ms();
@@ -424,15 +429,20 @@ void server_response::remove_waiting_task_ids(const std::unordered_set<int> & id
     }
 }
 
+static server_task_result_ptr make_result_terminated(const std::unordered_set<int> & id_tasks) {
+    GGML_ASSERT(!id_tasks.empty());
+    auto res = std::make_unique<server_task_result_error>();
+    res->id       = *id_tasks.begin();
+    res->err_type = ERROR_TYPE_UNAVAILABLE;
+    res->err_msg  = "server is shutting down";
+    return res;
+}
+
 server_task_result_ptr server_response::recv(const std::unordered_set<int> & id_tasks) {
     while (true) {
         std::unique_lock<std::mutex> lock(mutex_results);
         condition_results.wait(lock, [&]{
-            if (!running) {
-                RES_DBG("%s : queue result stop\n", "recv");
-                std::terminate(); // we cannot return here since the caller is HTTP code
-            }
-            return !queue_results.empty();
+            return !running || !queue_results.empty();
         });
 
         for (size_t i = 0; i < queue_results.size(); i++) {
@@ -441,6 +451,11 @@ server_task_result_ptr server_response::recv(const std::unordered_set<int> & id_
                 queue_results.erase(queue_results.begin() + i);
                 return res;
             }
+        }
+
+        if (!running) {
+            RES_DBG("%s", "queue result stop\n");
+            return make_result_terminated(id_tasks);
         }
     }
 
@@ -460,11 +475,12 @@ server_task_result_ptr server_response::recv_with_timeout(const std::unordered_s
             }
         }
 
-        std::cv_status cr_res = condition_results.wait_until(lock, deadline);
         if (!running) {
-            RES_DBG("%s : queue result stop\n", __func__);
-            std::terminate(); // we cannot return here since the caller is HTTP code
+            RES_DBG("%s", "queue result stop\n");
+            return make_result_terminated(id_tasks);
         }
+
+        std::cv_status cr_res = condition_results.wait_until(lock, deadline);
         if (cr_res == std::cv_status::timeout) {
             return nullptr;
         }
@@ -505,6 +521,7 @@ void server_response::broadcast(server_task_result_ptr && result) {
 }
 
 void server_response::terminate() {
+    std::unique_lock<std::mutex> lock(mutex_results);
     running = false;
     condition_results.notify_all();
 }
