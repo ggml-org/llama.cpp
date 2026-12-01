@@ -1,8 +1,8 @@
 <!--
 	The row's hover actions: the favorite's heart and, on a model that hears, the microphone that
 	links it to the conversation's dictation. That microphone is revealed with the rest, the model's
-	own part being marked at the head of its row; it shows what a press would undo only under the
-	pointer aimed at it. The model's details are not among these actions - the row's right-click menu
+	own part being marked at the head of its row; the row's pointer shows what a press would undo.
+The model's details are not among these actions - the row's right-click menu
 	carries that, beside the load and unload the row's own control does.
 -->
 <script lang="ts">
@@ -52,11 +52,11 @@
 >
 	{#if canDictate}
 		<!-- a press links a model to the conversation's dictation, or unlinks the chosen one. It is
-		     revealed with the other actions, and only the pointer aimed at the microphone itself earns
-		     the crossed version: what handing it back costs is not the row's business -->
+		     revealed with the other actions, and the row's pointer is what shows the crossed version:
+		     reading the row already tells you whose microphone this is -->
 		<span
 			class={[
-				'relative group/mic',
+				'relative',
 				revealOnHover ? revealClass : '',
 				// a linked model keeps its place while the icon changes under the pointer
 				chosen && 'flex size-5 items-center justify-center'
@@ -65,7 +65,7 @@
 			data-slot="model-dictation-action"
 		>
 			{#if chosen}
-				<span class="group-hover/mic:hidden">
+				<span class="group-hover:hidden">
 					<ActionIcon
 						class={micClass}
 						icon={Mic}
@@ -76,7 +76,7 @@
 					/>
 				</span>
 
-				<span class="hidden group-hover/mic:flex">
+				<span class="hidden group-hover:flex">
 					<ActionIcon
 						class={micClass}
 						icon={MicOff}

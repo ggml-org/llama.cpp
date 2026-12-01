@@ -198,7 +198,7 @@ describe('voice roles in the model picker', () => {
 		expect(loaded).toEqual([ASR.model]);
 	});
 
-	it('shows the crossed microphone only under the pointer', () => {
+	it('shows the crossed microphone only under the row’s pointer', () => {
 		useTranscriptionModel(ASR.model);
 
 		const screen = renderList(CHAT.model);
@@ -212,9 +212,9 @@ describe('voice roles in the model picker', () => {
 		// it waits hidden until the pointer arrives: the link is what a press would undo, not what
 		// the row advertises
 		expect(mics).toHaveLength(2);
-		expect(mics[0].className).toContain('group-hover/mic:hidden');
+		expect(mics[0].className).toContain('group-hover:hidden');
 		expect(mics[1].classList.contains('hidden')).toBe(true);
-		expect(mics[1].className).toContain('group-hover/mic:flex');
+		expect(mics[1].className).toContain('group-hover:flex');
 	});
 
 	it('hangs a model kept only for dictation under the conversation\u2019s model', () => {
