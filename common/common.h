@@ -60,6 +60,8 @@ struct common_adapter_lora_info {
     std::string prompt_prefix;
 
     struct llama_adapter_lora * ptr;
+
+    bool gated = false; // applies only to the gated batch entries
 };
 
 using llama_tokens = std::vector<llama_token>;
@@ -1124,6 +1126,7 @@ struct common_batch {
         std::vector<llama_seq_id> seq_ids_extra; // see add_seq()
         int32_t      decision_order = 0; // see llama_batch_ext_set_decision_order()
         int32_t      decision_group = 0; // see llama_batch_ext_set_decision_group()
+        bool         lora_gate = false;  // see llama_batch_ext_set_lora_gate()
         int32_t      embd_row = -1; // see add_embd_row(), -1 if none
         int32_t      state_row = -1; // see set_embd_state_row(), -1 if none
     };
@@ -1157,6 +1160,8 @@ struct common_batch {
     bool add_seq(int32_t idx, llama_seq_id seq_id);
 
     bool set_output(int32_t idx, bool value);
+
+    bool set_lora_gate(int32_t idx, bool value);
 
     // attach a token embedding to the entry at idx, can only be set once per entry
     bool set_embd(int32_t idx, llama_embd embd);

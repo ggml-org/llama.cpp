@@ -3000,6 +3000,12 @@ ggml_cgraph * llama_context::graph_reserve(
 
     ubatch_prepare_reserve(ubatch, n_outputs, sampling.samplers, cparams.n_outputs_max_per_seq);
 
+    // reserve for the worst case, where all entries use the gated adapter
+    if (std::any_of(loras->begin(), loras->end(), [](const auto & lora) { return lora.first->gated; })) {
+        ubatch.data->lora_gate.assign(ubatch.n_tokens, 1);
+        ubatch.lora_gate = ubatch.data->lora_gate.data();
+    }
+
     auto * res = gf_res_reserve.get();
 
     const auto gparams = graph_params(res, ubatch, mctx, ctx_type_to_graph_type(cparams.ctx_type));

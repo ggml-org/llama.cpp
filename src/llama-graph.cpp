@@ -17,6 +17,7 @@
 #include "llama-memory-hybrid-iswa.h"
 #include "llama-memory-recurrent.h"
 
+#include <algorithm>
 #include <cassert>
 #include <cmath>
 #include <algorithm>
@@ -390,6 +391,41 @@ void llm_graph_input_out_ids::set_input(const llama_ubatch * ubatch) {
             data[n_outputs++] = i;
         }
     }
+}
+
+void llm_graph_input_lora_gate::set_input(const llama_ubatch * ubatch) {
+    GGML_ASSERT(ubatch->lora_gate);
+
+    const uint32_t n_tokens = ubatch->n_tokens;
+
+    // a tensor that no matmul reads is not allocated
+    if (gate->buffer) {
+        GGML_ASSERT(ggml_backend_buffer_is_host(gate->buffer));
+
+        float * data = (float *) gate->data;
+        for (uint32_t i = 0; i < n_tokens; ++i) {
+            data[i] = ubatch->lora_gate[i] ? 1.0f : 0.0f;
+        }
+    }
+
+    if (gate_out->buffer) {
+        GGML_ASSERT(ggml_backend_buffer_is_host(gate_out->buffer));
+
+        // same row order as llm_graph_input_out_ids
+        float * data = (float *) gate_out->data;
+        uint32_t n_out = 0;
+        for (uint32_t i = 0; i < n_tokens; ++i) {
+            if (n_outputs == n_tokens || ubatch->output[i]) {
+                GGML_ASSERT(n_out < n_outputs);
+                data[n_out++] = ubatch->lora_gate[i] ? 1.0f : 0.0f;
+            }
+        }
+        GGML_ASSERT(n_out == n_outputs);
+    }
+}
+
+bool llm_graph_input_lora_gate::can_reuse(const llm_graph_params & params) {
+    return params.ubatch.lora_gate != nullptr && gate->ne[1] == params.ubatch.n_tokens && n_outputs == params.n_outputs;
 }
 
 bool llm_graph_input_out_ids::can_reuse(const llm_graph_params & params) {
@@ -1768,6 +1804,22 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     ctx0             (res->get_ctx()),
     gf               (res->get_gf()) {
         res->set_params(params);
+
+        const bool has_gated = std::any_of(loras->begin(), loras->end(), [](const auto & lora) { return lora.first->gated; });
+        if (has_gated && ubatch.lora_gate) {
+            auto inp = std::make_unique<llm_graph_input_lora_gate>(n_outputs);
+
+            inp->gate = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 1, n_tokens);
+            ggml_set_input(inp->gate);
+
+            inp->gate_out = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 1, n_outputs);
+            ggml_set_input(inp->gate_out);
+
+            inp_lora_gate     = inp->gate;
+            inp_lora_gate_out = inp->gate_out;
+
+            res->add_input(std::move(inp));
+        }
     }
 
 void llm_graph_context::cb(ggml_tensor * cur, const char * name, int il) const {
@@ -1864,6 +1916,13 @@ ggml_tensor * llm_graph_context::get_input_scale(const ggml_tensor * w) const {
     return s;
 }
 
+ggml_tensor * llm_graph_context::build_lora_gate(int64_t n_rows) const {
+    GGML_ASSERT(inp_lora_gate);
+    GGML_ASSERT((n_rows == n_tokens || n_rows == n_outputs) && "gated lora: unexpected number of rows");
+
+    return n_rows == n_tokens ? inp_lora_gate : inp_lora_gate_out;
+}
+
 ggml_tensor * llm_graph_context::build_lora_mm(
           ggml_tensor * w,
           ggml_tensor * cur) const {
@@ -1883,6 +1942,11 @@ ggml_tensor * llm_graph_context::build_lora_mm(
             continue;
         }
 
+        // a ubatch without a gate has no gated entries
+        if (lora.first->gated && !inp_lora_gate) {
+            continue;
+        }
+
         const float adapter_scale = lora.second;
         const float scale = lw->get_scale(lora.first->alpha, adapter_scale);
 
@@ -1890,6 +1954,11 @@ ggml_tensor * llm_graph_context::build_lora_mm(
                 ctx0, lw->b,
                 ggml_mul_mat(ctx0, lw->a, cur)
                 );
+
+        if (lora.first->gated) {
+            GGML_ASSERT(ab_cur->ne[2] == 1 && "gated lora expects 2D activations");
+            ab_cur = ggml_mul(ctx0, ab_cur, build_lora_gate(ab_cur->ne[1]));
+        }
 
         ab_cur = ggml_scale(ctx0, ab_cur, scale);
         res = ggml_add(ctx0, res, ab_cur);
@@ -1965,6 +2034,10 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
             continue;
         }
 
+        if (lora.first->gated && !inp_lora_gate) {
+            continue;
+        }
+
         const float alpha = lora.first->alpha;
         const float rank  = (float) lw->b->ne[0];
         const float scale = alpha ? lora.second * alpha / rank : lora.second;
@@ -1974,6 +2047,14 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
                 ggml_mul_mat_id(ctx0, lw->a, cur, ids),
                 ids
                 );
+
+        if (lora.first->gated) {
+            // the delta is [n_out, n_expert_used, n_tokens] and the gate is [1, n_tokens]
+            ggml_tensor * gate = build_lora_gate(ab_cur->ne[2]);
+            gate = ggml_reshape_3d(ctx0, gate, 1, 1, gate->ne[1]);
+
+            ab_cur = ggml_mul(ctx0, ab_cur, gate);
+        }
 
         ab_cur = ggml_scale(ctx0, ab_cur, scale);
         res = ggml_add(ctx0, res, ab_cur);
@@ -2851,6 +2932,10 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
                 continue;
             }
 
+            if (lora.first->gated && !inp_lora_gate) {
+                continue;
+            }
+
             const float adapter_scale = lora.second;
             const float scale = lw->get_scale(lora.first->alpha, adapter_scale);
 
@@ -2858,6 +2943,11 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
                         ctx0, lw->b, // non-transposed lora_b
                         ggml_get_rows(ctx0, lw->a, ids)
                         ), scale);
+
+            if (lora.first->gated) {
+                GGML_ASSERT(inpL_delta->ne[1] == n_tokens && "gated lora: the token embeddings of a mixed batch are not supported");
+                inpL_delta = ggml_mul(ctx0, inpL_delta, inp_lora_gate);
+            }
 
             cur = ggml_add(ctx0, cur, inpL_delta);
         }

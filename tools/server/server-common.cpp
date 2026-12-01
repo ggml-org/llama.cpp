@@ -293,7 +293,7 @@ json server_model_architecture_json(
 bool lora_all_alora(const std::vector<common_adapter_lora_info> & loras) {
     bool found_alora = false;
     for (const auto & lora : loras) {
-        if (lora.scale != 0) {
+        if (lora.scale != 0 && !lora.gated) {
             if (llama_adapter_get_alora_n_invocation_tokens(lora.ptr) == 0) {
                 return false;
             }
@@ -308,6 +308,17 @@ bool lora_should_clear_cache(
         const std::vector<common_adapter_lora_info> & next) {
 
     if (are_lora_equal(current, next)) {
+        return false;
+    }
+
+    // a gated adapter does not change the cached tokens
+    const auto without_gated = [](std::vector<common_adapter_lora_info> loras) {
+        loras.erase(std::remove_if(loras.begin(), loras.end(), [](const auto & lora) {
+            return lora.gated;
+        }), loras.end());
+        return loras;
+    };
+    if (are_lora_equal(without_gated(current), without_gated(next))) {
         return false;
     }
 
@@ -347,7 +358,7 @@ bool are_lora_equal(
 std::vector<size_t> lora_get_enabled_ids(const std::vector<common_adapter_lora_info> & loras) {
     std::vector<size_t> enabled_ids;
     for (size_t i = 0; i < loras.size(); ++i) {
-        if (loras[i].scale > 0) {
+        if (loras[i].scale > 0 && !loras[i].gated) {
             enabled_ids.push_back(i);
         }
     }

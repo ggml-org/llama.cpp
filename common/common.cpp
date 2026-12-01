@@ -1347,6 +1347,7 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
         la.task_name = buf;
         llama_adapter_meta_val_str(la.ptr, "adapter.lora.prompt_prefix", buf, sizeof(buf));
         la.prompt_prefix = buf;
+        la.gated = llama_adapter_lora_is_gated(la.ptr);
         pimpl->lora.emplace_back(std::move(lora)); // copy to list of loaded adapters
     }
 
@@ -2244,6 +2245,14 @@ bool common_batch::set_output(int32_t idx, bool value) {
     return true;
 }
 
+bool common_batch::set_lora_gate(int32_t idx, bool value) {
+    if (idx < 0 || idx >= size()) {
+        return false;
+    }
+    tokens[idx].lora_gate = value;
+    return true;
+}
+
 bool common_batch::set_embd(int32_t idx, llama_embd embd) {
     if (idx < 0 || idx >= size() || tokens[idx].embd.data != nullptr) {
         return false;
@@ -2341,6 +2350,9 @@ llama_batch_ext * common_batch::get_sub_batch(int32_t off, int32_t n) {
         }
         if (t.decision_group != 0 && !llama_batch_ext_set_decision_group(res, idx, t.decision_group)) {
             GGML_ABORT("%s: failed to set the decision group of the entry at index %d\n", __func__, i);
+        }
+        if (t.lora_gate && !llama_batch_ext_set_lora_gate(res, idx, true)) {
+            GGML_ABORT("%s: failed to set the lora gate of the entry at index %d\n", __func__, i);
         }
     }
 

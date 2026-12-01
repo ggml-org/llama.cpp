@@ -170,6 +170,7 @@ static llama_ubatch dsv4_build_raw_write_ubatch(const llama_ubatch & ubatch) {
         /*.type         =*/ nullptr,
         /*.decision_order =*/ nullptr,
         /*.decision_group =*/ nullptr,
+        /*.lora_gate      =*/ nullptr,
         /*.data         =*/ data,
     };
 

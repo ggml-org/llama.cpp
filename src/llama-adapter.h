@@ -77,13 +77,16 @@ struct llama_adapter_lora {
     // activated lora (aLoRA)
     std::vector<llama_token> alora_invocation_tokens;
 
+    // gated lora, see llama_batch_ext_set_lora_gate()
+    bool gated = false;
+
     explicit llama_adapter_lora(llama_model * model) : model(model) {}
     ~llama_adapter_lora() = default;
 
     llama_adapter_lora_weight * get_weight(ggml_tensor * w);
 
     uint32_t get_n_nodes() const {
-        return ab_map.size() * 6u; // a, b, scale, add, 2 x mul_mat
+        return ab_map.size() * 8u; // a, b, scale, add, 2 x mul_mat, gate reshape and mul
     }
 };
 
