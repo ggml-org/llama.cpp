@@ -2236,7 +2236,54 @@ struct llama_model_bailingmoe2 : public llama_model_base {
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
 
+    virtual int n_layer_phys() const { return hparams.n_layer(); }
+
+    enum { LOOP_CTRL_ATTN, LOOP_CTRL_FFN, LOOP_CTRL_COUNT };
+
+    struct loop_layer {
+        ggml_tensor * msg_query = nullptr;
+        ggml_tensor * ctrl_down[LOOP_CTRL_COUNT]   = {};
+        ggml_tensor * ctrl_gain[LOOP_CTRL_COUNT]   = {};
+        ggml_tensor * ctrl_forget[LOOP_CTRL_COUNT] = {};
+    };
+
     struct graph : public llm_graph_context {
+        graph(const llm_graph_params & params);
+
+    protected:
+        struct no_build {};
+        graph(const llm_graph_params & params, no_build) : llm_graph_context(params) {}
+
+        ggml_tensor * mix(ggml_tensor * key_stack, ggml_tensor * raw_stack_t, ggml_tensor * query);
+        ggml_tensor * control(ggml_tensor * cur, ggml_tensor * message, const loop_layer & loop, int ctrl);
+        ggml_tensor * build_layer(
+                int il, int ip, ggml_tensor * inpL, ggml_tensor * inp_pos,
+                llm_graph_input_attn_kv * inp_attn, ggml_tensor * inp_out_ids,
+                bool apply_out_ids, ggml_tensor * messages = nullptr, const loop_layer * loop = nullptr);
+    };
+
+    std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
+};
+
+struct llama_model_bailingmoe2_loop : public llama_model_bailingmoe2 {
+    llama_model_bailingmoe2_loop(const struct llama_model_params & params) : llama_model_bailingmoe2(params) {}
+    void load_arch_hparams(llama_model_loader & ml) override;
+    void load_arch_tensors(llama_model_loader & ml) override;
+    void post_arch_tensors(llama_model_loader & ml) override;
+
+    int n_layer_phys() const override { return n_phys; }
+    uint32_t graph_nodes_per_tensor() const override { return std::max<uint32_t>(16u, 8u * n_passes); }
+    int layer_phys(int il) const;
+
+    int      n_phys     = 0;
+    uint32_t core_start = 0;
+    uint32_t core_end   = 0;
+    uint32_t n_passes   = 0;
+    uint32_t gate_rank  = 0;
+
+    std::vector<loop_layer> loop_layers;
+
+    struct graph : public llama_model_bailingmoe2::graph {
         graph(const llm_graph_params & params);
     };
 

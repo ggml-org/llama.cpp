@@ -729,6 +729,7 @@ class MODEL_ARCH(IntEnum):
     PLM              = auto()
     BAILINGMOE       = auto()
     BAILINGMOE2      = auto()
+    BAILINGMOE2_LOOP = auto()
     BAILINGMOE3      = auto()
     DOTS1            = auto()
     DOTS3NOTE        = auto()
@@ -906,6 +907,9 @@ class MODEL_TENSOR(IntEnum):
     LOOP_V_CTRL_DOWN     = auto()
     LOOP_V_CTRL_GAIN     = auto()
     LOOP_V_CTRL_FORGET   = auto()
+    LOOP_ATTN_CTRL_DOWN   = auto()
+    LOOP_ATTN_CTRL_GAIN   = auto()
+    LOOP_ATTN_CTRL_FORGET = auto()
     LOOP_FFN_CTRL_DOWN   = auto()
     LOOP_FFN_CTRL_GAIN   = auto()
     LOOP_FFN_CTRL_FORGET = auto()
@@ -1760,6 +1764,7 @@ MODEL_ARCH_NAMES: dict[MODEL_ARCH, str] = {
     MODEL_ARCH.PLM:              "plm",
     MODEL_ARCH.BAILINGMOE:       "bailingmoe",
     MODEL_ARCH.BAILINGMOE2:      "bailingmoe2",
+    MODEL_ARCH.BAILINGMOE2_LOOP: "bailingmoe2_loop",
     MODEL_ARCH.BAILINGMOE3:      "bailingmoe3",
     MODEL_ARCH.DOTS1:            "dots1",
     MODEL_ARCH.DOTS3NOTE:        "dots3note",
@@ -1938,6 +1943,9 @@ TENSOR_NAMES: dict[MODEL_TENSOR, str] = {
     MODEL_TENSOR.LOOP_V_CTRL_DOWN:          "blk.{bid}.loop_v_ctrl_down",
     MODEL_TENSOR.LOOP_V_CTRL_GAIN:          "blk.{bid}.loop_v_ctrl_gain",
     MODEL_TENSOR.LOOP_V_CTRL_FORGET:        "blk.{bid}.loop_v_ctrl_forget",
+    MODEL_TENSOR.LOOP_ATTN_CTRL_DOWN:       "blk.{bid}.loop_attn_ctrl_down",
+    MODEL_TENSOR.LOOP_ATTN_CTRL_GAIN:       "blk.{bid}.loop_attn_ctrl_gain",
+    MODEL_TENSOR.LOOP_ATTN_CTRL_FORGET:     "blk.{bid}.loop_attn_ctrl_forget",
     MODEL_TENSOR.LOOP_FFN_CTRL_DOWN:        "blk.{bid}.loop_ffn_ctrl_down",
     MODEL_TENSOR.LOOP_FFN_CTRL_GAIN:        "blk.{bid}.loop_ffn_ctrl_gain",
     MODEL_TENSOR.LOOP_FFN_CTRL_FORGET:      "blk.{bid}.loop_ffn_ctrl_forget",
@@ -5733,6 +5741,35 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
         MODEL_TENSOR.NEXTN_SHARED_HEAD_HEAD,
         MODEL_TENSOR.NEXTN_SHARED_HEAD_NORM,
         MODEL_TENSOR.LAYER_OUT_NORM,
+    ],
+    MODEL_ARCH.BAILINGMOE2_LOOP: [
+        MODEL_TENSOR.TOKEN_EMBD,
+        MODEL_TENSOR.OUTPUT_NORM,
+        MODEL_TENSOR.OUTPUT,
+        MODEL_TENSOR.ATTN_NORM,
+        MODEL_TENSOR.ATTN_Q_NORM,
+        MODEL_TENSOR.ATTN_K_NORM,
+        MODEL_TENSOR.ATTN_QKV,
+        MODEL_TENSOR.ATTN_OUT,
+        MODEL_TENSOR.FFN_GATE_INP,
+        MODEL_TENSOR.FFN_EXP_PROBS_B,
+        MODEL_TENSOR.FFN_NORM,
+        MODEL_TENSOR.FFN_GATE,
+        MODEL_TENSOR.FFN_DOWN,
+        MODEL_TENSOR.FFN_UP,
+        MODEL_TENSOR.FFN_GATE_EXP,
+        MODEL_TENSOR.FFN_DOWN_EXP,
+        MODEL_TENSOR.FFN_UP_EXP,
+        MODEL_TENSOR.FFN_GATE_SHEXP,
+        MODEL_TENSOR.FFN_DOWN_SHEXP,
+        MODEL_TENSOR.FFN_UP_SHEXP,
+        MODEL_TENSOR.LOOP_MSG_QUERY,
+        MODEL_TENSOR.LOOP_ATTN_CTRL_DOWN,
+        MODEL_TENSOR.LOOP_ATTN_CTRL_GAIN,
+        MODEL_TENSOR.LOOP_ATTN_CTRL_FORGET,
+        MODEL_TENSOR.LOOP_FFN_CTRL_DOWN,
+        MODEL_TENSOR.LOOP_FFN_CTRL_GAIN,
+        MODEL_TENSOR.LOOP_FFN_CTRL_FORGET,
     ],
     MODEL_ARCH.BAILINGMOE3: [
         MODEL_TENSOR.TOKEN_EMBD,
