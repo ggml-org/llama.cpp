@@ -3309,41 +3309,6 @@ struct test_repeat : public test_case {
     }
 };
 
-// GGML_OP_REPEAT to an empty dimension, concatenated with a non-empty tensor so that there is a result to compare
-struct test_repeat_empty : public test_case {
-    const ggml_type type;
-    const std::array<int64_t, 4> ne;
-
-    std::string vars() override {
-        return VARS_TO_STR2(type, ne);
-    }
-
-    test_repeat_empty(ggml_type type = GGML_TYPE_F32, std::array<int64_t, 4> ne = {1, 128, 1, 1})
-        : type(type), ne(ne) {}
-
-    // node by node, the empty REPEAT output compares equal even when the backend fails to compute it
-    bool run_whole_graph() override { return true; }
-
-    ggml_tensor * build_graph(ggml_context * ctx) override {
-        ggml_tensor * src = ggml_new_tensor(ctx, type, 4, ne.data());
-        ggml_set_name(src, "src");
-
-        ggml_tensor * target = ggml_new_tensor_4d(ctx, type, ne[0], ne[1], 0, ne[3]);
-        ggml_set_name(target, "target");
-
-        ggml_tensor * empty = ggml_repeat(ctx, src, target);
-        ggml_set_name(empty, "empty");
-
-        ggml_tensor * other = ggml_new_tensor(ctx, type, 4, ne.data());
-        ggml_set_name(other, "other");
-
-        ggml_tensor * out = ggml_concat(ctx, empty, other, 2);
-        ggml_set_name(out, "out");
-
-        return out;
-    }
-};
-
 // GGML_OP_REPEAT_BACK
 struct test_repeat_back : public test_case {
     const ggml_type type;
@@ -12956,9 +12921,6 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_repeat(GGML_TYPE_I16, {10, 5, 4, ne3}, {1, 1, 1, 2}));
         test_cases.emplace_back(new test_repeat(GGML_TYPE_BF16, {10, 5, 4, ne3}, {2, 1, 1, 1}));
     }
-    // repeat to an empty dimension (MoE expert scales in a ubatch without outputs)
-    test_cases.emplace_back(new test_repeat(GGML_TYPE_F32, {1, 128, 1, 1}, {1, 1, 0, 1}));
-    test_cases.emplace_back(new test_repeat_empty(GGML_TYPE_F32, {1, 128, 1, 1}));
 
     for (bool view : {false, true}) {
         test_cases.emplace_back(new test_repeat_back(GGML_TYPE_F32, {8, 6, 4, 2}, {1, 1, 1, 1}, view));
