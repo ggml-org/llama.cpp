@@ -1232,6 +1232,9 @@ struct llm_graph_context {
               ggml_tensor * slots  = nullptr,
                      bool   cached = true) const;
 
+    // set the precisions of a MUL_MAT_ID with the experts w
+    void set_prec_mm_id(ggml_tensor * res, const ggml_tensor * w) const;
+
     // rescale `cur` (the src1 of a matmul) by a power of two, computed from its maximum absolute
     // keep both individual values and Q8 activation block sums within F16 range
     llm_graph_amax_src1 build_amax_src1_f16(
