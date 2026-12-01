@@ -1,3 +1,4 @@
+import base64
 import os
 import re
 import shutil
@@ -332,6 +333,45 @@ def test_tools_builtin_runtime_header(container_engine: str, container_id: str):
 
     exec_res = call_tool("exec_shell_command", {"command": "cat test.log"}, headers=headers)
     assert "hello container" in exec_res["plain_text_response"]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="the console code page conversion only changes bytes on Windows")
+def test_tools_builtin_runtime_reads_non_utf8_file(container_engine: str, container_id: str):
+    global server
+    server.start()
+
+    headers = {"x-tool-runtime": f"{container_engine}-container:{container_id}"}
+    payload = b"\x89PNG\r\n\x1a\n\x00\xff\x80abc"
+
+    script = r"printf '\211PNG\r\n\032\n\000\377\200abc' > /tmp/raw.bin"
+    subprocess.run([container_engine, "exec", container_id, "sh", "-c", script], check=True)
+    proc = subprocess.run([container_engine, "exec", container_id, "cat", "/tmp/raw.bin"],
+                          capture_output=True, check=True)
+    assert proc.stdout == payload
+
+    res = call_tool("read_file", {"path": "/tmp/raw.bin"}, headers={**headers, "x-resp-type": "base64"})
+    assert base64.b64decode(res["base64"]) == payload
+
+
+@pytest.mark.skipif(os.name != "nt", reason="the console code page conversion only changes bytes on Windows")
+def test_tools_builtin_runtime_edits_non_utf8_file(container_engine: str, container_id: str):
+    global server
+    server.start()
+
+    headers = {"x-tool-runtime": f"{container_engine}-container:{container_id}"}
+
+    script = r"printf 'caf\351 r\351sum\351\nline two\n' > /tmp/cv.txt"
+    subprocess.run([container_engine, "exec", container_id, "sh", "-c", script], check=True)
+
+    res = call_tool("edit_file", {
+        "path": "/tmp/cv.txt",
+        "edits": [{"old_text": "line two", "new_text": "line 2"}],
+    }, headers=headers)
+    assert res["result"] == "file edited successfully"
+
+    proc = subprocess.run([container_engine, "exec", container_id, "cat", "/tmp/cv.txt"],
+                          capture_output=True, check=True)
+    assert proc.stdout == b"caf\xe9 r\xe9sum\xe9\nline 2\n"
 
 
 def test_tools_builtin_runtime_header_refused_with_configured_runtime(container_engine: str, container_id: str):

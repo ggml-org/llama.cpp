@@ -201,11 +201,12 @@ struct subprocess_output {
     size_t max_output;
     const std::function<bool(const std::string &)> & on_chunk;
     std::string text;
-    bool truncated = false;
-    bool stopped   = false;
+    bool truncated  = false;
+    bool stopped    = false;
+    bool raw_output = false;
 
-    subprocess_output(size_t max_output, const std::function<bool(const std::string &)> & on_chunk)
-        : max_output(max_output), on_chunk(on_chunk) {}
+    subprocess_output(size_t max_output, const std::function<bool(const std::string &)> & on_chunk, bool raw_output)
+        : max_output(max_output), on_chunk(on_chunk), raw_output(raw_output) {}
 
     void add(const char * buf, size_t len) {
         if (truncated) {
@@ -217,7 +218,8 @@ struct subprocess_output {
         }
         text.append(buf, len);
         if (on_chunk && !stopped && len > 0) {
-            stopped = !on_chunk(console_output_to_utf8(std::string(buf, len)));
+            const std::string chunk(buf, len);
+            stopped = !on_chunk(raw_output ? chunk : console_output_to_utf8(chunk));
         }
     }
 };
@@ -234,13 +236,14 @@ static tools_io::exec_result run_subprocess(
         bool combine_stderr,
         const std::string & cwd = "",
         const std::string * stdin_data = nullptr,
-        const std::function<bool()> & should_stop = nullptr);
+        const std::function<bool()> & should_stop = nullptr,
+        bool raw_output = false);
 
 #if !defined(LLAMA_SUBPROCESS)
 
 static tools_io::exec_result run_subprocess(
         const std::vector<std::string> &, size_t, int, const std::function<bool(const std::string &)> &,
-        bool, const std::string &, const std::string *, const std::function<bool()> &) {
+        bool, const std::string &, const std::string *, const std::function<bool()> &, bool) {
     tools_io::exec_result res;
     res.output = "failed to spawn process";
     return res;
@@ -358,7 +361,8 @@ static tools_io::exec_result run_subprocess(
         bool combine_stderr,
         const std::string & cwd,
         const std::string * stdin_data,
-        const std::function<bool()> & should_stop) {
+        const std::function<bool()> & should_stop,
+        bool raw_output) {
     tools_io::exec_result res;
     res.output = "failed to spawn process";
 
@@ -447,7 +451,7 @@ static tools_io::exec_result run_subprocess(
         in_parent.reset();
     }
 
-    subprocess_output out(max_output, on_chunk);
+    subprocess_output out(max_output, on_chunk, raw_output);
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(timeout_secs);
     while (WaitForSingleObject(process.h, SERVER_TOOL_SUBPROCESS_POLL_MS) == WAIT_TIMEOUT) {
         const std::string chunk = reader.take();
@@ -477,7 +481,7 @@ static tools_io::exec_result run_subprocess(
     DWORD code = 1;
     GetExitCodeProcess(process.h, &code);
     res.exit_code = (int) code;
-    res.output    = console_output_to_utf8(out.text);
+    res.output    = raw_output ? out.text : console_output_to_utf8(out.text);
     if (out.truncated) {
         res.output += "\n[output truncated]";
     }
@@ -530,7 +534,8 @@ static tools_io::exec_result run_subprocess(
         bool combine_stderr,
         const std::string & cwd,
         const std::string * stdin_data,
-        const std::function<bool()> & should_stop) {
+        const std::function<bool()> & should_stop,
+        bool raw_output) {
     tools_io::exec_result res;
     res.output = "failed to spawn process";
 
@@ -597,7 +602,7 @@ static tools_io::exec_result run_subprocess(
         fcntl(in_fd, F_SETFL, fcntl(in_fd, F_GETFL) | O_NONBLOCK);
     }
 
-    subprocess_output out(max_output, on_chunk);
+    subprocess_output out(max_output, on_chunk, raw_output);
     using clock = std::chrono::steady_clock;
     const auto deadline = clock::now() + std::chrono::seconds(timeout_secs);
     auto drain_end = clock::time_point::max();
@@ -663,7 +668,7 @@ static tools_io::exec_result run_subprocess(
     }
 
     res.exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
-    res.output    = console_output_to_utf8(out.text);
+    res.output    = raw_output ? out.text : console_output_to_utf8(out.text);
     if (out.truncated) {
         res.output += "\n[output truncated]";
     }
@@ -935,7 +940,8 @@ public:
 
     bool read_file(const std::string & path, std::string & out) const override {
         // combine_stderr=false: stderr must not be spliced into raw file bytes
-        auto res = exec({"cat", "--", resolve(path)}, SERVER_TOOL_ISOLATE_READ_FILE_MAX_SIZE, false);
+        // raw_output=true: file bytes must not be transcoded from the console code page
+        auto res = exec({"cat", "--", resolve(path)}, SERVER_TOOL_ISOLATE_READ_FILE_MAX_SIZE, false, true);
         if (res.exit_code != 0 || res.timed_out) return false;
         out = res.output;
         return true;
@@ -1041,10 +1047,10 @@ private:
         return out;
     }
 
-    exec_result exec(const std::vector<std::string> & inner, size_t max_output, bool combine_stderr) const {
+    exec_result exec(const std::vector<std::string> & inner, size_t max_output, bool combine_stderr, bool raw_output = false) const {
         return run_subprocess(
             build_argv(inner, /*needs_stdin=*/false),
-            max_output, SERVER_TOOL_ISOLATE_EXEC_TIMEOUT, nullptr, combine_stderr);
+            max_output, SERVER_TOOL_ISOLATE_EXEC_TIMEOUT, nullptr, combine_stderr, "", nullptr, nullptr, raw_output);
     }
 
     bool shell_run(const std::vector<std::string> & inner) const {
