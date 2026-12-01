@@ -608,9 +608,14 @@ ov::Output<ov::Node> process_view_input_new(const NodeContext & context, int inp
         return input;
     }
 
+    // The two head splits below read the view's dim 1 as heads. With one token, a plain column split (LFM2's
+    // [n, n_tokens] of [3n, n_tokens]) has the same shapes and strides, so they apply only when dim 1 is not the
+    // token dim.
+    const bool head_split = context.get_view_input_dynamic_dim(input_index, 0) != 1;
+
     // Integer router views can share these strides when their row count is zero.
     // Packed projections can store query and gate in separate halves of each head.
-    if (!context.is_static() && view_input_size == 1 && input.get_element_type().is_real()) {
+    if (!context.is_static() && view_input_size == 1 && input.get_element_type().is_real() && head_split) {
         const auto source = context.get_view_input_src_ggml_shape(input_index, 0);
         const auto view = context.get_view_input_ggml_shape(input_index, 0);
         const auto source_stride = context.get_view_input_src_stride(input_index, 0);
@@ -641,7 +646,7 @@ ov::Output<ov::Node> process_view_input_new(const NodeContext & context, int inp
         }
     }
 
-    if (!context.is_static() && view_input_size == 1 && input.get_element_type().is_real()) {
+    if (!context.is_static() && view_input_size == 1 && input.get_element_type().is_real() && head_split) {
         const auto source = context.get_view_input_src_ggml_shape(input_index, 0);
         const auto view = context.get_view_input_ggml_shape(input_index, 0);
         const auto source_stride = context.get_view_input_src_stride(input_index, 0);

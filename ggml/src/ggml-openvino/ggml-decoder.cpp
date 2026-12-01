@@ -3165,6 +3165,15 @@ int32_t GgmlOvDecoder::get_op_dynamic_dim(int node_idx) const {
     return it->second;
 }
 
+int32_t GgmlOvDecoder::get_view_input_dynamic_dim(int node_idx, const std::string & name, size_t view_index) const {
+    auto it = m_node_info_list[node_idx].node_inputs_views.find(name);
+    if (it == m_node_info_list[node_idx].node_inputs_views.end() || view_index >= it->second.size()) {
+        return -1;
+    }
+    auto dim = m_node_dynamic_dims.find(it->second[view_index].second);
+    return dim == m_node_dynamic_dims.end() ? -1 : dim->second;
+}
+
 const std::string & GgmlOvDecoder::get_op_name(int node_idx) const {
     return m_node_info_list[node_idx].node_name;
 }

@@ -139,6 +139,7 @@ public:
     virtual int is_swa_layer(int layer) const = 0;
 
     virtual int32_t get_op_dynamic_dim(int node_idx) const = 0;
+    virtual int32_t get_view_input_dynamic_dim(int node_idx, const std::string & name, size_t view_index) const = 0;
     virtual std::vector<int64_t> get_vision_reshape_pattern(int node_idx) const = 0;
 };
 

@@ -307,6 +307,10 @@ public:
 
     virtual int32_t get_op_dynamic_dim(int node_idx) const override;
 
+    virtual int32_t get_view_input_dynamic_dim(int node_idx,
+                                               const std::string & name,
+                                               size_t view_index) const override;
+
     virtual void visit_subgraph(
         std::function<void(std::shared_ptr<GgmlDecoder>, int node_idx)> node_visitor) const override;
 

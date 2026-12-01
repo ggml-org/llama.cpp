@@ -98,6 +98,10 @@ public:
 
     int32_t get_op_dynamic_dim() const { return m_decoder->get_op_dynamic_dim(m_node_idx); }
 
+    int32_t get_view_input_dynamic_dim(size_t index, size_t view_index) const {
+        return m_decoder->get_view_input_dynamic_dim(m_node_idx, m_input_names[index], view_index);
+    }
+
     int32_t * get_output_op_params() const { return m_decoder->get_output_op_params(m_node_idx); }
 
     size_t get_output_op_offset() const { return m_decoder->get_output_op_offset(m_node_idx); }
