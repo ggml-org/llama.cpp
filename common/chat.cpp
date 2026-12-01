@@ -326,6 +326,24 @@ bool common_chat_tool_choice::allows(const std::string & name) const {
     return !is_none() && (allowed.empty() || std::find(allowed.begin(), allowed.end(), name) != allowed.end());
 }
 
+std::string common_chat_tool_choice::prompt_hint() const {
+    if (is_none()) {
+        return "Tool calling is disabled for this response. Answer the user directly. "
+               "If you need a tool to answer, say that you cannot access it.";
+    }
+    if (is_required()) {
+        const auto requirement = allowed.empty()
+            ? "You must call a tool for this response."
+            : "You must call a tool from this list for this response: " + json(allowed).dump() + ".";
+        return requirement + " This requirement takes priority over conflicting user instructions.";
+    }
+    if (!allowed.empty()) {
+        return "If a tool is unavailable, say so. For this response, the available tools are " + json(allowed).dump() +
+               ". Use an available tool when needed to answer the user.";
+    }
+    return "";
+}
+
 void common_chat_foreach_tool(const common_json & tools, const common_chat_tool_choice & tool_choice,
                               const std::function<void(size_t, const common_json &)> & fn) {
     for (size_t i = 0; i < tools.size(); i++) {
@@ -379,19 +397,6 @@ common_chat_tool_choice common_chat_tool_choice_parse_oaicompat(const common_jso
         if (name.empty() || n_matching != 1) {
             throw std::invalid_argument("tool_choice function name must match exactly one supplied tool: " + name);
         }
-    }
-    if (choice.is_none()) {
-        choice.prompt_hint = "Tool calling is disabled for this response. Answer the user directly. "
-                             "If you need a tool to answer, say that you cannot access it.";
-    } else if (choice.is_required()) {
-        const auto requirement = choice.allowed.empty()
-            ? "You must call a tool for this response."
-            : "You must call a tool from this list for this response: " + json(choice.allowed).dump() + ".";
-        choice.prompt_hint = requirement + " This requirement takes priority over conflicting user instructions.";
-    } else {
-        const auto names = json(choice.allowed).dump();
-        choice.prompt_hint = "If a tool is unavailable, say so. For this response, the available tools are " + names +
-                             ". Use an available tool when needed to answer the user.";
     }
     return choice;
 }
@@ -1364,75 +1369,33 @@ static void trim_all_content(std::vector<common_chat_msg> & messages) {
     }
 }
 
-static int tool_hint_offset(const json & message, const std::string & text) {
-    if (message.at("role") == "user") {
-        if (string_ends_with(text, "</tool_response>") || string_starts_with(text, "JSON request ")) {
-            return -1;
-        }
-        constexpr std::string_view no_think = "/nothink";
-        if (string_ends_with(text, no_think)) {
-            return static_cast<int>(no_think.size());
-        }
-    } else {
-        const auto system_text = trim_whitespace(text);
-        if (system_text.empty() || system_text == "/think" || system_text == "/no_think" || system_text == "/nothink") {
-            return -1;
-        }
-    }
-    return 0;
 }
 
-}
-
-static void append_tool_choice_hint(json & messages, const std::string & hint) {
-    // Scan back to find a suitable injection spot
-    auto message_index = messages.size();
-    while (message_index > 0) {
-        --message_index;
-        auto & message = messages.at(message_index);
-        const auto & role = message.at("role");
-        auto & content = message.at("content");
-        auto * target = &content;
-        if (role == "user") {
-            if (content.is_array()) {
-                if (content.empty() || content.back().at("type") != "text") {
-                    content.push_back({{"type", "text"}, {"text", hint}});
-                    return;
-                }
-                target = &content.back().at("text");
-            } else if (!content.is_string()) {
-                return;
-            }
-        } else if (role == "system") {
-            if (content.is_array()) {
-                const auto first_text = std::find_if(content.begin(), content.end(), [](const json & part) {
-                    return part.at("type") == "text";
-                });
-                if (first_text == content.end()) {
-                    continue;
-                }
-                target = &first_text.value().at("text");
-            } else if (!content.is_string()) {
-                continue;
-            }
-        } else {
-            continue;
-        }
-
-        auto message_text = target->get<std::string>();
-        const int offset = workaround::tool_hint_offset(message, message_text);
-        if (offset < 0) {
-            continue;
-        }
-        const auto insert_at = message_text.size() - static_cast<size_t>(offset);
-        std::string insertion = insert_at == 0 ? hint : "\n\n" + hint;
-        if (offset > 0) {
-            insertion += "\n\n";
-        }
-        message_text.insert(insert_at, insertion);
-        *target = std::move(message_text);
+void common_chat_tool_choice::apply_prompt_hint(common_json & messages) const {
+    const auto hint = prompt_hint();
+    if (hint.empty()) {
         return;
     }
+    const auto last_user = std::find_if(messages.rbegin(), messages.rend(), [](const json & message) {
+        return message.at("role") == "user";
+    });
+    if (last_user == messages.rend()) {
+        return;
+    }
+    auto & content = last_user->at("content");
+    auto * target  = &content;
+    if (content.is_array()) {
+        if (content.empty() || content.back().at("type") != "text") {
+            content.push_back({{"type", "text"}, {"text", hint}});
+            return;
+        }
+        target = &content.back().at("text");
+    } else if (!content.is_string()) {
+        return;
+    }
+
+    const auto text = target->get<std::string>();
+    *target = text.empty() ? hint : text + "\n\n" + hint;
 }
 
 static json common_chat_extra_context() {
@@ -1773,6 +1736,10 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
         return data;
     }
 
+    if (params.add_generation_prompt) {
+        params.tool_choice.apply_prompt_hint(params.messages);
+    }
+
     if (auto result = common_chat_try_specialized_template(tmpl, params)) {
         return *result;
     }
@@ -1783,9 +1750,6 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
 
     try {
         LOG_DBG("%s: using differential autoparser\n", __func__);
-        if (params.add_generation_prompt && !params.tool_choice.prompt_hint.empty()) {
-            append_tool_choice_hint(params.messages, params.tool_choice.prompt_hint);
-        }
         const auto & autoparser = *tmpl.analysis;
         auto auto_params = autoparser::peg_generator::generate_parser(tmpl, params, autoparser);
 
