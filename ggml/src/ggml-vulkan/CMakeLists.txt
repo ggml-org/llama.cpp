@@ -6,6 +6,22 @@ if (POLICY CMP0147)
     cmake_policy(SET CMP0147 NEW)
 endif()
 
+# Set all three paths to use a custom Shaderc build, including an uninstalled build tree.
+set(GGML_VULKAN_SHADERC_GLSLC       "" CACHE FILEPATH "Host glslc from the custom Shaderc build")
+set(GGML_VULKAN_SHADERC_LIBRARY     "" CACHE FILEPATH "Target library from the custom Shaderc build")
+set(GGML_VULKAN_SHADERC_INCLUDE_DIR "" CACHE PATH     "Include directory from the custom Shaderc build")
+if (GGML_VULKAN_CODEGEN AND (GGML_VULKAN_SHADERC_GLSLC OR GGML_VULKAN_SHADERC_LIBRARY OR GGML_VULKAN_SHADERC_INCLUDE_DIR))
+    if (NOT EXISTS "${GGML_VULKAN_SHADERC_GLSLC}" OR NOT EXISTS "${GGML_VULKAN_SHADERC_LIBRARY}" OR
+        NOT EXISTS "${GGML_VULKAN_SHADERC_INCLUDE_DIR}/shaderc/shaderc.hpp")
+        message(FATAL_ERROR "Custom Shaderc requires GGML_VULKAN_SHADERC_GLSLC, GGML_VULKAN_SHADERC_LIBRARY and GGML_VULKAN_SHADERC_INCLUDE_DIR from the same build")
+    endif()
+    execute_process(COMMAND "${GGML_VULKAN_SHADERC_GLSLC}" --version RESULT_VARIABLE _ggml_vk_glslc_status OUTPUT_QUIET ERROR_QUIET)
+    if (NOT _ggml_vk_glslc_status STREQUAL "0")
+        message(FATAL_ERROR "Cannot run the custom glslc on the build host: ${GGML_VULKAN_SHADERC_GLSLC}")
+    endif()
+    set(Vulkan_GLSLC_EXECUTABLE "${GGML_VULKAN_SHADERC_GLSLC}")
+endif()
+
 # Prefer the toolchain headers before FindVulkan adds the SDK include directory.
 find_path(Vulkan_INCLUDE_DIR vulkan/vulkan.h HINTS ${CMAKE_CXX_IMPLICIT_INCLUDE_DIRECTORIES})
 find_package(Vulkan COMPONENTS glslc REQUIRED)
@@ -40,23 +56,21 @@ endfunction()
 #  RESULT_VARIABLE - Name of the variable to set (ON/OFF) based on test result
 function(test_shader_extension_support EXTENSION_NAME TEST_SHADER_FILE RESULT_VARIABLE)
     execute_process(
-        COMMAND ${Vulkan_GLSLC_EXECUTABLE} -o - -fshader-stage=compute --target-env=vulkan1.3 "${TEST_SHADER_FILE}"
-        OUTPUT_VARIABLE glslc_output
-        ERROR_VARIABLE glslc_error
+        COMMAND "${_ggml_vk_glslc}" -o - -fshader-stage=compute --target-env=vulkan1.3 "${TEST_SHADER_FILE}"
+        RESULT_VARIABLE glslc_status
+        OUTPUT_QUIET ERROR_QUIET
     )
-
-    if (${glslc_error} MATCHES ".*extension not supported: ${EXTENSION_NAME}.*")
-        message(STATUS "${EXTENSION_NAME} not supported by glslc")
-        set(${RESULT_VARIABLE} OFF PARENT_SCOPE)
-    else()
+    if (glslc_status STREQUAL "0")
         message(STATUS "${EXTENSION_NAME} supported by glslc")
-        set(${RESULT_VARIABLE} ON PARENT_SCOPE)
+        set(supported ON)
         add_compile_definitions(${RESULT_VARIABLE})
-
-        # Ensure the extension support is forwarded to vulkan-shaders-gen
-        list(APPEND VULKAN_SHADER_GEN_CMAKE_ARGS -D${RESULT_VARIABLE}=ON)
-        set(VULKAN_SHADER_GEN_CMAKE_ARGS "${VULKAN_SHADER_GEN_CMAKE_ARGS}" PARENT_SCOPE)
+    else()
+        message(STATUS "${EXTENSION_NAME} not supported by glslc")
+        set(supported OFF)
     endif()
+    set(${RESULT_VARIABLE} ${supported} PARENT_SCOPE)
+    list(APPEND VULKAN_SHADER_GEN_CMAKE_ARGS -D${RESULT_VARIABLE}=${supported})
+    set(VULKAN_SHADER_GEN_CMAKE_ARGS "${VULKAN_SHADER_GEN_CMAKE_ARGS}" PARENT_SCOPE)
 endfunction()
 
 if (Vulkan_FOUND)
@@ -79,6 +93,80 @@ if (Vulkan_FOUND)
                           VISIBILITY_INLINES_HIDDEN ON)
 
     set(VULKAN_SHADER_GEN_CMAKE_ARGS "")
+
+    set(_ggml_vk_glslc "${Vulkan_GLSLC_EXECUTABLE}")
+    set(_ggml_vk_source_info_arg "")
+    set(_ggml_vk_codegen OFF)
+    if (GGML_VULKAN_CODEGEN)
+        function(ggml_vk_use_shaderc glslc includes libs)
+            if (NOT EXISTS "${glslc}" OR NOT EXISTS "${includes}/shaderc/shaderc.hpp" OR NOT libs)
+                return()
+            endif()
+
+            # Some distributions ship shaderc_combined without its dependencies. Link an executable to check.
+            include(CheckCXXSourceCompiles)
+            set(CMAKE_TRY_COMPILE_TARGET_TYPE EXECUTABLE)
+            set(CMAKE_REQUIRED_LIBRARIES "${libs}")
+            set(CMAKE_REQUIRED_INCLUDES "${includes}")
+            unset(_ggml_vk_shaderc_links CACHE)
+            check_cxx_source_compiles("#include <shaderc/shaderc.hpp>
+                int main() { shaderc::Compiler compiler; }" _ggml_vk_shaderc_links)
+            if (_ggml_vk_shaderc_links)
+                target_include_directories(ggml-vulkan PRIVATE "${includes}")
+                target_link_libraries(ggml-vulkan PRIVATE ${libs})
+                set(_ggml_vk_glslc "${glslc}" PARENT_SCOPE)
+                set(_ggml_vk_codegen ON PARENT_SCOPE)
+                message(STATUS "Vulkan shader codegen: ${glslc} with ${libs}")
+            endif()
+        endfunction()
+
+        get_filename_component(_ggml_vk_sdk_glslc "${Vulkan_GLSLC_EXECUTABLE}" REALPATH)
+        get_filename_component(_ggml_vk_bin "${_ggml_vk_sdk_glslc}" DIRECTORY)
+        get_filename_component(_ggml_vk_prefix "${_ggml_vk_bin}" DIRECTORY)
+        get_filename_component(_ggml_vk_sdk "$ENV{VULKAN_SDK}" REALPATH)
+        # A cross-build can use an SDK that supplies both the host glslc and a linkable target archive.
+        if (GGML_VULKAN_SHADERC_LIBRARY)
+            ggml_vk_use_shaderc("${GGML_VULKAN_SHADERC_GLSLC}" "${GGML_VULKAN_SHADERC_INCLUDE_DIR}" "${GGML_VULKAN_SHADERC_LIBRARY};Threads::Threads")
+            if (NOT _ggml_vk_codegen)
+                message(FATAL_ERROR "Cannot link the custom Shaderc library for the target: ${GGML_VULKAN_SHADERC_LIBRARY}")
+            endif()
+        elseif (NOT MINGW AND (NOT CMAKE_CROSSCOMPILING OR _ggml_vk_prefix STREQUAL _ggml_vk_sdk))
+            set(_ggml_vk_libdirs "${_ggml_vk_prefix}/lib/${CMAKE_LIBRARY_ARCHITECTURE}" "${_ggml_vk_prefix}/lib" "${_ggml_vk_prefix}/lib64")
+            if (WIN32 AND GGML_SYSTEM_ARCH STREQUAL "ARM" AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND IS_DIRECTORY "${_ggml_vk_prefix}/Lib-ARM64")
+                set(_ggml_vk_libdirs "${_ggml_vk_prefix}/Lib-ARM64")
+            endif()
+            unset(_ggml_vk_sdk_shaderc_LIBRARY_RELEASE CACHE)
+            unset(_ggml_vk_sdk_shaderc_LIBRARY_DEBUG CACHE)
+            find_library(_ggml_vk_sdk_shaderc_LIBRARY_RELEASE NAMES shaderc_combined  PATHS ${_ggml_vk_libdirs} NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH)
+            find_library(_ggml_vk_sdk_shaderc_LIBRARY_DEBUG   NAMES shaderc_combinedd PATHS ${_ggml_vk_libdirs} NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH)
+            include(SelectLibraryConfigurations)
+            select_library_configurations(_ggml_vk_sdk_shaderc)
+            if (_ggml_vk_sdk_shaderc_LIBRARY)
+                ggml_vk_use_shaderc("${_ggml_vk_sdk_glslc}" "${_ggml_vk_prefix}/include" "${_ggml_vk_sdk_shaderc_LIBRARY};Threads::Threads")
+            endif()
+        endif()
+
+        if (NOT _ggml_vk_codegen AND NOT CMAKE_CROSSCOMPILING)
+            # Take the compiler and library from the same target package (including MSYS2).
+            find_package(PkgConfig QUIET)
+            if (PkgConfig_FOUND)
+                pkg_check_modules(SHADERC QUIET shaderc)
+                if (SHADERC_FOUND)
+                    unset(_ggml_vk_package_lib CACHE)
+                    find_library(_ggml_vk_package_lib NAMES ${SHADERC_LIBRARIES} PATHS "${SHADERC_LIBDIR}" NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH)
+                    get_filename_component(_ggml_vk_package_glslc "${SHADERC_PREFIX}/bin/glslc${CMAKE_EXECUTABLE_SUFFIX}" REALPATH)
+                    ggml_vk_use_shaderc("${_ggml_vk_package_glslc}" "${SHADERC_INCLUDEDIR}" "${_ggml_vk_package_lib}")
+                endif()
+            endif()
+        endif()
+        if (_ggml_vk_codegen)
+            target_sources(ggml-vulkan PRIVATE ggml-vulkan-codegen.cpp ggml-vulkan-codegen.h)
+            target_compile_definitions(ggml-vulkan PRIVATE GGML_VULKAN_CODEGEN)
+            set(_ggml_vk_source_info_arg --source-info)
+        else()
+            message(WARNING "Vulkan runtime shader generation (GGML_VULKAN_CODEGEN) is disabled: no matching host glslc and target Shaderc library found")
+        endif()
+    endif()
 
     # Test all shader extensions
     test_shader_extension_support(
@@ -131,45 +219,6 @@ if (Vulkan_FOUND)
 
     target_link_libraries(ggml-vulkan PRIVATE Vulkan::Vulkan SPIRV-Headers::SPIRV-Headers)
     target_include_directories(ggml-vulkan PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
-
-    # Runtime shader generation: generated epilogue code is spliced into the existing shaders and
-    # compiled with glslang (see ggml-vulkan-codegen.cpp). It needs glslang and the SPIRV-Tools
-    # optimizer, as in the Vulkan SDK. If they aren't found, the backend is built without it.
-    set(_ggml_vk_source_info_arg "")
-    set(_ggml_vk_codegen OFF)
-    if (GGML_VULKAN_CODEGEN)
-        find_package(SPIRV-Tools-opt CONFIG QUIET)
-        find_package(glslang CONFIG QUIET)
-        if (TARGET glslang::glslang AND TARGET glslang::glslang-default-resource-limits AND TARGET SPIRV-Tools-opt)
-            set(_ggml_vk_codegen_libs glslang::glslang glslang::glslang-default-resource-limits SPIRV-Tools-opt)
-        elseif ((NOT WIN32 OR MSVC OR CMAKE_CXX_SIMULATE_ID STREQUAL "MSVC")
-                AND EXISTS "${Vulkan_INCLUDE_DIR}/glslang/Include/glslang_c_interface.h"
-                AND EXISTS "${Vulkan_INCLUDE_DIR}/spirv-tools/optimizer.hpp")
-            # Some SDKs ship the libraries without discoverable CMake packages. The Windows SDK uses the MSVC ABI.
-            get_filename_component(_ggml_vk_sdk_lib_dir "${Vulkan_LIBRARY}" DIRECTORY)
-            include(SelectLibraryConfigurations)
-            foreach (lib glslang glslang-default-resource-limits SPIRV-Tools-opt SPIRV-Tools)
-                set(var GGML_VULKAN_CODEGEN_${lib})
-                find_library(${var}_LIBRARY_RELEASE NAMES ${lib} PATHS "${_ggml_vk_sdk_lib_dir}" NO_DEFAULT_PATH)
-                find_library(${var}_LIBRARY_DEBUG NAMES ${lib}d PATHS "${_ggml_vk_sdk_lib_dir}" NO_DEFAULT_PATH)
-                select_library_configurations(${var})
-                if (NOT ${var}_LIBRARY)
-                    unset(_ggml_vk_codegen_libs)
-                    break()
-                endif()
-                list(APPEND _ggml_vk_codegen_libs ${${var}_LIBRARY})
-            endforeach()
-        endif()
-        if (_ggml_vk_codegen_libs)
-            set(_ggml_vk_codegen ON)
-            target_link_libraries(ggml-vulkan PRIVATE ${_ggml_vk_codegen_libs})
-            target_sources(ggml-vulkan PRIVATE ggml-vulkan-codegen.cpp ggml-vulkan-codegen.h)
-            target_compile_definitions(ggml-vulkan PRIVATE GGML_VULKAN_CODEGEN)
-            set(_ggml_vk_source_info_arg --source-info)
-        else()
-            message(WARNING "Vulkan runtime shader generation (GGML_VULKAN_CODEGEN) is disabled: glslang or SPIRV-Tools-opt not found")
-        endif()
-    endif()
 
     # Workaround to the "can't dereference invalidated vector iterator" bug in clang-cl debug build
     # Possibly relevant: https://stackoverflow.com/questions/74748276/visual-studio-no-displays-the-correct-length-of-stdvector
@@ -292,13 +341,13 @@ if (Vulkan_FOUND)
             OUTPUT  ${_ggml_vk_target_cpp}
             DEPFILE ${_ggml_vk_target_cpp}.d
             COMMAND ${_ggml_vk_genshaders_cmd}
-                --glslc      ${Vulkan_GLSLC_EXECUTABLE}
+                --glslc      ${_ggml_vk_glslc}
                 --source     ${file_full}
                 --output-dir ${_ggml_vk_output_dir}
                 --target-hpp ${_ggml_vk_header}
                 --target-cpp ${_ggml_vk_target_cpp}
                 ${_ggml_vk_source_info_arg}
-            DEPENDS ${file_full}
+            DEPENDS ${file_full} "${_ggml_vk_glslc}"
                     ${_ggml_vk_shaders_gen_sources}
                     vulkan-shaders-gen
             COMMENT "Generate vulkan shaders for ${file}"

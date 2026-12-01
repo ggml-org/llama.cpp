@@ -196,9 +196,6 @@ struct vk_epilogue_cache {
 // Codegen is on unless the GGML_VK_DISABLE_CODEGEN environment variable is set.
 bool ggml_vk_codegen_enabled(const vk_device & device);
 
-// The versions of glslang and SPIRV-Tools that are linked, for the log.
-std::string ggml_vk_codegen_library_versions();
-
 // Limits for the epilogue search, set by the caller.
 struct vk_epilogue_rules {
     size_t                                   max_tensors; // how many tensor offsets fit in the push constants
