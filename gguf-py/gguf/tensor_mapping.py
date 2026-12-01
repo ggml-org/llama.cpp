@@ -698,6 +698,7 @@ class TensorNameMap:
             "layers.{bid}.gate",                                # mistral-large
             "backbone.layers.{bid}.mixer.gate",                 # nemotron-h-moe
             "model.layers.{bid}.moe.gate",                      # step3.5
+            "model.layers.{bid}.mlp.gate.linear",               # ergo
             "model.layers.{bid}.router.proj",                   # gemma4
             "layers.{bid}.moe.expert_router",                   # metis16
         ),
@@ -961,7 +962,11 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.FFN_POST_EXP_NORM: (
-            "model.layers.{bid}.mlp.experts.post_expert_norm",             # muse-spark
+            "model.layers.{bid}.mlp.experts.post_expert_norm",             # muse-spark ergo
+        ),
+
+        MODEL_TENSOR.FFN_POST_NORM_SHEXP: (
+            "model.layers.{bid}.mlp.shared_experts.norm",                  # ergo
         ),
 
         # Feed-forward down
