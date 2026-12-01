@@ -1551,6 +1551,8 @@ class MODEL_TENSOR(IntEnum):
     NEXTN_HC_HEAD_FN       = auto() # ernie5_5: the MTP block's own mHC head
     NEXTN_HC_HEAD_BASE     = auto()
     NEXTN_HC_HEAD_SCALE    = auto()
+    NEXTN_FEATURE_PROJ     = auto() # ernie5_5: projects the concatenated trunk layer states to the MTP input
+    NEXTN_FEATURE_NORM     = auto()
     # eagle3
     FC                     = auto()  # feature fusion layer
     D2T                    = auto()  # draft to target vocabulary mapping
@@ -2637,6 +2639,8 @@ TENSOR_NAMES: dict[MODEL_TENSOR, str] = {
     MODEL_TENSOR.NEXTN_HC_HEAD_FN:          "blk.{bid}.nextn.hc_head_fn",
     MODEL_TENSOR.NEXTN_HC_HEAD_BASE:        "blk.{bid}.nextn.hc_head_base",
     MODEL_TENSOR.NEXTN_HC_HEAD_SCALE:       "blk.{bid}.nextn.hc_head_scale",
+    MODEL_TENSOR.NEXTN_FEATURE_PROJ:        "blk.{bid}.nextn.feature_proj",
+    MODEL_TENSOR.NEXTN_FEATURE_NORM:        "blk.{bid}.nextn.feature_norm",
     MODEL_TENSOR.FC:                        "fc",
     MODEL_TENSOR.FC_NORM:                   "fc_norm",
     MODEL_TENSOR.DSPARK_MARKOV_W1:          "markov_w1",
@@ -5203,6 +5207,8 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
         MODEL_TENSOR.NEXTN_HC_HEAD_FN,
         MODEL_TENSOR.NEXTN_HC_HEAD_BASE,
         MODEL_TENSOR.NEXTN_HC_HEAD_SCALE,
+        MODEL_TENSOR.NEXTN_FEATURE_PROJ,
+        MODEL_TENSOR.NEXTN_FEATURE_NORM,
     ],
     MODEL_ARCH.ERNIE4_5_MOE: [
         MODEL_TENSOR.TOKEN_EMBD,
