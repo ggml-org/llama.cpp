@@ -1007,6 +1007,12 @@ void server_task_result_cmpl_partial::update(task_result_state & state) {
     thinking_block_started = state.thinking_block_started;
     text_block_started     = state.text_block_started;
 
+    // a token that ends inside a UTF-8 character is held back, so the first chunk can have n_decoded > 1
+    first_chunk = !is_progress && !state.message_started;
+    if (first_chunk) {
+        state.message_started = true;
+    }
+
     oai_resp_created       = state.oai_resp_created;
     oai_resp_id            = state.oai_resp_id;
     oai_resp_reasoning_id  = state.oai_resp_reasoning_id;
@@ -1120,7 +1126,7 @@ json server_task_result_cmpl_partial::to_json_oaicompat() {
 }
 
 json server_task_result_cmpl_partial::to_json_oaicompat_chat() {
-    bool first = n_decoded == 1;
+    bool first = first_chunk;
     std::time_t t = std::time(0);
     json choices;
 
@@ -1350,7 +1356,7 @@ json server_task_result_cmpl_partial::to_json_oaicompat_asr() {
 
 json server_task_result_cmpl_partial::to_json_anthropic() {
     json events = json::array();
-    bool first = (n_decoded == 1);
+    bool first = first_chunk;
     // use member variables to track block state across streaming calls
     // (anthropic_thinking_block_started, anthropic_text_block_started)
 

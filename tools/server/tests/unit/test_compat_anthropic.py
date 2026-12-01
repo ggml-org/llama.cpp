@@ -1165,3 +1165,22 @@ def test_anthropic_thinking_with_reasoning_model(stream):
         # should also have text block
         text_blocks = [b for b in content if b.get("type") == "text"]
         assert len(text_blocks) > 0, "Should have text content block"
+
+
+def test_anthropic_streaming_message_start_with_multibyte_first_token():
+    """message_start is sent when the first token is held back as an incomplete UTF-8 character"""
+    server.start()
+
+    res = server.make_stream_request("POST", "/v1/messages", data={
+        "model": "test",
+        "max_tokens": 10,
+        "messages": [
+            {"role": "user", "content": "Say hello"}
+        ],
+        "extra_params": {"grammar": "root ::= \"\U0001F917\" [a-z ]*"},
+        "stream": True
+    })
+
+    event_types = [data["type"] for data in res]
+    assert event_types[0] == "message_start"
+    assert event_types.count("message_start") == 1
