@@ -119,6 +119,7 @@ struct vk_epilogue {
     std::vector<vk_epilogue_buffer>  buffers;
     bool                             aliased = false; // an output shares memory with an input, so the
                                                       // generated code can't declare its buffers restrict
+    bool                             plan = false;    // built in planning mode (see vk_epilogue_rules::plan)
 
     // Set by the caller (graph_compute).
     uint64_t                         graph_uid = 0;   // the uid of the graph this was found for
@@ -131,13 +132,14 @@ struct vk_epilogue {
     // Adds a tensor that step `step` reads (step -1: an output) and returns its index. A view that is
     // read uses the binding of the tensor it views, if that is a node's result of at most
     // max_binding_size bytes. So a sum over many expert slices needs one binding, not one per slice.
+    // In planning mode, the view's offset and size are neither checked nor used.
     int add_tensor(const ggml_tensor * t, int step, bool elementwise = false, size_t offset = 0,
                    uint64_t max_binding_size = 0) {
         const ggml_tensor * bound = t;
         if (step >= 0 && t->view_src && t->view_src->op != GGML_OP_NONE && t->view_src->type == t->type &&
-            t->view_offs % ggml_type_size(t->type) == 0 && ggml_nbytes(t->view_src) <= max_binding_size) {
+            (plan || (t->view_offs % ggml_type_size(t->type) == 0 && ggml_nbytes(t->view_src) <= max_binding_size))) {
             bound   = t->view_src;
-            offset += t->view_offs;
+            offset += plan ? 0 : t->view_offs;
         }
         int b = 0;
         while (b < (int) buffers.size() && buffers[b].tensor != bound) {
@@ -208,6 +210,10 @@ struct vk_epilogue_rules {
     int                                      max_node;    // the last node index the epilogue may include
     int64_t                                  row_size;    // the length of the row the anchor's workgroup owns,
                                                           // which a row step needs; 0 if there is none
+    bool                                     plan;        // planning mode, for graph_optimize: check only the ops,
+                                                          // their parameters, the types and which tensors the
+                                                          // nodes read, so that the plan is the same for every
+                                                          // batch
 };
 
 // Finds the epilogue of the anchor at anchor_idx by following the nodes that read its result.

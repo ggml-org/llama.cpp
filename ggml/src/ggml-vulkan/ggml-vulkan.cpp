@@ -15888,14 +15888,14 @@ bool ggml_vk_can_fuse_ssm_conv(const ggml_backend_vk_context * ctx, const struct
 }
 
 static const std::initializer_list<ggml_op> & ggml_vk_topk_moe_norm_pattern(
-        const ggml_cgraph * cgraph, int node_idx, topk_moe_mode mode) {
+        const ggml_cgraph * cgraph, int node_idx, topk_moe_mode mode, bool plan = false) {
     const auto has_norm_bias = [&](int pattern_size) {
         const int denom_idx = node_idx + pattern_size - 3;
         if (denom_idx >= cgraph->n_nodes) {
             return false;
         }
         const ggml_tensor * denom = cgraph->nodes[denom_idx];
-        return denom->op == GGML_OP_SCALE && ggml_get_op_params_f32(denom, 0) == 1.0f;
+        return denom->op == GGML_OP_SCALE && (plan || ggml_get_op_params_f32(denom, 0) == 1.0f);
     };
 
     switch (mode) {
@@ -16370,21 +16370,35 @@ static int32_t find_first_set(uint32_t x) {
 // Rules for generated epilogues that graph_optimize and graph_compute share.
 
 // If node i can be an anchor (its shader has the store hook), returns the size of its push
-// constants and the number of bindings its shader uses; otherwise a size of 0.
+// constants and the number of bindings its shader uses; otherwise a size of 0. In planning mode
+// (graph_optimize), a mat-mul counts whenever it could be a mat-vec, see below.
 struct vk_epilogue_anchor_info {
     size_t   push_constant_size;
     uint32_t bindings;
 };
-static vk_epilogue_anchor_info ggml_vk_epilogue_anchor(ggml_backend_vk_context * ctx, const ggml_cgraph * cgraph, int i) {
+static vk_epilogue_anchor_info ggml_vk_epilogue_anchor(ggml_backend_vk_context * ctx, const ggml_cgraph * cgraph, int i, bool plan = false) {
     const ggml_tensor * node = cgraph->nodes[i];
     const bool f32 = node->src[0] && node->src[0]->type == GGML_TYPE_F32;
     // A weight scale that the mat-vec doesn't apply itself is applied by a later dispatch, after
     // the epilogue would already have used the unscaled result.
     auto const scale_folded = [](const ggml_tensor * scale) { return !scale || ggml_vk_mat_vec_folds_weight_scale(scale); };
+    // In planning mode, a mat-mul is an anchor if the mat-vec supports the type of its src0. Which
+    // path it takes and whether it folds the weight scale depend on the shapes and layouts of the
+    // inputs, so graph_compute checks those.
+    auto const mat_vec_type = [](const ggml_tensor * w) {
+        return w->type == GGML_TYPE_F32 || w->type == GGML_TYPE_F16 || w->type == GGML_TYPE_BF16 ||
+               w->type == GGML_TYPE_F8_E4M3 || ggml_is_quantized(w->type);
+    };
     switch (node->op) {
         case GGML_OP_MUL_MAT:
+            if (plan) {
+                return { mat_vec_type(node->src[0]) ? sizeof(vk_mat_vec_push_constants) : 0, 5 };
+            }
             return { ggml_vk_mul_mat_path(ctx, node) == VK_MUL_MAT_VEC && scale_folded(node->src[2]) ? sizeof(vk_mat_vec_push_constants) : 0, 5 };
         case GGML_OP_MUL_MAT_ID:
+            if (plan) {
+                return { mat_vec_type(node->src[0]) ? sizeof(vk_mat_vec_id_push_constants) : 0, 6 };
+            }
             return { ggml_vk_use_mul_mat_vec_id(cgraph, i) && scale_folded(node->src[3]) ? sizeof(vk_mat_vec_id_push_constants) : 0, 6 };
         case GGML_OP_UNARY:
             return { f32 ? sizeof(vk_op_unary_push_constants) : 0, 2 };
@@ -16419,8 +16433,13 @@ static const ggml_tensor * ggml_vk_data_source(const ggml_tensor * t) {
 // runs one workgroup per row, and the row must fit in shared memory next to the reduction buffer
 // (up to 512 floats). A single row directly after the node that computes it is an exception: it
 // may use rms_norm_partials, which splits the row over several workgroups.
-static int64_t ggml_vk_epilogue_row_size(const vk_device & device, const ggml_cgraph * cgraph, int i) {
+// In planning mode, every RMS_NORM allows a row step (any size but 0 does), because the length and
+// the number of its rows can depend on the batch.
+static int64_t ggml_vk_epilogue_row_size(const vk_device & device, const ggml_cgraph * cgraph, int i, bool plan = false) {
     const ggml_tensor * node = cgraph->nodes[i];
+    if (plan) {
+        return node->op == GGML_OP_RMS_NORM ? 1 : 0;
+    }
     const bool partials = ggml_nrows(node) == 1 && i > 0 && cgraph->nodes[i - 1] == node->src[0];
     const size_t shared = (node->ne[0] + 512) * sizeof(float);
     return node->op == GGML_OP_RMS_NORM && !partials && node->ne[0] <= 4096 &&
@@ -16428,8 +16447,18 @@ static int64_t ggml_vk_epilogue_row_size(const vk_device & device, const ggml_cg
 }
 
 // Some hand-written fusions start with an op that an epilogue could also take, e.g. the MoE routing
-// after the router's sigmoid. Epilogues leave those nodes alone.
-static bool ggml_vk_epilogue_node_ok(ggml_backend_vk_context * ctx, const ggml_cgraph * cgraph, int i) {
+// after the router's sigmoid. Epilogues leave those nodes alone. In planning mode, only the nodes and
+// edges of those fusions are checked, because their other checks (e.g. that the logits are
+// contiguous) can depend on the batch.
+static bool ggml_vk_epilogue_node_ok(ggml_backend_vk_context * ctx, const ggml_cgraph * cgraph, int i, bool plan = false) {
+    if (plan) {
+        return !(ggml_can_fuse_subgraph(cgraph, i, ggml_vk_topk_moe_norm_pattern(cgraph, i, TOPK_MOE_SIGMOID_NORM_BIAS, true), { i + 4, i + 10 }) &&
+                 ggml_check_edges(cgraph, i, topk_moe_sigmoid_norm_bias_edges)) &&
+               !(ggml_can_fuse_subgraph(cgraph, i, ggml_vk_topk_moe_norm_pattern(cgraph, i, TOPK_MOE_SQRT_SOFTPLUS_NORM_BIAS, true), { i + 5, i + 11 }) &&
+                 ggml_check_edges(cgraph, i, topk_moe_sqrt_softplus_norm_bias_edges)) &&
+               !(ggml_can_fuse_subgraph(cgraph, i, hc_post_gate_pattern, { i + 3 }) &&
+                 ggml_check_edges(cgraph, i, hc_post_gate_edges));
+    }
     return !ggml_vk_can_fuse_topk_moe_sigmoid_norm_bias(ctx, cgraph, i) &&
            !ggml_vk_can_fuse_topk_moe_sqrt_softplus_norm_bias(ctx, cgraph, i) &&
            !ggml_vk_can_fuse_hc_post_gate(cgraph, i);
@@ -16437,14 +16466,16 @@ static bool ggml_vk_epilogue_node_ok(ggml_backend_vk_context * ctx, const ggml_c
 
 // The epilogue limits that depend on the anchor and the device: how many tensors fit in the push
 // constants and in the bindings, and the row a row step may use. graph_optimize and graph_compute
-// add their own readiness rule and node range.
+// add their own readiness rule and node range. In planning mode, only the limits that don't depend on
+// the batch apply (see vk_epilogue_rules::plan).
 static vk_epilogue_rules ggml_vk_epilogue_limits(ggml_backend_vk_context * ctx, const ggml_cgraph * cgraph, int anchor_idx,
-                                                 const vk_epilogue_anchor_info & anchor) {
+                                                 const vk_epilogue_anchor_info & anchor, bool plan = false) {
     vk_epilogue_rules rules;
     rules.max_tensors = ggml_vk_codegen_max_tensors(ctx->device, anchor.push_constant_size);
     rules.max_buffers = MAX_PARAMETER_COUNT - anchor.bindings;
-    rules.max_binding_size = ctx->device->properties.limits.maxStorageBufferRange;
-    rules.row_size    = ggml_vk_epilogue_row_size(ctx->device, cgraph, anchor_idx);
+    rules.max_binding_size = plan ? UINT64_MAX : ctx->device->properties.limits.maxStorageBufferRange;
+    rules.row_size    = ggml_vk_epilogue_row_size(ctx->device, cgraph, anchor_idx, plan);
+    rules.plan        = plan;
     return rules;
 }
 
@@ -17264,13 +17295,13 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
             return keep_pattern(pattern);
         };
 
-        if (keep_topk_moe_pattern(ggml_vk_topk_moe_norm_pattern(graph, first_unused, TOPK_MOE_EARLY_SOFTMAX_NORM))) {
+        if (keep_topk_moe_pattern(ggml_vk_topk_moe_norm_pattern(graph, first_unused, TOPK_MOE_EARLY_SOFTMAX_NORM, true))) {
             continue;
         }
-        if (keep_topk_moe_pattern(ggml_vk_topk_moe_norm_pattern(graph, first_unused, TOPK_MOE_SIGMOID_NORM_BIAS))) {
+        if (keep_topk_moe_pattern(ggml_vk_topk_moe_norm_pattern(graph, first_unused, TOPK_MOE_SIGMOID_NORM_BIAS, true))) {
             continue;
         }
-        if (keep_topk_moe_pattern(ggml_vk_topk_moe_norm_pattern(graph, first_unused, TOPK_MOE_SQRT_SOFTPLUS_NORM_BIAS))) {
+        if (keep_topk_moe_pattern(ggml_vk_topk_moe_norm_pattern(graph, first_unused, TOPK_MOE_SQRT_SOFTPLUS_NORM_BIAS, true))) {
             continue;
         }
         if (keep_topk_moe_pattern(topk_moe_early_softmax)) {
@@ -17322,15 +17353,20 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
         // after the anchor, so that graph_compute finds them consecutive. Their operands must be
         // computed before the anchor. An operand from an expensive node in the same set would make
         // the anchor wait for that node, so it isn't allowed (the same cost rule as graph_compute).
-        auto const &pull_epilogue = [&](int anchor) {
-            const vk_epilogue_anchor_info info = codegen ? ggml_vk_epilogue_anchor(ctx, graph, anchor) : vk_epilogue_anchor_info{ 0, 0 };
-            if (info.push_constant_size == 0 || !ggml_vk_epilogue_node_ok(ctx, graph, anchor)) {
-                return;
+        // Returns false if the anchor should wait for a later set instead (see below).
+        auto const &pull_epilogue = [&](int anchor) -> bool {
+            // The search here is as for one token and without the limits that depend on the batch size, so that the
+            // order and the allocation dependencies are the same for every batch size: the scheduler reserves the
+            // allocation with the largest batch, and a graph that differs from it would need a new one. graph_compute
+            // then fuses what the actual batch allows.
+            const vk_epilogue_anchor_info info = codegen ? ggml_vk_epilogue_anchor(ctx, graph, anchor, true) : vk_epilogue_anchor_info{ 0, 0 };
+            if (info.push_constant_size == 0 || !ggml_vk_epilogue_node_ok(ctx, graph, anchor, true)) {
+                return true;
             }
             auto const &in_current_set = [&](int k) {
                 return std::find(current_set.begin(), current_set.end(), k) != current_set.end();
             };
-            vk_epilogue_rules rules = ggml_vk_epilogue_limits(ctx, graph, anchor, info);
+            vk_epilogue_rules rules = ggml_vk_epilogue_limits(ctx, graph, anchor, info, true);
             rules.ready = [&](const ggml_tensor * t) {
                 auto it = node_index.find(ggml_vk_data_source(t));
                 if (it == node_index.end()) {
@@ -17341,50 +17377,78 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                     return false;
                 }
                 if (in_current_set(producer)) {
-                    return ggml_vk_get_node_flops(graph->nodes[producer]) == 0;
+                    switch (graph->nodes[producer]->op) {
+                        case GGML_OP_MUL_MAT:
+                        case GGML_OP_MUL_MAT_ID:
+                        case GGML_OP_CONV_2D:
+                        case GGML_OP_CONV_TRANSPOSE_2D:
+                        case GGML_OP_CONV_3D:
+                        case GGML_OP_FLASH_ATTN_EXT:
+                            return false;
+                        default:
+                            return true;
+                    }
                 }
                 return (bool) used[producer];
             };
-            rules.node_ok  = [&](int i) { return !used[i] && ggml_vk_epilogue_node_ok(ctx, graph, i); };
+            // The nodes that can't be pulled forward, see below.
+            std::vector<int> excluded;
+            rules.node_ok  = [&](int i) {
+                return !used[i] && ggml_vk_epilogue_node_ok(ctx, graph, i, true) &&
+                       std::find(excluded.begin(), excluded.end(), i) == excluded.end();
+            };
             rules.max_node = anchor + 2 * VK_EPILOGUE_MAX_NODES;
             vk_epilogue      ep;
             std::vector<int> nodes;
             // Pulling a node forward moves it ahead of the nodes before it that aren't placed yet.
             // It must not depend on any of them, also not through memory (e.g. an in-place write to
-            // its operand). If one does, only fuse the nodes before it.
+            // its operand). If one does, and the node it depends on comes before the anchor, the anchor
+            // waits for a later set, after that node (e.g. a recurrent state that is cleared before a
+            // conv reads it). Otherwise search again without the node. The other branches may still
+            // be pulled.
+            // Two views of one tensor count as overlapping. Their offsets can depend on the batch and on the
+            // KV cache position, and the order must not.
+            auto const &shares = [](const ggml_tensor * x, const ggml_tensor * y) {
+                return (x->view_src ? x->view_src : x) == (y->view_src ? y->view_src : y);
+            };
             auto const &depends = [&](const ggml_tensor * k, const ggml_tensor * c) {
                 for (int s = 0; s < GGML_MAX_SRC; ++s) {
-                    if ((k->src[s] && ggml_vk_codegen_views_overlap(k->src[s], c)) ||
-                        (c->src[s] && ggml_vk_codegen_views_overlap(k, c->src[s]))) {
+                    if ((k->src[s] && shares(k->src[s], c)) || (c->src[s] && shares(k, c->src[s]))) {
                         return true;
                     }
                 }
-                return ggml_vk_codegen_views_overlap(k, c);
+                return shares(k, c);
             };
             for (;;) {
                 if (!ggml_vk_codegen_find_epilogue(graph, anchor, rules, ep, nodes)) {
-                    return;
+                    return true;
                 }
+                // The first node that k depends on and that isn't placed yet, or -1.
                 auto const &unscheduled_dep = [&](int k) {
                     for (int c = first_unused; c < k; ++c) {
                         if (!used[c] && !in_current_set(c) && !std::binary_search(nodes.begin(), nodes.end(), c) &&
                             !is_empty(graph->nodes[c]) && depends(graph->nodes[k], graph->nodes[c])) {
-                            return true;
+                            return c;
                         }
                     }
-                    return false;
+                    return -1;
                 };
                 int hazard = -1;
+                int dep    = -1;
                 for (size_t n = 0; n < nodes.size() && hazard < 0; ++n) {
                     // A view computes nothing; the nodes that read through it are checked instead.
-                    if (nodes[n] != anchor && !is_empty(graph->nodes[nodes[n]]) && unscheduled_dep(nodes[n])) {
-                        hazard = nodes[n];
+                    if (nodes[n] != anchor && !is_empty(graph->nodes[nodes[n]])) {
+                        dep = unscheduled_dep(nodes[n]);
+                        hazard = dep >= 0 ? nodes[n] : -1;
                     }
                 }
                 if (hazard < 0) {
                     break;
                 }
-                rules.max_node = hazard - 1;
+                if (dep < anchor && anchor != first_unused) {
+                    return false;
+                }
+                excluded.push_back(hazard);
             }
             // A pulled node may read the trunk's result through a view that a node outside the fusion
             // also reads. That view isn't fused, but it must come before the node, or graph_compute
@@ -17424,6 +17488,7 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                     }
                 }
             }
+            return true;
         };
         pull_epilogue(first_unused);
 #endif
@@ -17444,9 +17509,9 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                 }
                 return false;
             };
-            if (match_pattern(ggml_vk_topk_moe_norm_pattern(graph, j, TOPK_MOE_EARLY_SOFTMAX_NORM), j) ||
-                match_pattern(ggml_vk_topk_moe_norm_pattern(graph, j, TOPK_MOE_SIGMOID_NORM_BIAS), j) ||
-                match_pattern(ggml_vk_topk_moe_norm_pattern(graph, j, TOPK_MOE_SQRT_SOFTPLUS_NORM_BIAS), j) ||
+            if (match_pattern(ggml_vk_topk_moe_norm_pattern(graph, j, TOPK_MOE_EARLY_SOFTMAX_NORM, true), j) ||
+                match_pattern(ggml_vk_topk_moe_norm_pattern(graph, j, TOPK_MOE_SIGMOID_NORM_BIAS, true), j) ||
+                match_pattern(ggml_vk_topk_moe_norm_pattern(graph, j, TOPK_MOE_SQRT_SOFTPLUS_NORM_BIAS, true), j) ||
                 match_pattern(topk_moe_early_softmax, j) ||
                 match_pattern(topk_moe_late_softmax, j) ||
                 match_pattern(snake_pattern, j) ||
@@ -17478,7 +17543,10 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
             if (ok) {
                 current_set.push_back(j);
 #ifdef GGML_VULKAN_CODEGEN
-                pull_epilogue(j);
+                if (!pull_epilogue(j)) {
+                    current_set.pop_back();
+                    continue;
+                }
 #endif
 
                 int rope_idx = j;

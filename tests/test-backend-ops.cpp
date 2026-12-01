@@ -9531,6 +9531,10 @@ struct test_mul_mat_epilogue : public test_case {
     }
 
     void initialize_tensors(ggml_context * ctx) override {
+        // The rounding error of the mat-mul (e.g. of f16 weights) grows with the size of its results,
+        // and exp turns it into a relative error of the same size. So with exp the inputs are smaller,
+        // which keeps the results near 1.
+        const float range = std::find(ops.begin(), ops.end(), "exp") != ops.end() ? 0.25f : 1.0f;
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
             if (t->type == GGML_TYPE_I64) {
                 // distinct destination rows for set_rows
@@ -9542,7 +9546,11 @@ struct test_mul_mat_epilogue : public test_case {
                 continue;
             }
             // keep the operands away from zero, since some ops divide by them
-            init_tensor_uniform(t, strncmp(t->name, "operand", 7) == 0 ? 0.5f : -1.0f, 1.0f);
+            if (strncmp(t->name, "operand", 7) == 0) {
+                init_tensor_uniform(t, 0.5f, 1.0f);
+            } else {
+                init_tensor_uniform(t, -range, range);
+            }
         }
     }
 
