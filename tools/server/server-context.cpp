@@ -5052,6 +5052,9 @@ private:
             victim->preempt_state  = victim->state == SLOT_STATE_GENERATING ? SLOT_STATE_GENERATING : SLOT_STATE_PROCESSING_PROMPT;
         }
 
+        metrics.n_kv_preempted++;
+        metrics.n_kv_preempted_tokens += victim->prompt.n_tokens();
+
         // cells shared with another slot (see copy_prefix_to) stay with it, only the cells of this request are freed
         // prompt_clear() ends the sharing, the recompute fills cells of its own
         victim->prompt_clear();
