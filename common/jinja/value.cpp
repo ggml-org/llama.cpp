@@ -1571,6 +1571,12 @@ const func_builtins & value_undefined_t::get_builtins() const {
     return builtins;
 }
 
+const func_builtins & value_func_t::get_builtins() const {
+    // no attributes, so func.foo and func['foo'] are undefined
+    static const func_builtins no_builtins = {};
+    return no_builtins;
+}
+
 
 //////////////////////////////////
 

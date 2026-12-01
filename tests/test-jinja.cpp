@@ -389,6 +389,19 @@ static void test_conditionals(testing & t) {
         {{"y", 1.0}},
         "yes"
     );
+
+    // a missing 'items' key falls back to the dict's items() function, which is truthy
+    test_template(t, "function is truthy",
+        "{{ 'yes' if p['items'] else 'no' }}",
+        {{"p", {{"type", "array"}}}},
+        "yes"
+    );
+
+    test_template(t, "subscript on a function is undefined",
+        "{% if p['items'] %}{{ p['items']['type'] is defined }}{% endif %}",
+        {{"p", {{"type", "array"}}}},
+        "False"
+    );
 }
 
 static void test_loops(testing & t) {
