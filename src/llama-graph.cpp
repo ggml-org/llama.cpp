@@ -4639,9 +4639,6 @@ void llm_graph_context::build_pooling(
             {
                 ggml_tensor * inp_mean = build_inp_mean();
                 cur = ggml_mul_mat(ctx0, ggml_cont(ctx0, ggml_transpose(ctx0, inp)), inp_mean);
-                // keep F32, a mat-mat kernel can compute in F16
-                ggml_prec_set_acc(cur, GGML_PREC_F32);
-                ggml_prec_set_src(cur, GGML_PREC_F32, 1);
             } break;
         case LLAMA_POOLING_TYPE_CLS:
         case LLAMA_POOLING_TYPE_LAST:
