@@ -36,7 +36,10 @@ than 3 days from the branch HEAD, then releases that commit instead of the
 branch HEAD.
 
 The workflow creates an annotated git tag (e.g. `v0.1.0`) and pushes it to the
-remote. No GitHub Release object is created, the tag is the release artifact.
+remote. It also opens a GitHub Release for that tag and attaches the prebuilt
+binaries from the nightly release of the same commit. Those files keep their
+nightly names (`llama-b<build>-...`). The release also gets `nightly-tag.txt`,
+which contains that nightly tag.
 
 ## Building a release
 
@@ -46,10 +49,11 @@ release tag must pass `-DLLAMA_BUILD_IS_DEV=OFF` to produce a clean version stri
 (e.g. `0.1.0` instead of `0.1.0-dev`).
 
 ## How releases reach users
-Currently releases are not published to github releases, only nightly/development
-builds are available there. The way users can access releases are using the following
-channels:
 
-- **llama-install.sh**  — downloads pre-built binaries built from the release tag.
-- **Package managers**  — consume the git tag directly.
-- **Build from source** — users clone the repo and check out the tag.
+Download the binaries from the GitHub Release for the semver tag. They are the
+nightly builds of that commit, so the version string inside those binaries
+still uses the nightly tag. Other ways to use a release:
+
+- **Package managers** - consume the git tag directly.
+- **Build from source** - clone the repo and check out the tag, and pass
+  `-DLLAMA_BUILD_IS_DEV=OFF` for a version string with no `-dev` suffix.
