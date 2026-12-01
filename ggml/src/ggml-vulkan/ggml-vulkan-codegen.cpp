@@ -1,8 +1,7 @@
 #include "ggml-vulkan-codegen.h"
 #include "ggml-vulkan-common.h"
-#include "ggml-impl.h"
-
 #include "ggml-vulkan-shaderc.h"
+#include "ggml-impl.h"
 
 #include <algorithm>
 #include <chrono>
@@ -11,7 +10,6 @@
 #include <mutex>
 #include <set>
 #include <sstream>
-#include <unordered_map>
 
 bool ggml_vk_codegen_enabled(const vk_device & device) {
     GGML_UNUSED(device);
@@ -60,11 +58,11 @@ static compiled_variant compile_variant(const vk_pipeline & anchor, const std::s
     compiled_variant result;
     ggml_vk_compile_shader_variant(anchor->shader_size, anchor->shader_data, epilogue.data(), epilogue.size(), n_slots,
         [](void * user, const uint32_t * words, size_t count, const char * error) {
-            auto & result = *static_cast<compiled_variant *>(user);
+            auto & out = *static_cast<compiled_variant *>(user);
             if (error) {
-                result.error = error;
+                out.error = error;
             } else {
-                result.spirv.assign(words, words + count);
+                out.spirv.assign(words, words + count);
             }
         }, &result);
     return result;
@@ -1242,8 +1240,9 @@ vk_pipeline ggml_vk_codegen_recompiled_pipeline(vk_device & device, const vk_pip
     }
     auto result = compile_variant(anchor, "", 0);
     if (result.spirv.empty()) {
-        GGML_LOG_ERROR("ggml_vulkan: codegen failed to recompile %s:\n%s\n", anchor->name.c_str(), result.error.c_str());
-        GGML_ABORT("codegen compile failed");
+        GGML_LOG_WARN("ggml_vulkan: using the original pipeline for %s: %s\n", anchor->name.c_str(), result.error.c_str());
+        cache[std::string()] = nullptr;
+        return nullptr;
     }
     vk_pipeline pipeline = ggml_vk_create_pipeline_variant(device, anchor, anchor->name + "_rc", result.spirv,
                                                            anchor->push_constant_size, anchor->parameter_count);
@@ -1307,9 +1306,13 @@ static vk_pipeline find_or_compile_pipeline(vk_device & device, const vk_pipelin
     const auto t_start = std::chrono::steady_clock::now();
     auto result = compile_variant(anchor, epilogue, ep.tensors.size());
     if (result.spirv.empty()) {
-        GGML_LOG_ERROR("ggml_vulkan: codegen failed to compile %s:\n%s\n--- generated epilogue.glsl ---\n%s\n",
-                       anchor->name.c_str(), result.error.c_str(), epilogue.c_str());
-        GGML_ABORT("codegen compile failed");
+        GGML_LOG_WARN("ggml_vulkan: skipping fusion for %s: %s\n", anchor->name.c_str(), result.error.c_str());
+        if (codegen_verbose()) {
+            fprintf(stderr, "%s\n", epilogue.c_str());
+        }
+        cache[epilogue] = nullptr;
+        by_signature[signature] = nullptr;
+        return nullptr;
     }
 
     const double compile_ms = ms_since(t_start);
