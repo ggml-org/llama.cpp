@@ -44,6 +44,7 @@ class _ClefHeadMixin:
     _HEAD_NORM_EPS = 1e-5
     # clef-omni puts a newline after each image, clef after all of them
     _NEWLINE_PER_IMAGE = False
+    _DECISION_TYPE = gguf.DecisionType.CLEF
 
     model_arch: gguf.MODEL_ARCH
     hparams: dict[str, Any]
@@ -112,7 +113,7 @@ class _ClefHeadMixin:
     def set_gguf_parameters(self):
         super().set_gguf_parameters()  # ty: ignore[missing-attribute]
         head = self.hparams["decision"]
-        self.gguf_writer.add_decision_type(gguf.DecisionType.CLEF)
+        self.gguf_writer.add_decision_type(self._DECISION_TYPE)
         self.gguf_writer.add_decision_routing_block_count(head["routing_layers"])
         self.gguf_writer.add_decision_block_count(head["layers"])
         self.gguf_writer.add_decision_head_count(head["heads"])
@@ -174,6 +175,7 @@ class ClefVisionModel(Qwen3VLVisionModel):
 class ClefOmniModel(_ClefHeadMixin, Qwen3OmniMoeTextModel):
     model_arch = gguf.MODEL_ARCH.CLEF_OMNI
     _NEWLINE_PER_IMAGE = True
+    _DECISION_TYPE = gguf.DecisionType.CLEF_OMNI
 
 
 @ModelBase.register("ClefOmniModel")

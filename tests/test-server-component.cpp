@@ -851,6 +851,35 @@ static void test_decision_media_order(testing & t) {
     t.assert_equal("stable count", (size_t) 3, stable.size());
     t.assert_true("stable image first", stable[0] == image);
     t.assert_true("stable audio order", stable[1] == audio_b && stable[2] == audio_a);
+
+    // a decoder that reads any buffer as a video, the built-in one needs ffmpeg
+    static int decoder_state = 0;
+    mtmd_helper_video_decoder decoder = {};
+    decoder.open = [](void *, const char *, const unsigned char *, size_t, mtmd_helper_video_stream_info * info) -> void * {
+        *info = {16, 16, 2.0f, 4, 2.0f};
+        return &decoder_state;
+    };
+    decoder.read_frame = [](void *, unsigned char *, uint32_t, uint32_t) { return false; };
+    decoder.close      = [](void *) {};
+
+    mtmd_helper_init_opt opt_video = opt;
+    opt_video.video_params.decoder = &decoder;
+
+    const raw_buffer video = {'v', 'i', 'd', 'e', 'o'};
+    t.assert_true("video detected", mtmd_helper_get_media_meta(video.data(), video.size(), opt_video, &meta) == 0 && meta.type == MTMD_HELPER_MEDIA_TYPE_VIDEO);
+
+    const std::vector<raw_buffer> with_video = decision_order_media({video, audio_a, image}, opt_video);
+    t.assert_true("video last", with_video.size() == 3 && with_video[0] == image && with_video[1] == audio_a && with_video[2] == video);
+
+    // cloudflare-clef-omni
+    std::string error;
+    try {
+        decision_order_media({image, video}, opt_video, false);
+    } catch (const std::invalid_argument & e) {
+        error = e.what();
+    }
+    t.assert_true("video rejected: " + error, error.find("video input is not supported") != std::string::npos);
+    t.assert_equal("no video, nothing rejected", (size_t) 2, decision_order_media({audio_a, image}, opt_video, false).size());
 }
 
 // DRY sequence breakers
