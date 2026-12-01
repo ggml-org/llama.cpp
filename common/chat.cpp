@@ -1364,6 +1364,64 @@ static void trim_all_content(std::vector<common_chat_msg> & messages) {
     }
 }
 
+static void adjust_tool_choice_hint_target(json *& target, const json & message, const std::string & text) {
+    if (message.at("role") == "user") {
+        if (string_ends_with(text, "</tool_response>")) {
+            target = nullptr;
+        }
+    } else {
+        const auto system_text = trim_whitespace(text);
+        if (system_text.empty() || system_text == "/think" || system_text == "/no_think" || system_text == "/nothink") {
+            target = nullptr;
+        }
+    }
+}
+
+}
+
+static void append_tool_choice_hint(json & messages, const std::string & hint) {
+    // Scan back to find a suitable injection spot
+    auto message_index = messages.size();
+    while (message_index > 0) {
+        --message_index;
+        auto & message = messages.at(message_index);
+        const auto & role = message.at("role");
+        auto & content = message.at("content");
+        auto * target = &content;
+        if (role == "user") {
+            if (content.is_array()) {
+                if (content.empty() || content.back().at("type") != "text") {
+                    content.push_back({{"type", "text"}, {"text", hint}});
+                    return;
+                }
+                target = &content.back().at("text");
+            } else if (!content.is_string()) {
+                return;
+            }
+        } else if (role == "system") {
+            if (content.is_array()) {
+                const auto first_text = std::find_if(content.begin(), content.end(), [](const json & part) {
+                    return part.at("type") == "text";
+                });
+                if (first_text == content.end()) {
+                    continue;
+                }
+                target = &first_text.value().at("text");
+            } else if (!content.is_string()) {
+                continue;
+            }
+        } else {
+            continue;
+        }
+
+        const auto message_text = target->get<std::string>();
+        workaround::adjust_tool_choice_hint_target(target, message, message_text);
+        if (!target) {
+            continue;
+        }
+        *target = message_text.empty() ? hint : message_text + "\n\n" + hint;
+        return;
+    }
 }
 
 static json common_chat_extra_context() {
@@ -1714,6 +1772,9 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
 
     try {
         LOG_DBG("%s: using differential autoparser\n", __func__);
+        if (params.add_generation_prompt && !params.tool_choice.prompt_hint.empty()) {
+            append_tool_choice_hint(params.messages, params.tool_choice.prompt_hint);
+        }
         const auto & autoparser = *tmpl.analysis;
         auto auto_params = autoparser::peg_generator::generate_parser(tmpl, params, autoparser);
 
