@@ -72,3 +72,17 @@ def test_kv_preempt_no_pressure_is_unchanged():
     for res in results:
         assert res.status_code == 200
         assert res.body["timings"]["predicted_n"] == 20
+
+
+# a group of completions shares its prompt and cannot be paused: a pausable request waits for it instead of failing
+def test_kv_preempt_waits_for_group():
+    server.start()
+    for _ in range(8):
+        tasks = [
+            (server.make_request, ("POST", "/completion", {"prompt": "A", "n_predict": 125, "n_cmpl": 2})),
+            (server.make_request, ("POST", "/completion", {"prompt": "A", "n_predict": 90})),
+        ]
+        group, single = parallel_function_calls(tasks)
+        assert group.status_code == 200
+        assert single.status_code == 200
+        assert single.body["timings"]["predicted_n"] == 90

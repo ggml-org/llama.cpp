@@ -4709,6 +4709,21 @@ private:
         return slot.prompt.tokens.get_text_tokens().size() == slot.prompt.tokens.size();
     }
 
+    // is the request of this slot running and able to release cells when it ends?
+    bool can_release_cells(const server_slot & slot) const {
+        if (!slot.is_processing() || slot.audio_wait) {
+            return false;
+        }
+
+        // they drive their own decode loop and may stay open, nothing is gained by waiting for them
+        if (slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME) {
+            return false;
+        }
+
+        // paused requests that are not recomputing yet do not run
+        return slot.state != SLOT_STATE_PREEMPTED || slot.prompt.n_tokens() > 0;
+    }
+
     // the KV cache is full: pause the newest request so that the others can go on
     // the batch entries from `off` on are not decoded yet, the ones of the paused request are dropped
     // returns false when no request can be paused to make room
@@ -4745,9 +4760,20 @@ private:
             }
         }
 
-        // the request that cannot get a cell is the only one holding cells, it does not fit on its own
-        if (!victim || (n_candidates == 1 && victim->id == id_failed)) {
+        if (!victim) {
             return false;
+        }
+
+        // the request that cannot get a cell is the only one that can be paused, it waits for the others
+        // that cannot be paused, unless they do not exist: then it does not fit on its own
+        if (n_candidates == 1 && victim->id == id_failed) {
+            const bool has_others = std::any_of(slots.begin(), slots.end(), [&](const server_slot & slot) {
+                return slot.id != victim->id && can_release_cells(slot);
+            });
+
+            if (!has_others) {
+                return false;
+            }
         }
 
         // the entries of the victim that are not decoded yet and sit before batch index i
@@ -4785,9 +4811,15 @@ private:
         return true;
     }
 
-    // a paused request resumes after another request is released, and goes on while it recomputes
+    // a paused request resumes after another request is released, or when no other request can release cells
     bool can_resume_preempted(const server_slot & slot) const {
-        return slot.prompt.n_tokens() > 0 || slot.preempt_epoch != n_slot_release;
+        if (slot.prompt.n_tokens() > 0 || slot.preempt_epoch != n_slot_release) {
+            return true; // recompute under way, or something was released
+        }
+
+        return !std::any_of(slots.begin(), slots.end(), [&](const server_slot & other) {
+            return other.id != slot.id && can_release_cells(other);
+        });
     }
 
     // returns true = success ; false = retry with smaller batch size
