@@ -1726,8 +1726,7 @@ void ggml_cuda_mul_mat_q(
         const ggml_cuda_mm_fusion_args_host * fusion = nullptr, const ggml_tensor * swiglu_scratch = nullptr,
         const ggml_tensor * rms_scratch = nullptr);
 
-size_t ggml_cuda_mmq_swiglu_scratch_size(const ggml_tensor * dst, int device);
-size_t ggml_cuda_mmq_rms_norm_scratch_size(const ggml_tensor * dst, int device);
+size_t ggml_cuda_mmq_scratch_size(const ggml_tensor * dst, int device, bool rms_norm);
 
 bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t n_experts);
 

@@ -180,7 +180,7 @@ static int64_t ggml_cuda_mmq_ncols_opt(const ggml_tensor * weights, const ggml_t
     return (src1->ne[2] * ids->ne[0] + weights->ne[2] - 1) / weights->ne[2];
 }
 
-static size_t ggml_cuda_mmq_scratch_size(const ggml_tensor * dst, int device, bool rms_norm) {
+size_t ggml_cuda_mmq_scratch_size(const ggml_tensor * dst, int device, bool rms_norm) {
     const ggml_tensor * weights = dst->src[0];
     const ggml_tensor * src1    = dst->src[1];
     const ggml_tensor * ids     = dst->op == GGML_OP_MUL_MAT_ID ? dst->src[2] : nullptr;
@@ -228,14 +228,6 @@ static size_t ggml_cuda_mmq_scratch_size(const ggml_tensor * dst, int device, bo
         return logical_size <= static_cast<size_t>(INT64_MAX) - packed_size ? logical_size + packed_size : 0;
     }
     return packed_size;
-}
-
-size_t ggml_cuda_mmq_swiglu_scratch_size(const ggml_tensor * dst, int device) {
-    return ggml_cuda_mmq_scratch_size(dst, device, /*rms_norm=*/false);
-}
-
-size_t ggml_cuda_mmq_rms_norm_scratch_size(const ggml_tensor * dst, int device) {
-    return ggml_cuda_mmq_scratch_size(dst, device, /*rms_norm=*/true);
 }
 
 static float * ggml_cuda_mmq_quantize_swiglu(

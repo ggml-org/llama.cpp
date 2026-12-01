@@ -2320,8 +2320,8 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         case ggml_cuda_mul_mat_path::mmq:
             return ggml_cuda_run_mmq(ctx, src0, src1, nullptr, dst, fusion, scratch);
         case ggml_cuda_mul_mat_path::fp8: {
-            const ggml_tensor * scale = ggml_get_src_scale(dst, 0);
-            const ggml_tensor * weight_scale = scale && ggml_nelements(scale) == 1 ? scale : nullptr;
+            const ggml_tensor * w_scale      = ggml_get_src_scale(dst, 0);
+            const ggml_tensor * weight_scale = w_scale && ggml_nelements(w_scale) == 1 ? w_scale : nullptr;
             if (ggml_cuda_mul_mat_fp8(ctx, src0, src1, dst, weight_scale)) {
                 return weight_scale != nullptr;
             }
@@ -2335,32 +2335,32 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
 }
 
 static ggml_cuda_mul_mat_path ggml_cuda_mul_mat_id_select(const ggml_tensor * dst, int device) {
-    const ggml_tensor * weights = dst->src[0];
-    const ggml_tensor * src = dst->src[1];
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
     const auto & dev = ggml_cuda_info().devices[device];
-    const int64_t ntokens = src->ne[2];
+    const int64_t ntokens = src1->ne[2];
 
-    if ((src->type != GGML_TYPE_F32 && src->type != GGML_TYPE_BF16) || dst->type != GGML_TYPE_F32) {
+    if ((src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_BF16) || dst->type != GGML_TYPE_F32) {
         return ggml_cuda_mul_mat_path::cublas;
     }
-    if (ggml_cuda_should_use_mmq_few(weights, src, dst->src[2], dev.cc)) {
+    if (ggml_cuda_should_use_mmq_few(src0, src1, dst->src[2], dev.cc)) {
         return ggml_cuda_mul_mat_path::mmq_few;
     }
     static_assert(MMVQ_MAX_BATCH_SIZE == MMVF_MAX_BATCH_SIZE);
     if (ntokens <= MMVQ_MAX_BATCH_SIZE) {
-        if (ggml_is_quantized(weights->type)) {
-            if (ntokens <= get_mmvq_mmid_max_batch(weights->type, dev.cc)) {
+        if (ggml_is_quantized(src0->type)) {
+            if (ntokens <= get_mmvq_mmid_max_batch(src0->type, dev.cc)) {
                 return ggml_cuda_mul_mat_path::mmvq;
             }
-        } else if (ggml_cuda_should_use_mmvf(weights, src->type, dev.cc, dev.warp_size, ntokens, /*mul_mat_id=*/true)) {
+        } else if (ggml_cuda_should_use_mmvf(src0, src1->type, dev.cc, dev.warp_size, ntokens, /*mul_mat_id=*/true)) {
             return ggml_cuda_mul_mat_path::mmvf;
         }
     }
-    if (ggml_cuda_should_use_mmq(weights->type, dev.cc, ntokens, weights->ne[2])) {
+    if (ggml_cuda_should_use_mmq(src0->type, dev.cc, ntokens, src0->ne[2])) {
         return ggml_cuda_mul_mat_path::mmq;
     }
-    if (src->type == GGML_TYPE_F32 &&
-            ggml_cuda_should_use_mmf(weights->type, dev.cc, dev.warp_size, weights->ne, weights->nb, ntokens, /*mul_mat_id=*/true)) {
+    if (src1->type == GGML_TYPE_F32 &&
+            ggml_cuda_should_use_mmf(src0->type, dev.cc, dev.warp_size, src0->ne, src0->nb, ntokens, /*mul_mat_id=*/true)) {
         return ggml_cuda_mul_mat_path::mmf;
     }
     return ggml_cuda_mul_mat_path::cublas;
@@ -2509,7 +2509,7 @@ static void ggml_cuda_plan_rms_norm_scratch(ggml_cgraph * cgraph, int i, int dev
     if (path == ggml_cuda_mul_mat_path::mmvq) {
         nbytes = ggml_cuda_mmvq_rms_norm_scratch_size(dst);
     } else if (path == ggml_cuda_mul_mat_path::mmq) {
-        nbytes = ggml_cuda_mmq_rms_norm_scratch_size(dst, device);
+        nbytes = ggml_cuda_mmq_scratch_size(dst, device, /*rms_norm=*/true);
     } else {
         return;
     }
@@ -2542,7 +2542,7 @@ static const ggml_tensor * ggml_cuda_try_pack_rms_norm(ggml_backend_cuda_context
     if (!weight || ggml_cuda_scratch_mat_path(dst, ctx.device) != path) {
         return nullptr;
     }
-    ggml_cuda_op_rms_norm_fused_q8_1(ctx, norm, mul, scratch->data, dst->src[0]->type,
+    ggml_cuda_op_rms_norm_fused_q8_1(ctx, norm, mul, weight, scratch->data, dst->src[0]->type,
             path == ggml_cuda_mul_mat_path::mmq, /*write_f32=*/ggml_get_op_params_i32(scratch, 1) != 0);
     return scratch;
 }
@@ -3833,7 +3833,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
 
     static bool enable_graph_optimization = [] {
-        const char * env = getenv("GGML_CUDA_GRAPH_OPT");
+        const char * env     = getenv("GGML_CUDA_GRAPH_OPT");
         return env != nullptr && atoi(env) == 1;
     }();
 
@@ -3867,7 +3867,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                         !ggml_cuda_has_raw_view(view_sources, cgraph->nodes[i])) {
                     ggml_tensor * glu  = cgraph->nodes[i];
                     ggml_tensor * down = cgraph->nodes[i + 1];
-                    const size_t nbytes = ggml_cuda_mmq_swiglu_scratch_size(down, cuda_ctx->device);
+                    const size_t nbytes = ggml_cuda_mmq_scratch_size(down, cuda_ctx->device, /*rms_norm=*/false);
                     if (nbytes > 0) {
                         ggml_tensor * scratch = params->add_scratch(params->user_data, nbytes, glu, down);
                         scratch->extra = down;
