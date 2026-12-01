@@ -261,6 +261,10 @@ struct llama_layer_nextn {
     struct ggml_tensor * hc_head_fn            = nullptr;
     struct ggml_tensor * hc_head_base          = nullptr;
     struct ggml_tensor * hc_head_scale         = nullptr;
+
+    // ernie5_5: the MTP block fuses the target layers' hidden states instead of enorm/hnorm/eh_proj
+    struct ggml_tensor * feature_proj          = nullptr;
+    struct ggml_tensor * feature_norm          = nullptr;
 };
 
 struct llama_layer_switch_lora {

@@ -61,6 +61,9 @@ void llama_model_ernie5_5::load_arch_hparams(llama_model_loader & ml) {
 
     ml.get_arr(LLM_KV_LOGIT_MULTIMAX, hparams.ernie_multimax);
 
+    // the MTP block reads these trunk layers' hidden states (absent in files without the feature-fused MTP)
+    ml.get_arr(LLM_KV_TARGET_LAYERS, target_layer_ids, false);
+
     // the MTP hidden state is the 4-stream residual before the mHC head
     hparams.n_embd_out_impl = hparams.dsv4_hc_mult * hparams.n_embd;
 
@@ -108,7 +111,7 @@ void llama_model_ernie5_5::load_arch_tensors(llama_model_loader & ml) {
     const int64_t n_idx_head = hparams.indexer_n_head;
     const int64_t n_embd_idx = hparams.indexer_head_size;
 
-    const auto nf = nextn_flags(ml);
+    const auto nf = nextn_flags(ml, LLM_TENSOR_NEXTN_FEATURE_PROJ);
 
     tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, 0);
 
@@ -138,9 +141,10 @@ void llama_model_ernie5_5::load_arch_tensors(llama_model_loader & ml) {
         layer.wq_a          = create_tensor(tn(LLM_TENSOR_ATTN_Q_A,      "weight", i), {n_embd, q_lora_rank}, flags);
         layer.attn_q_a_norm = create_tensor(tn(LLM_TENSOR_ATTN_Q_A_NORM, "weight", i), {q_lora_rank}, flags);
 
-        if (hparams.dsv4_compress_ratios[i] != 0) {
-            // HCA
+        if (i >= n_layer || hparams.dsv4_compress_ratios[i] != 0) {
+            // HCA, the MTP block too (it has no compressor tensors)
             const int64_t ratio = hparams.dsv4_compress_ratios[i];
+            const int cflags = i >= n_layer ? flags | TENSOR_NOT_REQUIRED : flags;
 
             layer.wq_b         = create_tensor(tn(LLM_TENSOR_ATTN_Q_B,     "weight", i), {q_lora_rank, n_head * n_embd_head}, flags);
             layer.wkv          = create_tensor(tn(LLM_TENSOR_ATTN_KV,      "weight", i), {n_embd, n_embd_head}, flags);
@@ -149,10 +153,10 @@ void llama_model_ernie5_5::load_arch_tensors(llama_model_loader & ml) {
             layer.wo_b         = create_tensor(tn(LLM_TENSOR_ATTN_OUT_B,   "weight", i), {o_groups * o_lora_rank, n_embd}, flags);
             layer.wqkv_gate    = create_tensor(tn(LLM_TENSOR_ATTN_GATE,    "weight", i), {q_lora_rank, o_groups * o_lora_rank}, flags);
 
-            layer.attn_comp_wkv   = create_tensor(tn(LLM_TENSOR_ATTN_COMPRESSOR_WKV,   "weight", i), {n_embd, n_embd_head}, flags);
-            layer.attn_comp_wgate = create_tensor(tn(LLM_TENSOR_ATTN_COMPRESSOR_WGATE, "weight", i), {n_embd, n_embd_head}, flags);
-            layer.attn_comp_ape   = create_tensor(tn(LLM_TENSOR_ATTN_COMPRESSOR_APE,   "weight", i), {n_embd_head, ratio}, flags);
-            layer.attn_comp_norm  = create_tensor(tn(LLM_TENSOR_ATTN_COMPRESSOR_NORM,  "weight", i), {n_embd_head}, flags);
+            layer.attn_comp_wkv   = create_tensor(tn(LLM_TENSOR_ATTN_COMPRESSOR_WKV,   "weight", i), {n_embd, n_embd_head}, cflags);
+            layer.attn_comp_wgate = create_tensor(tn(LLM_TENSOR_ATTN_COMPRESSOR_WGATE, "weight", i), {n_embd, n_embd_head}, cflags);
+            layer.attn_comp_ape   = create_tensor(tn(LLM_TENSOR_ATTN_COMPRESSOR_APE,   "weight", i), {n_embd_head, ratio}, cflags);
+            layer.attn_comp_norm  = create_tensor(tn(LLM_TENSOR_ATTN_COMPRESSOR_NORM,  "weight", i), {n_embd_head}, cflags);
         } else {
             // MLA with the DSA indexer
             layer.wq_b           = create_tensor(tn(LLM_TENSOR_ATTN_Q_B,       "weight", i), {q_lora_rank, n_head * (qk_nope + n_rot)}, flags);
@@ -171,13 +175,21 @@ void llama_model_ernie5_5::load_arch_tensors(llama_model_loader & ml) {
         }
 
         if (i >= n_layer) {
-            layer.nextn.eh_proj          = create_tensor(tn(LLM_TENSOR_NEXTN_EH_PROJ,          "weight", i), {2 * n_embd, n_embd}, flags);
-            layer.nextn.enorm            = create_tensor(tn(LLM_TENSOR_NEXTN_ENORM,            "weight", i), {n_embd}, flags);
-            layer.nextn.hnorm            = create_tensor(tn(LLM_TENSOR_NEXTN_HNORM,            "weight", i), {n_embd}, flags);
+            const int oflags = flags | TENSOR_NOT_REQUIRED; // files with feature-fused MTP have no enorm/hnorm/eh_proj
+
+            layer.nextn.eh_proj          = create_tensor(tn(LLM_TENSOR_NEXTN_EH_PROJ,          "weight", i), {2 * n_embd, n_embd}, oflags);
+            layer.nextn.enorm            = create_tensor(tn(LLM_TENSOR_NEXTN_ENORM,            "weight", i), {n_embd}, oflags);
+            layer.nextn.hnorm            = create_tensor(tn(LLM_TENSOR_NEXTN_HNORM,            "weight", i), {n_embd}, oflags);
             layer.nextn.shared_head_norm = create_tensor(tn(LLM_TENSOR_NEXTN_SHARED_HEAD_NORM, "weight", i), {n_embd}, flags);
             layer.nextn.hc_head_fn       = create_tensor(tn(LLM_TENSOR_NEXTN_HC_HEAD_FN,       "weight", i), {hc_dim, hc_mult}, flags);
             layer.nextn.hc_head_base     = create_tensor(tn(LLM_TENSOR_NEXTN_HC_HEAD_BASE,     "weight", i), {hc_mult}, flags);
             layer.nextn.hc_head_scale    = create_tensor(tn(LLM_TENSOR_NEXTN_HC_HEAD_SCALE,    "weight", i), {1}, flags);
+
+            const int64_t n_feature = (int64_t) target_layer_ids.size() * n_embd;
+            if (n_feature > 0) {
+                layer.nextn.feature_proj = create_tensor(tn(LLM_TENSOR_NEXTN_FEATURE_PROJ, "weight", i), {n_feature, n_embd}, flags);
+                layer.nextn.feature_norm = create_tensor(tn(LLM_TENSOR_NEXTN_FEATURE_NORM, "weight", i), {n_embd}, flags);
+            }
         }
 
         if ((uint32_t) i < hparams.n_layer_dense_lead) {
@@ -587,8 +599,21 @@ llama_model_ernie5_5::graph::graph(const llm_graph_params & params) :
     ggml_tensor * flat     = ggml_reshape_2d(ctx0, inpL, n_embd*hc, n_tokens);
     ggml_tensor * flat_out = inp_out_ids ? ggml_get_rows(ctx0, flat, inp_out_ids) : flat;
 
-    // the MTP block reads the residual before the mHC head, of the output rows or of every row
-    res->t_h_nextn = cparams.embeddings_nextn_masked ? flat_out : flat;
+    // the MTP block reads either the fused target-layer states or the residual before the mHC head
+    ggml_tensor * feat = nullptr;
+    if (cparams.embeddings_nextn && hparams.n_layer_nextn > 0 && model.layers[hparams.n_layer()].nextn.feature_proj) {
+        for (const int32_t id : model.target_layer_ids) {
+            GGML_ASSERT(id >= 0 && (size_t) id < res->t_layer_inp.size() && res->t_layer_inp[id] &&
+                    "ERNIE 5.5 MTP target layer state was not captured");
+            feat = feat ? ggml_concat(ctx0, feat, res->t_layer_inp[id], 0) : res->t_layer_inp[id];
+        }
+        if (cparams.embeddings_nextn_masked && inp_out_ids) {
+            feat = ggml_get_rows(ctx0, feat, inp_out_ids);
+        }
+        feat = ggml_pad(ctx0, feat, (int) (n_embd*hc - feat->ne[0]), 0, 0, 0);
+    }
+
+    res->t_h_nextn = feat ? feat : (cparams.embeddings_nextn_masked ? flat_out : flat);
     cb(res->t_h_nextn, "h_nextn", -1);
 
     if (inp_out_ids) {
@@ -622,7 +647,7 @@ llama_model_ernie5_5::graph_mtp::graph_mtp(const llm_graph_params & params) :
     const int il = hparams.n_layer() + cparams.nextn_layer_offset;
     const auto & layer = model.layers[il];
 
-    GGML_ASSERT(layer.nextn.eh_proj && "MTP block not loaded");
+    GGML_ASSERT(layer.nextn.feature_proj && "MTP block not loaded");
     GGML_ASSERT(layer.nextn.hc_head_fn && layer.nextn.shared_head_norm && "MTP block without its head");
 
     auto inp = std::make_unique<llm_graph_input_embd_h>(hparams.n_embd_inp(), hparams.n_embd_out());
@@ -637,12 +662,15 @@ llama_model_ernie5_5::graph_mtp::graph_mtp(const llm_graph_params & params) :
     ggml_set_input(inp->h);
     ggml_set_name(inp->h, "mtp_h_input");
 
+    const int64_t n_feature = (int64_t) model.target_layer_ids.size() * n_embd;
+    GGML_ASSERT(n_feature > 0 && n_feature <= (int64_t) hparams.n_embd_out() && "ERNIE 5.5 MTP needs the fused target layers");
+
+    // the trunk writes the concatenated target-layer states, padded to the h row width
+    ggml_tensor * h_state = ggml_view_2d(ctx0, inp->h, n_feature, n_tokens, inp->h->nb[1], 0);
+    cb(h_state, "mtp_h_state", il);
+
     ggml_tensor * tok_embd = ubatch.token ? ggml_get_rows(ctx0, model.tok_embd, inp->tokens) : inp->embd;
     cb(tok_embd, "mtp_tok_embd", il);
-
-    // the trunk's residual before its mHC head
-    ggml_tensor * h_state = ggml_reshape_3d(ctx0, inp->h, n_embd, hc, n_tokens);
-    cb(h_state, "mtp_h_state", il);
 
     res->add_input(std::move(inp));
 
@@ -650,20 +678,14 @@ llama_model_ernie5_5::graph_mtp::graph_mtp(const llm_graph_params & params) :
     ggml_tensor * inp_out_ids = build_inp_out_ids();
     llm_graph_input_attn_k_iswa * inp_attn = build_attn_inp_k_iswa();
 
-    // h_proj(hnorm(h)) on every stream plus e_proj(enorm(e)): one eh_proj on [enorm(e) | hnorm(h)]
-    ggml_tensor * h_norm = build_norm(h_state, layer.nextn.hnorm, nullptr, LLM_NORM_RMS, il);
-    cb(h_norm, "mtp_hnorm", il);
+    ggml_tensor * inpL = build_lora_mm(layer.nextn.feature_proj, ggml_reshape_2d(ctx0, h_state, n_feature, n_tokens));
+    inpL = build_norm(inpL, layer.nextn.feature_norm, nullptr, LLM_NORM_RMS, il);
+    inpL = ggml_reshape_3d(ctx0, inpL, n_embd, 1, n_tokens);
 
-    ggml_tensor * e_norm = build_norm(tok_embd, layer.nextn.enorm, nullptr, LLM_NORM_RMS, il);
-    e_norm = ggml_reshape_3d(ctx0, e_norm, n_embd, 1, n_tokens);
-    e_norm = ggml_repeat_4d(ctx0, e_norm, n_embd, hc, n_tokens, 1);
-    cb(e_norm, "mtp_enorm", il);
-
-    // as one 2-D product over hc*n_tokens rows: llama-imatrix skips a mul_mat whose ne[1] (here hc) is below 16
-    ggml_tensor * eh = ggml_concat(ctx0, e_norm, h_norm, 0);
-    ggml_tensor * inpL = build_lora_mm(layer.nextn.eh_proj, ggml_reshape_2d(ctx0, eh, 2*n_embd, hc*n_tokens));
-    inpL = ggml_reshape_3d(ctx0, inpL, n_embd, hc, n_tokens);
-    cb(inpL, "mtp_eh_proj", il);
+    // the fused states carry the context, the token embedding the token just sampled
+    inpL = ggml_add(ctx0, inpL, ggml_reshape_3d(ctx0, tok_embd, n_embd, 1, n_tokens));
+    inpL = ggml_repeat_4d(ctx0, inpL, n_embd, hc, n_tokens, 1);
+    cb(inpL, "mtp_feature_proj", il);
 
     ggml_tensor * residual = inpL;
     const hc_pre attn_hc = build_hc_pre_ernie(inpL, layer.hc_attn_fn, layer.hc_attn_scale, layer.hc_attn_base, il);
@@ -672,18 +694,9 @@ llama_model_ernie5_5::graph_mtp::graph_mtp(const llm_graph_params & params) :
     ggml_tensor * cur = build_norm(attn_hc.cur, layer.attn_norm, nullptr, LLM_NORM_RMS, il);
     cb(cur, "mtp_attn_norm", il);
 
-    // MLA over the MTP context's own cache, dense: drafts are verified, the indexer only matters past top_k + window
-    {
-        GGML_ASSERT(!hparams.is_swa(il) && "the ERNIE 5.5 MTP block is an MLA layer");
-
-        const mla_qk qk = build_mla_qk(cur, inp_pos, il);
-        const auto * mctx_base = inp_attn->mctx->get_base();
-
-        ggml_build_forward_expand(gf, qk.q);
-        ggml_build_forward_expand(gf, mctx_base->cpy_k(ctx0, qk.k, inp_attn->get_k_idxs(), il));
-
-        cur = build_mla_out(qk.q, mctx_base->get_k(ctx0, il), inp_attn->self_attn_mask.raw, qk.gate, 0, il);
-    }
+    // HCA attention over the MTP context's own cache. The block has no compressor tensors and its
+    // compress ratio is 0, so the shared impl takes the plain rope path
+    cur = build_attention(inp_attn, cur, inp_pos, il);
 
     inpL = build_hc_post(cur, residual, attn_hc.post, attn_hc.comb, il);
     cb(inpL, "mtp_hc_attn_post", il);
@@ -701,13 +714,16 @@ llama_model_ernie5_5::graph_mtp::graph_mtp(const llm_graph_params & params) :
     inpL = build_hc_post(cur, residual, ffn_hc.post, ffn_hc.comb, il);
     cb(inpL, "mtp_l_out", il);
 
-    // the next draft step reads this block's residual in place of the trunk's
-    ggml_tensor * flat = ggml_reshape_2d(ctx0, inpL, n_embd*hc, n_tokens);
-    ggml_tensor * h_nextn = inp_out_ids ? ggml_get_rows(ctx0, flat, inp_out_ids) : flat;
+    ggml_tensor * flat     = ggml_reshape_2d(ctx0, inpL, n_embd*hc, n_tokens);
+    ggml_tensor * flat_out = inp_out_ids ? ggml_get_rows(ctx0, flat, inp_out_ids) : flat;
+    inpL = ggml_reshape_3d(ctx0, flat_out, n_embd, hc, flat_out->ne[1]);
+
+    // the next draft step reads this block's state in place of the trunk's fused states
+    ggml_tensor * mean = build_hc_mean(inpL);
+    ggml_tensor * h_nextn = ggml_pad(ctx0, ggml_concat(ctx0, ggml_concat(ctx0, mean, mean, 0), mean, 0),
+            (int) (n_embd*hc - 3*n_embd), 0, 0, 0);
     cb(h_nextn, "h_nextn", -1);
     res->t_h_nextn = h_nextn;
-
-    inpL = ggml_reshape_3d(ctx0, h_nextn, n_embd, hc, h_nextn->ne[1]);
 
     cur = build_hc_head(inpL, layer.nextn.hc_head_fn, layer.nextn.hc_head_scale, layer.nextn.hc_head_base);
     cb(cur, "mtp_hc_head", -1);
