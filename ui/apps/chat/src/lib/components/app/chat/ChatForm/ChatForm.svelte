@@ -8,6 +8,7 @@
 		ChatAttachmentsList,
 		ChatFormActions,
 		ChatFormActionsRecording,
+		ChatFormBackgroundTasks,
 		ChatFormCurrentWorkingDirectory,
 		ChatFormInput,
 		ChatFormInputFileInputInvisible,
@@ -90,6 +91,8 @@
 		isLoading?: boolean;
 		placeholder?: string;
 		showAddButton?: boolean;
+		/** List the conversation's background tasks under the form; one form on the page does. */
+		showBackgroundTasks?: boolean;
 		showModelSelector?: boolean;
 		/** Writing the system message: the form takes the system message's dashed, muted look. */
 		systemMode?: boolean;
@@ -124,6 +127,7 @@
 		onValueChange,
 		placeholder = 'Type a message...',
 		showAddButton = true,
+		showBackgroundTasks = false,
 		showModelSelector = true,
 		singleRow = false,
 		systemMode = false,
@@ -1011,6 +1015,10 @@
 
 		{#if systemMessageChip}
 			<ChatFormSystemMessageChip content={systemMessageChip} {disabled} />
+		{/if}
+
+		{#if showBackgroundTasks}
+			<ChatFormBackgroundTasks />
 		{/if}
 	</div>
 </form>

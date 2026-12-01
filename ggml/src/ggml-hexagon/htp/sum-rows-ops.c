@@ -338,11 +338,6 @@ int op_sum_rows(struct htp_ops_context * octx) {
     const bool src0_f16 = (src0->type == HTP_TYPE_F16);
     const bool dst_f16  = (dst->type  == HTP_TYPE_F16);
 
-    if ((src0->type != HTP_TYPE_F32 && src0->type != HTP_TYPE_F16) ||
-        (dst->type  != HTP_TYPE_F32 && dst->type  != HTP_TYPE_F16)) {
-        return HTP_STATUS_NO_SUPPORT;
-    }
-
     const struct htp_sum_rows_kernel_params * kparams =
         (const struct htp_sum_rows_kernel_params *) octx->kernel_params;
 
@@ -530,11 +525,6 @@ static void sum_thread(const htp_thread_t * th, unsigned int nth, unsigned int i
 int op_sum(struct htp_ops_context * octx) {
     const struct htp_tensor * src0 = octx->src[0];
     const struct htp_tensor * dst  = octx->dst;
-
-    if ((src0->type != HTP_TYPE_F32 && src0->type != HTP_TYPE_F16) ||
-        (dst->type  != HTP_TYPE_F32 && dst->type  != HTP_TYPE_F16)) {
-        return HTP_STATUS_NO_SUPPORT;
-    }
 
     const struct htp_sum_rows_kernel_params * kparams =
         (const struct htp_sum_rows_kernel_params *) octx->kernel_params;
@@ -931,10 +921,6 @@ static void argmax_thread_multi_row(const htp_thread_t * th, unsigned int nth, u
 int op_argmax(struct htp_ops_context * octx) {
     const struct htp_tensor * src0 = octx->src[0];
     const struct htp_tensor * dst  = octx->dst;
-
-    if ((src0->type != HTP_TYPE_F32 && src0->type != HTP_TYPE_F16) || dst->type != HTP_TYPE_I32) {
-        return HTP_STATUS_NO_SUPPORT;
-    }
 
     const struct htp_sum_rows_kernel_params * kparams =
         (const struct htp_sum_rows_kernel_params *) octx->kernel_params;
