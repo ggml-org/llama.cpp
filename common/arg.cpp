@@ -4384,7 +4384,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
 
     add_opt(common_arg(
         {"--spec-ngram-suffix-min-match"}, "N",
-        string_format("shortest suffix match of the history (prompt + output) that gives an ngram-suffix draft (default: %d)", params.speculative.ngram_suffix.n_min_match),
+        string_format("shortest suffix match of the history (prompt + output) that gives an ngram-suffix draft, 1-64 (default: %d)", params.speculative.ngram_suffix.n_min_match),
         [](common_params & params, int value) {
             if (value < 1 || value > 64) {
                 throw std::invalid_argument("ngram-suffix min match must be between 1 and 64 inclusive");
@@ -4394,7 +4394,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_NGRAM_SUFFIX_MIN_MATCH"));
     add_opt(common_arg(
         {"--spec-ngram-suffix-n-max"}, "N",
-        string_format("number of tokens of an ngram-suffix draft (default: %d)", params.speculative.ngram_suffix.n_max),
+        string_format("number of tokens of an ngram-suffix draft, 1-1024 (default: %d)", params.speculative.ngram_suffix.n_max),
         [](common_params & params, int value) {
             if (value < 1 || value > 1024) {
                 throw std::invalid_argument("ngram-suffix n max must be between 1 and 1024 inclusive");
@@ -4404,7 +4404,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_NGRAM_SUFFIX_N_MAX"));
     add_opt(common_arg(
         {"--spec-ngram-suffix-n-short"}, "N",
-        string_format("adaptive ngram-suffix draft length: drafts of N tokens, and of --spec-ngram-suffix-n-max tokens only when the match is >= --spec-ngram-suffix-long-match or the last draft was fully accepted, 0 = off (default: %d)", params.speculative.ngram_suffix.n_short),
+        string_format("adaptive ngram-suffix draft length: drafts of N tokens, and of --spec-ngram-suffix-n-max tokens only when the match is >= --spec-ngram-suffix-long-match or the last draft was fully accepted, 0-1024, 0 = off (default: %d)", params.speculative.ngram_suffix.n_short),
         [](common_params & params, int value) {
             if (value < 0 || value > 1024) {
                 throw std::invalid_argument("ngram-suffix n short must be between 0 and 1024 inclusive");

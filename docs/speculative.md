@@ -261,7 +261,7 @@ Example Video:
 
 ### n-gram Suffix (`ngram-suffix`)
 
-Keeps a hashed index of the whole history (prompt + output) of each sequence, for match lengths 64, 48, 32, 24 and 16 (down to `--spec-ngram-suffix-min-match`):
+Keeps a hashed index of the whole history (prompt + output) of each sequence, for match lengths 64, 48, 32, 24 and 16 (with a smaller `--spec-ngram-suffix-min-match`, also 12, 8, 6, 4, 3, 2 down to it):
 
 - The draft copies what followed the most recent occurrence of the longest suffix of the history that occurred before
 - No draft when the longest match is shorter than `--spec-ngram-suffix-min-match` (default: 16), so the drafts that are made are long and almost always accepted
@@ -269,7 +269,12 @@ Keeps a hashed index of the whole history (prompt + output) of each sequence, fo
 - The index grows by the new tokens only: O(number of match lengths) per token
 - Earlier conversations are kept in one index shared by all slots (the last `--spec-ngram-suffix-shared` tokens, default: 262144, 0 = off). At each match length the current conversation is searched first, then the shared index, so a repeated request copies the earlier answer
 
-It is meant to be put in front of a draft model or MTP: it drafts when the output repeats a long part of the history (code edits, quotes, summaries, structured data), and the draft model drafts otherwise. On hybrid models the target rolls back the recurrent state of `--spec-ngram-suffix-n-max` tokens in place, without a checkpoint.
+It is meant to be put in front of a draft model or MTP: it drafts when the output repeats a long part of the history (code edits, quotes, summaries, structured data), and the draft model drafts otherwise. On hybrid models the target rolls back the recurrent state of up to `--spec-ngram-suffix-n-max` tokens (at most 64) in place, without a checkpoint.
+
+Memory:
+
+- Index: up to about 250 bytes per indexed token with the default min match (one hash table per match length). The shared index with the default budget of 262144 tokens takes up to about 35 MB; size it with `--spec-ngram-suffix-shared`.
+- Recurrent state: the target keeps rollback room for `min(--spec-ngram-suffix-n-max, 64)` tokens per sequence. Delta-net models (Qwen3.5 and later, Kimi, GLM5-Next, ...) replay the pending tokens and need little extra memory. The other hybrid models (Nemotron-H, DeepSeek4, ...) keep 1 + n copies of the recurrent state per sequence; lower `--spec-ngram-suffix-n-max` there to save memory.
 
 The drafts have `--spec-ngram-suffix-n-short` tokens (default: 16), and `--spec-ngram-suffix-n-max` tokens (default: 64) when the match is at least `--spec-ngram-suffix-long-match` tokens (default: 48), the last draft was fully accepted, or the draft is a copy from an earlier conversation. A long draft that is rejected early costs a long verification, so the full length is used only when the copy is likely to go on.
 

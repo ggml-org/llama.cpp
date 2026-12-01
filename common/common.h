@@ -438,8 +438,9 @@ struct common_params_speculative {
         uint32_t n_rs_seq = needs_rs_seq ? draft.n_max : 0u;
 
         // ngram-suffix drafts are long and mostly accepted: roll them back in place, not with a checkpoint
+        // capped: without rs_replay the recurrent state has 1 + n_rs_seq rows per seq
         if (std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_NGRAM_SUFFIX) != types.end()) {
-            n_rs_seq = std::max(n_rs_seq, (uint32_t) ngram_suffix.n_max);
+            n_rs_seq = std::max(n_rs_seq, (uint32_t) std::min(ngram_suffix.n_max, 64));
         }
 
         return n_rs_seq;

@@ -2958,7 +2958,11 @@ struct common_speculative_impl_ngram_suffix : public common_speculative_impl {
                 dp.result->resize(std::min<size_t>(dp.result->size(), params.n_short));
             }
 
+            // the caller truncates the draft to dp.n_max
             n_last[seq_id] = (int32_t) dp.result->size();
+            if (dp.n_max >= 0) {
+                n_last[seq_id] = std::min(n_last[seq_id], dp.n_max);
+            }
         }
     }
 
