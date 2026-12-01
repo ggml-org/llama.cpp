@@ -9535,6 +9535,7 @@ struct test_mul_mat_epilogue : public test_case {
         // and exp turns it into a relative error of the same size. So with exp the inputs are smaller,
         // which keeps the results near 1.
         const float range = std::find(ops.begin(), ops.end(), "exp") != ops.end() ? 0.25f : 1.0f;
+        const bool rdiv = std::find(ops.begin(), ops.end(), "rdiv") != ops.end();
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
             if (t->type == GGML_TYPE_I64) {
                 // distinct destination rows for set_rows
@@ -9548,6 +9549,9 @@ struct test_mul_mat_epilogue : public test_case {
             // keep the operands away from zero, since some ops divide by them
             if (strncmp(t->name, "operand", 7) == 0) {
                 init_tensor_uniform(t, 0.5f, 1.0f);
+            } else if (rdiv) {
+                // The matmul is the denominator. Positive inputs prevent cancellation.
+                init_tensor_uniform(t, 0.125f, 0.25f);
             } else {
                 init_tensor_uniform(t, -range, range);
             }
@@ -9839,6 +9843,8 @@ struct test_epilogue_alias : public test_case {
                 ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 1, 1);
                 ggml_set_name(ids, "ids");
                 x = ggml_mul_mat_id(ctx, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 256, 64, 4), b, ids);
+                ggml_set_name(x->src[0], "copy_weights");
+                ggml_set_name(b, "copy_input");
             }
             ggml_tensor * d = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 65);
             out = ggml_cpy(ctx, x, ggml_view_1d(ctx, d, 64, sizeof(float)));
@@ -9899,6 +9905,13 @@ struct test_epilogue_alias : public test_case {
                 // an expert id, or a position
                 std::vector<int32_t> v(ggml_nelements(t), strcmp(t->name, "pos") == 0 ? 3 : 1);
                 ggml_backend_tensor_set(t, v.data(), 0, ggml_nbytes(t));
+            } else if (strcmp(t->name, "copy_weights") == 0 || strcmp(t->name, "copy_input") == 0) {
+                // The input selects column zero. Each weight row produces its exact 1-based row number.
+                std::vector<float> data(ggml_nelements(t), 0.0f);
+                for (int64_t row = 0; row < ggml_nrows(t); ++row) {
+                    data[row * t->ne[0]] = float(row + 1);
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
             } else if (strcmp(t->name, "ff") == 0) {
                 init_tensor_uniform(t, 1.0f, 2.0f);
             } else {
@@ -14369,9 +14382,6 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                     {"sigmoid"}, {"silu", "mul"}, {"gelu"}, {"gelu_erf"}, {"tanh"}, {"relu", "scale"}, {"relu", "sqr"}, {"exp", "add"},
                     {"swiglu"}, {"b:swiglu"}, {"geglu", "add"}, {"reglu"}, {"geglu_erf"}, {"geglu_quick"}, {"swiglu_oai"}, {"b:swiglu_oai"},
                     {"set_rows"}, {"add", "set_rows_f32"}}) {
-                if (n == 5 && ops[0] == "rdiv") {
-                    continue; // divides by mat-vec results, and some are close to zero
-                }
                 test_cases.emplace_back(new test_mul_mat_epilogue(GGML_TYPE_F16, 96, n, 256, ops, GGML_TYPE_F32, broadcast));
             }
             test_cases.emplace_back(new test_mul_mat_epilogue(GGML_TYPE_Q4_K, 96, n, 256, {"add", "silu", "mul"}, GGML_TYPE_F32, broadcast));
