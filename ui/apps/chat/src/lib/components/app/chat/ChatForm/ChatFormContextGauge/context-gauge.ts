@@ -29,6 +29,20 @@ export function colorLevelTextClass(level: ColorLevel): string {
 	}
 }
 
+// The gauge's numbers, as unlike its meter as they are: a reading wears the panel's own ink, and
+// only the alarm colours as the context runs short. The bar stays blue while the window is simply
+// being used - a number does not need a colour to be read, so the colour is kept for warning.
+export function colorLevelValueTextClass(level: ColorLevel): string {
+	switch (level) {
+		case ColorLevel.CRITICAL:
+			return 'text-fg-danger';
+		case ColorLevel.WARNING:
+			return 'text-fg-warning';
+		default:
+			return 'text-foreground';
+	}
+}
+
 export function colorLevelBgClass(level: ColorLevel): string {
 	switch (level) {
 		case ColorLevel.CRITICAL:
