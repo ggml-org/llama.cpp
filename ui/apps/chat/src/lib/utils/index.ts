@@ -77,8 +77,8 @@ export { extractRootDomain, sanitizeExternalUrl, canonicalizeServerUrl } from '.
 // Model list helpers
 export {
 	filterModelOptions,
-	groupFavoriteOptions,
 	groupModelOptions,
+	optionsByRepo,
 	pickQuickModels,
 	windowLocalGroups,
 	type GroupedModelOptions,

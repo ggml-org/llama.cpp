@@ -83,17 +83,22 @@ export function pickQuickModels(input: {
 }
 
 /**
- * Favorite models across every backend, in list order: the favorites tab spans
- * all backends, so they come from the full option list. `favoriteIds` holds repos, so
- * a favorited model comes with every quant of it that is listed.
+ * The options gathered by the model they belong to - their repo, the id less its quant - in the
+ * order the list gives them. The selector's sections are models rather than files: one of these
+ * groups is placed once, so its quants never split between the sections.
  */
-export function groupFavoriteOptions(
-	options: ModelOption[],
-	favoriteIds: Set<string>
-): ModelItem[] {
-	return options
-		.filter((option) => favoriteIds.has(repoOf(option.model)))
-		.map((option) => ({ option }));
+export function optionsByRepo(options: ModelOption[]): Map<string, ModelOption[]> {
+	const byRepo = new Map<string, ModelOption[]>();
+
+	for (const option of options) {
+		const repo = repoOf(option.model);
+		const quants = byRepo.get(repo);
+
+		if (quants) quants.push(option);
+		else byRepo.set(repo, [option]);
+	}
+
+	return byRepo;
 }
 
 /**

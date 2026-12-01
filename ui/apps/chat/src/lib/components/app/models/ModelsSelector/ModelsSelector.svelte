@@ -67,18 +67,16 @@
 	// a phone opens the picker in a drawer, a desktop keeps the anchored dropdown
 	let isMobile = $derived(deviceStore.isMobile);
 
-	// one setting for every model id in the selector: the trigger and the rows, and it asks for them
-	// always - left off, a model's org name shows only where it tells models apart, which the list
-	// decides row by row (ModelsSelectorList). A phone, where the selector is narrow, needs its own
-	// setting too
+	// one setting for every model id in the selector: the trigger, the dropdown's rows and the
+	// sheet's. A phone, where the selector is narrow, needs its own setting too
 	let showOrgName = $derived(
 		(settingsStore.config[SETTINGS_KEYS.SHOW_MODEL_ORG_NAME] ?? false) &&
 			(!isMobile || settingsStore.config[SETTINGS_KEYS.SHOW_MODEL_ORG_NAME_ON_MOBILE] === true)
 	);
 	let isOffline = $derived(!!serverStore.error);
 
-	// the button carries the model's name alone unless asked for more: the quant and draft badges
-	// stay in the list, where there is room for them
+	// the button carries the model's name alone unless asked for more: the draft badges stay in
+	// the list, where there is room for them
 	let showTriggerBadges = $derived(
 		(settingsStore.config[SETTINGS_KEYS.SHOW_MODEL_BADGES_IN_SELECTOR] ?? false) === true
 	);
@@ -128,7 +126,13 @@
 			dictationModel: voiceStore.dictationModel,
 			favoriteIds: modelsStore.favoriteRepoIds,
 			limit: MODELS_SHEET_QUICK_COUNT,
-			loadedIds: new Set(ms.loadedItems.map((item) => item.option.id)),
+			// the Loaded section takes a model's whole family, so of its items only the files that
+			// are actually running are loaded for the quick list
+			loadedIds: new Set(
+				ms.loadedItems
+					.filter((item) => modelsStore.isModelLoaded(item.option.model))
+					.map((item) => item.option.id)
+			),
 			options: ms.options.filter((option) => !modelsStore.isHidden(option.id)),
 			recentIds: modelsStore.recentModelIds
 		})
