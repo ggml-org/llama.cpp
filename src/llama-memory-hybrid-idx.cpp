@@ -153,6 +153,14 @@ void llama_memory_hybrid_idx::clear(bool data) {
     }
 }
 
+void llama_memory_hybrid_idx::set_q4_ls(bool enable) {
+    llama_memory_hybrid::set_q4_ls(enable);
+
+    if (mem_idx) {
+        mem_idx->set_q4_ls(enable);
+    }
+}
+
 // A pooled key is only valid while the grouping that produced it holds. Grouping is sequence relative,
 // so an edit at p0 leaves every pool that ends before p0 alone.
 void llama_memory_hybrid_idx::mem_idx_stale_set(llama_seq_id seq_id, llama_pos p0) {

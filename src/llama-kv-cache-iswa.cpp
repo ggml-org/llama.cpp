@@ -254,6 +254,11 @@ bool llama_kv_cache_iswa::get_can_shift() const {
            kv_base->get_size() == kv_swa->get_size();
 }
 
+void llama_kv_cache_iswa::set_q4_ls(bool enable) {
+    kv_base->set_q4_ls(enable);
+    kv_swa ->set_q4_ls(enable);
+}
+
 void llama_kv_cache_iswa::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
     kv_base->state_write(io, seq_id, flags);
     kv_swa ->state_write(io, seq_id, flags);

@@ -1252,6 +1252,10 @@ bool llama_kv_cache::get_can_shift() const {
     return true;
 }
 
+void llama_kv_cache::set_q4_ls(bool enable) {
+    q4_ls = enable;
+}
+
 uint32_t llama_kv_cache::get_size() const {
     const auto & cells = v_cells[seq_to_stream[0]];
 
@@ -1494,6 +1498,13 @@ ggml_tensor * llama_kv_cache::get_v_scale(int32_t il) const {
     return layers[ikv].v_scale;
 }
 
+static ggml_tensor * mark_q4_ls(ggml_tensor * t, bool enable) {
+    if (enable && t->type == GGML_TYPE_Q4_0) {
+        t->flags |= GGML_TENSOR_FLAG_Q4_0_LS;
+    }
+    return t;
+}
+
 ggml_tensor * llama_kv_cache::cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il, const slot_info & sinfo) const {
     GGML_UNUSED(sinfo);
 
@@ -1526,7 +1537,7 @@ ggml_tensor * llama_kv_cache::cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggm
     }
 
     // store the current K values into the cache
-    return ggml_set_rows(ctx, k, k_cur, k_idxs);
+    return mark_q4_ls(ggml_set_rows(ctx, k, k_cur, k_idxs), q4_ls);
 }
 
 ggml_tensor * llama_kv_cache::cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggml_tensor * v_idxs, int32_t il, const slot_info & sinfo) const {
@@ -1561,7 +1572,7 @@ ggml_tensor * llama_kv_cache::cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggm
             v = ggml_reshape_2d(ctx, v, n_embd_gqa, kv_size*n_stream);
         }
 
-        return ggml_set_rows(ctx, v, v_cur, v_idxs);
+        return mark_q4_ls(ggml_set_rows(ctx, v, v_cur, v_idxs), q4_ls);
     }
 
     if (ggml_row_size(v_cur->type, n_embd_gqa) == v_cur->nb[2]) {
@@ -1582,7 +1593,7 @@ ggml_tensor * llama_kv_cache::cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggm
 
     v_cur = ggml_reshape_2d(ctx, v_cur, 1, ggml_nelements(v_cur));
 
-    return ggml_set_rows(ctx, v_view, v_cur, v_idxs);
+    return mark_q4_ls(ggml_set_rows(ctx, v_view, v_cur, v_idxs), q4_ls);
 }
 
 ggml_tensor * llama_kv_cache::build_input_k_idxs(ggml_context * ctx, const llama_ubatch & ubatch) const {
@@ -2310,7 +2321,7 @@ ggml_tensor * llama_kv_cache::build_rope_shift(
         tmp = llama_mul_mat_hadamard(ctx, tmp, rot);
     }
 
-    return ggml_cpy(ctx, tmp, k);
+    return mark_q4_ls(ggml_cpy(ctx, tmp, k), q4_ls);
 }
 
 class llm_graph_input_k_shift : public llm_graph_input_i {

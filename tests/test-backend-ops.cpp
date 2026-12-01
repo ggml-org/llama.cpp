@@ -1251,6 +1251,12 @@ struct test_case {
         return 1e-7;
     }
 
+    // backend-specific cases that are not part of the op support check, e.g. an optional tensor flag
+    virtual bool supported_on(ggml_backend_t backend) {
+        GGML_UNUSED(backend);
+        return true;
+    }
+
     virtual double max_nmse_err(ggml_backend_t backend) {
         ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
         // See https://github.com/ggml-org/llama.cpp/pull/22976 for explanation.
@@ -1464,6 +1470,15 @@ struct test_case {
         bool supported = true;
         std::string unsupported_str;
         for (ggml_backend_t backend : {backend1, backend2}) {
+            if (!supported_on(backend)) {
+                supported = false;
+                if (unsupported_str.empty()) {
+                    unsupported_str = std::string(ggml_backend_name(backend));
+                } else {
+                    unsupported_str += ", " + std::string(ggml_backend_name(backend));
+                }
+                continue;
+            }
             for (ggml_tensor * t = ggml_get_first_tensor(ctx.get()); t != NULL; t = ggml_get_next_tensor(ctx.get(), t)) {
                 if (!ggml_backend_supports_op(backend, t)) {
                     supported = false;
@@ -2787,9 +2802,10 @@ struct test_set_rows : public test_case {
     const std::array<int, 2> nr23; // broadcast only dims 2 and 3
     const int r; // rows to set
     const bool v; // view (non-contiguous src1)
+    const bool q4_0_ls; // select the fitted-step q4_0 writer
 
     std::string vars() override {
-        return VARS_TO_STR7(type_src, type_dst, type_idx, ne, nr23, r, v);
+        return VARS_TO_STR8(type_src, type_dst, type_idx, ne, nr23, r, v, q4_0_ls);
     }
 
     test_set_rows(ggml_type type_src,
@@ -2797,8 +2813,8 @@ struct test_set_rows : public test_case {
             ggml_type type_idx,
             std::array<int64_t, 4> ne,
             std::array<int, 2> nr23,
-            int r, bool v = false)
-        : type_src(type_src), type_dst(type_dst), type_idx(type_idx), ne(ne), nr23(nr23), r(r), v(v) {}
+            int r, bool v = false, bool q4_0_ls = false)
+        : type_src(type_src), type_dst(type_dst), type_idx(type_idx), ne(ne), nr23(nr23), r(r), v(v), q4_0_ls(q4_0_ls) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * dst = ggml_new_tensor_4d(ctx, type_dst, ne[0], ne[1], ne[2]*nr23[0], ne[3]*nr23[1]);
@@ -2818,6 +2834,11 @@ struct test_set_rows : public test_case {
 
         ggml_tensor * out = ggml_set_rows(ctx, dst, src, row_idxs);
         ggml_set_name(out, "out");
+
+        if (q4_0_ls) {
+            GGML_ASSERT(type_dst == GGML_TYPE_Q4_0);
+            out->flags |= GGML_TENSOR_FLAG_Q4_0_LS;
+        }
 
         return out;
     }
@@ -2881,6 +2902,22 @@ struct test_set_rows : public test_case {
             }
         }
         return test_case::max_nmse_err(backend);
+    }
+
+    bool supported_on(ggml_backend_t backend) override {
+        if (!q4_0_ls) {
+            return true;
+        }
+
+        // the flag is a hint, only the CPU and the CUDA/HIP writers implement it
+        const ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+        if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+            return true;
+        }
+
+        const char * name = ggml_backend_dev_name(dev);
+
+        return strncmp(name, "CUDA", 4) == 0 || strncmp(name, "ROCm", 4) == 0;
     }
 };
 
@@ -13097,6 +13134,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_set_rows(GGML_TYPE_F32, GGML_TYPE_F32, GGML_TYPE_I32, { 1, 8, 1, 3 }, { 1, 1 }, 2, false));
     test_cases.emplace_back(new test_set_rows(GGML_TYPE_F32, GGML_TYPE_F8_E4M3, GGML_TYPE_I64, { 512, 256, 1, 1 }, { 1, 1 }, 128, false));
     test_cases.emplace_back(new test_set_rows(GGML_TYPE_F32, GGML_TYPE_Q8_0, GGML_TYPE_I32, { 256, 5, 1, 3 }, { 1, 1, }, 1, false));
+    // fitted-step q4_0 writer: same layout, compared against the CPU reference where the writer exists
+    for (ggml_type src_type : {GGML_TYPE_F16, GGML_TYPE_F32}) {
+        for (bool v : {false, true}) {
+            test_cases.emplace_back(new test_set_rows(src_type, GGML_TYPE_Q4_0, GGML_TYPE_I64, { 256, 11, 1, 2 }, { 2, 3, }, 7, v, true));
+        }
+    }
     for (ggml_type src_type : {GGML_TYPE_F16, GGML_TYPE_F32}) {
         for (ggml_type type : all_types) {
             for (int b : {1, 7}) {
@@ -17455,6 +17498,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         test_cases.emplace_back(new test_l2_norm(GGML_TYPE_F32, { n, 16, 16, 1 }, 1e-12f, false, false));
         test_cases.emplace_back(new test_l2_norm_batch(GGML_TYPE_F32, { n, 16, 16, 1 }, 2, 1e-12f, true));
         test_cases.emplace_back(new test_l2_norm_batch(GGML_TYPE_F32, { n, 16, 16, 1 }, 4, 1e-12f, true));
+    }
+
+    // q4_0 KV row writes: stock max-value scale vs the fitted-step writer
+    for (bool q4_0_ls : {false, true}) {
+        test_cases.emplace_back(new test_set_rows(GGML_TYPE_F32, GGML_TYPE_Q4_0, GGML_TYPE_I64,
+            {4096, 256, 1, 1}, {1, 1}, 256, false, q4_0_ls));
     }
 
 

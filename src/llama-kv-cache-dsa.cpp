@@ -171,6 +171,11 @@ bool llama_kv_cache_dsa::get_can_shift() const {
            kv_mla->get_size() == kv_lid->get_size();
 }
 
+void llama_kv_cache_dsa::set_q4_ls(bool enable) {
+    kv_mla->set_q4_ls(enable);
+    kv_lid->set_q4_ls(enable);
+}
+
 void llama_kv_cache_dsa::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
     kv_mla->state_write(io, seq_id, flags);
     kv_lid->state_write(io, seq_id, flags);
