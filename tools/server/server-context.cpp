@@ -146,6 +146,7 @@ enum slot_state {
     SLOT_STATE_PROCESSING_PROMPT,
     SLOT_STATE_DONE_PROMPT,
     SLOT_STATE_GENERATING,
+    SLOT_STATE_PREEMPTED,  // KV cells freed because the cache was full
 };
 
 struct server_slot; // forward declaration
@@ -230,6 +231,14 @@ struct server_batch {
             }
         }
         tokens.resize(n);
+    }
+
+    // remove the entries of a slot from index `from` on, only for slots that feed tokens, not embeddings
+    void remove_slot(int32_t id_slot, int32_t from) {
+        tokens.erase(std::remove_if(tokens.begin() + from, tokens.end(), [&](const auto & t) {
+            GGML_ASSERT(t.id_slot != id_slot || t.i_embd < 0);
+            return t.id_slot == id_slot;
+        }), tokens.end());
     }
 
     void set_output(int32_t idx, bool output) {
@@ -352,6 +361,11 @@ struct server_slot {
 
     server_prompt prompt;
 
+    // KV preemption: tokens to recompute, the state to go back to and the number of releases seen when it was paused
+    llama_tokens preempt_tokens;
+    slot_state   preempt_state = SLOT_STATE_IDLE;
+    uint64_t     preempt_epoch = 0;
+
     bool prompt_save(server_prompt_cache & prompt_cache) const {
         if (prompt.tokens.size() == 0) {
             return false;
@@ -459,6 +473,8 @@ struct server_slot {
         generated_tokens.clear();
         generated_token_probs.clear();
         json_schema = json();
+
+        preempt_tokens.clear();
 
         task_prev = std::move(task);
         task.reset();
@@ -1146,6 +1162,9 @@ private:
 
     int n_empty_consecutive = 0;
 
+    // KV preemption: number of released slots, a paused request retries only after this changes
+    uint64_t n_slot_release = 0;
+
     std::unique_ptr<server_prompt_cache> prompt_cache;
 
     server_metrics metrics;
@@ -1581,6 +1600,7 @@ private:
             SLT_TRC(slot, "new slot, n_ctx = %d\n", slot.n_ctx);
 
             slot.callback_on_release = [this](int id_slot) {
+                n_slot_release++;
                 queue_tasks.pop_deferred_task(id_slot);
             };
 
@@ -3759,6 +3779,15 @@ private:
     }
 
     void pre_decode() {
+        // the recomputed tokens of a paused request are decoded by now, it goes on where it was
+        iterate(slots, [&](server_slot & slot) {
+            if (slot.state == SLOT_STATE_PREEMPTED && slot.prompt.n_tokens() == (int32_t) slot.preempt_tokens.size()) {
+                SLT_INF(slot, "recomputed %d tokens, resuming the request\n", slot.prompt.n_tokens());
+                slot.state = slot.preempt_state;
+                slot.preempt_tokens.clear();
+            }
+        });
+
         // apply context-shift if needed
         // TODO: simplify and improve
         iterate(slots, [&](server_slot & slot) {
@@ -4002,6 +4031,24 @@ private:
 
                 // no prompt, the rows come from the audio stream
                 if (slot.task->type == SERVER_TASK_TYPE_TRANSCRIBE_RT) {
+                    return;
+                }
+
+                // paused because the KV cache was full: recompute the tokens it had, then go on where it was
+                if (slot.state == SLOT_STATE_PREEMPTED) {
+                    if (!can_resume_preempted(slot)) {
+                        return;
+                    }
+
+                    while (slot.prompt.n_tokens() < (int32_t) slot.preempt_tokens.size() && batch.size() < n_batch) {
+                        const llama_token cur_tok = slot.preempt_tokens[slot.prompt.n_tokens()];
+                        add_ok &= batch.add(slot.id, cur_tok, slot.prompt.tokens.pos_next(), false, true);
+                        slot.prompt.tokens.push_back(cur_tok);
+                    }
+
+                    if (!slot_batched) {
+                        slot_batched = &slot;
+                    }
                     return;
                 }
 
@@ -4632,6 +4679,117 @@ private:
         return true;
     }
 
+    // can the request of this slot be paused and recomputed later?
+    bool can_preempt(const server_slot & slot) const {
+        // an idle slot holds no request, and only plain completions are replayed:
+        // the other task types are stateless (embedding, rerank) or run their own decode loop (TTS, realtime)
+        if (!slot.is_processing() || !slot.task || slot.task->type != SERVER_TASK_TYPE_COMPLETION) {
+            return false;
+        }
+
+        // parallel completions (several outputs from one prompt): the children wait for the shared prefix of
+        // the parent and share its cells, pausing either side could break that hand-over.
+        // Requests that only reuse a cached prefix are fine
+        if (slot.task->is_parent() || slot.task->is_child() || slot.task->n_tokens_shared > 0) {
+            return false;
+        }
+
+        if (slot.state == SLOT_STATE_PREEMPTED) {
+            // only when the recompute is under way, otherwise it holds no cells
+            if (slot.prompt.n_tokens() == 0) {
+                return false;
+            }
+        } else if (slot.state != SLOT_STATE_PROCESSING_PROMPT &&
+                   slot.state != SLOT_STATE_DONE_PROMPT &&
+                   slot.state != SLOT_STATE_GENERATING) {
+            return false;
+        }
+
+        // the tokens are replayed from the history, media chunks cannot be
+        return slot.prompt.tokens.get_text_tokens().size() == slot.prompt.tokens.size();
+    }
+
+    // the KV cache is full: pause the newest request so that the others can go on
+    // the batch entries from `off` on are not decoded yet, the ones of the paused request are dropped
+    // returns false when no request can be paused to make room
+    bool preempt_slot(int32_t off) {
+        GGML_ASSERT(off >= 0 && off < batch.size());
+
+        const int32_t id_failed = batch.tokens[off].id_slot;
+
+        server_slot * victim = nullptr;
+        int n_candidates = 0;
+
+        for (auto & slot : slots) {
+            if (!can_preempt(slot)) {
+                continue;
+            }
+
+            int32_t n_undecoded = 0;
+            for (int32_t i = off; i < batch.size(); i++) {
+                n_undecoded += batch.tokens[i].id_slot == slot.id;
+            }
+
+            // tokens of this slot with cells in the cache, the ones from `off` on are not decoded yet
+            const int32_t n_cached = slot.prompt.n_tokens() - n_undecoded;
+            GGML_ASSERT(n_cached >= 0);
+
+            // a request with nothing in the cache frees nothing
+            if (n_cached == 0) {
+                continue;
+            }
+
+            n_candidates++;
+            if (!victim || slot.task->id > victim->task->id) {
+                victim = &slot;
+            }
+        }
+
+        // the request that cannot get a cell is the only one holding cells, it does not fit on its own
+        if (!victim || (n_candidates == 1 && victim->id == id_failed)) {
+            return false;
+        }
+
+        // the entries of the victim that are not decoded yet and sit before batch index i
+        const auto n_removed_before = [&](int32_t i) {
+            return (int32_t) std::count_if(batch.tokens.begin() + off, batch.tokens.begin() + std::max(i, off),
+                    [&](const auto & t) { return t.id_slot == victim->id; });
+        };
+
+        // fix the batch index of the other slots, then drop the entries of the victim
+        victim->i_batch = -1;
+
+        for (auto & slot : slots) {
+            if (slot.i_batch >= 0) {
+                slot.i_batch -= n_removed_before(slot.i_batch);
+            }
+        }
+
+        const int32_t n_removed = n_removed_before(batch.size());
+        batch.remove_slot(victim->id, off);
+
+        victim->prompt.tokens.keep_first(victim->prompt.n_tokens() - n_removed);
+
+        SLT_WRN(*victim, "KV cache is full, pausing the request to recompute it later, n_tokens = %d, n_slots_busy = %d\n",
+                victim->prompt.n_tokens(), n_candidates);
+
+        if (victim->state != SLOT_STATE_PREEMPTED) {
+            victim->preempt_tokens = victim->prompt.tokens.get_text_tokens();
+            victim->preempt_state  = victim->state == SLOT_STATE_GENERATING ? SLOT_STATE_GENERATING : SLOT_STATE_PROCESSING_PROMPT;
+        }
+
+        victim->prompt_clear();
+        victim->state         = SLOT_STATE_PREEMPTED;
+        victim->preempt_epoch = n_slot_release;
+
+        return true;
+    }
+
+    // a paused request resumes after another request is released, and goes on while it recomputes
+    bool can_resume_preempted(const server_slot & slot) const {
+        return slot.prompt.n_tokens() > 0 || slot.preempt_epoch != n_slot_release;
+    }
+
     // returns true = success ; false = retry with smaller batch size
     // throw std::runtime_error on fatal error
     bool decode(int32_t & n_batch, int32_t off) {
@@ -4680,6 +4838,13 @@ private:
                 std::string err;
 
                 if (n_batch == 1 && ret == 1) {
+                    // a failing batch is retried in halves, so here the token at `off` is the one that cannot
+                    // get a cell and no smaller batch can fit: make room by pausing a request
+                    // TODO: should a request be paused before n_batch is halved down to 1?
+                    if (params_base.kv_unified && preempt_slot(off)) {
+                        return false; // retry, the paused request freed its cells
+                    }
+
                     // TODO: try to terminate only the largest active slot/sequence and continue with the rest
                     //       need to remove the tokens from the current batch too
                     err = "Context size has been exceeded.";

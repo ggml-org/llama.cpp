@@ -1,0 +1,74 @@
+import pytest
+from utils import *
+
+server = ServerPreset.tinyllama2()
+
+# 4 slots share a 256 cell pool: every request fits on its own, but together they do not
+N_CTX = 256
+N_SLOTS = 4
+
+
+@pytest.fixture(autouse=True)
+def create_server():
+    global server
+    server = ServerPreset.tinyllama2()
+    server.n_slots = N_SLOTS
+    server.n_ctx = N_CTX
+    server.kv_unified = True
+    server.temperature = 0.0
+    yield
+
+
+def run_completions(n_predict_vals):
+    tasks = [
+        (server.make_request, ("POST", "/completion", {"prompt": "A", "n_predict": n_predict}))
+        for n_predict in n_predict_vals
+    ]
+    return parallel_function_calls(tasks)
+
+
+def stream_completion(n_predict):
+    chunks = list(server.make_stream_request("POST", "/completion", data={
+        "prompt": "A",
+        "n_predict": n_predict,
+        "stream": True,
+    }))
+    return chunks
+
+
+@pytest.mark.parametrize(
+    "n_predict_vals",
+    [
+        [70, 70, 70, 70],
+        [90, 90, 40, 90],
+        [90, 90, 90, 90],
+        [80, 40, 80, 80],
+    ],
+)
+def test_kv_preempt_completes_all(n_predict_vals):
+    server.start()
+    results = run_completions(n_predict_vals)
+    for res, n_predict in zip(results, n_predict_vals):
+        assert res.status_code == 200
+        assert res.body["timings"]["predicted_n"] == n_predict
+        assert len(res.body["content"]) > 0
+
+
+def test_kv_preempt_streams_without_errors():
+    server.start()
+    n_predict_vals = [90, 90, 90, 90]
+    results = parallel_function_calls([(stream_completion, (n,)) for n in n_predict_vals])
+    for chunks, n_predict in zip(results, n_predict_vals):
+        assert chunks is not None
+        assert all("error" not in chunk for chunk in chunks)
+        assert chunks[-1]["stop"]
+        assert chunks[-1]["timings"]["predicted_n"] == n_predict
+        assert len("".join(c["content"] for c in chunks)) > 0
+
+
+def test_kv_preempt_no_pressure_is_unchanged():
+    server.start()
+    results = run_completions([20, 20, 20, 20])
+    for res in results:
+        assert res.status_code == 200
+        assert res.body["timings"]["predicted_n"] == 20
