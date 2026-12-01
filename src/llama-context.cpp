@@ -346,6 +346,11 @@ llama_context::llama_context(
     cparams.op_offload     = params.op_offload;
     cparams.kv_unified     = params.kv_unified;
     cparams.kv_quantized   = ggml_is_quantized(params.type_k) || ggml_is_quantized(params.type_v);
+    cparams.kv_q4_ls       = params.kv_q4_ls;
+
+    if (cparams.kv_q4_ls && params.type_k != GGML_TYPE_Q4_0 && params.type_v != GGML_TYPE_Q4_0) {
+        LLAMA_LOG_WARN("%s: the q4_0 KV writer is enabled, but neither cache is q4_0\n", __func__);
+    }
 
     // the Hy4 flash pools gather their members from a single KV stream
     if (model.arch == LLM_ARCH_HY_V4_FLASH && !cparams.kv_unified && cparams.n_seq_max > 1) {
@@ -520,6 +525,7 @@ llama_context::llama_context(
         llama_memory_params params_mem = {
             /*.type_k    =*/ params.type_k,
             /*.type_v    =*/ params.type_v,
+            /*.kv_q4_ls  =*/ params.kv_q4_ls,
             /*.swa_full  =*/ params.swa_full,
             /*.ctx_type  =*/ cparams.ctx_type,
             /*.mem_other =*/ llama_get_memory(cparams.ctx_other),
@@ -4411,6 +4417,7 @@ llama_context_params llama_context_default_params() {
         /*.cb_eval_user_data           =*/ nullptr,
         /*.type_k                      =*/ GGML_TYPE_F16,
         /*.type_v                      =*/ GGML_TYPE_F16,
+        /*.kv_q4_ls                    =*/ false,
         /*.moe_cache_size              =*/ 0,
         /*.moe_cache_cpu_share         =*/ 0.0f,
         /*.abort_callback              =*/ nullptr,

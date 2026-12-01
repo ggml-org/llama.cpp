@@ -1575,6 +1575,13 @@ bool llama_kv_cache_dsv4::get_can_shift() const {
     return false;
 }
 
+void llama_kv_cache_dsv4::set_q4_ls(bool enable) {
+    kv_raw->set_q4_ls(enable);
+    kv_csa->set_q4_ls(enable);
+    kv_hca->set_q4_ls(enable);
+    kv_lid->set_q4_ls(enable);
+}
+
 void llama_kv_cache_dsv4::clear(bool data) {
     kv_raw->clear(data);
     clear_compressed(-1, true); // DSV4 compressed buffers must never expose stale/uninit rows

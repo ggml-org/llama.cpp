@@ -3624,6 +3624,10 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
             }
     }
 
+    if (res) {
+        res->set_q4_ls(params.kv_q4_ls);
+    }
+
     return res;
 }
 

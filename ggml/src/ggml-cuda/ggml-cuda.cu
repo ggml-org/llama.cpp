@@ -2610,7 +2610,7 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             ggml_cuda_dup(ctx, dst);
             break;
         case GGML_OP_CPY:
-            ggml_cuda_cpy(ctx, dst->src[0], dst->src[1]);
+            ggml_cuda_cpy(ctx, dst->src[0], dst->src[1], (dst->flags & GGML_TENSOR_FLAG_Q4_0_LS) != 0);
             break;
         case GGML_OP_CONT:
             ggml_cuda_dup(ctx, dst);

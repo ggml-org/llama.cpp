@@ -2456,6 +2456,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CACHE_TYPE_V"));
     add_opt(common_arg(
+        {"--kv-q4-ls"},
+        string_format("quantize q4_0 KV rows with the fitted-step writer, CPU and CUDA only (default: %s)",
+            params.cache_q4_ls ? "true" : "false"),
+        [](common_params & params) {
+            params.cache_q4_ls = true;
+        }
+    ).set_env("LLAMA_ARG_KV_Q4_LS"));
+    add_opt(common_arg(
         {"--hellaswag"},
         "compute HellaSwag score over random tasks from datafile supplied with -f",
         [](common_params & params) {
