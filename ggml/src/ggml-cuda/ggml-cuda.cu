@@ -2404,6 +2404,10 @@ static bool ggml_cuda_try_fuse_swiglu_mmq(ggml_backend_cuda_context * ctx, ggml_
 }
 
 static const ggml_tensor * ggml_cuda_rms_norm_weight(const ggml_tensor * norm, const ggml_tensor * mul) {
+    // The fused kernel needs a weight that was computed before the norm.
+    if (mul->src[0] == mul->src[1]) {
+        return nullptr;
+    }
     if (mul->src[0] == norm) {
         return mul->src[1];
     }
@@ -2419,8 +2423,13 @@ static bool ggml_cuda_rms_norm_uses_mul(const ggml_tensor * src, const ggml_tens
         src->ne[0] == mul->ne[0] && ggml_nrows(src) == ggml_nrows(mul));
 }
 
+static bool ggml_cuda_has_raw_view(const std::vector<const ggml_tensor *> & view_sources, const ggml_tensor * tensor) {
+    const ggml_tensor * base = tensor->view_src ? tensor->view_src : tensor;
+    return std::find(view_sources.begin(), view_sources.end(), base) != view_sources.end();
+}
+
 static void ggml_cuda_plan_rms_norm_scratch(ggml_cgraph * cgraph, int i, int device,
-        ggml_backend_graph_optimize_params * params) {
+        ggml_backend_graph_optimize_params * params, const std::vector<const ggml_tensor *> & view_sources) {
     ggml_tensor * norm = cgraph->nodes[i];
     ggml_tensor * mul  = cgraph->nodes[i + 1];
     if (norm->op != GGML_OP_RMS_NORM || mul->op != GGML_OP_MUL ||
@@ -2467,8 +2476,8 @@ static void ggml_cuda_plan_rms_norm_scratch(ggml_cgraph * cgraph, int i, int dev
         return;
     }
 
-    const bool write_f32 = consumer != i + 2 || !ggml_can_fuse_subgraph(
-        cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, dst->op }, { consumer });
+    const bool write_f32 = consumer != i + 2 || ggml_cuda_has_raw_view(view_sources, mul) ||
+        !ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, dst->op }, { consumer });
     ggml_tensor * scratch = params->add_scratch(params->user_data, nbytes, norm, dst);
     scratch->extra = dst;
     ggml_set_op_params_i32(scratch, 0, static_cast<int>(path));
@@ -3727,8 +3736,21 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
 
         // The scratch pair executes on a single stream.
         if (!enable_graph_optimization && params->add_scratch) {
+            // Raw views are absent from use counts. A split retains the full graph's visited set.
+            const auto & visited = cgraph->visited_hash_set;
+            std::vector<const ggml_tensor *> view_sources;
+            for (size_t i = 0; i < visited.size; ++i) {
+                if (ggml_bitset_get(visited.used, i)) {
+                    const ggml_tensor * tensor = visited.keys[i];
+                    if (tensor->op == GGML_OP_NONE && tensor->view_src) {
+                        view_sources.push_back(tensor->view_src);
+                    }
+                }
+            }
+
             for (int i = 0; i + 1 < cgraph->n_nodes; ++i) {
-                if (ggml_cuda_swiglu_mmq_matches(cgraph, i, cuda_ctx->device)) {
+                if (ggml_cuda_swiglu_mmq_matches(cgraph, i, cuda_ctx->device) &&
+                        !ggml_cuda_has_raw_view(view_sources, cgraph->nodes[i])) {
                     ggml_tensor * glu  = cgraph->nodes[i];
                     ggml_tensor * down = cgraph->nodes[i + 1];
                     const size_t nbytes = ggml_cuda_mmq_swiglu_scratch_size(down, cuda_ctx->device);
@@ -3738,7 +3760,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                         glu->extra = scratch;
                     }
                 } else {
-                    ggml_cuda_plan_rms_norm_scratch(cgraph, i, cuda_ctx->device, params);
+                    ggml_cuda_plan_rms_norm_scratch(cgraph, i, cuda_ctx->device, params, view_sources);
                 }
             }
         }
