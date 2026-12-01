@@ -421,6 +421,17 @@ static __device__ __forceinline__ void quantize_q8_1_to_shared(
         }
     }
 
+    int sum_q = 0;
+#pragma unroll
+    for (int l = 0; l < int(sizeof(int)); ++l) {
+        sum_q += q8[l];
+    }
+#pragma unroll
+    for (int mask = QI8_1/2; mask > 0; mask >>= 1) {
+        sum_q += ggml_cuda_shfl_xor(sum_q, mask, 32);
+    }
+    sum = d * sum_q;
+
     yq32[threadIdx.x] = q32;
     if (threadIdx.x % QI8_1 == 0 && (ni == WARP_SIZE || threadIdx.x < ni)) {
         if (std::is_same<Tds, half2>::value) {
