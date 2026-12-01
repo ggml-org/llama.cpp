@@ -478,8 +478,16 @@ func.def inline @ggml_f16_prefill_publish_weights(%weight_format: index, %paired
         %staged_row_bytes = index.scale %quant_block_count, %staged_block_bytes : index, offset -> offset
         %staged_row_byte_base = index.scale %channel, %staged_row_bytes : index, offset -> offset
         // A paired tile stages the gate rows and the up rows from two buffers; an unpaired one always reads the gate.
-        %iq_weight = scf.if %weight_is_up -> (buffer) {
-          scf.yield %up_weight : buffer
+        // The buffer pick stays inside %paired: for an unpaired tile both arms address the one weight buffer, and a
+        // select the compiler cannot fold leaves the view base lane-varying, which moves the scalar block-scale reads
+        // off the SGPR-addressed load form (hrx-system 5fbb30ba84 rejects that with AMDGPU/058).
+        %iq_weight = scf.if %paired -> (buffer) {
+          %iq_picked = scf.if %weight_is_up -> (buffer) {
+            scf.yield %up_weight : buffer
+          } else {
+            scf.yield %weight_noalias : buffer
+          }
+          scf.yield %iq_picked : buffer
         } else {
           scf.yield %weight_noalias : buffer
         }
