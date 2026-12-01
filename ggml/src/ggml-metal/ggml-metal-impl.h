@@ -302,6 +302,7 @@ typedef struct {
     uint64_t ids_nb0;
     uint64_t ids_nb1;
     int32_t  use_ids;
+    int32_t  has_ids;
 } ggml_metal_kargs_mul_mat_scale;
 
 typedef struct {
