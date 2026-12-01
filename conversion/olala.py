@@ -120,6 +120,12 @@ class OlalaModel(TextModel):
                 (gguf.MODEL_TENSOR.SSM_MIMO_Z,   ""),
                 (gguf.MODEL_TENSOR.SSM_MIMO_OUT, ""))):
             return gguf.GGMLQuantizationType.F32
+        # their inputs overflow F16 and the F16 scales of the Q8 activation blocks
+        if any(self.match_model_tensor_name(new_name, key, bid) for key in (
+                gguf.MODEL_TENSOR.SSM_OUT,
+                gguf.MODEL_TENSOR.FFN_DOWN_EXP,
+                gguf.MODEL_TENSOR.MOE_LATENT_UP)):
+            return gguf.GGMLQuantizationType.F32 if self.ftype == gguf.LlamaFileType.ALL_F32 else gguf.GGMLQuantizationType.BF16
         return super().tensor_force_quant(name, new_name, bid, n_dims)
 
     def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:

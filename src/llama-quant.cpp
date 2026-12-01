@@ -341,10 +341,14 @@ static bool tensor_allows_quantization(const llama_model_quantize_params * param
     }
 
     // olala: the Mamba-3 B/C biases and MIMO projections are elementwise, they stay F32
+    // the inputs of ssm_out, ffn_down_exps and ffn_latent_up overflow the F16 scales of the Q8 activation blocks, they stay BF16
     if (arch == LLM_ARCH_OLALA) {
-        quantize &= name.find("ssm_b.")    == std::string::npos;
-        quantize &= name.find("ssm_c.")    == std::string::npos;
-        quantize &= name.find("ssm_mimo_") == std::string::npos;
+        quantize &= name.find("ssm_b.")        == std::string::npos;
+        quantize &= name.find("ssm_c.")        == std::string::npos;
+        quantize &= name.find("ssm_mimo_")     == std::string::npos;
+        quantize &= name.find("ssm_out")       == std::string::npos;
+        quantize &= name.find("ffn_down_exps") == std::string::npos;
+        quantize &= name.find("ffn_latent_up") == std::string::npos;
     }
 
     // zaya1: the top-1 router and the grouped conv kernels stay F32
