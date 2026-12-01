@@ -4816,15 +4816,29 @@ private:
         return true;
     }
 
-    // a paused request resumes after another request is released, or when no other request can release cells
+    // a paused request resumes after another request is released and its tokens fit next to the running ones,
+    // or when no other request can release cells
     bool can_resume_preempted(const server_slot & slot) const {
-        if (slot.prompt.n_tokens() > 0 || slot.preempt_epoch != n_slot_release) {
-            return true; // recompute under way, or something was released
+        if (slot.prompt.n_tokens() > 0) {
+            return true; // recompute under way
         }
 
-        return !std::any_of(slots.begin(), slots.end(), [&](const server_slot & other) {
-            return other.id != slot.id && can_release_cells(other);
-        });
+        // tokens held by the running requests, each one also needs a cell for its next token
+        int64_t n_others = 0;
+
+        for (const auto & other : slots) {
+            if (other.id != slot.id && can_release_cells(other)) {
+                n_others += other.prompt.n_tokens() + 1;
+            }
+        }
+
+        if (n_others == 0) {
+            return true;
+        }
+
+        // the recompute would fill the cache and pause a request again, which wastes the work
+        return slot.preempt_epoch != n_slot_release &&
+               n_others + (int64_t) slot.preempt_tokens.size() + 1 <= (int64_t) llama_n_ctx(ctx_tgt);
     }
 
     // returns true = success ; false = retry with smaller batch size
