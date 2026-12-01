@@ -39,12 +39,18 @@ if(HRX_SOURCE_DIR)
         -DCMAKE_CXX_FLAGS=${CMAKE_CXX_FLAGS}
         -DIREE_BUILD_TESTS=OFF
         -DIREE_BUILD_BENCHMARKS=OFF
-        -DIREE_HAL_DRIVER_DEFAULTS=OFF
-        -DIREE_HAL_DRIVER_AMDGPU=ON
-        -DIREE_HAL_DRIVER_LOCAL_SYNC=ON
-        -DIREE_HAL_DRIVER_LOCAL_TASK=ON
-        -DIREE_HAL_DRIVER_NULL=ON
-        -DLIBHRX_BUILD_CTS=OFF
+        # hrx-system 5fbb30ba84 (the owned-group re-architecture) rewrote the option set. Measured on this tree, the old
+        # block was mostly INERT -- CMake never declares these names any more, so they land in the cache as
+        # IREE_HAL_DRIVER_AMDGPU:UNINITIALIZED=ON / ..._LOCAL_SYNC / ..._LOCAL_TASK / ..._NULL and change nothing:
+        #   IREE_HAL_DRIVER_AMDGPU     -> renamed IREE_HAL_DRIVER_AMD_GPU (amdgpu/rdna/cdna); the AMD engines are ON by
+        #                                default through IREE_HAL_DRIVER_AMD, which is why the old line "worked".
+        #   LOCAL_SYNC/LOCAL_TASK/NULL -> gone; the task driver is IREE_HAL_DRIVER_TASK and defaults on with threads.
+        #   IREE_HAL_DRIVER_DEFAULTS=OFF -> still real, but now the default, and it only feeds Vulkan/WebGPU.
+        #   LIBHRX_BUILD_CTS=OFF       -> still real (declared INTERNAL), and the only flag of the block that did
+        #                                anything; nothing here needs the CTS off, so it stays at its default.
+        # A driver selected by a dead variable is a recipe that lies about what it builds, so name the engine: AMD GPU
+        # explicitly, everything else at the pinned tree's defaults.
+        -DIREE_HAL_DRIVER_AMD_GPU=ON
     )
     if(IREE_ROCM_PATH)
         list(APPEND GGML_HRX_CMAKE_ARGS -DIREE_ROCM_PATH=${IREE_ROCM_PATH})
