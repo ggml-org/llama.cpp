@@ -5407,13 +5407,26 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                     choices.push_back(std::move(arr[i]["choices"][0]));
                 }
 
+                // Results are grouped by input. Count the shared prompt once per group.
+                const auto & first = static_cast<const server_task_result_cmpl_final &>(*all_results.results.front());
+                const size_t choices_per_prompt = first.generation_params.n_cmpl;
+                int64_t n_prompt_tokens = 0;
+                int64_t n_cached_tokens = 0;
+                for (size_t i = 0; i < arr.size(); i += choices_per_prompt) {
+                    const auto & input_usage = arr[i]["usage"];
+                    n_prompt_tokens += input_usage["prompt_tokens"].get<int64_t>();
+                    n_cached_tokens += input_usage["prompt_tokens_details"]["cached_tokens"].get<int64_t>();
+                }
+
                 // OAI counts generated tokens across all choices
                 int64_t n_completion_tokens = 0;
                 for (auto & item : arr) {
                     n_completion_tokens += item["usage"]["completion_tokens"].get<int64_t>();
                 }
-                usage["completion_tokens"] = n_completion_tokens;
-                usage["total_tokens"]      = usage["prompt_tokens"].get<int64_t>() + n_completion_tokens;
+                usage["prompt_tokens"]                          = n_prompt_tokens;
+                usage["prompt_tokens_details"]["cached_tokens"] = n_cached_tokens;
+                usage["completion_tokens"]                      = n_completion_tokens;
+                usage["total_tokens"]                           = n_prompt_tokens + n_completion_tokens;
 
                 res->ok(arr[0]);
             } else {
