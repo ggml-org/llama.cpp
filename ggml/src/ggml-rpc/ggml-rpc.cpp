@@ -335,8 +335,6 @@ struct ggml_backend_rpc_device_context {
     std::string                        description;
     std::mutex                         supports_op_mutex;
     std::unordered_map<uint64_t, bool> supports_op_cache;
-    // AND of the answers for all ops with the same coarse key
-    std::unordered_map<uint64_t, bool> supports_op_cache_coarse;
 };
 
 struct ggml_backend_rpc_buffer_type_context {
@@ -2923,28 +2921,6 @@ static uint64_t supports_op_key(const ggml_tensor * op) {
     return fnv_hash((const uint8_t *)key, sizeof(key));
 }
 
-// shape independent key, used for ops whose exact layout was not seen yet
-static uint64_t supports_op_coarse_key(const ggml_tensor * op) {
-    struct supports_op_coarse_key {
-        uint32_t type;
-        uint32_t op;
-        int32_t  op_params[GGML_MAX_OP_PARAMS / sizeof(int32_t)];
-        uint32_t src_type[GGML_MAX_SRC];
-    };
-    supports_op_coarse_key key = {};
-    key.type = op->type;
-    key.op   = op->op;
-    // params of view ops are offsets and axes, which depend on the shape
-    const bool is_view = op->op == GGML_OP_VIEW || op->op == GGML_OP_RESHAPE || op->op == GGML_OP_PERMUTE || op->op == GGML_OP_TRANSPOSE;
-    if (!is_view) {
-        memcpy(key.op_params, op->op_params, sizeof(key.op_params));
-    }
-    for (int i = 0; i < GGML_MAX_SRC; i++) {
-        key.src_type[i] = op->src[i] ? (uint32_t)op->src[i]->type : UINT32_MAX;
-    }
-    return fnv_hash((const uint8_t *)&key, sizeof(key));
-}
-
 // ask the server about the whole graph in a single round trip, unless every node already has an answer
 static void ggml_backend_rpc_device_supports_op_prefetch(ggml_backend_dev_t dev, const struct ggml_cgraph * graph) {
     ggml_backend_rpc_device_context * ctx = (ggml_backend_rpc_device_context *)dev->context;
@@ -2972,15 +2948,11 @@ static void ggml_backend_rpc_device_supports_op_prefetch(ggml_backend_dev_t dev,
 
     std::lock_guard<std::mutex> lock(ctx->supports_op_mutex);
     for (int i = 0; i < graph->n_nodes; i++) {
-        const bool supported = response[i] != 0;
-        ctx->supports_op_cache[keys[i]] = supported;
-        const uint64_t coarse_key = supports_op_coarse_key(graph->nodes[i]);
-        auto res = ctx->supports_op_cache_coarse.emplace(coarse_key, supported);
-        res.first->second = res.first->second && supported;
+        ctx->supports_op_cache[keys[i]] = response[i] != 0;
     }
 }
 
-// exact answer if the layout was seen, else the coarse answer, else ask the server about this op
+// cached answer if the layout was seen, else ask the server about this op
 static bool ggml_backend_rpc_device_supports_op(ggml_backend_dev_t dev, const struct ggml_tensor * op) {
     ggml_backend_rpc_device_context * ctx = (ggml_backend_rpc_device_context *)dev->context;
     const uint64_t key = supports_op_key(op);
@@ -2989,10 +2961,6 @@ static bool ggml_backend_rpc_device_supports_op(ggml_backend_dev_t dev, const st
         auto it = ctx->supports_op_cache.find(key);
         if (it != ctx->supports_op_cache.end()) {
             return it->second;
-        }
-        auto it_coarse = ctx->supports_op_cache_coarse.find(supports_op_coarse_key(op));
-        if (it_coarse != ctx->supports_op_cache_coarse.end()) {
-            return it_coarse->second;
         }
     }
 
@@ -3305,13 +3273,12 @@ ggml_backend_reg_t ggml_backend_rpc_add_server(const char * endpoint) {
         std::string dev_name = "RPC" + std::to_string(dev_id);
         std::string dev_desc = std::string(endpoint);
         ggml_backend_rpc_device_context * dev_ctx = new ggml_backend_rpc_device_context {
-            /* .endpoint                 = */ endpoint,
-            /* .device                   = */ ind,
-            /* .name                     = */ dev_name,
-            /* .description              = */ dev_desc,
-            /* .supports_op_mutex        = */ {},
-            /* .supports_op_cache        = */ {},
-            /* .supports_op_cache_coarse = */ {},
+            /* .endpoint          = */ endpoint,
+            /* .device            = */ ind,
+            /* .name              = */ dev_name,
+            /* .description       = */ dev_desc,
+            /* .supports_op_mutex = */ {},
+            /* .supports_op_cache = */ {},
         };
 
         ggml_backend_dev_t dev = new ggml_backend_device {
