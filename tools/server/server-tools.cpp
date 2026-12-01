@@ -30,6 +30,11 @@
 #   include <io.h>
 #else
 #   include <cerrno>
+#   include <csignal>
+#   include <fcntl.h>
+#   include <poll.h>
+#   include <spawn.h>
+#   include <sys/wait.h>
 #   include <unistd.h>
 #endif
 
@@ -39,9 +44,25 @@ namespace fs = std::filesystem;
 // internal helpers
 //
 
-// a child process writes in the OEM code page, so accented output would reach
-// the JSON layer as invalid bytes. run() spawns without a console, so the
-// console code page never applies
+#if defined(_WIN32)
+// code page of the system locale, read once at first use
+static UINT legacy_oem_code_page() {
+    static const UINT cp = [] {
+        DWORD value = 0;
+        const int ret = GetLocaleInfoEx(LOCALE_NAME_SYSTEM_DEFAULT, LOCALE_IDEFAULTCODEPAGE | LOCALE_RETURN_NUMBER,
+                                        reinterpret_cast<LPWSTR>(&value), sizeof(value) / sizeof(WCHAR));
+        if (ret > 0 && value && value != CP_OEMCP) {
+            return static_cast<UINT>(value);
+        }
+        return GetOEMCP();
+    }();
+    return cp;
+}
+#endif
+
+// a child process writes in the legacy console code page, so accented output would reach
+// the JSON layer as invalid bytes. run() spawns without a console, so the console
+// code page never applies
 static std::string console_output_to_utf8(const std::string & text) {
 #if defined(_WIN32)
     // a chunk can end mid sequence, so the incomplete tail is dropped first
@@ -50,7 +71,7 @@ static std::string console_output_to_utf8(const std::string & text) {
         return text;
     }
 
-    const UINT cp = GetOEMCP();
+    const UINT cp = legacy_oem_code_page();
 
     // fail rather than emit replacement characters when the code page is wrong
     const int wide_len = MultiByteToWideChar(cp, MB_ERR_INVALID_CHARS, text.data(), (int) text.size(), nullptr, 0);
@@ -96,29 +117,14 @@ enum class list_kind {
     all,   // both
 };
 
-// a narrow path uses the active code page on Windows, so every crossing between
-// a std::string (always UTF-8 here) and fs::path is converted explicitly
-static fs::path path_from_utf8(const std::string & s) {
-    return fs::u8path(s);
-}
-
-// '/' separators on every platform: Windows accepts them, the web UI needs them
-static std::string path_to_utf8(const fs::path & p) {
-    const auto s = p.generic_u8string();
-    return std::string(s.begin(), s.end());
-}
-
 // home directory, read once at first use (getenv is not thread safe against setenv)
 static const std::string & home_dir() {
     static const std::string home = [] {
 #ifdef _WIN32
-        // the narrow getenv would return the profile path in the active code page
-        const wchar_t * w = _wgetenv(L"HOME");
-        if (w == nullptr) w = _wgetenv(L"USERPROFILE");
-        return w ? path_to_utf8(fs::path(w)) : std::string();
+        const std::string h = common_get_env("HOME");
+        return h.empty() ? common_get_env("USERPROFILE") : h;
 #else
-        const char * h = getenv("HOME");
-        return h ? std::string(h) : std::string();
+        return common_get_env("HOME");
 #endif
     }();
     return home;
@@ -175,15 +181,51 @@ public:
     virtual list_result list_entries(const std::string & base, int max_depth, list_kind kind) const = 0;
     // on_chunk, if set, is called with each chunk of output as it is read (before truncation cuts in);
     // returning false terminates the process early (e.g. the client disconnected)
+    // should_stop, if set, is checked while the process runs, even when it writes nothing; true terminates it
     virtual exec_result run(
             const std::vector<std::string> & args,
             size_t max_output,
             int timeout_secs,
-            const std::function<bool(const std::string &)> & on_chunk = nullptr) const = 0;
+            const std::function<bool(const std::string &)> & on_chunk = nullptr,
+            const std::function<bool()> & should_stop = nullptr) const = 0;
+};
+
+#if defined(LLAMA_SUBPROCESS)
+// time the output gets to close once the job is killed, and between two checks of exit, deadline and stop
+static constexpr int SERVER_TOOL_SUBPROCESS_DRAIN_MS = 2000;
+static constexpr int SERVER_TOOL_SUBPROCESS_POLL_MS  = 100;
+#endif
+
+// output of a job, capped at max_output, handed to on_chunk as it arrives until on_chunk returns false
+struct subprocess_output {
+    size_t max_output;
+    const std::function<bool(const std::string &)> & on_chunk;
+    std::string text;
+    bool truncated = false;
+    bool stopped   = false;
+
+    subprocess_output(size_t max_output, const std::function<bool(const std::string &)> & on_chunk)
+        : max_output(max_output), on_chunk(on_chunk) {}
+
+    void add(const char * buf, size_t len) {
+        if (truncated) {
+            return;
+        }
+        if (text.size() + len > max_output) {
+            len = max_output - text.size();
+            truncated = true;
+        }
+        text.append(buf, len);
+        if (on_chunk && !stopped && len > 0) {
+            stopped = !on_chunk(console_output_to_utf8(std::string(buf, len)));
+        }
+    }
 };
 
 // shared subprocess execution helper, used by both the local and the isolate-backed tools_io implementations.
 // combine_stderr=false when the raw stdout bytes must not be tainted by stderr, e.g. reading file contents.
+// the command runs as a job, a process group on POSIX and a Job Object on Windows, killed with everything it started
+// once the command exits, times out, or the caller stops it, so a call leaves nothing running
 static tools_io::exec_result run_subprocess(
         const std::vector<std::string> & args,
         size_t max_output,
@@ -191,109 +233,444 @@ static tools_io::exec_result run_subprocess(
         const std::function<bool(const std::string &)> & on_chunk,
         bool combine_stderr,
         const std::string & cwd = "",
-        const std::string * stdin_data = nullptr) {
+        const std::string * stdin_data = nullptr,
+        const std::function<bool()> & should_stop = nullptr);
+
+#if !defined(LLAMA_SUBPROCESS)
+
+static tools_io::exec_result run_subprocess(
+        const std::vector<std::string> &, size_t, int, const std::function<bool(const std::string &)> &,
+        bool, const std::string &, const std::string *, const std::function<bool()> &) {
     tools_io::exec_result res;
+    res.output = "failed to spawn process";
+    return res;
+}
 
-    common_subproc proc;
+#elif defined(_WIN32)
 
-    int options = subprocess_option_no_window
-                | subprocess_option_inherit_environment
-                | subprocess_option_search_user_path;
-    if (combine_stderr) {
-        options |= subprocess_option_combined_stdout_stderr;
+struct subprocess_handle {
+    HANDLE h = nullptr;
+
+    subprocess_handle() = default;
+    explicit subprocess_handle(HANDLE h) : h(h == INVALID_HANDLE_VALUE ? nullptr : h) {}
+    subprocess_handle(const subprocess_handle &) = delete;
+    subprocess_handle & operator=(const subprocess_handle &) = delete;
+    ~subprocess_handle() { reset(); }
+
+    void reset() {
+        if (h) {
+            CloseHandle(h);
+            h = nullptr;
+        }
+    }
+};
+
+static std::wstring subprocess_wide(const std::string & s) {
+    const int len = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int) s.size(), nullptr, 0);
+    std::wstring w(len, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), (int) s.size(), w.data(), len);
+    return w;
+}
+
+// the command line the MSVC runtime of the child parses back into args
+// cmd.exe parses its own command line without the C runtime rules, so its args go as written
+static std::wstring subprocess_command_line(const std::vector<std::string> & args) {
+    const bool verbatim = !args.empty() && _stricmp(args[0].c_str(), "cmd") == 0;
+    std::string line;
+    for (const auto & arg : args) {
+        if (!line.empty()) {
+            line += ' ';
+        }
+        if (verbatim) {
+            line += arg;
+            continue;
+        }
+        const bool quote = arg.empty() || arg.find_first_of(" \t\v") != std::string::npos;
+        if (quote) {
+            line += '"';
+        }
+        size_t backslashes = 0;
+        for (const char c : arg) {
+            if (c == '\\') {
+                backslashes++;
+                continue;
+            }
+            line.append(c == '"' ? backslashes * 2 + 1 : backslashes, '\\');
+            line += c;
+            backslashes = 0;
+        }
+        line.append(quote ? backslashes * 2 : backslashes, '\\');
+        if (quote) {
+            line += '"';
+        }
+    }
+    return subprocess_wide(line);
+}
+
+// reads the output of the job until every writer closed its end
+struct subprocess_reader {
+    HANDLE pipe;
+    std::mutex mutex;
+    std::string pending;
+
+    std::string take() {
+        std::string chunk;
+        std::lock_guard<std::mutex> lock(mutex);
+        chunk.swap(pending);
+        return chunk;
     }
 
-    if (!proc.create(args, options, {}, cwd.empty() ? nullptr : cwd.c_str())) {
-        res.output = "failed to spawn process";
+    static DWORD WINAPI run(void * p) {
+        auto * r = (subprocess_reader *) p;
+        char buf[4096];
+        DWORD got = 0;
+        while (ReadFile(r->pipe, buf, sizeof(buf), &got, nullptr) && got > 0) {
+            std::lock_guard<std::mutex> lock(r->mutex);
+            r->pending.append(buf, got);
+        }
+        return 0;
+    }
+};
+
+// writes the stdin data of the job, then closes it
+struct subprocess_writer {
+    HANDLE pipe;
+    const std::string * data;
+
+    static DWORD WINAPI run(void * p) {
+        auto * w = (subprocess_writer *) p;
+        size_t done = 0;
+        DWORD put = 0;
+        while (done < w->data->size() &&
+               WriteFile(w->pipe, w->data->data() + done, (DWORD) std::min<size_t>(w->data->size() - done, 65536), &put, nullptr)) {
+            done += put;
+        }
+        CloseHandle(w->pipe);
+        return 0;
+    }
+};
+
+static tools_io::exec_result run_subprocess(
+        const std::vector<std::string> & args,
+        size_t max_output,
+        int timeout_secs,
+        const std::function<bool(const std::string &)> & on_chunk,
+        bool combine_stderr,
+        const std::string & cwd,
+        const std::string * stdin_data,
+        const std::function<bool()> & should_stop) {
+    tools_io::exec_result res;
+    res.output = "failed to spawn process";
+
+    // only the child ends are inheritable, and only by this child (handle list below)
+    SECURITY_ATTRIBUTES sa = { sizeof(sa), nullptr, TRUE };
+    HANDLE in_r = nullptr, in_w = nullptr, out_r = nullptr, out_w = nullptr;
+    if (!CreatePipe(&in_r, &in_w, &sa, 0)) {
+        return res;
+    }
+    subprocess_handle in_child(in_r), in_parent(in_w);
+    if (!CreatePipe(&out_r, &out_w, &sa, 0)) {
+        return res;
+    }
+    subprocess_handle out_parent(out_r), out_child(out_w);
+    subprocess_handle err_child(combine_stderr ? nullptr :
+        CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, nullptr));
+    SetHandleInformation(in_parent.h,  HANDLE_FLAG_INHERIT, 0);
+    SetHandleInformation(out_parent.h, HANDLE_FLAG_INHERIT, 0);
+    HANDLE err = combine_stderr ? out_child.h : err_child.h;
+    if (!err) {
         return res;
     }
 
-    std::atomic<bool> done{false};
-    std::atomic<bool> timed_out{false};
-
-    std::thread timeout_thread([&]() {
-        auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(timeout_secs);
-        while (!done.load()) {
-            if (std::chrono::steady_clock::now() >= deadline) {
-                timed_out.store(true);
-                proc.terminate();
-                return;
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(100));
-        }
-    });
-
-    // write stdin before reading stdout, the child drains stdin as it goes
-    // always close stdin, a transport client waits forever if its stdin pipe stays open
-    if (FILE * in = proc.stdin_file()) {
-        if (stdin_data != nullptr && !stdin_data->empty()) {
-#if defined(_WIN32)
-            // pipe fds default to CRT text mode: binary keeps the bytes untranslated
-            _setmode(_fileno(in), _O_BINARY);
-#endif
-            // a short write is not an error by itself, the exit code below decides
-            fwrite(stdin_data->data(), 1, stdin_data->size(), in);
-        }
-        fflush(in);
+    subprocess_handle job(CreateJobObjectW(nullptr, nullptr));
+    if (!job.h) {
+        return res;
     }
-    proc.close_stdin();
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits = {};
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    SetInformationJobObject(job.h, JobObjectExtendedLimitInformation, &limits, sizeof(limits));
 
-    FILE * f = proc.stdout_file();
-    std::string output;
-    bool truncated = false;
-    if (f) {
-#if defined(_WIN32)
-        // pipe fds default to CRT text mode: binary keeps the bytes untranslated
-        _setmode(_fileno(f), _O_BINARY);
-#endif
-        // read raw bytes, not lines: the output can hold NUL and must arrive as soon as it is ready
-        // keep draining past the size cap, else the child blocks on a full pipe
-        char buf[4096];
-        for (;;) {
-#if defined(_WIN32)
-            const int n = _read(_fileno(f), buf, (unsigned) sizeof(buf));
-#else
-            ssize_t n = read(fileno(f), buf, sizeof(buf));
-            while (n < 0 && errno == EINTR) {
-                n = read(fileno(f), buf, sizeof(buf));
-            }
-#endif
-            if (n <= 0) {
-                break;
-            }
-            if (truncated) {
-                continue;
-            }
-            const size_t len = (size_t) n;
-            if (output.size() + len <= max_output) {
-                output.append(buf, len);
-                if (on_chunk && !on_chunk(console_output_to_utf8(std::string(buf, len)))) {
-                    proc.terminate();
-                    break;
-                }
-            } else {
-                size_t remaining = max_output - output.size();
-                output.append(buf, remaining);
-                if (on_chunk && remaining > 0) on_chunk(console_output_to_utf8(std::string(buf, remaining)));
-                truncated = true;
-            }
+    HANDLE inherited[3] = { in_child.h, out_child.h, err };
+    const DWORD n_inherited = combine_stderr ? 2 : 3;
+    SIZE_T attrs_size = 0;
+    InitializeProcThreadAttributeList(nullptr, 1, 0, &attrs_size);
+    std::vector<char> attrs_buf(attrs_size);
+    auto attrs = (LPPROC_THREAD_ATTRIBUTE_LIST) attrs_buf.data();
+    if (!InitializeProcThreadAttributeList(attrs, 1, 0, &attrs_size)) {
+        return res;
+    }
+    UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherited, n_inherited * sizeof(HANDLE), nullptr, nullptr);
+
+    STARTUPINFOEXW si = {};
+    si.StartupInfo.cb         = sizeof(si);
+    si.StartupInfo.dwFlags    = STARTF_USESTDHANDLES;
+    si.StartupInfo.hStdInput  = in_child.h;
+    si.StartupInfo.hStdOutput = out_child.h;
+    si.StartupInfo.hStdError  = err;
+    si.lpAttributeList        = attrs;
+
+    // suspended until it belongs to the job, so nothing it starts escapes the job
+    std::wstring command = subprocess_command_line(args);
+    const std::wstring directory = subprocess_wide(cwd);
+    PROCESS_INFORMATION pi = {};
+    const BOOL spawned = CreateProcessW(nullptr, command.data(), nullptr, nullptr, TRUE,
+                                        CREATE_SUSPENDED | CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT, nullptr,
+                                        cwd.empty() ? nullptr : directory.c_str(), &si.StartupInfo, &pi);
+    DeleteProcThreadAttributeList(attrs);
+    in_child.reset();
+    out_child.reset();
+    err_child.reset();
+    if (!spawned) {
+        return res;
+    }
+    subprocess_handle process(pi.hProcess), thread(pi.hThread);
+    if (!AssignProcessToJobObject(job.h, process.h)) {
+        TerminateProcess(process.h, 1);
+        return res;
+    }
+    ResumeThread(thread.h);
+
+    subprocess_reader reader;
+    reader.pipe = out_parent.h;
+    subprocess_handle reading(CreateThread(nullptr, 0, subprocess_reader::run, &reader, 0, nullptr));
+
+    subprocess_writer writer = { in_parent.h, stdin_data };
+    subprocess_handle writing;
+    if (stdin_data != nullptr && !stdin_data->empty()) {
+        // the writer closes the pipe once done
+        in_parent.h = nullptr;
+        writing.h = CreateThread(nullptr, 0, subprocess_writer::run, &writer, 0, nullptr);
+        if (!writing.h) {
+            CloseHandle(writer.pipe);
         }
+    } else {
+        in_parent.reset();
     }
 
-    done.store(true);
-    if (timeout_thread.joinable()) {
-        timeout_thread.join();
+    subprocess_output out(max_output, on_chunk);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(timeout_secs);
+    while (WaitForSingleObject(process.h, SERVER_TOOL_SUBPROCESS_POLL_MS) == WAIT_TIMEOUT) {
+        const std::string chunk = reader.take();
+        out.add(chunk.data(), chunk.size());
+        if (std::chrono::steady_clock::now() >= deadline) {
+            res.timed_out = true;
+            break;
+        }
+        if (out.stopped || (should_stop && should_stop())) {
+            break;
+        }
     }
 
-    res.exit_code = proc.join();
+    TerminateJobObject(job.h, 1);
+    WaitForSingleObject(process.h, INFINITE);
+    if (WaitForSingleObject(reading.h, SERVER_TOOL_SUBPROCESS_DRAIN_MS) == WAIT_TIMEOUT) {
+        CancelSynchronousIo(reading.h);
+        WaitForSingleObject(reading.h, INFINITE);
+    }
+    const std::string rest = reader.take();
+    out.add(rest.data(), rest.size());
+    if (writing.h) {
+        CancelSynchronousIo(writing.h);
+        WaitForSingleObject(writing.h, INFINITE);
+    }
 
-    res.output    = console_output_to_utf8(output);
-    res.timed_out = timed_out.load();
-    if (truncated) {
+    DWORD code = 1;
+    GetExitCodeProcess(process.h, &code);
+    res.exit_code = (int) code;
+    res.output    = console_output_to_utf8(out.text);
+    if (out.truncated) {
         res.output += "\n[output truncated]";
     }
     return res;
 }
+
+#else
+
+extern char ** environ;
+
+// a pipe no concurrent spawn inherits
+static bool subprocess_pipe(int fd[2]) {
+#if defined(__APPLE__)
+    if (pipe(fd) != 0) {
+        return false;
+    }
+    fcntl(fd[0], F_SETFD, FD_CLOEXEC);
+    fcntl(fd[1], F_SETFD, FD_CLOEXEC);
+    return true;
+#else
+    return pipe2(fd, O_CLOEXEC) == 0;
+#endif
+}
+
+// the spelling of the chdir file action follows the detection of the vendored subprocess.h
+static int subprocess_addchdir(posix_spawn_file_actions_t * actions, const char * cwd) {
+#if SUBPROCESS_ADDCHDIR_IS_POSIX
+    return posix_spawn_file_actions_addchdir(actions, cwd);
+#elif SUBPROCESS_HAVE_CWD && !SUBPROCESS_SPAWN_VIA_FORK
+#if defined(__APPLE__) && defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+#endif
+    return posix_spawn_file_actions_addchdir_np(actions, cwd);
+#if defined(__APPLE__) && defined(__clang__)
+#pragma clang diagnostic pop
+#endif
+#else
+    (void) actions;
+    (void) cwd;
+    return ENOSYS;
+#endif
+}
+
+static tools_io::exec_result run_subprocess(
+        const std::vector<std::string> & args,
+        size_t max_output,
+        int timeout_secs,
+        const std::function<bool(const std::string &)> & on_chunk,
+        bool combine_stderr,
+        const std::string & cwd,
+        const std::string * stdin_data,
+        const std::function<bool()> & should_stop) {
+    tools_io::exec_result res;
+    res.output = "failed to spawn process";
+
+    int in[2], out_pipe[2];
+    if (!subprocess_pipe(in)) {
+        return res;
+    }
+    if (!subprocess_pipe(out_pipe)) {
+        close(in[0]);
+        close(in[1]);
+        return res;
+    }
+
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_adddup2(&actions, in[0], 0);
+    posix_spawn_file_actions_adddup2(&actions, out_pipe[1], 1);
+    if (combine_stderr) {
+        posix_spawn_file_actions_adddup2(&actions, out_pipe[1], 2);
+    } else {
+        posix_spawn_file_actions_addopen(&actions, 2, "/dev/null", O_WRONLY, 0);
+    }
+    int err = cwd.empty() ? 0 : subprocess_addchdir(&actions, cwd.c_str());
+
+    // a group of its own, with the signals the server ignores back to their default, so a pipeline dies of SIGPIPE as usual
+    posix_spawnattr_t attr;
+    posix_spawnattr_init(&attr);
+    sigset_t none, defaults;
+    sigemptyset(&none);
+    sigemptyset(&defaults);
+    sigaddset(&defaults, SIGPIPE);
+    posix_spawnattr_setsigmask(&attr, &none);
+    posix_spawnattr_setsigdefault(&attr, &defaults);
+    posix_spawnattr_setpgroup(&attr, 0);
+    posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF);
+
+    std::vector<char *> argv;
+    for (const auto & a : args) {
+        argv.push_back(const_cast<char *>(a.c_str()));
+    }
+    argv.push_back(nullptr);
+
+    pid_t pid = 0;
+    if (err == 0) {
+        err = posix_spawnp(&pid, argv[0], &actions, &attr, argv.data(), environ);
+    }
+    posix_spawn_file_actions_destroy(&actions);
+    posix_spawnattr_destroy(&attr);
+    close(in[0]);
+    close(out_pipe[1]);
+    if (err != 0) {
+        close(in[1]);
+        close(out_pipe[0]);
+        return res;
+    }
+
+    int in_fd  = in[1];
+    int out_fd = out_pipe[0];
+    size_t written = 0;
+    if (stdin_data == nullptr || stdin_data->empty()) {
+        close(in_fd);
+        in_fd = -1;
+    } else {
+        fcntl(in_fd, F_SETFL, fcntl(in_fd, F_GETFL) | O_NONBLOCK);
+    }
+
+    subprocess_output out(max_output, on_chunk);
+    using clock = std::chrono::steady_clock;
+    const auto deadline = clock::now() + std::chrono::seconds(timeout_secs);
+    auto drain_end = clock::time_point::max();
+    bool exited = false;
+    bool killed = false;
+    int status = 0;
+
+    for (;;) {
+        pollfd fds[2] = {
+            { out_fd, POLLIN,  0 },
+            { in_fd,  POLLOUT, 0 },
+        };
+        if (poll(fds, 2, SERVER_TOOL_SUBPROCESS_POLL_MS) < 0 && errno != EINTR) {
+            break;
+        }
+        if (out_fd >= 0 && (fds[0].revents & (POLLIN | POLLHUP | POLLERR))) {
+            char buf[4096];
+            const ssize_t got = read(out_fd, buf, sizeof(buf));
+            if (got > 0) {
+                out.add(buf, (size_t) got);
+            } else if (got == 0 || errno != EINTR) {
+                close(out_fd);
+                out_fd = -1;
+            }
+        }
+        if (in_fd >= 0 && (fds[1].revents & (POLLOUT | POLLHUP | POLLERR))) {
+            const ssize_t put = write(in_fd, stdin_data->data() + written, stdin_data->size() - written);
+            if (put > 0) {
+                written += (size_t) put;
+            }
+            if ((put < 0 && errno != EAGAIN && errno != EINTR) || written == stdin_data->size()) {
+                close(in_fd);
+                in_fd = -1;
+            }
+        }
+        if (!exited && waitpid(pid, &status, WNOHANG) == pid) {
+            exited = true;
+        }
+        const auto now = clock::now();
+        if (!killed && !exited && now >= deadline) {
+            res.timed_out = true;
+        }
+        // the command exits or is ended: what it left running dies with it
+        if (!killed && (exited || res.timed_out || out.stopped || (should_stop && should_stop()))) {
+            killed = true;
+            kill(-pid, SIGKILL);
+            drain_end = now + std::chrono::milliseconds(SERVER_TOOL_SUBPROCESS_DRAIN_MS);
+        }
+        if ((exited && out_fd < 0) || now >= drain_end) {
+            break;
+        }
+    }
+
+    if (in_fd >= 0) {
+        close(in_fd);
+    }
+    if (out_fd >= 0) {
+        close(out_fd);
+    }
+    if (!exited) {
+        kill(-pid, SIGKILL);
+        waitpid(pid, &status, 0);
+    }
+
+    res.exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+    res.output    = console_output_to_utf8(out.text);
+    if (out.truncated) {
+        res.output += "\n[output truncated]";
+    }
+    return res;
+}
+
+#endif
 
 class tools_io_basic : public tools_io {
 public:
@@ -305,7 +682,7 @@ public:
     std::string resolve(const std::string & path) const override {
         const std::string p = expand_home(path);
 
-        fs::path full = path_from_utf8(p);
+        fs::path full = p;
         if (!full.is_absolute()) {
             if (cwd.empty()) {
                 std::error_code ec;
@@ -313,7 +690,7 @@ public:
                 if (ec) return p;
                 full = cur / full;
             } else {
-                full = path_from_utf8(cwd) / full;
+                full = fs::path(cwd) / full;
             }
         }
 
@@ -323,27 +700,27 @@ public:
         if (!full.has_filename() && full != full.root_path()) {
             full = full.parent_path();
         }
-        return path_to_utf8(full);
+        return full.generic_string();
     }
 
     bool is_directory(const std::string & path) const override {
         std::error_code ec;
-        return fs::is_directory(path_from_utf8(resolve(path)), ec) && !ec;
+        return fs::is_directory(resolve(path), ec) && !ec;
     }
 
     bool is_regular_file(const std::string & path) const override {
         std::error_code ec;
-        return fs::is_regular_file(path_from_utf8(resolve(path)), ec) && !ec;
+        return fs::is_regular_file(resolve(path), ec) && !ec;
     }
 
     bool file_size(const std::string & path, uintmax_t & out_size) const override {
         std::error_code ec;
-        out_size = fs::file_size(path_from_utf8(resolve(path)), ec);
+        out_size = fs::file_size(resolve(path), ec);
         return !ec;
     }
 
     bool read_file(const std::string & path, std::string & out) const override {
-        std::ifstream f(path_from_utf8(resolve(path)), std::ios::binary);
+        std::ifstream f(resolve(path), std::ios::binary);
         if (!f) return false;
         std::ostringstream ss;
         ss << f.rdbuf();
@@ -353,7 +730,7 @@ public:
 
     bool write_file(const std::string & path, const std::string & content) const override {
         std::error_code ec;
-        fs::path fpath = path_from_utf8(resolve(path));
+        fs::path fpath = resolve(path);
         if (fpath.has_parent_path()) {
             fs::create_directories(fpath.parent_path(), ec);
             if (ec) return false;
@@ -389,7 +766,7 @@ public:
                     if (line.empty()) continue;
                     std::replace(line.begin(), line.end(), '\\', '/');
                     if (max_depth > 0 && entry_depth(line) > max_depth) continue;
-                    if (is_regular_file(path_to_utf8(path_from_utf8(base) / path_from_utf8(line)))) {
+                    if (is_regular_file((fs::path(base) / line).generic_string())) {
                         out.entries.push_back({line, false});
                     }
                 }
@@ -405,8 +782,9 @@ public:
             const std::vector<std::string> & args,
             size_t max_output,
             int timeout_secs,
-            const std::function<bool(const std::string &)> & on_chunk = nullptr) const override {
-        return run_subprocess(args, max_output, timeout_secs, on_chunk, /*combine_stderr=*/true, cwd);
+            const std::function<bool(const std::string &)> & on_chunk = nullptr,
+            const std::function<bool()> & should_stop = nullptr) const override {
+        return run_subprocess(args, max_output, timeout_secs, on_chunk, /*combine_stderr=*/true, cwd, nullptr, should_stop);
     }
 
 private:
@@ -459,7 +837,7 @@ private:
         std::vector<list_entry> result;
 
         std::vector<std::tuple<fs::path, fs::path, int>> stack;
-        stack.emplace_back(path_from_utf8(base), fs::path(), 0);
+        stack.emplace_back(base, fs::path(), 0);
 
         while (!stack.empty()) {
             if (std::chrono::steady_clock::now() >= deadline) {
@@ -494,16 +872,16 @@ private:
                 if (tec) continue;
                 if (is_dir) {
                     if (kind == list_kind::dirs || kind == list_kind::all) {
-                        result.push_back({path_to_utf8(rel_dir / fname), true});
+                        result.push_back({(rel_dir / fname).generic_string(), true});
                     }
                     // junk directories stay selectable but are never walked: they can be enormous
-                    if (junk_dir_names().count(get_effective_name(path_to_utf8(fname))) > 0) continue;
+                    if (junk_dir_names().count(get_effective_name(fname.generic_string())) > 0) continue;
                     if (!is_link(entry) && (max_depth == 0 || depth + 1 < max_depth)) {
                         stack.emplace_back(entry.path(), rel_dir / fname, depth + 1);
                     }
                 } else if (entry.is_regular_file(tec)) {
                     if (kind == list_kind::files || kind == list_kind::all) {
-                        result.push_back({path_to_utf8(rel_dir / fname), false});
+                        result.push_back({(rel_dir / fname).generic_string(), false});
                     }
                 }
             }
@@ -616,14 +994,15 @@ public:
             const std::vector<std::string> & args,
             size_t max_output,
             int timeout_secs,
-            const std::function<bool(const std::string &)> & on_chunk = nullptr) const override {
+            const std::function<bool(const std::string &)> & on_chunk = nullptr,
+            const std::function<bool()> & should_stop = nullptr) const override {
         std::vector<std::string> inner = {"timeout", std::to_string(timeout_secs) + "s"};
         inner.insert(inner.end(), args.begin(), args.end());
         // small buffer over timeout_secs so the in-isolate `timeout` has a chance to exit cleanly
         // before the host-side supervisory timeout forcibly kills the client
         return run_subprocess(
             build_argv(with_cwd(inner), /*needs_stdin=*/true),
-            max_output, timeout_secs + 5, on_chunk, true);
+            max_output, timeout_secs + 5, on_chunk, true, "", nullptr, should_stop);
     }
 
 protected:
@@ -851,7 +1230,7 @@ static std::unique_ptr<tools_io> make_tools_io(const json & params) {
 // no '/' in pattern -> match basename at any depth; else match full relative path
 static bool path_glob_match(const std::string & pattern, const std::string & rel_path) {
     if (pattern.find('/') == std::string::npos) {
-        return glob_match(pattern, path_to_utf8(path_from_utf8(rel_path).filename()));
+        return glob_match(pattern, fs::path(rel_path).filename().generic_string());
     }
     if (pattern == "**" || pattern.rfind("**/", 0) == 0 || pattern.rfind('/', 0) == 0) {
         return glob_match(pattern, rel_path);
@@ -895,7 +1274,7 @@ struct server_tool_read_file : server_tool {
         };
     }
 
-    json invoke(json params, server_tool::stream *) const override {
+    json invoke(json params, server_tool::stream *, const std::function<bool()> &) const override {
         std::string path  = params.at("path").get<std::string>();
         int  start_line   = json_value(params, "start_line", 1);
         int  end_line     = json_value(params, "end_line",  -1); // -1 = no limit
@@ -1012,7 +1391,7 @@ struct server_tool_file_glob_search : server_tool {
         };
     }
 
-    json invoke(json params, server_tool::stream *) const override {
+    json invoke(json params, server_tool::stream *, const std::function<bool()> &) const override {
         auto io = make_tools_io(params);
 
         const std::string path = params.at("path").get<std::string>();
@@ -1075,7 +1454,7 @@ struct server_tool_file_glob_search : server_tool {
         }
 
         // `base` is always absolute (resolve falls back to the server cwd), so
-        // API clients (e.g. the web UI picker) can join the relative entries
+        // API clients (e.g. the Llama Chat picker) can join the relative entries
         // into absolute paths. `plain_text_response` is what the model sees;
         // `entries` is the same data as structured JSON for the UI picker,
         // which reads `entries`/`base` instead of re-parsing the text.
@@ -1120,6 +1499,7 @@ struct server_tool_grep_search : server_tool {
                         {"literal",             {{"type", "boolean"}, {"description", "Treat pattern as a literal string instead of a regular expression (default: false)"}}},
                         {"ignore_case",         {{"type", "boolean"}, {"description", "Case-insensitive search (default: false)"}}},
                         {"context_lines",       {{"type", "integer"}, {"description", "Number of lines of context to show before and after each match (default: 0)"}}},
+                        {"offset",              {{"type", "integer"}, {"description", "Number of matching lines to skip (default: 0)"}}},
                     }},
                     {"required", json::array({"path", "pattern"})},
                 }},
@@ -1127,7 +1507,7 @@ struct server_tool_grep_search : server_tool {
         };
     }
 
-    json invoke(json params, server_tool::stream *) const override {
+    json invoke(json params, server_tool::stream *, const std::function<bool()> &) const override {
         std::string path        = params.at("path").get<std::string>();
         std::string pat_str     = params.at("pattern").get<std::string>();
         std::string include     = json_value(params, "include", std::string("**"));
@@ -1136,6 +1516,7 @@ struct server_tool_grep_search : server_tool {
         bool        literal     = json_value(params, "literal", false);
         bool        ignore_case = json_value(params, "ignore_case", false);
         int         ctx_lines   = std::max(0, json_value(params, "context_lines", 0));
+        uint64_t    offset      = std::max<int64_t>(0, json_value(params, "offset", int64_t{0}));
 
         std::string pattern_src = pat_str;
         if (literal) {
@@ -1163,6 +1544,7 @@ struct server_tool_grep_search : server_tool {
         // collect (absolute_path, display_path) pairs to search
         std::vector<std::pair<std::string, std::string>> files;
 
+        bool listing_truncated = false;
         const std::string abs_path = io->resolve(path);
         if (io->is_regular_file(abs_path)) {
             files.emplace_back(abs_path, path);
@@ -1171,22 +1553,27 @@ struct server_tool_grep_search : server_tool {
             if (!listing.err.empty()) {
                 return {{"error", listing.err + ": " + path}};
             }
+            listing_truncated = listing.truncated;
             for (const auto & entry : listing.entries) {
                 if (!path_glob_match(include, entry.rel)) continue;
                 if (!exclude.empty() && path_glob_match(exclude, entry.rel)) continue;
-                files.emplace_back(path_to_utf8(path_from_utf8(abs_path) / path_from_utf8(entry.rel)), entry.rel);
+                files.emplace_back((fs::path(abs_path) / entry.rel).generic_string(), entry.rel);
             }
         } else {
             return {{"error", "path does not exist: " + path}};
         }
+        std::sort(files.begin(), files.end(), [](const auto & a, const auto & b) {
+            return a.second < b.second;
+        });
 
         std::ostringstream output_text;
+        uint64_t skipped = 0;
         size_t total = 0;
-        bool limit_reached = false;
+        bool has_more = false;
         bool show_num = show_lineno || ctx_lines > 0;
 
         for (const auto & file_entry : files) {
-            if (limit_reached) break;
+            if (has_more) break;
             const std::string & fpath        = file_entry.first;
             const std::string & display_path = file_entry.second;
 
@@ -1200,11 +1587,15 @@ struct server_tool_grep_search : server_tool {
             }
 
             for (size_t i = 0; i < lines.size(); i++) {
+                if (!std::regex_search(lines[i], pattern)) continue;
+                if (skipped < offset) {
+                    skipped++;
+                    continue;
+                }
                 if (total >= SERVER_TOOL_GREP_SEARCH_MAX_RESULTS) {
-                    limit_reached = true;
+                    has_more = true;
                     break;
                 }
-                if (!std::regex_search(lines[i], pattern)) continue;
 
                 long ctx_start = ctx_lines > 0 ? std::max<long>(0, (long) i - ctx_lines) : (long) i;
                 long ctx_end   = ctx_lines > 0 ? std::min<long>((long) lines.size() - 1, (long) i + ctx_lines) : (long) i;
@@ -1225,10 +1616,11 @@ struct server_tool_grep_search : server_tool {
         }
 
         output_text << "\n---\nTotal matches: " << total << "\n";
-        if (limit_reached) {
-            output_text << string_format(
-                "[%zu matches limit reached. Narrow the path/pattern/include to see more.]\n",
-                SERVER_TOOL_GREP_SEARCH_MAX_RESULTS);
+        if (has_more) {
+            output_text << "Continue with offset=" << offset + total << " and the same search arguments.\n";
+        }
+        if (listing_truncated) {
+            output_text << "[results truncated: time budget or unreadable directory]\n";
         }
 
         return {{"plain_text_response", output_text.str()}};
@@ -1260,17 +1652,19 @@ struct server_tool_exec_shell_command : server_tool {
                 {"parameters", {
                     {"type", "object"},
                     {"properties", {
+                        // first, so a client can show it while the command still streams; the tool ignores it
+                        {"description",     {{"type", "string"},  {"description", "Short plain-language description of what this command does, starting with a verb, e.g. 'List files in the project root'. 3 to 10 words. Shown to the user."}}},
                         {"command",         {{"type", "string"},  {"description", "Shell command to execute"}}},
                         {"timeout",         {{"type", "integer"}, {"description", string_format("Timeout in seconds (default 10, max %d)", SERVER_TOOL_EXEC_SHELL_COMMAND_MAX_TIMEOUT)}}},
                         {"max_output_size", {{"type", "integer"}, {"description", string_format("Maximum output size in bytes (default %zu)", SERVER_TOOL_EXEC_SHELL_COMMAND_MAX_OUTPUT_SIZE)}}},
                     }},
-                    {"required", json::array({"command"})},
+                    {"required", json::array({"description", "command"})},
                 }},
             }},
         };
     }
 
-    json invoke(json params, server_tool::stream * st) const override {
+    json invoke(json params, server_tool::stream * st, const std::function<bool()> & should_stop) const override {
         std::string command   = params.at("command").get<std::string>();
         int    timeout        = json_value(params, "timeout",         10);
         size_t max_output     = (size_t) json_value(params, "max_output_size", (int) SERVER_TOOL_EXEC_SHELL_COMMAND_MAX_OUTPUT_SIZE);
@@ -1279,10 +1673,11 @@ struct server_tool_exec_shell_command : server_tool {
         max_output = std::min(max_output, SERVER_TOOL_EXEC_SHELL_COMMAND_MAX_OUTPUT_SIZE);
 
         // an isolate is always POSIX regardless of host OS, so it always gets `sh -c`
+        // cmd gets the command as written: /d skips AutoRun, /s removes only the outer quotes
 #ifdef _WIN32
         std::vector<std::string> args = !json_value(params, "runtime", std::string()).empty()
             ? std::vector<std::string>{"sh", "-c", command}
-            : std::vector<std::string>{"cmd", "/c", command};
+            : std::vector<std::string>{"cmd", "/d", "/s", "/c", "\"" + command + "\""};
 #else
         std::vector<std::string> args = {"sh", "-c", command};
 #endif
@@ -1293,6 +1688,8 @@ struct server_tool_exec_shell_command : server_tool {
             auto res = io->run(args, max_output, timeout, [st](const std::string & chunk) {
                 st->push(chunk);
                 return !st->alive || st->alive();
+            }, [st]() {
+                return st->alive && !st->alive();
             });
             if (st->alive && !st->alive()) {
                 return json();
@@ -1305,7 +1702,7 @@ struct server_tool_exec_shell_command : server_tool {
             return json();
         }
 
-        auto res = io->run(args, max_output, timeout);
+        auto res = io->run(args, max_output, timeout, nullptr, should_stop);
 
         std::string text_output = res.output;
         text_output += string_format("\n[exit code: %d]", res.exit_code);
@@ -1347,7 +1744,7 @@ struct server_tool_write_file : server_tool {
         };
     }
 
-    json invoke(json params, server_tool::stream *) const override {
+    json invoke(json params, server_tool::stream *, const std::function<bool()> &) const override {
         std::string path    = params.at("path").get<std::string>();
         std::string content = params.at("content").get<std::string>();
 
@@ -1404,7 +1801,7 @@ struct server_tool_edit_file : server_tool {
         };
     }
 
-    json invoke(json params, server_tool::stream *) const override {
+    json invoke(json params, server_tool::stream *, const std::function<bool()> &) const override {
         std::string path = params.at("path").get<std::string>();
         const json & edits_json = params.at("edits");
 
@@ -1720,7 +2117,7 @@ struct server_tool_get_info : server_tool {
         };
     }
 
-    json invoke(json params, server_tool::stream *) const override {
+    json invoke(json params, server_tool::stream *, const std::function<bool()> &) const override {
         auto io = make_tools_io(params);
 
         // inside an isolate, we always use the linux command
@@ -1741,7 +2138,7 @@ struct server_tool_get_info : server_tool {
         if (cwd.empty()) {
             if (json_value(params, "runtime", std::string()).empty()) {
                 std::error_code ec;
-                cwd = path_to_utf8(fs::current_path(ec));
+                cwd = fs::current_path(ec).generic_string();
             } else {
                 auto pwd = io->run({"pwd"}, SERVER_TOOL_GET_INFO_MAX_OUTPUT, SERVER_TOOL_GET_INFO_TIMEOUT);
                 cwd = pwd.exit_code == 0 && !pwd.timed_out ? string_strip(pwd.output) : "unknown";
@@ -1834,8 +2231,8 @@ struct server_mcp_tool : server_tool {
         };
     }
 
-    json invoke(json params, server_tool::stream *) const override {
-        return mcp_mgr.call_tool(server_name, tool_name, params);
+    json invoke(json params, server_tool::stream *, const std::function<bool()> & should_stop) const override {
+        return mcp_mgr.call_tool(server_name, tool_name, params, should_stop);
     }
 };
 
@@ -1909,7 +2306,7 @@ private:
             "llama-tools-runtime-cid-%zu.tmp", std::hash<std::thread::id>{}(std::this_thread::get_id()));
         fs::remove(cidfile, ec);
 
-        std::vector<std::string> args = {bin, "run", "--rm", "-i", "--cidfile", path_to_utf8(cidfile), image, "sh"};
+        std::vector<std::string> args = {bin, "run", "--rm", "-i", "--cidfile", cidfile.generic_string(), image, "sh"};
         int options = subprocess_option_no_window
                     | subprocess_option_inherit_environment
                     | subprocess_option_search_user_path;
@@ -1952,7 +2349,7 @@ static std::vector<std::unique_ptr<server_tool>> build_tools() {
     // IMPORTANT: for contributors, please keep this array of tools as minimal as possible
     //            we only accept minimal i/o and shell command tools here
     //            for example, do not add: web search, get date time, etc.
-    //            high-level functionality should be added either via MCP or web UI
+    //            high-level functionality should be added either via MCP or Llama Chat
     std::vector<std::unique_ptr<server_tool>> tools;
     tools.push_back(std::make_unique<server_tool_read_file>());
     tools.push_back(std::make_unique<server_tool_file_glob_search>());
@@ -2092,15 +2489,20 @@ void server_tools::setup(const std::vector<std::string> & enabled_tools,
             }
 
             // accept x-tool-runtime header to route tool I/O through an isolate, e.g. "docker-container:<id>";
-            // falls back to the --tools-runtime isolate, if configured
+            // --tools-runtime wins: it is the sandbox, the client must not move tools out of it
             if (params.contains("runtime")) {
                 params.erase("runtime");
             }
             auto runtime_header = get_header(req.headers, "x-tool-runtime");
-            if (!runtime_header.empty()) {
-                params["runtime"] = runtime_header;
-            } else if (runtime) {
+            if (runtime) {
+                if (!runtime_header.empty()) {
+                    res->status = 403;
+                    res->data   = safe_json_to_str(format_error_response("x-tool-runtime is not allowed when --tools-runtime is set", ERROR_TYPE_PERMISSION));
+                    return res;
+                }
                 params["runtime"] = runtime->spec();
+            } else if (!runtime_header.empty()) {
+                params["runtime"] = runtime_header;
             }
 
             // x-resp-type header is only used by read_file for now
@@ -2127,7 +2529,7 @@ void server_tools::setup(const std::vector<std::string> & enabled_tools,
 
                     auto done = std::make_unique<server_tool_stream_result>();
                     try {
-                        tool.invoke(params, &st);
+                        tool.invoke(params, &st, req.should_stop);
                     } catch (const std::exception & e) {
                         done->error_msg = e.what();
                     } catch (...) {
@@ -2152,7 +2554,7 @@ void server_tools::setup(const std::vector<std::string> & enabled_tools,
                     return true;
                 };
             } else {
-                json result = tool.invoke(params, nullptr);
+                json result = tool.invoke(params, nullptr, req.should_stop);
                 res->status = 200;
                 res->data   = safe_json_to_str(result);
             }
