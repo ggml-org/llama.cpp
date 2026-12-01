@@ -3147,17 +3147,20 @@ struct ggml_cplan ggml_graph_plan(
                 case GGML_OP_FLASH_ATTN_EXT:
                     {
                         const int64_t neq2 = node->src[0]->ne[2]; // number of query heads
+                        const int64_t neq3 = node->src[0]->ne[3];
                         const int64_t DK = node->src[1]->ne[0];
                         const int64_t DV = node->src[2]->ne[0];
+                        const size_t pad = CACHE_LINE_SIZE / sizeof(float);
 
                         // Tiled flash attention scratch (tile sizes defined in common.h)
-                        // Per-thread: Q_q + KQ + mask + VKQ32 + V32 + K_f32 + padding
-                        size_t prefill  = sizeof(float)*(GGML_FA_TILE_Q*DK + 2*GGML_FA_TILE_Q*GGML_FA_TILE_KV + GGML_FA_TILE_Q*DV + GGML_FA_TILE_KV*DV + GGML_FA_TILE_KV*DK)*n_tasks;
+                        // Per-thread: Q_q + KQ + mask + VKQ32 + V32 + K_f32 + K_tmp + padding
+                        size_t prefill  = sizeof(float)*(GGML_FA_TILE_Q*DK + 2*GGML_FA_TILE_Q*GGML_FA_TILE_KV + GGML_FA_TILE_Q*DV + GGML_FA_TILE_KV*DV + (GGML_FA_TILE_KV + 1)*DK + pad)*n_tasks;
 
                         // Decode path: n_kv_chunks = n_tasks (one chunk per thread)
-                        // Per-thread: VKQ accmulator (DV), partial M, partial S + intra-thread scratch for V, Q and VKQ
+                        // Per-thread GQA decode scratch + partials across all (neq2 * neq3) query heads
                         size_t n_chunks = n_tasks;
-                        size_t decode   = sizeof(float)*(neq2*n_chunks*(2+DV) + n_tasks*(DK + 2*DV));
+                        size_t decode_scratch = GGML_FA_DECODE_G_TILE*(DK + DV + GGML_FA_DECODE_KV_TILE) + GGML_FA_DECODE_KV_TILE*(DV + 1) + pad;
+                        size_t decode   = sizeof(float)*(neq2*neq3*n_chunks*(2+DV) + n_tasks*decode_scratch);
 
                         cur += MAX(prefill, decode);
                     } break;
