@@ -1159,6 +1159,41 @@ struct ggml_cuda_type_traits<GGML_TYPE_Q2_0> {
 };
 
 template<>
+struct ggml_cuda_type_traits<GGML_TYPE_TQ1_0> {
+    static constexpr int qk = QK_K;
+    static constexpr int qr = QR_TQ1_0;
+    static constexpr int qi = QI_TQ1_0;
+    static constexpr int bs = sizeof(block_tq1_0);
+};
+
+static __device__ __forceinline__ int ggml_cuda_tq1_0_pack_digits4(const int dlo, const int dhi) {
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+    return (((uint32_t) dlo >> 8) & 0x00FF00FF) | ((uint32_t) dhi & 0xFF00FF00);
+#else
+    return __byte_perm(dlo, dhi, 0x7351);
+#endif // defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+}
+
+// Extract four TQ1_0 base-3 digits (0..2) as packed bytes.
+static __device__ __forceinline__ int ggml_cuda_tq1_0_digits4(const int b4, const int p3n) {
+    const int wlo = ((b4     ) & 0x00FF00FF) * p3n;
+    const int whi = ((b4 >> 8) & 0x00FF00FF) * p3n;
+
+    const int dlo = (wlo & 0x00FF00FF) * 3;
+    const int dhi = (whi & 0x00FF00FF) * 3;
+
+    return ggml_cuda_tq1_0_pack_digits4(dlo, dhi);
+}
+
+template<>
+struct ggml_cuda_type_traits<GGML_TYPE_TQ2_0> {
+    static constexpr int qk = QK_K;
+    static constexpr int qr = QR_TQ2_0;
+    static constexpr int qi = QI_TQ2_0;
+    static constexpr int bs = sizeof(block_tq2_0);
+};
+
+template<>
 struct ggml_cuda_type_traits<GGML_TYPE_Q4_0> {
     static constexpr int qk = QK4_0;
     static constexpr int qr = QR4_0;
