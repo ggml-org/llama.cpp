@@ -186,9 +186,7 @@
 	{title}
 	{...rest}
 >
-	<span
-		class="flex min-w-0 items-center gap-1.5 max-md:gap-0.5 {wrap || stackId ? 'flex-wrap' : ''}"
-	>
+	<span class="flex min-w-0 items-center gap-1.5 max-md:gap-2 {wrap || stackId ? 'flex-wrap' : ''}">
 		{#if tooltip}
 			<Tooltip.Root>
 				<Tooltip.Trigger class="flex min-w-0 items-center gap-1.5">
