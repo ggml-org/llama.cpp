@@ -435,6 +435,62 @@ static void test_loops(testing & t) {
         "22"
     );
 
+    test_template(t, "for over string",
+        "{% for c in 'abc' %}{{ c }}{% endfor %}",
+        json::object(),
+        "abc"
+    );
+
+    test_template(t, "for over string with loop metadata",
+        "{% for c in 'abc' %}{{ loop.index }}{{ loop.length }}{% endfor %}",
+        json::object(),
+        "132333"
+    );
+
+    test_template(t, "for over empty string",
+        "{% for c in '' %}{{ c }}{% else %}empty{% endfor %}",
+        json::object(),
+        "empty"
+    );
+
+    test_template(t, "for over multipart string",
+        "{% for c in a + 'bc' %}{{ c }}{% endfor %}",
+        {{"a", "a"}},
+        "abc"
+    );
+
+    test_template(t, "for over string: loop.length and loop.last",
+        "{% for c in 'abcd' %}{{ loop.length }}{% if loop.last %}!{% endif %}{% endfor %}",
+        json::object(),
+        "4444!"
+    );
+
+    test_template(t, "for over string: loop.first and revindex",
+        "{% for c in 'abc' %}{{ loop.first }}{{ loop.revindex }}{% endfor %}",
+        json::object(),
+        "True3False2False1"
+    );
+
+    // string elements are bytes, not codepoints: 'é' is 2 bytes in UTF-8,
+    // while python iterates codepoints -- the divergence is expected here
+    test_template(t, "for over multibyte string iterates bytes",
+        "{% for c in 'é' %}{{ loop.length }}{% endfor %}",
+        json::object(),
+        g_python_mode ? "1" : "22"
+    );
+
+    test_template(t, "for over string: nested loops",
+        "{% for a in 'ab' %}{% for b in '12' %}{{ a }}{{ b }}{{ loop.index }}{% endfor %}{% endfor %}",
+        json::object(),
+        "a11a22b11b22"
+    );
+
+    test_template(t, "for over string with filter recomputes length",
+        "{% for c in 'abc' if c != 'b' %}{{ c }}{{ loop.length }}{% endfor %}",
+        json::object(),
+        "a2c2"
+    );
+
     test_template(t, "for over dict items",
         "{% for k, v in data.items() %}{{ k }}={{ v }} {% endfor %}",
         {{"data", {{"x", 1}, {"y", 2}}}},
