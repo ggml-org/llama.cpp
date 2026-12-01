@@ -11,11 +11,7 @@
 		ModelRowActions,
 		ModelVoiceRole
 	} from '#lib/components/app/index.ts';
-	import {
-		MODEL_LOAD_ICONS,
-		SETTINGS_KEYS,
-		VOICE_DICTATION_MODEL_LABEL
-	} from '#lib/constants/index.ts';
+	import { MODEL_LOAD_ICONS, SETTINGS_KEYS } from '#lib/constants/index.ts';
 	import { ServerModelStatus } from '#lib/enums/index.ts';
 	import {
 		modelsStore,
@@ -94,14 +90,6 @@
 		voiceStore.unlinkDictation(option.model);
 	}
 
-	let dictationLabel = $derived.by(() => {
-		if (!voiceStore.isDictationModel(option.model)) return VOICE_DICTATION_MODEL_LABEL.use;
-
-		return voiceStore.dictationIsAutomatic
-			? VOICE_DICTATION_MODEL_LABEL.automatic
-			: VOICE_DICTATION_MODEL_LABEL.chosen;
-	});
-
 	const actions = $derived.by((): MenuAction[] => {
 		const list: MenuAction[] = [];
 
@@ -137,7 +125,7 @@
 		if (serverStore.isRouterMode && voiceStore.roleOf(option.model) !== null) {
 			list.push({
 				icon: dictationChosen ? MicOff : Mic,
-				label: dictationLabel,
+				label: voiceStore.dictationMenuLabel(option.model),
 				onclick: handleDictation
 			});
 		}

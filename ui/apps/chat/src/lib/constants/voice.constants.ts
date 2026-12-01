@@ -134,12 +134,12 @@ export const VOICE_MODEL_ROLE_LABEL = {
  */
 export const VOICE_DICTATION_MODEL_LABEL = {
 	automatic: 'Transcribes dictation, picked automatically. Click to keep it',
-	chosen: 'Transcribes dictation. Click to unlink it and unload the model',
+	chosen: 'Transcribes dictation. Click to unlink it',
 	current: 'transcribes dictation',
-	/** The phone menu's keep on the model Automatic picked. */
+	/** A menu's keep on the model Automatic picked. */
 	keep: 'Keep for dictation',
-	/** The phone menu's way back from a chosen model to Automatic. */
-	pickAutomatically: 'Unlink the dictation model and unload it',
+	/** A menu's way back from the model the conversation chose; the confirm says what it frees. */
+	unlink: 'Unlink from dictation',
 	use: 'Use for dictation'
 } as const;
 

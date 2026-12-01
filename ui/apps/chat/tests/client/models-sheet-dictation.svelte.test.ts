@@ -110,9 +110,9 @@ it('asks before unlinking a loaded dictation model, and unloads it', async () =>
 
 	await expect.element(row).toBeVisible();
 	await hold(row.element() as HTMLElement);
-	await page.getByRole('menuitem', { name: VOICE_DICTATION_MODEL_LABEL.pickAutomatically }).click();
+	// unlinking is what the menu offers; the confirm says what it frees
+	await page.getByRole('menuitem', { name: VOICE_DICTATION_MODEL_LABEL.unlink }).click();
 
-	// the model was loaded for the microphone alone, so the memory goes back only once asked
 	await expect.poll(() => document.body.textContent).toContain(VOICE_DICTATION_UNLINK_TEXT.TITLE);
 	expect(settingsStore.config[SETTINGS_KEYS.VOICE_TRANSCRIPTION_MODEL]).toBe(HEARS);
 	expect(unloaded).toEqual([]);
@@ -150,7 +150,7 @@ it('hands the chosen model back to Automatic', async () => {
 
 	await expect.element(row).toBeVisible();
 	await hold(row.element() as HTMLElement);
-	await page.getByRole('menuitem', { name: VOICE_DICTATION_MODEL_LABEL.pickAutomatically }).click();
+	await page.getByRole('menuitem', { name: VOICE_DICTATION_MODEL_LABEL.unlink }).click();
 
 	expect(settingsStore.config[SETTINGS_KEYS.VOICE_TRANSCRIPTION_MODEL]).toBe(
 		VOICE_TRANSCRIPTION_MODEL_AUTO

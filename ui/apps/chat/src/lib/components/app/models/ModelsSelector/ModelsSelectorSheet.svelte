@@ -31,8 +31,7 @@
 		ROW_LONG_PRESS_MS,
 		SETTINGS_KEYS,
 		SHEET_AUTO_HEIGHT_CLASS,
-		SHEET_FULL_HEIGHT_CLASS,
-		VOICE_DICTATION_MODEL_LABEL
+		SHEET_FULL_HEIGHT_CLASS
 	} from '#lib/constants/index.ts';
 	import { ModelsSheetPage } from '#lib/enums/index.ts';
 	import { useLongPress } from '#lib/hooks/use-long-press.svelte.ts';
@@ -203,21 +202,15 @@
 			}
 		}
 
-		// as the desktop row's microphone: a router model that hears can be chosen to transcribe
-		// dictation (the one Automatic picked is kept so), and the chosen one can hand the choice
-		// back to Automatic
+		// as the desktop row's microphone and menu: a router model that hears can be linked to the
+		// conversation's dictation (the one Automatic picked is kept so), and the linked one hands
+		// the choice back to Automatic, giving its memory back when it was loaded for that alone
 		if (serverStore.isRouterMode && voiceStore.roleOf(model) !== null) {
-			const dictates = voiceStore.isDictationModel(model);
-			const chosen = dictates && !voiceStore.dictationIsAutomatic;
-
-			let label: string = VOICE_DICTATION_MODEL_LABEL.use;
-
-			if (chosen) label = VOICE_DICTATION_MODEL_LABEL.pickAutomatically;
-			else if (dictates) label = VOICE_DICTATION_MODEL_LABEL.keep;
+			const chosen = voiceStore.isDictationModel(model) && !voiceStore.dictationIsAutomatic;
 
 			actions.push({
 				icon: chosen ? MicOff : Mic,
-				label,
+				label: voiceStore.dictationMenuLabel(model),
 				onclick: () => {
 					if (!chosen) {
 						voiceStore.linkDictation(model);

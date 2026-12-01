@@ -8,7 +8,11 @@
  * microphone which one transcribes dictation (isDictationModel), and picks it.
  */
 
-import { SETTINGS_KEYS, VOICE_TRANSCRIPTION_MODEL_AUTO } from '#lib/constants/index.ts';
+import {
+	SETTINGS_KEYS,
+	VOICE_DICTATION_MODEL_LABEL,
+	VOICE_TRANSCRIPTION_MODEL_AUTO
+} from '#lib/constants/index.ts';
 import { VoiceInputMode, VoiceModelRole } from '#lib/enums/index.ts';
 import { serverStore } from '#lib/stores/llama-server.svelte.ts';
 // direct imports between stores, not via the barrel, to avoid circular deps
@@ -100,6 +104,20 @@ class VoiceStore {
 	/** The conversation's own model cannot hear, so another model has to transcribe for it. */
 	get dictationIsNeeded(): boolean {
 		return !this.hasAudio(modelsStore.activeModelId);
+	}
+
+	/**
+	 * What a menu offers for a model's part in dictation: to link it, keep the one Automatic
+	 * picked, or unlink the one this conversation chose. A menu item is too short to say what
+	 * unlinking frees, and the row's microphone says no more than the menu does - the confirmation
+	 * that opens first is where the memory it gives back is named.
+	 */
+	dictationMenuLabel(model: string): string {
+		if (!this.isDictationModel(model)) return VOICE_DICTATION_MODEL_LABEL.use;
+
+		return this.dictationIsAutomatic
+			? VOICE_DICTATION_MODEL_LABEL.keep
+			: VOICE_DICTATION_MODEL_LABEL.unlink;
 	}
 
 	/** Whether a model has audio input, as far as its props say. */
