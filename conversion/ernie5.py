@@ -25,8 +25,9 @@ class Ernie5_5Model(TextModel):
     The HCA layers are written as the SWA kind (head 512, K=V) and the MLA layers as the full kind
     (K = kv latent + rope = 576, V = latent 512), so both live in the DSV4 raw cache.
 
-    The MTP layer (an MLA layer past num_hidden_layers) is kept as the NextN block unless --no-mtp:
-    e_proj and h_proj become one eh_proj on [enorm(e) | hnorm(h)], and it has its own mHC head.
+    The first draft layer (model.mtp.0, an HCA layer without the compressor) is kept as the NextN block at
+    blk.{num_hidden_layers} unless --no-mtp. It takes the concatenated trunk states of target_layers as its
+    input through feature_proj, and has its own mHC head. Later draft stages and the markov head are dropped.
     """
     model_arch = gguf.MODEL_ARCH.ERNIE5_5
     supports_mtp_export = True
@@ -48,9 +49,14 @@ class Ernie5_5Model(TextModel):
 
         if self.mtp_only:
             raise ValueError("ERNIE 5.5: an MTP-only file is not supported, the NextN block goes in the main file")
-        self.block_count = self.hparams["num_hidden_layers"]
+        n_main = self.hparams["num_hidden_layers"]
+        self.block_count = n_main
         if not self.no_mtp:
-            self.block_count += self.hparams.get("num_nextn_predict_layers", 0)
+            # the official config keeps num_nextn_predict_layers at 0, key off the mapped stage 0 instead
+            if self.hparams.get("num_nextn_predict_layers", 0) > 0 or any(
+                n.startswith(f"model.layers.{n_main}.") for n in self.model_tensors
+            ):
+                self.block_count += 1
         self.tensor_map = gguf.get_tensor_name_map(self.model_arch, self.block_count)
 
         self._experts = [{} for _ in range(self.block_count)]
@@ -64,7 +70,8 @@ class Ernie5_5Model(TextModel):
                 self._f32_sources.add(name)
 
     def _is_dsa_layer(self, bid: int) -> bool:
-        return self.hparams["compress_ratios"][bid] <= 0
+        ratios = self.hparams["compress_ratios"]
+        return (ratios[bid] if bid < len(ratios) else 1) <= 0
 
     def set_vocab(self):
         tokens, toktypes, tokpre = self.get_vocab_base()
@@ -113,9 +120,14 @@ class Ernie5_5Model(TextModel):
         self.gguf_writer.add_sliding_window(hparams["sliding_window"])
         self.gguf_writer.add_attention_output_group_count(hparams["o_groups"])
         self.gguf_writer.add_attention_output_lora_rank(hparams["o_lora_rank"])
-        self.gguf_writer.add_attention_compress_ratios([max(r, 0) for r in hparams["compress_ratios"][:n_layer]])
+        ratios = [max(r, 0) for r in hparams["compress_ratios"][:n_layer]]
         if n_layer > hparams["num_hidden_layers"]:
+            # the NextN layer is an HCA layer without the compressor, plain rope, ratio 0
+            ratios += [0] * (n_layer - len(ratios))
             self.gguf_writer.add_nextn_predict_layers(n_layer - hparams["num_hidden_layers"])
+            if (targets := hparams.get("dspark_target_layer_ids")) is not None:
+                self.gguf_writer.add_target_layers(targets)
+        self.gguf_writer.add_attention_compress_ratios(ratios)
         self.gguf_writer.add_attention_compress_rope_freq_base(hparams["compress_rope_theta"])
 
         self.gguf_writer.add_indexer_head_count(hparams["index_n_heads"])
@@ -143,11 +155,25 @@ class Ernie5_5Model(TextModel):
         self.gguf_writer.add_array(gguf.Keys.LLM.LOGIT_MULTIMAX.format(arch=self.gguf_writer.arch), ranges + ts)
         logger.info(f"gguf: logit multimax ranges = {ranges}, ts = {ts}")
 
+    # the draft heads live at the model.mtp root, next to the stages
+    _MTP_HEADS = ("feature_projection", "feature_norm", "norm", "mhc_contract")
+
     @classmethod
     def filter_tensors(cls, item: tuple[str, Callable[[], Tensor]]) -> tuple[str, Callable[[], Tensor]] | None:
         name, gen = item
 
-        if (m := re.match(r"model\.layers\.(\d+)\.", name)) is not None:
+        # official checkpoint nests the draft under model.mtp.*; stage 0 becomes the NextN layer
+        if (m := re.match(r"model\.mtp\.(.+)$", name)) is not None:
+            if cls.no_mtp:
+                return None
+            if (stage := re.match(r"(\d+)\.(.+)$", m.group(1))) is not None:
+                if int(stage.group(1)) > 0:
+                    return None  # only the first draft stage goes in the file
+                name = f"model.layers.{cls.hparams_n_layer}.{stage.group(2)}"
+            elif m.group(1).split(".")[0] not in cls._MTP_HEADS:
+                return None  # the markov and confidence heads are not supported yet
+
+        elif (m := re.match(r"model\.layers\.(\d+)\.", name)) is not None:
             # the MTP layer
             if cls.no_mtp and int(m.group(1)) >= cls.hparams_n_layer:
                 return None
@@ -179,6 +205,22 @@ class Ernie5_5Model(TextModel):
         if name == "model.mhc_contract.hc_head_fn":
             # stored [in, out]
             yield self.format_tensor_name(gguf.MODEL_TENSOR.HC_HEAD_FN), data_torch.t().contiguous()
+            return
+
+        # the draft heads sit at the model.mtp root, they belong to the NextN block
+        n_main = self.hparams["num_hidden_layers"]
+        mtp_heads: dict[str, gguf.MODEL_TENSOR] = {
+            "model.mtp.feature_projection.weight": gguf.MODEL_TENSOR.NEXTN_FEATURE_PROJ,
+            "model.mtp.feature_norm.weight":       gguf.MODEL_TENSOR.NEXTN_FEATURE_NORM,
+            "model.mtp.norm.weight":               gguf.MODEL_TENSOR.NEXTN_SHARED_HEAD_NORM,
+            "model.mtp.mhc_contract.hc_head_base":  gguf.MODEL_TENSOR.NEXTN_HC_HEAD_BASE,
+            "model.mtp.mhc_contract.hc_head_scale": gguf.MODEL_TENSOR.NEXTN_HC_HEAD_SCALE,
+        }
+        if name in mtp_heads:
+            yield self.format_tensor_name(mtp_heads[name], n_main, ".weight"), data_torch
+            return
+        if name == "model.mtp.mhc_contract.hc_head_fn":
+            yield self.format_tensor_name(gguf.MODEL_TENSOR.NEXTN_HC_HEAD_FN, n_main, ".weight"), data_torch.t().contiguous()
             return
 
         assert bid is not None, name
