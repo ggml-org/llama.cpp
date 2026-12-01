@@ -10146,6 +10146,87 @@ void ggml_compute_forward_ssm_conv(
 
 // ggml_compute_forward_ssm_scan
 
+#if defined(__riscv_v)
+// one chunk of 2 rows that use the same chunk of B and C
+static inline void ggml_ssm_scan_f32_chunk2_rvv(const float * s0, float * s, const float * B, const float * C, int64_t nc, size_t vl,
+        float dA, const float * x_dt, vfloat32m4_t & sum0, vfloat32m4_t & sum1) {
+    const vfloat32m4_t vB = __riscv_vle32_v_f32m4(B, vl);
+    const vfloat32m4_t vC = __riscv_vle32_v_f32m4(C, vl);
+
+    // load both rows first: s0 and s can alias, so the compiler cannot move the second load above the first store
+    vfloat32m4_t t0 = __riscv_vle32_v_f32m4(s0,      vl);
+    vfloat32m4_t t1 = __riscv_vle32_v_f32m4(s0 + nc, vl);
+
+    t0 = __riscv_vfmacc_vf_f32m4(__riscv_vfmul_vf_f32m4(t0, dA, vl), x_dt[0], vB, vl);
+    t1 = __riscv_vfmacc_vf_f32m4(__riscv_vfmul_vf_f32m4(t1, dA, vl), x_dt[1], vB, vl);
+
+    __riscv_vse32_v_f32m4(s,      t0, vl);
+    __riscv_vse32_v_f32m4(s + nc, t1, vl);
+
+    // tail undisturbed: the last chunk can be partial
+    sum0 = __riscv_vfmacc_vv_f32m4_tu(sum0, t0, vC, vl);
+    sum1 = __riscv_vfmacc_vv_f32m4_tu(sum1, t1, vC, vl);
+}
+
+// Mamba-2 scan of the rows of one head, 2 rows per step
+// returns the number of rows done, the caller does the other rows one at a time
+static int ggml_ssm_scan_f32_rows_rvv(const float * s0, float * s, const float * x, float * y, const float * B, const float * C,
+        int64_t nc, int64_t nr, float dA, float dt_soft_plus) {
+    const vfloat32m1_t zero = __riscv_vfmv_v_f_f32m1(0.0f, 1);
+    int i1 = 0;
+
+    // nc > 0: a reduction with vl = 0 does not write its result
+    if (nc > 0 && (size_t) nc <= __riscv_vsetvlmax_e32m4()) {
+        // B and C fit in one register group: load them one time for all rows
+        const size_t vl = nc;
+        const vfloat32m4_t vB = __riscv_vle32_v_f32m4(B, vl);
+        const vfloat32m4_t vC = __riscv_vle32_v_f32m4(C, vl);
+
+        for (; i1 + 2 <= nr; i1 += 2) {
+            vfloat32m4_t t0 = __riscv_vle32_v_f32m4(s0 + (i1 + 0)*nc, vl);
+            vfloat32m4_t t1 = __riscv_vle32_v_f32m4(s0 + (i1 + 1)*nc, vl);
+
+            t0 = __riscv_vfmacc_vf_f32m4(__riscv_vfmul_vf_f32m4(t0, dA, vl), x[i1 + 0]*dt_soft_plus, vB, vl);
+            t1 = __riscv_vfmacc_vf_f32m4(__riscv_vfmul_vf_f32m4(t1, dA, vl), x[i1 + 1]*dt_soft_plus, vB, vl);
+
+            __riscv_vse32_v_f32m4(s + (i1 + 0)*nc, t0, vl);
+            __riscv_vse32_v_f32m4(s + (i1 + 1)*nc, t1, vl);
+
+            t0 = __riscv_vfmul_vv_f32m4(t0, vC, vl);
+            t1 = __riscv_vfmul_vv_f32m4(t1, vC, vl);
+
+            y[i1 + 0] = __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredusum_vs_f32m4_f32m1(t0, zero, vl));
+            y[i1 + 1] = __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredusum_vs_f32m4_f32m1(t1, zero, vl));
+        }
+        return i1;
+    }
+
+    // B and C need more registers: 2 rows share each chunk of B and C, full chunks first, then the partial chunk
+    const size_t vlmax = __riscv_vsetvlmax_e32m4();
+    const int64_t nc_full = nc - nc % (int64_t) vlmax;
+
+    for (; i1 + 2 <= nr; i1 += 2) {
+        const float x_dt[2] = { x[i1 + 0]*dt_soft_plus, x[i1 + 1]*dt_soft_plus };
+
+        vfloat32m4_t sum0 = __riscv_vfmv_v_f_f32m4(0.0f, vlmax);
+        vfloat32m4_t sum1 = sum0;
+
+        int64_t i0 = 0;
+        for (; i0 < nc_full; i0 += vlmax) {
+            ggml_ssm_scan_f32_chunk2_rvv(s0 + i1*nc + i0, s + i1*nc + i0, B + i0, C + i0, nc, vlmax, dA, x_dt, sum0, sum1);
+        }
+        if (i0 < nc) {
+            const size_t vl = __riscv_vsetvl_e32m4(nc - i0);
+            ggml_ssm_scan_f32_chunk2_rvv(s0 + i1*nc + i0, s + i1*nc + i0, B + i0, C + i0, nc, vl, dA, x_dt, sum0, sum1);
+        }
+
+        y[i1 + 0] = __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredusum_vs_f32m4_f32m1(sum0, zero, vlmax));
+        y[i1 + 1] = __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredusum_vs_f32m4_f32m1(sum1, zero, vlmax));
+    }
+    return i1;
+}
+#endif
+
 static void ggml_compute_forward_ssm_scan_f32(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
@@ -10214,8 +10295,15 @@ static void ggml_compute_forward_ssm_scan_f32(
                     const float dA = expf(dt_soft_plus * A[h]);
                     const int g = h / (nh / ng); // repeat_interleave
 
+                    int i1_start = 0;
+#if defined(__riscv_v)
+                    if (!params->use_ref) {
+                        i1_start = ggml_ssm_scan_f32_rows_rvv(s0 + h*nr*nc, s + h*nr*nc, x + h*nr, y + h*nr, B + g*nc, C + g*nc, nc, nr, dA, dt_soft_plus);
+                    }
+#endif
+
                     // dim
-                    for (int i1 = 0; i1 < nr; ++i1) {
+                    for (int i1 = i1_start; i1 < nr; ++i1) {
                         const int ii = i1 + h*nr;
                         const float x_dt = x[ii] * dt_soft_plus;
                         float sumf = 0.0f;
