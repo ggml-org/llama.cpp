@@ -19,9 +19,20 @@ The model's details are not among these actions - the row's right-click menu
 		onDictation: (model: string) => void;
 		/** Selector rows reveal the actions on hover, table rows keep them visible. */
 		revealOnHover?: boolean;
+		/** The heart, which belongs to the model rather than to one of its quants. */
+		showFavorite?: boolean;
+		/** The microphone, which links one model to the conversation's dictation. */
+		showMic?: boolean;
 	}
 
-	let { isFav, onDictation, option, revealOnHover = true }: Props = $props();
+	let {
+		isFav,
+		onDictation,
+		option,
+		revealOnHover = true,
+		showFavorite = true,
+		showMic = true
+	}: Props = $props();
 
 	// the favorite heart stays visible; the microphone and the rest come with the row's hover
 	// any router model that hears can be the one that transcribes dictation
@@ -50,7 +61,7 @@ The model's details are not among these actions - the row's right-click menu
 	onkeydown={(event) => event.stopPropagation()}
 	role="presentation"
 >
-	{#if canDictate}
+	{#if showMic && canDictate}
 		<!-- a press links a model to the conversation's dictation, or unlinks the chosen one. It is
 		     revealed with the other actions, and the row's pointer is what shows the crossed version:
 		     reading the row already tells you whose microphone this is -->
@@ -99,40 +110,42 @@ The model's details are not among these actions - the row's right-click menu
 		</span>
 	{/if}
 
-	{#if isFav}
-		<span class="flex size-5 items-center justify-center">
-			<span class="flex group-hover:hidden [@media(pointer:coarse)]:hidden">
+	{#if showFavorite}
+		{#if isFav}
+			<span class="flex size-5 items-center justify-center">
+				<span class="flex group-hover:hidden [@media(pointer:coarse)]:hidden">
+					<ActionIcon
+						class="size-icon-lg text-rose-500"
+						icon={Heart}
+						iconSize="size-icon-md"
+						onclick={() => modelsStore.toggleFavorite(option.model)}
+						tooltip="Remove from favorites"
+						tooltipAsTitle
+					/>
+				</span>
+
+				<span class="hidden group-hover:flex [@media(pointer:coarse)]:flex">
+					<ActionIcon
+						class="size-icon-lg hover:text-foreground"
+						icon={HeartOff}
+						iconSize="size-icon-md"
+						onclick={() => modelsStore.toggleFavorite(option.model)}
+						tooltip="Remove from favorites"
+						tooltipAsTitle
+					/>
+				</span>
+			</span>
+		{:else}
+			<span class={revealOnHover ? revealClass : ''}>
 				<ActionIcon
-					class="size-icon-lg text-rose-500"
+					class="size-icon-lg hover:text-foreground"
 					icon={Heart}
 					iconSize="size-icon-md"
 					onclick={() => modelsStore.toggleFavorite(option.model)}
-					tooltip="Remove from favorites"
+					tooltip="Add to favorites"
 					tooltipAsTitle
 				/>
 			</span>
-
-			<span class="hidden group-hover:flex [@media(pointer:coarse)]:flex">
-				<ActionIcon
-					class="size-icon-lg hover:text-foreground"
-					icon={HeartOff}
-					iconSize="size-icon-md"
-					onclick={() => modelsStore.toggleFavorite(option.model)}
-					tooltip="Remove from favorites"
-					tooltipAsTitle
-				/>
-			</span>
-		</span>
-	{:else}
-		<span class={revealOnHover ? revealClass : ''}>
-			<ActionIcon
-				class="size-icon-lg hover:text-foreground"
-				icon={Heart}
-				iconSize="size-icon-md"
-				onclick={() => modelsStore.toggleFavorite(option.model)}
-				tooltip="Add to favorites"
-				tooltipAsTitle
-			/>
-		</span>
+		{/if}
 	{/if}
 </div>
