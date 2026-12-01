@@ -1364,17 +1364,22 @@ static void trim_all_content(std::vector<common_chat_msg> & messages) {
     }
 }
 
-static void adjust_tool_choice_hint_target(json *& target, const json & message, const std::string & text) {
+static int tool_hint_offset(const json & message, const std::string & text) {
     if (message.at("role") == "user") {
-        if (string_ends_with(text, "</tool_response>")) {
-            target = nullptr;
+        if (string_ends_with(text, "</tool_response>") || string_starts_with(text, "JSON request ")) {
+            return -1;
+        }
+        constexpr std::string_view no_think = "/nothink";
+        if (string_ends_with(text, no_think)) {
+            return static_cast<int>(no_think.size());
         }
     } else {
         const auto system_text = trim_whitespace(text);
         if (system_text.empty() || system_text == "/think" || system_text == "/no_think" || system_text == "/nothink") {
-            target = nullptr;
+            return -1;
         }
     }
+    return 0;
 }
 
 }
@@ -1414,12 +1419,18 @@ static void append_tool_choice_hint(json & messages, const std::string & hint) {
             continue;
         }
 
-        const auto message_text = target->get<std::string>();
-        workaround::adjust_tool_choice_hint_target(target, message, message_text);
-        if (!target) {
+        auto message_text = target->get<std::string>();
+        const int offset = workaround::tool_hint_offset(message, message_text);
+        if (offset < 0) {
             continue;
         }
-        *target = message_text.empty() ? hint : message_text + "\n\n" + hint;
+        const auto insert_at = message_text.size() - static_cast<size_t>(offset);
+        std::string insertion = insert_at == 0 ? hint : "\n\n" + hint;
+        if (offset > 0) {
+            insertion += "\n\n";
+        }
+        message_text.insert(insert_at, insertion);
+        *target = std::move(message_text);
         return;
     }
 }
