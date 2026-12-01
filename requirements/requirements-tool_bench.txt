@@ -1,4 +1,4 @@
-aiohttp~=3.9.3
+aiohttp~=3.14.4
 pytest~=8.3.3
 matplotlib~=3.10.0
 numpy~=2.2.6

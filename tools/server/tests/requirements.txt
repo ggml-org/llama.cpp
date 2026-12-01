@@ -1,4 +1,4 @@
-aiohttp~=3.9.3
+aiohttp~=3.14.4
 pytest~=8.3.3
 pytest-xdist~=3.6
 filelock~=3.16
