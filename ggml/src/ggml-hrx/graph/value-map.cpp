@@ -277,6 +277,54 @@ Status ValueMap::alias_storage(ValueId target, ValueId source, bool ignore_unit_
     return status;
 }
 
+Status ValueMap::rebase_storage_views(ValueStorageId previous_storage, ValueId new_root,
+                                     int64_t offset_delta) {
+    Status status;
+    if (new_root.value < 0 || static_cast<size_t>(new_root.value) >= values_.size()) {
+        status.log("storage re-base root %d does not exist", new_root.value);
+        return status;
+    }
+    const Value & root_value = values_[static_cast<size_t>(new_root.value)];
+    if (root_value.storage == previous_storage) {
+        status.log("storage re-base root %d still names storage %d", new_root.value, previous_storage.value);
+        return status;
+    }
+    // Validate every view before mutating any: a refusal must leave the map as it was.
+    size_t re_based = 0;
+    for (const Value & value : values_) {
+        if (value.storage != previous_storage || value.id == new_root) {
+            continue;
+        }
+        if (value.kind != ValueKind::Transient) {
+            status.log("storage re-base %d is not a transient view of storage %d", value.id.value,
+                       previous_storage.value);
+            return status;
+        }
+        const int64_t shifted = static_cast<int64_t>(value.storage_offset) + offset_delta;
+        if (shifted < 0 || static_cast<uint64_t>(shifted) + value.byte_count > root_value.storage_byte_count) {
+            status.log("storage re-base %d would address [%lld, %llu) outside the %zu-byte storage of %d",
+                       value.id.value, static_cast<long long>(shifted),
+                       static_cast<unsigned long long>(value.byte_count), root_value.storage_byte_count,
+                       new_root.value);
+            return status;
+        }
+        ++re_based;
+    }
+    if (re_based == 0) {
+        return status;
+    }
+    for (Value & value : values_) {
+        if (value.storage != previous_storage || value.id == new_root) {
+            continue;
+        }
+        value.storage            = root_value.storage;
+        value.storage_root       = root_value.storage_root;
+        value.storage_offset     = static_cast<size_t>(static_cast<int64_t>(value.storage_offset) + offset_delta);
+        value.storage_byte_count = root_value.storage_byte_count;
+    }
+    return status;
+}
+
 ValueId ValueMap::storage_root(ValueId id) const {
     const Value * value = find(id);
     return value == nullptr ? ValueId() : value->storage_root;

@@ -127,6 +127,14 @@ class ValueMap {
     // source whose strides differ only there still address the same elements in the same order. The copy of such a
     // source is byte-identical to it, and the eliding match in dispatch-scheduler.cpp relies on that.
     Status alias_storage(ValueId target, ValueId source, bool ignore_unit_dim_strides = false);
+    // After alias_storage(target, source) moved |target| into |source|'s storage, every other value that still names
+    // |previous_storage| is a view of the buffer |target| described (the storage's root is |target|). A CONT that was
+    // byte-identical to its source moved no information, so the same byte offsets address the same elements inside the
+    // source's storage and those views are re-based onto it, shifted by |offset_delta| = the change in the root's
+    // offset. Without this a CONT whose output feeds a RESHAPE / VIEW / PERMUTE / TRANSPOSE cannot be elided: the view
+    // would be left on a storage nothing writes, which is why the "CONT -> RESHAPE -> CONT" chains in ZAYA decode kept
+    // their copy (engine #543). Refuses, and changes nothing, if a re-based view would not fit the new storage.
+    Status rebase_storage_views(ValueStorageId previous_storage, ValueId new_root, int64_t offset_delta);
     ValueId                           storage_root(ValueId id) const;
     bool                              same_storage(ValueId lhs, ValueId rhs) const;
 

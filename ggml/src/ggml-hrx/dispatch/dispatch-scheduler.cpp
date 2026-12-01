@@ -223,10 +223,44 @@ static bool can_elide_node(const Graph & graph, const GraphNode & node, const st
 // so a stride that differs only there still addresses the same elements; that is the case for most of ZAYA's decode
 // copies ("QK_dw-0 (view) (permuted) (cont)" is [128,1,1,10] off a wide plane stride, and the deepstack-style
 // [n,1,1,1] copies that carry a parent row stride). Copies whose addressed order really differs (a strided view's
-// true densify, e.g. the interleaved SSM conv state) are left to the strided-source kernel, and a layout view of the
-// copy's output (RESHAPE / VIEW / PERMUTE / TRANSPOSE) records its storage when the graph is imported, so re-pointing
-// the copy's value would leave that view on storage nothing writes: those chains keep their copy.
-static bool elide_identity_cont_node(Graph & graph, const GraphNode & node, const std::vector<bool> & covered_nodes) {
+// true densify, e.g. the interleaved SSM conv state) are left to the strided-source kernel, and the views a layout
+// op (RESHAPE / VIEW / PERMUTE / TRANSPOSE) recorded at import are moved with the alias rather than left behind
+// (rebase_storage_views), so a copy that feeds a view is elided too - which is the rest of the "CONT -> RESHAPE ->
+// CONT" chains in ZAYA decode. A fused registration that roots at the copy keeps it: the copy is that kernel's anchor
+// (see fused_registration_roots_at below).
+// A fused registration can take this copy as its anchor: ZAYA's CCA qk-norm matcher roots at the CONT of the
+// convolution output's query slice and reads the copy's storage as its input. Eliding the copy deletes the match and
+// splits the chain back into the dispatches the fusion exists to remove (measured on ZAYA1-8B decode: 280 fewer copies
+// but 200 more dispatches, and the fused kernel's arithmetic order is gone, so the logits move). Probe the fused
+// registrations that root at this operator and decline when one of them covers more than the copy itself. The probe
+// runs the matcher the scheduler would run next anyway, on a throwaway match/plan value, so it cannot perturb the plan.
+static bool fused_registration_roots_at(const Graph &             graph,
+                                        const GraphNode &         node,
+                                        size_t                    node_index,
+                                        const std::vector<bool> & covered_nodes,
+                                        const CommandPlan &       plan,
+                                        const DispatchRegistry &  registry,
+                                        ValueId                   next_plan_value) {
+    const std::vector<DispatchRegistration> & registrations = registry.registrations_for_root(node.op);
+    for (const DispatchRegistration & registration : registrations) {
+        if (registration.kind != DispatchMatchKind::Fused || registration.matcher == nullptr ||
+            dispatch_name_disabled(registration.name, registration.kind)) {
+            continue;
+        }
+        const DispatchMatchContext context = {
+            graph, &node, node_index, covered_nodes, plan, next_plan_value,
+        };
+        DispatchMatch probe;
+        if (registration.matcher(context, probe) && probe.covered_nodes.size() > 1) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool elide_identity_cont_node(Graph & graph, const GraphNode & node, const std::vector<bool> & covered_nodes,
+                                     size_t node_index, const CommandPlan & plan, const DispatchRegistry & registry,
+                                     ValueId next_plan_value) {
     if (node.op != GGML_OP_CONT || node.inputs.size() != 1) {
         return false;
     }
@@ -251,12 +285,32 @@ static bool elide_identity_cont_node(Graph & graph, const GraphNode & node, cons
     if (!value_is_available(graph, node.inputs[0], covered_nodes)) {
         return false;
     }
+    // A layout view of the copy records its storage when the graph is imported, so re-pointing the copy's value
+    // alone would leave that view on a storage nothing writes. The alias therefore cascades: every view of the
+    // copy's storage is re-based onto the source's, which is sound for the same reason the copy itself is
+    // byte-identical (above). A layout-op consumer that is *not* an alias of the copy (a strided window with a
+    // storage of its own, is_layout_alias_node() false) still refuses: its storage is not the copy's to move.
     for (const GraphNode * consumer : graph.index().consumers(node.output)) {
-        if (consumer != nullptr && is_layout_alias_op(consumer->op)) {
+        if (consumer != nullptr && is_layout_alias_op(consumer->op) && !is_layout_alias_node(graph, *consumer)) {
             return false;
         }
     }
-    return graph.values().alias_storage(node.output, node.inputs[0], true).success();
+    if (fused_registration_roots_at(graph, node, node_index, covered_nodes, plan, registry, next_plan_value)) {
+        return false;
+    }
+    const size_t old_offset = output->storage_offset;
+    const ValueStorageId old_storage = output->storage;
+    if (!graph.values().alias_storage(node.output, node.inputs[0], true).success()) {
+        return false;
+    }
+    const Value * moved = graph.values().find(node.output);
+    if (moved == nullptr) {
+        return false;
+    }
+    return graph.values()
+        .rebase_storage_views(old_storage, node.output,
+                              static_cast<int64_t>(moved->storage_offset) - static_cast<int64_t>(old_offset))
+        .success();
 }
 
 static bool apply_value_aliases(Graph & graph, const DispatchMatch & match, Status & status) {
@@ -327,7 +381,9 @@ bool DispatchScheduler::schedule_graph(Graph &                       graph,
             covered_nodes[i] = true;
             continue;
         }
-        if (elide_identity_cont_node(graph, *node, covered_nodes)) {
+        if (elide_identity_cont_node(graph, *node, covered_nodes, i, plan_, *registry,
+                                     ValueId(static_cast<int32_t>(graph.values().size() + plan_.transients.size() +
+                                                                  plan_.completion_counter_requests.size())))) {
             covered_nodes[i] = true;
             continue;
         }
