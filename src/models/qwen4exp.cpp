@@ -1482,7 +1482,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
     ggml_tensor * w = model.layers[il].ple_conv1d;
 
     ggml_tensor * padded2 = ggml_reshape_3d(ctx0, padded, padded->ne[0], 1, hc_dim * n_seqs);
-    ggml_tensor * kshape = ggml_view_2d(ctx0, w, kern, 1, w->nb[1], 0);
+    ggml_tensor * kshape = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, kern, 1);
     ggml_tensor * im = ggml_im2col(ctx0, kshape, padded2, 1, 0, 0, 0, dil, 0, false, GGML_TYPE_F32);
     ggml_tensor * x = ggml_reshape_4d(ctx0, im, kern, n_seq_tokens, hc_dim, n_seqs);
     ggml_tensor * y = ggml_mul_mat(ctx0, w, x);
