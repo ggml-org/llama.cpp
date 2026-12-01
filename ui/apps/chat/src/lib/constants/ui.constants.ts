@@ -105,7 +105,7 @@ export const PROCESSING_INFO_TIMEOUT = 2000;
  * Statistics units labels
  */
 export const STATS_UNITS = {
-	TOKENS_PER_SECOND: 't/s'
+	TOKENS_PER_SECOND: 'tk/s'
 } as const;
 
 export const DEFAULT_MOBILE_BREAKPOINT = 768;

@@ -72,10 +72,12 @@ export const ICON_CLASS_XS = 'size-icon-xs';
 export const MODEL_TRIGGER_CLEAR_CLASS = 'bg-transparent backdrop-blur-none';
 
 /**
- * The content of any model selector's trigger button, pulled in by 4px: the chips a model id ends
- * with (params, quantization, a draft) are 16px tall in a 24px button, which already leaves them
- * 4px above and below, and the button's own 8px of padding makes that edge look wrong. Every
- * trigger takes it — the desktop dropdown under the chat form and beside an assistant message, the
- * phone's button, and the lone model's own button — so the rule holds wherever a model is named.
+ * The content of any model selector's trigger button, pulled in by 4px where a model id ends with
+ * its chips (params, quantization, a draft): those are 16px tall in a 24px button, which already
+ * leaves them 4px above and below, and the button's own 8px of padding makes that edge look wrong.
+ * Where the id is a name alone nothing sticks out at the edge, so nothing is pulled in — the pull
+ * follows the badges the id actually renders, on the badge group's own slot. Every trigger takes
+ * it — the desktop dropdown under the chat form and beside an assistant message, the phone's
+ * button, and the lone model's own button — so the rule holds wherever a model is named.
  */
-export const MODEL_TRIGGER_CONTENT_CLASS = '-mr-1';
+export const MODEL_TRIGGER_CONTENT_CLASS = 'has-[[data-slot=model-id-badges]]:-mr-1';

@@ -129,6 +129,7 @@
 			class="inline-flex min-w-0 items-center gap-1 overflow-hidden {wrap
 				? 'flex-wrap'
 				: 'shrink-0'}"
+			data-slot="model-id-badges"
 		>
 			{#if sidecar}
 				<span class={MODEL_VARIANT_BADGE_CLASS} title={`${sidecar.toUpperCase()} draft model`}>

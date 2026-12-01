@@ -108,14 +108,21 @@ describe('context gauge summary', () => {
 		restore = null;
 	});
 
-	it('reads the window it spent and the speed it averaged', async () => {
+	it('sums up the run’s speed among the details, not in the window line', async () => {
 		seed(6000);
 
 		const screen = render(ContextGaugePanel);
 
 		await expect
-			.poll(() => /\d+\.\d\s+t\/s/.test((screen.container.textContent ?? '').replace(/\s+/g, ' ')))
+			.poll(() => /\d+\.\d\s+tk\/s/.test((screen.container.textContent ?? '').replace(/\s+/g, ' ')))
 			.toBe(true);
+
+		// the window's own line stays a window: the label and used over available, nothing else
+		const windowLine = [...screen.container.querySelectorAll('div')]
+			.filter((d) => (d.textContent ?? '').startsWith('Context'))
+			.at(-1);
+
+		expect(windowLine?.textContent).not.toContain('tk/s');
 	});
 
 	it('paints its numbers in the panel’s ink while the window has room', async () => {

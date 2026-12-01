@@ -12,7 +12,7 @@
 		ModelVoiceRole
 	} from '#lib/components/app/index.ts';
 	import { MODEL_LOAD_ICONS, SETTINGS_KEYS } from '#lib/constants/index.ts';
-	import { ServerModelStatus } from '#lib/enums/index.ts';
+	import { ServerModelStatus, VoiceModelRole } from '#lib/enums/index.ts';
 	import {
 		modelsStore,
 		serverStore,
@@ -57,6 +57,9 @@
 	let loadPercent = $derived(Math.round(modelLoadFraction(loadProgress) * 100));
 	let loadTitle = $derived(modelLoadProgressText(loadProgress));
 	let modalities = $derived(option.modalities);
+	// the part this model plays in voice input: a model whose part is listening is marked at the
+	// head of its row, between its avatar and its name, rather than by a pill after the name
+	let voiceRole = $derived(voiceStore.roleOf(option.model));
 	let showCapabilities = $derived(
 		settingsStore.config[SETTINGS_KEYS.SHOW_MODEL_CAPABILITIES_IN_SELECTOR] ?? false
 	);
@@ -122,7 +125,7 @@
 			onclick: () => modelsStore.toggleFavorite(option.model)
 		});
 
-		if (serverStore.isRouterMode && voiceStore.roleOf(option.model) !== null) {
+		if (serverStore.isRouterMode && voiceRole !== null) {
 			list.push({
 				icon: dictationChosen ? MicOff : Mic,
 				label: voiceStore.dictationMenuLabel(option.model),
@@ -171,8 +174,14 @@
 	>
 		<ModelAvatar {option} size="size-5 max-md:size-7" />
 
-		<!-- the voice role says what kind of model this is, which is what the badges beside the name
-	     say: it rides with them, where a wide name cannot push it down to the row's actions -->
+		<!-- a model that listens for the microphone is marked ahead of its name: what it is for leads
+		     the row, instead of a pill competing with the quant and draft chips behind the name -->
+		{#if voiceRole === VoiceModelRole.TRANSCRIPTION}
+			<ModelVoiceRole model={option.model} placement="leading" />
+		{/if}
+
+		<!-- any other voice role says what kind of model this is, which is what the badges beside the
+		     name say: it rides with them, where a wide name cannot push it down to the row's actions -->
 		<span class="flex min-w-0 flex-1 items-center gap-1.5">
 			<ModelId
 				aliases={option.aliases}
@@ -187,7 +196,9 @@
 				title={option.model}
 			/>
 
-			<ModelVoiceRole model={option.model} />
+			{#if voiceRole && voiceRole !== VoiceModelRole.TRANSCRIPTION}
+				<ModelVoiceRole model={option.model} />
+			{/if}
 		</span>
 
 		{#if showCapabilities}

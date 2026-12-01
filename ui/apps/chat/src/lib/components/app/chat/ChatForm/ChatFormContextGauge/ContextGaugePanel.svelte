@@ -5,7 +5,6 @@
 	import { gaugePopupClose } from './gauge-popup.svelte';
 	import { Button } from '@ggml-org/llama-ui/ui/button';
 	import { FoldVertical, Loader2 } from '@lucide/svelte';
-	import { STATS_UNITS } from '#lib/constants/index.ts';
 	import { useContextGauge } from '#lib/hooks/use-context-gauge.svelte.ts';
 	import { agenticStore, chatStore, conversationsStore } from '#lib/stores/index.ts';
 	import { formatParameters } from '#lib/utils/formatters.ts';
@@ -57,16 +56,6 @@
 		{formatParameters(gauge.contextUsed)}
 		/ {gauge.contextTotal !== null ? formatParameters(gauge.contextTotal) : '-'}
 	</span>
-
-	<!-- the speed the conversation has averaged so far, next to the window it spent -->
-	{#if gauge.averageTokensPerSecond !== null}
-		<span class="text-muted-foreground">·</span>
-
-		<span class="font-mono text-muted-foreground">
-			{gauge.averageTokensPerSecond.toFixed(1)}
-			{STATS_UNITS.TOKENS_PER_SECOND}
-		</span>
-	{/if}
 {/snippet}
 
 {#snippet compactAction()}
@@ -125,6 +114,7 @@
 
 	{#if gauge.hasAnyUsage}
 		<ContextGaugeDetails
+			averageDecodeSpeed={gauge.averageTokensPerSecond}
 			cumulativeCacheTotal={gauge.cumulativeCacheTotal}
 			cumulativeOutput={gauge.cumulativeOutput}
 			cumulativeRead={gauge.cumulativeRead}
