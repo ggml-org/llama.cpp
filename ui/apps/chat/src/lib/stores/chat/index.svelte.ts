@@ -1018,10 +1018,7 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 
 		const convId = assistantMessage.convId;
 
-		// Tracks the last message created in this flow. Used as the parent for the next
-		// turn's assistant message so createAssistantMessage does not have to read
-		// conversationsStore.activeMessages, which may belong to a different conversation
-		// after the user navigates while the loop is still running.
+		// Keep new tool results and assistant turns on one branch, even if the user switches chats.
 		let lastCreatedInFlow = currentMessageId;
 
 		// freeze the POST identity from t0 so a stop cancels with the exact session key,
@@ -1123,7 +1120,7 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 						toolCwd,
 						type: MessageType.TEXT
 					},
-					currentMessageId
+					lastCreatedInFlow
 				);
 
 				// mirror into the active store and move the node pointer only when this
