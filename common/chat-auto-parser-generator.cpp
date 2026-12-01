@@ -29,43 +29,68 @@ common_chat_params peg_generator::generate_parser(const common_chat_template &  
     return generate_parser(tmpl, inputs, autoparser);
 }
 
-common_chat_params peg_generator::generate_parser(const common_chat_template &    tmpl,
-                                                  const struct generation_params & inputs,
-                                                  const autoparser &              autoparser) {
+static void append_tool_choice_hint(const common_chat_template & tmpl, generation_params & inputs) {
     const auto & hint = inputs.tool_choice.prompt_hint;
-    auto message_index = inputs.add_generation_prompt && !hint.empty() ? inputs.messages.size() : 0;
+    auto message_index = inputs.messages.size();
     while (message_index > 0) {
-        const auto & role = inputs.messages.at(message_index - 1).at("role");
-        if (role == "user" || role == "system") {
-            break;
-        }
         --message_index;
-    }
-
-    std::optional<generation_params> hinted_inputs;
-    if (message_index > 0) {
-        auto & message = hinted_inputs.emplace(inputs).messages.at(message_index - 1);
+        auto & message = inputs.messages.at(message_index);
+        const auto & role = message.at("role");
+        const bool is_user = role == "user";
+        if (!is_user && role != "system") {
+            continue;
+        }
         auto & content = message.at("content");
-        auto * text = &content;
+        if (!content.is_string() && !content.is_array()) {
+            if (is_user) {
+                return;
+            }
+            continue;
+        }
+
+        if (is_user && content.is_string() && string_starts_with(content.get<std::string>(), "<tool_response>")) {
+            continue;
+        }
+
+        auto * target = &content;
         if (content.is_array()) {
-            if (message.at("role") == "user") {
-                text = !content.empty() && content.back().at("type") == "text" ? &content.back().at("text") : nullptr;
+            if (is_user) {
+                target = !content.empty() && content.back().at("type") == "text" ? &content.back().at("text") : nullptr;
             } else {
                 const auto first_text = std::find_if(content.begin(), content.end(), [](const json & part) {
                     return part.at("type") == "text";
                 });
-                text = first_text != content.end() ? &first_text.value().at("text") : nullptr;
+                target = first_text != content.end() ? &first_text.value().at("text") : nullptr;
             }
         }
-        if (text) {
-            const auto message_text = text->get<std::string>();
-            *text = message_text.empty() ? hint : message_text + "\n\n" + hint;
+        if (!is_user) {
+            const auto system_text = target ? trim_whitespace(target->get<std::string>()) : std::string();
+            if (system_text.empty() || system_text == "/think" || system_text == "/no_think" || system_text == "/nothink") {
+                continue;
+            }
+        }
+        if (target) {
+            const auto message_text = target->get<std::string>();
+            if (is_user && string_ends_with(message_text, "/nothink") && tmpl.source().find("/nothink") != std::string::npos) {
+                return;
+            }
+            *target = message_text.empty() ? hint : message_text + "\n\n" + hint;
         } else {
             content.push_back({{"type", "text"}, {"text", hint}});
         }
+        return;
     }
+}
 
+common_chat_params peg_generator::generate_parser(const common_chat_template &    tmpl,
+                                                  const struct generation_params & inputs,
+                                                  const autoparser &              autoparser) {
+    std::optional<generation_params> hinted_inputs;
+    if (inputs.add_generation_prompt && !inputs.tool_choice.prompt_hint.empty()) {
+        append_tool_choice_hint(tmpl, hinted_inputs.emplace(inputs));
+    }
     const auto & render_inputs = hinted_inputs ? *hinted_inputs : inputs;
+
     // Create the result structure
     common_chat_params data;
     data.prompt            = common_chat_template_direct_apply(tmpl, render_inputs);
