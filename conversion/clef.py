@@ -178,4 +178,11 @@ class ClefOmniModel(_ClefHeadMixin, Qwen3OmniMoeTextModel):
 
 @ModelBase.register("ClefOmniModel")
 class ClefOmniMmprojModel(Qwen3OmniMmprojModel):
-    pass
+    # IMAGE_SIZE of joint_schema_model.py, the image budget is set there and not in the processor config
+    _IMAGE_MIN_PIXELS = 65_536
+    _IMAGE_MAX_PIXELS = 1_048_576
+
+    def set_gguf_parameters(self):
+        super().set_gguf_parameters()
+        self.gguf_writer.add_vision_min_pixels(self._IMAGE_MIN_PIXELS)
+        self.gguf_writer.add_vision_max_pixels(self._IMAGE_MAX_PIXELS)
