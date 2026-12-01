@@ -3,25 +3,27 @@
  * Handles PDF text extraction and image conversion in the browser
  */
 
+import { PDF_RENDERING } from '#lib/constants/index.ts';
 import { MimeTypeApplication, MimeTypeImage } from '#lib/enums/index.ts';
+import { clampPdfDpi, pdfDpiToScale } from '#lib/utils/pdf-dpi.ts';
 import { browser } from '$app/env';
-import * as pdfjs from 'pdfjs-dist';
+import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 
 type TextContent = {
 	items: Array<{ str: string }>;
 };
 
-if (browser) {
-	// Import worker as text and create blob URL for inline bundling
-	import('pdfjs-dist/build/pdf.worker.min.mjs?raw')
-		.then((workerModule) => {
-			const workerBlob = new Blob([workerModule.default], { type: 'application/javascript' });
+let pdfjsModule: Promise<typeof import('pdfjs-dist')> | undefined;
 
-			pdfjs.GlobalWorkerOptions.workerSrc = URL.createObjectURL(workerBlob);
-		})
-		.catch(() => {
-			console.warn('Failed to load PDF.js worker, PDF processing may not work');
-		});
+// pdf.js and its worker are files of their own, so the app loads them only when it opens a PDF
+function loadPdfjs(): Promise<typeof import('pdfjs-dist')> {
+	pdfjsModule ??= import('pdfjs-dist').then((pdfjs) => {
+		pdfjs.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
+
+		return pdfjs;
+	});
+
+	return pdfjsModule;
 }
 
 /**
@@ -58,7 +60,7 @@ export async function convertPDFToText(file: File): Promise<string> {
 	}
 
 	try {
-		const buffer = await getFileAsBuffer(file);
+		const [pdfjs, buffer] = await Promise.all([loadPdfjs(), getFileAsBuffer(file)]);
 		const pdf = await pdfjs.getDocument({ data: buffer }).promise;
 		const numPages = pdf.numPages;
 		const textContentPromises: Promise<TextContent>[] = [];
@@ -87,18 +89,22 @@ export async function convertPDFToText(file: File): Promise<string> {
 /**
  * Convert PDF pages to PNG images as data URLs
  * @param file - The PDF file to convert
- * @param scale - Rendering scale factor (default: 1.5)
+ * @param dpi - Rendering DPI (default: 108, the scale the app shipped with)
  * @returns Promise resolving to array of PNG data URLs
  */
-export async function convertPDFToImage(file: File, scale: number = 1.5): Promise<string[]> {
+export async function convertPDFToImage(
+	file: File,
+	dpi: number = PDF_RENDERING.DEFAULT_DPI
+): Promise<string[]> {
 	if (!browser) {
 		throw new Error('PDF processing is only available in the browser');
 	}
 
 	try {
-		const buffer = await getFileAsBuffer(file);
+		const [pdfjs, buffer] = await Promise.all([loadPdfjs(), getFileAsBuffer(file)]);
 		const doc = await pdfjs.getDocument({ data: buffer }).promise;
 		const pages: Promise<string>[] = [];
+		const scale = pdfDpiToScale(clampPdfDpi(dpi));
 
 		for (let i = 1; i <= doc.numPages; i++) {
 			const page = await doc.getPage(i);

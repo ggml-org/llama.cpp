@@ -883,7 +883,7 @@ const func_builtins & value_string_t::get_builtins() const {
             if (count > 0) {
                 throw not_implemented_exception("String replace with count argument not implemented");
             }
-            if (old_str != new_str) {
+            if (count != 0 && old_str != new_str) {
                 size_t pos = 0;
                 if (old_str.empty()) {
                     std::string new_res;
@@ -1569,6 +1569,12 @@ const func_builtins & value_undefined_t::get_builtins() const {
         {"wordcount", empty_value_fn<value_int>},
     };
     return builtins;
+}
+
+const func_builtins & value_func_t::get_builtins() const {
+    // no attributes, so func.foo and func['foo'] are undefined
+    static const func_builtins no_builtins = {};
+    return no_builtins;
 }
 
 
