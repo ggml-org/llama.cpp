@@ -1999,6 +1999,7 @@ private:
             info.is_text_only = slot.prompt.tokens.n_media() == 0;
             info.audio_wait = slot.audio_wait;
             info.preempt_epoch = slot.preempt_epoch;
+            info.n_preempt_tokens = (int32_t) slot.preempt_tokens.size();
 
             res.push_back(info);
         }
@@ -4064,6 +4065,14 @@ private:
                 slot.state = slot.preempt_state;
                 slot.preempt_tokens.clear();
                 slot.prompt.checkpoints = std::move(slot.preempt_checkpoints);
+
+                // to prevent starvation, requests that waited while a request was paused can start again, one for each idle slot
+                // select() defers them again if a request is still paused
+                for (const auto & other : slots) {
+                    if (!other.is_processing()) {
+                        queue_tasks.pop_deferred_task(other.id);
+                    }
+                }
             }
         });
 
@@ -4317,7 +4326,7 @@ private:
 
                 // paused because the KV cache was full: recompute the tokens it had, then go on where it was
                 if (slot.state == SLOT_STATE_PREEMPTED) {
-                    if (!slot_sched.can_resume(get_slot_infos(), slot.id, n_slot_release)) {
+                    if (!slot_sched.can_resume(get_slot_infos(), slot.id, n_slot_release, (int32_t) llama_n_ctx(ctx_tgt))) {
                         return;
                     }
 

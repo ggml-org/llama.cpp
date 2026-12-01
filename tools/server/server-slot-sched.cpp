@@ -953,6 +953,13 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
 
     bool update_cache = false;
 
+    // a new request would take the cells that a paused request needs to resume, so it waits
+    for (const auto & slot : slots) {
+        if (slot.is_paused) {
+            return {};
+        }
+    }
+
     // if a specific slot is requested, use it (still goes through cache update logic below)
     if (task.id_slot != -1 && !slots.empty()) {
         // note: allow id_slot to be out of bounds (wrap around)
@@ -1221,7 +1228,7 @@ int server_slot_sched::select_preempt_victim(const std::vector<server_slot_info>
     return victim->id;
 }
 
-bool server_slot_sched::can_resume(const std::vector<server_slot_info> & slots, int id_slot, uint64_t n_release) const {
+bool server_slot_sched::can_resume(const std::vector<server_slot_info> & slots, int id_slot, uint64_t n_release, int32_t n_ctx) const {
     const server_slot_info * slot = nullptr;
     for (const auto & other : slots) {
         if (other.id == id_slot) {
@@ -1232,11 +1239,25 @@ bool server_slot_sched::can_resume(const std::vector<server_slot_info> & slots, 
 
     GGML_ASSERT(slot);
 
-    if (slot->prompt->n_tokens() > 0 || slot->preempt_epoch != n_release) {
-        return true; // recompute under way, or something was released
+    if (slot->prompt->n_tokens() > 0) {
+        return true; // recompute under way
     }
 
-    return !std::any_of(slots.begin(), slots.end(), [&](const server_slot_info & other) {
-        return other.id != slot->id && can_release_cells(other);
-    });
+    // tokens held by the running requests, each one also needs a cell for its next token
+    // a request that recomputes is going to hold all of its tokens again
+    int64_t n_others = 0;
+
+    for (const auto & other : slots) {
+        if (other.id != slot->id && can_release_cells(other)) {
+            n_others += (other.is_paused ? other.n_preempt_tokens : other.prompt->n_tokens()) + 1;
+        }
+    }
+
+    if (n_others == 0) {
+        return true;
+    }
+
+    // the recompute would fill the cache and pause a request again, which wastes the work
+    return slot->preempt_epoch != n_release &&
+           n_others + (int64_t) slot->n_preempt_tokens + 1 <= (int64_t) n_ctx;
 }

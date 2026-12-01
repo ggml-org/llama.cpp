@@ -1810,6 +1810,38 @@ static void test_responses_time_limit(testing & t) {
     t.assert_true("SSE matching reason", streamed.at("incomplete_details") == response.at("incomplete_details"));
 }
 
+static void test_server_slot_sched_paused(testing & t) {
+    server_prompt prompt;
+    server_slot_sched sched;
+
+    // slot 0 is idle, slot 1 runs a request, slot 2 runs a request that can be paused
+    std::vector<server_slot_info> slots(3);
+    for (int i = 0; i < 3; i++) {
+        slots[i].id = i;
+        slots[i].prompt = &prompt;
+        slots[i].is_processing = i > 0;
+    }
+
+    server_task task(SERVER_TASK_TYPE_COMPLETION);
+
+    t.test("idle slot", [&](testing & t) {
+        t.assert_equal("a new request takes the idle slot", 0, sched.select(slots, task, {}, nullptr).id_slot);
+    });
+
+    // a new request would take the cells that the paused request needs to resume
+    t.test("paused request", [&](testing & t) {
+        slots[2].is_paused = true;
+        t.assert_equal("a new request waits", -1, sched.select(slots, task, {}, nullptr).id_slot);
+
+        task.id_slot = 0;
+        t.assert_equal("a new request for a given slot waits", -1, sched.select(slots, task, {}, nullptr).id_slot);
+        task.id_slot = -1;
+
+        slots[2].is_paused = false;
+        t.assert_equal("the request resumed, a new request takes the idle slot", 0, sched.select(slots, task, {}, nullptr).id_slot);
+    });
+}
+
 int main(int argc, char ** argv) {
     testing t;
 
@@ -1830,6 +1862,7 @@ int main(int argc, char ** argv) {
     t.test("json_helpers",                    test_json_helpers);
     t.test("lora_helpers",                    test_lora_helpers);
     t.test("server_prompt_reuse",             test_server_prompt_reuse);
+    t.test("server_slot_sched_paused",        test_server_slot_sched_paused);
     t.test("server_pipe",                     test_server_pipe);
     t.test("server_response_terminate",       test_server_response_terminate);
     t.test("decision_escape",                 test_decision_escape);
