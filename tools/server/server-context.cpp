@@ -1863,6 +1863,7 @@ private:
             info.is_text_only = !slot.is_processing() || slot.prompt.tokens.get_text_tokens().size() == slot.prompt.tokens.size();
             info.audio_wait = slot.audio_wait;
             info.preempt_epoch = slot.preempt_epoch;
+            info.n_preempt_tokens = (int32_t) slot.preempt_tokens.size();
 
             res.push_back(info);
         }
@@ -4045,7 +4046,7 @@ private:
 
                 // paused because the KV cache was full: recompute the tokens it had, then go on where it was
                 if (slot.state == SLOT_STATE_PREEMPTED) {
-                    if (!slot_sched.can_resume(get_slot_infos(), slot.id, n_slot_release)) {
+                    if (!slot_sched.can_resume(get_slot_infos(), slot.id, n_slot_release, (int32_t) llama_n_ctx(ctx_tgt))) {
                         return;
                     }
 
