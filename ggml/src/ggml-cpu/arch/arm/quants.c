@@ -2698,14 +2698,13 @@ void ggml_vec_dot_q4_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const voi
                             acc_sumif2 = svmla_s32_x(pg128_all, acc_sumif2, svscales, sumi2);
                             q4_0 += 32; q4_1 += 32; q8_0 += 64; q8_1 += 64;
                         }
-                        sumf1 = svmla_f32_x(pg128_all,
-                                svmla_f32_x(pg128_all,
-                                    sumf1,
-                                    svcvt_f32_x(pg128_all,
-                                        svadd_s32_x(pg128_all, acc_sumif1, acc_sumif2)),
-                                    svsuper_block_scales),
-                                svdmins,
-                                svcvt_f32_s32_x(pg128_all, svsumfs_tmp));
+                        // separate mul + add (not svmla) to round like the NEON path's vmlsq/vmlaq
+                        sumf1 = svadd_f32_x(pg128_all, sumf1,
+                                svmul_f32_x(pg128_all, svdmins, svcvt_f32_s32_x(pg128_all, svsumfs_tmp)));
+                        sumf1 = svadd_f32_x(pg128_all, sumf1,
+                                svmul_f32_x(pg128_all,
+                                    svcvt_f32_x(pg128_all, svadd_s32_x(pg128_all, acc_sumif1, acc_sumif2)),
+                                    svsuper_block_scales));
                     }  //end of for nb
                 } // end of case 128
                 break;
