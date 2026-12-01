@@ -4909,7 +4909,7 @@ private:
             // A smaller batch splits the drafts of a slot, which is not supported, so with speculative decoding
             // a request is paused at the first failure
             // TODO: should a request be paused before n_batch is halved down to 1?
-            if (ret == 1 && params_base.kv_unified && (n_batch == 1 || spec)) {
+            if (ret == 1 && params_base.kv_preempt && params_base.kv_unified && (n_batch == 1 || spec)) {
                 // idle slots keep their cells until the next task, free them before pausing a running request
                 if (try_clear_idle_slots() || preempt_slot(off)) {
                     return false; // retry, cells were freed

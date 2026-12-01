@@ -48,6 +48,15 @@ def stream_completion(n_predict):
     return chunks
 
 
+# negative control: without preemption the pool is aborted as a whole
+def test_kv_preempt_off_fails():
+    server.no_kv_preempt = True
+    server.start()
+    results = run_completions([70, 70, 70, 70])
+    assert any(res.status_code != 200 for res in results)
+    assert get_preempt_metrics() == {"kv_preemptions_total": 0, "kv_preempted_tokens_total": 0}
+
+
 @pytest.mark.parametrize(
     "n_predict_vals,expect_preempt",
     [
