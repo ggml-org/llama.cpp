@@ -929,6 +929,8 @@ enum llm_tensor {
     LLM_TENSOR_NEXTN_HC_HEAD_FN,   // ernie5_5: the MTP block's own mHC head
     LLM_TENSOR_NEXTN_HC_HEAD_BASE,
     LLM_TENSOR_NEXTN_HC_HEAD_SCALE,
+    LLM_TENSOR_NEXTN_FEATURE_PROJ, // ernie5_5: projects the concatenated trunk layer states to the MTP input
+    LLM_TENSOR_NEXTN_FEATURE_NORM,
     LLM_TENSOR_MASKED_EMBD_CENTROIDS,
     LLM_TENSOR_MASKED_EMBD_ORDERING,
     LLM_TENSOR_HRM_Z_L_INIT,

@@ -2053,6 +2053,19 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         llama_set_embeddings_nextn(ctx_tgt, true, /*masked*/ is_mem_shared);
         llama_set_embeddings_nextn(ctx_dft, true, /*masked*/ true);
 
+        // feature-fused MTP drafts read the target layers' hidden states instead of the pre-head residual
+        const int32_t * tgt_layer_ids = llama_model_target_layer_ids(llama_get_model(ctx_tgt));
+        const uint32_t  tgt_layer_ids_n = llama_model_target_layer_ids_n(llama_get_model(ctx_tgt));
+
+        if (tgt_layer_ids_n > 0) {
+            const uint32_t n_layer_tgt = llama_model_n_layer(llama_get_model(ctx_tgt));
+
+            for (uint32_t k = 0; k < tgt_layer_ids_n; ++k) {
+                GGML_ASSERT(tgt_layer_ids[k] >= 0 && (uint32_t) tgt_layer_ids[k] < n_layer_tgt && "MTP target layer id out of range");
+                llama_set_embeddings_layer_inp(ctx_tgt, (uint32_t) tgt_layer_ids[k], true);
+            }
+        }
+
         if (chain_heads) {
             this->params.n_max = std::min(this->params.n_max, n_mtp_layers);
 
