@@ -12164,7 +12164,8 @@ inline bool use_adreno_kernels(const ggml_backend_opencl_context *backend_ctx, c
     int64_t threshold_ne0 = 512;
     int64_t threshold_ne1 = 512;
     if (!backend_ctx->adreno_cl_compiler_version.newer_than_or_same(E031, 38, 11, 0) &&
-         backend_ctx->adreno_cl_compiler_version.type != DX) {
+         backend_ctx->adreno_cl_compiler_version.type != DX &&
+         backend_ctx->adreno_cl_compiler_version.type != E17) {
         threshold_ne0 = 128;
         threshold_ne1 = 128;
     }
@@ -22598,9 +22599,6 @@ static bool ggml_cl_flash_attn_reconstruct_aos(
     }
 
     // For views, SoA extra is on view_src (view->extra is pre-SoA).
-    // Noshuffle layout only applies to 2D weights, as determined by `use_adreno_kernels`,
-    // where ne2 == 1 and ne3 == 1 -- these are never FA inputs.
-    // Therefore, we use `restore_block_qk_0` kernels, not `restore_block_qk_0_noshuffle`.
     const ggml_tensor * soa_src = tensor->view_src ? tensor->view_src : tensor;
     cl_mem extra_q = NULL;
     cl_mem extra_d = NULL;
@@ -22622,17 +22620,61 @@ static bool ggml_cl_flash_attn_reconstruct_aos(
     temp.data = clCreateBuffer(backend_ctx->context, CL_MEM_READ_WRITE, parent_nbytes, NULL, &err);
     CL_CHECK(err);
 
-    cl_kernel kernel = is_q8_0 ? backend_ctx->kernel_restore_block_q8_0
-                               : backend_ctx->kernel_restore_block_q4_0;
-    CL_CHECK(clSetKernelArg(kernel, 0, sizeof(cl_mem), &extra_q));
-    CL_CHECK(clSetKernelArg(kernel, 1, sizeof(cl_mem), &extra_d));
-    CL_CHECK(clSetKernelArg(kernel, 2, sizeof(cl_mem), &temp.data));
-
-    const size_t n_blocks = (size_t) ggml_nelements(soa_src) / ggml_blck_size(soa_src->type);
-    size_t global_work_size[] = { n_blocks, 1, 1 };
-    size_t local_work_size[]  = { 1, 1, 1 };
-    CL_CHECK(clEnqueueNDRangeKernel(backend_ctx->queue, kernel, 3, NULL,
-                                    global_work_size, local_work_size, 0, NULL, NULL));
+#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
+    if (is_q8_0 && enable_adreno_trans_weight(backend_ctx, soa_src)) {
+        cl_kernel kernel = backend_ctx->kernel_restore_block_q8_0_trans;
+        int ne00 = (int) soa_src->ne[0];
+        int ne01 = (int) soa_src->ne[1];
+        CL_CHECK(clSetKernelArg(kernel, 0, sizeof(cl_mem), &extra_q));
+        CL_CHECK(clSetKernelArg(kernel, 1, sizeof(cl_mem), &extra_d));
+        CL_CHECK(clSetKernelArg(kernel, 2, sizeof(cl_mem), &temp.data));
+        CL_CHECK(clSetKernelArg(kernel, 3, sizeof(cl_int), &ne00));
+        CL_CHECK(clSetKernelArg(kernel, 4, sizeof(cl_int), &ne01));
+        size_t global_work_size[] = { (size_t)(((ne01 + 63) / 64) * 64), 1, 1 };
+        size_t local_work_size[]  = { 64, 1, 1 };
+        CL_CHECK(clEnqueueNDRangeKernel(backend_ctx->queue, kernel, 3, NULL,
+                                        global_work_size, local_work_size, 0, NULL, NULL));
+    } else if (is_q4_0 && use_adreno_kernels(backend_ctx, soa_src)) {
+        int ne00 = (int) soa_src->ne[0];
+        int ne01 = (int) soa_src->ne[1];
+        size_t size_q = (size_t) ggml_nelements(soa_src) / ggml_blck_size(soa_src->type) * (ggml_blck_size(soa_src->type) / 2);
+        size_t size_d = (size_t) ggml_nelements(soa_src) / ggml_blck_size(soa_src->type) * sizeof(ggml_fp16_t);
+        ggml_cl_buffer buf_trans_q;
+        ggml_cl_buffer buf_trans_d;
+        buf_trans_q.allocate(backend_ctx->context, size_q);
+        buf_trans_d.allocate(backend_ctx->context, size_d);
+        if (use_q4_0_bin_kernels(backend_ctx, soa_src)) {
+            transpose_2d_as_32b(backend_ctx, extra_q, buf_trans_q.buffer, size_q, ne01, ne00 / 8);
+        } else {
+            transpose_2d_as_16b(backend_ctx, extra_q, buf_trans_q.buffer, size_q, ne01, ne00 / 4);
+        }
+        transpose_2d_as_16b(backend_ctx, extra_d, buf_trans_d.buffer, size_d, ne01, ne00 / 32);
+        cl_uchar mask_0F = 0x0F, mask_F0 = 0xF0;
+        cl_kernel kernel = backend_ctx->kernel_restore_block_q4_0_noshuffle;
+        CL_CHECK(clSetKernelArg(kernel, 0, sizeof(cl_mem),   &buf_trans_q.buffer));
+        CL_CHECK(clSetKernelArg(kernel, 1, sizeof(cl_mem),   &buf_trans_d.buffer));
+        CL_CHECK(clSetKernelArg(kernel, 2, sizeof(cl_mem),   &temp.data));
+        CL_CHECK(clSetKernelArg(kernel, 3, sizeof(cl_uchar), &mask_0F));
+        CL_CHECK(clSetKernelArg(kernel, 4, sizeof(cl_uchar), &mask_F0));
+        const size_t n_blocks = (size_t) ggml_nelements(soa_src) / ggml_blck_size(soa_src->type);
+        size_t global_work_size[] = { n_blocks, 1, 1 };
+        size_t local_work_size[]  = { 1, 1, 1 };
+        CL_CHECK(clEnqueueNDRangeKernel(backend_ctx->queue, kernel, 3, NULL,
+                                        global_work_size, local_work_size, 0, NULL, NULL));
+    } else
+#endif
+    {
+        cl_kernel kernel = is_q8_0 ? backend_ctx->kernel_restore_block_q8_0
+                                   : backend_ctx->kernel_restore_block_q4_0;
+        CL_CHECK(clSetKernelArg(kernel, 0, sizeof(cl_mem), &extra_q));
+        CL_CHECK(clSetKernelArg(kernel, 1, sizeof(cl_mem), &extra_d));
+        CL_CHECK(clSetKernelArg(kernel, 2, sizeof(cl_mem), &temp.data));
+        const size_t n_blocks = (size_t) ggml_nelements(soa_src) / ggml_blck_size(soa_src->type);
+        size_t global_work_size[] = { n_blocks, 1, 1 };
+        size_t local_work_size[]  = { 1, 1, 1 };
+        CL_CHECK(clEnqueueNDRangeKernel(backend_ctx->queue, kernel, 3, NULL,
+                                        global_work_size, local_work_size, 0, NULL, NULL));
+    }
 
     out_buf    = temp.data;
     out_offset = tensor->view_offs;
