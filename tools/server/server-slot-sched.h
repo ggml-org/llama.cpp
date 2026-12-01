@@ -113,12 +113,18 @@ struct server_prompt_cache {
 // what the scheduler needs to know about a slot
 struct server_slot_info {
     int id = -1;
-    const server_task * task = nullptr; // only for logging
+    const server_task * task = nullptr; // for logging and the KV preemption policy
 
     bool is_processing = false;
     int64_t t_last_used = -1;
 
     const server_prompt * prompt = nullptr;
+
+    // KV preemption
+    bool is_running = false; // processes its prompt or generates
+    bool is_paused = false; // paused because the KV cache was full, its cells are freed
+    bool is_text_only = true; // the tokens can be replayed from the history, media chunks cannot
+    uint64_t preempt_epoch = 0; // number of released requests when it was paused
 };
 
 struct server_slot_plan {
@@ -139,4 +145,12 @@ struct server_slot_sched {
     // lora: the lora config of the task
     // prompt_cache: nullptr if disabled
     server_slot_plan select(const std::vector<server_slot_info> & slots, const server_task & task, const std::vector<common_adapter_lora_info> & lora, const server_prompt_cache * prompt_cache) const;
+
+    // the KV cache is full: the request to pause so that the token of the slot `id_failed` can get a cell, -1 if none can be paused
+    // n_undecoded: for each slot, the tokens in the batch that are not decoded yet, so they have no cells
+    int select_preempt_victim(const std::vector<server_slot_info> & slots, int id_failed, const std::vector<int32_t> & n_undecoded) const;
+
+    // a paused request resumes after another request is released, and goes on while it recomputes
+    // n_release: number of released requests so far
+    bool can_resume(const std::vector<server_slot_info> & slots, int id_slot, uint64_t n_release) const;
 };
