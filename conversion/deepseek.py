@@ -106,6 +106,12 @@ class UnlimitedOCRVisionModel(DeepseekOCRVisionModel):
     preproc_max_tiles = 32
 
 
+@ModelBase.register("UnlimitedSVGForCausalLM")
+@ModelBase.example("baidu/Unlimited-SVG")
+class UnlimitedSVGVisionModel(UnlimitedOCRVisionModel):
+    pass
+
+
 @ModelBase.register("DeepseekOCR2ForCausalLM")
 @ModelBase.example("deepseek-ai/DeepSeek-OCR-2")
 class DeepseekOCR2VisionModel(DeepseekOCRVisionModel):
@@ -227,6 +233,7 @@ class DeepseekModel(TextModel):
     "DeepseekV3ForCausalLM",
     "DeepseekOCRForCausalLM",
     "UnlimitedOCRForCausalLM",
+    "UnlimitedSVGForCausalLM",
     "KimiVLForConditionalGeneration",
     "KimiK25ForConditionalGeneration",
     "YoutuForCausalLM",
@@ -253,7 +260,7 @@ class DeepseekV2Model(TextModel):
         self.origin_hf_arch = hparams.get('architectures', [None])[0]
 
         # special handling for Deepseek OCR
-        if self.origin_hf_arch in ("DeepseekOCRForCausalLM", "DeepseekOCR2ForCausalLM", "UnlimitedOCRForCausalLM"):
+        if self.origin_hf_arch in ("DeepseekOCRForCausalLM", "DeepseekOCR2ForCausalLM", "UnlimitedOCRForCausalLM", "UnlimitedSVGForCausalLM"):
             self.model_arch = gguf.MODEL_ARCH.DEEPSEEK2OCR
             self.gguf_writer.arch = gguf.MODEL_ARCH_NAMES[self.model_arch]
             self.gguf_writer.add_architecture()
