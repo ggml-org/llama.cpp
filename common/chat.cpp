@@ -355,15 +355,18 @@ void common_chat_foreach_tool(const common_json & tools, const common_chat_tool_
 }
 
 common_chat_tool_choice common_chat_tool_choice_parse_oaicompat(const common_json & tool_choice, const std::vector<common_chat_tool> & tools) {
-    common_chat_tool_choice choice;
     if (tool_choice == "auto") {
-        return choice;
+        return COMMON_CHAT_TOOL_CHOICE_AUTO;
     }
     if (tool_choice == "none") {
-        choice.mode = COMMON_CHAT_TOOL_CHOICE_NONE;
-    } else if (tool_choice == "required") {
-        choice.mode = COMMON_CHAT_TOOL_CHOICE_REQUIRED;
-    } else if (const auto type = tool_choice.value("type", json()); type == "function") {
+        return COMMON_CHAT_TOOL_CHOICE_NONE;
+    }
+    if (tool_choice == "required") {
+        return COMMON_CHAT_TOOL_CHOICE_REQUIRED;
+    }
+    common_chat_tool_choice choice;
+    const auto type = tool_choice.value("type", json());
+    if (type == "function") {
         choice.mode = COMMON_CHAT_TOOL_CHOICE_REQUIRED;
         choice.allowed.push_back(tool_choice.at("function").at("name").get<std::string>());
     } else if (type == "allowed_tools") {
