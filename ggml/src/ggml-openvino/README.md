@@ -94,3 +94,12 @@ export GGML_OPENVINO_DEVICE=GPU
     --mmproj mmproj-google_gemma-4-E2B-it-f16.gguf --jinja -c 4096 \
     --image cat.jpg -p "What animal is in this image?"
 ```
+
+```bash
+# Qwen3-VL-4B image input on GPU. Model and projector: https://huggingface.co/unsloth/Qwen3-VL-4B-Instruct-GGUF
+# -ub 128 keeps the image prefill within the memory of a 16 GB system (or use --image-max-tokens 256).
+export GGML_OPENVINO_DEVICE=GPU
+./build/ReleaseOV/bin/llama-mtmd-cli -m Qwen3-VL-4B-Instruct-Q4_K_M.gguf \
+    --mmproj mmproj-F16.gguf --jinja -c 4096 -ub 128 \
+    --image tools/mtmd/test-1.jpeg -p "Describe this image in one sentence."
+```
