@@ -148,6 +148,10 @@ struct mtmd_model_loader {
                 }
             }
 
+            if (proj_type == "unlimitedsvg") {
+                // the deepseek-ocr graph with its position tables stored for one 2048 px view
+                proj_type = "deepseekocr";
+            }
             model.proj_type = projector_type_from_string(proj_type);
 
             if (model.proj_type == PROJECTOR_TYPE_UNKNOWN) {
@@ -1247,6 +1251,9 @@ struct mtmd_model_loader {
                         // unlimited-ocr shares the v1 projector but tiles up to 32
                         get_u32(KEY_PREPROC_MIN_TILES, hparams.preproc_min_tiles, false);
                         get_u32(KEY_PREPROC_MAX_TILES, hparams.preproc_max_tiles, false);
+                        // unlimited-svg: a single global view of preproc_image_size, max_tiles 0 turns tiling off
+                        get_u32(KEY_PREPROC_IMAGE_SIZE, hparams.image_size, false);
+                        hparams.warmup_image_size = hparams.image_size;
                         GGML_ASSERT(hparams.preproc_min_tiles >= 0
                                     && hparams.preproc_min_tiles <= hparams.preproc_max_tiles
                                     && hparams.preproc_max_tiles <= 256);
