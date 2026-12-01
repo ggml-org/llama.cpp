@@ -451,8 +451,8 @@ json server_decision_context::parse_state(const json & body, std::vector<raw_buf
     if (body.contains("videos") && !body.at("videos").is_null() && !body.at("videos").empty()) {
         throw std::invalid_argument("\"videos\" is not supported");
     }
-    // "images" is an alias of "files"
-    for (const char * key : {"files", "images"}) {
+    // "images" and "audio" are aliases of "files"
+    for (const char * key : {"files", "images", "audio"}) {
         if (!body.contains(key) || body.at(key).is_null()) {
             continue;
         }

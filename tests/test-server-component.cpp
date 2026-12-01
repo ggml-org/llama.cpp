@@ -773,6 +773,40 @@ static void test_decision_ocr_jev_validation(testing & t) {
     reject_state("two images, three given", files_of(3), "this model needs exactly 2 images");
 }
 
+// server_decision_context::parse_state: "images" and "audio" are aliases of "files"
+//
+
+static void test_decision_media_fields(testing & t) {
+    server_decision_context ctx;
+    ctx.type = COMMON_DECISION_TYPE_CLEF_OMNI;
+
+    // only base64-decoded, the media itself is not parsed here
+    const std::string image = "data:image/png;base64,AAAA";
+    const std::string audio = "data:audio/wav;base64,AQID";
+
+    std::vector<raw_buffer> files;
+    ctx.parse_state({{"state", "x"}, {"audio", json::array({audio})}}, files);
+    t.assert_equal("audio is read", (size_t) 1, files.size());
+    t.assert_true("audio content", files[0] == raw_buffer({1, 2, 3}));
+
+    files.clear();
+    ctx.parse_state({{"state", "x"}, {"files", json::array({image})}, {"images", json::array({image})}, {"audio", json::array({audio})}}, files);
+    t.assert_equal("all fields are read", (size_t) 3, files.size());
+    t.assert_true("audio after files and images", files[2] == raw_buffer({1, 2, 3}));
+
+    files.clear();
+    ctx.parse_state({{"state", "x"}, {"audio", nullptr}}, files);
+    t.assert_true("null audio", files.empty());
+
+    std::string error;
+    try {
+        ctx.parse_state({{"state", "x"}, {"audio", audio}}, files);
+    } catch (const std::invalid_argument & e) {
+        error = e.what();
+    }
+    t.assert_true("audio must be an array: " + error, error.find("\"audio\" must be an array") != std::string::npos);
+}
+
 // server_decision_context: the recursive functions stop at RECURSIVE_LIMIT
 //
 
@@ -1076,6 +1110,7 @@ int main(int argc, char ** argv) {
     t.test("rerank_template", test_rerank_template);
     t.test("decision_class_scores", test_decision_class_scores);
     t.test("decision_ocr_jev_validation", test_decision_ocr_jev_validation);
+    t.test("decision_media_fields", test_decision_media_fields);
     t.test("decision_depth",  test_decision_depth);
     t.test("decision_media_order", test_decision_media_order);
     t.test("glob_match",      test_glob_match);

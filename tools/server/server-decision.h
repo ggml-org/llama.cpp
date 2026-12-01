@@ -97,7 +97,7 @@ struct server_decision_context {
     json prepare_state(const json & state) const;
 
     // returns the state without its images, they are appended to files in order
-    // images come from "files" (alias "images") and from the image_url and input_audio parts of a state made of chat messages
+    // images come from "files" (aliases "images" and "audio") and from the image_url and input_audio parts of a state made of chat messages
     // an image can be an audio clip if the model supports it
     json parse_state(const json & body, std::vector<raw_buffer> & files) const;
 
