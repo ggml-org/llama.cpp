@@ -160,6 +160,7 @@ int g_ggml_sycl_enable_sparse_fa = 0;
 int g_ggml_sycl_debug_sparse_fa = 0;
 int g_ggml_sycl_sparse_fa_margin = 256;
 int g_ggml_sycl_graph_eviction_timeout = 10;
+int g_ggml_sycl_graph_warmup = 8;
 
 #if GGML_SYCL_DNNL
 // ask oneDNN which matmul it picks for a small f16 problem
@@ -458,6 +459,7 @@ static void ggml_check_sycl() try {
             std::clamp(ggml_sycl_get_env("GGML_SYCL_XMX_GLU_MAX_COLS", GGML_SYCL_XMX_GLU_MAX_COLS), 0, GGML_SYCL_XMX_GLU_MAX_COLS);
         g_ggml_sycl_prioritize_dmmv = ggml_sycl_get_env("GGML_SYCL_PRIORITIZE_DMMV", 0);
         g_ggml_sycl_graph_eviction_timeout = ggml_sycl_get_env("GGML_SYCL_GRAPH_EVICTION_TIMEOUT", 10);
+        g_ggml_sycl_graph_warmup = std::max(1, ggml_sycl_get_env("GGML_SYCL_GRAPH_WARMUP", 8));
         g_ggml_sycl_xmx_gather_types = ggml_sycl_get_env("GGML_SYCL_XMX_GATHER_TYPES", GGML_SYCL_XMX_GATHER_TYPES_DEFAULT);
         g_ggml_sycl_mmid_sched = ggml_sycl_get_env("GGML_SYCL_MMID_SCHED", GGML_SYCL_MMID_SCHED_DEVICE) & 3;
         g_ggml_sycl_xmx_gather_shapes = ggml_sycl_get_env("GGML_SYCL_XMX_GATHER_SHAPES", GGML_SYCL_XMX_GATHER_SHAPES_DEFAULT);
@@ -579,6 +581,7 @@ static void ggml_check_sycl() try {
 #ifdef GGML_SYCL_GRAPH
         GGML_LOG_INFO("  GGML_SYCL_ENABLE_GRAPH: %d\n", g_ggml_sycl_enable_graph);
         GGML_LOG_INFO("  GGML_SYCL_GRAPH_EVICTION_TIMEOUT: %d\n", g_ggml_sycl_graph_eviction_timeout);
+        GGML_LOG_INFO("  GGML_SYCL_GRAPH_WARMUP: %d\n", g_ggml_sycl_graph_warmup);
 #else
         GGML_LOG_INFO("  GGML_SYCL_ENABLE_GRAPH: graph disabled by compile flag\n");
 #endif
@@ -7190,9 +7193,10 @@ static ggml_status ggml_backend_sycl_graph_compute(ggml_backend_t backend, ggml_
         bool replay_graph = false;
         bool sycl_graph_update_required = false;
 
+        graph->stable_calls = properties_changed ? 0 : graph->stable_calls + 1;
         if (!graph->warmup_complete) {
-            // Warmup: need at least 2 calls with no property change on the 2nd call.
-            if (!properties_changed) {
+            // Warmup: record only after GGML_SYCL_GRAPH_WARMUP calls in a row with no property change.
+            if (!properties_changed && graph->stable_calls >= g_ggml_sycl_graph_warmup) {
                 graph->warmup_complete = true;
                 replay_graph = true;
                 sycl_graph_update_required = true;

@@ -477,6 +477,7 @@ struct ggml_sycl_graph {
     std::unique_ptr<sycl_ex::command_graph<sycl_ex::graph_state::executable>> exec_graph = nullptr;
     std::vector<node_properties> node_props;
     bool     warmup_complete = false;
+    int      stable_calls    = 0;   // consecutive calls with unchanged node properties
     uint64_t uid             = 0;
     int64_t  last_used_time  = 0;
 
