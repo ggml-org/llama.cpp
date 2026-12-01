@@ -27,7 +27,7 @@ ggml_cgraph * mtmd_graph_wemm_audio::build() {
         cb(inp, "wemm_after_conv", -1);
     }
 
-    GGML_ASSERT(model.position_embeddings->ne[0] == 1280);
+    GGML_ASSERT(model.position_embeddings->ne[0] == hparams.n_embd);
     GGML_ASSERT(model.position_embeddings->ne[1] >= n_whisper);
     // official export stores position embeddings as F16; element-wise add needs F32
     ggml_tensor * pos_f32 = model.position_embeddings->type == GGML_TYPE_F32
@@ -43,18 +43,18 @@ ggml_cgraph * mtmd_graph_wemm_audio::build() {
 
     // final encoder layer_norm (a.layer_norm)
     enc = build_norm(enc, model.norm_embd_w, model.norm_embd_b,
-                     NORM_TYPE_NORMAL, 1e-5f, -1);
+                     NORM_TYPE_NORMAL, hparams.eps, -1);
     cb(enc, "wemm_ln_post", -1);
 
     // ---- 5-frame windows: [1280, 1500] -> [1280, 5, n_win] ----
-    const int win        = 5;
+    const int win        = window_frames;
     const int n_win      = n_whisper / win;                   // 300 per 30s chunk
-    const int C_enc      = 1280;
-    const int C_q        = 4104;
-    const int n_heads_q  = 12;
+    const int C_enc      = hparams.n_embd;
+    const int C_q        = q_hidden;
+    const int n_heads_q  = q_n_heads;
     const int d_head_q   = C_q / n_heads_q;
     const float kq_scale = 1.0f / sqrtf((float) d_head_q);
-    const float ln_eps   = 1e-12f;                            // BERT layer_norm_eps
+    const float ln_eps   = q_ln_eps;
 
     ggml_tensor * enc_win = ggml_reshape_3d(ctx0, enc, C_enc, win, n_win);
     cb(enc_win, "wemm_windows", -1);
@@ -69,9 +69,7 @@ ggml_cgraph * mtmd_graph_wemm_audio::build() {
         ? model.wemm_q_tokens
         : ggml_cast(ctx0, model.wemm_q_tokens, GGML_TYPE_F32);
     ggml_tensor * q = ggml_reshape_3d(ctx0, qf_query, C_q, 1, 1);
-    if (model.wemm_qf_ln_w) {
-        q = build_norm(q, model.wemm_qf_ln_w, model.wemm_qf_ln_b, NORM_TYPE_NORMAL, ln_eps, -1);
-    }
+    q = build_norm(q, model.wemm_qf_ln_w, model.wemm_qf_ln_b, NORM_TYPE_NORMAL, ln_eps, -1);
     {
         ggml_tensor * q3 = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, C_q, 1, n_win);
         q = ggml_repeat(ctx0, q, q3);
@@ -128,10 +126,9 @@ ggml_cgraph * mtmd_graph_wemm_audio::build() {
     }
 
     // ---- audio projection: [4104, 1, n_win] -> [2048, 1, n_win] ----
+    // all qformer tensors are loaded as required above, apply them unconditionally
     ggml_tensor * cur = build_mm(model.wemm_audio_proj_w, q);
-    if (model.wemm_audio_proj_b) {
-        cur = ggml_add(ctx0, cur, model.wemm_audio_proj_b);
-    }
+    cur = ggml_add(ctx0, cur, model.wemm_audio_proj_b);
     cb(cur, "wemm_projected", -1);
 
     // mtmd eval reads the LAST graph node and expects the token count in ne[1]

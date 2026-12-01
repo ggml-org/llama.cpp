@@ -1500,10 +1500,12 @@ struct mtmd_context {
             case PROJECTOR_TYPE_WEMM_AUDIO:
                 {
                     // WeMM expands its audio placeholder to <|audio_start|> + N*<|audio_pad|> + <|audio_end|>
-                    // (processing_wemm.py AUDIO pattern); the pad embeddings are replaced by the encoder output
+                    // (processing_wemm.py AUDIO pattern); the pad embeddings are replaced by the encoder output.
+                    // WeMM uses the standard HF WhisperFeatureExtractor (Slaney/power/log10 mel, 30s chunks),
+                    // so the whisper preprocessor is reused directly.
                     aud_beg = "<|audio_start|>";
                     aud_end = "<|audio_end|>";
-                    audio_preproc = std::make_unique<mtmd_audio_preprocessor_wemm_audio>(models.a.get());
+                    audio_preproc = std::make_unique<mtmd_audio_preprocessor_whisper>(models.a.get());
                 } break;
             case PROJECTOR_TYPE_GRANITE_SPEECH:
                 {

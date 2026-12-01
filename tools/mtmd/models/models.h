@@ -305,6 +305,21 @@ struct mtmd_graph_lfm3a : mtmd_graph {
 };
 
 struct mtmd_graph_wemm_audio : mtmd_graph {
+    // fixed shapes of the official WeMM-Video audio tower (tencent/WeMM-Video-35BA3B)
+    // the loader falls back to these when the GGUF carries no clip.audio.* KVs
+    static constexpr int   whisper_n_layer = 32;
+    static constexpr int   whisper_n_embd  = 1280;
+    static constexpr int   whisper_n_head  = 20;
+    static constexpr int   whisper_n_ff    = 5120;
+    static constexpr int   qformer_layers  = 2;
+    static constexpr int   window_frames   = 5;      // whisper frames merged into one output token (0.1 s)
+    static constexpr int   q_hidden        = 4104;
+    static constexpr int   q_n_heads       = 12;
+    static constexpr float q_ln_eps        = 1e-12f; // BERT LayerNorm eps inside the qformer
+    static constexpr float ln_eps_fall     = 1e-5f;  // encoder layer_norm_epsilon (wemm.audio.config)
+    static constexpr int   n_mel_fall      = 128;
+    static constexpr int   proj_out        = 2048;   // audio_proj output width (LLM hidden)
+
     mtmd_graph_wemm_audio(mtmd_subcontext * ctx, const mtmd_image_f32 & img) : mtmd_graph(ctx, img) {}
     ggml_cgraph * build() override;
 };
