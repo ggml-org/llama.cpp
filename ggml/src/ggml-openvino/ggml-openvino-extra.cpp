@@ -201,6 +201,7 @@ constexpr env_var env_vars[] = {
     {"GGML_OPENVINO_SELF_CONTAINED_MMAP", env_type::BOOL},
     {"GGML_OPENVINO_KV_ONLY_PREFILL", env_type::BOOL},
     {"GGML_OPENVINO_NPU_HOST_GATHER", env_type::BOOL},
+    {"GGML_OPENVINO_NPU_ROPE_TABLE", env_type::BOOL},
     // Build the precise (but O(n_nodes)) graph cache key. Needed by op tests.
     {"GGML_OPENVINO_FULL_GRAPH_KEY", env_type::BOOL},
 };
@@ -700,6 +701,12 @@ bool ggml_openvino_npu_kv_head_major_enabled() {
 
 bool ggml_openvino_npu_host_gather_enabled() {
     return ggml_openvino_is_npu() && ggml_openvino_getenv_int("GGML_OPENVINO_NPU_HOST_GATHER", 1) != 0;
+}
+
+bool ggml_openvino_npu_rope_table_enabled() {
+    // Unset: on for the NPU. 1 also turns it on for a static graph on another device (GGML_OPENVINO_FORCE_STATIC).
+    const int value = ggml_openvino_getenv_int("GGML_OPENVINO_NPU_ROPE_TABLE", -1);
+    return value < 0 ? ggml_openvino_is_npu() : value != 0;
 }
 
 bool ggml_openvino_kv_only_prefill_enabled() {
