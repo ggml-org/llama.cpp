@@ -7176,12 +7176,19 @@ struct test_mul_mat_id_fusion : public test_case {
 struct test_mul_mat_id_shared : public test_case {
     const ggml_type type;
     const int64_t n;
+    const int n_experts;
     ggml_tensor * routed = nullptr;
     ggml_tensor * shared = nullptr;
 
-    test_mul_mat_id_shared(ggml_type type, int64_t n) : type(type), n(n) {}
+    test_mul_mat_id_shared(ggml_type type, int64_t n, int n_experts = 8) : type(type), n(n), n_experts(n_experts) {}
 
-    std::string vars() override { return VARS_TO_STR2(type, n); }
+    std::string vars() override {
+        std::string s = VARS_TO_STR2(type, n);
+        if (n_experts != 8) {
+            s += "," + VAR_TO_STR(n_experts);
+        }
+        return s;
+    }
     std::string op_desc(ggml_tensor *) override { return "MUL_MAT_ID_SHARED"; }
     bool run_whole_graph() override { return true; }
     double max_nmse_err() override { return 5e-4; }
@@ -7192,8 +7199,8 @@ struct test_mul_mat_id_shared : public test_case {
         ggml_tensor * input_ids = ggml_reshape_3d(ctx, input, 512, 1, n);
         ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 3, n);
         ggml_set_name(ids, "ids");
-        ggml_tensor * up = ggml_new_tensor_3d(ctx, type, 512, 128, 8);
-        ggml_tensor * gate = ggml_new_tensor_3d(ctx, type, 512, 128, 8);
+        ggml_tensor * up = ggml_new_tensor_3d(ctx, type, 512, 128, n_experts);
+        ggml_tensor * gate = ggml_new_tensor_3d(ctx, type, 512, 128, n_experts);
         ggml_tensor * shared_up = ggml_new_tensor_2d(ctx, type, 512, 128);
         ggml_tensor * shared_gate = ggml_new_tensor_2d(ctx, type, 512, 128);
         routed = ggml_swiglu_split(ctx, ggml_mul_mat_id(ctx, gate, input_ids, ids), ggml_mul_mat_id(ctx, up, input_ids, ids));
@@ -7202,7 +7209,7 @@ struct test_mul_mat_id_shared : public test_case {
     }
 
     void initialize_tensors(ggml_context * ctx) override {
-        init_mul_mat_id_tensors(ctx, 8);
+        init_mul_mat_id_tensors(ctx, n_experts);
     }
 };
 
@@ -9416,13 +9423,17 @@ struct test_mul_mat_fusion : public test_case {
     std::array<int64_t, 2> batch_dims;
     const bool skip; // set some ids to a negative value (only for use_id)
     const ggml_type type_b; // type of the input
+    const bool strided_bias;
+    const float oai_alpha;
+    const float oai_limit;
 
     test_mul_mat_fusion(ggml_type type, ggml_glu_op op, int64_t m, int64_t n, int64_t k,
                         bool use_id = false, int n_mats = 1, int n_used = 1, bool b = false, bool with_bias = false, bool with_gate = true,
                         bool with_lane_scale = false, std::array<int64_t, 2> batch_dims = {4, 2}, bool skip = false,
-                        ggml_type type_b = GGML_TYPE_F32)
+                        ggml_type type_b = GGML_TYPE_F32, bool strided_bias = false, float oai_alpha = 1.702f, float oai_limit = 7.0f)
     : type(type), glu_op(op), m(m), n(n), k(k), use_id(use_id), n_mats(n_mats), n_used(n_used), b(b), with_bias(with_bias),
-        with_gate(with_gate), with_lane_scale(with_lane_scale), batch_dims(batch_dims), skip(skip), type_b(type_b) {
+        with_gate(with_gate), with_lane_scale(with_lane_scale), batch_dims(batch_dims), skip(skip), type_b(type_b),
+        strided_bias(strided_bias), oai_alpha(oai_alpha), oai_limit(oai_limit) {
         if (use_id) {
             GGML_ASSERT(n_used <= n_mats);
         }
@@ -9432,6 +9443,12 @@ struct test_mul_mat_fusion : public test_case {
         std::string s = VARS_TO_STR14(type, glu_op, m, n, k, use_id, n_mats, n_used, b, with_bias, with_gate, with_lane_scale, batch_dims, skip);
         if (type_b != GGML_TYPE_F32) {
             s += "," + VAR_TO_STR(type_b);
+        }
+        if (strided_bias) {
+            s += "," + VAR_TO_STR(strided_bias);
+        }
+        if (glu_op == GGML_GLU_OP_SWIGLU_OAI && (oai_alpha != 1.702f || oai_limit != 7.0f)) {
+            s += "," + VAR_TO_STR(oai_alpha) + "," + VAR_TO_STR(oai_limit);
         }
         return s;
     }
@@ -9448,9 +9465,7 @@ struct test_mul_mat_fusion : public test_case {
         ggml_tensor * out = nullptr;
         if (with_gate) {
             if (glu_op == GGML_GLU_OP_SWIGLU_OAI) {
-                constexpr float alpha = 1.702f;
-                constexpr float limit = 7.0f;
-                out = ggml_swiglu_oai(ctx, ffn_gate, ffn_up, alpha, limit);
+                out = ggml_swiglu_oai(ctx, ffn_gate, ffn_up, oai_alpha, oai_limit);
             } else if (glu_op == GGML_GLU_OP_SWIGLU_CLAMP) {
                 constexpr float limit = 10.0f;
                 out                   = ggml_swiglu_clamp(ctx, ffn_gate, ffn_up, limit);
@@ -9529,7 +9544,11 @@ struct test_mul_mat_fusion : public test_case {
                     ? ggml_new_tensor_1d(ctx_weights, GGML_TYPE_F32, n_mats) : nullptr;
                 ggml_tensor * ffn_up = ggml_mul_mat_id_ext(ctx, ups, cur, ids, scale, nullptr);
                 if (with_bias) {
-                    ggml_tensor * up_bias_param = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ffn_up->ne[0], n_mats);
+                    ggml_tensor * up_bias_param = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ffn_up->ne[0] + (strided_bias ? 1 : 0), n_mats);
+                    if (strided_bias) {
+                        // keep leaf op=NONE so MUL_MAT_ID and ADD_ID stay adjacent for fusion matching
+                        up_bias_param->ne[0] = ffn_up->ne[0];
+                    }
                     ffn_up = ggml_add_id(ctx, ffn_up, up_bias_param, ids);
                 }
                 return ffn_up;
@@ -9540,7 +9559,10 @@ struct test_mul_mat_fusion : public test_case {
                     ? ggml_new_tensor_1d(ctx_weights, GGML_TYPE_F32, n_mats) : nullptr;
                 ggml_tensor * ffn_gate = ggml_mul_mat_id_ext(ctx, gates, cur, ids, scale, nullptr);
                 if (with_bias) {
-                    ggml_tensor * gate_bias_param = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ffn_gate->ne[0], n_mats);
+                    ggml_tensor * gate_bias_param = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ffn_gate->ne[0] + (strided_bias ? 1 : 0), n_mats);
+                    if (strided_bias) {
+                        gate_bias_param->ne[0] = ffn_gate->ne[0];
+                    }
                     ffn_gate = ggml_add_id(ctx, ffn_gate, gate_bias_param, ids);
                 }
                 return ffn_gate;
@@ -13822,6 +13844,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // CUDA few-row MMQ for MUL_MAT_ID: strided experts, more than 32 experts
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32,  16, 4, true,  72, 13, 2048, 80));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 128, 8, false, 72, 16, 2048));
+    // Token-chunked MUL_MAT_ID MMVQ (64+ experts, odd row counts, non-1024 K, BF16 src1, offset IDs)
+    for (ggml_type type_a : {GGML_TYPE_Q4_0, GGML_TYPE_Q4_K, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS, GGML_TYPE_IQ3_S, GGML_TYPE_IQ3_XXS}) {
+        test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 128, 6, true,  65, 13, 768));
+        test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32,  64, 6, false, 65,  9, 768));
+    }
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ3_S,   GGML_TYPE_F32,  64, 6, false, 65,  5, 768, 0, true));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ3_XXS, GGML_TYPE_F32,  64, 6, true,  65, 16, 768));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K,    GGML_TYPE_F32,  64, 6, true,  65,  6, 768));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K,    GGML_TYPE_BF16, 64, 6, true,  65, 10, 768));
 
 #if 0
     {
@@ -14145,6 +14176,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_mul_mat_id_shared(type, n));
         }
     }
+    test_cases.emplace_back(new test_mul_mat_id_shared(GGML_TYPE_Q4_K,   10, 64));
+    test_cases.emplace_back(new test_mul_mat_id_shared(GGML_TYPE_IQ4_NL, 10, 64));
 
     // gpt-oss issue with Vulkan mmq_id
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MXFP4, GGML_TYPE_F32, 32, 2, false, 2880, 32, 2880));
@@ -15426,6 +15459,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_BF16,   GGML_GLU_OP_SWIGLU,         1,    32,  256, false, 1, 1, false, false, true, false, { 1, 1 }, false, GGML_TYPE_BF16));
     test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_NVFP4,  GGML_GLU_OP_SWIGLU,       150,  6912,  256, false, 1, 1, false, false, true, true,  { 2, 3 }, false, GGML_TYPE_BF16));
     test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_NVFP4,  GGML_GLU_OP_SWIGLU,       150,  2560,  256, false, 1, 1, false, false, false, true, { 1, 1 }, false, GGML_TYPE_BF16));
+    // Token-chunked MUL_MAT_ID MMVQ with fused gate/up + bias + GLU (64+ experts, odd rows)
+    test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q4_K,    GGML_GLU_OP_SWIGLU,       12, 65, 512, true,  64, 6, true,  true, true));
+    test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_IQ3_XXS, GGML_GLU_OP_GEGLU,         5, 65, 512, true,  64, 6, true,  true, true));
+    test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_IQ4_NL,  GGML_GLU_OP_SWIGLU_OAI,   10, 65, 512, true,  64, 6, true,  true, true));
+    test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q4_0,    GGML_GLU_OP_SWIGLU_CLAMP, 16, 65, 512, true, 128, 6, true, false, true));
+    test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q4_K,    GGML_GLU_OP_SWIGLU,       10, 64, 512, true, 64, 6, true, false, true, false, { 4, 2 }, false, GGML_TYPE_BF16));
+    test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q4_K,    GGML_GLU_OP_SWIGLU,       10, 65, 512, true, 64, 6, true,  true, true,  false, { 4, 2 }, false, GGML_TYPE_F32, true));
+    test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q4_K,    GGML_GLU_OP_SWIGLU,       10, 65, 512, true, 64, 6, true,  true, false, false, { 4, 2 }, false, GGML_TYPE_F32, true));
+    test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q4_K,    GGML_GLU_OP_SWIGLU_OAI,   10, 65, 512, true, 64, 6, true,  true, true,  false, { 4, 2 }, false, GGML_TYPE_F32, false, 1.5f, 5.0f));
 
     for (int64_t n_tok : {1, 4, 16}) {
         test_cases.emplace_back(new test_moe_router_prec_f32(128, 64, n_tok, 8));
