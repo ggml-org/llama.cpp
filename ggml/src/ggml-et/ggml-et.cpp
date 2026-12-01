@@ -254,38 +254,6 @@ static void * ggml_backend_et_buffer_get_base(ggml_backend_buffer_t buffer) {
     return ctx->data;
 }
 
-static ggml_status ggml_backend_et_buffer_init_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor) {
-    // View tensors share buffer with their view_src, no additional initialization needed
-    if (tensor->view_src != NULL) {
-        return GGML_STATUS_SUCCESS;
-    }
-
-    const size_t original_size = ggml_nbytes(tensor);
-    const size_t padded_size   = ggml_backend_buft_get_alloc_size(buffer->buft, tensor);
-
-    // Clear padding bytes to avoid NaN values
-    // XXX: Martin - do we need this?
-    if (padded_size > original_size) {
-        const size_t padding_size = padded_size - original_size;
-
-        // Get device context to access memops kernel
-        ggml_backend_et_device_context * dev_ctx = (ggml_backend_et_device_context *) buffer->buft->device->context;
-        if (!dev_ctx) {
-            GGML_LOG_ERROR("ET: Failed to get device context for padding clear");
-            return GGML_STATUS_FAILED;
-        }
-
-        // Use device-side memset kernel for efficient padding clear
-        std::byte * padding_ptr = static_cast<std::byte *>(tensor->data) + original_size;
-        if (!ggml_et_memset(dev_ctx, padding_ptr, 0, padding_size)) {
-            GGML_LOG_ERROR("ET: Failed to clear padding using memset kernel for tensor %s", tensor->name);
-            return GGML_STATUS_FAILED;
-        }
-    }
-
-    return GGML_STATUS_SUCCESS;
-}
-
 static void ggml_backend_et_buffer_set_tensor(ggml_backend_buffer_t buffer,
                                               ggml_tensor *         tensor,
                                               const void *          data,
@@ -364,7 +332,7 @@ static void ggml_backend_et_buffer_clear(ggml_backend_buffer_t buffer, uint8_t v
 static const struct ggml_backend_buffer_i ggml_backend_et_buffer_i = {
     /* .free_buffer     = */ ggml_backend_et_buffer_free_buffer,
     /* .get_base        = */ ggml_backend_et_buffer_get_base,
-    /* .init_tensor     = */ ggml_backend_et_buffer_init_tensor,
+    /* .init_tensor     = */ NULL,
     /* .memset_tensor   = */ NULL,
     /* .set_tensor      = */ ggml_backend_et_buffer_set_tensor,
     /* .get_tensor      = */ ggml_backend_et_buffer_get_tensor,
@@ -431,11 +399,6 @@ static size_t ggml_backend_et_buffer_type_get_max_size(ggml_backend_buffer_type_
     return SIZE_MAX;
 }
 
-static size_t ggml_backend_et_buffer_type_get_alloc_size(ggml_backend_buffer_type_t buft, const ggml_tensor * tensor) {
-    GGML_UNUSED(buft);
-    return ggml_nbytes_pad(tensor);
-}
-
 static bool ggml_backend_et_buffer_type_is_host(ggml_backend_buffer_type_t buft) {
     GGML_UNUSED(buft);
     return false;
@@ -447,7 +410,7 @@ static const struct ggml_backend_buffer_type_i ggml_backend_et_buffer_type_i = {
     /* .alloc_buffer_n      = */ NULL,
     /* .get_alignment       = */ ggml_backend_et_buffer_type_get_alignment,
     /* .get_max_size        = */ ggml_backend_et_buffer_type_get_max_size,
-    /* .get_alloc_size      = */ ggml_backend_et_buffer_type_get_alloc_size,
+    /* .get_alloc_size      = */ NULL,
     /* .get_alloc_size_n    = */ NULL,
     /* .is_host             = */ ggml_backend_et_buffer_type_is_host,
 };
