@@ -1,6 +1,7 @@
 #include "host-buffer-registry.h"
 
 #include "hrx_runtime.h"
+#include "hrx-api-compat.h"
 
 #include <algorithm>
 #include <utility>

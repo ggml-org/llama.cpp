@@ -18,6 +18,8 @@
 
 #include "hip/hip-code-objects.h"
 #include "hrx_runtime.h"
+#include "hrx-api-compat.h"
+#include "hrx-owned-device.h"
 
 #include <algorithm>
 #include <cmath>
@@ -39,11 +41,15 @@
     } while (0)
 
 int main() {
-    CHECK(hrx_gpu_initialize(0));
-    hrx_device_t device = nullptr;
-    CHECK(hrx_gpu_device_get(0, &device));
-    char arch[64] = {};
-    CHECK(hrx_device_get_property(device, HRX_DEVICE_PROPERTY_ARCHITECTURE, arch, sizeof(arch)));
+    // hrx-system 5fbb30ba84: the device comes from an owned group, and the stream from a queue (hrx-owned-device.h).
+    hrx_owned_device owned;
+    std::string       open_error;
+    if (!owned.open(&open_error)) {
+        std::fprintf(stderr, "FAIL open HRX device: %s\n", open_error.c_str());
+        return 1;
+    }
+    hrx_device_t device = owned.device;
+    const char * arch   = owned.architecture.c_str();
     size_t       size = 0;
     const void * data = ggml::hrx::hip_code_object_data("hip_smoke", arch, &size);
     if (data == nullptr) {
@@ -64,7 +70,7 @@ int main() {
     }
 
     hrx_stream_t stream = nullptr;
-    CHECK(hrx_stream_create(device, 0, &stream));
+    CHECK(hrx_stream_create(owned.queue, 0, &stream));
     const uint32_t n = 1000003, blocks = (n + 255) / 256;
     hrx_buffer_t   x = nullptr, y = nullptr, out = nullptr;
     const hrx_memory_type_t mem = HRX_MEMORY_TYPE_HOST_LOCAL | HRX_MEMORY_TYPE_DEVICE_VISIBLE;

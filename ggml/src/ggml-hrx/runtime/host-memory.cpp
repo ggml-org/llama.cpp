@@ -7,6 +7,7 @@
 #include "ggml-impl.h"
 #include "hrx-interop-utils.h"
 #include "hrx_runtime.h"
+#include "hrx-api-compat.h"
 #include "hrx-1bit-safety.h"            // engine#1711: pool_reserve/pool_release
 #include "runtime/failure-status.h"     // engine#1618: kPoolRefusalToken, so a pool refusal is not a "Compute error."
 #include "transient-arena-charge.h"     // engine#1711: the same charge decision as the transient arena
@@ -1226,7 +1227,6 @@ static Status allocate_device_buffer(hrx_device_t device, size_t size, hrx_buffe
         HRX_MEMORY_TYPE_DEVICE_LOCAL,
         HRX_MEMORY_ACCESS_ALL,
         HRX_BUFFER_USAGE_DEFAULT,
-        0,
     };
     if (ErrorResult error =
             take_status(hrx_allocator_allocate_buffer(hrx_device_allocator(device), params, size, &buffer))) {
@@ -1254,7 +1254,6 @@ Status allocate_mapped_host_staging_buffer(hrx_device_t device, size_t size, hrx
         HRX_MEMORY_TYPE_HOST_LOCAL | HRX_MEMORY_TYPE_DEVICE_VISIBLE | HRX_MEMORY_TYPE_HOST_COHERENT,
         HRX_MEMORY_ACCESS_ALL,
         HRX_BUFFER_USAGE_DEFAULT | HRX_BUFFER_USAGE_MAPPING_SCOPED | HRX_BUFFER_USAGE_MAPPING_PERSISTENT,
-        0,
     };
     if (ErrorResult error =
             take_status(hrx_allocator_allocate_buffer(hrx_device_allocator(device), params, size, &buffer))) {
@@ -1282,16 +1281,18 @@ Status HostTransferManager::upload_synchronous(hrx_stream_t stream,
         status.log("invalid HRX host upload");
         return status;
     }
-    hrx_device_t device = nullptr;
-    if (ErrorResult error = take_status(hrx_stream_get_device(stream, &device))) {
-        status.log("query HRX upload device failed: %s", error->c_str());
+    // The synchronous transfer runs on a queue now, not on a device: take the stream's own queue, which is the queue
+    // the caller's work is ordered on. `_linear` is the same transfer with the length passed explicitly.
+    hrx_queue_t queue = hrx_stream_get_queue(stream);
+    if (queue == nullptr) {
+        status.log("query HRX upload queue failed: stream has no queue");
         return status;
     }
     if (ErrorResult error = take_status(hrx_stream_synchronize(stream))) {
         status.log("synchronize before HRX host upload failed: %s", error->c_str());
         return status;
     }
-    if (ErrorResult error = take_status(hrx_synchronous_h2d(device, host_source, destination, offset, size))) {
+    if (ErrorResult error = take_status(hrx_synchronous_h2d_linear(queue, host_source, destination, offset, size))) {
         status.log("synchronous HRX host upload failed: %s", error->c_str());
         return status;
     }
@@ -1353,16 +1354,16 @@ Status HostTransferManager::download_synchronous(hrx_stream_t stream,
         status.log("invalid HRX host download");
         return status;
     }
-    hrx_device_t device = nullptr;
-    if (ErrorResult error = take_status(hrx_stream_get_device(stream, &device))) {
-        status.log("query HRX download device failed: %s", error->c_str());
+    hrx_queue_t queue = hrx_stream_get_queue(stream);
+    if (queue == nullptr) {
+        status.log("query HRX download queue failed: stream has no queue");
         return status;
     }
     if (ErrorResult error = take_status(hrx_stream_synchronize(stream))) {
         status.log("synchronize before HRX host download failed: %s", error->c_str());
         return status;
     }
-    if (ErrorResult error = take_status(hrx_synchronous_d2h(device, source, offset, host_destination, size))) {
+    if (ErrorResult error = take_status(hrx_synchronous_d2h_linear(queue, source, offset, host_destination, size))) {
         status.log("synchronous HRX host download failed: %s", error->c_str());
         return status;
     }

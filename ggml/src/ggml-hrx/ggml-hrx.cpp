@@ -19,6 +19,7 @@
 #include "hip/hip-capabilities.h"
 #include "qwen4exp-hrx-support.h"
 #include "hrx_runtime.h"
+#include "hrx-api-compat.h"
 #include "kernel-corpus/kernel-corpus.h"
 #include "binary-limits.h"
 #include "loom-jit.h"
@@ -106,15 +107,20 @@ ggml_backend_hrx_reg_context::~ggml_backend_hrx_reg_context() {
         if (context->buffer_stream != nullptr) {
             hrx_stream_release(context->buffer_stream);
         }
+        // Owned groups: a queue and a device are handles the registry retained, so it releases them itself; the group
+        // goes last and then the runtime ("Final release synchronously destroys the group's devices").
+        if (context->queue != nullptr) {
+            hrx_queue_release(context->queue);
+        }
         if (context->device != nullptr) {
             hrx_device_release(context->device);
         }
     }
-    if (initialized) {
-        hrx_status_t status = hrx_gpu_shutdown();
-        if (!hrx_status_is_ok(status)) {
-            hrx_status_ignore(status);
-        }
+    if (group != nullptr) {
+        hrx_device_group_release(group);
+    }
+    if (runtime != nullptr) {
+        hrx_runtime_release(runtime);
     }
 }
 
@@ -153,6 +159,24 @@ static ggml_backend_hrx_device_context * device_context(ggml_backend_dev_t devic
 
 static ggml_backend_hrx_buffer_context * buffer_context(ggml_backend_buffer_t buffer) {
     return ggml_backend_hrx_buffer_context_from_buffer(buffer);
+}
+
+// Releases the handles a device context retained, stream before queue before device (the order the owned-group
+// lifetime requires: a stream holds its queue, a queue its device). Used by the registration path when a device is
+// refused after its handles exist, and by nothing else -- the steady-state teardown is the registry destructor.
+static void release_device_resources(ggml_backend_hrx_device_context * context) {
+    if (context->buffer_stream != nullptr) {
+        hrx_stream_release(context->buffer_stream);
+        context->buffer_stream = nullptr;
+    }
+    if (context->queue != nullptr) {
+        hrx_queue_release(context->queue);
+        context->queue = nullptr;
+    }
+    if (context->device != nullptr) {
+        hrx_device_release(context->device);
+        context->device = nullptr;
+    }
 }
 
 static size_t tensor_offset(const ggml_backend_hrx_buffer_context * context, const ggml_tensor * tensor) {
@@ -391,16 +415,21 @@ static bool buffer_copy(ggml_backend_buffer_t buffer, const ggml_tensor * source
     const bool source_imported      = source_context->imported;
     const bool destination_imported = destination_context->imported;
     const bool both_imported = source_imported && destination_imported;
+    // The transfer calls take a queue now, not a device. These run on the device's compute queue (family 0, the queue
+    // the streams here already use): the old hrx_synchronous_h2d/d2h picked libhrx's own transfer queue with an empty
+    // wait list, i.e. an unordered submission; the same queue the dispatches use is strictly more ordered, never less,
+    // and it is the only queue this context owns. `_linear` is the same call with the length passed explicitly.
     if (both_imported) {
         std::memmove(destination_context->base + destination_offset, source_context->base + source_offset, size);
     } else if (source_imported) {
-        if (!HRX_CHECK(hrx_synchronous_h2d(destination_context->device->device, source_context->base + source_offset,
-                                           destination_context->buffer, destination_offset, size))) {
+        if (!HRX_CHECK(hrx_synchronous_h2d_linear(destination_context->device->queue,
+                                                  source_context->base + source_offset,
+                                                  destination_context->buffer, destination_offset, size))) {
             return false;
         }
     } else if (destination_imported) {
-        if (!HRX_CHECK(hrx_synchronous_d2h(source_context->device->device, source_context->buffer, source_offset,
-                                           destination_context->base + destination_offset, size))) {
+        if (!HRX_CHECK(hrx_synchronous_d2h_linear(source_context->device->queue, source_context->buffer, source_offset,
+                                                  destination_context->base + destination_offset, size))) {
             return false;
         }
     } else {
@@ -467,7 +496,6 @@ static ggml_backend_buffer_t buffer_alloc(ggml_backend_buffer_type_t buft, size_
         host_visible ?
             HRX_BUFFER_USAGE_DEFAULT | HRX_BUFFER_USAGE_MAPPING_SCOPED | HRX_BUFFER_USAGE_MAPPING_PERSISTENT :
             HRX_BUFFER_USAGE_DEFAULT,
-        0,
     };
     // one call into our safety layer: charge the pool, and say no when it would not fit
     if (size > 0 && !ggml::hrx::onebit::pool_reserve(type_context->device->memory_budget, size,
@@ -1260,7 +1288,8 @@ static ggml_backend_t device_init(ggml_backend_dev_t device, const char * parame
     GGML_UNUSED(parameters);
     auto *       device_ctx = device_context(device);
     hrx_stream_t stream     = nullptr;
-    if (!HRX_CHECK(hrx_stream_create(device_ctx->device, 0, &stream))) {
+    // A stream is created on a queue now; device_ctx->queue is the device's compute queue (see backend-context.h).
+    if (!HRX_CHECK(hrx_stream_create(device_ctx->queue, 0, &stream))) {
         return nullptr;
     }
     auto * context = new (std::nothrow) ggml_backend_hrx_context;
@@ -2032,10 +2061,27 @@ static ggml_backend_dev_t registry_device(ggml_backend_reg_t registry, size_t in
 
 // [1bit] zero-copy sharing: proc "ggml_backend_buffer_export_dmabuf" (ggml-hrx-dmabuf.cpp)
 static bool ggml_backend_hrx_buffer_export_dmabuf(ggml_backend_buffer_t buffer, int * fd, size_t * offset) {
-    void * device_ptr = nullptr;
-    return buffer != nullptr && buffer->iface.get_base == ggml_backend_hrx_buffer_base &&
-           HRX_CHECK(hrx_buffer_get_device_ptr(buffer_context(buffer)->buffer, &device_ptr)) &&
-           ggml::hrx::export_dmabuf(device_ptr, buffer->size, fd, offset);
+    if (buffer == nullptr || buffer->iface.get_base != ggml_backend_hrx_buffer_base) {
+        return false;
+    }
+    auto * context = buffer_context(buffer);
+    // hrx_buffer_get_device_ptr is gone: the address is no longer a property of the buffer but of a (buffer, scope,
+    // interface) triple, because the SDK now models per-scope memory domains. The old call exported the whole buffer as
+    // IREE_HAL_EXTERNAL_STORAGE_TYPE_DEVICE_ADDRESS; the equivalent is DEVICE_ADDRESS at the QUEUE-site scope of the
+    // family the device's queue belongs to. A buffer whose contract does not admit DEVICE_ADDRESS at that scope now
+    // answers PERMISSION_DENIED here instead of returning a pointer -- that is the one case where this mapping can
+    // refuse where the old one answered, and it is the honest answer for a memory model that asks what it is for.
+    hrx_memory_scope_t scope = {};
+    if (!HRX_CHECK(hrx_device_query_queue_family_memory_scope(context->device->device,
+                                                              context->device->queue_family_ordinal,
+                                                              HRX_MEMORY_SITE_QUEUE, &scope))) {
+        return false;
+    }
+    uint64_t address = 0;
+    if (!HRX_CHECK(hrx_buffer_query_address(context->buffer, scope, HRX_BUFFER_INTERFACE_DEVICE_ADDRESS, &address))) {
+        return false;
+    }
+    return ggml::hrx::export_dmabuf(reinterpret_cast<void *>(static_cast<uintptr_t>(address)), buffer->size, fd, offset);
 }
 
 // engine #2500: the loader's file mapping is a MAPPED weight (host memory the runtime packs once, model_buffer_from_mmap),
@@ -2071,39 +2117,69 @@ static std::unique_ptr<ggml_backend_hrx_reg_context> create_registry_context() {
                       "initialised and /dev/kfd is not opened (engine#3590)\n");
         return context;
     }
+    // Owned groups (hrx-system 5fbb30ba84): the runtime, its device group and the queues/streams under them replace the
+    // process-wide hrx_gpu_initialize/shutdown/device_count/device_get. Two things follow that a reader should see:
+    //   * the event sink is no longer a global installed before init -- it is copied into the runtime at creation, so
+    //     the GGML_HRX_LOG_DEVICE_EVENTS sink is installed here and nowhere else;
+    //   * a device is created by URI from the discovery inventory, and the group owns it. The registry retains what it
+    //     hands out and releases it in ~ggml_backend_hrx_reg_context, group before runtime.
+    hrx_runtime_options_t options = {};
+    options.event_sink            = hrx_device_event_sink_discard();
     if (environment_flag_enabled("GGML_HRX_LOG_DEVICE_EVENTS")) {
-        hrx_device_event_sink_t sink = { log_hrx_device_event, nullptr };
-        if (!HRX_CHECK(hrx_runtime_set_device_event_sink(sink))) {
-            return context;
-        }
+        options.event_sink.fn        = log_hrx_device_event;
+        options.event_sink.user_data = nullptr;
     }
-    hrx_status_t status  = hrx_gpu_initialize(0);
-    if (hrx_status_is_ok(status)) {
-        context->initialized = true;
-    } else if (hrx_status_code(status) == HRX_STATUS_ALREADY_EXISTS) {
-        hrx_status_ignore(status);
-    } else {
+    hrx_runtime_t runtime = nullptr;
+    hrx_status_t  status  = hrx_runtime_create(&options, hrx_host_allocator_system(), &runtime);
+    if (!hrx_status_is_ok(status)) {
         // NOT silent (engine #1766): a failed init registers zero devices, and then every downstream symptom points at
         // something else -- `llama-bench --list-devices` prints "(none)", and `--device HRX0` is rejected as "invalid
         // device: HRX0", a complaint about the CLI argument rather than about a runtime that never initialised. The
         // status goes through hrx_check() so the line reads like every other HRX failure in this file (same
         // file:line:expression prefix, same status consumption); the first attempt found the cause to be a ROCr whose
         // libhsa-runtime64 does not export hsa_amd_queue_create, which that message names by symbol.
-        hrx_check(status, "hrx_gpu_initialize(0)", __FILE__, __LINE__);
+        hrx_check(status, "hrx_runtime_create", __FILE__, __LINE__);
         GGML_LOG_ERROR("ggml_hrx: the HRX runtime did not initialise, so this backend registers no devices: "
                        "--list-devices will print none and --device HRX0 will be rejected as an invalid device. "
                        "The line above is the reason (engine #1766)\n");
         return context;
     }
-    int count = 0;
-    if (!HRX_CHECK(hrx_gpu_device_count(&count))) {
+    context->runtime     = runtime;
+    context->initialized = true;
+    // Discovery replaces hrx_gpu_device_count/hrx_gpu_device_get: the inventory is a list of HAL URIs and the group
+    // creates exactly the devices asked for. One entry per endpoint on the new AMD driver -- the old driver's
+    // empty-path pseudo-device (all visible GPUs as one logical device) is no longer in the inventory, and an entry
+    // whose path is empty ("amdgpu://") is still skipped, which is the same filter the old loop applied.
+    size_t              info_count = 0;
+    hrx_device_info_t * infos      = nullptr;
+    if (!HRX_CHECK(hrx_runtime_query_available_devices(runtime, "amdgpu", hrx_host_allocator_system(), &info_count,
+                                                       &infos))) {
         return context;
     }
+    std::vector<hrx_device_create_params_t> device_params;
+    device_params.reserve(info_count);
+    for (size_t i = 0; i < info_count; ++i) {
+        const size_t uri_length = infos[i].uri != nullptr ? std::strlen(infos[i].uri) : 0;
+        if (uri_length == 0 || infos[i].uri[uri_length - 1] == '/') {
+            continue;
+        }
+        device_params.push_back({ infos[i].uri, HRX_WAIT_FLAG_NONE });
+    }
+    hrx_device_group_t group = nullptr;
+    if (device_params.empty()) {
+        GGML_LOG_WARN("ggml_hrx: the HRX inventory has no AMD GPU endpoint; the backend registers no devices\n");
+    } else if (HRX_CHECK(hrx_device_group_create(runtime, device_params.size(), device_params.data(), &group))) {
+        context->group = group;
+    }
+    // The inventory's URIs are borrowed by the group call only; the group has copied what it needs by now.
+    hrx_host_allocator_free(hrx_host_allocator_system(), infos);
+    const size_t count = group != nullptr ? hrx_device_group_device_count(group) : 0;
     context->device_contexts.reserve(count);
     context->devices.reserve(count);
-    for (int i = 0; i < count; ++i) {
-        hrx_device_t hrx_device = nullptr;
-        if (!HRX_CHECK(hrx_gpu_device_get(i, &hrx_device)) || hrx_device == nullptr) {
+    for (size_t i = 0; i < count; ++i) {
+        // Borrowed from the group; the registry retains its own reference so the device outlives a group release.
+        hrx_device_t hrx_device = hrx_device_group_get_device(group, i);
+        if (hrx_device == nullptr) {
             continue;
         }
         hrx_device_retain(hrx_device);
@@ -2114,22 +2190,35 @@ static std::unique_ptr<ggml_backend_hrx_reg_context> create_registry_context() {
         if (device_ctx->use_direct_host_bindings) {
             GGML_LOG_INFO("ggml_hrx: direct coherent host bindings enabled by GGML_HRX_USE_UNIFIED_MEMORY\n");
         }
+        // The queue the streams are created on. Family 0 is the device's compute family (dispatch + transfer + host
+        // call + atomic roles), and ordinal 0 of it is the provisioned queue libhrx's device->dispatch_queue used to
+        // be -- so the stream below lands on the same native queue it did before the re-architecture. A device that
+        // provisions no queue in family 0 still supports acquisition; take one, and it is released the same way.
+        hrx_queue_t queue = hrx_device_get_queue(hrx_device, 0, 0);
+        if (queue != nullptr) {
+            hrx_queue_retain(queue);
+        } else if (!HRX_CHECK(hrx_queue_acquire(hrx_device, 0, nullptr, &queue))) {
+            hrx_device_release(hrx_device);
+            continue;
+        }
+        device_ctx->queue                = queue;
+        device_ctx->queue_family_ordinal = 0;
         const std::optional<std::string> name =
             device_string_property(hrx_device, HRX_DEVICE_PROPERTY_NAME, "query HRX device name");
         const std::optional<std::string> architecture =
             device_string_property(hrx_device, HRX_DEVICE_PROPERTY_ARCHITECTURE, "query HRX device architecture");
         if (!name || !architecture) {
-            hrx_device_release(hrx_device);
+            release_device_resources(device_ctx.get());
             continue;
         }
         uint64_t memory = 0;
         if (!HRX_CHECK(
                 hrx_device_get_property(hrx_device, HRX_DEVICE_PROPERTY_TOTAL_MEMORY, &memory, sizeof(memory)))) {
-            hrx_device_release(hrx_device);
+            release_device_resources(device_ctx.get());
             continue;
         }
-        if (!HRX_CHECK(hrx_stream_create(hrx_device, 0, &device_ctx->buffer_stream))) {
-            hrx_device_release(hrx_device);
+        if (!HRX_CHECK(hrx_stream_create(device_ctx->queue, 0, &device_ctx->buffer_stream))) {
+            release_device_resources(device_ctx.get());
             continue;
         }
         device_ctx->memory_total      = static_cast<size_t>(memory);
@@ -2151,7 +2240,7 @@ static std::unique_ptr<ggml_backend_hrx_reg_context> create_registry_context() {
             // sends the operator to the wrong resource. The wording is a pure function so both branches are tested.
             GGML_LOG_ERROR("%s\n", ggml::hrx::onebit::pool_refusal_note(terms, device_total, device_free,
                                                                        device_ctx->name.c_str()).c_str());
-            hrx_device_release(hrx_device);
+            release_device_resources(device_ctx.get());
             continue;
         }
         if (device_ctx->memory_budget != 0) {

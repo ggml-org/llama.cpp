@@ -1097,7 +1097,6 @@ static Status prepare_program_constant_buffers(const CommandProgramExecutionCont
         HRX_MEMORY_TYPE_DEVICE_LOCAL,
         HRX_MEMORY_ACCESS_ALL,
         HRX_BUFFER_USAGE_DEFAULT,
-        0,
     };
     for (const ProgramConstantImage & image : images) {
         if (!image.read) {
@@ -1781,7 +1780,6 @@ static Status record_prepared_kernel_command(hrx_graph_t                  graph,
         command.kernel.constants.size(),
         refs.data(),
         refs.size(),
-        0,
     };
     const std::vector<hrx_graph_node_t> dependency_nodes = dependencies.dependencies(command.kernel.bindings);
     hrx_graph_node_t node = nullptr;
@@ -1882,7 +1880,10 @@ static RecordedCommandGraph record_prepared_command_graph(const CommandProgramEx
     retain_prepared_command_graph_resources(prepared, allocation, recorded);
 
     hrx_graph_exec_t exec = nullptr;
-    if (ErrorResult error = take_status(hrx_graph_instantiate(recorded.graph, 0, &exec))) {
+    // hrx_graph_instantiate takes the queue the exec runs on now (a graph exec used to be device-wide). This replay is
+    // launched on context.stream, so the stream's own queue is the exact binding -- and it is the same queue the
+    // dispatches in the graph were recorded against.
+    if (ErrorResult error = take_status(hrx_graph_instantiate(recorded.graph, hrx_stream_get_queue(context.stream), 0, &exec))) {
         recorded.status.log("instantiate HRX graph replay: %s", error->c_str());
         return recorded;
     }
@@ -1901,7 +1902,7 @@ static bool execute_prepared_kernel_command_via_graph(const CommandProgramExecut
     Status                 status = record_prepared_kernel_command(graph, dependencies, command);
     hrx_graph_exec_t       exec   = nullptr;
     if (status.success()) {
-        if (ErrorResult error = take_status(hrx_graph_instantiate(graph, 0, &exec))) {
+        if (ErrorResult error = take_status(hrx_graph_instantiate(graph, hrx_stream_get_queue(context.stream), 0, &exec))) {
             status.log("instantiate diagnostic graph: %s", error->c_str());
         }
     }
@@ -1941,7 +1942,7 @@ static bool execute_prepared_command_prefix_via_graph(const CommandProgramExecut
 
     hrx_graph_exec_t exec = nullptr;
     if (status.success()) {
-        if (ErrorResult error = take_status(hrx_graph_instantiate(graph, 0, &exec))) {
+        if (ErrorResult error = take_status(hrx_graph_instantiate(graph, hrx_stream_get_queue(context.stream), 0, &exec))) {
             status.log("instantiate diagnostic prefix graph: %s", error->c_str());
         }
     }

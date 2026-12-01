@@ -42,6 +42,12 @@ struct ggml_backend_hrx_buffer_context {
 
 struct ggml_backend_hrx_device_context {
     hrx_device_t                                   device = nullptr;
+    // The device's compute queue (family 0, ordinal 0), retained by this context. HRX streams are created on a queue
+    // now, not on a device, and the synchronous h2d/d2h transfers take one too. It is the same native queue the old
+    // hrx_stream_create(device, ...) wrapped (libhrx's device->dispatch_queue), so no call site gained or lost a queue.
+    hrx_queue_t                                    queue = nullptr;
+    // The queue family ordinal the queue above belongs to; the device-address query needs it back (dmabuf export).
+    uint32_t                                       queue_family_ordinal = 0;
     std::string                                    name;
     std::string                                    description;
     std::string                                    architecture;
@@ -94,7 +100,12 @@ struct ggml_backend_hrx_context {
 };
 
 struct ggml_backend_hrx_reg_context {
+    // Owned-group runtime (hrx-system 5fbb30ba84): the process-wide `hrx_gpu_*` lifecycle is gone, so the registry owns
+    // its runtime and the one device group created from it, and every device/queue/stream below is released before the
+    // group, and the group before the runtime, in ~ggml_backend_hrx_reg_context.
     bool                                                          initialized = false;
+    hrx_runtime_t                                                 runtime     = nullptr;
+    hrx_device_group_t                                            group       = nullptr;
     std::vector<std::unique_ptr<ggml_backend_hrx_device_context>> device_contexts;
     std::vector<ggml_backend_device>                              devices;
 
