@@ -7953,25 +7953,26 @@ struct test_pool1d : public test_case {
 struct test_conv_transpose_1d : public test_case {
     const std::array<int64_t, 4> ne_input;
     const std::array<int64_t, 4> ne_kernel;
+    const ggml_type type_kernel;
 
     const int s0; // stride
     const int p0; // padding
     const int d0; // dilation
 
     std::string vars() override {
-        return VARS_TO_STR5(ne_input, ne_kernel, s0, p0, d0);
+        return VARS_TO_STR6(ne_input, ne_kernel, s0, p0, d0, type_kernel);
     }
 
     test_conv_transpose_1d(std::array<int64_t, 4> ne_input = {197, 32, 1, 1}, // [input_width, input_channels, 1 /* assert in cpu kernel*/, 1 (should be batch)]
                            std::array<int64_t, 4> ne_kernel = {16, 32, 32, 1}, // [kernel_width, output_channels, input_channels, 1 (should be batch)]
-                           int s0 = 1, int p0 = 0, int d0 = 1)
-        : ne_input(ne_input), ne_kernel(ne_kernel), s0(s0), p0(p0), d0(d0) {}
+                           int s0 = 1, int p0 = 0, int d0 = 1, ggml_type type_kernel = GGML_TYPE_F32)
+        : ne_input(ne_input), ne_kernel(ne_kernel), type_kernel(type_kernel), s0(s0), p0(p0), d0(d0) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * input = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne_input.data());
         ggml_set_name(input, "input");
 
-        ggml_tensor * kernel = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne_kernel.data());
+        ggml_tensor * kernel = ggml_new_tensor(ctx, type_kernel, 4, ne_kernel.data());
         ggml_set_name(kernel, "kernel");
 
         ggml_tensor * out = ggml_conv_transpose_1d(ctx, kernel, input, s0, p0, d0);
@@ -12801,6 +12802,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
     test_cases.emplace_back(new test_conv_transpose_1d({33,32,1,1}, {20,24,32,1}, 10, 0, 1));
     test_cases.emplace_back(new test_conv_transpose_1d({35,33,1,1}, {11,17,33,1}, 5, 0, 1));
+    test_cases.emplace_back(new test_conv_transpose_1d({3, 2, 1, 1}, {2, 3, 2, 1}, 3, 0, 1, GGML_TYPE_F16));
+    test_cases.emplace_back(new test_conv_transpose_1d({35, 33, 1, 1}, {11, 17, 33, 1}, 5, 0, 1, GGML_TYPE_F16));
+    test_cases.emplace_back(new test_conv_transpose_1d({33, 32, 1, 1}, {20, 24, 32, 1}, 10, 0, 1, GGML_TYPE_F16));
 
     for (ggml_type type : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16}) {
         // ConvTranspose1d expressed as mul_mat + col2im (DAC decoder upsampling)
@@ -16032,6 +16036,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     test_cases.emplace_back(new test_conv_transpose_1d({128,  768,  1, 1}, {16, 384, 768,  1}, 8, 0, 1));
     test_cases.emplace_back(new test_conv_transpose_1d({1024, 384,  1, 1}, {8,  192, 384,  1}, 4, 0, 1));
     test_cases.emplace_back(new test_conv_transpose_1d({4096, 192,  1, 1}, {4,  96,  192,  1}, 2, 0, 1));
+
+    // Chatterbox Turbo HiFT upsampling layers for a 48-frame mel input.
+    for (ggml_type type_kernel : {GGML_TYPE_F32, GGML_TYPE_F16}) {
+        test_cases.emplace_back(new test_conv_transpose_1d({48,   512, 1, 1}, {16, 256, 512, 1}, 8, 0, 1, type_kernel));
+        test_cases.emplace_back(new test_conv_transpose_1d({384,  256, 1, 1}, {11, 128, 256, 1}, 5, 0, 1, type_kernel));
+        test_cases.emplace_back(new test_conv_transpose_1d({1920, 128, 1, 1}, {7,   64, 128, 1}, 3, 0, 1, type_kernel));
+    }
 
     test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {2, 1, 1, 1}, 1));
     // widths around the tiling threshold
