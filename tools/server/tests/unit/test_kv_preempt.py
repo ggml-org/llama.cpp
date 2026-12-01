@@ -15,6 +15,7 @@ def create_server():
     server.n_slots = N_SLOTS
     server.n_ctx = N_CTX
     server.kv_unified = True
+    server.server_metrics = True
     server.temperature = 0.0
     yield
 
@@ -27,6 +28,17 @@ def run_completions(n_predict_vals):
     return parallel_function_calls(tasks)
 
 
+def get_preempt_metrics():
+    res = server.make_request("GET", "/metrics")
+    assert res.status_code == 200
+    values = {}
+    for line in res.body.splitlines():
+        for name in ("kv_preemptions_total", "kv_preempted_tokens_total"):
+            if line.startswith(f"llamacpp:{name} "):
+                values[name] = float(line.split(" ", 1)[1])
+    return values
+
+
 def stream_completion(n_predict):
     chunks = list(server.make_stream_request("POST", "/completion", data={
         "prompt": "A",
@@ -37,21 +49,24 @@ def stream_completion(n_predict):
 
 
 @pytest.mark.parametrize(
-    "n_predict_vals",
+    "n_predict_vals,expect_preempt",
     [
-        [70, 70, 70, 70],
-        [90, 90, 40, 90],
-        [90, 90, 90, 90],
-        [80, 40, 80, 80],
+        ([70, 70, 70, 70], True),
+        ([90, 90, 40, 90], True),
+        ([90, 90, 90, 90], True),
+        ([80, 40, 80, 80], False),  # the short request ends in time, the pool is enough
     ],
 )
-def test_kv_preempt_completes_all(n_predict_vals):
+def test_kv_preempt_completes_all(n_predict_vals, expect_preempt):
     server.start()
     results = run_completions(n_predict_vals)
     for res, n_predict in zip(results, n_predict_vals):
         assert res.status_code == 200
         assert res.body["timings"]["predicted_n"] == n_predict
         assert len(res.body["content"]) > 0
+    metrics = get_preempt_metrics()
+    assert (metrics["kv_preemptions_total"] > 0) == expect_preempt
+    assert (metrics["kv_preempted_tokens_total"] > 0) == expect_preempt
 
 
 def test_kv_preempt_streams_without_errors():
@@ -72,6 +87,7 @@ def test_kv_preempt_no_pressure_is_unchanged():
     for res in results:
         assert res.status_code == 200
         assert res.body["timings"]["predicted_n"] == 20
+    assert get_preempt_metrics() == {"kv_preemptions_total": 0, "kv_preempted_tokens_total": 0}
 
 
 # a group of completions shares its prompt and cannot be paused: a pausable request waits for it instead of failing

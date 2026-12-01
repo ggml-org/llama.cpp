@@ -4825,6 +4825,9 @@ private:
             victim->preempt_state  = victim->state == SLOT_STATE_GENERATING ? SLOT_STATE_GENERATING : SLOT_STATE_PROCESSING_PROMPT;
         }
 
+        metrics.n_kv_preempted++;
+        metrics.n_kv_preempted_tokens += victim->prompt.n_tokens();
+
         victim->prompt_clear();
         victim->state         = SLOT_STATE_PREEMPTED;
         victim->preempt_epoch = n_slot_release;
