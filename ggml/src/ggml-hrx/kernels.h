@@ -59,6 +59,36 @@ inline constexpr const char * unary_f32 = ggml_hrx_symbol_unary_f32;
 // elementwise/unary_f32.loom
 inline constexpr const char * unary_f32_rows = ggml_hrx_symbol_unary_f32_rows;
 
+// norm/l2_norm_f32.loom
+inline constexpr const char * l2_norm_f32 = ggml_hrx_symbol_l2_norm_f32;
+
+// norm/rms_norm_f32.loom
+inline constexpr const char * rms_norm_f32_rows = ggml_hrx_symbol_rms_norm_f32_rows;
+
+// norm/rms_norm_f32.loom
+inline constexpr const char * rms_norm_f32 = ggml_hrx_symbol_rms_norm_f32;
+
+// norm/rms_norm_f32.loom
+inline constexpr const char * rms_norm_f32_wg = ggml_hrx_symbol_rms_norm_f32_wg;
+
+// rope/rope_f32.loom
+inline constexpr const char * rope_f32 = ggml_hrx_symbol_rope_f32;
+
+// rows/get_rows_f32.loom
+inline constexpr const char * get_rows_f32 = ggml_hrx_symbol_get_rows_f32;
+
+// rows/get_rows_f32.loom
+inline constexpr const char * get_rows_f32_rows = ggml_hrx_symbol_get_rows_f32_rows;
+
+// rows/get_rows_f32.loom
+inline constexpr const char * get_rows_f32_stream = ggml_hrx_symbol_get_rows_f32_stream;
+
+// rows/get_rows_q4_k.loom
+inline constexpr const char * get_rows_q4_k = ggml_hrx_symbol_get_rows_q4_k;
+
+// softmax/soft_max_f32.loom
+inline constexpr const char * soft_max_f32 = ggml_hrx_symbol_soft_max_f32;
+
 } // namespace ggml_hrx_kernels
 
 // The target records of each device architecture: @ggml_wave32, @ggml_wave64, @ggml_gfx11 and @ggml_gfx12.

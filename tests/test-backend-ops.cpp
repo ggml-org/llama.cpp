@@ -16723,8 +16723,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         test_cases.emplace_back(new test_get_rows(GGML_TYPE_F16, 2560, 65536, r, 1, 1, false));
     }
 
-    // Qwen3.8 27B: PAD of the decode row and of a batch
+    // Qwen3.8 27B: Q4_K token embedding (248320 x 5120) for one token, an MTP verify batch and a prefill batch
+    for (int r : {1, 4, 2048}) {
+        test_cases.emplace_back(new test_get_rows(GGML_TYPE_Q4_K, 5120, 248320, r, 1, 1, false));
+    }
+
+    // Qwen3.8 27B: L2 norm of the 16 q/k heads of 128 values, PAD of the decode row and of a batch
     for (int n : {1, 4, 512}) {
+        test_cases.emplace_back(new test_l2_norm(GGML_TYPE_F32, { 128, 16, n, 1 }, 1e-6f, false, false));
         test_cases.emplace_back(new test_pad(GGML_TYPE_F32, { 5120, n, 1, 1 }, 3, 0, false));
     }
 
