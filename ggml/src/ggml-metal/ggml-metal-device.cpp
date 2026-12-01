@@ -980,6 +980,17 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma(ggml_
     return res;
 }
 
+// MXFP4 weights can exceed the FP16 range for either activation type.
+static bool ggml_metal_mul_mm_use_f32(const ggml_tensor * op, const ggml_metal_device_props * props) {
+    const ggml_type rhs = op->src[1]->type;
+    const bool requested = ggml_prec_get_src(op, 1) == GGML_PREC_F32;
+    if (op->src[0]->type == GGML_TYPE_MXFP4 && (rhs == GGML_TYPE_F16 || rhs == GGML_TYPE_F32)) {
+        // The precompiled base library can have FP16 simdgroup tiles even on a BF16 device.
+        return requested || !props->has_tensor || !props->has_bfloat;
+    }
+    return requested && rhs == GGML_TYPE_F32;
+}
+
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_metal_library_t lib, const ggml_tensor * op) {
     char base[256];
     char name[256];
@@ -1000,9 +1011,10 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
         ggml_prec_get_src(op, 1) == GGML_PREC_BF16 && tsrc1 == GGML_TYPE_F32 &&
         (has_tensor ? tsrc0 == GGML_TYPE_F32 : tsrc0 != GGML_TYPE_BF16);
 
-    const bool prec_f32 = ggml_prec_get_src(op, 1) == GGML_PREC_F32 && tsrc1 == GGML_TYPE_F32;
+    const bool prec_f32 = ggml_metal_mul_mm_use_f32(op, props_dev);
+    const bool use_tensor = has_tensor && !prec_f32;
 
-    const bool bc_out = has_tensor
+    const bool bc_out = use_tensor
         ? (op->ne[0] % NRA != 0 || op->ne[1] % NRB != 0)
         : (op->ne[0] % 64  != 0 || op->ne[1] % 32  != 0);
 
@@ -1011,8 +1023,6 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
     const int16_t ne13 = (int16_t) op->src[1]->ne[3];
     const int16_t r2   = (int16_t) (ne12 / op->src[0]->ne[2]);
     const int16_t r3   = (int16_t) (ne13 / op->src[0]->ne[3]);
-
-    const bool use_tensor = has_tensor && !prec_f32;
 
     const char * infix = use_tensor ? "_tensor" : "";
     const char * suffix = prec_f32 ? "_prec_f32" : (prec_bf16 ? "_prec_bf16" : "");
@@ -1346,7 +1356,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id(ggml_m
         ggml_prec_get_src(op, 1) == GGML_PREC_BF16 && tsrc1 == GGML_TYPE_F32 &&
         tsrc0 != GGML_TYPE_BF16 && tsrc0 != GGML_TYPE_MXFP4 && tsrc0 != GGML_TYPE_NVFP4;
 
-    const bool prec_f32 = ggml_prec_get_src(op, 1) == GGML_PREC_F32 && tsrc1 == GGML_TYPE_F32;
+    const bool prec_f32 = ggml_metal_mul_mm_use_f32(op, props_dev);
 
     const bool bc_inp = op->src[0]->ne[0] % 32 != 0;
 

@@ -3048,13 +3048,15 @@ static inline half e2m1_dq1(uint32_t n) {
     return (n & 8) ? -c : c;
 }
 
-// low / high nibbles of the 4 bytes of w, in byte order, scaled by 2^-14
-static inline float4 e2m1_lo4(uint32_t w) {
-    return float4(e2m1_dq1(w), e2m1_dq1(w >> 8), e2m1_dq1(w >> 16), e2m1_dq1(w >> 24));
+// Low / high nibbles in byte order, scaled by 2^-14.
+template<typename V = float4>
+static inline V e2m1_lo4(uint32_t w) {
+    return V(e2m1_dq1(w), e2m1_dq1(w >> 8), e2m1_dq1(w >> 16), e2m1_dq1(w >> 24));
 }
 
-static inline float4 e2m1_hi4(uint32_t w) {
-    return float4(e2m1_dq1(w >> 4), e2m1_dq1(w >> 12), e2m1_dq1(w >> 20), e2m1_dq1(w >> 28));
+template<typename V = float4>
+static inline V e2m1_hi4(uint32_t w) {
+    return V(e2m1_dq1(w >> 4), e2m1_dq1(w >> 12), e2m1_dq1(w >> 20), e2m1_dq1(w >> 28));
 }
 
 template<int NR0, typename args_t>
@@ -3119,15 +3121,20 @@ void kernel_mul_mv_mxfp4_f32_impl(
             const uint32_t w0 = (a >> sh) | ((b << 1) << (31 - sh));
             const uint32_t w1 = (b >> sh) | ((c << 1) << (31 - sh));
 
-            float4 acc1 = yl[0]*e2m1_lo4(w0);
-            float4 acc2 = yl[1]*e2m1_hi4(w0);
-            float4 acc3 = yl[2]*e2m1_lo4(w1);
-            float4 acc4 = yl[3]*e2m1_hi4(w1);
+            // Shift part of the block exponent onto the nibbles before the FP32 dot.
+            // At the low end keep the original 2^-14 headroom for accumulation.
+            // At the high end even a 0.5 nibble multiplies a normal RHS by at least one.
+            const int e = xb.e;
+            const int shift = e == 255 ? 0 : clamp(e - 127, -14, 1);
+            const half gain = as_type<half>(ushort((15 + 14 + shift) << 10));
+            const float scale = as_type<float>(uint(e - shift) << 23);
+            float4 acc1 = yl[0]*float4(gain * e2m1_lo4<half4>(w0));
+            float4 acc2 = yl[1]*float4(gain * e2m1_hi4<half4>(w0));
+            float4 acc3 = yl[2]*float4(gain * e2m1_lo4<half4>(w1));
+            float4 acc4 = yl[3]*float4(gain * e2m1_hi4<half4>(w1));
 
             acc1 = (acc1 + acc3) + (acc2 + acc4);
-
-            // 16384 undoes the 2^-14 of the decode
-            sumf[row] += (e8m0_to_fp32(xb.e)*16384.0f) * ((acc1[0] + acc1[1]) + (acc1[2] + acc1[3]));
+            sumf[row] += scale * ((acc1[0] + acc1[1]) + (acc1[2] + acc1[3]));
         }
 
         yb += 16 * QK_MXFP4;
