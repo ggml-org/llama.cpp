@@ -2211,185 +2211,173 @@ static void ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
 }
 
 enum class ggml_cuda_mul_mat_path {
-    cublas,
-    mmvf,
-    mmvf_transposed,
-    mmf,
+    none,
     mmvq,
     mmq_few,
     mmq,
-    fp8,
 };
 
-static ggml_cuda_mul_mat_path ggml_cuda_mul_mat_select(
-        const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, int device) {
-    // Clearing padding on a weight view can overwrite its parent.
-    const bool bad_padding_clear = ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE
+// Scratch planning and dispatch must agree on the packed activation layout.
+static ggml_cuda_mul_mat_path ggml_cuda_mul_mat_q_path(
+        const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, const ggml_tensor * ids, int cc) {
+    if (ggml_cuda_should_use_mmq_few(src0, src1, ids, cc)) {
+        return ggml_cuda_mul_mat_path::mmq_few;
+    }
+    const bool use_mmvq = ids ?
+        dst->ne[2] <= MMVQ_MAX_BATCH_SIZE && ggml_is_quantized(src0->type) &&
+            dst->ne[2] <= get_mmvq_mmid_max_batch(src0->type, cc) :
+        ggml_cuda_should_use_mmvq(src0->type, cc, src1->ne[1]);
+    if (use_mmvq) {
+        return ggml_cuda_mul_mat_path::mmvq;
+    }
+    if (ggml_cuda_should_use_mmq(src0->type, cc, ids ? src1->ne[2] : src1->ne[1], ids ? src0->ne[2] : 0)) {
+        return ggml_cuda_mul_mat_path::mmq;
+    }
+    return ggml_cuda_mul_mat_path::none;
+}
+
+static bool ggml_cuda_mul_mat_bad_padding_clear(const ggml_tensor * src0) {
+    return ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE
         && ggml_nbytes(src0) != ggml_backend_buffer_get_alloc_size(src0->buffer, src0) && src0->view_src;
-    if (bad_padding_clear || (src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_BF16) || dst->type != GGML_TYPE_F32) {
-        return ggml_cuda_mul_mat_path::cublas;
+}
+
+// returns true if a scaled matmul applied its weight scale in-kernel (mmvq/mmq epilogue or cuBLASLt fp8 fold),
+// so the caller can skip the separate ggml_cuda_op_mul_mat_scale pass
+static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
+        ggml_tensor * dst, const ggml_tensor * scratch = nullptr) {
+    GGML_TENSOR_BINARY_OP_LOCALS
+
+    if (ggml_cuda_op_mul_mat_use_fwht(dst) && ggml_cuda_op_fwht(ctx, src1, dst)) {
+        return false;
     }
 
-    const int cc        = ggml_cuda_info().devices[device].cc;
-    const int warp_size = ggml_cuda_info().devices[device].warp_size;
-    const int64_t ne11  = src1->ne[1];
+    // mmvq and mmq can fold the weight scale (src[2]) into their epilogue for NVFP4 per-tensor scales
+    const bool scale_fold = ggml_get_src_scale(dst, 0) != NULL &&
+        src0->type == GGML_TYPE_NVFP4 && ggml_nelements(ggml_get_src_scale(dst, 0)) == 1;
+    ggml_cuda_mm_fusion_args_host fusion = {};
+    if (scale_fold) {
+        fusion.x_scale   = ggml_get_src_scale(dst, 0);
+        fusion.prec_src1 = ggml_prec_get_src(dst, 1);
+    }
+
+    // If src0 is a temporary compute buffer it may have some padding that needs to be cleared for mul_mat_vec_q or mul_mat_q.
+    // But if src0 is also a view of another tensor then this cannot be done safely because it may overwrite valid tensor data.
+    // Therefore, in such cases use cuBLAS.
+    const bool bad_padding_clear = ggml_cuda_mul_mat_bad_padding_clear(src0);
+    // MMVQ, MMQ and MMVF (BF16 and FP8 weights) also read a BF16 src1, MMF only an F32 src1
+    if (bad_padding_clear || (src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_BF16) || dst->type != GGML_TYPE_F32) {
+        ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
+        return false;
+    }
+
+    const int cc        = ggml_cuda_info().devices[ctx.device].cc;
+    const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
 
     if (ggml_cuda_should_use_mmvf(src0, src1->type, cc, warp_size, ne11, /*mul_mat_id =*/ false)) {
-        return ggml_cuda_mul_mat_path::mmvf;
+        // The custom vector kernel can be used over batched cuBLAS GEMM.
+        // But this is only faster for GPUs without tensor cores or with a thin src0 matrix (particularly KQV in attention)
+        ggml_cuda_mul_mat_vec_f(ctx, src0, src1, nullptr, dst);
+        return false;
     }
     // A transposed vector can still use MMVF (i.e. ne01 == 1)
-    if (src0->ne[1] == 1 && ne11 > MMVF_MAX_BATCH_SIZE && dst->ne[2] == 1 && dst->ne[3] == 1
+    if (ne01 == 1 && ne11 > MMVF_MAX_BATCH_SIZE && ne2 == 1 && ne3 == 1
             && src0->type == GGML_TYPE_F32
             && ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst)
             && ggml_cuda_should_use_mmvf(src1, src0->type, cc, warp_size, /*ne11 =*/ 1, /*mul_mat_id =*/ false)) {
-        return ggml_cuda_mul_mat_path::mmvf_transposed;
-    }
-    if (src1->type == GGML_TYPE_F32 && ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, ne11, /*mul_mat_id =*/ false)) {
-        return ggml_cuda_mul_mat_path::mmf;
-    }
-    // Few-row MMQ takes priority over both MMVQ and regular MMQ.
-    if (ggml_cuda_should_use_mmq_few(src0, src1, nullptr, cc)) {
-        return ggml_cuda_mul_mat_path::mmq_few;
-    }
-    if (ggml_cuda_should_use_mmvq(src0->type, cc, ne11)) {
-        return ggml_cuda_mul_mat_path::mmvq;
-    }
-    if (ggml_cuda_should_use_mmq(src0->type, cc, ne11, /*n_experts =*/ 0)) {
-        return ggml_cuda_mul_mat_path::mmq;
-    }
-    if (src0->type == GGML_TYPE_F8_E4M3 && ggml_prec_get_acc(dst) != GGML_PREC_F32) {
-        return ggml_cuda_mul_mat_path::fp8;
-    }
-    return ggml_cuda_mul_mat_path::cublas;
-}
-
-static ggml_cuda_mm_fusion_args_host ggml_cuda_mul_mat_scale_fusion(const ggml_tensor * src0, const ggml_tensor * dst) {
-    const ggml_tensor * scale = ggml_get_src_scale(dst, 0);
-    ggml_cuda_mm_fusion_args_host fusion = {};
-    const bool routed = dst->op == GGML_OP_MUL_MAT_ID;
-    if (scale && src0->type == GGML_TYPE_NVFP4 &&
-            ggml_nelements(scale) == (routed ? src0->ne[2] : 1) && (!routed || ggml_is_contiguous(scale))) {
-        fusion.x_scale = scale;
-        fusion.prec_src1 = ggml_prec_get_src(dst, 1);
-    }
-    return fusion;
-}
-
-static bool ggml_cuda_run_mmq(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
-        const ggml_tensor * ids, ggml_tensor * dst, const ggml_cuda_mm_fusion_args_host & fusion, const ggml_tensor * scratch) {
-    const ggml_tensor * swiglu_scratch = src1->op == GGML_OP_GLU ? scratch : nullptr;
-    ggml_cuda_mul_mat_q(ctx, src0, src1, ids, dst, fusion.x_scale ? &fusion : nullptr,
-        swiglu_scratch, swiglu_scratch ? nullptr : scratch);
-    return fusion.x_scale != nullptr;
-}
-
-// Returns true if the kernel applied the weight scale.
-static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
-        ggml_tensor * dst, const ggml_tensor * scratch = nullptr) {
-    if (!scratch && ggml_cuda_op_mul_mat_use_fwht(dst) && ggml_cuda_op_fwht(ctx, src1, dst)) {
+        ggml_tensor dst_vec = *dst;
+        dst_vec.ne[0] = ne11;
+        dst_vec.ne[1] = 1;
+        dst_vec.nb[1] = dst_vec.nb[0]*ne11;
+        dst_vec.nb[2] = dst_vec.nb[1];
+        dst_vec.nb[3] = dst_vec.nb[1];
+        ggml_cuda_mul_mat_vec_f(ctx, src1, src0, nullptr, &dst_vec);
         return false;
     }
-    const ggml_cuda_mm_fusion_args_host fusion = ggml_cuda_mul_mat_scale_fusion(src0, dst);
-    const auto path = ggml_cuda_mul_mat_select(src0, src1, dst, ctx.device);
-    GGML_ASSERT(!scratch || path == ggml_cuda_mul_mat_path::mmvq || path == ggml_cuda_mul_mat_path::mmq);
-    switch (path) {
-        case ggml_cuda_mul_mat_path::mmvf:
-            ggml_cuda_mul_mat_vec_f(ctx, src0, src1, nullptr, dst);
-            return false;
-        case ggml_cuda_mul_mat_path::mmvf_transposed: {
-            ggml_tensor dst_vec = *dst;
-            dst_vec.ne[0] = src1->ne[1];
-            dst_vec.ne[1] = 1;
-            dst_vec.nb[1] = dst_vec.nb[0]*dst_vec.ne[0];
-            dst_vec.nb[2] = dst_vec.nb[1];
-            dst_vec.nb[3] = dst_vec.nb[2];
-            ggml_cuda_mul_mat_vec_f(ctx, src1, src0, nullptr, &dst_vec);
-            return false;
+    if (src1->type == GGML_TYPE_F32 && ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, ne11, /*mul_mat_id =*/ false)) {
+        ggml_cuda_mul_mat_f(ctx, src0, src1, nullptr, dst);
+        return false;
+    }
+    // from a per-type number of src1 columns up to 24, few-row MMQ is faster than MMVQ and MMQ
+    const auto q_path = ggml_cuda_mul_mat_q_path(src0, src1, dst, nullptr, cc);
+    GGML_ASSERT(!scratch || q_path == ggml_cuda_mul_mat_path::mmvq || q_path == ggml_cuda_mul_mat_path::mmq);
+    if (q_path == ggml_cuda_mul_mat_path::mmvq) {
+        const bool fold = scale_fold && ggml_cuda_should_fuse_mul_mat_vec_q(dst);
+        ggml_cuda_mul_mat_vec_q(ctx, src0, src1, nullptr, dst, fold ? &fusion : nullptr, scratch);
+        return fold;
+    }
+    if (q_path == ggml_cuda_mul_mat_path::mmq_few) {
+        ggml_cuda_mul_mat_q_few(ctx, src0, src1, nullptr, dst);
+        return false;
+    }
+    if (q_path == ggml_cuda_mul_mat_path::mmq) {
+        ggml_cuda_mul_mat_q(ctx, src0, src1, nullptr, dst, scale_fold ? &fusion : nullptr, scratch);
+        return scale_fold;
+    }
+    if (src0->type == GGML_TYPE_F8_E4M3 && ggml_prec_get_acc(dst) != GGML_PREC_F32) {
+        const ggml_tensor * w_scale      = ggml_get_src_scale(dst, 0);
+        const ggml_tensor * weight_scale = w_scale && ggml_nelements(w_scale) == 1 ? w_scale : nullptr;
+        if (ggml_cuda_mul_mat_fp8(ctx, src0, src1, dst, weight_scale)) {
+            return weight_scale != nullptr;
         }
-        case ggml_cuda_mul_mat_path::mmf:
-            ggml_cuda_mul_mat_f(ctx, src0, src1, nullptr, dst);
-            return false;
-        case ggml_cuda_mul_mat_path::mmvq: {
-            const bool fold = fusion.x_scale && ggml_cuda_should_fuse_mul_mat_vec_q(dst);
-            ggml_cuda_mul_mat_vec_q(ctx, src0, src1, nullptr, dst, fold ? &fusion : nullptr, scratch);
-            return fold;
-        }
-        case ggml_cuda_mul_mat_path::mmq_few:
-            ggml_cuda_mul_mat_q_few(ctx, src0, src1, nullptr, dst);
-            return false;
-        case ggml_cuda_mul_mat_path::mmq:
-            return ggml_cuda_run_mmq(ctx, src0, src1, nullptr, dst, fusion, scratch);
-        case ggml_cuda_mul_mat_path::fp8: {
-            const ggml_tensor * w_scale      = ggml_get_src_scale(dst, 0);
-            const ggml_tensor * weight_scale = w_scale && ggml_nelements(w_scale) == 1 ? w_scale : nullptr;
-            if (ggml_cuda_mul_mat_fp8(ctx, src0, src1, dst, weight_scale)) {
-                return weight_scale != nullptr;
-            }
-            break;
-        }
-        case ggml_cuda_mul_mat_path::cublas:
-            break;
     }
     ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
     return false;
 }
 
-static ggml_cuda_mul_mat_path ggml_cuda_mul_mat_id_select(const ggml_tensor * dst, int device) {
+// returns true when ggml_cuda_mul_mat_id takes the fallback path that requires stream synchronization
+// [TAG_MUL_MAT_ID_CUDA_GRAPHS]
+static bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int cc) {
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
-    const auto & dev = ggml_cuda_info().devices[device];
-    const int64_t ntokens = src1->ne[2];
+    const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
 
     if ((src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_BF16) || dst->type != GGML_TYPE_F32) {
-        return ggml_cuda_mul_mat_path::cublas;
+        return true;
     }
-    if (ggml_cuda_should_use_mmq_few(src0, src1, dst->src[2], dev.cc)) {
-        return ggml_cuda_mul_mat_path::mmq_few;
-    }
-    static_assert(MMVQ_MAX_BATCH_SIZE == MMVF_MAX_BATCH_SIZE);
-    if (ntokens <= MMVQ_MAX_BATCH_SIZE) {
+
+    if (dst->ne[2] <= MMVQ_MAX_BATCH_SIZE) {
         if (ggml_is_quantized(src0->type)) {
-            if (ntokens <= get_mmvq_mmid_max_batch(src0->type, dev.cc)) {
-                return ggml_cuda_mul_mat_path::mmvq;
+            if (dst->ne[2] <= get_mmvq_mmid_max_batch(src0->type, cc)) {
+                return false;
             }
-        } else if (ggml_cuda_should_use_mmvf(src0, src1->type, dev.cc, dev.warp_size, ntokens, /*mul_mat_id=*/true)) {
-            return ggml_cuda_mul_mat_path::mmvf;
+        } else if (ggml_cuda_should_use_mmvf(src0, src1->type, cc, warp_size, dst->ne[2], /*mul_mat_id =*/ true)) {
+            return false;
         }
     }
-    if (ggml_cuda_should_use_mmq(src0->type, dev.cc, ntokens, src0->ne[2])) {
-        return ggml_cuda_mul_mat_path::mmq;
-    }
-    if (src1->type == GGML_TYPE_F32 &&
-            ggml_cuda_should_use_mmf(src0->type, dev.cc, dev.warp_size, src0->ne, src0->nb, ntokens, /*mul_mat_id=*/true)) {
-        return ggml_cuda_mul_mat_path::mmf;
-    }
-    return ggml_cuda_mul_mat_path::cublas;
-}
 
-// [TAG_MUL_MAT_ID_CUDA_GRAPHS]
-static bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, int device) {
-    return ggml_cuda_mul_mat_id_select(dst, device) == ggml_cuda_mul_mat_path::cublas;
+    if (ggml_cuda_should_use_mmq_few(src0, src1, dst->src[2], cc)) {
+        return false;
+    }
+
+    if (ggml_cuda_should_use_mmq(src0->type, cc, src1->ne[2], /*n_experts=*/src0->ne[2])) {
+        return false;
+    }
+
+    if (src1->type == GGML_TYPE_F32 && ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, src1->ne[2], /*mul_mat_id=*/true)) {
+        return false;
+    }
+
+    return true;
 }
 
 static ggml_cuda_mul_mat_path ggml_cuda_scratch_mat_path(const ggml_tensor * dst, int device) {
     const ggml_tensor * weights = dst->src[0];
     const ggml_tensor * src = dst->src[1];
     if (!weights->buffer || !ggml_backend_buft_is_cuda(weights->buffer->buft) ||
-            !ggml_is_quantized(weights->type) || ggml_is_empty(dst) ||
+            !ggml_is_quantized(weights->type) || ggml_is_empty(dst) || dst->type != GGML_TYPE_F32 ||
             src->type != GGML_TYPE_F32 || !ggml_is_contiguous(src)) {
-        return ggml_cuda_mul_mat_path::cublas;
+        return ggml_cuda_mul_mat_path::none;
     }
-    if (dst->op == GGML_OP_MUL_MAT_ID) {
-        const ggml_tensor * ids = dst->src[2];
+    const ggml_tensor * ids = dst->op == GGML_OP_MUL_MAT_ID ? dst->src[2] : nullptr;
+    if (ids) {
         if (src->ne[3] != 1 || ids->type != GGML_TYPE_I32 || ids->nb[0] != sizeof(int32_t)) {
-            return ggml_cuda_mul_mat_path::cublas;
+            return ggml_cuda_mul_mat_path::none;
         }
-        return ggml_cuda_mul_mat_id_select(dst, device);
+    } else if (!ggml_is_matrix(src) || !ggml_is_matrix(weights) || ggml_cuda_op_mul_mat_use_fwht(dst) ||
+            ggml_cuda_mul_mat_bad_padding_clear(weights)) {
+        return ggml_cuda_mul_mat_path::none;
     }
-    if (!ggml_is_matrix(src) || !ggml_is_matrix(weights) || ggml_cuda_op_mul_mat_use_fwht(dst)) {
-        return ggml_cuda_mul_mat_path::cublas;
-    }
-    return ggml_cuda_mul_mat_select(weights, src, dst, device);
+    return ggml_cuda_mul_mat_q_path(weights, src, dst, ids, ggml_cuda_info().devices[device].cc);
 }
 
 static bool ggml_cuda_swiglu_mmq_matches(const ggml_cgraph * cgraph, int i, int device) {
@@ -2425,7 +2413,8 @@ static const ggml_tensor * ggml_cuda_activation_scratch(const ggml_cgraph * cgra
     return static_cast<const ggml_tensor *>(producer->extra);
 }
 
-static void ggml_cuda_run_matmul(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_tensor * scratch = nullptr);
+static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tensor * dst,
+        const ggml_tensor * scratch = nullptr);
 
 static bool ggml_cuda_try_fuse_swiglu_mmq(ggml_backend_cuda_context * ctx, ggml_cgraph * cgraph, int i) {
     if (cgraph->nodes[i]->op != GGML_OP_GLU || i + 1 >= cgraph->n_nodes) {
@@ -2440,8 +2429,7 @@ static bool ggml_cuda_try_fuse_swiglu_mmq(ggml_backend_cuda_context * ctx, ggml_
     if (!ggml_cuda_is_aligned(glu->src[0], 16) || !ggml_cuda_is_aligned(glu->src[1], 16)) {
         return false;
     }
-    ggml_cuda_run_matmul(*ctx, down, scratch);
-    return true;
+    return ggml_cuda_compute_forward(*ctx, down, scratch);
 }
 
 static const ggml_tensor * ggml_cuda_rms_norm_weight(const ggml_tensor * norm, const ggml_tensor * mul) {
@@ -2547,7 +2535,7 @@ static const ggml_tensor * ggml_cuda_try_pack_rms_norm(ggml_backend_cuda_context
     return scratch;
 }
 
-// Returns true if the kernel applied the per-expert weight scale.
+// returns true if a scaled matmul applied its weight scale in-kernel (mmvq/mmq epilogue fold)
 static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_tensor * scratch) {
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
@@ -2558,34 +2546,57 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
 
     GGML_TENSOR_BINARY_OP_LOCALS
 
-    const ggml_cuda_mm_fusion_args_host fusion = ggml_cuda_mul_mat_scale_fusion(src0, dst);
-    // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
-    const auto path = ggml_cuda_mul_mat_id_select(dst, ctx.device);
-    GGML_ASSERT(!scratch || path == ggml_cuda_mul_mat_path::mmvq || path == ggml_cuda_mul_mat_path::mmq);
-    switch (path) {
-        case ggml_cuda_mul_mat_path::mmvq: {
-            const bool fold = fusion.x_scale && ggml_cuda_should_fuse_mul_mat_vec_q(dst);
-            ggml_cuda_mul_mat_vec_q(ctx, src0, src1, ids, dst, fold ? &fusion : nullptr, scratch);
-            return fold;
-        }
-        case ggml_cuda_mul_mat_path::mmvf:
-            ggml_cuda_mul_mat_vec_f(ctx, src0, src1, ids, dst);
-            return false;
-        case ggml_cuda_mul_mat_path::mmq_few:
-            ggml_cuda_mul_mat_q_few(ctx, src0, src1, ids, dst);
-            return false;
-        case ggml_cuda_mul_mat_path::mmq:
-            return ggml_cuda_run_mmq(ctx, src0, src1, ids, dst, fusion, scratch);
-        case ggml_cuda_mul_mat_path::mmf:
-            ggml_cuda_mul_mat_f(ctx, src0, src1, ids, dst);
-            return false;
-        default:
-            break;
+    const int cc        = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+    const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
+
+    // mmvq and mmq can fold the per-expert weight scale (src[3]) into their epilogue for NVFP4
+    const bool scale_fold = ggml_get_src_scale(dst, 0) != NULL &&
+        src0->type == GGML_TYPE_NVFP4 && ggml_nelements(ggml_get_src_scale(dst, 0)) == src0->ne[2] &&
+        ggml_is_contiguous(ggml_get_src_scale(dst, 0));
+    ggml_cuda_mm_fusion_args_host fusion = {};
+    if (scale_fold) {
+        fusion.x_scale   = ggml_get_src_scale(dst, 0);
+        fusion.prec_src1 = ggml_prec_get_src(dst, 1);
     }
 
-    // The fallback path synchronizes the stream.
-    GGML_ASSERT(ggml_cuda_mul_mat_id_needs_sync(dst, ctx.device));
-    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
+    if ((src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16) && dst->type == GGML_TYPE_F32) {
+        // up to 24 tokens few-row MMQ is faster than MMQ, on DGX Spark also faster than MMVQ
+        const auto q_path = ggml_cuda_mul_mat_q_path(src0, src1, dst, ids, cc);
+        GGML_ASSERT(!scratch || q_path == ggml_cuda_mul_mat_path::mmvq || q_path == ggml_cuda_mul_mat_path::mmq);
+
+        static_assert(MMVQ_MAX_BATCH_SIZE == MMVF_MAX_BATCH_SIZE);
+        if (q_path != ggml_cuda_mul_mat_path::mmq_few && ne2 <= MMVQ_MAX_BATCH_SIZE) {
+            if (ggml_is_quantized(src0->type)) {
+                if (q_path == ggml_cuda_mul_mat_path::mmvq) {
+                    const bool fold = scale_fold && ggml_cuda_should_fuse_mul_mat_vec_q(dst);
+                    ggml_cuda_mul_mat_vec_q(ctx, src0, src1, ids, dst, fold ? &fusion : nullptr, scratch);
+                    return fold;
+                }
+            } else if (ggml_cuda_should_use_mmvf(src0, src1->type, cc, warp_size, ne2, /*mul_mat_id =*/ true)) {
+                ggml_cuda_mul_mat_vec_f(ctx, src0, src1, ids, dst);
+                return false;
+            }
+        }
+
+        if (q_path == ggml_cuda_mul_mat_path::mmq_few) {
+            ggml_cuda_mul_mat_q_few(ctx, src0, src1, ids, dst);
+            return false;
+        }
+
+        if (q_path == ggml_cuda_mul_mat_path::mmq) {
+            ggml_cuda_mul_mat_q(ctx, src0, src1, ids, dst, scale_fold ? &fusion : nullptr, scratch);
+            return scale_fold;
+        }
+
+        if (src1->type == GGML_TYPE_F32 && ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, src1->ne[2], /*mul_mat_id=*/true)) {
+            ggml_cuda_mul_mat_f(ctx, src0, src1, ids, dst);
+            return false;
+        }
+    }
+
+    // note: this path should not be reached when recording CUDA graphs, because it requires stream synchronization
+    GGML_ASSERT(ggml_cuda_mul_mat_id_needs_sync(dst, cc));
     cudaStream_t stream = ctx.stream();
 
     GGML_ASSERT(nb12 % nb11 == 0);
@@ -2776,15 +2787,8 @@ static void ggml_cuda_op_mul_mat_scale(ggml_backend_cuda_context & ctx, ggml_ten
     CUDA_CHECK(cudaGetLastError());
 }
 
-static void ggml_cuda_run_matmul(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_tensor * scratch) {
-    const bool scale_folded = dst->op == GGML_OP_MUL_MAT_ID ? ggml_cuda_mul_mat_id(ctx, dst, scratch) :
-        ggml_cuda_mul_mat(ctx, dst->src[0], dst->src[1], dst, scratch);
-    if (!scale_folded && ggml_get_src_scale(dst, 0)) {
-        ggml_cuda_op_mul_mat_scale(ctx, dst);
-    }
-}
-
-static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tensor * dst) {
+static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tensor * dst,
+        const ggml_tensor * scratch) {
     switch (dst->op) {
         case GGML_OP_ARGMAX:
             ggml_cuda_argmax(ctx, dst);
@@ -2975,10 +2979,18 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
         case GGML_OP_RMS_NORM_BACK:
             ggml_cuda_op_rms_norm_back(ctx, dst);
             break;
-        case GGML_OP_MUL_MAT:
-        case GGML_OP_MUL_MAT_ID:
-            ggml_cuda_run_matmul(ctx, dst);
-            break;
+        case GGML_OP_MUL_MAT: {
+                const bool scale_folded = ggml_cuda_mul_mat(ctx, dst->src[0], dst->src[1], dst, scratch);
+                if (ggml_get_src_scale(dst, 0) != NULL && !scale_folded) {
+                    ggml_cuda_op_mul_mat_scale(ctx, dst);
+                }
+            } break;
+        case GGML_OP_MUL_MAT_ID: {
+                const bool scale_folded = ggml_cuda_mul_mat_id(ctx, dst, scratch);
+                if (ggml_get_src_scale(dst, 0) != NULL && !scale_folded) {
+                    ggml_cuda_op_mul_mat_scale(ctx, dst);
+                }
+            } break;
         case GGML_OP_OUT_PROD:
             ggml_cuda_out_prod(ctx, dst);
             break;
@@ -3300,7 +3312,8 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
 
         // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
         if (node->op == GGML_OP_MUL_MAT_ID) {
-            if (ggml_cuda_mul_mat_id_needs_sync(node, ggml_cuda_get_device())) {
+            const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+            if (ggml_cuda_mul_mat_id_needs_sync(node, cc)) {
                 // the mul_mat_id fallback path synchronizes the stream, so we cannot use CUDA graphs
                 // ref: https://github.com/ggml-org/llama.cpp/pull/18958
                 use_cuda_graph = false;
@@ -3643,7 +3656,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                         auto packed = std::find_if(pending_rms_scratch.begin(), pending_rms_scratch.end(),
                             [node](const ggml_tensor * scratch) { return scratch->extra == node; });
                         if (packed != pending_rms_scratch.end()) {
-                            ggml_cuda_run_matmul(*cuda_ctx, node, *packed);
+                            GGML_ASSERT(ggml_cuda_compute_forward(*cuda_ctx, node, *packed));
                             pending_rms_scratch.erase(packed);
                             continue;
                         }

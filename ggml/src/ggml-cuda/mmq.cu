@@ -265,13 +265,14 @@ static __global__ void ggml_cuda_mmq_gather_q8_1(
 
 void ggml_cuda_mul_mat_q(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
-        const ggml_cuda_mm_fusion_args_host * fusion, const ggml_tensor * swiglu_scratch, const ggml_tensor * rms_scratch) {
+        const ggml_cuda_mm_fusion_args_host * fusion, const ggml_tensor * scratch) {
     GGML_ASSERT(        src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16);
     GGML_ASSERT(        dst->type  == GGML_TYPE_F32);
     GGML_ASSERT(!ids || ids->type  == GGML_TYPE_I32); // Optional, used for batched GGML_MUL_MAT_ID.
-    GGML_ASSERT(!(swiglu_scratch && rms_scratch));
     // An attached weight scale can still fold into the scratch-fed matmul epilogue.
-    GGML_ASSERT(!fusion || !fusion->gate || (!swiglu_scratch && !rms_scratch));
+    GGML_ASSERT(!fusion || !fusion->gate || !scratch);
+    const ggml_tensor * swiglu_scratch = src1->op == GGML_OP_GLU ? scratch : nullptr;
+    const ggml_tensor * rms_scratch = swiglu_scratch ? nullptr : scratch;
 
     // Fused gate/up/GLU: src0 is the up weight, dst the GLU output.
     // Fused scale (no gate): dst is the MUL_MAT whose attached weight scale is applied.
