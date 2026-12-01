@@ -29,7 +29,13 @@ static ggml_tensor * apertus_conv_2d(
         ggml_tensor * bias,
         int stride,
         int padding) {
-    cur = ggml_conv_2d(ctx0, weight, cur, stride, stride, padding, padding, 1, 1);
+    // Same as ggml_conv_2d, but keep im2col in F32: ggml_conv_2d uses F16 im2col for F32 weights.
+    ggml_tensor * im2col = ggml_im2col(ctx0, weight, cur, stride, stride, padding, padding, 1, 1, true, GGML_TYPE_F32);
+    cur = ggml_mul_mat(ctx0,
+            ggml_reshape_2d(ctx0, im2col, im2col->ne[0], im2col->ne[3] * im2col->ne[2] * im2col->ne[1]),
+            ggml_reshape_2d(ctx0, weight, weight->ne[0] * weight->ne[1] * weight->ne[2], weight->ne[3]));
+    cur = ggml_reshape_4d(ctx0, cur, im2col->ne[1], im2col->ne[2], im2col->ne[3], weight->ne[3]);
+    cur = ggml_cont(ctx0, ggml_permute(ctx0, cur, 0, 1, 3, 2));
     return apertus_add_channel_bias(ctx0, cur, bias);
 }
 
