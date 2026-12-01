@@ -17512,6 +17512,17 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                 if (ggml_flash_attn_ext_has_bias(op) && !ggml_flash_attn_ext_bias_is_indexed(op)) {
                     return false;
                 }
+                if (op->src[1]->ne[1] == 0 || (op->src[5] && op->src[5]->ne[0] == 0)) {
+                    return false;
+                }
+                for (const ggml_tensor * t : op->src) {
+                    if (t && (vk_tensor_offset(t) + t->view_offs) % device->properties.limits.minStorageBufferOffsetAlignment != 0) {
+                        return false;
+                    }
+                }
+                if ((vk_tensor_offset(op) + op->view_offs) % device->properties.limits.minStorageBufferOffsetAlignment != 0) {
+                    return false;
+                }
                 if (ggml_flash_attn_ext_bias_is_indexed(op) &&
                     ((uint64_t)ggml_nelements(op->src[6]) > UINT32_MAX || (uint64_t)ggml_nelements(op->src[7]) > UINT32_MAX)) {
                     return false;

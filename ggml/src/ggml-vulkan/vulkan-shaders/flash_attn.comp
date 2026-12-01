@@ -343,7 +343,7 @@ void main() {
                 [[unroll]] for (uint32_t c = 0; c < cols_per_thread; ++c) {
                     uint32_t kcol;
                     bool kv_active = fa_kv_index(j * Bc + c * cols_per_iter + col_tid, kcol);
-                    if (!kv_active) {
+                    if (!USE_KV_ROWS && !kv_active) {
                         continue;
                     }
 
@@ -358,6 +358,7 @@ void main() {
                     } else {
                         K_Tf = FLOAT_TYPEV4(data_kv4[k_offset / 4 + kcol * k_stride / 4 + d * D_split + d_tid]);
                     }
+                    K_Tf = kv_active ? K_Tf : FLOAT_TYPEV4(0);
                     [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
                         Sf[r][c] = dot_product(Q_cache[r], K_Tf, Sf[r][c]);
                     }
@@ -367,7 +368,7 @@ void main() {
             [[unroll]] for (uint32_t c = 0; c < cols_per_thread; ++c) {
                 uint32_t kcol;
                 bool kv_active = fa_kv_index(j * Bc + c * cols_per_iter + col_tid, kcol);
-                if (!kv_active) {
+                if (!USE_KV_ROWS && !kv_active) {
                     continue;
                 }
 
@@ -383,6 +384,7 @@ void main() {
                     } else {
                         K_Tf = FLOAT_TYPEV4(data_kv4[k_offset / 4 + kcol * k_stride / 4 + d * D_split + d_tid]);
                     }
+                    K_Tf = kv_active ? K_Tf : FLOAT_TYPEV4(0);
                     [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
                         Sf[r][c] = dot_product(Qf[tile_row(r) * qf_stride + d * D_split + d_tid], K_Tf, Sf[r][c]);
                     }
@@ -397,7 +399,8 @@ void main() {
 
         [[unroll]] for (uint32_t c = 0; c < cols_per_thread; ++c) {
             uint32_t kcol;
-            if (!fa_kv_index(j * Bc + c * cols_per_iter + col_tid, kcol)) {
+            const bool kv_active = fa_kv_index(j * Bc + c * cols_per_iter + col_tid, kcol);
+            if (!USE_KV_ROWS && !kv_active) {
                 continue;
             }
 
@@ -451,6 +454,8 @@ void main() {
                         }
                     }
                 }
+
+                k_dm = kv_active ? k_dm : ACC_TYPEV2(0);
 
                 [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
                     const uint qib = tile_row(r) * qf_stride + (d_tid * (HSK_per_thread / 4) + d_block) / 8;
@@ -552,7 +557,7 @@ void main() {
         [[unroll]] for (uint32_t c = 0; c < cols_per_thread; ++c) {
             uint32_t vcol;
             bool kv_active = fa_kv_index(j * Bc + c * cols_per_iter + col_tid, vcol);
-            if (!kv_active) {
+            if (!USE_KV_ROWS && !kv_active) {
                 continue;
             }
 
@@ -574,6 +579,7 @@ void main() {
                 } else {
                     Vf = FLOAT_TYPEV4(data_vv4[v_offset / 4 + vcol * v_stride / 4 + d * D_split + d_tid]);
                 }
+                Vf = kv_active ? Vf : FLOAT_TYPEV4(0);
                 [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
                     Of[r][d] += FLOAT_TYPEV4(Pf[r] * Vf);
                 }

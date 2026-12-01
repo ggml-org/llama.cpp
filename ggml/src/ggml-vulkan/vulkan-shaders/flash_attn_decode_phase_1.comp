@@ -93,6 +93,12 @@ shared shf16v4_alias {
     f16vec4 F16V4sh[ksh_size / 4];
 } F16V4Poolsh;
 
+#ifdef KV_ROWS
+int kv_row(const uint base, const uint lin) {
+    return lin < p.nek1 ? data_kv_rows[base + lin] : -1;
+}
+#endif
+
 void main() {
     const uint lane = gl_SubgroupInvocationID;
     const uint head_k_idx = gl_WorkGroupID.x % p.nek2;
@@ -124,7 +130,6 @@ void main() {
     const float NEG_FLT_MAX_OVER_2 = uintBitsToFloat(0xFEFFFFFF);
 #ifdef KV_ROWS
     const uint kv_rows_base = batch_idx * p.nek1;
-#define KV_ROW(lin) uint(max(data_kv_rows[kv_rows_base + min(lin, p.nek1 - 1)], 0))
 #endif
 
     float Maskf[p_reduce / SubGroupSize];
@@ -166,9 +171,11 @@ void main() {
             k_offset = min(k_offset, k_seq_boundary);
             const uint ksh_offset = (row_idx * TK + sh_chunk_r * TK * p_per_loop) / 4 + sh_chunk_c;
 #ifdef KV_ROWS
-            k_offset = k_head_base + KV_ROW(p_idx * p_reduce + row_idx) * k_dim / 4 + col_idx;
-#endif
+            const int kr = kv_row(kv_rows_base, p_idx * p_reduce + row_idx);
+            F16V4Poolsh.F16V4sh[ksh_offset] = kr >= 0 ? data_kv4[k_head_base + uint(kr) * k_dim / 4 + col_idx] : f16vec4(0.0f);
+#else
             F16V4Poolsh.F16V4sh[ksh_offset] = data_kv4[k_offset];
+#endif
         }
     }
 
@@ -184,9 +191,11 @@ void main() {
                     uint k_offset = k_base + row_idx * k_dim / 4 + col_idx;
                     k_offset = min(k_offset, k_seq_boundary);
 #ifdef KV_ROWS
-                    k_offset = k_head_base + KV_ROW(p_idx * p_reduce + row_idx) * k_dim / 4 + col_idx;
-#endif
+                    const int kr = kv_row(kv_rows_base, p_idx * p_reduce + row_idx);
+                    kv4_temp[idx] = kr >= 0 ? data_kv4[k_head_base + uint(kr) * k_dim / 4 + col_idx] : f16vec4(0.0f);
+#else
                     kv4_temp[idx] = data_kv4[k_offset];
+#endif
                 }
             }
         }
@@ -216,8 +225,8 @@ void main() {
                             const uint k_temp_offset = kv4_base_offset + row_idx * p.nbk1 / 4 + col_idx;
                             const uint ksh_temp_offset = sg * TM * TK / 4 + idx * SubGroupSize + lane;
 #ifdef KV_ROWS
-                            const uint k_row_offset = k_head_base + KV_ROW(k_base_row + row_idx) * p.nbk1 / 4 + loop * TK / 4 + col_idx;
-                            f16vec4 kv4_temp = (k_base_row + row_idx) < p.nek1 ? data_kv4[k_row_offset] : f16vec4(0.0f, 0.0f, 0.0f, 0.0f);
+                            const int kr = kv_row(kv_rows_base, k_base_row + row_idx);
+                            f16vec4 kv4_temp = kr >= 0 ? data_kv4[k_head_base + uint(kr) * p.nbk1 / 4 + loop * TK / 4 + col_idx] : f16vec4(0.0f);
 #else
                             f16vec4 kv4_temp = (k_base_row + row_idx) < p.nek1 ? data_kv4[k_temp_offset] : f16vec4(0.0f, 0.0f, 0.0f, 0.0f);
 #endif

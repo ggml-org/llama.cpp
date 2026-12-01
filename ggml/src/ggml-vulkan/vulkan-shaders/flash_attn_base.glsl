@@ -173,6 +173,7 @@ uint32_t i, N, KV, split_k_index, Tr, start_j, end_j,
 const uint32_t kv_rows_sh_size = !USE_KV_ROWS ? 4 : (Bc >= 128 ? Bc : 128);
 shared uint32_t kv_rows_sh[kv_rows_sh_size];
 uint32_t kv_rows_sh_base = 0x80000000u;
+const uint32_t FA_KV_ROW_INVALID = 0xFFFFFFFFu;
 #endif
 
 void init_indices()
@@ -268,8 +269,9 @@ bool row_valid(const in uint32_t r) {
 bool fa_kv_index(uint lin, out uint kv_col) {
 #ifdef FA_KV_ROWS_SHMEM
     if (USE_KV_ROWS) {
-        kv_col = kv_rows_sh[lin - kv_rows_sh_base];
-        return !KV_bounds_check || lin < KV;
+        const uint row = kv_rows_sh[lin - kv_rows_sh_base];
+        kv_col = row != FA_KV_ROW_INVALID ? row : 0;
+        return row != FA_KV_ROW_INVALID;
     }
 #endif
     if (GATHER_KV) {
@@ -305,7 +307,6 @@ float fa_bias(const in uint32_t query, const in uint32_t head, const in uint32_t
 }
 
 #ifdef FA_KV_ROWS_SHMEM
-// padding rows read row 0, their mask is -inf
 void fa_kv_rows_load(const uint32_t j) {
     if (!USE_KV_ROWS || j * Bc - kv_rows_sh_base <= kv_rows_sh_size - Bc) {
         return;
@@ -316,8 +317,8 @@ void fa_kv_rows_load(const uint32_t j) {
         const uint32_t idx = c + gl_LocalInvocationIndex;
         if (idx < kv_rows_sh_size) {
             const uint32_t lin = kv_rows_sh_base + idx;
-            const uint32_t row = lin < KV ? uint(data_kv_indices[kv_indices_base + lin]) : 0;
-            kv_rows_sh[idx] = row < p.n_kv_cache ? row : 0;
+            const uint32_t row = lin < KV ? uint(data_kv_indices[kv_indices_base + lin]) : FA_KV_ROW_INVALID;
+            kv_rows_sh[idx] = row < p.n_kv_cache ? row : FA_KV_ROW_INVALID;
         }
     }
     barrier();
