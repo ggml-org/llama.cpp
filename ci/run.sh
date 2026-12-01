@@ -127,10 +127,15 @@ if [ ! -z ${GG_BUILD_VULKAN} ]; then
         fi
     fi
 
-    # Build shared libs on Windows
-    # to reduce binary size and avoid errors in library loading unit tests
+    # is windows?
     if uname -s | grep -qi nt; then
+        # build shared libs to reduce binary size
         CMAKE_EXTRA="${CMAKE_EXTRA} -DBUILD_SHARED_LIBS=ON"
+
+        # disable OMP because it hangs on DLL teardown
+        # (ref: https://github.com/ggml-org/llama.cpp/pull/32931)
+        # TODO: find a way to fix this properly
+        CMAKE_EXTRA="${CMAKE_EXTRA} -DGGML_OPENMP=OFF"
     fi
 fi
 
