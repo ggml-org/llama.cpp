@@ -481,6 +481,21 @@ static bool can_preempt(const server_slot_info & slot) {
     return slot.is_text_only;
 }
 
+// is the request of this slot running and able to release cells when it ends?
+static bool can_release_cells(const server_slot_info & slot) {
+    if (!slot.is_processing || slot.audio_wait) {
+        return false;
+    }
+
+    // they drive their own decode loop and may stay open, nothing is gained by waiting for them
+    if (slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME) {
+        return false;
+    }
+
+    // paused requests that are not recomputing yet do not run
+    return !slot.is_paused || slot.prompt->n_tokens() > 0;
+}
+
 int server_slot_sched::select_preempt_victim(const std::vector<server_slot_info> & slots, int id_failed, const std::vector<int32_t> & n_undecoded) const {
     GGML_ASSERT(slots.size() == n_undecoded.size());
 
@@ -513,9 +528,19 @@ int server_slot_sched::select_preempt_victim(const std::vector<server_slot_info>
         }
     }
 
-    // the request that cannot get a cell is the only one holding cells, it does not fit on its own
-    if (!victim || (n_candidates == 1 && victim->id == id_failed)) {
+    if (!victim) {
         return -1;
+    }
+
+    // the request that cannot get a cell is the only one that can be paused, it waits for the others that cannot be paused, unless they do not exist: then it does not fit on its own
+    if (n_candidates == 1 && victim->id == id_failed) {
+        const bool has_others = std::any_of(slots.begin(), slots.end(), [&](const server_slot_info & slot) {
+            return slot.id != victim->id && can_release_cells(slot);
+        });
+
+        if (!has_others) {
+            return -1;
+        }
     }
 
     SLT_WRN(*victim, "KV cache is full, pausing the request to recompute it later, n_tokens = %d, n_slots_busy = %d\n", n_cached_victim, n_candidates);
@@ -534,5 +559,11 @@ bool server_slot_sched::can_resume(const std::vector<server_slot_info> & slots, 
 
     GGML_ASSERT(slot);
 
-    return slot->prompt->n_tokens() > 0 || slot->preempt_epoch != n_release;
+    if (slot->prompt->n_tokens() > 0 || slot->preempt_epoch != n_release) {
+        return true; // recompute under way, or something was released
+    }
+
+    return !std::any_of(slots.begin(), slots.end(), [&](const server_slot_info & other) {
+        return other.id != slot->id && can_release_cells(other);
+    });
 }

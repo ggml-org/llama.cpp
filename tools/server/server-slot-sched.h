@@ -124,6 +124,7 @@ struct server_slot_info {
     bool is_running = false; // processes its prompt or generates
     bool is_paused = false; // paused because the KV cache was full, its cells are freed
     bool is_text_only = true; // the tokens can be replayed from the history, media chunks cannot
+    bool audio_wait = false;
     uint64_t preempt_epoch = 0; // number of released requests when it was paused
 };
 
@@ -150,7 +151,7 @@ struct server_slot_sched {
     // n_undecoded: for each slot, the tokens in the batch that are not decoded yet, so they have no cells
     int select_preempt_victim(const std::vector<server_slot_info> & slots, int id_failed, const std::vector<int32_t> & n_undecoded) const;
 
-    // a paused request resumes after another request is released, and goes on while it recomputes
+    // a paused request resumes after another request is released, or when no other request can release cells
     // n_release: number of released requests so far
     bool can_resume(const std::vector<server_slot_info> & slots, int id_slot, uint64_t n_release) const;
 };
