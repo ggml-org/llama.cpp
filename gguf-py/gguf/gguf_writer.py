@@ -20,6 +20,7 @@ import numpy as np
 from .constants import (
     GGUF_DEFAULT_ALIGNMENT,
     GGUF_MAGIC,
+    GGUF_MAGIC_BIG_ENDIAN,
     GGUF_VERSION,
     GGMLQuantizationType,
     GGUFEndian,
@@ -231,7 +232,10 @@ class GGUFWriter:
         self.add_shard_kv_data()
 
         for fout, tensors, kv_data in zip(self.fout, self.tensors, self.kv_data):
-            fout.write(self._pack("<I", GGUF_MAGIC, skip_pack_prefix = True))
+            magic = GGUF_MAGIC if self.endianess == GGUFEndian.LITTLE else GGUF_MAGIC_BIG_ENDIAN
+            # The magic is always written little-endian so that a reader can detect
+            # the byte order: a big-endian file produces the bytes "FUGG".
+            fout.write(self._pack("<I", magic, skip_pack_prefix = True))
             fout.write(self._pack("I", GGUF_VERSION))
             fout.write(self._pack("Q", len(tensors)))
             fout.write(self._pack("Q", len(kv_data)))
