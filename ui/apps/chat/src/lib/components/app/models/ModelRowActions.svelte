@@ -1,7 +1,7 @@
 <!--
 	The row's hover actions: the favorite's heart and, on a model that hears, the microphone that
-	links it to the conversation's dictation. That microphone is revealed with the rest, the model's
-	own part being marked at the head of its row; the row's pointer shows what a press would undo.
+	links it to the conversation's dictation. That microphone is revealed with the rest: the row's
+	badge already says what kind of model this is, and the row's pointer shows what a press would undo.
 The model's details are not among these actions - the row's right-click menu
 	carries that, beside the load and unload the row's own control does.
 -->
@@ -29,8 +29,8 @@ The model's details are not among these actions - the row's right-click menu
 	let dictates = $derived(voiceStore.isDictationModel(option.model));
 	// the model this conversation chose for dictation, rather than the one Automatic picked
 	let chosen = $derived(dictates && !voiceStore.dictationIsAutomatic);
-	// dressed like every other action, in every state: what says a model is the one that transcribes
-	// is the mark at the head of its row, not a colour on this icon
+	// dressed like every other action, in every state: which model transcribes is told by its badge
+	// and by the microphone's own crossing, not by a colour on this icon
 	const micClass = 'size-icon-lg hover:text-foreground';
 	let dictationLabel = $derived.by(() => {
 		if (!dictates) return VOICE_DICTATION_MODEL_LABEL.use;

@@ -11,11 +11,7 @@
 		ModelRowActions,
 		ModelVoiceRole
 	} from '#lib/components/app/index.ts';
-	import {
-		MODEL_LOAD_ICONS,
-		SETTINGS_KEYS,
-		VOICE_DICTATION_MODEL_LABEL
-	} from '#lib/constants/index.ts';
+	import { MODEL_LOAD_ICONS, SETTINGS_KEYS } from '#lib/constants/index.ts';
 	import { ServerModelStatus } from '#lib/enums/index.ts';
 	import {
 		modelsStore,
@@ -67,8 +63,9 @@
 	// what is left - and the load's progress while one is running
 	let rowTitle = $derived(loadTitle ? `${loadTitle} · ${option.model}` : option.model);
 	let modalities = $derived(option.modalities);
-	// the part this model plays in voice input: a model whose part is listening is marked at the
-	// head of its row, between its avatar and its name, rather than by a pill after the name
+	// the part this model plays in voice input, which its row says with a badge and its menu with a
+	// microphone: the model transcribing for this conversation is picked from the menu, not marked
+	// out in its row, since the badge already says what kind of model it is
 	let voiceRole = $derived(voiceStore.roleOf(option.model));
 	let showCapabilities = $derived(
 		settingsStore.config[SETTINGS_KEYS.SHOW_MODEL_CAPABILITIES_IN_SELECTOR] ?? false
@@ -182,21 +179,6 @@
 		tabindex="0"
 		title={rowTitle}
 	>
-		<!-- the model that transcribes for this conversation leads its row, ahead of its own avatar,
-		     with the microphone its actions also carry: ahead of the avatar it marks what the row is
-		     for, among the actions it is the press that hands the microphone back -->
-		{#if voiceStore.isDictationModel(option.model)}
-			<span
-				aria-label={VOICE_DICTATION_MODEL_LABEL.mark}
-				class="flex shrink-0 items-center text-destructive"
-				data-slot="model-dictation-mark"
-				role="img"
-				title={VOICE_DICTATION_MODEL_LABEL.mark}
-			>
-				<Mic aria-hidden="true" class="size-3.5" />
-			</span>
-		{/if}
-
 		<!-- a family heading already carries the base org, so a row under it wears the quantizer's;
 		     a row standing alone wears the base org itself -->
 		<ModelAvatar {option} showBaseModelAvatar={baseOrgAvatar} size="size-5 max-md:size-7" />
