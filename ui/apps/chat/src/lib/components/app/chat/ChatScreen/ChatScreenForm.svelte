@@ -223,6 +223,7 @@
 		onSystemPromptClick={handleSystemPromptClick}
 		onUploadedFileRemove={handleUploadedFileRemove}
 		placeholder={isSystemMode ? 'System message...' : undefined}
+		showBackgroundTasks
 		singleRow={settingsStore.config[SETTINGS_KEYS.SINGLE_ROW_CHAT_FORM] !== false}
 		systemMode={isSystemMode}
 	/>
