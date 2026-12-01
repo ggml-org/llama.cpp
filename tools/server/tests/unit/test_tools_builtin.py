@@ -24,6 +24,7 @@ CONTAINER_IMAGE = "busybox"
 COMMAND_LEAVING_A_PROCESS = "start /b ping -n 30 127.0.0.1 & echo started" if os.name == "nt" else "sleep 30 & echo started"
 COMMAND_OUTLIVING_THE_TIMEOUT = "ping -n 30 127.0.0.1 & echo done" if os.name == "nt" else "sleep 30; echo done"
 COMMAND_RUNNING_UNTIL_STOPPED = "ping -n 30 127.0.0.1 > nul" if os.name == "nt" else "sleep 30"
+COMMAND_ENDING_AFTER_3_SECONDS = "echo hello & ping -n 4 127.0.0.1 > nul & echo bye" if os.name == "nt" else "echo hello; sleep 3; echo bye"
 
 BACKGROUND_CONV_ID = "conv-background"
 
@@ -271,6 +272,17 @@ def call_tool_in_conversation(name: str, params: dict) -> dict:
     return call_tool(name, params, headers={"X-Conversation-Id": f"{BACKGROUND_CONV_ID}::some/model"})
 
 
+def wait_task_exited(events) -> list:
+    seen = []
+    for line in events.iter_lines():
+        if line.startswith(b"data: "):
+            seen.append(json.loads(line[6:])["event"])
+            if seen[-1] == "task_exited":
+                break
+    events.close()
+    return seen
+
+
 def test_tools_builtin_background_task_needs_a_conversation():
     global server
     server.start()
@@ -284,18 +296,12 @@ def test_tools_builtin_background_task_output_and_events():
     server.start()
 
     events = requests.get(server.make_url(f"/tools/tasks/events?conv_ids={BACKGROUND_CONV_ID}"), stream=True, timeout=30)
-    res = call_tool_in_conversation("exec_shell_command", {"command": "echo hello", "background": True})
+    res = call_tool_in_conversation("exec_shell_command", {"command": COMMAND_ENDING_AFTER_3_SECONDS, "background": True})
     assert "hello" in res["plain_text_response"]
-    assert "exit code: 0" in res["plain_text_response"]
+    assert "moved to the background" in res["plain_text_response"]
     task_id = res["task_id"]
 
-    seen = []
-    for line in events.iter_lines():
-        if line.startswith(b"data: "):
-            seen.append(json.loads(line[6:])["event"])
-            if seen[-1] == "task_exited":
-                break
-    events.close()
+    seen = wait_task_exited(events)
     assert seen[0] == "snapshot"
     assert "task_started" in seen
 
@@ -305,6 +311,34 @@ def test_tools_builtin_background_task_output_and_events():
     assert "error" in other.body
     output = server.make_request("GET", f"/tools/tasks/output?conv_id={BACKGROUND_CONV_ID}&id={task_id}&from=0")
     assert "hello" in output.body["output"]
+    assert "bye" in output.body["output"]
+
+
+def test_tools_builtin_background_task_ending_early_returns_like_any_command():
+    global server
+    server.start()
+
+    res = call_tool_in_conversation("exec_shell_command", {"command": "echo quick", "background": True})
+    assert "quick" in res["plain_text_response"]
+    assert "exit code: 0" in res["plain_text_response"]
+    assert "task_id" not in res
+
+
+def test_tools_builtin_background_task_has_no_timeout():
+    global server
+    server.start()
+
+    events = requests.get(server.make_url(f"/tools/tasks/events?conv_ids={BACKGROUND_CONV_ID}"), stream=True, timeout=30)
+    res = call_tool_in_conversation("exec_shell_command", {
+        "command": COMMAND_ENDING_AFTER_3_SECONDS, "background": True, "background_after_seconds": 0, "timeout": 1,
+    })
+    task_id = res["task_id"]
+    wait_task_exited(events)
+
+    output = server.make_request("GET", f"/tools/tasks/output?conv_id={BACKGROUND_CONV_ID}&id={task_id}&from=0")
+    assert "bye" in output.body["output"]
+    assert output.body["exit_code"] == 0
+    assert "timed_out" not in output.body
 
 
 def test_tools_builtin_background_task_stop():
@@ -312,7 +346,7 @@ def test_tools_builtin_background_task_stop():
     server.start()
 
     res = call_tool_in_conversation("exec_shell_command", {"command": COMMAND_RUNNING_UNTIL_STOPPED, "background": True})
-    assert "running" in res["plain_text_response"]
+    assert "moved to the background" in res["plain_text_response"]
 
     start = time.monotonic()
     stopped = server.make_request("DELETE", f"/tools/tasks?conv_id={BACKGROUND_CONV_ID}&id={res['task_id']}")
@@ -339,15 +373,25 @@ def test_tools_builtin_exec_moved_to_the_background_while_running():
     assert stopped.body["status"] == "stopped"
 
 
-def test_tools_builtin_exec_moved_to_the_background_on_timeout():
+def test_tools_builtin_exec_moved_to_the_background_loses_its_timeout():
     global server
     server.start()
 
-    res = call_tool_in_conversation("exec_shell_command", {"command": COMMAND_RUNNING_UNTIL_STOPPED, "timeout": 1, "detach_on_timeout": True})
-    assert "moved to the background" in res["plain_text_response"]
+    events = requests.get(server.make_url(f"/tools/tasks/events?conv_ids={BACKGROUND_CONV_ID}"), stream=True, timeout=30)
+    call = server.make_stream_request("POST", "/tools", data={
+        "tool": "exec_shell_command",
+        "params": {"command": COMMAND_ENDING_AFTER_3_SECONDS, "timeout": 2},
+        "stream": True,
+    }, headers={"X-Conversation-Id": BACKGROUND_CONV_ID})
+    exec_id = next(call)["exec_id"]
 
-    stopped = server.make_request("DELETE", f"/tools/tasks?conv_id={BACKGROUND_CONV_ID}&id={res['task_id']}")
-    assert stopped.body["status"] == "stopped"
+    res = server.make_request("POST", "/tools/tasks", data={"conv_id": BACKGROUND_CONV_ID, "from_exec_id": exec_id})
+    assert res.status_code == 200, res.body
+    wait_task_exited(events)
+
+    output = server.make_request("GET", f"/tools/tasks/output?conv_id={BACKGROUND_CONV_ID}&id={exec_id}&from=0")
+    assert "bye" in output.body["output"]
+    assert "timed_out" not in output.body
 
 
 def test_tools_builtin_cwd_header(tmp_path):

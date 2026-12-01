@@ -268,8 +268,9 @@ There is no `[DONE]` sentinel (unlike `/chat/completions`), the stream ends afte
 
 `exec_shell_command` runs every command as a task. With an `X-Conversation-Id` header, set by the client and never by the model, a task can move to the background: owned by that conversation, it keeps running after its call returns. Without the header, commands run and block as before.
 
-- `params.background: true` starts the command in the background, the call returns after about 1 s with the first output and a `task_id`
-- `params.detach_on_timeout: true` moves the command to the background when it reaches its timeout, instead of killing it
+- `params.background: true` runs the command with no timeout: if it still runs after `params.background_after_seconds` (default 1), it moves to the background and the call returns with the output so far and a `task_id`; a command that ends before returns like any other
+- a command moved to the background, by `background` or by `POST /tools/tasks`, loses its timeout
+- task ids are random, so a client can not guess the tasks of another conversation
 - with `stream: true`, the first event carries the id of the command: `{"chunk": "", "exec_id": 3}`
 
 Routes, all scoped to the conversation the request names:

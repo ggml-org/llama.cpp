@@ -21,6 +21,8 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <random>
+#include <climits>
 
 #if defined(_WIN32)
 #   ifndef NOMINMAX
@@ -1657,7 +1659,8 @@ struct server_tool_grep_search : server_tool {
 
 //
 // tasks: every exec_shell_command runs as a task, attached to the call that waits for it
-// a detached task outlives its call, owned by a conversation: started with background = true, moved there while it runs, or on its timeout with detach_on_timeout
+// a detached task outlives its call, owned by a conversation: started with background = true, it moves there after background_after_seconds,
+// or a client moves it there while it runs; a detached task has no timeout
 // everything still running is stopped when the server exits
 //
 
@@ -1666,7 +1669,7 @@ static constexpr size_t SERVER_TOOL_TASK_READ_MAX_BYTES   = 16 * 1024;  // tail 
 static constexpr size_t SERVER_TOOL_TASKS_MAX_PER_CONV    = 8;          // detached tasks running in one conversation
 static constexpr size_t SERVER_TOOL_TASKS_MAX             = 32;         // detached tasks kept, running and finished
 static constexpr int    SERVER_TOOL_TASK_OUTPUT_EVENT_MS  = 500;        // at most one output event per task in this time
-static constexpr int    SERVER_TOOL_TASK_FIRST_OUTPUT_MS  = 1000;       // output a background start waits for, so early errors show
+static constexpr int    SERVER_TOOL_TASK_BACKGROUND_AFTER = 1;          // seconds a background command runs attached by default, so early errors show
 
 enum tools_task_status {
     TOOLS_TASK_STATUS_RUNNING,
@@ -1695,7 +1698,7 @@ struct tools_task {
     std::string cwd;
     std::string notify;
     int64_t     started_at        = 0; // unix seconds
-    bool        detach_on_timeout = false;
+    bool        detach_at_deadline = false; // a background command: its deadline moves it to the background instead of killing it
 
     stream_session       output{"", SERVER_TOOL_TASK_OUTPUT_MAX_BYTES};
     std::atomic<bool>    stop{false};
@@ -1775,37 +1778,35 @@ struct tools_tasks {
         }
     }
 
-    // starts args as a task, detached at once or attached to the calling exec until timeout_secs (0 for none)
-    // throws when a detached task does not fit the limits
-    tools_task_ptr start(const std::vector<std::string> & args, const std::string & conv_id, const json & params, bool detached, int timeout_secs) {
+    // starts args as a task attached to the calling exec
+    // a command is killed after deadline_secs (0 for none), a background command moves to the background after deadline_secs instead
+    // throws when a background command does not fit the limits
+    tools_task_ptr start(const std::vector<std::string> & args, const std::string & conv_id, const json & params, bool background, int deadline_secs) {
         auto task = std::make_shared<tools_task>();
         task->conv_id           = conv_id;
         task->command           = json_value(params, "command",     std::string());
         task->description       = json_value(params, "description", std::string());
         task->cwd               = json_value(params, "cwd",         std::string());
         task->notify            = json_value(params, "notify",      std::string("exit"));
-        task->detach_on_timeout = json_value(params, "detach_on_timeout", false) && !conv_id.empty();
         task->started_at        = (int64_t) std::chrono::duration_cast<std::chrono::seconds>(
             std::chrono::system_clock::now().time_since_epoch()).count();
-        task->attached          = !detached;
-        if (!detached && timeout_secs > 0) {
-            task->deadline_ms = tools_task_now_ms() + (int64_t) timeout_secs * 1000;
+        task->detach_at_deadline = background;
+        if (background || deadline_secs > 0) {
+            task->deadline_ms = tools_task_now_ms() + (int64_t) deadline_secs * 1000;
         }
 
         tools_task_ptr evicted;
         {
             std::lock_guard<std::mutex> lock(mutex);
-            if (detached) {
+            if (background) {
+                // fail now rather than when it moves to the background
                 evicted = make_room(conv_id);
             }
-            task->id = next_id++;
+            task->id = new_id();
             tasks.push_back(task);
         }
         if (evicted) {
             join(*evicted);
-        }
-        if (detached) {
-            notify_event("task_started", *task);
         }
         {
             std::lock_guard<std::mutex> lock(task->pump_mutex);
@@ -1840,7 +1841,7 @@ struct tools_tasks {
                 return false;
             }
             task.attached    = false;
-            task.deadline_ms = 0;
+            task.deadline_ms = 0; // a detached task has no timeout
         }
         if (evicted) {
             join(*evicted);
@@ -1923,7 +1924,18 @@ struct tools_tasks {
 private:
     std::mutex mutex;
     std::vector<tools_task_ptr> tasks;
-    int next_id = 1;
+    std::mt19937 rng{std::random_device{}()};
+
+    // a random id, so a client can not guess the tasks of another conversation
+    int new_id() {
+        std::uniform_int_distribution<int> dist(1, INT_MAX);
+        for (;;) {
+            const int id = dist(rng);
+            if (std::none_of(tasks.begin(), tasks.end(), [id](const tools_task_ptr & t) { return t->id == id; })) {
+                return id;
+            }
+        }
+    }
 
     void join(tools_task & task) {
         std::lock_guard<std::mutex> lock(task.pump_mutex);
@@ -2001,7 +2013,7 @@ private:
                 const int64_t deadline = task.deadline_ms.load();
                 if (deadline > 0 && tools_task_now_ms() >= deadline) {
                     std::string reason;
-                    if (!task.detach_on_timeout || !detach(task, reason)) {
+                    if (!task.detach_at_deadline || !detach(task, reason)) {
                         std::lock_guard<std::mutex> lock(mutex);
                         task.timed_out = true;
                         return true;
@@ -2084,11 +2096,11 @@ struct server_tool_exec_shell_command : server_tool {
                         // first, so a client can show it while the command still streams; the tool ignores it
                         {"description",     {{"type", "string"},  {"description", "Short plain-language description of what this command does, starting with a verb, e.g. 'List files in the project root'. 3 to 10 words. Shown to the user."}}},
                         {"command",         {{"type", "string"},  {"description", "Shell command to execute"}}},
-                        {"timeout",         {{"type", "integer"}, {"description", string_format("Timeout in seconds (default 10, max %d)", SERVER_TOOL_EXEC_SHELL_COMMAND_MAX_TIMEOUT)}}},
+                        {"timeout",         {{"type", "integer"}, {"description", string_format("Timeout in seconds (default 10, max %d), none for a background command", SERVER_TOOL_EXEC_SHELL_COMMAND_MAX_TIMEOUT)}}},
                         {"max_output_size", {{"type", "integer"}, {"description", string_format("Maximum output size in bytes (default %zu)", SERVER_TOOL_EXEC_SHELL_COMMAND_MAX_OUTPUT_SIZE)}}},
-                        {"background",      {{"type", "boolean"}, {"description", "Run the command as a background task (default false), for long-running commands such as dev servers, watchers, builds or downloads. The call returns at once with a task id and the first output; read the new output and stop the task with background_task. Do not add `&` or `nohup` yourself."}}},
+                        {"background",      {{"type", "boolean"}, {"description", "Run the command as a background task (default false), for long-running commands such as dev servers, watchers, builds or downloads. It has no timeout: if it still runs after background_after_seconds, the call returns with a task id and the first output; read the new output and stop the task with background_task. Do not add `&` or `nohup` yourself."}}},
                         {"notify",          {{"type", "string"},  {"enum", json::array({"exit", "progress", "none"})}, {"description", "For a background task: when you want to get an update without asking, on exit (default), on new output too, or never"}}},
-                        {"detach_on_timeout", {{"type", "boolean"}, {"description", "When the timeout is reached, move the command to the background instead of stopping it (default false)"}}},
+                        {"background_after_seconds", {{"type", "integer"}, {"description", string_format("For a background command: seconds to wait for its output before the call returns (default %d, max %d)", SERVER_TOOL_TASK_BACKGROUND_AFTER, SERVER_TOOL_EXEC_SHELL_COMMAND_MAX_TIMEOUT)}}},
                     }},
                     {"required", json::array({"description", "command"})},
                 }},
@@ -2130,15 +2142,14 @@ struct server_tool_exec_shell_command : server_tool {
 
         tools_task_ptr task;
         try {
-            task = tasks->start(args, conv_id, params, background, timeout);
+            // a background command has no timeout, its deadline only moves it to the background
+            const int after = std::clamp(json_value(params, "background_after_seconds", SERVER_TOOL_TASK_BACKGROUND_AFTER), 0, SERVER_TOOL_EXEC_SHELL_COMMAND_MAX_TIMEOUT);
+            task = tasks->start(args, conv_id, params, background, background ? after : timeout);
         } catch (const std::exception & e) {
             return {{"error", e.what()}};
         }
         if (st) {
             st->push_data({{"exec_id", task->id}});
-        }
-        if (background) {
-            return report_background(*task, st);
         }
         return wait_attached(*task, max_output, st, should_stop);
     }
@@ -2212,8 +2223,12 @@ struct server_tool_exec_shell_command : server_tool {
             return {{"plain_text_response", text + tail}, {"task_id", task.id}};
         }
         if (!task.output.is_done()) {
-            tasks->stop(task);
-            tasks->remove(task);
+            // the client left: a background command still moves to the background, any other is stopped
+            std::string reason;
+            if (!task.detach_at_deadline || !tasks->detach(task, reason)) {
+                tasks->stop(task);
+                tasks->remove(task);
+            }
             return json();
         }
 
@@ -2228,20 +2243,6 @@ struct server_tool_exec_shell_command : server_tool {
             return json();
         }
         return {{"plain_text_response", text + tail}};
-    }
-
-    // the first output of a task started in the background, so the model sees an early error without a second call
-    json report_background(tools_task & task, server_tool::stream * st) const {
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(SERVER_TOOL_TASK_FIRST_OUTPUT_MS);
-        task.output.read_from(0, [](const char *, size_t) { return true; }, [deadline]() {
-            return std::chrono::steady_clock::now() >= deadline;
-        });
-        const std::string text = tools_task_report(tasks->read_for_model(task), tasks->to_json(task));
-        if (st) {
-            st->push(text);
-            return json();
-        }
-        return {{"plain_text_response", text}, {"task_id", task.id}};
     }
 };
 
