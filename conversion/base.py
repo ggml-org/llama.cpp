@@ -611,7 +611,7 @@ class ModelBase:
                     block_size = weight_config.get("block_structure", None)
                     strategy = weight_config.get("strategy")
                     is_fp8 = (
-                        (quant_format == "float-quantized" or quant_format == "mxfp8-quantized")
+                        quant_format in ("float-quantized", "mxfp8-quantized")
                         and weight_config.get("type") == "float"
                         and weight_config.get("num_bits") == 8
                     )
