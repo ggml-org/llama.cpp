@@ -340,6 +340,15 @@ server_tokens process_mtmd_prompt(
                                          const mtmd_helper_init_opt & init_opt,
                                           bool is_placeholder = false);
 
+// same as process_mtmd_prompt(), but only media markers in COMMON_CHAT_MARK_MEDIA parts are replaced by files
+// media markers in other parts are normal text
+server_tokens process_mtmd_chat_prompt(
+        mtmd_context * mctx,
+        const common_chat_prompt & prompt,
+        const std::vector<raw_buffer> & files,
+        const mtmd_helper_init_opt & init_opt,
+        bool is_placeholder = false);
+
 // decode one media url (http/file/data-uri) into out_files; throws on failure
 void handle_media(std::vector<raw_buffer> & out_files, const std::string & url, const std::string & media_path, bool allow_private_urls);
 
@@ -405,7 +414,8 @@ json oaicompat_chat_params_parse(
     json & body, /* openai api json semantics */
     const server_chat_params & opt,
     std::vector<raw_buffer> & out_files,
-    common_chat_session & out_session);
+    common_chat_session & out_session,
+    bool allow_media_marker_parts = false); // only for messages built by the server, never from the request
 
 // used by /embeddings endpoint, content has the same format as a chat message content array
 server_tokens tokenize_oai_content_array(
