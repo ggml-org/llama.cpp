@@ -1746,6 +1746,9 @@ struct llama_model_dflash : public llama_model_base {
     void load_tensors_layers_dsv4();
     void load_tensors_layers_mistral_large4();
 
+    // stage-graph variant from 'dflash.stage_variant', empty = DSV4 stages
+    std::string dflash_stage_variant;
+
     template <bool is_enc>
     struct graph : public llm_graph_context {
         graph(const llm_graph_params & params);
@@ -1798,6 +1801,11 @@ struct llama_model_dflash : public llama_model_base {
     // DeepSeek-V4.1 DSpark: single-pass mHC (lagged pre-mix, no hc_head), no per-head q norm
     struct graph_dsv41 : public llama_model_deepseek41::graph {
         graph_dsv41(const llm_graph_params & params);
+    };
+
+    // ERNIE 5.5 DSpark: full ERNIE stages (VHA head mix, gated wo, latent MoE), hc_head collapse, MultiMax
+    struct graph_dspark_ernie : public llama_model_deepseek41::graph {
+        graph_dspark_ernie(const llm_graph_params & params);
     };
 
     // Mistral Large 4 DSpark: dense MLA stages, non-causal, rnn markov head
