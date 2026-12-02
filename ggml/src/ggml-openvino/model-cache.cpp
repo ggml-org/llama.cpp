@@ -148,7 +148,6 @@ static const char * cache_settings[] = {
     "GGML_OPENVINO_KV_SCATTER_ELEMENTS",
     "GGML_OPENVINO_DISABLE_ELTWISE_RANK_ALIGN",
     "GGML_OPENVINO_ROPE_F32_ANGLE",
-    "GGML_OPENVINO_NPU_ROPE_TABLE",
 };
 
 void ggml_openvino_model_cache_init() {

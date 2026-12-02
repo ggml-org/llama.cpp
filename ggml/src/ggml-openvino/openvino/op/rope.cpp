@@ -5,6 +5,7 @@
 #include "ggml-openvino/ggml-openvino-extra.h"
 
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <numeric>
@@ -36,6 +37,28 @@ namespace op {
 
 namespace {
 
+constexpr int TYPE_NORMAL = 0;
+constexpr int TYPE_NEOX = 1;
+constexpr int TYPE_IMROPE = 2;
+constexpr int TYPE_VISION = 3;
+constexpr int TYPE_MROPE = 4;
+
+// A RoPE table as an f16 constant, one instance per content for the whole process. The NPUW weights bank, which all
+// compiled models share (NPUW_WEIGHTS_BANK=shared), identifies a constant by its data pointer and keeps its tensor
+// after the model that owned it is gone. A table of a later model that got the address of a freed table would then be
+// read as that other table (sin and cos have the same shape), so a table is never freed, as gdn_chunk_mask does.
+std::shared_ptr<ov::op::v0::Constant> rope_table_f16(const std::shared_ptr<ov::op::v0::Constant> & table) {
+    static std::mutex mutex;
+    static std::map<std::pair<std::vector<size_t>, std::vector<float>>, std::shared_ptr<ov::op::v0::Constant>> cache;
+    std::pair<std::vector<size_t>, std::vector<float>> key{table->get_shape(), table->cast_vector<float>()};
+    std::lock_guard<std::mutex> lock(mutex);
+    auto & f16 = cache[key];
+    if (!f16) {
+        f16 = std::make_shared<ov::op::v0::Constant>(ov::element::f16, table->get_shape(), key.second);
+    }
+    return f16;
+}
+
 // GGML_OPENVINO_NPU_ROPE_TABLE (see ggml_openvino_npu_rope_table_enabled): build make_sin_cos for every position
 // 0..ctx-1, fold it on the host in f32, and gather the rows of inp_pos. Returns false, leaving `sin_cos` unset, when
 // the table does not apply; the caller then builds the usual angle-based subgraph.
@@ -46,8 +69,6 @@ bool make_rope_table(const NodeContext & context,
                      int mode,
                      int64_t head_dim,
                      std::pair<Output<Node>, Output<Node>> & sin_cos) {
-    constexpr int TYPE_NORMAL = 0;
-    constexpr int TYPE_NEOX = 1;
     const int64_t n_pos = context.get_ctx_size();
     if (!ggml_openvino_npu_rope_table_enabled() || !context.is_static() || context.is_stateful() ||
         (mode != TYPE_NORMAL && mode != TYPE_NEOX) || n_pos <= 0) {
@@ -57,8 +78,9 @@ bool make_rope_table(const NodeContext & context,
     if (rope_freqs_weight && !ov::as_type_ptr<ov::op::v0::Constant>(rope_freqs_weight)) {
         static std::once_flag warned;
         std::call_once(warned, [] {
-            GGML_LOG_WARN("ggml-openvino: RoPE frequency factors are not a constant, so the RoPE angles are computed "
-                          "on the device; long contexts may lose accuracy on the NPU\n");
+            GGML_LOG_WARN(
+                "ggml-openvino: RoPE frequency factors are not a constant, so the RoPE angles are computed "
+                "on the device; long contexts may lose accuracy on the NPU\n");
         });
         return false;
     }
@@ -83,12 +105,8 @@ bool make_rope_table(const NodeContext & context,
         return false;
     }
 
-    // Stored as f16: the values are in [-1, 1], where f16 is as accurate as the f16 the NPU computes with, and the
-    // tables (n_pos * n_dims / 2 each, in every compiled graph) take half the memory.
-    auto to_f16 = [](const std::shared_ptr<ov::op::v0::Constant> & table) {
-        return std::make_shared<ov::op::v0::Constant>(ov::element::f16, table->get_shape(),
-                                                      table->cast_vector<float>());
-    };
+    // Stored as f16 (rope_table_f16): the values are in [-1, 1], scaled by mscale with YaRN or attn_factor != 1, where
+    // f16 is as accurate as the f16 the NPU computes with, and the tables (n_pos * n_dims / 2) take half the memory.
     // The tables are [1, n_pos, 1, n_dims / 2]; the rows of the current positions give the usual [1, n_tokens, 1, ...].
     // Positions are clamped into the table, so the padding rows of a static chunk cannot read outside it.
     Output<Node> rows = std::make_shared<ov::op::v1::Reshape>(
@@ -96,7 +114,7 @@ bool make_rope_table(const NodeContext & context,
     rows = std::make_shared<ov::op::v0::Clamp>(rows, 0.0, static_cast<double>(n_pos - 1));
     auto axis = ov::op::v0::Constant::create(ov::element::i64, {}, {1});
     auto gather_rows = [&](const std::shared_ptr<ov::op::v0::Constant> & table) -> Output<Node> {
-        auto gathered = std::make_shared<ov::op::v8::Gather>(to_f16(table), rows, axis);
+        auto gathered = std::make_shared<ov::op::v8::Gather>(rope_table_f16(table), rows, axis);
         return std::make_shared<ov::op::v0::Convert>(gathered, table->get_element_type());
     };
     sin_cos = {gather_rows(sin_table), gather_rows(cos_table)};
@@ -120,12 +138,6 @@ OutputVector translate_rope(const NodeContext & context) {
     const int64_t configured_n_dims = static_cast<int64_t>(op_params[1]);
     const int64_t n_dims = configured_n_dims == 0 ? head_dim : configured_n_dims;
     const int64_t n_offs = static_cast<int64_t>(op_params[15]);
-
-    constexpr int TYPE_NORMAL = 0;
-    constexpr int TYPE_NEOX = 1;
-    constexpr int TYPE_IMROPE = 2;
-    constexpr int TYPE_VISION = 3;
-    constexpr int TYPE_MROPE = 4;
 
     Output<Node> cos_theta_node;
     Output<Node> sin_theta_node;
