@@ -70,7 +70,10 @@ For string concatenation, string parts will be appended to the new string as-is,
 
 To activate this feature:
 - Call `global_from_json` with a non-zero `mark` (passing `true` gives `MARK_INPUT`)
+- To set a custom mark on a sub-value (e.g. one message), call `value_mark_input(val, mark)` after the conversion. It marks all strings inside `val` recursively
 - Or, manually invoke `value.val_str.mark_input(mark)` when creating string values
+
+The mark is never read from the input JSON itself, since the JSON may contain user-controlled objects (tool arguments, schemas, etc.).
 
 **Result:**
 

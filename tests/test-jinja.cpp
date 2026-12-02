@@ -3126,51 +3126,34 @@ static void test_string_parts(testing & t) {
         t.assert_true("one-to-one keeps the mark", res.parts.size() == 1 && res.parts[0].val == "X" && res.parts[0].mark == (jinja::MARK_INPUT | MARK_A | MARK_B));
     });
 
-    t.test("__mark__ wrapper", [](testing & t) {
+    t.test("value_mark_input", [](testing & t) {
         constexpr uint32_t MARK_A = 1u << 1;
-        static auto render_json = [](const std::string & tmpl, const json & vars, uint32_t mark) -> jinja::string {
-            jinja::lexer lexer;
-            jinja::program ast = jinja::parse_from_tokens(lexer.tokenize(tmpl));
-            jinja::context ctx(tmpl);
-            jinja::global_from_json(ctx, vars, mark);
-            jinja::runtime runtime(ctx);
-            return runtime.gather_string_parts(runtime.execute(ast))->as_string();
-        };
+        constexpr uint32_t MARK_B = 1u << 2;
+        const std::string tmpl = "{{ a }}-{{ arr[0] }}{{ arr[1].k }}-{{ obj['__value__'] }}-{{ obj['__mark__'] }}";
+        jinja::lexer lexer;
+        jinja::program ast = jinja::parse_from_tokens(lexer.tokenize(tmpl));
+        jinja::context ctx(tmpl);
+        // a __mark__ object from the JSON must stay a normal object
+        jinja::global_from_json(ctx, json{
+            {"a",   "A"},
+            {"arr", json::array({"B", {{"k", "C"}}})},
+            {"obj", {{"__mark__", 0}, {"__value__", "X"}}},
+        }, true);
+        jinja::value_mark_input(ctx.get_val("a"), MARK_A);
+        jinja::value_mark_input(ctx.get_val("arr"), MARK_B);
+        jinja::runtime runtime(ctx);
+        jinja::string res = runtime.gather_string_parts(runtime.execute(ast))->as_string();
 
-        const json vars = {{"messages", json::array({
-            {{"role", "user"}, {"content", {{"__mark__", MARK_A}, {"__value__", "A"}}}},
-            {{"role", "user"}, {"content", {{"__mark__", 0}, {"__value__", "T"}}}},
-            {{"role", "user"}, {"content", "I"}},
-        })}};
-        jinja::string res = render_json("{% for m in messages %}{{ m.role }}:{{ m.content }}|{% endfor %}", vars, true);
-        // the role strings are input too, so they are separate parts
-        if (t.assert_true("parts count", res.parts.size() == 10)) {
-            t.assert_true("wrapper sets the mark", res.parts[2].val == "A" && res.parts[2].mark == (jinja::MARK_INPUT | MARK_A));
-            t.assert_true("wrapper mark 0 is template", res.parts[5].val == ":T|" && res.parts[5].mark == 0);
-            t.assert_true("no wrapper uses the param", res.parts[8].val == "I" && res.parts[8].mark == jinja::MARK_INPUT);
+        if (t.assert_true("6 parts", res.parts.size() == 6)) {
+            t.assert_true("string is marked", res.parts[0].val == "A" && res.parts[0].mark == (jinja::MARK_INPUT | MARK_A));
+            t.assert_true("nested strings are marked", res.parts[2].val == "BC" && res.parts[2].mark == (jinja::MARK_INPUT | MARK_B));
+            t.assert_true("__mark__ in JSON is ignored", res.parts[4].val == "X" && res.parts[4].mark == jinja::MARK_INPUT);
+            t.assert_true("template part", res.parts[5].val == "-0" && res.parts[5].mark == 0);
         } else {
             for (const auto & p : res.parts) {
                 t.log(std::to_string(p.mark) + ": " + p.val);
             }
         }
-
-        res = render_json("{{ val }}", json{{"val", {{"__mark__", MARK_A}, {"__value__", "A"}}}}, false);
-        t.assert_true("wrapper works when param is 0", res.parts.size() == 1 && res.parts[0].mark == (jinja::MARK_INPUT | MARK_A));
-
-        auto throws = [&](const json & val) {
-            try {
-                render_json("{{ val }}", json{{"val", val}}, true);
-            } catch (const std::invalid_argument &) {
-                return true;
-            }
-            return false;
-        };
-        t.assert_true("missing __value__", throws({{"__mark__", 2}}));
-        t.assert_true("non-string __value__", throws({{"__mark__", 2}, {"__value__", 1}}));
-        t.assert_true("extra key", throws({{"__mark__", 2}, {"__value__", "A"}, {"x", 1}}));
-        t.assert_true("negative __mark__", throws({{"__mark__", -1}, {"__value__", "A"}}));
-        t.assert_true("too big __mark__", throws({{"__mark__", 1ull << 32}, {"__value__", "A"}}));
-        t.assert_true("string __mark__", throws({{"__mark__", "2"}, {"__value__", "A"}}));
     });
 }
 

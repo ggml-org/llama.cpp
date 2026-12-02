@@ -1599,17 +1599,6 @@ static value from_json(const common_json & j, uint32_t mark, int depth = 0) {
             arr->push_back(from_json(item, mark, depth + 1));
         }
         return arr;
-    } else if (j.is_object() && j.contains("__mark__")) {
-        if (j.size() != 2 || !j.contains("__value__") || !j.at("__value__").is_string()) {
-            throw std::invalid_argument("__mark__ object must have exactly 2 keys: __mark__ and __value__ (string)");
-        }
-        const auto & j_mark = j.at("__mark__");
-        if (!j_mark.is_number_integer() || j_mark.get<int64_t>() < 0 || j_mark.get<int64_t>() > UINT32_MAX) {
-            throw std::invalid_argument("__mark__ must be an uint32 number");
-        }
-        auto str = mk_val<value_string>(j.at("__value__").get<std::string>());
-        str->mark_input((uint32_t) j_mark.get<int64_t>());
-        return str;
     } else if (j.is_object()) {
         auto obj = mk_val<value_object>();
         for (auto it = j.begin(); it != j.end(); ++it) {
@@ -1688,6 +1677,29 @@ bool value_compare(const value & a, const value & b, value_compare_op op) {
 template<>
 value value_from_json(const common_json & json_val, uint32_t mark) {
     return from_json(json_val, mark);
+}
+
+static void value_mark_input_impl(const value & val, uint32_t mark, int depth) {
+    if (is_val<value_string>(val)) {
+        std::static_pointer_cast<value_string_t>(val)->mark_input(mark);
+        return;
+    }
+    if ((is_val<value_array>(val) || is_val<value_object>(val)) && depth >= JINJA_RECURSIVE_LIMIT) {
+        throw std::invalid_argument("value is nested more than " + std::to_string(JINJA_RECURSIVE_LIMIT) + " levels deep");
+    }
+    if (is_val<value_array>(val)) {
+        for (const auto & item : val->as_array()) {
+            value_mark_input_impl(item, mark, depth + 1);
+        }
+    } else if (is_val<value_object>(val)) {
+        for (const auto & kv : val->as_ordered_object()) {
+            value_mark_input_impl(kv.second, mark, depth + 1);
+        }
+    }
+}
+
+void value_mark_input(const value & val, uint32_t mark) {
+    value_mark_input_impl(val, mark, 0);
 }
 
 template<>

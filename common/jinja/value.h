@@ -88,18 +88,9 @@ struct context; // forward declaration
 // }
 //
 // mark: bitfield set on all strings, 0 means not marked (see MARK_INPUT)
-//
-// to set a custom mark on one string, wrap it in a special object:
-// {
-//   "messages": [
-//     {
-//       "role": "user",
-//       "content": {"__mark__": 6, "__value__": "Hello!"}  // string with mark 6 | MARK_INPUT
-//     },
-//     ...
-//   ],
-// }
-// the wrapper mark replaces the mark param for this string
+// to set a custom mark on a sub-value, use value_mark_input() after the conversion, e.g.:
+//   value_mark_input(ctx.get_val("messages")->at(0)->at("content"), MARK_INPUT | MY_BIT);
+// note: the mark is never read from the JSON itself, as the JSON may come from the user
 //
 // marking input can be useful for tracking data provenance
 // and preventing template injection attacks
@@ -111,6 +102,9 @@ void global_from_json(context & ctx, const T_JSON & json_obj, uint32_t mark);
 // convert a single JSON value, same rules as global_from_json()
 template<typename T_JSON>
 value value_from_json(const T_JSON & json_val, uint32_t mark);
+
+// set mark on all strings inside val (recursive), overwrite the old mark
+void value_mark_input(const value & val, uint32_t mark);
 
 //
 // base value type
