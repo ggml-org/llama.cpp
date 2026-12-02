@@ -181,7 +181,7 @@ llama_model_dory::graph::graph(const llama_model_dory & model, const llm_graph_p
             auto * sg = ggml_sqr(ctx0, ggml_scale(ctx0, f32(s.gate), sqrtf(model.gate_init) / model.init_std));
             gate = ggml_sigmoid(ctx0, ggml_mul(ctx0, gate, sg));
             // Repeated writes replace only the current chunk; older tokens retain final-loop KV.
-            cur = build_attn(attn, nullptr, nullptr, nullptr, q, k, v, nullptr, nullptr, nullptr, 1.0f / sqrtf(hd), model.cache_layer[il]);
+            cur = build_attn(attn, nullptr, nullptr, q, k, v, nullptr, nullptr, nullptr, 1.0f / sqrtf(hd), model.cache_layer[il]);
             cur = norm(ggml_mul(ctx0, cur, gate));
             cur = build_lora_mm(l.wo, cur);
         }
