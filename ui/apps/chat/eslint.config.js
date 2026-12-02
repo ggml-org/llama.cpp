@@ -191,9 +191,6 @@ export default ts.config(
 			'local/blank-line-between-accessors': 'error',
 			// Require a blank line between sibling elements in a Svelte template
 			'local/padding-line-between-elements': 'error',
-			// typescript-eslint strongly recommend that you do not use the no-undef lint rule on TypeScript projects.
-			// see: https://typescript-eslint.io/troubleshooting/faqs/eslint/#i-get-errors-from-the-no-undef-rule-about-global-variables-not-being-defined-even-though-there-are-no-typescript-errors
-			'no-undef': 'off',
 			// An installed app keeps a single history entry, which the app's own goto takes care of
 			'no-restricted-imports': [
 				'error',
@@ -201,12 +198,16 @@ export default ts.config(
 					paths: [
 						{
 							importNames: ['goto'],
-							message: "Import goto from '#lib/utils/navigation.ts', which keeps the installed app's history to one entry.",
+							message:
+								"Import goto from '#lib/utils/navigation.ts', which keeps the installed app's history to one entry.",
 							name: '$app/navigation'
 						}
 					]
 				}
 			],
+			// typescript-eslint strongly recommend that you do not use the no-undef lint rule on TypeScript projects.
+			// see: https://typescript-eslint.io/troubleshooting/faqs/eslint/#i-get-errors-from-the-no-undef-rule-about-global-variables-not-being-defined-even-though-there-are-no-typescript-errors
+			'no-undef': 'off',
 
 			'padding-line-between-statements': [
 				'error',

@@ -1,6 +1,6 @@
-import { goto as kitGoto } from '$app/navigation';
 import { REPLACE_HISTORY_LINK_ATTRIBUTE } from '#lib/constants/index.ts';
 import { deviceStore } from '#lib/stores/device.svelte.ts';
+import { goto as kitGoto } from '$app/navigation';
 
 /**
  * An installed app (standalone PWA) keeps a single history entry: every navigation replaces the
