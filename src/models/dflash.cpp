@@ -70,7 +70,20 @@ void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
 
     ml.get_key(LLM_KV_HYPER_CONNECTION_COUNT, hparams.dsv4_hc_mult, false);
     if (hparams.dsv4_hc_mult > 0) {
-        load_hparams_dsv4(ml);
+        ml.get_key(LLM_KV_DFLASH_STAGE_VARIANT, dflash_stage_variant, false);
+        const bool stage_ernie = dflash_stage_variant == "ernie5_5";
+
+        load_hparams_dsv4(ml, stage_ernie);
+
+        if (stage_ernie) {
+            ml.get_key(LLM_KV_EXPERT_LATENT_LENGTH,        hparams.n_expert_latent);
+            ml.get_key(LLM_KV_ACTIVATION_SITU_BETA,        hparams.situ_beta);
+            ml.get_key(LLM_KV_ACTIVATION_SITU_LINEAR_BETA, hparams.situ_linear_beta);
+            ml.get_arr(LLM_KV_LOGIT_MULTIMAX,              hparams.ernie_multimax);
+
+            LLAMA_LOG_INFO("%s: DSpark stage variant = ernie5_5\n", __func__);
+        }
+
         backbone = hparams.dsv4_hc_single_pass ? BACKBONE_DSV41 : BACKBONE_DSV4;
     } else if (ml.get_key(LLM_KV_ATTENTION_KV_LORA_RANK, hparams.n_lora_kv, false)) {
         load_hparams_mistral_large4(ml);
@@ -679,6 +692,9 @@ std::unique_ptr<llm_graph_context> llama_model_dflash::build_arch_graph(const ll
                 case BACKBONE_DSV4:           return std::make_unique<graph_dsv4>(params);
                 case BACKBONE_DSV41:          return std::make_unique<graph_dsv41>(params);
                 case BACKBONE_MISTRAL_LARGE4: return std::make_unique<graph_mistral_large4>(params);
+            }
+            if (backbone == BACKBONE_DSV41 && dflash_stage_variant == "ernie5_5") {
+                return std::make_unique<graph_dspark_ernie>(params);
             }
             switch (variant) {
                 case VARIANT_DFLASH:   return std::make_unique<graph_dflash>(params);

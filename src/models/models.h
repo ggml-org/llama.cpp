@@ -1736,7 +1736,7 @@ struct llama_model_dflash : public llama_model_base {
     backbone_type backbone = BACKBONE_BASE;
 
     void load_hparams_lilicorr(llama_model_loader & ml);
-    void load_hparams_dsv4(llama_model_loader & ml);
+    void load_hparams_dsv4(llama_model_loader & ml, bool ernie_stage = false);
     void load_hparams_mistral_large4(llama_model_loader & ml);
     void load_tensors_dflash2();
     void load_tensors_dflash2_conv();
@@ -1806,6 +1806,11 @@ struct llama_model_dflash : public llama_model_base {
     // ERNIE 5.5 DSpark: full ERNIE stages (VHA head mix, gated wo, latent MoE), hc_head collapse, MultiMax
     struct graph_dspark_ernie : public llama_model_deepseek41::graph {
         graph_dspark_ernie(const llm_graph_params & params);
+
+        // copied from the ERNIE 5.5 trunk graph: the stages use the immediate pre-mix and their own MoE/head math
+        hc_pre build_hc_pre_ernie(ggml_tensor * x, ggml_tensor * hc_fn, ggml_tensor * hc_scale, ggml_tensor * hc_base, int il) const;
+        ggml_tensor * build_latent_moe(ggml_tensor * cur, int il) const;
+        ggml_tensor * build_multimax(ggml_tensor * logits) const;
     };
 
     // Mistral Large 4 DSpark: dense MLA stages, non-causal, rnn markov head
