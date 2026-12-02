@@ -192,8 +192,9 @@ static __device__ __forceinline__ void depth_mix_store(float * x, const float (&
     }
 }
 
-// one block per (query, token): the dot products of the B stack rows and of cur with the query, the softmax over the
-// B + 1 rows and the weighted sum; the norm of cur is a scale of its dot product
+// one block per (part of n, query, token): dot products of the B stack rows and of cur with the query, softmax over the B + 1 rows, weighted sum over the part of n
+// the norm of cur is a scale of its dot product
+// every part computes the same dot products in the same order, so the result does not depend on n_parts
 // a thread takes VEC adjacent elements per access, VEC = 4 needs n % 4 == 0 and 16 byte aligned rows
 template <int block_size, int VEC>
 static __global__ void depth_mix_f32(
@@ -204,8 +205,8 @@ static __global__ void depth_mix_f32(
     constexpr int MAX = GGML_CUDA_DEPTH_MIX_MAX_ROWS;
     constexpr int NW  = block_size/WARP_SIZE;
 
-    const int q    = blockIdx.x;
-    const int t    = blockIdx.y;
+    const int q    = blockIdx.y;
+    const int t    = blockIdx.z;
     const int tid  = threadIdx.x;
     const int lane = tid % WARP_SIZE;
     const int warp = tid / WARP_SIZE;
@@ -297,7 +298,7 @@ static __global__ void depth_mix_f32(
     }
     p_cur *= inv*sc;
 
-    for (int i = tid*VEC; i < n; i += block_size*VEC) {
+    for (int i = (blockIdx.x*block_size + tid)*VEC; i < n; i += gridDim.x*block_size*VEC) {
         float o[VEC] = {0.0f};
 #pragma unroll
         for (int r = 0; r < MAX; ++r) {
@@ -334,13 +335,18 @@ void ggml_cuda_op_depth_mix(ggml_backend_cuda_context & ctx, const ggml_tensor *
     GGML_ASSERT(ggml_is_contiguous(dst) && dst->ne[0] == Q && dst->ne[1] == n && dst->ne[2] == T);
     GGML_ASSERT(T <= 65535 && Q <= 65535);
 
-    const int  block_size = 192;
-    const dim3 grid(Q, T, 1);
+    const int block_size = 192;
 
     // 16 byte accesses: n, the row strides and the base addresses must be multiples of 4 floats
     const bool use_vec4 = n % 4 == 0 && (stack->nb[1] | stack->nb[2] | cur->nb[2] | query->nb[1]) % 16 == 0 &&
         ((uintptr_t) stack->data | (uintptr_t) cur->data | (uintptr_t) query->data | (uintptr_t) dst->data) % 16 == 0;
     auto kernel = use_vec4 ? depth_mix_f32<block_size, 4> : depth_mix_f32<block_size, 1>;
+
+    // decode has few (query, token) pairs: split n to fill the SMs
+    const int64_t per_block = block_size*(use_vec4 ? 4 : 1);
+    const int     nsm       = ggml_cuda_info().devices[ctx.device].nsm;
+    const int64_t n_parts   = std::max<int64_t>(1, std::min<int64_t>((n + per_block - 1)/per_block, nsm/(Q*T)));
+    const dim3    grid(n_parts, Q, T);
 
     const ggml_cuda_kernel_launch_params params(grid, dim3(block_size, 1, 1), 0, ctx.stream());
     ggml_cuda_kernel_launch(kernel, params,
