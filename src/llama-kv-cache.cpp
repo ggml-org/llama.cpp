@@ -1986,6 +1986,40 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
             set_input_attn_mask_impl<float>(args, (float *) dst->data, causal_attn);
         }
 
+        // A KLM sequence can contain packed documents. The EOS token belongs to the preceding document.
+        if (model.arch == LLM_ARCH_KLM) {
+            std::unordered_map<llama_seq_id, std::vector<llama_pos>> boundaries;
+            for (uint32_t i = 0; i < n_tokens; ++i) {
+                const auto seq = ubatch->seq_id[i][0];
+                const auto & cells = v_cells[seq_to_stream[seq]];
+                const int32_t * idx = rows ? rows + (i/n_tps)*n_kv : nullptr;
+                auto entry = boundaries.try_emplace(seq);
+                auto & ends = entry.first->second;
+                if (entry.second) {
+                    for (const auto & cell : cells.seq_pos_get(seq)) {
+                        if (cells.ext_get(cell.second).tok == model.vocab.token_eos()) {
+                            ends.push_back(cell.first);
+                        }
+                    }
+                }
+                const auto end = std::lower_bound(ends.begin(), ends.end(), ubatch->pos[i]);
+                if (end == ends.begin()) {
+                    continue;
+                }
+                for (int64_t col = 0; col < n_kv; ++col) {
+                    const int32_t j = idx ? idx[col] : col;
+                    if (j >= 0 && !cells.is_empty(j) && cells.pos_get(j) <= end[-1]) {
+                        const size_t offset = i*n_kv + col;
+                        if (dst->type == GGML_TYPE_F16) {
+                            ((ggml_fp16_t *) dst->data)[offset] = ggml_fp32_to_fp16(-INFINITY);
+                        } else {
+                            ((float *) dst->data)[offset] = -INFINITY;
+                        }
+                    }
+                }
+            }
+        }
+
         //const int64_t t_end = ggml_time_us();
 
         //LLAMA_LOG_ERROR("%s: kq mask time: %0.3f ms\n", __func__, (t_end - t_start)/1000.0);
@@ -2139,7 +2173,7 @@ void llama_kv_cache::set_input_kpool(ggml_tensor * pool_idxs, ggml_tensor * pool
 
 bool llama_kv_cache::has_cell_ext() const {
     // M-RoPE needs the 2D position, the PLE / Engram n-gram hashes need the token id
-    return hparams.n_pos_per_embd() > 1 || hparams.ple_n_heads > 0;
+    return hparams.n_pos_per_embd() > 1 || hparams.ple_n_heads > 0 || model.arch == LLM_ARCH_KLM;
 }
 
 void llama_kv_cache::set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const {

@@ -781,6 +781,7 @@ class MODEL_ARCH(IntEnum):
     KIMI_LINEAR      = auto()
     KIMI_K3          = auto()
     KIMI_K31         = auto()
+    KLM              = auto()
     RAON1_MINI       = auto()
     TALKIE           = auto()
     MELLUM           = auto()
@@ -865,6 +866,11 @@ class MODEL_TENSOR(IntEnum):
     ATTN_K_CONV_PROJ     = auto()
     ATTN_V_CONV_PROJ     = auto()
     ATTN_POST_CONV       = auto()
+    BIGRAM_EMBD          = auto()
+    TRIGRAM_EMBD         = auto()
+    BIGRAM_PROJ          = auto()
+    TRIGRAM_PROJ         = auto()
+    ATTN_VALUE_MIX       = auto()
     ATTN_RES_QUERY       = auto()
     FFN_GATE_INP         = auto()
     FFN_GATE_INP_SHEXP   = auto()
@@ -1816,6 +1822,7 @@ MODEL_ARCH_NAMES: dict[MODEL_ARCH, str] = {
     MODEL_ARCH.KIMI_LINEAR:      "kimi-linear",
     MODEL_ARCH.KIMI_K3:          "kimi-k3",
     MODEL_ARCH.KIMI_K31:         "kimi-k31",
+    MODEL_ARCH.KLM:              "klm",
     MODEL_ARCH.RAON1_MINI:       "raon1",
     MODEL_ARCH.TALKIE:           "talkie",
     MODEL_ARCH.MELLUM:           "mellum",
@@ -1896,6 +1903,11 @@ TENSOR_NAMES: dict[MODEL_TENSOR, str] = {
     MODEL_TENSOR.ATTN_K_CONV_PROJ:          "blk.{bid}.attn_k_conv_proj",
     MODEL_TENSOR.ATTN_V_CONV_PROJ:          "blk.{bid}.attn_v_conv_proj",
     MODEL_TENSOR.ATTN_POST_CONV:            "blk.{bid}.attn_post_conv",
+    MODEL_TENSOR.BIGRAM_EMBD: "bigram_embd",
+    MODEL_TENSOR.TRIGRAM_EMBD: "trigram_embd",
+    MODEL_TENSOR.BIGRAM_PROJ: "bigram_proj",
+    MODEL_TENSOR.TRIGRAM_PROJ: "trigram_proj",
+    MODEL_TENSOR.ATTN_VALUE_MIX: "blk.{bid}.attn_value_mix",
     MODEL_TENSOR.ATTN_RES_QUERY:            "blk.{bid}.attn_res_query",
     MODEL_TENSOR.ATTN_Q_NORM:               "blk.{bid}.attn_q_norm",
     MODEL_TENSOR.ATTN_K_NORM:               "blk.{bid}.attn_k_norm",
@@ -7087,6 +7099,43 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
         MODEL_TENSOR.FFN_ROUTED_DOWN,
         MODEL_TENSOR.FFN_ROUTED_UP,
         MODEL_TENSOR.FFN_ROUTED_NORM,
+    ],
+    MODEL_ARCH.KLM: [
+        MODEL_TENSOR.TOKEN_EMBD,
+        MODEL_TENSOR.OUTPUT_NORM,
+        MODEL_TENSOR.ATTN_NORM,
+        MODEL_TENSOR.FFN_NORM,
+        MODEL_TENSOR.FFN_GATE,
+        MODEL_TENSOR.FFN_UP,
+        MODEL_TENSOR.FFN_DOWN,
+        MODEL_TENSOR.ATTN_Q,
+        MODEL_TENSOR.ATTN_K,
+        MODEL_TENSOR.ATTN_V,
+        MODEL_TENSOR.ATTN_OUT,
+        MODEL_TENSOR.ATTN_Q_NORM,
+        MODEL_TENSOR.ATTN_K_NORM,
+        MODEL_TENSOR.ATTN_GATE,
+        MODEL_TENSOR.SSM_F_A,
+        MODEL_TENSOR.SSM_F_B,
+        MODEL_TENSOR.SSM_G_A,
+        MODEL_TENSOR.SSM_G_B,
+        MODEL_TENSOR.SSM_BETA,
+        MODEL_TENSOR.SSM_RDA,
+        MODEL_TENSOR.SSM_NORM,
+        MODEL_TENSOR.SSM_CONV1D_Q,
+        MODEL_TENSOR.SSM_CONV1D_K,
+        MODEL_TENSOR.SSM_CONV1D_V,
+        MODEL_TENSOR.BIGRAM_EMBD,
+        MODEL_TENSOR.TRIGRAM_EMBD,
+        MODEL_TENSOR.BIGRAM_PROJ,
+        MODEL_TENSOR.TRIGRAM_PROJ,
+        MODEL_TENSOR.ATTN_VALUE_MIX,
+        MODEL_TENSOR.OUTPUT,
+        MODEL_TENSOR.ATTN_RES_QUERY,
+        MODEL_TENSOR.FFN_RES_QUERY,
+        MODEL_TENSOR.OUTPUT_RES_QUERY,
+        MODEL_TENSOR.SSM_DT,
+        MODEL_TENSOR.SSM_A,
     ],
     MODEL_ARCH.RAON1_MINI: [
         MODEL_TENSOR.TOKEN_EMBD,

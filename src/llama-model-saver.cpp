@@ -8,6 +8,7 @@
 #include "llama.h"
 #include "llama-hparams.h"
 #include "llama-model.h"
+#include "models/models.h"
 #include "llama-vocab.h"
 
 #include <algorithm>
@@ -444,6 +445,13 @@ void llama_model_saver::add_kv_from_model() {
     add_kv(LLM_KV_SSM_DT_B_C_RMS,                    hparams.ssm_dt_b_c_rms);
     add_kv(LLM_KV_SSM_NORM_EPS,                      hparams.ssm_norm_eps);
 
+    if (model->arch == LLM_ARCH_KLM) {
+        const auto & klm = static_cast<const llama_model_klm &>(*model);
+        add_kv(LLM_KV_FULL_ATTENTION_INTERVAL, klm.attention_interval);
+        add_kv(LLM_KV_NGRAM_EMBEDDING_LENGTH, klm.n_ngram_embd);
+        add_kv(LLM_KV_NGRAM_BIGRAM_KEYS, klm.bigram_keys);
+        add_kv(LLM_KV_NGRAM_TRIGRAM_KEYS, klm.trigram_keys);
+    }
     add_kv(LLM_KV_KDA_HEAD_DIM,                      hparams.n_embd_head_kda);
     add_kv(LLM_KV_KDA_SAFE_GATE,                     hparams.kda_safe_gate);
     add_kv(LLM_KV_KDA_GATE_LOWER_BOUND,              hparams.kda_gate_lower_bound);
@@ -537,6 +545,13 @@ void llama_model_saver::add_tensors_from_model() {
     add_tensor(model->output_norm_enc);
     add_tensor(model->output_res_score);
     add_tensor(model->output_res_query);
+    if (model->arch == LLM_ARCH_KLM) {
+        const auto & klm = static_cast<const llama_model_klm &>(*model);
+        add_tensor(klm.bigram_embd);
+        add_tensor(klm.trigram_embd);
+        add_tensor(klm.bigram_proj);
+        add_tensor(klm.trigram_proj);
+    }
     add_tensor(model->nextn_proj_pre);
     add_tensor(model->nextn_proj_post);
     add_tensor(model->cls);

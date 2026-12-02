@@ -168,6 +168,7 @@ TEXT_MODEL_MAP: dict[str, str] = {
     "K2HorizonForCausalLM": "k2_horizon",
     "Kolibri1ForCausalLM": "kolibri1",
     "KORMoForCausalLM": "qwen",
+    "KLMForCausalLM": "klm",
     "KimiK25ForConditionalGeneration": "deepseek",
     "KimiK3ForConditionalGeneration": "kimi_k3",
     "KimiK31ForConditionalGeneration": "kimi_k3",
