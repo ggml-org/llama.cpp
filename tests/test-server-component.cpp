@@ -890,7 +890,7 @@ static void test_decision_media_order(testing & t) {
     static int decoder_state = 0;
     mtmd_helper_video_decoder decoder = {};
     decoder.open = [](void *, const char *, const unsigned char *, size_t, mtmd_helper_video_stream_info * info) -> void * {
-        *info = {16, 16, 2.0f, 4, 2.0f};
+        *info = {16, 16, 2.0f, 4, 2.0f, 0, 0};
         return &decoder_state;
     };
     decoder.read_frame = [](void *, unsigned char *, uint32_t, uint32_t) { return false; };
