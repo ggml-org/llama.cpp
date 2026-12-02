@@ -189,6 +189,8 @@ class ModelBase:
         self._preserve_fp8 = ftype == gguf.LlamaFileType.GUESSED and not fp8_as_q8
         self._fp8_dequantized: set[str] = set()
         self._fp8_e4m3_preserved: set[str] = set()
+        self._mxfp8_preserved: set[str] = set()
+        self._mxfp8_row_bytes: dict[str, int] = {}
 
         # Apply heuristics to figure out typical tensor encoding based on first tensor's dtype
         # NOTE: can't use field "torch_dtype" in config.json, because some finetunes lie.
@@ -604,17 +606,18 @@ class ModelBase:
                     dequant_fp8(fp8_configs)
                 elif len(groups) > 1:
                     raise NotImplementedError("Can't handle multiple config groups for compressed-tensors yet")
-                elif quant_format == "float-quantized" or quant_format == "int-quantized" or quant_format == "naive-quantized":
+                elif quant_format == "float-quantized" or quant_format == "mxfp8-quantized" or quant_format == "int-quantized" or quant_format == "naive-quantized":
                     weight_config = tuple(groups.values())[0]["weights"]
                     block_size = weight_config.get("block_structure", None)
                     strategy = weight_config.get("strategy")
                     is_fp8 = (
-                        quant_format == "float-quantized"
+                        (quant_format == "float-quantized" or quant_format == "mxfp8-quantized")
                         and weight_config.get("type") == "float"
                         and weight_config.get("num_bits") == 8
                     )
-                    assert strategy in ("channel", "block") or (is_fp8 and strategy == "tensor")
-                    assert weight_config.get("group_size") is None  # didn't find a model using this yet
+                    is_mxfp8 = is_fp8 and strategy in ("group", "tensor_group") and weight_config.get("group_size") == 32
+                    assert strategy in ("channel", "block") or (is_fp8 and strategy == "tensor") or is_mxfp8
+                    assert weight_config.get("group_size") is None or is_mxfp8  # didn't find a model using this yet
                     for name in self.model_tensors.keys():
                         if name.endswith(".weight_scale"):
                             weight_name = name.removesuffix("_scale")
@@ -754,6 +757,8 @@ class ModelBase:
             scale_size = prod(scale.shape)
             is_channel_scale = 1 <= scale.ndim <= weight.ndim and scale.shape[0] == weight.shape[0] and all(size == 1 for size in scale.shape[1:])
             if unsupported_layout or (scale_size != 1 and not is_channel_scale):
+                if scale.dtype in (torch.uint8, getattr(torch, "float8_e8m0fnu", None)) and weight.shape[-1] % 32 == 0 and scale.shape == (*weight.shape[:-1], weight.shape[-1] // 32):  # MXFP8
+                    continue
                 if quant_config.get("quant_method") in ("modelopt", "modelopt_mixed") and scale_name.endswith("_scale_inv"):
                     continue
                 if self._is_nvfp4_compressed_tensors(quant_config.get("quant_method"), quant_config.get("format"), quant_config.get("config_groups") or {}):
@@ -1268,6 +1273,8 @@ class ModelBase:
         )
 
     def tensor_force_quant(self, name: str, new_name: str, bid: int | None, n_dims: int) -> gguf.GGMLQuantizationType | bool:
+        if name in self._mxfp8_preserved and n_dims >= 2:
+            return gguf.GGMLQuantizationType.MXFP8
         if name in self._fp8_e4m3_preserved and n_dims >= 2:
             if self._tensor_requires_f32(new_name, bid, n_dims):
                 return gguf.GGMLQuantizationType.F32
@@ -1512,6 +1519,53 @@ class ModelBase:
         scale_names = (name + "_scale", name + "_scale_inv", name.removesuffix("weight") + "qscale_weight", name.removesuffix(".weight") + ".scale")
         return any(scale_name in self.model_tensors for scale_name in scale_names)
 
+    def _prepare_mxfp8_tensors(self):
+        block_size, type_size = gguf.GGML_QUANT_SIZES[gguf.GGMLQuantizationType.MXFP8]
+        e8m0_dtypes = (torch.uint8, getattr(torch, "float8_e8m0fnu", None))
+        expert_pattern = re.compile(r"(\.[^.]*experts)\.(\d+)\.")
+
+        def repack(weight: Tensor, scale: Tensor) -> Tensor:
+            qs = weight.view(torch.uint8)
+            e = scale.view(torch.uint8)
+            n = qs.shape[-1] // block_size
+            return torch.cat(
+                (qs.reshape(*qs.shape[:-1], n, block_size), e.reshape(*e.shape[:-1], n, block_size // 32)),
+                dim=-1,
+            ).reshape(*qs.shape[:-1], n * type_size)
+
+        for name in list(self.model_tensors.keys()):
+            if not name.endswith(".weight"):
+                continue
+            scale_name = next((s for s in (name + "_scale", name + "_scale_inv") if s in self.model_tensors), None)
+            if scale_name is None:
+                continue
+            weight = self.model_tensors[name]()
+            scale = self.model_tensors[scale_name]()
+            if not (
+                weight.dtype == torch.float8_e4m3fn
+                and weight.ndim >= 2
+                and weight.shape[-1] % 32 == 0
+                and scale.dtype in e8m0_dtypes
+                and scale.shape == (*weight.shape[:-1], weight.shape[-1] // 32)
+            ):
+                continue
+            if weight.shape[-1] % block_size != 0:
+                logger.warning(f"Skipping MXFP8 repack for {name!r}: row width {weight.shape[-1]} is not a multiple of {block_size}")
+                continue
+            new_names = self._map_fp8_weight_names(expert_pattern.sub(r"\1.", name))
+            if any(
+                self._tensor_requires_f32(new_name, bid, weight.ndim)
+                or self.tensor_force_quant(name, new_name, bid, weight.ndim) is not False
+                for new_name in new_names
+                for bid in (next((int(p) for p in new_name.split(".") if p.isdecimal()), None),)
+            ):
+                continue
+            w = self.model_tensors[name]
+            s = self.model_tensors.pop(scale_name)
+            self.model_tensors[name] = lambda w=w, s=s: repack(w(), s())
+            self._mxfp8_preserved.add(name)
+            self._mxfp8_row_bytes[name] = (weight.shape[-1] // block_size) * type_size
+
     def prepare_tensors(self):
         for name, load in self.model_tensors.items():
             if not name.endswith(".weight"):
@@ -1613,6 +1667,7 @@ class ModelBase:
                             self.model_tensors[input_scale_name] = inverse_scale(self.model_tensors.pop(name))
             self._generate_nvfp4_tensors()
 
+        self._prepare_mxfp8_tensors()
         self._prepare_fp8_e4m3_tensors()
         self.dequant_model()
 
@@ -1644,7 +1699,7 @@ class ModelBase:
             old_dtype = data_torch.dtype
 
             # convert any unsupported data types to float32
-            if data_torch.dtype not in (torch.float16, torch.float32) and name not in self._fp8_e4m3_preserved:
+            if data_torch.dtype not in (torch.float16, torch.float32) and name not in self._fp8_e4m3_preserved and name not in self._mxfp8_preserved:
                 data_torch = data_torch.to(torch.float32)
 
             # use the first number-like part of the tensor name as the block id
@@ -1711,7 +1766,14 @@ class ModelBase:
                 quantize = data.quantize if isinstance(data, gguf.LazyChunkedTensor) else (
                     lambda qtype, d=data: gguf.quants.quantize(d, qtype))
 
-                if not (data_qtype == gguf.GGMLQuantizationType.F8_E4M3 and data.dtype == np.uint8):
+                if name in self._mxfp8_preserved and (
+                    data_qtype != gguf.GGMLQuantizationType.MXFP8
+                    or data.dtype != np.uint8
+                    or data.shape[-1] != self._mxfp8_row_bytes[name]
+                ):
+                    raise ValueError(f"Cannot preserve MXFP8 for {name!r}: architecture transformed packed tensor layout")
+
+                if not (data_qtype in (gguf.GGMLQuantizationType.F8_E4M3, gguf.GGMLQuantizationType.MXFP8) and data.dtype == np.uint8):
                     try:
                         data = quantize(data_qtype)
                     except gguf.QuantError as e:
@@ -1770,6 +1832,8 @@ class ModelBase:
                 self.ftype = gguf.LlamaFileType.MOSTLY_NVFP4
             elif self._is_mxfp4:
                 self.ftype = gguf.LlamaFileType.MOSTLY_MXFP4_MOE
+            elif self._mxfp8_preserved:
+                self.ftype = gguf.LlamaFileType.MOSTLY_MXFP8
             elif self._fp8_e4m3_preserved:
                 self.ftype = gguf.LlamaFileType.MOSTLY_F8_E4M3
 

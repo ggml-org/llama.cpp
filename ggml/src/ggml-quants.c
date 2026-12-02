@@ -378,6 +378,45 @@ void quantize_row_mxfp4_ref(const float * GGML_RESTRICT x, block_mxfp4 * GGML_RE
     }
 }
 
+void quantize_row_mxfp8_ref(const float * GGML_RESTRICT x, block_mxfp8 * GGML_RESTRICT y, int64_t k) {
+    static const int qk = QK_MXFP8;
+    static const int qk_sub = QK_MXFP8_SUB;
+    static const int n_sub = QK_MXFP8 / QK_MXFP8_SUB;
+
+    assert(k % qk == 0);
+
+    const int64_t nb = k / qk;
+
+    for (int64_t i = 0; i < nb; i++) {
+        for (int s = 0; s < n_sub; s++) {
+            const float * xb = x + i*qk + s*qk_sub;
+            float amax = 0.0f;
+
+            for (int j = 0; j < qk_sub; j++) {
+                const float ax = fabsf(xb[j]);
+                if (ax > amax) {
+                    amax = ax;
+                }
+            }
+
+            int e = 127;
+            if (amax > 0.0f) {
+                int exp = 136;
+                const float m = frexpf(amax, &exp);
+                e = MAX(0, MIN(254, exp + 118 + (m > 0.875f)));
+            }
+
+            // 2^(127 - e) is always a normal float for finite amax (e <= 247)
+            const float inv_scale = GGML_E8M0_TO_FP32((uint8_t) (254 - e));
+            y[i].e[s] = (uint8_t) e;
+
+            for (int j = 0; j < qk_sub; j++) {
+                y[i].qs[s][j] = ggml_fp32_to_f8_e4m3(xb[j] * inv_scale);
+            }
+        }
+    }
+}
+
 void quantize_row_nvfp4_ref(const float * GGML_RESTRICT x, block_nvfp4 * GGML_RESTRICT y, int64_t k) {
     static const int qk = QK_NVFP4;
     static const int qk_sub = QK_NVFP4_SUB;
@@ -585,6 +624,29 @@ void dequantize_row_mxfp4(const block_mxfp4 * GGML_RESTRICT x, float * GGML_REST
 
             y[i*qk + j + 0   ] = x0*d;
             y[i*qk + j + qk/2] = x1*d;
+        }
+    }
+}
+
+void dequantize_row_mxfp8(const block_mxfp8 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    static const int qk = QK_MXFP8;
+    static const int qk_sub = QK_MXFP8_SUB;
+    static const int n_sub = QK_MXFP8 / QK_MXFP8_SUB;
+
+    assert(k % qk == 0);
+
+    const int64_t nb = k / qk;
+
+    for (int64_t i = 0; i < nb; i++) {
+        for (int s = 0; s < n_sub; s++) {
+            const uint8_t e = x[i].e[s];
+            const float d = GGML_E8M0_TO_FP32(e == 0 ? 1 : e);
+            float * yb = y + i*qk + s*qk_sub;
+
+            for (int j = 0; j < qk_sub; j++) {
+                const float v = ggml_f8_e4m3_to_fp32(x[i].qs[s][j]);
+                yb[j] = (e == 0 ? v * 0.5f : v) * d;
+            }
         }
     }
 }
@@ -2313,6 +2375,12 @@ size_t quantize_mxfp4(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst,
     GGML_UNUSED(quant_weights);
     quantize_row_mxfp4_ref(src, dst, (int64_t)nrow*n_per_row);
     return nrow * ggml_row_size(GGML_TYPE_MXFP4, n_per_row);
+}
+
+size_t quantize_mxfp8(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
+    GGML_UNUSED(quant_weights);
+    quantize_row_mxfp8_ref(src, dst, (int64_t)nrow*n_per_row);
+    return nrow * ggml_row_size(GGML_TYPE_MXFP8, n_per_row);
 }
 
 size_t quantize_nvfp4(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
@@ -5655,6 +5723,24 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
         case GGML_TYPE_MXFP4:
             {
                 VALIDATE_ROW_DATA_E_E8M0_IMPL(block_mxfp4, data, nb);
+            } break;
+        case GGML_TYPE_MXFP8:
+            {
+                const block_mxfp8 * q = (const block_mxfp8 *) data;
+                const size_t n_sub = QK_MXFP8 / QK_MXFP8_SUB;
+                for (size_t i = 0; i < nb; ++i) {
+                    for (size_t s = 0; s < n_sub; ++s) {
+                        if (!validate_e_e8m0(q[i].e[s], i)) {
+                            return false;
+                        }
+                        for (size_t j = 0; j < QK_MXFP8_SUB; ++j) {
+                            if ((q[i].qs[s][j] & 0x7F) == 0x7F) {
+                                fprintf(stderr, "%s: found NaN at block %zu in row of %zu MXFP8 blocks\n", __func__, i, nb);
+                                return false;
+                            }
+                        }
+                    }
+                }
             } break;
         case GGML_TYPE_NVFP4:
             {

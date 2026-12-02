@@ -835,6 +835,20 @@ class F8_E4M3(__Quant, qtype=GGMLQuantizationType.F8_E4M3):
         return values.astype(np.float32, copy=False)
 
 
+class MXFP8(__Quant, qtype=GGMLQuantizationType.MXFP8):
+    @classmethod
+    def dequantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
+        n_blocks = blocks.shape[0]
+        n_sub = cls.block_size // 32
+
+        qs, e = np.hsplit(blocks, [cls.block_size])
+        values = F8_E4M3.dequantize_blocks(qs).reshape(n_blocks, n_sub, 32)
+
+        with np.errstate(over="ignore", invalid="ignore"):
+            scale = np.ldexp(np.float32(1.0), e.astype(np.int32) - 127)
+            return (scale[..., None] * values).reshape(-1, cls.block_size).astype(np.float32, copy=False)
+
+
 class IQ2_XXS(__Quant, qtype=GGMLQuantizationType.IQ2_XXS):
     ksigns: bytes = (
         b"\x00\x81\x82\x03\x84\x05\x06\x87\x88\x09\x0a\x8b\x0c\x8d\x8e\x0f"

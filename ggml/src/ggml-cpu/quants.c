@@ -59,6 +59,10 @@ void quantize_row_mxfp4(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, i
     quantize_row_mxfp4_ref(x, y, k);
 }
 
+void quantize_row_mxfp8(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
+    quantize_row_mxfp8_ref(x, y, k);
+}
+
 void quantize_row_nvfp4(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
     quantize_row_nvfp4_ref(x, y, k);
 }
@@ -328,6 +332,71 @@ void ggml_vec_dot_mxfp4_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, 
         }
         sumf += d * (sumi1 + sumi2);
     }
+    *s = sumf;
+}
+
+void ggml_vec_dot_mxfp8_f32(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+    assert(n % QK_MXFP8 == 0);
+
+    const block_mxfp8 * GGML_RESTRICT x = vx;
+    const float       * GGML_RESTRICT y = vy;
+
+    const int nb = n / QK_MXFP8;
+    const int n_sub = QK_MXFP8 / QK_MXFP8_SUB;
+
+    float sumf = 0.0f;
+#if defined(GGML_SIMD) && !defined(__ARM_FEATURE_SVE) && !defined(__riscv_v_intrinsic)
+    GGML_F32_VEC sum[GGML_F32_ARR] = { GGML_F32_VEC_ZERO };
+    for (int ib = 0; ib < nb; ++ib) {
+        for (int s_idx = 0; s_idx < n_sub; ++s_idx) {
+            const uint8_t * qs = x[ib].qs[s_idx];
+            const float   * yb = y + ib*QK_MXFP8 + s_idx*QK_MXFP8_SUB;
+            GGML_F32_VEC acc = GGML_F32_VEC_ZERO;
+            for (int j = 0; j < QK_MXFP8_SUB; j += GGML_F32_EPR) {
+                GGML_F32_VEC ax;
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+                const __m128i codes = _mm_loadu_si128((const __m128i *) (qs + j));
+                ax = _mm512_i32gather_ps(_mm512_cvtepu8_epi32(codes), ggml_table_f32_f8_e4m3, sizeof(float));
+#elif defined(__AVX2__) && !defined(__AVX512F__)
+                const __m128i codes = _mm_loadl_epi64((const __m128i *) (qs + j));
+                ax = _mm256_i32gather_ps(ggml_table_f32_f8_e4m3, _mm256_cvtepu8_epi32(codes), sizeof(float));
+#else
+                float values[GGML_F32_EPR];
+                for (int k = 0; k < GGML_F32_EPR; ++k) {
+                    values[k] = ggml_table_f32_f8_e4m3[qs[j + k]];
+                }
+                ax = GGML_F32_VEC_LOAD(values);
+#endif
+                acc = GGML_F32_VEC_FMA(acc, ax, GGML_F32_VEC_LOAD(yb + j));
+            }
+            const uint8_t e = x[ib].e[s_idx];
+            if (e == 0) {
+                acc = GGML_F32_VEC_MUL(acc, GGML_F32_VEC_SET1(0.5f));
+            }
+            const GGML_F32_VEC de = GGML_F32_VEC_SET1(GGML_E8M0_TO_FP32(e == 0 ? 1 : e));
+            sum[s_idx % GGML_F32_ARR] = GGML_F32_VEC_FMA(sum[s_idx % GGML_F32_ARR], acc, de);
+        }
+    }
+    GGML_F32_VEC_REDUCE(sumf, sum);
+#else
+    for (int ib = 0; ib < nb; ++ib) {
+        for (int s_idx = 0; s_idx < n_sub; ++s_idx) {
+            const uint8_t * qs = x[ib].qs[s_idx];
+            const float   * yb = y + ib*QK_MXFP8 + s_idx*QK_MXFP8_SUB;
+            float sum = 0.0f;
+            for (int j = 0; j < QK_MXFP8_SUB; ++j) {
+                sum += ggml_table_f32_f8_e4m3[qs[j]] * yb[j];
+            }
+            const uint8_t e = x[ib].e[s_idx];
+            sumf += (e == 0 ? sum * 0.5f : sum) * GGML_E8M0_TO_FP32(e == 0 ? 1 : e);
+        }
+    }
+#endif
     *s = sumf;
 }
 
