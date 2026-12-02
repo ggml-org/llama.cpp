@@ -1831,6 +1831,10 @@ int32_t llama_kv_cache_dsv4::get_comp_read_layer(int32_t il) const {
     return comp_read[il];
 }
 
+uint32_t llama_kv_cache_dsv4::get_n_seq_max() const {
+    return n_seq_max;
+}
+
 uint32_t llama_kv_cache_dsv4::get_n_rs_seq() const {
     return n_rs_seq;
 }
@@ -2102,6 +2106,10 @@ void llama_kv_cache_dsv4_raw_context::get_prev_tokens(const llama_ubatch & ubatc
     kv_swa->get_prev_tokens(ubatch, n, res);
 }
 
+uint32_t llama_kv_cache_dsv4_raw_context::get_size() const {
+    return kv_swa->get_size();
+}
+
 //
 // llama_kv_cache_dsv4_comp_context
 //
@@ -2253,6 +2261,26 @@ llama_kv_cache_dsv4_context::llama_kv_cache_dsv4_context(
     status(ctx_raw->get_status()),
     kv(kv) {
     kv->update_rs_for_ubatches(this->ubatches);
+    int32_t n_seq_max = this->kv->get_n_seq_max();
+    std::vector<llama_pos> p_max(n_seq_max + 1, -1);
+    std::vector<llama_pos> output_pos(n_seq_max + 1, INT32_MAX);
+    for(size_t i = 0; i < this->ubatches.size(); i++) {
+        for(uint32_t j = 0; j < this->ubatches[i].n_tokens; j++) {
+            for(int32_t s = 0; s < this->ubatches[i].n_seq_id[j]; s++){
+                llama_seq_id seq_id = this->ubatches[i].seq_id[j][s];
+                p_max[seq_id] = std::max(p_max[seq_id], this->ubatches[i].pos[j]);
+                if(this->ubatches[i].output && this->ubatches[i].output[j] != 0) {
+                    output_pos[seq_id] = std::min(output_pos[seq_id], this->ubatches[i].pos[j]);
+                }
+            }
+        }
+    }
+    for (int32_t i = 0; i < n_seq_max; i++) {
+        if(output_pos[i] == INT32_MAX && p_max[i] != -1) {
+            output_pos[i] = p_max[i];
+        }
+    }
+    this->output_pos = output_pos;
 }
 
 llama_kv_cache_dsv4_context::~llama_kv_cache_dsv4_context() = default;
@@ -2425,4 +2453,8 @@ const llama_kv_cache_dsv4_context::comp_plan & llama_kv_cache_dsv4_context::get_
             lid_state->get_state_size(), get_lid()->get_n_kv(), lid_state->get_n_stream(), lid_state->get_n_rs_seq());
 
     return reserve_plan_lid;
+}
+
+const std::vector<llama_pos> & llama_kv_cache_dsv4_context::get_output_pos() const {
+    return this->output_pos;
 }
