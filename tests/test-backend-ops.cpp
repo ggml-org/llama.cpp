@@ -7564,14 +7564,20 @@ struct test_ceil : public test_case {
 struct test_round : public test_case {
     const ggml_type type;
     const std::array<int64_t, 4> ne;
+    const bool edge; // use fixed values that are easy to round wrong, compare exactly
 
     std::string vars() override {
-        return VARS_TO_STR2(type, ne);
+        return VARS_TO_STR3(type, ne, edge);
     }
 
     test_round(ggml_type type = GGML_TYPE_F32,
-               std::array<int64_t, 4> ne = {10, 2, 2, 2})
-        : type(type), ne(ne) {}
+               std::array<int64_t, 4> ne = {10, 2, 2, 2},
+               bool edge = false)
+        : type(type), ne(ne), edge(edge) {}
+
+    double max_nmse_err() override {
+        return edge ? 0.0 : test_case::max_nmse_err();
+    }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * a = ggml_new_tensor(ctx, type, 4, ne.data());
@@ -7586,7 +7592,20 @@ struct test_round : public test_case {
 
     void initialize_tensors(ggml_context * ctx) override {
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
-            init_tensor_uniform(t, -10.0f, 10.0f);
+            if (!edge) {
+                init_tensor_uniform(t, -10.0f, 10.0f);
+                continue;
+            }
+            // the largest float below 0.5, halfway cases and odd integers in [2^23, 2^24)
+            static const float values[] = {
+                0.49999997f, -0.49999997f, 0.5f, -0.5f, 1.5f, -1.5f, 2.5f, -2.5f,
+                8388609.0f, -8388609.0f, 8388611.0f, -8388611.0f, 16777215.0f, -16777215.0f, 0.0f, 1.0f,
+            };
+            std::vector<float> data(ggml_nelements(t));
+            for (size_t i = 0; i < data.size(); i++) {
+                data[i] = values[i % (sizeof(values) / sizeof(values[0]))];
+            }
+            ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
         }
     }
 };
@@ -14477,6 +14496,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_ceil      (type, {1024, 1024, 1, 1}));
         test_cases.emplace_back(new test_round     (type, {7, 1, 5, 3}));
         test_cases.emplace_back(new test_round     (type, {1024, 1024, 1, 1}));
+        if (type == GGML_TYPE_F32) {
+            test_cases.emplace_back(new test_round (type, {16, 2, 1, 1}, true));
+        }
         test_cases.emplace_back(new test_trunc     (type, {7, 1, 5, 3}));
         test_cases.emplace_back(new test_trunc     (type, {1024, 1024, 1, 1}));
     }
