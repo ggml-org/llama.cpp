@@ -29,6 +29,7 @@ on:
       'ggml/src/ggml-hrx/**'
     ]
 
+cache-mode: none
 permissions:
   contents: read
 
