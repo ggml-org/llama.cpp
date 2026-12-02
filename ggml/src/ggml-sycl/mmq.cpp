@@ -2719,7 +2719,7 @@ static __dpct_inline__ void mmq_xmx_load_a_step(
     }
 }
 
-template <ggml_type type, int SG_SIZE, int JM_M, int JM_N, int JM_K, int BM, int BN, int SG_M, int SG_N, bool reorder = false>
+template <ggml_type type, int SG_SIZE, int JM_M, int JM_N, int JM_K, int BM, int BN, int SG_M, int SG_N, int BK_STEPS = 4, bool reorder = false>
 static void ggml_mul_mat_q_xmx_kernel(
     const void * __restrict__ vx,
     const void * __restrict__ vy,
@@ -2735,7 +2735,6 @@ static void ggml_mul_mat_q_xmx_kernel(
     constexpr int WG_SIZE = NWARPS * SG_SIZE;
     constexpr int TM = (BM / SG_M) / JM_M;
     constexpr int TN = (BN / SG_N) / JM_N;
-    constexpr int BK_STEPS = 4;
     static_assert(BM % (SG_M * JM_M) == 0, "BM mismatch");
     static_assert(BN % (SG_N * JM_N) == 0, "BN mismatch");
 
@@ -2904,13 +2903,16 @@ static void ggml_mul_mat_q_xmx_dispatch_shape(
 #if !defined(GGML_SYCL_XMX_AOT_SG) || GGML_SYCL_XMX_AOT_SG == 8
     if (sg_size == 8) {
         if (ncols_y <= 16) {
-            ggml_mul_mat_q_xmx_kernel<type, 8, 8, 8, 32, 64, 16, 4, 2, reorder>(
+            ggml_mul_mat_q_xmx_kernel<type, 8, 8, 8, 32, 64, 16, 4, 2, 4, reorder>(
                 vx, vy, dst, ncols_x, nrows_x, ncols_y, nrows_y, nrows_dst, stream);
         } else if (ncols_y <= 32) {
-            ggml_mul_mat_q_xmx_kernel<type, 8, 8, 8, 32, 64, 32, 4, 4, reorder>(
+            ggml_mul_mat_q_xmx_kernel<type, 8, 8, 8, 32, 64, 32, 4, 4, 4, reorder>(
+                vx, vy, dst, ncols_x, nrows_x, ncols_y, nrows_y, nrows_dst, stream);
+        } else if (ncols_y <= 64) {
+            ggml_mul_mat_q_xmx_kernel<type, 8, 8, 8, 32, 64, 64, 4, 4, 4, reorder>(
                 vx, vy, dst, ncols_x, nrows_x, ncols_y, nrows_y, nrows_dst, stream);
         } else {
-            ggml_mul_mat_q_xmx_kernel<type, 8, 8, 8, 32, 64, 64, 4, 4, reorder>(
+            ggml_mul_mat_q_xmx_kernel<type, 8, 8, 8, 32, 64, 128, 4, 4, 2, reorder>(
                 vx, vy, dst, ncols_x, nrows_x, ncols_y, nrows_y, nrows_dst, stream);
         }
         return;
@@ -2919,10 +2921,10 @@ static void ggml_mul_mat_q_xmx_dispatch_shape(
 #if !defined(GGML_SYCL_XMX_AOT_SG) || GGML_SYCL_XMX_AOT_SG == 16
     if (sg_size == 16) {
         if (ncols_y <= 32) {
-            ggml_mul_mat_q_xmx_kernel<type, 16, 8, 16, 32, 64, 32, 4, 2, reorder>(
+            ggml_mul_mat_q_xmx_kernel<type, 16, 8, 16, 32, 64, 32, 4, 2, 4, reorder>(
                 vx, vy, dst, ncols_x, nrows_x, ncols_y, nrows_y, nrows_dst, stream);
         } else {
-            ggml_mul_mat_q_xmx_kernel<type, 16, 8, 16, 32, 64, 64, 2, 4, reorder>(
+            ggml_mul_mat_q_xmx_kernel<type, 16, 8, 16, 32, 64, 64, 2, 4, 4, reorder>(
                 vx, vy, dst, ncols_x, nrows_x, ncols_y, nrows_y, nrows_dst, stream);
         }
         return;
