@@ -10,12 +10,14 @@
 		uploadedFiles?: ChatUploadedFile[];
 		attachments?: DatabaseMessageExtra[];
 		activeModelId?: string;
+		newestFirst?: boolean;
 		previewFocusIndex?: number;
 	}
 
 	let {
 		activeModelId,
 		attachments = [],
+		newestFirst,
 		open = $bindable(false),
 		previewFocusIndex = 0,
 		uploadedFiles = []
@@ -83,6 +85,7 @@
 				{activeModelId}
 				{attachments}
 				class="min-h-0 flex-1"
+				{newestFirst}
 				{previewFocusIndex}
 				{uploadedFiles}
 			/>

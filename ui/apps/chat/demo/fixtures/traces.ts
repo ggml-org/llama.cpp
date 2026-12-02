@@ -20,6 +20,7 @@ interface TraceMessage {
 	children: string[];
 	content: string;
 	convId: string;
+	extra?: { base64Url: string; name: string; type: 'IMAGE' }[];
 	id: string;
 	parent: null | string;
 	reasoningContent?: string;
@@ -88,8 +89,8 @@ class Trace {
 		return this.push({ content: result, role: 'tool', toolCallId: id });
 	}
 
-	user(content: string): this {
-		return this.push({ content, role: 'user' });
+	user(content: string, extra?: TraceMessage['extra']): this {
+		return this.push({ content, extra, role: 'user' });
 	}
 
 	private push(message: Partial<TraceMessage> & Pick<TraceMessage, 'content' | 'role'>): this {
@@ -367,11 +368,30 @@ function stoppedToolCall(): Trace {
 	return trace;
 }
 
+function mediaGallery(): Trace {
+	const trace = new Trace('Media gallery');
+
+	for (const color of ['red', 'green', 'blue']) {
+		const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="280" height="170"><rect width="100%" height="100%" fill="${color}"/></svg>`;
+
+		trace.user(`${color} image`, [
+			{
+				base64Url: `data:image/svg+xml;base64,${Buffer.from(svg).toString('base64')}`,
+				name: `${color}.svg`,
+				type: 'IMAGE'
+			}
+		]);
+	}
+
+	return trace;
+}
+
 /** Built-in traces, by name. */
 export const DEMO_TRACES: Record<string, () => Trace> = {
 	'agentic-debugging': agenticDebugging,
 	diagrams,
 	'long-chat': longChat,
+	'media-gallery': mediaGallery,
 	'stopped-tool-call': stoppedToolCall
 };
 

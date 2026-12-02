@@ -40,6 +40,7 @@
 		attachments?: DatabaseMessageExtra[];
 		activeModelId?: string;
 		class?: string;
+		newestFirst?: boolean;
 		previewFocusIndex?: number;
 	}
 
@@ -47,12 +48,13 @@
 		activeModelId,
 		attachments = [],
 		class: className = '',
+		newestFirst,
 		previewFocusIndex = 0,
 		uploadedFiles = []
 	}: Props = $props();
 
 	let allItems = $derived(
-		getAttachmentDisplayItems({ attachments, uploadedFiles })
+		getAttachmentDisplayItems({ attachments, uploadedFiles }, newestFirst)
 			.filter((item) => !isMcpPrompt(item) && !isMcpResource(item))
 			.map(
 				(item): PreviewItem => ({

@@ -53,5 +53,6 @@
 <DialogChatAttachmentsPreview
 	bind:open={mediaGalleryStore.open}
 	attachments={mediaGalleryStore.items}
+	newestFirst={false}
 	previewFocusIndex={mediaGalleryStore.index}
 />
