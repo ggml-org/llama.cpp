@@ -6656,16 +6656,23 @@ struct test_mul_mat : public test_case {
     }
 };
 
-// MUL_MAT with the result type set by ggml_set_compute_type
+// MUL_MAT with the result type set by ggml_set_compute_type, then changed by ggml_set_type if set_type is given
 struct test_mul_mat_compute_type : public test_mul_mat {
     const ggml_type type_dst;
+    const ggml_type set_type; // GGML_TYPE_COUNT: no ggml_set_type
 
     test_mul_mat_compute_type(ggml_type type_dst, ggml_type type_a, ggml_type type_b, int64_t m, int64_t n, int64_t k,
-            std::array<int64_t, 2> bs = {1, 1}, std::array<int64_t, 2> nr = {1, 1}, int scale_gran = 0)
-        : test_mul_mat(type_a, type_b, m, n, k, bs, nr, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, false, scale_gran), type_dst(type_dst) {}
+            std::array<int64_t, 2> bs = {1, 1}, std::array<int64_t, 2> nr = {1, 1}, int scale_gran = 0,
+            ggml_type set_type = GGML_TYPE_COUNT)
+        : test_mul_mat(type_a, type_b, m, n, k, bs, nr, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, false, scale_gran),
+          type_dst(type_dst), set_type(set_type) {}
 
     std::string vars() override {
-        return test_mul_mat::vars() + "," + VAR_TO_STR(type_dst);
+        std::string s = test_mul_mat::vars() + "," + VAR_TO_STR(type_dst);
+        if (set_type != GGML_TYPE_COUNT) {
+            s += "," + VAR_TO_STR(set_type);
+        }
+        return s;
     }
 
     using test_mul_mat::build_graph;
@@ -6673,6 +6680,9 @@ struct test_mul_mat_compute_type : public test_mul_mat {
         ggml_set_compute_type(ctx, type_dst);
         ggml_tensor * out = test_mul_mat::build_graph(ctx, ctx_weights);
         ggml_set_compute_type(ctx, GGML_TYPE_F32);
+        if (set_type != GGML_TYPE_COUNT) {
+            ggml_set_type(out, set_type);
+        }
         return out;
     }
 };
@@ -7019,22 +7029,31 @@ struct test_mul_mat_id : public test_case {
     }
 };
 
-// MUL_MAT_ID with the result type set by ggml_set_compute_type
+// MUL_MAT_ID with the result type set by ggml_set_compute_type, then changed by ggml_set_type if set_type is given
 struct test_mul_mat_id_compute_type : public test_mul_mat_id {
     const ggml_type type_dst;
+    const ggml_type set_type; // GGML_TYPE_COUNT: no ggml_set_type
 
     test_mul_mat_id_compute_type(ggml_type type_dst, ggml_type type_a, ggml_type type_b, int n_mats, int n_used, bool b,
-            int64_t m, int64_t n, int64_t k, int scale_gran = 0)
-        : test_mul_mat_id(type_a, type_b, n_mats, n_used, b, m, n, k, 0, false, false, scale_gran), type_dst(type_dst) {}
+            int64_t m, int64_t n, int64_t k, int scale_gran = 0, ggml_type set_type = GGML_TYPE_COUNT)
+        : test_mul_mat_id(type_a, type_b, n_mats, n_used, b, m, n, k, 0, false, false, scale_gran),
+          type_dst(type_dst), set_type(set_type) {}
 
     std::string vars() override {
-        return test_mul_mat_id::vars() + "," + VAR_TO_STR(type_dst);
+        std::string s = test_mul_mat_id::vars() + "," + VAR_TO_STR(type_dst);
+        if (set_type != GGML_TYPE_COUNT) {
+            s += "," + VAR_TO_STR(set_type);
+        }
+        return s;
     }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_set_compute_type(ctx, type_dst);
         ggml_tensor * out = test_mul_mat_id::build_graph(ctx);
         ggml_set_compute_type(ctx, GGML_TYPE_F32);
+        if (set_type != GGML_TYPE_COUNT) {
+            ggml_set_type(out, set_type);
+        }
         return out;
     }
 };
@@ -14261,6 +14280,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat_compute_type(GGML_TYPE_BF16, GGML_TYPE_F8_E4M3, GGML_TYPE_BF16, 256, 64, 1024, {1, 1}, {1, 1}, 2));
     test_cases.emplace_back(new test_mul_mat_id_compute_type(GGML_TYPE_BF16, GGML_TYPE_F8_E4M3, GGML_TYPE_BF16, 8, 2, false, 256,  4, 1024));
     test_cases.emplace_back(new test_mul_mat_id_compute_type(GGML_TYPE_BF16, GGML_TYPE_F8_E4M3, GGML_TYPE_BF16, 8, 2, false, 256, 32, 1024, 2));
+    // ggml_set_type: an F32 result in a BF16 context (the logits), a BF16 result of MUL_MAT_ID in an F32 context
+    test_cases.emplace_back(new test_mul_mat_compute_type(GGML_TYPE_BF16, GGML_TYPE_Q6_K, GGML_TYPE_BF16, 256, 8, 1024, {1, 1}, {1, 1}, 0, GGML_TYPE_F32));
+    test_cases.emplace_back(new test_mul_mat_id_compute_type(GGML_TYPE_F32, GGML_TYPE_Q4_K, GGML_TYPE_F32, 8, 2, false, 256, 32, 1024, 0, GGML_TYPE_BF16));
 
     // token-tile boundary coverage. With n_used == n_mats every token routes to every expert, so
     // each expert receives exactly n rows, with no dependence on the random draw. mul_mm_id is used
