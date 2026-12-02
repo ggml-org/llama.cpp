@@ -1023,3 +1023,55 @@ void ggml_cuda_op_rms_norm_mul_rope_fused(ggml_backend_cuda_context & ctx,
         GGML_ABORT("fatal error");
     }
 }
+
+// one thread per pair (i, i + half): the pairs below n_rot are rotated by c and s, the others are copied
+// a thread reads both channels before it writes them, so dst may be t itself
+static __global__ void rope_pairs_set_f32(
+        const float * t, const float * c, const float * s, float * dst,
+        const uint32_t n_pairs, const uint3 half_fd, const uint3 ne1_fd, const int n_rot) {
+    ggml_cuda_pdl_lc();
+
+    const uint32_t ip = blockIdx.x*blockDim.x + threadIdx.x;
+    if (ip >= n_pairs) {
+        return;
+    }
+
+    const uint2 d0 = fast_div_modulo(ip,   half_fd);
+    const uint2 d1 = fast_div_modulo(d0.x, ne1_fd);
+
+    const uint32_t half = half_fd.z;
+    const uint32_t i0   = d0.y;
+    const size_t   row  = (size_t) d0.x*2*half;
+
+    ggml_cuda_pdl_sync();
+
+    const float t0 = t[row + i0];
+    const float t1 = t[row + i0 + half];
+
+    if ((int) i0 >= n_rot) {
+        dst[row + i0]        = t0;
+        dst[row + i0 + half] = t1;
+        return;
+    }
+
+    const size_t ia = (size_t) d1.x*n_rot + i0;
+    const float  cs = c[ia];
+    const float  sn = s[ia];
+
+    // no FMA contraction, so that the result is bitwise the one of the separate MUL, SUB and ADD
+    dst[row + i0]        = __fsub_rn(__fmul_rn(t0, cs), __fmul_rn(t1, sn));
+    dst[row + i0 + half] = __fadd_rn(__fmul_rn(t0, sn), __fmul_rn(t1, cs));
+}
+
+void ggml_cuda_op_rope_pairs_set(ggml_backend_cuda_context & ctx, const ggml_tensor * t, const ggml_tensor * c, const ggml_tensor * s,
+        const int n_rot, ggml_tensor * dst) {
+    const int64_t half    = t->ne[0]/2;
+    const int64_t n_pairs = ggml_nelements(t)/2;
+    GGML_ASSERT(n_pairs <= UINT32_MAX);
+
+    const int num_blocks = (n_pairs + CUDA_ROPE_BLOCK_SIZE - 1)/CUDA_ROPE_BLOCK_SIZE;
+    const ggml_cuda_kernel_launch_params launch_params = {dim3(num_blocks), dim3(CUDA_ROPE_BLOCK_SIZE), 0, ctx.stream()};
+    ggml_cuda_kernel_launch(rope_pairs_set_f32, launch_params,
+        (const float *) t->data, (const float *) c->data, (const float *) s->data, (float *) dst->data,
+        (uint32_t) n_pairs, init_fastdiv_values(half), init_fastdiv_values(t->ne[1]), n_rot);
+}

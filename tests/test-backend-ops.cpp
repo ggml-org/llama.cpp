@@ -4926,6 +4926,46 @@ struct test_l2_clip : public test_case {
     }
 };
 
+// the rotation of the first n_rot pairs (i, i + ne0/2) of t, written back with two SETs, as the Mamba-3 layers of Olala build it
+struct test_rope_pairs_set : public test_case {
+    const std::array<int64_t, 4> ne;
+    const int64_t n_rot;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "ROPE_PAIRS_SET";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override {
+        return VARS_TO_STR2(ne, n_rot);
+    }
+
+    test_rope_pairs_set(std::array<int64_t, 4> ne = {128, 4, 1, 48}, int64_t n_rot = 32)
+        : ne(ne), n_rot(n_rot) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
+        ggml_set_name(a, "a");
+        ggml_tensor * c = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, n_rot, 1, ne[2], ne[3]);
+        ggml_set_name(c, "c");
+        ggml_tensor * s = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, n_rot, 1, ne[2], ne[3]);
+        ggml_set_name(s, "s");
+
+        ggml_tensor * t = ggml_scale(ctx, a, 1.0f);
+        const size_t off_hi = (ne[0]/2)*ggml_element_size(t);
+        ggml_tensor * t0 = ggml_view_4d(ctx, t, n_rot, ne[1], ne[2], ne[3], t->nb[1], t->nb[2], t->nb[3], 0);
+        ggml_tensor * t1 = ggml_view_4d(ctx, t, n_rot, ne[1], ne[2], ne[3], t->nb[1], t->nb[2], t->nb[3], off_hi);
+        ggml_tensor * r0 = ggml_sub(ctx, ggml_mul(ctx, t0, c), ggml_mul(ctx, t1, s));
+        ggml_tensor * r1 = ggml_add(ctx, ggml_mul(ctx, t0, s), ggml_mul(ctx, t1, c));
+        t = ggml_set(ctx, t, r0, t->nb[1], t->nb[2], t->nb[3], 0);
+        ggml_tensor * out = ggml_set_inplace(ctx, t, r1, t->nb[1], t->nb[2], t->nb[3], off_hi);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 // the causal short conv of Inkling 2 as convolve() builds it: CONCAT(past, cur^T), the state store (a CPY of the last
 // columns, or SET_ROWS of the windows of n_slots rollback slots), SSM_CONV, the optional input-dependent taps of H heads,
 // the residual ADD and SCALE, and an optional residual add after it
@@ -12175,6 +12215,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             }
         }
     }
+    // the fused op chain of the Olala graph
+    for (int64_t n_tokens : { 1, 7 }) {
+        test_cases.emplace_back(new test_rope_pairs_set({128, 4, n_tokens, 48}, 32));
+    }
+    test_cases.emplace_back(new test_rope_pairs_set({128, 4, 3, 2}, 64));
+    test_cases.emplace_back(new test_rope_pairs_set({64, 3, 5, 2}, 7));
+    test_cases.emplace_back(new test_rope_pairs_set({256, 1, 513, 1}, 128));
     for (int64_t H : { 0, 8 }) {
         for (int64_t n_slots : { 0, 4 }) {
             for (bool res : { false, true }) {

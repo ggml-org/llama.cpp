@@ -1359,6 +1359,71 @@ static bool ggml_cuda_can_bcast_to(const ggml_tensor * src, const ggml_tensor * 
     return true;
 }
 
+// rotation of the pairs (i, i + ne0/2), i < n_rot, written back with two SETs (the Mamba-3 B and C of Olala):
+// r0 = t0*c - t1*s, r1 = t0*s + t1*c, with t0 and t1 two views of t and one c and s row per token
+static int ggml_cuda_try_fuse_rope_pairs_set(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    // the view t1 of the second half is checked apart: its source t is outside the run
+    const int       idxs[]    = { i, i + 2, i + 3, i + 4, i + 5, i + 6, i + 7, i + 8 };
+    const ggml_op   ops[]     = { GGML_OP_MUL, GGML_OP_MUL, GGML_OP_SUB, GGML_OP_SET, GGML_OP_MUL, GGML_OP_MUL, GGML_OP_ADD, GGML_OP_SET };
+    const int       outputs[] = { i + 8 };
+    if (i + 8 >= cgraph->n_nodes || cgraph->nodes[i + 1]->op != GGML_OP_VIEW || ggml_node_get_use_count(cgraph, i + 1) != 2 ||
+        !ggml_can_fuse_subgraph_ext(cgraph, idxs, 8, ops, outputs, 1)) {
+        return 0;
+    }
+
+    const ggml_tensor * mul_t0_c = cgraph->nodes[i + 0];
+    const ggml_tensor * t1       = cgraph->nodes[i + 1];
+    const ggml_tensor * mul_t1_s = cgraph->nodes[i + 2];
+    const ggml_tensor * sub      = cgraph->nodes[i + 3];
+    const ggml_tensor * set_r0   = cgraph->nodes[i + 4];
+    const ggml_tensor * mul_t0_s = cgraph->nodes[i + 5];
+    const ggml_tensor * mul_t1_c = cgraph->nodes[i + 6];
+    const ggml_tensor * add      = cgraph->nodes[i + 7];
+    ggml_tensor *       dst      = cgraph->nodes[i + 8];
+
+    const ggml_tensor * t0 = mul_t0_c->src[0];
+    const ggml_tensor * c  = mul_t0_c->src[1];
+    const ggml_tensor * s  = mul_t1_s->src[1];
+    const ggml_tensor * t  = set_r0->src[0];
+
+    if (t0->op != GGML_OP_VIEW || t0->src[0] != t || t1->src[0] != t || !ggml_check_edges(cgraph, i, {
+            {2, 0, 1}, {3, 0, 0}, {3, 1, 2}, {4, 1, 3}, {6, 0, 1}, {7, 0, 5}, {7, 1, 6}, {8, 0, 4}, {8, 1, 7} }) ||
+        mul_t0_s->src[0] != t0 || mul_t0_s->src[1] != s || mul_t1_c->src[1] != c) {
+        return 0;
+    }
+
+    const int64_t half  = t->ne[0]/2;
+    const int64_t n_rot = t0->ne[0];
+    const size_t  ts    = sizeof(float);
+
+    if (t->type != GGML_TYPE_F32 || c->type != GGML_TYPE_F32 || s->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
+        !ggml_is_contiguous(t) || !ggml_is_contiguous(c) || !ggml_is_contiguous(s) || !ggml_is_contiguous(dst) ||
+        t->ne[0] != 2*half || n_rot > half || !ggml_are_same_shape(t0, t1) || !ggml_are_same_shape(c, s) ||
+        c->ne[0] != n_rot || c->ne[1] != 1 || c->ne[2] != t->ne[2] || c->ne[3] != t->ne[3]) {
+        return 0;
+    }
+    // t0 and t1 are the first n_rot channels of each half of t, the SETs write them back at the same places
+    for (int d = 1; d < GGML_MAX_DIMS; ++d) {
+        if (t0->ne[d] != t->ne[d] || t0->nb[d] != t->nb[d] || t1->nb[d] != t->nb[d]) {
+            return 0;
+        }
+    }
+    const int32_t * p0 = (const int32_t *) set_r0->op_params;
+    const int32_t * p1 = (const int32_t *) dst->op_params;
+    if (t0->data != t->data || t1->data != (const char *) t->data + half*ts ||
+        p0[0] != (int32_t) t->nb[1] || p0[1] != (int32_t) t->nb[2] || p0[2] != (int32_t) t->nb[3] || p0[3] != 0 ||
+        p1[0] != (int32_t) t->nb[1] || p1[1] != (int32_t) t->nb[2] || p1[2] != (int32_t) t->nb[3] || p1[3] != (int32_t) (half*ts)) {
+        return 0;
+    }
+    if (ggml_cuda_tensors_overlap(c, dst) || ggml_cuda_tensors_overlap(s, dst) ||
+        (t->data != dst->data && ggml_cuda_tensors_overlap(t, dst))) {
+        return 0;
+    }
+
+    ggml_cuda_op_rope_pairs_set(*cuda_ctx, t, c, s, n_rot, dst);
+    return 8;
+}
+
 // [MUL by a per-column weight] -> L2_NORM -> SCALE [-> MUL by a per-channel/sample factor]
 static int ggml_cuda_try_fuse_l2_clip(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     const ggml_tensor * node  = cgraph->nodes[i];
@@ -1946,6 +2011,12 @@ static int ggml_cuda_try_fuse_inkling2(ggml_backend_cuda_context * cuda_ctx, ggm
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
         return n;
+    }
+
+    if (cgraph->nodes[i]->op == GGML_OP_MUL) {
+        if (int n = ggml_cuda_try_fuse_rope_pairs_set(cuda_ctx, cgraph, i)) {
+            return n;
+        }
     }
 
     ggml_tensor * node = cgraph->nodes[i];
