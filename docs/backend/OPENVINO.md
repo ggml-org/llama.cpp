@@ -64,7 +64,7 @@ export GGML_OPENVINO_DEVICE=GPU
 ./build/ReleaseOV/bin/llama-cli -m ~/models/Llama-3.2-1B-Instruct-Q4_K_M.gguf -c 1024
 ```
 
-The [Ubuntu Build Script](#ubuntu-build-script) and the [Windows Build Script](#windows-build-script) do the setup in one step: they install the prerequisites and the OpenVINO Runtime, and build llama.cpp with the OpenVINO backend.
+The [Ubuntu Build Script](#ubuntu-build-script) and the [Windows Build Script](#windows-build-script) do the setup in one step: they install the build prerequisites and the OpenVINO Runtime, and build llama.cpp with the OpenVINO backend. They do not install the GPU and NPU drivers (the Ubuntu script installs only the `intel-opencl-icd` package of the distribution); see [Prerequisites](#0-prerequisites).
 
 See [Build Instructions](#build-instructions) for Windows and Docker, and [Runtime Configuration](#runtime-configuration) for the environment variables.
 
@@ -105,20 +105,22 @@ Although OpenVINO supports a wide range of [Intel hardware](https://docs.openvin
 - `Q5_K` and `Q6_K` tensors are converted to `Q8_0_C`. `GGML_OPENVINO_REQUANT_KQUANT` selects a 4-bit layout instead.
 
 **GPU:**
-- `Q4_K`, `Q5_K` and `Q6_K` MoE expert tensors are converted to `Q4_1_64`. This lets the GPU plugin use its fused MoE op, which is much faster for prompt processing. `GGML_OPENVINO_REQUANT_KQUANT` does not change this. `GGML_OPENVINO_MOE_OP=0` turns the fused MoE op off.
+- `Q4_K`, `Q5_K` and `Q6_K` MoE expert tensors, and `Q4_0` ones whose row width is a multiple of 64, are converted to `Q4_1_64`. This lets the GPU plugin use its fused MoE op, which is much faster for prompt processing. `GGML_OPENVINO_REQUANT_KQUANT` does not change this. `GGML_OPENVINO_MOE_OP=0` turns the fused MoE op off.
+- `Q5_0`, `Q5_1` and `Q8_0` MoE expert tensors are converted to `Q4_0_64` (`Q8_0_C` when the row width is not a multiple of 64). This works around a GPU plugin defect with grouped 8-bit expert weights. `GGML_OPENVINO_REQUANT_KQUANT=native` keeps them at 8 bits.
 
 **NPU:**
-- All other quantized tensors are requantized to `Q4_0_128`.
+- All other quantized tensors are requantized to `Q4_0_128`, or to `Q4_0_C` when the row width is not a multiple of 128.
 - For a `Q6_K` token embedding, `GGML_OPENVINO_NPU_TOKEN_EMBD_QUANT` selects another layout. When it is set, it also applies to a `Q4_K` or `Q5_K` token embedding.
 - The validated models use `Q4_K_M` files.
 
 **Layout names:**
 - `Q8_0_C`: 8-bit, one scale per row.
 - `Q4_0_128` and `Q4_0_64`: 4-bit, symmetric, one scale per 128 or 64 weights.
+- `Q4_0_C`: 4-bit, symmetric, one scale per row.
 - `Q4_1_64`: 4-bit, asymmetric, one scale and one zero point per 64 weights.
 
 **Additional Notes:**
-- Both `Q4_0` and `Q4_1` models use `Q6_K` for the token embedding tensor and the final matmul weight tensor (often the same tensor).
+- `Q4_0` and `Q4_1` models use `Q6_K` for the output weight, and for the token embedding only when it is the same tensor as the output weight.
 - `Q4_0` models may produce some `Q4_1` tensors if an imatrix is provided during quantization using `llama-quantize`.
 - `Q4_K_M` models may include both `Q6_K` and `Q5_K` tensors (observed in Phi-3).
 
@@ -220,7 +222,7 @@ Build tools (Git, CMake, Ninja):
 
 ```bash
 sudo apt-get update
-sudo apt-get install -y build-essential libcurl4-openssl-dev libtbb12 cmake ninja-build python3-pip curl wget tar
+sudo apt-get install -y build-essential libcurl4-openssl-dev libssl-dev libtbb12 cmake ninja-build python3-pip curl wget tar git
 ```
 
 OpenCL:
@@ -285,6 +287,8 @@ cmake -B build/ReleaseOV -G Ninja -DCMAKE_BUILD_TYPE=Release -DGGML_OPENVINO=ON
 cmake --build build/ReleaseOV --parallel
 ```
 
+Adjust the `setupvars.sh` path to the directory where OpenVINO Runtime is installed. The Ubuntu build script below installs it to `/opt/intel/openvino`.
+
 <details>
 <summary><b>Build on Windows</b></summary>
 
@@ -336,7 +340,7 @@ echo "Installing prerequisites (apt)..."
 echo "============================================"
 sudo apt-get update
 sudo apt-get install -y \
-    build-essential libcurl4-openssl-dev libtbb12 \
+    build-essential libcurl4-openssl-dev libssl-dev libtbb12 \
     cmake ninja-build python3-pip \
     curl wget tar git
 
@@ -622,7 +626,7 @@ echo Binaries: %CD%\build\ReleaseOV\bin
 echo.
 echo NOTE: To run, source setupvars.bat and pick a device:
 echo   call "C:\Intel\openvino\setupvars.bat"
-echo   set GGML_OPENVINO_DEVICE=CPU   ^&^& REM or GPU / NPU
+echo   set GGML_OPENVINO_DEVICE=CPU^&^& REM or GPU / NPU
 echo   build\ReleaseOV\bin\llama-cli.exe -m model.gguf
 echo.
 
@@ -732,7 +736,7 @@ You can build and run llama.cpp with OpenVINO backend using Docker.
 
 ```bash
 # Build the base runtime image with compiled shared libraries and minimal dependencies.
-docker build -t llama-openvino:base -f .devops/openvino.Dockerfile .
+docker build --target=base -t llama-openvino:base -f .devops/openvino.Dockerfile .
 
 # Build the complete image with all binaries, Python tools, gguf-py library, and model conversion utilities.
 docker build --target=full -t llama-openvino:full -f .devops/openvino.Dockerfile .
@@ -825,7 +829,7 @@ export GGML_OPENVINO_EXACT_ZERO_POINT=1    # Boolean: 1 (on) or 0 (off)
 ```
 
 - The backend reads the variables once, at start. Unset or empty means the default.
-- To lower the memory a model needs, see [Tips for Memory Optimization](../../ggml/src/ggml-openvino/dev_doc/OpenVINO-ENV-VARS.md#tips-for-memory-optimization).
+- To lower the memory a model needs, see [Memory optimization](../../ggml/src/ggml-openvino/dev_doc/OpenVINO-ENV-VARS.md#memory-optimization).
 - A value that is not valid stops the backend. A `GGML_OPENVINO_*` name that the backend does not know gives a warning:
 
 ```text
@@ -859,11 +863,15 @@ export GGML_OPENVINO_CPU_CONFIG="INFERENCE_PRECISION_HINT=f16"
 ```
 
 - Property names and values are those of OpenVINO, for example `YES` and `NO`. They are not the `1` and `0` of the `GGML_OPENVINO_*` variables.
-- The backend applies the variable last, so it overrides the properties that the backend sets.
+- The backend applies the variable last, so it overrides the properties that the backend sets. Exception: `CACHE_DIR` and `CACHE_MODE` with `GGML_OPENVINO_COMPILED_MODEL_CACHE_DIR`.
 - OpenVINO checks the properties when the model loads. If it rejects one, the load fails and the error names the variable.
 - All properties and their values are in the OpenVINO documentation: [NPU device](https://docs.openvino.ai/2026/openvino-workflow/running-inference/inference-devices-and-modes/npu-device.html), [GPU device](https://docs.openvino.ai/2026/openvino-workflow/running-inference/inference-devices-and-modes/gpu-device.html), [CPU device](https://docs.openvino.ai/2026/openvino-workflow/running-inference/inference-devices-and-modes/cpu-device.html).
 - NPU: the backend sets several properties by default. They are listed in the [developer documentation](../../ggml/src/ggml-openvino/dev_doc/OpenVINO-ENV-VARS.md#npu-plugin-properties).
-- GPU and CPU: the backend sets no property, except `CACHE_DIR` and `CACHE_MODE=OPTIMIZE_SIZE` when `GGML_OPENVINO_CACHE_DIR` is set.
+- GPU and CPU: the backend sets no property, except:
+  - `CACHE_DIR` and `CACHE_MODE=OPTIMIZE_SIZE` when `GGML_OPENVINO_CACHE_DIR` is set.
+  - With `GGML_OPENVINO_COMPILED_MODEL_CACHE_DIR`: no `CACHE_DIR`, and `CACHE_MODE=OPTIMIZE_SPEED`. This overrides the same properties in `GGML_OPENVINO_GPU_CONFIG` and `GGML_OPENVINO_CPU_CONFIG`.
+  - `ENABLE_PROFILING` with `GGML_OPENVINO_PROFILING=2` or higher.
+  - `EXECUTION_MODE_HINT` on the small graphs of op tests.
 
 `NPU_COMPILER_TYPE` selects the NPU compiler. Both forms below work; use the first one. If both are set, `GGML_OPENVINO_NPU_CONFIG` takes precedence.
 
@@ -885,12 +893,12 @@ The defaults fit most models. The variables below trade one property for another
 |---|---|---|---|---|
 | `GGML_OPENVINO_PREFILL_CHUNK_SIZE` | NPU | Integer | `256` | Number of tokens that the NPU processes in one prefill step. A larger value can make long prompts faster, and makes the first load longer. Zero or a negative value means the default. Example: `GGML_OPENVINO_PREFILL_CHUNK_SIZE=512`. |
 | `GGML_OPENVINO_KV_ONLY_PREFILL` | NPU | Boolean | `1` | For models whose last layers reuse the KV cache of an earlier layer (Gemma 3n and Gemma 4 E2B/E4B): compile the prefill with only the KV-cache writes as outputs, which drops those layers and the output layer from it, and compute the output token of a batch with one decode step. Takes effect only without `GGML_OPENVINO_NPU_HFA_PREFILL`, and not for models with recurrent state; with decode KV windows (`GGML_OPENVINO_NPU_BLOB_PREBUILD=1`) the output step runs the decode graph of the window that covers the output token. A batch that needs more than one output token switches to the full prefill. `0` turns it off. |
-| `GGML_OPENVINO_NPU_TOKEN_EMBD_QUANT` | NPU | String | `q8_0_c` | How a `Q6_K` `token_embd.weight` is stored for the NPU: `q8_0_c` (8-bit, one scale per row), `f16`, `q4_0_128` (4-bit, one scale per 128 weights) or `q4_0_c` (4-bit, one scale per row). The 4-bit layouts use less memory at some cost in accuracy; `f16` uses more memory. Keep the default unless memory is tight. When set, it also applies to a `Q4_K` or `Q5_K` `token_embd.weight`, which is otherwise stored as `q8_0_c`; with a tied output layer (Gemma 4 E2B) `q4_0_128` stores it in about half the memory. |
+| `GGML_OPENVINO_NPU_TOKEN_EMBD_QUANT` | NPU | String | `q8_0_c` | How a `Q6_K` `token_embd.weight` is stored for the NPU: `q8_0_c` (8-bit, one scale per row), `f16`, `q4_0_128` (4-bit, one scale per 128 weights) or `q4_0_c` (4-bit, one scale per row). The 4-bit layouts use less memory at some cost in accuracy; `f16` uses more memory. Keep the default unless memory is tight. When set, it also applies to a `Q4_K` or `Q5_K` `token_embd.weight`, which is otherwise stored as `q8_0_c`; with a tied output layer (Gemma 4 E2B) `q4_0_128` stores it in about half the memory. On the Panther Lake NPU, `f16` and `q4_0_128` can give wrong output. |
 | `GGML_OPENVINO_NPU_HOST_GATHER` | NPU | Boolean | `0` | Look up the rows of large embedding tables (64 MiB or more) on the host, from the GGUF data, and pass them to the NPU graph as an input, instead of binding the whole table to the NPU. A table used only for such lookups, such as the per-layer embedding table of Gemma 3n and Gemma 4 E2B/E4B, is then not converted for the NPU at all. Lowers memory and decode time for such models. |
-| `GGML_OPENVINO_GDN_DECOMPOSE` | all | Boolean | auto | Translate `GATED_DELTA_NET` (Qwen3.5) into MatMul operations instead of the OpenVINO `GatedDeltaNet` op. Unset: on for the Lunar Lake NPU, off elsewhere. `0` turns it off, `1` turns it on for any device. Try `1` for Qwen3.5 on the Panther Lake NPU. |
-| `GGML_OPENVINO_MANUAL_GQA_ATTN` | CPU, GPU | Boolean | on for GPU | Build grouped-query attention from separate MatMul operations. Unset: on for GPU, off for CPU and NPU. `1` turns it on, `0` turns it off. Try `1` on the CPU for faster decode. |
-| `GGML_OPENVINO_REQUANT_KQUANT` | CPU, GPU | String | `not set` | Requantize `Q6_K` and `Q5_K` weights to a 4-bit layout instead of `Q8_0_C`: faster decode for lower accuracy. One of `q4_asym64`, `q4_asym64_all` (also `Q4_K`, `Q8_0` and `Q5_1`), `q4_sym128`, `q4_sym128_all` (also `Q4_K`) or `native` (no requantization). On GPU with `Q4_K_M` files use `q4_asym64_all`, because `q4_asym64` does not compile there. |
-| `GGML_OPENVINO_EXACT_ZERO_POINT` | CPU, GPU | Boolean | `0` | Keep the exact zero point of asymmetric weights (`Q4_1`, `Q4_K`, `Q5_1`, `Q5_K`) instead of rounding it to an integer. This improves accuracy and lowers speed. Use it when accuracy matters more than speed. |
+| `GGML_OPENVINO_GDN_DECOMPOSE` | all | Boolean | auto | Translate `GATED_DELTA_NET` (Qwen3.5) into MatMul operations instead of the OpenVINO `GatedDeltaNet` op. Unset: on for the Lunar Lake NPU, off elsewhere. `0` turns it off, `1` turns it on. It takes effect only on the static path (NPU, or `GGML_OPENVINO_FORCE_STATIC=1`). Try `1` for Qwen3.5 on the Panther Lake NPU. |
+| `GGML_OPENVINO_MANUAL_GQA_ATTN` | all | Boolean | on for GPU | Build grouped-query attention from separate MatMul operations. Unset: on for GPU, off for CPU and NPU. `1` turns it on, `0` turns it off. Try `1` on the CPU for faster decode. |
+| `GGML_OPENVINO_REQUANT_KQUANT` | CPU, GPU | String | `not set` | Requantize `Q6_K` and `Q5_K` weights to a 4-bit layout instead of `Q8_0_C`: faster decode for lower accuracy. One of `q4_asym64`, `q4_asym64_all` (also `Q4_K`, `Q8_0`, `Q5_1` and `Q5_0`), `q4_sym128`, `q4_sym128_all` (also `Q4_K`) or `native` (no requantization). On GPU with `Q4_K_M` files use `q4_asym64_all`, because `q4_asym64` does not compile there. |
+| `GGML_OPENVINO_EXACT_ZERO_POINT` | CPU, GPU | Boolean | `0` | Keep the exact zero point of asymmetric weights (`Q4_1`, `Q4_K`, `Q5_1`, and `Q5_K` with `GGML_OPENVINO_REQUANT_KQUANT=native`) instead of rounding it to an integer. Requantized tensors keep an integer zero point; MoE expert weights always use the exact zero point. This improves accuracy and lowers speed. Use it when accuracy matters more than speed. |
 
 </details>
 
@@ -922,13 +930,13 @@ export GGML_OPENVINO_SELF_CONTAINED_MMAP=1
 
 | Variable | Device | Type | Default | Description |
 |---|---|---|---|---|
-| `GGML_OPENVINO_COMPILED_MODEL_CACHE_ONLY` | CPU, GPU | Boolean | `0` | Require an existing cached model and skip the weight upload and the compilation. Needs mmap model loading (the default on Linux and Windows) and a model that runs fully on OpenVINO. |
+| `GGML_OPENVINO_COMPILED_MODEL_CACHE_ONLY` | CPU, GPU | Boolean | `0` | Require an existing cached model and skip the weight upload and the compilation. Needs mmap model loading (the default on Linux and Windows) and a model that runs fully on OpenVINO. Does not work for MoE models on CPU, which are not written to the cache. |
 | `GGML_OPENVINO_SELF_CONTAINED_MMAP` | NPU | Boolean | `0` | Later runs only. Requires `GGML_OPENVINO_COMPILED_MODEL_CACHE_DIR` with an existing cache. Use the memory-mapped GGUF file as the model buffer, which lowers the host memory peak. Fails if a cached model is missing, for example after a change of the model, `-c` or another setting; run once without it to build the cache. |
 | `GGML_OPENVINO_CACHE_DIR` | all | String | `not set` | Directory for the cache of the OpenVINO plugin itself. `GGML_OPENVINO_COMPILED_MODEL_CACHE_DIR` is the recommended cache. |
 
 - One directory can hold the cached models of different models and settings.
 - NPU, with the default settings: the first prompt writes the prefill model of every KV window up to `-c`, so later runs with the same `-c` find a cached model for any prompt length.
-- See [Compiled model cache](../../ggml/src/ggml-openvino/README.md#compiled-model-cache) for the workflow and the restrictions.
+- See [Compiled model cache](../../ggml/src/ggml-openvino/dev_doc/README.md#compiled-model-cache) for the workflow and the restrictions.
 
 </details>
 
@@ -944,7 +952,7 @@ export GGML_OPENVINO_SELF_CONTAINED_MMAP=1
 - CPU and GPU only; it has no effect on the NPU.
 - One slot only (`-np 1`).
 - State save and restore, sequence rewind, context shift and recurrent rollback are not supported.
-- Qwen3.5 needs a graph that runs fully on OpenVINO, with model caching on.
+- Models with recurrent state (for example Qwen3.5) need a graph that runs fully on OpenVINO, with the in-process cache on (`GGML_OPENVINO_DISABLE_CACHE` unset).
 - A prompt that starts at position 0 resets all states.
 
 </details>
@@ -991,15 +999,15 @@ build\ReleaseOV\bin\llama-simple.exe -m "C:\models\Llama-3.2-1B-Instruct-Q4_K_M.
 **General (all devices)**
 
 - Llama.cpp OpenVINO backend currently supports a subset of GGML ops. Unsupported ops or unsupported op shapes/cases fail during OpenVINO translation.
-- Image input is experimental: Qwen3.5 and Gemma 4 E2B image input runs on CPU and GPU, and fails on the NPU. See [Multimodal](../../ggml/src/ggml-openvino/README.md#multimodal). Audio input is a work in progress.
-- Qwen3-VL image input ([Multimodal](../../ggml/src/ggml-openvino/README.md#multimodal)):
+- Image input is experimental: Qwen3.5 and Gemma 4 E2B image input runs on CPU and GPU. NPU: work in progress, image input fails because of dynamic shapes. See [Multimodal](../../ggml/src/ggml-openvino/dev_doc/README.md#multimodal). Audio input is a work in progress.
+- Qwen3-VL image input ([Multimodal](../../ggml/src/ggml-openvino/dev_doc/README.md#multimodal)):
   - CPU: needs a 32 GB system (peak about 14 GB of RAM).
   - GPU on a 16 GB system: the default `-ub 512` runs out of memory.
     - **Workaround:** `-ub 128` or `--image-max-tokens 256`.
   - NPU: work in progress.
 - Embedding models: reranking models are not validated.
 - Llama.cpp tool coverage across CPU/GPU/NPU is not uniform.
-- Mamba-based models (e.g. Falcon-H1): `llama-perplexity` with several sequences per batch fails; set `-b` to the same value as `-c`. GPU accuracy is slightly lower than CPU.
+- Mamba-based models (e.g. Falcon-H1): `llama-perplexity` with several sequences per batch fails; set `-b` to the same value as `-c`. On CPU and GPU, the perplexity is slightly higher than with the ggml CPU backend.
 
 **GPU-specific**
 
@@ -1038,10 +1046,11 @@ build\ReleaseOV\bin\llama-simple.exe -m "C:\models\Llama-3.2-1B-Instruct-Q4_K_M.
 - Panther Lake NPU: `GGML_OPENVINO_NPU_TOKEN_EMBD_QUANT=f16` and `q4_0_128` can give wrong output. Keep the default.
 - Lunar Lake NPU: `granite-4.0-1b` gives wrong output. The activations of the model exceed the FP16 range, and the NPU computes in FP16. The model runs correctly on CPU and GPU.
 - Lunar Lake NPU: `gemma-4-12B` does not run. The first inference fails with `ZE_RESULT_ERROR_UNINITIALIZED` from the NPU driver. The model runs on CPU and GPU.
-- Lunar Lake NPU with NPU driver 1.39.1: `gemma-4-E2B` and `gemma-4-E4B` do not run. The compilation in the NPU driver fails with `ZE_RESULT_ERROR_INVALID_ARGUMENT`. NPU driver 1.38.0 runs them, and the models run on CPU and GPU.
+- Lunar Lake NPU with NPU driver 1.39.1: `gemma-4-E2B` and `gemma-4-E4B` do not run. The compilation in the NPU driver fails with `ZE_RESULT_ERROR_INVALID_ARGUMENT`. NPU driver 1.38.0 runs them, and the models run on CPU and GPU. The Docker image installs NPU driver 1.39.1.
   - **Workaround:** Use NPU driver 1.38.0.
 - The first load of a model on the NPU compiles it for the device, which can take minutes for large models.
   - **Workaround:** Use the [compiled model cache](#compiled-model-cache).
+- `Ling-mini-2.0` (MoE with a sigmoid router) does not run on the NPU. The compilation in the NPU driver fails with `Cannot create GatherMatmul layer ... from unsupported opset`. The model runs on CPU and GPU.
 - MoE models with a softmax router and SwiGLU experts (for example Qwen3.6-35B-A3B) run on the NPU through the MoE support of NPUW: only the routed experts run for each token, with the router on the host. Tested with `Qwen3.6-35B-A3B-Q4_0` on Panther Lake (Windows) and Lunar Lake (Windows, Ubuntu) systems with 32 GB.
   - Requires OpenVINO 2026.5 or later. These models depend on two NPUW changes that 2026.4.1 does not have, [#38123](https://github.com/openvinotoolkit/openvino/pull/38123) (MoE mixing scores) and [#38124](https://github.com/openvinotoolkit/openvino/pull/38124) (batched MoE matching). With 2026.4.1 the model runs without an error, but the output is wrong.
   - A 35B MoE model needs nearly all of a 32 GB system: the backend and NPUW each hold a copy of the weights (about 18 GB each), and the NPU can address 18 GB of the shared memory. Use a small context and these settings:
