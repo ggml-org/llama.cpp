@@ -673,6 +673,16 @@ extern "C" {
     GGML_API void           ggml_set_compute_type(struct ggml_context * ctx, enum ggml_type type);
     GGML_API enum ggml_type ggml_get_compute_type(const struct ggml_context * ctx);
 
+    // change the result type of one MUL_MAT or MUL_MAT_ID op to GGML_TYPE_F32 or GGML_TYPE_BF16,
+    // for example to keep the logits in F32 in a context whose compute type is BF16:
+    //
+    //   struct ggml_tensor * logits = ggml_mul_mat(ctx, output, cur); // BF16 result
+    //   ggml_set_type(logits, GGML_TYPE_F32);                         // F32 result
+    //
+    // call it right after creating the op, before the result is used as an input: later ops take their types when they are created
+    // the result must not have memory yet (no_alloc context) and must not be a view
+    GGML_API void ggml_set_type(struct ggml_tensor * tensor, enum ggml_type type);
+
     GGML_API struct ggml_tensor * ggml_new_tensor(
             struct ggml_context * ctx,
             enum   ggml_type type,
