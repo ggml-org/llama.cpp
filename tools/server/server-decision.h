@@ -56,7 +56,7 @@ struct server_decision_context {
 
     // true if all the questions of a request go in one prompt, see fill_task_joint()
     bool is_joint() const {
-        return type == COMMON_DECISION_TYPE_CLEF;
+        return type == COMMON_DECISION_TYPE_CLEF || type == COMMON_DECISION_TYPE_CLEF_OMNI;
     }
 
     bool is_lfm3_d1() const {
@@ -76,6 +76,7 @@ struct server_decision_context {
             case COMMON_DECISION_TYPE_MINICPM_OCR_JEV:
             case COMMON_DECISION_TYPE_LFM3_D1:
             case COMMON_DECISION_TYPE_LFM3_D1_OMNI:
+            case COMMON_DECISION_TYPE_CLEF_OMNI:
                 return true;
             default:
                 return false;
@@ -89,13 +90,14 @@ struct server_decision_context {
     }
 
     // throw std::invalid_argument on bad input
-    std::vector<server_decision_question> parse_questions(const json & body) const;
+    // support_audio_input: false if the server has no audio encoder, a spoken question is then rejected
+    std::vector<server_decision_question> parse_questions(const json & body, bool support_audio_input) const;
 
     // the state as the model reads it, done once per request; returns the state for most models
     json prepare_state(const json & state) const;
 
     // returns the state without its images, they are appended to files in order
-    // images come from "files" (alias "images") and from the image_url and input_audio parts of a state made of chat messages
+    // images come from "files" (aliases "images" and "audio") and from the image_url and input_audio parts of a state made of chat messages
     // an image can be an audio clip if the model supports it
     json parse_state(const json & body, std::vector<raw_buffer> & files) const;
 
@@ -117,6 +119,18 @@ struct server_decision_context {
     // set the prompt of all the questions, the result has the scores of all their options, in order
     // mctx is only used if there are files
     void fill_task_joint(
+            const json & state,
+            const std::vector<server_decision_question> & questions,
+            const std::vector<raw_buffer> & files,
+            mtmd_context * mctx,
+            const mtmd_helper_init_opt & init_opt,
+            server_task & task) const;
+
+    // lfm3-d1: max questions per prompt, 0 if each question has its own prompt
+    size_t set_size(const std::vector<server_decision_question> & questions) const;
+
+    // set the prompt of these questions packed after their state, the result has the scores of all their options
+    void fill_task_set(
             const json & state,
             const std::vector<server_decision_question> & questions,
             const std::vector<raw_buffer> & files,
@@ -193,6 +207,10 @@ private:
 // each group is one parent and its children, it takes at most n_slots slots
 // note: the order of the tasks is preserved
 std::vector<server_task> server_decision_group_tasks(std::vector<server_task> && tasks, size_t n_slots);
+
+// order the media as the joint head reads them: images, then audio, then video
+// throw std::invalid_argument on a video if allow_video is false
+std::vector<raw_buffer> decision_order_media(const std::vector<raw_buffer> & files, const mtmd_helper_init_opt & init_opt, bool allow_video = true);
 
 // write "<|name|>" with U+00A6 in place of "|", so text from the request is not parsed as special tokens
 std::string server_decision_escape_special_tokens(const std::string & text);

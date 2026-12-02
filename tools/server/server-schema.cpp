@@ -130,6 +130,7 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
         ->set_desc("Last n tokens to consider for penalizing repetition (0 = disabled)"));
 
     add((new field_num("repeat_penalty", params.sampling.penalty_repeat))
+        ->add_alias("repetition_penalty")
         ->set_desc("Control the repetition of token sequences in the generated text (1.0 = disabled)"));
 
     add((new field_num("frequency_penalty", params.sampling.penalty_freq))
@@ -458,9 +459,9 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
             const auto & stop = data.at("stop");
             if (stop.is_array()) {
                 for (const auto & word : stop) {
-                    if (!word.empty()) ctx.params.antiprompt.push_back(word);
+                    if (!word.empty() && word != "") ctx.params.antiprompt.push_back(word);
                 }
-            } else if (stop.is_string()) {
+            } else if (stop.is_string() && stop != "") {
                 ctx.params.antiprompt.push_back(stop.get<std::string>());
             }
             // fall back to CLI defaults if the request provided no effective stop strings
@@ -555,12 +556,26 @@ std::vector<std::unique_ptr<field>> make_tts_schema(server_task & task) {
     add((new field_num("seed", task.tts_inp.data.seed))
         ->set_desc("RNG seed for the backbone sampler and the codec/vocoder (-1 = random)"));
 
+    add((new field_num("speed", task.tts_inp.data.speed))
+        ->set_desc("Speaking speed relative to a typical pace, for models that support it (1.0 = model default)"));
+
+    add((new field_num("loudness", task.tts_inp.data.loudness))
+        ->set_desc("Target loudness in LUFS, for models that support it (0.0 = model default)"));
+
+    add((new field_num("cfg_scale", task.tts_inp.data.cfg_scale))
+        ->set_desc("Classifier-free guidance scale of the audio codes, for models that support it (0.0 = model default, 1.0 = no guidance)"));
+
+    add((new field_num("flow_steps", task.tts_inp.data.flow_steps))
+        ->set_hard_limits(0, 1024)
+        ->set_desc("Steps of the flow-matching ODE solver, for models that support it (0 = model default); fewer is faster, less accurate"));
+
     add((new field_num("n_predict", task.params.n_predict))
         ->set_hard_limits(-1, INT32_MAX)
         ->add_alias("max_tokens")
         ->set_desc("Max number of audio frames to generate"));
 
     add((new field_num("repeat_penalty", task.params.sampling.penalty_repeat))
+        ->add_alias("repetition_penalty")
         ->set_desc("Repetition penalty applied to the backbone sampler over the whole generation"));
 
     add((new field_bool("stream", task.params.stream))

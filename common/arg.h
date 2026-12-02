@@ -19,6 +19,8 @@
 // CLI argument parsing
 //
 
+ggml_type common_parse_kv_cache_type(const std::string & value);
+
 struct common_arg {
     std::set<enum llama_example> examples = {LLAMA_EXAMPLE_COMMON};
     std::set<enum llama_example> excludes = {};
@@ -148,6 +150,9 @@ common_models_handler common_models_handler_init(const common_params & params, l
 
 // check if the model is a preset repo (i.e. has a preset file)
 bool common_models_handler_is_preset_repo(const common_models_handler & handler);
+
+// the cache path a model downloaded from a plain url is stored at
+std::string common_get_default_local_path(const std::string & url);
 
 // download and update params with the downloaded model path
 void common_models_handler_apply(common_models_handler & handler, common_params & params, common_download_callback * callback = nullptr);

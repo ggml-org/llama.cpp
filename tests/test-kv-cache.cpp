@@ -1,8 +1,10 @@
 #include "llama-kv-cache.h"
 #include "llama-model.h"
 
+#include <algorithm>
 #include <numeric>
 #include <string>
+#include <vector>
 
 static void init_model(llama_model & model, uint32_t n_layer) {
     model.hparams = {};
@@ -16,6 +18,11 @@ static void init_model(llama_model & model, uint32_t n_layer) {
 }
 
 int main() {
+    for (int bit = 0; bit < 64; ++bit) {
+        GGML_ASSERT(ctz64(uint64_t{1} << bit) == bit);
+        GGML_ASSERT(ctz64(UINT64_MAX << bit) == bit);
+    }
+
     llama_backend_init();
 
     {
@@ -97,6 +104,143 @@ int main() {
                 GGML_ASSERT(shared.get_k_scale(1) == nullptr);
                 GGML_ASSERT(shared.get_v_scale(1) == nullptr);
             }
+        }
+    }
+
+    // seq_rm removes [p0, p1) of one sequence, a negative bound is open
+    {
+        std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
+        init_model(*model, 1);
+
+        llama_kv_cache kv(*model, false, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+                false, false, true, 32, 2, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
+
+        // returns the first cell that takes the tokens
+        auto add = [&](llama_seq_id seq_id, llama_pos p0, uint32_t n) {
+            std::vector<llama_token>    token(n, 1);
+            std::vector<llama_pos>      pos(n);
+            std::vector<int32_t>        n_seq_id(n, 1);
+            std::vector<llama_seq_id *> seq_ids(n, &seq_id);
+            std::iota(pos.begin(), pos.end(), p0);
+
+            llama_ubatch ubatch = {};
+            ubatch.n_tokens     = n;
+            ubatch.n_seq_tokens = n;
+            ubatch.n_seqs       = 1;
+            ubatch.n_seqs_unq   = 1;
+            ubatch.n_pos        = 1;
+            ubatch.token        = token.data();
+            ubatch.pos          = pos.data();
+            ubatch.n_seq_id     = n_seq_id.data();
+            ubatch.seq_id       = seq_ids.data();
+            ubatch.seq_id_unq   = &seq_id;
+
+            const auto sinfo = kv.find_slot(ubatch, false);
+            GGML_ASSERT(!sinfo.empty());
+            kv.apply_ubatch(sinfo, ubatch);
+
+            return sinfo.head();
+        };
+
+        GGML_ASSERT(add(0, 0, 8) == 0);
+        GGML_ASSERT(add(1, 0, 4) == 8);
+
+        // the tail of sequence 0, the other sequence keeps its cells
+        GGML_ASSERT(kv.seq_rm(0, 5, -1));
+        GGML_ASSERT(kv.seq_pos_min(0) == 0 && kv.seq_pos_max(0) == 4);
+        GGML_ASSERT(kv.seq_pos_min(1) == 0 && kv.seq_pos_max(1) == 3);
+
+        // the next tokens go to the lowest freed cell
+        GGML_ASSERT(add(0, 5, 2) == 5);
+
+        // p1 is not part of the range
+        GGML_ASSERT(kv.seq_rm(0, -1, 2));
+        GGML_ASSERT(kv.seq_pos_min(0) == 2 && kv.seq_pos_max(0) == 6);
+        GGML_ASSERT(kv.seq_rm(0, 6, 6));
+        GGML_ASSERT(kv.seq_pos_max(0) == 6);
+
+        // freed cells are taken in cell order, so a higher position can sit in a lower cell
+        GGML_ASSERT(add(0, 7, 3) == 0);
+        GGML_ASSERT(kv.seq_rm(0, 6, -1));
+        GGML_ASSERT(add(0, 6, 1) == 0);
+
+        // a cell shared with another sequence stays for that sequence
+        kv.seq_cp(0, 1, 5, -1);
+        GGML_ASSERT(kv.seq_rm(0, 5, -1));
+        GGML_ASSERT(kv.seq_pos_max(0) == 4 && kv.seq_pos_max(1) == 6);
+
+        // every cell of a repeated position is removed
+        add(0, 5, 1);
+        add(0, 5, 1);
+        GGML_ASSERT(kv.seq_rm(0, 5, 6));
+        GGML_ASSERT(kv.seq_pos_max(0) == 4);
+    }
+
+    // SWA cells shared by several sequences (e.g. after seq_cp in a unified cache) must be reused once they
+    // are masked for all of their sequences, otherwise they stay occupied forever
+    // ref: https://github.com/ggml-org/llama.cpp/issues/32258
+    {
+        std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
+        init_model(*model, 1);
+
+        const uint32_t kv_size = 8;
+        const uint32_t n_swa   = 4;
+
+        llama_kv_cache kv(*model, false, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+                false, false, true, kv_size, 2, n_swa, LLAMA_SWA_TYPE_STANDARD, nullptr, nullptr, nullptr, nullptr);
+        GGML_ASSERT(kv.get_size() == kv_size);
+
+        auto add = [&](llama_seq_id seq_id, llama_pos pos) {
+            llama_token  token    = 0;
+            int32_t      n_seq_id = 1;
+            llama_seq_id seq_ids[1] = { seq_id };
+            llama_seq_id * seq_id_ptr = seq_ids;
+            int32_t      seq_idx[LLAMA_MAX_SEQ];
+            int8_t       output   = 1;
+            std::fill(seq_idx, seq_idx + LLAMA_MAX_SEQ, -1);
+            seq_idx[seq_id] = 0;
+
+            llama_ubatch ubatch = {};
+            ubatch.b_equal_seqs = 1;
+            ubatch.n_tokens     = 1;
+            ubatch.n_seq_tokens = 1;
+            ubatch.n_seqs       = 1;
+            ubatch.n_seqs_unq   = 1;
+            ubatch.n_pos        = 1;
+            ubatch.token        = &token;
+            ubatch.pos          = &pos;
+            ubatch.n_seq_id     = &n_seq_id;
+            ubatch.seq_id       = &seq_id_ptr;
+            ubatch.seq_id_unq   = seq_ids;
+            ubatch.seq_idx      = seq_idx;
+            ubatch.output       = &output;
+
+            const auto sinfo = kv.find_slot(ubatch, false);
+            if (sinfo.empty()) {
+                return false;
+            }
+            kv.apply_ubatch(sinfo, ubatch);
+            return true;
+        };
+
+        // shared prefix [0, 1] of seq 0 and seq 1
+        GGML_ASSERT(add(0, 0));
+        GGML_ASSERT(add(0, 1));
+        kv.seq_cp(0, 1, -1, -1);
+
+        // fill the rest of the cache with tokens of each sequence that are still inside the window
+        for (llama_pos pos = 2; pos < 5; ++pos) {
+            GGML_ASSERT(add(0, pos));
+            GGML_ASSERT(add(1, pos));
+        }
+
+        // the cache is full and only the shared cells are masked for both sequences
+        for (llama_pos pos = 5; pos < 16; ++pos) {
+            GGML_ASSERT(add(0, pos));
+            GGML_ASSERT(add(1, pos));
+            GGML_ASSERT(kv.seq_pos_max(0) == pos && kv.seq_pos_max(1) == pos);
+            GGML_ASSERT(kv.seq_pos_min(0) == kv.seq_pos_min(1));
+            GGML_ASSERT(kv.seq_pos_max(0) - kv.seq_pos_min(0) + 1 >= (llama_pos) n_swa);
         }
     }
 
