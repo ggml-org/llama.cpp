@@ -1121,6 +1121,9 @@ void ggml_cuda_op_rope_angles(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         case GGML_TYPE_F16:
             rope_angles_cuda<half>(src0, src1, dst, ctx.stream());
             break;
+        case GGML_TYPE_BF16:
+            rope_angles_cuda<nv_bfloat16>(src0, src1, dst, ctx.stream());
+            break;
         default:
             GGML_ABORT("fatal error");
     }

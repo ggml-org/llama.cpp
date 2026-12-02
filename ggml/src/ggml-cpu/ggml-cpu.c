@@ -2513,7 +2513,6 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
             break;
         case GGML_OP_SILU_BACK:
         case GGML_OP_SIGMOID_BACK:
-        case GGML_OP_ROPE_ANGLES:
         case GGML_OP_MUL:
         case GGML_OP_DIV:
         case GGML_OP_NORM:
@@ -2548,6 +2547,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_SOFT_MAX_BACK:
         case GGML_OP_ROPE:
         case GGML_OP_ROPE_BACK:
+        case GGML_OP_ROPE_ANGLES:
         case GGML_OP_ADD_REL_POS:
             {
                 n_tasks = n_threads;
@@ -3089,6 +3089,7 @@ struct ggml_cplan ggml_graph_plan(
                 case GGML_OP_SOFT_MAX:
                 case GGML_OP_ROPE:
                 case GGML_OP_ROPE_BACK:
+                case GGML_OP_ROPE_ANGLES:
                     {
                         cur = ggml_type_size(GGML_TYPE_F32) * node->ne[0] * n_tasks;
                     } break;

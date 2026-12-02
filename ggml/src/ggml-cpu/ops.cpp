@@ -6647,6 +6647,10 @@ static void ggml_compute_forward_rope_angles_flt(const ggml_compute_params * par
     const int64_t ir0    = dr*params->ith;
     const int64_t ir1    = std::min(ir0 + dr, n_rows);
 
+    // cos and sin of the current angle row, reused while the heads share it
+    float * cache = (float *) params->wdata + (ne00 + CACHE_LINE_SIZE_F32)*params->ith;
+    const float * ang_last = nullptr;
+
     for (int64_t ir = ir0; ir < ir1; ++ir) {
         const int64_t i1 = ir % ne01;
         const int64_t i2 = (ir / ne01) % ne02;
@@ -6656,19 +6660,29 @@ static void ggml_compute_forward_rope_angles_flt(const ggml_compute_params * par
         T           * dt  = (T           *) ((char       *)  dst->data + i1*nb1  + i2*nb2  + i3*nb3);
         const float * ang = (const float *) ((const char *) src1->data + (ne11 == 1 ? 0 : i1)*nb11 + i2*nb12 + (ne13 == 1 ? 0 : i3)*nb13);
 
-        for (int64_t i0 = 0; i0 < ne00; ++i0) {
-            dt[i0] = src[i0];
+        if (ang != ang_last) {
+            for (int64_t i = 0; i < n_rot; ++i) {
+                cache[2*i + 0] = cosf(ang[i]);
+                cache[2*i + 1] = sinf(ang[i]);
+            }
+            ang_last = ang;
         }
-        for (int64_t i = 0; i < n_rot; ++i) {
-            const float c = cosf(ang[i]);
-            const float s = sinf(ang[i]);
 
+        for (int64_t i = 0; i < n_rot; ++i) {
             const int64_t j  = i*i_stride;
             const float   x0 = type_conversion_table<T>::to_f32(src[j]);
             const float   x1 = type_conversion_table<T>::to_f32(src[j + n_offset]);
 
-            dt[j]            = type_conversion_table<T>::from_f32(x0*c - x1*s);
-            dt[j + n_offset] = type_conversion_table<T>::from_f32(x0*s + x1*c);
+            dt[j]            = type_conversion_table<T>::from_f32(x0*cache[2*i] - x1*cache[2*i + 1]);
+            dt[j + n_offset] = type_conversion_table<T>::from_f32(x0*cache[2*i + 1] + x1*cache[2*i]);
+        }
+
+        // the channels outside the rotated pairs are copied
+        for (int64_t i0 = 0; i0 < ne00; ++i0) {
+            const int64_t ip = mode == GGML_ROPE_TYPE_NEOX ? i0 % (n_dims/2) : i0/2;
+            if (i0 >= n_dims || ip >= n_rot) {
+                dt[i0] = src[i0];
+            }
         }
     }
 }
@@ -6682,6 +6696,10 @@ void ggml_compute_forward_rope_angles(const ggml_compute_params * params, ggml_t
         case GGML_TYPE_F16:
             {
                 ggml_compute_forward_rope_angles_flt<ggml_fp16_t>(params, dst);
+            } break;
+        case GGML_TYPE_BF16:
+            {
+                ggml_compute_forward_rope_angles_flt<ggml_bf16_t>(params, dst);
             } break;
         default:
             {

@@ -11018,17 +11018,28 @@ struct test_rope_angles : public test_case {
     const int                    mode;
     const int                    n_rot;
     const bool                   bcast; // one angle row for all the heads and the last dim
+    const bool                   v;     // non-contiguous a
 
-    std::string vars() override { return VARS_TO_STR6(type, ne_a, n_dims, mode, n_rot, bcast); }
+    std::string vars() override { return VARS_TO_STR7(type, ne_a, n_dims, mode, n_rot, bcast, v); }
 
     test_rope_angles(ggml_type type = GGML_TYPE_F32,
             std::array<int64_t, 4> ne_a = { 128, 4, 3, 2 },
-            int n_dims = 128, int mode = GGML_ROPE_TYPE_NEOX, int n_rot = 64, bool bcast = true)
-        : type(type), ne_a(ne_a), n_dims(n_dims), mode(mode), n_rot(n_rot), bcast(bcast) {}
+            int n_dims = 128, int mode = GGML_ROPE_TYPE_NEOX, int n_rot = 64, bool bcast = true, bool v = false)
+        : type(type), ne_a(ne_a), n_dims(n_dims), mode(mode), n_rot(n_rot), bcast(bcast), v(v) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
-        ggml_tensor * a = ggml_new_tensor(ctx, type, 4, ne_a.data());
-        ggml_set_name(a, "a");
+        ggml_tensor * a;
+        if (v) {
+            auto ne = ne_a; ne[0] *= 2; ne[1] *= 3;
+            a = ggml_new_tensor(ctx, type, 4, ne.data());
+            ggml_set_name(a, "a");
+
+            a = ggml_view_4d(ctx, a, ne_a[0], ne_a[1], ne_a[2], ne_a[3], a->nb[1], a->nb[2], a->nb[3], 0);
+            ggml_set_name(a, "view_of_a");
+        } else {
+            a = ggml_new_tensor(ctx, type, 4, ne_a.data());
+            ggml_set_name(a, "a");
+        }
 
         ggml_tensor * angles = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, n_rot, bcast ? 1 : ne_a[1], ne_a[2], bcast ? 1 : ne_a[3]);
         ggml_set_name(angles, "angles");
@@ -15043,13 +15054,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_timestep_embedding(GGML_TYPE_F32, {65, 1, 1, 1}, 256, 10000));
     test_cases.emplace_back(new test_leaky_relu());
 
-    for (ggml_type type : { GGML_TYPE_F32, GGML_TYPE_F16 }) {
+    for (ggml_type type : { GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16 }) {
         for (int mode : { GGML_ROPE_TYPE_NORMAL, GGML_ROPE_TYPE_NEOX }) {
             for (bool bcast : { true, false }) {
-                test_cases.emplace_back(new test_rope_angles(type, { 128, 32, 2, 1 }, 128, mode, 64, bcast));
-                test_cases.emplace_back(new test_rope_angles(type, { 128,  8, 3, 2 },  64, mode, 32, bcast));
-                test_cases.emplace_back(new test_rope_angles(type, { 128,  4, 5, 6 }, 128, mode, 32, bcast)); // olala: B and C
-                test_cases.emplace_back(new test_rope_angles(type, {  10,  5, 3, 1 },  10, mode,  3, bcast));
+                for (bool v : { false, true }) {
+                    test_cases.emplace_back(new test_rope_angles(type, { 128, 32, 2, 1 }, 128, mode, 64, bcast, v));
+                    test_cases.emplace_back(new test_rope_angles(type, { 128,  8, 3, 2 },  64, mode, 32, bcast, v));
+                    test_cases.emplace_back(new test_rope_angles(type, { 128,  4, 5, 6 }, 128, mode, 32, bcast, v)); // olala: B and C
+                    test_cases.emplace_back(new test_rope_angles(type, {  10,  5, 3, 1 },  10, mode,  3, bcast, v));
+                }
             }
         }
     }
@@ -16476,6 +16489,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         test_cases.emplace_back(new test_rope(type, {256, 16, 512, 1},  64, GGML_ROPE_TYPE_IMROPE, 512, 1.0f, 0.0f, 1.0f, false, 0, true)); // qwen3.5 4B
         test_cases.emplace_back(new test_rope(type, {256,  8, 512, 1}, 256, GGML_ROPE_TYPE_NEOX,   512, 1.0f, 0.0f, 1.0f, false, 0, true)); // gemma4 E2B sliding
         test_cases.emplace_back(new test_rope(type, {512,  8, 512, 1}, 128, GGML_ROPE_TYPE_NEOX,   512, 1.0f, 0.0f, 1.0f, true,  0, true)); // gemma4 E4B global
+        test_cases.emplace_back(new test_rope_angles(type, {128, 32, 512,  1}, 128, GGML_ROPE_TYPE_NEOX, 64, true));  // same shape as a llama rope
+        test_cases.emplace_back(new test_rope_angles(type, {128,  4,   1, 48}, 128, GGML_ROPE_TYPE_NEOX, 32, true)); // olala decode: B and C
     }
 
     std::vector<std::array<int64_t, 4>> reduce_rows_cases = {

@@ -1118,6 +1118,12 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
             case GGML_OP_ROPE_BACK: {
                 split_state = handle_rope(src_ss);
             } break;
+            case GGML_OP_ROPE_ANGLES: {
+                // the angles are mirrored when they broadcast over the split axis, otherwise they are split like the rotated tensor
+                GGML_ASSERT(src_ss[0].axis != GGML_BACKEND_SPLIT_AXIS_0);
+                GGML_ASSERT(src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED || split_states_equal(src_ss[1], src_ss[0]));
+                split_state = src_ss[0];
+            } break;
             case GGML_OP_CLAMP: {
                 split_state = handle_generic(src_ss, /*scalar_only =*/ false);
             } break;
