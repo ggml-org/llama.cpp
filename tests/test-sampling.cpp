@@ -188,6 +188,23 @@ static void test_penalties(
     tester.check();
 }
 
+static void test_penalties_reordered() {
+    auto * sampler = llama_sampler_init_penalties(3, 8, 2.0f, 0.5f, 1.0f);
+    llama_sampler_accept(sampler, 1);
+    llama_sampler_accept(sampler, 1);
+    llama_sampler_accept(sampler, 2);
+
+    for (size_t n : { 2u, 3u }) {
+        llama_token_data data[] = { {2, -1.0f, 0.0f}, {0, 0.0f, 0.0f}, {1, 8.0f, 0.0f} };
+        llama_token_data_array cur = { data, n, -1, false };
+        llama_sampler_apply(sampler, &cur);
+        GGML_ASSERT(data[0].logit == -3.5f);
+        GGML_ASSERT(data[1].logit == 0.0f);
+        GGML_ASSERT(data[2].logit == (n == 3 ? 2.0f : 8.0f));
+    }
+    llama_sampler_free(sampler);
+}
+
 static void test_dry(
     const std::vector<float> & probs, const std::vector<llama_token> & last_tokens,
     const std::vector<float> & expected_probs, float dry_multiplier, float dry_base,
@@ -377,6 +394,7 @@ int main(void) {
     test_typical({0.97f, 0.01f, 0.01f, 0.01f}, {0.97f},            0.5f);
     test_typical({0.4f, 0.2f, 0.2f, 0.2f},     {0.2f, 0.2f, 0.2f}, 0.5f);
 
+    test_penalties_reordered();
     test_penalties({0.2f, 0.2f, 0.2f, 0.2f, 0.2f}, {0}, {0, 0.25f, 0.25f, 0.25f, 0.25f},   50.0f, 0.0f, 0.0f);
     test_penalties({0.2f, 0.2f, 0.2f, 0.2f, 0.2f}, {0, 1, 2}, {0, 0, 0, 0.5f, 0.5f},       50.0f, 0.0f, 0.0f);
     test_penalties({0.2f, 0.2f, 0.2f, 0.2f, 0.2f}, {0, 1, 2, 0, 0}, {0, 0, 0, 0.5f, 0.5f}, 50.0f, 0.0f, 0.0f);
