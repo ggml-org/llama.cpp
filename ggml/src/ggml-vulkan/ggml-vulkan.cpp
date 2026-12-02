@@ -16274,7 +16274,8 @@ static bool ggml_vk_try_fuse_inkling2_short_conv(ggml_backend_vk_context * ctx, 
     const uint64_t max_c = std::min<uint64_t>((uint64_t) ctx->device->properties.limits.maxComputeWorkGroupCount[0] * 128ULL, (uint64_t) INT32_MAX);
     if (K < 2 || K > MAX_K || C < 1 || S < 1 || Ts < 1 || (uint64_t) C > max_c || Ts > INT32_MAX || S > INT32_MAX ||
         past->ne[1] != C || past->ne[2] != S || xin->ne[0] != Ts ||
-        cur->type != GGML_TYPE_F32 || !ggml_is_contiguous(cur) || cur->ne[0] != C || ggml_nelements(cur) != C * Ts * S) {
+        cur->type != GGML_TYPE_F32 || !ggml_is_contiguous(cur) || cur->ne[0] != C ||
+        ggml_nelements(cur) != C * Ts * S || (uint64_t) ggml_nelements(cur) > UINT32_MAX) {
         return false;
     }
 
@@ -16323,6 +16324,7 @@ static bool ggml_vk_try_fuse_inkling2_short_conv(ggml_backend_vk_context * ctx, 
             return false;
         }
         if (sr->src[0] != win || sr->src[1] != ord || sr->src[2] != sl || sl->type != GGML_TYPE_F32 || sl->nb[0] != sizeof(float) ||
+            sl->nb[1] % sizeof(float) != 0 || sl->nb[2] % sizeof(float) != 0 || sl->nb[3] % sizeof(float) != 0 ||
             sl->ne[0] != K1 || sl->ne[1] != n_slots || sl->ne[2] != C || sl->ne[3] != S) {
             return false;
         }
@@ -16345,8 +16347,8 @@ static bool ggml_vk_try_fuse_inkling2_short_conv(ggml_backend_vk_context * ctx, 
         if (tail->op != GGML_OP_VIEW || cell->op != GGML_OP_VIEW || cpy->op != GGML_OP_CPY ||
             tail->view_src != cc || tail->view_offs != (size_t) Ts * sizeof(float) || tail->ne[0] != K1 || tail->ne[1] != C ||
             tail->ne[2] != S || tail->nb[1] != cc->nb[1] || tail->nb[2] != cc->nb[2] || cpy->src[0] != tail || cpy->src[1] != cell ||
-            cell->type != GGML_TYPE_F32 || cell->nb[0] != sizeof(float) || cell->ne[0] != K1 * C || ggml_nrows(cell) != S ||
-            ggml_get_op_params_i32(cpy, 0) != 0) {
+            cell->type != GGML_TYPE_F32 || cell->nb[0] != sizeof(float) || cell->nb[1] % sizeof(float) != 0 ||
+            cell->ne[0] != K1 * C || ggml_nrows(cell) != S || ggml_get_op_params_i32(cpy, 0) != 0) {
             return false;
         }
         st_idx = k + 2;
@@ -16453,14 +16455,24 @@ static bool ggml_vk_try_fuse_inkling2_short_conv(ggml_backend_vk_context * ctx, 
         return false;
     }
 
+    const int64_t past_s1 = (int64_t) (past->nb[1] / sizeof(float));
+    const int64_t past_s2 = (int64_t) (past->nb[2] / sizeof(float));
+    const int64_t past_span = S > 1 ? S * seq_s : C * ch_s;
+    const bool cell_in_place = ggml_vk_same_addr(cell, past) &&
+        ch_s == past_s1 && ch_s >= K1 &&
+        (S == 1 || (seq_s == past_s2 && seq_s >= C * ch_s)) &&
+        (kw == 1 || slot_s >= past_span);
+
     const bool cur_in_place = ggml_vk_same_addr(cur, dst);
     if ((cur_in_place && Ts > 64) || (!cur_in_place && ggml_vk_tensors_overlap(cur, dst, false)) ||
         (resid && !ggml_vk_same_addr(resid, dst) && ggml_vk_tensors_overlap(resid, dst, false)) ||
-        ggml_vk_tensors_overlap(cell, dst, false) || (resid && ggml_vk_tensors_overlap(resid, cell, false))) {
+        ggml_vk_tensors_overlap(cell, dst, false) || (resid && ggml_vk_tensors_overlap(resid, cell, false)) ||
+        (!cell_in_place && ggml_vk_tensors_overlap(cell, past, false)) ||
+        ggml_vk_tensors_overlap(dst, past, false)) {
         return false;
     }
     for (const ggml_tensor * t : { cell, (const ggml_tensor *) dst }) {
-        for (const ggml_tensor * src : { past, w, dyn }) {
+        for (const ggml_tensor * src : { w, dyn }) {
             if (src && ggml_vk_tensors_overlap(t, src, false)) {
                 return false;
             }
@@ -16470,10 +16482,13 @@ static bool ggml_vk_try_fuse_inkling2_short_conv(ggml_backend_vk_context * ctx, 
         return false;
     }
 
+    // In-place state updates require one invocation per (c, s) across all Ts so data_past is read before data_state is written.
+    const int64_t run = (cur_in_place || cell_in_place || Ts <= 8) ? Ts : 1;
+
     ctx->num_additional_fused_ops = n - 1;
     ctx->fused_ops_write_mask |= (1ULL << (cpy_idx - i));
     ctx->fused_inkling2_short_conv = true;
-    ctx->fused_inkling2_conv = { past, cur, w, dyn, resid, cell, dst, kw, (cur_in_place || Ts <= 8) ? Ts : 1, n_heads, slot_s, ch_s, seq_s, ggml_get_op_params_f32(sc, 0), ggml_get_op_params_f32(sc, 1) };
+    ctx->fused_inkling2_conv = { past, cur, w, dyn, resid, cell, dst, kw, run, n_heads, slot_s, ch_s, seq_s, ggml_get_op_params_f32(sc, 0), ggml_get_op_params_f32(sc, 1) };
     fusion_string = "INKLING2_SHORT_CONV";
     return true;
 }
