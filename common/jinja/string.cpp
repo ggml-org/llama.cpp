@@ -1,5 +1,6 @@
 #include "jinja/string.h"
 #include "jinja/value.h"
+#include "unicode.h"
 
 #include <algorithm>
 #include <functional>
@@ -43,14 +44,59 @@ void string::mark_input() {
 }
 
 std::string string::str() const {
-    if (parts.size() == 1) {
-        return parts[0].val;
-    }
-    std::ostringstream oss;
+    std::string result;
+    result.reserve(length());
     for (const auto & part : parts) {
-        oss << part.val;
+        result += part.val;
     }
-    return oss.str();
+    return result;
+}
+
+bool string::empty() const {
+    for (const auto & part : parts) {
+        if (!part.val.empty()) {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::optional<char> string::byte_at(size_t index) const {
+    for (const auto & part : parts) {
+        if (index < part.val.size()) {
+            return part.val[index];
+        }
+        index -= part.val.size();
+    }
+    return {};
+}
+
+bool string::equals(const string & other) const {
+    size_t part = 0, offset = 0;
+    for (const auto & left : parts) {
+        std::string_view text(left.val);
+        while (!text.empty()) {
+            while (part < other.parts.size() && offset == other.parts[part].val.size()) {
+                ++part;
+                offset = 0;
+            }
+            if (part == other.parts.size()) {
+                return false;
+            }
+            const auto & right = other.parts[part].val;
+            const auto count = std::min(text.size(), right.size() - offset);
+            if (text.substr(0, count) != std::string_view(right).substr(offset, count)) {
+                return false;
+            }
+            text.remove_prefix(count);
+            offset += count;
+        }
+    }
+    while (part < other.parts.size() && offset == other.parts[part].val.size()) {
+        ++part;
+        offset = 0;
+    }
+    return part == other.parts.size();
 }
 
 size_t string::length() const {
@@ -160,53 +206,103 @@ string string::titlecase() {
         return res;
     });
 }
+// mirrors Python str.isspace() (CPython Py_UNICODE_ISSPACE)
+static bool is_unicode_whitespace(uint32_t cp) {
+    return (cp >= 0x0009 && cp <= 0x000D) ||
+           (cp >= 0x001C && cp <= 0x0020) ||
+           cp == 0x0085 ||
+           cp == 0x00A0 ||
+           cp == 0x1680 ||
+           (cp >= 0x2000 && cp <= 0x200A) ||
+           cp == 0x2028 ||
+           cp == 0x2029 ||
+           cp == 0x202F ||
+           cp == 0x205F ||
+           cp == 0x3000;
+}
+
+static std::vector<uint32_t> decode_utf8_cpts(std::string_view s) {
+    std::vector<uint32_t> cpts;
+    size_t pos = 0;
+    while (pos < s.size()) {
+        auto parsed = common_parse_utf8_codepoint(s, pos);
+        if (parsed.status == utf8_parse_result::SUCCESS) {
+            cpts.push_back(parsed.codepoint);
+            pos += parsed.bytes_consumed;
+        } else {
+            // skip invalid UTF-8 bytes so they never match non-strippable raw bytes in the input
+            pos += 1;
+        }
+    }
+    return cpts;
+}
+
 string string::strip(bool left, bool right, std::optional<const std::string_view> chars) {
-    static auto strip_part = [](const std::string & s, bool left, bool right, std::optional<const std::string_view> chars) -> std::string {
-        size_t start = 0;
-        size_t end = s.length();
-        auto match_char = [&chars](unsigned char c) -> bool {
-            return chars ? (*chars).find(c) != std::string::npos : isspace(c);
-        };
-        if (left) {
-            while (start < end && match_char(static_cast<unsigned char>(s[start]))) {
-                ++start;
-            }
-        }
-        if (right) {
-            while (end > start && match_char(static_cast<unsigned char>(s[end - 1]))) {
-                --end;
-            }
-        }
-        return s.substr(start, end - start);
-    };
     if (parts.empty()) {
         return *this;
     }
+
+    std::vector<uint32_t> char_cpts;
+    if (chars) {
+        char_cpts = decode_utf8_cpts(*chars);
+    }
+
+    auto match_cp = [&](uint32_t cp) -> bool {
+        if (chars) {
+            return std::find(char_cpts.begin(), char_cpts.end(), cp) != char_cpts.end();
+        }
+        return is_unicode_whitespace(cp);
+    };
+
+    const std::string full = str();
+    size_t start = 0;
+    size_t end = full.size();
+
     if (left) {
-        for (size_t i = 0; i < parts.size(); ++i) {
-            parts[i].val = strip_part(parts[i].val, true, false, chars);
-            if (parts[i].val.empty()) {
-                // remove empty part
-                parts.erase(parts.begin() + i);
-                --i;
-                continue;
-            } else {
+        while (start < end) {
+            auto parsed = common_parse_utf8_codepoint(full, start);
+            if (parsed.status != utf8_parse_result::SUCCESS || !match_cp(parsed.codepoint)) {
                 break;
             }
+            start += parsed.bytes_consumed;
         }
     }
+
     if (right) {
-        for (size_t i = parts.size(); i-- > 0;) {
-            parts[i].val = strip_part(parts[i].val, false, true, chars);
-            if (parts[i].val.empty()) {
-                // remove empty part
-                parts.erase(parts.begin() + i);
-                continue;
+        size_t new_end = start;
+        size_t pos = start;
+        while (pos < end) {
+            auto parsed = common_parse_utf8_codepoint(full, pos);
+            if (parsed.status != utf8_parse_result::SUCCESS) {
+                pos += 1;
+                new_end = pos;
             } else {
-                break;
+                pos += parsed.bytes_consumed;
+                if (!match_cp(parsed.codepoint)) {
+                    new_end = pos;
+                }
             }
         }
+        end = new_end;
     }
+
+    std::vector<string_part> new_parts;
+    size_t offset = 0;
+    for (const auto & part : parts) {
+        const size_t part_start = offset;
+        const size_t part_end = offset + part.val.size();
+        offset = part_end;
+
+        const size_t keep_start = std::max(part_start, start);
+        const size_t keep_end = std::min(part_end, end);
+        if (keep_start < keep_end) {
+            new_parts.push_back({
+                part.is_input,
+                part.val.substr(keep_start - part_start, keep_end - keep_start)
+            });
+        }
+    }
+    parts = std::move(new_parts);
     return *this;
 }
 

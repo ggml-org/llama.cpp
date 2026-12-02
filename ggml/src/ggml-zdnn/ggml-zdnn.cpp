@@ -100,6 +100,10 @@ static bool ggml_zdnn_is_tensor_own(const ggml_tensor * tensor) {
 }
 
 static bool ggml_zdnn_supports_op(const ggml_backend_zdnn_device_context * ctx_dev, const ggml_tensor * op) {
+    if (ggml_get_src_scale(op, 0)) {
+        return false;
+    }
+
     switch (op->op) {
         case GGML_OP_NONE:
         case GGML_OP_RESHAPE:
@@ -118,6 +122,10 @@ static bool ggml_zdnn_supports_op(const ggml_backend_zdnn_device_context * ctx_d
                 const int64_t ne1  = op->ne[1];
 
                 const int64_t max_batch = ctx_dev->max_size;
+
+                if (ggml_prec_get_src(op, 1) == GGML_PREC_BF16 || ggml_prec_get_src(op, 1) == GGML_PREC_F32) {
+                    return false;
+                }
 
                 if (!ggml_is_matrix(weights) || !ggml_is_matrix(inputs) ||
                     !ggml_is_contiguous(weights) || !ggml_is_contiguous(inputs) ||
@@ -262,7 +270,9 @@ static void ggml_backend_zdnn_buffer_free_buffer(ggml_backend_buffer_t buffer) {
 
         // Free any extra buffer allocated for the tensor. E.g., bias for GGML_OP_MUL_MAT
         if (buf->extra != nullptr) free(buf->extra->data);
-        if (buf->ztensor.buffer_size > 0) ZDNN_CHECK(zdnn_free_ztensor_buffer(&buf->ztensor));
+        if (buf->ztensor.buffer_size > 0 && !buf->ztensor_in_buffer) {
+            ZDNN_CHECK(zdnn_free_ztensor_buffer(&buf->ztensor));
+        }
     }
 
     if (ctx->owned) {
@@ -419,7 +429,7 @@ static void ggml_backend_zdnn_buffer_reset(ggml_backend_buffer_t buffer) {
             free(buf->extra->data);
         }
 
-        if (buf->ztensor.buffer_size > 0) {
+        if (buf->ztensor.buffer_size > 0 && !buf->ztensor_in_buffer) {
             ZDNN_CHECK(zdnn_free_ztensor_buffer(&buf->ztensor));
         }
     }
@@ -501,6 +511,22 @@ static size_t ggml_backend_zdnn_buffer_type_get_alignment(ggml_backend_buffer_ty
     GGML_UNUSED(buft);
 }
 
+static size_t ggml_backend_zdnn_buffer_type_get_alloc_size(ggml_backend_buffer_type_t buft, const ggml_tensor * tensor) {
+    // views share the ztensor of their source, empty tensors have none, and the rest cannot grow
+    if (tensor->view_src != nullptr || ggml_is_empty(tensor) || !ggml_zdnn_ztensor_in_alloc(tensor)) {
+        return ggml_nbytes(tensor);
+    }
+
+    zdnn_tensor_desc pre_tfm_desc;
+    zdnn_tensor_desc tfm_desc;
+    ggml_zdnn_init_tensor_desc(pre_tfm_desc, tfm_desc, tensor);
+
+    // room for the ztensor after the tensor data, at the next 4K boundary
+    return ggml_nbytes(tensor) + GGML_ZDNN_ZTENSOR_ALIGN - 1 + zdnn_getsize_ztensor(&tfm_desc);
+
+    GGML_UNUSED(buft);
+}
+
 static bool ggml_backend_zdnn_buffer_type_is_host(ggml_backend_buffer_type_t buft) {
     return true;
 
@@ -515,7 +541,7 @@ ggml_backend_buffer_type_t ggml_backend_zdnn_buffer_type(void) {
             /* .alloc_buffer_n      = */ NULL,
             /* .get_alignment       = */ ggml_backend_zdnn_buffer_type_get_alignment,
             /* .get_max_size        = */ NULL,
-            /* .get_alloc_size      = */ NULL,  // defaults to ggml_nbytes
+            /* .get_alloc_size      = */ ggml_backend_zdnn_buffer_type_get_alloc_size,  // used with autofitting
             /* .get_alloc_size_n    = */ NULL,
             /* .is_host             = */ ggml_backend_zdnn_buffer_type_is_host,
         },
@@ -611,11 +637,12 @@ static void ggml_backend_zdnn_device_get_props(ggml_backend_dev_t dev, ggml_back
     props->type        = ggml_backend_zdnn_device_get_type(dev);
     ggml_backend_zdnn_device_get_memory(dev, &props->memory_free, &props->memory_total);
     props->caps = {
-        /* .async                = */ false,
-        /* .host_buffer          = */ false,
-        /* .buffer_from_host_ptr = */ false,
-        /* .events               = */ false,
-        /* .mmap_support         = */ true,
+        /* .async                 = */ false,
+        /* .host_buffer           = */ false,
+        /* .buffer_from_host_ptr  = */ false,
+        /* .events                = */ false,
+        /* .mmap_support          = */ true,
+        /* .fast_async_host_input = */ false,
     };
 }
 
