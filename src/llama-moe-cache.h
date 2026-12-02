@@ -8,6 +8,7 @@
 
 struct llama_model;
 struct llm_graph_context;
+struct llama_moe_cache_borrow_info;
 
 // the experts of a MoE layer, as llm_graph_context::build_moe_ffn passes them to the MoE cache
 struct llama_moe_cache_layer {
@@ -100,6 +101,8 @@ public:
 
     // add the banks to the graph of a small ubatch (decoder: not an encoder graph)
     void build_borrow(const llm_graph_context & g, bool decoder) const;
+
+    llama_moe_cache_borrow_info borrow_info(ggml_backend_dev_t dev) const;
 
 private:
     struct impl;
