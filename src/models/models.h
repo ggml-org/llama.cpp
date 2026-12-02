@@ -3072,7 +3072,8 @@ struct llama_clef_head {
     static llm_graph_input_attn_no_cache * build_attn_inp_causal(const llm_graph_context & ctx);
 
     // hidden: [n_embd, n_tokens]
-    // returns [1, n_tokens], row i is the score of option i
+    // set res->t_embd_span to the score of each span, see llama_batch_ext_set_pool_span_type()
+    // returns [1, n_tokens], unused without spans
     ggml_tensor * build(const llm_graph_context & ctx, ggml_tensor * hidden) const;
 
 private:

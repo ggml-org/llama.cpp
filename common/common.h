@@ -1123,8 +1123,9 @@ struct common_batch {
         llama_embd   embd; // non-owning view of the data passed to add_embd()/set_embd(), data == NULL if none
         llama_embd   state; // non-owning view of the data passed to set_embd_state(), data == NULL if none
         std::vector<llama_seq_id> seq_ids_extra; // see add_seq()
-        int32_t      decision_order = 0; // see llama_batch_ext_set_decision_order()
-        int32_t      decision_group = 0; // see llama_batch_ext_set_decision_group()
+        int32_t      span = 0; // see llama_batch_ext_set_pool_span()
+        int32_t      span_type = 0; // see llama_batch_ext_set_pool_span_type()
+        int32_t      attn_scope = 0; // see llama_batch_ext_set_attn_scope()
         int32_t      embd_row = -1; // see add_embd_row(), -1 if none
         int32_t      state_row = -1; // see set_embd_state_row(), -1 if none
     };

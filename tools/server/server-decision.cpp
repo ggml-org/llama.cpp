@@ -1,6 +1,6 @@
 #include "server-decision.h"
 
-#include "../../src/llama-ext.h" // staging API: llama_decision_order
+#include "../../src/llama-ext.h" // staging API: llama_pool_span_type
 
 #include <algorithm>
 #include <cctype>
@@ -1529,15 +1529,15 @@ void server_decision_context::fill_task_set(
     if (n_first >= task.tokens.size()) {
         throw std::runtime_error("unexpected layout of the decision prompt");
     }
-    task.decision.group.assign(task.tokens.size(), 0);
-    std::fill(task.decision.group.end() - n_first, task.decision.group.end(), 1);
+    task.decision.attn_scope.assign(task.tokens.size(), 0);
+    std::fill(task.decision.attn_scope.end() - n_first, task.decision.attn_scope.end(), 1);
     task.decision.label_pos.assign(task.decision.label_groups.size(), task.tokens.size() - 1);
 
     for (size_t k = 1; k < questions.size(); k++) {
         const std::string text = (state.is_null() ? "" : D1_HEADER) + suffix(questions[k]);
         for (const llama_token token : common_tokenize(vocab, text, false, true)) {
             task.tokens.push_back(token);
-            task.decision.group.push_back(k + 1);
+            task.decision.attn_scope.push_back(k + 1);
         }
 
         std::vector<std::string>  texts;
@@ -1627,44 +1627,52 @@ void server_decision_context::fill_task_joint(
             throw invalid;
         }
         task.tokens = process_mtmd_prompt(mctx, head, media, init_opt);
-        task.decision.order.resize(task.tokens.size(), LLAMA_DECISION_ORDER_NONE);
+        task.decision.span.resize(task.tokens.size(), 0);
     }
 
     size_t i_question = 0;
+    size_t n_scores   = 0;
     for (; i_piece < pieces.size(); i_piece++) {
         std::string piece = pieces[i_piece];
-        int32_t order = LLAMA_DECISION_ORDER_NONE;
+        int32_t type = LLAMA_POOL_SPAN_TYPE_DEFAULT;
         if (string_starts_with(piece, CLEF_MARK_QUESTION)) {
             piece = piece.substr(CLEF_MARK_QUESTION.size());
             if (i_question >= questions.size()) {
                 throw invalid;
             }
             switch (questions[i_question++].type) {
-                case SERVER_DECISION_QUESTION_NOUL:   order = LLAMA_DECISION_ORDER_QUESTION_NOUL;   break;
-                case SERVER_DECISION_QUESTION_CHOICE: order = LLAMA_DECISION_ORDER_QUESTION_CHOICE; break;
-                case SERVER_DECISION_QUESTION_SCORE:  order = LLAMA_DECISION_ORDER_QUESTION_SCORE;  break;
+                case SERVER_DECISION_QUESTION_NOUL:   type = LLAMA_POOL_SPAN_TYPE_DECISION_QUESTION_NOUL;   break;
+                case SERVER_DECISION_QUESTION_CHOICE: type = LLAMA_POOL_SPAN_TYPE_DECISION_QUESTION_CHOICE; break;
+                case SERVER_DECISION_QUESTION_SCORE:  type = LLAMA_POOL_SPAN_TYPE_DECISION_QUESTION_SCORE;  break;
             }
         } else if (string_starts_with(piece, CLEF_MARK_OPTION)) {
             piece = piece.substr(CLEF_MARK_OPTION.size());
-            order = LLAMA_DECISION_ORDER_OPTION;
-            task.decision.n_scores++;
+            type = LLAMA_POOL_SPAN_TYPE_DECISION_OPTION;
+            n_scores++;
         }
 
         const llama_tokens piece_tokens = common_tokenize(vocab, piece, false, true);
-        if (order != LLAMA_DECISION_ORDER_NONE && piece_tokens.empty()) {
+        if (type != LLAMA_POOL_SPAN_TYPE_DEFAULT && piece_tokens.empty()) {
             throw std::invalid_argument("the instructions and the options of a question must not be empty");
         }
         for (const llama_token token : piece_tokens) {
             task.tokens.push_back(token);
         }
-        task.decision.order.resize(task.tokens.size(), order);
+
+        // each question and each option is one span
+        int32_t span = 0;
+        if (type != LLAMA_POOL_SPAN_TYPE_DEFAULT) {
+            task.decision.span_types.push_back(type);
+            span = task.decision.span_types.size();
+        }
+        task.decision.span.resize(task.tokens.size(), span);
     }
 
     size_t n_options = 0;
     for (const auto & question : questions) {
         n_options += question.options.size();
     }
-    if (i_question != questions.size() || (size_t) task.decision.n_scores != n_options) {
+    if (i_question != questions.size() || n_scores != n_options) {
         throw invalid;
     }
 }
