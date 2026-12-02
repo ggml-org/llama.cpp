@@ -11010,6 +11010,46 @@ struct test_cumsum : public test_case {
     }
 };
 
+// GGML_OP_ROPE_ANGLES
+struct test_rope_angles : public test_case {
+    const ggml_type              type;
+    const std::array<int64_t, 4> ne_a;
+    const int                    n_dims;
+    const int                    mode;
+    const int                    n_rot;
+    const bool                   bcast; // one angle row for all the heads and the last dim
+
+    std::string vars() override { return VARS_TO_STR6(type, ne_a, n_dims, mode, n_rot, bcast); }
+
+    test_rope_angles(ggml_type type = GGML_TYPE_F32,
+            std::array<int64_t, 4> ne_a = { 128, 4, 3, 2 },
+            int n_dims = 128, int mode = GGML_ROPE_TYPE_NEOX, int n_rot = 64, bool bcast = true)
+        : type(type), ne_a(ne_a), n_dims(n_dims), mode(mode), n_rot(n_rot), bcast(bcast) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor(ctx, type, 4, ne_a.data());
+        ggml_set_name(a, "a");
+
+        ggml_tensor * angles = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, n_rot, bcast ? 1 : ne_a[1], ne_a[2], bcast ? 1 : ne_a[3]);
+        ggml_set_name(angles, "angles");
+
+        ggml_tensor * out = ggml_rope_angles(ctx, a, angles, n_dims, mode);
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(ggml_get_name(t), "angles") == 0) {
+                init_tensor_uniform(t, -100.0f, 100.0f);
+            } else {
+                init_tensor_uniform(t, -1.0f, 1.0f);
+            }
+        }
+    }
+};
+
 // GGML_OP_XIELU
 struct test_xielu : public test_case {
     const ggml_type              type;
@@ -15002,6 +15042,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_timestep_embedding(GGML_TYPE_F32, {65, 1, 1, 1}, 7, 1000));
     test_cases.emplace_back(new test_timestep_embedding(GGML_TYPE_F32, {65, 1, 1, 1}, 256, 10000));
     test_cases.emplace_back(new test_leaky_relu());
+
+    for (ggml_type type : { GGML_TYPE_F32, GGML_TYPE_F16 }) {
+        for (int mode : { GGML_ROPE_TYPE_NORMAL, GGML_ROPE_TYPE_NEOX }) {
+            for (bool bcast : { true, false }) {
+                test_cases.emplace_back(new test_rope_angles(type, { 128, 32, 2, 1 }, 128, mode, 64, bcast));
+                test_cases.emplace_back(new test_rope_angles(type, { 128,  8, 3, 2 },  64, mode, 32, bcast));
+                test_cases.emplace_back(new test_rope_angles(type, { 128,  4, 5, 6 }, 128, mode, 32, bcast)); // olala: B and C
+                test_cases.emplace_back(new test_rope_angles(type, {  10,  5, 3, 1 },  10, mode,  3, bcast));
+            }
+        }
+    }
 
     test_cases.emplace_back(new test_cumsum(GGML_TYPE_F32, { 10, 5, 4, 3 }));
     test_cases.emplace_back(new test_cumsum(GGML_TYPE_F32, { 127, 5, 4, 3 }));

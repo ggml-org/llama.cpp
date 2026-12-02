@@ -201,6 +201,63 @@ static void test_yarn(ggml_type type, int mode, bool truncate, bool forward, boo
     ggml_free(ctx);
 }
 
+// ggml_rope_angles with the angles pos*base^(-2i/n_dims) must match ggml_rope_ext, and leave the pairs past n_rot untouched
+static void test_rope_angles(ggml_type type, int mode, int n_rot) {
+    const int ne0 = 16, n_head = 2, n_pos = 5, n_dims = 12;
+    const float base = 10000.0f;
+    const int positions[n_pos] = {0, 1, 7, 100, 4096};
+
+    ggml_init_params params = {1024*1024, nullptr, false};
+    ggml_context * ctx = ggml_init(params);
+    ggml_tensor * x      = ggml_new_tensor_3d(ctx, type, ne0, n_head, n_pos);
+    ggml_tensor * pos    = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_pos);
+    ggml_tensor * angles = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_rot, 1, n_pos);
+    std::vector<float> input(ggml_nelements(x));
+    for (size_t i = 0; i < input.size(); ++i) {
+        input[i] = (int(i % 31) - 15)/16.0f;
+        if (type == GGML_TYPE_F32) {
+            ((float *) x->data)[i] = input[i];
+        } else {
+            ((ggml_fp16_t *) x->data)[i] = ggml_fp32_to_fp16(input[i]);
+        }
+    }
+    for (int p = 0; p < n_pos; ++p) {
+        ((int32_t *) pos->data)[p] = positions[p];
+        for (int i = 0; i < n_rot; ++i) {
+            ((float *) angles->data)[p*n_rot + i] = positions[p]*powf(base, -2.0f*i/n_dims);
+        }
+    }
+
+    ggml_tensor * out_ext = ggml_rope_ext(ctx, x, pos, nullptr, n_dims, mode, 0, base, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+    ggml_tensor * out     = ggml_rope_angles(ctx, x, angles, n_dims, mode);
+    ggml_cgraph * graph = ggml_new_graph(ctx);
+    ggml_build_forward_expand(graph, out_ext);
+    ggml_build_forward_expand(graph, out);
+    std::vector<uint8_t> work;
+    ggml_graph_compute_helper(work, graph, 2);
+
+    auto get = [&](const ggml_tensor * t, int i) {
+        return type == GGML_TYPE_F32 ? ((const float *) t->data)[i] : ggml_fp16_to_fp32(((const ggml_fp16_t *) t->data)[i]);
+    };
+    float max_error = 0.0f;
+    for (int p = 0; p < n_pos; ++p) {
+        for (int h = 0; h < n_head; ++h) {
+            const int row = (p*n_head + h)*ne0;
+            for (int i0 = 0; i0 < ne0; ++i0) {
+                // the channel belongs to a rotated pair below n_rot, or keeps its input
+                const int ip = mode == GGML_ROPE_TYPE_NORMAL ? i0/2 : (i0 < n_dims ? i0 % (n_dims/2) : n_rot);
+                const float expected = i0 < n_dims && ip < n_rot ? get(out_ext, row + i0) : input[row + i0];
+                const float actual   = get(out, row + i0);
+                GGML_ASSERT(std::isfinite(actual));
+                max_error = MAX(max_error, std::fabs(actual - expected));
+            }
+        }
+    }
+    printf("rope_angles type=%s mode=%d n_rot=%d max_error=%g\n", ggml_type_name(type), mode, n_rot, max_error);
+    GGML_ASSERT(max_error < (type == GGML_TYPE_F32 ? 1e-5f : 2e-3f));
+    ggml_free(ctx);
+}
+
 int main(int /*argc*/, const char ** /*argv*/) {
     struct ggml_init_params params = {
         /* .mem_size   = */ 128*1024*1024,
@@ -343,6 +400,8 @@ int main(int /*argc*/, const char ** /*argv*/) {
                 test_yarn(type, mode, truncate, true, true);
                 test_yarn(type, mode, truncate, false, false);
             }
+            test_rope_angles(type, mode, 6);
+            test_rope_angles(type, mode, 3);
         }
     }
 

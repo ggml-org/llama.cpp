@@ -6625,6 +6625,71 @@ void ggml_compute_forward_rope(
 
 // ggml_compute_forward_rope_back
 
+// ggml_compute_forward_rope_angles
+
+template<typename T>
+static void ggml_compute_forward_rope_angles_flt(const ggml_compute_params * params, ggml_tensor * dst) {
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+
+    GGML_TENSOR_BINARY_OP_LOCALS
+
+    const int n_dims = ((const int32_t *) dst->op_params)[0];
+    const int mode   = ((const int32_t *) dst->op_params)[1];
+    const int64_t n_rot = ne10;
+
+    // the second channel of a pair, and the stride between pairs
+    const int64_t n_offset = mode == GGML_ROPE_TYPE_NEOX ? n_dims/2 : 1;
+    const int64_t i_stride = mode == GGML_ROPE_TYPE_NEOX ? 1        : 2;
+
+    const int64_t n_rows = ne01*ne02*ne03;
+    const int64_t dr     = (n_rows + params->nth - 1)/params->nth;
+    const int64_t ir0    = dr*params->ith;
+    const int64_t ir1    = std::min(ir0 + dr, n_rows);
+
+    for (int64_t ir = ir0; ir < ir1; ++ir) {
+        const int64_t i1 = ir % ne01;
+        const int64_t i2 = (ir / ne01) % ne02;
+        const int64_t i3 = ir / (ne01*ne02);
+
+        const T     * src = (const T     *) ((const char *) src0->data + i1*nb01 + i2*nb02 + i3*nb03);
+        T           * dt  = (T           *) ((char       *)  dst->data + i1*nb1  + i2*nb2  + i3*nb3);
+        const float * ang = (const float *) ((const char *) src1->data + (ne11 == 1 ? 0 : i1)*nb11 + i2*nb12 + (ne13 == 1 ? 0 : i3)*nb13);
+
+        for (int64_t i0 = 0; i0 < ne00; ++i0) {
+            dt[i0] = src[i0];
+        }
+        for (int64_t i = 0; i < n_rot; ++i) {
+            const float c = cosf(ang[i]);
+            const float s = sinf(ang[i]);
+
+            const int64_t j  = i*i_stride;
+            const float   x0 = type_conversion_table<T>::to_f32(src[j]);
+            const float   x1 = type_conversion_table<T>::to_f32(src[j + n_offset]);
+
+            dt[j]            = type_conversion_table<T>::from_f32(x0*c - x1*s);
+            dt[j + n_offset] = type_conversion_table<T>::from_f32(x0*s + x1*c);
+        }
+    }
+}
+
+void ggml_compute_forward_rope_angles(const ggml_compute_params * params, ggml_tensor * dst) {
+    switch (dst->src[0]->type) {
+        case GGML_TYPE_F32:
+            {
+                ggml_compute_forward_rope_angles_flt<float>(params, dst);
+            } break;
+        case GGML_TYPE_F16:
+            {
+                ggml_compute_forward_rope_angles_flt<ggml_fp16_t>(params, dst);
+            } break;
+        default:
+            {
+                GGML_ABORT("fatal error");
+            }
+    }
+}
+
 void ggml_compute_forward_rope_back(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
