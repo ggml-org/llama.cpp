@@ -544,8 +544,12 @@ static __device__ __forceinline__ T warp_reduce_sum_impl(T x) {
             if constexpr (offset_first >= 8) {
                 // row_ror:4 is equivalent to XOR4 after the XOR8 reduction.
                 x += ggml_hip_dpp_update<GGML_HIP_DPP_ROW_ROR_4>(x);
+            } else if constexpr (only_lane0_is_used) {
+                x += ggml_hip_dpp_update<GGML_HIP_DPP_ROW_SHL_4>(x);
             } else {
-                x += ggml_cuda_shfl_xor(x, 4, width*stride);
+                // XOR4 = XOR3 followed by XOR7.
+                const T tmp = ggml_hip_dpp_update<GGML_HIP_DPP_QUAD_PERM_3210>(x);
+                x += ggml_hip_dpp_update<GGML_HIP_DPP_ROW_HALF_MIRROR>(tmp);
             }
         }
         if constexpr (width == 64 && stride == 1) {
@@ -561,7 +565,11 @@ static __device__ __forceinline__ T warp_reduce_sum_impl(T x) {
             x += ggml_hip_swizzle<GGML_HIP_SWIZZLE_SWAP16>(x);
         }
         if constexpr (stride <= 32 && offset_first >= 32) {
+#if defined(GCN) || defined(CDNA)
+            x += ggml_hip_swap_wave_halves(x);
+#else
             x += ggml_cuda_shfl_xor(x, 32, width*stride);
+#endif // defined(GCN) || defined(CDNA)
         }
         return x;
     } else
