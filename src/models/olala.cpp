@@ -398,7 +398,12 @@ ggml_tensor * llama_model_olala::graph::build_mamba3_layer(const llama_model & m
     y = ggml_reshape_2d(ctx0, y, d_inner, n_seq_tokens*n_seqs);
     cb(y, "ssm_y", il);
 
-    cur = build_lora_mm(layer.ssm_out, y);
+    // y reaches 3e17 in a few layers: project it divided by its RMS and scale the result back, so the Q8 blocks
+    // a quantized ssm_out builds from its input stay within the F16 range of their scale and sum
+    ggml_tensor * y_rms = ggml_sqrt(ctx0, ggml_scale(ctx0, ggml_sum_rows(ctx0, ggml_sqr(ctx0, y)), 1.0f/d_inner));
+    y_rms = ggml_clamp(ctx0, y_rms, 1e-30f, INFINITY);
+    cur = build_lora_mm(layer.ssm_out, ggml_div(ctx0, y, y_rms));
+    cur = ggml_mul(ctx0, cur, y_rms);
     cb(cur, "ssm_out", il);
 
     // the states are read in place: store the new ones once the output is built

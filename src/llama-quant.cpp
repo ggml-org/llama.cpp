@@ -285,39 +285,7 @@ static void llama_tensor_dequantize_impl(ggml_type type,
 }
 
 // do we allow this tensor to be quantized?
-// olala: the inputs of these projections overflow the F16 fields of the Q8 activation blocks (up to 3e17,
-// measured on chat, French, code and 32k-context inputs), or come within 10x of it: the scale (amax/127,
-// limit ~8.3e6) and, for the types that read it, the block sum (limit 65504)
-static bool olala_keep_bf16(const llama_model & model, const std::string & name) {
-    const bool candidate =
-        name.find("ssm_out")       != std::string::npos ||
-        name.find("ffn_down_exps") != std::string::npos ||
-        name.find("ffn_latent_up") != std::string::npos;
-    if (!candidate) {
-        return false;
-    }
-    // other model sizes are not measured: keep them all
-    if (model.type != LLM_TYPE_7B_A1B) {
-        return true;
-    }
-    static const char * keep[] = {
-        "blk.0.ffn_down_exps.",  "blk.0.ffn_latent_up.",
-        "blk.1.ffn_down_exps.",  "blk.1.ffn_latent_up.",
-        "blk.3.ffn_down_exps.",  "blk.3.ffn_latent_up.",
-        "blk.5.ffn_down_exps.",  "blk.5.ffn_latent_up.",
-        "blk.19.ffn_down_exps.", "blk.19.ffn_latent_up.",
-        "blk.0.ssm_out.", "blk.1.ssm_out.", "blk.2.ssm_out.", "blk.3.ssm_out.", "blk.7.ssm_out.", "blk.23.ssm_out.",
-    };
-    for (const char * k : keep) {
-        if (name.rfind(k, 0) == 0) {
-            return true;
-        }
-    }
-    return false;
-}
-
-static bool tensor_allows_quantization(const llama_model_quantize_params * params, const llama_model & model, const ggml_tensor * tensor) {
-    const llm_arch arch = model.arch;
+static bool tensor_allows_quantization(const llama_model_quantize_params * params, llm_arch arch, const ggml_tensor * tensor) {
     if (params->only_copy) { return false; }
 
     // quantize only 2D+ tensors (matrices, experts, conv kernels)
@@ -372,13 +340,13 @@ static bool tensor_allows_quantization(const llama_model_quantize_params * param
         quantize &= name.find(".loop_")               == std::string::npos;
     }
 
-    // olala: the Mamba-3 B/C biases and MIMO projections are elementwise, they stay F32
-    // some inputs of ssm_out, ffn_down_exps and ffn_latent_up overflow the F16 scales of the Q8 activation blocks, they stay BF16
+    // olala: the Mamba-3 B/C biases and MIMO projections are elementwise, they stay F32; ffn_latent_up stays BF16,
+    // its input times its weights goes past the F16 products of the Q4_1/Q5_1 dot (and it is only 18M weights)
     if (arch == LLM_ARCH_OLALA) {
-        quantize &= name.find("ssm_b.")        == std::string::npos;
-        quantize &= name.find("ssm_c.")        == std::string::npos;
-        quantize &= name.find("ssm_mimo_")     == std::string::npos;
-        quantize &= !olala_keep_bf16(model, name);
+        quantize &= name.find("ssm_b.")         == std::string::npos;
+        quantize &= name.find("ssm_c.")         == std::string::npos;
+        quantize &= name.find("ssm_mimo_")      == std::string::npos;
+        quantize &= name.find("ffn_latent_up.") == std::string::npos;
     }
 
     // zaya1: the top-1 router and the grouped conv kernels stay F32
@@ -825,7 +793,7 @@ static ggml_type llama_tensor_get_type(quantize_state_impl & qs,
     const tensor_metadata & tm
 ) {
     if (params->target_bpw != -1.0f || params->target_size != -1) { return tensor->type; }
-    if (!tensor_allows_quantization(params, qs.model, tensor)) { return tensor->type; }
+    if (!tensor_allows_quantization(params, qs.model.arch, tensor)) { return tensor->type; }
     if (params->token_embedding_type < GGML_TYPE_COUNT && tm.category == TENSOR_CATEGORY_TOKEN_EMBD) {
         // per_layer_token_embd follows --token-embedding-type by default, but it is a large
         // separate table, so let an explicit --tensor-type name it
@@ -1071,7 +1039,7 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
     // Check if tensor can be quantized
     auto can_quantize = [&](const ggml_tensor * gt) -> bool {
         if (ggml_n_dims(gt) < 2 || ggml_n_dims(gt) > 3) { return false; } // skip 1D & 4D+ tensors
-        return tensor_allows_quantization(qs.params, qs.model, gt);
+        return tensor_allows_quantization(qs.params, qs.model.arch, gt);
     };
 
     // DJB2 hashing algorithm
@@ -3446,7 +3414,7 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
         if (!ctx_outs[i_split]) { ctx_outs[i_split].reset(gguf_init_empty()); }
         gguf_add_tensor(ctx_outs[i_split].get(), tensor);
 
-        metadata[i].allows_quantization = tensor_allows_quantization(params, *model, tensor);
+        metadata[i].allows_quantization = tensor_allows_quantization(params, model->arch, tensor);
 
         if (metadata[i].allows_quantization) { metadata[i].target_type = llama_tensor_get_type(qs, params, tensor, default_type, metadata[i]); }
         else { metadata[i].target_type = tensor->type; }
@@ -3885,7 +3853,7 @@ llama_model * llama_quant_model_from_metadata(const llama_quant_model_desc * des
 }
 
 bool llama_quant_tensor_allows_quantization(const quantize_state_impl * qs, const ggml_tensor * tensor) {
-    return tensor_allows_quantization(qs->params, qs->model, tensor);
+    return tensor_allows_quantization(qs->params, qs->model.arch, tensor);
 }
 
 void llama_quant_compute_types(
