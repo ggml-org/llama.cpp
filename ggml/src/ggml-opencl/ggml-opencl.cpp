@@ -20660,7 +20660,7 @@ static void ggml_opencl_op_group_norm_fused(ggml_backend_t backend, ggml_tensor 
 
     cl_kernel kernel = backend_ctx->kernel_group_norm_mul_add;
     int ne = src0->ne[0] * src0->ne[1] * src0->ne[2];
-    int group_size = ne / groups;
+    int group_size = src0->ne[0] * src0->ne[1] * ((src0->ne[2] + groups - 1) / groups);
 
     size_t sgs = 64;
     if (backend_ctx->gpu_family == ADRENO) {
@@ -20670,9 +20670,6 @@ static void ggml_opencl_op_group_norm_fused(ggml_backend_t backend, ggml_tensor 
     } else {
         GGML_ASSERT(false && "Unsupported GPU");
     }
-
-    size_t lws[] = { sgs, 1 };
-    size_t gws[] = { (size_t)groups * sgs, (size_t)src0->ne[3] };
 
     CL_CHECK(clSetKernelArg(kernel, 0, sizeof(cl_mem), &extra0->data_device));
     CL_CHECK(clSetKernelArg(kernel, 1, sizeof(cl_ulong), &offset0));
@@ -20686,7 +20683,10 @@ static void ggml_opencl_op_group_norm_fused(ggml_backend_t backend, ggml_tensor 
     CL_CHECK(clSetKernelArg(kernel, 9, sizeof(int), &group_size));
     CL_CHECK(clSetKernelArg(kernel, 10, sizeof(float), &eps));
 
-    backend_ctx->enqueue_ndrange_kernel(kernel, 2, gws, lws, dst);
+    size_t lws[] = { sgs, 1, 1 };
+    size_t gws[] = { (size_t)groups * sgs, (size_t)src0->ne[3], 1 };
+
+    backend_ctx->enqueue_ndrange_kernel(kernel, 3, gws, lws, dst);
 }
 
 static void ggml_cl_group_norm(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
