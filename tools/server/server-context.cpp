@@ -4625,6 +4625,7 @@ private:
                 embd = res == 0 ? mtmd_batch_get_output_embd(slot.mbatch.get(), chunk.get()) : nullptr;
             }
 
+            const int32_t n_batch_before = batch.size();
             if (!embd || !add_mtmd_chunk(slot, chunk.get(), embd, batch)) {
                 SLT_ERR(slot, "%s", "failed to process mtmd chunk\n");
                 // the batch must not keep the entries of a released slot
@@ -4632,6 +4633,12 @@ private:
                 send_error(slot, "failed to process mtmd chunk", ERROR_TYPE_SERVER);
                 slot.release();
                 return false;
+            }
+            // lfm3-d1: a spoken question is in the attention scope of its question
+            if (!slot.task->decision.attn_scope.empty()) {
+                for (int32_t i = n_batch_before; i < batch.size(); i++) {
+                    batch.set_attn_scope(i, slot.task->decision.attn_scope[cur_token_idx + i - n_batch_before]);
+                }
             }
 
             slot.prompt.tokens.push_back_placeholder(chunk.get());
@@ -6525,7 +6532,8 @@ void server_routes::init_routes() {
 
         const json body = json::parse(req.body);
         const auto questions = decision.parse_questions(body, meta->has_inp_audio);
-        const size_t set_size = decision.set_size(questions);
+        const auto dparams  = decision.parse_params(body);
+        const auto set_ends = decision.split_sets(questions, dparams);
 
         std::vector<raw_buffer> files;
         const json state = decision.prepare_state(decision.parse_state(body, files));
@@ -6535,7 +6543,7 @@ void server_routes::init_routes() {
         }
 
         // one task per variant of each question, or one task for all the questions, or per packed set
-        const bool is_packed = decision.is_joint() || set_size > 0;
+        const bool is_packed = decision.is_joint() || !set_ends.empty();
         auto & rd = res->rd;
         {
             std::vector<server_task> tasks;
@@ -6544,9 +6552,9 @@ void server_routes::init_routes() {
                 task.id = rd.get_new_id();
                 decision.fill_task_joint(state, questions, files, ctx_server.mctx, ctx_server.init_opt, task);
                 tasks.push_back(std::move(task));
-            } else if (set_size > 0) {
-                for (size_t i = 0; i < questions.size(); i += set_size) {
-                    const std::vector<server_decision_question> set(questions.begin() + i, questions.begin() + std::min(questions.size(), i + set_size));
+            } else if (!set_ends.empty()) {
+                for (size_t i = 0; i < set_ends.size(); i++) {
+                    const std::vector<server_decision_question> set(questions.begin() + (i == 0 ? 0 : set_ends[i - 1]), questions.begin() + set_ends[i]);
                     server_task task = server_task(SERVER_TASK_TYPE_DECISION);
                     task.id = rd.get_new_id();
                     decision.fill_task_set(state, set, files, ctx_server.mctx, ctx_server.init_opt, task);
@@ -6585,12 +6593,13 @@ void server_routes::init_routes() {
             std::vector<std::vector<float>> scores;
             if (is_packed) {
                 auto * result = dynamic_cast<server_task_result_decision *>(all_results.results[i_result].get());
-                GGML_ASSERT(result != nullptr && i_score + question.options.size() <= result->scores.size());
-                scores.emplace_back(result->scores.begin() + i_score, result->scores.begin() + i_score + question.options.size());
+                const size_t n_scores = decision.n_outputs(question);
+                GGML_ASSERT(result != nullptr && i_score + n_scores <= result->scores.size());
+                scores.emplace_back(result->scores.begin() + i_score, result->scores.begin() + i_score + n_scores);
                 if (i_score == 0) {
                     n_tokens += result->n_tokens;
                 }
-                i_score += question.options.size();
+                i_score += n_scores;
                 if (i_score == result->scores.size()) {
                     i_result++;
                     i_score = 0;
@@ -6602,7 +6611,7 @@ void server_routes::init_routes() {
                 scores.push_back(result->scores);
                 n_tokens += result->n_tokens;
             }
-            answers[question.id] = decision.format_answer(question, scores, !files.empty());
+            answers[question.id] = decision.format_answer(question, scores, !files.empty(), dparams);
         }
 
         res->ok(json{

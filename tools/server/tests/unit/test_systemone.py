@@ -423,8 +423,8 @@ def test_systemone_d1_media():
     image = get_img_url("IMG_BASE64_URI_0")
     spoken = {"type": "noul", "instructions": {"type": "input_audio", "input_audio": {"data": get_wav_base64(), "format": "wav"}}}
 
-    def decide(questions, images=[]):
-        res = server.make_request("POST", "/v1/systemone", data={"state": TEST_STATE, "questions": questions, "images": images})
+    def decide(questions, images=[], **options):
+        res = server.make_request("POST", "/v1/systemone", data={"state": TEST_STATE, "questions": questions, "images": images, **options})
         assert res.status_code == 200
         return res.body["answers"]
 
@@ -433,11 +433,114 @@ def test_systemone_d1_media():
     for qid, question in TEST_QUESTIONS.items():
         assert_answers_close(packed[qid], decide({qid: question}, [image])[qid], 0.02)
 
-    # a spoken question is heard where its text would be, the questions of the request are not packed
+    # more images than the other decision models, up to 16
+    assert list(decide({"angry": TEST_QUESTIONS["angry"]}, [image] * 9).keys()) == ["angry"]
+    res = server.make_request("POST", "/v1/systemone", data={"state": TEST_STATE, "questions": {"angry": TEST_QUESTIONS["angry"]}, "images": [image] * 17})
+    assert res.status_code == 400
+
+    # a spoken question is heard where its text would be, packed after the questions before it
     answers = decide({"angry": TEST_QUESTIONS["angry"], "spoken": spoken})
     assert list(answers.keys()) == ["angry", "spoken"]
     assert 0.0 <= answers["spoken"]["noul"] <= 1.0
-    assert_answers_close(answers["angry"], decide({"angry": TEST_QUESTIONS["angry"]})["angry"], 1e-6)
+    lone = {qid: decide({qid: q})[qid] for qid, q in [("angry", TEST_QUESTIONS["angry"]), ("spoken", spoken)]}
+    for qid, answer in decide({"angry": TEST_QUESTIONS["angry"], "spoken": spoken}, set_size=1).items():
+        assert_answers_close(answer, lone[qid], 1e-6)
+    for qid in lone:
+        assert_answers_close(answers[qid], lone[qid], 0.02)
+
+
+def test_systemone_d1_typed():
+    global server
+    server = ServerPreset.tinydecision("lfm3-d1-omni")
+    server.n_ctx = 8192
+    server.n_slots = 1
+    server.n_batch = 4096
+    server.n_ubatch = 4096
+    server.start()
+    image = get_img_url("IMG_BASE64_URI_0")
+
+    def request(questions, images=[]):
+        return server.make_request("POST", "/v1/systemone", data={"state": TEST_STATE, "questions": questions, "images": images})
+
+    questions = {
+        "topics": {"type": "choice", "multiple": True, "instructions": "Which topics are raised?", "criteria": {"billing": "Charges", "shipping": None, "account": ""}},
+        "items": {"type": "number", "instructions": "How many items were ordered?", "range": [0, 20], "step": 1},
+        "amount": {"type": "number", "instructions": "How much was charged?", "range": [0, 500], "unit": "USD"},
+        "where": {"type": "box", "instructions": "Where is the order number?"},
+        "every": {"type": "boxes", "instructions": "Every word.", "max": 3},
+        "angry": TEST_QUESTIONS["angry"],
+    }
+    res = request(questions, [image])
+    assert res.status_code == 200
+    answers = res.body["answers"]
+    assert list(answers.keys()) == list(questions.keys())
+
+    topics = answers["topics"]
+    assert topics["type"] == "choice" and list(topics["probabilities"].keys()) == ["billing", "shipping", "account"]
+    assert topics["choices"] == [k for k, p in topics["probabilities"].items() if p >= 0.5]
+    for qid, (low, high) in [("items", (0, 20)), ("amount", (0, 500))]:
+        number = answers[qid]
+        assert number["type"] == "number" and low <= number["interval"][0] <= number["number"] <= number["interval"][1] <= high
+    assert answers["amount"]["unit"] == "USD" and answers["items"]["unit"] is None
+    box = answers["where"]
+    assert box["type"] == "box" and 0.0 <= box["found"] <= 1.0
+    if box["box"] is not None:
+        assert 0.0 <= box["box"]["top"] < box["box"]["bottom"] <= 1.0 and 0.0 <= box["box"]["left"] < box["box"]["right"] <= 1.0
+    boxes = answers["every"]
+    assert boxes["type"] == "boxes" and boxes["count"] == len(boxes["boxes"]) <= 3 and len(boxes["presence"]) == 3
+    assert all(a >= b for a, b in zip(boxes["presence"], boxes["presence"][1:]))
+
+    # a pass reads its answers at 256 positions at most: these 2 questions need 260, the second one is alone in its pass
+    criteria = {f"option {i}": None for i in range(130)}
+    many = {f"q{i}": {"type": "choice", "multiple": True, "instructions": f"Which options apply? ({i})", "criteria": criteria} for i in range(2)}
+    res = request(many)
+    assert res.status_code == 200
+    lone = request({"q1": many["q1"]})
+    assert lone.status_code == 200
+    assert_answers_close(res.body["answers"]["q1"], lone.body["answers"]["q1"], 1e-6)
+
+    for bad in [
+        {"type": "box", "instructions": "Where is it?"},  # no image
+        {"type": "boxes", "instructions": "Every word.", "max": 17},
+        {"type": "number", "instructions": "How many?"},  # no range
+        {"type": "number", "instructions": "How many?", "range": [0, 10], "step": 3},
+        {"type": "noul", "instructions": "Is it?", "multiple": True},
+        {"type": "choice", "instructions": "Which?", "criteria": {"a": None, "b": None}, "range": [0, 1]},
+    ]:
+        assert request({"bad": bad}).status_code == 400
+
+
+def test_systemone_d1_options():
+    global server
+    server = ServerPreset.tinydecision("lfm3-d1-omni")
+    server.start()
+    questions = {
+        "urgency": {"type": "score", "instructions": "How urgent is it?", "criteria": ["Can wait", "Today", "Within the hour", "Now"]},
+        "carrier": {"type": "choice", "instructions": "Which carrier shipped it?", "criteria": {"ups": "UPS", "dhl": None, "idk": "I don't know."}},
+        **TEST_QUESTIONS,
+    }
+
+    def request(**options):
+        return server.make_request("POST", "/v1/systemone", data={"state": TEST_STATE, "questions": questions, **options})
+
+    default = request().body["answers"]
+    probs = list(default["urgency"]["probabilities"].values())
+    mean = request(score_readout="mean").body["answers"]["urgency"]["score"]
+    assert abs(mean - sum(i * p for i, p in enumerate(probs))) < 1e-6
+    assert request(score_readout="argmax").body["answers"]["urgency"]["score"] == probs.index(max(probs))
+
+    # the "I don't know" option is picked unless one option has all the probability of the others
+    abstain = request(abstain_below=1.0).body["answers"]["carrier"]
+    assert abstain["choice"] == "idk" and abs(abstain["confidence"] - abstain["probabilities"]["idk"]) < 1e-6
+
+    # each question alone
+    alone = request(set_size=1).body["answers"]
+    for qid, question in questions.items():
+        res = server.make_request("POST", "/v1/systemone", data={"state": TEST_STATE, "questions": {qid: question}})
+        assert_answers_close(alone[qid], res.body["answers"][qid], 1e-6)
+
+    for bad in [{"score_readout": "max"}, {"abstain_below": 0}, {"abstain_below": 1.5}, {"set_size": 0}, {"set_size": 2.5}]:
+        assert request(**bad).status_code == 400
 
 
 def test_systemone_d1_no_mmproj():
