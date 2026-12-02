@@ -278,7 +278,7 @@ ggml_tensor * llama_model_olala::graph::build_mamba3_layer(const llama_model & m
     ggml_tensor * cos_a = ggml_reshape_4d(ctx0, ggml_cos(ctx0, angle), n_angle, 1, n_seq_tokens, n_hs);
     ggml_tensor * sin_a = ggml_reshape_4d(ctx0, ggml_sin(ctx0, angle), n_angle, 1, n_seq_tokens, n_hs);
 
-    // rotates the pairs (i, i + d_state/2) for i < n_angle; ggml_rope_ext cannot do it, the angles are data-dependent float sums
+    // rotates the pairs (i, i + d_state/2) for i < n_angle; each pair has its own data-dependent angle, not a position times a frequency, so it is not a rope
     auto rotate = [&](ggml_tensor * t) {
         const size_t off_hi = (d_state/2)*ggml_element_size(t);
         ggml_tensor * t0 = ggml_view_4d(ctx0, t, n_angle, t->ne[1], t->ne[2], t->ne[3], t->nb[1], t->nb[2], t->nb[3], 0);
