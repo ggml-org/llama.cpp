@@ -739,6 +739,24 @@ static bool string_endswith(const std::string & str, const std::string & suffix)
     throw not_implemented_exception("String join builtin not implemented");
 }
 
+static value string_strip_impl(const func_args & args, bool left, bool right) {
+    args.ensure_kwargs({"chars"});
+    args.ensure_count(1, 2);
+    const std::string & name = args.func_name;
+    value val_input = args.get_pos(0);
+    if (!is_val<value_string>(val_input)) {
+        throw raised_exception(name + "() first argument must be a string");
+    }
+    value val_chars = args.get_kwarg_or_pos("chars", 1);
+    if (val_chars->is_undefined() || is_val<value_none>(val_chars)) {
+        return mk_val<value_string>(val_input->as_string().strip(left, right));
+    }
+    if (!is_val<value_string>(val_chars)) {
+        throw raised_exception(name + "() argument must be None or str");
+    }
+    return mk_val<value_string>(val_input->as_string().strip(left, right, val_chars->as_string().str()));
+}
+
 const func_builtins & value_string_t::get_builtins() const {
     static const func_builtins builtins = {
         {"default", default_value},
@@ -757,36 +775,13 @@ const func_builtins & value_string_t::get_builtins() const {
             return mk_val<value_string>(str);
         }},
         {"strip", [](const func_args & args) -> value {
-            args.ensure_kwargs({"chars"});
-            args.ensure_count(1, 2);
-            value val_input = args.get_pos(0);
-            if (!is_val<value_string>(val_input)) {
-                throw raised_exception("strip() first argument must be a string");
-            }
-            value val_chars = args.get_kwarg_or_pos("chars", 1);
-            if (val_chars->is_undefined()) {
-                return mk_val<value_string>(args.get_pos(0)->as_string().strip(true, true));
-            } else {
-                return mk_val<value_string>(args.get_pos(0)->as_string().strip(true, true, val_chars->as_string().str()));
-            }
+            return string_strip_impl(args, true, true);
         }},
         {"rstrip", [](const func_args & args) -> value {
-            args.ensure_vals<value_string>();
-            value val_chars = args.get_kwarg_or_pos("chars", 1);
-            if (val_chars->is_undefined()) {
-                return mk_val<value_string>(args.get_pos(0)->as_string().strip(false, true));
-            } else {
-                return mk_val<value_string>(args.get_pos(0)->as_string().strip(false, true, val_chars->as_string().str()));
-            }
+            return string_strip_impl(args, false, true);
         }},
         {"lstrip", [](const func_args & args) -> value {
-            args.ensure_vals<value_string>();
-            value val_chars = args.get_kwarg_or_pos("chars", 1);
-            if (val_chars->is_undefined()) {
-                return mk_val<value_string>(args.get_pos(0)->as_string().strip(true, false));
-            } else {
-                return mk_val<value_string>(args.get_pos(0)->as_string().strip(true, false, val_chars->as_string().str()));
-            }
+            return string_strip_impl(args, true, false);
         }},
         {"title", [](const func_args & args) -> value {
             args.ensure_kwargs();
@@ -883,7 +878,7 @@ const func_builtins & value_string_t::get_builtins() const {
             if (count > 0) {
                 throw not_implemented_exception("String replace with count argument not implemented");
             }
-            if (old_str != new_str) {
+            if (count != 0 && old_str != new_str) {
                 size_t pos = 0;
                 if (old_str.empty()) {
                     std::string new_res;
@@ -1016,6 +1011,7 @@ const func_builtins & value_string_t::get_builtins() const {
                 throw raised_exception("slice step cannot be zero");
             }
             auto input = args.get_pos(0);
+            // FIXME: byte-based slicing splits UTF-8 codepoints in multibyte strings
             auto sliced = slice(input->as_string().str(), start, stop, step);
             auto res = mk_val<value_string>(sliced);
             res->val_str.mark_input_based_on(input->as_string());
@@ -1569,6 +1565,12 @@ const func_builtins & value_undefined_t::get_builtins() const {
         {"wordcount", empty_value_fn<value_int>},
     };
     return builtins;
+}
+
+const func_builtins & value_func_t::get_builtins() const {
+    // no attributes, so func.foo and func['foo'] are undefined
+    static const func_builtins no_builtins = {};
+    return no_builtins;
 }
 
 

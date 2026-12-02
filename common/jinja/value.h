@@ -770,7 +770,9 @@ struct value_func_t : public value_t {
         return val_func(new_args);
     }
     virtual std::string type() const override { return "Function"; }
+    virtual bool as_bool() const override { return true; } // like python, a function is truthy
     virtual std::string as_repr() const override { return type() + "<" + name + ">(" + (arg0 ? arg0->as_repr() : "") + ")"; }
+    virtual const func_builtins & get_builtins() const override;
     virtual bool is_hashable() const override { return false; }
     virtual hasher unique_hash() const noexcept override {
         // Note: this is unused for now, we don't support function as object keys

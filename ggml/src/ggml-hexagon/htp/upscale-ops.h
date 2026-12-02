@@ -26,11 +26,15 @@ enum htp_upscale_kernel_type {
     HTP_UPSCALE_KERNEL_BICUBIC     = 6,
 };
 
+enum htp_upscale_flags {
+    HTP_UPSCALE_FLAG_ALIGN_CORNERS = (1u << 0),
+    HTP_UPSCALE_FLAG_ANTIALIAS     = (1u << 1),
+};
+
 struct htp_upscale_kernel_params {
     uint8_t  kernel_type;
     uint8_t  mode;
-    uint8_t  align_corners;
-    uint8_t  antialias;
+    uint8_t  flags;              // bitmask of enum htp_upscale_flags
 
     float    inv_sf0;
     float    inv_sf1;
@@ -44,7 +48,6 @@ struct htp_upscale_kernel_params {
     float    invscale1;
 
     uint32_t n_hvx;
-    uint32_t chunks_per_group;
 
     uint32_t dst_nrows_per_chunk;
     uint32_t chunks_per_slice;

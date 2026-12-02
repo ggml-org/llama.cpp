@@ -476,6 +476,23 @@ static inline void __attribute__((always_inline)) flush_to_l2(const void * addr,
         : "x31", "memory");
 }
 
+// Flush any number of cache lines to L2 in 16-line chunks (FlushVA hardware cap).
+static inline void __attribute__((always_inline)) flush_to_l2_multi(const void * addr,
+                                                                    uint64_t     nlines,
+                                                                    uint64_t     stride) {
+    const char *   p    = (const char *) addr;
+    const uint64_t step = stride & 0xFFFFFFFFFFC0ULL;
+
+    while (nlines > 16) {
+        flush_to_l2(p, 16, step);
+        p += 16 * step;
+        nlines -= 16;
+    }
+    if (nlines > 0) {
+        flush_to_l2(p, nlines, step);
+    }
+}
+
 // Evict nlines cache lines at stride apart starting at addr from L1 to L2.
 // Uses EvictVA (CSR 0x89F).  Unlike flush_to_l2, this guarantees the line is
 // NOT present in L1 after the operation - subsequent loads will miss and go
