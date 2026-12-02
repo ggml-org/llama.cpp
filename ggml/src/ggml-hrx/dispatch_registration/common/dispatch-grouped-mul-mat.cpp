@@ -49,16 +49,24 @@ static bool match_grouped_mul_mat_dispatch(const DispatchMatchContext & context,
     if (weight->type != GGML_TYPE_F16 || input->type != GGML_TYPE_F32 || output->type != GGML_TYPE_F32) {
         return false;
     }
-    const int64_t k = weight->ne[0];
-    const int64_t n = weight->ne[1];
-    const int64_t g = weight->ne[2];
-    const int64_t m = input->ne[1];
+    const int64_t k  = weight->ne[0];
+    const int64_t n  = weight->ne[1];
+    const int64_t g  = weight->ne[2];  // weight groups: the kv heads of a grouped-query attention
+    const int64_t m  = input->ne[1];
+    const int64_t gi = input->ne[2];   // input groups: the query heads, g * group_divisor of them
     // only the batched case: 2-D weights belong to the regular MUL_MAT kernels
     if (g < 2 || g > 4096 || k < 1 || k > 65536 || n < 1 || n > 65536 || m < 1 || m > 65535) {
         return false;
     }
-    if (!packed_3d(*weight, k, n, g, sizeof(uint16_t)) || !packed_3d(*input, k, m, g, sizeof(float)) ||
-        !packed_3d(*output, n, m, g, sizeof(float)) || output->alias_source.value >= 0 ||
+    // Broadcast: every weight group serves a run of `group_divisor` input groups, which is how the K and V
+    // projections of grouped-query attention run (Inkling-2-Mini: 24 query heads over 8 kv heads, divisor 3 --
+    // engine#3709). A divisor of 1 is the old one-weight-per-group case.
+    if (gi < g || gi > 4096 || gi % g != 0) {
+        return false;
+    }
+    const int64_t group_divisor = gi / g;
+    if (!packed_3d(*weight, k, n, g, sizeof(uint16_t)) || !packed_3d(*input, k, m, gi, sizeof(float)) ||
+        !packed_3d(*output, n, m, gi, sizeof(float)) || output->alias_source.value >= 0 ||
         input->storage == output->storage || weight->storage == output->storage) {
         return false;
     }
@@ -68,7 +76,8 @@ static bool match_grouped_mul_mat_dispatch(const DispatchMatchContext & context,
     dispatch.kernel.integer_parameters.emplace("input_size", k);
     dispatch.kernel.integer_parameters.emplace("output_size", n);
     dispatch.kernel.integer_parameters.emplace("token_count", m);
-    dispatch.kernel.integer_parameters.emplace("group_count", g);
+    dispatch.kernel.integer_parameters.emplace("group_count", gi);
+    dispatch.kernel.integer_parameters.emplace("group_divisor", group_divisor);
     dispatch.bindings.push_back({ weight->id, 0, weight->byte_count });
     dispatch.bindings.push_back({ input->id, 0, input->byte_count });
     dispatch.bindings.push_back({ output->id, 0, output->byte_count });

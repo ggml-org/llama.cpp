@@ -14,25 +14,28 @@
 // limitations under the License.
 //
 // Batched ("grouped") MUL_MAT with F16 weights: for every group g and token m,
-//   output[g][m][n] = sum_k weight[g][n][k] * input[g][m][k]   (F32 accumulation)
-// The weight has one [N x K] matrix per group and no broadcast. ZAYA's CCA grouped
-// convolution is one of these per tap (10 groups of 128 x 128).
+//   output[g][m][n] = sum_k weight[g / group_divisor][n][k] * input[g][m][k]   (F32 accumulation)
+// The weight has one [N x K] matrix per weight group and no per-element broadcast; group_divisor says how many
+// input (query) groups share one weight group, which is how grouped-query attention runs its K and V projections
+// (Inkling-2-Mini: 24 query heads over 8 kv heads, group_divisor 3 -- engine#3709). group_divisor 1 is the plain
+// batched case (ZAYA's CCA grouped convolution: 10 groups of 128 x 128).
 // One workitem computes one output element; workgroups tile (N / 64, M, G).
 
 amdgpu.target<gfx11-generic> @ggml_grouped_mul_mat_f16_f32_gfx11_wave64 {subgroup_size = 64}
 
-kernel.def target(@ggml_grouped_mul_mat_f16_f32_gfx11_wave64) export("ggml_grouped_mul_mat_f16_f32") @ggml_grouped_mul_mat_f16_f32(%input_size: index, %output_size: index, %token_count: index, %group_count: index) {
+kernel.def target(@ggml_grouped_mul_mat_f16_f32_gfx11_wave64) export("ggml_grouped_mul_mat_f16_f32") @ggml_grouped_mul_mat_f16_f32(%input_size: index, %output_size: index, %token_count: index, %group_count: index, %group_divisor: index) {
   %one = index.constant 1 : index
   %sixtyfour = index.constant 64 : index
   %rounding = index.constant 63 : index
   %rounded = index.add %output_size, %rounding : index
   %tiles = index.div %rounded, %sixtyfour : index
   kernel.launch.config workgroups(%tiles, %token_count, %group_count) workgroup_size(%sixtyfour, %one, %one) : index
-} launch(%input_size: index, %output_size: index, %token_count: index, %group_count: index, %weight: buffer, %input: buffer, %output: buffer) {
+} launch(%input_size: index, %output_size: index, %token_count: index, %group_count: index, %group_divisor: index, %weight: buffer, %input: buffer, %output: buffer) {
   %k = index.assume %input_size [range(%input_size, 1, 65536)] : index
   %n = index.assume %output_size [range(%output_size, 1, 65536)] : index
   %m = index.assume %token_count [range(%token_count, 1, 65536)] : index
   %g = index.assume %group_count [range(%group_count, 1, 4096)] : index
+  %divisor = index.assume %group_divisor [range(%group_divisor, 1, 4096)] : index
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
   %c64 = index.constant 64 : index
@@ -51,7 +54,9 @@ kernel.def target(@ggml_grouped_mul_mat_f16_f32_gfx11_wave64) export("ggml_group
   %column = scf.select %valid, %column0, %c0 : index
   %weight_rows = index.mul %g, %n : index
   %input_rows = index.mul %g, %m : index
-  %weight_row_base = index.mul %group, %n : index
+  // a weight group serves `divisor` input groups: the K and V projections of grouped-query attention
+  %weight_group = index.div %group, %divisor : index
+  %weight_row_base = index.mul %weight_group, %n : index
   %weight_row = index.add %weight_row_base, %column : index
   %input_row_base = index.mul %group, %m : index
   %input_row = index.add %input_row_base, %token : index
