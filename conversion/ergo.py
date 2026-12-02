@@ -32,7 +32,7 @@ class ErgoModel(TextModel):
 
         self._set_vocab_sentencepiece()
 
-        sentencepiece_model = model.ModelProto()  # ty: ignore[unresolved-attribute]
+        sentencepiece_model = model.ModelProto()  # ty: ignore[missing-attribute]
         sentencepiece_model.ParseFromString(open(self.dir_model / "tokenizer.model", "rb").read())
         self.gguf_writer.add_add_space_prefix(sentencepiece_model.normalizer_spec.add_dummy_prefix)
 
