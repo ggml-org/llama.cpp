@@ -374,11 +374,7 @@ void ggml_vec_dot_mxfp8_f32(int n, float * GGML_RESTRICT s, size_t bs, const voi
 #endif
                 acc = GGML_F32_VEC_FMA(acc, ax, GGML_F32_VEC_LOAD(yb + j));
             }
-            const uint8_t e = x[ib].e[s_idx];
-            if (e == 0) {
-                acc = GGML_F32_VEC_MUL(acc, GGML_F32_VEC_SET1(0.5f));
-            }
-            const GGML_F32_VEC de = GGML_F32_VEC_SET1(GGML_E8M0_TO_FP32(e == 0 ? 1 : e));
+            const GGML_F32_VEC de = GGML_F32_VEC_SET1(GGML_E8M0_TO_FP32(x[ib].e[s_idx]));
             sum[s_idx % GGML_F32_ARR] = GGML_F32_VEC_FMA(sum[s_idx % GGML_F32_ARR], acc, de);
         }
     }
@@ -392,8 +388,7 @@ void ggml_vec_dot_mxfp8_f32(int n, float * GGML_RESTRICT s, size_t bs, const voi
             for (int j = 0; j < QK_MXFP8_SUB; ++j) {
                 sum += ggml_table_f32_f8_e4m3[qs[j]] * yb[j];
             }
-            const uint8_t e = x[ib].e[s_idx];
-            sumf += (e == 0 ? sum * 0.5f : sum) * GGML_E8M0_TO_FP32(e == 0 ? 1 : e);
+            sumf += sum * GGML_E8M0_TO_FP32(x[ib].e[s_idx]);
         }
     }
 #endif
