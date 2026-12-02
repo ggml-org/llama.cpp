@@ -23,14 +23,14 @@
 
 amdgpu.target<gfx11-generic> @ggml_grouped_mul_mat_f16_f32_gfx11_wave64 {subgroup_size = 64}
 
-kernel.def target(@ggml_grouped_mul_mat_f16_f32_gfx11_wave64) export("ggml_grouped_mul_mat_f16_f32") @ggml_grouped_mul_mat_f16_f32(%input_size: index, %output_size: index, %token_count: index, %group_count: index, %group_divisor: index, %weight_row_stride: index, %weight_group_stride: index) {
+kernel.def target(@ggml_grouped_mul_mat_f16_f32_gfx11_wave64) export("ggml_grouped_mul_mat_f16_f32") @ggml_grouped_mul_mat_f16_f32(%input_size: index, %output_size: index, %token_count: index, %group_count: index, %group_divisor: index, %weight_row_stride: index, %weight_group_stride: index, %input_row_stride: index, %input_group_stride: index) {
   %one = index.constant 1 : index
   %sixtyfour = index.constant 64 : index
   %rounding = index.constant 63 : index
   %rounded = index.add %output_size, %rounding : index
   %tiles = index.div %rounded, %sixtyfour : index
   kernel.launch.config workgroups(%tiles, %token_count, %group_count) workgroup_size(%sixtyfour, %one, %one) : index
-} launch(%input_size: index, %output_size: index, %token_count: index, %group_count: index, %group_divisor: index, %weight_row_stride: index, %weight_group_stride: index, %weight: buffer, %input: buffer, %output: buffer) {
+} launch(%input_size: index, %output_size: index, %token_count: index, %group_count: index, %group_divisor: index, %weight_row_stride: index, %weight_group_stride: index, %input_row_stride: index, %input_group_stride: index, %weight: buffer, %input: buffer, %output: buffer) {
   %k = index.assume %input_size [range(%input_size, 1, 65536)] : index
   %n = index.assume %output_size [range(%output_size, 1, 65536)] : index
   %m = index.assume %token_count [range(%token_count, 1, 65536)] : index
@@ -38,6 +38,8 @@ kernel.def target(@ggml_grouped_mul_mat_f16_f32_gfx11_wave64) export("ggml_group
   %divisor = index.assume %group_divisor [range(%group_divisor, 1, 4096)] : index
   %w_row_stride = index.assume %weight_row_stride [range(%weight_row_stride, 1, 1073741824)] : index
   %w_group_stride = index.assume %weight_group_stride [range(%weight_group_stride, 1, 1073741824)] : index
+  %i_row_stride = index.assume %input_row_stride [range(%input_row_stride, 1, 1073741824)] : index
+  %i_group_stride = index.assume %input_group_stride [range(%input_group_stride, 1, 1073741824)] : index
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
   %c64 = index.constant 64 : index
@@ -54,6 +56,7 @@ kernel.def target(@ggml_grouped_mul_mat_f16_f32_gfx11_wave64) export("ggml_group
   %column0 = index.add %tile_base, %lane : index
   %valid = index.cmp ult, %column0, %n : index
   %column = scf.select %valid, %column0, %c0 : index
+  // the input is read the same way: a decode-length query is [128, 1, 24] with nb [4, 12288, 512]
   %input_rows = index.mul %g, %m : index
   // a weight group serves `divisor` input groups: the K and V projections of grouped-query attention
   %weight_group = index.div %group, %divisor : index
@@ -72,10 +75,19 @@ kernel.def target(@ggml_grouped_mul_mat_f16_f32_gfx11_wave64) export("ggml_group
   %w_group_base = index.mul %weight_group, %w_group_stride : index
   %w_row_base = index.mul %column, %w_row_stride : index
   %w_base = index.add %w_group_base, %w_row_base : index
+  %input_groups_m1 = index.sub %g, %c1 : index
+  %m_m1 = index.sub %m, %c1 : index
+  %ispan_groups = index.mul %input_groups_m1, %i_group_stride : index
+  %ispan_rows = index.mul %m_m1, %i_row_stride : index
+  %ispan_gr = index.add %ispan_groups, %ispan_rows : index
+  %input_span0 = index.add %ispan_gr, %k : index
+  %input_span = index.assume %input_span0 [range(%input_span0, 1, 1073741824)] : index
+  %i_group_base = index.mul %group, %i_group_stride : index
+  %i_row_base = index.mul %token, %i_row_stride : index
+  %i_base = index.add %i_group_base, %i_row_base : index
   %input_row_base = index.mul %group, %m : index
   %input_row = index.add %input_row_base, %token : index
   %weight_noalias, %input_noalias, %output_noalias = buffer.assume.noalias %weight, %input, %output : buffer, buffer, buffer
-  %input_view = buffer.view %input_noalias[%zero_offset] : buffer -> view<[%input_rows]x[%k]xf32>
   %output_view = buffer.view %output_noalias[%zero_offset] : buffer -> view<[%input_rows]x[%n]xf32>
   %sum = scf.for %channel = [%c0 to %k step %c1](%accumulator = %c0_f32 : f32) -> (f32) {
     %w_index0 = index.add %w_base, %channel : index
@@ -83,7 +95,10 @@ kernel.def target(@ggml_grouped_mul_mat_f16_f32_gfx11_wave64) export("ggml_group
     %weight_view_b = buffer.view %weight_noalias[%zero_offset] : buffer -> view<[%w_bound]xf16>
     %weight_f16 = view.load %weight_view_b[%w_index] : view<[%w_bound]xf16> -> f16
     %weight_value = scalar.extf %weight_f16 : f16 to f32
-    %input_value = view.load %input_view[%input_row, %channel] : view<[%input_rows]x[%k]xf32> -> f32
+    %i_index0 = index.add %i_base, %channel : index
+    %i_index, %i_bound = index.assume %i_index0, %input_span [lt(%i_index0, %input_span)] : index, index
+    %input_view_b = buffer.view %input_noalias[%zero_offset] : buffer -> view<[%i_bound]xf32>
+    %input_value = view.load %input_view_b[%i_index] : view<[%i_bound]xf32> -> f32
     %next_accumulator = scalar.fmaf %weight_value, %input_value, %accumulator : f32
     scf.yield %next_accumulator : f32
   }

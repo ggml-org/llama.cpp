@@ -113,8 +113,21 @@ static bool match_grouped_mul_mat_dispatch(const DispatchMatchContext & context,
         static_cast<size_t>(weight_span) * sizeof(uint16_t) > weight->byte_count) {
         return decline("weight-span", weight);
     }
-    if (!packed_3d(*input, k, m, gi, sizeof(float))) {
-        return decline("input-not-packed", input);
+    // The input is strided the same way the weight is: a decode query is [128,1,24] with nb [4,12288,512], a
+    // group's 128 columns contiguous and tokens a stride of all 24 heads.
+    if (input->nb[0] != sizeof(float) || input->nb[1] < static_cast<size_t>(k) * sizeof(float) ||
+        input->nb[2] % sizeof(float) != 0) {
+        return decline("input-element-stride", input);
+    }
+    const int64_t input_row_stride   = static_cast<int64_t>(input->nb[1] / sizeof(float));
+    const int64_t input_group_stride = static_cast<int64_t>(input->nb[2] / sizeof(float));
+    if (input_group_stride < k) {
+        return decline("input-group-stride", input);
+    }
+    const int64_t input_span = (gi - 1) * input_group_stride + (m - 1) * input_row_stride + k;
+    if (input_span < 1 || input_span > (int64_t{ 1 } << 30) ||
+        static_cast<size_t>(input_span) * sizeof(float) > input->byte_count) {
+        return decline("input-span", input);
     }
     if (!packed_3d(*output, n, m, gi, sizeof(float))) {
         return decline("output-not-packed", output);
@@ -135,6 +148,8 @@ static bool match_grouped_mul_mat_dispatch(const DispatchMatchContext & context,
     dispatch.kernel.integer_parameters.emplace("group_divisor", group_divisor);
     dispatch.kernel.integer_parameters.emplace("weight_row_stride", weight_row_stride);
     dispatch.kernel.integer_parameters.emplace("weight_group_stride", weight_group_stride);
+    dispatch.kernel.integer_parameters.emplace("input_row_stride", input_row_stride);
+    dispatch.kernel.integer_parameters.emplace("input_group_stride", input_group_stride);
     dispatch.bindings.push_back({ weight->id, 0, weight->byte_count });
     dispatch.bindings.push_back({ input->id, 0, input->byte_count });
     dispatch.bindings.push_back({ output->id, 0, output->byte_count });
