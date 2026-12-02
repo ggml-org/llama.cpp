@@ -154,7 +154,7 @@ bool ggml_openvino_npu_l0_host_tensors_enabled();
 // On by default: build the static prefill mask directly in the input tensor; GGML_OPENVINO_NPU_FAST_MASK=0 turns it off.
 bool ggml_openvino_npu_fast_mask_enabled();
 
-// NPU-only opt-in performance toggles (all default off). Centralized here so each
+// NPU-only performance toggles (defaults vary). Centralized here so each
 // env-var name lives in one place; see docs/backend/OPENVINO.md for semantics.
 bool ggml_openvino_npu_hfa_prefill_enabled();
 bool ggml_openvino_npu_decode_unfold_enabled();
