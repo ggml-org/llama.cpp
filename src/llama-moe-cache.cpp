@@ -1,5 +1,6 @@
 #include "llama-moe-cache.h"
 
+#include "llama-ext.h"
 #include "llama-graph.h"
 #include "llama-impl.h"
 #include "llama-memory.h"
@@ -458,6 +459,7 @@ struct llama_moe_cache::impl {
 
     uint32_t borrow_n_tokens = 0; // the graphs of ubatches up to this size keep the banks
     const borrow_input * borrow_build = nullptr; // the banks of the graph being built
+    bool borrow_warned = false; // the banks moved between small ubatches
 
     int32_t n_layer_main = 0; // without the nextn layers
 
@@ -1062,10 +1064,14 @@ struct llama_moe_cache::impl {
     std::vector<ggml_backend_t> borrow_backends() const {
         std::vector<ggml_backend_t> res;
         for (size_t id = 0; id < devices.size(); ++id) {
-            const bool cached = std::any_of(groups.begin(), groups.end(), [&](const group & g) { return g.id == (int32_t) id && g.n_slots > 0; });
-            if (cached && ggml_backend_buft_get_max_size(devices[id].buft) == SIZE_MAX) {
-                res.push_back(devices[id].backend);
+            if (std::none_of(groups.begin(), groups.end(), [&](const group & g) { return g.id == (int32_t) id && g.n_slots > 0; })) {
+                continue;
             }
+            if (ggml_backend_buft_get_max_size(devices[id].buft) != SIZE_MAX) {
+                LLAMA_LOG_INFO("%s: %s: the compute buffer has a size limit, the MoE cache does not use it\n", __func__, ggml_backend_buft_name(devices[id].buft));
+                continue;
+            }
+            res.push_back(devices[id].backend);
         }
         return res;
     }
@@ -1286,6 +1292,8 @@ struct llama_moe_cache::impl {
             if (first->buffer == b.buf && first->data == b.data && ggml_backend_buffer_get_size(first->buffer) == b.buf_size) {
                 continue;
             }
+            // no large graph ran since the last small one, yet the banks moved or the buffer was reallocated
+            const bool moved = b.buf != nullptr;
 
             // the previous graph may still be writing there
             ggml_backend_synchronize(devices[id].backend);
@@ -1307,8 +1315,13 @@ struct llama_moe_cache::impl {
             b.buf_size = ggml_backend_buffer_get_size(first->buffer);
             devices[id].n_fill++;
 
-            LLAMA_LOG_DEBUG("%s: %s: filling the banks of %zu layers at offset %zu\n", __func__, ggml_backend_buft_name(devices[id].buft),
-                g.layers.size(), (size_t) ((const char *) first->data - (const char *) ggml_backend_buffer_get_base(first->buffer)));
+            const size_t offset = (const char *) first->data - (const char *) ggml_backend_buffer_get_base(first->buffer);
+            LLAMA_LOG_DEBUG("%s: %s: filling the banks of %zu layers at offset %zu\n", __func__, ggml_backend_buft_name(devices[id].buft), g.layers.size(), offset);
+            if (moved && !borrow_warned) {
+                LLAMA_LOG_WARN("%s: %s: the MoE cache banks moved in the compute buffer between small ubatches (now at offset %zu), they may be filled again at every step\n",
+                    __func__, ggml_backend_buft_name(devices[id].buft), offset);
+                borrow_warned = true;
+            }
         }
     }
 
@@ -1465,6 +1478,22 @@ void llama_moe_cache::borrow_invalidate() {
 
 void llama_moe_cache::build_borrow(const llm_graph_context & g, bool decoder) const {
     pimpl->build_borrow(g, decoder);
+}
+
+llama_moe_cache_borrow_info llama_moe_cache::borrow_info(ggml_backend_dev_t dev) const {
+    llama_moe_cache_borrow_info res = {};
+    res.n_tokens = pimpl->borrow_n_tokens;
+    for (const auto & d : pimpl->devices) {
+        if (ggml_backend_get_device(d.backend) != dev) {
+            continue;
+        }
+        if (d.borrow.ig >= 0) {
+            res.n_layers = (int32_t) pimpl->groups[d.borrow.ig].layers.size();
+            res.n_slots  = pimpl->groups[d.borrow.ig].n_slots;
+        }
+        res.n_fill = d.n_fill;
+    }
+    return res;
 }
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown() const {

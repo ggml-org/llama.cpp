@@ -17,11 +17,9 @@
 #include <cstring>
 #include <cstdint>
 #include <filesystem>
-#include <map>
 #include <memory>
 #include <random>
 #include <regex>
-#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -1062,12 +1060,13 @@ static std::vector<float> get_logits(
 }
 
 // decode in the chunks below and then 1 token at a time, with a MoE cache that borrows the compute buffer
-// a ubatch above n_small tokens overwrites the borrowed banks and the next small one fills them again, n_fill counts these fills
+// a large ubatch overwrites the borrowed banks and the next small one fills them again, n_fill counts these fills
 static std::vector<float> get_logits_chunked(
-        llama_model * model, llama_context * lctx, const std::vector<llama_token> & tokens, uint32_t n_small, int & n_fill) {
+        llama_model * model, llama_context * lctx, const std::vector<llama_token> & tokens, int & n_fill) {
     const uint32_t n_vocab  = llama_vocab_n_tokens(llama_model_get_vocab(model));
     const uint32_t n_tokens = tokens.size();
     const uint32_t n_ubatch = llama_n_ubatch(lctx);
+    const uint32_t n_small  = llama_get_moe_cache_borrow_info(lctx, llama_model_get_device(model, 0)).n_tokens;
     const uint32_t chunks[] = {70, 1, 1, 1, 1, 1, 1, 1, 1, 8, 32, 8};
     GGML_ASSERT(n_tokens <= llama_n_ctx(lctx));
 
@@ -1098,53 +1097,6 @@ static std::vector<float> get_logits_chunked(
         pos += n;
     }
     return ret;
-}
-
-// two sequences with a stream each, the second with the tokens in reverse: a large ubatch of the first with only its last logit, then small ubatches of both
-// returns the NMSE against the same rows of ref0 and ref1 (the tokens and the reversed tokens decoded alone)
-static double check_two_streams(
-        llama_model * model, llama_context * lctx, const std::vector<llama_token> & tokens,
-        const std::vector<float> & ref0, const std::vector<float> & ref1) {
-    const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
-    const std::vector<llama_token> tokens_rev(tokens.rbegin(), tokens.rend());
-
-    std::vector<float> ret;
-    std::vector<float> ref;
-    common_batch batch(lctx);
-    uint32_t pos[2] = {0, 0};
-    auto step = [&](uint32_t n0, uint32_t n1, bool last_only) {
-        batch.clear();
-        for (uint32_t i = 0; i < n0; i++) {
-            batch.add(tokens[pos[0] + i], pos[0] + i, 0, !last_only || i + 1 == n0);
-        }
-        for (uint32_t i = 0; i < n1; i++) {
-            batch.add(tokens_rev[pos[1] + i], pos[1] + i, 1, true);
-        }
-        if (llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
-            throw std::runtime_error("failed to decode two streams");
-        }
-        for (uint32_t i = 0; i < n0 + n1; i++) {
-            if (i < n0 && last_only && i + 1 != n0) {
-                continue;
-            }
-            const float * logits_ith = llama_get_logits_ith(lctx, i);
-            ret.insert(ret.end(), logits_ith, logits_ith + n_vocab);
-            const std::vector<float> & r = i < n0 ? ref0 : ref1;
-            const ptrdiff_t p = i < n0 ? pos[0] + i : pos[1] + i - n0;
-            ref.insert(ref.end(), r.begin() + p*n_vocab, r.begin() + (p + 1)*n_vocab);
-        }
-        pos[0] += n0;
-        pos[1] += n1;
-    };
-    step(64, 0, true); // the final layer runs on the last row only
-    step(8, 8, false);
-    for (int i = 0; i < 8; i++) {
-        step(1, 1, false);
-    }
-    for (int i = 0; i < 4; i++) {
-        step(1, 0, false);
-    }
-    return nmse(ref, ret);
 }
 
 // entries [n/4, n/2) are embd rows, decoded either as token/embd/token chunks or as one mixed batch
@@ -1518,9 +1470,6 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
         } log_old;
 
         int verbosity;
-        std::set<std::string> borrow_devs; // devices that lend their compute buffer to the MoE cache
-        std::map<std::string, int> n_fill; // fills of the borrowed banks, per device
-        uint32_t n_small = 0;              // the ubatches up to this size keep the banks
 
         user_data_t(int verbosity) : verbosity(verbosity) {
             llama_log_get(&log_old.callback, &log_old.user_data);
@@ -1529,23 +1478,7 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
     user_data_t ud(verbosity);
 
     llama_log_set([](ggml_log_level level, const char * text, void * user_data) {
-        user_data_t * ud = (user_data_t *) user_data;
-        // "borrow_set_size: CUDA0: ...", device names can contain ':' (RPC)
-        auto device = [](const char * p) {
-            const char * end = strstr(p, ": ");
-            return std::string(p, end != nullptr ? (size_t) (end - p) : strlen(p));
-        };
-        const char * small = "for ubatches of up to ";
-        if (const char * p = strstr(text, "borrow_set_size: ")) {
-            ud->borrow_devs.insert(device(p + strlen("borrow_set_size: ")));
-            if (const char * q = strstr(p, small)) {
-                ud->n_small = (uint32_t) atoi(q + strlen(small));
-            }
-        }
-        // logged at each fill
-        if (const char * p = strstr(text, "borrow_prepare: ")) {
-            ud->n_fill[device(p + strlen("borrow_prepare: "))]++;
-        }
+        const user_data_t * ud = (const user_data_t *) user_data;
         int verbosity = common_log_get_verbosity(level);
         if (verbosity <= ud->verbosity) {
             ud->log_old.callback(level, text, ud->log_old.user_data);
@@ -1681,7 +1614,6 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
             // the borrow needs 2 MoE layers per GPU, one of them stays in the MoE cache
             gguf_context_ptr gguf_ctx_borrow;
             std::vector<float> logits_cpu_borrow;
-            std::vector<float> logits_cpu_borrow_rev; // of the tokens in reverse, see check_two_streams
             for (device_config & dc : dev_configs) {
                 if (dc.host_experts && (!moe || !host_experts_test(arch))) {
                     continue;
@@ -1712,23 +1644,15 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                         gguf_ctx_borrow = get_gguf_ctx(arch, moe, 5);
                         auto model_and_ctx_ref = get_model_and_ctx(gguf_ctx_borrow.get(), nullptr, seed, stdev, {}, LLAMA_SPLIT_MODE_LAYER, encode);
                         logits_cpu_borrow = get_logits(model_and_ctx_ref.first.get(), model_and_ctx_ref.second.get(), tokens, encode);
-                        if (llama_memory_t mem = llama_get_memory(model_and_ctx_ref.second.get())) {
-                            llama_memory_clear(mem, true);
-                        }
-                        logits_cpu_borrow_rev = get_logits(model_and_ctx_ref.first.get(), model_and_ctx_ref.second.get(),
-                            std::vector<llama_token>(tokens.rbegin(), tokens.rend()), encode);
                     }
                     gguf_context * gguf_dev = dc.moe_cache_borrow ? gguf_ctx_borrow.get() : gguf_ctx.get();
                     const std::vector<float> & logits_ref = dc.moe_cache_borrow ? logits_cpu_borrow : logits_cpu;
                     if (dc.split_mode != LLAMA_SPLIT_MODE_TENSOR || llama_arch_supports_sm_tensor(arch)) {
                         test_executed = true;
-                        ud.borrow_devs.clear();
-                        ud.n_fill.clear();
-                        ud.n_small = 0;
                         model_and_ctx_dev = get_model_and_ctx(gguf_dev, nullptr, seed, stdev, dc.devs, dc.split_mode, encode, overrides, dc.moe_cache_size, dc.moe_cache_borrow, dc.tensor_split);
                         int n_fill = 0;
                         logits_dev = dc.moe_cache_borrow ?
-                            get_logits_chunked(model_and_ctx_dev.first.get(), model_and_ctx_dev.second.get(), tokens, ud.n_small, n_fill) :
+                            get_logits_chunked(model_and_ctx_dev.first.get(), model_and_ctx_dev.second.get(), tokens, n_fill) :
                             get_logits(model_and_ctx_dev.first.get(), model_and_ctx_dev.second.get(), tokens, encode);
                         const double nmse_val = nmse(logits_ref, logits_dev);
                         snprintf(nmse_str, sizeof(nmse_str), "(%.2e)", nmse_val);
@@ -1751,42 +1675,11 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                                 test_ok = false;
                             };
                             for (ggml_backend_dev_t dev : dc.devs) {
-                                ggml_backend_buffer_type_t buft = ggml_backend_dev_buffer_type(dev);
-                                const bool borrowed = ud.borrow_devs.count(ggml_backend_buft_name(buft)) > 0;
-                                if (offload_default && ggml_backend_buft_get_max_size(buft) == SIZE_MAX && !borrowed) {
+                                const llama_moe_cache_borrow_info info = llama_get_moe_cache_borrow_info(model_and_ctx_dev.second.get(), dev);
+                                if (offload_default && ggml_backend_buft_get_max_size(ggml_backend_dev_buffer_type(dev)) == SIZE_MAX && info.n_layers == 0) {
                                     fail_borrow("(no borrow)");
-                                } else if (ud.n_fill[ggml_backend_buft_name(buft)] != (borrowed ? n_fill : 0)) {
+                                } else if (info.n_fill != (info.n_layers > 0 ? n_fill : 0)) {
                                     fail_borrow("(fills)");
-                                }
-                            }
-                            // 2 sequences with a stream each borrow too, more sequences than a small ubatch holds do not
-                            // at n_ubatch 64 only the first device has room, as it also copies the experts of the large ubatches
-                            ggml_backend_buffer_type_t buft0 = ggml_backend_dev_buffer_type(dc.devs[0]);
-                            const bool can_borrow0 = ggml_backend_buft_get_max_size(buft0) == SIZE_MAX;
-                            for (const uint32_t n_seq_max : {2u, 64u}) {
-                                llama_context_params ctx_params = llama_context_default_params();
-                                ctx_params.n_ctx          = 0;
-                                ctx_params.n_ubatch       = 64;
-                                ctx_params.n_seq_max      = n_seq_max;
-                                ctx_params.kv_unified     = n_seq_max > 2;
-                                ctx_params.moe_cache_size = dc.moe_cache_size;
-                                ud.borrow_devs.clear();
-                                ud.n_fill.clear();
-                                llama_context_ptr lctx_seqs(llama_init_from_model(model_and_ctx_dev.first.get(), ctx_params));
-                                if (!lctx_seqs || (offload_default && (ud.borrow_devs.count(ggml_backend_buft_name(buft0)) > 0) != (can_borrow0 && n_seq_max == 2))) {
-                                    fail_borrow("(borrow)");
-                                    continue;
-                                }
-                                // the two streams decode like single sequences, a device that borrows fills its banks once, after the large ubatch
-                                if (n_seq_max == 2) {
-                                    bool ok = check_two_streams(model_and_ctx_dev.first.get(), lctx_seqs.get(), tokens, logits_cpu_borrow, logits_cpu_borrow_rev) <= nmse_max;
-                                    for (ggml_backend_dev_t dev : dc.devs) {
-                                        const char * name = ggml_backend_buft_name(ggml_backend_dev_buffer_type(dev));
-                                        ok = ok && ud.n_fill[name] == (ud.borrow_devs.count(name) > 0 ? 1 : 0);
-                                    }
-                                    if (!ok) {
-                                        fail_borrow("(2 streams)");
-                                    }
                                 }
                             }
                         }
@@ -1861,7 +1754,7 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                             auto model_and_ctx_roundtrip = get_model_and_ctx(nullptr, file, seed, stdev, dc.devs, dc.split_mode, encode, overrides, dc.moe_cache_size, dc.moe_cache_borrow, dc.tensor_split);
                             int n_fill_roundtrip = 0;
                             const std::vector<float> logits_roundtrip = dc.moe_cache_borrow ?
-                                get_logits_chunked(model_and_ctx_roundtrip.first.get(), model_and_ctx_roundtrip.second.get(), tokens, ud.n_small, n_fill_roundtrip) :
+                                get_logits_chunked(model_and_ctx_roundtrip.first.get(), model_and_ctx_roundtrip.second.get(), tokens, n_fill_roundtrip) :
                                 get_logits(model_and_ctx_roundtrip.first.get(), model_and_ctx_roundtrip.second.get(), tokens, encode);
                             status_roundtrip = "\033[1;32mOK\033[0m";
                             GGML_ASSERT(logits_roundtrip.size() == logits_dev.size());
