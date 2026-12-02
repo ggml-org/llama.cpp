@@ -2148,19 +2148,13 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         if (device->vendor_id == VK_VENDOR_ID_INTEL && device->coopmat_support) {
             // Xe1/Xe2/Xe3 with coopmat enabled - warptile performance tuning
             l_warptile = { 512, 128, 128, 16, mm_warp_8, 32, 2, tm_l, tn_l, tk_l, mm_warp_8 };
-            if (device->architecture == INTEL_XE1 && !device->uma) {
-                // 16x16 per subgroup at SIMD8, larger tiles spill registers
-                l_warptile      = { 128, 64, 64, 16, 16, 16, 1, tm_l, tn_l, tk_l, 8 };
-                l_warptile_mmq  = { 128, 64, 64, 32, 16, 16, 1, tm_l, tn_l, tk_l, 8 };
+            if (device->architecture == INTEL_XE1) {
+                // 16x16 per subgroup at SIMD8, larger blocks spill registers.
+                // The large tile would be the same as the medium one, so it is disabled below.
+                s_warptile      = {  32, 32, 32, 16, 16, 16, 1, tm_s, tn_s, tk_s, 8 };
+                s_warptile_mmq  = {  32, 32, 32, 32, 16, 16, 1, tm_s, tn_s, tk_s, 8 };
                 m_warptile      = { 128, 64, 64, 16, 16, 16, 1, tm_m, tn_m, tk_m, 8 };
                 m_warptile_mmq  = { 128, 64, 64, 32, 16, 16, 1, tm_m, tn_m, tk_m, 8 };
-                l_wg_denoms     = { 64, 64, 1 };
-                l_mmq_wg_denoms = { 64, 64, 1 };
-                l_align         = 32;
-            } else if (device->architecture == INTEL_XE1) {
-                l_warptile_mmq  = { 512, 256, 128, 32, 32, 32, 2, tm_l, tn_l, tk_l, 16 };
-                l_mmq_wg_denoms = { 256, 128, 1 };
-                l_align         = 32;  //set as BK
             } else {
                 l_warptile_mmq  = { 512, 128, 256, 32, 32, 32, 2, tm_l, tn_l, tk_l, 16 };
                 l_mmq_wg_denoms = { 128, 256, 1 };
@@ -2171,8 +2165,20 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         const bool use_cm1_int = device->coopmat_int_support &&
                                  (device->architecture == AMD_RDNA3 || device->architecture == AMD_RDNA4);
 
+        const bool intel_xe1_cm = device->vendor_id == VK_VENDOR_ID_INTEL && device->coopmat_support &&
+                                  device->architecture == INTEL_XE1;
+
         for (uint32_t i = 0; i < GGML_TYPE_COUNT; ++i) {
             ggml_type t = (ggml_type)i;
+
+            if (intel_xe1_cm) {
+                // Xe1 coopmat uses the s and m tiles only, for both coopmat and int8 dot product
+                device->mul_mat_l[i]        = false;
+                device->mul_mat_id_l[i]     = false;
+                device->mul_mat_l_int[i]    = false;
+                device->mul_mat_id_l_int[i] = false;
+            }
+
             // Disable medium and large matrix multiplication if not enough shared memory is available
             // Check mmq warptiles as the largest configuration
             // Throw an error if not enough for any matrix multiplication is available
@@ -2245,16 +2251,6 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                 device->mul_mat_id_l_int[i] = false;
             } else if (!int_shmem_support(l_intid, true)) {
                 device->mul_mat_id_l_int[i] = false;
-            }
-        }
-
-        if (device->vendor_id == VK_VENDOR_ID_INTEL && device->coopmat_support &&
-            device->architecture == INTEL_XE1 && !device->uma) {
-            // The 32x32 coopmat tile is much slower than the medium one for mul_mat_id here
-            for (uint32_t i = 0; i < GGML_TYPE_COUNT; ++i) {
-                if (device->mul_mat_id_m[i]) {
-                    device->mul_mat_id_s[i] = false;
-                }
             }
         }
     }
@@ -2838,9 +2834,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         const bool cm1_pin = device->vendor_id == VK_VENDOR_ID_INTEL;
 
         // Intel coopmat1 uses a dedicated large-tile config for quant matmul_id.
-        // Not on Xe1 dGPU, where 32x32 per subgroup spills registers; it keeps the 16x16 l tile from tc_mmq.
         std::vector<vk_tile_config> tc_mmq_id = tc_mmq;
-        if (cm1_pin && !(device->architecture == INTEL_XE1 && !device->uma)) {
+        if (cm1_pin) {
             tc_mmq_id[2] = { { 512, 128, 128, 32, 32, 32, 2, device->coopmat_m, device->coopmat_n, device->coopmat_k, 32 }, { 128, 128, 1 }, 32 };
         }
 
@@ -3026,12 +3021,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             if (!rdna4) { cm1_create_mmq({GGML_TYPE_NVFP4, GGML_TYPE_Q8_1, true, false}, tc_mmq_cm1_int_k, "matmul_id_subgroup_nvfp4_q8_1",  matmul_id_subgroup_nvfp4_q8_1_cm1_len,  matmul_id_subgroup_nvfp4_q8_1_cm1_data,  sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count); }
         }
 #if defined(GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT)
-        if (device->vendor_id == VK_VENDOR_ID_INTEL && device->architecture == INTEL_XE1 && !device->uma && device->integer_dot_product) {
-            // int8 dot product beats coopmat for quants here, use it on s/m tiles as without coopmat
-            for (uint32_t i = 0; i < GGML_TYPE_COUNT; ++i) {
-                device->mul_mat_l_int[i] = false;
-                device->mul_mat_id_l_int[i] = false;
-            }
+        if (device->vendor_id == VK_VENDOR_ID_INTEL && device->architecture == INTEL_XE1 && device->integer_dot_product) {
+            // int8 dot product beats coopmat for quants on Xe1, use it as without coopmat
             create_mmq_int();
             if (device->subgroup_ballot && device->subgroup_require_full_support && subgroup_min_size_16) {
                 create_mmqid_int();
@@ -17622,11 +17613,6 @@ bool ggml_vk_device_is_supported(const vk::PhysicalDevice & vkdev) {
 
 bool ggml_vk_khr_cooperative_matrix_support(const vk::PhysicalDeviceProperties& props, const vk::PhysicalDeviceDriverProperties& driver_props, vk_device_architecture arch) {
     switch (props.vendorID) {
-    case VK_VENDOR_ID_INTEL:
-        // Xe2/Xe3, integrated Xe on Windows, and Alchemist dGPU on Mesa
-        return (arch == vk_device_architecture::INTEL_XE2) ||
-            (arch == vk_device_architecture::INTEL_XE1 && props.deviceType == vk::PhysicalDeviceType::eIntegratedGpu && driver_props.driverID == vk::DriverId::eIntelProprietaryWindows) ||
-            (arch == vk_device_architecture::INTEL_XE1 && props.deviceType == vk::PhysicalDeviceType::eDiscreteGpu && driver_props.driverID == vk::DriverId::eIntelOpenSourceMESA);
     case VK_VENDOR_ID_AMD:
         if (driver_props.driverID == vk::DriverId::eAmdProprietary || driver_props.driverID == vk::DriverId::eAmdOpenSource) {
             // Workaround for AMD proprietary driver reporting support on all GPUs
