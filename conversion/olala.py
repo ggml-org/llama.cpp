@@ -63,6 +63,10 @@ class OlalaModel(TextModel):
     }
 
     _IN_PROJ = ("mixer.in_proj.weight", "mixer.in_proj_dyn.weight")
+    # mini 7A1B: layer -> (log2 a, log2 t), measured so the inputs of ffn_down_exps and ffn_latent_up stay ~10x under
+    # the F16 block sum of the Q8 activation blocks. relu^2(a*x) = a^2*relu^2(x): ffn_up_exps *= a,
+    # ffn_down_exps *= t/a^2 and ffn_latent_up *= 1/t give the same output, and powers of two scale BF16 exactly
+    _EXPERT_FOLD = {0: (-6, -15), 1: (-5, -12), 3: (-1, -2), 5: (-3, -10), 19: (-2, -8)}
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -120,11 +124,8 @@ class OlalaModel(TextModel):
                 (gguf.MODEL_TENSOR.SSM_MIMO_Z,   ""),
                 (gguf.MODEL_TENSOR.SSM_MIMO_OUT, ""))):
             return gguf.GGMLQuantizationType.F32
-        # their inputs overflow F16 and the F16 scales of the Q8 activation blocks
-        if any(self.match_model_tensor_name(new_name, key, bid) for key in (
-                gguf.MODEL_TENSOR.SSM_OUT,
-                gguf.MODEL_TENSOR.FFN_DOWN_EXP,
-                gguf.MODEL_TENSOR.MOE_LATENT_UP)):
+        # weights scaled up by the expert fold below, and an input past the F16 range
+        if self.match_model_tensor_name(new_name, gguf.MODEL_TENSOR.MOE_LATENT_UP, bid):
             return gguf.GGMLQuantizationType.F32 if self.ftype == gguf.LlamaFileType.ALL_F32 else gguf.GGMLQuantizationType.BF16
         return super().tensor_force_quant(name, new_name, bid, n_dims)
 
@@ -155,6 +156,12 @@ class OlalaModel(TextModel):
                 name = f"model.layers.{bid}.{self._RENAME[local]}"
 
         new_name = self.map_tensor_name(name)
+
+        if self.block_count == 36 and bid in self._EXPERT_FOLD:
+            la, lt = self._EXPERT_FOLD[bid]
+            for key, e in ((gguf.MODEL_TENSOR.FFN_UP_EXP, la), (gguf.MODEL_TENSOR.FFN_DOWN_EXP, lt - 2 * la), (gguf.MODEL_TENSOR.MOE_LATENT_UP, -lt)):
+                if self.match_model_tensor_name(new_name, key, bid):
+                    data_torch = data_torch * 2.0 ** e
 
         if any(self.match_model_tensor_name(new_name, key, bid) for key in (
                 gguf.MODEL_TENSOR.SSM_B_NORM,
