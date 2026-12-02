@@ -35,6 +35,9 @@ namespace {
 static constexpr KernelCatalogRef kSoftmaxMaskSinkRowsF32Kernel =
     GGML_HRX_KERNEL_REF("loom_libs", "ggml_softmax_mask_rows_sink_f32");
 
+// The row count past which one lane per row loses to the CPU (see the measurement in the matcher).
+static constexpr int64_t kSoftmaxMaskSinkDecodeRows = 8;
+
 bool match_softmax_mask_sink_rows_f32(const DispatchMatchContext & context, DispatchMatch & dispatch_match) {
     const GraphNode * node = context.root_node;
     if (node == nullptr || node->inputs.size() != 3) {
@@ -59,6 +62,13 @@ bool match_softmax_mask_sink_rows_f32(const DispatchMatchContext & context, Disp
     const int64_t heads   = input->ne[2] * input->ne[3];
     const int64_t rows    = q_rows * heads;
     if (cols < 1 || cols > 65535 || rows < 1 || rows > 16777215 || q_rows < 1) {
+        return false;
+    }
+    // Decode-shaped only. Three scalar passes per row, one lane per row: fine for a decode step (q_rows = 1,
+    // 24 heads) and slower than the CPU for a prefill batch. Measured on Inkling-2-Mini (UD-Q4_K_XL, -fa 0):
+    // with the grouped matmuls already gated off prefill, pp512 was 56.44 +/- 9.67 against the parent's
+    // 70.79 +/- 0.83, and tg32 gained (8.67 vs 7.18), so the remaining prefill cost is this kernel (engine#3709).
+    if (q_rows > kSoftmaxMaskSinkDecodeRows) {
         return false;
     }
     // one sink per head, packed: the kernel indexes it by row / q_rows
