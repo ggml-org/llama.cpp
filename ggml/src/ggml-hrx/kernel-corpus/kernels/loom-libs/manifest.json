@@ -859,6 +859,9 @@
   },
   {
    "path": "ops/softmax_mask_rows_f32.loom"
+  },
+  {
+   "path": "ops/softmax_mask_rows_sink_f32.loom"
   }
  ],
  "exports": [
