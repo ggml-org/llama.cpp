@@ -98,7 +98,7 @@ def main() -> None:
         held[path] = tokenize(args.tokenize, args.model, [d for d, h in zip(docs, is_held) if h])
         counts.update(train)
         n_docs += len(docs) - sum(is_held)
-        print(f"{path}: {len(docs) - sum(is_held)} documents, {len(train)} tokens, {sum(is_held)} documents held out")
+        print(f"{path}: {len(docs) - sum(is_held)} documents, {len(train)} tokens, {sum(is_held)} documents held out")  # noqa: NP100
 
     keep = set(range(min(args.id_floor, n_vocab)))
     keep.update(i for i, t in enumerate(types) if t in KEEP_TYPES)
@@ -119,11 +119,11 @@ def main() -> None:
     with open(args.output, "w") as f:
         json.dump(ids, f)
 
-    print(f"wrote {len(ids)} of {n_vocab} ids to {args.output}: {n_fixed} control/user-defined/floor, {n_counted} by frequency "
+    print(f"wrote {len(ids)} of {n_vocab} ids to {args.output}: {n_fixed} control/user-defined/floor, {n_counted} by frequency "  # noqa: NP100
           f"({len(counts)} distinct ids in {sum(counts.values())} tokens of {n_docs} documents), {len(ids) - n_fixed - n_counted} lowest unused")
     for path, toks in held.items():
         if toks:
-            print(f"held-out coverage of {path}: {100 * sum(t in keep for t in toks) / len(toks):.2f}% of {len(toks)} tokens")
+            print(f"held-out coverage of {path}: {100 * sum(t in keep for t in toks) / len(toks):.2f}% of {len(toks)} tokens")  # noqa: NP100
 
 
 if __name__ == "__main__":

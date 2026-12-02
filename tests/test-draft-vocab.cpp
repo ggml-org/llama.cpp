@@ -3,6 +3,7 @@
 #include "ggml-backend.h"
 #include "gguf.h"
 #include "llama.h"
+#include "llama-cpp.h"
 
 #include <cmath>
 #include <cstdio>
@@ -84,19 +85,20 @@ static int run(llama_model * model, const char * name, const std::vector<llama_t
 
     llama_pos pos = 0;
     for (const auto & outputs : steps) {
-        llama_batch batch = llama_batch_init((int32_t) outputs.size(), 0, 1);
+        llama_batch_ext_ptr batch_full(llama_batch_ext_init(ctx_full));
+        llama_batch_ext_ptr batch_list(llama_batch_ext_init(ctx_list));
         for (size_t i = 0; i < outputs.size(); ++i) {
-            batch.token   [i]    = (llama_token) ((7919*pos + 13) % n_vocab);
-            batch.pos     [i]    = pos++;
-            batch.n_seq_id[i]    = 1;
-            batch.seq_id  [i][0] = 0;
-            batch.logits  [i]    = outputs[i];
+            for (llama_batch_ext * batch : { batch_full.get(), batch_list.get() }) {
+                const int32_t idx = llama_batch_ext_add_token(batch, 0, (llama_token) ((7919*pos + 13) % n_vocab));
+                llama_batch_ext_set_pos(batch, idx, &pos);
+                llama_batch_ext_set_output_logits(batch, idx, outputs[i]);
+            }
+            pos++;
         }
-        batch.n_tokens = (int32_t) outputs.size();
 
-        if (llama_decode(ctx_full, batch) != 0 || llama_decode(ctx_list, batch) != 0) {
+        if (llama_process(ctx_full, LLAMA_PROCESS_TYPE_DECODE, batch_full.get()) != 0 ||
+            llama_process(ctx_list, LLAMA_PROCESS_TYPE_DECODE, batch_list.get()) != 0) {
             fprintf(stderr, "%s: %s: decode failed\n", __func__, name);
-            llama_batch_free(batch);
             return n_fail + 1;
         }
 
@@ -117,8 +119,6 @@ static int run(llama_model * model, const char * name, const std::vector<llama_t
                 }
             }
         }
-
-        llama_batch_free(batch);
     }
 
     llama_free(ctx_list);
