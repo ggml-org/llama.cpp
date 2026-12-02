@@ -641,6 +641,10 @@ static void rms_norm_f32_dispatch(
     }
 
     const int n4 = ncols / 4;
+    if (do_quantize && (vec ? n4 > 512 : ncols >= 1024)) {
+        RMS_NORM_LAUNCH(256, 1, false);
+        return;
+    }
     if (vec) {
         if (n4 <= 32) {
             RMS_NORM_LAUNCH(32,   1, true);

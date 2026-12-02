@@ -161,25 +161,6 @@ static int ggml_cuda_mmq_get_J_best(
     return J_best;
 }
 
-static size_t ggml_cuda_mmq_src1_padding(int tile_cols, int nthreads) {
-    // A tile can read up to tile_cols - 1 extra columns.
-    const size_t load_chunk = nthreads * sizeof(int);
-    return ((tile_cols * sizeof(block_q8_1_mmq) + load_chunk - 1) / load_chunk) * load_chunk;
-}
-
-static size_t ggml_cuda_mmq_src1_size(
-        int64_t row_size, int64_t nrows, size_t block_size, size_t block_elements, size_t padding) {
-    return nrows * (row_size / block_elements) * block_size + padding;
-}
-
-static int64_t ggml_cuda_mmq_ncols_opt(const ggml_tensor * weights, const ggml_tensor * src1, const ggml_tensor * ids) {
-    if (!ids) {
-        return src1->ne[1];
-    }
-    // Each expert sees this many of the compact rows on average.
-    return (src1->ne[2] * ids->ne[0] + weights->ne[2] - 1) / weights->ne[2];
-}
-
 size_t ggml_cuda_mmq_scratch_size(const ggml_tensor * dst, int device, bool rms_norm) {
     const ggml_tensor * weights = dst->src[0];
     const ggml_tensor * src1    = dst->src[1];
@@ -205,26 +186,31 @@ size_t ggml_cuda_mmq_scratch_size(const ggml_tensor * dst, int device, bool rms_
         return 0;
     }
 
+    // Each expert sees this many of the compact rows on average.
+    const int64_t ncols_opt = ids ? (packed_rows + weights->ne[2] - 1) / weights->ne[2] : src1->ne[1];
     int nthreads = 0;
     const int tile_cols = ggml_cuda_mmq_get_J_best(
-            weights->type, ggml_cuda_mmq_ncols_opt(weights, src1, ids),
+            weights->type, ncols_opt,
             ggml_cuda_mmq_needs_fallback(weights->ne[1]), dev.cc, dev.smpbo, prec, &nthreads);
     if (!tile_cols) {
         return 0;
     }
 
     const int64_t row_size = GGML_PAD(src1->ne[0], MATRIX_ROW_PADDING);
-    const size_t padding = ggml_cuda_mmq_src1_padding(tile_cols, nthreads);
-    const size_t packed_size = native_fp4 ?
-        ggml_cuda_mmq_src1_size(row_size, packed_rows, sizeof(block_fp4_mmq), QK_FP4_MMQ, padding) :
-        ggml_cuda_mmq_src1_size(row_size, packed_rows, sizeof(block_q8_1_mmq), QK8_1_MMQ, padding);
+    // Match the tile padding used by ggml_cuda_mul_mat_q.
+    const size_t load_chunk = nthreads * sizeof(int);
+    const size_t padding = ((tile_cols * sizeof(block_q8_1_mmq) + load_chunk - 1) / load_chunk) * load_chunk;
+    const size_t packed_row_size = native_fp4 ?
+        (row_size / QK_FP4_MMQ) * sizeof(block_fp4_mmq) :
+        (row_size / QK8_1_MMQ) * sizeof(block_q8_1_mmq);
+    const size_t packed_size = packed_rows * packed_row_size + padding;
 
     if (native_fp4) {
         // The last tile can read activation scales beyond the logical row count.
         return GGML_PAD(packed_size, alignof(float)) + (packed_rows + tile_cols - 1) * sizeof(float);
     }
     if (rms_norm && ids) {
-        const size_t logical_size = ggml_cuda_mmq_src1_size(row_size, logical_rows, sizeof(block_q8_1_mmq), QK8_1_MMQ, 0);
+        const size_t logical_size = logical_rows * packed_row_size;
         return logical_size <= static_cast<size_t>(INT64_MAX) - packed_size ? logical_size + packed_size : 0;
     }
     return packed_size;
@@ -349,18 +335,32 @@ void ggml_cuda_mul_mat_q(
     const size_t y_block_size       = use_native_fp4 ? sizeof(block_fp4_mmq) : sizeof(block_q8_1_mmq);
     const size_t y_values_per_block = use_native_fp4 ? QK_FP4_MMQ            : QK8_1_MMQ;
 
+    int J_best        = 0;
     int nthreads_best = 0;
-    const int J_best = ggml_cuda_mmq_get_J_best(
-            src0->type, ggml_cuda_mmq_ncols_opt(src0, src1, ids), fallback, cc, smpbo, prec_src1, &nthreads_best);
+    {
+        int64_t ncols_opt = ne11;
+        if (ids) {
+            const int64_t n_expert_used = ids->ne[0];
+            ncols_opt = ne12;
+
+            // Each expert only sees ne12*n_expert_used/ne02 tokens on average.
+            ncols_opt = (ne12*n_expert_used + ne02 - 1) / ne02;
+        }
+
+        J_best = ggml_cuda_mmq_get_J_best(src0->type, ncols_opt, fallback, cc, smpbo, prec_src1, &nthreads_best);
+    }
     GGML_ASSERT(J_best > 0);
 
-    const size_t src1_q8_1_padding = ggml_cuda_mmq_src1_padding(J_best, nthreads_best);
+    // A tile of size J can read in at most J - 1 extra columns.
+    // For simplicity, round up the padding of a full tile to a multiple of the number of bytes that nthreads can load in parallel.
+    const size_t src1_load_chunk_size = nthreads_best * sizeof(int);
+    const size_t src1_q8_1_padding = ((J_best * sizeof(block_q8_1_mmq) + src1_load_chunk_size - 1) / src1_load_chunk_size)
+        * src1_load_chunk_size;
 
     if (!ids) {
         const int ntj = (ne1 + J_best - 1) / J_best;
 
-        const size_t nbytes_src1_q8_1 = ggml_cuda_mmq_src1_size(
-                ne10_padded, ne13*ne12*ne11, y_block_size, y_values_per_block, src1_q8_1_padding);
+        const size_t nbytes_src1_q8_1 = ne13*ne12 * ne11*ne10_padded * y_block_size/y_values_per_block + src1_q8_1_padding;
         ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool());
         ggml_cuda_pool_alloc<float> src1_scale(ctx.pool());
 
@@ -445,8 +445,7 @@ void ggml_cuda_mul_mat_q(
         CUDA_CHECK(cudaGetLastError());
     }
 
-    const size_t nbytes_src1_q8_1 = ggml_cuda_mmq_src1_size(
-            ne10_padded, ne_get_rows, y_block_size, y_values_per_block, src1_q8_1_padding);
+    const size_t nbytes_src1_q8_1 = ne12*n_expert_used*ne10_padded * y_block_size/y_values_per_block + src1_q8_1_padding;
     ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool());
     ggml_cuda_pool_alloc<float> src1_scale(ctx.pool());
     const void * src1_packed = nullptr;
@@ -455,8 +454,7 @@ void ggml_cuda_mul_mat_q(
     if (rms_scratch) {
         GGML_ASSERT(!use_native_fp4 && ggml_is_contiguous(src1));
         const int64_t logical_rows = ne11 * ne12;
-        const size_t logical_size = ggml_cuda_mmq_src1_size(
-                ne10_padded, logical_rows, sizeof(block_q8_1_mmq), QK8_1_MMQ, 0);
+        const size_t logical_size = logical_rows * (ne10_padded / QK8_1_MMQ) * sizeof(block_q8_1_mmq);
         GGML_ASSERT(ggml_nbytes(rms_scratch) >= logical_size + nbytes_src1_q8_1);
         auto * compact = reinterpret_cast<int4 *>(static_cast<char *>(rms_scratch->data) + logical_size);
         const int64_t nvec = (nbytes_src1_q8_1 - src1_q8_1_padding) / sizeof(int4);

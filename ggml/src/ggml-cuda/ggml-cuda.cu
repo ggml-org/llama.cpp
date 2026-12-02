@@ -2236,11 +2236,6 @@ static ggml_cuda_mul_mat_path ggml_cuda_mul_mat_q_path(
     return ggml_cuda_mul_mat_path::none;
 }
 
-static bool ggml_cuda_mul_mat_bad_padding_clear(const ggml_tensor * src0) {
-    return ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE
-        && ggml_nbytes(src0) != ggml_backend_buffer_get_alloc_size(src0->buffer, src0) && src0->view_src;
-}
-
 // returns true if a scaled matmul applied its weight scale in-kernel (mmvq/mmq epilogue or cuBLASLt fp8 fold),
 // so the caller can skip the separate ggml_cuda_op_mul_mat_scale pass
 static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
@@ -2263,7 +2258,8 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     // If src0 is a temporary compute buffer it may have some padding that needs to be cleared for mul_mat_vec_q or mul_mat_q.
     // But if src0 is also a view of another tensor then this cannot be done safely because it may overwrite valid tensor data.
     // Therefore, in such cases use cuBLAS.
-    const bool bad_padding_clear = ggml_cuda_mul_mat_bad_padding_clear(src0);
+    const bool bad_padding_clear = ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE
+        && ggml_nbytes(src0) != ggml_backend_buffer_get_alloc_size(src0->buffer, src0) && src0->view_src;
     // MMVQ, MMQ and MMVF (BF16 and FP8 weights) also read a BF16 src1, MMF only an F32 src1
     if (bad_padding_clear || (src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_BF16) || dst->type != GGML_TYPE_F32) {
         ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
@@ -2374,7 +2370,8 @@ static ggml_cuda_mul_mat_path ggml_cuda_scratch_mat_path(const ggml_tensor * dst
             return ggml_cuda_mul_mat_path::none;
         }
     } else if (!ggml_is_matrix(src) || !ggml_is_matrix(weights) || ggml_cuda_op_mul_mat_use_fwht(dst) ||
-            ggml_cuda_mul_mat_bad_padding_clear(weights)) {
+            (ggml_backend_buffer_get_usage(weights->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
+             ggml_nbytes(weights) != ggml_backend_buffer_get_alloc_size(weights->buffer, weights) && weights->view_src)) {
         return ggml_cuda_mul_mat_path::none;
     }
     return ggml_cuda_mul_mat_q_path(weights, src, dst, ids, ggml_cuda_info().devices[device].cc);
