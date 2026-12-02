@@ -126,7 +126,9 @@ class Ernie5_5Model(TextModel):
             ratios += [0] * (n_layer - len(ratios))
             self.gguf_writer.add_nextn_predict_layers(n_layer - hparams["num_hidden_layers"])
             if (targets := hparams.get("dspark_target_layer_ids")) is not None:
-                self.gguf_writer.add_target_layers(targets)
+                # HF ids are post-layer (output_hidden_states), t_layer_inp ids are the input of the
+                # next layer, so shift by one like the V4 DSpark converter does
+                self.gguf_writer.add_target_layers([t + 1 for t in targets])
         self.gguf_writer.add_attention_compress_ratios(ratios)
         self.gguf_writer.add_attention_compress_rope_freq_base(hparams["compress_rope_theta"])
 
