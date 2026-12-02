@@ -334,7 +334,7 @@ void ggml_cuda_op_depth_mix(ggml_backend_cuda_context & ctx, const ggml_tensor *
     GGML_ASSERT(ggml_is_contiguous(dst) && dst->ne[0] == Q && dst->ne[1] == n && dst->ne[2] == T);
     GGML_ASSERT(T <= 65535 && Q <= 65535);
 
-    const int  block_size = 256;
+    const int  block_size = 192;
     const dim3 grid(Q, T, 1);
 
     // 16 byte accesses: n, the row strides and the base addresses must be multiples of 4 floats
