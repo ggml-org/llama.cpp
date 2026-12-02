@@ -171,3 +171,22 @@ def test_server_ctrl_break():
     server.process.send_signal(signal.CTRL_BREAK_EVENT)
     # exit code 0 means a clean shutdown, the default handler would end it with STATUS_CONTROL_C_EXIT
     assert server.process.wait(timeout=60) == 0
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX signal")
+def test_server_sigterm_during_request():
+    global server
+    server.n_slots = 1
+    server.n_ctx = 131072
+    server.n_predict = -1
+    server.start()
+    stream = server.make_stream_request("POST", "/completion", data={
+        "prompt": "Once upon a time",
+        "ignore_eos": True,
+        "stream": True,
+    })
+    next(stream)
+    server.process.send_signal(signal.SIGTERM)
+    # the client keeps the connection open, so the HTTP thread must not wait for a result forever
+    assert server.process.wait(timeout=10) == 0
+    stream.close()

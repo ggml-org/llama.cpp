@@ -223,6 +223,8 @@ export {
 
 // Data URL utilities
 export { createBase64DataUrl } from './data-url';
+export { sleep } from './sleep';
+export { appendTaskOutput, emptyTaskLog } from './background-tasks';
 
 // Header utilities
 export { parseHeadersToArray, serializeHeaders } from './headers';
