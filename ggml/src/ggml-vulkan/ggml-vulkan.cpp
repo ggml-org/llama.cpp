@@ -9516,8 +9516,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     bool xe_fa_use_2phases = false;
     bool xe_fa_supported_platform = vk_dev->xe_fa_support && vk_dev->properties.deviceID != 0xFD80 && vk_dev->properties.deviceID != 0xFD81;
     const bool xe_fa_prefill = neq1 > 8 || neq2 / nev2 > 64;
-    // quantized K/V: prefill runs on the f16 copy made by the dequant pass (decode also uses prealloc_x),
-    // decode dequantizes in the shader
+    // quantized K/V: prefill reads the f16 copy from the dequant pass, decode dequantizes in the shader (it also uses prealloc_x)
     const bool xe_fa_dequant_kv = use_dequant_kv && !kv_raw_strided && xe_fa_prefill;
     auto xe_fa_kv_type_ok = [&](ggml_type t) {
         return t == GGML_TYPE_F16 || (!xe_fa_prefill && (t == GGML_TYPE_Q4_0 || t == GGML_TYPE_Q4_1 ||

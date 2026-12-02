@@ -3,10 +3,9 @@
 // switches on FaTypeK / FaTypeV. After spec-constant specialization the driver
 // folds away every path except the one matching the K/V type for this pipeline.
 //
-// Included by flash_attn.comp, flash_attn_cm1.comp and the Intel decode shaders
-// flash_attn_decode_phase_1/2.comp. Not included by flash_attn_cm2.comp, which has
-// its own buffer_reference-based decode path. IQ4_NL needs DATA_A_IQ4_NL for its
-// shared table; the Intel shaders leave it out and never get IQ4_NL K/V.
+// Included by flash_attn.comp and flash_attn_cm1.comp. Not included by
+// flash_attn_cm2.comp, which has its own buffer_reference-based decode path.
+// Also included by flash_attn_decode_phase_1/2.comp without DATA_A_IQ4_NL; they never get IQ4_NL K/V.
 //
 // We use macros (rather than per-quant decode functions taking a struct) on
 // purpose: the FA shaders don't enable GL_EXT_shader_explicit_arithmetic_types_float16
