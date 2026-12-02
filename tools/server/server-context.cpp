@@ -699,7 +699,7 @@ struct server_slot {
                 prompt_clear();
             }
 
-            // mtmd_helper always re-eval the whole prompt
+            // Shared TTS reference checkpoints are managed by server_context_impl separately from slot prompts.
             if (task->type == SERVER_TASK_TYPE_TTS) {
                 prompt_clear();
             }
@@ -1137,6 +1137,10 @@ private:
     // n_swa for server_prompt::get_reuse(): 0 with a recurrent state, which holds one position only
     int32_t n_swa_reuse;
 
+    // shared TTS reference prefix cache (declared before slots so it outlives all slot helpers)
+    mtmd_helper::gen_audio_cache tts_ref_cache;
+    std::vector<common_adapter_lora_info> tts_ref_cache_lora;
+
     // slots / clients
     std::vector<server_slot> slots;
 
@@ -1169,6 +1173,9 @@ private:
     int64_t t_last_load_progress_ms = 0;
 
     void destroy() {
+        tts_ref_cache.clear();
+        tts_ref_cache_lora.clear();
+
         spec.reset();
         spec_init.reset();
 
@@ -1557,6 +1564,14 @@ private:
             return false;
         }
 
+        if (has_cap_tts()) {
+            tts_ref_cache.init(params_base.tts_reference_cache_bytes);
+            tts_ref_cache_lora = params_base.lora_adapters;
+        } else {
+            tts_ref_cache.reset();
+            tts_ref_cache_lora.clear();
+        }
+
         for (int i = 0; i < params_base.n_parallel; i++) {
             server_slot & slot = slots[i];
 
@@ -1576,6 +1591,7 @@ private:
                     SRV_ERR("%s", "the context cannot run the audio generation of this model\n");
                     return false;
                 }
+                slot.tts.ctx.set_reference_cache(tts_ref_cache.get());
             }
 
             SLT_TRC(slot, "new slot, n_ctx = %d\n", slot.n_ctx);
@@ -2021,7 +2037,7 @@ private:
             if (!slot.tts.is_supported()) {
                 slot.tts.ctx.init(ctx_tgt, slot.mctx);
             }
-            // mtmd_helper always re-eval the whole prompt
+            slot.tts.ctx.set_reference_cache(tts_ref_cache.get());
             slot.prompt_clear();
             task.tts_inp.data.seq_id = slot.id;
             const int32_t ret = slot.tts.ctx.set_input(task.tts_inp.get());
@@ -3355,6 +3371,8 @@ private:
                     const size_t n_erased = slot->prompt.tokens.size();
 
                     slot->prompt_clear();
+                    // Conservatively clear the shared TTS reference cache on manual slot erase.
+                    tts_ref_cache.clear();
 
                     auto res = std::make_unique<server_task_result_slot_erase>();
                     res->id       = task.id;
@@ -3397,6 +3415,8 @@ private:
                     }
                     // TODO @ngxson : make lora_adapters a dedicated member of server_context
                     params_base.lora_adapters = new_loras;
+                    tts_ref_cache.clear();
+                    tts_ref_cache_lora = params_base.lora_adapters;
                     auto res = std::make_unique<server_task_result_apply_lora>();
                     res->id = task.id;
                     queue_results.send(std::move(res));
@@ -3689,9 +3709,16 @@ private:
                 return;
             }
 
+            common_set_adapter_lora(ctx_tgt, slot.lora);
             llama_set_embeddings(ctx_tgt, true);
 
             if (slot.state == SLOT_STATE_PROCESSING_PROMPT) {
+                // Only prompt processing reads/writes tts_ref_cache; guard here so generating slots
+                // with an older LoRA do not thrash the cache on every frame after a LoRA switch.
+                if (!are_lora_equal(slot.lora, tts_ref_cache_lora)) {
+                    tts_ref_cache.clear();
+                    tts_ref_cache_lora = slot.lora;
+                }
                 const int32_t ret = slot.tts.ctx.step_prompt(llama_n_batch(ctx_tgt));
                 if (ret < 0) {
                     send_error(slot, "TTS prompt processing failed", ERROR_TYPE_SERVER);

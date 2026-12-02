@@ -28,7 +28,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <climits>
+#include <locale>
 #include <map>
+#include <sstream>
 #include <mutex>
 #include <type_traits>
 #include <vector>
@@ -4267,6 +4269,219 @@ static int32_t mtmd_gen_wav_music3(mtmd_context * ctx, mtmd_gen_state * state, c
     out->audio     = state->out_audio.data();
     out->n_samples = state->out_audio.size();
     return 0;
+}
+
+namespace {
+
+constexpr uint32_t DRAMA3_STATE_MAGIC   = 0x44335354u; // "D3ST"
+constexpr uint32_t DRAMA3_STATE_VERSION = 1u;
+constexpr size_t   DRAMA3_STATE_RNG_MAX = 65536u;
+
+struct drama3_state_header {
+    uint32_t magic;
+    uint32_t version;
+    int32_t  n_rows;
+    uint32_t n_layers;
+    uint64_t kv_bytes;
+    uint64_t rng_bytes;
+};
+
+static_assert(std::is_trivially_copyable<drama3_state_header>::value && sizeof(drama3_state_header) == 32,
+              "unexpected drama3_state_header layout");
+
+static size_t drama3_state_kv_bytes(const mtmd_subctx_gen_state * gen_state, size_t n_layers, int32_t rows) {
+    if (!gen_state || n_layers == 0 || n_layers > UINT32_MAX ||
+            rows <= 0 || rows >= mtmd_graph_drama3_gen::n_pos_max) {
+        return 0;
+    }
+    if (n_layers > (SIZE_MAX - 1) / 2 || gen_state->slots.size() < 1 + 2 * n_layers) {
+        return 0;
+    }
+    size_t size = 0;
+    for (size_t i = 1; i < 1 + 2 * n_layers; ++i) {
+        const auto * slot = gen_state->slots[i];
+        if (!slot || rows > slot->ne[1] || slot->nb[1] > (SIZE_MAX - size) / (size_t) rows) {
+            return 0;
+        }
+        size += slot->nb[1] * (size_t) rows;
+    }
+    return size;
+}
+
+static std::string drama3_state_rng_string(const std::mt19937 & rng) {
+    std::ostringstream stream;
+    stream.imbue(std::locale::classic());
+    stream << rng;
+    return stream.str();
+}
+
+static bool drama3_state_total_size(size_t kv_bytes, size_t rng_bytes, size_t & total_out) {
+    if (kv_bytes == 0 || rng_bytes == 0 || rng_bytes > DRAMA3_STATE_RNG_MAX) {
+        return false;
+    }
+    constexpr size_t hdr_size = sizeof(drama3_state_header);
+    if (kv_bytes > SIZE_MAX - hdr_size || rng_bytes > SIZE_MAX - hdr_size - kv_bytes) {
+        return false;
+    }
+    total_out = hdr_size + kv_bytes + rng_bytes;
+    return true;
+}
+
+static bool drama3_state_valid_owner(const mtmd_context * ctx, const mtmd_gen_state * state) {
+    return ctx && state && state->gen_state && state->sctx &&
+            state->sctx == ctx->ctx_gen_a.get() &&
+            state->sctx->model.proj_type == PROJECTOR_TYPE_DRAMA3_GEN &&
+            !state->gen_state->slots.empty() && state->gen_state->slots[0] != nullptr;
+}
+
+static bool drama3_state_valid_pos_slot(const mtmd_subctx_gen_state * gen_state) {
+    return gen_state && !gen_state->slots.empty() && gen_state->slots[0] != nullptr &&
+            gen_state->slots[0]->type == GGML_TYPE_F32 &&
+            ggml_nbytes(gen_state->slots[0]) >= sizeof(float);
+}
+
+static bool drama3_state_read_rows_locked(const mtmd_subctx_gen_state * gen_state, int32_t & rows_out) {
+    if (!drama3_state_valid_pos_slot(gen_state)) {
+        return false;
+    }
+    float pos = 0.0f;
+    ggml_backend_tensor_get(gen_state->slots[0], &pos, 0, sizeof(pos));
+    if (!(pos > 0.0f && pos < (float) mtmd_graph_drama3_gen::n_pos_max)) {
+        return false;
+    }
+    const int32_t rows = (int32_t) pos;
+    if ((float) rows != pos) {
+        return false;
+    }
+    rows_out = rows;
+    return true;
+}
+
+} // namespace
+
+size_t mtmd_drama3_state_get_size(const mtmd_subctx_gen_state * gen_state, size_t n_layers) {
+    try {
+        int32_t rows = 0;
+        if (!drama3_state_read_rows_locked(gen_state, rows)) {
+            return 0;
+        }
+        const size_t kv_bytes = drama3_state_kv_bytes(gen_state, n_layers, rows);
+        const std::string rng_string = drama3_state_rng_string(gen_state->rng);
+        size_t total = 0;
+        return drama3_state_total_size(kv_bytes, rng_string.size(), total) ? total : 0;
+    } catch (...) {
+        return 0;
+    }
+}
+
+size_t mtmd_drama3_state_get_data(const mtmd_subctx_gen_state * gen_state, size_t n_layers, uint8_t * dst, size_t size) {
+    if (!dst) {
+        return 0;
+    }
+    try {
+        int32_t rows = 0;
+        if (!drama3_state_read_rows_locked(gen_state, rows)) {
+            return 0;
+        }
+        const size_t kv_bytes = drama3_state_kv_bytes(gen_state, n_layers, rows);
+        const std::string rng_string = drama3_state_rng_string(gen_state->rng);
+        size_t total = 0;
+        if (!drama3_state_total_size(kv_bytes, rng_string.size(), total) || size < total) {
+            return 0;
+        }
+        const drama3_state_header hdr = {
+            DRAMA3_STATE_MAGIC,
+            DRAMA3_STATE_VERSION,
+            rows,
+            (uint32_t) n_layers,
+            (uint64_t) kv_bytes,
+            (uint64_t) rng_string.size(),
+        };
+        memcpy(dst, &hdr, sizeof(hdr));
+        uint8_t * ptr = dst + sizeof(hdr);
+        for (size_t i = 1; i < 1 + 2 * n_layers; ++i) {
+            const size_t n = gen_state->slots[i]->nb[1] * (size_t) rows;
+            ggml_backend_tensor_get(gen_state->slots[i], ptr, 0, n);
+            ptr += n;
+        }
+        memcpy(ptr, rng_string.data(), rng_string.size());
+        return total;
+    } catch (...) {
+        return 0;
+    }
+}
+
+size_t mtmd_drama3_state_set_data(mtmd_subctx_gen_state * gen_state, size_t n_layers, const uint8_t * src, size_t size) {
+    if (!drama3_state_valid_pos_slot(gen_state) || !src || size < sizeof(drama3_state_header)) {
+        return 0;
+    }
+    try {
+        drama3_state_header hdr{};
+        memcpy(&hdr, src, sizeof(hdr));
+        if (hdr.magic != DRAMA3_STATE_MAGIC || hdr.version != DRAMA3_STATE_VERSION ||
+                n_layers == 0 || n_layers > UINT32_MAX || hdr.n_layers != (uint32_t) n_layers ||
+                hdr.rng_bytes == 0 || hdr.rng_bytes > DRAMA3_STATE_RNG_MAX) {
+            return 0;
+        }
+        const size_t expected_kv = drama3_state_kv_bytes(gen_state, n_layers, hdr.n_rows);
+        size_t total = 0;
+        if (expected_kv == 0 || hdr.kv_bytes != (uint64_t) expected_kv ||
+                !drama3_state_total_size(expected_kv, (size_t) hdr.rng_bytes, total) ||
+                size < total) {
+            return 0;
+        }
+        const uint8_t * kv_src  = src + sizeof(hdr);
+        const uint8_t * rng_src = kv_src + expected_kv;
+        std::mt19937 rng_state;
+        std::istringstream stream(std::string((const char *) rng_src, (size_t) hdr.rng_bytes));
+        stream.imbue(std::locale::classic());
+        if (!(stream >> rng_state) || !(stream >> std::ws).eof()) {
+            return 0;
+        }
+        const uint8_t * ptr = kv_src;
+        for (size_t i = 1; i < 1 + 2 * n_layers; ++i) {
+            const size_t n = gen_state->slots[i]->nb[1] * (size_t) hdr.n_rows;
+            ggml_backend_tensor_set(gen_state->slots[i], ptr, 0, n);
+            ptr += n;
+        }
+        // Clear non-KV streaming scratch slots (e.g. Fish DAC codec delay/conv buffers)
+        // so subsequent audio synthesis starts from a clean state even if this state was reused.
+        for (size_t i = 1 + 2 * n_layers; i < gen_state->slots.size(); ++i) {
+            if (auto * slot = gen_state->slots[i]) {
+                ggml_backend_tensor_memset(slot, 0, 0, ggml_nbytes(slot));
+            }
+        }
+        const float pos = (float) hdr.n_rows;
+        ggml_backend_tensor_set(gen_state->slots[0], &pos, 0, sizeof(pos));
+        gen_state->rng = rng_state;
+        return total;
+    } catch (...) {
+        return 0;
+    }
+}
+
+size_t mtmd_gen_state_get_size(mtmd_context * ctx, const mtmd_gen_state * state) {
+    if (!drama3_state_valid_owner(ctx, state)) {
+        return 0;
+    }
+    std::lock_guard<std::mutex> lock(ctx->compute_mutex);
+    return mtmd_drama3_state_get_size(state->gen_state, state->sctx->model.layers.size());
+}
+
+size_t mtmd_gen_state_get_data(mtmd_context * ctx, const mtmd_gen_state * state, uint8_t * dst, size_t size) {
+    if (!drama3_state_valid_owner(ctx, state) || !dst) {
+        return 0;
+    }
+    std::lock_guard<std::mutex> lock(ctx->compute_mutex);
+    return mtmd_drama3_state_get_data(state->gen_state, state->sctx->model.layers.size(), dst, size);
+}
+
+size_t mtmd_gen_state_set_data(mtmd_context * ctx, mtmd_gen_state * state, const uint8_t * src, size_t size) {
+    if (!drama3_state_valid_owner(ctx, state) || !src) {
+        return 0;
+    }
+    std::lock_guard<std::mutex> lock(ctx->compute_mutex);
+    return mtmd_drama3_state_set_data(state->gen_state, state->sctx->model.layers.size(), src, size);
 }
 
 int32_t mtmd_gen_state_set_ref(mtmd_context * ctx, mtmd_gen_state * state) {

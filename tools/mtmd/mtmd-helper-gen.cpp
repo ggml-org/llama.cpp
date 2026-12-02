@@ -2,6 +2,7 @@
 #include "mtmd-helper.h"
 #include "mtmd-helper-common.h"
 #include "mtmd-helper-impl.h"
+#include "hash/hash.h"
 #include "llama.h"
 #include "../src/llama-ext.h"
 
@@ -103,6 +104,13 @@ static bool write_wav16(std::vector<char> & buf, const std::vector<float> & pcm,
     return true;
 }
 
+struct mtmd_helper_gen_audio_cache {
+    struct checkpoint {
+        size_t backbone_bytes = 0;
+    };
+    mtmd_prefix_cache<mtmd_reference_key, checkpoint> drama3;
+};
+
 class mtmd_gen_audio_pipeline {
 public:
     mtmd_gen_audio_pipeline(llama_context * lctx, mtmd_context * mctx)
@@ -114,6 +122,7 @@ public:
     virtual bool check_context() const { return true; }
     // see mtmd_helper_gen_audio_max_frames()
     virtual int32_t max_frames() const { return 512; }
+    virtual void set_reference_cache(mtmd_helper_gen_audio_cache *) {}
     virtual void reset() = 0;
     virtual int32_t set_input(const mtmd_helper_gen_audio_inp * inp) = 0;
     // decodes at most n_batch prompt tokens; returns remaining count (0 = done), <0 on error
@@ -2736,7 +2745,10 @@ class drama3_gen_audio_pipeline : public mtmd_gen_audio_pipeline {
 public:
     using mtmd_gen_audio_pipeline::mtmd_gen_audio_pipeline;
 
+    void set_reference_cache(mtmd_helper_gen_audio_cache * cache) override { shared_cache = cache; }
+
     void reset() override {
+        cache_prefix = false;
         seq_id = 0;
         pos = 0;
         prompt_tokens.clear();
@@ -2798,6 +2810,18 @@ public:
             LOG_ERR("mtmd_helper_gen_audio: cannot reset the sequence\n");
             return 1;
         }
+        if (shared_cache && shared_cache->drama3.enabled() && !ref_embd.empty() && inp->seed != UINT32_MAX &&
+                inp->n_past == 0 && inp->speaker_ref && mtmd_bitmap_is_audio(inp->speaker_ref) &&
+                mtmd_bitmap_get_n_bytes(inp->speaker_ref) > 0) {
+            // Drama 3 uses fixed sampling settings for prefix evaluation, so top_k/top_p/temp are omitted from the key.
+            // Sequence state is sequence-ID-independent, so checkpoints can be shared across server slots.
+            const char * ref_text = inp->speaker_ref_text ? inp->speaker_ref_text : "";
+            key = { hash_sha256(mtmd_bitmap_get_data(inp->speaker_ref), mtmd_bitmap_get_n_bytes(inp->speaker_ref)),
+                    hash_sha256(ref_text, strlen(ref_text)), hash_sha256(ref_embd.data(), ref_embd.size() * sizeof(float)),
+                    hash_sha256(ref_codes.data(), ref_codes.size() * sizeof(int32_t)), ref_begin,
+                    ref_begin + (int32_t) (ref_codes.size() / n_cb), inp->seed, {} };
+            cache_prefix = true;
+        }
         rng.seed(inp->seed == UINT32_MAX ? std::random_device{}() : inp->seed);
         return gen_state || init_gen_state(inp->seed) ? 0 : 1;
     }
@@ -2808,6 +2832,26 @@ public:
         const int n_prompt = (int) prompt_tokens.size();
         if (prompt_pos >= n_prompt) {
             return 0;
+        }
+        if (cache_prefix) {
+            const mtmd_reference_key::context_type context(lctx, mctx, llama_get_causal_attn(lctx), llama_n_ctx_seq(lctx),
+                    std::min(n_batch, 64), llama_n_threads(lctx), llama_n_threads_batch(lctx));
+            if (!std::get<2>(context)) {
+                cache_prefix = false;
+            } else if (!prompt_pos) {
+                key.context = context;
+                const auto restored = restore_prefix();
+                if (restored == mtmd_prefix_result::error) {
+                    return -1;
+                }
+                if (restored == mtmd_prefix_result::hit) {
+                    pos = prompt_pos = key.end;
+                    cache_prefix = false;
+                    return n_prompt - prompt_pos;
+                }
+            } else if (key.context != context) {
+                cache_prefix = false;
+            }
         }
         // small batches of rows of one kind (text tokens or reference frames): every row also outputs logits
         const bool speech = is_speech_row(prompt_pos);
@@ -2849,6 +2893,10 @@ public:
         }
         pos        += n;
         prompt_pos += n;
+        if (cache_prefix && prompt_pos == key.end) {
+            save_prefix();
+            cache_prefix = false;
+        }
         return n_prompt - prompt_pos;
     }
 
@@ -2939,6 +2987,80 @@ public:
 
     int32_t flush() override {
         return decode_wav(true) ? 0 : 1;
+    }
+
+private:
+    mtmd_helper_gen_audio_cache * shared_cache = nullptr;
+    mtmd_reference_key key{};
+    bool cache_prefix = false;
+
+    void save_prefix() {
+        if (!shared_cache) {
+            return;
+        }
+        const size_t tower = mtmd_gen_state_get_size(mctx, gen_state.get());
+        const size_t backbone = llama_state_seq_get_size(lctx, seq_id);
+        if (!tower || !backbone || backbone > SIZE_MAX - tower ||
+                llama_memory_seq_pos_max(llama_get_memory(lctx), seq_id) != pos - 1) {
+            return;
+        }
+        const size_t total = backbone + tower;
+        const size_t limit = shared_cache->drama3.get_limit();
+        if (limit && total > limit) {
+            LOG_DBG("%s: skipping Drama 3 reference checkpoint for seq %d (%zu bytes > limit %zu bytes)\n",
+                    __func__, seq_id, total, limit);
+            return;
+        }
+        const bool saved = shared_cache->drama3.save(key, total, [&](mtmd_helper_gen_audio_cache::checkpoint & cp, uint8_t * dst) {
+            cp.backbone_bytes = backbone;
+            return llama_state_seq_get_data(lctx, dst, backbone, seq_id) == backbone &&
+                    mtmd_gen_state_get_data(mctx, gen_state.get(), dst + backbone, tower) == tower;
+        });
+        if (saved) {
+            LOG_DBG("%s: saved Drama 3 reference checkpoint for seq %d (%d rows, %zu bytes)\n",
+                    __func__, seq_id, key.end, total);
+        }
+    }
+
+    mtmd_prefix_result restore_prefix() {
+        if (!shared_cache) {
+            return mtmd_prefix_result::miss;
+        }
+        auto * mem = llama_get_memory(lctx);
+        const auto result = shared_cache->drama3.restore(key, [&](const mtmd_helper_gen_audio_cache::checkpoint & cp, const uint8_t * src, size_t size) {
+            const size_t n = cp.backbone_bytes;
+            if (n == 0 || n >= size) {
+                return mtmd_prefix_load::corrupt;
+            }
+            if (llama_state_seq_set_data(lctx, src, n, seq_id) != n) {
+                // Can fail transiently under --kv-unified when other active slots hold KV cells.
+                return mtmd_prefix_load::transient_miss;
+            }
+            if (llama_memory_seq_pos_max(mem, seq_id) != key.end - 1) {
+                return mtmd_prefix_load::corrupt;
+            }
+            if (mtmd_gen_state_set_data(mctx, gen_state.get(), src + n, size - n) != size - n) {
+                return mtmd_prefix_load::corrupt;
+            }
+            return mtmd_prefix_load::ok;
+        }, [&] {
+            mtmd_gen_state_reset(gen_state.get());
+            const bool cleared = llama_memory_seq_rm(mem, seq_id, 0, -1);
+            if (cleared) {
+                LOG_WRN("%s: failed to restore Drama 3 reference checkpoint for sequence %d, falling back to full prefill\n",
+                        __func__, seq_id);
+            } else {
+                LOG_ERR("%s: failed to restore Drama 3 reference checkpoint and could not reset sequence %d\n",
+                        __func__, seq_id);
+            }
+            return cleared;
+        });
+        if (result == mtmd_prefix_result::hit) {
+            LOG_DBG("%s: hit Drama 3 reference checkpoint for seq %d (%d rows)\n", __func__, seq_id, key.end);
+        } else if (result == mtmd_prefix_result::miss) {
+            LOG_DBG("%s: missed Drama 3 reference checkpoint for seq %d\n", __func__, seq_id);
+        }
+        return result;
     }
 
 protected:
@@ -3208,6 +3330,8 @@ protected:
 class fish_s2_gen_audio_pipeline : public drama3_gen_audio_pipeline {
 public:
     using drama3_gen_audio_pipeline::drama3_gen_audio_pipeline;
+
+    void set_reference_cache(mtmd_helper_gen_audio_cache *) override {}
 
     void reset() override {
         drama3_gen_audio_pipeline::reset();
@@ -5637,6 +5761,34 @@ mtmd_helper_gen_audio * mtmd_helper_gen_audio_init(struct llama_context * lctx, 
         return nullptr;
     }
     return ctx;
+}
+
+mtmd_helper_gen_audio_cache * mtmd_helper_gen_audio_cache_init(size_t max_bytes) {
+    auto * cache = new mtmd_helper_gen_audio_cache();
+    cache->drama3.set_limit(max_bytes);
+    return cache;
+}
+
+void mtmd_helper_gen_audio_cache_free(mtmd_helper_gen_audio_cache * cache) {
+    delete cache;
+}
+
+void mtmd_helper_gen_audio_cache_clear(mtmd_helper_gen_audio_cache * cache) {
+    if (cache) {
+        cache->drama3.clear();
+    }
+}
+
+void mtmd_helper_gen_audio_cache_set_limit(mtmd_helper_gen_audio_cache * cache, size_t max_bytes) {
+    if (cache) {
+        cache->drama3.set_limit(max_bytes);
+    }
+}
+
+void mtmd_helper_gen_audio_set_reference_cache(mtmd_helper_gen_audio * ctx, mtmd_helper_gen_audio_cache * cache) {
+    if (ctx && ctx->pipeline) {
+        ctx->pipeline->set_reference_cache(cache);
+    }
 }
 
 void mtmd_helper_gen_audio_free(mtmd_helper_gen_audio * ctx) {

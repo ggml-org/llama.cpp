@@ -4540,6 +4540,17 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_TTS, LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--tts-reference-cache"}, "MiB",
+        "payload memory budget for shared audio reference checkpoints in server (currently Drama 3; default: 0, disabled)",
+        [](common_params & params, int value) {
+            constexpr size_t mib = 1024 * 1024;
+            if (value < 0 || (size_t) value > SIZE_MAX / mib) {
+                throw std::invalid_argument("invalid reference cache size");
+            }
+            params.tts_reference_cache_bytes = (size_t) value * mib;
+        }
+    ).set_env("LLAMA_ARG_TTS_REFERENCE_CACHE").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--tts-voice"}, "VOICE",
         "voice for audio generation (model-dependent)\n"
         "see docs/multimodal/tts.md for per-model usage notes",
