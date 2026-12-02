@@ -26,6 +26,7 @@
 		url.searchParams.set(URL_PARAMS.MODEL, model);
 
 		handleOpenChange(false);
+
 		goto(url.toString());
 	}
 </script>
