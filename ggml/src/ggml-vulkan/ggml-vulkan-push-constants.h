@@ -738,6 +738,15 @@ struct vk_op_snake_push_constants {
     uint32_t ne1;
 };
 
+struct vk_op_inkling2_short_conv_push_constants {
+    uint32_t past_off, cur_off, w_off, dyn_off, res_off, dst_off, state_off;
+    uint32_t past_s1, past_s2, dyn_s1;
+    uint32_t state_slot_s, state_ch_s, state_seq_s;
+    uint32_t C, K, Ts, S, kw, run, n_heads, flags;
+    float scale, bias;
+};
+static_assert(sizeof(vk_op_inkling2_short_conv_push_constants) <= 128, "short_conv push constants > 128");
+
 struct vk_op_pool1d_push_constants {
     uint32_t IL;
     uint32_t OL;
