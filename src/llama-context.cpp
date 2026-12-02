@@ -767,7 +767,7 @@ void llama_context::sched_new(const sched_params & params) {
 }
 
 // the names of the samplers in a backend sampler chain
-// parameters such as the top-k value are not part of it: if a later chain needs larger buffers, the scheduler grows them
+// parameters such as the top-k value are not part of it: the scheduler grows the buffers, set_sampler() checks the node count
 static std::string llama_sampler_chain_shape(llama_sampler * smpl) {
     std::string shape = llama_sampler_name(smpl);
     for (int32_t i = 0; i < llama_sampler_chain_n(smpl); ++i) {
@@ -1784,9 +1784,10 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
 
         sampling.samplers[seq_id] = sampler;
 
-        // a server sets the sampler again for every request, so reserve only for a chain shape the last reserve did not include
+        // a server sets the sampler again for every request, so reserve only for a new chain shape or a larger node budget
         const auto it = sampling.samplers_reserved.find(seq_id);
-        if (it == sampling.samplers_reserved.end() || it->second != llama_sampler_chain_shape(sampler)) {
+        if (it == sampling.samplers_reserved.end() || it->second != llama_sampler_chain_shape(sampler) ||
+            graph_max_nodes() > gf_res_reserve->get_max_nodes()) {
             sched_need_reserve = true;
         }
 
