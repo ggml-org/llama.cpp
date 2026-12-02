@@ -40,7 +40,46 @@ static __device__ void rope_yarn(
     }
 }
 
-template <bool forward, bool has_ff, typename T, typename D>
+// the angle of each rotated pair, from the position with YaRN (ggml_rope_ext)
+template <bool forward, bool has_ff>
+struct rope_theta_pos {
+    const int32_t *      pos;
+    float                freq_scale;
+    float                ext_factor;
+    float                attn_factor;
+    rope_corr_dims       corr_dims;
+    float                theta_scale;
+    const float *        freq_factors;
+
+    __device__ bool rotates(const int) const {
+        return true;
+    }
+
+    __device__ void get(const uint32_t, const uint32_t i2, const uint32_t, const int iw, float & cos_theta, float & sin_theta) const {
+        const float theta_base  = pos[i2]*powf(theta_scale, iw/2.0f);
+        const float freq_factor = has_ff ? freq_factors[iw/2] : 1.0f;
+        rope_yarn<forward>(theta_base/freq_factor, freq_scale, corr_dims, iw, ext_factor, attn_factor, cos_theta, sin_theta);
+    }
+};
+
+// the angle of each rotated pair, read from a tensor (ggml_rope_angles); a stride of 0 broadcasts
+struct rope_theta_tensor {
+    const float * angles;
+    int64_t       s1;
+    int64_t       s2;
+    int64_t       s3;
+    int           n_rot;
+
+    __device__ bool rotates(const int iw) const {
+        return iw/2 < n_rot;
+    }
+
+    __device__ void get(const uint32_t i1, const uint32_t i2, const uint32_t i3, const int iw, float & cos_theta, float & sin_theta) const {
+        sincosf(angles[iw/2 + i1*s1 + i2*s2 + i3*s3], &sin_theta, &cos_theta);
+    }
+};
+
+template <typename A, typename T, typename D>
 static __global__ void rope_norm(const T *            x,
                                  D *                  dst,
                                  const int            ne00,
@@ -54,13 +93,7 @@ static __global__ void rope_norm(const T *            x,
                                  const int            s3,
                                  const int            n_dims,
                                  const int            n_offs,
-                                 const int32_t *      pos,
-                                 const float          freq_scale,
-                                 const float          ext_factor,
-                                 const float          attn_factor,
-                                 const rope_corr_dims corr_dims,
-                                 const float          theta_scale,
-                                 const float *        freq_factors,
+                                 const A              theta,
                                  const int64_t *      row_indices,
                                  const int            set_rows_stride,
                                  const bool           inplace) {
@@ -97,7 +130,9 @@ static __global__ void rope_norm(const T *            x,
             ggml_cuda_memcpy_1<sizeof(v)>(dst + idst, v);
         }
     };
-    if (i0 < n_offs || i0 >= n_offs + n_dims) {
+    const int iw = i0 - n_offs; // relative idx
+
+    if (i0 < n_offs || i0 >= n_offs + n_dims || !theta.rotates(iw)) {
         if (inplace) {
             return;
         }
@@ -105,16 +140,10 @@ static __global__ void rope_norm(const T *            x,
         return;
     }
 
-    const int iw = i0 - n_offs; // relative idx
-
-    const float theta_base = pos[i2]*powf(theta_scale, iw/2.0f);
-
-    const float freq_factor = has_ff ? freq_factors[iw/2] : 1.0f;
-
     float cos_theta;
     float sin_theta;
 
-    rope_yarn<forward>(theta_base/freq_factor, freq_scale, corr_dims, iw, ext_factor, attn_factor, cos_theta, sin_theta);
+    theta.get(i1, i2, i3, iw, cos_theta, sin_theta);
 
     const float x0 = ggml_cuda_cast<float>(x[ix + 0]);
     const float x1 = ggml_cuda_cast<float>(x[ix + 1]);
@@ -122,7 +151,7 @@ static __global__ void rope_norm(const T *            x,
     store_coaelsced(x0 * cos_theta - x1 * sin_theta, x0 * sin_theta + x1 * cos_theta);
 }
 
-template <bool forward, bool has_ff, typename T, typename D>
+template <typename A, typename T, typename D>
 static __global__ void rope_neox(const T *            x,
                                  D *                  dst,
                                  const int            ne00,
@@ -136,13 +165,7 @@ static __global__ void rope_neox(const T *            x,
                                  const int            s3,
                                  const int            n_dims,
                                  const int            n_offs,
-                                 const int32_t *      pos,
-                                 const float          freq_scale,
-                                 const float          ext_factor,
-                                 const float          attn_factor,
-                                 const rope_corr_dims corr_dims,
-                                 const float          theta_scale,
-                                 const float *        freq_factors,
+                                 const A              theta,
                                  const int64_t *      row_indices,
                                  const int            set_rows_stride,
                                  const bool           inplace) {
@@ -182,16 +205,20 @@ static __global__ void rope_neox(const T *            x,
 
     const int iw = i0 - n_offs; // relative idx
 
-    const float theta_base = pos[i2]*powf(theta_scale, iw/2.0f);
-
-    const float freq_factor = has_ff ? freq_factors[iw/2] : 1.0f;
+    // idst/ix point at channel i0/2; the first channel of the rotated pair is n_offs + iw/2 = i0/2 + n_offs/2
+    if (!theta.rotates(iw)) {
+        if (!inplace) {
+            dst[idst + n_offs/2 + 0]          = ggml_cuda_cast<D>(x[ix + n_offs/2 + 0]);
+            dst[idst + n_offs/2 + n_dims / 2] = ggml_cuda_cast<D>(x[ix + n_offs/2 + n_dims/2]);
+        }
+        return;
+    }
 
     float cos_theta;
     float sin_theta;
 
-    rope_yarn<forward>(theta_base/freq_factor, freq_scale, corr_dims, iw, ext_factor, attn_factor, cos_theta, sin_theta);
+    theta.get(i1, i2, i3, iw, cos_theta, sin_theta);
 
-    // idst/ix point at channel i0/2; the first channel of the rotated pair is n_offs + iw/2 = i0/2 + n_offs/2
     const float x0 = ggml_cuda_cast<float>(x[ix + n_offs/2 + 0]);
     const float x1 = ggml_cuda_cast<float>(x[ix + n_offs/2 + n_dims/2]);
 
@@ -372,6 +399,35 @@ static __global__ void rope_vision(const T *            x,
     dst[idst + n_dims] = ggml_cuda_cast<T>(x0*sin_theta + x1*cos_theta);
 }
 
+template <typename A, typename T, typename D>
+static void rope_norm_launch(const T * x, D * dst, const int ne00, const int ne01, const int ne02,
+                             const int s01, const int s02, const int s03, const int s1, const int s2, const int s3,
+                             const int n_dims, const int n_offs, const int nr, const A & theta,
+                             const int64_t * row_indices, const int set_rows_stride, const bool inplace, cudaStream_t stream) {
+    GGML_ASSERT(ne00 % 2 == 0);
+    const dim3 block_dims(1, CUDA_ROPE_BLOCK_SIZE, 1);
+    const int  n_blocks_x = (ne00 + 2 * CUDA_ROPE_BLOCK_SIZE - 1) / (2 * CUDA_ROPE_BLOCK_SIZE);
+    const dim3 block_nums(nr, n_blocks_x, 1);
+
+    rope_norm<A><<<block_nums, block_dims, 0, stream>>>(
+        x, dst, ne00, ne01, ne02, s01, s02, s03, s1, s2, s3, n_dims, n_offs, theta, row_indices, set_rows_stride, inplace);
+}
+
+template <typename A, typename T, typename D>
+static void rope_neox_launch(const T * x, D * dst, const int ne00, const int ne01, const int ne02,
+                             const int s01, const int s02, const int s03, const int s1, const int s2, const int s3,
+                             const int n_dims, const int n_offs, const int nr, const A & theta,
+                             const int64_t * row_indices, const int set_rows_stride, const bool inplace, cudaStream_t stream) {
+    GGML_ASSERT(ne00 % 2 == 0);
+    const dim3 block_dims(1, CUDA_ROPE_BLOCK_SIZE, 1);
+    const int  n_blocks_x = (ne00 + 2 * CUDA_ROPE_BLOCK_SIZE - 1) / (2 * CUDA_ROPE_BLOCK_SIZE);
+    const dim3 block_nums(nr, n_blocks_x, 1);
+
+    const ggml_cuda_kernel_launch_params launch_params = {block_nums, block_dims, 0, stream};
+    ggml_cuda_kernel_launch(rope_neox<A, T, D>, launch_params,
+        x, dst, ne00, ne01, ne02, s01, s02, s03, s1, s2, s3, n_dims, n_offs, theta, row_indices, set_rows_stride, inplace);
+}
+
 template <bool forward, typename T, typename D>
 static void rope_norm_cuda(const T *            x,
                            D *                  dst,
@@ -398,21 +454,14 @@ static void rope_norm_cuda(const T *            x,
                            const int            set_rows_stride,
                            const bool           inplace,
                            cudaStream_t         stream) {
-    GGML_ASSERT(ne00 % 2 == 0);
-    const dim3 block_dims(1, CUDA_ROPE_BLOCK_SIZE, 1);
-    const int  n_blocks_x = (ne00 + 2 * CUDA_ROPE_BLOCK_SIZE - 1) / (2 * CUDA_ROPE_BLOCK_SIZE);
-    const dim3 block_nums(nr, n_blocks_x, 1);
-
     const float theta_scale = powf(freq_base, -2.0f / n_dims);
 
     if (freq_factors == nullptr) {
-        rope_norm<forward, false><<<block_nums, block_dims, 0, stream>>>(
-            x, dst, ne00, ne01, ne02, s01, s02, s03, s1, s2, s3, n_dims, n_offs, pos, freq_scale, ext_factor,
-            attn_factor, corr_dims, theta_scale, freq_factors, row_indices, set_rows_stride, inplace);
+        const rope_theta_pos<forward, false> theta = {pos, freq_scale, ext_factor, attn_factor, corr_dims, theta_scale, freq_factors};
+        rope_norm_launch(x, dst, ne00, ne01, ne02, s01, s02, s03, s1, s2, s3, n_dims, n_offs, nr, theta, row_indices, set_rows_stride, inplace, stream);
     } else {
-        rope_norm<forward, true><<<block_nums, block_dims, 0, stream>>>(
-            x, dst, ne00, ne01, ne02, s01, s02, s03, s1, s2, s3, n_dims, n_offs, pos, freq_scale, ext_factor,
-            attn_factor, corr_dims, theta_scale, freq_factors, row_indices, set_rows_stride, inplace);
+        const rope_theta_pos<forward, true> theta = {pos, freq_scale, ext_factor, attn_factor, corr_dims, theta_scale, freq_factors};
+        rope_norm_launch(x, dst, ne00, ne01, ne02, s01, s02, s03, s1, s2, s3, n_dims, n_offs, nr, theta, row_indices, set_rows_stride, inplace, stream);
     }
 }
 
@@ -442,22 +491,14 @@ static void rope_neox_cuda(const T *            x,
                            const int            set_rows_stride,
                            const bool           inplace,
                            cudaStream_t         stream) {
-    GGML_ASSERT(ne00 % 2 == 0);
-    const dim3 block_dims(1, CUDA_ROPE_BLOCK_SIZE, 1);
-    const int  n_blocks_x = (ne00 + 2 * CUDA_ROPE_BLOCK_SIZE - 1) / (2 * CUDA_ROPE_BLOCK_SIZE);
-    const dim3 block_nums(nr, n_blocks_x, 1);
-
     const float theta_scale = powf(freq_base, -2.0f / n_dims);
-    const ggml_cuda_kernel_launch_params launch_params = {block_nums, block_dims, 0, stream};
 
     if (freq_factors == nullptr) {
-        ggml_cuda_kernel_launch(rope_neox<forward, false, T, D>, launch_params,
-            x, dst, ne00, ne01, ne02, s01, s02, s03, s1, s2, s3, n_dims, n_offs, pos, freq_scale, ext_factor,
-            attn_factor, corr_dims, theta_scale, freq_factors, row_indices, set_rows_stride, inplace);
+        const rope_theta_pos<forward, false> theta = {pos, freq_scale, ext_factor, attn_factor, corr_dims, theta_scale, freq_factors};
+        rope_neox_launch(x, dst, ne00, ne01, ne02, s01, s02, s03, s1, s2, s3, n_dims, n_offs, nr, theta, row_indices, set_rows_stride, inplace, stream);
     } else {
-        ggml_cuda_kernel_launch(rope_neox<forward, true, T, D>, launch_params,
-            x, dst, ne00, ne01, ne02, s01, s02, s03, s1, s2, s3, n_dims, n_offs, pos, freq_scale, ext_factor,
-            attn_factor, corr_dims, theta_scale, freq_factors, row_indices, set_rows_stride, inplace);
+        const rope_theta_pos<forward, true> theta = {pos, freq_scale, ext_factor, attn_factor, corr_dims, theta_scale, freq_factors};
+        rope_neox_launch(x, dst, ne00, ne01, ne02, s01, s02, s03, s1, s2, s3, n_dims, n_offs, nr, theta, row_indices, set_rows_stride, inplace, stream);
     }
 }
 
@@ -1024,85 +1065,32 @@ void ggml_cuda_op_rms_norm_mul_rope_fused(ggml_backend_cuda_context & ctx,
     }
 }
 
-// one thread per element, a rotated channel reads its partner and the angle of its pair
-template <bool is_neox, typename T>
-static __global__ void rope_angles(
-        const T * x_ptr, const float * angles_ptr, T * dst_ptr,
-        const uint32_t n, const uint3 ne00_fd, const uint3 ne01_fd, const uint3 ne02_fd,
-        const int64_t s01, const int64_t s02, const int64_t s03, const int64_t s1, const int64_t s2, const int64_t s3,
-        const int64_t sa1, const int64_t sa2, const int64_t sa3, const bool bcast1, const bool bcast3,
-        const int n_dims, const int n_rot) {
-    ggml_cuda_pdl_lc();
-
-    const T     * GGML_CUDA_RESTRICT x      = x_ptr;
-    const float * GGML_CUDA_RESTRICT angles = angles_ptr;
-    T           * GGML_CUDA_RESTRICT dst    = dst_ptr;
-
-    const uint32_t i = blockIdx.x*blockDim.x + threadIdx.x;
-    if (i >= n) {
-        return;
-    }
-
-    const uint2 d0 = fast_div_modulo(i,    ne00_fd);
-    const uint2 d1 = fast_div_modulo(d0.x, ne01_fd);
-    const uint2 d2 = fast_div_modulo(d1.x, ne02_fd);
-    const uint32_t i0 = d0.y;
-    const uint32_t i1 = d1.y;
-    const uint32_t i2 = d2.y;
-    const uint32_t i3 = d2.x;
-
-    const T * xr = x   + i1*s01 + i2*s02 + i3*s03;
-    T       * dr = dst + i1*s1  + i2*s2  + i3*s3;
-
-    const int  half  = n_dims/2;
-    const int  ip    = is_neox ? (int) i0 % half : (int) i0/2;
-    const bool first = is_neox ? (int) i0 < half : i0 % 2 == 0;
-
-    ggml_cuda_pdl_sync();
-
-    if ((int) i0 >= n_dims || ip >= n_rot) {
-        dr[i0] = xr[i0];
-        return;
-    }
-
-    const int   i_x0 = first ? i0 : i0 - (is_neox ? half : 1);
-    const int   i_x1 = i_x0 + (is_neox ? half : 1);
-    const float x0   = ggml_cuda_cast<float>(xr[i_x0]);
-    const float x1   = ggml_cuda_cast<float>(xr[i_x1]);
-
-    float sin_theta;
-    float cos_theta;
-    sincosf(angles[ip + (bcast1 ? 0 : i1)*sa1 + i2*sa2 + (bcast3 ? 0 : i3)*sa3], &sin_theta, &cos_theta);
-
-    dr[i0] = ggml_cuda_cast<T>(first ? x0*cos_theta - x1*sin_theta : x0*sin_theta + x1*cos_theta);
-}
-
 template <typename T>
 static void rope_angles_cuda(const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, cudaStream_t stream) {
     const int n_dims = ((const int32_t *) dst->op_params)[0];
     const int mode   = ((const int32_t *) dst->op_params)[1];
 
-    const int64_t n = ggml_nelements(src0);
-    GGML_ASSERT(n <= UINT32_MAX);
-
     const size_t ts  = ggml_type_size(src0->type);
     const size_t tsa = ggml_type_size(src1->type);
 
-    const int  num_blocks = (n + CUDA_ROPE_BLOCK_SIZE - 1)/CUDA_ROPE_BLOCK_SIZE;
-    const ggml_cuda_kernel_launch_params launch_params = {dim3(num_blocks), dim3(CUDA_ROPE_BLOCK_SIZE), 0, stream};
-
-    auto launch = [&](auto kernel) {
-        ggml_cuda_kernel_launch(kernel, launch_params,
-            (const T *) src0->data, (const float *) src1->data, (T *) dst->data, (uint32_t) n,
-            init_fastdiv_values(src0->ne[0]), init_fastdiv_values(src0->ne[1]), init_fastdiv_values(src0->ne[2]),
-            src0->nb[1]/ts, src0->nb[2]/ts, src0->nb[3]/ts, dst->nb[1]/ts, dst->nb[2]/ts, dst->nb[3]/ts,
-            src1->nb[1]/tsa, src1->nb[2]/tsa, src1->nb[3]/tsa, src1->ne[1] == 1, src1->ne[3] == 1,
-            n_dims, (int) src1->ne[0]);
+    const rope_theta_tensor theta = {
+        (const float *) src1->data,
+        src1->ne[1] == 1 ? 0 : (int64_t) (src1->nb[1]/tsa),
+        (int64_t) (src1->nb[2]/tsa),
+        src1->ne[3] == 1 ? 0 : (int64_t) (src1->nb[3]/tsa),
+        (int) src1->ne[0],
     };
+
+    const T * x  = (const T *) src0->data;
+    T       * d  = (T       *) dst->data;
+    const int nr = ggml_nrows(src0);
+
     if (mode == GGML_ROPE_TYPE_NEOX) {
-        launch(rope_angles<true, T>);
+        rope_neox_launch(x, d, src0->ne[0], src0->ne[1], src0->ne[2], src0->nb[1]/ts, src0->nb[2]/ts, src0->nb[3]/ts,
+            dst->nb[1]/ts, dst->nb[2]/ts, dst->nb[3]/ts, n_dims, 0, nr, theta, nullptr, 0, false, stream);
     } else {
-        launch(rope_angles<false, T>);
+        rope_norm_launch(x, d, src0->ne[0], src0->ne[1], src0->ne[2], src0->nb[1]/ts, src0->nb[2]/ts, src0->nb[3]/ts,
+            dst->nb[1]/ts, dst->nb[2]/ts, dst->nb[3]/ts, n_dims, 0, nr, theta, nullptr, 0, false, stream);
     }
 }
 
