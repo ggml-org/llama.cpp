@@ -18,6 +18,11 @@
 #include "kernel-corpus/kernel-corpus-catalog-verify.h"
 
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <set>
+#include <string>
 #include <utility>
 
 namespace ggml::hrx {
@@ -35,6 +40,30 @@ static bool packed_3d(const Value & value, int64_t ne0, int64_t ne1, int64_t ne2
            value.nb[2] == value.nb[1] * static_cast<size_t>(ne1);
 }
 
+// Why a grouped MUL_MAT was declined: silent unless GGML_HRX_GMM_DEBUG is set, and each distinct reason prints
+// once, because a decode graph offers the same shape 48 times (engine#3709).
+static bool decline(const char * reason, const Value * a = nullptr, const Value * b = nullptr, const Value * c = nullptr) {
+    static bool on = std::getenv("GGML_HRX_GMM_DEBUG") != nullptr;
+    if (on) {
+        static std::set<std::string> seen;
+        std::string key = reason;
+        for (const Value * v : { a, b, c }) {
+            if (v == nullptr) {
+                continue;
+            }
+            char buf[128];
+            std::snprintf(buf, sizeof(buf), " ne=[%lld,%lld,%lld,%lld] nb=[%zu,%zu,%zu,%zu] t=%d",
+                          (long long) v->ne[0], (long long) v->ne[1], (long long) v->ne[2], (long long) v->ne[3],
+                          v->nb[0], v->nb[1], v->nb[2], v->nb[3], (int) v->type);
+            key += buf;
+        }
+        if (seen.insert(key).second) {
+            std::fprintf(stderr, "hrx grouped_mul_mat: declined (%s):%s\n", reason, key.substr(std::strlen(reason)).c_str());
+        }
+    }
+    return false;
+}
+
 static bool match_grouped_mul_mat_dispatch(const DispatchMatchContext & context, DispatchMatch & match) {
     const GraphNode * node = context.root_node;
     if (node == nullptr || node->op != GGML_OP_MUL_MAT || node->inputs.size() != 2) {
@@ -47,7 +76,7 @@ static bool match_grouped_mul_mat_dispatch(const DispatchMatchContext & context,
         return false;
     }
     if (weight->type != GGML_TYPE_F16 || input->type != GGML_TYPE_F32 || output->type != GGML_TYPE_F32) {
-        return false;
+        return decline("dtype", weight, input, output);
     }
     const int64_t k  = weight->ne[0];
     const int64_t n  = weight->ne[1];
@@ -56,19 +85,29 @@ static bool match_grouped_mul_mat_dispatch(const DispatchMatchContext & context,
     const int64_t gi = input->ne[2];   // input groups: the query heads, g * group_divisor of them
     // only the batched case: 2-D weights belong to the regular MUL_MAT kernels
     if (g < 2 || g > 4096 || k < 1 || k > 65536 || n < 1 || n > 65536 || m < 1 || m > 65535) {
-        return false;
+        return decline("extent", weight, input, output);
     }
     // Broadcast: every weight group serves a run of `group_divisor` input groups, which is how the K and V
     // projections of grouped-query attention run (Inkling-2-Mini: 24 query heads over 8 kv heads, divisor 3 --
     // engine#3709). A divisor of 1 is the old one-weight-per-group case.
     if (gi < g || gi > 4096 || gi % g != 0) {
-        return false;
+        return decline("group-broadcast", weight, input, output);
     }
     const int64_t group_divisor = gi / g;
-    if (!packed_3d(*weight, k, n, g, sizeof(uint16_t)) || !packed_3d(*input, k, m, gi, sizeof(float)) ||
-        !packed_3d(*output, n, m, gi, sizeof(float)) || output->alias_source.value >= 0 ||
-        input->storage == output->storage || weight->storage == output->storage) {
-        return false;
+    if (!packed_3d(*weight, k, n, g, sizeof(uint16_t))) {
+        return decline("weight-not-packed", weight);
+    }
+    if (!packed_3d(*input, k, m, gi, sizeof(float))) {
+        return decline("input-not-packed", input);
+    }
+    if (!packed_3d(*output, n, m, gi, sizeof(float))) {
+        return decline("output-not-packed", output);
+    }
+    if (output->alias_source.value >= 0) {
+        return decline("output-alias", output);
+    }
+    if (input->storage == output->storage || weight->storage == output->storage) {
+        return decline("same-storage", weight, input, output);
     }
 
     Dispatch dispatch;
