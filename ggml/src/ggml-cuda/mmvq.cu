@@ -1559,12 +1559,15 @@ static void mul_mat_vec_q_switch_type(
 
 void ggml_cuda_mul_mat_vec_q(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
-        const ggml_cuda_mm_fusion_args_host * fusion, const ggml_tensor * node, const ggml_tensor * gate) {
+        const ggml_cuda_mm_fusion_args_host * fusion) {
     GGML_ASSERT(        src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16);
     GGML_ASSERT(        dst->type  == GGML_TYPE_F32);
     GGML_ASSERT(!ids || ids->type  == GGML_TYPE_I32); // Optional, used for batched GGML_MUL_MAT_ID.
 
-    const int32_t * live_rows = node ? ggml_cuda_mul_mat_id_live_rows(ctx, node, gate) : nullptr;
+    const int32_t * live_rows = fusion ? fusion->live_rows : nullptr;
+    if (dst->op == GGML_OP_MUL_MAT_ID) {
+        live_rows = ggml_cuda_mul_mat_id_live_rows(ctx, dst, nullptr);
+    }
 
     GGML_TENSOR_BINARY_OP_LOCALS;
 

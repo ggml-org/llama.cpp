@@ -1543,6 +1543,7 @@ struct ggml_cuda_mm_fusion_args_host {
     const ggml_tensor * shared_up = nullptr;
     const ggml_tensor * shared_gate = nullptr;
     ggml_tensor * shared_dst = nullptr;
+    const int32_t * live_rows = nullptr; // device pointer to the live token count
 };
 struct ggml_cuda_mm_fusion_args_device {
     const void * x_bias = nullptr;
