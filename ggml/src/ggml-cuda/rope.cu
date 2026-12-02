@@ -1024,7 +1024,7 @@ void ggml_cuda_op_rms_norm_mul_rope_fused(ggml_backend_cuda_context & ctx,
     }
 }
 
-// one thread per element: a channel of a rotated pair below n_rot reads its partner and the angle of the pair, the others are copied
+// one thread per element, a rotated channel reads its partner and the angle of its pair
 template <bool is_neox, typename T>
 static __global__ void rope_angles(
         const T * x_ptr, const float * angles_ptr, T * dst_ptr,

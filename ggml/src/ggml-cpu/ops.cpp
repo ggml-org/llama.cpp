@@ -6677,7 +6677,6 @@ static void ggml_compute_forward_rope_angles_flt(const ggml_compute_params * par
             dt[j + n_offset] = type_conversion_table<T>::from_f32(x0*cache[2*i + 1] + x1*cache[2*i]);
         }
 
-        // the channels outside the rotated pairs are copied
         for (int64_t i0 = 0; i0 < ne00; ++i0) {
             const int64_t ip = mode == GGML_ROPE_TYPE_NEOX ? i0 % (n_dims/2) : i0/2;
             if (i0 >= n_dims || ip >= n_rot) {

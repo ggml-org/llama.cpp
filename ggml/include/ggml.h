@@ -1815,14 +1815,8 @@ extern "C" {
             float                 beta_fast,
             float                 beta_slow);
 
-    // rotary embedding with precomputed angles: the angle of each rotated pair is read from b instead of computed from a position,
-    // so a model can build any position scheme in the graph and the kernel only rotates
-    // b is F32 {n_rot, 1 or a->ne[1], a->ne[2], 1 or a->ne[3]}, it broadcasts over the heads and the last dim
-    // mode is GGML_ROPE_TYPE_NORMAL (pairs (2i, 2i + 1)) or GGML_ROPE_TYPE_NEOX (pairs (i, i + n_dims/2)) for i < n_rot <= n_dims/2,
-    // the other channels are copied
-    //
-    //   for i in [0, n_rot):
-    //     (x0, x1) = (x0*cos(b[i]) - x1*sin(b[i]), x0*sin(b[i]) + x1*cos(b[i]))
+    // rope with precomputed angles: b is F32 {n_rot, 1 or a->ne[1], a->ne[2], 1 or a->ne[3]}, one angle per rotated pair, n_rot <= n_dims/2
+    // mode is GGML_ROPE_TYPE_NORMAL or GGML_ROPE_TYPE_NEOX, the channels past the rotated pairs are copied
     GGML_API struct ggml_tensor * ggml_rope_angles(
             struct ggml_context * ctx,
             struct ggml_tensor  * a,
