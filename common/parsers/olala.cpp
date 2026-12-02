@@ -49,22 +49,21 @@ common_chat_params common_chat_params_init_olala(const common_chat_template &   
         auto channel_end   = p.token("<|channel_end|>");
         auto open_content  = p.token("<|content|>");
 
-        auto start     = p.token("<|im_start|>") + p.literal("assistant");
-        auto text      = p.until(p.token("<|channel_end|>"));
-        auto open      = [&](const char * name) { return channel_start + p.literal(name) + open_content; };
-        if (!extract_reasoning && !include_grammar) {
-            return start + open("analysis") + p.content(p.rest());
-        }
-
-        auto reasoning = extract_reasoning ? p.reasoning(text) : p.content(text);
-        auto analysis  = p.rule("analysis", open("analysis") + reasoning + channel_end);
+        auto start = p.token("<|im_start|>") + p.literal("assistant");
+        auto text  = p.until(p.token("<|channel_end|>"));
+        auto open  = [&](const char * name) { return channel_start + p.literal(name) + open_content; };
 
         if (has_response_format) {
-            auto response = p.content(p.schema(p.json(), "response-format-schema", inputs.json_schema));
-            return start + analysis + p.rule("response-format", open("final") + response + p.optional(channel_end));
+            // The answer must be bare JSON, so the analysis channel is consumed even when it is not extracted
+            auto reasoning = extract_reasoning ? p.reasoning(text) : text;
+            auto response  = p.content(p.schema(p.json(), "response-format-schema", inputs.json_schema));
+            return start + open("analysis") + reasoning + channel_end + p.rule("response-format", open("final") + response + channel_end);
         }
 
-        auto final_msg = p.rule("final", open("final") + p.content(text) + p.optional(channel_end));
+        // Without extraction the analysis channel stays in the content with its markers
+        auto analysis  = p.rule("analysis", extract_reasoning ? open("analysis") + p.reasoning(text) + channel_end :
+                                                                p.content(open("analysis") + text + channel_end));
+        auto final_msg = p.rule("final", open("final") + p.content(text) + channel_end);
 
         if (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE) {
             auto tool_choice = p.choice();
@@ -81,33 +80,28 @@ common_chat_params common_chat_params_init_olala(const common_chat_template &   
                     p.tool_close(p.literal("</arguments>") + p.space() + p.literal("</call>"))));
             });
 
-            auto min_calls  = inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED ? 1 : 0;
-            auto max_calls  = inputs.parallel_tool_calls ? -1 : 1;
-            auto tool_calls = p.trigger_rule("tool-calls",
-                p.literal("<toolcalls>") + p.space() + p.repeat(tool_choice + p.space(), min_calls, max_calls) +
-                p.literal("</toolcalls>") + p.space() + p.optional(channel_end));
-            auto tools = p.rule("tools", open("tools") + p.space() + tool_calls);
+            // The tools channel opener is the trigger, tool markup written in the answer stays content
+            auto min_calls = inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED ? 1 : 0;
+            auto max_calls = inputs.parallel_tool_calls ? -1 : 1;
+            auto tools     = p.trigger_rule("tools", open("tools"),
+                p.space() + p.literal("<toolcalls>") + p.space() + p.repeat(tool_choice + p.space(), min_calls, max_calls) +
+                p.literal("</toolcalls>") + p.space() + channel_end);
 
             if (inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED) {
                 return start + analysis + p.optional(final_msg) + tools;
             }
-            return start + analysis + (tools | final_msg + p.optional(tools));
+            return start + analysis + (tools | (final_msg + p.optional(tools)));
         }
 
         return start + analysis + final_msg;
     });
 
     if (include_grammar) {
-        data.grammar_lazy = !has_response_format && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_AUTO;
+        // The grammar scans for the trigger itself, so the sampler runs it from the first token
+        data.grammar_lazy = false;
         data.grammar      = build_grammar([&](const common_grammar_builder & builder) {
-            data.parser.build_grammar(builder, data.grammar_lazy);
+            data.parser.build_grammar(builder, !has_response_format && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_AUTO);
         });
-
-        if (data.grammar_lazy) {
-            data.grammar_triggers = {
-                { COMMON_GRAMMAR_TRIGGER_TYPE_WORD, "<toolcalls>" }
-            };
-        }
     }
 
     return data;
