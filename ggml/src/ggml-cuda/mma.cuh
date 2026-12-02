@@ -693,6 +693,73 @@ namespace ggml_cuda_mma {
         }
     };
 
+    // NB independent I x J tiles per warp for the multi-block MFMAs of CDNA, mma multiplies the tiles of each block separately.
+    // get_b returns the block of the lth element of a thread, get_i and get_j the index within that block.
+    // A and B (I_MAJOR, J == 1): each block is held by I lanes, lane l holds row l % I of block l / I.
+    // C (J_MAJOR): 4 blocks of 16x16 in the registers 4b + r, or 16 blocks of 4x4 with block l / 4 in lane l.
+    template <int NB_, int I_, int J_, typename T, data_layout dl_=DATA_LAYOUT_I_MAJOR>
+    struct tile_blocks {
+        static constexpr int         NB = NB_;
+        static constexpr int         I  = I_;
+        static constexpr int         J  = J_;
+        static constexpr data_layout dl = dl_;
+
+        static constexpr int ne = NB * I * J / 64;
+        T x[ne] = {0};
+
+        static constexpr __device__ bool supported() {
+            if (dl == DATA_LAYOUT_I_MAJOR && J == 1 && NB * I == 64) {
+                return true;
+            }
+            if (dl == DATA_LAYOUT_J_MAJOR && NB ==  4 && I == 16 && J == 16) {
+                return true;
+            }
+            if (dl == DATA_LAYOUT_J_MAJOR && NB == 16 && I ==  4 && J ==  4) {
+                return true;
+            }
+            return false;
+        }
+
+        static __device__ __forceinline__ int get_b(const int l) {
+            if constexpr (dl == DATA_LAYOUT_I_MAJOR && J == 1) {
+                return threadIdx.x / I;
+            } else if constexpr (dl == DATA_LAYOUT_J_MAJOR && NB == 4 && I == 16 && J == 16) {
+                return l / 4;
+            } else if constexpr (dl == DATA_LAYOUT_J_MAJOR && NB == 16 && I == 4 && J == 4) {
+                return threadIdx.x / 4;
+            } else {
+                NO_DEVICE_CODE;
+                return -1;
+            }
+        }
+
+        static __device__ __forceinline__ int get_i(const int l) {
+            if constexpr (dl == DATA_LAYOUT_I_MAJOR && J == 1) {
+                return threadIdx.x % I;
+            } else if constexpr (dl == DATA_LAYOUT_J_MAJOR && NB == 4 && I == 16 && J == 16) {
+                return 4 * (threadIdx.x / 16) + l % 4;
+            } else if constexpr (dl == DATA_LAYOUT_J_MAJOR && NB == 16 && I == 4 && J == 4) {
+                return l;
+            } else {
+                NO_DEVICE_CODE;
+                return -1;
+            }
+        }
+
+        static __device__ __forceinline__ int get_j(const int l) {
+            if constexpr (dl == DATA_LAYOUT_I_MAJOR && J == 1) {
+                return 0;
+            } else if constexpr (dl == DATA_LAYOUT_J_MAJOR && NB == 4 && I == 16 && J == 16) {
+                return threadIdx.x % 16;
+            } else if constexpr (dl == DATA_LAYOUT_J_MAJOR && NB == 16 && I == 4 && J == 4) {
+                return threadIdx.x % 4;
+            } else {
+                NO_DEVICE_CODE;
+                return -1;
+            }
+        }
+    };
+
     static __device__ __forceinline__ tile<16, 16, half2, DATA_LAYOUT_I_MAJOR> unscramble(const tile<16, 16, half2, DATA_LAYOUT_I_MAJOR_SCRAMBLED> & t) {
 #if defined(AMD_MFMA_AVAILABLE) || defined(AMD_WMMA_128B_AVAILABLE)
         tile<16, 16, half2, DATA_LAYOUT_I_MAJOR> ret;
@@ -1498,6 +1565,28 @@ namespace ggml_cuda_mma {
         acc[0] = __builtin_amdgcn_mfma_i32_32x32x8i8(A.x[1], B.x[1], acc[0], 0, 0, 0);
 #endif // defined(CDNA4) || defined(CDNA3)
 
+#else
+        GGML_UNUSED_VARS(D, A, B);
+        NO_DEVICE_CODE;
+#endif // AMD_MFMA_AVAILABLE
+    }
+
+    // Multi-block int8 MFMA, 4 int8 values of K per block: 4 blocks of 16x16 or 16 blocks of 4x4.
+    template <int NB, int I>
+    static __device__ __forceinline__ void mma(
+            tile_blocks<NB, I, I, int, DATA_LAYOUT_J_MAJOR> & D, const tile_blocks<NB, I, 1, int> & A, const tile_blocks<NB, I, 1, int> & B) {
+#if defined(AMD_MFMA_AVAILABLE)
+        if constexpr (NB == 4 && I == 16) {
+            using int32x16_t = __attribute__((__vector_size__(16 * sizeof(int)))) int;
+            int32x16_t * acc = (int32x16_t *) D.x;
+            acc[0] = __builtin_amdgcn_mfma_i32_16x16x4i8(A.x[0], B.x[0], acc[0], 0, 0, 0);
+        } else if constexpr (NB == 16 && I == 4) {
+            using int32x4_t = __attribute__((__vector_size__(4 * sizeof(int)))) int;
+            int32x4_t * acc = (int32x4_t *) D.x;
+            acc[0] = __builtin_amdgcn_mfma_i32_4x4x4i8(A.x[0], B.x[0], acc[0], 0, 0, 0);
+        } else {
+            static_assert(NB == 0, "unsupported multi-block MFMA");
+        }
 #else
         GGML_UNUSED_VARS(D, A, B);
         NO_DEVICE_CODE;

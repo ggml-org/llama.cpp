@@ -7,7 +7,7 @@
 
 #include <type_traits>
 
-// mul_mat_q_few for NVIDIA uses the int8 MMA fragment layout and cp.async, mul_mat_q_few_wmma for RDNA the WMMA layout. Not on MUSA.
+// mul_mat_q_few for NVIDIA uses the int8 MMA fragment layout and cp.async, mul_mat_q_few_hip for AMD the MFMA resp. WMMA layout. Not on MUSA.
 #if !defined(GGML_USE_MUSA)
 
 using namespace ggml_cuda_mma;
@@ -719,343 +719,778 @@ static __global__ void mul_mat_q_few(
 #endif // defined(CP_ASYNC_AVAILABLE)
 }
 
-// RDNA version with WMMA for up to 16 src1 columns. A WMMA multiplies 16x16 int8 matrices, see mma.cuh:
-//   A = src1, B = src0, C = A @ B.
-//   A and B: lane l holds the column resp. row l%16, the values [16k, 16k + 16) on RDNA3 and [8*(l/16), 8*(l/16) + 8) on RDNA4.
-//   C: lane l holds the src1 columns 2v + l/16 (RDNA3) resp. 8*(l/16) + v (RDNA4) of the src0 row l%16.
-// So the src0 scales of a row stay in the lane that decodes it, the src1 scales of the C columns come with the layout in quantize.cuh.
-// The lanes decode their rows straight from global memory. A ring as in mul_mat_q_few, filled through registers without cp.async, was slower.
-// A second group of 16 columns spills registers with ROCm 7.2.
+// AMD version for up to 16 src1 columns, with MFMA on CDNA and WMMA on RDNA3 and RDNA4.
+// The warps of a block split K in units of 256 values. A lane loads the raw src0 data of its row and decodes the values of its MMA fragments.
+// The lane goes through a unit in MMQ_FEW_HIP_NSTEP steps of one sub-block of 32 values, MMQ_FEW_HIP_NI ints per step:
+//   CDNA:  the multi-block MFMAs multiply a different sub-block per block, the lane group g = l/16 decodes 2 sub-blocks.
+//          ncg == 0: 4-block MFMA 16x16x4 for 16 src1 columns. ncg > 0: 16-block MFMA 4x4x4 for 4*ncg src1 columns.
+//          With few columns the 16-block MFMA saves most of the work on C, with 16 columns it needs 4 times the MFMAs and registers.
+//   RDNA3: the WMMA needs the same A and B in both half-warps, a lane decodes all 8 sub-blocks.
+//   RDNA4: the lane half h = l/16 decodes the half of each sub-block that its WMMA fragments hold.
+// The src0 scales of a sub-block are applied to the int32 MMA results, the src1 scales come through the LDS of the warp.
 
-static constexpr __host__ __device__ bool mmq_few_wmma_supported(const ggml_type type) {
-    return type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K;
+static constexpr __host__ __device__ bool mmq_few_hip_supported(const ggml_type type) {
+    return type == GGML_TYPE_Q8_0 || type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K;
 }
 
-// the reduction over the warps
-static constexpr int MMQ_FEW_WMMA_NBYTES_SHARED = (MMQ_FEW_NWARPS - 1)*8*WARP_SIZE*sizeof(float);
+static constexpr int MMQ_FEW_HIP_MAX_NWARPS = 8;
 
-#if defined(AMD_WMMA_AVAILABLE)
+#if defined(AMD_MFMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
 
-// The A and B tiles of a lane for one WMMA, MIRRORED on RDNA3 where both half-warps hold the same data.
-#if defined(AMD_WMMA_256B_AVAILABLE)
-using mmq_few_tile_ab = tile<16, 4, int, DATA_LAYOUT_I_MAJOR_MIRRORED>;
+#if defined(AMD_MFMA_AVAILABLE)
+static constexpr int MMQ_FEW_HIP_NSTEP = 2; // sub-blocks per lane and unit
+static constexpr int MMQ_FEW_HIP_NI    = 8; // ints per sub-block and lane
+static constexpr int MMQ_FEW_HIP_NCB   = 4; // C registers per lane, block and column group
+static constexpr int MMQ_FEW_HIP_NDS   = 1; // float4 of src1 d and sum per lane and unit
+
+template <int ncg>
+using mmq_few_hip_tile_ab = tile_blocks<ncg == 0 ? 4 : 16, ncg == 0 ? 16 : 4, 1, int>;
+template <int ncg>
+using mmq_few_hip_tile_c  = tile_blocks<ncg == 0 ? 4 : 16, ncg == 0 ? 16 : 4, ncg == 0 ? 16 : 4, int, DATA_LAYOUT_J_MAJOR>;
 #else
-using mmq_few_tile_ab = tile<16, 4, int, DATA_LAYOUT_I_MAJOR>;
-#endif
-using mmq_few_tile_c = tile<16, 16, int, DATA_LAYOUT_J_MAJOR>;
+static constexpr int MMQ_FEW_HIP_NSTEP = 8;
+#if defined(AMD_WMMA_256B_AVAILABLE)
+static constexpr int MMQ_FEW_HIP_NI    = 8;
+template <int ncg>
+using mmq_few_hip_tile_ab = tile<16, 4, int, DATA_LAYOUT_I_MAJOR_MIRRORED>;
+#else
+static constexpr int MMQ_FEW_HIP_NI    = 4;
+template <int ncg>
+using mmq_few_hip_tile_ab = tile<16, 4, int, DATA_LAYOUT_I_MAJOR>;
+#endif // defined(AMD_WMMA_256B_AVAILABLE)
+static constexpr int MMQ_FEW_HIP_NCB   = 8;
+static constexpr int MMQ_FEW_HIP_NDS   = 2;
 
-// int32 per lane and WMMA, 4 on RDNA3 and 2 on RDNA4
-static constexpr int MMQ_FEW_WMMA_NE = mmq_few_tile_ab::ne;
+template <int ncg>
+using mmq_few_hip_tile_c = tile<16, 16, int, DATA_LAYOUT_J_MAJOR>;
+#endif // defined(AMD_MFMA_AVAILABLE)
 
-// The src1 fragments of a lane for one sub-block, see quantize.cuh.
-struct mmq_few_wmma_y {
-    int qs[2][MMQ_FEW_WMMA_NE]; // [hh] holds the values [16*hh, 16*hh + 16) of the WMMA
-    int ds[8];                  // d (D4) resp. (d, sum) (DS4) of the C columns, ds[v] of C.x[v]
+// ints of A and B per lane and MMA
+static constexpr int MMQ_FEW_HIP_NE = mmq_few_hip_tile_ab<0>::ne;
+
+template <int ncg>
+static constexpr int mmq_few_hip_ncgr() {
+    return ncg == 0 ? 1 : ncg;
+}
+
+// sum registers per lane and tile
+template <int ncg>
+static constexpr int mmq_few_hip_nc() {
+    return mmq_few_hip_ncgr<ncg>()*MMQ_FEW_HIP_NCB;
+}
+
+// blocks of C
+template <int ncg>
+static constexpr int mmq_few_hip_nblk() {
+#if defined(AMD_MFMA_AVAILABLE)
+    return ncg == 0 ? 4 : 1;
+#else
+    return 1;
+#endif // defined(AMD_MFMA_AVAILABLE)
+}
+
+// CDNA ncg == 0 and RDNA: the row is l%16. CDNA ncg > 0: lane l has block l/4, 16 lanes hold 4 rows and 4 lane groups.
+// A row then takes fewer L1 cache lines per 16 lanes.
+template <int ncg>
+static __device__ __forceinline__ int mmq_few_hip_row() {
+#if defined(AMD_MFMA_AVAILABLE)
+    return ncg == 0 ? threadIdx.x % 16 : 4*(threadIdx.x / 16) + threadIdx.x % 4;
+#else
+    return threadIdx.x % 16;
+#endif // defined(AMD_MFMA_AVAILABLE)
+}
+
+// CDNA: the lane group, which decodes the sub-blocks of one block of C. RDNA: the half of the warp.
+template <int ncg>
+static __device__ __forceinline__ int mmq_few_hip_slot() {
+#if defined(AMD_MFMA_AVAILABLE)
+    return ncg == 0 ? threadIdx.x / 16 : (threadIdx.x / 4) % 4;
+#else
+    return threadIdx.x / 16;
+#endif // defined(AMD_MFMA_AVAILABLE)
+}
+
+// the src1 column of sum register v, with the 16-block MFMA only lane group 0 stores the reduced sums
+template <int ncg>
+static __device__ __forceinline__ int mmq_few_hip_col(const int v) {
+#if defined(AMD_MFMA_AVAILABLE)
+    return ncg == 0 ? 4*(threadIdx.x / 16) + v : v;
+#else
+    return mmq_few_hip_tile_c<ncg>::get_i(v);
+#endif // defined(AMD_MFMA_AVAILABLE)
+}
+template <int ncg>
+static __device__ __forceinline__ bool mmq_few_hip_store_ok() {
+    return ncg == 0 || mmq_few_hip_slot<ncg>() == 0;
+}
+
+// the sub-block of step k of lane group g
+template <ggml_type type>
+static __device__ __forceinline__ int mmq_few_hip_sub(const int g, const int k) {
+#if defined(AMD_MFMA_AVAILABLE)
+    return type == GGML_TYPE_Q6_K ? 4*(g/2) + 2*k + g % 2 : 2*g + k;
+#else
+    GGML_UNUSED(g);
+    return k;
+#endif // defined(AMD_MFMA_AVAILABLE)
+}
+
+// the lane group of the sub-blocks in block bb of C
+template <int ncg>
+static __device__ __forceinline__ int mmq_few_hip_sb(const int bb) {
+    return ncg == 0 ? bb : mmq_few_hip_slot<ncg>();
+}
+
+// C = A @ B over n ints of A and B per lane
+template <int ncg, int n>
+static __device__ __forceinline__ void mmq_few_hip_mma(mmq_few_hip_tile_c<ncg> & C, const int * a, const int * b) {
+#pragma unroll
+    for (int l = 0; l < C.ne; ++l) {
+        C.x[l] = 0;
+    }
+#pragma unroll
+    for (int i = 0; i < n; i += MMQ_FEW_HIP_NE) {
+        mmq_few_hip_tile_ab<ncg> A;
+        mmq_few_hip_tile_ab<ncg> B;
+#pragma unroll
+        for (int e = 0; e < MMQ_FEW_HIP_NE; ++e) {
+            A.x[e] = a[i + e];
+            B.x[e] = b[i + e];
+        }
+        mma(C, A, B);
+    }
+}
+
+// n ints from the 4 byte aligned p
+template <int n>
+static __device__ __forceinline__ void mmq_few_hip_load_ints(int * dst, const int * p) {
+    __builtin_memcpy(dst, __builtin_assume_aligned(p, 4), n*sizeof(int));
+}
+
+// The raw src0 data of a lane for one unit and tile, loaded one unit ahead of its use (nstages == 2).
+// With the 2 byte aligned Q6_K the decoder shifts the 4 byte aligned words by the offset w[nw - 1].
+template <ggml_type type>
+static constexpr int mmq_few_hip_x_nw() {
+    constexpr int NI = MMQ_FEW_HIP_NI;
+    constexpr int NG = MMQ_FEW_HIP_NSTEP/2; // pairs of sub-blocks per lane
+    switch (type) {
+        case GGML_TYPE_Q4_K:   return 4 + NG*NI;          // header, qs
+        case GGML_TYPE_Q5_K:   return 4 + NG*NI + NI;     // header, qs, qh
+        case GGML_TYPE_Q8_0:   return NI == 4 ? 36 : 17*NG;
+        case GGML_TYPE_IQ4_NL: return NI == 4 ? 36 :  9*NG;
+        case GGML_TYPE_Q6_K:   return NI == 4 ? 43 : NG == 1 ? 25 : 55;
+        default:               return 1;
+    }
+}
+
+template <ggml_type type>
+struct mmq_few_hip_x {
+    int w[mmq_few_hip_x_nw<type>()];
 };
 
-// The C registers of a lane, on RDNA3 the ones with v >= 4 hold only the columns >= 8.
-template <bool half>
-static constexpr int mmq_few_wmma_nv() {
-    return half && MMQ_FEW_WMMA_NE == 4 ? 4 : 8;
-}
-
-// half: only the first 8 columns are used, the others are zero.
-template <bool half>
-static __device__ __forceinline__ mmq_few_wmma_y mmq_few_wmma_load_y(const int4 * y, const int s) {
-    const int m = threadIdx.x % 16;
-    const int h = threadIdx.x / 16;
-
-    mmq_few_wmma_y yf;
-    if constexpr (MMQ_FEW_WMMA_NE == 2) {
-        // RDNA4: the lane holds the values [16*hh + 8*h, 16*hh + 8*h + 8) of column m.
-        // The src1 quantize kernel zeroes the columns beyond ne1, a branch to skip the unused ones is more expensive than the loads.
-        const int2 * y2 = (const int2 *) y;
-        const int2 q0 = y2[(s*MMQ_FEW_WMMA_NCOLS + m)*4 + 0 + h];
-        const int2 q1 = y2[(s*MMQ_FEW_WMMA_NCOLS + m)*4 + 2 + h];
-        yf.qs[0][0] = q0.x; yf.qs[0][1] = q0.y;
-        yf.qs[1][0] = q1.x; yf.qs[1][1] = q1.y;
-    } else if (half && m >= MMQ_FEW_WMMA_NCOLS/2) {
-        yf.qs[0][0] = 0; yf.qs[0][1] = 0; yf.qs[0][2] = 0; yf.qs[0][3] = 0;
-        yf.qs[1][0] = 0; yf.qs[1][1] = 0; yf.qs[1][2] = 0; yf.qs[1][3] = 0;
-    } else {
-        const int4 q0 = y[(s*MMQ_FEW_WMMA_NCOLS + m)*2 + 0];
-        const int4 q1 = y[(s*MMQ_FEW_WMMA_NCOLS + m)*2 + 1];
-        yf.qs[0][0] = q0.x; yf.qs[0][1] = q0.y; yf.qs[0][2] = q0.z; yf.qs[0][3] = q0.w;
-        yf.qs[1][0] = q1.x; yf.qs[1][1] = q1.y; yf.qs[1][2] = q1.z; yf.qs[1][3] = q1.w;
-    }
-
-    if constexpr (MMQ_FEW_WMMA_NE == 2) {
-        // RDNA4: C.x[v] is the column 8*h + v
-        const int4 d0 = y[8*MMQ_FEW_WMMA_NCOLS*2 + 4*s + 0 + h];
-        const int4 d1 = y[8*MMQ_FEW_WMMA_NCOLS*2 + 4*s + 2 + h];
-        yf.ds[0] = d0.x; yf.ds[1] = d1.x; yf.ds[2] = d0.y; yf.ds[3] = d1.y;
-        yf.ds[4] = d0.z; yf.ds[5] = d1.z; yf.ds[6] = d0.w; yf.ds[7] = d1.w;
-    } else {
-        const int4 ds0 = y[8*MMQ_FEW_WMMA_NCOLS*2 + (s*2 + h)*2 + 0];
-        const int4 ds1 = half ? make_int4(0, 0, 0, 0) : y[8*MMQ_FEW_WMMA_NCOLS*2 + (s*2 + h)*2 + 1];
-        yf.ds[0] = ds0.x; yf.ds[1] = ds0.y; yf.ds[2] = ds0.z; yf.ds[3] = ds0.w;
-        yf.ds[4] = ds1.x; yf.ds[5] = ds1.y; yf.ds[6] = ds1.z; yf.ds[7] = ds1.w;
-    }
-    return yf;
-}
-
-template <mmq_q8_1_ds_layout ds_layout>
-static __device__ __forceinline__ float mmq_few_wmma_get_d(const mmq_few_wmma_y & yf, const int v) {
-    if constexpr (ds_layout == MMQ_Q8_1_DS_LAYOUT_D4) {
-        return __int_as_float(yf.ds[v]);
-    } else {
-        return __low2float(*(const half2 *) &yf.ds[v]);
-    }
-}
-
-static __device__ __forceinline__ float mmq_few_wmma_get_sum(const mmq_few_wmma_y & yf, const int v) {
-    return __high2float(*(const half2 *) &yf.ds[v]);
-}
-
-// n ints at the even byte offset o of the 4 byte aligned p, with whole 4 byte loads. In the unrolled decoders o is a constant.
-template <int n>
-static __device__ __forceinline__ void mmq_few_wmma_get_ints_b2(const char * p, const int o, int * dst) {
-    const int * w = (const int *) (p + (o & ~3));
-    if (o % 4 == 0) {
+// Q4_K, Q5_K: the qs of pair j of sub-blocks at w[4 + NI*j], the qh at w[4 + NG*NI].
+// Q8_0, IQ4_NL: the blocks 2j and 2j + 1. Q8_0 on RDNA4: the qs of the half at w[9j] (5 words) and w[9j + 5] (4 words).
+// Q6_K CDNA: ql (9 words), qh (9), scales (5), d and offset. RDNA3: words [0, 52) of the block, the last scale word, d and offset.
+// Q6_K RDNA4: the 2 pieces of 8 bytes of the half of each ql and qh pair, 3 words each, then the scales, d and offset.
+template <ggml_type type, int ncg>
+static __device__ __forceinline__ void mmq_few_hip_load_x(mmq_few_hip_x<type> & xr, const char * x) {
+    constexpr int NI = MMQ_FEW_HIP_NI;
+    constexpr int NG = MMQ_FEW_HIP_NSTEP/2;
+    const int g = mmq_few_hip_slot<ncg>();
+    // byte offset of the data of the lane in a pair of sub-blocks resp. the pair of the lane group
+    const int h16 = NI == 4 ? 16*g : 0;
+    const int pg  = NG == 1 ? g : 0;
+    if constexpr (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K) {
+        using block_t = std::conditional_t<type == GGML_TYPE_Q4_K, block_q4_K, block_q5_K>;
+        const block_t * bx = (const block_t *) __builtin_assume_aligned(x, 16);
+        mmq_few_hip_load_ints<4>(xr.w, (const int *) bx); // dm and the 12 scale bytes
 #pragma unroll
-        for (int i = 0; i < n; ++i) {
-            dst[i] = w[i];
-        }
-    } else {
-        int lo = w[0];
+        for (int j = 0; j < NG; ++j) {
 #pragma unroll
-        for (int i = 0; i < n; ++i) {
-            const int hi = w[i + 1];
-            dst[i] = __builtin_amdgcn_alignbyte(hi, lo, 2);
-            lo = hi;
-        }
-    }
-}
-
-static __device__ __forceinline__ void mmq_few_wmma(mmq_few_tile_c & C, const int * a, const int * b) {
-    mmq_few_tile_ab A;
-    mmq_few_tile_ab B;
-#pragma unroll
-    for (int l = 0; l < MMQ_FEW_WMMA_NE; ++l) {
-        A.x[l] = a[l];
-        B.x[l] = b[l];
-    }
-    mma(C, A, B);
-}
-
-// vec_dot: one unit of 256 values of row l%16, x points to its data, y to the src1 fragments of the unit.
-// The decoders write sub-block s of the row to b[8], the int32 at index i holds the values [4i, 4i + 4).
-// One WMMA uses b + 4*hh + i0, with i0 = (4 - MMQ_FEW_WMMA_NE)*(l/16) the offset of the values of the lane.
-
-template <ggml_type type, bool half>
-static __device__ __forceinline__ void mmq_few_wmma_vec_dot_q45_K(const char * x, const int4 * y, float (&sum)[8]) {
-    using block_t = std::conditional_t<type == GGML_TYPE_Q4_K, block_q4_K, block_q5_K>;
-    const block_t * bx = (const block_t *) __builtin_assume_aligned(x, 16);
-
-    const int4  hdr       = *(const int4 *) bx; // dm and the 12 scale bytes
-    const int   scales[3] = {hdr.y, hdr.z, hdr.w};
-    const int   sc[2]     = {unpack_scales_q45_K(scales, 0), unpack_scales_q45_K(scales, 1)};
-    const int   mn[2]     = {unpack_scales_q45_K(scales, 2), unpack_scales_q45_K(scales, 3)};
-    const float2 dm       = __half22float2(bx->dm);
-
-    [[maybe_unused]] int qh[8]; // Q5_K: bit s holds the high bit of sub-block s
-    if constexpr (type == GGML_TYPE_Q5_K) {
-#pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            qh[i] = get_int_b4(bx->qh, i);
-        }
-    }
-
-    float sum_d[8] = {0.0f};
-    float sum_m[8] = {0.0f};
-    const int i0 = (4 - MMQ_FEW_WMMA_NE)*(threadIdx.x / 16);
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        int qs[8];
-#pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            qs[i] = get_int_b4(bx->qs + 32*j, i);
-        }
-#pragma unroll
-        for (int s = 2*j; s < 2*j + 2; ++s) {
-            int b[8];
-#pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                b[i] = (qs[i] >> (4*(s % 2))) & 0x0F0F0F0F;
-                if constexpr (type == GGML_TYPE_Q5_K) {
-                    b[i] |= ((qh[i] >> s) & 0x01010101) << 4;
-                }
-            }
-            const int   ls = (sc[s/4] >> (8*(s % 4))) & 0xFF;
-            const float m  = (mn[s/4] >> (8*(s % 4))) & 0xFF;
-
-            const mmq_few_wmma_y yf = mmq_few_wmma_load_y<half>(y, s);
-            mmq_few_tile_c C;
-            mmq_few_wmma(C, yf.qs[0], b + i0 + 0);
-            mmq_few_wmma(C, yf.qs[1], b + i0 + 4);
-#pragma unroll
-            for (int v = 0; v < mmq_few_wmma_nv<half>(); ++v) {
-                sum_d[v] += mmq_few_wmma_get_d<MMQ_Q8_1_DS_LAYOUT_DS4>(yf, v) * float(C.x[v]*ls);
-                sum_m[v] += m * mmq_few_wmma_get_sum(yf, v);
+            for (int i = 0; i < NI; i += 4) {
+                mmq_few_hip_load_ints<4>(xr.w + 4 + NI*j + i, (const int *) (bx->qs + 32*(pg + j) + h16) + i);
             }
         }
-    }
+        if constexpr (type == GGML_TYPE_Q5_K) {
 #pragma unroll
-    for (int v = 0; v < 8; ++v) {
-        sum[v] += dm.x*sum_d[v] - dm.y*sum_m[v];
-    }
-}
-
-// Q6_K has a scale per 16 values, one WMMA per half of a sub-block.
-template <bool half>
-static __device__ __forceinline__ void mmq_few_wmma_vec_dot_q6_K(const char * x, const int4 * y, float (&sum)[8]) {
-    const block_q6_K * bx = (const block_q6_K *) x;
-    const float d = __half2float(bx->d);
-
-    float sum_d[8] = {0.0f};
-    const int i0 = (4 - MMQ_FEW_WMMA_NE)*(threadIdx.x / 16);
-#pragma unroll
-    for (int n = 0; n < 2; ++n) {
-        int ql[2][8]; // [ql offset 0 or 32]
-        int qh[8];
-#pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            ql[0][i] = get_int_b2(bx->ql + 64*n,      i);
-            ql[1][i] = get_int_b2(bx->ql + 64*n + 32, i);
-            qh[i]    = get_int_b2(bx->qh + 32*n,      i);
-        }
-        const int sc[2] = {get_int_b2(bx->scales + 8*n, 0), get_int_b2(bx->scales + 8*n, 1)};
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const int s = 4*n + j;
-            int b[8];
-#pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                b[i] = __vsub4(((ql[j % 2][i] >> (4*(j/2))) & 0x0F0F0F0F) | (((qh[i] >> (2*j)) & 0x03030303) << 4), 0x20202020);
-            }
-            const int sc_lo = (int8_t) (sc[j/2] >> (16*(j % 2) + 0)); // scale of the values [0, 16)
-            const int sc_hi = (int8_t) (sc[j/2] >> (16*(j % 2) + 8)); // scale of the values [16, 32)
-
-            const mmq_few_wmma_y yf = mmq_few_wmma_load_y<half>(y, s);
-            mmq_few_tile_c C_lo;
-            mmq_few_tile_c C_hi;
-            mmq_few_wmma(C_lo, yf.qs[0], b + i0 + 0);
-            mmq_few_wmma(C_hi, yf.qs[1], b + i0 + 4);
-#pragma unroll
-            for (int v = 0; v < mmq_few_wmma_nv<half>(); ++v) {
-                sum_d[v] += mmq_few_wmma_get_d<MMQ_Q8_1_DS_LAYOUT_D4>(yf, v) * float(C_lo.x[v]*sc_lo + C_hi.x[v]*sc_hi);
+            for (int i = 0; i < NI; i += 4) {
+                mmq_few_hip_load_ints<4>(xr.w + 4 + NG*NI + i, (const int *) (bx->qh + h16) + i);
             }
         }
-    }
+    } else if constexpr (type == GGML_TYPE_Q8_0) {
+        // the pairs of blocks of 34 bytes at word 17j
+        const int * p = (const int *) __builtin_assume_aligned(x, 16) + 17*pg;
 #pragma unroll
-    for (int v = 0; v < 8; ++v) {
-        sum[v] += d*sum_d[v];
-    }
-}
-
-// IQ4_NL has a block with its own scale per 32 values.
-template <bool half>
-static __device__ __forceinline__ void mmq_few_wmma_vec_dot_iq4_nl(const char * x, const int4 * y, float (&sum)[8]) {
-    const int i0 = (4 - MMQ_FEW_WMMA_NE)*(threadIdx.x / 16);
-#pragma unroll
-    for (int s = 0; s < 8; ++s) {
-        // a unit starts 16 byte aligned, the qs of every second block 2 bytes off a 4 byte boundary
-        const char * xa = (const char *) __builtin_assume_aligned(x, 16);
-        int q4[4];
-        mmq_few_wmma_get_ints_b2<4>(xa, int(sizeof(block_iq4_nl))*s + 2, q4);
-        int b[8];
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const int2 v = get_int_from_table_16(q4[i], kvalues_iq4nl);
-            b[i + 0] = v.x;
-            b[i + 4] = v.y;
+        for (int j = 0; j < NG; ++j) {
+            if constexpr (NI == 4) {
+                // the qs [16h, 16h + 16) of block 2j at byte 16h + 2, the ones of block 2j + 1 at byte 36 + 16h
+                mmq_few_hip_load_ints<5>(xr.w + 9*j + 0, p + 17*j + 4*g);
+                mmq_few_hip_load_ints<4>(xr.w + 9*j + 5, p + 17*j + 9 + 4*g);
+            } else {
+                mmq_few_hip_load_ints<4>(xr.w + 17*j +  0, p + 17*j +  0);
+                mmq_few_hip_load_ints<4>(xr.w + 17*j +  4, p + 17*j +  4);
+                mmq_few_hip_load_ints<4>(xr.w + 17*j +  8, p + 17*j +  8);
+                mmq_few_hip_load_ints<4>(xr.w + 17*j + 12, p + 17*j + 12);
+                xr.w[17*j + 16] = p[17*j + 16];
+            }
         }
-        const float d = __half2float(((const block_iq4_nl *) xa + s)->d);
-
-        const mmq_few_wmma_y yf = mmq_few_wmma_load_y<half>(y, s);
-        mmq_few_tile_c C;
-        mmq_few_wmma(C, yf.qs[0], b + i0 + 0);
-        mmq_few_wmma(C, yf.qs[1], b + i0 + 4);
+    } else if constexpr (type == GGML_TYPE_IQ4_NL) {
+        // the pairs of blocks of 18 bytes at word 9j, both halves of RDNA4 need all qs for their nibble
+        constexpr int NP = NI == 4 ? 4 : NG;
+        const int * p = (const int *) __builtin_assume_aligned(x, 16) + 9*pg;
 #pragma unroll
-        for (int v = 0; v < mmq_few_wmma_nv<half>(); ++v) {
-            sum[v] += d*mmq_few_wmma_get_d<MMQ_Q8_1_DS_LAYOUT_D4>(yf, v) * float(C.x[v]);
+        for (int j = 0; j < NP; ++j) {
+            mmq_few_hip_load_ints<4>(xr.w + 9*j + 0, p + 9*j + 0);
+            mmq_few_hip_load_ints<4>(xr.w + 9*j + 4, p + 9*j + 4);
+            xr.w[9*j + 8] = p[9*j + 8];
         }
-    }
-}
-
-template <ggml_type type, bool half>
-static __device__ __forceinline__ void mmq_few_wmma_vec_dot(const char * x, const int4 * y, float (&sum)[8]) {
-    if constexpr (type == GGML_TYPE_IQ4_NL) {
-        mmq_few_wmma_vec_dot_iq4_nl<half>(x, y, sum);
-    } else if constexpr (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K) {
-        mmq_few_wmma_vec_dot_q45_K<type, half>(x, y, sum);
     } else if constexpr (type == GGML_TYPE_Q6_K) {
-        mmq_few_wmma_vec_dot_q6_K<half>(x, y, sum);
+        // Q6_K units are only 2 byte aligned: read 4 byte aligned words, the decoder shifts them by the offset
+        constexpr int nw  = mmq_few_hip_x_nw<type>();
+        const int     off = (uintptr_t) x % 4;
+        const int *   p   = (const int *) (x - off);
+        if constexpr (NI == 4) {
+#pragma unroll
+            for (int e = 0; e < 8; ++e) { // ql: pair e/2, piece e%2
+                mmq_few_hip_load_ints<3>(xr.w + 3*e, p + 8*(e/2) + 4*(e % 2) + 2*g);
+            }
+#pragma unroll
+            for (int e = 0; e < 4; ++e) { // qh
+                mmq_few_hip_load_ints<3>(xr.w + 24 + 3*e, p + 32 + 8*(e/2) + 4*(e % 2) + 2*g);
+            }
+            mmq_few_hip_load_ints<4>(xr.w + 36, p + 48);
+        } else if constexpr (NG == 1) {
+            mmq_few_hip_load_ints<9>(xr.w +  0, p + 8*g);           // ql bytes [32g, 32g + 32)
+            mmq_few_hip_load_ints<9>(xr.w +  9, p + 32 + 8*(g/2));  // qh bytes [32*(g/2), 32*(g/2) + 32)
+            mmq_few_hip_load_ints<4>(xr.w + 18, p + 48);            // scales
+        } else {
+            mmq_few_hip_load_ints<48>(xr.w, p);
+            mmq_few_hip_load_ints<4>(xr.w + 48, p + 48);
+        }
+        xr.w[nw - 3] = p[off == 0 ? 51 : 52]; // only used with off == 2, stays inside the unit
+        xr.w[nw - 2] = *(const uint16_t *) &((const block_q6_K *) x)->d;
+        xr.w[nw - 1] = off;
     } else {
         static_assert(type == GGML_TYPE_COUNT, "unsupported type");
     }
 }
 
-#endif // defined(AMD_WMMA_AVAILABLE)
+// The src1 data of a lane for one unit, see quantize.cuh. The columns beyond ne1 are zero.
+// The d and sum values of a unit are read with 1 (CDNA) resp. 2 (RDNA) loads per lane, then go through the LDS of the warp to the lanes that need them.
+template <int ncg>
+struct mmq_few_hip_y {
+    int    qs[mmq_few_hip_ncgr<ncg>()][MMQ_FEW_HIP_NSTEP][MMQ_FEW_HIP_NI]; // B of step k of column group cg in qs[cg][k]
+    float4 ds[MMQ_FEW_HIP_NDS];
+};
 
-// The warps split K in units of 256 values, a block has 16 src0 rows. half: at most 8 src1 columns.
-template <ggml_type type, bool half>
-__launch_bounds__(MMQ_FEW_NWARPS*WARP_SIZE, 1)
-static __global__ void mul_mat_q_few_wmma(
+template <int ncg>
+static __device__ __forceinline__ void mmq_few_hip_load_y(mmq_few_hip_y<ncg> & yr, const int4 * y) {
+#if defined(AMD_MFMA_AVAILABLE)
+    if constexpr (ncg == 0) {
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int4 q = y[k*64 + threadIdx.x];
+            yr.qs[0][k/2][4*(k % 2) + 0] = q.x;
+            yr.qs[0][k/2][4*(k % 2) + 1] = q.y;
+            yr.qs[0][k/2][4*(k % 2) + 2] = q.z;
+            yr.qs[0][k/2][4*(k % 2) + 3] = q.w;
+        }
+    } else {
+        // 16 consecutive lanes read 256 consecutive bytes, 4 lane groups of 4 columns
+#pragma unroll
+        for (int cg = 0; cg < ncg; ++cg) {
+#pragma unroll
+            for (int c = 0; c < 2; ++c) {
+#pragma unroll
+                for (int k = 0; k < 2; ++k) {
+                    const int4 q = y[((cg*2 + c)*2 + k)*16 + threadIdx.x % 16];
+                    yr.qs[cg][c][4*k + 0] = q.x;
+                    yr.qs[cg][c][4*k + 1] = q.y;
+                    yr.qs[cg][c][4*k + 2] = q.z;
+                    yr.qs[cg][c][4*k + 3] = q.w;
+                }
+            }
+        }
+    }
+#else
+    const int m = threadIdx.x % 16;
+    const int h = threadIdx.x / 16;
+#pragma unroll
+    for (int s = 0; s < 8; ++s) {
+#pragma unroll
+        for (int k = 0; k < MMQ_FEW_HIP_NI/4; ++k) {
+            const int4 q = y[(s*MMQ_FEW_HIP_NCOLS + m)*2 + (MMQ_FEW_HIP_NI == 8 ? k : h)];
+            yr.qs[0][s][4*k + 0] = q.x;
+            yr.qs[0][s][4*k + 1] = q.y;
+            yr.qs[0][s][4*k + 2] = q.z;
+            yr.qs[0][s][4*k + 3] = q.w;
+        }
+    }
+#endif // defined(AMD_MFMA_AVAILABLE)
+#pragma unroll
+    for (int k = 0; k < MMQ_FEW_HIP_NDS; ++k) {
+        yr.ds[k] = ((const float4 *) (y + 256))[k*ggml_cuda_get_physical_warp_size() + threadIdx.x];
+    }
+}
+
+// ds[4*s + k]: d of sub-block s of the columns 4k + r (CDNA) resp. of the C registers 4*(k % 2) + r of half k/2 (RDNA), ds[32 + 4*s + k]: sum (DS4)
+template <int ncg>
+static __device__ __forceinline__ const float4 * mmq_few_hip_store_ds(const mmq_few_hip_y<ncg> & yr, float4 * ds_warp) {
+    __builtin_amdgcn_wave_barrier(); // the previous unit is read
+#pragma unroll
+    for (int k = 0; k < MMQ_FEW_HIP_NDS; ++k) {
+        ds_warp[k*ggml_cuda_get_physical_warp_size() + threadIdx.x] = yr.ds[k];
+    }
+    __builtin_amdgcn_wave_barrier();
+    return ds_warp;
+}
+
+// the d (o == 0) or sum (o == 32) of sub-block s for the C registers of a block of column group cg
+template <int ncg>
+static __device__ __forceinline__ void mmq_few_hip_get_ds(const float4 * ds, const int o, const int s, const int cg, float (&v)[MMQ_FEW_HIP_NCB]) {
+#if defined(AMD_MFMA_AVAILABLE)
+    const float4 a = ds[o + 4*s + (ncg == 0 ? threadIdx.x / 16 : cg)];
+    v[0] = a.x; v[1] = a.y; v[2] = a.z; v[3] = a.w;
+#else
+    GGML_UNUSED(cg);
+    const float4 a = ds[o + 4*s + 2*(threadIdx.x / 16) + 0];
+    const float4 b = ds[o + 4*s + 2*(threadIdx.x / 16) + 1];
+    v[0] = a.x; v[1] = a.y; v[2] = a.z; v[3] = a.w;
+    v[4] = b.x; v[5] = b.y; v[6] = b.z; v[7] = b.w;
+#endif // defined(AMD_MFMA_AVAILABLE)
+}
+
+// vec_dot: one unit of 256 values of the nrt tiles of 16 rows.
+// Step k decodes the ints b of sub-block mmq_few_hip_sub(slot, k) of the lane, block bb of C then holds sub-block mmq_few_hip_sub(mmq_few_hip_sb(bb), k).
+
+template <ggml_type type, int ncg, int nrt>
+static __device__ __forceinline__ void mmq_few_hip_vec_dot_q45_K(
+        const mmq_few_hip_x<type> (&xr)[nrt], const mmq_few_hip_y<ncg> & yr, const float4 * ds, float (&sum)[nrt][mmq_few_hip_nc<ncg>()]) {
+    constexpr int NI   = MMQ_FEW_HIP_NI;
+    constexpr int NG   = MMQ_FEW_HIP_NSTEP/2;
+    constexpr int NCB  = MMQ_FEW_HIP_NCB;
+    constexpr int ncgr = mmq_few_hip_ncgr<ncg>();
+    const int g = mmq_few_hip_slot<ncg>();
+#pragma unroll
+    for (int t = 0; t < nrt; ++t) {
+        const int  * w         = xr[t].w;
+        const int    scales[3] = {w[1], w[2], w[3]};
+        const int    sc[2]     = {unpack_scales_q45_K(scales, 0), unpack_scales_q45_K(scales, 1)};
+        const int    mn[2]     = {unpack_scales_q45_K(scales, 2), unpack_scales_q45_K(scales, 3)};
+        const float2 dm        = __half22float2(*(const half2 *) &w[0]);
+
+        float sum_d[ncgr][NCB] = {};
+        float sum_m[ncgr][NCB] = {};
+#pragma unroll
+        for (int k = 0; k < MMQ_FEW_HIP_NSTEP; ++k) {
+            int b[NI];
+#pragma unroll
+            for (int i = 0; i < NI; ++i) {
+                b[i] = (w[4 + NI*(k/2) + i] >> (4*(k % 2))) & 0x0F0F0F0F;
+                if constexpr (type == GGML_TYPE_Q5_K) {
+                    // bit s of qh holds the high bit of sub-block s
+                    b[i] |= ((w[4 + NG*NI + i] >> mmq_few_hip_sub<type>(g, k)) & 0x01010101) << 4;
+                }
+            }
+#pragma unroll
+            for (int cg = 0; cg < ncgr; ++cg) {
+                mmq_few_hip_tile_c<ncg> C;
+                mmq_few_hip_mma<ncg, NI>(C, yr.qs[cg][k], b);
+#pragma unroll
+                for (int bb = 0; bb < mmq_few_hip_nblk<ncg>(); ++bb) {
+                    const int s  = mmq_few_hip_sub<type>(mmq_few_hip_sb<ncg>(bb), k);
+                    const int ls = ((s < 4 ? sc[0] : sc[1]) >> (8*(s % 4))) & 0xFF;
+                    float dy[NCB];
+                    mmq_few_hip_get_ds<ncg>(ds, 0, s, cg, dy);
+#pragma unroll
+                    for (int r = 0; r < NCB; ++r) {
+                        sum_d[cg][r] += dy[r] * float(__mul24(C.x[NCB*bb + r], ls));
+                    }
+                }
+            }
+        }
+        // the mins of the sub-blocks of the C registers
+#pragma unroll
+        for (int k = 0; k < MMQ_FEW_HIP_NSTEP; ++k) {
+#pragma unroll
+            for (int bb = 0; bb < mmq_few_hip_nblk<ncg>(); ++bb) {
+                const int   s = mmq_few_hip_sub<type>(mmq_few_hip_sb<ncg>(bb), k);
+                const float m = ((s < 4 ? mn[0] : mn[1]) >> (8*(s % 4))) & 0xFF;
+#pragma unroll
+                for (int cg = 0; cg < ncgr; ++cg) {
+                    float sy[NCB];
+                    mmq_few_hip_get_ds<ncg>(ds, 32, s, cg, sy);
+#pragma unroll
+                    for (int r = 0; r < NCB; ++r) {
+                        sum_m[cg][r] += m * sy[r];
+                    }
+                }
+            }
+        }
+#pragma unroll
+        for (int cg = 0; cg < ncgr; ++cg) {
+#pragma unroll
+            for (int r = 0; r < NCB; ++r) {
+                sum[t][NCB*cg + r] += dm.x*sum_d[cg][r] - dm.y*sum_m[cg][r];
+            }
+        }
+    }
+}
+
+// Q6_K has a scale per 16 values: one MMA chain per half of a sub-block.
+// Sub-block s = 4n + j has the ql of pair 2n + j%2 of 32 bytes, nibble j/2, and the 2 bit field j of qh pair n.
+template <int ncg, int nrt>
+static __device__ __forceinline__ void mmq_few_hip_vec_dot_q6_K(
+        const mmq_few_hip_x<GGML_TYPE_Q6_K> (&xr)[nrt], const mmq_few_hip_y<ncg> & yr, const float4 * ds, float (&sum)[nrt][mmq_few_hip_nc<ncg>()]) {
+    constexpr int NI   = MMQ_FEW_HIP_NI;
+    constexpr int NCB  = MMQ_FEW_HIP_NCB;
+    constexpr int ncgr = mmq_few_hip_ncgr<ncg>();
+    constexpr int nw   = mmq_few_hip_x_nw<GGML_TYPE_Q6_K>();
+    constexpr int NQL  = MMQ_FEW_HIP_NSTEP/2; // ql pairs per lane
+    constexpr int NQH  = MMQ_FEW_HIP_NSTEP/4; // qh pairs per lane, 1 on CDNA
+    const int g = mmq_few_hip_slot<ncg>();
+#pragma unroll
+    for (int t = 0; t < nrt; ++t) {
+        const int * w   = xr[t].w;
+        const int   off = w[nw - 1];
+        int ql[NQL][NI];
+        int qh[NQH > 0 ? NQH : 1][NI];
+        int sc[4];
+        if constexpr (NI == 4) {
+            // RDNA4: the ints [2h, 2h + 2) and [4 + 2h, 4 + 2h + 2) of the sub-block, the order of the src1 data of Q6_K
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                ql[e/2][2*(e % 2) + 0] = __builtin_amdgcn_alignbyte(w[3*e + 1], w[3*e + 0], off);
+                ql[e/2][2*(e % 2) + 1] = __builtin_amdgcn_alignbyte(w[3*e + 2], w[3*e + 1], off);
+            }
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                qh[e/2][2*(e % 2) + 0] = __builtin_amdgcn_alignbyte(w[24 + 3*e + 1], w[24 + 3*e + 0], off);
+                qh[e/2][2*(e % 2) + 1] = __builtin_amdgcn_alignbyte(w[24 + 3*e + 2], w[24 + 3*e + 1], off);
+            }
+            const int ws[5] = {w[36], w[37], w[38], w[39], w[nw - 3]};
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                sc[i] = __builtin_amdgcn_alignbyte(ws[i + 1], ws[i], off);
+            }
+        } else {
+            // CDNA: ql at w[0], qh at w[9], scales at w[18]. RDNA3: ql at w[0], qh at w[32], scales at w[48].
+            constexpr int oh = NQL == 1 ?  9 : 32;
+            constexpr int os = NQL == 1 ? 18 : 48;
+#pragma unroll
+            for (int j = 0; j < NQL; ++j) {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    ql[j][i] = __builtin_amdgcn_alignbyte(w[8*j + i + 1], w[8*j + i], off);
+                }
+            }
+#pragma unroll
+            for (int j = 0; j < (NQH > 0 ? NQH : 1); ++j) {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    qh[j][i] = __builtin_amdgcn_alignbyte(w[oh + 8*j + i + 1], w[oh + 8*j + i], off);
+                }
+            }
+            const int ws[5] = {w[os], w[os + 1], w[os + 2], w[os + 3], w[nw - 3]};
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                sc[i] = __builtin_amdgcn_alignbyte(ws[i + 1], ws[i], off);
+            }
+        }
+        const float d = __half2float(__ushort_as_half((unsigned short) w[nw - 2]));
+
+        float sum_d[ncgr][NCB] = {};
+#pragma unroll
+        for (int k = 0; k < MMQ_FEW_HIP_NSTEP; ++k) {
+            // CDNA: the pair of the lane group, nibble k. RDNA: sub-block k.
+            const int jl     = NQL == 1 ? 0 : 2*(k/4) + k % 2;
+            const int jh     = NQL == 1 ? 0 : k/4;
+            const int nibble = NQL == 1 ? k : (k % 4)/2;
+            const int field  = mmq_few_hip_sub<GGML_TYPE_Q6_K>(g, k) % 4;
+            int b[NI];
+#pragma unroll
+            for (int i = 0; i < NI; ++i) {
+                b[i] = __vsub4(((ql[jl][i] >> (4*nibble)) & 0x0F0F0F0F) | (((qh[jh][i] >> (2*field)) & 0x03030303) << 4), 0x20202020);
+            }
+#pragma unroll
+            for (int cg = 0; cg < ncgr; ++cg) {
+                mmq_few_hip_tile_c<ncg> C_lo;
+                mmq_few_hip_tile_c<ncg> C_hi;
+                mmq_few_hip_mma<ncg, NI/2>(C_lo, yr.qs[cg][k] + 0,    b + 0);
+                mmq_few_hip_mma<ncg, NI/2>(C_hi, yr.qs[cg][k] + NI/2, b + NI/2);
+#pragma unroll
+                for (int bb = 0; bb < mmq_few_hip_nblk<ncg>(); ++bb) {
+                    const int s     = mmq_few_hip_sub<GGML_TYPE_Q6_K>(mmq_few_hip_sb<ncg>(bb), k);
+                    const int sc2   = s < 2 ? sc[0] : s < 4 ? sc[1] : s < 6 ? sc[2] : sc[3];
+                    const int scs   = sc2 >> (16*(s % 2)); // the scales 2s and 2s + 1
+                    const int sc_lo = (int8_t) (scs >> 0);
+                    const int sc_hi = (int8_t) (scs >> 8);
+                    float dy[NCB];
+                    mmq_few_hip_get_ds<ncg>(ds, 0, s, cg, dy);
+#pragma unroll
+                    for (int r = 0; r < NCB; ++r) {
+                        sum_d[cg][r] += dy[r] * float(__mul24(C_lo.x[NCB*bb + r], sc_lo) + __mul24(C_hi.x[NCB*bb + r], sc_hi));
+                    }
+                }
+            }
+        }
+#pragma unroll
+        for (int cg = 0; cg < ncgr; ++cg) {
+#pragma unroll
+            for (int r = 0; r < NCB; ++r) {
+                sum[t][NCB*cg + r] += d*sum_d[cg][r];
+            }
+        }
+    }
+}
+
+// Q8_0 and IQ4_NL have a block with its own d per 32 values. On CDNA with ncg == 0 the d of the other lane groups come from their lanes.
+template <ggml_type type, int ncg, int nrt>
+static __device__ __forceinline__ void mmq_few_hip_vec_dot_q8_0_iq4_nl(
+        const mmq_few_hip_x<type> (&xr)[nrt], const mmq_few_hip_y<ncg> & yr, const float4 * ds, float (&sum)[nrt][mmq_few_hip_nc<ncg>()]) {
+    constexpr int NI   = MMQ_FEW_HIP_NI;
+    constexpr int NG   = MMQ_FEW_HIP_NSTEP/2; // pairs of blocks per lane
+    constexpr int NCB  = MMQ_FEW_HIP_NCB;
+    constexpr int ncgr = mmq_few_hip_ncgr<ncg>();
+    constexpr int nblk = mmq_few_hip_nblk<ncg>();
+    // the 4 byte words of a pair of blocks, the d of the first block in the low half of word 0, the qs follow it
+    constexpr int nw = type == GGML_TYPE_Q8_0 ? 17 : 9;
+    constexpr int nq = nw/2; // qs words per block, the second block starts at word nq
+    const int h = threadIdx.x / 16;
+#pragma unroll
+    for (int t = 0; t < nrt; ++t) {
+        const int * w = xr[t].w;
+
+        // CDNA: dx[bb] holds the d of the blocks of lane group bb. RDNA: dx[j] holds the d of pair j.
+        constexpr int ndx = NG == 1 ? nblk : NG;
+        float2 dx[ndx];
+#pragma unroll
+        for (int j = 0; j < ndx; ++j) {
+            int dd;
+            if constexpr (type == GGML_TYPE_Q8_0 && NI == 4) {
+                // half 0 has the d of block 2j in the low bytes of its word 9j, half 1 the d of block 2j + 1 in the high bytes of its word 9j + 4
+                const int mine  = h == 0 ? w[9*j] : w[9*j + 4];
+                const int other = __shfl_xor(mine, 16, 32);
+                dd = ((h == 0 ? mine : other) & 0x0000FFFF) | ((h == 0 ? other : mine) & 0xFFFF0000);
+            } else {
+                const int jw = NG == 1 ? 0 : j;
+                dd = (w[nw*jw] & 0x0000FFFF) | (w[nw*jw + nq] & 0xFFFF0000);
+                if constexpr (NG == 1 && ncg == 0) {
+                    dd = __shfl(dd, 16*j + threadIdx.x % 16, 64);
+                }
+            }
+            dx[j] = __half22float2(*(const half2 *) &dd);
+        }
+
+#pragma unroll
+        for (int k = 0; k < MMQ_FEW_HIP_NSTEP; ++k) {
+            const int j = k/2; // pair
+            const int c = k % 2; // block in pair
+            int b[NI];
+            if constexpr (type == GGML_TYPE_Q8_0 && NI == 4) {
+                if (c == 0) {
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        b[i] = __builtin_amdgcn_alignbyte(w[9*j + i + 1], w[9*j + i], 2);
+                    }
+                } else {
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        b[i] = w[9*j + 5 + i];
+                    }
+                }
+            } else {
+                // the 16 qs bytes of IQ4_NL hold the values [0, 16) in the low and [16, 32) in the high nibbles
+                constexpr int nqi = type == GGML_TYPE_Q8_0 ? 8 : 4;
+                int q[nqi];
+#pragma unroll
+                for (int i = 0; i < nqi; ++i) {
+                    q[i] = c == 0 ? __builtin_amdgcn_alignbyte(w[nw*j + i + 1], w[nw*j + i], 2) : w[nw*j + nq + 1 + i];
+                }
+                if constexpr (type == GGML_TYPE_Q8_0) {
+#pragma unroll
+                    for (int i = 0; i < NI; ++i) {
+                        b[i] = q[i];
+                    }
+                } else if constexpr (NI == 4) {
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        b[i] = get_int_from_table_16(q[i] >> (4*h), kvalues_iq4nl).x;
+                    }
+                } else {
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        const int2 v = get_int_from_table_16(q[i], kvalues_iq4nl);
+                        b[i + 0] = v.x;
+                        b[i + 4] = v.y;
+                    }
+                }
+            }
+#pragma unroll
+            for (int cg = 0; cg < ncgr; ++cg) {
+                mmq_few_hip_tile_c<ncg> C;
+                mmq_few_hip_mma<ncg, NI>(C, yr.qs[cg][k], b);
+#pragma unroll
+                for (int bb = 0; bb < nblk; ++bb) {
+                    const int    s  = mmq_few_hip_sub<type>(mmq_few_hip_sb<ncg>(bb), k);
+                    const float2 dp = dx[NG == 1 ? bb : j];
+                    const float  dxs = c == 0 ? dp.x : dp.y;
+                    float dy[NCB];
+                    mmq_few_hip_get_ds<ncg>(ds, 0, s, cg, dy);
+#pragma unroll
+                    for (int r = 0; r < NCB; ++r) {
+                        sum[t][NCB*cg + r] += dxs*dy[r] * float(C.x[NCB*bb + r]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+template <ggml_type type, int ncg, int nrt>
+static __device__ __forceinline__ void mmq_few_hip_vec_dot(
+        const mmq_few_hip_x<type> (&xr)[nrt], const mmq_few_hip_y<ncg> & yr, const float4 * ds, float (&sum)[nrt][mmq_few_hip_nc<ncg>()]) {
+    if constexpr (type == GGML_TYPE_Q8_0 || type == GGML_TYPE_IQ4_NL) {
+        mmq_few_hip_vec_dot_q8_0_iq4_nl<type, ncg, nrt>(xr, yr, ds, sum);
+    } else if constexpr (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K) {
+        mmq_few_hip_vec_dot_q45_K<type, ncg, nrt>(xr, yr, ds, sum);
+    } else if constexpr (type == GGML_TYPE_Q6_K) {
+        mmq_few_hip_vec_dot_q6_K<ncg, nrt>(xr, yr, ds, sum);
+    } else {
+        static_assert(type == GGML_TYPE_COUNT, "unsupported type");
+    }
+}
+
+#endif // defined(AMD_MFMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+
+// Units in flight per warp: the loads of a unit are issued nstages - 1 units ahead of its use.
+// On RDNA3 the raw data of a unit is 4 times that of CDNA, the registers of 2 units spill. More warps per block hide the latency there.
+static constexpr __host__ __device__ int mmq_few_hip_nstages(const bool rdna3) {
+    return rdna3 ? 1 : 2;
+}
+
+template <ggml_type type, int ncg, int nrt>
+__launch_bounds__(MMQ_FEW_HIP_MAX_NWARPS*ggml_cuda_get_physical_warp_size(), 1)
+static __global__ void mul_mat_q_few_hip(
         const char * x, const int4 * y_ptr, float * dst,
         const int nunits, const int nrows_x, const int ncols_dst, const int64_t stride_row_x, const int stride_col_dst,
         const int channel_ratio, const int64_t stride_channel_x, const int stride_channel_dst,
         const int sample_ratio, const int64_t stride_sample_x, const int stride_sample_dst) {
-#if defined(AMD_WMMA_AVAILABLE)
-    constexpr int nwarps    = MMQ_FEW_NWARPS;
-    constexpr int warp_size = WARP_SIZE;
+#if defined(AMD_MFMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
     constexpr int unit_size = mmq_few_unit_size(type);
-    static_assert(mmq_few_wmma_supported(type), "unsupported type");
+    static_assert(mmq_few_hip_supported(type), "unsupported type");
+    constexpr int nc = mmq_few_hip_nc<ncg>();
+    const int nwarps = blockDim.y;
 
-    extern __shared__ float buf_sum_mmq_few_wmma[];
+    // the 64 float4 of d and sum values of each warp, then the reduction over the warps
+    extern __shared__ float4 data_mmq_few_hip[];
+    float4 * ds_warp = data_mmq_few_hip + threadIdx.y*64;
 
-    const int row0        = blockIdx.x*MMQ_FEW_NROWS;
+    const int row0        = blockIdx.x*(nrt*MMQ_FEW_NROWS);
     const int channel_dst = blockIdx.y;
     const int sample_dst  = blockIdx.z;
     const int nchannels   = gridDim.y;
 
     x   += int64_t(sample_dst/sample_ratio)*stride_sample_x + int64_t(channel_dst/channel_ratio)*stride_channel_x;
     dst += int64_t(sample_dst)*stride_sample_dst + int64_t(channel_dst)*stride_channel_dst;
-    const int4 * GGML_CUDA_RESTRICT y = y_ptr + (int64_t(sample_dst)*nchannels + channel_dst)*nunits*MMQ_FEW_WMMA_Q8_1_INT4;
+    const int4 * GGML_CUDA_RESTRICT y = y_ptr + (int64_t(sample_dst)*nchannels + channel_dst)*nunits*MMQ_FEW_HIP_Q8_1_INT4;
 
-    const char * xr = x + int64_t(min(row0 + int(threadIdx.x) % 16, nrows_x - 1))*stride_row_x;
+    const char * xr[nrt];
+#pragma unroll
+    for (int t = 0; t < nrt; ++t) {
+        xr[t] = x + int64_t(min(row0 + t*MMQ_FEW_NROWS + mmq_few_hip_row<ncg>(), nrows_x - 1))*stride_row_x;
+    }
 
-    float sum[8] = {0.0f};
-    for (int iu = threadIdx.y; iu < nunits; iu += nwarps) {
-        mmq_few_wmma_vec_dot<type, half>(xr + int64_t(iu)*unit_size, y + int64_t(iu)*MMQ_FEW_WMMA_Q8_1_INT4, sum);
+    auto load = [&](mmq_few_hip_x<type> (&xu)[nrt], mmq_few_hip_y<ncg> & yu, const int iu) {
+        const int iuc = min(iu, nunits - 1);
+#pragma unroll
+        for (int t = 0; t < nrt; ++t) {
+            mmq_few_hip_load_x<type, ncg>(xu[t], xr[t] + int64_t(iuc)*unit_size);
+        }
+        mmq_few_hip_load_y<ncg>(yu, y + int64_t(iuc)*MMQ_FEW_HIP_Q8_1_INT4);
+    };
+
+    // nstages buffers used in turn. The memory latency is much longer than the decoding of one unit. Copying between the buffers would cost many moves.
+    // The main loop has no branches per unit, at a branch the compiler waits for all loads in flight.
+#if defined(AMD_WMMA_256B_AVAILABLE)
+    constexpr int nstages = mmq_few_hip_nstages(true);
+#else
+    constexpr int nstages = mmq_few_hip_nstages(false);
+#endif // defined(AMD_WMMA_256B_AVAILABLE)
+    const int warp  = __builtin_amdgcn_readfirstlane(threadIdx.y);
+    const int nunits_warp = (nunits - warp + nwarps - 1) / nwarps; // the units warp + i*nwarps
+
+    mmq_few_hip_x<type> xb[nstages][nrt];
+    mmq_few_hip_y<ncg>  yb[nstages];
+#pragma unroll
+    for (int k = 0; k < nstages - 1; ++k) {
+        load(xb[k], yb[k], warp + k*nwarps);
+    }
+
+    float sum[nrt][nc] = {};
+    int i = 0;
+    for (; i + nstages <= nunits_warp; i += nstages) {
+#pragma unroll
+        for (int k = 0; k < nstages; ++k) {
+            load(xb[(k + nstages - 1) % nstages], yb[(k + nstages - 1) % nstages], warp + (i + k + nstages - 1)*nwarps);
+            mmq_few_hip_vec_dot<type, ncg, nrt>(xb[k], yb[k], mmq_few_hip_store_ds(yb[k], ds_warp), sum);
+        }
+    }
+    // the last units are already loaded
+#pragma unroll
+    for (int k = 0; k < nstages - 1; ++k) {
+        if (i + k < nunits_warp) {
+            mmq_few_hip_vec_dot<type, ncg, nrt>(xb[k], yb[k], mmq_few_hip_store_ds(yb[k], ds_warp), sum);
+        }
+    }
+
+    // with the 16-block MFMA the lane groups hold different sub-blocks of the same outputs
+    if constexpr (ncg > 0) {
+#pragma unroll
+        for (int t = 0; t < nrt; ++t) {
+#pragma unroll
+            for (int v = 0; v < nc; ++v) {
+                sum[t][v] += __shfl_xor(sum[t][v], 4, warp_size);
+                sum[t][v] += __shfl_xor(sum[t][v], 8, warp_size);
+            }
+        }
     }
 
     // reduce the sums over the warps
-    float * buf_sum = buf_sum_mmq_few_wmma;
+    float * buf_sum = (float *) (data_mmq_few_hip + nwarps*64);
     if (threadIdx.y > 0) {
 #pragma unroll
-        for (int v = 0; v < 8; ++v) {
-            buf_sum[((threadIdx.y - 1)*8 + v)*warp_size + threadIdx.x] = sum[v];
+        for (int t = 0; t < nrt; ++t) {
+#pragma unroll
+            for (int v = 0; v < nc; ++v) {
+                buf_sum[(((threadIdx.y - 1)*nrt + t)*nc + v)*warp_size + threadIdx.x] = sum[t][v];
+            }
         }
     }
     __syncthreads();
     if (threadIdx.y > 0) {
         return;
     }
-#pragma unroll
     for (int w = 0; w < nwarps - 1; ++w) {
 #pragma unroll
-        for (int v = 0; v < 8; ++v) {
-            sum[v] += buf_sum[(w*8 + v)*warp_size + threadIdx.x];
+        for (int t = 0; t < nrt; ++t) {
+#pragma unroll
+            for (int v = 0; v < nc; ++v) {
+                sum[t][v] += buf_sum[((w*nrt + t)*nc + v)*warp_size + threadIdx.x];
+            }
         }
     }
 
-    const int i = row0 + mmq_few_tile_c::get_j(0);
 #pragma unroll
-    for (int v = 0; v < mmq_few_wmma_nv<half>(); ++v) {
-        const int j = mmq_few_tile_c::get_i(v);
-        if (i < nrows_x && j < ncols_dst) {
-            dst[int64_t(j)*stride_col_dst + i] = sum[v];
+    for (int t = 0; t < nrt; ++t) {
+#pragma unroll
+        for (int v = 0; v < nc; ++v) {
+            const int i = row0 + t*MMQ_FEW_NROWS + mmq_few_hip_row<ncg>();
+            const int j = mmq_few_hip_col<ncg>(v);
+            if (i < nrows_x && j < ncols_dst && mmq_few_hip_store_ok<ncg>()) {
+                dst[int64_t(j)*stride_col_dst + i] = sum[t][v];
+            }
         }
     }
 #else
@@ -1063,17 +1498,15 @@ static __global__ void mul_mat_q_few_wmma(
         channel_ratio, stride_channel_x, stride_channel_dst,
         sample_ratio, stride_sample_x, stride_sample_dst);
     NO_DEVICE_CODE;
-#endif // defined(AMD_WMMA_AVAILABLE)
+#endif // defined(AMD_MFMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
 }
 
-// ggml_is_constant (static in ggml.c) on the tensor that a view points to
 static bool mmq_few_is_constant(const ggml_tensor * src0) {
     const ggml_tensor * x_root = src0->view_src ? src0->view_src : src0;
     return x_root->buffer && ggml_backend_buffer_get_usage(x_root->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
         !(x_root->flags & GGML_TENSOR_FLAG_PARAM);
 }
 
-// MUL_MAT_ID: grid y is the pairs, the kernel takes the expert from the pair and does not use the channel and sample ratios.
 template <ggml_type type, int ncg, int nmt, bool has_ids = false>
 static void launch_mul_mat_q_few(const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
         const int4 * src1_q, cudaStream_t stream, const int * pairs = nullptr, const int npairs_max = 0) {
@@ -1143,17 +1576,45 @@ static void launch_mul_mat_q_few_switch_ncg(const ggml_tensor * src0, const ggml
     }
 }
 
-template <ggml_type type, bool half>
-static void launch_mul_mat_q_few_wmma(const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
-        const int4 * src1_q, cudaStream_t stream) {
+// Groups of 4 src1 columns for the 16-block MFMA on CDNA, 0 for all 16 columns with the 4-block MFMA and on RDNA.
+// Beyond 8 columns (Q6_K: 4) the src1 data of the 16-block MFMA takes too many registers.
+static int mmq_few_hip_ncg(const ggml_type type, const int64_t ncols, const int cc) {
+    if (!GGML_CUDA_CC_IS_CDNA(cc)) {
+        return 0;
+    }
+    return ncols <= (type == GGML_TYPE_Q6_K ? 4 : 8) ? (ncols + 3) / 4 : 0;
+}
+
+// the d and sum values of each warp, then the reduction over the warps: 4 sum registers per lane and column group of 64 lanes (CDNA) resp. 8 of 32 lanes (RDNA)
+template <int ncg, int nrt>
+static constexpr size_t mmq_few_hip_nbytes_shared(const int nwarps) {
+    return nwarps*64*sizeof(float4) + (nwarps - 1)*nrt*4*(ncg == 0 ? 1 : ncg)*64*sizeof(float);
+}
+
+template <ggml_type type, int ncg, int nrt>
+static void launch_mul_mat_q_few_hip(const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
+        const int4 * src1_q, const int cc, cudaStream_t stream) {
     GGML_TENSOR_BINARY_OP_LOCALS;
 
-    const int nunits = ne00 / QK_K;
+    const int nunits    = ne00 / QK_K;
+    const int nsm       = ggml_cuda_info().devices[ggml_cuda_get_device()].nsm;
+    const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
 
-    const dim3 block_nums((ne01 + MMQ_FEW_NROWS - 1) / MMQ_FEW_NROWS, ne12, ne13);
-    const dim3 block_dims(WARP_SIZE, MMQ_FEW_NWARPS, 1);
-    const ggml_cuda_kernel_launch_params params(block_nums, block_dims, MMQ_FEW_WMMA_NBYTES_SHARED, stream);
-    ggml_cuda_kernel_launch(mul_mat_q_few_wmma<type, half>, params,
+    const dim3    block_nums((ne01 + nrt*MMQ_FEW_NROWS - 1) / (nrt*MMQ_FEW_NROWS), ne12, ne13);
+    const int64_t nblocks = int64_t(block_nums.x)*block_nums.y*block_nums.z;
+
+    // the warps of a block split K. With loads one unit ahead: about 2 waves per SIMD in total, else 4 warps per block.
+    int nwarps;
+    if (mmq_few_hip_nstages(GGML_CUDA_CC_IS_RDNA3(cc)) == 1) {
+        nwarps = std::min(4, nunits);
+    } else {
+        nwarps = std::min<int64_t>((8*nsm + nblocks - 1) / nblocks, MMQ_FEW_HIP_MAX_NWARPS);
+        nwarps = std::max(std::min(nwarps, nunits), std::min(2, nunits));
+    }
+
+    const dim3 block_dims(warp_size, nwarps, 1);
+    const ggml_cuda_kernel_launch_params params(block_nums, block_dims, mmq_few_hip_nbytes_shared<ncg, nrt>(nwarps), stream);
+    ggml_cuda_kernel_launch(mul_mat_q_few_hip<type, ncg, nrt>, params,
         (const char *) src0->data, src1_q, (float *) dst->data,
         nunits, (int) ne01, (int) ne1, (int64_t) nb01, (int) (nb1/sizeof(float)),
         (int) (ne12/ne02), (int64_t) nb02, (int) (nb2/sizeof(float)),
@@ -1161,32 +1622,43 @@ static void launch_mul_mat_q_few_wmma(const ggml_tensor * src0, const ggml_tenso
 }
 
 template <ggml_type type>
-static void launch_mul_mat_q_few_wmma_switch_ncols(const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
-        const int4 * src1_q, cudaStream_t stream) {
-    if (src1->ne[1] <= MMQ_FEW_WMMA_NCOLS/2) {
-        launch_mul_mat_q_few_wmma<type, true>(src0, src1, dst, src1_q, stream);
-    } else {
-        launch_mul_mat_q_few_wmma<type, false>(src0, src1, dst, src1_q, stream);
+static void launch_mul_mat_q_few_hip_switch_ncg(const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
+        const int4 * src1_q, const int cc, cudaStream_t stream) {
+    switch (mmq_few_hip_ncg(type, src1->ne[1], cc)) {
+        case 1:  launch_mul_mat_q_few_hip<type, 1, 1>(src0, src1, dst, src1_q, cc, stream); break;
+        case 2:  launch_mul_mat_q_few_hip<type, 2, 1>(src0, src1, dst, src1_q, cc, stream); break;
+        default: launch_mul_mat_q_few_hip<type, 0, 1>(src0, src1, dst, src1_q, cc, stream); break;
     }
 }
 
-// Min. and max. number of src1 columns for RDNA3 and RDNA4, 0 if the type is not supported.
-// Below the min. MMVQ is faster, above the max. MMQ. Q8_0 would need more than 16 columns to beat MMQ.
-static int2 mmq_few_wmma_ncols_range(const ggml_type type, const int cc) {
-    if (GGML_CUDA_CC_IS_RDNA4(cc)) { // tuned on the Radeon RX 9070 XT (gfx1201)
+static int2 mmq_few_hip_ncols_range(const ggml_type type, const int cc) {
+    if (GGML_CUDA_CC_IS_CDNA(cc)) { // Tuned on MI100 (gfx908)
         switch (type) {
-            case GGML_TYPE_Q4_K:   return make_int2(3, 16);
+            case GGML_TYPE_Q8_0:   return make_int2(4, 16);
+            case GGML_TYPE_Q4_K:   return make_int2(2, 16);
             case GGML_TYPE_Q5_K:   return make_int2(3, 16);
-            case GGML_TYPE_Q6_K:   return make_int2(5, 16);
-            case GGML_TYPE_IQ4_NL: return make_int2(6, 16);
+            case GGML_TYPE_Q6_K:   return make_int2(3, 16);
+            case GGML_TYPE_IQ4_NL: return make_int2(2, 16);
             default:               return make_int2(0,  0);
         }
     }
-    if (GGML_CUDA_CC_IS_RDNA3_0(cc)) { // tuned on the Radeon RX 7900 XTX (gfx1100)
+    // On RDNA4 Q8_0 is also faster than MMVQ with 1 column, MMVQ stays there for its fusions.
+    if (GGML_CUDA_CC_IS_RDNA4(cc)) { // tuned on the Radeon Pro R9700 (gfx1201)
         switch (type) {
+            case GGML_TYPE_Q8_0:   return make_int2(2, 16);
             case GGML_TYPE_Q4_K:   return make_int2(2, 16);
             case GGML_TYPE_Q5_K:   return make_int2(2, 16);
-            case GGML_TYPE_Q6_K:   return make_int2(5, 16);
+            case GGML_TYPE_Q6_K:   return make_int2(2, 16);
+            case GGML_TYPE_IQ4_NL: return make_int2(2, 16);
+            default:               return make_int2(0,  0);
+        }
+    }
+    if (GGML_CUDA_CC_IS_RDNA3_0(cc)) { // tuned on the Radeon RX7900XTX (gfx1100)
+        switch (type) {
+            case GGML_TYPE_Q8_0:   return make_int2(2, 16);
+            case GGML_TYPE_Q4_K:   return make_int2(3, 16);
+            case GGML_TYPE_Q5_K:   return make_int2(2, 16);
+            case GGML_TYPE_Q6_K:   return make_int2(4, 16);
             case GGML_TYPE_IQ4_NL: return make_int2(5, 16);
             default:               return make_int2(0,  0);
         }
@@ -1200,38 +1672,43 @@ static int2 mmq_few_wmma_ncols_range(const ggml_type type, const int cc) {
     }
 }
 
-static bool mmq_few_use_wmma(const int cc) {
-    return GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc);
+static bool mmq_few_use_hip(const int cc) {
+    return GGML_CUDA_CC_IS_CDNA(cc) || GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc);
 }
 
-static void ggml_cuda_mul_mat_q_few_wmma(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+static void ggml_cuda_mul_mat_q_few_hip(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     GGML_TENSOR_BINARY_OP_LOCALS;
 
-    GGML_ASSERT(ne11 <= MMQ_FEW_WMMA_NCOLS);
+    GGML_ASSERT(ne11 <= MMQ_FEW_HIP_NCOLS);
 
     cudaStream_t stream = ctx.stream();
 
+    const int cc     = ggml_cuda_info().devices[ctx.device].cc;
     const int nunits = ne00 / QK_K;
 
-    ggml_cuda_pool_alloc<int4> src1_q(ctx.pool(), int64_t(ne12)*ne13*nunits*MMQ_FEW_WMMA_Q8_1_INT4);
-    quantize_mmq_few_wmma_q8_1_cuda(src1->data, src1->type, src1_q.get(), mmq_few_ds_layout(src0->type), ne10, nb11/nb10, nb12/nb10, nb13/nb10,
+    ggml_cuda_pool_alloc<int4> src1_q(ctx.pool(), int64_t(ne12)*ne13*nunits*MMQ_FEW_HIP_Q8_1_INT4);
+    const bool narrow = mmq_few_hip_ncg(src0->type, ne11, cc) > 0;
+    quantize_mmq_few_hip_q8_1_cuda(src1->data, src1->type, src1_q.get(), src0->type, narrow, mmq_few_ds_layout(src0->type), ne10, nb11/nb10, nb12/nb10, nb13/nb10,
         ne11, ne12, ne13, stream);
 
     switch (src0->type) {
+        case GGML_TYPE_Q8_0:
+            launch_mul_mat_q_few_hip_switch_ncg<GGML_TYPE_Q8_0>(src0, src1, dst, src1_q.get(), cc, stream);
+            break;
         case GGML_TYPE_Q4_K:
-            launch_mul_mat_q_few_wmma_switch_ncols<GGML_TYPE_Q4_K>(src0, src1, dst, src1_q.get(), stream);
+            launch_mul_mat_q_few_hip_switch_ncg<GGML_TYPE_Q4_K>(src0, src1, dst, src1_q.get(), cc, stream);
             break;
         case GGML_TYPE_Q5_K:
-            launch_mul_mat_q_few_wmma_switch_ncols<GGML_TYPE_Q5_K>(src0, src1, dst, src1_q.get(), stream);
+            launch_mul_mat_q_few_hip_switch_ncg<GGML_TYPE_Q5_K>(src0, src1, dst, src1_q.get(), cc, stream);
             break;
         case GGML_TYPE_Q6_K:
-            launch_mul_mat_q_few_wmma_switch_ncols<GGML_TYPE_Q6_K>(src0, src1, dst, src1_q.get(), stream);
+            launch_mul_mat_q_few_hip_switch_ncg<GGML_TYPE_Q6_K>(src0, src1, dst, src1_q.get(), cc, stream);
             break;
         case GGML_TYPE_IQ4_NL:
-            launch_mul_mat_q_few_wmma_switch_ncols<GGML_TYPE_IQ4_NL>(src0, src1, dst, src1_q.get(), stream);
+            launch_mul_mat_q_few_hip_switch_ncg<GGML_TYPE_IQ4_NL>(src0, src1, dst, src1_q.get(), cc, stream);
             break;
         default:
-            GGML_ABORT("unsupported type for few-row MMQ with WMMA");
+            GGML_ABORT("unsupported type for few-row MMQ with WMMA or MFMA");
     }
 }
 
@@ -1245,9 +1722,9 @@ void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor 
     GGML_ASSERT(nb0  == sizeof(float));
     GGML_ASSERT(ne00 % QK_K == 0);
 
-    if (mmq_few_use_wmma(ggml_cuda_info().devices[ctx.device].cc)) {
+    if (mmq_few_use_hip(ggml_cuda_info().devices[ctx.device].cc)) {
         GGML_ASSERT(!ids);
-        ggml_cuda_mul_mat_q_few_wmma(ctx, src0, src1, dst);
+        ggml_cuda_mul_mat_q_few_hip(ctx, src0, src1, dst);
         return;
     }
 
@@ -1320,8 +1797,8 @@ static int ggml_cuda_mmq_few_min_ncols(const ggml_type type, const int cc, const
     return 0;
 #endif // GGML_CUDA_FORCE_CUBLAS
 
-    if (mmq_few_use_wmma(cc)) {
-        return has_ids || !mmq_few_wmma_supported(type) || ne00 < 8*QK_K ? 0 : mmq_few_wmma_ncols_range(type, cc).x;
+    if (mmq_few_use_hip(cc)) {
+        return has_ids || !mmq_few_hip_supported(type) || ne00 < 8*QK_K ? 0 : mmq_few_hip_ncols_range(type, cc).x;
     }
 
     // NVIDIA Ampere to Blackwell
@@ -1365,8 +1842,8 @@ bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor * 
     if (ids && (2*src0->ne[2] + 1)*sizeof(int) > ggml_cuda_info().devices[ggml_cuda_get_device()].smpb) {
         return false;
     }
-    if (mmq_few_use_wmma(cc)) {
-        if (src1->ne[1] > mmq_few_wmma_ncols_range(src0->type, cc).y || src0->ne[0] % QK_K != 0) {
+    if (mmq_few_use_hip(cc)) {
+        if (src1->ne[1] > mmq_few_hip_ncols_range(src0->type, cc).y || src0->ne[0] % QK_K != 0) {
             return false;
         }
         // the decoders read whole 4 byte values from 16 byte aligned units, Q6_K values 2 bytes at a time
