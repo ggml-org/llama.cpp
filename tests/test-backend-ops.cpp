@@ -2862,6 +2862,10 @@ struct test_set_rows : public test_case {
             if (type_src == GGML_TYPE_F16 && type_dst == GGML_TYPE_Q2_0) {
                 err_estimate *= 4.0f;
             }
+            if (type_dst == GGML_TYPE_NVFP4) {
+                // E2M1 top interval [4, 6] has step 2/6 = 1/3 (~2.7x wider than uniform 4-bit 1/8)
+                err_estimate *= 3.0f;
+            }
             if (type_dst == GGML_TYPE_Q5_0 || type_dst == GGML_TYPE_Q5_1) {
                 err_estimate /= 2.0f;
             }
@@ -16260,6 +16264,21 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     test_cases.emplace_back(new test_flash_attn_ext(64, 64, 8, {8, 1}, 7680, 512, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0));
     test_cases.emplace_back(new test_flash_attn_ext(64, 64, 8, {8, 1}, 7680,   1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
     test_cases.emplace_back(new test_flash_attn_ext(64, 64, 8, {8, 1}, 7680, 512, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
+
+    // KV cache quant decode comparison (head_dim=128, 8 KV heads, GQA 4, nb=1)
+    for (int kv : {16384, 65536}) {
+        for (auto [tk, tv] : std::initializer_list<std::pair<ggml_type, ggml_type>>{
+                {GGML_TYPE_F16,     GGML_TYPE_F16},
+                {GGML_TYPE_F8_E4M3, GGML_TYPE_F8_E4M3},
+                {GGML_TYPE_Q8_0,    GGML_TYPE_Q8_0},
+                {GGML_TYPE_Q8_0,    GGML_TYPE_Q4_0},
+                {GGML_TYPE_Q8_0,    GGML_TYPE_NVFP4},
+                {GGML_TYPE_F8_E4M3, GGML_TYPE_NVFP4},
+                {GGML_TYPE_Q4_0,    GGML_TYPE_Q4_0},
+                {GGML_TYPE_NVFP4,   GGML_TYPE_NVFP4}}) {
+            test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {4, 1}, kv, 1, true, false, 0, 0, GGML_PREC_F32, tk, tv));
+        }
+    }
 
     // sparse decode at long context
     test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, { 8, 1}, 49152, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false,    0));

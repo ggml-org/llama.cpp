@@ -228,24 +228,16 @@ static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_nvfp4(
         ggml_cuda_memcpy_1<sizeof(q4)>(&q4, K_nvfp4[ib].qs + qs_off);
         q4 = (q4 >> shift) & 0x0F0F0F0Fu;
 
-#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_BLACKWELL && CUDART_VERSION >= 12080 && defined(V_DOT2_F32_F16_AVAILABLE)
-        const __nv_fp4x2_storage_t p0 = (uint8_t) ((q4 & 0x0Fu) | ((q4 >> 4) & 0xF0u));
-        const __nv_fp4x2_storage_t p1 = (uint8_t) (((q4 >> 16) & 0x0Fu) | ((q4 >> 20) & 0xF0u));
-        const half2 v0 = half2(__nv_cvt_fp4x2_to_halfraw2(p0, __NV_E2M1));
-        const half2 v1 = half2(__nv_cvt_fp4x2_to_halfraw2(p1, __NV_E2M1));
-        const half2 q0 = ((const half2 *) Q_v)[k_KQ_0/(2*nthreads) + 0];
-        const half2 q1 = ((const half2 *) Q_v)[k_KQ_0/(2*nthreads) + 1];
-
-        float sub_sum = 0.0f;
-        ggml_cuda_mad(sub_sum, v0, q0);
-        ggml_cuda_mad(sub_sum, v1, q1);
-
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_BLACKWELL && CUDART_VERSION >= 12080
+        const uint32_t packed = q4 | (q4 >> 4);
+        const float2 v0 = __half22float2(half2(__nv_cvt_fp4x2_to_halfraw2((__nv_fp4x2_storage_t) packed,         __NV_E2M1)));
+        const float2 v1 = __half22float2(half2(__nv_cvt_fp4x2_to_halfraw2((__nv_fp4x2_storage_t) (packed >> 16), __NV_E2M1)));
         const uint8_t d_raw  = K_nvfp4[ib].d[sub];
-        const uint8_t d_bits = (d_raw == 0x7Fu || d_raw == 0xFFu) ? 0u : (d_raw & 0x7Fu);
-        __nv_fp8_e4m3 df;
-        df.__x = d_bits;
-        const float d = static_cast<float>(df);
-        sum += d * sub_sum;
+        const uint8_t d_bits = (d_raw & 0x7Fu) == 0x7Fu ? 0u : (d_raw & 0x7Fu);
+        const float   d      = __half2float(half(__nv_cvt_fp8_to_halfraw(d_bits, __NV_E4M3)));
+        const float2  q0     = ((const float2 *) Q_v)[k_KQ_0/(2*nthreads) + 0];
+        const float2  q1     = ((const float2 *) Q_v)[k_KQ_0/(2*nthreads) + 1];
+        sum += d * (v0.x*q0.x + v0.y*q0.y + v1.x*q1.x + v1.y*q1.y);
 #else
         const float d  = ggml_cuda_ue4m3_to_fp32(K_nvfp4[ib].d[sub]);
         const float v0 = (float) kvalues_mxfp4[(q4 >>  0) & 0x0Fu];
@@ -560,12 +552,12 @@ static __device__ __forceinline__ void dequantize_V_nvfp4(const void * GGML_CUDA
     if constexpr (std::is_same_v<T, half>) {
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_BLACKWELL && CUDART_VERSION >= 12080 && defined(FP16_AVAILABLE)
         const uint8_t d_raw  = x[ib].d[sub];
-        const uint8_t d_bits = (d_raw == 0x7Fu || d_raw == 0xFFu) ? 0u : (d_raw & 0x7Fu);
+        const uint8_t d_bits = (d_raw & 0x7Fu) == 0x7Fu ? 0u : (d_raw & 0x7Fu);
         const half2 d_h2 = __half2half2(half(__nv_cvt_fp8_to_halfraw(d_bits, __NV_E4M3)));
+        const uint32_t packed = q | (q >> 4);
 #pragma unroll
         for (int l0 = 0; l0 < ne; l0 += 2) {
-            const __nv_fp4x2_storage_t p = (uint8_t) (((q >> (8*l0)) & 0x0Fu) | ((q >> (8*l0 + 4)) & 0xF0u));
-            const half2 v_h2 = half2(__nv_cvt_fp4x2_to_halfraw2(p, __NV_E2M1));
+            const half2 v_h2 = half2(__nv_cvt_fp4x2_to_halfraw2((__nv_fp4x2_storage_t) (packed >> (8*l0)), __NV_E2M1));
             ((half2 *) dst)[l0/2] = d_h2 * v_h2;
         }
 #elif defined(FP16_AVAILABLE)
@@ -581,11 +573,23 @@ static __device__ __forceinline__ void dequantize_V_nvfp4(const void * GGML_CUDA
         NO_DEVICE_CODE;
 #endif // FP16_AVAILABLE
     } else if constexpr (std::is_same_v<T, float>) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_BLACKWELL && CUDART_VERSION >= 12080 && defined(FP16_AVAILABLE)
+        const uint8_t d_raw  = x[ib].d[sub];
+        const uint8_t d_bits = (d_raw & 0x7Fu) == 0x7Fu ? 0u : (d_raw & 0x7Fu);
+        const half2 d_h2 = __half2half2(half(__nv_cvt_fp8_to_halfraw(d_bits, __NV_E4M3)));
+        const uint32_t packed = q | (q >> 4);
+#pragma unroll
+        for (int l0 = 0; l0 < ne; l0 += 2) {
+            const half2 v_h2 = half2(__nv_cvt_fp4x2_to_halfraw2((__nv_fp4x2_storage_t) (packed >> (8*l0)), __NV_E2M1));
+            ((float2 *) dst)[l0/2] = __half22float2(__hmul2(d_h2, v_h2));
+        }
+#else
         const float d = ggml_cuda_ue4m3_to_fp32(x[ib].d[sub]);
 #pragma unroll
         for (int l = 0; l < ne; ++l) {
             ((float *) dst)[l] = d * (float) kvalues_mxfp4[(q >> (8*l)) & 0x0Fu];
         }
+#endif
     }
 }
 
