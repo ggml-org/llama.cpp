@@ -5,7 +5,7 @@
 #include "mtmd-audio.h"
 #include "mtmd-subcontext.h"
 #include "mtmd-helper.h"
-#include "mtmd-helper-fish-dac.h"
+#include "mtmd-helper-impl.h"
 #include "mtmd-image.h"
 #include "mtmd-internal.h"
 #include "models/models.h"

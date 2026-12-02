@@ -1,7 +1,7 @@
 #include "mtmd.h"
 #include "mtmd-helper.h"
 #include "mtmd-helper-common.h"
-#include "mtmd-helper-fish-dac.h"
+#include "mtmd-helper-impl.h"
 #include "llama.h"
 #include "../src/llama-ext.h"
 
