@@ -699,7 +699,7 @@ bool ggml_openvino_npu_kv_head_major_enabled() {
 }
 
 bool ggml_openvino_npu_host_gather_enabled() {
-    return ggml_openvino_is_npu() && ggml_openvino_getenv_int("GGML_OPENVINO_NPU_HOST_GATHER") != 0;
+    return ggml_openvino_is_npu() && ggml_openvino_getenv_int("GGML_OPENVINO_NPU_HOST_GATHER", 1) != 0;
 }
 
 bool ggml_openvino_kv_only_prefill_enabled() {
