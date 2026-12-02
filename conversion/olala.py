@@ -50,9 +50,6 @@ class OlalaModel(TextModel):
         "mamba3_postgate_norm": False,
     }
 
-    # the reference block adds this constant to the gate projection when zero_centered_gate is set
-    _GATE_BIAS = 1.15
-
     # names of the checkpoint tensors without a .weight/.bias suffix
     _RENAME = {
         "mixer.dt_bias":        "mixer.dt.bias",
@@ -63,9 +60,8 @@ class OlalaModel(TextModel):
     }
 
     _IN_PROJ = ("mixer.in_proj.weight", "mixer.in_proj_dyn.weight")
-    # mini 7A1B: layer -> (log2 a, log2 t), measured so the inputs of ffn_down_exps and ffn_latent_up stay ~10x under
-    # the F16 block sum of the Q8 activation blocks. relu^2(a*x) = a^2*relu^2(x): ffn_up_exps *= a,
-    # ffn_down_exps *= t/a^2 and ffn_latent_up *= 1/t give the same output, and powers of two scale BF16 exactly
+    # mini 7A1B: layer -> (log2 a, log2 t), measured so the inputs of ffn_down_exps and ffn_latent_up stay ~10x under the F16 block sum of the Q8 activation blocks
+    # relu^2(a*x) = a^2*relu^2(x): ffn_up_exps *= a, ffn_down_exps *= t/a^2 and ffn_latent_up *= 1/t give the same output, powers of two scale BF16 exactly
     _EXPERT_FOLD = {0: (-6, -15), 1: (-5, -12), 3: (-1, -2), 5: (-3, -10), 19: (-2, -8)}
 
     def __init__(self, *args, **kwargs):
@@ -84,8 +80,9 @@ class OlalaModel(TextModel):
         n_noise = hparams["num_attention_heads"] - hparams["num_signal_heads_diff"]
 
         self.gguf_writer.add_block_count(self.block_count)
-        # the attention window of the reference implementation
-        self.gguf_writer.add_context_length(hparams["slw_wsize"])
+        self.gguf_writer.add_context_length(hparams["max_position_embeddings"])
+        # every attention layer of the reference slides over a window that still sees the key slw_wsize tokens back
+        self.gguf_writer.add_sliding_window(hparams["slw_wsize"] + 1)
         self.gguf_writer.add_embedding_length(n_embd)
         self.gguf_writer.add_head_count(hparams["num_attention_heads"])
         # the noise heads of the differential attention are the kv heads, 0 marks a Mamba-3 layer
@@ -124,7 +121,7 @@ class OlalaModel(TextModel):
                 (gguf.MODEL_TENSOR.SSM_MIMO_Z,   ""),
                 (gguf.MODEL_TENSOR.SSM_MIMO_OUT, ""))):
             return gguf.GGMLQuantizationType.F32
-        # weights scaled up by the expert fold below, and an input past the F16 range
+        # the expert fold scales its weights up to 2e4, past the F16 products of the Q4_1/Q5_1 dot
         if self.match_model_tensor_name(new_name, gguf.MODEL_TENSOR.MOE_LATENT_UP, bid):
             return gguf.GGMLQuantizationType.F32 if self.ftype == gguf.LlamaFileType.ALL_F32 else gguf.GGMLQuantizationType.BF16
         return super().tensor_force_quant(name, new_name, bid, n_dims)
@@ -175,7 +172,5 @@ class OlalaModel(TextModel):
                 gguf.MODEL_TENSOR.ATTN_TPA_V_A)):
             # K and V are the product of the A and B factors divided by the rank: fold it into A
             data_torch = data_torch / self.hparams["tpa_rank"]
-        elif self.match_model_tensor_name(new_name, gguf.MODEL_TENSOR.ATTN_GATE, bid):
-            yield self.format_tensor_name(gguf.MODEL_TENSOR.ATTN_GATE, bid, ".bias"), torch.full((data_torch.shape[0],), self._GATE_BIAS)
 
         yield new_name, data_torch
