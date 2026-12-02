@@ -94,8 +94,24 @@ static bool match_grouped_mul_mat_dispatch(const DispatchMatchContext & context,
         return decline("group-broadcast", weight, input, output);
     }
     const int64_t group_divisor = gi / g;
-    if (!packed_3d(*weight, k, n, g, sizeof(uint16_t))) {
-        return decline("weight-not-packed", weight);
+    // The weight need not be packed: Inkling's KQV weight is a KV-cache view, [128,256,8] with a 1024-element
+    // row stride, because one position's 8 kv heads are contiguous and a head's 128 columns are strided by that.
+    // The kernel takes the row and group strides explicitly, so both layouts go through one code path.
+    if (weight->nb[0] != sizeof(uint16_t) || weight->nb[1] < static_cast<size_t>(k) * sizeof(uint16_t)) {
+        return decline("weight-element-stride", weight);
+    }
+    const int64_t weight_row_stride   = static_cast<int64_t>(weight->nb[1] / sizeof(uint16_t));
+    const int64_t weight_group_stride = static_cast<int64_t>(weight->nb[2] / sizeof(uint16_t));
+    // No ordering between the two strides: in the KV-cache view a head's columns are contiguous (group stride
+    // 128 elements) while positions are a row stride of 1024, so groups interleave *inside* a position.
+    if (weight->nb[2] % sizeof(uint16_t) != 0 || weight_group_stride < k) {
+        return decline("weight-group-stride", weight);
+    }
+    // the flat view the kernel reads is bounded by the largest element index + 1, and must stay inside the tensor
+    const int64_t weight_span = (g / group_divisor - 1) * weight_group_stride + (n - 1) * weight_row_stride + k;
+    if (weight_span < 1 || weight_span > (int64_t{ 1 } << 30) ||
+        static_cast<size_t>(weight_span) * sizeof(uint16_t) > weight->byte_count) {
+        return decline("weight-span", weight);
     }
     if (!packed_3d(*input, k, m, gi, sizeof(float))) {
         return decline("input-not-packed", input);
@@ -117,6 +133,8 @@ static bool match_grouped_mul_mat_dispatch(const DispatchMatchContext & context,
     dispatch.kernel.integer_parameters.emplace("token_count", m);
     dispatch.kernel.integer_parameters.emplace("group_count", gi);
     dispatch.kernel.integer_parameters.emplace("group_divisor", group_divisor);
+    dispatch.kernel.integer_parameters.emplace("weight_row_stride", weight_row_stride);
+    dispatch.kernel.integer_parameters.emplace("weight_group_stride", weight_group_stride);
     dispatch.bindings.push_back({ weight->id, 0, weight->byte_count });
     dispatch.bindings.push_back({ input->id, 0, input->byte_count });
     dispatch.bindings.push_back({ output->id, 0, output->byte_count });

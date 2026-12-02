@@ -12268,6 +12268,14 @@
     {
      "name": "group_divisor",
      "type": "index"
+    },
+    {
+     "name": "weight_row_stride",
+     "type": "index"
+    },
+    {
+     "name": "weight_group_stride",
+     "type": "index"
     }
    ],
    "launch_parameters": [
@@ -12289,6 +12297,14 @@
     },
     {
      "name": "group_divisor",
+     "type": "index"
+    },
+    {
+     "name": "weight_row_stride",
+     "type": "index"
+    },
+    {
+     "name": "weight_group_stride",
      "type": "index"
     }
    ],
