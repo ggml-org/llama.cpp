@@ -284,6 +284,10 @@ ggml_tensor * llama_model_olala::graph::build_mamba3_layer(const llama_model & m
     ggml_tensor * cos_a = ggml_reshape_4d(ctx0, ggml_cos(ctx0, angle), n_angle, 1, n_seq_tokens, n_hs);
     ggml_tensor * sin_a = ggml_reshape_4d(ctx0, ggml_sin(ctx0, angle), n_angle, 1, n_seq_tokens, n_hs);
 
+    // emit cos and sin first, so that each rotation below is one run of nodes a backend can fuse
+    ggml_build_forward_expand(gf, cos_a);
+    ggml_build_forward_expand(gf, sin_a);
+
     // rotates the pairs (i, i + d_state/2) for i < n_angle; each pair has its own data-dependent angle, not a position times a frequency, so it is not a rope
     auto rotate = [&](ggml_tensor * t) {
         const size_t off_hi = (d_state/2)*ggml_element_size(t);
