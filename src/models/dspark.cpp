@@ -259,12 +259,11 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
     const int64_t i_draft_beg    = sample_from_anchor ? 0 : 1;
 
     const int64_t n_blocks = g.ubatch.n_seqs_unq;
-    GGML_ASSERT(n_blocks > 0 && n_tok % n_blocks == 0 && "DSpark markov head requires equal-size blocks");
-    // runtime tokens per block in this ubatch (anchor + drafted positions), bounded by training block_size
-    const int64_t block_drafts = n_tok / n_blocks;
-    if (block_drafts > block_size) {
+    if (n_blocks <= 0 || n_tok != g.n_tokens || n_tok % n_blocks != 0 || n_tok / n_blocks > block_size) {
         return;
     }
+    // runtime tokens per block in this ubatch (anchor + drafted positions), bounded by training block_size
+    const int64_t block_drafts = n_tok / n_blocks;
 
     // anchor (committed last) token of every block: token 0 of each block, i.e. a strided view
     const size_t token_stride = (size_t) block_drafts * tokens->nb[0];
@@ -483,7 +482,8 @@ llama_model_dflash::graph_dspark::graph_dspark(const llm_graph_params & params) 
         inp_attn_iswa->self_attn_mask_swa.block_uniform = true;
     }
 
-    ggml_tensor * cur = build_layers(inp_tokens);
+    ggml_tensor * inp_out_ids = build_inp_out_ids();
+    ggml_tensor * cur         = build_layers(inp_tokens, inp_out_ids);
 
     build_logits(cur);
 
@@ -554,6 +554,8 @@ llama_model_dflash::graph_dsv4::graph_dsv4(const llm_graph_params & params) :
 
     res->add_input(std::move(inp));
 
+    ggml_tensor * inp_out_ids = build_inp_out_ids();
+
     const int64_t hc = hparams.dsv4_hc_mult;
     inpL = ggml_reshape_3d(ctx0, inpL, n_embd, 1, n_tokens);
     inpL = ggml_repeat_4d(ctx0, inpL, n_embd, hc, n_tokens, 1);
@@ -620,6 +622,10 @@ llama_model_dflash::graph_dsv4::graph_dsv4(const llm_graph_params & params) :
 
     ggml_tensor * cur = build_hc_head(inpL, model.hc_head_fn, model.hc_head_scale, model.hc_head_base);
     cb(cur, "hc_head", -1);
+
+    if (inp_out_ids) {
+        cur = ggml_get_rows(ctx0, cur, inp_out_ids);
+    }
 
     // confidence head input: the reference scores the pre-norm collapsed hidden state
     res->t_embd = cur;
@@ -700,6 +706,8 @@ llama_model_dflash::graph_dsv41::graph_dsv41(const llm_graph_params & params) :
     cb(inpL, "inp_noise_embd", -1);
 
     res->add_input(std::move(inp));
+
+    ggml_tensor * inp_out_ids = build_inp_out_ids();
 
     const int64_t hc            = hparams.dsv4_hc_mult;
     const int64_t n_groups      = hparams.dsv4_o_group_count;
@@ -826,6 +834,10 @@ llama_model_dflash::graph_dsv41::graph_dsv41(const llm_graph_params & params) :
     ggml_tensor * cur = build_hc_pre(inpL, pre_prev, -1);
     cb(cur, "hc_out", -1);
 
+    if (inp_out_ids) {
+        cur = ggml_get_rows(ctx0, cur, inp_out_ids);
+    }
+
     // confidence head takes the un-normed collapsed state
     res->t_embd = cur;
 
@@ -915,6 +927,8 @@ llama_model_dflash::graph_mistral_large4::graph_mistral_large4(const llm_graph_p
 
     res->add_input(std::move(inp));
 
+    ggml_tensor * inp_out_ids = build_inp_out_ids();
+
     ggml_tensor * inpL = build_dspark_inp_block(*this, model, inp_tokens);
     cb(inpL, "inp_noise_embd", -1);
 
@@ -989,7 +1003,12 @@ llama_model_dflash::graph_mistral_large4::graph_mistral_large4(const llm_graph_p
         cb(inpL, "l_out", il);
     }
 
-    ggml_tensor * cur = build_norm(inpL, model.output_norm, nullptr, LLM_NORM_RMS, -1);
+    ggml_tensor * cur = inpL;
+    if (inp_out_ids) {
+        cur = ggml_get_rows(ctx0, cur, inp_out_ids);
+    }
+
+    cur = build_norm(cur, model.output_norm, nullptr, LLM_NORM_RMS, -1);
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
