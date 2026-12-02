@@ -971,7 +971,7 @@ class TensorNameMap:
             "layers.{bid}.feed_forward.expert_output_norm",                # ergo
         ),
 
-        MODEL_TENSOR.FFN_POST_NORM_SHEXP: (
+        MODEL_TENSOR.FFN_POST_SHEXP_NORM: (
             "layers.{bid}.feed_forward.shared_expert_output_norm",         # ergo
         ),
 

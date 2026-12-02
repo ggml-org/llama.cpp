@@ -944,7 +944,7 @@ class MODEL_TENSOR(IntEnum):
     FFN_RESID_BETA       = auto()
     FFN_PRE_EXP_NORM     = auto()
     FFN_POST_EXP_NORM    = auto()
-    FFN_POST_NORM_SHEXP  = auto()
+    FFN_POST_SHEXP_NORM  = auto()
     ATTN_Q_NORM          = auto()
     ATTN_K_NORM          = auto()
     LAYER_OUT_NORM       = auto()
@@ -1978,7 +1978,7 @@ TENSOR_NAMES: dict[MODEL_TENSOR, str] = {
     MODEL_TENSOR.FFN_RESID_BETA:            "blk.{bid}.ffn_resid_beta",
     MODEL_TENSOR.FFN_PRE_EXP_NORM:          "blk.{bid}.ffn_pre_exp_norm",
     MODEL_TENSOR.FFN_POST_EXP_NORM:         "blk.{bid}.ffn_post_exp_norm",
-    MODEL_TENSOR.FFN_POST_NORM_SHEXP:       "blk.{bid}.ffn_post_norm_shexp",
+    MODEL_TENSOR.FFN_POST_SHEXP_NORM:       "blk.{bid}.ffn_post_shexp_norm",
     MODEL_TENSOR.LAYER_OUT_NORM:            "blk.{bid}.layer_output_norm",
     MODEL_TENSOR.LAYER_OUT_SCALE:           "blk.{bid}.layer_output_scale",
     MODEL_TENSOR.ATTN_VRES_LAMBDA:          "blk.{bid}.attn_vres_lambda",
@@ -3664,7 +3664,7 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
         MODEL_TENSOR.FFN_POST_EXP_NORM,
         MODEL_TENSOR.FFN_DOWN_SHEXP,
         MODEL_TENSOR.FFN_UP_SHEXP,
-        MODEL_TENSOR.FFN_POST_NORM_SHEXP,
+        MODEL_TENSOR.FFN_POST_SHEXP_NORM,
     ],
     MODEL_ARCH.HRM_TEXT: [
         MODEL_TENSOR.TOKEN_EMBD,

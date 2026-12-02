@@ -69,7 +69,7 @@ void llama_model_ergo::load_arch_tensors(llama_model_loader &) {
 
             layer.ffn_up_shexp        = create_tensor(tn(LLM_TENSOR_FFN_UP_SHEXP,        "weight", i), {n_embd, n_ff_shexp}, 0);
             layer.ffn_down_shexp      = create_tensor(tn(LLM_TENSOR_FFN_DOWN_SHEXP,      "weight", i), {n_ff_shexp, n_embd}, 0);
-            layer.ffn_post_norm_shexp = create_tensor(tn(LLM_TENSOR_FFN_POST_NORM_SHEXP, "weight", i), {n_embd}, 0);
+            layer.ffn_post_shexp_norm = create_tensor(tn(LLM_TENSOR_FFN_POST_SHEXP_NORM, "weight", i), {n_embd}, 0);
         }
     }
 }
@@ -167,7 +167,7 @@ llama_model_ergo::graph::graph(const llm_graph_params & params) : llm_graph_cont
                     layer.ffn_down_shexp, NULL,
                     NULL,
                     LLM_FFN_RELU_SQR, LLM_FFN_SEQ, il);
-            shexp_out = build_norm(shexp_out, layer.ffn_post_norm_shexp, NULL, LLM_NORM_RMS, il);
+            shexp_out = build_norm(shexp_out, layer.ffn_post_shexp_norm, NULL, LLM_NORM_RMS, il);
             cb(shexp_out, "ffn_shexp_out", il);
 
             cur = ggml_add(ctx0, moe_out, shexp_out);

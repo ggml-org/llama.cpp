@@ -97,6 +97,8 @@ class ErgoModel(TextModel):
         # not a generator: the expert tensors must leave model_tensors before get_tensors() runs
         if not self._is_mxfp4:
             return ()
+        # pair each .scale with its .weight -> one MXFP4 tensor
+        # loop over a copy, as both are popped from model_tensors
         for name in [n for n in self.model_tensors if n.endswith(("feed_forward.up_proj.scale", "feed_forward.down_proj.scale"))]:
             weight_name = name.removesuffix(".scale") + ".weight"
             data = self._mxfp4_experts(self.model_tensors.pop(weight_name), self.model_tensors.pop(name))
