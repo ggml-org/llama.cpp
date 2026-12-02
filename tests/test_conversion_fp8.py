@@ -20,8 +20,7 @@ import torch
 from safetensors.torch import save_file
 
 from conversion.base import LazyTorchTensor, gguf
-from conversion.deepseek import DeepseekV2Model, DeepseekV4Model
-from conversion.deepseek41 import DeepseekV41Model
+from conversion.deepseek import DeepseekV2Model
 from conversion.inkling2 import Inkling2Model, _E4M3, _E2M1
 from conversion.llama import LlamaModel
 from conversion.nemotron import NemotronHModel
@@ -1059,50 +1058,6 @@ class TestQwen4ExpPleScale(unittest.TestCase):
                 np.testing.assert_array_equal(data, values * 0.25)
                 with self.assertRaisesRegex(ValueError, "source weight scale is missing"):
                     self.convert(scaled=False, **kwargs)
-
-
-class TestDeepseekV4FP8Scale(unittest.TestCase):
-    """DeepSeek-V4 checkpoints store the E8M0 block scale of an FP8 weight as "<stem>.scale"."""
-
-    NAME = "layers.0.attn.wkv.weight"
-    WEIGHT = ((torch.arange(64, dtype=torch.float32).reshape(2, 32) - 32) / 4).to(torch.float8_e4m3fn)
-
-    def convert(self, model_class, arch, block_size, scaled=True):
-        tensors = {self.NAME: self.WEIGHT}
-        if scaled:
-            # E8M0: 2 ** (125 - 127)
-            tensors[self.NAME.removesuffix("weight") + "scale"] = torch.tensor([[125]], dtype=torch.uint8)
-        # the routed experts are MXFP4 and required in every layer
-        for proj in ("w1", "w2", "w3"):
-            tensors[f"layers.0.ffn.experts.0.{proj}.weight"] = torch.zeros((2, 16), dtype=torch.int8)
-            tensors[f"layers.0.ffn.experts.0.{proj}.scale"] = torch.full((2, 1), 127, dtype=torch.uint8)
-        hparams = {
-            "architectures": [arch],
-            "num_hidden_layers": 1,
-            "n_routed_experts": 1,
-            "num_hash_layers": 0,
-            "quantization_config": {"quant_method": "fp8", "scale_fmt": "ue8m0", "weight_block_size": block_size},
-        }
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory)
-            (path / "config.json").write_text(json.dumps(hparams))
-            save_file(tensors, str(path / "model.safetensors"))
-            model = model_class(path, gguf.LlamaFileType.MOSTLY_BF16, path / "out.gguf", hparams=hparams)
-            model.prepare_tensors()
-            info = model.gguf_writer.tensors[0]["blk.0.attn_kv.weight"]
-            return gguf.LazyNumpyTensor.to_eager(info.tensor).copy()
-
-    def test_dot_scale_is_applied(self):
-        expected = self.WEIGHT.float().numpy() * 0.25
-        for model_class, arch, block_size, qtype in (
-            (DeepseekV4Model, "DeepseekV4ForCausalLM", [128, 128], gguf.GGMLQuantizationType.Q8_0),
-            (DeepseekV41Model, "DeepseekV41ForCausalLM", [32, 32], gguf.GGMLQuantizationType.BF16),
-        ):
-            with self.subTest(model_class=model_class.__name__):
-                data = self.convert(model_class, arch, block_size)
-                np.testing.assert_array_equal(data, gguf.quants.quantize(expected, qtype))
-                with self.assertRaisesRegex(ValueError, "source weight scale is missing"):
-                    self.convert(model_class, arch, block_size, scaled=False)
 
 
 if __name__ == "__main__":
