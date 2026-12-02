@@ -274,6 +274,13 @@ void ggml_metal_synchronize(ggml_metal_t ctx) {
                 if (status == MTLCommandBufferStatusError) {
                     GGML_LOG_ERROR("error: %s\n", [[cmd_buf error].localizedDescription UTF8String]);
                 }
+                // clear failed command buffers to allow recovery
+                for (int j = 0; j <= n_cb; ++j) {
+                    if (ctx->cmd_bufs[j].obj) {
+                        [ctx->cmd_bufs[j].obj release];
+                        ctx->cmd_bufs[j].obj = nil;
+                    }
+                }
                 ctx->has_error = true;
                 return;
             }
