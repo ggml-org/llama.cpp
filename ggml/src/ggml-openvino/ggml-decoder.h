@@ -480,6 +480,7 @@ public:
     void add_extra_inputs();
 
     void update_io(ggml_cgraph * cgraph);
+    // True if the captured node/src pointers are exactly those of `cgraph`.
     bool is_bound_to(const ggml_cgraph * cgraph) const;
 
     // Was this decoder built for a graph with the same OUTPUT set as `cgraph`? The cache key is
