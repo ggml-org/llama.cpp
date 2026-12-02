@@ -172,8 +172,14 @@ ggml_tensor * llama_model_olala::graph::build_geodesic(ggml_tensor * x, ggml_ten
     theta = ggml_clamp(ctx0, theta, -INFINITY, OLALA_GEO_MAX_ANGLE);
     cb(theta, "geo_theta", il);
 
+    ggml_tensor * cs   = ggml_cos(ctx0, theta);
     ggml_tensor * step = ggml_div(ctx0, ggml_mul(ctx0, r, ggml_sin(ctx0, theta)), t_norm);
-    return ggml_add(ctx0, ggml_mul(ctx0, x, ggml_cos(ctx0, theta)), ggml_mul(ctx0, tangent, step));
+
+    // keep the scalar chain in one run of nodes, so a backend can fuse it
+    ggml_build_forward_expand(gf, cs);
+    ggml_build_forward_expand(gf, step);
+
+    return ggml_add(ctx0, ggml_mul(ctx0, x, cs), ggml_mul(ctx0, tangent, step));
 }
 
 ggml_tensor * llama_model_olala::graph::build_mamba3_layer(const llama_model & model, ggml_tensor * cur, llm_graph_input_rs * inp, int il) {
