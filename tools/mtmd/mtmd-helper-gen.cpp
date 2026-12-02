@@ -1,6 +1,7 @@
 #include "mtmd.h"
 #include "mtmd-helper.h"
 #include "mtmd-helper-common.h"
+#include "mtmd-helper-impl.h"
 #include "llama.h"
 #include "../src/llama-ext.h"
 
@@ -2885,10 +2886,7 @@ public:
         save_main_logits(-1);
         *h_state_out = h_state_buf.data();
 
-        if (stream && codes_buf.size() / n_cb - n_decoded >= stream_frames) {
-            return decode_wav() ? 0 : 1;
-        }
-        return 0;
+        return decode_wav(false) ? 0 : 1;
     }
 
     int32_t get_output(int32_t * out_sample_rate, const char ** out_data, size_t * out_data_len, int64_t * out_n_samples) override {
@@ -2940,7 +2938,7 @@ public:
     }
 
     int32_t flush() override {
-        return decode_wav() ? 0 : 1;
+        return decode_wav(true) ? 0 : 1;
     }
 
 protected:
@@ -3081,8 +3079,6 @@ protected:
     static constexpr size_t n_cb       = 10;
     // codebook tower KV rows (mtmd_graph_drama3_gen::n_pos_max): one per prompt row but the last, one per frame
     static constexpr size_t n_tower_rows = 4096;
-    // frames per codec call when streaming (0.33 s)
-    static constexpr size_t stream_frames = 7;
 
     // top-p keeps the token that crosses the threshold, as the reference does
     llama_token draw(const std::vector<float> & cand_logits, float temp, int32_t top_k, float top_p) {
@@ -3161,13 +3157,12 @@ protected:
     }
 
     // the codec is stateful, so frames can be decoded in pieces
-    bool decode_wav() {
+    bool decode_wav(bool flush) {
         const size_t n_frames = codes_buf.size() / n_cb;
-        while (n_decoded < n_frames) {
-            const size_t n = std::min(n_frames - n_decoded, (size_t) 64);
+        return mtmd_helper_fish_dac_decode(info.type, n_frames, n_decoded, stream, flush, [&](size_t start, size_t n) {
             mtmd_gen_inp inp = mtmd_gen_inp_default(mctx);
             inp.type    = MTMD_GEN_PROCESS_TYPE_GEN_WAV;
-            inp.codes   = codes_buf.data() + n_decoded * n_cb;
+            inp.codes   = codes_buf.data() + start * n_cb;
             inp.n_codes = n * n_cb;
             mtmd_gen_out out{};
             if (mtmd_gen_audio_process(mctx, gen_state.get(), &inp, &out) != 0) {
@@ -3175,9 +3170,8 @@ protected:
                 return false;
             }
             audio_pcm.insert(audio_pcm.end(), out.audio, out.audio + out.n_samples);
-            n_decoded += n;
-        }
-        return true;
+            return true;
+        });
     }
 
     static constexpr int n_cb_vocab = 4096; // <|semantic:0..4095|>
