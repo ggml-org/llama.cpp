@@ -1023,3 +1023,105 @@ void ggml_cuda_op_rms_norm_mul_rope_fused(ggml_backend_cuda_context & ctx,
         GGML_ABORT("fatal error");
     }
 }
+
+// one thread per element: a channel of a rotated pair below n_rot reads its partner and the angle of the pair, the others are copied
+template <bool is_neox, typename T>
+static __global__ void rope_angles(
+        const T * x_ptr, const float * angles_ptr, T * dst_ptr,
+        const uint32_t n, const uint3 ne00_fd, const uint3 ne01_fd, const uint3 ne02_fd,
+        const int64_t s01, const int64_t s02, const int64_t s03, const int64_t s1, const int64_t s2, const int64_t s3,
+        const int64_t sa1, const int64_t sa2, const int64_t sa3, const bool bcast1, const bool bcast3,
+        const int n_dims, const int n_rot) {
+    ggml_cuda_pdl_lc();
+
+    const T     * GGML_CUDA_RESTRICT x      = x_ptr;
+    const float * GGML_CUDA_RESTRICT angles = angles_ptr;
+    T           * GGML_CUDA_RESTRICT dst    = dst_ptr;
+
+    const uint32_t i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= n) {
+        return;
+    }
+
+    const uint2 d0 = fast_div_modulo(i,    ne00_fd);
+    const uint2 d1 = fast_div_modulo(d0.x, ne01_fd);
+    const uint2 d2 = fast_div_modulo(d1.x, ne02_fd);
+    const uint32_t i0 = d0.y;
+    const uint32_t i1 = d1.y;
+    const uint32_t i2 = d2.y;
+    const uint32_t i3 = d2.x;
+
+    const T * xr = x   + i1*s01 + i2*s02 + i3*s03;
+    T       * dr = dst + i1*s1  + i2*s2  + i3*s3;
+
+    const int  half  = n_dims/2;
+    const int  ip    = is_neox ? (int) i0 % half : (int) i0/2;
+    const bool first = is_neox ? (int) i0 < half : i0 % 2 == 0;
+
+    ggml_cuda_pdl_sync();
+
+    if ((int) i0 >= n_dims || ip >= n_rot) {
+        dr[i0] = xr[i0];
+        return;
+    }
+
+    const int   i_x0 = first ? i0 : i0 - (is_neox ? half : 1);
+    const int   i_x1 = i_x0 + (is_neox ? half : 1);
+    const float x0   = ggml_cuda_cast<float>(xr[i_x0]);
+    const float x1   = ggml_cuda_cast<float>(xr[i_x1]);
+
+    float sin_theta;
+    float cos_theta;
+    sincosf(angles[ip + (bcast1 ? 0 : i1)*sa1 + i2*sa2 + (bcast3 ? 0 : i3)*sa3], &sin_theta, &cos_theta);
+
+    dr[i0] = ggml_cuda_cast<T>(first ? x0*cos_theta - x1*sin_theta : x0*sin_theta + x1*cos_theta);
+}
+
+template <typename T>
+static void rope_angles_cuda(const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, cudaStream_t stream) {
+    const int n_dims = ((const int32_t *) dst->op_params)[0];
+    const int mode   = ((const int32_t *) dst->op_params)[1];
+
+    const int64_t n = ggml_nelements(src0);
+    GGML_ASSERT(n <= UINT32_MAX);
+
+    const size_t ts  = ggml_type_size(src0->type);
+    const size_t tsa = ggml_type_size(src1->type);
+
+    const int  num_blocks = (n + CUDA_ROPE_BLOCK_SIZE - 1)/CUDA_ROPE_BLOCK_SIZE;
+    const ggml_cuda_kernel_launch_params launch_params = {dim3(num_blocks), dim3(CUDA_ROPE_BLOCK_SIZE), 0, stream};
+
+    auto launch = [&](auto kernel) {
+        ggml_cuda_kernel_launch(kernel, launch_params,
+            (const T *) src0->data, (const float *) src1->data, (T *) dst->data, (uint32_t) n,
+            init_fastdiv_values(src0->ne[0]), init_fastdiv_values(src0->ne[1]), init_fastdiv_values(src0->ne[2]),
+            src0->nb[1]/ts, src0->nb[2]/ts, src0->nb[3]/ts, dst->nb[1]/ts, dst->nb[2]/ts, dst->nb[3]/ts,
+            src1->nb[1]/tsa, src1->nb[2]/tsa, src1->nb[3]/tsa, src1->ne[1] == 1, src1->ne[3] == 1,
+            n_dims, (int) src1->ne[0]);
+    };
+    if (mode == GGML_ROPE_TYPE_NEOX) {
+        launch(rope_angles<true, T>);
+    } else {
+        launch(rope_angles<false, T>);
+    }
+}
+
+void ggml_cuda_op_rope_angles(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+
+    GGML_ASSERT(src0->type == dst->type);
+    GGML_ASSERT(src1->type == GGML_TYPE_F32);
+    GGML_ASSERT(src0->nb[0] == ggml_type_size(src0->type) && src1->nb[0] == sizeof(float));
+
+    switch (src0->type) {
+        case GGML_TYPE_F32:
+            rope_angles_cuda<float>(src0, src1, dst, ctx.stream());
+            break;
+        case GGML_TYPE_F16:
+            rope_angles_cuda<half>(src0, src1, dst, ctx.stream());
+            break;
+        default:
+            GGML_ABORT("fatal error");
+    }
+}
