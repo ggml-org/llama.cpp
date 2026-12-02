@@ -186,6 +186,44 @@ static __device__ void quantize_f32_iq4_nl_block(const float * __restrict__ x, b
     y->d = sumq2 > 0 ? sumqx/sumq2 : d;
 }
 
+static __device__ void quantize_f32_nvfp4_block(const float * __restrict__ x, block_nvfp4 * __restrict__ y) {
+#pragma unroll
+    for (int s = 0; s < QK_NVFP4 / QK_NVFP4_SUB; ++s) {
+        const float * xb = x + s * QK_NVFP4_SUB;
+
+        float amax = 0.0f;
+#pragma unroll
+        for (int j = 0; j < QK_NVFP4_SUB; ++j) {
+            amax = fmaxf(amax, fabsf(xb[j]));
+        }
+
+        const uint8_t ue = ggml_cuda_fp32_to_ue4m3(amax / 6.0f);
+        y->d[s] = ue;
+        const float d = ggml_cuda_ue4m3_to_fp32(ue);
+        const float inv_scale = d > 0.0f ? 0.5f / d : 0.0f;
+
+        uint8_t * yqs = y->qs + s * (QK_NVFP4_SUB / 2);
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_BLACKWELL && CUDART_VERSION >= 12080
+#pragma unroll
+        for (int j = 0; j < QK_NVFP4_SUB / 2; j += 2) {
+            const __nv_fp4x4_e2m1 q4(make_float4(
+                xb[j + 0] * inv_scale, xb[j + QK_NVFP4_SUB / 2 + 0] * inv_scale,
+                xb[j + 1] * inv_scale, xb[j + QK_NVFP4_SUB / 2 + 1] * inv_scale));
+            const uint16_t packed = q4.__x;
+            yqs[j + 0] = (uint8_t) (packed & 0xFFu);
+            yqs[j + 1] = (uint8_t) (packed >> 8);
+        }
+#else
+#pragma unroll
+        for (int j = 0; j < QK_NVFP4_SUB / 2; ++j) {
+            const uint8_t x0 = ggml_cuda_float_to_fp4_e2m1(xb[j],                    inv_scale);
+            const uint8_t x1 = ggml_cuda_float_to_fp4_e2m1(xb[j + QK_NVFP4_SUB / 2], inv_scale);
+            yqs[j] = x0 | (x1 << 4);
+        }
+#endif
+    }
+}
+
 // Wrapper functions for cpy.cu compatibility
 static __device__ void cpy_blck_f32_q4_0(const char * cxi, char * cdsti) {
     quantize_f32_q4_0_block((const float *)cxi, (block_q4_0 *)cdsti);
@@ -209,6 +247,10 @@ static __device__ void cpy_blck_f32_q8_0(const char * cxi, char * cdsti) {
 
 static __device__ void cpy_blck_f32_iq4_nl(const char * cxi, char * cdsti) {
     quantize_f32_iq4_nl_block((const float *)cxi, (block_iq4_nl *)cdsti);
+}
+
+static __device__ void cpy_blck_f32_nvfp4(const char * cxi, char * cdsti) {
+    quantize_f32_nvfp4_block((const float *)cxi, (block_nvfp4 *)cdsti);
 }
 
 template<typename src_t, typename dst_t>

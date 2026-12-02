@@ -1039,16 +1039,10 @@ static __host__ __device__ __forceinline__ uint8_t ggml_cuda_fp32_to_f8_e4m3(flo
 }
 
 static __device__ __forceinline__ uint8_t ggml_cuda_fp32_to_ue4m3(float x) {
-#if defined(BLACKWELL_MMA_AVAILABLE) // This is used for NVFP4 subblock scale quantizations only
     if (!(x > 0.0f)) {
         return 0;
     }
-    const __nv_fp8_e4m3 xf(x);
-    return xf.__x;
-#else
-     GGML_UNUSED(x);
-     NO_DEVICE_CODE; // Used only for NVFP4 Scales for Activations, only for Blackwell
-#endif // defined(BLACKWELL_MMA_AVAILABLE)
+    return ggml_cuda_fp32_to_f8_e4m3(x) & 0x7Fu;
 }
 
 __device__ __forceinline__ uint8_t ggml_cuda_float_to_fp4_e2m1(float x, float e) {

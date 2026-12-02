@@ -119,6 +119,22 @@ static __device__ __forceinline__ void dequantize_q8_0(const void * vx, const in
     v.y *= d;
 }
 
+static __device__ __forceinline__ void dequantize_nvfp4(const void * vx, const int64_t ib, const int iqs, float2 & v) {
+    const block_nvfp4 * x = (const block_nvfp4 *) vx;
+
+    const int sub   = iqs / QK_NVFP4_SUB;
+    const int local = iqs % QK_NVFP4_SUB;
+    const int qs0   = sub * (QK_NVFP4_SUB / 2) + (local & 7);
+    const int shift = (local >= QK_NVFP4_SUB / 2) ? 4 : 0;
+
+    const float d = ggml_cuda_ue4m3_to_fp32(x[ib].d[sub]);
+    const uint8_t q0 = (x[ib].qs[qs0 + 0] >> shift) & 0x0Fu;
+    const uint8_t q1 = (x[ib].qs[qs0 + 1] >> shift) & 0x0Fu;
+
+    v.x = d * kvalues_mxfp4[q0];
+    v.y = d * kvalues_mxfp4[q1];
+}
+
 //================================== k-quants
 
 // Each call dequantizes one super-block of QK_K values into y using the
