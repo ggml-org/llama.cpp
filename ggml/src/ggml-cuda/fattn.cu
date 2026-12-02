@@ -919,9 +919,12 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
 
 #ifdef GGML_USE_HIP
     // the sparse tile kernel needs ncols2 > 1, it also handles quantized K/V by converting them to f16
-    // the conversion of all of K/V is slower than the vector kernel at small batch sizes unless the GQA ratio is large
+    // the conversion of all of K/V is slower than the vector kernel at small batch sizes unless the GQA ratio is large,
+    // K/V are contiguous (fast conversion) and, on RDNA, the context is long
     const bool quantized_kv = ggml_is_quantized(K->type) || ggml_is_quantized(V->type);
-    if (gqa_opt_applies && gqa_ratio % 2 == 0 && (!quantized_kv || Q->ne[1] > 2 || gqa_ratio >= 12) &&
+    const bool fast_convert = ggml_is_contiguously_allocated(K) && ggml_is_contiguously_allocated(V) &&
+        (!GGML_CUDA_CC_IS_RDNA(cc) || n_kv >= 8192);
+    if (gqa_opt_applies && gqa_ratio % 2 == 0 && (!quantized_kv || Q->ne[1] > 2 || (gqa_ratio >= 12 && fast_convert)) &&
             ggml_cuda_flash_attn_ext_tile_shall_use_sparse(cc, dst, Q->ne[0], V->ne[0])) {
         return BEST_FATTN_KERNEL_TILE;
     }
