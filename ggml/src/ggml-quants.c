@@ -639,13 +639,11 @@ void dequantize_row_mxfp8(const block_mxfp8 * GGML_RESTRICT x, float * GGML_REST
 
     for (int64_t i = 0; i < nb; i++) {
         for (int s = 0; s < n_sub; s++) {
-            const uint8_t e = x[i].e[s];
-            const float d = GGML_E8M0_TO_FP32(e == 0 ? 1 : e);
+            const float d = GGML_E8M0_TO_FP32(x[i].e[s]);
             float * yb = y + i*qk + s*qk_sub;
 
             for (int j = 0; j < qk_sub; j++) {
-                const float v = ggml_f8_e4m3_to_fp32(x[i].qs[s][j]);
-                yb[j] = (e == 0 ? v * 0.5f : v) * d;
+                yb[j] = ggml_f8_e4m3_to_fp32(x[i].qs[s][j]) * d;
             }
         }
     }
