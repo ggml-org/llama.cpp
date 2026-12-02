@@ -31,6 +31,9 @@ namespace {
 static constexpr KernelCatalogRef kGroupedMulMatF16F32Kernel =
     GGML_HRX_KERNEL_REF("loom_libs", "ggml_grouped_mul_mat_f16_f32");
 
+// The token count past which this kernel loses to the CPU (see the measurement in the matcher).
+static constexpr int64_t kGroupedMulMatDecodeTokens = 8;
+
 // ne[0..2] as given, ne[3] == 1, and densely packed with the given element size
 static bool packed_3d(const Value & value, int64_t ne0, int64_t ne1, int64_t ne2, size_t element_size) {
     if (value.ne[0] != ne0 || value.ne[1] != ne1 || value.ne[2] != ne2 || value.ne[3] != 1) {
@@ -86,6 +89,13 @@ static bool match_grouped_mul_mat_dispatch(const DispatchMatchContext & context,
     // only the batched case: 2-D weights belong to the regular MUL_MAT kernels
     if (g < 2 || g > 4096 || k < 1 || k > 65536 || n < 1 || n > 65536 || m < 1 || m > 65535) {
         return decline("extent", weight, input, output);
+    }
+    // Decode-shaped only. This kernel computes one output element per workitem with a scalar k loop, which is
+    // fine at m=1 and much slower than the CPU's vectorised path at prefill: measured on Inkling-2-Mini
+    // (UD-Q4_K_XL, -fa 0) pp512 went 70.79 -> 38.93 tok/s with the kernel claiming prefill (engine#3709).
+    // Prefill stays on the CPU until there is a tiled or wmma variant to take it.
+    if (m > kGroupedMulMatDecodeTokens) {
+        return decline("prefill-batch", weight, input, output);
     }
     // Broadcast: every weight group serves a run of `group_divisor` input groups, which is how the K and V
     // projections of grouped-query attention run (Inkling-2-Mini: 24 query heads over 8 kv heads, divisor 3 --
