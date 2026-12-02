@@ -329,6 +329,10 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
             {
                 n_fuse = ggml_metal_op_silu_back(ctx, idx);
             } break;
+        case GGML_OP_SIGMOID_BACK:
+            {
+                n_fuse = ggml_metal_op_sigmoid_back(ctx, idx);
+            } break;
         case GGML_OP_GLU:
             {
                 n_fuse = ggml_metal_op_glu(ctx, idx);
@@ -4607,13 +4611,10 @@ int ggml_metal_op_bin(ggml_metal_op_t ctx, int idx) {
     return n_fuse;
 }
 
-int ggml_metal_op_silu_back(ggml_metal_op_t ctx, int idx) {
+static int ggml_metal_op_unary_back(ggml_metal_op_t ctx, int idx, ggml_metal_pipeline_with_params pipeline) {
     ggml_tensor * op = ctx->node(idx);
 
-    ggml_metal_library_t lib = ctx->lib;
     ggml_metal_encoder_t enc = ctx->enc;
-
-    auto pipeline = ggml_metal_library_get_pipeline_silu_back(lib, op);
 
     const int64_t ne = ggml_nelements(op);
 
@@ -4635,6 +4636,16 @@ int ggml_metal_op_silu_back(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_dispatch_threadgroups(enc, n, 1, 1, nth, 1, 1);
 
     return 1;
+}
+
+int ggml_metal_op_silu_back(ggml_metal_op_t ctx, int idx) {
+    auto pipeline = ggml_metal_library_get_pipeline_silu_back(ctx->lib, ctx->node(idx));
+    return ggml_metal_op_unary_back(ctx, idx, pipeline);
+}
+
+int ggml_metal_op_sigmoid_back(ggml_metal_op_t ctx, int idx) {
+    auto pipeline = ggml_metal_library_get_pipeline_sigmoid_back(ctx->lib, ctx->node(idx));
+    return ggml_metal_op_unary_back(ctx, idx, pipeline);
 }
 
 int ggml_metal_op_l2_norm(ggml_metal_op_t ctx, int idx) {
