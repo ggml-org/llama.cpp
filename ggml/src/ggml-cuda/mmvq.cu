@@ -1565,7 +1565,7 @@ void ggml_cuda_mul_mat_vec_q(
 
     const int32_t * live_rows = fusion ? fusion->live_rows : nullptr;
     if (dst->op == GGML_OP_MUL_MAT_ID) {
-        live_rows = ggml_get_live_rows(dst, nullptr);
+        live_rows = ggml_get_live_rows(dst);
     }
 
     GGML_TENSOR_BINARY_OP_LOCALS;

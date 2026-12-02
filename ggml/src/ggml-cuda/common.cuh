@@ -1531,7 +1531,7 @@ struct ggml_backend_cuda_context {
     }
 };
 
-const int32_t * ggml_get_live_rows(const ggml_tensor * node, const ggml_tensor * gate);
+const int32_t * ggml_get_live_rows(const ggml_tensor * node);
 
 struct ggml_cuda_mm_fusion_args_host {
     const ggml_tensor * x_bias = nullptr;
