@@ -47,6 +47,14 @@ layout (binding = 3, std430) writeonly buffer Ids {uint ids[];};
 
 const float INFINITY = 1.0 / 0.0;
 
+bool supports_pow2() {
+    return WARP_SIZE == 32 && !nexperts_use_push && n_experts_spec >= WARP_SIZE && n_experts_spec <= 512;
+}
+
+bool expert_is_valid(const uint expert) {
+    return supports_pow2() || expert < n_experts;
+}
+
 // Warp-local softmax used for both the pre-top-k logits and the post-top-k delayed path.
 void softmax_warp_inplace(inout float vals[experts_per_thread], const uint limit, const uint lane, const bool use_limit) {
     float max_val = -INFINITY;
@@ -109,12 +117,24 @@ uvec3 merge_expert_lanes(uvec3 a, const uint stride, const bool descending, cons
 
 shared uvec3 candidates[gl_WorkGroupSize.y * WARP_SIZE];
 
-uvec3 sort_expert_lanes(uvec3 expert, const uint lane) {
+uvec3 sort_expert_lanes(uvec3 expert, const uint lane, const bool descending) {
     [[unroll]]
     for (uint size = 2; size <= WARP_SIZE; size *= 2) {
-        expert = merge_expert_lanes(expert, size / 2, (lane & size) == 0, lane);
+        expert = merge_expert_lanes(expert, size / 2, size == WARP_SIZE ? descending : (lane & size) == 0, lane);
     }
     return expert;
+}
+
+void compact_candidates(const float scores[experts_per_thread], const float probs[experts_per_thread],
+                        const bool keep[experts_per_thread], const uint lane, const uint offset, const uint count) {
+    uint slot = offset + subgroupExclusiveAdd(count);
+    [[unroll]]
+    for (uint i = 0; i < experts_per_thread; ++i) {
+        if (keep[i]) {
+            candidates[slot++] = uvec3(floatBitsToUint(scores[i]), floatBitsToUint(probs[i]), i * WARP_SIZE + lane);
+        }
+    }
+    subgroupBarrier();
 }
 
 bool sort_top_k(const float selection_probs[experts_per_thread], const float probs[experts_per_thread],
@@ -125,7 +145,7 @@ bool sort_top_k(const float selection_probs[experts_per_thread], const float pro
     [[unroll]]
     for (uint i = 0; i < experts_per_thread; ++i) {
         const uint expert = i * WARP_SIZE + lane;
-        if (expert < n_experts) {
+        if (expert_is_valid(expert)) {
             const float score = selection_probs[i];
             nonfinite |= uint(isnan(score) || isinf(score));
             const uvec3 candidate = uvec3(floatBitsToUint(score), 0, expert);
@@ -139,7 +159,7 @@ bool sort_top_k(const float selection_probs[experts_per_thread], const float pro
     }
 
     // The Kth lane maximum is a lower bound for the Kth expert.
-    best = sort_expert_lanes(best, lane);
+    best = sort_expert_lanes(best, lane, true);
     const uvec3 cutoff = subgroupShuffle(best, n_expert_used - 1);
     bool keep[experts_per_thread];
     uint count = 0;
@@ -147,7 +167,7 @@ bool sort_top_k(const float selection_probs[experts_per_thread], const float pro
     for (uint i = 0; i < experts_per_thread; ++i) {
         const uint expert = i * WARP_SIZE + lane;
         const uvec3 candidate = uvec3(floatBitsToUint(selection_probs[i]), 0, expert);
-        keep[i] = expert < n_experts && !expert_precedes(cutoff, candidate);
+        keep[i] = expert_is_valid(expert) && !expert_precedes(cutoff, candidate);
         count += uint(keep[i]);
     }
     const uint total = subgroupAdd(count);
@@ -156,16 +176,9 @@ bool sort_top_k(const float selection_probs[experts_per_thread], const float pro
     }
 
     const uint offset = gl_SubgroupID * WARP_SIZE;
-    uint slot = offset + subgroupExclusiveAdd(count);
-    [[unroll]]
-    for (uint i = 0; i < experts_per_thread; ++i) {
-        if (keep[i]) {
-            candidates[slot++] = uvec3(floatBitsToUint(selection_probs[i]), floatBitsToUint(probs[i]), i * WARP_SIZE + lane);
-        }
-    }
-    subgroupBarrier();
+    compact_candidates(selection_probs, probs, keep, lane, offset, count);
 
-    const uvec3 expert = sort_expert_lanes(lane < total ? candidates[offset + lane] : empty, lane);
+    const uvec3 expert = sort_expert_lanes(lane < total ? candidates[offset + lane] : empty, lane, true);
     output_weights[0] = lane < n_expert_used ? uintBitsToFloat(expert.y) : 0.f;
     [[unroll]]
     for (uint i = 1; i < experts_per_thread; ++i) {
@@ -178,6 +191,205 @@ bool sort_top_k(const float selection_probs[experts_per_thread], const float pro
     return true;
 }
 
+void sort_experts(const float selection_probs[experts_per_thread], const float probs[experts_per_thread], const uint lane,
+                         const uint ids_offset, out float output_weights[experts_per_thread], out float wt_sum) {
+    uvec3 experts[experts_per_thread];
+    [[unroll]]
+    for (uint i = 0; i < experts_per_thread; ++i) {
+        const float score = isnan(selection_probs[i]) ? -INFINITY : selection_probs[i];
+        experts[i] = uvec3(floatBitsToUint(score), floatBitsToUint(probs[i]), i * WARP_SIZE + lane);
+        experts[i] = sort_expert_lanes(experts[i], lane, (i & 1u) == 0);
+    }
+
+    // Merge across registers first, then across lanes.
+    [[unroll]]
+    for (uint size = 2; size <= experts_per_thread; size *= 2) {
+        [[unroll]]
+        for (uint stride = size / 2; stride > 0; stride /= 2) {
+            [[unroll]]
+            for (uint i = 0; i < experts_per_thread; ++i) {
+                if ((i & stride) == 0) {
+                    const uint j = i | stride;
+                    const uvec3 a = experts[i];
+                    const uvec3 b = experts[j];
+                    const bool swap = expert_precedes(b, a) == ((i & size) == 0);
+                    experts[i] = swap ? b : a;
+                    experts[j] = swap ? a : b;
+                }
+            }
+        }
+        [[unroll]]
+        for (uint i = 0; i < experts_per_thread; ++i) {
+            if (size < experts_per_thread || i * WARP_SIZE < n_expert_used) {
+                experts[i] = merge_expert_lanes(experts[i], WARP_SIZE / 2, (i & size) == 0, lane);
+            }
+        }
+    }
+
+    wt_sum = 0.f;
+    [[unroll]]
+    for (uint i = 0; i < experts_per_thread; ++i) {
+        const uint rank = i * WARP_SIZE + lane;
+        output_weights[i] = 0.f;
+        if (rank < n_expert_used) {
+            output_weights[i] = uintBitsToFloat(experts[i].y);
+            ids[ids_offset + rank] = experts[i].z;
+            wt_sum += output_weights[i];
+        }
+    }
+}
+
+uint score_key(const float score) {
+    const uint bits = floatBitsToUint(score == 0.f ? 0.f : score);
+    return bits ^ ((bits & 0x80000000u) != 0u ? 0xffffffffu : 0x80000000u);
+}
+
+void reduce_top_k(const float selection_probs[experts_per_thread], const float probs[experts_per_thread], const uint lane,
+                  const uint ids_offset, const bool single_slot, out float output_weights[experts_per_thread], out float wt_sum) {
+    wt_sum = 0.f;
+    // Every valid score, including -INFINITY, has a nonzero key.
+    uint keys[experts_per_thread];
+    [[unroll]]
+    for (uint i = 0; i < experts_per_thread; ++i) {
+        const float score = isnan(selection_probs[i]) ? -INFINITY : selection_probs[i];
+        keys[i] = expert_is_valid(i * WARP_SIZE + lane) ? score_key(score) : 0u;
+        output_weights[i] = 0.f;
+    }
+    for (uint k = 0; k < n_expert_used; ++k) {
+        uint best_key = 0u;
+        uint best_expert = 0xffffffffu;
+        float best_weight = 0.f;
+        [[unroll]]
+        for (uint i = 0; i < experts_per_thread; ++i) {
+            if (keys[i] > best_key) {
+                best_key = keys[i];
+                best_expert = i * WARP_SIZE + lane;
+                best_weight = probs[i];
+            }
+        }
+        const uint score = subgroupMax(best_key);
+        const uint expert = subgroupMin(best_key == score ? best_expert : 0xffffffffu);
+        const uint winner_lane = expert & (WARP_SIZE - 1u);
+        const float weight = subgroupShuffle(best_weight, winner_lane);
+        if ((k & (WARP_SIZE - 1u)) == lane) {
+            ids[ids_offset + k] = expert;
+            if (single_slot) {
+                output_weights[0] = weight;
+            } else {
+                [[unroll]]
+                for (uint i = 0; i < experts_per_thread; ++i) {
+                    if (k / WARP_SIZE == i) {
+                        output_weights[i] = weight;
+                    }
+                }
+            }
+        }
+        if (winner_lane == lane) {
+            wt_sum += weight;
+            [[unroll]]
+            for (uint i = 0; i < experts_per_thread; ++i) {
+                if (expert == i * WARP_SIZE + lane) {
+                    keys[i] = 0u;
+                }
+            }
+        }
+    }
+}
+
+uint sort_keys(uint key, const uint lane) {
+    [[unroll]]
+    for (uint size = 2; size <= WARP_SIZE; size *= 2) {
+        [[unroll]]
+        for (uint mask = size / 2; mask > 0; mask /= 2) {
+            const uint other = subgroupShuffleXor(key, mask);
+            const bool keep_high = ((lane & size) == 0) == ((lane & mask) == 0);
+            key = keep_high ? max(key, other) : min(key, other);
+        }
+    }
+    return key;
+}
+
+bool select_top8(const float scores[experts_per_thread], const float probs[experts_per_thread], const uint lane,
+                 const uint ids_offset, const uint weights_offset) {
+    const uint offset = gl_SubgroupID * WARP_SIZE;
+    const uvec3 empty = uvec3(floatBitsToUint(-INFINITY), 0, 0xffffffffu);
+    float score;
+    uint total = WARP_SIZE;
+
+    if (experts_per_thread > 1) {
+        float best = -INFINITY;
+        [[unroll]]
+        for (uint i = 0; i < experts_per_thread; ++i) {
+            if (scores[i] > best) {
+                best = scores[i];
+            }
+        }
+
+        // The lowest group maximum bounds the eighth score in each partition.
+        float other = max(best, subgroupShuffleXor(best, 1));
+        other = max(other, subgroupShuffleXor(other, 2));
+        best = max(best, subgroupShuffleXor(best, 8));
+        best = max(best, subgroupShuffleXor(best, 16));
+        const uint cutoff_key = max(subgroupMin(score_key(best)), subgroupMin(score_key(other)));
+        const uint cutoff_bits = cutoff_key ^ ((cutoff_key & 0x80000000u) != 0u ? 0x80000000u : 0xffffffffu);
+        const float cutoff = uintBitsToFloat(cutoff_bits);
+        bool keep[experts_per_thread];
+        uint count = 0;
+        [[unroll]]
+        for (uint i = 0; i < experts_per_thread; ++i) {
+            keep[i] = scores[i] >= cutoff;
+            count += uint(keep[i]);
+        }
+        total = subgroupAdd(count);
+        if (cutoff == -INFINITY || total < 8u || total > WARP_SIZE) {
+            return false;
+        }
+
+        compact_candidates(scores, probs, keep, lane, offset, count);
+
+        score = lane < total ? uintBitsToFloat(candidates[offset + lane].x) : -INFINITY;
+    } else {
+        score = isnan(scores[0]) ? -INFINITY : scores[0];
+    }
+
+    // Pack the source slot into the low bits. Recheck ties with the full scores.
+    const uint slot_mask = WARP_SIZE - 1u;
+    const uint score_mask = ~slot_mask;
+    const uint key = lane < total ? (score_key(score) & score_mask) | (slot_mask - lane) : 0u;
+    const uint ordered = sort_keys(key, lane);
+    const uint next = subgroupShuffle(ordered, min(lane + 1u, slot_mask));
+    const bool has_ties = subgroupOr(uint(lane < 8u && (ordered & score_mask) == (next & score_mask))) != 0u;
+    uvec3 expert;
+    if (has_ties) {
+        const uvec3 candidate = experts_per_thread == 1 ? uvec3(floatBitsToUint(score), floatBitsToUint(probs[0]), lane) :
+                                (lane < total ? candidates[offset + lane] : empty);
+        expert = sort_expert_lanes(candidate, lane, true);
+    } else {
+        const uint source = slot_mask - (ordered & slot_mask);
+        if (experts_per_thread == 1) {
+            expert = uvec3(0, floatBitsToUint(subgroupShuffle(probs[0], source)), source);
+        } else if (lane < 8u) {
+            expert = candidates[offset + source];
+        }
+    }
+
+    float weight = lane < 8u ? uintBitsToFloat(expert.y) : 0.f;
+    if (with_norm != 0u) {
+        const float sum = clamp(subgroupAdd(weight), clamp_min, clamp_max) + norm_bias;
+        weight *= 1.f / sum;
+    }
+    if (gating_func == GATING_FUNC_SOFTMAX_WEIGHT) {
+        const float max_val = subgroupMax(lane < 8u ? weight : -INFINITY);
+        const float val = lane < 8u ? exp(weight - max_val) : 0.f;
+        weight = val * (1.f / subgroupAdd(val));
+    }
+    if (lane < 8u) {
+        ids[ids_offset + lane] = expert.z;
+        weights[weights_offset + lane] = output_scale * weight + output_bias;
+    }
+    return true;
+}
+
 void main() {
     const uint row = gl_WorkGroupID.x * gl_WorkGroupSize.y + gl_SubgroupID;
     if (row >= n_rows) {
@@ -185,7 +397,6 @@ void main() {
     }
 
     const uint logits_offset = n_experts * row;
-    const uint bias_offset = 0; // 1D
     const uint weights_offset = n_expert_used * row;
     const uint ids_offset = n_experts * row;
     const uint lane = gl_SubgroupInvocationID;
@@ -194,7 +405,7 @@ void main() {
     [[unroll]]
     for (uint i = 0; i < experts_per_thread; ++i) {
         const uint expert = i * WARP_SIZE + lane;
-        probs[i] = expert < n_experts ? logits[logits_offset + expert] : -INFINITY;
+        probs[i] = expert_is_valid(expert) ? logits[logits_offset + expert] : -INFINITY;
     }
 
     if (gating_func == GATING_FUNC_SOFTMAX) {
@@ -203,17 +414,18 @@ void main() {
         [[unroll]]
         for (uint i = 0; i < experts_per_thread; ++i) {
             const uint expert = i * WARP_SIZE + lane;
-            if (expert < n_experts) {
+            if (expert_is_valid(expert)) {
                 probs[i] = 1.f / (1.f + exp(-probs[i]));
             }
         }
     } else if (gating_func == GATING_FUNC_SQRT_SOFTPLUS) {
-    [[unroll]]
-    for (uint i = 0; i < experts_per_thread; ++i) {
-        const uint expert = i * WARP_SIZE + lane;
-        if (expert < n_experts) {
-            const float val = probs[i];
-            probs[i] = sqrt(val > 20.0f ? val : log1p(exp(val)));
+        [[unroll]]
+        for (uint i = 0; i < experts_per_thread; ++i) {
+            const uint expert = i * WARP_SIZE + lane;
+            if (expert_is_valid(expert)) {
+                const float val = probs[i];
+                probs[i] = sqrt(val > 20.0 ? val : log1p(exp(val)));
+            }
         }
     }
 
@@ -222,7 +434,7 @@ void main() {
         [[unroll]]
         for (uint i = 0; i < experts_per_thread; ++i) {
             const uint expert = i * WARP_SIZE + lane;
-            selection_probs[i] = expert < n_experts ? probs[i] + bias[bias_offset + expert] : -INFINITY;
+            selection_probs[i] = expert_is_valid(expert) ? probs[i] + bias[expert] : -INFINITY;
         }
     } else {
         [[unroll]]
@@ -235,77 +447,28 @@ void main() {
 
     float output_weights[experts_per_thread];
 
+    const bool use_pow2 = supports_pow2();
+    const uint min_k = n_experts_spec == WARP_SIZE ? 8u : n_experts_spec == 2u * WARP_SIZE ? WARP_SIZE : 2u * WARP_SIZE;
+    const uint max_small_k = n_experts_spec <= 128 ? 8u : 7u;
+
+    if (use_pow2 && n_expert_used == 8u &&
+        select_top8(selection_probs, probs, lane, ids_offset, weights_offset)) {
+        return;
+    }
+
     bool sorted = false;
-    if (WARP_SIZE == 32 && n_experts_spec <= 1024 && n_expert_used >= WARP_SIZE / 4 && n_expert_used <= WARP_SIZE / 2) {
+    if (use_pow2 && n_experts_spec <= 256 && n_expert_used >= min_k) {
+        sort_experts(selection_probs, probs, lane, ids_offset, output_weights, wt_sum);
+        sorted = true;
+    } else if (use_pow2 && n_expert_used <= WARP_SIZE &&
+               (n_expert_used <= max_small_k || n_expert_used > WARP_SIZE / 2)) {
+        reduce_top_k(selection_probs, probs, lane, ids_offset, true, output_weights, wt_sum);
+        sorted = true;
+    } else if (WARP_SIZE == 32 && n_experts_spec <= 1024 && n_expert_used >= WARP_SIZE / 4 && n_expert_used <= WARP_SIZE / 2) {
         sorted = sort_top_k(selection_probs, probs, lane, ids_offset, output_weights, wt_sum);
     }
     if (!sorted) {
-        [[unroll]]
-        for (int i = 0; i < experts_per_thread; i++) {
-            output_weights[i] = 0.f;
-            if (isnan(selection_probs[i])) {
-                selection_probs[i] = -INFINITY;
-            }
-        }
-    }
-
-    // An unselected expert can have a score of -INFINITY.
-    const uint selected_word_bits = 32;
-    uint selected[CEIL_DIV(experts_per_thread, selected_word_bits)];
-    [[unroll]]
-    for (uint i = 0; i < selected.length(); ++i) {
-        selected[i] = 0;
-    }
-
-    const uint n_rounds = sorted ? 0u : n_expert_used;
-    for (uint k = 0; k < n_rounds; ++k) {
-        float max_val    = 0.f;
-        float max_val_s  = -INFINITY;
-        uint   max_expert = 0xffffffffu;
-
-        [[unroll]]
-        for (uint i = 0; i < experts_per_thread; ++i) {
-            const uint expert = i * WARP_SIZE + lane;
-            const bool is_selected = (selected[i / selected_word_bits] & (1u << (i % selected_word_bits))) != 0;
-            if (expert < n_experts && !is_selected && (selection_probs[i] > max_val_s || max_expert == 0xffffffffu)) {
-                max_val    = probs[i];
-                max_val_s  = selection_probs[i];
-                max_expert = expert;
-            }
-        }
-
-        [[unroll]]
-        for (uint mask = WARP_SIZE / 2; mask > 0; mask /= 2) {
-            const float val_s  = subgroupShuffleXor(max_val_s, mask);
-            const uint  expert = subgroupShuffleXor(max_expert, mask);
-            if (val_s > max_val_s || (val_s == max_val_s && expert < max_expert)) {
-                max_val_s  = val_s;
-                max_expert = expert;
-            }
-        }
-
-        const uint winner_lane = max_expert & (WARP_SIZE - 1);
-        max_val = subgroupShuffle(max_val, winner_lane);
-
-        // Static array indices let the compiler keep the values in registers.
-        [[unroll]]
-        for (uint i = 0; i < experts_per_thread; ++i) {
-            if (k / WARP_SIZE == i && (k & (WARP_SIZE - 1)) == lane) {
-                output_weights[i] = max_val;
-            }
-        }
-
-        if (lane == winner_lane) {
-            ids[ids_offset + k] = max_expert;
-            wt_sum += max_val;
-
-            [[unroll]]
-            for (uint i = 0; i < experts_per_thread; ++i) {
-                if (max_expert == i * WARP_SIZE + lane) {
-                    selected[i / selected_word_bits] |= 1u << (i % selected_word_bits);
-                }
-            }
-        }
+        reduce_top_k(selection_probs, probs, lane, ids_offset, false, output_weights, wt_sum);
     }
 
     if (with_norm != 0) {
