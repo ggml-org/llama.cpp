@@ -606,7 +606,7 @@ class ModelBase:
                     dequant_fp8(fp8_configs)
                 elif len(groups) > 1:
                     raise NotImplementedError("Can't handle multiple config groups for compressed-tensors yet")
-                elif quant_format == "float-quantized" or quant_format == "mxfp8-quantized" or quant_format == "int-quantized" or quant_format == "naive-quantized":
+                elif quant_format in ("float-quantized", "mxfp8-quantized", "int-quantized", "naive-quantized"):
                     weight_config = tuple(groups.values())[0]["weights"]
                     block_size = weight_config.get("block_structure", None)
                     strategy = weight_config.get("strategy")
