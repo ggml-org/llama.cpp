@@ -1307,6 +1307,10 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, 
             result.block_rows = n_rows == 2 ? 2 : ((n_rows <= 4 || reduce_block_rows) ? 4 : 8);
         } else {
             result.block_rows = n_rows <= 4 ? 4 : ((n_rows <= 8 || reduce_block_rows) ? 8 : 16);
+            if (device->vendor_id == VK_VENDOR_ID_INTEL) {
+                // One row per thread avoids register spills on Arc A770.
+                result.row_split = result.block_rows;
+            }
         }
 
         result.block_cols = (D & 8) ? 64 : 32;
