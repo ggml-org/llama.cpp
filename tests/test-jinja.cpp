@@ -389,6 +389,19 @@ static void test_conditionals(testing & t) {
         {{"y", 1.0}},
         "yes"
     );
+
+    // a missing 'items' key falls back to the dict's items() function, which is truthy
+    test_template(t, "function is truthy",
+        "{{ 'yes' if p['items'] else 'no' }}",
+        {{"p", {{"type", "array"}}}},
+        "yes"
+    );
+
+    test_template(t, "subscript on a function is undefined",
+        "{% if p['items'] %}{{ p['items']['type'] is defined }}{% endif %}",
+        {{"p", {{"type", "array"}}}},
+        "False"
+    );
 }
 
 static void test_loops(testing & t) {
@@ -420,6 +433,62 @@ static void test_loops(testing & t) {
         "{% for i in items %}{{ loop.length }}{% endfor %}",
         {{"items", json::array({"a", "b"})}},
         "22"
+    );
+
+    test_template(t, "for over string",
+        "{% for c in 'abc' %}{{ c }}{% endfor %}",
+        json::object(),
+        "abc"
+    );
+
+    test_template(t, "for over string with loop metadata",
+        "{% for c in 'abc' %}{{ loop.index }}{{ loop.length }}{% endfor %}",
+        json::object(),
+        "132333"
+    );
+
+    test_template(t, "for over empty string",
+        "{% for c in '' %}{{ c }}{% else %}empty{% endfor %}",
+        json::object(),
+        "empty"
+    );
+
+    test_template(t, "for over multipart string",
+        "{% for c in a + 'bc' %}{{ c }}{% endfor %}",
+        {{"a", "a"}},
+        "abc"
+    );
+
+    test_template(t, "for over string: loop.length and loop.last",
+        "{% for c in 'abcd' %}{{ loop.length }}{% if loop.last %}!{% endif %}{% endfor %}",
+        json::object(),
+        "4444!"
+    );
+
+    test_template(t, "for over string: loop.first and revindex",
+        "{% for c in 'abc' %}{{ loop.first }}{{ loop.revindex }}{% endfor %}",
+        json::object(),
+        "True3False2False1"
+    );
+
+    // string elements are bytes, not codepoints: 'é' is 2 bytes in UTF-8,
+    // while python iterates codepoints -- the divergence is expected here
+    test_template(t, "for over multibyte string iterates bytes",
+        "{% for c in 'é' %}{{ loop.length }}{% endfor %}",
+        json::object(),
+        g_python_mode ? "1" : "22"
+    );
+
+    test_template(t, "for over string: nested loops",
+        "{% for a in 'ab' %}{% for b in '12' %}{{ a }}{{ b }}{{ loop.index }}{% endfor %}{% endfor %}",
+        json::object(),
+        "a11a22b11b22"
+    );
+
+    test_template(t, "for over string with filter recomputes length",
+        "{% for c in 'abc' if c != 'b' %}{{ c }}{{ loop.length }}{% endfor %}",
+        json::object(),
+        "a2c2"
     );
 
     test_template(t, "for over dict items",
@@ -670,6 +739,24 @@ static void test_expressions(testing & t) {
         "fedc"
     );
 
+    test_template(t, "string index negative",
+        "{{ 'abc'[-1] }}{{ 'abc'[-2] }}{{ 'abc'[-3] }}",
+        json::object(),
+        "cba"
+    );
+
+    test_template(t, "string index negative out of range",
+        "{{ 'abc'[-4] is undefined }}{{ 'abc'[3] is undefined }}",
+        json::object(),
+        "TrueTrue"
+    );
+
+    test_template(t, "string index negative on multipart string",
+        "{% set s = a + 'bc' %}{{ s[-1] }}{{ s[-3] }}",
+        {{"a", "a"}},
+        "ca"
+    );
+
     test_template(t, "string slice negative start, stop and step",
         "{{ 'abcdef'[-1:-5:-1] }}",
         json::object(),
@@ -686,6 +773,18 @@ static void test_expressions(testing & t) {
         "{{ 7 // 2 }},{{ -7 // 2 }},{{ 7 // -2 }},{{ 7.5 // 2 }},{{ a // b }}",
         {{"a", 10}, {"b", 3}},
         "3,-4,-4,3.0,3"
+    );
+
+    test_template(t, "modulo",
+        "{{ 7 % 3 }},{{ a % 3 }},{{ 7 % b }},{{ a % b }},{{ (a // 2) * 2 + a % 2 }},{{ 9007199254740993 % 2 }}",
+        {{"a", -7}, {"b", -3}},
+        "1,2,-2,-1,-7,1"
+    );
+
+    test_template(t, "float modulo",
+        "{{ 7.5 % 2 }},{{ c % 2 }},{{ 7.5 % b }},{{ c % 3 }},{{ 6.0 % b }}",
+        {{"b", -2}, {"c", -7.5}},
+        "1.5,0.5,-0.5,1.5,-0.0"
     );
 
     test_template(t, "string comparison",
@@ -919,6 +1018,29 @@ static void test_filters(testing & t) {
         );
     }
 
+    test_template(t, "trim and strip unicode whitespace",
+        "[{{ s|trim }}]|[{{ s.strip() }}]|[{{ s.lstrip() }}]|[{{ s.rstrip() }}]",
+        {{"s", "\u3000\u00a0hello\u2003\u202f"}},
+        "[hello]|[hello]|[hello\u2003\u202f]|[\u3000\u00a0hello]"
+    );
+
+    test_template(t, "trim and strip multibyte custom chars",
+        "[{{ t|trim(c) }}]|[{{ t.strip(c) }}]|[{{ u|trim(c) }}]",
+        {{"t", "\u3001hi\u3002"}, {"u", "\u3000\u3001hi\u3000"}, {"c", "\u3000"}},
+        "[\u3001hi\u3002]|[\u3001hi\u3002]|[\u3001hi]"
+    );
+
+    test_template(t, "trim and strip with none",
+        "[{{ s|trim(none) }}]|[{{ s|trim(chars=none) }}]|[{{ s.strip(none) }}]|[{{ s.lstrip(none) }}]|[{{ s.rstrip(none) }}]",
+        {{"s", "\u3000hello\u00a0"}},
+        "[hello]|[hello]|[hello]|[hello\u00a0]|[\u3000hello]"
+    );
+
+    test_template_error(t, "strip rejects non-string non-none chars",
+        "{{ 'hello'.strip(123) }}",
+        "strip() argument must be None or str"
+    );
+
     test_template(t, "length string",
         "{{ 'hello'|length }}",
         json::object(),
@@ -929,6 +1051,24 @@ static void test_filters(testing & t) {
         "{{ 'hello world'|replace('world', 'jinja') }}",
         json::object(),
         "hello jinja"
+    );
+
+    test_template(t, "replace count 0 is a no-op",
+        "{{ 'hello world'|replace('world', 'llama', 0) }}",
+        json::object(),
+        "hello world"
+    );
+
+    test_template(t, "replace count 0 with empty old",
+        "{{ 'abc'|replace('', '-', 0) }}",
+        json::object(),
+        "abc"
+    );
+
+    test_template(t, "replace count negative replaces all",
+        "{{ 'banana'|replace('a', 'X', -1) }}",
+        json::object(),
+        "bXnXnX"
     );
 
     test_template(t, "length (count alias) list",
@@ -1952,6 +2092,12 @@ static void test_string_methods(testing & t) {
         "{{ s.replace('a', 'X', 2) }}",
         {{"s", "banana"}},
         "bXnXna"
+    );
+
+    test_template(t, "string.replace() count 0 is a no-op",
+        "{{ 'hello world'.replace('world', 'llama', 0) }}",
+        json::object(),
+        "hello world"
     );
 
     test_template(t, "string.format() auto numbering",
