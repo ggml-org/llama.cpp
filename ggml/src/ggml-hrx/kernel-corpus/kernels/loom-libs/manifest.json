@@ -15025,7 +15025,79 @@
     "library_sources": []
    },
    "compile_dependencies": []
+  },
+  {
+   "name": "ggml_softmax_mask_rows_sink_f32",
+   "family": "loom_libs",
+   "symbol": "ggml_softmax_mask_rows_sink_f32",
+   "source": "ops/softmax_mask_rows_sink_f32.loom",
+   "workload_parameters": [
+    {
+     "name": "column_count",
+     "type": "index"
+    },
+    {
+     "name": "row_count",
+     "type": "index"
+    },
+    {
+     "name": "q_row_count",
+     "type": "index"
+    },
+    {
+     "name": "mask_stride",
+     "type": "index"
+    },
+    {
+     "name": "mask_span",
+     "type": "index"
+    }
+   ],
+   "launch_parameters": [
+    {
+     "name": "column_count",
+     "type": "index"
+    },
+    {
+     "name": "row_count",
+     "type": "index"
+    },
+    {
+     "name": "q_row_count",
+     "type": "index"
+    },
+    {
+     "name": "mask_stride",
+     "type": "index"
+    },
+    {
+     "name": "mask_span",
+     "type": "index"
+    }
+   ],
+   "bindings": [
+    "input",
+    "mask",
+    "sinks",
+    "output"
+   ],
+   "binding_access": [
+    "read",
+    "read",
+    "read",
+    "read_write"
+   ],
+   "target_selector": "",
+   "compile_recipe": {
+    "mode": "direct",
+    "primary_sources": [
+     "ops/softmax_mask_rows_sink_f32.loom"
+    ],
+    "library_sources": []
+   },
+   "compile_dependencies": []
   }
+ 
  ],
  "link_modules": [
   {

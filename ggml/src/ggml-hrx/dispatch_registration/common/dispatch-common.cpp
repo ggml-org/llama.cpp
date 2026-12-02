@@ -72,6 +72,7 @@ void register_common_dispatches(DispatchRegistryBuilder & registry) {
     register_im2col_dispatches(registry);
     register_rope_vision_dispatches(registry);
     register_softmax_mask_dispatches(registry);
+    register_softmax_mask_sink_dispatches(registry);
     register_rmsnorm_dispatches(registry);
     register_hip_dispatches(registry);
 }
