@@ -1520,6 +1520,9 @@ class ModelBase:
         return any(scale_name in self.model_tensors for scale_name in scale_names)
 
     def _prepare_mxfp8_tensors(self):
+        if not self._preserve_fp8:
+            return
+
         block_size, type_size = gguf.GGML_QUANT_SIZES[gguf.GGMLQuantizationType.MXFP8]
         e8m0_dtypes = (torch.uint8, getattr(torch, "float8_e8m0fnu", None))
         expert_pattern = re.compile(r"(\.[^.]*experts)\.(\d+)\.")
@@ -1553,11 +1556,11 @@ class ModelBase:
                 logger.warning(f"Skipping MXFP8 repack for {name!r}: row width {weight.shape[-1]} is not a multiple of {block_size}")
                 continue
             new_names = self._map_fp8_weight_names(expert_pattern.sub(r"\1.", name))
+            bid = next((int(p) for p in new_names[0].split(".") if p.isdecimal()), None) if new_names else None
             if any(
                 self._tensor_requires_f32(new_name, bid, weight.ndim)
                 or self.tensor_force_quant(name, new_name, bid, weight.ndim) is not False
                 for new_name in new_names
-                for bid in (next((int(p) for p in new_name.split(".") if p.isdecimal()), None),)
             ):
                 continue
             w = self.model_tensors[name]
