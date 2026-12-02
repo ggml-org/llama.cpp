@@ -393,6 +393,7 @@ struct server_chat_params {
     std::string media_path;
     bool media_allow_private_urls = false;
     bool force_pure_content = false;
+    std::string json_schema;
 };
 
 // used by /completions endpoint
@@ -836,6 +837,9 @@ static inline server_state server_state_from_str(const std::string & str) {
     if (str == "sleeping")    return SERVER_STATE_SLEEPING;
     GGML_ASSERT(false && "invalid server_state string");
 }
+
+// the model name reported by the server: the first alias, else the model's repo or path
+std::string server_get_model_name(const common_params & params);
 
 // the role of this process and, when it is a child of a router, its side of the protocol
 struct server_role {

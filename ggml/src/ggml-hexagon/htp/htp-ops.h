@@ -36,8 +36,9 @@ enum htp_data_type {
     HTP_TYPE_BF16   = 30,
     HTP_TYPE_MXFP4  = 39,
     HTP_TYPE_NVFP4  = 40,
-    HTP_TYPE_Q1_0   = 41,
-    HTP_TYPE_Q2_0   = 42,
+    HTP_TYPE_Q1_0    = 41,
+    HTP_TYPE_Q2_0    = 42,
+    HTP_TYPE_F8_E4M3 = 43,
 
     HTP_TYPE_INVALID
 };
@@ -129,6 +130,8 @@ enum htp_op_code {
     HTP_OP_LIGHTNING_INDEXER,
     HTP_OP_SSM_SCAN,
     HTP_OP_TIMESTEP_EMBEDDING,
+    HTP_OP_MUL_MAT_NX_GLU,
+    HTP_OP_MUL_ID,
     HTP_OP_INVALID
 };
 
@@ -154,10 +157,11 @@ enum htp_op_code {
 #define HTP_DDR_SPAD_SIZE  (512 * 1024)
 
 enum htp_tensor_flags {
-    HTP_TENSOR_WEIGHT   = (1U << 0), // Tensor buffer model weight data (not compute)
-    HTP_TENSOR_TILED    = (1U << 1), // Tensor is in tiled format
-    HTP_TENSOR_FENCE    = (1U << 2), // Tensor is synchronization fence (explicitly managed)
-    HTP_TENSOR_FUSEABLE = (1U << 3), // Tensor can be fused (host-only)
+    HTP_TENSOR_WEIGHT      = (1U << 0), // Tensor buffer model weight data (not compute)
+    HTP_TENSOR_TILED       = (1U << 1), // Tensor is in tiled format
+    HTP_TENSOR_FENCE       = (1U << 2), // Tensor is synchronization fence (explicitly managed)
+    HTP_TENSOR_FUSEABLE    = (1U << 3), // Tensor can be fused (host-only)
+    HTP_TENSOR_LOWERED_F16 = (1U << 4), // F32 tensor lowered in-place to F16 (host-only)
 };
 
 enum htp_buf_flags {

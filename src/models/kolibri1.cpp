@@ -338,10 +338,10 @@ ggml_tensor * llama_model_kolibri1::graph::build_attn_sparse(
 
     const int64_t n_attended = hparams.indexer_top_k + KOLIBRI_N_SINK + KOLIBRI_N_RECENT;
 
-    ggml_tensor * cur = build_attn_mha(q_cur, k, v, nullptr, kq_mask, nullptr, nullptr, nullptr, n_attended, kq_scale, il);
+    ggml_tensor * cur = build_attn_mha(q_cur, k, v, kq_mask, nullptr, nullptr, nullptr, nullptr, nullptr, n_attended, kq_scale, il);
     cb(cur, "kqv_out", il);
 
-    return build_lora_mm(model.layers[il].wo, cur, model.layers[il].wo_s);
+    return build_lora_mm(model.layers[il].wo, cur);
 }
 
 llama_model_kolibri1::graph::graph(const llm_graph_params & params)
@@ -415,7 +415,7 @@ llama_model_kolibri1::graph::graph(const llm_graph_params & params)
             Kcur = build_rope(Kcur, inp_pos, il);
             cb(Kcur, "Kcur_rope", il);
         } else {
-            Qcur = ggml_reshape_3d(ctx0, build_lora_mm(layer.wq, cur, layer.wq_s), n_embd_head, n_head, n_tokens);
+            Qcur = ggml_reshape_3d(ctx0, build_lora_mm(layer.wq, cur), n_embd_head, n_head, n_tokens);
         }
 
         Qcur = build_norm(Qcur, layer.attn_q_norm, NULL, LLM_NORM_RMS, il);
@@ -428,7 +428,7 @@ llama_model_kolibri1::graph::graph(const llm_graph_params & params)
             cur = build_attn_sparse(inp_attn, inp_sparse, Qcur, Kcur, Vcur, pool, kq_scale, il);
         } else {
             cur = build_attn(inp_attn,
-                    layer.wo, NULL, layer.wo_s,
+                    layer.wo, NULL,
                     Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
         }
         cb(cur, "attn_out", il);
@@ -449,9 +449,9 @@ llama_model_kolibri1::graph::graph(const llm_graph_params & params)
 
         if ((uint32_t) il < hparams.n_layer_dense_lead) {
             cur = build_ffn(cur,
-                    layer.ffn_up,   nullptr, nullptr,
-                    layer.ffn_gate, nullptr, nullptr,
-                    layer.ffn_down, nullptr, nullptr, nullptr,
+                    layer.ffn_up,   nullptr,
+                    layer.ffn_gate, nullptr,
+                    layer.ffn_down, nullptr, nullptr,
                     LLM_FFN_SILU, LLM_FFN_PAR, il);
             cb(cur, "ffn_out", il);
         } else {
@@ -476,13 +476,13 @@ llama_model_kolibri1::graph::graph(const llm_graph_params & params)
                     (llama_expert_gating_func_type) hparams.expert_gating_func,
                     il,
                     logits,
-                    nullptr, nullptr, nullptr, nullptr, selected);
+                    nullptr, selected);
             cb(moe_out, "ffn_moe_out", il);
 
             ggml_tensor * shared = build_ffn(cur,
-                    layer.ffn_up_shexp,   nullptr, nullptr,
-                    layer.ffn_gate_shexp, nullptr, nullptr,
-                    layer.ffn_down_shexp, nullptr, nullptr, nullptr,
+                    layer.ffn_up_shexp,   nullptr,
+                    layer.ffn_gate_shexp, nullptr,
+                    layer.ffn_down_shexp, nullptr, nullptr,
                     LLM_FFN_SILU, LLM_FFN_PAR, il);
             cb(shared, "ffn_shexp_out", il);
 
@@ -500,7 +500,7 @@ llama_model_kolibri1::graph::graph(const llm_graph_params & params)
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
-    cur = build_lora_mm(model.output, cur, model.output_s);
+    cur = build_lora_mm(model.output, cur);
     cb(cur, "result_output", -1);
     res->t_logits = cur;
 }
