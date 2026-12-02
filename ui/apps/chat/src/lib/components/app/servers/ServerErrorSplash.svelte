@@ -7,7 +7,7 @@
 	import { KeyboardKey } from '#lib/enums/index.ts';
 	import { serverStore, settingsStore } from '#lib/stores/index.ts';
 	import { serverUrl } from '#lib/utils/server-config.ts';
-	import { goto } from '$app/navigation';
+	import { goto } from '#lib/utils/navigation.ts';
 	import { fade, fly, scale } from 'svelte/transition';
 
 	interface Props {

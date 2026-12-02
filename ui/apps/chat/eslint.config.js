@@ -194,6 +194,19 @@ export default ts.config(
 			// typescript-eslint strongly recommend that you do not use the no-undef lint rule on TypeScript projects.
 			// see: https://typescript-eslint.io/troubleshooting/faqs/eslint/#i-get-errors-from-the-no-undef-rule-about-global-variables-not-being-defined-even-though-there-are-no-typescript-errors
 			'no-undef': 'off',
+			// An installed app keeps a single history entry, which the app's own goto takes care of
+			'no-restricted-imports': [
+				'error',
+				{
+					paths: [
+						{
+							importNames: ['goto'],
+							message: "Import goto from '#lib/utils/navigation.ts', which keeps the installed app's history to one entry.",
+							name: '$app/navigation'
+						}
+					]
+				}
+			],
 
 			'padding-line-between-statements': [
 				'error',
@@ -320,6 +333,11 @@ export default ts.config(
 				svelteConfig
 			}
 		}
+	},
+	{
+		// the one place that wraps SvelteKit's goto
+		files: ['src/lib/utils/navigation.ts'],
+		rules: { 'no-restricted-imports': 'off' }
 	},
 	{
 		// Exclude generated build output and Storybook files from ESLint

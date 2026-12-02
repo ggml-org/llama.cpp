@@ -29,7 +29,7 @@ import {
 } from '#lib/utils/index.ts';
 import { withSearchChatsDisabled } from '#lib/utils/search-chats.ts';
 import { browser } from '$app/env';
-import { goto } from '$app/navigation';
+import { goto } from '#lib/utils/navigation.ts';
 import { SvelteSet } from 'svelte/reactivity';
 import { toast } from 'svelte-sonner';
 

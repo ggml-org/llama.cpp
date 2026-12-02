@@ -4,7 +4,7 @@
 	import { RouterService } from '#lib/services/router.service.ts';
 	import { chatStore, conversationsStore, deviceStore } from '#lib/stores/index.ts';
 	import { browser } from '$app/env';
-	import { goto } from '$app/navigation';
+	import { goto } from '#lib/utils/navigation.ts';
 	import { page } from '$app/state';
 
 	let searchQuery = $state('');

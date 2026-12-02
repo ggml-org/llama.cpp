@@ -45,9 +45,10 @@
 	} from '#lib/stores/index.ts';
 	import { initStores } from '#lib/stores/init.ts';
 	import { hapticTap } from '#lib/utils/index.ts';
+	import { goto, syncLinkHistoryMode } from '#lib/utils/navigation.ts';
 	import { serverUrl } from '#lib/utils/server-config.ts';
 	import { browser } from '$app/env';
-	import { afterNavigate, goto } from '$app/navigation';
+	import { afterNavigate } from '$app/navigation';
 	import { page } from '$app/state';
 	import { mode, ModeWatcher } from 'mode-watcher';
 	import { untrack } from 'svelte';
@@ -234,6 +235,13 @@
 		void deviceStore.systemTheme.isDark;
 
 		updateFavicon();
+	});
+
+	// an installed app replaces history on link clicks too, see #lib/utils/navigation.ts
+	$effect(() => {
+		void deviceStore.isStandalone;
+
+		syncLinkHistoryMode();
 	});
 
 	// Initialize server properties on app load (run once)

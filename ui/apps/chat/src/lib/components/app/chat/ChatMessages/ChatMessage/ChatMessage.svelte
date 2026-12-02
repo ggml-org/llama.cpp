@@ -30,7 +30,7 @@
 	} from '#lib/types/index.ts';
 	import { parseFilesToMessageExtras } from '#lib/utils/browser-only.ts';
 	import { deriveAgenticSections } from '#lib/utils/index.ts';
-	import { goto } from '$app/navigation';
+	import { goto } from '#lib/utils/navigation.ts';
 
 	interface Props {
 		class?: string;

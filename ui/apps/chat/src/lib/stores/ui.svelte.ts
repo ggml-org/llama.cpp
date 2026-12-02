@@ -23,7 +23,7 @@ import { settingsStore } from '#lib/stores/settings/index.svelte.ts';
 import type { Group } from '#lib/types/groups.js';
 import { remToPx } from '#lib/utils/css.ts';
 import { browser } from '$app/env';
-import { goto } from '$app/navigation';
+import { goto } from '#lib/utils/navigation.ts';
 import { page } from '$app/state';
 import { SvelteSet } from 'svelte/reactivity';
 

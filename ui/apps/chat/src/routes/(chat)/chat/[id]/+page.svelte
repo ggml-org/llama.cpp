@@ -2,7 +2,7 @@
 	import { DialogModelNotAvailable } from '#lib/components/app/index.ts';
 	import { APP_NAME, ROUTES, URL_PARAMS } from '#lib/constants/index.ts';
 	import { chatStore, conversationsStore, modelsStore } from '#lib/stores/index.ts';
-	import { goto } from '$app/navigation';
+	import { goto } from '#lib/utils/navigation.ts';
 	import { afterNavigate } from '$app/navigation';
 	import { page } from '$app/state';
 
