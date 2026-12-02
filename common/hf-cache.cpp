@@ -181,6 +181,11 @@ static bool is_valid_subpath(const fs::path & path, const fs::path & subpath) {
     return b_end == b.end();
 }
 
+struct http_status_error : public std::runtime_error {
+    int status;
+    http_status_error(int status, const std::string & msg) : std::runtime_error(msg), status(status) {}
+};
+
 static common_json api_get(const std::string & url,
                            const std::string & token) {
     auto [cli, parts] = common_http_client(url);
@@ -206,16 +211,45 @@ static common_json api_get(const std::string & url,
             body = common_json::parse(res->body)["error"].get<std::string>();
         } catch (...) { }
 
-        throw std::runtime_error("GET failed (" + std::to_string(res->status) + "): " + body);
+        throw http_status_error(res->status, "GET failed (" + std::to_string(res->status) + "): " + body);
     } else {
         throw std::runtime_error("HTTPLIB failed: " + httplib::to_string(res.error()));
     }
 }
 
+static hf_repo_status classify_hf_http_error(const std::string & endpoint,
+                                             const std::string & repo_id,
+                                             const std::string & token,
+                                             int status) {
+    if (status == 404) {
+        return hf_repo_status::NOT_FOUND;
+    }
+    if (status == 401 || status == 403) {
+        try {
+            auto info = api_get(endpoint + "api/models/" + repo_id, token);
+            if (info.is_object() && info.contains("gated")) {
+                const auto & g = info["gated"];
+                const bool is_gated = (g.is_boolean() && g.get<bool>()) ||
+                    (g.is_string() && !g.get<std::string>().empty() && g.get<std::string>() != "false");
+                if (is_gated) {
+                    return hf_repo_status::GATED;
+                }
+            }
+        } catch (const http_status_error &) {
+            return hf_repo_status::NOT_FOUND;
+        } catch (const std::exception &) {
+            return hf_repo_status::NETWORK_ERR;
+        }
+        return hf_repo_status::NOT_FOUND;
+    }
+    return hf_repo_status::NETWORK_ERR;
+}
+
 static std::string get_repo_commit(const std::string & repo_id,
-                                   const std::string & token) {
+                                   const std::string & token,
+                                   hf_repo_status & status_out) {
+    auto endpoint = common_get_model_endpoint();
     try {
-        auto endpoint = common_get_model_endpoint();
         auto json = api_get(endpoint + "api/models/" + repo_id + "/refs", token);
 
         if (!json.is_object() ||
@@ -271,24 +305,39 @@ static std::string get_repo_commit(const std::string & repo_id,
         fs_write_atomic(refs_path / name_path, commit);
         return commit;
 
+    } catch (const http_status_error & e) {
+        LOG_ERR("%s: error: %s\n", __func__, e.what());
+        status_out = classify_hf_http_error(endpoint, repo_id, token, e.status);
     } catch (const common_json_error & e) {
         LOG_ERR("%s: JSON error: %s\n", __func__, e.what());
+        status_out = hf_repo_status::NETWORK_ERR;
     } catch (const std::exception & e) {
         LOG_ERR("%s: error: %s\n", __func__, e.what());
+        status_out = hf_repo_status::NETWORK_ERR;
     }
     return {};
 }
 
 hf_files get_repo_files(const std::string & repo_id,
-                        const std::string & token) {
+                        const std::string & token,
+                        hf_repo_status * status_out) {
+    auto set_status = [&](hf_repo_status st) {
+        if (status_out) {
+            *status_out = st;
+        }
+    };
+
     if (!is_valid_repo_id(repo_id)) {
         LOG_WRN("%s: invalid repository: %s\n", __func__, repo_id.c_str());
+        set_status(hf_repo_status::INVALID_ID);
         return {};
     }
 
-    std::string commit = get_repo_commit(repo_id, token);
+    hf_repo_status commit_status = hf_repo_status::OK;
+    std::string commit = get_repo_commit(repo_id, token, commit_status);
     if (commit.empty()) {
         LOG_WRN("%s: failed to resolve commit for %s\n", __func__, repo_id.c_str());
+        set_status(commit_status == hf_repo_status::OK ? hf_repo_status::NOT_FOUND : commit_status);
         return {};
     }
 
@@ -351,11 +400,17 @@ hf_files get_repo_files(const std::string & repo_id,
 
             files.push_back(file);
         }
+    } catch (const http_status_error & e) {
+        LOG_ERR("%s: error: %s\n", __func__, e.what());
+        set_status(classify_hf_http_error(common_get_model_endpoint(), repo_id, token, e.status));
     } catch (const common_json_error & e) {
         LOG_ERR("%s: JSON error: %s\n", __func__, e.what());
+        set_status(hf_repo_status::NETWORK_ERR);
     } catch (const std::exception & e) {
         LOG_ERR("%s: error: %s\n", __func__, e.what());
+        set_status(hf_repo_status::NETWORK_ERR);
     }
+    set_status(files.empty() ? hf_repo_status::NOT_FOUND : hf_repo_status::OK);
     return files;
 }
 

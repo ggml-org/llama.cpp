@@ -19,10 +19,19 @@ struct hf_file {
 
 using hf_files = std::vector<hf_file>;
 
+enum class hf_repo_status {
+    OK = 0,
+    INVALID_ID,
+    GATED,
+    NOT_FOUND,
+    NETWORK_ERR,
+};
+
 // Get files from HF API
 hf_files get_repo_files(
     const std::string & repo_id,
-    const std::string & token
+    const std::string & token,
+    hf_repo_status * status_out = nullptr
 );
 
 hf_files get_cached_files(const std::string & repo_id = {});
