@@ -1874,16 +1874,17 @@ static int ggml_cuda_try_fuse_short_conv(ggml_backend_cuda_context * cuda_ctx, g
 
     // the kernel reads past, cur, w, the taps and the residual and writes the state and dst. a thread reads the residual
     // and cur at a token right before it writes dst there, so dst may be either of them in place when one thread has
-    // the whole sequence; any other overlap is rejected
+    // the whole sequence, else cur is read from a copy; any other overlap is rejected
     const bool cur_in_place = cur->data == dst->data;
     // one thread runs the whole sequence of a channel, so it reads all its inputs before it writes any output
-    const bool one_run      = cur_in_place || Ts <= 8;
+    const bool one_run      = Ts <= 8;
     // with the recurrent states read in place from the cache, past is the cell itself: a thread reads the K - 1 past
     // values of its channel into registers before it stores the new ones at the same addresses, so the exact alias is
-    // safe when one thread has the whole sequence
-    const bool past_is_cell = one_run && kw == 1 && past->data == cell->data &&
+    // safe when one thread has the whole sequence; when the threads split a sequence into runs, past is read from a copy
+    const bool past_is_cell = kw == 1 && past->data == cell->data &&
+        (one_run || (past->nb[1] == (size_t) K1*sizeof(float) && past->nb[2] >= (size_t) K1*C*sizeof(float))) &&
         past->nb[1] == (size_t) ch_s*sizeof(float) && past->nb[2] == (size_t) seq_s*sizeof(float);
-    if ((cur_in_place && Ts > 64) || (!cur_in_place && ggml_cuda_tensors_overlap(cur, dst)) ||
+    if ((!cur_in_place && ggml_cuda_tensors_overlap(cur, dst)) ||
         (resid && resid->data != dst->data && ggml_cuda_tensors_overlap(resid, dst)) ||
         ggml_cuda_tensors_overlap(cell, dst) || (resid && ggml_cuda_tensors_overlap(resid, cell))) {
         return 0;
@@ -1925,6 +1926,22 @@ static int ggml_cuda_try_fuse_short_conv(ggml_backend_cuda_context * cuda_ctx, g
     args.S            = S;
     args.scale        = ggml_get_op_params_f32(sc, 0);
     args.bias         = ggml_get_op_params_f32(sc, 1);
+
+    ggml_cuda_pool_alloc<float> past_copy(cuda_ctx->pool());
+    if (past_is_cell && !one_run) {
+        past_copy.alloc(K1*C*S);
+        CUDA_CHECK(cudaMemcpy2DAsync(past_copy.get(), K1*C*sizeof(float), past->data, past->nb[2], K1*C*sizeof(float), S,
+                cudaMemcpyDeviceToDevice, cuda_ctx->stream()));
+        args.past    = past_copy.get();
+        args.past_s1 = K1;
+        args.past_s2 = K1*C;
+    }
+    ggml_cuda_pool_alloc<float> cur_copy(cuda_ctx->pool());
+    if (cur_in_place && !one_run) {
+        cur_copy.alloc(C*Ts*S);
+        CUDA_CHECK(cudaMemcpyAsync(cur_copy.get(), cur->data, C*Ts*S*sizeof(float), cudaMemcpyDeviceToDevice, cuda_ctx->stream()));
+        args.cur = cur_copy.get();
+    }
 
     ggml_cuda_op_short_conv(*cuda_ctx, args);
     return n - 1;

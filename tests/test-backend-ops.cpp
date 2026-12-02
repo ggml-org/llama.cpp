@@ -4947,11 +4947,13 @@ struct test_l2_clip : public test_case {
 // columns, or SET_ROWS of the windows of n_slots rollback slots), SSM_CONV, the optional input-dependent taps of H heads,
 // the residual ADD and SCALE, and an optional residual add after it. with in_place, past is read from the state cell it
 // is stored to, as when the recurrent states are read in place from the cache
+// with cur_in_place, the residual add is in place over cur, so the conv writes its output over its input
 struct test_short_conv : public test_case {
     const int64_t C, Ts, S, H, n_slots;
     const bool    res;
     const int64_t K; // the conv width
     const bool    in_place;
+    const bool    cur_in_place;
 
     std::vector<ggml_tensor *> verify;
 
@@ -4964,12 +4966,12 @@ struct test_short_conv : public test_case {
     std::vector<ggml_tensor *> fusion_test_nodes() override { return verify; }
 
     std::string vars() override {
-        return VARS_TO_STR8(C, Ts, S, H, n_slots, res, K, in_place);
+        return VARS_TO_STR9(C, Ts, S, H, n_slots, res, K, in_place, cur_in_place);
     }
 
     test_short_conv(int64_t C = 1024, int64_t Ts = 1, int64_t S = 1, int64_t H = 0, int64_t n_slots = 0, bool res = false, int64_t K = 4,
-            bool in_place = false)
-        : C(C), Ts(Ts), S(S), H(H), n_slots(n_slots), res(res), K(K), in_place(in_place) {}
+            bool in_place = false, bool cur_in_place = false)
+        : C(C), Ts(Ts), S(S), H(H), n_slots(n_slots), res(res), K(K), in_place(in_place), cur_in_place(cur_in_place) {}
 
     // the inputs only: the rollback windows are an overlapping view
     void initialize_tensors(ggml_context * ctx) override {
@@ -5040,7 +5042,7 @@ struct test_short_conv : public test_case {
         }
         out = ggml_scale(ctx, ggml_add(ctx, cur, out), 1.0f/sqrtf((float) ((H ? 2 : 1)*K + 1)));
         if (res) {
-            out = ggml_add(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, C, T), out);
+            out = cur_in_place ? ggml_add_inplace(ctx, cur, out) : ggml_add(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, C, T), out);
         }
         ggml_set_name(out, "out");
         verify.push_back(out);
@@ -12351,10 +12353,32 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     // past read in place from the state cell
     for (int64_t H : { 0, 8 }) {
-        for (int64_t Ts : { 1, 3, 33 }) {
+        for (int64_t Ts : { 1, 3, 8, 9, 33 }) {
             for (int64_t S : { 1, 2 }) {
                 test_cases.emplace_back(new test_short_conv(1024, Ts, S, H, 0, true, 4, true));
             }
+        }
+    }
+    // longer sequences: the threads split a sequence into runs, an in-place past is read from a copy
+    for (int64_t H : { 0, 8 }) {
+        for (bool res : { false, true }) {
+            for (bool in_place : { false, true }) {
+                test_cases.emplace_back(new test_short_conv(1024, 100, 1, H, 0, res, 4, in_place));
+                test_cases.emplace_back(new test_short_conv(256, 70, 2, H, 0, res, 4, in_place));
+            }
+        }
+    }
+    // dst in place over cur: one thread runs a short sequence in place, longer sequences read cur from a copy
+    for (int64_t H : { 0, 8 }) {
+        for (bool in_place : { false, true }) {
+            for (int64_t Ts : { 3, 9, 64, 100 }) {
+                for (int64_t S : { 1, 2 }) {
+                    test_cases.emplace_back(new test_short_conv(1024, Ts, S, H, 0, true, 4, in_place, true));
+                }
+            }
+        }
+        for (int64_t Ts : { 9, 100 }) {
+            test_cases.emplace_back(new test_short_conv(1024, Ts, 2, H, 4, true, 4, false, true));
         }
     }
     for (int64_t T : { 1, 3 }) {
