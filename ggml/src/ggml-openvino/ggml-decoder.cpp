@@ -658,12 +658,13 @@ int GgmlOvDecoder::compute_op_case(const ggml_tensor * node) const {
                 const auto * concat = consumer->src[0];
                 if (concat->op == GGML_OP_CONCAT && concat->src[1]->op == GGML_OP_TRANSPOSE) {
                     const auto * seq = concat->src[1]->src[0];
-                    // LFM2 short convolutions gate the input first: transpose(mul(view(node), view(node))).
+                    // Short convolutions may gate two views of the same projection before transposing.
                     if (seq->op == GGML_OP_MUL && seq->src[0]->op == GGML_OP_VIEW && seq->src[0]->src[0] == node &&
                         seq->src[1]->op == GGML_OP_VIEW && seq->src[1]->src[0] == node) {
                         seq = node;
                     }
-                    recurrent_sequence = seq == node;
+                    // Mamba splits the convolution input from its packed projection.
+                    recurrent_sequence = seq == node || (seq->op == GGML_OP_VIEW && seq->src[0] == node);
                 } else if (concat->op == GGML_OP_CONT && concat->src[0]->op == GGML_OP_TRANSPOSE) {
                     const auto * cols = concat->src[0]->src[0];
                     recurrent_sequence = cols->op == GGML_OP_CONCAT && cols->op_params[0] == 1 && cols->src[1] == node;
@@ -939,6 +940,16 @@ int GgmlOvDecoder::compute_op_case(const ggml_tensor * node) const {
                 // packed [attn | state] output, sliced by the norm. 5: pre-scaled, as in 3; 2: not.
                 op_case = is_gdn_out_prescaled(node->src[0]->src[0]) ? 5 : 2;
             }
+        }
+        break;
+    }
+    case GGML_OP_MUL: {
+        const auto * norm = node->src[0];
+        const auto * weight = node->src[1];
+        if (norm->op == GGML_OP_RMS_NORM && norm->src[0]->op == GGML_OP_RESHAPE &&
+            weight->op == GGML_OP_NONE && weight->ne[0] == norm->ne[0] && weight->ne[1] == norm->ne[1] &&
+            weight->ne[1] > 1 && weight->ne[2] == 1 && weight->ne[3] == 1 && ggml_openvino_is_gpu()) {
+            return 1;
         }
         break;
     }
