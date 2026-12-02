@@ -558,7 +558,7 @@ static __device__ __forceinline__ T warp_reduce_sum_impl(T x) {
             if constexpr (only_lane0_is_used) {
                 return ggml_hip_dpp_update<GGML_HIP_DPP_WAVE_ROR_1>(x);
             } else {
-                return ggml_cuda_shfl(x, 63, 64);
+                return ggml_hip_readlane<63>(x);
             }
         }
         if constexpr (stride <= 16 && offset_first >= 16) {

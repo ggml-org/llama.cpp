@@ -376,3 +376,12 @@ static __device__ __forceinline__ T ggml_hip_swap_wave_halves(T x) {
     value.i = __builtin_amdgcn_ds_bpermute(4*__lane_id() + 128, value.i);
     return value.t;
 }
+
+template <int lane, typename T>
+static __device__ __forceinline__ T ggml_hip_readlane(T x) {
+    static_assert(sizeof(T) == 4, "Readlane requires 32-bit values");
+    union { T t; int i; } value;
+    value.t = x;
+    value.i = __builtin_amdgcn_readlane(value.i, lane);
+    return value.t;
+}
