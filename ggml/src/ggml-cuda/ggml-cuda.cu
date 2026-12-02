@@ -33,7 +33,6 @@
 #include "ggml-cuda/getrows.cuh"
 #include "ggml-cuda/im2col.cuh"
 #include "ggml-cuda/mmf.cuh"
-#include "ggml-cuda/mmid.cuh"
 #include "ggml-cuda/mmq.cuh"
 #include "ggml-cuda/mmq-few.cuh"
 #include "ggml-cuda/mmvf.cuh"
@@ -2329,21 +2328,22 @@ static bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int c
     return true;
 }
 
-const int32_t * ggml_cuda_mul_mat_id_live_rows(
-        const ggml_backend_cuda_context & ctx, const ggml_tensor * node, const ggml_tensor * gate) {
+const int32_t * ggml_get_live_rows(const ggml_tensor * node, const ggml_tensor * gate) {
     // MUL_MAT_ID uses src[3] and src[4] for weight and activation scales.
     if (node->op != GGML_OP_MUL_MAT_ID || !node->src[2] || !node->src[5] || node->src[0]->type != GGML_TYPE_NVFP4 ||
             node->ne[2] < 2 || node->ne[2] > 16 || node->ne[3] != 1) {
         return nullptr;
     }
-    if (ggml_cuda_info().devices[ctx.device].cc != GGML_CUDA_CC_GB10 ||
-            (gate && gate->src[5] != node->src[5])) {
+    if (gate && gate->src[5] != node->src[5]) {
         return nullptr;
     }
     const ggml_tensor * live = node->src[5];
     if (live->type != GGML_TYPE_I32 || ggml_nelements(live) != 1 ||
-            strcmp(ggml_get_name(live), "ans_mmq_live_rows") != 0 || !live->data || !live->buffer ||
-            ggml_backend_buffer_get_type(live->buffer) != ggml_backend_cuda_buffer_type(ctx.device)) {
+            strcmp(ggml_get_name(live), "ans_mmq_live_rows") != 0 || !live->data || !live->buffer || !node->buffer) {
+        return nullptr;
+    }
+    const auto live_buft = ggml_backend_buffer_get_type(live->buffer);
+    if (!ggml_backend_buft_is_cuda(live_buft) || live_buft != ggml_backend_buffer_get_type(node->buffer)) {
         return nullptr;
     }
     return static_cast<const int32_t *>(live->data);
