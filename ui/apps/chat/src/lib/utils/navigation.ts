@@ -17,7 +17,7 @@ export function shouldReplaceHistory(): boolean {
  * says otherwise. App code navigates through this one, never `$app/navigation`'s directly.
  */
 export function goto(...[url, options]: Parameters<typeof kitGoto>): ReturnType<typeof kitGoto> {
-	return kitGoto(url, { replace: shouldReplaceHistory(), ...options });
+	return kitGoto(url, { ...options, replace: options?.replace ?? shouldReplaceHistory() });
 }
 
 /** Does the same for links: SvelteKit reads the option from <body> when no closer element sets it. */
