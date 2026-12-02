@@ -38,11 +38,10 @@ from gguf.constants import Keys, GGUF_DEFAULT_ALIGNMENT  # noqa: E402
 from gguf.gguf_reader import GGUFReader  # noqa: E402
 
 SRC_DRAFT = os.path.join(W, "gguf", "ernie-5.5-draft-only-f16.gguf")
+SRC_TRUNK = os.path.join(W, "gguf", "ERNIE-5.5-IQ2_XXS-mtp.gguf")  # metadata-only read (ernie5_5.* ground truth)
 SHARD74 = "/Volumes/Downloads/ernie/model-00074-of-00074.safetensors"
 OUT_PART = os.path.join(W, "gguf", "ernie-5.5-dflash-draft-f16.gguf.part")
 OUT_FINAL = os.path.join(W, "gguf", "ernie-5.5-dflash-draft-f16.gguf")
-
-MULTIMAX = [15.625, 15.9375, 8.75, 0.3671875, -0.1337890625, 0.279296875, -0.09765625, -0.0301513671875]
 
 # (out_name, gguf_shape(list, ne[0] first), dtype 'f16'/'f32', src)
 # src = ("gguf", src_tensor_name) 逐字节搬运 | ("official", key, mode) mode∈{transpose,asis}
@@ -60,6 +59,17 @@ BLK43_RENAMES = [
 def main():
     assert not os.path.exists(OUT_FINAL), f"refusing to overwrite existing {OUT_FINAL}"
     assert not os.path.exists(OUT_PART), f"stale part exists: {OUT_PART}"
+
+    # ernie-specific ground truth read from trunk GGUF metadata (same source, no hardcoding)
+    trunk = GGUFReader(SRC_TRUNK, mode="r")
+    def trunk_md(k):
+        return trunk.fields["ernie5_5." + k].contents()
+    n_expert_latent = trunk_md("expert_latent_length")
+    situ_beta = trunk_md("activation.situ_beta")
+    situ_linear_beta = trunk_md("activation.situ_linear_beta")
+    MULTIMAX = trunk_md("logit_multimax")
+    print(f"[trunk-md] expert_latent_length={n_expert_latent} situ_beta={situ_beta} "
+          f"situ_linear_beta={situ_linear_beta} multimax_n={len(MULTIMAX)}", flush=True)
 
     reader = GGUFReader(SRC_DRAFT, mode="r")
     src = {t.name: t for t in reader.tensors}
@@ -166,12 +176,13 @@ def main():
     w.add_hyper_connection_sinkhorn_iterations(20)
     w.add_hyper_connection_epsilon(9.999999974752427e-07)  # f32(1e-6)，与主干一致
     w.add_hyper_connection_single_pass(True)
+    w.add_expert_latent_length(n_expert_latent)  # stage_ernie REQUIRED (dflash.cpp:102); trunk truth 2048
     w.add_target_layers([41, 42, 43])        # +1 平移后（V4 惯例，RECON）
     w.add_block_size(7)
     w.add_sample_from_anchor(True)
     w.add_has_confidence_head(True)
-    w.add_activation_situ_beta(4.0)
-    w.add_activation_situ_linear_beta(25.0)
+    w.add_activation_situ_beta(situ_beta)
+    w.add_activation_situ_linear_beta(situ_linear_beta)
     w.add_string("dflash.stage_variant", "ernie5_5")  # LLM_KV_DFLASH_STAGE_VARIANT = "%s.stage_variant"
     w.add_key_value(Keys.LLM.LOGIT_MULTIMAX.format(arch="dflash"), MULTIMAX,
                     GGUFValueType.ARRAY, GGUFValueType.FLOAT32)
