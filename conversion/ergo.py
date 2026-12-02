@@ -59,11 +59,10 @@ class ErgoModel(TextModel):
     def filter_tensors(cls, item: tuple[str, Callable[[], Tensor]]) -> tuple[str, Callable[[], Tensor]] | None:
         name, gen = item
         # many tensors have no .weight / .bias suffix
-        if name.endswith("_proj_scale"):
-            name = name.removesuffix("_scale") + ".scale"  # MXFP4 block scales
-        elif name.endswith(".scale"):
+        # MXFP4 block scales (*_proj_scale) are kept as-is, see generate_extra_tensors
+        if name.endswith(".scale"):
             name = name.removesuffix(".scale") + ".weight"
-        elif not name.endswith((".weight", ".bias")):
+        elif not name.endswith((".weight", ".bias", "_proj_scale")):
             name += ".bias" if name.endswith("_bias") else ".weight"
         return super().filter_tensors((name, gen))
 
@@ -97,10 +96,9 @@ class ErgoModel(TextModel):
         # not a generator: the expert tensors must leave model_tensors before get_tensors() runs
         if not self._is_mxfp4:
             return ()
-        # pair each .scale with its .weight -> one MXFP4 tensor
-        # loop over a copy, as both are popped from model_tensors
-        for name in [n for n in self.model_tensors if n.endswith(("feed_forward.up_proj.scale", "feed_forward.down_proj.scale"))]:
-            weight_name = name.removesuffix(".scale") + ".weight"
+        # loop over a copy, as the weight and its block scale are popped
+        for name in [n for n in self.model_tensors if n.endswith("_proj_scale")]:
+            weight_name = name.removesuffix("_scale") + ".weight"
             data = self._mxfp4_experts(self.model_tensors.pop(weight_name), self.model_tensors.pop(name))
             new_name = self.map_tensor_name(weight_name)
             logger.info(f"{new_name}: repacked to MXFP4, n_expert = {data.shape[0]}")
