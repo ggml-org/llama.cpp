@@ -91,7 +91,8 @@ struct mmproj_writer {
     }
 
     // mean = 1 for norm weights, so the activations keep their scale
-    void tensor(const std::string & name, const std::vector<int64_t> & ne, float mean = 0.0f) {
+    // returns the data, written to the file at the end, so that a case can set some values
+    float * tensor(const std::string & name, const std::vector<int64_t> & ne, float mean = 0.0f) {
         GGML_ASSERT(!ne.empty() && ne.size() <= 4);
         ggml_init_params params = {
             /*.mem_size   =*/ ggml_tensor_overhead() + sizeof(float),
@@ -113,6 +114,7 @@ struct mmproj_writer {
         ggml_set_name(t, name.c_str());
         fill_normal((float *) t->data, n, name, mean, stdev);
         gguf_add_tensor(gguf.get(), t);
+        return (float *) t->data;
     }
 
     void norm(const std::string & name, int64_t n) {
@@ -3214,7 +3216,8 @@ static bool make_mmproj_g5(projector_type proj, mmproj_writer & w, test_model & 
                 w.tensor("a.gen.frame_pos.weight",    {3, n_embd});
                 w.tensor("a.gen.frame_pos.bias",      {n_embd});
                 w.tensor("a.gen.prosody_head.weight", {n_embd, 3});
-                w.tensor("a.gen.prosody_head.bias",   {3});
+                // log F0 above log(f0_max / f0_ref), so that F0 clamps to the same value on every backend: the pulse train turns any F0 difference into a phase drift
+                w.tensor("a.gen.prosody_head.bias",   {3})[0] = 4.0f;
                 w.tensor("a.gen.prosody_proj.weight", {3, n_embd});
                 w.tensor("a.gen.prosody_proj.bias",   {n_embd});
                 g5_tiny_voca_stack(w, "a.gen.prosody.",  2, n_embd, hp.n_ff);
