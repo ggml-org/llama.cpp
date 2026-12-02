@@ -67,6 +67,8 @@ jobs:
           path: ./openvino_toolkit
           version_major: ${{ env.OPENVINO_VERSION_MAJOR }}
           version_full: ${{ env.OPENVINO_VERSION_FULL }}
+          # Ubuntu 24.04 archive: the OpenVINO job in release.yml runs on ubuntu-24.04 and reads this cache
+          ubuntu_version: "24"
 
   windows-2022-openvino-cache:
     runs-on: windows-2022
