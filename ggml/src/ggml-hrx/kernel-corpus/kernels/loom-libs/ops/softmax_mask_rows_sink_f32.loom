@@ -53,7 +53,7 @@ kernel.def target(@ggml_softmax_mask_rows_sink_f32_gfx11_wave64) export("ggml_so
   %base = index.mul %group, %c64 : index
   %row0 = index.add %base, %lane : index
   %valid = index.cmp ult, %row0, %rows : index
-  %input_noalias, %mask_noalias, %sinks_noalias, %output_noalias = buffer.assume.noalias %input, %mask, %sinks, %output : buffer, buffer, buffer
+  %input_noalias, %mask_noalias, %sinks_noalias, %output_noalias = buffer.assume.noalias %input, %mask, %sinks, %output : buffer, buffer, buffer, buffer
   %input_view = buffer.view %input_noalias[%zero_offset] : buffer -> view<[%rows]x[%cols]xf32>
   %output_view = buffer.view %output_noalias[%zero_offset] : buffer -> view<[%rows]x[%cols]xf32>
   // every load sits under the row guard, so the row index is proven < rows (the device JIT's bounds check)
