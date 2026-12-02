@@ -149,6 +149,7 @@ constexpr env_var env_vars[] = {
     {"GGML_OPENVINO_NPU_REQUANT_POLICY", env_type::ENUM, "group-128|channel-wise"},
     {"GGML_OPENVINO_NPU_TOKEN_EMBD_QUANT", env_type::ENUM, "f16|q8_0_c|q4_0_128|q4_0_c"},
     {"GGML_OPENVINO_REQUANT_KQUANT", env_type::ENUM, "q4_sym128|q4_sym128_all|q4_asym64|q4_asym64_all|native"},
+    {"GGML_OPENVINO_ROPE_SINCOS", env_type::ENUM, "auto|host|device|device_f32"},
     // Numbers
     {"GGML_OPENVINO_PREFILL_CHUNK_SIZE", env_type::INT},
     {"GGML_OPENVINO_LAZY_HOST_THRESHOLD_MB", env_type::INT},
@@ -184,7 +185,6 @@ constexpr env_var env_vars[] = {
     {"GGML_OPENVINO_LOG_UNSUPPORTED_OPS", env_type::BOOL},
     {"GGML_OPENVINO_LOG_SUPPORTS_OP", env_type::INT},
     {"GGML_OPENVINO_DIAG_GRAPH_IO", env_type::BOOL},
-    {"GGML_OPENVINO_ROPE_F32_ANGLE", env_type::BOOL},
     {"GGML_OPENVINO_LOG_SWA_LAYERS", env_type::BOOL},
     {"GGML_OPENVINO_NATIVE_SOFTPLUS", env_type::BOOL},
     {"GGML_OPENVINO_DISABLE_REMOTE_OUTPUTS", env_type::BOOL},
@@ -201,7 +201,6 @@ constexpr env_var env_vars[] = {
     {"GGML_OPENVINO_SELF_CONTAINED_MMAP", env_type::BOOL},
     {"GGML_OPENVINO_KV_ONLY_PREFILL", env_type::BOOL},
     {"GGML_OPENVINO_NPU_HOST_GATHER", env_type::BOOL},
-    {"GGML_OPENVINO_NPU_ROPE_TABLE", env_type::BOOL},
     // Build the precise (but O(n_nodes)) graph cache key. Needed by op tests.
     {"GGML_OPENVINO_FULL_GRAPH_KEY", env_type::BOOL},
 };
@@ -703,10 +702,18 @@ bool ggml_openvino_npu_host_gather_enabled() {
     return ggml_openvino_is_npu() && ggml_openvino_getenv_int("GGML_OPENVINO_NPU_HOST_GATHER", 1) != 0;
 }
 
-bool ggml_openvino_npu_rope_table_enabled() {
-    // Unset: on for the NPU. 1 also turns it on for a static graph on another device (GGML_OPENVINO_FORCE_STATIC).
-    const int value = ggml_openvino_getenv_int("GGML_OPENVINO_NPU_ROPE_TABLE", -1);
-    return value < 0 ? ggml_openvino_is_npu() : value != 0;
+ggml_openvino_rope_sincos_mode ggml_openvino_rope_sincos() {
+    const char * value = ggml_openvino_getenv_str("GGML_OPENVINO_ROPE_SINCOS", "auto");
+    if (strcmp(value, "host") == 0) {
+        return ggml_openvino_rope_sincos_mode::HOST;
+    }
+    if (strcmp(value, "device") == 0) {
+        return ggml_openvino_rope_sincos_mode::DEVICE;
+    }
+    if (strcmp(value, "device_f32") == 0) {
+        return ggml_openvino_rope_sincos_mode::DEVICE_F32;
+    }
+    return ggml_openvino_is_npu() ? ggml_openvino_rope_sincos_mode::HOST : ggml_openvino_rope_sincos_mode::DEVICE;
 }
 
 bool ggml_openvino_kv_only_prefill_enabled() {

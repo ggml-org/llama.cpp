@@ -168,11 +168,16 @@ bool ggml_openvino_kv_only_prefill_enabled();
 // binding the whole table to the NPU (NPUW lifts it to a function input, and gathering from an input that large
 // costs about as much as streaming the table).
 bool ggml_openvino_npu_host_gather_enabled();
-// Static graphs: compute the RoPE cos/sin of every position on the host in f32 at graph build time, and gather the
-// rows of the current positions in the graph. The NPU runs Sin/Cos in f16, where an angle the size of the position
-// (thousands of radians) is wrong by whole radians, which breaks long-context recall. On by default for the NPU;
-// GGML_OPENVINO_NPU_ROPE_TABLE=0 turns it off, =1 also turns it on for a static graph on another device.
-bool ggml_openvino_npu_rope_table_enabled();
+// Where ROPE computes its cos/sin (GGML_OPENVINO_ROPE_SINCOS). The angle is as large as the position, and f16 loses
+// whole radians of it at long positions, which breaks long-context recall.
+//   HOST:       cos/sin of every position up to the context size, computed on the host in f32 when the graph is
+//               built; the graph gathers the rows of the current positions. Static graphs only (the NPU, or any
+//               device with GGML_OPENVINO_FORCE_STATIC); a dynamic graph computes on the device.
+//   DEVICE:     Sin/Cos on the device.
+//   DEVICE_F32: Sin/Cos on the device, with the angle kept in f32 under the f16 inference hint (GPU).
+// "auto" (the default) is HOST for the NPU and DEVICE otherwise.
+enum class ggml_openvino_rope_sincos_mode { DEVICE = 0, HOST = 1, DEVICE_F32 = 2 };
+ggml_openvino_rope_sincos_mode ggml_openvino_rope_sincos();
 
 // GGML_OPENVINO_NPU_BLOB_PREBUILD (default 1), with GGML_OPENVINO_KV_SLICE on: static NPU decode also attends a KV
 // window of base*2^k rows (clamped to ctx, base from GGML_OPENVINO_KV_SLICE) instead of the whole ctx, with one
