@@ -1,13 +1,17 @@
 #include "arg.h"
+#include "build-info.h"
 #include "common.h"
 
+#include <cctype>
 #include <clocale>
+#include <cstring>
 #include <fstream>
 #include <sstream>
 #include <string>
 
 // Export usage message (-h) to markdown format
 // Automatically update the markdown docs
+// With --man <dir>, write man pages (roff) to <dir> instead
 
 #define HELP_START_MARKER "<!-- HELP_START -->"
 #define HELP_END_MARKER   "<!-- HELP_END -->"
@@ -17,12 +21,14 @@ struct md_file {
     llama_example ex;
     std::string fname;
     std::string specific_section_header;
+    std::string bin_name;
+    std::string description;
 };
 
 std::vector<md_file> md_files = {
-    {LLAMA_EXAMPLE_CLI,        "tools/cli/README.md",        "CLI-specific params"},
-    {LLAMA_EXAMPLE_COMPLETION, "tools/completion/README.md", "Completion-specific params"},
-    {LLAMA_EXAMPLE_SERVER,     "tools/server/README.md",     "Server-specific params"},
+    {LLAMA_EXAMPLE_CLI,        "tools/cli/README.md",        "CLI-specific params",        "llama-cli",        "chat with a LLM in the terminal"},
+    {LLAMA_EXAMPLE_COMPLETION, "tools/completion/README.md", "Completion-specific params", "llama-completion", "generate text from a prompt with a LLM"},
+    {LLAMA_EXAMPLE_SERVER,     "tools/server/README.md",     "Server-specific params",     "llama-server",     "HTTP server for LLM inference with an OpenAI-compatible API"},
 };
 
 static void write_table_header(std::ostringstream & ss) {
@@ -68,42 +74,145 @@ static void write_table(std::ostringstream & ss, std::vector<common_arg *> & opt
     }
 }
 
+struct opt_groups {
+    std::vector<common_arg *> common_options;
+    std::vector<common_arg *> sampling_options;
+    std::vector<common_arg *> specific_options;
+};
+
+static opt_groups group_options(common_params_context & ctx_arg) {
+    opt_groups g;
+    for (auto & opt : ctx_arg.options) {
+        // in case multiple LLAMA_EXAMPLE_* are set, we prioritize the LLAMA_EXAMPLE_* matching current example
+        if (opt.is_sampling) {
+            g.sampling_options.push_back(&opt);
+        } else if (opt.in_example(ctx_arg.ex)) {
+            g.specific_options.push_back(&opt);
+        } else {
+            g.common_options.push_back(&opt);
+        }
+    }
+    return g;
+}
+
 static void write_help(std::ostringstream & ss, const md_file & md) {
     common_params params;
     params.is_gen_docs = true;
 
     auto ctx_arg = common_params_parser_init(params, md.ex);
-
-    std::vector<common_arg *> common_options;
-    std::vector<common_arg *> sampling_options;
-    std::vector<common_arg *> specific_options;
-    for (auto & opt : ctx_arg.options) {
-        // in case multiple LLAMA_EXAMPLE_* are set, we prioritize the LLAMA_EXAMPLE_* matching current example
-        if (opt.is_sampling) {
-            sampling_options.push_back(&opt);
-        } else if (opt.in_example(ctx_arg.ex)) {
-            specific_options.push_back(&opt);
-        } else {
-            common_options.push_back(&opt);
-        }
-    }
+    auto groups  = group_options(ctx_arg);
 
     ss << HELP_START_MARKER << "\n\n";
 
     ss << NOTE_MESSAGE << "\n\n";
 
     ss << "### Common params\n\n";
-    write_table(ss, common_options);
+    write_table(ss, groups.common_options);
     ss << "\n\n### Sampling params\n\n";
-    write_table(ss, sampling_options);
+    write_table(ss, groups.sampling_options);
     ss << "\n\n### " << md.specific_section_header << "\n\n";
-    write_table(ss, specific_options);
+    write_table(ss, groups.specific_options);
 
     ss << "\n" << HELP_END_MARKER;
 }
 
-int main(int, char **) {
+// escape text for roff; also protect lines that start with a control char
+static std::string man_escape(const std::string & str) {
+    std::string out;
+    bool line_start = true;
+    for (char c : str) {
+        if (line_start && (c == '.' || c == '\'')) {
+            out += "\\&";
+        }
+        if (c == '\\') {
+            out += "\\e";
+        } else if (c == '-') {
+            out += "\\-";
+        } else {
+            out += c;
+        }
+        line_start = c == '\n';
+    }
+    return out;
+}
+
+static void write_man_options(std::ostringstream & ss, const std::string & title, std::vector<common_arg *> & opts) {
+    ss << ".SS \"" << title << "\"\n";
+    for (const auto * opt : opts) {
+        ss << ".TP\n";
+        auto all_args = opt->get_args();
+        for (size_t i = 0; i < all_args.size(); i++) {
+            ss << (i > 0 ? ", " : "") << "\\fB" << man_escape(all_args[i]) << "\\fR";
+        }
+        if (opt->value_hint) {
+            ss << " \\fI" << man_escape(opt->value_hint) << "\\fR";
+        }
+        if (opt->value_hint_2) {
+            ss << " \\fI" << man_escape(opt->value_hint_2) << "\\fR";
+        }
+        std::string help = man_escape(string_strip(opt->help));
+        string_replace_all(help, "\n", "\n.br\n");
+        ss << "\n" << help << "\n";
+    }
+}
+
+static int write_man(const md_file & md, const std::string & out_dir) {
+    common_params params;
+    params.is_gen_docs = true;
+
+    auto ctx_arg = common_params_parser_init(params, md.ex);
+    auto groups  = group_options(ctx_arg);
+
+    std::string upper = md.bin_name;
+    for (auto & c : upper) {
+        c = (char) toupper((unsigned char) c);
+    }
+
+    std::ostringstream ss;
+    ss << ".\\\" generated by llama-gen-docs; do not edit manually\n";
+    ss << ".TH " << upper << " 1 \"\" \"llama.cpp " << llama_build_info() << "\" \"User Commands\"\n";
+    ss << ".SH NAME\n" << man_escape(md.bin_name) << " \\- " << man_escape(md.description) << "\n";
+    ss << ".SH SYNOPSIS\n.B " << md.bin_name << "\n[\\fIOPTIONS\\fR]\n";
+    ss << ".SH OPTIONS\n";
+    write_man_options(ss, "Common params",            groups.common_options);
+    write_man_options(ss, "Sampling params",          groups.sampling_options);
+    write_man_options(ss, md.specific_section_header, groups.specific_options);
+    ss << ".SH SEE ALSO\n";
+    bool first = true;
+    for (const auto & other : md_files) {
+        if (other.bin_name != md.bin_name) {
+            ss << (first ? "" : ",\n") << ".BR " << man_escape(other.bin_name) << " (1)";
+            first = false;
+        }
+    }
+    ss << "\n.PP\nFull documentation: https://github.com/ggml-org/llama.cpp\n";
+
+    std::string fname = out_dir + "/" + md.bin_name + ".1";
+    std::ofstream outfile(fname);
+    if (!outfile.is_open()) {
+        fprintf(stderr, "failed to open file '%s' for writing\n", fname.c_str());
+        return 1;
+    }
+    outfile << ss.str();
+    printf("Wrote man page '%s'\n", fname.c_str());
+    return 0;
+}
+
+int main(int argc, char ** argv) {
     std::setlocale(LC_NUMERIC, "C");
+
+    if (argc == 3 && strcmp(argv[1], "--man") == 0) {
+        for (const auto & md : md_files) {
+            if (write_man(md, argv[2]) != 0) {
+                return 1;
+            }
+        }
+        return 0;
+    }
+    if (argc != 1) {
+        fprintf(stderr, "usage: %s [--man <output dir>]\n", argv[0]);
+        return 1;
+    }
 
     for (const auto & md : md_files) {
         std::ifstream infile(md.fname);
