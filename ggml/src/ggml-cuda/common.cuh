@@ -561,15 +561,16 @@ static __device__ __forceinline__ T warp_reduce_sum_impl(T x) {
                 return ggml_hip_readlane<63>(x);
             }
         }
-        if constexpr (stride <= 16 && offset_first >= 16) {
-            x += ggml_hip_swizzle<GGML_HIP_SWIZZLE_SWAP16>(x);
-        }
+        // XOR32 before XOR16 allows reuse of the bpermute address VGPR, reducing register pressure.
         if constexpr (stride <= 32 && offset_first >= 32) {
 #if defined(GCN) || defined(CDNA)
             x += ggml_hip_swap_wave_halves(x);
 #else
             x += ggml_cuda_shfl_xor(x, 32, width*stride);
 #endif // defined(GCN) || defined(CDNA)
+        }
+        if constexpr (stride <= 16 && offset_first >= 16) {
+            x += ggml_hip_swizzle<GGML_HIP_SWIZZLE_SWAP16>(x);
         }
         return x;
     } else
