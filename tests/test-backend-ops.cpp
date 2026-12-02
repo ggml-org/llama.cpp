@@ -14929,7 +14929,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             }
         }
     }
-  
+
     // mask broadcast over Q heads and batches
     for (bool sinks : { false, true }) {
         for (ggml_type type : { GGML_TYPE_F16, GGML_TYPE_Q8_0 }) {
@@ -15764,7 +15764,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     // attention sinks: prompt of 1024 after 49152 cached tokens (gpt-oss, Flint)
     test_cases.emplace_back(new test_flash_attn_ext( 64,  64, 8, {8, 1}, 50176, 1024, true, true, 0, 0, GGML_PREC_F32, GGML_TYPE_F16,  GGML_TYPE_F16));
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {8, 1}, 50176, 1024, true, true, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
-    
+
     // MLA uses V as a view of the compressed K cache.
     test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, {20, 1}, 32768, 512, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}, false, true));
     for (int64_t nq : {256, 512, 1024, 2048}) {
