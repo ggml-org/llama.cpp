@@ -59,7 +59,7 @@ std::shared_ptr<ov::op::v0::Constant> rope_table_f16(const std::shared_ptr<ov::o
     return f16;
 }
 
-// GGML_OPENVINO_NPU_ROPE_TABLE (see ggml_openvino_npu_rope_table_enabled): build make_sin_cos for every position
+// GGML_OPENVINO_ROPE_SINCOS=host (see ggml_openvino_rope_sincos): build make_sin_cos for every position
 // 0..ctx-1, fold it on the host in f32, and gather the rows of inp_pos. Returns false, leaving `sin_cos` unset, when
 // the table does not apply; the caller then builds the usual angle-based subgraph.
 bool make_rope_table(const NodeContext & context,
@@ -70,8 +70,8 @@ bool make_rope_table(const NodeContext & context,
                      int64_t head_dim,
                      std::pair<Output<Node>, Output<Node>> & sin_cos) {
     const int64_t n_pos = context.get_ctx_size();
-    if (!ggml_openvino_npu_rope_table_enabled() || !context.is_static() || context.is_stateful() ||
-        (mode != TYPE_NORMAL && mode != TYPE_NEOX) || n_pos <= 0) {
+    if (ggml_openvino_rope_sincos() != ggml_openvino_rope_sincos_mode::HOST || !context.is_static() ||
+        context.is_stateful() || (mode != TYPE_NORMAL && mode != TYPE_NEOX) || n_pos <= 0) {
         return false;
     }
     // Frequency factors that arrive as a Parameter cannot be folded.
