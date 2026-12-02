@@ -348,6 +348,9 @@ static std::string dynamic_graph_signature(const ggml_cgraph * graph,
     }
     append(params.n_rs_slots);
     append(params.has_rs_rollback);
+    // A model converted from a one-token graph with one KV head cannot run more tokens (can_run_tokens()). The
+    // signature has no shapes, so the flag keeps its blob apart from the model converted again for a longer prompt.
+    append(decoder.is_token_dim_ambiguous());
     append(params.mixed_rope_params);
     append(params.is_cacheless_attn);
     for (int layer : params.swa_layers) {
