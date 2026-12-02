@@ -22,8 +22,8 @@ import { deviceStore } from '#lib/stores/device.svelte.ts';
 import { settingsStore } from '#lib/stores/settings/index.svelte.ts';
 import type { Group } from '#lib/types/groups.js';
 import { remToPx } from '#lib/utils/css.ts';
+import { goto } from '#lib/utils/navigation.ts';
 import { browser } from '$app/env';
-import { goto } from '$app/navigation';
 import { page } from '$app/state';
 import { SvelteSet } from 'svelte/reactivity';
 

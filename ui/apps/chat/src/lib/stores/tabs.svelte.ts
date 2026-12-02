@@ -24,8 +24,8 @@ import {
 } from '#lib/constants/index.ts';
 import { RouterService } from '#lib/services/router.service.ts';
 import type { TabView } from '#lib/utils/chat-tabs.ts';
+import { goto } from '#lib/utils/navigation.ts';
 import { browser } from '$app/env';
-import { goto } from '$app/navigation';
 import { untrack } from 'svelte';
 
 export class TabsStore {
