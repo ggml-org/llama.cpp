@@ -37,9 +37,9 @@ bool string_part::is_lowercase() const {
 // string
 //
 
-void string::mark_input() {
+void string::mark_input(uint32_t mark) {
     for (auto & part : parts) {
-        part.is_input = true;
+        part.mark = mark_normalize(mark);
     }
 }
 
@@ -113,13 +113,15 @@ void string::hash_update(hasher & hash) const noexcept {
     }
 }
 
-bool string::all_parts_are_input() const {
-    for (const auto & part : parts) {
-        if (!part.is_input) {
-            return false;
-        }
+uint32_t string::common_mark() const {
+    if (parts.empty()) {
+        return 0;
     }
-    return true;
+    uint32_t mark = UINT32_MAX;
+    for (const auto & part : parts) {
+        mark &= part.mark;
+    }
+    return mark;
 }
 
 bool string::is_uppercase() const {
@@ -140,12 +142,10 @@ bool string::is_lowercase() const {
     return true;
 }
 
-// mark this string as input if other has ALL parts as input
 void string::mark_input_based_on(const string & other) {
-    if (other.all_parts_are_input()) {
-        for (auto & part : parts) {
-            part.is_input = true;
-        }
+    const uint32_t mark = other.common_mark();
+    for (auto & part : parts) {
+        part.mark |= mark;
     }
 }
 
@@ -297,7 +297,7 @@ string string::strip(bool left, bool right, std::optional<const std::string_view
         const size_t keep_end = std::min(part_end, end);
         if (keep_start < keep_end) {
             new_parts.push_back({
-                part.is_input,
+                part.mark,
                 part.val.substr(keep_start - part_start, keep_end - keep_start)
             });
         }
