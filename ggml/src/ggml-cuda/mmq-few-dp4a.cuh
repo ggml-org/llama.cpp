@@ -742,13 +742,34 @@ static bool mmq_few_supported(const ggml_type type, const int64_t nrows, const i
                    (nrows <= 512 && ncols <= 16 && k <= 2048) ||
                    (nrows <= 1024 && ncols <= 9 && k <= 2048);
         case GGML_TYPE_Q4_K:
-        case GGML_TYPE_Q3_K:
-        case GGML_TYPE_IQ4_NL:
-        case GGML_TYPE_IQ4_XS:
-        case GGML_TYPE_IQ3_S:
+            // Tiled MMQ is faster on larger aligned matrices at high N.
+            return (nrows <= 128 && k <= 14336) ||
+                   (nrows <= 512 && ncols <= 23 && k <= 4096) ||
+                   (nrows <= 512 && ncols <= 9 && k <= 8192) ||
+                   (nrows % 128 != 0 && ncols >= 20 && k <= 4096);
         case GGML_TYPE_Q5_0:
+            return (nrows <= 128 && k <= 14336) ||
+                   (nrows <= 512 && ncols <= 23 && k <= 4096) ||
+                   (nrows <= 768 && ncols <= 9 && k <= 8192) ||
+                   (nrows <= 256 && ncols <= 16 && k <= 8192);
         case GGML_TYPE_Q5_1:
+            return (nrows <= 128 && k <= 14336) ||
+                   (nrows <= 512 && ncols <= 23 && k <= 4096) ||
+                   (nrows < 512 && ncols >= 20 && k <= 4096) ||
+                   (nrows <= 256 && ncols <= 16 && k <= 8192);
+        case GGML_TYPE_IQ3_S:
+        case GGML_TYPE_IQ4_NL:
+            return (nrows <= 128 && k <= 14336) ||
+                   (nrows <= 512 && ncols <= 23 && k <= 4096) ||
+                   (nrows <= 512 && ncols <= 12 && k <= 6144) ||
+                   (nrows <= 256 && ncols <= 16 && k <= 8192) ||
+                   (type == GGML_TYPE_IQ4_NL && nrows <= 767 && ncols <= 9 && k <= 8192);
         case GGML_TYPE_MXFP4:
+            return (k <= 4096 && (nrows <= 512 || ncols >= 17)) ||
+                   (nrows <= 256 && k <= 14336) ||
+                   (nrows <= 512 && ncols <= 12 && k <= 6144);
+        case GGML_TYPE_Q3_K:
+        case GGML_TYPE_IQ4_XS:
         case GGML_TYPE_NVFP4:
             return true;
         default:
