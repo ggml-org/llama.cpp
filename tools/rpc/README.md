@@ -95,6 +95,16 @@ $ bin/ggml-rpc-server -c
 
 By default, the cache is stored in the `$HOME/.cache/llama.cpp/rpc` directory and can be controlled via the `LLAMA_CACHE` environment variable.
 
+### Expert cache
+
+When the main host places MoE experts in the CPU memory of an RPC server (e.g. `-ot "exps=RPC1[host:port]"`), the server can keep the most used experts on one of its CUDA GPUs. Cached experts are computed on the GPU and the others on the CPU at the same time:
+
+```bash
+$ bin/ggml-rpc-server -d CUDA0,CPU --expert-cache 8192
+```
+
+`--expert-cache` is the cache size in MiB. `--expert-cache-device` selects the GPU; by default it is the one with the most free memory.
+
 ### RDMA transport
 
 The RPC backend can use RDMA instead of TCP for lower latency and higher throughput. The transport is negotiated during the initial handshake -- no changes to command-line usage are required, and the connection falls back to TCP unless both peers can use RDMA.
