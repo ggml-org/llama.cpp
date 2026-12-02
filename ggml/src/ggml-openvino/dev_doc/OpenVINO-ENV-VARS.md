@@ -233,17 +233,17 @@ for (const auto & name : core.get_property("NPU", ov::supported_properties)) {
 
 1. Run once to compile and save the model:
 
-```bash
-# This start takes longer: the backend compiles the model for the NPU and saves it in the cache directory
-# (with -lv 4 the log shows "no usable cached blobs ... compiling and exporting").
-# Use the model as usual, then exit with /exit.
-export GGML_OPENVINO_DEVICE=NPU
-export GGML_OPENVINO_COMPILED_MODEL_CACHE_DIR=$HOME/ov_cache
-export GGML_OPENVINO_NPU_HOST_GATHER=1              # default on: faster generation, less memory and disk; set 0 to disable (output can differ slightly)
-export GGML_OPENVINO_NPU_TOKEN_EMBD_QUANT=q4_0_128  # optional: slightly less memory; may lower accuracy; wrong output on the Panther Lake NPU
-export GGML_OPENVINO_PREFILL_CHUNK_SIZE=512         # optional: can make long prompts faster; makes the first run longer
-./build/ReleaseOV/bin/llama-cli -m google_gemma-4-E2B-it-Q4_K_M.gguf -c 4096
-```
+   ```bash
+   # This start takes longer: the backend compiles the model for the NPU and saves it in the cache directory
+   # (with -lv 4 the log shows "no usable cached blobs ... compiling and exporting").
+   # Use the model as usual, then exit with /exit.
+   export GGML_OPENVINO_DEVICE=NPU
+   export GGML_OPENVINO_COMPILED_MODEL_CACHE_DIR=$HOME/ov_cache
+   export GGML_OPENVINO_NPU_HOST_GATHER=1              # default on: faster generation, less memory and disk; set 0 to disable (output can differ slightly)
+   export GGML_OPENVINO_NPU_TOKEN_EMBD_QUANT=q4_0_128  # optional: slightly less memory; may lower accuracy; wrong output on the Panther Lake NPU
+   export GGML_OPENVINO_PREFILL_CHUNK_SIZE=512         # optional: can make long prompts faster; makes the first run longer
+   ./build/ReleaseOV/bin/llama-cli -m google_gemma-4-E2B-it-Q4_K_M.gguf -c 4096
+   ```
 
 2. On every later start, load the model from the cache:
 

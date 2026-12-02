@@ -143,7 +143,7 @@ Environment variables:
 
 ## NPU host gather
 
-`GGML_OPENVINO_NPU_HOST_GATHER=1` (NPU only, off by default) gathers the rows of large host-resident embedding tables on the host.
+`GGML_OPENVINO_NPU_HOST_GATHER` (NPU only, on by default; `0` turns it off) gathers the rows of large host-resident embedding tables on the host.
 
 - Applies to tables of at least 64 MiB with raw GGUF data.
 - The static graph gets the gathered rows through a `ggml_host_rows_<node>` input instead of an OpenVINO `Gather` over the table.
