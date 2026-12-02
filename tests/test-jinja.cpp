@@ -142,8 +142,8 @@ static void test_shared_render(testing & t) {
                     if (ctx.get_val("obj")->at("value")->stats.used != ctx.is_get_stats) {
                         return false;
                     }
-                    if (result->val_str.parts.empty() || !result->val_str.parts.front().is_input ||
-                        !result->val_str.parts.back().is_input) {
+                    if (result->val_str.parts.empty() || !result->val_str.parts.front().is_input() ||
+                        !result->val_str.parts.back().is_input()) {
                         return false;
                     }
                 }
@@ -3079,14 +3079,99 @@ static void test_string_parts(testing & t) {
                                    json{{"val", json{{"a", "A"}, {"b", "B"}, {"c", "C"}}}});
 
         if (t.assert_true("3 parts after the merge", res.parts.size() == 3)) {
-            t.assert_true("part 0 is the merged input", res.parts[0].val == "AB" && res.parts[0].is_input);
-            t.assert_true("part 1 is from the template", res.parts[1].val == "-" && !res.parts[1].is_input);
-            t.assert_true("part 2 is input",             res.parts[2].val == "C" && res.parts[2].is_input);
+            t.assert_true("part 0 is the merged input", res.parts[0].val == "AB" && res.parts[0].is_input());
+            t.assert_true("part 1 is from the template", res.parts[1].val == "-" && !res.parts[1].is_input());
+            t.assert_true("part 2 is input",             res.parts[2].val == "C" && res.parts[2].is_input());
         } else {
             t.log("parts: " + std::to_string(res.parts.size()) + ", rendered: " + json(res.str()).dump());
         }
     });
 
+    t.test("custom mark bitfield", [](testing & t) {
+        constexpr uint32_t MARK_A = 1u << 1;
+        constexpr uint32_t MARK_B = 1u << 2;
+        static auto render_marked = [](const std::string & tmpl) -> jinja::string {
+            jinja::lexer lexer;
+            jinja::program ast = jinja::parse_from_tokens(lexer.tokenize(tmpl));
+            jinja::context ctx(tmpl);
+            jinja::global_from_json(ctx, json{{"a", "A"}}, MARK_A);
+            ctx.set_val("b",  jinja::value_from_json(json("B"), MARK_B));
+            ctx.set_val("ab", jinja::value_from_json(json("X"), MARK_A | MARK_B));
+            ctx.set_val("i",  jinja::value_from_json(json("I"), true));
+            jinja::runtime runtime(ctx);
+            return runtime.gather_string_parts(runtime.execute(ast))->as_string();
+        };
+
+        jinja::string res = render_marked("{{ a }}{{ a }}{{ b }}-{{ i }}");
+        if (t.assert_true("4 parts", res.parts.size() == 4)) {
+            t.assert_true("same marks are merged", res.parts[0].val == "AA" && res.parts[0].mark == (jinja::MARK_INPUT | MARK_A));
+            t.assert_true("different marks are not merged", res.parts[1].val == "B" && res.parts[1].mark == (jinja::MARK_INPUT | MARK_B));
+            t.assert_true("template part has no mark", res.parts[2].val == "-" && res.parts[2].mark == 0);
+            t.assert_true("bool true is MARK_INPUT", res.parts[3].val == "I" && res.parts[3].mark == jinja::MARK_INPUT);
+        }
+
+        // many-to-one keeps only the common bits
+        res = render_marked("{{ (a ~ ab) | replace('x', 'y') }}");
+        t.assert_true("common bits of a and ab", res.parts.size() == 1 && res.parts[0].mark == (jinja::MARK_INPUT | MARK_A));
+
+        // no common downstream bit, but still input
+        res = render_marked("{{ (a ~ b) | replace('x', 'y') }}");
+        t.assert_true("a and b are still input", res.parts.size() == 1 && res.parts[0].mark == jinja::MARK_INPUT);
+
+        // mixed with template string, no longer input
+        res = render_marked("{{ (a ~ '-') | replace('x', 'y') }}");
+        t.assert_true("a and template is not input", res.parts.size() == 1 && res.parts[0].mark == 0);
+
+        res = render_marked("{{ ab | upper }}");
+        t.assert_true("one-to-one keeps the mark", res.parts.size() == 1 && res.parts[0].val == "X" && res.parts[0].mark == (jinja::MARK_INPUT | MARK_A | MARK_B));
+    });
+
+    t.test("__mark__ wrapper", [](testing & t) {
+        constexpr uint32_t MARK_A = 1u << 1;
+        static auto render_json = [](const std::string & tmpl, const json & vars, uint32_t mark) -> jinja::string {
+            jinja::lexer lexer;
+            jinja::program ast = jinja::parse_from_tokens(lexer.tokenize(tmpl));
+            jinja::context ctx(tmpl);
+            jinja::global_from_json(ctx, vars, mark);
+            jinja::runtime runtime(ctx);
+            return runtime.gather_string_parts(runtime.execute(ast))->as_string();
+        };
+
+        const json vars = {{"messages", json::array({
+            {{"role", "user"}, {"content", {{"__mark__", MARK_A}, {"__value__", "A"}}}},
+            {{"role", "user"}, {"content", {{"__mark__", 0}, {"__value__", "T"}}}},
+            {{"role", "user"}, {"content", "I"}},
+        })}};
+        jinja::string res = render_json("{% for m in messages %}{{ m.role }}:{{ m.content }}|{% endfor %}", vars, true);
+        // the role strings are input too, so they are separate parts
+        if (t.assert_true("parts count", res.parts.size() == 10)) {
+            t.assert_true("wrapper sets the mark", res.parts[2].val == "A" && res.parts[2].mark == (jinja::MARK_INPUT | MARK_A));
+            t.assert_true("wrapper mark 0 is template", res.parts[5].val == ":T|" && res.parts[5].mark == 0);
+            t.assert_true("no wrapper uses the param", res.parts[8].val == "I" && res.parts[8].mark == jinja::MARK_INPUT);
+        } else {
+            for (const auto & p : res.parts) {
+                t.log(std::to_string(p.mark) + ": " + p.val);
+            }
+        }
+
+        res = render_json("{{ val }}", json{{"val", {{"__mark__", MARK_A}, {"__value__", "A"}}}}, false);
+        t.assert_true("wrapper works when param is 0", res.parts.size() == 1 && res.parts[0].mark == (jinja::MARK_INPUT | MARK_A));
+
+        auto throws = [&](const json & val) {
+            try {
+                render_json("{{ val }}", json{{"val", val}}, true);
+            } catch (const std::invalid_argument &) {
+                return true;
+            }
+            return false;
+        };
+        t.assert_true("missing __value__", throws({{"__mark__", 2}}));
+        t.assert_true("non-string __value__", throws({{"__mark__", 2}, {"__value__", 1}}));
+        t.assert_true("extra key", throws({{"__mark__", 2}, {"__value__", "A"}, {"x", 1}}));
+        t.assert_true("negative __mark__", throws({{"__mark__", -1}, {"__value__", "A"}}));
+        t.assert_true("too big __mark__", throws({{"__mark__", 1ull << 32}, {"__value__", "A"}}));
+        t.assert_true("string __mark__", throws({{"__mark__", "2"}, {"__value__", "A"}}));
+    });
 }
 
 // TTS normalization patterns: tts_norm_scan() and tts_norm_sub(), see docs/tts-norm-patterns.md

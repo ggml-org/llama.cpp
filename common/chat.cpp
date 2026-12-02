@@ -1225,7 +1225,7 @@ common_chat_prompt common_chat_template_direct_apply_impl(
 
     common_chat_prompt result;
     for (auto & part : parts->val_str.parts) {
-        result.parts.push_back({std::move(part.val), part.is_input});
+        result.parts.push_back({std::move(part.val), part.is_input()});
     }
 
     // TODO: improve this later

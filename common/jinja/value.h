@@ -87,27 +87,30 @@ struct context; // forward declaration
 //   "eos_token": "</s>",
 // }
 //
-// to mark strings as user input, wrap them in a special object:
+// mark: bitfield set on all strings, 0 means not marked (see MARK_INPUT)
+//
+// to set a custom mark on one string, wrap it in a special object:
 // {
 //   "messages": [
 //     {
 //       "role": "user",
-//       "content": {"__input__": "Hello!"}  // this string is user input
+//       "content": {"__mark__": 6, "__value__": "Hello!"}  // string with mark 6 | MARK_INPUT
 //     },
 //     ...
 //   ],
 // }
+// the wrapper mark replaces the mark param for this string
 //
 // marking input can be useful for tracking data provenance
 // and preventing template injection attacks
 //
 // Note: T_JSON can be common_json
 template<typename T_JSON>
-void global_from_json(context & ctx, const T_JSON & json_obj, bool mark_input);
+void global_from_json(context & ctx, const T_JSON & json_obj, uint32_t mark);
 
 // convert a single JSON value, same rules as global_from_json()
 template<typename T_JSON>
-value value_from_json(const T_JSON & json_val, bool mark_input);
+value value_from_json(const T_JSON & json_val, uint32_t mark);
 
 //
 // base value type
@@ -343,7 +346,11 @@ struct value_string_t : public value_t {
     virtual std::string as_repr() const override {
         std::ostringstream ss;
         for (const auto & part : val_str.parts) {
-            ss << (part.is_input ? "INPUT: " : "TMPL:  ") << part.val << "\n";
+            if (part.is_input()) {
+                ss << "INPUT(" << part.mark << "): " << part.val << "\n";
+            } else {
+                ss << "TMPL:  " << part.val << "\n";
+            }
         }
         return ss.str();
     }
@@ -359,8 +366,8 @@ struct value_string_t : public value_t {
         val_str.hash_update(hash);
         return hash;
     }
-    void mark_input() {
-        val_str.mark_input();
+    void mark_input(uint32_t mark = MARK_INPUT) {
+        val_str.mark_input(mark);
     }
 protected:
     virtual bool equivalent(const value_t & other) const override {

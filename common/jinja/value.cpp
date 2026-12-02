@@ -906,14 +906,14 @@ const func_builtins & value_string_t::get_builtins() const {
                 throw raised_exception("format() first argument must be a string");
             }
             const jinja::string & fmt = val_input->as_string();
-            const bool fmt_is_input = fmt.all_parts_are_input();
+            const uint32_t fmt_mark = fmt.common_mark();
 
             const std::string str = fmt.str();
             jinja::string result;
             std::string literal;
             auto flush_literal = [&]() {
                 if (!literal.empty()) {
-                    result.parts.push_back({fmt_is_input, literal});
+                    result.parts.push_back({fmt_mark, literal});
                     literal.clear();
                 }
             };
@@ -1578,7 +1578,7 @@ const func_builtins & value_func_t::get_builtins() const {
 
 
 // the runtime walks values with recursion, a deeper input overflows the stack
-static value from_json(const common_json & j, bool mark_input, int depth = 0) {
+static value from_json(const common_json & j, uint32_t mark, int depth = 0) {
     if (j.is_null()) {
         return mk_val<value_none>();
     } else if (j.is_boolean()) {
@@ -1589,22 +1589,31 @@ static value from_json(const common_json & j, bool mark_input, int depth = 0) {
         return mk_val<value_float>(j.get<double>());
     } else if (j.is_string()) {
         auto str = mk_val<value_string>(j.get<std::string>());
-        if (mark_input) {
-            str->mark_input();
-        }
+        str->mark_input(mark);
         return str;
     } else if ((j.is_array() || j.is_object()) && depth >= JINJA_RECURSIVE_LIMIT) {
         throw std::invalid_argument("JSON is nested more than " + std::to_string(JINJA_RECURSIVE_LIMIT) + " levels deep");
     } else if (j.is_array()) {
         auto arr = mk_val<value_array>();
         for (const auto & item : j) {
-            arr->push_back(from_json(item, mark_input, depth + 1));
+            arr->push_back(from_json(item, mark, depth + 1));
         }
         return arr;
+    } else if (j.is_object() && j.contains("__mark__")) {
+        if (j.size() != 2 || !j.contains("__value__") || !j.at("__value__").is_string()) {
+            throw std::invalid_argument("__mark__ object must have exactly 2 keys: __mark__ and __value__ (string)");
+        }
+        const auto & j_mark = j.at("__mark__");
+        if (!j_mark.is_number_integer() || j_mark.get<int64_t>() < 0 || j_mark.get<int64_t>() > UINT32_MAX) {
+            throw std::invalid_argument("__mark__ must be an uint32 number");
+        }
+        auto str = mk_val<value_string>(j.at("__value__").get<std::string>());
+        str->mark_input((uint32_t) j_mark.get<int64_t>());
+        return str;
     } else if (j.is_object()) {
         auto obj = mk_val<value_object>();
         for (auto it = j.begin(); it != j.end(); ++it) {
-            obj->insert(it.key(), from_json(it.value(), mark_input, depth + 1));
+            obj->insert(it.key(), from_json(it.value(), mark, depth + 1));
         }
         return obj;
     } else {
@@ -1677,19 +1686,19 @@ bool value_compare(const value & a, const value & b, value_compare_op op) {
 }
 
 template<>
-value value_from_json(const common_json & json_val, bool mark_input) {
-    return from_json(json_val, mark_input);
+value value_from_json(const common_json & json_val, uint32_t mark) {
+    return from_json(json_val, mark);
 }
 
 template<>
-void global_from_json(context & ctx, const common_json & json_obj, bool mark_input) {
+void global_from_json(context & ctx, const common_json & json_obj, uint32_t mark) {
     // printf("global_from_json: %s\n" , json_obj.dump(2).c_str());
     if (json_obj.is_null() || !json_obj.is_object()) {
         throw std::runtime_error("global_from_json: input JSON value must be an object");
     }
     for (auto it = json_obj.begin(); it != json_obj.end(); ++it) {
         JJ_DEBUG("global_from_json: setting key '%s'", it.key().c_str());
-        ctx.set_val(it.key(), from_json(it.value(), mark_input));
+        ctx.set_val(it.key(), from_json(it.value(), mark));
     }
 }
 
