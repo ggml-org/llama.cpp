@@ -340,8 +340,7 @@ static bool tensor_allows_quantization(const llama_model_quantize_params * param
         quantize &= name.find(".loop_")               == std::string::npos;
     }
 
-    // olala: the Mamba-3 B/C biases and MIMO projections are elementwise, they stay F32; ffn_latent_up stays BF16,
-    // its input times its weights goes past the F16 products of the Q4_1/Q5_1 dot (and it is only 18M weights)
+    // olala: the Mamba-3 B/C biases and MIMO projections are elementwise and stay F32, ffn_latent_up (18M weights) stays BF16 for the expert fold
     if (arch == LLM_ARCH_OLALA) {
         quantize &= name.find("ssm_b.")         == std::string::npos;
         quantize &= name.find("ssm_c.")         == std::string::npos;

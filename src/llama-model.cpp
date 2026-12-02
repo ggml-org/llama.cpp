@@ -3431,7 +3431,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                         filter_attn = [&](uint32_t) { return true; };
                         filter_recr = [&](uint32_t) { return true; };
                     } else if (arch == LLM_ARCH_OLALA) {
-                        // the attention layers keep the raw K/V of the previous token for the token shift
+                        // the attention layers keep the raw K/V of the previous token for the token shift, their state rows stay unused
                         filter_attn = [&](uint32_t il) { return !hparams.is_recr(il); };
                         filter_recr = [&](uint32_t)    { return true; };
                     } else if (arch == LLM_ARCH_NEMOTRON_H || arch == LLM_ARCH_NEMOTRON_H_MOE) {

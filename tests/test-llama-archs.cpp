@@ -424,8 +424,10 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         // the layer types repeat in every pass
         std::vector<uint32_t> n_head_kv_per_layer;
         n_head_kv_per_layer.reserve(n_layer);
+        // attention on the even layers for metis16, on the odd layers for olala
+        const uint32_t il_attn = arch == LLM_ARCH_OLALA ? 1 : 0;
         for (uint32_t il = 0; il < n_layer; il++) {
-            n_head_kv_per_layer.push_back(il % 2 == (arch == LLM_ARCH_OLALA ? 1 : 0) ? n_head_kv : 0);
+            n_head_kv_per_layer.push_back(il % 2 == il_attn ? n_head_kv : 0);
         }
         ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT, n_head);
         ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV, n_head_kv_per_layer);

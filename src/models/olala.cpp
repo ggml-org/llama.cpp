@@ -14,11 +14,17 @@ static constexpr float OLALA_GEO_MAX_ANGLE = OLALA_PI / 4.0f;
 // tokens per chunk of the Mamba-3 scan
 static constexpr int64_t OLALA_CHUNK = 64;
 
+// the reference adds this constant to the attention gate projection (zero centered gate)
+static constexpr float OLALA_GATE_BIAS = 1.15f;
+
 void llama_model_olala::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
     ml.get_key(LLM_KV_ATTN_LOGIT_SOFTCAPPING,      hparams.f_attn_logit_softcapping);
     ml.get_key(LLM_KV_ATTENTION_SCALE,             hparams.f_attention_scale);
     ml.get_key(LLM_KV_ATTENTION_TPA_RANK,          hparams.n_tpa_rank);
+    ml.get_key(LLM_KV_ATTENTION_SLIDING_WINDOW,    hparams.n_swa);
+
+    hparams.swa_type = LLAMA_SWA_TYPE_STANDARD;
 
     ml.get_key(LLM_KV_SSM_INNER_SIZE,     hparams.ssm_d_inner);
     ml.get_key(LLM_KV_SSM_STATE_SIZE,     hparams.ssm_d_state);
@@ -40,13 +46,27 @@ void llama_model_olala::load_arch_hparams(llama_model_loader & ml) {
     hparams.f_attn_temp_scale       = 1.0f;
     hparams.f_attn_temp_offset      = 0.0f;
 
-    // the Mamba-3 layers have no kv head
+    // the Mamba-3 layers have no kv head, every attention layer slides
     for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
         hparams.is_recr_impl[il] = hparams.n_head_kv(il) == 0;
+        hparams.is_swa_impl[il]  = !hparams.is_recr_impl[il];
     }
 
     if (hparams.ssm_n_group != 1) {
         throw std::runtime_error("olala: only ssm.group_count == 1 is supported");
+    }
+    if (hparams.n_tpa_rank == 0 || hparams.ssm_mimo_rank == 0 || hparams.ssm_dt_rank == 0 || hparams.ssm_d_inner % hparams.ssm_dt_rank != 0) {
+        throw std::runtime_error("olala: invalid TPA rank, MIMO rank or Mamba-3 head count");
+    }
+    if (hparams.n_rot() > hparams.ssm_d_state) {
+        throw std::runtime_error("olala: the rotary dims do not fit in the state");
+    }
+    // each kv group holds at least one signal head and its noise head
+    for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
+        const uint32_t n_head_kv = hparams.n_head_kv(il);
+        if (n_head_kv > 0 && (hparams.n_head(il) <= n_head_kv || hparams.n_head(il) % n_head_kv != 0)) {
+            throw std::runtime_error("olala: the head count must be a multiple of the kv head count, and larger");
+        }
     }
 
     // the attention layers keep the raw K and V of the previous token in the same recurrent row
@@ -114,7 +134,6 @@ void llama_model_olala::load_arch_tensors(llama_model_loader &) {
             layer.attn_ssmax_s = create_tensor(tn(LLM_TENSOR_ATTN_SSMAX,       "weight", i), {n_head}, 0);
             o.diff_lambda      = create_tensor(tn(LLM_TENSOR_ATTN_DIFF_LAMBDA, "weight", i), {n_embd, n_head_kv_l}, 0);
             layer.wqkv_gate    = create_tensor(tn(LLM_TENSOR_ATTN_GATE,        "weight", i), {n_embd, n_embd_head_v * n_signal}, 0);
-            layer.wqkv_gate_b  = create_tensor(tn(LLM_TENSOR_ATTN_GATE,        "bias",   i), {n_embd_head_v * n_signal}, 0);
             layer.wo           = create_tensor(tn(LLM_TENSOR_ATTN_OUT,         "weight", i), {n_embd_head_v * n_signal, n_embd}, 0);
         }
 
@@ -139,7 +158,7 @@ std::unique_ptr<llm_graph_context> llama_model_olala::build_arch_graph(const llm
     return std::make_unique<graph>(*this, params);
 }
 
-// rotates x towards g on the sphere of radius |x|
+// rotates x towards g on the sphere of radius |x|; the plane of the rotation is spanned by x and g, so it is not a rope
 ggml_tensor * llama_model_olala::graph::build_geodesic(ggml_tensor * x, ggml_tensor * g, ggml_tensor * scale, ggml_tensor * bias, int il) {
     ggml_tensor * xx = ggml_sum_rows(ctx0, ggml_sqr(ctx0, x));
     ggml_tensor * xg = ggml_sum_rows(ctx0, ggml_mul(ctx0, x, g));
@@ -259,7 +278,7 @@ ggml_tensor * llama_model_olala::graph::build_mamba3_layer(const llama_model & m
     ggml_tensor * cos_a = ggml_reshape_4d(ctx0, ggml_cos(ctx0, angle), n_angle, 1, n_seq_tokens, n_hs);
     ggml_tensor * sin_a = ggml_reshape_4d(ctx0, ggml_sin(ctx0, angle), n_angle, 1, n_seq_tokens, n_hs);
 
-    // rotates the pairs (i, i + d_state/2) for i < n_angle
+    // rotates the pairs (i, i + d_state/2) for i < n_angle; ggml_rope_ext cannot do it, the angles are data-dependent float sums
     auto rotate = [&](ggml_tensor * t) {
         const size_t off_hi = (d_state/2)*ggml_element_size(t);
         ggml_tensor * t0 = ggml_view_4d(ctx0, t, n_angle, t->ne[1], t->ne[2], t->ne[3], t->nb[1], t->nb[2], t->nb[3], 0);
@@ -362,8 +381,7 @@ ggml_tensor * llama_model_olala::graph::build_mamba3_layer(const llama_model & m
         kw = ggml_reshape_3d(ctx0, kw, n_kx*chunk, d_state, n_b);
         ggml_tensor * s_chunk = ggml_mul_mat(ctx0, kw, vx);
 
-        // the state at the start of each chunk and at the end, as the same decay product over the chunks:
-        // the initial state is a source with no decay, then each chunk alone with the decay up to its end
+        // the states at the start of each chunk and at the end are one decay product over the sources: the initial state, then each chunk alone
         ggml_tensor * cs_chunk = ggml_cumsum(ctx0, ggml_reshape_2d(ctx0, ggml_cont(ctx0, cs_end), n_chunks, n_hs));
         cs_chunk = ggml_concat(ctx0, ggml_scale(ctx0, ggml_view_2d(ctx0, cs_chunk, 1, n_hs, cs_chunk->nb[1], 0), 0.0f), cs_chunk, 0);
         ggml_tensor * sources = ggml_concat(ctx0,
@@ -398,9 +416,11 @@ ggml_tensor * llama_model_olala::graph::build_mamba3_layer(const llama_model & m
     y = ggml_reshape_2d(ctx0, y, d_inner, n_seq_tokens*n_seqs);
     cb(y, "ssm_y", il);
 
-    // y reaches 3e17 in a few layers: project it divided by its RMS and scale the result back, so the Q8 blocks
-    // a quantized ssm_out builds from its input stay within the F16 range of their scale and sum
-    ggml_tensor * y_rms = ggml_sqrt(ctx0, ggml_scale(ctx0, ggml_sum_rows(ctx0, ggml_sqr(ctx0, y)), 1.0f/d_inner));
+    // y reaches 3e17 in a few layers: project it divided by its RMS and scale the result back, so the Q8 blocks of a quantized ssm_out stay in F16 range
+    // the squares are taken on y/2^20 since y^2 can pass the F32 max, a power of two leaves the RMS exact
+    const float y_pre = 1.0f/(1 << 20);
+    ggml_tensor * y_rms = ggml_sqrt(ctx0, ggml_scale(ctx0, ggml_sum_rows(ctx0, ggml_sqr(ctx0, ggml_scale(ctx0, y, y_pre))), 1.0f/d_inner));
+    y_rms = ggml_scale(ctx0, y_rms, 1.0f/y_pre);
     y_rms = ggml_clamp(ctx0, y_rms, 1e-30f, INFINITY);
     cur = build_lora_mm(layer.ssm_out, ggml_div(ctx0, y, y_rms));
     cur = ggml_mul(ctx0, cur, y_rms);
@@ -427,7 +447,7 @@ ggml_tensor * llama_model_olala::graph::build_mamba3_layer(const llama_model & m
 }
 
 ggml_tensor * llama_model_olala::graph::build_attn_layer(const llama_model & model, ggml_tensor * cur, ggml_tensor * ssmax_pos,
-        llm_graph_input_mem_hybrid * inp, int il) {
+        llm_graph_input_mem_hybrid_iswa * inp, int il) {
     const auto & layer = model.layers[il];
     const auto & o     = layer.olala;
 
@@ -512,7 +532,7 @@ ggml_tensor * llama_model_olala::graph::build_attn_layer(const llama_model & mod
     attn = ggml_reshape_2d(ctx0, attn, n_embd_head*(n_group - 1)*n_head_kv, n_tokens);
     cb(attn, "attn_diff", il);
 
-    ggml_tensor * gate = ggml_add(ctx0, build_lora_mm(layer.wqkv_gate, cur), layer.wqkv_gate_b);
+    ggml_tensor * gate = ggml_scale_bias(ctx0, build_lora_mm(layer.wqkv_gate, cur), 1.0f, OLALA_GATE_BIAS);
     attn = ggml_mul(ctx0, attn, ggml_silu(ctx0, gate));
 
     cur = build_lora_mm(layer.wo, attn);
@@ -539,10 +559,11 @@ llama_model_olala::graph::graph(const llama_model & model, const llm_graph_param
     inpL = ggml_l2_norm(ctx0, inpL, 1e-12f);
     cb(inpL, "inp_norm", -1);
 
-    auto * inp = build_inp_mem_hybrid();
+    auto * inp = build_inp_mem_hybrid_iswa();
 
-    // log(pos + 1), {1, 1, n_tokens}
+    // log(pos + 1) capped at log(window) like the reference, {1, 1, n_tokens}
     ggml_tensor * ssmax_pos = ggml_scale_bias(ctx0, build_inp_attn_scale(), 1.0f, -1.0f);
+    ssmax_pos = ggml_clamp(ctx0, ssmax_pos, -INFINITY, logf(hparams.n_swa - 1));
     cb(ssmax_pos, "ssmax_pos", -1);
 
     ggml_tensor * inp_out_ids = build_inp_out_ids();
@@ -607,6 +628,4 @@ llama_model_olala::graph::graph(const llama_model & model, const llm_graph_param
     ggml_tensor * cur = build_lora_mm(model.output, inpL);
     cb(cur, "result_output", -1);
     res->t_logits = cur;
-
-    ggml_build_forward_expand(gf, cur);
 }

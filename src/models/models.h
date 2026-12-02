@@ -2816,7 +2816,7 @@ struct llama_model_olala : public llama_model_base {
 
         ggml_tensor * build_mamba3_layer(const llama_model & model, ggml_tensor * cur, llm_graph_input_rs * inp, int il);
         ggml_tensor * build_attn_layer(const llama_model & model, ggml_tensor * cur, ggml_tensor * ssmax_pos,
-                llm_graph_input_mem_hybrid * inp, int il);
+                llm_graph_input_mem_hybrid_iswa * inp, int il);
         ggml_tensor * build_geodesic(ggml_tensor * x, ggml_tensor * g, ggml_tensor * scale, ggml_tensor * bias, int il);
     };
 
