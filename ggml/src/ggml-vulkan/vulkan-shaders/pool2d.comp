@@ -36,62 +36,59 @@ void main() {
     const uint idx = workgroup * gl_NumSubgroups + gl_SubgroupID;
     const int lane = int(gl_SubgroupInvocationID);
     const int step = int(gl_SubgroupSize);
-    // Keep all subgroups active until the reduction.
-    const bool valid = idx < p.pelements;
 #else
     const uint idx = workgroup * BLOCK_SIZE + gl_LocalInvocationID.x;
     const int lane = 0;
     const int step = 1;
+#endif
     if (idx >= p.pelements) {
         return;
     }
-    const bool valid = true;
-#endif
 
-    const bool avg = p.op == OP_POOL_AVG;
-    if (!avg && p.op != OP_POOL_MAX) {
+    const uint O_HW = p.OW * p.OH;
+
+    const uint nc = idx / O_HW;
+    const uint cur_oh = (idx % O_HW) / p.OW;
+    const uint cur_ow = (idx % O_HW) % p.OW;
+
+    const int start_h = int(cur_oh) * p.s0 - p.p0;
+    const int bh = max(start_h, 0);
+    const int eh = min(start_h + p.k0, int(p.IH));
+
+    const int start_w = int(cur_ow) * p.s1 - p.p1;
+    const int bw = max(start_w, 0);
+    const int ew = min(start_w + p.k1, int(p.IW));
+
+    const float scale = 1.0 / float(p.k0 * p.k1);
+    float res;
+
+    if (p.op == OP_POOL_AVG) {
+        res = 0.0;
+    } else if (p.op == OP_POOL_MAX) {
+        res = -FLT_MAX;
+    } else {
         return;
     }
 
-    float res = avg ? 0.0 : -FLT_MAX;
-    if (valid) {
-        const uint O_HW = p.OW * p.OH;
-
-        const uint nc = idx / O_HW;
-        const uint cur_oh = (idx % O_HW) / p.OW;
-        const uint cur_ow = (idx % O_HW) % p.OW;
-
-        const int start_h = int(cur_oh) * p.s0 - p.p0;
-        const int bh = max(start_h, 0);
-        const int eh = min(start_h + p.k0, int(p.IH));
-
-        const int start_w = int(cur_ow) * p.s1 - p.p1;
-        const int bw = max(start_w, 0);
-        const int ew = min(start_w + p.k1, int(p.IW));
-
+    #pragma unroll
+    for (int i = bh; i < eh; i++) {
         #pragma unroll
-        for (int i = bh; i < eh; i++) {
-            #pragma unroll
-            for (int j = bw + lane; j < ew; j += step) {
-                const float cur = D_TYPE(data_a[nc * p.IH * p.IW + i * p.IW + j]);
+        for (int j = bw + lane; j < ew; j += step) {
+            const float cur = D_TYPE(data_a[nc * p.IH * p.IW + i * p.IW + j]);
 
-                if (avg) {
-                    res += cur;
-                } else {
-                    res = max(res, cur);
-                }
+            if (p.op == OP_POOL_AVG) {
+                res += cur;
+            } else if (p.op == OP_POOL_MAX) {
+                res = max(res, cur);
             }
         }
     }
 
 #if defined(USE_SUBGROUP)
-    res = avg ? subgroupAdd(res) : subgroupMax(res);
-    const bool elected = subgroupElect();
-#else
-    const bool elected = true;
-#endif
-    if (valid && elected) {
-        const float scale = 1.0 / float(p.k0 * p.k1);
-        data_d[idx] = avg ? res * scale : res;
+    res = p.op == OP_POOL_AVG ? subgroupAdd(res) : subgroupMax(res);
+    if (!subgroupElect()) {
+        return;
     }
+#endif
+    data_d[idx] = p.op == OP_POOL_AVG ? res * scale : res;
 }

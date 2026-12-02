@@ -36,54 +36,50 @@ void main() {
     const uint idx = workgroup * gl_NumSubgroups + gl_SubgroupID;
     const int lane = int(gl_SubgroupInvocationID);
     const int step = int(gl_SubgroupSize);
-    // Keep all subgroups active until the reduction.
-    const bool valid = idx < p.pelements;
 #else
     const uint idx = workgroup * BLOCK_SIZE + gl_LocalInvocationID.x;
     const int lane = 0;
     const int step = 1;
+#endif
     if (idx >= p.pelements) {
         return;
     }
-    const bool valid = true;
-#endif
 
-    const bool avg = p.op == OP_POOL_AVG;
-    if (!avg && p.op != OP_POOL_MAX) {
+    const uint nc = idx / p.OL;
+    const uint cur_ol = idx % p.OL;
+
+    const int start = int(cur_ol) * p.s0 - p.p0;
+    const int bl = max(start, 0);
+    const int el = min(max(start + p.k0, 0), int(p.IL));
+
+    const int window_size = el - bl;
+    const float scale = window_size > 0 ? 1.0 / float(window_size) : 0.0;
+    float res;
+
+    if (p.op == OP_POOL_AVG) {
+        res = 0.0;
+    } else if (p.op == OP_POOL_MAX) {
+        res = -FLT_MAX;
+    } else {
         return;
     }
 
-    float res = avg ? 0.0 : -FLT_MAX;
-    if (valid) {
-        const uint nc = idx / p.OL;
-        const uint cur_ol = idx % p.OL;
+    #pragma unroll
+    for (int i = bl + lane; i < el; i += step) {
+        const float cur = D_TYPE(data_a[nc * p.IL + i]);
 
-        const int start = int(cur_ol) * p.s0 - p.p0;
-        const int bl = max(start, 0);
-        const int el = min(max(start + p.k0, 0), int(p.IL));
-
-        const int window_size = el - bl;
-        const float scale = window_size > 0 ? 1.0 / float(window_size) : 0.0;
-
-        #pragma unroll
-        for (int i = bl + lane; i < el; i += step) {
-            const float cur = D_TYPE(data_a[nc * p.IL + i]);
-
-            if (avg) {
-                res += cur * scale;
-            } else {
-                res = max(res, cur);
-            }
+        if (p.op == OP_POOL_AVG) {
+            res += cur * scale;
+        } else if (p.op == OP_POOL_MAX) {
+            res = max(res, cur);
         }
     }
 
 #if defined(USE_SUBGROUP)
-    res = avg ? subgroupAdd(res) : subgroupMax(res);
-    const bool elected = subgroupElect();
-#else
-    const bool elected = true;
-#endif
-    if (valid && elected) {
-        data_d[idx] = res;
+    res = p.op == OP_POOL_AVG ? subgroupAdd(res) : subgroupMax(res);
+    if (!subgroupElect()) {
+        return;
     }
+#endif
+    data_d[nc * p.OL + cur_ol] = res;
 }
