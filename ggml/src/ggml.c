@@ -5527,6 +5527,8 @@ static struct ggml_tensor * ggml_flash_attn_ext_impl(
         float                 max_bias,
         float                 logit_softcap) {
     GGML_ASSERT(ggml_can_mul_mat(k, q));
+    GGML_ASSERT(ggml_is_contiguous_rows(q));
+    GGML_ASSERT(q->nb[1] % 16 == 0 && q->nb[2] % 16 == 0 && q->nb[3] % 16 == 0);
     // TODO: check if vT can be multiplied by (k*qT)
 
     if (kv_rows) {
