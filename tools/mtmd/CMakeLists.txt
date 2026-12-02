@@ -20,7 +20,7 @@ set(MTMD_CORE_SOURCES
     mtmd-internal.h
     mtmd-helper.cpp
     mtmd-helper-gen.cpp
-    mtmd-helper-common.h
+    mtmd-helper-impl.h
     mtmd-helper.h
     mtmd-model.cpp
     mtmd-subcontext.cpp

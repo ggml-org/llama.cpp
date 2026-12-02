@@ -1,6 +1,5 @@
 #include "mtmd.h"
 #include "mtmd-helper.h"
-#include "mtmd-helper-common.h"
 #include "mtmd-helper-impl.h"
 #include "llama.h"
 #include "../src/llama-ext.h"
@@ -64,42 +63,6 @@ static bool batch_set_tokens(llama_batch_ext * batch, const llama_token * tokens
         }
         llama_batch_ext_set_pos(batch, idx, &pos);
     }
-    return true;
-}
-
-static void put_bytes(std::vector<char> & buf, const void * p, size_t n) {
-    const char * c = (const char *) p;
-    buf.insert(buf.end(), c, c + n);
-}
-
-// data_sz == UINT32_MAX writes the "unknown length" sentinel (streaming), same as ffmpeg does on a pipe
-// multi-channel PCM is interleaved
-static void write_wav16_header(std::vector<char> & buf, uint32_t data_sz, int32_t rate, uint16_t ch = 1) {
-    const uint32_t riff_sz   = data_sz == UINT32_MAX ? UINT32_MAX : 36 + data_sz;
-    const uint32_t fmt_sz    = 16, byte_rate = (uint32_t) rate * 2 * ch;
-    const uint16_t fmt = 1, align = 2 * ch, bits = 16;
-    const uint32_t rate32    = (uint32_t) rate;
-    put_bytes(buf, "RIFF", 4); put_bytes(buf, &riff_sz, 4); put_bytes(buf, "WAVE", 4);
-    put_bytes(buf, "fmt ", 4); put_bytes(buf, &fmt_sz, 4);
-    put_bytes(buf, &fmt, 2); put_bytes(buf, &ch, 2); put_bytes(buf, &rate32, 4);
-    put_bytes(buf, &byte_rate, 4); put_bytes(buf, &align, 2); put_bytes(buf, &bits, 2);
-    put_bytes(buf, "data", 4); put_bytes(buf, &data_sz, 4);
-}
-
-static void append_wav16_pcm(std::vector<char> & buf, const float * pcm, size_t n) {
-    for (size_t i = 0; i < n; i++) {
-        int16_t s = (int16_t) std::lround(std::max(-1.0f, std::min(1.0f, pcm[i])) * 32767.0f);
-        put_bytes(buf, &s, 2);
-    }
-}
-
-static bool write_wav16(std::vector<char> & buf, const std::vector<float> & pcm, int32_t rate, uint16_t ch = 1) {
-    // RIFF chunk sizes are 32-bit; refuse to emit a file with a truncated header
-    if (pcm.size() > ((size_t) UINT32_MAX - 36) / 2) {
-        return false;
-    }
-    write_wav16_header(buf, (uint32_t) (pcm.size() * 2), rate, ch);
-    append_wav16_pcm(buf, pcm.data(), pcm.size());
     return true;
 }
 
@@ -456,7 +419,7 @@ public:
                 return 0;
             }
             out_buf.clear();
-            if (!write_wav16(out_buf, audio_pcm, info.sample_rate)) {
+            if (!mtmd_helper_wav16_write(out_buf, audio_pcm, info.sample_rate)) {
                 LOG_ERR("mtmd_helper_gen_audio: output too large for WAV\n");
                 return 1;
             }
@@ -480,10 +443,10 @@ public:
 
         out_buf.clear();
         if (!wav_header_sent) {
-            write_wav16_header(out_buf, UINT32_MAX, info.sample_rate);
+            mtmd_helper_wav16_header(out_buf, UINT32_MAX, info.sample_rate);
             wav_header_sent = true;
         }
-        append_wav16_pcm(out_buf, audio_pcm.data() + pcm_sent, n_new);
+        mtmd_helper_wav16_append_pcm(out_buf, audio_pcm.data() + pcm_sent, n_new);
         pcm_sent = audio_pcm.size();
         *out_data     = out_buf.data();
         *out_data_len = out_buf.size();
@@ -662,8 +625,7 @@ public:
 
         pack = pockettts_pack(info.model_variant);
 
-        const std::string text = prepare_text(std::string(inp->prompt, inp->prompt_len),
-                                              pack.pad_short_text);
+        const std::string text = mtmd_helper_pockettts_prepare_text(std::string(inp->prompt, inp->prompt_len), pack.pad_short_text);
         if (text.empty()) {
             LOG_ERR("mtmd_helper_gen_audio: empty prompt\n");
             return 1;
@@ -817,7 +779,7 @@ public:
                 return 0;
             }
             out_buf.clear();
-            if (!write_wav16(out_buf, audio_pcm, info.sample_rate)) {
+            if (!mtmd_helper_wav16_write(out_buf, audio_pcm, info.sample_rate)) {
                 LOG_ERR("mtmd_helper_gen_audio: output too large for WAV\n");
                 return 1;
             }
@@ -841,10 +803,10 @@ public:
 
         out_buf.clear();
         if (!wav_header_sent) {
-            write_wav16_header(out_buf, UINT32_MAX, info.sample_rate);
+            mtmd_helper_wav16_header(out_buf, UINT32_MAX, info.sample_rate);
             wav_header_sent = true;
         }
-        append_wav16_pcm(out_buf, audio_pcm.data() + pcm_sent, n_new);
+        mtmd_helper_wav16_append_pcm(out_buf, audio_pcm.data() + pcm_sent, n_new);
         pcm_sent = audio_pcm.size();
         *out_data     = out_buf.data();
         *out_data_len = out_buf.size();
@@ -902,24 +864,6 @@ private:
         return std::vector<llama_token>(ids.begin() + 1, ids.begin() + n);
     }
 
-    // cut after runs of boundary tokens, so punctuation stays with the sentence it ends
-    static std::vector<std::vector<llama_token>> split_on(const std::vector<llama_token> & ids,
-                                                          const std::vector<llama_token> & boundary) {
-        std::vector<std::vector<llama_token>> out;
-        size_t start = 0;
-        bool prev_was_boundary = false;
-        for (size_t i = 0; i < ids.size(); i++) {
-            const bool is_boundary = std::find(boundary.begin(), boundary.end(), ids[i]) != boundary.end();
-            if (!is_boundary && prev_was_boundary) {
-                out.emplace_back(ids.begin() + start, ids.begin() + i);
-                start = i;
-            }
-            prev_was_boundary = is_boundary;
-        }
-        out.emplace_back(ids.begin() + start, ids.end());
-        return out;
-    }
-
     std::vector<std::vector<llama_token>> split_chunks(const std::vector<llama_token> & ids) const {
         if ((int) ids.size() <= max_chunk_tokens) {
             return { ids };
@@ -929,12 +873,12 @@ private:
 
         // oversized sentences are split again on weaker punctuation, else words get skipped
         std::vector<std::vector<llama_token>> segments;
-        for (auto & seg : split_on(ids, eos_punct)) {
+        for (auto & seg : mtmd_helper_split_on(ids, eos_punct)) {
             if ((int) seg.size() <= max_chunk_tokens) {
                 segments.push_back(std::move(seg));
                 continue;
             }
-            auto sub = split_on(seg, mid_punct);
+            auto sub = mtmd_helper_split_on(seg, mid_punct);
             if (sub.size() > 1) {
                 for (auto & s : sub) {
                     segments.push_back(std::move(s));
@@ -1021,52 +965,6 @@ private:
         *h_state_out = h_state_buf.data();
         *out_stop    = false;
         return 0;
-    }
-
-    // same normalization as prepare_text_prompt() in the reference, it affects quality
-    static std::string prepare_text(const std::string & in, bool pad_short) {
-        std::string s;
-        s.reserve(in.size() + 1);
-        for (char c : in) {
-            if (c == '\n' || c == '\r') {
-                s += ' ';
-            } else if (c == ';') {
-                s += ',';
-            } else {
-                s += c;
-            }
-        }
-        const size_t b = s.find_first_not_of(' ');
-        const size_t e = s.find_last_not_of(' ');
-        if (b == std::string::npos) {
-            return "";
-        }
-        s = s.substr(b, e - b + 1);
-        if (s[0] >= 'a' && s[0] <= 'z') {
-            s[0] = (char) (s[0] - 'a' + 'A');
-        }
-        const unsigned char last = (unsigned char) s.back();
-        if (std::isalnum(last)) {
-            s += '.';
-        }
-        if (pad_short && count_words(s) < 5) {
-            s = std::string(8, ' ') + s;
-        }
-        return s;
-    }
-
-    static int count_words(const std::string & s) {
-        int n = 0;
-        bool in_word = false;
-        for (char c : s) {
-            if (c == ' ') {
-                in_word = false;
-            } else if (!in_word) {
-                in_word = true;
-                n++;
-            }
-        }
-        return n;
     }
 
     // decodes the buffered latents, the mimi decoder state carries over between calls
@@ -1282,7 +1180,7 @@ public:
             *data_len = audio.size() * sizeof(float);
         } else {
             wav.clear();
-            if (!write_wav16(wav, audio, info.sample_rate)) {
+            if (!mtmd_helper_wav16_write(wav, audio, info.sample_rate)) {
                 return 1;
             }
             *data = wav.data();
@@ -1540,7 +1438,7 @@ public:
             *data_len = audio.size() * sizeof(float);
         } else {
             wav.clear();
-            if (!write_wav16(wav, audio, info.sample_rate)) {
+            if (!mtmd_helper_wav16_write(wav, audio, info.sample_rate)) {
                 return 1;
             }
             *data = wav.data();
@@ -1837,7 +1735,7 @@ public:
             *data_len = audio.size() * sizeof(float);
         } else {
             wav.clear();
-            if (!write_wav16(wav, audio, info.sample_rate)) {
+            if (!mtmd_helper_wav16_write(wav, audio, info.sample_rate)) {
                 return 1;
             }
             *data = wav.data();
@@ -2106,7 +2004,7 @@ public:
                 return 0;
             }
             out_buf.clear();
-            if (!write_wav16(out_buf, audio_pcm, info.sample_rate)) {
+            if (!mtmd_helper_wav16_write(out_buf, audio_pcm, info.sample_rate)) {
                 LOG_ERR("mtmd_helper_gen_audio: output too large for WAV\n");
                 return 1;
             }
@@ -2128,10 +2026,10 @@ public:
         }
         out_buf.clear();
         if (!wav_header_sent) {
-            write_wav16_header(out_buf, UINT32_MAX, info.sample_rate);
+            mtmd_helper_wav16_header(out_buf, UINT32_MAX, info.sample_rate);
             wav_header_sent = true;
         }
-        append_wav16_pcm(out_buf, audio_pcm.data() + pcm_sent, n_new);
+        mtmd_helper_wav16_append_pcm(out_buf, audio_pcm.data() + pcm_sent, n_new);
         pcm_sent = audio_pcm.size();
         *out_data     = out_buf.data();
         *out_data_len = out_buf.size();
@@ -2578,7 +2476,7 @@ public:
                 return 0;
             }
             out_buf.clear();
-            if (!write_wav16(out_buf, audio_pcm, info.sample_rate)) {
+            if (!mtmd_helper_wav16_write(out_buf, audio_pcm, info.sample_rate)) {
                 LOG_ERR("mtmd_helper_gen_audio: output too large for WAV\n");
                 return 1;
             }
@@ -2600,10 +2498,10 @@ public:
         }
         out_buf.clear();
         if (!wav_header_sent) {
-            write_wav16_header(out_buf, UINT32_MAX, info.sample_rate);
+            mtmd_helper_wav16_header(out_buf, UINT32_MAX, info.sample_rate);
             wav_header_sent = true;
         }
-        append_wav16_pcm(out_buf, audio_pcm.data() + pcm_sent, n_new);
+        mtmd_helper_wav16_append_pcm(out_buf, audio_pcm.data() + pcm_sent, n_new);
         pcm_sent = audio_pcm.size();
         *out_data     = out_buf.data();
         *out_data_len = out_buf.size();
@@ -2905,7 +2803,7 @@ public:
                 return 0;
             }
             out_buf.clear();
-            if (!write_wav16(out_buf, audio_pcm, info.sample_rate)) {
+            if (!mtmd_helper_wav16_write(out_buf, audio_pcm, info.sample_rate)) {
                 LOG_ERR("mtmd_helper_gen_audio: output too large for WAV\n");
                 return 1;
             }
@@ -2927,10 +2825,10 @@ public:
         }
         out_buf.clear();
         if (!wav_header_sent) {
-            write_wav16_header(out_buf, UINT32_MAX, info.sample_rate);
+            mtmd_helper_wav16_header(out_buf, UINT32_MAX, info.sample_rate);
             wav_header_sent = true;
         }
-        append_wav16_pcm(out_buf, audio_pcm.data() + pcm_sent, n_new);
+        mtmd_helper_wav16_append_pcm(out_buf, audio_pcm.data() + pcm_sent, n_new);
         pcm_sent = audio_pcm.size();
         *out_data     = out_buf.data();
         *out_data_len = out_buf.size();
@@ -2956,24 +2854,9 @@ protected:
         return true;
     }
 
-    // offset of the leading speaker tag <|speaker:N|> after optional whitespace, npos without one
-    static size_t speaker_tag_pos(const std::string & text) {
-        const size_t lead = text.find_first_not_of(" \t\n\r\f\v");
-        static const std::string open = "<|speaker:";
-        if (lead == std::string::npos || text.compare(lead, open.size(), open) != 0) {
-            return std::string::npos;
-        }
-        size_t i = lead + open.size();
-        const size_t digits = i;
-        while (i < text.size() && text[i] >= '0' && text[i] <= '9') {
-            i++;
-        }
-        return i > digits && text.compare(i, 2, "|>") == 0 ? lead : std::string::npos;
-    }
-
     // reference-bracket-v1 prompt without references
     virtual std::vector<std::string> prompt_segments(std::string text) const {
-        if (speaker_tag_pos(text) == std::string::npos) {
+        if (mtmd_helper_speaker_tag_pos(text) == std::string::npos) {
             text = "<|speaker:0|> " + text;
         }
         return {
@@ -3016,18 +2899,7 @@ protected:
             LOG_ERR("mtmd_helper_gen_audio: the speaker encoder gave no codes for the clip\n");
             return false;
         }
-        // the speaker tag follows "Text: " directly (default speaker 0), an untagged target reuses it
-        std::string tag = "<|speaker:0|>";
-        const size_t lead = speaker_tag_pos(ref_text);
-        if (lead == std::string::npos) {
-            ref_text = tag + " " + ref_text;
-        } else {
-            ref_text = ref_text.substr(lead);
-            tag = ref_text.substr(0, ref_text.find("|>") + 2);
-        }
-        if (speaker_tag_pos(text) == std::string::npos) {
-            text = tag + " " + text;
-        }
+        mtmd_helper_speaker_tag_apply(text, ref_text);
 
         std::vector<llama_token> head, tail;
         if (!tokenize_segments({ "<|im_start|>system\n", "convert the provided text to speech reference to the following:",
@@ -3640,7 +3512,7 @@ public:
                 return 0;
             }
             out_buf.clear();
-            if (!write_wav16(out_buf, audio_pcm, info.sample_rate)) {
+            if (!mtmd_helper_wav16_write(out_buf, audio_pcm, info.sample_rate)) {
                 LOG_ERR("mtmd_helper_gen_audio: output too large for WAV\n");
                 return 1;
             }
@@ -3662,10 +3534,10 @@ public:
         }
         out_buf.clear();
         if (!wav_header_sent) {
-            write_wav16_header(out_buf, UINT32_MAX, info.sample_rate);
+            mtmd_helper_wav16_header(out_buf, UINT32_MAX, info.sample_rate);
             wav_header_sent = true;
         }
-        append_wav16_pcm(out_buf, audio_pcm.data() + pcm_sent, n_new);
+        mtmd_helper_wav16_append_pcm(out_buf, audio_pcm.data() + pcm_sent, n_new);
         pcm_sent = audio_pcm.size();
         *out_data     = out_buf.data();
         *out_data_len = out_buf.size();
@@ -4172,7 +4044,7 @@ public:
                 return 0;
             }
             out_buf.clear();
-            if (!write_wav16(out_buf, audio_pcm, info.sample_rate, n_ch)) {
+            if (!mtmd_helper_wav16_write(out_buf, audio_pcm, info.sample_rate, n_ch)) {
                 LOG_ERR("mtmd_helper_gen_audio: output too large for WAV\n");
                 return 1;
             }
@@ -4193,10 +4065,10 @@ public:
         }
         out_buf.clear();
         if (!wav_header_sent) {
-            write_wav16_header(out_buf, UINT32_MAX, info.sample_rate, n_ch);
+            mtmd_helper_wav16_header(out_buf, UINT32_MAX, info.sample_rate, n_ch);
             wav_header_sent = true;
         }
-        append_wav16_pcm(out_buf, audio_pcm.data() + pcm_sent, n_new);
+        mtmd_helper_wav16_append_pcm(out_buf, audio_pcm.data() + pcm_sent, n_new);
         pcm_sent = audio_pcm.size();
         *out_data     = out_buf.data();
         *out_data_len = out_buf.size();
@@ -4746,7 +4618,7 @@ public:
                 return 0;
             }
             out_buf.clear();
-            if (!write_wav16(out_buf, audio_pcm, info.sample_rate, n_ch)) {
+            if (!mtmd_helper_wav16_write(out_buf, audio_pcm, info.sample_rate, n_ch)) {
                 LOG_ERR("mtmd_helper_gen_audio: output too large for WAV\n");
                 return 1;
             }
@@ -4767,10 +4639,10 @@ public:
         }
         out_buf.clear();
         if (!wav_header_sent) {
-            write_wav16_header(out_buf, UINT32_MAX, info.sample_rate, n_ch);
+            mtmd_helper_wav16_header(out_buf, UINT32_MAX, info.sample_rate, n_ch);
             wav_header_sent = true;
         }
-        append_wav16_pcm(out_buf, audio_pcm.data() + pcm_sent, n_new);
+        mtmd_helper_wav16_append_pcm(out_buf, audio_pcm.data() + pcm_sent, n_new);
         pcm_sent = audio_pcm.size();
         *out_data     = out_buf.data();
         *out_data_len = out_buf.size();
@@ -5245,7 +5117,7 @@ public:
                 return 0;
             }
             out_buf.clear();
-            if (!write_wav16(out_buf, audio_pcm, info.sample_rate)) {
+            if (!mtmd_helper_wav16_write(out_buf, audio_pcm, info.sample_rate)) {
                 LOG_ERR("mtmd_helper_gen_audio: output too large for WAV\n");
                 return 1;
             }
@@ -5267,10 +5139,10 @@ public:
         }
         out_buf.clear();
         if (!wav_header_sent) {
-            write_wav16_header(out_buf, UINT32_MAX, info.sample_rate);
+            mtmd_helper_wav16_header(out_buf, UINT32_MAX, info.sample_rate);
             wav_header_sent = true;
         }
-        append_wav16_pcm(out_buf, audio_pcm.data() + pcm_sent, n_new);
+        mtmd_helper_wav16_append_pcm(out_buf, audio_pcm.data() + pcm_sent, n_new);
         pcm_sent = audio_pcm.size();
         *out_data     = out_buf.data();
         *out_data_len = out_buf.size();
@@ -5312,7 +5184,7 @@ private:
             for (size_t i; (i = clean.find(spm_space)) != std::string::npos;) {
                 clean.erase(i, spm_space.size());
             }
-            if (clean.size() < 6 || !is_cjk(clean) || pieces.find(clean) == pieces.end()) {
+            if (clean.size() < 6 || !mtmd_helper_is_cjk(clean) || pieces.find(clean) == pieces.end()) {
                 continue;
             }
             std::vector<llama_token> ids;
@@ -5328,26 +5200,6 @@ private:
             }
         }
         cache_ready = true;
-        return true;
-    }
-
-    // chars of U+4E00..U+9FFF only, each is 3 bytes in UTF-8
-    static bool is_cjk(const std::string & s) {
-        if (s.empty() || s.size() % 3 != 0) {
-            return false;
-        }
-        for (size_t i = 0; i < s.size(); i += 3) {
-            const auto b0 = (unsigned char) s[i];
-            const auto b1 = (unsigned char) s[i + 1];
-            const auto b2 = (unsigned char) s[i + 2];
-            if ((b0 & 0xF0) != 0xE0 || (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80) {
-                return false;
-            }
-            const uint32_t cp = ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F);
-            if (cp < 0x4E00 || cp > 0x9FFF) {
-                return false;
-            }
-        }
         return true;
     }
 
@@ -5532,13 +5384,8 @@ public:
             h_state_buf.assign(out.embd, out.embd + n_embd);
         }
 
-        // frame f has the semantic code of step f and the acoustic codes of step f + acoustic_delay
-        cb0_hist.push_back(codes[0]);
-        if ((int) cb0_hist.size() > acoustic_delay) {
-            std::vector<int32_t> frame = codes;
-            frame[0] = cb0_hist.front();
-            cb0_hist.erase(cb0_hist.begin());
-
+        std::vector<int32_t> frame;
+        if (mtmd_helper_moshi_delay_push(cb0_hist, acoustic_delay, codes, frame)) {
             mtmd_gen_inp winp = mtmd_gen_inp_default(mctx);
             winp.type    = MTMD_GEN_PROCESS_TYPE_GEN_WAV;
             winp.codes   = frame.data();

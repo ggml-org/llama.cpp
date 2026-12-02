@@ -33,6 +33,10 @@
 #include <type_traits>
 #include <vector>
 
+#ifdef MTMD_HELPER_INTERNAL_HEADER
+#error "mtmd must not include mtmd-helper internal headers"
+#endif
+
 std::string mtmd_format(const char * fmt, ...) {
     va_list ap;
     va_list ap2;

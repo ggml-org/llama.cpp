@@ -5,10 +5,16 @@
 #include "mtmd-audio.h"
 #include "mtmd-subcontext.h"
 #include "mtmd-helper.h"
-#include "mtmd-helper-impl.h"
 #include "mtmd-image.h"
 #include "mtmd-internal.h"
 #include "models/models.h"
+
+// mtmd and mtmd-helper both define LOG_*, the test does not use them
+#undef LOG_DBG
+#undef LOG_INF
+#undef LOG_WRN
+#undef LOG_ERR
+#include "mtmd-helper-impl.h"
 
 #include "chat-tts-norm.h"
 #include "jinja/lexer.h"
@@ -20,6 +26,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <iostream>
 #include <iterator>
@@ -1242,6 +1249,176 @@ MAKE_TEST(test_fish_dac_chunks) {
             contiguous = contiguous && pcm[i] == (float) i;
         }
         t.assert_true(name + " sample order", contiguous);
+    }
+}
+
+//
+// mtmd_helper gen audio
+//
+
+static uint32_t wav_u32(const std::vector<char> & buf, size_t off) {
+    uint32_t v = 0;
+    memcpy(&v, buf.data() + off, 4);
+    return v;
+}
+
+static uint16_t wav_u16(const std::vector<char> & buf, size_t off) {
+    uint16_t v = 0;
+    memcpy(&v, buf.data() + off, 2);
+    return v;
+}
+
+MAKE_TEST(test_helper_wav16) {
+    // samples out of [-1, 1] are clamped
+    const std::vector<float> pcm = { 0.0f, 0.5f, -1.0f, 2.0f, -3.0f };
+    const std::vector<int16_t> expected = { 0, 16384, -32767, 32767, -32767 };
+
+    for (uint16_t ch : { 1, 2 }) {
+        const std::string name = std::to_string(ch) + " ch";
+        std::vector<char> buf;
+        t.assert_true(name + " write", mtmd_helper_wav16_write(buf, pcm, 24000, ch));
+        if (!t.assert_equal(name + " size", (size_t) 44 + pcm.size() * 2, buf.size())) {
+            continue;
+        }
+        t.assert_true(name + " tags", std::string(buf.data(), 4) == "RIFF" && std::string(buf.data() + 8, 8) == "WAVEfmt " && std::string(buf.data() + 36, 4) == "data");
+        t.assert_equal(name + " riff size",  (uint32_t) (36 + pcm.size() * 2), wav_u32(buf, 4));
+        t.assert_equal(name + " fmt",        (uint16_t) 1,          wav_u16(buf, 20));
+        t.assert_equal(name + " channels",   ch,                    wav_u16(buf, 22));
+        t.assert_equal(name + " rate",       (uint32_t) 24000,      wav_u32(buf, 24));
+        t.assert_equal(name + " byte rate",  (uint32_t) 48000 * ch, wav_u32(buf, 28));
+        t.assert_equal(name + " align",      (uint16_t) (2 * ch),   wav_u16(buf, 32));
+        t.assert_equal(name + " bits",       (uint16_t) 16,         wav_u16(buf, 34));
+        t.assert_equal(name + " data size",  (uint32_t) (pcm.size() * 2), wav_u32(buf, 40));
+        for (size_t i = 0; i < expected.size(); i++) {
+            t.assert_equal(name + " sample " + std::to_string(i), (uint16_t) expected[i], wav_u16(buf, 44 + i * 2));
+        }
+    }
+
+    // streaming: unknown length, then the samples are appended as they come
+    std::vector<char> buf;
+    mtmd_helper_wav16_header(buf, UINT32_MAX, 16000);
+    mtmd_helper_wav16_append_pcm(buf, pcm.data(), 2);
+    mtmd_helper_wav16_append_pcm(buf, pcm.data() + 2, pcm.size() - 2);
+    t.assert_equal("stream size", (size_t) 44 + pcm.size() * 2, buf.size());
+    t.assert_equal("stream riff size", (uint32_t) UINT32_MAX, wav_u32(buf, 4));
+    t.assert_equal("stream data size", (uint32_t) UINT32_MAX, wav_u32(buf, 40));
+    t.assert_equal("stream last sample", (uint16_t) expected.back(), wav_u16(buf, 44 + (pcm.size() - 1) * 2));
+}
+
+MAKE_TEST(test_helper_speaker_tag) {
+    const size_t npos = std::string::npos;
+    const std::vector<std::pair<std::string, size_t>> pos_cases = {
+        { "<|speaker:0|> hi",    0    },
+        { " \n\t<|speaker:12|>hi", 3  },
+        { "<|speaker:|> hi",     npos },
+        { "<|speaker:a|> hi",    npos },
+        { "<|speaker:1 hi",      npos },
+        { "<|speaker:1|",        npos },
+        { "hi <|speaker:1|>",    npos },
+        { "",                    npos },
+        { "   ",                 npos },
+    };
+    for (const auto & [text, expected] : pos_cases) {
+        t.assert_equal("pos: \"" + text + "\"", expected, mtmd_helper_speaker_tag_pos(text));
+    }
+
+    // text, ref_text, expected text, expected ref_text
+    const std::vector<std::array<std::string, 4>> apply_cases = {
+        // no tag: speaker 0 for both
+        { "hello", "ref words", "<|speaker:0|> hello", "<|speaker:0|> ref words" },
+        // the target reuses the tag of the reference, the leading space of the reference is dropped
+        { "hello", "  <|speaker:3|>ref", "<|speaker:3|> hello", "<|speaker:3|>ref" },
+        // a tagged target keeps its own tag
+        { "<|speaker:1|> hello", "<|speaker:3|> ref", "<|speaker:1|> hello", "<|speaker:3|> ref" },
+        { " <|speaker:1|> hello", "ref", " <|speaker:1|> hello", "<|speaker:0|> ref" },
+        // a broken tag is plain text
+        { "<|speaker:x|> hello", "ref", "<|speaker:0|> <|speaker:x|> hello", "<|speaker:0|> ref" },
+    };
+    for (const auto & c : apply_cases) {
+        std::string text = c[0];
+        std::string ref  = c[1];
+        mtmd_helper_speaker_tag_apply(text, ref);
+        if (!t.assert_true("apply: \"" + c[0] + "\", \"" + c[1] + "\"", text == c[2] && ref == c[3])) {
+            t.log("Expected: \"" + c[2] + "\", \"" + c[3] + "\"");
+            t.log("Actual  : \"" + text + "\", \"" + ref + "\"");
+        }
+    }
+}
+
+MAKE_TEST(test_helper_pockettts_prepare_text) {
+    const std::vector<std::tuple<std::string, bool, std::string>> cases = {
+        { "hello world",             false, "Hello world."             },
+        { "  line one\nline two;  ", false, "Line one line two,"       },
+        { "Done!",                   false, "Done!"                    },
+        { "9 lives",                 false, "9 lives."                 },
+        { "   ",                     false, ""                         },
+        { "\r\n",                    false, ""                         },
+        // short text is padded on the left
+        { "hi there",                true,  "        Hi there."        },
+        { "one two three four five", true,  "One two three four five." },
+    };
+    for (const auto & [in, pad, expected] : cases) {
+        const std::string out = mtmd_helper_pockettts_prepare_text(in, pad);
+        if (!t.assert_true("\"" + in + "\"" + (pad ? " pad" : ""), out == expected)) {
+            t.log("Expected: \"" + expected + "\"");
+            t.log("Actual  : \"" + out + "\"");
+        }
+    }
+
+    t.assert_equal("words: empty",  0, mtmd_helper_count_words(""));
+    t.assert_equal("words: spaces", 3, mtmd_helper_count_words("  a  bb   c "));
+}
+
+MAKE_TEST(test_helper_split_on) {
+    using toks = std::vector<llama_token>;
+    const toks boundary = { 8, 9 };
+    const std::vector<std::pair<toks, std::vector<toks>>> cases = {
+        { {},                  { {} } },
+        { { 1, 2 },            { { 1, 2 } } },
+        { { 1, 2, 9, 3, 4, 9 }, { { 1, 2, 9 }, { 3, 4, 9 } } },
+        // a run of boundary tokens stays with the sentence it ends
+        { { 1, 9, 8, 2 },      { { 1, 9, 8 }, { 2 } } },
+        { { 9, 1 },            { { 9 }, { 1 } } },
+    };
+    for (size_t i = 0; i < cases.size(); i++) {
+        t.assert_true("case " + std::to_string(i), mtmd_helper_split_on(cases[i].first, boundary) == cases[i].second);
+    }
+}
+
+MAKE_TEST(test_helper_is_cjk) {
+    const std::vector<std::pair<std::string, bool>> cases = {
+        { "",                           false },
+        { "\xe4\xb8\x80",               true  }, // U+4E00
+        { "\xe9\xbf\xbf",               true  }, // U+9FFF
+        { "\xe4\xb8\x80\xe4\xba\x8c",   true  }, // U+4E00 U+4E8C
+        { "\xe3\x81\x82",               false }, // U+3042 hiragana
+        { "\xea\xb0\x80",               false }, // U+AC00 hangul
+        { "\xe4\xb8\x80\xe3\x81\x82",   false },
+        { "abc",                        false },
+        { "\xe4\xb8\x80" "a",           false },
+        { "\xe4\xb8",                   false },
+    };
+    for (size_t i = 0; i < cases.size(); i++) {
+        t.assert_equal("case " + std::to_string(i), cases[i].second, mtmd_helper_is_cjk(cases[i].first));
+    }
+}
+
+// step s gives the codes { 10s, 10s + 1, 10s + 2 }
+MAKE_TEST(test_helper_moshi_delay) {
+    for (int delay : { 0, 2 }) {
+        std::vector<int32_t> hist;
+        for (int32_t s = 0; s < 5; s++) {
+            const std::string name = "delay " + std::to_string(delay) + " step " + std::to_string(s);
+            std::vector<int32_t> frame;
+            const bool ready = mtmd_helper_moshi_delay_push(hist, delay, { 10 * s, 10 * s + 1, 10 * s + 2 }, frame);
+            if (s < delay) {
+                t.assert_true(name + " waits", !ready && frame.empty());
+                continue;
+            }
+            const std::vector<int32_t> expected = { 10 * (s - delay), 10 * s + 1, 10 * s + 2 };
+            t.assert_true(name + " frame", ready && frame == expected);
+            t.assert_equal(name + " hist", (size_t) delay, hist.size());
+        }
     }
 }
 

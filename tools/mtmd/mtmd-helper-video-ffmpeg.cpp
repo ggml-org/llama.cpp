@@ -12,7 +12,7 @@
 #endif
 
 #include "mtmd-helper.h"
-#include "mtmd-helper-common.h"
+#include "mtmd-helper-impl.h"
 
 #include "sheredom/subprocess.h"
 
