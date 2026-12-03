@@ -593,7 +593,7 @@ static bool ggml_cuda_fattn_kv_type_supported(const ggml_type type) {
     }
 }
 
-static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const ggml_tensor * dst) {
+static best_fattn_kernel ggml_cuda_get_best_fattn_kernel_impl(const int device, const ggml_tensor * dst) {
 #ifndef FLASH_ATTN_AVAILABLE
     GGML_UNUSED(device); GGML_UNUSED(dst);
     return BEST_FATTN_KERNEL_NONE;
@@ -818,6 +818,28 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         }
     }
     return tile_kernel;
+}
+
+static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const ggml_tensor * dst) {
+    const best_fattn_kernel kernel = ggml_cuda_get_best_fattn_kernel_impl(device, dst);
+
+    const ggml_tensor * Q     = dst->src[0];
+    const ggml_tensor * K     = dst->src[1];
+    const ggml_tensor * sinks = dst->src[4];
+    if (kernel != BEST_FATTN_KERNEL_MMA_F16 || !sinks) {
+        return kernel;
+    }
+
+    // The mma kernel reads one sink per Q column. If ncols2 does not divide the GQA ratio the padded Q columns
+    // of the last K/V head would read past the end of the sinks. The tile kernel does not pad Q heads.
+    const int cc        = ggml_cuda_info().devices[device].cc;
+    const int gqa_ratio = Q->ne[2] / K->ne[2];
+    if (gqa_ratio % ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(cc, dst) != 0) {
+        // the tile kernel does not read K/V through kv_rows and has only the ncols2 = 4 and 16 variants for DKQ=576
+        const bool tile_ok = dst->src[5] == nullptr && !(Q->ne[0] == 576 && gqa_ratio % 4 != 0);
+        return tile_ok ? BEST_FATTN_KERNEL_TILE : BEST_FATTN_KERNEL_NONE;
+    }
+    return kernel;
 }
 
 size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * dst) {
