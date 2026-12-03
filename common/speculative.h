@@ -62,6 +62,9 @@ struct common_speculative_draft_params {
     // at the end of the draft() call, all drafting flags will be reset to false
     bool drafting = false;
 
+    // set when ANS scores the draft
+    bool ans_done = false;
+
     // overrides individual configurations (-1 disabled)
     // can be used to constraint the max draft based on the remaining context size
     int32_t n_max = -1;
@@ -75,6 +78,9 @@ struct common_speculative_draft_params {
     // the generated draft from the last _draft() call
     llama_tokens * result;
 
+    // probability of each proposed token, in draft order
+    std::vector<float> * result_p = nullptr;
+
     // candidate distribution per drafted token; set it to make draft-simple, draft-mtp and draft-dflash2 sample
     std::vector<std::vector<llama_token_data>> * result_q = nullptr;
 
@@ -82,9 +88,6 @@ struct common_speculative_draft_params {
     float    temp = 1.0f;
     uint32_t seed = LLAMA_DEFAULT_SEED;
 
-    // Optional probability of each proposed token, in draft order.
-    std::vector<float> * result_p = nullptr;
-    bool pruned_all = false;
 };
 
 common_speculative_draft_params & common_speculative_get_draft_params(common_speculative * spec, llama_seq_id seq_id);

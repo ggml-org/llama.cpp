@@ -68,6 +68,11 @@ static common_speculative_output_limits server_output_limits(const common_params
     return result;
 }
 
+static bool server_spec_needs_checkpoint(common_context_seq_rm_type type, const llama_context * ctx, size_t n_draft) {
+    return type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
+        (type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx));
+}
+
 // a checkpoint restore dropped tokens the target had accepted - re-accept them rather than verify again
 static std::vector<llama_token> server_accept_replay(
         common_sampler * smpl,
@@ -301,6 +306,7 @@ struct server_slot {
     common_speculative * spec;
 
     llama_tokens spec_draft;
+    std::vector<float> spec_draft_p;
 
     // draft candidates per token in spec_draft; only draft-simple and draft-mtp fill it
     std::vector<std::vector<llama_token_data>> spec_draft_q;
@@ -3878,15 +3884,18 @@ private:
 
                         slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
 
+                        const bool spec_ans    = common_speculative_has_ans(spec.get());
                         const bool spec_reject = slot.use_spec_rejection();
 
                         common_speculative_get_draft_params(spec.get(), slot.id) = {
                             /* .drafting = */ true,
+                            /* .ans_done = */ false,
                             /* .n_max    = */ n_draft_max,
                             /* .pos0     = */ slot.prompt.tokens.pos_next(),
                             /* .id_last  = */ slot.sampled,
                             /* .prompt   = */ &slot.spec_prompt,
                             /* .result   = */ &slot.spec_draft,
+                            /* .result_p = */ spec_ans ? &slot.spec_draft_p : nullptr,
                             /* .result_q = */ spec_reject ? &slot.spec_draft_q : nullptr,
                             /* .temp     = */ slot.task->params.sampling.temp,
                             /* .seed     = */ slot.task->params.sampling.seed,
@@ -3911,7 +3920,7 @@ private:
             auto & ckpt  = slot.spec_ckpt;
 
             const auto & dp = common_speculative_get_draft_params(spec.get(), slot.id);
-            if (common_speculative_has_ans(spec.get()) && (!draft.empty() || dp.pruned_all)) {
+            if (dp.ans_done) {
                 const int32_t draft_limit = std::min(dp.n_max, common_speculative_n_max(spec.get()));
                 slot.spec_dead_rows = draft_limit - (int32_t) draft.size();
             }
@@ -3933,12 +3942,9 @@ private:
 
             const size_t n_draft_physical = draft.size() + slot.spec_dead_rows;
             if (n_draft_physical > 0) {
+                const bool checkpoint_dft = server_spec_needs_checkpoint(ctx_dft_seq_rm_type, ctx_dft, n_draft_physical);
                 const bool use_ckpt_tgt =
-                    ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
-                   (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft_physical > llama_n_rs_seq(ctx_tgt));
-
-                const bool use_ckpt_dft =
-                   (ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && draft.size() > llama_n_rs_seq(ctx_dft));
+                    server_spec_needs_checkpoint(ctx_tgt_seq_rm_type, ctx_tgt, n_draft_physical) || checkpoint_dft;
 
                 if (use_ckpt_tgt) {
                     //const int64_t t_start = ggml_time_us();
@@ -3954,7 +3960,7 @@ private:
                             (float) ckpt.data_dft.size() / 1024 / 1024);
                 }
 
-                if (use_ckpt_dft) {
+                if (checkpoint_dft && ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS) {
                     ckpt.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
                 }
             }
@@ -4739,20 +4745,6 @@ private:
         //       for now, always re-evaluate for simplicity
         //       ref: https://github.com/ggml-org/llama.cpp/pull/22728#issuecomment-4400925384
         if (spec) {
-            // Skip dead rows without changing the target feature row indices.
-            if (common_speculative_has_ans(spec.get())) {
-                for (const auto & slot : slots) {
-                    if (slot.spec_dead_rows == 0 || slot.spec_i_batch.empty()) {
-                        continue;
-                    }
-                    const int32_t first_dead = slot.spec_i_batch.back() + 1 - off;
-                    const int32_t end = std::min(first_dead + slot.spec_dead_rows, batch.view.size());
-                    for (int32_t i = std::max(first_dead, 0); i < end; ++i) {
-                        batch.view.tokens[i].seq_id = -1;
-                    }
-                }
-            }
-
             bool ok = true;
             queue_tasks.yield_to_queue([&]() {
                 ok = common_speculative_process(spec.get(), batch.view);
@@ -4963,9 +4955,9 @@ private:
                 const uint32_t n_rollback = n_draft_physical + 1 - accepted.size();
 
                 // the recurrent snapshots are only guaranteed for batches of up to n_rs_seq + 1 tokens, so a longer draft uses its checkpoint
+                const bool use_ckpt_dft = server_spec_needs_checkpoint(ctx_dft_seq_rm_type, slot.ctx_dft, n_draft_physical);
                 const bool use_ckpt_tgt =
-                    ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
-                    (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft_physical > llama_n_rs_seq(ctx_tgt));
+                    server_spec_needs_checkpoint(ctx_tgt_seq_rm_type, slot.ctx_tgt, n_draft_physical) || use_ckpt_dft;
 
                 // check for partial draft acceptance
                 if (n_rollback > 0) {
@@ -4984,7 +4976,7 @@ private:
 
                         GGML_ASSERT(ckpt.load_tgt(slot.ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
 
-                        if (slot.ctx_dft) {
+                        if (use_ckpt_dft) {
                             GGML_ASSERT(ckpt.load_dft(slot.ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
                         }
 
