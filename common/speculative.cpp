@@ -42,6 +42,15 @@ static bool spec_match_target() {
 
 static constexpr int32_t SPEC_MATCH_BACKEND_TOP_K = 40;
 
+// LLAMA_SPEC_PROB_AUTO=1 (default 0, only with --spec-draft-sampling probabilistic): the MTP draft chain is no longer
+// switched off for the whole process; a slot that verifies by match (no result_q: the server sets it only for a
+// temperature > 0 task, slot.use_spec_rejection) drafts the argmax as in greedy mode and may chain / be staggered,
+// while a sampled slot (result_q set) keeps the step-by-step probabilistic draft
+static bool spec_prob_auto() {
+    static const bool on = [] { const char * e = getenv("LLAMA_SPEC_PROB_AUTO"); return e != nullptr && atoi(e) != 0; }();
+    return on;
+}
+
 // Rebuild seq_id's draft sampler at the target's temperature: rejection weighs q against p, so
 // both have to sample alike. Only temp and seed carry over; the draft keeps its own top_k
 // (unless LLAMA_SPEC_DRAFT_MATCH_TARGET=1: then top_k and top_p carry over as well).
@@ -1918,7 +1927,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     bool chain_refused = false; // llama_set_mtp_chain refused a chain: this context / model cannot run one
 
     bool mtp_chain_ready(llama_seq_id seq_id, int32_t n_max) const override {
-        if (!chain_on || chain_refused || params.probabilistic || seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
+        if (!chain_on || chain_refused || (params.probabilistic && !spec_prob_auto()) || seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
             return false;
         }
         // as draft_cap() without LLAMA_MTP_NMAX_LONG (that one needs the draft position; a shorter cap of 2+ still chains)
@@ -2604,7 +2613,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         // without a device embedding row), so the drafts are those of the loop
         llama_seq_id chain_seq  = -1;
         llama_pos    chain_pos0 = 0;
-        if (chain_on && !chain_suppress && n_drafting == 1 && n_merged == 0 && !params.probabilistic) {
+        if (chain_on && !chain_suppress && n_drafting == 1 && n_merged == 0 && !(params.probabilistic && !spec_prob_auto())) {
             for (llama_seq_id s = 0; s < (llama_seq_id) n_seq; ++s) {
                 if (drafting[s]) {
                     chain_seq = s;
