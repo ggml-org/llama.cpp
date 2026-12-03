@@ -606,9 +606,11 @@ static __device__ __forceinline__ void mmq_few_vec_dot_nvfp4_fp4(const char * co
 // The 2 E4M3 values in the low 16 bits of q as half2, exact.
 static __device__ __forceinline__ int mmq_few_e4m3x2_to_half2(const int q) {
 #ifdef FP8_AVAILABLE
+    // sm_89 and newer: one instruction, older GPUs: software conversion in the CUDA headers
     const __half2_raw h = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (q & 0xFFFF), __NV_E4M3);
     return int(h.x) | (int(h.y) << 16);
 #else
+    // CUDA < 11.8 has no cuda_fp8.h
     const half2 h = __floats2half2_rn(ggml_cuda_f8_e4m3_to_fp32(q & 0xFF), ggml_cuda_f8_e4m3_to_fp32((q >> 8) & 0xFF));
     return *(const int *) &h;
 #endif // FP8_AVAILABLE
@@ -1649,10 +1651,17 @@ static int ggml_cuda_mmq_few_min_ncols(const ggml_type type, const int cc, const
 }
 
 bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, const ggml_tensor * dst, const int cc) {
+    if (src0->nb[0] != ggml_type_size(src0->type) || src1->nb[0] != ggml_type_size(src1->type)) {
+        return false;
+    }
     const int64_t   ncols          = ids ? ids->ne[1] : src1->ne[1];
     const ggml_prec prec_requested = ggml_prec_get_src(dst, 1);
     // NVFP4: src1 precisions that MMQ does not take (e.g. F16 without GGML_CUDA_MMQ_PREC) stay with MMVQ and MMQ, like without few-row
     if (src0->type == GGML_TYPE_NVFP4 && !ggml_cuda_mmq_prec_src1_supported(prec_requested)) {
+        return false;
+    }
+    // F8_E4M3: few-row converts src1 to F16, F32 and BF16 requests do not allow that
+    if (src0->type == GGML_TYPE_F8_E4M3 && (prec_requested == GGML_PREC_F32 || prec_requested == GGML_PREC_BF16)) {
         return false;
     }
     const bool fp4       = !ids && mmq_few_use_fp4(src0->type, prec_requested, cc);
