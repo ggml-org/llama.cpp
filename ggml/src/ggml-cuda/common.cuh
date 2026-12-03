@@ -627,7 +627,7 @@ static __device__ __forceinline__ int warp_reduce_any(int x) {
 }
 
 // ROCm fails to merge multiple v_max_f32_dpp in one v_max_f32_dpp automatically ==> force it with asm (test with ROCm 7.2.4)
-template<int width>
+template<int width, bool only_lane0_is_used = false>
 static __device__ __forceinline__ float warp_reduce_max_impl(float x) {
 #if defined(GGML_USE_HIP)
     if constexpr (width >= 2 && width <= 64 && width <= ggml_cuda_get_physical_warp_size()) {
@@ -655,7 +655,11 @@ static __device__ __forceinline__ float warp_reduce_max_impl(float x) {
                 "v_nop\n\tv_nop\n\tv_max_f32_dpp %0, %0, %0 row_bcast:15 row_mask:0xa\n\t"
                 "v_nop\n\tv_nop\n\tv_max_f32_dpp %0, %0, %0 row_bcast:31 row_mask:0xc"
                 : "+v"(x));
-            return ggml_cuda_shfl(x, 63, 64);
+            if constexpr (only_lane0_is_used) {
+                return ggml_hip_dpp_update<GGML_HIP_DPP_WAVE_ROR_1>(x);
+            } else {
+                return ggml_cuda_shfl(x, 63, 64);
+            }
         }
         return x;
     } else
@@ -669,9 +673,9 @@ static __device__ __forceinline__ float warp_reduce_max_impl(float x) {
     }
 }
 
-template<int width = WARP_SIZE>
+template<int width = WARP_SIZE, bool only_lane0_is_used = false>
 static __device__ __forceinline__ float warp_reduce_max(float x) {
-    return warp_reduce_max_impl<width>(x);
+    return warp_reduce_max_impl<width, only_lane0_is_used>(x);
 }
 
 template<typename T, int width = WARP_SIZE>
