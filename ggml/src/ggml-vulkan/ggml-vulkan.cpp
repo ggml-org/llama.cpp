@@ -1945,6 +1945,13 @@ static bool ggml_vk_fa_scalar_uses_mmq(const vk_device& device, ggml_type k_type
 #endif
 }
 
+// Intel Arc Alchemist (DG2), including Arc Pro and Flex, by PCI device ID.
+// Other Xe1 devices with coopmat (e.g. Arrow Lake-H) keep their own tuning.
+static bool ggml_vk_intel_alchemist(const vk_device& device) {
+    const uint32_t id = device->properties.deviceID;
+    return device->vendor_id == VK_VENDOR_ID_INTEL && device->architecture == INTEL_XE1 && id >= 0x5690 && id <= 0x56C2;
+}
+
 // AMD proprietary drivers before 2.0.416 (Adrenalin 26.10.1) run the large coopmat matmul tile much slower than the medium one.
 static bool ggml_vk_amd_large_tile_supported(const vk_device& device) {
     if (device->driver_id != vk::DriverId::eAmdProprietary) {
@@ -2148,13 +2155,17 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         if (device->vendor_id == VK_VENDOR_ID_INTEL && device->coopmat_support) {
             // Xe1/Xe2/Xe3 with coopmat enabled - warptile performance tuning
             l_warptile = { 512, 128, 128, 16, mm_warp_8, 32, 2, tm_l, tn_l, tk_l, mm_warp_8 };
-            if (device->architecture == INTEL_XE1) {
+            if (ggml_vk_intel_alchemist(device)) {
                 // 16x16 per subgroup at SIMD8, larger blocks spill registers.
                 // The large tile would be the same as the medium one, so it is disabled below.
                 s_warptile      = {  32, 32, 32, 16, 16, 16, 1, tm_s, tn_s, tk_s, 8 };
                 s_warptile_mmq  = {  32, 32, 32, 32, 16, 16, 1, tm_s, tn_s, tk_s, 8 };
                 m_warptile      = { 128, 64, 64, 16, 16, 16, 1, tm_m, tn_m, tk_m, 8 };
                 m_warptile_mmq  = { 128, 64, 64, 32, 16, 16, 1, tm_m, tn_m, tk_m, 8 };
+            } else if (device->architecture == INTEL_XE1) {
+                l_warptile_mmq  = { 512, 256, 128, 32, 32, 32, 2, tm_l, tn_l, tk_l, 16 };
+                l_mmq_wg_denoms = { 256, 128, 1 };
+                l_align         = 32;  //set as BK
             } else {
                 l_warptile_mmq  = { 512, 128, 256, 32, 32, 32, 2, tm_l, tn_l, tk_l, 16 };
                 l_mmq_wg_denoms = { 128, 256, 1 };
@@ -2165,14 +2176,13 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         const bool use_cm1_int = device->coopmat_int_support &&
                                  (device->architecture == AMD_RDNA3 || device->architecture == AMD_RDNA4);
 
-        const bool intel_xe1_cm = device->vendor_id == VK_VENDOR_ID_INTEL && device->coopmat_support &&
-                                  device->architecture == INTEL_XE1;
+        const bool alchemist_cm = device->coopmat_support && ggml_vk_intel_alchemist(device);
 
         for (uint32_t i = 0; i < GGML_TYPE_COUNT; ++i) {
             ggml_type t = (ggml_type)i;
 
-            if (intel_xe1_cm) {
-                // Xe1 coopmat uses the s and m tiles only, for both coopmat and int8 dot product
+            if (alchemist_cm) {
+                // Alchemist coopmat uses the s and m tiles only, for both coopmat and int8 dot product
                 device->mul_mat_l[i]        = false;
                 device->mul_mat_id_l[i]     = false;
                 device->mul_mat_l_int[i]    = false;
@@ -3021,8 +3031,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             if (!rdna4) { cm1_create_mmq({GGML_TYPE_NVFP4, GGML_TYPE_Q8_1, true, false}, tc_mmq_cm1_int_k, "matmul_id_subgroup_nvfp4_q8_1",  matmul_id_subgroup_nvfp4_q8_1_cm1_len,  matmul_id_subgroup_nvfp4_q8_1_cm1_data,  sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count); }
         }
 #if defined(GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT)
-        if (device->vendor_id == VK_VENDOR_ID_INTEL && device->architecture == INTEL_XE1 && device->integer_dot_product) {
-            // int8 dot product beats coopmat for quants on Xe1, use it as without coopmat
+        if (ggml_vk_intel_alchemist(device) && device->integer_dot_product) {
+            // int8 dot product beats coopmat for quants on Alchemist, use it as without coopmat
             create_mmq_int();
             if (device->subgroup_ballot && device->subgroup_require_full_support && subgroup_min_size_16) {
                 create_mmqid_int();
