@@ -434,10 +434,12 @@ typedef void (*hmx_output_glu_col_chunk_fn_t)(
         uint32_t start_row,
         uint32_t n_rows,
         uint32_t c_first,
-        uint32_t c_len_and_dst_cols);
+        uint32_t c_len_and_dst_cols,
+        HVX_Vector * restrict spad);
 
 typedef struct {
     void *                        dst;
+    HVX_Vector *                  ddr_spad;
     const uint8_t *               vtcm_gate;
     const uint8_t *               vtcm_up;
     const float *                 vtcm_act_scales;

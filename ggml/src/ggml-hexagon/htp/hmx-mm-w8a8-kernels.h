@@ -4385,8 +4385,8 @@ static __attribute__((noinline)) void w8a8_sm_glu_pack_and_store_tail_fp16(
 
 #define W8A8_GLU_TAIL_FP16(EVAL_TILE, DW_STRIDE_ELEMS)                                                     \
     if (limit_c_aligned < limit_c) {                                                                       \
-        HVX_Vector   g_q[8] __attribute__((aligned(128)));                                                 \
-        HVX_Vector   u_q[8] __attribute__((aligned(128)));                                                 \
+        HVX_Vector * g_q     = spad + 0u;                                                                  \
+        HVX_Vector * u_q     = spad + 8u;                                                                  \
         const size_t c       = limit_c_aligned;                                                            \
         const size_t c0      = c >> 5;                                                                     \
         const size_t off0    = c0 * 2 * HTP_MM_HMX_TILE_SIZE;                                              \
@@ -4404,10 +4404,10 @@ static __attribute__((noinline)) void w8a8_sm_glu_pack_and_store_tail_fp16(
 #define W8A8_GLU_LOOP_FP16_GEN(EVAL_TILE, DW_STRIDE_ELEMS)                                                 \
     {                                                                                                      \
         const uint32_t valid_rows = (uint32_t) hex_smin((size_t) 4u, (size_t) n_rows - r);                 \
-        HVX_Vector     g_q[8]  __attribute__((aligned(128)));                                              \
-        HVX_Vector     u_q[8]  __attribute__((aligned(128)));                                              \
-        HVX_Vector     g_hf[4] __attribute__((aligned(128)));                                              \
-        HVX_Vector     u_hf[4] __attribute__((aligned(128)));                                              \
+        HVX_Vector *   g_q        = spad + 0u;                                                             \
+        HVX_Vector *   u_q        = spad + 8u;                                                             \
+        HVX_Vector *   g_hf       = spad + 16u;                                                            \
+        HVX_Vector *   u_hf       = spad + 20u;                                                            \
         _Pragma("clang loop unroll(disable)")                                                              \
         for (size_t c = 0; c < limit_c_aligned; c += 64) {                                                 \
             const size_t c0   = c >> 5;                                                                    \
@@ -4419,7 +4419,7 @@ static __attribute__((noinline)) void w8a8_sm_glu_pack_and_store_tail_fp16(
             EVAL_TILE(g_base + off1, u_base + off1, dw_g_base + dw1, dw_u_base + dw1, &g_q[4], &u_q[4])    \
             w8a8_sm_glu_pack_quad_hf(g_q, g_hf);                                                           \
             w8a8_sm_glu_pack_quad_hf(u_q, u_hf);                                                           \
-            st->store_quad_fn(out_row0 + c, dst_stride, g_hf, u_hf, valid_rows);                           \
+            st->store_strip_fn(out_row0 + c, dst_stride, g_hf, u_hf, g_q, valid_rows);                     \
         }                                                                                                  \
         W8A8_GLU_TAIL_FP16(EVAL_TILE, DW_STRIDE_ELEMS)                                                     \
     }
@@ -4427,8 +4427,8 @@ static __attribute__((noinline)) void w8a8_sm_glu_pack_and_store_tail_fp16(
 #define W8A8_GLU_LOOP_FP32(EVAL_TILE, DW_STRIDE_ELEMS)                                                     \
     {                                                                                                      \
         const uint32_t valid_rows = (uint32_t) hex_smin((size_t) 4u, (size_t) n_rows - r);                 \
-        HVX_Vector     g_q[4] __attribute__((aligned(128)));                                               \
-        HVX_Vector     u_q[4] __attribute__((aligned(128)));                                               \
+        HVX_Vector *   g_q        = spad + 0u;                                                             \
+        HVX_Vector *   u_q        = spad + 4u;                                                             \
         _Pragma("clang loop unroll(disable)")                                                              \
         for (size_t c = 0; c < limit_c_aligned; c += 32) {                                                 \
             const size_t c0   = c >> 5;                                                                    \
@@ -4459,7 +4459,9 @@ static __attribute__((noinline)) void w8a8_sm_glu_pack_and_store_tail_fp16(
 #define DEFINE_W8A8_GLU_COL_CHUNKS_1G_2G(DST_SFX, DST_T, ALIGN_MASK, LOOP_1G, LOOP_2G)                             \
 static __attribute__((noinline)) void transfer_output_chunk_w8a8_sm_glu_##DST_SFX##_1g(                            \
         const void * st_void, void * restrict dst_ptr,                                                             \
-        uint32_t start_row, uint32_t n_rows, uint32_t c_first, uint32_t c_len_and_dst_cols) {                      \
+        uint32_t start_row, uint32_t n_rows, uint32_t c_first, uint32_t c_len_and_dst_cols,                        \
+        HVX_Vector * restrict spad) {                                                                              \
+    (void) spad;                                                                                                   \
     const hmx_output_glu_state_t * st = (const hmx_output_glu_state_t *) st_void;                                  \
     DST_T * restrict dst              = (DST_T *) dst_ptr;                                                         \
     const size_t total_col_tiles      = hmx_ceil_div(st->n_cols, 32);                                              \
@@ -4494,7 +4496,9 @@ static __attribute__((noinline)) void transfer_output_chunk_w8a8_sm_glu_##DST_SF
 }                                                                                                                  \
 static __attribute__((noinline)) void transfer_output_chunk_w8a8_sm_glu_##DST_SFX##_2g(                            \
         const void * st_void, void * restrict dst_ptr,                                                             \
-        uint32_t start_row, uint32_t n_rows, uint32_t c_first, uint32_t c_len_and_dst_cols) {                      \
+        uint32_t start_row, uint32_t n_rows, uint32_t c_first, uint32_t c_len_and_dst_cols,                        \
+        HVX_Vector * restrict spad) {                                                                              \
+    (void) spad;                                                                                                   \
     const hmx_output_glu_state_t * st = (const hmx_output_glu_state_t *) st_void;                                  \
     DST_T * restrict dst              = (DST_T *) dst_ptr;                                                         \
     const size_t total_col_tiles      = hmx_ceil_div(st->n_cols, 32);                                              \
@@ -4535,7 +4539,9 @@ static __attribute__((noinline)) void transfer_output_chunk_w8a8_sm_glu_##DST_SF
 #define DEFINE_W8A8_GLU_COL_CHUNKS_NG_CHK(DST_SFX, DST_T, ALIGN_MASK, LOOP_NG, LOOP_CHK)                           \
 static __attribute__((noinline)) void transfer_output_chunk_w8a8_sm_glu_##DST_SFX##_ng(                            \
         const void * st_void, void * restrict dst_ptr,                                                             \
-        uint32_t start_row, uint32_t n_rows, uint32_t c_first, uint32_t c_len_and_dst_cols) {                      \
+        uint32_t start_row, uint32_t n_rows, uint32_t c_first, uint32_t c_len_and_dst_cols,                        \
+        HVX_Vector * restrict spad) {                                                                              \
+    (void) spad;                                                                                                   \
     const hmx_output_glu_state_t * st = (const hmx_output_glu_state_t *) st_void;                                  \
     DST_T * restrict dst              = (DST_T *) dst_ptr;                                                         \
     const uint32_t n_groups           = st->n_groups;                                                              \
@@ -4575,7 +4581,9 @@ static __attribute__((noinline)) void transfer_output_chunk_w8a8_sm_glu_##DST_SF
 }                                                                                                                  \
 static __attribute__((noinline)) void transfer_output_chunk_w8a8_sm_glu_##DST_SFX##_chunked(                       \
         const void * st_void, void * restrict dst_ptr,                                                             \
-        uint32_t start_row, uint32_t n_rows, uint32_t c_first, uint32_t c_len_and_dst_cols) {                      \
+        uint32_t start_row, uint32_t n_rows, uint32_t c_first, uint32_t c_len_and_dst_cols,                        \
+        HVX_Vector * restrict spad) {                                                                              \
+    (void) spad;                                                                                                   \
     const hmx_output_glu_state_t * st = (const hmx_output_glu_state_t *) st_void;                                  \
     DST_T * restrict dst              = (DST_T *) dst_ptr;                                                         \
     const uint32_t n_groups           = st->n_groups;                                                              \
@@ -4624,7 +4632,8 @@ DEFINE_W8A8_GLU_COL_CHUNKS_NG_CHK(fp32, float,  ~31u, W8A8_GLU_LOOP_FP32_NG, W8A
 // L1D 32x64-chunked SW-pipelined FP16 GLU paths (1g/2g)
 static __attribute__((noinline)) void transfer_output_chunk_w8a8_sm_glu_fp16_blk_1g(
         const void * st_void, void * restrict dst_ptr,
-        uint32_t start_row, uint32_t n_rows, uint32_t c_first, uint32_t c_len_and_dst_cols) {
+        uint32_t start_row, uint32_t n_rows, uint32_t c_first, uint32_t c_len_and_dst_cols,
+        HVX_Vector * restrict spad) {
     const hmx_output_glu_state_t * st = (const hmx_output_glu_state_t *) st_void;
     __fp16 * restrict dst             = (__fp16 *) dst_ptr;
     const size_t total_col_tiles      = hmx_ceil_div(st->n_cols, 32);
@@ -4636,9 +4645,9 @@ static __attribute__((noinline)) void transfer_output_chunk_w8a8_sm_glu_fp16_blk
     const float * dw_g_base           = st->vtcm_wt_scales_gate + c0_first * 32;
     const float * dw_u_base           = st->vtcm_wt_scales_up + c0_first * 32;
     uint32_t   da_buf[1][32] __attribute__((aligned(128)));
-    HVX_Vector lo_qf_buf[32] __attribute__((aligned(128)));
-    HVX_Vector g_f16_buf[32] __attribute__((aligned(128)));
-    HVX_Vector u_f16_buf[32] __attribute__((aligned(128)));
+    HVX_Vector * lo_qf_buf = spad + 0u;
+    HVX_Vector * g_f16_buf = spad + 32u;
+    HVX_Vector * u_f16_buf = spad + 64u;
 
     for (size_t r_base = 0; r_base < n_rows; ) {
         const size_t r_idx_base = start_row + r_base;
@@ -4687,7 +4696,8 @@ static __attribute__((noinline)) void transfer_output_chunk_w8a8_sm_glu_fp16_blk
 
 static __attribute__((noinline)) void transfer_output_chunk_w8a8_sm_glu_fp16_blk_2g(
         const void * st_void, void * restrict dst_ptr,
-        uint32_t start_row, uint32_t n_rows, uint32_t c_first, uint32_t c_len_and_dst_cols) {
+        uint32_t start_row, uint32_t n_rows, uint32_t c_first, uint32_t c_len_and_dst_cols,
+        HVX_Vector * restrict spad) {
     const hmx_output_glu_state_t * st = (const hmx_output_glu_state_t *) st_void;
     __fp16 * restrict dst             = (__fp16 *) dst_ptr;
     const size_t total_col_tiles      = hmx_ceil_div(st->n_cols, 32);
@@ -4701,9 +4711,9 @@ static __attribute__((noinline)) void transfer_output_chunk_w8a8_sm_glu_fp16_blk
     const float * dw_g_base           = st->vtcm_wt_scales_gate + c0_first * 64;
     const float * dw_u_base           = st->vtcm_wt_scales_up + c0_first * 64;
     uint32_t   da_buf[2][32] __attribute__((aligned(128)));
-    HVX_Vector lo_qf_buf[32] __attribute__((aligned(128)));
-    HVX_Vector g_f16_buf[32] __attribute__((aligned(128)));
-    HVX_Vector u_f16_buf[32] __attribute__((aligned(128)));
+    HVX_Vector * lo_qf_buf = spad + 0u;
+    HVX_Vector * g_f16_buf = spad + 32u;
+    HVX_Vector * u_f16_buf = spad + 64u;
 
     for (size_t r_base = 0; r_base < n_rows; ) {
         const size_t r_idx_base = start_row + r_base;
