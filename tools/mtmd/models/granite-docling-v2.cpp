@@ -65,9 +65,8 @@ ggml_cgraph * mtmd_graph_granite_docling_v2::build() {
     base = build_norm(base, model.mm_post_fc_norm_w, model.mm_post_fc_norm_b, NORM_TYPE_NORMAL, proj_eps, -1);
     cb(base, "mmproj_out", -1);
 
-    // the text model scales its full input embedding (image rows included) by the
-    // embedding multiplier; fold it in here so raw embeddings stay pre-scaled,
-    // while the deepstack planes are added unscaled as in the reference
+    // The text embedding multiplier applies to image rows too.
+    // Scale the base stream only; deepstack planes remain unscaled.
     base = ggml_scale(ctx0, base, hparams.f_embedding_scale);
 
     // --- Stage 3: deepstack mergers, concatenated on the feature dim ---
