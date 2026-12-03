@@ -9548,9 +9548,11 @@ extern struct ggml_backend_device_i ggml_backend_opencl_device_i;
 // GGML_OPENCL_PIN_DRIVER_CORES=0 opts out.
 #ifdef __linux__
 
-// Every core that is not a little core, judged by the scheduler's cpu_capacity (>= half the
-// maximum) rather than clock. False if there are no little cores or no published capacities.
-// Read once.
+// Every core that is not a slow core, judged by the scheduler's cpu_capacity (>= two thirds of
+// the maximum) rather than clock. Two thirds, not half: the Adreno 850's two non-prime clusters
+// (0.59 and 0.63 of the maximum) cannot keep its decode fed, while the 840's slower cluster
+// (0.74) and the 740's A715s (0.83) can. False if there are no slow cores or no published
+// capacities. Read once.
 static bool ggml_cl_fast_cores(cpu_set_t * set) {
     struct fast_cores {
         cpu_set_t set;
@@ -9580,7 +9582,7 @@ static bool ggml_cl_fast_cores(cpu_set_t * set) {
         }
 
         for (int i = 0; i < n; i++) {
-            if (2*cap[i] >= biggest) {
+            if (3*cap[i] >= 2*biggest) {
                 CPU_SET(i, &res.set);
             }
         }
