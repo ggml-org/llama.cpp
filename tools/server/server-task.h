@@ -181,6 +181,9 @@ struct server_task {
     // if set on a parent, the children have their own prompt and only share its first n_tokens_shared tokens
     int32_t n_tokens_shared = 0;
 
+    // skip validate_task() when a deferred task comes back
+    bool validated = false;
+
     // used by SERVER_TASK_TYPE_INFERENCE
     task_params   params;
     server_tokens tokens;
