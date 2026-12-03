@@ -119,6 +119,10 @@ const char * common_rng_type_to_str(enum llama_rng_type rng_type);
 // returns false if the name is not a known rng type
 bool         common_rng_type_from_str(const std::string & name, enum llama_rng_type & rng_type);
 
+const char * common_rng_shaper_to_str(enum llama_rng_shaper rng_shaper);
+// returns false if the name is not a known rng shaper
+bool         common_rng_shaper_from_str(const std::string & name, enum llama_rng_shaper & rng_shaper);
+
 std::vector<enum common_sampler_type> common_sampler_types_from_names(const std::vector<std::string> & names);
 std::vector<enum common_sampler_type> common_sampler_types_from_chars(const std::string & chars);
 

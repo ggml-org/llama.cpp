@@ -357,37 +357,94 @@ struct llama_dist_rng {
     virtual std::unique_ptr<llama_dist_rng> clone() const      = 0;
 };
 
-// generative error diffusion for sequential blue noise
+// node machines of the blue noise generator
+// a machine is a table: for a state and a routing bit it gives the next state, the output bit depends on the state alone
+// every transition moves between two classes of states, and the classes do not output 1 equally often,
+// so the output of a node is biased by the parity of its visits: 0.6 and 0.4 with five states, 0.8 and 0.2 with seven
+struct blue_noise_machine {
+    const uint8_t * init;       // start states in proportion to the stationary distribution
+    uint32_t        n_init;
+    uint8_t         out[7];     // output bit of each state
+    uint8_t         next[7][2]; // next state of each state, for routing bit 0 and 1
+};
+
+// 1D error diffusion dithering using binary weight perturbation
+// the states are the two error slots {err0, err1}: {0, 0}, {-1, 0}, {0, -1}, {-2, 0}, {-1, -1}
+// the output is err0 >= 0, routing bit 1 forwards the quantization error to t+1, routing bit 0 defers it to t+2
+// 5 states are reachable, stationary distribution 3:3:2:1:1
+static const uint8_t blue_noise_init_5[10] = { 0, 0, 0, 1, 1, 1, 2, 2, 3, 4 };
+static const blue_noise_machine blue_noise_machine_5 = {
+    blue_noise_init_5, 10,
+    { 1, 0, 1, 0, 0 },
+    { {2, 1}, {0, 0}, {4, 3}, {2, 1}, {1, 1} },
+};
+
+// 1D error diffusion dithering switching between a tight kernel that sends all error to t+1 (routing bit 1)
+// and a spread kernel that sends part of it to t+1 and the rest to t+2 (routing bit 0), in exact arithmetic
+// at 50% duty the weights of the spread kernel drop out and 7 states are reachable: Z, A, B, n, C, D, p
+// stationary distribution 15:8:8:4:2:2:1
+static const uint8_t blue_noise_init_7[40] = {
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    1, 1, 1, 1, 1, 1, 1, 1,
+    2, 2, 2, 2, 2, 2, 2, 2,
+    3, 3, 3, 3,
+    4, 4,
+    5, 5,
+    6,
+};
+static const blue_noise_machine blue_noise_machine_7 = {
+    blue_noise_init_7, 40,
+    { 1, 0, 0, 0, 1, 1, 1 },
+    { {2, 1}, {0, 0}, {3, 0}, {5, 4}, {0, 0}, {6, 0}, {2, 1} },
+};
+
+// generative blue noise for sequential sampling
 // pseudo-random number generator with ~6db/octave blue noise
 // this generator produces a uniform distribution
 // important: blue noise properties cannot be preserved when
 // the generator is used for multiple purposes simultaneously
 // nor when multiple next calls are used to construct a larger value
 // nor when integer outputs are used with the modulo operator
+// described in "Blue Noise Token Sampling" and "From Stateful to Stateless Blue Noise" by Jan Boon (Kaetemi),
+// https://polyverse.dev/articles/bluenoise-sampling.html
+// https://polyverse.dev/articles/bluenoise-generators.html
+// implementations derived from this code or from those articles must keep this reference and this notice
 struct blue_noise_rng {
+    enum llama_rng_shaper shaper = LLAMA_RNG_SHAPER_BLUE_3;
     uint8_t  bit_depth = 0;
     std::unique_ptr<llama_dist_rng> rng;
 
-    // binary tree of 1-bit 50% duty cycle error diffusion dithering blue noise generators
-    std::vector<std::array<int8_t, 2>> states; // {err0, err1} per tree node
+    // binary tree of 1-bit 50% duty cycle blue noise generators, one per population split
+    // blue-5, blue-7: every node is an error diffusion ditherer, a finite state machine
+    // blue-3: every node outputs a random bit and then its complement, the place of a node within
+    //         its pair follows from the sample index, so only the bit that it owes is stored
+    std::vector<uint8_t>  states;       // blue-5, blue-7: machine state per tree node
+    std::vector<uint64_t> owed;         // blue-3: owed bit per tree node, packed
+    uint32_t              position = 0; // blue-3: sample index, only its low bit_depth bits are used, so it may wrap around
 
     blue_noise_rng() = default;
 
-    blue_noise_rng(uint8_t bit_depth, std::unique_ptr<llama_dist_rng> rng) {
-        init(bit_depth, std::move(rng));
+    blue_noise_rng(enum llama_rng_shaper shaper, uint8_t bit_depth, std::unique_ptr<llama_dist_rng> rng) {
+        init(shaper, bit_depth, std::move(rng));
     }
 
     // custom copy (clone the underlying RNG)
     blue_noise_rng(const blue_noise_rng & other)
-        : bit_depth(other.bit_depth)
+        : shaper(other.shaper)
+        , bit_depth(other.bit_depth)
         , rng(other.rng ? other.rng->clone() : nullptr)
-        , states(other.states) {}
+        , states(other.states)
+        , owed(other.owed)
+        , position(other.position) {}
 
     blue_noise_rng & operator=(const blue_noise_rng & other) {
         if (this != &other) {
+            shaper    = other.shaper;
             bit_depth = other.bit_depth;
             rng       = other.rng ? other.rng->clone() : nullptr;
             states    = other.states;
+            owed      = other.owed;
+            position  = other.position;
         }
         return *this;
     }
@@ -395,12 +452,21 @@ struct blue_noise_rng {
     blue_noise_rng(blue_noise_rng &&) = default;
     blue_noise_rng & operator=(blue_noise_rng &&) = default;
 
-    void init(uint8_t depth, std::unique_ptr<llama_dist_rng> source) {
+    const blue_noise_machine & machine() const {
+        return shaper == LLAMA_RNG_SHAPER_BLUE_7 ? blue_noise_machine_7 : blue_noise_machine_5;
+    }
+
+    void init(enum llama_rng_shaper type, uint8_t depth, std::unique_ptr<llama_dist_rng> source) {
+        shaper    = type;
         bit_depth = std::clamp<uint8_t>(depth, 1, 16);
         rng       = std::move(source);
 
-        const int n = (1 << bit_depth) - 1;
-        states.resize(n); // at 16-bit depth, this uses 128KB of state
+        const size_t n = ((size_t)1 << bit_depth) - 1;
+        if (shaper == LLAMA_RNG_SHAPER_BLUE_3) {
+            owed.resize((n + 63) / 64); // at 16-bit depth, this uses 8KB of state
+        } else {
+            states.resize(n); // at 16-bit depth, this uses 64KB of state
+        }
 
         reset_states();
     }
@@ -411,40 +477,57 @@ struct blue_noise_rng {
     }
 
     void reset_states() {
-        const int n = (int)states.size();
+        position = 0;
 
-        // 5 reachable states with distribution 3:3:2:1:1
-        // established based on empirical testing
-        static const int8_t tbl[10][2] = {
-            { 0,  0}, { 0,  0}, { 0,  0},
-            {-1,  0}, {-1,  0}, {-1,  0},
-            { 0, -1}, { 0, -1},
-            {-2,  0},
-            {-1, -1},
-        };
-        for (int i = 0; i < n; i++) {
-            uint32_t h = (uint32_t)(((uint64_t)rng->next32() * 10) >> 32);
-            states[i] = {tbl[h][0], tbl[h][1]}; // random initial state
+        if (shaper == LLAMA_RNG_SHAPER_BLUE_3) {
+            // every node is at the start of a pair, nothing is owed
+            std::fill(owed.begin(), owed.end(), 0);
+            return;
+        }
+
+        const blue_noise_machine & m = machine();
+        for (auto & s : states) {
+            uint32_t h = (uint32_t)(((uint64_t)rng->next32() * m.n_init) >> 32);
+            s = m.init[h]; // random initial state
         }
     }
 
     uint16_t advance(uint32_t h) {
-        // traverse binary tree, one error diffusion ditherer per population split
+        // traverse binary tree, one 1-bit generator per population split
         // thresholding output at any value still produces blue noise
         uint32_t acc = 0;
-        for (int level = 0; level < bit_depth; level++) {
-            auto & s = states[(1 << level) - 1 + acc]; // heap-style index
+        if (shaper == LLAMA_RNG_SHAPER_BLUE_3) {
+            const uint32_t t = position++;
+            for (int level = 0; level < bit_depth; level++) {
+                const uint32_t idx  = (1u << level) - 1 + acc; // heap-style index
+                uint64_t &     word = owed[idx >> 6];
+                const uint64_t mask = UINT64_C(1) << (idx & 63);
 
-            int    out = (s[0] >= 0) ? 1 : 0;
-            int8_t qe  = s[0] + (int8_t)(out ? -1 : 1); // inverse autocorrelation
+                // a node of this level is visited once in every 2^level samples
+                uint32_t out;
+                if (((t >> level) & 1) == 0) {
+                    out = (h >> (31 - level)) & 1; // first visit of a pair, a random bit
+                    if (out) {
+                        word &= ~mask; // and its complement is owed
+                    } else {
+                        word |= mask;
+                    }
+                } else {
+                    out = (word & mask) ? 1 : 0; // second visit of a pair, pay what is owed
+                }
 
-            s[0] = s[1]; // step forward
-            s[1] = 0;
+                acc = acc * 2 + out;
+            }
+        } else {
+            const blue_noise_machine & m = machine();
+            for (int level = 0; level < bit_depth; level++) {
+                uint8_t & s = states[(1u << level) - 1 + acc]; // heap-style index
 
-            // error diffusion dithering using binary weight perturbation
-            s[(h >> (31 - level)) & 1 ? 0 : 1] += qe; // forward to t+1 or defer to t+2
+                const uint32_t out = m.out[s];
+                s = m.next[s][(h >> (31 - level)) & 1];
 
-            acc = acc * 2 + out;
+                acc = acc * 2 + out;
+            }
         }
         return (uint16_t)acc;
     }
@@ -755,8 +838,8 @@ struct llama_dist_rng_mt19937_numpy : llama_dist_rng {
 struct llama_dist_rng_blue : llama_dist_rng {
     blue_noise_rng bn_rng;
 
-    llama_dist_rng_blue(std::unique_ptr<llama_dist_rng> source)
-        : bn_rng(16, std::move(source)) {}
+    llama_dist_rng_blue(std::unique_ptr<llama_dist_rng> source, enum llama_rng_shaper shaper)
+        : bn_rng(shaper, 16, std::move(source)) {}
 
     bool requires_sorted() override { return true; }
 
@@ -1888,11 +1971,18 @@ static std::unique_ptr<llama_dist_rng> make_dist_rng(uint32_t seed, enum llama_r
     }
 }
 
-struct llama_sampler * llama_sampler_init_dist_rng(uint32_t seed, bool blue_noise, enum llama_rng_type rng_type) {
+struct llama_sampler * llama_sampler_init_dist_rng(uint32_t seed, enum llama_rng_type rng_type, enum llama_rng_shaper rng_shaper) {
     auto seed_cur = get_rng_seed(seed);
     auto rng = make_dist_rng(seed_cur, rng_type);
-    if (blue_noise) {
-        rng = std::make_unique<llama_dist_rng_blue>(std::move(rng));
+    switch (rng_shaper) {
+        case LLAMA_RNG_SHAPER_BLUE_3:
+        case LLAMA_RNG_SHAPER_BLUE_5:
+        case LLAMA_RNG_SHAPER_BLUE_7:
+            rng = std::make_unique<llama_dist_rng_blue>(std::move(rng), rng_shaper);
+            break;
+        case LLAMA_RNG_SHAPER_NONE:
+        default:
+            break;
     }
     auto rng_backend = rng->clone();
     return llama_sampler_init(
@@ -1912,7 +2002,7 @@ struct llama_sampler * llama_sampler_init_dist_rng(uint32_t seed, bool blue_nois
 }
 
 struct llama_sampler * llama_sampler_init_dist(uint32_t seed) {
-    return llama_sampler_init_dist_rng(seed, false, LLAMA_RNG_TYPE_MT19937);
+    return llama_sampler_init_dist_rng(seed, LLAMA_RNG_TYPE_MT19937, LLAMA_RNG_SHAPER_NONE);
 }
 
 void llama_sampler_backend_begin(llama_sampler * sampler) {

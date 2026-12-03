@@ -2005,9 +2005,22 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_sampling());
     add_opt(common_arg(
         {"--blue-noise"},
-        "use blue noise RNG for sampling instead of white noise",
+        "use blue noise for sampling instead of white noise, same as --rng-shaper blue-3",
         [](common_params & params) {
-            params.sampling.blue_noise = true;
+            params.sampling.rng_shaper = LLAMA_RNG_SHAPER_BLUE_3;
+        }
+    ).set_sampling());
+    add_opt(common_arg(
+        {"--rng-shaper"}, "{none,blue-3,blue-5,blue-7}",
+        "noise shaper for the sampling RNG (default: none)\n"
+        "- none: white noise\n"
+        "- blue-3: 16-bit blue noise, three-state random pairs, exactly stratified\n"
+        "- blue-5: 16-bit blue noise, five-state error diffusion, 60/40 bias between even and odd samples\n"
+        "- blue-7: 16-bit blue noise, seven-state error diffusion, 80/20 bias between even and odd samples",
+        [](common_params & params, const std::string & value) {
+            if (!common_rng_shaper_from_str(value, params.sampling.rng_shaper)) {
+                throw std::invalid_argument("invalid value");
+            }
         }
     ).set_sampling());
     add_opt(common_arg(

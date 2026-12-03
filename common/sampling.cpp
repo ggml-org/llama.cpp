@@ -180,13 +180,13 @@ std::string common_params_sampling::print() const {
             "\tdry_multiplier = %.3f, dry_base = %.3f, dry_allowed_length = %d, dry_penalty_last_n = %d\n"
             "\ttop_k = %d, top_p = %.3f, min_p = %.3f, xtc_probability = %.3f, xtc_threshold = %.3f, typical_p = %.3f, top_n_sigma = %.3f, temp = %.3f\n"
             "\tmirostat = %d, mirostat_lr = %.3f, mirostat_ent = %.3f, adaptive_target = %.3f, adaptive_decay = %.3f\n"
-            "\tblue_noise = %s, rng_type = %s",
+            "\trng_type = %s, rng_shaper = %s",
             penalty_last_n, penalty_repeat, penalty_freq, penalty_present,
             dry_multiplier, dry_base, dry_allowed_length, dry_penalty_last_n,
             top_k, top_p, min_p, xtc_probability, xtc_threshold, typ_p, top_n_sigma, temp,
             mirostat, mirostat_eta, mirostat_tau, adaptive_target, adaptive_decay,
-            blue_noise ? "true" : "false",
-            common_rng_type_to_str(rng_type));
+            common_rng_type_to_str(rng_type),
+            common_rng_shaper_to_str(rng_shaper));
 
     return std::string(result);
 }
@@ -414,7 +414,7 @@ struct common_sampler * common_sampler_init(
             const bool greedy = params.n_probs == 0 && !params.samplers.empty() &&
                 ((params.samplers.back() == COMMON_SAMPLER_TYPE_TEMPERATURE && params.temp == 0.0f && params.dynatemp_range == 0.0f) ||
                  (params.samplers.back() == COMMON_SAMPLER_TYPE_TOP_K && params.top_k == 1));
-            samplers.push_back(greedy ? llama_sampler_init_greedy() : llama_sampler_init_dist_rng(params.seed, params.blue_noise, params.rng_type));
+            samplers.push_back(greedy ? llama_sampler_init_greedy() : llama_sampler_init_dist_rng(params.seed, params.rng_type, params.rng_shaper));
         }
     } else if (params.mirostat == 1) {
         samplers.push_back(llama_sampler_init_temp(params.temp));
@@ -973,6 +973,31 @@ bool common_rng_type_from_str(const std::string & name, enum llama_rng_type & rn
         rng_type = LLAMA_RNG_TYPE_MT19937_FE128;
     } else if (name == "mt19937-numpy") {
         rng_type = LLAMA_RNG_TYPE_MT19937_NUMPY;
+    } else {
+        return false;
+    }
+    return true;
+}
+
+const char * common_rng_shaper_to_str(enum llama_rng_shaper rng_shaper) {
+    switch (rng_shaper) {
+        case LLAMA_RNG_SHAPER_NONE:   return "none";
+        case LLAMA_RNG_SHAPER_BLUE_3: return "blue-3";
+        case LLAMA_RNG_SHAPER_BLUE_5: return "blue-5";
+        case LLAMA_RNG_SHAPER_BLUE_7: return "blue-7";
+        default:                      return "none";
+    }
+}
+
+bool common_rng_shaper_from_str(const std::string & name, enum llama_rng_shaper & rng_shaper) {
+    if (name == "none") {
+        rng_shaper = LLAMA_RNG_SHAPER_NONE;
+    } else if (name == "blue-3") {
+        rng_shaper = LLAMA_RNG_SHAPER_BLUE_3;
+    } else if (name == "blue-5") {
+        rng_shaper = LLAMA_RNG_SHAPER_BLUE_5;
+    } else if (name == "blue-7") {
+        rng_shaper = LLAMA_RNG_SHAPER_BLUE_7;
     } else {
         return false;
     }
