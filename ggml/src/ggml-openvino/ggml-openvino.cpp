@@ -222,20 +222,16 @@ class spill_resident_limiter {
     std::thread thread_;
 };
 
-// GGML_OPENVINO_SPILL_RESIDENT as bytes for one buffer: "<N>%" of the buffer size, or "<N>" MiB per buffer (checked at
-// startup). 0 (no limit) when the variable is unset, 0, or at least the buffer size; otherwise at least 1 MiB.
+// GGML_OPENVINO_SPILL_RESIDENT as bytes for one buffer: a fraction of its size, from 0 to 1 (checked at startup), and
+// at least 1 MiB. 0 (no limit) when the variable is unset, 0 or 1, or when the budget is not smaller than the buffer.
 static size_t ggml_openvino_spill_resident_budget(size_t buffer_size) {
     const char * v = ggml_openvino_getenv_str("GGML_OPENVINO_SPILL_RESIDENT");
-    if (v == nullptr) {
+    const double fraction = v != nullptr ? std::strtod(v, nullptr) : 0;
+    if (!(fraction > 0)) {
         return 0;
     }
-    char * end = nullptr;
-    const double x = std::strtod(v, &end);
-    const double bytes = *end == '%' ? buffer_size * x / 100.0 : x * 1024 * 1024;
-    if (bytes <= 0 || bytes >= double(buffer_size)) {
-        return 0;
-    }
-    return std::max<size_t>(static_cast<size_t>(bytes), 1024 * 1024);  // a tiny value still sets a limit
+    const size_t bytes = std::max<size_t>(static_cast<size_t>(buffer_size * fraction), 1024 * 1024);
+    return bytes < buffer_size ? bytes : 0;
 }
 #endif
 

@@ -129,7 +129,7 @@ constexpr env_var env_vars[] = {
     {"GGML_OPENVINO_DEVICE", env_type::STR},
     {"GGML_OPENVINO_CACHE_DIR", env_type::STR},
     {"GGML_OPENVINO_SPILL_DIR", env_type::STR},
-    {"GGML_OPENVINO_SPILL_RESIDENT", env_type::STR},
+    {"GGML_OPENVINO_SPILL_RESIDENT", env_type::FLOAT},
     {"GGML_OPENVINO_DEBUG_NODE", env_type::STR},
     {"GGML_OPENVINO_COMPILED_MODEL_CACHE_DIR", env_type::STR},
     {"GGML_OPENVINO_NPU_COMPILE_CONFIG", env_type::STR},
@@ -243,14 +243,6 @@ std::string checked_env_value(const env_var & var, const char * value) {
     int number = 0;
     switch (var.type) {
     case env_type::STR:
-        if (std::strcmp(var.name, "GGML_OPENVINO_SPILL_RESIDENT") == 0) {
-            char * end = nullptr;
-            const double size = std::strtod(value, &end);
-            if (end == value || !(size >= 0) || !trim_spaces(*end == '%' ? end + 1 : end).empty()) {
-                GGML_ABORT("ggml-openvino: %s=%s is not valid, use a percent of the weights (10%%) or MiB (2048)",
-                           var.name, value);
-            }
-        }
         break;
     case env_type::ENUM: {
         const std::string wanted = trim_spaces(value);
@@ -280,9 +272,13 @@ std::string checked_env_value(const env_var & var, const char * value) {
         return std::to_string(number);
     case env_type::FLOAT: {
         char * end = nullptr;
-        (void) std::strtof(value, &end);
+        const float number = std::strtof(value, &end);
         if (end == value || !trim_spaces(end).empty()) {
             GGML_ABORT("ggml-openvino: %s=%s is not valid, use a number", var.name, value);
+        }
+        if (std::strcmp(var.name, "GGML_OPENVINO_SPILL_RESIDENT") == 0 && !(number >= 0 && number <= 1)) {
+            GGML_ABORT("ggml-openvino: %s=%s is not valid, use a fraction of the weights from 0 to 1 (0.1)", var.name,
+                       value);
         }
         break;
     }

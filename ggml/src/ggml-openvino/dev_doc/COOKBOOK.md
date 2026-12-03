@@ -615,9 +615,9 @@ With the default settings, the GPU and CPU plugins keep their own copy of the we
 # Use a directory on a local disk (not tmpfs) with free space of about the model size. Can lower prompt speed.
 export GGML_OPENVINO_SPILL_DIR=$HOME/ov_spill
 mkdir -p $GGML_OPENVINO_SPILL_DIR
-# Linux: while the model loads and compiles, keep at most 10% of the spilled weights in RAM, also when RAM is free (or MiB: 2048).
+# Linux: while the model loads and compiles, keep at most 10% of the spilled weights in RAM, also when RAM is free.
 # The first token can come later, while the weights are written to disk.
-export GGML_OPENVINO_SPILL_RESIDENT=10%
+export GGML_OPENVINO_SPILL_RESIDENT=0.1
 
 # GPU: nothing to set. The backend already releases its host copy of the weights after compilation
 # (GGML_OPENVINO_RELEASE_WEIGHTS=1, the default).
