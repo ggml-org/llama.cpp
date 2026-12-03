@@ -3379,7 +3379,7 @@ static bool ggml_metal_op_flash_attn_ext_use_tensor(const ggml_tensor * op, bool
     // large heads use fewer queries per threadgroup, so that the queries fit in threadgroup memory
     const int64_t nqptg = dk >= 512 ? OP_FLASH_ATTN_EXT_TENSOR_NQPSG_LARGE : OP_FLASH_ATTN_EXT_TENSOR_NQPSG;
 
-    // few heads and small batches do not fill the GPU - the half8x8 kernel is faster there
+    // few heads and small batches do not fill the GPU - the 8x8 simdgroup kernel is faster there
     // TODO: tune per device
     if (((ne01 + nqptg - 1)/nqptg)*ne02*ne03*dk < 8192) {
         return false;
@@ -3928,7 +3928,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
     }
 
     // with kv_rows, gather the cache rows referenced by the lists into contiguous buffers
-    // the attention then runs as a standard dense op over the gathered rows (tensor or half8x8 kernel)
+    // the attention then runs as a standard dense op over the gathered rows (tensor or 8x8 simdgroup kernel)
     if (rows_gather) {
         assert(ggml_metal_op_flash_attn_ext_extra_rows(op) != 0);
 
@@ -4090,7 +4090,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
 
         ggml_metal_encoder_dispatch_threadgroups(enc, (ne01 + nqptg - 1)/nqptg, ne02, ne03, 32, nsg, 1);
     } else if (!use_sparse && !ggml_metal_op_flash_attn_ext_use_vec(op)) {
-        // half8x8 kernel
+        // 8x8 simdgroup kernel
         const int nqptg = OP_FLASH_ATTN_EXT_NQPSG; // queries per threadgroup
         const int ncpsg = OP_FLASH_ATTN_EXT_NCPSG; // cache values per simdgroup
 
@@ -4248,7 +4248,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
 
         ggml_metal_encoder_dispatch_threadgroups(enc, (ne01 + nqptg - 1)/nqptg, ne02, ne03, 32, nsg, 1);
     } else {
-        // half4x4 kernel
+        // vec kernel
         // sparse: the index lists are per query row, so a threadgroup can share KV with Q == 1 only
         auto cfg = use_sparse
                 ? ggml_metal_tuning::fa_vec_baseline_cfg((int) ne00, (int) ne20)
