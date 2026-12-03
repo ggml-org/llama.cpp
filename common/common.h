@@ -1147,7 +1147,6 @@ struct common_batch {
     common_batch(struct llama_context * ctx);
 
     llama_batch_ext * get() { return get_sub_batch(0, size()); }
-    llama_batch_ext * get(uint32_t n_live);
 
     // render entries [off, off + n) into batch, the result is overwritten by the next call
     llama_batch_ext * get_sub_batch(int32_t off, int32_t n);

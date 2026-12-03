@@ -1588,7 +1588,6 @@ void llm_graph_result::reset() {
     t_embd        = nullptr;
     t_embd_pooled = nullptr;
     t_h_nextn     = nullptr;
-    t_inp_live    = nullptr;
 
     t_layer_inp.resize(LLAMA_MAX_LAYERS + 1);
     std::fill(t_layer_inp.begin(), t_layer_inp.end(), nullptr);
@@ -1627,11 +1626,6 @@ void llm_graph_result::reset() {
 void llm_graph_result::set_inputs(const llama_ubatch * ubatch) {
     for (auto & input : inputs) {
         input->set_input(ubatch);
-    }
-
-    if (t_inp_live) {
-        const int32_t count = ubatch->n_live;
-        ggml_backend_tensor_set(t_inp_live, &count, 0, sizeof(count));
     }
 }
 
@@ -1941,25 +1935,6 @@ llm_graph_amax_src1 llm_graph_context::build_amax_src1_f16(
     return result;
 }
 
-ggml_tensor * llm_graph_context::build_live_prefix(ggml_backend_dev_t dev) const {
-    const auto reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
-    if (!reg || std::strcmp(ggml_backend_reg_name(reg), "CUDA") != 0) {
-        return nullptr;
-    }
-
-    auto & inp = res->t_inp_live;
-    for (int i = 0; !inp && i < ggml_backend_sched_get_n_backends(sched); ++i) {
-        const auto backend = ggml_backend_sched_get_backend(sched, i);
-        if (ggml_backend_get_device(backend) == dev) {
-            inp = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 1);
-            ggml_set_name(inp, "ans_mmq_live_rows");
-            ggml_set_input(inp);
-            ggml_backend_sched_set_tensor_backend(sched, inp, backend);
-        }
-    }
-    return inp;
-}
-
 ggml_tensor * llm_graph_context::build_lora_mm_id(
           ggml_tensor * w,   // ggml_tensor * as
           ggml_tensor * cur, // ggml_tensor * b
@@ -1978,12 +1953,6 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
             x_s ? (cached ? moe_cache->get_scales(w, LLAMA_MOE_CACHE_SCALE_INPUT)  : x_s) : nullptr);
 
     if (w->type == GGML_TYPE_NVFP4) {
-        if (ubatch.n_live > 0 && n_outputs == ubatch.n_tokens &&
-                ubatch.n_tokens >= 2 && ubatch.n_tokens <= 16 &&
-                !slots && cur_mm->ne[2] == ubatch.n_tokens && w->buffer) {
-            auto * dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(w->buffer));
-            res->src[5] = build_live_prefix(dev);
-        }
         ggml_prec_set_acc(res, GGML_PREC_BF16);
     }
 

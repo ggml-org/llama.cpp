@@ -157,7 +157,6 @@ static llama_ubatch dsv4_build_raw_write_ubatch(const llama_ubatch & ubatch) {
         /*.n_seqs       =*/ ubatch.n_seqs_unq,
         /*.n_seqs_unq   =*/ ubatch.n_seqs_unq,
         /*.n_pos        =*/ ubatch.n_pos,
-        /*.n_live       =*/ 0,
         /*.token        =*/ data->token.empty() ? nullptr : data->token.data(),
         /*.embd         =*/ nullptr,
         /*.embd_state   =*/ nullptr,

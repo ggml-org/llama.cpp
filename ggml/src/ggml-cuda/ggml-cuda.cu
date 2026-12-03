@@ -2328,14 +2328,6 @@ static bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int c
     return true;
 }
 
-const int32_t * ggml_get_live_rows(const ggml_tensor * node) {
-    const ggml_tensor * live = node->src[5];
-    if (!live) {
-        return nullptr;
-    }
-    return static_cast<const int32_t *>(live->data);
-}
-
 // returns true if a scaled matmul applied its weight scale in-kernel (mmvq/mmq epilogue fold)
 static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];

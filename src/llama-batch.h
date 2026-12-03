@@ -43,7 +43,6 @@ struct llama_ubatch {
     uint32_t n_seqs;       // sequence sets in the ubatch
     uint32_t n_seqs_unq;   // unique sequence ids in the ubatch
     uint32_t n_pos;        // number of position inputs for each token/embedding
-    uint32_t n_live = 0;   // explicit live prefix length, 0 means ordinary batch
 
     // seq_id_unq: unique sequence ids in the ubatch
     // seq_idx:    indices of the unique sequence ids in the ubatch in [0, n_seqs_unq)
@@ -113,8 +112,6 @@ struct llama_batch_ext {
     // actual embd row width of this batch, set by the first set_token_embd()
     // must be either n_embd_inp or n_embd_inp_enc; encode/decode verify it against the graph input
     size_t n_embd = 0;
-
-    uint32_t n_live = 0; // explicit live prefix length, 0 means ordinary batch
 
     struct token {
         llama_token  id = LLAMA_TOKEN_NULL;
@@ -232,7 +229,6 @@ private:
     uint32_t n_embd_state;
     uint32_t n_seq_max;
     uint32_t n_outputs;
-    uint32_t n_live = 0;
 
     std::vector<llama_token>    token_vec;    // owned token IDs built from llama_batch_ext
     std::vector<float>          embd_vec;     // owned embeddings built from llama_batch_ext

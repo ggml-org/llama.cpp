@@ -42,8 +42,6 @@ LLAMA_API struct ggml_cgraph * llama_graph_reserve(
         uint32_t n_seqs,
         uint32_t n_outputs);
 
-LLAMA_API void llama_batch_ext_set_n_live(struct llama_batch_ext * batch, uint32_t n_live);
-
 // Get the default ggml_type for a given ftype.
 LLAMA_API ggml_type llama_ftype_get_default_type(llama_ftype ftype);
 

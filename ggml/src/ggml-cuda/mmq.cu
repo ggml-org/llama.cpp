@@ -161,49 +161,12 @@ static int ggml_cuda_mmq_get_J_best(
     return J_best;
 }
 
-
-#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-// The stock planner emits an increasing token ordinal within each expert's columns.
-// Keep its tile coordinates, K splits, route IDs, and quantized activations intact.
-static __global__ void clip_nvfp4_dead_routes(
-        const int32_t * live_rows, const int32_t * ids_dst, ggml_cuda_mm_id_tile_spec * tile_spec,
-        float4 * dst, const int ntiles, const int physical, const int experts_per_token,
-        const int64_t vectors_per_token) {
-    const int active = *live_rows;
-    if (active <= 0 || active >= physical) {
-        return;
-    }
-    const int thread = blockIdx.x*blockDim.x + threadIdx.x;
-    const int threads = blockDim.x*gridDim.x;
-    const int first_dead_route = active*experts_per_token;
-    for (int tile = thread; tile < ntiles; tile += threads) {
-        const int low = tile_spec[tile].col_low;
-        int high = tile_spec[tile].col_high;
-        const int original_high = high;
-        while (high > low && ids_dst[high - 1] >= first_dead_route) {
-            --high;
-        }
-        if (high != original_high) {
-            tile_spec[tile].col_high = high;
-        }
-    }
-    for (int64_t i = active*vectors_per_token + thread; i < physical*vectors_per_token; i += threads) {
-        dst[i] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    }
-}
-#endif
-
 void ggml_cuda_mul_mat_q(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
         const ggml_cuda_mm_fusion_args_host * fusion) {
     GGML_ASSERT(        src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16);
     GGML_ASSERT(        dst->type  == GGML_TYPE_F32);
     GGML_ASSERT(!ids || ids->type  == GGML_TYPE_I32); // Optional, used for batched GGML_MUL_MAT_ID.
-
-    const int32_t * live_rows = fusion ? fusion->live_rows : nullptr;
-    if (dst->op == GGML_OP_MUL_MAT_ID) {
-        live_rows = ggml_get_live_rows(dst);
-    }
 
     // Fused gate/up/GLU: src0 is the up weight, dst the GLU output.
     // Fused scale (no gate): dst is the MUL_MAT whose attached weight scale is applied.
@@ -415,19 +378,6 @@ void ggml_cuda_mul_mat_q(
     const int64_t s12 = use_native_fp4 ? ne11 * ne10_padded * sizeof(block_fp4_mmq) / (QK_FP4_MMQ * sizeof(int)) :
                                          ne11 * ne10_padded * sizeof(block_q8_1) / (QK8_1 * sizeof(int));
     const int64_t s13 = ne12*s12;
-
-#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-    if (live_rows && src0->type == GGML_TYPE_NVFP4 && use_native_fp4 &&
-            !fallback && ne12 >= 2 && ne12 <= 16 && ne2 == ne12 && ne0 == ne01 && ne3 == 1 &&
-            ggml_is_contiguous(dst) && (ne0*n_expert_used) % 4 == 0 &&
-            reinterpret_cast<uintptr_t>(dst_d) % alignof(float4) == 0) {
-        clip_nvfp4_dead_routes<<<128, 256, 0, stream>>>(live_rows, ids_dst.get(), tile_spec.get(),
-                reinterpret_cast<float4 *>(dst_d), ntj, int(ne12), int(n_expert_used), ne0*n_expert_used/4);
-        CUDA_CHECK(cudaGetLastError());
-    }
-#else
-    GGML_UNUSED(live_rows);
-#endif
 
     // Note that ne02 is used instead of ne12 because the number of y channels determines the z dimension of the CUDA grid.
     const mmq_args args = {

@@ -2287,12 +2287,6 @@ int32_t common_batch::add_embd_row(int32_t row, const llama_pos * pos, llama_seq
     return size() - 1;
 }
 
-llama_batch_ext * common_batch::get(uint32_t n_live) {
-    auto * res = get();
-    llama_batch_ext_set_n_live(res, n_live);
-    return res;
-}
-
 llama_batch_ext * common_batch::get_sub_batch(int32_t off, int32_t n) {
     GGML_ASSERT(batch && "common_batch was not initialized with a context");
     GGML_ASSERT(off >= 0 && n >= 0 && off + n <= size());

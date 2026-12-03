@@ -4637,34 +4637,6 @@ private:
         return true;
     }
 
-    uint32_t ans_verifier_live_rows() const {
-        const auto & sp = params_base.speculative;
-        if (!spec || !sp.has_ans() || batch.view.size() != batch.size()) {
-            return 0;
-        }
-
-        const auto & slot = *batch.slot_batched;
-        const int32_t n_live = (int32_t) slot.spec_i_batch.size();
-        if (n_live < 2 || n_live + slot.spec_dead_rows != batch.size() ||
-                slot.spec_is_replay || slot.task->params.sampling.temp != 0.0f) {
-            return 0;
-        }
-
-        // A KV cache retry can keep the full view after dropping its padding.
-        const auto & dp = common_speculative_get_draft_params(spec.get(), slot.id);
-        const int32_t draft_limit = std::min(dp.n_max, (int32_t) (sp.ans_cycle_times.size() - 1));
-        if (batch.size() - 1 != draft_limit) {
-            return 0;
-        }
-
-        const bool needs_full_rows = slot.need_embd() || params_base.cb_eval ||
-            params_base.sampling.backend_sampling || slot.task->params.sampling.backend_sampling;
-        if (needs_full_rows) {
-            return 0;
-        }
-        return n_live;
-    }
-
     // returns true = success ; false = retry with smaller batch size
     // throw std::runtime_error on fatal error
     bool decode(int32_t & n_batch, int32_t off) {
@@ -4698,13 +4670,11 @@ private:
             has_output |= batch.tokens[i].output;
         }
 
-        const uint32_t live_rows = ans_verifier_live_rows();
-
         // yield to the queue, so we can still handle metrics tasks while decoding
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
         queue_tasks.yield_to_queue([&]() {
-            ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get(live_rows));
+            ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
             if (ret == 0 && has_output) {
                 llama_synchronize(ctx_tgt);
             }
