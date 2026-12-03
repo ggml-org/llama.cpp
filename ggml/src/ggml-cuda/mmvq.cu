@@ -115,7 +115,9 @@ static constexpr __device__ mmvq_parameter_table_id get_device_table_id() {
     return MMVQ_PARAMETERS_GCN;
 #elif __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA && __CUDA_ARCH__ < GGML_CUDA_CC_AMPERE
     return MMVQ_PARAMETERS_TURING;
-#elif __CUDA_ARCH__ == GGML_CUDA_CC_GB10
+// GB10 (sm_121) and consumer Blackwell (sm_120, RTX 50xx) share the same SM generation, so the
+// single-token nwarps tuning measured on GB10 applies to RTX 50xx as well.
+#elif __CUDA_ARCH__ == GGML_CUDA_CC_GB10 || __CUDA_ARCH__ == GGML_CUDA_CC_BLACKWELL
     return MMVQ_PARAMETERS_GB10;
 #elif __CUDA_ARCH__ == GGML_CUDA_CC_ORIN
     return MMVQ_PARAMETERS_ORIN;
@@ -145,7 +147,10 @@ static __host__ mmvq_parameter_table_id get_device_table_id(int cc) {
     if (GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_VOLTA && ggml_cuda_highest_compiled_arch(cc) < GGML_CUDA_CC_AMPERE) {
         return MMVQ_PARAMETERS_TURING;
     }
-    if (GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) == GGML_CUDA_CC_GB10) {
+    // GB10 (sm_121) and consumer Blackwell (sm_120, RTX 50xx) share the same SM generation, so the
+    // single-token nwarps tuning measured on GB10 applies to RTX 50xx as well.
+    if (GGML_CUDA_CC_IS_NVIDIA(cc) && (ggml_cuda_highest_compiled_arch(cc) == GGML_CUDA_CC_GB10 ||
+                                       ggml_cuda_highest_compiled_arch(cc) == GGML_CUDA_CC_BLACKWELL)) {
         return MMVQ_PARAMETERS_GB10;
     }
     if (GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) == GGML_CUDA_CC_ORIN) {
