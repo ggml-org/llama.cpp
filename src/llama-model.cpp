@@ -2878,7 +2878,7 @@ void llama_model::mtp_draft_head_init(const std::vector<ggml_backend_ptr> & back
         ignore("no allocated LM head");
         return;
     }
-    if (output_s != nullptr || output_in_s != nullptr || output_b != nullptr) {
+    if (w_scales.get(output) != nullptr || w_scales.input_scale.count(output) != 0 || output_b != nullptr) {
         ignore("the LM head has a scale or bias");
         return;
     }
