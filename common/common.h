@@ -1135,6 +1135,7 @@ struct common_batch {
     llama_batch_ext_ptr batch;
 
     int32_t n_pos = 1; // positions per embedding entry, GGML_MROPE_SECTIONS for MROPE/IMROPE
+    int32_t n_live = -1; // live prefix length; -1 means ordinary batch
 
     common_batch() = default;
     common_batch(struct llama_context * ctx);

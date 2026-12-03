@@ -133,6 +133,15 @@ static llm_attn_mask build_attn_inp_attn_mask(
 
 // impl
 
+void llm_graph_input_live_rows::set_input(const llama_ubatch * ubatch) {
+    ggml_backend_tensor_set(live_rows, &ubatch->n_live, 0, sizeof(ubatch->n_live));
+}
+
+bool llm_graph_input_live_rows::can_reuse(const llm_graph_params & params) {
+    GGML_UNUSED(params);
+    return true;
+}
+
 void llm_graph_input_embd::set_input(const llama_ubatch * ubatch) {
     if (ubatch->token) {
         const int64_t n_tokens = ubatch->n_tokens;
@@ -2961,6 +2970,22 @@ ggml_tensor * llm_graph_context::build_inp_embd_state(llm_graph_input_embd_h * i
     ggml_set_name(h, "mtp_h_input");
 
     return h;
+}
+
+ggml_tensor * llm_graph_context::build_inp_live_rows() const {
+    auto inp = std::make_unique<llm_graph_input_live_rows>();
+
+    auto & cur = inp->live_rows;
+    cur = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 1);
+    ggml_set_input(cur);
+    ggml_set_name(cur, "inp_live_rows");
+    ggml_backend_sched_set_tensor_backend(sched, cur, ggml_backend_sched_get_backend(sched, 0));
+
+    // Allocate the input even when no operation consumes it.
+    ggml_build_forward_expand(gf, cur);
+    res->add_input(std::move(inp));
+
+    return cur;
 }
 
 ggml_tensor * llm_graph_context::build_inp_pos() const {

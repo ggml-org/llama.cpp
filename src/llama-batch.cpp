@@ -39,6 +39,7 @@ bool llama_batch_allocr::init(
     const int32_t n_tok = (int32_t) batch_inp.tokens.size();
 
     GGML_ASSERT(n_tok > 0);
+    n_live = batch_inp.n_live;
 
     if ((uint32_t) n_seq_max > LLAMA_MAX_SEQ) {
         LLAMA_LOG_ERROR("%s: n_seq_max = %d > %d\n", __func__, n_seq_max, LLAMA_MAX_SEQ);
@@ -345,6 +346,7 @@ bool llama_batch_allocr::init(
             /*.n_seqs       =*/ (uint32_t) batch.n_tokens,
             /*.n_seqs_unq   =*/ (uint32_t) this->seq_id_unq.size(),
             /*.n_pos        =*/ n_pos_per_embd,
+            /*.n_live       =*/ n_live,
             /*.token        =*/ batch.token,
             /*.embd         =*/ batch.embd,
             /*.embd_state   =*/ state_vec.empty() ? nullptr : state_vec.data(),
@@ -571,6 +573,7 @@ llama_ubatch llama_batch_allocr::ubatch_reserve(uint32_t n_seq_tokens, uint32_t 
         /*.n_seqs       =*/ n_seqs,
         /*.n_seqs_unq   =*/ n_seqs,
         /*.n_pos        =*/ n_pos_per_embd,
+        /*.n_live       =*/ -1,
 
         /*.token        =*/ udata->token.data(),
         /*.embd         =*/ nullptr,
@@ -877,6 +880,7 @@ llama_ubatch llama_batch_allocr::split_seq(uint32_t n_ubatch) {
 
 void llama_batch_allocr::clear() {
     n_outputs = 0;
+    n_live = -1;
 
     batch = {};
 
@@ -914,6 +918,16 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
     const uint32_t n_tokens = idxs.size();
 
     assert(n_tokens%n_seqs == 0);
+
+    int32_t n_live_ubatch = -1;
+    if (n_live >= 0) {
+        n_live_ubatch = 0;
+        for (const int32_t idx : idxs) {
+            if (idx < n_live) {
+                ++n_live_ubatch;
+            }
+        }
+    }
 
     auto udata = std::make_shared<llama_ubatch::data_t>();
 
@@ -1028,6 +1042,7 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
         /*.n_seqs       =*/ n_seqs,
         /*.n_seqs_unq   =*/ (uint32_t) udata->seq_id_unq.size(),
         /*.n_pos        =*/ n_pos_per_embd,
+        /*.n_live       =*/ n_live_ubatch,
 
         /*.token        =*/ use_token ? udata->token.data() : nullptr,
         /*.embd         =*/ use_embd  ? udata->embd.data()  : nullptr,
@@ -1262,6 +1277,7 @@ void llama_batch_ext::clear() {
     embd  .clear();
     state .clear();
     n_embd = 0;
+    n_live = -1;
 }
 
 int32_t llama_batch_ext::add_token(llama_seq_id seq_id) {
@@ -1466,6 +1482,10 @@ void llama_batch_ext_free(llama_batch_ext * batch) {
 
 void llama_batch_ext_clear(llama_batch_ext * batch) {
     batch->clear();
+}
+
+void llama_batch_ext_set_n_live(llama_batch_ext * batch, int32_t n_live) {
+    batch->n_live = n_live;
 }
 
 int32_t llama_batch_ext_add(llama_batch_ext * batch, llama_seq_id seq_id) {

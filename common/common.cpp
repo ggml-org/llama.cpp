@@ -2211,6 +2211,7 @@ common_batch::common_batch(llama_context * ctx) : batch(llama_batch_ext_init(ctx
 
 void common_batch::clear() {
     tokens.clear();
+    n_live = -1;
 }
 
 int32_t common_batch::add(llama_token id, llama_pos pos, llama_seq_id seq_id, bool output) {
@@ -2290,9 +2291,13 @@ int32_t common_batch::add_embd_row(int32_t row, const llama_pos * pos, llama_seq
 llama_batch_ext * common_batch::get_sub_batch(int32_t off, int32_t n) {
     GGML_ASSERT(batch && "common_batch was not initialized with a context");
     GGML_ASSERT(off >= 0 && n >= 0 && off + n <= size());
+    GGML_ASSERT(n_live >= -1 && n_live <= size());
 
     llama_batch_ext * res = batch.get();
     llama_batch_ext_clear(res);
+
+    const int32_t n_live_sub = n_live < 0 ? -1 : std::clamp(n_live - off, 0, n);
+    llama_batch_ext_set_n_live(res, n_live_sub);
 
     for (int32_t i = off; i < off + n; ++i) {
         const token & t = tokens[i];

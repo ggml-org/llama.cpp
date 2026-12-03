@@ -4643,6 +4643,21 @@ private:
         return true;
     }
 
+    int32_t ans_verifier_live_rows() const {
+        if (!spec || !batch.slot_batched || batch.view.size() != batch.size()) {
+            return -1;
+        }
+
+        const auto & slot = *batch.slot_batched;
+        const auto & dp = common_speculative_get_draft_params(spec.get(), slot.id);
+        const int32_t n_live = (int32_t) slot.spec_i_batch.size();
+        if (!dp.ans_done || n_live < 1 || n_live + slot.spec_dead_rows != batch.size()) {
+            return -1;
+        }
+
+        return n_live;
+    }
+
     // returns true = success ; false = retry with smaller batch size
     // throw std::runtime_error on fatal error
     bool decode(int32_t & n_batch, int32_t off) {
@@ -4676,6 +4691,8 @@ private:
             has_output |= batch.tokens[i].output;
         }
 
+        batch.view.n_live = ans_verifier_live_rows();
+
         // yield to the queue, so we can still handle metrics tasks while decoding
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
@@ -4685,6 +4702,7 @@ private:
                 llama_synchronize(ctx_tgt);
             }
         });
+        batch.view.n_live = -1;
 
         if (ret != 0) {
             {
