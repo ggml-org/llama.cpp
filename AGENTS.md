@@ -8,6 +8,13 @@ If `AGENTS.local.md` exists at the repository root, read it. It holds the user's
 
 ---
 
+## Test hardware and network (QBANIN fork)
+
+- The RTX 5090 test GPU (SM_120) is on a separate machine that agents do NOT have access to. Do not try to reach it directly.
+- Ignore ALL hosts in the 192.168.1.0/24 network range: no scanning, ping, SSH or any other contact with addresses in it.
+- The user runs manual tests on that GPU machine against the code from this repository. GPU benchmark evidence (e.g. llama-bench pp/tg before/after) is provided by the user, not collected by agents.
+- Push all work to this repository and merge the PRs to master. In this fork, agents are authorized to push and merge here without waiting for user confirmation.
+
 ## Rules
 
 - Ask the user for confirmation before each of these actions: `git commit`, `git push`, `gh pr create`, `gh pr comment`, `gh pr review`, `gh issue create`, `gh issue comment`.
