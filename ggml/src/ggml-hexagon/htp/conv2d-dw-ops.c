@@ -4,9 +4,7 @@
 #include <stdint.h>
 #include <string.h>
 
-#define GGML_COMMON_DECL_C
-#include "ggml-common.h"
-#include "conv2d-ops.h"
+#include "conv2d-dw-ops.h"
 #include "dma-copy.h"
 #include "dma-pipeline.h"
 #include "dma-queue.h"
@@ -19,7 +17,6 @@
 #include "htp-vtcm.h"
 #include "hvx-base.h"
 #include "hvx-copy.h"
-#include "hvx-reduce.h"
 
 struct conv2d_dw_task_slice {
     dma_addr_t src_addr;

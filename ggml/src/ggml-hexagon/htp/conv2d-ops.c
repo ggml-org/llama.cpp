@@ -5,7 +5,6 @@
 #define GGML_COMMON_DECL_C
 #include "ggml-common.h"
 #include "conv2d-ops.h"
-#include "dma-copy.h"
 #include "dma-queue.h"
 #include "hex-common.h"
 #include "hex-fastdiv.h"
