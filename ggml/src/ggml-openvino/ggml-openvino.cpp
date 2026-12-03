@@ -35,6 +35,10 @@
 #include <openvino/runtime/intel_npu/level_zero/level_zero.hpp>
 #include <openvino/runtime/properties.hpp>
 #include <openvino/runtime/tensor.hpp>
+#ifdef GGML_OPENVINO_HAS_EVICT_HINT  // set by CMakeLists.txt when the declaration below matches the library
+#    include "ggml-openvino/openvino/aligned_buffer.hpp"
+#    include <set>
+#endif
 #include <string>
 #include <system_error>
 #include <thread>
@@ -384,6 +388,10 @@ struct ggml_backend_openvino_buffer_context {
     size_t spill_budget = 0;
     // source mappings already evicted once under the budget
     std::vector<uintptr_t> evicted_sources;
+#ifdef GGML_OPENVINO_HAS_EVICT_HINT
+    // the buffer as the source of its weight Constants, see ggml_openvino_make_evictable()
+    std::shared_ptr<ov::AlignedBuffer> weight_source;
+#endif
 
     // One counter for both constructors: the id is part of the weight identity in the graph key, so a host-pointer
     // buffer and an allocated buffer must never share one.
@@ -619,6 +627,8 @@ struct ov_weight_buffer {
     std::vector<ov_weight_write> writes;
     bool restorable = true;
     bool released = false;
+    // only the ranges of uploaded constants were dropped (released during compilation), the rest is resident
+    bool partly_released = false;
 };
 
 struct ov_weight_buffer_registry {
@@ -703,6 +713,7 @@ bool ov_restore_weight_buffers(ov_weight_buffer_registry & reg) {
             total += w.size;
         }
         b.released = false;
+        b.partly_released = false;
     }
     close_files();
     if (total > 0) {
@@ -789,7 +800,7 @@ void ggml_openvino_release_weight_buffers() {
     const size_t page = (size_t) sysconf(_SC_PAGESIZE);
 #    endif
     for (auto & b : reg.buffers) {
-        if (b.released || !b.restorable) {
+        if ((b.released && !b.partly_released) || !b.restorable) {
             continue;
         }
 #    ifdef _WIN32
@@ -818,6 +829,7 @@ void ggml_openvino_release_weight_buffers() {
                 if (dropped) {
                     total += aligned_len;
                     b.released = true;
+                    b.partly_released = false;
                     count++;
                 }
             }
@@ -829,6 +841,121 @@ void ggml_openvino_release_weight_buffers() {
                       count);
     }
 }
+
+#ifdef GGML_OPENVINO_HAS_EVICT_HINT
+// The GPU plugin has uploaded a constant that lives in the weight buffer at |base|: drop the pages that hold only this
+// constant, and mark the buffer released so that it is written again from the model file before the next compile
+// (OpenVINO does not ask for evicted data back before reading it). Buffers that cannot be written again, or whose
+// weights are read at run time, are kept.
+static void ggml_openvino_evict_weight_range(void * base, char * first, size_t size) {
+    auto & reg = ov_weight_registry();
+    std::lock_guard<std::mutex> lock(reg.mutex);
+    if (reg.keep) {
+        return;
+    }
+    auto it = std::find_if(reg.buffers.begin(), reg.buffers.end(),
+                           [base](const ov_weight_buffer & b) { return b.data == base; });
+    if (it == reg.buffers.end() || !it->restorable) {
+        return;
+    }
+    const uintptr_t page = (uintptr_t) sysconf(_SC_PAGESIZE);
+    const uintptr_t lo = ((uintptr_t) first + page - 1) & ~(page - 1);
+    const uintptr_t hi = ((uintptr_t) first + size) & ~(page - 1);
+    if (hi <= lo) {
+        return;
+    }
+    if (!it->released) {
+        it->partly_released = true;
+    }
+    it->released = true;
+    madvise(reinterpret_cast<void *>(lo), hi - lo, MADV_DONTNEED);
+}
+
+namespace {
+// The address range of a weight buffer, as the source buffer of the views below. It does not own the memory.
+class ggml_openvino_weight_source final : public ov::AlignedBuffer {
+  public:
+    ggml_openvino_weight_source(void * data, size_t size) {
+        m_aligned_buffer = static_cast<decltype(m_aligned_buffer)>(data);  // char * in 2026.5, std::byte * in 2027.0
+        m_byte_size = size;
+    }
+    ~ggml_openvino_weight_source() override { m_aligned_buffer = nullptr; }
+};
+
+// The data of one weight Constant. OpenVINO forwards the evict hint (the GPU plugin gives it after uploading a
+// constant) only to buffers with a descriptor.
+class ggml_openvino_weight_view final : public ov::AlignedBuffer {
+  public:
+    ggml_openvino_weight_view(const std::shared_ptr<ov::AlignedBuffer> & source, void * data, size_t size) :
+        source_(source) {
+        m_aligned_buffer = static_cast<decltype(m_aligned_buffer)>(data);  // char * in 2026.5, std::byte * in 2027.0
+        m_byte_size = size;
+        const auto * base = static_cast<const char *>(source->get_ptr());
+        descriptor_ = ov::create_base_descriptor(reinterpret_cast<uintptr_t>(base),
+                                                 static_cast<size_t>(static_cast<char *>(data) - base), source);
+    }
+    ~ggml_openvino_weight_view() override { m_aligned_buffer = nullptr; }
+
+    std::shared_ptr<ov::IBufferDescriptor> get_descriptor() const override { return descriptor_; }
+
+    void hint_evict() noexcept override {
+        if (!evicted_.exchange(true)) {  // the hint can come once per use of the constant
+            ggml_openvino_evict_weight_range(source_->get_ptr(), reinterpret_cast<char *>(m_aligned_buffer),
+                                             m_byte_size);
+        }
+    }
+
+  private:
+    std::shared_ptr<ov::AlignedBuffer> source_;
+    std::shared_ptr<ov::IBufferDescriptor> descriptor_;
+    std::atomic<bool> evicted_{false};
+};
+}  // namespace
+
+// Rebuilds the Constants of a weight subgraph that point into the weight buffer as views of |source|.
+static std::shared_ptr<ov::Node> ggml_openvino_make_evictable(const std::shared_ptr<ov::Node> & root,
+                                                             const std::shared_ptr<ov::AlignedBuffer> & source) {
+    const auto * lo = static_cast<const char *>(source->get_ptr());
+    const auto * hi = lo + source->size();
+    auto rewrap = [&](const std::shared_ptr<ov::op::v0::Constant> & c) -> std::shared_ptr<ov::op::v0::Constant> {
+        const auto * p = static_cast<const char *>(c->get_data_ptr());
+        const size_t n = c->get_byte_size();
+        if (p < lo || p + n > hi || n < (size_t) sysconf(_SC_PAGESIZE)) {
+            return nullptr;  // not in the buffer, or too small to hold a whole page
+        }
+        auto view = std::make_shared<ggml_openvino_weight_view>(source, const_cast<char *>(p), n);
+        auto nc = std::make_shared<ov::op::v0::Constant>(c->get_element_type(), c->get_shape(), view);
+        nc->set_friendly_name(c->get_friendly_name());
+        nc->get_rt_info() = c->get_rt_info();
+        return nc;
+    };
+    if (auto c = ov::as_type_ptr<ov::op::v0::Constant>(root)) {
+        auto nc = rewrap(c);
+        return nc ? nc : root;
+    }
+    std::vector<std::shared_ptr<ov::Node>> stack{root};
+    std::set<ov::Node *> seen;
+    while (!stack.empty()) {
+        auto node = stack.back();
+        stack.pop_back();
+        if (!seen.insert(node.get()).second) {
+            continue;
+        }
+        for (auto & in : node->inputs()) {
+            auto src = in.get_source_output().get_node_shared_ptr();
+            if (auto c = ov::as_type_ptr<ov::op::v0::Constant>(src)) {
+                if (auto nc = rewrap(c)) {
+                    in.replace_source_output(nc->output(0));
+                }
+            } else {
+                stack.push_back(src);
+            }
+        }
+    }
+    return root;
+}
+#endif
+
 
 bool ggml_openvino_restore_weight_buffers() {
     auto & reg = ov_weight_registry();
@@ -1286,6 +1413,15 @@ static void ggml_backend_openvino_buffer_set_tensor(ggml_backend_buffer_t buffer
         try {
             auto result = process_weight_tensor(tensor, data, tensor->data);
             result.weight_node->set_friendly_name(tensor->name);
+#ifdef GGML_OPENVINO_HAS_EVICT_HINT
+            // GGML_OPENVINO_RELEASE_WEIGHTS: drop each weight as soon as the GPU plugin has uploaded it
+            if (ggml_openvino_release_weights_enabled() && !ctx->is_remote && !ctx->external_memory) {
+                if (!ctx->weight_source) {
+                    ctx->weight_source = std::make_shared<ggml_openvino_weight_source>(ctx->data, ctx->size);
+                }
+                result.weight_node = ggml_openvino_make_evictable(result.weight_node, ctx->weight_source);
+            }
+#endif
 
             ggml_openvino_extra_base * extra;
 
