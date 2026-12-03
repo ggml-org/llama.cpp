@@ -417,29 +417,37 @@ static void load_cl_kernels_coopmat(ggml_backend_opencl_context * backend_ctx) {
         }
     }
 
-    // flash_attn_coopmat_dk128 (fused FA, DK = DV = 128); GGML_OPENCL_FA_COOPMAT=0 skips it.
+    // flash_attn_coopmat (fused FA, DK = DV = 64, 128, 256); GGML_OPENCL_FA_COOPMAT=0 skips it.
     // The softmax is exp-bound, -cl-fast-relaxed-math is 1.6x at the same error.
     if (const char * e = getenv("GGML_OPENCL_FA_COOPMAT"); !(e && e[0] == '0')) {
 #ifdef GGML_OPENCL_EMBED_KERNELS
         const std::string kernel_src {
-            #include "flash_attn_coopmat_dk128.cl.h"
+            #include "flash_attn_coopmat.cl.h"
         };
 #else
-        const std::string kernel_src = read_file("flash_attn_coopmat_dk128.cl");
+        const std::string kernel_src = read_file("flash_attn_coopmat.cl");
 #endif
-        cl_program prog = build_program_from_source(backend_ctx, kernel_src.c_str(), opts + " -cl-fast-relaxed-math", false);
-        if (prog) {
-            CL_CHECK((backend_ctx->fa.kernel_fa_coopmat_dk128 = clCreateKernel(prog, "kernel_fa_coopmat_dk128", &err), err));
-            CL_CHECK((backend_ctx->fa.kernel_fa_coopmat_reduce = clCreateKernel(prog, "kernel_fa_coopmat_reduce", &err), err));
-            CL_CHECK(clReleaseProgram(prog));
-            GGML_LOG_CONT(".");
-        }
-        // small-batch build (decode / spec verify): P streamed one chunk at a time into P.V
-        cl_program prog_sb = build_program_from_source(backend_ctx, kernel_src.c_str(), opts + " -cl-fast-relaxed-math -DFA_STREAM_P", false);
-        if (prog_sb) {
-            CL_CHECK((backend_ctx->fa.kernel_fa_coopmat_dk128_sb = clCreateKernel(prog_sb, "kernel_fa_coopmat_dk128", &err), err));
-            CL_CHECK(clReleaseProgram(prog_sb));
-            GGML_LOG_CONT(".");
+        for (int hi = 0; hi < 3; hi++) {
+            const int hd = 64 << hi;
+            auto & fk = backend_ctx->fa.fa_coopmat[hi];
+            const std::string hd_opts = opts + " -cl-fast-relaxed-math -DDK=" + std::to_string(hd);
+            auto build = [&](const char * defs, cl_kernel * kn, cl_kernel * kr) {
+                cl_program prog = build_program_from_source(backend_ctx, kernel_src.c_str(), hd_opts + defs, false);
+                if (prog) {
+                    CL_CHECK((*kn = clCreateKernel(prog, "kernel_fa_coopmat", &err), err));
+                    if (kr) {
+                        CL_CHECK((*kr = clCreateKernel(prog, "kernel_fa_coopmat_reduce", &err), err));
+                    }
+                    CL_CHECK(clReleaseProgram(prog));
+                    GGML_LOG_CONT(".");
+                }
+            };
+            build("", &fk.plain, &fk.reduce);
+            // small-batch build (decode / spec verify): P streamed one chunk at a time into P.V
+            build(" -DFA_STREAM_P", &fk.sb, nullptr);
+            if (hd == 256) {
+                build(" -DFA_DV_SPLIT", &fk.prefill, nullptr);
+            }
         }
     }
 

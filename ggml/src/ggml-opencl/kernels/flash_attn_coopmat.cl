@@ -1,7 +1,8 @@
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
 #pragma OPENCL EXTENSION cl_qcom_kernel_cooperative_matrix : enable
 
-// Fused flash attention (Adreno 850) with cl_qcom_kernel_cooperative_matrix, DK = DV = 128.
+// Fused flash attention (Adreno 850) with cl_qcom_kernel_cooperative_matrix, DK = DV = 64, 128 or 256
+// (-DDK=..; 128 when not given). O is DV/64 accumulators of 64x64.
 // One wave = 64 rows; lane r owns one (query token, head) row, so the online softmax is per lane.
 //
 //   F == 1 (prefill): dim 1 = head h, rows = 64 consecutive query tokens of that head.
@@ -16,8 +17,30 @@
 // dst  f32 [DV, n_head, n_q]          element (d, h, i) at dst + ((i*n_head + h)*DV + d)*4
 // n_kv must be a multiple of 64 (llama pads the KV to 256).
 
+#ifndef DK
 #define DK 128
-#define DV 128
+#endif
+#define DV DK
+#if DK != 64 && DK != 128 && DK != 256
+#error "flash_attn_coopmat: DK = DV = 64, 128 or 256"
+#endif
+
+// FA_DV_SPLIT (DV = 256): two waves per 64 rows, each owning 128 of the output dims (dim 0 group
+// 2*w + half); both compute the full S. Two accumulators per wave instead of four.
+#ifdef FA_DV_SPLIT
+#define DVW 128
+#else
+#define DVW DV
+#endif
+
+// M(n, x, y) once per 64-wide output accumulator o<n> of this wave
+#if DVW == 64
+#define ACC_EACH(M, x, y) M(0, x, y)
+#elif DVW == 128
+#define ACC_EACH(M, x, y) M(0, x, y) M(1, x, y)
+#else
+#define ACC_EACH(M, x, y) M(0, x, y) M(1, x, y) M(2, x, y) M(3, x, y)
+#endif
 
 typedef half mat_a_t __attribute__((qcom_coop_mat(CLK_COOPERATIVE_MATRIX_SCOPE_SUBGROUP_QCOM, 64, 16, CLK_COOPERATIVE_MATRIX_A_QCOM)));
 typedef half mat_b_t __attribute__((qcom_coop_mat(CLK_COOPERATIVE_MATRIX_SCOPE_SUBGROUP_QCOM, 16, 64, CLK_COOPERATIVE_MATRIX_B_QCOM)));
@@ -34,7 +57,34 @@ typedef union { half4096 v; struct { half16 h0, h1, h2, h3; } s; } c_row_t;
 // ops, and the running max starts at a finite value: a masked score then contributes exp(-65504 - m) == 0
 // as soon as the row (or another KV split) has one unmasked score.
 #define NEG_BIG (-1e30f)
-#define Q_LD    (DK + 8)   // local Q row pitch in halves
+// local Q, row = lane. A padded pitch keeps the 64 lanes' 16-half reads on different banks; at DK = 256
+// the pad would take it past 32 KB, so those rows are unpadded and their 16-half chunks rotated by lane.
+#if DK == 256
+#define Q_LD    DK
+#define Q_AT(r, kk) ((r) * Q_LD + ((((kk) + (r)) & (DK / 16 - 1)) * 16))
+#else
+#define Q_LD    (DK + 8)
+#define Q_AT(r, kk) ((r) * Q_LD + (kk) * 16)
+#endif
+
+#define PV_LOAD_B(n, a, c) \
+            mat_b_t b##n = qcom_coop_mat_load(vr + (ulong)(c) * 16 * ldv + 64 * (n), CLK_COOPERATIVE_MATRIX_LAYOUT_ROW_MAJOR_QCOM, ldv);
+#define PV_FMA(n, a, c) \
+            o##n = qcom_coop_mat_mulAdd(a, b##n, o##n, CLK_COOPERATIVE_MATRIX_OPERAND_NONE_QCOM);
+// a chunk's B loads first, then its mulAdds
+#define PV_LOAD_MULADD(a, c) { ACC_EACH(PV_LOAD_B, a, c) ACC_EACH(PV_FMA, a, c) }
+
+#define O_INIT(n, x, y)  mat_c_t o##n = qcom_coop_mat_init(0.0);
+#define O_SCALE(n, x, y) \
+            u.v = __builtin_astype(o##n, half4096); \
+            u.s.h0 *= ha; u.s.h1 *= ha; u.s.h2 *= ha; u.s.h3 *= ha; \
+            o##n = __builtin_astype(u.v, mat_c_t);
+#define O_STORE(n, x, y) \
+        u.v = __builtin_astype(o##n, half4096); \
+        vstore16(convert_float16(u.s.h0) * il, 0, out + 64 * (n) +  0); \
+        vstore16(convert_float16(u.s.h1) * il, 0, out + 64 * (n) + 16); \
+        vstore16(convert_float16(u.s.h2) * il, 0, out + 64 * (n) + 32); \
+        vstore16(convert_float16(u.s.h3) * il, 0, out + 64 * (n) + 48);
 
 inline float16 load_mask16(global const half * p) {
     ushort16 b = vload16(0, (global const ushort *) p);
@@ -42,7 +92,7 @@ inline float16 load_mask16(global const half * p) {
     return convert_float16(as_half16(b));
 }
 
-kernel void kernel_fa_coopmat_dk128(
+kernel void kernel_fa_coopmat(
         global const char * q,    ulong offq, ulong nbq1, ulong nbq2,
         global const char * k,    ulong offk, ulong nbk1, ulong nbk2,
         global const char * v,    ulong offv, ulong nbv1, ulong nbv2,
@@ -73,28 +123,32 @@ kernel void kernel_fa_coopmat_dk128(
         hk = get_group_id(1);
         h  = hk * F + lane % F;
     }
-    const int  i     = get_group_id(0) * T + lane / F;
-    const bool valid = lane < T * F && i < n_q;
-    const int  ic    = min(i, n_q - 1);
+#ifdef FA_DV_SPLIT
+    const int  dv0    = (get_group_id(0) & 1) * DVW;
+    const int  i      = (get_group_id(0) >> 1) * T + lane / F;
+#else
+    const int  dv0    = 0;
+    const int  i      = get_group_id(0) * T + lane / F;
+#endif
+    const bool valid  = lane < T * F && i < n_q;
+    const int  ic     = min(i, n_q - 1);
 
+    global const float * qr = (global const float *)(q + (ulong)ic * nbq1 + (ulong)h * nbq2);
     // Q (pre-scaled, f16) in local memory, row = lane: keeping it as 8 A operands in registers spills
     local half q_lds[64 * Q_LD];
-    {
-        global const float * qr = (global const float *)(q + (ulong)ic * nbq1 + (ulong)h * nbq2);
-        for (int kk = 0; kk < DK / 16; kk++) {
-            vstore16(convert_half16(vload16(0, qr + kk * 16) * scale), 0, q_lds + lane * Q_LD + kk * 16);
-        }
+    for (int kk = 0; kk < DK / 16; kk++) {
+        vstore16(convert_half16(vload16(0, qr + kk * 16) * scale), 0, q_lds + Q_AT(lane, kk));
     }
     barrier(CLK_LOCAL_MEM_FENCE);
+#define Q_A16(kk) vload16(0, q_lds + Q_AT(lane, kk))
 
     global const half * kb = (global const half *)(k + (ulong)hk * nbk2);
-    global const half * vb = (global const half *)(v + (ulong)hk * nbv2);
+    global const half * vb = (global const half *)(v + (ulong)hk * nbv2) + dv0;
     const int ldk = (int)(nbk1 / 2);
     const int ldv = (int)(nbv1 / 2);
     global const half * mr = (global const half *)(mask + (ulong)ic * nbm1);
 
-    mat_c_t o0 = qcom_coop_mat_init(0.0);
-    mat_c_t o1 = qcom_coop_mat_init(0.0);
+    ACC_EACH(O_INIT, _, _)
     float m = NEG_BIG;
     float l = 0.0f;
 
@@ -105,7 +159,7 @@ kernel void kernel_fa_coopmat_dk128(
         mat_c_t s = qcom_coop_mat_init(0.0);
         for (int kk = 0; kk < DK / 16; kk++) {
             a_row_t qk;
-            qk.h = vload16(0, q_lds + lane * Q_LD + kk * 16);
+            qk.h = Q_A16(kk);
             mat_a_t a = __builtin_astype(qk.v, mat_a_t);
             mat_b_t b = qcom_coop_mat_load(kb + (ulong)j0 * ldk + kk * 16, CLK_COOPERATIVE_MATRIX_LAYOUT_COLUMN_MAJOR_QCOM, ldk);
             s = qcom_coop_mat_mulAdd(a, b, s, CLK_COOPERATIVE_MATRIX_OPERAND_NONE_QCOM);
@@ -142,12 +196,7 @@ kernel void kernel_fa_coopmat_dk128(
         {
             const half ha = (half)alpha;
             c_row_t u;
-            u.v = __builtin_astype(o0, half4096);
-            u.s.h0 *= ha; u.s.h1 *= ha; u.s.h2 *= ha; u.s.h3 *= ha;
-            o0 = __builtin_astype(u.v, mat_c_t);
-            u.v = __builtin_astype(o1, half4096);
-            u.s.h0 *= ha; u.s.h1 *= ha; u.s.h2 *= ha; u.s.h3 *= ha;
-            o1 = __builtin_astype(u.v, mat_c_t);
+            ACC_EACH(O_SCALE, _, _)
         }
 
         // convert all four P chunks before the P.V updates (converting inside each update is 1.4x slower here)
@@ -162,11 +211,7 @@ kernel void kernel_fa_coopmat_dk128(
         mat_a_t a3 = __builtin_astype(pa3.v, mat_a_t);
 
         global const half * vr = vb + (ulong)j0 * ldv;
-#define PV(a, c) { \
-            mat_b_t b0 = qcom_coop_mat_load(vr + (ulong)(c) * 16 * ldv,      CLK_COOPERATIVE_MATRIX_LAYOUT_ROW_MAJOR_QCOM, ldv); \
-            mat_b_t b1 = qcom_coop_mat_load(vr + (ulong)(c) * 16 * ldv + 64, CLK_COOPERATIVE_MATRIX_LAYOUT_ROW_MAJOR_QCOM, ldv); \
-            o0 = qcom_coop_mat_mulAdd(a, b0, o0, CLK_COOPERATIVE_MATRIX_OPERAND_NONE_QCOM); \
-            o1 = qcom_coop_mat_mulAdd(a, b1, o1, CLK_COOPERATIVE_MATRIX_OPERAND_NONE_QCOM); }
+#define PV(a, c) { PV_LOAD_MULADD(a, c) }
         PV(a0, 0)
         PV(a1, 1)
         PV(a2, 2)
@@ -189,12 +234,7 @@ kernel void kernel_fa_coopmat_dk128(
         {
             const half ha = (half)alpha;
             c_row_t u;
-            u.v = __builtin_astype(o0, half4096);
-            u.s.h0 *= ha; u.s.h1 *= ha; u.s.h2 *= ha; u.s.h3 *= ha;
-            o0 = __builtin_astype(u.v, mat_c_t);
-            u.v = __builtin_astype(o1, half4096);
-            u.s.h0 *= ha; u.s.h1 *= ha; u.s.h2 *= ha; u.s.h3 *= ha;
-            o1 = __builtin_astype(u.v, mat_c_t);
+            ACC_EACH(O_SCALE, _, _)
         }
 
         // P = exp(S - m) one chunk at a time, straight into its P.V update
@@ -207,10 +247,7 @@ kernel void kernel_fa_coopmat_dk128(
             a_row_t pa; \
             pa.h = convert_half16(p); \
             mat_a_t a = __builtin_astype(pa.v, mat_a_t); \
-            mat_b_t b0 = qcom_coop_mat_load(vr + (ulong)(c) * 16 * ldv,      CLK_COOPERATIVE_MATRIX_LAYOUT_ROW_MAJOR_QCOM, ldv); \
-            mat_b_t b1 = qcom_coop_mat_load(vr + (ulong)(c) * 16 * ldv + 64, CLK_COOPERATIVE_MATRIX_LAYOUT_ROW_MAJOR_QCOM, ldv); \
-            o0 = qcom_coop_mat_mulAdd(a, b0, o0, CLK_COOPERATIVE_MATRIX_OPERAND_NONE_QCOM); \
-            o1 = qcom_coop_mat_mulAdd(a, b1, o1, CLK_COOPERATIVE_MATRIX_OPERAND_NONE_QCOM); }
+            PV_LOAD_MULADD(a, c) }
         PV_CHUNK(us.s.h0, 0)
         PV_CHUNK(us.s.h1, 1)
         PV_CHUNK(us.s.h2, 2)
@@ -236,17 +273,9 @@ kernel void kernel_fa_coopmat_dk128(
             part_ml[pr * 2 + 0] = m;
             part_ml[pr * 2 + 1] = l;
         }
+        out += dv0;
         c_row_t u;
-        u.v = __builtin_astype(o0, half4096);
-        vstore16(convert_float16(u.s.h0) * il, 0, out +   0);
-        vstore16(convert_float16(u.s.h1) * il, 0, out +  16);
-        vstore16(convert_float16(u.s.h2) * il, 0, out +  32);
-        vstore16(convert_float16(u.s.h3) * il, 0, out +  48);
-        u.v = __builtin_astype(o1, half4096);
-        vstore16(convert_float16(u.s.h0) * il, 0, out +  64);
-        vstore16(convert_float16(u.s.h1) * il, 0, out +  80);
-        vstore16(convert_float16(u.s.h2) * il, 0, out +  96);
-        vstore16(convert_float16(u.s.h3) * il, 0, out + 112);
+        ACC_EACH(O_STORE, _, _)
     }
 }
 
