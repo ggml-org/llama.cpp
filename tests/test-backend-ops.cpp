@@ -5053,6 +5053,8 @@ struct test_short_conv : public test_case {
 struct test_depth_mix : public test_case {
     const int64_t n, B, Q, T;
     const bool    shared_norm;
+    const int64_t cur_pad;
+    const int64_t cur_off;
 
     std::vector<ggml_tensor *> verify;
 
@@ -5065,11 +5067,12 @@ struct test_depth_mix : public test_case {
     std::vector<ggml_tensor *> fusion_test_nodes() override { return verify; }
 
     std::string vars() override {
-        return VARS_TO_STR5(n, B, Q, T, shared_norm);
+        return VARS_TO_STR7(n, B, Q, T, shared_norm, cur_pad, cur_off);
     }
 
-    test_depth_mix(int64_t n = 2304, int64_t B = 8, int64_t Q = 1, int64_t T = 1, bool shared_norm = false)
-        : n(n), B(B), Q(Q), T(T), shared_norm(shared_norm) {}
+    test_depth_mix(int64_t n = 2304, int64_t B = 8, int64_t Q = 1, int64_t T = 1, bool shared_norm = false, int64_t cur_pad = 0,
+                    int64_t cur_off = 0)
+        : n(n), B(B), Q(Q), T(T), shared_norm(shared_norm), cur_pad(cur_pad), cur_off(cur_off) {}
 
     double max_nmse_err() override {
         return 5e-4;
@@ -5078,12 +5081,16 @@ struct test_depth_mix : public test_case {
     ggml_tensor * build_graph(ggml_context * ctx) override {
         verify.clear();
         ggml_tensor * stack = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n, B, T);
-        ggml_tensor * cur   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, T);
+        ggml_tensor * cur   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n + cur_pad, T);
         ggml_tensor * query = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, Q);
         ggml_set_name(stack, "stack");
         ggml_set_name(cur, "cur");
 
-        ggml_tensor * norm = ggml_rms_norm(ctx, ggml_reshape_3d(ctx, cur, n, 1, T), 1e-6f);
+        // the rows of cur are cur_pad elements apart and start cur_off elements into the row (cur_off <= cur_pad)
+        ggml_tensor * cur_rows = cur_pad == 0 ? ggml_reshape_3d(ctx, cur, n, 1, T) :
+            ggml_view_3d(ctx, cur, n, 1, T, cur->nb[1], cur->nb[1], cur_off * sizeof(float));
+
+        ggml_tensor * norm = ggml_rms_norm(ctx, cur_rows, 1e-6f);
         if (shared_norm) {
             ggml_tensor * other = ggml_scale(ctx, norm, 2.0f);
             if (gf) {
@@ -12359,13 +12366,24 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     for (int64_t T : { 1, 3 }) {
         for (int64_t Q : { 1, 3, 4 }) {
-            for (int64_t B : { 1, 3, 12 }) {
+            for (int64_t B : { 1, 3, 12, 16 }) {
                 test_cases.emplace_back(new test_depth_mix(2304, B, Q, T));
             }
         }
         test_cases.emplace_back(new test_depth_mix(2304, 5, 3, T, true));
         test_cases.emplace_back(new test_depth_mix(100, 2, 2, T));
+        // around one block of elements, with and without n % 4 == 0
+        for (int64_t n : { 256, 257, 1001 }) {
+            test_cases.emplace_back(new test_depth_mix(n, 4, 1, T));
+            test_cases.emplace_back(new test_depth_mix(n, 4, 3, T));
+        }
     }
+    test_cases.emplace_back(new test_depth_mix(2304, 4, 1, 1, true));
+    // rows of cur that are not 16 byte aligned
+    test_cases.emplace_back(new test_depth_mix(2304, 4, 1, 3, false, 1));
+    // rows of cur that are 16 byte apart but start 4 bytes off a 16 byte boundary: the scalar fallback on the base address
+    test_cases.emplace_back(new test_depth_mix(2304, 4, 1, 3, false, 4, 1));
+    test_cases.emplace_back(new test_depth_mix(2304, 4, 3, 3, false, 4, 1));
     for (int64_t T : { 1, 4, 8 }) {
         test_cases.emplace_back(new test_loop_ctrl(2304, 64, T));
     }
