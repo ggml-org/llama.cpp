@@ -248,7 +248,9 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
             if (V->ne[0] != 512) {
                 return BEST_FATTN_KERNEL_NONE;
             }
-            if (!gqa_opt_applies) {
+            // the tile kernel has DKQ 576 / DV 512 only as GQA variants with ncols2 16, 8 or 4
+            // (launch_fattn_tile_switch_ncols2 aborts otherwise; upstream #33045 added such tests)
+            if (!gqa_opt_applies || gqa_ratio % 4 != 0) {
                 return BEST_FATTN_KERNEL_NONE;
             }
             break;
