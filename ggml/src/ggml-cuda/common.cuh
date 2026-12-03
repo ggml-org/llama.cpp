@@ -654,7 +654,7 @@ static __device__ __forceinline__ float warp_reduce_max_impl(float x) {
             } else if constexpr (stride == 1) {
                 asm("v_nop\n\tv_nop\n\tv_max_f32_dpp %0, %0, %0 row_half_mirror" : "+v"(x));
             } else {
-                x = fmaxf(x, ggml_cuda_shfl_xor(x, 4, width*stride));
+                x = fmaxf(x, ggml_hip_swizzle<GGML_HIP_SWIZZLE_SWAP4>(x));
             }
         }
         if constexpr (width == 64 && stride == 1) {
