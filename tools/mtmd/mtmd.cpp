@@ -30,6 +30,7 @@
 #include <climits>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <type_traits>
 #include <vector>
 
@@ -1413,6 +1414,27 @@ struct mtmd_context {
                     img_end = "</vision>";
                     image_preproc = std::make_unique<mtmd_image_preprocessor_dyn_size>(models.v.get());
                 } break;
+            case PROJECTOR_TYPE_GRANITE_DOCLING_V2:
+                {
+                    // https://huggingface.co/ibm-granite/granite-docling-v2-2b
+                    //   <fake_token_around_image><row_1_col_1> (tile) ...\n
+                    //   ...
+                    //   \n<fake_token_around_image><global-img> (thumbnail) <fake_token_around_image>
+                    // Tiles come first (raster order, one row marker per tile), the thumbnail last,
+                    // and there is no wrapper token outside the replacement text.
+                    img_beg            = "";
+                    img_end            = "";
+                    sli_img_start_tmpl = "<fake_token_around_image><row_%d_col_%d>";
+                    tok_row_end        = {lookup_token("\n")};
+                    tok_row_end_trail  = true;
+                    // the reference template emits "...\n" per row and then
+                    // "\n<fake_token_around_image><global-img>", so the two
+                    // newlines are adjacent and tokenize as a single "\n\n"
+                    tok_ov_img_start   = {lookup_token("\n\n"), lookup_token("<fake_token_around_image>"), lookup_token("<global-img>")};
+                    tok_ov_img_end     = {lookup_token("<fake_token_around_image>")};
+                    ov_img_first       = false;
+                    image_preproc = std::make_unique<mtmd_image_preprocessor_granite_docling_v2>(models.v.get());
+                } break;
             case PROJECTOR_TYPE_GRANITE4_VISION:
                 {
                     // ... (image embeddings) \n ...
@@ -2021,6 +2043,7 @@ struct mtmd_tokenizer {
 
                 const int n_col = preproc_out.grid_x;
                 const int n_row = preproc_out.grid_y;
+                const bool has_overview = preproc_out.has_overview();
 
                 // split batch into chunks of single images
                 auto chunks = split_batch_to_chunk(std::move(preproc_out), bitmaps[0]->id);
@@ -2028,17 +2051,20 @@ struct mtmd_tokenizer {
 
                 // NOTE: preproc_out is invalidated after this point, do not use it anymore
 
-                // split_batch_to_chunk must always put the overview image first
-                auto ov_chunk = std::move(chunks.front());
-                chunks.erase(chunks.begin());
+                // split_batch_to_chunk puts the overview image first, if there is one
+                std::optional<mtmd_input_chunk> ov_chunk;
+                if (has_overview) {
+                    ov_chunk = std::move(chunks.front());
+                    chunks.erase(chunks.begin());
+                }
 
                 // add overview image (first)
-                if (ctx->ov_img_first) {
+                if (ov_chunk && ctx->ov_img_first) {
                     if (ctx->has_prompt_img_id) {
                         add_text("<image_id>" + std::to_string(n_images_added) + "</image_id>", true);
                     }
                     add_text(ctx->tok_ov_img_start);
-                    cur.entries.emplace_back(std::move(ov_chunk));
+                    cur.entries.emplace_back(std::move(*ov_chunk));
                     add_text(ctx->tok_ov_img_end);
                 }
 
@@ -2082,9 +2108,9 @@ struct mtmd_tokenizer {
                 }
 
                 // add overview image (last)
-                if (!ctx->ov_img_first) {
+                if (ov_chunk && !ctx->ov_img_first) {
                     add_text(ctx->tok_ov_img_start);
-                    cur.entries.emplace_back(std::move(ov_chunk));
+                    cur.entries.emplace_back(std::move(*ov_chunk));
                     add_text(ctx->tok_ov_img_end);
                 }
             } else {
@@ -2484,12 +2510,11 @@ struct mtmd_tokenizer {
             chunks.emplace_back(std::move(chunk));
         };
 
-        // overview image first
+        // overview image first (optional for some models, e.g. Granite Docling V2)
         auto & overview = preproc_out.overview;
-        if (overview.nx() == 0 || overview.ny() == 0) {
-            throw std::runtime_error(mtmd_format("%s: invalid overview image for llava-uhd style preprocessing\n", __func__));
+        if (overview.nx() > 0 && overview.ny() > 0) {
+            process_chunk(std::move(preproc_out.overview));
         }
-        process_chunk(std::move(preproc_out.overview));
 
         // then, process slices
         for (auto & entry : preproc_out.entries) {

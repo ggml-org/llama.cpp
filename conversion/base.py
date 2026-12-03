@@ -2492,6 +2492,9 @@ class TextModel(ModelBase):
         if chkhsh == "53e325976a6e142379c19b09afcae354f2f496f147afa8f9e189a33fe4e3024e":
             # ref: https://huggingface.co/ibm-granite/granite-docling-258M
             res = "granite-docling"
+        if chkhsh == "0805c4d30f99d84821d28b9f46ed09b3e829ba09e1c34fba4a93055214b79bdc":
+            # ref: https://huggingface.co/ibm-granite/granite-docling-v2-2b
+            res = "granite-docling"
         if chkhsh == "f4f37b6c8eb9ea29b3eac6bb8c8487c5ab7885f8d8022e67edc1c68ce8403e95":
             # ref: https://huggingface.co/MiniMaxAI/MiniMax-M2
             res = "minimax-m2"

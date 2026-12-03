@@ -347,6 +347,19 @@ struct mtmd_image_preprocessor_granite : mtmd_image_preprocessor_llava_uhd {
     mtmd_image_preproc_out preprocess(const mtmd_image_u8 & img) const override;
 };
 
+// Granite Docling V2: split the page into image_size tiles on the aspect-closest grid allowed by the
+// tile budget, then add a thumbnail of the whole page when split (tiles first, thumbnail last).
+struct mtmd_image_preprocessor_granite_docling_v2 : mtmd_image_preprocessor_llava_uhd {
+    mtmd_image_preprocessor_granite_docling_v2(const mtmd_model * model) : mtmd_image_preprocessor_llava_uhd(model) {}
+    mtmd_image_preprocessor_granite_docling_v2(const mtmd_hparams & hparams) : mtmd_image_preprocessor_llava_uhd(hparams) {}
+    mtmd_image_preproc_out preprocess(const mtmd_image_u8 & img) const override;
+
+    // per-page tile budget (HF get_page_max_patches / get_tile_budget)
+    int get_page_max_patches(const mtmd_image_size & orig) const;
+    // aspect-closest grid (HF get_optimal_tiled_canvas), grid_x = columns, grid_y = rows
+    void get_optimal_tiled_canvas(const mtmd_image_size & orig, int max_patches, int & grid_x, int & grid_y) const;
+};
+
 // pick the patch grid closest to the input aspect ratio under the per-image token cap, stretch-resize.
 struct mtmd_image_preprocessor_muse_glimmer : mtmd_image_preprocessor {
     mtmd_image_preprocessor_muse_glimmer(const mtmd_model * model) : mtmd_image_preprocessor(model) {}

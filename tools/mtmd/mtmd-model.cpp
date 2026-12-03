@@ -1380,6 +1380,29 @@ struct mtmd_model_loader {
                         get_u32(KEY_PROJ_SAMPLE_WINDOW_SIDE, hparams.downsample_window_side);
                         hparams.warmup_image_size = hparams.image_size;
                     } break;
+                case PROJECTOR_TYPE_GRANITE_DOCLING_V2:
+                    {
+                        // fixed-size tiles resized with bicubic (torchvision resample=3)
+                        hparams.image_resize_algo = RESIZE_ALGO_BICUBIC;
+                        hparams.image_resize_pad  = PAD_NONE;
+                        // the reference resizes the whole page to grid_x*tile x grid_y*tile,
+                        // stretching it to the canvas, so no aspect-preserving padding
+                        hparams.image_pad_rf      = PAD_NONE;
+                        hparams.image_pad_ov      = PAD_NONE;
+                        hparams.n_merge = 2; // 2x2 pixel shuffle in the connector
+                        get_u32(KEY_PROJ_SCALE_FACTOR, hparams.n_merge, false);
+
+                        // crop_to_patches tiling budget
+                        get_u32(KEY_PREPROC_MAX_PATCHES,        hparams.preproc_max_patches);
+                        get_u32(KEY_PREPROC_DENSE_MAX_PATCHES,  hparams.preproc_dense_max_patches);
+                        get_f32(KEY_PREPROC_DENSE_MAX_SCALE,    hparams.preproc_dense_max_scale);
+                        get_f32(KEY_PREPROC_DENSE_MIN_ASPECT,   hparams.preproc_dense_min_aspect);
+                        get_f32(KEY_PREPROC_DENSE_MAX_ASPECT,   hparams.preproc_dense_max_aspect);
+
+                        // text input embedding multiplier, folded into the base stream
+                        get_f32(KEY_PROJ_EMBEDDING_SCALE, hparams.f_embedding_scale, false);
+                        hparams.warmup_image_size = hparams.image_size;
+                    } break;
                 default:
                     throw std::runtime_error(mtmd_format("%s: unknown vision projector type %s\n", __func__, proj_type.c_str()));
             }
@@ -4416,6 +4439,18 @@ struct mtmd_model_loader {
                     }
 
                 } break;
+            case PROJECTOR_TYPE_GRANITE_DOCLING_V2:
+                {
+                    // coarse connector: ln_in -> pixel shuffle -> projection -> pos-embed
+                    model.mm_input_norm_w   = get_tensor(TN_MM_INP_NORM);
+                    model.mm_input_norm_b   = get_tensor(TN_MM_INP_NORM_B);
+                    model.mm_input_proj_w   = get_tensor(TN_MM_INP_PROJ);
+                    model.mm_pre_norm_w     = get_tensor(mtmd_format(TN_MM_PRE_NORM,      "weight"));
+                    model.mm_pre_norm_b     = get_tensor(mtmd_format(TN_MM_PRE_NORM,      "bias"));
+                    model.mm_ffn_down_w     = get_tensor(mtmd_format(TN_MM_DOWN,          "weight"));
+                    model.mm_post_fc_norm_w = get_tensor(mtmd_format(TN_MM_POST_FC_NORM, "weight"));
+                    model.mm_post_fc_norm_b = get_tensor(mtmd_format(TN_MM_POST_FC_NORM, "bias"));
+                } break;
             case PROJECTOR_TYPE_SENSENOVA_U1:
                 {
                     model.mm_0_w = get_tensor(mtmd_format(TN_LLAVA_PROJ, 0, "weight"));
@@ -4719,6 +4754,7 @@ int mtmd_model::n_output_tokens_x(const mtmd_image_f32 * img) const {
         case PROJECTOR_TYPE_YOUTUVL:
         case PROJECTOR_TYPE_MUSE_GLIMMER:
         case PROJECTOR_TYPE_LFM3VL:
+        case PROJECTOR_TYPE_GRANITE_DOCLING_V2:
             return (img->nx() / params.patch_size) / 2;
         case PROJECTOR_TYPE_HY_V4_FLASH:
             return (img->nx() / params.patch_size) / params.n_merge + 1; // +1 for newline
@@ -4756,6 +4792,7 @@ int mtmd_model::n_output_tokens_y(const mtmd_image_f32 * img) const {
         case PROJECTOR_TYPE_YOUTUVL:
         case PROJECTOR_TYPE_MUSE_GLIMMER:
         case PROJECTOR_TYPE_LFM3VL:
+        case PROJECTOR_TYPE_GRANITE_DOCLING_V2:
             return (img->ny() / params.patch_size) / 2;
         case PROJECTOR_TYPE_HY_V4_FLASH:
             return (img->ny() / params.patch_size) / params.n_merge;
@@ -4884,6 +4921,11 @@ int mtmd_model::n_output_tokens(const mtmd_image_f32 * img) const {
                 // both X and Y are downscaled by the scale factor
                 int scale_factor = hparams.n_merge;
                 n_patches /= (scale_factor * scale_factor);
+            } break;
+        case PROJECTOR_TYPE_GRANITE_DOCLING_V2:
+            {
+                // fixed-size tiles, 2x2 pixel shuffle in the connector
+                n_patches /= 4;
             } break;
         case PROJECTOR_TYPE_GEMMA3NV:
             {
@@ -5302,6 +5344,9 @@ int mtmd_model::n_mmproj_embd() const {
             return qf_proj_blocks[0].qf_proj_linear_w->ne[1];
         case PROJECTOR_TYPE_GRANITE4_VISION:
             return qf_proj_blocks.size() * hparams.projection_dim;
+        case PROJECTOR_TYPE_GRANITE_DOCLING_V2:
+            // main path + deepstack paths (one extra hidden size per tap)
+            return mm_pre_norm_w->ne[0] * (1 + n_deepstack_layers);
         case PROJECTOR_TYPE_GLM4V:
         case PROJECTOR_TYPE_GLM5V:
             return mm_ffn_down_w->ne[1];

@@ -1625,6 +1625,24 @@ class GGUFWriter:
     def add_vision_preproc_max_pixels_tolerance(self, value: float) -> None:
         self.add_float32(Keys.ClipVision.PREPROC_MAX_PIXELS_TOLERANCE, value)
 
+    def add_vision_preproc_max_patches(self, value: int) -> None:
+        self.add_uint32(Keys.ClipVision.PREPROC_MAX_PATCHES, value)
+
+    def add_vision_preproc_dense_max_patches(self, value: int) -> None:
+        self.add_uint32(Keys.ClipVision.PREPROC_DENSE_MAX_PATCHES, value)
+
+    def add_vision_preproc_dense_max_scale(self, value: float) -> None:
+        self.add_float32(Keys.ClipVision.PREPROC_DENSE_MAX_SCALE, value)
+
+    def add_vision_preproc_dense_min_aspect(self, value: float) -> None:
+        self.add_float32(Keys.ClipVision.PREPROC_DENSE_MIN_ASPECT, value)
+
+    def add_vision_preproc_dense_max_aspect(self, value: float) -> None:
+        self.add_float32(Keys.ClipVision.PREPROC_DENSE_MAX_ASPECT, value)
+
+    def add_vision_embedding_scale(self, value: float) -> None:
+        self.add_float32(Keys.ClipVision.EMBEDDING_SCALE, value)
+
     def add_vision_projector_query_side(self, value: int) -> None:
         self.add_uint32(Keys.ClipVision.Projector.QUERY_SIDE, value)
 

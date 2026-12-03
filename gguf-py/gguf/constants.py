@@ -477,6 +477,12 @@ class Keys:
         PREPROC_IMAGE_SIZE    = "clip.vision.preproc_image_size"
         PREPROC_TILE_SIZE     = "clip.vision.preproc_tile_size"
         PREPROC_MAX_PIXELS_TOLERANCE = "clip.vision.preproc_max_pixels_tolerance"
+        PREPROC_MAX_PATCHES     = "clip.vision.preproc_max_patches"       # granite-docling-v2
+        PREPROC_DENSE_MAX_PATCHES = "clip.vision.preproc_dense_max_patches" # granite-docling-v2
+        PREPROC_DENSE_MAX_SCALE = "clip.vision.preproc_dense_max_scale"   # granite-docling-v2
+        PREPROC_DENSE_MIN_ASPECT = "clip.vision.preproc_dense_min_aspect" # granite-docling-v2
+        PREPROC_DENSE_MAX_ASPECT = "clip.vision.preproc_dense_max_aspect" # granite-docling-v2
+        EMBEDDING_SCALE       = "clip.vision.embedding_scale"             # granite-docling-v2
         PATCH_SIZE            = "clip.vision.patch_size"
         EMBEDDING_LENGTH      = "clip.vision.embedding_length"
         FEED_FORWARD_LENGTH   = "clip.vision.feed_forward_length"
@@ -7828,6 +7834,7 @@ class VisionProjectorType:
     D1OMNI_A       = "d1omni_a"  # lfm2a audio, with a residual block after the projector
     MUSE_SPARK_AUDIO = "muse-spark-audio"
     INKLING2V      = "inkling2v"
+    GRANITE_DOCLING_V2 = "granite_docling_v2"
 
 
 # Items here are (block size, type size)

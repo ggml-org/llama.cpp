@@ -2110,6 +2110,34 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
                     }
                 }
             } break;
+        case PROJECTOR_TYPE_GRANITE_DOCLING_V2:
+            {
+                // fixed 2D sinusoidal position embedding of the merged tile grid
+                const int sf      = hparams.n_merge;
+                const int n_out   = (int) model.mm_pre_norm_w->ne[0];
+                const int grid    = pos_w / sf;
+                const int pos_dim = n_out / 4;
+                GGML_ASSERT(sf > 1 && grid > 0 && pos_w == pos_h && n_out % 4 == 0);
+
+                std::vector<float> dst((size_t) n_out * grid * grid);
+                const double temperature = 10000.0;
+                for (int p = 0; p < grid * grid; ++p) {
+                    const double gh = (double) (p / grid);
+                    const double gw = (double) (p % grid);
+                    float * d = &dst[(size_t) p * n_out];
+                    for (int i = 0; i < pos_dim; ++i) {
+                        const double omega = 1.0 / std::pow(temperature, (double) i / (double) pos_dim);
+                        const double eh = gh * omega;
+                        const double ew = gw * omega;
+                        // reference layout: [sin_w | cos_w | sin_h | cos_h]
+                        d[i]               = (float) std::sin(ew);
+                        d[pos_dim + i]     = (float) std::cos(ew);
+                        d[2 * pos_dim + i] = (float) std::sin(eh);
+                        d[3 * pos_dim + i] = (float) std::cos(eh);
+                    }
+                }
+                set_input_f32("gdv2_pos_embd", dst);
+            } break;
         case PROJECTOR_TYPE_HUNYUANVL:
         case PROJECTOR_TYPE_HY_V4_FLASH:
             {
@@ -3008,10 +3036,6 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
         }
     }
 
-    //
-    // Debug: dump final embeddings if MTMD_DEBUG_EMBEDDINGS is set
-    //
-
     if (debug_output_embeddings && embeddings != nullptr) {
         const int64_t n_embd = embeddings->ne[0];
         const int64_t n_tokens = embeddings->ne[1];
@@ -3020,19 +3044,6 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
 
         LOG_INF("\n=== MTMD_DEBUG_EMBEDDINGS ===\n");
         LOG_INF("Shape: [%lld, %lld]\n", (long long)n_embd, (long long)n_tokens);
-
-        // TEMP debugging (parity validation), will be removed before merge
-        // when the env var holds a path, dump the raw data: [int32 n_tokens][int32 n_embd][f32 data]
-        const char * dump_path = std::getenv("MTMD_DEBUG_EMBEDDINGS");
-        if (dump_path && strcmp(dump_path, "1") != 0) {
-            FILE * f = fopen(dump_path, "wb");
-            if (f) {
-                const int32_t hdr[2] = { (int32_t)n_tokens, (int32_t)n_embd };
-                fwrite(hdr, sizeof(hdr), 1, f);
-                fwrite(emb_data.data(), sizeof(float), emb_data.size(), f);
-                fclose(f);
-            }
-        }
 
         // Print first few values of first token
         LOG_INF("Token 0 (first 16 values): ");
