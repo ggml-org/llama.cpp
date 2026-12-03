@@ -5390,7 +5390,8 @@ static bool htp_kparams_solve_conv2d_dw(
     }
 
     if ((src0->type != GGML_TYPE_F16 && src0->type != GGML_TYPE_F32) ||
-        src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
+        (src1->type != GGML_TYPE_F16 && src1->type != GGML_TYPE_F32) ||
+        (dst->type  != GGML_TYPE_F16 && dst->type  != GGML_TYPE_F32)) {
         return false;
     }
 
@@ -5437,12 +5438,8 @@ static bool htp_kparams_solve_conv2d_dw(
     const uint32_t ow_u = (uint32_t) ow;
     const uint32_t oh_u = (uint32_t) oh;
 
-    const uint32_t row_src_bytes = cwhn
-        ? (w * c * (uint32_t) sizeof(float))
-        : (w * (uint32_t) sizeof(float));
-    const uint32_t row_dst_bytes = cwhn
-        ? (ow_u * c * (uint32_t) sizeof(float))
-        : (ow_u * (uint32_t) sizeof(float));
+    const uint32_t row_src_bytes = (cwhn ? w * c : w) * (uint32_t) ggml_type_size(src1->type);
+    const uint32_t row_dst_bytes = (cwhn ? ow_u * c : ow_u) * (uint32_t) ggml_type_size(dst->type);
 
     uint8_t kernel_type = HTP_CONV2D_DW_KERNEL_UNSUPPORTED;
     if (cwhn) {
@@ -5464,7 +5461,6 @@ static bool htp_kparams_solve_conv2d_dw(
     }
 
     const bool     fast_k3x3      = kernel_type >= HTP_CONV2D_DW_KERNEL_WHCN_S1_K3X3;
-    const uint32_t pad_rows       = fast_k3x3 ? 4 : 0;
     const uint32_t pad_top_stride = fast_k3x3 ? w : 0;
 
     const size_t vtcm_budget = htp_session_vtcm_size(sess);
@@ -5478,11 +5474,7 @@ static bool htp_kparams_solve_conv2d_dw(
     struct htp_conv2d_dw_vtcm_layout layout;
 
     while (true) {
-        const uint32_t max_ih_chunk = (std::min)(h, (oh_chunk - 1) * (uint32_t) s1 + (kh - 1) * (uint32_t) d1 + 1);
-        const uint32_t max_src_bytes = (max_ih_chunk + pad_rows) * row_src_bytes + 128;
-        const uint32_t max_dst_bytes = oh_chunk * row_dst_bytes + 128;
-
-        htp_conv2d_dw_vtcm_layout_build(&layout, max_src_bytes, max_dst_bytes, w_size, n_hvx);
+        htp_conv2d_dw_vtcm_layout_build(&layout, w, h, c, kh, ow_u, oh_chunk, s1, d1, cwhn, fast_k3x3, w_size, n_hvx);
 
         if (layout.total_bytes <= vtcm_budget && layout.total_bytes > 0) {
             break;
@@ -5504,10 +5496,7 @@ static bool htp_kparams_solve_conv2d_dw(
         n_hvx = 1;
     }
 
-    const uint32_t max_ih_chunk = (std::min)(h, (oh_chunk - 1) * (uint32_t) s1 + (kh - 1) * (uint32_t) d1 + 1);
-    const uint32_t max_src_bytes = (max_ih_chunk + pad_rows) * row_src_bytes + 128;
-    const uint32_t max_dst_bytes = oh_chunk * row_dst_bytes + 128;
-    htp_conv2d_dw_vtcm_layout_build(&layout, max_src_bytes, max_dst_bytes, w_size, n_hvx);
+    htp_conv2d_dw_vtcm_layout_build(&layout, w, h, c, kh, ow_u, oh_chunk, s1, d1, cwhn, fast_k3x3, w_size, n_hvx);
 
     kparams->kernel_type    = kernel_type;
     kparams->flags          = (cwhn ? HTP_CONV2D_DW_FLAG_CWHN : 0) | (src0->type == GGML_TYPE_F16 ? HTP_CONV2D_DW_FLAG_F16 : 0);

@@ -80,18 +80,33 @@ struct htp_conv2d_dw_vtcm_layout {
 
 static inline void htp_conv2d_dw_vtcm_layout_build(
     struct htp_conv2d_dw_vtcm_layout * L,
-    uint32_t max_src_bytes,
-    uint32_t max_dst_bytes,
+    uint32_t w,
+    uint32_t h,
+    uint32_t c,
+    uint32_t kh,
+    uint32_t ow,
+    uint32_t oh_chunk,
+    int32_t  s1,
+    int32_t  d1,
+    bool     cwhn,
+    bool     has_pad_rows,
     uint32_t w_size,
     uint32_t n_hvx
 ) {
-    L->src_spad_half_size   = hex_round_up(max_src_bytes + 256, 128);
-    L->dst_spad_half_size   = hex_round_up(max_dst_bytes + 128, 128);
-    L->src_bytes_per_hvx    = 2 * L->src_spad_half_size;
-    L->dst_bytes_per_hvx    = 2 * L->dst_spad_half_size;
+    const uint32_t pad_rows      = has_pad_rows ? 4 : 0;
+    const uint32_t row_src_f32   = (cwhn ? w * c : w) * (uint32_t) sizeof(float);
+    const uint32_t row_dst_f32   = (cwhn ? ow * c : ow) * (uint32_t) sizeof(float);
+    const uint32_t max_ih_chunk  = MIN(h, (oh_chunk - 1) * (uint32_t) s1 + (kh - 1) * (uint32_t) d1 + 1);
+    const uint32_t max_src_bytes = (max_ih_chunk + pad_rows) * row_src_f32 + 128;
+    const uint32_t max_dst_bytes = oh_chunk * row_dst_f32 + 128;
+
+    L->src_spad_half_size = hex_round_up(max_src_bytes + 256, 128);
+    L->dst_spad_half_size = hex_round_up(max_dst_bytes + 128, 128);
+    L->src_bytes_per_hvx  = 2 * L->src_spad_half_size;
+    L->dst_bytes_per_hvx  = 2 * L->dst_spad_half_size;
 
     size_t off = 0;
-    VTCM_LAYOUT_ALLOC(off, off_w, hex_round_up(w_size, 128));
+    VTCM_LAYOUT_ALLOC(off, off_w,   hex_round_up(w_size, 128));
     VTCM_LAYOUT_ALLOC(off, off_src, L->src_bytes_per_hvx * n_hvx);
     VTCM_LAYOUT_ALLOC(off, off_dst, L->dst_bytes_per_hvx * n_hvx);
     L->total_bytes = off;

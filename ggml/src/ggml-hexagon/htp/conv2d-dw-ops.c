@@ -1042,25 +1042,134 @@ static int op_conv_2d_dw5(struct htp_ops_context * octx) {
     return HTP_STATUS_OK;
 }
 
+typedef void (*conv2d_dw_cvt_fn_t)(float * buf, uint32_t n_elems);
+
+// Expand n_elems f16 values to f32 in-place walking backwards (128B aligned buf with f32 capacity).
+static __attribute__((noinline)) void conv2d_dw_expand_f16_to_f32_inplace(float * buf, uint32_t n_elems) {
+    const uint32_t full = n_elems & ~63u;
+    const uint32_t rem  = n_elems - full;
+    if (rem > 0) {
+        const HVX_Vector     v = hvx_vmem((const __fp16 *) buf + full);
+        const HVX_VectorPair p = hvx_vec_f16_to_f32(v);
+        if (rem <= VLEN_FP32) {
+            hvx_vec_store_a(buf + full, rem * sizeof(float), Q6_V_lo_W(p));
+        } else {
+            hvx_vmem(buf + full) = Q6_V_lo_W(p);
+            hvx_vec_store_a(buf + full + VLEN_FP32, (rem - VLEN_FP32) * sizeof(float), Q6_V_hi_W(p));
+        }
+    }
+    for (int32_t i = (int32_t) full - 64; i >= 0; i -= 64) {
+        const HVX_Vector     v = hvx_vmem((const __fp16 *) buf + i);
+        const HVX_VectorPair p = hvx_vec_f16_to_f32(v);
+        hvx_vmem(buf + i + VLEN_FP32) = Q6_V_hi_W(p);
+        hvx_vmem(buf + i)             = Q6_V_lo_W(p);
+    }
+}
+
+// Pack n_elems f32 values to f16 in-place walking forwards (128B aligned buf).
+static __attribute__((noinline)) void conv2d_dw_pack_f32_to_f16_inplace(float * buf, uint32_t n_elems) {
+    uint32_t i = 0;
+    for (; i + 64 <= n_elems; i += 64) {
+        const HVX_Vector v0         = hvx_vmem(buf + i);
+        const HVX_Vector v1         = hvx_vmem(buf + i + VLEN_FP32);
+        hvx_vmem((__fp16 *) buf + i) = hvx_vec_f32_to_f16(v0, v1);
+    }
+    const uint32_t rem = n_elems - i;
+    if (rem > 0) {
+        const HVX_Vector v0 = hvx_vmem(buf + i);
+        const HVX_Vector v1 = (rem > VLEN_FP32) ? hvx_vmem(buf + i + VLEN_FP32) : Q6_V_vzero();
+        hvx_vec_store_a((__fp16 *) buf + i, rem * sizeof(__fp16), hvx_vec_f32_to_f16(v0, v1));
+    }
+}
+
 struct conv2d_dw_dma_context {
     struct htp_ops_context *                   octx;
     const struct htp_conv2d_dw_kernel_params * kp;
     struct htp_conv2d_dw_vtcm_layout           layout;
     const void *                               w_vtcm;
     conv2d_dw_compute_fn_t                     compute_fn;
+    conv2d_dw_cvt_fn_t                         expand_in_fn;
+    conv2d_dw_cvt_fn_t                         pack_out_fn;
     uint32_t                                   task_start;
     uint32_t                                   task_count;
     uint32_t                                   tasks_per_hvx;
 };
 
+struct conv2d_dw_pipe_state {
+    const struct htp_ops_context *             octx;
+    const struct htp_conv2d_dw_kernel_params * kp;
+    const struct htp_tensor *                  src1;
+    const struct htp_tensor *                  dst;
+    const void *                               w_vtcm;
+    conv2d_dw_compute_fn_t                     compute_fn;
+    conv2d_dw_cvt_fn_t                         expand_in_fn;
+    conv2d_dw_cvt_fn_t                         pack_out_fn;
+    uint8_t *                                  src_base[2];
+    uint32_t                                   src_spad_half;
+    uint32_t                                   dst_spad_half;
+    uint32_t                                   pad_top_stride;
+    uint32_t                                   task;
+    uint32_t                                   last;
+    struct conv2d_dw_task_slice                sl[2];
+    struct conv2d_dw_task_slice                out_sl;
+};
+
+static bool conv2d_dw_next_task(void * ctx, struct dma_pipe_task * task) {
+    struct conv2d_dw_pipe_state * s = (struct conv2d_dw_pipe_state *) ctx;
+    if (s->task >= s->last) {
+        return false;
+    }
+    task->row = s->task++;
+    return true;
+}
+
+static void conv2d_dw_push_in(dma_queue * dma_q, void * ctx, const struct dma_pipe_task * task, void * in_spad) {
+    struct conv2d_dw_pipe_state * s    = (struct conv2d_dw_pipe_state *) ctx;
+    const uint32_t                slot = ((uint8_t *) in_spad >= s->src_base[1]) ? 1 : 0;
+    float *                       srcb = (float *) s->src_base[slot];
+
+    conv2d_dw_get_slice(&s->sl[slot], task->row, s->src1, s->dst, s->kp);
+
+    float * src_dst = srcb + (size_t) s->sl[slot].top_pad * s->pad_top_stride;
+    dma_queue_push(dma_q,
+                   dma_make_data(src_dst, s->sl[slot].src_addr),
+                   s->src_spad_half, s->sl[slot].src_bytes,
+                   s->sl[slot].src_bytes, s->sl[slot].src_bytes > 0 ? 1 : 0);
+}
+
+static void conv2d_dw_compute(void * ctx, const struct dma_pipe_task * task, void * out_spad, void * in_spad) {
+    (void) task;
+    struct conv2d_dw_pipe_state *       s    = (struct conv2d_dw_pipe_state *) ctx;
+    const uint32_t                      slot = ((uint8_t *) in_spad >= s->src_base[1]) ? 1 : 0;
+    float *                             srcb = (float *) s->src_base[slot];
+    float *                             dstb = (float *) out_spad;
+    const struct conv2d_dw_task_slice * sl   = &s->sl[slot];
+
+    if (s->expand_in_fn && sl->src_bytes > 0) {
+        s->expand_in_fn((float *) in_spad, sl->src_bytes / sizeof(__fp16));
+    }
+    s->compute_fn(srcb, dstb, s->w_vtcm, sl, s->octx, s->kp);
+    if (s->pack_out_fn && sl->dst_bytes > 0) {
+        s->pack_out_fn(dstb, sl->dst_bytes / sizeof(__fp16));
+    }
+    s->out_sl = *sl;
+}
+
+static void conv2d_dw_push_out(dma_queue * dma_q, void * ctx, const struct dma_pipe_task * task, void * out_spad) {
+    (void) task;
+    const struct conv2d_dw_pipe_state * s = (const struct conv2d_dw_pipe_state *) ctx;
+    dma_queue_push(dma_q,
+                   dma_make_data(s->out_sl.dst_addr, out_spad),
+                   s->out_sl.dst_bytes, s->dst_spad_half,
+                   s->out_sl.dst_bytes, s->out_sl.dst_bytes > 0 ? 1 : 0);
+}
+
 static void conv2d_dw_dma_thread(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
-    const struct conv2d_dw_dma_context * ctx  = (const struct conv2d_dw_dma_context *) data;
-    const struct htp_ops_context * octx       = ctx->octx;
-    const struct htp_conv2d_dw_kernel_params * kp = ctx->kp;
-    const struct htp_conv2d_dw_vtcm_layout * L = &ctx->layout;
-    const struct htp_tensor * src1            = octx->src[1];
-    const struct htp_tensor * dst             = octx->dst;
-    conv2d_dw_compute_fn_t compute_fn         = ctx->compute_fn;
+    const struct conv2d_dw_dma_context *       ctx  = (const struct conv2d_dw_dma_context *) data;
+    const struct htp_ops_context *             octx = ctx->octx;
+    const struct htp_conv2d_dw_kernel_params * kp   = ctx->kp;
+    const struct htp_conv2d_dw_vtcm_layout *   L    = &ctx->layout;
+    const struct htp_tensor *                  dst  = octx->dst;
 
     const uint32_t first = ctx->task_start + ith * ctx->tasks_per_hvx;
     const uint32_t last  = MIN(first + ctx->tasks_per_hvx, ctx->task_start + ctx->task_count);
@@ -1070,68 +1179,35 @@ static void conv2d_dw_dma_thread(const htp_thread_t * th, unsigned int nth, unsi
 
     (void) nth;
 
-    struct htp_thread_trace * tr = th->trace;
-    dma_queue * dma_q = th->dma_q;
-
-    const uint32_t src_spad_half  = (uint32_t) L->src_spad_half_size;
-    const uint32_t dst_spad_half  = (uint32_t) L->dst_spad_half_size;
-    const uint32_t pad_top_stride = kp->pad_top_stride;
+    const uint32_t src_spad_half = (uint32_t) L->src_spad_half_size;
+    const uint32_t dst_spad_half = (uint32_t) L->dst_spad_half_size;
 
     uint8_t * vtcm_base = (uint8_t *) octx->ctx->vtcm_base;
     uint8_t * src_spad  = VTCM_LAYOUT_PTR(uint8_t, vtcm_base, L->off_src) + ith * L->src_bytes_per_hvx;
     uint8_t * dst_spad  = VTCM_LAYOUT_PTR(uint8_t, vtcm_base, L->off_dst) + ith * L->dst_bytes_per_hvx;
 
-    float * srcb2[2] = { (float *) src_spad, (float *) (src_spad + src_spad_half) };
-    float * dstb2[2] = { (float *) dst_spad, (float *) (dst_spad + dst_spad_half) };
-    struct conv2d_dw_task_slice sl2[2];
+    void * in_buf[2]  = { src_spad, src_spad + src_spad_half };
+    void * out_buf[2] = { dst_spad, dst_spad + dst_spad_half };
 
-    const uint32_t total = last - first;
+    struct conv2d_dw_pipe_state s = {
+        .octx           = octx,
+        .kp             = kp,
+        .src1           = octx->src[1],
+        .dst            = dst,
+        .w_vtcm         = ctx->w_vtcm,
+        .compute_fn     = ctx->compute_fn,
+        .expand_in_fn   = ctx->expand_in_fn,
+        .pack_out_fn    = ctx->pack_out_fn,
+        .src_base       = { src_spad, src_spad + src_spad_half },
+        .src_spad_half  = src_spad_half,
+        .dst_spad_half  = dst_spad_half,
+        .pad_top_stride = kp->pad_top_stride,
+        .task           = first,
+        .last           = last,
+    };
 
-    for (uint32_t i = 0; i < total && i < 2; ++i) {
-        conv2d_dw_get_slice(&sl2[i], first + i, src1, dst, kp);
-
-        dma_queue_push(dma_q,
-                       dma_make_data(dst->data, dstb2[i]),
-                       sl2[i].dst_bytes, dst_spad_half,
-                       sl2[i].dst_bytes, 0);
-
-        float * src_dst = srcb2[i] + (size_t) sl2[i].top_pad * pad_top_stride;
-        dma_queue_push(dma_q,
-                       dma_make_data(src_dst, sl2[i].src_addr),
-                       src_spad_half, sl2[i].src_bytes,
-                       sl2[i].src_bytes, sl2[i].src_bytes > 0 ? 1 : 0);
-    }
-
-    for (uint32_t i = 0; i < total; ++i) {
-        const uint32_t task = first + i;
-        const uint32_t buf  = i & 1u;
-        float * srcb = srcb2[buf];
-        float * dstb = dstb2[buf];
-
-        dma_queue_pop(dma_q);
-        dma_queue_pop(dma_q);
-
-        htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) task);
-        compute_fn(srcb, dstb, ctx->w_vtcm, &sl2[buf], octx, kp);
-        htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) task);
-
-        dma_queue_push(dma_q,
-                       dma_make_data(sl2[buf].dst_addr, dstb),
-                       sl2[buf].dst_bytes, dst_spad_half,
-                       sl2[buf].dst_bytes, sl2[buf].dst_bytes > 0 ? 1 : 0);
-
-        if (i + 2 < total) {
-            conv2d_dw_get_slice(&sl2[buf], task + 2, src1, dst, kp);
-
-            float * src_dst = srcb + (size_t) sl2[buf].top_pad * pad_top_stride;
-            dma_queue_push(dma_q,
-                           dma_make_data(src_dst, sl2[buf].src_addr),
-                           src_spad_half, sl2[buf].src_bytes,
-                           sl2[buf].src_bytes, sl2[buf].src_bytes > 0 ? 1 : 0);
-        }
-    }
-
-    dma_queue_flush(dma_q);
+    dma_pipe_io_run(th->dma_q, th->trace, &s, in_buf, out_buf,
+                    conv2d_dw_next_task, conv2d_dw_push_in, conv2d_dw_compute, conv2d_dw_push_out);
 
     FARF(HIGH, "conv2d_dw-f32-dma %d/%d: %ux%ux%ux%u -> %ux%ux%ux%u (%u:%u)\n",
          ith, nth, kp->w, kp->h, kp->c, dst->ne[3], kp->ow, kp->oh, kp->c, dst->ne[3], first, last);
@@ -1154,18 +1230,15 @@ int op_conv_2d_dw(struct htp_ops_context * octx) {
         return op_conv_2d_dw5(octx);
     }
 
-    const uint32_t pad_rows      = (kp->pad_top_stride > 0) ? 4 : 0;
-    const uint32_t max_ih_chunk  = MIN(kp->h, (kp->oh_chunk - 1) * (uint32_t) kp->s1 + (kp->kh - 1) * (uint32_t) kp->d1 + 1);
-    const uint32_t max_src_bytes = (max_ih_chunk + pad_rows) * kp->row_src_bytes + 128;
-    const uint32_t max_dst_bytes = kp->oh_chunk * kp->row_dst_bytes + 128;
-
     const struct htp_tensor * src0 = octx->src[0];
+    const bool     cwhn            = (kp->flags & HTP_CONV2D_DW_FLAG_CWHN) != 0;
     const bool     is_f16          = (kp->flags & HTP_CONV2D_DW_FLAG_F16) != 0;
     const uint32_t elem_size       = is_f16 ? sizeof(__fp16) : sizeof(float);
     const uint32_t w_size          = src0->size;
 
     struct htp_conv2d_dw_vtcm_layout layout;
-    htp_conv2d_dw_vtcm_layout_build(&layout, max_src_bytes, max_dst_bytes, w_size, kp->n_hvx);
+    htp_conv2d_dw_vtcm_layout_build(&layout, kp->w, kp->h, kp->c, kp->kh, kp->ow, kp->oh_chunk,
+                                    kp->s1, kp->d1, cwhn, kp->pad_top_stride > 0, w_size, kp->n_hvx);
 
     uint8_t * vtcm_base = (uint8_t *) octx->ctx->vtcm_base;
     void *    w_vtcm    = VTCM_LAYOUT_PTR(void, vtcm_base, layout.off_w);
@@ -1201,6 +1274,8 @@ int op_conv_2d_dw(struct htp_ops_context * octx) {
         .layout           = layout,
         .w_vtcm           = w_vtcm,
         .compute_fn       = conv2d_dw_kernels[kp->kernel_type][is_f16 ? 1 : 0],
+        .expand_in_fn     = (octx->src[1]->type == HTP_TYPE_F16) ? conv2d_dw_expand_f16_to_f32_inplace : NULL,
+        .pack_out_fn      = (octx->dst->type    == HTP_TYPE_F16) ? conv2d_dw_pack_f32_to_f16_inplace   : NULL,
         .task_start       = task_start,
         .task_count       = task_count,
         .tasks_per_hvx    = tasks_per_hvx,
