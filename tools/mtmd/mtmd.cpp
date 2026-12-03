@@ -1416,12 +1416,7 @@ struct mtmd_context {
                 } break;
             case PROJECTOR_TYPE_GRANITE_DOCLING_V2:
                 {
-                    // https://huggingface.co/ibm-granite/granite-docling-v2-2b
-                    //   <fake_token_around_image><row_1_col_1> (tile) ...\n
-                    //   ...
-                    //   \n<fake_token_around_image><global-img> (thumbnail) <fake_token_around_image>
-                    // Tiles come first (raster order, one row marker per tile), the thumbnail last,
-                    // and there is no wrapper token outside the replacement text.
+                    // Tiles are emitted in raster order, followed by the thumbnail when present.
                     img_beg            = "";
                     img_end            = "";
                     sli_img_start_tmpl = "<fake_token_around_image><row_%d_col_%d>";
