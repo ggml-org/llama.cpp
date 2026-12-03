@@ -319,7 +319,8 @@ void llama_kv_cache_msa_context::set_input_pos_slot(ggml_tensor * dst, const lla
 
         std::vector<int32_t> map(n_pos, 0);
 
-        for (uint32_t j = 0; j < cells.size(); ++j) {
+        const uint32_t n_cells = cells.used_max_p1();
+        for (uint32_t j = 0; j < n_cells; ++j) {
             if (cells.is_empty(j) || !cells.seq_has(j, seq_id)) {
                 continue;
             }
@@ -368,7 +369,8 @@ void llama_kv_cache_msa_context::set_input_pos_mask(ggml_tensor * dst, const lla
 
         const llama_pos p1 = ubatch->pos[i];
 
-        for (uint32_t j = 0; j < cells.size(); ++j) {
+        const uint32_t n_cells = cells.used_max_p1();
+        for (uint32_t j = 0; j < n_cells; ++j) {
             if (cells.is_empty(j) || !cells.seq_has(j, seq_id)) {
                 continue;
             }
@@ -392,4 +394,34 @@ void llama_kv_cache_msa_context::set_input_pos_mask(ggml_tensor * dst, const lla
             data[i*n_pos + p0] = 0.0f;
         }
     }
+}
+
+bool llama_kv_cache_msa_context::is_pos_identity(const llama_ubatch * ubatch, int64_t n_ps) const {
+    if (!ubatch || !ubatch->seq_id || ubatch->n_tokens == 0 || ubatch->n_seqs_unq != 1) {
+        return false;
+    }
+
+    if ((int64_t) get_base()->get_n_kv() < n_ps || (int64_t) get_idx()->get_n_kv() < n_ps) {
+        return false;
+    }
+
+    const llama_seq_id seq_id = ubatch->seq_id[0][0];
+    const auto & cells_base = kv->get_base()->get_cells(seq_id);
+    const auto & cells_idx  = kv->get_idx()->get_cells(seq_id);
+
+    const uint32_t n_cells = cells_base.used_max_p1();
+    if (n_cells == 0 || (int64_t) n_cells > n_ps || cells_idx.used_max_p1() != n_cells) {
+        return false;
+    }
+
+    for (uint32_t j = 0; j < n_cells; ++j) {
+        if (cells_base.is_empty(j) || !cells_base.seq_has(j, seq_id) || cells_base.pos_get(j) != (llama_pos) j) {
+            return false;
+        }
+        if (cells_idx.is_empty(j) || !cells_idx.seq_has(j, seq_id) || cells_idx.pos_get(j) != (llama_pos) j) {
+            return false;
+        }
+    }
+
+    return true;
 }

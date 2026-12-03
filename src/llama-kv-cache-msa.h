@@ -135,6 +135,8 @@ public:
     // positions without a cell map to cell 0, consumers must mask them assumes one sequence per stream
     void set_input_pos_slot(ggml_tensor * dst, const llama_ubatch * ubatch) const;
     void set_input_pos_mask(ggml_tensor * dst, const llama_ubatch * ubatch) const;
+    // true when every live cell in the single-stream ubatch sits at cell_idx == pos (zero-copy indexer K)
+    bool is_pos_identity(const llama_ubatch * ubatch, int64_t n_ps) const;
 
 private:
     llama_kv_cache_msa * kv;

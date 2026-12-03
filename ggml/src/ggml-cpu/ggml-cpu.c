@@ -2568,10 +2568,14 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
                 n_tasks = n_threads;
             } break;
         case GGML_OP_POOL_1D:
-        case GGML_OP_POOL_2D:
         case GGML_OP_POOL_2D_BACK:
             {
                 n_tasks = 1;
+            } break;
+        case GGML_OP_POOL_2D:
+            {
+                const int64_t n_rows = node->ne[1] * node->ne[2] * node->ne[3];
+                n_tasks = MIN(n_threads, (int) MAX(1, n_rows));
             } break;
         case GGML_OP_UPSCALE:
         case GGML_OP_PAD:
@@ -3143,17 +3147,20 @@ struct ggml_cplan ggml_graph_plan(
                 case GGML_OP_FLASH_ATTN_EXT:
                     {
                         const int64_t neq2 = node->src[0]->ne[2]; // number of query heads
+                        const int64_t neq3 = node->src[0]->ne[3];
                         const int64_t DK = node->src[1]->ne[0];
                         const int64_t DV = node->src[2]->ne[0];
+                        const size_t pad = CACHE_LINE_SIZE / sizeof(float);
 
                         // Tiled flash attention scratch (tile sizes defined in common.h)
-                        // Per-thread: Q_q + KQ + mask + VKQ32 + V32 + K_f32 + padding
-                        size_t prefill  = sizeof(float)*(GGML_FA_TILE_Q*DK + 2*GGML_FA_TILE_Q*GGML_FA_TILE_KV + GGML_FA_TILE_Q*DV + GGML_FA_TILE_KV*DV + GGML_FA_TILE_KV*DK)*n_tasks;
+                        // Per-thread: Q_q + KQ + mask + VKQ32 + V32 + K_f32 + K_tmp + padding
+                        size_t prefill  = sizeof(float)*(GGML_FA_TILE_Q*DK + 2*GGML_FA_TILE_Q*GGML_FA_TILE_KV + GGML_FA_TILE_Q*DV + GGML_FA_TILE_KV*DV + (GGML_FA_TILE_KV + 1)*DK + pad)*n_tasks;
 
                         // Decode path: n_kv_chunks = n_tasks (one chunk per thread)
-                        // Per-thread: VKQ accmulator (DV), partial M, partial S + intra-thread scratch for V, Q and VKQ
+                        // Per-thread GQA decode scratch + partials across all (neq2 * neq3) query heads
                         size_t n_chunks = n_tasks;
-                        size_t decode   = sizeof(float)*(neq2*n_chunks*(2+DV) + n_tasks*(DK + 2*DV));
+                        size_t decode_scratch = GGML_FA_DECODE_G_TILE*(DK + DV + GGML_FA_DECODE_KV_TILE) + GGML_FA_DECODE_KV_TILE*(DV + 1) + pad;
+                        size_t decode   = sizeof(float)*(neq2*neq3*n_chunks*(2+DV) + n_tasks*decode_scratch);
 
                         cur += MAX(prefill, decode);
                     } break;
@@ -3248,6 +3255,52 @@ static int ggml_cpu_try_fuse_ops(
 
                 ggml_compute_forward_rms_norm_mul_fused(params, node, mul_node);
                 return 1;
+            }
+        }
+    } else if (node->op == GGML_OP_MUL) {
+        // mHC pre/post weight chain: MUL(raw, scalar_scale) -> ADD(base) -> SIGMOID -> SCALE_BIAS
+        // optionally fused directly into the following DSV4_HC_PRE or DSV4_HC_POST op
+        const enum ggml_op hc_chain[] = { GGML_OP_MUL, GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_SCALE };
+        if (ggml_can_fuse(cgraph, node_n, hc_chain, 4)) {
+            struct ggml_tensor * add_node   = cgraph->nodes[node_n + 1];
+            struct ggml_tensor * sig_node   = cgraph->nodes[node_n + 2];
+            struct ggml_tensor * scale_node = cgraph->nodes[node_n + 3];
+            const struct ggml_tensor * raw      = node->src[0];
+            const struct ggml_tensor * scale_in = node->src[1];
+            const struct ggml_tensor * base     = (add_node->src[0] == node) ? add_node->src[1] : add_node->src[0];
+
+            if (ggml_get_unary_op(sig_node) == GGML_UNARY_OP_SIGMOID &&
+                raw->type == GGML_TYPE_F32 && scale_in->type == GGML_TYPE_F32 &&
+                base->type == GGML_TYPE_F32 && scale_node->type == GGML_TYPE_F32 &&
+                raw->ne[2] == 1 && raw->ne[3] == 1 &&
+                ggml_nelements(scale_in) == 1 &&
+                base->ne[0] == raw->ne[0] && base->ne[1] == 1 && base->ne[2] == 1 && base->ne[3] == 1 &&
+                sig_node->src[0] == add_node && scale_node->src[0] == sig_node) {
+
+                const float scale_out = ggml_get_op_params_f32(scale_node, 0);
+                const float bias_out  = ggml_get_op_params_f32(scale_node, 1);
+
+                if (node_n + 4 < cgraph->n_nodes && ggml_node_has_n_uses(cgraph, node_n + 3, 1)) {
+                    struct ggml_tensor * next = cgraph->nodes[node_n + 4];
+                    if ((next->flags & GGML_TENSOR_FLAG_COMPUTE) != 0) {
+                        if (next->op == GGML_OP_DSV4_HC_PRE &&
+                            next->src[1] == scale_node &&
+                            next->src[0]->type == GGML_TYPE_F32 &&
+                            ggml_get_op_params_i32(next, 1) == 0) {
+                            ggml_compute_forward_dsv4_hc_pre_affine_fused(params, next, raw, scale_in, base, scale_out, bias_out);
+                            return 4;
+                        }
+                        if (next->op == GGML_OP_DSV4_HC_POST &&
+                            next->src[2] == scale_node &&
+                            next->src[0]->type == GGML_TYPE_F32) {
+                            ggml_compute_forward_dsv4_hc_post_affine_fused(params, next, raw, scale_in, base, scale_out, bias_out);
+                            return 4;
+                        }
+                    }
+                }
+
+                ggml_compute_forward_affine_sigmoid_scale_fused(params, scale_node, raw, scale_in, base, scale_out, bias_out);
+                return 3;
             }
         }
     }
