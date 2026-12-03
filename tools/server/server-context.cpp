@@ -68,11 +68,6 @@ static common_speculative_output_limits server_output_limits(const common_params
     return result;
 }
 
-static bool server_spec_needs_checkpoint(common_context_seq_rm_type type, const llama_context * ctx, size_t n_draft) {
-    return type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
-        (type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx));
-}
-
 // a checkpoint restore dropped tokens the target had accepted - re-accept them rather than verify again
 static std::vector<llama_token> server_accept_replay(
         common_sampler * smpl,
@@ -3942,9 +3937,12 @@ private:
 
             const size_t n_draft_physical = draft.size() + slot.spec_dead_rows;
             if (n_draft_physical > 0) {
-                const bool checkpoint_dft = server_spec_needs_checkpoint(ctx_dft_seq_rm_type, ctx_dft, n_draft_physical);
+                const bool use_ckpt_dft_rs =
+                    ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft_physical > llama_n_rs_seq(ctx_dft);
                 const bool use_ckpt_tgt =
-                    server_spec_needs_checkpoint(ctx_tgt_seq_rm_type, ctx_tgt, n_draft_physical) || checkpoint_dft;
+                    ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
+                    (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft_physical > llama_n_rs_seq(ctx_tgt)) ||
+                    use_ckpt_dft || use_ckpt_dft_rs;
 
                 if (use_ckpt_tgt) {
                     //const int64_t t_start = ggml_time_us();
@@ -3960,7 +3958,7 @@ private:
                             (float) ckpt.data_dft.size() / 1024 / 1024);
                 }
 
-                if (checkpoint_dft && ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS) {
+                if (use_ckpt_dft_rs) {
                     ckpt.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
                 }
             }
@@ -4955,9 +4953,13 @@ private:
                 const uint32_t n_rollback = n_draft_physical + 1 - accepted.size();
 
                 // the recurrent snapshots are only guaranteed for batches of up to n_rs_seq + 1 tokens, so a longer draft uses its checkpoint
-                const bool use_ckpt_dft = server_spec_needs_checkpoint(ctx_dft_seq_rm_type, slot.ctx_dft, n_draft_physical);
+                const bool use_ckpt_dft =
+                    ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
+                    (ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft_physical > llama_n_rs_seq(slot.ctx_dft));
                 const bool use_ckpt_tgt =
-                    server_spec_needs_checkpoint(ctx_tgt_seq_rm_type, slot.ctx_tgt, n_draft_physical) || use_ckpt_dft;
+                    ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
+                    (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft_physical > llama_n_rs_seq(slot.ctx_tgt)) ||
+                    use_ckpt_dft;
 
                 // check for partial draft acceptance
                 if (n_rollback > 0) {
