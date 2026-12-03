@@ -1615,12 +1615,19 @@ static int ggml_cuda_mmq_few_min_ncols(const ggml_type type, const int cc, const
         }
         return fp4 ? 6 : 7;
     }
-    // F8_E4M3: only on Blackwell (cc 12.x), tuned on RTX 5090 and DGX Spark (faster than MMVF and cuBLASLt from 2 columns)
+    // F8_E4M3: tuned on RTX 5090 and DGX Spark (Blackwell), RTX 4090 (Ada) and RTX 3090 Ti (Ampere)
     if (type == GGML_TYPE_F8_E4M3) {
-        if (!blackwell_mma_available(cc)) {
-            return 0;
+        if (blackwell_mma_available(cc)) {
+            return 2;
         }
-        return 2;
+        // Ada needs its own device code, as the E4M3 to FP16 conversion has a hardware instruction only from sm_89
+        if (cc == GGML_CUDA_CC_ADA_LOVELACE && ggml_cuda_highest_compiled_arch(cc) == GGML_CUDA_CC_ADA_LOVELACE) {
+            return 4; // equal to MMVF at 2-3 columns
+        }
+        if (cc == GGML_CUDA_CC_AMPERE_GA10X) {
+            return 6; // slower than MMVF at 2-4 columns, equal at 5
+        }
+        return 0;
     }
     if (cc == GGML_CUDA_CC_GB10) { // tuned on DGX Spark GB10, also for MUL_MAT_ID
         return type == GGML_TYPE_IQ4_XS || type == GGML_TYPE_IQ4_NL ? 8 : 2;
