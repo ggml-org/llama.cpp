@@ -150,7 +150,7 @@ template <bool do_multiply = false, bool do_add = false>
 static void rms_norm_f32(const float* x, float* dst, const int ncols,
     const int64_t src_stride_col, const int64_t src_stride_row, const int64_t src_stride_channel, const int64_t src_stride_sample,
     const int64_t dst_stride_col, const int64_t dst_stride_row, const int64_t dst_stride_channel, const int64_t dst_stride_sample,
-    const float eps, const sycl::nd_item<3>& item_ct1, float* s_sum, int block_size,
+    const float eps, const sycl::nd_item<3>& item_ct1, float* s_sum, int block_size, const bool f4,
     const float* mul = nullptr, const int64_t mul_stride_row = 0, const int64_t mul_stride_channel = 0,
     const int64_t mul_stride_sample = 0, const int mul_nrows = 0, const int mul_nchannels = 0, const int mul_nsamples = 0,
     const float* add = nullptr, const int64_t add_stride_row = 0, const int64_t add_stride_channel = 0,
@@ -190,8 +190,9 @@ static void rms_norm_f32(const float* x, float* dst, const int ncols,
 
     float tmp = 0.0f; // partial sum for thread in warp
 
-    // float4 path for contiguous, 16-byte aligned rows (decode), views and odd lengths stay strided
-    bool contig = src_stride_col == 1 && dst_stride_col == 1 && ncols % 4 == 0 && (uintptr_t) x % 16 == 0 &&
+    // float4 path for contiguous, 16-byte aligned rows (decode), views and odd lengths stay strided.
+    // GGML_SYCL_RMS_NORM_F4=1 only (upstream #31753): a different summation order than the release's strided loop.
+    bool contig = f4 && src_stride_col == 1 && dst_stride_col == 1 && ncols % 4 == 0 && (uintptr_t) x % 16 == 0 &&
                   (uintptr_t) dst % 16 == 0;
     if constexpr (do_multiply) {
         contig = contig && (uintptr_t) mul % 16 == 0;
@@ -401,6 +402,7 @@ static void rms_norm_f32_sycl(const float* x, float* dst, const int ncols, const
     // printf("%s ncols=%d, nrows=%d, WARP_SIZE=%d\n", __func__, ncols, nrows, WARP_SIZE);
 
     const sycl::range<3> global_dims(nsamples, nchannels, nrows);
+    const bool f4 = g_ggml_sycl_rms_norm_f4 != 0; // GGML_SYCL_RMS_NORM_F4
     if (ncols < 1024) {
         const sycl::range<3> block_dims(1, 1, WARP_SIZE);
         stream->submit([&](sycl::handler& cgh) {
@@ -411,7 +413,7 @@ static void rms_norm_f32_sycl(const float* x, float* dst, const int ncols, const
                     rms_norm_f32(x, dst, ncols,
                         src_stride_col, src_stride_row, src_stride_channel, src_stride_sample,
                         dst_stride_col, dst_stride_row, dst_stride_channel, dst_stride_sample,
-                        eps, item_ct1, nullptr, WARP_SIZE);
+                        eps, item_ct1, nullptr, WARP_SIZE, f4);
                 });
             });
     }
@@ -434,7 +436,7 @@ static void rms_norm_f32_sycl(const float* x, float* dst, const int ncols, const
                     rms_norm_f32(x, dst, ncols,
                         src_stride_col, src_stride_row, src_stride_channel, src_stride_sample,
                         dst_stride_col, dst_stride_row, dst_stride_channel, dst_stride_sample,
-                        eps, item_ct1, get_pointer(s_sum_acc_ct1), work_group_size);
+                        eps, item_ct1, get_pointer(s_sum_acc_ct1), work_group_size, f4);
                 });
             });
     }
@@ -446,6 +448,7 @@ static void rms_norm_scale_f32_sycl(const float* x, float* dst, const int ncols,
     const int64_t dst_stride_col, const int64_t dst_stride_row, const int64_t dst_stride_channel, const int64_t dst_stride_sample,
     const float eps, const float scale_mul, queue_ptr stream, int device) {
     const sycl::range<3> global_dims(nsamples, nchannels, nrows);
+    const bool f4 = g_ggml_sycl_rms_norm_f4 != 0; // GGML_SYCL_RMS_NORM_F4
     if (ncols < 1024) {
         const sycl::range<3> block_dims(1, 1, WARP_SIZE);
         stream->submit([&](sycl::handler& cgh) {
@@ -456,7 +459,7 @@ static void rms_norm_scale_f32_sycl(const float* x, float* dst, const int ncols,
                     rms_norm_f32(x, dst, ncols,
                         src_stride_col, src_stride_row, src_stride_channel, src_stride_sample,
                         dst_stride_col, dst_stride_row, dst_stride_channel, dst_stride_sample,
-                        eps, item_ct1, nullptr, WARP_SIZE,
+                        eps, item_ct1, nullptr, WARP_SIZE, f4,
                         nullptr, 0, 0, 0, 0, 0, 0,
                         nullptr, 0, 0, 0, 0, 0, 0,
                         scale_mul);
@@ -477,7 +480,7 @@ static void rms_norm_scale_f32_sycl(const float* x, float* dst, const int ncols,
                     rms_norm_f32(x, dst, ncols,
                         src_stride_col, src_stride_row, src_stride_channel, src_stride_sample,
                         dst_stride_col, dst_stride_row, dst_stride_channel, dst_stride_sample,
-                        eps, item_ct1, get_pointer(s_sum_acc_ct1), work_group_size,
+                        eps, item_ct1, get_pointer(s_sum_acc_ct1), work_group_size, f4,
                         nullptr, 0, 0, 0, 0, 0, 0,
                         nullptr, 0, 0, 0, 0, 0, 0,
                         scale_mul);
@@ -494,6 +497,7 @@ static void rms_norm_mul_f32_sycl(const float* x, const float* mul, float* dst, 
         const int mul_nrows, const int mul_nchannels, const int mul_nsamples,
         const float eps, queue_ptr stream, int device) {
     const sycl::range<3> global_dims(nsamples, nchannels, nrows);
+    const bool f4 = g_ggml_sycl_rms_norm_f4 != 0; // GGML_SYCL_RMS_NORM_F4
     if (ncols < 1024) {
         const sycl::range<3> block_dims(1, 1, WARP_SIZE);
         stream->submit([&](sycl::handler& cgh) {
@@ -504,7 +508,7 @@ static void rms_norm_mul_f32_sycl(const float* x, const float* mul, float* dst, 
                     rms_norm_f32<true>(x, dst, ncols,
                         src_stride_col, src_stride_row, src_stride_channel, src_stride_sample,
                         dst_stride_col, dst_stride_row, dst_stride_channel, dst_stride_sample,
-                        eps, item_ct1, nullptr, WARP_SIZE,
+                        eps, item_ct1, nullptr, WARP_SIZE, f4,
                         mul, mul_stride_row, mul_stride_channel, mul_stride_sample, mul_nrows, mul_nchannels, mul_nsamples);
                 });
             });
@@ -522,7 +526,7 @@ static void rms_norm_mul_f32_sycl(const float* x, const float* mul, float* dst, 
                     rms_norm_f32<true>(x, dst, ncols,
                         src_stride_col, src_stride_row, src_stride_channel, src_stride_sample,
                         dst_stride_col, dst_stride_row, dst_stride_channel, dst_stride_sample,
-                        eps, item_ct1, get_pointer(s_sum_acc_ct1), work_group_size,
+                        eps, item_ct1, get_pointer(s_sum_acc_ct1), work_group_size, f4,
                         mul, mul_stride_row, mul_stride_channel, mul_stride_sample, mul_nrows, mul_nchannels, mul_nsamples);
                 });
             });
@@ -539,6 +543,7 @@ static void rms_norm_mul_add_f32_sycl(const float* x, const float* mul, const fl
         const int add_nrows, const int add_nchannels, const int add_nsamples,
         const float eps, queue_ptr stream, int device) {
     const sycl::range<3> global_dims(nsamples, nchannels, nrows);
+    const bool f4 = g_ggml_sycl_rms_norm_f4 != 0; // GGML_SYCL_RMS_NORM_F4
     if (ncols < 1024) {
         const sycl::range<3> block_dims(1, 1, WARP_SIZE);
         stream->submit([&](sycl::handler& cgh) {
@@ -549,7 +554,7 @@ static void rms_norm_mul_add_f32_sycl(const float* x, const float* mul, const fl
                     rms_norm_f32<true, true>(x, dst, ncols,
                         src_stride_col, src_stride_row, src_stride_channel, src_stride_sample,
                         dst_stride_col, dst_stride_row, dst_stride_channel, dst_stride_sample,
-                        eps, item_ct1, nullptr, WARP_SIZE,
+                        eps, item_ct1, nullptr, WARP_SIZE, f4,
                         mul, mul_stride_row, mul_stride_channel, mul_stride_sample, mul_nrows, mul_nchannels, mul_nsamples,
                         add, add_stride_row, add_stride_channel, add_stride_sample, add_nrows, add_nchannels, add_nsamples);
                 });
@@ -568,7 +573,7 @@ static void rms_norm_mul_add_f32_sycl(const float* x, const float* mul, const fl
                     rms_norm_f32<true, true>(x, dst, ncols,
                         src_stride_col, src_stride_row, src_stride_channel, src_stride_sample,
                         dst_stride_col, dst_stride_row, dst_stride_channel, dst_stride_sample,
-                        eps, item_ct1, get_pointer(s_sum_acc_ct1), work_group_size,
+                        eps, item_ct1, get_pointer(s_sum_acc_ct1), work_group_size, f4,
                         mul, mul_stride_row, mul_stride_channel, mul_stride_sample, mul_nrows, mul_nchannels, mul_nsamples,
                         add, add_stride_row, add_stride_channel, add_stride_sample, add_nrows, add_nchannels, add_nsamples);
                 });
