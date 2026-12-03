@@ -295,7 +295,8 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
                 const gpu_arch arch = ggml_sycl_info().devices[device].hw_info.arch;
                 const bool vec_decode = (arch == gpu_arch::intel_gpu_bmg_g21 ||
                                          arch == gpu_arch::intel_gpu_bmg_g31) && Q->ne[0] == 256;
-                if (vec_decode || !gqa_opt_applies) {
+                // GGML_SYCL_FA_VEC_D256=1 only (upstream a07831a00): the release keeps the tile kernel here.
+                if ((g_ggml_sycl_fa_vec_d256 && vec_decode) || !gqa_opt_applies) {
                     return BEST_FATTN_KERNEL_VEC;
                 }
             }

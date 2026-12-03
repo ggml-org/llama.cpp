@@ -78,6 +78,7 @@ extern int g_ggml_sycl_gdn_upstream;
 extern int g_ggml_sycl_rms_norm_f4;
 extern int g_ggml_sycl_fuse_add_rms_mul;
 extern int g_ggml_sycl_fa_tile_gqa_partial;
+extern int g_ggml_sycl_fa_vec_d256;
 extern int g_ggml_sycl_mmvq_wide;
 extern int g_ggml_sycl_enable_xmx_esimd;
 extern int g_ggml_sycl_xmx_max_cols;
