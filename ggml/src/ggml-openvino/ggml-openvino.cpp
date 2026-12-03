@@ -12,10 +12,10 @@
 
 #include <algorithm>
 #include <atomic>
-#include <chrono>
-#include <condition_variable>
 #include <cerrno>
+#include <chrono>
 #include <climits>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -53,6 +53,11 @@
 #    include <unistd.h>
 #endif
 
+// GGML_OPENVINO_SPILL_RESIDENT needs MADV_PAGEOUT (Linux 5.4)
+#if defined(__linux__) && defined(MADV_PAGEOUT)
+#    define GGML_OPENVINO_SPILL_LIMITER
+#endif
+
 // =====================================================
 // OpenVINO Buffer Implementation using ov::Tensor
 // =====================================================
@@ -71,12 +76,32 @@
 // =====================================================
 
 namespace {
-#ifdef __linux__
+#ifdef GGML_OPENVINO_SPILL_LIMITER
+// Live ggml_openvino_spill_trim_scope objects, how many have started, and when the last one ended.
+std::atomic<int> spill_scopes{0};
+std::atomic<int> spill_scope_starts{0};
+std::atomic<int64_t> spill_scope_end_us{0};
+
+enum spill_call { SPILL_MINCORE, SPILL_MSYNC, SPILL_PAGEOUT, SPILL_FILE_PAGEOUT, SPILL_FILE_WILLNEED, SPILL_CALLS };
+
+// Logs the first failure of each call only: the later ones fail the same way.
+void spill_warn_once(spill_call call) {
+    static const char * names[SPILL_CALLS] = {"mincore", "msync", "madvise(MADV_PAGEOUT)",
+                                              "madvise(MADV_PAGEOUT) of the model file",
+                                              "madvise(MADV_WILLNEED) of the model file"};
+    static std::atomic<bool> warned[SPILL_CALLS];
+    if (!warned[call].exchange(true)) {
+        GGML_LOG_WARN("ggml-openvino: GGML_OPENVINO_SPILL_RESIDENT: %s failed: %s\n", names[call], strerror(errno));
+    }
+}
+
 // GGML_OPENVINO_SPILL_RESIDENT: keep at most a budget of a spilled weight buffer (GGML_OPENVINO_SPILL_DIR) in RAM.
 // Spilled pages are file-backed, but the kernel only evicts them under memory pressure, so on a machine with free
 // RAM the whole buffer stays resident. A thread writes the dirty pages to the file and drops them: after every half
 // budget of weight writes while the model loads, and whenever the resident part exceeds the budget while
-// compile_model reads the weights back. It checks less often once nothing needs trimming.
+// compile_model reads the weights back (ggml_openvino_spill_trim_scope). Outside of these it sleeps without measuring.
+// When a page-out frees almost nothing (pages no longer mapped, e.g. after the GPU weight release), it waits longer
+// before the next one, until the next scope starts.
 class spill_resident_limiter {
   public:
     spill_resident_limiter(void * data, size_t size, size_t budget) :
@@ -96,6 +121,7 @@ class spill_resident_limiter {
     // Called after a write into the buffer. Written pages are resident, so after every budget / 2 bytes the thread
     // pages out without measuring. Writing the pages to disk takes as long as converting them, so it runs alongside.
     void note_write(size_t bytes) {
+        last_write_us_ = ggml_time_us();
         if ((written_ += bytes) >= budget_ / 2) {
             written_ = 0;
             {
@@ -107,6 +133,14 @@ class spill_resident_limiter {
     }
 
   private:
+    static constexpr int64_t active_us = 10 * 1000 * 1000;
+
+    // While the model loads or a ggml_openvino_spill_trim_scope is alive, and for 10 s after.
+    bool active() const {
+        const int64_t now = ggml_time_us();
+        return spill_scopes > 0 || now - last_write_us_ < active_us || now - spill_scope_end_us < active_us;
+    }
+
     // Estimated from a sample: mincore looks up every page in the page cache, which takes ~65 ms for 7 GB.
     size_t resident_bytes() {
         constexpr size_t run = 16, stride = 1024;  // pages
@@ -116,7 +150,8 @@ class spill_resident_limiter {
             const size_t len = std::min(run * page_, size_ - off);
             const size_t n = (len + page_ - 1) / page_;
             if (mincore(static_cast<char *>(data_) + off, len, pages) != 0) {
-                return 0;
+                spill_warn_once(SPILL_MINCORE);
+                return size_;  // unknown: page out
             }
             for (size_t i = 0; i < n; i++) {
                 resident += pages[i] & 1;
@@ -126,40 +161,49 @@ class spill_resident_limiter {
         return sampled ? static_cast<size_t>(double(resident) / sampled * size_) : 0;
     }
 
-    void trim() {
-        std::lock_guard<std::mutex> lock(trim_mutex_);
-        if (resident_bytes() > budget_) {
-            page_out();
+    void page_out() {
+        // dirty file pages cannot be dropped until written back
+        if (msync(data_, size_, MS_SYNC) != 0) {
+            spill_warn_once(SPILL_MSYNC);
+        }
+        if (madvise(data_, size_, MADV_PAGEOUT) != 0) {
+            spill_warn_once(SPILL_PAGEOUT);
         }
     }
 
-    void page_out() {
-        // dirty file pages cannot be dropped until written back
-        msync(data_, size_, MS_SYNC);
-#    ifdef MADV_PAGEOUT
-        madvise(data_, size_, MADV_PAGEOUT);
-#    else
-        madvise(data_, size_, MADV_DONTNEED);  // unmaps; the clean pages stay reclaimable page cache
-#    endif
-        last_trim_ = std::chrono::steady_clock::now();
-    }
-
     void run() {
+        int64_t last_trim_us = 0;
+        int misses = 0;  // measured page-outs in a row that freed almost nothing
+        int scope_starts = spill_scope_starts;
         std::unique_lock<std::mutex> lock(wake_mutex_);
         while (!stop_) {
-            const bool recent = std::chrono::steady_clock::now() - last_trim_.load() < std::chrono::seconds(10);
-            wake_.wait_for(lock, recent ? std::chrono::milliseconds(50) : std::chrono::milliseconds(200),
-                           [this] { return stop_ || page_out_requested_; });
+            if (scope_starts != spill_scope_starts) {  // a new compile or weight rewrite: measure again soon
+                scope_starts = spill_scope_starts;
+                misses = 0;
+            }
+            std::chrono::milliseconds wait(500);  // idle: only checks whether a load or compile started
+            if (active()) {
+                wait = std::chrono::milliseconds(ggml_time_us() - last_trim_us < active_us ? 50 : 200) * (1 << misses);
+            }
+            wake_.wait_for(lock, wait, [this] { return stop_ || page_out_requested_; });
             if (stop_) {
                 break;
             }
             const bool requested = std::exchange(page_out_requested_, false);
+            if (!requested && !active()) {
+                misses = 0;
+                continue;
+            }
             lock.unlock();
             if (requested) {
-                std::lock_guard<std::mutex> trim_lock(trim_mutex_);
                 page_out();
+                last_trim_us = ggml_time_us();
+            } else if (const size_t before = resident_bytes(); before > budget_) {
+                page_out();
+                last_trim_us = ggml_time_us();
+                misses = resident_bytes() + budget_ / 8 > before ? std::min(misses + 1, 6) : 0;
             } else {
-                trim();
+                misses = 0;
             }
             lock.lock();
         }
@@ -170,8 +214,7 @@ class spill_resident_limiter {
     size_t budget_;
     size_t page_;
     std::atomic<size_t> written_{0};
-    std::atomic<std::chrono::steady_clock::time_point> last_trim_{std::chrono::steady_clock::now()};
-    std::mutex trim_mutex_;
+    std::atomic<int64_t> last_write_us_{0};
     std::mutex wake_mutex_;
     std::condition_variable wake_;
     bool stop_ = false;
@@ -179,20 +222,20 @@ class spill_resident_limiter {
     std::thread thread_;
 };
 
-// GGML_OPENVINO_SPILL_RESIDENT as bytes: "<N>%" of the buffer size, or "<N>" MiB. 0 = no limit.
+// GGML_OPENVINO_SPILL_RESIDENT as bytes for one buffer: "<N>%" of the buffer size, or "<N>" MiB per buffer (checked at
+// startup). 0 (no limit) when the variable is unset, 0, or at least the buffer size; otherwise at least 1 MiB.
 static size_t ggml_openvino_spill_resident_budget(size_t buffer_size) {
     const char * v = ggml_openvino_getenv_str("GGML_OPENVINO_SPILL_RESIDENT");
-    if (v == nullptr || *v == '\0') {
+    if (v == nullptr) {
         return 0;
     }
     char * end = nullptr;
     const double x = std::strtod(v, &end);
-    if (end == v || !(x > 0)) {  // also rejects NaN
-        GGML_LOG_WARN("ggml-openvino: GGML_OPENVINO_SPILL_RESIDENT=%s is not a size (\"35%%\" or MiB), ignoring\n", v);
+    const double bytes = *end == '%' ? buffer_size * x / 100.0 : x * 1024 * 1024;
+    if (bytes <= 0 || bytes >= double(buffer_size)) {
         return 0;
     }
-    const double bytes = *end == '%' ? buffer_size * x / 100.0 : x * 1024 * 1024;
-    return bytes >= double(buffer_size) ? buffer_size : static_cast<size_t>(bytes);
+    return std::max<size_t>(static_cast<size_t>(bytes), 1024 * 1024);  // a tiny value still sets a limit
 }
 #endif
 
@@ -228,7 +271,7 @@ struct ggml_backend_openvino_buffer_context {
 
     // data is in the weight buffer registry
     bool weight_registered = false;
-#ifdef __linux__
+#ifdef GGML_OPENVINO_SPILL_LIMITER
     // GGML_OPENVINO_SPILL_RESIDENT on a spilled buffer. The limiter starts at the first weight write: the buffer's
     // usage is not known when it is allocated, and KV cache and compute buffers must not be paged out.
     std::unique_ptr<spill_resident_limiter> spill_limiter;
@@ -346,8 +389,13 @@ struct ggml_backend_openvino_buffer_context {
                 spill_size = size;
                 GGML_LOG_INFO("%s: weight buffer spilled to %s (%zu MB, file-backed)\n", __func__, spill_dir,
                               size / 1024 / 1024);
-#    ifdef __linux__
+#    ifdef GGML_OPENVINO_SPILL_LIMITER
                 spill_budget = ggml_openvino_spill_resident_budget(size);
+#    else
+                if (ggml_openvino_getenv_str("GGML_OPENVINO_SPILL_RESIDENT")) {
+                    GGML_LOG_WARN("%s: GGML_OPENVINO_SPILL_RESIDENT needs MADV_PAGEOUT (Linux 5.4), ignoring\n",
+                                  __func__);
+                }
 #    endif
                 ov_buffer = std::make_shared<ov::Tensor>(ov::element::u8, ov::Shape{size}, data);
             } else
@@ -406,7 +454,7 @@ struct ggml_backend_openvino_buffer_context {
         if (kv_on_demand) {
             ggml_openvino_kv_storage_unregister(data, size);
         }
-#ifdef __linux__
+#ifdef GGML_OPENVINO_SPILL_LIMITER
         spill_limiter.reset();  // its thread reads the mapping
 #endif
         if (spill_mapping != nullptr) {
@@ -607,6 +655,20 @@ void ggml_openvino_unregister_weight_buffer(const void * data) {
                       reg.buffers.end());
 }
 
+ggml_openvino_spill_trim_scope::ggml_openvino_spill_trim_scope() {
+#ifdef GGML_OPENVINO_SPILL_LIMITER
+    spill_scopes++;
+    spill_scope_starts++;
+#endif
+}
+
+ggml_openvino_spill_trim_scope::~ggml_openvino_spill_trim_scope() {
+#ifdef GGML_OPENVINO_SPILL_LIMITER
+    spill_scope_end_us = ggml_time_us();
+    spill_scopes--;
+#endif
+}
+
 void ggml_openvino_release_weight_buffers() {
     auto & reg = ov_weight_registry();
     std::lock_guard<std::mutex> lock(reg.mutex);
@@ -647,6 +709,7 @@ void ggml_openvino_release_weight_buffers() {
 bool ggml_openvino_restore_weight_buffers() {
     auto & reg = ov_weight_registry();
     std::lock_guard<std::mutex> lock(reg.mutex);
+    ggml_openvino_spill_trim_scope trim_scope;
     return ov_restore_weight_buffers(reg);
 }
 
@@ -657,6 +720,7 @@ static void ggml_openvino_keep_weight_buffers() {
     if (reg.keep) {
         return;
     }
+    ggml_openvino_spill_trim_scope trim_scope;
     if (!ov_restore_weight_buffers(reg)) {
         GGML_ABORT("ggml-openvino: cannot write the released host weights again");
     }
@@ -863,7 +927,7 @@ static bool ggml_openvino_range_has_locked_pages(uintptr_t first, uintptr_t last
 }
 #endif
 
-#ifdef __linux__
+#ifdef GGML_OPENVINO_SPILL_LIMITER
 // Before a weight is converted into a spilled buffer with GGML_OPENVINO_SPILL_RESIDENT: start the limiter on the first
 // weight, and evict the GGUF once. llama.cpp maps it with MAP_POPULATE, so the whole file is resident before the first
 // tensor arrives; after the eviction, each tensor is read from disk when it is converted.
@@ -872,27 +936,29 @@ static void ggml_openvino_spill_budget_before_write(ggml_backend_openvino_buffer
     if (ctx->spill_budget == 0) {
         return;
     }
-    std::call_once(ctx->spill_limiter_once, [ctx] {
+    std::call_once(ctx->spill_limiter_once, [ctx, fn = __func__] {
         ctx->spill_limiter =
             std::make_unique<spill_resident_limiter>(ctx->spill_mapping, ctx->spill_size, ctx->spill_budget);
         GGML_LOG_INFO("%s: at most %zu of %zu MB of the spilled weights stay in RAM (GGML_OPENVINO_SPILL_RESIDENT)\n",
-                      __func__, ctx->spill_budget / 1024 / 1024, ctx->spill_size / 1024 / 1024);
+                      fn, ctx->spill_budget / 1024 / 1024, ctx->spill_size / 1024 / 1024);
     });
-#    ifdef MADV_PAGEOUT
     const ggml_openvino_source_mapping * mapping = ggml_openvino_find_source_mapping(data, size, ctx->source_mappings);
     if (mapping != nullptr && mapping->read_only &&
         std::find(ctx->evicted_sources.begin(), ctx->evicted_sources.end(), mapping->begin) ==
             ctx->evicted_sources.end()) {
         ctx->evicted_sources.push_back(mapping->begin);
-        madvise(reinterpret_cast<void *>(mapping->begin), mapping->end - mapping->begin, MADV_PAGEOUT);
+        if (madvise(reinterpret_cast<void *>(mapping->begin), mapping->end - mapping->begin, MADV_PAGEOUT) != 0) {
+            spill_warn_once(SPILL_FILE_PAGEOUT);
+        }
     }
     if (mapping != nullptr) {
         // read this tensor back in large requests rather than one page fault at a time
         const uintptr_t page = (uintptr_t) sysconf(_SC_PAGESIZE);
         const uintptr_t first = (uintptr_t) data & ~(page - 1);
-        madvise(reinterpret_cast<void *>(first), (uintptr_t) data + size - first, MADV_WILLNEED);
+        if (madvise(reinterpret_cast<void *>(first), (uintptr_t) data + size - first, MADV_WILLNEED) != 0) {
+            spill_warn_once(SPILL_FILE_WILLNEED);
+        }
     }
-#    endif
 }
 #endif
 
@@ -923,10 +989,12 @@ static void ggml_openvino_release_source_pages(ggml_backend_openvino_buffer_cont
         VirtualUnlock(reinterpret_cast<void *>(first), last - first);
     }
 #elif defined(__linux__)
-#    ifdef MADV_PAGEOUT
+#    ifdef GGML_OPENVINO_SPILL_LIMITER
     if (ctx->spill_limiter) {
         // under a resident budget the GGUF's page cache must go too, not only this process's mapping of it
-        madvise(reinterpret_cast<void *>(first), last - first, MADV_PAGEOUT);
+        if (madvise(reinterpret_cast<void *>(first), last - first, MADV_PAGEOUT) != 0) {
+            spill_warn_once(SPILL_FILE_PAGEOUT);
+        }
     }
 #    endif
     // MADV_DONTNEED fails on locked (mlock) memory and leaves it resident
@@ -969,7 +1037,7 @@ static void ggml_backend_openvino_buffer_set_tensor(ggml_backend_buffer_t buffer
             memcpy(tensor->data, data, size);
             return;
         }
-#ifdef __linux__
+#ifdef GGML_OPENVINO_SPILL_LIMITER
         if (!ctx->external_memory) {
             ggml_openvino_spill_budget_before_write(ctx, data, size);
         }
@@ -999,7 +1067,7 @@ static void ggml_backend_openvino_buffer_set_tensor(ggml_backend_buffer_t buffer
             if (!ctx->external_memory) {
                 ggml_openvino_release_source_pages(ctx, data, size);
             }
-#ifdef __linux__
+#ifdef GGML_OPENVINO_SPILL_LIMITER
             if (ctx->spill_limiter) {
                 ctx->spill_limiter->note_write(ggml_nbytes(tensor));
             }

@@ -243,6 +243,14 @@ std::string checked_env_value(const env_var & var, const char * value) {
     int number = 0;
     switch (var.type) {
     case env_type::STR:
+        if (std::strcmp(var.name, "GGML_OPENVINO_SPILL_RESIDENT") == 0) {
+            char * end = nullptr;
+            const double size = std::strtod(value, &end);
+            if (end == value || !(size >= 0) || !trim_spaces(*end == '%' ? end + 1 : end).empty()) {
+                GGML_ABORT("ggml-openvino: %s=%s is not valid, use a percent of the weights (10%%) or MiB (2048)",
+                           var.name, value);
+            }
+        }
         break;
     case env_type::ENUM: {
         const std::string wanted = trim_spaces(value);

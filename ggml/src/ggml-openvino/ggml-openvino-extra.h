@@ -290,6 +290,16 @@ void ggml_openvino_unregister_weight_buffer(const void * data);
 void ggml_openvino_release_weight_buffers();
 bool ggml_openvino_restore_weight_buffers();
 
+// GGML_OPENVINO_SPILL_RESIDENT: the limiters trim the spilled weights while the model loads and while one of these is
+// alive, and sleep otherwise. Hold one around compile_model (it reads the weights back) and around rewriting released
+// weights.
+struct ggml_openvino_spill_trim_scope {
+    ggml_openvino_spill_trim_scope();
+    ~ggml_openvino_spill_trim_scope();
+    ggml_openvino_spill_trim_scope(const ggml_openvino_spill_trim_scope &) = delete;
+    ggml_openvino_spill_trim_scope & operator=(const ggml_openvino_spill_trim_scope &) = delete;
+};
+
 // Group size of a 2-bit type that is loaded as u2 weights, 0 for other types
 size_t ggml_openvino_u2_group_size(ggml_type type);
 

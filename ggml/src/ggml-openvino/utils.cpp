@@ -1702,10 +1702,13 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::share
                 const ov::AnyMap & compile_config = model_cache_dir.empty() ? config : mc_config;
                 ov::CompiledModel compiled_model;
                 auto remote_context = ggml_openvino_get_remote_context(device);
-                if (remote_context.has_value()) {
-                    compiled_model = core.compile_model(model, remote_context.value(), compile_config);
-                } else {
-                    compiled_model = core.compile_model(model, device, compile_config);
+                {
+                    ggml_openvino_spill_trim_scope trim_scope;
+                    if (remote_context.has_value()) {
+                        compiled_model = core.compile_model(model, remote_context.value(), compile_config);
+                    } else {
+                        compiled_model = core.compile_model(model, device, compile_config);
+                    }
                 }
                 compile_end_time = ggml_time_us();
 
@@ -2141,6 +2144,7 @@ static void build_static_model(const static_build_args & a,
                 ov::AnyMap import_config = model_config;
                 import_config[ov::hint::model.name()] = std::shared_ptr<const ov::Model>(model);
                 const int64_t import_start_time = ggml_time_us();
+                ggml_openvino_spill_trim_scope trim_scope;  // ov::hint::model: the import can read the weights
                 compiled_model = core.import_model(blob_in, device, import_config);
                 const int64_t import_end_time = ggml_time_us();
                 if (ggml_openvino_getenv_int("GGML_OPENVINO_PROFILING")) {
@@ -2161,6 +2165,7 @@ static void build_static_model(const static_build_args & a,
         if (a.weightless_bank) {
             compile_config[ov::enable_weightless.name()] = true;
         }
+        ggml_openvino_spill_trim_scope trim_scope;
         compiled_model = core.compile_model(model, device, compile_config);
     }
     local_compile_end_time = ggml_time_us();
