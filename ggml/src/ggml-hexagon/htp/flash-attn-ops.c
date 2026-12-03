@@ -1763,9 +1763,7 @@ static void fa_q_load_thread(const htp_thread_t * th, unsigned int n, unsigned i
             hvx_splat_f32_a((char *) factx->vtcm_m_vec + m_start, HTP_FA_M_INITIAL_VAL, (m_end - m_start) / sizeof(float));
         }
 
-        // Zero the whole rescale region: vtcm_d_tiles[0], the optional vtcm_d_tiles[1]
-        // and vtcm_d_inv_l are equal-sized and allocated back to back, so one run covers
-        // them all.  The scatter only ever writes the diagonal, ignore the rest.
+        // Zero vtcm_d_tiles[0] and the optional vtcm_d_tiles[1] in one pass; scatter only writes the diagonal.
         const size_t d_bytes_per_t = hex_align_up(d_tile_bytes / n, 128);
         const size_t d_start       = i * d_bytes_per_t;
         const size_t d_end         = hex_smin(d_start + d_bytes_per_t, d_tile_bytes);
