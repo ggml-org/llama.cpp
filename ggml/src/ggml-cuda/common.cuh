@@ -696,6 +696,69 @@ static __device__ __forceinline__ float warp_reduce_max(float x) {
     return warp_reduce_max_impl<width, only_lane0_is_used, stride>(x);
 }
 
+// Reduce independent accumulators together to fill DPP wait states.
+template<int width = WARP_SIZE, bool only_lane0_is_used = false, int stride = 1, int n>
+static __device__ __forceinline__ void warp_reduce_max(float (&x)[n]) {
+#if defined(GGML_USE_HIP)
+    if constexpr (stride == 1 && (width == 16 || width == 32) && width <= ggml_cuda_get_physical_warp_size() && n >= 2) {
+        // Allow for a preceding VALU write to EXEC as well as a write to an input VGPR.
+#pragma unroll
+        for (int i = 0; i < n/4*4; i += 4) {
+            asm(
+                "s_nop 4\n\t"
+                "v_max_f32_dpp %0, %0, %0 quad_perm:[1,0,3,2]\n\t"
+                "v_max_f32_dpp %1, %1, %1 quad_perm:[1,0,3,2]\n\t"
+                "v_max_f32_dpp %2, %2, %2 quad_perm:[1,0,3,2]\n\t"
+                "v_max_f32_dpp %3, %3, %3 quad_perm:[1,0,3,2]\n\t"
+                "v_max_f32_dpp %0, %0, %0 quad_perm:[2,3,0,1]\n\t"
+                "v_max_f32_dpp %1, %1, %1 quad_perm:[2,3,0,1]\n\t"
+                "v_max_f32_dpp %2, %2, %2 quad_perm:[2,3,0,1]\n\t"
+                "v_max_f32_dpp %3, %3, %3 quad_perm:[2,3,0,1]\n\t"
+                "v_max_f32_dpp %0, %0, %0 row_ror:8\n\t"
+                "v_max_f32_dpp %1, %1, %1 row_ror:8\n\t"
+                "v_max_f32_dpp %2, %2, %2 row_ror:8\n\t"
+                "v_max_f32_dpp %3, %3, %3 row_ror:8\n\t"
+                "v_max_f32_dpp %0, %0, %0 row_ror:4\n\t"
+                "v_max_f32_dpp %1, %1, %1 row_ror:4\n\t"
+                "v_max_f32_dpp %2, %2, %2 row_ror:4\n\t"
+                "v_max_f32_dpp %3, %3, %3 row_ror:4"
+                : "+&v"(x[i]), "+&v"(x[i + 1]), "+&v"(x[i + 2]), "+&v"(x[i + 3]));
+        }
+        if constexpr (n % 4 >= 2) {
+            constexpr int i = n/4*4;
+            asm(
+                "s_nop 4\n\t"
+                "v_max_f32_dpp %0, %0, %0 quad_perm:[1,0,3,2]\n\t"
+                "v_max_f32_dpp %1, %1, %1 quad_perm:[1,0,3,2]\n\t"
+                "v_nop\n\t"
+                "v_max_f32_dpp %0, %0, %0 quad_perm:[2,3,0,1]\n\t"
+                "v_max_f32_dpp %1, %1, %1 quad_perm:[2,3,0,1]\n\t"
+                "v_nop\n\t"
+                "v_max_f32_dpp %0, %0, %0 row_ror:8\n\t"
+                "v_max_f32_dpp %1, %1, %1 row_ror:8\n\t"
+                "v_nop\n\t"
+                "v_max_f32_dpp %0, %0, %0 row_ror:4\n\t"
+                "v_max_f32_dpp %1, %1, %1 row_ror:4"
+                : "+&v"(x[i]), "+&v"(x[i + 1]));
+        }
+        if constexpr (width == 32) {
+#pragma unroll
+            for (int i = 0; i < n/2*2; ++i) {
+                x[i] = fmaxf(x[i], ggml_hip_swizzle<GGML_HIP_SWIZZLE_SWAP16>(x[i]));
+            }
+        }
+        if constexpr (n % 2 != 0) {
+            x[n - 1] = warp_reduce_max<width, only_lane0_is_used, stride>(x[n - 1]);
+        }
+        return;
+    }
+#endif // defined(GGML_USE_HIP)
+#pragma unroll
+    for (int i = 0; i < n; ++i) {
+        x[i] = warp_reduce_max<width, only_lane0_is_used, stride>(x[i]);
+    }
+}
+
 template<typename T, int width = WARP_SIZE>
 static __device__ __forceinline__ T warp_prefix_inclusive_sum(T x) {
     const int lane_id = threadIdx.x % width;
