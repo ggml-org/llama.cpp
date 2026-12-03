@@ -13,10 +13,12 @@ import { playwright } from '@vitest/browser-playwright';
 import { mdsvex } from 'mdsvex';
 import { dirname, resolve } from 'path';
 import { fileURLToPath } from 'url';
-import { defineConfig, loadEnv, searchForWorkspaceRoot } from 'vite';
+import { defineConfig, loadEnv, type ProxyOptions, searchForWorkspaceRoot } from 'vite';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const LLAMA_VOICE_SOURCE = resolve(__dirname, '../../lib/voice/src');
+// Llama Hugging Face has no build step in the repo either: the app compiles it from source
+const LLAMA_HUGGINGFACE_ROOT = resolve(__dirname, '../../lib/huggingface');
 // the harness has no build step in the repo: the app compiles it from source
 const LLAMA_HARNESS_ENTRY = resolve(__dirname, '../../lib/harness/src/index.ts');
 const LLAMA_HARNESS_TRACE_ENTRY = resolve(__dirname, '../../lib/harness/src/trace/index.ts');
@@ -24,6 +26,13 @@ const LLAMA_HARNESS_TRACE_ENTRY = resolve(__dirname, '../../lib/harness/src/trac
 const LLAMA_HARNESS_CHAT_ONLY_ENTRY = resolve(
 	__dirname,
 	'src/lib/stores/agentic/harness-chat-only.ts'
+);
+// what a build without sharing to Hugging Face (a build that is not asked for it with
+// VITE_PUBLIC_HUGGING_FACE=true) gets in place of the package's Svelte entry: an account that is
+// never signed in, and components that draw nothing
+const LLAMA_HUGGINGFACE_DISABLED_ENTRY = resolve(
+	__dirname,
+	'src/lib/stores/huggingface-disabled.ts'
 );
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 const browserBaseConfig: any = {
@@ -41,15 +50,37 @@ const browserBaseConfig: any = {
 // `npm run build` runs without the env var default to ./dist.
 const outDir = process.env.LLAMA_UI_OUT_DIR ?? './dist';
 
-export default defineConfig(({ mode }) => {
+export default defineConfig(({ command, mode }) => {
 	const env = loadEnv(mode, process.cwd(), 'VITE_PUBLIC_');
 	const SERVER_ORIGIN = env.VITE_PUBLIC_SERVER_ORIGIN || 'http://localhost:9931';
+	// A build has sharing to Hugging Face only when asked for: VITE_PUBLIC_HUGGING_FACE=true. The
+	// dev server, the tests and Storybook have it unless told otherwise (=false).
+	const huggingFace = env.VITE_PUBLIC_HUGGING_FACE
+		? env.VITE_PUBLIC_HUGGING_FACE === 'true'
+		: command === 'serve';
+	// llama-server takes cross-origin browser requests only from --cors-origins, so the proxy
+	// calls it as its own page: the Host of the server and no Origin. Sec-Fetch-Site still
+	// passes through, so the server keeps refusing requests from other sites.
+	const toServer = (ws = false): ProxyOptions => ({
+		changeOrigin: true,
+		configure: (proxy) => {
+			proxy.on('proxyReq', (req) => req.removeHeader('origin'));
+			proxy.on('proxyReqWs', (req) => req.removeHeader('origin'));
+		},
+		target: SERVER_ORIGIN,
+		ws
+	});
 
 	return {
 		build: {
 			assetsInlineLimit: 32000,
 			chunkSizeWarningLimit: 3072,
 			minify: true
+		},
+
+		// what the app reads as HUGGING_FACE_ENABLED, so it agrees with the alias below
+		define: {
+			'import.meta.env.VITE_PUBLIC_HUGGING_FACE': JSON.stringify(String(huggingFace))
 		},
 
 		plugins: [
@@ -93,6 +124,16 @@ export default defineConfig(({ mode }) => {
 					replacement: resolve(LLAMA_VOICE_SOURCE, 'svelte/index.ts')
 				},
 				{ find: /^@ggml-org\/llama-voice$/, replacement: resolve(LLAMA_VOICE_SOURCE, 'index.ts') },
+				{
+					find: /^@ggml-org\/llama-huggingface\/svelte$/,
+					replacement: huggingFace
+						? resolve(LLAMA_HUGGINGFACE_ROOT, 'src/svelte/index.ts')
+						: LLAMA_HUGGINGFACE_DISABLED_ENTRY
+				},
+				{
+					find: /^@ggml-org\/llama-huggingface$/,
+					replacement: resolve(LLAMA_HUGGINGFACE_ROOT, 'src/index.ts')
+				},
 				{ find: /^@ggml-org\/llama-harness\/trace$/, replacement: LLAMA_HARNESS_TRACE_ENTRY },
 				{
 					find: /^@ggml-org\/llama-harness$/,
@@ -111,6 +152,7 @@ export default defineConfig(({ mode }) => {
 					searchForWorkspaceRoot(process.cwd()),
 					resolve(__dirname, 'tests'),
 					LLAMA_VOICE_SOURCE,
+					LLAMA_HUGGINGFACE_ROOT,
 					resolve(__dirname, '../../lib/harness')
 				]
 			},
@@ -119,13 +161,13 @@ export default defineConfig(({ mode }) => {
 				'Cross-Origin-Opener-Policy': 'same-origin'
 			},
 			proxy: {
-				'/cors-proxy': SERVER_ORIGIN,
-				'/models': SERVER_ORIGIN,
-				'/props': SERVER_ORIGIN,
-				'/slots': SERVER_ORIGIN,
-				'/tools': SERVER_ORIGIN,
+				'/cors-proxy': toServer(),
+				'/models': toServer(),
+				'/props': toServer(),
+				'/slots': toServer(),
+				'/tools': toServer(),
 				// ws: realtime transcription (/v1/realtime) is a WebSocket
-				'/v1': { target: SERVER_ORIGIN, ws: true }
+				'/v1': toServer(true)
 			}
 		},
 

@@ -8,6 +8,11 @@
 #include "htp-ops.h"
 #include "htp-vtcm.h"
 
+enum htp_ssm_conv_flags {
+    HTP_SSM_CONV_FLAG_SILU        = (1u << 0),
+    HTP_SSM_CONV_FLAG_TOKEN_MAJOR = (1u << 1),
+};
+
 struct htp_ssm_conv_kernel_params {
     uint32_t n_hvx;
     uint32_t d_conv;
@@ -17,8 +22,7 @@ struct htp_ssm_conv_kernel_params {
     uint32_t d_inner_tile;
 
     uint32_t vtcm_size;
-    uint32_t silu;
-    uint32_t token_major;
+    uint32_t flags;              // bitmask of enum htp_ssm_conv_flags
     uint32_t n_t_tile;
     uint32_t n_t_blocks;
 

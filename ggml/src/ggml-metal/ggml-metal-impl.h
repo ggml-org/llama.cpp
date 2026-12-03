@@ -15,6 +15,7 @@
 #define N_MM_SIMD_GROUP_Y 2
 
 #define N_ARGMAX_NPART_MAX 256
+#define N_SHORT_ROW_NCOLS 8
 #define N_ARGMAX_CHUNK 4096
 
 #define N_SG_CONV_2D 4
@@ -289,6 +290,20 @@ typedef struct {
     size_t nb11;
     size_t nb21;
 } ggml_metal_kargs_add_id;
+
+typedef struct {
+    int64_t  ne0;
+    int64_t  ne2;
+    uint64_t nb1;
+    uint64_t nb2;
+    uint64_t nb3;
+    uint64_t s_nb0;
+    uint64_t s_nb1;
+    uint64_t ids_nb0;
+    uint64_t ids_nb1;
+    int32_t  use_ids;
+    int32_t  has_ids;
+} ggml_metal_kargs_mul_mat_scale;
 
 typedef struct {
     int32_t  ne00;

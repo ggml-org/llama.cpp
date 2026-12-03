@@ -4,6 +4,7 @@
 export * from './agentic.constants';
 export * from './api-endpoints.constants';
 export * from './app.constants';
+export * from './background-tasks.constants';
 export * from './backend.constants';
 export * from './chat-tabs.constants';
 export * from './database.constants';
@@ -55,6 +56,7 @@ export * from './models-discover.constants';
 export * from './models-discover-download.constants';
 export * from './model-compatibility.constants';
 export * from './huggingface.constants';
+export * from './huggingface-account.constants';
 export * from './precision.constants';
 export * from './pwa.constants';
 export * from './routes.constants';

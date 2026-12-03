@@ -23,7 +23,8 @@ bool htp_rows_stride(const int64_t * ne, const size_t * nb, size_t * stride) {
 
 bool htp_matmul_can_collapse(const struct ggml_tensor * src0, const struct ggml_tensor * src1, const struct ggml_tensor * dst) {
     size_t s1, sd;
-    return (dst->op == GGML_OP_MUL_MAT || dst->op == GGML_OP_ADD) &&
+    return (dst->op == GGML_OP_MUL_MAT || dst->op == GGML_OP_ADD ||
+            dst->op == GGML_OP_GLU || dst->op == GGML_OP_MUL) &&
            src0->ne[2] == 1 && src0->ne[3] == 1 && src1->ne[2] * src1->ne[3] > 1 &&
            src1->nb[0] == ggml_type_size(src1->type) && htp_rows_stride(src1->ne, src1->nb, &s1) &&
            dst->nb[0] == ggml_type_size(dst->type) && htp_rows_stride(dst->ne, dst->nb, &sd);
@@ -427,26 +428,16 @@ void htp_lightning_indexer_collapse_tensors(
     }
 }
 
-void htp_lower_opnode(const struct ggml_hexagon_session * sess, htp_opnode & node, struct ggml_tensor * scratch) {
-    const uint32_t n_hvx = htp_session_n_hvx(sess);
-    const size_t   n_in  = node.inputs.size();
-    const size_t   n_out = node.outputs.size();
-
-    ggml_tensor in_mat[HTP_OP_MAX_INPUTS]   = {};
-    ggml_tensor out_mat[HTP_OP_MAX_OUTPUTS] = {};
-    bool        in_dirty[HTP_OP_MAX_INPUTS]   = {};
-    bool        out_dirty[HTP_OP_MAX_OUTPUTS] = {};
-
-    for (size_t i = 0; i < n_in; ++i) {
-        if (node.inputs[i]) {
-            in_dirty[i] = ggml_hexagon_tensor_is_lowered_f16(node.inputs[i]);
-            in_mat[i]   = htp_tensor_lower_f16(node.inputs[i]);
-        }
-    }
-    for (size_t i = 0; i < n_out; ++i) {
-        out_dirty[i] = ggml_hexagon_tensor_is_lowered_f16(node.outputs[i]);
-        out_mat[i]   = htp_tensor_lower_f16(node.outputs[i]);
-    }
+static void htp_collapse_opnode_tensors(
+    uint32_t n_hvx,
+    const htp_opnode & node,
+    ggml_tensor (& in_mat)[HTP_OP_MAX_INPUTS],
+    ggml_tensor (& out_mat)[HTP_OP_MAX_OUTPUTS],
+    bool (& in_dirty)[HTP_OP_MAX_INPUTS],
+    bool (& out_dirty)[HTP_OP_MAX_OUTPUTS]
+) {
+    const size_t n_in  = node.inputs.size();
+    const size_t n_out = node.outputs.size();
 
     if (htp_op_is_unary(node.opcode) && htp_unary_is_elementwise(node.opcode)) {
         if (n_in >= 1 && n_out >= 1 &&
@@ -497,8 +488,9 @@ void htp_lower_opnode(const struct ggml_hexagon_session * sess, htp_opnode & nod
             }
         }
     } else if (node.opcode == HTP_OP_MUL_MAT_NX) {
-        const size_t n_w = n_out;
-        if (n_w > 0 && n_in == n_w + 1) {
+        const size_t n_w        = n_out;
+        const size_t norm_extra = (node.kparams<htp_mm_kernel_params>()->norm_w_idx != 0) ? 1 : 0;
+        if (n_w > 0 && (n_in == n_w + 1 + norm_extra || n_in == 2 * n_w + 1 + norm_extra)) {
             bool can_collapse = true;
             for (size_t i = 0; i < n_w; ++i) {
                 if (!htp_matmul_can_collapse(&in_mat[i], &in_mat[n_w], &out_mat[i])) {
@@ -516,7 +508,8 @@ void htp_lower_opnode(const struct ggml_hexagon_session * sess, htp_opnode & nod
             }
         }
     } else if (node.opcode == HTP_OP_MUL_MAT_NX_GLU) {
-        if (n_in == 3 && n_out == 1 &&
+        const size_t norm_extra = (node.kparams<htp_mm_kernel_params>()->norm_w_idx != 0) ? 1 : 0;
+        if ((n_in == 3 + norm_extra || n_in == 5 + norm_extra) && n_out == 1 &&
             htp_matmul_can_collapse(&in_mat[0], &in_mat[2], &out_mat[0]) &&
             htp_matmul_can_collapse(&in_mat[1], &in_mat[2], &out_mat[0])) {
             in_mat[2]    = htp_tensor_collapse_rows(&in_mat[2]);
@@ -591,6 +584,30 @@ void htp_lower_opnode(const struct ggml_hexagon_session * sess, htp_opnode & nod
             out_dirty[0] = true;
         }
     }
+}
+
+void htp_lower_opnode(const struct ggml_hexagon_session * sess, htp_opnode & node, struct ggml_tensor * scratch) {
+    const uint32_t n_hvx = htp_session_n_hvx(sess);
+    const size_t   n_in  = node.inputs.size();
+    const size_t   n_out = node.outputs.size();
+
+    ggml_tensor in_mat[HTP_OP_MAX_INPUTS]     = {};
+    ggml_tensor out_mat[HTP_OP_MAX_OUTPUTS]   = {};
+    bool        in_dirty[HTP_OP_MAX_INPUTS]   = {};
+    bool        out_dirty[HTP_OP_MAX_OUTPUTS] = {};
+
+    for (size_t i = 0; i < n_in; ++i) {
+        if (node.inputs[i]) {
+            in_dirty[i] = ggml_hexagon_tensor_is_lowered_f16(node.inputs[i]);
+            in_mat[i]   = htp_tensor_lower_f16(node.inputs[i]);
+        }
+    }
+    for (size_t i = 0; i < n_out; ++i) {
+        out_dirty[i] = ggml_hexagon_tensor_is_lowered_f16(node.outputs[i]);
+        out_mat[i]   = htp_tensor_lower_f16(node.outputs[i]);
+    }
+
+    htp_collapse_opnode_tensors(n_hvx, node, in_mat, out_mat, in_dirty, out_dirty);
 
     size_t n_scratch = 0;
     auto commit_tensor = [&](const ggml_tensor & m) -> const ggml_tensor * {
@@ -714,13 +731,19 @@ static bool htp_lower_is_mm_opcode(uint32_t opcode) {
            opcode == HTP_OP_MUL_MAT_NX_GLU || opcode == HTP_OP_MUL_MAT_ID_NX;
 }
 
-static const ggml_tensor * htp_lower_orig_mm_for_output(const htp_opnode & node, const ggml_tensor * tensor) {
+static const ggml_tensor * htp_lower_orig_mm_for_output(const htp_opnode & node, const ggml_tensor * tensor, uint32_t * out_w_idx) {
+    if (out_w_idx) {
+        *out_w_idx = 0;
+    }
     if (!htp_lower_is_mm_opcode(node.opcode)) {
         return nullptr;
     }
     if (node.opcode == HTP_OP_MUL_MAT_NX || node.opcode == HTP_OP_MUL_MAT_ID_NX) {
         for (size_t p = 0; p < node.outputs.size(); ++p) {
             if (node.outputs[p] == tensor) {
+                if (out_w_idx) {
+                    *out_w_idx = (uint32_t) p;
+                }
                 if (p == 0) {
                     return node.node;
                 }
@@ -732,9 +755,13 @@ static const ggml_tensor * htp_lower_orig_mm_for_output(const htp_opnode & node,
     return node.node;
 }
 
-static bool htp_lower_mm_blocks_output_f16(const ggml_tensor * orig_mm) {
+static bool htp_lower_mm_blocks_output_f16(const htp_opnode & owner, const ggml_tensor * orig_mm, uint32_t w_idx) {
     if (!orig_mm) {
         return false;
+    }
+    const auto * kp = owner.kparams<htp_mm_kernel_params>();
+    if (((kp->scale_mask >> w_idx) & 1u) == 0 && ggml_get_src_scale(orig_mm, 0) != nullptr) {
+        return true;
     }
     if (ggml_prec_get_acc(orig_mm) == GGML_PREC_F32) {
         return true;
@@ -752,14 +779,21 @@ static bool htp_lower_respect_prec_hints(
     const std::unordered_map<const ggml_tensor *, std::vector<size_t>> & root_users
 ) {
     if (htp_lower_is_mm_opcode(owner.opcode)) {
-        const ggml_tensor * orig_mm = htp_lower_orig_mm_for_output(owner, r);
-        if (htp_lower_mm_blocks_output_f16(orig_mm)) {
+        uint32_t w_idx = 0;
+        const ggml_tensor * orig_mm = htp_lower_orig_mm_for_output(owner, r, &w_idx);
+        if (owner.opcode == HTP_OP_MUL_MAT_NX_GLU && orig_mm && owner.inputs.size() >= 2 && orig_mm->src[0] == owner.inputs[1]) {
+            w_idx = 1;
+        }
+        if (htp_lower_mm_blocks_output_f16(owner, orig_mm, w_idx)) {
             return false;
         }
         if (owner.opcode == HTP_OP_MUL_MAT_NX_GLU) {
             for (const ggml_tensor * f : owner.fused) {
-                if (f && f->op == GGML_OP_MUL_MAT && htp_lower_mm_blocks_output_f16(f)) {
-                    return false;
+                if (f && f->op == GGML_OP_MUL_MAT) {
+                    const uint32_t f_idx = (owner.inputs.size() >= 2 && f->src[0] == owner.inputs[1]) ? 1u : 0u;
+                    if (htp_lower_mm_blocks_output_f16(owner, f, f_idx)) {
+                        return false;
+                    }
                 }
             }
         }
@@ -769,9 +803,12 @@ static bool htp_lower_respect_prec_hints(
         auto oit = owner_idx.find(in_root);
         if (oit != owner_idx.end()) {
             const htp_opnode & node = nodes[oit->second];
-            if (htp_lower_is_mm_opcode(node.opcode) &&
-                htp_lower_mm_blocks_output_f16(htp_lower_orig_mm_for_output(node, in_root))) {
-                return false;
+            if (htp_lower_is_mm_opcode(node.opcode)) {
+                uint32_t w_idx = 0;
+                const ggml_tensor * orig_mm = htp_lower_orig_mm_for_output(node, in_root, &w_idx);
+                if (htp_lower_mm_blocks_output_f16(node, orig_mm, w_idx)) {
+                    return false;
+                }
             }
         }
     }
@@ -1201,7 +1238,7 @@ void htp_lower_graph(const struct ggml_hexagon_session * sess, const struct ggml
                 }
                 for (const ggml_tensor * inp : tnode->inputs) {
                     const ggml_tensor * inp_root = inp ? htp_tensor_root(inp) : nullptr;
-                    if (inp_root && can_lower(inp_root) && is_selected_root(inp_root) && apply_root(inp_root)) {
+                    if (inp_root && can_lower(inp_root) && apply_root(inp_root)) {
                         expanded = true;
                     }
                 }
