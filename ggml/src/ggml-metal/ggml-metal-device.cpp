@@ -1839,6 +1839,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_p
         ggml_metal_library_t lib,
         const struct ggml_tensor * op,
         bool    has_mask,
+        bool    has_rows,
         int32_t ncpsg) {
     assert(op->op == GGML_OP_FLASH_ATTN_EXT);
     GGML_UNUSED(op);
@@ -1849,9 +1850,10 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_p
     snprintf(base, 256, "kernel_%s",
             "flash_attn_ext_pad");
 
-    snprintf(name, 256, "%s_mask=%d_ncpsg=%d",
+    snprintf(name, 256, "%s_mask=%d_rows=%d_ncpsg=%d",
             base,
             has_mask,
+            has_rows,
             ncpsg);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
@@ -1859,6 +1861,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_p
         ggml_metal_cv_t cv = ggml_metal_cv_init();
 
         ggml_metal_cv_set_bool(cv, has_mask,  FC_FLASH_ATTN_EXT_PAD + 0);
+        ggml_metal_cv_set_bool(cv, has_rows,  FC_FLASH_ATTN_EXT_PAD + 1);
         //ggml_metal_cv_set_bool(cv, has_sinks, FC_FLASH_ATTN_EXT_PAD + 1);
         //ggml_metal_cv_set_bool(cv, has_bias,  FC_FLASH_ATTN_EXT_PAD + 2);
         //ggml_metal_cv_set_bool(cv, has_scap,  FC_FLASH_ATTN_EXT_PAD + 3);
@@ -1953,7 +1956,8 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_t
     const int32_t dk = (int32_t) op->src[1]->ne[0];
     const int32_t dv = (int32_t) op->src[2]->ne[0];
 
-    const char * type = op->src[1]->type == GGML_TYPE_BF16 ? "bf16" : "f16";
+    // with kv_rows the attention reads the gathered F16 buffer, not the K/V cache
+    const char * type = (op->src[5] == nullptr && op->src[1]->type == GGML_TYPE_BF16) ? "bf16" : "f16";
 
     snprintf(base, 256, "kernel_flash_attn_ext_tensor_%s_dk%d_dv%d", type, dk, dv);
     snprintf(name, 256, "%s_mask=%d_sinks=%d_bias=%d_scap=%d", base, has_mask, has_sinks, has_bias, has_scap);
@@ -2047,14 +2051,17 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_r
         const ggml_tensor * op) {
     assert(op->op == GGML_OP_FLASH_ATTN_EXT);
 
-    const char * base = "kernel_flash_attn_ext_rows";
+    char base[256];
+
+    // the gather reads the F16 scratch buffer for quantized K/V, and converts BF16 to F16
+    const char * type = ggml_is_quantized(op->src[1]->type) ? "f16" : ggml_type_name(op->src[1]->type);
+
+    snprintf(base, 256, "kernel_flash_attn_ext_rows_%s", type);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, base);
     if (!res.pipeline) {
         res = ggml_metal_library_compile_pipeline(lib, base, base, nullptr);
     }
-
-    GGML_UNUSED(op);
 
     return res;
 }
