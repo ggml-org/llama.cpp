@@ -661,12 +661,13 @@ static __device__ __forceinline__ float warp_reduce_max_impl(float x) {
             // Only rows 1 and 3 receive the previous row's maximum, then rows 2 and 3 receive the first half-wave's maximum.
             asm(
                 "v_nop\n\tv_nop\n\tv_max_f32_dpp %0, %0, %0 row_bcast:15 row_mask:0xa\n\t"
-                "v_nop\n\tv_nop\n\tv_max_f32_dpp %0, %0, %0 row_bcast:31 row_mask:0xc"
+                "v_nop\n\tv_nop\n\tv_max_f32_dpp %0, %0, %0 row_bcast:31 row_mask:0xc\n\t"
+                "s_nop 1"
                 : "+v"(x));
             if constexpr (only_lane0_is_used) {
                 return ggml_hip_dpp_update<GGML_HIP_DPP_WAVE_ROR_1>(x);
             } else {
-                return ggml_cuda_shfl(x, 63, 64);
+                return ggml_hip_readlane<63>(x);
             }
         } else {
             if constexpr (stride <= 16 && offset_first >= 16) {

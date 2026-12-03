@@ -355,6 +355,15 @@ static __device__ __forceinline__ T ggml_hip_dpp_update(T x) {
     return value.t;
 }
 
+template <int lane, typename T>
+static __device__ __forceinline__ T ggml_hip_readlane(T x) {
+    static_assert(sizeof(T) == 4, "Readlane requires 32-bit values");
+    union { T t; int i; } value;
+    value.t = x;
+    value.i = __builtin_amdgcn_readlane(value.i, lane);
+    return value.t;
+}
+
 template <int swizzle_mask, typename T>
 static __device__ __forceinline__ T ggml_hip_swizzle(T x) {
     static_assert(sizeof(T) == 4, "DS swizzle requires 32-bit values");
