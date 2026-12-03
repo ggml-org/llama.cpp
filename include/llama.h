@@ -1148,6 +1148,13 @@ extern "C" {
     // lane k active for every following call (decode, logits, synchronize, ...). Returns false if not possible.
     LLAMA_API bool llama_set_lanes(struct llama_context * ctx, int32_t n_lanes, int32_t n_rows);
     LLAMA_API bool llama_set_lane (struct llama_context * ctx, int32_t lane);
+
+    // llama_set_logits_host(ctx, true): the decodes of the ACTIVE lane copy the logits of all their output rows to host
+    // memory at the end of the decode, as a job queued with that decode, even when llama_set_ids_readback (mode 1) would
+    // keep them on the card; a row asked for later then needs no read-back that waits for the card's whole worker queue.
+    // Per lane (set it with the lane active, clear it afterwards); no effect without llama_set_ids_readback; off by
+    // default, then nothing changes. Rows past the read-back rows of the lane and 1-output decodes are copied anyway.
+    LLAMA_API void llama_set_logits_host(struct llama_context * ctx, bool on);
     LLAMA_API int32_t llama_get_lane(const struct llama_context * ctx);
 
     // gen-overlap r2: run this context's device work on the calling thread instead of the per-card worker queues
@@ -1181,6 +1188,7 @@ extern "C" {
         LLAMA_HOST_TIMING_N_IDS_FETCH,  //   of those, rows fetched later because their logits were asked for
         LLAMA_HOST_TIMING_N_IDS_CHECK,  //   mode 2: rows whose device code was compared with the host argmax
         LLAMA_HOST_TIMING_N_IDS_CHECK_BAD, // mode 2: rows where they differ
+        LLAMA_HOST_TIMING_N_HOST_ROWS,  // llama_set_logits_host: rows copied to host memory with the decode that would have kept them on the card
         LLAMA_HOST_TIMING_COUNT,
     };
 
