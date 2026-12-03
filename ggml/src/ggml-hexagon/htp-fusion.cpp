@@ -1521,8 +1521,98 @@ static void htp_fuse_rms_norm_mul_mm(const struct ggml_hexagon_session * sess, s
     }
 }
 
+// Fuse Inkling 2 Mini SiTU subgraph into a single 1-pass HTP_OP_GLU_SITU op:
+//   [0] TANH_SB(gate, in_scale=1/beta, out_scale=beta) -> t_gt
+//   [1] GLU_SIGMOID(gate, t_gt)                        -> t_act
+//   [2] TANH_SB(up, in_scale=1/lb, out_scale=lb)       -> t_ut  (optional when lb > 0)
+//   [3] MUL(t_act, t_ut) (or [2] MUL(t_act, up))       -> dst
+static void htp_fuse_situ(const ggml_hexagon_session * sess, std::vector<htp_opnode> & nodes) {
+    auto is_tanh_sb = [](const htp_opnode & n, float & beta_out) -> bool {
+        if (n.opcode != HTP_OP_UNARY_TANH || n.inputs.size() != 1 || n.outputs.size() != 1) return false;
+        const auto * kp = n.kparams<htp_unary_kernel_params>();
+        if (!(kp->flags & HTP_UNARY_FLAG_SCALE_BIAS)) return false;
+        if (kp->in_bias != 0.0f || kp->out_bias != 0.0f) return false;
+        if (kp->out_scale <= 0.0f || std::fabs(kp->in_scale * kp->out_scale - 1.0f) > 1e-4f) return false;
+        beta_out = kp->out_scale;
+        return true;
+    };
+    auto used_after = [&](size_t from, const ggml_tensor * t) -> bool {
+        for (size_t k = from; k < nodes.size(); ++k) {
+            for (const ggml_tensor * in : nodes[k].inputs) {
+                if (in && htp_tensors_overlap(in, t)) return true;
+            }
+        }
+        return false;
+    };
+
+    for (size_t i = 0; i + 2 < nodes.size(); ++i) {
+        float beta = 0.0f;
+        if (!is_tanh_sb(nodes[i], beta)) continue;
+        const ggml_tensor * gate = nodes[i].inputs[0];
+        const ggml_tensor * t_gt = nodes[i].outputs[0];
+        if (!gate || (gate->type != GGML_TYPE_F32 && gate->type != GGML_TYPE_F16)) continue;
+        const ggml_type gtype = gate->type;
+
+        const htp_opnode & n1 = nodes[i + 1];
+        if (n1.opcode != HTP_OP_GLU_SIGMOID || n1.inputs.size() != 2 || n1.outputs.size() != 1) continue;
+        if (n1.inputs[0] != gate || n1.inputs[1] != t_gt) continue;
+        const ggml_tensor * t_act = n1.outputs[0];
+
+        float lb = 0.0f;
+        const ggml_tensor * up = nullptr;
+        const ggml_tensor * dst = nullptr;
+        size_t span = 0;
+
+        if (i + 3 < nodes.size() && is_tanh_sb(nodes[i + 2], lb)) {
+            const ggml_tensor * t_ut = nodes[i + 2].outputs[0];
+            const htp_opnode & n3 = nodes[i + 3];
+            if (n3.opcode != HTP_OP_MUL || n3.inputs.size() != 2 || n3.outputs.size() != 1) continue;
+            if (!((n3.inputs[0] == t_act && n3.inputs[1] == t_ut) ||
+                  (n3.inputs[0] == t_ut  && n3.inputs[1] == t_act))) continue;
+            up   = nodes[i + 2].inputs[0];
+            dst  = n3.outputs[0];
+            if (!up || up->type != gtype || !dst || dst->type != gtype) continue;
+            if (used_after(i + 4, t_gt) || used_after(i + 4, t_act) || used_after(i + 4, t_ut)) continue;
+            span = 4;
+        } else {
+            const htp_opnode & n2 = nodes[i + 2];
+            if (n2.opcode != HTP_OP_MUL || n2.inputs.size() != 2 || n2.outputs.size() != 1) continue;
+            if (n2.inputs[0] == t_act)      up = n2.inputs[1];
+            else if (n2.inputs[1] == t_act) up = n2.inputs[0];
+            else continue;
+            dst = n2.outputs[0];
+            if (!up || up->type != gtype || !dst || dst->type != gtype) continue;
+            if (used_after(i + 3, t_gt) || used_after(i + 3, t_act)) continue;
+            lb = 0.0f;
+            span = 3;
+        }
+
+        if (htp_tensors_overlap(dst, gate) || htp_tensors_overlap(dst, up)) continue;
+
+        htp_opnode cand = nodes[i + span - 1];
+        cand.opcode  = HTP_OP_GLU_SITU;
+        cand.inputs  = { gate, up };
+        cand.outputs = { dst };
+        memset(cand.params, 0, sizeof(cand.params));
+        float * fp = (float *) cand.params;
+        fp[2] = beta;
+        fp[3] = lb;
+        if (!htp_kparams_solve(sess, cand)) continue;
+
+        for (size_t k = 0; k + 1 < span; ++k) {
+            cand.fused.push_back(nodes[i + k].node);
+            for (const ggml_tensor * f : nodes[i + k].fused) cand.fused.push_back(f);
+        }
+
+        nodes[i] = std::move(cand);
+        nodes.erase(nodes.begin() + (ptrdiff_t)(i + 1), nodes.begin() + (ptrdiff_t)(i + span));
+    }
+}
+
 void htp_fusion_optimize_nodes(const struct ggml_hexagon_session * sess, const struct ggml_cgraph * graph, std::vector<struct htp_opnode> & nodes) {
     GGML_UNUSED(graph);
+
+    htp_fuse_situ(sess, nodes);
 
     if (htp_fusion_enabled(HTP_FUSE_MUL_MAT_NX_GLU)) {
         htp_fuse_mul_mat_nx_glu(sess, nodes);

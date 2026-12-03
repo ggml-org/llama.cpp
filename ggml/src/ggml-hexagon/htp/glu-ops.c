@@ -180,6 +180,99 @@ static void swiglu_clamp_f32(const float * restrict src0,
     }
 }
 
+// Single-pass register-resident SiTU:
+// out = (beta * tanh(gate / beta) * sigmoid(gate)) * (lb > 0 ? lb * tanh(up / lb) : up)
+static __attribute__((noinline)) HVX_Vector hvx_vec_situ_f32(
+        HVX_Vector vg, HVX_Vector vu,
+        HVX_Vector v_beta, HVX_Vector v_inv_beta,
+        HVX_Vector v_lb,   HVX_Vector v_inv_lb, bool has_lb) {
+    HVX_Vector v_tg  = hvx_vec_mul_f32_f32(hvx_vec_tanh_f32(hvx_vec_mul_f32_f32(vg, v_inv_beta)), v_beta);
+    HVX_Vector v_sg  = hvx_vec_sigmoid_f32(vg);
+    HVX_Vector v_act = hvx_vec_mul_f32_f32(v_tg, v_sg);
+    HVX_Vector v_up  = has_lb
+        ? hvx_vec_mul_f32_f32(hvx_vec_tanh_f32(hvx_vec_mul_f32_f32(vu, v_inv_lb)), v_lb)
+        : vu;
+    return hvx_vec_mul_f32_f32(v_act, v_up);
+}
+
+static void situ_f32(const float * restrict src0,
+                     const float * restrict src1,
+                     float * restrict dst,
+                     const uint32_t num_rows,
+                     const struct htp_glu_context * gctx) {
+    htp_glu_op_preamble;
+    const float beta     = ((const float *) (gctx->octx->op_params))[2];
+    const float lb       = ((const float *) (gctx->octx->op_params))[3];
+    const bool  has_lb   = (lb > 0.0f);
+    const HVX_Vector v_beta     = hvx_vec_splat_f32(beta);
+    const HVX_Vector v_inv_beta = hvx_vec_splat_f32(1.0f / beta);
+    const HVX_Vector v_lb       = hvx_vec_splat_f32(lb);
+    const HVX_Vector v_inv_lb   = hvx_vec_splat_f32(has_lb ? (1.0f / lb) : 0.0f);
+
+    const uint32_t nvec = (uint32_t) nc / VLEN_FP32;
+    const uint32_t nloe = (uint32_t) nc % VLEN_FP32;
+
+    for (uint32_t ib = 0; ib < num_rows; ib++) {
+        const HVX_Vector * restrict vsrc0 = (const HVX_Vector *) ((const uint8_t *) src0 + (ib * src0_row_size_aligned));
+        const HVX_Vector * restrict vsrc1 = (const HVX_Vector *) ((const uint8_t *) src1 + (ib * src1_row_size_aligned));
+        HVX_Vector * restrict       vdst  = (HVX_Vector *)       ((uint8_t *) dst + (ib * dst_row_size_aligned));
+
+        for (uint32_t i = 0; i < nvec; i++) {
+            vdst[i] = hvx_vec_situ_f32(vsrc0[i], vsrc1[i], v_beta, v_inv_beta, v_lb, v_inv_lb, has_lb);
+        }
+        if (nloe) {
+            HVX_Vector tmp = hvx_vec_situ_f32(vsrc0[nvec], vsrc1[nvec], v_beta, v_inv_beta, v_lb, v_inv_lb, has_lb);
+            hvx_vec_store_a(&vdst[nvec], nloe * sizeof(float), tmp);
+        }
+    }
+}
+
+static __attribute__((noinline)) HVX_Vector hvx_vec_situ_f16(
+        HVX_Vector vg, HVX_Vector vu,
+        HVX_Vector v_beta, HVX_Vector v_inv_beta,
+        HVX_Vector v_lb,   HVX_Vector v_inv_lb, bool has_lb) {
+    HVX_Vector v_tg  = hvx_vec_mul_f16_f16(hvx_vec_tanh_f16(hvx_vec_mul_f16_f16(vg, v_inv_beta)), v_beta);
+    HVX_Vector v_sg  = hvx_vec_fast_sigmoid_f16(vg);
+    HVX_Vector v_act = hvx_vec_mul_f16_f16(v_tg, v_sg);
+    HVX_Vector v_up  = has_lb
+        ? hvx_vec_mul_f16_f16(hvx_vec_tanh_f16(hvx_vec_mul_f16_f16(vu, v_inv_lb)), v_lb)
+        : vu;
+    return hvx_vec_mul_f16_f16(v_act, v_up);
+}
+
+static void situ_f16(const _Float16 * restrict src0,
+                     const _Float16 * restrict src1,
+                     _Float16 * restrict dst,
+                     const uint32_t num_rows,
+                     const struct htp_glu_context * gctx) {
+    htp_glu_op_preamble;
+    const float beta     = ((const float *) (gctx->octx->op_params))[2];
+    const float lb       = ((const float *) (gctx->octx->op_params))[3];
+    const bool  has_lb   = (lb > 0.0f);
+    const HVX_Vector v_beta     = hvx_vec_splat_f16((_Float16) beta);
+    const HVX_Vector v_inv_beta = hvx_vec_splat_f16((_Float16) (1.0f / beta));
+    const HVX_Vector v_lb       = hvx_vec_splat_f16((_Float16) lb);
+    const HVX_Vector v_inv_lb   = hvx_vec_splat_f16((_Float16) (has_lb ? (1.0f / lb) : 0.0f));
+
+    const uint32_t epv  = 128 / sizeof(_Float16);
+    const uint32_t nvec = (uint32_t) nc / epv;
+    const uint32_t nloe = (uint32_t) nc % epv;
+
+    for (uint32_t ib = 0; ib < num_rows; ib++) {
+        const HVX_Vector * restrict vsrc0 = (const HVX_Vector *) ((const uint8_t *) src0 + (ib * src0_row_size_aligned));
+        const HVX_Vector * restrict vsrc1 = (const HVX_Vector *) ((const uint8_t *) src1 + (ib * src1_row_size_aligned));
+        HVX_Vector * restrict       vdst  = (HVX_Vector *)       ((uint8_t *) dst + (ib * dst_row_size_aligned));
+
+        for (uint32_t i = 0; i < nvec; i++) {
+            vdst[i] = hvx_vec_situ_f16(vsrc0[i], vsrc1[i], v_beta, v_inv_beta, v_lb, v_inv_lb, has_lb);
+        }
+        if (nloe) {
+            HVX_Vector tmp = hvx_vec_situ_f16(vsrc0[nvec], vsrc1[nvec], v_beta, v_inv_beta, v_lb, v_inv_lb, has_lb);
+            hvx_vec_store_a(&vdst[nvec], nloe * sizeof(_Float16), tmp);
+        }
+    }
+}
+
 static const float GELU_COEF_A     = 0.044715f;
 static const float SQRT_2_OVER_PI  = 0.79788456080286535587989211986876f;
 
@@ -923,6 +1016,11 @@ static int execute_op_glu_f32(struct htp_ops_context * octx) {
             op_type    = "sigglu-f32";
             break;
 
+        case HTP_OP_GLU_SITU:
+            compute_fn = situ_f32;
+            op_type    = "situ-f32";
+            break;
+
         default:
             FARF(ERROR, "Unsupported GLU Op %u\n", octx->op);
             return HTP_STATUS_NO_SUPPORT;
@@ -1085,6 +1183,11 @@ static int execute_op_glu_f16(struct htp_ops_context * octx) {
         case HTP_OP_GLU_SIGMOID:
             compute_fn = sigglu_f16;
             op_type    = "sigglu-f16";
+            break;
+
+        case HTP_OP_GLU_SITU:
+            compute_fn = situ_f16;
+            op_type    = "situ-f16";
             break;
 
         default:

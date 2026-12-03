@@ -323,7 +323,7 @@ static unsigned int vtcm_query_size(void) {
     return vtcm_size;
 }
 
-static int vtcm_alloc(struct htp_context * ctx, uint64_t size_override) {
+static int vtcm_alloc(struct htp_context * ctx, uint64_t size_override, uint32_t n_hmx) {
     unsigned int vtcm_size = vtcm_query_size();
     if (size_override) {
         vtcm_size = (unsigned int) size_override;
@@ -335,7 +335,9 @@ static int vtcm_alloc(struct htp_context * ctx, uint64_t size_override) {
     HAP_compute_res_attr_set_cache_mode(&attr, 1);
     HAP_compute_res_attr_set_vtcm_param_v2(&attr, vtcm_size, vtcm_size, vtcm_size); // single page
     HAP_compute_res_attr_set_release_callback(&attr, vtcm_release_callback, (void *) ctx);
-    HAP_compute_res_attr_set_hmx_param(&attr, 1);
+    // Only reserve HMX together with VTCM when HMX will be used: an HMX reservation
+    // serializes all sessions on the single HMX unit even when they run HVX-only.
+    HAP_compute_res_attr_set_hmx_param(&attr, n_hmx ? 1 : 0);
 
     // Allocate VTCM for scratch pads
     uint32_t rctx = HAP_compute_res_acquire(&attr, 1000000 /* timeout */);
@@ -570,7 +572,7 @@ AEEResult htp_iface_start(remote_handle64 handle, uint32_t sess_id, uint64_t dsp
     ctx->max_vmem    = max_vmem;
     ctx->dsp_queue   = dsp_queue;
 
-    err = vtcm_alloc(ctx, vtcm_size);
+    err = vtcm_alloc(ctx, vtcm_size, n_hmx);
     if (err != AEE_SUCCESS) {
         FARF(ERROR, "Unable to allocate VTCM");
         htp_iface_stop(handle);
@@ -1005,6 +1007,7 @@ static int execute_op(struct htp_ops_context * octx) {
         case HTP_OP_GLU_GEGLU_ERF:
         case HTP_OP_GLU_REGLU:
         case HTP_OP_GLU_SIGMOID:
+        case HTP_OP_GLU_SITU:
             return op_glu(octx);
 
         case HTP_OP_SOFTMAX:
@@ -1459,7 +1462,9 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
 
 #define DSPQUEUE_READ_TIMEOUT_USEC 5000
 #define DSPQUEUE_POLL_TIMEOUT_USEC 100
-#define DSPQUEUE_POLL_COUNT        100
+#ifndef DSPQUEUE_POLL_COUNT
+#define DSPQUEUE_POLL_COUNT        100   /* idle polls (x DSPQUEUE_POLL_TIMEOUT_USEC) before releasing VTCM/HMX */
+#endif
 
 static void process_ops(struct htp_context * ctx) {
     dspqueue_t queue = ctx->dsp_queue;
