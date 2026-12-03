@@ -337,7 +337,6 @@ static __device__ __forceinline__ uint32_t ggml_hip_perm(const uint32_t hi, cons
 // DPP control codes.
 #define GGML_HIP_DPP_QUAD_PERM_1032  0x0b1 // quad_perm:[1,0,3,2]
 #define GGML_HIP_DPP_QUAD_PERM_2301  0x04e // quad_perm:[2,3,0,1]
-#define GGML_HIP_DPP_QUAD_PERM_3210  0x01b // quad_perm:[3,2,1,0]
 #define GGML_HIP_DPP_ROW_SHL_4       0x104 // row_shl:4
 #define GGML_HIP_DPP_ROW_HALF_MIRROR 0x141 // row_half_mirror
 #define GGML_HIP_DPP_ROW_ROR_4       0x124 // row_ror:4
@@ -347,6 +346,7 @@ static __device__ __forceinline__ uint32_t ggml_hip_perm(const uint32_t hi, cons
 #define GGML_HIP_DPP_WAVE_ROR_1      0x13c // wave_ror:1
 
 // DS swizzle mask codes.
+#define GGML_HIP_SWIZZLE_SWAP4       0x101F // XOR4 within each 32-lane group
 #define GGML_HIP_SWIZZLE_SWAP16      0x401F // XOR16 within each 32-lane group
 
 template <int dpp_ctrl, typename T>

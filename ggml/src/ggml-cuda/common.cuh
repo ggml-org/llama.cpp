@@ -547,9 +547,7 @@ static __device__ __forceinline__ T warp_reduce_sum_impl(T x) {
             } else if constexpr (only_lane0_is_used) {
                 x += ggml_hip_dpp_update<GGML_HIP_DPP_ROW_SHL_4>(x);
             } else {
-                // XOR4 = XOR3 followed by XOR7.
-                const T tmp = ggml_hip_dpp_update<GGML_HIP_DPP_QUAD_PERM_3210>(x);
-                x += ggml_hip_dpp_update<GGML_HIP_DPP_ROW_HALF_MIRROR>(tmp);
+                x += ggml_hip_swizzle<GGML_HIP_SWIZZLE_SWAP4>(x);
             }
         }
         if constexpr (width == 64 && stride == 1) {
