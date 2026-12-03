@@ -1202,6 +1202,7 @@ struct ggml_backend_opencl_context {
     cl_kernel kernel_gemm_moe_q4_k_q8_1_dp4a = nullptr;    // dp4a (int8) prefill GEMM variant
     cl_kernel kernel_moe_reorder_quant_a_q8_1;   // fused reorder + q8_1 quant for the dp4a GEMM
     cl_kernel kernel_transpose_activation_q8;    // per-tile transpose of q8_1 activations for the ldck dp4a GEMM
+    cl_kernel kernel_transpose_activation_q8_init;   // same, permuted for the nibbles of A, plus the init words
     cl_kernel kernel_gemm_moe_q8_1_dp4a_q80 = nullptr;   // generic dp4a MoE GEMM (MOE_QT=80), opt-in
     cl_kernel kernel_moe_expand_scale_q8_0 = nullptr;    // q8_0 per-block d -> uniform scale[16]
     cl_kernel kernel_gemm_moe_q8_1_dp4a_q50 = nullptr;   // generic dp4a MoE GEMM (MOE_QT=50, q5_0), opt-in
@@ -1218,6 +1219,13 @@ struct ggml_backend_opencl_context {
     cl_kernel kernel_gemm_moe_q4_0_q8_1_dp4a = nullptr;    // dp4a (int8) q4_0 MoE prefill GEMM
     cl_kernel kernel_gemm_moe_mxfp4_q8_1_dp4a_bin = nullptr;   // binary dp4a (int8) mxfp4 MoE prefill GEMM
     cl_kernel kernel_gemm_moe_mxfp4_q8_1_dp4a_ldck_bin = nullptr;   // binary dp4a (int8) mxfp4 MoE prefill GEMM using ldck
+    cl_kernel kernel_gemm_moe_q4_0_q8_1_dp4a_ldck_bin = nullptr;   // binary dp4a (int8) q4_0 MoE prefill GEMM using ldck
+    cl_kernel kernel_gemm_moe_q4_1_q8_1_dp4a_ldck_bin = nullptr;   // binary dp4a (int8) q4_1 MoE prefill GEMM using ldck
+    cl_kernel kernel_gemm_moe_q4_k_q8_1_dp4a_ldck_bin = nullptr;   // binary dp4a (int8) q4_k MoE prefill GEMM using ldck
+    cl_kernel kernel_gemm_moe_q5_0_q8_1_dp4a_ldck_bin = nullptr;   // binary dp4a (int8) q5_0 MoE prefill GEMM using ldck
+    cl_kernel kernel_gemm_moe_q5_1_q8_1_dp4a_ldck_bin = nullptr;   // binary dp4a (int8) q5_1 MoE prefill GEMM using ldck
+    cl_kernel kernel_gemm_moe_q5_k_q8_1_dp4a_ldck_bin = nullptr;   // binary dp4a (int8) q5_k MoE prefill GEMM using ldck
+    cl_kernel kernel_gemm_moe_q6_k_q8_1_dp4a_ldck_bin = nullptr;   // binary dp4a (int8) q6_k MoE prefill GEMM using ldck
     cl_kernel kernel_gemm_moe_mxfp4_q8_1_dp4a_malu_bin = nullptr;   // binary malu int8 mxfp4 MoE prefill GEMM (A850)
     cl_kernel kernel_gemm_moe_q4_0_q8_1_dp4a_malu_bin = nullptr;   // binary malu int8 q4_0 MoE prefill GEMM (A850)
     cl_kernel kernel_gemm_moe_q4_1_q8_1_dp4a_malu_bin = nullptr;   // binary malu int8 q4_1 MoE prefill GEMM (A850)
@@ -7838,6 +7846,132 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         }
     }
 
+    // gemm_moe_q4_0_q8_1_dp4a_ldck_bin (dp4a prefill GEMM)
+    if (backend_ctx->has_integer_dot) {
+        size_t bin_size = 0;
+        backend_ctx->kernel_gemm_moe_q4_0_q8_1_dp4a_ldck_bin = nullptr;
+
+        if (use_adreno_bin_kernels(backend_ctx)) {
+            const char * kernel_bin = (const char *)backend_ctx->get_adreno_bin_kernel("gemm_moe_q4_0_q8_1_dp4a_ila_ldck", &bin_size);
+            if (kernel_bin && bin_size > 0) {
+                cl_program prog =
+                    build_program_from_binary(backend_ctx->context, backend_ctx->device, kernel_bin, CL_moe_compile_opts, bin_size);
+
+                CL_CHECK((backend_ctx->kernel_gemm_moe_q4_0_q8_1_dp4a_ldck_bin = clCreateKernel(prog, "kernel_gemm_moe_q4_0_q8_1_dp4a_ila_ldck", &err), err));
+                CL_CHECK(clReleaseProgram(prog));
+                GGML_LOG_CONT(".");
+            }
+        }
+    }
+
+    // gemm_moe_q4_1_q8_1_dp4a_ldck_bin (dp4a prefill GEMM)
+    if (backend_ctx->has_integer_dot) {
+        size_t bin_size = 0;
+        backend_ctx->kernel_gemm_moe_q4_1_q8_1_dp4a_ldck_bin = nullptr;
+
+        if (use_adreno_bin_kernels(backend_ctx)) {
+            const char * kernel_bin = (const char *)backend_ctx->get_adreno_bin_kernel("gemm_moe_q4_1_q8_1_dp4a_ila_ldck", &bin_size);
+            if (kernel_bin && bin_size > 0) {
+                cl_program prog =
+                    build_program_from_binary(backend_ctx->context, backend_ctx->device, kernel_bin, CL_moe_compile_opts, bin_size);
+
+                CL_CHECK((backend_ctx->kernel_gemm_moe_q4_1_q8_1_dp4a_ldck_bin = clCreateKernel(prog, "kernel_gemm_moe_q4_1_q8_1_dp4a_ila_ldck", &err), err));
+                CL_CHECK(clReleaseProgram(prog));
+                GGML_LOG_CONT(".");
+            }
+        }
+    }
+
+    // gemm_moe_q4_k_q8_1_dp4a_ldck_bin (dp4a prefill GEMM)
+    if (backend_ctx->has_integer_dot) {
+        size_t bin_size = 0;
+        backend_ctx->kernel_gemm_moe_q4_k_q8_1_dp4a_ldck_bin = nullptr;
+
+        if (use_adreno_bin_kernels(backend_ctx)) {
+            const char * kernel_bin = (const char *)backend_ctx->get_adreno_bin_kernel("gemm_moe_q4_k_q8_1_dp4a_ila_ldck", &bin_size);
+            if (kernel_bin && bin_size > 0) {
+                cl_program prog =
+                    build_program_from_binary(backend_ctx->context, backend_ctx->device, kernel_bin, CL_moe_compile_opts, bin_size);
+
+                CL_CHECK((backend_ctx->kernel_gemm_moe_q4_k_q8_1_dp4a_ldck_bin = clCreateKernel(prog, "kernel_gemm_moe_q4_k_q8_1_dp4a_ila_ldck", &err), err));
+                CL_CHECK(clReleaseProgram(prog));
+                GGML_LOG_CONT(".");
+            }
+        }
+    }
+
+    // gemm_moe_q5_0_q8_1_dp4a_ldck_bin (dp4a prefill GEMM)
+    if (backend_ctx->has_integer_dot) {
+        size_t bin_size = 0;
+        backend_ctx->kernel_gemm_moe_q5_0_q8_1_dp4a_ldck_bin = nullptr;
+
+        if (use_adreno_bin_kernels(backend_ctx)) {
+            const char * kernel_bin = (const char *)backend_ctx->get_adreno_bin_kernel("gemm_moe_q5_0_q8_1_dp4a_ila_ldck", &bin_size);
+            if (kernel_bin && bin_size > 0) {
+                cl_program prog =
+                    build_program_from_binary(backend_ctx->context, backend_ctx->device, kernel_bin, CL_moe_compile_opts, bin_size);
+
+                CL_CHECK((backend_ctx->kernel_gemm_moe_q5_0_q8_1_dp4a_ldck_bin = clCreateKernel(prog, "kernel_gemm_moe_q5_0_q8_1_dp4a_ila_ldck", &err), err));
+                CL_CHECK(clReleaseProgram(prog));
+                GGML_LOG_CONT(".");
+            }
+        }
+    }
+
+    // gemm_moe_q5_1_q8_1_dp4a_ldck_bin (dp4a prefill GEMM)
+    if (backend_ctx->has_integer_dot) {
+        size_t bin_size = 0;
+        backend_ctx->kernel_gemm_moe_q5_1_q8_1_dp4a_ldck_bin = nullptr;
+
+        if (use_adreno_bin_kernels(backend_ctx)) {
+            const char * kernel_bin = (const char *)backend_ctx->get_adreno_bin_kernel("gemm_moe_q5_1_q8_1_dp4a_ila_ldck", &bin_size);
+            if (kernel_bin && bin_size > 0) {
+                cl_program prog =
+                    build_program_from_binary(backend_ctx->context, backend_ctx->device, kernel_bin, CL_moe_compile_opts, bin_size);
+
+                CL_CHECK((backend_ctx->kernel_gemm_moe_q5_1_q8_1_dp4a_ldck_bin = clCreateKernel(prog, "kernel_gemm_moe_q5_1_q8_1_dp4a_ila_ldck", &err), err));
+                CL_CHECK(clReleaseProgram(prog));
+                GGML_LOG_CONT(".");
+            }
+        }
+    }
+
+    // gemm_moe_q5_k_q8_1_dp4a_ldck_bin (dp4a prefill GEMM)
+    if (backend_ctx->has_integer_dot) {
+        size_t bin_size = 0;
+        backend_ctx->kernel_gemm_moe_q5_k_q8_1_dp4a_ldck_bin = nullptr;
+
+        if (use_adreno_bin_kernels(backend_ctx)) {
+            const char * kernel_bin = (const char *)backend_ctx->get_adreno_bin_kernel("gemm_moe_q5_k_q8_1_dp4a_ila_ldck", &bin_size);
+            if (kernel_bin && bin_size > 0) {
+                cl_program prog =
+                    build_program_from_binary(backend_ctx->context, backend_ctx->device, kernel_bin, CL_moe_compile_opts, bin_size);
+
+                CL_CHECK((backend_ctx->kernel_gemm_moe_q5_k_q8_1_dp4a_ldck_bin = clCreateKernel(prog, "kernel_gemm_moe_q5_k_q8_1_dp4a_ila_ldck", &err), err));
+                CL_CHECK(clReleaseProgram(prog));
+                GGML_LOG_CONT(".");
+            }
+        }
+    }
+
+    // gemm_moe_q6_k_q8_1_dp4a_ldck_bin (dp4a prefill GEMM)
+    if (backend_ctx->has_integer_dot) {
+        size_t bin_size = 0;
+        backend_ctx->kernel_gemm_moe_q6_k_q8_1_dp4a_ldck_bin = nullptr;
+
+        if (use_adreno_bin_kernels(backend_ctx)) {
+            const char * kernel_bin = (const char *)backend_ctx->get_adreno_bin_kernel("gemm_moe_q6_k_q8_1_dp4a_ila_ldck", &bin_size);
+            if (kernel_bin && bin_size > 0) {
+                cl_program prog =
+                    build_program_from_binary(backend_ctx->context, backend_ctx->device, kernel_bin, CL_moe_compile_opts, bin_size);
+
+                CL_CHECK((backend_ctx->kernel_gemm_moe_q6_k_q8_1_dp4a_ldck_bin = clCreateKernel(prog, "kernel_gemm_moe_q6_k_q8_1_dp4a_ila_ldck", &err), err));
+                CL_CHECK(clReleaseProgram(prog));
+                GGML_LOG_CONT(".");
+            }
+        }
+    }
+
     // gemm_moe_mxfp4_q8_1_dp4a_malu_bin (malu int8 prefill GEMM, A850)
     if (backend_ctx->has_integer_dot) {
         size_t bin_size = 0;
@@ -8076,6 +8210,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
             build_program_from_source(backend_ctx, kernel_src.c_str(), CL_moe_compile_opts);
 
         CL_CHECK((backend_ctx->kernel_transpose_activation_q8 = clCreateKernel(prog, "kernel_transpose_activation_q8", &err), err));
+        CL_CHECK((backend_ctx->kernel_transpose_activation_q8_init = clCreateKernel(prog, "kernel_transpose_activation_q8_init", &err), err));
         CL_CHECK(clReleaseProgram(prog));
         GGML_LOG_CONT(".");
     }
@@ -11307,6 +11442,103 @@ static void ggml_cl_moe_gemm_malu_bin(
     CL_CHECK(clSetKernelArg(kernel, aidx++, sizeof(cl_mem), &backend_ctx->prealloc_moe_da.buffer));
     if (use_sa) {
         CL_CHECK(clSetKernelArg(kernel, aidx++, sizeof(cl_mem), &backend_ctx->prealloc_moe_sa.buffer));
+    }
+    CL_CHECK(clSetKernelArg(kernel, aidx++, sizeof(cl_mem), &buf_src2));
+    CL_CHECK(clSetKernelArg(kernel, aidx++, sizeof(cl_mem), &buf_src2_emap));
+    CL_CHECK(clSetKernelArg(kernel, aidx++, sizeof(cl_mem), &buf_dst_image));
+    CL_CHECK(clSetKernelArg(kernel, aidx++, sizeof(cl_mem), &(backend_ctx->prealloc_total_tiles.buffer)));
+    CL_CHECK(clSetKernelArg(kernel, aidx++, sizeof(int),    &ne00));
+    CL_CHECK(clSetKernelArg(kernel, aidx++, sizeof(int),    &ne01));
+    CL_CHECK(clSetKernelArg(kernel, aidx++, sizeof(int),    &backend_ctx->adreno_use_moe_ragged_dp4));
+
+    size_t dp_global[3] = { 64, (size_t)((ne01 + 63) / 64), (size_t)max_post_router_tile };
+    size_t dp_local[3]  = { 64, 1, 1 };
+    backend_ctx->enqueue_ndrange_kernel(kernel, 3, dp_global, dp_local, dst);
+
+    clReleaseMemObject(sub_buf_dst);
+    clReleaseMemObject(buf_dst_image);
+}
+
+// Run an ldck dp4a ila bin MoE GEMM (X1): fused reorder + q8_1 quant of the activations, a per-tile transpose
+// of qa/da that also builds the init words, then the GEMM.
+// The ldck kernels take qa/da/cm at arg 2/3/4 (ldc.k addresses them by slot), the rest of the weights follow in extras.
+// bias, perm, ninit: how the transpose treats A, see kernel_transpose_activation_q8_init.
+// use_sa: the kernel has an unused q8_1 block sums slot after cm (q4_0), it comes before extras.
+static void ggml_cl_moe_gemm_ldck_bin(
+        ggml_backend_opencl_context * backend_ctx, cl_kernel kernel, cl_mem w_q, cl_mem w_d, bool use_sa, std::initializer_list<cl_mem> extras,
+        cl_uint bias, cl_uint perm, cl_uint ninit, size_t on_chip_bytes,
+        cl_mem sub_buf_src1_pre, cl_mem buf_src2, cl_mem buf_src2_emap,
+        cl_mem dst_data, cl_ulong offsetd, size_t n_dst, const ggml_tensor * dst,
+        int ne00, int ne01, unsigned short map_ratio, int max_post_router_tile, int n_tile_size) {
+    cl_int status;
+
+    const size_t tok_slots = (size_t)max_post_router_tile * n_tile_size;
+    const size_t n_blocks  = tok_slots * (ne00 / 32);
+    // per 32-block: d_b, then the init words (padded to keep the ldc.k offsets aligned)
+    const size_t da_words  = ninit == 2 ? 4 : ninit == 3 ? 2 : 1 + ninit;
+    backend_ctx->prealloc_moe_qa.allocate(backend_ctx->context, tok_slots * ne00 * sizeof(cl_char));
+    backend_ctx->prealloc_moe_da.allocate(backend_ctx->context, n_blocks * sizeof(cl_half));
+    backend_ctx->prealloc_moe_sa.allocate(backend_ctx->context, n_blocks * sizeof(cl_half));
+    backend_ctx->prealloc_moe_qa_trans.allocate(backend_ctx->context, tok_slots * ne00 * sizeof(cl_char));
+    backend_ctx->prealloc_moe_da_trans.allocate(backend_ctx->context, n_blocks * da_words * sizeof(cl_float));
+    backend_ctx->prealloc_moe_qda_on_chip.allocate(backend_ctx->context, on_chip_bytes);
+
+    const cl_uint n_kblocks = (cl_uint)(ne00 / 32);
+    cl_uint ne00_u = ne00;
+    cl_uint tile_u = n_tile_size;
+    cl_kernel rq = backend_ctx->kernel_moe_reorder_quant_a_q8_1;
+    CL_CHECK(clSetKernelArg(rq, 0, sizeof(cl_mem),         &sub_buf_src1_pre));
+    CL_CHECK(clSetKernelArg(rq, 1, sizeof(cl_mem),         &buf_src2));
+    CL_CHECK(clSetKernelArg(rq, 2, sizeof(cl_mem),         &backend_ctx->prealloc_moe_qa.buffer));
+    CL_CHECK(clSetKernelArg(rq, 3, sizeof(cl_mem),         &backend_ctx->prealloc_moe_da.buffer));
+    CL_CHECK(clSetKernelArg(rq, 4, sizeof(cl_mem),         &backend_ctx->prealloc_moe_sa.buffer));
+    CL_CHECK(clSetKernelArg(rq, 5, sizeof(cl_mem),         &(backend_ctx->prealloc_total_tiles.buffer)));
+    CL_CHECK(clSetKernelArg(rq, 6, sizeof(cl_uint),        &ne00_u));
+    CL_CHECK(clSetKernelArg(rq, 7, sizeof(unsigned short), &map_ratio));
+    CL_CHECK(clSetKernelArg(rq, 8, sizeof(cl_uint),        &tile_u));
+    CL_CHECK(clSetKernelArg(rq, 9, sizeof(cl_uint),        &n_kblocks));
+    size_t rq_local[2]  = { 32, 1 };
+    size_t rq_global[2] = { (size_t)(((n_kblocks + 31) / 32) * 32), tok_slots };
+    backend_ctx->enqueue_ndrange_kernel(rq, 2, rq_global, rq_local, dst);
+
+    // per-tile transpose of qa/da, with the init words for A
+    cl_kernel tk = backend_ctx->kernel_transpose_activation_q8_init;
+    int tidx = 0;
+    CL_CHECK(clSetKernelArg(tk, tidx++, sizeof(cl_mem),  &backend_ctx->prealloc_moe_qa.buffer));
+    CL_CHECK(clSetKernelArg(tk, tidx++, sizeof(cl_mem),  &backend_ctx->prealloc_moe_qa_trans.buffer));
+    CL_CHECK(clSetKernelArg(tk, tidx++, sizeof(cl_mem),  &backend_ctx->prealloc_moe_da.buffer));
+    CL_CHECK(clSetKernelArg(tk, tidx++, sizeof(cl_mem),  &backend_ctx->prealloc_moe_da_trans.buffer));
+    CL_CHECK(clSetKernelArg(tk, tidx++, sizeof(cl_mem),  &backend_ctx->prealloc_total_tiles.buffer));
+    CL_CHECK(clSetKernelArg(tk, tidx++, sizeof(cl_uint), &ne00_u));
+    CL_CHECK(clSetKernelArg(tk, tidx++, sizeof(cl_uint), &bias));
+    CL_CHECK(clSetKernelArg(tk, tidx++, sizeof(cl_uint), &perm));
+    CL_CHECK(clSetKernelArg(tk, tidx++, sizeof(cl_uint), &ninit));
+    size_t tk_local[3]  = { 32, 4, 1 };
+    size_t tk_global[3] = { 32, (size_t)(((n_kblocks + 3) / 4) * 4), tok_slots / 32 };
+    backend_ctx->enqueue_ndrange_kernel(tk, 3, tk_global, tk_local, dst);
+
+    // dst as an image
+    cl_buffer_region region;
+    region.origin = offsetd;
+    region.size = n_dst * sizeof(float);
+    cl_mem sub_buf_dst = clCreateSubBuffer(dst_data, 0, CL_BUFFER_CREATE_TYPE_REGION, &region, &status);
+    CL_CHECK(status);
+    cl_image_format image_format_buf_dst = {CL_R, CL_FLOAT};
+    cl_image_desc image_desc_buf_dst = {CL_MEM_OBJECT_IMAGE1D_BUFFER, n_dst, 0,0,0,0,0,0,0, {sub_buf_dst}};
+    cl_mem buf_dst_image = clCreateImage(backend_ctx->context, CL_MEM_WRITE_ONLY, &image_format_buf_dst, &image_desc_buf_dst, NULL, &status);
+    CL_CHECK(status);
+
+    int aidx = 0;
+    CL_CHECK(clSetKernelArg(kernel, aidx++, sizeof(cl_mem), &w_q));
+    CL_CHECK(clSetKernelArg(kernel, aidx++, sizeof(cl_mem), &w_d));
+    CL_CHECK(clSetKernelArg(kernel, aidx++, sizeof(cl_mem), &backend_ctx->prealloc_moe_qa_trans.buffer));
+    CL_CHECK(clSetKernelArg(kernel, aidx++, sizeof(cl_mem), &backend_ctx->prealloc_moe_da_trans.buffer));
+    CL_CHECK(clSetKernelArg(kernel, aidx++, sizeof(cl_mem), &backend_ctx->prealloc_moe_qda_on_chip.buffer));
+    if (use_sa) {
+        CL_CHECK(clSetKernelArg(kernel, aidx++, sizeof(cl_mem), &backend_ctx->prealloc_moe_sa.buffer));
+    }
+    for (cl_mem w : extras) {
+        CL_CHECK(clSetKernelArg(kernel, aidx++, sizeof(cl_mem), &w));
     }
     CL_CHECK(clSetKernelArg(kernel, aidx++, sizeof(cl_mem), &buf_src2));
     CL_CHECK(clSetKernelArg(kernel, aidx++, sizeof(cl_mem), &buf_src2_emap));
@@ -37238,6 +37470,25 @@ static void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0,
                     unsigned short map_ratio = ne20 / ne11;
                     GGML_ASSERT(((map_ratio == 1) || (map_ratio == ne20)) && "Map ratio not supported\n");
 
+                    // binary ldck dp4a ila GEMM (X1), used when the kernel lib has it and dp4a is not disabled by the env var
+                    {
+                        static const char * q4_0_moe_ldck_env = getenv("GGML_OPENCL_Q4_0_MOE_DP4A");
+                        if (backend_ctx->has_integer_dot && (!q4_0_moe_ldck_env || atoi(q4_0_moe_ldck_env) != 0) &&
+                                backend_ctx->kernel_gemm_moe_q4_0_q8_1_dp4a_ldck_bin != nullptr) {
+                            unsigned short ldck_map_ratio = ne20 / ne11;
+                            GGML_ASSERT(((ldck_map_ratio == 1) || (ldck_map_ratio == ne20)) && "Map ratio not supported\n");
+                            ggml_cl_moe_gemm_ldck_bin(backend_ctx, backend_ctx->kernel_gemm_moe_q4_0_q8_1_dp4a_ldck_bin,
+                                    extra0_q4_0->q_img, extra0_q4_0->d, true, {},
+                                    8, 1, 1, 5120,
+                                    sub_buf_src1_pre, buf_src2, buf_src2_emap, extrad->data_device, offsetd, (size_t)ne0 * ne1 * ne2, dst,
+                                    ne00, ne01, ldck_map_ratio, max_post_router_tile, n_tile_size);
+                            clReleaseMemObject(sub_buf_src1_pre);
+                            clReleaseMemObject(buf_src2);
+                            clReleaseMemObject(buf_src2_emap);
+                            return;
+                        }
+                    }
+
                     // binary malu int8 GEMM (A850), same enable rule as the ldck bin kernel: dp4a not disabled by the env var
                     {
                         static const char * q4_0_moe_malu_env = getenv("GGML_OPENCL_Q4_0_MOE_DP4A");
@@ -37560,6 +37811,25 @@ static void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0,
                     sub_buf_src1_pre = clCreateSubBuffer(extra1->data_device, 0, CL_BUFFER_CREATE_TYPE_REGION, &region, &status);
                     CL_CHECK(status);
 
+                    // binary ldck dp4a ila GEMM (X1), used when the kernel lib has it and dp4a is not disabled by the env var
+                    {
+                        static const char * q4_1_moe_ldck_env = getenv("GGML_OPENCL_Q4_1_MOE_DP4A");
+                        if (backend_ctx->has_integer_dot && (!q4_1_moe_ldck_env || atoi(q4_1_moe_ldck_env) != 0) &&
+                                backend_ctx->kernel_gemm_moe_q4_1_q8_1_dp4a_ldck_bin != nullptr) {
+                            unsigned short ldck_map_ratio = ne20 / ne11;
+                            GGML_ASSERT(((ldck_map_ratio == 1) || (ldck_map_ratio == ne20)) && "Map ratio not supported\n");
+                            ggml_cl_moe_gemm_ldck_bin(backend_ctx, backend_ctx->kernel_gemm_moe_q4_1_q8_1_dp4a_ldck_bin,
+                                    extra0_q4_1->q_img, extra0_q4_1->d, false, { extra0_q4_1->m },
+                                    0, 1, 3, 5120,
+                                    sub_buf_src1_pre, buf_src2, buf_src2_emap, extrad->data_device, offsetd, (size_t)ne0 * ne1 * ne2, dst,
+                                    ne00, ne01, ldck_map_ratio, max_post_router_tile, n_tile_size);
+                            clReleaseMemObject(sub_buf_src1_pre);
+                            clReleaseMemObject(buf_src2);
+                            clReleaseMemObject(buf_src2_emap);
+                            return;
+                        }
+                    }
+
                     // binary malu int8 GEMM (A850), same enable rule as the ldck bin kernel: dp4a not disabled by the env var
                     {
                         static const char * q4_1_moe_malu_env = getenv("GGML_OPENCL_Q4_1_MOE_DP4A");
@@ -37781,6 +38051,25 @@ static void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0,
                     region.size = ne10 * ne11 * ne12 * sizeof(float);
                     sub_buf_src1_pre = clCreateSubBuffer(extra1->data_device, 0, CL_BUFFER_CREATE_TYPE_REGION, &region, &status);
                     CL_CHECK(status);
+
+                    // binary ldck dp4a ila GEMM (X1), used when the kernel lib has it and dp4a is not disabled by the env var
+                    {
+                        static const char * q5_0_moe_ldck_env = getenv("GGML_OPENCL_Q5_MOE_DP4A");
+                        if (backend_ctx->has_integer_dot && (!q5_0_moe_ldck_env || atoi(q5_0_moe_ldck_env) != 0) &&
+                                backend_ctx->kernel_gemm_moe_q5_0_q8_1_dp4a_ldck_bin != nullptr) {
+                            unsigned short ldck_map_ratio = ne20 / ne11;
+                            GGML_ASSERT(((ldck_map_ratio == 1) || (ldck_map_ratio == ne20)) && "Map ratio not supported\n");
+                            ggml_cl_moe_gemm_ldck_bin(backend_ctx, backend_ctx->kernel_gemm_moe_q5_0_q8_1_dp4a_ldck_bin,
+                                    extra0_q5_0->qs_img, extra0_q5_0->d, false, { extra0_q5_0->qh },
+                                    16, 1, 1, 5120,
+                                    sub_buf_src1_pre, buf_src2, buf_src2_emap, extrad->data_device, offsetd, (size_t)ne0 * ne1 * ne2, dst,
+                                    ne00, ne01, ldck_map_ratio, max_post_router_tile, n_tile_size);
+                            clReleaseMemObject(sub_buf_src1_pre);
+                            clReleaseMemObject(buf_src2);
+                            clReleaseMemObject(buf_src2_emap);
+                            return;
+                        }
+                    }
 
                     // Generic dp4a MoE GEMM
                     {
@@ -38073,6 +38362,25 @@ static void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0,
                     region.size = ne10 * ne11 * ne12 * sizeof(float);
                     sub_buf_src1_pre = clCreateSubBuffer(extra1->data_device, 0, CL_BUFFER_CREATE_TYPE_REGION, &region, &status);
                     CL_CHECK(status);
+
+                    // binary ldck dp4a ila GEMM (X1), used when the kernel lib has it and dp4a is not disabled by the env var
+                    {
+                        static const char * q5_1_moe_ldck_env = getenv("GGML_OPENCL_Q5_1_MOE_DP4A");
+                        if (backend_ctx->has_integer_dot && (!q5_1_moe_ldck_env || atoi(q5_1_moe_ldck_env) != 0) &&
+                                backend_ctx->kernel_gemm_moe_q5_1_q8_1_dp4a_ldck_bin != nullptr) {
+                            unsigned short ldck_map_ratio = ne20 / ne11;
+                            GGML_ASSERT(((ldck_map_ratio == 1) || (ldck_map_ratio == ne20)) && "Map ratio not supported\n");
+                            ggml_cl_moe_gemm_ldck_bin(backend_ctx, backend_ctx->kernel_gemm_moe_q5_1_q8_1_dp4a_ldck_bin,
+                                    extra0_q5_1->qs_img, extra0_q5_1->d, false, { extra0_q5_1->qh, extra0_q5_1->m },
+                                    0, 1, 3, 5120,
+                                    sub_buf_src1_pre, buf_src2, buf_src2_emap, extrad->data_device, offsetd, (size_t)ne0 * ne1 * ne2, dst,
+                                    ne00, ne01, ldck_map_ratio, max_post_router_tile, n_tile_size);
+                            clReleaseMemObject(sub_buf_src1_pre);
+                            clReleaseMemObject(buf_src2);
+                            clReleaseMemObject(buf_src2_emap);
+                            return;
+                        }
+                    }
 
                     // binary malu int8 GEMM (A850), same enable rule as the ldck bin kernel: dp4a not disabled by the env var
                     {
@@ -38576,6 +38884,25 @@ static void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0,
                     unsigned short map_ratio = ne20 / ne11;
                     GGML_ASSERT(((map_ratio == 1) || (map_ratio == ne20)) && "Map ratio not supported\n");
 
+                    // binary ldck dp4a ila GEMM (X1), used when the kernel lib has it and dp4a is not disabled by the env var
+                    {
+                        static const char * q4_k_moe_ldck_env = getenv("GGML_OPENCL_Q4K_MOE_DP4A");
+                        if (backend_ctx->has_integer_dot && (!q4_k_moe_ldck_env || atoi(q4_k_moe_ldck_env) != 0) &&
+                                backend_ctx->kernel_gemm_moe_q4_k_q8_1_dp4a_ldck_bin != nullptr) {
+                            unsigned short ldck_map_ratio = ne20 / ne11;
+                            GGML_ASSERT(((ldck_map_ratio == 1) || (ldck_map_ratio == ne20)) && "Map ratio not supported\n");
+                            ggml_cl_moe_gemm_ldck_bin(backend_ctx, backend_ctx->kernel_gemm_moe_q4_k_q8_1_dp4a_ldck_bin,
+                                    extra0_q4_K->q_img, extra0_q4_K->d, false, { extra0_q4_K->s, extra0_q4_K->dm },
+                                    0, 1, 3, 5120,
+                                    sub_buf_src1_pre, buf_src2, buf_src2_emap, extrad->data_device, offsetd, (size_t)ne0 * ne1 * ne2, dst,
+                                    ne00, ne01, ldck_map_ratio, max_post_router_tile, n_tile_size);
+                            clReleaseMemObject(sub_buf_src1_pre);
+                            clReleaseMemObject(buf_src2);
+                            clReleaseMemObject(buf_src2_emap);
+                            return;
+                        }
+                    }
+
                     // binary malu int8 GEMM (A850), same enable rule as the ldck bin kernel: dp4a not disabled by the env var
                     {
                         static const char * q4_k_moe_malu_env = getenv("GGML_OPENCL_Q4K_MOE_DP4A");
@@ -38855,6 +39182,25 @@ static void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0,
                     region.size = ne10 * ne11 * ne12 * sizeof(float);
                     sub_buf_src1_pre = clCreateSubBuffer(extra1->data_device, 0, CL_BUFFER_CREATE_TYPE_REGION, &region, &status);
                     CL_CHECK(status);
+
+                    // binary ldck dp4a ila GEMM (X1), used when the kernel lib has it and dp4a is not disabled by the env var
+                    {
+                        static const char * q5_k_moe_ldck_env = getenv("GGML_OPENCL_Q5K_MOE_DP4A");
+                        if (backend_ctx->has_integer_dot && (!q5_k_moe_ldck_env || atoi(q5_k_moe_ldck_env) != 0) &&
+                                backend_ctx->kernel_gemm_moe_q5_k_q8_1_dp4a_ldck_bin != nullptr) {
+                            unsigned short ldck_map_ratio = ne20 / ne11;
+                            GGML_ASSERT(((ldck_map_ratio == 1) || (ldck_map_ratio == ne20)) && "Map ratio not supported\n");
+                            ggml_cl_moe_gemm_ldck_bin(backend_ctx, backend_ctx->kernel_gemm_moe_q5_k_q8_1_dp4a_ldck_bin,
+                                    extra0_q5_K->q_img, extra0_q5_K->d, false, { extra0_q5_K->qh, extra0_q5_K->s, extra0_q5_K->dm },
+                                    0, 1, 3, 5120,
+                                    sub_buf_src1_pre, buf_src2, buf_src2_emap, extrad->data_device, offsetd, (size_t)ne0 * ne1 * ne2, dst,
+                                    ne00, ne01, ldck_map_ratio, max_post_router_tile, n_tile_size);
+                            clReleaseMemObject(sub_buf_src1_pre);
+                            clReleaseMemObject(buf_src2);
+                            clReleaseMemObject(buf_src2_emap);
+                            return;
+                        }
+                    }
 
                     // Generic dp4a MoE GEMM
                     {
@@ -39170,6 +39516,25 @@ static void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0,
 
                     unsigned short map_ratio = ne20 / ne11;
                     GGML_ASSERT(((map_ratio == 1) || (map_ratio == ne20)) && "Map ratio not supported\n");
+
+                    // binary ldck dp4a ila GEMM (X1), used when the kernel lib has it and dp4a is not disabled by the env var
+                    {
+                        static const char * q6_k_moe_ldck_env = getenv("GGML_OPENCL_Q6K_MOE_DP4A");
+                        if (backend_ctx->has_integer_dot && (!q6_k_moe_ldck_env || atoi(q6_k_moe_ldck_env) != 0) &&
+                                backend_ctx->kernel_gemm_moe_q6_k_q8_1_dp4a_ldck_bin != nullptr) {
+                            unsigned short ldck_map_ratio = ne20 / ne11;
+                            GGML_ASSERT(((ldck_map_ratio == 1) || (ldck_map_ratio == ne20)) && "Map ratio not supported\n");
+                            ggml_cl_moe_gemm_ldck_bin(backend_ctx, backend_ctx->kernel_gemm_moe_q6_k_q8_1_dp4a_ldck_bin,
+                                    extra0_q6_K->ql_img, extra0_q6_K->d, false, { extra0_q6_K->qh, extra0_q6_K->s },
+                                    32, 0, 2, 5632,
+                                    sub_buf_src1_pre, buf_src2, buf_src2_emap, extrad->data_device, offsetd, (size_t)ne0 * ne1 * ne2, dst,
+                                    ne00, ne01, ldck_map_ratio, max_post_router_tile, n_tile_size);
+                            clReleaseMemObject(sub_buf_src1_pre);
+                            clReleaseMemObject(buf_src2);
+                            clReleaseMemObject(buf_src2_emap);
+                            return;
+                        }
+                    }
 
                     // binary malu int8 GEMM (A850), same enable rule as the ldck bin kernel: dp4a not disabled by the env var
                     {
