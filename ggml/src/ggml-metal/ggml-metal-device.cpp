@@ -1957,7 +1957,6 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_t
     const int32_t dk = (int32_t) op->src[1]->ne[0];
     const int32_t dv = (int32_t) op->src[2]->ne[0];
 
-    // the attention reads the compact buffer (gathered rows or dequantized K/V) in kv_type
     const char * type = ggml_type_name(kv_type);
 
     snprintf(base, 256, "kernel_flash_attn_ext_tensor_%s_dk%d_dv%d", type, dk, dv);
@@ -2055,7 +2054,6 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_r
 
     char base[256];
 
-    // the gather reads the F16 scratch buffer for quantized K/V, and keeps the K/V cache type otherwise
     const char * type = ggml_type_name(kv_type);
 
     snprintf(base, 256, "kernel_flash_attn_ext_rows_%s", type);

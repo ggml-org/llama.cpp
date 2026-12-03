@@ -52,7 +52,7 @@ template [[host_name("kernel_flash_attn_ext_kv_q8_0_f16")]] kernel kernel_flash_
 // - one threadgroup per (row, stream); the attention is then run as a standard dense op over the
 //   gathered rows, which avoids the per-tile K/V gather in the main kernels
 // - negative rows are padding: filled with zeros, their mask entries are -INF so they contribute nothing
-// - T is F16 for the K/V cache or for the dequantized scratch, and BF16 for a BF16 cache
+// - T is the K/V cache type, or F16 for the dequantized scratch
 template <typename T>
 kernel void kernel_flash_attn_ext_rows(
         constant ggml_metal_kargs_flash_attn_ext_rows & args,

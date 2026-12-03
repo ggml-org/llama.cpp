@@ -320,7 +320,6 @@ kernel void kernel_flash_attn_ext_vec(
                 FOR_UNROLL (short cc = 0; cc < C/NE; ++cc) {
                     if (FC_flash_attn_ext_vec_has_sparse || FC_flash_attn_ext_vec_has_rows) {
                         // the KV rows are gathered from the index list; -1 entries are padding
-                        // with kv_rows the pad buffer holds the gathered rows in column order
                         const int i11 = (FC_flash_attn_ext_vec_has_rows && use_pad) ? (ic + NE*cc + ty) : spidx[NE*cc + ty];
                         if (i11 >= 0) {
                             if (is_same<kd4_t, k4_t>::value) {
@@ -465,7 +464,6 @@ kernel void kernel_flash_attn_ext_vec(
                 if (FC_flash_attn_ext_vec_has_sparse || FC_flash_attn_ext_vec_has_rows) {
                     FOR_UNROLL (short cc = 0; cc < C/NE; ++cc) {
                         // the KV rows are gathered from the index list; -1 entries are padding
-                        // with kv_rows the pad buffer holds the gathered rows in column order
                         const int i11 = (FC_flash_attn_ext_vec_has_rows && use_pad) ? (ic + NE*cc + ty) : spidx[NE*cc + ty];
                         if (i11 >= 0) {
                             if (is_same<vd4_t, v4_t>::value) {
