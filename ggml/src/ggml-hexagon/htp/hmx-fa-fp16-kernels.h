@@ -191,6 +191,26 @@ static inline void hmx_fa_o_update_tile(
     );
 }
 
+static inline void hmx_fa_o_update_tile_deep(
+    const __fp16 * d_diag,
+    const __fp16 * o_rc,
+    const __fp16 * p_tile_in,
+    const __fp16 * v_tile_in,
+    __fp16 *       o_tile_out,
+    uint32_t       pv_range
+) {
+    asm volatile(
+        HMX_LOAD_MPY_F16("%1", "%2", "%0")
+        HMX_LOAD_MPY_DEEP_F16("%4", "%5", "%3")
+        HMX_STORE_AFTER_F16("%6", "%7")
+        :
+        : "r"(2047), "r"(d_diag), "r"(o_rc),
+          "r"(pv_range), "r"(p_tile_in), "r"(v_tile_in),
+          "r"(o_tile_out), "r"(0)
+        : "memory"
+    );
+}
+
 static inline void hmx_fa_o_update_tile_masked(
     const __fp16 * d_diag,
     const __fp16 * o_rc,
@@ -200,6 +220,18 @@ static inline void hmx_fa_o_update_tile_masked(
     size_t         n_col_tiles,
     uint8_t        cmask
 ) {
+    // Fast path for any contiguous run of set bits (causal prefix or SWA window).
+    const uint32_t c_lo    = (uint32_t) __builtin_ctz((unsigned int) cmask);
+    const uint32_t shifted = ((unsigned int) cmask) >> c_lo;
+    if ((shifted & (shifted + 1u)) == 0u) {
+        const uint32_t n_run = 32u - (uint32_t) __builtin_clz(shifted);
+        hmx_fa_o_update_tile_deep(
+            d_diag, o_rc,
+            p_tile_in + (size_t) c_lo * HMX_FP16_TILE_N_ELMS,
+            v_tile_in + (size_t) c_lo * HMX_FP16_TILE_N_ELMS,
+            o_tile_out, n_run * HMX_FP16_TILE_SIZE - 1u);
+        return;
+    }
     asm volatile(
         HMX_LOAD_MPY_F16("%1", "%2", "%0")
         :
