@@ -204,15 +204,15 @@ static std::string fg_combo_name(int idx) {
     return name;
 }
 
-// The combinations of the architectures GGML_SYCL_HWEMUL selects, one bit each: Xe-HPG's are those
+// The combinations of the architectures GGML_SYCL_XMX_EMULATED_HW selects, one bit each: Xe-HPG's are those
 // on sub-group 8, Xe2's those on sub-group 16
-static int fg_hwemul_combos() {
+static int fg_xmx_emulated_hw_combos() {
     int m = 0;
     for (int idx = 0; idx < FG_N_COMBOS; ++idx) {
         fg_visit_combo(idx, [&](auto s) {
             using S = decltype(s);
-            if (((g_ggml_sycl_hwemul & GGML_SYCL_HWEMUL_XEHPG) && S::SG == 8) ||
-                ((g_ggml_sycl_hwemul & GGML_SYCL_HWEMUL_XE2) && S::SG == 16)) {
+            if (((g_ggml_sycl_xmx_emulated_hw & GGML_SYCL_XMX_EMULATED_HW_XEHPG) && S::SG == 8) ||
+                ((g_ggml_sycl_xmx_emulated_hw & GGML_SYCL_XMX_EMULATED_HW_XE2) && S::SG == 16)) {
                 m |= 1 << idx;
             }
         });
@@ -221,7 +221,7 @@ static int fg_hwemul_combos() {
 }
 
 // Combinations this build has kernels for and the device offers, one bit each: those it lists, plus
-// those of the architectures GGML_SYCL_HWEMUL emulates (the device's own stay available), each only if
+// those of the architectures GGML_SYCL_XMX_EMULATED_HW emulates (the device's own stay available), each only if
 // the device has the hardware sub-group size its joint_matrix kernel launches with
 // (ggml_sycl_xmx::hw_sub_group_size: emulated, a logical sub-group of 8 runs on hardware sub-groups of
 // 16). Cached per device: on a mixed box the first caller's verdict is not the others'.
@@ -255,7 +255,7 @@ static int fg_device_combos(const sycl::device & dev) {
     } catch (const sycl::exception &) {
         native = 0; // no XMX
     }
-    const int emulated  = fg_hwemul_combos();
+    const int emulated  = fg_xmx_emulated_hw_combos();
     const int available = (native | emulated) & launchable;
     GGML_LOG_INFO("%s: %s: XMX dequant-GEMM combinations available 0x%x (emulated 0x%x), allowed 0x%x\n", __func__,
                   dev.get_info<sycl::info::device::name>().c_str(), available, available & ~native,
