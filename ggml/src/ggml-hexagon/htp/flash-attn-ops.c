@@ -227,10 +227,11 @@ static __attribute__((noinline)) void fa_scan_mask_strip_hvx(
     const HVX_Vector v_one  = Q6_Vh_vsplat_R(1);
     HVX_Vector       v_nb   = Q6_V_vzero();
 
-    if (tile_mask && G <= 32u && (32u % G) == 0u) {
-        const uint32_t rows_per_rtile = HMX_FP16_TILE_N_ROWS / G;
-        for (uint32_t r_off = 0u; r_off < strip_rows; r_off += rows_per_rtile) {
-            const uint32_t  rt    = (r_base + r_off) / rows_per_rtile;
+    if (tile_mask && G > 0u && G <= 32u && (G & (G - 1u)) == 0u) {
+        const uint32_t g_shift        = (uint32_t) __builtin_ctz(G);
+        const uint32_t rows_per_rtile = HMX_FP16_TILE_N_ROWS >> g_shift;
+        uint32_t       rt             = (r_base << g_shift) >> 5;
+        for (uint32_t r_off = 0u; r_off < strip_rows; r_off += rows_per_rtile, ++rt) {
             const uint32_t  n_rq  = MIN(rows_per_rtile, strip_rows - r_off);
             const uint8_t * r_ptr = m_buf + (size_t) r_off * row_stride;
 
@@ -239,11 +240,13 @@ static __attribute__((noinline)) void fa_scan_mask_strip_hvx(
                 const uint32_t cols  = MIN(Bc, nek1 - col0);
                 uint8_t        cmask = 0u;
 
+                #pragma clang loop unroll(disable)
                 for (uint32_t c = 0u; c < cols; c += 64u) {
                     const uint32_t  col_off = col0 + c;
                     HVX_Vector      v_diff  = Q6_V_vzero();
                     HVX_Vector      v_nb_c  = Q6_V_vzero();
                     const uint8_t * rp      = r_ptr;
+                    #pragma clang loop pipeline(disable) unroll(disable)
                     for (uint32_t rq = 0u; rq < n_rq; ++rq) {
                         const HVX_Vector v_m = *(const HVX_Vector *) ((const __fp16 *) rp + col_off);
                         v_diff = Q6_V_vor_VV(v_diff, Q6_V_vxor_VV(v_m, v_ninf));
@@ -410,7 +413,9 @@ static __attribute__((noinline)) uint32_t fa_scan_active_blocks(
         bool *                    mask_is_binary_out) {
     const size_t   row_bytes      = (size_t) nek1 * sizeof(__fp16);
     const size_t   row_stride     = hex_round_up(row_bytes, 128);
-    const uint32_t rows_per_rtile = (tile_mask && G <= 32u && (32u % G) == 0u) ? (HMX_FP16_TILE_N_ROWS / G) : 1u;
+    const uint32_t rows_per_rtile = (tile_mask && G > 0u && G <= 32u && (G & (G - 1u)) == 0u)
+                                        ? (HMX_FP16_TILE_N_ROWS >> __builtin_ctz(G))
+                                        : 1u;
 
     if (mask_is_binary_out) {
         *mask_is_binary_out = false;
@@ -3189,6 +3194,23 @@ static __attribute__((always_inline)) inline void fa_w8a8_mask_and_rowmax_pair(
     *v_rowmax1_out = (r + 1 < n_rows_g) ? hvx_vec_reduce_max_f16(v_s_rowmax1) : v_neg_inf;
 }
 
+static inline HVX_Vector fa_w8a8_exp_sum_row(
+    HVX_Vector * restrict rb,
+    size_t                kv_rows,
+    HVX_Vector            v_sm
+) {
+    HVX_Vector v_sum = Q6_V_vzero();
+    #pragma clang loop pipeline(disable) unroll(disable)
+    for (size_t c = 0; c < kv_rows; c += 64) {
+        const size_t   ci  = c / 64;
+        HVX_Vector     v_p = hvx_vec_exp2_neg_f16(Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_VhfVhf(rb[ci], v_sm)));
+        rb[ci]             = v_p;
+        HVX_VectorPair vp  = hvx_vec_f16_to_f32_shuff(v_p);
+        v_sum              = Q6_Vqf32_vadd_Vqf32Vqf32(v_sum, Q6_Vqf32_vadd_VsfVsf(Q6_V_lo_W(vp), Q6_V_hi_W(vp)));
+    }
+    return Q6_Vsf_equals_Vqf32(v_sum);
+}
+
 static __attribute__((noinline)) void fa_w8a8_exp_quant_quad(
     HVX_Vector * restrict row_buf0,
     HVX_Vector * restrict row_buf1,
@@ -3205,24 +3227,11 @@ static __attribute__((noinline)) void fa_w8a8_exp_quant_quad(
     HVX_Vector            v_rmp4,
     float * restrict      rowsum_dst
 ) {
-    HVX_Vector * bufs[4]  = { row_buf0, row_buf1, row_buf2, row_buf3 };
-    HVX_Vector   smaxs[4] = { v_smax0, v_smax1, v_smax2, v_smax3 };
     HVX_Vector_x4 sums;
-
-    for (uint32_t k = 0; k < 4; ++k) {
-        HVX_Vector *     rb    = bufs[k];
-        const HVX_Vector v_sm  = smaxs[k];
-        HVX_Vector       v_sum = Q6_V_vzero();
-        #pragma clang loop pipeline(disable) unroll(disable)
-        for (size_t c = 0; c < kv_rows; c += 64) {
-            const size_t   ci  = c / 64;
-            HVX_Vector     v_p = hvx_vec_exp2_neg_f16(Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_VhfVhf(rb[ci], v_sm)));
-            rb[ci]             = v_p;
-            HVX_VectorPair vp  = hvx_vec_f16_to_f32_shuff(v_p);
-            v_sum              = Q6_Vqf32_vadd_Vqf32Vqf32(v_sum, Q6_Vqf32_vadd_VsfVsf(Q6_V_lo_W(vp), Q6_V_hi_W(vp)));
-        }
-        sums.v[k] = Q6_Vsf_equals_Vqf32(v_sum);
-    }
+    sums.v[0] = fa_w8a8_exp_sum_row(row_buf0, kv_rows, v_smax0);
+    sums.v[1] = fa_w8a8_exp_sum_row(row_buf1, kv_rows, v_smax1);
+    sums.v[2] = fa_w8a8_exp_sum_row(row_buf2, kv_rows, v_smax2);
+    sums.v[3] = fa_w8a8_exp_sum_row(row_buf3, kv_rows, v_smax3);
 
     const HVX_Vector v_sum4 = hvx_vec_mul_f32_f32(hvx_vec_reduce_sum_f32x4(sums), v_rmp4);
     hvx_vec_store_u(rowsum_dst, 4 * sizeof(float), v_sum4);
