@@ -57,7 +57,7 @@ def set_metadata(reader: GGUFReader, args: argparse.Namespace) -> None:
     if field.types[0] == GGUFValueType.BOOL:
         # np.bool_ of any non-empty string is True, so "false" must be parsed
         value = args.value.lower()
-        if value not in ('true', 'false', '1', '0'):
+        if value not in ('true', 'false', '1', '0', ''):
             logger.error(f'! Invalid value {repr(args.value)} for bool field {repr(args.key)}, use true/false or 1/0')
             sys.exit(1)
         new_value = handler(value in ('true', '1'))
