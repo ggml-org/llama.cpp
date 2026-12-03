@@ -15955,6 +15955,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         }
     }
 
+    // small-ne0 non-contiguous shapes
+    test_cases.emplace_back(new test_concat(GGML_TYPE_F32, {3, 8192, 4, 1}, 1, 0, 1));
+    test_cases.emplace_back(new test_concat(GGML_TYPE_F32, {3, 8192, 1, 1}, 61, 0, 16));
+
     for (ggml_type type : { GGML_TYPE_F32, GGML_TYPE_F16 }) {
         for (int64_t ne0 : { 64, 1024, 4096, 16384 }) {
             test_cases.emplace_back(new test_concat(type, {ne0, 8, 256, 1}, 256, 2, 0));
