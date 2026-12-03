@@ -1008,6 +1008,21 @@ static bool ggml_opencl_can_fuse_moe_bias_combine(const struct ggml_cgraph * cgr
     return true;
 }
 
+// true if the device bytes of a and b overlap
+static bool ggml_opencl_tensors_overlap(const ggml_tensor * a, const ggml_tensor * b) {
+    const ggml_tensor_extra_cl * ea = (const ggml_tensor_extra_cl *) a->extra;
+    const ggml_tensor_extra_cl * eb = (const ggml_tensor_extra_cl *) b->extra;
+    if (!ea || !eb) {
+        return true;
+    }
+    if (ea->data_device != eb->data_device) {
+        return false;
+    }
+    const cl_ulong a0 = ea->offset + a->view_offs;
+    const cl_ulong b0 = eb->offset + b->view_offs;
+    return a0 < b0 + ggml_nbytes(b) && b0 < a0 + ggml_nbytes(a);
+}
+
 static bool ggml_opencl_can_fuse(const ggml_backend_opencl_context * backend_ctx, const struct ggml_cgraph * cgraph, int node_idx, std::initializer_list<enum ggml_op> ops) {
 
     // glu(mul_mat(Wg,x), mul_mat(Wu,x)) - the FFN gate/up GEMVs + GLU. This is a
@@ -1075,6 +1090,13 @@ static bool ggml_opencl_can_fuse(const ggml_backend_opencl_context * backend_ctx
         // far above the threshold, so production dispatch is unchanged.
         if (!use_adreno_kernels(backend_ctx, gate->src[0]) ||
             !use_adreno_kernels(backend_ctx, up->src[0])) {
+            return false;
+        }
+        // In the unfused graph only the gate/up GEMVs read the activation, so the
+        // allocator may place the GLU output over it. The fused kernel reads the
+        // activation while it writes that output, so workgroups that finish early
+        // overwrite input that others still read -> keep the per-op path then.
+        if (ggml_opencl_tensors_overlap(gate->src[1], glu)) {
             return false;
         }
         return true;
