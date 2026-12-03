@@ -378,6 +378,8 @@ export interface ChatFormActionsContext {
 	/** Adds files picked outside the form's own file input, such as the camera or photo library. */
 	onFilesSelect?: (files: File[]) => void;
 	onSystemPromptClick?: () => void;
+	/** Opens the tools panel under the chat form. */
+	onToolsClick?: () => void;
 	/** Opens the working directory picker; set where the + menu offers it. */
 	onWorkingDirectoryClick?: () => void;
 	/** The working directory's name in the + menu, or what sets one. */

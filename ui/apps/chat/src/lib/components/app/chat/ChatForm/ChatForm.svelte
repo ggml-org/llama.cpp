@@ -16,6 +16,7 @@
 		ChatFormPickers,
 		ChatFormSystemMessageAttachment,
 		ChatFormSystemMessageChip,
+		ChatFormToolsPopover,
 		DialogMcpResourcesBrowser
 	} from '#lib/components/app/index.ts';
 	import {
@@ -156,6 +157,9 @@
 	// phone the form's top edge
 	let pickerAnchor: HTMLDivElement | null = $state(null);
 	let pickerAnchorBox = $state({ height: 1, top: 0 });
+
+	// the tools panel the + menu's Tools row opens under the form
+	let isToolsPanelOpen = $state(false);
 
 	let cwd = $derived(
 		conversationsStore.activeConversation?.cwd ?? conversationsStore.preferences.pendingCwd
@@ -954,6 +958,7 @@
 						{onStop}
 						onSystemPromptClick={() =>
 							onSystemPromptClick?.({ files: uploadedFiles, message: value })}
+						onToolsClick={() => (isToolsPanelOpen = true)}
 						onWorkingDirectoryClick={isWorkingDirectoryInAddMenu
 							? pickers.handleWorkingDirectoryOpen
 							: undefined}
@@ -989,6 +994,8 @@
 			]}
 		></div>
 	{/if}
+
+	<ChatFormToolsPopover bind:open={isToolsPanelOpen} anchor={cardEl} />
 
 	<!-- The chips sit under the card. On a new chat, where the page centres the form, they
 	     hang below it and take no room: the card stays where it is as they come and go -->
