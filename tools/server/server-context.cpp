@@ -133,6 +133,8 @@ enum srv_ht_field {
     SRV_HT_N_TAPE_SPLIT,       // tape rebuilds over more ubatches than one graph holds, run in several parts (B70-C43)
     SRV_HT_N_TAPE_PARTS,       //   graph parts of all rebuilds
     SRV_HT_N_TAPE_SEGS,        //   verify ubatches (segments) of all rebuilds
+    SRV_HT_N_STG_HOST_STEPS,   // LLAMA_SRV_STG_HOST_LOGITS: staggered steps queued with their logits copied to the host
+    SRV_HT_N_STG_HOST_ROWS,    //   their rows (tokens)
     SRV_HT_COUNT,
 };
 
@@ -312,6 +314,23 @@ static bool srv_stagger_draft_direct() {
 static bool srv_stagger_mtp() {
     static const bool on = [] { const char * e = getenv("LLAMA_SRV_STAGGER_MTP"); return e != nullptr && atoi(e) != 0; }();
     return on;
+}
+// LLAMA_SRV_STAGGER_MTP_TEMP=1 (stagger-temp; off by default; with LLAMA_SRV_STAGGER_MTP=1): an MTP slot with temperature
+// > 0 may be staggered like a temperature-0 slot. Its drafts are greedy and verified by sample-and-match, so the
+// temperature does not touch the draft; common_speculative_mtp_chain_ready() still refuses probabilistic drafting. Unset:
+// every slot with temperature > 0 stays on the shared batch (use_spec_rejection()). Effect on speed: to be measured
+static bool srv_stagger_mtp_temp() {
+    static const bool on = [] { const char * e = getenv("LLAMA_SRV_STAGGER_MTP_TEMP"); return e != nullptr && atoi(e) != 0; }();
+    return on;
+}
+// LLAMA_SRV_STG_HOST_LOGITS=N (stagger-temp; 0 / unset = off; needs LLAMA_SRV_STAGGER=1 and LLAMA_SRV_SPEC_IDS_ONLY=1): a
+// staggered step of at most N rows whose slot does not take the greedy fast path has its logits copied to host memory
+// on its own lane with the decode (llama_set_logits_host), instead of each verify row being fetched from the card when
+// the sampler asks for it (that fetch waits for the card's whole worker queue, the other slot's step included). Rows
+// beyond N keep the lazy fetch. Effect on speed: to be measured
+static int srv_stg_host_logits() {
+    static const int n = [] { const char * e = getenv("LLAMA_SRV_STG_HOST_LOGITS"); return e ? std::max(0, atoi(e)) : 0; }();
+    return n;
 }
 static int srv_stagger_mtp_min() {
     static const int v = [] { const char * e = getenv("LLAMA_SRV_STAGGER_MTP_MIN"); return e ? std::max(2, atoi(e)) : 3; }();
@@ -748,6 +767,13 @@ struct server_slot {
                     s(SRV_HT_STG_MTP_WAIT_BUSY_US)*ms, s(SRV_HT_STG_MTP_WAIT_ALONE_US)*ms,
                     s(SRV_HT_N_STG_FB_MTP_EARLY), s(SRV_HT_N_STG_FB_MTP_FEW), s(SRV_HT_N_STG_FB_MTP_MIXED));
         }
+        if (srv_stg_host_logits() > 0) {
+            // stagger-temp (LLAMA_SRV_STG_HOST_LOGITS): steps queued with the logits copied to the host with the decode
+            SLT_INF(*this, "host-timing stagger-host-logits: steps %.0f, rows %.0f (library: rows copied %.0f) | "
+                    "ids rows fetched later %.0f (%.1f ms)\n",
+                    s(SRV_HT_N_STG_HOST_STEPS), s(SRV_HT_N_STG_HOST_ROWS), l(LLAMA_HOST_TIMING_N_HOST_ROWS),
+                    l(LLAMA_HOST_TIMING_N_IDS_FETCH), l(LLAMA_HOST_TIMING_IDS_FETCH)*ms);
+        }
         if (srv_stagger2()) {
             // LLAMA_SRV_STAGGER2 (B70-C29): per lane decode, where the server thread waits (server-wide counters)
             const double nq = s(SRV_HT_N_STG_QUEUED);
@@ -1077,6 +1103,26 @@ struct server_slot {
 
     bool can_speculate() const {
         return !!spec;
+    }
+
+    // LLAMA_SRV_SPEC_GREEDY_FAST: whether the verify rows of the current task take the greedy fast path (a greedy-equivalent
+    // sampler, see common_sampler_greedy_equivalent). Decided once per task and cached; the verify site and, with
+    // LLAMA_SRV_STG_HOST_LOGITS, the queue site of a staggered step both ask here, so they always agree
+    bool greedy_fast_on() {
+        // LLAMA_SRV_SPEC_IDS_ONLY=1|2 implies it (the device codes are only used on this path)
+        static const bool greedy_fast = [] { const char * e = getenv("LLAMA_SRV_SPEC_GREEDY_FAST"); return (e != nullptr && atoi(e) != 0) || srv_spec_ids_mode() != 0; }();
+        if (greedy_fast && greedy_fast_task != task->id) {
+            greedy_fast_task = task->id;
+            std::string blocker;
+            greedy_fast_ok   = common_sampler_greedy_equivalent(smpl.get(),
+                    llama_model_get_vocab(llama_get_model(ctx_tgt)), greedy_fast_mask, &blocker);
+            if (greedy_fast_ok) {
+                SLT_INF(*this, "%s", "greedy fast path: on (greedy-equivalent sampler; grammar / reasoning budget checked per row)\n");
+            } else {
+                SLT_INF(*this, "greedy fast path: off (first blocking sampler: %s)\n", blocker.c_str());
+            }
+        }
+        return greedy_fast && greedy_fast_ok;
     }
 
     // at temp 0 both p and q are point masses, so rejection is the same as sample-and-match
@@ -1618,6 +1664,7 @@ private:
     // is built / collected (empty = all); slot ids with a step in flight, oldest first
     bool              stg_ok = false;
     bool              stg_mtp_ok = false; // stagger-chain: LLAMA_SRV_STAGGER_MTP accepted at load
+    int               stg_host_rows = 0;  // stagger-temp: LLAMA_SRV_STG_HOST_LOGITS accepted at load (0 = off)
     std::vector<bool> stg_allow;
     std::vector<int>  stg_order;
 
@@ -2206,6 +2253,19 @@ private:
                             SRV_INF("LLAMA_SRV_STAGGER_MTP: on, MTP slots with a chained draft are staggered from %d generating slots, "
                                     "next to n-gram slots: %s, held back above %.2f early chain ends\n",
                                     srv_stagger_mtp_min(), srv_stagger_mtp_mixed() ? "yes" : "no", srv_stagger_mtp_early());
+                            if (srv_stagger_mtp_temp()) {
+                                SRV_INF("%s", "LLAMA_SRV_STAGGER_MTP_TEMP: on, MTP slots with temperature > 0 and greedy drafting are staggered too\n");
+                            }
+                        }
+                    }
+                    // stagger-temp: logits of staggered steps that do not take the greedy fast path go to the host with the decode
+                    if (srv_stg_host_logits() > 0) {
+                        if (srv_spec_ids_mode() != 1) {
+                            SRV_WRN("%s", "LLAMA_SRV_STG_HOST_LOGITS: off (needs LLAMA_SRV_SPEC_IDS_ONLY=1)\n");
+                        } else {
+                            stg_host_rows = srv_stg_host_logits();
+                            SRV_INF("LLAMA_SRV_STG_HOST_LOGITS: on, staggered steps of up to %d rows without the greedy fast path copy their logits to the host with the decode\n",
+                                    stg_host_rows);
                         }
                     }
                     if (srv_stagger2()) {
@@ -4459,7 +4519,7 @@ private:
             if (srv_stagger_policy() == 1) {
                 if (srv_spec_type_is_ngram(common_speculative_last_type(spec.get(), slot.id))) {
                     ngram = true;
-                } else if (stg_mtp_ok && !slot.use_spec_rejection() &&
+                } else if (stg_mtp_ok && (!slot.use_spec_rejection() || srv_stagger_mtp_temp()) &&
                            common_speculative_mtp_chain_ready(spec.get(), slot.id, 0)) {
                     // stagger-chain: the next MTP draft runs as one chained decode (one wait for card 3 per step)
                     if (slot.stg_chain_task != slot.task->id) {
@@ -4648,7 +4708,18 @@ private:
                 srv_host_waits(w0);
             }
             srv_ht_scope ht_decode(SRV_HT_DECODE);
+            // LLAMA_SRV_STG_HOST_LOGITS: a step that will go through the sampler chain (not the greedy fast path) brings its
+            // logits to the host with its own decode; the lane of this slot is the active one
+            const bool host_logits = stg_host_rows > 0 && n_tokens <= stg_host_rows && slot.task && !slot.greedy_fast_on();
+            if (host_logits) {
+                llama_set_logits_host(ctx_tgt, true);
+            }
             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+            if (host_logits) {
+                llama_set_logits_host(ctx_tgt, false);
+                srv_ht_add(SRV_HT_N_STG_HOST_STEPS, 1);
+                srv_ht_add(SRV_HT_N_STG_HOST_ROWS, n_tokens);
+            }
             if (!busy && srv_ht_on()) {
                 srv_ht_add(SRV_HT_STG_DEC_ALONE_US, (int64_t) (ggml_time_us() - t_q0));
             }
@@ -6253,20 +6324,7 @@ private:
                 } else {
                     // LLAMA_SRV_SPEC_GREEDY_FAST=1: for a greedy-equivalent sampler, rows with a unique largest raw logit
                     // take that token without the sampler chain (same tokens, see common_sampler_greedy_equivalent)
-                    // LLAMA_SRV_SPEC_IDS_ONLY=1|2 implies it (the device codes are only used on this path)
-                    static const bool greedy_fast = [] { const char * e = getenv("LLAMA_SRV_SPEC_GREEDY_FAST"); return (e != nullptr && atoi(e) != 0) || srv_spec_ids_mode() != 0; }();
-                    if (greedy_fast && slot.greedy_fast_task != slot.task->id) {
-                        slot.greedy_fast_task = slot.task->id;
-                        std::string blocker;
-                        slot.greedy_fast_ok   = common_sampler_greedy_equivalent(slot.smpl.get(),
-                                llama_model_get_vocab(llama_get_model(slot.ctx_tgt)), slot.greedy_fast_mask, &blocker);
-                        if (slot.greedy_fast_ok) {
-                            SLT_INF(slot, "%s", "greedy fast path: on (greedy-equivalent sampler; grammar / reasoning budget checked per row)\n");
-                        } else {
-                            SLT_INF(slot, "greedy fast path: off (first blocking sampler: %s)\n", blocker.c_str());
-                        }
-                    }
-                    if (greedy_fast && slot.greedy_fast_ok) {
+                    if (slot.greedy_fast_on()) {
                         common_sampler_fast_stats st;
                         accepted = common_sampler_sample_and_accept_n_greedy_fast(slot.smpl.get(), slot.ctx_tgt, spec_i_batch,
                                 slot.spec_draft, slot.greedy_fast_mask, srv_spec_ids_mode(), st);
