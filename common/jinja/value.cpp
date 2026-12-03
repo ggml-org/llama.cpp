@@ -266,14 +266,16 @@ static std::string json_ensure_ascii_preserving_format(const std::string & json_
 
 static std::string float_repr(double val);
 
-// many-to-one: true only if every string inside val is input; keys and other scalars are ignored
+// many-to-one: true only if every string inside val is input; numbers and other scalars carry no text.
+// Object keys from JSON data are unmarked structure and are skipped, but a key that a template
+// built from input ({val: 1}) counts like any other string.
 static bool all_strings_are_input(const value & val, bool & has_string, int depth = 0) {
     if (is_val<value_string>(val)) {
         has_string = true;
         return val->as_string().all_parts_are_input();
     }
-    if (depth >= JINJA_RECURSIVE_LIMIT) {
-        return false;
+    if ((is_val<value_array>(val) || is_val<value_object>(val)) && depth >= JINJA_RECURSIVE_LIMIT) {
+        throw std::runtime_error("value is nested more than " + std::to_string(JINJA_RECURSIVE_LIMIT) + " levels deep");
     }
     if (is_val<value_array>(val)) {
         for (const auto & item : val->as_array()) {
@@ -283,6 +285,15 @@ static bool all_strings_are_input(const value & val, bool & has_string, int dept
         }
     } else if (is_val<value_object>(val)) {
         for (const auto & pair : val->as_ordered_object()) {
+            if (is_val<value_string>(pair.first)) {
+                const string key = pair.first->as_string();
+                if (std::any_of(key.parts.begin(), key.parts.end(), [](const string_part & p) { return p.is_input; })) {
+                    if (!key.all_parts_are_input()) {
+                        return false;
+                    }
+                    has_string = true;
+                }
+            }
             if (!all_strings_are_input(pair.second, has_string, depth + 1)) {
                 return false;
             }
@@ -1232,7 +1243,9 @@ const func_builtins & value_array_t::get_builtins() const {
             const auto & arr = args.get_pos(0)->as_array();
             const std::string delim = val_delim->is_undefined() ? "" : val_delim->as_string().str();
             std::string result;
-            bool all_input = !arr.empty();
+            // numbers carry no text, so only the strings decide, as in tojson
+            bool all_input = true;
+            bool has_string = false;
             for (size_t i = 0; i < arr.size(); ++i) {
                 value val_arr = arr[i];
                 if (!attribute->is_undefined()) {
@@ -1241,14 +1254,17 @@ const func_builtins & value_array_t::get_builtins() const {
                 if (!is_val<value_string>(val_arr) && !is_val<value_int>(val_arr) && !is_val<value_float>(val_arr)) {
                     throw raised_exception("join() can only join arrays of strings or numerics");
                 }
-                all_input = all_input && is_val<value_string>(val_arr) && val_arr->as_string().all_parts_are_input();
+                if (is_val<value_string>(val_arr)) {
+                    has_string = true;
+                    all_input = all_input && val_arr->as_string().all_parts_are_input();
+                }
                 result += val_arr->as_string().str();
                 if (i < arr.size() - 1) {
                     result += delim;
                 }
             }
             auto res = mk_val<value_string>(result);
-            if (all_input) {
+            if (all_input && has_string) {
                 res->mark_input();
             }
             return res;
