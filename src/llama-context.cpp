@@ -2237,8 +2237,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     }
 
     if (n_tokens_all > cparams.n_batch) {
-        LLAMA_LOG_ERROR("%s: n_tokens = %u exceeds n_batch = %u (for causal attention n_batch is capped at n_ctx = %u)\n",
-                __func__, n_tokens_all, cparams.n_batch, cparams.n_ctx);
+        LLAMA_LOG_ERROR("%s: n_tokens = %u exceeds n_batch = %u\n",
+                __func__, n_tokens_all, cparams.n_batch);
         return -1;
     }
 
