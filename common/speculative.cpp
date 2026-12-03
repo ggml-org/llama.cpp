@@ -31,15 +31,58 @@
 #define SPEC_VOCAB_MAX_SIZE_DIFFERENCE  128
 #define SPEC_VOCAB_CHECK_START_TOKEN_ID 5
 
+// LLAMA_SPEC_DRAFT_MATCH_TARGET=1 (default 0, only with --spec-draft-sampling probabilistic): the draft distribution q
+// uses the request's top-k and top-p (as well as its temperature) in the target's order (top-k, top-p, temperature)
+// instead of a fixed top-10, and the draft's backend top-k (if backend sampling is on) widens from 10 to
+// SPEC_MATCH_BACKEND_TOP_K so the CPU top-k / top-p see enough candidates
+static bool spec_match_target() {
+    static const bool on = [] { const char * e = getenv("LLAMA_SPEC_DRAFT_MATCH_TARGET"); return e != nullptr && atoi(e) != 0; }();
+    return on;
+}
+
+static constexpr int32_t SPEC_MATCH_BACKEND_TOP_K = 40;
+
 // Rebuild seq_id's draft sampler at the target's temperature: rejection weighs q against p, so
-// both have to sample alike. Only temp and seed carry over; the draft keeps its own top_k.
+// both have to sample alike. Only temp and seed carry over; the draft keeps its own top_k
+// (unless LLAMA_SPEC_DRAFT_MATCH_TARGET=1: then top_k and top_p carry over as well).
 static void spec_retune(
         std::vector<common_sampler_ptr> & smpls,
         std::vector<common_params_sampling> & cfg,
         const llama_model * model,
         llama_seq_id seq_id,
         float temp,
-        uint32_t seed) {
+        uint32_t seed,
+        int32_t top_k = 0,
+        float top_p = 1.0f) {
+    if (spec_match_target()) {
+        if (cfg.size() != smpls.size()) {
+            const size_t n_old = cfg.size();
+            cfg.resize(smpls.size());
+            for (size_t i = n_old; i < cfg.size(); ++i) {
+                cfg[i].temp = NAN;
+            }
+        }
+        auto & cur = cfg[seq_id];
+        if (cur.temp == temp && cur.seed == seed && cur.top_k == top_k && cur.top_p == top_p) {
+            return;
+        }
+        cur.temp  = temp;
+        cur.seed  = seed;
+        cur.top_k = top_k;
+        cur.top_p = top_p;
+
+        common_params_sampling sparams;
+        sparams.no_perf  = false;
+        sparams.top_k    = top_k;
+        sparams.top_p    = top_p;
+        sparams.temp     = temp;
+        sparams.seed     = seed == LLAMA_DEFAULT_SEED ? seed : seed ^ 0x85ebca6bu;
+        sparams.samplers = { COMMON_SAMPLER_TYPE_TOP_K, COMMON_SAMPLER_TYPE_TOP_P, COMMON_SAMPLER_TYPE_TEMPERATURE };
+
+        smpls[seq_id].reset(common_sampler_init(model, sparams));
+        return;
+    }
+
     if (cfg.size() != smpls.size()) {
         const size_t n_old = cfg.size();
         cfg.resize(smpls.size());
@@ -379,7 +422,7 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
 
             // result_q is only set when the caller wants rejection, so it also gates the retune
             if (dp.result_q) {
-                spec_retune(smpls, smpls_cfg, llama_get_model(ctx_dft), seq_id, dp.temp, dp.seed);
+                spec_retune(smpls, smpls_cfg, llama_get_model(ctx_dft), seq_id, dp.temp, dp.seed, dp.top_k, dp.top_p);
             }
 
             // a reset reseeds the chain, which breaks probabilistic drafting
@@ -2125,7 +2168,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         if (this->params.backend_sampling) {
             for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
                 llama_sampler * chain = llama_sampler_chain_init(llama_sampler_chain_default_params());
-                llama_sampler_chain_add(chain, llama_sampler_init_top_k(10));
+                llama_sampler_chain_add(chain, llama_sampler_init_top_k(spec_match_target() ? SPEC_MATCH_BACKEND_TOP_K : 10));
 
                 if (!llama_set_sampler(ctx_dft, seq_id, chain)) {
                     SPC_WRN("backend offload failed for seq_id=%d; using CPU sampler\n", (int) seq_id);
@@ -2526,7 +2569,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
             // result_q is only set when the caller wants rejection, so it also gates the retune
             if (dp.result_q) {
-                spec_retune(smpls, smpls_cfg, llama_get_model(ctx_dft), seq_id, dp.temp, dp.seed);
+                spec_retune(smpls, smpls_cfg, llama_get_model(ctx_dft), seq_id, dp.temp, dp.seed, dp.top_k, dp.top_p);
             }
 
             // a reset reseeds the chain, which breaks probabilistic drafting
