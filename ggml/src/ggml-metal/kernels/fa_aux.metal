@@ -52,6 +52,8 @@ template [[host_name("kernel_flash_attn_ext_kv_q8_0_f16")]] kernel kernel_flash_
 // - one threadgroup per (row, stream); the attention is then run as a standard dense op over the
 //   gathered rows, which avoids the per-tile K/V gather in the main kernels
 // - negative rows are padding: filled with zeros, their mask entries are -INF so they contribute nothing
+// - src_t is F16 for the K/V cache or for the dequantized scratch, and BF16 for a BF16 cache
+template <typename src_t>
 kernel void kernel_flash_attn_ext_rows(
         constant ggml_metal_kargs_flash_attn_ext_rows & args,
         device const char * k_src,
@@ -61,6 +63,8 @@ kernel void kernel_flash_attn_ext_rows(
         uint3   tgpig[[threadgroup_position_in_grid]],
         ushort  tiitg[[thread_index_in_threadgroup]],
         ushort3   ntg[[threads_per_threadgroup]]) {
+    using src4_t = typename value_type_4<src_t>::type;
+
     const int64_t i1 = tgpig[0]; // row index
     const int64_t i3 = tgpig[1]; // stream
 
@@ -85,9 +89,9 @@ kernel void kernel_flash_attn_ext_rows(
             device half4 * dst4 = k_dst + (i2*args.ne11 + i1)*per_head + i0;
 
             if (row >= 0) {
-                device const half4 * src4 = (device const half4 *) (k_src + row*args.nb11 + i2*args.nb12) + i0;
+                device const src4_t * src4 = (device const src4_t *) (k_src + row*args.nb11 + i2*args.nb12) + i0;
                 for (int j = 0; j < n; ++j) {
-                    dst4[j] = src4[j];
+                    dst4[j] = (half4) src4[j];
                 }
             } else {
                 for (int j = 0; j < n; ++j) {
@@ -109,9 +113,9 @@ kernel void kernel_flash_attn_ext_rows(
             device half4 * dst4 = v_dst + (i2*args.ne11 + i1)*per_head + i0;
 
             if (row >= 0) {
-                device const half4 * src4 = (device const half4 *) (v_src + row*args.nb21 + i2*args.nb22) + i0;
+                device const src4_t * src4 = (device const src4_t *) (v_src + row*args.nb21 + i2*args.nb22) + i0;
                 for (int j = 0; j < n; ++j) {
-                    dst4[j] = src4[j];
+                    dst4[j] = (half4) src4[j];
                 }
             } else {
                 for (int j = 0; j < n; ++j) {
@@ -122,17 +126,27 @@ kernel void kernel_flash_attn_ext_rows(
     }
 }
 
+typedef decltype(kernel_flash_attn_ext_rows<half>) kernel_flash_attn_ext_rows_t;
+
+template [[host_name("kernel_flash_attn_ext_rows_f16")]]  kernel kernel_flash_attn_ext_rows_t kernel_flash_attn_ext_rows<half>;
+#if defined(GGML_METAL_HAS_BF16)
+template [[host_name("kernel_flash_attn_ext_rows_bf16")]] kernel kernel_flash_attn_ext_rows_t kernel_flash_attn_ext_rows<bfloat>;
+#endif
+
 constant bool FC_flash_attn_ext_pad_has_mask [[function_constant(FC_FLASH_ATTN_EXT_PAD + 0)]];
+constant bool FC_flash_attn_ext_pad_has_rows [[function_constant(FC_FLASH_ATTN_EXT_PAD + 1)]];
 
 constant int32_t FC_flash_attn_ext_pad_ncpsg [[function_constant(FC_FLASH_ATTN_EXT_PAD + 25)]];
 
 // pad the last chunk of C elements of k and v into a an extra pad buffer
+// - with kv_rows, the rows of the last chunk are gathered through the row list (the K/V cache is shared by all streams)
 kernel void kernel_flash_attn_ext_pad(
         constant ggml_metal_kargs_flash_attn_ext_pad & args,
         device const char * k,
         device const char * v,
         device const char * mask,
         device       char * dst,
+        device const int  * rows,
         uint3   tgpig[[threadgroup_position_in_grid]],
         ushort  tiitg[[thread_index_in_threadgroup]],
         ushort3   ntg[[threads_per_threadgroup]]) {
@@ -150,25 +164,39 @@ kernel void kernel_flash_attn_ext_pad(
     const int32_t i3 = tgpig[2];
 
     if (i2 < args.ne_12_2 && i3 < args.ne_12_3) {
-        device const char * k_src = k + args.nb11*(ic0 + i1) + args.nb12*i2 + args.nb13*i3;
-        device const char * v_src = v + args.nb21*(ic0 + i1) + args.nb22*i2 + args.nb23*i3;
-
         device char * k_dst = k_pad + args.nb11*i1 + args.nb11*C*i2 + args.nb11*C*args.ne_12_2*i3;
         device char * v_dst = v_pad + args.nb21*i1 + args.nb21*C*i2 + args.nb21*C*args.ne_12_2*i3;
 
-        if (i1 >= icp) {
+        // the row list of this stream selects the K/V cache rows of the last chunk
+        // note: the cache rows can span all K/V heads, so only the per-head bytes are copied
+        const int64_t ic  = ic0 + i1;
+        const int64_t row = FC_flash_attn_ext_pad_has_rows && ic < args.ne11 ? rows[ic + (int64_t) i3*args.ne11] : -1;
+
+        const bool pad = FC_flash_attn_ext_pad_has_rows ? row < 0 : i1 >= icp;
+
+        const uint64_t nb_k = FC_flash_attn_ext_pad_has_rows && args.nb12 < args.nb11 ? args.nb12 : args.nb11;
+        const uint64_t nb_v = FC_flash_attn_ext_pad_has_rows && args.nb22 < args.nb21 ? args.nb22 : args.nb21;
+
+        if (pad) {
             // here it is not important the exact value that will be used as we rely on masking out the scores in the attention
-            for (uint64_t i = tiitg; i < args.nb11; i += ntg.x) {
+            for (uint64_t i = tiitg; i < nb_k; i += ntg.x) {
                 k_dst[i] = 0;
             }
-            for (uint64_t i = tiitg; i < args.nb21; i += ntg.x) {
+            for (uint64_t i = tiitg; i < nb_v; i += ntg.x) {
                 v_dst[i] = 0;
             }
         } else {
-            for (uint64_t i = tiitg; i < args.nb11; i += ntg.x) {
+            device const char * k_src = FC_flash_attn_ext_pad_has_rows
+                ? k + (int64_t) row*args.nb11 + args.nb12*i2
+                : k + args.nb11*(ic0 + i1) + args.nb12*i2 + args.nb13*i3;
+            device const char * v_src = FC_flash_attn_ext_pad_has_rows
+                ? v + (int64_t) row*args.nb21 + args.nb22*i2
+                : v + args.nb21*(ic0 + i1) + args.nb22*i2 + args.nb23*i3;
+
+            for (uint64_t i = tiitg; i < nb_k; i += ntg.x) {
                 k_dst[i] = k_src[i];
             }
-            for (uint64_t i = tiitg; i < args.nb21; i += ntg.x) {
+            for (uint64_t i = tiitg; i < nb_v; i += ntg.x) {
                 v_dst[i] = v_src[i];
             }
         }
