@@ -1374,11 +1374,9 @@ static int ggml_cuda_try_fuse_rope_pairs_set(ggml_backend_cuda_context * cuda_ct
     const ggml_tensor * mul_t0_c = cgraph->nodes[i + 0];
     const ggml_tensor * t1       = cgraph->nodes[i + 1];
     const ggml_tensor * mul_t1_s = cgraph->nodes[i + 2];
-    const ggml_tensor * sub      = cgraph->nodes[i + 3];
     const ggml_tensor * set_r0   = cgraph->nodes[i + 4];
     const ggml_tensor * mul_t0_s = cgraph->nodes[i + 5];
     const ggml_tensor * mul_t1_c = cgraph->nodes[i + 6];
-    const ggml_tensor * add      = cgraph->nodes[i + 7];
     ggml_tensor *       dst      = cgraph->nodes[i + 8];
 
     const ggml_tensor * t0 = mul_t0_c->src[0];
