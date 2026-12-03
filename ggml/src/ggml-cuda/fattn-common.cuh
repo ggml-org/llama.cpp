@@ -127,7 +127,7 @@ static __device__ __forceinline__ float ggml_cuda_fattn_vec_reduce_max(float x) 
         asm("v_nop\n\tv_nop\n\tv_max_f32_dpp %0, %0, %0 row_ror:4" : "+v"(x));
     }
     asm("v_nop\n\tv_nop\n\tv_max_f32_dpp %0, %0, %0 row_ror:8" : "+v"(x));
-    return fmaxf(x, __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, x), 0x401F)));
+    return fmaxf(x, ggml_hip_swizzle<GGML_HIP_SWIZZLE_SWAP16>(x));
 #else
 #pragma unroll
     for (int offset = nthreads_KQ; offset < WARP_SIZE; offset <<= 1) {

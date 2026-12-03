@@ -647,7 +647,7 @@ static __device__ __forceinline__ float warp_reduce_max_impl(float x) {
                 : "+v"(x));
         }
         if constexpr (width == 32) {
-            return fmaxf(x, __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, x), 0x401F)));
+            return fmaxf(x, ggml_hip_swizzle<GGML_HIP_SWIZZLE_SWAP16>(x));
         }
         if constexpr (width == 64) {
             // Only rows 1 and 3 receive the previous row's maximum, then rows 2 and 3 receive the first half-wave's maximum.
