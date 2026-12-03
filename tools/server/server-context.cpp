@@ -6495,7 +6495,12 @@ private:
                         slot.mem.seq_rm(slot.id, ckpt.pos_max + 1, -1);
 
                         slot.prompt.tokens.keep_first(ckpt.n_tokens);
-                        common_sampler_copy(smpl_save.get(), slot.smpl.get());
+                        if (use_rejection) {
+                            // the replay draws no uniforms: restoring the rng would hand this step's uniforms to the next verify
+                            common_sampler_copy_keep_rng(smpl_save.get(), slot.smpl.get());
+                        } else {
+                            common_sampler_copy(smpl_save.get(), slot.smpl.get());
+                        }
 
                         return;
                     }
