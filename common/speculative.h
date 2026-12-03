@@ -80,7 +80,7 @@ struct common_speculative_draft_params {
     float    temp = 1.0f;
     uint32_t seed = LLAMA_DEFAULT_SEED;
 
-    // Optional LiLiCorr confidence output, one probability per proposal.
+    // Optional probability of each proposed token, in draft order.
     std::vector<float> * result_p = nullptr;
 };
 
