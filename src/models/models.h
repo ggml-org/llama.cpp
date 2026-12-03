@@ -7,6 +7,7 @@
 // note: almost all graphs require at least sqrtf, so include cmath globally
 #include <cmath>
 #include <map>
+#include <tuple>
 
 class llama_memory_hybrid_idx_context;
 
@@ -1582,6 +1583,9 @@ struct llama_model_deepseek41 : public llama_model_deepseek4 {
         std::map<std::pair<int32_t, int32_t>, ggml_tensor *> gather_k_of;
         std::map<int32_t, ggml_tensor *> gather_sel_of;
         std::map<int32_t, ggml_tensor *> gather_mask_of;
+        // rows [t0, t0 + n) of an input mask, shared by all layers (one input copy per split)
+        std::map<std::tuple<ggml_tensor *, int64_t, int64_t>, ggml_tensor *> mask_rows_of;
+        ggml_tensor * mask_rows(ggml_tensor * mask, int64_t t0, int64_t n);
     };
 
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
