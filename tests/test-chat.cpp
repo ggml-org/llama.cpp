@@ -7795,6 +7795,63 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .run();
     }
 
+    // Olala format tests
+    {
+        auto tst = peg_tester("models/templates/OVHaiLLM-Olala-v1.0-mini.jinja", detailed_debug);
+        tst.specials({ "<|im_start|>", "<|channel_start|>", "<|channel_end|>", "<|content|>" });
+
+        // The generation prompt opens the analysis channel, the answer follows in the final channel
+        tst.test("I'm\nthinking<|channel_end|><|channel_start|>final<|content|>Hello, world!\nWhat's up?<|channel_end|>")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect(message_assist_thoughts)
+            .run();
+
+        // Without reasoning extraction the analysis channel stays in the content
+        tst.test("I'm\nthinking<|channel_end|><|channel_start|>final<|content|>Hello, world!\nWhat's up?<|channel_end|>")
+            .reasoning_format(COMMON_REASONING_FORMAT_NONE)
+            .expect_content("<|channel_start|>analysis<|content|>I'm\nthinking<|channel_end|>Hello, world!\nWhat's up?")
+            .run();
+
+        // A tool call after an empty answer, its id is kept
+        tst.test("I'm\nthinking<|channel_end|><|channel_start|>final<|content|><|channel_end|>"
+                 "<|channel_start|>tools<|content|><toolcalls><call id=\"call_0\"><name>special_function</name>"
+                 "<arguments>{\"arg1\": 1}</arguments></call></toolcalls><|channel_end|>")
+            .tools({ special_function_tool })
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect_reasoning("I'm\nthinking")
+            .expect_tool_calls({ { "special_function", R"({"arg1": 1})", "call_0" } })
+            .run();
+
+        // Parallel calls, written over several lines
+        tst.test("<|channel_end|><|channel_start|>tools<|content|><toolcalls>\n"
+                 "    <call id=\"call_1\">\n        <name>special_function</name>\n        <arguments>{\"arg1\": 1}</arguments>\n    </call>\n"
+                 "    <call id=\"call_2\">\n        <name>special_function_with_opt</name>\n        <arguments>{\"arg1\": 1, \"arg2\": 2}</arguments>\n    </call>\n"
+                 "</toolcalls><|channel_end|>")
+            .tools({ special_function_tool, special_function_tool_with_optional_param })
+            .parallel_tool_calls(true)
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect_tool_calls({
+                { "special_function", R"({"arg1": 1})", "call_1" },
+                { "special_function_with_opt", R"({"arg1": 1, "arg2": 2})", "call_2" },
+            })
+            .run();
+
+        // Tool markup in the answer is content, not a call
+        tst.test("<|channel_end|><|channel_start|>final<|content|>Call it like <toolcalls></toolcalls><|channel_end|>")
+            .tools({ special_function_tool })
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect_content("Call it like <toolcalls></toolcalls>")
+            .run();
+
+        // Structured output
+        tst.test("I need JSON<|channel_end|><|channel_start|>final<|content|>" R"({"amount": 123.45, "date": "2025-12-03"})" "<|channel_end|>")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .json_schema(invoice_schema)
+            .expect_reasoning("I need JSON")
+            .expect_content(R"({"amount": 123.45, "date": "2025-12-03"})")
+            .run();
+    }
+
     // Muse Spark format tests
     {
         auto tst = peg_tester("models/templates/muse-spark.jinja", detailed_debug);

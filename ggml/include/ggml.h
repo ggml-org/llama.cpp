@@ -1323,15 +1323,16 @@ extern "C" {
             struct ggml_tensor  * a,
             struct ggml_tensor  * b);
 
-    // scale_weight is F32, either a scalar or one value per output channel.
-    // scale_activations is an optional F32 scalar for activation quantization.
-    // Divide activations by the scale before quantization, then multiply the matmul result by the scale.
+    // matrix multiplication with optional quantization scales
+    // scale_a is F32, either a scalar or one value per output channel.
+    // scale_b is an optional F32 scalar, the quantization scale of b.
+    // Divide b by the scale before quantization, then multiply the matmul result by the scale.
     GGML_API struct ggml_tensor * ggml_mul_mat_ext(
             struct ggml_context * ctx,
             struct ggml_tensor  * a,
             struct ggml_tensor  * b,
-            struct ggml_tensor  * scale_weight,
-            struct ggml_tensor  * scale_activations);
+            struct ggml_tensor  * scale_a,
+            struct ggml_tensor  * scale_b);
 
     // change the hint of a matrix multiplication
     GGML_API void ggml_mul_mat_set_hint(
@@ -1346,15 +1347,16 @@ extern "C" {
             struct ggml_tensor  * b,
             struct ggml_tensor  * ids);
 
-    // scale_weight:      [1], [n_as] or [n_out, n_as], selected by ids
-    // scale_activations: [1] or [n_as], selected by ids
+    // indirect matrix multiplication with optional quantization scales
+    // scale_as: F32, [1], [n_as] or [n_out, n_as], selected by ids
+    // scale_b:  F32, [1] or [n_as], selected by ids
     GGML_API struct ggml_tensor * ggml_mul_mat_id_ext(
             struct ggml_context * ctx,
             struct ggml_tensor  * as,
             struct ggml_tensor  * b,
             struct ggml_tensor  * ids,
-            struct ggml_tensor  * scale_weight,
-            struct ggml_tensor  * scale_activations);
+            struct ggml_tensor  * scale_as,
+            struct ggml_tensor  * scale_b);
 
     // A: m columns, n rows,
     // B: p columns, n rows,

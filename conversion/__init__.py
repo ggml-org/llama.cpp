@@ -89,6 +89,7 @@ TEXT_MODEL_MAP: dict[str, str] = {
     "DotsOCRForCausalLM": "qwen",
     "DreamModel": "dream",
     "EmbeddingGemma2Model": "gemma",
+    "ErgoForCausalLM": "ergo",
     "Ernie4_5ForCausalLM": "ernie",
     "Ernie4_5_ForCausalLM": "ernie",
     "Ernie4_5_MoeForCausalLM": "ernie",

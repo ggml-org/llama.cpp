@@ -64,8 +64,10 @@ float op_tanh(float x) {
     return 1.0f - 2.0f / (exp(2.0f*x) + 1.0f);
 }
 
+float op_expm1(float x);
+
 float op_elu(float x) {
-    return x < 0.0f ? exp(x) - 1.0f : x;
+    return x < 0.0f ? op_expm1(x) : x;
 }
 
 float op_relu(float x) {

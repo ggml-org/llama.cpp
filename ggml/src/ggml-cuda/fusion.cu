@@ -1876,6 +1876,13 @@ static int ggml_cuda_try_fuse_short_conv(ggml_backend_cuda_context * cuda_ctx, g
     // and cur at a token right before it writes dst there, so dst may be either of them in place when one thread has
     // the whole sequence; any other overlap is rejected
     const bool cur_in_place = cur->data == dst->data;
+    // one thread runs the whole sequence of a channel, so it reads all its inputs before it writes any output
+    const bool one_run      = cur_in_place || Ts <= 8;
+    // with the recurrent states read in place from the cache, past is the cell itself: a thread reads the K - 1 past
+    // values of its channel into registers before it stores the new ones at the same addresses, so the exact alias is
+    // safe when one thread has the whole sequence
+    const bool past_is_cell = one_run && kw == 1 && past->data == cell->data &&
+        past->nb[1] == (size_t) ch_s*sizeof(float) && past->nb[2] == (size_t) seq_s*sizeof(float);
     if ((cur_in_place && Ts > 64) || (!cur_in_place && ggml_cuda_tensors_overlap(cur, dst)) ||
         (resid && resid->data != dst->data && ggml_cuda_tensors_overlap(resid, dst)) ||
         ggml_cuda_tensors_overlap(cell, dst) || (resid && ggml_cuda_tensors_overlap(resid, cell))) {
@@ -1883,6 +1890,9 @@ static int ggml_cuda_try_fuse_short_conv(ggml_backend_cuda_context * cuda_ctx, g
     }
     for (const ggml_tensor * t : { cell, (const ggml_tensor *) dst }) {
         for (const ggml_tensor * src : { past, w, dyn }) {
+            if (t == cell && src == past && past_is_cell) {
+                continue;
+            }
             if (src && ggml_cuda_tensors_overlap(t, src)) {
                 return 0;
             }
@@ -1908,7 +1918,7 @@ static int ggml_cuda_try_fuse_short_conv(ggml_backend_cuda_context * cuda_ctx, g
     args.state_ch_s   = ch_s;
     args.state_seq_s  = seq_s;
     args.kw           = kw;
-    args.run          = cur_in_place || Ts <= 8 ? Ts : 1;
+    args.run          = one_run ? Ts : 1;
     args.C            = C;
     args.K            = K;
     args.Ts           = Ts;

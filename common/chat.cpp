@@ -1225,7 +1225,7 @@ common_chat_prompt common_chat_template_direct_apply_impl(
 
     common_chat_prompt result;
     for (auto & part : parts->val_str.parts) {
-        result.parts.push_back({std::move(part.val), part.is_input});
+        result.parts.push_back({std::move(part.val), part.is_input()});
     }
 
     // TODO: improve this later
@@ -1421,6 +1421,12 @@ static common_chat_params_init_fn common_chat_template_detect_params_init(const 
     if (src.find("<atem:function_calls>") != std::string::npos && src.find("<|eom|>") != std::string::npos) {
         LOG_DBG("Using specialized template: Muse Glimmer\n");
         return common_chat_params_init_muse_glimmer;
+    }
+
+    // Olala: <|channel_start|>{analysis,final,tools}<|content|>...<|channel_end|>, XML tool calls with JSON arguments
+    if (src.find("<|channel_start|>") != std::string::npos && src.find("<toolcalls>") != std::string::npos) {
+        LOG_DBG("Using specialized template: Olala\n");
+        return common_chat_params_init_olala;
     }
 
     // Functionary v3.2 - uses recipient-based format with >>>recipient\n{content}

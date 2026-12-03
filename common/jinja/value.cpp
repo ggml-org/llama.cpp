@@ -266,40 +266,34 @@ static std::string json_ensure_ascii_preserving_format(const std::string & json_
 
 static std::string float_repr(double val);
 
-// many-to-one: true only if every string inside val is input; numbers and other scalars carry no text.
-// Object keys from JSON data are unmarked structure and are skipped, but a key that a template
-// built from input ({val: 1}) counts like any other string.
-static bool all_strings_are_input(const value & val, bool & has_string, int depth = 0) {
+// many-to-one: keep in mark only the bits common to every string inside val; numbers and other
+// scalars carry no text. Object keys from JSON data are unmarked structure and are skipped, but a
+// key that a template built from input ({val: 1}) counts like any other string.
+static void common_string_mark(const value & val, uint32_t & mark, bool & has_string, int depth = 0) {
     if (is_val<value_string>(val)) {
         has_string = true;
-        return val->as_string().all_parts_are_input();
+        mark &= val->as_string().common_mark();
+        return;
     }
     if ((is_val<value_array>(val) || is_val<value_object>(val)) && depth >= JINJA_RECURSIVE_LIMIT) {
         throw std::runtime_error("value is nested more than " + std::to_string(JINJA_RECURSIVE_LIMIT) + " levels deep");
     }
     if (is_val<value_array>(val)) {
         for (const auto & item : val->as_array()) {
-            if (!all_strings_are_input(item, has_string, depth + 1)) {
-                return false;
-            }
+            common_string_mark(item, mark, has_string, depth + 1);
         }
     } else if (is_val<value_object>(val)) {
         for (const auto & pair : val->as_ordered_object()) {
             if (is_val<value_string>(pair.first)) {
                 const string key = pair.first->as_string();
-                if (std::any_of(key.parts.begin(), key.parts.end(), [](const string_part & p) { return p.is_input; })) {
-                    if (!key.all_parts_are_input()) {
-                        return false;
-                    }
+                if (std::any_of(key.parts.begin(), key.parts.end(), [](const string_part & p) { return p.is_input(); })) {
                     has_string = true;
+                    mark &= key.common_mark();
                 }
             }
-            if (!all_strings_are_input(pair.second, has_string, depth + 1)) {
-                return false;
-            }
+            common_string_mark(pair.second, mark, has_string, depth + 1);
         }
     }
-    return true;
 }
 
 static value tojson(const func_args & args) {
@@ -327,9 +321,11 @@ static value tojson(const func_args & args) {
         json_str = json_ensure_ascii_preserving_format(json_str);
     }
     auto res = mk_val<value_string>(json_str);
+    uint32_t mark = ~0u;
     bool has_string = false;
-    if (all_strings_are_input(args.get_pos(0), has_string) && has_string) {
-        res->mark_input();
+    common_string_mark(args.get_pos(0), mark, has_string);
+    if (has_string && mark != 0) {
+        res->mark_input(mark);
     }
     return res;
 }
@@ -951,14 +947,14 @@ const func_builtins & value_string_t::get_builtins() const {
                 throw raised_exception("format() first argument must be a string");
             }
             const jinja::string & fmt = val_input->as_string();
-            const bool fmt_is_input = fmt.all_parts_are_input();
+            const uint32_t fmt_mark = fmt.common_mark();
 
             const std::string str = fmt.str();
             jinja::string result;
             std::string literal;
             auto flush_literal = [&]() {
                 if (!literal.empty()) {
-                    result.parts.push_back({fmt_is_input, literal});
+                    result.parts.push_back({fmt_mark, literal});
                     literal.clear();
                 }
             };
@@ -1244,7 +1240,7 @@ const func_builtins & value_array_t::get_builtins() const {
             const std::string delim = val_delim->is_undefined() ? "" : val_delim->as_string().str();
             std::string result;
             // numbers carry no text, so only the strings decide, as in tojson
-            bool all_input = true;
+            uint32_t mark = ~0u;
             bool has_string = false;
             for (size_t i = 0; i < arr.size(); ++i) {
                 value val_arr = arr[i];
@@ -1256,7 +1252,7 @@ const func_builtins & value_array_t::get_builtins() const {
                 }
                 if (is_val<value_string>(val_arr)) {
                     has_string = true;
-                    all_input = all_input && val_arr->as_string().all_parts_are_input();
+                    mark &= val_arr->as_string().common_mark();
                 }
                 result += val_arr->as_string().str();
                 if (i < arr.size() - 1) {
@@ -1264,8 +1260,8 @@ const func_builtins & value_array_t::get_builtins() const {
                 }
             }
             auto res = mk_val<value_string>(result);
-            if (all_input && has_string) {
-                res->mark_input();
+            if (has_string && mark != 0) {
+                res->mark_input(mark);
             }
             return res;
         }},
@@ -1634,7 +1630,7 @@ const func_builtins & value_func_t::get_builtins() const {
 
 
 // the runtime walks values with recursion, a deeper input overflows the stack
-static value from_json(const common_json & j, bool mark_input, int depth = 0) {
+static value from_json(const common_json & j, uint32_t mark, int depth = 0) {
     if (j.is_null()) {
         return mk_val<value_none>();
     } else if (j.is_boolean()) {
@@ -1645,22 +1641,20 @@ static value from_json(const common_json & j, bool mark_input, int depth = 0) {
         return mk_val<value_float>(j.get<double>());
     } else if (j.is_string()) {
         auto str = mk_val<value_string>(j.get<std::string>());
-        if (mark_input) {
-            str->mark_input();
-        }
+        str->mark_input(mark);
         return str;
     } else if ((j.is_array() || j.is_object()) && depth >= JINJA_RECURSIVE_LIMIT) {
         throw std::invalid_argument("JSON is nested more than " + std::to_string(JINJA_RECURSIVE_LIMIT) + " levels deep");
     } else if (j.is_array()) {
         auto arr = mk_val<value_array>();
         for (const auto & item : j) {
-            arr->push_back(from_json(item, mark_input, depth + 1));
+            arr->push_back(from_json(item, mark, depth + 1));
         }
         return arr;
     } else if (j.is_object()) {
         auto obj = mk_val<value_object>();
         for (auto it = j.begin(); it != j.end(); ++it) {
-            obj->insert(it.key(), from_json(it.value(), mark_input, depth + 1));
+            obj->insert(it.key(), from_json(it.value(), mark, depth + 1));
         }
         return obj;
     } else {
@@ -1733,19 +1727,42 @@ bool value_compare(const value & a, const value & b, value_compare_op op) {
 }
 
 template<>
-value value_from_json(const common_json & json_val, bool mark_input) {
-    return from_json(json_val, mark_input);
+value value_from_json(const common_json & json_val, uint32_t mark) {
+    return from_json(json_val, mark);
+}
+
+static void value_mark_input_impl(const value & val, uint32_t mark, int depth) {
+    if (is_val<value_string>(val)) {
+        std::static_pointer_cast<value_string_t>(val)->mark_input(mark);
+        return;
+    }
+    if ((is_val<value_array>(val) || is_val<value_object>(val)) && depth >= JINJA_RECURSIVE_LIMIT) {
+        throw std::invalid_argument("value is nested more than " + std::to_string(JINJA_RECURSIVE_LIMIT) + " levels deep");
+    }
+    if (is_val<value_array>(val)) {
+        for (const auto & item : val->as_array()) {
+            value_mark_input_impl(item, mark, depth + 1);
+        }
+    } else if (is_val<value_object>(val)) {
+        for (const auto & kv : val->as_ordered_object()) {
+            value_mark_input_impl(kv.second, mark, depth + 1);
+        }
+    }
+}
+
+void value_mark_input(const value & val, uint32_t mark) {
+    value_mark_input_impl(val, mark, 0);
 }
 
 template<>
-void global_from_json(context & ctx, const common_json & json_obj, bool mark_input) {
+void global_from_json(context & ctx, const common_json & json_obj, uint32_t mark) {
     // printf("global_from_json: %s\n" , json_obj.dump(2).c_str());
     if (json_obj.is_null() || !json_obj.is_object()) {
         throw std::runtime_error("global_from_json: input JSON value must be an object");
     }
     for (auto it = json_obj.begin(); it != json_obj.end(); ++it) {
         JJ_DEBUG("global_from_json: setting key '%s'", it.key().c_str());
-        ctx.set_val(it.key(), from_json(it.value(), mark_input));
+        ctx.set_val(it.key(), from_json(it.value(), mark));
     }
 }
 
