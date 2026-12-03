@@ -591,12 +591,18 @@ void llm_graph_input_rs::set_input_rep(const llama_memory_recurrent_context * mc
 
     GGML_ASSERT(ggml_backend_buffer_is_host(rep_n->buffer));
     GGML_ASSERT(ggml_backend_buffer_is_host(rep_cols->buffer));
+    GGML_ASSERT(!feature_dst || ggml_backend_buffer_is_host(feature_dst->buffer));
 
     for (int64_t s = 0; s < n_seqs; ++s) {
         const int64_t n_rep = mctx->get_rs_rep(s);
         GGML_ASSERT(n_rep <= n_pend);
 
-        reps[s] = n_rep;
+        reps[s] = mamba_window ? mctx->get_mamba_rep(s) : n_rep;
+        if (feature_dst) {
+            const int64_t t = ubatch->n_seq_tokens;
+            auto * dst = (int32_t *) feature_dst->data + s*t;
+            std::iota(dst, dst + t, reps[s] + t <= mamba_window ? reps[s] : 0);
+        }
 
         // the conv history is [window | pending]: the window after the kept tokens
         for (int64_t c = 0; c < n_conv; ++c) {
@@ -4293,6 +4299,12 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
         inp->rep_n = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_seqs);
         ggml_set_input(inp->rep_n);
         ggml_set_name(inp->rep_n, "rs_rep_n");
+        inp->mamba_window = cparams.ssm_replay_window;
+        if (inp->mamba_window && ubatch.n_seq_tokens <= inp->n_pend) {
+            inp->feature_dst = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, ubatch.n_seq_tokens, n_seqs);
+            ggml_set_input(inp->feature_dst);
+            ggml_set_name(inp->feature_dst, "ssm_feature_dst");
+        }
     }
 
     return inp;

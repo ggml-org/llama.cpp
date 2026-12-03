@@ -149,6 +149,92 @@ ggml_tensor * llm_build_mamba_base::build_mamba_layer(llm_graph_input_rs * inp,
     return cur;
 }
 
+ggml_tensor * llm_build_mamba_base::build_mamba2_replay(llm_graph_input_rs * inp, int il,
+        ggml_tensor * x, ggml_tensor * dt, ggml_tensor * A, ggml_tensor * B, ggml_tensor * C) const {
+    const auto * mctx = inp->mctx;
+    const auto & history = mctx->get_mamba_replay(il);
+    const int64_t n_seqs = x->ne[3];
+    const int64_t n_tok = x->ne[2];
+    const uint32_t window = cparams.ssm_replay_window;
+
+    auto active = [&](ggml_tensor * cache) { return build_rs(inp, cache, cache->ne[0], n_seqs); };
+    auto * state = ggml_reshape_4d(ctx0, active(mctx->get_s_l(il)), B->ne[0], x->ne[0], x->ne[1], n_seqs);
+    ggml_tensor * features[] = {active(history.x), active(history.dt), active(history.b)};
+    ggml_tensor * counts = nullptr;
+    if (history.count) {
+        auto * cache = history.count;
+        const int64_t head = mctx->get_head();
+        if (inp->rs_z >= 0) {
+            auto * row = ggml_view_1d(ctx0, cache, 1, inp->rs_z*cache->nb[1]);
+            ggml_build_forward_expand(gf, ggml_cpy(ctx0, ggml_arange(ctx0, 0, 1, 1), row));
+        }
+        auto * slots = ggml_view_2d(ctx0, cache, 1, mctx->get_n_rs(), cache->nb[1], head*cache->nb[1]);
+        if (!inp->rs_in_place) {
+            slots = ggml_cpy(ctx0, ggml_get_rows(ctx0, cache, inp->s_copy), slots);
+        }
+        counts = ggml_view_2d(ctx0, slots, 1, n_seqs, slots->nb[1], 0);
+    }
+    const bool verify = inp->mamba_window > 0;
+    const int64_t K = verify ? std::min(n_tok, inp->n_pend) : 1;
+    auto * indices = verify ? inp->feature_dst : n_tok == 1 ? counts : nullptr;
+    ggml_tensor * staged[3];
+    if (indices) {
+        const int64_t capacity = window + (verify ? inp->n_pend : 0);
+        ggml_tensor * current[] = {x, ggml_softplus(ctx0, dt), B};
+        for (int i = 0; i < 3; ++i) {
+            auto * cache = features[i];
+            auto * value = current[i];
+            const int64_t width = cache->ne[0]/capacity;
+            // x and B are slices of the packed convolution output. Keep its token and sequence strides.
+            auto * rows = i == 1 ? value : ggml_view_3d(ctx0, value, width, n_tok, n_seqs, value->nb[2], value->nb[3], 0);
+            cache = ggml_set_rows(ctx0, ggml_reshape_3d(ctx0, cache, width, capacity, n_seqs), rows, indices);
+            staged[i] = ggml_reshape_2d(ctx0, cache, width*capacity, n_seqs);
+        }
+    }
+    auto * h = verify ? inp->rep_n : ggml_reshape_1d(ctx0, counts, n_seqs);
+    auto * prior = !verify && indices ? staged : features;
+    ggml_tensor * scan_state = nullptr;
+    if (verify && indices && !ubatch.is_verify) {
+        // Short ordinary batches also support rollback. Read the current state without advancing the checkpoint.
+        scan_state = ggml_ssm_replay_checkpoint(ctx0, state, A, h, prior[0], prior[1], prior[2], window, 0);
+        ggml_build_forward_expand(gf, scan_state);
+    }
+    state = ggml_ssm_replay_checkpoint(ctx0, state, A, h, prior[0], prior[1], prior[2], window, n_tok);
+    if (verify && indices) {
+        // A flush must read the accepted history before these candidate rows can overwrite it.
+        ggml_build_forward_expand(gf, state);
+        if (scan_state) {
+            for (auto * field : staged) {
+                ggml_build_forward_expand(gf, field);
+            }
+            if (!inp->active_ids) {
+                inp->active_ids = ggml_cast(ctx0, ggml_arange(ctx0, 0, n_seqs, 1), GGML_TYPE_I32);
+            }
+            return ggml_ssm_scan(ctx0, scan_state, x, dt, A, B, C, inp->active_ids, K);
+        }
+        return ggml_ssm_scan_replay(ctx0, state, C, staged[0], staged[1], staged[2]);
+    }
+    const size_t offset = ggml_nelements(x)*sizeof(float);
+    if (n_tok == 1) {
+        auto * out = ggml_ssm_scan_replay(ctx0, state, C, prior[0], prior[1], prior[2]);
+        ggml_build_forward_expand(gf, ggml_cpy(ctx0, ggml_view_1d(ctx0, out, n_seqs, offset), counts));
+        return out;
+    }
+
+    if (!inp->active_ids) {
+        inp->active_ids = ggml_cast(ctx0, ggml_arange(ctx0, 0, n_seqs, 1), GGML_TYPE_I32);
+    }
+    // Match the ordinary prefill dispatch. Slot zero contains the final state.
+    auto * out = ggml_ssm_scan(ctx0, state, x, dt, A, B, C, inp->active_ids, K);
+    auto * final = ggml_view_1d(ctx0, out, ggml_nelements(state), offset);
+    ggml_build_forward_expand(gf, ggml_cpy(ctx0, final, state));
+    if (counts) {
+        auto * zeros = ggml_fill(ctx0, ggml_view_1d(ctx0, out, n_seqs, 0), 0);
+        ggml_build_forward_expand(gf, ggml_cpy(ctx0, zeros, counts));
+    }
+    return out;
+}
+
 ggml_tensor * llm_build_mamba_base::build_mamba2_layer(llm_graph_input_rs * inp,
                                                           ggml_tensor *        cur,
                                                           const llama_ubatch & ubatch,
@@ -179,9 +265,6 @@ ggml_tensor * llm_build_mamba_base::build_mamba2_layer(llm_graph_input_rs * inp,
     ggml_tensor * ssm_states_all  = mctx_cur->get_s_l(il);
     const int64_t state_slots     = ssm_states_all->ne[1];
 
-    ggml_tensor * conv = build_rs(inp, conv_states_all, hparams.n_embd_r(), n_seqs);
-    conv               = ggml_reshape_3d(ctx0, conv, d_conv - 1, d_inner + 2 * n_group * d_state, n_seqs);
-
     // d_in_proj = 2 * self.d_inner + 2 * self.ngroups * self.d_state + self.nheads
 
     // Keep the projection 2D: with a {n_embd, 1, n_seqs} batch the CUDA backend
@@ -202,9 +285,16 @@ ggml_tensor * llm_build_mamba_base::build_mamba2_layer(llm_graph_input_rs * inp,
     // conv
     {
         // => {d_conv - 1 + n_seq_tokens, d_inner + 2*n_group*d_state, n_seqs}
-        ggml_tensor * conv_x = ggml_concat(ctx0, conv, ggml_transpose(ctx0, xBC), 0);
-
-        build_conv_state_store(inp, conv_states_all, conv_x, d_conv - 1, 0);
+        ggml_tensor * conv_x;
+        const int64_t channels = d_inner + 2*n_group*d_state;
+        if (inp->mamba_window) {
+            conv_x = build_conv_state_replay(inp, conv_states_all, xBC, d_conv - 1, channels, il);
+        } else {
+            ggml_tensor * conv = build_rs(inp, conv_states_all, hparams.n_embd_r(), n_seqs);
+            conv = ggml_reshape_3d(ctx0, conv, d_conv - 1, channels, n_seqs);
+            conv_x = ggml_concat(ctx0, conv, ggml_transpose(ctx0, xBC), 0);
+            build_conv_state_store(inp, conv_states_all, conv_x, d_conv - 1, 0);
+        }
 
         // 1D convolution
         // The equivalent is to make a self-overlapping view of conv_x
@@ -250,19 +340,24 @@ ggml_tensor * llm_build_mamba_base::build_mamba2_layer(llm_graph_input_rs * inp,
             return ggml_ssm_scan(ctx, ssm, x, dt, A, B, C, ids, K);
         };
 
-        ggml_tensor * y_ssm = build_rs(inp, ssm_states_all, hparams.n_embd_s(), ubatch.n_seqs, get_ssm_rows);
-        const int64_t D            = d_state * d_inner;
-        const int64_t n_written    = std::min<int64_t>(n_seq_tokens, K);
-        const size_t  row_size     = ggml_row_size(ssm_states_all->type, D);
-        const size_t  y_row_size   = ggml_row_size(y_ssm->type, D);
-        const size_t  state_offset = ggml_nelements(x) * ggml_element_size(x);
+        ggml_tensor * y_ssm;
+        if (mctx_cur->get_mamba_replay(il).x) {
+            y_ssm = build_mamba2_replay(inp, il, x, dt, A, B, C);
+        } else {
+            y_ssm = build_rs(inp, ssm_states_all, hparams.n_embd_s(), ubatch.n_seqs, get_ssm_rows);
+            const int64_t D            = d_state * d_inner;
+            const int64_t n_written    = std::min<int64_t>(n_seq_tokens, K);
+            const size_t  row_size     = ggml_row_size(ssm_states_all->type, D);
+            const size_t  y_row_size   = ggml_row_size(y_ssm->type, D);
+            const size_t  state_offset = ggml_nelements(x) * ggml_element_size(x);
 
-        ggml_build_forward_expand(
-            gf, ggml_cpy(ctx0,
-                         ggml_view_3d(ctx0, y_ssm, D, n_seqs, n_written,
-                                      y_row_size, y_row_size * n_seqs, state_offset),
-                         ggml_view_3d(ctx0, ssm_states_all, D, n_seqs, n_written,
-                                      ssm_states_all->nb[1], (size_t) mem_size * row_size, kv_head * row_size)));
+            ggml_build_forward_expand(
+                gf, ggml_cpy(ctx0,
+                             ggml_view_3d(ctx0, y_ssm, D, n_seqs, n_written,
+                                          y_row_size, y_row_size * n_seqs, state_offset),
+                             ggml_view_3d(ctx0, ssm_states_all, D, n_seqs, n_written,
+                                          ssm_states_all->nb[1], (size_t) mem_size * row_size, kv_head * row_size)));
+        }
 
         ggml_tensor * y = ggml_view_4d(ctx0, y_ssm, head_dim, n_head, n_seq_tokens, n_seqs, x->nb[1], n_head * x->nb[1],
                                        n_seq_tokens * n_head * x->nb[1], 0);

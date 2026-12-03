@@ -49,13 +49,17 @@ llama_batch_allocr::llama_batch_allocr(uint32_t n_pos_per_embd, bool allow_mixed
 bool llama_batch_allocr::init(
         const llama_batch_ext & batch_inp,
         const llama_vocab & vocab,
-        bool output_all) {
+        bool output_all,
+        bool use_verify) {
     clear();
 
     this->vocab        = &vocab;
     this->n_embd       = batch_inp.n_embd > 0 ? batch_inp.n_embd : batch_inp.n_embd_inp;
     this->n_embd_state = batch_inp.n_embd_state;
     this->n_seq_max    = batch_inp.n_seq_max;
+    if (use_verify) {
+        verify_seqs = batch_inp.verify_seqs;
+    }
 
     const int32_t n_tok = (int32_t) batch_inp.tokens.size();
 
@@ -246,6 +250,10 @@ bool llama_batch_allocr::init(
             for (int32_t s = 0; s < n_seq_id[i]; ++s) {
                 if (seq_id[i][s] < 0 || seq_id[i][s] >= (llama_seq_id) n_seq_max) {
                     LLAMA_LOG_ERROR("%s: invalid seq_id[%d][%d] = %d >= %d\n", __func__, i, s, seq_id[i][s], (llama_seq_id) n_seq_max);
+                    return false;
+                }
+                if (s > 0 && verify_seqs[seq_id[i][s]] != verify_seqs[seq_id[i][0]]) {
+                    LLAMA_LOG_ERROR("%s: shared row %d mixes verification and committed sequences\n", __func__, i);
                     return false;
                 }
             }
@@ -753,6 +761,11 @@ llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential,
             add = add && (cur_seq_set.empty() || batch.seq_id[i][0] == last_seq_id + 1);
         }
 
+        // Recurrent kernels take one readout path for every sequence in the ubatch.
+        if (!cur_seq_set.empty() && verify_seqs[batch.seq_id[i][0]] != verify_seqs[last_seq_id]) {
+            continue;
+        }
+
         if (add) {
             cur_seq_set.push_back(seq_set[i]);
 
@@ -938,6 +951,7 @@ void llama_batch_allocr::clear() {
     n_outputs = 0;
 
     batch = {};
+    verify_seqs.reset();
 
     token_vec   .clear();
     embd_vec    .clear();
@@ -1108,6 +1122,8 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
         /*.attn_scope   =*/ udata->attn_scope.empty() ? nullptr : udata->attn_scope.data(),
         /*.data         =*/ std::move(udata),
     };
+
+    res.is_verify = (seq_set_unq & verify_seqs).any();
 
     if (debug > 0) {
         LLAMA_LOG_DEBUG("%s: added ubatch to split:\n", __func__);
@@ -1323,6 +1339,7 @@ llama_batch_ext::llama_batch_ext(
 
 void llama_batch_ext::clear() {
     tokens.clear();
+    verify_seqs.reset();
     embd  .clear();
     state .clear();
     span_types.clear();
@@ -1604,6 +1621,14 @@ bool llama_batch_ext_set_output_embd(llama_batch_ext * batch, int32_t idx, bool 
 
 bool llama_batch_ext_set_output_logits(llama_batch_ext * batch, int32_t idx, bool value) {
     return batch->set_output(idx, value);
+}
+
+bool llama_batch_ext_set_verify(llama_batch_ext * batch, llama_seq_id seq_id) {
+    if (seq_id < 0 || seq_id >= batch->n_seq_max || seq_id >= LLAMA_MAX_SEQ) {
+        return false;
+    }
+    batch->verify_seqs.set(seq_id);
+    return true;
 }
 
 bool llama_batch_ext_set_pool_span(llama_batch_ext * batch, int32_t idx, int32_t span) {

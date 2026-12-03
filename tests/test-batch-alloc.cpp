@@ -665,6 +665,27 @@ static void test_split(testing & t) {
         t.assert_equal(6u, ba.get_n_used());
     });
 
+    t.test("split_equal_verification_and_prefill", [&](testing & t) {
+        batch_builder bb;
+        for (llama_seq_id s = 0; s < 2; ++s) {
+            bb.add(0, {s}, false);
+            bb.add(1, {s}, true);
+        }
+        bb.b.verify_seqs.set(1);
+
+        llama_batch_allocr ba(1);
+        t.assert_true(ba.init(bb.b, vocab, false, true));
+        for (llama_seq_id s = 0; s < 2; ++s) {
+            const auto ub = ba.split_equal(4, false, 0);
+            t.assert_equal(2u, ub.n_tokens);
+            t.assert_equal(s == 1, ub.is_verify);
+        }
+        t.assert_true(ba.init(bb.b, vocab, false));
+        const auto ub = ba.split_equal(4, false, 0);
+        t.assert_equal(4u, ub.n_tokens);
+        t.assert_true(!ub.is_verify);
+    });
+
     t.test("split_equal_coupled", [&](testing & t) {
         batch_builder bb;
         bb.add(0, {0, 1}, false);

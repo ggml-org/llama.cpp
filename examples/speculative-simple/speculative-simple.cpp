@@ -4,6 +4,7 @@
 #include "speculative.h"
 #include "log.h"
 #include "llama.h"
+#include "../../src/llama-ext.h"
 
 #include <algorithm>
 #include <clocale>
@@ -234,7 +235,11 @@ int main(int argc, char ** argv) {
             }
 
 
-            llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch_tgt.get());
+            auto * target_batch = batch_tgt.get();
+            if (!draft.empty()) {
+                GGML_ASSERT(llama_batch_ext_set_verify(target_batch, seq_id));
+            }
+            llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, target_batch);
         }
 
         // feed the batch to the speculative implementation(s) - this drives the draft model, MTP, Eagle3, etc.

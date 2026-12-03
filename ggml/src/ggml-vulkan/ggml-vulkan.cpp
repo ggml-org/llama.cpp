@@ -18212,6 +18212,9 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
             }
         case GGML_OP_SSM_SCAN:
             {
+                if (ggml_get_op_params_i32(op, 1) != 0) {
+                    return false;
+                }
                 for (int i = 0; i < 6; i++) {
                     if (op->src[i]->type != GGML_TYPE_F32) {
                         return false;

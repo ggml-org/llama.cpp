@@ -35,6 +35,7 @@
 #include <fstream>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <random>
 #include <regex>
 #include <set>
@@ -1361,6 +1362,7 @@ struct test_case {
         ggml_backend_tensor_get(t2, t2_data.data(), 0, ggml_nbytes(t2));
         return t1_data == t2_data;
     }
+    virtual size_t max_tensors() { return 128; }
     virtual std::vector<ggml_tensor *> fusion_test_nodes() { return {}; }
     virtual bool use_weight_context() { return false; }
 
@@ -1455,7 +1457,7 @@ struct test_case {
         mode = MODE_TEST;
 
         ggml_init_params params = {
-            /* .mem_size = */ ggml_tensor_overhead()*128 + ggml_graph_overhead(),
+            /* .mem_size = */ ggml_tensor_overhead()*max_tensors() + ggml_graph_overhead(),
             /* .mem_base = */ NULL,
             /* .no_alloc = */ true,
         };
@@ -5807,6 +5809,321 @@ struct test_ssm_scan : public test_case {
                 init_tensor_uniform(t);
             }
         }
+    }
+};
+
+struct test_ssm_scan_replay : public test_case {
+    const int32_t window;
+    const int64_t d_state;
+    const int64_t head_dim;
+    const int64_t n_head;
+    const int64_t n_group;
+    const int64_t n_seq_tokens;
+    const int64_t n_seqs;
+    const int32_t count; // -1 mixes empty, partial and full histories across rows.
+    const bool xbc_overlap;
+    ggml_tensor * s;
+    ggml_tensor * x;
+    ggml_tensor * dt;
+    ggml_tensor * A;
+    ggml_tensor * B;
+    ggml_tensor * C;
+    ggml_tensor * counts;
+    ggml_tensor * x_cache;
+    ggml_tensor * dt_cache;
+    ggml_tensor * B_cache;
+
+    test_ssm_scan_replay(int32_t window, int64_t d_state, int64_t head_dim, int64_t n_head,
+                        int64_t n_group, int64_t n_seq_tokens, int64_t n_seqs, int32_t count,
+                        bool xbc_overlap = false)
+        : window(window), d_state(d_state), head_dim(head_dim), n_head(n_head), n_group(n_group),
+          n_seq_tokens(n_seq_tokens), n_seqs(n_seqs), count(count), xbc_overlap(xbc_overlap) {}
+
+    std::string vars() override {
+        return VARS_TO_STR9(window, d_state, head_dim, n_head, n_group, n_seq_tokens, n_seqs, count, xbc_overlap);
+    }
+
+    double max_nmse_err() override { return n_seq_tokens > 128 ? 2e-7 : 1e-7; }
+
+    void build_inputs(ggml_context * ctx, int32_t max_query = 0) {
+        const int64_t capacity = window + max_query;
+        s        = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, d_state, head_dim, n_head, n_seqs);
+        x_cache  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, capacity*head_dim*n_head, n_seqs);
+        dt_cache = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, capacity*n_head, n_seqs);
+        B_cache  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, capacity*d_state*n_group, n_seqs);
+        dt  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_head, n_seq_tokens, n_seqs);
+        A   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, n_head);
+        if (xbc_overlap) {
+            ggml_tensor * xbc = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, head_dim*n_head + 2*d_state*n_group, n_seq_tokens, n_seqs);
+            x = ggml_view_4d(ctx, xbc, head_dim, n_head, n_seq_tokens, n_seqs,
+                             head_dim*sizeof(float), xbc->nb[1], xbc->nb[2], 0);
+            B = ggml_view_4d(ctx, xbc, d_state, n_group, n_seq_tokens, n_seqs,
+                             d_state*sizeof(float), xbc->nb[1], xbc->nb[2], head_dim*n_head*sizeof(float));
+            C = ggml_view_4d(ctx, xbc, d_state, n_group, n_seq_tokens, n_seqs,
+                             d_state*sizeof(float), xbc->nb[1], xbc->nb[2], (head_dim*n_head + d_state*n_group)*sizeof(float));
+        } else {
+            x = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, head_dim, n_head, n_seq_tokens, n_seqs);
+            B = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, d_state, n_group, n_seq_tokens, n_seqs);
+            C = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, d_state, n_group, n_seq_tokens, n_seqs);
+        }
+        counts = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_seqs);
+    }
+
+    ggml_tensor * step(ggml_context * ctx, ggml_tensor * & state, ggml_tensor * & pending,
+                       ggml_tensor * xt, ggml_tensor * dtt, ggml_tensor * bt, ggml_tensor * ct, ggml_tensor * identity) {
+        const int64_t nt = xt->ne[2];
+        ggml_tensor * history[] = { x_cache, dt_cache, B_cache };
+        if (nt == 1) {
+            auto * indices = ggml_reshape_2d(ctx, pending, 1, n_seqs);
+            ggml_tensor * values[] = { xt, ggml_softplus(ctx, dtt), bt };
+            for (int i = 0; i < 3; ++i) {
+                const int64_t width = history[i]->ne[0] / window;
+                auto * row = i == 1 ? values[i] : ggml_view_3d(ctx, values[i], width, 1, n_seqs,
+                                                               width*sizeof(float), values[i]->nb[3], 0);
+                auto * rows = ggml_reshape_3d(ctx, history[i], width, window, n_seqs);
+                history[i] = ggml_reshape_2d(ctx, ggml_set_rows(ctx, rows, row, indices), width*window, n_seqs);
+            }
+        }
+        state = ggml_ssm_replay_checkpoint(ctx, state, A, pending, history[0], history[1], history[2], window, nt);
+        const size_t offset = ggml_nelements(xt)*sizeof(float);
+        if (nt == 1) {
+            auto * out = ggml_ssm_scan_replay(ctx, state, ct, history[0], history[1], history[2]);
+            pending = ggml_cast(ctx, ggml_view_1d(ctx, out, n_seqs, offset), GGML_TYPE_I32);
+            return out;
+        }
+        auto * out = ggml_ssm_scan(ctx, state, xt, dtt, A, bt, ct, identity, 1);
+        state = ggml_cpy(ctx, ggml_view_1d(ctx, out, ggml_nelements(state), offset), state);
+        pending = ggml_cast(ctx, ggml_fill(ctx, ggml_view_1d(ctx, out, n_seqs, 0), 0), GGML_TYPE_I32);
+        return out;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        build_inputs(ctx);
+        auto * state = s;
+        auto * pending = counts;
+        return step(ctx, state, pending, x, dt, B, C, ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_seqs));
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        const auto pending = [&](int64_t seq) {
+            return count >= 0 ? count : seq % 3 == 0 ? 0 : seq % 3 == 1 ? window / 2 : window - 1;
+        };
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->view_src != nullptr) {
+                continue;
+            }
+            if (t->type == GGML_TYPE_I32) {
+                std::vector<int32_t> data(ggml_nelements(t));
+                if (t == counts) {
+                    for (int64_t i = 0; i < n_seqs; ++i) {
+                        data[i] = pending(i);
+                    }
+                } else {
+                    std::iota(data.begin(), data.end(), 0);
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
+            } else if (t == A) {
+                init_tensor_uniform(t, -0.1f, -0.01f);
+            } else if (t == dt_cache) {
+                init_tensor_uniform(t, 0.4f, 0.6f);
+            } else {
+                init_tensor_uniform(t, -0.125f, 0.125f);
+            }
+        }
+    }
+};
+
+struct test_ssm_replay_checkpoint : public test_ssm_scan_replay {
+    using test_ssm_scan_replay::test_ssm_scan_replay;
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        build_inputs(ctx);
+        return ggml_ssm_replay_checkpoint(ctx, s, A, counts, x_cache, dt_cache, B_cache, window, n_seq_tokens);
+    }
+};
+
+// These graphs compute the error against a reference on each backend.
+struct test_ssm_scan_replay_error : public test_ssm_scan_replay {
+    using test_ssm_scan_replay::test_ssm_scan_replay;
+    bool run_whole_graph() override { return true; }
+    double max_err() override { return 1e-5; }
+    double max_err(ggml_backend_t) override { return max_err(); }
+    double err(const float * a, const float * b, size_t n) override {
+        double result = 0;
+        for (size_t i = 0; i < n; ++i) {
+            result = std::max(result, (double) std::max(fabsf(a[i]), fabsf(b[i])));
+        }
+        return result;
+    }
+};
+
+struct test_ssm_scan_replay_verify : public test_ssm_scan_replay_error {
+    const int32_t max_query, h[2];
+    ggml_tensor * initial, * indices;
+
+    test_ssm_scan_replay_verify(int32_t nt, int32_t max_query, int32_t h0, int32_t h1)
+        : test_ssm_scan_replay_error(16, 64, 32, 4, 2, nt, 2, h0), max_query(max_query), h{h0, h1} {}
+
+    std::string op_desc(ggml_tensor *) override { return "SSM_SCAN_REPLAY_VERIFY"; }
+    std::string vars() override { return test_ssm_scan_replay::vars() + "," + VAR_TO_STR(max_query) + ",other=" + std::to_string(h[1]); }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        build_inputs(ctx, max_query);
+        const int64_t capacity = window + max_query;
+        // Read the current state without advancing S; exercise the in-place checkpoint on a separate copy.
+        auto * snapshot = ggml_ssm_replay_checkpoint(ctx, s, A, counts, x_cache, dt_cache, B_cache, window, 0);
+        auto * cp = ggml_ssm_replay_checkpoint(ctx, ggml_dup(ctx, s), A, counts, x_cache, dt_cache, B_cache, window, n_seq_tokens);
+        indices = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_seq_tokens, n_seqs);
+        ggml_tensor * history[] = { x_cache, dt_cache, B_cache };
+        ggml_tensor * current[] = { x, ggml_softplus(ctx, dt), B };
+        for (int i = 0; i < 3; ++i) {
+            const int64_t width = history[i]->ne[0]/capacity;
+            auto * rows = ggml_reshape_3d(ctx, ggml_dup(ctx, history[i]), width, capacity, n_seqs);
+            auto * src  = ggml_reshape_3d(ctx, current[i], width, n_seq_tokens, n_seqs);
+            history[i] = ggml_reshape_2d(ctx, ggml_set_rows(ctx, rows, src, indices), width*capacity, n_seqs);
+        }
+        auto * y = ggml_ssm_scan_replay(ctx, cp, C, history[0], history[1], history[2]);
+        initial = ggml_dup_tensor(ctx, s);
+        auto * ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_seqs);
+        auto * scan = ggml_ssm_scan(ctx, initial, x, dt, A, B, C, ids, 1);
+        auto * diff = ggml_sub(ctx, y, ggml_view_1d(ctx, scan, ggml_nelements(y), 0));
+        auto * snapshot_error = ggml_sub(ctx, snapshot, initial);
+        auto * source_change = ggml_sgn(ctx, ggml_scale_bias(ctx, s, 1.0f, -2.0f));
+        diff = ggml_concat(ctx, diff, ggml_reshape_1d(ctx, snapshot_error, ggml_nelements(s)), 0);
+        diff = ggml_concat(ctx, diff, ggml_reshape_1d(ctx, source_change, ggml_nelements(s)), 0);
+        const int64_t n_state = d_state*head_dim*n_head;
+        for (int seq = 0; seq < 2; ++seq) {
+            auto * actual = ggml_view_1d(ctx, cp, n_state, seq*cp->nb[3]);
+            ggml_tensor * error;
+            if (h[seq] + n_seq_tokens > window) {
+                error = ggml_sub(ctx, actual, ggml_view_1d(ctx, initial, n_state, seq*initial->nb[3]));
+            } else {
+                // An unflushed checkpoint stays bit-exact.
+                error = ggml_sgn(ctx, ggml_scale_bias(ctx, actual, 1.0f, -2.0f));
+            }
+            diff = ggml_concat(ctx, diff, error, 0);
+        }
+        return diff;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_ssm_scan_replay::initialize_tensors(ctx);
+        const float delta = std::log(2.0f);
+        init_tensor_uniform(A, -1, -1);
+        init_tensor_uniform(s, 2, 2);
+        init_tensor_uniform(B_cache, 1, 1);
+        init_tensor_uniform(dt_cache, delta, delta);
+        init_tensor_uniform(x_cache, 1, 1);
+        ggml_backend_tensor_set(counts, h, 0, sizeof(h));
+        std::vector<int32_t> rows(ggml_nelements(indices));
+        for (int seq = 0; seq < 2; ++seq) {
+            // The ordinary scan starts after all h accepted rows, even when the checkpoint stays put.
+            float prefix = 2.0f;
+            for (int i = 0; i < h[seq]; ++i) {
+                prefix = 0.5f*prefix + delta;
+            }
+            std::vector<float> state(d_state*head_dim*n_head, prefix);
+            ggml_backend_tensor_set(initial, state.data(), seq*initial->nb[3], initial->nb[3]);
+            const int start = h[seq] + n_seq_tokens > window ? 0 : h[seq];
+            std::iota(rows.begin() + seq*n_seq_tokens, rows.begin() + (seq+1)*n_seq_tokens, start);
+        }
+        ggml_backend_tensor_set(indices, rows.data(), 0, ggml_nbytes(indices));
+    }
+};
+
+struct test_ssm_scan_replay_sequence : public test_ssm_scan_replay_error {
+    ggml_tensor * initial;
+
+    test_ssm_scan_replay_sequence(int32_t window, int64_t d_state, int64_t n_seqs,
+                                 int64_t n_group = 2, bool xbc_overlap = false)
+        : test_ssm_scan_replay_error(window, d_state, 32, 4, n_group, window + std::min(window, 16) + 11, n_seqs, 0, xbc_overlap) {}
+
+    std::string op_desc(ggml_tensor *) override { return "SSM_SCAN_REPLAY_SEQUENCE"; }
+    size_t max_tensors() override { return 48*n_seq_tokens; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        build_inputs(ctx);
+        initial = ggml_dup_tensor(ctx, s);
+        ggml_tensor * state = initial;
+        ggml_tensor * checkpoint = s;
+        ggml_tensor * pending = counts;
+        auto * identity = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_seqs);
+        ggml_tensor * error = nullptr;
+        for (int64_t t = 0; t < n_seq_tokens;) {
+            const int64_t nt = t == 0 || t == n_seq_tokens - 7 ? 3 : t == n_seq_tokens - 2 ? 2 : 1;
+            ggml_tensor * xt = ggml_view_4d(ctx, x, head_dim, n_head, nt, n_seqs, x->nb[1], x->nb[2], x->nb[3], t*x->nb[2]);
+            ggml_tensor * bt = ggml_view_4d(ctx, B, d_state, n_group, nt, n_seqs, B->nb[1], B->nb[2], B->nb[3], t*B->nb[2]);
+            ggml_tensor * ct = ggml_view_4d(ctx, C, d_state, n_group, nt, n_seqs, C->nb[1], C->nb[2], C->nb[3], t*C->nb[2]);
+            ggml_tensor * dtt = ggml_cont(ctx, ggml_view_3d(ctx, dt, n_head, nt, n_seqs, dt->nb[1], dt->nb[2], t*dt->nb[1]));
+            auto * replay = step(ctx, checkpoint, pending, xt, dtt, bt, ct, identity);
+            ggml_tensor * scan = ggml_ssm_scan(ctx, state, xt, dtt, A, bt, ct, identity, 1);
+            const int64_t n_y = ggml_nelements(xt);
+            ggml_tensor * diff = ggml_sub(ctx, ggml_view_1d(ctx, replay, n_y, 0), ggml_view_1d(ctx, scan, n_y, 0));
+            diff = ggml_sum(ctx, ggml_sqr(ctx, diff));
+            error = error == nullptr ? diff : ggml_add(ctx, error, diff);
+            state = ggml_view_4d(ctx, scan, d_state, head_dim, n_head, n_seqs,
+                                s->nb[1], s->nb[2], s->nb[3], n_y*sizeof(float));
+            t += nt;
+        }
+        // The final prefill materializes both states after several window boundaries.
+        ggml_tensor * diff = ggml_sub(ctx, checkpoint, state);
+        return ggml_add(ctx, error, ggml_sum(ctx, ggml_sqr(ctx, diff)));
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_ssm_scan_replay::initialize_tensors(ctx);
+        ggml_backend_tensor_copy(s, initial);
+    }
+};
+
+struct test_ssm_scan_replay_coefficient : public test_ssm_scan_replay_sequence {
+    test_ssm_scan_replay_coefficient() : test_ssm_scan_replay_sequence(16, 128, 1) {}
+    std::string op_desc(ggml_tensor *) override { return "SSM_SCAN_REPLAY_COEFFICIENT"; }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_ssm_scan_replay_sequence::initialize_tensors(ctx);
+        init_tensor_uniform(A, -52838.74609375f, -52838.74609375f);
+        init_tensor_uniform(x, 1, 1);
+        init_tensor_uniform(B, 1, 1);
+        init_tensor_uniform(C, 1.0f/d_state, 1.0f/d_state);
+
+        // Captured timesteps: tiny updates after a large one expose cancellation in both readout and checkpoint.
+        std::vector<float> steps(ggml_nelements(dt), -14.0f);
+        for (int token : { 3, 14 }) {
+            std::fill_n(steps.begin() + token*n_head, n_head, 2.392912149f);
+        }
+        ggml_backend_tensor_set(dt, steps.data(), 0, ggml_nbytes(dt));
+    }
+};
+
+struct test_ssm_scan_replay_keep : public test_ssm_scan_replay_error {
+    ggml_tensor * initial;
+    ggml_tensor * expected_counts;
+
+    test_ssm_scan_replay_keep() : test_ssm_scan_replay_error(16, 128, 32, 4, 2, 1, 3, -1) {}
+
+    std::string op_desc(ggml_tensor *) override { return "SSM_SCAN_REPLAY_KEEP"; }
+    double max_err() override { return 0.0; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        build_inputs(ctx);
+        initial = ggml_dup_tensor(ctx, s);
+        auto * state = s;
+        auto * pending = counts;
+        auto * out = step(ctx, state, pending, x, dt, B, C, nullptr);
+        // The first two slots stay unchanged while the third flushes.
+        const int64_t n_keep = ggml_nelements(s) / n_seqs * 2;
+        auto * diff = ggml_sub(ctx, ggml_view_1d(ctx, state, n_keep, 0), ggml_view_1d(ctx, initial, n_keep, 0));
+        expected_counts = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_seqs);
+        auto * actual = ggml_view_1d(ctx, out, n_seqs, ggml_nbytes(x));
+        return ggml_concat(ctx, diff, ggml_sub(ctx, actual, expected_counts), 0);
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_ssm_scan_replay::initialize_tensors(ctx);
+        ggml_backend_tensor_copy(s, initial);
+        const float next[] = { 1, 9, 0 }; // input counts 0, 8 and 15
+        ggml_backend_tensor_set(expected_counts, next, 0, sizeof(next));
     }
 };
 
@@ -13722,6 +14039,23 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 128, 80, 8, 1, 40, 2, false, 1, false, true, 1, 4, 4)); // Nemotron-9B
     test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 96, 64, 16, 8, 40, 2, false, 1, false, true, 1));        // Nemotron-3-Puzzle
 
+    // Compare replay against the ordinary scan across window boundaries and a return to prefill.
+    for (int32_t window : { 1, 16, 32 }) {
+        test_cases.emplace_back(new test_ssm_scan_replay_sequence(window, 128, 2));
+    }
+    test_cases.emplace_back(new test_ssm_scan_replay_sequence(4, 64, 2));
+    test_cases.emplace_back(new test_ssm_scan_replay_sequence(4, 96, 1, 1, true));
+    test_cases.emplace_back(new test_ssm_scan_replay_sequence(8, 256, 4, 4, true));
+    test_cases.emplace_back(new test_ssm_scan_replay(16, 128, 80, 8, 2, 300, 2, 7));
+    test_cases.emplace_back(new test_ssm_scan_replay(16, 128, 16, 16, 8, 1, 4, -1, true));
+    test_cases.emplace_back(new test_ssm_scan_replay_coefficient());
+    test_cases.emplace_back(new test_ssm_scan_replay_keep());
+    test_cases.emplace_back(new test_ssm_scan_replay_verify(4, 4, 2, 0));
+    test_cases.emplace_back(new test_ssm_scan_replay_verify(4, 4, 12, 13));
+    test_cases.emplace_back(new test_ssm_scan_replay_verify(40, 40, 1, 8));
+    test_cases.emplace_back(new test_ssm_scan_replay_verify(2, 40, 40, 12));
+    test_cases.emplace_back(new test_ssm_replay_checkpoint(16, 128, 32, 4, 2, 4, 2, 7));
+
     // ssm_scan + cache cpy fusion
     test_cases.emplace_back(new test_ssm_scan_cache_fusion(GGML_TYPE_F32, 128, 64, 16, 2, 4, 1, 4));
     test_cases.emplace_back(new test_ssm_scan_cache_fusion(GGML_TYPE_F32, 128, 64, 16, 2, 1, 1, 4)); // n_seq_tokens < K
@@ -16632,6 +16966,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 128, 64, 48, 1, 1,   1)); // generate
     test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 128, 80, 128, 1, 512, 1)); // Nemotron-9B prefill
     test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 128, 80, 128, 1, 1,   1)); // Nemotron-9B generate
+    test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 128, 80, 96, 8, 1, 1)); // Nemotron-3-Nano-4B
+    for (int32_t count : { 0, 7, 15 }) {
+        test_cases.emplace_back(new test_ssm_scan_replay(16, 128, 80, 96, 8, 1, 1, count));
+    }
 
     test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 128, 64, 16, 2, 512, 1));	// Mamba-2 prefill
     test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 128, 64, 16, 2,   1, 1));	// Mamba-2 generate
@@ -16924,13 +17262,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases(test_mode mode, c
 }
 
 static bool test_case_selected(const test_mode mode, const char * op_names_filter, const char * params_filter, const char * test_file_path) {
-    ggml_init_params params = {
-        /* .mem_size = */ ggml_tensor_overhead()*128 + ggml_graph_overhead(),
-        /* .mem_base = */ NULL,
-        /* .no_alloc = */ true,
-    };
-
     for (auto & tc : make_test_cases(mode, params_filter, test_file_path)) {
+        ggml_init_params params = {
+            /* .mem_size = */ ggml_tensor_overhead()*tc->max_tensors() + ggml_graph_overhead(),
+            /* .mem_base = */ NULL,
+            /* .no_alloc = */ true,
+        };
         ggml_context_ptr ctx(ggml_init(params));
         GGML_ASSERT(ctx);
         ggml_context_ptr ctx_weights(tc->use_weight_context() ? ggml_init(params) : nullptr);

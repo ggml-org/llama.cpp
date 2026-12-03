@@ -2954,6 +2954,9 @@ static void ggml_backend_rpc_device_supports_op_prefetch(ggml_backend_dev_t dev,
 
 // cached answer if the layout was seen, else ask the server about this op
 static bool ggml_backend_rpc_device_supports_op(ggml_backend_dev_t dev, const struct ggml_tensor * op) {
+    if (op->op == GGML_OP_SSM_SCAN && ggml_get_op_params_i32(op, 1) != 0) {
+        return false;
+    }
     ggml_backend_rpc_device_context * ctx = (ggml_backend_rpc_device_context *)dev->context;
     const uint64_t key = supports_op_key(op);
     {

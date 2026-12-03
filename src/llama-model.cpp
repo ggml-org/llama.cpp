@@ -2919,6 +2919,21 @@ ggml_backend_buffer_type_t llama_model::select_buft(int il) const {
             });
 }
 
+ggml_backend_buffer_type_t llama_model::select_mamba_replay_buft(ggml_backend_dev_t dev, int64_t n_seqs, uint32_t window, int64_t max_query) const {
+    const auto probe = [&](ggml_context * ctx) {
+        const int64_t capacity = window + max_query;
+        const int64_t heads = hparams.ssm_dt_rank, state = hparams.ssm_d_state, inner = hparams.ssm_d_inner;
+        const auto rows = [&](int64_t width) { return ggml_new_tensor_2d(ctx, GGML_TYPE_F32, width, n_seqs); };
+        auto * s = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, state, inner/heads, heads, n_seqs);
+        auto * A = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, heads);
+        auto * h = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_seqs);
+        return ggml_ssm_replay_checkpoint(ctx, s, A, h, rows(capacity*inner), rows(capacity*heads),
+                                          rows(capacity*state*hparams.ssm_n_group), window, std::max<int64_t>(max_query, 1));
+    };
+    auto * buft = ggml_backend_dev_buffer_type(dev);
+    return buft_supported(buft, dev, probe) ? buft : ggml_backend_cpu_buffer_type();
+}
+
 bool llama_model::has_tensor_overrides() const {
     return pimpl->has_tensor_overrides;
 }
@@ -3409,7 +3424,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             cparams.n_seq_max,
                             cparams.n_rs_seq,
                             false,
-                            nullptr);
+                            nullptr,
+                            cparams.ssm_replay_window);
                 } else if (llm_arch_is_hybrid(arch) && !mtp_on_hybrid_qwen && !mtp_on_hybrid_nemotron) {
                     // The main difference between hybrid architectures is the
                     // layer filters, so pick the right one here
@@ -3528,7 +3544,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* offload           */ cparams.offload_kqv,
                             /* unified           */ cparams.kv_unified,
                             /* filter_attn       */ std::move(filter_attn),
-                            /* filter_recr       */ std::move(filter_recr));
+                            /* filter_recr       */ std::move(filter_recr),
+                            /* replay_window     */ cparams.ssm_replay_window);
                     }
                 } else {
                     llama_kv_cache::layer_filter_cb filter = nullptr;

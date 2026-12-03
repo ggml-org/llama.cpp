@@ -2363,6 +2363,20 @@ extern "C" {
             struct ggml_tensor  * ids,
             int64_t               K);
 
+    // Read each prefix's output from the checkpoint and staged x/dt/B rows. Ordinary decode appends
+    // one pending count per sequence; verification returns only the candidate outputs.
+    GGML_API struct ggml_tensor * ggml_ssm_scan_replay(
+            struct ggml_context * ctx, struct ggml_tensor * checkpoint, struct ggml_tensor * C,
+            struct ggml_tensor * x_cache, struct ggml_tensor * dt_cache, struct ggml_tensor * B_cache);
+
+    // Ordinary decode appends first and folds a full window. Prefill folds pending history before the scan.
+    // Verification checks for overflow before staging candidates and folds only the previously accepted rows.
+    // With zero new tokens, return the state through all pending inputs in a separate tensor and leave s untouched.
+    GGML_API struct ggml_tensor * ggml_ssm_replay_checkpoint(
+            struct ggml_context * ctx, struct ggml_tensor * s, struct ggml_tensor * A, struct ggml_tensor * counts,
+            struct ggml_tensor * x_cache, struct ggml_tensor * dt_cache, struct ggml_tensor * B_cache,
+            int32_t window, int64_t n_tokens);
+
     // partition into non-overlapping windows with padding if needed
     // example:
     // a:   768   64   64    1

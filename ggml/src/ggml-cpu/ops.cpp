@@ -10393,13 +10393,125 @@ static void ggml_compute_forward_ssm_scan_f32(
     }
 }
 
+static void ggml_compute_forward_ssm_replay_checkpoint(const ggml_compute_params * params, ggml_tensor * dst) {
+    const int64_t state = dst->ne[0], width = dst->ne[1], heads = dst->ne[2], ns = dst->ne[3];
+    const int window = ggml_get_op_params_i32(dst, 1);
+    const int64_t nt = ggml_get_op_params_i32(dst, 0), capacity = dst->src[2]->ne[0]/heads;
+    const int64_t max_pending = std::max<int64_t>(window, capacity - window);
+    const int64_t groups = dst->src[4]->ne[0]/capacity/state;
+    float * scale = (float *) params->wdata + params->ith*max_pending;
+    for (int64_t i = params->ith; i < ns*heads; i += params->nth) {
+        const int64_t seq = i/heads, head = i%heads, group = head/(heads/groups);
+        const int h = ((const int32_t *) dst->src[5]->data)[seq];
+        const bool verify = capacity > window;
+        GGML_ASSERT(h >= 0 && (verify ? h <= max_pending : h < window));
+        const int steps = h + (!verify && nt == 1);
+        float * s = (float *) dst->data + i*width*state;
+        const float * s0 = (const float *) dst->src[0]->data + i*width*state;
+        // Verification folds only the previously accepted rows, and keeps an exact fit.
+        if (steps == 0 || (nt > 0 && (verify ? nt <= capacity-window && h+nt <= window : nt == 1 && steps < window))) {
+            if (nt == 0) {
+                memcpy(s, s0, width*state*sizeof(float));
+            }
+            continue;
+        }
+        const float a = ((const float *) dst->src[3]->data)[head];
+        const float * x  = (const float *) dst->src[1]->data + (seq*capacity*heads + head)*width;
+        const float * dt = (const float *) dst->src[2]->data + seq*capacity*heads + head;
+        const float * B  = (const float *) dst->src[4]->data + (seq*capacity*groups + group)*state;
+        for (int j = 0; j < steps; ++j) {
+            scale[j] = expf(a*dt[j*heads]);
+        }
+        constexpr int tile = 16;
+        for (int64_t m = 0; m < width; ++m) {
+            for (int64_t n = 0; n < state; n += tile) {
+                // Fold consecutive state values together and store the checkpoint tile once.
+                float values[tile];
+                const int len = (int) std::min<int64_t>(tile, state - n);
+                memcpy(values, s0 + m*state + n, len*sizeof(float));
+                for (int j = 0; j < steps; ++j) {
+                    const float x_dt = x[j*heads*width + m]*dt[j*heads];
+                    const float * b = B + j*groups*state + n;
+                    for (int k = 0; k < len; ++k) {
+                        values[k] = values[k]*scale[j] + b[k]*x_dt;
+                    }
+                }
+                memcpy(s + m*state + n, values, len*sizeof(float));
+            }
+        }
+    }
+}
+
+static void ggml_compute_forward_ssm_scan_replay(const ggml_compute_params * params, ggml_tensor * dst) {
+    const ggml_tensor * s = dst->src[0], * C = dst->src[6];
+    const float * x  = (const float *) dst->src[1]->data;
+    const float * dt = (const float *) dst->src[2]->data;
+    const float * A  = (const float *) dst->src[3]->data;
+    const float * B  = (const float *) dst->src[4]->data;
+    const int32_t * counts = (const int32_t *) dst->src[5]->data;
+    const int64_t state = s->ne[0], width = s->ne[1], heads = s->ne[2], ns = s->ne[3];
+    const int64_t groups = C->ne[1], inner = width*heads, nt = C->ne[2];
+    const int64_t capacity = dst->src[2]->ne[0]/heads;
+    const int window = ggml_get_op_params_i32(dst, 1);
+    float * y = (float *) dst->data;
+
+    const int64_t n = ns*nt*heads, span = std::max<int64_t>(window, nt);
+    float * bc = (float *) params->wdata + params->ith*2*span;
+    float * coeff = bc + span;
+    const int64_t begin = n * params->ith / params->nth;
+    const int64_t end = n * (params->ith + 1) / params->nth;
+    for (int64_t i = begin; i < end; ++i) {
+        const int64_t row_out = i/heads, seq = row_out/nt, token = row_out%nt, head = i%heads, group = head/(heads/groups);
+        const float * q = (const float *) ((const char *) C->data + seq*C->nb[3] + token*C->nb[2]) + group*state;
+        const int h = counts[seq];
+        const bool verify = capacity > window;
+        GGML_ASSERT(h >= 0 && (verify ? h <= std::max<int64_t>(window, capacity-window) : h < window));
+        const int64_t history = h + nt <= window ? h : 0;
+        const int64_t pending = verify ? history + token + 1 : (h + 1 == window ? 0 : h + 1);
+        if (!verify && head == 0) {
+            y[ns*inner + seq] = (float) pending;
+        }
+
+        const bool first = i == begin || head % (heads/groups) == 0;
+        // Sum the timesteps after each update directly, starting at the newest.
+        float suffix = 0.0f;
+        for (int j = pending - 1; j >= 0; --j) {
+            const int64_t row = seq*capacity + j;
+            const float step = dt[row*heads + head];
+            if (first) {
+                ggml_vec_dot_f32(state, &bc[j], 0, q, 0, B + (row*groups + group)*state, 0, 1);
+            }
+            coeff[j] = bc[j]*(step*expf(A[head]*suffix));
+            suffix += step;
+        }
+        const float decay = expf(A[head]*suffix);
+        for (int64_t m = 0; m < width; ++m) {
+            const int64_t col = head*width + m;
+            float dot;
+            ggml_vec_dot_f32(state, &dot, 0, q, 0, (const float *) s->data + (seq*inner + col)*state, 0, 1);
+            float update = 0.0f;
+            for (int j = 0; j < pending; ++j) {
+                const int64_t row = seq*capacity + j;
+                update += x[row*inner + col]*coeff[j];
+            }
+            y[row_out*inner + col] = dot*decay + update;
+        }
+    }
+}
+
 void ggml_compute_forward_ssm_scan(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
     switch (dst->src[0]->type) {
         case GGML_TYPE_F32:
             {
-                ggml_compute_forward_ssm_scan_f32(params, dst);
+                if (ggml_get_op_params_i32(dst, 1) == 0) {
+                    ggml_compute_forward_ssm_scan_f32(params, dst);
+                } else if (dst->src[6]) {
+                    ggml_compute_forward_ssm_scan_replay(params, dst);
+                } else {
+                    ggml_compute_forward_ssm_replay_checkpoint(params, dst);
+                }
             } break;
         default:
             {

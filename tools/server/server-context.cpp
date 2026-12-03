@@ -4669,7 +4669,16 @@ private:
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
         queue_tasks.yield_to_queue([&]() {
-            ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+            auto * target_batch = batch.view.get();
+            if (params_base.use_replayssm) {
+                for (const auto & slot : slots) {
+                    if (!slot.spec_i_batch.empty() && slot.spec_i_batch.front() >= off &&
+                        slot.spec_i_batch.front() < off + batch.view.size()) {
+                        GGML_ASSERT(llama_batch_ext_set_verify(target_batch, slot.id));
+                    }
+                }
+            }
+            ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, target_batch);
             if (ret == 0 && has_output) {
                 llama_synchronize(ctx_tgt);
             }

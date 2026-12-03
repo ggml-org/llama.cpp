@@ -198,6 +198,11 @@ llama_context::llama_context(
             model.arch == LLM_ARCH_KIMI_K3 || model.arch == LLM_ARCH_KIMI_K31 || model.arch == LLM_ARCH_GLM5_NEXT ||
             model.arch == LLM_ARCH_BAILINGMOE3 || model.arch == LLM_ARCH_RAON1_MINI);
 
+    cparams.ssm_replay_window = params.ssm_replay_window;
+    if (cparams.ssm_replay_window > 32) {
+        throw std::runtime_error("ssm_replay_window must be between 0 and 32");
+    }
+
     cparams.n_threads               = params.n_threads;
     cparams.n_threads_batch         = params.n_threads_batch;
     cparams.yarn_ext_factor         = params.yarn_ext_factor  >= 0.0f ? params.yarn_ext_factor  : hparams.yarn_ext_factor;
@@ -319,6 +324,19 @@ llama_context::llama_context(
     cparams.n_batch = cparams.causal_attn ? std::min(cparams.n_ctx, params.n_batch) : params.n_batch;
 
     cparams.n_ubatch = std::min(cparams.n_batch, params.n_ubatch == 0 ? params.n_batch : params.n_ubatch);
+
+    if (cparams.ssm_replay_window > 0 && cparams.n_rs_seq > 0) {
+        if (hparams.ssm_n_group > 0 && (model.arch == LLM_ARCH_NEMOTRON_H || model.arch == LLM_ARCH_NEMOTRON_H_MOE)) {
+            // split_equal keeps the whole verification block, including its anchor, in one ubatch.
+            if ((uint64_t) cparams.n_rs_seq + 1 >= cparams.n_ubatch) {
+                throw std::runtime_error("ReplaySSM verification requires n_ubatch > n_rs_seq + 1");
+            }
+            cparams.rs_replay = true;
+        } else {
+            LLAMA_LOG_WARN("%s: model does not support ReplaySSM verification; using default recurrent rollback\n", __func__);
+            cparams.ssm_replay_window = 0;
+        }
+    }
 
     cparams.n_outputs_max = params.n_outputs_max == 0 || llama_model_has_encoder(&model) ? cparams.n_batch : params.n_outputs_max;
     cparams.n_outputs_max_per_seq = params.n_outputs_max_per_seq == 0 ?
@@ -2219,7 +2237,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
     }
 
-    if (!balloc->init(batch_inp, vocab, output_all)) {
+    if (!balloc->init(batch_inp, vocab, output_all, cparams.ssm_replay_window > 0 && cparams.rs_replay)) {
         LLAMA_LOG_ERROR("%s: failed to initialize batch\n", __func__);
         return -1;
     }
@@ -2943,6 +2961,11 @@ uint32_t llama_context::graph_max_nodes() const {
     // models with few tensors per layer (e.g. fused QKV)
     if (cparams.kv_quantized) {
         res += 16u*model.hparams.n_layer_all;
+    }
+
+    // Replay has four extra cache rows per layer, each with clear, gather and copy views.
+    if (cparams.ssm_replay_window > 0 && model.hparams.ssm_n_group > 0) {
+        res += 48u*model.hparams.n_layer_all;
     }
 
     // every sampler builds n_outputs_max_per_seq chains, see llm_graph_context::build_sampling
@@ -4482,6 +4505,7 @@ llama_context_params llama_context_default_params() {
         /*.op_offload                  =*/ true,
         /*.swa_full                    =*/ true,
         /*.kv_unified                  =*/ false,
+        /*.ssm_replay_window           =*/ 0,
         /*.sampler                     =*/ nullptr,
         /*.n_sampler                   =*/ 0,
         /*.ctx_other                   =*/ nullptr,
