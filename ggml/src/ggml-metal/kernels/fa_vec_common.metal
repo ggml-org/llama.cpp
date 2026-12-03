@@ -124,12 +124,12 @@ kernel void kernel_flash_attn_ext_vec(
                     if (i < DK4) {
                         sq4[qq*PK4 + i] = (q4_t) q4[i];
                     } else {
-                        sq4[qq*PK4 + i] = (q4_t) 0.0f;
+                        sq4[qq*PK4 + i] = (q4_t) ((float4) 0.0f);
                     }
                 }
             } else {
                 for (short i = tiisg; i < PK4; i += NW) {
-                    sq4[qq*PK4 + i] = (q4_t) 0.0f;
+                    sq4[qq*PK4 + i] = (q4_t) ((float4) 0.0f);
                 }
             }
         }
