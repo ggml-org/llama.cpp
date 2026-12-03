@@ -12016,7 +12016,13 @@ static bool ggml_sycl_op_types_supported(const ggml_tensor * op) {
                 return false;
 #endif
             }
-            return true;
+            // the other pairs ggml_sycl_op_bin_bcast dispatches; anything else (e.g. ggml_add_cast F16 + F32 -> F32)
+            // reaches its GGML_ABORT
+            return (src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32) ||
+                   (src0->type == GGML_TYPE_F16 && src1->type == GGML_TYPE_F16 && op->type == GGML_TYPE_F16) ||
+                   (src0->type == GGML_TYPE_F16 && src1->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F16) ||
+                   (src0->type == GGML_TYPE_I32 && src1->type == GGML_TYPE_I32 && op->type == GGML_TYPE_I32) ||
+                   (src0->type == GGML_TYPE_I16 && src1->type == GGML_TYPE_I16 && op->type == GGML_TYPE_I16);
         case GGML_OP_REPEAT:
             // bin_bcast<op_repeat>(dst, src0, dst): BF16 only as bf16 -> bf16
             if (src0->type == GGML_TYPE_BF16 || op->type == GGML_TYPE_BF16) {
