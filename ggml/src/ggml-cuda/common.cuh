@@ -627,10 +627,13 @@ static __device__ __forceinline__ int warp_reduce_any(int x) {
 }
 
 // ROCm fails to merge multiple v_max_f32_dpp in one v_max_f32_dpp automatically ==> force it with asm (test with ROCm 7.2.4)
-template<int width, bool only_lane0_is_used = false>
+template<int width, bool only_lane0_is_used = false, int stride = 1>
 static __device__ __forceinline__ float warp_reduce_max_impl(float x) {
+    static_assert(width > 0 && (width & (width - 1)) == 0, "width must be a power of two");
+    static_assert(stride > 0 && (stride & (stride - 1)) == 0, "stride must be a power of two");
+    static_assert(width*stride <= 64, "reduction group exceeds maximum warp size");
 #if defined(GGML_USE_HIP)
-    if constexpr (width >= 2 && width <= 64 && width <= ggml_cuda_get_physical_warp_size()) {
+    if constexpr (stride == 1 && width >= 2 && width <= 64 && width <= ggml_cuda_get_physical_warp_size()) {
         if constexpr (width >= 2) {
             asm("v_nop\n\tv_nop\n\tv_max_f32_dpp %0, %0, %0 quad_perm:[1,0,3,2]" : "+v"(x));
         }
@@ -662,20 +665,45 @@ static __device__ __forceinline__ float warp_reduce_max_impl(float x) {
             }
         }
         return x;
+    } else if constexpr (stride > 1 && width*stride <= ggml_cuda_get_physical_warp_size()) {
+        if constexpr (stride <= 2 && width*stride > 2) {
+            asm("v_nop\n\tv_nop\n\tv_max_f32_dpp %0, %0, %0 quad_perm:[2,3,0,1]" : "+v"(x));
+        }
+        if constexpr (stride <= 8 && width*stride > 8) {
+            asm("v_nop\n\tv_nop\n\tv_max_f32_dpp %0, %0, %0 row_ror:8" : "+v"(x));
+        }
+        if constexpr (stride <= 4 && width*stride > 4) {
+            if constexpr (width*stride > 8) {
+                // XOR8 has already reduced the two possible sources of row_ror:4.
+                asm("v_nop\n\tv_nop\n\tv_max_f32_dpp %0, %0, %0 row_ror:4" : "+v"(x));
+            } else {
+                x = fmaxf(x, ggml_cuda_shfl_xor(x, 4, width*stride));
+            }
+        }
+        if constexpr (stride <= 16 && width*stride > 16) {
+            x = fmaxf(x, ggml_hip_swizzle<GGML_HIP_SWIZZLE_SWAP16>(x));
+        }
+        if constexpr (stride <= 32 && width*stride > 32) {
+            x = fmaxf(x, ggml_cuda_shfl_xor(x, 32, width*stride));
+        }
+        return x;
     } else
 #endif // defined(GGML_USE_HIP)
     {
 #pragma unroll
-        for (int offset = width/2; offset > 0; offset >>= 1) {
-            x = fmaxf(x, ggml_cuda_shfl_xor(x, offset, width));
+        for (int offset = width*stride/2; offset >= stride; offset >>= 1) {
+            x = fmaxf(x, ggml_cuda_shfl_xor(x, offset, width*stride));
         }
         return x;
     }
 }
 
-template<int width = WARP_SIZE, bool only_lane0_is_used = false>
+// Reduce width lanes spaced by stride, independently for each lane group.
+// For example, width = 4 and stride = 2 reduces lanes {0, 2, 4, 6} and {1, 3, 5, 7} separately.
+// If only_lane0_is_used is true, only the first lane of each group is guaranteed to have the correct result.
+template<int width = WARP_SIZE, bool only_lane0_is_used = false, int stride = 1>
 static __device__ __forceinline__ float warp_reduce_max(float x) {
-    return warp_reduce_max_impl<width, only_lane0_is_used>(x);
+    return warp_reduce_max_impl<width, only_lane0_is_used, stride>(x);
 }
 
 template<typename T, int width = WARP_SIZE>
