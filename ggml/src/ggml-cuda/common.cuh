@@ -627,6 +627,9 @@ static __device__ __forceinline__ int warp_reduce_any(int x) {
 }
 
 // ROCm fails to merge multiple v_max_f32_dpp in one v_max_f32_dpp automatically ==> force it with asm (test with ROCm 7.2.4)
+// Reduce width lanes spaced by stride, independently for each lane group.
+// For example, width = 4 and stride = 2 reduces lanes {0, 2, 4, 6} and {1, 3, 5, 7} separately.
+// If only_lane0_is_used is true, only the first lane of each group is guaranteed to have the correct result.
 template<int width, bool only_lane0_is_used = false, int stride = 1>
 static __device__ __forceinline__ float warp_reduce_max_impl(float x) {
     static_assert(width > 0 && (width & (width - 1)) == 0, "width must be a power of two");
