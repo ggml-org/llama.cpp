@@ -365,7 +365,8 @@ uint64_t ggml_openvino_model_fingerprint(const ggml_cgraph * cgraph,
     // Version 14 hashes the effective GGML_OPENVINO_ROPE_SINCOS (in extra_cfg) instead of GGML_OPENVINO_ROPE_F32_ANGLE.
     // Version 15 runs plain GDN on GPU as PagedGatedDeltaNet, which updates the cache in place.
     // Version 16 keeps a KV cache read by several layers (gemma-4 KV sharing) out of the 4-D layout.
-    h = fnv1a_u64(h, 16);
+    // Version 17 gathers the addends of a post-norm residual before its Add on GPU (gemma-3 f16 overflow).
+    h = fnv1a_u64(h, 17);
     h = fnv1a(h, graph_signature.data(), graph_signature.size());
     for (const char * name : cache_settings) {
         const char * value = ggml_openvino_getenv_str(name, "");
