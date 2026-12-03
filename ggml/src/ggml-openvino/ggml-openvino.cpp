@@ -2325,6 +2325,14 @@ static ggml_openvino_op_support is_op_supported_case(const ggml_tensor * op) {
         if (ggml_openvino_is_static()) {
             return {false, "SSM_SCAN requires dynamic execution"};
         }
+        // x, B and C are read as token-major views, the layout of the Mamba-2 graph. A view whose sequence stride
+        // is smaller than its token stride gives wrong results.
+        for (int i : {1, 4, 5}) {
+            const ggml_tensor * t = op->src[i];
+            if (t->ne[2] > 1 && t->ne[3] > 1 && t->nb[3] < t->nb[2]) {
+                return {false, "SSM_SCAN with sequence-major x, B or C is not supported"};
+            }
+        }
         break;
     }
     case GGML_OP_VIEW: {
