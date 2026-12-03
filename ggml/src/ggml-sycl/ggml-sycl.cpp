@@ -126,7 +126,7 @@ int g_ggml_sycl_enable_vmm = 1;
 int g_ggml_sycl_enable_fusion = 1;
 int g_ggml_sycl_fuse_conv_window = 1;
 int g_ggml_sycl_enable_esimd = 1;
-int g_ggml_sycl_mmid_esimd = 1;
+int g_ggml_sycl_mmid_esimd = 0;  // upstream default 1; 0 here: mode 1 is not bit-identical to the joint_matrix kernel
 int g_ggml_sycl_gdn_upstream = 0;
 int g_ggml_sycl_rms_norm_f4 = 0;
 int g_ggml_sycl_fuse_add_rms_mul = 0;
@@ -467,7 +467,7 @@ static void ggml_check_sycl() try {
         g_ggml_sycl_enable_fusion = ggml_sycl_get_env("GGML_SYCL_ENABLE_FUSION", 1);
         g_ggml_sycl_fuse_conv_window = ggml_sycl_get_env("GGML_SYCL_FUSE_CONV_WINDOW", 1);
         g_ggml_sycl_enable_esimd = ggml_sycl_get_env("GGML_SYCL_ENABLE_ESIMD", 1);
-        g_ggml_sycl_mmid_esimd = ggml_sycl_get_env("GGML_SYCL_MMID_ESIMD", 1);
+        g_ggml_sycl_mmid_esimd = ggml_sycl_get_env("GGML_SYCL_MMID_ESIMD", 0);
         // upstream merge 2026-12-03: upstream paths that are not bit-identical to the release (1a229b679) are opt-in
         g_ggml_sycl_gdn_upstream = ggml_sycl_get_env("GGML_SYCL_GDN_UPSTREAM", 0);
         g_ggml_sycl_rms_norm_f4 = ggml_sycl_get_env("GGML_SYCL_RMS_NORM_F4", 0);
