@@ -1413,6 +1413,10 @@ const char * ggml_op_desc(const struct ggml_tensor * t) {
         enum ggml_glu_op gop = ggml_get_glu_op(t);
         return ggml_glu_op_name(gop);
     }
+    const char * id = ggml_internal_op_id(t);
+    if (id != NULL) {
+        return id;
+    }
     return ggml_op_name(t->op);
 }
 
@@ -6318,6 +6322,9 @@ struct ggml_tensor * ggml_map_custom3_inplace(
     return ggml_map_custom3_impl(ctx, a, b, c, fun, n_tasks, userdata, true);
 }
 
+// the params of an internal op follow the custom op params
+static_assert(sizeof(struct ggml_custom_op_params) <= GGML_INTERNAL_OP_PARAMS*sizeof(int32_t), "GGML_INTERNAL_OP_PARAMS is too small");
+
 struct ggml_tensor * ggml_custom_4d(
         struct ggml_context * ctx,
         enum ggml_type        type,
@@ -6332,6 +6339,7 @@ struct ggml_tensor * ggml_custom_4d(
         void                * userdata) {
 
     GGML_ASSERT(n_args < GGML_MAX_SRC);
+    GGML_ASSERT(fun != NULL || userdata != NULL); // an internal op needs its id
 
     struct ggml_tensor * result = ggml_new_tensor_4d(ctx, type, ne0, ne1, ne2, ne3);
 
@@ -6360,6 +6368,7 @@ struct ggml_tensor * ggml_custom_inplace(
         void                * userdata) {
 
     GGML_ASSERT(n_args < GGML_MAX_SRC - 1);
+    GGML_ASSERT(fun != NULL || userdata != NULL); // an internal op needs its id
 
     struct ggml_tensor * result = ggml_view_tensor(ctx, a);
 
