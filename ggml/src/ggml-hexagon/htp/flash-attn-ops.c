@@ -48,6 +48,7 @@ struct hvx_fa_ddr_spad {
 
 struct hmx_fa_ddr_spad {
     uint16_t active_blocks[FA_MAX_KV_BLOCKS];
+    uint8_t  tile_mask[FA_MAX_KV_BLOCKS][FA_MAX_ROW_TILES];
     __fp16   slopes[] __attribute__((aligned(128))); // [g_br]
 };
 
@@ -203,60 +204,139 @@ struct hmx_fa_context {
     size_t       o_tile_bytes;
     size_t       col_vec_bytes;
     size_t       d_tile_bytes;
+    size_t       group_b_bytes;
     bool         mask_broadcast;       // true when mask->ne[2] == 1 (head-independent, single 2D DMA)
     dma_cache_fa * m_cache;
 };
 
-// Scan mask rows [q_start, q_start + n_rows_q) and build compact list of KV blocks with any entry != -inf.
-static uint32_t fa_scan_active_blocks(
-        dma_queue *               dma_q,
-        const struct htp_tensor * mask,
-        uint32_t                  q_start,
-        uint32_t                  n_rows_q,
-        uint32_t                  im2,
-        uint32_t                  im3,
-        uint32_t                  nek1,
-        uint32_t                  Bc,
-        uint32_t                  n_kv_blocks,
-        void *                    vtcm_scratch,
-        size_t                    scratch_bytes,
-        uint16_t *                active_blocks) {
-    const size_t row_bytes  = (size_t) nek1 * sizeof(__fp16);
-    const size_t row_stride = hex_round_up(row_bytes, 128);
+static __attribute__((noinline)) void fa_scan_mask_strip_hvx(
+        const uint8_t * m_buf,
+        size_t          row_stride,
+        uint32_t        r_base,
+        uint32_t        strip_rows,
+        uint32_t        G,
+        uint32_t        n_row_tiles,
+        uint32_t        nek1,
+        uint32_t        Bc,
+        uint32_t        n_kv_blocks,
+        uint8_t *       block_any,
+        uint8_t         (*tile_mask)[FA_MAX_ROW_TILES]) {
+    const HVX_Vector v_ninf = Q6_Vh_vsplat_R(0xFC00);
 
-    if (!mask || n_kv_blocks <= 1 || n_kv_blocks > FA_MAX_KV_BLOCKS ||
-        (size_t) n_rows_q * row_stride > scratch_bytes) {
-        #pragma clang loop vectorize(disable)
-        for (uint32_t b = 0; b < n_kv_blocks; ++b) {
-            active_blocks[b] = (uint16_t) b;
+    if (tile_mask && G <= 32u && (32u % G) == 0u) {
+        const uint32_t rows_per_rtile = HMX_FP16_TILE_N_ROWS / G;
+        for (uint32_t r_off = 0u; r_off < strip_rows; r_off += rows_per_rtile) {
+            const uint32_t  rt    = (r_base + r_off) / rows_per_rtile;
+            const uint32_t  n_rq  = MIN(rows_per_rtile, strip_rows - r_off);
+            const uint8_t * r_ptr = m_buf + (size_t) r_off * row_stride;
+
+            for (uint32_t b = 0u; b < n_kv_blocks; ++b) {
+                const uint32_t col0  = b * Bc;
+                const uint32_t cols  = MIN(Bc, nek1 - col0);
+                uint8_t        cmask = 0u;
+
+                for (uint32_t c = 0u; c < cols; c += 64u) {
+                    const uint32_t  col_off = col0 + c;
+                    HVX_Vector      v_diff  = Q6_V_vzero();
+                    const uint8_t * rp      = r_ptr;
+                    for (uint32_t rq = 0u; rq < n_rq; ++rq) {
+                        v_diff = Q6_V_vor_VV(v_diff, Q6_V_vxor_VV(*(const HVX_Vector *) ((const __fp16 *) rp + col_off), v_ninf));
+                        rp += row_stride;
+                    }
+
+                    const uint32_t rem = cols - c;
+                    if (rem < 64u) {
+                        const HVX_VectorPred q_rem = Q6_Q_vsetq2_R(rem * sizeof(__fp16));
+                        v_diff = Q6_V_vand_QV(q_rem, v_diff);
+                    }
+
+                    // Fold each 64-byte half (32 fp16 cols = 1 c_tile) independently into bytes [0..3] and [64..67].
+                    v_diff = Q6_V_vor_VV(v_diff, Q6_V_vror_VR(v_diff, 32));
+                    v_diff = Q6_V_vor_VV(v_diff, Q6_V_vror_VR(v_diff, 16));
+                    v_diff = Q6_V_vor_VV(v_diff, Q6_V_vror_VR(v_diff, 8));
+                    v_diff = Q6_V_vor_VV(v_diff, Q6_V_vror_VR(v_diff, 4));
+
+                    const uint32_t ct = c >> 5;
+                    if (Q6_R_vextract_VR(v_diff, 0) != 0) {
+                        cmask |= (uint8_t) (1u << ct);
+                    }
+                    if (c + 32u < cols && Q6_R_vextract_VR(v_diff, 64) != 0) {
+                        cmask |= (uint8_t) (1u << (ct + 1u));
+                    }
+                }
+
+                tile_mask[b][rt] |= cmask;
+                block_any[b]     |= cmask;
+            }
         }
-        return n_kv_blocks;
+        return;
     }
 
-    const dma_addr_t m_src = mask->data + q_start * mask->nb[1] + im2 * mask->nb[2] + im3 * mask->nb[3];
-    dma_queue_push(dma_q, dma_make_data(vtcm_scratch, m_src), row_stride, mask->nb[1], row_bytes, n_rows_q);
-    const uint8_t * m_buf = (const uint8_t *) dma_queue_pop(dma_q).dst;
+    if (tile_mask) {
+        for (uint32_t r_off = 0u; r_off < strip_rows; ++r_off) {
+            const uint32_t  q_row = r_base + r_off;
+            const uint32_t  rt_lo = (q_row * G) >> 5;
+            const uint32_t  rt_hi = MIN(n_row_tiles - 1u, ((q_row + 1u) * G - 1u) >> 5);
+            const uint8_t * r_ptr = m_buf + (size_t) r_off * row_stride;
 
-    const HVX_Vector v_ninf   = Q6_Vh_vsplat_R(0xFC00);
-    uint32_t         n_active = 0;
+            for (uint32_t b = 0u; b < n_kv_blocks; ++b) {
+                const uint32_t col0  = b * Bc;
+                const uint32_t cols  = MIN(Bc, nek1 - col0);
+                uint8_t        cmask = 0u;
 
-    for (uint32_t b = 0; b < n_kv_blocks; ++b) {
+                for (uint32_t c = 0u; c < cols; c += 64u) {
+                    const uint32_t col_off = col0 + c;
+                    HVX_Vector     v_diff  = Q6_V_vxor_VV(*(const HVX_Vector *) ((const __fp16 *) r_ptr + col_off), v_ninf);
+
+                    const uint32_t rem = cols - c;
+                    if (rem < 64u) {
+                        const HVX_VectorPred q_rem = Q6_Q_vsetq2_R(rem * sizeof(__fp16));
+                        v_diff = Q6_V_vand_QV(q_rem, v_diff);
+                    }
+
+                    v_diff = Q6_V_vor_VV(v_diff, Q6_V_vror_VR(v_diff, 32));
+                    v_diff = Q6_V_vor_VV(v_diff, Q6_V_vror_VR(v_diff, 16));
+                    v_diff = Q6_V_vor_VV(v_diff, Q6_V_vror_VR(v_diff, 8));
+                    v_diff = Q6_V_vor_VV(v_diff, Q6_V_vror_VR(v_diff, 4));
+
+                    const uint32_t ct = c >> 5;
+                    if (Q6_R_vextract_VR(v_diff, 0) != 0) {
+                        cmask |= (uint8_t) (1u << ct);
+                    }
+                    if (c + 32u < cols && Q6_R_vextract_VR(v_diff, 64) != 0) {
+                        cmask |= (uint8_t) (1u << (ct + 1u));
+                    }
+                }
+
+                for (uint32_t rt = rt_lo; rt <= rt_hi; ++rt) {
+                    tile_mask[b][rt] |= cmask;
+                }
+                block_any[b] |= cmask;
+            }
+        }
+        return;
+    }
+
+    for (uint32_t b = 0u; b < n_kv_blocks; ++b) {
+        if (block_any[b] != 0u) {
+            continue;
+        }
         const uint32_t col0 = b * Bc;
         const uint32_t cols = MIN(Bc, nek1 - col0);
 
-        for (uint32_t r = 0; r < n_rows_q; ++r) {
-            const __fp16 * row_ptr = (const __fp16 *) (m_buf + r * row_stride) + col0;
-            HVX_Vector v_any = Q6_V_vzero();
-            uint32_t c = 0;
-            for (; c + 64 <= cols; c += 64) {
+        for (uint32_t r_off = 0u; r_off < strip_rows; ++r_off) {
+            const __fp16 * row_ptr = (const __fp16 *) (m_buf + (size_t) r_off * row_stride) + col0;
+            HVX_Vector     v_any   = Q6_V_vzero();
+            uint32_t       c       = 0u;
+            for (; c + 64u <= cols; c += 64u) {
                 const HVX_Vector v_m = *(const HVX_Vector *) (row_ptr + c);
                 v_any = Q6_V_vor_VV(v_any, Q6_V_vxor_VV(v_m, v_ninf));
             }
             if (c < cols) {
-                const uint32_t rem = cols - c;
-                const HVX_VectorPred q_rem = Q6_Q_vsetq2_R(rem * sizeof(__fp16));
-                const HVX_Vector v_m = *(const HVX_Vector *) (row_ptr + c);
-                const HVX_Vector v_diff = Q6_V_vand_QV(q_rem, Q6_V_vxor_VV(v_m, v_ninf));
+                const uint32_t       rem    = cols - c;
+                const HVX_VectorPred q_rem  = Q6_Q_vsetq2_R(rem * sizeof(__fp16));
+                const HVX_Vector     v_m    = *(const HVX_Vector *) (row_ptr + c);
+                const HVX_Vector     v_diff = Q6_V_vand_QV(q_rem, Q6_V_vxor_VV(v_m, v_ninf));
                 v_any = Q6_V_vor_VV(v_any, v_diff);
             }
             v_any = Q6_V_vor_VV(v_any, Q6_V_vror_VR(v_any, 64));
@@ -265,15 +345,84 @@ static uint32_t fa_scan_active_blocks(
             v_any = Q6_V_vor_VV(v_any, Q6_V_vror_VR(v_any, 8));
             v_any = Q6_V_vor_VV(v_any, Q6_V_vror_VR(v_any, 4));
             if (Q6_R_vextract_VR(v_any, 0) != 0) {
-                active_blocks[n_active++] = (uint16_t) b;
+                block_any[b] = 1u;
                 break;
             }
         }
     }
+}
 
-    if (n_active == 0 && n_kv_blocks > 0) {
-        active_blocks[0] = 0;
-        n_active = 1;
+// Scan mask rows [q_start, q_start + n_rows_q) in VTCM-sized strips and build compact list of active KV blocks
+// plus optional per-row-tile column masks.
+static __attribute__((noinline)) uint32_t fa_scan_active_blocks(
+        dma_queue *               dma_q,
+        const struct htp_tensor * mask,
+        uint32_t                  q_start,
+        uint32_t                  n_rows_q,
+        uint32_t                  G,
+        uint32_t                  n_row_tiles,
+        uint32_t                  im2,
+        uint32_t                  im3,
+        uint32_t                  nek1,
+        uint32_t                  Bc,
+        uint32_t                  n_kv_blocks,
+        void *                    vtcm_scratch,
+        size_t                    scratch_bytes,
+        uint16_t *                active_blocks,
+        uint8_t                   (*tile_mask)[FA_MAX_ROW_TILES]) {
+    const size_t   row_bytes      = (size_t) nek1 * sizeof(__fp16);
+    const size_t   row_stride     = hex_round_up(row_bytes, 128);
+    const uint32_t rows_per_rtile = (tile_mask && G <= 32u && (32u % G) == 0u) ? (HMX_FP16_TILE_N_ROWS / G) : 1u;
+
+    if (!mask || n_kv_blocks == 0u || n_kv_blocks > FA_MAX_KV_BLOCKS ||
+        (tile_mask && (Bc > 256u || n_row_tiles == 0u || n_row_tiles > FA_MAX_ROW_TILES)) ||
+        (size_t) rows_per_rtile * row_stride > scratch_bytes) {
+        #pragma clang loop vectorize(disable)
+        for (uint32_t b = 0u; b < n_kv_blocks; ++b) {
+            active_blocks[b] = (uint16_t) b;
+            if (tile_mask && n_row_tiles <= FA_MAX_ROW_TILES) {
+                memset(tile_mask[b], 0xFF, n_row_tiles);
+            }
+        }
+        return n_kv_blocks;
+    }
+
+    uint32_t max_strip_rows = hex_align_up(n_rows_q, rows_per_rtile);
+    while (max_strip_rows > rows_per_rtile && (size_t) max_strip_rows * row_stride > scratch_bytes) {
+        max_strip_rows = (max_strip_rows >> 1) & ~(rows_per_rtile - 1u);
+        if (max_strip_rows < rows_per_rtile) {
+            max_strip_rows = rows_per_rtile;
+        }
+    }
+
+    uint8_t block_any[FA_MAX_KV_BLOCKS];
+    memset(block_any, 0, n_kv_blocks);
+    if (tile_mask) {
+        for (uint32_t b = 0u; b < n_kv_blocks; ++b) {
+            memset(tile_mask[b], 0, n_row_tiles);
+        }
+    }
+
+    for (uint32_t r_base = 0u; r_base < n_rows_q; r_base += max_strip_rows) {
+        const uint32_t   strip_rows = MIN(max_strip_rows, n_rows_q - r_base);
+        const dma_addr_t m_src      = mask->data + (uint64_t) (q_start + r_base) * mask->nb[1] + im2 * mask->nb[2] + im3 * mask->nb[3];
+        dma_queue_push(dma_q, dma_make_data(vtcm_scratch, m_src), row_stride, mask->nb[1], row_bytes, strip_rows);
+        const uint8_t * m_buf = (const uint8_t *) dma_queue_pop(dma_q).dst;
+
+        fa_scan_mask_strip_hvx(m_buf, row_stride, r_base, strip_rows, G, n_row_tiles, nek1, Bc, n_kv_blocks, block_any, tile_mask);
+    }
+
+    uint32_t n_active = 0u;
+    #pragma clang loop vectorize(disable)
+    for (uint32_t b = 0u; b < n_kv_blocks; ++b) {
+        if (block_any[b] != 0u) {
+            active_blocks[n_active++] = (uint16_t) b;
+        }
+    }
+
+    if (n_active == 0u && n_kv_blocks > 0u) {
+        active_blocks[0] = 0u;
+        n_active = 1u;
     }
     return n_active;
 }
@@ -717,8 +866,8 @@ static void flash_attn_ext_f16_thread(const htp_thread_t * th, unsigned int nth,
             mp_base = mask->data + iq1*mask->nb[1] + im2*mask->nb[2] + im3*mask->nb[3];
             if (!factx->shared_active_blocks && mp_base != prev_mp_base) {
                 n_active_blocks = fa_scan_active_blocks(
-                    dma_q, mask, iq1, 1, im2, im3, nek1, FLASH_ATTN_BLOCK_SIZE,
-                    factx->n_blocks, spad_k, factx->size_k_block * 2, thread_active_blocks);
+                    dma_q, mask, iq1, 1, 1, 1, im2, im3, nek1, FLASH_ATTN_BLOCK_SIZE,
+                    factx->n_blocks, spad_k, factx->size_k_block * 2, thread_active_blocks, NULL);
                 prev_mp_base = mp_base;
             }
         }
@@ -1785,8 +1934,125 @@ typedef struct {
     const struct htp_tensor * mask;
     const __fp16 *            mask_vtcm;             // VTCM mask buffer base (NULL = DDR fallback)
     size_t                    mask_vtcm_row_stride;  // elements (__fp16) per row in VTCM mask buffer
+    const uint8_t *           tile_cmask;
     struct fastdiv_values     thread_div;
 } fa_softmax_args_t;
+
+static __attribute__((noinline)) HVX_VectorPair fa_softmax_row_pair_s_max_mask(
+        const __fp16 * restrict s_ld_base,
+        const __fp16 * restrict mask_row0,
+        const __fp16 * restrict mask_row1,
+        HVX_Vector * restrict   my_row_buf0,
+        HVX_Vector * restrict   my_row_buf1,
+        uint32_t                r1,
+        size_t                  kv_rows,
+        uint8_t                 cmask) {
+    const HVX_Vector v_neg_inf   = Q6_Vh_vsplat_R(0xfbff);
+    const HVX_Vector v_threshold = Q6_Vh_vsplat_R(0xcc00);
+    const HVX_Vector v_log2e     = hvx_vec_splat_f16(EXP_LOG2E_F);
+    HVX_Vector       v_s_rowmax0 = v_neg_inf;
+    HVX_Vector       v_s_rowmax1 = v_neg_inf;
+    const bool       same_mask   = (mask_row1 == mask_row0);
+
+    for (size_t c = 0; c < kv_rows; c += 64) {
+        const size_t ci = c >> 6;
+        if (((cmask >> (ci * 2u)) & 3u) == 0u) {
+            continue;
+        }
+        const __fp16 *     in_dtile = s_ld_base + ci * HMX_FP16_TILE_N_ELMS * 2;
+        const HVX_Vector * pv_s_in0 = ((const HVX_Vector *) in_dtile) + (r1 >> 1);
+        const HVX_Vector * pv_s_in1 = pv_s_in0 + 16;
+
+        HVX_VectorPair vp_s_drow = Q6_W_vdeal_VVR(*pv_s_in1, *pv_s_in0, -2);
+        HVX_Vector     s0        = Q6_V_lo_W(vp_s_drow);
+        HVX_Vector     s1        = Q6_V_hi_W(vp_s_drow);
+
+        const size_t   ne          = hex_smin(kv_rows - c, 64);
+        HVX_VectorPred q_tail_keep = Q6_Q_vsetq2_R(ne * sizeof(__fp16));
+        HVX_Vector     v_mask0     = *(const HVX_Vector *) (mask_row0 + c);
+        HVX_VectorPred q_keep0     = Q6_Q_and_QQ(Q6_Q_vcmp_gt_VhfVhf(v_mask0, v_threshold), q_tail_keep);
+        HVX_Vector     v_m0_sc     = hvx_vec_mul_f16_f16(v_mask0, v_log2e);
+        s0                         = Q6_V_vmux_QVV(q_keep0, hvx_vec_add_f16_f16(s0, v_m0_sc), v_neg_inf);
+
+        if (same_mask) {
+            s1 = Q6_V_vmux_QVV(q_keep0, hvx_vec_add_f16_f16(s1, v_m0_sc), v_neg_inf);
+        } else if (mask_row1) {
+            HVX_Vector     v_mask1 = *(const HVX_Vector *) (mask_row1 + c);
+            HVX_VectorPred q_keep1 = Q6_Q_and_QQ(Q6_Q_vcmp_gt_VhfVhf(v_mask1, v_threshold), q_tail_keep);
+            HVX_Vector     v_m1_sc = hvx_vec_mul_f16_f16(v_mask1, v_log2e);
+            s1                     = Q6_V_vmux_QVV(q_keep1, hvx_vec_add_f16_f16(s1, v_m1_sc), v_neg_inf);
+        } else {
+            s1 = v_neg_inf;
+        }
+
+        my_row_buf0[ci] = s0;
+        my_row_buf1[ci] = s1;
+
+        v_s_rowmax0 = Q6_Vhf_vmax_VhfVhf(v_s_rowmax0, s0);
+        v_s_rowmax1 = Q6_Vhf_vmax_VhfVhf(v_s_rowmax1, s1);
+    }
+
+    return Q6_W_vcombine_VV(hvx_vec_reduce_max_f16(v_s_rowmax1), hvx_vec_reduce_max_f16(v_s_rowmax0));
+}
+
+static __attribute__((noinline)) HVX_VectorPair fa_softmax_row_pair_exp_sum(
+        const HVX_Vector * restrict my_row_buf0,
+        const HVX_Vector * restrict my_row_buf1,
+        __fp16 * restrict           p_st_base,
+        uint32_t                    r1,
+        size_t                      kv_rows,
+        uint8_t                     cmask,
+        HVX_Vector                  v_dup_m0,
+        HVX_Vector                  v_dup_m1) {
+    HVX_Vector v_p_rowsum0 = Q6_V_vzero();
+    HVX_Vector v_p_rowsum1 = Q6_V_vzero();
+
+    for (size_t c = 0; c < kv_rows; c += 64) {
+        const size_t ci = c >> 6;
+        if (((cmask >> (ci * 2u)) & 3u) == 0u) {
+            continue;
+        }
+        HVX_Vector v_s_minus_m0 = Q6_Vqf16_vsub_VhfVhf(my_row_buf0[ci], v_dup_m0);
+        HVX_Vector v_s_minus_m1 = Q6_Vqf16_vsub_VhfVhf(my_row_buf1[ci], v_dup_m1);
+
+        HVX_Vector v_p_row0_hf  = hvx_vec_exp2_neg_f16(Q6_Vhf_equals_Vqf16(v_s_minus_m0));
+        HVX_Vector v_p_row1_hf  = hvx_vec_exp2_neg_f16(Q6_Vhf_equals_Vqf16(v_s_minus_m1));
+        __fp16 *     out_dtile  = p_st_base + ci * HMX_FP16_TILE_N_ELMS * 2;
+        HVX_Vector * pv_p_out0  = ((HVX_Vector *) out_dtile) + (r1 >> 1);
+        HVX_Vector * pv_p_out1  = pv_p_out0 + 16;
+
+        HVX_VectorPair vp_p_dual = Q6_W_vshuff_VVR(v_p_row1_hf, v_p_row0_hf, -2);
+        *pv_p_out0               = Q6_V_lo_W(vp_p_dual);
+        *pv_p_out1               = Q6_V_hi_W(vp_p_dual);
+
+        HVX_VectorPair vp_p0 = hvx_vec_f16_to_f32_shuff(v_p_row0_hf);
+        HVX_VectorPair vp_p1 = hvx_vec_f16_to_f32_shuff(v_p_row1_hf);
+
+        v_p_rowsum0 = Q6_Vqf32_vadd_Vqf32Vqf32(v_p_rowsum0, Q6_Vqf32_vadd_VsfVsf(Q6_V_lo_W(vp_p0), Q6_V_hi_W(vp_p0)));
+        v_p_rowsum1 = Q6_Vqf32_vadd_Vqf32Vqf32(v_p_rowsum1, Q6_Vqf32_vadd_VsfVsf(Q6_V_lo_W(vp_p1), Q6_V_hi_W(vp_p1)));
+    }
+
+    HVX_Vector rowsum0_sf = hvx_vec_reduce_sum_f32(Q6_Vsf_equals_Vqf32(v_p_rowsum0));
+    HVX_Vector rowsum1_sf = hvx_vec_reduce_sum_f32(Q6_Vsf_equals_Vqf32(v_p_rowsum1));
+    return Q6_W_vcombine_VV(hvx_vec_f32_to_f16(rowsum1_sf, rowsum1_sf),
+                            hvx_vec_f32_to_f16(rowsum0_sf, rowsum0_sf));
+}
+
+static __attribute__((noinline)) void fa_softmax_write_d_identity(
+        __fp16 * restrict d_tiles_out,
+        size_t            t0,
+        size_t            t1,
+        size_t            n_row_tiles) {
+    const HVX_Vector     v_offsets = *(const HVX_Vector *) d_tile_scatter_offsets;
+    const HVX_VectorPred q_32_m    = Q6_Q_vsetq_R(32 * sizeof(__fp16));
+    const HVX_Vector     v_one_f16 = Q6_Vh_vsplat_R(0x3c00);
+    if (t0 < n_row_tiles) {
+        Q6_vscatter_QRMVhV(q_32_m, (size_t) (d_tiles_out + t0 * HMX_FP16_TILE_N_ELMS), HMX_FP16_TILE_SIZE - 1, v_offsets, v_one_f16);
+    }
+    if (t1 < n_row_tiles) {
+        Q6_vscatter_QRMVhV(q_32_m, (size_t) (d_tiles_out + t1 * HMX_FP16_TILE_N_ELMS), HMX_FP16_TILE_SIZE - 1, v_offsets, v_one_f16);
+    }
+}
 
 static inline void fa_softmax_impl(
     const htp_thread_t * th, unsigned int n, unsigned int i, void * data,
@@ -1821,27 +2087,40 @@ static inline void fa_softmax_impl(
     htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_FA_SFM, (uint16_t) (args->q_start * G + vec_start * 64));
 
     // Per-thread row scratch: thread i uses bufs at offset i * 2 * stride
-    const size_t row_buf_stride = factx->row_buf_stride;
-    HVX_Vector * my_row_buf0    = factx->vtcm_row_bufs + i * 2 * row_buf_stride;
-    HVX_Vector * my_row_buf1    = my_row_buf0 + row_buf_stride;
+    const size_t    row_buf_stride = factx->row_buf_stride;
+    HVX_Vector *    my_row_buf0    = factx->vtcm_row_bufs + i * 2 * row_buf_stride;
+    HVX_Vector *    my_row_buf1    = my_row_buf0 + row_buf_stride;
+    const uint8_t * tile_cmask     = args->tile_cmask;
+    const size_t    n_col_tiles    = (kv_rows + 31u) >> 5;
+    const uint8_t   full_mask      = (n_col_tiles < 8u) ? (uint8_t) ((1u << n_col_tiles) - 1u) : 0xFFu;
+    __fp16 * const  d_tiles_out    = factx->vtcm_d_tiles[args->buf_idx];
 
     const HVX_Vector v_neg_inf = Q6_Vh_vsplat_R(0xfbff);
 
     for (size_t r_vec_idx = vec_start; r_vec_idx < vec_end; ++r_vec_idx) {
+        const size_t  t0     = r_vec_idx * 2u;
+        const size_t  t1     = t0 + 1u;
+        const uint8_t cmask0 = (tile_cmask && t0 < args->n_row_tiles) ? (tile_cmask[t0] & full_mask) : full_mask;
+        const uint8_t cmask1 = (tile_cmask && t1 < args->n_row_tiles) ? (tile_cmask[t1] & full_mask) : full_mask;
+
+        if (cmask0 == 0u && cmask1 == 0u) {
+            fa_softmax_write_d_identity(d_tiles_out, t0, t1, args->n_row_tiles);
+            continue;
+        }
+
         HVX_Vector rowmax_acc_v = v_neg_inf;
         HVX_Vector rowsum_acc_v = Q6_V_vzero();
-        HVX_Vector m_prev_v0    = factx->vtcm_m_vec[r_vec_idx * 2 + 0];
-        HVX_Vector m_prev_v1    = factx->vtcm_m_vec[r_vec_idx * 2 + 1];
-
-        HVX_Vector v_slopes = Q6_V_vzero();
-        if (has_alibi) {
-            v_slopes = hvx_vmem(args->slopes + r_vec_idx * 64);
-        }
 
         for (uint32_t r_vec_off = 0; r_vec_off < 64; r_vec_off += 2) {
             uint32_t r = r_vec_idx * 64 + r_vec_off;
             if (r >= hex_align_up(n_rows_g, 2)) {
                 break;
+            }
+
+            const uint8_t cmask = (r_vec_off < 32u) ? cmask0 : cmask1;
+            if (cmask == 0u) {
+                r_vec_off += 30u;
+                continue;
             }
 
             uint32_t r0 = r / HMX_FP16_TILE_N_ROWS;
@@ -1850,182 +2129,169 @@ static inline void fa_softmax_impl(
             const __fp16 * s_ld_base = factx->vtcm_s_tiles[args->buf_idx] + r0 * HMX_FP16_TILE_N_ROWS * Bc;
             __fp16 *       p_st_base = factx->vtcm_p_tiles[args->buf_idx] + r0 * HMX_FP16_TILE_N_ROWS * Bc;
 
-            // Decode 2 rows from S tiles into per-thread row buffers
-            if (has_softcap) {
-                const HVX_Vector v_cap = hvx_vec_splat_f16(factx->logit_softcap);
-                for (size_t c = 0; c < kv_rows; c += 64) {
-                    size_t             ci       = c / 64;
-                    const __fp16 *     in_dtile = s_ld_base + ci * HMX_FP16_TILE_N_ELMS * 2;
-                    const HVX_Vector * pv_s_in0 = ((const HVX_Vector *) in_dtile) + r1 / 2;
-                    const HVX_Vector * pv_s_in1 = pv_s_in0 + 16;
+            HVX_Vector v_s_rowmax0;
+            HVX_Vector v_s_rowmax1;
 
-                    HVX_VectorPair vp_s_drow = Q6_W_vdeal_VVR(*pv_s_in1, *pv_s_in0, -2);
-                    HVX_Vector     v_s_row0  = Q6_V_lo_W(vp_s_drow);
-                    HVX_Vector     v_s_row1  = Q6_V_hi_W(vp_s_drow);
-
-                    HVX_Vector t0   = hvx_vec_tanh_f16(v_s_row0);
-                    my_row_buf0[ci] = hvx_vec_mul_f16_f16(t0, v_cap);
-
-                    HVX_Vector t1   = hvx_vec_tanh_f16(v_s_row1);
-                    my_row_buf1[ci] = hvx_vec_mul_f16_f16(t1, v_cap);
+            if (has_mask && !has_alibi && !has_softcap) {
+                const __fp16 * mask_row0;
+                const __fp16 * mask_row1 = NULL;
+                if (mask_broadcast) {
+                    const size_t qi0 = is_g1 ? r : fastdiv(r, &factx->div_G);
+                    mask_row0 = args->mask_vtcm + qi0 * args->mask_vtcm_row_stride;
+                    if (r + 1 < n_rows_g) {
+                        const size_t qi1 = is_g1 ? (r + 1) : fastdiv(r + 1, &factx->div_G);
+                        mask_row1 = args->mask_vtcm + qi1 * args->mask_vtcm_row_stride;
+                    }
+                } else {
+                    mask_row0 = args->mask_vtcm + r * args->mask_vtcm_row_stride;
+                    if (r + 1 < n_rows_g) {
+                        mask_row1 = args->mask_vtcm + (r + 1) * args->mask_vtcm_row_stride;
+                    }
                 }
+                HVX_VectorPair vp_smax = fa_softmax_row_pair_s_max_mask(
+                    s_ld_base, mask_row0, mask_row1, my_row_buf0, my_row_buf1, r1, kv_rows, cmask);
+                v_s_rowmax0 = Q6_V_lo_W(vp_smax);
+                v_s_rowmax1 = Q6_V_hi_W(vp_smax);
             } else {
-                size_t c = 0;
-                for (; c + 64 < kv_rows; c += 128) {
-                    size_t             ci0       = c / 64;
-                    size_t             ci1       = ci0 + 1;
-                    const __fp16 *     in_dtile0 = s_ld_base + ci0 * HMX_FP16_TILE_N_ELMS * 2;
-                    const __fp16 *     in_dtile1 = s_ld_base + ci1 * HMX_FP16_TILE_N_ELMS * 2;
-                    const HVX_Vector * pv_s_in0_0 = ((const HVX_Vector *) in_dtile0) + r1 / 2;
-                    const HVX_Vector * pv_s_in1_0 = pv_s_in0_0 + 16;
-                    const HVX_Vector * pv_s_in0_1 = ((const HVX_Vector *) in_dtile1) + r1 / 2;
-                    const HVX_Vector * pv_s_in1_1 = pv_s_in0_1 + 16;
+                // Decode 2 rows from S tiles into per-thread row buffers
+                if (has_softcap) {
+                    const HVX_Vector v_cap = hvx_vec_splat_f16(factx->logit_softcap);
+                    for (size_t c = 0; c < kv_rows; c += 64) {
+                        size_t ci = c / 64;
+                        if (((cmask >> (ci * 2u)) & 3u) == 0u) {
+                            continue;
+                        }
+                        const __fp16 *     in_dtile = s_ld_base + ci * HMX_FP16_TILE_N_ELMS * 2;
+                        const HVX_Vector * pv_s_in0 = ((const HVX_Vector *) in_dtile) + r1 / 2;
+                        const HVX_Vector * pv_s_in1 = pv_s_in0 + 16;
 
-                    HVX_VectorPair vp_s_drow0 = Q6_W_vdeal_VVR(*pv_s_in1_0, *pv_s_in0_0, -2);
-                    my_row_buf0[ci0]          = Q6_V_lo_W(vp_s_drow0);
-                    my_row_buf1[ci0]          = Q6_V_hi_W(vp_s_drow0);
+                        HVX_VectorPair vp_s_drow = Q6_W_vdeal_VVR(*pv_s_in1, *pv_s_in0, -2);
+                        HVX_Vector     v_s_row0  = Q6_V_lo_W(vp_s_drow);
+                        HVX_Vector     v_s_row1  = Q6_V_hi_W(vp_s_drow);
 
-                    HVX_VectorPair vp_s_drow1 = Q6_W_vdeal_VVR(*pv_s_in1_1, *pv_s_in0_1, -2);
-                    my_row_buf0[ci1]          = Q6_V_lo_W(vp_s_drow1);
-                    my_row_buf1[ci1]          = Q6_V_hi_W(vp_s_drow1);
+                        HVX_Vector t0   = hvx_vec_tanh_f16(v_s_row0);
+                        my_row_buf0[ci] = hvx_vec_mul_f16_f16(t0, v_cap);
+
+                        HVX_Vector t1   = hvx_vec_tanh_f16(v_s_row1);
+                        my_row_buf1[ci] = hvx_vec_mul_f16_f16(t1, v_cap);
+                    }
+                } else {
+                    for (size_t c = 0; c < kv_rows; c += 64) {
+                        size_t ci = c / 64;
+                        if (((cmask >> (ci * 2u)) & 3u) == 0u) {
+                            continue;
+                        }
+                        const __fp16 *     in_dtile = s_ld_base + ci * HMX_FP16_TILE_N_ELMS * 2;
+                        const HVX_Vector * pv_s_in0 = ((const HVX_Vector *) in_dtile) + r1 / 2;
+                        const HVX_Vector * pv_s_in1 = pv_s_in0 + 16;
+
+                        HVX_VectorPair vp_s_drow = Q6_W_vdeal_VVR(*pv_s_in1, *pv_s_in0, -2);
+                        my_row_buf0[ci]          = Q6_V_lo_W(vp_s_drow);
+                        my_row_buf1[ci]          = Q6_V_hi_W(vp_s_drow);
+                    }
                 }
-                for (; c < kv_rows; c += 64) {
-                    size_t             ci       = c / 64;
-                    const __fp16 *     in_dtile = s_ld_base + ci * HMX_FP16_TILE_N_ELMS * 2;
-                    const HVX_Vector * pv_s_in0 = ((const HVX_Vector *) in_dtile) + r1 / 2;
-                    const HVX_Vector * pv_s_in1 = pv_s_in0 + 16;
 
-                    HVX_VectorPair vp_s_drow = Q6_W_vdeal_VVR(*pv_s_in1, *pv_s_in0, -2);
-                    my_row_buf0[ci]          = Q6_V_lo_W(vp_s_drow);
-                    my_row_buf1[ci]          = Q6_V_hi_W(vp_s_drow);
+                // Apply mask & compute rowmax(S)
+                HVX_Vector v_slope0 = Q6_V_vzero();
+                HVX_Vector v_slope1 = Q6_V_vzero();
+                if (has_alibi) {
+                    const HVX_Vector v_slopes = hvx_vmem(args->slopes + r_vec_idx * 64);
+                    v_slope0 = hvx_vec_repl_f16(Q6_V_vror_VR(v_slopes, r_vec_off * 2));
+                    v_slope1 = (r + 1 < n_rows_g) ? hvx_vec_repl_f16(Q6_V_vror_VR(v_slopes, (r_vec_off + 1) * 2)) : Q6_V_vzero();
                 }
-            }
 
-            // Apply mask & compute rowmax(S)
-            HVX_Vector v_slope0 = Q6_V_vzero();
-            HVX_Vector v_slope1 = Q6_V_vzero();
-            if (has_alibi) {
-                v_slope0 = hvx_vec_repl_f16(Q6_V_vror_VR(v_slopes, r_vec_off * 2));
-                v_slope1 = (r + 1 < n_rows_g) ? hvx_vec_repl_f16(Q6_V_vror_VR(v_slopes, (r_vec_off + 1) * 2)) : Q6_V_vzero();
-            }
+                const HVX_Vector v_threshold = Q6_Vh_vsplat_R(0xcc00);  // fp16 -16.0
 
-            const HVX_Vector v_threshold = Q6_Vh_vsplat_R(0xcc00);  // fp16 -16.0
+                v_s_rowmax0 = v_neg_inf;
+                v_s_rowmax1 = v_neg_inf;
+                if (has_mask) {
+                    for (size_t c = 0; c < kv_rows; c += 64) {
+                        size_t ci = c / 64;
+                        if (((cmask >> (ci * 2u)) & 3u) == 0u) {
+                            continue;
+                        }
+                        const size_t   ne          = hex_smin(kv_rows - c, 64);
+                        HVX_VectorPred q_tail_keep = Q6_Q_vsetq2_R(ne * sizeof(__fp16));
 
-            HVX_Vector v_s_rowmax0 = v_neg_inf;
-            HVX_Vector v_s_rowmax1 = v_neg_inf;
-            if (has_mask) {
-                for (size_t c = 0; c < kv_rows; c += 64) {
-                    size_t         ci          = c / 64;
-                    const size_t   ne          = hex_smin(kv_rows - c, 64);
-                    HVX_VectorPred q_tail_keep = Q6_Q_vsetq2_R(ne * sizeof(__fp16));
+                        HVX_Vector v_mask0, v_mask1;
 
-                    HVX_Vector v_mask0, v_mask1;
-
-                    if (mask_broadcast) {
-                        if (is_g1) {
-                            const size_t qi0 = r + 0;
-                            v_mask0 = *(const HVX_Vector *) (args->mask_vtcm + qi0 * args->mask_vtcm_row_stride + c);
-                            v_mask1 = v_neg_inf;
-                            if (r + 1 < n_rows_g) {
-                                const size_t qi1 = r + 1;
-                                v_mask1 = *(const HVX_Vector *) (args->mask_vtcm + qi1 * args->mask_vtcm_row_stride + c);
-                            }
-                        } else {
-                            const size_t qi0 = fastdiv(r + 0, &factx->div_G);
-                            v_mask0 = *(const HVX_Vector *) (args->mask_vtcm + qi0 * args->mask_vtcm_row_stride + c);
-                            v_mask1 = v_neg_inf;
-                            if (r + 1 < n_rows_g) {
-                                const size_t qi1 = fastdiv(r + 1, &factx->div_G);
-                                if (qi1 == qi0) {
-                                    v_mask1 = v_mask0;
-                                } else {
+                        if (mask_broadcast) {
+                            if (is_g1) {
+                                const size_t qi0 = r + 0;
+                                v_mask0 = *(const HVX_Vector *) (args->mask_vtcm + qi0 * args->mask_vtcm_row_stride + c);
+                                v_mask1 = v_neg_inf;
+                                if (r + 1 < n_rows_g) {
+                                    const size_t qi1 = r + 1;
                                     v_mask1 = *(const HVX_Vector *) (args->mask_vtcm + qi1 * args->mask_vtcm_row_stride + c);
                                 }
+                            } else {
+                                const size_t qi0 = fastdiv(r + 0, &factx->div_G);
+                                v_mask0 = *(const HVX_Vector *) (args->mask_vtcm + qi0 * args->mask_vtcm_row_stride + c);
+                                v_mask1 = v_neg_inf;
+                                if (r + 1 < n_rows_g) {
+                                    const size_t qi1 = fastdiv(r + 1, &factx->div_G);
+                                    if (qi1 == qi0) {
+                                        v_mask1 = v_mask0;
+                                    } else {
+                                        v_mask1 = *(const HVX_Vector *) (args->mask_vtcm + qi1 * args->mask_vtcm_row_stride + c);
+                                    }
+                                }
+                            }
+                        } else {
+                            // Head-dependent mask: pre-interleaved per row r.
+                            const size_t m0 = r + 0;
+                            v_mask0 = *(const HVX_Vector *) (args->mask_vtcm + m0 * args->mask_vtcm_row_stride + c);
+                            v_mask1 = v_neg_inf;
+                            if (r + 1 < n_rows_g) {
+                                const size_t m1 = r + 1;
+                                v_mask1 = *(const HVX_Vector *) (args->mask_vtcm + m1 * args->mask_vtcm_row_stride + c);
                             }
                         }
-                    } else {
-                        // Head-dependent mask: pre-interleaved per row r.
-                        const size_t r0 = r + 0;
-                        v_mask0 = *(const HVX_Vector *) (args->mask_vtcm + r0 * args->mask_vtcm_row_stride + c);
-                        v_mask1 = v_neg_inf;
-                        if (r + 1 < n_rows_g) {
-                            const size_t r1 = r + 1;
-                            v_mask1 = *(const HVX_Vector *) (args->mask_vtcm + r1 * args->mask_vtcm_row_stride + c);
+
+                        HVX_VectorPred q_keep0 = Q6_Q_and_QQ(Q6_Q_vcmp_gt_VhfVhf(v_mask0, v_threshold), q_tail_keep);
+                        HVX_VectorPred q_keep1 = Q6_Q_and_QQ(Q6_Q_vcmp_gt_VhfVhf(v_mask1, v_threshold), q_tail_keep);
+
+                        const HVX_Vector v_log2e = hvx_vec_splat_f16(EXP_LOG2E_F);
+                        HVX_Vector v_mask0_scaled = hvx_vec_mul_f16_f16(v_mask0, v_log2e);
+                        HVX_Vector v_mask1_scaled = hvx_vec_mul_f16_f16(v_mask1, v_log2e);
+
+                        if (has_alibi) {
+                            HVX_Vector v_sm0 = hvx_vec_mul_f16_f16(v_mask0_scaled, v_slope0);
+                            HVX_Vector v_sm1 = hvx_vec_mul_f16_f16(v_mask1_scaled, v_slope1);
+                            my_row_buf0[ci]  = Q6_V_vmux_QVV(q_keep0, hvx_vec_add_f16_f16(my_row_buf0[ci], v_sm0), v_neg_inf);
+                            my_row_buf1[ci]  = Q6_V_vmux_QVV(q_keep1, hvx_vec_add_f16_f16(my_row_buf1[ci], v_sm1), v_neg_inf);
+                        } else {
+                            my_row_buf0[ci] = Q6_V_vmux_QVV(q_keep0, hvx_vec_add_f16_f16(my_row_buf0[ci], v_mask0_scaled), v_neg_inf);
+                            my_row_buf1[ci] = Q6_V_vmux_QVV(q_keep1, hvx_vec_add_f16_f16(my_row_buf1[ci], v_mask1_scaled), v_neg_inf);
                         }
+
+                        v_s_rowmax0 = Q6_Vhf_vmax_VhfVhf(v_s_rowmax0, my_row_buf0[ci]);
+                        v_s_rowmax1 = Q6_Vhf_vmax_VhfVhf(v_s_rowmax1, my_row_buf1[ci]);
                     }
-
-                    // Threshold: mask values below -16.0 are treated as -inf (causal mask).
-                    HVX_VectorPred q_keep0 = Q6_Q_and_QQ(Q6_Q_vcmp_gt_VhfVhf(v_mask0, v_threshold), q_tail_keep);
-                    HVX_VectorPred q_keep1 = Q6_Q_and_QQ(Q6_Q_vcmp_gt_VhfVhf(v_mask1, v_threshold), q_tail_keep);
-
-                    // Scale mask values by log2(e) for base-2 calculations
-                    const HVX_Vector v_log2e = hvx_vec_splat_f16(EXP_LOG2E_F);
-                    HVX_Vector v_mask0_scaled = hvx_vec_mul_f16_f16(v_mask0, v_log2e);
-                    HVX_Vector v_mask1_scaled = hvx_vec_mul_f16_f16(v_mask1, v_log2e);
-
-                    if (has_alibi) {
-                        HVX_Vector v_sm0 = hvx_vec_mul_f16_f16(v_mask0_scaled, v_slope0);
-                        HVX_Vector v_sm1 = hvx_vec_mul_f16_f16(v_mask1_scaled, v_slope1);
-                        my_row_buf0[ci]  = Q6_V_vmux_QVV(q_keep0, hvx_vec_add_f16_f16(my_row_buf0[ci], v_sm0), v_neg_inf);
-                        my_row_buf1[ci]  = Q6_V_vmux_QVV(q_keep1, hvx_vec_add_f16_f16(my_row_buf1[ci], v_sm1), v_neg_inf);
-                    } else {
-                        my_row_buf0[ci] = Q6_V_vmux_QVV(q_keep0, hvx_vec_add_f16_f16(my_row_buf0[ci], v_mask0_scaled), v_neg_inf);
-                        my_row_buf1[ci] = Q6_V_vmux_QVV(q_keep1, hvx_vec_add_f16_f16(my_row_buf1[ci], v_mask1_scaled), v_neg_inf);
+                } else {
+                    for (size_t c = 0; c < kv_rows; c += 64) {
+                        size_t         ci          = c / 64;
+                        const size_t   ne          = hex_smin(kv_rows - c, 64);
+                        HVX_VectorPred q_tail_keep = Q6_Q_vsetq2_R(ne * sizeof(__fp16));
+                        if (ne < 64) {
+                            my_row_buf0[ci] = Q6_V_vmux_QVV(q_tail_keep, my_row_buf0[ci], v_neg_inf);
+                            my_row_buf1[ci] = Q6_V_vmux_QVV(q_tail_keep, my_row_buf1[ci], v_neg_inf);
+                        }
+                        v_s_rowmax0 = Q6_Vhf_vmax_VhfVhf(v_s_rowmax0, my_row_buf0[ci]);
+                        v_s_rowmax1 = Q6_Vhf_vmax_VhfVhf(v_s_rowmax1, my_row_buf1[ci]);
                     }
+                }
 
-                    v_s_rowmax0 = Q6_Vhf_vmax_VhfVhf(v_s_rowmax0, my_row_buf0[ci]);
-                    v_s_rowmax1 = Q6_Vhf_vmax_VhfVhf(v_s_rowmax1, my_row_buf1[ci]);
-                }
-            } else {
-                size_t c = 0;
-                for (; c + 128 <= kv_rows; c += 128) {
-                    size_t ci0 = c / 64;
-                    size_t ci1 = ci0 + 1;
-                    v_s_rowmax0 = Q6_Vhf_vmax_VhfVhf(v_s_rowmax0, my_row_buf0[ci0]);
-                    v_s_rowmax1 = Q6_Vhf_vmax_VhfVhf(v_s_rowmax1, my_row_buf1[ci0]);
-                    v_s_rowmax0 = Q6_Vhf_vmax_VhfVhf(v_s_rowmax0, my_row_buf0[ci1]);
-                    v_s_rowmax1 = Q6_Vhf_vmax_VhfVhf(v_s_rowmax1, my_row_buf1[ci1]);
-                }
-                for (; c < kv_rows; c += 64) {
-                    size_t         ci          = c / 64;
-                    const size_t   ne          = hex_smin(kv_rows - c, 64);
-                    HVX_VectorPred q_tail_keep = Q6_Q_vsetq2_R(ne * sizeof(__fp16));
-                    if (ne < 64) {
-                        my_row_buf0[ci] = Q6_V_vmux_QVV(q_tail_keep, my_row_buf0[ci], v_neg_inf);
-                        my_row_buf1[ci] = Q6_V_vmux_QVV(q_tail_keep, my_row_buf1[ci], v_neg_inf);
-                    }
-                    v_s_rowmax0 = Q6_Vhf_vmax_VhfVhf(v_s_rowmax0, my_row_buf0[ci]);
-                    v_s_rowmax1 = Q6_Vhf_vmax_VhfVhf(v_s_rowmax1, my_row_buf1[ci]);
-                }
+                v_s_rowmax0 = hvx_vec_reduce_max_f16(v_s_rowmax0);
+                v_s_rowmax1 = hvx_vec_reduce_max_f16(v_s_rowmax1);
             }
 
-            v_s_rowmax0 = hvx_vec_reduce_max_f16(v_s_rowmax0);
-            v_s_rowmax1 = hvx_vec_reduce_max_f16(v_s_rowmax1);
-
-            // Splat m_prev[r], m_prev[r+1] from the float per-row accumulators and convert to fp16 vectors
-            HVX_Vector v_m_prev0, v_m_prev1;
-            if (r_vec_off < 32) {
-                HVX_Vector v0 = hvx_vec_repl_f32(Q6_V_vror_VR(m_prev_v0, r_vec_off * 4));
-                v_m_prev0 = hvx_vec_f32_to_f16(v0, v0);
-                if (r + 1 < n_rows_g) {
-                    HVX_Vector v1 = hvx_vec_repl_f32(Q6_V_vror_VR(m_prev_v0, (r_vec_off + 1) * 4));
-                    v_m_prev1 = hvx_vec_f32_to_f16(v1, v1);
-                } else {
-                    v_m_prev1 = Q6_V_vzero();
-                }
-            } else {
-                HVX_Vector v0 = hvx_vec_repl_f32(Q6_V_vror_VR(m_prev_v1, (r_vec_off - 32) * 4));
-                v_m_prev0 = hvx_vec_f32_to_f16(v0, v0);
-                if (r + 1 < n_rows_g) {
-                    HVX_Vector v1 = hvx_vec_repl_f32(Q6_V_vror_VR(m_prev_v1, (r_vec_off + 1 - 32) * 4));
-                    v_m_prev1 = hvx_vec_f32_to_f16(v1, v1);
-                } else {
-                    v_m_prev1 = Q6_V_vzero();
-                }
-            }
-
-            HVX_Vector v_dup_m0 = Q6_Vhf_vmax_VhfVhf(v_m_prev0, v_s_rowmax0);
-            HVX_Vector v_dup_m1 = Q6_Vhf_vmax_VhfVhf(v_m_prev1, v_s_rowmax1);
+            HVX_Vector m_prev_src = factx->vtcm_m_vec[r_vec_idx * 2 + (r_vec_off >> 5)];
+            uint32_t   m_lane     = r_vec_off & 31u;
+            HVX_Vector v0         = hvx_vec_repl_f32(Q6_V_vror_VR(m_prev_src, m_lane * 4));
+            HVX_Vector v1         = hvx_vec_repl_f32(Q6_V_vror_VR(m_prev_src, (m_lane + 1) * 4));
+            HVX_Vector v_dup_m0   = Q6_Vhf_vmax_VhfVhf(hvx_vec_f32_to_f16(v0, v0), v_s_rowmax0);
+            HVX_Vector v_dup_m1   = (r + 1 < n_rows_g) ? Q6_Vhf_vmax_VhfVhf(hvx_vec_f32_to_f16(v1, v1), v_s_rowmax1) : Q6_V_vzero();
 
             // Insert row r, r+1 rowmax into rowmax_acc_v
             {
@@ -2038,88 +2304,21 @@ static inline void fa_softmax_impl(
                 rowmax_acc_v           = Q6_V_vmux_QVV(p_lane1, v_dup_m1, rowmax_acc_v);
             }
 
-            // Compute P = exp(S - m_new)
-            const HVX_Vector v_zero      = Q6_V_vzero();
-            HVX_Vector       v_p_rowsum0 = v_zero;
-            HVX_Vector       v_p_rowsum1 = v_zero;
-
-            size_t c = 0;
-            for (; c + 64 < kv_rows; c += 128) {
-                size_t     ci0          = c / 64;
-                size_t     ci1          = ci0 + 1;
-
-                HVX_Vector v_s_minus_m0_0 = Q6_Vqf16_vsub_VhfVhf(my_row_buf0[ci0], v_dup_m0);
-                HVX_Vector v_s_minus_m1_0 = Q6_Vqf16_vsub_VhfVhf(my_row_buf1[ci0], v_dup_m1);
-                HVX_Vector v_s_minus_m0_1 = Q6_Vqf16_vsub_VhfVhf(my_row_buf0[ci1], v_dup_m0);
-                HVX_Vector v_s_minus_m1_1 = Q6_Vqf16_vsub_VhfVhf(my_row_buf1[ci1], v_dup_m1);
-
-                HVX_Vector v_p_row0_hf_0  = hvx_vec_exp2_neg_f16(Q6_Vhf_equals_Vqf16(v_s_minus_m0_0));
-                HVX_Vector v_p_row1_hf_0  = hvx_vec_exp2_neg_f16(Q6_Vhf_equals_Vqf16(v_s_minus_m1_0));
-                HVX_Vector v_p_row0_hf_1  = hvx_vec_exp2_neg_f16(Q6_Vhf_equals_Vqf16(v_s_minus_m0_1));
-                HVX_Vector v_p_row1_hf_1  = hvx_vec_exp2_neg_f16(Q6_Vhf_equals_Vqf16(v_s_minus_m1_1));
-
-                __fp16 *     out_dtile0  = p_st_base + ci0 * HMX_FP16_TILE_N_ELMS * 2;
-                __fp16 *     out_dtile1  = p_st_base + ci1 * HMX_FP16_TILE_N_ELMS * 2;
-                HVX_Vector * pv_p_out0_0  = ((HVX_Vector *) out_dtile0) + r1 / 2;
-                HVX_Vector * pv_p_out1_0  = pv_p_out0_0 + 16;
-                HVX_Vector * pv_p_out0_1  = ((HVX_Vector *) out_dtile1) + r1 / 2;
-                HVX_Vector * pv_p_out1_1  = pv_p_out0_1 + 16;
-
-                HVX_VectorPair vp_p_dual0 = Q6_W_vshuff_VVR(v_p_row1_hf_0, v_p_row0_hf_0, -2);
-                *pv_p_out0_0               = Q6_V_lo_W(vp_p_dual0);
-                *pv_p_out1_0               = Q6_V_hi_W(vp_p_dual0);
-
-                HVX_VectorPair vp_p_dual1 = Q6_W_vshuff_VVR(v_p_row1_hf_1, v_p_row0_hf_1, -2);
-                *pv_p_out0_1               = Q6_V_lo_W(vp_p_dual1);
-                *pv_p_out1_1               = Q6_V_hi_W(vp_p_dual1);
-
-                HVX_VectorPair vp_p0_0 = hvx_vec_f16_to_f32_shuff(v_p_row0_hf_0);
-                HVX_VectorPair vp_p1_0 = hvx_vec_f16_to_f32_shuff(v_p_row1_hf_0);
-                HVX_VectorPair vp_p0_1 = hvx_vec_f16_to_f32_shuff(v_p_row0_hf_1);
-                HVX_VectorPair vp_p1_1 = hvx_vec_f16_to_f32_shuff(v_p_row1_hf_1);
-
-                v_p_rowsum0 = Q6_Vqf32_vadd_Vqf32Vqf32(v_p_rowsum0, Q6_Vqf32_vadd_VsfVsf(Q6_V_lo_W(vp_p0_0), Q6_V_hi_W(vp_p0_0)));
-                v_p_rowsum0 = Q6_Vqf32_vadd_Vqf32Vqf32(v_p_rowsum0, Q6_Vqf32_vadd_VsfVsf(Q6_V_lo_W(vp_p0_1), Q6_V_hi_W(vp_p0_1)));
-                v_p_rowsum1 = Q6_Vqf32_vadd_Vqf32Vqf32(v_p_rowsum1, Q6_Vqf32_vadd_VsfVsf(Q6_V_lo_W(vp_p1_0), Q6_V_hi_W(vp_p1_0)));
-                v_p_rowsum1 = Q6_Vqf32_vadd_Vqf32Vqf32(v_p_rowsum1, Q6_Vqf32_vadd_VsfVsf(Q6_V_lo_W(vp_p1_1), Q6_V_hi_W(vp_p1_1)));
-            }
-            for (size_t c_rem = c; c_rem < kv_rows; c_rem += 64) {
-                size_t     ci           = c_rem / 64;
-                HVX_Vector v_s_minus_m0 = Q6_Vqf16_vsub_VhfVhf(my_row_buf0[ci], v_dup_m0);
-                HVX_Vector v_s_minus_m1 = Q6_Vqf16_vsub_VhfVhf(my_row_buf1[ci], v_dup_m1);
-
-                HVX_Vector v_p_row0_hf  = hvx_vec_exp2_neg_f16(Q6_Vhf_equals_Vqf16(v_s_minus_m0));
-                HVX_Vector v_p_row1_hf  = hvx_vec_exp2_neg_f16(Q6_Vhf_equals_Vqf16(v_s_minus_m1));
-                __fp16 *     out_dtile  = p_st_base + ci * HMX_FP16_TILE_N_ELMS * 2;
-                HVX_Vector * pv_p_out0  = ((HVX_Vector *) out_dtile) + r1 / 2;
-                HVX_Vector * pv_p_out1  = pv_p_out0 + 16;
-
-                HVX_VectorPair vp_p_dual = Q6_W_vshuff_VVR(v_p_row1_hf, v_p_row0_hf, -2);
-                *pv_p_out0               = Q6_V_lo_W(vp_p_dual);
-                *pv_p_out1               = Q6_V_hi_W(vp_p_dual);
-
-                HVX_VectorPair vp_p0 = hvx_vec_f16_to_f32_shuff(v_p_row0_hf);
-                HVX_VectorPair vp_p1 = hvx_vec_f16_to_f32_shuff(v_p_row1_hf);
-
-                v_p_rowsum0 = Q6_Vqf32_vadd_Vqf32Vqf32(v_p_rowsum0, Q6_Vqf32_vadd_VsfVsf(Q6_V_lo_W(vp_p0), Q6_V_hi_W(vp_p0)));
-                v_p_rowsum1 = Q6_Vqf32_vadd_Vqf32Vqf32(v_p_rowsum1, Q6_Vqf32_vadd_VsfVsf(Q6_V_lo_W(vp_p1), Q6_V_hi_W(vp_p1)));
-            }
-
-            HVX_Vector rowsum0_sf = hvx_vec_reduce_sum_f32(Q6_Vsf_equals_Vqf32(v_p_rowsum0));
-            HVX_Vector rowsum1_sf = hvx_vec_reduce_sum_f32(Q6_Vsf_equals_Vqf32(v_p_rowsum1));
+            HVX_VectorPair vp_rsum = fa_softmax_row_pair_exp_sum(
+                my_row_buf0, my_row_buf1, p_st_base, r1, kv_rows, cmask, v_dup_m0, v_dup_m1);
             {
-                HVX_Vector rv0_v = hvx_vec_f32_to_f16(rowsum0_sf, rowsum0_sf);
-                HVX_Vector rv1_v = hvx_vec_f32_to_f16(rowsum1_sf, rowsum1_sf);
-
                 HVX_VectorPred p_start = Q6_Q_vsetq_R(r_vec_off * 2);
                 HVX_VectorPred p_mid   = Q6_Q_vsetq_R((r_vec_off + 1) * 2);
                 HVX_VectorPred p_end   = Q6_Q_vsetq2_R((r_vec_off + 2) * 2);
                 HVX_VectorPred p_lane0 = Q6_Q_and_QQn(p_mid, p_start);
                 HVX_VectorPred p_lane1 = Q6_Q_and_QQn(p_end, p_mid);
-                rowsum_acc_v           = Q6_V_vmux_QVV(p_lane0, rv0_v, rowsum_acc_v);
-                rowsum_acc_v           = Q6_V_vmux_QVV(p_lane1, rv1_v, rowsum_acc_v);
+                rowsum_acc_v           = Q6_V_vmux_QVV(p_lane0, Q6_V_lo_W(vp_rsum), rowsum_acc_v);
+                rowsum_acc_v           = Q6_V_vmux_QVV(p_lane1, Q6_V_hi_W(vp_rsum), rowsum_acc_v);
             }
         }
+
+        HVX_Vector m_prev_v0 = factx->vtcm_m_vec[t0];
+        HVX_Vector m_prev_v1 = factx->vtcm_m_vec[t1];
 
         // Inline fa_ml_update_and_build_d for this vector (lock-free and in parallel)
         HVX_VectorPair rowmax_acc_pair    = hvx_vec_f16_to_f32(rowmax_acc_v);
@@ -2143,31 +2342,27 @@ static inline void fa_softmax_impl(
         HVX_Vector     v_rowsum_acc_f32_0 = Q6_V_lo_W(rowsum_acc_pair);
         HVX_Vector     v_rowsum_acc_f32_1 = Q6_V_hi_W(rowsum_acc_pair);
 
-        HVX_Vector l_prev_v0 = factx->vtcm_l_vec[r_vec_idx * 2 + 0];
-        HVX_Vector l_prev_v1 = factx->vtcm_l_vec[r_vec_idx * 2 + 1];
+        HVX_Vector l_prev_v0 = factx->vtcm_l_vec[t0];
+        HVX_Vector l_prev_v1 = factx->vtcm_l_vec[t1];
         HVX_Vector v_l_curr0 = HVX_OP_ADD_F32(HVX_OP_MUL_F32(l_prev_v0, exp_m_diff0), v_rowsum_acc_f32_0);
         HVX_Vector v_l_curr1 = HVX_OP_ADD_F32(HVX_OP_MUL_F32(l_prev_v1, exp_m_diff1), v_rowsum_acc_f32_1);
 
-        factx->vtcm_m_vec[r_vec_idx * 2 + 0] = v_m_curr0;
-        factx->vtcm_m_vec[r_vec_idx * 2 + 1] = v_m_curr1;
-        factx->vtcm_l_vec[r_vec_idx * 2 + 0] = v_l_curr0;
-        factx->vtcm_l_vec[r_vec_idx * 2 + 1] = v_l_curr1;
+        factx->vtcm_m_vec[t0] = v_m_curr0;
+        factx->vtcm_m_vec[t1] = v_m_curr1;
+        factx->vtcm_l_vec[t0] = v_l_curr0;
+        factx->vtcm_l_vec[t1] = v_l_curr1;
 
         // Build diagonal tile D = diag(exp(m_diff))
-        const HVX_Vector     v_offsets = *(const HVX_Vector *) d_tile_scatter_offsets;
-        const HVX_VectorPred q_32_mask = Q6_Q_vsetq_R(32 * sizeof(__fp16));
+        const HVX_Vector     v_offsets    = *(const HVX_Vector *) d_tile_scatter_offsets;
+        const HVX_VectorPred q_32_mask    = Q6_Q_vsetq_R(32 * sizeof(__fp16));
         HVX_Vector           v_exp_m_diff = exp_m_diff_f16;
 
-        __fp16 * const d_tiles_out = factx->vtcm_d_tiles[args->buf_idx];
-
-        size_t t0 = r_vec_idx * 2;
         if (t0 < args->n_row_tiles) {
             const HVX_Vector v_content = v_exp_m_diff;
             __fp16 *         out_base  = d_tiles_out + t0 * HMX_FP16_TILE_N_ELMS;
             Q6_vscatter_QRMVhV(q_32_mask, (size_t) out_base, HMX_FP16_TILE_SIZE - 1, v_offsets, v_content);
         }
 
-        size_t t1 = r_vec_idx * 2 + 1;
         if (t1 < args->n_row_tiles) {
             const HVX_Vector v_content = Q6_V_vror_VR(v_exp_m_diff, 64);
             __fp16 *         out_base  = d_tiles_out + t1 * HMX_FP16_TILE_N_ELMS;
@@ -3061,14 +3256,15 @@ static void fa_phase_w8a8_o_store(struct hmx_fa_context *   factx,
 // ============================================================================
 
 typedef struct {
-    const __fp16 * q_tiles;
-    const __fp16 * k_tiles;
-    __fp16 *       s_tiles;
-    size_t         n_row_tiles;
-    size_t         n_col_tiles;
-    size_t         n_dot_tiles;  // DK / 32
-    size_t         n_tiles_per_bc;
-    uint8_t *      hmx_scales;
+    const __fp16 *  q_tiles;
+    const __fp16 *  k_tiles;
+    __fp16 *        s_tiles;
+    const uint8_t * tile_cmask;
+    size_t          n_row_tiles;
+    size_t          n_col_tiles;
+    size_t          n_dot_tiles;  // DK / 32
+    size_t          n_tiles_per_bc;
+    uint8_t *       hmx_scales;
 } hmx_fa_qk_job_t;
 
 static void hmx_fa_qk_dot_worker(const htp_thread_t * th, void * data) {
@@ -3080,37 +3276,54 @@ static void hmx_fa_qk_dot_worker(const htp_thread_t * th, void * data) {
     const __fp16 * restrict q_tiles  = job->q_tiles;
     const __fp16 * restrict k_tiles  = job->k_tiles;
     __fp16 * restrict s_tiles        = job->s_tiles;
+    const uint8_t *   tile_cmask     = job->tile_cmask;
     __builtin_assume(n_row_tiles > 0);
     __builtin_assume(n_col_tiles > 0);
     __builtin_assume(n_dot_tiles > 0);
 
     asm volatile(HMX_SET_BIAS("%0") :: "r"((unsigned int)job->hmx_scales));
-    const size_t dot_stride = n_dot_tiles * HMX_FP16_TILE_N_ELMS;
+    const size_t  dot_stride = n_dot_tiles * HMX_FP16_TILE_N_ELMS;
+    const uint8_t full_mask  = (n_col_tiles < 8u) ? (uint8_t) ((1u << n_col_tiles) - 1u) : 0xFFu;
     for (size_t r = 0; r < n_row_tiles; ++r) {
+        const uint8_t cmask = tile_cmask ? (tile_cmask[r] & full_mask) : full_mask;
+        if (cmask == 0u) {
+            continue;
+        }
         const __fp16 * row_tiles = q_tiles + r * dot_stride;
         const __fp16 * col_tiles = k_tiles;
         __fp16 *       out_tile  = s_tiles + r * n_tiles_per_bc * HMX_FP16_TILE_N_ELMS;
 
-        for (size_t c = 0; c < n_col_tiles; ++c) {
-            hmx_fa_qk_dot_tile(row_tiles, col_tiles, out_tile, n_dot_tiles);
-            col_tiles += dot_stride;
-            out_tile  += HMX_FP16_TILE_N_ELMS;
+        if (cmask == full_mask) {
+            for (size_t c = 0; c < n_col_tiles; ++c) {
+                hmx_fa_qk_dot_tile(row_tiles, col_tiles, out_tile, n_dot_tiles);
+                col_tiles += dot_stride;
+                out_tile  += HMX_FP16_TILE_N_ELMS;
+            }
+        } else {
+            for (size_t c = 0; c < n_col_tiles; ++c) {
+                if (cmask & (1u << c)) {
+                    hmx_fa_qk_dot_tile(row_tiles, col_tiles, out_tile, n_dot_tiles);
+                }
+                col_tiles += dot_stride;
+                out_tile  += HMX_FP16_TILE_N_ELMS;
+            }
         }
     }
 }
 
 typedef struct {
-    __fp16 *       o_curr;
-    const __fp16 * o_prev;
-    const __fp16 * p_tiles;
-    const __fp16 * v_tiles;
-    const __fp16 * d_tiles;
-    uint8_t *      hmx_scales;
-    size_t         n_row_tiles;
-    size_t         n_col_tiles;
-    size_t         n_row_tiles_g_br;
-    size_t         n_tiles_per_bc;
-    size_t         DV;
+    __fp16 *        o_curr;
+    const __fp16 *  o_prev;
+    const __fp16 *  p_tiles;
+    const __fp16 *  v_tiles;
+    const __fp16 *  d_tiles;
+    uint8_t *       hmx_scales;
+    const uint8_t * tile_cmask;
+    size_t          n_row_tiles;
+    size_t          n_col_tiles;
+    size_t          n_row_tiles_g_br;
+    size_t          n_tiles_per_bc;
+    size_t          DV;
 } hmx_fa_o_update_job_t;
 
 static void hmx_fa_o_update_worker(const htp_thread_t * th, void * data) {
@@ -3125,25 +3338,43 @@ static void hmx_fa_o_update_worker(const htp_thread_t * th, void * data) {
     const __fp16 * restrict v_tiles          = job->v_tiles;
     const __fp16 * restrict o_prev           = job->o_prev;
     __fp16 * restrict o_curr                 = job->o_curr;
+    const uint8_t *         tile_cmask       = job->tile_cmask;
     __builtin_assume(n_row_tiles > 0);
     __builtin_assume(n_col_tiles > 0);
     __builtin_assume(DV_tiles > 0);
 
     asm volatile(HMX_SET_BIAS("%0") :: "r"((unsigned int)job->hmx_scales));
-    const size_t o_stride = n_row_tiles_g_br * HMX_FP16_TILE_N_ELMS;
-    const size_t v_stride = n_tiles_per_bc * HMX_FP16_TILE_N_ELMS;
+    const size_t  o_stride  = n_row_tiles_g_br * HMX_FP16_TILE_N_ELMS;
+    const size_t  v_stride  = n_tiles_per_bc * HMX_FP16_TILE_N_ELMS;
+    const uint8_t full_mask = (n_col_tiles < 8u) ? (uint8_t) ((1u << n_col_tiles) - 1u) : 0xFFu;
     for (size_t r = 0; r < n_row_tiles; ++r) {
+        const uint8_t  cmask      = tile_cmask ? (tile_cmask[r] & full_mask) : full_mask;
         const __fp16 * d_diag     = d_tiles + r * HMX_FP16_TILE_N_ELMS;
         const __fp16 * p_tile_in  = p_tiles + (r * n_tiles_per_bc) * HMX_FP16_TILE_N_ELMS;
         const __fp16 * o_rc       = o_prev + r * HMX_FP16_TILE_N_ELMS;
         const __fp16 * v_tile_in  = v_tiles;
         __fp16       * o_tile_out = o_curr + r * HMX_FP16_TILE_N_ELMS;
 
-        for (size_t c = 0; c < DV_tiles; ++c) {
-            hmx_fa_o_update_tile(d_diag, o_rc, p_tile_in, v_tile_in, o_tile_out, n_col_tiles);
-            o_rc       += o_stride;
-            v_tile_in  += v_stride;
-            o_tile_out += o_stride;
+        if (cmask == full_mask) {
+            for (size_t c = 0; c < DV_tiles; ++c) {
+                hmx_fa_o_update_tile(d_diag, o_rc, p_tile_in, v_tile_in, o_tile_out, n_col_tiles);
+                o_rc       += o_stride;
+                v_tile_in  += v_stride;
+                o_tile_out += o_stride;
+            }
+        } else if (cmask == 0u) {
+            for (size_t c = 0; c < DV_tiles; ++c) {
+                hmx_fa_o_norm_tile(d_diag, o_rc, o_tile_out);
+                o_rc       += o_stride;
+                o_tile_out += o_stride;
+            }
+        } else {
+            for (size_t c = 0; c < DV_tiles; ++c) {
+                hmx_fa_o_update_tile_masked(d_diag, o_rc, p_tile_in, v_tile_in, o_tile_out, n_col_tiles, cmask);
+                o_rc       += o_stride;
+                v_tile_in  += v_stride;
+                o_tile_out += o_stride;
+            }
         }
     }
 }
@@ -3532,6 +3763,7 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
     factx.o_tile_bytes        = L.o_tile_bytes;
     factx.col_vec_bytes       = L.col_vec_bytes;
     factx.d_tile_bytes        = L.d_tile_bytes;
+    factx.group_b_bytes       = L.group_b_bytes;
     factx.o_f32_bytes         = L.o_f32_bytes;
     factx.vtcm_slopes         = VTCM_LAYOUT_PTR(__fp16, base, L.off_slopes);
     factx.vtcm_sinks          = VTCM_LAYOUT_PTR_OPTIONAL(float, base, L.off_sinks, factx.sinks != NULL);
@@ -3621,13 +3853,16 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
             const size_t   n_row_tiles    = g_br_actual / HMX_FP16_TILE_N_ROWS;
             const uint32_t n_row_tiles_64 = (uint32_t) hmx_ceil_div(n_rows_g, HMX_W8A8_ACT_TILE_N_ROWS);
 
-            uint16_t * active_blocks = ddr->active_blocks;
-            uint32_t n_active_blocks = factx.n_kv_blocks;
-            if (mask && factx.mask_broadcast && factx.n_kv_blocks > 1) {
-                const size_t scratch_bytes = factx.k_tile_bytes * (factx.pipeline ? 2 : 1);
+            uint16_t * active_blocks  = ddr->active_blocks;
+            uint32_t   n_active_blocks = factx.n_kv_blocks;
+            const bool use_tile_cmask = (mask != NULL && factx.mask_broadcast && !factx.is_w8a8 &&
+                                         Bc <= 256u && n_row_tiles <= FA_MAX_ROW_TILES &&
+                                         factx.n_kv_blocks <= FA_MAX_KV_BLOCKS);
+            if (mask && factx.mask_broadcast && (use_tile_cmask || factx.n_kv_blocks > 1u)) {
                 n_active_blocks = fa_scan_active_blocks(
-                    dma_q, mask, q_start, n_rows_q, 0, im3, nek1, Bc,
-                    factx.n_kv_blocks, factx.vtcm_k_tiles[0], scratch_bytes, active_blocks);
+                    dma_q, mask, q_start, n_rows_q, G, (uint32_t) n_row_tiles, 0, im3, nek1, Bc,
+                    factx.n_kv_blocks, factx.vtcm_k_tiles[0], factx.group_b_bytes, active_blocks,
+                    use_tile_cmask ? ddr->tile_mask : NULL);
             } else {
                 #pragma clang loop vectorize(disable)
                 for (uint32_t b = 0; b < factx.n_kv_blocks; ++b) {
@@ -3722,6 +3957,7 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
                         qk_job[0].q_tiles        = factx.vtcm_q_tiles;
                         qk_job[0].k_tiles        = factx.vtcm_k_tiles[0];
                         qk_job[0].s_tiles        = factx.vtcm_s_tiles[0];
+                        qk_job[0].tile_cmask     = use_tile_cmask ? ddr->tile_mask[b0] : NULL;
                         qk_job[0].n_row_tiles    = n_row_tiles;
                         qk_job[0].n_col_tiles    = hmx_ceil_div(b0_rows, HMX_FP16_TILE_N_COLS);
                         qk_job[0].n_dot_tiles    = DK_pad / 32;
@@ -3774,6 +4010,7 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
                                 ou_job[prev_buf].v_tiles          = factx.vtcm_v_tiles[prev_buf];
                                 ou_job[prev_buf].d_tiles          = factx.vtcm_d_tiles[prev_buf];
                                 ou_job[prev_buf].hmx_scales       = factx.vtcm_hmx_scales_id;
+                                ou_job[prev_buf].tile_cmask       = use_tile_cmask ? ddr->tile_mask[prev_blk] : NULL;
                                 ou_job[prev_buf].n_row_tiles      = n_row_tiles;
                                 ou_job[prev_buf].n_col_tiles      = prev_ct;
                                 ou_job[prev_buf].n_row_tiles_g_br = n_row_tiles_g_br;
@@ -3806,6 +4043,7 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
                                 qk_job[next_buf].q_tiles        = factx.vtcm_q_tiles;
                                 qk_job[next_buf].k_tiles        = factx.vtcm_k_tiles[next_buf];
                                 qk_job[next_buf].s_tiles        = factx.vtcm_s_tiles[next_buf];
+                                qk_job[next_buf].tile_cmask     = use_tile_cmask ? ddr->tile_mask[next_blk] : NULL;
                                 qk_job[next_buf].n_row_tiles    = n_row_tiles;
                                 qk_job[next_buf].n_col_tiles    = hmx_ceil_div(next_rows, HMX_FP16_TILE_N_COLS);
                                 qk_job[next_buf].n_dot_tiles    = DK_pad / 32;
@@ -3839,6 +4077,7 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
                         sargs.mask                 = mask;
                         sargs.mask_vtcm            = current_mask_vtcm;
                         sargs.mask_vtcm_row_stride = factx.mask_buf_row_stride;
+                        sargs.tile_cmask           = use_tile_cmask ? ddr->tile_mask[kv_blk] : NULL;
                         sargs.slopes               = factx.vtcm_slopes;
 
                         // Run Softmax on HVX (blocking call)
@@ -3886,6 +4125,7 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
                             ou_job[0].v_tiles          = factx.vtcm_v_tiles[last_buf];
                             ou_job[0].d_tiles          = factx.vtcm_d_tiles[last_buf];
                             ou_job[0].hmx_scales       = factx.vtcm_hmx_scales_id;
+                            ou_job[0].tile_cmask       = use_tile_cmask ? ddr->tile_mask[last_blk] : NULL;
                             ou_job[0].n_row_tiles      = n_row_tiles;
                             ou_job[0].n_col_tiles      = last_cols;
                             ou_job[0].n_row_tiles_g_br = n_row_tiles_g_br;
@@ -3950,6 +4190,7 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
                             qk_job.q_tiles        = factx.vtcm_q_tiles;
                             qk_job.k_tiles        = factx.vtcm_k_tiles[0];
                             qk_job.s_tiles        = factx.vtcm_s_tiles[0];
+                            qk_job.tile_cmask     = use_tile_cmask ? ddr->tile_mask[kv_blk] : NULL;
                             qk_job.n_row_tiles    = n_row_tiles;
                             qk_job.n_col_tiles    = n_col_tiles;
                             qk_job.n_dot_tiles    = (size_t) (DK_pad / 32);
@@ -3994,6 +4235,7 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
                         sargs.mask                 = mask;
                         sargs.mask_vtcm            = current_mask_vtcm;
                         sargs.mask_vtcm_row_stride = factx.mask_buf_row_stride;
+                        sargs.tile_cmask           = use_tile_cmask ? ddr->tile_mask[kv_blk] : NULL;
                         sargs.slopes               = factx.vtcm_slopes;
                         fa_phase_softmax_and_build_d(&factx, &sargs, n_row_tiles, n_row_tiles_g_br);
 
@@ -4016,6 +4258,7 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
                             ou_job.v_tiles          = factx.vtcm_v_tiles[0];
                             ou_job.d_tiles          = factx.vtcm_d_tiles[0];
                             ou_job.hmx_scales       = factx.vtcm_hmx_scales_id;
+                            ou_job.tile_cmask       = use_tile_cmask ? ddr->tile_mask[kv_blk] : NULL;
                             ou_job.n_row_tiles      = n_row_tiles;
                             ou_job.n_col_tiles      = n_col_tiles;
                             ou_job.n_row_tiles_g_br = n_row_tiles_g_br;
@@ -4241,8 +4484,8 @@ int op_flash_attn_ext(struct htp_ops_context * octx) {
 
     if (has_mask && neq1 == 1 && neq3 == 1 && mask->ne[2] == 1 && factx.n_blocks > 1 && factx.n_blocks <= FA_MAX_KV_BLOCKS) {
         factx.n_active_blocks = fa_scan_active_blocks(
-            octx->ctx->dma[0], mask, 0, 1, 0, 0, k->ne[1], FLASH_ATTN_BLOCK_SIZE,
-            factx.n_blocks, factx.spad_k, factx.size_k_block * 2, factx.ddr->active_blocks);
+            octx->ctx->dma[0], mask, 0, 1, 1, 1, 0, 0, k->ne[1], FLASH_ATTN_BLOCK_SIZE,
+            factx.n_blocks, factx.spad_k, factx.size_k_block * 2, factx.ddr->active_blocks, NULL);
         factx.shared_active_blocks = true;
     }
 

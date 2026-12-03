@@ -159,6 +159,7 @@ struct hmx_fa_vtcm_layout {
     size_t m_line_bytes;       // one mask row
     size_t m_buf_slot_bytes;   // one dma_cache slot = align_up(Br * m_line_bytes, 4096)
     size_t col_vec_bytes;
+    size_t group_b_bytes;
     size_t sinks_bytes;
     size_t k_raw_row_padded;
     size_t v_raw_row_padded;
@@ -173,6 +174,7 @@ struct hmx_fa_vtcm_layout {
 };
 
 #define FA_MAX_KV_BLOCKS 1024
+#define FA_MAX_ROW_TILES 128
 
 struct hmx_fa_layout_params {
     int    kernel_type;
@@ -347,6 +349,7 @@ static inline void hmx_fa_vtcm_layout_build(struct hmx_fa_vtcm_layout * L,
     L->o_f32_bytes         = is_w8a8 ? o_f32_size : 0;
     L->m_line_bytes        = m_line_size;
     L->m_buf_slot_bytes    = m_buf_slot;
+    L->group_b_bytes       = group_b_size;
     L->k_raw_row_padded    = k_raw_row_padded;
     L->v_raw_row_padded    = v_raw_row_padded;
     L->row_buf_stride      = row_vec_size / 128;
@@ -449,12 +452,19 @@ static inline int hmx_fa_find_chunk_size(struct hmx_fa_layout_params * p,
     const bool   can_pipeline = (kv_len >= FA_MIN_KV_BLOCKS * bc_unit && n_hvx >= 2 && (!p->has_mask || p->mask_broadcast));
 
     // Br_max: largest Br aligned to br_unit that does not exceed qo_len.
-    const size_t Br_max = qo_len >= br_unit ? hex_align_down(qo_len, br_unit) : br_unit;
+    size_t Br_max = qo_len >= br_unit ? hex_align_down(qo_len, br_unit) : br_unit;
+    if (!is_w8a8 && Br_max > 256) {
+        Br_max = hex_align_down(256, br_unit);
+    }
 
     // Pipeline constraint: cap Bc so n_kv_blocks >= FA_MIN_KV_BLOCKS.
     // Only relax when kv_len is too short to form enough blocks.
     size_t Bc_limit     = can_pipeline ? hex_align_down(kv_len / FA_MIN_KV_BLOCKS, bc_unit) :
                                          (kv_len >= bc_unit ? hex_align_down(kv_len, bc_unit) : bc_unit);
+    // Cap Bc at 256 for FP16 causal block-skipping, unrolled HMX o_update (n_col_tiles <= 8), and 8-bit tile_mask.
+    if (!is_w8a8 && Bc_limit > 256 && kv_len <= 256 * FA_MAX_KV_BLOCKS) {
+        Bc_limit = 256;
+    }
     // For small-Q SWA-sized KV caches (qo_len <= 16, kv_len <= 2048), cap Bc at 256 for block-skipping granularity
     if (qo_len <= 16 && kv_len <= 2048 && Bc_limit > 256) {
         Bc_limit = 256;
