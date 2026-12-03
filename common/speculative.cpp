@@ -3080,6 +3080,10 @@ int32_t common_speculative_n_max(const common_speculative * spec) {
     return n_max;
 }
 
+bool common_speculative_has_ans(const common_speculative * spec) {
+    return spec != nullptr && spec->pruner != nullptr;
+}
+
 std::vector<double> common_speculative_synth_rates_resolve(const common_params_speculative * spec, int32_t n_max) {
     const bool has_length = spec->synth_len != -1.0;
     const bool has_rates  = !spec->synth_rates.empty();
@@ -3325,8 +3329,6 @@ common_speculative_output_limits common_speculative_get_output_limits(
 // initialization of the speculative decoding system
 //
 common_speculative * common_speculative_init(common_params_speculative & params, uint32_t n_seq) {
-    params.ans_cycle_times.clear();
-
     // Compute the implementations to use based on the config and their order of preference
     std::vector<common_speculative_config> configs = {}; // list of speculative configs to try
     {
@@ -3531,7 +3533,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         const int32_t n_min = std::clamp(params.draft.n_min, 0, n_max_effective);
         result->draft_probs.resize(n_seq);
         result->pruner = std::make_unique<common_speculative_pruner>(
-                params.ans_calibration_path, n_max_effective, n_min, params.ans_cycle_times);
+                params.ans_calibration_path, n_max_effective, n_min);
         SPC_INF("draft suffix pruning enabled with '%s'\n", params.ans_calibration_path.c_str());
     }
 
@@ -3587,7 +3589,7 @@ void common_speculative_draft(common_speculative * spec) {
     }
 
     auto & dparams = spec->dparams;
-    const bool use_ans = spec->pruner != nullptr;
+    const bool use_ans = common_speculative_has_ans(spec);
 
     {
         int n_drafting = 0;
@@ -3599,6 +3601,7 @@ void common_speculative_draft(common_speculative * spec) {
             if (dp.drafting) {
                 n_drafting++;
                 if (use_ans) {
+                    dp.pruned_all = false;
                     dp.result_p = &spec->draft_probs[seq_id];
                     dp.result_p->clear();
                 }
@@ -3649,14 +3652,17 @@ void common_speculative_draft(common_speculative * spec) {
 
                 if (use_ans) {
                     common_time_meas tm(impl->t_draft_us, !impl->gen_perf);
-                    const size_t keep = spec->pruner->keep(spec->draft_probs[seq_id], result.size());
+                    auto & probabilities = spec->draft_probs[seq_id];
+                    probabilities.resize(result.size());
+                    const size_t keep = spec->pruner->keep(probabilities);
                     if (keep < result.size()) {
                         SPC_DBG("pruning draft from %zu to %zu tokens\n", result.size(), keep);
+                        dp.pruned_all = keep == 0;
                         result.resize(keep);
                     }
                 }
 
-                if (!result.empty()) {
+                if (!result.empty() || dp.pruned_all) {
                     SPC_DBG("called impl %s, hist size = %zu, call_count = %zu, gen = %zu\n",
                             common_speculative_type_to_str(impl.get()->type).c_str(), dp.prompt->size(),
                             impl.get()->n_call_draft, result.size());

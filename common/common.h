@@ -397,9 +397,6 @@ struct common_params_speculative {
     bool ans_requested = false;
     std::string ans_calibration_path;
 
-    // estimated decode cycle times at varying number of live rows
-    std::vector<double> ans_cycle_times;
-
     double synth_len = -1.0;
     std::vector<double> synth_rates;
 
@@ -419,10 +416,6 @@ struct common_params_speculative {
 
     bool has_synth() const {
         return synth_len != -1.0 || !synth_rates.empty();
-    }
-
-    bool has_ans() const {
-        return !ans_cycle_times.empty();
     }
 
     uint32_t need_n_rs_seq() const {

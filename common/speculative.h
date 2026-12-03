@@ -29,6 +29,8 @@ int32_t common_speculative_n_max(const common_params_speculative * spec);
 // return the max number of draft tokens from the initialized implementations
 int32_t common_speculative_n_max(const common_speculative * spec);
 
+bool common_speculative_has_ans(const common_speculative * spec);
+
 // validate and resolve the unconditional synthetic acceptance rates
 std::vector<double> common_speculative_synth_rates_resolve(const common_params_speculative * spec, int32_t n_max);
 
@@ -82,6 +84,7 @@ struct common_speculative_draft_params {
 
     // Optional probability of each proposed token, in draft order.
     std::vector<float> * result_p = nullptr;
+    bool pruned_all = false;
 };
 
 common_speculative_draft_params & common_speculative_get_draft_params(common_speculative * spec, llama_seq_id seq_id);

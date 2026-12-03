@@ -619,7 +619,7 @@ struct server_slot {
         bool add_ok = true;
         // the audio stream has no token before the first step, track the position with a dummy token
         const llama_token tok_track = sampled == LLAMA_TOKEN_NULL ? 0 : sampled;
-        if (spec_draft.empty()) {
+        if (spec_draft.empty() && spec_dead_rows == 0) {
             // no speculative decoding
             i_batch = batch.size();
 
@@ -663,8 +663,9 @@ struct server_slot {
                 add_ok &= batch.add(this->id, token, pos0++, true, false);
             }
             // Causal tail rows do not affect live logits. Rollback removes them with the rejected suffix.
+            const llama_token dead_token = spec_draft.empty() ? sampled : spec_draft.back();
             for (int32_t i = 0; i < spec_dead_rows; ++i) {
-                add_ok &= batch.add(this->id, spec_draft.back(), pos0++, true, false);
+                add_ok &= batch.add(this->id, dead_token, pos0++, true, false);
             }
         }
 
@@ -3909,9 +3910,9 @@ private:
             auto & draft = slot.spec_draft;
             auto & ckpt  = slot.spec_ckpt;
 
-            if (params_base.speculative.has_ans() && !draft.empty()) {
-                const auto & dp = common_speculative_get_draft_params(spec.get(), slot.id);
-                const int32_t draft_limit = std::min(dp.n_max, (int32_t) params_base.speculative.ans_cycle_times.size() - 1);
+            const auto & dp = common_speculative_get_draft_params(spec.get(), slot.id);
+            if (common_speculative_has_ans(spec.get()) && (!draft.empty() || dp.pruned_all)) {
+                const int32_t draft_limit = std::min(dp.n_max, common_speculative_n_max(spec.get()));
                 slot.spec_dead_rows = draft_limit - (int32_t) draft.size();
             }
 
@@ -3930,10 +3931,11 @@ private:
                 }
             }
 
-            if (!draft.empty()) {
+            const size_t n_draft_physical = draft.size() + slot.spec_dead_rows;
+            if (n_draft_physical > 0) {
                 const bool use_ckpt_tgt =
                     ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
-                   (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && draft.size() > llama_n_rs_seq(ctx_tgt));
+                   (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft_physical > llama_n_rs_seq(ctx_tgt));
 
                 const bool use_ckpt_dft =
                    (ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && draft.size() > llama_n_rs_seq(ctx_dft));
@@ -4737,10 +4739,18 @@ private:
         //       for now, always re-evaluate for simplicity
         //       ref: https://github.com/ggml-org/llama.cpp/pull/22728#issuecomment-4400925384
         if (spec) {
-            // Only inject live rows into the drafter.
-            if (batch.slot_batched->spec_dead_rows) {
-                const int32_t n_live = batch.size() - batch.slot_batched->spec_dead_rows;
-                batch.view.tokens.resize(std::clamp(n_live - off, 0, batch.view.size()));
+            // Skip dead rows without changing the target feature row indices.
+            if (common_speculative_has_ans(spec.get())) {
+                for (const auto & slot : slots) {
+                    if (slot.spec_dead_rows == 0 || slot.spec_i_batch.empty()) {
+                        continue;
+                    }
+                    const int32_t first_dead = slot.spec_i_batch.back() + 1 - off;
+                    const int32_t end = std::min(first_dead + slot.spec_dead_rows, batch.view.size());
+                    for (int32_t i = std::max(first_dead, 0); i < end; ++i) {
+                        batch.view.tokens[i].seq_id = -1;
+                    }
+                }
             }
 
             bool ok = true;
@@ -4798,6 +4808,10 @@ private:
                     throw std::runtime_error(string_format("speculative batch index %d is not inside the current sub-batch [%d, %d)", i, off, off + n_batch_tokens));
                 }
             }
+            if (slot.spec_dead_rows > 0 && !slot.spec_i_batch.empty() &&
+                    !is_inside_view(slot.spec_i_batch.back() + slot.spec_dead_rows)) {
+                throw std::runtime_error("speculative batch padding is not inside the current sub-batch");
+            }
         });
 
         auto accept_special_token = [&](server_slot & slot, llama_token token) {
@@ -4853,7 +4867,7 @@ private:
                 return;
             }
 
-            if (slot.can_speculate() && !slot.spec_draft.empty()) {
+            if (slot.can_speculate() && !slot.spec_i_batch.empty()) {
                 return; // sample using speculative decoding
             }
 
@@ -4906,15 +4920,14 @@ private:
 
         // speculative decoding - main model sample and accept
         iterate(slots, [&](server_slot & slot) {
-            if (slot.state != SLOT_STATE_GENERATING || !slot.can_speculate() ||
-                    slot.spec_draft.empty() || slot.spec_i_batch.empty()) {
+            if (slot.state != SLOT_STATE_GENERATING || !slot.can_speculate() || slot.spec_i_batch.empty()) {
                 return;
             }
 
             // save the original draft size
             const size_t n_draft = slot.spec_draft.size();
 
-            GGML_ASSERT(n_draft > 0);
+            GGML_ASSERT(n_draft > 0 || slot.spec_dead_rows > 0);
 
             // batch indices of the draft tokens, used to get the token probabilities below
             auto spec_i_batch = std::move(slot.spec_i_batch);
@@ -4946,12 +4959,13 @@ private:
 
                 GGML_ASSERT(accepted.size() >= 1);
 
-                const uint32_t n_rollback = slot.spec_draft.size() + 1 + slot.spec_dead_rows - accepted.size();
+                const size_t n_draft_physical = n_draft + slot.spec_dead_rows;
+                const uint32_t n_rollback = n_draft_physical + 1 - accepted.size();
 
                 // the recurrent snapshots are only guaranteed for batches of up to n_rs_seq + 1 tokens, so a longer draft uses its checkpoint
                 const bool use_ckpt_tgt =
                     ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
-                    (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt));
+                    (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft_physical > llama_n_rs_seq(ctx_tgt));
 
                 // check for partial draft acceptance
                 if (n_rollback > 0) {
