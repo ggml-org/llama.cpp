@@ -327,14 +327,8 @@ static __global__ void flash_attn_ext_vec(
                 KQ_reg[j] += slope*m;
                 KQ_max_new[j] = fmaxf(KQ_max[j], KQ_reg[j] + FATTN_KQ_MAX_OFFSET);
             }
-            if constexpr (!bias_indexed) {
-                KQ_max_new[j] = ggml_cuda_fattn_vec_reduce_max<nthreads_KQ>(KQ_max_new[j]);
-            } else {
-#pragma unroll
-                for (int offset = 1; offset < WARP_SIZE; offset <<= 1) {
-                    KQ_max_new[j] = fmaxf(KQ_max_new[j], ggml_cuda_shfl_xor(KQ_max_new[j], offset, WARP_SIZE));
-                }
-            }
+            constexpr int stride = bias_indexed ? 1 : nthreads_KQ;
+            KQ_max_new[j] = warp_reduce_max<WARP_SIZE/stride, false, stride>(KQ_max_new[j]);
             const float KQ_max_scale = expf(KQ_max[j] - KQ_max_new[j]);
             KQ_max[j] = KQ_max_new[j];
 

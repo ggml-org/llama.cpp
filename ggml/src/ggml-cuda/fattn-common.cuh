@@ -115,28 +115,6 @@ static inline ggml_cuda_flash_attn_ext_f16_extra_data ggml_cuda_flash_attn_ext_g
     return data;
 }
 
-// The partial max reduction starts with one value per nthreads_KQ-lane subgroup.
-template<int nthreads_KQ>
-static __device__ __forceinline__ float ggml_cuda_fattn_vec_reduce_max(float x) {
-#if defined(GGML_USE_HIP)
-    static_assert(nthreads_KQ == 2 || nthreads_KQ == 4 || nthreads_KQ == 8, "unsupported nthreads_KQ");
-    if constexpr (nthreads_KQ == 2) {
-        asm("v_nop\n\tv_nop\n\tv_max_f32_dpp %0, %0, %0 quad_perm:[2,3,0,1]" : "+v"(x));
-    }
-    if constexpr (nthreads_KQ <= 4) {
-        asm("v_nop\n\tv_nop\n\tv_max_f32_dpp %0, %0, %0 row_ror:4" : "+v"(x));
-    }
-    asm("v_nop\n\tv_nop\n\tv_max_f32_dpp %0, %0, %0 row_ror:8" : "+v"(x));
-    return fmaxf(x, ggml_hip_swizzle<GGML_HIP_SWIZZLE_SWAP16>(x));
-#else
-#pragma unroll
-    for (int offset = nthreads_KQ; offset < WARP_SIZE; offset <<= 1) {
-        x = fmaxf(x, ggml_cuda_shfl_xor(x, offset, WARP_SIZE));
-    }
-    return x;
-#endif // defined(GGML_USE_HIP)
-}
-
 template <int D, int nthreads>
 static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_f16(
     const char * GGML_CUDA_RESTRICT K_c, const void * GGML_CUDA_RESTRICT Q_v, const int * GGML_CUDA_RESTRICT Q_q8 , const void * GGML_CUDA_RESTRICT Q_ds_v) {
