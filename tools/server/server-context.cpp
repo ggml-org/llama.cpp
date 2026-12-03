@@ -140,6 +140,7 @@ enum srv_ht_field {
     SRV_HT_STG_PROB_PRE_BUSY_US, // pre_decode (draft) time of those steps while another slot's step was in flight
     SRV_HT_STG_PROB_PRE_ALONE_US,//   and with no other step in flight
     SRV_HT_N_STG_FB_PROB,      // shared iterations: a sampled slot without LLAMA_SRV_STAGGER_PROB (counted in "mtp")
+    SRV_HT_N_STG_PROB_REPLAY,  // LLAMA_SRV_STAGGER_PROB: staggered replay steps of a sampled slot (after a checkpoint restore)
     SRV_HT_COUNT,
 };
 
@@ -344,8 +345,13 @@ static int srv_stg_host_logits() {
 // from q), so it runs step by step inside the staggered step: per draft step one decode of the draft context (direct, on
 // the calling thread, LLAMA_SRV_STAGGER_DRAFT_DIRECT) and one host draw. It is counted apart from the chained steps and
 // not held back by the early-chain-end damping. Use it with LLAMA_SRV_STG_HOST_LOGITS >= n-max + 1 so the verify rows
-// reach the host with the step's own decode. Unset: a sampled slot is never staggered (not even with
-// LLAMA_SRV_STAGGER_MTP_TEMP=1), it sends the iteration to the shared batch as on prose-draft
+// reach the host with the step's own decode. Unset: a sampled slot whose last draft was an MTP draft (or that has not
+// drafted yet) is not staggered, not even with LLAMA_SRV_STAGGER_MTP_TEMP=1: it sends the iteration to the shared batch,
+// as on prose-draft. The n-gram test in stg_eligible comes first, though, and with --spec-type
+// ngram-mod,draft-mtp a sampled slot whose last draft was an n-gram draft is staggered whatever this switch says (as on
+// prose-draft); if the n-gram drafter then finds nothing, the MTP drafter makes a probabilistic draft (step by
+// step, q kept, verified by rejection) inside that staggered step (stg_queue), and the slot's next iteration is decided
+// by the MTP branch again. The gate order is left as measured
 static bool srv_stagger_prob() {
     static const bool on = [] { const char * e = getenv("LLAMA_SRV_STAGGER_PROB"); return e != nullptr && atoi(e) != 0; }();
     return on;
@@ -794,9 +800,10 @@ struct server_slot {
         }
         if (srv_stagger_prob()) {
             // prose-combo (LLAMA_SRV_STAGGER_PROB): staggered steps of sampled slots, their step-by-step draft
-            SLT_INF(*this, "host-timing stagger-prob: sampled steps %.0f, draft tokens %.0f | draft (pre_decode) %.1f ms with "
-                    "another step in flight + %.1f ms alone | shared iterations for a sampled slot that could not be staggered %.0f\n",
-                    s(SRV_HT_N_STG_PROB_STEPS), s(SRV_HT_N_STG_PROB_DRAFT),
+            SLT_INF(*this, "host-timing stagger-prob: sampled steps %.0f (+ %.0f replays), draft tokens %.0f | draft (pre_decode "
+                    "without checkpoint) %.1f ms with another step in flight + %.1f ms alone | shared iterations for a sampled slot "
+                    "that could not be staggered %.0f\n",
+                    s(SRV_HT_N_STG_PROB_STEPS), s(SRV_HT_N_STG_PROB_REPLAY), s(SRV_HT_N_STG_PROB_DRAFT),
                     s(SRV_HT_STG_PROB_PRE_BUSY_US)*ms, s(SRV_HT_STG_PROB_PRE_ALONE_US)*ms, s(SRV_HT_N_STG_FB_PROB));
         }
         if (srv_stagger2()) {
@@ -1002,6 +1009,7 @@ struct server_slot {
 
         if (can_speculate()) {
             spec_draft.clear();
+            spec_draft_q.clear(); // probabilistic drafting: q of the last draft belongs to it
             spec_i_batch.clear();
             spec_ckpt.clear();
         }
@@ -4572,7 +4580,10 @@ private:
                 // prose-combo: a sampled slot (temperature > 0 with --spec-draft-sampling probabilistic) drafts from q
                 // step by step and never chains; with LLAMA_SPEC_PROB_AUTO=1 mtp_chain_ready() no longer refuses it, so
                 // it is kept off the chained-MTP branch below (and off LLAMA_SRV_STAGGER_MTP_TEMP) unless
-                // LLAMA_SRV_STAGGER_PROB=1 was accepted at load
+                // LLAMA_SRV_STAGGER_PROB=1 was accepted at load. NOTE: the n-gram test comes first, so a sampled slot
+                // whose LAST draft was an n-gram draft counts as an n-gram slot and is staggered with or without the
+                // switch (as on prose-draft); if the n-gram drafter finds nothing in that step, the MTP drafter
+                // makes a probabilistic draft inside stg_queue. Order kept on purpose (the measured behaviour)
                 const bool prob_slot = slot.use_spec_rejection() && params_base.speculative.draft.probabilistic;
                 if (srv_spec_type_is_ngram(common_speculative_last_type(spec.get(), slot.id))) {
                     ngram = true;
@@ -4705,6 +4716,7 @@ private:
         // LLAMA_SRV_STAGGER_PROB: a sampled slot's step (its draft time is counted on its own host-timing line)
         const bool    prob_step = stg_prob_ok && slot.use_spec_rejection();
         const int64_t prob_t0   = prob_step && srv_ht_on() ? ggml_time_us() : 0;
+        const int64_t prob_ck0  = g_srv_ht[SRV_HT_CKPT_SAVE]; // checkpoint time inside pre_decode, taken out of the draft time
 
         stg_allow.assign(slots.size(), false);
         stg_allow[slot.id] = true;
@@ -4742,13 +4754,18 @@ private:
             } else if (slot.is_processing() && !slot.spec_draft.empty()) {
                 const common_speculative_type t = common_speculative_last_type(spec.get(), slot.id);
                 if (t != COMMON_SPECULATIVE_TYPE_NONE && !srv_spec_type_is_ngram(t)) {
-                    if (prob_step && !slot.spec_draft_q.empty()) {
+                    if (prob_step && slot.spec_is_replay) {
+                        // LLAMA_SRV_STAGGER_PROB: the replay after a checkpoint restore drafts nothing (its q is empty):
+                        // counted on its own, neither as a sampled draft nor as UNCHAINED
+                        srv_ht_add(SRV_HT_N_STG_PROB_REPLAY, 1);
+                    } else if (prob_step && !slot.spec_draft_q.empty()) {
                         // LLAMA_SRV_STAGGER_PROB: a sampled draft (step by step by design), counted apart from UNCHAINED;
-                        // stg_chain_early is left alone, the early-end damping is for chains only
+                        // stg_chain_early is left alone, the early-end damping is for chains only. Draft time = pre_decode
+                        // time without the checkpoint taken in it
                         srv_ht_add(SRV_HT_N_STG_PROB_STEPS, 1);
                         srv_ht_add(SRV_HT_N_STG_PROB_DRAFT, (int64_t) slot.spec_draft.size());
                         srv_ht_add(other_busy ? SRV_HT_STG_PROB_PRE_BUSY_US : SRV_HT_STG_PROB_PRE_ALONE_US,
-                                   ggml_time_us() - prob_t0);
+                                   ggml_time_us() - prob_t0 - (g_srv_ht[SRV_HT_CKPT_SAVE] - prob_ck0));
                     } else {
                         srv_ht_add(SRV_HT_N_STG_MTP_UNCHAINED, 1);
                     }
@@ -6617,6 +6634,10 @@ private:
                         // partial acceptance is not supported by the context -> truncate the draft and restore the state
                         slot.spec_is_replay = true;
                         slot.spec_draft = std::move(accepted);
+                        // the replay holds k + 1 tokens and never reads q: drop q of the rejected draft here, not only when
+                        // the next step may draft (n_draft_max > 0), or a replay with a draft cap of 0 (e.g.
+                        // LLAMA_SPEC_BATCH_BUDGET) meets q.size() != spec_draft.size() at the verify assert
+                        slot.spec_draft_q.clear();
 
                         const auto & ckpt = slot.spec_ckpt;
 
