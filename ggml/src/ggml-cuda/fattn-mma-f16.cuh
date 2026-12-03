@@ -1637,7 +1637,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
                 KQ_cmn = fmaxf(KQ_cmn, meta[imeta].x);
             }
             constexpr int width = (np*cols_per_warp < warp_size ? np*cols_per_warp : warp_size)/cols_per_warp;
-            if constexpr (width > 1 && (width & (width - 1)) == 0 && (cols_per_warp & (cols_per_warp - 1)) == 0) {
+            if constexpr (width > 1 && (np & (np - 1)) == 0 && (cols_per_warp & (cols_per_warp - 1)) == 0) {
                 KQ_cmn = warp_reduce_max<width, false, cols_per_warp>(KQ_cmn);
             } else {
 #pragma unroll
