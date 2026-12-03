@@ -1636,17 +1636,10 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
             for (int imeta = 1; imeta < nmeta; ++imeta) {
                 KQ_cmn = fmaxf(KQ_cmn, meta[imeta].x);
             }
-            constexpr int width = (np*cols_per_warp < warp_size ? np*cols_per_warp : warp_size)/cols_per_warp;
-            if constexpr (width > 1 && (np & (np - 1)) == 0 && (cols_per_warp & (cols_per_warp - 1)) == 0) {
-                KQ_cmn = warp_reduce_max<width, false, cols_per_warp>(KQ_cmn);
-            } else {
-#pragma unroll
-                for (int offset = np*cols_per_warp/2; offset >= cols_per_warp; offset >>= 1) {
-                    if (offset < warp_size) {
-                        KQ_cmn = fmaxf(KQ_cmn, ggml_cuda_shfl_xor(KQ_cmn, offset, warp_size));
-                    }
-                }
-            }
+            static_assert(np > 0 && (np & (np - 1)) == 0, "np must be a power of two");
+            static_assert(cols_per_warp > 0 && (cols_per_warp & (cols_per_warp - 1)) == 0 && warp_size % cols_per_warp == 0, "bad cols_per_warp");
+            constexpr int width = np < warp_size/cols_per_warp ? np : warp_size/cols_per_warp;
+            KQ_cmn = warp_reduce_max<width, false, cols_per_warp>(KQ_cmn);
 
 #pragma unroll
             for (int imeta = 0; imeta < nmeta; ++imeta) {
