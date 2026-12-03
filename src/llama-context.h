@@ -289,6 +289,9 @@ public:
 
     bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
 
+    bool    spec_verify_arm   (llama_seq_id seq_id, const llama_spec_verify_inputs * inp);
+    int32_t spec_verify_result(llama_seq_id seq_id, int32_t * out, int32_t n_out);
+
 private:
     llm_graph_result * get_gf_res_prev();
 
@@ -386,6 +389,11 @@ private:
 
     sampling_info sampling;
 
+    // the armed steps, and the graph tensors of the verify stages (0: they cannot run), see llama_spec_verify_arm
+    std::map<llama_seq_id, llama_spec_verify_step> spec_verify;
+    uint32_t spec_verify_n_nodes = 0;
+    bool     spec_verify_probed  = false;
+
     // sequence embeddings output (map of [n_embd] vectors)
     // populated only when pooling_type != LLAMA_POOLING_TYPE_NONE
     std::map<llama_seq_id, std::vector<float>> embd_seq;
@@ -465,6 +473,9 @@ private:
 
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;
+
+    // host buffer for the verify results, 3 floats per sequence: accepted, last token, draws taken
+    ggml_backend_buffer_ptr buf_spec_verify;
 
     // device buffer with enabled layer inputs, [n_layer_inp*n_embd, n_batch], row = batch index
     ggml_context_ptr        ctx_layer_inp_dev;

@@ -3966,6 +3966,12 @@ private:
         // update the batch with the sampled/drafted tokens
         iterate(generating, [&](server_slot & slot) {
             slot.handle_last_sampled_token(batch);
+
+            // verify a new draft on the backend if the sampler chain allows it
+            if (!slot.spec_draft.empty() && !slot.spec_is_replay && common_speculative_get_synth_probs(spec.get()).empty()) {
+                const bool use_rejection = slot.use_spec_rejection() && !slot.spec_draft_q.empty();
+                common_sampler_verify_arm(slot.smpl.get(), slot.ctx_tgt, slot.id, slot.spec_draft, use_rejection ? &slot.spec_draft_q : nullptr);
+            }
         });
 
         // process in chunks of params.n_batch
