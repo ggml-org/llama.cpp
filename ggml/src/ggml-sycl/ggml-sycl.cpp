@@ -124,7 +124,7 @@ int g_ggml_sycl_memtrace = 0;
 int g_ggml_sycl_memtrace_step = 64;
 int g_ggml_sycl_enable_vmm = 1;
 int g_ggml_sycl_enable_fusion = 1;
-int g_ggml_sycl_fuse_conv_window = 1;
+int g_ggml_sycl_fuse_conv_window = 0;  // upstream default 1; 0 here until it is compared with the release
 int g_ggml_sycl_enable_esimd = 1;
 int g_ggml_sycl_mmid_esimd = 0;  // upstream default 1; 0 here: mode 1 is not bit-identical to the joint_matrix kernel
 int g_ggml_sycl_gdn_upstream = 0;
@@ -465,7 +465,7 @@ static void ggml_check_sycl() try {
         g_ggml_sycl_memtrace_step = ggml_sycl_get_env("GGML_SYCL_MEMTRACE_STEP", 64);
         g_ggml_sycl_enable_vmm = ggml_sycl_get_env("GGML_SYCL_ENABLE_VMM", 1);
         g_ggml_sycl_enable_fusion = ggml_sycl_get_env("GGML_SYCL_ENABLE_FUSION", 1);
-        g_ggml_sycl_fuse_conv_window = ggml_sycl_get_env("GGML_SYCL_FUSE_CONV_WINDOW", 1);
+        g_ggml_sycl_fuse_conv_window = ggml_sycl_get_env("GGML_SYCL_FUSE_CONV_WINDOW", 0);
         g_ggml_sycl_enable_esimd = ggml_sycl_get_env("GGML_SYCL_ENABLE_ESIMD", 1);
         g_ggml_sycl_mmid_esimd = ggml_sycl_get_env("GGML_SYCL_MMID_ESIMD", 0);
         // upstream merge 2026-12-03: upstream paths that are not bit-identical to the release (1a229b679) are opt-in
@@ -10826,7 +10826,7 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
             continue;
         }
 
-        // upstream (aee03fbe8, GGML_SYCL_FUSE_CONV_WINDOW, default on): run the window and cache updates at the convolution.
+        // upstream (aee03fbe8, GGML_SYCL_FUSE_CONV_WINDOW, upstream default on, off here): run the window and cache updates at the convolution.
         if (conv_window.concat == nullptr && node->op == GGML_OP_CONCAT &&
             ggml_sycl_match_conv_window(cgraph, i, conv_window)) {
             continue;
