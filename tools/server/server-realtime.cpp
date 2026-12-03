@@ -1169,6 +1169,7 @@ bool server_realtime_slot::response_start(const server_realtime_op & op) {
     n_predict = op.response.n_predict;
     n_decoded = 0;
     cancelled = false;
+    pending   = {};
 
     if (gen.valid()) {
         // the gen-audio pipeline continues the conversation and follows the model's text/audio switching
@@ -1230,7 +1231,6 @@ std::string server_realtime_slot::piece(llama_token tok) const {
 // one text token or audio frame of the response being generated
 bool server_realtime_slot::response_step() {
     bool stop = false;
-    common_chat_input content;
     std::vector<float> audio;
 
     if (gen.valid()) {
@@ -1239,7 +1239,7 @@ bool server_realtime_slot::response_step() {
             return fail("response generation failed");
         }
         if (sampled != LLAMA_TOKEN_NULL && !stop) {
-            content.append(piece(sampled), sampled);
+            pending.append(piece(sampled), sampled);
         }
         if (h_next) {
             h_state.assign(h_next, h_next + llama_model_n_embd(model));
@@ -1247,7 +1247,7 @@ bool server_realtime_slot::response_step() {
     } else {
         stop = llama_vocab_is_eog(vocab, sampled);
         if (!stop) {
-            content.append(piece(sampled), sampled);
+            pending.append(piece(sampled), sampled);
             if (!decode(&sampled, nullptr, 1, true)) {
                 return false;
             }
@@ -1274,6 +1274,10 @@ bool server_realtime_slot::response_step() {
             audio.assign((const float *) data, (const float *) data + data_len / sizeof(float));
         }
     }
+    // hold back an incomplete UTF-8 character until its next bytes come
+    const size_t n_ready = validate_utf8(pending.text);
+    common_chat_input content = pending.substr(0, n_ready);
+    pending = pending.substr(n_ready);
     if (!content.empty() || !audio.empty()) {
         send_result(std::move(content), std::move(audio));
     }

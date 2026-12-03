@@ -80,6 +80,7 @@ private:
     int32_t     n_predict  = 0;
     int32_t     n_decoded  = 0;
     llama_token sampled    = LLAMA_TOKEN_NULL; // next text token of the response, sampled right after the slot's own decode
+    common_chat_input pending; // text of the response not sent yet: an incomplete UTF-8 character at the end
 
     mtmd::audio_stream_ptr stream;   // the audio of the open turn, or of the whole response of a full duplex model
     mtmd_helper::gen_audio gen;      // set if the model generates audio
