@@ -3640,6 +3640,19 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_THREADS_HTTP"));
     add_opt(common_arg(
+        {"--max-request-body"}, "N",
+        string_format("maximum HTTP request body size in MiB, larger requests are rejected with 413 (default: %d, 0 - no limit)", params.max_request_body_mib),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("--max-request-body must be non-negative");
+            }
+            if ((size_t) value > SIZE_MAX / (1024 * 1024)) {
+                throw std::invalid_argument("--max-request-body is too large");
+            }
+            params.max_request_body_mib = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MAX_REQUEST_BODY"));
+    add_opt(common_arg(
         {"--cache-prompt"},
         {"--no-cache-prompt"},
         string_format("whether to enable prompt caching (default: %s)", params.cache_prompt ? "enabled" : "disabled"),

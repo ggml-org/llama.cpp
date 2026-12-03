@@ -130,6 +130,19 @@ def test_no_ui():
     assert res.status_code == 404
 
 
+def test_max_request_body():
+    global server
+    server.max_request_body = 1  # MiB
+    server.start()
+    # a small body is accepted
+    res = server.make_request("POST", "/tokenize", data={"content": "hello"})
+    assert res.status_code == 200
+    # a body above the limit is rejected with 413 and a JSON error
+    res = server.make_request("POST", "/tokenize", data={"content": "A" * (2 * 1024 * 1024)})
+    assert res.status_code == 413
+    assert res.body["error"]["code"] == 413
+
+
 def test_server_model_aliases_and_tags():
     global server
     server.model_alias = "tinyllama-2,fim,code"
