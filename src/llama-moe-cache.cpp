@@ -727,6 +727,24 @@ struct llama_moe_cache::impl {
                 }
             }
         }
+
+        // the misses are uploaded from the host experts, pin them if they are mmap'd
+        if (!no_alloc) {
+            std::map<ggml_backend_reg_t, std::vector<const ggml_tensor *>> reg_experts;
+            for (const group & g : groups) {
+                if (g.n_slots == 0) {
+                    continue;
+                }
+                ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(devices[g.id].backend));
+                auto & experts = reg_experts[reg];
+                for (int32_t il : g.layers) {
+                    experts.insert(experts.end(), layers[il].experts.begin(), layers[il].experts.end());
+                }
+            }
+            for (const auto & [reg, experts] : reg_experts) {
+                model.pin_mapped_weights(reg, experts);
+            }
+        }
     }
 
     // the device that caches layer il
