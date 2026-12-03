@@ -27,26 +27,3 @@ endif()
 if (WIN32)
     target_link_libraries(ggml-openvino PRIVATE psapi)
 endif()
-
-# Core features that not every ggml tree has
-include(CheckCXXSourceCompiles)
-unset(GGML_OPENVINO_HAS_BUFFER_TENSOR_N CACHE)
-unset(GGML_OPENVINO_HAS_FA_BIAS CACHE)
-set(CMAKE_REQUIRED_INCLUDES "${CMAKE_CURRENT_SOURCE_DIR}/../../include" "${CMAKE_CURRENT_SOURCE_DIR}/..")
-check_cxx_source_compiles("#include <ggml-backend-impl.h>
-int main() { ggml_backend_buffer_i i{}; return i.set_tensor_n != nullptr; }"
-    GGML_OPENVINO_HAS_BUFFER_TENSOR_N)
-# compile only: the inline helpers of ggml-impl.h need symbols from ggml-base
-set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
-check_cxx_source_compiles("#include <ggml-impl.h>
-using fn = decltype(&ggml_flash_attn_ext_has_bias);
-int main() { return 0; }"
-    GGML_OPENVINO_HAS_FA_BIAS)
-unset(CMAKE_TRY_COMPILE_TARGET_TYPE)
-unset(CMAKE_REQUIRED_INCLUDES)
-if(GGML_OPENVINO_HAS_BUFFER_TENSOR_N)
-    target_compile_definitions(ggml-openvino PRIVATE GGML_OPENVINO_HAS_BUFFER_TENSOR_N=1)
-endif()
-if(GGML_OPENVINO_HAS_FA_BIAS)
-    target_compile_definitions(ggml-openvino PRIVATE GGML_OPENVINO_HAS_FA_BIAS=1)
-endif()
