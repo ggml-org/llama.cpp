@@ -2899,8 +2899,9 @@ void llama_model::mtp_draft_head_init(const std::vector<ggml_backend_ptr> & back
         return; // only LLAMA_MTP_HEAD_DEVICE was set and it names the head's own device: as before
     }
     strict = dev_o != nullptr;
-    if (dev_o != nullptr && hdmd.rot.count(output) != 0) {
-        // the copies are plain matmul weights: a head that reads a Hadamard-rotated input would need the same rotation
+    if (hdmd.rot.count(output) != 0) {
+        // the copies (shortlist, hq2, q8_0, moved head) are plain matmul weights: a head that reads a Hadamard-rotated
+        // input would need the same rotation, so every draft head is refused for an upstream Hadamard-folded LM head
         ignore("the LM head is Hadamard-folded");
         return;
     }
