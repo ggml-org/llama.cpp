@@ -7370,7 +7370,7 @@ static void ggml_call_mul_mat(ggml_type src0_type, ggml_type src1_type, const gg
 }
 
 static inline int64_t ggml_wrap_around(int64_t coord, int64_t size) {
-    return (coord  + size) % size; // adding size avoids negative number weirdness
+    return ((coord % size) + size) % size;
 }
 
 // ggml_compute_forward_col2im_1d
