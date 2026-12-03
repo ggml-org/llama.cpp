@@ -160,8 +160,10 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
     memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
 
     // The GQA-optimized TILE variant handles a trailing partial chunk (out-of-bounds
-    // checked iteration), so n_kv no longer needs to be a multiple of FATTN_KQ_STRIDE.
-    bool gqa_opt_applies = gqa_ratio >= 2 && mask && max_bias == 0.0f;
+    // checked iteration), so n_kv no longer needs to be a multiple of FATTN_KQ_STRIDE (upstream #30606).
+    // GGML_SYCL_FA_TILE_GQA_PARTIAL=0 (default): the release rule, a multiple of FATTN_KQ_STRIDE is still required.
+    bool gqa_opt_applies = gqa_ratio >= 2 && mask && max_bias == 0.0f &&
+                           (g_ggml_sycl_fa_tile_gqa_partial || K->ne[1] % FATTN_KQ_STRIDE == 0);
 
     // XMX-accelerated path: oneDNN SDPA (native F16 and dequant+non-F16).
     // ONEDNN requires min 32 query tokens — short-circuit decode to avoid

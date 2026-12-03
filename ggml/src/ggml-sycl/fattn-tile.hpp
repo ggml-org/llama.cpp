@@ -879,6 +879,17 @@ static void flash_attn_tile(const char *  Q,
                                             stride_V2, stride_mask, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max, col_Q_0,
                                             KQ_max_new_shared);
         }
+    } else if (k_VKQ_max % nbatch_fa == 0) {
+        // The release loop (no out-of-bounds checks at all). Every launch of the GQA variants takes it unless
+        // GGML_SYCL_FA_TILE_GQA_PARTIAL=1 lets n_kv be a non-multiple of FATTN_KQ_STRIDE (KV_max is a multiple of it).
+        for (int k_VKQ_0 = item_ct1.get_group(1) * nbatch_fa; k_VKQ_0 < k_VKQ_max;
+             k_VKQ_0 += item_ct1.get_group_range(1) * nbatch_fa) {
+            constexpr bool oob_check = false;
+            flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap,
+                                 oob_check>(Q_tmp, K_h2, V_h2, maskh, ne01, logit_softcap, slope, KQ, KV_tmp, stride_K2,
+                                            stride_V2, stride_mask, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max, col_Q_0,
+                                            KQ_max_new_shared);
+        }
     } else {
         // Branch without out-of-bounds checks for full chunks; the trailing partial
         // chunk (n_kv not a multiple of nbatch_fa) takes the checked iteration, so
@@ -1176,8 +1187,10 @@ static void launch_fattn_tile_switch_ncols2(ggml_backend_sycl_context & ctx, ggm
     //const bool nvidia = GGML_SYCL_CC_IS_NVIDIA(ggml_sycl_info().devices[ggml_sycl_get_device()].cc);
     const int gqa_limit = gqa_ratio <= 4 && DV <= 256 ? 16 : INT_MAX;
     // n_kv need not be a multiple of FATTN_KQ_STRIDE: the kernel handles the trailing
-    // partial chunk with the out-of-bounds checked iteration.
-    const bool use_gqa_opt = mask && max_bias == 0.0f && Q->ne[1] <= gqa_limit;
+    // partial chunk with the out-of-bounds checked iteration (upstream #30606, GGML_SYCL_FA_TILE_GQA_PARTIAL=1 only;
+    // the default keeps the release rule).
+    const bool use_gqa_opt = mask && max_bias == 0.0f && Q->ne[1] <= gqa_limit &&
+                             (g_ggml_sycl_fa_tile_gqa_partial || K->ne[1] % FATTN_KQ_STRIDE == 0);
     GGML_SYCL_FA_TILE_DEBUG("[FA-TILE] DKQ=%d DV=%d gqa=%d q=%lld n_kv=%lld gqa_opt=%d\n",
                             DKQ, DV, gqa_ratio, (long long) Q->ne[1], (long long) K->ne[1], (int) use_gqa_opt);
 
