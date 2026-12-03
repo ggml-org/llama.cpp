@@ -129,6 +129,7 @@ constexpr env_var env_vars[] = {
     {"GGML_OPENVINO_DEVICE", env_type::STR},
     {"GGML_OPENVINO_CACHE_DIR", env_type::STR},
     {"GGML_OPENVINO_SPILL_DIR", env_type::STR},
+    {"GGML_OPENVINO_SPILL_RESIDENT", env_type::STR},
     {"GGML_OPENVINO_DEBUG_NODE", env_type::STR},
     {"GGML_OPENVINO_COMPILED_MODEL_CACHE_DIR", env_type::STR},
     {"GGML_OPENVINO_NPU_COMPILE_CONFIG", env_type::STR},
