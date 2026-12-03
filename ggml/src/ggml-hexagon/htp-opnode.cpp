@@ -4,6 +4,7 @@
 #include "htp/argsort-ops.h"
 #include "htp/binary-ops.h"
 #include "htp/conv2d-ops.h"
+#include "htp/conv2d-dw-ops.h"
 #include "htp/cumsum-ops.h"
 #include "htp/diag-ops.h"
 #include "htp/dsv4-hc-ops.h"
