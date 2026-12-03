@@ -5,6 +5,7 @@
 #include "common.h"
 #include "sampling.h"
 #include "../src/llama-sampler.h"
+#include "../src/llama-grammar.h"
 
 #ifdef NDEBUG
 #undef NDEBUG
@@ -454,9 +455,45 @@ static void test_greedy_filtered_common(const test_params & params) {
         dynamic.dynatemp_range = 1.0f;
         check(dynamic, false);
     }
-    auto grammar = sp;
-    grammar.grammar = {COMMON_GRAMMAR_TYPE_USER, "root ::= [a-z]+"};
-    check(grammar, true);
+    // grammar: the allowed token set depends on the model vocab, so verify
+    // the mask against an independent grammar instance instead of a fixed id
+    {
+        auto gsp = sp;
+        gsp.grammar = {COMMON_GRAMMAR_TYPE_USER, "root ::= [a-z]+"};
+        common_sampler_ptr sampler(common_sampler_init(params.model.get(), gsp));
+        auto * chain = common_sampler_get(sampler.get());
+
+        llama_token_data tokens[] = {{0, -2.0f, 0.0f}, {1, -1.0f, 0.0f}, {2, 0.0f, 0.0f}, {3, 1.0f, 0.0f}};
+        llama_token_data_array candidates = {tokens, 4, -1, false};
+        llama_sampler_apply(chain, &candidates);
+        GGML_ASSERT(candidates.selected >= 0);
+
+        // cross-check: a token is allowed iff the grammar (applied independently) keeps it
+        auto vocab = llama_model_get_vocab(params.model.get());
+        llama_grammar * grammar = llama_grammar_init_impl(vocab, "root ::= [a-z]+", "root", false, nullptr, 0, nullptr, 0);
+        GGML_ASSERT(grammar);
+        llama_token_data expected[] = {{0, 0.0f, 0.0f}, {1, 0.0f, 0.0f}, {2, 0.0f, 0.0f}, {3, 0.0f, 0.0f}};
+        llama_token_data_array expected_arr = {expected, 4, -1, false};
+        llama_grammar_apply_impl(*grammar, &expected_arr);
+        llama_grammar_free_impl(grammar);
+
+        for (int i = 0; i < 4; ++i) {
+            const bool allowed = expected_arr.data[i].logit != -INFINITY;
+            if (allowed) {
+                GGML_ASSERT(candidates.data[i].logit > -1e29f);
+            } else {
+                GGML_ASSERT(candidates.data[i].logit < -1e29f);
+            }
+        }
+        // the selected token must be allowed (unless the grammar allows none of the candidates)
+        bool any_allowed = false;
+        for (int i = 0; i < 4; ++i) {
+            any_allowed |= expected_arr.data[i].logit != -INFINITY;
+        }
+        if (any_allowed) {
+            GGML_ASSERT(expected_arr.data[candidates.selected].logit != -INFINITY);
+        }
+    }
     auto budget = sp;
     budget.reasoning_budget_start = {1};
     budget.reasoning_budget_end = {{2}};
