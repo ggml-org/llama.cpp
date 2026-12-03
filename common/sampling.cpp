@@ -812,6 +812,10 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct com
         if (q_x > 0.0f && (p_x >= q_x || uni(gsmpl->rng) < p_x / q_x)) {
             common_sampler_accept(gsmpl, draft[i], true);
             result.push_back(draft[i]);
+            // as common_sampler_sample_and_accept_n: no draft tokens after an accepted EOG (not output, but kept in the context)
+            if (llama_vocab_is_eog(llama_model_get_vocab(llama_get_model(ctx)), draft[i]) && i + 1 < draft.size()) {
+                break;
+            }
             continue;
         }
 
