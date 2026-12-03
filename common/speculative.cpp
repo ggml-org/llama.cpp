@@ -2177,7 +2177,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         if (this->params.backend_sampling) {
             for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
                 llama_sampler * chain = llama_sampler_chain_init(llama_sampler_chain_default_params());
-                llama_sampler_chain_add(chain, llama_sampler_init_top_k(spec_match_target() ? SPEC_MATCH_BACKEND_TOP_K : 10));
+                llama_sampler_chain_add(chain, llama_sampler_init_top_k(spec_match_target() && this->params.probabilistic ? SPEC_MATCH_BACKEND_TOP_K : 10));
 
                 if (!llama_set_sampler(ctx_dft, seq_id, chain)) {
                     SPC_WRN("backend offload failed for seq_id=%d; using CPU sampler\n", (int) seq_id);
@@ -4040,6 +4040,14 @@ common_speculative * common_speculative_init(common_params_speculative & params,
     if (params.draft.probabilistic && params.draft.p_min > 0.0f && uses_p_min) {
         LOG_WRN("%s: --spec-draft-p-min %.2f stops sampled drafts early, consider setting it to 0 with --spec-draft-sampling probabilistic\n",
                 __func__, (double) params.draft.p_min);
+    }
+
+    // the effective draft-sampling mode, once per server (only when one of its parts is on: the release log stays as it was)
+    if (params.draft.probabilistic || spec_prob_auto() || spec_match_target()) {
+        LOG_WRN("%s: draft sampling: probabilistic %s, LLAMA_SPEC_PROB_AUTO %d%s, LLAMA_SPEC_DRAFT_MATCH_TARGET %d%s\n", __func__,
+                params.draft.probabilistic ? "on" : "off",
+                (int) spec_prob_auto(),    spec_prob_auto()    && !params.draft.probabilistic ? " (no effect)" : "",
+                (int) spec_match_target(), spec_match_target() && !params.draft.probabilistic ? " (no effect)" : "");
     }
 
     common_speculative_ptr result(new common_speculative {
