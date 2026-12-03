@@ -132,6 +132,7 @@ int g_ggml_sycl_rms_norm_f4 = 0;
 int g_ggml_sycl_fuse_add_rms_mul = 0;
 int g_ggml_sycl_fa_tile_gqa_partial = 0;
 int g_ggml_sycl_fa_vec_d256 = 0;
+int g_ggml_sycl_q6_k_deq_f32 = 0;
 int g_ggml_sycl_mmvq_wide = 1;
 int g_ggml_sycl_enable_xmx_esimd = 1;
 int g_ggml_sycl_xmx_max_cols = GGML_SYCL_XMX_MAX_COLS_DEFAULT;
@@ -476,6 +477,7 @@ static void ggml_check_sycl() try {
         g_ggml_sycl_fuse_add_rms_mul = ggml_sycl_get_env("GGML_SYCL_FUSE_ADD_RMS_MUL", 0);
         g_ggml_sycl_fa_tile_gqa_partial = ggml_sycl_get_env("GGML_SYCL_FA_TILE_GQA_PARTIAL", 0);
         g_ggml_sycl_fa_vec_d256 = ggml_sycl_get_env("GGML_SYCL_FA_VEC_D256", 0);
+        g_ggml_sycl_q6_k_deq_f32 = ggml_sycl_get_env("GGML_SYCL_Q6_K_DEQ_F32", 0);
         g_ggml_sycl_mmvq_wide = ggml_sycl_get_env("GGML_SYCL_MMVQ_WIDE", 1);
         g_ggml_sycl_enable_xmx_esimd = ggml_sycl_get_env("GGML_SYCL_ENABLE_XMX_ESIMD", 1);
         g_ggml_sycl_xmx_max_cols = std::max(0, ggml_sycl_get_env("GGML_SYCL_XMX_MAX_COLS", GGML_SYCL_XMX_MAX_COLS_DEFAULT));
@@ -619,6 +621,7 @@ static void ggml_check_sycl() try {
         GGML_LOG_INFO("  GGML_SYCL_FUSE_ADD_RMS_MUL: %d\n", g_ggml_sycl_fuse_add_rms_mul);
         GGML_LOG_INFO("  GGML_SYCL_FA_TILE_GQA_PARTIAL: %d\n", g_ggml_sycl_fa_tile_gqa_partial);
         GGML_LOG_INFO("  GGML_SYCL_FA_VEC_D256: %d\n", g_ggml_sycl_fa_vec_d256);
+        GGML_LOG_INFO("  GGML_SYCL_Q6_K_DEQ_F32: %d\n", g_ggml_sycl_q6_k_deq_f32);
         GGML_LOG_INFO("  GGML_SYCL_XMX_GATHER_SHAPES: %d\n", g_ggml_sycl_xmx_gather_shapes);
         GGML_LOG_INFO("  GGML_SYCL_DYNAMIC_PRECISION: %s\n",
                       ggml_sycl_dynamic_precision_names[g_ggml_sycl_dynamic_precision]);

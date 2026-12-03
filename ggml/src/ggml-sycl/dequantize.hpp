@@ -1399,7 +1399,7 @@ static void dequantize_block_q6_K(const void * __restrict__ vx, dst_t * __restri
 
 template <typename dst_t>
 static void dequantize_block_q6_K_reorder(const void * __restrict__ vx, dst_t * __restrict__ yy, const int64_t ib,
-                                          const sycl::nd_item<3> & item_ct1, int64_t n_blocks) {
+                                          const sycl::nd_item<3> & item_ct1, int64_t n_blocks, const bool d_f32) {
     // remapped decomposition: each of the 64 threads emits one aligned vec<dst_t,4>
     // instead of four scalars strided 32 apart. The four elements of a run share one
     // 16-element scale group, one ql nibble source and one qh bit pair, so the
@@ -1423,13 +1423,21 @@ static void dequantize_block_q6_K_reorder(const void * __restrict__ vx, dst_t * 
     const int8_t     sc0   = reinterpret_cast<const int8_t *>(scales_ptr + 8 * ip + eh0 / 16)[0];
     const uint8_t *  ql4   = ql_ptr + 64 * ip + (eh0 & 63);
     const uint8_t *  qh4   = qh_ptr + 32 * ip + (eh0 & 31);
-    // f32 like dequantize_block_q6_K: a half d would round the products in half precision
+    // f32 like dequantize_block_q6_K: a half d would round the products in half precision (upstream #32726).
+    // GGML_SYCL_Q6_K_DEQ_F32=0 (default, d_f32 false): the release expression with the half d.
     const float      dv    = *d;
 
     sycl::vec<dst_t, 4> v;
+    if (d_f32) {
 #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        v[j] = dv * sc0 * ((int8_t) (((ql4[j] >> shift) & 0xF) | ((((qh4[j] >> qb) & 3)) << 4)) - 32);
+        for (int j = 0; j < 4; ++j) {
+            v[j] = dv * sc0 * ((int8_t) (((ql4[j] >> shift) & 0xF) | ((((qh4[j] >> qb) & 3)) << 4)) - 32);
+        }
+    } else {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            v[j] = *d * sc0 * ((int8_t) (((ql4[j] >> shift) & 0xF) | ((((qh4[j] >> qb) & 3)) << 4)) - 32);
+        }
     }
     *reinterpret_cast<sycl::vec<dst_t, 4> *>(yy + 128 * ip + eh0) = v;
 }

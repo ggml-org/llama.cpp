@@ -706,9 +706,10 @@ void ggml_sycl_op_get_rows(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
         case GGML_TYPE_Q6_K:
             if (src0_reordered) {
                 const void * vx = dst->src[0]->data;
+                const bool   d_f32 = g_ggml_sycl_q6_k_deq_f32 != 0;  // GGML_SYCL_Q6_K_DEQ_F32
                 get_rows_sycl_reorder_k<3, 64, 1>(dst->src[0], dst->src[1], dst, src1_i32, (float *)dst->data, ctx.stream(),
                     [=](float * y, int64_t ib, uint8_t * scales_local, const sycl::nd_item<3> & item_ct1, int64_t nb) {
-                        dequantize_block_q6_K_reorder(vx, y, ib, item_ct1, nb);
+                        dequantize_block_q6_K_reorder(vx, y, ib, item_ct1, nb, d_f32);
                         GGML_UNUSED(scales_local);
                     });
                 break;
