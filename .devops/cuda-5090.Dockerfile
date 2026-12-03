@@ -4,26 +4,12 @@
 ARG UBUNTU_VERSION=24.04
 ARG CUDA_VERSION=13.5.0
 ARG GCC_VERSION=14
-ARG NODE_VERSION=24
 ARG BASE_CUDA_DEV_CONTAINER=docker.io/nvidia/cuda:${CUDA_VERSION}-devel-ubuntu${UBUNTU_VERSION}
 ARG BASE_CUDA_RUN_CONTAINER=docker.io/nvidia/cuda:${CUDA_VERSION}-runtime-ubuntu${UBUNTU_VERSION}
 
 ARG BUILD_DATE=N/A
 ARG APP_VERSION=N/A
 ARG APP_REVISION=N/A
-
-### Web UI (embedded into llama-server)
-FROM docker.io/node:${NODE_VERSION} AS web
-
-ARG APP_VERSION
-
-WORKDIR /app/tools/ui
-
-COPY tools/ui/package.json tools/ui/package-lock.json ./
-RUN npm ci
-
-COPY tools/ui/ ./
-RUN LLAMA_BUILD_NUMBER="$APP_VERSION" npm run build
 
 ### Build
 FROM ${BASE_CUDA_DEV_CONTAINER} AS build
@@ -44,8 +30,6 @@ ENV CC=gcc-${GCC_VERSION} CXX=g++-${GCC_VERSION} CUDAHOSTCXX=g++-${GCC_VERSION}
 WORKDIR /app
 
 COPY . .
-
-COPY --from=web /app/tools/ui/dist tools/ui/dist
 
 # GGML_NATIVE=OFF + GGML_CPU_ALL_VARIANTS=ON: the CPU of the CI runner is not the CPU of the GPU host.
 # The full test suite does not link with GGML_BACKEND_DL=ON (test-kv-cache uses CPU backend symbols),
