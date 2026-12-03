@@ -16,9 +16,10 @@ class llama_io_write_i;
 class llama_io_read_i;
 
 struct llama_memory_params {
-    // kv cache
+    // cache data types
     ggml_type type_k;
     ggml_type type_v;
+    ggml_type type_s;
 
     // use full-size SWA cache
     bool swa_full;

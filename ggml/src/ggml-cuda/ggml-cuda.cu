@@ -4530,6 +4530,11 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                    (op->src[1]->type == GGML_TYPE_F32 || op->src[1]->type == GGML_TYPE_F16) &&
                    (op->type         == GGML_TYPE_F32 || op->type         == GGML_TYPE_F16);
         case GGML_OP_SSM_SCAN: {
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+            if (op->src[0]->type != GGML_TYPE_F32) {
+                return false;
+            }
+#endif
             // x, dt, A, B and C are read as F32
             for (int i = 1; i < 6; ++i) {
                 if (op->src[i]->type != GGML_TYPE_F32) {

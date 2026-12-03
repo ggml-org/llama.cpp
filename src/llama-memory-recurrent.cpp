@@ -8,7 +8,6 @@
 
 #include <algorithm>
 #include <cassert>
-#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <map>
@@ -38,17 +37,6 @@ llama_memory_recurrent::llama_memory_recurrent(
     this->n_rs_seq  = n_rs_seq;
     this->rs_replay = rs_replay && n_rs_seq > 0;
     rs_idx.assign(n_seq_max, 0);
-
-    const char * cache_type = getenv("LLAMA_SSM_CACHE_TYPE");
-    if (cache_type) {
-        if (strcmp(cache_type, "f32") == 0) {
-            type_s = GGML_TYPE_F32;
-        } else if (strcmp(cache_type, "f16") == 0) {
-            type_s = GGML_TYPE_F16;
-        } else {
-            throw std::runtime_error("LLAMA_SSM_CACHE_TYPE must be f32 or f16");
-        }
-    }
 
     cells.clear();
     cells.resize(mem_size);
