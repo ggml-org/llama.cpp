@@ -11,7 +11,7 @@
 	import { deviceStore, uiStore } from '#lib/stores/index.ts';
 	import type { DesktopIconStripItem } from '#lib/types/index.ts';
 	import { hapticTap } from '#lib/utils/index.ts';
-	import { goto } from '$app/navigation';
+	import { goto } from '#lib/utils/navigation.ts';
 	import { page } from '$app/state';
 	import type { Component } from 'svelte';
 	import { onMount } from 'svelte';
@@ -66,11 +66,7 @@
 		return undefined;
 	}
 
-	function isItemActive(item: {
-		activeRouteId?: string;
-		activeRoutePrefix?: string;
-		activeUrlIncludes?: string;
-	}): boolean {
+	function isItemActive(item: DesktopIconStripItem): boolean {
 		if (item.activeRouteId) {
 			return page.route.id === item.activeRouteId;
 		}
@@ -105,7 +101,7 @@
 		{#if showIcons}
 			<div transition:fade={itemTransition}>
 				<Button
-					class="w-full min-w-9 justify-between px-2 backdrop-blur-none! hover:[&>kbd]:opacity-100 rounded-(--surface-row-radius) max-md:h-12 max-md:rounded-2xl max-md:px-3 max-md:text-[17px] {isActive
+					class="w-full min-w-9 justify-between px-2 backdrop-blur-none! hover:[&>kbd]:opacity-100 rounded-(--surface-row-radius) max-md:h-12 max-md:rounded-2xl max-md:px-3 max-md:text-body {isActive
 						? 'selected-row-surface text-accent-foreground'
 						: ''}"
 					href={item.route}
