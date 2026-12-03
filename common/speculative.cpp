@@ -1145,9 +1145,23 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             }
         }
 
-        // turn on extraction of the target layers' input embeddings
+        // turn on extraction of the target layers' input embeddings.
+        //
+        // The ids are layer *visits*, and the last one is the post-final-norm state, not the input of a layer that
+        // exists: incoai's own Inkling patch (sglang_inkling_dflash2.py) validates `ids[-1] == num_layer_visits` and
+        // says "Inkling features end with the post-final-norm state". Feeding that id to set_embeddings_layer_inp
+        // hands the draft head the pre-norm output of the last layer instead, which reads as "acceptance ~0" rather
+        // than as an error (measured 2026-12-03: 1 of 685 drafts accepted, 2.12 tok/s against an 11.05 tok/s
+        // baseline). EAGLE3 has split this case since it landed; DFlash needs the same split.
+        const int32_t n_layer_tgt = (int32_t) llama_model_n_layer(model_tgt);
         for (uint32_t k = 0; k < target_layer_ids_n; ++k) {
-            llama_set_embeddings_layer_inp(ctx_tgt, (uint32_t) target_layer_ids[k], true);
+            if (target_layer_ids[k] < n_layer_tgt) {
+                llama_set_embeddings_layer_inp(ctx_tgt, (uint32_t) target_layer_ids[k], true);
+            } else if (target_layer_ids[k] == n_layer_tgt) {
+                llama_set_embeddings_nextn(ctx_tgt, true, /*masked*/ false);
+            } else {
+                GGML_ABORT("DFlash: target layer id %d exceeds target n_layer %d", target_layer_ids[k], n_layer_tgt);
+            }
         }
 
         // DFlash2 reads its selector lattice from h_nextn and never consumes raw logits.

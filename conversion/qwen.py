@@ -877,7 +877,16 @@ class DFlashModel(Qwen3Model):
 
         target_layer_ids = dflash_config.get("target_layer_ids", self.hparams.get("target_layer_ids", []))
         if target_layer_ids:
-            extract_layer_ids = [i + 1 for i in target_layer_ids]
+            # Inkling-style drafters list layer *visits* whose last id already equals num_layer_visits (48 for a
+            # 24-layer stack run twice), and the engine treats id == n_layer as the post-final-norm state. Shifting
+            # those by +1 pushes the last id past the stack (49 > 48) and trips the loader's lid assert; shifting the
+            # rest is wrong too, because the reference capture resolves the ids verbatim. Only the Qwen-style drafters,
+            # which index layer inputs directly, take the +1.
+            n_visits = dflash_config.get("num_target_layers") or self.hparams.get("num_target_layers")
+            if n_visits and int(target_layer_ids[-1]) == int(n_visits):
+                extract_layer_ids = [int(i) for i in target_layer_ids]
+            else:
+                extract_layer_ids = [i + 1 for i in target_layer_ids]
             self.gguf_writer.add_target_layers(extract_layer_ids)
 
         use_sliding_window = self.hparams.get("use_sliding_window", False) or dflash_config.get("use_swa", False)
