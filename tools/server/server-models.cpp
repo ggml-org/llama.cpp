@@ -1,6 +1,7 @@
 #include "server-common.h"
 #include "http.h"
 #include "server-models.h"
+#include "models-metadata.h"
 #include "server-context.h"
 #include "server-stream.h"
 
@@ -2304,6 +2305,9 @@ void server_models_routes::init_routes() {
                         model_info[it.key()] = it.value();
                     }
                 }
+            }
+            for (const auto & w : models_metadata::attach(model_info)) {
+                SRV_WRN("models-metadata: model '%s': %s: %s\n", meta.name.c_str(), w.path.c_str(), w.message.c_str());
             }
             models_json.push_back(model_info);
         }
