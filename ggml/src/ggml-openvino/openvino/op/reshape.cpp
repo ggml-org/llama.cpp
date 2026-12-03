@@ -19,17 +19,30 @@ namespace op {
 
 OutputVector translate_reshape(const NodeContext & context) {
     num_inputs_check(context, 1, 1);
-    if (context.get_input(0).get_partial_shape().is_static() &&
+    if (context.has_input("vision_shape_" + context.get_name())) {
+        auto target = vision_reshape_target(context);
+        auto res = std::make_shared<ov::op::v1::Reshape>(context.get_input(0), target, false);
+        return rename_outputs_with_suffix({res}, context.get_name());
+    }
+
+    const int op_case = context.get_op_case();
+    // The activations of a MUL_MAT_ID (case 1) are reshaped even with the same ggml shape: in a one-token graph
+    // [n_embd, 1] -> [n_embd, 1, 1] keeps the shape, but the tokens that a static graph pads must still move from dim 1
+    // to dim 2.
+    if (op_case != 1 && context.get_input(0).get_partial_shape().is_static() &&
         context.get_input_shape(0) == context.get_output_shape()) {
         return {context.get_input(0)};
     }
 
-    const int op_case = context.get_op_case();
     const auto output_shape = context.get_output_shape().to_shape();
     std::vector<int64_t> shape(output_shape.begin(), output_shape.end());
     std::shared_ptr<ov::Node> new_shape_node;
     switch (op_case) {
     case 0:
+        // keep the tracked dynamic dim, e.g. the tokens of a reshape that only adds a trailing 1 (see translate_cont)
+        if (context.get_op_dynamic_dim() != -1) {
+            shape[3 - context.get_op_dynamic_dim()] = -1;
+        }
         break;
     case 1:
     case 9:

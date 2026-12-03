@@ -579,21 +579,21 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
     return &states.back();
 }
 
-bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot) {
+std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int & lcp) const {
     // a prompt made with another lora config is cleared before the new one starts, so it counts as empty
     const bool is_empty = prompt.tokens.empty() || lora_should_clear_cache(prompt.lora, lora_new);
 
-    int lcp_best = is_empty ? 0 : prompt.tokens.get_common_prefix(tokens_new);
+    lcp = is_empty ? 0 : prompt.tokens.get_common_prefix(tokens_new);
 
-    float f_keep_best = is_empty ? -1.0f : float(lcp_best) / prompt.tokens.size(); // empty slot: any cache entry wins
-    float f_sim_best  = float(lcp_best) / tokens_new.size();
+    float f_keep_best = is_empty ? -1.0f : float(lcp) / prompt.tokens.size(); // empty slot: any cache entry wins
+    float f_sim_best  = float(lcp) / tokens_new.size();
 
     SRV_TRC(" - looking for better prompt, base f_keep = %.3f, f_sim = %.3f\n", f_keep_best, f_sim_best);
 
-    auto it_best = states.end();
+    auto it_best = states.cend();
 
     // find the most similar cached prompt, that would also preserve the most context
-    for (auto it = states.begin(); it != states.end(); ++it) {
+    for (auto it = states.cbegin(); it != states.cend(); ++it) {
         if (lora_should_clear_cache(it->prompt.lora, lora_new)) {
             SRV_TRC("   - prompt with length %7zu, skipping, other lora config\n", it->prompt.tokens.size());
             continue;
@@ -614,71 +614,99 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         if (f_keep_best < f_keep_cur && f_sim_best < f_sim_cur) {
             f_keep_best = f_keep_cur;
             f_sim_best  = f_sim_cur;
-            lcp_best    = lcp_cur;
+            lcp         = lcp_cur;
 
             it_best = it;
         }
     }
 
-    // LLAMA_SRV_CACHE_SPILL_DIR: an entry on disk wins only where it beats every RAM entry, then it is read back
-    auto it_spill = spilled.end();
-    for (auto it = spilled.begin(); it != spilled.end(); ++it) {
-        if (lora_should_clear_cache(it->prompt.lora, lora_new)) {
-            continue;
-        }
-
-        const int lcp_cur = it->prompt.tokens.get_common_prefix(tokens_new);
-
-        const float f_keep_cur = float(lcp_cur) / it->prompt.tokens.size();
-        const float f_sim_cur  = float(lcp_cur) / tokens_new.size();
-
-        SRV_TRC("   - spilled prompt with length %7zu, lcp = %7d, f_keep = %.3f, f_sim = %.3f\n", it->prompt.tokens.size(), lcp_cur, f_keep_cur, f_sim_cur);
-
-        if (f_keep_cur < 0.25f) {
-            continue;
-        }
-
-        if (f_keep_best < f_keep_cur && f_sim_best < f_sim_cur) {
-            f_keep_best = f_keep_cur;
-            f_sim_best  = f_sim_cur;
-            lcp_best    = lcp_cur;
-
-            it_spill = it;
-        }
+    if (it_best != states.cend()) {
+        SRV_TRC(" - found better prompt with f_keep = %.3f, f_sim = %.3f\n", f_keep_best, f_sim_best);
     }
 
-    if (it_spill != spilled.end()) {
-        const int64_t t_read = ggml_time_us();
-        const std::string path = it_spill->spill_path;
-        const size_t n_bytes = it_spill->spill_size;
+    return it_best;
+}
 
-        const bool ok = srv_spill_read(path, *it_spill);
-        std::remove(path.c_str());
+bool server_prompt_cache::has_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new) const {
+    int lcp = 0;
 
-        if (!ok) {
-            SRV_WRN(" - prompt cache: could not read %s, the prompt is processed without it\n", path.c_str());
-            spilled.erase(it_spill);
-            return true;
+    return find_better(prompt, tokens_new, lora_new, lcp) != states.cend();
+}
+
+bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot) {
+    int lcp_best = 0;
+
+    const auto it_found = find_better(prompt, tokens_new, lora_new, lcp_best);
+
+    // an empty erase gives a mutable iterator to the same entry, its prompt is moved out below
+    auto it_best = states.erase(it_found, it_found);
+
+    {
+        // the scores find_better() ended with, for the spilled entries below
+        const bool is_empty = prompt.tokens.empty() || lora_should_clear_cache(prompt.lora, lora_new);
+        float f_keep_best = it_best != states.end() ? float(lcp_best) / it_best->prompt.tokens.size()
+                                                    : (is_empty ? -1.0f : float(lcp_best) / prompt.tokens.size());
+        float f_sim_best  = float(lcp_best) / tokens_new.size();
+
+        // LLAMA_SRV_CACHE_SPILL_DIR: an entry on disk wins only where it beats every RAM entry, then it is read back
+        auto it_spill = spilled.end();
+        for (auto it = spilled.begin(); it != spilled.end(); ++it) {
+            if (lora_should_clear_cache(it->prompt.lora, lora_new)) {
+                continue;
+            }
+
+            const int lcp_cur = it->prompt.tokens.get_common_prefix(tokens_new);
+
+            const float f_keep_cur = float(lcp_cur) / it->prompt.tokens.size();
+            const float f_sim_cur  = float(lcp_cur) / tokens_new.size();
+
+            SRV_TRC("   - spilled prompt with length %7zu, lcp = %7d, f_keep = %.3f, f_sim = %.3f\n", it->prompt.tokens.size(), lcp_cur, f_keep_cur, f_sim_cur);
+
+            if (f_keep_cur < 0.25f) {
+                continue;
+            }
+
+            if (f_keep_best < f_keep_cur && f_sim_best < f_sim_cur) {
+                f_keep_best = f_keep_cur;
+                f_sim_best  = f_sim_cur;
+                lcp_best    = lcp_cur;
+
+                it_spill = it;
+            }
         }
 
-        SRV_WRN(" - prompt cache: read back %s (%d tokens, %.3f MiB) in %.2f ms\n", path.c_str(),
-                it_spill->prompt.n_tokens(), n_bytes / (1024.0 * 1024.0), (ggml_time_us() - t_read) / 1000.0);
+        if (it_spill != spilled.end()) {
+            const int64_t t_read = ggml_time_us();
+            const std::string path = it_spill->spill_path;
+            const size_t n_bytes = it_spill->spill_size;
 
-        it_spill->spill_path.clear();
-        it_spill->spill_size = 0;
+            const bool ok = srv_spill_read(path, *it_spill);
+            std::remove(path.c_str());
 
-        // the restore below erases it from the RAM list right away
-        states.splice(states.end(), spilled, it_spill);
-        it_best = std::prev(states.end());
+            if (!ok) {
+                SRV_WRN(" - prompt cache: could not read %s, the prompt is processed without it\n", path.c_str());
+                spilled.erase(it_spill);
+                return true;
+            }
+
+            SRV_WRN(" - prompt cache: read back %s (%d tokens, %.3f MiB) in %.2f ms\n", path.c_str(),
+                    it_spill->prompt.n_tokens(), n_bytes / (1024.0 * 1024.0), (ggml_time_us() - t_read) / 1000.0);
+
+            it_spill->spill_path.clear();
+            it_spill->spill_size = 0;
+
+            // the restore below erases it from the RAM list right away
+            states.splice(states.end(), spilled, it_spill);
+            it_best = std::prev(states.end());
+        }
+
     }
 
     if (it_best != states.end()) {
-        SRV_TRC(" - found better prompt with f_keep = %.3f, f_sim = %.3f\n", f_keep_best, f_sim_best);
-
         const int64_t t_start = ggml_time_us();
 
         {
-            auto & data = it_best->data.main;
+            const auto & data = it_best->data.main;
 
             const size_t size = data.size();
             const size_t n = llama_state_seq_set_data_ext(ctx_tgt, data.data(), size, id_slot, 0);
@@ -687,13 +715,10 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
 
                 return false;
             }
-
-            data.clear();
-            data.shrink_to_fit();
         }
 
         {
-            auto & data = it_best->data.drft;
+            const auto & data = it_best->data.drft;
 
             if (!data.empty()) {
                 GGML_ASSERT(ctx_dft);
@@ -705,9 +730,6 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
 
                     return false;
                 }
-
-                data.clear();
-                data.shrink_to_fit();
             }
         }
 
@@ -873,7 +895,9 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
         }
 
         if (ret != nullptr) {
-            const float f_keep = (f_sim_best*task.tokens.size()) / ret->prompt->tokens.size();
+            // empty slot: nothing to keep, avoid 0/0
+            const float f_keep = ret->prompt->tokens.size() > 0 ?
+                (f_sim_best*task.tokens.size()) / ret->prompt->tokens.size() : 0.0f;
 
             if (task.id_slot == -1) {
                 SLT_INF(*ret, "selected slot by LCP similarity, f_sim_best = %.3f (> %.3f thold), f_keep = %.3f\n",
@@ -923,7 +947,18 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
     }
 
     // cache prompts only for the tasks that reuse them
-    update_cache = update_cache && !task.is_stateless();
+    if (cache == nullptr || task.is_stateless()) {
+        return { ret->id, false };
+    }
+
+    // the checks above only tell if the outgoing state is worth saving
+    // the cache can still hold a better start for this task, so ask it
+    // MERGE (upstream #28992): upstream parks the slot whenever the host cache holds any better entry; here the
+    // fa27-up20 rule above (a match > 1024 tokens longer) stays the default, LLAMA_SRV_CACHE_HAS_BETTER=1 takes upstream's
+    static const bool has_better_on = [] { const char * e = getenv("LLAMA_SRV_CACHE_HAS_BETTER"); return e != nullptr && atoi(e) != 0; }();
+    if (has_better_on) {
+        update_cache = update_cache || cache->has_better(*ret->prompt, task.tokens, lora);
+    }
 
     return { ret->id, update_cache };
 }

@@ -45,6 +45,18 @@ struct vk_mat_mat_stream_k_fixup_push_constants {
 
 static_assert(sizeof(vk_mat_mat_push_constants) <= 128);
 
+struct vk_op_mul_mat_scale_push_constants {
+    uint32_t ne0; uint32_t ne1; uint32_t ne2; uint32_t ne3;
+    uint32_t sne0; uint32_t sne1; uint32_t sne2; uint32_t sne3;
+    uint32_t snb0; uint32_t snb1; uint32_t snb2; uint32_t snb3;
+    uint32_t per_expert;
+    uint32_t has_ids;
+    uint32_t ids_s0; uint32_t ids_s1; uint32_t ids_offset;
+    uint32_t ne_012mp; uint32_t ne_012L;
+    uint32_t ne_01mp;  uint32_t ne_01L;
+    uint32_t ne_0mp;   uint32_t ne_0L;
+};
+
 struct vk_mat_vec_push_constants {
     uint32_t ncols;
     uint32_t stride_a;
@@ -120,7 +132,7 @@ struct vk_flash_attn_push_constants {
     uint32_t ne3;
 
     uint32_t neq2;
-    uint32_t neq3;
+    uint32_t n_kv_cache;
     uint32_t nek2;
     uint32_t nek3;
     uint32_t nev2;
@@ -555,6 +567,7 @@ struct vk_op_topk_moe_push_constants {
     uint32_t n_expert_used;
     float clamp_min;
     float clamp_max;
+    float norm_bias;
     uint32_t gating_func;
     uint32_t has_bias;
     uint32_t with_norm;
@@ -565,6 +578,7 @@ struct vk_op_topk_moe_push_constants {
 struct vk_op_add_id_push_constants {
     uint32_t ne0;
     uint32_t ne1;
+    uint32_t ne2;
     uint32_t s01;
     uint32_t s02;
     uint32_t s11;
@@ -625,7 +639,14 @@ struct vk_op_soft_max_push_constants {
     uint32_t n_head_log2;
     uint32_t nrows_x;
     uint32_t has_sinks;
+    uint32_t ne0_1mp, ne0_1L;
+    uint32_t ne0_12mp, ne0_12L;
 };
+
+template <> inline void init_pushconst_fastdiv(vk_op_soft_max_push_constants &p) {
+    init_fastdiv_values(p.ne01*p.ne02, p.ne0_12mp, p.ne0_12L);
+    init_fastdiv_values(p.ne01,        p.ne0_1mp,  p.ne0_1L);
+}
 
 struct vk_op_argsort_push_constants {
     uint32_t ncols;
@@ -719,6 +740,7 @@ struct vk_op_col2im_1d_push_constants {
     uint32_t K;
     int32_t  stride;
     int32_t  p0;
+    uint32_t src_offset;
 };
 
 struct vk_op_conv_transpose_1d_push_constants {
@@ -811,24 +833,29 @@ struct vk_op_gated_delta_net_push_constants {
     uint32_t n_seqs;
     uint32_t s_off;
     uint32_t sq1, sq2, sq3;
+    uint32_t sk1, sk2, sk3;
     uint32_t sv1, sv2, sv3;
     uint32_t sb1, sb2, sb3;
     uint32_t neq1, rq3;
     float scale;
     uint32_t K;
-    uint32_t gather;
-    uint32_t state_stride;
-    uint32_t state_off;
-    uint32_t idx_off;
-    uint32_t wb;            // slots 0 .. wb-1 go to the write-back buffer (0 = none, 1 = slot 0 only)
-    uint32_t wb_off;
-    uint32_t wb_slot_stride; // b65-fuse: floats between consecutive slots in the write-back buffer (wb > 1)
+    uint32_t n_pend, keep;     // replay: pending tokens per seq, write the state after the replay
+    uint32_t spk1, spk2, spk3; // replay: pend_k, pend_v and pend_gb strides in floats
+    uint32_t spv1, spv2, spv3;
+    uint32_t spg1, spg2, spg3;
+    // ours (gather / write-back, GGML_VK_GDN_GATHER / GGML_VK_GDN_WB / GGML_VK_FUSE_SMALL): only without replay, so they
+    // share the replay words instead of growing the struct past 128 bytes (see ggml_vk_gdn_pc_set_gather_wb):
+    // n_pend = gather, keep = state_stride, spk1 = state_off, spk2 = idx_off, spk3 = wb, spv1 = wb_off, spv2 = wb_slot_stride.
+    // The scan and the tiled kernel bind the gather index / write-back buffers at 7 / 8 (the replay's pend_k / pend_v).
 };
+
+static_assert(sizeof(vk_op_gated_delta_net_push_constants) <= 128, "sizeof(vk_op_gated_delta_net_push_constants) must be <= 128");
 
 struct vk_op_ssm_scan_push_constants {
     uint32_t nb02, nb03, nb12, nb13;
     uint32_t nb21, nb22, nb31;
     uint32_t nb42, nb43, nb52, nb53;
+    uint32_t off0, off1, off2, off3, off4, off5, off6; // bytes from each source's binding to its data
     uint32_t s_off;
     uint32_t n_head, d_head, n_group, n_tok;
     uint32_t n_seq, K;
@@ -1107,6 +1134,15 @@ template <> inline void init_pushconst_tensor_offsets(ggml_backend_vk_context * 
     GGML_UNUSED(src3);
 }
 
+template <> inline void init_pushconst_tensor_offsets(ggml_backend_vk_context * ctx, vk_op_col2im_1d_push_constants &p, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * src2, const ggml_tensor * src3, ggml_tensor * dst) {
+    p.src_offset = get_misalign_bytes(ctx, src0) / ggml_type_size(src0->type);
+    GGML_ASSERT(get_misalign_bytes(ctx, dst) == 0);
+
+    GGML_UNUSED(src1);
+    GGML_UNUSED(src2);
+    GGML_UNUSED(src3);
+}
+
 template <> inline void init_pushconst_tensor_offsets(ggml_backend_vk_context * ctx, vk_op_dsv4_hc_comb_push_constants &p, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * src2, const ggml_tensor * src3, ggml_tensor * dst) {
     p.m_offset = get_misalign_bytes(ctx, src0) / ggml_type_size(src0->type);
     p.s_offset = get_misalign_bytes(ctx, src1) / ggml_type_size(src1->type);
@@ -1315,4 +1351,3 @@ static vk_op_binary_push_constants ggml_vk_rms_norm_push_constants(
         eps, 0.0f, (int32_t)num_partials,
     };
 }
-

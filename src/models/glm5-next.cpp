@@ -194,38 +194,46 @@ std::unique_ptr<llm_graph_context> llama_model_glm5_next::build_arch_graph(const
 ggml_tensor * llama_model_glm5_next::graph::build_kda_conv1d(
         llm_graph_input_rs * inp_rs, ggml_tensor * conv_states_all, ggml_tensor * conv_state_all,
         int64_t qkv, ggml_tensor * x, ggml_tensor * proj_w, ggml_tensor * conv_w,
-        int64_t d_conv, int64_t head_dim, int64_t n_head_kda, int64_t n_seq_tokens, int64_t n_seqs) {
+        int64_t d_conv, int64_t head_dim, int64_t n_head_kda, int64_t n_seq_tokens, int64_t n_seqs, int il) {
     const int64_t d_inner         = head_dim * n_head_kda;
     const int64_t conv_state_size = (d_conv - 1) * d_inner;
     const int64_t n_embd_r_total  = 3 * conv_state_size;
 
-    ggml_tensor * conv_state_x = ggml_view_3d(ctx0, conv_state_all, d_conv - 1, d_inner, n_seqs,
-        (d_conv - 1)   * ggml_element_size(conv_state_all),
-        n_embd_r_total * ggml_element_size(conv_state_all),
-        qkv * conv_state_size * ggml_element_size(conv_state_all));
-
-    ggml_tensor * x_proj = ggml_mul_mat(ctx0, proj_w, x);
+    ggml_tensor * x_proj = build_lora_mm(proj_w, x);
     ggml_tensor * x_3d   = ggml_reshape_3d(ctx0, x_proj, d_inner, n_seq_tokens, n_seqs);
 
-    // G9: decode-sized batches: conv + SiLU + snapshot planes in one node (LLAMA_GLM5_CONV_STEP = max tokens per sequence)
-    static const int64_t conv_step_max_t = [] { const char * e = getenv("LLAMA_GLM5_CONV_STEP"); return e ? (int64_t) atoll(e) : (int64_t) 0; }();
-    if (conv_step_max_t > 0 && n_seq_tokens <= conv_step_max_t && d_conv >= 2 && d_conv <= 8) {
-        // snapshot planes as build_conv_state_store writes them: slots s < min(n_seq_tokens, K_rs) only. The owner's
-        // version wrote K_rs planes (clamped duplicates for s >= n_seq_tokens) when no carry was active; those slots are
-        // never read (a rollback of k tokens reads slot k < n), and with a carry they hold the first half's planes.
-        const auto *  mctx_cur = inp_rs->mctx;
-        const int64_t kv_head  = mctx_cur->get_head();
-        const int64_t mem_size = mctx_cur->get_size();
-        const int64_t K_rs     = (int64_t) cparams.n_rs_seq + 1;
-        const int64_t n_planes = std::min<int64_t>(K_rs, n_seq_tokens);
-        ggml_tensor * Xstep = ggml_glm5_conv_step(ctx0, x_3d, conv_state_x, ggml_reshape_2d(ctx0, conv_w, d_conv, d_inner), conv_states_all,
-            kv_head * n_embd_r_total + qkv * conv_state_size, mem_size * n_embd_r_total, n_embd_r_total, (int32_t) n_planes, true);
-        return ggml_reshape_4d(ctx0, Xstep, head_dim, n_head_kda, n_seq_tokens, n_seqs);
-    }
-    ggml_tensor * conv_x = ggml_concat(ctx0, conv_state_x, ggml_cont(ctx0, ggml_transpose(ctx0, x_3d)), 0);
+    ggml_tensor * conv_x = nullptr;
+    if (cparams.rs_replay) {
+        // the row holds the q, k and v conv histories one after the other
+        conv_x = build_conv_state_replay(inp_rs, conv_states_all, x_3d, d_conv - 1, d_inner, il, conv_state_all, qkv);
+    } else {
+        ggml_tensor * conv_state_x = ggml_view_3d(ctx0, conv_state_all, d_conv - 1, d_inner, n_seqs,
+            (d_conv - 1)   * ggml_element_size(conv_state_all),
+            n_embd_r_total * ggml_element_size(conv_state_all),
+            qkv * conv_state_size * ggml_element_size(conv_state_all));
 
-    build_conv_state_store(inp_rs, conv_states_all, conv_x, d_conv - 1,
-        ggml_row_size(conv_states_all->type, qkv * conv_state_size));
+        // ours, G9: decode-sized batches: conv + SiLU + snapshot planes in one node (LLAMA_GLM5_CONV_STEP = max tokens per
+        // sequence). Snapshot path only (not with upstream's replay, cparams.rs_replay).
+        static const int64_t conv_step_max_t = [] { const char * e = getenv("LLAMA_GLM5_CONV_STEP"); return e ? (int64_t) atoll(e) : (int64_t) 0; }();
+        if (conv_step_max_t > 0 && n_seq_tokens <= conv_step_max_t && d_conv >= 2 && d_conv <= 8) {
+            // snapshot planes as build_conv_state_store writes them: slots s < min(n_seq_tokens, K_rs) only. The owner's
+            // version wrote K_rs planes (clamped duplicates for s >= n_seq_tokens) when no carry was active; those slots are
+            // never read (a rollback of k tokens reads slot k < n), and with a carry they hold the first half's planes.
+            const auto *  mctx_cur = inp_rs->mctx;
+            const int64_t kv_head  = mctx_cur->get_head();
+            const int64_t mem_size = mctx_cur->get_size();
+            const int64_t K_rs     = (int64_t) cparams.n_rs_seq + 1;
+            const int64_t n_planes = std::min<int64_t>(K_rs, n_seq_tokens);
+            ggml_tensor * Xstep = ggml_glm5_conv_step(ctx0, x_3d, conv_state_x, ggml_reshape_2d(ctx0, conv_w, d_conv, d_inner), conv_states_all,
+                kv_head * n_embd_r_total + qkv * conv_state_size, mem_size * n_embd_r_total, n_embd_r_total, (int32_t) n_planes, true);
+            return ggml_reshape_4d(ctx0, Xstep, head_dim, n_head_kda, n_seq_tokens, n_seqs);
+        }
+
+        conv_x = ggml_concat(ctx0, conv_state_x, ggml_cont(ctx0, ggml_transpose(ctx0, x_3d)), 0);
+
+        build_conv_state_store(inp_rs, conv_states_all, conv_x, d_conv - 1,
+            ggml_row_size(conv_states_all->type, qkv * conv_state_size));
+    }
 
     ggml_tensor * conv_weight = ggml_reshape_2d(ctx0, conv_w, d_conv, d_inner);
     ggml_tensor * Xcur = ggml_ssm_conv(ctx0, conv_x, conv_weight);
@@ -311,15 +319,12 @@ llama_model_glm5_next::llm_graph_input_kpool * llama_model_glm5_next::graph::bui
         n_new = std::min<uint32_t>(n_new, std::max<uint32_t>(1u, (uint32_t) n_tokens / (uint32_t) kpool + cparams.n_seq_max));
     }
 
-    // the fused lightning indexer wants an f16 mask
-    const auto type_mask = cparams.fused_lid ? GGML_TYPE_F16 : GGML_TYPE_F32;
-
     auto inp = std::make_unique<llm_graph_input_kpool>(mctx_hyb, kpool);
 
     inp->k_idxs     = mctx_idx->build_input_k_idxs(ctx0, ubatch);
     inp->pool_cells = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_pool);
     inp->pool_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, n_pool);
-    inp->pool_mask  = ggml_new_tensor_2d(ctx0, type_mask, n_pool, n_tokens);
+    inp->pool_mask  = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_pool, n_tokens);
     inp->tail_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool - 1, n_tokens);
     ggml_set_input(inp->pool_cells);
     ggml_set_input(inp->pool_idxs);
@@ -334,7 +339,8 @@ llama_model_glm5_next::llm_graph_input_kpool * llama_model_glm5_next::graph::bui
     inp->n_kv = n_kv;
     // GGML_KPOOL_GATHER=1 keeps the per-token gather (A/B and fallback)
     static const bool gather_forced = getenv("GGML_KPOOL_GATHER") != nullptr && atoi(getenv("GGML_KPOOL_GATHER")) != 0;
-    inp->fused_lid = cparams.fused_lid && !gather_forced;
+    // the fused lightning indexer is always on since upstream e412c6f46 (cparams.fused_lid removed)
+    inp->fused_lid = !gather_forced;
     inp->strided   = inp->fused_lid && mctx_hyb->get_kpool_strided();
 
     // selection width: the top pools plus the optional tail, also the sparse attention bound
@@ -495,7 +501,7 @@ llama_model_glm5_next::graph::build_hc_pre(
 
     ggml_tensor * flat = ggml_reshape_2d(ctx0, x, hc_dim, nt);
     ggml_tensor * flat_norm = ggml_rms_norm(ctx0, flat, norm_rms_eps);
-    ggml_tensor * mixes = ggml_mul_mat(ctx0, hc_fn, flat_norm);
+    ggml_tensor * mixes = build_lora_mm(hc_fn, flat_norm);
     cb(mixes, "hc_mixes", il);
 
     ggml_tensor * scale_pre  = dsv4_view_1d(ctx0, hc_scale, 1, 0);
@@ -634,7 +640,7 @@ llama_model_glm5_next::graph_mtp::graph_mtp(const llm_graph_params & params) :
     ggml_tensor * h_norm = build_norm(h, layer.nextn.hnorm, nullptr, LLM_NORM_RMS, il);
     cb(h_norm, "mtp_hnorm", il);
 
-    ggml_tensor * cur = build_lora_mm(layer.nextn.eh_proj, ggml_concat(ctx0, e_norm, h_norm, 0), layer.nextn.eh_proj_s);
+    ggml_tensor * cur = build_lora_mm(layer.nextn.eh_proj, ggml_concat(ctx0, e_norm, h_norm, 0));
     cb(cur, "mtp_eh_proj", il);
 
     ggml_tensor * inpSA = cur;
@@ -673,9 +679,9 @@ llama_model_glm5_next::graph_mtp::graph_mtp(const llm_graph_params & params) :
     cb(moe_out, "mtp_ffn_moe_out", il);
 
     ggml_tensor * ffn_shexp = build_ffn(cur,
-            layer.ffn_up_shexp,   nullptr, nullptr,
-            layer.ffn_gate_shexp, nullptr, nullptr,
-            layer.ffn_down_shexp, nullptr, nullptr,
+            layer.ffn_up_shexp,   nullptr,
+            layer.ffn_gate_shexp, nullptr,
+            layer.ffn_down_shexp, nullptr,
             nullptr, LLM_FFN_SILU, LLM_FFN_PAR, il);
     cb(ffn_shexp, "mtp_ffn_shexp", il);
 
@@ -697,9 +703,8 @@ llama_model_glm5_next::graph_mtp::graph_mtp(const llm_graph_params & params) :
     cb(cur, "mtp_shared_head_norm", -1);
 
     ggml_tensor * head_w = layer.nextn.shared_head_head ? layer.nextn.shared_head_head : model.output;
-    ggml_tensor * head_s = layer.nextn.shared_head_head ? layer.nextn.shared_head_head_s : model.output_s;
     GGML_ASSERT(head_w && "GLM5-Next MTP: missing both nextn.shared_head_head and output");
-    cur = build_lora_mm(head_w, cur, head_s);
+    cur = build_lora_mm(head_w, cur);
     cb(cur, "result_output", -1);
 
     res->t_logits = cur;
@@ -775,9 +780,9 @@ llama_model_glm5_next::graph::graph(const llm_graph_params & params) :
 
         if ((uint32_t) il < hparams.n_layer_dense_lead) {
             cur = build_ffn(cur,
-                    layer.ffn_up,   nullptr, nullptr,
-                    layer.ffn_gate, nullptr, nullptr,
-                    layer.ffn_down, nullptr, nullptr,
+                    layer.ffn_up,   nullptr,
+                    layer.ffn_gate, nullptr,
+                    layer.ffn_down, nullptr,
                     nullptr, LLM_FFN_SILU, LLM_FFN_PAR, il);
             cb(cur, "ffn_out", il);
         } else {
@@ -795,9 +800,9 @@ llama_model_glm5_next::graph::graph(const llm_graph_params & params) :
             cb(moe_out, "ffn_moe_out", il);
 
             ggml_tensor * ffn_shexp = build_ffn(cur,
-                    layer.ffn_up_shexp,   nullptr, nullptr,
-                    layer.ffn_gate_shexp, nullptr, nullptr,
-                    layer.ffn_down_shexp, nullptr, nullptr,
+                    layer.ffn_up_shexp,   nullptr,
+                    layer.ffn_gate_shexp, nullptr,
+                    layer.ffn_down_shexp, nullptr,
                     nullptr, LLM_FFN_SILU, LLM_FFN_PAR, il);
             cb(ffn_shexp, "ffn_shexp", il);
 
@@ -833,7 +838,7 @@ llama_model_glm5_next::graph::graph(const llm_graph_params & params) :
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
-    cur = ggml_mul_mat(ctx0, model.output, cur);
+    cur = build_lora_mm(model.output, cur);
     cb(cur, "result_output", -1);
     res->t_logits = cur;
 }
@@ -848,7 +853,7 @@ ggml_tensor * llama_model_glm5_next::graph::build_kda_layer(
     const auto * mctx_cur = inp_rs->mctx;
 
     ggml_tensor * conv_states_all = mctx_cur->get_r_l(il);
-    ggml_tensor * conv_state_all  = build_rs(inp_rs, conv_states_all, hparams.n_embd_r(), n_seqs);
+    ggml_tensor * conv_state_all  = build_rs(inp_rs, conv_states_all, conv_states_all->ne[0], n_seqs);
 
     const int64_t kv_head  = mctx_cur->get_head();
     const int64_t mem_size = mctx_cur->get_size();
@@ -857,7 +862,8 @@ ggml_tensor * llama_model_glm5_next::graph::build_kda_layer(
     // G8: second half of a batch cut in two: the planes "s tokens back" for s >= n_seq_tokens lie in the first half;
     // they are its planes s - n_seq_tokens. Move them (highest first, a source is never overwritten before it is read)
     // before this graph writes its own planes s < n_seq_tokens.
-    const bool rs_carry = ubatch.rs_carry != 0 && K_rs > 1;
+    // Snapshot planes only: not with upstream's replay (cparams.rs_replay, LLAMA_RS_REPLAY), which keeps no planes.
+    const bool rs_carry = ubatch.rs_carry != 0 && K_rs > 1 && !cparams.rs_replay;
     if (rs_carry) {
         ggml_tensor * ssm_all = mctx_cur->get_s_l(il);
         for (int64_t s = K_rs - 1; s >= n_seq_tokens; --s) {
@@ -875,16 +881,16 @@ ggml_tensor * llama_model_glm5_next::graph::build_kda_layer(
         }
     }
 
-    ggml_tensor * Qcur = build_kda_conv1d(inp_rs, conv_states_all, conv_state_all, 0, cur, layer.wq, layer.ssm_q_conv, d_conv, head_dim, n_head_kda, n_seq_tokens, n_seqs);
-    ggml_tensor * Kcur = build_kda_conv1d(inp_rs, conv_states_all, conv_state_all, 1, cur, layer.wk, layer.ssm_k_conv, d_conv, head_dim, n_head_kda, n_seq_tokens, n_seqs);
-    ggml_tensor * Vcur = build_kda_conv1d(inp_rs, conv_states_all, conv_state_all, 2, cur, layer.wv, layer.ssm_v_conv, d_conv, head_dim, n_head_kda, n_seq_tokens, n_seqs);
+    ggml_tensor * Qcur = build_kda_conv1d(inp_rs, conv_states_all, conv_state_all, 0, cur, layer.wq, layer.ssm_q_conv, d_conv, head_dim, n_head_kda, n_seq_tokens, n_seqs, il);
+    ggml_tensor * Kcur = build_kda_conv1d(inp_rs, conv_states_all, conv_state_all, 1, cur, layer.wk, layer.ssm_k_conv, d_conv, head_dim, n_head_kda, n_seq_tokens, n_seqs, il);
+    ggml_tensor * Vcur = build_kda_conv1d(inp_rs, conv_states_all, conv_state_all, 2, cur, layer.wv, layer.ssm_v_conv, d_conv, head_dim, n_head_kda, n_seq_tokens, n_seqs, il);
     cb(Qcur, "kda_q_conv", il);
     cb(Kcur, "kda_k_conv", il);
     cb(Vcur, "kda_v_conv", il);
 
     // Decay gate, ssm_a holds -exp(A_log)
-    ggml_tensor * f_a = ggml_mul_mat(ctx0, layer.ssm_f_a, cur);
-    ggml_tensor * g1  = ggml_mul_mat(ctx0, layer.ssm_f_b, f_a);
+    ggml_tensor * f_a = build_lora_mm(layer.ssm_f_a, cur);
+    ggml_tensor * g1  = build_lora_mm(layer.ssm_f_b, f_a);
     g1 = ggml_add(ctx0, g1, layer.ssm_dt_b);
 
     ggml_tensor * A = ggml_reshape_3d(ctx0, layer.ssm_a, 1, n_head_kda, 1);
@@ -903,7 +909,7 @@ ggml_tensor * llama_model_glm5_next::graph::build_kda_layer(
 
     g1 = ggml_reshape_4d(ctx0, g1, head_dim, n_head_kda, n_seq_tokens, n_seqs);
 
-    ggml_tensor * beta = ggml_mul_mat(ctx0, layer.ssm_beta, cur);
+    ggml_tensor * beta = build_lora_mm(layer.ssm_beta, cur);
     beta = ggml_reshape_4d(ctx0, beta, 1, n_head_kda, n_seq_tokens, n_seqs);
     beta = ggml_sigmoid(ctx0, beta);
     cb(beta, "kda_beta", il);
@@ -927,8 +933,8 @@ ggml_tensor * llama_model_glm5_next::graph::build_kda_layer(
     cb(output, "kda_scan_out", il);
 
     // output gate, then RMSNorm(o) * Sigmoid(g2)
-    ggml_tensor * g_a = ggml_mul_mat(ctx0, layer.ssm_g_a, cur);
-    ggml_tensor * g2  = ggml_mul_mat(ctx0, layer.ssm_g_b, g_a);
+    ggml_tensor * g_a = build_lora_mm(layer.ssm_g_a, cur);
+    ggml_tensor * g2  = build_lora_mm(layer.ssm_g_b, g_a);
     g2 = ggml_reshape_3d(ctx0, g2, head_dim, n_head_kda, n_tokens);
 
     ggml_tensor * o      = ggml_reshape_3d(ctx0, output, head_dim, n_head_kda, n_tokens);
@@ -939,7 +945,7 @@ ggml_tensor * llama_model_glm5_next::graph::build_kda_layer(
 
     gated = (glm_fuse && ggml_is_contiguous(gated)) ? ggml_reshape_2d(ctx0, gated, d_inner, n_tokens)
                                                     : ggml_cont_2d(ctx0, gated, d_inner, n_tokens);
-    cur   = ggml_mul_mat(ctx0, layer.wo, gated);
+    cur   = build_lora_mm(layer.wo, gated);
     cb(cur, "kda_out", il);
 
     return cur;
@@ -972,16 +978,16 @@ ggml_tensor * llama_model_glm5_next::graph::build_kpool_select(
     const int64_t n_pool         = inp_kpool->pool_cells->ne[0];
     const int64_t n_new          = inp_kpool->n_new;
 
-    ggml_tensor * iq = ggml_mul_mat(ctx0, layer.indexer_attn_q_b, qr);
+    ggml_tensor * iq = build_lora_mm(layer.indexer_attn_q_b, qr);
     iq = ggml_reshape_3d(ctx0, iq, n_embd_indexer, n_indexer_head, n_tokens);
     cb(iq, "indexer_q", il);
 
     // Per-token key and pool gate scores, cached together
-    ggml_tensor * ik = ggml_mul_mat(ctx0, layer.indexer_attn_k, cur);
+    ggml_tensor * ik = build_lora_mm(layer.indexer_attn_k, cur);
     ik = build_norm(ik, layer.indexer_k_norm, layer.indexer_k_norm_b, LLM_NORM, il);
     cb(ik, "indexer_k", il);
 
-    ggml_tensor * ig = ggml_mul_mat(ctx0, layer.indexer_kpool_gate, cur);
+    ggml_tensor * ig = build_lora_mm(layer.indexer_kpool_gate, cur);
     cb(ig, "indexer_gate", il);
 
     // Cache rows store key | gate | pooled
@@ -1030,7 +1036,7 @@ ggml_tensor * llama_model_glm5_next::graph::build_kpool_select(
 
     ggml_tensor * sel_idx = nullptr;
     {
-        ggml_tensor * weights = ggml_mul_mat(ctx0, layer.indexer_proj, cur);
+        ggml_tensor * weights = build_lora_mm(layer.indexer_proj, cur);
         weights = ggml_scale(ctx0, weights, 1.0f / sqrtf(float(n_embd_indexer * n_indexer_head)));
         cb(weights, "indexer_weights", il);
 
@@ -1040,7 +1046,7 @@ ggml_tensor * llama_model_glm5_next::graph::build_kpool_select(
         static const int64_t lid_chunk = [] { const char * e = getenv("GLM5N_LID_CHUNK"); return e ? (int64_t) atoll(e) : (int64_t) 0; }();
         const int64_t n_top_pool_c = std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool);
         ggml_tensor * top_k_chunked = nullptr;
-        if (cparams.fused_lid && lid_chunk > 0 && n_tokens > lid_chunk) {
+        if (lid_chunk > 0 && n_tokens > lid_chunk) {
             for (int64_t t0 = 0; t0 < n_tokens; t0 += lid_chunk) {
                 const int64_t nt = std::min<int64_t>(lid_chunk, n_tokens - t0);
                 ggml_tensor * q_c = ggml_view_3d(ctx0, iq, iq->ne[0], iq->ne[1], nt, iq->nb[1], iq->nb[2], t0*iq->nb[2]);
@@ -1058,7 +1064,6 @@ ggml_tensor * llama_model_glm5_next::graph::build_kpool_select(
                 }
                 ggml_tensor * m_c = mv_cache[ci];
                 ggml_tensor * s_c = ggml_lightning_indexer(ctx0, q_c, pooled, w_c, m_c);
-                res->add_fused_node({LLM_FUSED_OP_LIGHTNING_INDEXER, s_c, il});
                 cb(s_c, "indexer_score", il);
                 ggml_tensor * tk = ggml_top_k(ctx0, s_c, n_top_pool_c); // [n_top_pool, nt], UNORDERED
                 ggml_tensor * ss = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, s_c, 1, n_pool, nt), tk);
@@ -1070,23 +1075,10 @@ ggml_tensor * llama_model_glm5_next::graph::build_kpool_select(
             top_k_chunked = ggml_cast(ctx0, ggml_cont(ctx0, top_k_chunked), GGML_TYPE_I32);
         }
 
+        // upstream e412c6f46: the fused lightning indexer is always used (the cparams flag and the unfused fallback are gone)
         ggml_tensor * score = nullptr;
-        if (top_k_chunked) {
-            // scored and selected above
-        } else if (cparams.fused_lid) {
+        if (!top_k_chunked) {
             score = ggml_lightning_indexer(ctx0, iq, pooled, weights, inp_kpool->pool_mask);
-            res->add_fused_node({LLM_FUSED_OP_LIGHTNING_INDEXER, score, il});
-        } else {
-            ggml_tensor * q_p = ggml_permute(ctx0, iq, 0, 2, 1, 3);     // [head_dim, n_tokens, n_head]
-            ggml_tensor * k_p = ggml_permute(ctx0, pooled, 0, 2, 1, 3); // [head_dim, n_pool, 1]
-
-            ggml_tensor * kq = ggml_mul_mat(ctx0, k_p, q_p);            // [n_pool, n_tokens, n_head]
-            kq = ggml_cont(ctx0, ggml_permute(ctx0, kq, 2, 1, 0, 3));   // [n_head, n_tokens, n_pool]
-            score = ggml_relu(ctx0, kq);
-            score = ggml_mul(ctx0, score, weights);
-            score = ggml_sum_rows(ctx0, score);                          // [1, n_tokens, n_pool]
-            score = ggml_cont(ctx0, ggml_permute(ctx0, score, 2, 1, 0, 3)); // [n_pool, n_tokens, 1]
-            score = ggml_add(ctx0, score, inp_kpool->pool_mask);
         }
         const int64_t n_top_pool = n_top_pool_c;
         ggml_tensor * top_k = nullptr;
@@ -1194,21 +1186,21 @@ llama_model_glm5_next::graph::build_dsa_layer(
 
     GGML_ASSERT(hparams.n_rot() == 0 && "GLM5-Next MLA is nope-only");
 
-    ggml_tensor * qr = ggml_mul_mat(ctx0, layer.wq_a, cur);
+    ggml_tensor * qr = build_lora_mm(layer.wq_a, cur);
     qr = build_norm(qr, layer.attn_q_a_norm, nullptr, LLM_NORM_RMS, il);
     cb(qr, "q_resid", il);
 
-    ggml_tensor * q = ggml_mul_mat(ctx0, layer.wq_b, qr);
+    ggml_tensor * q = build_lora_mm(layer.wq_b, qr);
     q = ggml_reshape_3d(ctx0, q, n_embd_head_qk_nope, n_head, n_tokens);
 
-    ggml_tensor * kv_cmpr = ggml_mul_mat(ctx0, layer.wkv_a_mqa, cur);
+    ggml_tensor * kv_cmpr = build_lora_mm(layer.wkv_a_mqa, cur);
     kv_cmpr = build_norm(kv_cmpr, layer.attn_kv_a_norm, nullptr, LLM_NORM_RMS, il);
     kv_cmpr = ggml_reshape_3d(ctx0, kv_cmpr, kv_lora_rank, 1, n_tokens);
     cb(kv_cmpr, "kv_cmpr", il);
 
     // absorb wk_b so the cache holds only the latent
     ggml_tensor * q_absorbed = ggml_permute(ctx0, q, 0, 2, 1, 3);
-    q_absorbed = ggml_mul_mat(ctx0, layer.wk_b, q_absorbed);
+    q_absorbed = build_lora_mm(layer.wk_b, q_absorbed);
     q_absorbed = ggml_permute(ctx0, q_absorbed, 0, 2, 1, 3);
     cb(q_absorbed, "q_absorbed", il);
 
@@ -1256,12 +1248,12 @@ llama_model_glm5_next::graph::build_dsa_layer(
         }
     }
 
-    ggml_tensor * out = build_attn_mha(q_absorbed, k, v, nullptr, mask, nullptr, nullptr, layer.wv_b, inp_kpool->n_sel, kq_scale, il);
+    ggml_tensor * out = build_attn_mha(q_absorbed, k, v, mask, nullptr, nullptr, nullptr, nullptr, layer.wv_b, inp_kpool->n_sel, kq_scale, il);
     fa_sel_idx  = nullptr;
     fa_sel_live = nullptr;
     cb(out, "kqv_out", il);
 
-    out = ggml_mul_mat(ctx0, layer.wo, out);
+    out = build_lora_mm(layer.wo, out);
     cb(out, "attn_out", il);
 
     return { out, sel };
