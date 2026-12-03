@@ -354,12 +354,6 @@ export default ts.config(
 		}
 	},
 	{
-		// type information for the app's own modules too, so svelte/no-navigation-without-resolve
-		// accepts a URL typed as ResolvedPathname, such as RouterService.chat(id)
-		files: ['src/**/*.ts'],
-		languageOptions: { parserOptions: { projectService: true } }
-	},
-	{
 		// Exclude generated build output and Storybook files from ESLint
 		ignores: [
 			'dist/**',
