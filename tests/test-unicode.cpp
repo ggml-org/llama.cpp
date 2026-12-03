@@ -129,6 +129,7 @@ int main() {
         "[一-龥぀-ゟ゠-ヿ]+",
         "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?| ?[\\p{P}\\p{S}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
     };
+    // the 1M-newline case only overflows on musl-sized stacks; on glibc it passes with the std::regex fallback too
     const struct {
         std::string text;
         std::vector<std::string> expected;
@@ -145,6 +146,12 @@ int main() {
         { "a\x01 b",           { "a", "\x01", " b" } },
         { "a  ",               { "a", "  " } },
         { "a1b22c333",         { "a", "1", "b", "22", "c", "333" } },
+        { "getUserByID",       { "get", "User", "By", "ID" } },
+        { "AbC",               { "Ab", "C" } },
+        { "aBc",               { "a", "Bc" } },
+        { "ABC",               { "ABC" } },
+        { "\u0301" "B",        { "\u0301", "B" } },
+        { "getUserByID HTTPServer ÀbcDÉf", { "get", "User", "By", "ID", " HTTPServer", " Àbc", "DÉf" } },
     };
     // run on a worker thread: musl gives pthreads a small stack, where the std::regex fallback overflows
     bool flint_success = true;

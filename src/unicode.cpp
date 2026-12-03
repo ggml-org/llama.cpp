@@ -1366,7 +1366,7 @@ static std::vector<size_t> unicode_regex_split_custom_youtu(const std::string & 
         if (cpt == 0xFF01 || cpt == 0x2026 || cpt == 0x201C || cpt == 0x201D ||
             cpt == 0x2018 || cpt == 0x2019 || cpt == 0x2014 || cpt == 0xFF1A ||
             cpt == 0xFF1B || cpt == 0xFF0C ||
-            (cpt >= 0x3000 && cpt <= 0x303F) || (cpt >= 0xFE30 && cpt <= 0xFE4F)) {
+            (cpt >= 0x3001 && cpt <= 0x303F) || (cpt >= 0xFE30 && cpt <= 0xFE4F)) {
             return 2;
         }
         if (cpt >= 0x3105 && cpt <= 0x312F) {
@@ -1414,13 +1414,15 @@ static std::vector<size_t> unicode_regex_split_custom_youtu(const std::string & 
     return bpe_offsets;
 }
 
-// flint pre-tokenizer, part 3: case-aware words, punctuation runs, whitespace runs
+// flint pre-tokenizer, part 3: case-split words, punctuation runs, whitespace runs
 // the std::regex fallback recurses per char of a whitespace run and overflows small thread stacks
 static std::vector<size_t> unicode_regex_split_custom_flint_words(const std::string & text, const std::vector<size_t> & offsets) {
     std::vector<size_t> bpe_offsets;
     bpe_offsets.reserve(offsets.size());
 
     const auto cpts = unicode_cpts_from_utf8(text);
+
+    static const uint32_t OUT_OF_RANGE = 0xFFFFFFFF;
 
     size_t start = 0;
     for (auto offset : offsets) {
@@ -1429,17 +1431,21 @@ static std::vector<size_t> unicode_regex_split_custom_flint_words(const std::str
         assert(offset_end <= cpts.size());
         start = offset_end;
 
-        static const uint32_t OUT_OF_RANGE = 0xFFFFFFFF;
         auto _get_cpt = [&] (const size_t pos) -> uint32_t {
             return (offset_ini <= pos && pos < offset_end) ? cpts[pos] : OUT_OF_RANGE;
         };
         auto _get_flags = [&] (const size_t pos) -> unicode_cpt_flags {
             return (offset_ini <= pos && pos < offset_end) ? unicode_cpt_flags_from_cpt(cpts[pos]) : unicode_cpt_flags{};
         };
-        // the collapsed regex loses letter case, so a word is a whole letter/mark run
-        auto _is_letter = [&] (const size_t pos) {
+        // [\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]: letters except lowercase, plus marks
+        auto _is_upper_class = [&] (const size_t pos) {
             const auto f = _get_flags(pos);
-            return f.is_letter || f.is_accent_mark;
+            return f.is_accent_mark || (f.is_letter && !f.is_lowercase);
+        };
+        // [\p{Ll}\p{Lm}\p{Lo}\p{M}]: letters except uppercase, plus marks (Lt shares the Lm/Lo byte)
+        auto _is_lower_class = [&] (const size_t pos) {
+            const auto f = _get_flags(pos);
+            return f.is_accent_mark || (f.is_letter && !f.is_uppercase);
         };
         auto _is_ps = [&] (const size_t pos) {
             const auto f = _get_flags(pos);
@@ -1455,16 +1461,8 @@ static std::vector<size_t> unicode_regex_split_custom_flint_words(const std::str
             prev_end = end;
         };
 
-        // end of the word alternative starting at pos, or pos when it does not match
-        auto _word_end = [&] (const size_t pos) -> size_t {
-            size_t end = pos;
-            while (_is_letter(end)) {
-                end++;
-            }
-            if (end == pos) {
-                return pos;
-            }
-            // optional contraction suffix; the regex classes are ASCII-only, so no case folding
+        // optional contraction suffix; the regex classes are ASCII-only, so no case folding
+        auto _contraction = [&] (size_t end) -> size_t {
             if (_get_cpt(end) == '\'' && end + 1 < offset_end) {
                 const uint32_t c1 = _get_cpt(end + 1);
                 if (c1 == 's' || c1 == 'S' || c1 == 't' || c1 == 'T' || c1 == 'm' || c1 == 'M' || c1 == 'd' || c1 == 'D') {
@@ -1482,18 +1480,75 @@ static std::vector<size_t> unicode_regex_split_custom_flint_words(const std::str
             return end;
         };
 
+        // [\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+
+        auto _word_alt1 = [&] (const size_t pos) -> size_t {
+            size_t upper_end = pos;
+            while (_is_upper_class(upper_end)) {
+                upper_end++;
+            }
+            size_t end = pos;
+            if (_is_lower_class(upper_end)) {
+                end = upper_end;
+                while (_is_lower_class(end)) {
+                    end++;
+                }
+            } else {
+                // the greedy upper run gives back its last lower-class char
+                for (size_t i = upper_end; i > pos; i--) {
+                    if (_is_lower_class(i - 1)) {
+                        end = i;
+                        break;
+                    }
+                }
+            }
+            return end == pos ? pos : _contraction(end);
+        };
+
+        // [\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*
+        auto _word_alt2 = [&] (const size_t pos) -> size_t {
+            size_t end = pos;
+            while (_is_upper_class(end)) {
+                end++;
+            }
+            if (end == pos) {
+                return pos;
+            }
+            while (_is_lower_class(end)) {
+                end++;
+            }
+            return _contraction(end);
+        };
+
+        // [^\r\n\p{L}\p{N}]
+        auto _lead = [&] (const size_t pos) -> bool {
+            const uint32_t cpt = _get_cpt(pos);
+            const auto flags = _get_flags(pos);
+            return !(cpt == '\r' || cpt == '\n' || flags.is_letter || flags.is_number);
+        };
+
         for (size_t pos = offset_ini; pos < offset_end; /* pos++ */) {
             const uint32_t cpt = _get_cpt(pos);
             const auto flags = _get_flags(pos);
 
-            // words, with optional leading [^\r\n\p{L}\p{N}]
-            size_t word_end = _word_end(pos);
-            const bool lead = !(cpt == '\r' || cpt == '\n' || flags.is_letter || flags.is_number);
-            if (lead) {
-                const size_t e = _word_end(pos + 1);
+            // words: the optional leading [^\r\n\p{L}\p{N}] is tried first within each alternative
+            size_t word_end = pos;
+            if (_lead(pos)) {
+                const size_t e = _word_alt1(pos + 1);
                 if (e > pos + 1) {
                     word_end = e;
                 }
+            }
+            if (word_end == pos) {
+                word_end = _word_alt1(pos);
+            }
+            if (word_end == pos && _lead(pos)) {
+                const size_t e = _word_alt2(pos + 1);
+                if (e > pos + 1) {
+                    word_end = e;
+                }
+            }
+            if (word_end == pos) {
+                word_end = _word_alt2(pos);
             }
             if (word_end > pos) {
                 _add_token(pos);
@@ -1765,6 +1820,8 @@ static std::vector<size_t> unicode_regex_split_custom_raon(const std::string & t
 static std::vector<size_t> unicode_regex_split_custom(const std::string & text, const std::string & regex_expr, const std::vector<size_t> & offsets) {
     std::vector<size_t> bpe_offsets;
 
+    // the dispatch keys must match the regex_exprs in llama-vocab.cpp byte for byte;
+    // drift silently disables the custom splitter and falls back to std::regex
     if (regex_expr == "'s|'t|'re|'ve|'m|'ll|'d| ?\\p{L}+| ?\\p{N}+| ?[^\\s\\p{L}\\p{N}]+|\\s+(?!\\S)") {
         bpe_offsets = unicode_regex_split_custom_gpt2(text, offsets);
     } else if (
