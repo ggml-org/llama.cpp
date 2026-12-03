@@ -468,11 +468,7 @@ static __global__ void quantize_mmq_mxfp4(const src_t * __restrict__ x,
         const int64_t i0 = warp_start_offset + b * vals_per_scale + lane_id_32;
         const float xi = (i0 < ne00) ? ggml_cuda_cast<float>(x[base_pos + i0]) : 0.0f;
 
-        float amax = fabsf(xi);
-#pragma unroll
-        for (int mask = 16; mask > 0; mask >>= 1) {
-            amax = fmaxf(amax, ggml_cuda_shfl_xor(amax, mask, WARP_SIZE));
-        }
+        const float amax = warp_reduce_max<vals_per_scale>(fabsf(xi));
 
         const uint8_t e = compute_e8m0_scale(amax);
         scales[b] = e;
@@ -576,10 +572,7 @@ static __global__ void quantize_mmq_q8_1(
     amax = fmaxf(amax, fabsf(xi.w));
 
     // Exchange max. abs. value between vals_per_scale/4 threads.
-#pragma unroll
-    for (int offset = vals_per_scale/8; offset > 0; offset >>= 1) {
-        amax = fmaxf(amax, ggml_cuda_shfl_xor(amax, offset, WARP_SIZE));
-    }
+    amax = warp_reduce_max<vals_per_scale/4>(amax);
 
     const float d_inv = 127.0f / amax;
     char4 q;
