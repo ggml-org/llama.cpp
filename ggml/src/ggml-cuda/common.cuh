@@ -633,26 +633,28 @@ static __device__ __forceinline__ float warp_reduce_max_impl(float x) {
     static_assert(stride > 0 && (stride & (stride - 1)) == 0, "stride must be a power of two");
     static_assert(width*stride <= 64, "reduction group exceeds maximum warp size");
 #if defined(GGML_USE_HIP)
-    if constexpr (stride == 1 && width >= 2 && width <= 64 && width <= ggml_cuda_get_physical_warp_size()) {
-        if constexpr (width >= 2) {
+    if constexpr (width*stride <= ggml_cuda_get_physical_warp_size()) {
+        constexpr int offset_first = width*stride/2;
+        if constexpr (stride == 1 && offset_first >= 1) {
             asm("v_nop\n\tv_nop\n\tv_max_f32_dpp %0, %0, %0 quad_perm:[1,0,3,2]" : "+v"(x));
         }
-        if constexpr (width >= 4) {
+        if constexpr (stride <= 2 && offset_first >= 2) {
             asm("v_nop\n\tv_nop\n\tv_max_f32_dpp %0, %0, %0 quad_perm:[2,3,0,1]" : "+v"(x));
         }
-        if constexpr (width == 8) {
-            asm("v_nop\n\tv_nop\n\tv_max_f32_dpp %0, %0, %0 row_half_mirror" : "+v"(x));
+        if constexpr (stride <= 8 && offset_first >= 8) {
+            asm("v_nop\n\tv_nop\n\tv_max_f32_dpp %0, %0, %0 row_ror:8" : "+v"(x));
         }
-        if constexpr (width >= 16) {
-            asm(
-                "v_nop\n\tv_nop\n\tv_max_f32_dpp %0, %0, %0 row_ror:8\n\t"
-                "v_nop\n\tv_nop\n\tv_max_f32_dpp %0, %0, %0 row_ror:4"
-                : "+v"(x));
+        if constexpr (stride <= 4 && offset_first >= 4) {
+            if constexpr (offset_first >= 8) {
+                // row_ror:4 is equivalent to XOR4 after the XOR8 reduction.
+                asm("v_nop\n\tv_nop\n\tv_max_f32_dpp %0, %0, %0 row_ror:4" : "+v"(x));
+            } else if constexpr (stride == 1) {
+                asm("v_nop\n\tv_nop\n\tv_max_f32_dpp %0, %0, %0 row_half_mirror" : "+v"(x));
+            } else {
+                x = fmaxf(x, ggml_cuda_shfl_xor(x, 4, width*stride));
+            }
         }
-        if constexpr (width == 32) {
-            return fmaxf(x, ggml_hip_swizzle<GGML_HIP_SWIZZLE_SWAP16>(x));
-        }
-        if constexpr (width == 64) {
+        if constexpr (width == 64 && stride == 1) {
             // Only rows 1 and 3 receive the previous row's maximum, then rows 2 and 3 receive the first half-wave's maximum.
             asm(
                 "v_nop\n\tv_nop\n\tv_max_f32_dpp %0, %0, %0 row_bcast:15 row_mask:0xa\n\t"
@@ -663,28 +665,13 @@ static __device__ __forceinline__ float warp_reduce_max_impl(float x) {
             } else {
                 return ggml_cuda_shfl(x, 63, 64);
             }
-        }
-        return x;
-    } else if constexpr (stride > 1 && width*stride <= ggml_cuda_get_physical_warp_size()) {
-        if constexpr (stride <= 2 && width*stride > 2) {
-            asm("v_nop\n\tv_nop\n\tv_max_f32_dpp %0, %0, %0 quad_perm:[2,3,0,1]" : "+v"(x));
-        }
-        if constexpr (stride <= 8 && width*stride > 8) {
-            asm("v_nop\n\tv_nop\n\tv_max_f32_dpp %0, %0, %0 row_ror:8" : "+v"(x));
-        }
-        if constexpr (stride <= 4 && width*stride > 4) {
-            if constexpr (width*stride > 8) {
-                // XOR8 has already reduced the two possible sources of row_ror:4.
-                asm("v_nop\n\tv_nop\n\tv_max_f32_dpp %0, %0, %0 row_ror:4" : "+v"(x));
-            } else {
-                x = fmaxf(x, ggml_cuda_shfl_xor(x, 4, width*stride));
+        } else {
+            if constexpr (stride <= 16 && offset_first >= 16) {
+                x = fmaxf(x, ggml_hip_swizzle<GGML_HIP_SWIZZLE_SWAP16>(x));
             }
-        }
-        if constexpr (stride <= 16 && width*stride > 16) {
-            x = fmaxf(x, ggml_hip_swizzle<GGML_HIP_SWIZZLE_SWAP16>(x));
-        }
-        if constexpr (stride <= 32 && width*stride > 32) {
-            x = fmaxf(x, ggml_cuda_shfl_xor(x, 32, width*stride));
+            if constexpr (stride <= 32 && offset_first >= 32) {
+                x = fmaxf(x, ggml_cuda_shfl_xor(x, 32, width*stride));
+            }
         }
         return x;
     } else
