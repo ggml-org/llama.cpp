@@ -437,9 +437,9 @@ bool server_http_context::init_listener(const common_params & params) {
             );
             return httplib::Server::HandlerResponse::Handled;
         }
-        if (params.cors_credentials && params.cors_origins == "*") {
-            // special case: echo back the Origin header to allow any origin to access the server with credentials
-            res.set_header("Access-Control-Allow-Origin", req.get_header_value("Origin"));
+        if (params.cors_origins == "*") {
+            // any origin: with credentials the header can't be "*", so the request's own origin is echoed back
+            res.set_header("Access-Control-Allow-Origin", params.cors_credentials ? req.get_header_value("Origin") : "*");
         } else if (params.cors_origins == "localhost") {
             // special case: same-origin only, no CORS header needed
         } else {
