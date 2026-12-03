@@ -144,7 +144,7 @@ int main(void) {
 
     // --- Simple filename tests ---
     test("simple binary file",          true,  "file.bin");
-    test("japanese filename",           true,  u8"日本式ファイルの芸術.bin");
+    test("japanese filename",           true,  "\xe6\x97\xa5\xe6\x9c\xac\xe5\xbc\x8f\xe3\x83\x95\xe3\x82\xa1\xe3\x82\xa4\xe3\x83\xab\xe3\x81\xae\xe8\x8a\xb8\xe8\xa1\x93.bin"); // 日本式ファイルの芸術.bin
 
     // --- Path traversal (no subdirs) ---
     test("dotdot slash",                false, "../bad.bin");
