@@ -1613,6 +1613,14 @@ int32_t llama_memory_recurrent::tape_alloc(uint32_t n_rows) {
         return tape_status > 0 ? TAPE_OK : tape_status;
     }
 
+    // replay (LLAMA_RS_REPLAY=1) keeps one state plane and pending inputs, not the n_rs_seq snapshots the rebuild
+    // graph reads, so a tape rebuild would produce a wrong state. Refused once (tape_status keeps the answer).
+    if (rs_replay) {
+        LLAMA_LOG_WARN("%s: LLAMA_RS_REPLAY=1: the speculative tape is not supported with replay rollback, refused\n", __func__);
+        tape_status = TAPE_E_UNSUPPORTED;
+        return tape_status;
+    }
+
     // what the rebuild graph supports: F32 rows, rollback snapshots on (the GDN op with K = n_rs_seq + 1)
     const uint32_t d_conv = hparams.ssm_d_conv;
     const uint32_t H_v    = hparams.ssm_dt_rank;
@@ -1919,6 +1927,12 @@ size_t llama_memory_recurrent::tape_read_state(llama_seq_id seq_id, uint32_t pla
 int32_t llama_memory_recurrent::tape_save_alloc() {
     if (tape_save_status != 0) {
         return tape_save_status > 0 ? TAPE_OK : tape_save_status;
+    }
+    // replay (LLAMA_RS_REPLAY=1): no snapshots to checkpoint, see tape_alloc. Refused once (tape_save_status keeps it).
+    if (rs_replay) {
+        LLAMA_LOG_WARN("%s: LLAMA_RS_REPLAY=1: the speculative tape device checkpoint is not supported with replay rollback, refused\n", __func__);
+        tape_save_status = TAPE_E_UNSUPPORTED;
+        return tape_save_status;
     }
     if (tape_status <= 0) {
         return tape_status < 0 ? tape_status : (int32_t) TAPE_E_NOT_ARMED;
