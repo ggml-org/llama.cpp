@@ -701,7 +701,7 @@ static __device__ __forceinline__ float warp_reduce_max(float x) {
 template<int width = WARP_SIZE, bool only_lane0_is_used = false, int stride = 1, int n>
 static __device__ __forceinline__ void warp_reduce_max(float (&x)[n]) {
 #if defined(GGML_USE_HIP)
-    if constexpr (stride == 1 && (width == 16 || width == 32) && width <= ggml_cuda_get_physical_warp_size() && n >= 2) {
+    if constexpr (stride == 1 && (width == 8 || width == 16 || width == 32 || width == 64) && width <= ggml_cuda_get_physical_warp_size() && n >= 2) {
         // Allow for a preceding VALU write to EXEC as well as a write to an input VGPR.
 #pragma unroll
         for (int i = 0; i < n/4*4; i += 4) {
@@ -715,6 +715,12 @@ static __device__ __forceinline__ void warp_reduce_max(float (&x)[n]) {
                 "v_max_f32_dpp %1, %1, %1 quad_perm:[2,3,0,1]\n\t"
                 "v_max_f32_dpp %2, %2, %2 quad_perm:[2,3,0,1]\n\t"
                 "v_max_f32_dpp %3, %3, %3 quad_perm:[2,3,0,1]\n\t"
+                ".if %4 == 8\n\t"
+                "v_max_f32_dpp %0, %0, %0 row_half_mirror\n\t"
+                "v_max_f32_dpp %1, %1, %1 row_half_mirror\n\t"
+                "v_max_f32_dpp %2, %2, %2 row_half_mirror\n\t"
+                "v_max_f32_dpp %3, %3, %3 row_half_mirror\n\t"
+                ".else\n\t"
                 "v_max_f32_dpp %0, %0, %0 row_ror:8\n\t"
                 "v_max_f32_dpp %1, %1, %1 row_ror:8\n\t"
                 "v_max_f32_dpp %2, %2, %2 row_ror:8\n\t"
@@ -722,8 +728,20 @@ static __device__ __forceinline__ void warp_reduce_max(float (&x)[n]) {
                 "v_max_f32_dpp %0, %0, %0 row_ror:4\n\t"
                 "v_max_f32_dpp %1, %1, %1 row_ror:4\n\t"
                 "v_max_f32_dpp %2, %2, %2 row_ror:4\n\t"
-                "v_max_f32_dpp %3, %3, %3 row_ror:4"
-                : "+&v"(x[i]), "+&v"(x[i + 1]), "+&v"(x[i + 2]), "+&v"(x[i + 3]));
+                "v_max_f32_dpp %3, %3, %3 row_ror:4\n\t"
+                ".endif\n\t"
+                ".if %4 == 64\n\t"
+                "v_max_f32_dpp %0, %0, %0 row_bcast:15 row_mask:0xa\n\t"
+                "v_max_f32_dpp %1, %1, %1 row_bcast:15 row_mask:0xa\n\t"
+                "v_max_f32_dpp %2, %2, %2 row_bcast:15 row_mask:0xa\n\t"
+                "v_max_f32_dpp %3, %3, %3 row_bcast:15 row_mask:0xa\n\t"
+                "v_max_f32_dpp %0, %0, %0 row_bcast:31 row_mask:0xc\n\t"
+                "v_max_f32_dpp %1, %1, %1 row_bcast:31 row_mask:0xc\n\t"
+                "v_max_f32_dpp %2, %2, %2 row_bcast:31 row_mask:0xc\n\t"
+                "v_max_f32_dpp %3, %3, %3 row_bcast:31 row_mask:0xc\n\t"
+                "s_nop 1\n\t"
+                ".endif"
+                : "+&v"(x[i]), "+&v"(x[i + 1]), "+&v"(x[i + 2]), "+&v"(x[i + 3]) : "n"(width));
         }
         if constexpr (n % 4 >= 2) {
             constexpr int i = n/4*4;
@@ -734,18 +752,43 @@ static __device__ __forceinline__ void warp_reduce_max(float (&x)[n]) {
                 "v_nop\n\t"
                 "v_max_f32_dpp %0, %0, %0 quad_perm:[2,3,0,1]\n\t"
                 "v_max_f32_dpp %1, %1, %1 quad_perm:[2,3,0,1]\n\t"
+                ".if %2 == 8\n\t"
+                "v_nop\n\t"
+                "v_max_f32_dpp %0, %0, %0 row_half_mirror\n\t"
+                "v_max_f32_dpp %1, %1, %1 row_half_mirror\n\t"
+                ".else\n\t"
                 "v_nop\n\t"
                 "v_max_f32_dpp %0, %0, %0 row_ror:8\n\t"
                 "v_max_f32_dpp %1, %1, %1 row_ror:8\n\t"
                 "v_nop\n\t"
                 "v_max_f32_dpp %0, %0, %0 row_ror:4\n\t"
-                "v_max_f32_dpp %1, %1, %1 row_ror:4"
-                : "+&v"(x[i]), "+&v"(x[i + 1]));
+                "v_max_f32_dpp %1, %1, %1 row_ror:4\n\t"
+                ".endif\n\t"
+                ".if %2 == 64\n\t"
+                "v_nop\n\t"
+                "v_max_f32_dpp %0, %0, %0 row_bcast:15 row_mask:0xa\n\t"
+                "v_max_f32_dpp %1, %1, %1 row_bcast:15 row_mask:0xa\n\t"
+                "v_nop\n\t"
+                "v_max_f32_dpp %0, %0, %0 row_bcast:31 row_mask:0xc\n\t"
+                "v_max_f32_dpp %1, %1, %1 row_bcast:31 row_mask:0xc\n\t"
+                "s_nop 1\n\t"
+                ".endif"
+                : "+&v"(x[i]), "+&v"(x[i + 1]) : "n"(width));
         }
         if constexpr (width == 32) {
 #pragma unroll
             for (int i = 0; i < n/2*2; ++i) {
                 x[i] = fmaxf(x[i], ggml_hip_swizzle<GGML_HIP_SWIZZLE_SWAP16>(x[i]));
+            }
+        }
+        if constexpr (width == 64) {
+#pragma unroll
+            for (int i = 0; i < n/2*2; ++i) {
+                if constexpr (only_lane0_is_used) {
+                    x[i] = ggml_hip_dpp_update<GGML_HIP_DPP_WAVE_ROR_1>(x[i]);
+                } else {
+                    x[i] = ggml_hip_readlane<63>(x[i]);
+                }
             }
         }
         if constexpr (n % 2 != 0) {
