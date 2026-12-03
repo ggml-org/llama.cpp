@@ -1647,7 +1647,9 @@ static int ggml_cuda_try_fuse_loop_ctrl(ggml_backend_cuda_context * cuda_ctx, gg
 
 // short conv: CONCAT(past, cur^T) -> the state store -> SSM_CONV -> RESHAPE -> [taps] -> ADD(cur) -> SCALE [-> ADD]
 // each tap: VIEW(x) -> TRANSPOSE -> CONT -> RESHAPE, [RESHAPE(dyn)], VIEW(dyn) -> MUL -> RESHAPE -> ADD
-static int ggml_cuda_try_fuse_short_conv(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+// with opt (from graph_optimize) the subgraph is only matched, and the memory that the fusion needs is planned
+static int ggml_cuda_try_fuse_short_conv(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i,
+        ggml_backend_graph_optimize_params * opt = nullptr) {
     // the subgraph nodes: 5 for the concat, state store and conv, 7 per tap, 3 for the adds and the scale
     constexpr int MAX_NODES = 8 + 7*GGML_CUDA_SHORT_CONV_MAX_K;
 
@@ -1872,19 +1874,40 @@ static int ggml_cuda_try_fuse_short_conv(ggml_backend_cuda_context * cuda_ctx, g
         return 0;
     }
 
+    // one thread runs the whole sequence of a channel up to this length, longer sequences are split into runs
+    constexpr int64_t one_run_max = 8;
+
+    if (opt) {
+        if (Ts > one_run_max) {
+            // the runs read cur until the last one writes dst, so dst must not be in place over cur
+            opt->add_alloc_dep(opt->user_data, const_cast<ggml_tensor *>(cur), dst);
+            if (kw == 1 && opt->add_scratch) {
+                // memory for a copy of past when past is the state cell, the CONCAT keeps a reference to it
+                ggml_tensor * scratch = opt->add_scratch(opt->user_data, K1*C*S*sizeof(float), cgraph->nodes[i], dst);
+                scratch->extra = dst;
+                cgraph->nodes[i]->extra = scratch;
+            }
+        }
+        return n - 1;
+    }
+
     // the kernel reads past, cur, w, the taps and the residual and writes the state and dst. a thread reads the residual
     // and cur at a token right before it writes dst there, so dst may be either of them in place when one thread has
-    // the whole sequence, else cur is read from a copy; any other overlap is rejected
+    // the whole sequence; any other overlap is rejected
     const bool cur_in_place = cur->data == dst->data;
     // one thread runs the whole sequence of a channel, so it reads all its inputs before it writes any output
-    const bool one_run      = Ts <= 8;
+    const bool one_run      = cur_in_place || Ts <= one_run_max;
     // with the recurrent states read in place from the cache, past is the cell itself: a thread reads the K - 1 past
     // values of its channel into registers before it stores the new ones at the same addresses, so the exact alias is
-    // safe when one thread has the whole sequence; when the threads split a sequence into runs, past is read from a copy
-    const bool past_is_cell = kw == 1 && past->data == cell->data &&
-        (one_run || (past->nb[1] == (size_t) K1*sizeof(float) && past->nb[2] >= (size_t) K1*C*sizeof(float))) &&
+    // safe when one thread has the whole sequence
+    // with runs, past is read from a copy in the scratch memory from graph_optimize, without it the alias is rejected
+    const ggml_tensor * scratch = (const ggml_tensor *) cgraph->nodes[i]->extra;
+    const bool past_copy    = !one_run && scratch && scratch->extra == dst && scratch->data &&
+        ggml_nbytes(scratch) >= (size_t) K1*C*S*sizeof(float) &&
+        past->nb[1] == (size_t) K1*sizeof(float) && past->nb[2] >= (size_t) K1*C*sizeof(float);
+    const bool past_is_cell = kw == 1 && past->data == cell->data && (one_run || past_copy) &&
         past->nb[1] == (size_t) ch_s*sizeof(float) && past->nb[2] == (size_t) seq_s*sizeof(float);
-    if ((!cur_in_place && ggml_cuda_tensors_overlap(cur, dst)) ||
+    if ((cur_in_place && Ts > 64) || (!cur_in_place && ggml_cuda_tensors_overlap(cur, dst)) ||
         (resid && resid->data != dst->data && ggml_cuda_tensors_overlap(resid, dst)) ||
         ggml_cuda_tensors_overlap(cell, dst) || (resid && ggml_cuda_tensors_overlap(resid, cell))) {
         return 0;
@@ -1927,20 +1950,12 @@ static int ggml_cuda_try_fuse_short_conv(ggml_backend_cuda_context * cuda_ctx, g
     args.scale        = ggml_get_op_params_f32(sc, 0);
     args.bias         = ggml_get_op_params_f32(sc, 1);
 
-    ggml_cuda_pool_alloc<float> past_copy(cuda_ctx->pool());
     if (past_is_cell && !one_run) {
-        past_copy.alloc(K1*C*S);
-        CUDA_CHECK(cudaMemcpy2DAsync(past_copy.get(), K1*C*sizeof(float), past->data, past->nb[2], K1*C*sizeof(float), S,
+        CUDA_CHECK(cudaMemcpy2DAsync(scratch->data, K1*C*sizeof(float), past->data, past->nb[2], K1*C*sizeof(float), S,
                 cudaMemcpyDeviceToDevice, cuda_ctx->stream()));
-        args.past    = past_copy.get();
+        args.past    = (const float *) scratch->data;
         args.past_s1 = K1;
         args.past_s2 = K1*C;
-    }
-    ggml_cuda_pool_alloc<float> cur_copy(cuda_ctx->pool());
-    if (cur_in_place && !one_run) {
-        cur_copy.alloc(C*Ts*S);
-        CUDA_CHECK(cudaMemcpyAsync(cur_copy.get(), cur->data, C*Ts*S*sizeof(float), cudaMemcpyDeviceToDevice, cuda_ctx->stream()));
-        args.cur = cur_copy.get();
     }
 
     ggml_cuda_op_short_conv(*cuda_ctx, args);
@@ -2535,6 +2550,14 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
         }
     }
     for (int i = 0; i < cgraph->n_nodes; ++i) {
+        // the Inkling 2 short conv: an alloc dep and scratch memory for long sequences
+        if (cgraph->nodes[i]->op == GGML_OP_CONCAT) {
+            if (const int n = ggml_cuda_try_fuse_short_conv(cuda_ctx, cgraph, i, params)) {
+                i += n;
+                continue;
+            }
+        }
+
         // Keep the inputs of the fused gate/up/GLU MMQ kernel alive until the GLU so that they cannot alias its output (under op offload the weights are buffer copies).
         if (i + 2 < cgraph->n_nodes && cgraph->nodes[i + 2]->op == GGML_OP_GLU) {
             ggml_tensor * glu  = cgraph->nodes[i + 2];
