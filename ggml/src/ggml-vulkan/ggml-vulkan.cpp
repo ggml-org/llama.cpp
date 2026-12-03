@@ -2616,6 +2616,9 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         } else if (device->vendor_id == VK_VENDOR_ID_QUALCOMM && device->coopmat_support) {
             m_warptile     = { 64, 64, 64, 16, 64, 64, 1, tm_l, tn_l, tk_l, 64 };
             m_warptile_mmq = { 64, 64, 64, 32, 64, 64, 1, tm_m, tn_m, tk_m, 64 };
+            // Two 64x64 coopmat warps do not fit in 32 KB of shared memory, which disables mul_mat_id
+            m_warptile_id    = { 64, 64, 64, 16, 64, 64, 1, tm_m, tn_m, tk_m, 64 };
+            m_warptile_mmqid = { 64, 64, 64, 32, 64, 64, 1, tm_m, tn_m, tk_m, 64 };
         }
 
         l_mmq_wg_denoms = l_wg_denoms = {128, 128, 1 };
