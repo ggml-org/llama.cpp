@@ -86,7 +86,7 @@ Settings that must stay exactly the same between the runs, including set versus 
 
 Settings that can differ:
 
-- `GGML_OPENVINO_SPILL_DIR`: optional on the first run and ignored in cache-only mode. Host-weight release is disabled in cache-only mode.
+- `GGML_OPENVINO_SPILL` and `GGML_OPENVINO_SPILL_DIR`: optional on the first run and ignored in cache-only mode. Host-weight release is disabled in cache-only mode.
 - `GGML_OPENVINO_DISABLE_REMOTE_OUTPUTS`: changes only the output bindings.
 - `GGML_OPENVINO_KV_SLICE`: a runtime binding option for dynamic graphs. The same dynamic compiled graph accepts full-capacity and live-prefix attention K/V tensors. Eligibility: [KV cache binding](#kv-cache-binding).
 

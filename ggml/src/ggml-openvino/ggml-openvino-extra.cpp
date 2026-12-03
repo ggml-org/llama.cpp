@@ -128,8 +128,8 @@ constexpr env_var env_vars[] = {
     // Text
     {"GGML_OPENVINO_DEVICE", env_type::STR},
     {"GGML_OPENVINO_CACHE_DIR", env_type::STR},
+    {"GGML_OPENVINO_SPILL", env_type::FLOAT},
     {"GGML_OPENVINO_SPILL_DIR", env_type::STR},
-    {"GGML_OPENVINO_SPILL_RESIDENT", env_type::FLOAT},
     {"GGML_OPENVINO_DEBUG_NODE", env_type::STR},
     {"GGML_OPENVINO_COMPILED_MODEL_CACHE_DIR", env_type::STR},
     {"GGML_OPENVINO_NPU_COMPILE_CONFIG", env_type::STR},
@@ -276,9 +276,9 @@ std::string checked_env_value(const env_var & var, const char * value) {
         if (end == value || !trim_spaces(end).empty()) {
             GGML_ABORT("ggml-openvino: %s=%s is not valid, use a number", var.name, value);
         }
-        if (std::strcmp(var.name, "GGML_OPENVINO_SPILL_RESIDENT") == 0 && !(number >= 0 && number <= 1)) {
-            GGML_ABORT("ggml-openvino: %s=%s is not valid, use a fraction of the weights from 0 to 1 (0.1)", var.name,
-                       value);
+        if (std::strcmp(var.name, "GGML_OPENVINO_SPILL") == 0 && !(number >= 0 && number <= 1)) {
+            GGML_ABORT("ggml-openvino: %s=%s is not valid, use 0 (off), 1 (on) or a fraction in between (0.1)",
+                       var.name, value);
         }
         break;
     }

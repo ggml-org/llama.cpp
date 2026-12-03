@@ -611,13 +611,15 @@ On the NPU, the cache holds the compiled models without weights, plus one shared
 With the default settings, the GPU and CPU plugins keep their own copy of the weights next to the copy of the backend while a model compiles. On integrated GPUs, both copies are in system RAM. The settings below lower that peak. They do not change the output.
 
 ```bash
-# GPU or CPU, large model: back the host buffers with a file, so the kernel can drop their pages.
-# Use a directory on a local disk (not tmpfs) with free space of about the model size. Can lower prompt speed.
+# GPU or CPU, large model: back the host buffers with files, so the kernel can drop their pages.
+# Needs free disk space of about the model size. Can lower prompt speed.
+export GGML_OPENVINO_SPILL=1
+# Linux, instead of 1: also keep at most 10% of the spilled weights in RAM while the model loads and compiles, when
+# RAM is free too. The first token can come later, while the weights are written to disk.
+export GGML_OPENVINO_SPILL=0.1
+# The files go to /var/tmp. Another directory, on a local disk (not tmpfs):
 export GGML_OPENVINO_SPILL_DIR=$HOME/ov_spill
 mkdir -p $GGML_OPENVINO_SPILL_DIR
-# Linux: while the model loads and compiles, keep at most 10% of the spilled weights in RAM, also when RAM is free.
-# The first token can come later, while the weights are written to disk.
-export GGML_OPENVINO_SPILL_RESIDENT=0.1
 
 # GPU: nothing to set. The backend already releases its host copy of the weights after compilation
 # (GGML_OPENVINO_RELEASE_WEIGHTS=1, the default).
@@ -630,9 +632,9 @@ export GGML_OPENVINO_REDUCE_COMPILE_MEM=1
 export GGML_OPENVINO_MEMORY_OPTIMIZE=1
 ```
 
-- The same model, started again and again: [cache-only mode](#cpu-and-gpu) skips the weight upload. `GGML_OPENVINO_SPILL_DIR` is optional in the first run.
+- The same model, started again and again: [cache-only mode](#cpu-and-gpu) skips the weight upload. `GGML_OPENVINO_SPILL` is optional in the first run.
 - NPU: `GGML_OPENVINO_SELF_CONTAINED_MMAP=1` uses the memory-mapped GGUF file as the model buffer. See [NPU: gemma-4 E2B example](#npu-gemma-4-e2b-example).
-- `GGML_OPENVINO_SPILL_DIR` is ignored on Windows and in cache-only mode.
+- `GGML_OPENVINO_SPILL` is ignored on Windows and in cache-only mode.
 - `-lm none` (no mmap) does not lower the memory in use. Cache-only mode needs mmap loading and stops with an error with `-lm none`.
 - The variables: [Memory optimization](OpenVINO-ENV-VARS.md#memory-optimization).
 
@@ -670,6 +672,7 @@ This needs a 64 GB system.
 
 ```bash
 export GGML_OPENVINO_DEVICE=GPU
+export GGML_OPENVINO_SPILL=1
 export GGML_OPENVINO_SPILL_DIR=$HOME/ov_spill   # local disk, not tmpfs
 export GGML_OPENVINO_ROPE_SINCOS=device_f32     # long prompts
 mkdir -p $GGML_OPENVINO_SPILL_DIR
