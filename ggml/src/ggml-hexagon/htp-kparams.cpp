@@ -5200,12 +5200,16 @@ static bool htp_kparams_conv2d_tiled(
                 // channel chunk: all channels or the most that fit HTP_CONV2D_STAGE_MAX, step k range even unless whole K
                 uint32_t cc_cap = (uint32_t) (std::max)((size_t) 1, (std::min)({ (size_t) Cin, HTP_CONV2D_STAGE_MAX / per, (size_t) cc_max }));
                 if (cc_cap < Cin && (cc_cap * KW * KH) % 2) {
-                    cc_cap = cc_cap > 1 ? cc_cap - 1 : 2;
+                    if (cc_cap > 1) {
+                        cc_cap--;
+                    } else if (cc_max >= 2) {
+                        cc_cap = 2;
+                    }
                 }
                 const uint32_t ccs[2] = { Cin, cwhn ? Cin : cc_cap };
                 for (uint32_t j = 0; j < 2; j++) {
                     const uint32_t c = ccs[j];
-                    if ((j > 0 && c == ccs[0]) || (!cwhn && c > cc_max) || (stage_pc && c * KD > 255)) {
+                    if ((j > 0 && c == ccs[0]) || (!cwhn && c > cc_max) || (!cwhn && c < Cin && ((c * KW * KH) & 1))) {
                         continue;
                     }
                     if (!cwhn && c > budget / per) {
@@ -5213,6 +5217,9 @@ static bool htp_kparams_conv2d_tiled(
                     }
                     const uint32_t n_cc  = (Cin + c - 1) / c;
                     const uint32_t n_dma = stage_pc ? c * KD : KH;
+                    if (n_dma > 255) {
+                        continue;
+                    }
                     const size_t   rows  = cwhn ? KH : (size_t) c * KH;
 
                     const size_t input_stage  = cwhn ? per : (size_t) c * per;
@@ -5221,7 +5228,7 @@ static bool htp_kparams_conv2d_tiled(
 
                     // second stage buffer overlaps next DMA with this pack; skip it for large stages
                     for (uint32_t ns = 2; ns > 0; ns--) {
-                        if (ns == 2 && (input_stage > 128 * 1024 || 2 * n_dma > 255)) {
+                        if (ns == 2 && (input_stage > HTP_CONV2D_STAGE_MAX || 2 * n_dma > 255)) {
                             continue;
                         }
                         const size_t stages = ns * input_stage + output_stage + transpose;
@@ -5264,9 +5271,9 @@ static bool htp_kparams_conv2d_tiled(
                                 const uint32_t n_cs  = (std::min)(n_cc, (std::max)(1u, nt / n_tt));
                                 const uint32_t cpt   = (n_cc + n_cs - 1) / n_cs;
                                 const size_t   steps = (size_t) ((tpt + sg - 1) / sg) * cpt;
-                                const size_t   pack  = c_pack * tpt * cpt * n_kt / n_cc;
+                                const size_t   pack  = (c_pack * tpt * cpt * n_kt + n_cc - 1) / n_cc;
                                 const size_t   dma   = c_desc * n_dma + c_row * rows;
-                                const size_t   pstep = pack / steps;
+                                const size_t   pstep = (pack + steps - 1) / steps;
                                 const size_t   in    = steps * dma + pack;
                                 const size_t   full  = dma + (steps - 1) * (std::max)(dma, pstep) + pstep;
                                 const size_t   unp   = c_unp * rbe * tpt;
@@ -5308,7 +5315,9 @@ static bool htp_kparams_conv2d_tiled(
     }
 
     kp->kernel_type        = (uint8_t) HTP_CONV2D_KERNEL_HMX_TILED;
-    kp->flags              = (cwhn ? HTP_CONV2D_FLAG_CWHN : 0) | (kmajor ? HTP_CONV2D_FLAG_W_KMAJOR : 0);
+    kp->flags              = (cwhn ? HTP_CONV2D_FLAG_CWHN : 0) |
+                             (kmajor ? HTP_CONV2D_FLAG_W_KMAJOR : 0) |
+                             (stage_pc ? HTP_CONV2D_FLAG_STAGE_PC : 0);
     kp->n_hvx              = (uint8_t) nth;
     kp->n_row_tiles        = n_rt;
     kp->ct_chunk           = ct;
@@ -5323,10 +5332,9 @@ static bool htp_kparams_conv2d_tiled(
     kp->tiled.n_groups     = n_grp;
     kp->tiled.n_k_tiles    = n_kt;
     kp->tiled.n_ow_tiles   = n_owt;
-    kp->tiled.seg_tiles    = seg;
+    kp->tiled.seg_tiles    = (uint16_t) seg;
     kp->tiled.stage_row    = sr;
-    kp->tiled.n_stage      = n_stage;
-    kp->tiled.stage_pc     = stage_pc ? 1 : 0;
+    kp->tiled.n_stage      = (uint16_t) n_stage;
     kp->tiled.cin_chunk    = cc;
     kp->tiled.n_cin_chunks = (Cin + cc - 1) / cc;
     kp->tiled.kd           = KD;

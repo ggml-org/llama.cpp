@@ -189,6 +189,15 @@ struct htp_conv2d_hmx_context {
     int32_t                                 unpack_chunk;
     uint32_t                                pack_tpt;
     uint32_t                                unpack_tpt;
+    uint32_t                                wpack_n_kp;
+    uint32_t                                wpack_ks_q;
+    uint32_t                                wpack_ks_r;
+    struct fastdiv_values                   wpack_div_n_kp;
+    uint32_t                                pack_n_tt;
+    uint32_t                                pack_n_cs;
+    uint32_t                                pack_cc_q;
+    uint32_t                                pack_cc_r;
+    struct fastdiv_values                   pack_div_n_tt;
 };
 
 // col tiles [t0, t1) of chunk c for thread ith, returns first col tile of the chunk
@@ -231,16 +240,19 @@ static void conv2d_hmx_wpack_thread(const htp_thread_t * th, unsigned int nth, u
     struct htp_thread_trace * tr = th->trace;
 
     // work items are (rt, k range) so deep K keeps all threads busy when rt_block is small
-    const uint32_t n_ks = (k_pad + WK - 1) / WK;
-    const uint32_t n_kp = MIN(n_ks, MAX(1, nth / hc->n_rt));
+    const uint32_t n_kp = hc->wpack_n_kp;
+    const uint32_t ks_q = hc->wpack_ks_q;
+    const uint32_t ks_r = hc->wpack_ks_r;
 
     for (uint32_t it = ith; it < hc->n_rt * n_kp; it += nth) {
-        const uint32_t rt   = it / n_kp;
+        const uint32_t rt   = fastdiv(it, &hc->wpack_div_n_kp);
         const uint32_t kpi  = it - rt * n_kp;
         const uint32_t co0  = (hc->rt0 + rt) * 32;
         const uint32_t nco  = MIN(32, Cout - co0);
-        const uint32_t kbeg = (kpi * n_ks / n_kp) * WK;
-        const uint32_t kend = MIN(((kpi + 1) * n_ks / n_kp) * WK, k_pad);
+        const uint32_t ks0  = kpi * ks_q + MIN(kpi, ks_r);
+        const uint32_t ks1  = ks0 + ks_q + (kpi < ks_r ? 1 : 0);
+        const uint32_t kbeg = ks0 * WK;
+        const uint32_t kend = MIN(ks1 * WK, k_pad);
 
         uint32_t bi = 0;
         for (uint32_t i = 0; i < 2 && kbeg + i * WK < kend; i++) {
@@ -532,7 +544,7 @@ static uint32_t conv2d_hmx_issue_seg(const struct htp_ops_context * octx, const 
 
     if (kp->flags & HTP_CONV2D_FLAG_CWHN) {
         conv2d_hmx_stage_cwhn(octx, kp, dmaq, stage, n, oh, owt * 32, G);
-    } else if (kp->tiled.stage_pc) {
+    } else if (kp->flags & HTP_CONV2D_FLAG_STAGE_PC) {
         conv2d_hmx_stage_pc(octx, kp, g, dmaq, stage, n, oh, owt * 32, G, c0, cc);
     } else {
         conv2d_hmx_stage(octx, kp, g, dmaq, stage, n, oh, owt * 32, G, c0, cc);
@@ -852,7 +864,7 @@ static void conv2d_hmx_wpack_kmajor_thread(const htp_thread_t * th, unsigned int
     }
 }
 
-static void conv2d_hmx_pack(const struct htp_conv2d_hmx_context * hc, const htp_thread_t * th, uint32_t nth, uint32_t ith) {
+static void conv2d_hmx_pack(const struct htp_conv2d_hmx_context * hc, const htp_thread_t * th, uint32_t ith) {
     struct htp_ops_context *                octx = hc->octx;
     const struct htp_conv2d_kernel_params * kp   = hc->kp;
     const struct htp_tensor *               kernel = octx->src[0];
@@ -880,21 +892,21 @@ static void conv2d_hmx_pack(const struct htp_conv2d_hmx_context * hc, const htp_
     const uint32_t gpr   = kp->tiled.n_groups == KH ? 1 : KW;
 
     // WHCN stages CC input channels per step. Chunk k range is [c0 * kc, (c0 + cc) * kc), even except for the last chunk.
-    const uint32_t CC = kp->cwhn ? Cin : kp->tiled.cin_chunk;
+    const uint32_t CC = (kp->flags & HTP_CONV2D_FLAG_CWHN) ? Cin : kp->tiled.cin_chunk;
     const uint32_t kc = KH * KW;
 
     // threads left idle by a small col tile chunk split the channel chunks of each col tile
-    const uint32_t n_cc = kp->tiled.n_cin_chunks;
-    const uint32_t cs0  = hc->t_base + (uint32_t) hc->pack_chunk * kp->ct_chunk;
-    const uint32_t nct  = MIN(cs0 + kp->ct_chunk, hc->t_end) - cs0;
-    const uint32_t n_tt = (nct + hc->pack_tpt - 1) / hc->pack_tpt;
-    const uint32_t n_cs = MIN(n_cc, MAX(1, nth / n_tt));
-    const uint32_t ci   = ith / n_tt;
-    const uint32_t cbeg = MIN(Cin, (ci * n_cc / n_cs) * CC);
-    const uint32_t cend = MIN(Cin, ((ci + 1) * n_cc / n_cs) * CC);
+    const uint32_t n_tt = hc->pack_n_tt;
+    const uint32_t n_cs = hc->pack_n_cs;
+    const uint32_t ci   = fastdiv(ith, &hc->pack_div_n_tt);
+    const uint32_t ti   = ith - ci * n_tt;
+    const uint32_t cc0  = ci * hc->pack_cc_q + MIN(ci, hc->pack_cc_r);
+    const uint32_t cc1  = cc0 + hc->pack_cc_q + (ci < hc->pack_cc_r ? 1 : 0);
+    const uint32_t cbeg = MIN(Cin, cc0 * CC);
+    const uint32_t cend = MIN(Cin, cc1 * CC);
 
     uint32_t       t0, t1;
-    const uint32_t cs = conv2d_hmx_chunk_range(hc, hc->pack_chunk, hc->pack_tpt, ith % n_tt, &t0, &t1);
+    const uint32_t cs = conv2d_hmx_chunk_range(hc, hc->pack_chunk, hc->pack_tpt, ti, &t0, &t1);
 
     struct htp_thread_trace * tr = th->trace;
 
@@ -928,7 +940,7 @@ static void conv2d_hmx_pack(const struct htp_conv2d_hmx_context * hc, const htp_
         const uint32_t cc    = MIN(CC, cend - c0);
         float *        stage = stages[bi];
 
-        const uint32_t n_dma = kp->tiled.stage_pc ? cc * kp->tiled.kd : KH;
+        const uint32_t n_dma = (kp->flags & HTP_CONV2D_FLAG_STAGE_PC) ? cc * kp->tiled.kd : KH;
         for (uint32_t p = 0; p < n_dma; p++) {
             dma_queue_pop(dmaq);
         }
@@ -1069,7 +1081,7 @@ static void conv2d_hmx_phase_thread(const htp_thread_t * th, unsigned int nth, u
         }
     }
     if (hc->pack_chunk >= 0) {
-        conv2d_hmx_pack(hc, th, nth, ith);
+        conv2d_hmx_pack(hc, th, ith);
     }
 }
 
@@ -1087,6 +1099,18 @@ static void conv2d_hmx_run_phase(struct htp_conv2d_hmx_context * hc, int32_t pac
     hc->unpack_chunk = unpack;
     hc->pack_tpt     = conv2d_hmx_tpt(hc, pack, nth);
     hc->unpack_tpt   = conv2d_hmx_tpt(hc, unpack, nth);
+    if (pack >= 0) {
+        const uint32_t cs0  = hc->t_base + (uint32_t) pack * hc->kp->ct_chunk;
+        const uint32_t nct  = MIN(cs0 + hc->kp->ct_chunk, hc->t_end) - cs0;
+        const uint32_t n_tt = (nct + hc->pack_tpt - 1) / hc->pack_tpt;
+        const uint32_t n_cc = hc->kp->tiled.n_cin_chunks;
+        const uint32_t n_cs = MIN(n_cc, MAX(1u, nth / n_tt));
+        hc->pack_n_tt       = n_tt;
+        hc->pack_n_cs       = n_cs;
+        hc->pack_cc_q       = n_cc / n_cs;
+        hc->pack_cc_r       = n_cc - hc->pack_cc_q * n_cs;
+        hc->pack_div_n_tt   = init_fastdiv_values(n_tt);
+    }
     work_queue_run(hc->octx->ctx->hvx_queue, conv2d_hmx_phase_thread, hc, nth);
 }
 
@@ -1129,9 +1153,15 @@ static int conv2d_hmx_tiled(struct htp_ops_context * octx, const struct htp_conv
 
     struct htp_conv2d_hmx_task task;
 
+    const uint32_t wpack_n_ks = (kp->tiled.n_k_tiles * HMX_FP16_TILE_N_COLS + kp->tiled.wk_chunk - 1) / kp->tiled.wk_chunk;
+
     for (uint32_t rt0 = 0; rt0 < kp->n_row_tiles; rt0 += kp->rt_block) {
-        hc.rt0  = rt0;
-        hc.n_rt = MIN(kp->rt_block, kp->n_row_tiles - rt0);
+        hc.rt0            = rt0;
+        hc.n_rt           = MIN(kp->rt_block, kp->n_row_tiles - rt0);
+        hc.wpack_n_kp     = MIN(wpack_n_ks, MAX(1u, nth / hc.n_rt));
+        hc.wpack_ks_q     = wpack_n_ks / hc.wpack_n_kp;
+        hc.wpack_ks_r     = wpack_n_ks - hc.wpack_ks_q * hc.wpack_n_kp;
+        hc.wpack_div_n_kp = init_fastdiv_values(hc.wpack_n_kp);
         work_queue_run(octx->ctx->hvx_queue, (kp->flags & HTP_CONV2D_FLAG_W_KMAJOR) ? conv2d_hmx_wpack_kmajor_thread : conv2d_hmx_wpack_thread, &hc, nth);
 
         conv2d_hmx_run_phase(&hc, 0, -1, nth);

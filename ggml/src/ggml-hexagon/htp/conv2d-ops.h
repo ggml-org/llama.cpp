@@ -32,10 +32,9 @@ struct htp_conv2d_tiled_params {
     uint32_t n_groups;
     uint32_t n_k_tiles;
     uint32_t n_ow_tiles;
-    uint32_t seg_tiles;
     uint32_t stage_row;
+    uint16_t seg_tiles;
     uint16_t n_stage;
-    uint16_t stage_pc;   // WHCN channel stride too large for a 2D DMA: stage cc * KD DMAs (per channel, kd) instead of KH
     uint32_t cin_chunk;
     uint32_t wk_chunk;
     uint32_t n_cin_chunks;
@@ -69,6 +68,7 @@ struct htp_conv2d_window_params {
 enum htp_conv2d_flags {
     HTP_CONV2D_FLAG_CWHN     = (1u << 0),
     HTP_CONV2D_FLAG_W_KMAJOR = (1u << 1),
+    HTP_CONV2D_FLAG_STAGE_PC = (1u << 2),
 };
 
 struct htp_conv2d_kernel_params {
