@@ -1,50 +1,23 @@
-#include <iostream>
-#include <fstream>
-#include <sstream>
-#include <string>
-#include <stdexcept>
-#include <array>
-#include <vector>
-#include <map>
-#include <thread>
-#include <mutex>
-#include <future>
-#include <queue>
-#include <condition_variable>
-#include <atomic>
-#include <cstdio>
-#include <cstring>
-#include <cstdlib>
-#include <cassert>
 #include <algorithm>
-#include <sys/stat.h>
-#include <sys/types.h>
-#include <filesystem>
+#include <array>
+#include <cctype>
+#include <cstdint>
+#include <cstdlib>
+#include <fstream>
+#include <iostream>
+#include <map>
+#include <stdexcept>
+#include <string>
+#include <vector>
 
-#ifdef _WIN32
-    #define NOMINMAX
-    #include <windows.h>
-    #include <direct.h> // For _mkdir on Windows
-#else
-    #include <unistd.h>
-    #include <sys/wait.h>
-    #include <fcntl.h>
-#endif
+namespace {
 
-#define ASYNCIO_CONCURRENCY 64
-
-std::mutex lock;
-std::vector<std::pair<std::string, std::string>> shader_fnames;
-// Set when any shader subprocess fails (non-zero exit / stderr / launch failure) so the
-// build is stopped instead of silently producing a broken libggml-vulkan. (issue #24393)
-static std::atomic<bool> compile_failed{false};
-std::locale c_locale("C");
-
-std::string GLSLC = "glslc";
-std::string input_filepath = "";
-std::string output_dir = "/tmp";
-std::string target_hpp = "";
-std::string target_cpp = "";
+struct shader_source_info {
+    std::string source;
+    bool spv16;
+    std::map<std::string, std::string> defines;
+};
+std::map<std::string, shader_source_info> shader_source_infos;
 
 const std::vector<std::string> type_names = {
     "f32",
@@ -84,131 +57,6 @@ enum MatMulIdType {
     SUBGROUP,
 };
 
-namespace {
-
-int execute_command(std::vector<std::string>& command, std::string& stdout_str, std::string& stderr_str) {
-#ifdef _WIN32
-    HANDLE stdout_read, stdout_write;
-    HANDLE stderr_read, stderr_write;
-    SECURITY_ATTRIBUTES sa = { sizeof(SECURITY_ATTRIBUTES), NULL, TRUE };
-
-    if (!CreatePipe(&stdout_read, &stdout_write, &sa, 0) ||
-        !SetHandleInformation(stdout_read, HANDLE_FLAG_INHERIT, 0)) {
-        throw std::runtime_error("Failed to create stdout pipe");
-    }
-
-    if (!CreatePipe(&stderr_read, &stderr_write, &sa, 0) ||
-        !SetHandleInformation(stderr_read, HANDLE_FLAG_INHERIT, 0)) {
-        throw std::runtime_error("Failed to create stderr pipe");
-    }
-
-    PROCESS_INFORMATION pi;
-    STARTUPINFOA si = {};
-    si.cb = sizeof(STARTUPINFOA);
-    si.dwFlags = STARTF_USESTDHANDLES;
-    si.hStdOutput = stdout_write;
-    si.hStdError = stderr_write;
-
-    std::string cmd;
-    for (const auto& part : command) {
-        cmd += part + " ";
-    }
-
-    if (!CreateProcessA(NULL, cmd.data(), NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)) {
-        throw std::runtime_error("Failed to create process");
-    }
-
-    CloseHandle(stdout_write);
-    CloseHandle(stderr_write);
-
-    std::array<char, 128> buffer;
-    DWORD bytes_read;
-
-    while (ReadFile(stdout_read, buffer.data(), (DWORD)buffer.size(), &bytes_read, NULL) && bytes_read > 0) {
-        stdout_str.append(buffer.data(), bytes_read);
-    }
-
-    while (ReadFile(stderr_read, buffer.data(), (DWORD)buffer.size(), &bytes_read, NULL) && bytes_read > 0) {
-        stderr_str.append(buffer.data(), bytes_read);
-    }
-
-    CloseHandle(stdout_read);
-    CloseHandle(stderr_read);
-    WaitForSingleObject(pi.hProcess, INFINITE);
-    DWORD exit_code = 1;
-    GetExitCodeProcess(pi.hProcess, &exit_code);
-    CloseHandle(pi.hProcess);
-    CloseHandle(pi.hThread);
-    return (int)exit_code;
-#else
-    int stdout_pipe[2];
-    int stderr_pipe[2];
-
-    if (pipe(stdout_pipe) != 0 || pipe(stderr_pipe) != 0) {
-        throw std::runtime_error("Failed to create pipes");
-    }
-
-    pid_t pid = fork();
-    if (pid < 0) {
-        std::cerr << strerror(errno) << "\n";
-        throw std::runtime_error("Failed to fork process");
-    }
-
-    std::vector<char*> argv;
-    for (std::string& part : command) {
-        argv.push_back(part.data());
-    }
-    argv.push_back(nullptr);
-
-    if (pid == 0) {
-        close(stdout_pipe[0]);
-        close(stderr_pipe[0]);
-        dup2(stdout_pipe[1], STDOUT_FILENO);
-        dup2(stderr_pipe[1], STDERR_FILENO);
-        close(stdout_pipe[1]);
-        close(stderr_pipe[1]);
-        execvp(argv[0], argv.data());
-        _exit(EXIT_FAILURE);
-    } else {
-        close(stdout_pipe[1]);
-        close(stderr_pipe[1]);
-
-        std::array<char, 128> buffer;
-        ssize_t bytes_read;
-
-        while ((bytes_read = read(stdout_pipe[0], buffer.data(), buffer.size())) > 0) {
-            stdout_str.append(buffer.data(), bytes_read);
-        }
-
-        while ((bytes_read = read(stderr_pipe[0], buffer.data(), buffer.size())) > 0) {
-            stderr_str.append(buffer.data(), bytes_read);
-        }
-
-        close(stdout_pipe[0]);
-        close(stderr_pipe[0]);
-        int status = 0;
-        waitpid(pid, &status, 0);
-        return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
-    }
-#endif
-}
-
-bool directory_exists(const std::string& path) {
-    struct stat info;
-    if (stat(path.c_str(), &info) != 0) {
-        return false; // Path doesn't exist or can't be accessed
-    }
-    return (info.st_mode & S_IFDIR) != 0; // Check if it is a directory
-}
-
-bool create_directory(const std::string& path) {
-#ifdef _WIN32
-    return _mkdir(path.c_str()) == 0 || errno == EEXIST; // EEXIST means the directory already exists
-#else
-    return mkdir(path.c_str(), 0755) == 0 || errno == EEXIST; // 0755 is the directory permissions
-#endif
-}
-
 std::string to_uppercase(const std::string& input) {
     std::string result = input;
     for (char& c : result) {
@@ -229,10 +77,6 @@ bool string_ends_with(const std::string& str, const std::string& suffix) {
         return false;
     }
     return std::equal(suffix.rbegin(), suffix.rend(), str.rbegin());
-}
-
-bool is_quantized_type(const std::string& type_name) {
-    return type_name != "f32" && type_name != "f16" && type_name != "bf16";
 }
 
 bool is_legacy_quant(const std::string& type_name) {
@@ -258,207 +102,22 @@ std::string lut_load_vec_a(const std::string& type_name) {
     return "4";
 }
 
-static const char path_separator = '/';
-
-std::string join_paths(const std::string& path1, const std::string& path2) {
-    return path1 + path_separator + path2;
-}
-
-std::string basename(const std::string &path) {
-    return path.substr(path.find_last_of("/\\") + 1);
-}
-
-std::stringstream make_generic_stringstream() {
-    std::stringstream ss;
-    ss.imbue(c_locale);
-    return ss;
-}
-
-std::string read_binary_file(const std::string& path, bool may_not_exist = false) {
-    FILE* f = fopen(path.c_str(), "rb");
-    if (!f) {
-        if (!may_not_exist) {
-            std::cerr << "Error opening file: " << path << " (" << strerror(errno) << ")\n";
-        }
-        return {};
-    }
-
-    fseek(f, 0, SEEK_END);
-    size_t size = ftell(f);
-    fseek(f, 0, SEEK_SET);
-
-    std::string data(size, '\0');
-    size_t read_size = fread(data.data(), 1, size, f);
-    fclose(f);
-    if (read_size != size) {
-        std::cerr << "Error reading file: " << path << " (" << strerror(errno) << ")\n";
-        return {};
-    }
-
-    return data;
-}
-
-void write_binary_file(const std::string& path, const std::string& content) {
-    FILE* f = fopen(path.c_str(), "wb");
-    if (!f) {
-        std::cerr << "Error opening file for writing: " << path << " (" << strerror(errno) << ")\n";
-        return;
-    }
-
-    size_t write_size = fwrite(content.data(), 1, content.size(), f);
-    fclose(f);
-    if (write_size != content.size()) {
-        std::cerr << "Error writing file: " << path << " (" << strerror(errno) << ")\n";
-        return;
-    }
-}
-
-void write_file_if_changed(const std::string& path, const std::string& content) {
-    std::string existing = read_binary_file(path, true);
-    if (existing != content) {
-        write_binary_file(path, content);
-    }
-}
-
-
-// variables to track number of compiles in progress
-static uint32_t compile_count = 0;
-static std::mutex compile_count_mutex;
-static std::condition_variable compile_count_cond;
-static bool generate_dep_file = true;
-
-void decrement_compile_count(uint32_t * count) {
-    if (count) {
-        std::lock_guard<std::mutex> guard(compile_count_mutex);
-        assert(compile_count > 0);
-        compile_count--;
-        compile_count_cond.notify_all();
-    }
-}
-
-using compile_count_guard = std::unique_ptr<uint32_t, decltype(&decrement_compile_count)>;
-
-compile_count_guard acquire_compile_slot() {
-    // wait until fewer than N compiles are in progress.
-    // 16 is an arbitrary limit, the goal is to avoid "failed to create pipe" errors.
-    uint32_t N = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
-    std::unique_lock<std::mutex> guard(compile_count_mutex);
-    compile_count_cond.wait(guard, [N] { return compile_count < N; });
-    compile_count++;
-    return compile_count_guard(&compile_count, &decrement_compile_count);
-}
-
-void string_to_spv_func(std::string name, std::string in_path, std::string out_path, std::map<std::string, std::string> defines, bool coopmat, bool dep_file, compile_count_guard slot) {
-    // coopmat2 and the maintenance1 GDN coopmat1 variants need SPIR-V 1.6 (vulkan1.3)
-    const bool needs_spv16 = name.find("_cm2") != std::string::npos ||
-                             name.find("gated_delta_net_f32_cm1") != std::string::npos;
-    std::string target_env = needs_spv16 ? "--target-env=vulkan1.3" : "--target-env=vulkan1.2";
-
-    #ifdef _WIN32
-        std::vector<std::string> cmd = {GLSLC, "-fshader-stage=compute", target_env, "\"" + in_path + "\"", "-o", "\"" + out_path + "\""};
-    #else
-        std::vector<std::string> cmd = {GLSLC, "-fshader-stage=compute", target_env, in_path, "-o", out_path};
-    #endif
-
-    // disable spirv-opt for coopmat shaders for https://github.com/ggml-org/llama.cpp/issues/10734
-    // disable spirv-opt for bf16 shaders for https://github.com/ggml-org/llama.cpp/issues/15344
-    // disable spirv-opt for rope shaders for https://github.com/ggml-org/llama.cpp/issues/16860
-    // disable spirv-opt for dot2 shaders (spirv-opt doesn't recognize SPV_VALVE_mixed_float_dot_product capability)
-    if (!coopmat && name.find("bf16") == std::string::npos && name.find("rope") == std::string::npos && name.find("_dot2") == std::string::npos) {
-        cmd.push_back("-O");
-    }
-
-    if (dep_file) {
-        cmd.push_back("-MD");
-        cmd.push_back("-MF");
-#ifdef _WIN32
-        cmd.push_back("\"" + target_cpp + ".d\"");
-#else
-        cmd.push_back(target_cpp + ".d");
-#endif
-    }
-
-    #ifdef GGML_VULKAN_SHADER_DEBUG_INFO
-        cmd.push_back("-g");
-    #endif
-
-    for (const auto& define : defines) {
-        cmd.push_back("-D" + define.first + "=" + define.second);
-    }
-
-    std::string command;
-    for (const auto& part : cmd) {
-        command += part + " ";
-    }
-
-    std::string stdout_str, stderr_str;
-    try {
-        // std::cout << "Executing command: ";
-        // for (const auto& part : cmd) {
-        //     std::cout << part << " ";
-        // }
-        // std::cout << std::endl;
-
-        int exit_code = execute_command(cmd, stdout_str, stderr_str);
-        if (exit_code != 0 || !stderr_str.empty()) {
-            std::cerr << "cannot compile " << name << " (exit code " << exit_code << ")\n\n";
-            for (const auto& part : cmd) {
-                std::cerr << part << " ";
-            }
-            std::cerr << "\n\n" << stderr_str << std::endl;
-            compile_failed = true;
-            return;
-        }
-
-        if (dep_file) {
-            // replace .spv output path with the embed .cpp path which is used as output in CMakeLists.txt
-            std::string dep = read_binary_file(target_cpp + ".d", true);
-            if (!dep.empty()) {
-                size_t pos = dep.find(out_path);
-                if (pos != std::string::npos) {
-                    dep.replace(pos, out_path.length(), target_cpp);
-                }
-                write_binary_file(target_cpp + ".d", dep);
-            }
-        }
-
-        std::lock_guard<std::mutex> guard(lock);
-        shader_fnames.push_back(std::make_pair(name, out_path));
-    } catch (const std::exception& e) {
-        std::cerr << "Error executing command for " << name << ": " << e.what() << std::endl;
-        compile_failed = true;
-    }
-}
-
 std::map<std::string, std::string> merge_maps(const std::map<std::string, std::string>& a, const std::map<std::string, std::string>& b) {
     std::map<std::string, std::string> result = a;
     result.insert(b.begin(), b.end());
     return result;
 }
 
-static std::deque<std::future<void>> compiles;
+// Record the inputs used to compile this SPIR-V variant on first use.
 void string_to_spv(std::string name, const std::string& source, const std::map<std::string, std::string>& defines, bool fp16 = true, bool coopmat = false, bool coopmat2 = false, bool f16acc = false, const std::string& suffix = "") {
     name = name + (f16acc ? "_f16acc" : "") + (coopmat ? "_cm1" : "") + (coopmat2 ? "_cm2" : (fp16 ? "" : "_fp32")) + suffix;
-    std::string out_path = join_paths(output_dir, name + ".spv");
 
-    if (input_filepath == "") {
-        // No input source to compile, only generate header for all shaders
-        shader_fnames.push_back(std::pair(name, out_path));
-        return;
-    } else if (basename(input_filepath) != source) {
-        // Only compile shader variants matching the input filename
-        return;
-    }
+    // coopmat2 and the maintenance1 GDN coopmat1 variants need SPIR-V 1.6 (vulkan1.3)
+    const bool needs_spv16 = name.find("_cm2") != std::string::npos ||
+                             name.find("gated_delta_net_f32_cm1") != std::string::npos;
 
-    compile_count_guard slot = acquire_compile_slot();
-    compiles.push_back(std::async(
-        string_to_spv_func, name, input_filepath, out_path, defines, coopmat, generate_dep_file, std::move(slot)));
-    // Don't write the same dep file from multiple processes
-    generate_dep_file = false;
-
-    // Clean up completed futures - don't accumulate virtual memory for completed threads' stacks.
-    while (!compiles.empty() && compiles.front().wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
-        compiles.pop_front();
+    if (!shader_source_infos.emplace(name, shader_source_info{ source, needs_spv16, defines }).second) {
+        throw std::runtime_error("duplicate shader variant " + name);
     }
 }
 
@@ -495,11 +154,9 @@ void matmul_shaders(bool fp16, MatMulIdType matmul_id_type, bool coopmat, bool c
     if (coopmat) {
         base_dict["COOPMAT"] = "1";
     }
-#if defined(GGML_VULKAN_COOPMAT2_DECODE_VECTOR_GLSLC_SUPPORT)
     if (coopmat2) {
         base_dict["GGML_VULKAN_COOPMAT2_DECODE_VECTOR"] = "1";
     }
-#endif
 
     if (dot2) {
         base_dict["DOT2_F16"] = "1";
@@ -589,9 +246,6 @@ void matmul_shaders(bool fp16, MatMulIdType matmul_id_type, bool coopmat, bool c
         };
 
         // If bfloat16 is not supported, then only compile the scalar (promote to fp32) shader
-#if !defined(GGML_VULKAN_BFLOAT16_GLSLC_SUPPORT)
-        if (!(coopmat || coopmat2))
-#endif
         {
             if (!dot2) {
                 string_to_spv(shader_name + "_bf16", source_name, merge_maps(merge_maps(base_dict, float_type_dict_bf16), {{"TO_FLOAT_TYPE", to_float_type}, {"DATA_A_BF16", "1"}, {"LOAD_VEC_A", load_vec_a}, {"LOAD_VEC_B", "4"}, {"B_TYPE", coopmat2 ? "bfloat16_t" : "u16vec4"}, {"B_TYPE_SCALAR", coopmat2 ? "bfloat16_t" : "uint16_t"}, {"B_TYPEV4", "bf16vec4"}, {"D_TYPE", "float"}, {"B_IS_FLOAT", "1"}, {"DATA_B_BF16", "1"}}), fp16, coopmat, coopmat2, f16acc);
@@ -638,11 +292,9 @@ void matmul_shaders(bool fp16, MatMulIdType matmul_id_type, bool coopmat, bool c
             continue;
         }
 
-#if defined(GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT)
         if (!f16acc && !coopmat && !coopmat2 && !dot2 && (is_legacy_quant(tname) || is_k_quant(tname) || tname == "mxfp4" || tname == "iq3_s" || tname == "iq4_xs")) {
             string_to_spv(shader_name + "_" + tname + "_q8_1", "mul_mmq.comp", merge_maps(merge_maps(base_dict, float_type_dict), {{data_a_key, "1"}, {"D_TYPE", "float"},}), fp16, coopmat, coopmat2, f16acc);
         }
-#endif
 
         if (!f16acc && coopmat && (tname == "q4_0" || tname == "q4_1" || tname == "q5_0" || tname == "q5_1" || tname == "q8_0" || tname == "iq4_nl" || tname == "iq4_xs" || tname == "mxfp4"
                      || tname == "q3_k" || tname == "q4_k" || tname == "q5_k" || tname == "q6_k" || tname == "nvfp4")) {
@@ -658,14 +310,12 @@ void matmul_shaders(bool fp16, MatMulIdType matmul_id_type, bool coopmat, bool c
                 string_to_spv(shader_name + "_" + tname + "_f32" + dot2_sfx, source_name, merge_maps(merge_maps(base_dict, float_type_dict), {{data_a_key, "1"}, {"LOAD_VEC_A", lva}, {"LOAD_VEC_B", load_vec}, {"B_TYPE", aligned_b_type_f32}, {"B_TYPE_SCALAR", "float"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}}), fp16, coopmat, coopmat2, f16acc);
             }
 
-#if defined(GGML_VULKAN_FLOAT_E2M1_GLSLC_SUPPORT) && defined(GGML_VULKAN_FLOAT_E4M3_GLSLC_SUPPORT)
             if ((tname == "mxfp4" || tname == "nvfp4") && (coopmat || coopmat2)) {
                 string_to_spv(shader_name + "_" + tname + "_f16_ocp" + dot2_sfx, source_name, merge_maps(merge_maps(base_dict, float_type_dict), {{data_a_key, "1"}, {"USE_OCP_FP4", "1"}, {"LOAD_VEC_A", lva}, {"LOAD_VEC_B", load_vec}, {"B_TYPE", aligned_b_type_f16}, {"B_TYPE_SCALAR", "float16_t"}, {"B_TYPEV4", "f16vec4"}, {"D_TYPE", "float"}}), fp16, coopmat, coopmat2, f16acc);
                 if (!coopmat2) {
                     string_to_spv(shader_name + "_" + tname + "_f32_ocp" + dot2_sfx, source_name, merge_maps(merge_maps(base_dict, float_type_dict), {{data_a_key, "1"}, {"USE_OCP_FP4", "1"}, {"LOAD_VEC_A", lva}, {"LOAD_VEC_B", load_vec}, {"B_TYPE", aligned_b_type_f32}, {"B_TYPE_SCALAR", "float"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}}), fp16, coopmat, coopmat2, f16acc);
                 }
             }
-#endif
             continue;
         }
 
@@ -708,17 +358,13 @@ void process_shaders() {
         matmul_shaders(true, matmul_id_type, false, false, true,  true);
 
         if (matmul_id_type != MatMulIdType::DEFAULT) {
-#if defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT)
             // Coopmat, fp32acc and fp16acc
             matmul_shaders(true, matmul_id_type, true, false, false);
             matmul_shaders(true, matmul_id_type, true, false, true);
-#endif
 
-#if defined(GGML_VULKAN_COOPMAT2_GLSLC_SUPPORT)
             // Coopmat2, fp32acc and fp16acc
             matmul_shaders(true, matmul_id_type, false, true, false);
             matmul_shaders(true, matmul_id_type, false, true, true);
-#endif
         }
     }
 
@@ -743,16 +389,13 @@ void process_shaders() {
             }
 
             if (fp16) {
-#if defined(GGML_VULKAN_COOPMAT2_GLSLC_SUPPORT)
                 string_to_spv("flash_attn_f32_f16", "flash_attn_cm2.comp",
                     merge_maps(fa_base_dict, {{"Q_TYPE", "float"}, {"D_TYPE", "float"}, {"D_TYPEV4", "vec4"}}), fp16, false, true, f16acc);
                 string_to_spv("flash_attn_f32_f16", "flash_attn_cm2.comp",
                     merge_maps(fa_base_dict, {{"Q_TYPE", "float"}, {"D_TYPE", "float"}, {"D_TYPEV4", "vec4"}, {"FA_BIAS_STAGE", "1"}}), fp16, false, true, f16acc, "_bias");
                 string_to_spv("flash_attn_f32_f16", "flash_attn_cm2.comp",
                     merge_maps(fa_base_dict, {{"Q_TYPE", "float"}, {"D_TYPE", "float"}, {"D_TYPEV4", "vec4"}, {"FA_KV_ROWS_SHMEM", "1"}}), fp16, false, true, f16acc, "_rows");
-#endif
 
-#if defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT)
                 string_to_spv("flash_attn_f32_f16", "flash_attn_cm1.comp",
                     merge_maps(fa_base_dict, {{"Q_TYPE", "float"}, {"D_TYPE", "float"}, {"D_TYPEV4", "vec4"}, {"COOPMAT", "1"}}), fp16, true, false, f16acc);
 
@@ -760,7 +403,6 @@ void process_shaders() {
                 fa_flip_dict.erase("DATA_A_IQ4_NL");
                 string_to_spv("flash_attn_f32_f16_flip", "flash_attn_cm1_flip.comp",
                     merge_maps(fa_flip_dict, {{"Q_TYPE", "float"}, {"D_TYPE", "float"}, {"D_TYPEV4", "vec4"}, {"COOPMAT", "1"}}), fp16, true, false, f16acc);
-#endif
             }
 
             string_to_spv("flash_attn_f32_f16", "flash_attn.comp",
@@ -771,10 +413,8 @@ void process_shaders() {
                     merge_maps(fa_base_dict, {{"Q_TYPE", "float"}, {"D_TYPE", "float"}, {"D_TYPEV4", "vec4"}, {"DOT2_F16", "1"}}), fp16, false, false, f16acc);
             }
 
-#if defined(GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT)
             string_to_spv("flash_attn_f32_f16", "flash_attn.comp",
                 merge_maps(fa_base_dict, {{"Q_TYPE", "float"}, {"D_TYPE", "float"}, {"D_TYPEV4", "vec4"}, {"MMQ", "1"}, {"FA_MMQ_MIXED", "1"}}), fp16, false, false, f16acc, "_int8");
-#endif
         }
     }
 
@@ -788,16 +428,13 @@ void process_shaders() {
         {"BFLOAT16",     "1"},
     };
 
-#if defined(GGML_VULKAN_BFLOAT16_GLSLC_SUPPORT) && defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT)
     string_to_spv("flash_attn_f32_f16_bf16", "flash_attn_cm1.comp",
         merge_maps(fa_bf16_dict, {{"Q_TYPE", "float"}, {"D_TYPE", "float"}, {"D_TYPEV4", "vec4"}, {"COOPMAT", "1"}}),
         true, true, false, false);
     string_to_spv("flash_attn_f32_f16_bf16_flip", "flash_attn_cm1_flip.comp",
         merge_maps(fa_bf16_dict, {{"Q_TYPE", "float"}, {"D_TYPE", "float"}, {"D_TYPEV4", "vec4"}, {"COOPMAT", "1"}}),
         true, true, false, false);
-#endif
 
-#if defined(GGML_VULKAN_BFLOAT16_GLSLC_SUPPORT) && defined(GGML_VULKAN_COOPMAT2_GLSLC_SUPPORT)
     string_to_spv("flash_attn_f32_f16_bf16", "flash_attn_cm2.comp",
         merge_maps(fa_bf16_dict, {{"Q_TYPE", "float"}, {"D_TYPE", "float"}, {"D_TYPEV4", "vec4"}}),
         true, false, true, false);
@@ -807,7 +444,6 @@ void process_shaders() {
     string_to_spv("flash_attn_f32_f16_bf16", "flash_attn_cm2.comp",
         merge_maps(fa_bf16_dict, {{"Q_TYPE", "float"}, {"D_TYPE", "float"}, {"D_TYPEV4", "vec4"}, {"FA_KV_ROWS_SHMEM", "1"}}),
         true, false, true, false, "_rows");
-#endif
 
     std::map<std::string, std::string> base_dict = {{"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV2", "vec2"}};
 
@@ -825,7 +461,6 @@ void process_shaders() {
         string_to_spv("mul_mat_vec_" + tname + "_f32_f32_subgroup_no_shmem", shader, merge_maps(base_dict, {{data_a_key, "1"}, {"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}, {"USE_SUBGROUP_ADD_NO_SHMEM", "1"}}));
         string_to_spv("mul_mat_vec_" + tname + "_f16_f32_subgroup_no_shmem", shader, merge_maps(base_dict, {{data_a_key, "1"}, {"B_TYPE", "float16_t"}, {"B_TYPEV2", "f16vec2"}, {"B_TYPEV4", "f16vec4"}, {"D_TYPE", "float"}, {"USE_SUBGROUP_ADD_NO_SHMEM", "1"}}));
 
-#if defined(GGML_VULKAN_FLOAT_E2M1_GLSLC_SUPPORT) && defined(GGML_VULKAN_FLOAT_E4M3_GLSLC_SUPPORT)
         if (tname == "mxfp4" || tname == "nvfp4") {
             string_to_spv("mul_mat_vec_" + tname + "_f32_f32_ocp", shader, merge_maps(base_dict, {{data_a_key, "1"}, {"USE_OCP_FP4", "1"}, {"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}}));
             string_to_spv("mul_mat_vec_" + tname + "_f16_f32_ocp", shader, merge_maps(base_dict, {{data_a_key, "1"}, {"USE_OCP_FP4", "1"}, {"B_TYPE", "float16_t"}, {"B_TYPEV2", "f16vec2"}, {"B_TYPEV4", "f16vec4"}, {"D_TYPE", "float"}}));
@@ -837,14 +472,12 @@ void process_shaders() {
             string_to_spv("mul_mat_vec_id_" + tname + "_f32_f32_ocp_subgroup", shader, merge_maps(base_dict, {{"MUL_MAT_ID", "1"}, {data_a_key, "1"}, {"USE_OCP_FP4", "1"}, {"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}}));
             string_to_spv("mul_mat_vec_id_" + tname + "_f32_f32_ocp_subgroup_no_shmem", shader, merge_maps(base_dict, {{"MUL_MAT_ID", "1"}, {data_a_key, "1"}, {"USE_OCP_FP4", "1"}, {"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}, {"USE_SUBGROUP_ADD_NO_SHMEM", "1"}}));
         }
-#endif
 
         string_to_spv("mul_mat_vec_id_" + tname + "_f32_f32", shader, merge_maps(base_dict, {{"MUL_MAT_ID", "1"}, {data_a_key, "1"}, {"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}}));
         string_to_spv("mul_mat_vec_id_" + tname + "_f32_f32_subgroup", shader, merge_maps(base_dict, {{"MUL_MAT_ID", "1"}, {data_a_key, "1"}, {"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}}));
         string_to_spv("mul_mat_vec_id_" + tname + "_f32_f32_subgroup_no_shmem", shader, merge_maps(base_dict, {{"MUL_MAT_ID", "1"}, {data_a_key, "1"}, {"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}, {"USE_SUBGROUP_ADD_NO_SHMEM", "1"}}));
 
         // mul mat vec with integer dot product
-#if defined(GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT)
         if (is_legacy_quant(tname) || tname == "mxfp4" || is_k_quant(tname) || tname == "iq1_s" || tname == "iq1_m" || tname == "iq4_xs") {
             string_to_spv("mul_mat_vec_" + tname + "_q8_1_f32", "mul_mat_vecq.comp", merge_maps(base_dict, {{data_a_key, "1"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV2", "vec2"}, {"ACC_TYPE", "float"}}));
             string_to_spv("mul_mat_vec_" + tname + "_q8_1_f32_subgroup", "mul_mat_vecq.comp", merge_maps(base_dict, {{data_a_key, "1"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV2", "vec2"}, {"ACC_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}}));
@@ -854,7 +487,6 @@ void process_shaders() {
             string_to_spv("mul_mat_vec_id_" + tname + "_q8_1_f32_subgroup", "mul_mat_vecq.comp", merge_maps(base_dict, {{"MUL_MAT_ID", "1"}, {data_a_key, "1"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV2", "vec2"}, {"ACC_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}}));
             string_to_spv("mul_mat_vec_id_" + tname + "_q8_1_f32_subgroup_no_shmem", "mul_mat_vecq.comp", merge_maps(base_dict, {{"MUL_MAT_ID", "1"}, {data_a_key, "1"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV2", "vec2"}, {"ACC_TYPE", "float"}, {"USE_SUBGROUP_ADD_NO_SHMEM", "1"}}));
         }
-#endif
 
         // Dequant shaders
         if (tname != "f16" && tname != "bf16") {
@@ -981,13 +613,11 @@ void process_shaders() {
 
     string_to_spv("fa_mask_opt", "flash_attn_mask_opt.comp", {});
 
-#if defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT)
     string_to_spv("fa_decode_ph1", "flash_attn_decode_phase_1.comp", {}, true, true, false, false);
     string_to_spv("fa_decode_ph2", "flash_attn_decode_phase_2.comp", {}, true, true, false, false);
     string_to_spv("fa_decode_ph1", "flash_attn_decode_phase_1.comp", {{"KV_ROWS", "1"}}, true, true, false, false, "_rows");
     string_to_spv("fa_decode_ph2", "flash_attn_decode_phase_2.comp", {{"KV_ROWS", "1"}}, true, true, false, false, "_rows");
     string_to_spv("fa_prefill", "flash_attn_prefill.comp", {}, true, true, false, false);
-#endif
 
     string_to_spv("fa_sparse_compact", "flash_attn_sparse_compact.comp", {});
     string_to_spv("fa_sparse_compact_subgroup", "flash_attn_sparse_compact.comp", {{"USE_SUBGROUPS", "1"}});
@@ -1165,11 +795,8 @@ void process_shaders() {
     string_to_spv("gated_delta_net_f32_nocluster", "gated_delta_net.comp", merge_maps(base_dict, {{"FLOAT_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}, {"USE_SUBGROUP_CLUSTERED", "0"}}));
     string_to_spv("gated_delta_net_f32_shmem", "gated_delta_net.comp", merge_maps(base_dict, {{"FLOAT_TYPE", "float"}, {"USE_SUBGROUP_ADD", "0"}, {"USE_SUBGROUP_CLUSTERED", "0"}}));
 
-#if defined(GGML_VULKAN_BFLOAT16_GLSLC_SUPPORT) && defined(GGML_VULKAN_COOPMAT2_GLSLC_SUPPORT)
     string_to_spv("gated_delta_net_f32", "gated_delta_net_cm2.comp", base_dict, true, false, true);
     string_to_spv("gated_delta_net_f32", "gated_delta_net_cm2.comp", merge_maps(base_dict, {{"GDN_REPLAY", "1"}}), true, false, true, false, "_rep");
-#endif
-#if defined(GGML_VULKAN_BFLOAT16_GLSLC_SUPPORT) && defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT) && defined(GGML_VULKAN_COOPMAT_MAINTENANCE1_GLSLC_SUPPORT)
     for (bool replay : {false, true}) {
         for (bool bf16acc : {false, true}) {
             auto defines = base_dict;
@@ -1187,7 +814,6 @@ void process_shaders() {
             string_to_spv("gated_delta_net_f32", "gated_delta_net_cm.comp", merge_maps(defines, {{"GMEM_MIRROR", "1"}, {"V", "128"}}), true, true, false, false, acc_suffix + "_v128" + rep_suffix);
         }
     }
-#endif
 
     string_to_spv("opt_step_adamw_f32", "opt_step_adamw.comp", merge_maps(base_dict, {{"A_TYPE", "float"}}));
     string_to_spv("opt_step_sgd_f32", "opt_step_sgd.comp", merge_maps(base_dict, {{"A_TYPE", "float"}}));
@@ -1205,29 +831,23 @@ void process_shaders() {
                 std::string name = std::string(transpose ? "conv_transpose_2d": "conv2d")
                     + (a_f16 ? "_f16" : "") + "_f32";
                 string_to_spv(name + (unroll ? "_unroll" : ""), "conv2d_mm.comp", defines);
-#if defined(GGML_VULKAN_COOPMAT2_GLSLC_SUPPORT)
                 if (unroll) {
                     auto cm2_defines = defines;
                     cm2_defines["COOPMAT2"] = "1";
                     string_to_spv(name, "conv2d_mm.comp", cm2_defines, true, false, true);
                 }
-#endif
-#if defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT)
                 if (unroll) {
                     auto cm1_defines = defines;
                     cm1_defines["COOPMAT"] = "1";
                     string_to_spv(name, "conv2d_mm.comp", cm1_defines, true, true, false);
                 }
-#endif
             }
         }
     }
-#if defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT)
     string_to_spv("conv2d_halo_f16_f32", "conv_halo.comp", {}, true, true, false);
     string_to_spv("conv3d_halo_f16_f32", "conv_halo.comp", {{"CONV3D", "1"}}, true, true, false);
     string_to_spv("conv2d_halo_n8_f16_f32", "conv_halo.comp", {{"FRAG_N8", "1"}}, true, true, false);
     string_to_spv("conv3d_halo_n8_f16_f32", "conv_halo.comp", {{"CONV3D", "1"}, {"FRAG_N8", "1"}}, true, true, false);
-#endif
 
     for (auto unroll : {false, true}) {
         for (auto a_f16 : {false, true}) {
@@ -1237,20 +857,16 @@ void process_shaders() {
             };
             std::string name = std::string("conv3d") + (a_f16 ? "_f16" : "") + "_f32";
             string_to_spv(name + (unroll ? "_unroll" : ""), "conv3d_mm.comp", defines);
-#if defined(GGML_VULKAN_COOPMAT2_GLSLC_SUPPORT)
             if (unroll) {
                 auto cm2_defines = defines;
                 cm2_defines["COOPMAT2"] = "1";
                 string_to_spv(name, "conv3d_mm.comp", cm2_defines, true, false, true);
             }
-#endif
-#if defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT)
             if (unroll) {
                 auto cm1_defines = defines;
                 cm1_defines["COOPMAT"] = "1";
                 string_to_spv(name, "conv3d_mm.comp", cm1_defines, true, true, false);
             }
-#endif
         }
     }
 
@@ -1269,213 +885,95 @@ void process_shaders() {
     string_to_spv("ssm_scan_f32",          "ssm_scan.comp", {{"A_TYPE", "float"}});
     string_to_spv("ssm_scan_subgroup_f32", "ssm_scan.comp", {{"A_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}});
     string_to_spv("ssm_scan_prefill_f32", "ssm_scan_prefill.comp", {});
-#if defined(GGML_VULKAN_COOPMAT2_GLSLC_SUPPORT)
     string_to_spv("ssm_scan_f32", "ssm_scan_cm2.comp", {}, true, false, true);
-#endif
 
     string_to_spv("ssm_conv_f32", "ssm_conv.comp", {{"A_TYPE", "float"}});
 
     string_to_spv("topk_moe_f32", "topk_moe.comp", {});
 
-    for (auto &c : compiles) {
-        c.wait();
-    }
 }
 
-void write_output_files() {
-    std::stringstream hdr = make_generic_stringstream();
-    std::stringstream src = make_generic_stringstream();
+void write_output_files(const char * header, const char * source) {
+    std::ofstream hdr;
+    std::ofstream src;
+    hdr.exceptions(std::ios::failbit | std::ios::badbit);
+    src.exceptions(std::ios::failbit | std::ios::badbit);
+    hdr.open(header);
+    src.open(source);
+    hdr << "#pragma once\n#include \"ggml-vulkan-shaderc.h\"\n\n";
+    src << "#include \"ggml-vulkan-shaders.hpp\"\n\n";
+    for (const auto & [name, info] : shader_source_infos) {
+        std::string defines;
+        for (const auto & d : info.defines) {
+            defines += d.first + "=" + d.second + "\\n";
+        }
+        hdr << "extern const char " << name << "_data[];\n"
+            << "extern const size_t " << name << "_len;\n";
+        src << "const char " << name << "_data[] = \"" << name << " " << info.source << " "
+            << info.spv16 << "\\n" << defines << "\";\n"
+            << "const size_t " << name << "_len = sizeof(" << name << "_data) - 1;\n";
+    }
 
-    hdr << "#include <cstdint>\n\n";
-    src << "#include \"" << basename(target_hpp) << "\"\n\n";
+    auto declare_table = [&](const std::string & field, const std::string & name, const char * dims) {
+        const std::string decl = (field == "data" ? "const char * const " : "const size_t ") + name + "_" + field + dims;
+        hdr << "extern " << decl << ";\n";
+        src << decl << " = {";
+    };
 
-    std::sort(shader_fnames.begin(), shader_fnames.end());
-    for (const auto& pair : shader_fnames) {
-        const std::string& name = pair.first;
-        #ifdef _WIN32
-            std::string path = pair.second;
-            std::replace(path.begin(), path.end(), '/', '\\' );
-        #else
-            const std::string& path = pair.second;
-        #endif
+    for (const std::string op : {"add", "sub", "mul", "div", "add_rms"}) {
+        for (const std::string field : {"data", "len"}) {
+            declare_table(field, op, "[2][2][2]");
+            for (const std::string a : {"_f32", "_f16"}) {
+                src << "{";
+                for (const std::string b : {"_f32", "_f16"}) {
+                    const std::string prefix = op + a + b;
+                    src << "{" << prefix << "_f32_" << field << ", " << prefix << "_f16_" << field << "},";
+                }
+                src << "},";
+            }
+            src << "};\n";
+        }
+    }
 
-        hdr << "extern const uint64_t " << name << "_len;\n";
-        hdr << "extern const unsigned char " << name << "_data[];\n\n";
+    auto write_dmmv = [&](const std::string & type, const std::string & btype, bool id, bool ocp) {
+        const std::string suffix = (id ? "_id_" : "_") + type + "_" + btype + "_f32" + (ocp ? "_ocp" : "");
+        const std::string variant = "mul_mat_vec" + suffix;
+        for (const std::string field : {"data", "len"}) {
+            declare_table(field, "arr_dmmv" + suffix, "[3]");
+            src << variant << "_" << field << ", " << variant << "_subgroup_" << field << ", "
+                << variant << "_subgroup_no_shmem_" << field << "};\n";
+        }
+    };
 
-        if (input_filepath != "") {
-            std::string data = read_binary_file(path);
-            if (data.empty()) {
+    for (const std::string btype : {"f16", "f32", "q8_1"}) {
+        for (const auto & type : type_names) {
+            if (btype == "q8_1" && !is_legacy_quant(type) && type != "mxfp4" && !is_k_quant(type) && type != "iq1_s" && type != "iq1_m" && type != "iq4_xs") {
                 continue;
             }
-
-            src << "const uint64_t " << name << "_len = " << data.size() << ";\n";
-            src << "const unsigned char " << name << "_data[" << data.size() << "] = {\n" << std::hex;
-            auto bytes = reinterpret_cast<const uint8_t*>(data.data());
-            for (size_t i = 0; i < data.size(); ++i) {
-                src << "0x" << static_cast<int>(bytes[i]) << ",";
-                if ((i + 1) % 12 == 0) src << "\n";
+            write_dmmv(type, btype, false, false);
+            if (btype != "f16") {
+                write_dmmv(type, btype, true, false);
             }
-            src << std::dec << "\n};\n\n";
-        }
-    }
-
-    std::string suffixes[2] = {"_f32", "_f16"};
-    for (std::string op : {"add", "sub", "mul", "div", "add_rms"}) {
-        hdr << "extern const void * " << op << "_data[2][2][2];\n";
-        hdr << "extern const uint64_t " << op << "_len[2][2][2];\n";
-
-        std::string op_file = op == "add_rms" ? "add.comp" : std::string(op) + ".comp";
-        if (basename(input_filepath) != op_file) {
-            continue;
-        }
-        std::stringstream data = make_generic_stringstream();
-        std::stringstream len  = make_generic_stringstream();
-        data << "const void * " << op << "_data[2][2][2] = ";
-        len  << "const uint64_t " << op << "_len[2][2][2] = ";
-        for (uint32_t t0 = 0; t0 < 2; ++t0) {
-            if (t0 == 0) {
-                data << "{";
-                len  << "{";
-            }
-            for (uint32_t t1 = 0; t1 < 2; ++t1) {
-                if (t1 == 0) {
-                    data << "{";
-                    len  << "{";
-                }
-                for (uint32_t t2 = 0; t2 < 2; ++t2) {
-                    if (t2 == 0) {
-                        data << "{";
-                        len  << "{";
-                    }
-                    data << op << suffixes[t0] << suffixes[t1] << suffixes[t2];
-                    len  << op << suffixes[t0] << suffixes[t1] << suffixes[t2];
-                    data << "_data,";
-                    len  << "_len,";
-                    if (t2 == 1) {
-                        data << "}, ";
-                        len  << "}, ";
-                    }
-                }
-                if (t1 == 1) {
-                    data << "}, ";
-                    len  << "}, ";
+            if (btype != "q8_1" && (type == "mxfp4" || type == "nvfp4")) {
+                write_dmmv(type, btype, false, true);
+                if (btype == "f32") {
+                    write_dmmv(type, btype, true, true);
                 }
             }
-            if (t0 == 1) {
-                data << "};\n";
-                len  << "};\n";
-            }
-        }
-        src << data.str();
-        src << len.str();
-    }
-
-    std::vector<std::string> btypes = {"f16", "f32"};
-
-#if defined(GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT)
-    btypes.push_back("q8_1");
-#endif
-
-    for (const std::string& btype : btypes) {
-    for (const auto& tname : type_names) {
-        if (btype == "q8_1" && !is_legacy_quant(tname) && tname != "mxfp4" && !is_k_quant(tname) && tname != "iq1_s" && tname != "iq1_m" && tname != "iq4_xs") {
-            continue;
-        }
-        hdr << "extern const void * arr_dmmv_"   << tname << "_" << btype << "_f32_data[3];\n";
-        hdr << "extern const uint64_t arr_dmmv_" << tname << "_" << btype << "_f32_len[3];\n";
-        if (basename(input_filepath) == "mul_mat_vec.comp") {
-            src << "const void * arr_dmmv_"   << tname << "_" << btype << "_f32_data[3] = {mul_mat_vec_" << tname << "_" << btype << "_f32_data, mul_mat_vec_" << tname << "_" << btype << "_f32_subgroup_data, mul_mat_vec_" << tname << "_" << btype << "_f32_subgroup_no_shmem_data};\n";
-            src << "const uint64_t arr_dmmv_" << tname << "_" << btype << "_f32_len[3] =  {mul_mat_vec_" << tname << "_" << btype << "_f32_len,  mul_mat_vec_" << tname << "_" << btype << "_f32_subgroup_len, mul_mat_vec_"  << tname << "_" << btype << "_f32_subgroup_no_shmem_len};\n";
-        }
-
-        if (btype == "f16") {
-            continue;
-        }
-        hdr << "extern const void * arr_dmmv_id_"   << tname << "_" << btype << "_f32_data[3];\n";
-        hdr << "extern const uint64_t arr_dmmv_id_" << tname << "_" << btype << "_f32_len[3];\n";
-        if (basename(input_filepath) == "mul_mat_vec.comp") {
-            src << "const void * arr_dmmv_id_"   << tname << "_" << btype << "_f32_data[3] = {mul_mat_vec_id_" << tname << "_" << btype << "_f32_data, mul_mat_vec_id_" << tname << "_" << btype << "_f32_subgroup_data, mul_mat_vec_id_" << tname << "_" << btype << "_f32_subgroup_no_shmem_data};\n";
-            src << "const uint64_t arr_dmmv_id_" << tname << "_" << btype << "_f32_len[3] =  {mul_mat_vec_id_" << tname << "_" << btype << "_f32_len,  mul_mat_vec_id_" << tname << "_" << btype << "_f32_subgroup_len, mul_mat_vec_id_"  << tname << "_" << btype << "_f32_subgroup_no_shmem_len};\n";
         }
     }
-    }
-
-#if defined(GGML_VULKAN_FLOAT_E2M1_GLSLC_SUPPORT) && defined(GGML_VULKAN_FLOAT_E4M3_GLSLC_SUPPORT)
-    for (const std::string& btype : {"f16", "f32"}) {
-    for (const std::string& tname : {"mxfp4", "nvfp4"}) {
-        hdr << "extern const void * arr_dmmv_"   << tname << "_" << btype << "_f32_ocp_data[3];\n";
-        hdr << "extern const uint64_t arr_dmmv_" << tname << "_" << btype << "_f32_ocp_len[3];\n";
-        if (basename(input_filepath) == "mul_mat_vec.comp") {
-            src << "const void * arr_dmmv_"   << tname << "_" << btype << "_f32_ocp_data[3] = {mul_mat_vec_" << tname << "_" << btype << "_f32_ocp_data, mul_mat_vec_" << tname << "_" << btype << "_f32_ocp_subgroup_data, mul_mat_vec_" << tname << "_" << btype << "_f32_ocp_subgroup_no_shmem_data};\n";
-            src << "const uint64_t arr_dmmv_" << tname << "_" << btype << "_f32_ocp_len[3] =  {mul_mat_vec_" << tname << "_" << btype << "_f32_ocp_len,  mul_mat_vec_" << tname << "_" << btype << "_f32_ocp_subgroup_len, mul_mat_vec_"  << tname << "_" << btype << "_f32_ocp_subgroup_no_shmem_len};\n";
-        }
-    }
-    }
-    for (const std::string& tname : {"mxfp4", "nvfp4"}) {
-        hdr << "extern const void * arr_dmmv_id_"   << tname << "_f32_f32_ocp_data[3];\n";
-        hdr << "extern const uint64_t arr_dmmv_id_" << tname << "_f32_f32_ocp_len[3];\n";
-        if (basename(input_filepath) == "mul_mat_vec.comp") {
-            src << "const void * arr_dmmv_id_"   << tname << "_f32_f32_ocp_data[3] = {mul_mat_vec_id_" << tname << "_f32_f32_ocp_data, mul_mat_vec_id_" << tname << "_f32_f32_ocp_subgroup_data, mul_mat_vec_id_" << tname << "_f32_f32_ocp_subgroup_no_shmem_data};\n";
-            src << "const uint64_t arr_dmmv_id_" << tname << "_f32_f32_ocp_len[3] =  {mul_mat_vec_id_" << tname << "_f32_f32_ocp_len,  mul_mat_vec_id_" << tname << "_f32_f32_ocp_subgroup_len, mul_mat_vec_id_"  << tname << "_f32_f32_ocp_subgroup_no_shmem_len};\n";
-        }
-    }
-#endif
-
-    if (input_filepath == "") {
-        write_file_if_changed(target_hpp, hdr.str());
-    }
-    if (target_cpp != "") {
-        write_binary_file(target_cpp, src.str());
-    }
+    hdr.close();
+    src.close();
 }
 
 } // namespace
 
-int main(int argc, char** argv) {
-    std::map<std::string, std::string> args;
-    for (int i = 1; i < argc; ++i) {
-        std::string arg = argv[i];
-        if (arg.rfind("--", 0) == 0) {
-            if (i + 1 < argc && argv[i + 1][0] != '-') {
-                args[arg] = argv[i + 1];
-                ++i;
-            } else {
-                args[arg] = "";
-            }
-        }
-    }
-
-    if (args.find("--glslc") != args.end()) {
-        GLSLC = args["--glslc"]; // Path to glslc
-    }
-    if (args.find("--source") != args.end()) {
-        input_filepath = args["--source"]; // The shader source file to compile
-    }
-    if (args.find("--output-dir") != args.end()) {
-        output_dir = args["--output-dir"]; // Directory for containing SPIR-V output
-    }
-    if (args.find("--target-hpp") != args.end()) {
-        target_hpp = args["--target-hpp"]; // Path to generated header file
-    }
-    if (args.find("--target-cpp") != args.end()) {
-        target_cpp = args["--target-cpp"]; // Path to generated cpp file
-    }
-
-    if (!directory_exists(output_dir)) {
-        if (!create_directory(output_dir)) {
-            std::cerr << "Error creating output directory: " << output_dir << "\n";
-            return EXIT_FAILURE;
-        }
-    }
-
-    process_shaders();
-
-    if (compile_failed) {
-        std::cerr << "vulkan-shaders-gen: one or more shaders failed to compile" << std::endl;
+int main(int argc, char ** argv) {
+    if (argc != 3) {
+        std::cerr << "Usage: vulkan-shaders-gen <header> <source>\n";
         return EXIT_FAILURE;
     }
-
-    write_output_files();
-
+    process_shaders();
+    write_output_files(argv[1], argv[2]);
     return EXIT_SUCCESS;
 }
