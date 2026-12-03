@@ -363,7 +363,8 @@ uint64_t ggml_openvino_model_fingerprint(const ggml_cgraph * cgraph,
     // Version 12 keeps the Q5_0 layout (was Q4_0_64).
     // Version 13 keeps models converted from an ambiguous one-token graph apart (see can_run_tokens()).
     // Version 14 hashes the effective GGML_OPENVINO_ROPE_SINCOS (in extra_cfg) instead of GGML_OPENVINO_ROPE_F32_ANGLE.
-    h = fnv1a_u64(h, 14);
+    // Version 15 preserves the dynamic token dimension through SQR, SQRT, and MEAN.
+    h = fnv1a_u64(h, 15);
     h = fnv1a(h, graph_signature.data(), graph_signature.size());
     for (const char * name : cache_settings) {
         const char * value = ggml_openvino_getenv_str(name, "");

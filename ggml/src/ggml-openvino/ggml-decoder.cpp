@@ -3573,6 +3573,8 @@ void GgmlOvDecoder::compute_node_dynamic_dims() {
         case GGML_OP_TRI:
         case GGML_OP_REPEAT:
         case GGML_OP_DUP:
+        case GGML_OP_SQR:
+        case GGML_OP_SQRT:
         // Shape-preserving elementwise ops: the dynamic dim is unchanged from src[0].
         // DIV/CLAMP are used in the MoE routing-weight normalization
         // (sum_rows -> clamp -> div). If they are left untracked here the dynamic
@@ -3590,9 +3592,9 @@ void GgmlOvDecoder::compute_node_dynamic_dims() {
             m_node_dynamic_dims[node] = m_node_dynamic_dims[node->src[0]];
             break;
         case GGML_OP_SUM_ROWS:
+        case GGML_OP_MEAN:
         case GGML_OP_POOL_1D:
-            // SUM_ROWS/POOL_1D change only ggml axis 0 and preserve all other axes, so the
-            // dynamic dim is preserved unless it was axis 0.
+            // Only axis 0 changes. Preserve a dynamic dimension on any other axis.
             m_node_dynamic_dims[node] =
                 (m_node_dynamic_dims[node->src[0]] == 0) ? -1 : m_node_dynamic_dims[node->src[0]];
             break;
@@ -3602,7 +3604,6 @@ void GgmlOvDecoder::compute_node_dynamic_dims() {
             break;
         case GGML_OP_CPY:
         case GGML_OP_SUM:
-        case GGML_OP_MEAN:
         case GGML_OP_ARANGE:
             m_node_dynamic_dims[node] = -1;
             break;
