@@ -1041,6 +1041,13 @@ ggml_backend_buffer_t ggml_backend_dev_buffer_from_host_ptr(ggml_backend_dev_t d
 
 bool ggml_backend_dev_supports_op(ggml_backend_dev_t device, const struct ggml_tensor * op) {
     GGML_ASSERT(device);
+    // Limit rectangular GDN to CPU and CUDA. Meta devices delegate to their constituent devices.
+    if (op->op == GGML_OP_GATED_DELTA_NET && op->src[0]->ne[0] != op->src[2]->ne[0] && device->reg != nullptr) {
+        const char * name = ggml_backend_reg_name(device->reg);
+        if (strcmp(name, "CPU") != 0 && strcmp(name, "CUDA") != 0) {
+            return false;
+        }
+    }
     return device->iface.supports_op(device, op);
 }
 
