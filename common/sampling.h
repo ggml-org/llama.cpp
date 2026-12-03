@@ -115,6 +115,10 @@ std::string common_sampler_prev_str(common_sampler * gsmpl, llama_context * ctx,
 char        common_sampler_type_to_chr(enum common_sampler_type cnstr);
 std::string common_sampler_type_to_str(enum common_sampler_type cnstr);
 
+const char * common_rng_type_to_str(enum llama_rng_type rng_type);
+// returns false if the name is not a known rng type
+bool         common_rng_type_from_str(const std::string & name, enum llama_rng_type & rng_type);
+
 std::vector<enum common_sampler_type> common_sampler_types_from_names(const std::vector<std::string> & names);
 std::vector<enum common_sampler_type> common_sampler_types_from_chars(const std::string & chars);
 

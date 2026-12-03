@@ -444,14 +444,10 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
         ->set_desc("Use blue noise RNG for sampling instead of white noise"));
 
     add((new field_str("rng_type"))
-        ->set_desc("RNG type for sampling: mt19937 or lowbias32")
+        ->set_desc("RNG type for sampling: mt19937, lowbias32, mt19937-fe128 or mt19937-numpy")
         ->set_handler([&](field_eval_context & ctx, const json & data) {
-            const auto rng_type = data.at("rng_type").get<std::string>();
-            if (rng_type == "lowbias32") {
-                ctx.params.sampling.rng_type = LLAMA_RNG_TYPE_LOWBIAS32;
-            } else if (rng_type == "mt19937") {
-                ctx.params.sampling.rng_type = LLAMA_RNG_TYPE_MT19937;
-            }
+            // unknown names are ignored and keep the current rng type
+            common_rng_type_from_str(data.at("rng_type").get<std::string>(), ctx.params.sampling.rng_type);
         }));
 
     add((new field_bool("ignore_eos", params.sampling.ignore_eos))

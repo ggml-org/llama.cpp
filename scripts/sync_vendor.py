@@ -17,6 +17,9 @@ SHA1_COMMIT        = "e1e2536fcf6a8f9703be8c85d58724b408552287"
 SHA256_COMMIT      = "5e637272c13f200872d55ff579f7e2ab6c3f252f"
 ROTATE_BITS_COMMIT = "27e784942f67db44abf2115c6638e735b579acd1"
 
+# randutils is a gist with no release tag, so we pin the file blob (gist revision 5afb4439c23a6c060eda72121bff8bf9da59591a)
+RANDUTILS_BLOB = "f5b37cf25f943c656c7e86e88b6c37e444c8a0e0"
+
 vendor = {
     f"https://github.com/nlohmann/json/releases/download/{JSON_VERSION}/json.hpp":     "vendor/nlohmann/json.hpp",
     f"https://github.com/nlohmann/json/releases/download/{JSON_VERSION}/json_fwd.hpp": "vendor/nlohmann/json_fwd.hpp",
@@ -32,6 +35,9 @@ vendor = {
     f"https://raw.githubusercontent.com/yhirose/cpp-httplib/{HTTPLIB_VERSION}/LICENSE":   "vendor/cpp-httplib/LICENSE",
 
     "https://raw.githubusercontent.com/sheredom/subprocess.h/0dccaa9aa176dd6d7ef8afeca3c18d6e80a32795/subprocess.h": "vendor/sheredom/subprocess.h",
+
+    # the MIT license text is in the header itself
+    f"https://gist.githubusercontent.com/imneme/540829265469e673d045/raw/{RANDUTILS_BLOB}/randutils.hpp": "vendor/randutils/randutils.hpp",
 
     f"https://raw.githubusercontent.com/Cyan4973/xxHash/{XXHASH_COMMIT}/xxhash.c":      "vendor/hash/xxhash/xxhash.c",
     f"https://raw.githubusercontent.com/Cyan4973/xxHash/{XXHASH_COMMIT}/xxhash.h":      "vendor/hash/xxhash/xxhash.h",

@@ -497,6 +497,16 @@ int main(void) {
     test_dist_rng(42, true,  LLAMA_RNG_TYPE_LOWBIAS32,
         {10, 5, 12, 8, 15, 13, 3, 10, 13, 12, 2, 15, 8, 14, 5, 11, 7, 9, 15, 11, 8, 2, 12, 14, 7, 9, 13, 10, 14, 5, 12, 15},
         "lowbias32 + blue noise");
+    // expected tokens computed from the reference outputs of numpy.random.MT19937(0xdeadbeaf)
+    // (numpy/random/tests/data/mt19937-testset-1.csv), converted to doubles the way numpy does
+    test_dist_rng(0xdeadbeaf, false, LLAMA_RNG_TYPE_MT19937_NUMPY,
+        {14, 9, 11, 11, 6, 14, 2, 8, 13, 11, 13, 3, 4, 11, 9, 12, 6, 12, 14, 6, 6, 13, 7, 15, 15, 10, 2, 5, 15, 1, 15, 10},
+        "mt19937-numpy");
+    // for this seed the standard mt19937 seeding gives the numpy stream without its first output,
+    // so the expected tokens are computed from the same reference outputs, starting at the second
+    test_dist_rng(0xdeadbeaf, false, LLAMA_RNG_TYPE_MT19937_FE128,
+        {13, 1, 8, 9, 13, 12, 15, 14, 14, 11, 8, 9, 6, 2, 8, 5, 13, 7, 8, 10, 8, 9, 12, 11, 4, 12, 14, 14, 14, 11, 13, 10},
+        "mt19937-fe128");
 
     printf("OK\n");
 

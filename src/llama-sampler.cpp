@@ -6,6 +6,8 @@
 
 #include "ggml-cpp.h"
 
+#include "randutils/randutils.hpp"
+
 #include <array>
 #include <algorithm>
 #include <cassert>
@@ -614,6 +616,139 @@ struct llama_dist_rng_mt19937 : llama_dist_rng {
 
     std::unique_ptr<llama_dist_rng> clone() const override {
         return std::make_unique<llama_dist_rng_mt19937>(*this);
+    }
+};
+
+// mt19937 with the full state initialized through the seed_seq_fe128 seed sequence from randutils
+// https://www.pcg-random.org/posts/developing-a-seed_seq-alternative.html
+// the doubles are converted with a fixed 53-bit formula, so unlike llama_dist_rng_mt19937
+// the output does not depend on the standard library implementation
+struct llama_dist_rng_mt19937_fe128 : llama_dist_rng {
+    uint32_t     seed;
+    std::mt19937 rng;
+
+    llama_dist_rng_mt19937_fe128(uint32_t seed) : seed(seed) {
+        init();
+    }
+
+    bool requires_sorted() override { return false; }
+
+    void init() {
+        randutils::seed_seq_fe128 seq{seed};
+        rng.seed(seq);
+    }
+
+    uint32_t next32() override {
+        return (uint32_t)rng();
+    }
+
+    uint64_t next64() override {
+        uint64_t hi = (uint64_t)next32() << 32;
+        uint64_t lo = (uint64_t)next32();
+        return hi | lo;
+    }
+
+    // 53-bit resolution
+    double nextf() override {
+        const uint32_t a = next32() >> 5;
+        const uint32_t b = next32() >> 6;
+        return (a * 67108864.0 + b) / 9007199254740992.0;
+    }
+
+    void reseed(uint32_t s) override {
+        seed = s;
+        init();
+    }
+
+    void reset() override {
+        init();
+    }
+
+    std::unique_ptr<llama_dist_rng> clone() const override {
+        return std::make_unique<llama_dist_rng_mt19937_fe128>(*this);
+    }
+};
+
+// mt19937 producing the same stream as numpy.random.Generator(numpy.random.MT19937(seed))
+// numpy.random.SeedSequence is derived from seed_seq_fe128, but numpy loads the generated words
+// into the mt19937 state differently from the standard: the first state word is replaced and
+// the first output is taken from the last state word before the first twist
+// std::mt19937 cannot be put into that state portably, so this carries its own mt19937 core
+struct llama_dist_rng_mt19937_numpy : llama_dist_rng {
+    static constexpr uint32_t N = 624;
+    static constexpr uint32_t M = 397;
+
+    uint32_t                seed;
+    std::array<uint32_t, N> key;
+    uint32_t                pos;
+
+    llama_dist_rng_mt19937_numpy(uint32_t seed) : seed(seed) {
+        init();
+    }
+
+    bool requires_sorted() override { return false; }
+
+    void init() {
+        const randutils::seed_seq_fe128 seq{seed};
+        seq.generate(key.begin(), key.end());
+
+        // MSB is 1, assuring a non-zero initial state
+        key[0] = UINT32_C(0x80000000);
+        pos    = N - 1;
+    }
+
+    void twist() {
+        for (uint32_t i = 0; i < N; i++) {
+            const uint32_t y = (key[i] & UINT32_C(0x80000000)) | (key[(i + 1) % N] & UINT32_C(0x7fffffff));
+            key[i] = key[(i + M) % N] ^ (y >> 1) ^ ((y & 1) ? UINT32_C(0x9908b0df) : 0);
+        }
+        pos = 0;
+    }
+
+    uint32_t next() {
+        if (pos == N) {
+            twist();
+        }
+
+        uint32_t y = key[pos++];
+
+        // tempering
+        y ^= (y >> 11);
+        y ^= (y << 7)  & UINT32_C(0x9d2c5680);
+        y ^= (y << 15) & UINT32_C(0xefc60000);
+        y ^= (y >> 18);
+
+        return y;
+    }
+
+    uint32_t next32() override {
+        return next();
+    }
+
+    uint64_t next64() override {
+        uint64_t hi = (uint64_t)next() << 32;
+        uint64_t lo = (uint64_t)next();
+        return hi | lo;
+    }
+
+    // 53-bit resolution
+    double nextf() override {
+        const uint32_t a = next() >> 5;
+        const uint32_t b = next() >> 6;
+        return (a * 67108864.0 + b) / 9007199254740992.0;
+    }
+
+    void reseed(uint32_t s) override {
+        seed = s;
+        init();
+    }
+
+    void reset() override {
+        init();
+    }
+
+    std::unique_ptr<llama_dist_rng> clone() const override {
+        return std::make_unique<llama_dist_rng_mt19937_numpy>(*this);
     }
 };
 
@@ -1745,7 +1880,9 @@ static struct llama_sampler_i llama_sampler_dist_i = {
 
 static std::unique_ptr<llama_dist_rng> make_dist_rng(uint32_t seed, enum llama_rng_type rng_type) {
     switch (rng_type) {
-        case LLAMA_RNG_TYPE_LOWBIAS32: return std::make_unique<llama_dist_rng_lowbias32>(seed);
+        case LLAMA_RNG_TYPE_LOWBIAS32:     return std::make_unique<llama_dist_rng_lowbias32>(seed);
+        case LLAMA_RNG_TYPE_MT19937_FE128: return std::make_unique<llama_dist_rng_mt19937_fe128>(seed);
+        case LLAMA_RNG_TYPE_MT19937_NUMPY: return std::make_unique<llama_dist_rng_mt19937_numpy>(seed);
         case LLAMA_RNG_TYPE_MT19937:
         default:                       return std::make_unique<llama_dist_rng_mt19937>(seed);
     }

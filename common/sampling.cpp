@@ -186,7 +186,7 @@ std::string common_params_sampling::print() const {
             top_k, top_p, min_p, xtc_probability, xtc_threshold, typ_p, top_n_sigma, temp,
             mirostat, mirostat_eta, mirostat_tau, adaptive_target, adaptive_decay,
             blue_noise ? "true" : "false",
-            rng_type == LLAMA_RNG_TYPE_LOWBIAS32 ? "lowbias32" : "mt19937");
+            common_rng_type_to_str(rng_type));
 
     return std::string(result);
 }
@@ -952,6 +952,31 @@ char common_sampler_type_to_chr(enum common_sampler_type cnstr) {
         case COMMON_SAMPLER_TYPE_ADAPTIVE_P:  return 'a';
         default : return '?';
     }
+}
+
+const char * common_rng_type_to_str(enum llama_rng_type rng_type) {
+    switch (rng_type) {
+        case LLAMA_RNG_TYPE_MT19937:       return "mt19937";
+        case LLAMA_RNG_TYPE_LOWBIAS32:     return "lowbias32";
+        case LLAMA_RNG_TYPE_MT19937_FE128: return "mt19937-fe128";
+        case LLAMA_RNG_TYPE_MT19937_NUMPY: return "mt19937-numpy";
+        default:                           return "mt19937";
+    }
+}
+
+bool common_rng_type_from_str(const std::string & name, enum llama_rng_type & rng_type) {
+    if (name == "mt19937") {
+        rng_type = LLAMA_RNG_TYPE_MT19937;
+    } else if (name == "lowbias32") {
+        rng_type = LLAMA_RNG_TYPE_LOWBIAS32;
+    } else if (name == "mt19937-fe128") {
+        rng_type = LLAMA_RNG_TYPE_MT19937_FE128;
+    } else if (name == "mt19937-numpy") {
+        rng_type = LLAMA_RNG_TYPE_MT19937_NUMPY;
+    } else {
+        return false;
+    }
+    return true;
 }
 
 std::string common_sampler_type_to_str(enum common_sampler_type cnstr) {

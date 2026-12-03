@@ -199,8 +199,10 @@ extern "C" {
     LLAMA_API const char * llama_flash_attn_type_name(enum llama_flash_attn_type flash_attn_type);
 
     enum llama_rng_type {
-        LLAMA_RNG_TYPE_MT19937   = 0,
-        LLAMA_RNG_TYPE_LOWBIAS32 = 1,
+        LLAMA_RNG_TYPE_MT19937       = 0,
+        LLAMA_RNG_TYPE_LOWBIAS32     = 1,
+        LLAMA_RNG_TYPE_MT19937_FE128 = 2, // std::mt19937 seeded through the seed_seq_fe128 seed sequence
+        LLAMA_RNG_TYPE_MT19937_NUMPY = 3, // same stream as numpy.random.MT19937(seed)
     };
 
     enum llama_split_mode {
