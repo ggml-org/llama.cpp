@@ -2720,6 +2720,20 @@ int hmx_f16_mm_id_2d(
     hmx_init_column_scales(vtcm_scales, Q6_V_vsplat_R(0x3c00));
     if (has_scale) {
         htp_mm_load_scale(weight_dma, vtcm_scale, scale_addr, scale_bytes, !scale_per_channel);
+        // Prevent FP16 subnormal underflow in dequantize_tiled_weight_to_fp16_task_nvfp4_scaled
+        // when NVFP4 per-expert tensor scales are < 0.01 (e.g. Inkling 2 Mini ~4e-5..2e-4):
+        // boost weight scale by 2^8 (256.0) during FP16 dequant and compensate with HMX hardware
+        // column scale 2^-8 (0x1c00 = 1/256.0) at zero extra cycles.
+        if (weight_type == HTP_TYPE_NVFP4 && !scale_per_channel) {
+            const float s0 = vtcm_scale[0];
+            if (s0 > 0.0f && s0 < 0.01f) {
+                const float boosted = s0 * 256.0f;
+                for (int si = 0; si < 32; ++si) {
+                    vtcm_scale[si] = boosted;
+                }
+                hmx_init_column_scales(vtcm_scales, Q6_V_vsplat_R(0x1c00));
+            }
+        }
     }
     const bool     scale_in_dequant  = has_scale && hmx_f16_scales_in_dequant(weight_type);
     const bool     scale_in_epilogue = has_scale && !scale_in_dequant;
