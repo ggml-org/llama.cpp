@@ -423,9 +423,10 @@ typedef void (*hmx_glu_store_tail_fn_t)(
 typedef void (*hmx_glu_store_strip_fn_t)(
         void * restrict dst_ptr,
         size_t dst_stride,
-        const __fp16 * restrict u_buf,
-        size_t u_stride,
-        size_t n_pairs);
+        const HVX_Vector * restrict g_f16,
+        const HVX_Vector * restrict u_f16,
+        HVX_Vector * restrict scratch,
+        uint32_t n_rows);
 
 typedef void (*hmx_output_glu_col_chunk_fn_t)(
         const void * st_void,
