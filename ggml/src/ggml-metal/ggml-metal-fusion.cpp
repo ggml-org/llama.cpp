@@ -262,7 +262,7 @@ static bool ggml_metal_fusion_check_gdn_cache(
     const int64_t K        = ggml_get_op_params_i32(gdn, 0);
     const size_t  tail_off = ggml_row_size(GGML_TYPE_F32, S_v * H * n_tokens * n_seqs);
 
-    const int64_t D         = S_v * S_v * H;
+    const int64_t D         = gdn->src[0]->ne[0] * S_v * H;
     const int64_t n_written = std::min<int64_t>(n_tokens, K);
 
     const ggml_tensor * src = cpy->src[0]; // gdn snapshot tail view
