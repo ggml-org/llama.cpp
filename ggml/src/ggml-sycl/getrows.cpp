@@ -18,7 +18,6 @@
 #include <algorithm>
 #include <limits>
 
-
 template<int qk, int qr, dequantize_kernel_t dequantize_kernel, typename dst_t>
 static void k_get_rows(
             const void * src0, const int32_t * src1, dst_t * dst,
