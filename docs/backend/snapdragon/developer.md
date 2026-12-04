@@ -353,18 +353,19 @@ Writing high-performance operators for Hexagon requires following specific guide
 
 ### Binary Inspection and Spill Analysis
 
-Use [`scripts/snapdragon/ggml-hexagon-inspect.py`](../../../scripts/snapdragon/ggml-hexagon-inspect.py) to audit Hexagon binaries for register
-spills, unexpected float promotions, or disassembly:
+Use [`scripts/snapdragon/ggml-hexagon-inspect.py`](../../../scripts/snapdragon/ggml-hexagon-inspect.py) to audit Hexagon binaries for register spills, unexpected float promotions, software divisions, or disassembly:
 
-- Always verify that compute kernels have zero in-loop vector spills (`--spills --strict`) and no float promotions (`--promotions`).
+- Minimize in-loop vector spills (`--spills`), especially `[V-ROUNDTRIP!]` store/load pairs (`--strict-stores-only`), and verify zero in-loop float promotions (`--promotions`) and software divisions (`--swdiv`).
+- Do **not** chase spills at the expense of VLIW packet count. A `v-readonly` reload of a hoisted constant hits L1D on a load slot in parallel with HVX ALU ops, whereas rematerializing constants or inserting `asm volatile` barriers inhibits scheduling and VLIW packetization. A ~1-2% packet increase may be acceptable when eliminating real roundtrip spills, but larger packet increases typically add net overhead - always check packet count and benchmark before keeping a spill-reduction change.
 - Avoid excessive loop unrolling (`#pragma unroll`), which increases register pressure and causes spills.
 
 ```bash
 # Check for vector and scalar register spills
 python3 scripts/snapdragon/ggml-hexagon-inspect.py --spills --strict --func "^compute_"
 
-# Check for float promotions
+# Check for float promotions and software divisions
 python3 scripts/snapdragon/ggml-hexagon-inspect.py --promotions --func "^compute_"
+python3 scripts/snapdragon/ggml-hexagon-inspect.py --swdiv --func "^compute_"
 
 # Disassemble with annotated loops and spill markers
 python3 scripts/snapdragon/ggml-hexagon-inspect.py --disasm compute_same_shape_div_f32
