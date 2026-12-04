@@ -93,9 +93,12 @@ std::atomic<int64_t> spill_scope_end_us{0};
 // reads the weights back) and for 10 s after (the CPU plugin's first inference reads them too), whenever the resident
 // part exceeds the budget. Otherwise it sleeps.
 class spill_resident_limiter {
-  public:
+public:
     spill_resident_limiter(void * data, size_t size, size_t budget) :
-        data_(data), size_(size), budget_(budget), page_(static_cast<size_t>(sysconf(_SC_PAGESIZE))) {
+        data_(data),
+        size_(size),
+        budget_(budget),
+        page_(static_cast<size_t>(sysconf(_SC_PAGESIZE))) {
         thread_ = std::thread([this] { run(); });
     }
 
@@ -121,7 +124,7 @@ class spill_resident_limiter {
         }
     }
 
-  private:
+private:
     static bool in_scope() { return spill_scopes > 0 || ggml_time_us() - spill_scope_end_us < 10 * 1000 * 1000; }
 
     // The limiter stops at the first failed call: after a failed msync, dropping the pages could lose weights that
@@ -2553,8 +2556,7 @@ static ggml_openvino_op_support is_op_supported_case(const ggml_tensor * op) {
                  !ov::frontend::ggml::op::gdn_per_key_gate_supported()) {
             reason = "GATED_DELTA_NET with a per-key gate needs an OpenVINO GatedDeltaNet with a rank-4 gate for state "
                      "snapshots or the native state layout";
-        }
-        else if (op->op_params[0] > 1) {
+        } else if (op->op_params[0] > 1) {
             if (ggml_openvino_is_static()) {
                 reason = "GATED_DELTA_NET snapshots require dynamic execution";
             }
