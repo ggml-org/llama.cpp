@@ -258,6 +258,11 @@ Writing high-performance operators for Hexagon requires following specific guide
 
 - Access VTCM data using DMA transfers or HVX/HMX vector instructions rather than scalar reads and writes.
 
+### Avoid HVX-to-Scalar Extracts in Hot Loops
+
+- Avoid `Q6_R_vextract_VR` inside inner compute loops. Moving values across the HVX-to-scalar boundary stalls the vector pipeline and forces scalar re-splats.
+- Keep intermediate reductions, scales, and masks in HVX vector registers using shuffles, rotates (`Q6_V_vror_VR`), broadcasts (`hvx_vec_repl_*`), and vector predicates instead.
+
 ### Avoid Scalar Division in Inner Loops
 
 - Hexagon cores do not have hardware division instructions.
@@ -303,6 +308,12 @@ Writing high-performance operators for Hexagon requires following specific guide
   ```
 
 - Keep worker functions independent and re-entrant. Worker threads should only operate on their designated chunk of rows or elements.
+
+### Worker Stack Budget and `ddr_spad`
+
+- Worker threads run with a 16 KB stack (`WORK_QUEUE_STACK_SIZE`), and op dispatch can execute on the dspqueue callback thread which also has a small stack.
+- Never place multi-KB scratch arrays on the stack; audit compiled `allocframe` sizes via `hexagon-llvm-objdump` when adding local buffers.
+- For multi-KB L1D/L2-cached scratch, allocate from `octx->ctx->ddr_spad_base` (`HTP_DDR_SPAD_SIZE` = 512 KB), using 128-byte aligned slices per worker index `i` when accessed from worker threads.
 
 ### Avoid Redundant Defensive NULL Checks
 
