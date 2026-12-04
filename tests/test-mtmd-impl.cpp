@@ -654,6 +654,27 @@ MAKE_TEST(test_audio_preprocessor_qwen3a_tail) {
     }
 }
 
+// 30 s of audio is 3000 mel frames, the whisper encoder outputs 1500 frames
+MAKE_TEST(test_audio_n_output_tokens) {
+    // { projector, stack factor, expected tokens }
+    const std::vector<std::tuple<projector_type, int, int>> cases = {
+        { PROJECTOR_TYPE_VOXTRAL, 4, 375 }, // stack 4 frames, no pooling (12.5 Hz)
+        { PROJECTOR_TYPE_QWEN2A,  0, 750 }, // nn.AvgPool1d(2, stride=2)
+    };
+
+    for (const auto & [proj, stack, expected] : cases) {
+        mtmd_model model;
+        model.modality                  = MTMD_MODALITY_AUDIO;
+        model.proj_type                 = proj;
+        model.hparams.patch_size        = 1;
+        model.hparams.proj_stack_factor = stack;
+
+        mtmd_image_f32 mel;
+        mel.set_size({3000, 128}, true, true);
+        t.assert_equal(PROJECTOR_TYPE_NAMES[proj] + " tokens for 30 s", expected, model.n_output_tokens(&mel));
+    }
+}
+
 // audio rows are zero-padded to the (deepstack) vision width, e.g. Qwen3-Omni
 MAKE_TEST(test_audio_embd_pad_rows) {
     {
