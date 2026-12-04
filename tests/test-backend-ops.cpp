@@ -7143,12 +7143,17 @@ struct test_mul_mat_id_fusion : public test_case {
         ggml_tensor * b = ggml_new_tensor_3d(ctx, type_b, k, this->b ? 1 : n_used, n);
         ggml_set_name(b, "b");
 
-        ggml_tensor * out = ggml_mul_mat_id(ctx, as, b, ids);
+        auto build_mul_mat_id = [&](ggml_tensor * a) {
+            ggml_tensor * s = ggml_needs_scale(type_a) ? ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_mats) : nullptr;
+            return ggml_mul_mat_id_ext(ctx, a, b, ids, s, nullptr);
+        };
+
+        ggml_tensor * out = build_mul_mat_id(as);
         ggml_set_name(out, "out");
 
         for (uint32_t i = 1; i < o; ++i) {
             ggml_tensor * a2 = ggml_new_tensor_3d(ctx, type_a, k, m, n_mats);
-            ggml_tensor * out2 = ggml_mul_mat_id(ctx, a2, b, ids);
+            ggml_tensor * out2 = build_mul_mat_id(a2);
             ggml_set_name(out2, "out2");
             out = ggml_add(ctx, out, out2);
         }
