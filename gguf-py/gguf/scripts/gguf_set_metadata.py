@@ -9,7 +9,7 @@ from pathlib import Path
 if "NO_LOCAL_GGUF" not in os.environ and (Path(__file__).parent.parent.parent.parent / 'gguf-py').exists():
     sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 
-from gguf import GGUFReader  # noqa: E402
+from gguf import GGUFReader, GGUFValueType  # noqa: E402
 
 logger = logging.getLogger("gguf-set-metadata")
 
@@ -54,7 +54,15 @@ def set_metadata(reader: GGUFReader, args: argparse.Namespace) -> None:
         logger.error(f'! This tool only supports changing simple values, {repr(args.key)} has unsupported type {field.types}')
         sys.exit(1)
     current_value = field.parts[field.data[0]][0]
-    new_value = handler(args.value)
+    if field.types[0] == GGUFValueType.BOOL:
+        # np.bool_ of any non-empty string is True, so "false" must be parsed
+        value = args.value.lower()
+        if value not in ('true', 'false', '1', '0', ''):
+            logger.error(f'! Invalid value {repr(args.value)} for bool field {repr(args.key)}, use true/false or 1/0')
+            sys.exit(1)
+        new_value = handler(value in ('true', '1'))
+    else:
+        new_value = handler(args.value)
     logger.info(f'* Preparing to change field {repr(args.key)} from {current_value} to {new_value}')
     if current_value == new_value:
         logger.info(f'- Key {repr(args.key)} already set to requested value {current_value}')

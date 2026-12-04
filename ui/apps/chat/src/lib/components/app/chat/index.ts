@@ -94,6 +94,9 @@ export { default as ChatAttachmentsListItemVoice } from './ChatAttachments/ChatA
  */
 export { default as ChatAttachmentsListItemThumbnailImage } from './ChatAttachments/ChatAttachmentsList/ChatAttachmentsListItem/ChatAttachmentsListItemThumbnailImage.svelte';
 
+/** An image of the thread shown in place; a click opens the conversation's slideshow at it. */
+export { default as ChatAttachmentsGalleryImage } from './ChatAttachments/ChatAttachmentsGalleryImage.svelte';
+
 /**
  * Unified attachment preview component for dialog display. Shows a single file
  * preview without carousel, or a gallery/carousel view when multiple items exist.
