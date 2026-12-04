@@ -547,6 +547,11 @@ static responses_termination responses_termination_for(stop_type stop) {
     return {"completed", "response.completed", nullptr};
 }
 
+static bool responses_tool_call_incomplete(stop_type stop, size_t call_index, size_t call_count) {
+    // A cutoff can happen after the final call closes. Without parser boundaries, assume it did not close.
+    return responses_incomplete_reason(stop) != nullptr && call_index + 1 == call_count;
+}
+
 json server_task_result_cmpl_final::to_json_oaicompat_resp() {
     const auto termination = responses_termination_for(stop);
 
@@ -589,11 +594,14 @@ json server_task_result_cmpl_final::to_json_oaicompat_resp() {
         });
     }
 
-    for (const common_chat_tool_call & tool_call : oaicompat_msg.tool_calls) {
+    const auto & tool_calls = oaicompat_msg.tool_calls;
+    for (size_t i = 0; i < tool_calls.size(); ++i) {
+        const auto & tool_call = tool_calls[i];
+        const bool call_incomplete = responses_tool_call_incomplete(stop, i, tool_calls.size());
         output.push_back(json {
             {"id",        "fc_" + tool_call.id},
             {"type",      "function_call"},
-            {"status",    "completed"},
+            {"status",    call_incomplete ? "incomplete" : "completed"},
             {"arguments", tool_call.arguments},
             {"call_id",   "call_" + tool_call.id},
             {"name",      tool_call.name},
@@ -702,16 +710,30 @@ json server_task_result_cmpl_final::to_json_oaicompat_resp_stream() {
         output.push_back(output_item);
     }
 
-    for (const common_chat_tool_call & tool_call : oaicompat_msg.tool_calls) {
+    const auto & tool_calls = oaicompat_msg.tool_calls;
+    for (size_t i = 0; i < tool_calls.size(); ++i) {
+        const auto & tool_call = tool_calls[i];
+        const bool call_incomplete = responses_tool_call_incomplete(stop, i, tool_calls.size());
         const size_t item_output_index = output_index++;
         const json output_item = {
             {"id",        "fc_" + tool_call.id},
             {"type",      "function_call"},
-            {"status",    "completed"},
+            {"status",    call_incomplete ? "incomplete" : "completed"},
             {"arguments", tool_call.arguments},
             {"call_id",   "call_" + tool_call.id},
             {"name",      tool_call.name}
         };
+        if (!call_incomplete) {
+            server_sent_events.push_back(json {
+                {"event", "response.function_call_arguments.done"},
+                {"data", json {
+                    {"type",         "response.function_call_arguments.done"},
+                    {"item_id",      output_item.at("id")},
+                    {"output_index", item_output_index},
+                    {"arguments",    tool_call.arguments},
+                }}
+            });
+        }
         server_sent_events.push_back(json {
             {"event", "response.output_item.done"},
             {"data", json {
