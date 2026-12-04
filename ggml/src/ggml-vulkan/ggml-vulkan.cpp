@@ -9305,7 +9305,8 @@ void ggml_vk_mul_mat_id(ggml_backend_vk_context * ctx, vk_context& subctx, const
 }
 
 bool ggml_vk_flash_attn_scalar_shmem_support(const vk_device& device, const vk_fa_tuning_params& params, uint32_t hsk, uint32_t hsv, bool f32acc, ggml_type k_type, ggml_type v_type) {
-    GGML_UNUSED(f32acc);
+    GGML_UNUSED(hsv);
+    GGML_UNUSED(v_type);
     // Needs to be kept up to date on shader changes
     const uint32_t wg_size = params.workgroup_size;
     const uint32_t Br = params.block_rows;
@@ -9318,7 +9319,9 @@ bool ggml_vk_flash_attn_scalar_shmem_support(const vk_device& device, const vk_f
 
     // tmpsh is overestimated slightly
     const uint32_t tmpsh = wg_size * sizeof(float);
-    const uint32_t tmpshv4 = wg_size * 4 * float_type_size;
+    // tmpshv4 stages the Of accumulator across subgroups; it follows ACC_TYPE,
+    // which is fp32 for f32acc builds and for BF16
+    const uint32_t tmpshv4 = wg_size * 4 * ((f32acc || k_type == GGML_TYPE_BF16) ? sizeof(float) : float_type_size);
 
     const uint32_t masksh = Bc * (Br + 1) * float_type_size;
     // DATA_A_IQ4_NL is compiled into the FA shaders unconditionally, so its shared table is always allocated.
@@ -9397,7 +9400,8 @@ bool ggml_vk_flash_attn_coopmat_shmem_support(const vk_device& device, const vk_
 
     uint32_t pvsh = 0;
     if (Br <= MatBr) {
-        const uint32_t pvsh_elem_size = (k_type == GGML_TYPE_BF16) ? 16u : f16vec4;
+        // pvsh stages the O accumulator, which follows ACC_TYPE: f32acc and BF16 store vec4 (16 B)
+        const uint32_t pvsh_elem_size = (k_type == GGML_TYPE_BF16 || f32acc) ? 16u : f16vec4;
         const uint32_t osh_stride = params.row_split * MatBr / 4;
         pvsh = Br * osh_stride * pvsh_elem_size;
     }

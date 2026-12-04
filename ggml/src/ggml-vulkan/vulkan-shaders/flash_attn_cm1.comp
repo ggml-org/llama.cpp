@@ -70,16 +70,9 @@ const uint32_t osh_stride = row_split * MatBr / 4;
 shared O_TYPEV4 pvsh[q_tiles > 1 ? 2 : Br * osh_stride];
 
 shared vec4 occupancy_limiter[LIMIT_OCCUPANCY_SHMEM > 0 ? LIMIT_OCCUPANCY_SHMEM : 1];
-#if defined(FLOAT16) && !defined(ACC_TYPE_MAX)
-const uint32_t pv_per_acc = 2;
-O_TYPEV4 pvsh_load(const uint32_t i) {
-    if (q_tiles == 1) {
-        return pvsh[i];
-    }
-    const uvec2 u = floatBitsToUint(vec2(sfsh[i / 2][(i % 2) * 2], sfsh[i / 2][(i % 2) * 2 + 1]));
-    return O_TYPEV4(unpackFloat2x16(u.x), unpackFloat2x16(u.y));
-}
-#else
+// O follows ACC_TYPE: the f16 packed staging (two f16 PV values per f32 sfsh
+// element) is only valid when O is f16. With O_TYPE == ACC_TYPE the PV result
+// is stored natively, one vec4 per element, so pv_per_acc is 1 for every build.
 const uint32_t pv_per_acc = 1;
 O_TYPEV4 pvsh_load(const uint32_t i) {
     if (q_tiles == 1) {
@@ -87,7 +80,6 @@ O_TYPEV4 pvsh_load(const uint32_t i) {
     }
     return O_TYPEV4(sfsh[i]);
 }
-#endif
 
 void main() {
 #ifdef NEEDS_INIT_IQ_SHMEM
@@ -801,7 +793,7 @@ void main() {
         [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
             Of[r][d_local] *= O_TYPE(Lfrcp[r]);
 #if defined(FLOAT_TYPE_MAX)
-            Of[r][d_local] = clamp(Of[r][d_local], -FLOAT_TYPE_MAX, FLOAT_TYPE_MAX);
+            Of[r][d_local] = clamp(Of[r][d_local], -ACC_TYPE(FLOAT_TYPE_MAX), ACC_TYPE(FLOAT_TYPE_MAX));
 #endif
         }
     }
