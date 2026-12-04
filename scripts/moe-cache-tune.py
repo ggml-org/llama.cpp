@@ -5,7 +5,6 @@
 # routing through a copy of the cache logic (src/llama-moe-cache.cpp) to predict other sizes and shares.
 
 import argparse
-from bisect import bisect_right
 import json
 import logging
 import math
@@ -56,15 +55,13 @@ class Group:
     dev_host_bytes: int
     alignment: int
     nb2: list
-    alloc_sizes: list
     expert_bytes: int
 
 
 def read_trace(path):
     with open(path, "rb") as f:
         data = f.read()
-    magic = data[:4]
-    if magic not in (b"MCT1", b"MCT2"):
+    if data[:4] != b"MCT1":
         sys.exit(f"{path}: not a MoE cache trace")
     pos = 4
 
@@ -81,19 +78,10 @@ def read_trace(path):
         _, g.n_expert, n_layers = take("3I")
         g.layers = list(take(f"{n_layers}I"))
         g.split, g.split_sum = take("2d")
-        g.host_bytes, g.dev_host_bytes = take("2Q")
-        if magic == b"MCT1":
-            g.alignment, = take("Q")
-            (n_tensors,) = take("I")
-            g.nb2 = list(take(f"{n_tensors}Q"))
-            g.expert_bytes = sum(g.nb2)
-            g.alloc_sizes = []
-        else:
-            g.alloc_sizes = []
-            for _ in range(2):
-                (n_sizes,) = take("I")
-                g.alloc_sizes.append(take(f"{n_sizes}Q"))
-            g.expert_bytes = g.host_bytes // (len(g.layers) * g.n_expert)
+        g.host_bytes, g.dev_host_bytes, g.alignment = take("3Q")
+        (n_tensors,) = take("I")
+        g.nb2 = list(take(f"{n_tensors}Q"))
+        g.expert_bytes = sum(g.nb2)
         groups.append(g)
 
     records = []
@@ -124,10 +112,6 @@ def n_slots_of(g, size_mib, n_zero, n_expert_used):
     def alloc(n):
         return sum(pad(nb2 * (n + n_zero + 1), g.alignment) for nb2 in g.nb2)
 
-    if g.alloc_sizes:
-        sizes = g.alloc_sizes[int(n_zero != 0)]
-        return max(0, bisect_right(sizes, budget) - 1) if len(sizes) > n_expert_used and sizes[n_expert_used] <= budget else 0
-
     if alloc(0) > budget:
         return 0
     lo, hi = 0, len(g.layers) * g.n_expert
@@ -141,16 +125,12 @@ def n_slots_of(g, size_mib, n_zero, n_expert_used):
 
 
 def full_mib(trace, share):
-    """Smallest cache that holds all slots allowed by the device set."""
+    """smallest cache that holds all experts"""
     _, n_expert_used, groups, _ = trace
     n_zero = min(n_expert_used, 64) if f32(share) > 0.0 else 0
     res = 0.0
     for g in groups:
-        if g.alloc_sizes:
-            sizes = g.alloc_sizes[int(n_zero != 0)]
-            alloc = sizes[-1] if len(sizes) > n_expert_used else 0
-        else:
-            alloc = sum(pad(nb2 * (len(g.layers) * g.n_expert + n_zero + 1), g.alignment) for nb2 in g.nb2)
+        alloc = sum(pad(nb2 * (len(g.layers) * g.n_expert + n_zero + 1), g.alignment) for nb2 in g.nb2)
         res = max(res, alloc / (g.split / g.split_sum * g.host_bytes / g.dev_host_bytes))
     return math.ceil(res / 2**20) + 1
 
@@ -564,10 +544,12 @@ def tune(cmd, out, max_mib):
     model = next((cmd[i + 1] for i, a in enumerate(cmd[:-1]) if a in ("-m", "--model")), None)
     if model is None:
         sys.exit("the server command needs -m")
-    split_mode = next((cmd[i + 1] for i, a in reversed(list(enumerate(cmd[:-1]))) if a in ("-sm", "--split-mode", "--split_mode")), os.environ.get("LLAMA_ARG_SPLIT_MODE", "layer"))
-    tensor_parallel = split_mode == "tensor"
-    if tensor_parallel and (max_mib is None or max_mib < 128):
-        sys.exit("tensor split requires --max-mib >= 128 (total cache budget that fits on the selected devices)")
+    split_mode = os.environ.get("LLAMA_ARG_SPLIT_MODE", "layer")
+    for arg, value in zip(cmd, cmd[1:]):
+        if arg in ("-sm", "--split-mode", "--split_mode"):
+            split_mode = value
+    if split_mode == "tensor":
+        sys.exit("set --moe-cache-mib and --moe-cache-cpu-share manually with tensor split")
     os.makedirs(out, exist_ok=True)
     command = os.path.join(out, "command.txt")
     if os.path.isfile(command) and open(command).read() != shlex.join(cmd):
@@ -592,12 +574,9 @@ def tune(cmd, out, max_mib):
 
     n = 2 * len(CALIB_SHARES)
     small = rnd(0.10 * expert_mib(model))
-    if tensor_parallel:
-        small = min(small, rnd(max_mib / 2))
     runs = [run_server(cmd, out, small, 0.0, N_FIRST, 1, f"1/{n}", warm)]
     host, dev, free, used = device_room(open(os.path.join(out, f"run-{small}-0.log"), errors="replace").read())
-    # Meta reports total free memory, but some buffer sizes are per-device maxima.
-    room = max_mib if tensor_parallel else int(free - used - 512)
+    room = int(free - used - 512)
     cap = min(max_mib, room) if max_mib else room
     large = rnd(min(0.30 * host, room))
     if large <= small:
@@ -635,9 +614,7 @@ def tune(cmd, out, max_mib):
     say()
     if not ok or max(abs(e) for e in errs) > 0.10:
         sys.exit(f"the runs do not fit the time model, was the machine busy? delete {out} and run again")
-    n_expert_used = trace[1]
-    n_zero = min(n_expert_used, 64) if f32(max(SHARES)) > 0.0 else 0
-    if cap >= full and all(n_slots_of(g, full, n_zero, n_expert_used) == len(g.layers) * g.n_expert for g in groups):
+    if cap >= full:
         say(f"all experts fit on {dev} ({full} MiB): drop {code('-cmoe')}, or tune a smaller cache with {code('--max-mib')}")
         return
     share, tps, tps0 = pick[max(pick)]

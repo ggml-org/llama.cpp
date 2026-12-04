@@ -11,6 +11,8 @@ The cache hits run on the device. With `--moe-cache-cpu-share F` the CPU compute
 
 ## Picking the arguments
 
+Set `--moe-cache-mib` and `--moe-cache-cpu-share` manually with tensor split.
+
 Put the script in front of your server command:
 
 ```bash
@@ -20,8 +22,6 @@ python3 scripts/moe-cache-tune.py -- build/bin/llama-server -m model.gguf -cmoe 
 It starts the server 6 times, at two cache sizes × shares 0, 0.5 and 0.95, and times the generation of a few thousand tokens. That takes a few minutes, mostly model loading.
 
 From these runs it fits the upload and CPU speeds of the machine, then replays the routing of all the runs through a copy of the cache logic for other sizes and shares. It prints the measured speeds, the predicted t/s and the recommended arguments: the lowest share within 5% of the fastest.
-
-With tensor split, the trace records the allocation size and supported slot counts for the selected device set and tensor split. Pass `--max-mib` (at least 128 MiB) with a total cache budget known to fit on all selected devices; the script cannot infer that budget from Meta's memory totals.
 
 - **Server command:** keep your own arguments (`-t`, `-c`, expert placement, load mode); the speeds and the free device memory depend on them.
 - **`--max-mib N`:** tunes a smaller cache than what fits on the device. The runs in `--out` are reused for the same command and calibration sizes.

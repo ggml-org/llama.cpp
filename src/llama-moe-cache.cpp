@@ -354,7 +354,6 @@ struct llama_moe_cache::impl {
         size_t n_scalar = 0; // per-tensor scales of all layers
         size_t host_bytes = 0;
         int32_t n_slots = 0;
-        std::array<std::vector<size_t>, 2> trace_sizes;
         moe_cache_lru lru;
     };
 
@@ -543,10 +542,10 @@ struct llama_moe_cache::impl {
             }
             return bank;
         };
-        auto alloc_size = [&](const group & g, int32_t n_slots, int32_t zero_slots) -> size_t {
+        auto alloc_size = [&](const group & g, int32_t n_slots) -> size_t {
             if (tensor_parallel) {
                 const auto & d = devices[g.id];
-                const int32_t entries = n_slots + zero_slots + 1;
+                const int32_t entries = n_slots + n_zero + 1;
                 shard_sizes sizes = {};
                 for (size_t ip = 0; ip < g.ref.size(); ++ip) {
                     const auto * w = g.ref[ip];
@@ -659,26 +658,12 @@ struct llama_moe_cache::impl {
         // within a device the budget is split by the size of the experts, so each group caches the same fraction of its experts
         cpu_share_q = (uint32_t) std::lround(cpu_share*65536.0f);
         if (const char * path = getenv("LLAMA_MOE_CACHE_TRACE"); path != nullptr && *path != '\0') {
+            if (tensor_parallel) {
+                throw std::runtime_error("MoE cache tracing does not support tensor split");
+            }
             trace.reset(fopen(path, "wb"));
             if (trace == nullptr) {
                 throw std::runtime_error(std::string("failed to open the MoE cache trace ") + path);
-            }
-            if (tensor_parallel) {
-                for (group & g : groups) {
-                    const int32_t cpu_zero = std::min<int32_t>(n_expert_used, 64);
-                    const size_t max_slots = std::min<size_t>(g.layers.size()*g.ref[0]->ne[2], INT32_MAX - cpu_zero - 1);
-                    for (size_t i = 0; i < g.trace_sizes.size(); ++i) {
-                        auto & sizes = g.trace_sizes[i];
-                        sizes.reserve(max_slots + 1);
-                        for (size_t n = 0; n <= max_slots; ++n) {
-                            const size_t bytes = alloc_size(g, n, i == 0 ? 0 : cpu_zero);
-                            if (bytes == SIZE_MAX) {
-                                break;
-                            }
-                            sizes.push_back(bytes);
-                        }
-                    }
-                }
             }
             write_trace_header(split_sum);
         }
@@ -691,7 +676,7 @@ struct llama_moe_cache::impl {
             int32_t high = std::min<size_t>(g.layers.size()*n_expert, INT32_MAX - n_zero - 1);
             while (g.n_slots < high) {
                 const int32_t mid = g.n_slots + (high - g.n_slots)/2 + 1;
-                const size_t bytes = alloc_size(g, mid, n_zero);
+                const size_t bytes = alloc_size(g, mid);
                 if (bytes != SIZE_MAX && bytes <= budget) {
                     g.n_slots = mid;
                 } else {
@@ -800,7 +785,7 @@ struct llama_moe_cache::impl {
                     buf_host_size += GGML_PAD(ggml_nbytes(l.cpu_map), alignment_host);
                 }
             }
-            devices[g.id].buf_size += alloc_size(g, g.n_slots, n_zero);
+            devices[g.id].buf_size += alloc_size(g, g.n_slots);
         }
 
         // with no_alloc, dummy buffers are attached so the memory use can still be measured, see llama_context::memory_breakdown
@@ -883,8 +868,7 @@ struct llama_moe_cache::impl {
         return devices[groups[layers[il].ig].id].backend;
     }
 
-    // trace format, little endian: "MCT1" or "MCT2", then u32 n_layer, n_expert_used, n_group
-    // MCT2 replaces alignment and tensor sizes with two tables of bytes by slot count.
+    // trace format, little endian: "MCT1", then u32 n_layer, n_expert_used, n_group
     // per group: u32 device, n_expert, n_layers, the layers (u32), f64 split, split_sum, u64 group host bytes, device host bytes, alignment,
     //            u32 n_tensors, the bytes of one expert of each tensor (u64)
     // then one record per slot lookup: i32 layer, experts per token, n_ids, the ids (i32)
@@ -892,7 +876,7 @@ struct llama_moe_cache::impl {
         auto u32 = [&](uint32_t v) { fwrite(&v, sizeof(v), 1, trace.get()); };
         auto u64 = [&](uint64_t v) { fwrite(&v, sizeof(v), 1, trace.get()); };
         auto f64 = [&](double   v) { fwrite(&v, sizeof(v), 1, trace.get()); };
-        fwrite(tensor_parallel ? "MCT2" : "MCT1", 1, 4, trace.get());
+        fwrite("MCT1", 1, 4, trace.get());
         u32(layers.size());
         u32(n_expert_used);
         u32(groups.size());
@@ -908,19 +892,10 @@ struct llama_moe_cache::impl {
             f64(split_sum);
             u64(g.host_bytes);
             u64(d.host_bytes);
-            if (tensor_parallel) {
-                for (const auto & sizes : g.trace_sizes) {
-                    u32(sizes.size());
-                    for (size_t bytes : sizes) {
-                        u64(bytes);
-                    }
-                }
-            } else {
-                u64(ggml_backend_buft_get_alignment(d.buft));
-                u32(g.ref.size());
-                for (const ggml_tensor * t : g.ref) {
-                    u64(t->nb[2]);
-                }
+            u64(ggml_backend_buft_get_alignment(d.buft));
+            u32(g.ref.size());
+            for (const ggml_tensor * t : g.ref) {
+                u64(t->nb[2]);
             }
         }
     }
