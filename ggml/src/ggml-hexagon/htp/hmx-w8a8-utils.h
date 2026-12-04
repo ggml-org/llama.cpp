@@ -10,22 +10,6 @@
 #define HMX_W8A8_ACT_TILE_SIZE 2048
 #endif
 
-static inline HVX_Vector hvx_vec_f32_to_qf32(HVX_Vector v) {
-#if __HVX_ARCH__ >= 81
-    return Q6_Vqf32_equals_Vsf(v);
-#else
-    return Q6_Vqf32_vadd_VsfVsf(v, Q6_V_vzero());
-#endif
-}
-
-static inline HVX_Vector hvx_qf32_mul_sf_scalar(HVX_Vector v_sf, uint32_t scalar_sf_bits) {
-#if __HVX_ARCH__ >= 79
-    return Q6_Vqf32_vmpy_VsfRsf(v_sf, (int32_t) scalar_sf_bits);
-#else
-    return Q6_Vqf32_vmpy_VsfVsf(v_sf, Q6_V_vsplat_R((int32_t) scalar_sf_bits));
-#endif
-}
-
 static inline HVX_Vector hmx_qf32_to_i32_zp128(HVX_Vector v_qf) {
     const HVX_Vector v_128p5 = Q6_V_vsplat_R(0x43008000);
     return Q6_Vw_equals_Vsf(Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(v_qf, v_128p5)));

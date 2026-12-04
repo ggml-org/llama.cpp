@@ -37,6 +37,14 @@ export const API_TOOLS_TASKS = {
 // resume retry cadence while the owning model is still loading (server answers 503)
 export const STREAM_RESUME_RETRY_MS = 2000;
 
+// how often a stream that dropped mid-reply is rejoined before the reply is given up on. A
+// phone that wakes from a locked screen has no network for its first seconds, so one try is
+// not enough; each wait is STREAM_RESUME_RETRY_MS longer than the one before
+export const STREAM_RESUME_MAX_ATTEMPTS = 6;
+
+// the answers to a resume that mean the session is gone for good, so no retry helps
+export const STREAM_RESUME_GONE_STATUSES: readonly number[] = [404, 410];
+
 export const API_STREAM = {
 	BASE: './v1/stream',
 	LOOKUP: './v1/streams/lookup'

@@ -26,6 +26,8 @@ struct ModelExtraInputInfo {
     // when set, the value is read from dimension shape_axis of this model input instead of a Parameter
     std::string shape_source;
     int64_t shape_axis = -1;
+    // Optional model shape for runtime controls whose allocation changes per compute.
+    PartialShape parameter_shape = PartialShape::dynamic();
 };
 
 class GgmlDecoder : public DecoderBase {
@@ -129,11 +131,16 @@ public:
 
     virtual bool is_prefill() const = 0;
 
+    // Tokens of a static graph: the prefill chunk size or 1 for decode
+    virtual int get_static_n_tokens() const = 0;
+
     virtual bool is_splited_model() const = 0;
 
     virtual int is_swa_layer(int layer) const = 0;
 
     virtual int32_t get_op_dynamic_dim(int node_idx) const = 0;
+    virtual int32_t get_view_input_dynamic_dim(int node_idx, const std::string & name, size_t view_index) const = 0;
+    virtual std::vector<int64_t> get_vision_reshape_pattern(int node_idx) const = 0;
 };
 
 }  // namespace ggml

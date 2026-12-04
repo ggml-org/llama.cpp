@@ -1509,7 +1509,7 @@ class ModelBase:
         return is_ple if self.ple_only else not is_ple
 
     def _has_fp8_source_scale(self, name: str) -> bool:
-        scale_names = (name + "_scale", name + "_scale_inv", name.removesuffix("weight") + "qscale_weight")
+        scale_names = (name + "_scale", name + "_scale_inv", name.removesuffix("weight") + "qscale_weight", name.removesuffix(".weight") + ".scale")
         return any(scale_name in self.model_tensors for scale_name in scale_names)
 
     def prepare_tensors(self):
