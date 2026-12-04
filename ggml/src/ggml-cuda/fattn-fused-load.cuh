@@ -112,6 +112,33 @@ static __device__ __forceinline__ void stage(
         }
     }
 }
+
+// L2 prefetch of the raw rows a later stage() will read: a pure cache hint (no smem, no barrier, cannot change results),
+// issuing the next tile's lines while the current tile computes. Row resolution mirrors stage() so the touched lines
+// are exactly the ones the cp.async reads. Targets the exposed K(kb+1) wait of the multi-stage pass (single staging area
+// forces its cp.async to the iter tail); 128 B granularity matches the L2 line.
+template <int D2, int block_bytes, int nwarps, int I, bool KV_indirection>
+static __device__ __forceinline__ void prefetch_rows(
+        const char * const __restrict__ KV, const int stride_KV, const int k_VKQ_0,
+        const int32_t * const __restrict__ indices) {
+    static_assert(D2 % 16 == 0, "fused dequant requires whole quantization blocks");
+    constexpr int nblk          = D2 / 16;
+    constexpr int row_bytes     = nblk * block_bytes;
+    constexpr int lines_per_row = (row_bytes + 127) / 128;
+    constexpr int warp_size     = ggml_cuda_get_physical_warp_size();
+#pragma unroll
+    for (int c = threadIdx.y*warp_size + threadIdx.x; c < I*lines_per_row; c += nwarps*warp_size) {
+        const int i  = c / lines_per_row;
+        const int ln = c % lines_per_row;
+        int64_t i_KV;
+        if constexpr (KV_indirection) {
+            i_KV = indices ? max(indices[k_VKQ_0 + i], 0) : k_VKQ_0 + i;
+        } else {
+            i_KV = k_VKQ_0 + i;
+        }
+        asm volatile("prefetch.global.L2 [%0];" :: "l"(KV + i_KV*(stride_KV*4) + ln*128));
+    }
+}
 }  // namespace fattn_fused_detail
 
 // Each specialization: stage() fills the linear staging area with raw rows; dequant() writes them into the f16 tile with

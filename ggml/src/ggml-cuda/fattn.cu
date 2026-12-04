@@ -803,6 +803,14 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         if (!(GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc) && mask)) {
             return BEST_FATTN_KERNEL_NONE;
         }
+        // The fused path reads and dequantizes each KV row once per KV head, the vec kernel repeats it per query
+        // head. Route to it whenever an instance exists, the same rule as the quantized decode route below.
+        // Measured on two sm_89 and one sm_120 GPU: MMA wins every cell at gqa_ratio >= 4; at gqa_ratio = 2 it
+        // wins on sm_89 but loses up to 1.9x at depth on the 34 SM sm_120 card. No shape-only rule separates
+        // those cells; smaller and older GPUs were not measured.
+        if (ggml_cuda_fattn_mma_f16_fused_q_applies(cc, dst)) {
+            return BEST_FATTN_KERNEL_MMA_F16;
+        }
         float logit_softcap = 0.0f;
         memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
 
