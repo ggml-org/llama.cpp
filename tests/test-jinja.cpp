@@ -1966,6 +1966,66 @@ static void test_string_methods(testing & t) {
         "a-b-c"
     );
 
+    test_template(t, "string.split() without sep drops repeated whitespace",
+        "{{ s.split()|join('|') }}",
+        {{"s", "  a  b\t c \n d  "}},
+        "a|b|c|d"
+    );
+
+    test_template(t, "string.split() without sep blank result",
+        "{{ s.split()|length }}",
+        {{"s", "   "}},
+        "0"
+    );
+
+    test_template(t, "string.split() without sep empty string",
+        "{{ s.split()|length }}",
+        {{"s", ""}},
+        "0"
+    );
+
+    test_template(t, "string.split() without sep maxsplit",
+        "{{ s.split(None, 1)|join('|') }}",
+        {{"s", "a  b  c"}},
+        "a|b  c"
+    );
+
+    test_template(t, "string.split() without sep maxsplit zero keeps remainder",
+        "{{ s.split(None, 0)|join('|') }}",
+        {{"s", "  a  b  "}},
+        "a  b  "
+    );
+
+    test_template(t, "string.split() without sep maxsplit keeps trailing ws",
+        "{{ s.split(None, 1)|join('|') }}",
+        {{"s", "  a  b  "}},
+        "a|b  "
+    );
+
+    test_template(t, "string.rsplit() without sep maxsplit",
+        "{{ s.rsplit(None, 1)|join('|') }}",
+        {{"s", "a  b  c"}},
+        "a  b|c"
+    );
+
+    test_template(t, "string.rsplit() without sep maxsplit zero keeps remainder",
+        "{{ s.rsplit(None, 0)|join('|') }}",
+        {{"s", "  a  b  "}},
+        "  a  b"
+    );
+
+    test_template(t, "string.rsplit() without sep maxsplit keeps leading ws",
+        "{{ s.rsplit(None, 1)|join('|') }}",
+        {{"s", "  a  b  "}},
+        "  a|b"
+    );
+
+    test_template(t, "string.rsplit() without sep",
+        "{{ s.rsplit()|join('|') }}",
+        {{"s", "  a  b  c  "}},
+        "a|b|c"
+    );
+
     test_template(t, "string.split() with maxsplit",
         "{{ s.split(',', 1)|join('-') }}",
         {{"s", "a,b,c"}},

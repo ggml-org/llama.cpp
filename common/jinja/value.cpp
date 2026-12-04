@@ -725,6 +725,52 @@ const func_builtins & value_float_t::get_builtins() const {
     return builtins;
 }
 
+static std::vector<std::string> string_split_whitespace(const std::string & str, int64_t maxsplit, bool from_right) {
+    // Avoid locale-dependent std::isspace: template rendering must be deterministic.
+    auto is_ws = [](unsigned char c) {
+        return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v';
+    };
+
+    // CPython split/rsplit(None): once maxsplit is reached, keep the rest verbatim, outer whitespace included.
+    const size_t n = str.size();
+    std::vector<std::string> tokens;
+
+    if (!from_right) {
+        size_t i = 0;
+        int64_t splits = 0;
+        while (true) {
+            while (i < n && is_ws((unsigned char) str[i])) ++i;
+            if (i >= n) break;
+            if (maxsplit >= 0 && splits >= maxsplit) {
+                tokens.emplace_back(str, i, n - i);
+                break;
+            }
+            const size_t start = i;
+            while (i < n && !is_ws((unsigned char) str[i])) ++i;
+            tokens.emplace_back(str, start, i - start);
+            ++splits;
+        }
+    } else {
+        size_t i = n;
+        int64_t splits = 0;
+        while (true) {
+            while (i > 0 && is_ws((unsigned char) str[i - 1])) --i;
+            if (i == 0) break;
+            if (maxsplit >= 0 && splits >= maxsplit) {
+                tokens.emplace_back(str, 0, i);
+                break;
+            }
+            const size_t end = i;
+            while (i > 0 && !is_ws((unsigned char) str[i - 1])) --i;
+            tokens.emplace_back(str, i, end - i);
+            ++splits;
+        }
+        std::reverse(tokens.begin(), tokens.end());
+    }
+
+    return tokens;
+}
+
 static bool string_startswith(const std::string & str, const std::string & prefix) {
     if (str.length() < prefix.length()) return false;
     return str.compare(0, prefix.length(), prefix) == 0;
@@ -825,19 +871,29 @@ const func_builtins & value_string_t::get_builtins() const {
             if (!is_val<value_string>(val_input)) {
                 throw raised_exception("split() first argument must be a string");
             }
-            std::string str = val_input->as_string().str();
-            // FIXME: Support non-specified delimiter (split on consecutive (no leading or trailing) whitespace)
-            std::string delim = (args.count() > 1) ? args.get_pos(1)->as_string().str() : " ";
+            const std::string input = val_input->as_string().str();
+            const bool has_delim = args.count() > 1 && !args.get_pos(1)->is_none();
+            int64_t maxsplit = (args.count() > 2) ? args.get_pos(2)->as_int() : -1;
+            auto result = mk_val<value_array>();
+
+            if (!has_delim) {
+                auto tokens = string_split_whitespace(input, maxsplit, false);
+                for (auto & token : tokens) {
+                    auto res = mk_val<value_string>(std::move(token));
+                    res->val_str.mark_input_based_on(cast_val<value_string>(args.get_pos(0))->val_str);
+                    result->push_back(std::move(res));
+                }
+                return result;
+            }
+
+            std::string delim = args.get_pos(1)->as_string().str();
             if (delim.empty()) {
                 throw raised_exception("empty separator");
             }
-            int64_t maxsplit = (args.count() > 2) ? args.get_pos(2)->as_int() : -1;
-            auto result = mk_val<value_array>();
+            std::string str = input;
             size_t pos = 0;
-            std::string token;
             while ((pos = str.find(delim)) != std::string::npos && maxsplit != 0) {
-                token = str.substr(0, pos);
-                result->push_back(mk_val<value_string>(token));
+                result->push_back(mk_val<value_string>(str.substr(0, pos)));
                 str.erase(0, pos + delim.length());
                 --maxsplit;
             }
@@ -852,19 +908,29 @@ const func_builtins & value_string_t::get_builtins() const {
             if (!is_val<value_string>(val_input)) {
                 throw raised_exception("rsplit() first argument must be a string");
             }
-            std::string str = val_input->as_string().str();
-            // FIXME: Support non-specified delimiter (split on consecutive (no leading or trailing) whitespace)
-            std::string delim = (args.count() > 1) ? args.get_pos(1)->as_string().str() : " ";
+            const std::string input = val_input->as_string().str();
+            const bool has_delim = args.count() > 1 && !args.get_pos(1)->is_none();
+            int64_t maxsplit = (args.count() > 2) ? args.get_pos(2)->as_int() : -1;
+            auto result = mk_val<value_array>();
+
+            if (!has_delim) {
+                auto tokens = string_split_whitespace(input, maxsplit, true);
+                for (auto & token : tokens) {
+                    auto res = mk_val<value_string>(std::move(token));
+                    res->val_str.mark_input_based_on(cast_val<value_string>(args.get_pos(0))->val_str);
+                    result->push_back(std::move(res));
+                }
+                return result;
+            }
+
+            std::string delim = args.get_pos(1)->as_string().str();
             if (delim.empty()) {
                 throw raised_exception("empty separator");
             }
-            int64_t maxsplit = (args.count() > 2) ? args.get_pos(2)->as_int() : -1;
-            auto result = mk_val<value_array>();
+            std::string str = input;
             size_t pos = 0;
-            std::string token;
             while ((pos = str.rfind(delim)) != std::string::npos && maxsplit != 0) {
-                token = str.substr(pos + delim.length());
-                result->push_back(mk_val<value_string>(token));
+                result->push_back(mk_val<value_string>(str.substr(pos + delim.length())));
                 str.erase(pos);
                 --maxsplit;
             }
