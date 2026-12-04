@@ -3,6 +3,7 @@
 	import { PanelLeftClose, PanelLeftOpen, Search, Settings, SquarePen } from '@lucide/svelte';
 	import {
 		ActionIcon,
+		DialogConversationArchive,
 		DialogConversationDelete,
 		DialogConversationRename,
 		DialogConversationShare,
@@ -180,8 +181,13 @@
 	let renameDraft = $state('');
 	let renameOriginalTitle = $state('');
 
+	// a filed-away chat shows in no section, so a selection never reaches it
+	const sidebarConversations = $derived(
+		conversationsStore.conversations.filter((c) => !c.archived)
+	);
+
 	const renderedOrderIds = $derived(
-		buildConversationTree(conversationsStore.conversations).map((t) => t.conversation.id)
+		buildConversationTree(sidebarConversations).map((t) => t.conversation.id)
 	);
 
 	const allSelectedArePinned = $derived.by(() => {
@@ -221,7 +227,7 @@
 	});
 
 	const visibleSelectionStats = $derived.by(() => {
-		const visibleIds = conversationsStore.conversations.map((c) => c.id);
+		const visibleIds = sidebarConversations.map((c) => c.id);
 
 		let selectedVisible = 0;
 
@@ -257,7 +263,7 @@
 	}
 
 	function toggleSelectAllVisible() {
-		const visibleIds = conversationsStore.conversations.map((c) => c.id);
+		const visibleIds = sidebarConversations.map((c) => c.id);
 		const allSelected = visibleIds.length > 0 && visibleIds.every((id) => selectedIds.has(id));
 
 		if (allSelected) {
@@ -282,6 +288,24 @@
 		if (ids.length === 0) return;
 
 		await conversationsStore.bulkToggleConversationPin(ids);
+	}
+
+	/** A chat filed away, with its fork family, leaves the sidebar and so the selection. */
+	function dropArchivedFromSelection() {
+		const shown = new Set(sidebarConversations.map((c) => c.id));
+
+		for (const id of [...selectedIds]) {
+			if (!shown.has(id)) selectedIds.delete(id);
+		}
+	}
+
+	async function handleBulkArchive() {
+		const ids = Array.from(selectedIds);
+
+		if (ids.length === 0) return;
+
+		await conversationsStore.bulkSetConversationsArchived(ids, true);
+		dropArchivedFromSelection();
 	}
 
 	async function handleBulkExport() {
@@ -363,6 +387,21 @@
 
 	function handleDeleteCancel() {
 		uiStore.conversationDeleteId = null;
+	}
+
+	async function handleArchiveConfirm() {
+		const id = uiStore.conversationArchiveId;
+
+		uiStore.conversationArchiveId = null;
+
+		if (!id) return;
+
+		await conversationsStore.setConversationArchived(id, true);
+		dropArchivedFromSelection();
+	}
+
+	function handleArchiveCancel() {
+		uiStore.conversationArchiveId = null;
 	}
 
 	function handleStopGeneration(id: string) {
@@ -676,6 +715,7 @@
 						conversations={conversationsStore.conversations}
 						{currentChatId}
 						{isSelectionMode}
+						onBulkArchive={handleBulkArchive}
 						onBulkDelete={handleBulkDelete}
 						onBulkExport={handleBulkExport}
 						onBulkPinToggle={handleBulkPinToggle}
@@ -766,6 +806,12 @@
 	currentTitle={renameOriginalTitle}
 	onCancel={handleRenameCancel}
 	onConfirm={handleRenameConfirm}
+/>
+
+<DialogConversationArchive
+	bind:open={() => uiStore.conversationArchiveId !== null, (open) => !open && handleArchiveCancel()}
+	onCancel={handleArchiveCancel}
+	onConfirm={handleArchiveConfirm}
 />
 
 <DialogConversationDelete
