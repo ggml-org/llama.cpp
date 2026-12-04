@@ -181,3 +181,44 @@ Estimated wall time on the 5090 machine: model downloads network-dependent;
 two Release builds ~15–30 min each (sequential, first one also pulls the
 ~10 GB base image); the benchmark matrix itself is short (~15–30 min total,
 the 8B Q4_K_M tests take seconds to low minutes per repetition).
+
+## 10. Reuse for the PR #14 A/B (NVFP4 8-warp single-token decode, sm_120)
+
+The same suite measures PR #14 ("CUDA(mmvq): enable 8-warp single-token path
+for NVFP4 on sm_120") on the target model Qwen3.8-27B (NVFP4, dense, ~27B).
+Only the refs and the model differ from the PRIV-18 run:
+
+- BEFORE: `67887da65863398ff65f44508452a326e0df5678` — master before PR #14
+  (the PRIV-18 suite merge).
+- AFTER: `beb9af2b0f4b8ca89c140f9034cb64db32fe732b` — PR #14 head (re-resolve
+  with `gh pr view 14 --repo QBANIN/llama.cpp-5090 --json headRefOid` if the
+  branch is force-pushed).
+- Model: the NVFP4 QAD+MTP GGUF (~19 GB) already downloaded into `MODELS_DIR`
+  (no HuggingFace download for this run — set `SKIP_DOWNLOAD=1`);
+  `CUSTOM_MODEL` must match the file's basename there.
+
+Single-session command (standard matrix skipped):
+
+```
+BEFORE_REF=67887da65863398ff65f44508452a326e0df5678 \
+AFTER_REF=beb9af2b0f4b8ca89c140f9034cb64db32fe732b \
+AFTER_LABEL="PR #14 (NVFP4 8-warp decode)" \
+CUSTOM_MODEL=<basename-of-the-NVFP4-gguf> \
+SKIP_DEFAULT=1 SKIP_DOWNLOAD=1 \
+GPU_INDEX=<idx-of-RTX-5090> STACK_DIR=<stack-dir> \
+bash bench/rtx5090/bench-rtx5090.sh
+```
+
+Default custom points: `-p 512,2048,8192,65536 -n 128,256`. Add the max-ctx
+point when the KV share of tg at long context is to be quantified (KV adds
+~3.9 ms/token at 262k ctx on this model):
+
+```
+CUSTOM_PP=512,2048,8192,65536,262144 \
+```
+
+Acceptance: the standard 2% rule per row. The short-ctx tg rows (tg128/tg256
+after pp512) are the direct PR #14 effect (NVFP4 MMVQ decode 4 warps -> 8
+warps + halved iterations); pp rows and long-ctx rows should be ~unchanged.
+MTP (speculative, n=3) is not covered by `llama-bench` — measure it
+separately via `llama-server` + `/completion` timing if needed.

@@ -35,6 +35,12 @@
 #   SKIP_Q8=1              skip the optional Q8_0 pp runs
 #   SKIP_LARGE=1           skip the optional 14B model runs
 #   SKIP_DOWNLOAD=1        models already present in MODELS_DIR
+#   CUSTOM_MODEL=<name>  bench a GGUF already in MODELS_DIR (no download) using the
+#                          CUSTOM_PP/CUSTOM_TG points; file is checked in preflight
+#   CUSTOM_PP=<list>     llama-bench -p list for CUSTOM_MODEL (default: 512,2048,8192,65536)
+#   CUSTOM_TG=<list>     llama-bench -n list for CUSTOM_MODEL (default: 128,256)
+#   SKIP_DEFAULT=1       skip the standard model matrix (Llama-3.1-8B / Q8_0 / 14B)
+#   AFTER_LABEL=<text>   report label for the AFTER phase (default: "PR #12")
 #   RESULTS_DIR=<path>     output directory (default: <script dir>/results/<timestamp>)
 #
 # Host requirements: Linux, NVIDIA driver new enough for sm_120 (>= 570),
@@ -65,6 +71,7 @@ REPEATS="${REPEATS:-5}"
 CUDA_ARCHITECTURES="${CUDA_ARCHITECTURES:-89;120a-real}"
 GPU_INDEX="${GPU_INDEX:-}"
 IMAGE_TAG="${IMAGE_TAG:-llama-priv18}"
+AFTER_LABEL="${AFTER_LABEL:-PR #12}"
 
 mkdir -p "$RESULTS_DIR" "$MODELS_DIR"
 
@@ -172,6 +179,11 @@ preflight() {
   if [[ -n "$free_gb" && "$free_gb" -lt 60 ]]; then
     warn "Only ${free_gb} GB free; the two images + base image pull + models need ~60 GB."
   fi
+
+  if [[ -n "${CUSTOM_MODEL:-}" && ! -f "$MODELS_DIR/$CUSTOM_MODEL" ]]; then
+    echo "[priv18] FATAL: CUSTOM_MODEL=$CUSTOM_MODEL not found in MODELS_DIR=$MODELS_DIR" >&2
+    exit 1
+  fi
 }
 
 # ---------------------------------------------------------------------------
@@ -214,15 +226,23 @@ bench_one() { # $1=tag-suffix $2=phase $3=model_basename $4=pp_list $5=tg_list
 
 run_suite() { # $1=tag-suffix $2=phase
   local tag="$1" phase="$2"
-  # Required: Llama-3.1-8B-Instruct Q4_K_M — full matrix (pp512/1024/2048, tg128/256)
-  bench_one "$tag" "$phase" "$MODEL_LLM31_8B_Q4_K_M" "512,1024,2048" "128,256"
-  # Optional: Q8_0 as pp control (PR #12 touches the MMVQ K-quant path, Q8_0 should be ~unchanged)
-  if [[ "${SKIP_Q8:-0}" != "1" ]]; then
-    bench_one "$tag" "$phase" "$MODEL_LLM31_8B_Q8_0" "512,1024" "0" || true
+  # Standard matrix (PRIV-18 acceptance criteria)
+  if [[ "${SKIP_DEFAULT:-0}" != "1" ]]; then
+    # Required: Llama-3.1-8B-Instruct Q4_K_M — full matrix (pp512/1024/2048, tg128/256)
+    bench_one "$tag" "$phase" "$MODEL_LLM31_8B_Q4_K_M" "512,1024,2048" "128,256"
+    # Optional: Q8_0 as pp control (PR #12 touches the MMVQ K-quant path, Q8_0 should be ~unchanged)
+    if [[ "${SKIP_Q8:-0}" != "1" ]]; then
+      bench_one "$tag" "$phase" "$MODEL_LLM31_8B_Q8_0" "512,1024" "0" || true
+    fi
+    # Optional: larger model that fits in 32 GB
+    if [[ "${SKIP_LARGE:-0}" != "1" ]]; then
+      bench_one "$tag" "$phase" "$MODEL_QWEN14B_Q4_K_M" "512" "128" || true
+    fi
   fi
-  # Optional: larger model that fits in 32 GB
-  if [[ "${SKIP_LARGE:-0}" != "1" ]]; then
-    bench_one "$tag" "$phase" "$MODEL_QWEN14B_Q4_K_M" "512" "128" || true
+
+  # Custom model (e.g. NVFP4 A/B runs): already present in MODELS_DIR, no download
+  if [[ -n "${CUSTOM_MODEL:-}" ]]; then
+    bench_one "$tag" "$phase" "$CUSTOM_MODEL" "${CUSTOM_PP:-512,2048,8192,65536}" "${CUSTOM_TG:-128,256}"
   fi
 }
 
@@ -245,10 +265,10 @@ concat_phase_csv() { # $1=phase -> $RESULTS_DIR/$1-all.csv (single header)
 }
 
 generate_report() {
-  python3 - "$RESULTS_DIR" "$BEFORE_REF" "$AFTER_REF" "$REPEATS" <<'PYEOF'
+  python3 - "$RESULTS_DIR" "$BEFORE_REF" "$AFTER_REF" "$REPEATS" "$AFTER_LABEL" <<'PYEOF'
 import csv, sys, datetime
 
-results_dir, before_ref, after_ref, repeats = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
+results_dir, before_ref, after_ref, repeats, after_label = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]), sys.argv[5]
 
 def load(path):
     rows = {}
@@ -320,7 +340,7 @@ md.append("# PRIV-18 — RTX 5090 pp/tg report")
 md.append("")
 md.append(f"- Date: {now}")
 md.append(f"- BEFORE (baseline): `{before_ref}`")
-md.append(f"- AFTER (PR #12): `{after_ref}`")
+md.append(f"- AFTER ({after_label}): `{after_ref}`")
 md.append(f"- Repetitions per test: {repeats} (llama-bench reports avg +/- stddev across repeats; the first repeat also acts as warm-up)")
 md.append("- Regression rule: any pp or tg drop of more than 2% vs BEFORE is flagged (project criterion).")
 md.append("")
@@ -340,7 +360,7 @@ md.append(f"## BEFORE — master @ `{before_ref[:10]}`")
 md.append("")
 md.extend(phase_table(before) if before else ["(no before data)"])
 md.append("")
-md.append(f"## AFTER — PR #12 @ `{after_ref[:10]}`")
+md.append(f"## AFTER — {after_label} @ `{after_ref[:10]}`")
 md.append("")
 md.extend(phase_table(after) if after else ["(no after data)"])
 md.append("")
