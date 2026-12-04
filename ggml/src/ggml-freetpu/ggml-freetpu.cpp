@@ -454,6 +454,10 @@ static bool ggml_backend_freetpu_device_supports_op(
             return true;
 
         case GGML_OP_MUL_MAT: {
+            if (ggml_get_src_scale(op, 0) != nullptr || ggml_get_src_scale(op, 1) != nullptr) {
+                return false;
+            }
+
             const ggml_tensor * src0 = op->src[0];
             const ggml_tensor * src1 = op->src[1];
             if (src0 == nullptr || src1 == nullptr) {
