@@ -238,7 +238,7 @@ public:
     // token history of the raw (window) cells, for host-side n-gram hashing (deepseek41 Engram)
     void get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const;
 
-    uint32_t get_size() const;
+    void get_cells_in_pos_range(llama_seq_id seq_id, llama_pos p0, llama_pos p1, uint32_t n_kv, std::vector<uint32_t> & res) const;
 
 private:
     size_t i_next = 0;
@@ -397,6 +397,9 @@ public:
     const comp_plan & get_lid_plan(const llama_ubatch & ubatch) const;
 
     const std::vector<llama_pos> & get_output_pos() const;
+    const std::vector<llama_pos> & get_p_min() const;
+
+    uint32_t get_n_rs_seq() const;
 
     int32_t get_comp_read_layer(int32_t il) const;
 
@@ -436,4 +439,5 @@ private:
     llama_kv_cache_dsv4 * kv = nullptr;
 
     std::vector<llama_pos> output_pos;
+    std::vector<llama_pos> p_min;
 };
