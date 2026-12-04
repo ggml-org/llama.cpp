@@ -1554,7 +1554,7 @@ struct mtmd_model {
 
     // WeMM-Video audio encoder (whisper + BLIP-style qformer, arch=wemm_audio)
     ggml_tensor * wemm_q_tokens      = nullptr; // [1, 4104] learnable query
-    ggml_tensor * wemm_qf_ln_w       = nullptr; // qformer input embeddings LayerNorm (applied before expansion)
+    ggml_tensor * wemm_qf_ln_w       = nullptr; // qformer input embeddings LayerNorm
     ggml_tensor * wemm_qf_ln_b       = nullptr;
     ggml_tensor * wemm_audio_proj_w  = nullptr; // [2048, 4104]
     ggml_tensor * wemm_audio_proj_b  = nullptr;

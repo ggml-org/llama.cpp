@@ -1,10 +1,3 @@
-// WeMM-Video audio encoder graph (arch = wemm_audio)
-// pipeline (matches tencent/WeMM-Video-35BA3B h5_modeling_whisper.py):
-//   128-mel frames [3000] -> conv1(s1,p1)+gelu_erf -> conv2(s2,p1)+gelu_erf
-//   -> +position_embd(1500) -> 32 transformer layers -> ln_post
-//   -> 5-frame non-overlapping windows -> BLIP-style qformer (2 BERT layers,
-//      1 learnable query, cross-attn to the 5 whisper frames of the window)
-//   -> audio_proj Linear(4104 -> 2048) -> 1 LLM embedding per 0.1s of audio
 #include "models.h"
 
 ggml_cgraph * mtmd_graph_wemm_audio::build() {
@@ -61,10 +54,7 @@ ggml_cgraph * mtmd_graph_wemm_audio::build() {
 
     // ---- qformer ----
     // learnable query [1, 4104] -> expand to [4104, 1, n_win]
-    // official export stores q_tokens as F16; repeat needs matching F32.
-    // reference BertEmbeddings applies LayerNorm to the query embeddings
-    // (h5_modeling_bert.py: embeddings = query_embeds; embeddings = self.LayerNorm(...));
-    // q_tokens are tiny-magnitude (std 0.02), so skipping this LN is a real numeric error.
+    // the reference LayerNorms the query embeddings first (q_tokens are tiny, std ~0.02)
     ggml_tensor * qf_query = model.wemm_q_tokens->type == GGML_TYPE_F32
         ? model.wemm_q_tokens
         : ggml_cast(ctx0, model.wemm_q_tokens, GGML_TYPE_F32);
@@ -111,9 +101,8 @@ ggml_cgraph * mtmd_graph_wemm_audio::build() {
             cb(q, "wemm_qf_cross", il);
         }
 
-        // ffn (intermediate 12288, gelu)
+        // ffn (erf gelu, not the tanh approximation)
         {
-            // reference ACT2FN['gelu'] = erf gelu (not the tanh approximation)
             ggml_tensor * ffn_out = build_ffn(q,
                 L.ff_up_w, L.ff_up_b,
                 nullptr, nullptr,
@@ -126,14 +115,11 @@ ggml_cgraph * mtmd_graph_wemm_audio::build() {
     }
 
     // ---- audio projection: [4104, 1, n_win] -> [2048, 1, n_win] ----
-    // all qformer tensors are loaded as required above, apply them unconditionally
     ggml_tensor * cur = build_mm(model.wemm_audio_proj_w, q);
     cur = ggml_add(ctx0, cur, model.wemm_audio_proj_b);
     cb(cur, "wemm_projected", -1);
 
-    // mtmd eval reads the LAST graph node and expects the token count in ne[1]
-    // (see the "Invalid number of output tokens" check); our qformer keeps the
-    // window count in ne[2], so move it: [2048, 1, n_win] -> [2048, n_win, 1]
+    // mtmd eval expects the token count in ne[1] of the last graph node
     cur = ggml_cont(ctx0, ggml_permute(ctx0, cur, 0, 2, 1, 3));
 
     ggml_build_forward_expand(gf, cur);

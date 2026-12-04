@@ -141,15 +141,8 @@ NOTE: some models may require large context window, for example: `-c 8192`
 
 # WeMM-Video (Tencent)
 # Capabilities: audio input, vision input
-# note: mtmd loads a single projector file per context. To get both audio and vision, merge
-#   audio.gguf + mmproj.gguf into one mmproj (see tools/mtmd docs). The audio.gguf from the
-#   official converter ships without clip.* metadata; add the routing keys once:
-#   gguf_new_metadata.py audio.gguf --add-key clip.has_audio_encoder:true \
-#     --add-key clip.audio.projector_type:wemm_audio --add-key clip.audio.embedding_length:1280 \
-#     --add-key clip.audio.attention.head_count:20 --add-key clip.audio.feed_forward_length:5120 \
-#     --add-key clip.audio.block_count:32 --add-key clip.audio.projection_dim:2048 \
-#     --add-key clip.audio.attention.layer_norm_epsilon:1e-5 --add-key clip.audio.num_mel_bins:128
-#   (the loader also falls back to general.architecture=wemm_audio if these keys are absent)
+# note: the audio tower ships as a separate audio.gguf; merge it with mmproj.gguf to use vision and audio together
+(tool_name) -hf tencent/WeMM-Video-35BA3B-GGUF
 ```
 
 ## Finding more models:

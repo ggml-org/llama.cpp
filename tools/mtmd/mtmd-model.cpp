@@ -151,9 +151,7 @@ struct mtmd_model_loader {
             model.proj_type = projector_type_from_string(proj_type);
 
             if (model.proj_type == PROJECTOR_TYPE_UNKNOWN) {
-                // fallback: try general.architecture as the projector name.
-                // WeMM-Video audio.gguf ships only general.architecture = "wemm_audio"
-                // without a clip.audio.projector_type KV, so this path resolves it.
+                // some GGUFs (e.g. WeMM-Video audio.gguf) ship no projector KV, only general.architecture
                 get_string("general.architecture", proj_type, false);
                 model.proj_type = projector_type_from_string(proj_type);
                 if (model.proj_type != PROJECTOR_TYPE_UNKNOWN) {
@@ -180,8 +178,7 @@ struct mtmd_model_loader {
         // other hparams
         {
             const char * prefix = is_vision ? "vision" : (is_audio ? "audio" : "gen.audio");
-            // WeMM-Video's official audio.gguf carries no clip.audio.* KVs at all;
-            // make these reads optional there, with fallbacks in the hparams switch below
+            // WeMM-Video's audio.gguf carries no clip.audio.* KVs: reads optional, fallbacks below
             const bool wemm_kv_opt = (model.proj_type == PROJECTOR_TYPE_WEMM_AUDIO);
             get_u32(mtmd_format(KEY_N_EMBD,         prefix), hparams.n_embd, !wemm_kv_opt);
             get_u32(mtmd_format(KEY_N_HEAD,         prefix), hparams.n_head, !wemm_kv_opt);
@@ -1339,15 +1336,12 @@ struct mtmd_model_loader {
                     } break;
                 case PROJECTOR_TYPE_WEMM_AUDIO:
                     {
-                        // WeMM-Video: whisper-style mel, 30s chunks (official processing_wemm.py)
                         hparams.audio_chunk_len        = 30;
                         hparams.audio_sample_rate      = 16000;
                         hparams.audio_n_fft            = 400;
                         hparams.audio_window_len       = 400;
                         hparams.audio_hop_len          = 160;
                         hparams.ffn_op                 = FFN_GELU_ERF;
-                        // the official audio.gguf ships no clip.audio.* KVs - fall back to the
-                        // fixed shapes of the reference config; a tagged GGUF overrides them
                         using W = mtmd_graph_wemm_audio;
                         if (hparams.n_layer        == 0) hparams.n_layer        = W::whisper_n_layer;
                         if (hparams.n_embd         == 0) hparams.n_embd         = W::whisper_n_embd;
@@ -2554,7 +2548,6 @@ struct mtmd_model_loader {
                 } break;
             case PROJECTOR_TYPE_WEMM_AUDIO:
                 {
-                    // WeMM audio: tensors keep their original a.* names from the official export
                     model.conv1d_1_w = get_tensor("a.conv1.weight");
                     model.conv1d_1_b = get_tensor("a.conv1.bias");
                     model.conv1d_2_w = get_tensor("a.conv2.weight");
@@ -2567,9 +2560,7 @@ struct mtmd_model_loader {
                     model.wemm_qf_ln_b      = get_tensor("a.qf.embeddings.LayerNorm.bias");
                     model.wemm_audio_proj_w = get_tensor("a.audio_proj.weight");
                     model.wemm_audio_proj_b = get_tensor("a.audio_proj.bias");
-                    // whisper encoder layers -> generic vit layer fields
-                    // official export uses HF Whisper names: k_proj ships no bias at all,
-                    // every other projection/bias is present - only k_proj.bias is optional
+                    // whisper encoder layers -> generic vit layer fields (HF names, k_proj has no bias)
                     model.layers.resize(hparams.n_layer);
                     for (int il = 0; il < hparams.n_layer; ++il) {
                         auto & L = model.layers[il];
