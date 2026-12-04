@@ -1,6 +1,7 @@
 <script lang="ts">
 	import ModelsSelectorDownloadItem from './ModelsSelectorDownloadItem.svelte';
 	import ModelsSelectorModelRow from './ModelsSelectorModelRow.svelte';
+	import { Mic } from '@lucide/svelte';
 	import { DialogConfirmation, DialogConfirmDownload } from '#lib/components/app/dialogs/index.ts';
 	import {
 		GroupedList,
@@ -351,12 +352,18 @@
 	<!-- the model that transcribes for this conversation hangs off the line of the model it serves:
 	     it is there for the microphone rather than to chat with, and taking one of its files as the
 	     conversation's model is asked about first -->
-	<div class="relative pl-7" data-slot="model-dictation-branch">
-		<!-- the elbow into the line naming this model, at the height its own row is -->
+	<div class="relative pl-11" data-slot="model-dictation-branch">
+		<!-- the elbow into the microphone that says why this model hangs here, at the height of its
+		     own row -->
 		<span
 			aria-hidden="true"
 			class="absolute top-0 left-4.5 h-4.5 w-2 rounded-bl-md border-b border-l border-border/70"
 		></span>
+
+		<Mic
+			aria-hidden="true"
+			class="absolute top-4.5 left-8 size-icon-sm -translate-y-1/2 text-muted-foreground"
+		/>
 
 		{@render modelGroup(group, dress, requestDictationSwitch)}
 	</div>
