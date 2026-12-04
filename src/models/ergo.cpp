@@ -58,14 +58,18 @@ void llama_model_ergo::load_arch_tensors(llama_model_loader &) {
             layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", i), {n_embd, n_ff}, 0);
             layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", i), {n_ff, n_embd}, 0);
         } else {
-            const int64_t n_ff_exp = hparams.n_ff_exp(i);
+            const int64_t n_ff_exp     = hparams.n_ff_exp(i);
+            const int64_t n_exp_layer  = hparams.n_expert_layer(i);
+            if (n_exp_layer == 0) {
+                throw std::runtime_error(format("ergo: layer %d has n_expert == 0", i));
+            }
 
-            layer.ffn_gate_inp    = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP,    "weight", i), {n_embd, n_expert}, 0);
-            layer.ffn_exp_probs_b = create_tensor(tn(LLM_TENSOR_FFN_EXP_PROBS_B, "bias",   i), {n_expert}, 0);
+            layer.ffn_gate_inp    = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP,    "weight", i), {n_embd, n_exp_layer}, 0);
+            layer.ffn_exp_probs_b = create_tensor(tn(LLM_TENSOR_FFN_EXP_PROBS_B, "bias",   i), {n_exp_layer}, 0);
 
-            layer.ffn_up_exps       = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS,       "weight", i), {n_embd, n_ff_exp, n_expert}, 0);
-            layer.ffn_down_exps     = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS,     "weight", i), {n_ff_exp, n_embd, n_expert}, 0);
-            layer.ffn_post_exp_norm = create_tensor(tn(LLM_TENSOR_FFN_POST_EXP_NORM, "weight", i), {n_embd, n_expert}, 0);
+            layer.ffn_up_exps       = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS,       "weight", i), {n_embd, n_ff_exp, n_exp_layer}, 0);
+            layer.ffn_down_exps     = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS,     "weight", i), {n_ff_exp, n_embd, n_exp_layer}, 0);
+            layer.ffn_post_exp_norm = create_tensor(tn(LLM_TENSOR_FFN_POST_EXP_NORM, "weight", i), {n_embd, n_exp_layer}, 0);
 
             layer.ffn_up_shexp        = create_tensor(tn(LLM_TENSOR_FFN_UP_SHEXP,        "weight", i), {n_embd, n_ff_shexp}, 0);
             layer.ffn_down_shexp      = create_tensor(tn(LLM_TENSOR_FFN_DOWN_SHEXP,      "weight", i), {n_ff_shexp, n_embd}, 0);
@@ -151,7 +155,7 @@ llama_model_ergo::graph::graph(const llm_graph_params & params) : llm_graph_cont
                     nullptr,
                     layer.ffn_down_exps,
                     layer.ffn_exp_probs_b,
-                    n_expert, n_expert_used,
+                    hparams.n_expert_layer(il), n_expert_used,
                     LLM_FFN_RELU_SQR,
                     hparams.expert_weights_norm,
                     hparams.expert_weights_scale,
