@@ -446,7 +446,13 @@ llama_context::llama_context(
 
     if (!hparams.vocab_only) {
         // GPU backends
-        for (const auto & dev : model.devices) {
+        for (size_t i = 0; i < model.devices.size(); ++i) {
+            const auto & dev = model.devices[i];
+            const bool seen = std::any_of(model.devices.begin(), model.devices.begin() + i,
+                    [&](const llama_device & prev) { return prev.dev == dev.dev; });
+            if (seen) {
+                continue;
+            }
             ggml_backend_t backend = ggml_backend_dev_init(dev.dev, nullptr);
             if (backend == nullptr) {
                 throw std::runtime_error(format("failed to initialize %s backend", ggml_backend_dev_name(dev.dev)));
