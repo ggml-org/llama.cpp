@@ -1,6 +1,7 @@
 <script lang="ts">
 	import * as Dialog from '@ggml-org/llama-ui/ui/dialog';
 	import {
+		Archive,
 		ArrowDown,
 		ArrowUp,
 		CornerDownLeft,
@@ -45,6 +46,7 @@
 	import { formatRelativeTime, isIMEComposing, orgOf } from '#lib/utils/index.ts';
 	import { goto } from '#lib/utils/navigation.ts';
 	import { type Component, untrack } from 'svelte';
+	import { SvelteMap } from 'svelte/reactivity';
 
 	interface Props {
 		open: boolean;
@@ -70,12 +72,16 @@
 
 	interface SearchSection {
 		entries: SearchEntry[];
+		/** Renders a toggle under the entries, revealing the chats filed away in the archive. */
+		archivedToggle?: boolean;
 		/** Results still on their way; the section shows while they load. */
 		loading?: boolean;
 		title: string;
 	}
 
 	let query = $state('');
+	/** Whether the chats filed away in the archive join the results. */
+	let showArchived = $state(false);
 	let highlighted = $state(0);
 	let inputRef = $state<HTMLInputElement | null>(null);
 	/** The Hub repo picked from the results, shown in place of them. */
@@ -95,7 +101,7 @@
 		snippet?: ConversationSearchSnippet
 	): SearchEntry {
 		return {
-			icon: MessageSquare,
+			icon: conversation.archived ? Archive : MessageSquare,
 			id: `chat-${conversation.id}`,
 			label: conversation.name,
 			meta: formatRelativeTime(conversation.lastModified),
@@ -109,12 +115,49 @@
 		[...conversationsStore.conversations].sort((a, b) => b.lastModified - a.lastModified)
 	);
 
+	// a filed-away chat rests out of the results, reachable only through the archive toggle
 	const titleMatches = $derived(
 		recentConversations.filter((conversation) => matches(conversation.name))
 	);
 
+	// a filed-away chat counts toward the toggle whether the query met its title or its
+	// messages, so a chat matched only by what was said in it is still uncoverable
+	const archivedMatchConversations = $derived.by((): DatabaseConversation[] => {
+		if (!needle) return [];
+
+		const byId = new SvelteMap<string, DatabaseConversation>();
+
+		for (const conversation of titleMatches) {
+			if (conversation.archived) byId.set(conversation.id, conversation);
+		}
+
+		for (const { conversation } of contentMatches) {
+			if (conversation.archived && !byId.has(conversation.id)) {
+				byId.set(conversation.id, conversation);
+			}
+		}
+
+		return [...byId.values()];
+	});
+
+	const hasArchivedMatches = $derived(archivedMatchConversations.length > 0);
+
+	// the archive folds itself away once its chats stop matching, and with the query
+	$effect(() => {
+		if (!hasArchivedMatches) showArchived = false;
+	});
+
 	const chatEntries = $derived(
-		titleMatches.slice(0, limit).map((conversation) => chatEntry(conversation))
+		titleMatches
+			.filter((conversation) => !conversation.archived)
+			.slice(0, limit)
+			.map((conversation) => chatEntry(conversation))
+	);
+
+	const archivedEntries = $derived(
+		showArchived
+			? archivedMatchConversations.slice(0, limit).map((conversation) => chatEntry(conversation))
+			: []
 	);
 
 	// chats found by what was said in them, not by their title; scanned once typing settles
@@ -144,10 +187,13 @@
 
 	const contentEntries = $derived(
 		needle
-			? contentMatches.map(({ conversation, snippet }) => ({
-					...chatEntry(conversation, snippet),
-					id: `message-${conversation.id}`
-				}))
+			? contentMatches
+					// a filed-away chat does not slip in through its messages: it shows in Archived
+					.filter(({ conversation }) => !conversation.archived)
+					.map(({ conversation, snippet }) => ({
+						...chatEntry(conversation, snippet),
+						id: `message-${conversation.id}`
+					}))
 			: []
 	);
 
@@ -279,7 +325,12 @@
 	// your own chats first; the Hub answers last, so it comes last and never moves a row above it
 	const sections = $derived<SearchSection[]>(
 		[
-			{ entries: chatEntries, title: needle ? 'Chats' : 'Recents' },
+			{
+				archivedToggle: hasArchivedMatches,
+				entries: chatEntries,
+				title: needle ? 'Chats' : 'Recents'
+			},
+			...(archivedEntries.length > 0 ? [{ entries: archivedEntries, title: 'Archived' }] : []),
 			{
 				entries: contentEntries,
 				loading: contentSearch.isSearching && !!needle,
@@ -292,7 +343,8 @@
 				loading: hubSearch.isSearching && !!needle,
 				title: 'On Hugging Face'
 			}
-		].filter((section) => section.entries.length > 0 || section.loading)
+			// the Chats section stays for its archive toggle even with no chat of its own to show
+		].filter((section) => section.entries.length > 0 || section.loading || section.archivedToggle)
 	);
 
 	const entries = $derived(sections.flatMap((section) => section.entries));
@@ -337,6 +389,7 @@
 			query = '';
 			highlighted = 0;
 			selectedModel = null;
+			showArchived = false;
 		}
 
 		open = nextOpen;
@@ -490,6 +543,28 @@
 						<!-- a phone has no keyboard to move a highlight with: no row is lit there -->
 						{@render row(entry, index, isActive)}
 					{/each}
+
+					{#if section.archivedToggle}
+						<!-- the filed-away chats a query matched, one click away -->
+						<button
+							class="text-muted-foreground hover:text-foreground flex w-full cursor-pointer items-center gap-2.5 rounded-md px-2.5 py-2 text-left text-body-sm transition-colors max-md:rounded-xl max-md:py-3"
+							onclick={() => {
+								showArchived = !showArchived;
+								highlighted = 0;
+							}}
+							type="button"
+						>
+							<Archive class="{ICON_CLASS_DEFAULT} shrink-0" />
+
+							<span class="min-w-0 flex-1 truncate">
+								{#if showArchived}
+									Hide archived
+								{:else}
+									Show {archivedMatchConversations.length} archived
+								{/if}
+							</span>
+						</button>
+					{/if}
 				</div>
 			{:else}
 				<p class="px-3 py-12 text-center text-body-sm text-muted-foreground">{emptyMessage}</p>
