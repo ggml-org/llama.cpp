@@ -416,9 +416,8 @@ static bool tensor_allows_quantization(const llama_model_quantize_params * param
         quantize &= name.find("ssm_rda.weight")  == std::string::npos;
     }
 
-    // qwen4exp: hyper-connection mixers, linear-attention gate projections and PLE depthwise conv
+    // qwen4exp: small linear-attention gate projections and PLE depthwise conv
     if (arch == LLM_ARCH_QWEN4EXP) {
-        quantize &= name.find("hc_")        == std::string::npos;
         quantize &= name.find("ssm_beta")   == std::string::npos;
         quantize &= name.find("ssm_alpha")  == std::string::npos;
         quantize &= name.find("ple_conv1d") == std::string::npos;
@@ -784,6 +783,13 @@ static ggml_type llama_tensor_get_type_impl(quantize_state_impl & qs, ggml_type 
         }
         if (floor_type != GGML_TYPE_COUNT && bits_per_weight(new_type) < bits_per_weight(floor_type)) {
             new_type = floor_type;
+        }
+    }
+
+    // qwen4exp: keep hyper-connection mixers at least Q8_0 (matches BF16 KLD at half the size and avoids decode slowdown)
+    if (arch == LLM_ARCH_QWEN4EXP && ggml_is_quantized(new_type) && name.find("hc_") != std::string::npos) {
+        if (bits_per_weight(new_type) < bits_per_weight(GGML_TYPE_Q8_0)) {
+            new_type = GGML_TYPE_Q8_0;
         }
     }
 
