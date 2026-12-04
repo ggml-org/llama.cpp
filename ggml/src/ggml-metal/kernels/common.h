@@ -98,9 +98,7 @@ static inline float f8_e4m3_to_fp32(uint8_t x) {
 }
 
 static inline int f8_e4m3_round_to_nearest_even(float x) {
-    const int value = (int) floor(x);
-    const float fraction = x - value;
-    return fraction > 0.5f || (fraction == 0.5f && (value & 1)) ? value + 1 : value;
+    return (int) rint(x);
 }
 
 // saturating conversion only; infinities and overflow clamp to +/-448
