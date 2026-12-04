@@ -893,9 +893,12 @@ class DFlashModel(Qwen3Model):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._target_is_inkling2 = False
+        self._target_is_qwen4 = False
         if self.target_model_dir is not None:
             target_hparams = ModelBase.load_hparams(self.target_model_dir, False)
-            self._target_is_inkling2 = get_model_architecture(target_hparams, ModelType.TEXT).startswith("Inkling2")
+            target_arch = get_model_architecture(target_hparams, ModelType.TEXT)
+            self._target_is_inkling2 = target_arch.startswith("Inkling2")
+            self._target_is_qwen4 = target_arch.startswith("Qwen4")
             if self._target_is_inkling2:
                 # the target GGUF keeps only the tokenizer rows of the padded vocab
                 target_hparams = {**target_hparams, **target_hparams.get("text_config", {})}
@@ -936,6 +939,12 @@ class DFlashModel(Qwen3Model):
         mask_token_id = self.hparams.get("dflash_config", {}).get("mask_token_id")
         if mask_token_id is not None:
             self.gguf_writer.add_mask_token_id(mask_token_id)
+
+    def get_vocab_base_pre(self, tokenizer) -> str:
+        if self._target_is_qwen4:
+            from .qwen4exp import Qwen4ExpTextModel
+            return Qwen4ExpTextModel.get_vocab_base_pre(self, tokenizer)
+        return super().get_vocab_base_pre(tokenizer)
 
     def set_gguf_parameters(self):
         super().set_gguf_parameters()
