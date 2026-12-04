@@ -874,6 +874,16 @@ using llm_graph_cb = std::function<void(const llama_ubatch & ubatch, ggml_tensor
 
 class llm_graph_result;
 
+// Per-call transient state for stateless single-graph DFly2 draft pass (backbone + unrolled correction slots)
+struct llm_dfly_step_state {
+    bool      need_probs = false;
+    int32_t   n_draft = 5;           // number of draft tokens to produce (1..block_size-1)
+    llama_pos anchor_pos = 0;        // position of slot 0 (anchor token); draft slots use anchor_pos + 1..n_draft
+    const float * h_prev = nullptr;                  // [n_embd] target post-norm h_{a-1}
+    std::vector<ggml_tensor *>        k_tgt_storage; // [n_layer] target GPU MLA latent storage tensors
+    std::vector<std::vector<int32_t>> ctx_cells;     // [n_layer] gathered cell indices into k_tgt_storage
+};
+
 struct llm_graph_params {
     const llama_model * model = nullptr;
 
@@ -897,6 +907,7 @@ struct llm_graph_params {
     ggml_tensor * h_nextn_dev   = nullptr; // own h_nextn device buffer (write)
     ggml_tensor * h_nextn_src   = nullptr; // ctx_state_src's h_nextn device buffer (read)
     const llama_weight_scales * w_scales = nullptr;
+    const llm_dfly_step_state * dfly_step = nullptr;
 
     std::map<llama_seq_id, llama_sampler *> samplers;
 
@@ -984,6 +995,9 @@ struct llm_graph_params {
         if (cparams.nextn_layer_offset != other.cparams.nextn_layer_offset) {
             return false;
         }
+        if (dfly_step != nullptr || other.dfly_step != nullptr) {
+            return false;
+        }
 
         return
             cparams.embeddings              == other.cparams.embeddings              &&
@@ -1064,6 +1078,9 @@ public:
     ggml_tensor * t_h_nextn     = nullptr; // [n_embd, n_outputs] hidden state before final output norm
 
     std::vector<ggml_tensor *> t_layer_inp;
+    std::map<int32_t, ggml_tensor *> t_dfly_sel;
+    ggml_tensor * t_dfly_tokens = nullptr;
+    ggml_tensor * t_dfly_probs  = nullptr;
 
     std::vector<ggml_tensor *> t_sampled;
     std::vector<ggml_tensor *> t_sampled_probs;
@@ -1176,6 +1193,7 @@ struct llm_graph_context {
     ggml_tensor * h_nextn_dev;
     ggml_tensor * h_nextn_src;
     const llama_weight_scales * w_scales;
+    const llm_dfly_step_state * dfly_step;
 
     std::map<llama_seq_id, llama_sampler *> samplers;
 

@@ -786,6 +786,24 @@ ggml_tensor * llama_model_hy_v4_flash::graph::build_pool_select(
 
     ggml_tensor * tail = hparams.indexer_kpool_select_tail ? inp_pool->tail_idxs : nullptr;
 
+    // Export selected cell IDs only when a DFly2 draft needs a sparse prefix.
+    const bool capture = n_kv > hparams.indexer_top_k && (size_t) il < cparams.dfly_capture_sel.size() && cparams.dfly_capture_sel[il];
+    ggml_tensor * cells = nullptr;
+    if (capture || !cparams.fused_top_k_mask) {
+        // a pick scored -inf is only taken once every visible pool is, so its cells are either hidden by the kq_mask or already kept
+        cells = ggml_get_rows(ctx0, inp_pool->pool_idxs,
+                ggml_reshape_1d(ctx0, ggml_cont(ctx0, top_k), n_top_pool*n_tokens)); // [kpool, n_top_pool*n_tokens]
+        cells = ggml_reshape_2d(ctx0, cells, kpool*n_top_pool, n_tokens);
+        if (tail) {
+            cells = ggml_concat(ctx0, cells, tail, 0);
+        }
+    }
+    if (capture) {
+        res->t_dfly_sel[il] = cells;
+        ggml_set_output(cells);
+        ggml_build_forward_expand(gf, cells);
+    }
+
     if (cparams.fused_top_k_mask) {
         // a pick scored -inf (another sequence, a later or unused pool) is dropped
         ggml_tensor * sel = ggml_top_k_mask(ctx0, kq_mask, top_k, score, inp_pool->pool_idxs, tail);
@@ -793,15 +811,6 @@ ggml_tensor * llama_model_hy_v4_flash::graph::build_pool_select(
         cb(sel, "indexer_sel", il);
 
         return sel;
-    }
-
-    // without the fused op, the picks are expanded to their cells
-    // a pick scored -inf is only taken once every visible pool is, so its cells are either hidden by the kq_mask or already kept
-    ggml_tensor * cells = ggml_get_rows(ctx0, inp_pool->pool_idxs,
-            ggml_reshape_1d(ctx0, ggml_cont(ctx0, top_k), n_top_pool*n_tokens)); // [kpool, n_top_pool*n_tokens]
-    cells = ggml_reshape_2d(ctx0, cells, kpool*n_top_pool, n_tokens);
-    if (tail) {
-        cells = ggml_concat(ctx0, cells, tail, 0);
     }
 
     ggml_tensor * sel = build_top_k_mask(kq_mask, cells, il);

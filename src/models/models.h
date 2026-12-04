@@ -1642,6 +1642,7 @@ struct llama_model_dflash : public llama_model_base {
         VARIANT_DFLASH2,
         VARIANT_DSPARK,
         VARIANT_LILICORR,
+        VARIANT_DFLY2,
     };
 
     enum backbone_type {
@@ -1657,6 +1658,7 @@ struct llama_model_dflash : public llama_model_base {
     void load_hparams_lilicorr(llama_model_loader & ml);
     void load_hparams_dsv4(llama_model_loader & ml);
     void load_hparams_mistral_large4(llama_model_loader & ml);
+    void load_hparams_dfly2_hy4(llama_model_loader & ml);
     void load_tensors_dflash2();
     void load_tensors_dflash2_conv();
     void load_tensors_dspark(int64_t n_vocab_draft);
@@ -1664,6 +1666,7 @@ struct llama_model_dflash : public llama_model_base {
     void load_tensors_layers_base();
     void load_tensors_layers_dsv4();
     void load_tensors_layers_mistral_large4();
+    void load_tensors_dfly2_hy4();
 
     template <bool is_enc>
     struct graph : public llm_graph_context {
@@ -1722,6 +1725,11 @@ struct llama_model_dflash : public llama_model_base {
     // Mistral Large 4 DSpark: dense MLA stages, non-causal, rnn markov head
     struct graph_mistral_large4 : public llm_graph_context {
         graph_mistral_large4(const llm_graph_params & params);
+    };
+
+    // Hy4-flash DFly2-B6 shares target KV across three draft layers and corrects each proposed token.
+    struct graph_dfly2_hy4 : public llm_graph_context {
+        graph_dfly2_hy4(const llm_graph_params & params);
     };
 
     // graph helpers shared by the backbones

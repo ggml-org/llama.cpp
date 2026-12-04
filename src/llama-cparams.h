@@ -74,4 +74,7 @@ struct llama_cparams {
 
     // context whose h_nextn device buffer holds the state rows of a batch, see llama_set_ctx_state_src()
     llama_context * ctx_state_src;
+
+    // DFly2: [n_layer()] capture sparse indexer selection masks for paired target DSA layers
+    std::vector<bool> dfly_capture_sel;
 };

@@ -3361,6 +3361,11 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
             } break;
         case LLM_ARCH_DFLASH:
             {
+                // DFly2 reads the target model's cached MLA latents directly (zero extra draft KV cache)
+                if (hparams.n_dflash_target_kv_layers > 0) {
+                    res = nullptr;
+                    break;
+                }
                 // DSV4 and ML4 DSpark stages store a single MLA-style K per position (window = the draft ring)
                 if (hparams.dsv4_hc_mult > 0 || hparams.n_lora_kv > 0) {
                     GGML_ASSERT(hparams.swa_type != LLAMA_SWA_TYPE_NONE);
@@ -3732,6 +3737,7 @@ llama_dflash_variant llama_model_dflash_variant(const llama_model * model) {
         case llama_model_dflash::VARIANT_DFLASH2:  return LLAMA_DFLASH_VARIANT_DFLASH2;
         case llama_model_dflash::VARIANT_DSPARK:   return LLAMA_DFLASH_VARIANT_DSPARK;
         case llama_model_dflash::VARIANT_LILICORR: return LLAMA_DFLASH_VARIANT_LILICORR;
+        case llama_model_dflash::VARIANT_DFLY2:    return LLAMA_DFLASH_VARIANT_DFLY2;
     }
 
     return LLAMA_DFLASH_VARIANT_NONE;
@@ -4120,8 +4126,8 @@ bool llama_model_has_encoder(const llama_model * model) {
     switch (model->arch) {
         case LLM_ARCH_T5:
         case LLM_ARCH_T5ENCODER:
-        case LLM_ARCH_EAGLE3:
-        case LLM_ARCH_DFLASH:    return true;
+        case LLM_ARCH_EAGLE3:    return true;
+        case LLM_ARCH_DFLASH:    return !model->hparams.n_dflash_target_kv_layers;
         default:                 return false;
     }
 }
@@ -4129,6 +4135,7 @@ bool llama_model_has_encoder(const llama_model * model) {
 bool llama_model_has_decoder(const llama_model * model) {
     switch (model->arch) {
         case LLM_ARCH_T5ENCODER: return false;
+        case LLM_ARCH_DFLASH:    return !model->hparams.n_dflash_target_kv_layers;
         default:                 return true;
     }
 }

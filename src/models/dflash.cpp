@@ -53,6 +53,13 @@ void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
         load_hparams_lilicorr(ml);
     }
 
+    std::string kind;
+    if (ml.get_key(LLM_KV_DFLASH_KIND, kind, false) && kind == "dfly2") {
+        variant = VARIANT_DFLY2;
+        load_hparams_dfly2_hy4(ml);
+        return;
+    }
+
     if (!ml.get_arr(LLM_KV_TARGET_LAYERS, target_layer_ids, false)) {
         throw std::runtime_error("DFlash model requires 'target_layers' in GGUF metadata");
     }
@@ -106,6 +113,7 @@ void llama_model_dflash::load_arch_tensors(llama_model_loader &) {
     }
 
     switch (variant) {
+        case VARIANT_DFLY2:    load_tensors_dfly2_hy4(); return;
         case VARIANT_DSPARK:   load_tensors_dspark(n_vocab_draft); break;
         case VARIANT_DFLASH2:  load_tensors_dflash2();             break;
         case VARIANT_LILICORR: load_tensors_lilicorr();            break;
@@ -135,6 +143,9 @@ void llama_model_dflash::load_arch_tensors(llama_model_loader &) {
 }
 
 uint32_t llama_model_dflash::graph_nodes_per_tensor() const {
+    if (variant == VARIANT_DFLY2) {
+        return 48;
+    }
     if (hparams.dsv4_hc_mult > 0) {
         return 32;
     }
@@ -625,6 +636,7 @@ std::unique_ptr<llm_graph_context> llama_model_dflash::build_arch_graph(const ll
                 case BACKBONE_MISTRAL_LARGE4: return std::make_unique<graph_mistral_large4>(params);
             }
             switch (variant) {
+                case VARIANT_DFLY2:    return std::make_unique<graph_dfly2_hy4>(params);
                 case VARIANT_DFLASH:   return std::make_unique<graph_dflash>(params);
                 case VARIANT_DFLASH2:  return std::make_unique<graph_dflash2>(params);
                 case VARIANT_DSPARK:   return std::make_unique<graph_dspark>(params);

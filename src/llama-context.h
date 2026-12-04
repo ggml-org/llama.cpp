@@ -140,6 +140,17 @@ struct llama_context {
     void set_nextn_layer_offset(int32_t offset);
     void set_causal_attn(bool value);
 
+    // DFly2 (target KV + sparse indexer selection sharing, zero extra draft KV cache)
+    void set_dfly_capture(const int32_t * layers, int32_t n_layers);
+    int32_t dfly_draft(
+            llama_seq_id    seq_id,
+            llama_token     anchor_token,
+            llama_pos       anchor_pos,
+            const float   * h_prev,
+            int32_t         n_draft_max,
+            llama_token   * draft_out,
+            float         * draft_probs_out = nullptr);
+
     void set_adapters_lora(llama_adapter_lora ** adapters, size_t n_adapters, float * scales);
 
     bool adapters_lora_are_same(llama_adapter_lora ** adapters, size_t n_adapters, float * scales);
@@ -495,6 +506,10 @@ private:
 
     // keep copies of the per-sequence memory on the device
     std::map<llama_seq_id, llama_memory_buffers> mem_storage;
+
+    // DFly2 transient graph step state (draft context) and captured sparse indexer picks (target context)
+    const llm_dfly_step_state * dfly_step_cur = nullptr;
+    std::map<int32_t, std::map<std::pair<llama_seq_id, llama_pos>, std::vector<int32_t>>> dfly_sel_rows;
 
     bool has_evaluated_once = false;
 

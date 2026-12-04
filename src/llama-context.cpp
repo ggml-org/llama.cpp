@@ -7,6 +7,7 @@
 #include "llama-batch.h"
 #include "llama-io.h"
 #include "llama-memory.h"
+#include "llama-kv-cache-dsa-iswa.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
@@ -253,6 +254,22 @@ llama_context::llama_context(
         } else if (model.arch == LLM_ARCH_DFLASH) {
             // used to read the target's layer input device buffer
             cparams.ctx_other = params.ctx_other;
+        }
+    }
+
+    if (hparams.n_dflash_target_kv_layers) {
+        const auto * target = cparams.ctx_other ? llama_get_model(cparams.ctx_other) : nullptr;
+        if (!target || target->arch != LLM_ARCH_HY_V4_FLASH || target->hparams.n_embd != hparams.n_embd ||
+                target->hparams.n_lora_kv != hparams.n_lora_kv || target->hparams.n_rot() != hparams.n_rot() ||
+                target->hparams.indexer_top_k != hparams.dflash_target_index_topk ||
+                target->vocab.n_tokens() != model.vocab.n_tokens()) {
+            throw std::runtime_error("DFly2 needs a compatible Hy4-flash target");
+        }
+        for (size_t i = 0; i < hparams.n_dflash_target_kv_layers; ++i) {
+            const uint32_t layer = hparams.dflash_target_kv_layers[i];
+            if (layer >= target->hparams.n_layer() || target->hparams.is_swa(layer) || !target->hparams.is_indexer_full(layer)) {
+                throw std::runtime_error("DFly2 requires sparse indexed target layers");
+            }
         }
     }
 
@@ -780,7 +797,7 @@ void llama_context::sched_reserve() {
     const int64_t t_start_us = ggml_time_us();
 
     const uint32_t n_seqs = cparams.n_seq_max;
-    const uint32_t n_tokens = std::min(cparams.n_ctx, cparams.n_ubatch);
+    const uint32_t n_tokens = model.hparams.n_dflash_target_kv_layers ? model.hparams.dflash_block_size : std::min(cparams.n_ctx, cparams.n_ubatch);
 
     const size_t max_nodes = this->graph_max_nodes();
 
@@ -1888,6 +1905,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 }
 
 int llama_context::encode(const llama_batch_ext & batch_inp) {
+    if (model.hparams.n_dflash_target_kv_layers) {
+        LLAMA_LOG_ERROR("%s: DFly2 requires a target context and a draft step\n", __func__);
+        return -1;
+    }
     if (batch_inp.tokens.empty()) {
         LLAMA_LOG_ERROR("%s: n_tokens == 0\n", __func__);
         return -1;
@@ -2334,6 +2355,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     int64_t n_outputs_prev = 0;
     int64_t n_tokens_prev  = 0;
 
+    dfly_sel_rows.clear();
+
     // ordering for the layer input device buffer
     llama_context * inject_src     = has_embd_row ? cparams.ctx_other : nullptr;
     ggml_backend_t  inject_backend = nullptr;
@@ -2543,6 +2566,22 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             GGML_ASSERT(embd_batch_idxs.size() == (size_t) n_tokens_prev);
             const auto & batch_idxs = ubatch.data->batch_idxs;
             embd_batch_idxs.insert(embd_batch_idxs.end(), batch_idxs.begin(), batch_idxs.end());
+        }
+
+        // Save the indexer's picks for verifier output positions, including rows after a potential rejection.
+        for (const auto & [il, indices] : res->t_dfly_sel) {
+            ggml_backend_synchronize(ggml_backend_sched_get_tensor_backend(sched.get(), indices));
+            auto & rows = dfly_sel_rows[il];
+            for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+                if (!ubatch.output[i]) {
+                    continue;
+                }
+                std::vector<int32_t> picks(indices->ne[0]);
+                ggml_backend_tensor_get(indices, picks.data(), i * indices->nb[1], picks.size() * sizeof(int32_t));
+                for (int32_t j = 0; j < ubatch.n_seq_id[i]; ++j) {
+                    rows[{ubatch.seq_id[i][j], ubatch.pos[i]}] = picks;
+                }
+            }
         }
 
         if (has_samplers) {
@@ -3116,6 +3155,7 @@ llm_graph_params llama_context::graph_params(
         /*.h_nextn_dev   =*/ cparams.embeddings_nextn_dev ? h_nextn_dev : nullptr,
         /*.h_nextn_src   =*/ supports_state_row() ? cparams.ctx_state_src->get_h_nextn_dev() : nullptr,
         /*.w_scales    =*/ &model.w_scales,
+        /*.dfly_step   =*/ dfly_step_cur,
         /*.samplers    =*/ sampling.samplers,
         /*.n_outputs   =*/ n_outputs,
         /*.cb          =*/ graph_get_cb(),
@@ -5221,4 +5261,152 @@ llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * c
 
 llama_context * llama_get_ctx_other(struct llama_context * ctx) {
     return ctx->get_cparams().ctx_other;
+}
+
+void llama_context::set_dfly_capture(const int32_t * layers, int32_t n_layers) {
+    cparams.dfly_capture_sel.assign(model.hparams.n_layer_all + 1, false);
+    if (layers != nullptr && n_layers > 0) {
+        for (int32_t i = 0; i < n_layers; ++i) {
+            const int32_t il = layers[i];
+            if (il >= 0 && (size_t) il < cparams.dfly_capture_sel.size()) {
+                cparams.dfly_capture_sel[(size_t) il] = true;
+            }
+        }
+    }
+    dfly_sel_rows.clear();
+    sched_need_reserve = true;
+}
+
+int32_t llama_context::dfly_draft(
+        llama_seq_id seq_id, llama_token anchor_token, llama_pos anchor_pos, const float * h_prev,
+        int32_t n_draft_max, llama_token * draft_out, float * draft_probs_out) {
+    const auto & hp = model.hparams;
+    auto * ctx_tgt = cparams.ctx_other;
+    if (!ctx_tgt || !h_prev || !draft_out || n_draft_max <= 0 || hp.n_dflash_target_kv_layers == 0 ||
+            seq_id < 0 || (uint32_t) seq_id >= ctx_tgt->get_cparams().n_seq_max ||
+            anchor_token < 0 || (uint32_t) anchor_token >= model.vocab.n_tokens() ||
+            anchor_pos < 1 || anchor_pos > INT32_MAX - (int32_t) hp.dflash_block_size) {
+        return 0;
+    }
+
+    const auto * cache = dynamic_cast<const llama_kv_cache_dsa_iswa *>(ctx_tgt->get_memory());
+    if (!cache) {
+        return 0;
+    }
+    const auto * kv = cache->get_dsa()->get_mla();
+    const auto & cells = kv->get_cells(seq_id);
+    const auto & positions = cells.seq_pos_get(seq_id);
+    const int64_t stream_offset = (int64_t) kv->get_stream(seq_id) * kv->get_size();
+    if (positions.empty() || stream_offset + kv->get_size() > INT32_MAX) {
+        return 0;
+    }
+
+    const auto end = positions.lower_bound({anchor_pos, 0});
+    if (end == positions.begin() || std::prev(end)->first != anchor_pos - 1) {
+        return 0;
+    }
+    // Only the speculative suffix can lie past the anchor.
+    const size_t n_context = positions.size() - std::distance(end, positions.end());
+    const bool sparse = n_context > hp.dflash_target_index_topk;
+    std::vector<int32_t> dense_rows;
+    if (!sparse) {
+        for (auto it = positions.begin(); it != end; ++it) {
+            dense_rows.push_back(stream_offset + it->second);
+        }
+    }
+
+    const int32_t block_size = hp.dflash_block_size;
+    const int32_t n_draft = std::min(n_draft_max, block_size - 1);
+    llm_dfly_step_state st;
+    st.n_draft = n_draft;
+    st.anchor_pos = anchor_pos;
+    st.h_prev = h_prev;
+    st.need_probs = draft_probs_out != nullptr;
+    for (uint32_t i = 0; i < hp.n_dflash_target_kv_layers; ++i) {
+        const int32_t il = hp.dflash_target_kv_layers[i];
+        st.k_tgt_storage.push_back(kv->get_k_storage(il));
+        st.ctx_cells.push_back(dense_rows);
+        if (!sparse) {
+            continue;
+        }
+        const auto layer = ctx_tgt->dfly_sel_rows.find(il);
+        if (layer == ctx_tgt->dfly_sel_rows.end()) {
+            return 0;
+        }
+        const auto row = layer->second.find({seq_id, anchor_pos - 1});
+        if (row == layer->second.end()) {
+            return 0;
+        }
+        auto & dst = st.ctx_cells.back();
+        for (int32_t cell : row->second) {
+            if (cell >= 0 && (uint32_t) cell < cells.size() && !cells.is_empty(cell) &&
+                    cells.seq_has(cell, seq_id) && cells.pos_get(cell) < anchor_pos) {
+                dst.push_back(stream_offset + cell);
+            }
+        }
+        std::sort(dst.begin(), dst.end());
+        dst.erase(std::unique(dst.begin(), dst.end()), dst.end());
+        if (dst.empty()) {
+            return 0;
+        }
+    }
+
+    sched_reserve();
+    ctx_tgt->synchronize();
+    const uint32_t save_n_outputs = this->n_outputs;
+    struct dfly_guard {
+        llama_context * self;
+        uint32_t        saved_outputs;
+        ~dfly_guard() {
+            self->dfly_step_cur = nullptr;
+            self->n_outputs     = saved_outputs;
+        }
+    } guard { this, save_n_outputs };
+
+    this->dfly_step_cur = &st;
+
+    // The backbone always sees the full trained block, even when fewer proposals are requested.
+    const int32_t n_blk_run = block_size;
+    llama_ubatch ubatch_bb = balloc->ubatch_reserve((uint32_t) n_blk_run, 1);
+    ubatch_bb.token[0] = anchor_token;
+    ubatch_bb.pos[0]   = anchor_pos;
+    for (int32_t i = 1; i < n_blk_run; ++i) {
+        ubatch_bb.token[i] = hp.dflash_mask_token_id;
+        ubatch_bb.pos[i]   = anchor_pos + i;
+    }
+
+    this->n_outputs = 0;
+
+    ggml_status status = GGML_STATUS_SUCCESS;
+    const auto * res_df = process_ubatch(ubatch_bb, LLM_GRAPH_TYPE_DECODER, nullptr, status);
+    if (!res_df || status != GGML_STATUS_SUCCESS) {
+        LLAMA_LOG_ERROR("%s: DFly2 fused graph failed (status=%d)\n", __func__, (int) status);
+        return 0;
+    }
+
+    auto * tokens = res_df->t_dfly_tokens;
+    auto * probs  = res_df->t_dfly_probs;
+    if (!tokens || tokens->ne[0] != n_draft || (draft_probs_out && (!probs || probs->ne[0] != n_draft))) {
+        LLAMA_LOG_ERROR("%s: incomplete DFly2 graph output\n", __func__);
+        return 0;
+    }
+    ggml_backend_sched_synchronize(sched.get());
+    ggml_backend_tensor_get(tokens, draft_out, 0, n_draft * sizeof(llama_token));
+    if (draft_probs_out) {
+        ggml_backend_tensor_get(probs, draft_probs_out, 0, n_draft * sizeof(float));
+    }
+    return n_draft;
+}
+
+void llama_set_dfly_capture_model(struct llama_context * ctx_tgt, const struct llama_model * model_dft) {
+    if (!ctx_tgt || !model_dft) {
+        return;
+    }
+    ctx_tgt->set_dfly_capture(model_dft->hparams.dflash_target_kv_layers.data(), (int32_t) model_dft->hparams.n_dflash_target_kv_layers);
+}
+
+int32_t llama_dfly_draft(
+        llama_context * ctx_dft, llama_seq_id seq_id, llama_token anchor_token, llama_pos anchor_pos,
+        const float * h_prev, int32_t n_draft_max, llama_token * draft_out, float * draft_probs_out) {
+    return ctx_dft ? ctx_dft->dfly_draft(seq_id, anchor_token, anchor_pos, h_prev, n_draft_max, draft_out, draft_probs_out) : 0;
 }

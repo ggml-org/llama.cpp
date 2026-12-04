@@ -310,6 +310,10 @@ struct llama_hparams {
     uint32_t dflash_selector_top_k   = 0;
     bool     dflash_softcap_post     = false; // DFlash2 softcaps the selector scores instead of the logits
     bool     dspark_f_rnn            = false; // rnn markov head reads f_rnn from embd_state
+    int32_t  dflash_mask_token_id    = -1;    // DFly2: mask token ID from GGUF metadata
+    uint32_t dflash_target_index_topk = 0;    // DFly2: sparse indexer top-k budget (e.g. 2048)
+    std::array<int32_t, 3> dflash_target_kv_layers = {}; // DFly2: target layers whose KV latents & indexer picks are shared
+    uint32_t n_dflash_target_kv_layers = 0;
     uint32_t lilicorr_hidden_size    = 0;
     uint32_t lilicorr_candidate_topk = 0;
     uint32_t lilicorr_num_heads      = 0;
