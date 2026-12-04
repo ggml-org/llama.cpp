@@ -2,7 +2,6 @@
 // group inset in the sidebar and a row in the group. This holds the rule app.css states for
 // them, on what the browser actually renders: a row's corners are concentric with its
 // group's, so its radius is the group's less the padding between their edges.
-
 import '../../src/app.css';
 import SidebarNavigationActions from '#lib/components/app/navigation/SidebarNavigation/SidebarNavigationActions.svelte';
 import SidebarNavigationFooter from '#lib/components/app/navigation/SidebarNavigation/SidebarNavigationFooter.svelte';
@@ -40,7 +39,7 @@ describe('nested surfaces', () => {
 
 		// Models and MCP wait behind their settings: show them, so every footer row is measured
 		settingsStore.updateConfig(SETTINGS_KEYS.SHOW_MODELS_MANAGER, true);
-		settingsStore.updateConfig(SETTINGS_KEYS.SHOW_MCP, true);
+		settingsStore.updateConfig(SETTINGS_KEYS.ENABLE_MCP, true);
 	});
 
 	it('round the footer group from its tokens', async () => {

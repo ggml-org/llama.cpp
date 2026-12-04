@@ -1,11 +1,9 @@
 #include "gated_delta_net.hpp"
 
 #include "../node_context.h"
+#include "recurrent_replay_graph.hpp"
 #include "../op_table.h"
 #include "../utils.h"
-#ifdef GGML_OPENVINO_HAS_CACHE_UPDATE
-#include "recurrent_cache_update.hpp"
-#endif
 #include "ggml-openvino/ggml-openvino-extra.h"
 
 #include <cmath>
@@ -15,6 +13,7 @@
 #include <memory>
 #include <mutex>
 #include <numeric>
+#include <openvino/core/model.hpp>
 #include <openvino/op/add.hpp>
 #include <openvino/op/broadcast.hpp>
 #include <openvino/op/concat.hpp>
@@ -29,6 +28,8 @@
 #include <openvino/op/maximum.hpp>
 #include <openvino/op/minimum.hpp>
 #include <openvino/op/multiply.hpp>
+#include <openvino/op/normalize_l2.hpp>
+#include <openvino/op/parameter.hpp>
 #include <openvino/op/range.hpp>
 #include <openvino/op/reduce_mean.hpp>
 #include <openvino/op/reshape.hpp>
@@ -51,6 +52,31 @@ namespace ggml {
 namespace op {
 
 static OutputVector translate_gated_delta_net_ref(const NodeContext & context);
+
+// Asks the device: OpenVINO releases without the per-key gate reject a rank-4 gate when the node is built, and a plugin
+// without a per-key kernel leaves the node out of query_model
+bool gdn_per_key_gate_supported() {
+    static const bool supported = [] {
+        ov::ParameterVector params;
+        auto param = [&params](const ov::Shape & shape) {
+            params.push_back(std::make_shared<ov::op::v0::Parameter>(ov::element::f32, shape));
+            return params.back();
+        };
+        std::shared_ptr<ov::Node> gdn;
+        try {
+            gdn = std::make_shared<ov::op::internal::GatedDeltaNet>(param({1, 1, 1, 2}), param({1, 1, 1, 2}),
+                                                                    param({1, 1, 1, 2}), param({1, 1, 2, 2}),
+                                                                    param({1, 1, 1, 2}), param({1, 1, 1}));
+        } catch (const ov::Exception &) {
+            return false;
+        }
+        const auto model = std::make_shared<ov::Model>(gdn->outputs(), params);
+        return ov_singleton_core()
+                   .query_model(model, ggml_openvino_get_device_name())
+                   .count(gdn->get_friendly_name()) != 0;
+    }();
+    return supported;
+}
 
 static bool match_gdn_l2_norm(const Output<Node> & normalized, Output<Node> & input, float & eps) {
     // Match the RMSNorm decomposition emitted by translate_rms_norm, followed by GGML SCALE.
@@ -375,27 +401,42 @@ static OutputVector translate_gdn_snapshots(const Output<Node> & q,
     return {attention, states};
 }
 
-static OutputVector translate_gdn(const NodeContext & context, const OutputVector * cache_inputs) {
+OutputVector translate_gated_delta_net(const NodeContext & context) {
+    FRONT_END_OP_CONVERSION_CHECK(context.get_output_op_params()[1] == 0,
+                                  "GATED_DELTA_NET replay requires a complete recurrent cache group");
     auto v_shape = context.get_input_shape(2).to_shape();  // [B, T, H_v, S_v]
     auto q_shape = context.get_input_shape(0).to_shape();  // [B, T, H_k, S_k]
 
-    // Fused GatedDeltaNet op only supports scalar gate (kda=0).
-    // Fall back to reference implementation for per-key-dimension gating.
-    // if (kda) {
-    //     return translate_gated_delta_net_ref(context);
-    // }
+    // g [B, T, H_v, 1] gates each head, g [B, T, H_v, S_k] each key dimension (kda); the fused op takes the latter as
+    // a rank-4 gate
+    const bool kda = context.get_input_shape(3)[3] != 1;
+    if (kda && !gdn_per_key_gate_supported()) {
+        // the reference loop reads and writes the state in the ggml layout, one state per call
+        FRONT_END_OP_CONVERSION_CHECK(context.get_output_op_params()[0] == 1 &&
+                                          !ggml_openvino_gdn_native_state_enabled(),
+                                      "GATED_DELTA_NET with a per-key gate needs an OpenVINO GatedDeltaNet with a rank-4 "
+                                      "gate for recurrent caches, state snapshots or the native state layout");
+        return translate_gated_delta_net_ref(context);
+    }
 
-    // const int64_t B = v_shape[0];
-    // const int64_t T = v_shape[1];
     const int64_t H_v = v_shape[2];
     const int64_t S_v = v_shape[3];
     const int64_t H_k = q_shape[2];
     const int64_t snapshot_count = context.get_output_op_params()[0];
-    // const int64_t S_k = q_shape[3];
+
+    // v is usually a VIEW of the fused qkv conv output, [S_v, H_v, T, B] over [conv_dim, T, B], with the heads packed
+    // in each row: a Slice of that row plus the Reshape below. Any other view layout, e.g. heads padded to a wider
+    // row, goes through the generic view resolution, which already returns [B, T, H_v, S_v].
+    const bool v_is_view = context.get_view_input_size(2) > 0;
+    bool v_packed_heads = true;
+    if (v_is_view) {
+        const auto v_stride = context.get_view_input_stride(2, 0);  // OV order: v_stride[3] = nb[0], v_stride[2] = nb[1]
+        v_packed_heads = v_stride.size() == 4 && v_stride[2] == (size_t) S_v * v_stride[3];
+    }
 
     auto q = context.get_input(0);
     auto k = context.get_input(1);
-    auto v = process_view_input(context, 2, H_v * S_v, 3);
+    auto v = v_packed_heads ? process_view_input(context, 2, H_v * S_v, 3) : process_view_input_new(context, 2);
     auto g = context.get_input(3);
     auto beta = context.get_input(4);
     auto state = context.get_input(5);
@@ -424,7 +465,7 @@ static OutputVector translate_gdn(const NodeContext & context, const OutputVecto
         k = std::make_shared<ov::op::v0::Tile>(k, repeats);
     }
 
-    if (context.get_view_input_size(2)) {
+    if (v_is_view && v_packed_heads) {
         // Same as l2_norm case 1
         v = std::make_shared<ov::op::v0::Squeeze>(v, ov::op::v0::Constant::create(ov::element::i64, {1}, {0}));
         auto v_shape = context.get_input_shape(2).to_shape();
@@ -439,11 +480,13 @@ static OutputVector translate_gdn(const NodeContext & context, const OutputVecto
     // resets and slot copies move whole states, and supports_op aborts instead of falling back to CPU.
     const bool native_state = ggml_openvino_gdn_native_state_enabled();
     auto state_perm = ov::op::v0::Constant::create(ov::element::i64, {4}, std::vector<int64_t>{0, 1, 3, 2});
-    if (!native_state && !cache_inputs && snapshot_count == 1) {
+    if (!native_state && snapshot_count == 1) {
         state = std::make_shared<ov::op::v1::Transpose>(state, state_perm);
     }
 
-    g = std::make_shared<ov::op::v0::Squeeze>(g, ov::op::v0::Constant::create(ov::element::i64, {1}, {3}));
+    if (!kda) {
+        g = std::make_shared<ov::op::v0::Squeeze>(g, ov::op::v0::Constant::create(ov::element::i64, {1}, {3}));
+    }
     beta = std::make_shared<ov::op::v0::Squeeze>(beta, ov::op::v0::Constant::create(ov::element::i64, {1}, {3}));
 
     if (context.has_input("chunk_valid_len")) {
@@ -453,7 +496,7 @@ static OutputVector translate_gdn(const NodeContext & context, const OutputVecto
         // state equal to the state after the last real token. Attention output at those positions
         // is garbage but never read.
         const auto & g_ps = g.get_partial_shape();
-        FRONT_END_OP_CONVERSION_CHECK(g_ps.rank().is_static() && g_ps.rank().get_length() == 3 && g_ps[1].is_static(),
+        FRONT_END_OP_CONVERSION_CHECK(g_ps.rank().is_static() && g_ps[1].is_static(),
                                       "GATED_DELTA_NET pad masking requires a static token dimension");
         const int64_t n_tokens = g_ps[1].get_length();
         std::vector<int64_t> positions(n_tokens);
@@ -464,29 +507,14 @@ static OutputVector translate_gdn(const NodeContext & context, const OutputVecto
         auto mask = std::make_shared<ov::op::v0::Unsqueeze>(
             std::make_shared<ov::op::v0::Convert>(valid, g.get_element_type()),
             ov::op::v0::Constant::create(ov::element::i64, {2}, std::vector<int64_t>{0, 2}));
-        g = std::make_shared<ov::op::v1::Multiply>(g, mask);
         beta = std::make_shared<ov::op::v1::Multiply>(beta, mask);
-    }
-
-    // std::cout << "GatedDeltaNet input shapes: q=" << q.get_partial_shape() << ", k=" << k.get_partial_shape()
-    //           << ", v=" << v.get_partial_shape() << ", g=" << g.get_partial_shape()
-    //           << ", beta=" << beta.get_partial_shape() << ", state=" << state.get_partial_shape() << std::endl;
-
-#ifdef GGML_OPENVINO_HAS_CACHE_UPDATE
-    if (cache_inputs) {
-        OutputVector args{q, k, v, (*cache_inputs)[0], g, beta};
-        args.insert(args.end(), cache_inputs->begin() + 1, cache_inputs->end());
-        auto fused = std::make_shared<ov::op::internal::RecurrentGatedDeltaNetUpdate>(
-            args, fuse_qk_l2norm, q_eps, k_eps, snapshot_count);
-        fused->set_friendly_name(context.get_name() + "/RecurrentGatedDeltaNetUpdate");
-        // The matched state VIEW is consumed only by the overridden full-cache
-        // writeback. Route that cache directly instead of materializing snapshots.
-        if (context.get_output_names().size() == 3) {
-            return {fused->output(0), fused->output(0), (*cache_inputs)[0]};
+        if (kda) {
+            mask = std::make_shared<ov::op::v0::Unsqueeze>(mask,
+                                                           ov::op::v0::Constant::create(ov::element::i64, {1}, {3}));
         }
-        return {fused->output(0), (*cache_inputs)[0]};
+        g = std::make_shared<ov::op::v1::Multiply>(g, mask);
     }
-#endif
+
 
     Output<Node> attn_4d, states;
     if (snapshot_count > 1) {
@@ -528,18 +556,36 @@ static OutputVector translate_gdn(const NodeContext & context, const OutputVecto
     return rename_outputs_with_suffix({res}, context.get_name());
 }
 
-OutputVector translate_gated_delta_net(const NodeContext & context) {
-    return translate_gdn(context, nullptr);
+OutputVector translate_recurrent_gated_delta_net_replay(const NodeContext & context, const OutputVector & banks) {
+    auto q = context.get_input(0), k = context.get_input(1);
+    const auto shape = context.get_input_shape(2);
+    auto v = process_view_input(context, 2, shape[2].get_length() * shape[3].get_length(), 3);
+    if (context.get_view_input_size(2)) {
+        v = std::make_shared<ov::op::v0::Squeeze>(v, ov::op::v0::Constant::create(ov::element::i64, {1}, {0}));
+        v = std::make_shared<ov::op::v1::Reshape>(v, ov::op::v0::Constant::create(ov::element::i64, {4},
+            std::vector<int64_t>{0, 0, shape[2].get_length(), shape[3].get_length()}), true);
+    }
+    if (context.get_op_case() == 1 && ggml_openvino_gdn_prescale_enabled()) {
+        q = std::make_shared<ov::op::v1::Multiply>(q,
+            ov::op::v0::Constant::create(ov::element::f32, {1}, {ggml_openvino_gdn_q_scale()}));
+    } else {
+        Output<Node> raw_q, raw_k;
+        float q_eps, k_eps;
+        if (match_gdn_l2_norm(q, raw_q, q_eps) && match_gdn_l2_norm(k, raw_k, k_eps)) {
+            auto axis = ov::op::v0::Constant::create(ov::element::i64, {1}, {-1});
+            q = std::make_shared<ov::op::v0::NormalizeL2>(raw_q, axis, q_eps, ov::op::EpsMode::ADD);
+            k = std::make_shared<ov::op::v0::NormalizeL2>(raw_k, axis, k_eps, ov::op::EpsMode::ADD);
+        }
+    }
+    return ov::recurrent_replay::build({
+        q, k, v, banks[0], context.get_input(3), context.get_input(4),
+        banks[1], banks[2], banks[3], banks[4], banks[5], banks[6]}, false);
 }
-
-#ifdef GGML_OPENVINO_HAS_CACHE_UPDATE
-OutputVector translate_recurrent_gated_delta_net(const NodeContext & context, const OutputVector & cache_inputs) {
-    return translate_gdn(context, &cache_inputs);
-}
-#endif
 
 static OutputVector translate_gated_delta_net_ref(const NodeContext & context) {
     num_inputs_check(context, 6, 6);
+    FRONT_END_OP_CONVERSION_CHECK(!context.has_input("chunk_valid_len"),
+                                  "GATED_DELTA_NET reference loop does not support padded prefill chunks");
 
     // Inputs (OV shapes are reversed from ggml):
     // ggml: q[S_k, H_k, T, B], k[S_k, H_k, T, B], v[S_v, H_v, T, B]
@@ -559,8 +605,8 @@ static OutputVector translate_gated_delta_net_ref(const NodeContext & context) {
     auto q_shape = context.get_input_shape(0).to_shape();  // [B, T, H_k, S_k]
     auto g_shape = context.get_input_shape(3).to_shape();  // [B, T, H_v, 1 or S_v]
 
+    // The token count T is dynamic: shapes below use -1 for it and the loop runs once per input token.
     const int64_t B = v_shape[0];
-    const int64_t T = v_shape[1];
     const int64_t H_v = v_shape[2];
     const int64_t S_v = v_shape[3];
     const int64_t H_k = q_shape[2];
@@ -599,14 +645,14 @@ static OutputVector translate_gated_delta_net_ref(const NodeContext & context) {
         auto q_transposed = std::make_shared<ov::op::v1::Transpose>(q_bcast, perm_5d);
         auto k_transposed = std::make_shared<ov::op::v1::Transpose>(k_bcast, perm_5d);
 
-        auto new_shape = ov::op::v0::Constant::create(ov::element::i64, {4}, std::vector<int64_t>{B, H_v, T, S_v});
+        auto new_shape = ov::op::v0::Constant::create(ov::element::i64, {4}, std::vector<int64_t>{B, H_v, -1, S_v});
         q_bh = std::make_shared<ov::op::v1::Reshape>(q_transposed, new_shape, false);
         k_bh = std::make_shared<ov::op::v1::Reshape>(k_transposed, new_shape, false);
     }
 
     // Merge batch and head dims: [B*H_v, T, S_v]
     auto merge_bh = [&](const ov::Output<ov::Node> & x, int64_t last_dim) {
-        auto shape = ov::op::v0::Constant::create(ov::element::i64, {3}, std::vector<int64_t>{B * H_v, T, last_dim});
+        auto shape = ov::op::v0::Constant::create(ov::element::i64, {3}, std::vector<int64_t>{B * H_v, -1, last_dim});
         return std::make_shared<ov::op::v1::Reshape>(x, shape, false);
     };
 
@@ -682,7 +728,9 @@ static OutputVector translate_gated_delta_net_ref(const NodeContext & context) {
         ov::OutputVector{body_cond_out, state_updated, attn_out_unsq},
         ov::ParameterVector{body_iter, body_state, body_q, body_k, body_v, body_g, body_beta});
 
-    auto trip_count = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{T});
+    auto vm_shape = std::make_shared<ov::op::v3::ShapeOf>(v_m, ov::element::i64);
+    auto trip_count =
+        std::make_shared<ov::op::v8::Gather>(vm_shape, axis_1, ov::op::v0::Constant::create(ov::element::i64, {}, {0}));
     auto exec_cond = ov::op::v0::Constant::create(ov::element::boolean, ov::Shape{1}, std::vector<bool>{true});
 
     auto loop = std::make_shared<ov::op::v5::Loop>(trip_count, exec_cond);
@@ -709,7 +757,7 @@ static OutputVector translate_gated_delta_net_ref(const NodeContext & context) {
     // attn: [B, T, H_v, S_v] row-major, state: [B, H_v, S_v, S_v] row-major
 
     // attn: [B*H_v, T, S_v] -> [B, H_v, T, S_v] -> transpose to [B, T, H_v, S_v] -> flatten
-    auto attn_4d_shape = ov::op::v0::Constant::create(ov::element::i64, {4}, std::vector<int64_t>{B, H_v, T, S_v});
+    auto attn_4d_shape = ov::op::v0::Constant::create(ov::element::i64, {4}, std::vector<int64_t>{B, H_v, -1, S_v});
     auto attn_4d = std::make_shared<ov::op::v1::Reshape>(attn_concat_out, attn_4d_shape, false);
     auto attn_perm = std::make_shared<ov::op::v1::Transpose>(attn_4d, perm_0213);  // [B, T, H_v, S_v]
 
@@ -729,7 +777,7 @@ static OutputVector translate_gated_delta_net_ref(const NodeContext & context) {
     // Concat [attn | state] and reshape to final output
     auto packed = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{attn_1d, state_1d}, 0);
     auto out_shape =
-        ov::op::v0::Constant::create(ov::element::i64, {4}, std::vector<int64_t>{1, 1, T * B + S_v * B, S_v * H_v});
+        ov::op::v0::Constant::create(ov::element::i64, {4}, std::vector<int64_t>{1, 1, -1, S_v * H_v});
     auto res = std::make_shared<ov::op::v1::Reshape>(packed, out_shape, false);
 
     return rename_outputs_with_suffix({res}, context.get_name());

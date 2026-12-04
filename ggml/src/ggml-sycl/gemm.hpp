@@ -20,6 +20,8 @@
 #include "dnnl.hpp"
 #include "dnnl_sycl.hpp"
 
+extern int g_ggml_sycl_dnnl_bcast_upstream;  // GGML_SYCL_DNNL_BCAST_UPSTREAM, see gemm() below
+
 class DnnlGemmWrapper {
 public:
     using dt = dnnl::memory::data_type;
@@ -43,17 +45,40 @@ public:
         auto stream = ctx.stream_dnnl(q);
         auto eng = ctx.engine_dnnl(q);
 
-        dnnl::memory::dims a_dims = {batches_a, m, k };
-        dnnl::memory::dims a_strides = {stra2, stra1, stra0};
-        const auto a_in_md = dnnl::memory::desc(a_dims, at, a_strides);
+        dnnl::memory::desc a_in_md, b_in_md, c_md;
+        if (g_ggml_sycl_dnnl_bcast_upstream) {
+            // upstream #33214 (GGML_SYCL_DNNL_BCAST_UPSTREAM=1):
+            // broadcast as a size-1 dimension: oneDNN f16 matmul is wrong for shifted, only 2-byte aligned base pointers
+            const dnnl_dim_t outer = std::min(batches_a, batches_b);
+            const dnnl_dim_t ra    = batches_a / outer;
+            const dnnl_dim_t rb    = batches_b / outer;
+            GGML_ASSERT(ra * outer == batches_a && rb * outer == batches_b);
 
-        dnnl::memory::dims b_dims = {batches_b, k, n };
-        dnnl::memory::dims b_strides = {strb2, strb0, strb1};
-        const auto b_in_md = dnnl::memory::desc(b_dims, bt, b_strides);
+            dnnl::memory::dims a_dims    = { outer, ra, m, k };
+            dnnl::memory::dims a_strides = { stra2 * ra, stra2, stra1, stra0 };
+            a_in_md = dnnl::memory::desc(a_dims, at, a_strides);
 
-        dnnl::memory::dims c_dims = { std::max(batches_a, batches_b), m, n};
-        dnnl::memory::dims c_strides = {m*n, 1,  m };
-        const auto c_md    = dnnl::memory::desc(c_dims, ct, c_strides);
+            dnnl::memory::dims b_dims    = { outer, rb, k, n };
+            dnnl::memory::dims b_strides = { strb2 * rb, strb2, strb0, strb1 };
+            b_in_md = dnnl::memory::desc(b_dims, bt, b_strides);
+
+            dnnl::memory::dims   c_dims    = { outer, std::max(ra, rb), m, n };
+            dnnl::memory::dims   c_strides = { m * n * std::max(ra, rb), m * n, 1, m };
+            c_md = dnnl::memory::desc(c_dims, ct, c_strides);
+        } else {
+            // the release's 3D descriptors (default)
+            dnnl::memory::dims a_dims = {batches_a, m, k };
+            dnnl::memory::dims a_strides = {stra2, stra1, stra0};
+            a_in_md = dnnl::memory::desc(a_dims, at, a_strides);
+
+            dnnl::memory::dims b_dims = {batches_b, k, n };
+            dnnl::memory::dims b_strides = {strb2, strb0, strb1};
+            b_in_md = dnnl::memory::desc(b_dims, bt, b_strides);
+
+            dnnl::memory::dims c_dims = { std::max(batches_a, batches_b), m, n};
+            dnnl::memory::dims c_strides = {m*n, 1,  m };
+            c_md = dnnl::memory::desc(c_dims, ct, c_strides);
+        }
         dnnl::primitive_attr primitive_attr;
         primitive_attr.set_scratchpad_mode(dnnl::scratchpad_mode::user);
         if (g_ggml_sycl_dnn_deterministic) {

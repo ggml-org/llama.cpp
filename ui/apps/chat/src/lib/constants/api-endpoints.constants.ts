@@ -24,6 +24,14 @@ export const API_TOOLS = {
 	LIST: '/tools'
 };
 
+// the background tasks of a conversation: `POST` moves a running command to the background,
+// `DELETE` stops one, and both answer with the task they changed
+export const API_TOOLS_TASKS = {
+	EVENTS: '/tools/tasks/events',
+	OUTPUT: '/tools/tasks/output',
+	TASKS: '/tools/tasks'
+};
+
 // resumable stream routes, the conv::model identity travels as the conv_id query param
 // because model names can contain slashes that a path segment cannot carry
 // resume retry cadence while the owning model is still loading (server answers 503)
