@@ -5,9 +5,8 @@ import {
 	MCPLogLevel,
 	MCPTransportType
 } from '#lib/enums/index.ts';
+import { mcpOAuthRedirectUrl, mcpOAuthStorage } from '#lib/extensions/mcp/client.ts';
 import { mcpOAuthFlow } from '#lib/extensions/mcp/oauth/flow.svelte.ts';
-import { mcpOAuthRedirectUrl } from '#lib/extensions/mcp/oauth/provider.ts';
-import { mcpOAuthStorage } from '#lib/extensions/mcp/oauth/storage.svelte.ts';
 import { mcpStore } from '#lib/extensions/mcp/stores/index.svelte.ts';
 import type {
 	HealthCheckState,

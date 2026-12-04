@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { REDACTED_HEADERS } from '../../client';
 	import { mcpStore } from '../../stores/index.svelte';
 	import McpServerCardCompact from '../McpServerCard/McpServerCardCompact.svelte';
 	import McpServerForm from '../McpServerForm.svelte';
@@ -62,7 +63,7 @@
 		const bearerPrefix = HEADERS.BEARER.toLowerCase();
 		const bearer = pairs.find(
 			(p) =>
-				HEADERS.REDACTED.has(p.key.trim().toLowerCase()) &&
+				REDACTED_HEADERS.has(p.key.trim().toLowerCase()) &&
 				p.value.trim().toLowerCase().startsWith(bearerPrefix)
 		);
 

@@ -22,6 +22,7 @@ on:
       'ui/lib/voice/**.*',
       'ui/lib/harness/**.*',
       'ui/lib/huggingface/**.*',
+      'ui/lib/mcp/**.*',
       'tools/server/tests/**.*'
     ]
   pull_request:
@@ -34,6 +35,7 @@ on:
       'ui/lib/voice/**.*',
       'ui/lib/harness/**.*',
       'ui/lib/huggingface/**.*',
+      'ui/lib/mcp/**.*',
       'tools/server/tests/**.*'
     ]
 

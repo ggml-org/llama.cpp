@@ -5,7 +5,7 @@ import {
 	getRequestMethod,
 	getRequestUrl,
 	summarizeRequestBody
-} from '#lib/utils/request-helpers.ts';
+} from '../src/request-helpers.js';
 import { describe, expect, it } from 'vitest';
 
 describe('getRequestUrl', () => {

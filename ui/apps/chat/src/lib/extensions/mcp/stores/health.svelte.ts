@@ -7,7 +7,7 @@
  * probes draw from and promote into.
  */
 
-import { MCPService } from '../services/mcp.service';
+import { MCPService } from '../client';
 import { DEFAULT_MCP_CONFIG } from '#lib/constants/index.ts';
 import { HealthCheckStatus, MCPConnectionPhase, MCPLogLevel } from '#lib/enums/index.ts';
 import type {

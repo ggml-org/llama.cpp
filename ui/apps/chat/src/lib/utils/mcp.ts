@@ -1,4 +1,5 @@
 import { extractRootDomain } from './url';
+import type { MCPIcon } from '@ggml-org/llama-mcp';
 import AlertTriangle from '@lucide/svelte/icons/alert-triangle';
 import Code from '@lucide/svelte/icons/code';
 import Database from '@lucide/svelte/icons/database';
@@ -37,7 +38,6 @@ import type { MimeTypeUnion } from '#lib/types/common.js';
 import type {
 	HealthCheckState,
 	MCPResourceContent,
-	MCPResourceIcon,
 	MCPResourceInfo,
 	MCPServerDisplayInfo,
 	MCPServerSettingsEntry
@@ -358,7 +358,7 @@ function isValidMcpIconUri(src: string): boolean {
  * 2. Universal icon (no theme specified); if exactly 2, assumes [0]=light, [1]=dark
  * 3. First valid icon as last resort
  */
-export function getMcpIconUrl(icons: MCPResourceIcon[] | undefined, isDark = false): string | null {
+export function getMcpIconUrl(icons: MCPIcon[] | undefined, isDark = false): string | null {
 	if (!icons?.length) return null;
 
 	const validIcons = icons.filter((icon) => {

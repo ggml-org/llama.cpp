@@ -33,18 +33,3 @@ export function buildProxiedIconUrl(
 
 	return buildProxiedUrl(iconUrl).toString();
 }
-
-/**
- * Wrap original headers for proxying through the CORS proxy. This avoids issues with duplicated llama.cpp-specific and target headers when using the CORS proxy.
- * @param headers - The original headers to be proxied to target
- * @returns List of "wrapped" headers to be sent to the CORS proxy
- */
-export function buildProxiedHeaders(headers: Record<string, string>): Record<string, string> {
-	const proxiedHeaders: Record<string, string> = {};
-
-	for (const [key, value] of Object.entries(headers)) {
-		proxiedHeaders[`${CORS_PROXY.HEADER_PREFIX}${key}`] = value;
-	}
-
-	return proxiedHeaders;
-}

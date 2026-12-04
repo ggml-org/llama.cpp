@@ -1,6 +1,6 @@
 <script lang="ts">
+	import { mcpOAuthRedirectUrl } from '../../client';
 	import { mcpOAuthFlow } from '../../oauth/flow.svelte';
-	import { mcpOAuthRedirectUrl } from '../../oauth/provider';
 	import { mcpStore } from '../../stores/index.svelte';
 	import { Button } from '@ggml-org/llama-ui/ui/button';
 	import { Input } from '@ggml-org/llama-ui/ui/input';

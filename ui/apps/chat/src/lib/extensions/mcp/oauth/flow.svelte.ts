@@ -10,12 +10,18 @@
  * BroadcastChannel to every tab of the app.
  */
 
-import { MCPService } from '../services/mcp.service';
-import { mcpOAuthFetch } from './fetch';
-import { MCP_OAUTH_CALLBACK_PARAM, McpOAuthProvider, mcpOAuthRedirectUrl } from './provider';
-import { McpOAuthFlowMode, mcpOAuthStorage } from './storage.svelte';
+import {
+	MCP_OAUTH_CALLBACK_PARAM,
+	mcpOAuthFetch,
+	McpOAuthFlowMode,
+	McpOAuthProvider,
+	mcpOAuthRedirectUrl,
+	mcpOAuthStorage,
+	MCPService,
+	watchSignInRequired
+} from '../client';
 import type { FetchLike } from '@modelcontextprotocol/client';
-import { SvelteMap, SvelteSet } from 'svelte/reactivity';
+import { createSubscriber, SvelteMap, SvelteSet } from 'svelte/reactivity';
 
 const CHANNEL_NAME = 'llama-mcp-oauth';
 /** The callback's own query parameters, cleared from the address once read. */
@@ -60,6 +66,9 @@ function describeAuthorizationError(code: string): string {
 function errorMessage(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
 }
+
+// reads of the stored tokens follow every write, here and in other tabs
+const trackStorage = createSubscriber((update) => mcpOAuthStorage.subscribe(update));
 
 class McpOAuthFlow {
 	private channel: BroadcastChannel | null = null;
@@ -137,6 +146,13 @@ class McpOAuthFlow {
 		return { closeWindow, result };
 	}
 
+	constructor() {
+		// the client says when a connection stops at a sign-in, and when one gets through
+		watchSignInRequired((serverId, required) =>
+			required ? this.markSignInRequired(serverId) : this.clearSignInRequired(serverId)
+		);
+	}
+
 	/** The error the last sign-in of a server ended with, if it failed. */
 	errorFor(serverId: string): string | null {
 		return this.errors.get(serverId) ?? null;
@@ -144,6 +160,8 @@ class McpOAuthFlow {
 
 	/** Whether the browser holds tokens for the server at this URL. */
 	isSignedIn(server: McpOAuthServer): boolean {
+		trackStorage();
+
 		return mcpOAuthStorage.get(server.id, server.url, mcpOAuthRedirectUrl())?.tokens !== undefined;
 	}
 
@@ -154,6 +172,8 @@ class McpOAuthFlow {
 
 	/** The host of the server's authorization server, once discovery found it. */
 	issuerHost(server: McpOAuthServer): string | null {
+		trackStorage();
+
 		const discovered = mcpOAuthStorage.get(server.id, server.url, mcpOAuthRedirectUrl())
 			?.discoveryState?.authorizationServerUrl;
 

@@ -10,7 +10,9 @@
  * user started navigates to the authorization page.
  */
 
-import { type McpOAuthPendingFlow, mcpOAuthStorage } from './storage.svelte';
+import { mcpOptions } from '../config.js';
+import { MCP_OAUTH_CALLBACK_PARAM } from '../constants.js';
+import { type McpOAuthPendingFlow, mcpOAuthStorage } from './storage.js';
 import type {
 	OAuthClientMetadata,
 	OAuthClientProvider,
@@ -18,14 +20,6 @@ import type {
 	StoredOAuthClientInformation,
 	StoredOAuthTokens
 } from '@modelcontextprotocol/client';
-import { DEFAULT_CLIENT_VERSION } from '#lib/constants/index.ts';
-import { withBase } from '#lib/utils/base-path.ts';
-
-/** Query parameter that marks a page load as an MCP sign-in coming back. */
-export const MCP_OAUTH_CALLBACK_PARAM = 'mcp_oauth';
-
-/** The name the app registers under, shown on the authorization page. */
-export const MCP_OAUTH_CLIENT_NAME = 'Llama Chat';
 
 /** Thrown where a server wants credentials and offers no sign-in: a token has to be set by hand. */
 export class McpCredentialsRequiredError extends Error {
@@ -45,9 +39,9 @@ export class McpSignInRequiredError extends Error {
 	}
 }
 
-/** The page the authorization server sends the browser back to: the app's root, with a marker. */
+/** The page the authorization server sends the browser back to: the app's, with a marker. */
 export function mcpOAuthRedirectUrl(): string {
-	const url = new URL(withBase('/'), window.location.origin);
+	const url = new URL(mcpOptions().oauth.returnUrl());
 
 	url.searchParams.set(MCP_OAUTH_CALLBACK_PARAM, '1');
 
@@ -90,11 +84,11 @@ export class McpOAuthProvider implements OAuthClientProvider {
 
 	get clientMetadata(): OAuthClientMetadata {
 		return {
-			client_name: MCP_OAUTH_CLIENT_NAME,
+			client_name: mcpOptions().oauth.clientName,
 			grant_types: ['authorization_code', 'refresh_token'],
 			redirect_uris: [this.redirect],
 			response_types: ['code'],
-			software_version: DEFAULT_CLIENT_VERSION,
+			software_version: mcpOptions().clientInfo.version,
 			// a public client: the browser holds no secret worth the name
 			token_endpoint_auth_method: 'none'
 		};

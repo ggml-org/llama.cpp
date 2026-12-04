@@ -1,4 +1,4 @@
-import { redactValue } from '#lib/utils/redact.ts';
+import { redactValue } from '../src/redact.js';
 import { describe, expect, it } from 'vitest';
 
 describe('redactValue', () => {

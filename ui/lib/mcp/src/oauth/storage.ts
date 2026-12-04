@@ -13,9 +13,7 @@ import type {
 	StoredOAuthClientInformation,
 	StoredOAuthTokens
 } from '@modelcontextprotocol/client';
-import { STORAGE_APP_NAME } from '#lib/constants/index.ts';
-
-export const MCP_OAUTH_LOCALSTORAGE_KEY = `${STORAGE_APP_NAME}.mcpOAuth`;
+import { mcpOptions } from '../config.js';
 
 /** How a sign-in that left for the authorization page comes back. */
 export enum McpOAuthFlowMode {
@@ -47,14 +45,18 @@ export interface McpOAuthRecord {
 
 type McpOAuthRecords = Record<string, McpOAuthRecord>;
 
-// bumped on every write here and in other tabs, so what reads a record stays current
-let version = $state(0);
+// told of every write here and in other tabs, so what reads a record stays current
+const listeners = new Set<() => void>();
+
+function changed(): void {
+	for (const listener of listeners) listener();
+}
 
 function readAll(): McpOAuthRecords {
 	if (typeof localStorage === 'undefined') return {};
 
 	try {
-		const raw = localStorage.getItem(MCP_OAUTH_LOCALSTORAGE_KEY);
+		const raw = localStorage.getItem(mcpOptions().oauth.storageKey);
 		const parsed: unknown = raw ? JSON.parse(raw) : null;
 
 		return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
@@ -71,19 +73,17 @@ function writeAll(records: McpOAuthRecords): void {
 	if (typeof localStorage === 'undefined') return;
 
 	try {
-		localStorage.setItem(MCP_OAUTH_LOCALSTORAGE_KEY, JSON.stringify(records));
+		localStorage.setItem(mcpOptions().oauth.storageKey, JSON.stringify(records));
 	} catch (error) {
 		console.warn('[MCP OAuth] Failed to store the OAuth state:', error);
 	}
 
-	version++;
+	changed();
 }
 
 export const mcpOAuthStorage = {
-	/** All records, by server id. Reactive. */
+	/** All records, by server id. */
 	all(): McpOAuthRecords {
-		void version;
-
 		return readAll();
 	},
 
@@ -98,8 +98,6 @@ export const mcpOAuthStorage = {
 
 	/** The record of a server, or undefined when there is none for this URL and redirect URL. */
 	get(serverId: string, serverUrl: string, redirectUrl: string): McpOAuthRecord | undefined {
-		void version;
-
 		const record = readAll()[serverId];
 
 		if (!record || record.serverUrl !== serverUrl || record.redirectUrl !== redirectUrl) {
@@ -111,7 +109,7 @@ export const mcpOAuthStorage = {
 
 	/** Re-read the stored state, for a change another tab made. */
 	invalidate(): void {
-		version++;
+		changed();
 	},
 
 	remove(serverId: string): void {
@@ -139,5 +137,12 @@ export const mcpOAuthStorage = {
 
 		records[serverId] = change(base);
 		writeAll(records);
+	},
+
+	/** Be told when a record changes, here or in another tab. Returns the unsubscribe. */
+	subscribe(listener: () => void): () => void {
+		listeners.add(listener);
+
+		return () => void listeners.delete(listener);
 	}
 };

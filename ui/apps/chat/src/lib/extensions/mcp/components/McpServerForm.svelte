@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { REDACTED_HEADERS } from '../client';
 	import { mcpStore } from '../stores/index.svelte';
 	import { Input } from '@ggml-org/llama-ui/ui/input';
 	import { Switch } from '@ggml-org/llama-ui/ui/switch';
@@ -66,7 +67,7 @@
 	// carry a Bearer scheme. Anything else (e.g. Basic, raw tokens) stays in the
 	// KV section so the user can still edit those values verbatim.
 	const matchesAuthorizationKey = (key: string): boolean =>
-		HEADERS.REDACTED.has(key.trim().toLowerCase());
+		REDACTED_HEADERS.has(key.trim().toLowerCase());
 
 	const isBearerScheme = (value: string): boolean =>
 		value.trim().toLowerCase().startsWith(HEADERS.BEARER.toLowerCase());

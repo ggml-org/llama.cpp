@@ -6,19 +6,20 @@
 // a refused refresh asks for a sign-in again, and sign-out revokes.
 
 import { createOAuthMcpServer, ISSUER, MCP_URL } from './fixtures/oauth-mcp-server';
-import { CORS_PROXY, CORS_PROXY_ENDPOINT } from '#lib/constants/index.ts';
+import {
+	CORS_PROXY,
+	CORS_PROXY_ENDPOINT,
+	MCP_OAUTH_LOCALSTORAGE_KEY
+} from '#lib/constants/index.ts';
 import { MCPConnectionPhase, MCPTransportType } from '#lib/enums/index.ts';
-import { mcpOAuthFlow } from '#lib/extensions/mcp/oauth/flow.svelte.ts';
 import {
 	McpCredentialsRequiredError,
 	mcpOAuthRedirectUrl,
+	mcpOAuthStorage,
+	MCPService,
 	McpSignInRequiredError
-} from '#lib/extensions/mcp/oauth/provider.ts';
-import {
-	MCP_OAUTH_LOCALSTORAGE_KEY,
-	mcpOAuthStorage
-} from '#lib/extensions/mcp/oauth/storage.svelte.ts';
-import { MCPService } from '#lib/extensions/mcp/services/mcp.service.ts';
+} from '#lib/extensions/mcp/client.ts';
+import { mcpOAuthFlow } from '#lib/extensions/mcp/oauth/flow.svelte.ts';
 import type { MCPConnectionLog, MCPServerConfig } from '#lib/types/index.ts';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 

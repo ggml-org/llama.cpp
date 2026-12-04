@@ -1,4 +1,4 @@
-import { WebSocketClientTransport } from '#lib/extensions/mcp/services/mcp-websocket-transport.ts';
+import { WebSocketClientTransport } from '../src/websocket-transport.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 class FakeWebSocket {

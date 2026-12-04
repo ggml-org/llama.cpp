@@ -19,6 +19,8 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const LLAMA_VOICE_SOURCE = resolve(__dirname, '../../lib/voice/src');
 // Llama Hugging Face has no build step in the repo either: the app compiles it from source
 const LLAMA_HUGGINGFACE_ROOT = resolve(__dirname, '../../lib/huggingface');
+// the MCP client has no build step in the repo either: the app compiles it from source
+const LLAMA_MCP_ROOT = resolve(__dirname, '../../lib/mcp');
 // the harness has no build step in the repo: the app compiles it from source
 const LLAMA_HARNESS_ENTRY = resolve(__dirname, '../../lib/harness/src/index.ts');
 const LLAMA_HARNESS_TRACE_ENTRY = resolve(__dirname, '../../lib/harness/src/trace/index.ts');
@@ -134,6 +136,7 @@ export default defineConfig(({ command, mode }) => {
 					find: /^@ggml-org\/llama-huggingface$/,
 					replacement: resolve(LLAMA_HUGGINGFACE_ROOT, 'src/index.ts')
 				},
+				{ find: /^@ggml-org\/llama-mcp$/, replacement: resolve(LLAMA_MCP_ROOT, 'src/index.ts') },
 				{ find: /^@ggml-org\/llama-harness\/trace$/, replacement: LLAMA_HARNESS_TRACE_ENTRY },
 				{
 					find: /^@ggml-org\/llama-harness$/,
@@ -143,7 +146,9 @@ export default defineConfig(({ command, mode }) => {
 							: LLAMA_HARNESS_ENTRY
 				},
 				{ find: 'katex-fonts', replacement: resolve('node_modules/katex/dist/fonts') }
-			]
+			],
+			// the MCP client's source imports the SDK, which only the app installs
+			dedupe: ['@modelcontextprotocol/client']
 		},
 
 		server: {
@@ -153,6 +158,7 @@ export default defineConfig(({ command, mode }) => {
 					resolve(__dirname, 'tests'),
 					LLAMA_VOICE_SOURCE,
 					LLAMA_HUGGINGFACE_ROOT,
+					LLAMA_MCP_ROOT,
 					resolve(__dirname, '../../lib/harness')
 				]
 			},

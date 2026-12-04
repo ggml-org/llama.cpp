@@ -1,10 +1,11 @@
 // A reconnect loop waits between attempts. Shutting the store down, as
-// switching the MCP extension off does, must end the loop instead of letting
-// it bring a connection back.
+// turning Enable MCP off does, must end the loop instead of letting it bring
+// a connection back.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-vi.mock('#lib/extensions/mcp/services/mcp.service.ts', () => ({
+vi.mock('#lib/extensions/mcp/client.ts', async (importOriginal) => ({
+	...(await importOriginal<typeof import('#lib/extensions/mcp/client.ts')>()),
 	MCPService: {
 		connect: vi.fn(),
 		disconnect: vi.fn(async () => {})
@@ -12,7 +13,7 @@ vi.mock('#lib/extensions/mcp/services/mcp.service.ts', () => ({
 }));
 
 import { MCP_RECONNECT } from '#lib/constants/index.ts';
-import { MCPService } from '#lib/extensions/mcp/services/mcp.service.ts';
+import { MCPService } from '#lib/extensions/mcp/client.ts';
 import { mcpStore } from '#lib/extensions/mcp/stores/index.svelte.ts';
 import type { MCPConnection, MCPServerConfig } from '#lib/types/index.ts';
 

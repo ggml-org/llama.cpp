@@ -1,48 +1,37 @@
 import type { MimeTypeUnion } from './common';
 import type {
-	CallToolResult,
-	Client,
-	ClientCapabilities as SDKClientCapabilities,
-	GetPromptResult,
-	Implementation as SDKImplementation,
-	McpSubscription,
-	Prompt,
-	PromptMessage,
-	ServerCapabilities as SDKServerCapabilities,
-	Tool,
-	Transport
-} from '@modelcontextprotocol/client';
+	ClientCapabilities,
+	Implementation,
+	MCPConnectionLog,
+	MCPServerConfig,
+	MCPServerInfo
+} from '@ggml-org/llama-mcp';
 import type { ColorMode } from '#lib/enums/index.ts';
-import type { HealthCheckStatus, MCPConnectionPhase, MCPLogLevel } from '#lib/enums/mcp.enums.ts';
+import type {
+	HealthCheckStatus,
+	MCPConnectionPhase,
+	MCPTransportType
+} from '#lib/enums/mcp.enums.ts';
 import type { ServerToolType } from '#lib/enums/tools.enums.ts';
 
-export type { Tool, CallToolResult, Prompt, GetPromptResult, PromptMessage };
-export type ClientCapabilities = SDKClientCapabilities;
-export type ServerCapabilities = SDKServerCapabilities;
-export type Implementation = SDKImplementation;
-
-/**
- * Log entry for connection events
- */
-export interface MCPConnectionLog {
-	timestamp: Date;
-	phase: MCPConnectionPhase;
-	message: string;
-	details?: unknown;
-	level: MCPLogLevel;
-}
-
-/**
- * Server information returned after initialization
- */
-export interface MCPServerInfo {
-	name: string;
-	version: string;
-	title?: string;
-	description?: string;
-	websiteUrl?: string;
-	icons?: MCPResourceIcon[];
-}
+// the MCP client's own types, in the package
+export type {
+	CallToolResult,
+	ClientCapabilities,
+	GetPromptResult,
+	Implementation,
+	MCPConnection,
+	MCPConnectionLog,
+	MCPPhaseCallback,
+	MCPServerConfig,
+	MCPServerInfo,
+	Prompt,
+	PromptMessage,
+	ServerCapabilities,
+	Tool,
+	ToolCallParams,
+	ToolExecutionResult
+} from '@ggml-org/llama-mcp';
 
 /**
  * Detailed capabilities information
@@ -89,44 +78,6 @@ export interface MCPPromptInfo {
 }
 
 /**
- * Callback for connection phase changes
- */
-export type MCPPhaseCallback = (
-	phase: MCPConnectionPhase,
-	log: MCPConnectionLog,
-	details?: {
-		transportType?: MCPTransportType;
-		serverInfo?: MCPServerInfo;
-		serverCapabilities?: ServerCapabilities;
-		clientCapabilities?: ClientCapabilities;
-		protocolVersion?: string;
-		instructions?: string;
-	}
-) => void;
-
-/**
- * Represents an active MCP server connection.
- * Returned by MCPService.connect() and used for subsequent operations.
- */
-export interface MCPConnection {
-	client: Client;
-	transport: Transport;
-	tools: Tool[];
-	serverName: string;
-	transportType: MCPTransportType;
-	serverInfo?: MCPServerInfo;
-	serverCapabilities?: ServerCapabilities;
-	clientCapabilities?: ClientCapabilities;
-	protocolVersion?: string;
-	instructions?: string;
-	connectionTimeMs: number;
-	/** Configured timeout for individual requests (tool calls, etc.) in milliseconds */
-	requestTimeoutMs: number;
-	/** Open resource update streams by URI, stateless protocol only */
-	resourceSubscriptions?: Map<string, McpSubscription>;
-}
-
-/**
  * Extended health check state with detailed connection info
  */
 export type HealthCheckState =
@@ -164,18 +115,6 @@ export interface HealthCheckParams {
 	headers?: string;
 	useProxy?: boolean;
 }
-
-export type MCPServerConfig = {
-	transport?: MCPTransportType;
-	url: string;
-	protocols?: string | string[];
-	headers?: Record<string, string>;
-	credentials?: RequestCredentials;
-	handshakeTimeoutMs?: number;
-	requestTimeoutMs?: number;
-	capabilities?: ClientCapabilities;
-	useProxy?: boolean;
-};
 
 export type MCPClientConfig = {
 	servers: Record<string, MCPServerConfig>;
@@ -246,16 +185,6 @@ export interface ServerStatus {
 	isConnected: boolean;
 	toolCount: number;
 	error?: string;
-}
-
-export interface ToolCallParams {
-	name: string;
-	arguments: Record<string, unknown>;
-}
-
-export interface ToolExecutionResult {
-	content: string;
-	isError: boolean;
 }
 
 export interface ServerToolInfo {

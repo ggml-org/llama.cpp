@@ -8,7 +8,7 @@
  */
 
 // API utilities
-export { getAuthHeaders, getJsonHeaders, sanitizeHeaders } from './api-headers';
+export { getAuthHeaders, getJsonHeaders } from './api-headers';
 export { ApiError, apiDelete, apiFetch, apiFetchWithParams, apiPost } from './api-fetch';
 export { withBase } from './base-path';
 export { getServerBase, loadServerConfig, serverUrl, setServerBase } from './server-config';
@@ -69,7 +69,7 @@ export {
 export { revealSetting, searchSettingsSections, SETTING_ROW_ATTRIBUTE } from './settings-search';
 
 // CORS Proxy
-export { buildProxiedIconUrl, buildProxiedUrl, buildProxiedHeaders } from './cors-proxy';
+export { buildProxiedIconUrl, buildProxiedUrl } from './cors-proxy';
 
 // URL utilities
 export { extractRootDomain, sanitizeExternalUrl, canonicalizeServerUrl } from './url';
@@ -348,20 +348,6 @@ export {
 
 // Cache utilities
 export { TTLCache } from './cache-ttl';
-
-// Redaction utilities
-export { redactValue } from './redact';
-
-// Request inspection utilities
-export {
-	getRequestUrl,
-	getRequestMethod,
-	getRequestBody,
-	summarizeRequestBody,
-	formatDiagnosticErrorMessage,
-	extractJsonRpcMethods,
-	type RequestBodySummary
-} from './request-helpers';
 
 // Abort signal utilities
 export {

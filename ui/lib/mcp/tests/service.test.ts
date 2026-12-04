@@ -1,8 +1,14 @@
 import { Client, SdkErrorCode, SdkHttpError } from '@modelcontextprotocol/client';
-import { CORS_PROXY } from '#lib/constants/index.ts';
-import { MCPConnectionPhase, MCPTransportType } from '#lib/enums/index.ts';
-import { MCPService } from '#lib/extensions/mcp/services/mcp.service.ts';
-import type { MCPConnection, MCPConnectionLog, MCPServerConfig } from '#lib/types/index.ts';
+import {
+	configureMcp,
+	type MCPConnection,
+	type MCPConnectionLog,
+	MCPConnectionPhase,
+	type MCPServerConfig,
+	MCPService,
+	MCPTransportType
+} from '../src/index.js';
+import { TEST_PROXY } from './helpers.js';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
 type DiagnosticFetchFactory = (
@@ -25,8 +31,11 @@ const createDiagnosticFetch = (
 	).createDiagnosticFetch('test-server', config, baseInit, new URL(config.url), useProxy, onLog);
 
 describe('MCPService', () => {
-	// connect() loads the SDK on demand; tests that skip connect() need it loaded too
-	beforeAll(() => MCPService.loadSdk());
+	beforeAll(async () => {
+		configureMcp({ proxy: TEST_PROXY });
+		// connect() loads the SDK on demand; tests that skip connect() need it loaded too
+		await MCPService.loadSdk();
+	});
 
 	afterEach(() => {
 		vi.restoreAllMocks();
@@ -99,9 +108,9 @@ describe('MCPService', () => {
 
 	it('wraps dynamic request headers when using the CORS proxy', async () => {
 		const logs: MCPConnectionLog[] = [];
-		const proxiedAuthToken = `${CORS_PROXY.HEADER_PREFIX}x-auth-token`;
-		const proxiedContentType = `${CORS_PROXY.HEADER_PREFIX}content-type`;
-		const proxiedSessionId = `${CORS_PROXY.HEADER_PREFIX}mcp-session-id`;
+		const proxiedAuthToken = `${TEST_PROXY.headerPrefix}x-auth-token`;
+		const proxiedContentType = `${TEST_PROXY.headerPrefix}content-type`;
+		const proxiedSessionId = `${TEST_PROXY.headerPrefix}mcp-session-id`;
 		const response = new Response('{}', {
 			headers: { 'content-type': 'application/json' },
 			status: 200

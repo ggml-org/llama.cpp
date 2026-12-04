@@ -1,18 +1,19 @@
+import { MCP_CLIENT_DEFAULTS } from '@ggml-org/llama-mcp';
 import Globe from '@lucide/svelte/icons/globe';
 import Radio from '@lucide/svelte/icons/radio';
 import Zap from '@lucide/svelte/icons/zap';
 import { MimeTypeImage } from '#lib/enums/files.enums.ts';
 import { MCPTransportType } from '#lib/enums/index.ts';
-import type { ClientCapabilities, Implementation } from '#lib/types/index.ts';
+import type { Implementation } from '#lib/types/index.ts';
 import type { Component } from 'svelte';
+
+export { MCP_RECONNECT } from '@ggml-org/llama-mcp';
 
 export const DEFAULT_CLIENT_VERSION = '1.0.0';
 const MCP_CLIENT_NAME = 'llama-ui-mcp';
 
-export const DEFAULT_IMAGE_MIME_TYPE = MimeTypeImage.PNG;
-
-/** MIME types considered safe for rendering MCP server icons */
-export const MCP_ALLOWED_ICON_MIME_TYPES = new Set([
+/** MIME types considered safe for rendering MCP server icons; a server may send any string */
+export const MCP_ALLOWED_ICON_MIME_TYPES = new Set<string>([
 	MimeTypeImage.PNG,
 	MimeTypeImage.JPEG,
 	MimeTypeImage.JPG,
@@ -22,23 +23,15 @@ export const MCP_ALLOWED_ICON_MIME_TYPES = new Set([
 	MimeTypeImage.ICO_MICROSOFT
 ]);
 
+/** The name the app registers under for an MCP sign-in, shown on the authorization page. */
+export const MCP_OAUTH_CLIENT_NAME = 'Llama Chat';
+
 export const DEFAULT_MCP_CONFIG = {
-	capabilities: { tools: { listChanged: true } } as ClientCapabilities,
-	clientInfo: { name: MCP_CLIENT_NAME, version: DEFAULT_CLIENT_VERSION } as Implementation,
-	connectionTimeoutMs: 10_000, // 10 seconds for connection establishment
-	requestTimeoutSeconds: 300 // 5 minutes for long-running tools
+	...MCP_CLIENT_DEFAULTS,
+	clientInfo: { name: MCP_CLIENT_NAME, version: DEFAULT_CLIENT_VERSION } as Implementation
 } as const;
 
 export const MCP_SERVER_ID_PREFIX = 'LlamaUI-MCP-Server';
-
-/** Backoff policy for reconnecting to a dropped MCP server. */
-export const MCP_RECONNECT = {
-	/** Per-attempt timeout for a single reconnection attempt before giving up and backing off. */
-	ATTEMPT_TIMEOUT_MS: 15_000,
-	BACKOFF_MULTIPLIER: 2,
-	INITIAL_DELAY: 1000,
-	MAX_DELAY: 30000
-};
 
 /** Maximum number of MCP server avatars to display in the chat form */
 export const MAX_DISPLAYED_MCP_AVATARS = 4;

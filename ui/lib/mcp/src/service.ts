@@ -6,12 +6,52 @@
  * formatting. No reactive state; consumed by mcpStore and its managers.
  */
 
-import { mcpOAuthFlow } from '../oauth/flow.svelte';
+import { mcpOptions, mcpProxy, notifySignInRequired } from './config.js';
+import {
+	AUTHORIZATION_HEADER,
+	DEFAULT_IMAGE_MIME_TYPE,
+	MCP_CLIENT_DEFAULTS,
+	MCP_RECONNECT,
+	PARTIAL_REDACT_HEADERS
+} from './constants.js';
+import {
+	MCPConnectionPhase,
+	MCPContentType,
+	MCPLogLevel,
+	MCPRefType,
+	MCPTransportType
+} from './enums.js';
+import { sanitizeHeaders } from './headers.js';
 import {
 	McpCredentialsRequiredError,
 	McpOAuthProvider,
 	McpSignInRequiredError
-} from '../oauth/provider';
+} from './oauth/provider.js';
+import {
+	extractJsonRpcMethods,
+	formatDiagnosticErrorMessage,
+	getRequestBody,
+	getRequestMethod,
+	getRequestUrl,
+	type RequestBodySummary,
+	summarizeRequestBody
+} from './request-helpers.js';
+import type {
+	ClientCapabilities,
+	Implementation,
+	MCPConnection,
+	MCPConnectionLog,
+	MCPIcon,
+	MCPPhaseCallback,
+	MCPResourceEntry,
+	MCPResourceRead,
+	MCPResourceTemplateEntry,
+	MCPServerConfig,
+	MCPServerInfo,
+	ToolCallParams,
+	ToolExecutionResult
+} from './types.js';
+import { createBase64DataUrl, isAbortError, throwIfAborted } from './util.js';
 import type {
 	Client,
 	GetPromptResult,
@@ -21,57 +61,8 @@ import type {
 	Tool,
 	Transport
 } from '@modelcontextprotocol/client';
-import {
-	CORS_PROXY,
-	CORS_PROXY_ENDPOINT,
-	DEFAULT_CLIENT_VERSION,
-	DEFAULT_IMAGE_MIME_TYPE,
-	DEFAULT_MCP_CONFIG,
-	HEADERS,
-	MCP_RECONNECT,
-	NEWLINE
-} from '#lib/constants/index.ts';
-import {
-	MCPConnectionPhase,
-	MCPContentType,
-	MCPLogLevel,
-	MCPRefType,
-	MCPTransportType
-} from '#lib/enums/index.ts';
-import type {
-	ClientCapabilities,
-	Implementation,
-	MCPConnection,
-	MCPConnectionLog,
-	MCPPhaseCallback,
-	MCPReadResourceResult,
-	MCPResource,
-	MCPResourceContent,
-	MCPResourceIcon,
-	MCPResourceTemplate,
-	MCPServerConfig,
-	MCPServerInfo,
-	ToolCallParams,
-	ToolExecutionResult
-} from '#lib/types/index.ts';
-import {
-	buildProxiedHeaders,
-	buildProxiedUrl,
-	createBase64DataUrl,
-	extractJsonRpcMethods,
-	formatDiagnosticErrorMessage,
-	getAuthHeaders,
-	getRequestBody,
-	getRequestMethod,
-	getRequestUrl,
-	isAbortError,
-	type RequestBodySummary,
-	sanitizeHeaders,
-	summarizeRequestBody,
-	throwIfAborted
-} from '#lib/utils/index.ts';
 
-type McpSdk = typeof import('./mcp-sdk');
+type McpSdk = typeof import('./sdk.js');
 
 // the SDK's runtime, set once loadSdk() resolved: a connection exists only after that
 let sdk: McpSdk | undefined;
@@ -217,8 +208,8 @@ export class MCPService {
 		listChangedHandlers?: ListChangedHandlers
 	): Promise<MCPConnection> {
 		const startTime = performance.now();
-		const effectiveClientInfo = clientInfo ?? DEFAULT_MCP_CONFIG.clientInfo;
-		const effectiveCapabilities = capabilities ?? DEFAULT_MCP_CONFIG.capabilities;
+		const effectiveClientInfo = clientInfo ?? mcpOptions().clientInfo;
+		const effectiveCapabilities = capabilities ?? MCP_CLIENT_DEFAULTS.capabilities;
 
 		// Phase: Creating transport
 		onPhase?.(
@@ -229,7 +220,7 @@ export class MCPService {
 			)
 		);
 
-		if (import.meta.env.DEV && import.meta.env.VITE_DEBUG) {
+		if (mcpOptions().debug) {
 			console.log(`[MCPService][${serverName}] Creating transport...`);
 		}
 
@@ -274,11 +265,11 @@ export class MCPService {
 		// SSE and WebSocket servers are session-only, a probe there can only fail the connection.
 		const negotiatesProtocol = transportType === MCPTransportType.STREAMABLE_HTTP;
 		const handshakeTimeoutMs =
-			serverConfig.handshakeTimeoutMs ?? DEFAULT_MCP_CONFIG.connectionTimeoutMs;
+			serverConfig.handshakeTimeoutMs ?? MCP_CLIENT_DEFAULTS.connectionTimeoutMs;
 		const client = new Client(
 			{
 				name: effectiveClientInfo.name,
-				version: effectiveClientInfo.version ?? DEFAULT_CLIENT_VERSION
+				version: effectiveClientInfo.version ?? MCP_CLIENT_DEFAULTS.clientInfo.version
 			},
 			{
 				capabilities: effectiveCapabilities,
@@ -400,7 +391,7 @@ export class MCPService {
 
 			if (authProvider?.signInRequired) {
 				stopPhaseLogging();
-				mcpOAuthFlow.markSignInRequired(serverName);
+				notifySignInRequired(serverName, true);
 				onPhase?.(
 					MCPConnectionPhase.ERROR,
 					this.createLog(MCPConnectionPhase.ERROR, 'Sign in to use this server', MCPLogLevel.WARN)
@@ -415,7 +406,7 @@ export class MCPService {
 				: error;
 			const url =
 				(serverConfig.useProxy ?? false)
-					? buildProxiedUrl(serverConfig.url)
+					? mcpProxy().url(serverConfig.url)
 					: new URL(serverConfig.url);
 
 			onPhase?.(
@@ -435,7 +426,7 @@ export class MCPService {
 							headers: sanitizeHeaders(
 								serverConfig.headers,
 								Object.keys(serverConfig.headers ?? {}),
-								HEADERS.PARTIAL_REDACT
+								PARTIAL_REDACT_HEADERS
 							),
 							serverName,
 							transportType,
@@ -450,7 +441,7 @@ export class MCPService {
 			throw failure;
 		}
 
-		mcpOAuthFlow.clearSignInRequired(serverName);
+		notifySignInRequired(serverName, false);
 
 		const serverVersion = client.getServerVersion();
 		const serverCapabilities = client.getServerCapabilities();
@@ -494,7 +485,7 @@ export class MCPService {
 			this.createLog(MCPConnectionPhase.LISTING_TOOLS, 'Listing available tools...')
 		);
 
-		if (import.meta.env.DEV && import.meta.env.VITE_DEBUG) {
+		if (mcpOptions().debug) {
 			console.log(`[MCPService][${serverName}] Connected, listing tools...`);
 		}
 
@@ -502,7 +493,7 @@ export class MCPService {
 			client,
 			connectionTimeMs: 0,
 			requestTimeoutMs:
-				serverConfig.requestTimeoutMs ?? DEFAULT_MCP_CONFIG.requestTimeoutSeconds * 1000,
+				serverConfig.requestTimeoutMs ?? MCP_CLIENT_DEFAULTS.requestTimeoutSeconds * 1000,
 			serverName,
 			tools: [],
 			transport,
@@ -519,7 +510,7 @@ export class MCPService {
 			)
 		);
 
-		if (import.meta.env.DEV && import.meta.env.VITE_DEBUG) {
+		if (mcpOptions().debug) {
 			console.log(
 				`[MCPService][${serverName}] Initialization complete with ${tools.length} tools in ${connectionTimeMs}ms`
 			);
@@ -532,7 +523,7 @@ export class MCPService {
 			instructions,
 			protocolVersion,
 			requestTimeoutMs:
-				serverConfig.requestTimeoutMs ?? DEFAULT_MCP_CONFIG.requestTimeoutSeconds * 1000,
+				serverConfig.requestTimeoutMs ?? MCP_CLIENT_DEFAULTS.requestTimeoutSeconds * 1000,
 			serverCapabilities,
 			serverInfo,
 			serverName,
@@ -558,7 +549,7 @@ export class MCPService {
 		}
 
 		const hasOwnAuthorization = Object.keys(config.headers ?? {}).some(
-			(key) => key.trim().toLowerCase() === HEADERS.AUTHORIZATION.toLowerCase()
+			(key) => key.trim().toLowerCase() === AUTHORIZATION_HEADER.toLowerCase()
 		);
 
 		if (hasOwnAuthorization) return undefined;
@@ -574,7 +565,7 @@ export class MCPService {
 	/**
 	 * Create transport based on server configuration.
 	 * Supports WebSocket, StreamableHTTP (modern), and SSE (legacy) transports.
-	 * When `useProxy` is enabled, routes HTTP requests through llama-server's CORS proxy.
+	 * When `useProxy` is enabled, routes HTTP requests through the configured CORS proxy.
 	 *
 	 * **Fallback Order:**
 	 * 1. WebSocket — if explicitly configured (no CORS proxy support)
@@ -605,12 +596,12 @@ export class MCPService {
 		const requestInit: RequestInit = {};
 
 		if (config.headers) {
-			requestInit.headers = config.useProxy ? buildProxiedHeaders(config.headers) : config.headers;
+			requestInit.headers = useProxy ? this.proxiedHeaders(config.headers) : config.headers;
 		}
 
 		if (useProxy) {
 			requestInit.headers = {
-				...getAuthHeaders(),
+				...mcpProxy().headers(),
 				...(requestInit.headers as Record<string, string>)
 			};
 		}
@@ -628,7 +619,7 @@ export class MCPService {
 
 			const url = new URL(config.url);
 
-			if (import.meta.env.DEV && import.meta.env.VITE_DEBUG) {
+			if (mcpOptions().debug) {
 				console.log(`[MCPService] Creating WebSocket transport for ${url.href}`);
 			}
 
@@ -651,7 +642,7 @@ export class MCPService {
 				onLog
 			);
 
-			if (import.meta.env.DEV && import.meta.env.VITE_DEBUG) {
+			if (mcpOptions().debug) {
 				console.log(`[MCPService] Creating SSE transport for ${url.href}`);
 			}
 
@@ -678,12 +669,12 @@ export class MCPService {
 			onLog
 		);
 
-		if (useProxy && import.meta.env.DEV && import.meta.env.VITE_DEBUG) {
+		if (useProxy && mcpOptions().debug) {
 			console.log(`[MCPService] Using CORS proxy for ${config.url}`);
 		}
 
 		try {
-			if (import.meta.env.DEV && import.meta.env.VITE_DEBUG) {
+			if (mcpOptions().debug) {
 				console.log(`[MCPService] Creating StreamableHTTP transport for ${url.href}`);
 			}
 
@@ -728,7 +719,7 @@ export class MCPService {
 	 * @param connection - The active MCP connection to close
 	 */
 	static async disconnect(connection: MCPConnection): Promise<void> {
-		if (import.meta.env.DEV && import.meta.env.VITE_DEBUG) {
+		if (mcpOptions().debug) {
 			console.log(`[MCPService][${connection.serverName}] Disconnecting...`);
 		}
 
@@ -806,7 +797,7 @@ export class MCPService {
 	 * @param connection - The MCP connection to use
 	 * @returns Array of all available resources
 	 */
-	static async listAllResources(connection: MCPConnection): Promise<MCPResource[]> {
+	static async listAllResources(connection: MCPConnection): Promise<MCPResourceEntry[]> {
 		return this.paginate(
 			connection,
 			(cursor) => this.listResources(connection, cursor),
@@ -819,7 +810,7 @@ export class MCPService {
 	 * @param connection - The MCP connection to use
 	 * @returns Array of all available resource templates
 	 */
-	static async listAllResourceTemplates(connection: MCPConnection): Promise<MCPResourceTemplate[]> {
+	static async listAllResourceTemplates(connection: MCPConnection): Promise<MCPResourceTemplateEntry[]> {
 		return this.paginate(
 			connection,
 			(cursor) => this.listResourceTemplates(connection, cursor),
@@ -860,7 +851,7 @@ export class MCPService {
 	static async listResources(
 		connection: MCPConnection,
 		cursor?: string
-	): Promise<{ resources: MCPResource[]; nextCursor?: string }> {
+	): Promise<{ resources: MCPResourceEntry[]; nextCursor?: string }> {
 		try {
 			const result = await connection.client.listResources(
 				cursor ? { cursor } : undefined,
@@ -869,7 +860,7 @@ export class MCPService {
 
 			return {
 				nextCursor: result.nextCursor,
-				resources: (result.resources ?? []) as MCPResource[]
+				resources: (result.resources ?? []) as MCPResourceEntry[]
 			};
 		} catch (error) {
 			if (this.isSessionExpiredError(error, connection)) {
@@ -891,7 +882,7 @@ export class MCPService {
 	static async listResourceTemplates(
 		connection: MCPConnection,
 		cursor?: string
-	): Promise<{ resourceTemplates: MCPResourceTemplate[]; nextCursor?: string }> {
+	): Promise<{ resourceTemplates: MCPResourceTemplateEntry[]; nextCursor?: string }> {
 		try {
 			const result = await connection.client.listResourceTemplates(
 				cursor ? { cursor } : undefined,
@@ -900,7 +891,7 @@ export class MCPService {
 
 			return {
 				nextCursor: result.nextCursor,
-				resourceTemplates: (result.resourceTemplates ?? []) as MCPResourceTemplate[]
+				resourceTemplates: (result.resourceTemplates ?? []) as MCPResourceTemplateEntry[]
 			};
 		} catch (error) {
 			if (this.isSessionExpiredError(error, connection)) {
@@ -947,7 +938,7 @@ export class MCPService {
 	 * @returns The SDK's runtime classes and the WebSocket transport
 	 */
 	static loadSdk(): Promise<McpSdk> {
-		sdkLoading ??= import('./mcp-sdk').then(
+		sdkLoading ??= import('./sdk.js').then(
 			(module) => (sdk = module),
 			(error) => {
 				// a failed chunk download may succeed on the next connect
@@ -979,12 +970,12 @@ export class MCPService {
 
 		if (
 			requestUrl.origin === window.location.origin &&
-			requestUrl.pathname.includes(CORS_PROXY_ENDPOINT)
+			requestUrl.pathname.includes(mcpProxy().path)
 		) {
 			return null;
 		}
 
-		const proxied = buildProxiedUrl(requestUrl.href);
+		const proxied = mcpProxy().url(requestUrl.href);
 
 		return typeof input === 'string' ? proxied.href : proxied;
 	}
@@ -998,13 +989,13 @@ export class MCPService {
 	static async readResource(
 		connection: MCPConnection,
 		uri: string
-	): Promise<MCPReadResourceResult> {
+	): Promise<MCPResourceRead> {
 		try {
 			const result = await connection.client.readResource({ uri });
 
 			return {
 				_meta: result._meta,
-				contents: (result.contents ?? []) as MCPResourceContent[]
+				contents: (result.contents ?? []) as MCPResourceRead['contents']
 			};
 		} catch (error) {
 			console.error(`[MCPService][${connection.serverName}] Failed to read resource:`, error);
@@ -1075,7 +1066,7 @@ export class MCPService {
 				await connection.client.unsubscribeResource({ uri });
 			}
 
-			if (import.meta.env.DEV && import.meta.env.VITE_DEBUG) {
+			if (mcpOptions().debug) {
 				console.log(`[MCPService][${connection.serverName}] Unsubscribed from resource: ${uri}`);
 			}
 		} catch (error) {
@@ -1088,6 +1079,15 @@ export class MCPService {
 		}
 	}
 
+	/** Headers wrapped for the proxy, which forwards only the ones under its prefix. */
+	private static proxiedHeaders(headers: Record<string, string>): Record<string, string> {
+		const { headerPrefix } = mcpProxy();
+
+		return Object.fromEntries(
+			Object.entries(headers).map(([key, value]) => [`${headerPrefix}${key}`, value])
+		);
+	}
+
 	private static addRequestHeaders(
 		requestHeaders: Headers,
 		headers: HeadersInit,
@@ -1095,8 +1095,8 @@ export class MCPService {
 	) {
 		for (const [key, value] of new Headers(headers).entries()) {
 			const proxiedKey =
-				useProxy && !key.toLowerCase().startsWith(CORS_PROXY.HEADER_PREFIX)
-					? `${CORS_PROXY.HEADER_PREFIX}${key}`
+				useProxy && !key.toLowerCase().startsWith(mcpProxy().headerPrefix)
+					? `${mcpProxy().headerPrefix}${key}`
 					: key;
 
 			requestHeaders.set(proxiedKey, value);
@@ -1170,7 +1170,9 @@ export class MCPService {
 					)
 				);
 
-				if (method === 'DELETE' && url.includes(CORS_PROXY_ENDPOINT)) {
+				const proxyPath = useProxy ? mcpProxy().path : undefined;
+
+				if (method === 'DELETE' && proxyPath && url.includes(proxyPath)) {
 					const response = new Response(null, { status: 200, statusText: 'OK' });
 
 					logIfEnabled(
@@ -1210,7 +1212,7 @@ export class MCPService {
 							{
 								response: {
 									durationMs,
-									headers: sanitizeHeaders(response.headers, undefined, HEADERS.PARTIAL_REDACT),
+									headers: sanitizeHeaders(response.headers, undefined, PARTIAL_REDACT_HEADERS),
 									status: response.status,
 									statusText: response.statusText,
 									url
@@ -1256,7 +1258,7 @@ export class MCPService {
 		const details: DiagnosticRequestDetails = {
 			body: summarizeRequestBody(body),
 			credentials: init?.credentials ?? baseInit.credentials,
-			headers: sanitizeHeaders(requestHeaders, extraRedactedHeaders, HEADERS.PARTIAL_REDACT),
+			headers: sanitizeHeaders(requestHeaders, extraRedactedHeaders, PARTIAL_REDACT_HEADERS),
 			method: getRequestMethod(input, init, baseInit).toUpperCase(),
 			mode: init?.mode ?? baseInit.mode,
 			url: getRequestUrl(input)
@@ -1308,7 +1310,7 @@ export class MCPService {
 
 		return {
 			description: impl.description,
-			icons: (impl.icons as MCPResourceIcon[] | undefined)?.map((icon) => ({
+			icons: (impl.icons as MCPIcon[] | undefined)?.map((icon) => ({
 				mimeType: icon.mimeType,
 				sizes: icon.sizes,
 				src: icon.src,
@@ -1362,7 +1364,7 @@ export class MCPService {
 		const formatted = content
 			.map((item) => this.formatSingleContent(item))
 			.filter(Boolean)
-			.join(NEWLINE);
+			.join('\n');
 
 		if (formatted !== '') {
 			return formatted;

@@ -4,10 +4,15 @@ import {
 	type ServerOptions,
 	WebStandardStreamableHTTPServerTransport
 } from '@modelcontextprotocol/server';
-import { MCP_RECONNECT } from '#lib/constants/index.ts';
-import { MCPConnectionPhase, MCPLogLevel, MCPTransportType } from '#lib/enums/index.ts';
-import { MCPService } from '#lib/extensions/mcp/services/mcp.service.ts';
-import type { MCPConnectionLog, MCPServerConfig } from '#lib/types/index.ts';
+import {
+	MCP_RECONNECT,
+	type MCPConnectionLog,
+	MCPConnectionPhase,
+	MCPLogLevel,
+	type MCPServerConfig,
+	MCPService,
+	MCPTransportType
+} from '../src/index.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 const RESOURCE_URI = 'config://app';

@@ -2,7 +2,7 @@
  * WebSocket client transport for MCP
  *
  * MCP SDK v2 has no WebSocket transport, it is not a spec transport.
- * This is the v1 transport, kept so WebSocket servers still work. Consumed by mcp.service.
+ * This is the v1 transport, kept so WebSocket servers still work. Consumed by service.ts.
  */
 
 import {
