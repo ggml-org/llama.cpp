@@ -52,6 +52,7 @@ static double nmse(const std::vector<float> & a, const std::vector<float> & b) {
 struct tensor_data_params {
     size_t seed;
     float  stdev;
+    bool   pos_invariant; // remove the dependency on the absolute position where weights allow it
 };
 
 // fills the values of one tensor, the name carries whatever the property needs
@@ -131,8 +132,18 @@ static void fill_exp_probs_b(std::vector<float> & dst, const char *, const tenso
     }
 }
 
+// SSMax scales Q by s * log(pos + 1) + b, a zero slope keeps it constant
+static void fill_ssmax_s(std::vector<float> & dst, const char * name, const tensor_data_params & params) {
+    if (params.pos_invariant) {
+        std::fill(dst.begin(), dst.end(), 0.0f);
+    } else {
+        fill_normal(dst, name, params);
+    }
+}
+
 // a tensor whose values hold a property of their own, matched on a substring of its name, first match wins
 static const struct { const char * match; tensor_filler fill; } TENSOR_FILLERS[] = {
+    { "ssmax.weight", fill_ssmax_s      },
     { "ssm_a",        fill_ssm_a        },
     { "_resid_",      fill_resid_gate   },
     { "exp_probs_b",  fill_exp_probs_b  },
@@ -515,7 +526,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, pattern);
     } else if (arch == LLM_ARCH_COHERE2MOE || arch == LLM_ARCH_MIMO2 || arch == LLM_ARCH_STEP35 || arch == LLM_ARCH_SPARK2_5 ||
             arch == LLM_ARCH_MUSE_GLIMMER || arch == LLM_ARCH_MUSE_SPARK || arch == LLM_ARCH_GRANITE_SWA || arch == LLM_ARCH_DOTS3NOTE ||
-            arch == LLM_ARCH_KOLIBRI1 || arch == LLM_ARCH_MAPLE || arch == LLM_ARCH_FLINT || arch == LLM_ARCH_BEAM || arch == LLM_ARCH_RICURSIVE || arch == LLM_ARCH_DOMYN_EDGE ||
+            arch == LLM_ARCH_KOLIBRI1 || arch == LLM_ARCH_MAPLE || arch == LLM_ARCH_FLINT || arch == LLM_ARCH_BEAM || arch == LLM_ARCH_ERGO || arch == LLM_ARCH_RICURSIVE || arch == LLM_ARCH_DOMYN_EDGE ||
             arch == LLM_ARCH_HY_V4_FLASH) {
         std::vector<uint32_t> pattern;
         pattern.reserve(n_layer);
@@ -880,6 +891,11 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         ms.add_kv(LLM_KV_EXPERT_WEIGHTS_NORM,     true);
     }
 
+    if (arch == LLM_ARCH_ERGO) {
+        ms.add_kv(LLM_KV_EXPERT_WEIGHTS_SCALE, 2.5f);
+        ms.add_kv(LLM_KV_EXPERT_WEIGHTS_NORM,  true);
+    }
+
     if (arch == LLM_ARCH_MAION_CODER) {
         ms.add_kv(LLM_KV_MOE_LATENT_SIZE, n_embd / 2);
         ms.add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, std::vector<uint32_t>{n_ff, n_ff / 2, n_ff, n_ff});
@@ -964,7 +980,8 @@ static llama_model_ptr get_model(
         struct gguf_context * gguf_ctx, FILE * file, const size_t seed, const float stdev,
         const std::vector<ggml_backend_dev_t> & devs,
         const llama_split_mode split_mode = LLAMA_SPLIT_MODE_LAYER,
-        const llama_model_tensor_buft_override * tensor_buft_overrides = nullptr, bool no_alloc = false) {
+        const llama_model_tensor_buft_override * tensor_buft_overrides = nullptr,
+        bool pos_invariant = false, bool no_alloc = false) {
     GGML_ASSERT((gguf_ctx == nullptr) != (file == nullptr));
     llama_model_params model_params = llama_model_default_params();
     model_params.progress_callback = silent_model_load_progress;
@@ -984,7 +1001,7 @@ static llama_model_ptr get_model(
         model_params.tensor_split = split.data();
     }
 
-    tensor_data_params tensor_params = { seed, stdev };
+    tensor_data_params tensor_params = { seed, stdev, pos_invariant };
     llama_model_ptr model(gguf_ctx != nullptr ?
         llama_model_init_from_user(gguf_ctx, set_tensor_data, &tensor_params, model_params) :
         llama_model_load_from_file_ptr(file, model_params));
@@ -1000,7 +1017,7 @@ static std::pair<llama_model_ptr, llama_context_ptr> get_model_and_ctx(
         const llama_split_mode split_mode = LLAMA_SPLIT_MODE_LAYER, bool encode = false,
         const llama_model_tensor_buft_override * tensor_buft_overrides = nullptr, const size_t moe_cache_size = 0,
         const float cpu_share = 0.0f, bool no_alloc = false) {
-    llama_model_ptr model = get_model(gguf_ctx, file, seed, stdev, devs, split_mode, tensor_buft_overrides, no_alloc);
+    llama_model_ptr model = get_model(gguf_ctx, file, seed, stdev, devs, split_mode, tensor_buft_overrides, false, no_alloc);
 
     llama_context_params ctx_params = llama_context_default_params();
     ctx_params.n_ctx = 0;
@@ -1206,6 +1223,7 @@ static bool moe_mandatory(const llm_arch arch) {
         case LLM_ARCH_QWEN3MOE:
         case LLM_ARCH_QWEN3NEXT:
         case LLM_ARCH_QWEN3VLMOE:
+        case LLM_ARCH_CLEF_OMNI:
         case LLM_ARCH_QWEN35MOE:
         case LLM_ARCH_CLOVER_MOE:
         case LLM_ARCH_QWEN4EXP:
@@ -1264,6 +1282,7 @@ static bool moe_mandatory(const llm_arch arch) {
         case LLM_ARCH_ZONOS3:
         case LLM_ARCH_INKLING2:
         case LLM_ARCH_INKLING2_LOOP:
+        case LLM_ARCH_ERGO:
             return true;
         default:
             return false;
@@ -1319,7 +1338,7 @@ static bool arch_supported(const llm_arch arch) {
     if (arch == LLM_ARCH_PLM) {
         return false; // TODO tensor shapes
     }
-    if (arch == LLM_ARCH_CLEF || arch == LLM_ARCH_VLLM_DECISION2) {
+    if (arch == LLM_ARCH_CLEF || arch == LLM_ARCH_CLEF_OMNI || arch == LLM_ARCH_VLLM_DECISION2) {
         return false; // TODO decision head tensors
     }
     if (arch == LLM_ARCH_DEEPSEEK2OCR) {
@@ -1936,9 +1955,9 @@ static int test_kv_shift(const std::string & arch_filter, const size_t seed, con
             const char * config_name = moe ? "MoE" : "Dense";
 
             // the hidden states of the prefix depend on the absolute position:
-            // mistral-large4 scales attention by position, hunyuan/maincoder apply q/k norm weights after RoPE
-            const bool pos_dependent = arch == LLM_ARCH_MISTRAL_LARGE4 || arch == LLM_ARCH_HUNYUAN_MOE ||
-                                       arch == LLM_ARCH_HUNYUAN_DENSE  || arch == LLM_ARCH_MAINCODER;
+            // hunyuan/maincoder apply q/k norm weights after RoPE
+            // mistral-large4 SSMax is made constant via pos_invariant, so it uses the strict threshold
+            const bool pos_dependent = arch == LLM_ARCH_HUNYUAN_MOE || arch == LLM_ARCH_HUNYUAN_DENSE || arch == LLM_ARCH_MAINCODER;
             const double thold = pos_dependent ? 1e-4 : 1e-6;
 
             // at least 4 layers, so that "every 4th layer" patterns (NoPE, full attention) are covered
@@ -1954,7 +1973,7 @@ static int test_kv_shift(const std::string & arch_filter, const size_t seed, con
 
             llama_model_ptr model;
             try {
-                model = get_model(gguf_ctx.get(), nullptr, seed, stdev, {});
+                model = get_model(gguf_ctx.get(), nullptr, seed, stdev, {}, LLAMA_SPLIT_MODE_LAYER, nullptr, true);
             } catch (const std::exception & err) {
                 LOG(template_row.c_str(), llama_arch_name(arch), config_name, "", "", "", "", "\033[1;31mERROR\033[0m (model load)");
                 n_tests++;

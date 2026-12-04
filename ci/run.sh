@@ -110,7 +110,8 @@ if [ ! -z ${GG_BUILD_HRX} ]; then
     fi
 
     # TODO: HRX has no quantized KV cache yet (SET_ROWS into q8_0)
-    CTEST_EXTRA="-E test-llama-context"
+    # TODO: HRX cannot run the sampling ops of test-backend-sampler yet
+    CTEST_EXTRA="-E test-llama-context|test-backend-sampler"
 fi
 
 if [ ! -z ${GG_BUILD_SYCL} ]; then
@@ -343,7 +344,7 @@ function gg_run_ctest_with_model_debug {
     cd build-ci-debug
     set -e
 
-    (LLAMACPP_TEST_MODELFILE="$model" time ctest -C Debug --output-on-failure -L model) 2>&1 | tee -a $OUT/${ci}-ctest.log
+    (LLAMACPP_TEST_MODELFILE="$model" time ctest -C Debug --output-on-failure -L model ${CTEST_EXTRA}) 2>&1 | tee -a $OUT/${ci}-ctest.log
 
     set +e
     cd ..
@@ -356,7 +357,7 @@ function gg_run_ctest_with_model_release {
     cd build-ci-release
     set -e
 
-    (LLAMACPP_TEST_MODELFILE="$model" time ctest -C Release --output-on-failure -L model) 2>&1 | tee -a $OUT/${ci}-ctest.log
+    (LLAMACPP_TEST_MODELFILE="$model" time ctest -C Release --output-on-failure -L model ${CTEST_EXTRA}) 2>&1 | tee -a $OUT/${ci}-ctest.log
 
     # test memory leaks
     #if [[ ! -z ${GG_BUILD_METAL} ]]; then

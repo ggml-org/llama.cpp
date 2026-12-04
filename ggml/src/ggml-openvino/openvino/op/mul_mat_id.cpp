@@ -26,6 +26,7 @@
 #include <openvino/op/matmul.hpp>
 #include <openvino/op/maximum.hpp>
 #include <openvino/op/multiply.hpp>
+#include <openvino/op/not_equal.hpp>
 #include <openvino/op/reduce_logical_or.hpp>
 #include <openvino/op/reduce_sum.hpp>
 #include <openvino/op/reshape.hpp>
@@ -263,8 +264,52 @@ ov::Output<ov::Node> translate_mul_mat_id_mxfp4_packed(const NodeContext & conte
 
 }  // namespace
 
+// Weight scale of ggml_mul_mat_id_ext (src[3]): per-tensor [1], per-expert [n_expert] or
+// per-channel-per-expert [n_out, n_expert] in GGML order. Picks each slot's scale by its expert id and
+// multiplies it into result, as the CPU backend does after its matmul.
+//   ids:    [n_tokens, n_used]
+//   result: [1, n_tokens, n_used, n_out], or [n_tokens, n_used, n_out] on the stateful path
+// The form is told apart by the element count against the expert weights' dims, as the CPU backend does
+// (ggml_compute_forward_mul_mat_id_scale), not by the shape the scale tensor happens to carry.
+static ov::Output<ov::Node> apply_weight_scale(const ov::Output<ov::Node> & result,
+                                               ov::Output<ov::Node> scale,
+                                               const ov::Output<ov::Node> & ids,
+                                               int64_t n_expert,
+                                               int64_t n_out) {
+    const auto & ps = scale.get_partial_shape();
+    FRONT_END_OP_CONVERSION_CHECK(ps.is_static(), "Expected a static shape for the MUL_MAT_ID weight scale");
+    const int64_t n_scale = static_cast<int64_t>(ov::shape_size(ps.to_shape()));
+    if (scale.get_element_type() != result.get_element_type()) {
+        scale = std::make_shared<ov::op::v0::Convert>(scale, result.get_element_type());
+    }
+    if (n_scale == 1) {
+        auto scalar = std::make_shared<ov::op::v1::Reshape>(scale, const_i64({1}), false);
+        return std::make_shared<ov::op::v1::Multiply>(result, scalar);
+    }
+    // Lookup table indexed by expert id: [n_expert], or [n_expert, n_out] (GGML [n_out, n_expert] reversed).
+    std::vector<int64_t> dims;
+    if (n_scale == n_expert) {
+        dims = { n_expert };
+    } else if (n_scale == n_expert * n_out) {
+        dims = { n_expert, n_out };
+    }
+    FRONT_END_OP_CONVERSION_CHECK(!dims.empty(), "MUL_MAT_ID weight scale shape ", ps, " fits neither n_expert=",
+                                  n_expert, " nor n_expert x n_out=", n_expert, "x", n_out);
+    auto table = std::make_shared<ov::op::v1::Reshape>(scale, const_i64(dims), false);
+    ov::Output<ov::Node> picked = std::make_shared<ov::op::v8::Gather>(table, ids, const_i64({0}));
+    if (dims.size() == 1) {
+        picked = std::make_shared<ov::op::v0::Unsqueeze>(picked, const_i64({-1}));  // [n_tokens, n_used, 1]
+    }
+    // Same rank as result, so the per-expert scale has the router weights' shape [1, n_tokens, n_used, 1]:
+    // FuseMoeCompressedFusedGateUp folds it into the routing weights only when the shapes match.
+    if (result.get_partial_shape().rank().get_length() == 4) {
+        picked = std::make_shared<ov::op::v0::Unsqueeze>(picked, const_i64({0}));
+    }
+    return std::make_shared<ov::op::v1::Multiply>(result, picked);
+}
+
 OutputVector translate_mul_mat_id(const NodeContext & context) {
-    num_inputs_check(context, 3, 3);
+    num_inputs_check(context, 3, 4);
 
     auto expert_weights = process_view_input_new(context, 0);
     auto activations = process_view_input_new(context, 1);
@@ -348,8 +393,24 @@ OutputVector translate_mul_mat_id(const NodeContext & context) {
     if (result.get_element_type() != output_type) {
         result = std::make_shared<ov::op::v0::Convert>(result, output_type);
     }
+    if (context.get_input_size() > 3) {
+        // Expert weights are GGML [k, n_out, n_expert], i.e. [..., n_expert, n_out, k] here.
+        const auto weights_shape = context.get_input_shape(0);
+        const auto rank = weights_shape.rank();
+        FRONT_END_OP_CONVERSION_CHECK(rank.is_static() && rank.get_length() >= 3 &&
+                                          weights_shape[rank.get_length() - 3].is_static() &&
+                                          weights_shape[rank.get_length() - 2].is_static(),
+                                      "Expected static n_expert and n_out for a scaled MUL_MAT_ID, got ",
+                                      weights_shape);
+        const int64_t n_expert = weights_shape[rank.get_length() - 3].get_length();
+        const int64_t n_out = weights_shape[rank.get_length() - 2].get_length();
+        result = apply_weight_scale(result, process_view_input_new(context, 3), ids, n_expert, n_out);
+    }
     if (keep) {
-        result = std::make_shared<ov::op::v1::Multiply>(result, *keep);
+        // Select, not Multiply: a skipped slot stays zero even when the weight scale is infinite.
+        auto zero = ov::op::v0::Constant::create(result.get_element_type(), ov::Shape{}, {0});
+        result =
+            std::make_shared<ov::op::v1::Select>(std::make_shared<ov::op::v1::NotEqual>(*keep, zero), result, zero);
     }
 
     return rename_outputs_with_suffix({result}, context.get_name());

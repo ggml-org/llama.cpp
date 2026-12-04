@@ -420,7 +420,7 @@ static inline tiled_dequant_task_fn_t hmx_f16_get_dequant_worker_fn(int weight_t
 }
 
 static inline bool hmx_f16_scales_in_dequant(int weight_type) {
-    return weight_type == HTP_TYPE_NVFP4 || weight_type == HTP_TYPE_F8_E4M3;
+    return weight_type == HTP_TYPE_NVFP4;
 }
 
 typedef struct {
@@ -464,7 +464,6 @@ static void hmx_f16_dequant_weight_chunk(
     state.dst               = p->vtcm_dst;
     state.src               = (const uint8_t *) p->weight_src_ddr;
     state.task_fn           = (p->weight_type == HTP_TYPE_NVFP4 && p->w_scale) ? dequantize_tiled_weight_to_fp16_task_nvfp4_scaled
-                            : (p->weight_type == HTP_TYPE_F8_E4M3 && p->w_scale) ? dequantize_tiled_weight_to_fp16_task_f8_e4m3_scaled
                             : p->dequant_worker_fn;
     state.n_cols            = p->n_cols;
     state.k_block           = p->k_block;
