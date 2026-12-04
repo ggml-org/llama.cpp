@@ -1765,6 +1765,14 @@ json oaicompat_chat_params_parse(
         }
     }
 
+    // reasoning_effort=off as a template kwarg also disables thinking; some templates (e.g. Qwen4) reject it with enable_thinking=true
+    if (enable_thinking_kwarg.empty()) {
+        auto reasoning_effort_kwarg = json_value(inputs.chat_template_kwargs, "reasoning_effort", std::string(""));
+        if (reasoning_effort_kwarg == "\"off\"" || reasoning_effort_kwarg == "\"none\"") {
+            inputs.enable_thinking = false;
+        }
+    }
+
     inputs.force_pure_content = opt.force_pure_content;
 
     // Apply chat template to the list of messages

@@ -43,6 +43,29 @@ def test_reasoning_effort_rejected_by_template():
     assert res.status_code == 200, res.body
 
 
+@pytest.mark.parametrize("kwargs,expected_effort", [
+    ({"reasoning_effort": "off"}, "off"),
+    ({"reasoning_effort": "low"}, "low"),
+    ({"reasoning_effort": "off", "enable_thinking": False}, "off"),
+    ({"reasoning_effort": "off", "enable_thinking": True}, None),
+])
+def test_reasoning_effort_off_kwarg(kwargs: dict, expected_effort: str | None):
+    global server
+    server.jinja = True
+    server.chat_template_file = '../../../models/templates/Qwen4-35B-A3B.jinja'
+    server.start()
+
+    res = server.make_request("POST", "/apply-template", data={
+        "messages": [{"role": "user", "content": "Hello"}],
+        "chat_template_kwargs": kwargs,
+    })
+    if expected_effort is None:
+        assert res.status_code != 200, res.body
+        return
+    assert res.status_code == 200, res.body
+    assert f"Reasoning effort is set to {expected_effort}." in res.body["prompt"]
+
+
 @pytest.mark.parametrize("tools", [None, [], [TEST_TOOL]])
 @pytest.mark.parametrize("template_name,reasoning,expected_end", [
     ("deepseek-ai-DeepSeek-R1-Distill-Qwen-32B",  "on", "<think>\n"),
