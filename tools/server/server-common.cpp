@@ -14,7 +14,9 @@
 #include <cpp-httplib/httplib.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
+#include <cstdlib>
 #include <filesystem>
 #include <random>
 #include <sstream>
@@ -2308,7 +2310,7 @@ int server_subproc::read_output(server_subproc_stream stream, char * buf, size_t
 #endif
 }
 
-server_subproc::waiter::waiter() {
+server_fd_waiter::server_fd_waiter() {
 #ifndef _WIN32
     int fds[2];
     GGML_ASSERT(pipe(fds) == 0);
@@ -2320,21 +2322,37 @@ server_subproc::waiter::waiter() {
 #endif
 }
 
-server_subproc::waiter::~waiter() {
+server_fd_waiter::~server_fd_waiter() {
 #ifndef _WIN32
     close((int) wake_fd[0]);
     close((int) wake_fd[1]);
 #endif
 }
 
-void server_subproc::waiter::wake() {
+void server_fd_waiter::wake() {
 #ifndef _WIN32
     char c = 1;
     (void) !write((int) wake_fd[1], &c, 1);
 #endif
 }
 
-void server_subproc::waiter::wait(const std::vector<server_subproc *> & procs, std::vector<bool> & ready, int64_t timeout_ms) {
+void server_signal_notify(server_fd_waiter & waiter, std::atomic<int> & received, int sig) {
+    const int saved_errno = errno; // write() in wake() may change it
+    received.store(sig);
+    waiter.wake();
+    errno = saved_errno;
+}
+
+void server_signal_exit(const char * msg) {
+#ifdef _WIN32
+    fputs(msg, stderr);
+#else
+    (void) !write(STDERR_FILENO, msg, strlen(msg));
+#endif
+    std::_Exit(1);
+}
+
+void server_fd_waiter::wait(const std::vector<server_subproc *> & procs, std::vector<bool> & ready, int64_t timeout_ms) {
     ready.assign(procs.size(), false);
 #ifdef _WIN32
     // no waitable wait exists for anonymous pipes, so poll them in 50 ms steps
