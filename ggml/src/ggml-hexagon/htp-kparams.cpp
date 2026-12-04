@@ -4956,7 +4956,7 @@ static bool htp_kparams_conv2d_win(
 
     uint32_t n_hvx = max_hvx;
     // Keep the fold schedule, where output traffic can dominate input packing.
-    if (!fold && rt_block < n_rt && ct > 0 && max_hvx > 0) {
+    if (!fold && rt_block < n_rt) {
         const uint32_t old_rt  = rt_block;
         const uint32_t ct_max  = (std::min)((std::min)((std::max)(4 * halo, (n_tiles + 3) / 4), 512u), n_tiles);
         const size_t   budget  = htp_session_vtcm_size(sess);
@@ -4977,7 +4977,7 @@ static bool htp_kparams_conv2d_win(
                     struct htp_conv2d_win_spad_layout sl;
                     htp_conv2d_win_spad_layout_build(&sl, input_stage, seg_t, wscr);
                     const size_t spad = sl.total_bytes;
-                    if (n_cc == 0 || n_wt > budget / tile / n_cc / rb || halo > budget / tile / n_cc ||
+                    if (n_wt > budget / tile / n_cc / rb || halo > budget / tile / n_cc ||
                         spad > budget / nh) {
                         continue;
                     }
@@ -5056,9 +5056,10 @@ static bool htp_kparams_conv2d_win(
     kp->window.ihs         = IHS;
     kp->window.max_off     = moff;
     kp->window.n_bc        = n_bc;
-    kp->window.seg_b       = seg_b;
-    kp->window.seg_t       = seg_t;
-    kp->window.w_cs        = w_cs;
+    kp->window.seg_b       = (uint16_t) seg_b;
+    kp->window.seg_t       = (uint16_t) seg_t;
+    kp->window.w_cs        = (uint16_t) w_cs;
+    kp->window.w_n_seg     = (uint16_t) (w_rows ? n_cs : n_tg);
     kp->window.div_sr      = init_fastdiv_values(SR);
     kp->window.div_ihs     = init_fastdiv_values(IHS);
     kp->window.div_kw      = init_fastdiv_values(KW);
@@ -5148,6 +5149,9 @@ static bool htp_kparams_conv2d_tiled(
         return false;
     }
     kmajor = kmajor && !w_rows;
+    if (kmajor && ks > UINT32_MAX) {
+        return false;
+    }
 
     const uint32_t K     = g.KW * g.KH * g.Cin;
     const uint32_t kg    = !cwhn ? K : g.d0 == 1 ? g.KW * g.Cin : g.Cin;
@@ -5163,27 +5167,26 @@ static bool htp_kparams_conv2d_tiled(
     const uint32_t KD       = g.is3d ? src0->ne[2] : 1;
     const size_t   x_nb_c   = g.is3d ? src1->nb[3] : src1->nb[2];
     const bool     stage_pc = whcn && x_nb_c > 0x00FFFFFFu;
-    const uint32_t cc_max   = stage_pc ? (std::max)(1u, 127 / KD) : 32768;
+    const uint32_t cc_max   = stage_pc ? (std::max)(1u, 255 / KD) : 32768;
     const uint32_t max_hvx = htp_session_n_hvx(sess);
     const size_t   tile    = 2048;
     const size_t   budget  = htp_session_vtcm_size(sess);
     // cost model constants in 0.1 ns, fitted to v81 measurements: pack per k tile, DMA per descriptor and per row, per chunk, unpack
-    const size_t c_pack  = 710;
-    const size_t c_desc  = 885;
-    const size_t c_row   = 113;
-    const size_t c_chunk = 75850;
-    const size_t c_unp   = 2500;
+    const uint64_t c_pack  = 710;
+    const uint64_t c_desc  = 885;
+    const uint64_t c_row   = 113;
+    const uint64_t c_chunk = 75850;
+    const uint64_t c_unp   = 2500;
 
     uint32_t rt_block = 0, ct = 0, seg = 0, cc = Cin, n_hvx = 0, wk = 0;
     uint32_t n_stage  = 1;
     uint32_t sr       = 0;
     size_t   stage = 0, spad_per_hvx = 0;
-    size_t   best_cost = SIZE_MAX;
+    uint64_t best_cost = UINT64_MAX;
 
     // pick the config with the lowest estimated time among all that fit VTCM
     for (uint32_t rb = n_rt; rb > 0; rb = rb > 1 ? (rb + 1) / 2 : 0) {
-        const size_t   n_rp = (n_rt + rb - 1) / rb;
-        const uint32_t rbe  = (std::min)(rb, n_rt);
+        const uint64_t n_rp = (n_rt + rb - 1) / rb;
         for (uint32_t nh = max_hvx; nh > 0; nh /= 2) {
             for (uint32_t sg = (std::min)(8u, n_owt); sg > 0; --sg) {
                 // Keep the unused final stride lane for full-vector loads during packing.
@@ -5221,9 +5224,6 @@ static bool htp_kparams_conv2d_tiled(
                     }
                     const uint32_t n_cc  = (Cin + c - 1) / c;
                     const uint32_t n_dma = stage_pc ? c * KD : KH;
-                    if (n_dma > 255) {
-                        continue;
-                    }
                     const size_t   rows  = cwhn ? KH : (size_t) c * KH;
 
                     const size_t input_stage = cwhn ? per : (size_t) c * per;
@@ -5266,22 +5266,22 @@ static bool htp_kparams_conv2d_tiled(
                                 continue;
                             }
                             // chunk of m col tiles: HVX lanes take tpt each, idle lanes split the channel chunks
-                            const auto chunk_cost = [&](uint32_t m) -> size_t {
+                            const auto chunk_cost = [&](uint32_t m) -> uint64_t {
                                 const uint32_t tpt   = (m + nh - 1) / nh;
                                 const uint32_t n_tt  = (m + tpt - 1) / tpt;
-                                const uint32_t n_cs  = (std::min)(n_cc, (std::max)(1u, nh / n_tt));
+                                const uint32_t n_cs  = (std::min)(n_cc, nh / n_tt);
                                 const uint32_t cpt   = (n_cc + n_cs - 1) / n_cs;
-                                const size_t   steps = (size_t) ((tpt + sg - 1) / sg) * cpt;
-                                const size_t   pack  = (c_pack * tpt * cpt * n_kt + n_cc - 1) / n_cc;
-                                const size_t   dma   = c_desc * n_dma + c_row * rows;
-                                const size_t   pstep = (pack + steps - 1) / steps;
-                                const size_t   in    = steps * dma + pack;
-                                const size_t   full  = dma + (steps - 1) * (std::max)(dma, pstep) + pstep;
-                                const size_t   unp   = c_unp * rbe * tpt;
+                                const uint64_t steps = (uint64_t) ((tpt + sg - 1) / sg) * cpt;
+                                const uint64_t pack  = (c_pack * tpt * cpt * n_kt + n_cc - 1) / n_cc;
+                                const uint64_t dma   = c_desc * n_dma + c_row * rows;
+                                const uint64_t pstep = (pack + steps - 1) / steps;
+                                const uint64_t in    = steps * dma + pack;
+                                const uint64_t full  = dma + (steps - 1) * (std::max)(dma, pstep) + pstep;
+                                const uint64_t unp   = c_unp * rb * tpt;
                                 return (ns == 2 ? (in + full) / 2 : in) + unp + c_chunk;
                             };
-                            const size_t wwork = c_pack * (((size_t) rbe * n_kt + nh - 1) / nh);
-                            const size_t cost  = n_rp * (wwork + (size_t) (n_ct / cand) * chunk_cost(cand) + (n_ct % cand ? chunk_cost(n_ct % cand) : 0));
+                            const uint64_t wwork = c_pack * (((uint64_t) rb * n_kt + nh - 1) / nh);
+                            const uint64_t cost  = n_rp * (wwork + (uint64_t) (n_ct / cand) * chunk_cost(cand) + (n_ct % cand ? chunk_cost(n_ct % cand) : 0));
                             if (cost < best_cost) {
                                 best_cost    = cost;
                                 rt_block     = rb;
@@ -5311,9 +5311,6 @@ static bool htp_kparams_conv2d_tiled(
     struct htp_conv2d_vtcm_layout L;
     htp_conv2d_vtcm_layout_build(&L, rt_block, w_size, act_size, out_size, spad_per_hvx, n_hvx);
     const size_t total = L.total_bytes;
-    if (total > budget) {
-        return false;
-    }
 
     kp->kernel_type        = (uint8_t) HTP_CONV2D_KERNEL_HMX_TILED;
     kp->flags              = (cwhn ? HTP_CONV2D_FLAG_CWHN : 0) |

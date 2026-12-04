@@ -54,9 +54,10 @@ struct htp_conv2d_window_params {
     uint32_t ihs;
     uint32_t max_off;
     uint32_t n_bc;
-    uint32_t seg_b;
-    uint32_t seg_t;
-    uint32_t w_cs;
+    uint16_t seg_b;
+    uint16_t seg_t;
+    uint16_t w_cs;
+    uint16_t w_n_seg; // n_tg (kmajor) or n_cs (w_rows)
     struct fastdiv_values div_sr;
     struct fastdiv_values div_ihs;
     struct fastdiv_values div_kw;
