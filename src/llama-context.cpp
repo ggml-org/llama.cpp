@@ -200,7 +200,7 @@ llama_context::llama_context(
 
     // delta-net rollback keeps one state and the inputs of the last ubatch; the gdn op replays the kept tokens before the new ones
     cparams.rs_replay = cparams.n_rs_seq > 0 && (
-            model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_QWEN35MOE || model.arch == LLM_ARCH_QWEN4EXP ||
+            model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_QWEN35MOE || model.arch == LLM_ARCH_CLAIRIC || model.arch == LLM_ARCH_QWEN4EXP ||
             model.arch == LLM_ARCH_CLOVER_MOE ||
             // KDA
             model.arch == LLM_ARCH_KIMI_K3 || model.arch == LLM_ARCH_KIMI_K31 || model.arch == LLM_ARCH_GLM5_NEXT ||
@@ -988,7 +988,7 @@ void llama_context::sched_reserve() {
     });
 
     llama_memory_context_ptr mctx;
-    if (memory) {
+    if (memory && !sched_extract) {
         LLAMA_LOG_DEBUG("%s: reserving full memory module\n", __func__);
         mctx = memory->init_full();
         if (!mctx) {
@@ -2145,7 +2145,13 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
 
     // note: during encode, we skip position continuity checks and output all tokens
     //       a decoder without memory (see decode()) outputs the marked tokens, unless it extracts embeddings
-    if (!balloc->init(batch_inp, model.vocab, memory || cparams.embeddings)) {
+    // the rows of an extraction head are read from its spans, the tokens have no output of their own
+    bool is_extract = false;
+    for (const auto & span_type : batch_inp.span_types) {
+        is_extract = is_extract || span_type.second >= LLAMA_POOL_SPAN_TYPE_EXTRACT_INPUT;
+    }
+
+    if (!balloc->init(batch_inp, model.vocab, (memory || cparams.embeddings) && !is_extract)) {
         LLAMA_LOG_ERROR("%s: failed to initialize batch\n", __func__);
         return -1;
     }
@@ -2181,6 +2187,11 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
         t_compute_start_us = ggml_time_us();
     }
 
+    // the graphs of the head and of the decoder differ, reserve the worst case again when the context switches
+    if (sched_extract != is_extract) {
+        sched_extract = is_extract;
+        sched_need_reserve = true;
+    }
     sched_reserve();
 
     n_queued_tokens += n_tokens;
@@ -2512,6 +2523,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     output_swaps.clear();
     embd_batch_idxs.clear();
 
+    if (sched_extract) {
+        sched_extract = false;
+        sched_need_reserve = true;
+    }
     sched_reserve();
 
     bool did_optimize = false;
@@ -3297,7 +3312,8 @@ ggml_cgraph * llama_context::graph_reserve(
 
     auto * res = gf_res_reserve.get();
 
-    const auto gparams = graph_params(res, ubatch, mctx, ctx_type_to_graph_type(cparams.ctx_type));
+    const auto gtype   = sched_extract && !mctx ? LLM_GRAPH_TYPE_ENCODER : ctx_type_to_graph_type(cparams.ctx_type);
+    const auto gparams = graph_params(res, ubatch, mctx, gtype);
 
     res->reset();
 

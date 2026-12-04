@@ -282,8 +282,10 @@ public:
 };
 
 // the backbone is copied from llama_model_qwen35::graph, without the memory module
-llama_model_clef::graph::graph(const llm_graph_params & params) :
-    llm_build_delta_net_base(params), model(static_cast<const llama_model_clef &>(*params.model)) {
+llm_build_qwen35_no_cache::llm_build_qwen35_no_cache(const llm_graph_params & params) :
+    llm_build_delta_net_base(params), model(static_cast<const llama_model_qwen35 &>(*params.model)) {}
+
+ggml_tensor * llm_build_qwen35_no_cache::build_backbone() {
     const int64_t n_embd_head = hparams.n_embd_head_v();
 
     GGML_ASSERT(n_embd_head == hparams.n_embd_head_k());
@@ -334,10 +336,12 @@ llama_model_clef::graph::graph(const llm_graph_params & params) :
     cur = build_norm(inpL, model.output_norm, nullptr, LLM_NORM_RMS, -1);
     cb(cur, "result_norm", -1);
 
-    // the head is always evaluated, so that the graph has the same nodes for every batch
-    cur = model.head.build(*this, cur);
+    return cur;
+}
 
-    res->t_embd = cur;
+llama_model_clef::graph::graph(const llm_graph_params & params) : llm_build_qwen35_no_cache(params) {
+    // the head is always evaluated, so that the graph has the same nodes for every batch
+    res->t_embd = static_cast<const llama_model_clef &>(*params.model).head.build(*this, build_backbone());
 }
 
 // causal mask by batch order: the tokens of an image share the same position
@@ -380,7 +384,7 @@ llm_graph_input_attn_no_cache * llama_clef_head::build_attn_inp_causal(const llm
     return (llm_graph_input_attn_no_cache *) ctx.res->add_input(std::move(inp));
 }
 
-ggml_tensor * llama_model_clef::graph::build_layer_attn(
+ggml_tensor * llm_build_qwen35_no_cache::build_layer_attn(
         llm_graph_input_attn_no_cache * inp,
         ggml_tensor *                   cur,
         ggml_tensor *                   inp_pos,
@@ -432,7 +436,7 @@ ggml_tensor * llama_model_clef::graph::build_layer_attn(
 }
 
 // gated delta net over the whole batch, the conv and recurrent states start from zero and are not kept
-ggml_tensor * llama_model_clef::graph::build_layer_attn_linear(
+ggml_tensor * llm_build_qwen35_no_cache::build_layer_attn_linear(
         ggml_tensor * cur,
         int           il) {
     const auto & layer = model.layers[il];
@@ -444,16 +448,37 @@ ggml_tensor * llama_model_clef::graph::build_layer_attn_linear(
     const int64_t head_v_dim  = d_inner / num_v_heads;
     const int64_t n_seqs      = 1;
 
-    ggml_tensor * qkv_mixed = build_lora_mm(layer.wqkv, cur);
+    // the projections of a layer can be stored fused, see llama_model_qwen35::load_arch_tensors()
+    ggml_tensor * qkv_mixed;
+    ggml_tensor * z;
+    if (layer.wqkv_z) {
+        ggml_tensor * qkvz = build_lora_mm(layer.wqkv_z, cur);
+
+        const int64_t n_z   = hparams.ssm_d_state * hparams.ssm_dt_rank;
+        const int64_t n_qkv = qkvz->ne[0] - n_z;
+
+        qkv_mixed = ggml_cont(ctx0, ggml_view_2d(ctx0, qkvz, n_qkv, n_tokens, qkvz->nb[1], 0));
+        z         = ggml_cont(ctx0, ggml_view_2d(ctx0, qkvz, n_z,   n_tokens, qkvz->nb[1], ggml_row_size(qkvz->type, n_qkv)));
+    } else {
+        qkv_mixed = build_lora_mm(layer.wqkv, cur);
+        z         = build_lora_mm(layer.wqkv_gate, cur);
+    }
     qkv_mixed = ggml_reshape_3d(ctx0, qkv_mixed, qkv_mixed->ne[0], n_tokens, n_seqs);
 
-    ggml_tensor * z = build_lora_mm(layer.wqkv_gate, cur);
+    ggml_tensor * beta;
+    ggml_tensor * alpha;
+    if (layer.ssm_beta_alpha_cat) {
+        ggml_tensor * ba = build_lora_mm(layer.ssm_beta_alpha_cat, cur);
 
-    ggml_tensor * beta = build_lora_mm(layer.ssm_beta, cur);
+        beta  = ggml_cont(ctx0, ggml_view_2d(ctx0, ba, num_v_heads, n_tokens, ba->nb[1], 0));
+        alpha = ggml_cont(ctx0, ggml_view_2d(ctx0, ba, num_v_heads, n_tokens, ba->nb[1], ggml_row_size(ba->type, num_v_heads)));
+    } else {
+        beta  = build_lora_mm(layer.ssm_beta, cur);
+        alpha = build_lora_mm(layer.ssm_alpha, cur);
+    }
     beta = ggml_reshape_4d(ctx0, beta, 1, num_v_heads, n_tokens, n_seqs);
     beta = ggml_sigmoid(ctx0, beta);
 
-    ggml_tensor * alpha = build_lora_mm(layer.ssm_alpha, cur);
     alpha = ggml_reshape_3d(ctx0, alpha, num_v_heads, n_tokens, n_seqs);
 
     ggml_tensor * gate = ggml_softplus(ctx0, ggml_add(ctx0, alpha, layer.ssm_dt));
@@ -503,16 +528,15 @@ ggml_tensor * llama_model_clef::graph::build_layer_attn_linear(
     return ggml_reshape_2d(ctx0, cur, n_embd, n_tokens);
 }
 
-ggml_tensor * llama_clef_head::build_head_norm(const llm_graph_context & ctx, ggml_tensor * cur, const norm & n) const {
+ggml_tensor * llama_clef_head::build_head_norm(const llm_graph_context & ctx, ggml_tensor * cur, const norm & n) {
     return ctx.build_norm(cur, n.w, n.b, LLM_NORM, -1);
 }
 
 // q: [n_embd_h, n_q], kv: [n_embd_h, n_kv], kq_mask: [n_kv, n_q] or null
-ggml_tensor * llama_clef_head::build_head_attn(const llm_graph_context & ctx, ggml_tensor * q, ggml_tensor * kv, const attn & a, ggml_tensor * kq_mask) const {
+ggml_tensor * llama_clef_head::build_head_attn(const llm_graph_context & ctx, ggml_tensor * q, ggml_tensor * kv, const attn & a, int64_t n_head_h, ggml_tensor * kq_mask) {
     ggml_context * ctx0 = ctx.ctx0;
 
     const int64_t n_embd_h = q->ne[0];
-    const int64_t n_head_h = n_head_decision;
     const int64_t d_head   = n_embd_h / n_head_h;
     const int64_t n_q      = q->ne[1];
     const int64_t n_kv     = kv->ne[1];
@@ -535,7 +559,7 @@ ggml_tensor * llama_clef_head::build_head_attn(const llm_graph_context & ctx, gg
     return ggml_add(ctx0, ctx.build_lora_mm(a.wo, cur), a.bo);
 }
 
-ggml_tensor * llama_clef_head::build_head_ffn(const llm_graph_context & ctx, ggml_tensor * cur, const head_layer & layer) const {
+ggml_tensor * llama_clef_head::build_head_ffn(const llm_graph_context & ctx, ggml_tensor * cur, const head_layer & layer) {
     ggml_context * ctx0 = ctx.ctx0;
 
     cur = build_head_norm(ctx, cur, layer.ffn_norm);
@@ -602,7 +626,7 @@ ggml_tensor * llama_clef_head::build(const llm_graph_context & ctx, ggml_tensor 
         ggml_tensor * cur = build_head_attn(ctx,
                 build_head_norm(ctx, options, layer.cross_norm),
                 build_head_norm(ctx, memory,  layer.cross_norm_kv),
-                layer.cross_attn);
+                layer.cross_attn, n_head_decision);
         options = ggml_add(ctx0, options, cur);
         options = ggml_add(ctx0, options, build_head_ffn(ctx, options, layer));
     }
@@ -628,10 +652,10 @@ ggml_tensor * llama_clef_head::build(const llm_graph_context & ctx, ggml_tensor 
         const auto & layer = head_layers[il];
 
         ggml_tensor * cur = build_head_norm(ctx, fields, layer.self_norm);
-        fields = ggml_add(ctx0, fields, build_head_attn(ctx, cur, cur, layer.self_attn, inp->question_mask));
+        fields = ggml_add(ctx0, fields, build_head_attn(ctx, cur, cur, layer.self_attn, n_head_decision, inp->question_mask));
 
         cur = build_head_norm(ctx, fields, layer.cross_norm);
-        fields = ggml_add(ctx0, fields, build_head_attn(ctx, cur, memory, layer.cross_attn));
+        fields = ggml_add(ctx0, fields, build_head_attn(ctx, cur, memory, layer.cross_attn, n_head_decision));
 
         fields = ggml_add(ctx0, fields, build_head_ffn(ctx, fields, layer));
     }

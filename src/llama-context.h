@@ -434,6 +434,9 @@ private:
 
     bool sched_need_reserve = true;
 
+    // reserve the graph of an extraction head (encode) instead of the one of the decoder, the context runs both
+    bool sched_extract = false;
+
     // whether the reserve graph has a logits tensor, set in sched_reserve()
     // true until then, because the first output_reserve() runs before any graph is reserved
     bool graph_has_logits = true;
