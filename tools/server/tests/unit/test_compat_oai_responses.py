@@ -16,18 +16,22 @@ def test_responses_with_openai_library():
     res = client.responses.create(
         model="gpt-4.1",
         input=[
-            {"role": "system", "content": "Book"},
-            {"role": "user", "content": "What is the best book"},
+            {"role": "system", "content": "You are a terse chatbot"},
+            {"role": "user", "content": 'Respond with the word "okay" and nothing else.'},
         ],
         max_output_tokens=8,
         temperature=0.8,
+        # Use the same deterministic short output as the streaming happy path.
+        extra_body={"extra_params": {"grammar": 'root ::= "okay"'}},
     )
     assert res.id.startswith("resp_")
     assert res.output[0].id is not None
     assert res.output[0].id.startswith("msg_")
-    assert match_regex("(Suddenly)+", res.output_text)
-    assert res.status == "incomplete"
-    assert res.incomplete_details.reason == "max_output_tokens"
+    # A short response must finish normally, not merely return some text at the cap.
+    assert res.status == "completed"
+    assert res.incomplete_details is None
+    assert 0 < res.usage.output_tokens < 8
+    assert res.output_text == "okay"
 
 def test_responses_stream_with_openai_library():
     global server
@@ -36,7 +40,7 @@ def test_responses_stream_with_openai_library():
     stream = client.responses.create(
         model="gpt-4.1",
         input=[
-            {"role": "system", "content": "Book"},
+            {"role": "system", "content": "You are a terse chatbot"},
             {"role": "user", "content": 'Respond with the word "okay" and nothing else.'},
         ],
         max_output_tokens=8,
@@ -86,16 +90,24 @@ def test_responses_stream_with_openai_library():
     assert r.type == terminal[0]
 
 
-def test_responses_stream_max_output_tokens():
+@pytest.mark.parametrize("stream", [False, True], ids=["json", "sse"])
+def test_responses_max_output_tokens(stream):
     global server
     server.start()
 
-    response = get_incomplete_response_from_stream({
+    data = {
         "input": "Book",
         "max_output_tokens": 8,
         # Require more text than the token budget allows.
         "extra_params": {"grammar": 'root ::= "Suddenly"{64}'},
-    })
+    }
+    if stream:
+        response = get_incomplete_response_from_stream(data)
+    else:
+        res = server.make_request("POST", "/v1/responses", data=data)
+        assert res.status_code == 200
+        response = res.body
+    assert response["status"] == "incomplete"
     assert response["usage"]["output_tokens"] == 8
     assert response["incomplete_details"] == {"reason": "max_output_tokens"}
 
