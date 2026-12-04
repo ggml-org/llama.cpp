@@ -8,6 +8,8 @@
 #include <ctime>
 #include <memory>
 #include <openvino/op/add.hpp>
+#include <openvino/op/bitwise_and.hpp>
+#include <openvino/op/bitwise_right_shift.hpp>
 #include <openvino/op/clamp.hpp>
 #include <openvino/op/constant.hpp>
 #include <openvino/op/concat.hpp>
@@ -362,10 +364,8 @@ std::pair<ov::Output<Node>, ov::Output<Node>> make_sin_cos(int32_t * rope_params
     // Convert of inp_pos. The cost is negligible: theta is a few dozen values per token, against the
     // matmuls that dominate. The rotation itself and everything downstream stay f16.
     //
-    // Off by default; GGML_OPENVINO_ROPE_F32_ANGLE=1 turns it on. It changes the RoPE of every model,
-    // it is validated on one model on the GPU only, and on an f32 path the round trip below makes
-    // cos and sin less accurate.
-    const bool pin_angle = ggml_openvino_getenv_int("GGML_OPENVINO_ROPE_F32_ANGLE") != 0;
+    // Off by default; GGML_OPENVINO_ROPE_SINCOS=device_f32 turns it on. It changes the RoPE of every model, it is validated on one model on the GPU only, and on an f32 path the round trip below makes cos and sin less accurate.
+    const bool pin_angle = ggml_openvino_rope_sincos() == ggml_openvino_rope_sincos_mode::DEVICE_F32;
 
     auto cos_op = std::make_shared<ov::op::v0::Cos>(theta);
     auto sin_op = std::make_shared<ov::op::v0::Sin>(theta);
@@ -448,6 +448,32 @@ ov::Output<ov::Node> process_view_input(const NodeContext & context, int input_i
 
 namespace {
 
+// Gather rows of a 2-bit u2 Constant [N, K/G, G] (make_int2_weights) and unpack them to i32 codes. The GPU gather kernels have no u2 input, so gather whole rows of the packed bytes and unpack only those (LSB-first, 4 codes per byte).
+std::shared_ptr<ov::Node> gather_u2_rows(const std::shared_ptr<ov::op::v0::Constant> & cnst,
+                                         const ov::Output<ov::Node> & indices,
+                                         size_t idx_rank) {
+    const auto & shape = cnst->get_shape();
+    if (shape.size() != 3 || shape[2] % 4 != 0) {
+        return nullptr;
+    }
+    auto packed = std::make_shared<ov::op::v0::Constant>(ov::element::u8, ov::Shape{shape[0], shape[1], shape[2] / 4},
+                                                         cnst->get_data_ptr(), cnst);
+    auto axis = ov::op::v0::Constant::create(ov::element::i32, ov::Shape{}, {0});
+    auto rows = std::make_shared<ov::op::v8::Gather>(packed, indices, axis);
+    auto bytes = std::make_shared<ov::op::v0::Unsqueeze>(
+        std::make_shared<ov::op::v0::Convert>(rows, ov::element::i32),
+        ov::op::v0::Constant::create(ov::element::i64, {1}, {-1}));
+    auto shifted = std::make_shared<ov::op::v15::BitwiseRightShift>(
+        bytes, ov::op::v0::Constant::create(ov::element::i32, {4}, {0, 2, 4, 6}));
+    auto codes = std::make_shared<ov::op::v13::BitwiseAnd>(
+        shifted, ov::op::v0::Constant::create(ov::element::i32, {}, {3}));
+    std::vector<int64_t> target(idx_rank, 0);
+    target.push_back(static_cast<int64_t>(shape[1]));
+    target.push_back(static_cast<int64_t>(shape[2]));
+    return std::make_shared<ov::op::v1::Reshape>(
+        codes, ov::op::v0::Constant::create(ov::element::i64, {target.size()}, target), true);
+}
+
 // Walk a dequantization chain, gathering `indices` out of every leaf Constant that is indexed by
 // the gathered axis, and rebuild the chain on top of the gathered rows. Only the node types
 // make_intX_weights emits are recognized; anything else aborts the rewrite (nullptr).
@@ -469,6 +495,10 @@ std::shared_ptr<ov::Node> rebuild_on_gathered_rows(const ov::Output<ov::Node> & 
         if (type == ov::element::u4 || type == ov::element::i4 || type == ov::element::u8 ||
             type == ov::element::i8) {
             saw_compressed = true;
+        }
+        if (type == ov::element::u2) {
+            saw_compressed = true;
+            return static_cast<int64_t>(shape[0]) == rows ? gather_u2_rows(cnst, indices, idx_rank) : nullptr;
         }
         if (shape.empty() || static_cast<int64_t>(shape[0]) != rows) {
             // Scalar or already-broadcast operand (e.g. a single zero point): share it unchanged.
@@ -515,6 +545,23 @@ std::shared_ptr<ov::Node> rebuild_on_gathered_rows(const ov::Output<ov::Node> & 
     return nullptr;
 }
 
+bool has_u2_leaf(const ov::Output<ov::Node> & out, size_t depth = 0) {
+    auto node = out.get_node_shared_ptr();
+    if (auto cnst = ov::as_type_ptr<ov::op::v0::Constant>(node)) {
+        return cnst->get_element_type() == ov::element::u2;
+    }
+    if (depth > 8 || !(ov::is_type<ov::op::v1::Reshape>(node) || ov::is_type<ov::op::v0::Convert>(node) ||
+                       ov::is_type<ov::op::v1::Multiply>(node) || ov::is_type<ov::op::v1::Subtract>(node))) {
+        return false;
+    }
+    for (const auto & input : node->input_values()) {
+        if (has_u2_leaf(input, depth + 1)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 }  // namespace
 
 std::shared_ptr<ov::Node> gather_compressed_rows(const ov::Output<ov::Node> & weights,
@@ -528,7 +575,8 @@ std::shared_ptr<ov::Node> gather_compressed_rows(const ov::Output<ov::Node> & we
         ps[1].is_dynamic() || idx_ps.rank().is_dynamic()) {
         return nullptr;
     }
-    if (ps[0].get_length() * ps[1].get_length() < min_elements) {
+    // a u2 table takes this path at any size: some GPU plugins (OpenVINO 2026.4) turn a dequantized u2 table plus Gather into GatherCompressed, which reads u2 wrongly
+    if (ps[0].get_length() * ps[1].get_length() < min_elements && !has_u2_leaf(weights)) {
         return nullptr;
     }
 
