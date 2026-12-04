@@ -75,6 +75,7 @@ TEXT_MODEL_MAP: dict[str, str] = {
     "DeepseekV4ForCausalLM": "deepseek",
     "DeepseekV4DSparkModel": "deepseek",
     "DeepseekV41ForCausalLM": "deepseek41",
+    "SparkX25DSparkDraftModel": "spark2_5",
     "DistilBertForMaskedLM": "bert",
     "DistilBertForSequenceClassification": "bert",
     "DistilBertModel": "bert",
