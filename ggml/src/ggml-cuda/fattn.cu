@@ -279,8 +279,9 @@ static int ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(const int cc, const ggml_
 
     // Edge cases like no mask, ALiBi, unpadded K/V, or misaligned addresses for large data transfers
     //     are put into the template specialization without GQA optimizations.
-    // a mask with a head dimension is not shared by the Q heads of a K/V head
-    bool use_gqa_opt = mask && mask->ne[2] == 1 && max_bias == 0.0f && n_kv % FATTN_KQ_STRIDE == 0;
+    // a mask with a head dimension is not shared by the Q heads of a K/V head, neither is an indexed bias
+    bool use_gqa_opt = mask && mask->ne[2] == 1 && max_bias == 0.0f && n_kv % FATTN_KQ_STRIDE == 0 &&
+        !ggml_flash_attn_ext_bias_is_indexed(dst);
     for (const ggml_tensor * t : {Q, K, V, mask}) {
         if (t == nullptr || ggml_is_quantized(t->type)) {
             continue;
@@ -738,7 +739,7 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         return BEST_FATTN_KERNEL_NONE;
     }
 
-    // the tile, vec and mma kernels implement the indexed bias
+    // the tile and vec kernels implement the indexed bias, the mma kernel is only used for it on Volta
     if (ggml_flash_attn_ext_bias_is_indexed(dst)) {
         float logit_softcap;
         memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
@@ -749,11 +750,12 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
                 ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type)) {
             return BEST_FATTN_KERNEL_VEC;
         }
-        // the mma kernel implements the indexed bias: on NVIDIA Volta/Turing fall through
-        // to the general tile/mma choice, other architectures keep the tile kernel
-        if (!GGML_CUDA_CC_IS_NVIDIA(cc) || !(volta_mma_available(cc) || turing_mma_available(cc))) {
-            return BEST_FATTN_KERNEL_TILE;
+        // On Volta tensor cores are only faster for sufficiently large matrices. The mma kernel does not read K/V through kv_rows.
+        // Without head grouping it has no Volta variant for 16 queries or less.
+        if (volta_mma_available(cc) && !kv_rows && logit_softcap == 0.0f && Q->ne[1] > 16 && Q->ne[1] * gqa_ratio > 256) {
+            return BEST_FATTN_KERNEL_MMA_F16;
         }
+        return BEST_FATTN_KERNEL_TILE;
     }
 
     if (mask && mask->ne[2] != 1) {
