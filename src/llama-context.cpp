@@ -136,6 +136,12 @@ static const llm_fused_op_probe llm_fused_op_flash_attn_kv_rows_probe = {
     /*.n_tokens_per_seq =*/ 1,
 };
 
+static const llm_fused_op_probe llm_fused_op_flash_attn_sel_rows_probe = {
+    /*.op               =*/ LLM_FUSED_OP_FLASH_ATTN_KV_ROWS,
+    /*.name             =*/ "Flash Attention over selected K/V rows",
+    /*.n_tokens_per_seq =*/ 1,
+};
+
 static const llm_fused_op_probe llm_fused_op_dsv4_hc_pre_probe = {
     /*.op               =*/ LLM_FUSED_OP_DSV4_HC_PRE,
     /*.name             =*/ "fused DeepSeek V4 HC pre",
@@ -366,6 +372,17 @@ llama_context::llama_context(
         } else {
             LLAMA_LOG_INFO("%s: LLAMA_KV_ROWS_DISABLE set, disabling kv_rows\n", __func__);
             cparams.auto_fkvr = false;
+        }
+    }
+
+    // only the indexer models select cells, resolved after flash attention
+    {
+        cparams.fused_sel_rows = false;
+        cparams.auto_fsr       = hparams.indexer_top_k > 0;
+
+        if (cparams.auto_fsr && getenv("LLAMA_SEL_ROWS_DISABLE")) {
+            LLAMA_LOG_INFO("%s: LLAMA_SEL_ROWS_DISABLE set, disabling sel_rows\n", __func__);
+            cparams.auto_fsr = false;
         }
     }
 
@@ -701,6 +718,13 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
         cparams.fused_kv_rows = cparams.flash_attn;
         resolve(llm_fused_op_flash_attn_kv_rows_probe, cparams.fused_kv_rows);
         cparams.auto_fkvr = false;
+    }
+
+    // the fallback attends to the whole cache with the selection as mask
+    if (cparams.auto_fsr) {
+        cparams.fused_sel_rows = cparams.flash_attn;
+        resolve(llm_fused_op_flash_attn_sel_rows_probe, cparams.fused_sel_rows);
+        cparams.auto_fsr = false;
     }
 
     if (cparams.auto_fhc) {
