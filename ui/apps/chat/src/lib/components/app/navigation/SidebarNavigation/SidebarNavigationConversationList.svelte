@@ -43,10 +43,9 @@
 		allVisibleSelected: boolean;
 		someVisibleSelected: boolean;
 		allSelectedArePinned: boolean;
-		allSelectedArchived: boolean;
 		pinStateIsMixed: boolean;
 		onSelectAllToggle: () => void;
-		onBulkArchiveToggle: () => void;
+		onBulkArchive: () => void;
 		onBulkPinToggle: () => void;
 		onBulkExport: () => void;
 		onBulkDelete: () => void;
@@ -54,14 +53,13 @@
 	}
 
 	let {
-		allSelectedArchived,
 		allSelectedArePinned,
 		allVisibleSelected,
 		class: className,
 		conversations,
 		currentChatId,
 		isSelectionMode = false,
-		onBulkArchiveToggle,
+		onBulkArchive,
 		onBulkDelete,
 		onBulkExport,
 		onBulkPinToggle,
@@ -246,10 +244,9 @@
 
 		{#if isSelectionMode}
 			<SidebarNavigationSelectionBar
-				{allSelectedArchived}
 				{allVisibleSelected}
 				class="sticky top-0 z-10 m-2 mt-0"
-				{onBulkArchiveToggle}
+				{onBulkArchive}
 				{onBulkDelete}
 				{onBulkExport}
 				{onBulkPinToggle}

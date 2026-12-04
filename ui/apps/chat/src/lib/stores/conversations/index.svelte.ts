@@ -237,12 +237,12 @@ class ConversationsStore implements ConversationsPreferencesHost {
 	async bulkSetConversationsArchived(convIds: string[], archived: boolean): Promise<void> {
 		if (convIds.length === 0) return;
 
-		try {
-			await DatabaseService.bulkSetConversationsArchived(convIds, archived);
+		const ids = [...new Set(convIds.flatMap((id) => collectForkFamily(this.conversations, id)))];
 
-			for (const convId of convIds) {
-				this.applyConversationUpdate(convId, { archived });
-			}
+		try {
+			await DatabaseService.bulkSetConversationsArchived(ids, archived);
+
+			for (const id of ids) this.applyConversationUpdate(id, { archived });
 
 			if (convIds.length === 1) {
 				toast.success(archived ? 'Conversation archived' : 'Conversation restored');
@@ -738,19 +738,21 @@ class ConversationsStore implements ConversationsPreferencesHost {
 	}
 
 	/**
-	 * Files a conversation away out of the sidebar's sections, or brings it back.
-	 * Archiving keeps the chat's pin and group, so restoring it puts it back where it
-	 * was; no section shows a filed-away chat, and its own menu - or the search
-	 * dialog, the one place that finds it - is what restores it.
+	 * Files a conversation away out of the sidebar's sections, or brings it back, with its
+	 * whole fork family so a family never splits across the archive. Archiving keeps the
+	 * chats' pin and group, so restoring puts them back where they were; a chat's menu, or
+	 * writing in it again, is what restores it.
 	 *
 	 * @param convId - The conversation to file away or bring back
 	 * @param archived - True to archive, false to restore
 	 */
 	async setConversationArchived(convId: string, archived: boolean): Promise<void> {
-		try {
-			await DatabaseService.updateConversation(convId, { archived });
+		const ids = collectForkFamily(this.conversations, convId);
 
-			this.applyConversationUpdate(convId, { archived });
+		try {
+			await DatabaseService.bulkSetConversationsArchived(ids, archived);
+
+			for (const id of ids) this.applyConversationUpdate(id, { archived });
 		} catch (error) {
 			console.error('Failed to archive conversation:', error);
 		}

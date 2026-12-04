@@ -134,6 +134,22 @@ describe('archived conversation in the sidebar', () => {
 		expect(conversationsStore.conversations.find((c) => c.id === LOOSE)?.archived).toBe(true);
 	});
 
+	it('leaves the chats filed away out of the selection', async () => {
+		render(SidebarNavigationHarness);
+
+		const row = await rowOf(LOOSE);
+
+		row.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+
+		await clickMenuItem('Select');
+
+		// the one chat the sidebar shows is the whole selection, so Select all has nothing to add
+		await expect
+			.element(page.getByRole('toolbar', { name: 'Bulk actions for selected conversations' }))
+			.toHaveTextContent('1 / 1 selected');
+		await expect.element(page.getByRole('checkbox', { name: 'Deselect all' })).toBeVisible();
+	});
+
 	it('offers the same action in the row context menu', async () => {
 		render(SidebarNavigationHarness);
 

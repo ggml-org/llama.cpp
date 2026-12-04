@@ -1,5 +1,5 @@
-// Archiving files a conversation away in the sidebar's Archived section, out of the
-// Pinned, group and Ungrouped sections, and keeps its pin and group so a restore puts
+// Archiving files a conversation away with its fork family, out of the Pinned, group
+// and Ungrouped sections, and keeps its pin and group so a restore puts
 // it back where it was. A chat given a home elsewhere instead - pinned, or moved into a
 // group - comes back on its own, so such an action on a filed-away chat never reads as
 // doing nothing.
@@ -11,8 +11,7 @@ vi.mock('#lib/services/database.service.ts', () => ({
 		bulkSetConversationsArchived: vi.fn(),
 		bulkToggleConversationPins: vi.fn(),
 		setConversationsGroup: vi.fn(),
-		toggleConversationPin: vi.fn(),
-		updateConversation: vi.fn()
+		toggleConversationPin: vi.fn()
 	}
 }));
 
@@ -24,7 +23,6 @@ const bulkSetConversationsArchivedMock = vi.mocked(DatabaseService.bulkSetConver
 const bulkToggleConversationPinsMock = vi.mocked(DatabaseService.bulkToggleConversationPins);
 const setConversationsGroupMock = vi.mocked(DatabaseService.setConversationsGroup);
 const toggleConversationPinMock = vi.mocked(DatabaseService.toggleConversationPin);
-const updateConversationMock = vi.mocked(DatabaseService.updateConversation);
 
 function makeConversation(overrides: Partial<DatabaseConversation> = {}): DatabaseConversation {
 	return {
@@ -59,9 +57,6 @@ beforeEach(() => {
 	toggleConversationPinMock.mockReset();
 	toggleConversationPinMock.mockResolvedValue(false);
 
-	updateConversationMock.mockReset();
-	updateConversationMock.mockResolvedValue(undefined);
-
 	conversationsStore.conversations = [];
 	conversationsStore.activeConversation = null;
 });
@@ -72,7 +67,7 @@ describe('setConversationArchived', () => {
 
 		await conversationsStore.setConversationArchived('conv-1', true);
 
-		expect(updateConversationMock).toHaveBeenCalledWith('conv-1', { archived: true });
+		expect(bulkSetConversationsArchivedMock).toHaveBeenCalledWith(['conv-1'], true);
 		expect(conversationsStore.conversations[0]?.archived).toBe(true);
 	});
 
@@ -89,13 +84,25 @@ describe('setConversationArchived', () => {
 
 		await conversationsStore.setConversationArchived('conv-1', false);
 
-		expect(updateConversationMock).toHaveBeenCalledWith('conv-1', { archived: false });
+		expect(bulkSetConversationsArchivedMock).toHaveBeenCalledWith(['conv-1'], false);
 		expect(conversationsStore.conversations[0]?.archived).toBe(false);
+	});
+
+	it('files the whole fork family away together', async () => {
+		conversationsStore.conversations = [
+			makeConversation(),
+			makeConversation({ forkedFromConversationId: 'conv-1', id: 'conv-2' })
+		];
+
+		await conversationsStore.setConversationArchived('conv-2', true);
+
+		expect(bulkSetConversationsArchivedMock).toHaveBeenCalledWith(['conv-1', 'conv-2'], true);
+		expect(conversationsStore.conversations.every((c) => c.archived)).toBe(true);
 	});
 
 	it('keeps the row as it is when the write fails', async () => {
 		showConversation();
-		updateConversationMock.mockRejectedValue(new Error('IndexedDB is closed'));
+		bulkSetConversationsArchivedMock.mockRejectedValue(new Error('IndexedDB is closed'));
 
 		await conversationsStore.setConversationArchived('conv-1', true);
 
@@ -154,7 +161,7 @@ describe('a filed-away chat given a home elsewhere', () => {
 
 		await conversationsStore.toggleConversationPin('conv-1');
 
-		expect(updateConversationMock).toHaveBeenCalledWith('conv-1', { archived: false });
+		expect(bulkSetConversationsArchivedMock).toHaveBeenCalledWith(['conv-1'], false);
 		expect(conversationsStore.conversations[0]?.archived).toBe(false);
 		expect(conversationsStore.conversations[0]?.pinned).toBe(true);
 	});
@@ -165,7 +172,7 @@ describe('a filed-away chat given a home elsewhere', () => {
 
 		await conversationsStore.toggleConversationPin('conv-1');
 
-		expect(updateConversationMock).not.toHaveBeenCalled();
+		expect(bulkSetConversationsArchivedMock).not.toHaveBeenCalled();
 		expect(conversationsStore.conversations[0]?.archived).toBe(true);
 	});
 

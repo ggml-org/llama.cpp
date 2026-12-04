@@ -180,8 +180,13 @@
 	let renameDraft = $state('');
 	let renameOriginalTitle = $state('');
 
+	// a filed-away chat shows in no section, so a selection never reaches it
+	const sidebarConversations = $derived(
+		conversationsStore.conversations.filter((c) => !c.archived)
+	);
+
 	const renderedOrderIds = $derived(
-		buildConversationTree(conversationsStore.conversations).map((t) => t.conversation.id)
+		buildConversationTree(sidebarConversations).map((t) => t.conversation.id)
 	);
 
 	const allSelectedArePinned = $derived.by(() => {
@@ -220,23 +225,8 @@
 		return false;
 	});
 
-	// the whole selection filed away is the only selection Restore answers to
-	const allSelectedArchived = $derived.by(() => {
-		if (selectedIds.size === 0) return false;
-
-		const convs = conversationsStore.conversations;
-
-		for (const id of selectedIds) {
-			const c = convs.find((conv) => conv.id === id);
-
-			if (!c || !c.archived) return false;
-		}
-
-		return true;
-	});
-
 	const visibleSelectionStats = $derived.by(() => {
-		const visibleIds = conversationsStore.conversations.map((c) => c.id);
+		const visibleIds = sidebarConversations.map((c) => c.id);
 
 		let selectedVisible = 0;
 
@@ -272,7 +262,7 @@
 	}
 
 	function toggleSelectAllVisible() {
-		const visibleIds = conversationsStore.conversations.map((c) => c.id);
+		const visibleIds = sidebarConversations.map((c) => c.id);
 		const allSelected = visibleIds.length > 0 && visibleIds.every((id) => selectedIds.has(id));
 
 		if (allSelected) {
@@ -299,13 +289,22 @@
 		await conversationsStore.bulkToggleConversationPin(ids);
 	}
 
-	/** Files the selection away, or brings it all back once every one of it rests in the archive. */
-	async function handleBulkArchiveToggle() {
+	/** A chat filed away, with its fork family, leaves the sidebar and so the selection. */
+	function dropArchivedFromSelection() {
+		const shown = new Set(sidebarConversations.map((c) => c.id));
+
+		for (const id of [...selectedIds]) {
+			if (!shown.has(id)) selectedIds.delete(id);
+		}
+	}
+
+	async function handleBulkArchive() {
 		const ids = Array.from(selectedIds);
 
 		if (ids.length === 0) return;
 
-		await conversationsStore.bulkSetConversationsArchived(ids, !allSelectedArchived);
+		await conversationsStore.bulkSetConversationsArchived(ids, true);
+		dropArchivedFromSelection();
 	}
 
 	async function handleBulkExport() {
@@ -397,6 +396,7 @@
 		if (!id) return;
 
 		await conversationsStore.setConversationArchived(id, true);
+		dropArchivedFromSelection();
 	}
 
 	function handleArchiveCancel() {
@@ -707,7 +707,6 @@
 					class="flex min-h-0 flex-1 flex-col overflow-y-auto opacity-(--sidebar-fade) max-md:pb-6 max-md:mask-[linear-gradient(to_bottom,black_calc(100%-1.5rem),transparent)]"
 				>
 					<SidebarNavigationConversationList
-						{allSelectedArchived}
 						{allSelectedArePinned}
 						allVisibleSelected={visibleSelectionStats.visibleCount > 0 &&
 							visibleSelectionStats.selectedVisibleCount === visibleSelectionStats.visibleCount}
@@ -715,7 +714,7 @@
 						conversations={conversationsStore.conversations}
 						{currentChatId}
 						{isSelectionMode}
-						onBulkArchiveToggle={handleBulkArchiveToggle}
+						onBulkArchive={handleBulkArchive}
 						onBulkDelete={handleBulkDelete}
 						onBulkExport={handleBulkExport}
 						onBulkPinToggle={handleBulkPinToggle}

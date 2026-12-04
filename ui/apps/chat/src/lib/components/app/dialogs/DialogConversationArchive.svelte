@@ -15,7 +15,7 @@
 	bind:open
 	cancelText="Cancel"
 	confirmText="Archive"
-	description="The conversation leaves the sidebar until you restore it. Its messages, pin and group are kept, and restoring it puts it back where it was."
+	description="The conversation and its forks leave the sidebar until you restore them or write in one again. Their messages, pin and group are kept, and restoring puts them back where they were."
 	icon={Archive}
 	{onCancel}
 	{onConfirm}

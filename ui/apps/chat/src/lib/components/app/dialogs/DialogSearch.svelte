@@ -188,8 +188,8 @@
 	const contentEntries = $derived(
 		needle
 			? contentMatches
-					// a filed-away chat does not slip in through its messages either
-					.filter(({ conversation }) => showArchived || !conversation.archived)
+					// a filed-away chat does not slip in through its messages: it shows in Archived
+					.filter(({ conversation }) => !conversation.archived)
 					.map(({ conversation, snippet }) => ({
 						...chatEntry(conversation, snippet),
 						id: `message-${conversation.id}`

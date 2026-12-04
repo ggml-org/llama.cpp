@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { Checkbox } from '@ggml-org/llama-ui/ui/checkbox';
-	import { Archive, ArchiveRestore, Download, Pin, PinOff, Trash2, X } from '@lucide/svelte';
+	import { Archive, Download, Pin, PinOff, Trash2, X } from '@lucide/svelte';
 	import {
 		ActionIcon,
 		DialogConfirmation,
@@ -14,11 +14,10 @@
 		visibleCount: number;
 		allVisibleSelected: boolean;
 		someVisibleSelected: boolean;
-		allSelectedArchived: boolean;
 		someSelectedPinned: boolean;
 		pinStateIsMixed: boolean;
 		onSelectAllToggle: () => void;
-		onBulkArchiveToggle: () => void;
+		onBulkArchive: () => void;
 		onBulkPinToggle: () => void;
 		onBulkExport: () => void;
 		onBulkDelete: () => void;
@@ -26,10 +25,9 @@
 	}
 
 	let {
-		allSelectedArchived,
 		allVisibleSelected,
 		class: className = '',
-		onBulkArchiveToggle,
+		onBulkArchive,
 		onBulkDelete,
 		onBulkExport,
 		onBulkPinToggle,
@@ -49,15 +47,8 @@
 		showDeleteDialog = true;
 	}
 
-	// filing a selection away takes it out of the sidebar, so it asks first;
-	// restoring it does not
+	// filing a selection away takes it out of the sidebar, so it asks first
 	function handleArchiveClick() {
-		if (allSelectedArchived) {
-			onBulkArchiveToggle();
-
-			return;
-		}
-
 		showArchiveDialog = true;
 	}
 
@@ -90,19 +81,7 @@
 
 	const pinDisabled = $derived(!hasSelection || pinStateIsMixed);
 
-	// a selection entirely filed away offers Restore, any other one offers Archive,
-	// so the action is never ambiguous about what it will do to the selection
-	const archiveTooltip = $derived(
-		!hasSelection
-			? 'Archive'
-			: allSelectedArchived
-				? selectedCount === 1
-					? 'Restore'
-					: 'Restore all'
-				: selectedCount === 1
-					? 'Archive'
-					: 'Archive all'
-	);
+	const archiveTooltip = $derived(selectedCount > 1 ? 'Archive all' : 'Archive');
 </script>
 
 <div
@@ -144,7 +123,7 @@
 				? 'opacity-100'
 				: 'opacity-40'}"
 			disabled={!hasSelection}
-			icon={allSelectedArchived ? ArchiveRestore : Archive}
+			icon={Archive}
 			iconSize="size-icon-sm"
 			onclick={handleArchiveClick}
 			size="sm"
@@ -200,7 +179,7 @@
 	onCancel={() => (showArchiveDialog = false)}
 	onConfirm={() => {
 		showArchiveDialog = false;
-		onBulkArchiveToggle();
+		onBulkArchive();
 	}}
 />
 
