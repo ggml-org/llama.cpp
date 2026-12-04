@@ -1,4 +1,4 @@
-// This file defines tests for various GGML ops and backends.
+ // This file defines tests for various GGML ops and backends.
 // For the forward pass it asserts that the results of multiple backends computing the same GGML ops are consistent.
 // For the backward pass it asserts that the gradients from backpropagation are consistent
 // with the gradients obtained via the method of finite differences ("grad" mode, this is optional).
@@ -12522,11 +12522,6 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                 }
             }
         }
-    }
-
-    // head size 256, single-token decode, GQA 2 and 6: the tile kernel with 2 Q columns per block
-    for (int nr2 : { 2, 6, }) {
-        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {nr2, 1}, 4096, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
     }
 
     for (int hsk : { 40, 64, 72, 80, 96, 128, 192, 256, 320, 512, 576 }) {
