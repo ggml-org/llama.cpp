@@ -1686,17 +1686,10 @@ bool llama_context::copy_h_nextn_dev_rows(const llama_context * src, int64_t src
     if (b_src == nullptr || b_dst == nullptr) {
         return false;
     }
-    const size_t n_bytes = (size_t) n_rows * n_embd * sizeof(float);
-    // create a throwaway ggml context with two 1D views pointing at the row ranges
-    ggml_context_ptr ctx_v(ggml_init({ n_bytes, nullptr, false }));
-    auto * v_src = ggml_new_tensor_1d(ctx_v.get(), GGML_TYPE_F32, n_rows * n_embd);
-    auto * v_dst = ggml_new_tensor_1d(ctx_v.get(), GGML_TYPE_F32, n_rows * n_embd);
-    v_src->data   = (char *) src->h_nextn_dev->data + src_row0 * src->h_nextn_dev->nb[1];
-    v_dst->data   = (void *) ((char *)       h_nextn_dev->data     + dst_row0 * h_nextn_dev->nb[1]);
-    v_src->nb[0]  = sizeof(float);
-    v_dst->nb[0]  = sizeof(float);
-    v_src->buffer = src->h_nextn_dev->buffer;
-    v_dst->buffer = h_nextn_dev->buffer;
+    // throwaway ggml context with two 1D views pointing at the row ranges (views only need object metadata)
+    ggml_context_ptr ctx_v(ggml_init({ 4 * ggml_tensor_overhead(), nullptr, true }));
+    auto * v_src = ggml_view_1d(ctx_v.get(), src->h_nextn_dev, n_rows * n_embd, src_row0 * src->h_nextn_dev->nb[1]);
+    auto * v_dst = ggml_view_1d(ctx_v.get(), h_nextn_dev,      n_rows * n_embd, dst_row0 * h_nextn_dev->nb[1]);
     ggml_backend_tensor_copy_async(b_src, b_dst, v_src, v_dst);
     return true;
 }
@@ -1721,9 +1714,10 @@ bool llama_context::copy_h_nextn_rows(int64_t row_dst, int64_t row_src, int64_t 
     const int64_t ne0 = h_nextn_dev->ne[0];
     const size_t  nb1 = h_nextn_dev->nb[1];
 
-    ggml_tensor * t_src = ggml_view_2d(ctx_h_nextn_dev.get(), h_nextn_dev, ne0, n_rows, nb1, row_src * nb1);
-    ggml_tensor * t_dst = ggml_view_2d(ctx_h_nextn_dev.get(), h_nextn_dev, ne0, n_rows, nb1, row_dst * nb1);
-
+    // throwaway context for the two views; the persistent ctx's pool only fits h_nextn_dev itself
+    ggml_context_ptr ctx_v(ggml_init({ 4 * ggml_tensor_overhead(), nullptr, true }));
+    ggml_tensor * t_src = ggml_view_2d(ctx_v.get(), h_nextn_dev, ne0, n_rows, nb1, row_src * nb1);
+    ggml_tensor * t_dst = ggml_view_2d(ctx_v.get(), h_nextn_dev, ne0, n_rows, nb1, row_dst * nb1);
     ggml_backend_tensor_copy_async(h_nextn_backend, h_nextn_backend, t_src, t_dst);
 
     // ordered after the copy, so the next reader of the destination rows waits for it
