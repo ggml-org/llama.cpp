@@ -3716,8 +3716,8 @@ struct test_bin_bcast : public test_case {
             ggml_set_name(b[i], (std::string("b") + std::to_string(i)).c_str());
         }
 
-        // The backward pass supports broadcasting only for GGML_ADD:
-        const bool grad_supported = op == ggml_add && type_dst == GGML_TYPE_COUNT && ggml_are_same_shape(a, b[0]) && nf == 1 && !perm1;
+        // The backward pass supports broadcasting of b for ADD, SUB, MUL and DIV:
+        const bool grad_supported = type_dst == GGML_TYPE_COUNT && nf == 1 && !perm1 && !src_overlap;
         if (grad_supported) {
             ggml_set_param(a);
             ggml_set_param(b[0]);
@@ -3757,6 +3757,11 @@ struct test_bin_bcast : public test_case {
 
     bool grad_precise() override {
         return op == ggml_div;
+    }
+
+    int64_t grad_nmax() override {
+        // the numerical gradient of DIV is too noisy in FP32 for larger tensors
+        return op == ggml_div ? 4000 : test_case::grad_nmax();
     }
 
     double max_nmse_err() override {
