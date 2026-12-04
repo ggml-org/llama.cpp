@@ -12462,7 +12462,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                 test_cases.emplace_back(new test_short_conv_sched(256, 70, 2, H, 0, res, 4, in_place));
             }
         }
-        for (int64_t Ts : { 8, 9 }) {
+        for (int64_t Ts : { 1, 8, 9 }) {
             test_cases.emplace_back(new test_short_conv_sched(1024, Ts, 2, H, 0, true, 4, true));
         }
         test_cases.emplace_back(new test_short_conv_sched(1024, 100, 2, H, 4, true));

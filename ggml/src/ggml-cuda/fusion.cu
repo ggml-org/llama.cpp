@@ -1878,15 +1878,15 @@ static int ggml_cuda_try_fuse_short_conv(ggml_backend_cuda_context * cuda_ctx, g
     constexpr int64_t one_run_max = 8;
 
     if (opt) {
-        if (Ts > one_run_max) {
-            // the runs read cur until the last one writes dst, so dst must not be in place over cur
-            opt->add_alloc_dep(opt->user_data, const_cast<ggml_tensor *>(cur), dst);
-            if (kw == 1 && opt->add_scratch) {
-                // memory for a copy of past when past is the state cell, the CONCAT keeps a reference to it
-                ggml_tensor * scratch = opt->add_scratch(opt->user_data, K1*C*S*sizeof(float), cgraph->nodes[i], dst);
-                scratch->extra = dst;
-                cgraph->nodes[i]->extra = scratch;
-            }
+        // the scheduler adds the dep and the scratch as graph nodes, so they must not depend on the ubatch: other nodes make it allocate the graph again
+        // the runs read cur until the last one writes dst, so dst must not be in place over cur
+        opt->add_alloc_dep(opt->user_data, const_cast<ggml_tensor *>(cur), dst);
+        // memory for a copy of past when past is the state cell, the CONCAT keeps a reference to it
+        // with the SET_ROWS store of the rollback slots, runs have kw > 1 and past is not copied
+        if (cgraph->nodes[cpy_idx]->op == GGML_OP_CPY && opt->add_scratch) {
+            ggml_tensor * scratch = opt->add_scratch(opt->user_data, K1*C*S*sizeof(float), cgraph->nodes[i], dst);
+            scratch->extra = dst;
+            cgraph->nodes[i]->extra = scratch;
         }
         return n - 1;
     }
@@ -2550,7 +2550,7 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
         }
     }
     for (int i = 0; i < cgraph->n_nodes; ++i) {
-        // the Inkling 2 short conv: an alloc dep and scratch memory for long sequences
+        // the Inkling 2 short conv: an alloc dep and scratch memory for every ubatch
         if (cgraph->nodes[i]->op == GGML_OP_CONCAT) {
             if (const int n = ggml_cuda_try_fuse_short_conv(cuda_ctx, cgraph, i, params)) {
                 i += n;
