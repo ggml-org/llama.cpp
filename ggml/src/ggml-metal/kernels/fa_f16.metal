@@ -19,7 +19,7 @@
     bfloat, \
     float,  \
     float,  \
-    half
+    bfloat
 
 #define FA_TYPES_F32 \
     half,  \
