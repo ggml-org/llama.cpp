@@ -39,6 +39,7 @@ import {
 	MimeTypePrefix,
 	ToolCallType
 } from '#lib/enums/index.ts';
+import { EditSystemPromptService } from '#lib/services/edit-system-prompt.service.ts';
 import { ChatService } from '#lib/services/index.ts';
 import { ReadMediaService } from '#lib/services/read-media.service.ts';
 import { SandboxService } from '#lib/services/sandbox.service.ts';
@@ -489,6 +490,10 @@ class AgenticStore {
 			const args = this.parseToolArguments(toolCall.function.arguments);
 
 			if (toolName === BuiltInTool.BROWSER_GET_DATETIME) return executeGetDatetimeTool();
+
+			if (toolName === BuiltInTool.BROWSER_EDIT_SYSTEM_PROMPT) {
+				return EditSystemPromptService.executeTool(args, conversationId);
+			}
 
 			if (toolName === BuiltInTool.SERVER_GET_INFO) return executeBrowserInfoTool();
 

@@ -42,6 +42,7 @@ export enum GlobSearchType {
  * the UI while keeping a single wire name.
  */
 export enum BuiltInTool {
+	BROWSER_EDIT_SYSTEM_PROMPT = 'edit_system_prompt',
 	BROWSER_GET_DATETIME = 'get_datetime',
 	BROWSER_READ_MEDIA = 'read_media',
 	BROWSER_RUN_JAVASCRIPT = 'run_javascript',
@@ -53,6 +54,14 @@ export enum BuiltInTool {
 	SERVER_GREP_SEARCH = 'grep_search',
 	SERVER_READ_FILE = 'read_file',
 	SERVER_WRITE_FILE = 'write_file'
+}
+
+/** Wire values of the `edit_system_prompt` `action` parameter */
+export enum EditSystemPromptAction {
+	APPEND = 'append',
+	REMOVE = 'remove',
+	SET = 'set',
+	SHOW = 'show'
 }
 
 /** Wire values of the `search_chats` `message_selection` parameter */

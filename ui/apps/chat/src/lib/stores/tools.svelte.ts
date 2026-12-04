@@ -10,6 +10,7 @@
 import { AGENTIC_ENABLED } from '#lib/constants/app.constants.ts';
 import {
 	buildBrowserInfoToolDefinition,
+	buildEditSystemPromptToolDefinition,
 	buildGetDatetimeToolDefinition,
 	buildReadMediaToolDefinition,
 	buildSearchChatsToolDefinition,
@@ -119,6 +120,7 @@ class ToolsStore {
 
 	get browserTools(): OpenAIToolDefinition[] {
 		const tools: OpenAIToolDefinition[] = [
+			buildEditSystemPromptToolDefinition(),
 			buildGetDatetimeToolDefinition(),
 			buildSandboxToolDefinition(!!settingsStore.config.symbolicMathEnabled),
 			// disabled by default, see searchChatsDefaultDisabledMigration
