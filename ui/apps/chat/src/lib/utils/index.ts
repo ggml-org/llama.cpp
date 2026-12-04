@@ -433,6 +433,13 @@ export { uuid } from './uuid';
 // CSS utilities
 export { remToPx } from './css';
 
+// Menus opened from the chat form, or from the row under it
+export {
+	chatFormCardAnchor,
+	type ChatFormMenuAnchor,
+	sideOffsetToChatFormBottom
+} from './chat-form-menu';
+
 // Audio format helper (used by agentic store and chat service)
 export { getAudioInputFormat } from './audio-format';
 export {

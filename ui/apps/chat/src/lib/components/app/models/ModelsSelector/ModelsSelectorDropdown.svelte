@@ -12,6 +12,8 @@
 		ModelsSelectorOption
 	} from '#lib/components/app/index.ts';
 	import {
+		CHAT_FORM_CONTROL_TEXT_CLASS,
+		CHAT_FORM_PANEL_GAP_PX,
 		MODEL_ICON,
 		MODEL_TRIGGER_CLEAR_CLASS,
 		MODEL_TRIGGER_CONTENT_CLASS
@@ -22,7 +24,13 @@
 	import { modelsStore, uiStore } from '#lib/stores/index.ts';
 	import type { ModelOption, ModelRowDress, ModelSidecarBadge } from '#lib/types/models.js';
 	import type { ModelItem } from '#lib/utils/index.ts';
-	import { isDefaultOrgModel, modelLoadFraction, repoOf } from '#lib/utils/index.ts';
+	import {
+		chatFormCardAnchor,
+		isDefaultOrgModel,
+		modelLoadFraction,
+		repoOf,
+		sideOffsetToChatFormBottom
+	} from '#lib/utils/index.ts';
 
 	interface Props {
 		/** The selector state this shell renders; the owner derives it once. */
@@ -65,11 +73,20 @@
 	// clear means no fill and no blur at rest, so it shows the colour behind it
 	const triggerClass = $derived(
 		buttonVariants({
-			class: triggerVariant === 'ghost' ? MODEL_TRIGGER_CLEAR_CLASS : undefined,
+			class: [
+				CHAT_FORM_CONTROL_TEXT_CLASS,
+				triggerVariant === 'ghost' ? MODEL_TRIGGER_CLEAR_CLASS : undefined
+			],
 			size: 'xs',
 			variant: triggerVariant
 		})
 	);
+
+	let triggerRef = $state<HTMLElement | null>(null);
+	// under the chat form the menu opens upward, its bottom edge level with the form's
+	const formOffset = $derived(open ? sideOffsetToChatFormBottom(triggerRef) : undefined);
+	// inside the form's card it opens clear of the card, under it or above it
+	const cardAnchor = $derived(open ? chatFormCardAnchor(triggerRef) : null);
 
 	const selectedOption = $derived(ms.getDisplayOption());
 	const triggerModel = $derived(selectedOption?.model ?? null);
@@ -179,6 +196,7 @@
 			{#snippet child({ props })}
 				<DropdownMenu.Trigger
 					{...props}
+					bind:ref={triggerRef}
 					class={[
 						triggerClass,
 						'relative max-md:h-8 max-md:px-2.25 max-md:text-body-sm',
@@ -206,6 +224,7 @@
 	<DropdownMenu.Content
 		align="end"
 		class="flex w-full flex-col overflow-hidden md:min-w-80 md:w-md max-w-[calc(100vw-2rem)] p-0! max-h-[min(40rem,calc(var(--bits-dropdown-menu-content-available-height)-1rem))]"
+		customAnchor={cardAnchor}
 		data-under-details={uiStore.isModelDetailsOpen || undefined}
 		onCloseAutoFocus={(event) => {
 			// bits-ui re-mounts the focus scope when the drawer opens or closes, so this runs with the menu still open; trigger focus would show its tooltip
@@ -218,6 +237,8 @@
 			if (uiStore.isModelDetailsOpen) event.preventDefault();
 		}}
 		onOpenAutoFocus={(event) => event.preventDefault()}
+		side={formOffset === undefined ? undefined : 'top'}
+		sideOffset={cardAnchor ? CHAT_FORM_PANEL_GAP_PX : formOffset}
 	>
 		<DropdownMenuSearchable
 			emptyMessage={ms.emptyMessage}

@@ -1,7 +1,7 @@
 <script lang="ts">
 	import * as Popover from '@ggml-org/llama-ui/ui/popover';
 	import SettingsChatToolsTab from '#lib/components/app/settings/SettingsChat/SettingsChatToolsTab.svelte';
-	import { ATTACHMENT_MENU_TEXT, CHAT_FORM_PANEL_OFFSET } from '#lib/constants/index.ts';
+	import { ATTACHMENT_MENU_TEXT, CHAT_FORM_PANEL_GAP_PX } from '#lib/constants/index.ts';
 
 	interface Props {
 		/** The chat form's card: the panel opens under it, as wide as it is. */
@@ -25,7 +25,7 @@
 		class="max-h-(--bits-popover-content-available-height) w-(--bits-popover-anchor-width) overflow-y-auto rounded-xl p-3"
 		customAnchor={anchor}
 		side="bottom"
-		sideOffset={CHAT_FORM_PANEL_OFFSET}
+		sideOffset={CHAT_FORM_PANEL_GAP_PX}
 	>
 		<SettingsChatToolsTab />
 	</Popover.Content>

@@ -34,6 +34,9 @@ export const GLASS_KEY_CLASS =
 export const TAB_SURFACE_ACTIVE_CLASS =
 	'matte-key bg-muted/60 border-border/10 text-accent-foreground hover:bg-primary/15';
 
+/** The chat form's card: the input and its keys, without the row of controls under it. */
+export const CHAT_FORM_INPUT_AREA_SELECTOR = '[data-slot="input-area"]';
+
 /** Selects the focused chat-form input (either renderer) to restore focus after model actions. */
 export const CHAT_INPUT_FOCUS_SELECTOR =
 	'[data-slot="input-area"] textarea, [data-slot="input-area"] [contenteditable="true"]';
@@ -70,6 +73,20 @@ export const ICON_CLASS_XS = 'size-icon-xs';
  * so it shows exactly the colour behind it.
  */
 export const MODEL_TRIGGER_CLEAR_CLASS = 'bg-transparent backdrop-blur-none';
+
+/**
+ * The small controls around the chat form (the model, folder, system message and background tasks
+ * chips) on top of the `xs` button: one row's height, and text as large as the form's own.
+ */
+export const CHAT_FORM_CONTROL_TEXT_CLASS = 'h-6 py-0 text-body-sm font-normal';
+
+/**
+ * The surface of a key in the chat form, as the + button wears it: the page's own fill, lifted by
+ * the key's edge and shadow. A phone's model selector takes it too, so the form's controls read as
+ * one row of keys.
+ */
+export const CHAT_FORM_KEY_SURFACE_CLASS =
+	'bg-background shadow-(--elevation-key) dark:bg-muted-foreground/15';
 
 /**
  * The content of any model selector's trigger button, pulled in by 4px where a model id ends with

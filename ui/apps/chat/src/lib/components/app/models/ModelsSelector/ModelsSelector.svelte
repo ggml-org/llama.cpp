@@ -11,6 +11,8 @@
 		ModelsSelectorSheet
 	} from '#lib/components/app/index.ts';
 	import {
+		CHAT_FORM_CONTROL_TEXT_CLASS,
+		CHAT_FORM_KEY_SURFACE_CLASS,
 		DROPDOWN_MENU_CONTENT_SEARCH_SELECTOR,
 		MODEL_ICON,
 		MODEL_TRIGGER_CLEAR_CLASS,
@@ -55,17 +57,25 @@
 		useGlobalSelection = false
 	}: Props = $props();
 
-	// clear means no fill and no blur at rest, so it shows the colour behind it
+	// a phone opens the picker in a drawer, a desktop keeps the anchored dropdown
+	let isMobile = $derived(deviceStore.isMobile);
+
+	// clear means no fill and no blur at rest, so it shows the colour behind it; in a phone's chat
+	// form the trigger is a key like the + beside it
 	const triggerClass = $derived(
 		buttonVariants({
-			class: triggerVariant === 'ghost' ? MODEL_TRIGGER_CLEAR_CLASS : undefined,
+			class: [
+				CHAT_FORM_CONTROL_TEXT_CLASS,
+				triggerVariant !== 'ghost'
+					? undefined
+					: isMobile
+						? CHAT_FORM_KEY_SURFACE_CLASS
+						: MODEL_TRIGGER_CLEAR_CLASS
+			],
 			size: 'xs',
 			variant: triggerVariant
 		})
 	);
-
-	// a phone opens the picker in a drawer, a desktop keeps the anchored dropdown
-	let isMobile = $derived(deviceStore.isMobile);
 
 	// one setting for every model id in the selector: the trigger, the dropdown's rows and the
 	// sheet's. A phone, where the selector is narrow, needs its own setting too
@@ -82,8 +92,13 @@
 	);
 
 	/** A phone's trigger: a finger's size, and the body text a phone reads. */
-	const MODEL_TRIGGER_PHONE_CLASS =
-		'relative max-md:h-7 max-md:gap-1.5 max-md:px-2.25 max-md:text-body-sm';
+	const MODEL_TRIGGER_PHONE_CLASS = $derived([
+		'relative max-md:gap-1.5 max-md:text-body-sm',
+		// as a key of the chat form it is as tall and as round as the keys beside it
+		triggerVariant === 'ghost'
+			? 'max-md:h-9 max-md:rounded-full max-md:px-3.5'
+			: 'max-md:h-8 max-md:px-2.25'
+	]);
 
 	let isOpen = $state(false);
 	let highlightedId = $state<string | null>(null);
