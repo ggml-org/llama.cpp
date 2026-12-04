@@ -51,6 +51,9 @@ export const DROPDOWN_MENU_CONTENT_SEARCH_SELECTOR = '[data-slot="dropdown-menu-
  */
 export const SELECTOR_GROUP_STICKY_OFFSET = 'top: calc(var(--dropdown-sticky-height, 0px) - 1px)';
 
+/** A model's name in the selector's list, lighter than the section headings above it. */
+export const MODELS_SELECTOR_NAME_CLASS = 'font-normal';
+
 /** Column grid shared by every row of the models manager table. Below md the context,
  *  status and actions columns are dropped, so a phone gives the whole width to the
  *  model id and floats the row's last cell at the row's end. */

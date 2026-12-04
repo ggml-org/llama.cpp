@@ -16,7 +16,7 @@
 	import { ModelDraftSidecars } from '@ggml-org/llama-ui/models';
 	import { Badge } from '@ggml-org/llama-ui/ui/badge';
 	import { ChevronDown, ChevronRight } from '@lucide/svelte';
-	import { SETTINGS_KEYS } from '#lib/constants/index.ts';
+	import { MODELS_SELECTOR_NAME_CLASS, SETTINGS_KEYS } from '#lib/constants/index.ts';
 	import { KeyboardKey, ServerModelStatus } from '#lib/enums/index.ts';
 	import { modelsStore, settingsStore } from '#lib/stores/index.ts';
 	import type { ModelOption } from '#lib/types/models.js';
@@ -107,6 +107,7 @@
 			hideQuantization
 			modalities={option.modalities}
 			modelId={option.model}
+			nameClass={MODELS_SELECTOR_NAME_CLASS}
 			tags={option.tags}
 			title={option.model}
 		/>

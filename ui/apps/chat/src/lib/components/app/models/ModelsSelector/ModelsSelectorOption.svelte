@@ -19,7 +19,11 @@
 		ModelRowActions,
 		ModelVoiceRole
 	} from '#lib/components/app/index.ts';
-	import { MODEL_LOAD_ICONS, SETTINGS_KEYS } from '#lib/constants/index.ts';
+	import {
+		MODEL_LOAD_ICONS,
+		MODELS_SELECTOR_NAME_CLASS,
+		SETTINGS_KEYS
+	} from '#lib/constants/index.ts';
 	import { ServerModelStatus } from '#lib/enums/index.ts';
 	import {
 		modelsStore,
@@ -213,6 +217,7 @@
 					hideQuantization
 					modalities={option.modalities}
 					modelId={option.model}
+					nameClass={MODELS_SELECTOR_NAME_CLASS}
 					tags={option.tags}
 				/>
 
