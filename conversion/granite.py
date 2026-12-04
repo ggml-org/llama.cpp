@@ -824,8 +824,24 @@ class GraniteDoclingV2Model(GraniteModel):
 
     model_arch = gguf.MODEL_ARCH.GRANITE
 
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.n_main_layers = self.block_count
+        mtp_layer_ids = {
+            int(match.group(1))
+            for name in self.model_tensors
+            if (match := re.match(r"mtp\.layers\.(\d+)\.", name))
+        }
+        self.n_mtp_layers = max(mtp_layer_ids, default=-1) + 1
+        if mtp_layer_ids != set(range(self.n_mtp_layers)):
+            raise ValueError(f"Granite Docling MTP layer ids are not contiguous: {sorted(mtp_layer_ids)}")
+        self.block_count += self.n_mtp_layers
+        self.tensor_map = gguf.get_tensor_name_map(self.model_arch, self.block_count)
+
     def set_gguf_parameters(self):
         super().set_gguf_parameters()
+        if self.n_mtp_layers:
+            self.gguf_writer.add_nextn_predict_layers(self.n_mtp_layers)
 
         # stream 0 is the base image embedding, streams 1..3 come from the
         # vision taps. HF adds tap j *after* decoder layer j, while the runtime
@@ -833,9 +849,9 @@ class GraniteDoclingV2Model(GraniteModel):
         # value is the plane index in the [base | tap0 | tap1 | tap2] row.
         vision_config = self.hparams.get("vision_config", {})
         n_taps = len(vision_config.get("deepstack_visual_indexes", [])) or 3
-        deepstack_mapping = [-1] * self.block_count
+        deepstack_mapping = [-1] * self.n_main_layers
         for j in range(n_taps):
-            if j + 1 < self.block_count:
+            if j + 1 < self.n_main_layers:
                 deepstack_mapping[j + 1] = j + 1
         self.gguf_writer.add_deepstack_mapping(deepstack_mapping)
         logger.info("gguf: (granite-docling-v2) deepstack_mapping = %s", deepstack_mapping)
@@ -862,12 +878,31 @@ class GraniteDoclingV2Model(GraniteModel):
         except ImportError:
             super().set_vocab()
 
+    @staticmethod
+    def _output_token_type(token: str, token_type: int) -> int:
+        # Granite Docling's XML-like output vocabulary is stored as HF special
+        # tokens, but llama-server suppresses CONTROL tokens in chat responses.
+        # Keep its document markup printable while retaining chat/EOG controls.
+        if (
+            token_type == gguf.TokenType.CONTROL
+            and token.startswith("<")
+            and not token.startswith("<|")
+            and token != "<end_of_utterance>"
+        ):
+            return int(gguf.TokenType.USER_DEFINED)
+        return token_type
+
+    def get_vocab_base(self) -> tuple[list[str], list[int], str]:
+        tokens, token_types, token_pre = super().get_vocab_base()
+        token_types = [
+            self._output_token_type(token, token_type)
+            for token, token_type in zip(tokens, token_types, strict=True)
+        ]
+        return tokens, token_types, token_pre
+
     @classmethod
     def filter_tensors(cls, item: tuple[str, Callable[[], Tensor]]) -> tuple[str, Callable[[], Tensor]] | None:
         name, _ = item
-        # speculative-decoding MTP layers are not supported by the runtime
-        if name.startswith("mtp.") or ".mtp." in name:
-            return None
         # the density router is an inference-time tiling heuristic; it does not
         # take part in the forward pass implemented by the runtime
         if name.startswith("model.density_router."):
@@ -875,6 +910,10 @@ class GraniteDoclingV2Model(GraniteModel):
         return super().filter_tensors(item)
 
     def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+        mtp = re.match(r"mtp\.layers\.(\d+)\.(.+)", name)
+        if mtp:
+            bid = self.n_main_layers + int(mtp.group(1))
+            name = f"mtp.layers.{bid}.{mtp.group(2)}"
         if name.startswith("model.text_model."):
             name = "model." + name[len("model.text_model."):]
         # tied embeddings: the runtime reuses token_embd.weight
@@ -987,11 +1026,14 @@ class GraniteDoclingV2MmprojModel(MmprojModel):
     @classmethod
     def filter_tensors(cls, item: tuple[str, Callable[[], Tensor]]) -> tuple[str, Callable[[], Tensor]] | None:
         name, _ = item
-        if not name.startswith("model.vision_model."):
+        if not name.startswith(("model.vision_model.", "model.density_router.")):
             return None
         return super().filter_tensors(item)
 
     def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+        if name.startswith("model.density_router."):
+            yield ("v.density_router." + name.removeprefix("model.density_router."), data_torch)
+            return
         new_name = self._connector_map.get(name)
         if new_name is not None:
             yield (new_name, data_torch)
