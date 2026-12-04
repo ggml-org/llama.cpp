@@ -1042,11 +1042,19 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
 
         const size_t smem_a = NRA * N_MM_NK_TOTAL * sizeof(ggml_fp16_t);
         res.smem = smem_a;
+
+        if (tsrc0 == GGML_TYPE_F8_E4M3 && tsrc1 != GGML_TYPE_BF16) {
+            res.smem += 256*sizeof(uint16_t);
+        }
     } else {
         res.nr0 = 64;
         res.nr1 = 32;
 
         res.smem = prec_f32 ? 12288 : (bc_out ? 8192 : (4096 + 2048));
+
+        if (tsrc0 == GGML_TYPE_F8_E4M3 && !prec_f32) {
+            res.smem += 256*sizeof(uint16_t);
+        }
     }
 
     res.nsg = N_MM_SIMD_GROUP_X * N_MM_SIMD_GROUP_Y;

@@ -9,6 +9,28 @@ constant short   FC_mul_mm_r2           [[function_constant(FC_MUL_MM + 4)]];
 constant short   FC_mul_mm_r3           [[function_constant(FC_MUL_MM + 5)]];
 constant int32_t FC_mul_mm_id_map0_ne02 [[function_constant(FC_MUL_MM + 7)]];
 
+template<
+    typename S0, typename block_q, short nl,
+    void (*dequantize_func)(device const block_q *, short, thread typename value_type_4x4<S0>::type &),
+    typename T0, typename T1>
+struct mul_mm_dequant {
+    static inline void apply(device const block_q * x, short il, thread typename value_type_4x4<S0>::type & reg, threadgroup const half * lut) {
+        dequantize_func(x, il, reg);
+    }
+};
+
+template<short nl, void (*dequantize_func)(device const block_f8_e4m3 *, short, thread half4x4 &), typename T0, typename T1>
+struct mul_mm_dequant<half, block_f8_e4m3, nl, dequantize_func, T0, T1> {
+    static inline void apply(device const block_f8_e4m3 * x, short il, thread half4x4 & reg, threadgroup const half * lut) {
+        device const uint8_t * q = x->qs + 16*il;
+        for (int i = 0; i < 4; ++i) {
+            for (int j = 0; j < 4; ++j) {
+                reg[i][j] = lut[q[4*i + j]];
+            }
+        }
+    }
+};
+
 // each block_q contains 16*nl weights
 
 template<
@@ -41,6 +63,18 @@ kernel void kernel_mul_mm(
 
     threadgroup S0 * sa = (threadgroup S0 *)(shmem);
     threadgroup S1 * sb = (threadgroup S1 *)(shmem + NR0*NK*sizeof(S0));
+
+    constexpr bool use_lut = is_same<S0, half>::value && is_same<block_q, block_f8_e4m3>::value;
+
+    const size_t smem_lut = FC_mul_mm_bc_out ? 8192 : (NR0*NK*sizeof(S0) + NR1*NK*sizeof(S1));
+    threadgroup half * lut = (threadgroup half *)(shmem + smem_lut);
+
+    if (use_lut) {
+        for (int i = tiitg; i < 256; i += 128) {
+            lut[i] = (half) f8_e4m3_to_fp32(i);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
 
     const int im = tgpig.z;
     const int r0 = tgpig.y*NR0;
@@ -104,7 +138,7 @@ kernel void kernel_mul_mm(
             }
         } else {
             S0_4x4 temp_a;
-            dequantize_func(x, il, temp_a);
+            mul_mm_dequant<S0, block_q, nl, dequantize_func, T0, T1>::apply(x, il, temp_a, lut);
 
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
