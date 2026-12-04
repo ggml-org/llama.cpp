@@ -445,10 +445,14 @@ bool ggml_backend_is_cpu(ggml_backend_t backend) {
 void ggml_backend_cpu_set_n_threads(ggml_backend_t backend_cpu, int n_threads) {
     GGML_ASSERT(ggml_backend_is_cpu(backend_cpu));
 
-    // a virtual device can still run a graph that reads the context
-    ggml_backend_synchronize(backend_cpu);
-
     struct ggml_backend_cpu_context * ctx = (struct ggml_backend_cpu_context *)backend_cpu->context;
+
+    // a virtual device keeps its own thread count: -t is for the CPU device, like with GPU devices,
+    // otherwise every virtual device in layer split mode would use all the threads
+    if (ctx->worker != NULL) {
+        return;
+    }
+
     ctx->n_threads = n_threads;
 }
 
