@@ -628,7 +628,9 @@ def tune(cmd, out, max_mib):
     say()
     if not ok or max(abs(e) for e in errs) > 0.10:
         sys.exit(f"the runs do not fit the time model, was the machine busy? delete {out} and run again")
-    if cap >= full:
+    n_expert_used = trace[1]
+    n_zero = min(n_expert_used, 64) if f32(max(SHARES)) > 0.0 else 0
+    if cap >= full and all(n_slots_of(g, full, n_zero, n_expert_used) == len(g.layers) * g.n_expert for g in groups):
         say(f"all experts fit on {dev} ({full} MiB): drop {code('-cmoe')}, or tune a smaller cache with {code('--max-mib')}")
         return
     share, tps, tps0 = pick[max(pick)]
