@@ -564,6 +564,10 @@ def tune(cmd, out, max_mib):
     model = next((cmd[i + 1] for i, a in enumerate(cmd[:-1]) if a in ("-m", "--model")), None)
     if model is None:
         sys.exit("the server command needs -m")
+    split_mode = next((cmd[i + 1] for i, a in reversed(list(enumerate(cmd[:-1]))) if a in ("-sm", "--split-mode", "--split_mode")), os.environ.get("LLAMA_ARG_SPLIT_MODE", "layer"))
+    tensor_parallel = split_mode == "tensor"
+    if tensor_parallel and (max_mib is None or max_mib < 128):
+        sys.exit("tensor split requires --max-mib >= 128 (total cache budget that fits on the selected devices)")
     os.makedirs(out, exist_ok=True)
     command = os.path.join(out, "command.txt")
     if os.path.isfile(command) and open(command).read() != shlex.join(cmd):
@@ -588,9 +592,12 @@ def tune(cmd, out, max_mib):
 
     n = 2 * len(CALIB_SHARES)
     small = rnd(0.10 * expert_mib(model))
+    if tensor_parallel:
+        small = min(small, rnd(max_mib / 2))
     runs = [run_server(cmd, out, small, 0.0, N_FIRST, 1, f"1/{n}", warm)]
     host, dev, free, used = device_room(open(os.path.join(out, f"run-{small}-0.log"), errors="replace").read())
-    room = int(free - used - 512)
+    # Meta reports total free memory, but some buffer sizes are per-device maxima.
+    room = max_mib if tensor_parallel else int(free - used - 512)
     cap = min(max_mib, room) if max_mib else room
     large = rnd(min(0.30 * host, room))
     if large <= small:
