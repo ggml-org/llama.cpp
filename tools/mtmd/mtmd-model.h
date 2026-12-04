@@ -150,8 +150,7 @@ struct mtmd_hparams {
     float preproc_dense_max_scale = 0.0f;
     float preproc_dense_min_aspect = 0.0f;
     float preproc_dense_max_aspect = 0.0f;
-    // Granite Docling V2: text input embedding multiplier folded into the base
-    // projection (deepstack planes stay unscaled)
+    // Granite Docling V2: text input embedding multiplier folded into the base projection (deepstack planes stay unscaled)
     float f_embedding_scale = 1.0f;
 
     // Muse Glimmer vision (per-block sparse-window pattern, learned pos-emb, patch-temporal)

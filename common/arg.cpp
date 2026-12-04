@@ -2636,15 +2636,6 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples(mmproj_examples).set_env("LLAMA_ARG_IMAGE_MAX_TOKENS"));
     add_opt(common_arg(
-        {"--fine-route"},
-        {"--no-fine-route"},
-        string_format("granite-docling-v2: use the fine connector path, four times as many image tokens per tile "
-                      "(default: %s)", params.use_fine_route ? "enabled" : "disabled"),
-        [](common_params & params, bool value) {
-            params.use_fine_route = value;
-        }
-    ).set_examples(mmproj_examples).set_env("LLAMA_ARG_FINE_ROUTE"));
-    add_opt(common_arg(
         {"--mtmd-batch-max-tokens"}, "N",
         string_format("maximum number of image tokens per batch when encoding images (default: %d)", params.mtmd_batch_max_tokens),
         [](common_params & params, int value) {
