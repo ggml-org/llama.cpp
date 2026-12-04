@@ -169,8 +169,8 @@ void ggml_openvino_model_cache_init() {
 #endif
     if (cache_only) {
         auto & config = ggml_openvino_get_device_config();
-        config.environment_variables.erase("GGML_OPENVINO_SPILL");
-        config.environment_variables.erase("GGML_OPENVINO_SPILL_DIR");
+        config.environment_variables.erase("GGML_OPENVINO_COMPILE_MEM_SPILL");
+        config.environment_variables.erase("GGML_OPENVINO_COMPILE_MEM_SPILL_DIR");
         config.environment_variables["GGML_OPENVINO_RELEASE_WEIGHTS"] = "0";
     }
 }
