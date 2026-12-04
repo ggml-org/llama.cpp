@@ -4833,16 +4833,18 @@ static bool htp_kparams_conv2d_win(
     const uint32_t OH   = dst->ne[1];
     const uint32_t N    = dst->ne[3];
     const size_t   es   = ggml_type_size(src0->type);
+    const size_t   x_es = ggml_type_size(src1->type);
+    const size_t   y_es = ggml_type_size(dst->type);
 
-    if (s0 != 1 || s1 != 1 || p0 < 0 || p1 < 0 || dst->nb[0] != sizeof(float)) {
+    if (s0 != 1 || s1 != 1 || p0 < 0 || p1 < 0 || dst->nb[0] != y_es) {
         return false;
     }
-    if (dst->nb[1] < OW * sizeof(float) || (Cout > 1 && dst->nb[2] < OW * sizeof(float))) {
+    if (dst->nb[1] < OW * y_es || (Cout > 1 && dst->nb[2] < OW * y_es)) {
         return false;
     }
 
-    const bool whcn = src1->nb[0] == sizeof(float) && src1->nb[1] >= IW * sizeof(float) && (Cin == 1 || src1->nb[2] >= IH * src1->nb[1]);
-    const bool cwhn = !whcn && src1->nb[2] == sizeof(float) && src1->nb[0] == Cin * sizeof(float) && src1->nb[1] >= IW * src1->nb[0];
+    const bool whcn = src1->nb[0] == x_es && src1->nb[1] >= IW * x_es && (Cin == 1 || src1->nb[2] >= IH * src1->nb[1]);
+    const bool cwhn = !whcn && src1->nb[2] == x_es && src1->nb[0] == Cin * x_es && src1->nb[1] >= IW * src1->nb[0];
     if (!whcn && !cwhn) {
         return false;
     }
@@ -4865,11 +4867,11 @@ static bool htp_kparams_conv2d_win(
     const uint32_t IHS   = IH + 2 * p1;
     const uint32_t n_wt  = fold ? KH : T;
     const uint32_t moff  = (KH - 1) * d1 * SR + (fold ? 0 : (KW - 1) * d0);
-    const uint32_t halo  = moff / 32 + 1;
-    const uint32_t n_rt  = (Cout + 31) / 32;
-    const uint64_t n_q   = (uint64_t) (N * IHS - (IHS - OH) - 1) * SR + OW;
-    const uint32_t nth   = kp->n_hvx;
-    const size_t   tile  = 2048;
+    const uint32_t halo    = moff / 32 + 1;
+    const uint32_t n_rt    = (Cout + 31) / 32;
+    const uint64_t n_q     = (uint64_t) (N * IHS - (IHS - OH) - 1) * SR + OW;
+    const uint32_t max_hvx = kp->n_hvx;
+    const size_t   tile    = 2048;
 
     if ((uint64_t) N * IHS * SR + moff + 64 >= (1ull << 31)) {
         return false;
@@ -4916,7 +4918,7 @@ static bool htp_kparams_conv2d_win(
         rt_block = (rt_block + 1) / 2;
     }
 
-    size_t stage = 0, thr = 0, act = 0, out = 0, w_size = 0, total = 0;
+    size_t stage = 0, spad_per_hvx = 0, act = 0, out = 0, w_size = 0, total = 0;
     uint32_t n_bc = 0;
     while (true) {
         n_bc   = ct + halo;
@@ -4926,12 +4928,14 @@ static bool htp_kparams_conv2d_win(
             stage = (size_t) Cin * ((seg_b * 32 + OW - 1) / OW + 1) * IW * sizeof(float) + 256;
         }
         stage  = hex_round_up(stage, 128);
-        thr    = hex_round_up((std::max)(2 * stage + (size_t) HTP_CONV2D_WIN_OBUF * 32 * seg_t * 32 * sizeof(float), wscr), tile);
+        struct htp_conv2d_win_spad_layout sl;
+        htp_conv2d_win_spad_layout_build(&sl, stage, seg_t, wscr);
+        spad_per_hvx = sl.total_bytes;
         w_size = (size_t) rt_block * n_wt * n_cc * tile;
         act    = (size_t) n_cc * n_bc * tile;
         out    = (size_t) rt_block * ct * tile;
         struct htp_conv2d_vtcm_layout L;
-        htp_conv2d_vtcm_layout_build(&L, rt_block, w_size, act, out, thr, nth);
+        htp_conv2d_vtcm_layout_build(&L, rt_block, w_size, act, out, spad_per_hvx, max_hvx);
         total  = L.total_bytes;
         if (total <= htp_session_vtcm_size(sess)) {
             break;
@@ -4950,9 +4954,9 @@ static bool htp_kparams_conv2d_win(
         }
     }
 
-    uint32_t n_hvx = nth;
+    uint32_t n_hvx = max_hvx;
     // Keep the fold schedule, where output traffic can dominate input packing.
-    if (!fold && rt_block < n_rt && ct > 0 && nth > 0) {
+    if (!fold && rt_block < n_rt) {
         const uint32_t old_rt  = rt_block;
         const uint32_t ct_max  = (std::min)((std::min)((std::max)(4 * halo, (n_tiles + 3) / 4), 512u), n_tiles);
         const size_t   budget  = htp_session_vtcm_size(sess);
@@ -4960,33 +4964,32 @@ static bool htp_kparams_conv2d_win(
         const size_t   c_chunk = 8;
         const uint32_t tail    = n_tiles % ct;
         const size_t   work =
-            (size_t) (n_tiles / ct) * ((ct + halo + nth - 1) / nth) + (tail ? (tail + halo + nth - 1) / nth : 0);
+            (size_t) (n_tiles / ct) * ((ct + halo + max_hvx - 1) / max_hvx) + (tail ? (tail + halo + max_hvx - 1) / max_hvx : 0);
         size_t best_cost =
             (size_t) ((n_rt + rt_block - 1) / rt_block) * (n_cc * work + c_chunk * (n_tiles / ct + (tail != 0)));
         bool found = false;
 
         // Keep output DMA segments. Try larger kernel blocks to avoid rebuilding input croutons.
         for (uint32_t rb = n_rt; rb > old_rt && !found; rb = (rb + 1) / 2) {
-            for (uint32_t nt = nth; nt > 0; nt /= 2) {
+            for (uint32_t nh = max_hvx; nh > 0; nh /= 2) {
                 for (uint32_t sb = 8; sb > 0; sb /= 2) {
                     const size_t input_stage = hex_round_up(cwhn ? (size_t) sb * 32 * Cin * sizeof(float) + 256 : (size_t) n_ch * sb * 32 * sizeof(float), 128);
-                    const size_t scratch = hex_round_up(
-                        (std::max)(2 * input_stage + (size_t) HTP_CONV2D_WIN_OBUF * 32 * seg_t * 32 * sizeof(float),
-                                   wscr),
-                        tile);
-                    if (n_cc == 0 || n_wt > budget / tile / n_cc / rb || halo > budget / tile / n_cc ||
-                        scratch > budget / nt) {
+                    struct htp_conv2d_win_spad_layout sl;
+                    htp_conv2d_win_spad_layout_build(&sl, input_stage, seg_t, wscr);
+                    const size_t spad = sl.total_bytes;
+                    if (n_wt > budget / tile / n_cc / rb || halo > budget / tile / n_cc ||
+                        spad > budget / nh) {
                         continue;
                     }
                     const size_t weights = (size_t) rb * n_wt * n_cc * tile;
                     htp_conv2d_vtcm_layout fixed;
-                    htp_conv2d_vtcm_layout_build(&fixed, rb, weights, (size_t) n_cc * halo * tile, 0, scratch, nt);
+                    htp_conv2d_vtcm_layout_build(&fixed, rb, weights, (size_t) n_cc * halo * tile, 0, spad, nh);
                     if (fixed.total_bytes >= budget) {
                         continue;
                     }
                     const size_t   per_ct        = 2 * ((size_t) n_cc + rb) * tile;
                     const uint32_t cap           = (uint32_t) (std::min)((size_t) ct_max, (budget - fixed.total_bytes) / per_ct);
-                    const uint32_t aligned       = (cap + halo) / nt * nt;
+                    const uint32_t aligned       = (cap + halo) / nh * nh;
                     const uint32_t candidates[2] = { cap, aligned > halo ? aligned - halo : 0 };
                     for (uint32_t i = 0; i < 2; i++) {
                         const uint32_t candidate = candidates[i];
@@ -4997,30 +5000,30 @@ static bool htp_kparams_conv2d_win(
                             continue;
                         }
                         const uint32_t rem        = n_tiles % candidate;
-                        const size_t   input_work = (size_t) (n_tiles / candidate) * ((candidate + halo + nt - 1) / nt) + (rem ? (rem + halo + nt - 1) / nt : 0);
+                        const size_t   input_work = (size_t) (n_tiles / candidate) * ((candidate + halo + nh - 1) / nh) + (rem ? (rem + halo + nh - 1) / nh : 0);
                         const size_t   chunks     = n_tiles / candidate + (rem != 0);
                         const size_t   cost       = (size_t) ((n_rt + rb - 1) / rb) * (n_cc * input_work + c_chunk * chunks);
                         if (cost < best_cost) {
                             const size_t input  = (size_t) n_cc * (candidate + halo) * tile;
                             const size_t output = (size_t) rb * candidate * tile;
                             htp_conv2d_vtcm_layout L;
-                            htp_conv2d_vtcm_layout_build(&L, rb, weights, input, output, scratch, nt);
+                            htp_conv2d_vtcm_layout_build(&L, rb, weights, input, output, spad, nh);
                             if (L.total_bytes > budget) {
                                 continue;
                             }
-                            found     = true;
-                            best_cost = cost;
-                            rt_block  = rb;
-                            ct        = candidate;
-                            seg_b     = sb;
-                            n_hvx     = nt;
-                            stage     = input_stage;
-                            thr       = scratch;
-                            act       = input;
-                            out       = output;
-                            w_size    = weights;
-                            total     = L.total_bytes;
-                            n_bc      = candidate + halo;
+                            found        = true;
+                            best_cost    = cost;
+                            rt_block     = rb;
+                            ct           = candidate;
+                            seg_b        = sb;
+                            n_hvx        = nh;
+                            stage        = input_stage;
+                            spad_per_hvx = spad;
+                            act          = input;
+                            out          = output;
+                            w_size       = weights;
+                            total        = L.total_bytes;
+                            n_bc         = candidate + halo;
                         }
                     }
                 }
@@ -5044,7 +5047,7 @@ static bool htp_kparams_conv2d_win(
     kp->ct_chunk           = ct;
     kp->rt_block           = rt_block;
     kp->stage_size         = stage;
-    kp->thr_size           = thr;
+    kp->spad_per_hvx       = spad_per_hvx;
     kp->vtcm_size          = total;
     kp->window.fold        = fold;
     kp->window.n_cc        = n_cc;
@@ -5053,9 +5056,10 @@ static bool htp_kparams_conv2d_win(
     kp->window.ihs         = IHS;
     kp->window.max_off     = moff;
     kp->window.n_bc        = n_bc;
-    kp->window.seg_b       = seg_b;
-    kp->window.seg_t       = seg_t;
-    kp->window.w_cs        = w_cs;
+    kp->window.seg_b       = (uint16_t) seg_b;
+    kp->window.seg_t       = (uint16_t) seg_t;
+    kp->window.w_cs        = (uint16_t) w_cs;
+    kp->window.w_n_seg     = (uint16_t) (w_rows ? n_cs : n_tg);
     kp->window.div_sr      = init_fastdiv_values(SR);
     kp->window.div_ihs     = init_fastdiv_values(IHS);
     kp->window.div_kw      = init_fastdiv_values(KW);
@@ -5089,7 +5093,7 @@ static bool htp_conv_normalize_geom(const struct ggml_tensor * dst, struct htp_c
     if (kh_w < 1 || kh_w > 255 || k_w < 1 || k_w > (1 << 24) || ct_w < 1 || ct_w > UINT32_MAX) {
         return false;
     }
-    if (s0 <= 0 || d0 <= 0 || dst->nb[0] != sizeof(float)) {
+    if (s0 <= 0 || d0 <= 0 || dst->nb[0] != ggml_type_size(dst->type)) {
         return false;
     }
 
@@ -5129,8 +5133,9 @@ static bool htp_kparams_conv2d_tiled(
 
     // kernel k order must match the staged input: (cin, kh, kw) for WHCN input, (kh, kw, cin) for CWHN input.
     // Kernel is either k-contiguous rows per cout (WHCN only) or cout-contiguous with a uniform k stride.
-    const bool   whcn   = g.is3d || src1->nb[0] == sizeof(float);
-    const bool   cwhn   = !whcn && src1->nb[2] == sizeof(float) && src1->nb[0] == g.Cin * sizeof(float);
+    const size_t x_es   = ggml_type_size(src1->type);
+    const bool   whcn   = g.is3d || src1->nb[0] == x_es;
+    const bool   cwhn   = !whcn && src1->nb[2] == x_es && src1->nb[0] == g.Cin * x_es;
     const bool   co_c   = g.Cout == 1 || src0->nb[3] == g.es;
     const bool   w_rows = g.is3d || (whcn && src0->nb[0] == g.es && (g.KH == 1 || src0->nb[1] == g.KW * g.es) && (g.Cin == 1 || src0->nb[2] == g.KW * g.KH * g.es));
     const size_t ks     = whcn ? src0->nb[0] : src0->nb[2];
@@ -5144,6 +5149,9 @@ static bool htp_kparams_conv2d_tiled(
         return false;
     }
     kmajor = kmajor && !w_rows;
+    if (kmajor && ks > UINT32_MAX) {
+        return false;
+    }
 
     const uint32_t K     = g.KW * g.KH * g.Cin;
     const uint32_t kg    = !cwhn ? K : g.d0 == 1 ? g.KW * g.Cin : g.Cin;
@@ -5154,77 +5162,140 @@ static bool htp_kparams_conv2d_tiled(
     const uint32_t n_rt  = (g.Cout + 31) / 32;
     const uint32_t n_owt = (g.OW + 31) / 32;
     const uint32_t n_ct  = g.N * g.OH * n_owt;
-    const uint32_t wk    = (std::min)(k_pad, 512u);
+    const uint32_t KW = g.KW, KH = g.KH, Cin = g.Cin, s0 = g.s0, d0 = g.d0;
+    // channel stride over the 24-bit 2D DMA limit: stage one DMA per (channel, kd) instead of the sync per-row fallback
+    const uint32_t KD       = g.is3d ? src0->ne[2] : 1;
+    const size_t   x_nb_c   = g.is3d ? src1->nb[3] : src1->nb[2];
+    const bool     stage_pc = whcn && x_nb_c > 0x00FFFFFFu;
+    const uint32_t cc_max   = stage_pc ? (std::max)(1u, 255 / KD) : 32768;
     const uint32_t max_hvx = htp_session_n_hvx(sess);
-    const size_t   tile  = 2048;
+    const size_t   tile    = 2048;
+    const size_t   budget  = htp_session_vtcm_size(sess);
+    // cost model constants in 0.1 ns, fitted to v81 measurements: pack per k tile, DMA per descriptor and per row, per chunk, unpack
+    const uint64_t c_pack  = 710;
+    const uint64_t c_desc  = 885;
+    const uint64_t c_row   = 113;
+    const uint64_t c_chunk = 75850;
+    const uint64_t c_unp   = 2500;
 
-    uint32_t rt_block = n_rt;
-    uint32_t ct       = 0;
-    uint32_t seg      = 0;
-    uint32_t nth      = 0;
+    uint32_t rt_block = 0, ct = 0, seg = 0, cc = Cin, n_hvx = 0, wk = 0;
     uint32_t n_stage  = 1;
     uint32_t sr       = 0;
-    size_t       stage     = 0, thr_size = 0;
-    size_t       best_cost = SIZE_MAX;
-    const size_t wpack     = kmajor ? 2 * (size_t) wk * 64 * sizeof(float) + 96 * 128 : 2 * (size_t) 32 * wk * (sizeof(float) + sizeof(uint16_t));
-    const size_t budget    = htp_session_vtcm_size(sess);
-    // Approximate chunk overhead in patch K-tile work units.
-    const size_t c_chunk   = 8;
+    size_t   stage = 0, spad_per_hvx = 0;
+    uint64_t best_cost = UINT64_MAX;
 
-    // Keep the kernel resident to avoid regenerating the input for each rt block.
-    // Balance patch work per thread and chunk overhead before reducing rt.
-    for (uint32_t rb = n_rt; rb > 0 && ct == 0; rb = rb > 1 ? (rb + 1) / 2 : 0) {
-        for (uint32_t nt = max_hvx; nt > 0; nt /= 2) {
+    // pick the config with the lowest estimated time among all that fit VTCM
+    for (uint32_t rb = n_rt; rb > 0; rb = rb > 1 ? (rb + 1) / 2 : 0) {
+        const uint64_t n_rp = (n_rt + rb - 1) / rb;
+        for (uint32_t nh = max_hvx; nh > 0; nh /= 2) {
             for (uint32_t sg = (std::min)(8u, n_owt); sg > 0; --sg) {
                 // Keep the unused final stride lane for full-vector loads during packing.
-                const uint64_t wb = (uint64_t) 32 * sg * g.s0 + (uint64_t) (g.KW - 1) * g.d0;
+                const uint64_t wb = (uint64_t) 32 * sg * s0 + (uint64_t) (KW - 1) * d0;
                 if (wb > budget / sizeof(float) || wb > INT32_MAX) {
                     continue;
                 }
-                const uint64_t width = cwhn ? wb * g.Cin : wb;
+                const uint64_t width = cwhn ? wb * Cin : wb;
                 if (width > budget / sizeof(float) || width > UINT32_MAX - 63) {
                     continue;
                 }
-                const uint32_t row  = hex_round_up((uint32_t) width, cwhn ? 64 : 32);
-                const uint64_t rows = cwhn ? g.KH : (uint64_t) g.Cin * g.KH;
-                if (rows > budget / ((uint64_t) row * sizeof(float))) {
-                    continue;
-                }
-                const size_t input_stage  = cwhn ? (size_t) g.KH * row * sizeof(float) : (size_t) g.Cin * g.KH * row * sizeof(float);
-                const size_t output_stage = 2 * 32 * (size_t) sg * 32 * sizeof(float);
-                const size_t transpose    = cwhn ? input_stage / 2 + 256 + 64 * 128 : 0;
-                const size_t scratch      = hex_round_up((std::max)(input_stage + output_stage + transpose, wpack), tile);
-                htp_conv2d_vtcm_layout fixed;
-                htp_conv2d_vtcm_layout_build(&fixed, rb, (size_t) rb * n_kt * tile, 0, 0, scratch, nt);
-                if (fixed.total_bytes >= budget) {
+                const uint32_t row = hex_round_up((uint32_t) width, cwhn ? 64 : 32);
+                const size_t   per = (size_t) KH * row * sizeof(float);
+                if (per > budget) {
                     continue;
                 }
 
-                // Each spatial tile adds two activation tiles and two output tiles per rt.
-                const size_t   per_ct        = 2 * ((size_t) n_kt + rb) * tile;
-                const uint32_t nc            = (uint32_t) (std::min)((size_t) (std::min)(n_ct, 64u), (budget - fixed.total_bytes) / per_ct);
-                const uint32_t candidates[2] = { nc, nc / nt * nt };
-                for (uint32_t i = 0; i < 2; i++) {
-                    const uint32_t candidate = candidates[i];
-                    if (candidate == 0 || (i > 0 && candidate == candidates[0])) {
+                // channel chunk: all channels or the most that fit HTP_CONV2D_STAGE_MAX, step k range even unless whole K
+                uint32_t cc_cap = (uint32_t) (std::max)((size_t) 1, (std::min)({ (size_t) Cin, HTP_CONV2D_STAGE_MAX / per, (size_t) cc_max }));
+                if (cc_cap < Cin && (cc_cap * KW * KH) % 2) {
+                    if (cc_cap > 1) {
+                        cc_cap--;
+                    } else if (cc_max >= 2) {
+                        cc_cap = 2;
+                    }
+                }
+                const uint32_t ccs[2] = { Cin, cwhn ? Cin : cc_cap };
+                for (uint32_t j = 0; j < 2; j++) {
+                    const uint32_t c = ccs[j];
+                    if ((j > 0 && c == ccs[0]) || (!cwhn && c > cc_max) || (!cwhn && c < Cin && ((c * KW * KH) & 1))) {
                         continue;
                     }
-                    const uint32_t per_hvx = (candidate + nt - 1) / nt;
-                    if (sg > per_hvx) {
+                    if (!cwhn && c > budget / per) {
                         continue;
                     }
-                    const size_t work   = (size_t) (n_ct / candidate) * per_hvx + (n_ct % candidate + nt - 1) / nt;
-                    const size_t chunks = n_ct / candidate + (n_ct % candidate != 0);
-                    const size_t cost   = work * n_kt + c_chunk * chunks;
-                    if (cost < best_cost) {
-                        best_cost = cost;
-                        rt_block  = rb;
-                        ct        = candidate;
-                        seg       = sg;
-                        nth       = nt;
-                        sr        = row;
-                        stage     = input_stage;
-                        thr_size  = scratch;
+                    const uint32_t n_cc  = (Cin + c - 1) / c;
+                    const uint32_t n_dma = stage_pc ? c * KD : KH;
+                    const size_t   rows  = cwhn ? KH : (size_t) c * KH;
+
+                    const size_t input_stage = cwhn ? per : (size_t) c * per;
+
+                    // second stage buffer overlaps next DMA with this pack; skip it for large stages
+                    for (uint32_t ns = 2; ns > 0; ns--) {
+                        if (ns == 2 && (input_stage > HTP_CONV2D_STAGE_MAX || 2 * n_dma > 255)) {
+                            continue;
+                        }
+                        // weight pack scratch shares the per-HVX spad region, take the largest k step that does not grow it
+                        uint32_t w_k = (std::min)(k_pad, 512u);
+                        struct htp_conv2d_tiled_spad_layout sl;
+                        while (true) {
+                            htp_conv2d_tiled_spad_layout_build(&sl, input_stage, ns, sg, cwhn, kmajor, w_k);
+                            if (w_k <= 64 || sl.wpack_bytes <= sl.stages_bytes) {
+                                break;
+                            }
+                            w_k = (std::max)(64u, w_k / 2 / 64 * 64);
+                        }
+                        const size_t spad = sl.total_bytes;
+                        if (spad > budget / nh) {
+                            continue;
+                        }
+                        htp_conv2d_vtcm_layout fixed;
+                        htp_conv2d_vtcm_layout_build(&fixed, rb, (size_t) rb * n_kt * tile, 0, 0, spad, nh);
+                        if (fixed.total_bytes >= budget) {
+                            continue;
+                        }
+
+                        // Each col tile adds two activation tiles and two output tiles per rt
+                        const size_t   per_ct        = 2 * ((size_t) n_kt + rb) * tile;
+                        const uint32_t nc            = (uint32_t) (std::min)((size_t) (std::min)(n_ct, 64u), (budget - fixed.total_bytes) / per_ct);
+                        const uint32_t candidates[2] = { nc, nc / nh * nh };
+                        for (uint32_t i = 0; i < 2; i++) {
+                            const uint32_t cand = candidates[i];
+                            if (cand == 0 || (i > 0 && cand == candidates[0])) {
+                                continue;
+                            }
+                            if (sg > (cand + nh - 1) / nh) {
+                                continue;
+                            }
+                            // chunk of m col tiles: HVX lanes take tpt each, idle lanes split the channel chunks
+                            const auto chunk_cost = [&](uint32_t m) -> uint64_t {
+                                const uint32_t tpt   = (m + nh - 1) / nh;
+                                const uint32_t n_tt  = (m + tpt - 1) / tpt;
+                                const uint32_t n_cs  = (std::min)(n_cc, nh / n_tt);
+                                const uint32_t cpt   = (n_cc + n_cs - 1) / n_cs;
+                                const uint64_t steps = (uint64_t) ((tpt + sg - 1) / sg) * cpt;
+                                const uint64_t pack  = (c_pack * tpt * cpt * n_kt + n_cc - 1) / n_cc;
+                                const uint64_t dma   = c_desc * n_dma + c_row * rows;
+                                const uint64_t pstep = (pack + steps - 1) / steps;
+                                const uint64_t in    = steps * dma + pack;
+                                const uint64_t full  = dma + (steps - 1) * (std::max)(dma, pstep) + pstep;
+                                const uint64_t unp   = c_unp * rb * tpt;
+                                return (ns == 2 ? (in + full) / 2 : in) + unp + c_chunk;
+                            };
+                            const uint64_t wwork = c_pack * (((uint64_t) rb * n_kt + nh - 1) / nh);
+                            const uint64_t cost  = n_rp * (wwork + (uint64_t) (n_ct / cand) * chunk_cost(cand) + (n_ct % cand ? chunk_cost(n_ct % cand) : 0));
+                            if (cost < best_cost) {
+                                best_cost    = cost;
+                                rt_block     = rb;
+                                ct           = cand;
+                                seg          = sg;
+                                n_hvx        = nh;
+                                cc           = c;
+                                wk           = w_k;
+                                n_stage      = ns;
+                                sr           = row;
+                                stage        = input_stage;
+                                spad_per_hvx = spad;
+                            }
+                        }
                     }
                 }
             }
@@ -5237,33 +5308,20 @@ static bool htp_kparams_conv2d_tiled(
     const size_t w_size   = (size_t) rt_block * n_kt * tile;
     const size_t act_size = (size_t) ct * n_kt * tile;
     const size_t out_size = (size_t) rt_block * ct * tile;
-    const size_t ostage   = 2 * 32 * (size_t) seg * 32 * sizeof(float);
-    const size_t prow     = cwhn ? stage / 2 + 256 + 64 * 128 : 0;
     struct htp_conv2d_vtcm_layout L;
-    htp_conv2d_vtcm_layout_build(&L, rt_block, w_size, act_size, out_size, thr_size, nth);
-    size_t total = L.total_bytes;
-
-    // Second stage buffer: DMA of the next segment overlaps HVX pack of this one.
-    // Skip large stages. They already fill VTCM, and the extra DMA slows HMX.
-    {
-        const size_t thr2 = hex_round_up((std::max)(2 * stage + ostage + prow, wpack), tile);
-        struct htp_conv2d_vtcm_layout L2;
-        htp_conv2d_vtcm_layout_build(&L2, rt_block, w_size, act_size, out_size, thr2, nth);
-        if (stage <= 128 * 1024 && 2 * g.KH <= 255 && L2.total_bytes <= htp_session_vtcm_size(sess)) {
-            n_stage  = 2;
-            thr_size = thr2;
-            total    = L2.total_bytes;
-        }
-    }
+    htp_conv2d_vtcm_layout_build(&L, rt_block, w_size, act_size, out_size, spad_per_hvx, n_hvx);
+    const size_t total = L.total_bytes;
 
     kp->kernel_type        = (uint8_t) HTP_CONV2D_KERNEL_HMX_TILED;
-    kp->flags              = (cwhn ? HTP_CONV2D_FLAG_CWHN : 0) | (kmajor ? HTP_CONV2D_FLAG_W_KMAJOR : 0);
-    kp->n_hvx              = (uint8_t) nth;
+    kp->flags              = (cwhn ? HTP_CONV2D_FLAG_CWHN : 0) |
+                             (kmajor ? HTP_CONV2D_FLAG_W_KMAJOR : 0) |
+                             (stage_pc ? HTP_CONV2D_FLAG_STAGE_PC : 0);
+    kp->n_hvx              = (uint8_t) n_hvx;
     kp->n_row_tiles        = n_rt;
     kp->ct_chunk           = ct;
     kp->rt_block           = rt_block;
     kp->stage_size         = stage;
-    kp->thr_size           = thr_size;
+    kp->spad_per_hvx       = spad_per_hvx;
     kp->vtcm_size          = total;
     kp->tiled.w_kstride    = ks;
     kp->tiled.k_size       = K;
@@ -5272,14 +5330,18 @@ static bool htp_kparams_conv2d_tiled(
     kp->tiled.n_groups     = n_grp;
     kp->tiled.n_k_tiles    = n_kt;
     kp->tiled.n_ow_tiles   = n_owt;
-    kp->tiled.seg_tiles    = seg;
+    kp->tiled.seg_tiles    = (uint16_t) seg;
     kp->tiled.stage_row    = sr;
-    kp->tiled.n_stage      = n_stage;
+    kp->tiled.n_stage      = (uint16_t) n_stage;
+    kp->tiled.cin_chunk    = cc;
+    kp->tiled.n_cin_chunks = (Cin + cc - 1) / cc;
+    kp->tiled.kd           = KD;
     kp->tiled.wk_chunk     = wk;
     kp->tiled.div_ow_tiles = init_fastdiv_values(n_owt);
     kp->tiled.div_oh       = init_fastdiv_values(g.OH);
     kp->tiled.div_khr      = init_fastdiv_values(src0->ne[1]);
     kp->tiled.div_ohr      = init_fastdiv_values(dst->ne[1]);
+    kp->tiled.div_d1       = init_fastdiv_values(ggml_get_op_params_i32(dst, g.is3d ? 7 : 5));
     return true;
 }
 
@@ -5313,7 +5375,8 @@ static bool htp_kparams_solve_conv2d(
     const struct ggml_tensor * dst  = op;
 
     if ((src0->type != GGML_TYPE_F16 && src0->type != GGML_TYPE_F32) ||
-        src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
+        (src1->type != GGML_TYPE_F16 && src1->type != GGML_TYPE_F32) ||
+        (dst->type  != GGML_TYPE_F16 && dst->type  != GGML_TYPE_F32)) {
         return false;
     }
 
@@ -5539,7 +5602,8 @@ static bool htp_kparams_solve_conv3d(
     const struct ggml_tensor * dst  = op;
 
     if ((src0->type != GGML_TYPE_F16 && src0->type != GGML_TYPE_F32) ||
-        src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
+        (src1->type != GGML_TYPE_F16 && src1->type != GGML_TYPE_F32) ||
+        (dst->type  != GGML_TYPE_F16 && dst->type  != GGML_TYPE_F32)) {
         return false;
     }
 
