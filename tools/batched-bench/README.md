@@ -58,3 +58,37 @@ Pass `--output-format jsonl` to output JSONL instead of Markdown, á la
 {"n_kv_max": 2048, "n_batch": 2048, "n_ubatch": 512, "flash_attn": 0, "is_pp_shared": 0, "n_gpu_layers": 99, "n_threads": 8, "n_threads_batch": 8, "pp": 128, "tg": 128, "pl": 1, "n_kv": 256, "t_pp": 0.233810, "speed_pp": 547.453064, "t_tg": 3.503684, "speed_tg": 36.532974, "t": 3.737494, "speed": 68.495094}
 {"n_kv_max": 2048, "n_batch": 2048, "n_ubatch": 512, "flash_attn": 0, "is_pp_shared": 0, "n_gpu_layers": 99, "n_threads": 8, "n_threads_batch": 8, "pp": 128, "tg": 128, "pl": 2, "n_kv": 512, "t_pp": 0.422602, "speed_pp": 605.770935, "t_tg": 11.106112, "speed_tg": 23.050371, "t": 11.528713, "speed": 44.410854}
 ```
+
+## Mixed prefill and decode step
+
+Use `--mixed-step S,D,P[,O]` to compare one server-style mixed step with the
+same tokens submitted in two consecutive calls. For example:
+
+```bash
+./llama-batched-bench -m model.gguf -c 4096 -b 256 -ub 256 \
+  --mixed-step 8,128,64 --mixed-step 8,128,64,32 --mixed-reps 7
+```
+
+- `S`: number of active decode sequences; each gets one token.
+- `D`: existing cache length of each decode sequence.
+- `P`: number of tokens in the new prompt chunk, after the decode tokens.
+- `O`: existing cache length of the prompt sequence (optional, defaults to 0).
+
+One separate sequence holds the prompt. The mixed call submits the `S` decode
+tokens followed by the `P` prompt tokens, with outputs requested for each decode
+token and the last prompt token. The split path submits the same decode tokens
+and prompt chunk in that order, with the same output requests. Both paths start
+from the same deterministically rebuilt KV state. Model loading, KV setup and
+one warm-up per path are not included. Each timed trial ends with a backend
+synchronization; there is no extra synchronization between the split calls.
+
+This mode uses unified KV with decoder-only attention models. The combined
+`S+P` tokens must fit both `-b` and `-ub`, and the context must hold at least
+`S*(D+1)+O+P` tokens. Repeat `--mixed-step` for more shapes. Do not combine
+it with `-npp`, `-ntg`, `-npl`, `-pps` or `-tgs`.
+
+The table reports the median time in microseconds for each path (5 trials per
+path by default). A positive split-minus-mixed value means mixing was faster.
+Use `--output-format jsonl` for one record per shape with `mode: "mixed-step"`
+and the timing fields `mixed_us`, `split_us`, and `split_minus_mixed_us`.
+This is a model-step benchmark, not end-to-end server latency.
