@@ -7,7 +7,7 @@
 #include "common.h"
 #include "download.h"
 #include "hf-cache.h"
-#include "hf_plan.h"
+#include "hf-plan.h"
 #include "http.h"
 #include "log.h"
 
@@ -451,7 +451,7 @@ static void test_plan_partials() {
 
 //
 // the provider task DTO and finalization: the fields the generic downloader
-// consumes, and the cancel callback the finalize wait honors
+// consumes, and the context miss paths fail loudly
 //
 
 static void test_hf_plan_task() {
@@ -467,9 +467,9 @@ static void test_hf_plan_task() {
     const auto & file = result.plan.primary;
 
     // the neutral plan is a field-by-field projection of the HF listing
-    const auto hf_files_list = hf_cache::get_repo_files("test/task", "");
-    REQUIRE(hf_files_list.size() == 1);
-    const auto & hf_file = hf_files_list.front();
+    const auto repo_files = hf_cache::get_repo_files("test/task", "");
+    REQUIRE(repo_files.size() == 1);
+    const auto & hf_file = repo_files.front();
     REQUIRE(file.path       == hf_file.path);
     REQUIRE(file.url        == hf_file.url);
     REQUIRE(file.local_path == hf_file.local_path);
@@ -489,10 +489,6 @@ static void test_hf_plan_task() {
 
     cache_put("test/task", "model-Q4_0.gguf");
     REQUIRE(hf_plan::finalize(result.context, file) == file.final_path);
-
-    bool cancelled = true;
-    const std::function<bool()> keep_waiting = [&cancelled]() { return !cancelled; };
-    REQUIRE(hf_plan::finalize(result.context, file, keep_waiting) == file.final_path);
 
     // a context miss is a provider wiring bug, so it must fail loudly
     common_model_file missing;

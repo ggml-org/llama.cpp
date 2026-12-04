@@ -7,7 +7,7 @@
 #include "download.h"
 #include "file-lock.h"
 #include "hf-cache.h"
-#include "hf_plan.h"
+#include "hf-plan.h"
 #include "json.h"
 
 #include <algorithm>
@@ -707,6 +707,7 @@ hf_cache::hf_file find_best_model(const hf_cache::hf_files & files,
     return {};
 }
 
+// legacy entry point name, kept for the callers that have not moved to the provider yet
 common_model_plan common_download_get_hf_plan(const common_params_model & model, const common_download_opts & opts) {
     return hf_plan::get_plan(model, opts).plan;
 }

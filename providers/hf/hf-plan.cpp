@@ -1,4 +1,4 @@
-#include "hf_plan.h"
+#include "hf-plan.h"
 
 #include "common.h"
 #include "download-internal.h"
@@ -8,7 +8,6 @@
 #include <algorithm>
 #include <cmath>
 #include <functional>
-#include <regex>
 #include <stdexcept>
 #include <utility>
 #include <string>
@@ -148,8 +147,8 @@ const hf_cache::hf_file * find_context_file(const hf_plan_context & context, con
 } // namespace
 
 hf_plan_result get_plan(
-    const common_params_model & model,
-    const common_download_opts & opts) {
+                       const common_params_model & model,
+                       const common_download_opts & opts) {
     hf_plan_result result;
     common_model_plan & plan = result.plan;
     hf_cache::hf_files all;
@@ -178,6 +177,8 @@ hf_plan_result get_plan(
 
     hf_cache::hf_file primary;
 
+    const auto & sidecars = common_download_sidecars();
+
     if (!model.hf_file.empty()) {
         for (const auto & f : all) {
             if (f.path == model.hf_file) {
@@ -186,20 +187,26 @@ hf_plan_result get_plan(
             }
         }
         if (primary.path.empty()) {
-            LOG_ERR("%s: file '%s' not found in repository\n", "common_download_get_hf_plan", model.hf_file.c_str());
+            // keep the legacy entry point name, so the user-visible log text is unchanged;
+            // renaming it is a deliberate behavior change for a later step
+            LOG_ERR("%s: file '%s' not found in repository\n",
+                    "common_download_get_hf_plan", model.hf_file.c_str());
             list_available_gguf_files(all);
             return result;
         }
     } else {
         primary = find_best_model(all, tag);
         // a requested draft can resolve on its own, without a full model of the same tag
-        const bool want_draft = std::any_of(common_download_sidecars().begin(),
-                                            common_download_sidecars().end(),
+        const bool want_draft = std::any_of(sidecars.begin(),
+                                            sidecars.end(),
                                             [&](const common_download_sidecar & s) {
             return s.draft && opts.*s.opt;
         });
         if (primary.path.empty() && !want_draft) {
-            LOG_ERR("%s: no GGUF files found in repository %s\n", "common_download_get_hf_plan", repo.c_str());
+            // keep the legacy entry point name, so the user-visible log text is unchanged;
+            // renaming it is a deliberate behavior change for a later step
+            LOG_ERR("%s: no GGUF files found in repository %s\n",
+                    "common_download_get_hf_plan", repo.c_str());
             list_available_gguf_files(all);
             return result;
         }
@@ -213,7 +220,7 @@ hf_plan_result get_plan(
     }
 
     // a draft resolves at the tag, the mmproj pairs with the model
-    for (const auto & s : common_download_sidecars()) {
+    for (const auto & s : sidecars) {
         if (!(opts.*s.opt)) {
             continue;
         }
@@ -224,13 +231,16 @@ hf_plan_result get_plan(
         }
     }
 
-    const bool has_draft = std::any_of(common_download_sidecars().begin(),
-                                       common_download_sidecars().end(),
+    const bool has_draft = std::any_of(sidecars.begin(),
+                                       sidecars.end(),
                                        [&](const common_download_sidecar & s) {
         return s.draft && !(plan.*s.file).local_path.empty();
     });
     if (primary.path.empty() && !has_draft) {
-        LOG_ERR("%s: no GGUF files found in repository %s\n", "common_download_get_hf_plan", repo.c_str());
+        // keep the legacy entry point name, so the user-visible log text is unchanged;
+        // renaming it is a deliberate behavior change for a later step
+        LOG_ERR("%s: no GGUF files found in repository %s\n",
+                "common_download_get_hf_plan", repo.c_str());
         list_available_gguf_files(all);
     }
 
@@ -238,10 +248,10 @@ hf_plan_result get_plan(
 }
 
 common_download_task make_task(
-    const hf_plan_context & context,
-    const common_model_file & file,
-    const common_download_opts & opts,
-    std::function<void()> on_done) {
+                              const hf_plan_context & context,
+                              const common_model_file & file,
+                              const common_download_opts & opts,
+                              std::function<void()> on_done) {
     common_download_task task;
     task.opts       = opts;
     task.on_done    = std::move(on_done);
@@ -258,9 +268,9 @@ common_download_task make_task(
 }
 
 std::string finalize(
-    const hf_plan_context & context,
-    const common_model_file & file,
-    const std::function<bool()> & keep_waiting) {
+                   const hf_plan_context & context,
+                   const common_model_file & file,
+                   const std::function<bool()> & keep_waiting) {
     if (const auto * hf = find_context_file(context, file)) {
         return hf_cache::finalize_file(*hf, keep_waiting);
     }

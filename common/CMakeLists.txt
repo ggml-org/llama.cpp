@@ -132,7 +132,9 @@ add_library(${TARGET}
     jinja/caps.h
     )
 
-target_sources(${TARGET} PRIVATE ../providers/hf/hf_plan.cpp)
+# the HF provider sources are compiled into llama-common for now; an independent
+# target is a later step, once the shared helper boundary is settled
+target_sources(${TARGET} PRIVATE ../providers/hf/hf-plan.cpp)
 target_include_directories(${TARGET} PRIVATE ../providers/hf)
 
 set_target_properties(${TARGET} PROPERTIES

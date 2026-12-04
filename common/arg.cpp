@@ -4,7 +4,7 @@
 #include "chat.h"
 #include "common.h"
 #include "download.h"
-#include "hf_plan.h"
+#include "hf-plan.h"
 #include "http.h"
 #include "json-schema-to-grammar.h"
 #include "json.h"
