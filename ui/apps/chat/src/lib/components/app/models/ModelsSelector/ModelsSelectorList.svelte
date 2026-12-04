@@ -235,14 +235,16 @@
 	     avatar sits above: the quant and its drafts are all these rows say, the name is above -->
 	{#each group.items as item, i (item.option.id)}
 		<div class="relative pl-7" data-slot="model-quant-branch">
+			<!-- a curved elbow into each file, as the dictation model's; the rail runs on past it
+			     while more rows hang below -->
 			<span
 				aria-hidden="true"
-				class="absolute top-0 left-4.5 w-px bg-border/70 {i === group.items.length - 1
-					? 'h-1/2'
-					: 'bottom-0'}"
+				class="absolute top-0 left-4.5 h-4.5 w-2 rounded-bl-md border-b border-l border-border/70"
 			></span>
 
-			<span aria-hidden="true" class="absolute top-1/2 left-4.5 h-px w-2 bg-border/70"></span>
+			{#if i < group.items.length - 1}
+				<span aria-hidden="true" class="absolute top-0 bottom-0 left-4.5 w-px bg-border/70"></span>
+			{/if}
 
 			{@render fileRow(item, { ...dress, standalone: false }, onPick)}
 		</div>
@@ -305,9 +307,10 @@
 	     conversation's model is asked about first -->
 	<div class="relative pl-7" data-slot="model-dictation-branch">
 		<!-- the elbow into the line naming this model, at the height its own row is -->
-		<span aria-hidden="true" class="absolute top-0 left-4.5 h-4.5 w-px bg-border/70"></span>
-
-		<span aria-hidden="true" class="absolute top-4.5 left-4.5 h-px w-2 bg-border/70"></span>
+		<span
+			aria-hidden="true"
+			class="absolute top-0 left-4.5 h-4.5 w-2 rounded-bl-md border-b border-l border-border/70"
+		></span>
 
 		{@render modelGroup(group, dress, requestDictationSwitch)}
 	</div>
