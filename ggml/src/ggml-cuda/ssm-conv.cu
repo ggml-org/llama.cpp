@@ -90,7 +90,7 @@ static __global__ void ssm_conv_long_token_f32(const float * __restrict__ src0, 
 #pragma unroll
     for (int idx = 0; idx < total_elems; idx += split_d_inner) {
         if (row < (int)split_d_inner) {
-            smem[row * n_cols + col] = x_block[row * stride_x + col];
+            smem[row * n_cols + col] = col < d_conv - 1 + local_n_t ? x_block[row * stride_x + col] : 0.0f;
         }
 
         col += split_d_inner;
