@@ -44,8 +44,14 @@ env:
 
 jobs:
   ubuntu-22-hip-quality-check:
+    name: ubuntu-22-hip-quality-check
+    strategy:
+      matrix:
+        rocm_version: ['7.2.4']
     runs-on: ubuntu-22.04
-    container: rocm/dev-ubuntu-22.04:7.2.4
+    container: rocm/dev-ubuntu-22.04:${{ matrix.rocm_version }}
+    env:
+      HIP_BASELINE_CACHE_PREFIX: hf://buckets/ggml-org/cache/llama.cpp/hip-quality-check-yaml-device-rocm-${{ matrix.rocm_version }}-gfx908-v2
     steps:
       - name: Dependencies
         id: depends
@@ -167,7 +173,7 @@ jobs:
         run: |
           if [ -n "$HF_TOKEN" ]; then
             tar -czf hip-baseline-metrics.tar.gz -C hip-baseline-metrics .
-            .venv-hf/bin/hf buckets cp hip-baseline-metrics.tar.gz "hf://buckets/ggml-org/cache/llama.cpp/hip-quality-check-yaml-device-rocm-7.2.4-gfx908-v2-${{ github.sha }}.tar.gz" || echo "Failed to save HIP metrics baseline"
+            .venv-hf/bin/hf buckets cp hip-baseline-metrics.tar.gz "${HIP_BASELINE_CACHE_PREFIX}-${{ github.sha }}.tar.gz" || echo "Failed to save HIP metrics baseline"
           fi
 
       - name: Remove old HIP metrics baselines
@@ -203,7 +209,7 @@ jobs:
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN_CI }}
         run: |
-          cache_url="hf://buckets/ggml-org/cache/llama.cpp/hip-quality-check-yaml-device-rocm-7.2.4-gfx908-v2-${{ steps.master_sha.outputs.sha }}.tar.gz"
+          cache_url="${HIP_BASELINE_CACHE_PREFIX}-${{ steps.master_sha.outputs.sha }}.tar.gz"
           if .venv-hf/bin/hf buckets cp "$cache_url" hip-baseline-metrics.tar.gz; then
             mkdir -p hip-baseline-metrics
             if tar -xzf hip-baseline-metrics.tar.gz -C hip-baseline-metrics && [ -n "$(find hip-baseline-metrics -type f -name '*.opt.yaml' -print -quit)" ] && [ -s hip-baseline-metrics/code-sizes.tsv ]; then
