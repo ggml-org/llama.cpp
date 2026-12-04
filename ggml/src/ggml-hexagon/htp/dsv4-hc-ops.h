@@ -75,9 +75,9 @@ _Static_assert(sizeof(struct htp_dsv4_hc_post_kernel_params) <= 128, "htp_dsv4_h
 
 // how mixes is DMA'd into VTCM
 enum htp_dsv4_hc_comb_in_layout {
-    HTP_DSV4_HC_COMB_IN_ROWS   = 0,  // nb0 == 4: one 2D DMA of 16-float rows per token
-    HTP_DSV4_HC_COMB_IN_LANES  = 1,  // nb1 == 4: one 2D DMA of token-contiguous entries
-    HTP_DSV4_HC_COMB_IN_GATHER = 2,  // other strides: one 2D DMA of 4-byte rows per entry
+    HTP_DSV4_HC_COMB_IN_ROWS   = 0,  // nb0 == elem_size: one 2D DMA of 16-elem rows per token
+    HTP_DSV4_HC_COMB_IN_LANES  = 1,  // nb1 == elem_size: one 2D DMA of token-contiguous entries
+    HTP_DSV4_HC_COMB_IN_GATHER = 2,  // other strides: one 2D DMA of elem_size rows per entry
 };
 
 struct htp_dsv4_hc_comb_kernel_params {

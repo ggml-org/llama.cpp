@@ -5857,25 +5857,35 @@ static bool htp_kparams_solve_dsv4_hc_comb_impl(
 ) {
     memset(kparams, 0, sizeof(*kparams));
 
-    if (mixes->type != GGML_TYPE_F32 || scale->type != GGML_TYPE_F32 || base->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
+    const auto is_f32_or_f16 = [](const ggml_tensor * t) {
+        return t->type == GGML_TYPE_F32 || t->type == GGML_TYPE_F16;
+    };
+    if (!is_f32_or_f16(mixes) || !is_f32_or_f16(scale) || !is_f32_or_f16(base) || !is_f32_or_f16(dst)) {
         return false;
     }
-    if (mixes->ne[0] != 24 || mixes->ne[2] != 1 || mixes->ne[3] != 1) {
+    if (mixes->ne[0] != 24 || mixes->ne[1] < 0 || mixes->ne[1] > (int64_t) (UINT32_MAX - HTP_DSV4_HC_COMB_LANES) ||
+        mixes->ne[2] != 1 || mixes->ne[3] != 1) {
         return false;
     }
-    if (scale->ne[0] < 3 || base->ne[0] != 24) {
+    if (scale->ne[0] < 3 || ggml_nrows(scale) != 1) {
+        return false;
+    }
+    if (base->ne[0] != 24 || ggml_nrows(base) != 1 || !ggml_is_contiguous(base)) {
         return false;
     }
     if (dst->ne[0] != 4 || dst->ne[1] != 4 || dst->ne[2] != mixes->ne[1] || dst->ne[3] != 1) {
         return false;
     }
-    if (dst->nb[0] != sizeof(float) || dst->nb[1] != 4*sizeof(float)) {
+    const size_t mix_es = ggml_type_size(mixes->type);
+    const size_t dst_es = ggml_type_size(dst->type);
+    if (!ggml_is_contiguous_to_2(dst)) {
+        return false;
+    }
+    if (mixes->ne[1] > 1 && dst->nb[2] < 16 * dst_es) {
         return false;
     }
 
-    int32_t n_iter;
-    memcpy(&n_iter, (const int32_t *) dst->op_params + 1, sizeof(n_iter));
-    if (n_iter <= 0) {
+    if (ggml_get_op_params_i32(dst, 1) <= 0) {
         return false;
     }
 
@@ -5884,9 +5894,9 @@ static bool htp_kparams_solve_dsv4_hc_comb_impl(
         return true;
     }
 
-    if (mixes->nb[0] == sizeof(float)) {
+    if (ggml_is_contiguous_rows(mixes)) {
         kparams->in_layout = HTP_DSV4_HC_COMB_IN_ROWS;
-    } else if (mixes->nb[1] == sizeof(float)) {
+    } else if (mixes->nb[1] == mix_es) {
         kparams->in_layout = HTP_DSV4_HC_COMB_IN_LANES;
     } else {
         kparams->in_layout = HTP_DSV4_HC_COMB_IN_GATHER;

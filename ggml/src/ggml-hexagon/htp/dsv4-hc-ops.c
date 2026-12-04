@@ -1136,10 +1136,18 @@ int op_dsv4_hc_post(struct htp_ops_context * octx) {
 // DSV4_HC_COMB
 // ---------------------------------------------------------------------------
 
+struct dsv4_hc_comb_context;
+
+typedef void (*dsv4_hc_comb_block_fn_t)(uint8_t * src, uint8_t * dst, const struct dsv4_hc_comb_context * dctx);
+
 struct dsv4_hc_comb_context {
     struct htp_ops_context * octx;
     dma_pipe_push_in_fn      push_in;
     dma_pipe_compute_io_fn   compute;
+    dma_pipe_push_out_fn     push_out;
+    dsv4_hc_comb_block_fn_t  block_fn;
+    uint32_t                 mix_es;
+    uint32_t                 dst_row_size;
     uint32_t                 token_start;
     uint32_t                 n_tokens;
     uint32_t                 n_blocks;
@@ -1290,8 +1298,26 @@ static inline void dsv4_hc_comb_load_transpose(HVX_Vector c[16], const uint8_t *
     }
 }
 
+// 32 rows of 16 fp16 (8 vectors) -> 32 rows of 16 floats (16 vectors) in place
+static inline void dsv4_hc_comb_unpack_rows_f16(uint8_t * src) {
+    HVX_Vector * w = (HVX_Vector *) src;
+    for (int i = 7; i >= 0; --i) {
+        const HVX_VectorPair p = hvx_vec_f16_to_f32(w[i]);
+        w[2*i + 1] = Q6_V_hi_W(p);
+        w[2*i]     = Q6_V_lo_W(p);
+    }
+}
+
+// 16 vectors of 32 fp16 (lower 64 B each) -> 16 vectors of 32 floats in place
+static inline void dsv4_hc_comb_unpack_lanes_f16(uint8_t * src) {
+    HVX_Vector * w = (HVX_Vector *) src;
+    for (int i = 0; i < 16; ++i) {
+        w[i] = Q6_V_lo_W(hvx_vec_f16_to_f32(w[i]));
+    }
+}
+
 // inverse of dsv4_hc_comb_load_transpose
-static inline void dsv4_hc_comb_store_transpose(uint8_t * dst, HVX_Vector c[16]) {
+static inline void dsv4_hc_comb_store_transpose_butterfly(HVX_Vector c[16]) {
     #pragma unroll
     for (int s = 8; s > 0; s /= 2) {
         #pragma unroll
@@ -1304,14 +1330,26 @@ static inline void dsv4_hc_comb_store_transpose(uint8_t * dst, HVX_Vector c[16])
             }
         }
     }
+}
+
+static inline void dsv4_hc_comb_store_transpose_f32(uint8_t * dst, HVX_Vector c[16]) {
+    dsv4_hc_comb_store_transpose_butterfly(c);
     #pragma unroll
     for (int i = 0; i < 16; ++i) {
         ((HVX_Vector *) dst)[i] = c[i];
     }
 }
 
+static inline void dsv4_hc_comb_store_transpose_f16(uint8_t * dst, HVX_Vector c[16]) {
+    dsv4_hc_comb_store_transpose_butterfly(c);
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        ((HVX_Vector *) dst)[i] = hvx_vec_f32_to_f16(c[2*i], c[2*i + 1]);
+    }
+}
+
 // src: 16 entry vectors of 32 tokens in VTCM, also used as scratch; dst: 32 token rows
-static void dsv4_hc_comb_block_lanes(uint8_t * src, uint8_t * dst, const struct dsv4_hc_comb_context * dctx) {
+static inline void dsv4_hc_comb_block_core_f32(uint8_t * src, uint8_t * dst, const struct dsv4_hc_comb_context * dctx) {
     HVX_Vector * w = (HVX_Vector *) src;
 
     dsv4_hc_comb_softmax_hvx(w, dctx);
@@ -1322,31 +1360,87 @@ static void dsv4_hc_comb_block_lanes(uint8_t * src, uint8_t * dst, const struct 
     for (int i = 0; i < 16; ++i) {
         c[i] = w[i];
     }
-    dsv4_hc_comb_store_transpose(dst, c);
+    dsv4_hc_comb_store_transpose_f32(dst, c);
 }
 
-// src: 32 token rows in VTCM, transposed in place to lanes
-static void dsv4_hc_comb_block_rows(uint8_t * src, uint8_t * dst, const struct dsv4_hc_comb_context * dctx) {
+static inline void dsv4_hc_comb_block_core_f16(uint8_t * src, uint8_t * dst, const struct dsv4_hc_comb_context * dctx) {
+    HVX_Vector * w = (HVX_Vector *) src;
+
+    dsv4_hc_comb_softmax_hvx(w, dctx);
+    dsv4_hc_comb_sinkhorn_hvx(w, dctx->eps, dctx->n_iter);
+
+    HVX_Vector c[16];
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        c[i] = w[i];
+    }
+    dsv4_hc_comb_store_transpose_f16(dst, c);
+}
+
+static void dsv4_hc_comb_block_lanes_f32_f32(uint8_t * src, uint8_t * dst, const struct dsv4_hc_comb_context * dctx) {
+    dsv4_hc_comb_block_core_f32(src, dst, dctx);
+}
+
+static void dsv4_hc_comb_block_lanes_f32_f16(uint8_t * src, uint8_t * dst, const struct dsv4_hc_comb_context * dctx) {
+    dsv4_hc_comb_block_core_f16(src, dst, dctx);
+}
+
+static void dsv4_hc_comb_block_lanes_f16_f32(uint8_t * src, uint8_t * dst, const struct dsv4_hc_comb_context * dctx) {
+    dsv4_hc_comb_unpack_lanes_f16(src);
+    dsv4_hc_comb_block_core_f32(src, dst, dctx);
+}
+
+static void dsv4_hc_comb_block_lanes_f16_f16(uint8_t * src, uint8_t * dst, const struct dsv4_hc_comb_context * dctx) {
+    dsv4_hc_comb_unpack_lanes_f16(src);
+    dsv4_hc_comb_block_core_f16(src, dst, dctx);
+}
+
+static inline void dsv4_hc_comb_transpose_rows_inplace(uint8_t * src) {
     HVX_Vector c[16];
     dsv4_hc_comb_load_transpose(c, src);
     #pragma unroll
     for (int i = 0; i < 16; ++i) {
         ((HVX_Vector *) src)[i] = c[i];
     }
-    dsv4_hc_comb_block_lanes(src, dst, dctx);
 }
 
-static void dsv4_hc_comb_compute_lanes(void * ctx, const struct dma_pipe_task * task, void * out_spad, void * in_spad) {
-    (void) task;
-    const struct dsv4_hc_comb_pipe_state * s = (const struct dsv4_hc_comb_pipe_state *) ctx;
-    dsv4_hc_comb_block_lanes((uint8_t *) in_spad, (uint8_t *) out_spad, s->dctx);
+static void dsv4_hc_comb_block_rows_f32_f32(uint8_t * src, uint8_t * dst, const struct dsv4_hc_comb_context * dctx) {
+    dsv4_hc_comb_transpose_rows_inplace(src);
+    dsv4_hc_comb_block_core_f32(src, dst, dctx);
 }
 
-static void dsv4_hc_comb_compute_rows(void * ctx, const struct dma_pipe_task * task, void * out_spad, void * in_spad) {
-    (void) task;
-    const struct dsv4_hc_comb_pipe_state * s = (const struct dsv4_hc_comb_pipe_state *) ctx;
-    dsv4_hc_comb_block_rows((uint8_t *) in_spad, (uint8_t *) out_spad, s->dctx);
+static void dsv4_hc_comb_block_rows_f32_f16(uint8_t * src, uint8_t * dst, const struct dsv4_hc_comb_context * dctx) {
+    dsv4_hc_comb_transpose_rows_inplace(src);
+    dsv4_hc_comb_block_core_f16(src, dst, dctx);
 }
+
+static void dsv4_hc_comb_block_rows_f16_f32(uint8_t * src, uint8_t * dst, const struct dsv4_hc_comb_context * dctx) {
+    dsv4_hc_comb_unpack_rows_f16(src);
+    dsv4_hc_comb_transpose_rows_inplace(src);
+    dsv4_hc_comb_block_core_f32(src, dst, dctx);
+}
+
+static void dsv4_hc_comb_block_rows_f16_f16(uint8_t * src, uint8_t * dst, const struct dsv4_hc_comb_context * dctx) {
+    dsv4_hc_comb_unpack_rows_f16(src);
+    dsv4_hc_comb_transpose_rows_inplace(src);
+    dsv4_hc_comb_block_core_f16(src, dst, dctx);
+}
+
+#define DEFINE_DSV4_HC_COMB_COMPUTE(NAME)                                                                                    \
+static void dsv4_hc_comb_compute_##NAME(void * ctx, const struct dma_pipe_task * task, void * out_spad, void * in_spad) {    \
+    (void) task;                                                                                                             \
+    const struct dsv4_hc_comb_pipe_state * s = (const struct dsv4_hc_comb_pipe_state *) ctx;                                 \
+    dsv4_hc_comb_block_##NAME((uint8_t *) in_spad, (uint8_t *) out_spad, s->dctx);                                           \
+}
+
+DEFINE_DSV4_HC_COMB_COMPUTE(lanes_f32_f32)
+DEFINE_DSV4_HC_COMB_COMPUTE(lanes_f32_f16)
+DEFINE_DSV4_HC_COMB_COMPUTE(lanes_f16_f32)
+DEFINE_DSV4_HC_COMB_COMPUTE(lanes_f16_f16)
+DEFINE_DSV4_HC_COMB_COMPUTE(rows_f32_f32)
+DEFINE_DSV4_HC_COMB_COMPUTE(rows_f32_f16)
+DEFINE_DSV4_HC_COMB_COMPUTE(rows_f16_f32)
+DEFINE_DSV4_HC_COMB_COMPUTE(rows_f16_f16)
 
 static bool dsv4_hc_comb_next_task(void * ctx, struct dma_pipe_task * task) {
     struct dsv4_hc_comb_pipe_state * s = (struct dsv4_hc_comb_pipe_state *) ctx;
@@ -1364,24 +1458,44 @@ static bool dsv4_hc_comb_next_task(void * ctx, struct dma_pipe_task * task) {
     return true;
 }
 
-// mixes nb0 == 4: one 16-float row per token
-static void dsv4_hc_comb_push_in_rows(dma_queue * dma_q, void * ctx, const struct dma_pipe_task * task, void * in_spad) {
+// mixes nb0 == elem_size: one 16-elem row per token
+static void dsv4_hc_comb_push_in_rows_f32(dma_queue * dma_q, void * ctx, const struct dma_pipe_task * task, void * in_spad) {
     const struct dsv4_hc_comb_pipe_state * s = (const struct dsv4_hc_comb_pipe_state *) ctx;
     const size_t row_size = 16*sizeof(float);
     dma_queue_push(dma_q, dma_make_data(in_spad, s->mixes_data + task->off*s->mixes_nb1 + 8*sizeof(float)),
                    row_size, s->mixes_nb1, row_size, task->len);
 }
 
-// mixes nb1 == 4: tokens are contiguous per entry, DMA straight into lanes
-static void dsv4_hc_comb_push_in_lanes(dma_queue * dma_q, void * ctx, const struct dma_pipe_task * task, void * in_spad) {
+static void dsv4_hc_comb_push_in_rows_f16(dma_queue * dma_q, void * ctx, const struct dma_pipe_task * task, void * in_spad) {
+    const struct dsv4_hc_comb_pipe_state * s = (const struct dsv4_hc_comb_pipe_state *) ctx;
+    const size_t row_size = 16*sizeof(__fp16);
+    dma_queue_push(dma_q, dma_make_data(in_spad, s->mixes_data + task->off*s->mixes_nb1 + 8*sizeof(__fp16)),
+                   row_size, s->mixes_nb1, row_size, task->len);
+}
+
+// mixes nb1 == elem_size: tokens are contiguous per entry, DMA straight into lanes
+static void dsv4_hc_comb_push_in_lanes_f32(dma_queue * dma_q, void * ctx, const struct dma_pipe_task * task, void * in_spad) {
     const struct dsv4_hc_comb_pipe_state * s = (const struct dsv4_hc_comb_pipe_state *) ctx;
     dma_queue_push(dma_q, dma_make_data(in_spad, s->mixes_data + 8*s->mixes_nb0 + task->off*sizeof(float)),
                    sizeof(HVX_Vector), s->mixes_nb0, task->len*sizeof(float), 16);
 }
 
-static void dsv4_hc_comb_push_out(dma_queue * dma_q, void * ctx, const struct dma_pipe_task * task, void * out_spad) {
+static void dsv4_hc_comb_push_in_lanes_f16(dma_queue * dma_q, void * ctx, const struct dma_pipe_task * task, void * in_spad) {
+    const struct dsv4_hc_comb_pipe_state * s = (const struct dsv4_hc_comb_pipe_state *) ctx;
+    dma_queue_push(dma_q, dma_make_data(in_spad, s->mixes_data + 8*s->mixes_nb0 + task->off*sizeof(__fp16)),
+                   sizeof(HVX_Vector), s->mixes_nb0, task->len*sizeof(__fp16), 16);
+}
+
+static void dsv4_hc_comb_push_out_f32(dma_queue * dma_q, void * ctx, const struct dma_pipe_task * task, void * out_spad) {
     const struct dsv4_hc_comb_pipe_state * s = (const struct dsv4_hc_comb_pipe_state *) ctx;
     const size_t row_size = 16*sizeof(float);
+    dma_queue_push(dma_q, dma_make_data(s->dst_data + task->off*s->dst_nb2, out_spad),
+                   s->dst_nb2, row_size, row_size, task->len);
+}
+
+static void dsv4_hc_comb_push_out_f16(dma_queue * dma_q, void * ctx, const struct dma_pipe_task * task, void * out_spad) {
+    const struct dsv4_hc_comb_pipe_state * s = (const struct dsv4_hc_comb_pipe_state *) ctx;
+    const size_t row_size = 16*sizeof(__fp16);
     dma_queue_push(dma_q, dma_make_data(s->dst_data + task->off*s->dst_nb2, out_spad),
                    s->dst_nb2, row_size, row_size, task->len);
 }
@@ -1415,16 +1529,16 @@ static void dsv4_hc_comb_thread(const htp_thread_t * th, unsigned int nth, unsig
     };
 
     dma_pipe_io_run(th->dma_q, th->trace, &s, in_buf, out_buf,
-                    dsv4_hc_comb_next_task, dctx->push_in, dctx->compute, dsv4_hc_comb_push_out);
+                    dsv4_hc_comb_next_task, dctx->push_in, dctx->compute, dctx->push_out);
 
     (void) nth;
 }
 
 // generic strides: gather each entry into its lane vector
-static void dsv4_hc_comb_push_src_gather(dma_queue * dma_q, const struct htp_tensor * mixes, uint32_t t0, uint32_t n, uint8_t * spad) {
+static void dsv4_hc_comb_push_src_gather(dma_queue * dma_q, const struct htp_tensor * mixes, uint32_t t0, uint32_t n, uint8_t * spad, uint32_t mix_es) {
     for (uint32_t k = 0; k < 16; ++k) {
         dma_queue_push(dma_q, dma_make_data(spad + k*sizeof(HVX_Vector), mixes->data + (8 + k)*mixes->nb[0] + t0*mixes->nb[1]),
-                       sizeof(float), mixes->nb[1], sizeof(float), n);
+                       mix_es, mixes->nb[1], mix_es, n);
     }
 }
 
@@ -1445,7 +1559,8 @@ static void dsv4_hc_comb_thread_gather(const htp_thread_t * th, unsigned int nth
     uint8_t * slot[2] = { spad, spad + 2*HTP_DSV4_HC_COMB_BLOCK_SIZE };
 
     const uint32_t token_end = dctx->token_start + dctx->n_tokens;
-    const size_t   row_size  = 16*sizeof(float);
+    const uint32_t mix_es    = dctx->mix_es;
+    const size_t   row_size  = dctx->dst_row_size;
 
     dma_queue * dma_q = th->dma_q;
     uint32_t prefetch_blk = blk0;
@@ -1453,10 +1568,11 @@ static void dsv4_hc_comb_thread_gather(const htp_thread_t * th, unsigned int nth
         const uint32_t t0 = dctx->token_start + prefetch_blk*HTP_DSV4_HC_COMB_LANES;
         // empty dst writeback keeps pop order dst, src in loop
         dma_queue_push(dma_q, dma_make_data(dst->data, slot[i] + HTP_DSV4_HC_COMB_BLOCK_SIZE), row_size, row_size, 0, 0);
-        dsv4_hc_comb_push_src_gather(dma_q, mixes, t0, hex_smin(HTP_DSV4_HC_COMB_LANES, token_end - t0), slot[i]);
+        dsv4_hc_comb_push_src_gather(dma_q, mixes, t0, hex_smin(HTP_DSV4_HC_COMB_LANES, token_end - t0), slot[i], mix_es);
     }
 
     struct htp_thread_trace * tr = th->trace;
+    const dsv4_hc_comb_block_fn_t block_fn = dctx->block_fn;
 
     uint32_t curr = 0;
     for (uint32_t blk = blk0; blk < blk1; ++blk) {
@@ -1470,14 +1586,14 @@ static void dsv4_hc_comb_thread_gather(const htp_thread_t * th, unsigned int nth
         uint8_t * d_spad  = slot[curr] + HTP_DSV4_HC_COMB_BLOCK_SIZE;
 
         htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) blk);
-        dsv4_hc_comb_block_lanes(slot[curr], d_spad, dctx);
+        block_fn(slot[curr], d_spad, dctx);
         htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) blk);
 
         dma_queue_push(dma_q, dma_make_data(dst->data + t0*dst->nb[2], d_spad), dst->nb[2], row_size, row_size, n);
 
         if (prefetch_blk < blk1) {
             const uint32_t tp = dctx->token_start + prefetch_blk*HTP_DSV4_HC_COMB_LANES;
-            dsv4_hc_comb_push_src_gather(dma_q, mixes, tp, hex_smin(HTP_DSV4_HC_COMB_LANES, token_end - tp), slot[curr]);
+            dsv4_hc_comb_push_src_gather(dma_q, mixes, tp, hex_smin(HTP_DSV4_HC_COMB_LANES, token_end - tp), slot[curr], mix_es);
             prefetch_blk++;
         }
 
@@ -1491,12 +1607,41 @@ static void dsv4_hc_comb_thread_gather(const htp_thread_t * th, unsigned int nth
 
 int op_dsv4_hc_comb(struct htp_ops_context * octx) {
     const struct htp_tensor * mixes = octx->src[0];
+    const struct htp_tensor * dst   = octx->dst;
 
     const struct htp_dsv4_hc_comb_kernel_params * kparams =
         (const struct htp_dsv4_hc_comb_kernel_params *) octx->kernel_params;
 
+    const uint32_t mixes_f16 = (mixes->type == HTP_TYPE_F16) ? 1u : 0u;
+    const uint32_t dst_f16   = (dst->type == HTP_TYPE_F16) ? 1u : 0u;
+    const uint32_t fn_idx    = (mixes_f16 << 1) | dst_f16;
+
+    static const dma_pipe_compute_io_fn rows_compute_fns[4] = {
+        dsv4_hc_comb_compute_rows_f32_f32,
+        dsv4_hc_comb_compute_rows_f32_f16,
+        dsv4_hc_comb_compute_rows_f16_f32,
+        dsv4_hc_comb_compute_rows_f16_f16,
+    };
+
+    static const dma_pipe_compute_io_fn lanes_compute_fns[4] = {
+        dsv4_hc_comb_compute_lanes_f32_f32,
+        dsv4_hc_comb_compute_lanes_f32_f16,
+        dsv4_hc_comb_compute_lanes_f16_f32,
+        dsv4_hc_comb_compute_lanes_f16_f16,
+    };
+
+    static const dsv4_hc_comb_block_fn_t lanes_block_fns[4] = {
+        dsv4_hc_comb_block_lanes_f32_f32,
+        dsv4_hc_comb_block_lanes_f32_f16,
+        dsv4_hc_comb_block_lanes_f16_f32,
+        dsv4_hc_comb_block_lanes_f16_f16,
+    };
+
     struct dsv4_hc_comb_context dctx = {
         .octx           = octx,
+        .push_out       = dst_f16 ? dsv4_hc_comb_push_out_f16 : dsv4_hc_comb_push_out_f32,
+        .mix_es         = mixes_f16 ? sizeof(__fp16) : sizeof(float),
+        .dst_row_size   = 16u * (dst_f16 ? sizeof(__fp16) : sizeof(float)),
         .token_start    = 0,
         .n_tokens       = mixes->ne[1],
         .n_blocks       = kparams->n_blocks,
@@ -1508,16 +1653,17 @@ int op_dsv4_hc_comb(struct htp_ops_context * octx) {
     switch (kparams->in_layout) {
         case HTP_DSV4_HC_COMB_IN_ROWS:
             worker       = dsv4_hc_comb_thread;
-            dctx.push_in = dsv4_hc_comb_push_in_rows;
-            dctx.compute = dsv4_hc_comb_compute_rows;
+            dctx.push_in = mixes_f16 ? dsv4_hc_comb_push_in_rows_f16 : dsv4_hc_comb_push_in_rows_f32;
+            dctx.compute = rows_compute_fns[fn_idx];
             break;
         case HTP_DSV4_HC_COMB_IN_LANES:
             worker       = dsv4_hc_comb_thread;
-            dctx.push_in = dsv4_hc_comb_push_in_lanes;
-            dctx.compute = dsv4_hc_comb_compute_lanes;
+            dctx.push_in = mixes_f16 ? dsv4_hc_comb_push_in_lanes_f16 : dsv4_hc_comb_push_in_lanes_f32;
+            dctx.compute = lanes_compute_fns[fn_idx];
             break;
         case HTP_DSV4_HC_COMB_IN_GATHER:
-            worker = dsv4_hc_comb_thread_gather;
+            worker        = dsv4_hc_comb_thread_gather;
+            dctx.block_fn = lanes_block_fns[fn_idx];
             break;
         default:
             return HTP_STATUS_INVAL_PARAMS;
@@ -1541,7 +1687,7 @@ int op_dsv4_hc_comb(struct htp_ops_context * octx) {
 
     if (octx->ctx->mdev.count > 1) {
         dctx.n_blocks       = (dctx.n_tokens + HTP_DSV4_HC_COMB_LANES - 1) / HTP_DSV4_HC_COMB_LANES;
-        dctx.blocks_per_hvx = fastdiv(dctx.n_blocks + n_hvx - 1, &kparams->div_n_hvx);
+        dctx.blocks_per_hvx = fastdiv(dctx.n_blocks + n_hvx - 1, &octx->n_hvx_div);
     }
 
     // only scale[2] and base[8:24] are used; read them once for all threads
@@ -1565,10 +1711,21 @@ int op_dsv4_hc_comb(struct htp_ops_context * octx) {
         htp_tensor_read(&octx->ctx->main_th, spad + 128, 128, &scale_v) == 0) {
         return HTP_STATUS_INTERNAL_ERR;
     }
-    memcpy(dctx.base_comb,   spad,       sizeof(dctx.base_comb));
-    memcpy(&dctx.scale_comb, spad + 128, sizeof(float));
-    memcpy(&dctx.eps,        &octx->op_params[0], sizeof(float));
-    memcpy(&dctx.n_iter,     &octx->op_params[1], sizeof(int32_t));
+    if (base_v.type == HTP_TYPE_F16) {
+        const __fp16 * bp = (const __fp16 *) spad;
+        for (int i = 0; i < 16; ++i) {
+            dctx.base_comb[i] = (float) bp[i];
+        }
+    } else {
+        memcpy(dctx.base_comb, spad, sizeof(dctx.base_comb));
+    }
+    if (scale_v.type == HTP_TYPE_F16) {
+        dctx.scale_comb = (float) *(const __fp16 *) (spad + 128);
+    } else {
+        memcpy(&dctx.scale_comb, spad + 128, sizeof(float));
+    }
+    memcpy(&dctx.eps,    &octx->op_params[0], sizeof(float));
+    memcpy(&dctx.n_iter, &octx->op_params[1], sizeof(int32_t));
 
     FARF(HIGH, "dsv4-hc-comb: (%ux%u) : in %u tokens %u:%u nhvx %u n_iter %d\n",
          mixes->ne[0], mixes->ne[1], kparams->in_layout,
