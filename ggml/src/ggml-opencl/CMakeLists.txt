@@ -109,6 +109,11 @@ endif ()
 # The library is only published for Windows on ARM64 and Android on ARM64. A
 # failed download is not fatal: without the library the backend uses its
 # builtin kernels.
+set(GGML_OPENCL_ADRENO_BIN_KERNELS_VERSION "" CACHE STRING
+    "ggml: Adreno binary kernel library version to fetch (empty: the pinned version)")
+set(GGML_OPENCL_ADRENO_BIN_KERNELS_SHA256 "" CACHE STRING
+    "ggml: SHA256 of the Adreno binary kernel library zip for GGML_OPENCL_ADRENO_BIN_KERNELS_VERSION")
+
 string(TOLOWER "${CMAKE_SYSTEM_PROCESSOR}" ADRENO_BIN_KERNELS_SYSTEM_PROCESSOR)
 set(ADRENO_BIN_KERNELS_PACKAGE "")
 if (ADRENO_BIN_KERNELS_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
@@ -116,17 +121,33 @@ if (ADRENO_BIN_KERNELS_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
     if (WIN32)
         set(ADRENO_BIN_KERNELS_VERSION "0.0.15")
         set(ADRENO_BIN_KERNELS_ZIP_SHA256 "325c89a3bce51abe95f40c6bacece005d5ca9cf6166eb5f17d33592cd13ab795")
-        set(ADRENO_BIN_KERNELS_PACKAGE "adreno-opencl-kernels-${ADRENO_BIN_KERNELS_VERSION}")
-        set(ADRENO_BIN_KERNELS_URL "https://softwarecenter.qualcomm.com/api/download/software/tools/Adreno_Kernel_Library_GGML/Windows/${ADRENO_BIN_KERNELS_VERSION}/${ADRENO_BIN_KERNELS_PACKAGE}.zip")
+        set(ADRENO_BIN_KERNELS_PACKAGE_PREFIX "adreno-opencl-kernels-")
+        set(ADRENO_BIN_KERNELS_URL_PLATFORM "Windows")
         set(ADRENO_BIN_KERNELS_LIB_NAME "adreno-opencl-kernels.dll")
         set(ADRENO_BIN_KERNELS_INSTALL_DIR "${CMAKE_INSTALL_BINDIR}")
     elseif (ANDROID)
         set(ADRENO_BIN_KERNELS_VERSION "0.0.1")
         set(ADRENO_BIN_KERNELS_ZIP_SHA256 "c56be4c8bd1ad848b18407c7c6c5e3ad8bc6bc4c22cabc6b782cf9977227d2b5")
-        set(ADRENO_BIN_KERNELS_PACKAGE "adreno-opencl-kernels-android-arm64-${ADRENO_BIN_KERNELS_VERSION}")
-        set(ADRENO_BIN_KERNELS_URL "https://softwarecenter.qualcomm.com/api/download/software/tools/Adreno_Kernel_Library_GGML/LinuxAndroid/ARM64/${ADRENO_BIN_KERNELS_VERSION}/${ADRENO_BIN_KERNELS_PACKAGE}.zip")
+        set(ADRENO_BIN_KERNELS_PACKAGE_PREFIX "adreno-opencl-kernels-android-arm64-")
+        set(ADRENO_BIN_KERNELS_URL_PLATFORM "LinuxAndroid/ARM64")
         set(ADRENO_BIN_KERNELS_LIB_NAME "libadreno-opencl-kernels.so")
         set(ADRENO_BIN_KERNELS_INSTALL_DIR "${CMAKE_INSTALL_LIBDIR}")
+    endif ()
+
+    if (ADRENO_BIN_KERNELS_PACKAGE_PREFIX)
+        # A different release can be selected without editing this file. Its hash is
+        # checked when GGML_OPENCL_ADRENO_BIN_KERNELS_SHA256 is given.
+        if (GGML_OPENCL_ADRENO_BIN_KERNELS_VERSION AND
+            NOT GGML_OPENCL_ADRENO_BIN_KERNELS_VERSION STREQUAL ADRENO_BIN_KERNELS_VERSION)
+            set(ADRENO_BIN_KERNELS_VERSION "${GGML_OPENCL_ADRENO_BIN_KERNELS_VERSION}")
+            set(ADRENO_BIN_KERNELS_ZIP_SHA256 "")
+        endif ()
+        if (GGML_OPENCL_ADRENO_BIN_KERNELS_SHA256)
+            string(TOLOWER "${GGML_OPENCL_ADRENO_BIN_KERNELS_SHA256}" ADRENO_BIN_KERNELS_ZIP_SHA256)
+        endif ()
+
+        set(ADRENO_BIN_KERNELS_PACKAGE "${ADRENO_BIN_KERNELS_PACKAGE_PREFIX}${ADRENO_BIN_KERNELS_VERSION}")
+        set(ADRENO_BIN_KERNELS_URL "https://softwarecenter.qualcomm.com/api/download/software/tools/Adreno_Kernel_Library_GGML/${ADRENO_BIN_KERNELS_URL_PLATFORM}/${ADRENO_BIN_KERNELS_VERSION}/${ADRENO_BIN_KERNELS_PACKAGE}.zip")
     endif ()
 endif ()
 
@@ -146,7 +167,10 @@ if (GGML_OPENCL_USE_ADRENO_BIN_KERNELS AND GGML_OPENCL_ADRENO_BIN_KERNELS_FETCH 
         list(GET ADRENO_BIN_KERNELS_DOWNLOAD_STATUS 0 ADRENO_BIN_KERNELS_DOWNLOAD_RESULT)
         if (ADRENO_BIN_KERNELS_DOWNLOAD_RESULT EQUAL 0)
             file(SHA256 "${ADRENO_BIN_KERNELS_ZIP}" ADRENO_BIN_KERNELS_ZIP_ACTUAL_SHA256)
-            if (NOT ADRENO_BIN_KERNELS_ZIP_ACTUAL_SHA256 STREQUAL ADRENO_BIN_KERNELS_ZIP_SHA256)
+            if (NOT ADRENO_BIN_KERNELS_ZIP_SHA256)
+                message(WARNING "Adreno binary kernel library ${ADRENO_BIN_KERNELS_VERSION} is not verified: "
+                                "set GGML_OPENCL_ADRENO_BIN_KERNELS_SHA256=${ADRENO_BIN_KERNELS_ZIP_ACTUAL_SHA256} to pin this download.")
+            elseif (NOT ADRENO_BIN_KERNELS_ZIP_ACTUAL_SHA256 STREQUAL ADRENO_BIN_KERNELS_ZIP_SHA256)
                 file(REMOVE "${ADRENO_BIN_KERNELS_ZIP}")
                 message(FATAL_ERROR "Adreno binary kernel library hash mismatch: expected ${ADRENO_BIN_KERNELS_ZIP_SHA256}, got ${ADRENO_BIN_KERNELS_ZIP_ACTUAL_SHA256}")
             endif ()

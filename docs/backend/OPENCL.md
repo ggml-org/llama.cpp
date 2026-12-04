@@ -93,6 +93,8 @@ The library is enabled by default (`GGML_OPENCL_USE_ADRENO_BIN_KERNELS=ON`).
 On Windows on ARM64 and Android on ARM64, CMake downloads the library version pinned in `ggml/src/ggml-opencl/CMakeLists.txt` during configuration (`GGML_OPENCL_ADRENO_BIN_KERNELS_FETCH=ON`).
 The download is verified against a SHA256 hash, and the build copies the library (`adreno-opencl-kernels.dll` on Windows, `libadreno-opencl-kernels.so` on Android) and `LICENSE-adreno-opencl-kernels.txt` alongside the executables.
 On Android, the library is loaded with `dlopen`, so push it to the device with the executables and add its directory to `LD_LIBRARY_PATH`.
+To fetch a different release without editing the CMake file, add `-DGGML_OPENCL_ADRENO_BIN_KERNELS_VERSION=<version>` and `-DGGML_OPENCL_ADRENO_BIN_KERNELS_SHA256=<sha256 of the zip>`.
+Without the hash, the download is not verified and configuration prints a warning with the hash of the downloaded zip.
 If the download fails, configuration continues with a warning.
 To skip the download, add `-DGGML_OPENCL_ADRENO_BIN_KERNELS_FETCH=OFF`, then extract the library from the zip file downloaded from the above URL and put it alongside the executables yourself.
 If kernels compatible with the current GPU are found in the library, they will be loaded and used.
@@ -110,6 +112,8 @@ The OpenCL backend has the following CMake options that control the behavior of 
 | `GGML_OPENCL_USE_ADRENO_KERNELS`       | `ON`           | Use kernels optimized for Adreno.                       |
 | `GGML_OPENCL_USE_ADRENO_BIN_KERNELS`   | `ON`           | Allow using binary kernel lib for Adreno.               |
 | `GGML_OPENCL_ADRENO_BIN_KERNELS_FETCH` | `ON`           | Download the binary kernel lib for Adreno (Windows ARM64, Android ARM64). |
+| `GGML_OPENCL_ADRENO_BIN_KERNELS_VERSION` | (pinned)     | Binary kernel lib release to download instead of the pinned one. |
+| `GGML_OPENCL_ADRENO_BIN_KERNELS_SHA256`  | (pinned)     | SHA256 of the zip for `GGML_OPENCL_ADRENO_BIN_KERNELS_VERSION`. |
 
 ## Decomposed Flash Attention
 
