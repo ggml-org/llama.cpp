@@ -999,6 +999,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     int32_t n_embd_dec = 0;  // draft hidden size
     int32_t n_embd_enc = 0;  // target_layer_ids_n * target_hidden_size
     int32_t n_embd_tgt = 0;  // target model hidden size
+    int32_t n_layer_tgt = 0; // target layer count: a target id equal to it is the post-final-norm state (h_nextn)
 
     int32_t     block_size    = 0;
     llama_token mask_token_id = 0;
@@ -1153,7 +1154,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         // hands the draft head the pre-norm output of the last layer instead, which reads as "acceptance ~0" rather
         // than as an error (measured 2026-12-03: 1 of 685 drafts accepted, 2.12 tok/s against an 11.05 tok/s
         // baseline). EAGLE3 has split this case since it landed; DFlash needs the same split.
-        const int32_t n_layer_tgt = (int32_t) llama_model_n_layer(model_tgt);
+        n_layer_tgt = (int32_t) llama_model_n_layer(model_tgt);
         for (uint32_t k = 0; k < target_layer_ids_n; ++k) {
             if (target_layer_ids[k] < n_layer_tgt) {
                 llama_set_embeddings_layer_inp(ctx_tgt, (uint32_t) target_layer_ids[k], true);
@@ -1260,7 +1261,11 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 // injects them into the K/V cache at the target positions
                 features_buf.resize((size_t) n_chunk * n_embd_enc);
                 for (uint32_t k = 0; k < target_layer_ids_n; ++k) {
-                    const float * layer = llama_get_embeddings_layer_inp(ctx_tgt, (uint32_t) target_layer_ids[k]);
+                    // read each feature where the constructor enabled it: the input of a layer below n_layer, the
+                    // post-final-norm state (h_nextn) for the id equal to n_layer - as EAGLE3 reads its own features
+                    const float * layer = target_layer_ids[k] < n_layer_tgt
+                        ? llama_get_embeddings_layer_inp(ctx_tgt, (uint32_t) target_layer_ids[k])
+                        : llama_get_embeddings_nextn(ctx_tgt);
                     if (!layer) {
                         GGML_ABORT("DFlash: target layer %d input not extracted.", target_layer_ids[k]);
                     }
