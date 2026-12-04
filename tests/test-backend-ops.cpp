@@ -12508,6 +12508,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_soft_max(GGML_TYPE_F32, {32, 2, 32, 1}, true,  false, GGML_TYPE_F16, {1, 1}, 0.1f, 0.0f));
     test_cases.emplace_back(new test_soft_max(GGML_TYPE_F32, {32, 2, 32, 1}, true,  true,  GGML_TYPE_F32, {1, 1}, 0.1f, 8.0f));
     test_cases.emplace_back(new test_soft_max(GGML_TYPE_F32, {32, 2, 32, 1}, true,  true,  GGML_TYPE_F16, {1, 1}, 0.1f, 8.0f));
+    // engine#3709: Inkling-2-Mini's non-FA decode softmax - scores [n_kv, rows, 24 heads], an f32 mask [n_kv, rows, 1, 1]
+    // broadcast over the heads (nr23 {24, 1}) and one sink per head, scale 1/sqrt(128). The test's sinks are random,
+    // so the sink arithmetic is exercised here even though Inkling's own graph fills them with zero. rows 4 and 8 are draft
+    // verification; rows 9 is past HRX's decode gate (q_rows <= 8) and must fall back, not fail.
+    for (int64_t n_kv : {256, 1000}) {
+        for (int64_t rows : {1, 4, 8, 9}) {
+            // ne is the MASK's shape here; the scores get ne[2] * nr23[0] = 24 heads
+            test_cases.emplace_back(new test_soft_max(GGML_TYPE_F32, {n_kv, rows, 1, 1}, true, true, GGML_TYPE_F32, {24, 1}, 0.0883883f, 0.0f));
+        }
+    }
 
     test_cases.emplace_back(new test_soft_max(GGML_TYPE_F32, {200001, 2, 3, 1}, true,   true,  GGML_TYPE_F32, {1, 1}, 0.1f, 8.0f));
     test_cases.emplace_back(new test_soft_max(GGML_TYPE_F32, {200001, 2, 3, 1}, true,   true,  GGML_TYPE_F16, {1, 1}, 0.1f, 8.0f));
