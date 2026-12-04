@@ -580,14 +580,12 @@ struct llama_moe_cache::impl {
                             ggml_view_2d(ctx, b, rows, entries - 1, b->nb[1], 0);
                         scale[k]->buffer = b->buffer = probe_buf.get();
                     }
-                    if (n_slots >= n_expert_used) {
-                        // Check the child operation limits before committing storage to a bank.
-                        auto * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_expert_used, 1);
-                        const bool down = model.layers[g.layers.front()].ffn_down_exps == w;
-                        auto * input = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, w->ne[0], down ? n_expert_used : 1, 1);
-                        if (!ggml_backend_supports_op(d.backend, ggml_mul_mat_id_ext(ctx, view, input, ids, scale[0], scale[1]))) {
-                            return SIZE_MAX;
-                        }
+                    // Check the child operation limits before committing storage to a bank.
+                    auto * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_expert_used, 1);
+                    const bool down = model.layers[g.layers.front()].ffn_down_exps == w;
+                    auto * input = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, w->ne[0], down ? n_expert_used : 1, 1);
+                    if (!ggml_backend_supports_op(d.backend, ggml_mul_mat_id_ext(ctx, view, input, ids, scale[0], scale[1]))) {
+                        return SIZE_MAX;
                     }
                 }
                 ggml_reset(ctx_plan.get());
@@ -673,21 +671,22 @@ struct llama_moe_cache::impl {
             device & d = devices[g.id];
             const int32_t n_expert  = g.ref[0]->ne[2];
             const size_t  budget    = (size_t) ((double) size*d.split/split_sum*g.host_bytes/d.host_bytes);
+            int32_t low = n_expert_used;
             int32_t high = std::min<size_t>(g.layers.size()*n_expert, INT32_MAX - n_zero - 1);
             size_t planned_bytes = 0;
-            while (g.n_slots < high) {
-                const int32_t mid = g.n_slots + (high - g.n_slots)/2 + 1;
+            while (low <= high) {
+                const int32_t mid = low + (high - low)/2;
                 const size_t bytes = alloc_size(g, mid);
                 if (bytes != SIZE_MAX && bytes <= budget) {
                     g.n_slots = mid;
                     planned_bytes = bytes;
+                    low = mid + 1;
                 } else {
                     high = mid - 1;
                 }
             }
-            if (g.n_slots < n_expert_used) {
+            if (g.n_slots == 0) {
                 LLAMA_LOG_WARN("%s: MoE cache cannot fit the required expert slots of %zu layers, they are not cached\n", __func__, g.layers.size());
-                g.n_slots = 0;
                 continue;
             }
             if (no_alloc) {

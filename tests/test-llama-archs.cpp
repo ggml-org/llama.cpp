@@ -1476,6 +1476,8 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
 
     std::vector<device_config> dev_configs;
     size_t max_device_label_length = 4;
+    ggml_backend_dev_t fallback_dev = nullptr;
+    static bool rejected_cached_matmul = false;
     {
         std::vector<ggml_backend_dev_t> devices_meta;
         {
@@ -1510,11 +1512,13 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
             limited.iface.supports_op = [](ggml_backend_dev_t, const ggml_tensor * op) {
                 if (op->op == GGML_OP_MUL_MAT_ID && op->src[2]->ne[1] > 1 &&
                         strncmp(op->src[0]->name, "moe_cache.", 10) == 0) {
+                    rejected_cached_matmul = true;
                     return false;
                 }
                 return ggml_backend_dev_supports_op(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU), op);
             };
-            dev_configs.emplace_back(std::vector<ggml_backend_dev_t>{cpu, &limited},
+            fallback_dev = &limited;
+            dev_configs.emplace_back(std::vector<ggml_backend_dev_t>{cpu, fallback_dev},
                 "TP cache fallback", LLAMA_SPLIT_MODE_TENSOR, true, 16*1024*1024);
             max_device_label_length = std::max(max_device_label_length, dev_configs.back().label.length());
         }
@@ -1647,7 +1651,11 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                                 throw std::runtime_error("MoE cache memory projection differs from allocation");
                             }
                         }
+                        rejected_cached_matmul = false;
                         logits_dev = get_logits(model_and_ctx_dev.first.get(), model_and_ctx_dev.second.get(), tokens, encode);
+                        if (fallback_dev && dc.devs.back() == fallback_dev && !rejected_cached_matmul) {
+                            throw std::runtime_error("tensor-parallel MoE cache fallback was not exercised");
+                        }
                         const double nmse_val = nmse(logits_cpu, logits_dev);
                         snprintf(nmse_str, sizeof(nmse_str), "(%.2e)", nmse_val);
                         status_nmse = "\033[1;32mOK\033[0m";
