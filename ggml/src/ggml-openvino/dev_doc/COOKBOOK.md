@@ -98,8 +98,7 @@ if [[ ! -f "llama.cpp/CMakeLists.txt" ]]; then
 fi
 
 # ============================================
-# Setup OpenVINO: download & extract to /opt/intel/openvino_${OPENVINO_VERSION_MAJOR},
-# then point /opt/intel/openvino at it via symlink so the active version is swappable.
+# Setup OpenVINO: download & extract to /opt/intel/openvino_${OPENVINO_VERSION_MAJOR}, then point /opt/intel/openvino at it via symlink so the active version is swappable.
 # ============================================
 if [[ -f "${OPENVINO_INSTALL_DIR}/setupvars.sh" ]]; then
     echo "OpenVINO ${OPENVINO_VERSION_MAJOR} already installed at ${OPENVINO_INSTALL_DIR}. Skipping download."
@@ -246,8 +245,7 @@ cd /d "llama.cpp"
 set "SCRIPT_DIR=%CD%"
 
 REM ============================================
-REM Setup OpenVINO: download & extract to C:\Intel\openvino_%OPENVINO_VERSION_MAJOR%,
-REM then point C:\Intel\openvino at it via a directory junction (mklink /J).
+REM Setup OpenVINO: download & extract to C:\Intel\openvino_%OPENVINO_VERSION_MAJOR%, then point C:\Intel\openvino at it via a directory junction (mklink /J).
 REM ============================================
 
 if exist "%OPENVINO_INSTALL_DIR%\setupvars.bat" (
@@ -614,24 +612,21 @@ With the default settings, the GPU and CPU plugins keep their own copy of the we
 # GPU or CPU, large model, Linux: keep at most 10% of the weights in RAM while the model loads and compiles.
 # This lowers the peak the most, also when RAM is free. The first token can come later.
 export GGML_OPENVINO_COMPILE_MEM_SPILL=0.1
-# Or without a cap: the kernel drops the spilled pages only when RAM runs out, so the peak does not change while
-# RAM is free.
+# Or without a cap: the kernel drops the spilled pages only when RAM runs out, so the peak does not change while RAM is free.
 # export GGML_OPENVINO_COMPILE_MEM_SPILL=1
-# Both back the host buffers with files in /var/tmp and write them at each start: the load takes longer, and decoding
-# can be a little slower. Needs free disk space of more than the model size, on CPU also the KV cache; with less, the
-# backend warns and uses RAM.
+# Both back the host buffers with files in /var/tmp and write them at each start: the load takes longer, and decoding can be a little slower.
+# Needs free disk space of more than the model size, on CPU also the KV cache; with less, the backend warns and uses RAM.
 # Another directory, on a local disk (not tmpfs):
 export GGML_OPENVINO_COMPILE_MEM_SPILL_DIR=$HOME/ov_spill
 mkdir -p $GGML_OPENVINO_COMPILE_MEM_SPILL_DIR
 
-# GPU: nothing to set. The backend already releases its host copy of the weights after compilation
-# (GGML_OPENVINO_RELEASE_WEIGHTS=1, the default).
+# GPU: nothing to set. The backend already releases its host copy of the weights after compilation (GGML_OPENVINO_RELEASE_WEIGHTS=1, the default).
 
 # CPU, MoE model: build fewer weight nodes during compilation.
 export GGML_OPENVINO_REDUCE_COMPILE_MEM=1
 
-# All at once: GGML_OPENVINO_MEMORY_OPTIMIZE=1 sets GGML_OPENVINO_REDUCE_COMPILE_MEM=1, GGML_OPENVINO_COMPILE_MEM_SPILL=0.1
-# and, on GPU, GGML_OPENVINO_RELEASE_WEIGHTS=1 (already the default). Each one set on its own wins.
+# All at once: GGML_OPENVINO_MEMORY_OPTIMIZE=1 sets GGML_OPENVINO_REDUCE_COMPILE_MEM=1, GGML_OPENVINO_COMPILE_MEM_SPILL=0.1 and, on GPU, GGML_OPENVINO_RELEASE_WEIGHTS=1 (already the default).
+# Each one set on its own wins.
 export GGML_OPENVINO_MEMORY_OPTIMIZE=1
 ```
 

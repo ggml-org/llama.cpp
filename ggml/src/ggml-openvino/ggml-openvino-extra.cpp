@@ -978,8 +978,7 @@ bool ggml_openvino_kv_4d_enabled() {
 }
 
 bool ggml_openvino_gpu_u2_matmul_broken() {
-    // The GPU plugin of OpenVINO 2026.5 and older runs oneDNN's u2 matmul in multi-token graphs so that later
-    // kernels fault (CL_OUT_OF_RESOURCES); 2027.0 fixed it.
+    // OpenVINO 2026.5 and older: the GPU plugin runs oneDNN's u2 matmul in multi-token graphs so that later kernels fault (CL_OUT_OF_RESOURCES). Fixed in 2027.0.
     static const bool broken = [] {
         const char * build = ov::get_openvino_version().buildNumber;
         int major = 0;
@@ -1046,9 +1045,7 @@ std::optional<ExtraQuantType> ggml_openvino_get_requant_type(const ggml_tensor *
     if (no_requant) {
         return std::nullopt;
     }
-    // 2-bit weights are carried natively as u2. Every requant target here is 4 bit or wider, so it
-    // would inflate them and also lose the ternary FullyConnected path, which is the only one that
-    // applies a fused Hadamard input transform.
+    // 2-bit weights stay u2: a requant (4 bit or wider) makes them larger and loses the ternary FullyConnected path, the only one with the fused Hadamard input transform.
     if (ggml_openvino_u2_group_size(tensor->type) != 0) {
         return std::nullopt;
     }
@@ -1323,9 +1320,7 @@ ggml_openvino_extracted_layout ggml_openvino_get_extracted_layout(const ggml_ten
         break;
 
     case GGML_TYPE_Q2_0:
-        // Codes {0,1,2,3} dequantized as (code - 1) * scale. The zero point is the same for every
-        // block, so make_int2_weights emits it as a scalar and no zp array is stored here
-        // (is_symmetric only means "no per-block zp" in this layout).
+        // Codes {0,1,2,3} dequantize as (code - 1) * scale. The zero point is the same for every block, so make_int2_weights emits it as a scalar and no zp array is stored (is_symmetric means "no per-block zp" here).
         layout.is_u2 = true;
         layout.weights_per_block = ggml_openvino_u2_group_size(tensor->type);
         layout.is_symmetric = true;

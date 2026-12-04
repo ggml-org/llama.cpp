@@ -3430,11 +3430,8 @@ void GgmlOvDecoder::compute_node_dynamic_dims() {
                     }
                 }
                 if (m_node_dynamic_dims[node] == -1) {
-                    // The reshape can also split or merge the dynamic axis, so its extent scales
-                    // and the stride match above finds nothing (the blockwise Hadamard rotation
-                    // reshapes [T, K] <-> [T * K / block, block]). Take the output axis that spans
-                    // the same elements: everything above it is static, and everything up to and
-                    // including it holds as many elements as in the source.
+                    // A reshape can also split or merge the dynamic axis (e.g. the blockwise Hadamard rotation: [T, K] <-> [T * K / block, block]), so the stride match above finds nothing.
+                    // Take the output axis that spans the same elements: the axes above it are static, and the axes up to and including it hold as many elements as in the source.
                     int64_t src_below = 1;
                     for (int i = 0; i < dynamic_dim_idx; i++) {
                         src_below *= node->src[0]->ne[i];

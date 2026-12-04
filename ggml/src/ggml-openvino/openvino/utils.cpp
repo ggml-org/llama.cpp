@@ -364,9 +364,7 @@ std::pair<ov::Output<Node>, ov::Output<Node>> make_sin_cos(int32_t * rope_params
     // Convert of inp_pos. The cost is negligible: theta is a few dozen values per token, against the
     // matmuls that dominate. The rotation itself and everything downstream stay f16.
     //
-    // Off by default; GGML_OPENVINO_ROPE_SINCOS=device_f32 turns it on. It changes the RoPE of every model,
-    // it is validated on one model on the GPU only, and on an f32 path the round trip below makes
-    // cos and sin less accurate.
+    // Off by default; GGML_OPENVINO_ROPE_SINCOS=device_f32 turns it on. It changes the RoPE of every model, it is validated on one model on the GPU only, and on an f32 path the round trip below makes cos and sin less accurate.
     const bool pin_angle = ggml_openvino_rope_sincos() == ggml_openvino_rope_sincos_mode::DEVICE_F32;
 
     auto cos_op = std::make_shared<ov::op::v0::Cos>(theta);
@@ -450,9 +448,7 @@ ov::Output<ov::Node> process_view_input(const NodeContext & context, int input_i
 
 namespace {
 
-// Gather rows of a 2-bit u2 Constant [N, K/G, G] (make_int2_weights) and unpack them to i32
-// codes. The GPU gather kernels have no u2 input, so read the table as its packed bytes, gather
-// whole rows of those, and unpack only the selected rows (LSB-first, 4 codes per byte).
+// Gather rows of a 2-bit u2 Constant [N, K/G, G] (make_int2_weights) and unpack them to i32 codes. The GPU gather kernels have no u2 input, so gather whole rows of the packed bytes and unpack only those (LSB-first, 4 codes per byte).
 std::shared_ptr<ov::Node> gather_u2_rows(const std::shared_ptr<ov::op::v0::Constant> & cnst,
                                          const ov::Output<ov::Node> & indices,
                                          size_t idx_rank) {

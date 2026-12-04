@@ -43,10 +43,7 @@ constexpr int TYPE_IMROPE = 2;
 constexpr int TYPE_VISION = 3;
 constexpr int TYPE_MROPE = 4;
 
-// A RoPE table as an f16 constant, one instance per content for the whole process. The NPUW weights bank, which all
-// compiled models share (NPUW_WEIGHTS_BANK=shared), identifies a constant by its data pointer and keeps its tensor
-// after the model that owned it is gone. A table of a later model that got the address of a freed table would then be
-// read as that other table (sin and cos have the same shape), so a table is never freed, as gdn_chunk_mask does.
+// RoPE tables are f16 constants, one per content for the whole process, never freed (as gdn_chunk_mask). The shared NPUW weights bank identifies a constant by its data pointer and keeps it after its model is gone, so a later table at a freed address would be read as the old one.
 std::shared_ptr<ov::op::v0::Constant> rope_table_f16(const std::shared_ptr<ov::op::v0::Constant> & table) {
     static std::mutex mutex;
     static std::map<std::pair<std::vector<size_t>, std::vector<float>>, std::shared_ptr<ov::op::v0::Constant>> cache;
@@ -59,9 +56,8 @@ std::shared_ptr<ov::op::v0::Constant> rope_table_f16(const std::shared_ptr<ov::o
     return f16;
 }
 
-// GGML_OPENVINO_ROPE_SINCOS=host (see ggml_openvino_rope_sincos): build make_sin_cos for every position
-// 0..ctx-1, fold it on the host in f32, and gather the rows of inp_pos. Returns false, leaving `sin_cos` unset, when
-// the table does not apply; the caller then builds the usual angle-based subgraph.
+// GGML_OPENVINO_ROPE_SINCOS=host: build make_sin_cos for positions 0..ctx-1, fold it on the host in f32, and gather the rows of inp_pos.
+// Returns false (sin_cos unset) when the table does not apply; the caller then builds the angle-based subgraph.
 bool make_rope_table(const NodeContext & context,
                      int32_t * op_params,
                      const std::shared_ptr<ov::Node> & inp_pos,
@@ -105,10 +101,8 @@ bool make_rope_table(const NodeContext & context,
         return false;
     }
 
-    // Stored as f16 (rope_table_f16): the values are in [-1, 1], scaled by mscale with YaRN or attn_factor != 1, where
-    // f16 is as accurate as the f16 the NPU computes with, and the tables (n_pos * n_dims / 2) take half the memory.
-    // The tables are [1, n_pos, 1, n_dims / 2]; the rows of the current positions give the usual [1, n_tokens, 1, ...].
-    // Positions are clamped into the table, so the padding rows of a static chunk cannot read outside it.
+    // f16 tables (rope_table_f16): the values are in [-1, 1] (times mscale with YaRN or attn_factor != 1), where f16 is as accurate as the f16 the NPU computes with, at half the memory.
+    // The tables are [1, n_pos, 1, n_dims / 2]; the rows of the current positions give [1, n_tokens, 1, ...]. Positions are clamped, so the padding rows of a static chunk stay inside the table.
     Output<Node> rows = std::make_shared<ov::op::v1::Reshape>(
         inp_pos, ov::op::v0::Constant::create(ov::element::i64, {1}, {-1}), false);
     rows = std::make_shared<ov::op::v0::Clamp>(rows, 0.0, static_cast<double>(n_pos - 1));

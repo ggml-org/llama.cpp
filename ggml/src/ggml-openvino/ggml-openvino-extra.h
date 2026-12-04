@@ -154,8 +154,7 @@ bool ggml_openvino_npu_l0_host_tensors_enabled();
 // On by default: build the static prefill mask directly in the input tensor; GGML_OPENVINO_NPU_FAST_MASK=0 turns it off.
 bool ggml_openvino_npu_fast_mask_enabled();
 
-// NPU-only performance toggles (defaults vary). Centralized here so each
-// env-var name lives in one place; see docs/backend/OPENVINO.md for semantics.
+// NPU-only performance toggles (defaults vary). Centralized here so each env-var name lives in one place; see docs/backend/OPENVINO.md for semantics.
 bool ggml_openvino_npu_hfa_prefill_enabled();
 bool ggml_openvino_npu_decode_unfold_enabled();
 // Static path (NPU, or any device with GGML_OPENVINO_FORCE_STATIC): prefill only the KV-writing part of the model
@@ -168,14 +167,8 @@ bool ggml_openvino_kv_only_prefill_enabled();
 // binding the whole table to the NPU (NPUW lifts it to a function input, and gathering from an input that large
 // costs about as much as streaming the table).
 bool ggml_openvino_npu_host_gather_enabled();
-// Where ROPE computes its cos/sin (GGML_OPENVINO_ROPE_SINCOS). The angle is as large as the position, and f16 loses
-// whole radians of it at long positions, which breaks long-context recall.
-//   HOST:       cos/sin of every position up to the context size, computed on the host in f32 when the graph is
-//               built; the graph gathers the rows of the current positions. Static graphs only (the NPU, or any
-//               device with GGML_OPENVINO_FORCE_STATIC); a dynamic graph computes on the device.
-//   DEVICE:     Sin/Cos on the device.
-//   DEVICE_F32: Sin/Cos on the device, with the angle kept in f32 under the f16 inference hint (GPU).
-// "auto" (the default) is HOST for the NPU and DEVICE otherwise.
+// Where ROPE computes cos/sin (GGML_OPENVINO_ROPE_SINCOS): f16 loses whole radians of the angle at long positions, which breaks long-context recall.
+// HOST: an f32 table built on the host (static graphs only), DEVICE: Sin/Cos on the device, DEVICE_F32: on the device with the angle kept in f32. "auto" is HOST on the NPU, else DEVICE.
 enum class ggml_openvino_rope_sincos_mode { DEVICE = 0, HOST = 1, DEVICE_F32 = 2 };
 ggml_openvino_rope_sincos_mode ggml_openvino_rope_sincos();
 
@@ -290,9 +283,8 @@ void ggml_openvino_unregister_weight_buffer(const void * data);
 void ggml_openvino_release_weight_buffers();
 bool ggml_openvino_restore_weight_buffers();
 
-// A GGML_OPENVINO_COMPILE_MEM_SPILL fraction: the limiters trim the spilled weights while the model loads, and while
-// one of these is alive and for 10 s after, and sleep otherwise. Hold one around compile_model (it reads the weights
-// back) and around rewriting released weights.
+// With a GGML_OPENVINO_COMPILE_MEM_SPILL fraction, the limiters trim the spilled weights while the model loads, and while a scope is alive and for 10 s after; otherwise they sleep.
+// Hold one around compile_model (it reads the weights back) and around rewriting released weights.
 struct ggml_openvino_spill_trim_scope {
     ggml_openvino_spill_trim_scope();
     ~ggml_openvino_spill_trim_scope();

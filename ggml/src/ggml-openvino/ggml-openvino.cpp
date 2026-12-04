@@ -86,12 +86,8 @@ std::atomic<int> spill_scopes{0};
 std::atomic<int64_t> spill_scope_end_us{0};
 
 #ifdef GGML_OPENVINO_SPILL_LIMITER
-// GGML_OPENVINO_COMPILE_MEM_SPILL with a fraction: keep at most a budget of a spilled weight buffer in RAM.
-// Spilled pages are file-backed, but the kernel only evicts them under memory pressure, so on a machine with free
-// RAM the whole buffer stays resident. A thread writes the dirty pages to the file and drops them: after every half
-// budget of weight writes while the model loads, and, while a ggml_openvino_spill_trim_scope is alive (compile_model
-// reads the weights back) and for 10 s after (the CPU plugin's first inference reads them too), whenever the resident
-// part exceeds the budget. Otherwise it sleeps.
+// GGML_OPENVINO_COMPILE_MEM_SPILL fraction: keep at most `budget` bytes of a spilled weight buffer in RAM. The kernel evicts file-backed pages only under memory pressure, so with free RAM the whole buffer stays resident.
+// A thread writes the dirty pages to the file and drops them: after every budget / 2 bytes of weight writes during load, and when the resident part exceeds the budget while a ggml_openvino_spill_trim_scope is alive and for 10 s after (the CPU plugin's first inference reads the weights too).
 class spill_resident_limiter {
 public:
     spill_resident_limiter(void * data, size_t size, size_t budget) :
@@ -111,8 +107,7 @@ public:
         thread_.join();
     }
 
-    // Called after a write into the buffer. Written pages are resident, so after every budget / 2 bytes the thread
-    // pages out without measuring. Writing the pages to disk takes as long as converting them, so it runs alongside.
+    // Called after a write into the buffer. Written pages are resident, so the thread pages out after every budget / 2 bytes without measuring; it runs alongside because the disk write takes as long as the conversion.
     void note_write(size_t bytes) {
         if ((written_ += bytes) >= budget_ / 2) {
             written_ = 0;
@@ -127,15 +122,13 @@ public:
 private:
     static bool in_scope() { return spill_scopes > 0 || ggml_time_us() - spill_scope_end_us < 10 * 1000 * 1000; }
 
-    // The limiter stops at the first failed call: after a failed msync, dropping the pages could lose weights that
-    // are not on disk.
+    // Stop at the first failed call: after a failed msync, dropping the pages could lose weights that are not on disk.
     static void log_stop(const char * call) {
         GGML_LOG_WARN("ggml-openvino: GGML_OPENVINO_COMPILE_MEM_SPILL: %s failed (%s), no limit from now on\n", call,
                       strerror(errno));
     }
 
-    // Estimated from a sample: mincore looks up every page in the page cache, which takes ~65 ms for 7 GB. SIZE_MAX
-    // when mincore fails.
+    // Estimated from a sample, because mincore over every page takes ~65 ms for 7 GB. SIZE_MAX when mincore fails.
     size_t resident_bytes() {
         constexpr size_t run = 16, stride = 1024;  // pages
         unsigned char pages[run];
@@ -203,8 +196,7 @@ private:
     std::thread thread_;
 };
 
-// The resident limit of a spilled buffer in bytes: the GGML_OPENVINO_COMPILE_MEM_SPILL fraction of its size, at least
-// 1 MiB. 0 (no limit) for 1, or when the limit is not smaller than the buffer.
+// Resident limit of a spilled buffer in bytes: the fraction of its size, at least 1 MiB. 0 (no limit) for 1, or when the limit is not smaller than the buffer.
 static size_t ggml_openvino_spill_resident_budget(size_t buffer_size, double fraction) {
     if (!(fraction < 1)) {
         return 0;
@@ -231,9 +223,8 @@ struct spill_resident_limiter {
 #endif
 
 #ifndef _WIN32
-// GGML_OPENVINO_COMPILE_MEM_SPILL, checked at startup: 0 off, 1 back the host buffers with files, a fraction in between
-// also limits the spilled weights kept in RAM. Unset: 0.1 with GGML_OPENVINO_MEMORY_OPTIMIZE=1, except on NPU, else 0.
-// Off in cache-only mode.
+// GGML_OPENVINO_COMPILE_MEM_SPILL (checked at startup): 0 off, 1 back the host buffers with files, a fraction also limits the spilled weights kept in RAM.
+// Unset: 0.1 with GGML_OPENVINO_MEMORY_OPTIMIZE=1 (not on NPU), else 0. Off in cache-only mode.
 static double ggml_openvino_spill_fraction() {
     if (ggml_openvino_model_cache_only()) {
         return 0;
@@ -244,11 +235,8 @@ static double ggml_openvino_spill_fraction() {
     return !ggml_openvino_is_npu() && ggml_openvino_getenv_int("GGML_OPENVINO_MEMORY_OPTIMIZE") != 0 ? 0.1 : 0;
 }
 
-// Back a buffer with a file in GGML_OPENVINO_COMPILE_MEM_SPILL_DIR (/var/tmp by default) via MAP_SHARED instead of
-// anonymous memory. Anonymous pages can only be evicted to swap, so the repacked weights stay resident alongside the
-// mmap'd source: that double residency is the load-time peak. File-backed pages are reclaimable: the kernel can write
-// them back and drop them, then read them again on demand. The file is unlinked at once, so it disappears when the
-// process exits. Returns nullptr with a warning when the file cannot be made; the caller then uses anonymous memory.
+// Back a buffer with an unlinked file in GGML_OPENVINO_COMPILE_MEM_SPILL_DIR via MAP_SHARED. Unlike anonymous pages, the kernel can write file-backed pages back and drop them, so the repacked weights need not stay resident next to the mmap'd GGUF.
+// Returns nullptr with a warning when the file cannot be made; the caller then uses anonymous memory.
 static void * ggml_openvino_spill_map(size_t size, const char * dir) {
 #    ifdef __linux__
     // On tmpfs or ramfs the file is RAM itself, and reserving its space below would make all of it resident at once.
@@ -268,9 +256,7 @@ static void * ggml_openvino_spill_map(size_t size, const char * dir) {
     }
     int err = unlink(path) == 0 && ftruncate(fd, (off_t) size) == 0 ? 0 : errno;
 #    ifdef __linux__
-    // Reserve the disk space now: on a full disk, the first write to a page of a sparse file kills the process with
-    // SIGBUS. fallocate allocates without writing; a filesystem without it keeps the sparse file. Copy-on-write
-    // filesystems (btrfs, ZFS) can still need new space when a page is written again.
+    // Reserve the disk space now: on a full disk, the first write to a page of a sparse file raises SIGBUS. A filesystem without fallocate keeps the sparse file; copy-on-write filesystems (btrfs, ZFS) can still need space on a rewrite.
     if (err == 0 && fallocate(fd, 0, 0, (off_t) size) != 0 && errno != EOPNOTSUPP) {
         err = errno;
     }
@@ -322,8 +308,7 @@ struct ggml_backend_openvino_buffer_context {
 
     // data is in the weight buffer registry
     bool weight_registered = false;
-    // A GGML_OPENVINO_COMPILE_MEM_SPILL fraction on a spilled buffer. The limiter starts at the first weight write: the
-    // buffer's usage is not known when it is allocated, and KV cache and compute buffers must not be paged out.
+    // Set for a spilled buffer with a fraction. The limiter starts at the first weight write: the buffer usage is not known at allocation, and KV cache and compute buffers must not be paged out.
     std::unique_ptr<spill_resident_limiter> spill_limiter;
     size_t spill_budget = 0;
     // source mappings already evicted once under the budget
@@ -937,10 +922,8 @@ static bool ggml_openvino_range_has_locked_pages(uintptr_t first, uintptr_t last
 #endif
 
 #ifdef GGML_OPENVINO_SPILL_LIMITER
-// Before a weight is written into a spilled buffer with a GGML_OPENVINO_COMPILE_MEM_SPILL fraction: start the limiter
-// on the first weight, and evict the GGUF once. llama.cpp maps it with MAP_POPULATE, so the whole file is resident
-// before the first tensor arrives; after the eviction, each tensor is read from disk when it is converted. The GGUF
-// madvise calls are hints: they fail on locked pages (--mlock), which only keeps the pages.
+// Spilled buffer with a fraction: start the limiter at the first weight, and evict the GGUF pages once. llama.cpp maps the GGUF with MAP_POPULATE, so after the eviction each tensor is read from disk when it is converted.
+// The GGUF madvise calls are hints: with --mlock they fail and the pages stay.
 static void ggml_openvino_spill_before_weight_write(ggml_backend_openvino_buffer_context * ctx,
                                                     const void * data,
                                                     size_t size) {
@@ -2592,8 +2575,7 @@ static ggml_openvino_op_support is_op_supported_case(const ggml_tensor * op) {
         if (ggml_openvino_is_static()) {
             return {false, "SSM_SCAN requires dynamic execution"};
         }
-        // x, B and C are read as token-major views, the layout of the Mamba-2 graph. A view whose sequence stride
-        // is smaller than its token stride gives wrong results.
+        // x, B and C are read as token-major views (the Mamba-2 graph layout); a view with a sequence stride smaller than its token stride gives wrong results.
         for (int i : {1, 4, 5}) {
             const ggml_tensor * t = op->src[i];
             if (t->ne[2] > 1 && t->ne[3] > 1 && t->nb[3] < t->nb[2]) {

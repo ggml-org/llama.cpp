@@ -92,11 +92,9 @@ void extract_mxfp4_data(const ggml_tensor * tensor, ov::Tensor & weights_arr, ov
     });
 }
 
-// Extracts (weight, scales) from 2-bit tensors loaded as u2 (see ggml_openvino_u2_group_size).
-// Data layout is: |16 bit scale|group x 2bit codes|, code j at bits [2*(j%4), +1] of byte j/4.
-// OpenVINO packs u2 the same way, so the codes are copied as they are; they stay in the
-// {0,1,2,3} encoding and make_int2_weights subtracts the scalar zero point of 1.
-// scales_arr may hold one scale per several blocks (see q2_0_is_group_128); the first block's is kept.
+// Extracts (weight, scales) from 2-bit tensors loaded as u2 (see ggml_openvino_u2_group_size). Layout: |16 bit scale|group x 2 bit codes|, code j at bits [2*(j%4), +1] of byte j/4.
+// OpenVINO packs u2 the same way, so the codes are copied as they are, in the {0,1,2,3} encoding; make_int2_weights subtracts the scalar zero point of 1.
+// scales_arr may hold one scale per several blocks (see q2_0_is_group_128); the first block's scale is kept.
 void extract_2bit_data(const ggml_tensor * tensor, size_t group_size, ov::Tensor & weights_arr, ov::Tensor & scales_arr) {
     GGML_ASSERT(weights_arr.get_element_type() == ov::element::u2);
 
@@ -117,8 +115,7 @@ void extract_2bit_data(const ggml_tensor * tensor, size_t group_size, ov::Tensor
     });
 }
 
-// Q2_0 files made from group-128 ternary checkpoints store each scale twice. Such a tensor is
-// loaded at group 128 (same values), which the GPU ternary FullyConnected kernel requires.
+// Q2_0 files made from group-128 ternary checkpoints store each scale twice. Such a tensor is loaded at group 128 (same values), which the GPU ternary FullyConnected kernel requires.
 bool q2_0_is_group_128(const ggml_tensor * tensor, const void * data) {
     if (tensor->type != GGML_TYPE_Q2_0 || tensor->ne[0] % 128 != 0) {
         return false;
@@ -832,11 +829,8 @@ bool u2_has_code_3(const ov::Tensor & weight) {
     return found.load();
 }
 
-// Builds the decompression chain for u2 weights: (code - 1) * scale, grouped along the last axis.
-// The zero point is one scalar for the whole tensor. Ternary weights at group 128 get it as an f16
-// Constant, which the GPU plugin's ternary FullyConnected kernel requires; all others get a Convert
-// of an integer one, which oneDNN's u2 matmul requires. Where that matmul is broken, the others are
-// unpacked to u4 instead (twice the memory).
+// Decompression chain for u2 weights: (code - 1) * scale, grouped along the last axis, with one scalar zero point.
+// Ternary weights at group 128 get the zero point as an f16 Constant (the GPU ternary FullyConnected kernel needs it); others get a Convert of an integer one (oneDNN's u2 matmul needs it). Where that matmul is broken, the others are unpacked to u4 (twice the memory).
 ov::Output<ov::Node> make_int2_weights(ov::Tensor & weight, ov::Tensor & scales, size_t group_size) {
     const ov::Shape orig_weight_shape = weight.get_shape();
     GGML_ASSERT(!orig_weight_shape.empty());

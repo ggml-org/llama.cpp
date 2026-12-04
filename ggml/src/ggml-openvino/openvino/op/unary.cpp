@@ -32,8 +32,7 @@ namespace op {
 
 namespace {
 
-// exp(x) - 1, accurate as x -> 0 like expm1f in the ggml reference. exp(x) - 1 loses the digits of a small x,
-// so |x| <= 0.5 takes the Taylor series, as the Metal backend does.
+// expm1(x), accurate near 0 like expm1f in the ggml reference: exp(x) - 1 loses the digits of a small x, so |x| <= 0.5 uses the Taylor series (as the Metal backend does).
 ov::Output<ov::Node> expm1_accurate(const ov::Output<ov::Node> & x) {
     const auto type = x.get_element_type();
     auto c = [&](float v) { return ov::op::v0::Constant::create(type, ov::Shape{}, {v}); };
