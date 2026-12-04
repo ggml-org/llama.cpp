@@ -2583,6 +2583,11 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
                 pre_type = LLAMA_VOCAB_PRE_TYPE_QWEN35;
                 clean_spaces = false;
             } else if (
+                    tokenizer_pre == "qwen4") {
+                pre_type = LLAMA_VOCAB_PRE_TYPE_QWEN35;
+                ignore_merges = true;
+                clean_spaces = false;
+            } else if (
                 tokenizer_pre == "stablelm2") {
                 pre_type = LLAMA_VOCAB_PRE_TYPE_STABLELM2;
             } else if (

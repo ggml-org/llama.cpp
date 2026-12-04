@@ -10,10 +10,12 @@
 #include <cctype>
 #include <cerrno>
 #include <climits>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <openvino/core/version.hpp>
 #include <openvino/runtime/intel_gpu/ocl/ocl.hpp>
 #include <openvino/runtime/intel_npu/level_zero/level_zero.hpp>
 #include <openvino/runtime/properties.hpp>
@@ -193,6 +195,7 @@ constexpr env_var env_vars[] = {
     {"GGML_OPENVINO_GDN_DECOMPOSE", env_type::BOOL},
     {"GGML_OPENVINO_NPU_L0_HOST_TENSORS", env_type::BOOL},
     {"GGML_OPENVINO_KV_SLICE", env_type::INT},
+    {"GGML_OPENVINO_GPU_KV_ROUND_UP", env_type::BOOL},
     {"GGML_OPENVINO_NPU_HFA_PREFILL", env_type::BOOL},
     {"GGML_OPENVINO_NPU_DECODE_UNFOLD", env_type::BOOL},
     {"GGML_OPENVINO_SELF_CONTAINED_MMAP", env_type::BOOL},
@@ -585,6 +588,10 @@ bool ggml_openvino_gdn_decompose_enabled() {
     return ggml_openvino_getenv_int("GGML_OPENVINO_GDN_DECOMPOSE", ggml_openvino_npu_is_4000() ? 1 : 0) > 0;
 }
 
+bool ggml_openvino_moe_tiled_enabled() {
+    return ggml_openvino_is_npu() || ggml_openvino_getenv_int("GGML_OPENVINO_FORCE_STATIC") != 0;
+}
+
 int ggml_openvino_gdn_decompose_chunk() {
     const int chunk = ggml_openvino_getenv_int("GGML_OPENVINO_GDN_DECOMPOSE_CHUNK");
     if (chunk >= 2 && chunk <= 128 && (chunk & (chunk - 1)) == 0) {
@@ -611,9 +618,10 @@ bool ggml_openvino_reduce_compile_mem_enabled() {
 }
 
 bool ggml_openvino_release_weights_enabled() {
+    // the weights are written again from the model file before a new compile, so release by default
     return ggml_openvino_is_gpu() &&
            ggml_openvino_getenv_int("GGML_OPENVINO_RELEASE_WEIGHTS",
-                                    ggml_openvino_getenv_int("GGML_OPENVINO_MEMORY_OPTIMIZE")) != 0;
+                                    ggml_openvino_getenv_int("GGML_OPENVINO_MEMORY_OPTIMIZE", 1)) != 0;
 }
 
 // Check if running on NPU
@@ -934,6 +942,22 @@ bool ggml_openvino_shape_from_mask_enabled() {
     return ggml_openvino_getenv_int("GGML_OPENVINO_DISABLE_SHAPE_FROM_MASK") == 0;
 }
 
+bool ggml_openvino_kv_4d_enabled() {
+    // GGML_OPENVINO_ENABLE_KV_4D unset: on with OpenVINO 2026.5 or later. The GPU plugin updates the 4-D cache in
+    // place from that version (openvino#37569); 2026.4 and older run this layout much slower.
+    static const bool enabled = [] {
+        if (ggml_openvino_getenv_str("GGML_OPENVINO_ENABLE_KV_4D") != nullptr) {
+            return ggml_openvino_getenv_int("GGML_OPENVINO_ENABLE_KV_4D") > 0;
+        }
+        const char * build = ov::get_openvino_version().buildNumber;
+        int major = 0;
+        int minor = 0;
+        return build != nullptr && std::sscanf(build, "%d.%d", &major, &minor) == 2 &&
+               (major > 2026 || (major == 2026 && minor >= 5));
+    }();
+    return enabled;
+}
+
 size_t ggml_openvino_max_alloc_size(const std::string & device) {
     const auto & gpu_contexts = ggml_openvino_get_device_config().gpu_contexts;
     auto it = gpu_contexts.find(device);
@@ -972,6 +996,11 @@ clEnqueueMemcpyINTEL_fn ggml_openvino_get_clEnqueueMemcpyINTEL() {
     return ggml_openvino_get_device_config().cl_mem_cpy_fn;
 }
 
+// Q5_0, Q5_1 and Q8_0 keep their weights as 8-bit values and follow the same rules.
+static bool is_8bit_layout(ggml_type type) {
+    return type == GGML_TYPE_Q5_0 || type == GGML_TYPE_Q5_1 || type == GGML_TYPE_Q8_0;
+}
+
 // Get requantization type for a tensor type (returns nullopt if no requant needed)
 std::optional<ExtraQuantType> ggml_openvino_get_requant_type(const ggml_tensor * tensor, bool no_requant) {
     if (no_requant) {
@@ -1000,12 +1029,12 @@ std::optional<ExtraQuantType> ggml_openvino_get_requant_type(const ggml_tensor *
     // GGML_OPENVINO_REQUANT_KQUANT selects a 4-bit target instead. Names are
     // q4_<sym|asym><group>[_all]: <sym|asym> says whether a per-group zero point is kept, <group>
     // is the group size. The _all suffix includes Q4_K; q4_asym64_all also includes
-    // ordinary Q8_0/Q5_1 linear weights, matching the INT4_ASYM/group-64 primary precision
+    // ordinary Q8_0/Q5_1/Q5_0 linear weights, matching the INT4_ASYM/group-64 primary precision
     // used by NNCF with ratio=1.0. Embedding/output retain the channel-wise INT8 overrides above:
     //   q4_sym128      Q6_K/Q5_K -> Q4_0_128 (u4, group 128, symmetric)
     //   q4_sym128_all  and Q4_K too -- drops Q4_K's per-32 zero point, which costs some accuracy
     //   q4_asym64      Q6_K/Q5_K -> Q4_1_64 (u4, group 64, asymmetric)
-    //   q4_asym64_all  Q6_K/Q5_K/Q4_K/Q8_0/Q5_1 -> Q4_1_64 (u4, group 64, asymmetric)
+    //   q4_asym64_all  Q6_K/Q5_K/Q4_K/Q8_0/Q5_1/Q5_0 -> Q4_1_64 (u4, group 64, asymmetric)
     //   native         no requantization at all (keep Q6_K/Q5_K as they are)
     //
     // q4_asym64 leaves Q4_K at its native group 32. Use q4_asym64_all to keep the group size uniform.
@@ -1025,7 +1054,8 @@ std::optional<ExtraQuantType> ggml_openvino_get_requant_type(const ggml_tensor *
     // TODO: temporary workaround for slow GPU-plugin GatherMatmul prefill above 16 tokens.
     // Q4_1_64 experts let the plugin fuse the MoE into MOECompressed.
     if (ggml_openvino_is_gpu() && tensor->ne[2] > 1 && strstr(tensor->name, "exps") != nullptr &&
-        (tensor->type == GGML_TYPE_Q4_K || tensor->type == GGML_TYPE_Q5_K || tensor->type == GGML_TYPE_Q6_K)) {
+        (tensor->type == GGML_TYPE_Q4_K || tensor->type == GGML_TYPE_Q5_K || tensor->type == GGML_TYPE_Q6_K ||
+         (tensor->type == GGML_TYPE_Q4_0 && tensor->ne[0] % 64 == 0))) {
         return ExtraQuantType::Q4_1_64;
     }
 
@@ -1037,22 +1067,19 @@ std::optional<ExtraQuantType> ggml_openvino_get_requant_type(const ggml_tensor *
             return ExtraQuantType::Q4_1_64;
         }
     }
-    // Include dense Q8_0/Q5_1 in the explicit all-asymmetric policy. Keep the default GPU
+    // Include dense Q8_0/Q5_1/Q5_0 in the explicit all-asymmetric policy. Keep the default GPU
     // workaround below restricted to MoE experts: ordinary grouped INT8 MatMul is supported.
-    if (asym64_all && (tensor->type == GGML_TYPE_Q5_1 || tensor->type == GGML_TYPE_Q8_0)) {
+    if (asym64_all && is_8bit_layout(tensor->type)) {
         // A group must fit within each row. Use backup channel-wise INT8 for incompatible
-        // widths (Q8_0/Q5_1 allow rows of 32 weights); every affected Qwen3.6 row is divisible by 64.
+        // widths (Q8_0/Q5_1/Q5_0 allow rows of 32 weights); every affected Qwen3.6 row is divisible by 64.
         return tensor->ne[0] % 64 == 0 ? ExtraQuantType::Q4_1_64 : ExtraQuantType::Q8_0_C;
     }
-    if (tensor->type == GGML_TYPE_Q5_0) {
-        return group64(ExtraQuantType::Q4_0_64);
-    }
-    // MoE expert weights (3D, ne[2] = n_expert) stored as Q5_1/Q8_0 are the expert-side
+    // MoE expert weights (3D, ne[2] = n_expert) stored as Q5_1/Q8_0/Q5_0 are the expert-side
     // equivalent of Q6_K/Q5_K: kept at 8 bits by default while the rest of the model is at 4
     // (gemma-4 26B-A4B keeps its down projection there). Send them to 4 bits under the same
     // option, at group 64 rather than 128: the down expert has k=704, which 64 divides
     // (704/64 = 11) and 128 does not.
-    if (tensor->ne[2] > 1 && (tensor->type == GGML_TYPE_Q5_1 || tensor->type == GGML_TYPE_Q8_0)) {
+    if (tensor->ne[2] > 1 && is_8bit_layout(tensor->type)) {
         if (sym128 || sym128_all) {
             return group64(ExtraQuantType::Q4_0_64);
         }

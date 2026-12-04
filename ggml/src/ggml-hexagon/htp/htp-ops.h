@@ -36,8 +36,9 @@ enum htp_data_type {
     HTP_TYPE_BF16   = 30,
     HTP_TYPE_MXFP4  = 39,
     HTP_TYPE_NVFP4  = 40,
-    HTP_TYPE_Q1_0   = 41,
-    HTP_TYPE_Q2_0   = 42,
+    HTP_TYPE_Q1_0    = 41,
+    HTP_TYPE_Q2_0    = 42,
+    HTP_TYPE_F8_E4M3 = 43,
 
     HTP_TYPE_INVALID
 };
@@ -130,6 +131,7 @@ enum htp_op_code {
     HTP_OP_SSM_SCAN,
     HTP_OP_TIMESTEP_EMBEDDING,
     HTP_OP_MUL_MAT_NX_GLU,
+    HTP_OP_MUL_ID,
     HTP_OP_INVALID
 };
 

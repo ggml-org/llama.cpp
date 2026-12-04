@@ -3250,9 +3250,9 @@ static void unary_thread_row_block(const htp_thread_t * th, unsigned int nth, un
         .nb01 = nb01, .nb02 = nb02, .nb03 = nb03,
         .nb1            = nb1,
         .block          = uctx->block,
-        .src0_contig    = uctx->kparams->src0_contig,
-        .block_contig   = uctx->kparams->src0_contig,
-        .src0_slice_dma = uctx->kparams->src0_slice_dma,
+        .src0_contig    = (uctx->kparams->flags & HTP_UNARY_FLAG_SRC0_CONTIG) != 0,
+        .block_contig   = (uctx->kparams->flags & HTP_UNARY_FLAG_SRC0_CONTIG) != 0,
+        .src0_slice_dma = (uctx->kparams->flags & HTP_UNARY_FLAG_SRC0_SLICE_DMA) != 0,
         .ir             = src0_start_row,
         .ir_end         = src0_end_row,
     };
@@ -3297,9 +3297,9 @@ static void unary_thread_rms_norm_mul_bc(const htp_thread_t * th, unsigned int n
         .nb01 = nb01, .nb02 = nb02, .nb03 = nb03,
         .nb1            = nb1,
         .block          = uctx->block,
-        .src0_contig    = uctx->kparams->src0_contig,
-        .block_contig   = uctx->kparams->src0_contig,
-        .src0_slice_dma = uctx->kparams->src0_slice_dma,
+        .src0_contig    = (uctx->kparams->flags & HTP_UNARY_FLAG_SRC0_CONTIG) != 0,
+        .block_contig   = (uctx->kparams->flags & HTP_UNARY_FLAG_SRC0_CONTIG) != 0,
+        .src0_slice_dma = (uctx->kparams->flags & HTP_UNARY_FLAG_SRC0_SLICE_DMA) != 0,
         .ir             = src0_start_row,
         .ir_end         = src0_end_row,
     };
@@ -3341,9 +3341,9 @@ static void unary_thread_rms_norm_mul(const htp_thread_t * th, unsigned int nth,
         .nb11 = src1->nb[1], .nb12 = src1->nb[2], .nb13 = src1->nb[3],
         .nb1            = nb1,
         .block          = uctx->block,
-        .src0_contig    = uctx->kparams->src0_contig,
-        .src1_contig    = uctx->kparams->src1_contig,
-        .block_contig   = uctx->kparams->src0_contig && uctx->kparams->src1_contig,
+        .src0_contig    = (uctx->kparams->flags & HTP_UNARY_FLAG_SRC0_CONTIG) != 0,
+        .src1_contig    = (uctx->kparams->flags & HTP_UNARY_FLAG_SRC1_CONTIG) != 0,
+        .block_contig   = (uctx->kparams->flags & (HTP_UNARY_FLAG_SRC0_CONTIG | HTP_UNARY_FLAG_SRC1_CONTIG)) == (HTP_UNARY_FLAG_SRC0_CONTIG | HTP_UNARY_FLAG_SRC1_CONTIG),
         .src0_slice_dma = false,
         .ir             = src0_start_row,
         .ir_end         = src0_end_row,
@@ -3394,8 +3394,8 @@ static void unary_thread_rms_norm_mul_add(const htp_thread_t * th, unsigned int 
         .nb21 = src2->nb[1], .nb22 = src2->nb[2], .nb23 = src2->nb[3],
         .nb1            = nb1,
         .block          = uctx->block,
-        .src0_contig    = uctx->kparams->src0_contig,
-        .block_contig   = uctx->kparams->src0_contig,
+        .src0_contig    = (uctx->kparams->flags & HTP_UNARY_FLAG_SRC0_CONTIG) != 0,
+        .block_contig   = (uctx->kparams->flags & HTP_UNARY_FLAG_SRC0_CONTIG) != 0,
         .src0_slice_dma = false,
         .ir             = src0_start_row,
         .ir_end         = src0_end_row,
@@ -3463,8 +3463,8 @@ static void unary_thread_tiled_rms_norm(const htp_thread_t * th, unsigned int nt
     const struct fastdiv_values * div_ne012 = &uctx->kparams->div_ne012;
 
     const uint32_t tiles_per_row = uctx->kparams->tiles_per_row;
-    const bool     src0_contig   = uctx->kparams->src0_contig;
-    const bool     src1_contig   = uctx->kparams->src1_contig;
+    const bool     src0_contig   = (uctx->kparams->flags & HTP_UNARY_FLAG_SRC0_CONTIG) != 0;
+    const bool     src1_contig   = (uctx->kparams->flags & HTP_UNARY_FLAG_SRC1_CONTIG) != 0;
 
     float epsilon = 0.f;
     float scale   = 0.f;
@@ -3741,7 +3741,7 @@ static void unary_thread_tiled(const htp_thread_t * th, unsigned int nth, unsign
         .tile_in_row   = 0,
         .i01           = 0,
         .tri_ttype     = 0,
-        .src0_contig   = uctx->kparams->src0_contig,
+        .src0_contig   = (uctx->kparams->flags & HTP_UNARY_FLAG_SRC0_CONTIG) != 0,
     };
 
     dma_pipe_io_run(th->dma_q, th->trace, &s, in_buf, out_buf,
@@ -3873,7 +3873,7 @@ static int execute_op_unary(struct htp_ops_context * octx) {
 
     const uint32_t col_tile = kparams->col_tile;
 
-    bool broadcast_src1 = kparams->broadcast_src1;
+    bool broadcast_src1 = (kparams->flags & HTP_UNARY_FLAG_BCAST_SRC1) != 0;
     const uint32_t src1_nrows = broadcast_src1 ? (uint32_t) src1->ne[1] : 0;
 
     if ((!col_tile && kparams->block == 0) || octx->ctx->vtcm_size < (size_t) kparams->vtcm_size) {
@@ -3976,7 +3976,7 @@ static int execute_op_unary(struct htp_ops_context * octx) {
             break;
     }
 
-    const bool has_scale_bias = (kparams->has_scale_bias != 0);
+    const bool has_scale_bias = (kparams->flags & HTP_UNARY_FLAG_SCALE_BIAS) != 0;
 
     if (!compute_func && is_f16) {
         switch (octx->op) {

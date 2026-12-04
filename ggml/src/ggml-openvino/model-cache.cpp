@@ -175,6 +175,32 @@ void ggml_openvino_model_cache_init() {
     }
 }
 
+#ifdef __linux__
+static uint64_t file_identity(const struct stat & st) {
+    uint64_t identity = FNV_OFFSET;
+    identity = fnv1a_u64(identity, st.st_dev);
+    identity = fnv1a_u64(identity, st.st_ino);
+    identity = fnv1a_u64(identity, st.st_size);
+    identity = fnv1a_u64(identity, st.st_mtim.tv_sec);
+    identity = fnv1a_u64(identity, st.st_mtim.tv_nsec);
+    identity = fnv1a_u64(identity, st.st_ctim.tv_sec);
+    identity = fnv1a_u64(identity, st.st_ctim.tv_nsec);
+    return identity;
+}
+#endif
+
+uint64_t ggml_openvino_file_identity(int fd) {
+#ifdef __linux__
+    struct stat st;
+    if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
+        return file_identity(st);
+    }
+#else
+    GGML_UNUSED(fd);
+#endif
+    return 0;
+}
+
 const ggml_openvino_source_mapping * ggml_openvino_find_source_mapping(const void * data, size_t size,
                                                                      std::vector<ggml_openvino_source_mapping> & mappings) {
     const uintptr_t address = reinterpret_cast<uintptr_t>(data);
@@ -198,7 +224,7 @@ const ggml_openvino_source_mapping * ggml_openvino_find_source_mapping(const voi
                    &offset, &dev_major, &dev_minor, &inode, &path_start) != 7 || inode == 0) {
             continue;
         }
-        ggml_openvino_source_mapping m{uintptr_t(begin), uintptr_t(end), offset, FNV_OFFSET, permissions[1] != 'w'};
+        ggml_openvino_source_mapping m{uintptr_t(begin), uintptr_t(end), offset, FNV_OFFSET, permissions[1] != 'w', {}};
         if (!contains(m)) {
             continue;
         }
@@ -208,13 +234,8 @@ const ggml_openvino_source_mapping * ggml_openvino_find_source_mapping(const voi
             major(st.st_dev) != dev_major || minor(st.st_dev) != dev_minor) {
             break;
         }
-        m.identity = fnv1a_u64(m.identity, st.st_dev);
-        m.identity = fnv1a_u64(m.identity, st.st_ino);
-        m.identity = fnv1a_u64(m.identity, st.st_size);
-        m.identity = fnv1a_u64(m.identity, st.st_mtim.tv_sec);
-        m.identity = fnv1a_u64(m.identity, st.st_mtim.tv_nsec);
-        m.identity = fnv1a_u64(m.identity, st.st_ctim.tv_sec);
-        m.identity = fnv1a_u64(m.identity, st.st_ctim.tv_nsec);
+        m.identity = file_identity(st);
+        m.path = path;
         mappings.push_back(m);
         return &mappings.back();
     }
@@ -249,7 +270,7 @@ const ggml_openvino_source_mapping * ggml_openvino_find_source_mapping(const voi
                         // A view created read-only can never be made writable.
                         const bool read_only = (memory.AllocationProtect & (PAGE_READONLY | PAGE_EXECUTE_READ)) != 0;
                         ggml_openvino_source_mapping m{begin, begin + static_cast<uintptr_t>(file_size), 0,
-                                                       fnv1a(FNV_OFFSET, "win32", 5), read_only};
+                                                       fnv1a(FNV_OFFSET, "win32", 5), read_only, {}};
                         if (contains(m)) {
                             m.identity = fnv1a_u64(m.identity, info.dwVolumeSerialNumber);
                             m.identity = fnv1a_u64(m.identity, (uint64_t(info.nFileIndexHigh) << 32) | info.nFileIndexLow);
@@ -334,7 +355,10 @@ uint64_t ggml_openvino_model_fingerprint(const ggml_cgraph * cgraph,
     // Version 9 hashes GGML_OPENVINO_ROPE_F32_ANGLE, which became opt-in.
     // Version 10 hashes only whether GGML_OPENVINO_PROFILING is 2 or more (it then compiles with enable_profiling),
     // and no longer GGML_OPENVINO_DISABLE_REMOTE_OUTPUTS, which only changes the output bindings.
-    h = fnv1a_u64(h, 10);
+    // Version 11 honors explicit F32 MatMul input precision with node-level guards.
+    // Version 12 keeps the Q5_0 layout (was Q4_0_64).
+    // Version 13 keeps models converted from an ambiguous one-token graph apart (see can_run_tokens()).
+    h = fnv1a_u64(h, 13);
     h = fnv1a(h, graph_signature.data(), graph_signature.size());
     for (const char * name : cache_settings) {
         const char * value = ggml_openvino_getenv_str(name, "");

@@ -30,7 +30,7 @@
 
 #include "flash-attn-ops.h"
 #include "hvx-fa-kernels.h"
-#include "hmx-fa-kernels.h"
+#include "hmx-fa-fp16-kernels.h"
 #include "hmx-fa-w8a8-kernels.h"
 
 // Must be multiple of 32
@@ -2456,7 +2456,7 @@ static __attribute__((noinline)) void fa_w8a8_exp_quant_quad(
             HVX_VectorPair vp  = hvx_vec_f16_to_f32_shuff(v_p);
             v_sum              = Q6_Vqf32_vadd_Vqf32Vqf32(v_sum, Q6_Vqf32_vadd_VsfVsf(Q6_V_lo_W(vp), Q6_V_hi_W(vp)));
         }
-        HVX_Vector v_s = Q6_Vsf_equals_Vqf32(hvx_qf32_mul_sf_scalar(hvx_vec_reduce_sum_f32(Q6_Vsf_equals_Vqf32(v_sum)), rmps[k]));
+        HVX_Vector v_s = Q6_Vsf_equals_Vqf32(hvx_vec_qf32_mul_sf_scalar(hvx_vec_reduce_sum_f32(Q6_Vsf_equals_Vqf32(v_sum)), rmps[k]));
         sum_bits[k]    = Q6_R_vextract_VR(v_s, 0);
     }
 
@@ -2857,10 +2857,10 @@ static __attribute__((noinline)) void fa_w8a8_o_accum_quad_update(
         HVX_Vector do0, do1, do2, do3;
         hmx_fa_w8a8_eval_s_tile_quad(tile_base, dv_scales, c, dp0, dp1, dp2, dp3, sign_80,
                                      &do0, &do1, &do2, &do3);
-        *(HVX_Vector *) (o0 + c) = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(hvx_qf32_mul_sf_scalar(*(const HVX_Vector *) (o0 + c), em0), do0));
-        *(HVX_Vector *) (o1 + c) = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(hvx_qf32_mul_sf_scalar(*(const HVX_Vector *) (o1 + c), em1), do1));
-        *(HVX_Vector *) (o2 + c) = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(hvx_qf32_mul_sf_scalar(*(const HVX_Vector *) (o2 + c), em2), do2));
-        *(HVX_Vector *) (o3 + c) = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(hvx_qf32_mul_sf_scalar(*(const HVX_Vector *) (o3 + c), em3), do3));
+        *(HVX_Vector *) (o0 + c) = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(hvx_vec_qf32_mul_sf_scalar(*(const HVX_Vector *) (o0 + c), em0), do0));
+        *(HVX_Vector *) (o1 + c) = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(hvx_vec_qf32_mul_sf_scalar(*(const HVX_Vector *) (o1 + c), em1), do1));
+        *(HVX_Vector *) (o2 + c) = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(hvx_vec_qf32_mul_sf_scalar(*(const HVX_Vector *) (o2 + c), em2), do2));
+        *(HVX_Vector *) (o3 + c) = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(hvx_vec_qf32_mul_sf_scalar(*(const HVX_Vector *) (o3 + c), em3), do3));
     }
 }
 
@@ -3014,18 +3014,18 @@ static void fa_w8a8_o_store_thread(const htp_thread_t * th, unsigned int n, unsi
         // Normalize in-place in VTCM; caller writes out via bypass DMA.
         if (is_f32) {
             for (size_t c = 0; c < DV; c += 32) {
-                *(HVX_Vector *) (o_row + c) = Q6_Vsf_equals_Vqf32(hvx_qf32_mul_sf_scalar(*(const HVX_Vector *) (o_row + c), sc_bits));
+                *(HVX_Vector *) (o_row + c) = Q6_Vsf_equals_Vqf32(hvx_vec_qf32_mul_sf_scalar(*(const HVX_Vector *) (o_row + c), sc_bits));
             }
         } else {
             __fp16 * out = (__fp16 *) o_row;
             size_t   c   = 0;
             for (; c + 64 <= DV; c += 64) {
-                HVX_Vector v0 = Q6_Vsf_equals_Vqf32(hvx_qf32_mul_sf_scalar(*(const HVX_Vector *) (o_row + c + 0),  sc_bits));
-                HVX_Vector v1 = Q6_Vsf_equals_Vqf32(hvx_qf32_mul_sf_scalar(*(const HVX_Vector *) (o_row + c + 32), sc_bits));
+                HVX_Vector v0 = Q6_Vsf_equals_Vqf32(hvx_vec_qf32_mul_sf_scalar(*(const HVX_Vector *) (o_row + c + 0),  sc_bits));
+                HVX_Vector v1 = Q6_Vsf_equals_Vqf32(hvx_vec_qf32_mul_sf_scalar(*(const HVX_Vector *) (o_row + c + 32), sc_bits));
                 *(HVX_Vector *) (out + c) = hvx_vec_f32_to_f16(v0, v1);
             }
             if (c < DV) {
-                HVX_Vector v0 = Q6_Vsf_equals_Vqf32(hvx_qf32_mul_sf_scalar(*(const HVX_Vector *) (o_row + c), sc_bits));
+                HVX_Vector v0 = Q6_Vsf_equals_Vqf32(hvx_vec_qf32_mul_sf_scalar(*(const HVX_Vector *) (o_row + c), sc_bits));
                 hvx_vec_store_a(out + c, 32 * sizeof(__fp16), hvx_vec_f32_to_f16(v0, Q6_V_vzero()));
             }
         }
@@ -3382,9 +3382,9 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
     factx.n_kv_blocks    = kparams->n_kv_blocks;
     factx.is_q_fp32      = (q->type == HTP_TYPE_F32);
     factx.is_dst_fp32    = (dst->type == HTP_TYPE_F32);
-    factx.pipeline       = (kparams->u.hmx.pipeline != 0);
+    factx.pipeline       = (kparams->flags & HTP_FA_FLAG_PIPELINE) != 0;
     factx.is_w8a8        = (kparams->kernel_type == HTP_FA_KERNEL_HMX_W8A8);
-    factx.mask_broadcast = (kparams->u.hmx.mask_broadcast != 0);
+    factx.mask_broadcast = (kparams->flags & HTP_FA_FLAG_MASK_BCAST) != 0;
     if (mask) {
         factx.src3_div2  = kparams->src3_div2;
         factx.src3_div3  = kparams->src3_div3;
@@ -3425,7 +3425,7 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
         if (kparams->flags & HTP_FA_FLAG_TEAM_SPLIT) {
             // KV heads split across teams, Q-blocks split within a team
             uint32_t n_teams, team_size;
-            htp_fa_mdev_teams(n_kv_heads, mdev_count, kparams->head_split != 0, &n_teams, &team_size);
+            htp_fa_mdev_teams(n_kv_heads, mdev_count, (kparams->flags & HTP_FA_FLAG_HEAD_SPLIT) != 0, &n_teams, &team_size);
 
             const uint32_t team        = mdev_idx / team_size;
             const uint32_t member      = mdev_idx - team * team_size;
@@ -3444,7 +3444,7 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
 
             q_start_min = b0 * Br;
             q_start_max = MIN((b0 + nblk) * Br, neq1);
-        } else if (kparams->head_split && n_kv_heads >= mdev_count && n_kv_heads % mdev_count == 0) {
+        } else if ((kparams->flags & HTP_FA_FLAG_HEAD_SPLIT) && n_kv_heads >= mdev_count && n_kv_heads % mdev_count == 0) {
             const uint32_t kv_per_core = n_kv_heads / mdev_count;
             kv_head_min = mdev_idx * kv_per_core;
             kv_head_max = kv_head_min + kv_per_core;
@@ -4097,18 +4097,7 @@ int op_flash_attn_ext(struct htp_ops_context * octx) {
     const struct htp_tensor * v    = octx->src[2];
     const struct htp_tensor * mask = octx->src[3];
 
-    // Check support
-    if ((q->type != HTP_TYPE_F16 && q->type != HTP_TYPE_F32) ||
-        (k->type != HTP_TYPE_F16 && k->type != HTP_TYPE_Q8_0) ||
-        (v->type != HTP_TYPE_F16 && v->type != HTP_TYPE_Q8_0)) {
-        return HTP_STATUS_NO_SUPPORT;
-    }
-
     const struct htp_fa_kernel_params * kparams = (const struct htp_fa_kernel_params *) octx->kernel_params;
-
-    if (kparams->kernel_type == HTP_FA_KERNEL_UNSUPPORTED || kparams->n_kv_blocks > FA_MAX_KV_BLOCKS) {
-        return HTP_STATUS_NO_SUPPORT;
-    }
 
     if (!htp_ops_context_set_n_hvx(octx, kparams->n_hvx)) {
         return HTP_STATUS_INVAL_PARAMS;
@@ -4156,9 +4145,6 @@ int op_flash_attn_ext(struct htp_ops_context * octx) {
     factx.m1          = kparams->m1;
 
     const uint32_t n_head = q->ne[2];
-    if (n_head > 512) {
-        return HTP_STATUS_NO_SUPPORT;
-    }
 
     factx.ddr = (struct hvx_fa_ddr_spad *) fa_get_ddr_spad(octx, sizeof(struct hvx_fa_ddr_spad));
     if (!factx.ddr) {
@@ -4187,7 +4173,7 @@ int op_flash_attn_ext(struct htp_ops_context * octx) {
         const uint32_t n_kv_heads = k->ne[2];
 
         // head range is contiguous in flat row space only when neq3 == 1
-        if (kparams->head_split && neq3 == 1 && n_kv_heads >= mdev_count && n_kv_heads % mdev_count == 0) {
+        if ((kparams->flags & HTP_FA_FLAG_HEAD_SPLIT) && neq3 == 1 && n_kv_heads >= mdev_count && n_kv_heads % mdev_count == 0) {
             const uint32_t G              = kparams->G;
             const uint32_t kv_per_core    = n_kv_heads / mdev_count;
             const uint32_t heads_per_core = kv_per_core * G;
