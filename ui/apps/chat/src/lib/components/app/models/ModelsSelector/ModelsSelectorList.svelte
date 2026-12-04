@@ -3,14 +3,8 @@
 	import ModelsSelectorModelRow from './ModelsSelectorModelRow.svelte';
 	import { Mic } from '@lucide/svelte';
 	import { DialogConfirmation, DialogConfirmDownload } from '#lib/components/app/dialogs/index.ts';
+	import { GroupedList, ModelAvatar, ModelsSelectorOption } from '#lib/components/app/index.ts';
 	import {
-		GroupedList,
-		ModelAvatar,
-		ModelsSection,
-		ModelsSelectorOption
-	} from '#lib/components/app/index.ts';
-	import {
-		LOCAL_BACKEND_ID,
 		MODEL_ROW_WINDOW,
 		MODELS_SELECTOR_FAMILY_HEADING_CLASS,
 		SELECTOR_GROUP_STICKY_OFFSET,
@@ -101,21 +95,51 @@
 
 	// the list holds models with the files they come in, so one model is one line with its quants
 	// under it rather than a line per file
-	const loadedGroups = $derived(modelItemGroups(loaded));
-	const favoriteGroups = $derived(modelItemGroups(favorites));
-	// a loaded model that only transcribes dictation hangs under the conversation's own model, whose
+	// the conversation's model leads the list, wherever it would otherwise sit, and the rows below
+	// leave it out
+	// every model the lists hold, once each: the conversation's and the dictation's are found here
+	// wherever they would otherwise sit, loaded or not
+	const allGroups = $derived.by(() => {
+		const seen = new SvelteSet<string>();
+
+		return modelItemGroups(
+			[...loaded, ...favorites, ...groups.available.flatMap((group) => group.items)].filter(
+				(item) => !seen.has(item.option.id) && seen.add(item.option.id)
+			)
+		);
+	});
+	const selectedGroup = $derived(
+		currentModel
+			? (allGroups.find((group) =>
+					group.items.some((item) => item.option.model === currentModel)
+				) ?? null)
+			: null
+	);
+	const isSelected = (group: ModelItemGroup) => group.key === selectedGroup?.key;
+	// a model that only transcribes dictation hangs under the conversation's own model, whose
 	// microphone it serves; a model the conversation chats with stays with the chat models, even when
 	// one of its files also takes the dictation
 	const isDictationOnly = (group: ModelItemGroup) =>
 		!group.items.some((item) => item.option.model === currentModel) &&
 		group.items.some((item) => item.option.model === voiceStore.dictationModel);
-	let loadedForDictation = $derived(loadedGroups.filter(isDictationOnly));
-	let loadedForChat = $derived(loadedGroups.filter((group) => !isDictationOnly(group)));
-	// the models are paged in a window, so the parent row is not always on screen: without it the
-	// dictation model still hangs at the end of the section, rather than disappearing
-	let hasDictationParent = $derived(
-		loadedForChat.some((group) => group.items.some((item) => item.option.model === currentModel))
+	const isUp = (group: ModelItemGroup) =>
+		group.items.some((item) => modelsStore.isModelRunning(item.option.model));
+	let isSelectedUp = $derived(currentModel !== null && modelsStore.isModelRunning(currentModel));
+	// it hangs there loaded or not, so the conversation's model shows what its microphone will use;
+	// only one that is up while the conversation's model is not stays an ordinary loaded row,
+	// since nothing loaded is there for it to hang off
+	let dictationChildren = $derived(
+		selectedGroup
+			? allGroups.filter((group) => isDictationOnly(group) && (isSelectedUp || !isUp(group)))
+			: []
 	);
+	// the rows below leave out what the conversation's model already shows
+	const isInSelected = (group: ModelItemGroup) =>
+		isSelected(group) || dictationChildren.some((child) => child.key === group.key);
+	const favoriteGroups = $derived(
+		modelItemGroups(favorites).filter((group) => !isInSelected(group))
+	);
+	let loadedRest = $derived(modelItemGroups(loaded).filter((group) => !isInSelected(group)));
 	// a model's files stay folded under its line until it is opened: the models opened, by the key
 	// of their group
 	const opened = new SvelteSet<string>();
@@ -136,6 +160,7 @@
 			null
 		);
 	}
+
 	// a large catalog mounts a window at a time: the sentinel at the end of the list
 	// grows the window when it scrolls into view
 	let visibleCount = $state(MODEL_ROW_WINDOW);
@@ -252,7 +277,8 @@
 {#snippet quantRows(
 	group: ModelItemGroup,
 	dress: ModelRowDress,
-	onPick?: (item: ModelItem) => void
+	onPick?: (item: ModelItem) => void,
+	hasChild = false
 )}
 	<!-- the files hang off the line naming their model, joined to it by a rail down the gutter its
 	     avatar sits above: the quant and its drafts are all these rows say, the name is above -->
@@ -269,7 +295,19 @@
 				<span aria-hidden="true" class="absolute top-0 bottom-0 left-4.5 w-px bg-border/70"></span>
 			{/if}
 
-			{@render fileRow(item, { ...dress, standalone: false }, onPick)}
+			{#if hasChild && item.option.model === currentModel}
+				<!-- the dictation model hangs off the file the conversation chats with, a level
+				     further in -->
+				<div class="relative">
+					{@render fileRow(item, { ...dress, standalone: false }, onPick)}
+
+					{@render childRail()}
+				</div>
+
+				{@render dictationNodes()}
+			{:else}
+				{@render fileRow(item, { ...dress, standalone: false }, onPick)}
+			{/if}
 		</div>
 	{/each}
 {/snippet}
@@ -277,38 +315,68 @@
 {#snippet modelGroup(
 	group: ModelItemGroup,
 	dress: ModelRowDress,
-	onPick?: (item: ModelItem) => void
+	onPick?: (item: ModelItem) => void,
+	hasChild = false
 )}
 	{@const files = filesOf(group)}
 	{@const expanded = opened.has(group.key)}
 
 	{#if files.length > 1}
-		<!-- a model that comes in several files is one line naming it, with the files folded under
-		     it; one file needs no such pair, its own row says the name and the quant alike -->
-		<ModelsSelectorModelRow
-			badgeFile={badgeFileOf(group)}
-			baseOrgAvatar={dress.baseOrgAvatar}
-			{expanded}
-			hideOrgName={dress.hideOrgName}
-			isFav={modelsStore.isFavorite(group.base.option.model)}
-			models={files}
-			onSelect={() => {
-				const file = badgeFileOf(group) ?? group.base.option;
-				const item = group.items.find((entry) => entry.option.id === file.id) ?? group.base;
+		<!-- a model that comes in several files is one line naming it, with the files under it; one
+		     file needs no such pair, its own row says the name and the quant alike -->
+		<div class="relative">
+			<ModelsSelectorModelRow
+				badgeFile={badgeFileOf(group)}
+				baseOrgAvatar={dress.baseOrgAvatar}
+				{expanded}
+				hideOrgName={dress.hideOrgName}
+				isFav={modelsStore.isFavorite(group.base.option.model)}
+				models={files}
+				onSelect={() => {
+					const file = badgeFileOf(group) ?? group.base.option;
+					const item = group.items.find((entry) => entry.option.id === file.id) ?? group.base;
 
-				if (onPick) onPick(item);
-				else onSelect(item.option.id);
-			}}
-			onToggle={() => toggleFolded(group.key)}
-			option={group.base.option}
-		/>
+					if (onPick) onPick(item);
+					else onSelect(item.option.id);
+				}}
+				onToggle={() => toggleFolded(group.key)}
+				option={group.base.option}
+			/>
+
+			<!-- folded, the line still has the dictation node hanging off it -->
+			{#if !expanded && hasChild}
+				{@render childRail()}
+			{/if}
+		</div>
 
 		{#if expanded}
-			{@render quantRows(group, dress, onPick)}
+			{@render quantRows(group, dress, onPick, hasChild)}
+		{:else if hasChild}
+			{@render dictationNodes()}
 		{/if}
 	{:else}
-		{@render fileRow(group.base, dressOf(group.base, true), onPick)}
+		<div class="relative">
+			{@render fileRow(group.base, dressOf(group.base, true), onPick)}
+
+			{#if hasChild}
+				{@render childRail()}
+			{/if}
+		</div>
+
+		{#if hasChild}
+			{@render dictationNodes()}
+		{/if}
 	{/if}
+{/snippet}
+
+{#snippet dictationNodes()}
+	{#each dictationChildren as child (child.key)}
+		{@render dictationBranch(child, dressOf(child.base))}
+	{/each}
+{/snippet}
+
+{#snippet childRail()}
+	<span aria-hidden="true" class="absolute top-1/2 bottom-0 left-4.5 w-px bg-border/70"></span>
 {/snippet}
 
 {#snippet listItem({
@@ -388,46 +456,24 @@
 	/>
 {/snippet}
 
-{#if loaded.length > 0}
-	<ModelsSection
-		count={loadedGroups.length}
-		label="Loaded models"
-		persistKey="loaded"
-		revealChevronOnHover
-		sticky
-	>
-		{#each loadedForChat as group (group.key)}
-			{@render modelGroup(group, dressOf(group.base))}
-
-			{#if group.items.some((item) => item.option.model === currentModel) && loadedForDictation.length > 0}
-				{#each loadedForDictation as child (child.key)}
-					{@render dictationBranch(child, dressOf(child.base))}
-				{/each}
-			{/if}
-		{/each}
-
-		{#if loadedForDictation.length > 0 && !hasDictationParent}
-			{#each loadedForDictation as child (child.key)}
-				{@render dictationBranch(child, dressOf(child.base))}
-			{/each}
-		{/if}
-	</ModelsSection>
+<!-- one list without headings, in the order of what matters now: the conversation's model, the
+     models that are up, the favorites, then the rest. Each part leaves out what one above shows -->
+{#if selectedGroup}
+	{@render modelGroup(
+		selectedGroup,
+		dressOf(selectedGroup.base),
+		undefined,
+		dictationChildren.length > 0
+	)}
 {/if}
 
-{#if favorites.length > 0}
-	<!-- Favorites come first; the sections below skip them -->
-	<ModelsSection
-		count={favoriteGroups.length}
-		label="Favorites"
-		persistKey="favorites"
-		revealChevronOnHover
-		sticky
-	>
-		{#each favoriteGroups as group (`fav-${group.key}`)}
-			{@render modelGroup(group, dressOf(group.base))}
-		{/each}
-	</ModelsSection>
-{/if}
+{#each loadedRest as group (group.key)}
+	{@render modelGroup(group, dressOf(group.base))}
+{/each}
+
+{#each favoriteGroups as group (`fav-${group.key}`)}
+	{@render modelGroup(group, dressOf(group.base))}
+{/each}
 
 {#if downloadEntries.length > 0}
 	<p class={headerClass} style={headerStyle}>Downloading</p>
@@ -444,7 +490,9 @@
 
 {#snippet localRows()}
 	{@render listRows(
-		modelItemGroups(localGroups.available.flatMap((group) => group.items)),
+		modelItemGroups(localGroups.available.flatMap((group) => group.items)).filter(
+			(group) => !isInSelected(group)
+		),
 		'local'
 	)}
 
@@ -454,16 +502,9 @@
 {/snippet}
 
 <!-- the server's own models are listed as they are, since there is no other provider yet to tell
-     them from; with favorites or loaded models above, they sit in a section of their own, as
-     those do -->
+     them from -->
 {#if groups.available.length > 0}
-	{#if favorites.length > 0 || loaded.length > 0}
-		<ModelsSection label="Other models" persistKey={LOCAL_BACKEND_ID} revealChevronOnHover sticky>
-			{@render localRows()}
-		</ModelsSection>
-	{:else}
-		{@render localRows()}
-	{/if}
+	{@render localRows()}
 {/if}
 
 <DialogConfirmation
