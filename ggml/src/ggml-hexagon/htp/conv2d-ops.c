@@ -180,7 +180,7 @@ struct htp_conv2d_hmx_context {
     __fp16 *                                w_tiles;
     __fp16 *                                act[2];
     __fp16 *                                out[2];
-    uint8_t *                               thr_base;
+    uint8_t *                               spad_base;
     uint32_t                                t_base;
     uint32_t                                t_end;
     uint32_t                                rt0;
@@ -224,12 +224,12 @@ static void conv2d_hmx_wpack_thread(const htp_thread_t * th, unsigned int nth, u
     const uint32_t es     = is_f16 ? sizeof(__fp16) : sizeof(float);
 
     dma_queue * dmaq = th->dma_q;
-    uint8_t *   thr  = hc->thr_base + (size_t) ith * kp->thr_size;
+    uint8_t *   spad = hc->spad_base + (size_t) ith * kp->spad_per_hvx;
     const size_t w_buf_size = (size_t) WK * 32 * sizeof(__fp16);
     const size_t w_raw_size = (size_t) WK * 32 * sizeof(float);
     const size_t w_step     = w_buf_size + w_raw_size;
 
-    __fp16 *  wbuf[2] = { (__fp16 *) thr, (__fp16 *) (thr + w_step) };
+    __fp16 *  wbuf[2] = { (__fp16 *) spad, (__fp16 *) (spad + w_step) };
     float *   wraw[2] = { (float *) ((uint8_t *) wbuf[0] + w_buf_size),
                           (float *) ((uint8_t *) wbuf[1] + w_buf_size) };
     uint8_t * wdma[2] = { is_f16 ? (uint8_t *) wbuf[0] : (uint8_t *) wraw[0],
@@ -300,6 +300,54 @@ static void conv2d_hmx_wpack_thread(const htp_thread_t * th, unsigned int nth, u
     }
 }
 
+// Backwards in-place f16 -> f32 expansion in VTCM (buf has f32 capacity).
+static __attribute__((noinline)) void conv2d_hmx_expand_f16_to_f32_inplace(float * buf, uint32_t n_elems) {
+    const uint32_t full = n_elems & ~63u;
+    const uint32_t rem  = n_elems - full;
+    if (rem > 0) {
+        const HVX_Vector     v = hvx_vmemu((const __fp16 *) buf + full);
+        const HVX_VectorPair p = hvx_vec_f16_to_f32(v);
+        if (rem <= VLEN_FP32) {
+            hvx_vec_store_u(buf + full, rem * sizeof(float), Q6_V_lo_W(p));
+        } else {
+            hvx_vec_store_u(buf + full, VLEN, Q6_V_lo_W(p));
+            hvx_vec_store_u(buf + full + VLEN_FP32, (rem - VLEN_FP32) * sizeof(float), Q6_V_hi_W(p));
+        }
+    }
+    for (int32_t i = (int32_t) full - 64; i >= 0; i -= 64) {
+        const HVX_Vector     v = hvx_vmemu((const __fp16 *) buf + i);
+        const HVX_VectorPair p = hvx_vec_f16_to_f32(v);
+        hvx_vec_store_u(buf + i + VLEN_FP32, VLEN, Q6_V_hi_W(p));
+        hvx_vec_store_u(buf + i,             VLEN, Q6_V_lo_W(p));
+    }
+}
+
+static __attribute__((noinline)) void conv2d_hmx_expand_rows_f16_to_f32(float * stage, uint32_t row_stride, uint32_t row_elems, uint32_t n_rows) {
+    for (uint32_t r = 0; r < n_rows; r++) {
+        conv2d_hmx_expand_f16_to_f32_inplace(stage + (size_t) r * row_stride, row_elems);
+    }
+}
+
+// Pack n_rows of row_elems f32 values at stride row_stride into f16 at the same element stride in-place.
+static __attribute__((noinline)) void conv2d_hmx_pack_rows_f32_to_f16(float * ob, uint32_t row_stride, uint32_t row_elems, uint32_t n_rows) {
+    for (uint32_t r = 0; r < n_rows; r++) {
+        const float * src = ob + (size_t) r * row_stride;
+        __fp16 *      dst = (__fp16 *) ob + (size_t) r * row_stride;
+        uint32_t      i   = 0;
+        for (; i + 64 <= row_elems; i += 64) {
+            const HVX_Vector v0 = hvx_vmem(src + i);
+            const HVX_Vector v1 = hvx_vmem(src + i + VLEN_FP32);
+            hvx_vmem(dst + i)   = hvx_vec_f32_to_f16(v0, v1);
+        }
+        const uint32_t rem = row_elems - i;
+        if (rem > 0) {
+            const HVX_Vector v0 = hvx_vmem(src + i);
+            const HVX_Vector v1 = (rem > VLEN_FP32) ? hvx_vmem(src + i + VLEN_FP32) : Q6_V_vzero();
+            hvx_vec_store_a(dst + i, rem * sizeof(__fp16), hvx_vec_f32_to_f16(v0, v1));
+        }
+    }
+}
+
 // Stage Cin*KH input rows for G col tiles: stage[(cin*KH + kh)*SR + j] = x[n][cin][ih(kh)][ow0*s0 - p0 + j], zero outside
 // For conv_3d, kh = kd * KHr + kh' and oh = od * OHr + oh' are unfolded here
 static void conv2d_hmx_stage(const struct htp_ops_context * octx, const struct htp_conv2d_kernel_params * kp,
@@ -308,18 +356,20 @@ static void conv2d_hmx_stage(const struct htp_ops_context * octx, const struct h
     const struct htp_tensor * kernel = octx->src[0];
     const struct htp_tensor * input  = octx->src[1];
 
-    const uint32_t KW  = kernel->ne[0];
-    const uint32_t KH  = g->KH;
-    const uint32_t Cin = cc;
-    const int32_t  IW  = input->ne[0];
-    const int32_t  IH  = input->ne[1];
-    const int32_t  s0  = g->s0;
-    const int32_t  s1  = g->s1;
-    const int32_t  p0  = g->p0;
-    const int32_t  p1  = g->p1;
-    const int32_t  d0  = g->d0;
-    const int32_t  d1  = g->d1;
-    const uint32_t SR  = kp->tiled.stage_row;
+    const uint32_t   KW   = kernel->ne[0];
+    const uint32_t   KH   = g->KH;
+    const uint32_t   Cin  = cc;
+    const int32_t    IW   = input->ne[0];
+    const int32_t    IH   = input->ne[1];
+    const int32_t    s0   = g->s0;
+    const int32_t    s1   = g->s1;
+    const int32_t    p0   = g->p0;
+    const int32_t    p1   = g->p1;
+    const int32_t    d0   = g->d0;
+    const int32_t    d1   = g->d1;
+    const uint32_t   SR   = kp->tiled.stage_row;
+    const uint32_t   x_es = input->type == HTP_TYPE_F16 ? sizeof(__fp16) : sizeof(float);
+    const HVX_Vector zero = Q6_V_vzero();
 
     const int32_t Wb  = 32 * G * s0 + (KW - 1) * d0;
     const int32_t iw0 = (int32_t) ow0 * s0 - p0;
@@ -337,24 +387,24 @@ static void conv2d_hmx_stage(const struct htp_ops_context * octx, const struct h
 
         if (id < 0 || id >= (int32_t) g->ID || ih < 0 || ih >= IH || hi <= lo) {
             for (uint32_t c = 0; c < Cin; c++) {
-                hvx_splat_f32_u(rows + (size_t) c * KH * SR, 0.0f, Wb);
+                hvx_splat_u(rows + (size_t) c * KH * SR, zero, Wb, x_es);
             }
             dma_queue_push(dmaq, dma_make_data(rows, 0), 0, 0, 0, 0);
             continue;
         }
 
-        const dma_addr_t src = input->data + (size_t) n * g->x_nb_n + (size_t) id * g->x_nb_d + (size_t) ih * input->nb[1] + (size_t) (iw0 + lo) * sizeof(float) + (size_t) c0 * g->x_nb_c;
-        dma_queue_push(dmaq, dma_make_data(rows + lo, src), (size_t) KH * SR * sizeof(float), g->x_nb_c,
-                       (size_t) (hi - lo) * sizeof(float), Cin);
+        const dma_addr_t src = input->data + (size_t) n * g->x_nb_n + (size_t) id * g->x_nb_d + (size_t) ih * input->nb[1] + (size_t) (iw0 + lo) * x_es + (size_t) c0 * g->x_nb_c;
+        dma_queue_push(dmaq, dma_make_data((uint8_t *) rows + (size_t) lo * x_es, src), (size_t) KH * SR * sizeof(float), g->x_nb_c,
+                       (size_t) (hi - lo) * x_es, Cin);
 
         if (lo > 0 || hi < Wb) {
             for (uint32_t c = 0; c < Cin; c++) {
-                float * row = rows + (size_t) c * KH * SR;
+                uint8_t * row = (uint8_t *) (rows + (size_t) c * KH * SR);
                 if (lo > 0) {
-                    hvx_splat_f32_u(row, 0.0f, lo);
+                    hvx_splat_u(row, zero, lo, x_es);
                 }
                 if (hi < Wb) {
-                    hvx_splat_f32_u(row + hi, 0.0f, Wb - hi);
+                    hvx_splat_u(row + (size_t) hi * x_es, zero, Wb - hi, x_es);
                 }
             }
         }
@@ -368,17 +418,19 @@ static void conv2d_hmx_stage_pc(const struct htp_ops_context * octx, const struc
     const struct htp_tensor * kernel = octx->src[0];
     const struct htp_tensor * input  = octx->src[1];
 
-    const uint32_t KW  = kernel->ne[0];
-    const uint32_t KH  = g->KH;
-    const uint32_t KHr = g->KHr;
-    const uint32_t KD  = kp->tiled.kd;
-    const int32_t  IW  = input->ne[0];
-    const int32_t  IH  = input->ne[1];
-    const int32_t  s0  = g->s0;
-    const int32_t  s1  = g->s1;
-    const int32_t  d0  = g->d0;
-    const int32_t  d1  = g->d1;
-    const uint32_t SR  = kp->tiled.stage_row;
+    const uint32_t   KW   = kernel->ne[0];
+    const uint32_t   KH   = g->KH;
+    const uint32_t   KHr  = g->KHr;
+    const uint32_t   KD   = kp->tiled.kd;
+    const int32_t    IW   = input->ne[0];
+    const int32_t    IH   = input->ne[1];
+    const int32_t    s0   = g->s0;
+    const int32_t    s1   = g->s1;
+    const int32_t    d0   = g->d0;
+    const int32_t    d1   = g->d1;
+    const uint32_t   SR   = kp->tiled.stage_row;
+    const uint32_t   x_es = input->type == HTP_TYPE_F16 ? sizeof(__fp16) : sizeof(float);
+    const HVX_Vector zero = Q6_V_vzero();
 
     const int32_t Wb  = 32 * G * s0 + (KW - 1) * d0;
     const int32_t iw0 = (int32_t) ow0 * s0 - g->p0;
@@ -400,28 +452,28 @@ static void conv2d_hmx_stage_pc(const struct htp_ops_context * octx, const struc
 
             if (id < 0 || id >= (int32_t) g->ID || kb >= ke || hi <= lo) {
                 for (uint32_t kh = 0; kh < KHr; kh++) {
-                    hvx_splat_f32_u(rows + (size_t) kh * SR, 0.0f, Wb);
+                    hvx_splat_u(rows + (size_t) kh * SR, zero, Wb, x_es);
                 }
                 dma_queue_push(dmaq, dma_make_data(rows, 0), 0, 0, 0, 0);
                 continue;
             }
 
             const dma_addr_t src = input->data + (size_t) n * g->x_nb_n + (size_t) (c0 + c) * g->x_nb_c + (size_t) id * g->x_nb_d +
-                                   (size_t) (b + kb * d1) * input->nb[1] + (size_t) (iw0 + lo) * sizeof(float);
-            dma_queue_push(dmaq, dma_make_data(rows + (size_t) kb * SR + lo, src), (size_t) SR * sizeof(float),
-                           (size_t) d1 * input->nb[1], (size_t) (hi - lo) * sizeof(float), ke - kb);
+                                   (size_t) (b + kb * d1) * input->nb[1] + (size_t) (iw0 + lo) * x_es;
+            dma_queue_push(dmaq, dma_make_data((uint8_t *) (rows + (size_t) kb * SR) + (size_t) lo * x_es, src),
+                           (size_t) SR * sizeof(float), (size_t) d1 * input->nb[1], (size_t) (hi - lo) * x_es, ke - kb);
 
             for (int32_t kh = 0; kh < (int32_t) KHr; kh++) {
-                float * row = rows + (size_t) kh * SR;
+                uint8_t * row = (uint8_t *) (rows + (size_t) kh * SR);
                 if (kh < kb || kh >= ke) {
-                    hvx_splat_f32_u(row, 0.0f, Wb);
+                    hvx_splat_u(row, zero, Wb, x_es);
                     continue;
                 }
                 if (lo > 0) {
-                    hvx_splat_f32_u(row, 0.0f, lo);
+                    hvx_splat_u(row, zero, lo, x_es);
                 }
                 if (hi < Wb) {
-                    hvx_splat_f32_u(row + hi, 0.0f, Wb - hi);
+                    hvx_splat_u(row + (size_t) hi * x_es, zero, Wb - hi, x_es);
                 }
             }
         }
@@ -496,37 +548,43 @@ static void conv2d_hmx_stage_cwhn(const struct htp_ops_context * octx, const str
     const int32_t  d1  = octx->op_params[5];
     const uint32_t SR  = kp->tiled.stage_row;
 
-    const int32_t Wb  = 32 * G * s0 + (KW - 1) * d0;
-    const int32_t iw0 = (int32_t) ow0 * s0 - p0;
-    const int32_t lo  = MAX(0, -iw0);
-    const int32_t hi  = MIN(Wb, IW - iw0);
+    const int32_t    Wb   = 32 * G * s0 + (KW - 1) * d0;
+    const int32_t    iw0  = (int32_t) ow0 * s0 - p0;
+    const int32_t    lo   = MAX(0, -iw0);
+    const int32_t    hi   = MIN(Wb, IW - iw0);
+    const uint32_t   x_es = input->type == HTP_TYPE_F16 ? sizeof(__fp16) : sizeof(float);
+    const HVX_Vector zero = Q6_V_vzero();
 
     for (uint32_t kh = 0; kh < KH; kh++) {
         const int32_t ih  = (int32_t) oh * s1 + (int32_t) kh * d1 - p1;
-        float *       row = stage + (size_t) kh * SR;
+        uint8_t *     row = (uint8_t *) (stage + (size_t) kh * SR);
 
         if (ih < 0 || ih >= IH || hi <= lo) {
-            hvx_splat_f32_u(row, 0.0f, Wb * Cin);
+            hvx_splat_u(row, zero, Wb * Cin, x_es);
             dma_queue_push(dmaq, dma_make_data(row, 0), 0, 0, 0, 0);
             continue;
         }
 
         const dma_addr_t src  = input->data + (size_t) n * input->nb[3] + (size_t) ih * input->nb[1] + (size_t) (iw0 + lo) * input->nb[0];
-        const size_t     size = (size_t) (hi - lo) * Cin * sizeof(float);
-        dma_queue_push(dmaq, dma_make_data(row + lo * Cin, src), size, size, size, 1);
+        const size_t     size = (size_t) (hi - lo) * Cin * x_es;
+        dma_queue_push(dmaq, dma_make_data(row + (size_t) lo * Cin * x_es, src), size, size, size, 1);
 
         if (lo > 0) {
-            hvx_splat_f32_u(row, 0.0f, lo * Cin);
+            hvx_splat_u(row, zero, lo * Cin, x_es);
         }
         if (hi < Wb) {
-            hvx_splat_f32_u(row + hi * Cin, 0.0f, (Wb - hi) * Cin);
+            hvx_splat_u(row + (size_t) hi * Cin * x_es, zero, (Wb - hi) * Cin, x_es);
         }
     }
 }
 
-static void conv2d_hmx_cwhn_f16(__fp16 * restrict dst, const float * restrict src, uint32_t KH, uint32_t SR, uint32_t n) {
+static void conv2d_hmx_cwhn_f16(__fp16 * restrict dst, const float * restrict src, uint32_t KH, uint32_t SR, uint32_t n, bool src_f16) {
     for (uint32_t kh = 0; kh < KH; kh++) {
-        hvx_copy_f16_f32_aa((uint8_t *) (dst + (size_t) kh * SR), (const uint8_t *) (src + (size_t) kh * SR), n);
+        if (src_f16) {
+            hvx_copy_f16_aa((uint8_t *) (dst + (size_t) kh * SR), (const uint8_t *) (src + (size_t) kh * SR), n);
+        } else {
+            hvx_copy_f16_f32_aa((uint8_t *) (dst + (size_t) kh * SR), (const uint8_t *) (src + (size_t) kh * SR), n);
+        }
     }
 }
 
@@ -809,8 +867,8 @@ static void conv2d_hmx_wpack_kmajor_thread(const htp_thread_t * th, unsigned int
 
     dma_queue *  dmaq       = th->dma_q;
     const size_t w_raw_size = (size_t) WK * 64 * sizeof(float);
-    uint8_t *    wraws[2]   = { hc->thr_base + (size_t) ith * kp->thr_size,
-                                hc->thr_base + (size_t) ith * kp->thr_size + w_raw_size };
+    uint8_t *    wraws[2]   = { hc->spad_base + (size_t) ith * kp->spad_per_hvx,
+                                hc->spad_base + (size_t) ith * kp->spad_per_hvx + w_raw_size };
     HVX_Vector * vin        = (HVX_Vector *) (wraws[1] + w_raw_size);
     HVX_Vector * scratch    = vin + 32;
     HVX_Vector * sink       = scratch + 32;
@@ -876,19 +934,26 @@ static void conv2d_hmx_pack(const struct htp_conv2d_hmx_context * hc, const htp_
     const uint32_t d0    = (uint32_t) hc->g->d0;
     const uint32_t n_vec = kp->tiled.n_k_tiles * (HMX_FP16_TILE_N_ELMS / 64);
 
-    dma_queue * dmaq  = th->dma_q;
-    uint8_t *   thr   = hc->thr_base + (size_t) ith * kp->thr_size;
+    const bool     cwhn    = (kp->flags & HTP_CONV2D_FLAG_CWHN) != 0;
+    const bool     kmajor  = (kp->flags & HTP_CONV2D_FLAG_W_KMAJOR) != 0;
+    const bool     src_f16 = octx->src[1]->type == HTP_TYPE_F16;
+    const uint32_t n_stage = kp->tiled.n_stage > 1 ? 2 : 1;
+
+    struct htp_conv2d_tiled_spad_layout sl;
+    htp_conv2d_tiled_spad_layout_build(&sl, kp->stage_size, n_stage, kp->tiled.seg_tiles, cwhn, kmajor, kp->tiled.wk_chunk);
+
+    dma_queue * dmaq      = th->dma_q;
+    uint8_t *   spad      = hc->spad_base + (size_t) ith * kp->spad_per_hvx;
     float *     stages[2] = {
-        (float *) thr,
-        (float *) (thr + kp->stage_size),
+        VTCM_LAYOUT_PTR(float, spad, sl.off_stage[0]),
+        VTCM_LAYOUT_PTR(float, spad, sl.off_stage[1]),
     };
-    __fp16 *    act   = hc->act[hc->pack_chunk & 1];
+    __fp16 * act = hc->act[hc->pack_chunk & 1];
 
     // CWHN: fp16 stage (+256 bytes of over-read slack), then 32 + 32 vectors for the transpose
-    const uint32_t n_stage = kp->tiled.n_stage > 1 ? 2 : 1;
-    __fp16 *     stage16 = (__fp16 *) (thr + (size_t) n_stage * kp->stage_size + (size_t) 2 * 32 * kp->tiled.seg_tiles * 32 * sizeof(float));
-    HVX_Vector * vin     = (HVX_Vector *) ((uint8_t *) stage16 + kp->stage_size / 2 + 256);
-    HVX_Vector * scratch = vin + 32;
+    __fp16 *     stage16 = VTCM_LAYOUT_PTR_OPTIONAL(__fp16, spad, sl.off_stage16, cwhn);
+    HVX_Vector * vin     = VTCM_LAYOUT_PTR_OPTIONAL(HVX_Vector, spad, sl.off_vin, cwhn);
+    HVX_Vector * scratch = VTCM_LAYOUT_PTR_OPTIONAL(HVX_Vector, spad, sl.off_scratch, cwhn);
     const uint32_t gpr   = kp->tiled.n_groups == KH ? 1 : KW;
 
     // WHCN stages CC input channels per step. Chunk k range is [c0 * kc, (c0 + cc) * kc), even except for the last chunk.
@@ -915,8 +980,8 @@ static void conv2d_hmx_pack(const struct htp_conv2d_hmx_context * hc, const htp_
     }
 
     // Reuse output staging after unpack has drained its DMA.
-    HVX_Vector *     gather_tmp = (HVX_Vector *) (thr + (size_t) n_stage * kp->stage_size);
-    const HVX_Vector offsets    = (kp->flags & HTP_CONV2D_FLAG_CWHN) || s0 <= 2 ? Q6_V_vzero() : hvx_vec_gather_offsets_w(s0 * sizeof(float));
+    HVX_Vector *     gather_tmp = VTCM_LAYOUT_PTR(HVX_Vector, spad, sl.off_ostage[0]);
+    const HVX_Vector offsets    = cwhn || s0 <= 2 ? Q6_V_vzero() : hvx_vec_gather_offsets_w(s0 * sizeof(float));
 
     // A step stages channels [c, c + CC) of one segment: all channel chunks of a segment, then the next segment
     uint32_t ng[2] = { 0, 0 };
@@ -946,14 +1011,18 @@ static void conv2d_hmx_pack(const struct htp_conv2d_hmx_context * hc, const htp_
         }
 
         htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_A_PREP, (uint16_t) t);
-        if (kp->flags & HTP_CONV2D_FLAG_CWHN) {
+        if (cwhn) {
             const uint32_t Wb = 32 * G * s0 + (KW - 1) * d0;
-            conv2d_hmx_cwhn_f16(stage16, stage, KH, kp->tiled.stage_row, Wb * Cin);
+            conv2d_hmx_cwhn_f16(stage16, stage, KH, kp->tiled.stage_row, Wb * Cin, src_f16);
             for (uint32_t g = 0; g < G; g++) {
                 __fp16 * tile = act + (size_t) (t - cs + g) * n_vec * 64;
                 conv2d_hmx_pack_tile_cwhn(tile, stage16 + (size_t) g * 32 * Cin * s0, vin, scratch, kp, gpr, Cin, s0, d0);
             }
         } else {
+            if (src_f16) {
+                const uint32_t Wb = 32 * G * s0 + (KW - 1) * d0;
+                conv2d_hmx_expand_rows_f16_to_f32(stage, kp->tiled.stage_row, Wb, cc * KH);
+            }
             const uint32_t k0 = c0 * kc;
             const uint32_t nk = cc * kc;
             const uint32_t nv = c0 + cc == Cin ? n_vec - k0 / 2 : nk / 2;
@@ -998,11 +1067,20 @@ static void conv2d_hmx_unpack(const struct htp_conv2d_hmx_context * hc, const ht
     const uint32_t n_owt = kp->tiled.n_ow_tiles;
     const uint32_t OS    = kp->tiled.seg_tiles * 32;
 
+    const bool     cwhn    = (kp->flags & HTP_CONV2D_FLAG_CWHN) != 0;
+    const bool     kmajor  = (kp->flags & HTP_CONV2D_FLAG_W_KMAJOR) != 0;
+    const bool     dst_f16 = dst->type == HTP_TYPE_F16;
+    const size_t   y_es    = dst_f16 ? sizeof(__fp16) : sizeof(float);
+    const uint32_t n_stage = kp->tiled.n_stage > 1 ? 2 : 1;
+
+    struct htp_conv2d_tiled_spad_layout sl;
+    htp_conv2d_tiled_spad_layout_build(&sl, kp->stage_size, n_stage, kp->tiled.seg_tiles, cwhn, kmajor, kp->tiled.wk_chunk);
+
     dma_queue * dmaq      = th->dma_q;
-    uint8_t *   thr       = hc->thr_base + (size_t) ith * kp->thr_size + (size_t) (kp->tiled.n_stage > 1 ? 2 : 1) * kp->stage_size;
+    uint8_t *   spad      = hc->spad_base + (size_t) ith * kp->spad_per_hvx;
     float *     ostage[2] = {
-        (float *) thr,
-        (float *) (thr + (size_t) 32 * OS * sizeof(float)),
+        VTCM_LAYOUT_PTR(float, spad, sl.off_ostage[0]),
+        VTCM_LAYOUT_PTR(float, spad, sl.off_ostage[1]),
     };
     const __fp16 * out = hc->out[hc->unpack_chunk & 1];
 
@@ -1047,10 +1125,13 @@ static void conv2d_hmx_unpack(const struct htp_conv2d_hmx_context * hc, const ht
                     *(HVX_Vector *) (ob + (size_t) (2 * r + 1) * OS + g * 32) = hvx_vec_mul_f32_f32(Q6_V_hi_W(pr), restore);
                 }
             }
+            if (dst_f16) {
+                conv2d_hmx_pack_rows_f32_to_f16(ob, OS, nv, nco);
+            }
             htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_O_PROC, (uint16_t) t);
 
-            const dma_addr_t ddr = dst->data + (size_t) n * hc->g->y_nb_n + (size_t) oh * dst->nb[1] + (size_t) co0 * hc->g->y_nb_c + (size_t) ow0 * sizeof(float);
-            dma_queue_push(dmaq, dma_make_data(ddr, ob), hc->g->y_nb_c, (size_t) OS * sizeof(float), (size_t) nv * sizeof(float), nco);
+            const dma_addr_t ddr = dst->data + (size_t) n * hc->g->y_nb_n + (size_t) oh * dst->nb[1] + (size_t) co0 * hc->g->y_nb_c + (size_t) ow0 * y_es;
+            dma_queue_push(dmaq, dma_make_data(ddr, ob), hc->g->y_nb_c, (size_t) OS * y_es, (size_t) nv * y_es, nco);
             n_pushed++;
             b ^= 1;
         }
@@ -1130,7 +1211,7 @@ static int conv2d_hmx_tiled(struct htp_ops_context * octx, const struct htp_conv
     const size_t out_size = (size_t) kp->rt_block * kp->ct_chunk * tile;
 
     struct htp_conv2d_vtcm_layout layout;
-    htp_conv2d_vtcm_layout_build(&layout, kp->rt_block, w_size, act_size, out_size, kp->thr_size, kp->n_hvx);
+    htp_conv2d_vtcm_layout_build(&layout, kp->rt_block, w_size, act_size, out_size, kp->spad_per_hvx, kp->n_hvx);
 
     uint8_t * base = (uint8_t *) octx->ctx->vtcm_base;
 
@@ -1143,7 +1224,7 @@ static int conv2d_hmx_tiled(struct htp_ops_context * octx, const struct htp_conv
         .w_tiles  = VTCM_LAYOUT_PTR(__fp16, base, layout.off_w),
         .act      = { VTCM_LAYOUT_PTR(__fp16, base, layout.off_act[0]), VTCM_LAYOUT_PTR(__fp16, base, layout.off_act[1]) },
         .out      = { VTCM_LAYOUT_PTR(__fp16, base, layout.off_out[0]), VTCM_LAYOUT_PTR(__fp16, base, layout.off_out[1]) },
-        .thr_base = VTCM_LAYOUT_PTR(uint8_t, base, layout.off_thr),
+        .spad_base = VTCM_LAYOUT_PTR(uint8_t, base, layout.off_spad),
         .t_base   = row_base * kp->tiled.n_ow_tiles,
         .t_end    = (row_base + n_rows) * kp->tiled.n_ow_tiles,
     };
@@ -1214,7 +1295,7 @@ struct htp_conv2d_win_context {
     __fp16 *                             w_tiles; // [rt][tap][cc] weight tiles
     __fp16 *                             act[2];  // [cc][b] croutons of a chunk
     __fp16 *                             out[2];  // [rt][tile] output tiles of a chunk
-    uint8_t *                            thr_base;
+    uint8_t *                            spad_base;
     uint32_t                             t_base;  // device col tile range
     uint32_t                             t_end;
     uint32_t                             vr0;     // device virtual output row range
@@ -1483,8 +1564,8 @@ static void conv2d_hmx_win_wpack_kmajor(const struct htp_conv2d_win_context * wc
 
     dma_queue *  dmaq       = th->dma_q;
     const size_t w_raw_size = (size_t) TG * 32 * VLEN;
-    uint8_t *    raws[2]    = { wc->thr_base + (size_t) ith * kp->thr_size,
-                                wc->thr_base + (size_t) ith * kp->thr_size + w_raw_size };
+    uint8_t *    raws[2]    = { wc->spad_base + (size_t) ith * kp->spad_per_hvx,
+                                wc->spad_base + (size_t) ith * kp->spad_per_hvx + w_raw_size };
     const HVX_Vector zero   = Q6_V_vzero();
 
     struct htp_thread_trace * tr = th->trace;
@@ -1660,7 +1741,7 @@ static void conv2d_hmx_win_wpack_rows(const struct htp_conv2d_win_context * wc, 
 
     const size_t   wraw    = (size_t) 32 * ((CS * T + kpw - 1) / kpw) * VLEN;
     dma_queue *    dmaq    = th->dma_q;
-    uint8_t *      raws[2] = { wc->thr_base + (size_t) ith * kp->thr_size, wc->thr_base + (size_t) ith * kp->thr_size + wraw };
+    uint8_t *      raws[2] = { wc->spad_base + (size_t) ith * kp->spad_per_hvx, wc->spad_base + (size_t) ith * kp->spad_per_hvx + wraw };
     uint8_t *      xr      = raws[1] + wraw;
     HVX_Vector *   vin     = (HVX_Vector *) (xr + wraw);
     HVX_Vector *   scratch = vin + 32;
@@ -1714,8 +1795,10 @@ static uint32_t conv2d_hmx_win_stage(const struct htp_conv2d_win_context * wc, d
     const uint32_t IHS  = kp->window.ihs;
     const uint32_t p0   = octx->op_params[2];
     const uint32_t p1   = octx->op_params[3];
-    const uint32_t span = kp->window.seg_b * 32;
-    const bool     cwhn = (kp->flags & HTP_CONV2D_FLAG_CWHN) != 0;
+    const uint32_t   span = kp->window.seg_b * 32;
+    const bool       cwhn = (kp->flags & HTP_CONV2D_FLAG_CWHN) != 0;
+    const uint32_t   x_es = input->type == HTP_TYPE_F16 ? sizeof(__fp16) : sizeof(float);
+    const HVX_Vector zero = Q6_V_vzero();
 
     // rows of one image are contiguous when there is no column padding
     const bool rows_contig = p0 == 0 && input->nb[1] == (size_t) IW * input->nb[0];
@@ -1733,10 +1816,10 @@ static uint32_t conv2d_hmx_win_stage(const struct htp_conv2d_win_context * wc, d
         if (n >= N || ih < 0 || ih >= (int32_t) IH) {
             const uint32_t len = end - u;
             if (cwhn) {
-                hvx_splat_f32_u(stage + (size_t) (u - ua) * Cin, 0.0f, len * Cin);
+                hvx_splat_u((uint8_t *) stage + (size_t) (u - ua) * Cin * x_es, zero, len * Cin, x_es);
             } else {
                 for (uint32_t c = 0; c < Cin; c++) {
-                    hvx_splat_f32_u(stage + (size_t) c * span + (u - ua), 0.0f, len);
+                    hvx_splat_u((uint8_t *) (stage + (size_t) c * span) + (size_t) (u - ua) * x_es, zero, len, x_es);
                 }
             }
             u = end;
@@ -1758,10 +1841,10 @@ static uint32_t conv2d_hmx_win_stage(const struct htp_conv2d_win_context * wc, d
         if (a > col) {
             const uint32_t z = MIN(a, col + len) - col;
             if (cwhn) {
-                hvx_splat_f32_u(stage + (size_t) (u - ua) * Cin, 0.0f, z * Cin);
+                hvx_splat_u((uint8_t *) stage + (size_t) (u - ua) * Cin * x_es, zero, z * Cin, x_es);
             } else {
                 for (uint32_t c = 0; c < Cin; c++) {
-                    hvx_splat_f32_u(stage + (size_t) c * span + (u - ua), 0.0f, z);
+                    hvx_splat_u((uint8_t *) (stage + (size_t) c * span) + (size_t) (u - ua) * x_es, zero, z, x_es);
                 }
             }
         }
@@ -1769,10 +1852,10 @@ static uint32_t conv2d_hmx_win_stage(const struct htp_conv2d_win_context * wc, d
             const uint32_t z0 = MAX(a, b);
             const uint32_t z  = col + len - z0;
             if (cwhn) {
-                hvx_splat_f32_u(stage + (size_t) (u - ua + z0 - col) * Cin, 0.0f, z * Cin);
+                hvx_splat_u((uint8_t *) stage + (size_t) (u - ua + z0 - col) * Cin * x_es, zero, z * Cin, x_es);
             } else {
                 for (uint32_t c = 0; c < Cin; c++) {
-                    hvx_splat_f32_u(stage + (size_t) c * span + (u - ua + z0 - col), 0.0f, z);
+                    hvx_splat_u((uint8_t *) (stage + (size_t) c * span) + (size_t) (u - ua + z0 - col) * x_es, zero, z, x_es);
                 }
             }
         }
@@ -1780,11 +1863,11 @@ static uint32_t conv2d_hmx_win_stage(const struct htp_conv2d_win_context * wc, d
             const dma_addr_t src = input->data + (size_t) n * input->nb[3] + (size_t) ih * input->nb[1] + (size_t) (a - p0) * input->nb[0];
             const uint32_t   off = u - ua + (a - col);
             if (cwhn) {
-                const size_t sz = (size_t) (b - a) * Cin * sizeof(float);
-                dma_queue_push(dmaq, dma_make_data(stage + (size_t) off * Cin, src), sz, sz, sz, 1);
+                const size_t sz = (size_t) (b - a) * Cin * x_es;
+                dma_queue_push(dmaq, dma_make_data((uint8_t *) stage + (size_t) off * Cin * x_es, src), sz, sz, sz, 1);
             } else {
-                dma_queue_push(dmaq, dma_make_data(stage + off, src), (size_t) span * sizeof(float), input->nb[2],
-                               (size_t) (b - a) * sizeof(float), Cin);
+                dma_queue_push(dmaq, dma_make_data((uint8_t *) stage + (size_t) off * x_es, src), (size_t) span * sizeof(float), input->nb[2],
+                               (size_t) (b - a) * x_es, Cin);
             }
             nd++;
         }
@@ -1833,15 +1916,16 @@ static uint32_t conv2d_hmx_win_stage_fold(const struct htp_conv2d_win_context * 
             continue;
         }
         // rows of one image are contiguous in DDR
-        const uint32_t nr = cont ? MIN(vr_b - vr, (uint32_t) (IH - ih)) : 1;
-        const dma_addr_t src = input->data + (size_t) n * input->nb[3] + (size_t) ih * input->nb[1];
+        const uint32_t   nr   = cont ? MIN(vr_b - vr, (uint32_t) (IH - ih)) : 1;
+        const size_t     x_es = input->type == HTP_TYPE_F16 ? sizeof(__fp16) : sizeof(float);
+        const dma_addr_t src  = input->data + (size_t) n * input->nb[3] + (size_t) ih * input->nb[1];
         if (kp->flags & HTP_CONV2D_FLAG_CWHN) {
             // raw[vr - vr_a][iw][c]
-            const size_t sz = (size_t) nr * IW * Cin * sizeof(float);
-            dma_queue_push(dmaq, dma_make_data(raw + (size_t) (vr - vr_a) * IW * Cin, src), sz, sz, sz, 1);
+            const size_t sz = (size_t) nr * IW * Cin * x_es;
+            dma_queue_push(dmaq, dma_make_data((uint8_t *) raw + (size_t) (vr - vr_a) * IW * Cin * x_es, src), sz, sz, sz, 1);
         } else {
-            dma_queue_push(dmaq, dma_make_data(raw + (size_t) (vr - vr_a) * IW, src), (size_t) RP * sizeof(float), input->nb[2],
-                           (size_t) nr * IW * sizeof(float), Cin);
+            dma_queue_push(dmaq, dma_make_data((uint8_t *) raw + (size_t) (vr - vr_a) * IW * x_es, src), (size_t) RP * sizeof(float), input->nb[2],
+                           (size_t) nr * IW * x_es, Cin);
         }
         nd++;
         vr += nr;
@@ -2150,9 +2234,15 @@ static void conv2d_hmx_win_pack(const struct htp_conv2d_win_context * wc, const 
     const uint32_t b0  = MIN(ith * bpt, ncb);
     const uint32_t b1  = MIN(b0 + bpt, ncb);
 
+    struct htp_conv2d_win_spad_layout sl;
+    htp_conv2d_win_spad_layout_build(&sl, kp->stage_size, kp->window.seg_t, 0);
+
     dma_queue * dmaq      = th->dma_q;
-    uint8_t *   thr       = wc->thr_base + (size_t) ith * kp->thr_size;
-    float *     stages[2] = { (float *) thr, (float *) (thr + kp->stage_size) };
+    uint8_t *   spad      = wc->spad_base + (size_t) ith * kp->spad_per_hvx;
+    float *     stages[2] = {
+        VTCM_LAYOUT_PTR(float, spad, sl.off_stage[0]),
+        VTCM_LAYOUT_PTR(float, spad, sl.off_stage[1]),
+    };
     __fp16 *    act       = wc->act[wc->pack_chunk & 1];
 
     uint32_t (*stage_fn)(const struct htp_conv2d_win_context *, dma_queue *, float *, uint32_t, uint32_t) =
@@ -2182,6 +2272,27 @@ static void conv2d_hmx_win_pack(const struct htp_conv2d_win_context * wc, const 
         }
 
         htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_A_PREP, (uint16_t) b);
+        if (wc->octx->src[1]->type == HTP_TYPE_F16) {
+            const uint32_t Cin  = wc->octx->src[1]->ne[2];
+            const bool     cwhn = (kp->flags & HTP_CONV2D_FLAG_CWHN) != 0;
+            if (kp->window.fold) {
+                const uint32_t ua   = (ts + b) * 32;
+                const uint32_t ub   = (ts + b + nb) * 32;
+                const uint32_t vr_a = fastdiv(ua, &kp->window.div_sr);
+                const uint32_t vr_b = fastdiv(ub - 1, &kp->window.div_sr) + 1;
+                const uint32_t IW   = wc->octx->src[1]->ne[0];
+                float *        raw  = conv2d_hmx_win_fold_raw(stages[si]);
+                if (cwhn) {
+                    conv2d_hmx_expand_f16_to_f32_inplace(raw, (vr_b - vr_a) * IW * Cin);
+                } else {
+                    conv2d_hmx_expand_rows_f16_to_f32(raw, conv2d_hmx_win_fold_rplane(wc), (vr_b - vr_a) * IW, Cin);
+                }
+            } else if (cwhn) {
+                conv2d_hmx_expand_f16_to_f32_inplace(stages[si], nb * 32 * Cin);
+            } else {
+                conv2d_hmx_expand_rows_f16_to_f32(stages[si], kp->window.seg_b * 32, nb * 32, Cin);
+            }
+        }
         if (kp->window.fold && (kp->flags & HTP_CONV2D_FLAG_CWHN)) {
             conv2d_hmx_win_croutons_fold_cwhn(wc, stages[si], act, b, nb, (ts + b) * 32);
         } else if (kp->window.fold) {
@@ -2216,9 +2327,12 @@ static void conv2d_hmx_win_unpack(const struct htp_conv2d_win_context * wc, cons
     const uint32_t i0  = MIN(ith * tpt, nt);
     const uint32_t i1  = MIN(i0 + tpt, nt);
 
+    struct htp_conv2d_win_spad_layout sl;
+    htp_conv2d_win_spad_layout_build(&sl, kp->stage_size, kp->window.seg_t, 0);
+
     dma_queue *    dmaq      = th->dma_q;
-    uint8_t *      thr       = wc->thr_base + (size_t) ith * kp->thr_size + 2 * (size_t) kp->stage_size;
-    float *        obuf      = (float *) thr;
+    uint8_t *      spad      = wc->spad_base + (size_t) ith * kp->spad_per_hvx;
+    float *        obuf      = VTCM_LAYOUT_PTR(float, spad, sl.off_obuf);
     __fp16 *       out       = wc->out[wc->unpack_chunk & 1];
 
     struct htp_thread_trace * tr = th->trace;
@@ -2227,7 +2341,9 @@ static void conv2d_hmx_win_unpack(const struct htp_conv2d_win_context * wc, cons
     uint32_t nd[HTP_CONV2D_WIN_OBUF] = { 0 };
     uint32_t bi                      = 0;
 
-    const bool rows_contig = SR == OW && dst->nb[1] == OW * sizeof(float);
+    const bool   dst_f16     = dst->type == HTP_TYPE_F16;
+    const size_t y_es        = dst_f16 ? sizeof(__fp16) : sizeof(float);
+    const bool   rows_contig = SR == OW && dst->nb[1] == OW * y_es;
 
     for (uint32_t i = i0; i < i1; i += ST) {
         const uint32_t ni   = MIN(ST, i1 - i);
@@ -2266,6 +2382,9 @@ static void conv2d_hmx_win_unpack(const struct htp_conv2d_win_context * wc, cons
                     o[(2 * k + 1) * (OS / 32)] = hvx_vec_mul_f32_f32(Q6_V_hi_W(pr), restore);
                 }
             }
+            if (dst_f16) {
+                conv2d_hmx_pack_rows_f32_to_f16(ob, OS, ni * 32, nco);
+            }
             htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_O_PROC, (uint16_t) i);
 
             // write the valid part of each virtual row in [q_lo, q_hi)
@@ -2283,7 +2402,7 @@ static void conv2d_hmx_win_unpack(const struct htp_conv2d_win_context * wc, cons
                 if (b <= a) {
                     continue;
                 }
-                const dma_addr_t ddr = dst->data + (size_t) n * dst->nb[3] + (size_t) oh * dst->nb[1] + (size_t) co0 * dst->nb[2] + (size_t) a * sizeof(float);
+                const dma_addr_t ddr = dst->data + (size_t) n * dst->nb[3] + (size_t) oh * dst->nb[1] + (size_t) co0 * dst->nb[2] + (size_t) a * y_es;
 
                 // no gap between rows: extend over the following rows of this image
                 if (rows_contig) {
@@ -2294,8 +2413,8 @@ static void conv2d_hmx_win_unpack(const struct htp_conv2d_win_context * wc, cons
                     b  = MIN(q_hi - base, (r - 1) * SR + OW);
                     vr += r - 1;
                 }
-                dma_queue_push(dmaq, dma_make_data(ddr, ob + (base + a - q_lo)), dst->nb[2], (size_t) OS * sizeof(float),
-                               (size_t) (b - a) * sizeof(float), nco);
+                dma_queue_push(dmaq, dma_make_data(ddr, (uint8_t *) ob + (size_t) (base + a - q_lo) * y_es), dst->nb[2], (size_t) OS * y_es,
+                               (size_t) (b - a) * y_es, nco);
                 nd[bi]++;
             }
             bi = bi + 1 == HTP_CONV2D_WIN_OBUF ? 0 : bi + 1;
@@ -2408,7 +2527,7 @@ static int conv2d_hmx_win(struct htp_ops_context * octx, const struct htp_conv2d
     const size_t out_size = (size_t) kp->rt_block * kp->ct_chunk * tile;
 
     struct htp_conv2d_vtcm_layout layout;
-    htp_conv2d_vtcm_layout_build(&layout, kp->rt_block, w_size, act_size, out_size, kp->thr_size, kp->n_hvx);
+    htp_conv2d_vtcm_layout_build(&layout, kp->rt_block, w_size, act_size, out_size, kp->spad_per_hvx, kp->n_hvx);
 
     uint8_t * base = (uint8_t *) octx->ctx->vtcm_base;
 
@@ -2420,7 +2539,7 @@ static int conv2d_hmx_win(struct htp_ops_context * octx, const struct htp_conv2d
         .w_tiles  = VTCM_LAYOUT_PTR(__fp16, base, layout.off_w),
         .act      = { VTCM_LAYOUT_PTR(__fp16, base, layout.off_act[0]), VTCM_LAYOUT_PTR(__fp16, base, layout.off_act[1]) },
         .out      = { VTCM_LAYOUT_PTR(__fp16, base, layout.off_out[0]), VTCM_LAYOUT_PTR(__fp16, base, layout.off_out[1]) },
-        .thr_base = VTCM_LAYOUT_PTR(uint8_t, base, layout.off_thr),
+        .spad_base = VTCM_LAYOUT_PTR(uint8_t, base, layout.off_spad),
         .t_base   = (vr0 * SR) / 32,
         .t_end    = ((vr1 - 1) * SR + OW + 31) / 32,
         .vr0      = vr0,

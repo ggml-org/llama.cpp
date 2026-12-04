@@ -15,7 +15,7 @@ enum htp_conv2d_kernel_type {
     HTP_CONV2D_KERNEL_HMX_TILED,        // tiled implicit-GEMM convolution on HMX
 };
 
-// HMX_WINDOW output staging buffers per thread
+// HMX_WINDOW output staging buffers per HVX
 #define HTP_CONV2D_WIN_OBUF 2
 
 // HMX scales of one row tile at the start of VTCM: 32 (scale, bias) fp16 pairs and 128 zero bytes
@@ -81,7 +81,7 @@ struct htp_conv2d_kernel_params {
     uint32_t ct_chunk;
     uint32_t rt_block;
     uint32_t stage_size;
-    uint32_t thr_size;
+    uint32_t spad_per_hvx;
     uint32_t vtcm_size;
 
     union {
@@ -102,7 +102,7 @@ struct htp_conv2d_vtcm_layout {
     size_t off_w;
     size_t off_act[2];
     size_t off_out[2];
-    size_t off_thr;
+    size_t off_spad;
 
     size_t act_size;
 };
@@ -113,7 +113,7 @@ static inline void htp_conv2d_vtcm_layout_build(
     size_t   w_size,
     size_t   act_size,
     size_t   out_size,
-    size_t   thr_size,
+    size_t   spad_per_hvx,
     uint32_t n_hvx
 ) {
     const size_t sc = hex_round_up((size_t) rt_block * HTP_CONV2D_HMX_SCALES_SIZE, 2048);
@@ -124,9 +124,68 @@ static inline void htp_conv2d_vtcm_layout_build(
     VTCM_LAYOUT_ALLOC(off, off_act[1], act_size);
     VTCM_LAYOUT_ALLOC(off, off_out[0], out_size);
     VTCM_LAYOUT_ALLOC(off, off_out[1], out_size);
-    VTCM_LAYOUT_ALLOC(off, off_thr,    (size_t) n_hvx * thr_size);
+    VTCM_LAYOUT_ALLOC(off, off_spad,   (size_t) n_hvx * spad_per_hvx);
     L->act_size    = act_size;
     L->total_bytes = off;
+}
+
+struct htp_conv2d_tiled_spad_layout {
+    size_t total_bytes;
+    size_t off_stage[2];
+    size_t off_ostage[2];
+    size_t off_stage16;
+    size_t off_vin;
+    size_t off_scratch;
+    size_t stages_bytes;
+    size_t wpack_bytes;
+};
+
+static inline void htp_conv2d_tiled_spad_layout_build(
+    struct htp_conv2d_tiled_spad_layout * L,
+    size_t   stage_size,
+    uint32_t n_stage,
+    uint32_t seg_tiles,
+    bool     cwhn,
+    bool     kmajor,
+    uint32_t wk_chunk
+) {
+    const size_t ostage_half = (size_t) 32 * seg_tiles * 32 * sizeof(float);
+    size_t off = 0;
+    VTCM_LAYOUT_ALLOC(off, off_stage[0], stage_size);
+    VTCM_LAYOUT_ALLOC_OPTIONAL(off, off_stage[1], stage_size, n_stage > 1);
+    VTCM_LAYOUT_ALLOC(off, off_ostage[0], ostage_half);
+    VTCM_LAYOUT_ALLOC(off, off_ostage[1], ostage_half);
+    VTCM_LAYOUT_ALLOC_OPTIONAL(off, off_stage16, stage_size / 2 + 256, cwhn);
+    VTCM_LAYOUT_ALLOC_OPTIONAL(off, off_vin,     32 * 128, cwhn);
+    VTCM_LAYOUT_ALLOC_OPTIONAL(off, off_scratch, 32 * 128, cwhn);
+    L->stages_bytes = off;
+
+    L->wpack_bytes = kmajor
+        ? 2 * (size_t) wk_chunk * 64 * sizeof(float) + 96 * 128
+        : 2 * (size_t) 32 * wk_chunk * (sizeof(float) + sizeof(uint16_t));
+    L->total_bytes = hex_round_up(MAX(L->stages_bytes, L->wpack_bytes), 2048);
+}
+
+struct htp_conv2d_win_spad_layout {
+    size_t total_bytes;
+    size_t off_stage[2];
+    size_t off_obuf;
+    size_t stages_bytes;
+};
+
+static inline void htp_conv2d_win_spad_layout_build(
+    struct htp_conv2d_win_spad_layout * L,
+    size_t   stage_size,
+    uint32_t seg_t,
+    size_t   wscr_bytes
+) {
+    const size_t obuf_bytes = (size_t) HTP_CONV2D_WIN_OBUF * 32 * seg_t * 32 * sizeof(float);
+    size_t off = 0;
+    VTCM_LAYOUT_ALLOC(off, off_stage[0], stage_size);
+    VTCM_LAYOUT_ALLOC(off, off_stage[1], stage_size);
+    VTCM_LAYOUT_ALLOC(off, off_obuf,     obuf_bytes);
+    L->stages_bytes = off;
+    L->total_bytes  = hex_round_up(MAX(L->stages_bytes, wscr_bytes), 2048);
 }
 
 #endif // HTP_CONV2D_OPS_H
