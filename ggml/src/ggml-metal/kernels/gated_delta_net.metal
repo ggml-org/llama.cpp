@@ -28,6 +28,7 @@ kernel void kernel_gated_delta_net_impl(
 #define G   FC_gated_delta_net_ne30
 #define K   FC_gated_delta_net_K
 
+    constexpr short S_k = 32 * NSG;
     const uint tx = tpitg.x;
     const uint ty = tpitg.y;
 
@@ -38,12 +39,12 @@ kernel void kernel_gated_delta_net_impl(
     const uint i01 = i21 % args.ne01;
     const uint i11 = i21 % args.ne11;
 
-    const float scale = 1.0f / sqrt((float)S_v);
+    const float scale = 1.0f / sqrt((float)S_k);
 
-    // input state layout [S_v, S_v, H, n_seqs] (s0 only): per-seq stride is H*D.
+    // input state layout [S_k, S_v, H, n_seqs] (s0 only): per-seq stride is H*D.
     // state is stored transposed: M[i20][is] = S[is][i20], so row i20 is contiguous
-    const uint state_in_base = (i23*args.ne21 + i21)*S_v*S_v + i20*S_v;
-    device const float * s_ptr = (device const float *) (s) + state_in_base;
+    const uint state_base = (i23*args.ne21 + i21)*S_v*S_k + i20*S_k;
+    device const float * s_ptr = (device const float *) (s) + state_base;
 
     float ls[NSG];
 
@@ -66,10 +67,8 @@ kernel void kernel_gated_delta_net_impl(
 
     // output state base offset: after attention scores
     const uint attn_size = args.ne22 * args.ne21 * S_v * args.ne23;
-    // output state per-slot size: S_v * S_v * H * n_seqs
-    const uint state_size_per_snap = S_v * S_v * args.ne21 * args.ne23;
-    // per-(seq,head) offset within a slot
-    const uint state_out_base = (i23*args.ne21 + i21)*S_v*S_v + i20*S_v;
+    // output state per-slot size: S_k * S_v * H * n_seqs
+    const uint state_size_per_snap = S_k * S_v * args.ne21 * args.ne23;
 
     // when fused with the cache cpy, write the snapshots straight into the cache buffer using
     // the slot stride; otherwise append them after the attn scores (nb_out == 0)
@@ -125,7 +124,7 @@ kernel void kernel_gated_delta_net_impl(
         }
 
         if (args.keep) {
-            device float * dst_state = (device float *)state_out + state_out_base;
+            device float * dst_state = (device float *)state_out + state_base;
             FOR_UNROLL (short j = 0; j < NSG; j++) {
                 const short is = tx*NSG + j;
                 dst_state[is] = ls[j];
@@ -133,7 +132,7 @@ kernel void kernel_gated_delta_net_impl(
         }
     }
 
-    for (short t = 0; t < args.ne22; t++) {
+    for (int t = 0; t < args.ne22; t++) {
         float s_k = 0.0f;
 
         if (G == 1) {
@@ -184,7 +183,7 @@ kernel void kernel_gated_delta_net_impl(
         if (K > 1) {
             const int target_slot = (int)args.ne22 - 1 - (int)t;
             if (target_slot >= 0 && target_slot < (int)K) {
-                device float * dst_state = (device float *)state_out + (uint)target_slot * slot_stride + state_out_base;
+                device float * dst_state = (device float *)state_out + (uint)target_slot * slot_stride + state_base;
                 FOR_UNROLL (short j = 0; j < NSG; j++) {
                     const short is = tx*NSG + j;
                     dst_state[is] = ls[j];
@@ -195,7 +194,7 @@ kernel void kernel_gated_delta_net_impl(
 
     // replay with keep: the state output is the state after the replay
     if (K == 1 && !(FC_gated_delta_net_rep && args.keep)) {
-        device float * dst_state = (device float *)state_out + state_out_base;
+        device float * dst_state = (device float *)state_out + state_base;
         FOR_UNROLL (short j = 0; j < NSG; j++) {
             const short is = tx*NSG + j;
             dst_state[is] = ls[j];
