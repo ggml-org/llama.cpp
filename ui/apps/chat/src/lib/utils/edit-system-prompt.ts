@@ -8,7 +8,7 @@ import {
 	EDIT_SYSTEM_PROMPT_APPEND_SEPARATOR,
 	EDIT_SYSTEM_PROMPT_CONTENT_MAX_CHARS
 } from '#lib/constants/index.ts';
-import { EditSystemPromptAction } from '#lib/enums/index.ts';
+import { EditSystemPromptAction, EditSystemPromptScope } from '#lib/enums/index.ts';
 
 export class EditSystemPromptError extends Error {
 	constructor(message: string) {
@@ -21,9 +21,12 @@ export interface EditSystemPromptParams {
 	action: EditSystemPromptAction;
 	/** The prompt text for `set` and `append`, absent for the other actions */
 	content?: string;
+	/** Which prompt to edit, the current chat's unless the call says otherwise */
+	scope: EditSystemPromptScope;
 }
 
 const ACTIONS: readonly string[] = Object.values(EditSystemPromptAction);
+const SCOPES: readonly string[] = Object.values(EditSystemPromptScope);
 
 export function parseEditSystemPromptParams(args: Record<string, unknown>): EditSystemPromptParams {
 	const action = args.action;
@@ -33,13 +36,14 @@ export function parseEditSystemPromptParams(args: Record<string, unknown>): Edit
 	}
 
 	const parsedAction = action as EditSystemPromptAction;
+	const scope = parseScope(args.scope);
 
 	// show and remove carry no content; anything a call adds there is ignored
 	if (
 		parsedAction === EditSystemPromptAction.SHOW ||
 		parsedAction === EditSystemPromptAction.REMOVE
 	) {
-		return { action: parsedAction };
+		return { action: parsedAction, scope };
 	}
 
 	const content = args.content;
@@ -54,7 +58,18 @@ export function parseEditSystemPromptParams(args: Record<string, unknown>): Edit
 		);
 	}
 
-	return { action: parsedAction, content };
+	return { action: parsedAction, content, scope };
+}
+
+/** The scope the call asks for, the chat's prompt when it names none */
+function parseScope(raw: unknown): EditSystemPromptScope {
+	if (raw === undefined) return EditSystemPromptScope.CONVERSATION;
+
+	if (typeof raw !== 'string' || !SCOPES.includes(raw)) {
+		throw new EditSystemPromptError(`scope must be one of: ${SCOPES.join(', ')}`);
+	}
+
+	return raw as EditSystemPromptScope;
 }
 
 /** What `append` writes when the chat has no prompt yet: the new text alone */
@@ -63,19 +78,51 @@ export function joinSystemPrompt(current: string | null, content: string): strin
 }
 
 export const EDIT_SYSTEM_PROMPT_NONE = 'This chat has no system prompt.';
+export const EDIT_SYSTEM_PROMPT_NONE_GLOBAL = 'The global system prompt is not set.';
 
-export function formatShowResult(current: string | null): string {
-	return current?.trim() ? current : EDIT_SYSTEM_PROMPT_NONE;
+/** What the result of a write says about when it takes effect, per scope */
+const SCOPE_EFFECT: Record<EditSystemPromptScope, string> = {
+	[EditSystemPromptScope.CONVERSATION]: 'It applies to the requests that follow in this chat.',
+	[EditSystemPromptScope.GLOBAL]: 'New conversations start with it from now on.'
+};
+/** The noun a result opens with, per scope */
+const SCOPE_NOUN: Record<EditSystemPromptScope, string> = {
+	[EditSystemPromptScope.CONVERSATION]: 'The system prompt',
+	[EditSystemPromptScope.GLOBAL]: 'The global system prompt'
+};
+
+function formatNoneResult(scope: EditSystemPromptScope): string {
+	return scope === EditSystemPromptScope.GLOBAL
+		? EDIT_SYSTEM_PROMPT_NONE_GLOBAL
+		: EDIT_SYSTEM_PROMPT_NONE;
 }
 
-export function formatSetResult(content: string): string {
-	return `System prompt set to ${content.length} characters. The new prompt applies to the requests that follow.`;
+export function formatShowResult(
+	current: string | null,
+	scope: EditSystemPromptScope = EditSystemPromptScope.CONVERSATION
+): string {
+	return current?.trim() ? current : formatNoneResult(scope);
 }
 
-export function formatAppendResult(content: string): string {
-	return `Appended ${content.length} characters to the system prompt. It applies to the requests that follow.`;
+export function formatSetResult(
+	content: string,
+	scope: EditSystemPromptScope = EditSystemPromptScope.CONVERSATION
+): string {
+	return `${SCOPE_NOUN[scope]} set to ${content.length} characters. ${SCOPE_EFFECT[scope]}`;
 }
 
-export function formatRemoveResult(hadPrompt: boolean): string {
-	return hadPrompt ? 'System prompt removed.' : `${EDIT_SYSTEM_PROMPT_NONE} Nothing to remove.`;
+export function formatAppendResult(
+	content: string,
+	scope: EditSystemPromptScope = EditSystemPromptScope.CONVERSATION
+): string {
+	return `Appended ${content.length} characters to ${SCOPE_NOUN[scope].toLowerCase()}. ${SCOPE_EFFECT[scope]}`;
+}
+
+export function formatRemoveResult(
+	hadPrompt: boolean,
+	scope: EditSystemPromptScope = EditSystemPromptScope.CONVERSATION
+): string {
+	return hadPrompt
+		? `${SCOPE_NOUN[scope]} removed.`
+		: `${formatNoneResult(scope)} Nothing to remove.`;
 }

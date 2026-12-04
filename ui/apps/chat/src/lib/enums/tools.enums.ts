@@ -64,6 +64,14 @@ export enum EditSystemPromptAction {
 	SHOW = 'show'
 }
 
+/** Wire values of the `edit_system_prompt` `scope` parameter */
+export enum EditSystemPromptScope {
+	/** The system prompt of the current chat */
+	CONVERSATION = 'conversation',
+	/** The default system message from the settings, applied to new conversations */
+	GLOBAL = 'global'
+}
+
 /** Wire values of the `search_chats` `message_selection` parameter */
 export enum SearchChatsMessageSelection {
 	EARLIEST = 'earliest',

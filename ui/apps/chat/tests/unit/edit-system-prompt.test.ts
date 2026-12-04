@@ -2,9 +2,10 @@
 // The IndexedDB/store side of the executor is covered by the service tests.
 
 import { EDIT_SYSTEM_PROMPT_CONTENT_MAX_CHARS } from '#lib/constants/index.ts';
-import { EditSystemPromptAction } from '#lib/enums/index.ts';
+import { EditSystemPromptAction, EditSystemPromptScope } from '#lib/enums/index.ts';
 import {
 	EDIT_SYSTEM_PROMPT_NONE,
+	EDIT_SYSTEM_PROMPT_NONE_GLOBAL,
 	EditSystemPromptError,
 	formatAppendResult,
 	formatRemoveResult,
@@ -55,17 +56,44 @@ describe('edit_system_prompt: parsing', () => {
 
 		expect(parseEditSystemPromptParams({ action: 'set', content })).toEqual({
 			action: EditSystemPromptAction.SET,
-			content
+			content,
+			scope: EditSystemPromptScope.CONVERSATION
 		});
 	});
 
 	it('ignores content for show and remove', () => {
 		expect(parseEditSystemPromptParams({ action: 'show', content: 'x' })).toEqual({
-			action: EditSystemPromptAction.SHOW
+			action: EditSystemPromptAction.SHOW,
+			scope: EditSystemPromptScope.CONVERSATION
 		});
 		expect(parseEditSystemPromptParams({ action: 'remove', content: 'x' })).toEqual({
-			action: EditSystemPromptAction.REMOVE
+			action: EditSystemPromptAction.REMOVE,
+			scope: EditSystemPromptScope.CONVERSATION
 		});
+	});
+
+	it('defaults the scope to the chat, and takes the global one when asked', () => {
+		expect(parseEditSystemPromptParams({ action: 'show' }).scope).toBe(
+			EditSystemPromptScope.CONVERSATION
+		);
+		expect(parseEditSystemPromptParams({ action: 'set', content: 'x' }).scope).toBe(
+			EditSystemPromptScope.CONVERSATION
+		);
+		expect(
+			parseEditSystemPromptParams({ action: 'append', content: 'x', scope: 'global' }).scope
+		).toBe(EditSystemPromptScope.GLOBAL);
+		expect(parseEditSystemPromptParams({ action: 'remove', scope: 'conversation' }).scope).toBe(
+			EditSystemPromptScope.CONVERSATION
+		);
+	});
+
+	it('rejects an unknown scope', () => {
+		expect(() => parseEditSystemPromptParams({ action: 'show', scope: 'user' })).toThrow(
+			EditSystemPromptError
+		);
+		expect(() => parseEditSystemPromptParams({ action: 'show', scope: 7 })).toThrow(
+			EditSystemPromptError
+		);
 	});
 
 	it('rejects content over the limit', () => {
@@ -82,6 +110,9 @@ describe('edit_system_prompt: results', () => {
 		expect(formatShowResult('Be kind.')).toBe('Be kind.');
 		expect(formatShowResult('  ')).toBe(EDIT_SYSTEM_PROMPT_NONE);
 		expect(formatShowResult(null)).toBe(EDIT_SYSTEM_PROMPT_NONE);
+		expect(formatShowResult(null, EditSystemPromptScope.GLOBAL)).toBe(
+			EDIT_SYSTEM_PROMPT_NONE_GLOBAL
+		);
 	});
 
 	it('appends after a separator, or starts a fresh prompt', () => {
@@ -93,7 +124,20 @@ describe('edit_system_prompt: results', () => {
 	it('phrases the saved and removed results', () => {
 		expect(formatSetResult('abc')).toContain('3 characters');
 		expect(formatAppendResult('abc')).toContain('Appended 3 characters');
-		expect(formatRemoveResult(true)).toBe('System prompt removed.');
+		expect(formatRemoveResult(true)).toBe('The system prompt removed.');
 		expect(formatRemoveResult(false)).toContain(EDIT_SYSTEM_PROMPT_NONE);
+	});
+
+	it('phrases the global results as new-conversation defaults', () => {
+		const scope = EditSystemPromptScope.GLOBAL;
+
+		expect(formatSetResult('abc', scope)).toBe(
+			'The global system prompt set to 3 characters. New conversations start with it from now on.'
+		);
+		expect(formatAppendResult('abc', scope)).toContain(
+			'Appended 3 characters to the global system prompt'
+		);
+		expect(formatRemoveResult(true, scope)).toBe('The global system prompt removed.');
+		expect(formatRemoveResult(false, scope)).toContain(EDIT_SYSTEM_PROMPT_NONE_GLOBAL);
 	});
 });

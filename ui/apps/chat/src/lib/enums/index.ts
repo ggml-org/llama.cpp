@@ -123,6 +123,7 @@ export { KeyboardKey } from './keyboard.enums';
 export {
 	BuiltInTool,
 	EditSystemPromptAction,
+	EditSystemPromptScope,
 	GlobSearchType,
 	SearchChatsMessageSelection,
 	SearchChatsOrder,

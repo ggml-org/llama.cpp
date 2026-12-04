@@ -1,18 +1,24 @@
 /**
  * EditSystemPromptService - executor for the edit_system_prompt browser tool
  *
- * Reads the current chat's system prompt straight from IndexedDB, and writes
- * through chatStore, which owns the message-tree surgery (creating the system
- * message and re-parenting the first message under it, or updating the existing
- * one) plus the pending prompt of a chat that hasn't started yet.
+ * The scope picks which prompt is edited:
+ * - conversation (default): the current chat's system prompt, read straight from
+ *   IndexedDB and written through chatStore, which owns the message-tree surgery
+ *   (creating the system message and re-parenting the first message under it, or
+ *   updating the existing one) plus the pending prompt of a chat that hasn't
+ *   started yet.
+ * - global: the default system prompt from the settings, read and written through
+ *   settingsStore; new conversations are started with it, existing chats keep
+ *   their own prompt.
  *
  * @see parseEditSystemPromptParams in utils/edit-system-prompt.ts - parameter parsing
  * @see buildEditSystemPromptToolDefinition in constants/edit-system-prompt.ts - tool schema sent to the LLM
  */
 
 import { DatabaseService } from './database.service';
-import { EditSystemPromptAction, MessageRole } from '#lib/enums/index.ts';
+import { EditSystemPromptAction, EditSystemPromptScope, MessageRole } from '#lib/enums/index.ts';
 import type { ToolExecutionResult } from '#lib/types/index.ts';
+import type { EditSystemPromptParams } from '#lib/utils/edit-system-prompt.ts';
 import {
 	EditSystemPromptError,
 	formatAppendResult,
@@ -30,6 +36,11 @@ export class EditSystemPromptService {
 	): Promise<ToolExecutionResult> {
 		try {
 			const params = parseEditSystemPromptParams(args);
+
+			if (params.scope === EditSystemPromptScope.GLOBAL) {
+				return executeGlobal(params);
+			}
+
 			// `show` reads the stored prompt; the writes below go through chatStore
 			const current = await readSystemPrompt(conversationId);
 
@@ -110,4 +121,55 @@ async function removeSystemPrompt(): Promise<void> {
 	const { chatStore } = await import('#lib/stores/chat/index.svelte.ts');
 
 	await chatStore.removeSystemPrompt();
+}
+
+/**
+ * The global scope edits the settings' default system prompt, the one new
+ * conversations are started with. It hangs off no conversation, so the active
+ * conversation check does not apply; settingsStore is imported lazily to stay
+ * on the safe side of the chat <-> agentic store cycle.
+ */
+async function executeGlobal(params: EditSystemPromptParams): Promise<ToolExecutionResult> {
+	const current = await readGlobalSystemPrompt();
+
+	switch (params.action) {
+		case EditSystemPromptAction.SHOW:
+			return { content: formatShowResult(current), isError: false };
+
+		case EditSystemPromptAction.SET:
+			await writeGlobalSystemPrompt(params.content as string);
+
+			return { content: formatSetResult(params.content as string, params.scope), isError: false };
+
+		case EditSystemPromptAction.APPEND:
+			await writeGlobalSystemPrompt(joinSystemPrompt(current, params.content as string));
+
+			return {
+				content: formatAppendResult(params.content as string, params.scope),
+				isError: false
+			};
+
+		case EditSystemPromptAction.REMOVE: {
+			if (!current?.trim())
+				return { content: formatRemoveResult(false, params.scope), isError: false };
+
+			await writeGlobalSystemPrompt('');
+
+			return { content: formatRemoveResult(true, params.scope), isError: false };
+		}
+	}
+}
+
+/** The settings' default system prompt, or null when it holds no text */
+async function readGlobalSystemPrompt(): Promise<string | null> {
+	const { settingsStore } = await import('#lib/stores/settings/index.svelte.ts');
+	const value = settingsStore.config.systemMessage;
+
+	return typeof value === 'string' && value.trim() ? value : null;
+}
+
+async function writeGlobalSystemPrompt(content: string): Promise<void> {
+	const { settingsStore } = await import('#lib/stores/settings/index.svelte.ts');
+
+	settingsStore.updateConfig('systemMessage', content);
 }
