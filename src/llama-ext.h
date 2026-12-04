@@ -176,3 +176,34 @@ LLAMA_API uint32_t llama_model_n_tokens_delay(const struct llama_model * model);
 
 // each sequence is paired with an unconditional one at n_seq_max / 2 + seq_id, in a unified KV cache
 LLAMA_API bool llama_model_classifier_free_guidance(const struct llama_model * model);
+
+//
+// speculative verification on the backend
+//
+
+enum llama_spec_verify_mode {
+    LLAMA_SPEC_VERIFY_MODE_MATCH     = 0, // accept the draft tokens while they match the sampled tokens
+    LLAMA_SPEC_VERIFY_MODE_REJECTION = 1, // accept a draft token with probability min(1, p/q), else draw from norm(max(0, p - q))
+};
+
+// draft distribution entries per draft token the backend takes, a longer list is verified on the host (not truncated): draft-simple/MTP top-k 10, DFlash2 selector top-k from the GGUF (e.g. 16), DSpark Markov 64 candidates
+#define LLAMA_SPEC_VERIFY_N_Q_MAX 64
+
+struct llama_spec_verify_inputs {
+    enum llama_spec_verify_mode mode;
+
+    int32_t             n_draft; // at most n_outputs_max_per_seq - 1
+    const llama_token * draft;   // [n_draft]
+
+    // rejection mode only: the draft distribution of each draft token (unique ids), and the next n_draft + 1 draws in [0, 1)
+    int32_t             n_q;     // at most LLAMA_SPEC_VERIFY_N_Q_MAX
+    const llama_token * q_ids;   // [n_draft*n_q]
+    const float       * q_probs; // [n_draft*n_q]
+    const float       * u;       // [n_draft + 1]
+};
+
+// verify the step of seq_id on the backend in the next decode, whose outputs of seq_id must be the last sampled token followed by the draft tokens (the inputs are copied)
+LLAMA_API bool llama_spec_verify_arm(struct llama_context * ctx, llama_seq_id seq_id, const struct llama_spec_verify_inputs * inp);
+
+// after that decode, before the next: out = [draws taken, n_emit tokens] (n_out >= n_draft + 2), returns n_emit (the step's rows are not copied), or 0 if the backend did not verify the step
+LLAMA_API int32_t llama_spec_verify_result(struct llama_context * ctx, llama_seq_id seq_id, int32_t * out, int32_t n_out);

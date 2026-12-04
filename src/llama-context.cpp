@@ -1703,7 +1703,58 @@ bool llama_context::get_causal_attn() const {
     return cparams.causal_attn;
 }
 
+bool llama_context::spec_verify_arm(llama_seq_id seq_id, const llama_spec_verify_inputs * inp) {
+    spec_verify.erase(seq_id);
+
+    const auto it = sampling.samplers.find(seq_id);
+    if (spec_verify_n_nodes == 0 || it == sampling.samplers.end()) {
+        return false;
+    }
+
+    llama_spec_verify_step step;
+    if (!llama_sampler_spec_verify_pack(it->second, inp, &model.vocab, cparams.n_outputs_max_per_seq, step.inp)) {
+        return false;
+    }
+
+    step.mode = inp->mode;
+    step.draft.assign(inp->draft, inp->draft + inp->n_draft);
+
+    spec_verify[seq_id] = std::move(step);
+
+    return true;
+}
+
+int32_t llama_context::spec_verify_result(llama_seq_id seq_id, int32_t * out, int32_t n_out) {
+    synchronize();
+
+    const auto it = spec_verify.find(seq_id);
+    if (it == spec_verify.end()) {
+        return 0;
+    }
+
+    const llama_spec_verify_step step = std::move(it->second);
+    spec_verify.erase(it);
+
+    if (step.result == nullptr) {
+        return 0;
+    }
+
+    GGML_ASSERT(n_out >= (int32_t) step.draft.size() + 2);
+
+    const int32_t n_accepted = std::clamp((int32_t) step.result[0], 0, (int32_t) step.draft.size());
+    const int32_t n_emit     = n_accepted + 1;
+
+    out[0] = step.mode == LLAMA_SPEC_VERIFY_MODE_REJECTION ? (int32_t) step.result[2] : 0;
+
+    std::copy(step.draft.begin(), step.draft.begin() + n_accepted, out + 1);
+    out[1 + n_accepted] = (int32_t) step.result[1];
+
+    return n_emit;
+}
+
 bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
+    spec_verify.erase(seq_id);
+
     if (!sampler && sampling.samplers.count(seq_id) == 0) {
         return true;
     }
@@ -1733,6 +1784,18 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
         auto * buft = ggml_backend_dev_buffer_type(model.dev_output());
 
         sampler->iface->backend_init(sampler, buft, cparams.n_outputs_max_per_seq);
+
+        if (!spec_verify_probed && cparams.n_outputs_max_per_seq > 1 && llama_sampler_spec_verify_modes(sampler) != 0) {
+            spec_verify_n_nodes = llama_sampler_spec_verify_n_nodes(buft, cparams.n_outputs_max_per_seq);
+            spec_verify_probed  = true;
+
+            auto * output_dev_host_buft = ggml_backend_dev_host_buffer_type(model.dev_output());
+            if (spec_verify_n_nodes > 0) {
+                buf_spec_verify.reset(ggml_backend_buft_alloc_buffer(output_dev_host_buft ? output_dev_host_buft : ggml_backend_cpu_buffer_type(),
+                        3*n_seq_max()*sizeof(float)));
+                spec_verify_n_nodes = buf_spec_verify ? spec_verify_n_nodes : 0;
+            }
+        }
 
         sampling.samplers[seq_id] = sampler;
 
@@ -2553,6 +2616,14 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             copy_tensor_async_rows(res->t_sampled_logits, sampling.logits,     stride, n_outputs_prev, sched.get(), &sampling.logits_count);
             copy_tensor_async_rows(res->t_sampled_probs,  sampling.probs,      stride, n_outputs_prev, sched.get(), &sampling.probs_count);
             copy_tensor_async_rows(res->t_candidates,     sampling.candidates, stride, n_outputs_prev, sched.get(), &sampling.candidates_count);
+
+            for (const auto & [seq_id, t] : res->t_spec_verify) {
+                GGML_ASSERT(ggml_nelements(t) <= 3 && seq_id >= 0 && seq_id < (llama_seq_id) this->n_seq_max());
+                float * slot = (float *) ggml_backend_buffer_get_base(buf_spec_verify.get()) + 3*seq_id;
+
+                ggml_backend_tensor_get_async(ggml_backend_sched_get_tensor_backend(sched.get(), t), t, slot, 0, ggml_nbytes(t));
+                spec_verify.at(seq_id).result = slot;
+            }
         }
 
         n_outputs_prev += n_outputs;
@@ -2945,9 +3016,9 @@ uint32_t llama_context::graph_max_nodes() const {
         res += 16u*model.hparams.n_layer_all;
     }
 
-    // every sampler builds n_outputs_max_per_seq chains, see llm_graph_context::build_sampling
+    // every sampler builds n_outputs_max_per_seq chains, and the verify stages if the chain can verify, see llm_graph_context::build_sampling
     for (const auto & [seq_id, sampler] : sampling.samplers) {
-        res += llama_sampler_backend_n_nodes(sampler) * cparams.n_outputs_max_per_seq;
+        res += llama_sampler_backend_n_nodes(sampler) * cparams.n_outputs_max_per_seq + (llama_sampler_spec_verify_modes(sampler) != 0 ? spec_verify_n_nodes : 0);
     }
 
     if (cparams.training) {
@@ -3117,6 +3188,7 @@ llm_graph_params llama_context::graph_params(
         /*.h_nextn_src   =*/ supports_state_row() ? cparams.ctx_state_src->get_h_nextn_dev() : nullptr,
         /*.w_scales    =*/ &model.w_scales,
         /*.samplers    =*/ sampling.samplers,
+        /*.spec_verify =*/ spec_verify_n_nodes > 0 ? &spec_verify : nullptr,
         /*.n_outputs   =*/ n_outputs,
         /*.cb          =*/ graph_get_cb(),
         /*.res         =*/ res,
@@ -4823,6 +4895,14 @@ float * llama_get_embeddings_layer_inp(llama_context * ctx, uint32_t lid) {
 
 bool llama_set_sampler(llama_context * ctx, llama_seq_id seq_id, llama_sampler * smpl) {
     return ctx->set_sampler(seq_id, smpl);
+}
+
+bool llama_spec_verify_arm(llama_context * ctx, llama_seq_id seq_id, const llama_spec_verify_inputs * inp) {
+    return ctx->spec_verify_arm(seq_id, inp);
+}
+
+int32_t llama_spec_verify_result(llama_context * ctx, llama_seq_id seq_id, int32_t * out, int32_t n_out) {
+    return ctx->spec_verify_result(seq_id, out, n_out);
 }
 
 llama_token llama_get_sampled_token_ith(llama_context * ctx, int32_t i) {

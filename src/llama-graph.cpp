@@ -5,6 +5,7 @@
 #include "llama-moe-cache.h"
 #include "llama-batch.h"
 #include "llama-cparams.h"
+#include "llama-ext.h"
 #include "llama-sampler.h"
 
 #include "llama-kv-cache.h"
@@ -1583,6 +1584,42 @@ void llm_graph_input_sampling::set_input(const llama_ubatch * ubatch) {
             sampler->iface->backend_set_input(sampler);
         }
     }
+
+    for (const auto & [seq_id, inp] : spec_verify_inp) {
+        if (spec_verify_sel.at(seq_id) > 0) {
+            const auto & data = spec_verify->at(seq_id).inp;
+            GGML_ASSERT(ggml_nelements(inp) == (int64_t) data.size());
+            ggml_backend_tensor_set(inp, data.data(), 0, ggml_nbytes(inp));
+        }
+    }
+}
+
+// LLAMA_TOKEN_NULL for an embeddings batch
+static std::map<llama_seq_id, std::vector<llama_token>> llm_graph_output_tokens(const llama_ubatch & ubatch) {
+    std::map<llama_seq_id, std::vector<llama_token>> res;
+    for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+        if (ubatch.output[i]) {
+            res[ubatch.seq_id[i][0]].push_back(ubatch.token ? ubatch.token[i] : LLAMA_TOKEN_NULL);
+        }
+    }
+    return res;
+}
+
+// 1 + mode if the output rows of the sequence are one row then the draft of its armed step, else 0
+static int llm_graph_spec_verify_sel(
+        const std::map<llama_seq_id, llama_spec_verify_step> & spec_verify, llama_seq_id seq_id, const std::vector<llama_token> & tokens) {
+    const auto it = spec_verify.find(seq_id);
+    if (it == spec_verify.end() || tokens.size() != it->second.draft.size() + 1) {
+        return 0;
+    }
+
+    for (size_t i = 0; i < it->second.draft.size(); ++i) {
+        if (tokens[i + 1] != it->second.draft[i]) {
+            return 0;
+        }
+    }
+
+    return 1 + it->second.mode;
 }
 
 bool llm_graph_input_sampling::can_reuse(const llm_graph_params & params) {
@@ -1593,6 +1630,15 @@ bool llm_graph_input_sampling::can_reuse(const llm_graph_params & params) {
     for (const auto & [seq_id, sampler] : params.samplers) {
         if (samplers[seq_id] != sampler) {
             return false;
+        }
+    }
+
+    if (!spec_verify_sel.empty()) {
+        auto tokens = llm_graph_output_tokens(params.ubatch);
+        for (const auto & [seq_id, sel] : spec_verify_sel) {
+            if (llm_graph_spec_verify_sel(*params.spec_verify, seq_id, tokens[seq_id]) != sel) {
+                return false;
+            }
         }
     }
 
@@ -1634,6 +1680,7 @@ void llm_graph_result::reset() {
     t_sampled_probs.clear();
     t_sampled_logits.clear();
     t_candidates.clear();
+    t_spec_verify.clear();
     t_sampling_all.clear();
     t_moe_ids.clear();
 
@@ -1804,6 +1851,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     h_nextn_src      (params.h_nextn_src),
     w_scales         (params.w_scales),
     samplers         (params.samplers),
+    spec_verify      (params.spec_verify),
     cb_func          (params.cb),
     res              (params.res),
     ctx0             (res->get_ctx()),
@@ -4765,7 +4813,15 @@ void llm_graph_context::build_sampling() const {
     outs[0] = res->t_logits;
 
     auto inp_sampling = std::make_unique<llm_graph_input_sampling>(samplers);
+    auto * inp = inp_sampling.get();
     res->add_input(std::move(inp_sampling));
+
+    inp->spec_verify = spec_verify;
+
+    std::map<llama_seq_id, std::vector<llama_token>> spec_verify_tokens;
+    if (spec_verify) {
+        spec_verify_tokens = llm_graph_output_tokens(ubatch);
+    }
 
     std::map<llama_seq_id, std::vector<uint32_t>> sampling_rows;
     uint32_t n_rows = 0;
@@ -4800,6 +4856,10 @@ void llm_graph_context::build_sampling() const {
         const auto it = sampling_rows.find(seq_id);
         const auto & rows = it != sampling_rows.end() ? it->second : no_rows;
 
+        const int modes = spec_verify ? llama_sampler_spec_verify_modes(sampler) : 0;
+
+        std::vector<llama_sampler_data> chains(modes != 0 ? cparams.n_outputs_max_per_seq : 0);
+
         for (uint32_t i = 0; i < cparams.n_outputs_max_per_seq; ++i) {
             const bool     active = i < rows.size();
             const uint32_t row    = active ? rows[i] : 0;
@@ -4817,6 +4877,10 @@ void llm_graph_context::build_sampling() const {
 
             assert(sampler->iface->backend_apply);
             sampler->iface->backend_apply(sampler, ctx0, gf, &data);
+
+            if (modes != 0) {
+                chains[i] = data;
+            }
 
             if (data.sampled     != nullptr) { res->t_sampling_all.push_back(data.sampled);     }
             if (data.probs       != nullptr) { res->t_sampling_all.push_back(data.probs);       }
@@ -4853,6 +4917,41 @@ void llm_graph_context::build_sampling() const {
                 }
                 outs[1] = data.candidates;
                 ggml_build_forward_select(gf, outs.data(), outs.size(), i_out);
+            }
+        }
+
+        // the verify stages are in every graph so that it keeps its topology, only the stage of an armed step is computed
+        if (modes != 0) {
+            ggml_tensor * step_inp = ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, llama_sampler_spec_verify_n_inp(cparams.n_outputs_max_per_seq));
+            ggml_set_name(step_inp, "spec_verify_inp");
+            ggml_set_input(step_inp);
+
+            // index 1 + mode, see llm_graph_spec_verify_sel
+            std::array<ggml_tensor *, 3> stages = { res->t_logits, nullptr, nullptr };
+            int n_stages = 1;
+            for (const int32_t mode : { LLAMA_SPEC_VERIFY_MODE_MATCH, LLAMA_SPEC_VERIFY_MODE_REJECTION }) {
+                if (modes & (1 << mode)) {
+                    stages[n_stages] = llama_sampler_spec_verify_build(ctx0, chains, step_inp, mode, res->t_logits->ne[0]);
+                    res->t_sampling_all.push_back(stages[n_stages++]);
+                }
+            }
+
+            const int sel = llm_graph_spec_verify_sel(*spec_verify, seq_id, spec_verify_tokens[seq_id]);
+
+            inp->spec_verify_inp[seq_id] = step_inp;
+            inp->spec_verify_sel[seq_id] = sel;
+
+            ggml_tensor * result = ggml_build_forward_select(gf, stages.data(), n_stages, sel);
+
+            if (sel > 0) {
+                res->t_spec_verify[seq_id] = result;
+
+                for (const uint32_t row : rows) {
+                    res->t_sampled_logits[row] = nullptr;
+                    res->t_sampled_probs[row]  = nullptr;
+                    res->t_sampled[row]        = nullptr;
+                    res->t_candidates[row]     = nullptr;
+                }
             }
         }
     }

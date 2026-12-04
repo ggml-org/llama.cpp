@@ -4,6 +4,8 @@
 #include "arg.h"
 #include "log.h"
 
+#include "../src/llama-ext.h"
+
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -163,6 +165,128 @@ static int test_speculative_rejection_sampling(common_params & params, int n_tri
     return 0;
 }
 
+// seq 0 is verified on the backend and seq 1 on the host, on the same rows and from the same sampler state
+static int test_backend_parity(common_params params, int top_k, int n_trials) {
+    params.sampling.backend_sampling = true;
+    params.n_parallel                = 2;
+    params.kv_unified                = true;
+    params.n_outputs_max_per_seq     = 4; // the last sampled token and the 3 draft tokens
+    params.cpuparams.n_threads       = 1;
+    params.cpuparams_batch.n_threads = 1;
+
+    auto llama_init = common_init_from_params(params);
+    auto * model = llama_init->model();
+    auto * ctx   = llama_init->context();
+    if (!model || !ctx) {
+        LOG_ERR("failed to initialize the model and context\n");
+        return 1;
+    }
+
+    common_params_sampling sampling;
+    sampling.seed             = 18;
+    sampling.samplers         = { COMMON_SAMPLER_TYPE_TOP_K, COMMON_SAMPLER_TYPE_TEMPERATURE };
+    sampling.top_k            = top_k;
+    sampling.temp             = 1.0f;
+    sampling.backend_sampling = true;
+
+    common_sampler_ptr smpl_dev(common_sampler_init(model, sampling));
+    llama_set_sampler(ctx, 0, common_sampler_get(smpl_dev.get()));
+
+    const llama_tokens prompt = { 1, 2, 3, 1, 2 };
+
+    common_batch batch = common_batch_get_one(ctx, prompt);
+    if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+        LOG_ERR("failed to decode the test prompt\n");
+        return 1;
+    }
+
+    llama_memory_t mem = llama_get_memory(ctx);
+    llama_memory_seq_cp(mem, 0, 1, -1, -1);
+    common_sampler_ptr smpl_host(common_sampler_clone(smpl_dev.get()));
+    llama_set_sampler(ctx, 1, common_sampler_get(smpl_host.get()));
+
+    const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
+    const int n_q     = n_vocab < LLAMA_SPEC_VERIFY_N_Q_MAX ? n_vocab : LLAMA_SPEC_VERIFY_N_Q_MAX;
+
+    std::mt19937 rng(18);
+    std::uniform_real_distribution<float> uni(0.0f, 1.0f);
+
+    int n_diff = 0;
+    for (int trial = 0; trial < n_trials; ++trial) {
+        // each draft token has its own random q over the first n_q ids
+        llama_tokens draft;
+        std::vector<std::vector<llama_token_data>> draft_q(3, std::vector<llama_token_data>(n_q));
+        for (auto & q : draft_q) {
+            float q_sum = 0.0f;
+            for (int i = 0; i < n_q; ++i) {
+                q[i] = { i, 0.0f, uni(rng) };
+                q_sum += q[i].p;
+            }
+            for (auto & e : q) {
+                e.p /= q_sum;
+            }
+            draft.push_back(rng() % n_q);
+        }
+
+        llama_memory_seq_rm(mem, 0, prompt.size() - 1, -1);
+        llama_memory_seq_rm(mem, 1, prompt.size() - 1, -1);
+
+        // the last prompt token and the draft, for each sequence
+        common_batch batch_verify(ctx);
+        std::vector<int> idxs[2];
+        for (llama_seq_id s = 0; s < 2; ++s) {
+            idxs[s].push_back(batch_verify.add(prompt.back(), prompt.size() - 1, s, true));
+            for (size_t i = 0; i < draft.size(); ++i) {
+                idxs[s].push_back(batch_verify.add(draft[i], prompt.size() + i, s, true));
+            }
+        }
+
+        if (!common_sampler_verify_arm(smpl_dev.get(), ctx, 0, draft, &draft_q)) {
+            // a GPU backend may refuse both modes (e.g. an op of the verify stages is missing), the check is then skipped
+            bool has_gpu = false;
+            for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+                const auto type = ggml_backend_dev_type(ggml_backend_dev_get(i));
+                has_gpu = has_gpu || type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU;
+            }
+            if (!has_gpu || common_sampler_verify_arm(smpl_dev.get(), ctx, 0, draft, nullptr)) {
+                LOG_ERR("the backend refused to verify the draft by rejection sampling\n");
+                return 1;
+            }
+            LOG("the backend refused both modes, backend parity skipped\n");
+            return 0;
+        }
+
+        if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch_verify.get()) != 0) {
+            LOG_ERR("failed to decode the draft\n");
+            return 1;
+        }
+
+        // the rows of a step verified on the backend are not copied
+        if (llama_get_sampled_token_ith(ctx, idxs[0][0]) != LLAMA_TOKEN_NULL) {
+            LOG_ERR("the draft was not verified on the backend\n");
+            return 1;
+        }
+
+        const auto res_dev  = common_sampler_sample_and_accept_n_rejection(smpl_dev.get(),  ctx, idxs[0], draft, draft_q, false);
+        const auto res_host = common_sampler_sample_and_accept_n_rejection(smpl_host.get(), ctx, idxs[1], draft, draft_q, false);
+        // the samplers stay in step while the results match, so a wrong draw count also makes later trials differ
+        if (res_dev != res_host) {
+            n_diff++;
+            common_sampler_copy(smpl_dev.get(), smpl_host.get());
+        }
+    }
+
+    LOG("\nbackend vs host verifier, top_k = %d: %d of %d results differ\n", top_k, n_diff, n_trials);
+
+    // float rounding can rarely move a residual draw, a wrong verifier changes far more results
+    if (100*n_diff > n_trials) {
+        LOG_ERR("the backend verifier differs from the host verifier in more than 1%% of the trials\n");
+        return 1;
+    }
+
+    return 0;
+}
+
 struct parsed_args {
     int n_trials;
     std::vector<char *> argv;
@@ -217,7 +341,10 @@ int main(int argc, char ** argv) {
 
     llama_backend_init();
 
-    const int result = test_speculative_rejection_sampling(params, parsed->n_trials);
+    int result = test_speculative_rejection_sampling(params, parsed->n_trials);
+    for (const int top_k : { 0, 40 }) {
+        result = result || test_backend_parity(params, top_k, 200);
+    }
     if (result == 0) {
         LOG("\nAll tests passed.\n");
     } else {
