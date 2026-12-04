@@ -2260,8 +2260,8 @@ static bool make_mmproj_g4(projector_type proj, mmproj_writer & w, test_model & 
                 }
                 tm.audio  = true;
                 tm.stream = true;
-                // the first stage has one row per sample, Vulkan rms_norm dispatches one workgroup per row (max 65535 on some GPUs)
-                tm.audio_seconds = {1.0f, 2.5f};
+                // the first stage has one row per 4 samples, Vulkan rms_norm dispatches one workgroup per row (max 65535 on some GPUs)
+                tm.audio_seconds = {1.0f, 10.0f};
             } break;
         case PROJECTOR_TYPE_MUSE_SPARK_AUDIO:
             {
@@ -3084,6 +3084,8 @@ static bool make_mmproj_g5(projector_type proj, mmproj_writer & w, test_model & 
                     }
                     return true;
                 };
+                // Vulkan F16 matmuls give NMSE 1.3e-4
+                tm.nmse_max = 5e-4;
             } break;
         case PROJECTOR_TYPE_KOKORO:
             {
