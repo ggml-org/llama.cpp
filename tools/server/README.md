@@ -1558,13 +1558,15 @@ The response contains a `timings` object, for example:
     "prompt_ms": 30.958,
     "prompt_per_token_ms": 30.958,
     "prompt_per_second": 32.301828283480845,
-    "predicted_n": 35, // number of predicted tokens
+    "predicted_n": 35, // number of predicted tokens, including the first
     "predicted_ms": 661.064,
-    "predicted_per_token_ms": 18.887542857142858,
-    "predicted_per_second": 52.94494935437416
+    "predicted_per_token_ms": 19.443058823529412, // predicted_ms / (predicted_n - 1)
+    "predicted_per_second": 51.43223651567776     // 1000 * (predicted_n - 1) / predicted_ms
   }
 }
 ```
+
+`predicted_per_token_ms` divides by `predicted_n - 1`. The first generated token comes from the prompt batch, so it is not a decode step. With one generated token the per-token generation fields are 0. Reading these fields as time to first token and time between tokens is covered in [Measuring TTFT and TBT](../../docs/measuring-ttft-tbt.md).
 
 This provides information on the performance of the server. It also allows calculating the current context usage.
 
