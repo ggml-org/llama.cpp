@@ -28,6 +28,8 @@
 // non-flash attention scores its 24 query heads. common.softmax_mask_rows_f32 (engine#3549) takes exactly two
 // inputs and sends a third to the CPU by design, so it never competes with this one. The arithmetic is
 // ggml-cpu's: max = max(max(w), sink[head]), sum = sum(exp(w - max)) + exp(sink[head] - max).
+// Note: in Inkling-2-Mini's graph the sink input is a zero fill (src/models/inkling2.cpp, ggml_fill(..., 0.0f)), so
+// there the sink term only ever contributes exp(0 - max); the sink arithmetic is not otherwise load-bearing for Inkling.
 namespace ggml::hrx {
 
 namespace {

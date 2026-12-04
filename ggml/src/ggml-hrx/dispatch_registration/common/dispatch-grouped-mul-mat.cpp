@@ -117,8 +117,11 @@ static bool match_grouped_mul_mat_dispatch(const DispatchMatchContext & context,
     if (weight->nb[2] % sizeof(uint16_t) != 0 || weight_group_stride < k) {
         return decline("weight-group-stride", weight);
     }
-    // the flat view the kernel reads is bounded by the largest element index + 1, and must stay inside the tensor
-    const int64_t weight_span = (g / group_divisor - 1) * weight_group_stride + (n - 1) * weight_row_stride + k;
+    // the flat view the kernel reads is bounded by the largest element index + 1, and must stay inside the tensor.
+    // g already counts WEIGHT groups (weight->ne[2]); the largest one read is g - 1 (= gi / group_divisor - 1, which is
+    // what the .loom kernel's own span uses). Dividing g by group_divisor again understated the bound by
+    // (g - g / group_divisor) groups: 6 x 128 f16 on Inkling's KV view (review of fork #550).
+    const int64_t weight_span = (g - 1) * weight_group_stride + (n - 1) * weight_row_stride + k;
     if (weight_span < 1 || weight_span > (int64_t{ 1 } << 30) ||
         static_cast<size_t>(weight_span) * sizeof(uint16_t) > weight->byte_count) {
         return decline("weight-span", weight);
