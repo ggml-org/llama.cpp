@@ -232,6 +232,9 @@ bool ggml_openvino_shape_from_mask_enabled();
 // Manual GQA attention instead of SDPA (GGML_OPENVINO_MANUAL_GQA_ATTN, on GPU by default)
 bool ggml_openvino_manual_gqa_enabled();
 
+// Bind the stateless GPU KV cache in the 4-D in-place layout (see GgmlOvDecoder::is_kvcache_4d)
+bool ggml_openvino_kv_4d_enabled();
+
 // GDN q pre-scale for eligible graphs on the NPU static path. On by default;
 // GGML_OPENVINO_GDN_Q_SCALE=0 (or a negative or non-numeric value) turns it off.
 bool ggml_openvino_gdn_prescale_enabled();
@@ -256,6 +259,13 @@ bool ggml_openvino_npu_is_4000();
 // Snapshot (MTP) graphs still use the op.
 bool ggml_openvino_gdn_decompose_enabled();
 
+// Translate the MoE block of a model (router, experts, expert sum) into the batched form of the NPUW MoE support:
+// every expert is computed (Tile + batched MatMul) and weighted by scattered router scores, and NPUW runs only the
+// routed experts. The NPU has no GatherMatmul.
+// On for the NPU, and with GGML_OPENVINO_FORCE_STATIC on the CPU or the GPU, which then computes every expert: that
+// mode reproduces the NPU path to check the translation.
+bool ggml_openvino_moe_tiled_enabled();
+
 // Tokens per chunk of the decomposed GATED_DELTA_NET: GGML_OPENVINO_GDN_DECOMPOSE_CHUNK,
 // a power of 2 in [2, 128], default 16.
 int ggml_openvino_gdn_decompose_chunk();
@@ -264,13 +274,11 @@ int ggml_openvino_gdn_decompose_chunk();
 size_t ggml_openvino_max_alloc_size(const std::string & device);
 
 // Host weight-buffer release (GGML_OPENVINO_RELEASE_WEIGHTS, GPU only).
-// register: record a host weight buffer (idempotent per data pointer).
-// release:  madvise(MADV_DONTNEED) all registered buffers, dropping their RSS.
-// released: true once release has run (used to fail-fast on post-release recompile).
-void ggml_openvino_register_weight_buffer(void * data, size_t size);
+// release: madvise(MADV_DONTNEED) the buffers whose weights all came from the model file, dropping their RSS.
+// restore: write the released buffers again from the model file; false (logged) if the file cannot be read.
 void ggml_openvino_unregister_weight_buffer(const void * data);
 void ggml_openvino_release_weight_buffers();
-bool ggml_openvino_weight_buffers_released();
+bool ggml_openvino_restore_weight_buffers();
 
 // Get requantization type for a tensor type (returns nullopt if no requant needed)
 std::optional<ExtraQuantType> ggml_openvino_get_requant_type(const ggml_tensor * tensor, bool no_requant = false);

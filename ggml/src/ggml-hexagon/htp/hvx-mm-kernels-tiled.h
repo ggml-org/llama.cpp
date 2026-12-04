@@ -265,18 +265,6 @@ static void quantize_row_f32_q8_1_s16_tiled(float * restrict x, uint8_t * restri
     }
 }
 
-static inline HVX_Vector hvx_vec_reduce_abs_max_half_f16(HVX_Vector v) {
-    HVX_Vector m = hvx_vec_abs_f16(v);
-    m = Q6_Vhf_vmax_VhfVhf(m, Q6_V_vror_VR(m, 2));
-    m = Q6_Vhf_vmax_VhfVhf(m, Q6_V_vror_VR(m, 4));
-    m = Q6_Vhf_vmax_VhfVhf(m, Q6_V_vror_VR(m, 8));
-    m = Q6_Vhf_vmax_VhfVhf(m, Q6_V_vror_VR(m, 16));
-    m = Q6_Vhf_vmax_VhfVhf(m, Q6_V_vror_VR(m, 32));
-    HVX_Vector m_lo = hvx_vec_repl_f16(m);
-    HVX_Vector m_hi = hvx_vec_repl_f16(Q6_V_vror_VR(m, 64));
-    return Q6_V_vmux_QVV(Q6_Q_vsetq_R(64), m_lo, m_hi);
-}
-
 __attribute__((always_inline))
 static inline void quantize_block_f16_q8_1_tiled_impl(const __fp16 * restrict x, uint8_t * restrict y_block, const bool sums16,
                                                       const __fp16 * restrict x_sb) {
@@ -581,41 +569,6 @@ static void quantize_row_f16_f16_tiled(const __fp16 * restrict x, uint8_t * rest
 
 // Dot kernels & helpers that consume tiled activations
 
-static inline HVX_Vector hvx_vec_mul_f16_f16_to_f32_lower32(HVX_Vector v1, HVX_Vector v2) {
-#if __HVX_ARCH__ >= 79
-    HVX_VectorPair p = Q6_Wsf_vmpy_VhfVhf(v1, v2);
-    return Q6_V_lo_W(Q6_W_vshuff_VVR(Q6_V_hi_W(p), Q6_V_lo_W(p), -4));
-#else
-    HVX_VectorPair p = Q6_Wqf32_vmpy_VhfVhf(v1, v2);
-    HVX_Vector hi = Q6_Vsf_equals_Vqf32(Q6_V_hi_W(p));
-    HVX_Vector lo = Q6_Vsf_equals_Vqf32(Q6_V_lo_W(p));
-    return Q6_V_lo_W(Q6_W_vshuff_VVR(hi, lo, -4));
-#endif
-}
-
-// both halves of hvx_vec_mul_f16_f16_to_f32_lower32: lo = products of lanes 0..31, hi = lanes 32..63
-static inline HVX_VectorPair hvx_vec_mul_f16_f16_to_f32_pair(HVX_Vector v1, HVX_Vector v2) {
-#if __HVX_ARCH__ >= 79
-    HVX_VectorPair p = Q6_Wsf_vmpy_VhfVhf(v1, v2);
-    return Q6_W_vshuff_VVR(Q6_V_hi_W(p), Q6_V_lo_W(p), -4);
-#else
-    HVX_VectorPair p = Q6_Wqf32_vmpy_VhfVhf(v1, v2);
-    HVX_Vector hi = Q6_Vsf_equals_Vqf32(Q6_V_hi_W(p));
-    HVX_Vector lo = Q6_Vsf_equals_Vqf32(Q6_V_lo_W(p));
-    return Q6_W_vshuff_VVR(hi, lo, -4);
-#endif
-}
-
-static inline HVX_Vector unpack_q1_0_group(
-    HVX_Vector v_plane,
-    int g,
-    HVX_Vector v_neg_one,
-    HVX_Vector v_pos_one
-) {
-    HVX_VectorPred q = Q6_Q_vand_VR(v_plane, 0x01010101u << g);
-    return Q6_V_vmux_QVV(q, v_pos_one, v_neg_one);
-}
-
 static inline HVX_Vector accum_q1_0_32x1(
     HVX_Vector v_plane,
     const HVX_Vector * restrict v_act,
@@ -785,12 +738,6 @@ static inline HVX_VectorPair accum_q8_0_32x2(
     return Q6_W_vcombine_VV(v_sum1, v_sum0);
 }
 
-// Q5_K: OR 0x10 into every lane of v whose flag j is set in the plane (see HTP_TENSOR_TILE_SIZE_Q5_K)
-static inline HVX_Vector hvx_q5k_or_hibit(HVX_Vector v, HVX_Vector v_plane, int j) {
-    HVX_VectorPred q = Q6_Q_vand_VR(v_plane, 0x01010101u << j);
-    return Q6_V_vandor_VQR(v, q, 0x10101010);
-}
-
 static inline HVX_Vector accum_5bit_32x1(
     const HVX_Vector * restrict vptr,
     const HVX_Vector * restrict v_act
@@ -838,12 +785,6 @@ static inline HVX_VectorPair accum_5bit_32x2(
     return Q6_W_vcombine_VV(v_sum1, v_sum0);
 }
 
-// OR 0xF0 into every lane of v whose flag j is set in the plane, i.e. 4-bit value | 0xF0 = q - 16 where the 5th bit is clear (Q5_0)
-static inline HVX_Vector hvx_q5_0_or_neg(HVX_Vector v, HVX_Vector v_plane, int j) {
-    HVX_VectorPred q = Q6_Q_vand_VR(v_plane, 0x01010101u << j);
-    return Q6_V_vandor_VQR(v, q, 0xF0F0F0F0);
-}
-
 static inline HVX_Vector accum_q5_0_32x1(
     const HVX_Vector * restrict vptr,
     const HVX_Vector * restrict v_act
@@ -889,14 +830,6 @@ static inline HVX_VectorPair accum_q5_0_32x2(
     }
 
     return Q6_W_vcombine_VV(v_sum1, v_sum0);
-}
-
-// Q6_K weights are stored unsigned (0..63), see HTP_TENSOR_TILE_SIZE_Q6_K. Unpack k-group g of a tile to signed bytes (q - 32)
-static inline HVX_Vector unpack_q6_k_group(const HVX_Vector * restrict vptr, int g, HVX_Vector mask_0f, HVX_Vector mask_03, HVX_Vector i32) {
-    HVX_Vector v_lo = (g & 1) ? Q6_Vub_vlsr_VubR(vptr[g >> 1], 4) : Q6_V_vand_VV(vptr[g >> 1], mask_0f);
-    HVX_Vector v_hi = (g & 3) ? Q6_Vub_vlsr_VubR(vptr[4 + (g >> 2)], 2 * (g & 3)) : vptr[4 + (g >> 2)];
-    HVX_Vector v_q  = Q6_V_vor_VV(v_lo, Q6_Vw_vasl_VwR(Q6_V_vand_VV(v_hi, mask_03), 4));
-    return Q6_Vb_vsub_VbVb(v_q, i32);
 }
 
 // k 0..15 and k 16..31 of a Q6_K tile have different scales: lo half of the pair sums k 0..15, hi half sums k 16..31
@@ -956,24 +889,6 @@ static inline HVX_Vector scale_q6_k_32x1(HVX_VectorPair v_sums, HVX_Vector v_sca
     HVX_Vector v_lo = hvx_vec_mul_f32_f32(Q6_Vsf_equals_Vw(Q6_V_lo_W(v_sums)), Q6_V_lo_W(v_scale));
     HVX_Vector v_hi = hvx_vec_mul_f32_f32(Q6_Vsf_equals_Vw(Q6_V_hi_W(v_sums)), Q6_V_hi_W(v_scale));
     return hvx_vec_add_f32_f32(v_lo, v_hi);
-}
-
-// Q3_K / Q2_K: low 2 bits of k-group g, see HTP_TENSOR_TILE_SIZE_Q3_K
-static inline HVX_Vector unpack_q3_k_low2(const HVX_Vector * restrict vptr, int g, HVX_Vector mask_03) {
-    HVX_Vector v = vptr[g >> 2];
-    if ((g & 3) == 3) {
-        return Q6_Vub_vlsr_VubR(v, 6);
-    }
-    if (g & 3) {
-        v = Q6_Vub_vlsr_VubR(v, 2 * (g & 3));
-    }
-    return Q6_V_vand_VV(v, mask_03);
-}
-
-// Q3_K k-group g as signed bytes: low2 | 0xFC (= low2 - 4) where bit g of vector 2 is set
-static inline HVX_Vector unpack_q3_k_group(const HVX_Vector * restrict vptr, int g, HVX_Vector mask_03) {
-    HVX_VectorPred q_neg = Q6_Q_vand_VR(vptr[2], 0x01010101u << g);
-    return Q6_V_vandor_VQR(unpack_q3_k_low2(vptr, g, mask_03), q_neg, 0xFCFCFCFC);
 }
 
 // same half split as accum_q6_k_32x1
@@ -1117,33 +1032,6 @@ static inline void accum_q2_0_32x2(
     *v_sum1 = Q6_Vw_vadd_VwVw(v_sum1_lo, v_sum1_hi);
 }
 
-// Q2_K: fp16 d (*v_d) and -dmin (*v_m) of the 32 rows of a super-block (8 tiles, VTCM stride 384), each in both vector halves
-static inline void q2_k_load_dmin(const uint8_t * restrict sb, HVX_Vector * restrict v_d, HVX_Vector * restrict v_m) {
-    HVX_Vector v_dd = Q6_V_vzero();  // lanes 0..31: d, lanes 32..63: -dmin
-
-    #pragma unroll
-    for (int j = 0; j < 8; j++) {
-        HVX_Vector v = hvx_vmem(sb + j * 384 + 256);  // the slice is at bytes 64..79
-        v_dd = Q6_V_vmux_QVV(Q6_Q_vsetq_R(16 * j), v_dd, Q6_V_vror_VR(v, (64 - 16 * j) & 127));
-    }
-
-    HVX_VectorPred q_lo = Q6_Q_vsetq_R(64);
-    HVX_Vector     v_r  = Q6_V_vror_VR(v_dd, 64);
-    *v_d = Q6_V_vmux_QVV(q_lo, v_dd, v_r);
-    *v_m = Q6_V_vmux_QVV(q_lo, v_r, v_dd);
-}
-
-// Q2_K: fp16 D = d * scale and M = -dmin * min of a tile from its scale bytes, in the lanes of the Q6_K scales
-static inline void q2_k_unpack_scales(const uint8_t * restrict tile, HVX_Vector v_d, HVX_Vector v_m,
-                                      HVX_Vector * restrict v_D, HVX_Vector * restrict v_M) {
-    HVX_Vector v_sc = hvx_vmem(tile + 256);
-    HVX_Vector v_l  = Q6_V_lo_W(Q6_Wuh_vunpack_Vub(Q6_V_vand_VV(v_sc, Q6_Vb_vsplat_R(0x0F))));
-    HVX_Vector v_mn = Q6_V_lo_W(Q6_Wuh_vunpack_Vub(Q6_Vub_vlsr_VubR(v_sc, 4)));
-    // qf32 product: rounds like GGML_FP32_TO_FP16(d * scale) (qf16 is off by 1 ulp for many values on v73)
-    *v_D = Q6_Vhf_equals_Wqf32(Q6_Wqf32_vmpy_VhfVhf(Q6_Vhf_equals_Vh(v_l), v_d));
-    *v_M = Q6_Vhf_equals_Wqf32(Q6_Wqf32_vmpy_VhfVhf(Q6_Vhf_equals_Vh(v_mn), v_m));
-}
-
 // Q2_K scale and min nibbles of a tile as halfword pairs: word r = sub-block 1 << 16 | sub-block 0 of row r
 static inline void q2_k_scale_pairs(const uint8_t * restrict tile, HVX_Vector * restrict v_sc2, HVX_Vector * restrict v_mn2) {
     HVX_Vector v_h = Q6_Vh_vshuff_Vh(Q6_V_lo_W(Q6_Wuh_vunpack_Vub(hvx_vmem(tile + 256))));
@@ -1211,6 +1099,40 @@ static __attribute__((noinline)) void hvx_tiled_store_row_f16_f16(void * restric
     const HVX_Vector min_f16 = hvx_vec_splat_f32(-65504.0f);
     v_sum = Q6_Vsf_vmax_VsfVsf(min_f16, Q6_Vsf_vmin_VsfVsf(max_f16, v_sum));
     hvx_vec_store_u(s, valid_rows * sizeof(__fp16), hvx_vec_f32_to_f16(v_sum, Q6_V_vzero()));
+}
+
+static __attribute__((noinline)) void hvx_tiled_store_row_f32_scale(void * restrict s, uint32_t valid_rows, HVX_Vector v_sum, const void * restrict sz) {
+    v_sum = hvx_vec_mul_f32_f32_ieee(v_sum, hvx_vmemu(sz));
+    hvx_vec_store_u(s, valid_rows * sizeof(float), v_sum);
+}
+
+static __attribute__((noinline)) void hvx_tiled_store_row_f16_scale(void * restrict s, uint32_t valid_rows, HVX_Vector v_sum, const void * restrict sz) {
+    v_sum = hvx_vec_mul_f32_f32_ieee(v_sum, hvx_vmemu(sz));
+    const HVX_Vector max_f16 = hvx_vec_splat_f32(65504.0f);
+    const HVX_Vector min_f16 = hvx_vec_splat_f32(-65504.0f);
+    v_sum = Q6_Vsf_vmax_VsfVsf(min_f16, Q6_Vsf_vmin_VsfVsf(max_f16, v_sum));
+    hvx_vec_store_u(s, valid_rows * sizeof(__fp16), hvx_vec_f32_to_f16(v_sum, Q6_V_vzero()));
+}
+
+static __attribute__((noinline)) void hvx_tiled_store_row_f32_scale_scalar(void * restrict s, uint32_t valid_rows, HVX_Vector v_sum, const void * restrict sz) {
+    v_sum = hvx_vec_mul_f32_f32_ieee(v_sum, hvx_vec_repl4(hvx_vmemu(sz)));
+    hvx_vec_store_u(s, valid_rows * sizeof(float), v_sum);
+}
+
+static __attribute__((noinline)) void hvx_tiled_store_row_f16_scale_scalar(void * restrict s, uint32_t valid_rows, HVX_Vector v_sum, const void * restrict sz) {
+    v_sum = hvx_vec_mul_f32_f32_ieee(v_sum, hvx_vec_repl4(hvx_vmemu(sz)));
+    const HVX_Vector max_f16 = hvx_vec_splat_f32(65504.0f);
+    const HVX_Vector min_f16 = hvx_vec_splat_f32(-65504.0f);
+    v_sum = Q6_Vsf_vmax_VsfVsf(min_f16, Q6_Vsf_vmin_VsfVsf(max_f16, v_sum));
+    hvx_vec_store_u(s, valid_rows * sizeof(__fp16), hvx_vec_f32_to_f16(v_sum, Q6_V_vzero()));
+}
+
+static inline hvx_tiled_store_row_fn_t resolve_hvx_tiled_store_row_scaled_fn(uint32_t dst_elem_size, bool scalar_scale) {
+    const bool dst_f16 = (dst_elem_size == sizeof(__fp16));
+    if (dst_f16) {
+        return scalar_scale ? hvx_tiled_store_row_f16_scale_scalar : hvx_tiled_store_row_f16_scale;
+    }
+    return scalar_scale ? hvx_tiled_store_row_f32_scale_scalar : hvx_tiled_store_row_f32_scale;
 }
 
 static inline hvx_tiled_store_row_fn_t resolve_hvx_tiled_store_row_fn(uint32_t dst_elem_size, bool has_bias, uint32_t bias_elem_size) {
@@ -1958,108 +1880,6 @@ static void tiled_vec_dot_iq4nl_32x2(const uint32_t n, void * restrict s0, void 
     store_row(s1, valid_rows, v_sum_float_c1, sz1);
 }
 
-#define IQ2XXS_GROUPS          4           // 8-element grid entries per tile row
-#define IQ2XXS_TILES_PER_SB    8           // 256 / 32
-#define IQ2XXS_CODE_SHIFT      1           // log2(2 B per grid code)
-#define IQ2XXS_WORD_BYTES      4
-#define IQ2XXS_IDX_BITS        8
-#define IQ2XXS_IDX_MASK        0xFF
-#define IQ2XXS_SIGN_BITS       7
-#define IQ2XXS_SIGN_MASK       0x7F
-#define IQ2XXS_PARITY_SHIFT    7
-#define IQ2XXS_SCALE_SHIFT     28
-#define IQ2XXS_D_SLICE_OFF     256         // 4 fp16 d of the tile, after the 32 rows x 8 B
-#define IQ2XXS_D_SCALE         0.125f      // db = d * (2 * scale + 1) / 8
-#define IQ2XXS_D_SLICE_BYTES   8
-#define IQ2XXS_SIGN_PRED_LO    0x08040201  // sign bit of bytes 0..3 of an 8-element group
-#define IQ2XXS_SIGN_PRED_HI    0x80402010  // sign bit of bytes 4..7
-#define IQ2XXS_IDX_LO_MASK     0x1FE       // index byte << 1, halfword 0 of a lane
-#define IQ2XXS_IDX_HI_MASK     0x1FE0000   // index byte << 1, halfword 1 of a lane
-#define IQ2XXS_NIB_LO_MASK     0x00000F0F  // nibbles of the code bytes, lane bytes 0..1
-#define IQ2XXS_NIB_HI_MASK     0x0F0F0000  // nibbles of the code bytes, lane bytes 2..3
-
-static inline HVX_Vector * iq2xxs_tile_scratch(const uint8_t * tile) {
-    return (HVX_Vector *) (tile + htp_tensor_get_tile_padded_size(HTP_TYPE_IQ2_XXS) - HTP_TENSOR_TILE_SCRATCH_IQ2_XXS);
-}
-
-// IQ2_XXS: start the 2 halfword grid-code gathers of a tile into its scratch, returns the sign/scale words
-static inline HVX_Vector iq2xxs_gather_issue(const uint8_t * restrict tile) {
-    HVX_Vector * restrict v_scr = iq2xxs_tile_scratch(tile);
-    const uint8_t * grid = iq2xxs_vtcm_lut + HTP_IQ2XXS_NIBBLE_BYTES;
-
-    // lo: 4 grid indices per row, hi: 4 sign indices + scale per row
-    HVX_VectorPair p     = Q6_W_vdeal_VVR(hvx_vmem(tile + VLEN), hvx_vmem(tile), -IQ2XXS_WORD_BYTES);
-    HVX_Vector     v_idx = Q6_V_lo_W(p);
-
-    // one halfword gather per 2 groups: lane i gets the codes of groups 2h and 2h+1 in halfwords 0 and 1
-    HVX_Vector v_off0 = Q6_V_vor_VV(Q6_V_vand_VV(Q6_Vw_vasl_VwR(v_idx, IQ2XXS_CODE_SHIFT), Q6_V_vsplat_R(IQ2XXS_IDX_LO_MASK)),
-                                    Q6_V_vand_VV(Q6_Vw_vasl_VwR(v_idx, IQ2XXS_CODE_SHIFT + IQ2XXS_IDX_BITS), Q6_V_vsplat_R(IQ2XXS_IDX_HI_MASK)));
-    HVX_Vector v_off1 = Q6_V_vor_VV(Q6_V_vand_VV(Q6_Vuw_vlsr_VuwR(v_idx, 2 * IQ2XXS_IDX_BITS - IQ2XXS_CODE_SHIFT), Q6_V_vsplat_R(IQ2XXS_IDX_LO_MASK)),
-                                    Q6_V_vand_VV(Q6_Vuw_vlsr_VuwR(v_idx, IQ2XXS_IDX_BITS - IQ2XXS_CODE_SHIFT), Q6_V_vsplat_R(IQ2XXS_IDX_HI_MASK)));
-    Q6_vgather_ARMVh(&v_scr[0], (size_t) grid, HTP_IQ2XXS_GRID_BYTES - 1, v_off0);
-    Q6_vgather_ARMVh(&v_scr[1], (size_t) grid, HTP_IQ2XXS_GRID_BYTES - 1, v_off1);
-
-    return Q6_V_hi_W(p);
-}
-
-// IQ2_XXS: wait for the gathers of iq2xxs_gather_issue and read the grid codes
-static inline void iq2xxs_gather_wait(const uint8_t * restrict tile, HVX_Vector * restrict v_c) {
-    HVX_Vector * restrict v_scr = iq2xxs_tile_scratch(tile);
-    hvx_gather_sync(&v_scr[1]);
-    v_c[0] = v_scr[0];
-    v_c[1] = v_scr[1];
-}
-
-// IQ2_XXS: 8 int8 weight words (k = 4g..4g+3 per row lane) and the odd group scale (2 * scale + 1) of a 32x32 tile
-static inline void iq2xxs_decode_expand(const HVX_Vector * restrict v_c, HVX_Vector v_sgn, HVX_Vector * restrict v_w, HVX_Vector * restrict v_ls) {
-    const HVX_Vector v_zero     = Q6_V_vzero();
-    const HVX_Vector v_one      = Q6_V_vsplat_R(1);
-    const HVX_Vector v_sgn_mask = Q6_V_vsplat_R(IQ2XXS_SIGN_MASK);
-    const HVX_Vector v_nib_lut  = hvx_vmem(iq2xxs_vtcm_lut);
-
-    #pragma unroll
-    for (int l = 0; l < IQ2XXS_GROUPS; l++) {
-        // 7 stored sign bits + even-parity bit
-        HVX_Vector v_s7 = Q6_V_vand_VV(Q6_Vuw_vlsr_VuwR(v_sgn, IQ2XXS_SIGN_BITS * l), v_sgn_mask);
-        HVX_Vector v_t  = Q6_Vh_vpopcount_Vh(v_s7);
-        HVX_Vector v_s   = Q6_V_vor_VV(v_s7, Q6_Vw_vasl_VwR(Q6_V_vand_VV(v_t, v_one), IQ2XXS_PARITY_SHIFT));
-        HVX_Vector v_s16 = Q6_V_vor_VV(v_s, Q6_Vw_vasl_VwR(v_s, 8));
-        HVX_Vector v_rep = Q6_V_vor_VV(v_s16, Q6_Vw_vasl_VwR(v_s16, 16));
-        HVX_VectorPred q_lo = Q6_Q_vand_VR(v_rep, IQ2XXS_SIGN_PRED_LO);
-        HVX_VectorPred q_hi = Q6_Q_vand_VR(v_rep, IQ2XXS_SIGN_PRED_HI);
-
-        HVX_Vector v_c2 = v_c[l >> 1];
-        // code halfword duplicated in both halves of each lane
-        HVX_Vector v_d = (l & 1) ? Q6_Vh_vshuffo_VhVh(v_c2, v_c2) : Q6_Vh_vshuffe_VhVh(v_c2, v_c2);
-        // lane bytes: nibbles 0, 2, 1, 3 of the code, so vlut16 returns elements 0..3 / 4..7 as words
-        HVX_Vector v_n = Q6_V_vor_VV(Q6_V_vand_VV(v_d, Q6_V_vsplat_R(IQ2XXS_NIB_LO_MASK)),
-                                     Q6_V_vand_VV(Q6_Vuw_vlsr_VuwR(v_d, 4), Q6_V_vsplat_R(IQ2XXS_NIB_HI_MASK)));
-        HVX_VectorPair p_g  = Q6_Wh_vlut16_VbVhR(v_n, v_nib_lut, 0);
-        HVX_Vector     v_g0 = Q6_V_lo_W(p_g);
-        HVX_Vector     v_g1 = Q6_V_hi_W(p_g);
-
-        v_w[2 * l + 0] = Q6_V_vmux_QVV(q_lo, Q6_Vb_vsub_VbVb(v_zero, v_g0), v_g0);
-        v_w[2 * l + 1] = Q6_V_vmux_QVV(q_hi, Q6_Vb_vsub_VbVb(v_zero, v_g1), v_g1);
-    }
-
-    *v_ls = Q6_Vw_vadd_VwVw(Q6_Vw_vasl_VwR(Q6_Vuw_vlsr_VuwR(v_sgn, IQ2XXS_SCALE_SHIFT), 1), v_one);
-}
-
-// IQ2_XXS: fp16 d of the 32 rows of a super-block (8 tiles) in halfword lanes 0..31
-static inline HVX_Vector iq2xxs_gather_d(const uint8_t * restrict sb) {
-    const uint32_t padded = htp_tensor_get_tile_padded_size(HTP_TYPE_IQ2_XXS);
-    HVX_Vector v_dd = Q6_V_vzero();
-
-    #pragma unroll
-    for (int j = 0; j < IQ2XXS_TILES_PER_SB; j++) {
-        HVX_Vector v = hvx_vmem(sb + j * padded + IQ2XXS_D_SLICE_OFF);
-        v_dd = Q6_V_vmux_QVV(Q6_Q_vsetq_R(IQ2XXS_D_SLICE_BYTES * j), v_dd,
-                             Q6_V_vror_VR(v, (VLEN - IQ2XXS_D_SLICE_BYTES * j) & (VLEN - 1)));
-    }
-
-    return v_dd;
-}
-
 // IQ2_XXS: fp32 d / 8 of the 32 rows of a super-block (8 tiles) in lanes 0..31
 static inline HVX_Vector iq2xxs_load_d(const uint8_t * restrict sb) {
     // db = d * (0.5 + scale) * 0.25 = d * (2 * scale + 1) / 8
@@ -2246,29 +2066,6 @@ static void tiled_vec_dot_mxfp4_32x2(const uint32_t n, void * restrict s0, void 
     store_row(s1, valid_rows, v_sum_float_c1, sz1);
 }
 
-#define NVFP4_SCALE_OFF        512         // UE4M3 scales after the 32 rows x 16 B of quants
-#define NVFP4_UE4M3_MASK       0x7F        // code bits; 0x7F is the NaN code, decoded as 0
-#define NVFP4_UE4M3_MIN_NORMAL 0x08        // exponent field 1
-#define NVFP4_UE4M3_MAN_SHIFT  20          // 23 - 3 mantissa bits
-#define NVFP4_UE4M3_REBIAS     0x3C000000  // (127 - 7) << 23
-#define NVFP4_UE4M3_SUB_SCALE  0x1p-9f     // subnormal: mantissa * 2^-9
-#define NVFP4_VECS_PER_GROUP   2           // quant vectors per scale group
-#define NVFP4_ACT_PER_GROUP    4           // activation vectors per scale group
-
-// UE4M3 codes in the low byte of each word -> fp32 (without the 0.5 of kvalues_mxfp4)
-static inline HVX_Vector nvfp4_ue4m3_to_f32(HVX_Vector v_code) {
-    HVX_Vector v_mask = Q6_V_vsplat_R(NVFP4_UE4M3_MASK);
-    HVX_Vector v_x    = Q6_V_vand_VV(v_code, v_mask);
-
-    HVX_Vector v_norm = Q6_Vw_vadd_VwVw(Q6_Vw_vasl_VwR(v_x, NVFP4_UE4M3_MAN_SHIFT), Q6_V_vsplat_R(NVFP4_UE4M3_REBIAS));
-    HVX_Vector v_sub  = hvx_vec_mul_f32_f32(Q6_Vsf_equals_Vw(v_x), hvx_vec_splat_f32(NVFP4_UE4M3_SUB_SCALE));
-
-    HVX_VectorPred q_sub = Q6_Q_vcmp_gt_VwVw(Q6_V_vsplat_R(NVFP4_UE4M3_MIN_NORMAL), v_x);
-    HVX_VectorPred q_nan = Q6_Q_vcmp_eq_VwVw(v_x, v_mask);
-
-    return Q6_V_vmux_QVV(q_nan, Q6_V_vzero(), Q6_V_vmux_QVV(q_sub, v_sub, v_norm));
-}
-
 // fp32 scales of the two 16-element sub-blocks of a tile, one lane per row
 static inline void nvfp4_load_scales(const uint8_t * restrict tile, HVX_Vector * restrict v_d0, HVX_Vector * restrict v_d1) {
     HVX_VectorPair v_code = Q6_Wuw_vunpack_Vuh(Q6_V_lo_W(Q6_Wuh_vunpack_Vub(hvx_vmem(tile + NVFP4_SCALE_OFF))));
@@ -2389,6 +2186,54 @@ static void tiled_vec_dot_nvfp4_32x2(const uint32_t n, void * restrict s0, void 
 
     store_row(s0, valid_rows, v_sum_float_c0, sz0);
     store_row(s1, valid_rows, v_sum_float_c1, sz1);
+}
+
+static void tiled_vec_dot_f8_e4m3_32x1(const uint32_t n, void * restrict s, const void * restrict vx, const void * restrict vy, uint32_t valid_rows, const void * restrict sz, hvx_tiled_store_row_fn_t store_row) {
+    const HVX_Vector * restrict vptr  = (const HVX_Vector *) vx;
+    const HVX_Vector * restrict v_act = (const HVX_Vector *) vy;
+    const uint32_t n_vecs = ((n + 31) / 32) * 8;
+
+    HVX_VectorPair acc = Q6_W_vzero();
+
+    for (uint32_t i = 0; i < n_vecs; i++) {
+        HVX_VectorPair vp_u16 = Q6_Wuh_vunpack_Vub(vptr[i]);
+        HVX_VectorPair vp_k   = Q6_W_vdeal_VVR(Q6_V_hi_W(vp_u16), Q6_V_lo_W(vp_u16), -4);
+        HVX_Vector     v_w0   = f8_e4m3_to_f16(Q6_V_lo_W(vp_k));
+        HVX_Vector     v_w1   = f8_e4m3_to_f16(Q6_V_hi_W(vp_k));
+        acc = hvx_vec_mpyacc_f32_f16(acc, v_w0, v_act[2 * i + 0]);
+        acc = hvx_vec_mpyacc_f32_f16(acc, v_w1, v_act[2 * i + 1]);
+    }
+
+    HVX_Vector v_sum = hvx_vec_add_f32_f32(Q6_V_lo_W(acc), Q6_V_hi_W(acc));
+
+    store_row(s, valid_rows, v_sum, sz);
+}
+
+static void tiled_vec_dot_f8_e4m3_32x2(const uint32_t n, void * restrict s0, void * restrict s1, const void * restrict vx, const void * restrict vy0, const void * restrict vy1, uint32_t valid_rows, const void * restrict sz0, const void * restrict sz1, hvx_tiled_store_row_fn_t store_row) {
+    const HVX_Vector * restrict vptr   = (const HVX_Vector *) vx;
+    const HVX_Vector * restrict v_act0 = (const HVX_Vector *) vy0;
+    const HVX_Vector * restrict v_act1 = (const HVX_Vector *) vy1;
+    const uint32_t n_vecs = ((n + 31) / 32) * 8;
+
+    HVX_VectorPair acc0 = Q6_W_vzero();
+    HVX_VectorPair acc1 = Q6_W_vzero();
+
+    for (uint32_t i = 0; i < n_vecs; i++) {
+        HVX_VectorPair vp_u16 = Q6_Wuh_vunpack_Vub(vptr[i]);
+        HVX_VectorPair vp_k   = Q6_W_vdeal_VVR(Q6_V_hi_W(vp_u16), Q6_V_lo_W(vp_u16), -4);
+        HVX_Vector     v_w0   = f8_e4m3_to_f16(Q6_V_lo_W(vp_k));
+        HVX_Vector     v_w1   = f8_e4m3_to_f16(Q6_V_hi_W(vp_k));
+        acc0 = hvx_vec_mpyacc_f32_f16(acc0, v_w0, v_act0[2 * i + 0]);
+        acc1 = hvx_vec_mpyacc_f32_f16(acc1, v_w0, v_act1[2 * i + 0]);
+        acc0 = hvx_vec_mpyacc_f32_f16(acc0, v_w1, v_act0[2 * i + 1]);
+        acc1 = hvx_vec_mpyacc_f32_f16(acc1, v_w1, v_act1[2 * i + 1]);
+    }
+
+    HVX_Vector v_sum0 = hvx_vec_add_f32_f32(Q6_V_lo_W(acc0), Q6_V_hi_W(acc0));
+    HVX_Vector v_sum1 = hvx_vec_add_f32_f32(Q6_V_lo_W(acc1), Q6_V_hi_W(acc1));
+
+    store_row(s0, valid_rows, v_sum0, sz0);
+    store_row(s1, valid_rows, v_sum1, sz1);
 }
 
 static void tiled_vec_dot_f16_32x1(const uint32_t n, void * restrict s, const void * restrict vx, const void * restrict vy, uint32_t valid_rows, const void * restrict sz, hvx_tiled_store_row_fn_t store_row) {

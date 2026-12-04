@@ -1,5 +1,9 @@
 import type { OpenAIToolDefinition } from './mcp';
-import type { ToolSource } from '#lib/enums/index.ts';
+import type {
+	BackgroundTasksServerEvent,
+	BackgroundTaskStatus,
+	ToolSource
+} from '#lib/enums/index.ts';
 import type { Component } from 'svelte';
 
 /**
@@ -81,3 +85,50 @@ export interface EditFileTitleMeta {
 	editsApplied?: number;
 	errorMessage?: string;
 }
+
+/**
+ * A command llama-server keeps running for one conversation after the tool call
+ * that started it returned, as its routes answer it (`tools/server/README-dev.md`).
+ * The server owns the list; Llama Chat only reads it.
+ */
+export interface BackgroundTask {
+	/** the server's id of the command: the call that started it and the task it became share it */
+	id: number;
+	command: string;
+	/** the model's description of the call, may be empty */
+	description: string;
+	/** the working directory the command runs in */
+	cwd: string;
+	/** unix seconds */
+	started_at: number;
+	status: BackgroundTaskStatus;
+}
+
+/** One read of `GET /tools/tasks/output`: the task, and what it printed since the offset asked */
+export interface BackgroundTaskOutput extends BackgroundTask {
+	output: string;
+	/** where the read after this one starts */
+	next: number;
+	/** bytes the server dropped between the offset asked and where `output` starts */
+	skipped?: number;
+}
+
+/** What the chat has read of a task's output, so a re-read only asks for the new bytes */
+export interface BackgroundTaskLog {
+	text: string;
+	/** the offset the next read starts at */
+	offset: number;
+	/** what was dropped from the front, so the text does not start at the beginning */
+	skipped: number;
+}
+
+/** One event of `GET /tools/tasks/events` */
+export type BackgroundTasksEvent =
+	/** the conversation's tasks right now, sent first */
+	| { event: BackgroundTasksServerEvent.SNAPSHOT; tasks: BackgroundTask[] }
+	| {
+			event: BackgroundTasksServerEvent.TASK_EXITED | BackgroundTasksServerEvent.TASK_STARTED;
+			task: BackgroundTask;
+	  }
+	/** a task printed: the offset its output reaches now */
+	| { event: BackgroundTasksServerEvent.TASK_OUTPUT; id: number; offset: number };

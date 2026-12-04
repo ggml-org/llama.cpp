@@ -46,6 +46,15 @@
 			name: 'Math Problem Solving'
 		}
 	];
+
+	// the same chats, the two oldest filed away: they leave the sidebar entirely,
+	// and the search dialog is the one place that still finds them
+	const mockArchivedConversations: DatabaseConversation[] = mockConversations.map(
+		(conversation, index) => ({
+			...conversation,
+			...(index >= 3 ? { archived: true } : {})
+		})
+	);
 </script>
 
 <Story
@@ -57,6 +66,24 @@
 		waitFor(() =>
 			setTimeout(() => {
 				conversationsStore.conversations = mockConversations;
+			}, 0)
+		);
+	}}
+>
+	<div class="flex-column h-screen w-72 bg-background">
+		<SidebarNavigation />
+	</div>
+</Story>
+
+<Story
+	asChild
+	name="With filed-away chats, out of the list"
+	play={async () => {
+		const { conversationsStore } = await import('#lib/stores/conversations/index.svelte.ts');
+
+		waitFor(() =>
+			setTimeout(() => {
+				conversationsStore.conversations = mockArchivedConversations;
 			}, 0)
 		);
 	}}

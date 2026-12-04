@@ -16,7 +16,7 @@
 #include "hvx-quant.h"
 #include "hvx-fa-kernels.h"
 #include "hmx-utils.h"
-#include "hmx-fa-kernels.h"
+#include "hmx-fa-fp16-kernels.h"
 #include "hmx-queue.h"
 
 #include "lightning-indexer-ops.h"

@@ -3,6 +3,7 @@
 	import { PanelLeftClose, PanelLeftOpen, Search, Settings, SquarePen } from '@lucide/svelte';
 	import {
 		ActionIcon,
+		DialogConversationArchive,
 		DialogConversationDelete,
 		DialogConversationRename,
 		DialogConversationShare,
@@ -44,7 +45,8 @@
 		uiStore
 	} from '#lib/stores/index.ts';
 	import { buildConversationTree, hapticTap, remToPx } from '#lib/utils/index.ts';
-	import { goto } from '$app/navigation';
+	import { goto } from '#lib/utils/navigation.ts';
+	import { resolve } from '$app/paths';
 	import { page } from '$app/state';
 	import { tick, untrack } from 'svelte';
 	import { SvelteSet } from 'svelte/reactivity';
@@ -157,7 +159,7 @@
 	});
 
 	$effect(() => {
-		if (deviceStore.isMobile && page.url.hash.includes(ROUTES.SEARCH)) {
+		if (deviceStore.isMobile && page.route.id === ROUTES.SEARCH) {
 			uiStore.isSidebarExpanded = false;
 		}
 	});
@@ -179,8 +181,13 @@
 	let renameDraft = $state('');
 	let renameOriginalTitle = $state('');
 
+	// a filed-away chat shows in no section, so a selection never reaches it
+	const sidebarConversations = $derived(
+		conversationsStore.conversations.filter((c) => !c.archived)
+	);
+
 	const renderedOrderIds = $derived(
-		buildConversationTree(conversationsStore.conversations).map((t) => t.conversation.id)
+		buildConversationTree(sidebarConversations).map((t) => t.conversation.id)
 	);
 
 	const allSelectedArePinned = $derived.by(() => {
@@ -220,7 +227,7 @@
 	});
 
 	const visibleSelectionStats = $derived.by(() => {
-		const visibleIds = conversationsStore.conversations.map((c) => c.id);
+		const visibleIds = sidebarConversations.map((c) => c.id);
 
 		let selectedVisible = 0;
 
@@ -256,7 +263,7 @@
 	}
 
 	function toggleSelectAllVisible() {
-		const visibleIds = conversationsStore.conversations.map((c) => c.id);
+		const visibleIds = sidebarConversations.map((c) => c.id);
 		const allSelected = visibleIds.length > 0 && visibleIds.every((id) => selectedIds.has(id));
 
 		if (allSelected) {
@@ -281,6 +288,24 @@
 		if (ids.length === 0) return;
 
 		await conversationsStore.bulkToggleConversationPin(ids);
+	}
+
+	/** A chat filed away, with its fork family, leaves the sidebar and so the selection. */
+	function dropArchivedFromSelection() {
+		const shown = new Set(sidebarConversations.map((c) => c.id));
+
+		for (const id of [...selectedIds]) {
+			if (!shown.has(id)) selectedIds.delete(id);
+		}
+	}
+
+	async function handleBulkArchive() {
+		const ids = Array.from(selectedIds);
+
+		if (ids.length === 0) return;
+
+		await conversationsStore.bulkSetConversationsArchived(ids, true);
+		dropArchivedFromSelection();
 	}
 
 	async function handleBulkExport() {
@@ -362,6 +387,21 @@
 
 	function handleDeleteCancel() {
 		uiStore.conversationDeleteId = null;
+	}
+
+	async function handleArchiveConfirm() {
+		const id = uiStore.conversationArchiveId;
+
+		uiStore.conversationArchiveId = null;
+
+		if (!id) return;
+
+		await conversationsStore.setConversationArchived(id, true);
+		dropArchivedFromSelection();
+	}
+
+	function handleArchiveCancel() {
+		uiStore.conversationArchiveId = null;
 	}
 
 	function handleStopGeneration(id: string) {
@@ -548,7 +588,7 @@
 
 <svelte:window bind:innerWidth onkeydown={handleKeydown} />
 
-{#if innerWidth > 768 || !page.url.hash.includes(ROUTES.SEARCH)}
+{#if innerWidth > 768 || page.route.id !== ROUTES.SEARCH}
 	<!-- svelte-ignore a11y_no_static_element_interactions -->
 	<aside
 		bind:this={asideEl}
@@ -611,7 +651,7 @@
 						class="pointer-events-auto size-10 rounded-full! md:size-9 {isStripHidden
 							? 'bg-transparent! hover:bg-transparent!'
 							: 'matte-key bg-card! hover:bg-card! dark:bg-muted-foreground/15! dark:hover:bg-muted-foreground/15!'}"
-						href={uiStore.isSidebarExpanded && !isLogoToggle ? ROUTES.START : undefined}
+						href={uiStore.isSidebarExpanded && !isLogoToggle ? resolve(ROUTES.START) : undefined}
 						icon={isLogoToggle && logoHovered
 							? uiStore.isSidebarExpanded
 								? PanelLeftClose
@@ -675,6 +715,7 @@
 						conversations={conversationsStore.conversations}
 						{currentChatId}
 						{isSelectionMode}
+						onBulkArchive={handleBulkArchive}
 						onBulkDelete={handleBulkDelete}
 						onBulkExport={handleBulkExport}
 						onBulkPinToggle={handleBulkPinToggle}
@@ -765,6 +806,12 @@
 	currentTitle={renameOriginalTitle}
 	onCancel={handleRenameCancel}
 	onConfirm={handleRenameConfirm}
+/>
+
+<DialogConversationArchive
+	bind:open={() => uiStore.conversationArchiveId !== null, (open) => !open && handleArchiveCancel()}
+	onCancel={handleArchiveCancel}
+	onConfirm={handleArchiveConfirm}
 />
 
 <DialogConversationDelete

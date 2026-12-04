@@ -783,6 +783,10 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 
 		const activeConv = conversationsStore.activeConversation;
 
+		// writing in a filed-away chat brings it back to the sidebar, with or without its tab
+		if (activeConv?.archived)
+			await conversationsStore.setConversationArchived(activeConv.id, false);
+
 		// If agentic loop is running, inject as a steering message instead of starting a new flow
 		if (activeConv && agenticStore.isRunning(activeConv.id)) {
 			agenticStore.injectSteeringMessage(activeConv.id, content, extras);
