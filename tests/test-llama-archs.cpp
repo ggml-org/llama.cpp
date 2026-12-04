@@ -535,6 +535,18 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe) {
         if (arch == LLM_ARCH_FLINT) {
             ms.add_kv(LLM_KV_ATTENTION_ROPE_PATTERN, pattern);
         }
+    } else if (arch == LLM_ARCH_DOMYN_EDGE) {
+        // domynedge reads BOTH patterns as arrays and a required SWA rope dimension
+        // (src/models/domyn-edge.cpp); a real checkpoint carries all three
+        // (domynedge.attention.{sliding_window,rope}_pattern[36], rope.dimension_count_swa=64).
+        std::vector<uint32_t> pattern;
+        pattern.reserve(n_layer);
+        for (uint32_t il = 0; il < n_layer; il++) {
+            pattern.push_back(il % 2);
+        }
+        ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, pattern);
+        ms.add_kv(LLM_KV_ATTENTION_ROPE_PATTERN,           pattern);
+        ms.add_kv(LLM_KV_ROPE_DIMENSION_COUNT_SWA,         n_embd_head/2);
     } else if (arch == LLM_ARCH_LFM3) {
         ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, std::vector<uint32_t>({0, 0, 1}));
         ms.add_kv(LLM_KV_ROPE_FREQ_BASE_SWA,               10000.0f);

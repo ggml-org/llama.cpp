@@ -20,5 +20,6 @@
 namespace ggml::hrx {
 
 void register_softmax_mask_dispatches(DispatchRegistryBuilder & registry);
+void register_softmax_mask_sink_dispatches(DispatchRegistryBuilder & registry);
 
 }  // namespace ggml::hrx

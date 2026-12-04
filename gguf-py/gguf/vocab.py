@@ -97,6 +97,12 @@ class SpecialVocab:
             if id_handler is None:
                 logger.warning(f'No handler for special token type {typ} with id {tokid} - skipping')
                 continue
+            if tokid is None:
+                # An id the tokenizer config names but does not resolve (engine#3764: Inkling-2-Mini's DFlash2 drafter
+                # leaves eos unresolved). Writing it packs None as an integer and loses the whole file at
+                # write time ("struct.error: required argument is not an integer"); leave the key out instead.
+                logger.warning(f'Special token type {typ} has no id - not writing tokenizer.ggml.{typ}_token_id')
+                continue
             if not quiet:
                 logger.info(f'Setting special token type {typ} to {tokid}')
             id_handler(tokid)
