@@ -1292,10 +1292,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
 
 ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, const int il) {
     if (model.layers[il].ffn_gate_inp == nullptr) {
+        // dense-FFN Qwen4 (n_expert == 0); the fork's build_ffn takes each weight's scale (as qwen35.cpp's dense FFN)
         cur = build_ffn(cur,
-            model.layers[il].ffn_up,   NULL,
-            model.layers[il].ffn_gate, NULL,
-            model.layers[il].ffn_down, NULL,
+            model.layers[il].ffn_up,   NULL, model.layers[il].ffn_up_s,
+            model.layers[il].ffn_gate, NULL, model.layers[il].ffn_gate_s,
+            model.layers[il].ffn_down, NULL, model.layers[il].ffn_down_s,
             NULL,
             LLM_FFN_SILU, LLM_FFN_PAR, il);
         cb(cur, "ffn_out", il);

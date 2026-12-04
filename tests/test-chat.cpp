@@ -2635,7 +2635,8 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
     {
         // Qwen4: Qwen3-Coder tool calls, compact "<think>...</think>" with no separators
         auto tst = peg_tester("models/templates/Qwen4-35B-A3B.jinja", detailed_debug);
-        tst.specials(qwen3_coder_specials);
+        // upstream also calls tst.specials(qwen3_coder_specials): that peg_tester hook is a later upstream test-harness
+        // change the fork does not carry (its Qwen3.5 block runs without it too)
 
         tst.test("I'm\nthinking</think>Hello, world!\nWhat's up?")
             .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
