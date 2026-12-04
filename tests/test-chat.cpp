@@ -2211,6 +2211,154 @@ static void test_convert_responses_to_chatcmpl() {
 
         assert_equals(input.at("extra_params").at("response_format").dump(), result_extra.at("response_format").dump());
     }
+
+    // Test namespaced Responses tools are flattened to ns_{namespace}___{tool}
+    {
+        json input = json::parse(R"({
+            "input": "Hello",
+            "model": "test-model",
+            "tools": [
+                {
+                    "type": "namespace",
+                    "name": "browser",
+                    "tools": [
+                        {
+                            "type": "function",
+                            "name": "click",
+                            "description": "Click an element",
+                            "parameters": {"type": "object", "properties": {}}
+                        },
+                        {
+                            "type": "web_search"
+                        },
+                        {
+                            "type": "function",
+                            "name": "navigate",
+                            "description": "Navigate to a URL",
+                            "parameters": {"type": "object", "properties": {}}
+                        }
+                    ]
+                },
+                {
+                    "type": "function",
+                    "name": "get_weather",
+                    "description": "Get weather for a location",
+                    "parameters": {"type": "object", "properties": {}}
+                }
+            ]
+        })");
+
+        json result = server_chat_convert_responses_to_chatcmpl(input);
+
+        assert_equals(true, result.contains("tools"));
+        assert_equals((size_t)3, result.at("tools").size());
+        assert_equals(std::string("ns_browser___click"), result.at("tools")[0].at("function").at("name").get<std::string>());
+        assert_equals(std::string("ns_browser___navigate"), result.at("tools")[1].at("function").at("name").get<std::string>());
+        assert_equals(std::string("get_weather"), result.at("tools")[2].at("function").at("name").get<std::string>());
+    }
+
+    // Test a function_call input item with a namespace flattens the same way
+    {
+        json input = json::parse(R"({
+            "input": [
+                {
+                    "type": "function_call",
+                    "namespace": "browser",
+                    "name": "click",
+                    "arguments": "{}",
+                    "call_id": "call_1"
+                }
+            ],
+            "model": "test-model"
+        })");
+
+        json result = server_chat_convert_responses_to_chatcmpl(input);
+
+        const auto & calls = result.at("messages")[0].at("tool_calls");
+        assert_equals(std::string("ns_browser___click"), calls[0].at("function").at("name").get<std::string>());
+    }
+
+    // Test tool name flatten/split round-trip
+    {
+        assert_equals(std::string("read_file"), server_chat_responses_tool_name("", "read_file"));
+        assert_equals(std::string("ns_muse___read_file"), server_chat_responses_tool_name("muse", "read_file"));
+
+        const auto plain = server_chat_responses_split_tool_name("read_file");
+        assert_equals(std::string(""), plain.first);
+        assert_equals(std::string("read_file"), plain.second);
+
+        const auto flat = server_chat_responses_split_tool_name("ns_muse___read_file");
+        assert_equals(std::string("muse"), flat.first);
+        assert_equals(std::string("read_file"), flat.second);
+
+        const auto no_sep = server_chat_responses_split_tool_name("ns_muse");
+        assert_equals(std::string(""), no_sep.first);
+        assert_equals(std::string("ns_muse"), no_sep.second);
+    }
+}
+
+static void test_responses_tool_search_replay() {
+    const auto body = common_json::parse(R"({
+        "tools": [{"type":"function","name":"lookup","description":"declared","parameters":{"type":"object","properties":{}}}],
+        "input": [
+            {"type":"tool_search_call","call_id":"search_1","arguments":{"query":"weather"}},
+            {"type":"tool_search_output","call_id":"search_1","tools":[
+                {"type":"function","name":"lookup","description":"replace","parameters":{"type":"object","properties":{}}},
+                {"type":"function","name":"forecast","description":"first","parameters":{"type":"object","properties":{}}}
+            ]},
+            {"type":"tool_search_output","call_id":"search_2","tools":[
+                {"type":"function","name":"forecast","description":"later","parameters":{"type":"object","properties":{}}}
+            ]},
+            {"role":"user","content":"Use the discovered forecast tool."},
+            {"type":"function_call","name":"forecast","call_id":"call_1","arguments":"{}"},
+            {"type":"function_call_output","call_id":"call_1","output":"sunny"}
+        ]
+    })");
+    const auto result = server_chat_convert_responses_to_chatcmpl(body);
+    assert_equals(size_t(2), result.at("tools").size());
+    assert_equals(std::string("declared"), result.at("tools")[0].at("function").at("description").get<std::string>());
+    assert_equals(std::string("first"), result.at("tools")[1].at("function").at("description").get<std::string>());
+    assert_equals(size_t(3), result.at("messages").size());
+    assert_equals(std::string("forecast"), result.at("messages")[1].at("tool_calls")[0].at("function").at("name").get<std::string>());
+    assert_equals(std::string("call_1"), result.at("messages")[2].at("tool_call_id").get<std::string>());
+    assert_equals(std::string("sunny"), result.at("messages")[2].at("content").get<std::string>());
+
+    auto without_declarations = body;
+    without_declarations.erase("tools");
+    assert_equals(size_t(2), server_chat_convert_responses_to_chatcmpl(without_declarations).at("tools").size());
+
+    auto malformed = body;
+    malformed["input"][1]["tools"] = common_json::object();
+    bool rejected = false;
+    try {
+        server_chat_convert_responses_to_chatcmpl(malformed);
+    } catch (const std::invalid_argument &) {
+        rejected = true;
+    }
+    assert_equals(true, rejected);
+
+    const auto namespaced = common_json::parse(R"({
+        "tools":[{"type":"namespace","name":"fixture","tools":[{"type":"function","name":"alpha","description":"declared","parameters":{"type":"object","properties":{}}}]}],
+        "input":[
+            {"type":"tool_search_output","tools":[{"type":"namespace","name":"fixture","tools":[
+                {"type":"function","name":"alpha","description":"replace","parameters":{"type":"object","properties":{}}},
+                {"type":"function","name":"beta","description":"first","parameters":{"type":"object","properties":{}}}]}]},
+            {"type":"tool_search_output","tools":[{"type":"namespace","name":"fixture","tools":[
+                {"type":"function","name":"beta","description":"later","parameters":{"type":"object","properties":{}}},
+                {"type":"function","name":"gamma","parameters":{"type":"object","properties":{}}}]}]},
+            {"role":"user","content":"Use beta."},
+            {"type":"function_call","namespace":"fixture","name":"beta","arguments":"{}","call_id":"call_beta"},
+            {"type":"function_call_output","call_id":"call_beta","output":"OK"}
+        ]
+    })");
+    const auto merged = server_chat_convert_responses_to_chatcmpl(namespaced);
+    assert_equals(size_t(3), merged.at("tools").size());
+    assert_equals(std::string("ns_fixture___alpha"), merged.at("tools")[0].at("function").at("name").get<std::string>());
+    assert_equals(std::string("declared"), merged.at("tools")[0].at("function").at("description").get<std::string>());
+    assert_equals(std::string("ns_fixture___beta"), merged.at("tools")[1].at("function").at("name").get<std::string>());
+    assert_equals(std::string("first"), merged.at("tools")[1].at("function").at("description").get<std::string>());
+    assert_equals(std::string("ns_fixture___beta"), merged.at("messages")[1].at("tool_calls")[0].at("function").at("name").get<std::string>());
+    assert_equals(std::string("call_beta"), merged.at("messages")[2].at("tool_call_id").get<std::string>());
 }
 
 // Qwen3-ASR expects conditioning text in the system turn, not next to the audio
@@ -8651,6 +8799,178 @@ static void test_inkling2_media_blocks() {
     assert_equals(U + T + "a" + E,                             render({ "a" }));
 }
 
+static void test_minicpm5_xml_recovery() {
+    auto tmpls = read_templates("models/templates/openbmb-MiniCPM5-1B.jinja");
+    common_chat_templates_inputs inputs;
+    inputs.messages = {message_user};
+    inputs.enable_thinking = false;
+    inputs.reasoning_format = COMMON_REASONING_FORMAT_AUTO;
+    inputs.parallel_tool_calls = true;
+    inputs.tools = {{
+        "search", "Look up a record",
+        R"({"type":"object","properties":{"query":{"type":"string"},"filters":{"type":"array"}},"required":["query"]})",
+    }};
+
+    const std::string recovered =
+        "<function name=\"search\"><param name=\"query\">first"
+        "<param name=\"filters\">[true,16,null]</function>";
+    const std::string cdata =
+        "<function name='search' scope='test'>"
+        "<param name='query'>\n<![CDATA[ A </function> <param name='x'> &amp; B ]]></param>"
+        "<param name='query'>ignore duplicate</param>"
+        "<param name='unknown'>ignore unknown</param>"
+        "<param name='filters'>(True, 0x10, None)</param></function>";
+    const std::string missing = "<function name=\"search\"><param name=\"filters\">[1]</param></function>";
+    const std::string unknown = "<function name=\"undefined\"><param name=\"query\">plain</param></function>";
+    const std::string text = "head " + recovered + " middle " + cdata + missing + unknown + " tail";
+    const auto first_args = common_json::parse(R"({"query":"first","filters":[true,16,null]})");
+    const auto second_args = common_json::parse(R"({"query":" A </function> <param name='x'> &amp; B ","filters":[true,16,null]})");
+
+    common_chat_session complete(tmpls.get(), nullptr, inputs);
+    const auto expected = complete.finish(common_chat_input(text));
+    assert_equals(std::string("head  middle ") + unknown + " tail", expected.content);
+    assert_equals(size_t(2), expected.tool_calls.size());
+    assert_equals(std::string("search"), expected.tool_calls[0].name);
+    assert_equals(true, first_args == common_json::parse(expected.tool_calls[0].arguments));
+    assert_equals(true, second_args == common_json::parse(expected.tool_calls[1].arguments));
+
+    {
+        common_chat_session session(tmpls.get(), nullptr, inputs);
+        const auto & result = session.finish(common_chat_input(
+            "<function name=\"search\"><param name=\"query\">  padded \n</param></function>"));
+        assert_equals(std::string("  padded \n"), common_json::parse(result.tool_calls[0].arguments).at("query").get<std::string>());
+    }
+
+    // Check split tag and CDATA boundaries, plus several calls in one feed.
+    for (size_t chunk_size : {size_t(1), size_t(7), text.size()}) {
+        common_chat_session session(tmpls.get(), nullptr, inputs);
+        common_chat_msg previous;
+        for (size_t pos = 0; pos < text.size(); pos += chunk_size) {
+            const auto & next = session.feed(common_chat_input(text.substr(pos, chunk_size)));
+            assert_equals(previous.content, next.content.substr(0, previous.content.size()));
+            for (size_t i = 0; i < previous.tool_calls.size(); ++i) {
+                assert_equals(previous.tool_calls[i].arguments, next.tool_calls[i].arguments);
+            }
+            previous = next;
+        }
+        const auto & result = session.finish();
+        assert_equals(expected.content, result.content);
+        assert_equals(expected.tool_calls.size(), result.tool_calls.size());
+        assert_equals(true, first_args == common_json::parse(result.tool_calls[0].arguments));
+        assert_equals(true, second_args == common_json::parse(result.tool_calls[1].arguments));
+    }
+
+    {
+        common_chat_session session(tmpls.get(), nullptr, inputs);
+        const auto & result = session.feed(common_chat_input(recovered + cdata));
+        assert_equals(size_t(2), result.tool_calls.size());
+        assert_equals(size_t(2), session.finish().tool_calls.size());
+    }
+
+    {
+        common_chat_session session(tmpls.get(), nullptr, inputs);
+        const auto fake_close = cdata.find("</function>") + std::string("</function>").size();
+        const auto & partial = session.feed(common_chat_input(cdata.substr(0, fake_close)));
+        assert_equals(size_t(0), partial.tool_calls.size());
+        assert_equals(std::string(), partial.content);
+        const auto & result = session.finish(common_chat_input(cdata.substr(fake_close)));
+        assert_equals(size_t(1), result.tool_calls.size());
+        assert_equals(true, second_args == common_json::parse(result.tool_calls[0].arguments));
+    }
+
+    const std::string call =
+        "<function name=\"search\"><param name=\"query\">value</param></function>";
+    for (bool thinking : {false, true}) {
+        inputs.enable_thinking = thinking;
+        const std::string reasoning = thinking ? "reasoning</think>\n\n" : "";
+        for (const std::string & prefix : {std::string(), std::string("Explain <function> syntax. "),
+                                         std::string("Explain <function>text</function>. ")}) {
+            const std::string text = reasoning + prefix + call + call;
+            common_chat_session complete(tmpls.get(), nullptr, inputs);
+            const auto expected = complete.finish(common_chat_input(text));
+            assert_equals(prefix, expected.content);
+            assert_equals(size_t(2), expected.tool_calls.size());
+            if (thinking) {
+                assert_equals(true, expected.reasoning_content.find("reasoning") != std::string::npos);
+            }
+            for (size_t chunk_size : {size_t(1), text.size()}) {
+                common_chat_session session(tmpls.get(), nullptr, inputs);
+                common_chat_msg previous;
+                for (size_t pos = 0; pos < text.size(); pos += chunk_size) {
+                    const auto & next = session.feed(common_chat_input(text.substr(pos, chunk_size)));
+                    assert_equals(previous.content, next.content.substr(0, previous.content.size()));
+                    previous = next;
+                }
+                const auto & result = session.finish();
+                assert_equals(prefix, result.content);
+                assert_equals(size_t(2), result.tool_calls.size());
+                assert_equals(expected.reasoning_content, result.reasoning_content);
+                assert_equals(expected.tool_calls[0].arguments, result.tool_calls[0].arguments);
+                assert_equals(expected.tool_calls[1].arguments, result.tool_calls[1].arguments);
+            }
+        }
+    }
+
+    inputs.enable_thinking = false;
+    for (const std::string & gap : {std::string(), std::string(" Next: ")}) {
+        const std::string value = "first</param></function>" + gap + "<function name='search'><param name='query'><![CDATA[second";
+        const std::string text = "<function name='search'><param name='query'><![CDATA[" + value + "]]></param></function>";
+        for (size_t chunk_size : {size_t(1), size_t(7), text.size()}) {
+            common_chat_session session(tmpls.get(), nullptr, inputs);
+            for (size_t pos = 0; pos < text.size(); pos += chunk_size) {
+                const auto & next = session.feed(common_chat_input(text.substr(pos, chunk_size)));
+                if (pos + chunk_size < text.size()) {
+                    assert_equals(size_t(0), next.tool_calls.size());
+                }
+            }
+            const auto & result = session.finish();
+            assert_equals(size_t(1), result.tool_calls.size());
+            assert_equals(std::string(), result.content);
+            assert_equals(value, common_json::parse(result.tool_calls[0].arguments).at("query").get<std::string>());
+        }
+    }
+    {
+        common_chat_session session(tmpls.get(), nullptr, inputs);
+        const auto & first = session.feed(common_chat_input(call + " Between. <func"));
+        assert_equals(std::string(" Between. "), first.content);
+        assert_equals(size_t(1), first.tool_calls.size());
+        const auto & second = session.feed(common_chat_input(call.substr(5) + " After. <functionality <fun"));
+        assert_equals(std::string(" Between.  After. <functionality "), second.content);
+        assert_equals(size_t(2), second.tool_calls.size());
+        assert_equals(std::string(" Between.  After. <functionality <fun"), session.finish().content);
+    }
+    const std::string literal = "start </function><function name='search'><param name='query'>literal</param></function> end";
+    const std::string quoted = "<function name='search'><param name='query'><![CDATA[" + literal + "]]></param></function>";
+    for (size_t chunk_size : {size_t(1), quoted.size()}) {
+        common_chat_session session(tmpls.get(), nullptr, inputs);
+        for (size_t pos = 0; pos < quoted.size(); pos += chunk_size) {
+            session.feed(common_chat_input(quoted.substr(pos, chunk_size)));
+        }
+        const auto & result = session.finish();
+        assert_equals(size_t(1), result.tool_calls.size());
+        assert_equals(literal, common_json::parse(result.tool_calls[0].arguments).at("query").get<std::string>());
+    }
+    inputs.tools = {{"f", "", R"({
+        "type":"object","properties":{
+            "n":{"anyOf":[{"type":"integer"},{"type":"null"}]},
+            "s":{"type":["string","null"]},
+            "t":{"anyOf":[{"type":"string"},{"type":"null"}]},
+            "b":{"oneOf":[{"type":"boolean"},{"type":"null"}]},
+            "i":{"allOf":[{"type":"integer"},{"minimum":0}]},
+            "a":{"items":{"type":"integer"}}
+        }
+    })"}};
+    const std::string typed =
+        "<function name='f'><param name='n'>5</param><param name='s'>5</param><param name='t'>5</param>"
+        "<param name='b'>true</param><param name='i'>5</param><param name='a'>[1,2]</param></function>";
+    common_chat_session session(tmpls.get(), nullptr, inputs);
+    const auto & result = session.finish(common_chat_input(typed));
+    assert_equals(size_t(1), result.tool_calls.size());
+    assert_equals(true, common_json::parse(result.tool_calls[0].arguments) ==
+        common_json::parse(R"({"n":5,"s":"5","t":"5","b":true,"i":5,"a":[1,2]})"));
+
+}
+
 static void test_template_generation_prompt() {
     common_chat_msg system_msg;
     system_msg.role = "system";
@@ -10058,11 +10378,13 @@ int main(int argc, char ** argv) {
     } else
 #endif
     {
+        test_minicpm5_xml_recovery();
         test_msg_diffs_compute();
         test_msgs_oaicompat_json_conversion();
         test_msg_token_delimiters_split();
         test_tools_oaicompat_json_conversion();
         test_convert_responses_to_chatcmpl();
+        test_responses_tool_search_replay();
         test_convert_transcriptions_to_chatcmpl();
         test_developer_role_to_system_workaround();
         test_translate_gemma();

@@ -1919,6 +1919,9 @@ common_chat_input common_chat_input_tokenize(const llama_vocab * vocab, const st
 common_chat_msg common_chat_parse(const common_chat_input &         input,
                                   bool                              is_partial,
                                   const common_chat_parser_params & params) {
+    if (params.minicpm5_xml) {
+        return common_chat_parse_minicpm5_xml(input, is_partial, params);
+    }
     return common_chat_peg_parse(params.parser, input, is_partial, params);
 }
 
@@ -2023,6 +2026,7 @@ common_chat_session::common_chat_session(const common_chat_templates *        tm
     parser_params.format            = applied.format;
     parser_params.debug             = params.debug;
     parser_params.parser            = std::move(applied.parser);
+    parser_params.minicpm5_xml       = std::move(applied.minicpm5_xml);
 
     if (vocab) {
         parser_params.generation_prompt = common_chat_input_tokenize(vocab, applied.generation_prompt);

@@ -368,7 +368,7 @@ common_chat_schema_document common_chat_schema_from_json(const common_json & sch
     return doc;
 }
 
-static common_chat_schema::value_type json_type(const common_json & value) {
+common_chat_schema::value_type common_chat_schema::json_type(const common_json & value) {
     if (value.is_null()) {
         return common_chat_schema::TYPE_NULL;
     }
@@ -412,11 +412,11 @@ static common_chat_schema::type_set value_types_impl(const common_chat_schema & 
         case common_chat_schema::KIND_OBJECT:
             return { common_chat_schema::TYPE_OBJECT };
         case common_chat_schema::KIND_CONST:
-            return { json_type(static_cast<const common_chat_schema_const &>(s).value) };
+            return { common_chat_schema::json_type(static_cast<const common_chat_schema_const &>(s).value) };
         case common_chat_schema::KIND_ENUM: {
             common_chat_schema::type_set types;
             for (const auto & value : static_cast<const common_chat_schema_enum &>(s).values) {
-                types.add(json_type(value));
+                types.add(common_chat_schema::json_type(value));
             }
             return types;
         }
