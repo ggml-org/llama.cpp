@@ -104,14 +104,27 @@ static bool ggml_backend_cpu_is_extra_buffer_type(ggml_backend_buffer_type_t buf
 
 // CPU backend - backend (stream)
 
-// runs the graphs of a virtual device on its own thread, so that several devices can compute at the same time
+// thread of a virtual device: it runs copies of the device's graphs, so that several devices can compute at the same time
 struct ggml_backend_cpu_virtual_worker {
     std::thread             thread;
     std::mutex              mutex;
     std::condition_variable cv;
-    ggml_cgraph *           graph  = nullptr; // graph that is queued or running
+    ggml_cgraph *           graph  = nullptr; // graph that is queued or running, points to graph_copy
     ggml_status             status = GGML_STATUS_SUCCESS;
     bool                    stop   = false;
+
+    // copy of the queued graph: the caller may free or rebuild its graph as soon as graph_compute returns
+    ggml_cgraph                graph_copy = {};
+    std::vector<ggml_tensor>   tensors;
+    std::vector<ggml_tensor *> nodes;
+    std::vector<ggml_tensor *> hash_keys;
+    std::vector<ggml_bitset_t> hash_used;
+    std::vector<int32_t>       use_counts;
+
+    // used while copying: a hash set of the caller's tensors, ids[slot] is the index of the copy in tensors
+    std::vector<ggml_tensor *> id_keys;
+    std::vector<ggml_bitset_t> id_used;
+    std::vector<int32_t>       ids;
 };
 
 struct ggml_backend_cpu_context {
@@ -266,6 +279,86 @@ static void ggml_backend_cpu_virtual_synchronize(ggml_backend_t backend) {
     worker->cv.wait(lock, [worker] { return worker->graph == nullptr; });
 }
 
+// copies the nodes and their sources, the compute code reads no other tensors (no src of a src, no view_src)
+// a custom op (GGML_OP_CUSTOM, GGML_OP_MAP_CUSTOM*) gets these copies: their view_src and the src of a src are the caller's tensors
+static void ggml_backend_cpu_virtual_worker_copy_graph(ggml_backend_cpu_virtual_worker * worker, const ggml_cgraph * cgraph) {
+    size_t n_max = cgraph->n_nodes;
+    for (int i = 0; i < cgraph->n_nodes; i++) {
+        for (int j = 0; j < GGML_MAX_SRC; j++) {
+            if (cgraph->nodes[i]->src[j] != nullptr) {
+                n_max++;
+            }
+        }
+    }
+
+    // own hash set: the caller's visited_hash_set can be incomplete (the Meta backend puts only the nodes in it, or nothing)
+    const size_t id_size = 2*n_max + 1;
+    worker->id_keys.resize(id_size); // a key is read only if its used bit is set
+    worker->id_used.assign(ggml_bitset_size(id_size), 0);
+    worker->ids.resize(id_size);
+    ggml_hash_set id_set = { id_size, worker->id_used.data(), worker->id_keys.data() };
+
+    worker->tensors.clear();
+    auto add = [worker, &id_set](ggml_tensor * t) {
+        const size_t slot = ggml_hash_insert(&id_set, t);
+        if (slot != GGML_HASHSET_ALREADY_EXISTS) {
+            worker->ids[slot] = (int32_t) worker->tensors.size();
+            worker->tensors.push_back(*t);
+        }
+    };
+    auto copy_of = [worker, &id_set](const ggml_tensor * t) {
+        return &worker->tensors[worker->ids[ggml_hash_find(&id_set, t)]];
+    };
+    for (int i = 0; i < cgraph->n_nodes; i++) {
+        add(cgraph->nodes[i]);
+    }
+    for (int i = 0; i < cgraph->n_nodes; i++) {
+        for (int j = 0; j < GGML_MAX_SRC; j++) {
+            if (cgraph->nodes[i]->src[j] != nullptr) {
+                add(cgraph->nodes[i]->src[j]);
+            }
+        }
+    }
+
+    // read the sources from the caller's node: a graph can contain the same node more than once
+    // tensors does not grow from here, so the pointers into it stay valid
+    worker->nodes.resize(cgraph->n_nodes);
+    for (int i = 0; i < cgraph->n_nodes; i++) {
+        const ggml_tensor * orig = cgraph->nodes[i];
+        ggml_tensor * node = copy_of(orig);
+        for (int j = 0; j < GGML_MAX_SRC; j++) {
+            if (orig->src[j] != nullptr) {
+                node->src[j] = copy_of(orig->src[j]);
+            }
+        }
+        worker->nodes[i] = node;
+    }
+
+    // the CPU fusion reads the use count of a node through the graph hash set
+    const size_t hash_size = 2*(size_t) cgraph->n_nodes + 1;
+    worker->hash_keys.assign(hash_size, nullptr);
+    worker->hash_used.assign(ggml_bitset_size(hash_size), 0);
+    worker->use_counts.assign(hash_size, 0);
+
+    worker->graph_copy                       = {};
+    worker->graph_copy.size                  = cgraph->n_nodes;
+    worker->graph_copy.n_nodes               = cgraph->n_nodes;
+    worker->graph_copy.nodes                 = worker->nodes.data();
+    worker->graph_copy.use_counts            = worker->use_counts.data();
+    worker->graph_copy.visited_hash_set.size = hash_size;
+    worker->graph_copy.visited_hash_set.used = worker->hash_used.data();
+    worker->graph_copy.visited_hash_set.keys = worker->hash_keys.data();
+    worker->graph_copy.order                 = cgraph->order;
+
+    const bool has_use_counts = cgraph->use_counts != nullptr && cgraph->visited_hash_set.size > 0;
+    for (int i = 0; i < cgraph->n_nodes; i++) {
+        const size_t pos = ggml_hash_insert(&worker->graph_copy.visited_hash_set, worker->nodes[i]);
+        if (pos != GGML_HASHSET_ALREADY_EXISTS && has_use_counts) {
+            worker->use_counts[pos] = ggml_node_get_use_count(cgraph, i);
+        }
+    }
+}
+
 // returns before the graph is done, the error of a graph is returned by the next call
 static enum ggml_status ggml_backend_cpu_virtual_graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
     ggml_backend_cpu_virtual_worker * worker = ((ggml_backend_cpu_context *) backend->context)->worker;
@@ -279,7 +372,10 @@ static enum ggml_status ggml_backend_cpu_virtual_graph_compute(ggml_backend_t ba
         return status;
     }
 
-    worker->graph = cgraph;
+    // like a GPU backend, do not read the caller's graph after returning
+    ggml_backend_cpu_virtual_worker_copy_graph(worker, cgraph);
+
+    worker->graph = &worker->graph_copy;
     worker->cv.notify_all();
 
     return GGML_STATUS_SUCCESS;
