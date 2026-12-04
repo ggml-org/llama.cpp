@@ -2782,15 +2782,12 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_MOE_CACHE_CPU_SHARE"));
     add_opt(common_arg(
-        {"--moe-cache-io-threads"}, "N",
-        "number of threads that read the experts uploaded by the MoE cache from the model files with direct I/O instead of through mmap, for models larger than the RAM (Linux only, default: 0, disabled)",
-        [](common_params & params, int value) {
-            if (value < 0) {
-                throw std::invalid_argument("invalid value");
-            }
-            params.moe_cache_io_threads = value;
+        {"--moe-cache-direct-io"},
+        "read the experts uploaded by the MoE cache from the model files with direct I/O instead of through mmap, for models larger than the RAM (Linux only, default: disabled)",
+        [](common_params & params) {
+            params.moe_cache_direct_io = true;
         }
-    ).set_env("LLAMA_ARG_MOE_CACHE_IO_THREADS"));
+    ).set_env("LLAMA_ARG_MOE_CACHE_DIRECT_IO"));
     add_opt(common_arg(
         {"-ncffn", "--n-cpu-ffn"}, "N",
         "keep the dense FFN weights of the first N layers in the CPU\n"
