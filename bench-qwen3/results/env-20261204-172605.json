@@ -1,0 +1,12 @@
+﻿{
+    "timestamp_utc":  "2026-12-04T09:26:05.7124888Z",
+    "cpu_name":  "Intel(R) Core(TM) i7-14700HX",
+    "logical_cpus":  28,
+    "ram_gib":  null,
+    "os_version":  "Microsoft Windows NT 10.0.26300.0",
+    "powershell":  "5.1.26100.9818",
+    "python":  "Python 3.13.5",
+    "git":  "git version 2.56.0.windows.2",
+    "cmake":  "cmake version 3.29.5-msvc4",
+    "cmake_path":  "C:\\Program Files\\Microsoft Visual Studio\\2022\\Community\\Common7\\IDE\\CommonExtensions\\Microsoft\\CMake\\CMake\\bin\\cmake.exe"
+}
