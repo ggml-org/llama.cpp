@@ -2,12 +2,15 @@
 	import ChatFormCurrentWorkingDirectoryChip from './ChatFormCurrentWorkingDirectoryChip.svelte';
 	import ChatFormCurrentWorkingDirectoryResultsList from './ChatFormCurrentWorkingDirectoryResultsList.svelte';
 	import { SearchInput } from '@ggml-org/llama-ui/app/forms';
+	import { buttonVariants } from '@ggml-org/llama-ui/ui/button';
 	import * as Drawer from '@ggml-org/llama-ui/ui/drawer';
 	import * as Popover from '@ggml-org/llama-ui/ui/popover';
 	import { FolderOpen, X } from '@lucide/svelte';
 	import {
 		CHAT_FORM_CHIP_SPLIT,
 		CHAT_FORM_CHIP_TRANSITION_MS,
+		CHAT_FORM_CONTROL_TEXT_CLASS,
+		CHAT_FORM_PANEL_GAP_PX,
 		DEFAULT_MOBILE_BREAKPOINT,
 		HOME_TILDE,
 		SEARCH,
@@ -92,9 +95,6 @@
 	);
 
 	let searchInputRef: HTMLInputElement | null = $state(null);
-
-	/** The gap to the chat form's card, the tools panel's gap. */
-	const PANEL_SIDE_OFFSET = 12;
 
 	let queryResults = $state<string[]>([]);
 	let searchError = $state<string | null>(null);
@@ -320,15 +320,6 @@
 		closePicker();
 	}
 
-	function handleDismiss(event?: MouseEvent) {
-		event?.stopPropagation();
-		event?.preventDefault();
-
-		if (directory) {
-			clearDirectory(event);
-		}
-	}
-
 	function handleOpenChange(open: boolean) {
 		if (open) {
 			void toolsStore.resolveServerHome();
@@ -340,11 +331,12 @@
 		}
 	}
 
-	// the chip leaves with the directory it showed, instead of emptying while it fades out
+	// the chip leaves with the directory it showed, instead of emptying while it fades out; one
+	// that stays (cleared, with the folder tools still on) shows it cleared
 	let chipDirectory = $state<string | null>(null);
 
 	$effect(() => {
-		if (directory) chipDirectory = directory;
+		if (directory || showChip) chipDirectory = directory;
 	});
 
 	// A route change swaps the chip along with the whole form, which fades on its own: only a
@@ -379,7 +371,14 @@
 		};
 	}
 
-	// what the picker lists above the search scope: its search field, results, Browse or Clear
+	// where the search looks: beside the results it found, and before anything is typed in the
+	// picker's own search field (the + menu, the chip), so it says where typing will look; an
+	// inline `/cwd` shows nothing until a letter follows the command
+	const showsScope = $derived(
+		!!homeBase && fileSearchEnabled && (queryResults.length > 0 || (!inline && !query.trim()))
+	);
+
+	// what the picker lists above its footer: its search field, results, Browse or Clear
 	const hasRowsAbove = $derived(
 		!inline ||
 			!fileSearchEnabled ||
@@ -396,7 +395,8 @@
 	<div transition:chipTransition class="grid">
 		<button
 			class={[
-				'justify-self-start flex min-w-0 w-auto items-center gap-1 mt-1.5 py-1 px-2 backdrop-blur-2xl rounded-md',
+				buttonVariants({ class: CHAT_FORM_CONTROL_TEXT_CLASS, size: 'xs', variant: 'ghost' }),
+				'min-w-0 justify-self-start',
 				className
 			]}
 			{disabled}
@@ -404,10 +404,8 @@
 			type="button"
 		>
 			<ChatFormCurrentWorkingDirectoryChip
-				directory={directory ?? chipDirectory}
-				{disabled}
+				directory={showChip ? directory : chipDirectory}
 				{homeBase}
-				onClear={handleDismiss}
 				{showTooltip}
 			/>
 		</button>
@@ -420,13 +418,16 @@
 	<!-- inline there is no search field to keep room for, only the rows below the line -->
 	<div class={inDrawer ? 'flex flex-col gap-1 px-4' : 'flex flex-col gap-1 p-2'}>
 		{#if !inline}
-			<SearchInput
-				bind:ref={searchInputRef}
-				bind:value={query}
-				class="w-full"
-				onClose={closePicker}
-				placeholder="Choose working directory"
-			/>
+			<!-- in the panel the first row stands as far under the field as the field is from the edges -->
+			<div class={['flex items-center gap-1', !inDrawer && 'mb-1']}>
+				<SearchInput
+					bind:ref={searchInputRef}
+					bind:value={query}
+					class="min-w-0 flex-1"
+					onClose={closePicker}
+					placeholder="Choose working directory"
+				/>
+			</div>
 		{/if}
 
 		{#if !fileSearchEnabled}
@@ -479,22 +480,26 @@
 			</button>
 		{/if}
 
-		<!-- where it searched, only beside results it found -->
-		{#if homeBase && fileSearchEnabled && queryResults.length > 0}
-			<!-- a line only under something: an inline `/cwd` with nothing typed shows the scope alone -->
+		<!-- the footer: where it searches -->
+		{#if showsScope}
+			<!-- a line only under something: an inline `/cwd` with nothing typed shows the footer alone -->
+			<!-- with the rows' gap, it stands as far under the last row as the rows are from the sides -->
 			{#if hasRowsAbove}
 				<div
 					aria-hidden="true"
-					class={['h-px', inDrawer ? 'my-1 bg-border/60' : '-mx-2 my-2 bg-border/20']}
+					class={['my-1 h-px', inDrawer ? 'bg-border/60' : '-mx-2 bg-border/20']}
 				></div>
 			{/if}
 
 			<span
-				class={['font-mono', inDrawer ? 'px-2 py-2 text-caption' : 'px-2 py-1.5 text-caption-sm']}
+				class={[
+					'min-w-0 truncate px-2 font-mono',
+					inDrawer ? 'py-2 text-caption' : 'py-1.5 text-caption-sm'
+				]}
 			>
 				Searching in:
 
-				<span class="truncate text-muted-foreground/70" title={searchScope}
+				<span class="text-muted-foreground/70" title={searchScope}
 					>{abbreviateHome(searchScope, homeBase)}</span
 				>
 			</span>
@@ -543,7 +548,7 @@
 			onkeydown={handlePickerKeydown}
 			preventScroll={false}
 			side="bottom"
-			sideOffset={PANEL_SIDE_OFFSET}
+			sideOffset={CHAT_FORM_PANEL_GAP_PX}
 			trapFocus={!inline}
 		>
 			{@render picker(false)}

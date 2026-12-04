@@ -257,12 +257,12 @@
 	// a system message is the same whichever model answers: its editor offers no selector
 	let isModelSelectorShown = $derived(showModelSelector && !systemMode);
 	let showWorkingDirectory = $derived(conversationsStore.preferences.hasEnabledCwdTools());
-	// On a desktop the chip under the form shows a directory once one is set, and the + menu
-	// sets one until then. A phone has no chip: a chat shows it in its header (see
+	// On a desktop the folder shows under the form while its tools are on, set or not, and the
+	// + menu repeats it. A phone has no chip: a chat shows the folder in its header (see
 	// ChatScreenMobileHeader), and a new chat, which has no header yet, in the + menu
-	let showWorkingDirectoryChip = $derived(showWorkingDirectory && !deviceStore.isMobile && !!cwd);
+	let showWorkingDirectoryChip = $derived(showWorkingDirectory && !deviceStore.isMobile);
 	let isWorkingDirectoryInAddMenu = $derived(
-		showWorkingDirectory && (deviceStore.isMobile ? !conversationsStore.activeConversation : !cwd)
+		showWorkingDirectory && (!deviceStore.isMobile || !conversationsStore.activeConversation)
 	);
 
 	const pickers = useChatFormPickers({
