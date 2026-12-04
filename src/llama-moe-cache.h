@@ -4,7 +4,6 @@
 
 #include <map>
 #include <memory>
-#include <stdexcept>
 #include <vector>
 
 struct llama_model;
@@ -35,10 +34,6 @@ enum llama_moe_cache_scale {
     LLAMA_MOE_CACHE_SCALE_WEIGHT,
     LLAMA_MOE_CACHE_SCALE_INPUT,
     LLAMA_MOE_CACHE_SCALE_COUNT,
-};
-
-struct llama_moe_cache_unsupported : std::runtime_error {
-    using std::runtime_error::runtime_error;
 };
 
 // keeps recently and repeatedly used experts of host-resident MoE layers in a device buffer

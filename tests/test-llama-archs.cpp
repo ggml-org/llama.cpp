@@ -7,6 +7,7 @@
 #include "llama.h"
 #include "llama-cpp.h"
 #include "../src/llama-ext.h"
+#include "../ggml/src/ggml-backend-impl.h"
 
 #include <algorithm>
 #include <cinttypes>
@@ -1505,6 +1506,16 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
             }
             dev_configs.emplace_back(std::vector<ggml_backend_dev_t>{cpu, cpu},
                 "TP resident experts", LLAMA_SPLIT_MODE_TENSOR, false, 16*1024*1024);
+            static ggml_backend_device limited = *cpu;
+            limited.iface.supports_op = [](ggml_backend_dev_t, const ggml_tensor * op) {
+                if (op->op == GGML_OP_MUL_MAT_ID && op->src[2]->ne[1] > 1 &&
+                        strncmp(op->src[0]->name, "moe_cache.", 10) == 0) {
+                    return false;
+                }
+                return ggml_backend_dev_supports_op(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU), op);
+            };
+            dev_configs.emplace_back(std::vector<ggml_backend_dev_t>{cpu, &limited},
+                "TP cache fallback", LLAMA_SPLIT_MODE_TENSOR, true, 16*1024*1024);
             max_device_label_length = std::max(max_device_label_length, dev_configs.back().label.length());
         }
 

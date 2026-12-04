@@ -1161,9 +1161,6 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
         ggml_tensor * x_s = g.get_input_scale(w)  ? pimpl->get_scales(w, LLAMA_MOE_CACHE_SCALE_INPUT)  : nullptr;
         ggml_tensor * b   = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, experts->ne[0], w == layer.down_exps ? selected_experts->ne[0] : 1, selected_experts->ne[1]);
         if (!ggml_backend_supports_op(pimpl->backend(il), ggml_mul_mat_id_ext(ctx0, experts, b, selected_experts, w_s, x_s))) {
-            if (pimpl->tensor_parallel) {
-                throw llama_moe_cache_unsupported(std::string("tensor-parallel backend cannot compute cached experts: ") + w->name);
-            }
             return {};
         }
     }
@@ -1178,9 +1175,6 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
     // the callback reads the selected experts, uploads the missing ones and updates the slot map
     ggml_tensor * slots = ggml_get_rows(ctx0, slot_map, ids); // [1, n_expert_used*n_tokens]
     if (!ggml_backend_supports_op(pimpl->backend(il), slots)) {
-        if (pimpl->tensor_parallel) {
-            throw llama_moe_cache_unsupported("tensor-parallel backend cannot look up MoE cache slots");
-        }
         return {};
     }
     ggml_backend_sched_set_tensor_backend(g.sched, slots, pimpl->backend(il));

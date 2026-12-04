@@ -1846,13 +1846,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
         //const auto t_start_us = ggml_time_us();
 
-        try {
-            gf = model.build_graph(gparams);
-        } catch (const llama_moe_cache_unsupported & e) {
-            LLAMA_LOG_ERROR("%s: %s\n", __func__, e.what());
-            ret = GGML_STATUS_FAILED;
-            return nullptr;
-        }
+        gf = model.build_graph(gparams);
 
         //LLAMA_LOG_INFO("graph build time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
 
