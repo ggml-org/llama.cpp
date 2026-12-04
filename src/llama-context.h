@@ -330,6 +330,9 @@ private:
     // build the graph of a dummy ubatch of the specified size, without passing it to the scheduler
     ggml_cgraph * graph_build_reserve(uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx);
 
+    // use the requested activation type (BF16) if the model, its devices and every op of the reserve graphs support it, else F32
+    void resolve_act_type(const llama_memory_context_i * mctx, uint32_t n_seqs);
+
     // TODO: read/write lora adapters and cvec
     size_t state_write_data(llama_io_write_i & io);
     size_t state_read_data (llama_io_read_i  & io);
