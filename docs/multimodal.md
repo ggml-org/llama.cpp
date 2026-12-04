@@ -138,11 +138,6 @@ NOTE: some models may require large context window, for example: `-c 8192`
 # Capabilities: audio input, vision input
 (tool_name) -hf ggml-org/gemma-4-E2B-it-GGUF
 (tool_name) -hf ggml-org/gemma-4-E4B-it-GGUF
-
-# WeMM-Video (Tencent)
-# Capabilities: audio input, vision input
-# note: the audio tower ships as a separate audio.gguf; merge it with mmproj.gguf to use vision and audio together
-(tool_name) -hf tencent/WeMM-Video-35BA3B-GGUF
 ```
 
 ## Finding more models:
