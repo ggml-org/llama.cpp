@@ -117,8 +117,11 @@ void ggml_cuda_flash_attn_ext_compact_mask(
     const dim3 block_dim(256, 1, 1);
     const ggml_cuda_kernel_launch_params launch_params(blocks_num, block_dim, 0, stream);
     // the last group of queries is partial only if ncols1 does not divide n_queries
-    GGML_ASSERT(ncols1 == 1 || ncols1 == 8);
-    const auto kernel = ncols1 == 1       ? flash_attn_mask_to_sparse_indices<1, false> :
+    // ncols1 == 4: Volta sparse decode (the Volta MMA kernel needs ncols1*ncols2 >= 32)
+    GGML_ASSERT(ncols1 == 1 || ncols1 == 4 || ncols1 == 8);
+    const auto kernel = ncols1 == 1        ? flash_attn_mask_to_sparse_indices<1, false> :
+                        ncols1 == 4        ? (n_queries % 4 != 0 ? flash_attn_mask_to_sparse_indices<4, true> :
+                                                                   flash_attn_mask_to_sparse_indices<4, false>) :
                         n_queries % 8 != 0 ? flash_attn_mask_to_sparse_indices<8, true>  :
                                              flash_attn_mask_to_sparse_indices<8, false>;
     ggml_cuda_kernel_launch(kernel, launch_params,
@@ -217,7 +220,10 @@ bool ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(const int cc, const ggml_
     // the dense kernel handles up to 64/ncols2 queries per K/V pass, the single-query gather has to beat that
     const int64_t n_gather = (ncols1 == 1 ? std::min<int64_t>(Q->ne[1], 64/ncols2) : ncols1) * (int64_t) n_kv_max;
 
-    return ((GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc)) || amd_mfma_available(cc)) && dst->src[5] == nullptr &&
+    // Volta runs the sparse gather through its m8n8k4 MMA path, which only exists for >= 32 columns per CTA
+    const bool volta_sparse = GGML_CUDA_CC_IS_NVIDIA(cc) && volta_mma_available(cc) && ncols1*ncols2 >= 32;
+
+    return ((GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc)) || volta_sparse || amd_mfma_available(cc)) && dst->src[5] == nullptr &&
         mask != nullptr && n_kv_max > 0 && max_bias == 0.0f && logit_softcap == 0.0f &&
         mask->ne[0] == K->ne[1] && mask->ne[1] >= Q->ne[1] && mask->ne[2] == 1 &&
         K->ne[1] >= std::max<int64_t>(4096, GGML_CUDA_CC_IS_NVIDIA(cc) ? 2*n_gather : 2LL*n_kv_max);
@@ -230,6 +236,13 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1(ggml_backend_cuda_con
     const ggml_tensor * Q = dst->src[0];
 
 #if !defined(GGML_USE_MUSA)
+    // Volta: the MMA kernel needs >= 32 columns, so small batches use the 4-wide sparse gather
+    if constexpr (ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(DKQ, DV, 4, ncols2)) {
+        if (volta_mma_available(cc) && Q->ne[1] <= 4 && ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, 4, ncols2)) {
+            ggml_cuda_flash_attn_ext_mma_f16_case<DKQ, DV, 4, ncols2, type_K, type_V>(ctx, dst);
+            return;
+        }
+    }
     if constexpr (ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(DKQ, DV, 1, ncols2)) {
         // a sparse variant at the full tile width gathers the union of its queries once, prefer it for large batches
         constexpr bool has_wide_sparse = ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(DKQ, DV, 64/ncols2, ncols2);
@@ -824,6 +837,12 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     const best_fattn_kernel tile_kernel = Q->ne[0] == 576 && gqa_ratio % 4 != 0 ? BEST_FATTN_KERNEL_NONE : BEST_FATTN_KERNEL_TILE;
 
     if (volta_mma_available(cc) && Q->ne[0] != 40 && Q->ne[0] != 72) {
+        // sparse decode: the 4x8 MMA variant reads only the selected KV rows, cheaper than a dense pass even with 3 padding columns
+        if (Q->ne[1] <= 4 && ncols2 == 8 &&
+                ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(Q->ne[0], V->ne[0], 4, 8) &&
+                ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, 4, 8)) {
+            return BEST_FATTN_KERNEL_MMA_F16;
+        }
         if (can_use_vector_kernel && Q->ne[1] * ncols2 <= 2) {
             return BEST_FATTN_KERNEL_VEC;
         }
