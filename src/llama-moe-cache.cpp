@@ -670,15 +670,17 @@ struct llama_moe_cache::impl {
         std::vector<size_t> n_tensors(devices.size(), 0);
         size_t n_tensors_host = 0;
         for (group & g : groups) {
-            const device & d = devices[g.id];
+            device & d = devices[g.id];
             const int32_t n_expert  = g.ref[0]->ne[2];
             const size_t  budget    = (size_t) ((double) size*d.split/split_sum*g.host_bytes/d.host_bytes);
             int32_t high = std::min<size_t>(g.layers.size()*n_expert, INT32_MAX - n_zero - 1);
+            size_t planned_bytes = 0;
             while (g.n_slots < high) {
                 const int32_t mid = g.n_slots + (high - g.n_slots)/2 + 1;
                 const size_t bytes = alloc_size(g, mid);
                 if (bytes != SIZE_MAX && bytes <= budget) {
                     g.n_slots = mid;
+                    planned_bytes = bytes;
                 } else {
                     high = mid - 1;
                 }
@@ -687,6 +689,9 @@ struct llama_moe_cache::impl {
                 LLAMA_LOG_WARN("%s: MoE cache cannot fit the required expert slots of %zu layers, they are not cached\n", __func__, g.layers.size());
                 g.n_slots = 0;
                 continue;
+            }
+            if (no_alloc) {
+                d.buf_size += planned_bytes;
             }
             g.lru.init(model.layers.size(), n_expert, g.n_slots);
             size_t n_scales = 0;
@@ -785,7 +790,6 @@ struct llama_moe_cache::impl {
                     buf_host_size += GGML_PAD(ggml_nbytes(l.cpu_map), alignment_host);
                 }
             }
-            devices[g.id].buf_size += alloc_size(g, g.n_slots);
         }
 
         // with no_alloc, dummy buffers are attached so the memory use can still be measured, see llama_context::memory_breakdown
