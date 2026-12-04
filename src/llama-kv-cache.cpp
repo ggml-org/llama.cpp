@@ -2820,7 +2820,8 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
             sinfo.idxs[0][i] = i;
         }
 
-        head = 0;
+        // advance head past restored cells so SWA caches with free tail slots do not overwrite slot 0 immediately
+        head = cell_count < cells.size() ? cell_count : 0;
     }
 
     return true;
