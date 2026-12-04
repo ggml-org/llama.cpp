@@ -655,6 +655,7 @@ class MODEL_ARCH(IntEnum):
     CLEF             = auto()
     VLLM_DECISION2   = auto()
     CLEF_OMNI        = auto()
+    CLAIRIC          = auto()
     CLOVER_MOE       = auto()
     QWEN4EXP         = auto()
     PHI2             = auto()
@@ -1131,6 +1132,12 @@ class MODEL_TENSOR(IntEnum):
     DECISION_QUERY                = auto()
     DECISION_OPTION_MLP           = auto()
     DECISION_QUERY_MLP            = auto()
+    DECISION_ROUTE_OUT            = auto()
+    DECISION_READOUT              = auto()
+    DECISION_GROUP_UP             = auto()
+    DECISION_SLOT                 = auto()
+    DECISION_SLOT_RESIDUAL        = auto()
+    DECISION_LEXICAL              = auto()
     CONV1D               = auto()
     CONVNEXT_DW          = auto()
     CONVNEXT_NORM        = auto()
@@ -1689,6 +1696,7 @@ MODEL_ARCH_NAMES: dict[MODEL_ARCH, str] = {
     MODEL_ARCH.CLEF:             "clef",
     MODEL_ARCH.VLLM_DECISION2:   "vllm-decision2",
     MODEL_ARCH.CLEF_OMNI:        "clef-omni",
+    MODEL_ARCH.CLAIRIC:          "clairic",
     MODEL_ARCH.CLOVER_MOE:       "clover_moe",
     MODEL_ARCH.QWEN4EXP:         "qwen4exp",
     MODEL_ARCH.PHI2:             "phi2",
@@ -2164,6 +2172,12 @@ TENSOR_NAMES: dict[MODEL_TENSOR, str] = {
     MODEL_TENSOR.DECISION_QUERY:                "decision.query",
     MODEL_TENSOR.DECISION_OPTION_MLP:           "decision.option_mlp",
     MODEL_TENSOR.DECISION_QUERY_MLP:            "decision.query_mlp",
+    MODEL_TENSOR.DECISION_ROUTE_OUT:            "decision.route_out",
+    MODEL_TENSOR.DECISION_READOUT:              "decision.readout",
+    MODEL_TENSOR.DECISION_GROUP_UP:             "decision.group_up",
+    MODEL_TENSOR.DECISION_SLOT:                 "decision.slot",
+    MODEL_TENSOR.DECISION_SLOT_RESIDUAL:        "decision.slot_residual",
+    MODEL_TENSOR.DECISION_LEXICAL:              "decision.lexical",
     MODEL_TENSOR.CONV1D:                    "conv1d",
     MODEL_TENSOR.CONVNEXT_DW:               "convnext.{bid}.dw",
     MODEL_TENSOR.CONVNEXT_NORM:             "convnext.{bid}.norm",
@@ -3805,6 +3819,59 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
         MODEL_TENSOR.DECISION_SCALES,
         MODEL_TENSOR.DECISION_SCORER,
         MODEL_TENSOR.DECISION_SCORER_OUT,
+    ],
+    MODEL_ARCH.CLAIRIC: [
+        MODEL_TENSOR.TOKEN_EMBD,
+        MODEL_TENSOR.OUTPUT_NORM,
+        MODEL_TENSOR.OUTPUT,
+        MODEL_TENSOR.ATTN_NORM,
+        MODEL_TENSOR.ATTN_Q,
+        MODEL_TENSOR.ATTN_Q_NORM,
+        MODEL_TENSOR.ATTN_K,
+        MODEL_TENSOR.ATTN_K_NORM,
+        MODEL_TENSOR.ATTN_V,
+        MODEL_TENSOR.ATTN_OUT,
+        MODEL_TENSOR.ATTN_POST_NORM,
+        MODEL_TENSOR.ATTN_GATE,
+        MODEL_TENSOR.ATTN_QKV,
+        MODEL_TENSOR.ATTN_QKV_GATE,
+        MODEL_TENSOR.FFN_GATE,
+        MODEL_TENSOR.FFN_DOWN,
+        MODEL_TENSOR.FFN_UP,
+        MODEL_TENSOR.SSM_A,
+        MODEL_TENSOR.SSM_CONV1D,
+        MODEL_TENSOR.SSM_DT,
+        MODEL_TENSOR.SSM_NORM,
+        MODEL_TENSOR.SSM_BETA,
+        MODEL_TENSOR.SSM_ALPHA,
+        MODEL_TENSOR.SSM_BETA_ALPHA_CAT,
+        MODEL_TENSOR.SSM_OUT,
+        # extraction head
+        MODEL_TENSOR.TOKEN_TYPES,
+        MODEL_TENSOR.DEC_ATTN_NORM,
+        MODEL_TENSOR.DEC_ATTN_Q,
+        MODEL_TENSOR.DEC_ATTN_K,
+        MODEL_TENSOR.DEC_ATTN_V,
+        MODEL_TENSOR.DEC_ATTN_OUT,
+        MODEL_TENSOR.DEC_CROSS_ATTN_NORM,
+        MODEL_TENSOR.DEC_CROSS_ATTN_Q,
+        MODEL_TENSOR.DEC_CROSS_ATTN_K,
+        MODEL_TENSOR.DEC_CROSS_ATTN_V,
+        MODEL_TENSOR.DEC_CROSS_ATTN_OUT,
+        MODEL_TENSOR.DEC_FFN_NORM,
+        MODEL_TENSOR.DEC_FFN_DOWN,
+        MODEL_TENSOR.DEC_FFN_UP,
+        MODEL_TENSOR.DEC_OUTPUT_NORM,
+        MODEL_TENSOR.DECISION_HIDDEN_NORM,
+        MODEL_TENSOR.DECISION_QUERY_NORM,
+        MODEL_TENSOR.DECISION_PROJ_MEMORY,
+        MODEL_TENSOR.DECISION_PROJ_QUESTION,
+        MODEL_TENSOR.DECISION_ROUTE_OUT,
+        MODEL_TENSOR.DECISION_READOUT,
+        MODEL_TENSOR.DECISION_GROUP_UP,
+        MODEL_TENSOR.DECISION_SLOT,
+        MODEL_TENSOR.DECISION_SLOT_RESIDUAL,
+        MODEL_TENSOR.DECISION_LEXICAL,
     ],
     MODEL_ARCH.CLEF_OMNI: [
         MODEL_TENSOR.TOKEN_EMBD,
@@ -7736,6 +7803,7 @@ class DecisionType:
     H2O_LIGHTNING = "h2o-lightning"  # same as openjev, labels read after an answer prefill
     MINICPM_OCR_JEV = "openbmb-minicpm-ocr-jev"  # class scores of a value head read at the last token, one fixed task
     CLEF_OMNI = "cloudflare-clef-omni"  # same as clef on the Qwen3-Omni thinker, with audio input and no video input
+    CLAIRIC = "clairic"  # extraction head over the query token of each field, one row of typed readouts per field
 
 
 class VisionProjectorType:

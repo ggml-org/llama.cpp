@@ -5,6 +5,7 @@
 #include "server-chat.h"
 #include "server-common.h"
 #include "server-decision.h"
+#include "server-extraction.h"
 #include "server-http.h"
 #include "server-task.h"
 #include "server-queue.h"
@@ -1073,7 +1074,8 @@ public:
         return mtmd_cap.chat;
     }
 
-    server_decision_context decision;
+    server_decision_context   decision;
+    server_extraction_context extraction;
 
     server_queue    queue_tasks;
     server_response queue_results;
@@ -1357,6 +1359,7 @@ private:
 
         try {
             decision.init(model_tgt);
+            extraction.init(model_tgt);
         } catch (const std::exception & e) {
             SRV_ERR("failed to init decision model: %s\n", e.what());
             return false;
@@ -2512,7 +2515,21 @@ private:
 
         const auto & decision = slot.task->decision;
 
-        if (decision.pooled) {
+        if (decision.extract) {
+            // extraction head: one row per query span
+            for (size_t i = 0; i < decision.span_types.size(); i++) {
+                const int32_t type = decision.span_types[i];
+                if (type < LLAMA_POOL_SPAN_TYPE_EXTRACT_NUMBER || type > LLAMA_POOL_SPAN_TYPE_EXTRACT_ESTIMATE) {
+                    continue;
+                }
+                const float * embd = llama_get_embeddings_pool_span(slot.ctx_tgt, i + 1);
+                if (embd == nullptr) {
+                    send_error(slot, "failed to get the result of the extraction head", ERROR_TYPE_SERVER);
+                    return;
+                }
+                res->scores.insert(res->scores.end(), embd, embd + LLAMA_EXTRACT_ROW_SIZE);
+            }
+        } else if (decision.pooled) {
             const float * embd = llama_get_embeddings_seq(slot.ctx_tgt, slot.id);
             if (embd == nullptr) {
                 send_error(slot, "failed to get the class scores", ERROR_TYPE_SERVER);
@@ -4466,7 +4483,7 @@ private:
                         add_ok &= batch.add(slot.id,
                             cur_tok,
                             /* pos       = */ slot.prompt.tokens.pos_next(),
-                            /* output    = */ slot.need_embd(),
+                            /* output    = */ slot.need_embd() && !slot.task->decision.extract,
                             /* is_prompt = */ true);
                         slot.set_batch_decision(batch, slot.prompt.n_tokens());
                         slot.prompt.tokens.push_back(cur_tok);
@@ -4593,7 +4610,7 @@ private:
                 const bool add_ok = batch.add(slot.id,
                     cur_tok,
                     /* pos       = */ slot.prompt.tokens.pos_next(),
-                    /* output    = */ slot.need_embd(),
+                    /* output    = */ slot.need_embd() && !slot.task->decision.extract,
                     /* is_prompt = */ true);
                 GGML_ASSERT(add_ok);
                 slot.set_batch_decision(batch, cur_token_idx);
@@ -4665,7 +4682,9 @@ private:
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
         queue_tasks.yield_to_queue([&]() {
-            ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+            // an extraction head reads its prompt without memory
+            const bool is_extract = batch.slot_batched && batch.slot_batched->task && batch.slot_batched->task->decision.extract;
+            ret = llama_process(ctx_tgt, is_extract ? LLAMA_PROCESS_TYPE_ENCODE : LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
             if (ret == 0 && has_output) {
                 llama_synchronize(ctx_tgt);
             }
@@ -4821,6 +4840,10 @@ private:
 
                 if (slot.task->type == SERVER_TASK_TYPE_DECISION) {
                     send_decision(slot, batch.view, slot.i_batch - off);
+                    if (slot.task->decision.extract) {
+                        // the prompt was not stored in the memory of the context
+                        slot.prompt_clear();
+                    }
                     slot.release();
                     slot.i_batch = -1;
                     return;
@@ -6598,6 +6621,64 @@ void server_routes::init_routes() {
                 {"output_tokens", 0},
             }},
         });
+        return res;
+    };
+
+    this->post_extraction = [this](const server_http_req & req) {
+        auto res = create_response();
+        const auto & extraction = ctx_server.extraction;
+        if (!extraction.supported) {
+            res->error(format_error_response("This model is not an extraction model", ERROR_TYPE_NOT_SUPPORTED));
+            return res;
+        }
+
+        const json body    = json::parse(req.body);
+        const auto request = extraction.parse_request(body);
+
+        // all the fields are read in one prompt
+        auto & rd = res->rd;
+        {
+            std::vector<server_task> tasks;
+            server_task task = server_task(SERVER_TASK_TYPE_DECISION);
+            task.id = rd.get_new_id();
+            extraction.fill_task(request, task);
+            tasks.push_back(std::move(task));
+            rd.post_tasks(std::move(tasks));
+        }
+
+        auto all_results = rd.wait_for_all(req.should_stop);
+
+        if (all_results.is_terminated) {
+            return res; // connection is closed
+        } else if (all_results.error) {
+            res->error(all_results.error->to_json());
+            return res;
+        }
+
+        auto * result = dynamic_cast<server_task_result_decision *>(all_results.results[0].get());
+        GGML_ASSERT(result != nullptr);
+
+        bool truncated = false;
+        const json answers = extraction.format_answers(request, result->scores, truncated);
+
+        const int32_t n_state = extraction.n_state_tokens(request);
+        json content = json{
+            {"model",     meta->model_name},
+            {"answers",   answers},
+            {"truncated", truncated},
+            {"usage",     {
+                {"state_tokens",  n_state},
+                {"image_tokens",  0},
+                {"schema_tokens", std::max(0, result->n_tokens - n_state)},
+                {"input_tokens",  result->n_tokens},
+                {"output_tokens", 0},
+                {"passes",        1},
+            }},
+        };
+        if (request.return_state_text) {
+            content["state_text"] = request.state;
+        }
+        res->ok(content);
         return res;
     };
 

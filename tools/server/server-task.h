@@ -220,6 +220,9 @@ struct server_task {
         // if set, the outputs are the pooled embeddings of the sequence, one score per class
         bool                     pooled = false;
 
+        // if set, the prompt is read by an extraction head without memory, the outputs are the rows of its query spans
+        bool                     extract = false;
+
         // first prompt position that is read, -1 if none
         int32_t pos_first() const {
             int32_t pos = pointer;

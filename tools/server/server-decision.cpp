@@ -44,6 +44,11 @@ void server_decision_context::init(const llama_model * model) {
         return;
     }
 
+    // an extraction model, see server-extraction.h
+    if (model_type == COMMON_DECISION_TYPE_CLAIRIC) {
+        return;
+    }
+
     const std::string prefix    = decision_meta_str(model, "general.architecture") + ".decision.";
     const std::string type_name = decision_meta_str(model, prefix + "type");
 
