@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+
 from typing import Iterable, cast
 
 import torch
@@ -13,7 +15,9 @@ from .qwen import _LinearAttentionVReorderBase, _Qwen35MRopeMixin
 from .qwen3vl import Qwen3VLVisionModel
 
 
-@ModelBase.register("Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLM")
+@ModelBase.register("Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLM",
+                    "Qwen4MoeForConditionalGeneration", "Qwen4MoeForCausalLM",
+                    "Qwen4ForConditionalGeneration", "Qwen4ForCausalLM")
 @ModelBase.example("Qwen/Qwen3.8-Flash-Next")
 class Qwen4ExpTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
     """Qwen3.8-Flash-Next.
@@ -34,6 +38,34 @@ class Qwen4ExpTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
         "fc_hidden":              "nextn_fc_hidden",
         "hyper_connection_mixer": "nextn_hc_head",
     }
+
+    def get_vocab_base_pre(self, tokenizer) -> str:
+        res = super().get_vocab_base_pre(tokenizer)
+        # Qwen4 hashes like Qwen3.5 but is tiktoken-encoded (ignore_merges): tag it "qwen4" (as upstream), which the
+        # runtime maps to the Qwen3.5 pre-tokenizer with merges ignored
+        tokenizer_json = self.dir_model / "tokenizer.json"
+        if res == "qwen35" and tokenizer_json.is_file():
+            with open(tokenizer_json, encoding="utf-8") as f:
+                if json.load(f).get("model", {}).get("ignore_merges"):
+                    res = "qwen4"
+        return res
+
+    def set_vocab(self):
+        # Qwen/Qwen4-35B-A3B has no tokenizer.json at the root (tiktoken.model + custom code there); the HF-compatible
+        # tokenizer is in tokenizer-compat/ (as upstream reads it). A DFlash drafter borrows this method with ITS
+        # instance (conversion/qwen.py DFlashModel.set_vocab -> target_cls.set_vocab(self)), so a zero-argument
+        # super() would raise TypeError there: take the parent from the instance actually passed.
+        parent = super(Qwen4ExpTextModel, self) if isinstance(self, Qwen4ExpTextModel) else super(type(self), self)
+        compat = self.dir_model / "tokenizer-compat"
+        if (self.dir_model / "tokenizer.json").is_file() or not (compat / "tokenizer.json").is_file():
+            parent.set_vocab()
+            return
+        dir_model = self.dir_model
+        self.dir_model = compat
+        try:
+            parent.set_vocab()
+        finally:
+            self.dir_model = dir_model
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -260,7 +292,7 @@ class Qwen4ExpTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
             )
 
 
-@ModelBase.register("Qwen4ExpForConditionalGeneration")
+@ModelBase.register("Qwen4ExpForConditionalGeneration", "Qwen4MoeForConditionalGeneration", "Qwen4ForConditionalGeneration")
 @ModelBase.example("Qwen/Qwen3.8-Flash-Next")
 class Qwen4ExpVisionModel(Qwen3VLVisionModel):
     """The vision tower is an unmodified Qwen3-VL ViT."""
