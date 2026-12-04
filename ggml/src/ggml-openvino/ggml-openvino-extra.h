@@ -262,6 +262,11 @@ bool ggml_openvino_npu_is_4000();
 // Snapshot (MTP) graphs still use the op.
 bool ggml_openvino_gdn_decompose_enabled();
 
+// On GPU, a plain GATED_DELTA_NET on recurrent cache cells runs as a PagedGatedDeltaNet that updates the cache in place
+// (openvino/paged_gdn_fusion.cpp). Default: on when the GPU plugin supports the op. GGML_OPENVINO_DISABLE_PAGED_GDN=1
+// turns it off.
+bool ggml_openvino_paged_gdn_enabled();
+
 // Translate the MoE block of a model (router, experts, expert sum) into the batched form of the NPUW MoE support:
 // every expert is computed (Tile + batched MatMul) and weighted by scattered router scores, and NPUW runs only the
 // routed experts. The NPU has no GatherMatmul.

@@ -10,6 +10,7 @@
 #include "model-cache.h"
 #include "openvino/frontend.h"
 #include "openvino/input_model.h"
+#include "openvino/paged_gdn_fusion.h"
 #include "openvino/recurrent_replay_fusion.h"
 
 #include <algorithm>
@@ -1958,6 +1959,7 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::share
             }
         }
 
+        ov::frontend::ggml::prepare_paged_gdn_banks(*ggml_decoder);
         ov_raw_infer_start = ggml_time_us();
         try {
             infer_request->infer();

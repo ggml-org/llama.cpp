@@ -17,6 +17,7 @@ Contents:
 - [Replay graph contract](#replay-graph-contract)
 - [Convolution cache stores](#convolution-cache-stores)
 - [GPU replay fusion](#gpu-replay-fusion)
+- [Plain GDN on PagedGatedDeltaNet](#plain-gdn-on-pagedgateddeltanet)
 - [Stable multi-slot draft sampling](#stable-multi-slot-draft-sampling)
 - [Compiled models and the cache](#compiled-models-and-the-cache)
 - [Testing and profiling](#testing-and-profiling)
@@ -119,7 +120,17 @@ The fused GPU computation uses two stages:
 - Identity reorder sources need no scratch writes.
 - In-place execution removes the spare full output bank, not every cache read or internal memory transaction.
 
-## Stable multi-slot draft sampling
+## Plain GDN on PagedGatedDeltaNet
+
+Without replay (`n_rs_seq=0`), a GPU graph runs each `GGML_OP_GATED_DELTA_NET` whose state is one recurrent cache cell per sequence as the existing `ov::op::internal::PagedGatedDeltaNet`, the op that OpenVINO GenAI uses for linear attention:
+
+- The state table is the cache bank itself, a caller-owned GPU USM `Parameter`. A cell (`[H_v, S_v, S_k]`, `S_k` contiguous) is one row of the table, so no transpose is needed.
+- Sequence `s` reads and writes row `head + s` (`block_indices = [head + s, head + s]`, `cache_interval = 0`). `head` is the runtime input `rs_slot_begin_<state write-back>`. The bank is no longer a model output.
+- Before the inference, `prepare_paged_gdn_banks()` clears the reset cells and, when `s_copy` is not the identity, copies the source cells into cells `head..head + n_rs` on the device. All sources are read before any cell is written, as in GGML.
+- The op keeps the table in FP32: f16 conversion is disabled on the node and the table input is precision-sensitive. A converted copy would receive the update instead of the cache.
+- The convolution state keeps the standard-op path: `PagedCausalConv1D` stores `K` columns per channel, the GGML cell `K - 1`.
+
+It needs a GPU plugin with `PagedGatedDeltaNet` (queried once). `GGML_OPENVINO_DISABLE_PAGED_GDN=1` turns it off.## Stable multi-slot draft sampling
 
 The MTP draft graph keeps the same node names and candidate-output ports for every subset of active slots, so one compiled draft model serves all subsets.
 
