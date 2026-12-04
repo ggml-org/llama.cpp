@@ -260,7 +260,7 @@ class MetricsTests(unittest.TestCase):
             metrics.write_report(report, meta, rows)
         self.assertIn(name, report.read_text())
 
-@unittest.skipUnless(shutil.which('c++filt'), 'c++filt not available')
+    @unittest.skipUnless(shutil.which('c++filt'), 'c++filt not available')
     def test_demangled_report_resolves_ggml_types(self):
         name = '_Z6kernelIL9ggml_type2ELS0_43ELS0_99EEvv'
         write_records(self.base, 'a.opt.yaml', {name: {'Occupancy': 5}})
@@ -275,7 +275,6 @@ class MetricsTests(unittest.TestCase):
         self.assertIn('void kernel<GGML_TYPE_Q4_0, GGML_TYPE_F8_E4M3, (ggml_type)99>()', report.read_text())
         self.assertNotIn(name, report.read_text())
         self.assertNotIn(4, metrics.load_ggml_types())
-
 
     def test_small_baseline_code_size_filter(self):
         base = {'Occupancy': 10, 'NumVGPR': 4, 'VGPRSpill': 0, 'SGPRSpill': 0}
