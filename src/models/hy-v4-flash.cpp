@@ -653,6 +653,7 @@ public:
         return mctx->get_n_kv()/kpool + n_seq_max;
     }
 
+    ggml_tensor * out_ids = nullptr;
     ggml_tensor * pool_idxs = nullptr; // I32 [kpool, n_pool]
     ggml_tensor * pool_pos  = nullptr; // I32 [n_pool*n_pos_per_embd]
     ggml_tensor * pool_mask = nullptr; // F16 [n_pool, n_tokens]
@@ -787,7 +788,7 @@ ggml_tensor * llama_model_hy_v4_flash::graph::build_pool_select(
     ggml_tensor * tail = hparams.indexer_kpool_select_tail ? inp_pool->tail_idxs : nullptr;
 
     // Export selected cell IDs only when a DFly2 draft needs a sparse prefix.
-    const bool capture = n_kv > hparams.indexer_top_k && std::find(cparams.dfly_layers.begin(), cparams.dfly_layers.end(), il) != cparams.dfly_layers.end();
+    const bool capture = n_outputs > 0 && n_kv > hparams.indexer_top_k && std::find(cparams.dfly_layers.begin(), cparams.dfly_layers.end(), il) != cparams.dfly_layers.end();
     ggml_tensor * cells = nullptr;
     if (capture || !cparams.fused_top_k_mask) {
         // a pick scored -inf is only taken once every visible pool is, so its cells are either hidden by the kq_mask or already kept
@@ -799,9 +800,10 @@ ggml_tensor * llama_model_hy_v4_flash::graph::build_pool_select(
         }
     }
     if (capture) {
-        res->t_dfly_sel[il] = cells;
-        ggml_set_output(cells);
-        ggml_build_forward_expand(gf, cells);
+        auto * selected = n_outputs == n_tokens ? cells : ggml_get_rows(ctx0, cells, inp_pool->out_ids);
+        res->t_dfly_sel[il] = selected;
+        ggml_set_output(selected);
+        ggml_build_forward_expand(gf, selected);
     }
 
     if (cparams.fused_top_k_mask) {
@@ -980,6 +982,7 @@ llama_model_hy_v4_flash::graph::graph(const llama_model & model, const llm_graph
     llm_graph_input_pool * inp_pool = build_inp_pool(inp_attn);
 
     ggml_tensor * inp_out_ids = build_inp_out_ids();
+    inp_pool->out_ids = inp_out_ids;
 
     // Engram gathers go before the token embeddings, so the mixed embd copies after them land on the GPU
     // and the host split keeps only small single threaded lookups

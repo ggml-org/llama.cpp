@@ -3362,7 +3362,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
         case LLM_ARCH_DFLASH:
             {
                 // DFly2 reads the target model's cached MLA latents directly (zero extra draft KV cache)
-                if (hparams.indexer_top_k > 0) {
+                if (llama_model_dflash_variant(this) == LLAMA_DFLASH_VARIANT_DFLY2) {
                     res = nullptr;
                     break;
                 }
@@ -4127,7 +4127,7 @@ bool llama_model_has_encoder(const llama_model * model) {
         case LLM_ARCH_T5:
         case LLM_ARCH_T5ENCODER:
         case LLM_ARCH_EAGLE3:    return true;
-        case LLM_ARCH_DFLASH:    return model->hparams.indexer_top_k == 0;
+        case LLM_ARCH_DFLASH:    return llama_model_dflash_variant(model) != LLAMA_DFLASH_VARIANT_DFLY2;
         default:                 return false;
     }
 }
@@ -4135,7 +4135,7 @@ bool llama_model_has_encoder(const llama_model * model) {
 bool llama_model_has_decoder(const llama_model * model) {
     switch (model->arch) {
         case LLM_ARCH_T5ENCODER: return false;
-        case LLM_ARCH_DFLASH:    return model->hparams.indexer_top_k == 0;
+        case LLM_ARCH_DFLASH:    return llama_model_dflash_variant(model) != LLAMA_DFLASH_VARIANT_DFLY2;
         default:                 return true;
     }
 }
@@ -4315,6 +4315,49 @@ static void llama_tensor_rows_to_f32(const ggml_tensor * tensor, int64_t row0, i
     } else {
         GGML_ABORT("unsupported tensor type for dequantization: %s", ggml_type_name(tensor->type));
     }
+}
+
+void llama_model_base::split_mla_kv_b(ggml_tensor * fused, ggml_tensor *& wk, ggml_tensor *& wv) {
+    const int64_t rank   = hparams.n_lora_kv;
+    const int64_t n_k    = hparams.n_embd_head_k_mla() - hparams.n_rot();
+    const int64_t n_v    = hparams.n_embd_head_v_mla();
+    const int64_t n_head = hparams.n_head();
+    if (fused->type != GGML_TYPE_F32 && !ggml_get_type_traits(fused->type)->to_float) {
+        throw std::runtime_error(format("unsupported MLA projection type %s for %s", ggml_type_name(fused->type), fused->name));
+    }
+
+    ggml_context_ptr ctx { ggml_init({2 * ggml_tensor_overhead(), nullptr, true}) };
+    wk = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, n_k, rank, n_head);
+    wv = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, rank, n_v, n_head);
+    ggml_format_name(wk, "%s.K", fused->name);
+    ggml_format_name(wv, "%s.V", fused->name);
+
+    auto buft = ggml_backend_buffer_get_type(fused->buffer);
+    ggml_backend_buffer_ptr buf { no_alloc() ? ggml_backend_buft_alloc_buffer(buft, 0) :
+                                               ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft) };
+    if (!buf) {
+        throw std::runtime_error(format("failed to allocate MLA projections for %s", fused->name));
+    }
+    ggml_backend_buffer_set_usage(buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    if (no_alloc()) {
+        wk->buffer = wv->buffer = buf.get();
+    } else {
+        std::vector<float> head((n_k + n_v) * rank);
+        std::vector<float> key(n_k * rank);
+        for (int64_t h = 0; h < n_head; ++h) {
+            llama_tensor_rows_to_f32(fused, h * (n_k + n_v), n_k + n_v, head.data());
+            for (int64_t k = 0; k < n_k; ++k) {
+                for (int64_t j = 0; j < rank; ++j) {
+                    key[j * n_k + k] = head[k * rank + j];
+                }
+            }
+            ggml_backend_tensor_set(wk, key.data(), h * wk->nb[2], wk->nb[2]);
+            ggml_backend_tensor_set(wv, head.data() + n_k * rank, h * wv->nb[2], wv->nb[2]);
+        }
+    }
+    std::vector<ggml_backend_buffer_ptr> buffers;
+    buffers.emplace_back(std::move(buf));
+    pimpl->ctxs_bufs.emplace_back(std::move(ctx), std::move(buffers));
 }
 
 uint32_t llama_model_get_tok_embd(const struct llama_model * model, float * out) {

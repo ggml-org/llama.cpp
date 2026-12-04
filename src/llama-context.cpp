@@ -2356,10 +2356,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     int64_t n_outputs_prev = 0;
     int64_t n_tokens_prev  = 0;
 
-    if (!cparams.dfly_layers.empty()) {
+    if (dfly_cache) {
         for (const auto & token : batch_inp.tokens) {
             for (auto seq : token.seq_ids) {
-                dfly_rows.erase(seq);
+                dfly_cache->discard_dfly_rows(seq, 0);
             }
         }
     }
@@ -2575,28 +2575,45 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             embd_batch_idxs.insert(embd_batch_idxs.end(), batch_idxs.begin(), batch_idxs.end());
         }
 
-        // Hy4's result embedding is the normalized hidden state, cropped to verifier output positions.
-        if (!cparams.dfly_layers.empty() && n_outputs > 0) {
+        if (dfly_cache && n_outputs > 0) {
+            auto * embd = res->get_embd();
+            GGML_ASSERT(embd && embd->type == GGML_TYPE_F32 && embd->ne[0] == hparams.n_embd);
+            std::vector<float> hidden(ggml_nelements(embd));
+            std::map<int32_t, std::vector<int32_t>> picks;
+            for (const auto & [il, indices] : res->t_dfly_sel) {
+                picks[il].resize(ggml_nelements(indices));
+            }
+
+            // Allocate all destinations before queueing transfers to them.
+            auto fetch = [&](ggml_tensor * t, void * data) {
+                GGML_ASSERT(ggml_is_contiguous(t) && t->ne[1] == n_outputs);
+                auto * backend = ggml_backend_sched_get_tensor_backend(sched.get(), t);
+                ggml_backend_tensor_get_async(backend, t, data, 0, ggml_nbytes(t));
+            };
+            fetch(embd, hidden.data());
+            for (const auto & [il, indices] : res->t_dfly_sel) {
+                fetch(indices, picks.at(il).data());
+            }
             ggml_backend_sched_synchronize(sched.get());
-            auto * hidden = res->get_embd();
-            GGML_ASSERT(hidden && hidden->type == GGML_TYPE_F32 && hidden->ne[1] == n_outputs);
-            int32_t output = 0;
+
+            size_t output = 0;
             for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
                 if (!ubatch.output[i]) {
                     continue;
                 }
-                dfly_row row;
-                row.hidden.resize(hidden->ne[0]);
-                ggml_backend_tensor_get(hidden, row.hidden.data(), output++ * hidden->nb[1], row.hidden.size() * sizeof(float));
-                for (const auto & [il, indices] : res->t_dfly_sel) {
-                    auto & picks = row.picks[il];
-                    picks.resize(indices->ne[0]);
-                    ggml_backend_tensor_get(indices, picks.data(), i * indices->nb[1], picks.size() * sizeof(int32_t));
+                auto & row = dfly_cache->dfly_rows[{ubatch.seq_id[i][0], ubatch.pos[i]}];
+                const auto h = hidden.begin() + output * hparams.n_embd;
+                row.hidden.assign(h, h + hparams.n_embd);
+                row.picks.clear();
+                for (const auto & [il, data] : picks) {
+                    const size_t width = data.size() / n_outputs;
+                    const auto first = data.begin() + output * width;
+                    row.picks[il].assign(first, first + width);
                 }
                 for (int32_t j = 1; j < ubatch.n_seq_id[i]; ++j) {
-                    dfly_rows[ubatch.seq_id[i][j]][ubatch.pos[i]] = row;
+                    dfly_cache->dfly_rows[{ubatch.seq_id[i][j], ubatch.pos[i]}] = row;
                 }
-                dfly_rows[ubatch.seq_id[i][0]][ubatch.pos[i]] = std::move(row);
+                ++output;
             }
         }
 
@@ -5279,11 +5296,17 @@ llama_context * llama_get_ctx_other(struct llama_context * ctx) {
 }
 
 void llama_context::set_dfly_capture(const llama_model * draft) {
+    if (dfly_cache) {
+        dfly_cache->dfly_rows.clear();
+        dfly_cache = nullptr;
+    }
     cparams.dfly_layers.clear();
     if (model.arch == LLM_ARCH_HY_V4_FLASH && llama_model_dflash_variant(draft) == LLAMA_DFLASH_VARIANT_DFLY2) {
-        cparams.dfly_layers = draft->target_layer_ids;
+        dfly_cache = dynamic_cast<llama_kv_cache_dsa_iswa *>(memory.get());
+        if (dfly_cache) {
+            cparams.dfly_layers = draft->target_layer_ids;
+        }
     }
-    dfly_rows.clear();
     sched_need_reserve = true;
 }
 
@@ -5293,7 +5316,7 @@ int32_t llama_context::dfly_draft(
     const auto & hp = model.hparams;
     auto * ctx_tgt = cparams.ctx_other;
     if (!ctx_tgt || !draft_out || n_draft_max <= 0 || llama_model_dflash_variant(&model) != LLAMA_DFLASH_VARIANT_DFLY2 ||
-            seq_id < 0 || (uint32_t) seq_id >= ctx_tgt->get_cparams().n_seq_max ||
+            seq_id < 0 || (uint32_t) seq_id >= (ctx_tgt->cparams.kv_unified ? LLAMA_MAX_SEQ : ctx_tgt->cparams.n_seq_max) ||
             anchor_token < 0 || (uint32_t) anchor_token >= model.vocab.n_tokens() ||
             anchor_pos < 1 || anchor_pos > INT32_MAX - (int32_t) hp.dflash_block_size) {
         return 0;
@@ -5318,8 +5341,8 @@ int32_t llama_context::dfly_draft(
     // Only the speculative suffix can lie past the anchor.
     const size_t n_context = positions.size() - std::distance(end, positions.end());
     const bool sparse = n_context > hp.indexer_top_k;
-    const auto & rows = ctx_tgt->dfly_rows[seq_id];
-    const auto captured = rows.find(anchor_pos - 1);
+    const auto & rows = cache->dfly_rows;
+    const auto captured = rows.find({seq_id, anchor_pos - 1});
     if (captured == rows.end() && (!h_prev || sparse)) {
         return 0;
     }

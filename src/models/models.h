@@ -1633,6 +1633,7 @@ struct llama_model_eagle3 : public llama_model_base {
 
 struct llama_model_dflash : public llama_model_base {
     llama_model_dflash(const struct llama_model_params & params) : llama_model_base(params) {}
+    bool load_tensors(llama_model_loader & ml) override;
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
     uint32_t graph_nodes_per_tensor() const override;
@@ -1683,6 +1684,8 @@ struct llama_model_dflash : public llama_model_base {
     struct ggml_tensor * dfly_corr_kv = nullptr;
     struct ggml_tensor * dfly_corr_knorm = nullptr;
     struct ggml_tensor * dfly_corr_kvb = nullptr;
+    struct ggml_tensor * dfly_corr_wk = nullptr;
+    struct ggml_tensor * dfly_corr_wv = nullptr;
     struct ggml_tensor * dfly_corr_out = nullptr;
     struct ggml_tensor * dfly_corr_sinks = nullptr;
     struct ggml_tensor * dfly_block_sinks = nullptr;

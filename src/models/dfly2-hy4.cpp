@@ -19,8 +19,8 @@ void llama_model_dflash::load_hparams_dfly2_hy4(llama_model_loader & ml) {
     }
     ml.get_arr(LLM_KV_DFLASH_TARGET_KV_LAYERS, target_layer_ids);
     ml.get_arr(LLM_KV_DFLASH_TARGET_INDEX_LAYERS, index);
-    if (target_layer_ids != std::vector<int32_t>({33, 37, 41}) || target_layer_ids != index || hp.n_layer() != n_kv ||
-            hp.dflash_block_size != 6 || hp.n_embd != 3072 || hp.n_head() != 32 || hp.n_rot() != 64) {
+    if (target_layer_ids != std::vector<int32_t>({33, 37, 41}) || target_layer_ids != index || hp.n_layer_all != n_kv || hp.n_layer_nextn != 0 ||
+            hp.dflash_block_size != 6 || hp.n_embd != 3072) {
         throw std::runtime_error("unsupported DFly2 layout (expected Hy4-flash B6)");
     }
     bool causal, sample_from_anchor, has_confidence;
@@ -44,10 +44,15 @@ void llama_model_dflash::load_hparams_dfly2_hy4(llama_model_loader & ml) {
     ml.get_key_or_arr(LLM_KV_SWIGLU_CLAMP_EXP, hp.swiglu_clamp_exp, hp.n_layer_all);
     // AngelSpec clamps the routed expert inputs only for this checkpoint.
     if (hp.n_lora_q != 1024 || hp.n_lora_kv != 512 || hp.n_embd_head_k_mla() != 256 ||
-            hp.n_embd_head_v_mla() != 256 || hp.n_expert != 128 || hp.n_expert_used() != 3 ||
+            hp.n_embd_head_v_mla() != 256 || hp.n_expert != 128 ||
             hp.n_expert_latent != 1536 || hp.n_expert_shared != 1 || hp.indexer_top_k != 2048 ||
-            hp.n_ff_exp() != 1536 || hp.expert_gating_func != LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID) {
+            hp.expert_gating_func != LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID) {
         throw std::runtime_error("incompatible Hy4-flash B6 dimensions");
+    }
+    for (uint32_t il = 0; il < hp.n_layer(); ++il) {
+        if (hp.n_head(il) != 32 || hp.n_rot(il) != 64 || hp.n_ff_exp(il) != 1536 || hp.n_expert_used(il) != 3) {
+            throw std::runtime_error(format("incompatible Hy4-flash B6 dimensions in layer %u", il));
+        }
     }
 }
 
@@ -57,6 +62,14 @@ void llama_model_dflash::load_tensors_dfly2_hy4() {
     if (n_vocab != 120832 || vocab.token_mask() != 120009) {
         throw std::runtime_error("DFly2 requires the Hy4-flash vocabulary");
     }
+
+    auto load_sink = [&](const LLM_TN_IMPL & name) {
+        ggml_tensor * sink = create_tensor(name, {n_head}, 0);
+        if (sink->type != GGML_TYPE_F32) {
+            throw std::runtime_error(format("DFly2 attention sink %s must be F32", sink->name));
+        }
+        return sink;
+    };
 
     const int64_t q_lora_rank       = hparams.n_lora_q;
     const int64_t kv_lora_rank      = hparams.n_lora_kv;
@@ -82,8 +95,8 @@ void llama_model_dflash::load_tensors_dfly2_hy4() {
     dfly_corr_knorm = create_tensor(tn(LLM_TENSOR_DFLY_CORR_KNORM, "weight"), {kv_lora_rank}, 0);
     dfly_corr_kvb = create_tensor(tn(LLM_TENSOR_DFLY_CORR_KVB, "weight"), {kv_lora_rank, n_head*(qk_nope_head_dim+n_embd_head_v_mla)}, 0);
     dfly_corr_out = create_tensor(tn(LLM_TENSOR_DFLY_CORR_OUT, "weight"), {n_head*n_embd_head_v_mla, n_embd}, 0);
-    dfly_corr_sinks = create_tensor(tn(LLM_TENSOR_DFLY_CORR_SINKS, "weight"), {n_head}, 0);
-    dfly_block_sinks = create_tensor(tn(LLM_TENSOR_DFLY_BLOCK_SINKS, "weight"), {n_head}, 0);
+    dfly_corr_sinks = load_sink(tn(LLM_TENSOR_DFLY_CORR_SINKS, "weight"));
+    dfly_block_sinks = load_sink(tn(LLM_TENSOR_DFLY_BLOCK_SINKS, "weight"));
     dfly_block_gate = create_tensor(tn(LLM_TENSOR_DFLY_BLOCK_GATE, "weight"), {2*n_embd, n_head}, 0);
     dfly_block_rel_bias = create_tensor(tn(LLM_TENSOR_DFLY_BLOCK_REL_BIAS, "weight"), {16, n_head}, 0);
     dfly_block_gate_bias = create_tensor(tn(LLM_TENSOR_DFLY_BLOCK_GATE_BIAS, "weight"), {16, n_head}, 0);
@@ -98,7 +111,7 @@ void llama_model_dflash::load_tensors_dfly2_hy4() {
         layer.wkv_a_mqa      = create_tensor(tn(LLM_TENSOR_ATTN_KV_A_MQA,  "weight", i), { n_embd, kv_lora_rank + n_rot }, 0);
         layer.attn_kv_a_norm = create_tensor(tn(LLM_TENSOR_ATTN_KV_A_NORM, "weight", i), { kv_lora_rank }, 0);
         layer.wkv_b = create_tensor(tn(LLM_TENSOR_DFLY_KV_B, "weight", i), {kv_lora_rank, n_head*(qk_nope_head_dim+n_embd_head_v_mla)}, 0);
-        layer.attn_sinks     = create_tensor(tn(LLM_TENSOR_ATTN_SINKS,     "weight", i), { n_head }, 0);
+        layer.attn_sinks     = load_sink(tn(LLM_TENSOR_ATTN_SINKS,     "weight", i));
         layer.wqkv_gate      = create_tensor(tn(LLM_TENSOR_ATTN_GATE,      "weight", i), { n_embd, n_head * n_embd_head_v_mla }, 0);
         layer.wo             = create_tensor(tn(LLM_TENSOR_ATTN_OUT,       "weight", i), { n_head * n_embd_head_v_mla, n_embd }, 0);
         layer.attn_post_norm = create_tensor(tn(LLM_TENSOR_ATTN_POST_NORM, "weight", i), { n_embd }, 0);
@@ -116,6 +129,19 @@ void llama_model_dflash::load_tensors_dfly2_hy4() {
         layer.ffn_down_shexp = create_tensor(tn(LLM_TENSOR_FFN_DOWN_SHEXP, "weight", i), {ff, n_embd}, 0);
         layer.ffn_post_norm = create_tensor(tn(LLM_TENSOR_DFLY_COMBINE_NORM, "weight", i), {n_embd}, 0);
     }
+}
+
+bool llama_model_dflash::load_tensors(llama_model_loader & ml) {
+    if (!llama_model_base::load_tensors(ml)) {
+        return false;
+    }
+    if (variant == VARIANT_DFLY2) {
+        for (auto & layer : layers) {
+            split_mla_kv_b(layer.wkv_b, layer.wk_b, layer.wv_b);
+        }
+        split_mla_kv_b(dfly_corr_kvb, dfly_corr_wk, dfly_corr_wv);
+    }
+    return true;
 }
 
 namespace {
@@ -171,14 +197,6 @@ llama_model_dflash::graph_dfly2_hy4::graph_dfly2_hy4(const llama_model_dflash & 
     const bool is_reserve = dfly_step == nullptr;
     const int32_t n_draft = std::min<int32_t>(is_reserve ? hparams.dflash_block_size - 1 : dfly_step->n_draft, n_tokens - 1);
     ggml_tensor * correction_context = nullptr;
-    auto split_kv = [&](ggml_tensor * fused, ggml_tensor *& wk, ggml_tensor *& wv) {
-        fused = ggml_cast(ctx0, fused, GGML_TYPE_F32);
-        const size_t head_stride = (n_embd_head_qk_nope + n_embd_head_v_mla) * fused->nb[1];
-        auto * k = ggml_view_3d(ctx0, fused, kv_lora_rank, n_embd_head_qk_nope, n_head, fused->nb[1], head_stride, 0);
-        wk = ggml_cont(ctx0, ggml_transpose(ctx0, k));
-        wv = ggml_view_3d(ctx0, fused, kv_lora_rank, n_embd_head_v_mla, n_head, fused->nb[1], head_stride,
-                n_embd_head_qk_nope * fused->nb[1]);
-    };
 
     auto * inp_tokens = build_inp_tokens();
     // The microbatch stores text positions in its first coordinate.
@@ -248,9 +266,7 @@ llama_model_dflash::graph_dfly2_hy4::graph_dfly2_hy4(const llama_model_dflash & 
 
         draft_k_pe = rotate(draft_k_pe, inp_pos);
 
-        ggml_tensor * wk, * wv;
-        split_kv(layer.wkv_b, wk, wv);
-        auto * Qcur = build_query(q, wk, inp_pos);
+        auto * Qcur = build_query(q, layer.wk_b, inp_pos);
 
         // Draft K = [draft_kv_cmpr(512) | draft_k_pe(64)] -> [576, w]
         ggml_tensor * draft_k = ggml_concat(ctx0, draft_kv_cmpr,
@@ -272,7 +288,7 @@ llama_model_dflash::graph_dfly2_hy4::graph_dfly2_hy4(const llama_model_dflash & 
         keys = ggml_reshape_3d(ctx0, keys, k_dim, 1, keys->ne[1]);
         auto * values = ggml_view_3d(ctx0, keys, kv_lora_rank, 1, keys->ne[2], keys->nb[1], keys->nb[2], 0);
         auto * kqv = build_attn_mha(ggml_permute(ctx0, Qcur, 0, 2, 1, 3), keys, values,
-                nullptr, nullptr, nullptr, nullptr, layer.attn_sinks, wv, 0, kq_scale, il);
+                nullptr, nullptr, nullptr, nullptr, layer.attn_sinks, layer.wv_b, 0, kq_scale, il);
 
         // Gated MLA output: sigmoid(attn_gate(u)) * kqv -> wo -> post_attention_norm -> residual
         ggml_tensor * gate = ggml_sigmoid(ctx0, build_lora_mm(layer.wqkv_gate, u));
@@ -310,8 +326,6 @@ llama_model_dflash::graph_dfly2_hy4::graph_dfly2_hy4(const llama_model_dflash & 
     ggml_tensor * e_anchor_norm = build_norm(anchor_emb, model.dfly_hc_enorm, nullptr, LLM_NORM_RMS, -1);
     ggml_tensor * h_norm_all    = build_norm(out_h,    model.dfly_hc_hnorm, nullptr, LLM_NORM_RMS, -1); // [n_embd, w]
 
-    ggml_tensor * corr_wk, * corr_wv;
-    split_kv(model.dfly_corr_kvb, corr_wk, corr_wv);
     auto slot_pos = [&](int slot) {
         return ggml_view_1d(ctx0, inp_pos, 1, slot * inp_pos->nb[0]);
     };
@@ -342,7 +356,7 @@ llama_model_dflash::graph_dfly2_hy4::graph_dfly2_hy4(const llama_model_dflash & 
         ggml_tensor * c_delta = build_lora_mm(model.dfly_hc_down, ggml_mul(ctx0, cg, cu));
         auto * q = build_lora_mm(model.dfly_corr_qb, build_norm(build_lora_mm(model.dfly_corr_qa, c_in),
                     model.dfly_corr_qnorm, nullptr, LLM_NORM_RMS, -1));
-        auto * query = build_query(q, corr_wk, slot_pos(j));
+        auto * query = build_query(q, model.dfly_corr_wk, slot_pos(j));
         auto attend = [&](ggml_tensor * keys, ggml_tensor * bias, ggml_tensor * sink) {
             auto * scores = ggml_scale(ctx0, ggml_mul_mat(ctx0, keys, query), kq_scale);
             if (bias) {
@@ -368,7 +382,7 @@ llama_model_dflash::graph_dfly2_hy4::graph_dfly2_hy4(const llama_model_dflash & 
         auto * gate = ggml_tanh(ctx0, ggml_add(ctx0, build_lora_mm(model.dfly_block_gate, c_in),
                     ggml_reshape_1d(ctx0, ggml_cont(ctx0, gb), n_head)));
         read = ggml_add(ctx0, read, ggml_mul(ctx0, prefix, ggml_reshape_3d(ctx0, gate, 1, 1, n_head)));
-        auto * proj = ggml_reshape_1d(ctx0, build_lora_mm(corr_wv, read), n_head*n_embd_head_v_mla);
+        auto * proj = ggml_reshape_1d(ctx0, build_lora_mm(model.dfly_corr_wv, read), n_head*n_embd_head_v_mla);
         auto * h_corr = ggml_add(ctx0, h_j, ggml_add(ctx0, c_delta, build_lora_mm(model.dfly_corr_out, proj)));
         auto * logits = build_lora_mm(lm_head, h_corr);
         auto * tok_j = ggml_argmax(ctx0, logits);

@@ -23,7 +23,8 @@ def test_hy4_dfly2_greedy():
         server = ServerProcess()
         server.model_hf_file = server.model_hf_repo = None
         server.model_file = target
-        server.n_gpu_layer = int(os.environ.get("N_GPU_LAYERS", 0))
+        server.n_gpu_layer = 0
+        server.fa = "on"
         server.n_slots = 1
         server.n_ctx = 3072
         server.n_batch = server.n_ubatch = 64

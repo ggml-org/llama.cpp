@@ -19,6 +19,7 @@
 struct llama_model;
 class llama_batch_allocr;
 class llama_moe_cache;
+class llama_kv_cache_dsa_iswa;
 
 class llama_io_read_i;
 class llama_io_write_i;
@@ -508,11 +509,7 @@ private:
     // keep copies of the per-sequence memory on the device
     std::map<llama_seq_id, llama_memory_buffers> mem_storage;
 
-    struct dfly_row {
-        std::vector<float> hidden;
-        std::map<int32_t, std::vector<int32_t>> picks;
-    };
-    std::map<llama_seq_id, std::map<llama_pos, dfly_row>> dfly_rows;
+    llama_kv_cache_dsa_iswa * dfly_cache = nullptr;
 
     bool has_evaluated_once = false;
 
