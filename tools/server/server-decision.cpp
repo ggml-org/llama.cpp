@@ -1,5 +1,6 @@
 #include "server-decision.h"
 
+#include "chat-auto-parser.h"
 #include "../../src/llama-ext.h" // staging API: llama_pool_span_type
 
 #include <algorithm>
@@ -1174,13 +1175,6 @@ json server_decision_context::render_options(const server_decision_question & qu
     return options;
 }
 
-static jinja::value_string decision_render_template(const common_chat_template & tmpl, const json & inp, bool mark_input = false) {
-    jinja::context ctx(tmpl.source());
-    jinja::global_from_json(ctx, inp, mark_input);
-    jinja::runtime runtime(ctx);
-    return jinja::runtime::gather_string_parts(runtime.execute(tmpl.prog));
-}
-
 std::string server_decision_context::render(
         const json & state,
         const std::vector<server_decision_question> & questions,
@@ -1263,7 +1257,11 @@ std::string server_decision_context::render(
         inp["instructions"] = get_media_marker();
     }
 
-    return decision_render_template(*tmpl, inp)->as_string().str();
+    jinja::context ctx(tmpl->source());
+    jinja::global_from_json(ctx, inp, false);
+    jinja::runtime runtime(ctx);
+    const jinja::value results = runtime.execute(tmpl->prog);
+    return jinja::runtime::gather_string_parts(results)->as_string().str();
 }
 
 void server_decision_context::fill_task(
@@ -1357,16 +1355,19 @@ void server_decision_context::fill_task_nemotron(const json & state, const serve
     }
     const json payload{{"state", state}, {"question", question.instructions}, {"options", options}};
     auto content = decision_py_dumps(payload, -1, ", ", ": ", false);
-    // Transformers removes its private marking characters from user input.
+    // Transformers strips these markers from user input before it marks literal control tokens.
+    // https://github.com/huggingface/transformers/blob/eeee11099135592f1d03c2871fbd3d8132e5a4d7/src/transformers/utils/chat_template_utils.py#L488-L491
     constexpr const char * control_token_start = "\xF3\xB0\x80\x80"; // U+F0000
     constexpr const char * control_token_end   = "\xF3\xB0\x80\x81"; // U+F0001
     string_replace_all(content, control_token_start, "");
     string_replace_all(content, control_token_end, "");
-    const auto prompt = decision_render_template(*tmpl, json{{"decision_content", content}}, true);
+    autoparser::generation_params inputs;
+    inputs.extra_context = {{"decision_content", std::move(content)}};
+    const auto prompt = common_chat_template_direct_apply(*tmpl, inputs);
     llama_tokens tokens;
-    for (const auto & part : prompt->val_str.parts) {
-        for (const auto id : common_tokenize(vocab, part.val, false, true)) {
-            if (part.is_input() && (llama_vocab_get_attr(vocab, id) & (LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_UNKNOWN))) {
+    for (const auto & part : prompt.parts) {
+        for (const auto id : common_tokenize(vocab, part.text, false, true)) {
+            if (part.is_input && (llama_vocab_get_attr(vocab, id) & (LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_UNKNOWN))) {
                 // Encode this spelling separately to preserve the trained BPE boundaries on both sides.
                 const auto plain = common_tokenize(vocab, llama_vocab_get_text(vocab, id), false, false);
                 tokens.insert(tokens.end(), plain.begin(), plain.end());
@@ -1689,7 +1690,11 @@ void server_decision_context::fill_task_joint(
     inp["mark_question"] = CLEF_MARK_QUESTION;
     inp["mark_option"]   = CLEF_MARK_OPTION;
 
-    const std::string prompt = decision_render_template(*tmpl, inp)->as_string().str();
+    jinja::context ctx(tmpl->source());
+    jinja::global_from_json(ctx, inp, false);
+    jinja::runtime runtime(ctx);
+    const jinja::value results = runtime.execute(tmpl->prog);
+    const std::string prompt   = jinja::runtime::gather_string_parts(results)->as_string().str();
 
     const auto invalid = std::runtime_error("unexpected layout of the decision prompt");
 
