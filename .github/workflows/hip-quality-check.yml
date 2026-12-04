@@ -57,7 +57,7 @@ jobs:
         id: depends
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential git cmake rocblas-dev hipblas-dev libssl-dev python3 python3-venv python3-pip python3-yaml jq
+          sudo apt-get install -y build-essential git cmake llvm rocblas-dev hipblas-dev libssl-dev python3 python3-venv python3-pip python3-yaml jq
 
       - name: Clone
         id: checkout
@@ -111,7 +111,7 @@ jobs:
             grep -q "Name: *$metric$" probe.opt.yaml || { echo "Missing $metric in GPU optimization records"; exit 1; }
           done
           python3 ../scripts/hip/gcn-cdna-metrics.py vgpr probe.opt.yaml
-          find . -type f -name '*-hip-amdgcn-*.out' -exec "$(hipconfig -l)/llvm-nm" --defined-only --format=posix --print-size --radix=d {} + | grep -E '^_Z[0-9]+metrics_probe[^ ]* [TtWw] [0-9]+ [1-9][0-9]*$'
+          find . -type f -name '*-hip-amdgcn-*.out' -exec /usr/bin/llvm-nm --defined-only --format=posix --print-size --radix=d {} + | awk '$1 ~ /^_Z[0-9]+metrics_probe/ && NF == 4 && $2 ~ /^[TtWw]$/ && $4 ~ /^[0-9]+$/ && $4 > 0 { print; found = 1 } END { if (!found) { print "Missing metrics_probe code size" > "/dev/stderr"; exit 1 } }'
 
       - name: Build with Werror
         id: cmake_build
@@ -163,7 +163,7 @@ jobs:
           mkdir -p hip-baseline-metrics
           find build/ggml/src/ggml-hip -type f -name '*.opt.yaml' -exec cp --parents {} hip-baseline-metrics/ \;
           set -o pipefail
-          find build/ggml/src/ggml-hip -type f -name '*-hip-amdgcn-*.out' -exec "$(hipconfig -l)/llvm-nm" --defined-only --format=posix --print-size --radix=d {} + | awk 'NF == 4 && $2 ~ /^[TtWw]$/ && $4 > 0 { print $1 "\t" $4 }' > hip-baseline-metrics/code-sizes.tsv
+          find build/ggml/src/ggml-hip -type f -name '*-hip-amdgcn-*.out' -exec /usr/bin/llvm-nm --defined-only --format=posix --print-size --radix=d {} + | awk 'NF == 4 && $2 ~ /^[TtWw]$/ && $4 > 0 { print $1 "\t" $4 }' > hip-baseline-metrics/code-sizes.tsv
           test -s hip-baseline-metrics/code-sizes.tsv
 
       - name: Cache master metrics baseline
@@ -251,7 +251,7 @@ jobs:
           find ggml/src/ggml-hip -type f -name '*.opt.yaml' -exec cp --parents {} ../../hip-baseline-metrics/ \;
           cd ..
           set -o pipefail
-          find build/ggml/src/ggml-hip -type f -name '*-hip-amdgcn-*.out' -exec "$(hipconfig -l)/llvm-nm" --defined-only --format=posix --print-size --radix=d {} + | awk 'NF == 4 && $2 ~ /^[TtWw]$/ && $4 > 0 { print $1 "\t" $4 }' > ../hip-baseline-metrics/code-sizes.tsv
+          find build/ggml/src/ggml-hip -type f -name '*-hip-amdgcn-*.out' -exec /usr/bin/llvm-nm --defined-only --format=posix --print-size --radix=d {} + | awk 'NF == 4 && $2 ~ /^[TtWw]$/ && $4 > 0 { print $1 "\t" $4 }' > ../hip-baseline-metrics/code-sizes.tsv
           test -s ../hip-baseline-metrics/code-sizes.tsv
 
       - name: Check kernel resource rules vs master
