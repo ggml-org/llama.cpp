@@ -407,6 +407,8 @@ struct common_params_speculative {
 
     common_params_speculative_ngram_cache ngram_cache;
 
+    int32_t n_busy_max = 0; // start new drafts only while at most this many slots are busy (0 = no limit)
+
     bool has_dft() const {
         return !draft.mparams.empty();
     }
