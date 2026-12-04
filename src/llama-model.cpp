@@ -2657,16 +2657,22 @@ void llama_model::pin_mapped_weights(ggml_backend_reg_t reg, const std::vector<c
 
     // the unpinned weights in the file mappings
     std::map<void *, size_t> ranges;
+    size_t n_bytes = 0;
     for (const ggml_tensor * t : weights) {
         if (!t->data || pimpl->pinned.count(t->data)) {
             continue;
         }
         const size_t size = ggml_nbytes(t);
+        if (size == 0) {
+            continue;
+        }
         const uintptr_t ptr = (uintptr_t) t->data;
         for (const auto & mapping : pimpl->mappings) {
             const uintptr_t base = (uintptr_t) mapping->addr();
             if (ptr >= base && ptr + size <= base + mapping->size()) {
-                ranges.emplace(t->data, size);
+                if (ranges.emplace(t->data, size).second) {
+                    n_bytes += size;
+                }
                 break;
             }
         }
@@ -2675,26 +2681,27 @@ void llama_model::pin_mapped_weights(ggml_backend_reg_t reg, const std::vector<c
         return;
     }
 
-    // pinned pages cannot be evicted, so pin at most half of the RAM; on Windows they also count against the shared GPU memory of every GPU in use (50-80% of the RAM)
+    // pinned pages cannot be evicted, so pin at most half of the RAM and leave 4 GiB free; on Windows they also count against the shared GPU memory of every GPU in use (50-80% of the RAM)
     size_t ram_free;
     size_t ram_total;
     ggml_backend_dev_memory(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU), &ram_free, &ram_total);
-    const size_t margin = 4ull*1024*1024*1024;
-    const size_t budget = ram_total/2 > margin ? ram_total/2 - margin : 0;
-    const size_t rem    = budget > pimpl->pinned_bytes ? budget - pimpl->pinned_bytes : 0;
+    const size_t margin   = 4ull*1024*1024*1024;
+    const size_t budget   = ram_total/2 > margin ? ram_total/2 - margin : 0;
+    const size_t rem_free = ram_free > margin ? ram_free - margin : 0;
+    const size_t rem      = std::min(budget > pimpl->pinned_bytes ? budget - pimpl->pinned_bytes : 0, rem_free);
 
     // each weight is pinned exactly, because a copy that starts in a pinned range must end in it
     // a copy that starts outside, e.g. of the scales stored next to a weight, stays a pageable copy
-    size_t n_bytes  = 0;
     size_t n_pinned = 0;
-    bool ok = true;
     for (const auto & [ptr, size] : ranges) {
-        n_bytes += size;
-        ok = ok && size <= rem - n_pinned && pin_fn(ptr, size);
-        if (ok) {
-            pimpl->pinned.emplace(ptr, unpin_fn);
-            n_pinned += size;
+        if (size > rem - n_pinned || !pin_fn(ptr, size)) {
+            break;
         }
+        if (n_pinned == 0 && ranges.size() > 1) {
+            LLAMA_LOG_INFO("%s: pinning %.2f MiB of mmap'd weights in place...\n", __func__, std::min(n_bytes, rem)/1024.0/1024.0);
+        }
+        pimpl->pinned.emplace(ptr, unpin_fn);
+        n_pinned += size;
     }
     pimpl->pinned_bytes += n_pinned;
 
