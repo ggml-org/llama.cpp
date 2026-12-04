@@ -1947,9 +1947,12 @@ static bool ggml_vk_fa_scalar_uses_mmq(const vk_device& device, ggml_type k_type
 
 // Intel Arc Alchemist (DG2), including Arc Pro and Flex, by PCI device ID.
 // Other Xe1 devices with coopmat (e.g. Arrow Lake-H) keep their own tuning.
+static bool ggml_vk_intel_alchemist(uint32_t vendor_id, vk_device_architecture arch, uint32_t device_id) {
+    return vendor_id == VK_VENDOR_ID_INTEL && arch == INTEL_XE1 && device_id >= 0x5690 && device_id <= 0x56C2;
+}
+
 static bool ggml_vk_intel_alchemist(const vk_device& device) {
-    const uint32_t id = device->properties.deviceID;
-    return device->vendor_id == VK_VENDOR_ID_INTEL && device->architecture == INTEL_XE1 && id >= 0x5690 && id <= 0x56C2;
+    return ggml_vk_intel_alchemist(device->vendor_id, device->architecture, device->properties.deviceID);
 }
 
 // AMD proprietary drivers before 2.0.416 (Adrenalin 26.10.1) run the large coopmat matmul tile much slower than the medium one.
@@ -17623,6 +17626,12 @@ bool ggml_vk_device_is_supported(const vk::PhysicalDevice & vkdev) {
 
 bool ggml_vk_khr_cooperative_matrix_support(const vk::PhysicalDeviceProperties& props, const vk::PhysicalDeviceDriverProperties& driver_props, vk_device_architecture arch) {
     switch (props.vendorID) {
+    case VK_VENDOR_ID_INTEL:
+        // Xe1 includes parts without XMX (DG1, Tiger Lake, Meteor Lake), where the driver emulates coopmat
+        // and it is much slower. Only enable it where the hardware has matrix cores.
+        return arch == vk_device_architecture::INTEL_XE2 ||
+            ggml_vk_intel_alchemist(props.vendorID, arch, props.deviceID) ||
+            (arch == vk_device_architecture::INTEL_XE1 && props.deviceType == vk::PhysicalDeviceType::eIntegratedGpu && driver_props.driverID == vk::DriverId::eIntelProprietaryWindows);
     case VK_VENDOR_ID_AMD:
         if (driver_props.driverID == vk::DriverId::eAmdProprietary || driver_props.driverID == vk::DriverId::eAmdOpenSource) {
             // Workaround for AMD proprietary driver reporting support on all GPUs
