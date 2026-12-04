@@ -68,6 +68,7 @@ struct llama_context {
     int32_t h_nextn_seq_row0() const;
     bool set_lane(int32_t lane);
     int32_t get_lane() const { return lane_cur; }
+    void set_logits_host(bool on) { logits_host = on; } // llama_set_logits_host: the active lane
     void set_backend_direct(bool direct);
 
     const llama_model   & get_model()   const;
@@ -441,6 +442,7 @@ private:
     //   logits_dev: F32 [n_vocab, ids_cap + 1] on the output device; rows 0..ids_cap-1 hold output rows of the last
     //   decode, row ids_cap is a scratch row for ubatches that do not fit (their logits are read back as before)
     int32_t                 ids_mode = 0;
+    bool                    logits_host = false; // llama_set_logits_host: per lane (lane_state), off = as before
     int64_t                 ids_cap  = 0;
     ggml_context_ptr        ctx_logits_dev;
     ggml_backend_buffer_ptr buf_logits_dev;
@@ -651,6 +653,7 @@ private:
         ggml_backend_event_ptr          ev_ht_out;
         ggml_backend_dev_t              ev_ht_out_dev      = nullptr;
         bool                            ev_ht_out_recorded = false;
+        bool                            logits_host        = false; // llama_set_logits_host
     };
     std::vector<lane_state> lanes;  // empty = lanes not in use
     int32_t                 lane_cur = 0;

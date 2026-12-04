@@ -3597,9 +3597,15 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             // n_outputs_prev .. n_outputs_prev + n_outputs - 1 and computed their argmax codes (build_ids_dev);
             // read back the codes, and in mode 1 leave the logits on the device until they are asked for
             ggml_tensor * t_ids = ids_mode != 0 ? res->t_ids : nullptr;
-            const bool ids_ub = t_ids != nullptr && ggml_nelements(t_ids) == n_outputs &&
-                                n_outputs_prev + n_outputs <= ids_cap &&
-                                (size_t) (n_outputs_prev + n_outputs) <= ids_code.size();
+            const bool ids_fits = t_ids != nullptr && ggml_nelements(t_ids) == n_outputs &&
+                                  n_outputs_prev + n_outputs <= ids_cap &&
+                                  (size_t) (n_outputs_prev + n_outputs) <= ids_code.size();
+            // llama_set_logits_host (the active lane): no rows stay on the card, the logits are read back with the decode
+            // as for a ubatch that does not fit (queued under the lane tag; no later read-back of a row is needed)
+            const bool ids_ub = ids_fits && !logits_host;
+            if (ids_fits && logits_host && ids_mode == 1 && ht_on) {
+                ht_us[LLAMA_HOST_TIMING_N_HOST_ROWS] += n_outputs;
+            }
             if (ids_ub) {
                 ggml_backend_t backend_ids = ggml_backend_sched_get_tensor_backend(sched.get(), t_ids);
                 GGML_ASSERT(backend_ids != nullptr);
@@ -6202,6 +6208,7 @@ void llama_context::lane_swap(lane_state & l) {
     std::swap(ev_ht_out,          l.ev_ht_out);
     std::swap(ev_ht_out_dev,      l.ev_ht_out_dev);
     std::swap(ev_ht_out_recorded, l.ev_ht_out_recorded);
+    std::swap(logits_host,        l.logits_host);
 }
 
 // stagger-chain: logits rows of a lane > 0 for the device argmax read-back (called with that lane active).
@@ -6362,6 +6369,10 @@ int32_t llama_get_embeddings_nextn_seq_row0(const llama_context * ctx) {
 
 bool llama_set_lane(llama_context * ctx, int32_t lane) {
     return ctx->set_lane(lane);
+}
+
+void llama_set_logits_host(llama_context * ctx, bool on) {
+    ctx->set_logits_host(on);
 }
 
 int32_t llama_get_lane(const llama_context * ctx) {

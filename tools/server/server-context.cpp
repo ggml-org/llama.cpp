@@ -133,6 +133,14 @@ enum srv_ht_field {
     SRV_HT_N_TAPE_SPLIT,       // tape rebuilds over more ubatches than one graph holds, run in several parts (B70-C43)
     SRV_HT_N_TAPE_PARTS,       //   graph parts of all rebuilds
     SRV_HT_N_TAPE_SEGS,        //   verify ubatches (segments) of all rebuilds
+    SRV_HT_N_STG_HOST_STEPS,   // LLAMA_SRV_STG_HOST_LOGITS: staggered steps queued with their logits copied to the host
+    SRV_HT_N_STG_HOST_ROWS,    //   their rows (tokens)
+    SRV_HT_N_STG_PROB_STEPS,   // LLAMA_SRV_STAGGER_PROB: staggered steps of a sampled slot (step-by-step probabilistic draft)
+    SRV_HT_N_STG_PROB_DRAFT,   //   draft tokens of those steps (one draft-context decode + one host draw each)
+    SRV_HT_STG_PROB_PRE_BUSY_US, // pre_decode (draft) time of those steps while another slot's step was in flight
+    SRV_HT_STG_PROB_PRE_ALONE_US,//   and with no other step in flight
+    SRV_HT_N_STG_FB_PROB,      // shared iterations: a sampled slot without LLAMA_SRV_STAGGER_PROB (counted in "mtp")
+    SRV_HT_N_STG_PROB_REPLAY,  // LLAMA_SRV_STAGGER_PROB: staggered replay steps of a sampled slot (after a checkpoint restore)
     SRV_HT_COUNT,
 };
 
@@ -311,6 +319,41 @@ static bool srv_stagger_draft_direct() {
 // 0.25, a per-slot moving average; while held back it decays, so the slot is tried again)
 static bool srv_stagger_mtp() {
     static const bool on = [] { const char * e = getenv("LLAMA_SRV_STAGGER_MTP"); return e != nullptr && atoi(e) != 0; }();
+    return on;
+}
+// LLAMA_SRV_STAGGER_MTP_TEMP=1 (stagger-temp; off by default; with LLAMA_SRV_STAGGER_MTP=1): an MTP slot with temperature
+// > 0 may be staggered like a temperature-0 slot. Its drafts are greedy and verified by sample-and-match, so the
+// temperature does not touch the draft; a slot with a probabilistic draft is not covered by this switch (prose-combo:
+// stg_eligible keeps it on the shared batch unless LLAMA_SRV_STAGGER_PROB=1). Unset:
+// every slot with temperature > 0 stays on the shared batch (use_spec_rejection()). Effect on speed: to be measured
+static bool srv_stagger_mtp_temp() {
+    static const bool on = [] { const char * e = getenv("LLAMA_SRV_STAGGER_MTP_TEMP"); return e != nullptr && atoi(e) != 0; }();
+    return on;
+}
+// LLAMA_SRV_STG_HOST_LOGITS=N (stagger-temp; 0 / unset = off; needs LLAMA_SRV_STAGGER=1 and LLAMA_SRV_SPEC_IDS_ONLY=1): a
+// staggered step of at most N rows whose slot does not take the greedy fast path has its logits copied to host memory
+// on its own lane with the decode (llama_set_logits_host), instead of each verify row being fetched from the card when
+// the sampler asks for it (that fetch waits for the card's whole worker queue, the other slot's step included). Rows
+// beyond N keep the lazy fetch. Effect on speed: to be measured
+static int srv_stg_host_logits() {
+    static const int n = [] { const char * e = getenv("LLAMA_SRV_STG_HOST_LOGITS"); return e ? std::max(0, atoi(e)) : 0; }();
+    return n;
+}
+// LLAMA_SRV_STAGGER_PROB=1 (prose-combo; off by default; needs LLAMA_SRV_STAGGER_MTP=1, --spec-draft-sampling probabilistic
+// and LLAMA_SPEC_PROB_AUTO=1): a sampled slot (temperature > 0, probabilistic MTP draft, verified by rejection) is staggered
+// like a chained MTP slot. Its draft does not chain (the chain feeds the card's argmax; a sampled draft draws on the host
+// from q), so it runs step by step inside the staggered step: per draft step one decode of the draft context (direct, on
+// the calling thread, LLAMA_SRV_STAGGER_DRAFT_DIRECT) and one host draw. It is counted apart from the chained steps and
+// not held back by the early-chain-end damping. Use it with LLAMA_SRV_STG_HOST_LOGITS >= n-max + 1 so the verify rows
+// reach the host with the step's own decode. Unset: a sampled slot whose last draft was an MTP draft (or that has not
+// drafted yet) is not staggered, not even with LLAMA_SRV_STAGGER_MTP_TEMP=1: it sends the iteration to the shared batch,
+// as on prose-draft. The n-gram test in stg_eligible comes first, though, and with --spec-type
+// ngram-mod,draft-mtp a sampled slot whose last draft was an n-gram draft is staggered whatever this switch says (as on
+// prose-draft); if the n-gram drafter then finds nothing, the MTP drafter makes a probabilistic draft (step by
+// step, q kept, verified by rejection) inside that staggered step (stg_queue), and the slot's next iteration is decided
+// by the MTP branch again. The gate order is left as measured
+static bool srv_stagger_prob() {
+    static const bool on = [] { const char * e = getenv("LLAMA_SRV_STAGGER_PROB"); return e != nullptr && atoi(e) != 0; }();
     return on;
 }
 static int srv_stagger_mtp_min() {
@@ -857,6 +900,21 @@ struct server_slot {
                     s(SRV_HT_STG_MTP_WAIT_BUSY_US)*ms, s(SRV_HT_STG_MTP_WAIT_ALONE_US)*ms,
                     s(SRV_HT_N_STG_FB_MTP_EARLY), s(SRV_HT_N_STG_FB_MTP_FEW), s(SRV_HT_N_STG_FB_MTP_MIXED));
         }
+        if (srv_stg_host_logits() > 0) {
+            // stagger-temp (LLAMA_SRV_STG_HOST_LOGITS): steps queued with the logits copied to the host with the decode
+            SLT_INF(*this, "host-timing stagger-host-logits: steps %.0f, rows %.0f (library: rows copied %.0f) | "
+                    "ids rows fetched later %.0f (%.1f ms)\n",
+                    s(SRV_HT_N_STG_HOST_STEPS), s(SRV_HT_N_STG_HOST_ROWS), l(LLAMA_HOST_TIMING_N_HOST_ROWS),
+                    l(LLAMA_HOST_TIMING_N_IDS_FETCH), l(LLAMA_HOST_TIMING_IDS_FETCH)*ms);
+        }
+        if (srv_stagger_prob()) {
+            // prose-combo (LLAMA_SRV_STAGGER_PROB): staggered steps of sampled slots, their step-by-step draft
+            SLT_INF(*this, "host-timing stagger-prob: sampled steps %.0f (+ %.0f replays), draft tokens %.0f | draft (pre_decode "
+                    "without checkpoint) %.1f ms with another step in flight + %.1f ms alone | shared iterations for a sampled slot "
+                    "that could not be staggered %.0f\n",
+                    s(SRV_HT_N_STG_PROB_STEPS), s(SRV_HT_N_STG_PROB_REPLAY), s(SRV_HT_N_STG_PROB_DRAFT),
+                    s(SRV_HT_STG_PROB_PRE_BUSY_US)*ms, s(SRV_HT_STG_PROB_PRE_ALONE_US)*ms, s(SRV_HT_N_STG_FB_PROB));
+        }
         if (srv_stagger2()) {
             // LLAMA_SRV_STAGGER2 (B70-C29): per lane decode, where the server thread waits (server-wide counters)
             const double nq = s(SRV_HT_N_STG_QUEUED);
@@ -1080,6 +1138,7 @@ struct server_slot {
 
         if (can_speculate()) {
             spec_draft.clear();
+            spec_draft_q.clear(); // probabilistic drafting: q of the last draft belongs to it
             spec_i_batch.clear();
             spec_ckpt.clear();
         }
@@ -1206,6 +1265,26 @@ struct server_slot {
 
     bool can_speculate() const {
         return !!spec;
+    }
+
+    // LLAMA_SRV_SPEC_GREEDY_FAST: whether the verify rows of the current task take the greedy fast path (a greedy-equivalent
+    // sampler, see common_sampler_greedy_equivalent). Decided once per task and cached; the verify site and, with
+    // LLAMA_SRV_STG_HOST_LOGITS, the queue site of a staggered step both ask here, so they always agree
+    bool greedy_fast_on() {
+        // LLAMA_SRV_SPEC_IDS_ONLY=1|2 implies it (the device codes are only used on this path)
+        static const bool greedy_fast = [] { const char * e = getenv("LLAMA_SRV_SPEC_GREEDY_FAST"); return (e != nullptr && atoi(e) != 0) || srv_spec_ids_mode() != 0; }();
+        if (greedy_fast && greedy_fast_task != task->id) {
+            greedy_fast_task = task->id;
+            std::string blocker;
+            greedy_fast_ok   = common_sampler_greedy_equivalent(smpl.get(),
+                    llama_model_get_vocab(llama_get_model(ctx_tgt)), greedy_fast_mask, &blocker);
+            if (greedy_fast_ok) {
+                SLT_INF(*this, "%s", "greedy fast path: on (greedy-equivalent sampler; grammar / reasoning budget checked per row)\n");
+            } else {
+                SLT_INF(*this, "greedy fast path: off (first blocking sampler: %s)\n", blocker.c_str());
+            }
+        }
+        return greedy_fast && greedy_fast_ok;
     }
 
     // at temp 0 both p and q are point masses, so rejection is the same as sample-and-match
@@ -1795,6 +1874,8 @@ private:
     // is built / collected (empty = all); slot ids with a step in flight, oldest first
     bool              stg_ok = false;
     bool              stg_mtp_ok = false; // stagger-chain: LLAMA_SRV_STAGGER_MTP accepted at load
+    int               stg_host_rows = 0;  // stagger-temp: LLAMA_SRV_STG_HOST_LOGITS accepted at load (0 = off)
+    bool              stg_prob_ok = false; // prose-combo: LLAMA_SRV_STAGGER_PROB accepted at load
     std::vector<bool> stg_allow;
     std::vector<int>  stg_order;
 
@@ -2383,6 +2464,45 @@ private:
                             SRV_INF("LLAMA_SRV_STAGGER_MTP: on, MTP slots with a chained draft are staggered from %d generating slots, "
                                     "next to n-gram slots: %s, held back above %.2f early chain ends\n",
                                     srv_stagger_mtp_min(), srv_stagger_mtp_mixed() ? "yes" : "no", srv_stagger_mtp_early());
+                            if (srv_stagger_mtp_temp()) {
+                                SRV_INF("%s", "LLAMA_SRV_STAGGER_MTP_TEMP: on, MTP slots with temperature > 0 and greedy drafting are staggered too\n");
+                            }
+                        }
+                    }
+                    // stagger-temp: logits of staggered steps that do not take the greedy fast path go to the host with the decode
+                    if (srv_stg_host_logits() > 0) {
+                        if (srv_spec_ids_mode() != 1) {
+                            SRV_WRN("%s", "LLAMA_SRV_STG_HOST_LOGITS: off (needs LLAMA_SRV_SPEC_IDS_ONLY=1)\n");
+                        } else {
+                            stg_host_rows = srv_stg_host_logits();
+                            SRV_INF("LLAMA_SRV_STG_HOST_LOGITS: on, staggered steps of up to %d rows without the greedy fast path copy their logits to the host with the decode\n",
+                                    stg_host_rows);
+                        }
+                    }
+                    // prose-combo: sampled (probabilistic-draft) slots join the staggering
+                    if (srv_stagger_prob()) {
+                        const char * ea = getenv("LLAMA_SPEC_PROB_AUTO");
+                        const char * why_prob = nullptr;
+                        if (!stg_mtp_ok) {
+                            why_prob = "needs LLAMA_SRV_STAGGER_MTP=1 (accepted)";
+                        } else if (!params_base.speculative.draft.probabilistic) {
+                            why_prob = "needs --spec-draft-sampling probabilistic";
+                        } else if (ea == nullptr || atoi(ea) == 0) {
+                            why_prob = "needs LLAMA_SPEC_PROB_AUTO=1";
+                        }
+                        if (why_prob) {
+                            SRV_WRN("LLAMA_SRV_STAGGER_PROB: off (%s)\n", why_prob);
+                        } else {
+                            stg_prob_ok = true;
+                            const int n_rows_step = params_base.speculative.draft.n_max + 1;
+                            SRV_INF("LLAMA_SRV_STAGGER_PROB: on, sampled slots (probabilistic draft, rejection verify) are staggered, "
+                                    "drafting step by step on their lane; verify logits with the decode: %s\n",
+                                    stg_host_rows >= n_rows_step ? "yes (LLAMA_SRV_STG_HOST_LOGITS)" : "NO, rows are fetched when sampled");
+                            if (stg_host_rows < n_rows_step) {
+                                SRV_WRN("LLAMA_SRV_STAGGER_PROB: LLAMA_SRV_STG_HOST_LOGITS=%d < n-max + 1 = %d: a sampled step's verify rows "
+                                        "are read back one by one (each read waits for the card's whole worker queue)\n",
+                                        stg_host_rows, n_rows_step);
+                            }
                         }
                     }
                     if (srv_stagger2()) {
@@ -4725,9 +4845,28 @@ private:
             // a wrong guess costs one step on the other path. Mixed (one slot n-gram, one MTP): shared batch, because
             // the MTP slot's draft decodes would wait behind the n-gram slot's long verify on card 3
             if (srv_stagger_policy() == 1) {
+                // prose-combo: a sampled slot (temperature > 0 with --spec-draft-sampling probabilistic) drafts from q
+                // step by step and never chains; with LLAMA_SPEC_PROB_AUTO=1 mtp_chain_ready() no longer refuses it, so
+                // it is kept off the chained-MTP branch below (and off LLAMA_SRV_STAGGER_MTP_TEMP) unless
+                // LLAMA_SRV_STAGGER_PROB=1 was accepted at load. NOTE: the n-gram test comes first, so a sampled slot
+                // whose LAST draft was an n-gram draft counts as an n-gram slot and is staggered with or without the
+                // switch (as on prose-draft); if the n-gram drafter finds nothing in that step, the MTP drafter
+                // makes a probabilistic draft inside stg_queue. Order kept on purpose (the measured behaviour)
+                const bool prob_slot = slot.use_spec_rejection() && params_base.speculative.draft.probabilistic;
                 if (srv_spec_type_is_ngram(common_speculative_last_type(spec.get(), slot.id))) {
                     ngram = true;
-                } else if (stg_mtp_ok && !slot.use_spec_rejection() &&
+                } else if (prob_slot) {
+                    if (stg_prob_ok && common_speculative_mtp_chain_ready(spec.get(), slot.id, 0)) {
+                        // LLAMA_SRV_STAGGER_PROB: staggered like a chained MTP slot (MTP_MIN / MIXED apply), but not
+                        // held back by the early-chain-end damping (a step-by-step draft is its normal mode)
+                        n_mtp_chain++;
+                    } else {
+                        mtp = true;
+                        if (stg_mtp_ok) {
+                            srv_ht_add(SRV_HT_N_STG_FB_PROB, 1);
+                        }
+                    }
+                } else if (stg_mtp_ok && (!slot.use_spec_rejection() || srv_stagger_mtp_temp()) &&
                            common_speculative_mtp_chain_ready(spec.get(), slot.id, 0)) {
                     // stagger-chain: the next MTP draft runs as one chained decode (one wait for card 3 per step)
                     if (slot.stg_chain_task != slot.task->id) {
@@ -4842,6 +4981,10 @@ private:
         common_speculative_chain_stats cs0;
         const bool cs_on      = stg_mtp_ok && common_speculative_mtp_chain_stats(spec.get(), slot.id, &cs0);
         const bool other_busy = stg_other_in_flight(slot);
+        // LLAMA_SRV_STAGGER_PROB: a sampled slot's step (its draft time is counted on its own host-timing line)
+        const bool    prob_step = stg_prob_ok && slot.use_spec_rejection();
+        const int64_t prob_t0   = prob_step && srv_ht_on() ? ggml_time_us() : 0;
+        const int64_t prob_ck0  = g_srv_ht[SRV_HT_CKPT_SAVE]; // checkpoint time inside pre_decode, taken out of the draft time
 
         stg_allow.assign(slots.size(), false);
         stg_allow[slot.id] = true;
@@ -4879,7 +5022,21 @@ private:
             } else if (slot.is_processing() && !slot.spec_draft.empty()) {
                 const common_speculative_type t = common_speculative_last_type(spec.get(), slot.id);
                 if (t != COMMON_SPECULATIVE_TYPE_NONE && !srv_spec_type_is_ngram(t)) {
-                    srv_ht_add(SRV_HT_N_STG_MTP_UNCHAINED, 1);
+                    if (prob_step && slot.spec_is_replay) {
+                        // LLAMA_SRV_STAGGER_PROB: the replay after a checkpoint restore drafts nothing (its q is empty):
+                        // counted on its own, neither as a sampled draft nor as UNCHAINED
+                        srv_ht_add(SRV_HT_N_STG_PROB_REPLAY, 1);
+                    } else if (prob_step && !slot.spec_draft_q.empty()) {
+                        // LLAMA_SRV_STAGGER_PROB: a sampled draft (step by step by design), counted apart from UNCHAINED;
+                        // stg_chain_early is left alone, the early-end damping is for chains only. Draft time = pre_decode
+                        // time without the checkpoint taken in it
+                        srv_ht_add(SRV_HT_N_STG_PROB_STEPS, 1);
+                        srv_ht_add(SRV_HT_N_STG_PROB_DRAFT, (int64_t) slot.spec_draft.size());
+                        srv_ht_add(other_busy ? SRV_HT_STG_PROB_PRE_BUSY_US : SRV_HT_STG_PROB_PRE_ALONE_US,
+                                   ggml_time_us() - prob_t0 - (g_srv_ht[SRV_HT_CKPT_SAVE] - prob_ck0));
+                    } else {
+                        srv_ht_add(SRV_HT_N_STG_MTP_UNCHAINED, 1);
+                    }
                 }
             }
         }
@@ -4916,7 +5073,18 @@ private:
                 srv_host_waits(w0);
             }
             srv_ht_scope ht_decode(SRV_HT_DECODE);
+            // LLAMA_SRV_STG_HOST_LOGITS: a step that will go through the sampler chain (not the greedy fast path) brings its
+            // logits to the host with its own decode; the lane of this slot is the active one
+            const bool host_logits = stg_host_rows > 0 && n_tokens <= stg_host_rows && slot.task && !slot.greedy_fast_on();
+            if (host_logits) {
+                llama_set_logits_host(ctx_tgt, true);
+            }
             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+            if (host_logits) {
+                llama_set_logits_host(ctx_tgt, false);
+                srv_ht_add(SRV_HT_N_STG_HOST_STEPS, 1);
+                srv_ht_add(SRV_HT_N_STG_HOST_ROWS, n_tokens);
+            }
             if (!busy && srv_ht_on()) {
                 srv_ht_add(SRV_HT_STG_DEC_ALONE_US, (int64_t) (ggml_time_us() - t_q0));
             }
@@ -5311,6 +5479,8 @@ private:
                             /* .result_q = */ spec_reject ? &slot.spec_draft_q : nullptr,
                             /* .temp     = */ slot.task->params.sampling.temp,
                             /* .seed     = */ slot.task->params.sampling.seed,
+                            /* .top_k    = */ slot.task->params.sampling.top_k,
+                            /* .top_p    = */ slot.task->params.sampling.top_p,
                         };
 
                         drafting.push_back(&slot);
@@ -6662,20 +6832,7 @@ private:
                 } else {
                     // LLAMA_SRV_SPEC_GREEDY_FAST=1: for a greedy-equivalent sampler, rows with a unique largest raw logit
                     // take that token without the sampler chain (same tokens, see common_sampler_greedy_equivalent)
-                    // LLAMA_SRV_SPEC_IDS_ONLY=1|2 implies it (the device codes are only used on this path)
-                    static const bool greedy_fast = [] { const char * e = getenv("LLAMA_SRV_SPEC_GREEDY_FAST"); return (e != nullptr && atoi(e) != 0) || srv_spec_ids_mode() != 0; }();
-                    if (greedy_fast && slot.greedy_fast_task != slot.task->id) {
-                        slot.greedy_fast_task = slot.task->id;
-                        std::string blocker;
-                        slot.greedy_fast_ok   = common_sampler_greedy_equivalent(slot.smpl.get(),
-                                llama_model_get_vocab(llama_get_model(slot.ctx_tgt)), slot.greedy_fast_mask, &blocker);
-                        if (slot.greedy_fast_ok) {
-                            SLT_INF(slot, "%s", "greedy fast path: on (greedy-equivalent sampler; grammar / reasoning budget checked per row)\n");
-                        } else {
-                            SLT_INF(slot, "greedy fast path: off (first blocking sampler: %s)\n", blocker.c_str());
-                        }
-                    }
-                    if (greedy_fast && slot.greedy_fast_ok) {
+                    if (slot.greedy_fast_on()) {
                         common_sampler_fast_stats st;
                         accepted = common_sampler_sample_and_accept_n_greedy_fast(slot.smpl.get(), slot.ctx_tgt, spec_i_batch,
                                 slot.spec_draft, slot.greedy_fast_mask, srv_spec_ids_mode(), st);
@@ -6886,6 +7043,10 @@ private:
                         // partial acceptance is not supported by the context -> truncate the draft and restore the state
                         slot.spec_is_replay = true;
                         slot.spec_draft = std::move(accepted);
+                        // the replay holds k + 1 tokens and never reads q: drop q of the rejected draft here, not only when
+                        // the next step may draft (n_draft_max > 0), or a replay with a draft cap of 0 (e.g.
+                        // LLAMA_SPEC_BATCH_BUDGET) meets q.size() != spec_draft.size() at the verify assert
+                        slot.spec_draft_q.clear();
 
                         const auto & ckpt = slot.spec_ckpt;
 
@@ -6902,7 +7063,12 @@ private:
                         slot.mem.seq_rm(slot.id, ckpt.pos_max + 1, -1);
 
                         slot.prompt.tokens.keep_first(ckpt.n_tokens);
-                        common_sampler_copy(smpl_save.get(), slot.smpl.get());
+                        if (use_rejection) {
+                            // the replay draws no uniforms: restoring the rng would hand this step's uniforms to the next verify
+                            common_sampler_copy_keep_rng(smpl_save.get(), slot.smpl.get());
+                        } else {
+                            common_sampler_copy(smpl_save.get(), slot.smpl.get());
+                        }
 
                         slot.spec_copy_run = false;
                         return;
