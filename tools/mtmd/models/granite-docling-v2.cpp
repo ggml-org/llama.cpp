@@ -1,22 +1,14 @@
 #include "models.h"
 
 /*
- * Granite Docling V2 vision graph
+ * Granite Docling V2 vision graph, three stages:
+ *   1. SigLIP-style ViT tower (LN, tanh-GELU FFN, learned pos).
+ *   2. Connector: ln_in -> pixel shuffle -> projection -> 2D sinusoidal pos -> ln_mid -> exact-GELU MLP -> ln_out.
+ *   3. One deepstack merger per tapped encoder layer: pixel shuffle -> LN -> linear_1 -> exact-GELU -> linear_2.
  *
- *   Stage 1: SigLIP-style ViT tower (LN, tanh-GELU FFN, learned pos)
- *   Stage 2: connector path, coarse (scale_factor pixel shuffle) or fine (half
- *            the factor, four times as many tokens):
- *              ln_in -> pixel shuffle -> projection ->
- *              2D sinusoidal pos -> ln_mid -> exact-GELU MLP -> ln_out
- *   Stage 3: one deepstack merger per tapped encoder layer (pixel shuffle ->
- *            LN -> linear_1 -> exact-GELU -> linear_2)
+ * The connector has a coarse and a fine variant. Fine halves the pixel shuffle factor of coarse and emits four times as many tokens. Both variants share ln_in, ln_mid, mlp_fc2 and ln_out; only the projection and the deepstack mergers differ.
  *
- * The base stream and the deepstack streams are concatenated on the feature
- * dim, so every output row is [base | ds_0 | ds_1 | ...].
- *
- * The coarse and fine paths share ln_in, ln_mid, mlp_fc2 and ln_out; only the
- * projection and the deepstack mergers differ. The 2B checkpoint has no fine
- * path (`use_fine_route=false`).
+ * Every output row is [base | ds_0 | ds_1 | ...]: the base stream followed by the deepstack streams on the feature dim.
  *
  * ref: https://huggingface.co/ibm-granite/granite-docling-v2-2b
  */
@@ -37,8 +29,7 @@ ggml_cgraph * mtmd_graph_granite_docling_v2::build() {
     const int sf = fine ? hparams.n_merge_fine : hparams.n_merge;
     GGML_ASSERT(sf > 0);
 
-    // HF uses the nn.LayerNorm default (1e-5) for every connector norm, while the
-    // vision tower uses the config layer_norm_eps carried by hparams.eps
+    // HF uses the nn.LayerNorm default (1e-5) for every connector norm, while the vision tower uses the config layer_norm_eps carried by hparams.eps
     const float proj_eps = 1e-5f;
 
     // --- Stage 1: ViT, collecting the full output of every tapped layer ---
@@ -67,8 +58,7 @@ ggml_cgraph * mtmd_graph_granite_docling_v2::build() {
     base = build_patch_merge_permute(base, sf);
     base = build_mm(proj_w, base);
 
-    // fixed 2D sinusoidal position embedding of the merged token grid, filled on
-    // the host in mtmd_subcontext::encode()
+    // fixed 2D sinusoidal position embedding of the merged token grid, filled on the host in mtmd_subcontext::encode()
     ggml_tensor * pos_embd = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, base->ne[0], base->ne[1]);
     ggml_set_name(pos_embd, "gdv2_pos_embd");
     ggml_set_input(pos_embd);

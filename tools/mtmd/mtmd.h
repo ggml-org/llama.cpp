@@ -133,11 +133,6 @@ struct mtmd_context_params {
     // If it returns false, model loading is immediately aborted.
     mtmd_progress_callback progress_callback;
     void * progress_callback_user_data;
-
-    // granite-docling-v2: use the fine connector path, four times as many image
-    // tokens per tile (the fine path only exists for checkpoints with
-    // `use_fine_route`; ignored by other models)
-    bool use_fine_route;
 };
 
 MTMD_API const char * mtmd_default_marker(void);

@@ -2087,8 +2087,7 @@ mtmd_image_preproc_out mtmd_image_preprocessor_granite::preprocess(const mtmd_im
 // mtmd_image_preprocessor_granite_docling_v2
 //
 
-// HF get_tile_budget: dense_max_patches applies only when the page aspect is inside
-// (dense_min_aspect, dense_max_aspect] and the tiled canvas under-resolves the page width.
+// HF get_tile_budget: dense_max_patches applies only when the page aspect is inside (dense_min_aspect, dense_max_aspect] and the tiled canvas under-resolves the page width.
 int mtmd_image_preprocessor_granite_docling_v2::get_page_max_patches(const mtmd_image_size & orig) const {
     const int max_patches = hparams.preproc_max_patches > 0 ? hparams.preproc_max_patches : 1;
     // Granite Docling V2 always crops to patches with min_patches = 1
@@ -2126,8 +2125,7 @@ int mtmd_image_preprocessor_granite_docling_v2::get_page_max_patches(const mtmd_
     return dense_max_patches;
 }
 
-// HF get_optimal_tiled_canvas: pick the grid whose aspect ratio is closest to the page, favouring
-// more tiles on ties while the tiles still cover at most twice the page area.
+// HF get_optimal_tiled_canvas: pick the grid whose aspect ratio is closest to the page, favouring more tiles on ties while the tiles still cover at most twice the page area.
 void mtmd_image_preprocessor_granite_docling_v2::get_optimal_tiled_canvas(
         const mtmd_image_size & orig, int max_patches, int & grid_x, int & grid_y) const {
     const int min_patches = 1;

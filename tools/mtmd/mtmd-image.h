@@ -347,8 +347,7 @@ struct mtmd_image_preprocessor_granite : mtmd_image_preprocessor_llava_uhd {
     mtmd_image_preproc_out preprocess(const mtmd_image_u8 & img) const override;
 };
 
-// Granite Docling V2: split the page into image_size tiles on the aspect-closest grid allowed by the
-// tile budget, then add a thumbnail of the whole page when split (tiles first, thumbnail last).
+// Granite Docling V2: split the page into image_size tiles on the aspect-closest grid allowed by the tile budget, then add a thumbnail of the whole page when split (tiles first, thumbnail last).
 struct mtmd_image_preprocessor_granite_docling_v2 : mtmd_image_preprocessor_llava_uhd {
     mtmd_image_preprocessor_granite_docling_v2(const mtmd_model * model) : mtmd_image_preprocessor_llava_uhd(model) {}
     mtmd_image_preprocessor_granite_docling_v2(const mtmd_hparams & hparams) : mtmd_image_preprocessor_llava_uhd(hparams) {}

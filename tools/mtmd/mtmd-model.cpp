@@ -1385,8 +1385,7 @@ struct mtmd_model_loader {
                         // fixed-size tiles resized with bicubic (torchvision resample=3)
                         hparams.image_resize_algo = RESIZE_ALGO_BICUBIC;
                         hparams.image_resize_pad  = PAD_NONE;
-                        // the reference resizes the whole page to grid_x*tile x grid_y*tile,
-                        // stretching it to the canvas, so no aspect-preserving padding
+                        // the reference resizes the whole page to grid_x*tile x grid_y*tile, stretching it to the canvas, so no aspect-preserving padding
                         hparams.image_pad_rf      = PAD_NONE;
                         hparams.image_pad_ov      = PAD_NONE;
                         hparams.n_merge = 2; // coarse path pixel shuffle, 2B default
@@ -4955,8 +4954,7 @@ int mtmd_model::n_output_tokens(const mtmd_image_f32 * img) const {
             } break;
         case PROJECTOR_TYPE_GRANITE_DOCLING_V2:
             {
-                // fixed-size tiles; the connector pixel-shuffles by the route's
-                // scale factor (coarse 4x4, fine 2x2 for the 500M checkpoint)
+                // fixed-size tiles; the connector pixel-shuffles by the route's scale factor (coarse 4x4, fine 2x2 for the 500M checkpoint)
                 const int sf = img->use_fine_route ? params.n_merge_fine : params.n_merge;
                 GGML_ASSERT(sf > 0);
                 n_patches /= sf * sf;
