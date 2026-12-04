@@ -2170,8 +2170,18 @@ class TextModel(ModelBase):
         tokens: list[str] = []
         toktypes: list[int] = []
 
-        from transformers import AutoTokenizer
-        tokenizer = AutoTokenizer.from_pretrained(self.dir_model)
+        import transformers
+
+        tokenizer_class = transformers.AutoTokenizer
+        tokenizer_config = self.dir_model / "tokenizer_config.json"
+        if not hasattr(transformers, "TokenizersBackend") and tokenizer_config.is_file() and (self.dir_model / "tokenizer.json").is_file():
+            with tokenizer_config.open(encoding="utf-8") as f:
+                config = json.load(f)
+            if config.get("tokenizer_class") == "TokenizersBackend" and not config.get("auto_map"):
+                # Transformers 4 uses PreTrainedTokenizerFast for this backend.
+                tokenizer_class = transformers.PreTrainedTokenizerFast
+
+        tokenizer = tokenizer_class.from_pretrained(self.dir_model)
         assert tokenizer is not None
         vocab_size = self.hparams.get("vocab_size", len(tokenizer.vocab))
         assert max(tokenizer.vocab.values()) < vocab_size
