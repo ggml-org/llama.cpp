@@ -577,6 +577,50 @@ static void dequantize_tiled_weight_to_fp16_task_f8_e4m3(
     }
 }
 
+static void dequantize_tiled_weight_to_fp16_task_f8_e4m3_scaled(
+        const tiled_dequantize_state_t *state,
+        uint32_t start_tile, uint32_t end_tile) {
+
+    const size_t             tile_stride       = htp_tensor_get_tile_padded_size(HTP_TYPE_F8_E4M3);
+    const uint32_t           n_k_tiles         = state->n_k_tiles;
+    const float *            w_scale           = state->w_scale;
+    const uint32_t           w_scale_ct_stride = state->w_scale_ct_stride;
+    const uint8_t * restrict tile_src          = state->src + (size_t) start_tile * tile_stride;
+    __fp16 * restrict        dst_ptr           = state->dst + (size_t) start_tile * HTP_MM_HMX_TILE_N_ELMS;
+
+    uint32_t ct = fastdiv(start_tile, &state->n_k_tiles_div);
+    uint32_t kt = start_tile - ct * n_k_tiles;
+
+    #pragma clang loop pipeline(disable) unroll(disable)
+    for (uint32_t t = start_tile; t < end_tile; t++) {
+        HVX_Vector v_ws = hvx_vmem(w_scale + (size_t) ct * w_scale_ct_stride);
+
+        #pragma unroll
+        for (int i = 0; i < 8; i++) {
+            HVX_VectorPair vp_u16 = Q6_Wuh_vunpack_Vub(hvx_vmem(tile_src + i * 128));
+            HVX_VectorPair vp_k   = Q6_W_vdeal_VVR(Q6_V_hi_W(vp_u16), Q6_V_lo_W(vp_u16), -4);
+
+            // even/odd fp16 lanes hold the two k values for rows 0..31, matching v_ws lane order
+            HVX_VectorPair vp_w0 = hvx_vec_f16_to_f32_shuff(f8_e4m3_to_f16(Q6_V_lo_W(vp_k)));
+            HVX_VectorPair vp_w1 = hvx_vec_f16_to_f32_shuff(f8_e4m3_to_f16(Q6_V_hi_W(vp_k)));
+
+            HVX_Vector q0_e = Q6_Vqf32_vmpy_VsfVsf(Q6_V_lo_W(vp_w0), v_ws);
+            HVX_Vector q0_o = Q6_Vqf32_vmpy_VsfVsf(Q6_V_hi_W(vp_w0), v_ws);
+            HVX_Vector q1_e = Q6_Vqf32_vmpy_VsfVsf(Q6_V_lo_W(vp_w1), v_ws);
+            HVX_Vector q1_o = Q6_Vqf32_vmpy_VsfVsf(Q6_V_hi_W(vp_w1), v_ws);
+
+            hvx_vmem(dst_ptr + (2 * i + 0) * 64) = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(q0_o, q0_e));
+            hvx_vmem(dst_ptr + (2 * i + 1) * 64) = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(q1_o, q1_e));
+        }
+        tile_src += tile_stride;
+        dst_ptr  += HTP_MM_HMX_TILE_N_ELMS;
+        if (++kt == n_k_tiles) {
+            kt = 0;
+            ++ct;
+        }
+    }
+}
+
 // IQ2_XXS: int8 grid weights from the VTCM LUT, scaled by d / 8 * (2 * scale + 1) per row
 static void dequantize_tiled_weight_to_fp16_task_iq2_xxs(
         const tiled_dequantize_state_t *state,
