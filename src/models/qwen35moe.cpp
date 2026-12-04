@@ -383,7 +383,8 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn(
     ggml_tensor * gate_sigmoid = ggml_sigmoid(ctx0, gate);
     cb(gate_sigmoid, "gate_sigmoid", il);
 
-    cur = ggml_mul(ctx0, cur, gate_sigmoid);
+    // the BF16 gate goes first, the attention output is F32
+    cur = gate_sigmoid->type == GGML_TYPE_BF16 ? ggml_mul(ctx0, gate_sigmoid, cur) : ggml_mul(ctx0, cur, gate_sigmoid);
     cur = ggml_reshape_2d(ctx0, cur, n_embd_head * n_head, n_tokens);
     cb(cur, "attn_gated", il);
 
@@ -414,6 +415,10 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn_linear(
     GGML_ASSERT(n_seqs != 0);
     GGML_ASSERT(ubatch.equal_seqs());
     GGML_ASSERT(ubatch.n_tokens == n_seq_tokens * n_seqs);
+
+    // the gated delta net runs in F32, only its output projection writes the activation type
+    const ggml_type act_type = ggml_get_compute_type(ctx0);
+    ggml_set_compute_type(ctx0, GGML_TYPE_F32);
 
     // Input projections
     auto qkvz = build_qkvz(cur, il);
@@ -525,6 +530,8 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn_linear(
 
     // Final reshape: [head_dim, n_heads, n_tokens, n_seqs] -> [n_heads * head_dim , n_tokens * n_seqs ]
     ggml_tensor * final_output = ggml_reshape_2d(ctx0, attn_out_norm, head_v_dim * num_v_heads, n_seq_tokens * n_seqs);
+
+    ggml_set_compute_type(ctx0, act_type);
 
     // Output projection
     cur = build_lora_mm(model.layers[il].ssm_out, final_output);
@@ -695,7 +702,9 @@ llama_model_qwen35moe::graph_mtp::graph_mtp(const llm_graph_params & params)
 
     // the sigmoid reads the strided gate view in place: gate the attention output per head
     cur = ggml_reshape_3d(ctx0, cur, n_embd_head, n_head, n_tokens);
-    cur = ggml_mul(ctx0, cur, ggml_sigmoid(ctx0, gate));
+    ggml_tensor * gate_sigmoid = ggml_sigmoid(ctx0, gate);
+    // the BF16 gate goes first, the attention output is F32
+    cur = gate_sigmoid->type == GGML_TYPE_BF16 ? ggml_mul(ctx0, gate_sigmoid, cur) : ggml_mul(ctx0, cur, gate_sigmoid);
     cur = ggml_reshape_2d(ctx0, cur, n_embd_head * n_head, n_tokens);
     cur = build_lora_mm(layer.wo, cur);
     cb(cur, "mtp_attn_out", il);
