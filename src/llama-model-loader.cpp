@@ -1413,6 +1413,10 @@ struct ggml_tensor * llama_model_loader::create_tensor(
             }
         }
 
+        if (!buft && (flags & TENSOR_READ_LAZY) && lazy.resident_buft) {
+            buft = lazy.resident_buft;
+        }
+
         if (!buft) {
             buft = select_weight_buft(hparams, t_meta, scale_meta, op, buft_list);
             if (!buft) {

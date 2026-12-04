@@ -111,6 +111,10 @@ struct llama_model_loader {
         // lazy tensors are gathered on the host, so no offload setting applies to them
         static ggml_backend_buffer_type_t buft();
 
+        // where a lazy-capable tensor goes when it is not read lazily (nullptr: the usual input layer buft)
+        // set for UMA devices, where host memory is the device memory and has to be counted against it
+        ggml_backend_buffer_type_t resident_buft = nullptr;
+
     private:
         std::map<uint32_t, llama_mmap::ranges> ranges;
         std::set<std::string>                  tensors;
