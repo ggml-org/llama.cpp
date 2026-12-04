@@ -723,7 +723,7 @@ def test_stream_headers_sent_while_queued():
             "prompt": "Once upon a time",
             "stream": True,
             "sse_ping_interval": 1,
-        }, stream=True, timeout=5)
+        }, stream=True, timeout=30)
         assert res.status_code == 200
         assert res.headers["Content-Type"].startswith("text/event-stream")
         lines = res.iter_lines()

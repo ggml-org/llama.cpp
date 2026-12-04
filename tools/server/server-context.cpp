@@ -2051,11 +2051,14 @@ private:
         }
         slot.lora = task_loras;
 
-        // validate_task() allows only one alora
+        // checked again here: the global loras may change while the task is deferred
         size_t alora_invocation_start = task.tokens.size();
         if (lora_all_alora(slot.lora)) {
             const auto & enabled_ids = lora_get_enabled_ids(slot.lora);
-            GGML_ASSERT(enabled_ids.size() == 1);
+            if (enabled_ids.size() != 1) {
+                send_error(task, "Cannot run multiple aLoRAs in a single request", ERROR_TYPE_INVALID_REQUEST);
+                return false;
+            }
             const auto & lora = slot.lora[enabled_ids[0]].ptr;
 
             // get the pointer and count for the invocation tokens
@@ -3123,6 +3126,7 @@ private:
                         if (!validate_task(task)) {
                             break; // drop the task
                         }
+                        // the HTTP handler stops at the first error, so no error is sent for the parent
                         bool children_ok = true;
                         for (const auto & child : task.child_tasks) {
                             if (!validate_task(child)) {
