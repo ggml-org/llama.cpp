@@ -1389,15 +1389,25 @@ struct mtmd_model_loader {
                         // stretching it to the canvas, so no aspect-preserving padding
                         hparams.image_pad_rf      = PAD_NONE;
                         hparams.image_pad_ov      = PAD_NONE;
-                        hparams.n_merge = 2; // 2x2 pixel shuffle in the connector
+                        hparams.n_merge = 2; // coarse path pixel shuffle, 2B default
                         get_u32(KEY_PROJ_SCALE_FACTOR, hparams.n_merge, false);
+                        // fine path (500M); 0 means the checkpoint has no fine route
+                        get_u32(KEY_PROJ_FINE_SCALE_FACTOR, hparams.n_merge_fine, false);
+                        if (hparams.n_merge_fine > 0) {
+                            if (hparams.n_merge_fine >= hparams.n_merge) {
+                                throw std::runtime_error(mtmd_format(
+                                    "%s: fine scale factor (%d) must be smaller than the coarse one (%d)\n",
+                                    __func__, hparams.n_merge_fine, hparams.n_merge));
+                            }
+                        }
 
-                        // crop_to_patches tiling budget
-                        get_u32(KEY_PREPROC_MAX_PATCHES,        hparams.preproc_max_patches);
-                        get_u32(KEY_PREPROC_DENSE_MAX_PATCHES,  hparams.preproc_dense_max_patches);
-                        get_f32(KEY_PREPROC_DENSE_MAX_SCALE,    hparams.preproc_dense_max_scale);
-                        get_f32(KEY_PREPROC_DENSE_MIN_ASPECT,   hparams.preproc_dense_min_aspect);
-                        get_f32(KEY_PREPROC_DENSE_MAX_ASPECT,   hparams.preproc_dense_max_aspect);
+                        // crop_to_patches tiling budget, defaults mirror the HF image processor
+                        hparams.preproc_max_patches = 32;
+                        get_u32(KEY_PREPROC_MAX_PATCHES,        hparams.preproc_max_patches, false);
+                        get_u32(KEY_PREPROC_DENSE_MAX_PATCHES,  hparams.preproc_dense_max_patches, false);
+                        get_f32(KEY_PREPROC_DENSE_MAX_SCALE,    hparams.preproc_dense_max_scale, false);
+                        get_f32(KEY_PREPROC_DENSE_MIN_ASPECT,   hparams.preproc_dense_min_aspect, false);
+                        get_f32(KEY_PREPROC_DENSE_MAX_ASPECT,   hparams.preproc_dense_max_aspect, false);
 
                         // text input embedding multiplier, folded into the base stream
                         get_f32(KEY_PROJ_EMBEDDING_SCALE, hparams.f_embedding_scale, false);
@@ -1428,6 +1438,9 @@ struct mtmd_model_loader {
                 }
                 if (hparams.n_merge <= 0 || hparams.n_merge >= 65536) {
                     throw std::runtime_error(mtmd_format("%s: n_merge (%d) must be greater than 0 and less than 65536\n", __func__, hparams.n_merge));
+                }
+                if (hparams.n_merge_fine < 0 || hparams.n_merge_fine >= 65536) {
+                    throw std::runtime_error(mtmd_format("%s: n_merge_fine (%d) must be between 0 and 65535\n", __func__, hparams.n_merge_fine));
                 }
                 if (hparams.attn_window_size > 4096) {
                     throw std::runtime_error(mtmd_format("%s: attn_window_size (%d) is too large (max 4096)\n", __func__, hparams.attn_window_size));
@@ -1747,6 +1760,16 @@ struct mtmd_model_loader {
             layer.deepstack_fc2_b  = get_tensor(mtmd_format(TN_DEEPSTACK_FC2,  il, "bias"), false);
             if (layer.has_deepstack()) {
                 model.n_deepstack_layers++;
+            }
+
+            // granite-docling-v2 fine-route deepstack merger
+            if (model.proj_type == PROJECTOR_TYPE_GRANITE_DOCLING_V2 && hparams.n_merge_fine > 0) {
+                layer.deepstack_fine_norm_w = get_tensor(mtmd_format(TN_DEEPSTACK_FINE_NORM, il, "weight"), false);
+                layer.deepstack_fine_norm_b = get_tensor(mtmd_format(TN_DEEPSTACK_FINE_NORM, il, "bias"),   false);
+                layer.deepstack_fine_fc1_w  = get_tensor(mtmd_format(TN_DEEPSTACK_FINE_FC1,  il, "weight"), false);
+                layer.deepstack_fine_fc1_b  = get_tensor(mtmd_format(TN_DEEPSTACK_FINE_FC1,  il, "bias"),   false);
+                layer.deepstack_fine_fc2_w  = get_tensor(mtmd_format(TN_DEEPSTACK_FINE_FC2,  il, "weight"), false);
+                layer.deepstack_fine_fc2_b  = get_tensor(mtmd_format(TN_DEEPSTACK_FINE_FC2,  il, "bias"),   false);
             }
 
             // lfm3vl conv layers
@@ -4450,6 +4473,10 @@ struct mtmd_model_loader {
                     model.mm_ffn_down_w     = get_tensor(mtmd_format(TN_MM_DOWN,          "weight"));
                     model.mm_post_fc_norm_w = get_tensor(mtmd_format(TN_MM_POST_FC_NORM, "weight"));
                     model.mm_post_fc_norm_b = get_tensor(mtmd_format(TN_MM_POST_FC_NORM, "bias"));
+
+                    if (hparams.n_merge_fine > 0) {
+                        model.mm_input_proj_fine_w = get_tensor(TN_MM_INP_PROJ_FINE);
+                    }
                 } break;
             case PROJECTOR_TYPE_SENSENOVA_U1:
                 {
@@ -4754,8 +4781,10 @@ int mtmd_model::n_output_tokens_x(const mtmd_image_f32 * img) const {
         case PROJECTOR_TYPE_YOUTUVL:
         case PROJECTOR_TYPE_MUSE_GLIMMER:
         case PROJECTOR_TYPE_LFM3VL:
-        case PROJECTOR_TYPE_GRANITE_DOCLING_V2:
             return (img->nx() / params.patch_size) / 2;
+        case PROJECTOR_TYPE_GRANITE_DOCLING_V2:
+            return (img->nx() / params.patch_size) /
+                (img->use_fine_route ? params.n_merge_fine : params.n_merge);
         case PROJECTOR_TYPE_HY_V4_FLASH:
             return (img->nx() / params.patch_size) / params.n_merge + 1; // +1 for newline
         case PROJECTOR_TYPE_STEP3VL:
@@ -4792,8 +4821,10 @@ int mtmd_model::n_output_tokens_y(const mtmd_image_f32 * img) const {
         case PROJECTOR_TYPE_YOUTUVL:
         case PROJECTOR_TYPE_MUSE_GLIMMER:
         case PROJECTOR_TYPE_LFM3VL:
-        case PROJECTOR_TYPE_GRANITE_DOCLING_V2:
             return (img->ny() / params.patch_size) / 2;
+        case PROJECTOR_TYPE_GRANITE_DOCLING_V2:
+            return (img->ny() / params.patch_size) /
+                (img->use_fine_route ? params.n_merge_fine : params.n_merge);
         case PROJECTOR_TYPE_HY_V4_FLASH:
             return (img->ny() / params.patch_size) / params.n_merge;
         case PROJECTOR_TYPE_STEP3VL:
@@ -4924,8 +4955,11 @@ int mtmd_model::n_output_tokens(const mtmd_image_f32 * img) const {
             } break;
         case PROJECTOR_TYPE_GRANITE_DOCLING_V2:
             {
-                // fixed-size tiles, 2x2 pixel shuffle in the connector
-                n_patches /= 4;
+                // fixed-size tiles; the connector pixel-shuffles by the route's
+                // scale factor (coarse 4x4, fine 2x2 for the 500M checkpoint)
+                const int sf = img->use_fine_route ? params.n_merge_fine : params.n_merge;
+                GGML_ASSERT(sf > 0);
+                n_patches /= sf * sf;
             } break;
         case PROJECTOR_TYPE_GEMMA3NV:
             {

@@ -50,7 +50,7 @@ std::string mtmd_format(const char * fmt, ...) {
 }
 
 // remember to bump this if the serialization format changes
-#define MTMD_SERIALIZATION_VERSION 5
+#define MTMD_SERIALIZATION_VERSION 6
 
 // oldest compat version that can be loaded
 #define MTMD_SERIALIZATION_VERSION_MIN 2
@@ -140,6 +140,7 @@ void mtmd_image_f32::serialize(mtmd_serialization & ser) const {
     ser.write((int32_t)nx_);
     ser.write((int32_t)ny_);
     ser.write(audio_n_ctx);
+    ser.write(use_fine_route);
 }
 void mtmd_image_f32::deserialize(mtmd_serialization & ser) {
     add_viewsep = ser.read<bool>();
@@ -163,6 +164,9 @@ void mtmd_image_f32::deserialize(mtmd_serialization & ser) {
         if (audio_n_ctx < 0 || audio_n_ctx > nx_) {
             throw std::runtime_error("invalid audio_n_ctx");
         }
+    }
+    if (ser.version >= 6) {
+        use_fine_route = ser.read<bool>();
     }
     buf.clear(); // always a placeholder after loading
 }
@@ -607,6 +611,7 @@ mtmd_context_params mtmd_context_params_default() {
         /* batch_max_tokens  */ 1024,
         /* progress_callback */ nullptr,
         /* progress_callback_user_data */ nullptr,
+        /* use_fine_route    */ false,
     };
     return params;
 }
@@ -850,6 +855,7 @@ struct mtmd_context {
 
     bool print_timings;
     int n_threads;
+    bool use_fine_route = false; // granite-docling-v2 fine connector path
     std::string media_marker;
     const int n_embd_text = -1; // -1 means llm context not provided, skip checking this
     const llama_vocab * vocab = nullptr; // can be nullptr if text_model is not provided
@@ -977,6 +983,15 @@ struct mtmd_context {
         }
         if (models.gen_a) {
             ctx_gen_a = std::make_unique<mtmd_subcontext>(*models.gen_a, *backends, sctx_params);
+        }
+
+        use_fine_route = ctx_params.use_fine_route;
+        if (use_fine_route) {
+            if (!ctx_v || ctx_v->model.proj_type != PROJECTOR_TYPE_GRANITE_DOCLING_V2 ||
+                    ctx_v->model.hparams.n_merge_fine <= 0) {
+                throw std::runtime_error(
+                    "use_fine_route is only supported by granite-docling-v2 checkpoints with a fine connector path");
+            }
         }
         if (models.gen_a && models.gen_a->proj_type == PROJECTOR_TYPE_YUE2_GEN && !no_alloc) {
             yue2_nar.reset(mtmd_yue2_nar_load(mmproj_fname, device, models.gen_a->hparams));
@@ -2018,6 +2033,17 @@ struct mtmd_tokenizer {
             LOG_DBG("%s: preproc_out has %zu entries, grid_x = %d, grid_y = %d, has_overview = %d\n",
                     __func__, preproc_out.entries.size(), preproc_out.grid_x, preproc_out.grid_y,
                     preproc_out.has_overview() ? 1 : 0);
+
+            // granite-docling-v2: the fine route applies to every tile of this page,
+            // including the thumbnail overview
+            if (ctx->use_fine_route) {
+                for (auto & entry : preproc_out.entries) {
+                    entry.use_fine_route = true;
+                }
+                if (preproc_out.overview.nx() > 0 && preproc_out.overview.ny() > 0) {
+                    preproc_out.overview.use_fine_route = true;
+                }
+            }
 
             // handle llava-uhd style preprocessing
             // (output either a grid, or overview-only)
