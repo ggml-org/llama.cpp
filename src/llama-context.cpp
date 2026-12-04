@@ -122,48 +122,56 @@ struct llm_fused_op_probe {
     llm_fused_op op;
     const char * name;
     uint32_t n_tokens_per_seq;
+    uint32_t n_seqs_max; // 0 for all sequences
 };
 
 static const llm_fused_op_probe llm_fused_op_flash_attn_probe = {
     /*.op               =*/ LLM_FUSED_OP_FLASH_ATTN,
     /*.name             =*/ "Flash Attention",
     /*.n_tokens_per_seq =*/ 1,
+    /*.n_seqs_max       =*/ 0,
 };
 
 static const llm_fused_op_probe llm_fused_op_flash_attn_kv_rows_probe = {
     /*.op               =*/ LLM_FUSED_OP_FLASH_ATTN_KV_ROWS,
     /*.name             =*/ "Flash Attention over K/V rows",
     /*.n_tokens_per_seq =*/ 1,
+    /*.n_seqs_max       =*/ 0,
 };
 
 static const llm_fused_op_probe llm_fused_op_flash_attn_sel_rows_probe = {
     /*.op               =*/ LLM_FUSED_OP_FLASH_ATTN_KV_ROWS,
     /*.name             =*/ "Flash Attention over selected K/V rows",
     /*.n_tokens_per_seq =*/ 1,
+    /*.n_seqs_max       =*/ 1, // the rows are used for small ubatches only
 };
 
 static const llm_fused_op_probe llm_fused_op_dsv4_hc_pre_probe = {
     /*.op               =*/ LLM_FUSED_OP_DSV4_HC_PRE,
     /*.name             =*/ "fused DeepSeek V4 HC pre",
     /*.n_tokens_per_seq =*/ 1,
+    /*.n_seqs_max       =*/ 0,
 };
 
 static const llm_fused_op_probe llm_fused_op_dsv4_hc_comb_probe = {
     /*.op               =*/ LLM_FUSED_OP_DSV4_HC_COMB,
     /*.name             =*/ "fused DeepSeek V4 HC comb",
     /*.n_tokens_per_seq =*/ 1,
+    /*.n_seqs_max       =*/ 0,
 };
 
 static const llm_fused_op_probe llm_fused_op_dsv4_hc_post_probe = {
     /*.op               =*/ LLM_FUSED_OP_DSV4_HC_POST,
     /*.name             =*/ "fused DeepSeek V4 HC post",
     /*.n_tokens_per_seq =*/ 1,
+    /*.n_seqs_max       =*/ 0,
 };
 
 static const llm_fused_op_probe llm_fused_op_top_k_mask_probe = {
     /*.op               =*/ LLM_FUSED_OP_TOP_K_MASK,
     /*.name             =*/ "fused top-k mask",
     /*.n_tokens_per_seq =*/ 1,
+    /*.n_seqs_max       =*/ 0,
 };
 
 llama_context::llama_context(
@@ -665,9 +673,10 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
             return;
         }
 
-        const uint32_t n_tokens_probe = probe.n_tokens_per_seq*n_seqs;
+        const uint32_t n_seqs_probe   = probe.n_seqs_max > 0 ? std::min(n_seqs, probe.n_seqs_max) : n_seqs;
+        const uint32_t n_tokens_probe = probe.n_tokens_per_seq*n_seqs_probe;
 
-        auto * gf = graph_reserve(n_tokens_probe, n_seqs, n_tokens_probe, mctx, true);
+        auto * gf = graph_reserve(n_tokens_probe, n_seqs_probe, n_tokens_probe, mctx, true);
         if (!gf) {
             throw std::runtime_error(std::string("failed to reserve graph for ") + probe.name + " check");
         }
