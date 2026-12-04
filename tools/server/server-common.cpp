@@ -194,16 +194,19 @@ std::string gen_tool_call_id() {
     return random_string();
 }
 
-const char * get_media_marker() {
+std::string get_media_marker(bool use_global) {
+    if (!use_global) {
+        return std::string("<__media_") + random_string() + "__>";
+    }
     static const std::string marker = []() {
         // allow user to pin a reproducible marker via env var
         const char * env = getenv("LLAMA_MEDIA_MARKER");
         if (env && env[0] != '\0') {
             return std::string(env);
         }
-        return std::string("<__media_") + random_string() + "__>";
+        return get_media_marker(false);
     }();
-    return marker.c_str();
+    return marker;
 }
 
 //
@@ -1166,11 +1169,12 @@ static void load_mtmd_bitmaps(
 
 server_tokens process_mtmd_chat_prompt(
         mtmd_context * mctx,
-        const common_chat_prompt & prompt,
+        const common_chat_session & session,
         const std::vector<raw_buffer> & files,
         const mtmd_helper_init_opt & init_opt,
         bool is_placeholder) {
-    const std::string marker = get_media_marker();
+    const common_chat_prompt & prompt = session.prompt();
+    const std::string & marker = session.media_marker();
 
     // text segments are joined, so text tokenization is the same as with a single string
     struct segment {
@@ -1494,12 +1498,12 @@ void handle_media(
     }
 }
 // load media files from an OAI content array, then replace each media part with a media marker text part
-static void oaicompat_content_load_media(json & content, const server_chat_params & opt, std::vector<raw_buffer> & out_files, bool allow_media_marker_parts = false) {
+static void oaicompat_content_load_media(json & content, const server_chat_params & opt, std::vector<raw_buffer> & out_files, const std::string & marker, bool allow_media_marker_parts = false) {
     for (auto & p : content) {
         std::string type = json_value(p, "type", std::string());
         if (type == "media_marker" && allow_media_marker_parts) {
             // the caller already put the file in out_files
-            p["text"] = get_media_marker();
+            p["text"] = marker;
 
         } else if (type == "image_url") {
             if (!opt.allow_image) {
@@ -1511,7 +1515,7 @@ static void oaicompat_content_load_media(json & content, const server_chat_param
             handle_media(out_files, url, opt.media_path, opt.media_allow_private_urls);
 
             p["type"] = "media_marker";
-            p["text"] = get_media_marker();
+            p["text"] = marker;
             p.erase("image_url");
 
         } else if (type == "input_audio") {
@@ -1526,7 +1530,7 @@ static void oaicompat_content_load_media(json & content, const server_chat_param
             handle_media(out_files, url, opt.media_path, opt.media_allow_private_urls);
 
             p["type"] = "media_marker";
-            p["text"] = get_media_marker();
+            p["text"] = marker;
             p.erase("input_audio");
 
         } else if (type == "input_video" || type == "video_url") {
@@ -1541,7 +1545,7 @@ static void oaicompat_content_load_media(json & content, const server_chat_param
             handle_media(out_files, url, opt.media_path, opt.media_allow_private_urls);
 
             p["type"] = "media_marker";
-            p["text"] = get_media_marker();
+            p["text"] = marker;
             p.erase("input_video");
             p.erase("video_url");
 
@@ -1557,7 +1561,7 @@ server_tokens tokenize_oai_content_array(const llama_vocab * vocab, mtmd_context
     }
 
     std::vector<raw_buffer> files;
-    oaicompat_content_load_media(content, opt, files);
+    oaicompat_content_load_media(content, opt, files, get_media_marker());
 
     std::string prompt;
     for (const auto & p : content) {
@@ -1648,6 +1652,8 @@ json oaicompat_chat_params_parse(
     if (!messages.is_array()) {
         throw std::invalid_argument("Expected 'messages' to be an array");
     }
+    // new marker for each request, so the user cannot type it in the message text
+    const std::string media_marker = get_media_marker(false);
     for (auto & msg : messages) {
         std::string role = json_value(msg, "role", std::string());
         if (role != "assistant" && !msg.contains("content")) {
@@ -1670,7 +1676,7 @@ json oaicompat_chat_params_parse(
             throw std::invalid_argument("Expected 'content' to be a string or an array");
         }
 
-        oaicompat_content_load_media(content, opt, out_files, allow_media_marker_parts);
+        oaicompat_content_load_media(content, opt, out_files, media_marker, allow_media_marker_parts);
     }
 
     auto caps = common_chat_templates_get_caps(opt.tmpls.get());
@@ -1762,6 +1768,7 @@ json oaicompat_chat_params_parse(
     // Apply chat template to the list of messages
     common_chat_session_params session_params;
     session_params.echo = json_value(body, "echo", false);
+    session_params.media_marker = media_marker;
     out_session = common_chat_session(opt.tmpls.get(), vocab, inputs, session_params);
 
     llama_params["prompt"] = out_session.prompt().str();

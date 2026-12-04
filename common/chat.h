@@ -431,6 +431,8 @@ struct common_chat_session_params {
     bool echo  = false; // include the assistant prefill in the output when continuing a message
     bool debug = false; // enable debug output for the PEG parser
 
+    std::string media_marker; // text of the media_marker parts in the messages, kept for the caller
+
     // tokenize the generation prompt when there is no vocab for testing
     std::function<common_chat_input(const std::string &)> tokenize;
 };
@@ -448,6 +450,7 @@ class common_chat_session {
     common_chat_format       format()   const { return parser_params.format; }
     const common_chat_msg &  msg()      const { return result; }
     const common_peg_arena & parser()   const { return parser_params.parser; }
+    const std::string &      media_marker() const { return media_marker_text; }
 
     const std::string &              grammar()            const { return grammar_text; }
     const std::string &              generation_prompt()  const { return generation_prompt_text; }
@@ -475,6 +478,7 @@ class common_chat_session {
     std::string                         generation_prompt_text;
     std::string                         thinking_start;
     std::vector<std::string>            thinking_ends;
+    std::string                         media_marker_text;
 
     common_chat_parser_params  parser_params;
     common_chat_msg_delimiters delimiters;

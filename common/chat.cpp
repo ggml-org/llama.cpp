@@ -27,7 +27,6 @@
 #include <map>
 
 #include <optional>
-#include <random>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -1171,50 +1170,32 @@ common_reasoning_format common_reasoning_format_from_name(const std::string & fo
 
 static_assert(COMMON_CHAT_MARK_INPUT == jinja::MARK_INPUT, "bit 0 must be the jinja input mark");
 
-using chat_media_nonces = std::vector<std::pair<std::string, std::string>>; // (nonce, marker)
-
-static std::string chat_gen_media_nonce() {
-    static const char chars[] = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
-    std::random_device rd;
-    std::mt19937_64 rng(((uint64_t) rd() << 32) ^ rd());
-    std::string nonce = "<__nonce_";
-    for (int i = 0; i < 32; i++) {
-        nonce += chars[rng() % (sizeof(chars) - 1)];
-    }
-    return nonce + "__>";
-}
-
-// replace the text of media_marker parts with a nonce, one nonce per distinct marker
-static chat_media_nonces chat_media_to_nonces(std::vector<common_chat_msg> & msgs) {
-    chat_media_nonces nonces;
-    for (auto & msg : msgs) {
-        for (auto & part : msg.content_parts) {
-            if (part.type != "media_marker") {
-                continue;
+// distinct texts of the media_marker parts
+// the caller must use a marker that user text cannot contain, e.g. a random string for each request
+static std::vector<std::string> chat_collect_media_markers(const std::vector<common_chat_msg> & msgs) {
+    std::vector<std::string> markers;
+    for (const auto & msg : msgs) {
+        for (const auto & part : msg.content_parts) {
+            if (part.type == "media_marker" && std::find(markers.begin(), markers.end(), part.text) == markers.end()) {
+                markers.push_back(part.text);
             }
-            auto it = std::find_if(nonces.begin(), nonces.end(), [&](const auto & n) { return n.second == part.text; });
-            if (it == nonces.end()) {
-                nonces.push_back({ chat_gen_media_nonce(), part.text });
-                it = std::prev(nonces.end());
-            }
-            part.text = it->first;
         }
     }
-    return nonces;
+    return markers;
 }
 
-// split text at each nonce, the nonce is replaced by its marker with COMMON_CHAT_MARK_MEDIA
-static void chat_split_media_nonces(const std::string & text, uint32_t mark, const chat_media_nonces & nonces,
-                                    const std::function<void(std::string, uint32_t)> & out) {
+// split text at each marker, the marker gets COMMON_CHAT_MARK_MEDIA
+static void chat_split_media_markers(const std::string & text, uint32_t mark, const std::vector<std::string> & markers,
+                                     const std::function<void(std::string, uint32_t)> & out) {
     size_t start = 0;
     while (true) {
         size_t pos = std::string::npos;
-        const std::pair<std::string, std::string> * hit = nullptr;
-        for (const auto & n : nonces) {
-            const size_t p = text.find(n.first, start);
+        const std::string * hit = nullptr;
+        for (const auto & m : markers) {
+            const size_t p = text.find(m, start);
             if (p < pos) {
                 pos = p;
-                hit = &n;
+                hit = &m;
             }
         }
         if (hit == nullptr) {
@@ -1223,32 +1204,32 @@ static void chat_split_media_nonces(const std::string & text, uint32_t mark, con
         if (pos > start) {
             out(text.substr(start, pos - start), mark);
         }
-        out(hit->second, mark | COMMON_CHAT_MARK_INPUT | COMMON_CHAT_MARK_MEDIA);
-        start = pos + hit->first.size();
+        out(*hit, mark | COMMON_CHAT_MARK_INPUT | COMMON_CHAT_MARK_MEDIA);
+        start = pos + hit->size();
     }
-    // start == 0: no nonce, keep the part as-is (even if empty)
+    // start == 0: no marker, keep the part as-is (even if empty)
     if (start == 0 || start < text.size()) {
         out(text.substr(start), mark);
     }
 }
 
-static void chat_mark_media_nonces(const jinja::value & val, const chat_media_nonces & nonces) {
+static void chat_mark_media(const jinja::value & val, const std::vector<std::string> & markers) {
     if (jinja::is_val<jinja::value_string>(val)) {
         auto & str = std::static_pointer_cast<jinja::value_string_t>(val)->val_str;
         std::vector<jinja::string_part> parts;
         for (const auto & part : str.parts) {
-            chat_split_media_nonces(part.val, part.mark, nonces, [&](std::string text, uint32_t mark) {
+            chat_split_media_markers(part.val, part.mark, markers, [&](std::string text, uint32_t mark) {
                 parts.push_back({ mark, std::move(text) });
             });
         }
         str.parts = std::move(parts);
     } else if (jinja::is_val<jinja::value_array>(val)) {
         for (const auto & item : val->as_array()) {
-            chat_mark_media_nonces(item, nonces);
+            chat_mark_media(item, markers);
         }
     } else if (jinja::is_val<jinja::value_object>(val)) {
         for (const auto & kv : val->as_ordered_object()) {
-            chat_mark_media_nonces(kv.second, nonces);
+            chat_mark_media(kv.second, markers);
         }
     }
 }
@@ -1298,8 +1279,8 @@ common_chat_prompt common_chat_template_direct_apply_impl(
     }
 
     jinja::global_from_json(ctx, inp, inputs.mark_input);
-    if (!inputs.media_nonces.empty()) {
-        chat_mark_media_nonces(ctx.get_val("messages"), inputs.media_nonces);
+    if (!inputs.media_markers.empty()) {
+        chat_mark_media(ctx.get_val("messages"), inputs.media_markers);
     }
 
     // bos/eos come from the model, not from the user
@@ -1704,12 +1685,7 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
         workaround::trim_all_content(trimmed_messages);
         messages_to_render = &trimmed_messages;
     }
-    std::vector<common_chat_msg> media_messages;
-    if (std::any_of(messages_to_render->begin(), messages_to_render->end(), [](const auto & m) { return m.contains_media(); })) {
-        media_messages      = *messages_to_render;
-        params.media_nonces = chat_media_to_nonces(media_messages);
-        messages_to_render  = &media_messages;
-    }
+    params.media_markers = chat_collect_media_markers(*messages_to_render);
     params.messages              = src.find("｜DSML｜ calls>") != std::string::npos ?
                                        render_message_to_json_deepseek_v4_1(*messages_to_render, tmpl.original_caps()) :
                                        render_message_to_json(*messages_to_render, tmpl.original_caps());
@@ -1847,10 +1823,9 @@ static common_chat_params common_chat_templates_apply_legacy(const struct common
     std::vector<llama_chat_message> chat;
     std::vector<std::string>        contents;
 
-    std::vector<common_chat_msg> messages = inputs.messages;
-    const chat_media_nonces media_nonces = chat_media_to_nonces(messages);
+    const std::vector<std::string> media_markers = chat_collect_media_markers(inputs.messages);
 
-    for (const auto & msg : messages) {
+    for (const auto & msg : inputs.messages) {
         auto content = msg.content;
         for (const auto & part : msg.content_parts) {
             if (part.type != "text" && part.type != "media_marker") {
@@ -1900,10 +1875,10 @@ static common_chat_params common_chat_templates_apply_legacy(const struct common
     }
 
     common_chat_params params;
-    if (media_nonces.empty()) {
+    if (media_markers.empty()) {
         params.prompt = common_chat_prompt(std::string(buf.data(), res));
     } else {
-        chat_split_media_nonces(std::string(buf.data(), res), 0, media_nonces, [&](std::string text, uint32_t mark) {
+        chat_split_media_markers(std::string(buf.data(), res), 0, media_markers, [&](std::string text, uint32_t mark) {
             params.prompt.parts.push_back({ std::move(text), mark });
         });
     }
@@ -2122,6 +2097,7 @@ common_chat_session::common_chat_session(const common_chat_templates *        tm
     generation_prompt_text = applied.generation_prompt;
     thinking_start         = std::move(applied.thinking_start_tag);
     thinking_ends          = std::move(applied.thinking_end_tags);
+    media_marker_text      = params.media_marker;
 
     parser_params.format            = applied.format;
     parser_params.debug             = params.debug;

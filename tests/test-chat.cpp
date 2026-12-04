@@ -8591,11 +8591,12 @@ static void test_inkling2_media_blocks() {
     assert_equals(U + T + "a" + E,                             render({ "a" }));
 }
 
-// only media_marker parts get COMMON_CHAT_MARK_MEDIA, the same marker typed in user text stays normal input
+// only the text of media_marker parts gets COMMON_CHAT_MARK_MEDIA, another marker typed in user text stays normal input
 static void test_media_marker_marks() {
     LOG_DBG("%s\n", __func__);
 
-    const std::string M = "<__media__>";
+    const std::string M    = "<__media_req__>";
+    const std::string FAKE = "<__media__>";
     const char * src = "{%- for m in messages -%}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{%- endfor -%}"
                        "{%- if add_generation_prompt -%}<|im_start|>assistant\n{%- endif -%}";
     common_chat_templates_ptr tmpls(common_chat_templates_init(nullptr, src));
@@ -8603,10 +8604,10 @@ static void test_media_marker_marks() {
     common_chat_msg msg;
     msg.role = "user";
     msg.content_parts = {
-        { "text",         "fake " + M + " here", "" },
-        { "media_marker", M,                     "" },
-        { "media_marker", M,                     "" },
-        { "text",         "end",                 "" },
+        { "text",         "fake " + FAKE + " here", "" },
+        { "media_marker", M,                        "" },
+        { "media_marker", M,                        "" },
+        { "text",         "end",                    "" },
     };
 
     for (bool use_jinja : { true, false }) {
@@ -8622,14 +8623,13 @@ static void test_media_marker_marks() {
             if (part.is_media()) {
                 assert_equals(true, part.is_input());
                 media += part.text;
-            } else if (part.text.find("fake " + M) != std::string::npos) {
+            } else if (part.text.find("fake " + FAKE) != std::string::npos) {
                 fake_is_text = true;
             }
         }
         assert_equals(M + M, media);
         assert_equals(true, fake_is_text);
-        assert_contains(prompt.str(), "fake " + M + " here");
-        assert_not_contains(prompt.str(), "<__nonce_");
+        assert_contains(prompt.str(), "fake " + FAKE + " here");
     }
 }
 
