@@ -3451,6 +3451,51 @@ class TensorNameMap:
 
     # architecture-specific block mappings
     arch_block_mappings_cfg: dict[MODEL_ARCH, dict[MODEL_TENSOR, tuple[str, ...]]] = {
+        MODEL_ARCH.GRANITE: {
+            MODEL_TENSOR.ATTN_Q: (
+                "model.layers.{bid}.self_attn.q_proj",
+                "mtp.layers.{bid}.self_attn.q_proj",
+            ),
+            MODEL_TENSOR.ATTN_K: (
+                "model.layers.{bid}.self_attn.k_proj",
+                "mtp.layers.{bid}.self_attn.k_proj",
+            ),
+            MODEL_TENSOR.ATTN_V: (
+                "model.layers.{bid}.self_attn.v_proj",
+                "mtp.layers.{bid}.self_attn.v_proj",
+            ),
+            MODEL_TENSOR.ATTN_OUT: (
+                "model.layers.{bid}.self_attn.o_proj",
+                "mtp.layers.{bid}.self_attn.o_proj",
+            ),
+            MODEL_TENSOR.FFN_GATE: (
+                "model.layers.{bid}.mlp.gate_proj",
+                "mtp.layers.{bid}.mlp.gate_proj",
+            ),
+            MODEL_TENSOR.FFN_UP: (
+                "model.layers.{bid}.mlp.up_proj",
+                "mtp.layers.{bid}.mlp.up_proj",
+            ),
+            MODEL_TENSOR.FFN_DOWN: (
+                "model.layers.{bid}.mlp.down_proj",
+                "mtp.layers.{bid}.mlp.down_proj",
+            ),
+            MODEL_TENSOR.NEXTN_EH_PROJ: (
+                "model.layers.{bid}.eh_proj",
+                "mtp.layers.{bid}.eh_proj",
+            ),
+            MODEL_TENSOR.NEXTN_ENORM: (
+                "model.layers.{bid}.enorm",
+                "mtp.layers.{bid}.enorm",
+            ),
+            MODEL_TENSOR.NEXTN_HNORM: (
+                "model.layers.{bid}.hnorm",
+                "mtp.layers.{bid}.hnorm",
+            ),
+            MODEL_TENSOR.NEXTN_INPUT_LAYERNORM: ("mtp.layers.{bid}.input_layernorm",),
+            MODEL_TENSOR.NEXTN_POST_ATTN_NORM: ("mtp.layers.{bid}.post_attention_layernorm",),
+            MODEL_TENSOR.NEXTN_POST_NORM: ("mtp.layers.{bid}.post_norm",),
+        },
         MODEL_ARCH.ZAYA1: {
             MODEL_TENSOR.ATTN_Q:        ("model.layers.{bid}.self_attn.qkv_proj.q_proj",),
             MODEL_TENSOR.ATTN_K:        ("model.layers.{bid}.self_attn.qkv_proj.k_proj",),

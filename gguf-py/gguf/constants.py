@@ -1543,6 +1543,9 @@ class MODEL_TENSOR(IntEnum):
     NEXTN_HNORM            = auto()
     NEXTN_SHARED_HEAD_HEAD = auto()
     NEXTN_SHARED_HEAD_NORM = auto()
+    NEXTN_INPUT_LAYERNORM  = auto()
+    NEXTN_POST_ATTN_NORM   = auto()
+    NEXTN_POST_NORM        = auto()
     NEXTN_HC_HEAD_NORM     = auto()
     NEXTN_HC_HEAD_DOWN     = auto()
     NEXTN_HC_HEAD_UP       = auto()
@@ -2619,6 +2622,9 @@ TENSOR_NAMES: dict[MODEL_TENSOR, str] = {
     MODEL_TENSOR.NEXTN_HNORM:               "blk.{bid}.nextn.hnorm",
     MODEL_TENSOR.NEXTN_SHARED_HEAD_HEAD:    "blk.{bid}.nextn.shared_head_head",
     MODEL_TENSOR.NEXTN_SHARED_HEAD_NORM:    "blk.{bid}.nextn.shared_head_norm",
+    MODEL_TENSOR.NEXTN_INPUT_LAYERNORM:     "blk.{bid}.nextn.input_layernorm",
+    MODEL_TENSOR.NEXTN_POST_ATTN_NORM:      "blk.{bid}.nextn.post_attention_layernorm",
+    MODEL_TENSOR.NEXTN_POST_NORM:           "blk.{bid}.nextn.post_norm",
     MODEL_TENSOR.NEXTN_HC_HEAD_NORM:        "blk.{bid}.nextn.hc_head_norm",
     MODEL_TENSOR.NEXTN_HC_HEAD_DOWN:        "blk.{bid}.nextn.hc_head_down",
     MODEL_TENSOR.NEXTN_HC_HEAD_UP:          "blk.{bid}.nextn.hc_head_up",
@@ -5640,6 +5646,12 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
         MODEL_TENSOR.FFN_GATE,
         MODEL_TENSOR.FFN_DOWN,
         MODEL_TENSOR.FFN_UP,
+        MODEL_TENSOR.NEXTN_EH_PROJ,
+        MODEL_TENSOR.NEXTN_ENORM,
+        MODEL_TENSOR.NEXTN_HNORM,
+        MODEL_TENSOR.NEXTN_INPUT_LAYERNORM,
+        MODEL_TENSOR.NEXTN_POST_ATTN_NORM,
+        MODEL_TENSOR.NEXTN_POST_NORM,
     ],
     MODEL_ARCH.GRANITE_MOE: [
         MODEL_TENSOR.TOKEN_EMBD,
