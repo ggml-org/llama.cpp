@@ -1,6 +1,8 @@
 // A chat-only build (VITE_PUBLIC_AGENTIC=false) offers no tools, no MCP and no
-// agentic settings, and a full build offers them only for a server that has
-// them. The flag is read when the constants load, so each case loads them fresh.
+// agentic settings. A full build gives every chat the browser's tools, and the
+// MCP servers' while Enable MCP is on; llama-server's own tools and the agent
+// settings come only from a server that offers them. The flag is read when the
+// constants load, so each case loads them fresh.
 
 // loaded once up front, so the first case's fresh load is not the cold one
 import '#lib/constants/index.ts';
@@ -37,6 +39,7 @@ describe('chat-only build', () => {
 		agenticMode.serverHasTools = true;
 
 		expect(agenticMode.enabled).toBe(false);
+		expect(toolsStore.isAvailable).toBe(false);
 		expect(toolsStore.allTools).toEqual([]);
 		expect(toolsStore.getEnabledToolsForLLM()).toEqual([]);
 	});
@@ -47,11 +50,12 @@ describe('agentic mode', () => {
 		vi.resetModules();
 
 		const { agenticMode } = await import('#lib/stores/agentic-mode.svelte.ts');
+		const { ToolSource } = await import('#lib/enums/index.ts');
 		const { serverStore } = await import('#lib/stores/llama-server.svelte.ts');
 		const { toolsStore } = await import('#lib/stores/tools.svelte.ts');
 
 		expect(agenticMode.enabled).toBe(false);
-		expect(toolsStore.allTools).toEqual([]);
+		expect(toolsStore.allTools.every((tool) => tool.source === ToolSource.BROWSER)).toBe(true);
 
 		agenticMode.serverHasTools = true;
 
@@ -62,6 +66,26 @@ describe('agentic mode', () => {
 		serverStore.props = { cors_proxy_enabled: true } as typeof serverStore.props;
 
 		expect(agenticMode.enabled).toBe(true);
+	});
+
+	it("gives a plain chat the browser's tools, with Enable MCP on or off", async () => {
+		vi.resetModules();
+
+		const { agenticMode } = await import('#lib/stores/agentic-mode.svelte.ts');
+		const { SETTINGS_KEYS } = await import('#lib/constants/index.ts');
+		const { ToolSource } = await import('#lib/enums/index.ts');
+		const { settingsStore } = await import('#lib/stores/settings/index.svelte.ts');
+		const { toolsStore } = await import('#lib/stores/tools.svelte.ts');
+
+		for (const enableMcp of [true, false]) {
+			settingsStore.config[SETTINGS_KEYS.ENABLE_MCP] = enableMcp;
+
+			expect(agenticMode.enabled).toBe(false);
+			expect(toolsStore.isAvailable).toBe(true);
+			// no MCP server is saved: only the browser's tools
+			expect(toolsStore.allTools.length).toBeGreaterThan(0);
+			expect(toolsStore.allTools.every((tool) => tool.source === ToolSource.BROWSER)).toBe(true);
+		}
 	});
 
 	it('is on with the browser tools alone for a server started with --ui-agent', async () => {
@@ -79,21 +103,37 @@ describe('agentic mode', () => {
 		expect(toolsStore.allTools.every((tool) => tool.source === ToolSource.BROWSER)).toBe(true);
 	});
 
-	it('leaves the Tools and Agentic settings, Enable MCP among them, out when it is off', async () => {
+	it('keeps the Agent settings for a server that runs agents, and Tools and Enable MCP for every chat', async () => {
 		const c = await loadConstants();
-		const slugs = (agentic: boolean) => c.settingsChatSections(agentic).map((s) => s.slug);
-		const keys = (agentic: boolean) =>
-			c.settingsChatSections(agentic).flatMap((s) => (s.fields ?? []).map((field) => field.key));
+		const slugs = (agent: boolean, tools: boolean) =>
+			c.settingsAdvancedSections(agent, tools).map((section) => section.slug);
+		const keys = (agent: boolean, tools: boolean) =>
+			c
+				.settingsAdvancedSections(agent, tools)
+				.flatMap((section) => (section.fields ?? []).map((field) => field.key));
 		const { AGENTIC, TOOLS } = c.SETTINGS_SECTION_SLUGS;
 
-		expect(slugs(true)).toEqual(expect.arrayContaining([TOOLS, AGENTIC]));
-		expect(slugs(false)).not.toContain(TOOLS);
-		expect(slugs(false)).not.toContain(AGENTIC);
-		expect(slugs(false).length).toBeGreaterThan(0);
+		expect(slugs(true, true)).toEqual(expect.arrayContaining([TOOLS, AGENTIC]));
+		// a plain chat: the browser's tools, and no agent to set up
+		expect(slugs(false, true)).toContain(TOOLS);
+		expect(slugs(false, true)).not.toContain(AGENTIC);
+		expect(keys(false, true)).not.toContain(c.SETTINGS_KEYS.AGENTIC_MAX_TURNS);
+		expect(keys(false, true)).not.toContain(c.SETTINGS_KEYS.MENTION_SEARCH_MAX_DEPTH);
+		expect(slugs(false, false)).not.toContain(TOOLS);
 
-		expect(keys(true)).toContain(c.SETTINGS_KEYS.ENABLE_MCP);
-		expect(keys(false)).not.toContain(c.SETTINGS_KEYS.ENABLE_MCP);
+		expect(c.SETTINGS_FEATURE_FIELDS.map((field) => field.key)).toContain(
+			c.SETTINGS_KEYS.ENABLE_MCP
+		);
 
 		expect(c.attachmentTooltipText(false)).not.toMatch(/tools|MCP/i);
+		expect(c.attachmentTooltipText(true, false)).not.toMatch(/MCP/i);
+	});
+
+	it('leaves the Tools and Agent settings out of a chat-only build', async () => {
+		const c = await loadConstants('false');
+		const slugs = c.settingsAdvancedSections(true, true).map((section) => section.slug);
+
+		expect(slugs).not.toContain(c.SETTINGS_SECTION_SLUGS.TOOLS);
+		expect(slugs).not.toContain(c.SETTINGS_SECTION_SLUGS.AGENTIC);
 	});
 });

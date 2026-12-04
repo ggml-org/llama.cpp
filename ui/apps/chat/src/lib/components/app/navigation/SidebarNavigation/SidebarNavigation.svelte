@@ -17,8 +17,7 @@
 		ModelsManagerModelDrawer,
 		SettingsSheet,
 		SidebarNavigationActions,
-		SidebarNavigationConversationList,
-		SidebarNavigationFooter
+		SidebarNavigationConversationList
 	} from '#lib/components/app/index.ts';
 	import {
 		ROUTES,
@@ -44,6 +43,7 @@
 		settingsStore,
 		uiStore
 	} from '#lib/stores/index.ts';
+	import type { SettingsTarget } from '#lib/types/index.ts';
 	import { buildConversationTree, hapticTap, remToPx } from '#lib/utils/index.ts';
 	import { goto } from '#lib/utils/navigation.ts';
 	import { resolve } from '$app/paths';
@@ -176,6 +176,8 @@
 	let selectedIds = new SvelteSet<string>();
 
 	let settingsDialogOpen = $state(false);
+	// where the settings open: a setting picked in the search, or their first page
+	let settingsTarget = $state<SettingsTarget | null>(null);
 	// a phone's settings: a sheet over the page, where a desktop or tablet opens the dialog
 	let settingsSheetOpen = $state(false);
 	let renameDraft = $state('');
@@ -577,12 +579,19 @@
 				break;
 			// a dialog on a desktop or tablet; on a phone, a sheet
 			case SidebarAction.SETTINGS:
-				// the sheet rises over the sidebar, which stays open behind it
-				if (isOnMobile) settingsSheetOpen = true;
-				else openDialog(() => (settingsDialogOpen = true));
+				openSettingsAt(null);
 
 				break;
 		}
+	}
+
+	/** Opens the settings on a section and a setting in it, or on their first page. */
+	function openSettingsAt(target: SettingsTarget | null): void {
+		settingsTarget = target;
+
+		// the sheet rises over the sidebar, which stays open behind it
+		if (isOnMobile) settingsSheetOpen = true;
+		else openDialog(() => (settingsDialogOpen = true));
 	}
 </script>
 
@@ -689,7 +698,7 @@
 			<div
 				in:fade={{ duration: SIDEBAR_CONTENT_FADE_MS }}
 				out:fade={{ duration: SIDEBAR_CONTENT_FADE_MS }}
-				class="mt-2 flex min-h-0 flex-1 flex-col gap-7 max-md:mt-6 md:gap-1 md:transition-opacity md:duration-150 md:ease-out {isStripHidden
+				class="flex min-h-0 flex-1 flex-col gap-7 max-md:mt-6 md:gap-1 md:transition-opacity md:duration-150 md:ease-out {isStripHidden
 					? 'md:opacity-0 md:invisible'
 					: ''}"
 				inert={isStripHidden}
@@ -735,11 +744,10 @@
 					/>
 				</div>
 
-				<!-- the footer, at the bottom of the sidebar and of its collapsed strip alike; a
-				     phone pins Settings to its left corner and New chat to its right -->
-				{#if !isOnMobile}
-					<SidebarNavigationFooter onAction={handleSidebarAction} />
-				{:else}
+				<!-- a phone keeps its own keys pinned under the conversations: Settings to the left
+				     corner, New chat to the right; on a wider screen those actions sit at the top of the
+				     sidebar with the rest -->
+				{#if isOnMobile}
 					<div class="flex shrink-0 items-center justify-between px-2 pb-safe-3">
 						<ActionIcon
 							ariaLabel={SIDEBAR_KEYS_TEXT.SETTINGS}
@@ -820,13 +828,21 @@
 	onConfirm={handleDeleteConfirm}
 />
 
-<DialogSettingsChat bind:open={settingsDialogOpen} />
+<DialogSettingsChat
+	bind:open={settingsDialogOpen}
+	initialKey={settingsTarget?.key}
+	initialSection={settingsTarget?.slug}
+/>
 
 {#if isOnMobile}
-	<SettingsSheet bind:open={settingsSheetOpen} />
+	<SettingsSheet bind:open={settingsSheetOpen} target={settingsTarget} />
 {/if}
 
-<DialogSearch bind:open={searchOpen} onAction={handleSidebarAction} />
+<DialogSearch
+	bind:open={searchOpen}
+	onAction={handleSidebarAction}
+	onOpenSetting={openSettingsAt}
+/>
 
 <DialogMcpServers bind:open={uiStore.mcpServersOpen} />
 
