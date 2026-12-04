@@ -21,7 +21,6 @@
 static inline HVX_Vector dsv4_hc_sigmoid_f32(HVX_Vector v, HVX_Vector max_exp, HVX_Vector min_exp) {
     const HVX_Vector zero  = Q6_V_vzero();
     const HVX_Vector rnd   = hvx_vec_splat_f32(12582912.0f); // 1.5 * 2^23
-    const HVX_Vector c1_qf = Q6_Vqf32_vadd_VsfVsf(Q6_V_vsplat_R(FAST_SIGMOID_C1), zero);
     const HVX_Vector c2_qf = Q6_Vqf32_vadd_VsfVsf(Q6_V_vsplat_R(FAST_SIGMOID_C2), zero);
 
     v = Q6_Vsf_vmin_VsfVsf(Q6_Vsf_vmax_VsfVsf(v, min_exp), max_exp);
@@ -30,15 +29,15 @@ static inline HVX_Vector dsv4_hc_sigmoid_f32(HVX_Vector v, HVX_Vector max_exp, H
     // n = round(v) via magic add: int from the low mantissa bits, float as (t - rnd)
     HVX_Vector t      = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(v, rnd));
     HVX_Vector in_int = Q6_Vw_vsub_VwVw(t, rnd);
-    HVX_Vector x      = Q6_Vqf32_vsub_Vqf32Vqf32(v, Q6_Vqf32_vsub_VsfVsf(t, rnd));
-    HVX_Vector xx     = Q6_Vqf32_vmpy_Vqf32Vqf32(x, x);
+    HVX_Vector x_sf   = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_Vqf32Vqf32(v, Q6_Vqf32_vsub_VsfVsf(t, rnd)));
+    HVX_Vector xx     = Q6_Vqf32_vmpy_VsfVsf(x_sf, x_sf);
 
     HVX_Vector v1 = Q6_Vqf32_vmpy_Vqf32Vqf32(xx, c2_qf);
     v1            = Q6_Vqf32_vadd_Vqf32Vsf(v1, Q6_V_vsplat_R(FAST_SIGMOID_LOG2F));
 
-    HVX_Vector v2 = Q6_Vqf32_vmpy_Vqf32Vqf32(x, c1_qf);
+    HVX_Vector v2 = Q6_Vqf32_vmpy_VsfVsf(x_sf, Q6_V_vsplat_R(FAST_SIGMOID_C1));
     v2            = Q6_Vqf32_vmpy_Vqf32Vqf32(v2, xx);
-    v2            = Q6_Vqf32_vadd_Vqf32Vqf32(v2, x);
+    v2            = Q6_Vqf32_vadd_Vqf32Vsf(v2, x_sf);
 
     HVX_Vector v3 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(v2, v1));
     v3            = Q6_Vw_vaslacc_VwVwR(v3, in_int, 24);
@@ -50,12 +49,12 @@ static inline HVX_Vector dsv4_hc_sigmoid_f32(HVX_Vector v, HVX_Vector max_exp, H
     // 1/|dn| ~= r0 * (1 + e) * (1 + e^2), with v3 folded into the (1 + e) branch
     const HVX_Vector one = hvx_vec_splat_f32(1.0f);
     const HVX_Vector two = hvx_vec_splat_f32(2.0f);
-    HVX_Vector r  = Q6_Vw_vsub_VwVw(Q6_V_vsplat_R(0xFEEEEBB3), dn);
-    HVX_Vector rd = Q6_Vqf32_vmpy_VsfVsf(r, dn);  // -r0 * |dn|
-    HVX_Vector w  = Q6_Vqf32_vmpy_VsfVsf(v3, r);
-    HVX_Vector e  = Q6_Vqf32_vadd_Vqf32Vsf(rd, one);
-    HVX_Vector p  = Q6_Vqf32_vmpy_Vqf32Vqf32(w, Q6_Vqf32_vadd_Vqf32Vsf(rd, two));
-    HVX_Vector q  = Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_Vqf32Vqf32(e, e), one);
+    HVX_Vector r    = Q6_Vw_vsub_VwVw(Q6_V_vsplat_R(0xFEEEEBB3), dn);
+    HVX_Vector rd   = Q6_Vqf32_vmpy_VsfVsf(r, dn);  // -r0 * |dn|
+    HVX_Vector w    = Q6_Vqf32_vmpy_VsfVsf(v3, r);
+    HVX_Vector e_sf = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(rd, one));
+    HVX_Vector p    = Q6_Vqf32_vmpy_Vqf32Vqf32(w, Q6_Vqf32_vadd_Vqf32Vsf(rd, two));
+    HVX_Vector q    = Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(e_sf, e_sf), one);
 
     return Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_Vqf32Vqf32(p, q));
 }
@@ -345,7 +344,7 @@ static __attribute__((noinline)) void dsv4_hc_pre_gated_block_##SUFFIX(         
         uint8_t * d_spad) {                                                             \
     const uint32_t row_stride = dctx->dma_row_stride;                                   \
     const HVX_Vector scale_v  = hvx_vec_splat_f32(dctx->scale);                         \
-    const HVX_Vector max_exp  = hvx_vec_splat_f32(87.0f);                               \
+    const HVX_Vector max_exp  = hvx_vec_splat_f32(86.0f);                               \
     const HVX_Vector min_exp  = hvx_vec_splat_f32(-87.0f);                              \
     const uint32_t count      = block->count;                                           \
     uint32_t c = 0;                                                                     \
@@ -1217,8 +1216,7 @@ static inline void dsv4_hc_comb_norm_cols_hvx(HVX_Vector c[16], HVX_Vector eps_v
 
 // In place on w[16]: raw mixes (sf) in, softmax(mixes*scale + base) + eps (qf32) out.
 // Three rolled passes over VTCM keep one exp in flight, so its constants stay in registers.
-// WARNING: do not unroll the row loops. A fully unrolled variant (~9.7 KB stack frame) produced -inf on device,
-// Suspected overflow of the 16 KB WORK_QUEUE_STACK_SIZE (htp/main.c). Re-test on device if this changes.
+// WARNING: do not unroll the row loops. A fully unrolled variant (~9.7 KB stack frame) produced -inf on device (suspected overflow of the 16 KB WORK_QUEUE_STACK_SIZE in htp/main.c). Re-test on device if this changes.
 static __attribute__((noinline)) void dsv4_hc_comb_softmax_hvx(HVX_Vector * w, const struct dsv4_hc_comb_context * dctx) {
     const HVX_Vector scale_v = hvx_vec_splat_f32(dctx->scale_comb);
 
@@ -1669,14 +1667,7 @@ int op_dsv4_hc_comb(struct htp_ops_context * octx) {
             return HTP_STATUS_INVAL_PARAMS;
     }
 
-    // all writes go through DMA, so any token split is safe
-    if (octx->ctx->mdev.count > 1) {
-        const struct htp_tensor_mdev_range range = htp_tensor_mdev_partition(dctx.n_tokens, 1, octx->ctx->mdev.idx, octx->ctx->mdev.count, &octx->ctx->mdev.count_div);
-        dctx.token_start = range.start;
-        dctx.n_tokens    = range.count;
-    }
-
-    if (dctx.n_tokens == 0) {
+    if (mixes->ne[1] == 0) {
         return HTP_STATUS_OK;
     }
 
@@ -1685,7 +1676,14 @@ int op_dsv4_hc_comb(struct htp_ops_context * octx) {
         return HTP_STATUS_INVAL_PARAMS;
     }
 
+    // all writes go through DMA, so any token split is safe
     if (octx->ctx->mdev.count > 1) {
+        const struct htp_tensor_mdev_range range = htp_tensor_mdev_partition(dctx.n_tokens, 1, octx->ctx->mdev.idx, octx->ctx->mdev.count, &octx->ctx->mdev.count_div);
+        dctx.token_start    = range.start;
+        dctx.n_tokens       = range.count;
+        if (dctx.n_tokens == 0) {
+            return HTP_STATUS_OK;
+        }
         dctx.n_blocks       = (dctx.n_tokens + HTP_DSV4_HC_COMB_LANES - 1) / HTP_DSV4_HC_COMB_LANES;
         dctx.blocks_per_hvx = fastdiv(dctx.n_blocks + n_hvx - 1, &octx->n_hvx_div);
     }
