@@ -428,14 +428,19 @@ struct common_sampler * common_sampler_init(
         GGML_ASSERT(false && "unknown mirostat version");
     }
 
-    for (auto * smpl : samplers) {
-        llama_sampler_chain_add(chain, smpl);
+    // when backend sampling is enabled, the grammar has to run on the device: embed it as
+    // the first sampler of the chain so that its backend_apply masks the logits before the
+    // rest of the chain runs (grammar-first semantics). the chain takes ownership, so the
+    // common_sampler below carries no separate grmr pointer and accepted tokens advance
+    // the grammar state exactly once, through the chain.
+    if (grmr && params.backend_sampling) {
+        llama_sampler_chain_add(chain, grmr);
+
+        grmr = nullptr;
     }
 
-    if (grmr && params.backend_sampling) {
-        LOG_WRN("%s: backend sampling is not compatible with grammar, disabling\n", __func__);
-
-        params.backend_sampling = false;
+    for (auto * smpl : samplers) {
+        llama_sampler_chain_add(chain, smpl);
     }
 
     if (rbudget && params.backend_sampling) {
