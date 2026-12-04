@@ -144,9 +144,14 @@ def load_ignore_file(filepath):
 def load_code_sizes(filepath):
     sizes = {}
     with open(filepath, 'r') as f:
-        for line in f:
-            name, size = line.split()
-            size = int(size)
+        for lineno, line in enumerate(f, 1):
+            if not line.strip():
+                continue
+            try:
+                name, size = line.split()
+                size = int(size)
+            except ValueError as exc:
+                raise ValueError(f'Invalid code size in {filepath}:{lineno}') from exc
             if size > 0:
                 sizes[name] = max(sizes.get(name, 0), size)
     if not sizes:
@@ -156,18 +161,22 @@ def load_code_sizes(filepath):
 
 def check_vgpr(functions, filepath, rows=None):
     found_issues = False
+    violations = []
+    for name, data in sorted(functions.items()):
+        vgprs = data['vgprs'][-1] if data['vgprs'] else 0
+        spill = data['vgpr_spill'][-1] if data['vgpr_spill'] else 0
+        if vgprs + spill > 256:
+            violations.append((name, vgprs, spill))
+    names = demangle_names(name for name, _, _ in violations)
     for ignored in (True, False):
-        for name, data in sorted(functions.items()):
+        for name, vgprs, spill in violations:
             if (name in IGNORED_VGPR) != ignored:
                 continue
-            vgprs = data['vgprs'][-1] if data['vgprs'] else 0
-            spill = data['vgpr_spill'][-1] if data['vgpr_spill'] else 0
             total_vgprs = vgprs + spill
-            if total_vgprs <= 256:
-                continue
-            location = data['location'] or filepath
+            location = functions[name]['location'] or filepath
             suffix = ' [IGNORED]' if ignored else ' '
-            message = f"{location}: {name} - Total VGPRs: {total_vgprs} ({vgprs} + {spill}){suffix}"
+            display_name = f'{name} [{names[name]}]' if names[name] != name else name
+            message = f"{location}: {display_name} - Total VGPRs: {total_vgprs} ({vgprs} + {spill}){suffix}"
             blocking = RULES['vgpr_limit'] == 'blocking'
             color = '91' if blocking else '93'
             print(message if ignored else f'\033[{color}m{message}\033[0m')  # noqa: NP100
@@ -317,7 +326,7 @@ def read_deltas(filepath):
 
 
 def write_report(path, meta, rows):
-    names = {name: value.replace('|', '&#124;') for name, value in demangle_names(row[1] for row in rows).items()}
+    names = {name: value.replace('|', r'\|') for name, value in demangle_names(row[1] for row in rows).items()}
     tables = {}  # (metric, status) -> list of (kernel, location, baseline, pr)
     added = {}   # kernel -> [location, {metric: value}]
     removed = {} # kernel -> [location, {metric: value}]

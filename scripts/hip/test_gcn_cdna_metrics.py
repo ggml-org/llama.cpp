@@ -70,6 +70,20 @@ class MetricsTests(unittest.TestCase):
         self.assertIn('bad - Total VGPRs: 257 (255 + 2)', out.getvalue())
         self.assertNotIn('good - Total VGPRs', out.getvalue())
 
+    @unittest.skipUnless(shutil.which('c++filt'), 'c++filt not available')
+    def test_vgpr_limit_demangles_kernel_names(self):
+        name = '_ZL6kernelILi64EEvv'
+        write_records(self.pr, 'a.opt.yaml', {name: {'NumVGPR': 256, 'VGPRSpill': 1}})
+        data = metrics.parse_remarks(self.pr)
+        rows = []
+        with redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(metrics.check_vgpr(data, 'PR', rows), 1)
+        self.assertIn(name + ' [void kernel<64>()] - Total VGPRs: 257', out.getvalue())
+        self.assertEqual(rows[0][1], name)
+        with patch.object(metrics.subprocess, 'run', side_effect=FileNotFoundError), redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(metrics.check_vgpr(data, 'PR'), 1)
+        self.assertIn(name + ' - Total VGPRs: 257', out.getvalue())
+
     def test_occupancy_spill_regressions_and_tolerance(self):
         write_records(self.base, 'a.opt.yaml', {'same': {'Occupancy': 5, 'VGPRSpill': 0, 'SGPRSpill': 1}})
         write_records(self.pr, 'a.opt.yaml', {'same': {'Occupancy': 4, 'VGPRSpill': 1, 'SGPRSpill': 0}})
@@ -275,6 +289,26 @@ class MetricsTests(unittest.TestCase):
         self.assertIn('void kernel<GGML_TYPE_Q4_0, GGML_TYPE_F8_E4M3, (ggml_type)99>()', report.read_text())
         self.assertNotIn(name, report.read_text())
         self.assertNotIn(4, metrics.load_ggml_types())
+
+    @unittest.skipUnless(shutil.which('c++filt'), 'c++filt not available')
+    def test_demangled_report_escapes_pipes(self):
+        report = self.root / 'report.md'
+        metrics.write_report(report, {}, [('occupancy', '_Zorii', 'wkv.cu:69', '5', '4', 'regression')])
+        self.assertIn(r'operator\|(int, int)', report.read_text())
+        self.assertNotIn('&#124;', report.read_text())
+
+    def test_load_code_sizes_skips_blank_lines(self):
+        sizes = self.root / 'sizes.tsv'
+        sizes.write_text('\nsmall\t128\n \t\nsmall\t256\n')
+        self.assertEqual(metrics.load_code_sizes(sizes), {'small': 256})
+
+    def test_load_code_sizes_reports_invalid_line(self):
+        sizes = self.root / 'sizes.tsv'
+        for line in ('invalid', 'invalid\tnan', 'invalid\t128\textra'):
+            with self.subTest(line=line):
+                sizes.write_text('valid\t128\n\n' + line + '\n')
+                with self.assertRaisesRegex(ValueError, r'Invalid code size in .*sizes\.tsv:3'):
+                    metrics.load_code_sizes(sizes)
 
     def test_small_baseline_code_size_filter(self):
         base = {'Occupancy': 10, 'NumVGPR': 4, 'VGPRSpill': 0, 'SGPRSpill': 0}
