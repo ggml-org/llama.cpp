@@ -2079,7 +2079,16 @@ private:
             use_backend_sampling &= task.type != SERVER_TASK_TYPE_TTS;
 
             // TODO: tmp until backend sampling is fully implemented
-            if (use_backend_sampling) {
+            // MTP verification re-samples the target for every draft row on the host. With a
+            // grammar, the backend chain masks all rows of the verify batch with the batch's
+            // initial grammar state, while the host advances the shared state per accepted
+            // token, so an accepted draft token can be invalid for the current state and the
+            // grammar throws. Keep grammar chains on host sampling for speculative slots
+            // until the device side can mask/advance per-row grammar state.
+            const bool spec_grammar = slot.can_speculate() && !task.params.sampling.grammar.empty();
+
+            // TODO: tmp until backend sampling is fully implemented
+            if (use_backend_sampling && !spec_grammar) {
                 llama_set_sampler(ctx_tgt, slot.id, common_sampler_get(slot.smpl.get()));
             } else {
                 llama_set_sampler(ctx_tgt, slot.id, nullptr);
@@ -3612,7 +3621,13 @@ private:
             abort_all_slots("process_realtime_slots() failed: " + std::string(e.what()));
         }
 
-        GGML_ASSERT(batch.slot_batched || batch.size() == 0);
+        // an orphaned batch (rows without a slot owner) can be left behind when a slot dies
+        // mid pre_decode; the rows belong to a released slot, so drop them instead of aborting
+        // the whole server over one slot's error
+        if (!batch.slot_batched && batch.size() > 0) {
+            SRV_WRN("dropping orphaned batch (%d rows) after slot error\n", batch.size());
+            batch.clear();
+        }
 
         if (batch.slot_batched) {
             auto & slot_batched      = batch.slot_batched;
