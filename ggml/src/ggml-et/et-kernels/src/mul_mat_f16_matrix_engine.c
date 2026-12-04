@@ -10,7 +10,7 @@
 // Hart 0: tensor engine (load A, load B from SCP, FMA, reduce, store)
 // Hart 1: pack B into double-buffered L2 SCP panels, flush for tensor_load
 //
-// Sync: monotonic counters in L2 SCP with evict-based coherency.
+// Sync: FCC 0 semaphores (et_sem_post / et_sem_wait).
 // Double-buffered bpanel allows pack/FMA overlap.
 //
 #define NUM_COMPUTE_SHIRES 32
@@ -28,34 +28,11 @@
 
 typedef uint16_t et_fp16_t;
 
-// L2 SCP layout per minion (double-buffered bpanel + sync counters)
+// L2 SCP layout per minion (double-buffered bpanel)
 //   [0..1023]    bpanel buffer 0 (16 lines x 64 bytes)
 //   [1024..2047] bpanel buffer 1
-//   [2048..2111] ready counter   (hart1 -> hart0, own cache line)
-//   [2112..2175] consumed counter (hart0 -> hart1, own cache line)
-#define SCP_BPANEL_SIZE  (16 * 32 * sizeof(et_fp16_t))  // 1024 bytes
-#define SCP_READY_OFF    (2 * SCP_BPANEL_SIZE)          // 2048
-#define SCP_CONSUMED_OFF (SCP_READY_OFF + 64)           // 2112
-#define SCP_PER_MINION   (SCP_CONSUMED_OFF + 64)        // 2176
-
-// Signal a counter value to the other hart via L2 SCP.
-static inline void __attribute__((always_inline)) scp_signal(volatile uint32_t * flag, uint32_t value) {
-    *flag = value;
-    FENCE;
-    evict_to_l2((const void *) flag, 1, 64);
-    WAIT_CACHEOPS;
-}
-
-// Wait for a counter in L2 SCP to reach the expected value.
-static inline void __attribute__((always_inline)) scp_wait(volatile uint32_t * flag, uint32_t expected) {
-    while (1) {
-        evict_to_l2((const void *) flag, 1, 64);
-        WAIT_CACHEOPS;
-        if (*flag >= expected) {
-            return;
-        }
-    }
-}
+#define SCP_BPANEL_SIZE (16 * 32 * sizeof(et_fp16_t))  // 1024 bytes
+#define SCP_PER_MINION  (2 * SCP_BPANEL_SIZE)          // 2048 bytes
 
 /**
  * Build the interleaved B panel that TensorFMA16A32 expects (vectorized).
@@ -170,23 +147,17 @@ int entry_point(struct ggml_et_binary_params * params, void * env) {
     const int64_t k_start           = k_split * k_steps_per_split * TILE_K;
     const int64_t k_end             = k_start + k_steps_per_split * TILE_K;
 
-    // L2 SCP pointers for this minion's double-buffered panels + sync
+    // L2 SCP pointers for this minion's double-buffered panels
     uint64_t    scp_base  = local_minion * SCP_PER_MINION;
     et_fp16_t * scp_bp[2] = {
         (et_fp16_t *) et_shire_l2scp_local(scp_base),
         (et_fp16_t *) et_shire_l2scp_local(scp_base + SCP_BPANEL_SIZE),
     };
-    volatile uint32_t * ready_ctr    = (volatile uint32_t *) et_shire_l2scp_local(scp_base + SCP_READY_OFF);
-    volatile uint32_t * consumed_ctr = (volatile uint32_t *) et_shire_l2scp_local(scp_base + SCP_CONSUMED_OFF);
 
     // ================================================================
     // Hart 1: B-panel packer
     // ================================================================
     if (is_hart1) {
-        // Initialize sync counters
-        scp_signal(ready_ctr, 0);
-        scp_signal(consumed_ctr, 0);
-
         uint32_t chunk_id = 0;
 
         for (int64_t tile = (int64_t) shire_id + local_tile_idx * NUM_COMPUTE_SHIRES; tile < base_tiles;
@@ -208,9 +179,9 @@ int entry_point(struct ggml_et_binary_params * params, void * env) {
             for (int64_t kb = k_start; kb < k_end; kb += TILE_K) {
                 int buf = chunk_id & 1;
 
-                // Back-pressure: wait for hart 0 to finish with this buffer
+                // Back-pressure via FCC 0 (avoids FLB 0 aliasing with uberkernel barriers).
                 if (chunk_id >= 2) {
-                    scp_wait(consumed_ctr, chunk_id - 1);
+                    et_sem_wait(ET_BARRIER_MINION);
                 }
 
                 pack_b_interleaved(scp_bp[buf], src0_batch, mb, kb, nb1_0);
@@ -219,9 +190,15 @@ int entry_point(struct ggml_et_binary_params * params, void * env) {
                 flush_to_l2(scp_bp[buf], 16, 64);
                 WAIT_CACHEOPS;
 
+                et_sem_post(ET_BARRIER_MINION);
                 chunk_id++;
-                scp_signal(ready_ctr, chunk_id);
             }
+        }
+
+        // Drain the up to 2 unconsumed FCC 0 credits from the wait-skip on chunks 0 and 1.
+        uint32_t drain = (chunk_id < 2) ? chunk_id : 2;
+        for (uint32_t d = 0; d < drain; ++d) {
+            et_sem_wait(ET_BARRIER_MINION);
         }
 
         FENCE;
@@ -239,12 +216,6 @@ int entry_point(struct ggml_et_binary_params * params, void * env) {
     ucache_control(1, REP_RATE, CACHEOP_MAX);
 #endif
     CLEAR_TENSOR_ERROR;
-
-    // Evict any stale L1D copies of sync counters
-    evict_to_l2((const void *) ready_ctr, 1, 64);
-    WAIT_CACHEOPS;
-    evict_to_l2((const void *) consumed_ctr, 1, 64);
-    WAIT_CACHEOPS;
 
     uint32_t chunk_id = 0;
 
@@ -282,8 +253,7 @@ int entry_point(struct ggml_et_binary_params * params, void * env) {
                         (uint64_t) nb1_1, 0);
 
             // Wait for hart 1 to finish packing this chunk
-            chunk_id++;
-            scp_wait(ready_ctr, chunk_id);
+            et_sem_wait(ET_BARRIER_MINION);
 
             // Load B from L2 SCP (hart 1 already flushed it)
             tensor_load(false, false, B_L1_START, TENSOR_LOAD_PLAIN, 0, (uint64_t) scp_bp[buf], 0, 15, 64, 1);
@@ -298,7 +268,8 @@ int entry_point(struct ggml_et_binary_params * params, void * env) {
             tensor_wait(TENSOR_FMA_WAIT);
 
             // Signal that this buffer is free for hart 1 to reuse
-            scp_signal(consumed_ctr, chunk_id);
+            et_sem_post(ET_BARRIER_MINION);
+            chunk_id++;
         }
 
         // K-split ring reduce

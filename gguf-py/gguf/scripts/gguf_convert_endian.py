@@ -40,6 +40,8 @@ byteswap_tensors: dict[gguf.GGMLQuantizationType, tuple[tuple[int, type[np.unsig
     gguf.GGMLQuantizationType.TQ2_0:  ((64,  np.uint16),),                                 # d
     gguf.GGMLQuantizationType.MXFP4:  (),                                                  # noop
     gguf.GGMLQuantizationType.NVFP4:  (),                                                  # noop
+    gguf.GGMLQuantizationType.F8_E4M3: (),                                                 # noop
+    gguf.GGMLQuantizationType.I8:      (),                                                 # noop
 }
 
 
@@ -61,6 +63,10 @@ def convert_byteorder(reader: gguf.GGUFReader, args: argparse.Namespace) -> None
                 gguf.GGMLQuantizationType.F32,
                 gguf.GGMLQuantizationType.F16,
                 gguf.GGMLQuantizationType.BF16,
+                gguf.GGMLQuantizationType.F64,
+                gguf.GGMLQuantizationType.I16,
+                gguf.GGMLQuantizationType.I32,
+                gguf.GGMLQuantizationType.I64,
            ):
             raise ValueError(f"Cannot handle type {tensor.tensor_type.name} for tensor {repr(tensor.name)}")
     logger.info(f"* Preparing to convert from {file_endian} to {order}")
