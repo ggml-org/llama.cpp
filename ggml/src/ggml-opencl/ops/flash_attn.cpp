@@ -1507,10 +1507,32 @@ static bool ggml_cl_flash_attn_reconstruct_aos(
     }
 
     // For views, SoA extra is on view_src (view->extra is pre-SoA).
-    // Noshuffle layout only applies to 2D weights, as determined by `use_adreno_kernels`,
-    // where ne2 == 1 and ne3 == 1 -- these are never FA inputs.
-    // Therefore, we use `restore_block_qk_0` kernels, not `restore_block_qk_0_noshuffle`.
     const ggml_tensor * soa_src = tensor->view_src ? tensor->view_src : tensor;
+
+#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
+    // set_tensor gives 2D tensors (ne2 == ne3 == 1) the weight layout
+    // (transposed q8_0, noshuffle q4_0), and a K/V with a single KV head is 2D.
+    // The restore kernels below read the plain SoA layout, so let get_tensor,
+    // which knows every weight layout, rebuild the AoS bytes.
+    const bool weight_layout = is_q8_0
+        ? enable_adreno_trans_weight(backend_ctx, soa_src)
+        : (use_adreno_kernels(backend_ctx, soa_src) || use_adreno_moe_kernels(backend_ctx, soa_src));
+    if (weight_layout) {
+        std::vector<uint8_t> host(ggml_nbytes(soa_src));
+        ggml_backend_opencl_buffer_get_tensor(soa_src->buffer, soa_src, host.data(), 0, host.size());
+        cl_int err;
+        temp.data = clCreateBuffer(backend_ctx->context, CL_MEM_READ_WRITE | CL_MEM_COPY_HOST_PTR,
+                                   host.size(), host.data(), &err);
+        CL_CHECK(err);
+        out_buf    = temp.data;
+        out_offset = tensor->view_offs;
+        out_nb1    = tensor->nb[1];
+        out_nb2    = tensor->nb[2];
+        out_nb3    = tensor->nb[3];
+        return true;
+    }
+#endif
+
     cl_mem extra_q = NULL;
     cl_mem extra_d = NULL;
     if (is_q8_0) {
