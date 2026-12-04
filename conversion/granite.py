@@ -831,7 +831,8 @@ class GraniteDoclingV2Model(GraniteModel):
         # vision taps. HF adds tap j *after* decoder layer j, while the runtime
         # injects *before* layer il, so tap j maps to layer j + 1. The stored
         # value is the plane index in the [base | tap0 | tap1 | tap2] row.
-        n_taps = len(self.hparams.get("deepstack_visual_indexes", [])) or 3
+        vision_config = self.hparams.get("vision_config", {})
+        n_taps = len(vision_config.get("deepstack_visual_indexes", [])) or 3
         deepstack_mapping = [-1] * self.block_count
         for j in range(n_taps):
             if j + 1 < self.block_count:
@@ -839,11 +840,37 @@ class GraniteDoclingV2Model(GraniteModel):
         self.gguf_writer.add_deepstack_mapping(deepstack_mapping)
         logger.info("gguf: (granite-docling-v2) deepstack_mapping = %s", deepstack_mapping)
 
+    def set_vocab(self):
+        # the checkpoint was published with transformers 5.x, where
+        # `extra_special_tokens` is a list; the pinned transformers 4.57 expects
+        # a dict and crashes in `_set_model_specific_special_tokens`. Convert the
+        # value in memory instead of unpinning transformers or patching the model.
+        try:
+            from transformers.tokenization_utils_base import PreTrainedTokenizerBase
+            orig = PreTrainedTokenizerBase._set_model_specific_special_tokens
+
+            def _compat_set_model_specific_special_tokens(self, special_tokens):  # type: ignore[no-untyped-def]
+                if isinstance(special_tokens, list):
+                    special_tokens = {t: t for t in special_tokens}
+                return orig(self, special_tokens)
+
+            PreTrainedTokenizerBase._set_model_specific_special_tokens = _compat_set_model_specific_special_tokens  # type: ignore[attr-defined]
+            try:
+                super().set_vocab()
+            finally:
+                PreTrainedTokenizerBase._set_model_specific_special_tokens = orig  # type: ignore[attr-defined]
+        except ImportError:
+            super().set_vocab()
+
     @classmethod
     def filter_tensors(cls, item: tuple[str, Callable[[], Tensor]]) -> tuple[str, Callable[[], Tensor]] | None:
         name, _ = item
         # speculative-decoding MTP layers are not supported by the runtime
         if name.startswith("mtp.") or ".mtp." in name:
+            return None
+        # the density router is an inference-time tiling heuristic; it does not
+        # take part in the forward pass implemented by the runtime
+        if name.startswith("model.density_router."):
             return None
         return super().filter_tensors(item)
 
@@ -861,8 +888,10 @@ class GraniteDoclingV2Model(GraniteModel):
 class GraniteDoclingV2MmprojModel(MmprojModel):
     """Vision tower + connector of IBM's Granite Docling V2.
 
-    The SigLIP-style encoder is standard, the connector is a coarse
-    (2x2 pixel-shuffle) projection with three extra deepstack mergers.
+    The SigLIP-style encoder is standard. The connector has a coarse path
+    (`scale_factor` pixel shuffle) and, when `use_fine_route` is set, a fine
+    path (half the factor, four times as many tokens). Both paths carry one
+    deepstack merger per vision tap.
     """
 
     has_vision_encoder = True
@@ -882,7 +911,13 @@ class GraniteDoclingV2MmprojModel(MmprojModel):
         self.gguf_writer.add_vision_attention_layernorm_eps(v.get("layer_norm_eps", 1e-6))
         # vision MLP uses gelu_pytorch_tanh
         self.gguf_writer.add_vision_use_gelu(True)
-        self.gguf_writer.add_vision_projector_scale_factor(v.get("scale_factor", 2))
+
+        scale_factor = v.get("scale_factor", 2)
+        self.gguf_writer.add_vision_projector_scale_factor(scale_factor)
+        if v.get("use_fine_route", False):
+            assert scale_factor > 2 and scale_factor % 2 == 0, \
+                f"fine route needs an even scale_factor > 2, got {scale_factor}"
+            self.gguf_writer.add_vision_projector_fine_scale_factor(scale_factor // 2)
 
         # vision taps whose (pixel-shuffled) features are merged by the deepstack
         # mergers; the base stream also starts at vision layer 0
@@ -895,22 +930,26 @@ class GraniteDoclingV2MmprojModel(MmprojModel):
         embedding_scale = text_config.get("embedding_multiplier", 1.0)
         self.gguf_writer.add_vision_embedding_scale(embedding_scale)
 
+        # the preprocessor always tiles (`crop_to_patches`) and `mtmd` supports a
+        # single tile size, so only square tiles can be converted for now
         p = self.preprocessor_config
-        if "max_patches" in p:
-            self.gguf_writer.add_vision_preproc_max_patches(p["max_patches"])
-        if "dense_max_patches" in p:
-            self.gguf_writer.add_vision_preproc_dense_max_patches(p["dense_max_patches"])
-        if "dense_max_scale" in p:
-            self.gguf_writer.add_vision_preproc_dense_max_scale(p["dense_max_scale"])
-        if "dense_min_aspect" in p:
-            self.gguf_writer.add_vision_preproc_dense_min_aspect(p["dense_min_aspect"])
-        if "dense_max_aspect" in p:
-            self.gguf_writer.add_vision_preproc_dense_max_aspect(p["dense_max_aspect"])
+        assert p.get("crop_to_patches", True), "granite-docling-v2 requires crop_to_patches=True"
+        size = p.get("size", 512)
+        if isinstance(size, dict):
+            assert size["height"] == size["width"], f"non-square tiles not supported, got {size}"
+
+        # defaults mirror GraniteDoclingImageProcessorKwargs; the runtime reads
+        # these keys unconditionally
+        self.gguf_writer.add_vision_preproc_max_patches(p.get("max_patches", 32))
+        self.gguf_writer.add_vision_preproc_dense_max_patches(p.get("dense_max_patches", 0))
+        self.gguf_writer.add_vision_preproc_dense_max_scale(p.get("dense_max_scale", 0.0))
+        self.gguf_writer.add_vision_preproc_dense_min_aspect(p.get("dense_min_aspect", 0.0))
+        self.gguf_writer.add_vision_preproc_dense_max_aspect(p.get("dense_max_aspect", 0.0))
 
     @staticmethod
     def _build_connector_map(v: dict[str, Any]) -> dict[str, str]:
-        def ds(bid: int, name: str, suffix: str) -> str:
-            return f"v.deepstack.{bid}.{name}.{suffix}"
+        def ds(prefix: str, bid: int, name: str, suffix: str) -> str:
+            return f"{prefix}.{bid}.{name}.{suffix}"
 
         m = {
             "model.vision_model.connector.ln_in.weight": "mm.input_norm.weight",
@@ -922,18 +961,26 @@ class GraniteDoclingV2MmprojModel(MmprojModel):
             "model.vision_model.connector.ln_out.weight": "mm.post_fc_norm.weight",
             "model.vision_model.connector.ln_out.bias": "mm.post_fc_norm.bias",
         }
-        for i, tap in enumerate(v.get("deepstack_visual_indexes", [8, 16, 24])):
-            base = f"model.vision_model.connector.coarse.deepstack_mergers.{i}"
-            m[f"{base}.layer_norm.weight"] = ds(tap, "norm", "weight")
-            m[f"{base}.layer_norm.bias"] = ds(tap, "norm", "bias")
-            m[f"{base}.linear_1.weight"] = ds(tap, "fc1", "weight")
-            m[f"{base}.linear_1.bias"] = ds(tap, "fc1", "bias")
-            m[f"{base}.linear_2.weight"] = ds(tap, "fc2", "weight")
-            m[f"{base}.linear_2.bias"] = ds(tap, "fc2", "bias")
+        if v.get("use_fine_route", False):
+            m["model.vision_model.connector.fine.projection.weight"] = "mm.input_projection_fine.weight"
+
+        paths = [("coarse", "v.deepstack")]
+        if v.get("use_fine_route", False):
+            paths.append(("fine", "v.deepstack_fine"))
+
+        for path, tensor_prefix in paths:
+            for i, tap in enumerate(v.get("deepstack_visual_indexes", [8, 16, 24])):
+                base = f"model.vision_model.connector.{path}.deepstack_mergers.{i}"
+                m[f"{base}.layer_norm.weight"] = ds(tensor_prefix, tap, "norm", "weight")
+                m[f"{base}.layer_norm.bias"] = ds(tensor_prefix, tap, "norm", "bias")
+                m[f"{base}.linear_1.weight"] = ds(tensor_prefix, tap, "fc1", "weight")
+                m[f"{base}.linear_1.bias"] = ds(tensor_prefix, tap, "fc1", "bias")
+                m[f"{base}.linear_2.weight"] = ds(tensor_prefix, tap, "fc2", "weight")
+                m[f"{base}.linear_2.bias"] = ds(tensor_prefix, tap, "fc2", "bias")
         return m
 
     def tensor_force_quant(self, name, new_name, bid, n_dims):
-        if new_name in ("v.position_embd.weight", "mm.input_projection.weight"):
+        if new_name in ("v.position_embd.weight", "mm.input_projection.weight", "mm.input_projection_fine.weight"):
             return gguf.GGMLQuantizationType.F32
         return super().tensor_force_quant(name, new_name, bid, n_dims)
 
@@ -945,7 +992,7 @@ class GraniteDoclingV2MmprojModel(MmprojModel):
         return super().filter_tensors(item)
 
     def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
-        new_name = getattr(self, "_connector_map", {}).get(name)
+        new_name = self._connector_map.get(name)
         if new_name is not None:
             yield (new_name, data_torch)
             return

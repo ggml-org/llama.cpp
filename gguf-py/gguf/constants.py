@@ -513,7 +513,8 @@ class Keys:
             LAYERNORM_EPS   = "clip.vision.attention.layer_norm_epsilon"
 
         class Projector:
-            SCALE_FACTOR    = "clip.vision.projector.scale_factor"
+            SCALE_FACTOR      = "clip.vision.projector.scale_factor"
+            FINE_SCALE_FACTOR = "clip.vision.projector.fine_scale_factor" # granite-docling-v2 fine route
             QUERY_SIDE      = "clip.vision.projector.query_side"
             WINDOW_SIDE     = "clip.vision.projector.window_side"
             SPATIAL_OFFSETS = "clip.vision.projector.spatial_offsets"

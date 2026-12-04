@@ -19,6 +19,7 @@
 #include <random>
 #include <stdexcept>
 #include <utility>
+#include <string>
 #include <vector>
 
 // ggml_backend_cpu_set_n_threads(backend_cpu, n_threads);
@@ -2552,7 +2553,8 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
         case PROJECTOR_TYPE_GRANITE_DOCLING_V2:
             {
                 // fixed 2D sinusoidal position embedding of the merged tile grid
-                const int sf      = hparams.n_merge;
+                const bool fine   = !imgs.entries.empty() && imgs.entries[0].use_fine_route;
+                const int  sf     = fine ? hparams.n_merge_fine : hparams.n_merge;
                 const int n_out   = (int) model.mm_pre_norm_w->ne[0];
                 const int grid    = pos_w / sf;
                 const int pos_dim = n_out / 4;

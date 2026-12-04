@@ -1682,6 +1682,9 @@ class GGUFWriter:
     def add_vision_projector_scale_factor(self, value: int) -> None:
         self.add_uint32(Keys.ClipVision.Projector.SCALE_FACTOR, value)
 
+    def add_vision_projector_fine_scale_factor(self, value: int) -> None:
+        self.add_uint32(Keys.ClipVision.Projector.FINE_SCALE_FACTOR, value)
+
     def add_vision_max_slice_nums(self, value: int) -> None:
         self.add_uint32(Keys.ClipVision.MAX_SLICE_NUMS, value)
 
