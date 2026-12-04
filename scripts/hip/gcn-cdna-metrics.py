@@ -5,6 +5,7 @@
 # and -Rpass-analysis=kernel-resource-usage.
 
 import argparse
+import re
 import subprocess
 import sys
 from collections import defaultdict
@@ -68,6 +69,16 @@ def construct_remark(loader, tag, node):
 RemarkLoader.add_multi_constructor('!', construct_remark)
 
 
+def load_ggml_types():
+    header = Path(__file__).resolve().parents[2] / 'ggml/include/ggml.h'
+    if not header.is_file():
+        return {}
+    match = re.search(r'enum ggml_type\s*\{([^}]+)\}', header.read_text())
+    if not match:
+        return {}
+    return {int(value): name for name, value in re.findall(r'^\s*(GGML_TYPE_\w+)\s*=\s*(\d+)\s*,', match[1], re.MULTILINE)}
+
+
 def demangle_names(names):
     names = sorted(set(names))
     if not names:
@@ -77,7 +88,12 @@ def demangle_names(names):
     except (OSError, subprocess.CalledProcessError):
         return dict(zip(names, names))
     demangled = result.stdout.splitlines()
-    return dict(zip(names, demangled)) if len(demangled) == len(names) else dict(zip(names, names))
+    if len(demangled) != len(names):
+        return dict(zip(names, names))
+
+    ggml_types = load_ggml_types()
+    return {name: re.sub(r'\(ggml_type\)\s*(-?\d+)\b', lambda match: ggml_types.get(int(match[1]), match[0]), value)
+            for name, value in zip(names, demangled)}
 
 
 def parse_remarks(filepath):
