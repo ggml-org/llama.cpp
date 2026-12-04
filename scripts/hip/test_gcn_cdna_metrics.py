@@ -2,6 +2,7 @@
 
 import importlib.util
 import io
+import shutil
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -240,6 +241,60 @@ class MetricsTests(unittest.TestCase):
         with patch('sys.argv', ['gcn-cdna-metrics.py', 'report', str(tsv), '-o', str(report)]), redirect_stdout(io.StringIO()):
             self.assertEqual(metrics.main(), 0)
         self.assertIn('## Occupancy [waves/SIMD] regressions (1)', report.read_text())
+
+    @unittest.skipUnless(shutil.which('c++filt'), 'c++filt not available')
+    def test_demangled_report_preserves_mangled_tsv(self):
+        name = '_ZL6kernelILi64EEvv'
+        write_records(self.base, 'a.opt.yaml', {name: {'Occupancy': 5}})
+        write_records(self.pr, 'a.opt.yaml', {name: {'Occupancy': 4}})
+        tsv = self.root / 'diff.tsv'
+        report = self.root / 'report.md'
+        code, _ = self.compare(dump=tsv)
+        self.assertEqual(code, 0)
+        self.assertIn(name, tsv.read_text())
+        meta, rows = metrics.read_deltas(tsv)
+        metrics.write_report(report, meta, rows)
+        self.assertIn('void kernel<64>()', report.read_text())
+        self.assertNotIn(name, report.read_text())
+        with patch.object(metrics.subprocess, 'run', side_effect=FileNotFoundError):
+            metrics.write_report(report, meta, rows)
+        self.assertIn(name, report.read_text())
+
+    def test_small_baseline_code_size_filter(self):
+        base = {'Occupancy': 10, 'NumVGPR': 4, 'VGPRSpill': 0, 'SGPRSpill': 0}
+        pr = {'Occupancy': 4, 'NumVGPR': 96, 'VGPRSpill': 1, 'SGPRSpill': 1}
+        write_records(self.base, 'a.opt.yaml', {'stub': base, 'real': base, 'unknown': base})
+        write_records(self.pr, 'a.opt.yaml', {'stub': pr, 'real': pr, 'unknown': pr})
+        sizes = self.root / 'sizes.tsv'
+        sizes.write_text('stub\t128\nreal\t128\nreal\t512\n')
+        tsv = self.root / 'diff.tsv'
+        code, output = self.compare(baseline_sizes=metrics.load_code_sizes(sizes), dump=tsv)
+        self.assertEqual(code, 1)
+        self.assertIn('Kernels compared: 2', output)
+        self.assertIn('Skipped 1 baseline kernels smaller than 512 bytes', output)
+        self.assertNotIn('stub -', output)
+        self.assertIn('real - VGPRs Spill: 0 -> 1 (REGRESSION)', output)
+        self.assertIn('unknown - SGPRs Spill: 0 -> 1 (REGRESSION)', output)
+        meta, _ = metrics.read_deltas(tsv)
+        self.assertEqual(meta['small_baseline_kernels'], '1')
+
+    def test_small_baseline_still_checks_absolute_vgpr_limit(self):
+        write_records(self.base, 'a.opt.yaml', {'stub': {'Occupancy': 10, 'NumVGPR': 4, 'VGPRSpill': 0}})
+        write_records(self.pr, 'a.opt.yaml', {'stub': {'Occupancy': 4, 'NumVGPR': 256, 'VGPRSpill': 1}})
+        code, output = self.compare(baseline_sizes={'stub': 128})
+        self.assertEqual(code, 1)
+        self.assertIn('Total VGPRs: 257 (256 + 1)', output)
+        self.assertNotIn('VGPRs Spill: 0 -> 1', output)
+        write_records(self.pr, 'a.opt.yaml', {'stub': {'Occupancy': 4, 'NumVGPR': 96, 'VGPRSpill': 1}})
+        code, output = self.compare(baseline_sizes={'stub': 128})
+        self.assertEqual(code, 0)
+        self.assertIn('No regressions found', output)
+
+    def test_baseline_code_sizes_must_match_kernel_symbols(self):
+        write_records(self.base, 'a.opt.yaml', {'same': {'Occupancy': 5}})
+        write_records(self.pr, 'a.opt.yaml', {'same': {'Occupancy': 4}})
+        with self.assertRaisesRegex(ValueError, 'No baseline kernel symbols match'):
+            self.compare(baseline_sizes={'other': 128})
 
     def test_missing_or_invalid_records_fail(self):
         with self.assertRaisesRegex(ValueError, 'No optimization records'):
