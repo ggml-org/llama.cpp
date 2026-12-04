@@ -21,8 +21,8 @@ namespace {
 constexpr size_t FREETPU_BUFFER_ALIGNMENT = 64;
 
 struct ggml_backend_freetpu_buffer_context {
-    void * data = nullptr;
-    size_t size = 0;
+    void * data  = nullptr;
+    size_t size  = 0;
     bool   owned = true;
 };
 
@@ -72,7 +72,7 @@ static void quantize_f32_rows_to_i8(
         int8_t *      dst_q,
         float *       dst_scales) {
     for (uint32_t r = 0; r < rows; ++r) {
-        const float * row = src + static_cast<size_t>(r) * cols;
+        const float * row = src   + static_cast<size_t>(r) * cols;
         int8_t *      q   = dst_q + static_cast<size_t>(r) * cols;
 
         float amax = 0.0f;
@@ -116,12 +116,12 @@ static void ggml_backend_freetpu_buffer_free_buffer(ggml_backend_buffer_t buffer
 
 static void * ggml_backend_freetpu_buffer_get_base(ggml_backend_buffer_t buffer) {
     auto * ctx = static_cast<ggml_backend_freetpu_buffer_context *>(buffer->context);
-    return ctx ? ctx->data : nullptr;
+    return ctx != nullptr ? ctx->data : nullptr;
 }
 
 static void ggml_backend_freetpu_buffer_memset_tensor(
         ggml_backend_buffer_t buffer,
-        struct ggml_tensor *  tensor,
+        ggml_tensor *         tensor,
         uint8_t               value,
         size_t                offset,
         size_t                size) {
@@ -131,7 +131,7 @@ static void ggml_backend_freetpu_buffer_memset_tensor(
 
 static void ggml_backend_freetpu_buffer_set_tensor(
         ggml_backend_buffer_t buffer,
-        struct ggml_tensor *  tensor,
+        ggml_tensor *         tensor,
         const void *          data,
         size_t                offset,
         size_t                size) {
@@ -140,19 +140,19 @@ static void ggml_backend_freetpu_buffer_set_tensor(
 }
 
 static void ggml_backend_freetpu_buffer_get_tensor(
-        ggml_backend_buffer_t      buffer,
-        const struct ggml_tensor * tensor,
-        void *                     data,
-        size_t                     offset,
-        size_t                     size) {
+        ggml_backend_buffer_t buffer,
+        const ggml_tensor *   tensor,
+        void *                data,
+        size_t                offset,
+        size_t                size) {
     GGML_UNUSED(buffer);
     std::memcpy(data, static_cast<const char *>(tensor->data) + offset, size);
 }
 
 static bool ggml_backend_freetpu_buffer_cpy_tensor(
-        ggml_backend_buffer_t      buffer,
-        const struct ggml_tensor * src,
-        struct ggml_tensor *       dst) {
+        ggml_backend_buffer_t buffer,
+        const ggml_tensor *   src,
+        ggml_tensor *         dst) {
     GGML_UNUSED(buffer);
     if (ggml_backend_buffer_is_host(src->buffer)) {
         std::memcpy(dst->data, src->data, ggml_nbytes(src));
@@ -168,21 +168,21 @@ static void ggml_backend_freetpu_buffer_clear(ggml_backend_buffer_t buffer, uint
     }
 }
 
-static const struct ggml_backend_buffer_i ggml_backend_freetpu_buffer_i = {
+static const ggml_backend_buffer_i ggml_backend_freetpu_buffer_i = {
     /* .free_buffer     = */ ggml_backend_freetpu_buffer_free_buffer,
     /* .get_base        = */ ggml_backend_freetpu_buffer_get_base,
-    /* .init_tensor     = */ NULL,
+    /* .init_tensor     = */ nullptr,
     /* .memset_tensor   = */ ggml_backend_freetpu_buffer_memset_tensor,
     /* .set_tensor      = */ ggml_backend_freetpu_buffer_set_tensor,
     /* .get_tensor      = */ ggml_backend_freetpu_buffer_get_tensor,
-    /* .set_tensor_2d   = */ NULL,
-    /* .get_tensor_2d   = */ NULL,
+    /* .set_tensor_2d   = */ nullptr,
+    /* .get_tensor_2d   = */ nullptr,
     /* .cpy_tensor      = */ ggml_backend_freetpu_buffer_cpy_tensor,
     /* .clear           = */ ggml_backend_freetpu_buffer_clear,
-    /* .reset           = */ NULL,
-    /* .set_tensor_n    = */ NULL,
-    /* .get_tensor_n    = */ NULL,
-    /* .cpy_tensor_n    = */ NULL,
+    /* .reset           = */ nullptr,
+    /* .set_tensor_n    = */ nullptr,
+    /* .get_tensor_n    = */ nullptr,
+    /* .cpy_tensor_n    = */ nullptr,
 };
 
 // =========================================================================
@@ -220,11 +220,11 @@ static bool ggml_backend_freetpu_buffer_type_is_host(ggml_backend_buffer_type_t 
 // Compute (F32 MUL_MAT only)
 // =========================================================================
 
-static enum ggml_status ggml_backend_freetpu_compute_mul_mat(
+static ggml_status ggml_backend_freetpu_compute_mul_mat(
         ggml_backend_freetpu_context * ctx,
-        struct ggml_tensor *           dst) {
-    const struct ggml_tensor * src0 = dst->src[0];
-    const struct ggml_tensor * src1 = dst->src[1];
+        ggml_tensor *                  dst) {
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
 
     GGML_ASSERT(dst->type == GGML_TYPE_F32);
     GGML_ASSERT(src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32);
@@ -308,56 +308,62 @@ static void ggml_backend_freetpu_free(ggml_backend_t backend) {
     delete backend;
 }
 
-static enum ggml_status ggml_backend_freetpu_graph_compute(
-        ggml_backend_t      backend,
-        struct ggml_cgraph * cgraph) {
+static ggml_status ggml_backend_freetpu_graph_compute(
+        ggml_backend_t backend,
+        ggml_cgraph *  cgraph) {
     auto * ctx = static_cast<ggml_backend_freetpu_context *>(backend->context);
     if (ctx == nullptr || ctx->ob_ctx == nullptr) {
         return GGML_STATUS_FAILED;
     }
 
     for (int i = 0; i < cgraph->n_nodes; ++i) {
-        struct ggml_tensor * node = cgraph->nodes[i];
-        if (ggml_is_empty(node) ||
-            node->op == GGML_OP_NONE ||
-            node->op == GGML_OP_VIEW ||
-            node->op == GGML_OP_RESHAPE ||
-            node->op == GGML_OP_PERMUTE ||
-            node->op == GGML_OP_TRANSPOSE) {
+        ggml_tensor * node = cgraph->nodes[i];
+        if (ggml_is_empty(node)) {
             continue;
         }
 
-        if (node->op != GGML_OP_MUL_MAT) {
-            GGML_LOG_ERROR("ggml-freetpu: unsupported op %s\n", ggml_op_name(node->op));
-            return GGML_STATUS_FAILED;
-        }
+        switch (node->op) {
+            case GGML_OP_NONE:
+            case GGML_OP_RESHAPE:
+            case GGML_OP_VIEW:
+            case GGML_OP_TRANSPOSE:
+            case GGML_OP_PERMUTE:
+                break;
 
-        const enum ggml_status st = ggml_backend_freetpu_compute_mul_mat(ctx, node);
-        if (st != GGML_STATUS_SUCCESS) {
-            return st;
+            case GGML_OP_MUL_MAT: {
+                const ggml_status st = ggml_backend_freetpu_compute_mul_mat(ctx, node);
+                if (st != GGML_STATUS_SUCCESS) {
+                    return st;
+                }
+                break;
+            }
+
+            default:
+                GGML_LOG_ERROR("ggml-freetpu: unsupported op %s\n", ggml_op_name(node->op));
+                return GGML_STATUS_FAILED;
         }
     }
 
     return GGML_STATUS_SUCCESS;
 }
 
-static const struct ggml_backend_i ggml_backend_freetpu_i = {
+static const ggml_backend_i ggml_backend_freetpu_i = {
     /* .get_name                = */ ggml_backend_freetpu_get_name,
     /* .free                    = */ ggml_backend_freetpu_free,
-    /* .set_tensor_async        = */ NULL,
-    /* .get_tensor_async        = */ NULL,
-    /* .set_tensor_2d_async     = */ NULL,
-    /* .get_tensor_2d_async     = */ NULL,
-    /* .cpy_tensor_async        = */ NULL,
-    /* .synchronize             = */ NULL,
-    /* .graph_plan_create       = */ NULL,
-    /* .graph_plan_free         = */ NULL,
-    /* .graph_plan_update       = */ NULL,
-    /* .graph_plan_compute      = */ NULL,
+    /* .set_tensor_async        = */ nullptr,
+    /* .get_tensor_async        = */ nullptr,
+    /* .set_tensor_2d_async     = */ nullptr,
+    /* .get_tensor_2d_async     = */ nullptr,
+    /* .cpy_tensor_async        = */ nullptr,
+    /* .synchronize             = */ nullptr,
+    /* .graph_plan_create       = */ nullptr,
+    /* .graph_plan_free         = */ nullptr,
+    /* .graph_plan_update       = */ nullptr,
+    /* .graph_plan_compute      = */ nullptr,
     /* .graph_compute           = */ ggml_backend_freetpu_graph_compute,
-    /* .event_record            = */ NULL,
-    /* .event_wait              = */ NULL,
-    /* .graph_optimize          = */ NULL,
+    /* .event_record            = */ nullptr,
+    /* .event_wait              = */ nullptr,
+    /* .graph_optimize          = */ nullptr,
 };
 
 static ggml_guid_t ggml_backend_freetpu_guid(void) {
@@ -394,13 +400,12 @@ static enum ggml_backend_dev_type ggml_backend_freetpu_device_get_type(ggml_back
 }
 
 static void ggml_backend_freetpu_device_get_props(
-        ggml_backend_dev_t             dev,
-        struct ggml_backend_dev_props * props) {
+        ggml_backend_dev_t       dev,
+        ggml_backend_dev_props * props) {
     props->name        = ggml_backend_freetpu_device_get_name(dev);
     props->description = ggml_backend_freetpu_device_get_description(dev);
-    props->memory_free = 0;
-    props->memory_total = 0;
     props->type        = ggml_backend_freetpu_device_get_type(dev);
+    ggml_backend_freetpu_device_get_memory(dev, &props->memory_free, &props->memory_total);
     props->caps = {
         /* .async                 = */ false,
         /* .host_buffer           = */ false,
@@ -436,45 +441,55 @@ static ggml_backend_buffer_t ggml_backend_freetpu_device_buffer_from_host_ptr(
 }
 
 static bool ggml_backend_freetpu_device_supports_op(
-        ggml_backend_dev_t         dev,
-        const struct ggml_tensor * op) {
+        ggml_backend_dev_t  dev,
+        const ggml_tensor * op) {
     GGML_UNUSED(dev);
 
-    if (op->op != GGML_OP_MUL_MAT) {
-        return false;
-    }
+    switch (op->op) {
+        case GGML_OP_NONE:
+        case GGML_OP_RESHAPE:
+        case GGML_OP_VIEW:
+        case GGML_OP_TRANSPOSE:
+        case GGML_OP_PERMUTE:
+            return true;
 
-    const struct ggml_tensor * src0 = op->src[0];
-    const struct ggml_tensor * src1 = op->src[1];
-    if (src0 == nullptr || src1 == nullptr) {
-        return false;
-    }
+        case GGML_OP_MUL_MAT: {
+            const ggml_tensor * src0 = op->src[0];
+            const ggml_tensor * src1 = op->src[1];
+            if (src0 == nullptr || src1 == nullptr) {
+                return false;
+            }
 
-    if (op->type != GGML_TYPE_F32 ||
-        src0->type != GGML_TYPE_F32 ||
-        src1->type != GGML_TYPE_F32) {
-        return false;
-    }
+            if (op->type   != GGML_TYPE_F32 ||
+                src0->type != GGML_TYPE_F32 ||
+                src1->type != GGML_TYPE_F32) {
+                return false;
+            }
 
-    if (!ggml_is_contiguous(src0) || !ggml_is_contiguous(src1) || !ggml_is_contiguous(op)) {
-        return false;
-    }
+            if (!ggml_is_contiguous(src0) || !ggml_is_contiguous(src1) || !ggml_is_contiguous(op)) {
+                return false;
+            }
 
-    if (src0->ne[0] <= 0 || src0->ne[1] <= 0 || src1->ne[1] <= 0) {
-        return false;
-    }
+            if (src0->ne[0] <= 0 || src0->ne[1] <= 0 || src1->ne[1] <= 0) {
+                return false;
+            }
 
-    if (src0->ne[0] != src1->ne[0]) {
-        return false;
-    }
+            if (src0->ne[0] != src1->ne[0]) {
+                return false;
+            }
 
-    if (src0->ne[2] <= 0 || src0->ne[3] <= 0 ||
-        src1->ne[2] % src0->ne[2] != 0 ||
-        src1->ne[3] % src0->ne[3] != 0) {
-        return false;
-    }
+            if (src0->ne[2] <= 0 || src0->ne[3] <= 0 ||
+                src1->ne[2] % src0->ne[2] != 0 ||
+                src1->ne[3] % src0->ne[3] != 0) {
+                return false;
+            }
 
-    return true;
+            return true;
+        }
+
+        default:
+            return false;
+    }
 }
 
 static bool ggml_backend_freetpu_device_supports_buft(
@@ -484,7 +499,7 @@ static bool ggml_backend_freetpu_device_supports_buft(
     return buft == ggml_backend_freetpu_buffer_type() || ggml_backend_buft_is_host(buft);
 }
 
-static const struct ggml_backend_device_i ggml_backend_freetpu_device_i = {
+static const ggml_backend_device_i ggml_backend_freetpu_device_i = {
     /* .get_name             = */ ggml_backend_freetpu_device_get_name,
     /* .get_description      = */ ggml_backend_freetpu_device_get_description,
     /* .get_memory           = */ ggml_backend_freetpu_device_get_memory,
@@ -492,19 +507,25 @@ static const struct ggml_backend_device_i ggml_backend_freetpu_device_i = {
     /* .get_props            = */ ggml_backend_freetpu_device_get_props,
     /* .init_backend         = */ ggml_backend_freetpu_device_init_backend,
     /* .get_buffer_type      = */ ggml_backend_freetpu_device_get_buffer_type,
-    /* .get_host_buffer_type = */ NULL,
+    /* .get_host_buffer_type = */ nullptr,
     /* .buffer_from_host_ptr = */ ggml_backend_freetpu_device_buffer_from_host_ptr,
     /* .supports_op          = */ ggml_backend_freetpu_device_supports_op,
     /* .supports_buft        = */ ggml_backend_freetpu_device_supports_buft,
-    /* .offload_op           = */ NULL,
-    /* .event_new            = */ NULL,
-    /* .event_free           = */ NULL,
-    /* .event_synchronize    = */ NULL,
+    /* .offload_op           = */ nullptr,
+    /* .event_new            = */ nullptr,
+    /* .event_free           = */ nullptr,
+    /* .event_synchronize    = */ nullptr,
 };
 
 // =========================================================================
 // Registry Interface
 // =========================================================================
+
+static ggml_backend_device g_ggml_backend_freetpu_device = {
+    /* .iface   = */ ggml_backend_freetpu_device_i,
+    /* .reg     = */ nullptr,
+    /* .context = */ nullptr,
+};
 
 static const char * ggml_backend_freetpu_reg_get_name(ggml_backend_reg_t reg) {
     GGML_UNUSED(reg);
@@ -522,19 +543,15 @@ static size_t ggml_backend_freetpu_reg_get_device_count(ggml_backend_reg_t reg) 
 
 static ggml_backend_dev_t ggml_backend_freetpu_reg_get_device(ggml_backend_reg_t reg, size_t index) {
     GGML_ASSERT(index == 0);
-    static struct ggml_backend_device ggml_backend_freetpu_device = {
-        /* .iface   = */ ggml_backend_freetpu_device_i,
-        /* .reg     = */ reg,
-        /* .context = */ NULL,
-    };
-    return &ggml_backend_freetpu_device;
+    g_ggml_backend_freetpu_device.reg = reg;
+    return &g_ggml_backend_freetpu_device;
 }
 
-static const struct ggml_backend_reg_i ggml_backend_freetpu_reg_i = {
+static const ggml_backend_reg_i ggml_backend_freetpu_reg_i = {
     /* .get_name         = */ ggml_backend_freetpu_reg_get_name,
     /* .get_device_count = */ ggml_backend_freetpu_reg_get_device_count,
     /* .get_device       = */ ggml_backend_freetpu_reg_get_device,
-    /* .get_proc_address = */ NULL,
+    /* .get_proc_address = */ nullptr,
 };
 
 } // namespace
@@ -544,19 +561,20 @@ static const struct ggml_backend_reg_i ggml_backend_freetpu_reg_i = {
 // =========================================================================
 
 ggml_backend_buffer_type_t ggml_backend_freetpu_buffer_type(void) {
-    static struct ggml_backend_buffer_type ggml_backend_freetpu_buft = {
+    g_ggml_backend_freetpu_device.reg = ggml_backend_freetpu_reg();
+    static ggml_backend_buffer_type ggml_backend_freetpu_buft = {
         /* .iface   = */ {
             /* .get_name         = */ ggml_backend_freetpu_buffer_type_get_name,
             /* .alloc_buffer     = */ ggml_backend_freetpu_buffer_type_alloc_buffer,
-            /* .alloc_buffer_n   = */ NULL,
+            /* .alloc_buffer_n   = */ nullptr,
             /* .get_alignment    = */ ggml_backend_freetpu_buffer_type_get_alignment,
-            /* .get_max_size     = */ NULL,
-            /* .get_alloc_size   = */ NULL,
-            /* .get_alloc_size_n = */ NULL,
+            /* .get_max_size     = */ nullptr,
+            /* .get_alloc_size   = */ nullptr,
+            /* .get_alloc_size_n = */ nullptr,
             /* .is_host          = */ ggml_backend_freetpu_buffer_type_is_host,
         },
-        /* .device  = */ ggml_backend_reg_dev_get(ggml_backend_freetpu_reg(), 0),
-        /* .context = */ NULL,
+        /* .device  = */ &g_ggml_backend_freetpu_device,
+        /* .context = */ nullptr,
     };
     return &ggml_backend_freetpu_buft;
 }
@@ -573,10 +591,11 @@ ggml_backend_t ggml_backend_freetpu_init(void) {
     auto * ctx = new ggml_backend_freetpu_context();
     ctx->ob_ctx = ob_ctx;
 
-    auto * backend = new struct ggml_backend{
+    g_ggml_backend_freetpu_device.reg = ggml_backend_freetpu_reg();
+    auto * backend = new ggml_backend{
         /* .guid    = */ ggml_backend_freetpu_guid(),
         /* .iface   = */ ggml_backend_freetpu_i,
-        /* .device  = */ ggml_backend_reg_dev_get(ggml_backend_freetpu_reg(), 0),
+        /* .device  = */ &g_ggml_backend_freetpu_device,
         /* .context = */ ctx,
     };
     return backend;
@@ -587,10 +606,10 @@ bool ggml_backend_is_freetpu(ggml_backend_t backend) {
 }
 
 ggml_backend_reg_t ggml_backend_freetpu_reg(void) {
-    static struct ggml_backend_reg ggml_backend_freetpu_reg_instance = {
+    static ggml_backend_reg ggml_backend_freetpu_reg_instance = {
         /* .api_version = */ GGML_BACKEND_API_VERSION,
         /* .iface       = */ ggml_backend_freetpu_reg_i,
-        /* .context     = */ NULL,
+        /* .context     = */ nullptr,
     };
     return &ggml_backend_freetpu_reg_instance;
 }
