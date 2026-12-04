@@ -5,6 +5,7 @@
 	import * as Card from '@ggml-org/llama-ui/ui/card';
 	import { Switch } from '@ggml-org/llama-ui/ui/switch';
 	import { SquareTerminal } from '@lucide/svelte';
+	import { MCP_SERVER_CARD_SURFACE_CLASS } from '#lib/constants/index.ts';
 	import { ToolSource } from '#lib/enums/index.ts';
 	// direct import of the store, not via the barrel, to avoid circular deps
 	import { toolsStore } from '#lib/stores/tools.svelte.ts';
@@ -28,7 +29,7 @@
 
 <!-- an MCP server llama-server runs from its config file: read-only here, its tools can be
      switched off like those of any other server -->
-<Card.Root class="!gap-3 bg-muted/30 p-4">
+<Card.Root class={['!gap-3 bg-muted/30 p-4', MCP_SERVER_CARD_SURFACE_CLASS]}>
 	<div class="flex items-start justify-between gap-3">
 		<div class="flex min-w-0 flex-col gap-3">
 			<span class="flex min-w-0 items-center gap-1.5">
