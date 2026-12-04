@@ -224,6 +224,15 @@ void fl_rescale(inout coopmat<ACC_TYPE, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAc
 void main() {
     init_indices();
 
+    // Head-major workgroup order for many row tiles: co-resident workgroups share a row tile, so they stay in KV lockstep
+    if (FLIP_DIRECT && p.k_num == 1 && !USE_SPARSE && gl_NumWorkGroups.x >= 16) {
+        const uint32_t lin = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+        i = lin / gl_NumWorkGroups.y;
+        iq2 = lin % gl_NumWorkGroups.y;
+        ik2 = iq2 / rk2;
+        iv2 = iq2 / rv2;
+    }
+
     const uint32_t sg = gl_SubgroupID;
     const uint32_t lane = gl_SubgroupInvocationID;
     const uint32_t lr = lane / FL_LPR;
