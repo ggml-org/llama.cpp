@@ -193,6 +193,47 @@ static constexpr vk::DeviceQueueCreateFlagBits eInternallySynchronizedKHR = vk::
 
 static bool is_pow2(uint32_t x) { return x > 1 && (x & (x-1)) == 0; }
 
+// mul_mat_vec_moe.comp
+struct vk_moe_vec_key {
+    ggml_type type;
+    uint32_t K;
+    uint32_t sum_slots; // > 0 for MOE_DOWN_SUM
+    int32_t glu;        // >= 0 for MOE_GATE_UP
+    bool bias;
+    uint32_t ksplit;    // subgroups that split K for the same rows (MOE_GATE_UP)
+
+    bool operator<(const vk_moe_vec_key & o) const {
+        return std::tie(type, K, sum_slots, glu, bias, ksplit) < std::tie(o.type, o.K, o.sum_slots, o.glu, o.bias, o.ksplit);
+    }
+};
+
+// The fused MoE kernels (mul_mat_vec_moe.comp), see ggml_vk_moe_pattern.
+enum vk_moe_fusion {
+    VK_MOE_NONE,
+    VK_MOE_GATE_UP,
+    VK_MOE_DOWN_SUM,
+};
+
+// The node sequences of the fused MoE kernels, as llama-graph builds them. The down projection and expert sum has a
+// variable number of nodes, see vk_moe_down_sum.
+static constexpr std::initializer_list<ggml_op> moe_gate_up_pattern      { GGML_OP_MUL_MAT_ID, GGML_OP_MUL_MAT_ID, GGML_OP_GLU };
+static constexpr std::initializer_list<ggml_op> dense_gate_up_pattern    { GGML_OP_MUL_MAT,    GGML_OP_MUL_MAT,    GGML_OP_GLU };
+static constexpr std::initializer_list<std::array<int, 3>> moe_gate_up_edges {
+    { 2, 0, 0 }, // glu->src[0] == gate
+    { 2, 1, 1 }, // glu->src[1] == up
+};
+
+// with the experts' biases (gpt-oss)
+static constexpr std::initializer_list<ggml_op> moe_gate_up_bias_pattern { GGML_OP_MUL_MAT_ID, GGML_OP_ADD_ID,
+                                                                           GGML_OP_MUL_MAT_ID, GGML_OP_ADD_ID,
+                                                                           GGML_OP_GLU };
+static constexpr std::initializer_list<std::array<int, 3>> moe_gate_up_bias_edges {
+    { 1, 0, 0 }, // gate's add_id->src[0] == gate
+    { 3, 0, 2 }, // up's add_id->src[0]   == up
+    { 4, 0, 1 }, // glu->src[0]           == gate's add_id
+    { 4, 1, 3 }, // glu->src[1]           == up's add_id
+};
+
 #define VK_VENDOR_ID_AMD 0x1002
 
 #define VK_VENDOR_ID_APPLE 0x106b
@@ -1057,6 +1098,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_ssm_conv_f32;
     vk_pipeline pipeline_ssm_conv_silu_f32;
     vk_pipeline pipeline_ssm_conv_bias_silu_f32;
+    std::map<vk_moe_vec_key, vk_pipeline> pipeline_moe_vec;
     vk_pipeline pipeline_opt_step_adamw_f32;
     vk_pipeline pipeline_opt_step_sgd_f32;
     std::map<vk_conv2d_pipeline_state, vk_pipeline> pipeline_conv2d_f32[CONV_SHAPE_COUNT];
@@ -1410,6 +1452,7 @@ struct ggml_backend_vk_context {
     bool fused_topk_qsa {};
     bool fused_hc_post_gate {};
     rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};
+    vk_moe_fusion fused_moe {VK_MOE_NONE};
 
     // for GGML_VK_PERF_LOGGER
     std::unique_ptr<vk_perf_logger> perf_logger;
