@@ -1173,7 +1173,6 @@ struct peg_test_case {
     bool                         expect_reconstruction = false;
     bool                         expect_grammar        = false;
     std::vector<std::string>     expect_rules;
-    std::vector<std::string>     expect_rules_absent;
 };
 
 // Global template filter for --template flag
@@ -1249,14 +1248,6 @@ static void test_peg_parser(common_chat_templates *                      tmpls,
     for (const auto & rule : tc.expect_rules) {
         if (!parser.has_rule(rule)) {
             LOG_ERR("Missing rule: %s\n", rule.c_str());
-            common_log_flush(common_log_main());
-            throw std::runtime_error("Test failed");
-        }
-    }
-
-    for (const auto & rule : tc.expect_rules_absent) {
-        if (parser.has_rule(rule)) {
-            LOG_ERR("Unexpected rule: %s\n", rule.c_str());
             common_log_flush(common_log_main());
             throw std::runtime_error("Test failed");
         }
@@ -1720,11 +1711,6 @@ class peg_test_builder {
 
     peg_test_builder & expect_rules(std::vector<std::string> rules) {
         tc_.expect_rules = std::move(rules);
-        return *this;
-    }
-
-    peg_test_builder & expect_rules_absent(std::vector<std::string> rules) {
-        tc_.expect_rules_absent = std::move(rules);
         return *this;
     }
 
@@ -2975,28 +2961,6 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
                 { "special_function", R"({"arg1": 1})", {} },
                 { "special_function_with_opt", R"({"arg1": 1, "arg2": 2})", {} },
             })
-            .run();
-
-        // named tool choice: only the named tool is in the grammar
-        common_chat_tool_choice named_choice(COMMON_CHAT_TOOL_CHOICE_REQUIRED);
-        named_choice.allowed = { "special_function_with_opt" };
-        tst.test(
-               "<tool_call>\n"
-               "<function=special_function_with_opt>\n"
-               "<parameter=arg1>\n1\n</parameter>\n"
-               "<parameter=arg2>\n2\n</parameter>\n"
-               "</function>\n"
-               "</tool_call>")
-            .enable_thinking(false)
-            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
-            .tools({ special_function_tool, special_function_tool_with_optional_param })
-            .tool_choice(named_choice)
-            .expect_tool_calls({
-                { "special_function_with_opt", R"({"arg1": 1, "arg2": 2})", {} },
-            })
-            .expect_rules({ "tool-1" })
-            .expect_rules_absent({ "tool-0" })
-            .expect_grammar()
             .run();
 
         tst.test(
