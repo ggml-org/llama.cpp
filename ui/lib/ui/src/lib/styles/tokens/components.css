@@ -68,8 +68,8 @@
 	--switch-thumb-on: var(--surface-lifted);
 
 	/* badges: primary, danger and outline take semantic tokens as they are */
-	--badge-secondary-background: color-mix(in oklch, var(--fg-default) 15%, transparent);
-	--badge-secondary-background-hover: color-mix(in oklch, var(--fg-default) 25%, transparent);
+	--badge-secondary-background: color-mix(in oklch, var(--fg-default) 6%, transparent);
+	--badge-secondary-background-hover: color-mix(in oklch, var(--fg-default) 12%, transparent);
 	--badge-danger-background-hover: var(--action-danger-hover);
 
 	/* status lamps and orbs read the status tokens through orb-danger and friends */

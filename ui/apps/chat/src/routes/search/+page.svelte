@@ -3,12 +3,16 @@
 	import { ROUTES } from '#lib/constants/index.ts';
 	import { RouterService } from '#lib/services/router.service.ts';
 	import { chatStore, conversationsStore, deviceStore } from '#lib/stores/index.ts';
+	import { goto, shouldReplaceHistory } from '#lib/utils/navigation.ts';
 	import { browser } from '$app/env';
-	import { goto } from '$app/navigation';
+	import { afterNavigate } from '$app/navigation';
+	import { resolve } from '$app/paths';
 	import { page } from '$app/state';
 
 	let searchQuery = $state('');
 	let searchInputRef = $state<HTMLInputElement | null>(null);
+	/** The page search was opened from, for the installed app, which keeps no history to go back through. */
+	let returnRoute: string | null = null;
 
 	let currentChatId = $derived(page.params.id);
 
@@ -24,8 +28,12 @@
 	// in-place search, so bounce back to a new-chat tab without a history entry.
 	$effect(() => {
 		if (browser && !deviceStore.isMobile) {
-			goto(ROUTES.START, { replace: true });
+			goto(resolve(ROUTES.START), { replace: true });
 		}
+	});
+
+	afterNavigate(({ from }) => {
+		returnRoute = from?.url.hash || null;
 	});
 
 	async function selectConversation(id: string) {
@@ -37,8 +45,10 @@
 	}
 
 	function handleBack() {
-		if (history.length > 1) {
+		if (!shouldReplaceHistory() && history.length > 1) {
 			history.back();
+		} else if (returnRoute) {
+			void goto(returnRoute);
 		} else {
 			conversationsStore.openNewChat();
 		}

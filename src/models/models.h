@@ -2327,6 +2327,18 @@ struct llama_model_minicpm5_moe : public llama_model_base {
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
 };
 
+struct llama_model_ergo : public llama_model_base {
+    llama_model_ergo(const struct llama_model_params & params) : llama_model_base(params) {}
+    void load_arch_hparams(llama_model_loader & ml) override;
+    void load_arch_tensors(llama_model_loader & ml) override;
+
+    struct graph : public llm_graph_context {
+        graph(const llm_graph_params & params);
+    };
+
+    std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
+};
+
 struct llama_model_beam : public llama_model_base {
     llama_model_beam(const struct llama_model_params & params) : llama_model_base(params) {}
     void load_arch_hparams(llama_model_loader & ml) override;
@@ -3072,7 +3084,8 @@ struct llama_clef_head {
     static llm_graph_input_attn_no_cache * build_attn_inp_causal(const llm_graph_context & ctx);
 
     // hidden: [n_embd, n_tokens]
-    // returns [1, n_tokens], row i is the score of option i
+    // set res->t_embd_span to the score of each span, see llama_batch_ext_set_pool_span_type()
+    // returns [1, n_tokens], unused without spans
     ggml_tensor * build(const llm_graph_context & ctx, ggml_tensor * hidden) const;
 
 private:

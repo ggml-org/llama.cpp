@@ -577,48 +577,6 @@ static void dequantize_tiled_weight_to_fp16_task_f8_e4m3(
     }
 }
 
-// F8_E4M3 with fused F32 weight scale applied in F32 before FP16 conversion to avoid HMX overflow
-static void dequantize_tiled_weight_to_fp16_task_f8_e4m3_scaled(
-        const tiled_dequantize_state_t *state,
-        uint32_t start_tile, uint32_t end_tile) {
-
-    const size_t             tile_stride       = htp_tensor_get_tile_padded_size(HTP_TYPE_F8_E4M3);
-    const uint32_t           n_k_tiles         = state->n_k_tiles;
-    const float *            w_scale           = state->w_scale;
-    const uint32_t           w_scale_ct_stride = state->w_scale_ct_stride;
-    const uint8_t * restrict tile_src          = state->src + (size_t) start_tile * tile_stride;
-    __fp16 * restrict        dst_ptr           = state->dst + (size_t) start_tile * HTP_MM_HMX_TILE_N_ELMS;
-
-    uint32_t ct = fastdiv(start_tile, &state->n_k_tiles_div);
-    uint32_t kt = start_tile - ct * n_k_tiles;
-
-    #pragma clang loop pipeline(disable) unroll(disable)
-    for (uint32_t t = start_tile; t < end_tile; t++) {
-        HVX_Vector v_ws = hvx_vmem(w_scale + (size_t) ct * w_scale_ct_stride);
-
-        for (int i = 0; i < 8; i++) {
-            HVX_VectorPair vp_u16 = Q6_Wuh_vunpack_Vub(hvx_vmem(tile_src + i * 128));
-            HVX_VectorPair vp_k   = Q6_W_vdeal_VVR(Q6_V_hi_W(vp_u16), Q6_V_lo_W(vp_u16), -4);
-
-            HVX_VectorPair vp0 = hvx_vec_f16_to_f32_shuff(f8_e4m3_to_f16(Q6_V_lo_W(vp_k)));
-            HVX_Vector     q0e = Q6_Vqf32_vmpy_VsfVsf(Q6_V_lo_W(vp0), v_ws);
-            HVX_Vector     q0o = Q6_Vqf32_vmpy_VsfVsf(Q6_V_hi_W(vp0), v_ws);
-            hvx_vmem(dst_ptr + (2 * i + 0) * 64) = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(q0o, q0e));
-
-            HVX_VectorPair vp1 = hvx_vec_f16_to_f32_shuff(f8_e4m3_to_f16(Q6_V_hi_W(vp_k)));
-            HVX_Vector     q1e = Q6_Vqf32_vmpy_VsfVsf(Q6_V_lo_W(vp1), v_ws);
-            HVX_Vector     q1o = Q6_Vqf32_vmpy_VsfVsf(Q6_V_hi_W(vp1), v_ws);
-            hvx_vmem(dst_ptr + (2 * i + 1) * 64) = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(q1o, q1e));
-        }
-        tile_src += tile_stride;
-        dst_ptr  += HTP_MM_HMX_TILE_N_ELMS;
-        if (++kt == n_k_tiles) {
-            kt = 0;
-            ++ct;
-        }
-    }
-}
-
 // IQ2_XXS: int8 grid weights from the VTCM LUT, scaled by d / 8 * (2 * scale + 1) per row
 static void dequantize_tiled_weight_to_fp16_task_iq2_xxs(
         const tiled_dequantize_state_t *state,
@@ -1049,15 +1007,15 @@ static inline HVX_Vector hmx_add_bias_to_f16_tail_f32(HVX_Vector v_f16, const vo
 
 static inline HVX_Vector hmx_scale_f16_vec64_f32(HVX_Vector v_f16, const float * restrict w_scale, size_t c, uint32_t c_mask) {
     HVX_VectorPair vp = hvx_vec_f16_to_f32(v_f16);
-    HVX_Vector v0 = hvx_vec_mul_f32_f32(Q6_V_lo_W(vp), hvx_vmem(w_scale + (c & c_mask)));
-    HVX_Vector v1 = hvx_vec_mul_f32_f32(Q6_V_hi_W(vp), hvx_vmem(w_scale + ((c + 32) & c_mask)));
+    HVX_Vector v0 = hvx_vec_mul_f32_f32_ieee(Q6_V_lo_W(vp), hvx_vmem(w_scale + (c & c_mask)));
+    HVX_Vector v1 = hvx_vec_mul_f32_f32_ieee(Q6_V_hi_W(vp), hvx_vmem(w_scale + ((c + 32) & c_mask)));
     return hvx_vec_f32_to_f16_clamped(v0, v1);
 }
 
 static inline HVX_Vector hmx_scale_f16_tail_f32(HVX_Vector v_f16, const float * restrict w_scale, size_t c, uint32_t c_mask, size_t valid_c) {
     HVX_VectorPair vp = hvx_vec_f16_to_f32(v_f16);
-    HVX_Vector v0 = hvx_vec_mul_f32_f32(Q6_V_lo_W(vp), hvx_vmem(w_scale + (c & c_mask)));
-    HVX_Vector v1 = (valid_c > 32) ? hvx_vec_mul_f32_f32(Q6_V_hi_W(vp), hvx_vmem(w_scale + ((c + 32) & c_mask))) : Q6_V_vzero();
+    HVX_Vector v0 = hvx_vec_mul_f32_f32_ieee(Q6_V_lo_W(vp), hvx_vmem(w_scale + (c & c_mask)));
+    HVX_Vector v1 = (valid_c > 32) ? hvx_vec_mul_f32_f32_ieee(Q6_V_hi_W(vp), hvx_vmem(w_scale + ((c + 32) & c_mask))) : Q6_V_vzero();
     return hvx_vec_f32_to_f16_clamped(v0, v1);
 }
 
@@ -1065,25 +1023,25 @@ static inline HVX_Vector hmx_scale_add_bias_to_f16_vec64_f16(
         HVX_Vector v_f16, const void * restrict bias_row_base, size_t c, const float * restrict w_scale, uint32_t c_mask) {
     HVX_VectorPair vp_dst  = hvx_vec_f16_to_f32(v_f16);
     HVX_VectorPair vp_bias = hvx_vec_f16_to_f32(hvx_vmemu((const __fp16 *) bias_row_base + c));
-    HVX_Vector v0 = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(Q6_V_lo_W(vp_dst), hvx_vmem(w_scale + (c & c_mask))), Q6_V_lo_W(vp_bias));
-    HVX_Vector v1 = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(Q6_V_hi_W(vp_dst), hvx_vmem(w_scale + ((c + 32) & c_mask))), Q6_V_hi_W(vp_bias));
+    HVX_Vector v0 = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32_ieee(Q6_V_lo_W(vp_dst), hvx_vmem(w_scale + (c & c_mask))), Q6_V_lo_W(vp_bias));
+    HVX_Vector v1 = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32_ieee(Q6_V_hi_W(vp_dst), hvx_vmem(w_scale + ((c + 32) & c_mask))), Q6_V_hi_W(vp_bias));
     return hvx_vec_f32_to_f16_clamped(v0, v1);
 }
 
 static inline HVX_Vector hmx_scale_add_bias_to_f16_vec64_f32(
         HVX_Vector v_f16, const void * restrict bias_row_base, size_t c, const float * restrict w_scale, uint32_t c_mask) {
     HVX_VectorPair vp_dst = hvx_vec_f16_to_f32(v_f16);
-    HVX_Vector v0 = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(Q6_V_lo_W(vp_dst), hvx_vmem(w_scale + (c & c_mask))), hmx_load_bias_f32_32_f32(bias_row_base, c));
-    HVX_Vector v1 = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(Q6_V_hi_W(vp_dst), hvx_vmem(w_scale + ((c + 32) & c_mask))), hmx_load_bias_f32_32_f32(bias_row_base, c + 32));
+    HVX_Vector v0 = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32_ieee(Q6_V_lo_W(vp_dst), hvx_vmem(w_scale + (c & c_mask))), hmx_load_bias_f32_32_f32(bias_row_base, c));
+    HVX_Vector v1 = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32_ieee(Q6_V_hi_W(vp_dst), hvx_vmem(w_scale + ((c + 32) & c_mask))), hmx_load_bias_f32_32_f32(bias_row_base, c + 32));
     return hvx_vec_f32_to_f16_clamped(v0, v1);
 }
 
 static inline HVX_Vector hmx_scale_add_bias_to_f16_tail_f16(
         HVX_Vector v_f16, const void * restrict bias_row_base, size_t c, const float * restrict w_scale, uint32_t c_mask, size_t valid_c) {
     HVX_VectorPair vp_dst = hvx_vec_f16_to_f32(v_f16);
-    HVX_Vector v0 = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(Q6_V_lo_W(vp_dst), hvx_vmem(w_scale + (c & c_mask))), hmx_load_bias_f32_32_f16(bias_row_base, c));
+    HVX_Vector v0 = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32_ieee(Q6_V_lo_W(vp_dst), hvx_vmem(w_scale + (c & c_mask))), hmx_load_bias_f32_32_f16(bias_row_base, c));
     HVX_Vector v1 = (valid_c > 32)
-        ? hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(Q6_V_hi_W(vp_dst), hvx_vmem(w_scale + ((c + 32) & c_mask))), hmx_load_bias_f32_32_f16(bias_row_base, c + 32))
+        ? hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32_ieee(Q6_V_hi_W(vp_dst), hvx_vmem(w_scale + ((c + 32) & c_mask))), hmx_load_bias_f32_32_f16(bias_row_base, c + 32))
         : Q6_V_vzero();
     return hvx_vec_f32_to_f16_clamped(v0, v1);
 }
@@ -1091,9 +1049,9 @@ static inline HVX_Vector hmx_scale_add_bias_to_f16_tail_f16(
 static inline HVX_Vector hmx_scale_add_bias_to_f16_tail_f32(
         HVX_Vector v_f16, const void * restrict bias_row_base, size_t c, const float * restrict w_scale, uint32_t c_mask, size_t valid_c) {
     HVX_VectorPair vp_dst = hvx_vec_f16_to_f32(v_f16);
-    HVX_Vector v0 = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(Q6_V_lo_W(vp_dst), hvx_vmem(w_scale + (c & c_mask))), hmx_load_bias_f32_32_f32(bias_row_base, c));
+    HVX_Vector v0 = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32_ieee(Q6_V_lo_W(vp_dst), hvx_vmem(w_scale + (c & c_mask))), hmx_load_bias_f32_32_f32(bias_row_base, c));
     HVX_Vector v1 = (valid_c > 32)
-        ? hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(Q6_V_hi_W(vp_dst), hvx_vmem(w_scale + ((c + 32) & c_mask))), hmx_load_bias_f32_32_f32(bias_row_base, c + 32))
+        ? hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32_ieee(Q6_V_hi_W(vp_dst), hvx_vmem(w_scale + ((c + 32) & c_mask))), hmx_load_bias_f32_32_f32(bias_row_base, c + 32))
         : Q6_V_vzero();
     return hvx_vec_f32_to_f16_clamped(v0, v1);
 }
@@ -1101,9 +1059,9 @@ static inline HVX_Vector hmx_scale_add_bias_to_f16_tail_f32(
 #define HMX_FP16_ADD_BIAS_F32_NONE(v_out, row_ptr, c)        (v_out)
 #define HMX_FP16_ADD_BIAS_F32_F16(v_out, row_ptr, c)         hvx_vec_add_f32_f32((v_out), hmx_load_bias_f32_32_f16((row_ptr), (c)))
 #define HMX_FP16_ADD_BIAS_F32_F32(v_out, row_ptr, c)         hvx_vec_add_f32_f32((v_out), hmx_load_bias_f32_32_f32((row_ptr), (c)))
-#define HMX_FP16_ADD_BIAS_F32_SCALED_NONE(v_out, row_ptr, c) hvx_vec_mul_f32_f32((v_out), hvx_vmem(w_scale + ((c) & w_scale_c_mask)))
-#define HMX_FP16_ADD_BIAS_F32_SCALED_F16(v_out, row_ptr, c)  hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32((v_out), hvx_vmem(w_scale + ((c) & w_scale_c_mask))), hmx_load_bias_f32_32_f16((row_ptr), (c)))
-#define HMX_FP16_ADD_BIAS_F32_SCALED_F32(v_out, row_ptr, c)  hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32((v_out), hvx_vmem(w_scale + ((c) & w_scale_c_mask))), hmx_load_bias_f32_32_f32((row_ptr), (c)))
+#define HMX_FP16_ADD_BIAS_F32_SCALED_NONE(v_out, row_ptr, c) hvx_vec_mul_f32_f32_ieee((v_out), hvx_vmem(w_scale + ((c) & w_scale_c_mask)))
+#define HMX_FP16_ADD_BIAS_F32_SCALED_F16(v_out, row_ptr, c)  hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32_ieee((v_out), hvx_vmem(w_scale + ((c) & w_scale_c_mask))), hmx_load_bias_f32_32_f16((row_ptr), (c)))
+#define HMX_FP16_ADD_BIAS_F32_SCALED_F32(v_out, row_ptr, c)  hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32_ieee((v_out), hvx_vmem(w_scale + ((c) & w_scale_c_mask))), hmx_load_bias_f32_32_f32((row_ptr), (c)))
 
 #define HMX_FP16_ADD_BIAS_F16_64_NONE(v_out, row_ptr, c)        (v_out)
 #define HMX_FP16_ADD_BIAS_F16_64_F16(v_out, row_ptr, c)         hmx_add_bias_to_f16_vec64_f16((v_out), (row_ptr), (c))

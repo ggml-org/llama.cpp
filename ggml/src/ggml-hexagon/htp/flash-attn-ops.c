@@ -2456,7 +2456,7 @@ static __attribute__((noinline)) void fa_w8a8_exp_quant_quad(
             HVX_VectorPair vp  = hvx_vec_f16_to_f32_shuff(v_p);
             v_sum              = Q6_Vqf32_vadd_Vqf32Vqf32(v_sum, Q6_Vqf32_vadd_VsfVsf(Q6_V_lo_W(vp), Q6_V_hi_W(vp)));
         }
-        HVX_Vector v_s = Q6_Vsf_equals_Vqf32(hvx_qf32_mul_sf_scalar(hvx_vec_reduce_sum_f32(Q6_Vsf_equals_Vqf32(v_sum)), rmps[k]));
+        HVX_Vector v_s = Q6_Vsf_equals_Vqf32(hvx_vec_qf32_mul_sf_scalar(hvx_vec_reduce_sum_f32(Q6_Vsf_equals_Vqf32(v_sum)), rmps[k]));
         sum_bits[k]    = Q6_R_vextract_VR(v_s, 0);
     }
 
@@ -2857,10 +2857,10 @@ static __attribute__((noinline)) void fa_w8a8_o_accum_quad_update(
         HVX_Vector do0, do1, do2, do3;
         hmx_fa_w8a8_eval_s_tile_quad(tile_base, dv_scales, c, dp0, dp1, dp2, dp3, sign_80,
                                      &do0, &do1, &do2, &do3);
-        *(HVX_Vector *) (o0 + c) = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(hvx_qf32_mul_sf_scalar(*(const HVX_Vector *) (o0 + c), em0), do0));
-        *(HVX_Vector *) (o1 + c) = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(hvx_qf32_mul_sf_scalar(*(const HVX_Vector *) (o1 + c), em1), do1));
-        *(HVX_Vector *) (o2 + c) = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(hvx_qf32_mul_sf_scalar(*(const HVX_Vector *) (o2 + c), em2), do2));
-        *(HVX_Vector *) (o3 + c) = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(hvx_qf32_mul_sf_scalar(*(const HVX_Vector *) (o3 + c), em3), do3));
+        *(HVX_Vector *) (o0 + c) = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(hvx_vec_qf32_mul_sf_scalar(*(const HVX_Vector *) (o0 + c), em0), do0));
+        *(HVX_Vector *) (o1 + c) = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(hvx_vec_qf32_mul_sf_scalar(*(const HVX_Vector *) (o1 + c), em1), do1));
+        *(HVX_Vector *) (o2 + c) = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(hvx_vec_qf32_mul_sf_scalar(*(const HVX_Vector *) (o2 + c), em2), do2));
+        *(HVX_Vector *) (o3 + c) = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(hvx_vec_qf32_mul_sf_scalar(*(const HVX_Vector *) (o3 + c), em3), do3));
     }
 }
 
@@ -3014,18 +3014,18 @@ static void fa_w8a8_o_store_thread(const htp_thread_t * th, unsigned int n, unsi
         // Normalize in-place in VTCM; caller writes out via bypass DMA.
         if (is_f32) {
             for (size_t c = 0; c < DV; c += 32) {
-                *(HVX_Vector *) (o_row + c) = Q6_Vsf_equals_Vqf32(hvx_qf32_mul_sf_scalar(*(const HVX_Vector *) (o_row + c), sc_bits));
+                *(HVX_Vector *) (o_row + c) = Q6_Vsf_equals_Vqf32(hvx_vec_qf32_mul_sf_scalar(*(const HVX_Vector *) (o_row + c), sc_bits));
             }
         } else {
             __fp16 * out = (__fp16 *) o_row;
             size_t   c   = 0;
             for (; c + 64 <= DV; c += 64) {
-                HVX_Vector v0 = Q6_Vsf_equals_Vqf32(hvx_qf32_mul_sf_scalar(*(const HVX_Vector *) (o_row + c + 0),  sc_bits));
-                HVX_Vector v1 = Q6_Vsf_equals_Vqf32(hvx_qf32_mul_sf_scalar(*(const HVX_Vector *) (o_row + c + 32), sc_bits));
+                HVX_Vector v0 = Q6_Vsf_equals_Vqf32(hvx_vec_qf32_mul_sf_scalar(*(const HVX_Vector *) (o_row + c + 0),  sc_bits));
+                HVX_Vector v1 = Q6_Vsf_equals_Vqf32(hvx_vec_qf32_mul_sf_scalar(*(const HVX_Vector *) (o_row + c + 32), sc_bits));
                 *(HVX_Vector *) (out + c) = hvx_vec_f32_to_f16(v0, v1);
             }
             if (c < DV) {
-                HVX_Vector v0 = Q6_Vsf_equals_Vqf32(hvx_qf32_mul_sf_scalar(*(const HVX_Vector *) (o_row + c), sc_bits));
+                HVX_Vector v0 = Q6_Vsf_equals_Vqf32(hvx_vec_qf32_mul_sf_scalar(*(const HVX_Vector *) (o_row + c), sc_bits));
                 hvx_vec_store_a(out + c, 32 * sizeof(__fp16), hvx_vec_f32_to_f16(v0, Q6_V_vzero()));
             }
         }

@@ -43,7 +43,7 @@
 	import type { HfModelInfo } from '#lib/types/huggingface.js';
 	import type { ConversationSearchSnippet } from '#lib/utils/conversation-search.ts';
 	import { formatRelativeTime, isIMEComposing, orgOf } from '#lib/utils/index.ts';
-	import { goto } from '$app/navigation';
+	import { goto } from '#lib/utils/navigation.ts';
 	import { type Component, untrack } from 'svelte';
 
 	interface Props {

@@ -19,7 +19,6 @@
 		FAVICON_PATHS,
 		FAVICON_SELECTORS,
 		HEADERS,
-		MODELS_ROUTE_ID,
 		NEW_CHAT_TAB_ID,
 		ROUTES,
 		SETTINGS_KEYS,
@@ -45,9 +44,10 @@
 	} from '#lib/stores/index.ts';
 	import { initStores } from '#lib/stores/init.ts';
 	import { hapticTap } from '#lib/utils/index.ts';
+	import { goto, syncLinkHistoryMode } from '#lib/utils/navigation.ts';
 	import { serverUrl } from '#lib/utils/server-config.ts';
 	import { browser } from '$app/env';
-	import { afterNavigate, goto } from '$app/navigation';
+	import { afterNavigate } from '$app/navigation';
 	import { page } from '$app/state';
 	import { mode, ModeWatcher } from 'mode-watcher';
 	import { untrack } from 'svelte';
@@ -188,9 +188,9 @@
 
 		untrack(() => {
 			if (
-				(page.route.id === '/(chat)' ||
-					page.route.id === '/(chat)/chat/[id]' ||
-					page.route.id === MODELS_ROUTE_ID) &&
+				(page.route.id === ROUTES.START ||
+					page.route.id === ROUTES.CHAT ||
+					page.route.id === ROUTES.MODELS) &&
 				page.status !== 401 &&
 				page.status !== 403
 			) {
@@ -234,6 +234,13 @@
 		void deviceStore.systemTheme.isDark;
 
 		updateFavicon();
+	});
+
+	// an installed app replaces history on link clicks too, see #lib/utils/navigation.ts
+	$effect(() => {
+		void deviceStore.isStandalone;
+
+		syncLinkHistoryMode();
 	});
 
 	// Initialize server properties on app load (run once)
@@ -415,7 +422,7 @@
 
 			<!-- the phone sidebar sits under the page, so its toggle rides on the page; it steps
 			     aside while the expanded chat form covers the screen -->
-			{#if deviceStore.isMobile && !page.url.hash.includes(ROUTES.SEARCH) && !uiStore.isComposerExpanded}
+			{#if deviceStore.isMobile && page.route.id !== ROUTES.SEARCH && !uiStore.isComposerExpanded}
 				<div transition:fade={{ duration: CHAT_FORM_CHROME_FADE_MS }}>
 					<GlassKey
 						class="sidebar-reveal-pin-top fixed top-(--corner-control-top) left-4 z-30"
