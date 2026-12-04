@@ -141,6 +141,7 @@ class ServerProcess:
     mcp_servers_config: str | None = None
     mcp_servers_json: str | None = None
     cors_origins: str | None = None
+    cors_credentials: bool | None = None
     llama_cache: str | None = None
     share_console: bool = False  # Windows: console control events only reach a server on the console of the tests
 
@@ -209,6 +210,8 @@ class ServerProcess:
             server_args.extend(["--models-preset", self.models_preset])
         if self.cors_origins:
             server_args.extend(["--cors-origins", self.cors_origins])
+        if self.cors_credentials is not None:
+            server_args.append("--cors-credentials" if self.cors_credentials else "--no-cors-credentials")
         if self.n_batch:
             server_args.extend(["--batch-size", self.n_batch])
         if self.n_ubatch:

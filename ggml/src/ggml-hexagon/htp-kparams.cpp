@@ -5352,8 +5352,46 @@ static bool htp_kparams_solve_conv2d_dw(
     const struct ggml_tensor * src1 = op->src[1];
     const struct ggml_tensor * dst  = op;
 
+    // 5x5 s=1 p=2 d=1 depthwise: DMA/HVX kernel (supports f16/f32 weights, inputs, and outputs).
+    if ((src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_F32) &&
+        (src1->type == GGML_TYPE_F16 || src1->type == GGML_TYPE_F32) &&
+        (dst->type  == GGML_TYPE_F16 || dst->type  == GGML_TYPE_F32) &&
+        src0->ne[0] == 5 && src0->ne[1] == 5 && src0->ne[2] == 1 && src0->ne[3] == src1->ne[2] &&
+        ggml_are_same_shape(dst, src1) &&
+        ggml_get_op_params_i32(op, 0) == 1 && ggml_get_op_params_i32(op, 1) == 1 &&
+        ggml_get_op_params_i32(op, 2) == 2 && ggml_get_op_params_i32(op, 3) == 2 &&
+        ggml_get_op_params_i32(op, 4) == 1 && ggml_get_op_params_i32(op, 5) == 1 &&
+        ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst)) {
+        const uint32_t n_threads = htp_session_n_hvx(sess);
+        const size_t   vtcm_sz   = htp_session_vtcm_size(sess);
+        const size_t   src_es    = ggml_type_size(src1->type);
+        const size_t   dst_es    = ggml_type_size(dst->type);
+        const uint64_t planes    = (uint64_t) dst->ne[2] * dst->ne[3];
+        if (planes <= UINT32_MAX && src1->ne[0] <= UINT32_MAX - 4 && src1->ne[1] <= UINT32_MAX - 4 &&
+            (uint64_t) (src1->ne[0] + 4) * src_es <= vtcm_sz &&
+            (uint64_t) (src1->ne[1] + 4) * (uint64_t) (src1->ne[0] + 4) * src_es <= vtcm_sz) {
+            uint32_t nth = (uint32_t) (std::min)(planes, (uint64_t) (std::min)(n_threads, 255u));
+            for (; nth > 0; --nth) {
+                struct htp_conv2d_dw5_vtcm_layout layout;
+                htp_conv2d_dw5_vtcm_layout_build(&layout, (uint32_t) src1->ne[0], (uint32_t) src1->ne[1],
+                                                 src_es, dst_es, nth);
+                if (layout.total_bytes <= UINT32_MAX && layout.total_bytes <= vtcm_sz) {
+                    kparams->kernel_type = HTP_CONV2D_DW_KERNEL_WHCN_5X5_DMA;
+                    kparams->flags       = (src0->type == GGML_TYPE_F16 ? HTP_CONV2D_DW_FLAG_F16 : 0);
+                    kparams->n_hvx       = (uint8_t) nth;
+                    kparams->total_tasks = (uint32_t) planes;
+                    kparams->vtcm_size   = (uint32_t) layout.total_bytes;
+                    kparams->w           = (uint32_t) src1->ne[0];
+                    kparams->h           = (uint32_t) src1->ne[1];
+                    return true;
+                }
+            }
+        }
+    }
+
     if ((src0->type != GGML_TYPE_F16 && src0->type != GGML_TYPE_F32) ||
-        src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
+        (src1->type != GGML_TYPE_F16 && src1->type != GGML_TYPE_F32) ||
+        (dst->type  != GGML_TYPE_F16 && dst->type  != GGML_TYPE_F32)) {
         return false;
     }
 
@@ -5400,12 +5438,8 @@ static bool htp_kparams_solve_conv2d_dw(
     const uint32_t ow_u = (uint32_t) ow;
     const uint32_t oh_u = (uint32_t) oh;
 
-    const uint32_t row_src_bytes = cwhn
-        ? (w * c * (uint32_t) sizeof(float))
-        : (w * (uint32_t) sizeof(float));
-    const uint32_t row_dst_bytes = cwhn
-        ? (ow_u * c * (uint32_t) sizeof(float))
-        : (ow_u * (uint32_t) sizeof(float));
+    const uint32_t row_src_bytes = (cwhn ? w * c : w) * (uint32_t) ggml_type_size(src1->type);
+    const uint32_t row_dst_bytes = (cwhn ? ow_u * c : ow_u) * (uint32_t) ggml_type_size(dst->type);
 
     uint8_t kernel_type = HTP_CONV2D_DW_KERNEL_UNSUPPORTED;
     if (cwhn) {
@@ -5427,7 +5461,6 @@ static bool htp_kparams_solve_conv2d_dw(
     }
 
     const bool     fast_k3x3      = kernel_type >= HTP_CONV2D_DW_KERNEL_WHCN_S1_K3X3;
-    const uint32_t pad_rows       = fast_k3x3 ? 4 : 0;
     const uint32_t pad_top_stride = fast_k3x3 ? w : 0;
 
     const size_t vtcm_budget = htp_session_vtcm_size(sess);
@@ -5441,11 +5474,7 @@ static bool htp_kparams_solve_conv2d_dw(
     struct htp_conv2d_dw_vtcm_layout layout;
 
     while (true) {
-        const uint32_t max_ih_chunk = (std::min)(h, (oh_chunk - 1) * (uint32_t) s1 + (kh - 1) * (uint32_t) d1 + 1);
-        const uint32_t max_src_bytes = (max_ih_chunk + pad_rows) * row_src_bytes + 128;
-        const uint32_t max_dst_bytes = oh_chunk * row_dst_bytes + 128;
-
-        htp_conv2d_dw_vtcm_layout_build(&layout, max_src_bytes, max_dst_bytes, w_size, n_hvx);
+        htp_conv2d_dw_vtcm_layout_build(&layout, w, h, c, kh, ow_u, oh_chunk, s1, d1, cwhn, fast_k3x3, w_size, n_hvx);
 
         if (layout.total_bytes <= vtcm_budget && layout.total_bytes > 0) {
             break;
@@ -5467,10 +5496,7 @@ static bool htp_kparams_solve_conv2d_dw(
         n_hvx = 1;
     }
 
-    const uint32_t max_ih_chunk = (std::min)(h, (oh_chunk - 1) * (uint32_t) s1 + (kh - 1) * (uint32_t) d1 + 1);
-    const uint32_t max_src_bytes = (max_ih_chunk + pad_rows) * row_src_bytes + 128;
-    const uint32_t max_dst_bytes = oh_chunk * row_dst_bytes + 128;
-    htp_conv2d_dw_vtcm_layout_build(&layout, max_src_bytes, max_dst_bytes, w_size, n_hvx);
+    htp_conv2d_dw_vtcm_layout_build(&layout, w, h, c, kh, ow_u, oh_chunk, s1, d1, cwhn, fast_k3x3, w_size, n_hvx);
 
     kparams->kernel_type    = kernel_type;
     kparams->flags          = (cwhn ? HTP_CONV2D_DW_FLAG_CWHN : 0) | (src0->type == GGML_TYPE_F16 ? HTP_CONV2D_DW_FLAG_F16 : 0);
