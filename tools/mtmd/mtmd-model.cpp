@@ -178,8 +178,18 @@ struct mtmd_model_loader {
         // other hparams
         {
             const char * prefix = is_vision ? "vision" : (is_audio ? "audio" : "gen.audio");
-            // WeMM-Video's audio.gguf carries no clip.audio.* KVs: reads optional, fallbacks below
+            // WeMM-Video's audio.gguf carries no clip.audio.* KVs: pre-seed the reference shapes,
+            // the optional reads below then act as overrides for a correctly tagged GGUF
             const bool wemm_kv_opt = (model.proj_type == PROJECTOR_TYPE_WEMM_AUDIO);
+            if (wemm_kv_opt) {
+                hparams.n_embd         = mtmd_graph_wemm_audio::whisper_n_embd;
+                hparams.n_head         = mtmd_graph_wemm_audio::whisper_n_head;
+                hparams.n_ff           = mtmd_graph_wemm_audio::whisper_n_ff;
+                hparams.n_layer        = mtmd_graph_wemm_audio::whisper_n_layer;
+                hparams.projection_dim = mtmd_graph_wemm_audio::proj_out;
+                hparams.eps            = mtmd_graph_wemm_audio::ln_eps_fall;
+                hparams.n_mel_bins     = mtmd_graph_wemm_audio::n_mel_fall;
+            }
             get_u32(mtmd_format(KEY_N_EMBD,         prefix), hparams.n_embd, !wemm_kv_opt);
             get_u32(mtmd_format(KEY_N_HEAD,         prefix), hparams.n_head, !wemm_kv_opt);
             get_u32(mtmd_format(KEY_N_EMBD_HEAD,    prefix), hparams.n_embd_head, false);
@@ -1342,14 +1352,6 @@ struct mtmd_model_loader {
                         hparams.audio_window_len       = 400;
                         hparams.audio_hop_len          = 160;
                         hparams.ffn_op                 = FFN_GELU_ERF;
-                        using W = mtmd_graph_wemm_audio;
-                        if (hparams.n_layer        == 0) hparams.n_layer        = W::whisper_n_layer;
-                        if (hparams.n_embd         == 0) hparams.n_embd         = W::whisper_n_embd;
-                        if (hparams.n_head         == 0) { hparams.n_head = W::whisper_n_head; hparams.n_head_kv = W::whisper_n_head; }
-                        if (hparams.n_ff           == 0) hparams.n_ff           = W::whisper_n_ff;
-                        if (hparams.n_mel_bins     == 0) hparams.n_mel_bins     = W::n_mel_fall;
-                        if (hparams.eps            == 0) hparams.eps            = W::ln_eps_fall;
-                        if (hparams.projection_dim == 0) hparams.projection_dim = W::proj_out;
                     } break;
                 case PROJECTOR_TYPE_GRANITE_SPEECH:
                     {
