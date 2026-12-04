@@ -242,6 +242,31 @@ MAKE_TEST(test_image_preprocessor_lfm2) {
             std::string(mtmd_image_preprocessor_lfm2::should_tile(hparams, { 1024, 977 }) ? "tiled" : "single"));
 }
 
+MAKE_TEST(test_image_preprocessor_deepseekocr_single_view) {
+    mtmd_model model;
+    model.proj_type = PROJECTOR_TYPE_DEEPSEEKOCR;
+    model.hparams.image_size       = 1024;
+    model.hparams.preproc_tile_size = 640;
+    model.hparams.image_pad_color  = {127, 127, 127};
+
+    model.hparams.preproc_min_tiles = 1;
+    model.hparams.preproc_max_tiles = 1;
+    mtmd_image_preprocessor_deepseekocr single(&model);
+    const auto overview = single.preprocess(make_test_image({827, 1169}));
+    t.assert_true("single overview", overview.entries.empty());
+    t.assert_equal("overview width", 1024, overview.overview.nx());
+    t.assert_equal("overview height", 1024, overview.overview.ny());
+    t.assert_true("overview marker", overview.overview.add_viewsep);
+    t.assert_equal("no grid x", 0, overview.grid_x);
+    t.assert_equal("no grid y", 0, overview.grid_y);
+
+    model.hparams.preproc_min_tiles = 2;
+    model.hparams.preproc_max_tiles = 2;
+    mtmd_image_preprocessor_deepseekocr tiled(&model);
+    const auto local = tiled.preprocess(make_test_image({827, 1169}));
+    t.assert_true("tiling remains enabled", local.entries.size() > 1);
+}
+
 MAKE_TEST(test_image_preprocessor_lfm2_torch_resize) {
     mtmd_hparams hparams;
     hparams.patch_size = 16;

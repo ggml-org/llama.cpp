@@ -117,6 +117,8 @@ struct mtmd_model_loader {
     void load_hparams(mtmd_model & model, mtmd_modality modality) {
         auto & hparams = model.hparams;
         std::string log_ffn_op; // for logging
+        std::string model_name;
+        get_string(KEY_NAME, model_name, false);
 
         // sanity check
         if (modality == MTMD_MODALITY_VISION) {
@@ -1231,14 +1233,17 @@ struct mtmd_model_loader {
                         get_u32(KEY_SAM_N_HEAD, hparams.sam_n_head, true);
                         get_u32(KEY_SAM_N_EMBD, hparams.sam_n_embd, true);
                         get_u32(KEY_ATTN_WINDOW_SIZE, hparams.attn_window_size, true);
-                        hparams.preproc_min_tiles = 2;
                         if (model.proj_type == PROJECTOR_TYPE_DEEPSEEKOCR) {
-                            hparams.preproc_max_tiles = 9;
+                            // Legacy Unlimited OCR mmproj files predate the preprocessing metadata and were released for single-view inference.
+                            const bool legacy_unlimited_ocr = model_name.find("Unlimited OCR") != std::string::npos;
+                            hparams.preproc_min_tiles = legacy_unlimited_ocr ? 1 : 2;
+                            hparams.preproc_max_tiles = legacy_unlimited_ocr ? 1 : 9;
                             hparams.preproc_tile_size = 640;
                             // the CLIP/ViT body runs its layernorms at 1e-5 (the SAM stage uses 1e-6)
                             hparams.eps = 1e-5f;
                         }
                         if (model.proj_type == PROJECTOR_TYPE_DEEPSEEKOCR2) {
+                            hparams.preproc_min_tiles = 2;
                             hparams.preproc_max_tiles = 6;
                             hparams.preproc_tile_size = 768;
                             // qwen2 encoder is GQA, requires KEY_N_HEAD_KV
