@@ -822,7 +822,7 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
 // - only when n_kv is at least QSA_ROWS_MIN_RATIO times the padded selection, below that the gain is small
 // - the row lists are padded to QSA_ROWS_PAD, the K/V stride of the flash attention kernels
 // - only for a quantized cache, an f16 cache was not faster with the rows
-// - only with one K/V stream, so that the fused-op probe, which reserves the full cache, builds the same graph
+// - only with one K/V stream, see auto_fsr in llama_context
 static constexpr int64_t QSA_ROWS_MAX_TOKENS = 8;
 static constexpr int64_t QSA_ROWS_MIN_RATIO  = 4;
 static constexpr int64_t QSA_ROWS_PAD        = 256;
@@ -1077,8 +1077,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
 
     const bool qsa_rows = qsa && cparams.fused_sel_rows && n_tokens <= QSA_ROWS_MAX_TOKENS &&
         (ggml_is_quantized(inp->mctx->type_k()) || ggml_is_quantized(inp->mctx->type_v())) &&
-        inp_kpool->n_kv >= QSA_ROWS_MIN_RATIO*GGML_PAD((int64_t) inp_kpool->n_sel, QSA_ROWS_PAD) &&
-        (cparams.kv_unified || cparams.n_seq_max == 1);
+        inp_kpool->n_kv >= QSA_ROWS_MIN_RATIO*GGML_PAD((int64_t) inp_kpool->n_sel, QSA_ROWS_PAD);
 
     ggml_tensor * sel_rows = nullptr;
     ggml_tensor * sel = qsa ? build_qsa_sel(mctx_hyb, inp_kpool, cur, inp_pos, qsa_rows ? &sel_rows : nullptr, il) : nullptr;

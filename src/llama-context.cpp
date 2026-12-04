@@ -383,10 +383,10 @@ llama_context::llama_context(
         }
     }
 
-    // only the indexer models select cells, resolved after flash attention
+    // only the k-pool indexer models attend to the selected cells as K/V rows, with one K/V stream, resolved after flash attention
     {
         cparams.fused_sel_rows = false;
-        cparams.auto_fsr       = hparams.indexer_top_k > 0;
+        cparams.auto_fsr       = hparams.indexer_kpool > 0 && (cparams.kv_unified || cparams.n_seq_max == 1);
 
         if (cparams.auto_fsr && getenv("LLAMA_SEL_ROWS_DISABLE")) {
             LLAMA_LOG_INFO("%s: LLAMA_SEL_ROWS_DISABLE set, disabling sel_rows\n", __func__);
