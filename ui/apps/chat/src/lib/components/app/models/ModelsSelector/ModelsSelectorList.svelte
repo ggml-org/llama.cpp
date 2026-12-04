@@ -309,8 +309,16 @@
 	{/if}
 {/snippet}
 
-{#snippet listItem({ depth, entry }: { depth: number; entry: ModelItemGroup })}
-	<div style="padding-left: {depth * 16}px">
+{#snippet listItem({
+	depth,
+	entry
+}: {
+	depth: number;
+	entry: ModelItemGroup & { nested?: boolean };
+})}
+	<!-- a family of one has no heading, so its model stands level with the rest rather than under
+	     a heading that is not there -->
+	<div style="padding-left: {entry.nested ? depth * 16 : 0}px">
 		{@render modelGroup(entry, dressOf(entry.base))}
 	</div>
 {/snippet}
@@ -320,7 +328,10 @@
 		<GroupedList
 			group={familyHeading}
 			groups={groupModelFamilies(models, (model) => model.base.option.model).map((family) => ({
-				entries: family.entries,
+				entries: family.entries.map((entry) => ({
+					...entry,
+					nested: family.entries.length > 1
+				})),
 				group: family,
 				key: `${prefix}-${family.key}`
 			}))}
