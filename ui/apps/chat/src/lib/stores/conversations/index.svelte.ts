@@ -244,16 +244,15 @@ class ConversationsStore implements ConversationsPreferencesHost {
 
 			for (const id of ids) this.applyConversationUpdate(id, { archived });
 
-			if (convIds.length === 1) {
+			// the toast counts the whole family the write took, not just the clicked chats
+			if (ids.length === 1) {
 				toast.success(archived ? 'Conversation archived' : 'Conversation restored');
 
 				return;
 			}
 
 			toast.success(
-				archived
-					? `Archived ${convIds.length} conversations`
-					: `Restored ${convIds.length} conversations`
+				archived ? `Archived ${ids.length} conversations` : `Restored ${ids.length} conversations`
 			);
 		} catch (error) {
 			console.error('Failed to bulk set archived state:', error);
