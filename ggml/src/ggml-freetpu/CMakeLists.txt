@@ -1,14 +1,17 @@
 if (DEFINED FREETPU_ROOT)
     message(STATUS "freetpu: using FREETPU_ROOT override: ${FREETPU_ROOT}")
     set(FREETPU_HINT "${FREETPU_ROOT}")
+    set(FREETPU_FIND_ARGS NO_CMAKE_FIND_ROOT_PATH)
 else()
     set(FREETPU_HINT "")
+    set(FREETPU_FIND_ARGS "")
 endif()
 
 find_path(FREETPU_INCLUDE
           NAMES freetpu.h
           HINTS ${FREETPU_HINT} /usr /usr/local
-          PATH_SUFFIXES include)
+          PATH_SUFFIXES include
+          ${FREETPU_FIND_ARGS})
 if (FREETPU_INCLUDE)
     message(STATUS "freetpu: found include: ${FREETPU_INCLUDE}")
 else()
@@ -18,7 +21,8 @@ endif()
 find_library(FREETPU_LIB
              NAMES freetpu
              HINTS ${FREETPU_HINT} /usr /usr/local
-             PATH_SUFFIXES lib lib64)
+             PATH_SUFFIXES lib lib64
+             ${FREETPU_FIND_ARGS})
 if (FREETPU_LIB)
     message(STATUS "freetpu: found library: ${FREETPU_LIB}")
 else()
