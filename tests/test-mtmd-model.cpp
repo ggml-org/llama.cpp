@@ -999,9 +999,6 @@ static bool make_mmproj_g2(projector_type proj, mmproj_writer & w, test_model & 
                 w.tensor(fmt(TN_MVLM_PROJ_MLP, 1, "weight"), {n_merge * n_merge * hp.n_embd, H});
                 w.tensor(fmt(TN_MVLM_PROJ_MLP, 3, "weight"), {H, hp.n_proj});
                 tm.vision = true;
-                if (omni) {
-                    tm.todo = "REALLOC: warmup uses image_size (64x64 -> 4 tokens) instead of image_max_pixels (256 patches -> 64 tokens), 4000x4000 needs 1.12 MiB vs 0.07 MiB on CPU";
-                }
             } break;
         case PROJECTOR_TYPE_MINICPMV:
             {
@@ -1762,7 +1759,6 @@ static bool make_mmproj_g4(projector_type proj, mmproj_writer & w, test_model & 
                 w.tensor(fmt(TN_MM_AUDIO_MLP, 1, "weight"), {n_stack * hp.n_embd, hp.n_proj});
                 w.tensor(fmt(TN_MM_AUDIO_MLP, 2, "weight"), {hp.n_proj, hp.n_proj});
                 tm.audio = true;
-                tm.todo  = "abort: Invalid number of output tokens, graph does avgpool then stack (750 rows / 4 -> 188) but n_output_tokens() stacks then pools (1500 / 4 / 2 -> 187)";
             } break;
         case PROJECTOR_TYPE_MUSIC_FLAMINGO:
             {

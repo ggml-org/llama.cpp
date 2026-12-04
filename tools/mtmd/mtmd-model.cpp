@@ -374,7 +374,7 @@ struct mtmd_model_loader {
                         get_u32(KEY_PROJ_SCALE_FACTOR, hparams.n_merge);
                         get_u32(KEY_IMAGE_MIN_PIXELS, hparams.image_min_pixels);
                         get_u32(KEY_IMAGE_MAX_PIXELS, hparams.image_max_pixels);
-                        hparams.warmup_image_size = hparams.image_size;
+                        hparams.set_default_max_patches();
                     } break;
                 case PROJECTOR_TYPE_PARAKEET:
                     {
