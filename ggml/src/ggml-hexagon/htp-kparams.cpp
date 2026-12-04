@@ -743,6 +743,20 @@ static inline size_t htp_mm_scale_vtcm_bytes(const struct ggml_tensor * src0, en
     }
 }
 
+static inline bool htp_mm_use_fwht(int wtype, const struct ggml_tensor * act) {
+    if (opt_mm_fwht <= 0) {
+        return false;
+    }
+    if (opt_mm_fwht >= 2) {
+        return true;
+    }
+    const struct ggml_tensor * a = (act && act->view_src) ? act->view_src : act;
+    if (htp_is_hadamard(act) || htp_is_hadamard(a)) {
+        return false;
+    }
+    return wtype == GGML_TYPE_Q6_K || wtype == GGML_TYPE_Q8_0 || wtype == GGML_TYPE_F8_E4M3;
+}
+
 static inline bool htp_mm_can_fuse_scale(const struct ggml_tensor * src0, const struct ggml_tensor * scale) {
     return scale != nullptr &&
            scale->type == GGML_TYPE_F32 &&
@@ -771,7 +785,6 @@ static bool htp_kparams_solve_hmx_mm(
     size_t scale_size = 0,
     bool has_norm = false
 ) {
-    GGML_UNUSED(act);
     const bool     bias_is_2d        = bias && (bias->ne[1] > 1);
     const bool     bias_batched      = bias && (bias->ne[2] > 1 || bias->ne[3] > 1);
     const bool     is_tiled          = ggml_hexagon_tensor_will_tile(src0);
@@ -881,7 +894,7 @@ static bool htp_kparams_solve_hmx_mm(
     if (pipeline) {
         flags |= HTP_MM_FLAG_PIPELINE;
     }
-    if (htp_mm_kernel_is_hmx_w8a8(kernel_type) && opt_mm_fwht != 0) {
+    if (htp_mm_kernel_is_hmx_w8a8(kernel_type) && htp_mm_use_fwht(wtype, act)) {
         flags |= HTP_MM_FLAG_FWHT;
     }
     if (use_grouped) {
