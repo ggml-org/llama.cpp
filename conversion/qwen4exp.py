@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+
 from typing import Iterable, cast
 
 import torch
@@ -36,6 +38,17 @@ class Qwen4ExpTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
         "fc_hidden":              "nextn_fc_hidden",
         "hyper_connection_mixer": "nextn_hc_head",
     }
+
+    def get_vocab_base_pre(self, tokenizer) -> str:
+        res = super().get_vocab_base_pre(tokenizer)
+        # Qwen4 hashes like Qwen3.5 but is tiktoken-encoded (ignore_merges): tag it "qwen4" (as upstream), which the
+        # runtime maps to the Qwen3.5 pre-tokenizer with merges ignored
+        tokenizer_json = self.dir_model / "tokenizer.json"
+        if res == "qwen35" and tokenizer_json.is_file():
+            with open(tokenizer_json, encoding="utf-8") as f:
+                if json.load(f).get("model", {}).get("ignore_merges"):
+                    res = "qwen4"
+        return res
 
     def set_vocab(self):
         # Qwen/Qwen4-35B-A3B has no tokenizer.json at the root (tiktoken.model + custom code there); the HF-compatible
