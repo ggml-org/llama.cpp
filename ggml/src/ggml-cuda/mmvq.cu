@@ -628,6 +628,7 @@ static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_d
                 case GGML_TYPE_Q5_K:
                 case GGML_TYPE_Q6_K:
                 case GGML_TYPE_IQ4_NL:
+                case GGML_TYPE_NVFP4:
                     return 2 * generic;
                 default:
                     break;
