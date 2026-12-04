@@ -886,7 +886,7 @@ class DFlashModel(Qwen3Model):
             if n_visits and int(target_layer_ids[-1]) == int(n_visits):
                 extract_layer_ids = [int(i) for i in target_layer_ids]
             else:
-                extract_layer_ids = [i + 1 for i in target_layer_ids]
+                extract_layer_ids = [int(i) + 1 for i in target_layer_ids]
             self.gguf_writer.add_target_layers(extract_layer_ids)
 
         use_sliding_window = self.hparams.get("use_sliding_window", False) or dflash_config.get("use_swa", False)
