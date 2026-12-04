@@ -1193,7 +1193,13 @@ void kernel_mul_mv_f8_e4m3_impl(
 
     constexpr short NW = N_SIMDWIDTH;
     constexpr short NB = 32;
-    constexpr short NF = 16;
+    constexpr short NF = 8;
+
+    threadgroup float * lut = (threadgroup float *) shmem;
+    for (int i = tiisg + sgitg*NW; i < 256; i += NSG*NW) {
+        lut[i] = f8_e4m3_to_fp32((uint8_t) i);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
     const int nb = args.ne00/NB;
 
@@ -1228,7 +1234,7 @@ void kernel_mul_mv_f8_e4m3_impl(
 
             float sumq = 0.f;
             FOR_UNROLL (short i = 0; i < NF; ++i) {
-                sumq += f8_e4m3_to_fp32(xb[i]) * (float) yb[i];
+                sumq += lut[xb[i]] * (float) yb[i];
             }
 
             sumf[row] += sumq;
@@ -1237,13 +1243,13 @@ void kernel_mul_mv_f8_e4m3_impl(
 
     for (int i = nb*NB + sgitg*NW + tiisg; i < args.ne00; i += NW*NSG) {
         for (short row = 0; row < NR0; row++) {
-            sumf[row] += f8_e4m3_to_fp32(ax[row][i]) * (float) y[i];
+            sumf[row] += lut[ax[row][i]] * (float) y[i];
         }
     }
 
     device float * dst_f32 = (device float *) dst + (uint64_t)im*args.ne0*args.ne1 + (uint64_t)r1*args.ne0;
 
-    helper_mv_reduce_and_write<NR0>(dst_f32, sumf, r0, args.ne01, tiisg, sgitg, shmem);
+    helper_mv_reduce_and_write<NR0>(dst_f32, sumf, r0, args.ne01, tiisg, sgitg, shmem + 256*sizeof(float));
 }
 
 template<typename T1, typename args_t>
