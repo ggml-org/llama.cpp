@@ -434,6 +434,7 @@ struct moe_cache_reader {
 #else
         GGML_UNUSED(model);
         GGML_UNUSED(backends);
+        GGML_UNUSED(n_slots);
         LLAMA_LOG_WARN("%s: direct I/O is not supported on this platform, the experts are read through mmap\n", __func__);
 #endif
     }
