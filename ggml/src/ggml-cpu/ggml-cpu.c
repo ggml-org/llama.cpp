@@ -1212,6 +1212,11 @@ static void ggml_compute_forward_mul_mat_one_chunk(
 
     ggml_vec_dot_t const vec_dot      = type_traits_cpu[type].vec_dot;
     enum ggml_type const vec_dot_type = type_traits_cpu[type].vec_dot_type;
+    // stores a BF16 result, rounded once; an F32 result is stored by ggml_deinterleave_f32
+    ggml_from_float_t const from_float_dst = type_traits_cpu[dst->type].from_float;
+    GGML_ASSERT(dst->type == GGML_TYPE_F32 || num_rows_per_vec_dot == 1);
+    // the weight scale of a BF16 result is applied before rounding, an F32 result is scaled by ggml_compute_forward_mul_mat_scale
+    const struct ggml_tensor * scale = dst->type == GGML_TYPE_F32 ? NULL : dst->src[2];
 
     // broadcast factors
     const int64_t r2 = ne12 / ne02;
@@ -1280,8 +1285,19 @@ static void ggml_compute_forward_mul_mat_one_chunk(
                 }
 
                 const int64_t n = MIN(iir0 + blck_0_split, ir0_end_split) - iir0;
-                float * dst0 = dst_col + iir0;
-                ggml_deinterleave_f32(dst0, dst0 + nr0_split, tmp, n, nb1 / nb0, num_rows_per_vec_dot);
+                if (dst->type == GGML_TYPE_F32) {
+                    float * dst0 = dst_col + iir0;
+                    ggml_deinterleave_f32(dst0, dst0 + nr0_split, tmp, n, nb1 / nb0, num_rows_per_vec_dot);
+                } else {
+                    if (scale) {
+                        const char * scale_row = (const char *) scale->data + (i1 % scale->ne[1])*scale->nb[1] +
+                            (i2 % scale->ne[2])*scale->nb[2] + (i3 % scale->ne[3])*scale->nb[3];
+                        for (int64_t k = 0; k < n; ++k) {
+                            tmp[k] *= *(const float *) (scale_row + ((iir0 + k) % scale->ne[0])*scale->nb[0]);
+                        }
+                    }
+                    from_float_dst(tmp, (char *) dst_col + iir0 * nb0, n);
+                }
             }
         }
     }
@@ -1311,7 +1327,8 @@ static void ggml_compute_forward_mul_mat_scale(
         const struct ggml_compute_params * params,
               struct ggml_tensor * dst) {
     const struct ggml_tensor * scale = dst->src[2];
-    if (!scale) {
+    // a BF16 result is scaled before it is rounded, in ggml_compute_forward_mul_mat_one_chunk
+    if (!scale || dst->type != GGML_TYPE_F32) {
         return;
     }
 
@@ -1345,8 +1362,9 @@ void ggml_compute_forward_mul_mat(
     const struct ggml_tensor * src0 = dst->src[0];
     const struct ggml_tensor * src1 = dst->src[1];
 
+    // the FWHT writes F32 only, a BF16 dst takes the general path
     const int32_t hint = ggml_get_op_params_i32(dst, 1);
-    if (hint == GGML_HINT_SRC0_IS_HADAMARD && !params->use_ref) {
+    if (hint == GGML_HINT_SRC0_IS_HADAMARD && !params->use_ref && dst->type == GGML_TYPE_F32) {
         ggml_compute_forward_fwht(params, dst);
         return;
     }
@@ -1379,7 +1397,8 @@ void ggml_compute_forward_mul_mat(
     GGML_ASSERT(nb10 == ggml_type_size(src1->type));
 
     // dst cannot be transposed or permuted
-    GGML_ASSERT(nb0 == sizeof(float));
+    GGML_ASSERT(dst->type == GGML_TYPE_F32 || dst->type == GGML_TYPE_BF16);
+    GGML_ASSERT(nb0 == ggml_type_size(dst->type));
     GGML_ASSERT(nb0 <= nb1);
     GGML_ASSERT(nb1 <= nb2);
     GGML_ASSERT(nb2 <= nb3);
@@ -1551,6 +1570,10 @@ UseGgmlGemm2:;
         if ((nr0 % 2 != 0) || (ne11 % 2 != 0) || ((ir0_end - ir0_start) % 2 != 0) || ((ir1_end - ir1_start) % 2 != 0)) {
             num_rows_per_vec_dot = 1;
         }
+        // the 2-row (mmla) store de-interleaves F32 values, a BF16 dst is stored one row at a time
+        if (dst->type != GGML_TYPE_F32) {
+            num_rows_per_vec_dot = 1;
+        }
         ggml_compute_forward_mul_mat_one_chunk(params, dst, src0->type, num_rows_per_vec_dot, ir0_start, ir0_end, ir1_start, ir1_end);
 
         if (nth >= nchunk0 * nchunk1) {
@@ -1594,6 +1617,21 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
 
     ggml_vec_dot_t const vec_dot      = type_traits_cpu[type].vec_dot;
     enum ggml_type const vec_dot_type = type_traits_cpu[type].vec_dot_type;
+    // stores the result: F32 is copied, BF16 is rounded once
+    ggml_from_float_t const from_float_dst = type_traits_cpu[dst->type].from_float;
+
+    // the weight scale of a BF16 result is applied before rounding (as ggml_compute_forward_mul_mat_id_scale does for F32):
+    // one scale per output channel of this expert, or one for the expert or the tensor
+    const struct ggml_tensor * scale = dst->type == GGML_TYPE_F32 ? NULL : dst->src[3];
+    const char * scale_row = NULL;
+    float        scale_one = 1.0f;
+    if (scale) {
+        if (scale->ne[0] == ne0 && scale->ne[1] == ne02) {
+            scale_row = (const char *) scale->data + cur_a*scale->nb[1];
+        } else {
+            scale_one = *(const float *) ((const char *) scale->data + (ggml_nelements(scale) == ne02 ? cur_a*scale->nb[0] : 0));
+        }
+    }
 
     const int64_t blck_0 = 16;
     const int64_t blck_1 = 16;
@@ -1627,9 +1665,12 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
 
                 for (int64_t ir0 = iir0; ir0 < iir0 + blck_0 && ir0 < ir0_end; ++ir0) {
                     vec_dot(ne00, &tmp[ir0 - iir0], 0, src0_cur + ir0*nb01, 0, src1_col, 0, 1);
+                    if (scale) {
+                        tmp[ir0 - iir0] *= scale_row ? *(const float *) (scale_row + ir0*scale->nb[0]) : scale_one;
+                    }
                 }
 
-                memcpy(&dst_col[iir0], tmp, (MIN(iir0 + blck_0, ir0_end) - iir0)*sizeof(float));
+                from_float_dst(tmp, (char *) dst_col + iir0*nb0, MIN(iir0 + blck_0, ir0_end) - iir0);
             }
         }
     }
@@ -1649,7 +1690,8 @@ static void ggml_compute_forward_mul_mat_id_scale(
         const struct ggml_compute_params * params,
               struct ggml_tensor * dst) {
     const struct ggml_tensor * scale = dst->src[3];
-    if (!scale) {
+    // a BF16 result is scaled before it is rounded, in ggml_compute_forward_mul_mat_id_one_chunk
+    if (!scale || dst->type != GGML_TYPE_F32) {
         return;
     }
 
@@ -1718,7 +1760,8 @@ static void ggml_compute_forward_mul_mat_id(
     GGML_ASSERT(nb10 == ggml_type_size(src1->type));
 
     // dst cannot be transposed or permuted
-    GGML_ASSERT(nb0 == sizeof(float));
+    GGML_ASSERT(dst->type == GGML_TYPE_F32 || dst->type == GGML_TYPE_BF16);
+    GGML_ASSERT(nb0 == ggml_type_size(dst->type));
     GGML_ASSERT(nb0 <= nb1);
     GGML_ASSERT(nb1 <= nb2);
     GGML_ASSERT(nb2 <= nb3);
@@ -1801,7 +1844,7 @@ static void ggml_compute_forward_mul_mat_id(
                 assert(i02 == -1 || (i02 >= 0 && i02 < n_as));
 
                 if (i02 == -1) {
-                    memset((char *) dst->data + id*nb1 + iid1*nb2, 0, ne0*sizeof(float));
+                    memset((char *) dst->data + id*nb1 + iid1*nb2, 0, ne0*nb0);
                     continue;
                 }
 

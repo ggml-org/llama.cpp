@@ -999,6 +999,8 @@ struct ggml_context {
 
     struct ggml_object * objects_begin;
     struct ggml_object * objects_end;
+
+    enum ggml_type compute_type;
 };
 
 //
@@ -1671,6 +1673,7 @@ struct ggml_context * ggml_init(struct ggml_init_params params) {
         /*.n_objects          =*/ 0,
         /*.objects_begin      =*/ NULL,
         /*.objects_end        =*/ NULL,
+        /*.compute_type       =*/ GGML_TYPE_F32,
     };
 
     GGML_ASSERT(ctx->mem_buffer != NULL);
@@ -1733,6 +1736,29 @@ size_t ggml_get_max_tensor_size(const struct ggml_context * ctx) {
     }
 
     return max_size;
+}
+
+void ggml_set_compute_type(struct ggml_context * ctx, enum ggml_type type) {
+    GGML_ASSERT(type == GGML_TYPE_F32 || type == GGML_TYPE_BF16);
+    ctx->compute_type = type;
+}
+
+enum ggml_type ggml_get_compute_type(const struct ggml_context * ctx) {
+    return ctx->compute_type;
+}
+
+void ggml_set_type(struct ggml_tensor * tensor, enum ggml_type type) {
+    GGML_ASSERT(tensor->op == GGML_OP_MUL_MAT || tensor->op == GGML_OP_MUL_MAT_ID);
+    GGML_ASSERT(type == GGML_TYPE_F32 || type == GGML_TYPE_BF16);
+    GGML_ASSERT(tensor->data == NULL && tensor->buffer == NULL && tensor->view_src == NULL);
+
+    // the result is contiguous, so its strides follow from the new type
+    tensor->type  = type;
+    tensor->nb[0] = ggml_type_size(type);
+    tensor->nb[1] = tensor->nb[0]*(tensor->ne[0]/ggml_blck_size(type));
+    for (int i = 2; i < GGML_MAX_DIMS; i++) {
+        tensor->nb[i] = tensor->nb[i - 1]*tensor->ne[i - 1];
+    }
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -3429,7 +3455,7 @@ struct ggml_tensor * ggml_mul_mat_ext(
     GGML_ASSERT(scale_b == NULL || scale_b->type == GGML_TYPE_F32);
 
     const int64_t ne[4] = { a->ne[1], b->ne[1], b->ne[2], b->ne[3] };
-    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne);
+    struct ggml_tensor * result = ggml_new_tensor(ctx, ctx->compute_type, 4, ne);
 
     result->op     = GGML_OP_MUL_MAT;
     result->src[0] = a;
@@ -3514,7 +3540,7 @@ struct ggml_tensor * ggml_mul_mat_id_ext(
     GGML_ASSERT(ids->ne[0] % b->ne[1] == 0); // can broadcast
 
     const int64_t ne[4] = { as->ne[1], ids->ne[0], b->ne[2], 1 };
-    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne);
+    struct ggml_tensor * result = ggml_new_tensor(ctx, ctx->compute_type, 4, ne);
 
     result->op     = GGML_OP_MUL_MAT_ID;
     result->src[0] = as;
