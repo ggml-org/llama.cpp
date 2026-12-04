@@ -673,6 +673,51 @@ void ggml_cuda_op_silu_back(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
     }
 }
 
+/* sigmoid_back */
+
+static __device__ __forceinline__ float op_sigmoid_back(float grad, float x) {
+    const float s = 1.0f / (1.0f + expf(-x));
+    return grad * s * (1.0f - s);
+}
+
+template <class T>
+static __global__ void sigmoid_back_kernel(const T * grad, const T * x, T * dst, const int k) {
+    const int i = blockDim.x*blockIdx.x + threadIdx.x;
+
+    if (i >= k) {
+        return;
+    }
+
+    dst[i] = (T)op_sigmoid_back((float)grad[i], (float)x[i]);
+}
+
+template <class T>
+static void sigmoid_back_cuda(const T * grad, const T * x, T * dst, const int k, cudaStream_t stream) {
+    const int num_blocks = (k + CUDA_SIGMOID_BACK_BLOCK_SIZE - 1) / CUDA_SIGMOID_BACK_BLOCK_SIZE;
+    sigmoid_back_kernel<<<num_blocks, CUDA_SIGMOID_BACK_BLOCK_SIZE, 0, stream>>>(grad, x, dst, k);
+}
+
+void ggml_cuda_op_sigmoid_back(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * src0 = dst->src[0]; // grads of forward pass output
+    const ggml_tensor * src1 = dst->src[1]; // input from forward pass
+
+    cudaStream_t stream = ctx.stream();
+
+    GGML_ASSERT(ggml_is_contiguous(src0));
+    GGML_ASSERT(ggml_is_contiguous(src1));
+    GGML_ASSERT(ggml_is_contiguous(dst));
+    GGML_ASSERT(ggml_are_same_shape(src0, src1));
+
+    GGML_ASSERT(src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16);
+    GGML_ASSERT(src0->type == src1->type && src0->type == dst->type);
+
+    if (src0->type == GGML_TYPE_F16) {
+        sigmoid_back_cuda((const half *) src0->data, (const half *) src1->data, (half *) dst->data, ggml_nelements(src0), stream);
+    } else {
+        sigmoid_back_cuda((const float *) src0->data, (const float *) src1->data, (float *) dst->data, ggml_nelements(src0), stream);
+    }
+}
+
 /* leaky relu */
 
 static __device__ __forceinline__ float op_leaky_relu(float x, const float negative_slope) {
