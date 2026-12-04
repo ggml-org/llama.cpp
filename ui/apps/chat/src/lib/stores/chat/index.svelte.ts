@@ -174,15 +174,25 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 
 		return message;
 	}
-	async addSystemPrompt(draft?: { message: string; files: ChatUploadedFile[] }): Promise<void> {
+	/**
+	 * Adds the conversation's system message, creating it under the first message when
+	 * there is none, and returns its id. markForEdit (the default) marks the row so the
+	 * chat form's save opens it for editing; the edit_system_prompt tool writes without
+	 * the mark, so the prompt shows as the chip in the chat form instead of a row the
+	 * user did not open.
+	 */
+	async addSystemPrompt(options?: {
+		draft?: { message: string; files: ChatUploadedFile[] };
+		markForEdit?: boolean;
+	}): Promise<string | null> {
 		let activeConv = conversationsStore.activeConversation;
 
 		if (!activeConv) {
-			await conversationsStore.createConversation(undefined, draft);
+			await conversationsStore.createConversation(undefined, options?.draft);
 			activeConv = conversationsStore.activeConversation;
 		}
 
-		if (!activeConv) return;
+		if (!activeConv) return null;
 
 		try {
 			const allMessages = await conversationsStore.getConversationMessages(activeConv.id);
@@ -195,12 +205,12 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 			);
 
 			if (existingSystemMessage) {
-				this.pendingEditMessageId = existingSystemMessage.id;
+				if (options?.markForEdit !== false) this.pendingEditMessageId = existingSystemMessage.id;
 
 				if (!conversationsStore.activeMessages.some((m) => m.id === existingSystemMessage.id))
 					conversationsStore.activeMessages.unshift(existingSystemMessage);
 
-				return;
+				return existingSystemMessage.id;
 			}
 
 			const am = conversationsStore.activeMessages;
@@ -237,11 +247,17 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 			}
 
 			conversationsStore.activeMessages.unshift(systemMessage);
-			this.pendingEditMessageId = systemMessage.id;
+
+			if (options?.markForEdit !== false) this.pendingEditMessageId = systemMessage.id;
+
 			conversationsStore.updateConversationTimestamp();
+
+			return systemMessage.id;
 		} catch (error) {
 			console.error('Failed to add system prompt:', error);
 		}
+
+		return null;
 	}
 	cancelPreEncode(): void {
 		if (this.preEncodeAbortController) {
@@ -768,6 +784,29 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 		const id = this.pendingEditMessageId;
 
 		this.pendingEditMessageId = null;
+
+		if (!id) return;
+
+		await DatabaseService.updateMessage(id, { content });
+
+		const index = conversationsStore.findMessageIndex(id);
+
+		if (index !== -1) conversationsStore.updateMessageAtIndex(index, { content });
+	}
+
+	/**
+	 * Saves a system prompt written by the edit_system_prompt tool, without the edit mark
+	 * the chat form's saves go through: the tool's prompt shows as the chip in the chat
+	 * form, not as a message row opened for editing that the user did not touch.
+	 */
+	async setSystemPrompt(content: string): Promise<void> {
+		if (!conversationsStore.activeConversation) {
+			this.pendingSystemMessage = content;
+
+			return;
+		}
+
+		const id = await this.addSystemPrompt({ markForEdit: false });
 
 		if (!id) return;
 

@@ -95,14 +95,15 @@ async function requireActiveConversation(conversationId: string): Promise<void> 
 
 /**
  * The writes go through chatStore because it owns the tree surgery around the
- * system message. It is imported lazily: the chat store, in turn, imports the
- * agentic store that dispatches this tool, and a static import would close the
- * cycle.
+ * system message, and setSystemPrompt because the tool's prompt shows as the
+ * chip in the chat form, not as a row opened for editing. chatStore is imported
+ * lazily: the chat store, in turn, imports the agentic store that dispatches
+ * this tool, and a static import would close the cycle.
  */
 async function writeSystemPrompt(content: string): Promise<void> {
 	const { chatStore } = await import('#lib/stores/chat/index.svelte.ts');
 
-	await chatStore.saveSystemPrompt(content);
+	await chatStore.setSystemPrompt(content);
 }
 
 async function removeSystemPrompt(): Promise<void> {
