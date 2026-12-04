@@ -122,56 +122,42 @@ struct llm_fused_op_probe {
     llm_fused_op op;
     const char * name;
     uint32_t n_tokens_per_seq;
-    uint32_t n_seqs_max; // 0 for all sequences
 };
 
 static const llm_fused_op_probe llm_fused_op_flash_attn_probe = {
     /*.op               =*/ LLM_FUSED_OP_FLASH_ATTN,
     /*.name             =*/ "Flash Attention",
     /*.n_tokens_per_seq =*/ 1,
-    /*.n_seqs_max       =*/ 0,
 };
 
 static const llm_fused_op_probe llm_fused_op_flash_attn_kv_rows_probe = {
     /*.op               =*/ LLM_FUSED_OP_FLASH_ATTN_KV_ROWS,
     /*.name             =*/ "Flash Attention over K/V rows",
     /*.n_tokens_per_seq =*/ 1,
-    /*.n_seqs_max       =*/ 0,
-};
-
-static const llm_fused_op_probe llm_fused_op_flash_attn_sel_rows_probe = {
-    /*.op               =*/ LLM_FUSED_OP_FLASH_ATTN_KV_ROWS,
-    /*.name             =*/ "Flash Attention over selected K/V rows",
-    /*.n_tokens_per_seq =*/ 1,
-    /*.n_seqs_max       =*/ 1, // the rows are used for small ubatches only
 };
 
 static const llm_fused_op_probe llm_fused_op_dsv4_hc_pre_probe = {
     /*.op               =*/ LLM_FUSED_OP_DSV4_HC_PRE,
     /*.name             =*/ "fused DeepSeek V4 HC pre",
     /*.n_tokens_per_seq =*/ 1,
-    /*.n_seqs_max       =*/ 0,
 };
 
 static const llm_fused_op_probe llm_fused_op_dsv4_hc_comb_probe = {
     /*.op               =*/ LLM_FUSED_OP_DSV4_HC_COMB,
     /*.name             =*/ "fused DeepSeek V4 HC comb",
     /*.n_tokens_per_seq =*/ 1,
-    /*.n_seqs_max       =*/ 0,
 };
 
 static const llm_fused_op_probe llm_fused_op_dsv4_hc_post_probe = {
     /*.op               =*/ LLM_FUSED_OP_DSV4_HC_POST,
     /*.name             =*/ "fused DeepSeek V4 HC post",
     /*.n_tokens_per_seq =*/ 1,
-    /*.n_seqs_max       =*/ 0,
 };
 
 static const llm_fused_op_probe llm_fused_op_top_k_mask_probe = {
     /*.op               =*/ LLM_FUSED_OP_TOP_K_MASK,
     /*.name             =*/ "fused top-k mask",
     /*.n_tokens_per_seq =*/ 1,
-    /*.n_seqs_max       =*/ 0,
 };
 
 llama_context::llama_context(
@@ -380,17 +366,6 @@ llama_context::llama_context(
         } else {
             LLAMA_LOG_INFO("%s: LLAMA_KV_ROWS_DISABLE set, disabling kv_rows\n", __func__);
             cparams.auto_fkvr = false;
-        }
-    }
-
-    // only the k-pool indexer models attend to the selected cells as K/V rows, with one K/V stream, resolved after flash attention
-    {
-        cparams.fused_sel_rows = false;
-        cparams.auto_fsr       = hparams.indexer_kpool > 0 && (cparams.kv_unified || cparams.n_seq_max == 1);
-
-        if (cparams.auto_fsr && getenv("LLAMA_SEL_ROWS_DISABLE")) {
-            LLAMA_LOG_INFO("%s: LLAMA_SEL_ROWS_DISABLE set, disabling sel_rows\n", __func__);
-            cparams.auto_fsr = false;
         }
     }
 
@@ -673,10 +648,9 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
             return;
         }
 
-        const uint32_t n_seqs_probe   = probe.n_seqs_max > 0 ? std::min(n_seqs, probe.n_seqs_max) : n_seqs;
-        const uint32_t n_tokens_probe = probe.n_tokens_per_seq*n_seqs_probe;
+        const uint32_t n_tokens_probe = probe.n_tokens_per_seq*n_seqs;
 
-        auto * gf = graph_reserve(n_tokens_probe, n_seqs_probe, n_tokens_probe, mctx, true);
+        auto * gf = graph_reserve(n_tokens_probe, n_seqs, n_tokens_probe, mctx, true);
         if (!gf) {
             throw std::runtime_error(std::string("failed to reserve graph for ") + probe.name + " check");
         }
@@ -727,13 +701,6 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
         cparams.fused_kv_rows = cparams.flash_attn;
         resolve(llm_fused_op_flash_attn_kv_rows_probe, cparams.fused_kv_rows);
         cparams.auto_fkvr = false;
-    }
-
-    // the fallback attends to the whole cache with the selection as mask
-    if (cparams.auto_fsr) {
-        cparams.fused_sel_rows = cparams.flash_attn;
-        resolve(llm_fused_op_flash_attn_sel_rows_probe, cparams.fused_sel_rows);
-        cparams.auto_fsr = false;
     }
 
     if (cparams.auto_fhc) {
