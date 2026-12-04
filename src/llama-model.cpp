@@ -3213,7 +3213,11 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                 const bool mtp_on_hybrid_qwen =
                     params.ctx_type == LLAMA_CONTEXT_TYPE_MTP &&
                     (arch == LLM_ARCH_QWEN3NEXT || arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE ||
-                     arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_BAILINGMOE3);
+                     arch == LLM_ARCH_BAILINGMOE3);
+                // Not qwen4exp (as upstream): its graph_mtp reads the hybrid-idx memory (build_inp_mem_hybrid, the
+                // indexer's kpool), and the hybrid setup below already gives its MTP context the nextn block alone (no
+                // recurrent layer). With qwen4exp in this list the MTP context got a plain KV cache and graph_mtp
+                // crashed at load in build_rs_inp_impl -> llama_memory_recurrent_context::get_n_rs (null).
 
                 const bool mtp_on_hybrid_nemotron =
                     params.ctx_type == LLAMA_CONTEXT_TYPE_MTP && arch == LLM_ARCH_NEMOTRON_H_MOE;
