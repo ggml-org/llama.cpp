@@ -11,7 +11,9 @@
 #include <string.h>
 
 #define MAX(a, b) ((a) > (b) ? (a) : (b))
-#define MAX_FREE_BLOCKS 256
+// speculative workloads with alternating graph sizes (MTP verify/draft, ngram, large pp batches)
+// can fragment a chunk into many non-adjacent free blocks; 256 overflowed the list and asserted
+#define MAX_FREE_BLOCKS 8192
 
 //#define GGML_ALLOCATOR_DEBUG
 
