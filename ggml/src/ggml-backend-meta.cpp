@@ -2076,22 +2076,21 @@ static ggml_backend_buffer_t ggml_backend_meta_buffer_type_alloc_buffer_n(ggml_b
         ggml_context * ctx = meta_buf_ctx->stc_static.ctxs[i].get();
         ggml_backend_buffer_type_t simple_buft = ggml_backend_meta_buft_simple_buft(buft, i);
 
-        // If a ggml_context only has zero-sized tensors, ggml_backend_alloc_ctx_tensors_from_buft returns NULL.
-        // For those edge cases, allocate a dummy buffer instead.
-        bool any_nonzero_slice = false;
+        // Some backends add row padding even to empty quantized slices.
+        std::vector<ggml_tensor *> to_alloc;
+        std::vector<ggml_tensor *> empty;
+        to_alloc.reserve(n_tensors);
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
-            if (ggml_nelements(t) != 0) {
-                any_nonzero_slice = true;
-                break;
+            if (ggml_is_empty(t->view_src ? t->view_src : t)) {
+                empty.push_back(t);
+            } else {
+                to_alloc.push_back(t);
             }
         }
-        if (any_nonzero_slice) {
-            meta_buf_ctx->bufs[i].reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx, simple_buft));
-        } else {
+        if (to_alloc.empty()) {
             meta_buf_ctx->bufs[i].reset(ggml_backend_buft_alloc_buffer(simple_buft, 0));
-            for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
-                t->buffer = meta_buf_ctx->bufs[i].get();
-            }
+        } else {
+            meta_buf_ctx->bufs[i].reset(ggml_backend_buft_alloc_buffer_n(simple_buft, to_alloc.data(), (int) to_alloc.size()));
         }
         if (!meta_buf_ctx->bufs[i]) {
             for (int j = 0; j < n_tensors; ++j) {
@@ -2099,6 +2098,9 @@ static ggml_backend_buffer_t ggml_backend_meta_buffer_type_alloc_buffer_n(ggml_b
                 tensors[j]->data = nullptr;
             }
             return nullptr;
+        }
+        for (ggml_tensor * t : empty) {
+            t->buffer = meta_buf_ctx->bufs[i].get();
         }
         meta_buf->size = std::max(meta_buf->size, ggml_backend_buffer_get_size(meta_buf_ctx->bufs[i].get()));
     }

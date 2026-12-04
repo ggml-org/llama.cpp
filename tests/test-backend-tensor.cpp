@@ -831,6 +831,49 @@ static bool test_meta_single_expert_device(ggml_backend_dev_t cpu, bool no_alloc
     return ggml_backend_supports_op(backend.get(), ggml_mul_mat_id(ctx.get(), bank, a, ids));
 }
 
+static bool test_meta_empty_shard_padding(ggml_backend_dev_t cpu) {
+    static ggml_backend_device padded = *cpu;
+    static ggml_backend_buffer_type padded_buft = *ggml_backend_cpu_buffer_type();
+    padded_buft.iface.get_alloc_size = [](ggml_backend_buffer_type_t, const ggml_tensor * t) {
+        const int64_t remainder = t->ne[0] % 512;
+        return ggml_nbytes(t) + (ggml_is_quantized(t->type) && remainder ? ggml_row_size(t->type, 512 - remainder) : 0);
+    };
+    padded.iface.get_buffer_type = [](ggml_backend_dev_t) { return &padded_buft; };
+    ggml_backend_dev_t devices[] = { cpu, cpu, &padded };
+    auto split = [](const ggml_tensor * t, void *) -> ggml_backend_meta_split_state {
+        if (t->type == GGML_TYPE_Q4_0) {
+            return { GGML_BACKEND_SPLIT_AXIS_1, { 3, 3, 0 }, { 1 }, 1 };
+        }
+        return { GGML_BACKEND_SPLIT_AXIS_MIRRORED, { 0 }, { 1 }, 1 };
+    };
+    auto * buft = ggml_backend_dev_buffer_type(ggml_backend_meta_device(devices, 3, split, nullptr));
+    for (bool with_scalar : { true, false }) {
+        ggml_context_ptr ctx(ggml_init({ 3*ggml_tensor_overhead(), nullptr, true }));
+        auto * bank = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_Q4_0, 96, 6, 2);
+        size_t sizes[3] = {};
+        if (!ggml_backend_meta_buft_add_alloc_sizes(buft, bank, sizes)) {
+            return false;
+        }
+        ggml_view_3d(ctx.get(), bank, 96, 6, 1, bank->nb[1], bank->nb[2], 0);
+        if (with_scalar) {
+            auto * scalar = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 1);
+            if (!ggml_backend_meta_buft_add_alloc_sizes(buft, scalar, sizes)) {
+                return false;
+            }
+        }
+        ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft));
+        if (!buffer) {
+            return false;
+        }
+        const size_t actual = ggml_backend_meta_buffer_get_shard_size(buffer.get(), 2);
+        if (sizes[2] != actual) {
+            fprintf(stderr, "empty shard: planned %zu bytes, allocated %zu\n", sizes[2], actual);
+            return false;
+        }
+    }
+    return true;
+}
+
 static ggml_backend_meta_split_state dot_split(const ggml_tensor *, void *) {
     return { GGML_BACKEND_SPLIT_AXIS_0, { 2, 2 }, { 1 }, 1 };
 }
@@ -918,6 +961,9 @@ int main() {
         const bool reduce = test_meta_terminal_reduce(cpu);
         printf("META TERMINAL REDUCE %s\n", reduce ? "PASSED" : "FAILED");
         meta_ok &= reduce;
+        const bool padding = test_meta_empty_shard_padding(cpu);
+        printf("META EMPTY SHARD PADDING %s\n", padding ? "PASSED" : "FAILED");
+        meta_ok &= padding;
     }
     return n_ok == n_devs && mock_ok && meta_ok ? 0 : 1;
 }
