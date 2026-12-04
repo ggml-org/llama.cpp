@@ -76,11 +76,13 @@ export { extractRootDomain, sanitizeExternalUrl, canonicalizeServerUrl } from '.
 
 // Model list helpers
 export {
+	badgedDraftSidecars,
 	filterModelOptions,
 	groupModelOptions,
 	modelItemGroups,
 	optionsByRepo,
 	pickQuickModels,
+	quantOf,
 	windowLocalGroups,
 	type GroupedModelOptions,
 	type ModelItem,

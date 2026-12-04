@@ -1,11 +1,22 @@
 import { ModelModality } from '#lib/enums/index.ts';
-import type { ModelOption } from '#lib/types/models.js';
-import { repoOf } from '#lib/utils/model-names.ts';
+import type { ModelOption, ModelSidecarBadge } from '#lib/types/models.js';
+import { nameOf, repoOf } from '#lib/utils/model-names.ts';
+import { isAuxSidecar } from '#lib/utils/sidecars.ts';
 
 /** Model list helpers: search, grouping and windowing of the selector rows. */
 
 export interface ModelItem {
 	option: ModelOption;
+}
+
+/** The label a file's row wears: its quant, or the repo's name when its id carries none. */
+export function quantOf(option: ModelOption): string {
+	return option.parsedId?.quantization ?? nameOf(repoOf(option.model));
+}
+
+/** The draft sidecars worth badging on a row, the auxiliary ones left out. */
+export function badgedDraftSidecars(option: ModelOption): ModelSidecarBadge[] {
+	return option.draftSidecars?.filter((badge) => !isAuxSidecar(badge.kind)) ?? [];
 }
 
 /** One model of the selector's list, with every file of it the section lists. */

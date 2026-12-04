@@ -31,6 +31,7 @@
 		repoOf,
 		windowLocalGroups
 	} from '#lib/utils/index.ts';
+	import { SvelteSet } from 'svelte/reactivity';
 
 	interface Props {
 		groups: GroupedModelOptions;
@@ -113,6 +114,26 @@
 	let hasDictationParent = $derived(
 		loadedForChat.some((group) => group.items.some((item) => item.option.model === currentModel))
 	);
+	// a model's files stay folded under its line until it is opened: the models opened, by the key
+	// of their group
+	const opened = new SvelteSet<string>();
+
+	function toggleFolded(key: string): void {
+		if (opened.has(key)) opened.delete(key);
+		else opened.add(key);
+	}
+
+	/** The file a folded line wears, and a click on it picks: the conversation's, else one that is up, else the first. */
+	function badgeFileOf(group: ModelItemGroup): ModelOption | null {
+		const files = filesOf(group);
+
+		return (
+			files.find((file) => file.model === currentModel) ??
+			files.find((file) => modelsStore.isModelRunning(file.model)) ??
+			files[0] ??
+			null
+		);
+	}
 	// a large catalog mounts a window at a time: the sentinel at the end of the list
 	// grows the window when it scrolls into view
 	let visibleCount = $state(MODEL_ROW_WINDOW);
@@ -257,19 +278,32 @@
 	onPick?: (item: ModelItem) => void
 )}
 	{@const files = filesOf(group)}
+	{@const expanded = opened.has(group.key)}
 
 	{#if files.length > 1}
-		<!-- a model that comes in several files is one line naming it, with the files under it; one
-		     file needs no such pair, its own row says the name and the quant alike -->
+		<!-- a model that comes in several files is one line naming it, with the files folded under
+		     it; one file needs no such pair, its own row says the name and the quant alike -->
 		<ModelsSelectorModelRow
+			badgeFile={badgeFileOf(group)}
 			baseOrgAvatar={dress.baseOrgAvatar}
+			{expanded}
 			hideOrgName={dress.hideOrgName}
 			isFav={modelsStore.isFavorite(group.base.option.model)}
 			models={files}
+			onSelect={() => {
+				const file = badgeFileOf(group) ?? group.base.option;
+				const item = group.items.find((entry) => entry.option.id === file.id) ?? group.base;
+
+				if (onPick) onPick(item);
+				else onSelect(item.option.id);
+			}}
+			onToggle={() => toggleFolded(group.key)}
 			option={group.base.option}
 		/>
 
-		{@render quantRows(group, dress, onPick)}
+		{#if expanded}
+			{@render quantRows(group, dress, onPick)}
+		{/if}
 	{:else}
 		{@render fileRow(group.base, dressOf(group.base, true), onPick)}
 	{/if}

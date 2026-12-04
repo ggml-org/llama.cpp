@@ -30,8 +30,12 @@
 	} from '#lib/stores/index.ts';
 	import type { MenuAction } from '#lib/types/index.ts';
 	import type { ModelOption } from '#lib/types/models.js';
-	import { isAuxSidecar, modelLoadFraction, modelLoadProgressText } from '#lib/utils/index.ts';
-	import { nameOf, repoOf } from '#lib/utils/model-names.ts';
+	import {
+		badgedDraftSidecars,
+		modelLoadFraction,
+		modelLoadProgressText,
+		quantOf
+	} from '#lib/utils/index.ts';
 
 	interface Props {
 		option: ModelOption;
@@ -74,10 +78,8 @@
 	// the row's tooltip carries the file's full raw name, since the row itself shows only its quant,
 	// and the load's progress while one is running
 	let rowTitle = $derived(loadTitle ? `${loadTitle} · ${option.model}` : option.model);
-	let quant = $derived(option.parsedId?.quantization ?? nameOf(repoOf(option.model)));
-	let draftBadges = $derived(
-		option.draftSidecars?.filter((badge) => !isAuxSidecar(badge.kind)) ?? []
-	);
+	let quant = $derived(quantOf(option));
+	let draftBadges = $derived(badgedDraftSidecars(option));
 	let showCapabilities = $derived(
 		settingsStore.config[SETTINGS_KEYS.SHOW_MODEL_CAPABILITIES_IN_SELECTOR] ?? false
 	);
