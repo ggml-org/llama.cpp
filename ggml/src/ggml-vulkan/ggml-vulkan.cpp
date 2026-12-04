@@ -17659,6 +17659,9 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
         case GGML_OP_MUL_MAT:
         case GGML_OP_MUL_MAT_ID:
             {
+                if (op->type != GGML_TYPE_F32) { // the shaders write an F32 result
+                    return false;
+                }
                 ggml_type src0_type = op->src[0]->type;
                 // matmul paths bind these at their raw offset
                 for (const ggml_tensor * t : std::initializer_list<const ggml_tensor *>{op->src[0], op->src[1], ggml_get_src_scale(op, 0)}) {
