@@ -1067,9 +1067,17 @@ static __global__ void mul_mat_q(
     constexpr bool native_fp4_available = false;
 #endif // BLACKWELL_MMA_AVAILABLE
 
-    // Skip unused template specializations for faster compilation (the host only uses 4-bit src1 with native FP4):
+#if __CUDA_ARCH__ == GGML_CUDA_CC_GB10
+    constexpr bool jiwz_available = true;
+#else
+    constexpr bool jiwz_available = false;
+#endif // __CUDA_ARCH__ == GGML_CUDA_CC_GB10
+
+    // Skip unused template specializations for faster compilation (the host only uses 4-bit src1 with native FP4
+    // and the JIWZ order on GB10):
     if (ggml_cuda_mmq_get_config(type, J, fallback, prec_src1).type == GGML_TYPE_COUNT ||
-            (has_fusion && (!fusion_available || (prec_src1 == GGML_PREC_Q4 && !native_fp4_available)))) {
+            (has_fusion && (!fusion_available || (prec_src1 == GGML_PREC_Q4 && !native_fp4_available))) ||
+            (iter_order == mmq_iter_order::JIWZ && !jiwz_available)) {
         NO_DEVICE_CODE;
         return;
     }
@@ -1576,8 +1584,10 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
 
     // If a block works on several tiles, the column tiles go outermost.
     // Then the blocks that work on the same rows of x run at the same time and share x in L2.
-    // Only the widest tiles get this kernel variant, to limit the compile time.
-    const mmq_iter_order iter_order = (J == 128 && GGML_CUDA_CC_IS_NVIDIA(cc) && args.ids_dst == nullptr && ntiles_dst > nblocks_stream_k) ? mmq_iter_order::JIWZ : mmq_iter_order::IWZJ;
+    // This only helped on GB10. Only the widest tiles get this kernel variant, to limit the compile time.
+    const bool use_jiwz = J == 128 && GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) == GGML_CUDA_CC_GB10 &&
+        args.ids_dst == nullptr && ntiles_dst > nblocks_stream_k;
+    const mmq_iter_order iter_order = use_jiwz ? mmq_iter_order::JIWZ : mmq_iter_order::IWZJ;
     const uint3 ntizw_fd = (iter_order == mmq_iter_order::JIWZ) ? init_fastdiv_values(nti*ntzw) : make_uint3(0, 0, 0);
 
     const bool fixup_needed = ntiles_dst % block_nums_stream_k.x != 0;
