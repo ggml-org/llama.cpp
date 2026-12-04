@@ -1403,7 +1403,8 @@ static bool ggml_backend_meta_device_supports_op(ggml_backend_dev_t dev, const g
     const auto * ctx = static_cast<const ggml_backend_meta_device_context *>(dev->context);
     ggml_backend_meta_split_state split;
     if (op->op != GGML_OP_MUL_MAT_ID || !op->src[0] || !ggml_backend_meta_static_layout(ctx, op->src[0], split) ||
-            (split.axis != GGML_BACKEND_SPLIT_AXIS_0 && split.axis != GGML_BACKEND_SPLIT_AXIS_1)) {
+            (split.axis != GGML_BACKEND_SPLIT_AXIS_0 && split.axis != GGML_BACKEND_SPLIT_AXIS_1 &&
+             split.axis != GGML_BACKEND_SPLIT_AXIS_NONE)) {
         return std::all_of(ctx->simple_devs.begin(), ctx->simple_devs.end(),
             [op](ggml_backend_dev_t child) { return ggml_backend_dev_supports_op(child, op); });
     }
@@ -1414,7 +1415,7 @@ static bool ggml_backend_meta_device_supports_op(ggml_backend_dev_t dev, const g
         ggml_tensor local = *op;
         ggml_tensor src[GGML_MAX_SRC];
         ggml_backend_meta_slice_layout(op->src[0], split, n, rank, src[0].ne, src[0].nb);
-        if (src[0].ne[split.axis] == 0) {
+        if (split.axis == GGML_BACKEND_SPLIT_AXIS_NONE ? split.ne[rank] == 0 : src[0].ne[split.axis] == 0) {
             continue;
         }
         active = true;

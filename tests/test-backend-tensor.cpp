@@ -804,6 +804,33 @@ static bool test_meta_experts(ggml_backend_dev_t cpu, bool & fused, bool no_allo
     return memcmp(actual.data(), data.data(), data.size()) == 0;
 }
 
+static bool test_meta_single_expert_device(ggml_backend_dev_t cpu, bool no_alloc) {
+    static ggml_backend_device inactive = *cpu;
+    inactive.iface.supports_op = [](ggml_backend_dev_t, const ggml_tensor * op) {
+        return op->op != GGML_OP_MUL_MAT_ID;
+    };
+    auto split = [](const ggml_tensor * t, void *) -> ggml_backend_meta_split_state {
+        return { GGML_BACKEND_SPLIT_AXIS_0, { t->ne[0], 0 }, { 1 }, 1 };
+    };
+    ggml_backend_dev_t devices[] = { cpu, &inactive };
+    ggml_backend_ptr backend(ggml_backend_dev_init(ggml_backend_meta_device(devices, 2, split, nullptr), nullptr));
+    auto * buft = ggml_backend_get_default_buffer_type(backend.get());
+    ggml_context_ptr ctx(ggml_init({ 4*ggml_tensor_overhead(), nullptr, true }));
+    auto * bank = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_Q4_0, 96, 6, 2);
+    ggml_backend_buffer_ptr buffer(no_alloc ? ggml_backend_buft_alloc_buffer(buft, 0) :
+        ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft));
+    if (!buffer) {
+        return false;
+    }
+    ggml_backend_buffer_set_usage(buffer.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    if (no_alloc) {
+        bank->buffer = buffer.get();
+    }
+    auto * a = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, 96, 1, 1);
+    auto * ids = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, 1, 1);
+    return ggml_backend_supports_op(backend.get(), ggml_mul_mat_id(ctx.get(), bank, a, ids));
+}
+
 static ggml_backend_meta_split_state dot_split(const ggml_tensor *, void *) {
     return { GGML_BACKEND_SPLIT_AXIS_0, { 2, 2 }, { 1 }, 1 };
 }
@@ -882,6 +909,11 @@ int main() {
                 printf("META EXPERTS fused=%d no_alloc=%d %s\n", f, no_alloc, ok ? "PASSED" : "FAILED");
                 meta_ok &= ok;
             }
+        }
+        for (bool no_alloc : { false, true }) {
+            const bool ok = test_meta_single_expert_device(cpu, no_alloc);
+            printf("META SINGLE EXPERT DEVICE no_alloc=%d %s\n", no_alloc, ok ? "PASSED" : "FAILED");
+            meta_ok &= ok;
         }
         const bool reduce = test_meta_terminal_reduce(cpu);
         printf("META TERMINAL REDUCE %s\n", reduce ? "PASSED" : "FAILED");
