@@ -959,10 +959,10 @@ class tensor_traits_common : public tensor_traits_base {
                     const int64_t DV      = op->src[2]->ne[0];  // DV
 
                     // Tiled flash attention scratch (tile sizes defined in common.h)
-                    // Per-thread: Q_q + KQ + mask + VKQ32 + V32 + K_f32 + padding
+                    // Per-thread: Q_q + KQ + mask + VKQ32 + V32 + K_f32 + k_tmp + padding
                     size_t prefill = sizeof(float) *
                                      (GGML_FA_TILE_Q * DK + 2 * GGML_FA_TILE_Q * GGML_FA_TILE_KV + GGML_FA_TILE_Q * DV +
-                                      GGML_FA_TILE_KV * DV + GGML_FA_TILE_KV * DK) *
+                                      GGML_FA_TILE_KV * DV + GGML_FA_TILE_KV * DK + DK) *
                                      n_tasks;
 
                     // Decode path: n_kv_chunks = n_tasks (one chunk per thread)
