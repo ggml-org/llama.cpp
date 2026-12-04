@@ -3341,3 +3341,343 @@ bool ggml_sycl_mul_mat_vec_q_glu_reorder(enum ggml_type src0_type, enum ggml_glu
             return false;
     }
 }
+
+// Q2_0 MoE expert kernel (GGML_SYCL_Q2_0_FAST=1): block pairs, dword weight loads, SoA activations.
+bool ggml_sycl_q2_0_fast_enabled() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_SYCL_Q2_0_FAST");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    return on;
+}
+
+// 4 x 2-bit weights of one byte (LSB first) -> 4 int8 lanes
+static __dpct_inline__ int q2_0f_spread(uint32_t b) {
+    uint32_t x = (b | (b << 12)) & 0x000F000Fu;
+    x          = (x | (x << 6)) & 0x03030303u;
+    return (int) x;
+}
+
+// 16 weights (one qs dword) against 16 int8 activations
+static __dpct_inline__ int q2_0f_dot16(const uint32_t v, const sycl::int4 & u, int s) {
+    s = dpct::dp4a(q2_0f_spread(v & 0xFFu),         u.x(), s);
+    s = dpct::dp4a(q2_0f_spread((v >> 8) & 0xFFu),  u.y(), s);
+    s = dpct::dp4a(q2_0f_spread((v >> 16) & 0xFFu), u.z(), s);
+    s = dpct::dp4a(q2_0f_spread(v >> 24),           u.w(), s);
+    return s;
+}
+
+// Two block_q2_0 (36 bytes, 4-byte aligned) against 128 SoA q8_1 activations and their 4 ds values.
+// Bytes: [d0 | qs0 (16) | d1 | qs1 (16)]; w[0] = d0 + qs0[0..1], w[4] = qs0[14..15] + d1, w[5..8] = qs1.
+static __dpct_inline__ float q2_0f_pair_dot(const uint32_t * __restrict__ wq, const int8_t * __restrict__ aq,
+                                           const sycl::half2 * __restrict__ ads) {
+    uint32_t w[9];
+#pragma unroll
+    for (int i = 0; i < 9; ++i) {
+        w[i] = wq[i];
+    }
+    uint32_t q[8];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        q[j]     = (w[j] >> 16) | (w[j + 1] << 16);
+        q[4 + j] = w[5 + j];
+    }
+    const float d0 = (float) sycl::bit_cast<sycl::half>((uint16_t) (w[0] & 0xFFFFu));
+    const float d1 = (float) sycl::bit_cast<sycl::half>((uint16_t) (w[4] >> 16));
+
+    const sycl::int4 * a4  = reinterpret_cast<const sycl::int4 *>(aq);
+    float              sum = 0.0f;
+#pragma unroll
+    for (int hb = 0; hb < 4; ++hb) {               // the four q8_1 blocks of 32 weights
+        int s = q2_0f_dot16(q[2 * hb], a4[2 * hb], 0);
+        s     = q2_0f_dot16(q[2 * hb + 1], a4[2 * hb + 1], s);
+        const sycl::float2 ds = ads[hb].convert<float, sycl::rounding_mode::automatic>();
+        sum += (hb < 2 ? d0 : d1) * (s * ds.x() - ds.y());   // (q - 1) * a = q * a - a
+    }
+    return sum;
+}
+
+template <int LPR>
+static void mul_mat_vec_q2_0f_moe(const void * __restrict__ vx_base, const void * __restrict__ vy_base,
+                                 float * __restrict__ dst_base, const int32_t * __restrict__ ids_dev,
+                                 const int ncols, const int nrows, const size_t expert_weight_stride,
+                                 const size_t dst_row_stride, const size_t src1_row_stride,
+                                 const sycl::nd_item<3> & it) {
+    constexpr int RPS        = WARP_SIZE / LPR;   // rows per sub-group
+    const int     expert_idx = it.get_group(1);
+    const int     i02        = ids_dev[expert_idx];
+
+    const uint8_t * vx  = (const uint8_t *) vx_base + (size_t) i02 * expert_weight_stride;
+    const int8_t *  vy  = (const int8_t *) vy_base + (size_t) expert_idx * src1_row_stride;
+    float *         dst = (float *) ((char *) dst_base + (size_t) expert_idx * dst_row_stride);
+
+    const auto sg   = it.get_sub_group();
+    const int  lane = sg.get_local_linear_id();
+    const int  sgid = it.get_group(2) * sg.get_group_linear_range() + sg.get_group_linear_id();
+    const int  row  = sgid * RPS + lane / LPR;
+    const int  l    = lane % LPR;
+
+    const int           bpr = ncols / QK2_0;
+    const int           ppr = bpr / 2;
+    const sycl::half2 * ds  = reinterpret_cast<const sycl::half2 *>(vy + ncols);   // SoA: [qs (ncols)][ds]
+    float               sum = 0.0f;
+    if (row < nrows) {
+        const uint32_t * wrow = reinterpret_cast<const uint32_t *>(vx + (size_t) row * bpr * sizeof(block_q2_0));
+        for (int p = l; p < ppr; p += LPR) {
+            sum += q2_0f_pair_dot(wrow + 9 * p, vy + 128 * p, ds + 4 * p);
+        }
+    }
+    // every lane takes part in the shuffles (no early return above)
+#pragma unroll
+    for (int mask = LPR / 2; mask > 0; mask >>= 1) {
+        sum += dpct::permute_sub_group_by_xor(sg, sum, mask);
+    }
+    if (l == 0 && row < nrows) {
+        dst[row] = sum;
+    }
+}
+
+template <int LPR>
+static void launch_mul_mat_vec_q2_0f_moe(const void * vx_base, const void * vy, const int32_t * ids_dev,
+                                        float * dst_base, const int ncols, const int nrows,
+                                        const int n_experts_used, const size_t expert_weight_stride,
+                                        const size_t dst_row_stride, const size_t src1_row_stride,
+                                        dpct::queue_ptr stream) {
+    constexpr int        NSG    = 4;   // sub-groups per work-group
+    constexpr int        RPS    = WARP_SIZE / LPR;
+    const int            groups = (nrows + RPS * NSG - 1) / (RPS * NSG);
+    const sycl::range<3> block_nums(1, (unsigned) n_experts_used, (unsigned) groups);
+    const sycl::range<3> block_dims(1, 1, NSG * WARP_SIZE);
+    stream->submit([&](sycl::handler & cgh) {
+        cgh.parallel_for(sycl::nd_range<3>(block_nums * block_dims, block_dims),
+                         [=](sycl::nd_item<3> it) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+                             mul_mat_vec_q2_0f_moe<LPR>(vx_base, vy, dst_base, ids_dev, ncols, nrows,
+                                                       expert_weight_stride, dst_row_stride, src1_row_stride, it);
+                         });
+    });
+}
+
+// vy: src1 quantized with quantize_and_reorder_q8_1_soa. Caller checks: (ncols / QK2_0) even, rows and expert slices 4-byte aligned.
+void ggml_sycl_mul_mat_vec_q2_0_fast_id(const void * vx_base, const void * vy, const int32_t * ids_dev,
+                                        float * dst_base, int ncols, int nrows, int n_experts_used,
+                                        size_t expert_weight_stride, size_t dst_row_stride,
+                                        size_t src1_row_stride, dpct::queue_ptr stream) {
+    const int ppr = ncols / QK2_0 / 2;
+    int       lpr = 1;
+    while (lpr * 2 <= WARP_SIZE && ppr % (lpr * 2) == 0 && ppr / (lpr * 2) >= 2) {
+        lpr *= 2;
+    }
+#define Q2_0F(L) launch_mul_mat_vec_q2_0f_moe<L>(vx_base, vy, ids_dev, dst_base, ncols, nrows, n_experts_used, \
+                                               expert_weight_stride, dst_row_stride, src1_row_stride, stream)
+    switch (lpr) {
+        case 1:  Q2_0F(1);  break;
+        case 2:  Q2_0F(2);  break;
+        case 4:  Q2_0F(4);  break;
+        case 8:  Q2_0F(8);  break;
+        case 16: Q2_0F(16); break;
+        default: Q2_0F(WARP_SIZE); break;
+    }
+#undef Q2_0F
+}
+
+// Q2_0 expert kernel shared across tokens (GGML_SYCL_MMID_SHARED=1, 2..8 tokens), one launch.
+// The first token that picked an expert computes its rows for every later token that picked it, so each expert is read once.
+bool ggml_sycl_mmid_shared_enabled() {
+    static const int mode = [] {
+        const char * e = getenv("GGML_SYCL_MMID_SHARED");
+        return e != nullptr ? atoi(e) : 0;
+    }();
+    return mode != 0;
+}
+
+#define Q2_0F_SHARED_MAX_TOKENS 8
+
+// The tokens served by a work-group are a bit mask plus 4-bit slot numbers, so n_used <= 16.
+template <int LPR>
+static void mul_mat_vec_q2_0f_moe_shared(const void * __restrict__ vx_base, const void * __restrict__ vy_base,
+                                         float * __restrict__ dst_base, const int32_t * __restrict__ ids_dev,
+                                         const int ncols, const int nrows, const int n_tokens, const int n_used,
+                                         const size_t ids_stride_e, const size_t ids_stride_t,
+                                         const size_t expert_weight_stride, const size_t dst_stride_e,
+                                         const size_t dst_stride_t, const size_t vy_stride_e,
+                                         const size_t vy_stride_t, const sycl::nd_item<3> & it) {
+    constexpr int RPS  = WARP_SIZE / LPR;   // rows per sub-group
+    const int     slot = it.get_group(1);
+    const int     t0   = slot / n_used;
+    const int     e0   = slot - t0 * n_used;
+
+    const char * ids = (const char *) ids_dev;
+    const int    i02 = *(const int32_t *) (ids + (size_t) t0 * ids_stride_t + (size_t) e0 * ids_stride_e);
+
+    const auto sg   = it.get_sub_group();
+    const int  lane = sg.get_local_linear_id();
+
+    // an earlier token picked this expert -> not the owner; later tokens that picked it -> members (bit m, slot e)
+    uint32_t mask = 0u, eslot = 0u;
+    int      early = 0;
+    for (int idx = lane; idx < n_tokens * n_used; idx += WARP_SIZE) {
+        const int t = idx / n_used;
+        const int e = idx - t * n_used;
+        if (*(const int32_t *) (ids + (size_t) t * ids_stride_t + (size_t) e * ids_stride_e) == i02) {
+            if (t < t0) {
+                early = 1;
+            } else if (t - t0 < Q2_0F_SHARED_MAX_TOKENS) {
+                mask |= 1u << (t - t0);
+                eslot |= (uint32_t) e << (4 * (t - t0));
+            }
+        }
+    }
+    if (sycl::any_of_group(sg, early != 0)) {
+        return;   // uniform over the work-group: every sub-group scans the same ids
+    }
+    mask  = sycl::reduce_over_group(sg, mask, sycl::bit_or<uint32_t>());
+    eslot = sycl::reduce_over_group(sg, eslot, sycl::bit_or<uint32_t>());
+
+    const int8_t * vy0 = (const int8_t *) vy_base + (size_t) t0 * vy_stride_t;
+    const uint8_t * vx = (const uint8_t *) vx_base + (size_t) i02 * expert_weight_stride;
+
+    const int sgid = it.get_group(2) * sg.get_group_linear_range() + sg.get_group_linear_id();
+    const int row  = sgid * RPS + lane / LPR;
+    const int l    = lane % LPR;
+
+    const int bpr = ncols / QK2_0;
+    const int ppr = bpr / 2;
+
+    float sum[Q2_0F_SHARED_MAX_TOKENS];
+#pragma unroll
+    for (int m = 0; m < Q2_0F_SHARED_MAX_TOKENS; ++m) {
+        sum[m] = 0.0f;
+    }
+
+    if (row < nrows) {
+        const uint32_t * wrow = reinterpret_cast<const uint32_t *>(vx + (size_t) row * bpr * sizeof(block_q2_0));
+        for (int p = l; p < ppr; p += LPR) {
+            const uint32_t * wq = wrow + 9 * p;
+            uint32_t         w[9];
+#pragma unroll
+            for (int i = 0; i < 9; ++i) {
+                w[i] = wq[i];
+            }
+            uint32_t q[8];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                q[j]     = (w[j] >> 16) | (w[j + 1] << 16);
+                q[4 + j] = w[5 + j];
+            }
+            const float d0 = (float) sycl::bit_cast<sycl::half>((uint16_t) (w[0] & 0xFFFFu));
+            const float d1 = (float) sycl::bit_cast<sycl::half>((uint16_t) (w[4] >> 16));
+
+            float psum[Q2_0F_SHARED_MAX_TOKENS];
+#pragma unroll
+            for (int m = 0; m < Q2_0F_SHARED_MAX_TOKENS; ++m) {
+                psum[m] = 0.0f;
+            }
+#pragma unroll
+            for (int hb = 0; hb < 4; ++hb) {
+                const uint32_t qa = q[2 * hb];
+                const uint32_t qb = q[2 * hb + 1];
+                const int      s0 = q2_0f_spread(qa & 0xFFu);
+                const int      s1 = q2_0f_spread((qa >> 8) & 0xFFu);
+                const int      s2 = q2_0f_spread((qa >> 16) & 0xFFu);
+                const int      s3 = q2_0f_spread(qa >> 24);
+                const int      s4 = q2_0f_spread(qb & 0xFFu);
+                const int      s5 = q2_0f_spread((qb >> 8) & 0xFFu);
+                const int      s6 = q2_0f_spread((qb >> 16) & 0xFFu);
+                const int      s7 = q2_0f_spread(qb >> 24);
+                const float    d  = hb < 2 ? d0 : d1;
+#pragma unroll
+                for (int m = 0; m < Q2_0F_SHARED_MAX_TOKENS; ++m) {
+                    if (mask & (1u << m)) {
+                        const int8_t * yv = vy0 + (size_t) m * vy_stride_t +
+                                            (size_t) ((eslot >> (4 * m)) & 15u) * vy_stride_e;
+                        const sycl::int4 * a4 = reinterpret_cast<const sycl::int4 *>(yv + 128 * p);
+                        const sycl::int4   u0 = a4[2 * hb];
+                        const sycl::int4   u1 = a4[2 * hb + 1];
+                        int                s  = dpct::dp4a(s0, u0.x(), 0);
+                        s                     = dpct::dp4a(s1, u0.y(), s);
+                        s                     = dpct::dp4a(s2, u0.z(), s);
+                        s                     = dpct::dp4a(s3, u0.w(), s);
+                        s                     = dpct::dp4a(s4, u1.x(), s);
+                        s                     = dpct::dp4a(s5, u1.y(), s);
+                        s                     = dpct::dp4a(s6, u1.z(), s);
+                        s                     = dpct::dp4a(s7, u1.w(), s);
+                        const sycl::half2 * ads = reinterpret_cast<const sycl::half2 *>(yv + ncols) + 4 * p;
+                        const sycl::float2  ds  = ads[hb].convert<float, sycl::rounding_mode::automatic>();
+                        psum[m] += d * (s * ds.x() - ds.y());   // (q - 1) * a = q * a - a
+                    }
+                }
+            }
+#pragma unroll
+            for (int m = 0; m < Q2_0F_SHARED_MAX_TOKENS; ++m) {
+                sum[m] += psum[m];
+            }
+        }
+    }
+
+#pragma unroll
+    for (int m = 0; m < Q2_0F_SHARED_MAX_TOKENS; ++m) {
+        if (mask & (1u << m)) {
+            float v = sum[m];
+#pragma unroll
+            for (int k = LPR / 2; k > 0; k >>= 1) {
+                v += dpct::permute_sub_group_by_xor(sg, v, k);
+            }
+            if (l == 0 && row < nrows) {
+                float * d = (float *) ((char *) dst_base + (size_t) (t0 + m) * dst_stride_t +
+                                       (size_t) ((eslot >> (4 * m)) & 15u) * dst_stride_e);
+                d[row] = v;
+            }
+        }
+    }
+}
+
+template <int LPR>
+static void launch_mul_mat_vec_q2_0f_moe_shared(const void * vx_base, const void * vy, const int32_t * ids_dev,
+                                               float * dst_base, const int ncols, const int nrows,
+                                               const int n_tokens, const int n_used, const size_t ids_stride_e,
+                                               const size_t ids_stride_t, const size_t expert_weight_stride,
+                                               const size_t dst_stride_e, const size_t dst_stride_t,
+                                               const size_t vy_stride_e, const size_t vy_stride_t,
+                                               dpct::queue_ptr stream) {
+    constexpr int        NSG    = 4;   // sub-groups per work-group
+    constexpr int        RPS    = WARP_SIZE / LPR;
+    const int            groups = (nrows + RPS * NSG - 1) / (RPS * NSG);
+    const sycl::range<3> block_nums(1, (unsigned) (n_tokens * n_used), (unsigned) groups);
+    const sycl::range<3> block_dims(1, 1, NSG * WARP_SIZE);
+    stream->submit([&](sycl::handler & cgh) {
+        cgh.parallel_for(sycl::nd_range<3>(block_nums * block_dims, block_dims),
+                         [=](sycl::nd_item<3> it) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+                             mul_mat_vec_q2_0f_moe_shared<LPR>(vx_base, vy, dst_base, ids_dev, ncols, nrows,
+                                                               n_tokens, n_used, ids_stride_e, ids_stride_t,
+                                                               expert_weight_stride, dst_stride_e, dst_stride_t,
+                                                               vy_stride_e, vy_stride_t, it);
+                         });
+    });
+}
+
+// vy: src1 rows of all tokens quantized with quantize_and_reorder_q8_1_soa, token t / slot e at t * vy_stride_t + e * vy_stride_e.
+// Caller checks as for ggml_sycl_mul_mat_vec_q2_0_fast_id, and 2 <= n_tokens <= Q2_0F_SHARED_MAX_TOKENS, n_used <= 16.
+void ggml_sycl_mul_mat_vec_q2_0_shared_id(const void * vx_base, const void * vy, const int32_t * ids_dev,
+                                          float * dst_base, int ncols, int nrows, int n_tokens, int n_used,
+                                          size_t ids_stride_e, size_t ids_stride_t, size_t expert_weight_stride,
+                                          size_t dst_stride_e, size_t dst_stride_t, size_t vy_stride_e,
+                                          size_t vy_stride_t, dpct::queue_ptr stream) {
+    GGML_ASSERT(n_tokens >= 1 && n_tokens <= Q2_0F_SHARED_MAX_TOKENS);
+    const int ppr = ncols / QK2_0 / 2;
+    int       lpr = 1;
+    while (lpr * 2 <= WARP_SIZE && ppr % (lpr * 2) == 0 && ppr / (lpr * 2) >= 2) {
+        lpr *= 2;
+    }
+#define Q2_0FS(L) launch_mul_mat_vec_q2_0f_moe_shared<L>(vx_base, vy, ids_dev, dst_base, ncols, nrows, n_tokens, \
+                                                      n_used, ids_stride_e, ids_stride_t, expert_weight_stride, \
+                                                      dst_stride_e, dst_stride_t, vy_stride_e, vy_stride_t, stream)
+    switch (lpr) {
+        case 1:  Q2_0FS(1);  break;
+        case 2:  Q2_0FS(2);  break;
+        case 4:  Q2_0FS(4);  break;
+        case 8:  Q2_0FS(8);  break;
+        case 16: Q2_0FS(16); break;
+        default: Q2_0FS(WARP_SIZE); break;
+    }
+#undef Q2_0FS
+}
