@@ -2952,9 +2952,10 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
                     std::vector<float> mask((size_t) context_size * (size_t) context_size * (size_t) num_blocks, 0.0f);
                     const float neg_inf = -INFINITY;
                     const size_t last_block_offset = (size_t) (num_blocks - 1) * (size_t) context_size * (size_t) context_size;
+                    // mask only the padding keys: a fully masked row gives NaN, the padding queries are dropped after the attention
                     for (int q = 0; q < context_size; q++) {
                         for (int k = 0; k < context_size; k++) {
-                            if (q >= remainder || k >= remainder) {
+                            if (k >= remainder) {
                                 mask[last_block_offset + (size_t) q * (size_t) context_size + (size_t) k] = neg_inf;
                             }
                         }

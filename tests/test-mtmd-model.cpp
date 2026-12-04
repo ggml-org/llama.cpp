@@ -2260,6 +2260,8 @@ static bool make_mmproj_g4(projector_type proj, mmproj_writer & w, test_model & 
                 }
                 tm.audio  = true;
                 tm.stream = true;
+                // the first stage has one row per sample, Vulkan rms_norm dispatches one workgroup per row (max 65535 on some GPUs)
+                tm.audio_seconds = {1.0f, 2.5f};
             } break;
         case PROJECTOR_TYPE_MUSE_SPARK_AUDIO:
             {
@@ -4808,11 +4810,16 @@ int main(int argc, char ** argv) {
     ggml_backend_load_all();
     init_normal_pool(seed);
 
+    // like llama.cpp, use the IGPU devices only if there is no GPU device
+    bool has_gpu = false;
+    for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
+        has_gpu = has_gpu || ggml_backend_dev_type(ggml_backend_dev_get(i)) == GGML_BACKEND_DEVICE_TYPE_GPU;
+    }
     std::vector<backend_config> backends = {{"CPU", nullptr}};
     for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
         ggml_backend_dev_t dev = ggml_backend_dev_get(i);
         const auto type = ggml_backend_dev_type(dev);
-        if (type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+        if (type == GGML_BACKEND_DEVICE_TYPE_GPU || (!has_gpu && type == GGML_BACKEND_DEVICE_TYPE_IGPU)) {
             backends.push_back({ggml_backend_dev_name(dev), dev});
         }
     }
