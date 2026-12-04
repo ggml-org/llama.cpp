@@ -51,7 +51,7 @@ jobs:
     runs-on: ubuntu-22.04
     container: rocm/dev-ubuntu-22.04:${{ matrix.rocm_version }}
     env:
-      HIP_BASELINE_CACHE_PREFIX: hf://buckets/ggml-org/cache/llama.cpp/hip-quality-check-yaml-device-rocm-${{ matrix.rocm_version }}-gfx908-v2
+      HIP_BASELINE_CACHE_PREFIX: hf://buckets/ggml-org/cache/llama.cpp/hip-quality-check-yaml-device-rocm-${{ matrix.rocm_version }}-gfx908
     steps:
       - name: Dependencies
         id: depends
