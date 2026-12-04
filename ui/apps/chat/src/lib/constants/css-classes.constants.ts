@@ -54,6 +54,10 @@ export const SELECTOR_GROUP_STICKY_OFFSET = 'top: calc(var(--dropdown-sticky-hei
 /** A model's name in the selector's list, lighter than the section headings above it. */
 export const MODELS_SELECTOR_NAME_CLASS = 'font-normal';
 
+/** A family heading in the selector's list; on desktop it stands apart from the family above it. */
+export const MODELS_SELECTOR_FAMILY_HEADING_CLASS =
+	'flex items-center gap-2 px-2 py-1.5 select-none max-md:py-2.5 md:mt-1';
+
 /** Column grid shared by every row of the models manager table. Below md the context,
  *  status and actions columns are dropped, so a phone gives the whole width to the
  *  model id and floats the row's last cell at the row's end. */

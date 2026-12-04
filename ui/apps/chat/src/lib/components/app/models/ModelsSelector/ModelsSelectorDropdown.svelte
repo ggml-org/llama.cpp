@@ -310,7 +310,7 @@ manager's other entry points -->
 			loaded={ms.loadedItems}
 			onSelect={ms.handleSelect}
 			renderOption={modelOption}
-			sectionHeaderClass="[&:not(:first-child)]:mt-1 mb-1 px-2 py-2 text-body-sm font-semibold text-foreground/80 select-none"
+			sectionHeaderClass="[&:not(:first-child)]:mt-1 md:[&:not(:first-child)]:mt-1.5 mb-1 px-2 py-2 text-body-sm font-semibold text-foreground/80 select-none"
 			{showOrgName}
 		/>
 	</div>

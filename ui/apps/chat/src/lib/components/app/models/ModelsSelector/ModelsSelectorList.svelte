@@ -11,6 +11,7 @@
 	import {
 		LOCAL_BACKEND_ID,
 		MODEL_ROW_WINDOW,
+		MODELS_SELECTOR_FAMILY_HEADING_CLASS,
 		SELECTOR_GROUP_STICKY_OFFSET,
 		SETTINGS_KEYS,
 		VOICE_DICTATION_SWITCH_TEXT
@@ -209,7 +210,7 @@
 	<!-- a family of one needs no heading: the row below says all the heading would, and the row
 	     dresses for the absence (its base org's avatar, no org name in its id) -->
 	{#if family.entries.length > 1}
-		<div class="flex items-center gap-2 px-2 py-1.5 select-none max-md:py-2.5">
+		<div class={MODELS_SELECTOR_FAMILY_HEADING_CLASS}>
 			<ModelAvatar
 				option={family.entries[0].base.option}
 				showBaseModelAvatar
