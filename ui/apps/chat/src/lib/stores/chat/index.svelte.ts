@@ -794,29 +794,6 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 		if (index !== -1) conversationsStore.updateMessageAtIndex(index, { content });
 	}
 
-	/**
-	 * Saves a system prompt written by the edit_system_prompt tool, without the edit mark
-	 * the chat form's saves go through: the tool's prompt shows as the chip in the chat
-	 * form, not as a message row opened for editing that the user did not touch.
-	 */
-	async setSystemPrompt(content: string): Promise<void> {
-		if (!conversationsStore.activeConversation) {
-			this.pendingSystemMessage = content;
-
-			return;
-		}
-
-		const id = await this.addSystemPrompt({ markForEdit: false });
-
-		if (!id) return;
-
-		await DatabaseService.updateMessage(id, { content });
-
-		const index = conversationsStore.findMessageIndex(id);
-
-		if (index !== -1) conversationsStore.updateMessageAtIndex(index, { content });
-	}
-
 	async sendMessage(content: string, extras?: DatabaseMessageExtra[]): Promise<void> {
 		if (!content.trim() && (!extras || extras.length === 0)) return;
 
@@ -948,6 +925,7 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 			});
 		}
 	}
+
 	setChatLoading(convId: string, loading: boolean): void {
 		if (loading) {
 			this.activity.markLocal(convId);
@@ -956,7 +934,6 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 			this.setChatReasoning(convId, false);
 		}
 	}
-
 	setChatReasoning(convId: string, reasoning: boolean): void {
 		if (reasoning) this.chatReasoningStates.set(convId, true);
 		else this.chatReasoningStates.delete(convId);
@@ -978,6 +955,23 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 	setEditModeActive(handler: (files: File[]) => void): void {
 		this.isEditModeActive = true;
 		this.addFilesHandler = handler;
+	}
+
+	/**
+	 * Saves a system prompt written by the edit_system_prompt tool, without the edit mark
+	 * the chat form's saves go through: the tool's prompt shows as the chip in the chat
+	 * form, not as a message row opened for editing that the user did not touch.
+	 */
+	async setSystemPrompt(content: string): Promise<void> {
+		const id = await this.addSystemPrompt({ markForEdit: false });
+
+		if (!id) return;
+
+		await DatabaseService.updateMessage(id, { content });
+
+		const index = conversationsStore.findMessageIndex(id);
+
+		if (index !== -1) conversationsStore.updateMessageAtIndex(index, { content });
 	}
 
 	showErrorDialog(state: ErrorDialogState | null): void {

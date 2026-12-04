@@ -121,6 +121,12 @@ describe('edit_system_prompt: results', () => {
 		expect(joinSystemPrompt('   ', 'Answer briefly.')).toBe('Answer briefly.');
 	});
 
+	it('rejects an append that would take the prompt over the limit', () => {
+		const current = 'a'.repeat(EDIT_SYSTEM_PROMPT_CONTENT_MAX_CHARS);
+
+		expect(() => joinSystemPrompt(current, 'b')).toThrow(EditSystemPromptError);
+	});
+
 	it('phrases the saved and removed results', () => {
 		expect(formatSetResult('abc')).toContain('3 characters');
 		expect(formatAppendResult('abc')).toContain('Appended 3 characters');

@@ -74,7 +74,17 @@ function parseScope(raw: unknown): EditSystemPromptScope {
 
 /** What `append` writes when the chat has no prompt yet: the new text alone */
 export function joinSystemPrompt(current: string | null, content: string): string {
-	return current?.trim() ? `${current}${EDIT_SYSTEM_PROMPT_APPEND_SEPARATOR}${content}` : content;
+	const joined = current?.trim()
+		? `${current}${EDIT_SYSTEM_PROMPT_APPEND_SEPARATOR}${content}`
+		: content;
+
+	if (joined.length > EDIT_SYSTEM_PROMPT_CONTENT_MAX_CHARS) {
+		throw new EditSystemPromptError(
+			`the prompt would be longer than the ${EDIT_SYSTEM_PROMPT_CONTENT_MAX_CHARS} character limit`
+		);
+	}
+
+	return joined;
 }
 
 export const EDIT_SYSTEM_PROMPT_NONE = 'This chat has no system prompt.';

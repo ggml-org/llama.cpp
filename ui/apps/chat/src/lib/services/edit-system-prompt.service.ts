@@ -38,7 +38,7 @@ export class EditSystemPromptService {
 			const params = parseEditSystemPromptParams(args);
 
 			if (params.scope === EditSystemPromptScope.GLOBAL) {
-				return executeGlobal(params);
+				return await executeGlobal(params);
 			}
 
 			// `show` reads the stored prompt; the writes below go through chatStore
@@ -134,7 +134,7 @@ async function executeGlobal(params: EditSystemPromptParams): Promise<ToolExecut
 
 	switch (params.action) {
 		case EditSystemPromptAction.SHOW:
-			return { content: formatShowResult(current), isError: false };
+			return { content: formatShowResult(current, params.scope), isError: false };
 
 		case EditSystemPromptAction.SET:
 			await writeGlobalSystemPrompt(params.content as string);
