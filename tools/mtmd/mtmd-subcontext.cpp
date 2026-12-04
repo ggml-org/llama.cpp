@@ -2472,7 +2472,7 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
                     std::vector<int32_t> inp_pos = { (int32_t) pos };
                     set_input_i32("inp_pos", inp_pos);
 
-                    std::vector<float> mask(mtmd_graph_drama3_gen::n_pos_max, -INFINITY);
+                    std::vector<float> mask(mtmd_graph_drama3_gen::n_kv_read((int) pos), -INFINITY);
                     std::fill(mask.begin(), mask.begin() + (int) pos + 1, 0.0f);
                     set_input_attn_mask(mask);
 

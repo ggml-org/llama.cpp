@@ -32,6 +32,7 @@ ggml_tensor * mtmd_graph_drama3_gen::tower_layer(ggml_tensor * x, int il, ggml_t
     const int64_t d_head    = layer.q_w->ne[1] / n_head;
     const int64_t n_kv      = d_head * n_head_kv;
     const float   eps       = hparams.eps;
+    const int64_t n_rows    = kq_mask->ne[0];
 
     ggml_tensor * e = ggml_mul(ctx0, ggml_get_rows(ctx0, tl.embd_w, code), mask);
     if (extra) {
@@ -52,15 +53,15 @@ ggml_tensor * mtmd_graph_drama3_gen::tower_layer(ggml_tensor * x, int il, ggml_t
     q = ggml_rope_ext(ctx0, q, inp_pos, nullptr, DRAMA3_N_ROT, GGML_ROPE_TYPE_NORMAL, 0, DRAMA3_ROPE_THETA, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
     k = ggml_rope_ext(ctx0, k, inp_pos, nullptr, DRAMA3_N_ROT, GGML_ROPE_TYPE_NORMAL, 0, DRAMA3_ROPE_THETA, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
 
-    // write K/V of this row to the slot, attention reads the whole slot, the mask hides the rows after pos
+    // write K/V of this row to the slot, the mask hides the rows after pos
     ggml_tensor * k_new = ggml_reshape_2d(ctx0, k, n_kv, 1);
     ggml_build_forward_expand(gf, ggml_cpy(ctx0, k_new, ggml_view_2d(ctx0, k_slot, n_kv, 1, k_slot->nb[1], (size_t) pos * k_slot->nb[1])));
     ggml_build_forward_expand(gf, ggml_cpy(ctx0, v,     ggml_view_2d(ctx0, v_slot, n_kv, 1, v_slot->nb[1], (size_t) pos * v_slot->nb[1])));
 
     ggml_tensor * attn = build_attn(nullptr, nullptr,
                                     ggml_reshape_4d(ctx0, q,      d_head, n_head,    1,         1),
-                                    ggml_reshape_4d(ctx0, k_slot, d_head, n_head_kv, n_pos_max, 1),
-                                    ggml_reshape_4d(ctx0, v_slot, d_head, n_head_kv, n_pos_max, 1),
+                                    ggml_view_4d(ctx0, k_slot, d_head, n_head_kv, n_rows, 1, d_head * k_slot->nb[0], k_slot->nb[1], n_rows * k_slot->nb[1], 0),
+                                    ggml_view_4d(ctx0, v_slot, d_head, n_head_kv, n_rows, 1, d_head * v_slot->nb[0], v_slot->nb[1], n_rows * v_slot->nb[1], 0),
                                     kq_mask, 1.0f / sqrtf((float) d_head), il);
     attn = ggml_mul(ctx0, attn, ggml_sigmoid(ctx0, gate));
     cur = ggml_add(ctx0, mixed, ggml_mul_mat(ctx0, layer.o_w, attn));
@@ -130,7 +131,7 @@ ggml_cgraph * mtmd_graph_drama3_gen::build_tower() {
     ggml_set_name(inp_pos, "inp_pos");
     ggml_set_input(inp_pos);
 
-    ggml_tensor * kq_mask = build_inp_attn_mask(n_pos_max, 1);
+    ggml_tensor * kq_mask = build_inp_attn_mask(n_kv_read(gen_state ? pos : -1), 1);
 
     // teacher forcing (reference rows of a voice clone): codes 1.. of the frame are given, nothing is sampled
     const bool forced = n_frames == 2;

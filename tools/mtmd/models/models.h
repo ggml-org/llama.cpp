@@ -721,6 +721,9 @@ struct mtmd_graph_drama3_gen : mtmd_graph {
 
     // tower KV rows, shared by the prompt and the generated frames
     static constexpr int n_pos_max = 4096;
+    // the attention reads the first rows of the slot, rounded up to a bucket; the reserve (pos < 0) reads all rows
+    static constexpr int n_kv_bucket = 256;
+    static int n_kv_read(int pos) { return pos < 0 ? n_pos_max : std::min(n_pos_max, (pos / n_kv_bucket + 1) * n_kv_bucket); }
     // GEN_WAV frames per graph, a longer input is decoded in pieces (the decoder is stateful)
     static constexpr int n_wav_frames_max = 64;
 
