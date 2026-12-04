@@ -3362,7 +3362,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
         case LLM_ARCH_DFLASH:
             {
                 // DFly2 reads the target model's cached MLA latents directly (zero extra draft KV cache)
-                if (hparams.n_dflash_target_kv_layers > 0) {
+                if (hparams.indexer_top_k > 0) {
                     res = nullptr;
                     break;
                 }
@@ -4127,7 +4127,7 @@ bool llama_model_has_encoder(const llama_model * model) {
         case LLM_ARCH_T5:
         case LLM_ARCH_T5ENCODER:
         case LLM_ARCH_EAGLE3:    return true;
-        case LLM_ARCH_DFLASH:    return !model->hparams.n_dflash_target_kv_layers;
+        case LLM_ARCH_DFLASH:    return model->hparams.indexer_top_k == 0;
         default:                 return false;
     }
 }
@@ -4135,7 +4135,7 @@ bool llama_model_has_encoder(const llama_model * model) {
 bool llama_model_has_decoder(const llama_model * model) {
     switch (model->arch) {
         case LLM_ARCH_T5ENCODER: return false;
-        case LLM_ARCH_DFLASH:    return !model->hparams.n_dflash_target_kv_layers;
+        case LLM_ARCH_DFLASH:    return model->hparams.indexer_top_k == 0;
         default:                 return true;
     }
 }

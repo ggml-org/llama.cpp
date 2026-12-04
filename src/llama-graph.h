@@ -878,7 +878,6 @@ class llm_graph_result;
 struct llm_dfly_step_state {
     bool      need_probs = false;
     int32_t   n_draft = 5;           // number of draft tokens to produce (1..block_size-1)
-    llama_pos anchor_pos = 0;        // position of slot 0 (anchor token); draft slots use anchor_pos + 1..n_draft
     const float * h_prev = nullptr;                  // [n_embd] target post-norm h_{a-1}
     std::vector<ggml_tensor *>        k_tgt_storage; // [n_layer] target GPU MLA latent storage tensors
     std::vector<std::vector<int32_t>> ctx_cells;     // [n_layer] gathered cell indices into k_tgt_storage
@@ -907,7 +906,6 @@ struct llm_graph_params {
     ggml_tensor * h_nextn_dev   = nullptr; // own h_nextn device buffer (write)
     ggml_tensor * h_nextn_src   = nullptr; // ctx_state_src's h_nextn device buffer (read)
     const llama_weight_scales * w_scales = nullptr;
-    const llm_dfly_step_state * dfly_step = nullptr;
 
     std::map<llama_seq_id, llama_sampler *> samplers;
 
@@ -931,6 +929,7 @@ struct llm_graph_params {
     llm_graph_cb cb;
 
     llm_graph_result * res;
+    const llm_dfly_step_state * dfly_step = nullptr;
 
     // return true if the "other" params would result in a graph with the same topology as with the current params
     //   having the same topology allows us to reuse the graph in some cases
@@ -993,9 +992,6 @@ struct llm_graph_params {
 
         // TODO: https://github.com/ggml-org/llama.cpp/pull/24340#discussion_r3448035248
         if (cparams.nextn_layer_offset != other.cparams.nextn_layer_offset) {
-            return false;
-        }
-        if (dfly_step != nullptr || other.dfly_step != nullptr) {
             return false;
         }
 
@@ -1193,7 +1189,6 @@ struct llm_graph_context {
     ggml_tensor * h_nextn_dev;
     ggml_tensor * h_nextn_src;
     const llama_weight_scales * w_scales;
-    const llm_dfly_step_state * dfly_step;
 
     std::map<llama_seq_id, llama_sampler *> samplers;
 
@@ -1356,7 +1351,10 @@ struct llm_graph_context {
     // or uploaded from ubatch.embd_state
     ggml_tensor * build_inp_embd_state(llm_graph_input_embd_h * inp, int64_t n_embd_state) const;
 
+    ggml_tensor * build_inp_tokens();
     ggml_tensor * build_inp_pos() const;
+    static ggml_tensor * hy_v4_flash_rope_to_neox(ggml_context * ctx, ggml_tensor * x);
+    ggml_tensor * build_hy4_latent_moe(const llama_model & model, ggml_tensor * cur, int il) const;
 
     // applies the RoPE of layer il, cur is returned as is if the layer has none
     ggml_tensor * build_rope(ggml_tensor * cur, ggml_tensor * pos, int il) const;

@@ -1668,6 +1668,29 @@ struct llama_model_dflash : public llama_model_base {
     void load_tensors_layers_mistral_large4();
     void load_tensors_dfly2_hy4();
 
+    struct ggml_tensor * dfly_mtp_enorm = nullptr;
+    struct ggml_tensor * dfly_mtp_hnorm = nullptr;
+    struct ggml_tensor * dfly_mtp_eh_proj = nullptr;
+    struct ggml_tensor * dfly_mtp_gate = nullptr;
+    struct ggml_tensor * dfly_hc_hnorm = nullptr;
+    struct ggml_tensor * dfly_hc_enorm = nullptr;
+    struct ggml_tensor * dfly_hc_gate = nullptr;
+    struct ggml_tensor * dfly_hc_up = nullptr;
+    struct ggml_tensor * dfly_hc_down = nullptr;
+    struct ggml_tensor * dfly_corr_qa = nullptr;
+    struct ggml_tensor * dfly_corr_qnorm = nullptr;
+    struct ggml_tensor * dfly_corr_qb = nullptr;
+    struct ggml_tensor * dfly_corr_kv = nullptr;
+    struct ggml_tensor * dfly_corr_knorm = nullptr;
+    struct ggml_tensor * dfly_corr_kvb = nullptr;
+    struct ggml_tensor * dfly_corr_out = nullptr;
+    struct ggml_tensor * dfly_corr_sinks = nullptr;
+    struct ggml_tensor * dfly_block_sinks = nullptr;
+    struct ggml_tensor * dfly_block_gate = nullptr;
+    struct ggml_tensor * dfly_block_rel_bias = nullptr;
+    struct ggml_tensor * dfly_block_gate_bias = nullptr;
+
+
     template <bool is_enc>
     struct graph : public llm_graph_context {
         graph(const llm_graph_params & params);
@@ -1691,7 +1714,6 @@ struct llama_model_dflash : public llama_model_base {
         ggml_tensor * build_inject();
         void          build_inject_ctx_mix();
         void          store_inject_kv(ggml_tensor * Kcur, ggml_tensor * Vcur, int il);
-        ggml_tensor * build_inp_tokens();
         ggml_tensor * build_layers(ggml_tensor * inp_tokens);
         ggml_tensor * build_logits(ggml_tensor * cur);
         ggml_tensor * build_rope(ggml_tensor * cur, ggml_tensor * pos, int il);
@@ -1729,7 +1751,7 @@ struct llama_model_dflash : public llama_model_base {
 
     // Hy4-flash DFly2-B6 shares target KV across three draft layers and corrects each proposed token.
     struct graph_dfly2_hy4 : public llm_graph_context {
-        graph_dfly2_hy4(const llm_graph_params & params);
+        graph_dfly2_hy4(const llama_model_dflash & model, const llm_graph_params & params);
     };
 
     // graph helpers shared by the backbones
@@ -2596,10 +2618,6 @@ struct llama_model_hy_v4_flash : public llama_model_base {
                 int il);
 
         // routed experts run at n_expert_latent, the router and the shared expert at n_embd
-        ggml_tensor * build_latent_moe(
-                const llama_model & model,
-                ggml_tensor * cur,
-                int il) const;
 
         // Engram adds its delta to the hc streams before the attention
         ggml_tensor * build_engram(

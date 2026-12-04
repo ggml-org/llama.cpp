@@ -17,7 +17,7 @@ static constexpr float HY_V4_FLASH_ENGRAM_EPS = 1.1920929e-07f;
 
 // the weights keep the reference's interleaved rope pairs, the M-RoPE kernels need NeoX halves
 // q and k get the same reorder, so their dot product does not change
-static ggml_tensor * hy_v4_flash_rope_to_neox(ggml_context * ctx, ggml_tensor * x) {
+ggml_tensor * llm_graph_context::hy_v4_flash_rope_to_neox(ggml_context * ctx, ggml_tensor * x) {
     const int64_t n_rot = x->ne[0];
     x = ggml_reshape_4d(ctx, ggml_cont(ctx, x), 2, n_rot/2, x->ne[1], x->ne[2]);
     x = ggml_cont(ctx, ggml_permute(ctx, x, 1, 0, 2, 3));
@@ -787,7 +787,7 @@ ggml_tensor * llama_model_hy_v4_flash::graph::build_pool_select(
     ggml_tensor * tail = hparams.indexer_kpool_select_tail ? inp_pool->tail_idxs : nullptr;
 
     // Export selected cell IDs only when a DFly2 draft needs a sparse prefix.
-    const bool capture = n_kv > hparams.indexer_top_k && (size_t) il < cparams.dfly_capture_sel.size() && cparams.dfly_capture_sel[il];
+    const bool capture = n_kv > hparams.indexer_top_k && std::find(cparams.dfly_layers.begin(), cparams.dfly_layers.end(), il) != cparams.dfly_layers.end();
     ggml_tensor * cells = nullptr;
     if (capture || !cparams.fused_top_k_mask) {
         // a pick scored -inf is only taken once every visible pool is, so its cells are either hidden by the kq_mask or already kept
@@ -920,7 +920,7 @@ ggml_tensor * llama_model_hy_v4_flash::graph::build_attention(
     return out;
 }
 
-ggml_tensor * llama_model_hy_v4_flash::graph::build_latent_moe(
+ggml_tensor * llm_graph_context::build_hy4_latent_moe(
         const llama_model & model,
         ggml_tensor * cur,
         int il) const {
@@ -1051,7 +1051,7 @@ llama_model_hy_v4_flash::graph::graph(const llama_model & model, const llm_graph
                     layer.ffn_down, NULL,
                     NULL, LLM_FFN_SILU, LLM_FFN_PAR, il);
         } else {
-            cur = build_latent_moe(model, cur, il);
+            cur = build_hy4_latent_moe(model, cur, il);
         }
 
         cur = build_norm(cur, layer.ffn_post_norm, nullptr, LLM_NORM_RMS, il);

@@ -1923,74 +1923,32 @@ public:
     }
 };
 
-// Keep the target state for the last accepted position in each sequence.
 struct common_speculative_impl_draft_dfly2 final : public common_speculative_impl {
-    struct target_row {
-        llama_pos pos;
-        std::vector<float> hidden;
-    };
-
     common_params_speculative_draft params;
-    std::vector<std::vector<target_row>> rows;
-    std::vector<size_t> selected;
 
     common_speculative_impl_draft_dfly2(const common_params_speculative & spec, uint32_t n_seq)
-        : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_DFLY2, n_seq, std::min(spec.draft.n_max, 5))
-        , params(spec.draft), rows(n_seq), selected(n_seq) {
-        llama_set_embeddings_nextn(params.ctx_tgt, true, /*masked=*/true);
+        : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_DFLY2, n_seq, std::min(spec.draft.n_max, 5)), params(spec.draft) {
         llama_set_dfly_capture_model(params.ctx_tgt, llama_get_model(params.ctx_dft));
-        SPC_INF("adding speculative implementation 'draft-dfly2' (n_max=%d)\n", n_max);
     }
 
-    // The prompt's final state is already available through process().
+    ~common_speculative_impl_draft_dfly2() override {
+        llama_set_dfly_capture_model(params.ctx_tgt, nullptr);
+    }
+
     void begin(llama_seq_id, const llama_tokens &) override {}
-
-    bool process(const common_batch & batch) override {
-        const int32_t n_embd = llama_model_n_embd_out(llama_get_model(params.ctx_tgt));
-        std::vector<bool> updated(n_seq, false);
-        for (int32_t i = 0; i < batch.size(); ++i) {
-            const auto & token = batch.tokens[i];
-            if (!token.output) {
-                continue;
-            }
-            const float * hidden = llama_get_embeddings_nextn_ith(params.ctx_tgt, i);
-            if (!hidden) {
-                return false;
-            }
-            auto remember = [&](llama_seq_id seq_id) {
-                if (seq_id < 0 || (uint32_t) seq_id >= n_seq) {
-                    return;
-                }
-                auto & seq = rows[seq_id];
-                if (!updated[seq_id]) {
-                    seq.clear();
-                    updated[seq_id] = true;
-                }
-                selected[seq_id] = seq.size();
-                seq.push_back({ token.pos[0], std::vector<float>(hidden, hidden + n_embd) });
-            };
-            remember(token.seq_id);
-            for (llama_seq_id seq_id : token.seq_ids_extra) {
-                remember(seq_id);
-            }
-        }
-        return true;
-    }
+    bool process(const common_batch &) override { return true; }
+    void accept(llama_seq_id, uint16_t, bool) override {}
 
     void draft(common_speculative_draft_params_vec & dparams) override {
         for (uint32_t s = 0; s < n_seq; ++s) {
             auto & dp = dparams[s];
-            if (!dp.drafting || rows[s].empty()) {
-                continue;
-            }
-            const auto & row = rows[s][selected[s]];
-            if (row.pos != dp.pos0 - 1) {
+            if (!dp.drafting) {
                 continue;
             }
             const int32_t cap = dp.n_max > 0 ? std::min(n_max, dp.n_max) : n_max;
             llama_token tokens[5];
             float probs[5];
-            const int32_t n = llama_dfly_draft(params.ctx_dft, s, dp.id_last, dp.pos0, row.hidden.data(),
+            const int32_t n = llama_dfly_draft(params.ctx_dft, s, dp.id_last, dp.pos0, nullptr,
                     cap, tokens, params.p_min > 0 ? probs : nullptr);
             int32_t take = 0;
             while (take < n && (params.p_min <= 0 || probs[take] >= params.p_min)) {
@@ -2002,11 +1960,6 @@ struct common_speculative_impl_draft_dfly2 final : public common_speculative_imp
         }
     }
 
-    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool /*is_other*/) override {
-        if (!rows[seq_id].empty()) {
-            selected[seq_id] = std::min<size_t>(n_accepted, rows[seq_id].size() - 1);
-        }
-    }
 };
 
 struct common_speculative_impl_draft_mtp : public common_speculative_impl {

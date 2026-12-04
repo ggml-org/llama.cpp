@@ -439,18 +439,6 @@ void llama_model_dflash::graph_base::build_inject_ctx_mix() {
     }
 }
 
-ggml_tensor * llama_model_dflash::graph_base::build_inp_tokens() {
-    ggml_tensor * inp_tokens = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
-    ggml_set_input(inp_tokens);
-    res->t_inp_tokens = inp_tokens;
-
-    auto inp = std::make_unique<llm_graph_input_embd>(n_embd);
-    inp->tokens = inp_tokens;
-    res->add_input(std::move(inp));
-
-    return inp_tokens;
-}
-
 ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tokens) {
     const float kq_scale = hparams.f_attention_scale != 0.0f ? hparams.f_attention_scale : 1.0f/sqrtf(float(n_embd_head));
 
@@ -636,7 +624,7 @@ std::unique_ptr<llm_graph_context> llama_model_dflash::build_arch_graph(const ll
                 case BACKBONE_MISTRAL_LARGE4: return std::make_unique<graph_mistral_large4>(params);
             }
             switch (variant) {
-                case VARIANT_DFLY2:    return std::make_unique<graph_dfly2_hy4>(params);
+                case VARIANT_DFLY2:    return std::make_unique<graph_dfly2_hy4>(*this, params);
                 case VARIANT_DFLASH:   return std::make_unique<graph_dflash>(params);
                 case VARIANT_DFLASH2:  return std::make_unique<graph_dflash2>(params);
                 case VARIANT_DSPARK:   return std::make_unique<graph_dspark>(params);

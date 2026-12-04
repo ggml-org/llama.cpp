@@ -943,28 +943,6 @@ struct llama_model {
     struct ggml_tensor * res_scale_in   = nullptr;
     struct ggml_tensor * res_scale_in_b = nullptr;
 
-    struct ggml_tensor * dfly_mtp_enorm = nullptr;
-    struct ggml_tensor * dfly_mtp_hnorm = nullptr;
-    struct ggml_tensor * dfly_mtp_eh_proj = nullptr;
-    struct ggml_tensor * dfly_mtp_gate = nullptr;
-    struct ggml_tensor * dfly_hc_hnorm = nullptr;
-    struct ggml_tensor * dfly_hc_enorm = nullptr;
-    struct ggml_tensor * dfly_hc_gate = nullptr;
-    struct ggml_tensor * dfly_hc_up = nullptr;
-    struct ggml_tensor * dfly_hc_down = nullptr;
-    struct ggml_tensor * dfly_corr_qa = nullptr;
-    struct ggml_tensor * dfly_corr_qnorm = nullptr;
-    struct ggml_tensor * dfly_corr_qb = nullptr;
-    struct ggml_tensor * dfly_corr_kv = nullptr;
-    struct ggml_tensor * dfly_corr_knorm = nullptr;
-    struct ggml_tensor * dfly_corr_kvb = nullptr;
-    struct ggml_tensor * dfly_corr_out = nullptr;
-    struct ggml_tensor * dfly_corr_sinks = nullptr;
-    struct ggml_tensor * dfly_block_sinks = nullptr;
-    struct ggml_tensor * dfly_block_gate = nullptr;
-    struct ggml_tensor * dfly_block_rel_bias = nullptr;
-    struct ggml_tensor * dfly_block_gate_bias = nullptr;
-
     struct ggml_tensor * dflash_selector_prev   = nullptr;
     struct ggml_tensor * dflash_selector_next   = nullptr;
     struct ggml_tensor * dflash_selector_hidden = nullptr;

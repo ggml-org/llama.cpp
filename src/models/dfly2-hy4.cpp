@@ -4,26 +4,25 @@
 
 #include <cmath>
 #include <cstring>
+#include <numeric>
 
 // Adapted from the MIT-licensed ArifiLabs Hy4 DFly graph (bf66cda8).
 // The external B6 adds latent routed experts and attentive block correction.
 void llama_model_dflash::load_hparams_dfly2_hy4(llama_model_loader & ml) {
     auto & hp = hparams;
-    std::vector<int32_t> kv, index;
+    std::vector<int32_t> index;
     uint32_t n_kv, n_index;
     ml.get_arr_n(LLM_KV_DFLASH_TARGET_KV_LAYERS, n_kv);
     ml.get_arr_n(LLM_KV_DFLASH_TARGET_INDEX_LAYERS, n_index);
     if (n_kv != 3 || n_index != 3) {
         throw std::runtime_error("expected three DFly2 target KV and index layers");
     }
-    ml.get_arr(LLM_KV_DFLASH_TARGET_KV_LAYERS, kv);
+    ml.get_arr(LLM_KV_DFLASH_TARGET_KV_LAYERS, target_layer_ids);
     ml.get_arr(LLM_KV_DFLASH_TARGET_INDEX_LAYERS, index);
-    if (kv != std::vector<int32_t>({33, 37, 41}) || kv != index || hp.n_layer() != kv.size() ||
+    if (target_layer_ids != std::vector<int32_t>({33, 37, 41}) || target_layer_ids != index || hp.n_layer() != n_kv ||
             hp.dflash_block_size != 6 || hp.n_embd != 3072 || hp.n_head() != 32 || hp.n_rot() != 64) {
         throw std::runtime_error("unsupported DFly2 layout (expected Hy4-flash B6)");
     }
-    hp.n_dflash_target_kv_layers = kv.size();
-    std::copy(kv.begin(), kv.end(), hp.dflash_target_kv_layers.begin());
     bool causal, sample_from_anchor, has_confidence;
     ml.get_key(LLM_KV_ATTENTION_CAUSAL, causal);
     ml.get_key(LLM_KV_DFLASH_SAMPLE_FROM_ANCHOR, sample_from_anchor);
@@ -31,10 +30,7 @@ void llama_model_dflash::load_hparams_dfly2_hy4(llama_model_loader & ml) {
     if (causal || sample_from_anchor || has_confidence) {
         throw std::runtime_error("incompatible DFly2 block or correction head");
     }
-    uint32_t mask = 0;
-    ml.get_key(LLM_KV_TOKENIZER_MASK_ID, mask);
-    hp.dflash_mask_token_id = mask;
-    ml.get_key(LLM_KV_ATTENTION_INDEXER_TOP_K, hp.dflash_target_index_topk);
+    ml.get_key(LLM_KV_ATTENTION_INDEXER_TOP_K, hp.indexer_top_k);
     ml.get_key(LLM_KV_ATTENTION_KEY_LENGTH_MLA, hp.n_embd_head_k_mla_impl);
     ml.get_key(LLM_KV_ATTENTION_VALUE_LENGTH_MLA, hp.n_embd_head_v_mla_impl);
     ml.get_key(LLM_KV_ATTENTION_Q_LORA_RANK, hp.n_lora_q);
@@ -49,8 +45,8 @@ void llama_model_dflash::load_hparams_dfly2_hy4(llama_model_loader & ml) {
     // AngelSpec clamps the routed expert inputs only for this checkpoint.
     if (hp.n_lora_q != 1024 || hp.n_lora_kv != 512 || hp.n_embd_head_k_mla() != 256 ||
             hp.n_embd_head_v_mla() != 256 || hp.n_expert != 128 || hp.n_expert_used() != 3 ||
-            hp.n_expert_latent != 1536 || hp.n_expert_shared != 1 || hp.dflash_target_index_topk != 2048 ||
-            hp.n_ff_exp() != 1536 || hp.expert_gating_func != LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID || mask != 120009) {
+            hp.n_expert_latent != 1536 || hp.n_expert_shared != 1 || hp.indexer_top_k != 2048 ||
+            hp.n_ff_exp() != 1536 || hp.expert_gating_func != LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID) {
         throw std::runtime_error("incompatible Hy4-flash B6 dimensions");
     }
 }
@@ -58,7 +54,7 @@ void llama_model_dflash::load_hparams_dfly2_hy4(llama_model_loader & ml) {
 void llama_model_dflash::load_tensors_dfly2_hy4() {
     LLAMA_LOAD_LOCALS;
 
-    if (n_vocab != 120832) {
+    if (n_vocab != 120832 || vocab.token_mask() != 120009) {
         throw std::runtime_error("DFly2 requires the Hy4-flash vocabulary");
     }
 
@@ -146,38 +142,14 @@ struct dfly_hy4_raw_input : public llm_graph_input_i {
             ggml_backend_tensor_set(it.t, it.bytes.data(), 0, it.bytes.size());
         }
     }
-
-    bool can_reuse(const llm_graph_params & /*params*/) override {
-        return false;
-    }
 };
-
-// Reorder interleaved norm_adjacent RoPE pairs into NeoX halves when paired with an M-RoPE Hy4-Flash target
-// (whose cached k_pe rows were stored in NeoX-reordered layout by hy-v4-flash.cpp).
-static ggml_tensor * dfly_hy4_rope_to_neox(ggml_context * ctx, ggml_tensor * x) {
-    const int64_t n_rot = x->ne[0];
-    x = ggml_reshape_4d(ctx, ggml_cont(ctx, x), 2, n_rot / 2, x->ne[1], x->ne[2]);
-    x = ggml_cont(ctx, ggml_permute(ctx, x, 1, 0, 2, 3));
-    return ggml_reshape_3d(ctx, x, n_rot, x->ne[2], x->ne[3]);
-}
-
-static ggml_tensor * dfly_hy4_gather_tgt_k(
-        ggml_context * ctx0,
-        ggml_tensor * k_tgt_storage,
-        ggml_tensor * inp_idxs,
-        int64_t k_dim) {
-    // k_tgt_storage is [kv_lora_rank + n_rot, kv_size, n_stream] (1 KV head for MLA; k_dim = 576)
-    GGML_ASSERT(k_tgt_storage->ne[0] == k_dim);
-    const int64_t total_rows = k_tgt_storage->ne[1] * k_tgt_storage->ne[2];
-    ggml_tensor * k_2d = ggml_reshape_2d(ctx0, k_tgt_storage, k_dim, total_rows);
-    return ggml_get_rows(ctx0, k_2d, inp_idxs); // [k_dim, n_ctx_sel] F32
-}
 
 } // namespace
 
-llama_model_dflash::graph_dfly2_hy4::graph_dfly2_hy4(const llm_graph_params & params) :
+llama_model_dflash::graph_dfly2_hy4::graph_dfly2_hy4(const llama_model_dflash & model, const llm_graph_params & params) :
     llm_graph_context(params) {
 
+    const auto * dfly_step = params.dfly_step;
     const int64_t kv_lora_rank       = hparams.n_lora_kv;
     const int64_t n_embd_head_k_mla  = hparams.n_embd_head_k_mla();
     const int64_t n_embd_head_v_mla  = hparams.n_embd_head_v_mla();
@@ -196,11 +168,8 @@ llama_model_dflash::graph_dfly2_hy4::graph_dfly2_hy4(const llm_graph_params & pa
 
     auto raw_inp = std::make_unique<dfly_hy4_raw_input>();
 
-    // During sched_reserve (dfly_step == nullptr), reserve worst-case fused backbone + unrolled correction graph
-    const bool is_reserve = (dfly_step == nullptr);
-    const int32_t n_draft = is_reserve
-        ? std::min<int32_t>(hparams.dflash_block_size - 1, n_tokens - 1)
-        : std::min<int32_t>(dfly_step->n_draft, std::max<int32_t>(0, (int32_t) n_tokens - 1));
+    const bool is_reserve = dfly_step == nullptr;
+    const int32_t n_draft = std::min<int32_t>(is_reserve ? hparams.dflash_block_size - 1 : dfly_step->n_draft, n_tokens - 1);
     ggml_tensor * correction_context = nullptr;
     auto split_kv = [&](ggml_tensor * fused, ggml_tensor *& wk, ggml_tensor *& wv) {
         fused = ggml_cast(ctx0, fused, GGML_TYPE_F32);
@@ -211,28 +180,27 @@ llama_model_dflash::graph_dfly2_hy4::graph_dfly2_hy4(const llm_graph_params & pa
                 n_embd_head_qk_nope * fused->nb[1]);
     };
 
-    ggml_tensor * inp_tokens = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
-    ggml_set_input(inp_tokens);
-    res->t_inp_tokens = inp_tokens;
-    {
-        auto inp_tok = std::make_unique<llm_graph_input_embd>(n_embd);
-        inp_tok->tokens = inp_tokens;
-        res->add_input(std::move(inp_tok));
-    }
+    auto * inp_tokens = build_inp_tokens();
+    // The microbatch stores text positions in its first coordinate.
+    auto * inp_pos = ggml_view_1d(ctx0, build_inp_pos(), n_tokens, 0);
+    auto rotate = [&](ggml_tensor * x, ggml_tensor * pos) {
+        x = tgt_mrope ? hy_v4_flash_rope_to_neox(ctx0, x) : ggml_cont(ctx0, x);
+        return ggml_rope_ext(ctx0, x, pos, nullptr, n_rot, eff_rope_type,
+                n_ctx_orig, freq_base, freq_scale, ext_factor, attn_factor, beta_fast, beta_slow);
+    };
 
-    // Explicit draft block positions: [a, a + 1, ..., a + w - 1]
-    ggml_tensor * inp_pos = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
-    ggml_set_input(inp_pos);
-    {
-        const int32_t a0 = is_reserve ? 0 : (int32_t) dfly_step->anchor_pos;
-        std::vector<int32_t> pos_data((size_t) n_tokens);
-        for (int64_t i = 0; i < n_tokens; ++i) {
-            pos_data[(size_t) i] = a0 + (int32_t) i;
-        }
-        raw_inp->add(inp_pos, pos_data.data(), (size_t) n_tokens);
-    }
+    // Fold the key projection into the non-rotary part of each query.
+    auto build_query = [&](ggml_tensor * q, ggml_tensor * wk, ggml_tensor * pos) {
+        const size_t stride = n_embd_head_k_mla * q->nb[0];
+        auto * nope = ggml_view_3d(ctx0, q, n_embd_head_qk_nope, n_head, q->ne[1], stride, n_head * stride, 0);
+        auto * pe = ggml_view_3d(ctx0, q, n_rot, n_head, q->ne[1], stride, n_head * stride, n_embd_head_qk_nope * q->nb[0]);
+        nope = build_lora_mm(wk, ggml_permute(ctx0, nope, 0, 2, 1, 3));
+        pe = ggml_cont(ctx0, ggml_permute(ctx0, rotate(pe, pos), 0, 2, 1, 3));
+        return ggml_concat(ctx0, nope, pe, 0);
+    };
 
     ggml_tensor * raw_emb = ggml_get_rows(ctx0, tok_embd, inp_tokens); // [n_embd, n_tokens]
+    auto * anchor_emb = ggml_view_1d(ctx0, raw_emb, n_embd, 0);
     ggml_tensor * inpL = raw_emb;
     cb(inpL, "dfly_inp_embd", -1);
 
@@ -242,7 +210,6 @@ llama_model_dflash::graph_dfly2_hy4::graph_dfly2_hy4(const llm_graph_params & pa
         ggml_set_input(inp_h_prev);
         raw_inp->add(inp_h_prev, is_reserve ? nullptr : dfly_step->h_prev, (size_t) n_embd);
 
-        ggml_tensor * anchor_emb = ggml_cont(ctx0, ggml_view_2d(ctx0, raw_emb, n_embd, 1, raw_emb->nb[1], 0));
         ggml_tensor * en = build_norm(anchor_emb, model.dfly_mtp_enorm, nullptr, LLM_NORM_RMS, -1);
         ggml_tensor * hn = build_norm(inp_h_prev, model.dfly_mtp_hnorm, nullptr, LLM_NORM_RMS, -1);
         ggml_tensor * cat = ggml_concat(ctx0, en, hn, 0); // [2*n_embd, 1]
@@ -268,14 +235,6 @@ llama_model_dflash::graph_dfly2_hy4::graph_dfly2_hy4(const llm_graph_params & pa
         qr = build_norm(qr, layer.attn_q_a_norm, nullptr, LLM_NORM_RMS, il);
 
         ggml_tensor * q = build_lora_mm(layer.wq_b, qr);
-        ggml_tensor * q_nope = ggml_view_3d(ctx0, q, n_embd_head_qk_nope, n_head, n_tokens,
-                ggml_row_size(q->type, n_embd_head_k_mla),
-                ggml_row_size(q->type, n_embd_head_k_mla) * n_head, 0);
-        ggml_tensor * q_pe = ggml_view_3d(ctx0, q, n_rot, n_head, n_tokens,
-                ggml_row_size(q->type, n_embd_head_k_mla),
-                ggml_row_size(q->type, n_embd_head_k_mla) * n_head,
-                ggml_row_size(q->type, n_embd_head_qk_nope));
-
         // Draft KV projection + split [draft_kv_cmpr(512), draft_k_pe(64)]
         ggml_tensor * kv_cmpr_pe = build_lora_mm(layer.wkv_a_mqa, u);
         ggml_tensor * draft_kv_cmpr = ggml_view_2d(ctx0, kv_cmpr_pe, kv_lora_rank, n_tokens,
@@ -287,75 +246,33 @@ llama_model_dflash::graph_dfly2_hy4::graph_dfly2_hy4(const llm_graph_params & pa
 
         draft_kv_cmpr = build_norm(draft_kv_cmpr, layer.attn_kv_a_norm, nullptr, LLM_NORM_RMS, il);
 
-        // RoPE at positions a..a+w-1 (freq_base = 10000000.0 from GGUF)
-        q_pe       = tgt_mrope ? dfly_hy4_rope_to_neox(ctx0, q_pe)       : ggml_cont(ctx0, q_pe);
-        draft_k_pe = tgt_mrope ? dfly_hy4_rope_to_neox(ctx0, draft_k_pe) : ggml_cont(ctx0, draft_k_pe);
-        q_pe = ggml_rope_ext(ctx0, q_pe, inp_pos, nullptr, n_rot, eff_rope_type,
-                n_ctx_orig, freq_base, freq_scale, ext_factor, attn_factor, beta_fast, beta_slow);
-        draft_k_pe = ggml_rope_ext(ctx0, draft_k_pe, inp_pos, nullptr, n_rot, eff_rope_type,
-                n_ctx_orig, freq_base, freq_scale, ext_factor, attn_factor, beta_fast, beta_slow);
+        draft_k_pe = rotate(draft_k_pe, inp_pos);
 
-        // Absorb wk_b into q_nope: [192, 512, 32] x [192, w, 32] -> [512, w, 32]
         ggml_tensor * wk, * wv;
         split_kv(layer.wkv_b, wk, wv);
-        ggml_tensor * q_nope_abs = build_lora_mm(wk, ggml_permute(ctx0, q_nope, 0, 2, 1, 3));
-        ggml_tensor * q_pe_t     = ggml_cont(ctx0, ggml_permute(ctx0, q_pe, 0, 2, 1, 3)); // [64, w, 32]
-        ggml_tensor * Qcur       = ggml_concat(ctx0, q_nope_abs, q_pe_t, 0);              // [576, w, 32]
+        auto * Qcur = build_query(q, wk, inp_pos);
 
         // Draft K = [draft_kv_cmpr(512) | draft_k_pe(64)] -> [576, w]
         ggml_tensor * draft_k = ggml_concat(ctx0, draft_kv_cmpr,
                 ggml_reshape_2d(ctx0, draft_k_pe, n_rot, n_tokens), 0);
 
-        // Read-only gather of target's cached MLA KV latents [576, n_ctx_sel] + concat with draft_k
-        int64_t n_ctx_sel = 0;
-        ggml_tensor * k_all = draft_k;
-        if (!is_reserve) {
-            n_ctx_sel = (int64_t) dfly_step->ctx_cells[il].size();
-            ggml_tensor * inp_idxs = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_ctx_sel);
-            ggml_set_input(inp_idxs);
-            raw_inp->add(inp_idxs, dfly_step->ctx_cells[il].data(), (size_t) n_ctx_sel);
-
-            ggml_tensor * k_ctx = dfly_hy4_gather_tgt_k(ctx0, dfly_step->k_tgt_storage[il], inp_idxs, k_dim);
-            correction_context = k_ctx;
-            k_all = ggml_concat(ctx0, k_ctx, draft_k, 1); // [576, n_ctx_sel + w]
+        if (dfly_step) {
+            const auto & cells = dfly_step->ctx_cells[il];
+            auto * indices = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, cells.size());
+            ggml_set_input(indices);
+            raw_inp->add(indices, cells.data(), cells.size());
+            auto * storage = dfly_step->k_tgt_storage[il];
+            GGML_ASSERT(storage->ne[0] == k_dim);
+            correction_context = ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, storage, k_dim, ggml_nrows(storage)), indices);
         } else {
-            const int64_t reserve_ctx = std::min<int64_t>(
-                    hparams.dflash_target_index_topk, n_ctx);
-            n_ctx_sel = reserve_ctx;
-            ggml_tensor * k_ctx = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, k_dim, n_ctx_sel), 0.0f);
-            correction_context = k_ctx;
-            k_all = ggml_concat(ctx0, k_ctx, draft_k, 1);
+            const int64_t capacity = std::min<int64_t>(hparams.indexer_top_k, n_ctx);
+            correction_context = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, k_dim, capacity);
         }
-
-        const int64_t n_kv_all = n_ctx_sel + n_tokens;
-        ggml_tensor * kqv = nullptr;
-        if (cparams.flash_attn) {
-            ggml_tensor * k_all_f16 = ggml_cast(ctx0, ggml_reshape_4d(ctx0, k_all, k_dim, n_kv_all, 1, 1), GGML_TYPE_F16);
-            ggml_tensor * v_all_f16 = ggml_view_4d(ctx0, k_all_f16, kv_lora_rank, n_kv_all, 1, 1,
-                    k_all_f16->nb[1], k_all_f16->nb[2], k_all_f16->nb[3], 0);
-            ggml_tensor * q_fa = ggml_reshape_4d(ctx0, Qcur, k_dim, n_tokens, n_head, 1);
-
-            ggml_tensor * fa = ggml_flash_attn_ext(ctx0, q_fa, k_all_f16, v_all_f16, nullptr, kq_scale, 0.0f, 0.0f);
-            ggml_flash_attn_ext_set_sinks(fa, layer.attn_sinks);
-            ggml_prec_set_acc(fa, GGML_PREC_F32);
-            // fa is [kv_lora, n_head, n_tokens, 1] -> permute to [kv_lora, n_tokens, n_head]
-            kqv = ggml_permute(ctx0, fa, 0, 2, 1, 3);
-        } else {
-            ggml_tensor * k_all_3d = ggml_reshape_3d(ctx0, k_all, k_dim, n_kv_all, 1);
-            ggml_tensor * v_all_3d = ggml_view_3d(ctx0, k_all_3d, kv_lora_rank, n_kv_all, 1,
-                    k_all_3d->nb[1], k_all_3d->nb[2], 0);
-            ggml_tensor * kq = ggml_mul_mat(ctx0, k_all_3d, Qcur); // [n_kv_all, n_tokens, n_head]
-
-            kq = ggml_soft_max_ext(ctx0, kq, nullptr, kq_scale, 0.0f);
-            ggml_soft_max_add_sinks(kq, layer.attn_sinks);
-
-            ggml_tensor * v_t = ggml_cont(ctx0, ggml_transpose(ctx0, v_all_3d)); // [n_kv_all, kv_lora, 1]
-            kqv = ggml_mul_mat(ctx0, v_t, kq);                                   // [kv_lora, n_tokens, n_head]
-        }
-
-        // Decompress V latent via wv_b: [512, 256, 32] x [512, w, 32] -> [256, w, 32]
-        kqv = build_lora_mm(wv, kqv);
-        kqv = ggml_cont_2d(ctx0, ggml_permute(ctx0, kqv, 0, 2, 1, 3), n_embd_head_v_mla * n_head, n_tokens); // [8192, w]
+        auto * keys = ggml_concat(ctx0, correction_context, draft_k, 1);
+        keys = ggml_reshape_3d(ctx0, keys, k_dim, 1, keys->ne[1]);
+        auto * values = ggml_view_3d(ctx0, keys, kv_lora_rank, 1, keys->ne[2], keys->nb[1], keys->nb[2], 0);
+        auto * kqv = build_attn_mha(ggml_permute(ctx0, Qcur, 0, 2, 1, 3), keys, values,
+                nullptr, nullptr, nullptr, nullptr, layer.attn_sinks, wv, 0, kq_scale, il);
 
         // Gated MLA output: sigmoid(attn_gate(u)) * kqv -> wo -> post_attention_norm -> residual
         ggml_tensor * gate = ggml_sigmoid(ctx0, build_lora_mm(layer.wqkv_gate, u));
@@ -368,15 +285,7 @@ llama_model_dflash::graph_dfly2_hy4::graph_dfly2_hy4(const llm_graph_params & pa
         inpL = ggml_add(ctx0, inpL, attn_out);
 
         auto * ffn_in = build_norm(inpL, layer.ffn_norm, nullptr, LLM_NORM_RMS, il);
-        auto * router = build_lora_mm(layer.ffn_gate_inp, ffn_in);
-        auto * routed = build_moe_ffn(build_lora_mm(layer.ffn_routed_down, ffn_in), nullptr,
-                layer.ffn_up_exps, layer.ffn_gate_exps, layer.ffn_down_exps, layer.ffn_exp_probs_b,
-                n_expert, n_expert_used, LLM_FFN_SILU, hparams.expert_weights_norm, hparams.expert_weights_scale,
-                (llama_expert_gating_func_type) hparams.expert_gating_func, il, router);
-        routed = build_lora_mm(layer.ffn_routed_up, routed);
-        auto * shared = build_ffn(ffn_in, layer.ffn_up_shexp, nullptr, layer.ffn_gate_shexp, nullptr,
-                layer.ffn_down_shexp, nullptr, nullptr, LLM_FFN_SILU, LLM_FFN_PAR, il);
-        auto * ffn_out = build_norm(ggml_add(ctx0, routed, shared), layer.ffn_post_norm, nullptr, LLM_NORM_RMS, il);
+        auto * ffn_out = build_norm(build_hy4_latent_moe(model, ffn_in, il), layer.ffn_post_norm, nullptr, LLM_NORM_RMS, il);
         cb(ffn_out, "ffn_out", il);
 
         inpL = ggml_add(ctx0, inpL, ffn_out);
@@ -398,22 +307,18 @@ llama_model_dflash::graph_dfly2_hy4::graph_dfly2_hy4(const llm_graph_params & pa
     const int64_t n_vocab = (int64_t) model.vocab.n_tokens();
     const bool need_probs = is_reserve || dfly_step->need_probs;
 
-    ggml_tensor * e_anchor      = ggml_cont(ctx0, ggml_view_2d(ctx0, raw_emb, n_embd, 1, raw_emb->nb[1], 0));
-    ggml_tensor * e_anchor_norm = build_norm(e_anchor, model.dfly_hc_enorm, nullptr, LLM_NORM_RMS, -1);
+    ggml_tensor * e_anchor_norm = build_norm(anchor_emb, model.dfly_hc_enorm, nullptr, LLM_NORM_RMS, -1);
     ggml_tensor * h_norm_all    = build_norm(out_h,    model.dfly_hc_hnorm, nullptr, LLM_NORM_RMS, -1); // [n_embd, w]
 
     ggml_tensor * corr_wk, * corr_wv;
     split_kv(model.dfly_corr_kvb, corr_wk, corr_wv);
-    auto rotate_at = [&](ggml_tensor * x, int slot) {
-        auto * pos = ggml_view_1d(ctx0, inp_pos, 1, slot * inp_pos->nb[0]);
-        x = tgt_mrope ? dfly_hy4_rope_to_neox(ctx0, x) : ggml_cont(ctx0, x);
-        return ggml_rope_ext(ctx0, x, pos, nullptr, n_rot, eff_rope_type,
-                n_ctx_orig, freq_base, freq_scale, ext_factor, attn_factor, beta_fast, beta_slow);
+    auto slot_pos = [&](int slot) {
+        return ggml_view_1d(ctx0, inp_pos, 1, slot * inp_pos->nb[0]);
     };
     auto block_key = [&](ggml_tensor * input, int slot) {
         auto * kv = build_lora_mm(model.dfly_corr_kv, input);
         auto * k = build_norm(ggml_view_1d(ctx0, kv, kv_lora_rank, 0), model.dfly_corr_knorm, nullptr, LLM_NORM_RMS, -1);
-        auto * pe = rotate_at(ggml_view_1d(ctx0, kv, n_rot, kv_lora_rank * kv->nb[0]), slot);
+        auto * pe = rotate(ggml_view_1d(ctx0, kv, n_rot, kv_lora_rank * kv->nb[0]), slot_pos(slot));
         return ggml_concat(ctx0, k, pe, 0);
     };
     auto * h0 = ggml_view_1d(ctx0, h_norm_all, n_embd, 0);
@@ -426,13 +331,8 @@ llama_model_dflash::graph_dfly2_hy4::graph_dfly2_hy4(const llm_graph_params & pa
         ggml_tensor * h_j      = ggml_cont(ctx0, ggml_view_2d(ctx0, out_h,      n_embd, 1, out_h->nb[1],      (size_t) j * out_h->nb[1]));
         ggml_tensor * h_j_norm = ggml_cont(ctx0, ggml_view_2d(ctx0, h_norm_all, n_embd, 1, h_norm_all->nb[1], (size_t) j * h_norm_all->nb[1]));
 
-        ggml_tensor * e_j_norm = nullptr;
-        if (j == 1) {
-            e_j_norm = e_anchor_norm;
-        } else {
-            ggml_tensor * prev_e = ggml_get_rows(ctx0, tok_embd, prev_tok_t); // [n_embd, 1]
-            e_j_norm = build_norm(prev_e, model.dfly_hc_enorm, nullptr, LLM_NORM_RMS, -1);
-        }
+        auto * e_j_norm = j == 1 ? e_anchor_norm :
+            build_norm(ggml_get_rows(ctx0, tok_embd, prev_tok_t), model.dfly_hc_enorm, nullptr, LLM_NORM_RMS, -1);
 
         // The correction projections take hidden state before token embedding.
         ggml_tensor * c_in = ggml_concat(ctx0, h_j_norm, e_j_norm, 0); // [2*n_embd, 1]
@@ -442,11 +342,7 @@ llama_model_dflash::graph_dfly2_hy4::graph_dfly2_hy4(const llm_graph_params & pa
         ggml_tensor * c_delta = build_lora_mm(model.dfly_hc_down, ggml_mul(ctx0, cg, cu));
         auto * q = build_lora_mm(model.dfly_corr_qb, build_norm(build_lora_mm(model.dfly_corr_qa, c_in),
                     model.dfly_corr_qnorm, nullptr, LLM_NORM_RMS, -1));
-        const size_t stride = n_embd_head_k_mla * q->nb[0];
-        auto * qn = ggml_view_3d(ctx0, q, n_embd_head_qk_nope, 1, n_head, stride, stride, 0);
-        auto * qp = ggml_view_3d(ctx0, q, n_rot, n_head, 1, stride, n_head * stride, n_embd_head_qk_nope*q->nb[0]);
-        qp = ggml_cont(ctx0, ggml_permute(ctx0, rotate_at(qp, j), 0, 2, 1, 3));
-        auto * query = ggml_concat(ctx0, build_lora_mm(corr_wk, qn), qp, 0);
+        auto * query = build_query(q, corr_wk, slot_pos(j));
         auto attend = [&](ggml_tensor * keys, ggml_tensor * bias, ggml_tensor * sink) {
             auto * scores = ggml_scale(ctx0, ggml_mul_mat(ctx0, keys, query), kq_scale);
             if (bias) {
@@ -461,10 +357,8 @@ llama_model_dflash::graph_dfly2_hy4::graph_dfly2_hy4(const llm_graph_params & pa
         block_keys = ggml_concat(ctx0, block_keys, block_key(c_in, j), 1);
         auto * distances = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, j+1);
         ggml_set_input(distances);
-        std::vector<int32_t> distance(j+1);
-        for (int k = 0; k <= j; ++k) {
-            distance[k] = j-k;
-        }
+        std::vector<int32_t> distance(j + 1);
+        std::iota(distance.rbegin(), distance.rend(), 0);
         raw_inp->add(distances, distance.data(), distance.size());
         auto * rel = ggml_get_rows(ctx0, ggml_cont(ctx0, ggml_transpose(ctx0, model.dfly_block_rel_bias)), distances);
         rel = ggml_reshape_3d(ctx0, ggml_cont(ctx0, ggml_transpose(ctx0, rel)), j+1, 1, n_head);

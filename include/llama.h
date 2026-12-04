@@ -1233,7 +1233,7 @@ extern "C" {
     // Capture sparse target rows for a paired DFly2 draft.
     LLAMA_API void llama_set_dfly_capture_model(struct llama_context * ctx_tgt, const struct llama_model * model_dft);
 
-    // Draft at most n_draft_max tokens using the paired target. h_prev has n_embd floats from anchor_pos - 1.
+    // Draft at most n_draft_max tokens using the paired target. Pass NULL for the captured state, or n_embd floats from anchor_pos - 1.
     // draft_out and optional draft_probs_out each have room for n_draft_max entries. Returns the number written.
     LLAMA_API int32_t llama_dfly_draft(
             struct llama_context * ctx_dft,
