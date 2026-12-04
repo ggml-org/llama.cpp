@@ -12,6 +12,10 @@
 #include <limits>
 #include <vector>
 
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
+
 namespace {
 
 constexpr size_t FREETPU_BUFFER_ALIGNMENT = 64;
@@ -509,7 +513,11 @@ static const char * ggml_backend_freetpu_reg_get_name(ggml_backend_reg_t reg) {
 
 static size_t ggml_backend_freetpu_reg_get_device_count(ggml_backend_reg_t reg) {
     GGML_UNUSED(reg);
-    return 1;
+#if defined(__linux__)
+    return access("/dev/edgetpu-soc", R_OK | W_OK) == 0 ? 1 : 0;
+#else
+    return 0;
+#endif
 }
 
 static ggml_backend_dev_t ggml_backend_freetpu_reg_get_device(ggml_backend_reg_t reg, size_t index) {
