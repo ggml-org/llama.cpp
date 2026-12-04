@@ -287,6 +287,7 @@
 				draftSidecars={showTriggerBadges ? selectedOption.draftSidecars : []}
 				hideOrgName={!showOrgName || isDefaultOrgModel(selectedOption.model)}
 				hideQuantization={showTriggerBadges ? undefined : true}
+				hideTags
 				modelId={selectedOption.model}
 			/>
 
@@ -436,6 +437,7 @@
 							draftSidecars={showTriggerBadges ? selectedOption.draftSidecars : []}
 							hideOrgName={!showOrgName || isDefaultOrgModel(selectedOption.model)}
 							hideQuantization={showTriggerBadges ? undefined : true}
+							hideTags
 							modelId={selectedOption.model}
 						/>
 					{/if}

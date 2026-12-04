@@ -57,6 +57,7 @@ export const SETTINGS_KEYS = {
 	SAMPLERS: 'samplers',
 	SEND_ON_ENTER: 'sendOnEnter',
 	SHOW_AGENTIC_TURN_STATS: 'showAgenticTurnStats',
+	SHOW_ALL_MODEL_BADGES_IN_SELECTOR: 'showAllModelBadgesInSelector',
 	SHOW_BUILD_VERSION: 'showBuildVersion',
 	SHOW_FULL_PATH_IN_MENTIONS: 'showFullPathInMentions',
 	// Display

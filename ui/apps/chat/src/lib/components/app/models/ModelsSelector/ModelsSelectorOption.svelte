@@ -16,8 +16,7 @@
 		ModelCapabilities,
 		ModelId,
 		ModelLoadControl,
-		ModelRowActions,
-		ModelVoiceRole
+		ModelRowActions
 	} from '#lib/components/app/index.ts';
 	import {
 		MODEL_LOAD_ICONS,
@@ -25,6 +24,7 @@
 		SETTINGS_KEYS
 	} from '#lib/constants/index.ts';
 	import { ServerModelStatus } from '#lib/enums/index.ts';
+	import { ModelsService } from '#lib/services/models.service.ts';
 	import {
 		modelsStore,
 		serverStore,
@@ -84,8 +84,16 @@
 	let rowTitle = $derived(loadTitle ? `${loadTitle} · ${option.model}` : option.model);
 	let quant = $derived(quantOf(option));
 	let draftBadges = $derived(badgedDraftSidecars(option));
+	// a lone file's own quant, which its row wears beside the name; none when the id names none
+	let fileQuant = $derived(
+		option.parsedId?.quantization ?? ModelsService.parseModelId(option.model).quantization ?? null
+	);
 	let showCapabilities = $derived(
 		settingsStore.config[SETTINGS_KEYS.SHOW_MODEL_CAPABILITIES_IN_SELECTOR] ?? false
+	);
+	// the parameters, the quant and the drafts by default; the tags and aliases on request
+	let showAllBadges = $derived(
+		settingsStore.config[SETTINGS_KEYS.SHOW_ALL_MODEL_BADGES_IN_SELECTOR] === true
 	);
 	// the part this model plays in voice input, which its line above badges and this row's menu names
 	let voiceRole = $derived(voiceStore.roleOf(option.model));
@@ -208,20 +216,29 @@
 
 			<span class="flex min-w-0 flex-1 items-center gap-1.5">
 				<ModelId
-					aliases={option.aliases}
+					aliases={showAllBadges ? option.aliases : undefined}
 					class="min-w-0"
-					draftSidecars={draftBadges}
 					hideCapabilities
 					hideModalities
 					{hideOrgName}
 					hideQuantization
+					hideTags={showAllBadges ? undefined : true}
 					modalities={option.modalities}
 					modelId={option.model}
 					nameClass={MODELS_SELECTOR_NAME_CLASS}
 					tags={option.tags}
 				/>
 
-				<ModelVoiceRole model={option.model} />
+				<!-- the quant and the drafts as a file's row wears them, each draft with its own quant -->
+				{#if fileQuant}
+					<Badge class="h-5 shrink-0 px-1.5 text-caption-sm" variant="secondary">
+						{fileQuant}
+					</Badge>
+				{/if}
+
+				{#if draftBadges.length > 0}
+					<ModelDraftSidecars draftSidecars={draftBadges} showQuant />
+				{/if}
 			</span>
 
 			{#if showCapabilities}

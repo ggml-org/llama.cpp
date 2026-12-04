@@ -418,6 +418,14 @@ export const SETTINGS_REGISTRY: SettingsSectionEntry[] = [
 			},
 			{
 				defaultValue: false,
+				help: 'The models selector list shows the parameters, quantization and drafts of each model. On, it also shows the rest of its badges: tags (e.g. "chat", "Instruct") and aliases.',
+				key: SETTINGS_KEYS.SHOW_ALL_MODEL_BADGES_IN_SELECTOR,
+				label: 'Show all model badges in models selector',
+				lockedBy: SETTINGS_KEYS.SHOW_RAW_MODEL_NAMES,
+				type: SettingsFieldType.CHECKBOX
+			},
+			{
+				defaultValue: false,
 				help: 'Display the organization name alongside model names in the models selector: its button, and the rows of its dropdown and sheet.',
 				key: SETTINGS_KEYS.SHOW_MODEL_ORG_NAME,
 				label: 'Show organization name in model selector',

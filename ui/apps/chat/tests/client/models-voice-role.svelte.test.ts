@@ -1,7 +1,6 @@
-// Guards how the model picker shows each model's part in voice input: a badge for a
-// speech-to-text model and for a chat model that hears, nothing for one that can't, and a
-// microphone among the row's actions that links a model to the conversation's dictation and
-// unlinks the chosen one again; the model that is lit is the one linked, and it hangs under the
+// Guards how the model picker shows each model's part in voice input: no badge on any row, and a
+// microphone among the actions of a model that hears, which links it to the conversation's
+// dictation and unlinks the chosen one again; the model that is lit is the one linked, and it hangs under the
 // conversation's own row, behind a branch stroke, which asks before the conversation switches
 // to it. Unlinking frees the model's memory, so it asks as well.
 
@@ -128,15 +127,15 @@ function dictating(container: HTMLElement): string[] {
 }
 
 describe('voice roles in the model picker', () => {
-	it('badges a speech-to-text model and a chat model that hears', () => {
+	it('leaves a model that hears to its microphone, with no badge for its role', () => {
 		useTranscriptionModel(OMNI.model);
 
 		const screen = renderList(CHAT.model);
 
 		expect(roles(screen.container)).toEqual({
-			[ASR.model]: 'transcription',
+			[ASR.model]: null,
 			[CHAT.model]: null,
-			[OMNI.model]: 'voice'
+			[OMNI.model]: null
 		});
 	});
 
@@ -229,10 +228,10 @@ describe('voice roles in the model picker', () => {
 		expect(chatRow(screen.container)?.compareDocumentPosition(branchEl as HTMLElement) ?? 0).toBe(
 			Node.DOCUMENT_POSITION_FOLLOWING
 		);
-		// the row keeps the badge that says what the model does
+		// its row's microphone is the lit one, which says what the model does there
 		expect(
-			branchEl?.querySelector('[data-slot="model-voice-role"]')?.getAttribute('data-role')
-		).toBe('transcription');
+			branchEl?.querySelector<HTMLElement>('[data-slot="model-dictation-action"]')?.dataset.dictates
+		).toBeDefined();
 	});
 
 	it('asks before the conversation switches to the model it dictates with', async () => {
@@ -282,6 +281,5 @@ describe('voice roles in the model picker', () => {
 		const screen = renderList(CHAT.model);
 
 		expect(dictating(screen.container)).toEqual([ASR.model]);
-		expect(roles(screen.container)[OMNI.model]).toBe('voice');
 	});
 });

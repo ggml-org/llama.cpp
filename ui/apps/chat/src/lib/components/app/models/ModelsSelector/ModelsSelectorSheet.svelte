@@ -10,7 +10,6 @@
 <script lang="ts">
 	import ModelAvatar from '../ModelAvatar.svelte';
 	import ModelId from '../ModelId.svelte';
-	import ModelVoiceRole from '../ModelVoiceRole.svelte';
 	import ModelsSelectorReasoning from './ModelsSelectorReasoning.svelte';
 	import { SearchInput } from '@ggml-org/llama-ui/app/forms';
 	import {
@@ -253,6 +252,10 @@
 			?.scrollIntoView({ block: 'nearest' });
 	});
 
+	let showAllBadges = $derived(
+		settingsStore.config[SETTINGS_KEYS.SHOW_ALL_MODEL_BADGES_IN_SELECTOR] === true
+	);
+
 	// the height of the sheet's floating foot, which the list keeps clear below its last row
 	let footHeight = $state(0);
 
@@ -300,17 +303,18 @@
 		{/snippet}
 
 		<span class="flex min-w-0 flex-1 items-center gap-1.5">
+			<!-- the parameters, the quant and the drafts; the tags on request -->
 			<ModelId
 				class="min-w-0"
 				draftSidecars={item.option.draftSidecars}
 				hideCapabilities
 				hideModalities
 				{hideOrgName}
+				hideQuantization={false}
+				hideTags={showAllBadges ? undefined : true}
 				modelId={item.option.model}
 				tags={item.option.tags}
 			/>
-
-			<ModelVoiceRole model={item.option.model} />
 		</span>
 
 		<!-- what the model does now: the chat's, or the one that transcribes dictation -->

@@ -12,7 +12,6 @@
 	import ModelId from '../ModelId.svelte';
 	import ModelLoadControl from '../ModelLoadControl.svelte';
 	import ModelRowActions from '../ModelRowActions.svelte';
-	import ModelVoiceRole from '../ModelVoiceRole.svelte';
 	import { ModelDraftSidecars } from '@ggml-org/llama-ui/models';
 	import { Badge } from '@ggml-org/llama-ui/ui/badge';
 	import { ChevronDown, ChevronRight } from '@lucide/svelte';
@@ -71,6 +70,10 @@
 	let showCapabilities = $derived(
 		settingsStore.config[SETTINGS_KEYS.SHOW_MODEL_CAPABILITIES_IN_SELECTOR] ?? false
 	);
+	// the parameters, the quant and the drafts by default; the tags and aliases on request
+	let showAllBadges = $derived(
+		settingsStore.config[SETTINGS_KEYS.SHOW_ALL_MODEL_BADGES_IN_SELECTOR] === true
+	);
 
 	function handleKeydown(event: KeyboardEvent): void {
 		if (event.key === KeyboardKey.SPACE) event.preventDefault();
@@ -99,20 +102,19 @@
 	<span class="flex min-w-0 flex-1 items-center gap-1.5">
 		<!-- no quant and no draft of its own: those belong to the files, except folded below -->
 		<ModelId
-			aliases={option.aliases}
+			aliases={showAllBadges ? option.aliases : undefined}
 			class="min-w-0"
 			hideCapabilities
 			hideModalities
 			{hideOrgName}
 			hideQuantization
+			hideTags={showAllBadges ? undefined : true}
 			modalities={option.modalities}
 			modelId={option.model}
 			nameClass={MODELS_SELECTOR_NAME_CLASS}
 			tags={option.tags}
 			title={option.model}
 		/>
-
-		<ModelVoiceRole model={option.model} />
 
 		{#if !expanded && badgeFile}
 			<!-- folded, the line is an ordinary option again: the quant and the drafts of the one file
