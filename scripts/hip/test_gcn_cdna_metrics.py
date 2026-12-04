@@ -105,6 +105,42 @@ class MetricsTests(unittest.TestCase):
         self.assertIn('VGPRs Spill: 2 -> 1 (improved)', output)
         self.assertIn('Occupancy [waves/SIMD]: 5 -> 6 (improved)', output)
 
+    def test_duplicate_kernel_vgpr_limit_uses_worst_total(self):
+        for first, second, expected in (((256, 8), (96, 0), 264), ((96, 0), (256, 8), 264),
+                                        ((256, 0), (64, 32), 256), ((128, 16), (96, 32), 144),
+                                        ((256, 1), (256, 0), 257)):
+            with self.subTest(first=first, second=second):
+                for filename, usage in (('a.opt.yaml', first), ('sub/b.opt.yaml', second)):
+                    write_records(self.pr, filename, {'same': {'NumVGPR': usage[0], 'VGPRSpill': usage[1]}})
+                data = metrics.parse_remarks(self.pr)
+                self.assertEqual(data['same']['vgpr_usage'], [first, second])
+                self.assertEqual(max(map(sum, data['same']['vgpr_usage'])), expected)
+                rows = []
+                with redirect_stdout(io.StringIO()) as out:
+                    self.assertEqual(metrics.check_vgpr(data, 'PR', rows), int(expected > 256))
+                if expected > 256:
+                    self.assertIn(f'Total VGPRs: {expected}', out.getvalue())
+                    self.assertEqual(rows, [('vgpr_total', 'same', 'wkv.cu:69', 256, expected, 'regression')])
+                else:
+                    self.assertFalse(rows)
+                    self.assertNotIn('Total VGPRs', out.getvalue())
+
+    def test_vgpr_limit_does_not_pair_missing_remarks_across_files(self):
+        write_records(self.pr, 'a.opt.yaml', {'same': {'NumVGPR': 256}})
+        write_records(self.pr, 'b.opt.yaml', {'same': {'VGPRSpill': 1}})
+        data = metrics.parse_remarks(self.pr)
+        self.assertEqual(data['same']['vgpr_usage'], [(256, 0), (0, 1)])
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(metrics.check_vgpr(data, 'PR'), 0)
+
+    def test_duplicate_vgpr_remark_in_one_file_fails(self):
+        for key in ('NumVGPR', 'VGPRSpill'):
+            with self.subTest(key=key):
+                path = write_records(self.pr, 'a.opt.yaml', {'same': {key: 1}})
+                path.write_text(path.read_text() * 2)
+                with self.assertRaisesRegex(ValueError, f'Duplicate {key} remark for same in .*a.opt.yaml'):
+                    metrics.parse_remarks(self.pr)
+
     def test_added_removed_deltas_and_markdown(self):
         write_records(self.base, 'a.opt.yaml', {'removed': {'Occupancy': 5, 'VGPRSpill': 2}, 'same': {'Occupancy': 4}})
         write_records(self.pr, 'a.opt.yaml', {'added': {'Occupancy': 6, 'SGPRSpill': 1}, 'same': {'Occupancy': 5}})

@@ -102,8 +102,9 @@ def parse_remarks(filepath):
     if not files:
         raise ValueError(f'No optimization records found in {filepath}')
 
-    functions = defaultdict(lambda: {'vgprs': [], 'occupancy': [], 'vgpr_spill': [], 'sgpr_spill': [], 'location': ''})
+    functions = defaultdict(lambda: {'vgprs': [], 'occupancy': [], 'vgpr_spill': [], 'sgpr_spill': [], 'vgpr_usage': [], 'location': ''})
     for file in files:
+        vgpr_records: dict[str, dict[str, int]] = defaultdict(dict)
         with file.open('r') as f:
             for remark in yaml.load_all(f, Loader=RemarkLoader):
                 if not isinstance(remark, dict) or remark.get('Pass') != 'kernel-resource-usage':
@@ -122,9 +123,17 @@ def parse_remarks(filepath):
                 except (TypeError, ValueError) as exc:
                     raise ValueError(f'Invalid {key} value for {name} in {file}') from exc
                 cast(list[int], functions[name][REMARK_NAMES[key]]).append(value)
+                if key in ('NumVGPR', 'VGPRSpill'):
+                    record = vgpr_records[name]
+                    if key in record:
+                        raise ValueError(f'Duplicate {key} remark for {name} in {file}')
+                    record[key] = value
                 location = remark.get('DebugLoc') or {}
                 if location.get('File') and location.get('Line'):
                     functions[name]['location'] = f"{Path(location['File']).name}:{location['Line']}"
+
+        for name, record in vgpr_records.items():
+            cast(list[tuple[int, int]], functions[name]['vgpr_usage']).append((record.get('NumVGPR', 0), record.get('VGPRSpill', 0)))
 
     if not functions:
         raise ValueError(f'No kernel resource usage remarks found in {filepath}')
@@ -163,8 +172,7 @@ def check_vgpr(functions, filepath, rows=None):
     found_issues = False
     violations = []
     for name, data in sorted(functions.items()):
-        vgprs = data['vgprs'][-1] if data['vgprs'] else 0
-        spill = data['vgpr_spill'][-1] if data['vgpr_spill'] else 0
+        vgprs, spill = max(data['vgpr_usage'], key=sum, default=(0, 0))
         if vgprs + spill > 256:
             violations.append((name, vgprs, spill))
     names = demangle_names(name for name, _, _ in violations)
