@@ -185,6 +185,7 @@ enum llm_arch {
     LLM_ARCH_K2_HORIZON,
     LLM_ARCH_BEAM,
     LLM_ARCH_KOLIBRI1,
+    LLM_ARCH_DOMYN_EDGE,
     LLM_ARCH_UNKNOWN,
 };
 
