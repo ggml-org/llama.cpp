@@ -172,8 +172,9 @@ struct hmx_fa_vtcm_layout {
     size_t total_bytes;
 };
 
-#define FA_MAX_KV_BLOCKS 1024
-#define FA_MAX_ROW_TILES 128
+#define FA_MAX_KV_BLOCKS       1024
+#define FA_MAX_KV_BLOCKS_CMASK 512
+#define FA_MAX_ROW_TILES       128
 
 struct hmx_fa_layout_params {
     int    kernel_type;
@@ -292,7 +293,7 @@ static inline void hmx_fa_vtcm_layout_build(struct hmx_fa_vtcm_layout * L,
     VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_b, off_do_tiles,   do_tile_size, is_w8a8);
     VTCM_LAYOUT_ALLOC(off_group_b, off_s_rowmax,      col_vec_size);
     VTCM_LAYOUT_ALLOC(off_group_b, off_p_rowsum,      col_vec_size);
-    VTCM_LAYOUT_ALLOC(off_group_b, off_row_bufs,      row_vec_size * (is_w8a8 ? 4 : 2) * n_hvx);
+    VTCM_LAYOUT_ALLOC(off_group_b, off_row_bufs,      row_vec_size * 4 * n_hvx);
     VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_b, off_k_scales[0],  k_scales_size,  is_w8a8);
     VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_b, off_k_scales[1],  k_scales_size,  is_w8a8 && pipeline);
     VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_b, off_v_scales[0],  v_scales_size,  is_w8a8);
@@ -447,19 +448,12 @@ static inline int hmx_fa_find_chunk_size(struct hmx_fa_layout_params * p,
     const bool   can_pipeline = (kv_len >= FA_MIN_KV_BLOCKS * bc_unit && n_hvx >= 2 && (!p->has_mask || p->mask_broadcast));
 
     // Br_max: largest Br aligned to br_unit that does not exceed qo_len.
-    size_t Br_max = qo_len >= br_unit ? hex_align_down(qo_len, br_unit) : br_unit;
-    if (!is_w8a8 && Br_max > 256) {
-        Br_max = hex_align_down(256, br_unit);
-    }
+    const size_t Br_max = qo_len >= br_unit ? hex_align_down(qo_len, br_unit) : br_unit;
 
     // Pipeline constraint: cap Bc so n_kv_blocks >= FA_MIN_KV_BLOCKS.
     // Only relax when kv_len is too short to form enough blocks.
     size_t Bc_limit     = can_pipeline ? hex_align_down(kv_len / FA_MIN_KV_BLOCKS, bc_unit) :
                                          (kv_len >= bc_unit ? hex_align_down(kv_len, bc_unit) : bc_unit);
-    // Cap Bc at 256 for FP16 causal block-skipping, unrolled HMX o_update (n_col_tiles <= 8), and 8-bit tile_mask.
-    if (!is_w8a8 && Bc_limit > 256 && kv_len <= 256 * FA_MAX_KV_BLOCKS) {
-        Bc_limit = 256;
-    }
     // For small-Q SWA-sized KV caches (qo_len <= 16, kv_len <= 2048), cap Bc at 256 for block-skipping granularity
     if (qo_len <= 16 && kv_len <= 2048 && Bc_limit > 256) {
         Bc_limit = 256;

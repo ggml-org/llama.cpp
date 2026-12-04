@@ -218,11 +218,11 @@ static inline void hmx_fa_o_update_tile_masked(
     const __fp16 * v_tile_in,
     __fp16 *       o_tile_out,
     size_t         n_col_tiles,
-    uint8_t        cmask
+    uint32_t       cmask
 ) {
     // Fast path for any contiguous run of set bits (causal prefix or SWA window).
-    const uint32_t c_lo    = (uint32_t) __builtin_ctz((unsigned int) cmask);
-    const uint32_t shifted = ((unsigned int) cmask) >> c_lo;
+    const uint32_t c_lo    = (uint32_t) __builtin_ctz(cmask);
+    const uint32_t shifted = cmask >> c_lo;
     if ((shifted & (shifted + 1u)) == 0u) {
         const uint32_t n_run = 32u - (uint32_t) __builtin_clz(shifted);
         hmx_fa_o_update_tile_deep(
