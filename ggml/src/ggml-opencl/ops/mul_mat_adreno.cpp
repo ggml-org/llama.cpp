@@ -1,6 +1,8 @@
 #include "../cl-common.h"
 #include "../ops.h"
 
+#include <climits>
+
 #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
 static bool ggml_cl_coopk_dp4a_enabled(const ggml_backend_opencl_context * backend_ctx) {
     static const char * const env = getenv("GGML_OPENCL_COOPK_DP4A");

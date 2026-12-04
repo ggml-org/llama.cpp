@@ -1,6 +1,7 @@
 #include "../cl-common.h"
 #include "../ops.h"
 
+#include <climits>
 #include <initializer_list>
 
 void ggml_cl_moe_combine_fused(ggml_backend_t backend, const ggml_tensor * mul, const ggml_tensor * dst) {
