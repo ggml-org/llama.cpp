@@ -16663,16 +16663,6 @@ void ggml_backend_vk_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor
         return;
     }
 
-    // GGML_VK_BAR_STATS=2: name the tensors behind synchronous writes > 64 KiB to a discrete GPU (first 40)
-    static const int bar_names = [] { const char * e = getenv("GGML_VK_BAR_STATS"); return e ? atoi(e) : 0; }();
-    if (bar_names >= 2 && size > 65536 && !buf->device->uma) {
-        static std::atomic<int> nlog{0};
-        if (nlog++ < 40) {
-            fprintf(stderr, "ggml_vulkan: BAR set_tensor %s: %s %s [%lld,%lld,%lld,%lld] %zu bytes\n", buf->device->name.c_str(), tensor->name,
-                    ggml_type_name(tensor->type), (long long) tensor->ne[0], (long long) tensor->ne[1], (long long) tensor->ne[2], (long long) tensor->ne[3], size);
-        }
-    }
-
     ggml_vk_buffer_write(buf, vk_tensor_offset(tensor) + tensor->view_offs + offset, data, size);
 }
 
