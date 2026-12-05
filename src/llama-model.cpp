@@ -1643,7 +1643,9 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
     GGML_ASSERT(hparams.n_layer_all > 0 && hparams.n_layer_all <= LLAMA_MAX_LAYERS);
     ml.get_key(LLM_KV_NEXTN_PREDICT_LAYERS,    hparams.n_layer_nextn,   false);
     GGML_ASSERT(hparams.n_layer_nextn <= hparams.n_layer_all);
-    ml.get_key(LLM_KV_EXPERT_COUNT,            hparams.n_expert,        false);
+    std::fill(hparams.n_expert_arr.begin(), hparams.n_expert_arr.end(), 0);
+    ml.get_key_or_arr(LLM_KV_EXPERT_COUNT,      hparams.n_expert_arr,      hparams.n_layer_all, false);
+    hparams.n_expert = hparams.n_expert_max();
     std::fill(hparams.n_expert_used_arr.begin(), hparams.n_expert_used_arr.end(), 0);
     ml.get_key_or_arr(LLM_KV_EXPERT_USED_COUNT, hparams.n_expert_used_arr, hparams.n_layer_all, false);
     ml.get_key(LLM_KV_EXPERT_GROUP_COUNT,      hparams.n_expert_groups, false);
@@ -1652,6 +1654,7 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
     if (arch == LLM_ARCH_HUNYUAN_VL || arch == LLM_ARCH_HUNYUAN_DENSE) {
         if (hparams.n_expert <= 1) {
             hparams.n_expert = 0;
+            std::fill(hparams.n_expert_arr.begin(),      hparams.n_expert_arr.end(),      0);
             std::fill(hparams.n_expert_used_arr.begin(), hparams.n_expert_used_arr.end(), 0);
         }
     }
@@ -1675,6 +1678,12 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
 
     GGML_ASSERT(hparams.n_expert <= LLAMA_MAX_EXPERTS);
     GGML_ASSERT(n_expert_used_max <= hparams.n_expert);
+    for (uint32_t il = 0; il < hparams.n_layer_all; ++il) {
+        const uint32_t n_exp = hparams.n_expert_layer(il);
+        if (n_exp > 0 && hparams.n_expert_used(il) > n_exp) {
+            throw std::runtime_error(format("layer %u has n_expert_used (%u) > n_expert (%u)", il, hparams.n_expert_used(il), n_exp));
+        }
+    }
     if (hparams.n_expert > 0) {
         GGML_ASSERT(n_expert_used_max > 0);
         GGML_ASSERT(hparams.n_expert_groups < hparams.n_expert);
@@ -2717,7 +2726,7 @@ void llama_model::print_info() const {
         LLAMA_LOG_INFO("%s: f_attn_scale          = %.1e\n",   __func__, hparams.f_attention_scale);
         LLAMA_LOG_INFO("%s: f_attn_value_scale    = %.4f\n",   __func__, hparams.f_attn_value_scale);
         LLAMA_LOG_INFO("%s: n_ff                  = %s\n",     __func__, print_f([&](uint32_t il) { return hparams.n_ff(il); }, hparams.n_layer_all).c_str());
-        LLAMA_LOG_INFO("%s: n_expert              = %u\n",     __func__, hparams.n_expert);
+        LLAMA_LOG_INFO("%s: n_expert              = %s\n",     __func__, print_f([&](uint32_t il) { return hparams.n_expert_layer(il); }, hparams.n_layer_all).c_str());
         LLAMA_LOG_INFO("%s: n_expert_used         = %u\n",     __func__, hparams.n_expert_used());
         LLAMA_LOG_INFO("%s: n_expert_groups       = %d\n",     __func__, hparams.n_expert_groups);
         LLAMA_LOG_INFO("%s: n_group_used          = %d\n",     __func__, hparams.n_group_used);
