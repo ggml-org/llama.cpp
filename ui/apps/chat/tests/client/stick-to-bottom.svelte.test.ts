@@ -186,4 +186,100 @@ describe('StickToBottom', () => {
 
 		expect(distanceFromBottom(container)).toBeLessThanOrEqual(1);
 	});
+
+	// A send that starts a new conversation holds the viewport while its first
+	// message lands: the message appears at the top of the page, and following
+	// its own appearance would sweep it away before the reader can read it. The
+	// landing releases the hold: a tall message leaves the reader at the top of a
+	// page that scrolls, and the reply streaming in below it waits until they
+	// scroll to it; a one-line message leaves them at the bottom, and the reply
+	// eases the viewport down from there.
+	it("holds the viewport while a new conversation's first message lands", async () => {
+		const { container, content, stick } = setup();
+
+		// back to the top, where a new conversation's page starts
+		container.scrollTop = 0;
+		stick.handleScroll();
+
+		stick.holdForLanding();
+		content.style.height = '1400px';
+		await resizeObserved();
+		await frame();
+
+		// the message's own appearance did not drag the viewport down
+		expect(container.scrollTop).toBe(0);
+	});
+
+	it('keeps a tall first message in place while the reply streams in below it', async () => {
+		const { container, content, stick } = setup();
+
+		container.scrollTop = 0;
+		stick.handleScroll();
+
+		stick.holdForLanding();
+		// the tall message mounts and lays out; the hold releases itself once
+		// the page has stopped growing
+		content.style.height = '900px';
+		await resizeObserved();
+		await new Promise((resolve) => setTimeout(resolve, 120));
+
+		// the reply streams in under the message, out of sight
+		content.style.height = '1400px';
+		await resizeObserved();
+		await frame();
+
+		// the reader's place is theirs: the viewport did not move
+		expect(container.scrollTop).toBe(0);
+	});
+
+	it('follows the reply down when the landing leaves the reader at the bottom', async () => {
+		// a page the first message leaves unscrollable: the reader sits at its bottom
+		const container = document.createElement('div');
+		const content = document.createElement('div');
+
+		container.style.cssText = 'height: 600px; overflow-y: auto;';
+		content.style.height = '100px';
+		container.append(content);
+		document.body.append(container);
+
+		const stick = createStickToBottom();
+
+		stick.attach(container, content);
+		cleanup.push(() => {
+			stick.detach();
+			container.remove();
+		});
+
+		stick.holdForLanding();
+		// a one-line message lands: the page still does not scroll, and the hold
+		// releases itself once the page has settled
+		content.style.height = '300px';
+		await resizeObserved();
+		await new Promise((resolve) => setTimeout(resolve, 120));
+
+		// the reply streams in and the page grows past the screen
+		content.style.height = '700px';
+		await resizeObserved();
+
+		await settled(container);
+
+		expect(distanceFromBottom(container)).toBeLessThanOrEqual(1);
+	});
+
+	it('releases the hold when a send glides to the bottom instead', async () => {
+		const { container, content, stick } = setup();
+
+		container.scrollTop = 0;
+		stick.handleScroll();
+		stick.holdForLanding();
+
+		// a later send in an existing conversation glides, hold notwithstanding
+		stick.glideToBottom();
+		content.style.height = '1400px';
+		await resizeObserved();
+
+		await settled(container);
+
+		expect(distanceFromBottom(container)).toBeLessThanOrEqual(1);
+	});
 });
