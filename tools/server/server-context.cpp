@@ -6514,6 +6514,14 @@ void server_routes::init_routes() {
         }
 
         const json body = json::parse(req.body);
+        std::map<int, float> lora;
+        if (body.contains("lora")) {
+            if (!body.at("lora").is_array()) {
+                res->error(format_error_response("'lora' must be an array of objects with 'id' and 'scale' fields", ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+            lora = parse_lora_request(body.at("lora"));
+        }
         const auto questions = decision.parse_questions(body, meta->has_inp_audio);
         const size_t set_size = decision.set_size(questions);
 
@@ -6551,6 +6559,9 @@ void server_routes::init_routes() {
                         tasks.push_back(std::move(task));
                     }
                 }
+            }
+            for (auto & task : tasks) {
+                task.params.lora = lora;
             }
             if (decision.can_share_prompt()) {
                 tasks = server_decision_group_tasks(std::move(tasks), params.n_parallel);
