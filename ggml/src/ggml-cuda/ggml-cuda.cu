@@ -171,7 +171,13 @@ static bool ggml_cuda_pinned_memory_disabled() {
 }
 
 static bool ggml_cuda_register_host_enabled() {
-    static const bool enabled = ggml_cuda_env_flag("GGML_CUDA_REGISTER_HOST");
+#if defined(_WIN32) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    const int def = 1;
+#else
+    // pinning the mmap'd model hung or slowed some Linux systems (#6149), and the open kernel modules cannot pin read-only memory
+    const int def = 0;
+#endif
+    static const bool enabled = ggml_cuda_env_int("GGML_CUDA_REGISTER_HOST", def) != 0 && !ggml_cuda_pinned_memory_disabled();
     return enabled;
 }
 
