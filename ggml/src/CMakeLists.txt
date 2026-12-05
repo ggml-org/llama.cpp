@@ -207,6 +207,8 @@ add_library(ggml-base
             ggml-quants.c
             ggml-quants.h
             ggml-prism-quants.c
+            ggml-rocmfp4.c
+            ggml-rocmfp4.h
             ggml-prism.h
             gguf.cpp)
 

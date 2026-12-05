@@ -456,6 +456,13 @@ add_test(NAME test-testing-suite-skip COMMAND test-testing-suite-skip)
 
 # engine#3853: the CIRUPLE1 PLE sidecar reader. Built on a fixture it writes itself, so it needs no
 # model and no GPU; ONEBIT_PLE_SIDECAR=<dir> additionally opens a published sidecar on the box.
+# engine#3873 row G6: ROCmFP4/ROCmFPX (ggml types 100/101) CPU reference dequant, bit-exact against
+# the publisher's own decoder on a real tensor slice embedded in tests/rocmfp4_fixture.h.
+add_executable(test-rocmfp4 test-rocmfp4.cpp ../ggml/src/ggml-rocmfp4.c)
+target_include_directories(test-rocmfp4 PRIVATE ../ggml/include ../ggml/src)
+target_link_libraries(test-rocmfp4 PRIVATE ggml m)
+add_test(NAME test-rocmfp4 COMMAND test-rocmfp4)
+
 add_executable(test-ple-sidecar test-ple-sidecar.cpp)
 target_include_directories(test-ple-sidecar PRIVATE ../src ../vendor)
 target_link_libraries(test-ple-sidecar PRIVATE llama vendor::hash)
