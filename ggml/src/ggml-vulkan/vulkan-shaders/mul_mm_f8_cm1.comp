@@ -8,7 +8,10 @@
 
 layout(local_size_x = 128) in;
 
+layout(constant_id = 0) const bool ALIGNED_A = true;
+
 layout(binding = 0) readonly buffer A { uvec4 data_a[]; };
+layout(binding = 0) readonly buffer AScalar { uint data_a_scalar[]; };
 layout(binding = 1) readonly buffer B { uvec4 data_b[]; };
 layout(binding = 2) writeonly buffer D { float data_d[]; };
 layout(binding = 3) readonly buffer AScales { float data_a_scale[]; };
@@ -33,12 +36,20 @@ shared uvec4 buf_a[BM * LDS_STRIDE];
 shared uvec4 buf_b[BN * LDS_STRIDE];
 shared float buf_d[BM * BN];
 
+uvec4 load_a(uint i) {
+    if (ALIGNED_A) {
+        return data_a[i / 16];
+    }
+    const uint word = i / 4;
+    return uvec4(data_a_scalar[word], data_a_scalar[word + 1], data_a_scalar[word + 2], data_a_scalar[word + 3]);
+}
+
 void prefetch_tile(uint m_base, uint n_base, uint k_base, out uvec4 a[LOADS], out uvec4 b[LOADS]) {
     [[unroll]] for (uint i = 0; i < LOADS; ++i) {
         const uint idx = gl_LocalInvocationIndex + i * 128;
         const uint row = idx / (BK / 16);
         const uint k = k_base + (idx % (BK / 16)) * 16;
-        a[i] = m_base + row < p.M && k < p.K ? data_a[((m_base + row) * p.stride_a + k) / 16] : uvec4(0);
+        a[i] = m_base + row < p.M && k < p.K ? load_a((m_base + row) * p.stride_a + k) : uvec4(0);
         b[i] = n_base + row < p.N && k < p.K ? data_b[((n_base + row) * p.stride_b + k) / 16] : uvec4(0);
     }
 }
