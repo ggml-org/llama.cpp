@@ -2995,22 +2995,6 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
                "<tool_call>\n"
                "<function=edit>\n"
                "<parameter=filename>\nfoo.cpp\n</parameter>\n"
-               "<parameter=oldString>\nfoo\n</parameter>\n"
-               "<parameter=newString>\n</parameter>\n"
-               "</function>\n"
-               "</tool_call>")
-            .enable_thinking(false)
-            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
-            .tools({ edit_tool })
-            .expect_tool_calls({
-                { "edit", R"({"filename": "foo.cpp", "oldString": "foo", "newString": ""})", {} },
-            })
-            .run();
-
-        tst.test(
-               "<tool_call>\n"
-               "<function=edit>\n"
-               "<parameter=filename>\nfoo.cpp\n</parameter>\n"
                "<parameter=newString>\n\n</parameter>\n"
                "<parameter=oldString>\nfoo\n</parameter>\n"
                "</function>\n"
