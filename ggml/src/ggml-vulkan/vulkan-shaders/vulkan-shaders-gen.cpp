@@ -1004,7 +1004,6 @@ void process_shaders() {
     string_to_spv("fa_sparse_compact", "flash_attn_sparse_compact.comp", {});
     string_to_spv("fa_sparse_compact_subgroup", "flash_attn_sparse_compact.comp", {{"USE_SUBGROUPS", "1"}});
     string_to_spv("fa_sparse_from_sel", "flash_attn_sparse_from_sel.comp", {});
-    string_to_spv("fa_sparse_cmp", "flash_attn_sparse_cmp.comp", {});
     string_to_spv("xdev_door_wait", "xdev_door_wait.comp", {});
     string_to_spv("fa_kv_rows_copy", "flash_attn_kv_rows_copy.comp", {});
 

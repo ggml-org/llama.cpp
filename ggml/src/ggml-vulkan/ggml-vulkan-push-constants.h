@@ -1062,11 +1062,6 @@ struct vk_xdev_door_push_constants {
     uint32_t maxspin;
 };
 
-struct vk_op_fa_sparse_cmp_push_constants {
-    uint32_t n_kv_max;
-    uint32_t nem1;
-};
-
 struct vk_op_fa_sparse_from_sel_push_constants {
     uint32_t n_sel;
     uint32_t n_kv_max;

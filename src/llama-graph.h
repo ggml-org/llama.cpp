@@ -1237,7 +1237,6 @@ struct llm_graph_context {
     // sparse selection for the next build_attn_mha (ggml_flash_attn_ext_set_sel), set and cleared by the model graph
     mutable ggml_tensor * fa_sel_idx  = nullptr;
     mutable ggml_tensor * fa_sel_live = nullptr;
-    mutable ggml_tensor * fa_cmp_sel  = nullptr; // GLM5N_SEL_FA=2: index list kept next to the dense mask
 
     // the rollback slot order {K-1, ..., 0} (I32 [K], K = n_rs_seq + 1) of build_conv_state_store, a graph input made on
     // the first use and shared by every conv-state store of the graph (LLAMA_CONV_STATE_SHARED_ROWS=0: one chain per store)

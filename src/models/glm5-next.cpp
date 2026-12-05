@@ -956,14 +956,12 @@ ggml_tensor * llama_model_glm5_next::graph::build_kda_layer(
 // GLM5N_SEL_FA=1 (7 Nov 2026): give the attention the selection as an index list (ggml_flash_attn_ext_set_sel; the Vulkan
 // sparse FA builds its ascending per-token list from it) instead of a dense [n_kv + n_sel, n_tokens] mask: no -inf fill /
 // REPEAT, no scatter, no causal mask (its upload goes too). ~2-3 GiB less compute buffer per GPU at 2 x 256K.
-// GLM5N_SEL_FA=2: debug, the dense mask as before plus the index list on the same FA node; the Vulkan backend builds both
-// sparse lists and counts the rows where they differ (the attention uses the dense one).
 static int glm5n_sel_mode() {
     static const int m = [] { const char * e = getenv("GLM5N_SEL_FA"); return e ? atoi(e) : 0; }();
     return m;
 }
 static bool glm5n_sel_fa() {
-    return glm5n_sel_mode() == 1;
+    return glm5n_sel_mode() != 0;
 }
 
 ggml_tensor * llama_model_glm5_next::graph::build_kpool_select(
@@ -1137,9 +1135,6 @@ ggml_tensor * llama_model_glm5_next::graph::build_kpool_select(
         cb(sel_idx, "indexer_sel_idx", il);
         return sel_idx; // [n_sel, n_tokens] I32; the live flags are inp_kpool->sel_mask
     }
-    if (glm5n_sel_mode() == 2) {
-        fa_cmp_sel = ggml_is_contiguous(sel_idx) ? sel_idx : ggml_cont(ctx0, sel_idx);
-    }
 
     ggml_tensor * mask_all = ggml_new_tensor_4d(ctx0, type_mask, n_kv + n_sel, 1, 1, 1);
     mask_all = ggml_fill(ctx0, mask_all, -INFINITY);
@@ -1241,11 +1236,6 @@ llama_model_glm5_next::graph::build_dsa_layer(
         // The scatter selection already includes the causal mask.
         mask = sel;
         cb(mask, "kq_mask_dsa", il);
-        if (glm5n_sel_mode() == 2) {
-            GGML_ASSERT(fa_cmp_sel != nullptr);
-            fa_sel_idx  = fa_cmp_sel;
-            fa_sel_live = ggml_reshape_2d(ctx0, inp_kpool->sel_mask, inp_kpool->sel_mask->ne[0], n_tokens);
-        }
     }
 
     ggml_tensor * out = build_attn_mha(q_absorbed, k, v, mask, nullptr, nullptr, nullptr, nullptr, layer.wv_b, inp_kpool->n_sel, kq_scale, il);
