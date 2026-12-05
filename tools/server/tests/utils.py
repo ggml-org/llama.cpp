@@ -129,6 +129,7 @@ class ServerProcess:
     cache_ram: int | None = None
     override_kv: str | None = None
     no_cache_idle_slots: bool = False
+    no_kv_preempt: bool = False
     log_path: str | None = None
     ui_mcp_proxy: bool = False
     ui_mcp_proxy_allow_private_urls: bool = False
@@ -320,6 +321,8 @@ class ServerProcess:
             server_args.extend(["--override-kv", self.override_kv])
         if self.no_cache_idle_slots:
             server_args.append("--no-cache-idle-slots")
+        if self.no_kv_preempt:
+            server_args.append("--no-kv-preempt")
         if self.ui_mcp_proxy:
             server_args.append("--ui-mcp-proxy")
         if self.ui_mcp_proxy_allow_private_urls:
