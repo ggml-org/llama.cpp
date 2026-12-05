@@ -831,7 +831,6 @@ struct llama_rope_params {
 //                                           full copy of the head in its own type there. Unset = as before. The draft
 //                                           graphs then read no tensor on the LM head's device (w_full below); a
 //                                           switch that cannot be honoured fails the load.
-//   LLAMA_MTP_HEAD_RESCORE_TYPE=same|q8_0|q4_0|f16 : type of the re-score copy with LLAMA_MTP_HEAD_DEVICE (default same)
 struct llama_mtp_draft_head {
     ggml_context_ptr        ctx;
     ggml_backend_buffer_ptr buf;
@@ -839,7 +838,7 @@ struct llama_mtp_draft_head {
     ggml_tensor * w   = nullptr; // [n_embd, n_rows]
     ggml_tensor * ids = nullptr; // i32 [n_rows]: the vocabulary id of each row (ascending)
     // LLAMA_MTP_HEAD_DEVICE (head copies on another device than the LM head) with a re-score: every row of the head on
-    // that device (LLAMA_MTP_HEAD_RESCORE_TYPE, default the head's own type), read by the re-score instead of the head
+    // that device (default the head's own type), read by the re-score instead of the head
     ggml_tensor * w_rs = nullptr; // [n_embd, n_vocab_head] or nullptr
     // LLAMA_MTP_HEAD_DEVICE only: a full head on that device, read by every draft graph path that would otherwise read
     // the LM head (no backend sampler for an output, the reserve graphs, LLAMA_MTP_HEAD_CHECK): w_rs if there is one,

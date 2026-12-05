@@ -3064,22 +3064,11 @@ void llama_model::mtp_draft_head_init(const std::vector<ggml_backend_ptr> & back
     dh->check    = mtp_head_env_int("LLAMA_MTP_HEAD_CHECK", 0) != 0;
 
     // LLAMA_MTP_HEAD_DEVICE: the copies go to that device. The re-score reads rows of the full head by vocabulary id,
-    // so with a re-score a copy of every row of the head goes there too (LLAMA_MTP_HEAD_RESCORE_TYPE, default the
+    // so with a re-score a copy of every row of the head goes there too (default the
     // head's own type: a q8_0 head requantized to q8_0 is bit-identical, so the drafts equal those of the head's device)
     ggml_type type_rs = output->type;
     if (dev_o != nullptr) {
         buft = ggml_backend_dev_buffer_type(dev_o);
-        if (const char * e_rs = getenv("LLAMA_MTP_HEAD_RESCORE_TYPE"); e_rs && *e_rs && strcmp(e_rs, "same") != 0) {
-            if (strcmp(e_rs, "q8_0") == 0) {
-                type_rs = GGML_TYPE_Q8_0;
-            } else if (strcmp(e_rs, "q4_0") == 0) {
-                type_rs = GGML_TYPE_Q4_0;
-            } else if (strcmp(e_rs, "f16") == 0) {
-                type_rs = GGML_TYPE_F16;
-            } else {
-                LLAMA_LOG_WARN("%s: LLAMA_MTP_HEAD_RESCORE_TYPE=%s not supported (q8_0, q4_0, f16, same), using the head's type\n", fn, e_rs);
-            }
-        }
         const bool rs_ok = type_rs == GGML_TYPE_F16 || type_rs == GGML_TYPE_F32 ||
                 (ggml_is_quantized(type_rs) && n_embd_h % ggml_blck_size(type_rs) == 0 && !ggml_quantize_requires_imatrix(type_rs));
         // used by the re-score copy and by the full-head copy (with_fc below: no re-score and no full copy already)
