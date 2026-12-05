@@ -1673,6 +1673,11 @@ class peg_test_builder {
         return *this;
     }
 
+    peg_test_builder & grammar(const std::string & gbnf) {
+        tc_.params.grammar = gbnf;
+        return *this;
+    }
+
     peg_test_builder & chat_template_kwargs(const std::map<std::string, std::string> & kwargs) {
         tc_.params.chat_template_kwargs = kwargs;
         return *this;
@@ -6134,6 +6139,13 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
             .json_schema(invoice_schema)
             .expect(simple_assist_msg("{\"amount\": 123.45}", "I'm thinking"))
+            .run();
+
+        // User grammar: no header or content token, all content
+        tst.test("{\"reply\":\"hi\"}")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .grammar(R"(root ::= "{\"reply\":\"" [a-z]+ "\"}")")
+            .expect(simple_assist_msg("{\"reply\":\"hi\"}"))
             .run();
     }
 

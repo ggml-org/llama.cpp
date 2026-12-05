@@ -1893,8 +1893,19 @@ static common_chat_params common_chat_templates_apply_legacy(const struct common
 common_chat_params common_chat_templates_apply(const struct common_chat_templates *        tmpls,
                                                const struct common_chat_templates_inputs & inputs) {
     GGML_ASSERT(tmpls != nullptr);
-    return inputs.use_jinja ? common_chat_templates_apply_jinja(tmpls, inputs) :
-                              common_chat_templates_apply_legacy(tmpls, inputs);
+    if (!inputs.use_jinja) {
+        return common_chat_templates_apply_legacy(tmpls, inputs);
+    }
+    auto data = common_chat_templates_apply_jinja(tmpls, inputs);
+    if (!inputs.grammar.empty() && inputs.json_schema.empty() && data.grammar.empty()) {
+        // a user grammar is not prefilled, so the output has no template framing: parse it all as content
+        const auto generation_prompt = data.generation_prompt;
+        data.format = COMMON_CHAT_FORMAT_PEG_NATIVE;
+        data.parser = build_chat_peg_parser([&](common_chat_peg_builder & p) {
+            return p.literal(generation_prompt) << p.content(p.rest());
+        });
+    }
+    return data;
 }
 
 std::string common_chat_prompt::str() const {
