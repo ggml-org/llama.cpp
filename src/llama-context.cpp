@@ -208,6 +208,7 @@ llama_context::llama_context(
     cparams.embeddings_nextn        = false;
     cparams.embeddings_nextn_masked = false;
     cparams.offload_kqv             = params.offload_kqv;
+    cparams.kv_offload_sparse       = params.kv_offload_sparse;
     cparams.no_perf                 = params.no_perf;
 
     // +1: id n_layer() taps the output of the last layer ("input" of the head)
@@ -518,12 +519,14 @@ llama_context::llama_context(
     // init the memory module
     if (!hparams.vocab_only) {
         llama_memory_params params_mem = {
-            /*.type_k    =*/ params.type_k,
-            /*.type_v    =*/ params.type_v,
-            /*.swa_full  =*/ params.swa_full,
-            /*.ctx_type  =*/ cparams.ctx_type,
-            /*.mem_other =*/ llama_get_memory(cparams.ctx_other),
-            /*.no_alloc  =*/ model.no_alloc(),
+            /*.type_k            =*/ params.type_k,
+            /*.type_v            =*/ params.type_v,
+            /*.type_idx          =*/ params.type_idx,
+            /*.swa_full          =*/ params.swa_full,
+            /*.kv_offload_sparse =*/ params.kv_offload_sparse,
+            /*.ctx_type          =*/ cparams.ctx_type,
+            /*.mem_other         =*/ llama_get_memory(cparams.ctx_other),
+            /*.no_alloc          =*/ model.no_alloc(),
         };
 
         memory.reset(model.create_memory(params_mem, cparams));
@@ -4480,6 +4483,7 @@ llama_context_params llama_context_default_params() {
         /*.cb_eval_user_data           =*/ nullptr,
         /*.type_k                      =*/ GGML_TYPE_F16,
         /*.type_v                      =*/ GGML_TYPE_F16,
+        /*.type_idx                    =*/ GGML_TYPE_COUNT,
         /*.moe_cache_size              =*/ 0,
         /*.moe_cache_cpu_share         =*/ 0.0f,
         /*.abort_callback              =*/ nullptr,
@@ -4490,6 +4494,7 @@ llama_context_params llama_context_default_params() {
         /*.op_offload                  =*/ true,
         /*.swa_full                    =*/ true,
         /*.kv_unified                  =*/ false,
+        /*.kv_offload_sparse           =*/ false,
         /*.sampler                     =*/ nullptr,
         /*.n_sampler                   =*/ 0,
         /*.ctx_other                   =*/ nullptr,
@@ -4540,7 +4545,7 @@ llama_context * llama_init_from_model(
         return nullptr;
     }
 
-    const bool fp8_cache = params.type_k == GGML_TYPE_F8_E4M3 || params.type_v == GGML_TYPE_F8_E4M3;
+    const bool fp8_cache = params.type_k == GGML_TYPE_F8_E4M3 || params.type_v == GGML_TYPE_F8_E4M3 || params.type_idx == GGML_TYPE_F8_E4M3;
     // Direct cache consumers do not use the shared attention scaling helpers.
     if (fp8_cache && (model->hparams.is_mla() ||
             model->arch == LLM_ARCH_DEEPSEEK32 ||
@@ -4609,6 +4614,15 @@ llama_context * llama_init_from_model(
                     __func__, ggml_type_name(params.type_v), blck_size, model->hparams.n_embd_head_v(il));
                 return nullptr;
             }
+        }
+    }
+
+    if (params.type_idx != GGML_TYPE_COUNT && ggml_is_quantized(params.type_idx) && model->hparams.indexer_head_size > 0) {
+        const uint32_t blck_size = ggml_blck_size(params.type_idx);
+        if (model->hparams.indexer_head_size % blck_size != 0) {
+            LLAMA_LOG_ERROR("%s: indexer K cache type %s with block size %u does not divide indexer_head_size=%u\n",
+                __func__, ggml_type_name(params.type_idx), blck_size, model->hparams.indexer_head_size);
+            return nullptr;
         }
     }
 

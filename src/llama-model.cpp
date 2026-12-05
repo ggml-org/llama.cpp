@@ -3218,7 +3218,9 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                     /* unified           */ cparams.kv_unified,
                     /* filter_attn       */ std::move(filter_attn),
                     /* filter_recr       */ std::move(filter_recr),
-                    /* filter_idx        */ std::move(filter_idx));
+                    /* filter_idx        */ std::move(filter_idx),
+                    /* type_idx          */ params.type_idx,
+                    /* offload_mapped    */ params.kv_offload_sparse);
             } break;
         case LLM_ARCH_MOSHI:
             {
@@ -3528,7 +3530,9 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* unified           */ cparams.kv_unified,
                             /* filter_attn       */ std::move(filter_attn),
                             /* filter_recr       */ std::move(filter_recr),
-                            /* filter_idx        */ std::move(filter_idx));
+                            /* filter_idx        */ std::move(filter_idx),
+                            /* type_idx          */ params.type_idx,
+                            /* offload_mapped    */ params.kv_offload_sparse);
                     } else {
                         res = new llama_memory_hybrid(
                             /* model             */ *this,
