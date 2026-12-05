@@ -27,7 +27,7 @@ struct ggml_backend_freetpu_buffer_context {
 };
 
 struct ggml_backend_freetpu_context {
-    ob_context_t * ob_ctx = nullptr;
+    freetpu_context_t * freetpu_ctx = nullptr;
 
     // Reusable scratch buffers for dynamic per-row INT8 quantization.
     std::vector<int8_t>  q_a;
@@ -37,9 +37,9 @@ struct ggml_backend_freetpu_context {
     std::vector<int32_t> c_i32;
 
     ~ggml_backend_freetpu_context() {
-        if (ob_ctx != nullptr) {
-            ob_context_destroy(ob_ctx);
-            ob_ctx = nullptr;
+        if (freetpu_ctx != nullptr) {
+            freetpu_context_destroy(freetpu_ctx);
+            freetpu_ctx = nullptr;
         }
     }
 };
@@ -263,9 +263,9 @@ static ggml_status ggml_backend_freetpu_compute_mul_mat(
             quantize_f32_rows_to_i8(src1_ptr, M, K, ctx->q_a.data(), ctx->scale_a.data());
             quantize_f32_rows_to_i8(src0_ptr, N, K, ctx->q_b.data(), ctx->scale_b.data());
 
-            ob_invoke_stats_t stats{};
-            const ob_status_t st = ob_gemm_matmul_int8(
-                ctx->ob_ctx,
+            freetpu_invoke_stats_t stats{};
+            const freetpu_status_t st = freetpu_gemm_matmul_int8(
+                ctx->freetpu_ctx,
                 ctx->q_a.data(),
                 ctx->q_b.data(),
                 nullptr,
@@ -273,9 +273,9 @@ static ggml_status ggml_backend_freetpu_compute_mul_mat(
                 M, K, N,
                 0, 0,
                 &stats);
-            if (st != OB_OK) {
-                GGML_LOG_ERROR("ggml-freetpu: ob_gemm_matmul_int8(M=%u,K=%u,N=%u) failed: %s (%s)\n",
-                               M, K, N, ob_status_string(st), ob_context_last_error(ctx->ob_ctx));
+            if (st != FREETPU_OK) {
+                GGML_LOG_ERROR("ggml-freetpu: freetpu_gemm_matmul_int8(M=%u,K=%u,N=%u) failed: %s (%s)\n",
+                               M, K, N, freetpu_status_string(st), freetpu_context_last_error(ctx->freetpu_ctx));
                 return GGML_STATUS_FAILED;
             }
 
@@ -312,7 +312,7 @@ static ggml_status ggml_backend_freetpu_graph_compute(
         ggml_backend_t backend,
         ggml_cgraph *  cgraph) {
     auto * ctx = static_cast<ggml_backend_freetpu_context *>(backend->context);
-    if (ctx == nullptr || ctx->ob_ctx == nullptr) {
+    if (ctx == nullptr || ctx->freetpu_ctx == nullptr) {
         return GGML_STATUS_FAILED;
     }
 
@@ -584,16 +584,16 @@ ggml_backend_buffer_type_t ggml_backend_freetpu_buffer_type(void) {
 }
 
 ggml_backend_t ggml_backend_freetpu_init(void) {
-    ob_config_t ob_cfg = ob_config_default();
-    ob_context_t * ob_ctx = nullptr;
-    const ob_status_t st = ob_context_create(&ob_cfg, &ob_ctx);
-    if (st != OB_OK || ob_ctx == nullptr) {
-        GGML_LOG_ERROR("ggml-freetpu: ob_context_create failed: %s\n", ob_status_string(st));
+    freetpu_config_t cfg = freetpu_config_default();
+    freetpu_context_t * freetpu_ctx = nullptr;
+    const freetpu_status_t st = freetpu_context_create(&cfg, &freetpu_ctx);
+    if (st != FREETPU_OK || freetpu_ctx == nullptr) {
+        GGML_LOG_ERROR("ggml-freetpu: freetpu_context_create failed: %s\n", freetpu_status_string(st));
         return nullptr;
     }
 
     auto * ctx = new ggml_backend_freetpu_context();
-    ctx->ob_ctx = ob_ctx;
+    ctx->freetpu_ctx = freetpu_ctx;
 
     g_ggml_backend_freetpu_device.reg = ggml_backend_freetpu_reg();
     auto * backend = new ggml_backend{
