@@ -617,7 +617,7 @@ static bool htp_kparams_solve_gated_delta_net(
     const uint32_t rq3            = (uint32_t) (n_seqs / q->ne[3]);
     const uint32_t rk3            = (uint32_t) (n_seqs / k->ne[3]);
     const uint32_t total_rows     = (uint32_t) (H * n_seqs);
-    const uint32_t nrows_per_mdev = (total_rows + mdev_count - 1) / mdev_count;
+    const uint32_t nrows_per_mdev = (total_rows < mdev_count) ? total_rows : (total_rows + mdev_count - 1) / mdev_count;
     const uint32_t n_hvx          = (std::min)(htp_session_n_hvx(sess), (std::max)(1u, nrows_per_mdev));
     const size_t   vtcm_size      = htp_session_vtcm_size(sess);
 
@@ -1912,7 +1912,7 @@ static bool htp_kparams_solve_unary_impl(
 
     const uint32_t mdev_count     = htp_session_mdev_count(sess);
     const uint32_t src0_nrows     = (uint32_t) ggml_nrows(src0);
-    const uint32_t nrows_per_mdev = (src0_nrows + mdev_count - 1) / mdev_count;
+    const uint32_t nrows_per_mdev = (src0_nrows < mdev_count) ? src0_nrows : (src0_nrows + mdev_count - 1) / mdev_count;
     const uint32_t n_hvx          = (std::min)(htp_session_n_hvx(sess), (std::max)(1u, nrows_per_mdev));
     const size_t   vtcm_size      = htp_session_vtcm_size(sess);
 
@@ -2570,7 +2570,7 @@ static bool htp_kparams_solve_unary_mul_glu(
     const uint32_t mdev_count     = htp_session_mdev_count(sess);
     const size_t   dst_row_size   = dst->ne[0] * elem_size;
     const uint32_t src0_nrows     = (uint32_t) ggml_nrows(src0);
-    const uint32_t nrows_per_mdev = (src0_nrows + mdev_count - 1) / mdev_count;
+    const uint32_t nrows_per_mdev = (src0_nrows < mdev_count) ? src0_nrows : (src0_nrows + mdev_count - 1) / mdev_count;
     const uint32_t n_hvx          = (std::min)(htp_session_n_hvx(sess), (std::max)(1u, nrows_per_mdev));
     const size_t   vtcm_size      = htp_session_vtcm_size(sess);
 
