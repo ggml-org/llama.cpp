@@ -2061,9 +2061,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     uint64_t              head_stats_n = 0;
 
     // LLAMA_MTP_CHAIN=1 (llama_set_mtp_chain): the steps of one sequence's draft as one decode of the draft context.
-    // LLAMA_MTP_CHAIN_CHECK=1 also runs the step-by-step loop after it and counts draft tokens that differ.
     bool     chain_on       = false;
-    bool     chain_check    = false;
     bool     chain_suppress = false; // the check's step-by-step rerun
     uint64_t chain_calls    = 0;     // chained decodes
     uint64_t chain_steps    = 0;     // steps decoded in them
@@ -2643,12 +2641,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         {
             const char * ec = getenv("LLAMA_MTP_CHAIN");
-            const char * ek = getenv("LLAMA_MTP_CHAIN_CHECK");
             chain_on    = ec && atoi(ec) != 0 && !is_mem_shared && !chain_heads && !merge_on && this->params.n_max > 1;
-            chain_check = chain_on && ek && atoi(ek) != 0;
             chain_per_seq.assign(n_seq, common_speculative_chain_stats{});
             if (chain_on) {
-                SPC_WRN("MTP draft chain on (LLAMA_MTP_CHAIN=1)%s\n", chain_check ? ", with the step-by-step check" : "");
+                SPC_WRN("%s", "MTP draft chain on (LLAMA_MTP_CHAIN=1)\n");
             }
         }
 
@@ -3490,25 +3486,6 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     if (k >= chained[s].size() || k >= ref.size() || chained[s][k] != ref[k]) {
                         dchain_chk_diff++;
                     }
-                }
-            }
-        }
-
-        // LLAMA_MTP_CHAIN_CHECK=1: the same draft step by step from token 0; its tokens and cells are the ones kept
-        if (chain_check && chain_seq >= 0) {
-            auto & dp = dparams[chain_seq];
-            const llama_tokens chained = *dp.result;
-            dp.result->clear();
-            llama_memory_seq_rm(llama_get_memory(ctx_dft), chain_seq, chain_pos0, -1);
-            chain_suppress = true;
-            draft(dparams);
-            chain_suppress = false;
-            const llama_tokens & ref = *dp.result;
-            const size_t n = std::max(chained.size(), ref.size());
-            for (size_t k = 0; k < n; ++k) {
-                chain_chk_tok++;
-                if (k >= chained.size() || k >= ref.size() || chained[k] != ref[k]) {
-                    chain_chk_diff++;
                 }
             }
         }
