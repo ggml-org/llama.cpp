@@ -22,6 +22,10 @@
 #extension GL_KHR_memory_scope_semantics : enable
 #endif
 
+#ifdef COOPMAT_QCOM_TILEDK
+#extension GL_QCOM_cooperative_matrix_conversion : require
+#endif
+
 #if defined(COOPMAT) || defined(MUL_MAT_ID_USE_SUBGROUPS)
 #extension GL_KHR_shader_subgroup_basic : enable
 #extension GL_KHR_shader_subgroup_ballot : enable
@@ -212,12 +216,17 @@ layout(constant_id = 15) const bool stream_k = false;
 #endif
 #define SHMEM_STRIDE (BK / 2 + SHMEM_STRIDE_PAD)
 
+#ifdef COOPMAT_QCOM_TILEDK
+#include "tiledk_layout.glsl"
+FLOAT_TYPE a_row[BK];
+#else
 shared FLOAT_TYPEV2 buf_a[BM * SHMEM_STRIDE];
 shared FLOAT_TYPEV2 buf_b[BN * SHMEM_STRIDE];
+#endif
 
 #define NUM_WARPS (BLOCK_SIZE / WARP)
 
-#ifdef COOPMAT
+#if defined(COOPMAT) && !defined(COOPMAT_QCOM_TILEDK)
 shared ACC_TYPE coopmat_stage[TM * TN * NUM_WARPS];
 #endif
 
@@ -399,8 +408,22 @@ void main() {
 #endif
 
     for (uint block = start_k; block < end_k; block += BK) {
+#ifdef COOPMAT_QCOM_TILEDK
+        const uint row_a = ir * BM + tiw;
+        const uint col_b = ic * BN + tiw;
+
+        if (row_a < p.M) {
+            [[unroll]] for (uint slice = 0; slice < BK / LOAD_VEC_A_EFF; ++slice) {
+                load_a(pos_a, slice, tiw, row_a, block, end_k);
+            }
+        } else {
+            [[unroll]] for (uint i = 0; i < BK; ++i) {
+                a_row[i] = FLOAT_TYPE(0.0f);
+            }
+        }
+#else
         [[unroll]] for (uint l = 0; l < BM; l += loadstride_a) {
-            load_a_to_shmem(pos_a, loadr_a, loadc_a + l, ir * BM + loadc_a + l, block, end_k);
+            load_a(pos_a, loadr_a, loadc_a + l, ir * BM + loadc_a + l, block, end_k);
         }
         #ifdef MUL_MAT_ID
         if (gl_LocalInvocationID.x < required_work_items) {
@@ -418,8 +441,9 @@ void main() {
 
         barrier();
 
-        pos_a += BK / LOAD_VEC_A_EFF;
         pos_b += BK / LOAD_VEC_B_EFF;
+#endif
+        pos_a += BK / LOAD_VEC_A_EFF;
 
 #ifdef COOPMAT
 #ifdef MUL_MAT_ID
@@ -427,11 +451,26 @@ void main() {
 #endif
         [[unroll]] for (uint i = 0; i < BK; i += TK) {
             [[unroll]] for (uint cm_row = 0; cm_row < cms_per_row; cm_row++) {
+#ifdef COOPMAT_QCOM_TILEDK
+                FLOAT_TYPE vec_a[TK];
+                extractSubArrayQCOM(a_row, i, vec_a);
+                vectorToCoopmatQCOM(vec_a, cache_a);
+#else
                 // Load from shared into cache
                 coopMatLoad(cache_a, buf_a, a_shmem_index(warp_r * WM + cm_row * TM, i / 2), a_shmem_stride(), gl_CooperativeMatrixLayoutRowMajor);
+#endif
 
                 [[unroll]] for (uint cm_col = 0; cm_col < cms_per_col; cm_col++) {
+#ifdef COOPMAT_QCOM_TILEDK
+                    FLOAT_TYPE vec_b[TK];
+                    const uint b_base = batch_idx * p.batch_stride_b + (block + i) * p.N + col_b * TILEK_U;
+                    [[unroll]] for (uint kk = 0; kk < TK; ++kk) {
+                        vec_b[kk] = col_b < p.N ? data_b_scalar[b_base + kk] : FLOAT_TYPE(0.0f);
+                    }
+                    vectorToCoopmatQCOM(vec_b, cache_b);
+#else
                     coopMatLoad(cache_b, buf_b, (warp_c * WN + cm_col * TN) * SHMEM_STRIDE + i / 2, SHMEM_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+#endif
 
                     sums[cm_col * cms_per_row + cm_row] = coopMatMulAdd(cache_a, cache_b, sums[cm_col * cms_per_row + cm_row]);
                 }
@@ -476,7 +515,9 @@ void main() {
         }
 #endif
 
+#ifndef COOPMAT_QCOM_TILEDK
         barrier();
+#endif
     }
 
 #if defined(ACC_TYPE_MAX)
@@ -549,6 +590,16 @@ void main() {
                 if (is_aligned && is_in_bounds) {
                     // Full coopMat is within bounds and stride_d is aligned with 16B
                     coopMatStore(cm_dtype, data_d, offsets + (dc + cm_col * TN) * p.stride_d + dr + cm_row * TM, p.stride_d, gl_CooperativeMatrixLayoutColumnMajor);
+#ifdef COOPMAT_QCOM_TILEDK
+                } else {
+                    ACC_TYPE vec_c[TN];
+                    coopmatToVectorQCOM(sums[0], vec_c);
+                    [[unroll]] for (uint col = 0; col < TN; ++col) {
+                        if (dr + tiw < p.M && dc + col < p.N) {
+                            data_d[offsets + (dc + col) * p.stride_d + dr + tiw] = D_TYPE(vec_c[col]);
+                        }
+                    }
+#else
                 } else if (is_in_bounds) {
                     // Full coopMat is within bounds, but stride_d is not aligned
                     coopMatStore(sums[cm_col * cms_per_row + cm_row], coopmat_stage, warp_i * TM * TN, TM, gl_CooperativeMatrixLayoutColumnMajor);
@@ -569,6 +620,7 @@ void main() {
                         }
                     }
                     controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+#endif
                 }
             }
         }

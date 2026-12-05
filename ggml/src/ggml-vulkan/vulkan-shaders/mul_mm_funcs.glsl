@@ -13,11 +13,18 @@ uint a_shmem_stride() {
     return APPLY_SLM_A_RESHAPE ? TK / 2 : SHMEM_STRIDE;
 }
 
+#ifdef COOPMAT_QCOM_TILEDK
+void store_a(uint m, uint k_pair, FLOAT_TYPEV2 value) {
+    a_row[2 * k_pair] = value.x;
+    a_row[2 * k_pair + 1] = value.y;
+}
+#else
 void store_a(uint m, uint k_pair, FLOAT_TYPEV2 value) {
     buf_a[a_shmem_index(m, k_pair)] = value;
 }
+#endif
 
-void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uint idx_m, const uint block, const uint end_k) {
+void load_a(const uint pos_a, const uint row, const uint col, const uint idx_m, const uint block, const uint end_k) {
 #if defined(DATA_A_F32) || defined(DATA_A_F16)
 #if LOAD_VEC_A == 8
     if (ALIGNED != 0) {
@@ -656,6 +663,7 @@ void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uin
 #endif
 }
 
+#ifndef COOPMAT_QCOM_TILEDK
 #if !defined(MUL_MAT_ID)
 void load_b_to_shmem(const uint pos_b, const uint row, const uint col, const uint idx_n, const uint block, const uint end_k) {
 #if LOAD_VEC_B == 8
@@ -741,3 +749,4 @@ void load_b_to_shmem(const uint pos_b, const uint row, const uint col, const uin
     }
 }
 #endif
+#endif // COOPMAT_QCOM_TILEDK
