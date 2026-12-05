@@ -6560,7 +6560,161 @@ static void run_ssm_conv_cpu_reference_case(const SsmConvCase & c) {
     ggml_free(hf.ctx);
     ggml_backend_free(cpu);
     ggml_backend_free(hrx);
-}static void add(test_runner::Suite & suite, const std::string & name,
+}
+
+// engine#3580 follow-up (fork #532's reviews): FLASH_ATTN_EXT -> its output projection, a Q4_K MUL_MAT, on HRX and on
+// the CPU from the same inputs. test-backend-ops FLASH_ATTN_EXT never builds this consumer, so it never reads the
+// decode-split kernel's q8 alternate, which is how phi-2's corrupt one (value head 80) shipped. Decode shape (one query
+// token, 32 query / 4 KV heads, a 64-token capacity) so common.flash_attention_decode_split_next_q8 takes it; the
+// projection compares end to end, so a corrupt q8 row shows as a large error at any value head.
+static void run_flash_attention_q8_consumer_cpu_reference_case(int64_t value_head_size) {
+    static constexpr const char * kDisableQwenDispatchEnv = "GGML_HRX_DISABLE_QWEN_DISPATCH";
+    const char *                  original_env            = std::getenv(kDisableQwenDispatchEnv);
+    const bool                    had_original_env        = original_env != nullptr;
+    const std::string             original_env_value      = had_original_env ? original_env : "";
+    REQUIRE(setenv(kDisableQwenDispatchEnv, "1", 1) == 0);
+
+    constexpr int64_t query_head_count = 32;
+    constexpr int64_t key_value_heads  = 4;
+    constexpr int64_t key_value_tokens = 64;
+    constexpr int64_t projection_rows  = 256;
+    const int64_t     qk_head_size     = value_head_size;
+    const int64_t     hidden           = query_head_count * value_head_size;
+
+    ggml_backend_t cpu_backend = init_cpu_backend();
+    ggml_backend_t hrx_backend = ggml_backend_hrx_init(0);
+    REQUIRE(hrx_backend != nullptr);
+
+    ggml_init_params params = {};
+    params.mem_size         = 64 * 1024 * 1024;
+    params.no_alloc         = true;
+    struct Side {
+        ggml_context *                ctx = nullptr;
+        QwenFlashAttentionLayoutGraph fa;
+        ggml_tensor *                 weight = nullptr;
+        ggml_tensor *                 out    = nullptr;
+        ggml_cgraph *                 graph  = nullptr;
+    };
+    const auto build = [&](Side & side) {
+        side.ctx = ggml_init(params);
+        REQUIRE(side.ctx != nullptr);
+        side.fa = build_qwen_flash_attention_layout_graph(side.ctx, 1, key_value_tokens, qk_head_size, value_head_size);
+        // reshaped directly, no CONT: the projection must read the attention output itself, the consumer the q8
+        // alternate is published for
+        ggml_tensor * attention = ggml_reshape_2d(side.ctx, side.fa.output, hidden, 1);
+        side.weight             = ggml_new_tensor_2d(side.ctx, GGML_TYPE_Q4_K, hidden, projection_rows);
+        side.out                = ggml_mul_mat(side.ctx, side.weight, attention);
+        side.graph              = ggml_new_graph(side.ctx);
+        ggml_build_forward_expand(side.graph, side.out);
+    };
+    Side cpu;
+    Side hrx;
+    build(cpu);
+    build(hrx);
+    // the decode-split kernel takes the attention on HRX
+    require_kernel_subsequence(scheduled_kernel_sequence(hrx.graph),
+                               { "loom_libs:ggml_flash_attention_decode_split_f32_f16_wmma_next_q8" });
+    {
+        // ...and each case asserts which q8 path its projection takes, so a pass means the path it is named for ran
+        // (#565 review). dispatch-flash-attention.cpp publishes the kernel's Q8_1 alternate only for a value head that
+        // is a multiple of 64 with a qualified q8 consumer (engine#3380 / #3580): the per-head 32-value packing
+        // straddles heads otherwise (phi-2's 80), so 80 and 96 must NOT publish it and the projection quantizes the
+        // f32 row itself. 64 / 128: published AND bound by the projection; 80 / 96: not published (guards #3580).
+        ggml::hrx::GraphImportResult imported = ggml::hrx::import_ggml_graph(*hrx.graph);
+        REQUIRE(imported.valid());
+        ggml::hrx::DispatchScheduler           scheduler;
+        ggml::hrx::DispatchScheduleDiagnostics diagnostics;
+        REQUIRE(scheduler.schedule_graph(imported.graph, { "gfx1151" }, &diagnostics));
+        const ggml::hrx::CommandPlan & plan = scheduler.plan();
+        REQUIRE(plan.valid());
+        const ggml::hrx::Value * attention_value = imported.graph.values().find_tensor(hrx.fa.output);
+        REQUIRE(attention_value != nullptr);
+        const ggml::hrx::CommandPlanAlternateValue * attention_q8 = ggml::hrx::find_alternate_value(
+            plan, attention_value->id, GGML_TYPE_Q8_1, ggml_row_size(GGML_TYPE_Q8_1, hidden));
+        const bool expect_alternate = value_head_size % 64 == 0;
+        if (!expect_alternate) {
+            REQUIRE(attention_q8 == nullptr);
+            std::fprintf(stderr, "  v%lld: no q8 alternate published (engine#3580); the projection quantizes f32\n",
+                         (long long) value_head_size);
+        } else {
+            REQUIRE(attention_q8 != nullptr);
+            // the projection's dispatch binds the alternate (not the f32 attention output)
+            bool projection_reads_q8 = false;
+            for (const ggml::hrx::Dispatch & dispatch : plan.dispatches) {
+                const std::string name = kernel_name_for_id(dispatch.kernel.kernel_id);
+                if (name == "loom_libs:ggml_flash_attention_decode_split_f32_f16_wmma_next_q8") {
+                    continue;
+                }
+                for (const auto & binding : dispatch.bindings) {
+                    if (binding.value == attention_q8->alternate_value) {
+                        projection_reads_q8 = true;
+                        std::fprintf(stderr, "  v%lld: q8 alternate published and read by %s\n",
+                                     (long long) value_head_size, name.c_str());
+                    }
+                }
+            }
+            REQUIRE(projection_reads_q8);
+        }
+    }
+
+    ggml_backend_buffer_t cpu_buffer = ggml_backend_alloc_ctx_tensors(cpu.ctx, cpu_backend);
+    ggml_backend_buffer_t hrx_buffer = ggml_backend_alloc_ctx_tensors(hrx.ctx, hrx_backend);
+    REQUIRE(cpu_buffer != nullptr);
+    REQUIRE(hrx_buffer != nullptr);
+
+    const auto upload = [&](ggml_tensor * c, ggml_tensor * h, const void * data, size_t bytes) {
+        set_tensor_pair_bytes(cpu_backend, c, hrx_backend, h, data, bytes);
+    };
+    const std::vector<float> query = make_pattern_f32(static_cast<size_t>(qk_head_size * query_head_count), 5, 0.1f);
+    std::vector<ggml_fp16_t> key(static_cast<size_t>(qk_head_size * key_value_heads * key_value_tokens));
+    std::vector<ggml_fp16_t> value(static_cast<size_t>(value_head_size * key_value_heads * key_value_tokens));
+    const std::vector<float> key_f   = make_pattern_f32(key.size(), 7, 0.1f);
+    const std::vector<float> value_f = make_pattern_f32(value.size(), 11, 0.5f);
+    for (size_t i = 0; i < key.size(); ++i) {
+        key[i] = ggml_fp32_to_fp16(key_f[i]);
+    }
+    for (size_t i = 0; i < value.size(); ++i) {
+        value[i] = ggml_fp32_to_fp16(value_f[i]);
+    }
+    const std::vector<ggml_fp16_t> mask(static_cast<size_t>(key_value_tokens), ggml_fp32_to_fp16(0.0f));
+    const std::vector<uint8_t>     weight = make_quantized_rows(GGML_TYPE_Q4_K, hidden, projection_rows, 17);
+    // the layout builder's graph reads permuted views; upload into their storage tensors
+    upload(cpu.fa.query->view_src, hrx.fa.query->view_src, query.data(), query.size() * sizeof(float));
+    upload(cpu.fa.key->view_src, hrx.fa.key->view_src, key.data(), key.size() * sizeof(ggml_fp16_t));
+    upload(cpu.fa.value->view_src, hrx.fa.value->view_src, value.data(), value.size() * sizeof(ggml_fp16_t));
+    upload(cpu.fa.mask, hrx.fa.mask, mask.data(), mask.size() * sizeof(ggml_fp16_t));
+    upload(cpu.weight, hrx.weight, weight.data(), weight.size());
+
+    REQUIRE(ggml_backend_graph_compute(cpu_backend, cpu.graph) == GGML_STATUS_SUCCESS);
+    REQUIRE(ggml_backend_graph_compute(hrx_backend, hrx.graph) == GGML_STATUS_SUCCESS);
+    ggml_backend_synchronize(cpu_backend);
+    ggml_backend_synchronize(hrx_backend);
+    const std::vector<float> expected = get_f32_tensor(cpu_backend, cpu.out);
+    const std::vector<float> actual   = get_f32_tensor(hrx_backend, hrx.out);
+    REQUIRE(expected.size() == actual.size());
+    // both sides quantize the projection's input (CPU: q8_K for its Q4_K vec_dot; HRX: q8_1 x4), so the tolerance is
+    // relative to the output's scale; a corrupt q8 row is off by the size of the output itself
+    float scale = 0.0f;
+    float worst = 0.0f;
+    for (size_t i = 0; i < expected.size(); ++i) {
+        scale = std::max(scale, std::fabs(expected[i]));
+        worst = std::max(worst, std::fabs(expected[i] - actual[i]));
+    }
+    std::printf("flash attention -> q4_k projection, value head %lld: max |hrx - cpu| %.6g of max |cpu| %.6g\n",
+                static_cast<long long>(value_head_size), worst, scale);
+    REQUIRE(scale > 0.0f);
+    REQUIRE(worst <= 0.02f * scale);
+
+    ggml_backend_buffer_free(cpu_buffer);
+    ggml_backend_buffer_free(hrx_buffer);
+    ggml_free(cpu.ctx);
+    ggml_free(hrx.ctx);
+    ggml_backend_free(cpu_backend);
+    ggml_backend_free(hrx_backend);
+    restore_environment_value(kDisableQwenDispatchEnv, had_original_env, original_env_value);
+}
+
+static void add(test_runner::Suite & suite, const std::string & name,
                 const std::function<void()> & run) {
     suite.device_case(name, run);
 }
@@ -6967,6 +7121,14 @@ static void add_cases(test_runner::Suite & suite) {
                 [=] { run_tied_lm_head_case(type, 2048); });
         }
     }
+    add(suite, "flash_attention_q8_consumer.v64",   // engine#3580
+        [] { run_flash_attention_q8_consumer_cpu_reference_case(64); });
+    add(suite, "flash_attention_q8_consumer.v80",   // engine#3580
+        [] { run_flash_attention_q8_consumer_cpu_reference_case(80); });
+    add(suite, "flash_attention_q8_consumer.v96",   // engine#3580
+        [] { run_flash_attention_q8_consumer_cpu_reference_case(96); });
+    add(suite, "flash_attention_q8_consumer.v128",   // engine#3580
+        [] { run_flash_attention_q8_consumer_cpu_reference_case(128); });
     add(suite, "add_f32_cpu_reference",
         [=] { run_add_f32_cpu_reference_case(); });
     // GDN: the chunked delta-rule scan and the depthwise conv state store at the hybrid shapes (head_dim 128, 24 value
