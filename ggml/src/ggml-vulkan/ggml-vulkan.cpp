@@ -3729,18 +3729,6 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f32_f32[w][GGML_TYPE_Q3_K][i], "mul_mat_vec_q3_k_f32_f32", arr_dmmv_q3_k_f32_f32_len[reduc16], arr_dmmv_q3_k_f32_f32_data[reduc16], "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {rm_kq, 1, 1}, {wg_size_subgroup16, rm_kq, i+1}, 1, true, use_subgroups16, force_subgroup_size16);
             ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f32_f32[w][GGML_TYPE_Q4_K][i], "mul_mat_vec_q4_k_f32_f32", arr_dmmv_q4_k_f32_f32_len[reduc16], arr_dmmv_q4_k_f32_f32_data[reduc16], "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {rm_kq, 1, 1}, {wg_size_subgroup16, rm_kq, i+1}, 1, true, use_subgroups16, force_subgroup_size16);
             ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f32_f32[w][GGML_TYPE_Q5_K][i], "mul_mat_vec_q5_k_f32_f32", arr_dmmv_q5_k_f32_f32_len[reduc16], arr_dmmv_q5_k_f32_f32_data[reduc16], "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {rm_kq, 1, 1}, {wg_size_subgroup16, rm_kq, i+1}, 1, true, use_subgroups16, force_subgroup_size16);
-            // Intel: coalesced Q6_K kernel (mul_mat_vec_q6k_coal.comp; GGML_VK_Q6K_COAL=1, _WG, _RM; 29 Oct 2026)
-            {
-                static const bool q6c = [] { const char * e = getenv("GGML_VK_Q6K_COAL"); return e && atoi(e) != 0; }();
-                static const uint32_t q6c_wg = [] { const char * e = getenv("GGML_VK_Q6K_COAL_WG"); return e ? (uint32_t) atoi(e) : 256u; }();
-                static const uint32_t q6c_rm = [] { const char * e = getenv("GGML_VK_Q6K_COAL_RM"); return e ? (uint32_t) atoi(e) : 2u; }();
-                if (q6c && device->vendor_id == VK_VENDOR_ID_INTEL && device->subgroup_size_control &&
-                    device->subgroup_min_size <= 16 && device->subgroup_max_size >= 16) {
-                    ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f32_f32[w][GGML_TYPE_Q6_K][i], "mul_mat_vec_q6kc_f32_f32",
-                        mul_mat_vec_q6kc_f32_f32_subgroup_len, mul_mat_vec_q6kc_f32_f32_subgroup_data, "main", mul_mat_vec_num_bindings,
-                        sizeof(vk_mat_vec_push_constants), {q6c_rm, 1, 1}, {q6c_wg, q6c_rm, i+1}, 1, true, true, 16);
-                }
-            }
             ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f32_f32[w][GGML_TYPE_Q6_K][i], "mul_mat_vec_q6_k_f32_f32", arr_dmmv_q6_k_f32_f32_len[reduc16], arr_dmmv_q6_k_f32_f32_data[reduc16], "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {rm_kq, 1, 1}, {wg_size_subgroup16, rm_kq, i+1}, 1, true, use_subgroups16, force_subgroup_size16);
             ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f32_f32[w][GGML_TYPE_TQ1_0][i], "mul_mat_vec_tq1_0_f32_f32", arr_dmmv_tq1_0_f32_f32_len[reduc16], arr_dmmv_tq1_0_f32_f32_data[reduc16], "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {rm_kq, 1, 1}, {wg_size_subgroup16, rm_kq, i+1}, 1, true, use_subgroups16, force_subgroup_size16);
             ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f32_f32[w][GGML_TYPE_TQ2_0][i], "mul_mat_vec_tq2_0_f32_f32", arr_dmmv_tq2_0_f32_f32_len[reduc16], arr_dmmv_tq2_0_f32_f32_data[reduc16], "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {rm_kq, 1, 1}, {wg_size_subgroup16, rm_kq, i+1}, 1, true, use_subgroups16, force_subgroup_size16);
@@ -8265,11 +8253,6 @@ static bool ggml_vk_should_use_mmvq(const vk_device& device, uint32_t m, uint32_
     static const bool q6cq_sel = [] { const char * e = getenv("GGML_VK_Q6K_COALQ"); return e && atoi(e) != 0; }();
     if (q6cq_sel && src0_type == GGML_TYPE_Q6_K && device->vendor_id == VK_VENDOR_ID_INTEL) {
         return true;
-    }
-    // Intel coalesced Q6_K kernel takes f32 activations
-    static const bool q6c_sel = [] { const char * e = getenv("GGML_VK_Q6K_COAL"); return e && atoi(e) != 0; }();
-    if (q6c_sel && src0_type == GGML_TYPE_Q6_K && device->vendor_id == VK_VENDOR_ID_INTEL) {
-        return false;
     }
 
     // MMVQ is generally good for batches
