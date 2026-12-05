@@ -648,21 +648,11 @@ llama_context::llama_context(
     }
 }
 
-// arc/graph-reuse: LLAMA_GRAPH_CACHE_STATS=1 prints the keyed-reuse counters every 1024 ubatches and at the end
-static bool llama_gc_stats_on() {
-    static const bool on = [] { const char * e = getenv("LLAMA_GRAPH_CACHE_STATS"); return e != nullptr && atoi(e) != 0; }();
-    return on;
-}
-
 llama_context::~llama_context() {
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
 
     if (!gc_pool.empty() || gc_scratch.res) {
-        if (llama_gc_stats_on()) {
-            LLAMA_LOG_WARN("%s: LLAMA_GRAPH_CACHE (end): ubatches %llu, hit active %d, hit cache %d, use refused %d, built %d (unstored %d), entries %zu\n",
-                    __func__, (unsigned long long) gc_tick, gc_n_hit_active, gc_n_hit_cache, gc_n_use_fail, gc_n_build, gc_n_nostore, gc_pool.size());
-        }
         gc_clear();
     }
 
@@ -2588,24 +2578,20 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         }
 
         if (hit != nullptr && hit->res.get() == gf_res_prev_active) {
-            gc_n_hit_active++;
             n_reused++;
             res = hit->res.get();
         } else if (hit != nullptr && ggml_backend_sched_graph_cache_use(sched.get(), hit->res->get_gf(), hit->key)) {
-            gc_n_hit_cache++;
             n_reused++;
             res = hit->res.get();
             gf_res_prev_active = res;
         } else {
             gc_entry * e = hit;
             if (e != nullptr) {
-                gc_n_use_fail++;
             } else if (no_store) {
                 e = &gc_scratch;
                 if (!e->res) {
                     e->res = std::make_unique<llm_graph_result>(graph_max_nodes());
                 }
-                gc_n_nostore++;
             } else if ((int) gc_pool.size() < gc_n) {
                 gc_pool.emplace_back();
                 e = &gc_pool.back();
@@ -2617,8 +2603,6 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
                     }
                 }
             }
-            gc_n_build++;
-
             // drop before the reset: the graph's memory is reused and its pointer can repeat
             if (e->key != 0) {
                 ggml_backend_sched_graph_cache_drop(sched.get(), e->key);
@@ -2669,10 +2653,6 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             ggml_backend_sched_synchronize(sched.get());
         }
 
-        if (llama_gc_stats_on() && gc_tick % 1024 == 0) {
-            LLAMA_LOG_WARN("%s: LLAMA_GRAPH_CACHE: ubatches %llu, hit active %d, hit cache %d, use refused %d, built %d (unstored %d), entries %zu of %d\n",
-                    __func__, (unsigned long long) gc_tick, gc_n_hit_active, gc_n_hit_cache, gc_n_use_fail, gc_n_build, gc_n_nostore, gc_pool.size(), gc_n);
-        }
     } else {
 
     res = get_gf_res_prev();

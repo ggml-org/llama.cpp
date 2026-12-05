@@ -572,11 +572,6 @@ private:
     gc_entry gc_scratch; // ubatches that are never stored (tape graphs, more rows than LLAMA_GRAPH_CACHE_MAX_TOKENS)
     uint64_t gc_next_key = 0;
     uint64_t gc_tick     = 0;
-    int32_t  gc_n_hit_active = 0; // matched the graph the scheduler already holds (as today's reuse)
-    int32_t  gc_n_hit_cache  = 0; // matched another entry, restored by _use
-    int32_t  gc_n_use_fail   = 0; // matched, but _use refused (entry dropped by the scheduler): rebuilt
-    int32_t  gc_n_build      = 0; // built (miss; includes the unstored ones)
-    int32_t  gc_n_nostore    = 0; // built in the scratch entry, not stored (tape graph or large ubatch)
     int  gc_size();               // pool size N (0 = off for this call)
     void gc_clear();              // drop every entry (scheduler side too) and reset the results
 
