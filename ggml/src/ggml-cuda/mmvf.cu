@@ -53,6 +53,14 @@ static __global__ void mul_mat_vec_f(
         sample_dst = ids ? 0                                                   : blockIdx.z;
     }
 
+    if (ids && channel_x < 0) {
+        // a negative id skips the expert, its row of the result is zero
+        if (tid == 0) {
+            dst[int64_t(channel_dst)*stride_channel_dst + int64_t(token_idx)*stride_col_dst + row] = 0.0f;
+        }
+        return;
+    }
+
     const int sample_x    = fastdiv((uint32_t) sample_dst, sample_ratio);
     const int sample_y    = sample_dst;
 
