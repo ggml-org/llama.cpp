@@ -211,10 +211,15 @@
 | `--spec-draft-device, -devd, --device-draft <dev1,dev2,..>` | comma-separated list of devices to use for offloading the draft model (none = don't offload, default: follows --device)<br/>use --list-devices to see a list of available devices |
 | `--spec-draft-ngl, -ngld, --gpu-layers-draft, --n-gpu-layers-draft N` | max. number of draft model layers to store in VRAM, either an exact number, 'auto', or 'all' (default: auto)<br/>(env: LLAMA_ARG_N_GPU_LAYERS_DRAFT) |
 | `--spec-draft-model, -md, --model-draft FNAME` | draft model for speculative decoding (default: unused)<br/>(env: LLAMA_ARG_SPEC_DRAFT_MODEL) |
-| `--spec-type none,draft-simple,draft-eagle3,draft-mtp,draft-dflash,draft-dspark,draft-dflash2,draft-lilicorr,ngram-simple,ngram-map-k,ngram-map-k4v,ngram-mod,ngram-cache` | comma-separated list of types of speculative decoding to use (default: none)<br/><br/>(env: LLAMA_ARG_SPEC_TYPE) |
+| `--spec-type none,draft-simple,draft-eagle3,draft-mtp,draft-dflash,draft-dspark,draft-dflash2,draft-lilicorr,ngram-simple,ngram-map-k,ngram-map-k4v,ngram-mod,ngram-cache,ngram-suffix` | comma-separated list of types of speculative decoding to use (default: none)<br/><br/>(env: LLAMA_ARG_SPEC_TYPE) |
 | `--spec-ngram-mod-n-min N` | minimum number of ngram tokens to use for ngram-based speculative decoding (default: 48) |
 | `--spec-ngram-mod-n-max N` | maximum number of ngram tokens to use for ngram-based speculative decoding (default: 64) |
 | `--spec-ngram-mod-n-match N` | ngram-mod lookup length (default: 24) |
+| `--spec-ngram-suffix-min-match N` | shortest suffix match of the history (prompt + output) that gives an ngram-suffix draft, 1-64 (default: 16)<br/>(env: LLAMA_ARG_SPEC_NGRAM_SUFFIX_MIN_MATCH) |
+| `--spec-ngram-suffix-n-max N` | number of tokens of an ngram-suffix draft, 1-1024 (default: 64)<br/>(env: LLAMA_ARG_SPEC_NGRAM_SUFFIX_N_MAX) |
+| `--spec-ngram-suffix-n-short N` | adaptive ngram-suffix draft length: drafts of N tokens, and of --spec-ngram-suffix-n-max tokens only when the match is >= --spec-ngram-suffix-long-match or the last draft was fully accepted, 0-1024, 0 = off (default: 16)<br/>(env: LLAMA_ARG_SPEC_NGRAM_SUFFIX_N_SHORT) |
+| `--spec-ngram-suffix-long-match N` | suffix match from which an adaptive ngram-suffix draft has the full length (default: 48)<br/>(env: LLAMA_ARG_SPEC_NGRAM_SUFFIX_LONG_MATCH) |
+| `--spec-ngram-suffix-shared N` | ngram-suffix drafts also copy from the last N tokens of earlier conversations, shared by all slots, 0 = off (default: 262144)<br/>(env: LLAMA_ARG_SPEC_NGRAM_SUFFIX_SHARED) |
 | `--spec-ngram-simple-size-n N` | ngram size N for ngram-simple speculative decoding, length of lookup n-gram (default: 12) |
 | `--spec-ngram-simple-size-m N` | ngram size M for ngram-simple speculative decoding, length of draft m-gram (default: 48) |
 | `--spec-ngram-simple-min-hits N` | minimum hits for ngram-simple speculative decoding (default: 1) |

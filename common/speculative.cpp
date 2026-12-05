@@ -8,6 +8,7 @@
 #include "ngram-cache.h"
 #include "ngram-map.h"
 #include "ngram-mod.h"
+#include "ngram-suffix.h"
 #include "sampling.h"
 
 #include <algorithm>
@@ -82,7 +83,8 @@ const std::map<std::string, common_speculative_type> common_speculative_type_fro
     {"ngram-map-k",    COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K},
     {"ngram-map-k4v",  COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V},
     {"ngram-mod",      COMMON_SPECULATIVE_TYPE_NGRAM_MOD},
-    {"ngram-cache",    COMMON_SPECULATIVE_TYPE_NGRAM_CACHE}
+    {"ngram-cache",    COMMON_SPECULATIVE_TYPE_NGRAM_CACHE},
+    {"ngram-suffix",   COMMON_SPECULATIVE_TYPE_NGRAM_SUFFIX}
 };
 
 static std::string common_speculative_get_devices_str(const std::vector<ggml_backend_dev_t> & devices) {
@@ -2877,6 +2879,100 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
     }
 };
 
+// self-speculation with the longest suffix match of the history (prompt + output), see common_ngram_suffix
+struct common_speculative_impl_ngram_suffix : public common_speculative_impl {
+    common_params_speculative_ngram_suffix params;
+
+    std::vector<common_ngram_suffix> index; // per seq
+
+    // earlier conversations of all seqs, separated by LLAMA_TOKEN_NULL (params.n_shared > 0)
+    common_ngram_suffix shared;
+
+    // per seq: length of the last draft and whether it was fully accepted (for params.n_short)
+    std::vector<int32_t> n_last;
+    std::vector<uint8_t> last_full;
+
+    common_speculative_impl_ngram_suffix(const common_params_speculative & params, uint32_t n_seq)
+        : common_speculative_impl(COMMON_SPECULATIVE_TYPE_NGRAM_SUFFIX, n_seq, params.ngram_suffix.n_max)
+        , params(params.ngram_suffix)
+        , index(n_seq, common_ngram_suffix(params.ngram_suffix.n_min_match))
+        , shared(params.ngram_suffix.n_min_match)
+        , n_last(n_seq, 0)
+        , last_full(n_seq, 0)
+    {
+        SPC_TRC("%s", "adding speculative implementation 'ngram-suffix'\n");
+        SPC_TRC("- n_min_match=%d, n_max=%d, n_short=%d, n_long_match=%d, n_shared=%d\n",
+                this->params.n_min_match, this->params.n_max, this->params.n_short, this->params.n_long_match, this->params.n_shared);
+    }
+
+    void add_shared(const llama_tokens & tokens) {
+        const size_t n_shared = params.n_shared;
+        const size_t n = std::min(tokens.size(), n_shared - 1);
+        if (n == 0) {
+            return;
+        }
+        if (shared.size() + n + 1 > n_shared) {
+            shared.reset();
+        }
+        for (size_t i = tokens.size() - n; i < tokens.size(); ++i) {
+            shared.push_back(tokens[i]);
+        }
+        shared.push_back(LLAMA_TOKEN_NULL);
+    }
+
+    void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
+        GGML_ASSERT(seq_id < (llama_seq_id) n_seq);
+
+        // a new conversation: the old one is kept for the drafts of all seqs
+        if (params.n_shared > 0 && !index[seq_id].is_prefix_of(prompt)) {
+            add_shared(index[seq_id].tokens());
+        }
+
+        index[seq_id].sync(prompt);
+
+        n_last[seq_id]    = 0;
+        last_full[seq_id] = 0;
+    }
+
+    bool process(const common_batch & /*batch*/) override {
+        return true;
+    }
+
+    void draft(common_speculative_draft_params_vec & dparams) override {
+        assert(dparams.size() == n_seq);
+
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+            auto & dp = dparams[seq_id];
+            if (!dp.drafting) {
+                continue;
+            }
+
+            // the prompt grows between begin() calls: check only the end of the history, index the new tokens
+            index[seq_id].sync(*dp.prompt, false);
+
+            bool from_shared = false;
+            const int32_t n_match = index[seq_id].draft(dp.id_last, n_max, *dp.result, params.n_shared > 0 ? &shared : nullptr, &from_shared);
+
+            // a long draft only when the copy is likely to go on: a long match, a fully accepted last draft, or a copy of an earlier conversation
+            if (n_match > 0 && params.n_short > 0 && n_match < params.n_long_match && !last_full[seq_id] && !from_shared) {
+                dp.result->resize(std::min<size_t>(dp.result->size(), params.n_short));
+            }
+
+            // the caller truncates the draft to dp.n_max
+            n_last[seq_id] = (int32_t) dp.result->size();
+            if (dp.n_max >= 0) {
+                n_last[seq_id] = std::min(n_last[seq_id], dp.n_max);
+            }
+        }
+    }
+
+    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
+        GGML_ASSERT(seq_id < (llama_seq_id) n_seq);
+
+        last_full[seq_id] = !is_other && n_last[seq_id] > 0 && n_accepted >= n_last[seq_id];
+    }
+};
+
 struct common_speculative {
     common_speculative_draft_params_vec dparams;
 
@@ -2947,6 +3043,7 @@ std::string common_speculative_type_to_str(common_speculative_type type) {
         case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V:  return "ngram-map-k4v";
         case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:      return "ngram-mod";
         case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:    return "ngram-cache";
+        case COMMON_SPECULATIVE_TYPE_NGRAM_SUFFIX:   return "ngram-suffix";
         default:                                     return "unknown";
     }
 }
@@ -3049,6 +3146,9 @@ int32_t common_speculative_n_max(const common_params_speculative * spec) {
                 break;
             case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:
                 n_max = std::max(n_max, (int32_t) 8);
+                break;
+            case COMMON_SPECULATIVE_TYPE_NGRAM_SUFFIX:
+                n_max = std::max(n_max, std::max(0, spec->ngram_suffix.n_max));
                 break;
             case COMMON_SPECULATIVE_TYPE_NONE:
             case COMMON_SPECULATIVE_TYPE_COUNT:
@@ -3338,10 +3438,11 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         };
 
         // when adding a new type - update here the logic above
-        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 13);
+        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 14);
 
         // this list here defines the priority of the speculators
         // the one with highest priority are listed first
+        add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_SUFFIX);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V);
@@ -3453,6 +3554,10 @@ common_speculative * common_speculative_init(common_params_speculative & params,
                 impls.push_back(create_state_ngram_cache(config, n_seq));
                 break;
             }
+            case COMMON_SPECULATIVE_TYPE_NGRAM_SUFFIX: {
+                impls.push_back(std::make_unique<common_speculative_impl_ngram_suffix>(config.params, n_seq));
+                break;
+            }
             default:
                 break;
         }
@@ -3472,6 +3577,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
             case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V:
             case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:
             case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:
+            case COMMON_SPECULATIVE_TYPE_NGRAM_SUFFIX:
                 return false;
             default:
                 return true;

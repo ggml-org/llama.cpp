@@ -187,6 +187,7 @@ enum common_speculative_type {
     COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V,  // self-speculative decoding with n-gram keys and 4 m-gram values
     COMMON_SPECULATIVE_TYPE_NGRAM_MOD,
     COMMON_SPECULATIVE_TYPE_NGRAM_CACHE,    // self-speculative decoding with 3-level n-gram cache
+    COMMON_SPECULATIVE_TYPE_NGRAM_SUFFIX,   // self-speculative decoding with the longest suffix match in the history
     COMMON_SPECULATIVE_TYPE_COUNT           // number of types, unknown type
 };
 
@@ -386,6 +387,14 @@ struct common_params_speculative_ngram_map {
     uint16_t min_hits = 1;  // minimum hits at ngram/mgram lookup for mgram to be proposed
 };
 
+struct common_params_speculative_ngram_suffix {
+    int32_t n_min_match  = 16; // shortest suffix match of the history that gives a draft
+    int32_t n_max        = 64; // number of tokens of a draft
+    int32_t n_short      = 16; // > 0: drafts of n_short tokens, of n_max only when the match is >= n_long_match or the last draft was fully accepted
+    int32_t n_long_match = 48;
+    int32_t n_shared     = 262144; // > 0: drafts also copy from the last n_shared tokens of earlier conversations, shared by all seqs
+};
+
 struct common_params_speculative_ngram_cache {
     std::string lookup_cache_static;  // path of static ngram cache file for lookup decoding
     std::string lookup_cache_dynamic; // path of dynamic ngram cache file for lookup decoding
@@ -404,6 +413,8 @@ struct common_params_speculative {
     common_params_speculative_ngram_map ngram_simple;
     common_params_speculative_ngram_map ngram_map_k;
     common_params_speculative_ngram_map ngram_map_k4v;
+
+    common_params_speculative_ngram_suffix ngram_suffix;
 
     common_params_speculative_ngram_cache ngram_cache;
 
@@ -425,7 +436,15 @@ struct common_params_speculative {
                    t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR;
         });
 
-        return needs_rs_seq ? draft.n_max : 0u;
+        uint32_t n_rs_seq = needs_rs_seq ? draft.n_max : 0u;
+
+        // ngram-suffix drafts are long and mostly accepted: roll them back in place, not with a checkpoint
+        // capped: without rs_replay the recurrent state has 1 + n_rs_seq rows per seq
+        if (std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_NGRAM_SUFFIX) != types.end()) {
+            n_rs_seq = std::max(n_rs_seq, (uint32_t) std::min(ngram_suffix.n_max, 64));
+        }
+
+        return n_rs_seq;
     }
 };
 
