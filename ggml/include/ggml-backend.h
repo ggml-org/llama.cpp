@@ -211,6 +211,15 @@ extern "C" {
 
     // Common functions that may be obtained using ggml_backend_reg_get_proc_address
 
+    // Gather strictly increasing row IDs to the front of each independent table. All tensors must use the same
+    // device's default buffer type. Offsets and strides are in bytes. Finish pending writes before calling.
+    struct ggml_backend_row_table {
+        struct ggml_tensor * tensor;
+        size_t offset, row_bytes;
+    };
+    typedef void (*ggml_backend_compact_rows_t)(const struct ggml_backend_row_table * tables, size_t n_tables,
+                                                const int32_t * rows, size_t n_rows);
+
     // Context management and operations for faster communication between backends, used for tensor parallelism (meta backend)
     typedef void * (*ggml_backend_comm_init_t)(ggml_backend_t * backends, size_t n_backends);
 

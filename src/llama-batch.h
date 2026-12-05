@@ -87,6 +87,7 @@ struct llama_ubatch {
 
     // the llama_ubatch pointers above point to this data if set. otherwise - point to external non-owning data
     std::shared_ptr<data_t> data;
+    bool is_verify = false; // rows form a linear speculative block, including its anchor
 };
 
 // a span of a ubatch, see llama_batch_ext_set_pool_span()
@@ -144,6 +145,7 @@ struct llama_batch_ext {
     std::vector<float> embd;
     std::vector<float> state;
     std::unordered_map<int32_t, int32_t> span_types; // span id -> llama_pool_span_type, default if missing
+    std::bitset<LLAMA_MAX_SEQ> verify_seqs;
 
     llama_batch_ext(llama_context * ctx);
 
@@ -185,7 +187,8 @@ public:
     bool init(
             const llama_batch_ext & batch_inp,
             const llama_vocab & vocab,
-            bool output_all);
+            bool output_all,
+            bool use_verify = false);
 
     const llama_batch & get_batch() const;
 
@@ -280,6 +283,7 @@ private:
     using seq_set_t = std::bitset<LLAMA_MAX_SEQ>;
 
     std::vector<seq_set_t> seq_set; // seq_set[i]: the sequence set of token i
+    seq_set_t verify_seqs;
 
     std::unordered_map<seq_set_t, idx_vec_t> seq_set_map; // the indices at which the sequence set appears
 

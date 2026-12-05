@@ -125,6 +125,9 @@ LLAMA_API std::vector<ggml_backend_buffer_t> llama_memory_get_buffers(const llam
 // Useful for testing purposes.
 LLAMA_API void llama_model_set_attn_rot(struct llama_model * model, bool value);
 
+// Mark this sequence's rows as a speculative verification block, including its anchor.
+LLAMA_API bool llama_batch_ext_set_verify(struct llama_batch_ext * batch, llama_seq_id seq_id);
+
 // span id of an entry, 0 (default) = no span
 // a span is one run of entries in one sequence, a batch with spans must fit in one ubatch
 // with mean, cls or last pooling, each span is pooled instead of each sequence

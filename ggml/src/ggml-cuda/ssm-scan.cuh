@@ -1,5 +1,7 @@
 #include "common.cuh"
 
+#define CUDA_SSM_REPLAY_CHANNELS 32
+
 // fused-kernel recurrent-state output; strides in elements (per-seq stride is always the state row size, set in-kernel)
 struct ggml_cuda_ssm_scan_fused_cache {
     float * data;        // rollback slot 0

@@ -5896,6 +5896,74 @@ struct ggml_tensor * ggml_ssm_scan(
     return result;
 }
 
+struct ggml_tensor * ggml_ssm_scan_replay(
+        struct ggml_context * ctx, struct ggml_tensor * checkpoint, struct ggml_tensor * C,
+        struct ggml_tensor * x_cache, struct ggml_tensor * dt_cache, struct ggml_tensor * B_cache) {
+    GGML_ASSERT(checkpoint->op == GGML_OP_SSM_SCAN && ggml_get_op_params_i32(checkpoint, 1) > 0 && !checkpoint->src[6]);
+    GGML_ASSERT(C->type == GGML_TYPE_F32 && C->nb[0] == sizeof(float) && C->nb[1] == C->ne[0]*sizeof(float));
+    GGML_ASSERT(C->ne[0] == checkpoint->ne[0] && C->ne[1] > 0 && checkpoint->ne[2] % C->ne[1] == 0);
+    GGML_ASSERT(C->ne[2] == ggml_get_op_params_i32(checkpoint, 0) && C->ne[3] == checkpoint->ne[3]);
+    const int32_t window = ggml_get_op_params_i32(checkpoint, 1);
+    const int64_t capacity = checkpoint->src[2]->ne[0]/checkpoint->ne[2];
+    GGML_ASSERT(C->ne[2] <= MAX(1, capacity - window));
+    GGML_ASSERT(checkpoint->src[4]->ne[0] / capacity == C->ne[0]*C->ne[1]);
+    struct ggml_tensor * fields[] = { x_cache, dt_cache, B_cache };
+    for (int i = 0; i < 3; ++i) {
+        GGML_ASSERT(fields[i]->type == GGML_TYPE_F32 && ggml_is_contiguous(fields[i]));
+    }
+    GGML_ASSERT(ggml_are_same_shape(x_cache,  checkpoint->src[1]));
+    GGML_ASSERT(ggml_are_same_shape(dt_cache, checkpoint->src[2]));
+    GGML_ASSERT(ggml_are_same_shape(B_cache,  checkpoint->src[4]));
+
+    struct ggml_tensor * result = ggml_new_tensor_1d(ctx, GGML_TYPE_F32,
+            (checkpoint->ne[1]*checkpoint->ne[2]*C->ne[2] + (capacity == window))*checkpoint->ne[3]);
+    result->op = GGML_OP_SSM_SCAN;
+    result->src[0] = checkpoint;
+    result->src[1] = x_cache;
+    result->src[2] = dt_cache;
+    result->src[3] = checkpoint->src[3]; // A
+    result->src[4] = B_cache;
+    result->src[5] = checkpoint->src[5]; // pending counts before this token
+    result->src[6] = C;
+    ggml_set_op_params_i32(result, 0, 1);
+    ggml_set_op_params_i32(result, 1, window);
+    return result;
+}
+
+struct ggml_tensor * ggml_ssm_replay_checkpoint(
+        struct ggml_context * ctx, struct ggml_tensor * s, struct ggml_tensor * A, struct ggml_tensor * counts,
+        struct ggml_tensor * x_cache, struct ggml_tensor * dt_cache, struct ggml_tensor * B_cache,
+        int32_t window, int64_t n_tokens) {
+    GGML_ASSERT(window >= 1 && window <= 32 && n_tokens >= 0 && n_tokens <= INT32_MAX);
+    GGML_ASSERT(s->type == GGML_TYPE_F32 && ggml_is_contiguous(s));
+    const int64_t state = s->ne[0], width = s->ne[1], heads = s->ne[2], ns = s->ne[3];
+    GGML_ASSERT(state > 0 && state <= INT_MAX && width > 0 && heads > 0 && ns > 0);
+    GGML_ASSERT(A->type == GGML_TYPE_F32 && ggml_is_matrix(A) && ggml_is_contiguous(A) && A->ne[0] == 1 && A->ne[1] == heads);
+    GGML_ASSERT(counts->type == GGML_TYPE_I32 && ggml_is_vector(counts) && ggml_is_contiguous(counts) && counts->ne[0] == ns);
+    const int64_t capacity = dt_cache->ne[0]/heads;
+    GGML_ASSERT(capacity >= window && capacity <= INT32_MAX);
+    const int64_t groups = B_cache->ne[0]/capacity/state;
+    GGML_ASSERT(groups > 0 && heads % groups == 0);
+    struct ggml_tensor * fields[] = { x_cache, dt_cache, B_cache };
+    const int64_t sizes[] = { width*heads, heads, state*groups };
+    for (int i = 0; i < 3; ++i) {
+        GGML_ASSERT(fields[i]->type == GGML_TYPE_F32 && ggml_is_matrix(fields[i]) && ggml_is_contiguous(fields[i]));
+        GGML_ASSERT(fields[i]->ne[0] == capacity*sizes[i] && fields[i]->ne[1] == ns);
+    }
+
+    struct ggml_tensor * result = n_tokens == 0 ? ggml_dup_tensor(ctx, s) : ggml_view_tensor(ctx, s);
+    result->op = GGML_OP_SSM_SCAN;
+    result->src[0] = s;
+    result->src[1] = x_cache;
+    result->src[2] = dt_cache;
+    result->src[3] = A;
+    result->src[4] = B_cache;
+    result->src[5] = counts;
+    ggml_set_op_params_i32(result, 0, (int32_t) n_tokens);
+    ggml_set_op_params_i32(result, 1, window);
+    return result;
+}
+
 // ggml_win_part
 
 struct ggml_tensor * ggml_win_part(
