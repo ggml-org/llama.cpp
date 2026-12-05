@@ -898,6 +898,11 @@ static bool match_decode_mul_mat_swiglu_dispatch(const DispatchMatchContext & co
     if (!match.decode_matched()) {
         return false;
     }
+    // The IQ4_NL decode guard (fork #557, review of #561): this kernel is mul_mat_f32_f32_decode.loom's dual_dispatch,
+    // the same body that page-faulted on IQ4_NL, so an IQ4_NL gate or up projection declines like the dense matchers.
+    if (common_decode_matvec_format_refused(match.gate_format) || common_decode_matvec_format_refused(match.up_format)) {
+        return false;
+    }
 
     Dispatch dispatch;
     dispatch.kernel = make_kernel_specialization(kMulMatSwiGLUF32F32DecodeWave64Kernel);
