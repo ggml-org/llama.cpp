@@ -331,8 +331,8 @@ static bool has_pruned_prefix(const llama_ubatch & ubatch, const llama_kv_cache_
 // cand_pin: +1e30 on the block with the newest compressed row of each query, so a partly filled block is always kept; the reference uses +inf, but a finite pin keeps fully masked blocks at -inf instead of NaN
 class llm_graph_input_dsv41 : public llm_graph_input_i {
 public:
-    llm_graph_input_dsv41(const llama_model_deepseek41 & model, const llama_kv_cache_dsv4_context * mctx, bool prune_enabled, int64_t n_slice_rows) :
-        model(model), mctx(mctx), prune_enabled(prune_enabled), n_slice_rows(n_slice_rows) {}
+    llm_graph_input_dsv41(const llama_model_deepseek41 & model, const llama_kv_cache_dsv4_context * mctx, bool prune_enabled, int64_t n_slice_rows, bool has_outputs) :
+        model(model), mctx(mctx), prune_enabled(prune_enabled), n_slice_rows(n_slice_rows), has_outputs(has_outputs) {}
 
     void set_input(const llama_ubatch * ubatch) override;
     bool can_reuse(const llm_graph_params & params) override;
@@ -357,6 +357,7 @@ private:
     }
     bool prune_enabled;
     int64_t n_slice_rows;
+    bool has_outputs;
 };
 
 void llm_graph_input_dsv41::set_input(const llama_ubatch * ubatch) {
@@ -526,6 +527,7 @@ bool llm_graph_input_dsv41::can_reuse(const llm_graph_params & params) {
             (n_slice_rows_new < n_slice_tokens || has_pruned_prefix(params.ubatch, mctx, keep_window));
     res &= ((out_raw_mask != nullptr) == need_raw_mask_new);
 
+    res &= (this->has_outputs == (params.n_outputs > 0));
     if (inp_prune_keep) {
         res &= (inp_prune_keep->ne[0] == params.n_outputs);
     }
@@ -959,7 +961,7 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
     llm_graph_input_dsv4 * inp_dsv4 = build_inp_dsv4();
 
     const auto n_stream = inp_dsv4->get_raw()->self_attn_mask.raw->ne[3];
-    auto n_slice_tokens = n_tokens / n_stream;
+    const int64_t n_slice_tokens = n_tokens / n_stream;
     ggml_build_forward_expand(gf, inp_dsv4->get_raw()->self_attn_mask.raw);
 
     int prune_layer_id = -1;
@@ -973,10 +975,9 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
             && (hparams.dsv41_cand_src <= prune_layer_id)
             && (prune_layer_id >= 0 && prune_layer_id + 1 < n_layer);
 
-    for (int il = prune_layer_id + 1; il < n_layer; ++il) {
-        prune_enabled &= !hparams.is_ple(il);
-        if ((size_t) il < cparams.embeddings_layer_inp.size()) {
-            prune_enabled &= !cparams.embeddings_layer_inp[il];
+    if (prune_enabled) {
+        for (int il = prune_layer_id + 1; il < n_layer; ++il) {
+            prune_enabled &= !hparams.is_ple(il);
         }
     }
     const bool can_prune = prune_enabled && (inp_dsv4->mctx->get_raw()->get_n_write() == (uint32_t) n_tokens);
@@ -992,7 +993,7 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
 
     ggml_tensor * inp_out_ids = (n_slice_rows == n_slice_tokens && n_outputs > 0) ? build_inp_out_ids() : nullptr;
 
-    auto inp41 = std::make_unique<llm_graph_input_dsv41>(model, inp_dsv4->mctx, prune_enabled, n_slice_rows);
+    auto inp41 = std::make_unique<llm_graph_input_dsv41>(model, inp_dsv4->mctx, prune_enabled, n_slice_rows, n_outputs > 0);
     // embedding input has no token ids: it skips Engram, like the reference's masked (image) positions
     // the gathers go right after the token embeddings, so they share the first graph split (the table stays on the host)
     std::vector<ggml_tensor *> engram_rows;
@@ -1046,6 +1047,7 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
     for (int il = 0; il < n_layer; ++il) {
         if (il == prune_layer_id + 1 && can_prune && (n_slice_rows < n_slice_tokens || need_raw_mask)) {
             if (n_slice_rows == 0) {
+                ggml_tensor * dummy_layer_inp = nullptr;
                 for (int jl = il; jl < n_layer; ++jl) {
                     const int64_t ratio  = hparams.dsv4_compress_ratios[jl];
                     const int32_t kv_src = hparams.dsv41_kv_src[jl];
@@ -1053,6 +1055,13 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
                         const auto & ci       = ratio == 2 ? inp_dsv4->get_csa()       : inp_dsv4->get_hca();
                         const auto * comp_ctx = ratio == 2 ? inp_dsv4->mctx->get_csa() : inp_dsv4->mctx->get_hca();
                         ggml_build_forward_expand(gf, comp_ctx->cpy_k(ctx0, comp_row_of[kv_src], ci.state_write_idxs, jl));
+                    }
+                    if ((size_t) jl < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[jl]) {
+                        if (!dummy_layer_inp) {
+                            dummy_layer_inp = ggml_scale(ctx0, inp, 0.0f);
+                            ggml_build_forward_expand(gf, dummy_layer_inp);
+                        }
+                        res->t_layer_inp[jl] = dummy_layer_inp;
                     }
                 }
                 break;
@@ -1135,7 +1144,14 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
 
         // DSpark target features: mean over the hc copies of the layer input
         if ((size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
-            res->t_layer_inp[il] = build_hc_mean(inpL);
+            ggml_tensor * li = build_hc_mean(inpL);
+            if (il > prune_layer_id && n_slice_rows < n_slice_tokens) {
+                const int64_t offset = n_slice_tokens - n_slice_rows;
+                li = ggml_reshape_3d(ctx0, li, n_embd, n_slice_rows, n_stream);
+                li = ggml_pad_ext(ctx0, li, 0, 0, offset, 0, 0, 0, 0, 0);
+                li = ggml_reshape_2d(ctx0, li, n_embd, n_tokens);
+            }
+            res->t_layer_inp[il] = li;
             cb(res->t_layer_inp[il], "layer_inp", il);
             ggml_build_forward_expand(gf, res->t_layer_inp[il]);
         }
