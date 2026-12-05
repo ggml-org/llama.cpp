@@ -3235,9 +3235,20 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
         // hift: f0 -> harmonic source -> source stft on the host, then the vocoder graph and the istft
         ggml_tensor * f0_t = ggml_graph_get_tensor(gf, "out_f0");
         GGML_ASSERT(f0_t != nullptr);
-        const int n_mel_out = (int) ggml_nelements(f0_t);
+        if (f0_t->type != GGML_TYPE_F32 || f0_t->ne[0] != 1 || f0_t->ne[1] != mel->ne[1] ||
+            f0_t->ne[1] <= 0 || f0_t->ne[1] > INT_MAX || f0_t->ne[2] != 1 || f0_t->ne[3] != 1 ||
+            !ggml_is_contiguous(f0_t) || (uint64_t) f0_t->ne[1] > std::numeric_limits<size_t>::max() / sizeof(float)) {
+            LOG_ERR("%s: invalid Chatterbox pitch output shape or type\n", __func__);
+            return false;
+        }
+        const int n_mel_out = (int) f0_t->ne[1];
         std::vector<float> f0(n_mel_out);
-        ggml_backend_tensor_get(f0_t, f0.data(), 0, ggml_nbytes(f0_t));
+        const size_t n_bytes = ggml_nbytes(f0_t);
+        if (n_bytes > f0.size() * sizeof(float)) {
+            LOG_ERR("%s: Chatterbox pitch output exceeds the readback buffer\n", __func__);
+            return false;
+        }
+        ggml_backend_tensor_get(f0_t, f0.data(), 0, n_bytes);
 
         // SineGen: f0 upsampled x480, 9 harmonics with cumulative phase, uv gating and noise, merged by l_linear + tanh
         const int ups_total = 480;

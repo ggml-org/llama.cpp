@@ -3553,6 +3553,10 @@ struct mtmd_model_loader {
                     }
                     c.f0_classifier_w = get_tensor("a.gen.hift.f0_predictor.classifier.weight");
                     c.f0_classifier_b = get_tensor("a.gen.hift.f0_predictor.classifier.bias");
+                    if (c.f0_classifier_w->ne[1] != 1 || c.f0_classifier_w->ne[2] != 1 || c.f0_classifier_w->ne[3] != 1 ||
+                        !ggml_is_scalar(c.f0_classifier_b)) {
+                        throw std::runtime_error("Chatterbox pitch projection must have one output channel");
+                    }
 
                     // s3 tokenizer
                     c.s3tok_conv1_w = get_tensor("a.s3tok.encoder.conv1.weight");
