@@ -240,12 +240,16 @@ json result_prompt_progress::to_json() const {
     };
 }
 
+// Preserve the documented /completion stop_type values. Responses maps the detailed causes separately.
 static inline std::string stop_type_to_str(stop_type type) {
     switch (type) {
-        case STOP_TYPE_EOS:   return "eos";
-        case STOP_TYPE_WORD:  return "word";
-        case STOP_TYPE_LIMIT: return "limit";
-        default:              return "none";
+        case STOP_TYPE_EOS:               return "eos";
+        case STOP_TYPE_WORD:              return "word";
+        case STOP_TYPE_TOKEN_LIMIT:
+        case STOP_TYPE_CONTEXT_LIMIT:
+        case STOP_TYPE_INDENTATION_LIMIT:
+        case STOP_TYPE_TIME_LIMIT:        return "limit";
+        default:                          return "none";
     }
 }
 
@@ -517,10 +521,39 @@ json server_task_result_cmpl_final::to_json_oaicompat_chat_stream() {
     return deltas;
 }
 
+struct responses_termination {
+    const char * status;
+    const char * event;
+    json incomplete_details;
+};
+
+static const char * responses_incomplete_reason(stop_type stop) {
+    switch (stop) {
+        case STOP_TYPE_TOKEN_LIMIT:       return "max_output_tokens";
+        case STOP_TYPE_CONTEXT_LIMIT:     return "context_limit";
+        case STOP_TYPE_INDENTATION_LIMIT: return "indentation_limit";
+        case STOP_TYPE_TIME_LIMIT:        return "time_limit";
+        case STOP_TYPE_NONE:
+        case STOP_TYPE_EOS:
+        case STOP_TYPE_WORD:              return nullptr;
+    }
+    GGML_ABORT("invalid stop type");
+}
+
+static responses_termination responses_termination_for(stop_type stop) {
+    if (const char * reason = responses_incomplete_reason(stop)) {
+        return {"incomplete", "response.incomplete", json {{"reason", reason}}};
+    }
+    return {"completed", "response.completed", nullptr};
+}
+
+static bool responses_tool_call_incomplete(stop_type stop, size_t call_index, size_t call_count) {
+    // A cutoff can happen after the final call closes. Without parser boundaries, assume it did not close.
+    return responses_incomplete_reason(stop) != nullptr && call_index + 1 == call_count;
+}
+
 json server_task_result_cmpl_final::to_json_oaicompat_resp() {
-    const bool is_incomplete = stop == STOP_TYPE_LIMIT;
-    const char * response_status = is_incomplete ? "incomplete" : "completed";
-    const json incomplete_details = is_incomplete ? json { {"reason", "max_output_tokens"} } : json(nullptr);
+    const auto termination = responses_termination_for(stop);
 
     common_chat_msg msg;
     if (!oaicompat_msg.empty()) {
@@ -531,17 +564,8 @@ json server_task_result_cmpl_final::to_json_oaicompat_resp() {
     }
 
     std::vector<json> output;
-    const size_t n_output_items =
-        (msg.reasoning_content != "") + (msg.content != "") + oaicompat_msg.tool_calls.size();
-    size_t output_index = 0;
-    const auto next_item_status = [&]() {
-        const bool item_incomplete = is_incomplete && output_index + 1 == n_output_items;
-        ++output_index;
-        return item_incomplete ? "incomplete" : "completed";
-    };
 
     if (msg.reasoning_content != "") {
-        const char * item_status = next_item_status();
         output.push_back(json {
             {"id",      "rs_" + random_string()},
             {"summary", json::array()},
@@ -551,12 +575,11 @@ json server_task_result_cmpl_final::to_json_oaicompat_resp() {
                 {"type", "reasoning_text"},
             }})},
             {"encrypted_content", ""},
-            {"status", item_status},
+            {"status",            "completed"},
         });
     }
 
     if (msg.content != "") {
-        const char * item_status = next_item_status();
         output.push_back(json {
             {"content", json::array({ json {
                 {"type",        "output_text"},
@@ -566,17 +589,19 @@ json server_task_result_cmpl_final::to_json_oaicompat_resp() {
             }})},
             {"id",     "msg_" + random_string()},
             {"role",   msg.role},
-            {"status", item_status},
+            {"status", "completed"},
             {"type",   "message"},
         });
     }
 
-    for (const common_chat_tool_call & tool_call : oaicompat_msg.tool_calls) {
-        const char * item_status = next_item_status();
+    const auto & tool_calls = oaicompat_msg.tool_calls;
+    for (size_t i = 0; i < tool_calls.size(); ++i) {
+        const auto & tool_call = tool_calls[i];
+        const bool call_incomplete = responses_tool_call_incomplete(stop, i, tool_calls.size());
         output.push_back(json {
             {"id",        "fc_" + tool_call.id},
             {"type",      "function_call"},
-            {"status",    item_status},
+            {"status",    call_incomplete ? "incomplete" : "completed"},
             {"arguments", tool_call.arguments},
             {"call_id",   "call_" + tool_call.id},
             {"name",      tool_call.name},
@@ -591,8 +616,8 @@ json server_task_result_cmpl_final::to_json_oaicompat_resp() {
         {"model",        oaicompat_model},
         {"object",       "response"},
         {"output",       output},
-        {"status", response_status},
-        {"incomplete_details", incomplete_details},
+        {"status",       termination.status},
+        {"incomplete_details", termination.incomplete_details},
         {"usage",        json {
             {"input_tokens",  n_prompt_tokens},
             {"output_tokens", n_decoded},
@@ -605,21 +630,14 @@ json server_task_result_cmpl_final::to_json_oaicompat_resp() {
 }
 
 json server_task_result_cmpl_final::to_json_oaicompat_resp_stream() {
-    const bool is_incomplete = stop == STOP_TYPE_LIMIT;
-    const char * response_status = is_incomplete ? "incomplete" : "completed";
-    const char * terminal_event = is_incomplete ? "response.incomplete" : "response.completed";
-    const json incomplete_details = is_incomplete ? json { {"reason", "max_output_tokens"} } : json(nullptr);
+    const auto termination = responses_termination_for(stop);
 
     std::vector<json> server_sent_events;
     std::vector<json> output;
-    const size_t n_output_items =
-        (oaicompat_msg.reasoning_content != "") + (oaicompat_msg.content != "") + oaicompat_msg.tool_calls.size();
     size_t output_index = 0;
 
     if (oaicompat_msg.reasoning_content != "") {
         const size_t item_output_index = output_index++;
-        const bool item_incomplete = is_incomplete && item_output_index + 1 == n_output_items;
-        const char * item_status = item_incomplete ? "incomplete" : "completed";
         const json output_item = json {
             {"id",      oai_resp_reasoning_id},
             {"summary", json::array()},
@@ -629,7 +647,7 @@ json server_task_result_cmpl_final::to_json_oaicompat_resp_stream() {
                 {"type", "reasoning_text"},
             }})},
             {"encrypted_content", ""},
-            {"status", item_status},
+            {"status", "completed"},
         };
 
         server_sent_events.push_back(json {
@@ -645,8 +663,6 @@ json server_task_result_cmpl_final::to_json_oaicompat_resp_stream() {
 
     if (oaicompat_msg.content != "") {
         const size_t item_output_index = output_index++;
-        const bool item_incomplete = is_incomplete && item_output_index + 1 == n_output_items;
-        const char * item_status = item_incomplete ? "incomplete" : "completed";
         server_sent_events.push_back(json {
             {"event", "response.output_text.done"},
             {"data", json {
@@ -677,7 +693,7 @@ json server_task_result_cmpl_final::to_json_oaicompat_resp_stream() {
         });
         const json output_item = {
             {"type",    "message"},
-            {"status",  item_status},
+            {"status",  "completed"},
             {"id",      oai_resp_message_id},
             {"content", json::array({content_part})},
             {"role",    "assistant"}
@@ -694,26 +710,27 @@ json server_task_result_cmpl_final::to_json_oaicompat_resp_stream() {
         output.push_back(output_item);
     }
 
-    for (const common_chat_tool_call & tool_call : oaicompat_msg.tool_calls) {
+    const auto & tool_calls = oaicompat_msg.tool_calls;
+    for (size_t i = 0; i < tool_calls.size(); ++i) {
+        const auto & tool_call = tool_calls[i];
+        const bool call_incomplete = responses_tool_call_incomplete(stop, i, tool_calls.size());
         const size_t item_output_index = output_index++;
-        const bool item_incomplete = is_incomplete && item_output_index + 1 == n_output_items;
-        const char * item_status = item_incomplete ? "incomplete" : "completed";
         const json output_item = {
             {"id",        "fc_" + tool_call.id},
             {"type",      "function_call"},
-            {"status",    item_status},
+            {"status",    call_incomplete ? "incomplete" : "completed"},
             {"arguments", tool_call.arguments},
             {"call_id",   "call_" + tool_call.id},
             {"name",      tool_call.name}
         };
-        if (!item_incomplete) {
+        if (!call_incomplete) {
             server_sent_events.push_back(json {
                 {"event", "response.function_call_arguments.done"},
                 {"data", json {
-                    {"type", "response.function_call_arguments.done"},
-                    {"item_id", "fc_" + tool_call.id},
+                    {"type",         "response.function_call_arguments.done"},
+                    {"item_id",      output_item.at("id")},
                     {"output_index", item_output_index},
-                    {"arguments", tool_call.arguments}
+                    {"arguments",    tool_call.arguments},
                 }}
             });
         }
@@ -730,15 +747,15 @@ json server_task_result_cmpl_final::to_json_oaicompat_resp_stream() {
 
     std::time_t t = std::time(0);
     server_sent_events.push_back(json {
-        {"event", terminal_event},
+        {"event", termination.event},
         {"data", json {
-            {"type", terminal_event},
+            {"type", termination.event},
             {"response", json {
                 {"id",         oai_resp_id},
                 {"object",     "response"},
                 {"created_at", t},
-                {"status", response_status},
-                {"incomplete_details", incomplete_details},
+                {"status",     termination.status},
+                {"incomplete_details", termination.incomplete_details},
                 {"model",      oaicompat_model},
                 {"output",     output},
                 {"usage",      json {
@@ -1220,7 +1237,6 @@ json server_task_result_cmpl_partial::to_json_oaicompat_resp() {
                     {"id",     oai_resp_id},
                     {"object", "response"},
                     {"status", "in_progress"},
-                    {"incomplete_details", nullptr},
                 }},
             }},
         });
@@ -1232,7 +1248,6 @@ json server_task_result_cmpl_partial::to_json_oaicompat_resp() {
                     {"id",     oai_resp_id},
                     {"object", "response"},
                     {"status", "in_progress"},
-                    {"incomplete_details", nullptr},
                 }},
             }},
         });
@@ -1245,7 +1260,6 @@ json server_task_result_cmpl_partial::to_json_oaicompat_resp() {
                     {"id",     oai_resp_id},
                     {"object", "response"},
                     {"status", "in_progress"},
-                    {"incomplete_details", nullptr},
                 }},
             }},
         });

@@ -49,7 +49,10 @@ enum stop_type {
     STOP_TYPE_NONE,
     STOP_TYPE_EOS,
     STOP_TYPE_WORD,
-    STOP_TYPE_LIMIT,
+    STOP_TYPE_TOKEN_LIMIT,       // Output token budget exhausted.
+    STOP_TYPE_CONTEXT_LIMIT,     // Context is full and context shifting is disabled.
+    STOP_TYPE_INDENTATION_LIMIT, // A generated line does not meet the minimum indentation.
+    STOP_TYPE_TIME_LIMIT,        // Generation time limit reached at a newline.
 };
 
 enum server_control_action {
