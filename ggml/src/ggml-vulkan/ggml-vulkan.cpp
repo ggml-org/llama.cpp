@@ -1397,7 +1397,7 @@ static vk_fa_tuning_params get_fa_tuning_params_coopmat1(const vk_device& device
          device->driver_id != vk::DriverId::eAmdProprietary);
     if (allow_flip && !disable_flip && flip_arch && n_rows >= 64 &&
         (result.subgroup_size == 32 || result.subgroup_size == 64) &&
-        hsk % 16 == 0 && hsv % 16 == 0 && hsk <= 256 && hsv <= 256 &&
+        hsk % 8 == 0 && hsv % 8 == 0 && hsk <= 256 && hsv <= 256 &&
         k_type == v_type && (k_type == GGML_TYPE_F16 || k_type == GGML_TYPE_BF16)) {
         result.flip = true;
         // Direct loads re-read each K/V tile per subgroup, staged wins once K/V and workgroup drift outgrow the caches
@@ -1411,6 +1411,8 @@ static vk_fa_tuning_params get_fa_tuning_params_coopmat1(const vk_device& device
         }
         result.block_rows = num_subgroups * coopmat_block_rows;
         result.block_cols = (device->uma && (hsk >= 256 || hsv >= 256)) ? 16 : 32;
+        // Direct coopmat loads require full 16x16 matrices in global memory.
+        result.flip_direct = result.flip_direct && (hsk | hsv) % 16 == 0 && n_kv % result.block_cols == 0;
         result.q_in_regs = false;
         result.shmem_staging = 0;
     }
@@ -9702,7 +9704,8 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         // flipped coopmat1 path reads K/V rows with 16-byte loads
         const bool kv_16b = use_dequant_kv ||
             (((uintptr_t)k->data | (uintptr_t)v->data | nbk2_eff | nbk3_eff | nbv2_eff | nbv3_eff) % 16) == 0;
-        if (!aligned || use_sparse || (use_kv_rows && tuning_params.flip_direct) || gqa_ratio != 1 || !kv_16b) {
+        const bool flip_strides_aligned = (q_stride_eff | k_stride | v_stride) % 8 == 0 && (nbq2 | nbq3) % 16 == 0;
+        if (!flip_strides_aligned || use_sparse || (use_kv_rows && tuning_params.flip_direct) || gqa_ratio != 1 || !kv_16b) {
             tuning_params = get_fa_tuning_params(ctx->device, HSK, HSV, N, KV, nek2, k_type_eff, v_type_eff, f32acc, qk_ratio, use_kv_rows, false);
             alignment = tuning_params.block_cols;
             aligned = fa_aligned(tuning_params);
