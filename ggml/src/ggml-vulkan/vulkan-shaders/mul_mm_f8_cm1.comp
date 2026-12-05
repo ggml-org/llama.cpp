@@ -15,6 +15,9 @@ layout(binding = 0) readonly buffer AScalar { uint data_a_scalar[]; };
 layout(binding = 1) readonly buffer B { uvec4 data_b[]; };
 layout(binding = 2) writeonly buffer D { float data_d[]; };
 layout(binding = 3) readonly buffer AScales { float data_a_scale[]; };
+#ifdef MUL_MAT_ID
+layout(binding = 4) readonly buffer RowMap { uint data_row_map[]; };
+#endif
 
 layout(push_constant) uniform parameter {
     uint M;
@@ -23,18 +26,39 @@ layout(push_constant) uniform parameter {
     uint stride_a;
     uint stride_b;
     uint stride_d;
+#ifdef MUL_MAT_ID
+    uint batch_stride_a;
+    uint batch_stride_b;
+    uint batch_stride_d;
+    uint nei0;
+    uint nei1;
+    uint nbi1;
+    uint ne11;
+    uint n_experts;
+    uint row_ids_offset;
+#endif
 } p;
 
 const uint BM = 64;
+#ifdef MUL_MAT_ID
+const uint BN = 32;
+#else
 const uint BN = 64;
+#endif
 const uint BK = 64;
 const uint TILE = 16;
+const uint NT = BN / (2 * TILE);
 const uint LDS_STRIDE = BK / 16 + 1;
-const uint LOADS = BM * (BK / 16) / 128;
+const uint LOADS_A = BM * (BK / 16) / 128;
+const uint LOADS_B = BN * (BK / 16) / 128;
 
 shared uvec4 buf_a[BM * LDS_STRIDE];
 shared uvec4 buf_b[BN * LDS_STRIDE];
 shared float buf_d[BM * BN];
+#ifdef MUL_MAT_ID
+shared uint row_ids[BN];
+shared uint b_offsets[BN];
+#endif
 
 uvec4 load_a(uint i) {
     if (ALIGNED_A) {
@@ -44,53 +68,89 @@ uvec4 load_a(uint i) {
     return uvec4(data_a_scalar[word], data_a_scalar[word + 1], data_a_scalar[word + 2], data_a_scalar[word + 3]);
 }
 
-void prefetch_tile(uint m_base, uint n_base, uint k_base, out uvec4 a[LOADS], out uvec4 b[LOADS]) {
-    [[unroll]] for (uint i = 0; i < LOADS; ++i) {
+void prefetch_tile(uint m_base, uint n_base, uint n_end, uint a_offset, uint k_base,
+                   out uvec4 a[LOADS_A], out uvec4 b[LOADS_B]) {
+    [[unroll]] for (uint i = 0; i < LOADS_A; ++i) {
         const uint idx = gl_LocalInvocationIndex + i * 128;
         const uint row = idx / (BK / 16);
         const uint k = k_base + (idx % (BK / 16)) * 16;
-        a[i] = m_base + row < p.M && k < p.K ? load_a((m_base + row) * p.stride_a + k) : uvec4(0);
-        b[i] = n_base + row < p.N && k < p.K ? data_b[((n_base + row) * p.stride_b + k) / 16] : uvec4(0);
+        a[i] = m_base + row < p.M && k < p.K ? load_a(a_offset + (m_base + row) * p.stride_a + k) : uvec4(0);
+    }
+    [[unroll]] for (uint i = 0; i < LOADS_B; ++i) {
+        const uint idx = gl_LocalInvocationIndex + i * 128;
+        const uint row = idx / (BK / 16);
+        const uint k = k_base + (idx % (BK / 16)) * 16;
+#ifdef MUL_MAT_ID
+        b[i] = row < n_end && k < p.K ? data_b[(b_offsets[row] + k) / 16] : uvec4(0);
+#else
+        b[i] = n_base + row < n_end && k < p.K ? data_b[((n_base + row) * p.stride_b + k) / 16] : uvec4(0);
+#endif
     }
 }
 
 void main() {
     const uint m_base = gl_WorkGroupID.x * BM;
+#ifdef MUL_MAT_ID
+    const uint tile = gl_WorkGroupID.y + gl_WorkGroupID.z * gl_NumWorkGroups.y;
+    if (tile >= data_row_map[0]) {
+        return;
+    }
+    const uint expert = data_row_map[1 + 2 * tile];
+    const uint n_end = data_row_map[2 + 2 * tile];
+    const uint n_base = 0;
+    const uint a_offset = expert * p.batch_stride_a;
+    const uint tid = gl_LocalInvocationIndex;
+    if (tid < n_end) {
+        const uint row_id = data_row_map[p.row_ids_offset + tile * BN + tid];
+        row_ids[tid] = row_id;
+        b_offsets[tid] = (row_id >> 16) * p.batch_stride_b + ((row_id & 0xffffu) % p.ne11) * p.stride_b;
+    }
+    barrier();
+#else
     const uint n_base = gl_WorkGroupID.y * BN;
+    const uint n_end = p.N;
+    const uint a_offset = 0;
+#endif
     const uint m_warp = (gl_SubgroupID % 2) * 32;
-    const uint n_warp = (gl_SubgroupID / 2) * 32;
+    const uint n_warp = (gl_SubgroupID / 2) * (NT * TILE);
 
-    coopmat<float, gl_ScopeSubgroup, TILE, TILE, gl_MatrixUseAccumulator> sums[2][2];
+    coopmat<float, gl_ScopeSubgroup, TILE, TILE, gl_MatrixUseAccumulator> sums[2][NT];
     [[unroll]] for (uint m = 0; m < 2; ++m) {
-        [[unroll]] for (uint n = 0; n < 2; ++n) {
+        [[unroll]] for (uint n = 0; n < NT; ++n) {
             sums[m][n] = coopmat<float, gl_ScopeSubgroup, TILE, TILE, gl_MatrixUseAccumulator>(0.0);
         }
     }
 
-    uvec4 pre_a[LOADS], pre_b[LOADS];
-    prefetch_tile(m_base, n_base, 0, pre_a, pre_b);
+    uvec4 pre_a[LOADS_A], pre_b[LOADS_B];
+    prefetch_tile(m_base, n_base, n_end, a_offset, 0, pre_a, pre_b);
     for (uint block = 0; block < p.K; block += BK) {
-        [[unroll]] for (uint i = 0; i < LOADS; ++i) {
+        [[unroll]] for (uint i = 0; i < LOADS_A; ++i) {
             const uint idx = gl_LocalInvocationIndex + i * 128;
             const uint dst = (idx / (BK / 16)) * LDS_STRIDE + idx % (BK / 16);
             buf_a[dst] = pre_a[i];
+        }
+        [[unroll]] for (uint i = 0; i < LOADS_B; ++i) {
+            const uint idx = gl_LocalInvocationIndex + i * 128;
+            const uint dst = (idx / (BK / 16)) * LDS_STRIDE + idx % (BK / 16);
             buf_b[dst] = pre_b[i];
         }
         barrier();
 
         if (block + BK < p.K) {
-            prefetch_tile(m_base, n_base, block + BK, pre_a, pre_b);
+            prefetch_tile(m_base, n_base, n_end, a_offset, block + BK, pre_a, pre_b);
         }
 
         [[unroll]] for (uint k = 0; k < BK / TILE; ++k) {
             coopmat<floate4m3_t, gl_ScopeSubgroup, TILE, TILE, gl_MatrixUseA> a[2];
-            coopmat<floate4m3_t, gl_ScopeSubgroup, TILE, TILE, gl_MatrixUseB> b[2];
+            coopmat<floate4m3_t, gl_ScopeSubgroup, TILE, TILE, gl_MatrixUseB> b[NT];
             [[unroll]] for (uint i = 0; i < 2; ++i) {
                 coopMatLoad(a[i], buf_a, (m_warp + i * TILE) * LDS_STRIDE + k, LDS_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+            }
+            [[unroll]] for (uint i = 0; i < NT; ++i) {
                 coopMatLoad(b[i], buf_b, (n_warp + i * TILE) * LDS_STRIDE + k, LDS_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
             }
             [[unroll]] for (uint m = 0; m < 2; ++m) {
-                [[unroll]] for (uint n = 0; n < 2; ++n) {
+                [[unroll]] for (uint n = 0; n < NT; ++n) {
                     sums[m][n] = coopMatMulAdd(a[m], b[n], sums[m][n]);
                 }
             }
@@ -99,19 +159,27 @@ void main() {
     }
 
     [[unroll]] for (uint m = 0; m < 2; ++m) {
-        [[unroll]] for (uint n = 0; n < 2; ++n) {
+        [[unroll]] for (uint n = 0; n < NT; ++n) {
             coopMatStore(sums[m][n], buf_d, (n_warp + n * TILE) * BM + m_warp + m * TILE, BM, gl_CooperativeMatrixLayoutColumnMajor);
         }
     }
     barrier();
 
-    const uint scale_stride = data_a_scale.length() == 1 ? 0 : 1;
+    const uint scale_count = data_a_scale.length();
     for (uint i = gl_LocalInvocationIndex; i < BM * BN; i += 128) {
         const uint m = m_base + i % BM;
         const uint n = n_base + i / BM;
-        if (m < p.M && n < p.N) {
+        if (m < p.M && n < n_end) {
+#ifdef MUL_MAT_ID
+            const uint row_id = row_ids[n];
+            const uint d_offset = (row_id >> 16) * p.batch_stride_d + (row_id & 0xffffu) * p.stride_d;
+            const uint scale_idx = scale_count == 1 ? 0 : scale_count == p.n_experts ? expert : expert * p.M + m;
+            const float scale_b = uintBitsToFloat(data_b[(b_offsets[n] + p.K) / 16].x);
+            data_d[d_offset + m] = buf_d[i] * scale_b * data_a_scale[scale_idx];
+#else
             const float scale_b = uintBitsToFloat(data_b[(n * p.stride_b + p.K) / 16].x);
-            data_d[n * p.stride_d + m] = buf_d[i] * scale_b * data_a_scale[m * scale_stride];
+            data_d[n * p.stride_d + m] = buf_d[i] * scale_b * data_a_scale[scale_count == 1 ? 0 : m];
+#endif
         }
     }
 }

@@ -1374,6 +1374,7 @@ struct ggml_backend_vk_context {
     vk_pipeline_struct * prealloc_y_last_pipeline_used {};
     const ggml_tensor * prealloc_y_last_tensor_used {};
     const ggml_tensor * prealloc_y_last_input_scale {};
+    const ggml_tensor * prealloc_y_last_ids {};
     // True when the K dimension in prealloc_y is padded.
     bool prealloc_y_last_k_padded {};
 

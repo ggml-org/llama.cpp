@@ -23,11 +23,17 @@ layout(binding = 1) writeonly buffer D { fe4m3vec4 data_d[]; };
 layout(binding = 1) writeonly buffer Scales { vec4 data_scale[]; };
 layout(binding = 2) readonly buffer InputScale { float input_scale[]; };
 layout(binding = 3) readonly buffer A { A_TYPE data_a[]; };
+layout(binding = 4) readonly buffer IDs { uint data_ids[]; };
 
 layout(push_constant) uniform parameter {
     uint K;
     uint base_row;
     uint use_input_scale;
+    uint ne11;
+    uint ids_slots;
+    uint ids_stride_slot;
+    uint ids_stride_token;
+    uint ids_offset;
 } p;
 
 shared float partial_max[4];
@@ -43,11 +49,22 @@ vec4 load_values(uint i) {
 void main() {
     const uint row = p.base_row + gl_WorkGroupID.x;
     const uint stride = p.K / 4;
-    const uint start = row * stride;
+    uint input_row = row;
+    uint expert = 0;
+    if (p.ids_slots != 0) {
+        const uint token = row / p.ids_slots;
+        const uint slot = row % p.ids_slots;
+        expert = data_ids[p.ids_offset + slot * p.ids_stride_slot + token * p.ids_stride_token];
+        if (expert >= input_scale.length()) {
+            return;
+        }
+        input_row = token * p.ne11 + slot % p.ne11;
+    }
+    const uint start = input_row * stride;
     const uint out_start = row * (stride + 4);
     const uint tid = gl_LocalInvocationIndex;
 
-    float scale = p.use_input_scale != 0 ? input_scale[0] : 0.0;
+    float scale = p.use_input_scale != 0 ? input_scale[expert] : 0.0;
     if (!(scale >= 1.17549435e-38) || isinf(scale)) {
         vec4 amax = vec4(0.0);
         for (uint i = tid; i < stride; i += 128) {
