@@ -59,6 +59,26 @@ layout (constant_id = 7) const uint Bc = 16;
 layout (constant_id = 8) const uint TM = 8;
 layout (constant_id = 9) const uint TN = 16;
 layout (constant_id = 10) const uint Flags = 0;
+// V element type. V is bound at slot 1, so it decodes through the K view of flash_attn_dequant.glsl
+layout (constant_id = 11) const uint FaTypeK = 1; // GGML_TYPE_F16
+const uint FaTypeV = 1;
+
+#define BINDING_IDX_K 0
+#define BINDING_IDX_V 1
+#include "types.glsl"
+#include "fa_types.glsl"
+#include "flash_attn_dequant.glsl"
+
+const bool v_quant = FaTypeK != GGML_TYPE_F16;
+
+// i indexes f16vec4 elements; quantized V is decoded from its blocks
+f16vec4 load_v4(const uint i) {
+    if (!v_quant) {
+        return data_vv4[i];
+    }
+    const uint e = i * 4;
+    return f16vec4(dequantize4(e / fa_block_elems(FaTypeK), e % fa_block_elems(FaTypeK), 0, BINDING_IDX_K));
+}
 
 #define UNALIGNED_SEQ_LEN_BIT (1 << 0)
 #define SINK_ENABLE_BIT (1 << 16)
@@ -114,8 +134,14 @@ shared shf16v4_alias {
     f16vec4 F16V4sh[vrows_sh_base + SLM_POOL_SIZE_OOB_STAGING];
 } F16V4Poolsh;
 #else
+// quantized V is decoded into a per-subgroup tile placed after every other region
+const uint pool_f32_v4 = (SLM_POOL_SIZE_GLOBAL_MAX + SLM_POOL_SIZE_SOFTMAX_SUM + SLM_POOL_SIZE_O + 1) / 2;
+const uint pool_f16_v4 = (SLM_POOL_SIZE_GLOBAL_MAX * 2 + SLM_POOL_SIZE_SOFTMAX_SUM * 2 + SLM_POOL_SIZE_MAX * 2 * 2 + psh_size * 2 + 3) / 4;
+const uint vq_stage_base = pool_f32_v4 > pool_f16_v4 ? pool_f32_v4 : pool_f16_v4;
+const uint f16v4_size = (SLM_POOL_SIZE_GLOBAL_MAX + SLM_POOL_SIZE_SOFTMAX_SUM + SLM_POOL_SIZE_MAX * 2) / 2 + SLM_POOL_SIZE_OOB_STAGING;
+
 shared shf16v4_alias {
-    f16vec4 F16V4sh[(SLM_POOL_SIZE_GLOBAL_MAX + SLM_POOL_SIZE_SOFTMAX_SUM + SLM_POOL_SIZE_MAX * 2) / 2 + SLM_POOL_SIZE_OOB_STAGING];
+    f16vec4 F16V4sh[v_quant ? (vq_stage_base + sg_count * TM * TK / 4) : f16v4_size];
 } F16V4Poolsh;
 #endif
 
@@ -325,15 +351,40 @@ void main() {
             const uint vv4sh_rows = vrows_sh_base + sg * TM * TK / 4;
             [[unroll]] for (uint c = 0; c < omat_col; ++c) {
                 [[unroll]] for (uint idx = 0; idx < v_stage_count; ++idx) {
-                    F16V4Poolsh.F16V4sh[vv4sh_rows + idx * SubGroupSize + lane] = v_row_valid[idx] ? data_vv4[v_row_offset[idx] + c * TM / 4] : f16vec4(0.0f);
+                    F16V4Poolsh.F16V4sh[vv4sh_rows + idx * SubGroupSize + lane] = v_row_valid[idx] ? load_v4(v_row_offset[idx] + c * TM / 4) : f16vec4(0.0f);
                 }
                 subgroupBarrier();
                 coopMatLoad(VMat[c], F16V4Poolsh.F16V4sh, vv4sh_rows, TM / 4, gl_CooperativeMatrixLayoutColumnMajor);
                 subgroupBarrier();
             }
 #else
-            [[unroll]] for (uint c = 0; c < omat_col; ++c) {
-                coopMatLoad(VMat[c], data_v, v_offset + TM * c, v_dim, gl_CooperativeMatrixLayoutColumnMajor);
+            if (v_quant) {
+                // issue all global loads first, then pass each tile through the subgroup's staging slot
+                const uint vq_base = vq_stage_base + sg * TM * TK / 4;
+                f16vec4 vq_temp[omat_col][TM * TK / SubGroupSize / 4];
+                [[unroll]] for (uint c = 0; c < omat_col; ++c) {
+                    [[unroll]] for (uint idx = 0; idx < TM * TK / SubGroupSize / 4; ++idx) {
+                        const uint vv4_idx = idx * SubGroupSize + lane;
+                        const uint row_idx = vv4_idx / (TM / 4);
+                        const uint col_idx = vv4_idx % (TM / 4);
+                        vq_temp[c][idx] = load_v4((v_offset + TM * c + row_idx * v_dim) / 4 + col_idx);
+                    }
+                }
+                [[unroll]] for (uint c = 0; c < omat_col; ++c) {
+                    if (c > 0) {
+                        subgroupBarrier();
+                    }
+                    [[unroll]] for (uint idx = 0; idx < TM * TK / SubGroupSize / 4; ++idx) {
+                        F16V4Poolsh.F16V4sh[vq_base + idx * SubGroupSize + lane] = vq_temp[c][idx];
+                    }
+                    subgroupBarrier();
+                    coopMatLoad(VMat[c], F16V4Poolsh.F16V4sh, vq_base, TM / 4, gl_CooperativeMatrixLayoutColumnMajor);
+                }
+                // the next store to the slot follows the workgroup barrier at the top of the next iteration
+            } else {
+                [[unroll]] for (uint c = 0; c < omat_col; ++c) {
+                    coopMatLoad(VMat[c], data_v, v_offset + TM * c, v_dim, gl_CooperativeMatrixLayoutColumnMajor);
+                }
             }
 #endif
             [[unroll]] for (uint r = 0; r < omat_row; ++r) {
@@ -387,10 +438,10 @@ void main() {
                 const uint col_idx = vv4_idx % (TM / 4);
 #ifdef KV_ROWS
                 const int vr = kv_row(kv_rows_base, v_global_coord_base + row_idx);
-                f16vec4 vv4_temp = vr >= 0 ? data_vv4[v_head_base + uint(vr) * p.nbv1 / 4 + c * TM / 4 + col_idx] : f16vec4(0.0f);
+                f16vec4 vv4_temp = vr >= 0 ? load_v4(v_head_base + uint(vr) * p.nbv1 / 4 + c * TM / 4 + col_idx) : f16vec4(0.0f);
 #else
                 const uint vv4_offset = v_global_offset + row_idx * p.nbv1 / 4 + c * TM / 4 + col_idx;
-                f16vec4 vv4_temp = (v_global_coord_base + row_idx < p.nek1) ? data_vv4[vv4_offset] : f16vec4(0.0f, 0.0f, 0.0f, 0.0f);
+                f16vec4 vv4_temp = (v_global_coord_base + row_idx < p.nek1) ? load_v4(vv4_offset) : f16vec4(0.0f, 0.0f, 0.0f, 0.0f);
 #endif
                 F16V4Poolsh.F16V4sh[vv4sh_base + vv4_idx] = vv4_temp;
             }

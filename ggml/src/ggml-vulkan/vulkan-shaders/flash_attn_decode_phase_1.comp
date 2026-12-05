@@ -60,6 +60,23 @@ layout (constant_id = 7) const uint TM = 8;
 layout (constant_id = 8) const uint TN = 16;
 layout (constant_id = 9) const uint shmem_size = 49152;
 layout (constant_id = 10) const uint BiasBins = 0;
+layout (constant_id = 11) const uint FaTypeK = 1; // GGML_TYPE_F16
+const uint FaTypeV = 1;
+
+#define BINDING_IDX_K 0
+#define BINDING_IDX_V 1
+#include "types.glsl"
+#include "fa_types.glsl"
+#include "flash_attn_dequant.glsl"
+
+// i indexes f16vec4 elements; quantized K is decoded from its blocks
+f16vec4 load_k4(const uint i) {
+    if (FaTypeK == GGML_TYPE_F16) {
+        return data_kv4[i];
+    }
+    const uint e = i * 4;
+    return f16vec4(dequantize4(e / fa_block_elems(FaTypeK), e % fa_block_elems(FaTypeK), 0, BINDING_IDX_K));
+}
 
 const uint TK = 16;
 const uint sg_count = WorkGroupSize / SubGroupSize;
@@ -172,9 +189,9 @@ void main() {
             const uint ksh_offset = (row_idx * TK + sh_chunk_r * TK * p_per_loop) / 4 + sh_chunk_c;
 #ifdef KV_ROWS
             const int kr = kv_row(kv_rows_base, p_idx * p_reduce + row_idx);
-            F16V4Poolsh.F16V4sh[ksh_offset] = kr >= 0 ? data_kv4[k_head_base + uint(kr) * k_dim / 4 + col_idx] : f16vec4(0.0f);
+            F16V4Poolsh.F16V4sh[ksh_offset] = kr >= 0 ? load_k4(k_head_base + uint(kr) * k_dim / 4 + col_idx) : f16vec4(0.0f);
 #else
-            F16V4Poolsh.F16V4sh[ksh_offset] = data_kv4[k_offset];
+            F16V4Poolsh.F16V4sh[ksh_offset] = load_k4(k_offset);
 #endif
         }
     }
@@ -192,9 +209,9 @@ void main() {
                     k_offset = min(k_offset, k_seq_boundary);
 #ifdef KV_ROWS
                     const int kr = kv_row(kv_rows_base, p_idx * p_reduce + row_idx);
-                    kv4_temp[idx] = kr >= 0 ? data_kv4[k_head_base + uint(kr) * k_dim / 4 + col_idx] : f16vec4(0.0f);
+                    kv4_temp[idx] = kr >= 0 ? load_k4(k_head_base + uint(kr) * k_dim / 4 + col_idx) : f16vec4(0.0f);
 #else
-                    kv4_temp[idx] = data_kv4[k_offset];
+                    kv4_temp[idx] = load_k4(k_offset);
 #endif
                 }
             }
@@ -226,9 +243,9 @@ void main() {
                             const uint ksh_temp_offset = sg * TM * TK / 4 + idx * SubGroupSize + lane;
 #ifdef KV_ROWS
                             const int kr = kv_row(kv_rows_base, k_base_row + row_idx);
-                            f16vec4 kv4_temp = kr >= 0 ? data_kv4[k_head_base + uint(kr) * p.nbk1 / 4 + loop * TK / 4 + col_idx] : f16vec4(0.0f);
+                            f16vec4 kv4_temp = kr >= 0 ? load_k4(k_head_base + uint(kr) * p.nbk1 / 4 + loop * TK / 4 + col_idx) : f16vec4(0.0f);
 #else
-                            f16vec4 kv4_temp = (k_base_row + row_idx) < p.nek1 ? data_kv4[k_temp_offset] : f16vec4(0.0f, 0.0f, 0.0f, 0.0f);
+                            f16vec4 kv4_temp = (k_base_row + row_idx) < p.nek1 ? load_k4(k_temp_offset) : f16vec4(0.0f, 0.0f, 0.0f, 0.0f);
 #endif
                             F16V4Poolsh.F16V4sh[ksh_temp_offset] = kv4_temp;
                         }
