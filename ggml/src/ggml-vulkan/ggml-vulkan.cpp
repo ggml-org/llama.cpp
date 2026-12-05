@@ -2,7 +2,6 @@
 #include <sys/mman.h>
 #include <map>
 #include "ggml-vulkan-common.h"
-static thread_local const ggml_tensor * ggml_vk_cur_node = nullptr; // bug pass I4: node being built
 
 #define GGML_COMMON_DECL_CPP
 #define GGML_COMMON_IMPL_CPP
@@ -15789,7 +15788,6 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
 
     VK_LOG_DEBUG("ggml_vk_build_graph(" << node << ", " << ggml_op_name(node->op) << ")");
     ctx->semaphore_idx = 0;
-    ggml_vk_cur_node = node;
 
     ggml_tensor * src0 = node->src[0];
     ggml_tensor * src1 = node->src[1];
@@ -18453,7 +18451,6 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
     return st;
 }
 static ggml_status ggml_backend_vk_graph_compute_impl(ggml_backend_t backend, ggml_cgraph * cgraph) {
-    ggml_vk_cur_node = nullptr; // bug pass I14: never point into a previous graph
     VK_LOG_DEBUG("ggml_backend_vk_graph_compute(" << cgraph->n_nodes << " nodes)");
     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
 
@@ -18992,7 +18989,6 @@ static ggml_status ggml_backend_vk_graph_compute_impl(ggml_backend_t backend, gg
         ggml_vk_synchronize(ctx);
     }
 
-    ggml_vk_cur_node = nullptr; // bug pass I14: the graph is done; its nodes may be freed
     return GGML_STATUS_SUCCESS;
 
     UNUSED(backend);
