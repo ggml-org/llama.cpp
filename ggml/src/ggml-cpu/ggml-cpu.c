@@ -43,11 +43,15 @@
 #include <omp.h>
 #endif
 
+#if defined(GGML_USE_LLAMAFILE) && defined(__ARM_FEATURE_SVE) && defined(__ARM_NEON) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC) && !defined(_MSC_VER)
+#define GGML_USE_LLAMAFILE_SVE_F16_F32
+#endif
+
 #if defined(__ARM_FEATURE_SVE) || defined(__ARM_FEATURE_MATMUL_INT8)
 #undef GGML_USE_LLAMAFILE
 #endif
 
-#ifdef GGML_USE_LLAMAFILE
+#if defined(GGML_USE_LLAMAFILE) || defined(GGML_USE_LLAMAFILE_SVE_F16_F32)
 #include "llamafile/sgemm.h"
 #endif
 
@@ -1386,6 +1390,21 @@ void ggml_compute_forward_mul_mat(
 
     // nb01 >= nb00 - src0 is not transposed
     //   compute by src0 rows
+
+#ifdef GGML_USE_LLAMAFILE_SVE_F16_F32
+    // Small jobs can spend more time at barriers than in the matrix multiply.
+    if (!params->use_ref && dst->op == GGML_OP_MUL_MAT && src0->type == GGML_TYPE_F16 && src1->type == GGML_TYPE_F32 &&
+            ne11 >= 8 && ne01 >= 4 && ne00 >= 4 && ggml_is_matrix(src0) && ggml_is_matrix(src1) &&
+            (nth == 1 || (ne01/12 >= nth && ne00 >= 384)) &&
+            ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst)) {
+        if (llamafile_sgemm(params, ne01, ne11, ne00, src0->data, nb01/sizeof(ggml_fp16_t),
+                            src1->data, nb11/sizeof(float), dst->data, nb1/sizeof(float),
+                            src0->type, src1->type, dst->type)) {
+            ggml_compute_forward_mul_mat_scale(params, dst);
+            return;
+        }
+    }
+#endif
 
     // TODO: extract to "extra_op"
 #if GGML_USE_LLAMAFILE
