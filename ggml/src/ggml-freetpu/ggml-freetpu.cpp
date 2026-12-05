@@ -40,17 +40,6 @@ struct ggml_backend_freetpu_context {
     }
 };
 
-static bool freetpu_probe_device(void) {
-    freetpu_config_t    cfg       = freetpu_config_default();
-    freetpu_context_t * probe_ctx = nullptr;
-    const freetpu_status_t st     = freetpu_context_create(&cfg, &probe_ctx);
-    if (st != FREETPU_OK || probe_ctx == nullptr) {
-        return false;
-    }
-    freetpu_context_destroy(probe_ctx);
-    return true;
-}
-
 static void quantize_f32_rows_to_i8(
         const float * src,
         uint32_t      rows,
@@ -521,8 +510,7 @@ static const char * ggml_backend_freetpu_reg_get_name(ggml_backend_reg_t reg) {
 
 static size_t ggml_backend_freetpu_reg_get_device_count(ggml_backend_reg_t reg) {
     GGML_UNUSED(reg);
-    static const bool available = freetpu_probe_device();
-    return available ? 1 : 0;
+    return freetpu_is_available() ? 1 : 0;
 }
 
 static ggml_backend_dev_t ggml_backend_freetpu_reg_get_device(ggml_backend_reg_t reg, size_t index);
