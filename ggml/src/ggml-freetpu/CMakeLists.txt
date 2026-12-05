@@ -35,5 +35,3 @@ file(GLOB GGML_HEADERS_FREETPU "*.h" "*.hpp")
 ggml_add_backend_library(ggml-freetpu ${GGML_HEADERS_FREETPU} ${GGML_SOURCES_FREETPU})
 target_link_libraries(ggml-freetpu PRIVATE ${FREETPU_LIB})
 target_include_directories(ggml-freetpu PRIVATE ${FREETPU_INCLUDE})
-
-target_compile_definitions(ggml-freetpu PRIVATE GGML_USE_FREETPU)
