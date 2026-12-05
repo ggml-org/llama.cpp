@@ -3539,6 +3539,71 @@ static void run_gather_add_f32_cpu_reference_case() {
     ggml_backend_free(hrx_backend);
 }
 
+// engine #3824: GET_ROWS over a column slice of a wider F32 tensor (qwen4exp's hc_inject crop: [hc, nt] at a row stride of
+// n_lo + hc, gathered by out_ids). Must run common.get_rows_strided_f32 on HRX and match the CPU bit for bit.
+static void run_get_rows_strided_f32_cpu_reference_case(int64_t n_lo, int64_t hc, int64_t nt, std::vector<int32_t> ids) {
+    ggml_backend_t cpu_backend = init_cpu_backend();
+    ggml_backend_t hrx_backend = ggml_backend_hrx_init(0);
+    REQUIRE(hrx_backend != nullptr);
+
+    ggml_init_params params = {};
+    params.mem_size         = 4 * 1024 * 1024;
+    params.no_alloc         = true;
+    ggml_context * cpu_ctx  = ggml_init(params);
+    ggml_context * hrx_ctx  = ggml_init(params);
+    REQUIRE(cpu_ctx != nullptr);
+    REQUIRE(hrx_ctx != nullptr);
+
+    const int64_t id_count = static_cast<int64_t>(ids.size());
+    auto build = [&](ggml_context * ctx, ggml_tensor *& wide, ggml_tensor *& id_tensor) {
+        wide              = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_lo + hc, nt);
+        ggml_tensor * cut = ggml_view_2d(ctx, wide, hc, nt, wide->nb[1], ggml_row_size(GGML_TYPE_F32, n_lo));
+        id_tensor         = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, id_count);
+        return ggml_get_rows(ctx, cut, id_tensor);
+    };
+    ggml_tensor * cpu_wide = nullptr, * cpu_ids = nullptr, * hrx_wide = nullptr, * hrx_ids = nullptr;
+    ggml_tensor * cpu_output = build(cpu_ctx, cpu_wide, cpu_ids);
+    ggml_tensor * hrx_output = build(hrx_ctx, hrx_wide, hrx_ids);
+
+    ggml_cgraph * cpu_graph = ggml_new_graph(cpu_ctx);
+    ggml_cgraph * hrx_graph = ggml_new_graph(hrx_ctx);
+    ggml_build_forward_expand(cpu_graph, cpu_output);
+    ggml_build_forward_expand(hrx_graph, hrx_output);
+
+    if (id_count > 0) {
+        require_kernel_subsequence(scheduled_kernel_sequence(hrx_graph), { "loom_libs:ggml_get_rows_strided_f32" });
+    } else {
+        // no ids: an empty producer, claimed by HRX and elided by the scheduler (no dispatch)
+        REQUIRE(ggml_backend_supports_op(hrx_backend, hrx_output));
+    }
+
+    ggml_backend_buffer_t cpu_buffer = ggml_backend_alloc_ctx_tensors(cpu_ctx, cpu_backend);
+    ggml_backend_buffer_t hrx_buffer = ggml_backend_alloc_ctx_tensors(hrx_ctx, hrx_backend);
+    REQUIRE(cpu_buffer != nullptr);
+    REQUIRE(hrx_buffer != nullptr);
+
+    const std::vector<float> wide = make_pattern_f32(static_cast<size_t>((n_lo + hc) * nt), 7, 0.125f);
+    set_tensor_pair_bytes(cpu_backend, cpu_wide, hrx_backend, hrx_wide, wide.data(), wide.size() * sizeof(float));
+    if (id_count > 0) {  // a zero-size tensor may have no buffer; ggml_backend_tensor_set asserts one first
+        set_tensor_pair_bytes(cpu_backend, cpu_ids, hrx_backend, hrx_ids, ids.data(), ids.size() * sizeof(int32_t));
+    }
+
+    REQUIRE(ggml_backend_graph_compute(cpu_backend, cpu_graph) == GGML_STATUS_SUCCESS);
+    REQUIRE(ggml_backend_graph_compute(hrx_backend, hrx_graph) == GGML_STATUS_SUCCESS);
+    ggml_backend_synchronize(cpu_backend);
+    ggml_backend_synchronize(hrx_backend);
+    if (id_count > 0) {
+        require_close(get_f32_tensor(hrx_backend, hrx_output), get_f32_tensor(cpu_backend, cpu_output), 0.0f);
+    }
+
+    ggml_backend_buffer_free(cpu_buffer);
+    ggml_backend_buffer_free(hrx_buffer);
+    ggml_free(cpu_ctx);
+    ggml_free(hrx_ctx);
+    ggml_backend_free(cpu_backend);
+    ggml_backend_free(hrx_backend);
+}
+
 static void run_get_rows_f32_cpu_reference_case(ggml_type weight_type,
                                                 int64_t   hidden_size      = kQwenHiddenSize,
                                                 int64_t   vocabulary_count = 64,
@@ -7230,6 +7295,12 @@ static void add_cases(test_runner::Suite & suite) {
         [=] { run_get_rows_f32_cpu_reference_case(GGML_TYPE_BF16); });
     add(suite, "get_rows.f32",
         [=] { run_get_rows_f32_cpu_reference_case(GGML_TYPE_F32); });
+    add(suite, "get_rows.strided_f32.hc_inject_last",
+        [=] { run_get_rows_strided_f32_cpu_reference_case(16, 4, 2, { 1 }); });
+    add(suite, "get_rows.strided_f32.hc_inject_batch",
+        [=] { run_get_rows_strided_f32_cpu_reference_case(2048, 4, 9, { 8, 0, 3, 3 }); });
+    add(suite, "get_rows.strided_f32.hc_inject_no_outputs",
+        [=] { run_get_rows_strided_f32_cpu_reference_case(16, 4, 11, {}); });
     add(suite, "dense.q4_k.f32_f32_decode_wave64.1.1",
         [=] { run_dense_matmul_cpu_reference_case( GGML_TYPE_Q4_K,
                                    1 == 1 ? "loom_libs:ggml_mul_mat_f32_f32_decode_wave64" : "loom_libs:ggml_mul_mat_f32_f32_wmma",

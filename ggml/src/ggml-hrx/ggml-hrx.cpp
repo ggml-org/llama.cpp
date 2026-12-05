@@ -12,6 +12,7 @@
 #include "fused-context-claim.h"
 #include "model-buffer-from-mmap.h"
 #include "host-weight-placement.h"
+#include "placement-active.h"
 #include "placement-classification.h"
 #include "ggml-backend-impl.h"
 #include "ggml-impl.h"
@@ -691,6 +692,9 @@ static void placement_observer(ggml_backend_sched_t sched, ggml_cgraph * graph, 
     int64_t              off_unexplained       = 0;
     ggml_tensor *        first_off = nullptr;
     ggml_tensor *        first_unexplained = nullptr;
+    // engine #3824: unselected forward_select branch nodes off HRX. They never run: reported apart, never strict candidates.
+    std::vector<int64_t> inactive_by_op(GGML_OP_COUNT, 0);
+    int64_t              off_inactive          = 0;
     // engine#3491: GGML_HRX_PLACEMENT_DETAIL=1 lists the off-HRX nodes grouped by shape, with WHY each group is off:
     // claimed=0 means device_supports_op said no (no matcher, or a claim predicate refuses the shape); claimed=1 means
     // HRX would take the node and the scheduler put it on the CPU anyway (a host-resident source, or a neighbour's
@@ -706,6 +710,15 @@ static void placement_observer(ggml_backend_sched_t sched, ggml_cgraph * graph, 
         ggml_tensor * node = graph->nodes[i];
         // the scheduler splits on non-view nodes and does not assign backends to views
         if (placement_view_op(node->op) || ggml_backend_sched_get_tensor_backend(sched, node) == hrx) {
+            continue;
+        }
+        if (!ggml::hrx::placement_node_is_computed(node)) {
+            off_inactive++;
+            inactive_by_op[node->op]++;
+            if (detail) {
+                detail_rows[std::string(ggml_op_desc(node)) + " " + describe(node) + " name=" + node->name +
+                            " why=inactive-branch"]++;
+            }
             continue;
         }
         off_nodes++;
@@ -847,6 +860,20 @@ static void placement_observer(ggml_backend_sched_t sched, ggml_cgraph * graph, 
     if (off_detail.empty()) {
         off_detail = "none";
     }
+    std::string inactive_detail;
+    for (int op = 0; op < GGML_OP_COUNT; op++) {
+        if (inactive_by_op[op] == 0) {
+            continue;
+        }
+        if (!inactive_detail.empty()) {
+            inactive_detail += ", ";
+        }
+        inactive_detail += ggml_op_name(static_cast<enum ggml_op>(op));
+        inactive_detail += " x " + std::to_string(inactive_by_op[op]);
+    }
+    if (inactive_detail.empty()) {
+        inactive_detail = "none";
+    }
 
     // engine#2450: strict refuses a MISPLACEMENT, not a placement the code calls by design. The
     // measured case (Qwen3-0.6B, one token): every off-HRX node was the token-embedding GET_ROWS over a
@@ -909,9 +936,9 @@ static void placement_observer(ggml_backend_sched_t sched, ggml_cgraph * graph, 
         // this code documents as correct. With the two counts beside the total, the row decides on `unexplained` and a reader
         // of the log can see why: e.g. "2 off HRX (GET_ROWS x 2), 2 by design, 0 unexplained, 2 graph splits".
         GGML_LOG_INFO("%s: placement: %d nodes, %" PRId64 " off HRX (%s), %" PRId64 " by design, %" PRId64
-                      " unexplained, %d graph splits\n", __func__, graph->n_nodes,
-                      off_nodes, off_detail.c_str(), off_by_design, off_nodes - off_by_design,
-                      ggml_backend_sched_get_n_splits(sched));
+                      " unexplained, %d graph splits, %" PRId64 " inactive-branch node(s) not counted (%s)\n", __func__,
+                      graph->n_nodes, off_nodes, off_detail.c_str(), off_by_design, off_nodes - off_by_design,
+                      ggml_backend_sched_get_n_splits(sched), off_inactive, inactive_detail.c_str());
     } else if (off_nodes > 0 && !placement_fallback_quiet() && !fallback_reported.exchange(true)) {
         // engine #991: a model whose hidden size is not a multiple of 256 loses its dense matmuls to the CPU by design, and
         // until this line existed the only way to know was GGML_HRX_STRICT=1. Say it once, at load, with the reason.
@@ -1895,7 +1922,13 @@ static bool device_supports_op(ggml_backend_dev_t device, const ggml_tensor * op
         facts.src_type         = static_cast<int32_t>(op->src[0]->type);
         facts.src_ne2          = op->src[0]->ne[2];
         facts.src_ne3          = op->src[0]->ne[3];
-        if (!ggml::hrx::get_rows_tensor_supported(facts)) {
+        // engine #3824: a row-strided F32 source (a column slice, e.g. qwen4exp's hc_inject) is read by
+        // common.get_rows_strided_f32; its claim is the matcher's own rule, and the registry tail below decides.
+        // A GET_ROWS with no ids (out_ids of a prompt ubatch that emits no logits: f32[4,0] from a strided [4,n]) has a
+        // zero-element output: it falls through to zero_output_elision_supported below like every other empty producer,
+        // and the scheduler elides it (can_elide_zero_output_node). Declining it here kept it on the CPU for nothing.
+        if (!ggml::hrx::get_rows_tensor_supported(facts) && !ggml::hrx::small_rows_get_rows_strided_tensor_supported(op) &&
+            !zero_output_elision_supported(op)) {
 #if GGML_HRX_HIP_TENSOR_CLAIM
             // engine#679: no fork form reads a strided source (the QSA indexer cache's f16 row views), so an add-on
             // gather that does is asked by its own predicate (hip/hip-capabilities.h) instead of being refused here

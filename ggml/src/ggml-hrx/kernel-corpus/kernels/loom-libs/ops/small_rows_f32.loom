@@ -221,6 +221,68 @@ kernel.def target(@ggml_small_rows_f32_gfx11_wave64) export("ggml_get_rows_small
   kernel.return
 }
 
+// GET_ROWS of F32 rows read through a row (and batch) stride, for a source that is a column slice of a wider tensor
+// (engine #3824: qwen4exp's hyper-connection inject, 4 floats per row at a stride of n_lo + 4, cropped by out_ids).
+// output[b][r][c] = input[b * batch_stride + ids[b][r] * row_stride + c]. One workitem per output element. The source is
+// read through a flat view bounded by source_extent (the binding's element count, as ggml_copy_strided_f32 does), so the
+// tail of the last row, past the slice, is never part of the view.
+kernel.def target(@ggml_small_rows_f32_gfx11_wave64) export("ggml_get_rows_strided_f32") @ggml_get_rows_strided_f32(%width: index, %id_count: index, %batch_count: index, %source_rows: index, %id_stride: index, %row_stride: index, %batch_stride: index, %source_extent: index) {
+  %one = index.constant 1 : index
+  %sixtyfour = index.constant 64 : index
+  %rounding = index.constant 63 : index
+  %per_batch = index.mul %width, %id_count : index
+  %elements = index.mul %per_batch, %batch_count : index
+  %rounded = index.add %elements, %rounding : index
+  %groups = index.div %rounded, %sixtyfour : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%sixtyfour, %one, %one) : index
+} launch(%width: index, %id_count: index, %batch_count: index, %source_rows: index, %id_stride: index, %row_stride: index, %batch_stride: index, %source_extent: index, %input: buffer, %ids: buffer, %output: buffer) {
+  %w = index.assume %width [range(%width, 1, 65536)] : index
+  %r = index.assume %id_count [range(%id_count, 1, 65536)] : index
+  %b = index.assume %batch_count [range(%batch_count, 1, 65536)] : index
+  %s = index.assume %source_rows [range(%source_rows, 1, 65536)] : index
+  %t = index.assume %id_stride [range(%id_stride, 1, 1048576)] : index
+  %rs = index.assume %row_stride [range(%row_stride, 1, 16777216)] : index
+  %bs = index.assume %batch_stride [range(%batch_stride, 0, 268435456)] : index
+  %extent = index.assume %source_extent [range(%source_extent, 1, 268435456)] : index
+  %c0 = index.constant 0 : index
+  %c64 = index.constant 64 : index
+  %c0_i32 = scalar.constant 0 : i32
+  %zero_offset = index.constant 0 : offset
+  %group = kernel.workgroup.id<x> : index
+  %lane = kernel.workitem.id<x> : index
+  %base = index.mul %group, %c64 : index
+  %linear0 = index.add %base, %lane : index
+  %per_batch = index.mul %w, %r : index
+  %elements = index.mul %per_batch, %b : index
+  %valid = index.cmp ult, %linear0, %elements : index
+  %linear = scf.select %valid, %linear0, %c0 : index
+  %batch = index.div %linear, %per_batch : index
+  %within = index.rem %linear, %per_batch : index
+  %slot = index.div %within, %w : index
+  %column = index.rem %within, %w : index
+  %input_noalias, %ids_noalias, %output_noalias = buffer.assume.noalias %input, %ids, %output : buffer, buffer, buffer
+  %ids_view = buffer.view %ids_noalias[%zero_offset] : buffer -> view<[%b]x[%t]xi32>
+  %input_view = buffer.view %input_noalias[%zero_offset] : buffer -> view<[%extent]xf32>
+  %output_view = buffer.view %output_noalias[%zero_offset] : buffer -> view<[%elements]xf32>
+  %id_raw = view.load %ids_view[%batch, %slot] : view<[%b]x[%t]xi32> -> i32
+  %id_nonnegative = scalar.cmpi sge, %id_raw, %c0_i32 : i32
+  %id_safe_i32 = scf.select %id_nonnegative, %id_raw, %c0_i32 : i32
+  %id0 = index.cast %id_safe_i32 : i32 to index
+  %id_in_range = index.cmp ult, %id0, %s : index
+  %id = scf.select %id_in_range, %id0, %c0 : index
+  %batch_offset = index.mul %batch, %bs : index
+  %row_offset = index.mul %id, %rs : index
+  %offset0 = index.add %batch_offset, %row_offset : index
+  %source0 = index.add %offset0, %column : index
+  %in_extent = index.cmp ult, %source0, %extent : index
+  %source = scf.select %in_extent, %source0, %c0 : index
+  %value = view.load %input_view[%source] : view<[%extent]xf32> -> f32
+  scf.if %valid {
+    view.store %value, %output_view[%linear] : f32, view<[%elements]xf32>
+  }
+  kernel.return
+}
+
 // CONT of a strided (permuted, transposed or sliced) F32 view into a packed output: one workitem
 // per output element, reading the source through its four element strides.
 kernel.def target(@ggml_small_rows_f32_gfx11_wave64) export("ggml_copy_strided_f32") @ggml_copy_strided_f32(%ne0: index, %ne1: index, %ne2: index, %ne3: index, %s0: index, %s1: index, %s2: index, %s3: index, %source_extent: index) {

@@ -12554,6 +12554,99 @@
    "compile_dependencies": []
   },
   {
+   "name": "ggml_get_rows_strided_f32",
+   "family": "loom_libs",
+   "symbol": "ggml_get_rows_strided_f32",
+   "source": "ops/small_rows_f32.loom",
+   "workload_parameters": [
+    {
+     "name": "width",
+     "type": "index"
+    },
+    {
+     "name": "id_count",
+     "type": "index"
+    },
+    {
+     "name": "batch_count",
+     "type": "index"
+    },
+    {
+     "name": "source_rows",
+     "type": "index"
+    },
+    {
+     "name": "id_stride",
+     "type": "index"
+    },
+    {
+     "name": "row_stride",
+     "type": "index"
+    },
+    {
+     "name": "batch_stride",
+     "type": "index"
+    },
+    {
+     "name": "source_extent",
+     "type": "index"
+    }
+   ],
+   "launch_parameters": [
+    {
+     "name": "width",
+     "type": "index"
+    },
+    {
+     "name": "id_count",
+     "type": "index"
+    },
+    {
+     "name": "batch_count",
+     "type": "index"
+    },
+    {
+     "name": "source_rows",
+     "type": "index"
+    },
+    {
+     "name": "id_stride",
+     "type": "index"
+    },
+    {
+     "name": "row_stride",
+     "type": "index"
+    },
+    {
+     "name": "batch_stride",
+     "type": "index"
+    },
+    {
+     "name": "source_extent",
+     "type": "index"
+    }
+   ],
+   "bindings": [
+    "input",
+    "ids",
+    "output"
+   ],
+   "binding_access": [
+    "read",
+    "read",
+    "read_write"
+   ],
+   "target_selector": "",
+   "compile_recipe": {
+    "mode": "direct",
+    "primary_sources": [
+     "ops/small_rows_f32.loom"
+    ],
+    "library_sources": []
+   },
+   "compile_dependencies": []
+  },
+  {
    "name": "ggml_copy_strided_f32",
    "family": "loom_libs",
    "symbol": "ggml_copy_strided_f32",
