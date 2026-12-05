@@ -1493,7 +1493,7 @@ static std::vector<size_t> unicode_regex_split_custom_flint_words(const std::str
                     end++;
                 }
             } else {
-                // the greedy upper run gives back its last lower-class char
+                // gives back chars until [lower]+ can match, i.e. down to the last lower-class char
                 for (size_t i = upper_end; i > pos; i--) {
                     if (_is_lower_class(i - 1)) {
                         end = i;
@@ -1528,7 +1528,6 @@ static std::vector<size_t> unicode_regex_split_custom_flint_words(const std::str
 
         for (size_t pos = offset_ini; pos < offset_end; /* pos++ */) {
             const uint32_t cpt = _get_cpt(pos);
-            const auto flags = _get_flags(pos);
 
             // words: the optional leading [^\r\n\p{L}\p{N}] is tried first within each alternative
             size_t word_end = pos;
