@@ -363,12 +363,27 @@ static void test(void) {
             assert(p_fitt.fit_params_target[i] == static_cast<size_t>(i + 1) * 1024 * 1024);
         }
 
+        common_params p_mcs;
+        argv = {"binary_name", "-m", "model.gguf", "--moe-cache-split", ts_exact};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), p_mcs, LLAMA_EXAMPLE_COMMON));
+        for (size_t i = 0; i < llama_max_devices(); ++i) {
+            assert(p_mcs.moe_cache_split[i] == static_cast<float>(i + 1));
+        }
+
         std::string ts_too_many = ts_exact + ",99";
         argv = {"binary_name", "-m", "model.gguf", "-ts", ts_too_many};
         assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), p_ts, LLAMA_EXAMPLE_COMMON));
 
         argv = {"binary_name", "-m", "model.gguf", "-fitt", ts_too_many};
         assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), p_fitt, LLAMA_EXAMPLE_COMMON));
+
+        argv = {"binary_name", "-m", "model.gguf", "--moe-cache-split", ts_too_many};
+        assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), p_mcs, LLAMA_EXAMPLE_COMMON));
+
+        for (const char * bad : {"", "1,", ",1", "1,,2", "-1,2", "1,nan", "1,inf", "1x,2"}) {
+            argv = {"binary_name", "-m", "model.gguf", "--moe-cache-split", bad};
+            assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), p_mcs, LLAMA_EXAMPLE_COMMON));
+        }
     }
 
 // skip this part on windows, because setenv is not supported
