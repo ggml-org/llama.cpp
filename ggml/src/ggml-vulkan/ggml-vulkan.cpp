@@ -11160,7 +11160,6 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
 
     // Sparse MLA on cooperative matrices (mla_sparse.comp): every selected key is read once per token for all 64 heads
     // instead of once per (token, head). 64 query heads on one f16 latent KV head, no sinks / ALiBi / softcap.
-    static const bool mla_dbg = getenv("GGML_VK_MLA_SPARSE_DEBUG") != nullptr;
     // index-list selection: MLA v1 (f16 probabilities) only where the dense path would use it too, i.e. KV large against the
     // selection; short contexts take the generic sparse FA (f32 accumulation) - the quality guard vs Q8_0 at 512-token chunks
     // was 0.0761 / 92.34 % with v1 everywhere (production 0.0744 / 92.71 %)
@@ -11171,13 +11170,6 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                                 HSK % 64 == 0 && HSV % 64 == 0 && ggml_is_contiguous(dst) &&
                                 nbq1 % 16 == 0 && nbq2 % 16 == 0 && nbk1 % 8 == 0 && nbv1 % 8 == 0 &&
                                 (ggml_vk_tensor_subbuffer(ctx, v).offset % 8) == 0;
-    if (mla_dbg) {
-        static int n_dbg = 0;
-        if (n_dbg++ < 8) {
-            fprintf(stderr, "mla_sparse: use=%d N=%u KV=%u n_kv_max=%d HSK=%u HSV=%u neq2=%ld nek2=%ld k=%s nbq1=%zu nbq2=%zu nbk1=%zu nbv1=%zu\n",
-                    use_mla_sparse, N, KV, n_kv_max, HSK, HSV, (long) neq2, (long) nek2, ggml_type_name(k->type), nbq1, nbq2, nbk1, nbv1);
-        }
-    }
     if (use_mla_sparse) {
         const uint32_t n_kv     = (uint32_t) n_kv_max;
         const uint32_t n_kv_pad = CEIL_DIV(n_kv, 64) * 64;
