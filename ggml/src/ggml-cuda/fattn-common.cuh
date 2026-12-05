@@ -1247,7 +1247,7 @@ static __global__ void flash_attn_stream_k_fixup_general(
     *dst = fattn_normalize(dst_val, rowsum);
 }
 
-template<int D> // D == head size
+template<int D, bool share_coefficients = false> // D == head size
 __launch_bounds__(D, 1)
 static __global__ void flash_attn_combine_results(
         const float  * VKQ_parts_ptr,
@@ -1291,6 +1291,40 @@ static __global__ void flash_attn_combine_results(
     float kqmax = meta[0].x;
     for (int l = 1; l < parallel_blocks; ++l) {
         kqmax = max(kqmax, meta[l].x);
+    }
+
+    if constexpr (share_coefficients) {
+        // Finish all maximum reads before reusing their LDS storage.
+        __syncthreads();
+        for (int l = tid; l < parallel_blocks; l += D) {
+            meta[l].x = expf(meta[l].x - kqmax);
+        }
+        __syncthreads();
+
+        constexpr int prefetch = 8;
+        float VKQ_numerator   = 0.0f;
+        float VKQ_denominator = 0.0f;
+        int l = 0;
+        for (; l <= parallel_blocks - prefetch; l += prefetch) {
+            float parts[prefetch];
+#pragma unroll
+            for (int p = 0; p < prefetch; ++p) {
+                parts[p] = VKQ_parts[(l+p)*D + tid];
+            }
+#pragma unroll
+            for (int p = 0; p < prefetch; ++p) {
+                const float KQ_max_scale = meta[l+p].x;
+                VKQ_numerator = fmaf(parts[p], KQ_max_scale, VKQ_numerator);
+                VKQ_denominator += KQ_max_scale * meta[l+p].y;
+            }
+        }
+        for (; l < parallel_blocks; ++l) {
+            const float KQ_max_scale = meta[l].x;
+            VKQ_numerator = fmaf(VKQ_parts[l*D + tid], KQ_max_scale, VKQ_numerator);
+            VKQ_denominator += KQ_max_scale * meta[l].y;
+        }
+        dst[tid] = fattn_normalize(VKQ_numerator, VKQ_denominator);
+        return;
     }
 
     float VKQ_numerator   = 0.0f;
@@ -1686,8 +1720,17 @@ void launch_fattn(
         const size_t nbytes_shared_combine = parallel_blocks*sizeof(float2);
 
         const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_num_combine, block_dim_combine, nbytes_shared_combine, main_stream);
-        ggml_cuda_kernel_launch(flash_attn_combine_results<DV>, launch_params,
-            dst_tmp.ptr, dst_tmp_meta.ptr, (float *) KQV->data, parallel_blocks);
+#if defined(GGML_USE_HIP)
+        // Small split counts do not amortize the extra barriers.
+        if (GGML_CUDA_CC_IS_GCN(cc) && parallel_blocks >= 8) {
+            ggml_cuda_kernel_launch(flash_attn_combine_results<DV, true>, launch_params,
+                dst_tmp.ptr, dst_tmp_meta.ptr, (float *) KQV->data, parallel_blocks);
+        } else
+#endif
+        {
+            ggml_cuda_kernel_launch(flash_attn_combine_results<DV>, launch_params,
+                dst_tmp.ptr, dst_tmp_meta.ptr, (float *) KQV->data, parallel_blocks);
+        }
     }
     CUDA_CHECK(cudaGetLastError());
 }
