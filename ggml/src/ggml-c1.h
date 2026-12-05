@@ -9,8 +9,11 @@
 //
 //     index = row[K/2 + g]
 //     d = table[2*index],  m = table[2*index + 1]
-//     w_j = r * (d * c_j + m)      c_j = the raw 0..15 nibble (low nibble of a code byte is w_j,
-//                                   the high nibble the weight 8 positions later)
+//     w_j = r * (d * c_j + m)      c_j = the raw 0..15 nibble, walked the way the publisher's c1_unpack4
+//                                   walks a 32-bit word: low nibble, high nibble, then the next byte, so
+//                                   within a 16-weight group w[2k] is the low nibble of code byte k and
+//                                   w[2k+1] its high nibble (NOT lows first, then highs: that ordering
+//                                   decodes 3370 of 4096 values wrongly)
 //
 // The publisher's kernel has a "centred" variant that flips the code's sign bit and adds 8*d to m;
 // the two cancel, so one formula decodes both.

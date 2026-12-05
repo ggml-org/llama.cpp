@@ -430,6 +430,10 @@ extern "C" {
         GGML_TYPE_NVFP4   = 40, // NVFP4 (4 blocks, E4M3 scale)
         GGML_TYPE_Q1_0    = 41,
         GGML_TYPE_Q2_0    = 42,
+        // 43 and 44 are RESERVED, not free: CIRU's C1_G16 family uses them for K=2560 and K=640. This
+        // build implements only K=2048 (45) and K=512 (46), so a file carrying 43/44 is refused by number
+        // at the GGUF boundary instead of being mis-parsed as a neighbouring type.
+        //
         // CIRU C1_G16 (MIT runtime): K/2 packed 4-bit codes + K/16 codebook index bytes per row.
         // Not decodable on its own - each tensor needs its .c1_rows and .c1_table companions.
         GGML_TYPE_C1_G16_K2048 = 45,
