@@ -474,6 +474,13 @@ struct lr_opt {
 
 struct ggml_opt_optimizer_params common_opt_lr_pars(void * userdata);
 
+struct common_batched_bench_mixed_step {
+    int32_t decode_seqs;
+    int32_t decode_depth;
+    int32_t prompt_tokens;
+    int32_t prompt_offset;
+};
+
 struct common_params {
     int32_t n_predict             =    -1; // max. number of new tokens to predict, -1 == no limit
     int32_t n_ctx                 =     0; // context size, 0 == context the model was trained with
@@ -744,6 +751,8 @@ struct common_params {
     std::vector<int32_t> n_pp;
     std::vector<int32_t> n_tg;
     std::vector<int32_t> n_pl;
+    std::vector<common_batched_bench_mixed_step> batched_bench_mixed_steps;
+    int32_t batched_bench_mixed_reps = 0; // 0 means use the mixed-step default
 
     // retrieval params
     std::vector<std::string> context_files; // context files to embed

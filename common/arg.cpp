@@ -14,6 +14,7 @@
 #include "preset.h"
 
 #include <algorithm>
+#include <charconv>
 #include <cinttypes>
 #include <climits>
 #include <cmath>
@@ -851,7 +852,7 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
                 throw std::invalid_argument(string_format("error: invalid argument: %s", arg.c_str()));
             }
             if (!seen_args.insert(arg).second) {
-                const bool skip = (arg == "--spec-type");
+                const bool skip = (arg == "--spec-type" || arg == "--mixed-step");
 
                 if (!skip) {
                     LOG_WRN("DEPRECATED: argument '%s' specified multiple times, use comma-separated values instead (only last value will be used)\n", arg.c_str());
@@ -1248,7 +1249,7 @@ bool common_params_to_map(int argc, char ** argv, llama_example ex, std::map<com
             throw std::invalid_argument(string_format("error: invalid argument: %s", arg.c_str()));
         }
         if (!seen_args.insert(arg).second) {
-            const bool skip = (arg == "--spec-type");
+            const bool skip = (arg == "--spec-type" || arg == "--mixed-step");
 
             if (!skip) {
                 LOG_WRN("DEPRECATED: argument '%s' specified multiple times, use comma-separated values instead (only last value will be used)\n", arg.c_str());
@@ -3305,6 +3306,39 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         [](common_params & params, const std::string & value) {
             auto p = string_split<int>(value, ',');
             params.n_pl.insert(params.n_pl.end(), p.begin(), p.end());
+        }
+    ).set_examples({LLAMA_EXAMPLE_BENCH}));
+    add_opt(common_arg(
+        {"--mixed-step"}, "S,D,P[,O]",
+        "benchmark one mixed decoding/prefill step and the same work split across two calls. "
+        "S decode sequences at depth D, P prompt tokens after offset O (default: 0); can be repeated",
+        [](common_params & params, const std::string & value) {
+            auto fields = string_split<std::string>(value, ',');
+            if (fields.size() != 3 && fields.size() != 4) {
+                throw std::invalid_argument("expected --mixed-step S,D,P[,O]");
+            }
+            std::array<int32_t, 4> shape = {};
+            for (size_t i = 0; i < fields.size(); ++i) {
+                const char * end = fields[i].data() + fields[i].size();
+                const auto parsed = std::from_chars(fields[i].data(), end, shape[i]);
+                if (parsed.ec != std::errc{} || parsed.ptr != end || shape[i] < (i == 3 ? 0 : 1)) {
+                    throw std::invalid_argument("mixed step requires positive S,D,P and non-negative O");
+                }
+            }
+            if (shape[0] == INT32_MAX) {
+                throw std::invalid_argument("mixed step requires room for one additional prompt sequence");
+            }
+            params.batched_bench_mixed_steps.push_back({ shape[0], shape[1], shape[2], shape[3] });
+        }
+    ).set_examples({LLAMA_EXAMPLE_BENCH}));
+    add_opt(common_arg(
+        {"--mixed-reps"}, "N",
+        "number of timed trials per path for each --mixed-step (default: 5)",
+        [](common_params & params, int value) {
+            if (value < 1) {
+                throw std::invalid_argument("--mixed-reps must be positive");
+            }
+            params.batched_bench_mixed_reps = value;
         }
     ).set_examples({LLAMA_EXAMPLE_BENCH}));
     add_opt(common_arg(
