@@ -303,6 +303,44 @@ namespace GGUFMeta {
     template std::enable_if<std::is_integral<uint32_t>::value, bool>::type
     llama_model_loader::get_arr_n<uint32_t>(const std::string & key, uint32_t & result, bool required);
 
+    template<typename T, typename OutIt>
+    static void copy_gguf_arr(const std::string & key, const GGUFMeta::ArrayInfo & arr_info, OutIt dst) {
+        if constexpr (std::is_same<T, uint32_t>::value) {
+            if (arr_info.gt == GGUF_TYPE_INT32) {
+                const int32_t * values = (const int32_t *) arr_info.data;
+                for (size_t i = 0; i < arr_info.length; ++i) {
+                    if (values[i] < 0) {
+                        throw std::runtime_error(format("%s[%zu] has negative INT32 value %" PRId32 " for uint32_t array",
+                            key.c_str(), i, values[i]));
+                    }
+                    *dst++ = static_cast<uint32_t>(values[i]);
+                }
+                return;
+            }
+        } else if constexpr (std::is_same<T, int32_t>::value) {
+            if (arr_info.gt == GGUF_TYPE_UINT32) {
+                const uint32_t * values = (const uint32_t *) arr_info.data;
+                for (size_t i = 0; i < arr_info.length; ++i) {
+                    if (values[i] > static_cast<uint32_t>(INT32_MAX)) {
+                        throw std::runtime_error(format("%s[%zu] has out-of-range UINT32 value %" PRIu32 " for int32_t array",
+                            key.c_str(), i, values[i]));
+                    }
+                    *dst++ = static_cast<int32_t>(values[i]);
+                }
+                return;
+            }
+        }
+
+        if (arr_info.gt == GGUF_TYPE_BOOL) {
+            const int8_t * values = (const int8_t *) arr_info.data;
+            std::transform(values, values + arr_info.length, dst, [](int8_t x) {
+                return static_cast<T>(x != 0);
+            });
+        } else {
+            std::copy((const T *) arr_info.data, (const T *) arr_info.data + arr_info.length, dst);
+        }
+    }
+
     template<typename T>
     bool llama_model_loader::get_arr(const std::string & key, std::vector<T> & result, bool required) {
         const gguf_context * ctx = metadata;
@@ -343,7 +381,7 @@ namespace GGUFMeta {
             }
         } else {
             result.resize(arr_info.length);
-            result.assign((const T*)arr_info.data, (const T *)arr_info.data + arr_info.length);
+            copy_gguf_arr<T>(key, arr_info, result.begin());
         }
 
         return true;
@@ -392,14 +430,7 @@ namespace GGUFMeta {
                 result[i] = value;
             }
         } else {
-            if (arr_info.gt == GGUF_TYPE_BOOL) {
-                const int8_t * values = (const int8_t *) arr_info.data;
-                std::transform(values, values + arr_info.length, result.begin(), [](int8_t x) {
-                    return static_cast<T>(x != 0);
-                });
-            } else {
-                std::copy((const T*)arr_info.data, (const T *)arr_info.data + arr_info.length, result.begin());
-            }
+            copy_gguf_arr<T>(key, arr_info, result.begin());
         }
 
         return true;
