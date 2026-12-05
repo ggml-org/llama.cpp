@@ -195,6 +195,25 @@ void ggml_vec_dot_bf16(int n, float * GGML_RESTRICT s, size_t bs, ggml_bf16_t * 
     sumf += (ggml_float)_mm_cvtss_f32(g);
 
 #undef LOAD
+#elif defined(__ARM_FEATURE_BF16_VECTOR_ARITHMETIC)
+    float32x4_t c0 = vdupq_n_f32(0.0f);
+    float32x4_t c1 = vdupq_n_f32(0.0f);
+    float32x4_t c2 = vdupq_n_f32(0.0f);
+    float32x4_t c3 = vdupq_n_f32(0.0f);
+    const bfloat16_t * xb = reinterpret_cast<const bfloat16_t *>(x);
+    const bfloat16_t * yb = reinterpret_cast<const bfloat16_t *>(y);
+    for (; i + 32 <= n; i += 32) {
+        c0 = vbfdotq_f32(c0, vld1q_bf16(xb + i +  0), vld1q_bf16(yb + i +  0));
+        c1 = vbfdotq_f32(c1, vld1q_bf16(xb + i +  8), vld1q_bf16(yb + i +  8));
+        c2 = vbfdotq_f32(c2, vld1q_bf16(xb + i + 16), vld1q_bf16(yb + i + 16));
+        c3 = vbfdotq_f32(c3, vld1q_bf16(xb + i + 24), vld1q_bf16(yb + i + 24));
+    }
+    for (; i + 8 <= n; i += 8) {
+        c0 = vbfdotq_f32(c0, vld1q_bf16(xb + i), vld1q_bf16(yb + i));
+    }
+    c0 = vaddq_f32(vaddq_f32(c0, c1), vaddq_f32(c2, c3));
+    sumf += (ggml_float)vaddvq_f32(c0);
+
 #elif defined(__riscv_v) && defined(__riscv_zvfbfwma)
     size_t vl = __riscv_vsetvlmax_e32m4();
 
