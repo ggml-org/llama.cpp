@@ -458,6 +458,13 @@ add_test(NAME test-testing-suite-skip COMMAND test-testing-suite-skip)
 # model and no GPU; ONEBIT_PLE_SIDECAR=<dir> additionally opens a published sidecar on the box.
 # engine#3873 row G6: ROCmFP4/ROCmFPX (ggml types 100/101) CPU reference dequant, bit-exact against
 # the publisher's own decoder on a real tensor slice embedded in tests/rocmfp4_fixture.h.
+# engine#3853 row G5: C1_G16 (ggml types 45/46) row decode against the publisher's arithmetic, on a
+# real tensor slice embedded in tests/c1_fixture.h.
+add_executable(test-c1 test-c1.cpp ../ggml/src/ggml-c1.c)
+target_include_directories(test-c1 PRIVATE ../ggml/include ../ggml/src)
+target_link_libraries(test-c1 PRIVATE ggml m)
+add_test(NAME test-c1 COMMAND test-c1)
+
 add_executable(test-rocmfp4 test-rocmfp4.cpp ../ggml/src/ggml-rocmfp4.c)
 target_include_directories(test-rocmfp4 PRIVATE ../ggml/include ../ggml/src)
 target_link_libraries(test-rocmfp4 PRIVATE ggml m)

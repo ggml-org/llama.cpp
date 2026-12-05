@@ -542,6 +542,9 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
         }
         case GGML_OP_IM2COL_BACK:
             return src0->type == GGML_TYPE_F32 && (src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_F16);
+        case GGML_OP_GET_ROWS:
+            // a quantized type with no to_float (C1_G16: it needs companions) cannot be gathered
+            return !(ggml_is_quantized(src0->type) && ggml_get_type_traits(src0->type)->to_float == NULL);
         case GGML_OP_GET_ROWS_BACK:
             return src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16;
         case GGML_OP_OUT_PROD:

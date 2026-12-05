@@ -430,6 +430,10 @@ extern "C" {
         GGML_TYPE_NVFP4   = 40, // NVFP4 (4 blocks, E4M3 scale)
         GGML_TYPE_Q1_0    = 41,
         GGML_TYPE_Q2_0    = 42,
+        // CIRU C1_G16 (MIT runtime): K/2 packed 4-bit codes + K/16 codebook index bytes per row.
+        // Not decodable on its own - each tensor needs its .c1_rows and .c1_table companions.
+        GGML_TYPE_C1_G16_K2048 = 45,
+        GGML_TYPE_C1_G16_K512  = 46,
         // ROCmFPX (MIT) tensor types: 32 weights per block, 4-bit codes, unsigned E4M3 scales.
         // 100 carries two scale bytes (one per 16-value half), 101 one for the whole block.
         GGML_TYPE_Q4_0_ROCMFP4      = 100,
@@ -3007,6 +3011,10 @@ extern "C" {
     //
     // note: these are thread-safe
     //
+    // C1_G16 (types 45/46): decode one row given its row scale and its expert's (d, m) table.
+    GGML_API void ggml_c1_g16_dequant_row(const void * main_row, float r, const ggml_fp16_t * table,
+                                          float * out, int64_t k);
+
     GGML_API void ggml_quantize_init(enum ggml_type type);
     GGML_API void ggml_quantize_free(void);
 
