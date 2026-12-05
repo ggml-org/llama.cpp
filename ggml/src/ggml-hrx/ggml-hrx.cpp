@@ -1922,7 +1922,9 @@ static bool device_supports_op(ggml_backend_dev_t device, const ggml_tensor * op
         facts.src_type         = static_cast<int32_t>(op->src[0]->type);
         facts.src_ne2          = op->src[0]->ne[2];
         facts.src_ne3          = op->src[0]->ne[3];
-        if (!ggml::hrx::get_rows_tensor_supported(facts)) {
+        // engine #3824: a row-strided F32 source (a column slice, e.g. qwen4exp's hc_inject) is read by
+        // common.get_rows_strided_f32; its claim is the matcher's own rule, and the registry tail below decides
+        if (!ggml::hrx::get_rows_tensor_supported(facts) && !ggml::hrx::small_rows_get_rows_strided_tensor_supported(op)) {
 #if GGML_HRX_HIP_TENSOR_CLAIM
             // engine#679: no fork form reads a strided source (the QSA indexer cache's f16 row views), so an add-on
             // gather that does is asked by its own predicate (hip/hip-capabilities.h) instead of being refused here
