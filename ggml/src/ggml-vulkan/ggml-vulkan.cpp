@@ -1371,10 +1371,6 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, 
         env_u("GGML_VK_FA_BC", result.block_cols);
         env_u("GGML_VK_FA_RS", result.row_split);
         env_u("GGML_VK_FA_WG", result.workgroup_size);
-        if (getenv("GGML_VK_FA_DEBUG")) {
-            fprintf(stderr, "fa scalar: hsk %u n_rows %u n_kv %u -> sg %u size %u br %u bc %u rs %u wg %u d_split %u\n", hsk, n_rows, n_kv,
-                    sg, result.subgroup_size, result.block_rows, result.block_cols, result.row_split, result.workgroup_size, result.d_split);
-        }
     }
 
     // On AMD RDNA, for small head sizes and big batch size the shader uses few registers, so too many subgroups get scheduled
