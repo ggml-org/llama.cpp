@@ -404,11 +404,8 @@ static __device__ __forceinline__ void quantize_q8_1_to_shared(
         amax = fmaxf(amax, fabsf(vals[l]));
         sum += vals[l];
     }
-#pragma unroll
-    for (int mask = QI8_1/2; mask > 0; mask >>= 1) {
-        amax = fmaxf(amax, ggml_cuda_shfl_xor(amax, mask, 32));
-        sum +=             ggml_cuda_shfl_xor(sum,  mask, 32);
-    }
+    amax = warp_reduce_max<QI8_1>(amax);
+    sum = warp_reduce_sum<QI8_1, true>(sum);
 
     const float d = amax / 127;
     int q32 = 0;
