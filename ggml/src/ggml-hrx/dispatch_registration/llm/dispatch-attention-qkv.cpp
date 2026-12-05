@@ -431,6 +431,12 @@ static AttentionQkvMatch match_attention_qkv_projection(const DispatchMatchConte
     if (!root.matched() || !context.graph.has_index()) {
         return match;
     }
+    // The IQ4_NL decode guard (fork #557): the Q/K/V decode kernels below apply mul_mat_f32_f32_decode.loom's body, the
+    // one that page-faulted on IQ4_NL, so an IQ4_NL projection at a decode token count declines the fused projection;
+    // its matmul then takes the (guarded) unfused route. Multi-token WMMA projections are unaffected.
+    if (common_decode_matvec_format_refused(root.weight_format) && is_supported_decode_token_count(root.token_count)) {
+        return {};
+    }
 
     const Value *     after_projection = nullptr;
     const GraphNode * consumer =

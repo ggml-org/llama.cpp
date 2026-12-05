@@ -41,6 +41,11 @@ bool match_mul_mat_id_decode_dispatch(const DispatchMatchContext & context, Disp
         (match.input_route_count != 1 && match.input_route_count != match.route_count)) {
         return false;
     }
+    // The IQ4_NL decode guard (fork #557, the routed/MoE follow-up): mul_mat_id_decode_f32.loom applies
+    // mul_mat_f32_f32_decode.loom's body, the one that page-faulted on IQ4_NL, so IQ4_NL experts decline here too.
+    if (common_decode_matvec_format_refused(match.weight_format)) {
+        return false;
+    }
 
     Dispatch dispatch;
     dispatch.kernel = make_kernel_specialization(kMulMatIdDecodeKernel);
