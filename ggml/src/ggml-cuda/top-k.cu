@@ -317,6 +317,14 @@ static void top_k_argsort_cuda(
     }
 }
 
+static __global__ void top_k_iota_kernel(int * __restrict__ dst, const int ncols, const int64_t nrows) {
+    const int64_t idx   = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t total = nrows * ncols;
+    if (idx < total) {
+        dst[idx] = (int) (idx % ncols);
+    }
+}
+
 void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src0   = dst->src[0];
     const float *       src0_d = (const float *) src0->data;
@@ -333,14 +341,18 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const int64_t    k     = dst->ne[0];
     ggml_cuda_pool & pool  = ctx.pool();
 
+    // GGML_OP_TOP_K output order is unspecified, so k == ncols needs no sort
+    if (k == ncols) {
+        constexpr int block_size = 256;
+        const int64_t total      = nrows * ncols;
+        const int     nblocks    = (int) ((total + block_size - 1) / block_size);
+        top_k_iota_kernel<<<nblocks, block_size, 0, stream>>>(dst_d, (int) ncols, nrows);
+        return;
+    }
+
     const int device = ggml_cuda_get_device();
 
-#ifdef CUB_TOP_K_AVAILABLE
-    // a single row always uses DeviceTopK if available
-    const bool bitonic_short    = nrows > 1 && ncols <= GGML_CUDA_TOP_K_NCOLS_THRESHOLD_BITONIC;
-#else
     const bool bitonic_short    = ncols <= GGML_CUDA_TOP_K_NCOLS_THRESHOLD_BITONIC;
-#endif // CUB_TOP_K_AVAILABLE
     const bool bitonic_few_rows = nrows > GGML_CUDA_TOP_K_NROWS_THRESHOLD &&
                                   ncols <= GGML_CUDA_TOP_K_NCOLS_THRESHOLD_BITONIC_FEW_ROWS &&
                                   nrows <= ggml_cuda_info().devices[device].nsm;
