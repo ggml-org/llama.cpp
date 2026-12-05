@@ -347,18 +347,25 @@ static std::string ggml_opencl_fa_kernel_src(ggml_opencl_fa_variant v) {
 #endif
 }
 
-// Whether to build the cluster-parallel (c8) decode kernels. The E17 compiler
-// (Adreno 850) crashes inside clBuildProgram on them, which takes down the whole
-// process, so they are compiled out there and dispatch uses q1_vec_mq_split.
-static bool ggml_opencl_fa_use_c8(const ggml_backend_opencl_context * backend_ctx) {
-    return backend_ctx->has_subgroup_shuffle &&
-           backend_ctx->adreno_cl_compiler_version.type != ADRENO_CL_COMPILER_TYPE::E17;
+// E17 compilers up to E17.52.10.18 (Adreno 850) crash inside clBuildProgram on a
+// sub-group shuffle in a loop that follows another function in the program.
+// Newer E17 compilers are assumed fixed.
+static bool ggml_opencl_fa_e17_shuffle_loop_crash(const ggml_backend_opencl_context * backend_ctx) {
+    const auto & ver = backend_ctx->adreno_cl_compiler_version;
+    return ver.type == ADRENO_CL_COMPILER_TYPE::E17 &&
+           !ver.newer_than(ADRENO_CL_COMPILER_TYPE::E17, 52, 10, 18);
 }
 
-// The E17 compiler also crashes building the quantized-KV (q8_0/q4_0) split
-// prefill programs. Without them the non-split quant kernel is used.
+// Whether to build the cluster-parallel (c8) decode kernels. On the affected E17
+// compilers they are compiled out and dispatch uses q1_vec_mq_split.
+static bool ggml_opencl_fa_use_c8(const ggml_backend_opencl_context * backend_ctx) {
+    return backend_ctx->has_subgroup_shuffle && !ggml_opencl_fa_e17_shuffle_loop_crash(backend_ctx);
+}
+
+// Whether to build the quantized-KV (q8_0/q4_0) split prefill programs. On the
+// affected E17 compilers the non-split quant kernel is used.
 static bool ggml_opencl_fa_use_quant_split(const ggml_backend_opencl_context * backend_ctx) {
-    return backend_ctx->adreno_cl_compiler_version.type != ADRENO_CL_COMPILER_TYPE::E17;
+    return !ggml_opencl_fa_e17_shuffle_loop_crash(backend_ctx);
 }
 
 static std::string ggml_opencl_fa_compile_opts(
