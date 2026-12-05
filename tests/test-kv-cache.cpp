@@ -1,3 +1,4 @@
+#include "llama-io.h"
 #include "llama-kv-cache.h"
 #include "llama-model.h"
 
@@ -241,6 +242,180 @@ int main() {
             GGML_ASSERT(kv.seq_pos_max(0) == pos && kv.seq_pos_max(1) == pos);
             GGML_ASSERT(kv.seq_pos_min(0) == kv.seq_pos_min(1));
             GGML_ASSERT(kv.seq_pos_max(0) - kv.seq_pos_min(0) + 1 >= (llama_pos) n_swa);
+        }
+    }
+
+    {
+        struct test_io_write final : llama_io_write_i {
+            std::vector<uint8_t> buf;
+
+            void write(const void * src, size_t size) override {
+                const auto * p = static_cast<const uint8_t *>(src);
+                buf.insert(buf.end(), p, p + size);
+            }
+
+            void write_tensor(ggml_tensor * tensor, size_t offset, size_t size) override {
+                const size_t prev = buf.size();
+                buf.resize(prev + size);
+                ggml_backend_tensor_get(tensor, buf.data() + prev, offset, size);
+            }
+
+            size_t n_bytes() override {
+                return buf.size();
+            }
+        };
+
+        struct test_io_read final : llama_io_read_i {
+            const std::vector<uint8_t> & buf;
+            size_t off = 0;
+
+            explicit test_io_read(const std::vector<uint8_t> & buf) : buf(buf) {}
+
+            void read(void * dst, size_t size) override {
+                GGML_ASSERT(size <= buf.size() - off);
+                std::copy_n(buf.data() + off, size, static_cast<uint8_t *>(dst));
+                off += size;
+            }
+
+            void read_tensor(ggml_tensor * tensor, size_t offset, size_t size) override {
+                GGML_ASSERT(size <= buf.size() - off);
+                ggml_backend_tensor_set(tensor, buf.data() + off, offset, size);
+                off += size;
+            }
+
+            size_t n_bytes() override {
+                return off;
+            }
+        };
+
+        auto roundtrip = [](const llama_kv_cache & src, llama_kv_cache & dst) {
+            test_io_write writer;
+            src.state_write(writer);
+            test_io_read reader(writer.buf);
+            dst.state_read(reader);
+            GGML_ASSERT(reader.n_bytes() == writer.n_bytes());
+        };
+
+        std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
+        init_model(*model, 1);
+
+        auto add_one = [](llama_kv_cache & kv, llama_seq_id seq_id, llama_pos pos) -> uint32_t {
+            llama_token    token      = 1;
+            int32_t        n_seq_id   = 1;
+            llama_seq_id * seq_id_ptr = &seq_id;
+
+            llama_ubatch ubatch = {};
+            ubatch.n_tokens     = 1;
+            ubatch.n_seq_tokens = 1;
+            ubatch.n_seqs       = 1;
+            ubatch.n_seqs_unq   = 1;
+            ubatch.n_pos        = 1;
+            ubatch.token        = &token;
+            ubatch.pos          = &pos;
+            ubatch.n_seq_id     = &n_seq_id;
+            ubatch.seq_id       = &seq_id_ptr;
+            ubatch.seq_id_unq   = &seq_id;
+
+            const auto sinfo = kv.find_slot(ubatch, false);
+            GGML_ASSERT(!sinfo.empty());
+            kv.apply_ubatch(sinfo, ubatch);
+            return sinfo.head();
+        };
+
+        const uint32_t kv_size = 16;
+        const uint32_t n_swa   = 4;
+
+        auto make_swa = [&](bool unified, uint32_t n_seq_max) {
+            return llama_kv_cache(*model, false, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+                    false, false, unified, kv_size, n_seq_max, n_swa, LLAMA_SWA_TYPE_STANDARD, nullptr, nullptr, nullptr, nullptr);
+        };
+
+        // single-stream SWA cache with free tail slots (cell_count == n_swa < kv_size)
+        {
+            auto kv_base = make_swa(true, 1);
+            for (llama_pos pos = 0; pos < (llama_pos) n_swa; ++pos) {
+                GGML_ASSERT(add_one(kv_base, 0, pos) == (uint32_t) pos);
+            }
+
+            auto kv_restored = make_swa(true, 1);
+            roundtrip(kv_base, kv_restored);
+
+            // pos = n_swa masks pos = 0; both caches must append into free tail cells instead of overwriting cell 0
+            for (llama_pos pos = n_swa; pos < (llama_pos) n_swa + 4; ++pos) {
+                const uint32_t cell_base = add_one(kv_base, 0, pos);
+                const uint32_t cell_rest = add_one(kv_restored, 0, pos);
+                GGML_ASSERT(cell_base == (uint32_t) pos);
+                GGML_ASSERT(cell_rest == cell_base);
+                GGML_ASSERT(kv_restored.seq_pos_min(0) == 0);
+                GGML_ASSERT(kv_restored.seq_pos_max(0) == pos);
+            }
+
+            // full cache (cell_count == cells.size()) reuses slots 0 and 1 on the next allocations
+            for (llama_pos pos = n_swa + 4; pos < (llama_pos) kv_size; ++pos) {
+                GGML_ASSERT(add_one(kv_base, 0, pos) == (uint32_t) pos);
+            }
+
+            auto kv_full = make_swa(true, 1);
+            roundtrip(kv_base, kv_full);
+
+            GGML_ASSERT(add_one(kv_base, 0, kv_size) == 0);
+            GGML_ASSERT(add_one(kv_full, 0, kv_size) == 0);
+            GGML_ASSERT(kv_full.seq_pos_min(0) == 1);
+            GGML_ASSERT(kv_full.seq_pos_max(0) == (llama_pos) kv_size);
+
+            GGML_ASSERT(add_one(kv_base, 0, kv_size + 1) == 1);
+            GGML_ASSERT(add_one(kv_full, 0, kv_size + 1) == 1);
+        }
+
+        // multi-sequence unified SWA cache preserves per-sequence history in free tail slots
+        {
+            auto kv_base = make_swa(true, 2);
+            for (llama_pos pos = 0; pos < (llama_pos) n_swa; ++pos) {
+                GGML_ASSERT(add_one(kv_base, 0, pos) == (uint32_t) pos);
+            }
+            for (llama_pos pos = 0; pos < (llama_pos) n_swa; ++pos) {
+                GGML_ASSERT(add_one(kv_base, 1, pos) == n_swa + (uint32_t) pos);
+            }
+
+            auto kv_restored = make_swa(true, 2);
+            roundtrip(kv_base, kv_restored);
+
+            GGML_ASSERT(add_one(kv_base, 0, n_swa) == 2*n_swa);
+            GGML_ASSERT(add_one(kv_restored, 0, n_swa) == 2*n_swa);
+            GGML_ASSERT(kv_restored.seq_pos_min(0) == 0 && kv_restored.seq_pos_max(0) == (llama_pos) n_swa);
+            GGML_ASSERT(kv_restored.seq_pos_min(1) == 0 && kv_restored.seq_pos_max(1) == (llama_pos) n_swa - 1);
+        }
+
+        // multi-stream (non-unified) SWA cache restores each stream's head independently
+        {
+            auto kv_base = make_swa(false, 2);
+            for (llama_pos pos = 0; pos < (llama_pos) n_swa + 1; ++pos) {
+                GGML_ASSERT(add_one(kv_base, 0, pos) == (uint32_t) pos);
+            }
+            for (llama_pos pos = 0; pos < (llama_pos) n_swa + 2; ++pos) {
+                GGML_ASSERT(add_one(kv_base, 1, pos) == (uint32_t) pos);
+            }
+
+            auto kv_restored = make_swa(false, 2);
+            roundtrip(kv_base, kv_restored);
+
+            GGML_ASSERT(add_one(kv_base, 0, n_swa + 1) == n_swa + 1);
+            GGML_ASSERT(add_one(kv_restored, 0, n_swa + 1) == n_swa + 1);
+            GGML_ASSERT(add_one(kv_base, 1, n_swa + 2) == n_swa + 2);
+            GGML_ASSERT(add_one(kv_restored, 1, n_swa + 2) == n_swa + 2);
+            GGML_ASSERT(kv_restored.seq_pos_min(0) == 0 && kv_restored.seq_pos_min(1) == 0);
+        }
+
+        // restoring an empty cache clears existing cells and resets head to 0
+        {
+            auto kv_empty          = make_swa(true, 1);
+            auto kv_empty_restored = make_swa(true, 1);
+            GGML_ASSERT(add_one(kv_empty_restored, 0, 0) == 0);
+            GGML_ASSERT(kv_empty_restored.seq_pos_max(0) == 0);
+
+            roundtrip(kv_empty, kv_empty_restored);
+            GGML_ASSERT(kv_empty_restored.seq_pos_max(0) == -1);
+            GGML_ASSERT(add_one(kv_empty_restored, 0, 0) == 0);
         }
     }
 
