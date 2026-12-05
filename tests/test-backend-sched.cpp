@@ -312,6 +312,44 @@ struct backend_consts {
 // - test of neighbor propagation logic? 3 nodes, with the middle one initially on CPU, moved to the other backend?
 
 
+static test_result test_inplace_placement(ggml_backend_t gpu, ggml_backend_t cpu, bool use_device_host_buft) {
+    const size_t n = 32;
+    const size_t graph_size = 16;
+    backend_consts inputs({ gpu, cpu }, n);
+    auto sched = create_test_scheduler({ gpu, cpu }, graph_size, use_device_host_buft);
+    ggml_context_ptr ctx(ggml_init({ ggml_graph_overhead_custom(graph_size, false) + graph_size * ggml_tensor_overhead(), nullptr, true }));
+    ggml_cgraph * graph = ggml_new_graph_custom(ctx.get(), graph_size, false);
+
+    ggml_tensor * base = ggml_add(ctx.get(), inputs.one[1], inputs.one[1]);
+    ggml_tensor * mask = ggml_add(ctx.get(), inputs.zero[0], inputs.one[0]);
+    ggml_tensor * sum  = ggml_add_inplace(ctx.get(), base, mask);
+    if (!backend_supports_op(gpu, mask)) {
+        return skip("device does not support ADD");
+    }
+    ggml_build_forward_expand(graph, sum);
+    ggml_backend_sched_set_tensor_backend(sched.get(), base, cpu);
+    ggml_backend_sched_set_tensor_backend(sched.get(), mask, gpu);
+    if (!ggml_backend_sched_alloc_graph(sched.get(), graph)) {
+        return fail("failed to allocate the graph");
+    }
+
+    ggml_backend_t backend = ggml_backend_sched_get_tensor_backend(sched.get(), sum);
+    if (!ggml_backend_supports_buft(backend, ggml_backend_buffer_get_type(sum->buffer))) {
+        return fail("%s cannot write the in-place result in %s", ggml_backend_name(backend), ggml_backend_buffer_name(sum->buffer));
+    }
+    if (ggml_backend_sched_graph_compute(sched.get(), graph) != GGML_STATUS_SUCCESS) {
+        return fail("failed to compute the graph");
+    }
+    float data[n];
+    ggml_backend_tensor_get(base, data, 0, sizeof(data));
+    for (float value : data) {
+        if (value != 3.0f) {
+            return fail("expected the in-place result 3, got %f", value);
+        }
+    }
+    return TEST_OK;
+}
+
 // stress test: a tensor is incremented and sent back and forth between the backends in a ping-pong pattern.
 // One pass pairs every backend a with every other backend b via nested loops.
 // The counter is brought to a, then bounced to b and back for every partner in turn.
@@ -1086,6 +1124,9 @@ int main(int argc, char ** argv) {
             }
 
             log_maybe("=== Backend: %s, CPU sched buft: %s ===\n\n", name_backend, use_device_host_buft ? "device_host" : "pageable");
+
+            case_begin("test_inplace_placement %-8s", name_backend);
+            case_end(test_inplace_placement(backend, cpu, use_device_host_buft));
 
             for (int32_t sleep_us : {50, 60, 70, 80,  400, 500, 600, 700, 1000, 10000}) {
                 for (int tensor_len : { 2, 2048, 4096, 8192, 1600}) {
