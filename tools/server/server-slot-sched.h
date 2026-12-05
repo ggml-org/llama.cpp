@@ -144,9 +144,4 @@ struct server_slot_sched {
     server_slot_plan select(const std::vector<server_slot_info> & slots, const server_task & task,
                             const std::vector<common_adapter_lora_info> & lora,
                             const server_prompt_cache * cache = nullptr) const;
-
-    // srv-sched (LLAMA_SRV_SLOT_BESTMATCH_QUEUE): the best prompt similarity this task has with a free slot,
-    // by the same rule as select() (LCP / prompt length, above slot_prompt_similarity); 0 if none qualifies.
-    // lcp_out: the LCP length of that match (0 if none)
-    float best_free_match(const std::vector<server_slot_info> & slots, const server_task & task, size_t & lcp_out) const;
 };

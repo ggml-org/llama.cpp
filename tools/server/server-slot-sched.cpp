@@ -547,25 +547,3 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
 
     return { ret->id, update_cache };
 }
-
-float server_slot_sched::best_free_match(const std::vector<server_slot_info> & slots, const server_task & task, size_t & lcp_out) const {
-    lcp_out = 0;
-    if (slot_prompt_similarity == 0.0f || task.tokens.size() == 0) {
-        return 0.0f;
-    }
-
-    float f_best = 0.0f;
-    for (const auto & slot : slots) {
-        if (slot.is_processing || slot.prompt->tokens.empty()) {
-            continue;
-        }
-        const size_t lcp = slot.prompt->tokens.get_common_prefix(task.tokens);
-        const float  f   = float(lcp) / task.tokens.size();
-        if (f > f_best && f > slot_prompt_similarity) {
-            f_best  = f;
-            lcp_out = lcp;
-        }
-    }
-
-    return f_best;
-}

@@ -1582,12 +1582,6 @@ private:
 
     server_slot_sched slot_sched;
 
-    // srv-sched (LLAMA_SRV_SLOT_BESTMATCH_QUEUE=1): completion tasks that need a slot and arrive in one queue
-    // drain are held here (main thread only; completion tasks are declined while yielding) and assigned at the start of
-    // update_slots() best prompt match first, see bm_flush()
-    std::vector<server_task> bm_pending;
-    bool bm_flushing = false;
-
     std::string model_name; // name of the loaded model, to be used by API
     std::set<std::string> model_aliases; // additional names for the model
     std::set<std::string> model_tags;    // informational tags
@@ -3581,13 +3575,6 @@ private:
 
                     const int id_task = task.id;
 
-                    // srv-sched: hold it until all tasks of this queue drain are known (bm_flush)
-                    if (bm_queue_mode() > 0 && !bm_flushing && task.id_slot == -1 && !task.is_parent() &&
-                        (task.type == SERVER_TASK_TYPE_COMPLETION || task.type == SERVER_TASK_TYPE_INFILL)) {
-                        bm_pending.push_back(std::move(task));
-                        break;
-                    }
-
                     const auto plan = slot_sched.select(get_slot_infos(), task, get_task_lora(task), prompt_cache.get());
 
                     server_slot * slot = plan.id_slot == -1 ? nullptr : get_slot_by_id(plan.id_slot);
@@ -3641,10 +3628,6 @@ private:
                 } break;
             case SERVER_TASK_TYPE_CANCEL:
                 {
-                    // srv-sched: a task still held for best-match assignment is dropped
-                    bm_pending.erase(std::remove_if(bm_pending.begin(), bm_pending.end(),
-                        [&](const server_task & t) { return t.id == task.id_target; }), bm_pending.end());
-
                     // release slot linked with the task id
                     for (auto & slot : slots) {
                         if (slot.task && slot.task->id == task.id_target) {
@@ -3969,55 +3952,6 @@ private:
         return true;
     }
 
-    // srv-sched (20 Nov 2026): LLAMA_SRV_SLOT_BESTMATCH_QUEUE=1 assigns the tasks that arrived in the same queue
-    // drain best prompt match first instead of in arrival order. Two requests sent at once to a server whose slot 0
-    // still holds the first one's prompt: arrival order decided whether it found its own cache (match 1.000) or the
-    // other one took that slot on the shared chat-template start (0.353), so the batch shapes and with them the texts
-    // differed from run to run. Off (unset / 0) = release behaviour.
-    static int bm_queue_mode() {
-        static const int v = [] { const char * e = getenv("LLAMA_SRV_SLOT_BESTMATCH_QUEUE"); return e ? atoi(e) : 0; }();
-        return v;
-    }
-
-    // order: the task with the highest similarity to any free slot first; ties (equal similarity, incl. 0 = no match
-    // above --slot-prompt-similarity) keep arrival order. Each chosen task then goes through the normal path
-    // (slot_sched.select, prompt cache, defer when no slot is free), which picks the same best slot for it.
-    void bm_flush() {
-        if (bm_pending.empty()) {
-            return;
-        }
-        bm_flushing = true;
-        while (!bm_pending.empty()) {
-            const auto infos = get_slot_infos();
-            bool any_free = false;
-            for (const auto & si : infos) {
-                any_free |= !si.is_processing;
-            }
-            size_t i_best = 0;
-            float  f_best = -1.0f;
-            size_t l_best = 0;
-            if (any_free && bm_pending.size() > 1) {
-                for (size_t i = 0; i < bm_pending.size(); ++i) {
-                    size_t lcp = 0;
-                    const float f = slot_sched.best_free_match(infos, bm_pending[i], lcp);
-                    if (f > f_best) { // strict: the earlier arrival wins a tie
-                        f_best = f;
-                        i_best = i;
-                        l_best = lcp;
-                    }
-                }
-                if (i_best != 0) {
-                    SRV_INF("best-match queue: task %d (sim %.3f, lcp %zu) ahead of %zu earlier arrival(s)\n",
-                            bm_pending[i_best].id, f_best, l_best, i_best);
-                }
-            }
-            server_task t = std::move(bm_pending[i_best]);
-            bm_pending.erase(bm_pending.begin() + i_best);
-            process_single_task(std::move(t), false);
-        }
-        bm_flushing = false;
-    }
-
     void iterate(std::vector<server_slot> & slots, std::function<void(server_slot &)> callback) {
         for (int pass = 0; pass < 2; ++pass) {
             for (auto & slot : slots) {
@@ -4166,9 +4100,6 @@ private:
             SRV_INF("avg t_sampl       = %f ms\n", (double) t_sampl / n_sampl / 1000.0);
         }
 #endif
-
-        // srv-sched: assign the tasks held in this queue drain (LLAMA_SRV_SLOT_BESTMATCH_QUEUE)
-        bm_flush();
 
         // check if all slots are idle
         // a realtime slot waiting for audio has no work, the next audio control task wakes the loop
