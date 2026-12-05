@@ -180,8 +180,7 @@ static double srv_stagger_mtp_early() {
     return v;
 }
 
-// LLAMA_SRV_SPEC_TAPE: 0 (unset) = checkpoint restore + replay as before, 1 = tape rebuild, 2 = self-check (both paths
-// for every rejection, the output follows the restore + replay path); LLAMA_SRV_SPEC_TAPE_ROWS = tape rows (default 256)
+// LLAMA_SRV_SPEC_TAPE: 0 (unset) = checkpoint restore + replay as before, 1 = tape rebuild; LLAMA_SRV_SPEC_TAPE_ROWS = tape rows (default 256)
 static int srv_spec_tape_mode() {
     static const int mode = [] { const char * e = getenv("LLAMA_SRV_SPEC_TAPE"); return e ? atoi(e) : 0; }();
     return mode;
@@ -590,15 +589,6 @@ struct server_slot {
     // LLAMA_SRV_SPEC_TAPE_DEVCKPT: its checkpoint is on the cards (in mode 1 the host checkpoint is stale)
     bool spec_tape_devsaved = false;
 
-    // LLAMA_SRV_SPEC_TAPE=2: what the tape path gave for the last rejection, compared at the replay that follows
-    struct {
-        bool                 active = false;
-        uint32_t             n_keep = 0;
-        std::vector<uint8_t> state;   // recurrent rows after batch row n_keep - 1 (tape rebuild)
-        std::vector<float>   logits;  // next-token logits of the tape path (one-token decode of the correction token)
-        llama_token          argmax = LLAMA_TOKEN_NULL;
-    } spec_tape_chk;
-
     // LLAMA_SAMPLE_PREFILTER=1: sampler row counters at the start of the generation phase (process-wide, so rows of
     // other slots generating at the same time are included)
     int64_t pf0[COMMON_SAMPLER_PF_COUNT] = {};
@@ -790,7 +780,6 @@ struct server_slot {
             spec_tape_armed = false;
         }
         spec_tape_devsaved   = false;
-        spec_tape_chk.active = false;
 
         last_nl_pos    = 0;
         generated      = {};
@@ -5120,8 +5109,8 @@ private:
                         }
                     }
 
-                    // the host checkpoint: always, except with a device checkpoint in mode 1 (mode 2 keeps both to compare)
-                    if (!slot.spec_tape_devsaved || srv_spec_tape_mode() == 2) {
+                    // the host checkpoint: always, except with a device checkpoint in mode 1
+                    if (!slot.spec_tape_devsaved) {
                         ckpt.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
                         slot.stg2_host_ckpt = true;
                     }
@@ -6261,57 +6250,6 @@ private:
                     }
                 } spec_tape_guard_ { slot };
 
-                // LLAMA_SRV_SPEC_TAPE=2: the replay after a checked rejection: compare its state after the accepted rows
-                // (rollback plane 1: one token before the end of the replay batch) and its next-token logits (last row)
-                // with what the tape path gave
-                if (slot.spec_is_replay && slot.spec_tape_chk.active) {
-                    auto & chk = slot.spec_tape_chk;
-                    chk.active = false;
-
-                    const llama_vocab * vocab_t = llama_model_get_vocab(llama_get_model(slot.ctx_tgt));
-                    const int32_t n_vocab = llama_vocab_n_tokens(vocab_t);
-
-                    std::vector<uint8_t> s_replay(chk.state.size());
-                    const bool have_state = !chk.state.empty() && slot.spec_draft.size() == chk.n_keep &&
-                        llama_spec_tape_read_state(slot.ctx_tgt, slot.id, 1, s_replay.data(), s_replay.size()) == s_replay.size();
-
-                    double s_max = 0.0;
-                    size_t s_ndiff = 0;
-                    if (have_state) {
-                        const size_t nf = s_replay.size()/sizeof(float);
-                        const float * a = (const float *) chk.state.data();
-                        const float * b = (const float *) s_replay.data();
-                        for (size_t i = 0; i < nf; ++i) {
-                            if (memcmp(&a[i], &b[i], sizeof(float)) != 0) {
-                                s_ndiff++;
-                                s_max = std::max(s_max, (double) std::fabs(a[i] - b[i]));
-                            }
-                        }
-                    }
-
-                    const float * lr = llama_get_logits_ith(slot.ctx_tgt, spec_i_batch.back());
-                    double l_max = 0.0;
-                    llama_token arg_replay = LLAMA_TOKEN_NULL;
-                    if (lr != nullptr && (int32_t) chk.logits.size() == n_vocab) {
-                        float best = -INFINITY;
-                        for (int32_t i = 0; i < n_vocab; ++i) {
-                            l_max = std::max(l_max, (double) std::fabs(lr[i] - chk.logits[i]));
-                            if (lr[i] > best) {
-                                best = lr[i];
-                                arg_replay = i;
-                            }
-                        }
-                    }
-                    if (arg_replay != chk.argmax) {
-                    }
-                    SLT_INF(slot, "tape-check B (k = %u): tape vs replay: state %s (%zu floats differ, max |diff| %g), "
-                            "next-token logits max |diff| %g, argmax tape %d replay %d%s\n",
-                            chk.n_keep - 1, have_state ? "compared" : "NOT compared", s_ndiff, s_max, l_max,
-                            (int) chk.argmax, (int) arg_replay, arg_replay == chk.argmax ? "" : " (DIFFERENT)");
-                    chk.state.clear();
-                    chk.logits.clear();
-                }
-
                 GGML_ASSERT(spec_i_batch.size() == n_draft + 1);
                 GGML_ASSERT(slot.spec_draft_q.empty() || (slot.spec_draft_q.size() == slot.spec_draft.size()));
                 const auto & synth_probs = common_speculative_get_synth_probs(spec.get());
@@ -6382,13 +6320,12 @@ private:
                     // tokens, k = accepted.size() - 1) are kept. Their attention cells stay as the verify batch wrote
                     // them; the recurrent state is restored from the checkpoint and rebuilt over the same rows from the
                     // tape, which gives the verify graph's own state after row k. The normal path below then emits the
-                    // accepted tokens and removes the cells of rows k+1..n. Mode 2 runs both paths and keeps the replay
+                    // accepted tokens and removes the cells of rows k+1..n.
                     bool tape_done = false;
                     if (!rolled_back && slot.spec_tape_armed && !slot.spec_is_replay) {
 
                         const int      mode   = srv_spec_tape_mode();
                         const uint32_t n_keep = (uint32_t) accepted.size();
-                        const llama_pos pos_tk = slot.prompt.tokens.pos_next() - (llama_pos) n_rollback; // = pos0 + n_keep
 
                         if (mode == 1) {
                             if (!slot.spec_tape_devsaved) {
@@ -6417,91 +6354,6 @@ private:
                                     slot.spec_tape_devsaved = false;
                                 }
                             }
-                        } else if (mode == 2) {
-                            const size_t n_state = llama_spec_tape_read_state(slot.ctx_tgt, slot.id, 0, nullptr, 0);
-                            std::vector<uint8_t> s_verify(n_state);
-                            std::vector<uint8_t> s_rebuilt(n_state);
-
-                            int32_t rc = -7;
-                            const bool have_verify = n_state > 0 &&
-                                llama_spec_tape_read_state(slot.ctx_tgt, slot.id, 0, s_verify.data(), n_state) == n_state;
-
-                            // C: the device checkpoint copied back must equal the host checkpoint loaded, bit for bit
-                            if (have_verify && slot.spec_tape_devsaved) {
-                                std::vector<uint8_t> s_dev(n_state);
-                                std::vector<uint8_t> s_host(n_state);
-                                const int32_t rr = llama_spec_tape_restore(slot.ctx_tgt, slot.id);
-                                const bool ok_dev = rr == 0 && llama_spec_tape_read_state(slot.ctx_tgt, slot.id, 0, s_dev.data(), n_state) == n_state;
-                                GGML_ASSERT(slot.spec_ckpt.load_tgt(slot.ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
-                                const bool ok_host = llama_spec_tape_read_state(slot.ctx_tgt, slot.id, 0, s_host.data(), n_state) == n_state;
-                                const bool same = ok_dev && ok_host && memcmp(s_dev.data(), s_host.data(), n_state) == 0;
-                                if (!same) {
-                                }
-                                SLT_INF(slot, "tape-check C: device checkpoint restore vs host checkpoint load: %s (restore %d)\n",
-                                        same ? "bitwise identical" : "DIFFERENT", (int) rr);
-                            }
-
-                            if (have_verify) {
-                                // A: the rebuild over every row of the batch must give the verify graph's final state, bit for bit
-                                GGML_ASSERT(slot.spec_ckpt.load_tgt(slot.ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
-                                rc = llama_spec_tape_rebuild(slot.ctx_tgt, slot.id, (int32_t) n_draft + 1, true);
-                            }
-                            if (rc == 0 && llama_spec_tape_read_state(slot.ctx_tgt, slot.id, 0, s_rebuilt.data(), n_state) == n_state) {
-                                size_t n_diff = 0;
-                                double d_max  = 0.0;
-                                const float * a = (const float *) s_verify.data();
-                                const float * b = (const float *) s_rebuilt.data();
-                                for (size_t i = 0; i < n_state/sizeof(float); ++i) {
-                                    if (memcmp(&a[i], &b[i], sizeof(float)) != 0) {
-                                        n_diff++;
-                                        d_max = std::max(d_max, (double) std::fabs(a[i] - b[i]));
-                                    }
-                                }
-                                if (n_diff > 0) {
-                                }
-                                SLT_INF(slot, "tape-check A: rebuild over all %zu rows vs the verify graph's state: %s (%zu of %zu floats differ, max |diff| %g)\n",
-                                        n_draft + 1, n_diff == 0 ? "bitwise identical" : "DIFFERENT", n_diff, n_state/sizeof(float), d_max);
-
-                                // B: the real rebuild after row k, then the tape path's next-token logits: the correction
-                                // token decoded alone on the rebuilt state and the attention cells of rows 0..k
-                                GGML_ASSERT(slot.spec_ckpt.load_tgt(slot.ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
-                                rc = llama_spec_tape_rebuild(slot.ctx_tgt, slot.id, (int32_t) n_keep, false);
-                                // the check decode replaces the context's logits: not while another slot of this batch
-                                // still has to read its own
-                                bool other_pending = false;
-                                for (const auto & other : slots) {
-                                    other_pending = other_pending || (other.id != slot.id && !other.spec_i_batch.empty());
-                                }
-                                if (rc == 0 && other_pending) {
-                                    SLT_INF(slot, "%s", "tape-check B skipped: another slot of this batch has not sampled yet\n");
-                                } else if (rc == 0) {
-                                    auto & chk = slot.spec_tape_chk;
-                                    chk.state.resize(n_state);
-                                    const bool st_ok = llama_spec_tape_read_state(slot.ctx_tgt, slot.id, 0, chk.state.data(), n_state) == n_state;
-
-                                    llama_memory_seq_rm(llama_get_memory(slot.ctx_tgt), slot.id, pos_tk, -1);
-
-                                    common_batch one(slot.ctx_tgt);
-                                    one.add(accepted.back(), pos_tk, slot.id, true);
-                                    const int32_t ret = llama_process(slot.ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, one.get());
-                                    const float * lt = ret == 0 ? llama_get_logits_ith(slot.ctx_tgt, 0) : nullptr;
-
-                                    const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(slot.ctx_tgt)));
-                                    if (st_ok && lt != nullptr) {
-                                        chk.logits.assign(lt, lt + n_vocab);
-                                        chk.argmax = (llama_token) (std::max_element(chk.logits.begin(), chk.logits.end()) - chk.logits.begin());
-                                        chk.n_keep = n_keep;
-                                        chk.active = true;
-                                    } else {
-                                        chk.state.clear();
-                                        SLT_WRN(slot, "tape-check B not run (state read %d, decode %d)\n", (int) st_ok, (int) ret);
-                                    }
-                                }
-                            }
-                            if (rc != 0) {
-                            }
-                            // the output follows the restore + replay path below (it loads the checkpoint again and
-                            // removes every cell of the batch, the check token's included)
                         }
                     }
 
