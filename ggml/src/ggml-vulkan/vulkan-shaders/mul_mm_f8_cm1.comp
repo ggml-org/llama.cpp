@@ -1,0 +1,106 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_float_e4m3 : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+
+layout(local_size_x = 128) in;
+
+layout(binding = 0) readonly buffer A { uvec4 data_a[]; };
+layout(binding = 1) readonly buffer B { uvec4 data_b[]; };
+layout(binding = 2) writeonly buffer D { float data_d[]; };
+layout(binding = 3) readonly buffer AScales { float data_a_scale[]; };
+
+layout(push_constant) uniform parameter {
+    uint M;
+    uint N;
+    uint K;
+    uint stride_a;
+    uint stride_b;
+    uint stride_d;
+} p;
+
+const uint BM = 64;
+const uint BN = 64;
+const uint BK = 64;
+const uint TILE = 16;
+const uint LDS_STRIDE = BK / 16 + 1;
+const uint LOADS = BM * (BK / 16) / 128;
+
+shared uvec4 buf_a[BM * LDS_STRIDE];
+shared uvec4 buf_b[BN * LDS_STRIDE];
+shared float buf_d[BM * BN];
+
+void prefetch_tile(uint m_base, uint n_base, uint k_base, out uvec4 a[LOADS], out uvec4 b[LOADS]) {
+    [[unroll]] for (uint i = 0; i < LOADS; ++i) {
+        const uint idx = gl_LocalInvocationIndex + i * 128;
+        const uint row = idx / (BK / 16);
+        const uint k = k_base + (idx % (BK / 16)) * 16;
+        a[i] = m_base + row < p.M && k < p.K ? data_a[((m_base + row) * p.stride_a + k) / 16] : uvec4(0);
+        b[i] = n_base + row < p.N && k < p.K ? data_b[((n_base + row) * p.stride_b + k) / 16] : uvec4(0);
+    }
+}
+
+void main() {
+    const uint m_base = gl_WorkGroupID.x * BM;
+    const uint n_base = gl_WorkGroupID.y * BN;
+    const uint m_warp = (gl_SubgroupID % 2) * 32;
+    const uint n_warp = (gl_SubgroupID / 2) * 32;
+
+    coopmat<float, gl_ScopeSubgroup, TILE, TILE, gl_MatrixUseAccumulator> sums[2][2];
+    [[unroll]] for (uint m = 0; m < 2; ++m) {
+        [[unroll]] for (uint n = 0; n < 2; ++n) {
+            sums[m][n] = coopmat<float, gl_ScopeSubgroup, TILE, TILE, gl_MatrixUseAccumulator>(0.0);
+        }
+    }
+
+    uvec4 pre_a[LOADS], pre_b[LOADS];
+    prefetch_tile(m_base, n_base, 0, pre_a, pre_b);
+    for (uint block = 0; block < p.K; block += BK) {
+        [[unroll]] for (uint i = 0; i < LOADS; ++i) {
+            const uint idx = gl_LocalInvocationIndex + i * 128;
+            const uint dst = (idx / (BK / 16)) * LDS_STRIDE + idx % (BK / 16);
+            buf_a[dst] = pre_a[i];
+            buf_b[dst] = pre_b[i];
+        }
+        barrier();
+
+        if (block + BK < p.K) {
+            prefetch_tile(m_base, n_base, block + BK, pre_a, pre_b);
+        }
+
+        [[unroll]] for (uint k = 0; k < BK / TILE; ++k) {
+            coopmat<floate4m3_t, gl_ScopeSubgroup, TILE, TILE, gl_MatrixUseA> a[2];
+            coopmat<floate4m3_t, gl_ScopeSubgroup, TILE, TILE, gl_MatrixUseB> b[2];
+            [[unroll]] for (uint i = 0; i < 2; ++i) {
+                coopMatLoad(a[i], buf_a, (m_warp + i * TILE) * LDS_STRIDE + k, LDS_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(b[i], buf_b, (n_warp + i * TILE) * LDS_STRIDE + k, LDS_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+            }
+            [[unroll]] for (uint m = 0; m < 2; ++m) {
+                [[unroll]] for (uint n = 0; n < 2; ++n) {
+                    sums[m][n] = coopMatMulAdd(a[m], b[n], sums[m][n]);
+                }
+            }
+        }
+        barrier();
+    }
+
+    [[unroll]] for (uint m = 0; m < 2; ++m) {
+        [[unroll]] for (uint n = 0; n < 2; ++n) {
+            coopMatStore(sums[m][n], buf_d, (n_warp + n * TILE) * BM + m_warp + m * TILE, BM, gl_CooperativeMatrixLayoutColumnMajor);
+        }
+    }
+    barrier();
+
+    const uint scale_stride = data_a_scale.length() == 1 ? 0 : 1;
+    for (uint i = gl_LocalInvocationIndex; i < BM * BN; i += 128) {
+        const uint m = m_base + i % BM;
+        const uint n = n_base + i / BM;
+        if (m < p.M && n < p.N) {
+            const float scale_b = uintBitsToFloat(data_b[(n * p.stride_b + p.K) / 16].x);
+            data_d[n * p.stride_d + m] = buf_d[i] * scale_b * data_a_scale[m * scale_stride];
+        }
+    }
+}
