@@ -45,6 +45,18 @@ struct vk_mat_mat_stream_k_fixup_push_constants {
 
 static_assert(sizeof(vk_mat_mat_push_constants) <= 128);
 
+struct vk_op_mul_mat_scale_push_constants {
+    uint32_t ne0; uint32_t ne1; uint32_t ne2; uint32_t ne3;
+    uint32_t sne0; uint32_t sne1; uint32_t sne2; uint32_t sne3;
+    uint32_t snb0; uint32_t snb1; uint32_t snb2; uint32_t snb3;
+    uint32_t per_expert;
+    uint32_t has_ids;
+    uint32_t ids_s0; uint32_t ids_s1; uint32_t ids_offset;
+    uint32_t ne_012mp; uint32_t ne_012L;
+    uint32_t ne_01mp;  uint32_t ne_01L;
+    uint32_t ne_0mp;   uint32_t ne_0L;
+};
+
 struct vk_mat_vec_push_constants {
     uint32_t ncols;
     uint32_t stride_a;
@@ -120,7 +132,7 @@ struct vk_flash_attn_push_constants {
     uint32_t ne3;
 
     uint32_t neq2;
-    uint32_t neq3;
+    uint32_t n_kv_cache;
     uint32_t nek2;
     uint32_t nek3;
     uint32_t nev2;
@@ -531,6 +543,7 @@ struct vk_op_topk_moe_push_constants {
     uint32_t n_expert_used;
     float clamp_min;
     float clamp_max;
+    float norm_bias;
     uint32_t gating_func;
     uint32_t has_bias;
     uint32_t with_norm;
@@ -541,6 +554,7 @@ struct vk_op_topk_moe_push_constants {
 struct vk_op_add_id_push_constants {
     uint32_t ne0;
     uint32_t ne1;
+    uint32_t ne2;
     uint32_t s01;
     uint32_t s02;
     uint32_t s11;
@@ -601,7 +615,14 @@ struct vk_op_soft_max_push_constants {
     uint32_t n_head_log2;
     uint32_t nrows_x;
     uint32_t has_sinks;
+    uint32_t ne0_1mp, ne0_1L;
+    uint32_t ne0_12mp, ne0_12L;
 };
+
+template <> inline void init_pushconst_fastdiv(vk_op_soft_max_push_constants &p) {
+    init_fastdiv_values(p.ne01*p.ne02, p.ne0_12mp, p.ne0_12L);
+    init_fastdiv_values(p.ne01,        p.ne0_1mp,  p.ne0_1L);
+}
 
 struct vk_op_argsort_push_constants {
     uint32_t ncols;
@@ -804,6 +825,7 @@ struct vk_op_ssm_scan_push_constants {
     uint32_t nb02, nb03, nb12, nb13;
     uint32_t nb21, nb22, nb31;
     uint32_t nb42, nb43, nb52, nb53;
+    uint32_t off0, off1, off2, off3, off4, off5, off6; // bytes from each source's binding to its data
     uint32_t s_off;
     uint32_t n_head, d_head, n_group, n_tok;
     uint32_t n_seq, K;
@@ -1254,4 +1276,3 @@ static vk_op_binary_push_constants ggml_vk_rms_norm_push_constants(
         eps, 0.0f, (int32_t)num_partials,
     };
 }
-

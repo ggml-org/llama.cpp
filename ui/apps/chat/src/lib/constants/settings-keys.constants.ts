@@ -29,7 +29,6 @@ export const SETTINGS_KEYS = {
 	DYNATEMP_EXPONENT: 'dynatemp_exponent',
 	DYNATEMP_RANGE: 'dynatemp_range',
 	ENABLE_CONTINUE_GENERATION: 'enableContinueGeneration',
-	ENABLE_DISCOVER_MODELS: 'enableDiscoverModels',
 	ENABLE_MCP: 'enableMcp',
 	EXCLUDE_REASONING_FROM_CONTEXT: 'excludeReasoningFromContext',
 	FREQUENCY_PENALTY: 'frequency_penalty',
@@ -70,6 +69,7 @@ export const SETTINGS_KEYS = {
 	SHOW_MODELS_MANAGER: 'showModelsManager',
 	SHOW_RAW_MODEL_NAMES: 'showRawModelNames',
 	SHOW_RAW_OUTPUT_SWITCH: 'showRawOutputSwitch',
+	SHOW_SIDEBAR_ROW_DETAILS: 'showSidebarRowDetails',
 	SHOW_SYSTEM_MESSAGE: 'showSystemMessage',
 	SHOW_THOUGHT_IN_PROGRESS: 'showThoughtInProgress',
 	SHOW_TOOL_CALL_IN_PROGRESS: 'showToolCallInProgress',
@@ -93,7 +93,6 @@ export const SETTINGS_KEYS = {
 	// Voice
 	VOICE_AUTO_GAIN: 'voiceAutoGain',
 	VOICE_BOOST: 'voiceBoost',
-	VOICE_COLLAPSE_TRANSCRIPTS: 'voiceCollapseTranscripts',
 	VOICE_ECHO_CANCELLATION: 'voiceEchoCancellation',
 	VOICE_INPUT_MODE: 'voiceInputMode',
 	VOICE_MICROPHONE: 'voiceMicrophone',

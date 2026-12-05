@@ -1,9 +1,10 @@
 # test-fusion baseline for device MTL
 # arch              ,moe ,mode    ,label                       ,  count
 afmoe               ,1   ,any     ,MUL+ADD                     ,      2
-afmoe               ,1   ,any     ,RMS_NORM+MUL                ,     10
-afmoe               ,1   ,any     ,RMS_NORM+MUL+ADD            ,      3
+afmoe               ,1   ,any     ,RMS_NORM+MUL                ,      9
+afmoe               ,1   ,any     ,RMS_NORM+MUL+ADD            ,      4
 afmoe               ,1   ,any     ,UNARY+ADD+ARGSORT+GET_ROWS  ,      1
+apertus             ,0   ,any     ,RMS_NORM+MUL                ,      9
 arcee               ,0   ,any     ,RMS_NORM+MUL                ,      5
 arctic              ,1   ,any     ,MUL+ADD                     ,      4
 arctic              ,1   ,any     ,RMS_NORM+MUL                ,      7
@@ -79,6 +80,10 @@ dots3note           ,1   ,any     ,NORM+MUL+ADD                ,      1
 dots3note           ,1   ,any     ,RMS_NORM+MUL                ,     11
 dots3note           ,1   ,any     ,UNARY+ADD+ARGSORT+GET_ROWS  ,      1
 dream               ,0   ,any     ,RMS_NORM+MUL                ,      5
+ergo                ,1   ,any     ,MUL+ADD                     ,      2
+ergo                ,1   ,any     ,RMS_NORM+MUL                ,      9
+ergo                ,1   ,any     ,RMS_NORM+MUL+ADD            ,      5
+ergo                ,1   ,any     ,UNARY+ADD+ARGSORT+GET_ROWS+SUM_ROWS+CLAMP+DIV+SCALE,      1
 ernie4_5-moe        ,1   ,any     ,ADD+ADD                     ,      1
 ernie4_5-moe        ,1   ,any     ,MUL+ADD                     ,      2
 ernie4_5-moe        ,1   ,any     ,RMS_NORM+MUL                ,      5
@@ -241,6 +246,10 @@ minicpm             ,1   ,any     ,MUL+ADD                     ,      4
 minicpm             ,1   ,any     ,RMS_NORM+MUL                ,      5
 minicpm             ,1   ,any     ,SOFT_MAX+ARGSORT+GET_ROWS+SUM_ROWS+CLAMP+DIV,      2
 minicpm3            ,0   ,any     ,RMS_NORM+MUL                ,      9
+minicpm5_moe        ,1   ,any     ,ADD+ADD                     ,      1
+minicpm5_moe        ,1   ,any     ,MUL+ADD                     ,      2
+minicpm5_moe        ,1   ,any     ,RMS_NORM+MUL                ,      5
+minicpm5_moe        ,1   ,any     ,UNARY+ADD+ARGSORT+GET_ROWS+SUM_ROWS+CLAMP+DIV+SCALE,      1
 minimax-01          ,1   ,any     ,MUL+ADD                     ,      4
 minimax-01          ,1   ,any     ,RMS_NORM+MUL                ,      6
 minimax-01          ,1   ,any     ,SOFT_MAX+ARGSORT+GET_ROWS+SUM_ROWS+CLAMP+DIV,      2
