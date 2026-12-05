@@ -352,12 +352,12 @@ class MetricsTests(unittest.TestCase):
         write_records(self.base, 'a.opt.yaml', {'stub': base, 'real': base, 'unknown': base})
         write_records(self.pr, 'a.opt.yaml', {'stub': pr, 'real': pr, 'unknown': pr})
         sizes = self.root / 'sizes.tsv'
-        sizes.write_text('stub\t128\nreal\t128\nreal\t512\n')
+        sizes.write_text('stub\t84\nreal\t64\nreal\t96\n')
         tsv = self.root / 'diff.tsv'
         code, output = self.compare(baseline_sizes=metrics.load_code_sizes(sizes), dump=tsv)
         self.assertEqual(code, 1)
         self.assertIn('Kernels compared: 2', output)
-        self.assertIn('Skipped 1 baseline kernels smaller than 512 bytes', output)
+        self.assertIn('Skipped 1 baseline kernels smaller than 96 bytes', output)
         self.assertNotIn('stub -', output)
         self.assertIn('real - VGPRs Spill: 0 -> 1 (REGRESSION)', output)
         self.assertIn('unknown - SGPRs Spill: 0 -> 1 (REGRESSION)', output)
@@ -367,12 +367,12 @@ class MetricsTests(unittest.TestCase):
     def test_small_baseline_still_checks_absolute_vgpr_limit(self):
         write_records(self.base, 'a.opt.yaml', {'stub': {'Occupancy': 10, 'NumVGPR': 4, 'VGPRSpill': 0}})
         write_records(self.pr, 'a.opt.yaml', {'stub': {'Occupancy': 4, 'NumVGPR': 256, 'VGPRSpill': 1}})
-        code, output = self.compare(baseline_sizes={'stub': 128})
+        code, output = self.compare(baseline_sizes={'stub': 84})
         self.assertEqual(code, 1)
         self.assertIn('Total VGPRs: 257 (256 + 1)', output)
         self.assertNotIn('VGPRs Spill: 0 -> 1', output)
         write_records(self.pr, 'a.opt.yaml', {'stub': {'Occupancy': 4, 'NumVGPR': 96, 'VGPRSpill': 1}})
-        code, output = self.compare(baseline_sizes={'stub': 128})
+        code, output = self.compare(baseline_sizes={'stub': 84})
         self.assertEqual(code, 0)
         self.assertIn('No regressions found', output)
 

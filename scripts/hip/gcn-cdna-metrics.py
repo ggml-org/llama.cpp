@@ -14,7 +14,9 @@ from typing import cast
 
 import yaml
 
-MIN_BASELINE_CODE_SIZE = 512  # bytes
+# Heuristic to skip NO_DEVICE_CODE stubs in relative comparisons.
+# Very small functional kernels may also be excluded.
+MIN_BASELINE_CODE_SIZE = 96  # bytes
 
 METRICS = ('occupancy', 'vgpr_spill', 'sgpr_spill')
 REPORT_METRICS = METRICS + ('vgpr_total',)
