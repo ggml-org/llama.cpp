@@ -933,8 +933,7 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
         GGML_ASSERT(src_ss[4].axis == GGML_BACKEND_SPLIT_AXIS_1); // B  [d_state, n_group, n_seq_tokens, n_seqs]
         GGML_ASSERT(src_ss[5].axis == GGML_BACKEND_SPLIT_AXIS_1); // C  [d_state, n_group, n_seq_tokens, n_seqs]
         GGML_ASSERT(src_ss[6].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
-        // the 1-D result is y and then the states, both are rows of head_dim*n_head values,
-        // so each device has the same fraction of every row
+        // the 1-D result is y followed by the states, the size of both is proportional to the number of heads
         const int64_t row = tensor->src[1]->ne[0] * tensor->src[1]->ne[1];
         GGML_ASSERT(ggml_nelements(tensor) % row == 0);
         return {GGML_BACKEND_SPLIT_AXIS_0, {0}, {uint32_t(ggml_nelements(tensor) / row)}, 1};
