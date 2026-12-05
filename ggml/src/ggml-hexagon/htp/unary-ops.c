@@ -1941,6 +1941,242 @@ static const unary_rms_norm_mul_add_compute_fn_t rms_norm_mul_add_rows_table[2][
     },
 };
 
+static __attribute__((noinline)) void hvx_swiglu_f16_inplace_vec(HVX_Vector * restrict vdst,
+                                                                 const HVX_Vector * restrict vz,
+                                                                 uint32_t nvec) {
+    _Pragma("clang loop pipeline(disable) unroll(disable)")
+    for (uint32_t i = 0; i + 1 < nvec; i += 2) {
+        HVX_Vector     x0   = vz[i + 0];
+        HVX_Vector     x1   = vz[i + 1];
+        HVX_VectorPair sigp = hvx_vec_fast_sigmoid_f16_pair(x0, x1);
+        vdst[i + 0]         = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_Vqf16Vhf(Q6_Vqf16_vmpy_VhfVhf(x0, Q6_V_lo_W(sigp)), vdst[i + 0]));
+        vdst[i + 1]         = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_Vqf16Vhf(Q6_Vqf16_vmpy_VhfVhf(x1, Q6_V_hi_W(sigp)), vdst[i + 1]));
+    }
+}
+
+static __attribute__((noinline)) void hvx_swiglu_f16_inplace_tail(HVX_Vector * restrict vdst,
+                                                                  const HVX_Vector * restrict vz,
+                                                                  uint32_t nloe) {
+    HVX_Vector x   = vz[0];
+    HVX_Vector sig = hvx_vec_fast_sigmoid_f16(x);
+    HVX_Vector res = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_Vqf16Vhf(Q6_Vqf16_vmpy_VhfVhf(x, sig), vdst[0]));
+    hvx_vec_store_a((void *) vdst, nloe * sizeof(_Float16), res);
+}
+
+static __attribute__((noinline)) void hvx_sigglu_f16_inplace_vec(HVX_Vector * restrict vdst,
+                                                                 const HVX_Vector * restrict vz,
+                                                                 uint32_t nvec) {
+    _Pragma("clang loop pipeline(disable) unroll(disable)")
+    for (uint32_t i = 0; i + 1 < nvec; i += 2) {
+        HVX_VectorPair sigp = hvx_vec_fast_sigmoid_f16_pair(vz[i + 0], vz[i + 1]);
+        vdst[i + 0]         = hvx_vec_mul_f16_f16(Q6_V_lo_W(sigp), vdst[i + 0]);
+        vdst[i + 1]         = hvx_vec_mul_f16_f16(Q6_V_hi_W(sigp), vdst[i + 1]);
+    }
+}
+
+static __attribute__((noinline)) void hvx_sigglu_f16_inplace_tail(HVX_Vector * restrict vdst,
+                                                                  const HVX_Vector * restrict vz,
+                                                                  uint32_t nloe) {
+    HVX_Vector sig = hvx_vec_fast_sigmoid_f16(vz[0]);
+    HVX_Vector res = hvx_vec_mul_f16_f16(sig, vdst[0]);
+    hvx_vec_store_a((void *) vdst, nloe * sizeof(_Float16), res);
+}
+
+static inline void hvx_glu_f16_inplace_aa(uint8_t * restrict dst, const uint8_t * restrict z, uint32_t n, bool is_silu) {
+    HVX_Vector * restrict       vdst = (HVX_Vector *) dst;
+    const HVX_Vector * restrict vz   = (const HVX_Vector *) z;
+
+    const uint32_t epv  = 128 / sizeof(_Float16);
+    const uint32_t nvec = n / epv;
+    const uint32_t nloe = n % epv;
+    uint32_t       i    = 0;
+
+    if (nvec >= 2) {
+        const uint32_t nvec2 = nvec & ~1u;
+        if (is_silu) {
+            hvx_swiglu_f16_inplace_vec(vdst, vz, nvec2);
+        } else {
+            hvx_sigglu_f16_inplace_vec(vdst, vz, nvec2);
+        }
+        i = nvec2;
+    }
+    if (i < nvec) {
+        if (is_silu) {
+            hvx_swiglu_f16_inplace_tail(vdst + i, vz + i, epv);
+        } else {
+            hvx_sigglu_f16_inplace_tail(vdst + i, vz + i, epv);
+        }
+    }
+    if (nloe) {
+        if (is_silu) {
+            hvx_swiglu_f16_inplace_tail(vdst + nvec, vz + nvec, nloe);
+        } else {
+            hvx_sigglu_f16_inplace_tail(vdst + nvec, vz + nvec, nloe);
+        }
+    }
+}
+
+static __attribute__((noinline)) void hvx_glu_f32_inplace_row(uint8_t * restrict dst, const uint8_t * restrict z, uint32_t n, bool is_silu) {
+    HVX_Vector * restrict       vdst      = (HVX_Vector *) dst;
+    const HVX_Vector * restrict vz        = (const HVX_Vector *) z;
+    const HVX_Vector            v_one     = hvx_vec_splat_f32(1.0f);
+    const HVX_Vector            v_max_exp = hvx_vec_splat_f32(87.0f);
+    const HVX_Vector            v_min_exp = hvx_vec_splat_f32(-87.0f);
+    const uint32_t              nvec      = n / 32;
+    const uint32_t              nloe      = n % 32;
+
+    _Pragma("clang loop unroll(disable)")
+    for (uint32_t i = 0; i < nvec; i++) {
+        HVX_Vector zv  = vz[i];
+        HVX_Vector act = hvx_vec_fast_sigmoid_f32_guard(zv, v_one, v_max_exp, v_min_exp);
+        if (is_silu) {
+            act = hvx_vec_mul_f32_f32(zv, act);
+        }
+        vdst[i] = hvx_vec_mul_f32_f32(act, vdst[i]);
+    }
+    if (nloe) {
+        HVX_Vector zv  = vz[nvec];
+        HVX_Vector act = hvx_vec_fast_sigmoid_f32_guard(zv, v_one, v_max_exp, v_min_exp);
+        if (is_silu) {
+            act = hvx_vec_mul_f32_f32(zv, act);
+        }
+        HVX_Vector res = hvx_vec_mul_f32_f32(act, vdst[nvec]);
+        hvx_vec_store_a((void *) (vdst + nvec), nloe * sizeof(float), res);
+    }
+}
+
+static __attribute__((noinline)) void hvx_glu_f16z_f32d_inplace_row(uint8_t * restrict dst, const uint8_t * restrict z, uint32_t n, bool is_silu) {
+    HVX_Vector * restrict       vdst      = (HVX_Vector *) dst;
+    const HVX_Vector * restrict vz        = (const HVX_Vector *) z;
+    const HVX_Vector            v_one     = hvx_vec_splat_f32(1.0f);
+    const HVX_Vector            v_max_exp = hvx_vec_splat_f32(87.0f);
+    const HVX_Vector            v_min_exp = hvx_vec_splat_f32(-87.0f);
+    const uint32_t              nvec      = n / 64;
+    const uint32_t              rem       = n % 64;
+
+    _Pragma("clang loop unroll(disable)")
+    for (uint32_t i = 0; i < nvec; i++) {
+        HVX_VectorPair zp = hvx_vec_f16_to_f32(vz[i]);
+        HVX_Vector     z0 = Q6_V_lo_W(zp);
+        HVX_Vector     z1 = Q6_V_hi_W(zp);
+        HVX_Vector     a0 = hvx_vec_fast_sigmoid_f32_guard(z0, v_one, v_max_exp, v_min_exp);
+        HVX_Vector     a1 = hvx_vec_fast_sigmoid_f32_guard(z1, v_one, v_max_exp, v_min_exp);
+        if (is_silu) {
+            a0 = hvx_vec_mul_f32_f32(z0, a0);
+            a1 = hvx_vec_mul_f32_f32(z1, a1);
+        }
+        vdst[2 * i + 0] = hvx_vec_mul_f32_f32(a0, vdst[2 * i + 0]);
+        vdst[2 * i + 1] = hvx_vec_mul_f32_f32(a1, vdst[2 * i + 1]);
+    }
+    if (rem) {
+        HVX_VectorPair zp = hvx_vec_f16_to_f32(vz[nvec]);
+        HVX_Vector     z0 = Q6_V_lo_W(zp);
+        HVX_Vector     a0 = hvx_vec_fast_sigmoid_f32_guard(z0, v_one, v_max_exp, v_min_exp);
+        if (is_silu) {
+            a0 = hvx_vec_mul_f32_f32(z0, a0);
+        }
+        HVX_Vector r0 = hvx_vec_mul_f32_f32(a0, vdst[2 * nvec + 0]);
+        hvx_vec_store_a((void *) (vdst + 2 * nvec + 0), MIN(rem, 32u) * sizeof(float), r0);
+        if (rem > 32u) {
+            HVX_Vector z1 = Q6_V_hi_W(zp);
+            HVX_Vector a1 = hvx_vec_fast_sigmoid_f32_guard(z1, v_one, v_max_exp, v_min_exp);
+            if (is_silu) {
+                a1 = hvx_vec_mul_f32_f32(z1, a1);
+            }
+            HVX_Vector r1 = hvx_vec_mul_f32_f32(a1, vdst[2 * nvec + 1]);
+            hvx_vec_store_a((void *) (vdst + 2 * nvec + 1), (rem - 32u) * sizeof(float), r1);
+        }
+    }
+}
+
+static __attribute__((noinline)) void hvx_glu_f32z_f16d_inplace_row(uint8_t * restrict dst, const uint8_t * restrict z, uint32_t n, bool is_silu) {
+    HVX_Vector * restrict       vdst      = (HVX_Vector *) dst;
+    const HVX_Vector * restrict vz        = (const HVX_Vector *) z;
+    const HVX_Vector            v_one     = hvx_vec_splat_f32(1.0f);
+    const HVX_Vector            v_max_exp = hvx_vec_splat_f32(87.0f);
+    const HVX_Vector            v_min_exp = hvx_vec_splat_f32(-87.0f);
+    const uint32_t              nvec      = n / 64;
+    const uint32_t              rem       = n % 64;
+
+    _Pragma("clang loop unroll(disable)")
+    for (uint32_t i = 0; i < nvec; i++) {
+        HVX_Vector z0 = vz[2 * i + 0];
+        HVX_Vector z1 = vz[2 * i + 1];
+        HVX_Vector a0 = hvx_vec_fast_sigmoid_f32_guard(z0, v_one, v_max_exp, v_min_exp);
+        HVX_Vector a1 = hvx_vec_fast_sigmoid_f32_guard(z1, v_one, v_max_exp, v_min_exp);
+        if (is_silu) {
+            a0 = hvx_vec_mul_f32_f32(z0, a0);
+            a1 = hvx_vec_mul_f32_f32(z1, a1);
+        }
+        vdst[i] = hvx_vec_mul_f16_f16(hvx_vec_f32_to_f16_clamped(a0, a1), vdst[i]);
+    }
+    if (rem) {
+        HVX_Vector z0 = vz[2 * nvec + 0];
+        HVX_Vector z1 = (rem > 32u) ? vz[2 * nvec + 1] : Q6_V_vzero();
+        HVX_Vector a0 = hvx_vec_fast_sigmoid_f32_guard(z0, v_one, v_max_exp, v_min_exp);
+        HVX_Vector a1 = hvx_vec_fast_sigmoid_f32_guard(z1, v_one, v_max_exp, v_min_exp);
+        if (is_silu) {
+            a0 = hvx_vec_mul_f32_f32(z0, a0);
+            a1 = hvx_vec_mul_f32_f32(z1, a1);
+        }
+        HVX_Vector res = hvx_vec_mul_f16_f16(hvx_vec_f32_to_f16_clamped(a0, a1), vdst[nvec]);
+        hvx_vec_store_a((void *) (vdst + nvec), rem * sizeof(_Float16), res);
+    }
+}
+
+static void rms_norm_mul_glu_rows(const void * restrict src,
+                                  const void * restrict mul,
+                                  const void * restrict z,
+                                  void * restrict dst,
+                                  const uint32_t num_rows,
+                                  const uint32_t src1_row_start,
+                                  const struct htp_unary_context * uctx) {
+    const uint32_t nc      = uctx->nc;
+    const bool     is_silu = (uctx->kparams->glu_op == HTP_OP_GLU_SWIGLU);
+    unary_rms_norm_mul_compute_fn_t rms_fn = rms_norm_mul_rows_table[uctx->src0_f16][uctx->src1_f16][uctx->dst_f16];
+    if (uctx->broadcast_src1 && uctx->src1_nrows == 1 && uctx->src0_f16 && uctx->dst_f16) {
+        if (!uctx->src1_f16) {
+            if (nc == 128) {
+                rms_fn = rms_norm_mul_rows_f16_f32_f16_ne128_bc;
+            } else if (nc == 256) {
+                rms_fn = rms_norm_mul_rows_f16_f32_f16_ne256_bc;
+            }
+        } else {
+            if (nc == 128) {
+                rms_fn = rms_norm_mul_rows_f16_f16_f16_ne128_bc;
+            } else if (nc == 256) {
+                rms_fn = rms_norm_mul_rows_f16_f16_f16_ne256_bc;
+            }
+        }
+    }
+
+    rms_fn(src, mul, dst, num_rows, src1_row_start, uctx);
+
+    if (uctx->src2_f16 && uctx->dst_f16) {
+        if ((size_t) nc * sizeof(_Float16) == uctx->dst_row_size_aligned) {
+            hvx_glu_f16_inplace_aa((uint8_t *) dst, (const uint8_t *) z, num_rows * nc, is_silu);
+            return;
+        }
+        for (uint32_t ib = 0; ib < num_rows; ib++) {
+            hvx_glu_f16_inplace_aa((uint8_t *) dst + ib * uctx->dst_row_size_aligned,
+                                   (const uint8_t *) z + ib * uctx->src2_row_size_aligned, nc, is_silu);
+        }
+        return;
+    }
+
+    for (uint32_t ib = 0; ib < num_rows; ib++) {
+        uint8_t *       dst_ptr = (uint8_t *) dst + ib * uctx->dst_row_size_aligned;
+        const uint8_t * z_ptr   = (const uint8_t *) z + ib * uctx->src2_row_size_aligned;
+        if (!uctx->src2_f16 && !uctx->dst_f16) {
+            hvx_glu_f32_inplace_row(dst_ptr, z_ptr, nc, is_silu);
+        } else if (uctx->src2_f16) {
+            hvx_glu_f16z_f32d_inplace_row(dst_ptr, z_ptr, nc, is_silu);
+        } else {
+            hvx_glu_f32z_f16d_inplace_row(dst_ptr, z_ptr, nc, is_silu);
+        }
+    }
+}
+
 static __attribute__((noinline)) void rms_norm_apply_tile(const uint8_t * restrict src,
                                                           const uint8_t * restrict mul,
                                                           const uint8_t * restrict add,
@@ -4148,6 +4384,7 @@ static int execute_op_unary(struct htp_ops_context * octx) {
         case HTP_OP_RMS_NORM:         op_type = is_f16 ? "rmsnorm-f16"         : "rmsnorm-f32";         break;
         case HTP_OP_RMS_NORM_MUL:     op_type = is_f16 ? "rmsnorm-mul-f16"     : "rmsnorm-mul-f32";     break;
         case HTP_OP_RMS_NORM_MUL_ADD: op_type = is_f16 ? "rmsnorm-mul-add-f16" : "rmsnorm-mul-add-f32"; break;
+        case HTP_OP_RMS_NORM_MUL_GLU: op_type = is_f16 ? "rmsnorm-mul-glu-f16" : "rmsnorm-mul-glu-f32"; break;
         case HTP_OP_SCALE:            op_type = is_f16 ? "scale-f16"           : "scale-f32";           break;
         case HTP_OP_CLAMP:            op_type = is_f16 ? "clamp-f16"           : "clamp-f32";           break;
         case HTP_OP_LEAKY_RELU:       op_type = is_f16 ? "leaky-relu-f16"      : "leaky-relu-f32";      break;
@@ -4182,22 +4419,22 @@ static int execute_op_unary(struct htp_ops_context * octx) {
         return HTP_STATUS_INVAL_PARAMS;
     }
 
-    const bool has_src1_mul = (octx->op == HTP_OP_RMS_NORM_MUL || octx->op == HTP_OP_RMS_NORM_MUL_ADD);
-    const bool has_src2_add = (octx->op == HTP_OP_RMS_NORM_MUL_ADD);
+    const bool has_src1_mul = (octx->op == HTP_OP_RMS_NORM_MUL || octx->op == HTP_OP_RMS_NORM_MUL_ADD || octx->op == HTP_OP_RMS_NORM_MUL_GLU);
+    const bool has_src2     = (octx->op == HTP_OP_RMS_NORM_MUL_ADD || octx->op == HTP_OP_RMS_NORM_MUL_GLU);
 
     const struct htp_tensor * src1 = has_src1_mul ? octx->src[1] : NULL;
-    const struct htp_tensor * src2 = has_src2_add ? octx->src[2] : NULL;
+    const struct htp_tensor * src2 = has_src2 ? octx->src[2] : NULL;
 
     const size_t src0_elem_size = is_f16 ? sizeof(_Float16) : sizeof(float);
     const size_t dst_elem_size  = (dst->type == HTP_TYPE_F16) ? sizeof(_Float16) : sizeof(float);
     const size_t src1_elem_size = (has_src1_mul && src1->type == HTP_TYPE_F16) ? sizeof(_Float16) : sizeof(float);
-    const size_t src2_elem_size = (has_src2_add && src2->type == HTP_TYPE_F16) ? sizeof(_Float16) : sizeof(float);
+    const size_t src2_elem_size = (has_src2 && src2->type == HTP_TYPE_F16) ? sizeof(_Float16) : sizeof(float);
 
     const uint32_t src0_nrows = src0->ne[1] * src0->ne[2] * src0->ne[3];
     const size_t src0_data_row_size = src0->ne[0] * src0_elem_size;
     const size_t dst_data_row_size  = dst->ne[0]  * dst_elem_size;
     const size_t src1_data_row_size = has_src1_mul ? (src1->ne[0] * src1_elem_size) : 0;
-    const size_t src2_data_row_size = has_src2_add ? (src2->ne[0] * src2_elem_size) : 0;
+    const size_t src2_data_row_size = has_src2 ? (src2->ne[0] * src2_elem_size) : 0;
 
     uint32_t row_start = 0;
     uint32_t nrows     = src0_nrows;
@@ -4244,7 +4481,7 @@ static int execute_op_unary(struct htp_ops_context * octx) {
 
         .data_src0             = src0->data,
         .data_src1             = has_src1_mul ? src1->data : 0,
-        .data_src2             = has_src2_add ? src2->data : 0,
+        .data_src2             = has_src2 ? src2->data : 0,
         .data_dst              = dst->data,
 
         .src0_data_row_size    = src0_data_row_size,
@@ -4270,7 +4507,7 @@ static int execute_op_unary(struct htp_ops_context * octx) {
         .broadcast_src1        = broadcast_src1,
         .src0_f16              = is_f16,
         .src1_f16              = has_src1_mul && (src1->type == HTP_TYPE_F16),
-        .src2_f16              = has_src2_add && (src2->type == HTP_TYPE_F16),
+        .src2_f16              = has_src2 && (src2->type == HTP_TYPE_F16),
         .dst_f16               = (dst->type == HTP_TYPE_F16),
 
         .vtcm_src0             = VTCM_LAYOUT_PTR(uint8_t, base, L.off_src0),
@@ -4329,6 +4566,10 @@ static int execute_op_unary(struct htp_ops_context * octx) {
             compute_func            = (void *) rms_norm_mul_add_rows_table[is_f16][uctx.src1_f16][uctx.src2_f16][uctx.dst_f16];
             uctx.rms_tile_sum_sq_fn = is_f16 ? rms_norm_tile_sum_sq_f16 : rms_norm_tile_sum_sq_f32;
             uctx.rms_apply_row_fn   = rms_norm_mul_add_apply_row_table[is_f16][uctx.src1_f16][uctx.src2_f16][uctx.dst_f16];
+            break;
+        case HTP_OP_RMS_NORM_MUL_GLU:
+            task_func               = unary_thread_rms_norm_mul_add;
+            compute_func            = (void *) rms_norm_mul_glu_rows;
             break;
         default:
             break;

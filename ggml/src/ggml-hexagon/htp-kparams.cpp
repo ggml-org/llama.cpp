@@ -1833,7 +1833,7 @@ static bool htp_kparams_solve_unary_impl(
         return false;
     }
 
-    const bool is_rms_norm = (op == HTP_OP_RMS_NORM || op == HTP_OP_RMS_NORM_MUL || op == HTP_OP_RMS_NORM_MUL_ADD);
+    const bool is_rms_norm = (op == HTP_OP_RMS_NORM || op == HTP_OP_RMS_NORM_MUL || op == HTP_OP_RMS_NORM_MUL_ADD || op == HTP_OP_RMS_NORM_MUL_GLU);
 
     if (op == HTP_OP_HADAMARD) {
         const int64_t n = src0->ne[0];
@@ -1849,13 +1849,13 @@ static bool htp_kparams_solve_unary_impl(
             (dst->type  != GGML_TYPE_F32 && dst->type  != GGML_TYPE_F16)) {
             return false;
         }
-        if (op == HTP_OP_RMS_NORM_MUL || op == HTP_OP_RMS_NORM_MUL_ADD) {
+        if (op == HTP_OP_RMS_NORM_MUL || op == HTP_OP_RMS_NORM_MUL_ADD || op == HTP_OP_RMS_NORM_MUL_GLU) {
             if ((src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_F16) ||
                 !ggml_is_contiguous_rows(src1) || src1->ne[0] != src0->ne[0]) {
                 return false;
             }
         }
-        if (op == HTP_OP_RMS_NORM_MUL_ADD) {
+        if (op == HTP_OP_RMS_NORM_MUL_ADD || op == HTP_OP_RMS_NORM_MUL_GLU) {
             if ((src2->type != GGML_TYPE_F32 && src2->type != GGML_TYPE_F16) ||
                 !ggml_is_contiguous_rows(src2) || !ggml_are_same_shape(src0, src2)) {
                 return false;
@@ -1916,8 +1916,8 @@ static bool htp_kparams_solve_unary_impl(
 
     kparams->n_hvx = n_hvx;
 
-    const bool has_src1_mul = (op == HTP_OP_RMS_NORM_MUL || op == HTP_OP_RMS_NORM_MUL_ADD);
-    const bool has_src2_add = (op == HTP_OP_RMS_NORM_MUL_ADD);
+    const bool has_src1_mul = (op == HTP_OP_RMS_NORM_MUL || op == HTP_OP_RMS_NORM_MUL_ADD || op == HTP_OP_RMS_NORM_MUL_GLU);
+    const bool has_src2     = (op == HTP_OP_RMS_NORM_MUL_ADD || op == HTP_OP_RMS_NORM_MUL_GLU);
     const bool is_row_bcast = has_src1_mul && ggml_is_vector(src1);
     bool broadcast_src1     = false;
     if (op == HTP_OP_RMS_NORM_MUL) {
@@ -1926,7 +1926,7 @@ static bool htp_kparams_solve_unary_impl(
             return false;
         }
         broadcast_src1 = is_row_bcast || is_dim1_bcast;
-    } else if (op == HTP_OP_RMS_NORM_MUL_ADD) {
+    } else if (has_src2) {
         if (!is_row_bcast && !(src1->ne[1] == src0->ne[1] && ggml_is_matrix(src1))) {
             return false;
         }
@@ -1939,9 +1939,9 @@ static bool htp_kparams_solve_unary_impl(
 
     const size_t   src0_data_row_size = (size_t) src0->ne[0] * src0_elem_size;
     const uint32_t ne01               = (uint32_t) src0->ne[1];
-    const bool     src0_contig        = ggml_is_contiguous_1(src0) && (!has_src2_add || ggml_is_contiguous_1(src2));
+    const bool     src0_contig        = ggml_is_contiguous_1(src0) && (!has_src2 || ggml_is_contiguous_1(src2));
     const bool     src1_contig        = (has_src1_mul && !broadcast_src1) ? ggml_is_contiguous_1(src1) : true;
-    const bool     src0_slice_dma     = !src0_contig && !has_src2_add && (!has_src1_mul || broadcast_src1) &&
+    const bool     src0_slice_dma     = !src0_contig && !has_src2 && (!has_src1_mul || broadcast_src1) &&
                                         ne01 > 1 && src0->ne[2] > 1 && src0->ne[3] == 1 &&
                                         src0->nb[1] == src0_data_row_size && (src0_data_row_size & 127) == 0;
     const uint32_t src0_nrows_per_hvx = (src0_nrows + n_hvx - 1) / n_hvx;
@@ -1959,7 +1959,7 @@ static bool htp_kparams_solve_unary_impl(
     if (src0_slice_dma) { kparams->flags |= HTP_UNARY_FLAG_SRC0_SLICE_DMA; }
 
     const size_t src1_elem_size = has_src1_mul ? ggml_type_size(src1->type) : sizeof(float);
-    const size_t src2_elem_size = has_src2_add ? ggml_type_size(src2->type) : sizeof(float);
+    const size_t src2_elem_size = has_src2 ? ggml_type_size(src2->type) : sizeof(float);
 
     struct htp_unary_vtcm_layout L;
     uint32_t col_tile            = 0;
@@ -1980,6 +1980,10 @@ static bool htp_kparams_solve_unary_impl(
     kparams->div_ne01            = init_fastdiv_values(src0->ne[1]);
     kparams->div_ne02            = init_fastdiv_values(src0->ne[2]);
     kparams->div_ne012           = init_fastdiv_values(src0->ne[1] * src0->ne[2]);
+
+    if (op == HTP_OP_RMS_NORM_MUL_GLU && col_tile > 0) {
+        return false;
+    }
 
     return (col_tile > 0 || vtcm_row_per_hvx > 0) && L.total_bytes <= vtcm_size;
 }
@@ -6104,6 +6108,7 @@ static bool htp_kparams_solve_unary_node(
     const float    in_bias        = kp->in_bias;
     const float    out_scale      = kp->out_scale;
     const float    out_bias       = kp->out_bias;
+    const uint32_t glu_op         = kp->glu_op;
     const ggml_tensor * src0 = tmp.inputs.empty() ? nullptr : tmp.inputs[0];
     const ggml_tensor * src1 = tmp.inputs.size() > 1 ? tmp.inputs[1] : nullptr;
     const ggml_tensor * src2 = tmp.inputs.size() > 2 ? tmp.inputs[2] : nullptr;
@@ -6114,6 +6119,9 @@ static bool htp_kparams_solve_unary_node(
         kp->in_bias   = in_bias;
         kp->out_scale = out_scale;
         kp->out_bias  = out_bias;
+    }
+    if (tmp.opcode == HTP_OP_RMS_NORM_MUL_GLU) {
+        kp->glu_op = glu_op;
     }
     return ok;
 }
