@@ -1973,14 +1973,6 @@ static void ggml_backend_meta_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
             const size_t par_min = ggml_meta_par_upload_min();
             if (par_min > 0 && size >= par_min && n_bufs > 1 && n_bufs <= 16) {
                 ggml_meta_upload_job jobs[16];
-                {   // arc/stack-1126: engagement line (only with the switch set): first use, then every 4096th
-                    static std::atomic<unsigned long long> n_par{0};
-                    const unsigned long long k = ++n_par;
-                    if (k == 1 || (k % 4096) == 0) {
-                        fprintf(stderr, "[meta] GGML_META_PAR_UPLOAD: %llu mirrored writes of >= %zu bytes sent to %zu cards in parallel (this one %zu bytes)\n",
-                                k, par_min, n_bufs, size);
-                    }
-                }
                 g_meta_par_pool.ensure(n_bufs - 1);
                 for (size_t j = 0; j < n_bufs; j++) {
                     jobs[j] = { ggml_backend_meta_buffer_simple_tensor(tensor, j), data, offset, size };
