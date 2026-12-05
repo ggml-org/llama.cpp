@@ -1045,6 +1045,14 @@ template.def<@ggml.flash_attention.decode_split.reduce_completed.multipass> devi
   %partial_sum_view = buffer.view %partial_sum_aligned[%c0_offset] : buffer -> view<[%key_value_head_count]x[%partial_block_capacity]x16xf32>
   %partial_output_view = buffer.view %partial_output_aligned[%c0_offset] : buffer -> view<[%key_value_head_count]x[%partial_block_capacity]x16x[%value_head_size]xf16>
   %output_view = buffer.view %output_aligned[%c0_offset] : buffer -> view<[%query_head_count]x[%value_head_size]xf32>
+  // The vectorised output pass addresses a row as [quads_per_row] x 4 (same bytes: value_head_size = 4 * quads_per_row),
+  // so each vector<4> sits on a last axis of exactly 4 at origin 0 and the quad index is bounded by index.rem. loomc in
+  // hrx-system 5fbb30ba84 proves every full-vector footprint (SUBRANGE/010) and could not prove the old flat form
+  // (origin quad_in_row * 4 <= value_head_size - 4, with quad_in_row = quad - row * quads_per_row): the multipass
+  // reducer (> 32 producer blocks, e.g. a 2304-token KV capacity) failed to compile and ZAYA1-8B serve returned
+  // 'Compute error.' for those prompts (hw-gate kat zaya1-8b, run 47471270823).
+  %partial_output_quads_view = buffer.view %partial_output_aligned[%c0_offset] : buffer -> view<[%key_value_head_count]x[%partial_block_capacity]x16x[%quads_per_row]x4xf16>
+  %output_quads_view = buffer.view %output_aligned[%c0_offset] : buffer -> view<[%query_head_count]x[%quads_per_row]x4xf32>
   %reduction_stage = buffer.alloca<workgroup> align(8) %reduction_stage_bytes : buffer
   %reduction_stage_view = buffer.view %reduction_stage[%c0_offset] : buffer -> view<2xf32>
   // Per-row, per-block normalisation scales and per-row sums, computed once by
@@ -1112,24 +1120,21 @@ template.def<@ggml.flash_attention.decode_split.reduce_completed.multipass> devi
     scf.if %quad_valid {
       %output_row0 = index.div %quad, %quads_per_row : index
       %output_row = index.assume %output_row0 [range(%output_row0, 0, 16)] : index
-      %output_row_base = index.mul %output_row, %quads_per_row : index
-      %quad_in_row = index.sub %quad, %output_row_base : index
-      %output_channel0 = index.mul %quad_in_row, %c4 : index
-      %output_channel = index.assume %output_channel0 [range(%output_channel0, 0, 512)] : index
+      %quad_in_row = index.rem %quad, %quads_per_row : index
       %query_head = index.add %query_head_base, %output_row : index
       %row_sum = view.load %sum_stage_view[%output_row] : view<[%query_heads_per_key_value_head]xf32> -> f32
       %row_sum_vector = vector.splat %row_sum : vector<4xf32>
       %unnormalized_output = scf.for %block = [%c0 to %active_block_count step %c1](%running_output = %c0_f32x4 : vector<4xf32>) -> (vector<4xf32>) unroll(%c4) schedule(interleaved) {
         %scale = view.load %scale_stage_view[%output_row, %block] : view<[%query_heads_per_key_value_head]x[%active_block_count]xf32> -> f32
         %scale_vector = vector.splat %scale : vector<4xf32>
-        %block_output_f16 = vector.load %partial_output_view[%key_value_head, %block, %output_row, %output_channel] : view<[%key_value_head_count]x[%partial_block_capacity]x16x[%value_head_size]xf16> -> vector<4xf16>
+        %block_output_f16 = vector.load %partial_output_quads_view[%key_value_head, %block, %output_row, %quad_in_row, %c0] : view<[%key_value_head_count]x[%partial_block_capacity]x16x[%quads_per_row]x4xf16> -> vector<4xf16>
         %block_output = vector.extf %block_output_f16 : vector<4xf16> to vector<4xf32>
         %scaled_output = vector.mulf<reassoc|nnan|ninf|nsz|contract> %scale_vector, %block_output : vector<4xf32>
         %next_output = vector.addf<reassoc|nnan|ninf|nsz> %running_output, %scaled_output : vector<4xf32>
         scf.yield %next_output : vector<4xf32>
       }
       %normalized_output = vector.divf<nnan|ninf|nsz|arcp> %unnormalized_output, %row_sum_vector : vector<4xf32>
-      vector.store %normalized_output, %output_view[%query_head, %output_channel] : vector<4xf32>, view<[%query_head_count]x[%value_head_size]xf32>
+      vector.store %normalized_output, %output_quads_view[%query_head, %quad_in_row, %c0] : vector<4xf32>, view<[%query_head_count]x[%quads_per_row]x4xf32>
     }
   }
   template.return
