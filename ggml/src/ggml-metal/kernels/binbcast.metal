@@ -219,12 +219,15 @@ kernel void kernel_mul_mat_scale(
 
     device const char * s = scale;
 
-    if (args.use_ids) {
+    if (args.has_ids) {
+        // a skipped expert (id < 0) has zeroed output, do not scale it
         const int32_t expert = *((device const int32_t *) (ids + i1*args.ids_nb0 + i2*args.ids_nb1));
         if (expert < 0) {
             return;
         }
-        s += expert*args.s_nb1;
+        if (args.use_ids) {
+            s += expert*args.s_nb1;
+        }
     }
 
     device float * dst_row = (device float *) (dst + i1*args.nb1 + i2*args.nb2 + i3*args.nb3);

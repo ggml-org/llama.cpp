@@ -28,6 +28,9 @@
 static const NSInteger MTLGPUFamilyMetal3_GGML = 5001;
 static const NSInteger MTLGPUFamilyMetal4_GGML = 5002;
 
+// overload of MTLGPUFamilyAppleX (not available in some environments)
+static const NSInteger MTLGPUFamilyApple10_GGML = 1010;
+
 // MTLLanguageVersion4_0 is not present in older SDKs
 static const NSUInteger MTLLanguageVersion4_0_GGML = 4 << 16;
 
@@ -1109,6 +1112,33 @@ const char * ggml_metal_device_id_token(enum ggml_metal_device_id id) {
     return "GGML_METAL_DEVICE_GENERIC";
 }
 
+static bool ggml_metal_has_tensor(id<MTLDevice> device) {
+    if (![device supportsFamily:MTLGPUFamilyMetal4_GGML]) {
+        return false;
+    }
+
+    if (getenv("GGML_METAL_TENSOR_DISABLE") != NULL) {
+        return false;
+    }
+
+    if (getenv("GGML_METAL_TENSOR_ENABLE") != NULL) {
+        return true;
+    }
+
+    // enable the tensor API by default for M5+ and A19+
+    // disable it for older chips because with the current implementation it is not useful
+    // - M2 Ultra:   ~5% slower
+    // - M4, M4 Max: no significant difference
+    //
+    // TODO: try to update the tensor API kernels to at least match the simdgroup performance
+    if ([device supportsFamily:MTLGPUFamilyApple10_GGML]) {
+        return true;
+    }
+
+    GGML_LOG_INFO("%s: tensor API disabled for pre-M5 and pre-A19 devices\n", __func__);
+    return false;
+}
+
 ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
     ggml_metal_device_t dev = calloc(1, sizeof(struct ggml_metal_device));
 
@@ -1145,24 +1175,7 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
                     dev->props.has_bfloat = false;
                 }
 
-                dev->props.has_tensor = [dev->mtl_device supportsFamily:MTLGPUFamilyMetal4_GGML];
-                if (getenv("GGML_METAL_TENSOR_DISABLE") != NULL) {
-                    dev->props.has_tensor = false;
-                }
-
-                // note: disable the tensor API by default for old chips because with the current implementation it is not useful
-                // - M2 Ultra:   ~5% slower
-                // - M4, M4 Max: no significant difference
-                //
-                // TODO: try to update the tensor API kernels to at least match the simdgroup performance
-                if (getenv("GGML_METAL_TENSOR_ENABLE") == NULL &&
-                    ![[dev->mtl_device name] containsString:@"M5"] &&
-                    ![[dev->mtl_device name] containsString:@"M6"] &&
-                    ![[dev->mtl_device name] containsString:@"A19"] &&
-                    ![[dev->mtl_device name] containsString:@"A20"]) {
-                    GGML_LOG_INFO("%s: tensor API disabled for pre-M5 and pre-A19 devices\n", __func__);
-                    dev->props.has_tensor = false;
-                }
+                dev->props.has_tensor = ggml_metal_has_tensor(dev->mtl_device);
 
                 // double-check that the tensor API compiles
                 if (dev->props.has_tensor) {
@@ -1751,7 +1764,7 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
         case GGML_OP_ROLL:
             return ggml_is_contiguous(op->src[0]);
         case GGML_OP_FLASH_ATTN_EXT:
-            if (ggml_flash_attn_ext_has_indexed_bias(op)) {
+            if (ggml_flash_attn_ext_has_bias(op)) {
                 return false;
             }
             // K/V row lists (ggml_flash_attn_ext_rows): one list of cache rows per q slice
@@ -1766,8 +1779,8 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                     return false;
                 }
 
-                // the non-vec kernels attend over a contiguous F16 copy of the referenced rows:
-                // - F16 K/V is gathered directly
+                // the non-vec kernels attend over a contiguous copy of the referenced rows:
+                // - F16/BF16 K/V is gathered directly in the K/V cache type
                 // - quantized K/V is first dequantized with kernel_flash_attn_ext_kv_*_f16
                 // - other types keep attending to the whole cache (dense mask)
                 switch (op->src[1]->type) {
@@ -1778,11 +1791,16 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                     case GGML_TYPE_Q5_1:
                     case GGML_TYPE_Q8_0:
                         break;
+                    case GGML_TYPE_BF16:
+                        if (!has_bfloat) {
+                            return false;
+                        }
+                        break;
                     default:
                         return false;
                 }
 
-                // the row gather copies F16 values in groups of 4
+                // the row gather copies 4 values at a time
                 if (op->src[2]->ne[0] % 4 != 0) {
                     return false;
                 }

@@ -37,6 +37,23 @@ class BertModel(TextModel):
         if self.cls_out_labels:
             self.gguf_writer.add_classifier_output_labels([v for k, v in sorted(self.cls_out_labels.items())])
 
+    def generate_extra_tensors(self) -> Iterable[tuple[str, Tensor]]:
+        dense_dir = self.dir_model / "2_Dense"
+        if not self.sentence_transformers_dense_modules or self.model_arch != gguf.MODEL_ARCH.BERT or not dense_dir.is_dir():
+            return
+
+        from safetensors.torch import load_file
+
+        config = json.loads((dense_dir / "config.json").read_text(encoding="utf-8"))
+        if config.get("bias") is not False or config.get("activation_function") not in (
+            "torch.nn.Identity", "torch.nn.modules.linear.Identity",
+        ):
+            raise NotImplementedError("BERT dense export requires a bias-free projection with identity activation")
+
+        weight = load_file(str(dense_dir / "model.safetensors"))["linear.weight"]
+        self.gguf_writer.add_embedding_length_out(config["out_features"])
+        yield self.format_tensor_name(gguf.MODEL_TENSOR.DENSE_2_OUT), weight
+
     def set_vocab(self):
         tokens, toktypes, tokpre = self.get_vocab_base()
         self.vocab_size = len(tokens)

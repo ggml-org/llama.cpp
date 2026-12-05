@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { Chip } from '@ggml-org/llama-ui/ui/chip';
 	import { MessageSquareText } from '@lucide/svelte';
 	import { DialogSystemMessageEdit } from '#lib/components/app/index.ts';
 	import { SYSTEM_MESSAGE_PLACEHOLDER } from '#lib/constants/index.ts';
@@ -19,17 +20,11 @@
 
 {#if hasContent}
 	<div class="grid">
-		<button
-			class="mt-1.5 flex w-auto min-w-0 items-center gap-1 rounded-md px-2 py-1 text-caption text-muted-foreground backdrop-blur-2xl hover:text-foreground"
-			{disabled}
-			onclick={() => (isOpen = true)}
-			title={content}
-			type="button"
-		>
-			<MessageSquareText class="size-icon-sm" />
+		<Chip class="mt-1.5" {disabled} onclick={() => (isOpen = true)} title={content}>
+			<MessageSquareText />
 
 			<span class="truncate">Custom system message</span>
-		</button>
+		</Chip>
 	</div>
 
 	<DialogSystemMessageEdit

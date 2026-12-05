@@ -9,6 +9,7 @@
 #include "htp/binary-ops.h"
 #include "htp/concat-ops.h"
 #include "htp/conv2d-ops.h"
+#include "htp/conv2d-dw-ops.h"
 #include "htp/cpy-ops.h"
 #include "htp/cumsum-ops.h"
 #include "htp/diag-ops.h"
@@ -80,90 +81,9 @@ bool htp_kparams_solve_allreduce(
     struct htp_allreduce_kernel_params * kparams
 );
 
-bool htp_kparams_solve_rms_norm_mul(
-    const struct ggml_hexagon_session * sess,
-    const struct ggml_tensor * src0,
-    const struct ggml_tensor * src1,
-    const struct ggml_tensor * dst,
-    struct htp_unary_kernel_params * kparams
-);
-
-bool htp_kparams_solve_rms_norm_mul_add(
-    const struct ggml_hexagon_session * sess,
-    const struct ggml_tensor * src0,
-    const struct ggml_tensor * src1,
-    const struct ggml_tensor * src2,
-    const struct ggml_tensor * dst,
-    struct htp_unary_kernel_params * kparams
-);
-
-bool htp_kparams_solve_matmul_add(
-    const struct ggml_hexagon_session * sess,
-    const struct ggml_tensor * src0,
-    const struct ggml_tensor * src1,
-    const struct ggml_tensor * bias,
-    const struct ggml_tensor * dst,
-    struct htp_mm_kernel_params * kparams
-);
-
-bool htp_kparams_solve_mmnx(
-    const struct ggml_hexagon_session * sess,
-    const struct ggml_tensor * src0,
-    const struct ggml_tensor * act,
-    const struct ggml_tensor * dst,
-    int32_t n_weights,
-    struct htp_mm_kernel_params * kparams
-);
-
-bool htp_kparams_solve_mmnx_glu(
-    const struct ggml_hexagon_session * sess,
-    const struct ggml_tensor * w_gate,
-    const struct ggml_tensor * w_up,
-    const struct ggml_tensor * act,
-    const struct ggml_tensor * dst,
-    uint8_t glu_op,
-    struct htp_mm_kernel_params * kparams
-);
-
-bool htp_kparams_solve_mmidnx(
-    const struct ggml_hexagon_session * sess,
-    const struct ggml_tensor * src0,
-    const struct ggml_tensor * act,
-    const struct ggml_tensor * dst,
-    int32_t n_weights,
-    struct htp_mm_kernel_params * kparams
-);
-
-bool htp_kparams_solve_repeat_get_rows(
-    const struct ggml_hexagon_session * sess,
-    const struct ggml_tensor * src0,
-    const struct ggml_tensor * src1,
-    const struct ggml_tensor * dst,
-    struct htp_get_rows_kernel_params * kparams
-);
-
-bool htp_kparams_solve_unary_mul_glu(
-    const struct ggml_hexagon_session * sess,
-    uint32_t op,
-    const struct ggml_tensor * src0,
-    const struct ggml_tensor * src1,
-    const struct ggml_tensor * dst,
-    struct htp_glu_kernel_params * kparams
-);
-
-bool htp_kparams_solve_upscale(
-    const struct ggml_hexagon_session * sess,
-    const struct ggml_tensor * src0,
-    const struct ggml_tensor * dst,
-    struct htp_upscale_kernel_params * kparams
-);
-
-static inline bool htp_kparams_solve_upscale(
-    const struct ggml_hexagon_session * sess,
+struct htp_opnode htp_mm_make_scale_opnode(
     const struct ggml_tensor * op,
-    struct htp_upscale_kernel_params * kparams
-) {
-    return htp_kparams_solve_upscale(sess, op->src[0], op, kparams);
-}
+    const struct ggml_tensor * scale
+);
 
 #endif // HTP_KPARAMS_H
