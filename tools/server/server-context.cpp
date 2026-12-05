@@ -6088,21 +6088,8 @@ private:
 
                 // check for partial draft acceptance
                 if (n_rollback > 0 && use_ckpt_tgt) {
-                    const bool rollback_in_rs = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS &&
-                                                n_rollback <= llama_n_rs_seq(ctx_tgt);
-
-                    // LLAMA_SRV_SPEC_RS_TAIL=1: a long draft rejected within its last n_rs_seq tokens is rolled back with the
-                    // recurrent snapshots that the verify batch wrote for its last n_rs_seq + 1 tokens, as a short MTP draft
-                    // is, instead of restoring the checkpoint and decoding the accepted part again. It takes effect only when
-                    // the memory accepts the rollback, which for a ubatch longer than n_rs_seq + 1 needs LLAMA_RS_LONG_TAIL=1
-                    // in the library; refused, nothing is changed and the checkpoint is restored as before
-                    static const bool rs_tail = [] { const char * e = getenv("LLAMA_SRV_SPEC_RS_TAIL"); return e != nullptr && atoi(e) != 0; }();
 
                     bool rolled_back = false;
-                    if (rs_tail && rollback_in_rs && !slot.spec_is_replay) {
-                        const llama_pos p0 = slot.prompt.tokens.pos_next() - (llama_pos) n_rollback;
-                        rolled_back = llama_memory_seq_rm(llama_get_memory(slot.ctx_tgt), slot.id, p0, -1);
-                    }
 
                     // LLAMA_SRV_SPEC_TAPE: rows 0..k of the verify batch (the sampled token and the k accepted draft
                     // tokens, k = accepted.size() - 1) are kept. Their attention cells stay as the verify batch wrote
