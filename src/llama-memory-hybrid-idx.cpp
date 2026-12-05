@@ -104,18 +104,6 @@ llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr 
                     halve_now = b.n_seq_id[i] == 1 && b.seq_id[i][0] == b.seq_id[0][0];
                 }
             }
-            static const int ls_chunk = [] { const char * e = getenv("LLAMA_LOCKSTEP_CHUNK"); return e ? atoi(e) : 0; }();
-            if (halve_now && ls_chunk > 0 && n_all > (uint32_t) ls_chunk) {
-                // mid-size batch: near-equal chunks of at most ls_chunk tokens, each at least 1 + n_rs_seq long
-                const uint32_t n_c  = (n_all + ls_chunk - 1) / ls_chunk;
-                const uint32_t base = n_all / n_c;
-                if (base >= n_rs_seq_cur + 1) {
-                    for (uint32_t c = 0; c < n_c; ++c) {
-                        ls_chunks.push_back(base + (c < n_all % n_c ? 1 : 0));
-                    }
-                }
-                halve_now = false;
-            }
             if (!ls_chunks.empty()) {
                 const uint32_t n_c = ls_chunks.front();
                 ls_chunks.erase(ls_chunks.begin());
