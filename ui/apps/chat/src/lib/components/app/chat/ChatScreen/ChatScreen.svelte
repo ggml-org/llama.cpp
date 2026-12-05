@@ -149,15 +149,33 @@
 		}
 
 		// Sending re-arms following: the message glides to the top of the screen
-		// and the reply streams in under it.
-		stick.glideToBottom();
+		// and the reply streams in under it. A send that starts a new conversation
+		// is the exception: its first message lands at the top of the page, where
+		// the screen already is, so the viewport is held while it lands instead of
+		// gliding to the page's bottom, which would cut the message's start off.
+		sentIntoNewConversation = !conversationsStore.activeConversation;
 
-		await chatStore.sendMessage(message, result?.extras);
+		if (sentIntoNewConversation) {
+			stick.holdForLanding();
+		} else {
+			stick.glideToBottom();
+		}
+
+		try {
+			await chatStore.sendMessage(message, result?.extras);
+		} catch (error) {
+			// nothing landed: a later landing on another conversation must not
+			// be mistaken for this send's
+			sentIntoNewConversation = false;
+
+			throw error;
+		}
 
 		return true;
 	}
 
 	let lastScrolledConversationId: string | null = null;
+	let sentIntoNewConversation = false;
 
 	// Every navigation lands anew: this screen outlives its routes, so coming
 	// back to the conversation it last landed on (via the new-chat screen)
@@ -181,7 +199,19 @@
 		if (!id || id === lastScrolledConversationId) return;
 
 		lastScrolledConversationId = id;
+
+		const fromNewChat = sentIntoNewConversation;
+
+		sentIntoNewConversation = false;
 		await tick();
+
+		if (fromNewChat) {
+			// the first message stays where the page put it, at the top of the
+			// screen: the landing hold on the viewport releases itself once the
+			// message has settled, and a tall one leaves the reader there
+			return;
+		}
+
 		stick.scrollToBottom();
 	}
 
