@@ -22,8 +22,15 @@
 #include <unordered_map>
 #include <vector>
 
-#ifdef __linux__
+#if defined(__linux__)
 #include <unistd.h>
+#elif defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <io.h>
 #endif
 
 namespace {
@@ -345,16 +352,23 @@ struct moe_cache_reader {
     static constexpr size_t  slot_size = 2ull*1024*1024; // per read
     static constexpr int32_t n_slots   = 4*n_threads;    // per device, so that the reads run ahead of the uploads
 
+#ifdef _WIN32
+    using native_file = HANDLE; // opened for overlapped I/O, so that the reads of the threads run concurrently
+#else
+    using native_file = int;
+#endif
+
     struct file {
         const uint8_t * addr;
         size_t size;
         size_t align;
         std::unique_ptr<llama_file> f;
+        native_file fd;
     };
 
     // a read into a slot and the upload from it
     struct piece {
-        int             fd;
+        native_file     fd;
         size_t          offs;   // aligned
         size_t          size;   // aligned
         size_t          n_need; // bytes that must be read, less than size at the end of the file
@@ -396,7 +410,7 @@ struct moe_cache_reader {
     bool   stop    = false;
 
     moe_cache_reader(const llama_model & model, const std::vector<ggml_backend_t> & backends) {
-#ifdef __linux__
+#if defined(__linux__) || defined(_WIN32)
         size_t align_max = 1;
         for (const auto & m : model.get_mappings()) {
             auto f = std::make_unique<llama_file>(m.path.c_str(), "rb", true);
@@ -405,8 +419,17 @@ struct moe_cache_reader {
                 LLAMA_LOG_WARN("%s: no direct I/O for %s, its experts are read through mmap\n", __func__, m.path.c_str());
                 continue;
             }
+#ifdef _WIN32
+            const HANDLE fd = ReOpenFile((HANDLE) _get_osfhandle(f->file_id()), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED);
+            if (fd == INVALID_HANDLE_VALUE) {
+                LLAMA_LOG_WARN("%s: no direct I/O for %s, its experts are read through mmap\n", __func__, m.path.c_str());
+                continue;
+            }
+#else
+            const int fd = f->file_id();
+#endif
             align_max = std::max(align_max, align);
-            files.push_back({ (const uint8_t *) m.addr, m.size, align, std::move(f) });
+            files.push_back({ (const uint8_t *) m.addr, m.size, align, std::move(f), fd });
         }
         if (files.empty()) {
             LLAMA_LOG_WARN("%s: the experts are not mmap'd from the model files, direct I/O is not used\n", __func__);
@@ -459,6 +482,11 @@ struct moe_cache_reader {
                 }
             }
         }
+#ifdef _WIN32
+        for (const file & f : files) {
+            CloseHandle(f.fd);
+        }
+#endif
     }
 
     const file * find(const uint8_t * p, size_t size) const {
@@ -472,9 +500,26 @@ struct moe_cache_reader {
 
     // a short read continues at an aligned offset
     static bool read_piece(const piece & p) {
-#ifdef __linux__
+#if defined(__linux__) || defined(_WIN32)
         size_t done = 0;
         while (done < p.n_need) {
+#ifdef _WIN32
+            const uint64_t offs = p.offs + done;
+            OVERLAPPED ov = {};
+            ov.Offset     = (DWORD) offs;
+            ov.OffsetHigh = (DWORD) (offs >> 32);
+            ov.hEvent     = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+            if (ov.hEvent == nullptr) {
+                return false;
+            }
+            DWORD n = 0;
+            const bool res = (ReadFile(p.fd, p.buf + done, (DWORD) (p.size - done), nullptr, &ov) || GetLastError() == ERROR_IO_PENDING) &&
+                GetOverlappedResult(p.fd, &ov, &n, TRUE);
+            CloseHandle(ov.hEvent);
+            if (!res || n == 0) {
+                return false;
+            }
+#else
             const ssize_t n = pread(p.fd, p.buf + done, p.size - done, (off_t) (p.offs + done));
             if (n < 0 && errno == EINTR) {
                 continue;
@@ -482,6 +527,7 @@ struct moe_cache_reader {
             if (n <= 0) {
                 return false;
             }
+#endif
             if (done + (size_t) n >= p.n_need) {
                 break;
             }
@@ -540,7 +586,7 @@ struct moe_cache_reader {
                 const size_t n      = std::min(r.size - done, slot_size - skew);
                 const size_t n_read = GGML_PAD(skew + n, f->align);
                 const size_t start  = offs - skew;
-                pieces.push_back({ f->f->file_id(), start, n_read, std::min(n_read, f->size - start), f->align, nullptr, r.dst, r.offs + done, r.src + done, skew, n });
+                pieces.push_back({ f->fd, start, n_read, std::min(n_read, f->size - start), f->align, nullptr, r.dst, r.offs + done, r.src + done, skew, n });
                 done += n;
             }
         }
