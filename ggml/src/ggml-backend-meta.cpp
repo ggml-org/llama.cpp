@@ -80,15 +80,6 @@ struct ggml_meta_par_pool {
 };
 ggml_meta_par_pool g_meta_par_pool;
 
-// arc/boundary (26 Nov 2026): GGML_META_SS_KEEP=1 (unset or 0 = off): when a cached split state no longer matches its
-// tensor (the tensor memory of the previous graph was reused by a tensor with other bytes), drop that one entry
-// instead of the whole cache. Today one changed tensor (e.g. a K/V view whose length grows with every prompt batch)
-// empties the cache of the compute buffer, so nearly every split state is computed again for every graph.
-// =2: as 1, and every cache hit is computed again and compared (diagnostic: counts and logs any difference).
-int ggml_meta_ss_keep() {
-    static const int v = [] { const char * e = getenv("GGML_META_SS_KEEP"); return e ? atoi(e) : 0; }();
-    return v;
-}
 // arc/boundary GGML_META_SS_FAST=1 (unset = off): split-state cache hits through one hash lookup (tensor pointer,
 // assume_sync) checked by the same full compare of the tensor bytes, tried before the container lookup; a stale entry
 // is dropped alone (as GGML_META_SS_KEEP=1). Replaces the std::map find + std::map operator[] + container map find of
@@ -97,10 +88,6 @@ bool ggml_meta_ss_fast() {
     static const bool v = [] { const char * e = getenv("GGML_META_SS_FAST"); return e && atoi(e) != 0; }();
     return v;
 }
-// counters of the split-state cache: computes, whole-cache clears, single drops, hits,
-// verified hits that differed
-int64_t g_meta_ss_n[5] = { 0, 0, 0, 0, 0 };
-int64_t g_meta_n_plans = 0;   // arc/boundary: re-plans so far (SS_KEEP=3 logs drops only after the first 8)
 
 // arc/boundary (26 Nov 2026): GGML_META_PAR_UPLOAD=<min bytes> (unset or 0 = off): a host write of at least that many
 // bytes into a MIRRORED tensor (the token embedding rows of a prompt batch, the attention mask) goes to the simple
@@ -1517,13 +1504,10 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
         auto fit = buf_ctx->ss_fast.find(fk);
         if (fit != buf_ctx->ss_fast.end()) {
             if (memcmp(fit->second.bytes, (const char *) tensor, nb) == 0) {
-                g_meta_ss_n[3]++;
                 return fit->second.ss;
             }
             buf_ctx->ss_fast.erase(fit);
-            g_meta_ss_n[2]++;
         }
-        g_meta_ss_n[0]++;
         const ggml_backend_meta_split_state st = calculate_split_state();
         GGML_ASSERT(st.axis != GGML_BACKEND_SPLIT_AXIS_NONE);
         auto & fe = buf_ctx->ss_fast[fk];   // inserted after the computation (it inserts its sources' entries)
@@ -1534,65 +1518,11 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
 
     const std::pair key = std::make_pair(tensor, assume_sync);
     auto it = buf_ctx->split_state_cache.find(key);
-    const int ss_keep = ggml_meta_ss_keep();
     if (it != buf_ctx->split_state_cache.end() && memcmp(it->second.second, (const char *) tensor, sizeof(it->second.second)) != 0) {
-        if (ss_keep > 0) {
-            if (ss_keep == 3) {
-                static int n_logged = 0;
-                if (g_meta_n_plans >= 8 && n_logged < 400) {
-                    n_logged++;
-                    const char * a = it->second.second;
-                    const char * b = (const char *) tensor;
-                    std::string offs;
-                    for (size_t o = 0; o < sizeof(it->second.second); o++) {
-                        if (a[o] != b[o] && offs.size() < 120) {
-                            offs += std::to_string(o) + " ";
-                        }
-                    }
-                    GGML_LOG_WARN("[meta] SS_KEEP=3 drop: %s (%s) ne %lld %lld %lld %lld, differing bytes at: %s (ne at %zu, nb at %zu, op_params at %zu, data at %zu, name at %zu, view_offs at %zu, extra at %zu)\n",
-                                  tensor->name, ggml_op_name(tensor->op), (long long) tensor->ne[0], (long long) tensor->ne[1],
-                                  (long long) tensor->ne[2], (long long) tensor->ne[3], offs.c_str(), offsetof(ggml_tensor, ne),
-                                  offsetof(ggml_tensor, nb), offsetof(ggml_tensor, op_params), offsetof(ggml_tensor, data),
-                                  offsetof(ggml_tensor, name), offsetof(ggml_tensor, view_offs), offsetof(ggml_tensor, extra));
-                }
-            }
-            buf_ctx->split_state_cache.erase(it);
-            g_meta_ss_n[2]++;
-        } else {
-            buf_ctx->split_state_cache.clear();
-            g_meta_ss_n[1]++;
-        }
+        buf_ctx->split_state_cache.clear();
         it = buf_ctx->split_state_cache.end();
     }
-    if (it != buf_ctx->split_state_cache.end()) {
-        g_meta_ss_n[3]++;
-        static thread_local int ss_verify_depth = 0;
-        if (ss_keep == 2 && ss_verify_depth == 0) {
-            // only the outermost hit is verified (the sources' hits inside the fresh computation are not: recursion)
-            ss_verify_depth++;
-            const ggml_backend_meta_split_state fresh  = calculate_split_state();
-            ss_verify_depth--;
-            const ggml_backend_meta_split_state cached = it->second.first;
-            bool same = fresh.axis == cached.axis && fresh.n_segments == cached.n_segments;
-            for (size_t s = 0; same && s < fresh.n_segments && s < 16; s++) {
-                same = fresh.nr[s] == cached.nr[s];
-                for (size_t j = 0; same && j < n_bufs; j++) {
-                    same = fresh.ne[s*n_bufs + j] == cached.ne[s*n_bufs + j];
-                }
-            }
-            if (!same) {
-                if (g_meta_ss_n[4]++ < 20) {
-                    GGML_LOG_WARN("[meta] GGML_META_SS_KEEP=2: cached split state of %s (%s, assume_sync %d) differs from a fresh one: axis %d / %d, segments %u / %u\n",
-                                  tensor->name, ggml_op_name(tensor->op), (int) assume_sync, (int) cached.axis, (int) fresh.axis,
-                                  cached.n_segments, fresh.n_segments);
-                }
-                it->second.first = fresh;
-            }
-        }
-    }
-
     if (it == buf_ctx->split_state_cache.end()) {
-        g_meta_ss_n[0]++;
         buf_ctx->split_state_cache[key].first = calculate_split_state();
         memcpy(buf_ctx->split_state_cache[key].second, tensor, sizeof(buf_ctx->split_state_cache[key].second));
         if (buf_ctx->debug > 0) {
@@ -1667,7 +1597,6 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(co
         auto fit = buf_ctx->ss_fast.find((uintptr_t) tensor * 2 + (assume_sync ? 1 : 0));
         if (fit != buf_ctx->ss_fast.end() &&
                 memcmp(fit->second.bytes, (const char *) tensor, ggml_backend_meta_buffer_context::nbtc) == 0) {
-            g_meta_ss_n[3]++;
             return fit->second.ss;
         }
     }
@@ -3254,10 +3183,6 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
     const int64_t bt_cols = backend_ctx->n_subgraphs > 0
         ? backend_ctx->backend_configs[0].cgraphs[0].cgraph_main->nodes[backend_ctx->backend_configs[0].cgraphs[0].cgraph_main->n_nodes - 1]->ne[1]
         : 0;
-    if (needs_rebuild) {
-        g_meta_ss_n[0] = g_meta_ss_n[1] = g_meta_ss_n[2] = g_meta_ss_n[3] = 0;
-        g_meta_n_plans++;
-    }
     if (backend_ctx->plan_only) {
         return GGML_STATUS_SUCCESS;
     }
