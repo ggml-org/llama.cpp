@@ -1568,7 +1568,8 @@ static bool rpc_check_node(const ggml_tensor * node) {
 
 class rpc_server {
 public:
-    rpc_server(std::vector<ggml_backend_t> all_backends, const char * cache_dir)
+    rpc_server(std::vector<ggml_backend_t> all_backends, const char * cache_dir,
+               ggml_backend_dev_t expert_cache_dev, size_t expert_cache_size)
         : backends(std::move(all_backends)), cache_dir(cache_dir) {
         stored_graphs.resize(backends.size());
         comm_states.resize(backends.size());
@@ -1579,6 +1580,7 @@ public:
         };
         req_ctx.reset(ggml_init(params));
         GGML_ASSERT(req_ctx != nullptr);
+        init_hot_expert_cache(expert_cache_dev, expert_cache_size);
     }
     ~rpc_server();
 
@@ -1663,7 +1665,131 @@ private:
     // SET_TENSOR data is received in chunks through this buffer
     std::vector<uint8_t> set_tensor_buf;
     ggml_context_ptr req_ctx;
+
+    // VRAM cache for CPU-resident MoE experts.
+    using hot_expert_init_t       = bool (*)(ggml_backend_t, size_t);
+    using hot_expert_mul_mat_id_t = bool (*)(ggml_backend_t, ggml_backend_t, ggml_tensor *);
+    using hot_expert_invalidate_t = void (*)(ggml_backend_t, void *, size_t);
+
+    ggml_backend_t          hot_cuda_backend  = nullptr;
+    hot_expert_mul_mat_id_t hot_mmid_fn       = nullptr;
+    hot_expert_invalidate_t hot_invalidate_fn = nullptr;
+
+    void init_hot_expert_cache(ggml_backend_dev_t cache_dev, size_t cache_size);
+    void hot_invalidate_buffer(ggml_backend_buffer_t buffer);
+    ggml_status compute_graph_maybe_hot(uint32_t device, ggml_cgraph * graph);
 };
+
+void rpc_server::init_hot_expert_cache(ggml_backend_dev_t cache_dev, size_t cache_size) {
+    if (cache_size == 0) {
+        return;
+    }
+    // the cache lives on cache_dev, or on the GPU with the most free memory
+    ggml_backend_t chosen = nullptr;
+    size_t best_free = 0;
+    for (ggml_backend_t b : backends) {
+        ggml_backend_dev_t dev = ggml_backend_get_device(b);
+        const auto type = ggml_backend_dev_type(dev);
+        if (type != GGML_BACKEND_DEVICE_TYPE_GPU && type != GGML_BACKEND_DEVICE_TYPE_IGPU) {
+            continue;
+        }
+        if (ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_cuda_hot_expert_init") == nullptr) {
+            continue;
+        }
+        if (cache_dev != nullptr) {
+            if (dev == cache_dev) {
+                chosen = b;
+                break;
+            }
+            continue;
+        }
+        size_t free_m = 0, total_m = 0;
+        ggml_backend_dev_memory(dev, &free_m, &total_m);
+        if (free_m > best_free) {
+            best_free = free_m;
+            chosen = b;
+        }
+    }
+    if (!chosen) {
+        LOG_WARN("[%s] expert cache requested, but no device supports it\n", __func__);
+        return;
+    }
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(chosen));
+    auto init_fn      = (hot_expert_init_t)       ggml_backend_reg_get_proc_address(reg, "ggml_cuda_hot_expert_init");
+    hot_mmid_fn       = (hot_expert_mul_mat_id_t) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_hot_expert_mul_mat_id");
+    hot_invalidate_fn = (hot_expert_invalidate_t) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_hot_expert_invalidate");
+    if (init_fn && hot_mmid_fn && hot_invalidate_fn && init_fn(chosen, cache_size)) {
+        hot_cuda_backend = chosen;
+        LOG_INFO("[%s] expert cache: %zu MiB on %s\n", __func__, cache_size / (1024 * 1024), ggml_backend_name(chosen));
+    } else {
+        hot_mmid_fn       = nullptr;
+        hot_invalidate_fn = nullptr;
+    }
+}
+
+void rpc_server::hot_invalidate_buffer(ggml_backend_buffer_t buffer) {
+    if (buffer && hot_cuda_backend && hot_invalidate_fn && ggml_backend_buffer_is_host(buffer)) {
+        hot_invalidate_fn(hot_cuda_backend, ggml_backend_buffer_get_base(buffer), ggml_backend_buffer_get_size(buffer));
+    }
+}
+
+ggml_status rpc_server::compute_graph_maybe_hot(uint32_t device, ggml_cgraph * graph) {
+    ggml_backend_t backend = backends[device];
+    if (!hot_cuda_backend || !hot_mmid_fn ||
+        ggml_backend_dev_type(ggml_backend_get_device(backend)) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+        return ggml_backend_graph_compute_async(backend, graph);
+    }
+
+    auto is_eligible = [](const ggml_tensor * node) -> bool {
+        if (!node || node->op != GGML_OP_MUL_MAT_ID) {
+            return false;
+        }
+        const ggml_tensor * s0 = node->src[0];
+        const ggml_tensor * s1 = node->src[1];
+        const ggml_tensor * s2 = node->src[2];
+        return s0 && s1 && s2 && s0->ne[2] > 1 && ggml_is_quantized(s0->type) &&
+               s1->type == GGML_TYPE_F32 && node->type == GGML_TYPE_F32 && s2->type == GGML_TYPE_I32;
+    };
+
+    bool any_eligible = false;
+    for (int i = 0; i < graph->n_nodes; i++) {
+        if (is_eligible(graph->nodes[i])) {
+            any_eligible = true;
+            break;
+        }
+    }
+    if (!any_eligible) {
+        return ggml_backend_graph_compute_async(backend, graph);
+    }
+
+    auto run_cpu_slice = [&](int start, int count) -> ggml_status {
+        if (count <= 0) {
+            return GGML_STATUS_SUCCESS;
+        }
+        ggml_cgraph sub = *graph;
+        sub.nodes   = graph->nodes + start;
+        sub.n_nodes = count;
+        return ggml_backend_graph_compute(backend, &sub);
+    };
+
+    int run_start = 0;
+    for (int i = 0; i < graph->n_nodes; i++) {
+        if (is_eligible(graph->nodes[i])) {
+            ggml_status st = run_cpu_slice(run_start, i - run_start);
+            if (st != GGML_STATUS_SUCCESS) {
+                return st;
+            }
+            if (!hot_mmid_fn(hot_cuda_backend, backend, graph->nodes[i])) {
+                st = run_cpu_slice(i, 1);
+                if (st != GGML_STATUS_SUCCESS) {
+                    return st;
+                }
+            }
+            run_start = i + 1;
+        }
+    }
+    return run_cpu_slice(run_start, graph->n_nodes - run_start);
+}
 
 void rpc_server::hello(rpc_msg_hello_rsp & response) {
     response.major = RPC_PROTO_MAJOR_VERSION;
@@ -1887,6 +2013,7 @@ bool rpc_server::free_buffer(const rpc_msg_free_buffer_req & request) {
             sg.second.graph = nullptr;
         }
     }
+    hot_invalidate_buffer(buffer);
     ggml_backend_buffer_free(buffer);
     buffers.erase(buffer);
     return true;
@@ -1900,6 +2027,7 @@ bool rpc_server::buffer_clear(const rpc_msg_buffer_clear_req & request) {
         LOG_ERROR("[%s] buffer not found\n", __func__);
         return false;
     }
+    hot_invalidate_buffer(buffer);
     ggml_backend_buffer_clear(buffer, request.value);
     return true;
 }
@@ -2255,7 +2383,7 @@ bool rpc_server::graph_compute(const std::vector<uint8_t> & input) {
     }
     const std::chrono::duration<double, std::milli> deserialize_ms = std::chrono::steady_clock::now() - t_deserialize;
 
-    ggml_status status = ggml_backend_graph_compute_async(backends[device], graph);
+    ggml_status status = compute_graph_maybe_hot(device, graph);
     GGML_ASSERT(status == GGML_STATUS_SUCCESS && "Unsuccessful graph computations are not supported with RPC");
     sg.graph = graph;
     LOG_DBG3("[%s] device: %u, graph build: %.3f ms\n", __func__, device, deserialize_ms.count());
@@ -2274,7 +2402,7 @@ bool rpc_server::graph_recompute(const rpc_msg_graph_recompute_req & request) {
     }
     ggml_cgraph * graph = it->second.graph;
     LOG_DBG("[%s] device: %u, uid: %" PRIu64 "\n", __func__, device, request.uid);
-    ggml_status status = ggml_backend_graph_compute_async(backends[device], graph);
+    ggml_status status = compute_graph_maybe_hot(device, graph);
     GGML_ASSERT(status == GGML_STATUS_SUCCESS && "Unsuccessful graph computations are not supported with RPC");
     return true;
 }
@@ -2635,6 +2763,7 @@ rpc_server::~rpc_server() {
         comm_free_device(dev_id);
     }
     for (auto buffer : buffers) {
+        hot_invalidate_buffer(buffer);
         ggml_backend_buffer_free(buffer);
     }
 }
@@ -2666,8 +2795,8 @@ static bool rpc_serve(const socket_ptr & sock, rpc_server & server, handler_t ha
 }
 
 static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const char * cache_dir,
-                             socket_ptr sock) {
-    rpc_server server(backends, cache_dir);
+                             ggml_backend_dev_t expert_cache_dev, size_t expert_cache_size, socket_ptr sock) {
+    rpc_server server(backends, cache_dir, expert_cache_dev, expert_cache_size);
     uint8_t cmd;
     if (!sock->recv_data(&cmd, 1)) {
         return;
@@ -2772,7 +2901,8 @@ static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const
 }
 
 void ggml_backend_rpc_start_server(const char * endpoint, const char * cache_dir,
-                                   size_t n_threads, size_t n_devices, ggml_backend_dev_t * devices) {
+                                   size_t n_threads, size_t n_devices, ggml_backend_dev_t * devices,
+                                   ggml_backend_dev_t expert_cache_dev, size_t expert_cache_size) {
     if (n_devices == 0 || devices == nullptr) {
         LOG_ERROR("Invalid arguments to ggml_backend_rpc_start_server\n");
         return;
@@ -2833,7 +2963,7 @@ void ggml_backend_rpc_start_server(const char * endpoint, const char * cache_dir
             return;
         }
         LOG_INFO("Accepted client connection\n");
-        rpc_serve_client(backends, cache_dir, client_socket);
+        rpc_serve_client(backends, cache_dir, expert_cache_dev, expert_cache_size, client_socket);
         LOG_INFO("Client connection closed\n");
     }
     rpc_transport_shutdown();

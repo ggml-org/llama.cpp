@@ -2294,6 +2294,8 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     return false;
 }
 
+#include "hot-expert-cache.cuh"
+
 // returns true when ggml_cuda_mul_mat_id takes the fallback path that requires stream synchronization
 // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
 static bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int cc) {
@@ -4879,6 +4881,15 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_get_features") == 0) {
         return (void *)ggml_backend_cuda_get_features;
+    }
+    if (strcmp(name, "ggml_cuda_hot_expert_init") == 0) {
+        return (void *)ggml_cuda_hot_expert_init;
+    }
+    if (strcmp(name, "ggml_cuda_hot_expert_mul_mat_id") == 0) {
+        return (void *)ggml_cuda_hot_expert_mul_mat_id;
+    }
+    if (strcmp(name, "ggml_cuda_hot_expert_invalidate") == 0) {
+        return (void *)ggml_cuda_hot_expert_invalidate;
     }
     return nullptr;
 }
