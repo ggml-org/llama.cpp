@@ -58,12 +58,6 @@ bool ggml_sycl_mul_mat_vec_moe_gemv_tokens(enum ggml_type type, const void * vx,
                                            size_t row_stride, size_t y_row_stride, size_t dst_row_stride,
                                            int ids_tok_stride, size_t y_tok_stride, size_t dst_tok_stride,
                                            dpct::queue_ptr stream);
-// GGML_SYCL_MMID_DEDUP: as the _tokens functions, but an expert chosen by several tokens is read once (2..16 tokens;
-// reordered = Q4_K reorder layout, else the MoE GEMV decoders Q8_0 (with GGML_SYCL_MOE_GEMV_Q8) / Q4_K / Q5_K / Q5_1)
-bool ggml_sycl_mul_mat_vec_moe_dedup(enum ggml_type type, bool reordered, const void * vx, const void * vy,
-                                     const int32_t * ids, int n_used, int ntok, float * dst, int ncols, int nrows,
-                                     size_t expert_stride, size_t row_stride, size_t y_row_stride, size_t dst_row_stride,
-                                     int ids_tok_stride, size_t y_tok_stride, size_t dst_tok_stride, dpct::queue_ptr stream);
 bool ggml_sycl_mul_mat_vec_q_id_reorder_tokens(
     enum ggml_type src0_type, const void * vx_base, const void * vy, const int32_t * ids_dev, float * dst_base,
     int ncols, int nrows, int n_experts_used, int ntok, size_t expert_weight_stride, size_t dst_row_stride,
