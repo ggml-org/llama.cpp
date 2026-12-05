@@ -89,7 +89,8 @@ void rms_norm(uint num_iters) {
 
 #if RMS_NORM_ROPE_FUSION
             for (uint col = tid; col < ncols; col += BLOCK_SIZE) {
-                const FLOAT_TYPE xi = FLOAT_TYPE(data_a[a_offset + col]);
+                // The min clamp is a workaround for an Nvidia compiler bug
+                const FLOAT_TYPE xi = FLOAT_TYPE(data_a[a_offset + min(col, ncols - 1)]);
                 sum += xi * xi;
             }
 #else
@@ -140,7 +141,8 @@ void rms_norm(uint num_iters) {
 
 #if RMS_NORM_ROPE_FUSION
             for (uint col = tid; col < ncols; col += BLOCK_SIZE) {
-                FLOAT_TYPE value = scale * FLOAT_TYPE(data_a[a_offset + col]);
+                // The min clamp is a workaround for an Nvidia compiler bug
+                FLOAT_TYPE value = scale * FLOAT_TYPE(data_a[a_offset + min(col, ncols - 1)]);
                 if (do_multiply) {
                     value *= FLOAT_TYPE(data_b[b_offset + fastmod(col, p.ne10)]);
                 }

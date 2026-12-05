@@ -5,6 +5,7 @@
 #include "mtmd-audio.h"
 #include "mtmd-subcontext.h"
 #include "mtmd-helper.h"
+#include "mtmd-helper-impl.h"
 #include "mtmd-image.h"
 #include "mtmd-internal.h"
 #include "models/models.h"
@@ -858,7 +859,7 @@ MAKE_TEST(test_audio_log_mel_blocks) {
     const int n_mel    = 80;
     const int n_fft    = 400;
     const int hop      = 160;
-    const int n_frames = 8192 + 100; // long audio is split into blocks of 8192 frames
+    const int n_frames = 8192 + 100; // long audio is split into blocks, 8192 is a block boundary
 
     mtmd_audio_cache cache;
     cache.fill_sin_cos_table(n_fft);
@@ -1185,6 +1186,62 @@ MAKE_TEST(test_kokoro_tts_template) {
             t.log("Expected: " + c[2]);
             t.log("Actual  : " + out);
         }
+    }
+}
+
+MAKE_TEST(test_fish_dac_chunks) {
+    const auto drama = MTMD_GEN_AUDIO_TYPE_DRAMA3;
+    const auto fish  = MTMD_GEN_AUDIO_TYPE_FISH_S2;
+    struct test_case {
+        mtmd_gen_audio_type type;
+        bool stream;
+        size_t frames;
+        std::vector<size_t> before_eos;
+        std::vector<size_t> at_flush;
+    };
+    const std::vector<test_case> cases = {
+        { drama, true,   0, {},          {} },
+        { drama, true,   1, {1},         {} },
+        { drama, true,   2, {1},         {1} },
+        { drama, true,   7, {1},         {6} },
+        { drama, true,   8, {1, 7},      {} },
+        { drama, true,  17, {1, 7, 7},   {2} },
+        { fish,  true,   2, {},          {2} },
+        { fish,  true,   7, {7},         {} },
+        { fish,  true,  17, {7, 7},      {3} },
+        { drama, false,  2, {},          {2} },
+        { drama, false, 70, {},          {64, 6} },
+    };
+    for (const auto & c : cases) {
+        const std::string name = std::string(c.type == drama ? "Drama 3" : "Fish S2") +
+            (c.stream ? " stream " : " full ") + std::to_string(c.frames);
+        size_t n_decoded = 0;
+        std::vector<size_t> chunks;
+        std::vector<float> pcm;
+        // A frame contains its 2048 sample indices, so a skipped or repeated frame breaks the ramp.
+        auto decode = [&](size_t first, size_t n) {
+            chunks.push_back(n);
+            for (size_t i = first * 2048; i < (first + n) * 2048; ++i) {
+                pcm.push_back((float) i);
+            }
+            return true;
+        };
+        for (size_t frames = 1; frames <= c.frames; ++frames) {
+            mtmd_helper_fish_dac_decode(c.type, frames, n_decoded, c.stream, false, decode);
+        }
+        t.assert_true(name + " before EOS", chunks == c.before_eos);
+        chunks.clear();
+        mtmd_helper_fish_dac_decode(c.type, c.frames, n_decoded, c.stream, true, decode);
+        t.assert_true(name + " flush", chunks == c.at_flush);
+        chunks.clear();
+        mtmd_helper_fish_dac_decode(c.type, c.frames, n_decoded, c.stream, true, decode);
+        t.assert_true(name + " second flush", chunks.empty());
+        t.assert_equal(name + " samples", c.frames * 2048, pcm.size());
+        bool contiguous = true;
+        for (size_t i = 0; i < pcm.size(); ++i) {
+            contiguous = contiguous && pcm[i] == (float) i;
+        }
+        t.assert_true(name + " sample order", contiguous);
     }
 }
 

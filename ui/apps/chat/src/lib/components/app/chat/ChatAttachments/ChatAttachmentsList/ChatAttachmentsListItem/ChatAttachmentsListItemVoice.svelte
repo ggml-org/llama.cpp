@@ -1,7 +1,6 @@
 <!--
 	An audio attachment drawn as a clip: a playable waveform, and for a voice message its transcript under it, open while
-	it comes in and after, unless the Collapse transcripts setting folds it (then it opens on hover, keyboard focus or a
-	tap). `sm` is the chip in the chat form, `md` the clip in a sent message. A clip
+	it comes in and after. `sm` is the chip in the chat form, `md` the clip in a sent message. A clip
 	stored without peaks (an older message, an uploaded file) gets them computed from its audio.
 -->
 <script lang="ts">
@@ -13,8 +12,8 @@
 	} from '@ggml-org/llama-ui/voice';
 	import { X } from '@lucide/svelte';
 	import { ActionIcon } from '#lib/components/app/index.ts';
-	import { SETTINGS_KEYS, VOICE_MESSAGE_LABEL } from '#lib/constants/index.ts';
-	import { settingsStore, voiceTranscriptsStore } from '#lib/stores/index.ts';
+	import { VOICE_MESSAGE_LABEL } from '#lib/constants/index.ts';
+	import { voiceTranscriptsStore } from '#lib/stores/index.ts';
 	import type { ChatAttachmentDisplayItem } from '#lib/types/index.ts';
 	import { audioUrl, lazyPeaks, voiceAttachmentSource } from '#lib/utils/voice-attachment.ts';
 
@@ -51,7 +50,6 @@
 			? spokenLength(transcript, peaks, source.durationMs, playbackMs)
 			: null
 	);
-	let collapsed = $derived(settingsStore.config[SETTINGS_KEYS.VOICE_COLLAPSE_TRANSCRIPTS] === true);
 
 	// an object URL lives as long as the clip is on screen
 	$effect(() => {
@@ -102,11 +100,9 @@
 	data-slot="chat-attachment-voice"
 	data-voice={source.voice || undefined}
 >
-	{#key collapsed}
-		<VoiceTranscriptReveal defaultOpen={!collapsed} {errorReason} {spoken} {status} {transcript}>
-			<VoiceWaveform bind:playbackMs durationMs={source.durationMs} {label} {peaks} {size} {src} />
-		</VoiceTranscriptReveal>
-	{/key}
+	<VoiceTranscriptReveal defaultOpen {errorReason} {spoken} {status} {transcript}>
+		<VoiceWaveform bind:playbackMs durationMs={source.durationMs} {label} {peaks} {size} {src} />
+	</VoiceTranscriptReveal>
 
 	{#if !source.voice}
 		<p class="mt-1 truncate px-1 text-caption text-muted-foreground">{source.name}</p>

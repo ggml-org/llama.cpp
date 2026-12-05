@@ -7,7 +7,11 @@
 	import ToolCallTitle from './ToolCallTitle.svelte';
 	import { simpleToolArgFields } from '@ggml-org/llama-harness';
 	import { Loader2 } from '@lucide/svelte';
-	import { MarkdownContent, SyntaxHighlightedCode } from '#lib/components/app/index.ts';
+	import {
+		ChatAttachmentsGalleryImage,
+		MarkdownContent,
+		SyntaxHighlightedCode
+	} from '#lib/components/app/index.ts';
 	import { MAX_HEIGHT_CODE_BLOCK } from '#lib/constants/index.ts';
 	import { AttachmentType, FileTypeText, MimeTypeAudio, ToolResultKind } from '#lib/enums/index.ts';
 	import type { AgenticSection, DatabaseMessageExtra, ToolResultLine } from '#lib/types/index.ts';
@@ -145,11 +149,9 @@
 										</audio>
 									</div>
 								{:else}
-									<img
-										alt={line.media.name}
-										class="mt-2 mb-2 h-auto max-w-full rounded-lg"
-										loading="lazy"
-										src={line.media.base64Url}
+									<ChatAttachmentsGalleryImage
+										image={line.media}
+										imageClass="mt-2 mb-2 h-auto max-w-full rounded-lg"
 									/>
 								{/if}
 							{/if}

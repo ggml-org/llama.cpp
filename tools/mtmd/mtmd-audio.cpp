@@ -1,5 +1,6 @@
 #include "mtmd-audio.h"
 #include "mtmd-subcontext.h"
+#include "models/models.h"
 
 #include <cfloat>
 #include <cmath>
@@ -874,7 +875,28 @@ bool mtmd_audio_preprocessor_mimo_audio::process(const float *                 s
         return false;
     }
 
-    output.push_back(std::move(out));
+    // the reference cuts the mel of the whole clip in segments and encodes each one on its own
+    const int64_t n_seg = (int64_t) hparams.audio_chunk_len * hparams.audio_sample_rate / hparams.audio_hop_len;
+    if (n_seg <= 0 || out.n_len <= n_seg) {
+        output.push_back(std::move(out));
+        return true;
+    }
+    for (int64_t off = 0; off < out.n_len; off += n_seg) {
+        const int64_t n_len = std::min(n_seg, out.n_len - off);
+        // a tail under 3 frames gives no token after the stride-2 convs, the reference drops it too
+        if (n_len < 3) {
+            break;
+        }
+        mtmd_audio_mel seg;
+        seg.n_mel     = out.n_mel;
+        seg.n_len     = n_len;
+        seg.n_len_org = n_len;
+        seg.data.resize((size_t) seg.n_mel * n_len);
+        for (int64_t m = 0; m < out.n_mel; m++) {
+            std::copy_n(out.data.begin() + (size_t) m * out.n_len + off, n_len, seg.data.begin() + (size_t) m * n_len);
+        }
+        output.push_back(std::move(seg));
+    }
     return true;
 }
 
@@ -1341,10 +1363,14 @@ bool mtmd_audio_preprocessor_chatterbox_ref::process(const float *              
         }
     }
 
-    // entry 0: torchaudio kaldi.fbank of CAMPPlus
+    using cbx = mtmd_graph_chatterbox;
+    const size_t gen_cap = (size_t) cbx::ref_sec_max * sr;
+    const size_t t3_cap  = (size_t) (is_mtl ? cbx::t3_ref_sec_max_mtl : cbx::t3_ref_sec_max_turbo) * sr;
+
+    // entry 0: torchaudio kaldi.fbank of CAMPPlus, on the flow-capped clip like the reference x-vector
     {
         mtmd_audio_mel out;
-        if (!mtmd_audio_kaldi_fbank(fbank_cache, pcm.data(), pcm.size(), hparams.n_mel_bins, 1.0f, out)) {
+        if (!mtmd_audio_kaldi_fbank(fbank_cache, pcm.data(), std::min(pcm.size(), gen_cap), hparams.n_mel_bins, 1.0f, out)) {
             return false;
         }
         output.push_back(std::move(out));
@@ -1367,8 +1393,6 @@ bool mtmd_audio_preprocessor_chatterbox_ref::process(const float *              
         output.push_back(std::move(out));
         return true;
     };
-    const size_t gen_cap = (size_t) 10 * sr;
-    const size_t t3_cap  = (size_t) (is_mtl ? 6 : 15) * sr;
     if (!s3tok_entry(gen_cap) || !s3tok_entry(t3_cap)) {
         return false;
     }
@@ -1424,6 +1448,17 @@ bool mtmd_audio_preprocessor_chatterbox_ref::process(const float *              
     return true;
 }
 
+// length of the chunks when n_samples is cut in equal chunks of at most max_samples, so that no chunk is a short tail
+// max_samples <= 0: no chunking
+static size_t mtmd_audio_even_chunk_len(size_t n_samples, int64_t max_samples) {
+    if (max_samples <= 0 || n_samples <= (size_t) max_samples) {
+        return n_samples;
+    }
+    const size_t n_max    = (size_t) max_samples;
+    const size_t n_chunks = (n_samples + n_max - 1) / n_max;
+    return (n_samples + n_chunks - 1) / n_chunks;
+}
+
 //
 // mtmd_audio_preprocessor_conformer
 //
@@ -1462,13 +1497,15 @@ bool mtmd_audio_preprocessor_conformer::process(const float *                 sa
     GGML_ASSERT(!cache.cos_vals.empty());
     GGML_ASSERT(!cache.filters.data.empty());
 
-    mtmd_audio_mel out_full;
-    bool           ok = log_mel_spectrogram(samples, n_samples, mel_config, shape_only, out_full);
-    if (!ok) {
-        return false;
+    // each chunk is normalized and encoded on its own
+    const size_t n_chunk = mtmd_audio_even_chunk_len(n_samples, (int64_t) hparams.audio_chunk_len * hparams.audio_sample_rate);
+    for (size_t start = 0; start < n_samples; start += n_chunk) {
+        mtmd_audio_mel out;
+        if (!log_mel_spectrogram(samples + start, std::min(n_chunk, n_samples - start), mel_config, shape_only, out)) {
+            return false;
+        }
+        output.push_back(std::move(out));
     }
-
-    output.push_back(std::move(out_full));
     return true;
 }
 
@@ -1816,43 +1853,49 @@ bool mtmd_audio_preprocessor_parakeet::process(const float * samples,
         return false;
     }
 
-    mtmd_audio_mel out_full;
-    if (!log_mel(samples, n_samples_in, out_full, shape_only)) {
-        return false;
-    }
+    // each chunk is normalized and encoded on its own
+    const size_t n_chunk = mtmd_audio_even_chunk_len(n_samples_in, (int64_t) hparams.audio_chunk_len * hparams.audio_sample_rate);
+    for (size_t start = 0; start < n_samples_in; start += n_chunk) {
+        const size_t n_cur = std::min(n_chunk, n_samples_in - start);
 
-    // Per-feature normalization (only on valid frames)
-    {
-        const double eps = 1e-5;
-        int valid_frames = n_samples_in / hparams.audio_hop_len;
+        mtmd_audio_mel out_full;
+        if (!log_mel(samples + start, n_cur, out_full, shape_only)) {
+            return false;
+        }
 
-        for (int j = 0; j < out_full.n_mel; j++) {
-            double sum = 0.0;
-            double sq_diff_sum = 0.0;
+        // Per-feature normalization (only on valid frames)
+        {
+            const double eps = 1e-5;
+            int valid_frames = n_cur / hparams.audio_hop_len;
 
-            // Calculate Mean ONLY on valid audio frames
-            for (int i = 0; i < valid_frames; i++) {
-                sum += (double)out_full.data[j * out_full.n_len + i];
-            }
-            double mean = sum / valid_frames;
+            for (int j = 0; j < out_full.n_mel; j++) {
+                double sum = 0.0;
+                double sq_diff_sum = 0.0;
 
-            // Calculate Variance ONLY on valid audio frames
-            for (int i = 0; i < valid_frames; i++) {
-                double diff = (double)out_full.data[j * out_full.n_len + i] - mean;
-                sq_diff_sum += diff * diff;
-            }
+                // Calculate Mean ONLY on valid audio frames
+                for (int i = 0; i < valid_frames; i++) {
+                    sum += (double)out_full.data[j * out_full.n_len + i];
+                }
+                double mean = sum / valid_frames;
 
-            double std_dev = std::sqrt(sq_diff_sum / (valid_frames - 1.0));
-            double denominator = std_dev + eps;
+                // Calculate Variance ONLY on valid audio frames
+                for (int i = 0; i < valid_frames; i++) {
+                    double diff = (double)out_full.data[j * out_full.n_len + i] - mean;
+                    sq_diff_sum += diff * diff;
+                }
 
-            // Apply to ALL frames (including the padded ones)
-            for (int i = 0; i < out_full.n_len; i++) {
-                out_full.data[j * out_full.n_len + i] = (float)((out_full.data[j * out_full.n_len + i] - mean) / denominator);
+                double std_dev = std::sqrt(sq_diff_sum / (valid_frames - 1.0));
+                double denominator = std_dev + eps;
+
+                // Apply to ALL frames (including the padded ones)
+                for (int i = 0; i < out_full.n_len; i++) {
+                    out_full.data[j * out_full.n_len + i] = (float)((out_full.data[j * out_full.n_len + i] - mean) / denominator);
+                }
             }
         }
-    }
 
-    output.push_back(std::move(out_full));
+        output.push_back(std::move(out_full));
+    }
     return true;
 }
 
@@ -1934,8 +1977,8 @@ void mtmd_audio_preprocessor_zonos3_spk::initialize() {
 
 bool mtmd_audio_preprocessor_zonos3_spk::process(const float * samples, size_t n_samples, std::vector<mtmd_audio_mel> & output,
                                                  bool /*shape_only*/) const {
-    // the reference uses the first 60 s, on the int16 sample scale
-    const size_t n = std::min(n_samples, (size_t) hparams.audio_sample_rate * 60);
+    // on the int16 sample scale
+    const size_t n = std::min(n_samples, (size_t) hparams.audio_sample_rate * mtmd_hparams::zonos3_max_spk_seconds);
     mtmd_audio_mel out;
     if (!mtmd_audio_kaldi_fbank(cache, samples, n, hparams.n_mel_bins, 32768.0f, out)) {
         return false;
@@ -2336,14 +2379,38 @@ bool mtmd_audio_preprocessor_muse_spark_audio::process(
     const int64_t fold     = hparams.audio_samples_per_token();
     const int64_t n_padded = ((int64_t) n_samples + fold - 1) / fold * fold;
 
-    mtmd_audio_mel mel;
-    mel.n_len     = n_padded;
-    mel.n_len_org = (int64_t) n_samples;
-    mel.n_mel     = 1;
-    mel.data.assign((size_t) n_padded, 0.0f);
-    std::copy(samples, samples + n_samples, mel.data.begin());
-
     output.clear();
-    output.push_back(std::move(mel));
+    if (hparams.audio_chunk_len <= 0) {
+        // speaker references (spk_ref) are not chunked
+        mtmd_audio_mel mel;
+        mel.n_len     = n_padded;
+        mel.n_len_org = (int64_t) n_samples;
+        mel.n_mel     = 1;
+        mel.data.assign((size_t) n_padded, 0.0f);
+        std::copy(samples, samples + n_samples, mel.data.begin());
+        output.push_back(std::move(mel));
+        return true;
+    }
+
+    // each chunk re-reads audio_n_ctx samples before its start, so the causal convs give the same output as one pass
+    const int64_t n_ctx   = hparams.audio_n_ctx;
+    const int64_t n_chunk = (int64_t) hparams.audio_chunk_len * hparams.audio_sample_rate / fold * fold;
+    GGML_ASSERT(n_chunk > 0 && n_ctx % fold == 0);
+
+    std::vector<float> audio((size_t) n_padded, 0.0f);
+    std::copy(samples, samples + n_samples, audio.begin());
+
+    for (int64_t start = 0; start < n_padded; start += n_chunk) {
+        const int64_t beg = std::max<int64_t>(0, start - n_ctx);
+        const int64_t end = std::min(n_padded, start + n_chunk);
+
+        mtmd_audio_mel mel;
+        mel.n_len     = end - beg;
+        mel.n_len_org = end - beg;
+        mel.n_mel     = 1;
+        mel.n_ctx     = start - beg;
+        mel.data.assign(audio.begin() + beg, audio.begin() + end);
+        output.push_back(std::move(mel));
+    }
     return true;
 }
