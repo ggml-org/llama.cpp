@@ -49,9 +49,7 @@ static void spec_retune(
         const llama_model * model,
         llama_seq_id seq_id,
         float temp,
-        uint32_t seed,
-        int32_t top_k = 0,
-        float top_p = 1.0f) {
+        uint32_t seed) {
     if (cfg.size() != smpls.size()) {
         const size_t n_old = cfg.size();
         cfg.resize(smpls.size());
@@ -398,7 +396,7 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
 
             // result_q is only set when the caller wants rejection, so it also gates the retune
             if (dp.result_q) {
-                spec_retune(smpls, smpls_cfg, llama_get_model(ctx_dft), seq_id, dp.temp, dp.seed, dp.top_k, dp.top_p);
+                spec_retune(smpls, smpls_cfg, llama_get_model(ctx_dft), seq_id, dp.temp, dp.seed);
             }
 
             // a reset reseeds the chain, which breaks probabilistic drafting
@@ -2816,7 +2814,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
             // result_q is only set when the caller wants rejection, so it also gates the retune
             if (dp.result_q) {
-                spec_retune(smpls, smpls_cfg, llama_get_model(ctx_dft), seq_id, dp.temp, dp.seed, dp.top_k, dp.top_p);
+                spec_retune(smpls, smpls_cfg, llama_get_model(ctx_dft), seq_id, dp.temp, dp.seed);
             }
 
             // a reset reseeds the chain, which breaks probabilistic drafting

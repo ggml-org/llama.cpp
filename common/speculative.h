@@ -79,10 +79,6 @@ struct common_speculative_draft_params {
     // the target's temp and seed, read only when the drafter samples probabilistically
     float    temp = 1.0f;
     uint32_t seed = LLAMA_DEFAULT_SEED;
-
-    // the target's top-k and top-p, read only with LLAMA_SPEC_DRAFT_MATCH_TARGET=1 (spec_retune)
-    int32_t  top_k = 0;
-    float    top_p = 1.0f;
 };
 
 common_speculative_draft_params & common_speculative_get_draft_params(common_speculative * spec, llama_seq_id seq_id);
