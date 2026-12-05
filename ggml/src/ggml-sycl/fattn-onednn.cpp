@@ -421,9 +421,6 @@ static bool fa_pgemm(ggml_backend_sycl_context & ctx, ggml_tensor * dst, const s
     static const int min_q  = fa_pgemm_env("GGML_SYCL_FA_PGEMM_MIN_Q", 256);
     static const int min_kv = fa_pgemm_env("GGML_SYCL_FA_PGEMM_MIN_KV", 2048);
     static const int smx    = fa_pgemm_env("GGML_SYCL_FA_PGEMM_SMX", 0);
-    // GGML_SYCL_FA_PGEMM_PROF=1 (diagnostic; needs GGML_SYCL_QUEUE_PROFILING=1): a profiling barrier after each phase,
-    // GPU time per phase summed per call, printed every 32 calls (the barriers themselves cost a little)
-    static const int prof   = fa_pgemm_env("GGML_SYCL_FA_PGEMM_PROF", 0);
     // GGML_SYCL_FA_PGEMM_RB=N (mode 1 only; 0 / unset = off = one block of all R rows, the path as before): the rows of a
     // KV head are processed in blocks of N rows, each block with its own pass over the key tiles, so that the block's
     // S (N x T f32), P (N x T f16) and O (N x d f32) stay in the L2 and a larger key tile (GGML_SYCL_FA_PGEMM_TILE)
@@ -461,13 +458,6 @@ static bool fa_pgemm(ggml_backend_sycl_context & ctx, ggml_tensor * dst, const s
     float *                          Mp = ML.get();
     float *                          Lp = Mp + H * q;
     const int64_t                    nr = H * q;
-    std::vector<std::pair<int, sycl::event>> marks;
-    auto mark = [&](int ph) {
-        if (prof) {
-            marks.emplace_back(ph, stream->ext_oneapi_submit_barrier());
-        }
-    };
-    mark(-1);
     stream->memset(Op, 0, (size_t) H * q * d * sizeof(float));
     stream->parallel_for(sycl::range<1>((size_t) nr), [=](sycl::id<1> i) {
         Mp[i] = -INFINITY;
@@ -482,16 +472,13 @@ static bool fa_pgemm(ggml_backend_sycl_context & ctx, ggml_tensor * dst, const s
             const int64_t Tt = std::min<int64_t>(T, seq - t0);
             const auto    g1 = fa_pgemm_get(eng, R, Tt, d, d, 1, krs, T, false, nbat, R * d, khs, R * T);
             fa_pgemm_run(ctx, eng, strm, *g1, Qf, K_ptr + t0 * krs, S.get());
-            mark(1);
             if (smx) {
                 fa_pgemm_softmax_v(stream, S.get(), P.get(), T, nbat * R, Tt, q, mk + t0, mrs, scale_div, Mp, Lp, Op, d);
             } else {
                 fa_pgemm_softmax(stream, S.get(), P.get(), T, nbat * R, Tt, q, mk + t0, mrs, scale_div, Mp, Lp, Op, d);
             }
-            mark(2);
             const auto g2 = fa_pgemm_get(eng, R, d, Tt, T, vrs, 1, d, true, nbat, R * T, vhs, R * d);
             fa_pgemm_run(ctx, eng, strm, *g2, P.get(), V_ptr + t0 * vrs, Op);
-            mark(3);
         }
     }
     for (int64_t g = 0; on < 2 && g < Hkv; ++g) {
@@ -509,16 +496,13 @@ static bool fa_pgemm(ggml_backend_sycl_context & ctx, ggml_tensor * dst, const s
                 const int64_t Tt = std::min<int64_t>(T, seq - t0);
                 const auto    g1 = fa_pgemm_get(eng, Rb, Tt, d, d, 1, krs, T, false);
                 fa_pgemm_run(ctx, eng, strm, *g1, Qb, Kg + t0 * krs, S.get());
-                mark(1);
                 if (smx) {
                     fa_pgemm_softmax_v(stream, S.get(), P.get(), T, Rb, Tt, q, mk + t0, mrs, scale_div, Mb, Lb, Ob, d, r0);
                 } else {
                     fa_pgemm_softmax(stream, S.get(), P.get(), T, Rb, Tt, q, mk + t0, mrs, scale_div, Mb, Lb, Ob, d, r0);
                 }
-                mark(2);
                 const auto g2 = fa_pgemm_get(eng, Rb, d, Tt, T, vrs, 1, d, true);
                 fa_pgemm_run(ctx, eng, strm, *g2, P.get(), Vg + t0 * vrs, Ob);
-                mark(3);
             }
         }
     }
@@ -532,28 +516,6 @@ static bool fa_pgemm(ggml_backend_sycl_context & ctx, ggml_tensor * dst, const s
         const float   l   = Lp[r];
         out[e + hq * d + t * d * H] = l > 0.0f ? Op[gid] / l : 0.0f;
     });
-    mark(4);
-    if (prof) {
-        // phase of the interval ending at each mark: 1 = init + GEMM1 (first) / GEMM1, 2 = softmax, 3 = GEMM2, 4 = output
-        static double acc[5] = {};
-        static int    n_calls = 0;
-        uint64_t      prev    = 0;
-        for (auto & m : marks) {
-            m.second.wait();
-            const uint64_t e = m.second.get_profiling_info<sycl::info::event_profiling::command_end>();
-            if (prev && m.first > 0 && e >= prev) {
-                acc[m.first] += (e - prev) / 1e6;
-            }
-            prev = e;
-        }
-        if (++n_calls % 32 == 0) {
-            GGML_LOG_INFO("%s: GGML_SYCL_FA_PGEMM_PROF: ms per call (mean of 32; keys %lld, heads %lld, tile %lld): GEMM1 %.3f softmax %.3f GEMM2 %.3f output %.3f\n",
-                          __func__, (long long) seq, (long long) Hkv, (long long) T, acc[1] / 32, acc[2] / 32, acc[3] / 32, acc[4] / 32);
-            for (double & a : acc) {
-                a = 0;
-            }
-        }
-    }
     return true;
 }
 
