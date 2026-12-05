@@ -784,33 +784,34 @@ private:
                 rule += " \",\" space ( ";
             }
 
-            std::function<std::string(const std::vector<std::string> &, bool)> get_recursive_refs = [&](const std::vector<std::string> & ks, bool first_is_optional) {
-                std::string res;
-                if (ks.empty()) {
-                    return res;
-                }
-                const std::string& k = ks[0];
-                std::string kv_rule_name = prop_kv_rule_names[k];
-                std::string comma_ref = "( \",\" space " + kv_rule_name + " )";
-                if (first_is_optional) {
-                    res = comma_ref + (k == "*" ? "*" : "?");
-                } else {
-                    res = kv_rule_name + (k == "*" ? " " + comma_ref + "*" : "");
-                }
-                if (ks.size() > 1) {
-                    res += " " + _add_rule(
-                        name + (name.empty() ? "" : "-") + k + "-rest",
-                        get_recursive_refs(std::vector<std::string>(ks.begin() + 1, ks.end()), true)
+            const size_t n_opt = optional_props.size();
+            std::vector<std::string> rest_rule_names(n_opt);
+            if (n_opt > 1) {
+                std::string rest_ref;
+                for (size_t i = n_opt - 1; i > 0; i--) {
+                    const std::string & k = optional_props[i];
+                    const std::string & kv_rule_name = prop_kv_rule_names[k];
+                    const std::string comma_ref = "( \",\" space " + kv_rule_name + " )";
+                    const std::string rest_body = comma_ref + (k == "*" ? "*" : "?") + (rest_ref.empty() ? "" : " " + rest_ref);
+                    rest_ref = _add_rule(
+                        name + (name.empty() ? "" : "-") + optional_props[i - 1] + "-rest",
+                        rest_body
                     );
+                    rest_rule_names[i - 1] = rest_ref;
                 }
-                return res;
-            };
+            }
 
-            for (size_t i = 0; i < optional_props.size(); i++) {
+            for (size_t i = 0; i < n_opt; i++) {
                 if (i > 0) {
                     rule += " | ";
                 }
-                rule += get_recursive_refs(std::vector<std::string>(optional_props.begin() + i, optional_props.end()), false);
+                const std::string & k = optional_props[i];
+                const std::string & kv_rule_name = prop_kv_rule_names[k];
+                const std::string comma_ref = "( \",\" space " + kv_rule_name + " )";
+                rule += kv_rule_name + (k == "*" ? " " + comma_ref + "*" : "");
+                if (i + 1 < n_opt) {
+                    rule += " " + rest_rule_names[i];
+                }
             }
             if (!required_props.empty()) {
                 rule += " )";

@@ -1675,6 +1675,25 @@ int main() {
         }));
     }
 
+    // many optional properties must not overflow the stack or blow up cubically
+    {
+        fprintf(stderr, "- many optional properties\n");
+        constexpr int n_props = 25000;
+        std::string props;
+        props.reserve(n_props * 32);
+        for (int i = 0; i < n_props; i++) {
+            if (i > 0) {
+                props += ",";
+            }
+            props += "\"p" + std::to_string(i) + "\":{\"type\":\"integer\"}";
+        }
+        auto schema = common_json::parse(R"({"type":"object","properties":{)" + props + R"(},"additionalProperties":false})");
+        const std::string grammar = json_schema_to_grammar(schema, true);
+        assert(!grammar.empty());
+        assert(grammar.find("p0-kv p0-rest") != std::string::npos);
+        assert(grammar.find("p24998-rest ::= ( \",\" space p24999-kv )?") != std::string::npos);
+    }
+
     test_all("Check the expectations parse", [](const TestCase & tc) {
         if (tc.expected_status == SUCCESS) {
             tc.verify_expectation_parseable();
