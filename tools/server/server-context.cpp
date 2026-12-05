@@ -1980,7 +1980,6 @@ private:
 
         if (ctx_dft) {
             ctx_dft_seq_rm_type = common_context_can_seq_rm(ctx_dft);
-            SRV_INF("G3f: seq_rm types tgt=%d dft=%d (NO/PART/FULL/RS enum order in common.h)\n", (int) ctx_tgt_seq_rm_type, (int) ctx_dft_seq_rm_type);
         }
 
         if (spec) {
