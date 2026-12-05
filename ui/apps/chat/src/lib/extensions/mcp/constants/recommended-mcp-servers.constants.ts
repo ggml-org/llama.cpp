@@ -1,4 +1,4 @@
-import { HUGGING_FACE_MCP_URL, HUGGING_FACE_RECOMMENDED_MCP_ID } from '#lib/constants/index.ts';
+import { HUGGING_FACE_MCP_SERVER, HUGGING_FACE_RECOMMENDED_MCP_ID } from '#lib/constants/index.ts';
 import type { RecommendedMCPServer } from '#lib/extensions/mcp/types.ts';
 
 // Suggested MCP servers shown as opt-in cards in the "Add MCP server" dialog.
@@ -14,13 +14,7 @@ export const RECOMMENDED_MCP_SERVERS: RecommendedMCPServer[] = [
 		name: 'Exa',
 		url: 'https://mcp.exa.ai/mcp'
 	},
-	{
-		description: 'Search and browse AI models, datasets, spaces, and docs on the Hugging Face Hub.',
-		iconUrl: '/recommended-mcp/huggingface.ico',
-		id: HUGGING_FACE_RECOMMENDED_MCP_ID,
-		name: 'Hugging Face',
-		url: HUGGING_FACE_MCP_URL
-	},
+	{ ...HUGGING_FACE_MCP_SERVER, id: HUGGING_FACE_RECOMMENDED_MCP_ID },
 	{
 		description: 'Search repositories, issues, pull requests and interact with code on GitHub.',
 		iconUrlDark: '/recommended-mcp/github-dark.png',
