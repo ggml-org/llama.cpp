@@ -410,6 +410,22 @@ export const SETTINGS_REGISTRY: SettingsSectionEntry[] = [
 			},
 			{
 				defaultValue: false,
+				help: 'Keep the quantization and draft badges (e.g. Q8_0, MTP) on the model shown in the selector button. Off keeps the button to the model name alone; the badges stay in the list.',
+				key: SETTINGS_KEYS.SHOW_MODEL_BADGES_IN_SELECTOR,
+				label: 'Show draft badges in the models selector button',
+				lockedBy: SETTINGS_KEYS.SHOW_RAW_MODEL_NAMES,
+				type: SettingsFieldType.CHECKBOX
+			},
+			{
+				defaultValue: false,
+				help: 'The models selector list shows the parameters, quantization and drafts of each model. On, it also shows the rest of its badges: tags (e.g. "chat", "Instruct") and aliases.',
+				key: SETTINGS_KEYS.SHOW_ALL_MODEL_BADGES_IN_SELECTOR,
+				label: 'Show all model badges in models selector',
+				lockedBy: SETTINGS_KEYS.SHOW_RAW_MODEL_NAMES,
+				type: SettingsFieldType.CHECKBOX
+			},
+			{
+				defaultValue: false,
 				help: 'Display the organization name alongside model names in the models selector: its button, and the rows of its dropdown and sheet.',
 				key: SETTINGS_KEYS.SHOW_MODEL_ORG_NAME,
 				label: 'Show organization name in model selector',
@@ -417,9 +433,9 @@ export const SETTINGS_REGISTRY: SettingsSectionEntry[] = [
 			},
 			{
 				defaultValue: false,
-				help: 'Keep the organization name on a phone too, where the model selector is narrow. Applies only while the organization name is shown.',
+				help: 'Keep organization names on a phone too, where the model selector is narrow. Applies only while organization names are always shown.',
 				key: SETTINGS_KEYS.SHOW_MODEL_ORG_NAME_ON_MOBILE,
-				label: 'Show organization name on mobile',
+				label: 'Always show organization names on mobile',
 				platform: SettingsPlatform.MOBILE,
 				type: SettingsFieldType.CHECKBOX
 			},

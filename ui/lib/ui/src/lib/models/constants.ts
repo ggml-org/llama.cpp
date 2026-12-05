@@ -13,6 +13,9 @@ import type { Component } from 'svelte';
 export const MODEL_BADGE_CLASS =
 	'inline-flex w-fit shrink-0 items-center justify-center whitespace-nowrap rounded-md border border-border/50 px-1 py-0 text-caption-sm font-mono bg-foreground/15 dark:bg-foreground/10 text-foreground [a&]:hover:bg-foreground/25';
 
+/** A model's name, unless a list asks for a lighter one (`nameClass`). */
+export const MODEL_NAME_WEIGHT_CLASS = 'font-medium';
+
 /** Emphasis model badge: draft sidecars and other markers that must stand out. */
 export const MODEL_VARIANT_BADGE_CLASS =
 	'inline-flex w-fit shrink-0 items-center justify-center whitespace-nowrap rounded-md bg-primary px-1.5 py-0 text-caption-sm font-mono font-semibold uppercase tracking-wide text-primary-foreground';

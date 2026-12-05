@@ -9,6 +9,7 @@
 		ChatFormActions,
 		ChatFormActionsRecording,
 		ChatFormBackgroundTasks,
+		ChatFormContextGauge,
 		ChatFormCurrentWorkingDirectory,
 		ChatFormInput,
 		ChatFormInputFileInputInvisible,
@@ -17,9 +18,16 @@
 		ChatFormSystemMessageAttachment,
 		ChatFormSystemMessageChip,
 		ChatFormToolsPopover,
-		DialogMcpResourcesBrowser
+		DialogMcpResourcesBrowser,
+		ModelsSelector
 	} from '#lib/components/app/index.ts';
 	import {
+		CHAT_FORM_CONTROLS_EASE,
+		CHAT_FORM_CONTROLS_FADE_MS,
+		CHAT_FORM_CONTROLS_GROW_MS,
+		CHAT_FORM_CONTROLS_SWAP_MS,
+		CHAT_FORM_PLAIN_GAP_PX,
+		CHAT_FORM_ROW_HEIGHT_PX,
 		CHAT_FORM_SINGLE_ROW_MAX_TEXT_LINES,
 		CLIPBOARD_CONTENT_QUOTE_PREFIX,
 		ICON_CLASS_DEFAULT,
@@ -45,8 +53,11 @@
 		useChatFormVoice,
 		type VoiceRecorderLike
 	} from '#lib/hooks/use-chat-form-voice.svelte.ts';
+	import { agenticMode } from '#lib/stores/agentic-mode.svelte.ts';
 	import {
+		backgroundTasksStore,
 		chatStore,
+		contextStatsStore,
 		conversationsStore,
 		deviceStore,
 		mcpStore,
@@ -140,6 +151,19 @@
 	// Component References
 
 	let chatFormActionsRef: ChatFormActions | undefined = $state(undefined);
+	// under the form, with the context gauge, at all times
+	let modelSelectorRef: ModelsSelector | undefined = $state(undefined);
+	// without the agent features there is no row of agent controls under the form, so the model and
+	// its context sit in the form, before the microphone and send
+	// a phone keeps the model in the form whatever the mode: the row under it is too narrow for it,
+	// and the gauge has its own key in the screen's corner
+	let agentRowHidden = $derived(!agenticMode.enabled);
+	let modelControlsInForm = $derived(deviceStore.isMobile || agentRowHidden);
+
+	function openSelector() {
+		if (modelControlsInForm) chatFormActionsRef?.openModelSelector();
+		else modelSelectorRef?.open();
+	}
 	let fileInputRef: ChatFormInputFileInputInvisible | undefined = $state(undefined);
 	let pickersRef: { handleKeydown: (event: KeyboardEvent) => boolean } | undefined =
 		$state(undefined);
@@ -182,15 +206,63 @@
 		conversationsStore.activeConversation ? systemMessage?.content : undefined
 	);
 
+	// the card eases only while the agent controls swap places; a route change, a new chat or the
+	// first measurement put it where it belongs at once
+	let isSwapping = $state(false);
+	let swappedFrom: boolean | null = null;
+
+	$effect(() => {
+		const inForm = agentRowHidden;
+
+		// until the server has said what it offers, the form takes its place without easing
+		if (!agenticMode.settled) {
+			swappedFrom = null;
+
+			return;
+		}
+
+		if (swappedFrom === null || swappedFrom === inForm) {
+			swappedFrom = inForm;
+
+			return;
+		}
+
+		swappedFrom = inForm;
+		isSwapping = true;
+
+		const timer = setTimeout(() => (isSwapping = false), CHAT_FORM_CONTROLS_SWAP_MS);
+
+		return () => clearTimeout(timer);
+	});
+	// the row keeps its room only for what shows in it: on a phone, where the model is in the form,
+	// that is the background tasks or a custom system message
+	let rowHasAgentItems = $derived(
+		!modelControlsInForm ||
+			(showBackgroundTasks &&
+				backgroundTasksStore.available &&
+				backgroundTasksStore.tasks.length > 0)
+	);
+	let rowExpanded = $derived((!agentRowHidden && rowHasAgentItems) || Boolean(systemMessageChip));
+	// how far the card rests below its place in plain chat: down into the agent row's room, to a
+	// small gap above the row's bottom, so the page's layout (and the messages) never change
+	let cardDrop = $derived(rowExpanded ? 0 : CHAT_FORM_ROW_HEIGHT_PX - CHAT_FORM_PLAIN_GAP_PX);
+	// the agent controls under the card fade together: in once the room has opened, out before it
+	// closes; hidden, they take no focus
+	let agentItem = $derived({
+		'aria-hidden': agentRowHidden || undefined,
+		inert: agentRowHidden,
+		style: `opacity: ${agentRowHidden ? 0 : 1}; transition: opacity ${CHAT_FORM_CONTROLS_FADE_MS}ms ${CHAT_FORM_CONTROLS_EASE} ${agentRowHidden ? 0 : CHAT_FORM_CONTROLS_FADE_MS + CHAT_FORM_CONTROLS_GROW_MS}ms`
+	});
+
 	// a system message is the same whichever model answers: its editor offers no selector
 	let isModelSelectorShown = $derived(showModelSelector && !systemMode);
 	let showWorkingDirectory = $derived(conversationsStore.preferences.hasEnabledCwdTools());
-	// On a desktop the chip under the form shows a directory once one is set, and the + menu
-	// sets one until then. A phone has no chip: a chat shows it in its header (see
+	// On a desktop the folder shows under the form while its tools are on, set or not, and the
+	// + menu repeats it. A phone has no chip: a chat shows the folder in its header (see
 	// ChatScreenMobileHeader), and a new chat, which has no header yet, in the + menu
-	let showWorkingDirectoryChip = $derived(showWorkingDirectory && !deviceStore.isMobile && !!cwd);
+	let showWorkingDirectoryChip = $derived(showWorkingDirectory && !deviceStore.isMobile);
 	let isWorkingDirectoryInAddMenu = $derived(
-		showWorkingDirectory && (deviceStore.isMobile ? !conversationsStore.activeConversation : !cwd)
+		showWorkingDirectory && (!deviceStore.isMobile || !conversationsStore.activeConversation)
 	);
 
 	const pickers = useChatFormPickers({
@@ -220,7 +292,7 @@
 		},
 		onCompact: () => chatStore.compactConversation(),
 		onSystemMessage: () => onSystemPromptClick?.({ files: uploadedFiles, message: value }),
-		openModelSelector: () => chatFormActionsRef?.openModelSelector(),
+		openModelSelector: openSelector,
 		// TODO: no typed pickers with an on-screen keyboard for now: each mobile browser moves
 		// the page its own way as it opens, so a list by the form can not stay clear of the
 		// text. A drawer with its own search field (as the directory picker is) could.
@@ -433,12 +505,12 @@
 	}
 
 	export function openModelSelector() {
-		chatFormActionsRef?.openModelSelector();
+		openSelector();
 	}
 
 	export function checkModelSelected(): boolean {
 		if (!hasModelSelected) {
-			chatFormActionsRef?.openModelSelector();
+			openSelector();
 
 			return false;
 		}
@@ -819,161 +891,181 @@
 		/>
 	</div>
 
+	<!-- in plain chat the card rests lower, in the room the agent row keeps (see cardDrop) -->
 	<div
-		bind:this={cardEl}
+		style:--chat-form-card-drop="{cardDrop}px"
+		style:transition={isSwapping
+			? `translate ${CHAT_FORM_CONTROLS_GROW_MS}ms ${CHAT_FORM_CONTROLS_EASE} ${CHAT_FORM_CONTROLS_FADE_MS}ms`
+			: undefined}
 		class={[
-			'chat-form-surface group/chat-form relative flex shrink flex-col overflow-hidden outline-none transition-[min-height,padding,border-radius,border-color,background-color] duration-400 ease-[var(--chat-form-resize-ease,cubic-bezier(0.3,1.12,0.5,1))] motion-reduce:transition-none',
-			isSingleRow ? 'rounded-(--chat-form-single-row-radius)' : 'rounded-4xl md:rounded-3xl',
-			// on a phone the sheet's animation moves it (see useChatFormExpansion): only its
-			// border, hidden on the sheet, fades back in after
-			'max-md:transition-[border-color] max-md:duration-200',
-			// Expanded, it opens to about half the screen, or on a new chat (where the page
-			// sets how far the form drops) to its collapsed height plus that drop, so its top
-			// edge stays put. The collapsed height is held at the card's real one while it moves
-			'[--chat-form-expanded-min-height:calc(var(--chat-form-drop)+var(--chat-form-collapsed-height))]',
-			isExpanded
-				? 'min-h-[min(var(--chat-form-expanded-min-height,50dvh),calc(100dvh-var(--chat-tabs-offset,0px)-var(--chat-form-padding-top)-5rem))]'
-				: ['min-h-0', expandable && !isSingleRow && 'md:min-h-(--chat-form-collapsed-height)'],
-			// the phone sheet's fill is opaque, so Safari's toolbar strip can match it and it
-			// needs no backdrop blur, the costliest thing to repaint
-			(isExpanded || expansion.isBlurHeld) && 'max-md:backdrop-blur-none',
-			isExpanded && [
-				// its actions keep the collapsed form's gap from the screen's bottom, or ride
-				// 0.5rem above the keyboard (unset, the second term is 0)
-				'max-md:min-h-dvh max-md:rounded-none max-md:pb-[max(var(--chat-form-bottom-position,0px),calc(var(--keyboard-inset,-0.5rem)+0.5rem))]',
-				// clear of the status bar, which an installed app draws over the page
-				'max-md:pt-safe',
-				// no rim, ring or visible border along the screen's edges; the border stays
-				// transparent so nothing inside shifts by its width
-				'max-md:[--glass-edge:transparent] max-md:[--glass-edge-focus:transparent] max-md:[--glass-highlight:transparent]',
-				'max-md:border-transparent max-md:focus-within:border-transparent max-md:dark:border-transparent max-md:dark:focus-within:border-transparent',
-				EXPANDED_SHEET_FILL
-			],
-			// a dashed outline stands in for the card's edge, drawn inside it: the card keeps its size
-			systemMode &&
-				'!bg-muted !outline-2 -outline-offset-2 !outline-dashed !outline-border/50 [--glass-edge-focus:transparent] [--glass-edge:transparent]',
-			disabled && 'cursor-not-allowed opacity-60'
+			'relative z-10 flex min-h-0 shrink flex-col translate-y-(--chat-form-card-drop) md:group-data-[chat-form-lifted]/chat-form-host:translate-y-0',
+			'motion-reduce:transition-none'
 		]}
-		data-single-row={isSingleRow || undefined}
-		data-slot="input-area"
 	>
-		<!-- a single row has no room for it: a message expands once it has a second line -->
-		{#if expandable && !isSingleRow}
-			<ActionIcon
-				class={expandToggleClass}
-				icon={isExpanded ? Minimize : Maximize}
-				iconSize={ICON_CLASS_DEFAULT}
-				onclick={expansion.toggle}
-				tooltip={isExpanded ? 'Collapse editor' : 'Expand editor'}
-			/>
-		{/if}
-
-		<ChatAttachmentsList
-			bind:uploadedFiles
-			activeModelId={activeModelId ?? undefined}
-			{attachments}
-			class={isExpanded ? 'py-5 max-md:px-(--chat-form-side-inset)' : 'py-5'}
-			leading={systemMessageAttachment ? systemMessageLeading : undefined}
-			limitToSingleRow
-			onFileRemove={handleFileRemove}
-			style="scroll-padding: 1rem;"
-		/>
+		<!-- behind the card the page's background fades in over its upper half and stays solid over
+		     its lower half, so messages scrolling under the form are gone by its rounded corners -->
+		<div
+			aria-hidden="true"
+			class="pointer-events-none absolute inset-x-0 top-0 bottom-0 -z-10 bg-linear-to-b from-transparent via-background via-50% to-background md:group-data-[chat-form-lifted]/chat-form-host:hidden"
+		></div>
 
 		<div
+			bind:this={cardEl}
 			class={[
-				'relative flex flex-1 shadow-(--elevation-control) transition-shadow focus-within:shadow-(--elevation-surface)',
-				// the add button, the text and the rest of the actions, or the text above them
-				isSingleRow
-					? 'items-center gap-2 rounded-(--chat-form-single-row-radius) px-3 py-2.5'
-					: 'min-h-12 flex-col rounded-4xl py-2 pb-2.25 md:rounded-3xl md:py-3!',
-				// the phone sheet is wider than the collapsed card by the page's side inset: its
-				// content is inset by as much, so nothing reflows while it moves
-				isExpanded && 'max-md:px-(--chat-form-side-inset)',
-				// the sheet meets the screen's edges: no corners, and no shadow along them
-				isExpanded && 'max-md:rounded-none max-md:shadow-none max-md:focus-within:shadow-none'
+				'chat-form-surface group/chat-form relative flex shrink flex-col overflow-hidden outline-none transition-[min-height,padding,border-radius,border-color,background-color] duration-400 ease-[var(--chat-form-resize-ease,cubic-bezier(0.3,1.12,0.5,1))] motion-reduce:transition-none',
+				isSingleRow ? 'rounded-(--chat-form-single-row-radius)' : 'rounded-4xl md:rounded-3xl',
+				// on a phone the sheet's animation moves it (see useChatFormExpansion): only its
+				// border, hidden on the sheet, fades back in after
+				'max-md:transition-[border-color] max-md:duration-200',
+				// Expanded, it opens to about half the screen, or on a new chat (where the page
+				// sets how far the form drops) to its collapsed height plus that drop, so its top
+				// edge stays put. The collapsed height is held at the card's real one while it moves
+				'[--chat-form-expanded-min-height:calc(var(--chat-form-drop)+var(--chat-form-collapsed-height))]',
+				isExpanded
+					? 'min-h-[min(var(--chat-form-expanded-min-height,50dvh),calc(100dvh-var(--chat-tabs-offset,0px)-var(--chat-form-padding-top)-5rem))]'
+					: ['min-h-0', expandable && !isSingleRow && 'md:min-h-(--chat-form-collapsed-height)'],
+				// the phone sheet's fill is opaque, so Safari's toolbar strip can match it and it
+				// needs no backdrop blur, the costliest thing to repaint
+				(isExpanded || expansion.isBlurHeld) && 'max-md:backdrop-blur-none',
+				isExpanded && [
+					// its actions keep the collapsed form's gap from the screen's bottom, or ride
+					// 0.5rem above the keyboard (unset, the second term is 0)
+					'max-md:min-h-dvh max-md:rounded-none max-md:pb-[max(var(--chat-form-bottom-position,0px),calc(var(--keyboard-inset,-0.5rem)+0.5rem))]',
+					// clear of the status bar, which an installed app draws over the page
+					'max-md:pt-safe',
+					// no rim, ring or visible border along the screen's edges; the border stays
+					// transparent so nothing inside shifts by its width
+					'max-md:[--glass-edge:transparent] max-md:[--glass-edge-focus:transparent] max-md:[--glass-highlight:transparent]',
+					'max-md:border-transparent max-md:focus-within:border-transparent max-md:dark:border-transparent max-md:dark:focus-within:border-transparent',
+					EXPANDED_SHEET_FILL
+				],
+				// a dashed outline stands in for the card's edge, drawn inside it: the card keeps its size
+				systemMode &&
+					'!bg-muted !outline-2 -outline-offset-2 !outline-dashed !outline-border/50 [--glass-edge-focus:transparent] [--glass-edge:transparent]',
+				disabled && 'cursor-not-allowed opacity-60'
 			]}
+			data-single-row={isSingleRow || undefined}
+			data-slot="input-area"
 		>
-			<ChatFormInput
-				bind:contentHeight={textHeight}
-				bind:this={inputRef}
-				bind:value
-				class={isSingleRow ? 'pr-1' : ['px-5 py-1.5 md:pt-0', expandable && 'pr-12']}
-				compact={isSingleRow}
-				{disabled}
-				expanded={isExpanded}
-				onInput={() => {
-					voice.handleUserInput();
-					expansion.handleInput();
-					pickers.handleInput();
-					onValueChange?.(value);
-				}}
-				onKeydown={handleKeydown}
-				onPaste={handlePaste}
-				placeholder={voicePlaceholder ?? placeholder}
-			/>
-
-			{#if mcpStore.resources.hasAttachments}
-				<ChatFormMcpResourcesList
-					class="mb-3"
-					onResourceClick={(uri) => {
-						preSelectedResourceUri = uri;
-						isResourceDialogOpen = true;
-					}}
+			<!-- a single row has no room for it: a message expands once it has a second line -->
+			{#if expandable && !isSingleRow}
+				<ActionIcon
+					class={expandToggleClass}
+					icon={isExpanded ? Minimize : Maximize}
+					iconSize={ICON_CLASS_DEFAULT}
+					onclick={expansion.toggle}
+					tooltip={isExpanded ? 'Collapse editor' : 'Expand editor'}
 				/>
 			{/if}
 
-			<!-- its own box, so the phone sheet can hold it by the bottom edge while it moves -->
-			<div bind:this={actionsEl} class={isSingleRow ? 'contents' : 'relative mt-auto'}>
-				{#if voice.isActive}
-					<ChatFormActionsRecording
-						class="px-3"
-						elapsedMs={voice.elapsedMs}
-						levels={voice.levels}
-						liveCaption={voicePlaceholder ? '' : voice.liveCaption}
-						mode={voice.mode}
-						onCancel={voice.cancel}
-						onSend={isLoading && !hasVoiceText ? undefined : () => void handleStopAndSend()}
-						onStop={() => void voice.stop()}
-						quiet={voice.quiet}
-						state={voice.state}
+			<ChatAttachmentsList
+				bind:uploadedFiles
+				activeModelId={activeModelId ?? undefined}
+				{attachments}
+				class={isExpanded ? 'py-5 max-md:px-(--chat-form-side-inset)' : 'py-5'}
+				leading={systemMessageAttachment ? systemMessageLeading : undefined}
+				limitToSingleRow
+				onFileRemove={handleFileRemove}
+				style="scroll-padding: 1rem;"
+			/>
+
+			<div
+				class={[
+					'relative flex flex-1 shadow-(--elevation-control) transition-shadow focus-within:shadow-(--elevation-surface)',
+					// the add button, the text and the rest of the actions, or the text above them
+					isSingleRow
+						? 'items-center gap-2 rounded-(--chat-form-single-row-radius) px-3 py-2.5'
+						: 'min-h-12 flex-col rounded-4xl py-2 pb-2.25 md:rounded-3xl md:py-3!',
+					// the phone sheet is wider than the collapsed card by the page's side inset: its
+					// content is inset by as much, so nothing reflows while it moves
+					isExpanded && 'max-md:px-(--chat-form-side-inset)',
+					// the sheet meets the screen's edges: no corners, and no shadow along them
+					isExpanded && 'max-md:rounded-none max-md:shadow-none max-md:focus-within:shadow-none'
+				]}
+			>
+				<ChatFormInput
+					bind:contentHeight={textHeight}
+					bind:this={inputRef}
+					bind:value
+					class={isSingleRow ? 'pr-1' : ['px-5 py-1.5 md:pt-0', expandable && 'pr-12']}
+					compact={isSingleRow}
+					{disabled}
+					expanded={isExpanded}
+					onInput={() => {
+						voice.handleUserInput();
+						expansion.handleInput();
+						pickers.handleInput();
+						onValueChange?.(value);
+					}}
+					onKeydown={handleKeydown}
+					onPaste={handlePaste}
+					placeholder={voicePlaceholder ?? placeholder}
+				/>
+
+				{#if mcpStore.resources.hasAttachments}
+					<ChatFormMcpResourcesList
+						class="mb-3"
+						onResourceClick={(uri) => {
+							preSelectedResourceUri = uri;
+							isResourceDialogOpen = true;
+						}}
 					/>
 				{/if}
 
-				<!-- kept while recording, so its selector and menus keep their state -->
-				<div class={voice.isActive ? 'hidden' : 'contents'}>
-					<ChatFormActions
-						bind:this={chatFormActionsRef}
-						canSend={canSubmit}
-						class={isSingleRow ? undefined : 'px-3'}
-						{disabled}
-						inline={isSingleRow}
-						{isLoading}
-						isReasoning={chatStore.isReasoning}
-						{isSendWaiting}
-						isVoiceRefining={voice.isRefining}
-						micWarning={micUnavailableReason ?? micError}
-						onFileUpload={handleFileUpload}
-						onFilesSelect={handleFileSelect}
-						onMicClick={handleMicClick}
-						{onStop}
-						onSystemPromptClick={() =>
-							onSystemPromptClick?.({ files: uploadedFiles, message: value })}
-						onToolsClick={() => (isToolsPanelOpen = true)}
-						onWorkingDirectoryClick={isWorkingDirectoryInAddMenu
-							? pickers.handleWorkingDirectoryOpen
-							: undefined}
-						{showAddButton}
-						showModelSelector={isModelSelectorShown}
-						voice={{
-							action: voice.label,
-							hint: voice.hint,
-							prepare: voice.prepare,
-							show: voice.showButton,
-							unavailableReason: voice.unavailableReason,
-							unprepare: voice.unprepare
-						}}
-						workingDirectory={cwd}
-					/>
+				<!-- its own box, so the phone sheet can hold it by the bottom edge while it moves -->
+				<div bind:this={actionsEl} class={isSingleRow ? 'contents' : 'relative mt-auto'}>
+					{#if voice.isActive}
+						<ChatFormActionsRecording
+							class="px-3"
+							elapsedMs={voice.elapsedMs}
+							levels={voice.levels}
+							liveCaption={voicePlaceholder ? '' : voice.liveCaption}
+							mode={voice.mode}
+							onCancel={voice.cancel}
+							onSend={isLoading && !hasVoiceText ? undefined : () => void handleStopAndSend()}
+							onStop={() => void voice.stop()}
+							quiet={voice.quiet}
+							state={voice.state}
+						/>
+					{/if}
+
+					<!-- kept while recording, so its selector and menus keep their state -->
+					<div class={voice.isActive ? 'hidden' : 'contents'}>
+						<ChatFormActions
+							bind:this={chatFormActionsRef}
+							canSend={canSubmit}
+							class={isSingleRow ? undefined : 'px-3'}
+							{disabled}
+							inline={isSingleRow}
+							isLoading={isLoading && !systemMode}
+							isReasoning={chatStore.isReasoning}
+							{isSendWaiting}
+							isVoiceRefining={voice.isRefining}
+							micWarning={micUnavailableReason ?? micError}
+							onFileUpload={handleFileUpload}
+							onFilesSelect={handleFileSelect}
+							onMicClick={handleMicClick}
+							{onStop}
+							onSystemPromptClick={() =>
+								onSystemPromptClick?.({ files: uploadedFiles, message: value })}
+							onToolsClick={() => (isToolsPanelOpen = true)}
+							onWorkingDirectoryClick={isWorkingDirectoryInAddMenu
+								? pickers.handleWorkingDirectoryOpen
+								: undefined}
+							{showAddButton}
+							showModelControls={modelControlsInForm}
+							showModelSelector={isModelSelectorShown}
+							voice={{
+								action: voice.label,
+								hint: voice.hint,
+								prepare: voice.prepare,
+								show: voice.showButton,
+								unavailableReason: voice.unavailableReason,
+								unprepare: voice.unprepare
+							}}
+							workingDirectory={cwd}
+						/>
+					</div>
 				</div>
 			</div>
 		</div>
@@ -998,36 +1090,84 @@
 	<ChatFormToolsPopover bind:open={isToolsPanelOpen} anchor={cardEl} />
 
 	<!-- The chips sit under the card. On a new chat, where the page centres the form, they
-	     hang below it and take no room: the card stays where it is as they come and go -->
-	<div
-		class="flex flex-wrap items-center gap-x-1 self-start md:group-data-[chat-form-lifted]/chat-form-host:absolute md:group-data-[chat-form-lifted]/chat-form-host:top-full"
-	>
-		{#if showWorkingDirectory}
-			<!-- opened from the chip, the + menu, a phone chat's header or `/cwd` -->
-			<ChatFormCurrentWorkingDirectory
-				bind:query={pickers.workingDirectoryQuery}
-				bind:this={workingDirectoryRef}
-				class="self-start"
-				customAnchor={activePickerAnchor}
-				directory={cwd}
-				{disabled}
-				inline={pickers.isWorkingDirectoryInline}
-				isOpen={pickers.isWorkingDirectoryPickerOpen}
-				onChange={handleWorkingDirectoryChange}
-				onClose={pickers.handleWorkingDirectoryClose}
-				onOpen={pickers.handleWorkingDirectoryOpen}
-				showChip={showWorkingDirectoryChip}
-			/>
-		{/if}
+	     hang below it and take no room: the card stays where it is as they come and go. Writing a
+	     system message is about that message alone, so the folder, the model and its context step
+	     out with it -->
+	{#if !systemMode}
+		<!-- the row under the card keeps its room whether its agent controls show or not, so the
+		     messages above never move: in plain chat the card slides down into that room instead
+		     (see cardDrop); on a new chat the row hangs below and takes no room -->
+		<div
+			class={[
+				// down to the screen's bottom on the page's own background, so messages scrolling under
+				// the form never show below it; the padding is the form's gap from the bottom
+				'w-full bg-background md:pb-2',
+				'md:group-data-[chat-form-lifted]/chat-form-host:absolute md:group-data-[chat-form-lifted]/chat-form-host:top-full md:group-data-[chat-form-lifted]/chat-form-host:bg-transparent md:group-data-[chat-form-lifted]/chat-form-host:pb-0'
+			]}
+		>
+			<div
+				style:height={rowExpanded ? undefined : `${CHAT_FORM_ROW_HEIGHT_PX}px`}
+				style:min-height="{CHAT_FORM_ROW_HEIGHT_PX}px"
+				class="flex w-full flex-wrap items-center gap-x-1 gap-y-1 px-1 pt-1.5"
+			>
+				<!-- every control here is the same 24px key with the same text, centred on one line: the
+				     row sets their place under the card, none of them its own -->
+				{#if showWorkingDirectory}
+					<!-- opened from the chip, the + menu, a phone chat's header or `/cwd` -->
+					<div {...agentItem}>
+						<ChatFormCurrentWorkingDirectory
+							bind:query={pickers.workingDirectoryQuery}
+							bind:this={workingDirectoryRef}
+							anchor={cardEl}
+							directory={cwd}
+							{disabled}
+							inline={pickers.isWorkingDirectoryInline}
+							isOpen={pickers.isWorkingDirectoryPickerOpen}
+							onChange={handleWorkingDirectoryChange}
+							onClose={pickers.handleWorkingDirectoryClose}
+							onOpen={pickers.handleWorkingDirectoryOpen}
+							showChip={showWorkingDirectoryChip}
+						/>
+					</div>
+				{/if}
 
-		{#if systemMessageChip}
-			<ChatFormSystemMessageChip content={systemMessageChip} {disabled} />
-		{/if}
+				{#if systemMessageChip}
+					<ChatFormSystemMessageChip content={systemMessageChip} {disabled} />
+				{/if}
 
-		{#if showBackgroundTasks}
-			<ChatFormBackgroundTasks />
-		{/if}
-	</div>
+				{#if showBackgroundTasks}
+					<!-- the shell tool's tasks running in the background, an agent control like the rest -->
+					<div {...agentItem}>
+						<ChatFormBackgroundTasks />
+					</div>
+				{/if}
+
+				<!-- across from the folder: the model and its context; both fade in and out together -->
+				<div {...agentItem} class="ml-auto flex items-center gap-0.5">
+					{#if isModelSelectorShown && !deviceStore.isMobile}
+						<!-- the reasoning effort sits in the model picker, under the models -->
+						<div class="flex">
+							<ModelsSelector
+								bind:this={modelSelectorRef}
+								{disabled}
+								forceForegroundText
+								showReasoning
+								useGlobalSelection
+							/>
+						</div>
+					{/if}
+
+					<!-- right of the model: its spinner while it loads, how full the context is (empty on
+					     a new chat), and for a model not loaded the context it would have -->
+					<!-- only while the row is shown: with the model in the form, the form has the gauge, and two
+					     would open their popovers together, as they share one open state -->
+					{#if !agentRowHidden && !deviceStore.isMobile && contextStatsStore.activeModelId}
+						<ChatFormContextGauge class="size-6" />
+					{/if}
+				</div>
+			</div>
+		</div>
+	{/if}
 </form>
 
 <DialogMcpResourcesBrowser

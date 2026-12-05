@@ -76,13 +76,17 @@ export { extractRootDomain, sanitizeExternalUrl, canonicalizeServerUrl } from '.
 
 // Model list helpers
 export {
+	badgedDraftSidecars,
 	filterModelOptions,
-	groupFavoriteOptions,
 	groupModelOptions,
+	modelItemGroups,
+	optionsByRepo,
 	pickQuickModels,
+	quantOf,
 	windowLocalGroups,
 	type GroupedModelOptions,
 	type ModelItem,
+	type ModelItemGroup,
 	type OrgGroup
 } from './model-list';
 
@@ -131,7 +135,8 @@ export {
 	formatElapsedTime,
 	formatPerformanceTime,
 	formatRelativeTime,
-	formatAttachmentText
+	formatAttachmentText,
+	formatTokensPerSecond
 } from './formatters';
 
 // IME utilities
@@ -150,7 +155,13 @@ export {
 } from './modality-file-validation';
 
 // Model name utilities
-export { isValidModelName, normalizeModelName, orgOf, repoOf } from './model-names';
+export {
+	isDefaultOrgModel,
+	isValidModelName,
+	normalizeModelName,
+	orgOf,
+	repoOf
+} from './model-names';
 
 // Sidecar token utilities
 export {
@@ -424,9 +435,22 @@ export { uuid } from './uuid';
 // CSS utilities
 export { remToPx } from './css';
 
+// Menus opened from the chat form, or from the row under it
+export {
+	chatFormCardAnchor,
+	type ChatFormMenuAnchor,
+	sideOffsetToChatFormBottom
+} from './chat-form-menu';
+
 // Audio format helper (used by agentic store and chat service)
 export { getAudioInputFormat } from './audio-format';
-export { groupModelFamilies, modelFamilyKey, type ModelFamilyGroup } from './model-families';
+export {
+	groupModelFamilies,
+	modelFamilyKey,
+	modelsUnderSharedFamilies,
+	type ModelFamilyGroup,
+	NO_SHARED_FAMILY_MODELS
+} from './model-families';
 
 // Svelte actions
 export { nearViewport } from './near-viewport';

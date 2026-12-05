@@ -1,4 +1,4 @@
-import { FILE_PATH_SEPARATOR_REGEX, MODEL_ID } from '#lib/constants/index.ts';
+import { DEFAULT_MODEL_ORG, FILE_PATH_SEPARATOR_REGEX, MODEL_ID } from '#lib/constants/index.ts';
 
 /**
  * Normalizes a model name by extracting the filename from a path, but preserves Hugging Face repository format.
@@ -66,6 +66,11 @@ export function orgOf(repoId: string | null | undefined): string {
 	if (!repoId) return '';
 
 	return repoId.split(MODEL_ID.ORG_SEPARATOR)[0] || repoId;
+}
+
+/** Whether a model id is from {@link DEFAULT_MODEL_ORG}, e.g. `ggml-org/gemma-3-4b-it-GGUF`. */
+export function isDefaultOrgModel(modelId: string): boolean {
+	return orgOf(modelId).toLowerCase() === DEFAULT_MODEL_ORG;
 }
 
 /**

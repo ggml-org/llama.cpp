@@ -1,10 +1,49 @@
 import { ModelModality } from '#lib/enums/index.ts';
-import type { ModelOption } from '#lib/types/models.js';
+import type { ModelOption, ModelSidecarBadge } from '#lib/types/models.js';
+import { nameOf, repoOf } from '#lib/utils/model-names.ts';
+import { isAuxSidecar } from '#lib/utils/sidecars.ts';
 
 /** Model list helpers: search, grouping and windowing of the selector rows. */
 
 export interface ModelItem {
 	option: ModelOption;
+}
+
+/** The label a file's row wears: its quant, or the repo's name when its id carries none. */
+export function quantOf(option: ModelOption): string {
+	return option.parsedId?.quantization ?? nameOf(repoOf(option.model));
+}
+
+/** The draft sidecars worth badging on a row, the auxiliary ones left out. */
+export function badgedDraftSidecars(option: ModelOption): ModelSidecarBadge[] {
+	return option.draftSidecars?.filter((badge) => !isAuxSidecar(badge.kind)) ?? [];
+}
+
+/** One model of the selector's list, with every file of it the section lists. */
+export interface ModelItemGroup {
+	/** The line the files hang under: the first of them, as the listing gives them. */
+	base: ModelItem;
+	/** Every file of the model, in the order the listing gives them. */
+	items: ModelItem[];
+	key: string;
+}
+
+/**
+ * Gather a section's rows by the model they belong to, so a model shows as one line with its files
+ * under it rather than a line per file. A family keeps the place its first file has in the list.
+ */
+export function modelItemGroups(items: ModelItem[]): ModelItemGroup[] {
+	const byRepo = new Map<string, ModelItemGroup>();
+
+	for (const item of items) {
+		const key = repoOf(item.option.model);
+		const group = byRepo.get(key);
+
+		if (group) group.items.push(item);
+		else byRepo.set(key, { base: item, items: [item], key });
+	}
+
+	return [...byRepo.values()];
 }
 
 export interface OrgGroup {
@@ -51,11 +90,14 @@ export function filterModelOptions(options: ModelOption[], searchTerm: string): 
 /**
  * The few models a phone's picker opens with: the chat's model, the one that transcribes
  * dictation, the loaded ones, then favorites, then the recently picked, each once and in that
- * order, up to `limit`. The active and recent ids are option ids, the dictation model's a model.
+ * order, up to `limit`. The active and recent ids are option ids, the dictation model's a model, and the
+ * favorites are repos: a heart belongs to the model rather than to the quant it was pressed on, so a
+ * favorited model brings every quant of it that is listed.
  */
 export function pickQuickModels(input: {
 	activeId?: string | null;
 	dictationModel?: string | null;
+	/** The repos the conversation's favorites cover. */
 	favoriteIds: Set<string>;
 	limit: number;
 	loadedIds: Set<string>;
@@ -72,21 +114,29 @@ export function pickQuickModels(input: {
 	add(options.find((option) => option.model === dictationModel));
 
 	for (const option of options) if (loadedIds.has(option.id)) add(option);
-	for (const option of options) if (favoriteIds.has(option.model)) add(option);
+	for (const option of options) if (favoriteIds.has(repoOf(option.model))) add(option);
 	for (const id of recentIds) add(options.find((option) => option.id === id));
 
 	return picked.map((option) => ({ option }));
 }
 
 /**
- * Favorite models across every backend, in list order: the favorites tab spans
- * all backends, so they come from the full option list.
+ * The options gathered by the model they belong to - their repo, the id less its quant - in the
+ * order the list gives them. The selector's sections are models rather than files: one of these
+ * groups is placed once, so its quants never split between the sections.
  */
-export function groupFavoriteOptions(
-	options: ModelOption[],
-	favoriteIds: Set<string>
-): ModelItem[] {
-	return options.filter((option) => favoriteIds.has(option.model)).map((option) => ({ option }));
+export function optionsByRepo(options: ModelOption[]): Map<string, ModelOption[]> {
+	const byRepo = new Map<string, ModelOption[]>();
+
+	for (const option of options) {
+		const repo = repoOf(option.model);
+		const quants = byRepo.get(repo);
+
+		if (quants) quants.push(option);
+		else byRepo.set(repo, [option]);
+	}
+
+	return byRepo;
 }
 
 /**

@@ -11,6 +11,16 @@ import {
 export { formatParameters } from '@ggml-org/llama-ui/models';
 
 /**
+ * A speed in tokens per second. A run generating text is read to its decimal; reading a prompt runs
+ * orders faster, where a decimal is one more digit of noise. The unit is the caller's (STATS_UNITS).
+ */
+export function formatTokensPerSecond(tokensPerSecond: number): string {
+	return tokensPerSecond >= 100
+		? Math.round(tokensPerSecond).toLocaleString()
+		: tokensPerSecond.toFixed(1);
+}
+
+/**
  * Formats file size in bytes to human readable format
  * Supports Bytes, KB, MB, and GB
  *

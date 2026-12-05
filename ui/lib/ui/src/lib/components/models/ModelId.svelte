@@ -10,6 +10,7 @@
 	import { Database, ScrollText } from '@lucide/svelte';
 	import {
 		MODEL_BADGE_CLASS,
+		MODEL_NAME_WEIGHT_CLASS,
 		MODEL_TAG_BADGE_CLASS,
 		MODEL_VARIANT_BADGE_CLASS
 	} from '../../models/constants';
@@ -60,6 +61,8 @@
 		title?: string;
 		/** Shown in a tooltip over the name and badges, e.g. the raw id the name was parsed from. */
 		tooltip?: string;
+		/** Classes for the name, e.g. a lighter weight in a list under headings. */
+		nameClass?: string;
 		class?: string;
 	}
 
@@ -77,6 +80,7 @@
 		iconsOnNewLine = false,
 		modalities,
 		name,
+		nameClass = MODEL_NAME_WEIGHT_CLASS,
 		org,
 		params,
 		quantization,
@@ -117,7 +121,7 @@
 
 {#snippet nameAndBadges()}
 	{#if !hideName}
-		<span class="min-w-0 truncate font-medium {stackId ? 'basis-full' : ''}">
+		<span class="min-w-0 truncate {nameClass} {stackId ? 'basis-full' : ''}">
 			{#if !hideOrgName && org}{org}/{/if}{displayName}
 		</span>
 	{/if}
@@ -129,6 +133,7 @@
 			class="inline-flex min-w-0 items-center gap-1 overflow-hidden {wrap
 				? 'flex-wrap'
 				: 'shrink-0'}"
+			data-slot="model-id-badges"
 		>
 			{#if sidecar}
 				<span class={MODEL_VARIANT_BADGE_CLASS} title={`${sidecar.toUpperCase()} draft model`}>
@@ -185,9 +190,7 @@
 	{title}
 	{...rest}
 >
-	<span
-		class="flex min-w-0 items-center gap-1.5 max-md:gap-0.5 {wrap || stackId ? 'flex-wrap' : ''}"
-	>
+	<span class="flex min-w-0 items-center gap-1.5 max-md:gap-2 {wrap || stackId ? 'flex-wrap' : ''}">
 		{#if tooltip}
 			<Tooltip.Root>
 				<Tooltip.Trigger class="flex min-w-0 items-center gap-1.5">
