@@ -3164,6 +3164,20 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_PLE_SIDECAR"));
     add_opt(common_arg(
+        {"--dequant-rocmfp4"}, "f16",
+        "materialise ROCmFP4/ROCmFPX tensors (ggml types 100/101, which have a dequantiser but no vec_dot) as "
+        "F16 while the model loads, so a checkpoint that ships them can run on any backend. Costs 4x the codes' "
+        "bytes (a 4.25 bpw 35B is ~33 GiB of F16); the loader refuses a model that would not fit. "
+        "Omit it and such a model is refused at load with the tensor named (default: off)",
+        [](common_params & params, const std::string & value) {
+            if (value == "f16") {
+                params.rocmfp4_dequant = 1;
+            } else {
+                throw std::invalid_argument("--dequant-rocmfp4 takes f16");
+            }
+        }
+    ).set_env("LLAMA_ARG_DEQUANT_ROCMFP4"));
+    add_opt(common_arg(
         {"--mtp"},
         "also download the multi-token prediction (MTP) head, if available (default: unused)",
         [](common_params & params) {

@@ -3531,6 +3531,7 @@ llama_model_params llama_model_default_params() {
         /*.load_mtp                    =*/ false,
         /*.loop_adapter                =*/ nullptr,
         /*.ple_sidecar                 =*/ nullptr,
+        /*.rocmfp4_dequant             =*/ 0,
     };
 
     return result;

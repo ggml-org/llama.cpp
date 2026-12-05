@@ -125,6 +125,10 @@ struct llama_model_loader {
     llama_mmaps mappings;
 
     std::map<std::string, llama_tensor_weight, weight_name_comparer> weights_map;
+
+    // ROCmFP4/ROCmFPX: --dequant-rocmfp4 f16 materialises ggml types 100/101 as F16 while loading.
+    int rocmfp4_dequant = 0;
+    std::map<std::string, ggml_type> rocmfp4_src;   // tensor name -> the type the file carries
     std::unordered_map<std::string, llama_model_kv_override> kv_overrides;
     const llama_model_tensor_buft_override * tensor_buft_overrides;
 

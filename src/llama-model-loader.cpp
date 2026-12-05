@@ -1506,6 +1506,22 @@ struct ggml_tensor * llama_model_loader::create_tensor(
     }
 
     GGML_ASSERT(ggml_nbytes(&t_meta) == ggml_nbytes(cur));
+
+    // --dequant-rocmfp4 f16: these types have a dequantiser and no vec_dot, so the model can only run if the
+    // weights are materialised as F16. The tensor is created at the target type here; its data is converted
+    // in load_all_data (a real copy, never a mapping).
+    if (rocmfp4_dequant == 1 &&
+            (t_meta.type == GGML_TYPE_Q4_0_ROCMFP4 || t_meta.type == GGML_TYPE_Q4_0_ROCMFP4_FAST)) {
+        rocmfp4_src[tn.str()] = t_meta.type;
+        t_meta.type = GGML_TYPE_F16;
+        t_meta.nb[0] = ggml_type_size(GGML_TYPE_F16);
+        for (size_t d = 1; d < GGML_MAX_DIMS; ++d) {
+            t_meta.nb[d] = t_meta.ne[d - 1] * t_meta.nb[d - 1];
+        }
+        LLAMA_LOG_INFO("%s: %s will be dequantised to F16 at load (%s -> f16, %.1f MiB)\n", __func__,
+                tn.str().c_str(), ggml_type_name(rocmfp4_src[tn.str()]), ggml_nbytes(&t_meta) / 1024.0 / 1024.0);
+    }
+
     ggml_backend_buffer_type_t buft = buft_for_tensor(&t_meta);
     if (buft == nullptr) {
         return nullptr;
@@ -1840,6 +1856,30 @@ bool llama_model_loader::load_all_data(
         }
 
         size_t n_size = ggml_nbytes(cur);
+
+        // a tensor materialised by --dequant-rocmfp4 f16: read the 4-bit rows and convert them, never map them
+        {
+            const auto conv = rocmfp4_src.find(ggml_get_name(cur));
+            if (conv != rocmfp4_src.end()) {
+                const auto & file_c = files.at(weight->idx);
+                const int64_t row_dim  = cur->ne[0];
+                const int64_t nrows    = ggml_nrows(cur);
+                const size_t  blk_size = conv->second == GGML_TYPE_Q4_0_ROCMFP4 ? 18 : 17;
+                const size_t  src_row  = (size_t) (row_dim / ggml_blck_size(conv->second)) * blk_size;
+                std::vector<uint8_t> src(src_row * (size_t) nrows);
+                file_c->seek(weight->offs, SEEK_SET);
+                file_c->read_raw(src.data(), src.size());
+                std::vector<ggml_fp16_t> dst((size_t) n_size / sizeof(ggml_fp16_t));
+                ggml_rocmfp4_dequant_f16(src.data(), dst.data(), nrows, row_dim, conv->second);
+                if (ggml_backend_buffer_is_host(cur->buffer)) {
+                    memcpy(cur->data, dst.data(), n_size);
+                } else {
+                    ggml_backend_tensor_set(cur, dst.data(), 0, n_size);
+                }
+                size_done += n_size;
+                continue;
+            }
+        }
 
         const bool from_mapping = use_mmap || lazy.has(cur);
 

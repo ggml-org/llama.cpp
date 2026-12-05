@@ -369,6 +369,11 @@ extern "C" {
         // set, the table is read from the sidecar (one SHA-256-checked page per lookup) instead of the model file.
         // NULL = the table comes from the GGUF, as before.
         const char * ple_sidecar;
+
+        // ROCmFP4/ROCmFPX tensors (ggml types 100/101) have a dequantiser but no vec_dot. 0 = load and refuse
+        // the model (the loader names the tensor); 1 = materialise them as F16 at load, so the model can run on
+        // any backend. Costs 4x the codes' bytes; the loader logs the estimate before it starts.
+        int32_t rocmfp4_dequant;
     };
 
     struct llama_sampler_seq_config {

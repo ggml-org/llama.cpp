@@ -442,7 +442,7 @@ extern "C" {
         // 100 carries two scale bytes (one per 16-value half), 101 one for the whole block.
         GGML_TYPE_Q4_0_ROCMFP4      = 100,
         GGML_TYPE_Q4_0_ROCMFP4_FAST = 101,
-        GGML_TYPE_PQ2_0   = 142, // PrismML group-128 2-bit (ggml-prism.h); 43..99 and 102..141 unused
+        GGML_TYPE_PQ2_0   = 142, // PrismML group-128 2-bit (ggml-prism.h); 43..44 reserved (CIRU K2560/K640), 47..99 and 102..141 unused
         GGML_TYPE_PTQ1_0  = 143, // PrismML group-128 ternary (ggml-prism.h)
         GGML_TYPE_COUNT   = 144,
     };
@@ -3018,6 +3018,10 @@ extern "C" {
     // C1_G16 (types 45/46): decode one row given its row scale and its expert's (d, m) table.
     GGML_API void ggml_c1_g16_dequant_row(const void * main_row, float r, const ggml_fp16_t * table,
                                           float * out, int64_t k);
+
+    // ROCmFP4/ROCmFPX (types 100/101): dequantise a whole tensor to F16, row by row. Used by the model
+    // loader's --dequant-rocmfp4 f16, which materialises weights that have no vec_dot.
+    GGML_API void ggml_rocmfp4_dequant_f16(const void * src, void * dst, int64_t nrows, int64_t row_dim, int src_type);
 
     GGML_API void ggml_quantize_init(enum ggml_type type);
     GGML_API void ggml_quantize_free(void);
