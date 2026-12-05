@@ -874,6 +874,15 @@ using llm_graph_cb = std::function<void(const llama_ubatch & ubatch, ggml_tensor
 
 class llm_graph_result;
 
+// Per-call transient state for stateless single-graph DFly2 draft pass (backbone + unrolled correction slots)
+struct llm_dfly_step_state {
+    bool      need_probs = false;
+    int32_t   n_draft = 5;           // number of draft tokens to produce (1..block_size-1)
+    const float * h_prev = nullptr;                  // [n_embd] target post-norm h_{a-1}
+    std::vector<ggml_tensor *>        k_tgt_storage; // [n_layer] target GPU MLA latent storage tensors
+    std::vector<std::vector<int32_t>> ctx_cells;     // [n_layer] gathered cell indices into k_tgt_storage
+};
+
 struct llm_graph_params {
     const llama_model * model = nullptr;
 
@@ -920,6 +929,7 @@ struct llm_graph_params {
     llm_graph_cb cb;
 
     llm_graph_result * res;
+    const llm_dfly_step_state * dfly_step = nullptr;
 
     // return true if the "other" params would result in a graph with the same topology as with the current params
     //   having the same topology allows us to reuse the graph in some cases
@@ -1064,6 +1074,9 @@ public:
     ggml_tensor * t_h_nextn     = nullptr; // [n_embd, n_outputs] hidden state before final output norm
 
     std::vector<ggml_tensor *> t_layer_inp;
+    std::map<int32_t, ggml_tensor *> t_dfly_sel;
+    ggml_tensor * t_dfly_tokens = nullptr;
+    ggml_tensor * t_dfly_probs  = nullptr;
 
     std::vector<ggml_tensor *> t_sampled;
     std::vector<ggml_tensor *> t_sampled_probs;
@@ -1338,7 +1351,10 @@ struct llm_graph_context {
     // or uploaded from ubatch.embd_state
     ggml_tensor * build_inp_embd_state(llm_graph_input_embd_h * inp, int64_t n_embd_state) const;
 
+    ggml_tensor * build_inp_tokens();
     ggml_tensor * build_inp_pos() const;
+    static ggml_tensor * hy_v4_flash_rope_to_neox(ggml_context * ctx, ggml_tensor * x);
+    ggml_tensor * build_hy4_latent_moe(const llama_model & model, ggml_tensor * cur, int il) const;
 
     // applies the RoPE of layer il, cur is returned as is if the layer has none
     ggml_tensor * build_rope(ggml_tensor * cur, ggml_tensor * pos, int il) const;

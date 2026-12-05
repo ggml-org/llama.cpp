@@ -74,4 +74,6 @@ struct llama_cparams {
 
     // context whose h_nextn device buffer holds the state rows of a batch, see llama_set_ctx_state_src()
     llama_context * ctx_state_src;
+
+    std::vector<int32_t> dfly_layers; // target layers read by the paired DFly2
 };

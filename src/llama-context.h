@@ -19,6 +19,7 @@
 struct llama_model;
 class llama_batch_allocr;
 class llama_moe_cache;
+class llama_kv_cache_dsa_iswa;
 
 class llama_io_read_i;
 class llama_io_write_i;
@@ -140,6 +141,17 @@ struct llama_context {
     void set_nextn_layer_offset(int32_t offset);
     void set_causal_attn(bool value);
 
+    // DFly2 (target KV + sparse indexer selection sharing, zero extra draft KV cache)
+    void set_dfly_capture(const llama_model * draft);
+    int32_t dfly_draft(
+            llama_seq_id    seq_id,
+            llama_token     anchor_token,
+            llama_pos       anchor_pos,
+            const float   * h_prev,
+            int32_t         n_draft_max,
+            llama_token   * draft_out,
+            float         * draft_probs_out = nullptr);
+
     void set_adapters_lora(llama_adapter_lora ** adapters, size_t n_adapters, float * scales);
 
     bool adapters_lora_are_same(llama_adapter_lora ** adapters, size_t n_adapters, float * scales);
@@ -159,7 +171,8 @@ struct llama_context {
                 const llama_ubatch & ubatch,
                     llm_graph_type   gtype,
             llama_memory_context_i * mctx,
-                       ggml_status & ret);
+                       ggml_status & ret,
+         const llm_dfly_step_state * dfly = nullptr);
 
     int encode(const llama_batch_ext & batch_inp);
     int decode(const llama_batch_ext & batch_inp);
@@ -495,6 +508,8 @@ private:
 
     // keep copies of the per-sequence memory on the device
     std::map<llama_seq_id, llama_memory_buffers> mem_storage;
+
+    llama_kv_cache_dsa_iswa * dfly_cache = nullptr;
 
     bool has_evaluated_once = false;
 

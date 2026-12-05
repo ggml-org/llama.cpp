@@ -1633,6 +1633,7 @@ struct llama_model_eagle3 : public llama_model_base {
 
 struct llama_model_dflash : public llama_model_base {
     llama_model_dflash(const struct llama_model_params & params) : llama_model_base(params) {}
+    bool load_tensors(llama_model_loader & ml) override;
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
     uint32_t graph_nodes_per_tensor() const override;
@@ -1642,6 +1643,7 @@ struct llama_model_dflash : public llama_model_base {
         VARIANT_DFLASH2,
         VARIANT_DSPARK,
         VARIANT_LILICORR,
+        VARIANT_DFLY2,
     };
 
     enum backbone_type {
@@ -1657,6 +1659,7 @@ struct llama_model_dflash : public llama_model_base {
     void load_hparams_lilicorr(llama_model_loader & ml);
     void load_hparams_dsv4(llama_model_loader & ml);
     void load_hparams_mistral_large4(llama_model_loader & ml);
+    void load_hparams_dfly2_hy4(llama_model_loader & ml);
     void load_tensors_dflash2();
     void load_tensors_dflash2_conv();
     void load_tensors_dspark(int64_t n_vocab_draft);
@@ -1664,6 +1667,32 @@ struct llama_model_dflash : public llama_model_base {
     void load_tensors_layers_base();
     void load_tensors_layers_dsv4();
     void load_tensors_layers_mistral_large4();
+    void load_tensors_dfly2_hy4();
+
+    struct ggml_tensor * dfly_mtp_enorm = nullptr;
+    struct ggml_tensor * dfly_mtp_hnorm = nullptr;
+    struct ggml_tensor * dfly_mtp_eh_proj = nullptr;
+    struct ggml_tensor * dfly_mtp_gate = nullptr;
+    struct ggml_tensor * dfly_hc_hnorm = nullptr;
+    struct ggml_tensor * dfly_hc_enorm = nullptr;
+    struct ggml_tensor * dfly_hc_gate = nullptr;
+    struct ggml_tensor * dfly_hc_up = nullptr;
+    struct ggml_tensor * dfly_hc_down = nullptr;
+    struct ggml_tensor * dfly_corr_qa = nullptr;
+    struct ggml_tensor * dfly_corr_qnorm = nullptr;
+    struct ggml_tensor * dfly_corr_qb = nullptr;
+    struct ggml_tensor * dfly_corr_kv = nullptr;
+    struct ggml_tensor * dfly_corr_knorm = nullptr;
+    struct ggml_tensor * dfly_corr_kvb = nullptr;
+    struct ggml_tensor * dfly_corr_wk = nullptr;
+    struct ggml_tensor * dfly_corr_wv = nullptr;
+    struct ggml_tensor * dfly_corr_out = nullptr;
+    struct ggml_tensor * dfly_corr_sinks = nullptr;
+    struct ggml_tensor * dfly_block_sinks = nullptr;
+    struct ggml_tensor * dfly_block_gate = nullptr;
+    struct ggml_tensor * dfly_block_rel_bias = nullptr;
+    struct ggml_tensor * dfly_block_gate_bias = nullptr;
+
 
     template <bool is_enc>
     struct graph : public llm_graph_context {
@@ -1688,7 +1717,6 @@ struct llama_model_dflash : public llama_model_base {
         ggml_tensor * build_inject();
         void          build_inject_ctx_mix();
         void          store_inject_kv(ggml_tensor * Kcur, ggml_tensor * Vcur, int il);
-        ggml_tensor * build_inp_tokens();
         ggml_tensor * build_layers(ggml_tensor * inp_tokens);
         ggml_tensor * build_logits(ggml_tensor * cur);
         ggml_tensor * build_rope(ggml_tensor * cur, ggml_tensor * pos, int il);
@@ -1722,6 +1750,11 @@ struct llama_model_dflash : public llama_model_base {
     // Mistral Large 4 DSpark: dense MLA stages, non-causal, rnn markov head
     struct graph_mistral_large4 : public llm_graph_context {
         graph_mistral_large4(const llm_graph_params & params);
+    };
+
+    // Hy4-flash DFly2-B6 shares target KV across three draft layers and corrects each proposed token.
+    struct graph_dfly2_hy4 : public llm_graph_context {
+        graph_dfly2_hy4(const llama_model_dflash & model, const llm_graph_params & params);
     };
 
     // graph helpers shared by the backbones
@@ -2588,10 +2621,6 @@ struct llama_model_hy_v4_flash : public llama_model_base {
                 int il);
 
         // routed experts run at n_expert_latent, the router and the shared expert at n_embd
-        ggml_tensor * build_latent_moe(
-                const llama_model & model,
-                ggml_tensor * cur,
-                int il) const;
 
         // Engram adds its delta to the hc streams before the attention
         ggml_tensor * build_engram(

@@ -1630,6 +1630,10 @@ void llm_graph_result::reset() {
     t_layer_inp.resize(LLAMA_MAX_LAYERS + 1);
     std::fill(t_layer_inp.begin(), t_layer_inp.end(), nullptr);
 
+    t_dfly_sel.clear();
+    t_dfly_tokens = nullptr;
+    t_dfly_probs  = nullptr;
+
     t_sampled.clear();
     t_sampled_probs.clear();
     t_sampled_logits.clear();
@@ -1752,6 +1756,7 @@ void llm_graph_result::set_hdmd_input(const ggml_tensor * cur, const ggml_tensor
 
 void llm_graph_result::set_params(const llm_graph_params & params) {
     this->params = params;
+    this->params.dfly_step = nullptr; // belongs to the current draft call
 }
 
 //
@@ -2656,7 +2661,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                         const float limit = hparams.swiglu_clamp_exp[il];
                         constexpr float eps = 1e-6f;
                         if (limit > eps) {
-                            if (arch == LLM_ARCH_MAPLE || arch == LLM_ARCH_DEEPSEEK4 || arch == LLM_ARCH_DEEPSEEK41 || arch == LLM_ARCH_GLM5_NEXT || (arch == LLM_ARCH_DFLASH && hparams.dsv4_hc_mult > 0) || arch == LLM_ARCH_HY_V4 || arch == LLM_ARCH_HY_V4_FLASH) {
+                            if (arch == LLM_ARCH_MAPLE || arch == LLM_ARCH_DEEPSEEK4 || arch == LLM_ARCH_DEEPSEEK41 || arch == LLM_ARCH_GLM5_NEXT || (arch == LLM_ARCH_DFLASH && (hparams.dsv4_hc_mult > 0 || llama_model_dflash_variant(&model) == LLAMA_DFLASH_VARIANT_DFLY2)) || arch == LLM_ARCH_HY_V4 || arch == LLM_ARCH_HY_V4_FLASH) {
                                 cur = ggml_swiglu_clamp(ctx0, cur, up, limit);
                             } else {
                                 up = ggml_clamp(ctx0, up, -limit, limit);
@@ -3012,6 +3017,18 @@ ggml_tensor * llm_graph_context::build_inp_embd_state(llm_graph_input_embd_h * i
     ggml_set_name(h, "mtp_h_input");
 
     return h;
+}
+
+ggml_tensor * llm_graph_context::build_inp_tokens() {
+    ggml_tensor * inp_tokens = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
+    ggml_set_input(inp_tokens);
+    res->t_inp_tokens = inp_tokens;
+
+    auto inp = std::make_unique<llm_graph_input_embd>(n_embd);
+    inp->tokens = inp_tokens;
+    res->add_input(std::move(inp));
+
+    return inp_tokens;
 }
 
 ggml_tensor * llm_graph_context::build_inp_pos() const {

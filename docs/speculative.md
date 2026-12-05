@@ -83,6 +83,17 @@ See:
 
 - #22105
 
+### Hy4-flash DFly2 (`draft-dfly2`)
+
+Load a Hy4-flash target GGUF and its external DFly2-B6 draft GGUF. The draft shares the target's embeddings, output head and cached MLA rows at layers 33, 37 and 41. A block holds one anchor and up to five proposed tokens. The target verifies the proposals with the usual speculative decoding path.
+
+```bash
+llama-server -m Hy4-flash-220B-A12B-v1.0-Q2_K_L.gguf \
+    -md Hy4-flash-DFly2-Q8_0.gguf --spec-type draft-dfly2 --spec-draft-n-max 5
+```
+
+The example uses the [Hy4-flash target GGUF](https://huggingface.co/Serveurperso/Hy4-flash-GGUF) and the [external draft GGUF](https://huggingface.co/mxxm-t/Hy4-flash-DFly2-GGUF). The draft checkpoint is trained specifically for Hy4-flash. See the [AngelSlim model card](https://huggingface.co/AngelSlim/Hy4-flash-DFly2-B6) for the architecture and trained layer pairing.
+
 ### DFlash2 (`draft-dflash2`)
 
 [DFlash2](https://inco.ai/blog/dflash2/) adds a local convolution to the DFlash layers and a _candidate selector_ on the block.

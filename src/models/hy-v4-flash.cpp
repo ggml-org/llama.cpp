@@ -17,7 +17,7 @@ static constexpr float HY_V4_FLASH_ENGRAM_EPS = 1.1920929e-07f;
 
 // the weights keep the reference's interleaved rope pairs, the M-RoPE kernels need NeoX halves
 // q and k get the same reorder, so their dot product does not change
-static ggml_tensor * hy_v4_flash_rope_to_neox(ggml_context * ctx, ggml_tensor * x) {
+ggml_tensor * llm_graph_context::hy_v4_flash_rope_to_neox(ggml_context * ctx, ggml_tensor * x) {
     const int64_t n_rot = x->ne[0];
     x = ggml_reshape_4d(ctx, ggml_cont(ctx, x), 2, n_rot/2, x->ne[1], x->ne[2]);
     x = ggml_cont(ctx, ggml_permute(ctx, x, 1, 0, 2, 3));
@@ -653,6 +653,7 @@ public:
         return mctx->get_n_kv()/kpool + n_seq_max;
     }
 
+    ggml_tensor * out_ids = nullptr;
     ggml_tensor * pool_idxs = nullptr; // I32 [kpool, n_pool]
     ggml_tensor * pool_pos  = nullptr; // I32 [n_pool*n_pos_per_embd]
     ggml_tensor * pool_mask = nullptr; // F16 [n_pool, n_tokens]
@@ -786,6 +787,25 @@ ggml_tensor * llama_model_hy_v4_flash::graph::build_pool_select(
 
     ggml_tensor * tail = hparams.indexer_kpool_select_tail ? inp_pool->tail_idxs : nullptr;
 
+    // Export selected cell IDs only when a DFly2 draft needs a sparse prefix.
+    const bool capture = n_outputs > 0 && n_kv > hparams.indexer_top_k && std::find(cparams.dfly_layers.begin(), cparams.dfly_layers.end(), il) != cparams.dfly_layers.end();
+    ggml_tensor * cells = nullptr;
+    if (capture || !cparams.fused_top_k_mask) {
+        // a pick scored -inf is only taken once every visible pool is, so its cells are either hidden by the kq_mask or already kept
+        cells = ggml_get_rows(ctx0, inp_pool->pool_idxs,
+                ggml_reshape_1d(ctx0, ggml_cont(ctx0, top_k), n_top_pool*n_tokens)); // [kpool, n_top_pool*n_tokens]
+        cells = ggml_reshape_2d(ctx0, cells, kpool*n_top_pool, n_tokens);
+        if (tail) {
+            cells = ggml_concat(ctx0, cells, tail, 0);
+        }
+    }
+    if (capture) {
+        auto * selected = n_outputs == n_tokens ? cells : ggml_get_rows(ctx0, cells, inp_pool->out_ids);
+        res->t_dfly_sel[il] = selected;
+        ggml_set_output(selected);
+        ggml_build_forward_expand(gf, selected);
+    }
+
     if (cparams.fused_top_k_mask) {
         // a pick scored -inf (another sequence, a later or unused pool) is dropped
         ggml_tensor * sel = ggml_top_k_mask(ctx0, kq_mask, top_k, score, inp_pool->pool_idxs, tail);
@@ -793,15 +813,6 @@ ggml_tensor * llama_model_hy_v4_flash::graph::build_pool_select(
         cb(sel, "indexer_sel", il);
 
         return sel;
-    }
-
-    // without the fused op, the picks are expanded to their cells
-    // a pick scored -inf is only taken once every visible pool is, so its cells are either hidden by the kq_mask or already kept
-    ggml_tensor * cells = ggml_get_rows(ctx0, inp_pool->pool_idxs,
-            ggml_reshape_1d(ctx0, ggml_cont(ctx0, top_k), n_top_pool*n_tokens)); // [kpool, n_top_pool*n_tokens]
-    cells = ggml_reshape_2d(ctx0, cells, kpool*n_top_pool, n_tokens);
-    if (tail) {
-        cells = ggml_concat(ctx0, cells, tail, 0);
     }
 
     ggml_tensor * sel = build_top_k_mask(kq_mask, cells, il);
@@ -911,7 +922,7 @@ ggml_tensor * llama_model_hy_v4_flash::graph::build_attention(
     return out;
 }
 
-ggml_tensor * llama_model_hy_v4_flash::graph::build_latent_moe(
+ggml_tensor * llm_graph_context::build_hy4_latent_moe(
         const llama_model & model,
         ggml_tensor * cur,
         int il) const {
@@ -971,6 +982,7 @@ llama_model_hy_v4_flash::graph::graph(const llama_model & model, const llm_graph
     llm_graph_input_pool * inp_pool = build_inp_pool(inp_attn);
 
     ggml_tensor * inp_out_ids = build_inp_out_ids();
+    inp_pool->out_ids = inp_out_ids;
 
     // Engram gathers go before the token embeddings, so the mixed embd copies after them land on the GPU
     // and the host split keeps only small single threaded lookups
@@ -1042,7 +1054,7 @@ llama_model_hy_v4_flash::graph::graph(const llama_model & model, const llm_graph
                     layer.ffn_down, NULL,
                     NULL, LLM_FFN_SILU, LLM_FFN_PAR, il);
         } else {
-            cur = build_latent_moe(model, cur, il);
+            cur = build_hy4_latent_moe(model, cur, il);
         }
 
         cur = build_norm(cur, layer.ffn_post_norm, nullptr, LLM_NORM_RMS, il);
