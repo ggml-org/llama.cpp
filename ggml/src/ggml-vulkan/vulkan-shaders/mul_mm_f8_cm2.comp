@@ -1,0 +1,259 @@
+#version 460
+#pragma use_vulkan_memory_model
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_NV_cooperative_matrix2 : require
+#extension GL_EXT_float_e4m3 : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_buffer_reference : require
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+layout(constant_id = 1) const uint BM = 128;
+layout(constant_id = 2) const uint BN = 128;
+layout(constant_id = 3) const uint BK = 64;
+layout(constant_id = 4) const bool ALIGNED_A = true;
+#ifndef MUL_MAT_ID
+layout(constant_id = 15) const bool stream_k = false;
+const uint GROUP_A_BUDGET = 8u * 1024u * 1024u;
+#endif
+
+layout(binding = 0) readonly buffer A { uvec4 data_a[]; };
+layout(binding = 0) readonly buffer AScalar { uint data_a_scalar[]; };
+layout(binding = 0) readonly buffer AByte { uint8_t data_a_byte[]; };
+layout(binding = 1) readonly buffer B { uvec4 data_b[]; };
+layout(binding = 2) writeonly buffer D { float data_d[]; };
+layout(binding = 3) readonly buffer Scales { float data_scale[]; };
+#ifdef MUL_MAT_ID
+layout(binding = 1) readonly buffer BByte { uint8_t data_b_byte[]; };
+layout(binding = 4) readonly buffer RowMap { uint data_row_map[]; };
+#else
+layout(binding = 4) writeonly buffer Scratch { float data_scratch[]; };
+#endif
+
+layout(push_constant) uniform parameter {
+    uint M;
+    uint N;
+    uint K;
+    uint stride_a;
+    uint stride_b;
+    uint stride_d;
+    uint batch_stride_a;
+    uint batch_stride_b;
+    uint batch_stride_d;
+#ifdef MUL_MAT_ID
+    uint nei0;
+    uint nei1;
+    uint nbi1;
+    uint ne11;
+    uint n_experts;
+    uint row_ids_offset;
+    uint stride_a_k;
+    uint stride_scale;
+    uint stride_scale_expert;
+    uint a_index_size;
+#else
+    uint base_work_group_z;
+    uint num_batches;
+    uint k_split;
+    uint ne02;
+    uint ne12;
+    uint broadcast2;
+    uint broadcast3;
+    uint padded_N;
+    uint k_units_per_tile;
+    uint work_units_per_group;
+    uint groups_with_extra_unit;
+    uint k_units_mp;
+    uint blocks_m_mp;
+    uint blocks_n_mp;
+    uint ne12_mp;
+    uint broadcast2_mp;
+    uint broadcast3_mp;
+    uint div_Ls0;
+    uint div_Ls1;
+    uint stride_a_k;
+    uint stride_a_3;
+    uint stride_scale;
+    uint a_index_size;
+#endif
+} p;
+
+layout(buffer_reference, std430, buffer_reference_align = 1) readonly buffer DecodeF8 {
+    uint8_t value;
+};
+
+uint a_offset;
+
+floate4m3_t decode_a(const in DecodeF8 unused, const in uint block[2], const in uint coord[2]) {
+    const uint row = a_offset + block[0] * p.stride_a;
+    if (p.a_index_size == 16) {
+        const uint col = block[1] % 16;
+        const uint word = data_a[row + block[1] / 16][col / 4];
+        return uintBitsToFloate4m3EXT(uint8_t(word >> ((col % 4) * 8)));
+    }
+    if (p.stride_a_k != 0) {
+        return uintBitsToFloate4m3EXT(data_a_byte[row + block[1] * p.stride_a_k]);
+    }
+    const uint word = data_a_scalar[row + block[1] / 4];
+    return uintBitsToFloate4m3EXT(uint8_t(word >> ((block[1] % 4) * 8)));
+}
+
+float activation_scale(uint b_row) {
+    return uintBitsToFloat(data_b[(b_row + p.stride_b) / 16 - 1].x);
+}
+
+#ifdef MUL_MAT_ID
+shared uint b_offsets[BN];
+shared uint d_offsets[BN];
+
+floate4m3_t decode_b(const in DecodeF8 unused, const in uint block[2], const in uint coord[2]) {
+    return uintBitsToFloate4m3EXT(data_b_byte[b_offsets[block[0]] + block[1]]);
+}
+
+float store_result(const in uint r, const in uint c, const in float value,
+                   const in uint m_base, const in uint rows, const in uint expert) {
+    const uint m = m_base + r;
+    if (m < p.M && c < rows) {
+        const uint scale_idx = expert * p.stride_scale_expert + m * p.stride_scale;
+        data_d[d_offsets[c] + m] = value * activation_scale(b_offsets[c]) * data_scale[scale_idx];
+    }
+    return value;
+}
+#else
+float scale_result(const in uint r, const in uint c, const in float value,
+                   const in uint m_base, const in uint n_base, const in uint b_offset) {
+    const uint m = m_base + r;
+    const uint n = n_base + c;
+    if (m >= p.M || n >= p.N) {
+        return 0.0;
+    }
+    float result = value * activation_scale(b_offset + n * p.stride_b);
+    if (p.stride_scale != ~0u) {
+        result *= data_scale[m * p.stride_scale];
+    }
+    return result;
+}
+#endif
+
+coopmat<float, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator> mul_tile(
+        uint m_base, uint n_base, uint rows, uint b_offset, uint k_begin, uint k_end) {
+    tensorLayoutNV<2, gl_CooperativeMatrixClampModeConstantNV> layout_a =
+        setTensorLayoutDimensionNV(createTensorLayoutNV(2, gl_CooperativeMatrixClampModeConstantNV), p.M, k_end);
+    if (ALIGNED_A) {
+        layout_a = setTensorLayoutStrideNV(layout_a, p.stride_a * 16, 1);
+    }
+    const tensorLayoutNV<2, gl_CooperativeMatrixClampModeConstantNV> layout_b =
+        setTensorLayoutStrideNV(setTensorLayoutDimensionNV(createTensorLayoutNV(2, gl_CooperativeMatrixClampModeConstantNV), rows, k_end), p.stride_b, 1);
+
+    coopmat<float, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator> sum =
+        coopmat<float, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator>(0.0);
+    const tensorViewNV<2, false, 1, 0> transpose = createTensorViewNV(2, false, 1, 0);
+    for (uint k = k_begin; k < k_end; k += BK) {
+        coopmat<floate4m3_t, gl_ScopeWorkgroup, BM, BK, gl_MatrixUseA> a;
+        coopmat<floate4m3_t, gl_ScopeWorkgroup, BK, BN, gl_MatrixUseB> b;
+        const tensorLayoutNV<2, gl_CooperativeMatrixClampModeConstantNV> tile_a = sliceTensorLayoutNV(layout_a, m_base, BM, k, BK);
+        if (ALIGNED_A) {
+            coopMatLoadTensorNV(a, data_a, a_offset, tile_a);
+        } else {
+            coopMatLoadTensorNV(a, data_a, 0, tile_a, decode_a);
+        }
+#ifdef MUL_MAT_ID
+        coopMatLoadTensorNV(b, data_b, 0, sliceTensorLayoutNV(layout_b, 0, BN, k, BK), transpose, decode_b);
+#else
+        coopMatLoadTensorNV(b, data_b, b_offset / 16, sliceTensorLayoutNV(layout_b, n_base, BN, k, BK), transpose);
+#endif
+        sum = coopMatMulAdd(a, b, sum);
+    }
+    return sum;
+}
+
+void main() {
+#ifdef MUL_MAT_ID
+    const uint tile = gl_WorkGroupID.y + gl_WorkGroupID.z * gl_NumWorkGroups.y;
+    if (tile >= data_row_map[0]) {
+        return;
+    }
+    const uint expert = data_row_map[1 + 2 * tile];
+    const uint rows = data_row_map[2 + 2 * tile];
+    const uint m_base = gl_WorkGroupID.x * BM;
+    a_offset = expert * p.batch_stride_a;
+    for (uint i = gl_LocalInvocationIndex; i < rows; i += gl_WorkGroupSize.x) {
+        const uint row_id = data_row_map[p.row_ids_offset + tile * BN + i];
+        const uint slot = row_id & 0xffffu;
+        const uint token = row_id >> 16;
+        b_offsets[i] = token * p.batch_stride_b + (slot % p.ne11) * p.stride_b;
+        d_offsets[i] = token * p.batch_stride_d + slot * p.stride_d;
+    }
+    barrier();
+
+    coopmat<float, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator> sum = mul_tile(m_base, 0, rows, 0, 0, p.K);
+    coopMatPerElementNV(sum, sum, store_result, m_base, rows, expert);
+#else
+    const tensorViewNV<2, false, 1, 0> transpose = createTensorViewNV(2, false, 1, 0);
+    const uint blocks_m = (p.M + BM - 1) / BM;
+    const uint blocks_n = (p.N + BN - 1) / BN;
+    const uint group = gl_WorkGroupID.x;
+    uint work = group * p.work_units_per_group + min(group, p.groups_with_extra_unit);
+    const uint work_end = work + p.work_units_per_group + uint(group < p.groups_with_extra_unit);
+
+    do {
+        uint m_base, n_base, batch, k_begin, k_end;
+        uint split = 0;
+        if (stream_k) {
+            const uint tile = work / p.k_units_per_tile;
+            const uint tile_end = min(work_end, (tile + 1) * p.k_units_per_tile);
+            m_base = (tile % blocks_m) * BM;
+            n_base = (tile / blocks_m % blocks_n) * BN;
+            batch = tile / blocks_m / blocks_n;
+            k_begin = (work - tile * p.k_units_per_tile) * 256;
+            k_end = (tile_end - tile * p.k_units_per_tile) * 256;
+            work = tile_end;
+        } else {
+            uint m_tile = group % blocks_m;
+            uint n_tile = gl_WorkGroupID.y;
+            if (ALIGNED_A && blocks_n > 1) {
+                const uint group_m = clamp((GROUP_A_BUDGET / (BM * 16)) / max(p.stride_a, 1u), 1u, 32u);
+                if (group_m < blocks_m) {
+                    const uint tiles_per_group = group_m * blocks_n;
+                    const uint lin = n_tile * blocks_m + m_tile;
+                    const uint group_id = lin / tiles_per_group;
+                    const uint first_m = group_id * group_m;
+                    const uint gsize = min(blocks_m - first_m, group_m);
+                    const uint in_group = lin - group_id * tiles_per_group;
+                    m_tile = first_m + in_group % gsize;
+                    n_tile = in_group / gsize;
+                }
+            }
+            m_base = m_tile * BM;
+            n_base = n_tile * BN;
+            batch = gl_WorkGroupID.z + p.base_work_group_z;
+            split = group / blocks_m;
+            k_begin = split * p.k_split;
+            k_end = min(p.K, k_begin + p.k_split);
+        }
+
+        a_offset = ((batch % p.ne12) / p.broadcast2) * p.batch_stride_a +
+                   ((batch / p.ne12) / p.broadcast3) * p.stride_a_3;
+        const uint b_offset = batch * p.batch_stride_b;
+        coopmat<float, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator> sum = mul_tile(m_base, n_base, p.N, b_offset, k_begin, k_end);
+
+        if (stream_k && k_end < p.K) {
+            const tensorLayoutNV<2> layout_s = setTensorLayoutDimensionNV(createTensorLayoutNV(2), BN, BM);
+            coopMatStoreTensorNV(sum, data_scratch, group * BM * BN, layout_s, transpose);
+        } else {
+            if (!stream_k && p.k_split == p.K) {
+                coopMatPerElementNV(sum, sum, scale_result, m_base, n_base, b_offset);
+            }
+            const uint d_offset = (batch + split * p.num_batches) * p.batch_stride_d;
+            const uint d_remainder = d_offset % 4;
+            const tensorLayoutNV<2, gl_CooperativeMatrixClampModeConstantNV> layout_d =
+                setTensorLayoutStrideNV(setTensorLayoutDimensionNV(createTensorLayoutNV(2, gl_CooperativeMatrixClampModeConstantNV),
+                                                                  p.N, p.M + d_remainder), p.stride_d, 1);
+            // The base pointer must be 16-byte aligned; the slice offset need not be.
+            coopMatStoreTensorNV(sum, data_d, d_offset - d_remainder,
+                                sliceTensorLayoutNV(layout_d, n_base, BN, m_base + d_remainder, BM), transpose);
+        }
+    } while (stream_k && work < work_end);
+#endif
+}

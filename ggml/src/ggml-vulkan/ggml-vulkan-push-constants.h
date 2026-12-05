@@ -27,6 +27,7 @@ struct vk_mat_mat_push_constants {
     uint32_t stride_a_k = 0;
     uint32_t stride_a_3 = 0;
     uint32_t stride_scale = 0;
+    uint32_t a_index_size = 0;
 };
 
 struct vk_mat_mat_stream_k_fixup_push_constants {
@@ -113,6 +114,7 @@ struct vk_mat_mat_id_push_constants {
     uint32_t stride_a_k = 0;
     uint32_t stride_scale = 0;
     uint32_t stride_scale_expert = 0;
+    uint32_t a_index_size = 0;
 };
 
 struct vk_quantize_fp8_push_constants {
@@ -130,6 +132,7 @@ struct vk_quantize_fp8_push_constants {
     uint32_t stride_2;
     uint32_t stride_3;
     uint32_t stride_scale;
+    uint32_t dst_stride;
 };
 
 struct vk_mat_vec_id_push_constants {
