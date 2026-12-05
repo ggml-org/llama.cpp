@@ -460,45 +460,12 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
         // The cells to touch are exactly those with seq_has(i, seq_id) && pos_in(i, p0, p1), which is what the
         // per-sequence (pos, cell) index of the cells holds, so a short tail (e.g. a speculative rollback) is found
         // without scanning the whole cache. More than SEQ_RM_MAX_IDX matches: scan as before.
-        // LLAMA_KV_SEQ_RM_VERIFY=1 checks the index against the scan on every call and aborts on a mismatch.
-        static const bool seq_rm_verify = getenv("LLAMA_KV_SEQ_RM_VERIFY") != nullptr && atoi(getenv("LLAMA_KV_SEQ_RM_VERIFY")) != 0;
-
         constexpr uint32_t SEQ_RM_MAX_IDX = 1024;
 
         uint32_t idx[SEQ_RM_MAX_IDX];
         uint32_t n_idx = 0;
 
         const bool use_idx = cells.seq_cells_in(seq_id, p0, p1, idx, SEQ_RM_MAX_IDX, n_idx);
-
-        if (seq_rm_verify) {
-            static bool seq_rm_verify_logged = false;
-            if (!seq_rm_verify_logged) {
-                seq_rm_verify_logged = true;
-                LLAMA_LOG_WARN("%s: seq_rm verify active (LLAMA_KV_SEQ_RM_VERIFY=1: every seq_rm is checked against a full scan)\n", __func__);
-            }
-
-            std::vector<uint32_t> want;
-            for (uint32_t i = 0; i < cells.size(); ++i) {
-                if (cells.pos_in(i, p0, p1) && cells.seq_has(i, seq_id)) {
-                    want.push_back(i);
-                }
-            }
-
-            if (use_idx) {
-                std::vector<uint32_t> got(idx, idx + n_idx);
-                std::sort(got.begin(), got.end());
-
-                if (got != want) {
-                    fprintf(stderr, "%s: LLAMA_KV_SEQ_RM_VERIFY: index and scan disagree: seq %d p0 %d p1 %d, index %zu cells, scan %zu cells\n",
-                            __func__, (int) seq_id, (int) p0, (int) p1, got.size(), want.size());
-                    abort();
-                }
-            } else if (want.size() <= SEQ_RM_MAX_IDX) {
-                fprintf(stderr, "%s: LLAMA_KV_SEQ_RM_VERIFY: index gave up but the scan finds only %zu cells: seq %d p0 %d p1 %d\n",
-                        __func__, want.size(), (int) seq_id, (int) p0, (int) p1);
-                abort();
-            }
-        }
 
         if (use_idx) {
             for (uint32_t k = 0; k < n_idx; ++k) {
@@ -508,17 +475,6 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
                     // the lowest freed cell, as the scan in index order finds it
                     if (new_head == cells.size() || i < new_head) {
                         new_head = i;
-                    }
-                }
-            }
-
-            if (seq_rm_verify) {
-                // nothing the scan would remove may be left
-                for (uint32_t i = 0; i < cells.size(); ++i) {
-                    if (cells.pos_in(i, p0, p1) && cells.seq_has(i, seq_id)) {
-                        fprintf(stderr, "%s: LLAMA_KV_SEQ_RM_VERIFY: cell %u of seq %d left behind (p0 %d p1 %d)\n",
-                                __func__, i, (int) seq_id, (int) p0, (int) p1);
-                        abort();
                     }
                 }
             }
@@ -2070,10 +2026,6 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
             /*.row_stride       =*/ dst->ne[0],
         };
 
-        // arc/prompt-attn: LLAMA_MASK_TIMING=1 logs the host time of the mask fill (prompt-size ubatches)
-        static const bool mask_timing = getenv("LLAMA_MASK_TIMING") != nullptr;
-        const int64_t t_mask0 = mask_timing ? ggml_time_us() : 0;
-
         // arc/prompt-attn: the mixed prefix row of a tail mask, from the same cells the graph was built from
         if (attn_mask.pre && attn_mask.pre->buffer) {
             GGML_ASSERT(ggml_backend_buffer_is_host(attn_mask.pre->buffer) && attn_mask.pre->type == GGML_TYPE_F16);
@@ -2091,17 +2043,6 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
             set_input_attn_mask_impl<ggml_fp16_t>(args, (ggml_fp16_t *) dst->data, causal_attn);
         } else {
             set_input_attn_mask_impl<float>(args, (float *) dst->data, causal_attn);
-        }
-
-        if (mask_timing && n_tokens >= 64) {
-            static int64_t sum_us = 0, n_calls = 0;
-            sum_us += ggml_time_us() - t_mask0;
-            if (++n_calls % 16 == 0) {
-                fprintf(stderr, "[llama] LLAMA_MASK_TIMING: %lld prompt-size fills, mean %.2f ms; last: %u tokens, %lld columns from %u, %.1f MB\n",
-                        (long long) n_calls, sum_us / 1000.0 / n_calls, n_tokens, (long long) n_kv,
-                        attn_mask.col0, ggml_nbytes(dst) / 1e6);
-                sum_us = 0; n_calls = 0;
-            }
         }
 
         //const int64_t t_end = ggml_time_us();
