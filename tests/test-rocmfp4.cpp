@@ -61,8 +61,15 @@ static void test_ops() {
         ggml_tensor * b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 32, 2);
         ggml_tensor * r = ggml_mul_mat(ctx, a, b);
         const bool refused = !ggml_backend_dev_supports_op(cpu, r);
-        std::printf("%s MUL_MAT on type 100 is declined by the CPU device\n", refused ? "ok  " : "FAIL");
-        if (!refused) ++failures;
+
+        ggml_tensor * as  = ggml_new_tensor_3d(ctx, GGML_TYPE_Q4_0_ROCMFP4, 32, 2, 3);
+        ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 2, 1);
+        ggml_tensor * rid = ggml_mul_mat_id(ctx, as, b, ids);
+        const bool refused_id = !ggml_backend_dev_supports_op(cpu, rid);
+
+        std::printf("%s MUL_MAT and MUL_MAT_ID on type 100 are declined by the CPU device\n",
+                    refused && refused_id ? "ok  " : "FAIL");
+        if (!refused || !refused_id) ++failures;
         ggml_free(ctx);
     }
 
