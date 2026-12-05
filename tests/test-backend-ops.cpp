@@ -15420,6 +15420,66 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // small batches with q8_0 and q4_0 KV: GQA ratios 2, 4, 6, 8 with 2 to 64 Q columns per KV head
+    for (int hs : { 128, 256, }) {
+        for (int nr2 : { 2, 4, 6, 8, }) {
+            for (int nb : { 1, 2, 4, 8, }) {
+                for (ggml_type type_KV : { GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, }) {
+                    test_cases.emplace_back(new test_flash_attn_ext(hs, hs, 2, {nr2, 1}, 512, nb, true, false, 0, 0, GGML_PREC_F32, type_KV, type_KV));
+                }
+            }
+        }
+    }
+    // the same with sinks, with permuted KV and with an odd GQA ratio
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {6, 1}, 512, 2, true, true,  0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
+    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, 512, 1, true, true,  0, 0, GGML_PREC_F32, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0));
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {4, 1}, 512, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}));
+    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, 512, 4, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0, {0, 2, 1, 3}));
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {3, 1}, 512, 3, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
+
+    // q8_0 and q4_0 KV with head size 96
+    for (int hs : { 96, }) {
+        for (ggml_type type_KV : { GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, }) {
+            for (int nr2 : { 1, 4, }) {
+                for (int nb : { 1, 3, 32, }) {
+                    test_cases.emplace_back(new test_flash_attn_ext(hs, hs, 2, {nr2, 1}, 512, nb, true, false, 0, 0, GGML_PREC_F32, type_KV, type_KV));
+                }
+            }
+            // without a mask and with ALiBi
+            test_cases.emplace_back(new test_flash_attn_ext(hs, hs, 2, {4, 1}, 113, 3, false, false, 0,    0, GGML_PREC_F32, type_KV, type_KV));
+            test_cases.emplace_back(new test_flash_attn_ext(hs, hs, 2, {4, 1}, 512, 3, true,  false, 8.0f, 0, GGML_PREC_F32, type_KV, type_KV));
+        }
+    }
+    // q8_0 and q4_0 KV with the large head sizes, a mask, a padded KV cache and the GQA ratio of their models
+    for (std::array<int, 3> hs : { std::array<int, 3>{192, 128, 8}, {320, 256, 32}, {512, 512, 4}, {576, 512, 4}, }) {
+        // MLA: the V cache is a sub-view of the K cache
+        const bool v_is_view_of_k = hs[0] == 576;
+        for (ggml_type type_KV : { GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, }) {
+            for (int nb : { 1, 2, 3, 9, 32, }) {
+                test_cases.emplace_back(new test_flash_attn_ext(hs[0], hs[1], hs[0] == 320 ? 1 : 2, {hs[2], 1}, 512, nb, true, false, 0, 0, GGML_PREC_F32, type_KV, type_KV, {0, 1, 2, 3}, true, v_is_view_of_k));
+            }
+            // logit softcap and GQA ratio 8 with head size 512
+            if (hs[0] == 512) {
+                test_cases.emplace_back(new test_flash_attn_ext(hs[0], hs[1], 2, {hs[2], 1}, 512, 3, true, false, 0, 10.0f, GGML_PREC_F32, type_KV, type_KV, {0, 1, 2, 3}, true, v_is_view_of_k));
+                test_cases.emplace_back(new test_flash_attn_ext(512, 512, 2, {8, 1}, 512, 3, true, false, 0, 0, GGML_PREC_F32, type_KV, type_KV));
+            }
+        }
+    }
+    // logit softcap with head sizes 128 and 256 without GQA
+    for (int hs : { 128, 256, }) {
+        for (ggml_type type_KV : { GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, }) {
+            test_cases.emplace_back(new test_flash_attn_ext(hs, hs, 2, {1, 1}, 512, 3, true, false, 0, 10.0f, GGML_PREC_F32, type_KV, type_KV));
+        }
+    }
+    // prefill without GQA
+    for (int hs : { 64, 96, 128, 256, }) {
+        for (int nb : { 35, 75, }) {
+            for (ggml_type type_KV : { GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, }) {
+                test_cases.emplace_back(new test_flash_attn_ext(hs, hs, 2, {1, 1}, 512, nb, true, false, 0, 0, GGML_PREC_F32, type_KV, type_KV));
+            }
+        }
+    }
+
     // MLA shape: the V cache is a sub-view of the K cache, with quantized KV
     test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, {8, 1},  113,   1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}, true, true));
     test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, {8, 1}, 1024,   1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}, true, true));
@@ -15478,6 +15538,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         for (ggml_type type : {GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}) {
             test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 2, 3, 768, 1, 1, 17, kv_rows, true, type));
             test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 2, 3, 768, 7, 2, 17, kv_rows, true, type));
+            test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 2, 3, 700, 7, 2, 17, kv_rows, true, type));
         }
         for (int64_t nb : {1, 7}) {
             test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 2, 3, 700, nb, 2, 17, kv_rows));
