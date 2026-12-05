@@ -2098,8 +2098,6 @@ int ggml_metal_op_gated_delta_net(ggml_metal_op_t ctx, int idx) {
     GGML_TENSOR_LOCALS( int32_t, ne,  op,         ne);
     GGML_TENSOR_LOCALS(uint64_t, nb,  op,         nb);
 
-    auto pipeline = ggml_metal_library_get_pipeline_gated_delta_net(lib, op);
-
     // when fused with the trailing cache cpy, the snapshots are written straight into the
     // recurrent cache and the cpy is skipped (see GGML_METAL_FUSION_GDN_CACHE)
     ggml_metal_buffer_id bid_out = ggml_metal_get_buffer_id(op);
@@ -2130,6 +2128,29 @@ int ggml_metal_op_gated_delta_net(ggml_metal_op_t ctx, int idx) {
     const ggml_tensor * pv  = op->src[7];
     const ggml_tensor * pgb = op->src[8];
     const ggml_tensor * rep = op->src[9];
+
+    const auto bid_q = ggml_metal_get_buffer_id(op->src[0]);
+    const auto bid_k = ggml_metal_get_buffer_id(op->src[1]);
+    const auto bid_s = ggml_metal_get_buffer_id(op->src[5]);
+    const auto * props = ggml_metal_device_get_props(ctx->dev);
+
+    // With one sequence, each float4 address is aligned if its buffer offset and row strides are aligned.
+    bool lanes_8 = props->gpu_family == 10 &&
+        ne00 == 128 && ne10 == 128 && ne20 == 128 && ne22 >= 128 && ne23 == 1 &&
+        op->src[3]->ne[0] == 1 && ggml_get_op_params_i32(op, 0) == 1 && !pk &&
+        (bid_q.offs | bid_k.offs | bid_s.offs | bid_out.offs | nb01 | nb02 | nb11 | nb12) % 16 == 0;
+    if (lanes_8 && nb_out && bid_out.metal == bid_s.metal && bid_out.offs != bid_s.offs) {
+        const size_t distance = std::max(bid_out.offs, bid_s.offs) - std::min(bid_out.offs, bid_s.offs);
+        lanes_8 = distance >= ggml_nbytes(op->src[5]);
+    }
+
+    auto pipeline = ggml_metal_library_get_pipeline_gated_delta_net(lib, op, lanes_8);
+    if (lanes_8 && (!pipeline.pipeline ||
+                    ggml_metal_pipeline_thread_execution_width(pipeline) != 32 ||
+                    ggml_metal_pipeline_max_theads_per_threadgroup(pipeline) < 32*pipeline.nsg)) {
+        lanes_8 = false;
+        pipeline = ggml_metal_library_get_pipeline_gated_delta_net(lib, op, lanes_8);
+    }
 
     int ida = 0;
 
@@ -2185,12 +2206,12 @@ int ggml_metal_op_gated_delta_net(ggml_metal_op_t ctx, int idx) {
 
     ggml_metal_encoder_set_pipeline(enc, pipeline);
     ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args),                  ida++); // args
-    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[0]), ida++); // q
-    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), ida++); // k
+    ggml_metal_encoder_set_buffer  (enc, bid_q, ida++); // q
+    ggml_metal_encoder_set_buffer  (enc, bid_k, ida++); // k
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[2]), ida++); // v
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[3]), ida++); // gate
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[4]), ida++); // beta
-    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[5]), ida++); // state
+    ggml_metal_encoder_set_buffer  (enc, bid_s, ida++); // state
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),         ida++); // dst (attn)
     ggml_metal_encoder_set_buffer  (enc, bid_out,                              ida++); // state_out
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(pk  ? pk  : op->src[0]), ida++); // pend_k
@@ -2200,7 +2221,8 @@ int ggml_metal_op_gated_delta_net(ggml_metal_op_t ctx, int idx) {
 
     const int nsg = pipeline.nsg;
 
-    ggml_metal_encoder_dispatch_threadgroups(enc, op->src[2]->ne[0]/nsg, op->src[2]->ne[1], op->src[2]->ne[3], 32, nsg, 1);
+    const int rows_per_group = nsg*(lanes_8 ? 4 : 1);
+    ggml_metal_encoder_dispatch_threadgroups(enc, ne20/rows_per_group, ne21, ne23, 32, nsg, 1);
 
     return n_fuse;
 }
