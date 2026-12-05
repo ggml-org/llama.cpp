@@ -881,9 +881,9 @@ struct vk_device_struct {
     vk_pipeline pipeline_matmul_stream_k_fixup;
     vk_pipeline pipeline_mul_mat_scale_f32;
     vk_pipeline pipeline_quantize_q8_1_x4;
-    vk_pipeline pipeline_quantize_f8_e4m3_f32;
-    vk_pipeline pipeline_quantize_f8_e4m3_f16;
-    vk_pipeline pipeline_quantize_f8_e4m3_bf16;
+    std::array<vk_pipeline, 2> pipeline_quantize_f8_e4m3_f32;
+    std::array<vk_pipeline, 2> pipeline_quantize_f8_e4m3_f16;
+    std::array<vk_pipeline, 2> pipeline_quantize_f8_e4m3_bf16;
 
     vk_pipeline pipeline_dequant[GGML_TYPE_COUNT];
     vk_pipeline pipeline_dequant_transpose[GGML_TYPE_COUNT]; // fused dequant+transpose for FA quant-KV

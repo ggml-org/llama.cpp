@@ -4,17 +4,25 @@
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_basic : require
 
-#if defined(DATA_A_F16)
+#if defined(DATA_A_F16) || defined(DATA_A_BF16)
 #extension GL_EXT_shader_16bit_storage : require
+#endif
+#if defined(DATA_A_F16)
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#endif
+#if defined(DATA_A_BF16)
+#extension GL_EXT_bfloat16 : require
 #endif
 
 layout(local_size_x = 128) in;
 
-layout(binding = 0) readonly buffer A { A_TYPE data_a[]; };
+layout(constant_id = 0) const bool ALIGNED = true;
+
+layout(binding = 0) readonly buffer AVector { A_TYPEV4 data_a_v4[]; };
 layout(binding = 1) writeonly buffer D { fe4m3vec4 data_d[]; };
 layout(binding = 1) writeonly buffer Scales { vec4 data_scale[]; };
 layout(binding = 2) readonly buffer InputScale { float input_scale[]; };
+layout(binding = 3) readonly buffer A { A_TYPE data_a[]; };
 
 layout(push_constant) uniform parameter {
     uint K;
@@ -25,12 +33,11 @@ layout(push_constant) uniform parameter {
 shared float partial_max[4];
 
 vec4 load_values(uint i) {
-#if defined(DATA_A_BF16)
-    const uvec2 x = data_a[i];
-    return uintBitsToFloat(uvec4(x.x << 16, x.x & 0xffff0000u, x.y << 16, x.y & 0xffff0000u));
-#else
-    return vec4(data_a[i]);
-#endif
+    if (ALIGNED) {
+        return vec4(data_a_v4[i]);
+    }
+    const uint col = 4 * i;
+    return vec4(A_TYPEV4(data_a[col], data_a[col + 1], data_a[col + 2], data_a[col + 3]));
 }
 
 void main() {

@@ -3900,15 +3900,25 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 #if defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT) && defined(GGML_VULKAN_FLOAT_E4M3_GLSLC_SUPPORT)
     if (device->coopmat_fp8_support) {
         const std::vector<vk_tile_config> tc_fp8 = {{{}, {64, 64, 1}, 16}};
-        const spec_fn_t fp8_spec = [](const std::vector<uint32_t>&, bool) { return std::vector<uint32_t>{}; };
+        const spec_fn_t fp8_spec = [](const std::vector<uint32_t>&, bool aligned) { return std::vector<uint32_t>{aligned ? 1u : 0u}; };
         create_mm_pipelines({GGML_TYPE_F8_E4M3, GGML_TYPE_F8_E4M3, false, false}, tc_fp8, "matmul_f8_e4m3_f8_e4m3_cm1",
                             matmul_f8_e4m3_f8_e4m3_cm1_len, matmul_f8_e4m3_f8_e4m3_cm1_data,
-                            sizeof(vk_mat_mat_push_constants), 3, fp8_spec, false, true, 32, false);
-        ggml_vk_create_pipeline(device, device->pipeline_quantize_f8_e4m3_f32, "quantize_f8_e4m3_f32", quantize_f8_e4m3_f32_len, quantize_f8_e4m3_f32_data, "main", 3, 3 * sizeof(uint32_t), {1, 1, 1}, {}, 1, false, true, 32);
-        ggml_vk_create_pipeline(device, device->pipeline_quantize_f8_e4m3_bf16, "quantize_f8_e4m3_bf16", quantize_f8_e4m3_bf16_len, quantize_f8_e4m3_bf16_data, "main", 3, 3 * sizeof(uint32_t), {1, 1, 1}, {}, 1, false, true, 32);
+                            sizeof(vk_mat_mat_push_constants), 3, fp8_spec, false, true, 32);
+        auto create_fp8_quantize = [&](std::array<vk_pipeline, 2> & pipelines, const std::string & name, size_t len, const void * data) {
+            for (uint32_t aligned : {0u, 1u}) {
+                const std::string pipeline_name = name + (aligned ? "_aligned" : "");
+                ggml_vk_create_pipeline(device, pipelines[aligned], pipeline_name.c_str(), len, data, "main", 4, 3 * sizeof(uint32_t), {1, 1, 1}, {aligned}, 1, false, true, 32);
+            }
+        };
+        create_fp8_quantize(device->pipeline_quantize_f8_e4m3_f32, "quantize_f8_e4m3_f32", quantize_f8_e4m3_f32_len, quantize_f8_e4m3_f32_data);
         if (device->fp16) {
-            ggml_vk_create_pipeline(device, device->pipeline_quantize_f8_e4m3_f16, "quantize_f8_e4m3_f16", quantize_f8_e4m3_f16_len, quantize_f8_e4m3_f16_data, "main", 3, 3 * sizeof(uint32_t), {1, 1, 1}, {}, 1, false, true, 32);
+            create_fp8_quantize(device->pipeline_quantize_f8_e4m3_f16, "quantize_f8_e4m3_f16", quantize_f8_e4m3_f16_len, quantize_f8_e4m3_f16_data);
         }
+#if defined(GGML_VULKAN_BFLOAT16_GLSLC_SUPPORT)
+        if (device->bf16) {
+            create_fp8_quantize(device->pipeline_quantize_f8_e4m3_bf16, "quantize_f8_e4m3_bf16", quantize_f8_e4m3_bf16_len, quantize_f8_e4m3_bf16_data);
+        }
+#endif
     }
 #endif
 
@@ -7554,7 +7564,7 @@ static void ggml_vk_quantize_fp8(ggml_backend_vk_context * ctx, vk_context & sub
     for (uint32_t row = 0; row < n; ) {
         const uint32_t rows = std::min(n - row, max_rows);
         const std::array<uint32_t, 3> pc = {k, row, input_scale ? 1u : 0u};
-        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, {in, out, scale}, pc, {rows, 1, 1});
+        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, {in, out, scale, in}, pc, {rows, 1, 1});
         row += rows;
     }
     ggml_vk_sync_buffers(ctx, subctx);
@@ -7645,6 +7655,7 @@ static bool ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     const auto & limits = ctx->device->properties.limits;
     const uint64_t fp8_stride = ne10 + 16;  // 16-byte slot for the row scale
     vk_pipeline to_fp8;
+    bool fp8_weights_aligned = false;
     if (ctx->device->coopmat_fp8_support && src0->type == GGML_TYPE_F8_E4M3 && !disable_split_k &&
         ctx->num_additional_fused_ops == 0 && ggml_vk_src1_prec_allows_q8(dst) && ggml_is_matrix(dst) &&
         ne01 > 0 && ne11 >= 16 && ne10 > 0 && ne10 % 16 == 0 &&
@@ -7653,14 +7664,15 @@ static bool ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
         ggml_nbytes(src0) <= limits.maxStorageBufferRange && ggml_nbytes(src1) <= limits.maxStorageBufferRange &&
         ggml_nbytes(dst) <= limits.maxStorageBufferRange && fp8_stride <= limits.maxStorageBufferRange / ne11 &&
         CEIL_DIV(ne01, 64) <= limits.maxComputeWorkGroupCount[0] &&
-        ggml_vk_tensor_buffer_offset(ctx, src0) % 16 == 0 &&
-        ggml_vk_tensor_buffer_offset(ctx, src1) % (4 * ggml_type_size(src1->type)) == 0 &&
+        ggml_vk_tensor_buffer_offset(ctx, src0) % 4 == 0 && ggml_vk_tensor_buffer_offset(ctx, src1) % 4 == 0 &&
         get_misalign_bytes(ctx, src0) == 0 && get_misalign_bytes(ctx, src1) == 0 && get_misalign_bytes(ctx, dst) == 0 &&
         get_misalign_bytes(ctx, weight_scale) == 0 && (!input_scale || get_misalign_bytes(ctx, input_scale) == 0)) {
+        fp8_weights_aligned = ggml_vk_tensor_buffer_offset(ctx, src0) % 16 == 0;
+        const bool aligned = ggml_vk_tensor_buffer_offset(ctx, src1) % (4 * ggml_type_size(src1->type)) == 0;
         switch (src1->type) {
-            case GGML_TYPE_F32:  to_fp8 = ctx->device->pipeline_quantize_f8_e4m3_f32;  break;
-            case GGML_TYPE_F16:  to_fp8 = ctx->device->pipeline_quantize_f8_e4m3_f16;  break;
-            case GGML_TYPE_BF16: to_fp8 = ctx->device->pipeline_quantize_f8_e4m3_bf16; break;
+            case GGML_TYPE_F32:  to_fp8 = ctx->device->pipeline_quantize_f8_e4m3_f32[aligned];  break;
+            case GGML_TYPE_F16:  to_fp8 = ctx->device->pipeline_quantize_f8_e4m3_f16[aligned];  break;
+            case GGML_TYPE_BF16: to_fp8 = ctx->device->pipeline_quantize_f8_e4m3_bf16[aligned]; break;
             default: break;
         }
     }
@@ -7713,7 +7725,7 @@ static bool ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
          (ne12*ne13 == 1 || stride_batch_y % matmul_fp16_vector_width == 0));
     const bool can_align = !quantize_y && ne01 > 8 && ne11 > 8 && batch_aligned;
     const uint32_t kpad = quantize_y ? 0 : ggml_vk_align_size(ne10, ggml_vk_guess_matmul_pipeline_align_map(ctx, *mmp_map, ne01, ne11, false));
-    const bool aligned = can_align && ne10 == kpad;
+    const bool aligned = quantize_y_fp8 ? fp8_weights_aligned : can_align && ne10 == kpad;
     const bool aligned_k_tail = can_align && f16_cm1 && ne10 % matmul_fp16_vector_width == 0;
     const bool needs_64b_indexing = ggml_nbytes(src0) > ctx->device->properties.limits.maxStorageBufferRange;
     if (use_stream_k && !aligned) {
