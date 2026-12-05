@@ -381,6 +381,38 @@ def test_completion_with_tokens_input():
     assert type(res.body["content"]) == str
 
 
+@pytest.mark.parametrize("prompt,n", [
+    pytest.param("Hello", 1, id="single"),
+    pytest.param(["Hello"], 1, id="singleton-array"),
+    pytest.param("Hello", 2, id="two-choices"),
+    pytest.param(["Hello", "Tell me a story"], 1, id="short-long"),
+    pytest.param(["Tell me a story", "Hello"], 1, id="long-short"),
+    pytest.param(["Hello", "Hello"], 1, id="duplicate-inputs"),
+    pytest.param(["Hello", "Tell me a story", "Hello"], 1, id="three-inputs"),
+    pytest.param(["Hello", "Tell me a story"], 2, id="two-inputs-two-choices"),
+])
+def test_completion_usage_per_input(prompt: str | list[str], n: int):
+    inputs = [prompt] if isinstance(prompt, str) else prompt
+    server.n_slots = len(inputs) * n
+    server.start()
+
+    prompt_tokens = 0
+    for text in inputs:
+        tokens = server.make_request("POST", "/tokenize", data={"content": text, "add_special": True})
+        assert tokens.status_code == 200
+        prompt_tokens += len(tokens.body["tokens"])
+
+    res = server.make_request("POST", "/v1/completions", data={
+        "prompt": prompt, "n": n, "max_tokens": 1, "ignore_eos": True, "cache_prompt": False,
+    })
+    assert res.status_code == 200
+    n_choices = len(inputs) * n
+    assert len(res.body["choices"]) == n_choices
+    usage = res.body["usage"]
+    assert usage["completion_tokens"] == n_choices
+    assert (usage["prompt_tokens"], usage["total_tokens"]) == (prompt_tokens, prompt_tokens + n_choices)
+
+
 @pytest.mark.parametrize("n_slots,n_requests", [
     (1, 3),
     (2, 2),
