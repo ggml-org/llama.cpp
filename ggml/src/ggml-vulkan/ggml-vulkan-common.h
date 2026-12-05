@@ -1,5 +1,6 @@
 #pragma once
 #include "ggml-vulkan-push-constants.h"
+#include "ggml-vulkan-codegen.h"
 
 inline std::ostream & operator<<(std::ostream & os, vk::Buffer buffer) {
     return os << static_cast<VkBuffer>(buffer);
@@ -88,6 +89,10 @@ void ggml_vk_sync_buffers(ggml_backend_vk_context* ctx, vk_context& subctx);
 void ggml_vk_set_event(vk_context& ctx, vk::Event& event);
 void ggml_vk_wait_events(vk_context& ctx, std::vector<vk::Event>&& events);
 vk_subbuffer ggml_vk_tensor_subbuffer(const ggml_backend_vk_context * ctx, const ggml_tensor * tensor, bool allow_misalign = false);
+// creates a pipeline from different SPIR-V, with the same settings as base (spec constants, flags)
+vk_pipeline ggml_vk_create_pipeline_variant(vk_device & device, const vk_pipeline & base, const std::string & name,
+                                            const std::vector<uint32_t> & spirv, uint32_t push_constant_size,
+                                            uint32_t parameter_count);
 void ggml_vk_cmd_label_begin(vk::CommandBuffer buf, const char * name);
 void ggml_vk_ctx_end(vk_context& ctx);
 void ggml_vk_ctx_begin(vk_device& device, vk_context& subctx);
@@ -286,7 +291,19 @@ uint32_t ggml_vk_concat_unit_size(ggml_type type);
 bool ggml_vk_concat_supported(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst);
 
 template <typename T>
-inline void ggml_vk_dispatch_pipeline(ggml_backend_vk_context* ctx, vk_context& subctx, vk_pipeline& pipeline, std::initializer_list<vk::DescriptorBufferInfo> const& descriptor_buffer_infos, const T &push_constants, std::array<uint32_t, 3> elements) {
+inline void ggml_vk_dispatch_pipeline(ggml_backend_vk_context* ctx, vk_context& subctx, vk_pipeline& pipeline, vk::ArrayProxy<const vk::DescriptorBufferInfo> const& descriptor_buffer_infos, const T &push_constants, std::array<uint32_t, 3> elements) {
+#ifdef GGML_VULKAN_CODEGEN
+    // The pipeline of a generated epilogue takes the epilogue's buffers and element offsets after
+    // the anchor's buffers and push constants. The inner call passes all the buffers, so the size
+    // check makes it dispatch instead of adding them again.
+    if (ctx->epilogue && pipeline == ctx->epilogue->pipeline && descriptor_buffer_infos.size() < pipeline->parameter_count) {
+        vk_epilogue_dispatch_args & args = ctx->epilogue_args;
+        ggml_vk_codegen_dispatch_args(ctx, push_constant_data(push_constants), push_constant_size(push_constants),
+                                      descriptor_buffer_infos, *ctx->epilogue, args);
+        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, args.buffers, args.push_constants, elements);
+        return;
+    }
+#endif
     const uint32_t wg0 = CEIL_DIV(elements[0], pipeline->wg_denoms[0]);
     const uint32_t wg1 = CEIL_DIV(elements[1], pipeline->wg_denoms[1]);
     const uint32_t wg2 = CEIL_DIV(elements[2], pipeline->wg_denoms[2]);

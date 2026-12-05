@@ -1,8 +1,15 @@
 
-float rope_yarn_ramp(const float low, const float high, const uint i0) {
-    const float y = (i0 / 2 - low) / max(0.001f, high - low);
-    return 1.0f - min(1.0f, max(0.0f, y));
+// Stores one result element at idst (which includes d_offset). With a generated epilogue the dst is
+// contiguous, so idst - d_offset is the element's flat index.
+void rope_store(const uint idst, const float value, const rope_params p) {
+#ifdef EPILOGUE
+    store_result(idst - p.d_offset, value);
+#else
+    rope_data_d[idst] = ROPE_D_TYPE(value);
+#endif
 }
+
+#include "rope_yarn.glsl"
 
 uint rope_a_coord(const uint i0, const uint i01, const uint i02, const uint i03, rope_params p) {
 #if RMS_NORM_ROPE_FUSION
@@ -15,23 +22,8 @@ uint rope_a_coord(const uint i0, const uint i01, const uint i02, const uint i03,
 }
 
 void rope_yarn(const float theta_extrap, const uint i0, out float cos_theta, out float sin_theta, rope_params p) {
-    float mscale = p.attn_factor;
-    // Get n-d rotational scaling corrected for extrapolation
-    float theta_interp = p.freq_scale * theta_extrap;
-    float theta = theta_interp;
-    if (p.ext_factor != 0.0f) {
-        float ramp_mix = rope_yarn_ramp(p.corr_dims[0], p.corr_dims[1], i0) * p.ext_factor;
-        theta = theta_interp * (1 - ramp_mix) + theta_extrap * ramp_mix;
-
-        // Get n-d magnitude scaling corrected for interpolation
-        mscale *= 1.0f + 0.1f * log(1.0f / p.freq_scale);
-    }
-    // Backprogagation uses inverted rotation
-    if (p.is_back != 0) {
-        theta = -theta;
-    }
-    cos_theta = cos(theta) * mscale;
-    sin_theta = sin(theta) * mscale;
+    rope_yarn_rotation(theta_extrap, i0, p.freq_scale, p.ext_factor, p.attn_factor, p.corr_dims[0], p.corr_dims[1],
+                       p.is_back != 0, cos_theta, sin_theta);
 }
 
 void rope_norm(const uint i0, const uint i1, const uint i2, const uint i3, rope_params p) {
@@ -51,8 +43,10 @@ void rope_norm(const uint i0, const uint i1, const uint i2, const uint i3, rope_
     idst += p.d_offset;
 
     if (i0 < p.n_offs || i0 >= p.n_offs + p.n_dims) {
-        rope_data_d[idst + 0] = ROPE_D_TYPE(rope_data_a[ix + 0]);
-        rope_data_d[idst + 1] = ROPE_D_TYPE(rope_data_a[ix + 1]);
+        rope_store(idst + 0, float(rope_data_a[ix + 0]), p);
+        if (i0 + 1 < p.ne00) { // the last element of an odd-length row has no partner
+            rope_store(idst + 1, float(rope_data_a[ix + 1]), p);
+        }
 
         return;
     }
@@ -69,8 +63,8 @@ void rope_norm(const uint i0, const uint i1, const uint i2, const uint i3, rope_
     const float x0 = float(rope_data_a[ix + 0]);
     const float x1 = float(rope_data_a[ix + 1]);
 
-    rope_data_d[idst + 0] = ROPE_D_TYPE(x0*cos_theta - x1*sin_theta);
-    rope_data_d[idst + 1] = ROPE_D_TYPE(x0*sin_theta + x1*cos_theta);
+    rope_store(idst + 0, x0*cos_theta - x1*sin_theta, p);
+    rope_store(idst + 1, x0*sin_theta + x1*cos_theta, p);
 }
 
 void rope_neox(const uint i0, const uint i1, const uint i2, const uint i3, rope_params p) {
@@ -90,8 +84,10 @@ void rope_neox(const uint i0, const uint i1, const uint i2, const uint i3, rope_
     idst += p.d_offset;
 
     if (i0 < p.n_offs || i0 >= p.n_offs + p.n_dims) {
-        rope_data_d[idst + i0/2 + 0] = ROPE_D_TYPE(rope_data_a[ix + i0/2 + 0]);
-        rope_data_d[idst + i0/2 + 1] = ROPE_D_TYPE(rope_data_a[ix + i0/2 + 1]);
+        rope_store(idst + i0/2 + 0, float(rope_data_a[ix + i0/2 + 0]), p);
+        if (i0 + 1 < p.ne00) { // the last element of an odd-length row has no partner
+            rope_store(idst + i0/2 + 1, float(rope_data_a[ix + i0/2 + 1]), p);
+        }
 
         return;
     }
@@ -109,8 +105,8 @@ void rope_neox(const uint i0, const uint i1, const uint i2, const uint i3, rope_
     const float x0 = float(rope_data_a[ix + p.n_offs/2 + 0]);
     const float x1 = float(rope_data_a[ix + p.n_offs/2 + p.n_dims/2]);
 
-    rope_data_d[idst + p.n_offs/2 + 0]          = ROPE_D_TYPE(x0*cos_theta - x1*sin_theta);
-    rope_data_d[idst + p.n_offs/2 + p.n_dims/2] = ROPE_D_TYPE(x0*sin_theta + x1*cos_theta);
+    rope_store(idst + p.n_offs/2 + 0, x0*cos_theta - x1*sin_theta, p);
+    rope_store(idst + p.n_offs/2 + p.n_dims/2, x0*sin_theta + x1*cos_theta, p);
 }
 
 
@@ -131,8 +127,10 @@ void rope_multi(const uint i0, const uint i1, const uint i2, const uint i3, rope
     idst += p.d_offset;
 
     if (i0 < p.n_offs || i0 >= p.n_offs + p.n_dims) {
-        rope_data_d[idst + i0/2 + 0] = ROPE_D_TYPE(rope_data_a[ix + i0/2 + 0]);
-        rope_data_d[idst + i0/2 + 1] = ROPE_D_TYPE(rope_data_a[ix + i0/2 + 1]);
+        rope_store(idst + i0/2 + 0, float(rope_data_a[ix + i0/2 + 0]), p);
+        if (i0 + 1 < p.ne00) { // the last element of an odd-length row has no partner
+            rope_store(idst + i0/2 + 1, float(rope_data_a[ix + i0/2 + 1]), p);
+        }
 
         return;
     }
@@ -178,8 +176,8 @@ void rope_multi(const uint i0, const uint i1, const uint i2, const uint i3, rope
     const float x0 = float(rope_data_a[ix + p.n_offs/2 + 0]);
     const float x1 = float(rope_data_a[ix + p.n_offs/2 + p.n_dims/2]);
 
-    rope_data_d[idst + p.n_offs/2 + 0]          = ROPE_D_TYPE(x0*cos_theta - x1*sin_theta);
-    rope_data_d[idst + p.n_offs/2 + p.n_dims/2] = ROPE_D_TYPE(x0*sin_theta + x1*cos_theta);
+    rope_store(idst + p.n_offs/2 + 0, x0*cos_theta - x1*sin_theta, p);
+    rope_store(idst + p.n_offs/2 + p.n_dims/2, x0*sin_theta + x1*cos_theta, p);
 }
 
 void rope_vision(const uint i0, const uint i1, const uint i2, const uint i3, rope_params p) {
@@ -212,7 +210,7 @@ void rope_vision(const uint i0, const uint i1, const uint i2, const uint i3, rop
     const float x0 = float(rope_data_a[ix + 0]);
     const float x1 = float(rope_data_a[ix + p.n_dims]);
 
-    rope_data_d[idst + 0]        = ROPE_D_TYPE(x0*cos_theta - x1*sin_theta);
-    rope_data_d[idst + p.n_dims] = ROPE_D_TYPE(x0*sin_theta + x1*cos_theta);
+    rope_store(idst + 0, x0*cos_theta - x1*sin_theta, p);
+    rope_store(idst + p.n_dims, x0*sin_theta + x1*cos_theta, p);
 }
 

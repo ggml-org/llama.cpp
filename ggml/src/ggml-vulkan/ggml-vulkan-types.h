@@ -272,6 +272,15 @@ struct vk_pipeline_struct {
     // number of registers used, extracted from pipeline executable properties
     uint32_t register_count {};
 
+    // How the pipeline was created, so that a variant with generated code can be created the same
+    // way (ggml-vulkan-codegen). Set when the pipeline is compiled.
+    const void * spv_data {};
+    std::string entrypoint;
+    std::vector<uint32_t> specialization_constants;
+    bool disable_robustness {};
+    bool require_full_subgroups {};
+    uint32_t required_subgroup_size {};
+
 #if defined(VK_EXT_shader_64bit_indexing)
     bool is_64b_indexing {};
 #endif
@@ -1088,6 +1097,13 @@ struct vk_device_struct {
 
     std::vector<vk_pipeline_ref> all_pipelines;
 
+    // Pipelines with generated code (ggml-vulkan-codegen) for each anchor pipeline, looked up by the
+    // generated code and by the epilogue's signature.
+    std::mutex generated_pipelines_mutex;
+    std::unordered_map<const vk_pipeline_struct *, std::unordered_map<std::string, vk_pipeline>> generated_pipelines;
+    std::unordered_map<const vk_pipeline_struct *, std::unordered_map<std::string, vk_pipeline>> generated_pipelines_by_signature;
+    size_t generated_pipeline_count {};
+
     vk::Fence fence;
     vk_buffer sync_staging;
 
@@ -1341,6 +1357,18 @@ class vk_perf_logger {
     uint32_t print_count {};
 };
 
+struct vk_epilogue;
+struct vk_epilogue_cache;
+
+// What an epilogue pipeline is dispatched with (see ggml_vk_codegen_dispatch_args): the anchor's push
+// constants followed by an element offset for each tensor, and the anchor's buffers followed by the
+// epilogue's. The context keeps one, so that the vectors' storage is reused from dispatch to dispatch.
+struct vk_epilogue_dispatch_args {
+    std::vector<uint32_t>                 push_constants;
+    std::vector<vk::DescriptorBufferInfo> buffers;
+    std::vector<size_t>                   misalign; // for each of the epilogue's buffers, the bytes from the descriptor's offset to its tensor
+};
+
 struct ggml_backend_vk_context {
     std::string name;
 
@@ -1373,6 +1401,9 @@ struct ggml_backend_vk_context {
     // Track which nodes have been used since the last sync, and whether they were written to
     std::vector<const ggml_tensor *> unsynced_nodes_written;
     std::vector<const ggml_tensor *> unsynced_nodes_read;
+    // The subset of unsynced_nodes_written that came from expensive dispatches (those with flops
+    // counted: mat-muls, convolutions, flash attention). Generated epilogues avoid reading them.
+    std::vector<const ggml_tensor *> unsynced_nodes_written_expensive;
     // Track which prealloc buffers have pending reads that need to be synchronized.
     // These are checked before writing to the buffer (and call ggml_vk_sync_buffers if set),
     // and set to true after the buffer contents are consumed.
@@ -1400,6 +1431,13 @@ struct ggml_backend_vk_context {
     // number of additional consecutive nodes that are being fused with the
     // node currently being processed
     int num_additional_fused_ops {};
+    // the generated epilogue fused into the current node, or nullptr (ggml-vulkan-codegen)
+    vk_epilogue * epilogue {};
+    // with codegen: the epilogues found for recently computed graphs, and those of the current graph
+    std::shared_ptr<vk_epilogue_cache> epilogue_cache;
+    std::vector<vk_epilogue> * graph_epilogues {};
+    // with codegen: the arguments of the current epilogue dispatch
+    vk_epilogue_dispatch_args epilogue_args;
     // Bitmask of which fused ops need to write an intermediate value to memory.
     // Bit 'i' means nodes[start_of_fusion + i] writes to memory.
     // If there's no fusion, bit 0 is still set.

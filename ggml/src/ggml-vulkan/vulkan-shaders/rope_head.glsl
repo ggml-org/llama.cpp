@@ -15,5 +15,13 @@ layout (binding = 4) readonly buffer I {uvec2 rope_data_i[];}; // indices for se
 
 layout (push_constant) uniform parameter {
     rope_params pc;
+#ifdef EPILOGUE
+    uint epilogue_offs[EPILOGUE_NUM_SLOTS];
+#endif
 };
+
+// The store hook for generated epilogues (see store_hook.glsl). rope_store() calls it.
+#define EPILOGUE_OFFS(i) epilogue_offs[i]
+#define STORE_DEFAULT(idx, value) rope_data_d[pc.d_offset + (idx)] = ROPE_D_TYPE(value)
+#include "store_hook.glsl"
 

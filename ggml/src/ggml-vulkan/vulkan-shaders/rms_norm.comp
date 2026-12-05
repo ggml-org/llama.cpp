@@ -50,6 +50,9 @@ layout (binding = 3) readonly buffer I {uvec2 data_i[];};
 
 #endif
 
+#define STORE_DEFAULT(idx, v) data_d[get_doffset() + (idx)] = FLOAT_TO_D(v)
+#include "store_hook.glsl"
+
 layout (constant_id = 1) const bool do_multiply = false;
 #if RMS_NORM_ADD_FUSION
 layout (constant_id = 2) const bool do_post_multiply = false;
@@ -184,9 +187,19 @@ void rms_norm(uint num_iters) {
                     if (col >= ncols) {
                         continue;
                     }
-                    data_d[d_offset + col] = FLOAT_TO_D(scale * FLOAT_TYPE(A_TO_FLOAT(data_a[a_offset + col])));
+                    store_result(d_offset - get_doffset() + col, scale * FLOAT_TYPE(A_TO_FLOAT(data_a[a_offset + col])));
                 }
             }
+#ifdef EPILOGUE_ROW_PHASE
+            // With a row step in the epilogue (e.g. rope), the first phase wrote the row to shared
+            // memory, and the second phase reads it.
+            barrier();
+            [[unroll]] for (uint col = tid, idx = 0; idx < num_iters; col += BLOCK_SIZE, ++idx) {
+                if (col < ncols) {
+                    epilogue_row_phase(d_offset - get_doffset() + col);
+                }
+            }
+#endif
 #endif
 #if RMS_NORM_ROPE_FUSION
             barrier();
@@ -207,6 +220,9 @@ void main() {
 #if RMS_NORM_ROPE_FUSION
     const uint num_blocks = (p.ne00 + BLOCK_SIZE - 1) / BLOCK_SIZE;
     rms_norm(num_blocks);
+#elif defined(EPILOGUE_ROW_SIZE)
+    // A generated epilogue is compiled for one row size, so only that loop count is needed.
+    rms_norm((EPILOGUE_ROW_SIZE + BLOCK_SIZE - 1) / BLOCK_SIZE);
 #else
     // instantiate the rms_norm function for several different
     // dimensions, to allow loop unrolling
