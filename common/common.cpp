@@ -1238,7 +1238,7 @@ common_gguf_info common_get_gguf_info(const std::string & fname) {
     return info;
 }
 
-// LLAMA_FIT_NO_HOST / LLAMA_FIT_HOST_WARN: the MiB of weights that the fit sent to host memory (the CPU buffer type,
+// LLAMA_FIT_HOST_WARN: the MiB of weights that the fit sent to host memory (the CPU buffer type,
 // a pinned SYCL_Host buffer on the 3 x Arc Pro B70 system) through its own override rules (the first n_user rules are the user's -ot
 // and are not counted), and the layers they belong to. Sizes come from the GGUF headers, matched like the model loader
 // does (the first rule whose pattern regex_search-matches a tensor name wins).
@@ -1354,14 +1354,9 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
         /*.shares_model =*/ !has_draft, // an MTP context runs on the weights of the main model
     };
 
-    // LLAMA_FIT_NO_HOST (opt-in, unset/0 = as before): the fit may no longer place weights in host memory silently.
-    //   1: the load stops with an error that names the MiB and the layers.
-    //   2: the context steps down by LLAMA_FIT_NO_HOST_STEP tokens per slot (default 8192) until nothing goes to the
-    //      host, not below LLAMA_FIT_NO_HOST_MIN tokens per slot (default 131072), and the result is logged.
-    // LLAMA_FIT_HOST_WARN=1 (opt-in, implied by LLAMA_FIT_NO_HOST): one warning line with the host MiB, the layers and
+    // LLAMA_FIT_HOST_WARN=1 (opt-in): one warning line with the host MiB, the layers and
     // the expected cost. The input embeddings (token_embd, always on the host by design, read by get_rows on the CPU)
     // and the per_layer_token_embd file are not fit rules and are not counted.
-    const int fit_no_host   = [] { const char * e = getenv("LLAMA_FIT_NO_HOST");   return e ? atoi(e) : 0; }();
     const int fit_host_warn = [] { const char * e = getenv("LLAMA_FIT_HOST_WARN"); return e ? atoi(e) : 0; }();
 
     size_t n_user_tbo = 0;
@@ -1369,16 +1364,11 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
         n_user_tbo++;
     }
 
-    // what a retry restores: the fit writes tensor_split, the override list and the model / context params in place
-    const std::vector<llama_model_tensor_buft_override> tbo_user = params.tensor_buft_overrides;
-    std::vector<float> ts_user(params.tensor_split, params.tensor_split + 128);
-    const llama_model_params   mparams_user = mparams;
-
     // LLAMA_FIT_RESERVE_MIB="a,b,c" (opt-in, unset = as before): MiB added to each device's fit target for what is
     // allocated after the fit and is not in its memory model (on the 3 x Arc Pro B70 system: tape + device checkpoint per slot on
     // every card; ids-only kept logits, the hq2 / chain draft tables and the staggering lanes on the output card).
     // A larger target on one card makes the planner move boundary tensors to the cards before it (or, if they have
-    // no room either, to the host: pair it with LLAMA_FIT_NO_HOST). One value applies to every device. The targets
+    // no room either, to the host). One value applies to every device. The targets
     // are restored after the fit.
     const std::vector<size_t> fit_target_user = params.fit_params_target;
     {
@@ -1429,36 +1419,12 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
 
     run_fit();
 
-    if (fit_no_host <= 0 && fit_host_warn <= 0) {
+    if (fit_host_warn <= 0) {
         return;
     }
 
     std::string host_layers;
     int64_t host_bytes = common_fit_host_bytes(params.model.get_paths(), params.tensor_buft_overrides.data(), n_user_tbo, host_layers);
-
-    if (host_bytes > 0 && fit_no_host == 2) {
-        const uint32_t n_seq = std::max<uint32_t>(1, cparams.n_seq_max);
-        const uint32_t step  = [] { const char * e = getenv("LLAMA_FIT_NO_HOST_STEP"); return (uint32_t) (e && atoi(e) > 0 ? atoi(e) : 8192); }();
-        const uint32_t vmin  = [] { const char * e = getenv("LLAMA_FIT_NO_HOST_MIN");  return (uint32_t) (e && atoi(e) > 0 ? atoi(e) : 131072); }();
-        const uint32_t n_ctx_first = cparams.n_ctx;
-
-        while (host_bytes > 0 && cparams.n_ctx / n_seq >= vmin + step) {
-            const uint32_t n_ctx_next = (cparams.n_ctx / n_seq - step) * n_seq;
-
-            std::copy(tbo_user.begin(), tbo_user.end(), params.tensor_buft_overrides.begin());
-            std::copy(ts_user.begin(), ts_user.end(), params.tensor_split);
-            mparams = mparams_user;
-            cparams.n_ctx     = n_ctx_next;
-            cparams_dft.n_ctx = n_ctx_next;
-
-            run_fit();
-            host_bytes = common_fit_host_bytes(params.model.get_paths(), params.tensor_buft_overrides.data(), n_user_tbo, host_layers);
-        }
-
-        LOG_WRN("%s: LLAMA_FIT_NO_HOST=2: context %u -> %u (%u per slot, %u slots), %.0f MiB of weights on the host%s\n",
-                __func__, n_ctx_first, cparams.n_ctx, cparams.n_ctx / n_seq, n_seq, host_bytes / 1048576.0,
-                host_bytes > 0 ? " (minimum per slot reached)" : "");
-    }
 
     if (host_bytes > 0) {
         LOG_WRN("%s: the fit placed %.0f MiB of weights in host memory (layers %s, n_ctx %u, %u slots): decode runs these "
@@ -1467,14 +1433,7 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
                 "PCIe (up to %.0f MiB per ubatch, ~%.2f s at 6 GB/s)\n",
                 __func__, host_bytes / 1048576.0, host_layers.c_str(), cparams.n_ctx, cparams.n_seq_max,
                 host_bytes / 1048576.0, host_bytes / 6.0e9);
-        if (fit_no_host == 1 || (fit_no_host == 2 && host_bytes > 0)) {
-            LOG_ERR("%s: LLAMA_FIT_NO_HOST=%d: stopping the load (%.0f MiB of weights would go to host memory)\n",
-                    __func__, fit_no_host, host_bytes / 1048576.0);
-            throw std::runtime_error("LLAMA_FIT_NO_HOST: the fit would place " + std::to_string(host_bytes / 1048576) +
-                " MiB of weights (layers " + host_layers + ") in host memory; use a smaller context, fewer slots or "
-                "free card memory, or unset LLAMA_FIT_NO_HOST");
-        }
-    } else if (fit_host_warn > 0 || fit_no_host > 0) {
+    } else if (fit_host_warn > 0) {
         LOG_WRN("%s: the fit placed no weights in host memory (n_ctx %u, %u slots)\n", __func__, cparams.n_ctx, cparams.n_seq_max);
     }
 }
