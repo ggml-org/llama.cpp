@@ -79,6 +79,82 @@ static bool common_imatrix_load_legacy(const std::string & fname, common_imatrix
     return true;
 }
 
+static bool common_imatrix_load_probes(const struct gguf_context * ctx_gguf, const std::string & fname, common_imatrix & imatrix) {
+    const struct {
+        const char *   key;
+        enum gguf_type type;
+    } arrays[] = {
+        { LLM_KV_IMATRIX_PROBE_TENSORS, GGUF_TYPE_STRING  },
+        { LLM_KV_IMATRIX_PROBE_TYPES,   GGUF_TYPE_STRING  },
+        { LLM_KV_IMATRIX_PROBE_DKL,     GGUF_TYPE_FLOAT64 },
+        { LLM_KV_IMATRIX_PROBE_DKL_SE,  GGUF_TYPE_FLOAT64 },
+        { LLM_KV_IMATRIX_PROBE_TOKENS,  GGUF_TYPE_UINT32  },
+    };
+
+    int64_t ids[5];
+    int n_found = 0;
+    for (int i = 0; i < 5; ++i) {
+        ids[i] = gguf_find_key(ctx_gguf, arrays[i].key);
+        n_found += ids[i] != -1;
+    }
+
+    if (n_found == 0) { return true; }
+
+    for (int i = 0; i < 5; ++i) {
+        if (ids[i] == -1 || gguf_get_kv_type(ctx_gguf, ids[i]) != GGUF_TYPE_ARRAY || gguf_get_arr_type(ctx_gguf, ids[i]) != arrays[i].type) {
+            LOG_ERR("%s: %s in %s is missing or is the wrong type\n", __func__, arrays[i].key, fname.c_str());
+            return false;
+        }
+    }
+
+    const size_t n = gguf_get_arr_n(ctx_gguf, ids[0]);
+    for (int i = 1; i < 5; ++i) {
+        if (gguf_get_arr_n(ctx_gguf, ids[i]) != n) {
+            LOG_ERR("%s: %s in %s has %zu rows, %s has %zu\n", __func__, arrays[i].key, fname.c_str(), gguf_get_arr_n(ctx_gguf, ids[i]), arrays[0].key, n);
+            return false;
+        }
+    }
+
+    const auto * dkl    = (const double *)   gguf_get_arr_data(ctx_gguf, ids[2]);
+    const auto * dkl_se = (const double *)   gguf_get_arr_data(ctx_gguf, ids[3]);
+    const auto * tokens = (const uint32_t *) gguf_get_arr_data(ctx_gguf, ids[4]);
+    imatrix.probes.resize(n);
+    for (size_t i = 0; i < n; ++i) {
+        auto & p = imatrix.probes[i];
+        p.tensor = gguf_get_arr_str(ctx_gguf, ids[0], i);
+        p.type   = gguf_get_arr_str(ctx_gguf, ids[1], i);
+        p.dkl    = dkl[i];
+        p.dkl_se = dkl_se[i];
+        p.tokens = tokens[i];
+    }
+
+    const struct {
+        const char *   key;
+        enum gguf_type type;
+    } scalars[] = {
+        { LLM_KV_IMATRIX_PROBE_CHUNK_SIZE,  GGUF_TYPE_UINT32 },
+        { LLM_KV_IMATRIX_PROBE_CHUNK_COUNT, GGUF_TYPE_UINT32 },
+        { LLM_KV_IMATRIX_PROBE_DATASET,     GGUF_TYPE_STRING },
+    };
+
+    for (const auto & s : scalars) {
+        const int64_t id = gguf_find_key(ctx_gguf, s.key);
+        if (id != -1 && gguf_get_kv_type(ctx_gguf, id) != s.type) {
+            LOG_ERR("%s: %s in %s is the wrong type\n", __func__, s.key, fname.c_str());
+            return false;
+        }
+    }
+
+    const int64_t chunk_size_id  = gguf_find_key(ctx_gguf, LLM_KV_IMATRIX_PROBE_CHUNK_SIZE);
+    const int64_t chunk_count_id = gguf_find_key(ctx_gguf, LLM_KV_IMATRIX_PROBE_CHUNK_COUNT);
+    const int64_t dataset_id     = gguf_find_key(ctx_gguf, LLM_KV_IMATRIX_PROBE_DATASET);
+    imatrix.probe_chunk_size  = chunk_size_id  != -1 ? gguf_get_val_u32(ctx_gguf, chunk_size_id)  : 0;
+    imatrix.probe_chunk_count = chunk_count_id != -1 ? gguf_get_val_u32(ctx_gguf, chunk_count_id) : 0;
+    imatrix.probe_dataset     = dataset_id     != -1 ? gguf_get_val_str(ctx_gguf, dataset_id)     : "";
+
+    return true;
+}
+
 bool common_imatrix_load(const std::string & fname, common_imatrix & imatrix) {
     struct ggml_context * ctx = nullptr;
     struct gguf_init_params meta_gguf_params = {
@@ -131,6 +207,12 @@ bool common_imatrix_load(const std::string & fname, common_imatrix & imatrix) {
         imatrix.stats_schema = {
             "sum_sq", "mean", "elements", "std_deviation", "skewness", "kurtosis", "gain", "h_norm", "l2_dist", "cossim", "pearson", "covariance",
         };
+    }
+
+    if (!common_imatrix_load_probes(ctx_gguf, fname, imatrix)) {
+        gguf_free(ctx_gguf);
+        ggml_free(ctx);
+        return false;
     }
 
     const std::string in_sum_suffix{ ".in_sum" };
