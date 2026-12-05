@@ -4978,8 +4978,6 @@ static bool ggml_vk_has_rebar(const vk::PhysicalDevice & physical_device) {
 
 static void ggml_vk_device_start_keepalive(vk_device& device);
 
-static std::atomic<bool> vk_native_fp8 { false };
-
 vk_device ggml_vk_get_device(size_t idx) {
     VK_LOG_DEBUG("ggml_vk_get_device(" << idx << ")");
 
@@ -6090,9 +6088,6 @@ vk_device ggml_vk_get_device(size_t idx) {
 
         // publish the device only when it is fully built
         vk_instance.devices[idx] = device;
-        if (device->coopmat_fp8_support || device->coopmat2_fp8_support) {
-            vk_native_fp8.store(true, std::memory_order_relaxed);
-        }
 
         return device;
     }
@@ -7199,17 +7194,16 @@ void ggml_vk_matmul(
         uint32_t m, uint32_t n, uint32_t k, uint32_t stride_a, uint32_t stride_b, uint32_t stride_d,
         uint32_t batch_stride_a, uint32_t batch_stride_b, uint32_t batch_stride_d,
         uint32_t split_k, uint32_t stream_k_groups, uint32_t batch, uint32_t ne02, uint32_t ne12, uint32_t broadcast2, uint32_t broadcast3,
-        uint32_t padded_n, uint64_t b_col_bytes, uint64_t d_col_bytes, const vk_subbuffer & weight_scale,
-        uint32_t stride_a_k, uint32_t stride_a_3, uint32_t stride_scale, uint32_t a_index_size) {
+        uint32_t padded_n, uint64_t b_col_bytes, uint64_t d_col_bytes, const vk_matmul_fp8_args & fp8) {
         VK_LOG_DEBUG("ggml_vk_matmul(a: (" << a.buffer->buffer << ", " << a.offset << ", " << a.size << "), b: (" << b.buffer->buffer << ", " << b.offset << ", " << b.size << "), d: (" << d.buffer->buffer << ", " << d.offset << ", " << d.size << "), split_k: (" << (split_k_buffer.buffer != nullptr ? split_k_buffer.buffer->buffer : VK_NULL_HANDLE) << ", " << split_k_buffer.offset << ", " << split_k_buffer.size << "), m: " << m << ", n: " << n << ", k: " << k << ", stride_a: " << stride_a << ", stride_b: " << stride_b << ", stride_d: " << stride_d << ", batch_stride_a: " << batch_stride_a << ", batch_stride_b: " << batch_stride_b << ", batch_stride_d: " << batch_stride_d << ", split_k: " << split_k << ", batch: " << batch << ", ne02: " << ne02 << ", ne12: " << ne12 << ", broadcast2: " << broadcast2 << ", broadcast3: " << broadcast3 << ", padded_n: " << padded_n << ")");
     auto dispatch = [&](const vk_subbuffer & b_buf, const vk_subbuffer & d_buf, const vk_subbuffer & scratch,
                         vk_mat_mat_push_constants & pc, const std::array<uint32_t, 3> & elements) {
-        if (weight_scale.buffer) {
-            pc.stride_a_k = stride_a_k;
-            pc.stride_a_3 = stride_a_3;
-            pc.stride_scale = stride_scale;
-            pc.a_index_size = a_index_size;
-            ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { a, b_buf, d_buf, weight_scale, scratch }, pc, elements);
+        if (fp8.weight_scale.buffer) {
+            pc.stride_a_k = fp8.stride_a_k;
+            pc.stride_a_3 = fp8.stride_a_3;
+            pc.stride_scale = fp8.apply_weight_scale ? fp8.stride_scale : UINT32_MAX;
+            pc.a_index_size = fp8.a_index_size;
+            ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { a, b_buf, d_buf, fp8.weight_scale, scratch }, pc, elements);
         } else {
             ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { a, b_buf, d_buf, scratch }, pc, elements);
         }
@@ -7409,20 +7403,20 @@ static uint64_t ggml_vk_mul_mat_id_max_tiles(uint64_t n_experts, uint64_t n_rows
 
 static void ggml_vk_matmul_id(
         ggml_backend_vk_context * ctx, vk_context& subctx, vk_pipeline& pipeline,
-        vk_subbuffer&& a, vk_subbuffer&& b, vk_subbuffer&& d, const vk_subbuffer & ids_or_scale, const vk_subbuffer & expert_count_buf,
+        vk_subbuffer&& a, vk_subbuffer&& b, vk_subbuffer&& d, const vk_subbuffer & ids, const vk_subbuffer & expert_count_buf,
         uint32_t m, uint32_t n, uint32_t k, uint32_t stride_a, uint32_t stride_b, uint32_t stride_d,
         uint32_t batch_stride_a, uint32_t batch_stride_b, uint32_t batch_stride_d,
         uint32_t n_as, uint32_t nei0, uint32_t nei1, uint32_t nbi1, uint32_t ne11,
-        uint32_t row_ids_offset, uint32_t max_tiles, uint32_t stride_a_k, uint32_t stride_scale, uint32_t stride_scale_expert, uint32_t a_index_size) {
-    VK_LOG_DEBUG("ggml_vk_matmul_id(a: (" << a.buffer->buffer << ", " << a.offset << ", " << a.size << "), b: (" << b.buffer->buffer << ", " << b.offset << ", " << b.size << "), d: (" << d.buffer->buffer << ", " << d.offset << ", " << d.size << "), ids_or_scale: (" << ids_or_scale.buffer->buffer << ", " << ids_or_scale.offset << ", " << ids_or_scale.size << "), expert_count: (" << expert_count_buf.buffer->buffer << ", " << expert_count_buf.offset << ", " << expert_count_buf.size << "), " <<
+        uint32_t row_ids_offset, uint32_t max_tiles, const vk_matmul_fp8_args & fp8) {
+    VK_LOG_DEBUG("ggml_vk_matmul_id(a: (" << a.buffer->buffer << ", " << a.offset << ", " << a.size << "), b: (" << b.buffer->buffer << ", " << b.offset << ", " << b.size << "), d: (" << d.buffer->buffer << ", " << d.offset << ", " << d.size << "), ids: (" << ids.buffer->buffer << ", " << ids.offset << ", " << ids.size << "), expert_count: (" << expert_count_buf.buffer->buffer << ", " << expert_count_buf.offset << ", " << expert_count_buf.size << "), " <<
         "m: " << m << ", n: " << n << ", k: " << k << ", stride_a: " << stride_a << ", stride_b: " << stride_b << ", stride_d: " << stride_d << ", " <<
         "batch_stride_a: " << batch_stride_a << ", batch_stride_b: " << batch_stride_b << ", batch_stride_d: " << batch_stride_d << ", " <<
         "n_as: " << n_as << ", nei0: " << nei0 << ", nei1: " << nei1 << ", nbi1: " << nbi1 << ", ne11: " << ne11 << ")");
     const vk_mat_mat_id_push_constants pc = { m, n, k, stride_a, stride_b, stride_d, batch_stride_a, batch_stride_b, batch_stride_d,
-                                              nei0, nei1, nbi1, ne11, n_as, row_ids_offset, stride_a_k, stride_scale, stride_scale_expert, a_index_size };
+                                              nei0, nei1, nbi1, ne11, n_as, row_ids_offset, fp8.stride_a_k, fp8.stride_scale, fp8.stride_scale_expert, fp8.a_index_size };
     const uint32_t tiles_y = std::min(max_tiles, ctx->device->properties.limits.maxComputeWorkGroupCount[1]);
     const std::array<uint32_t, 3> elements = { m, tiles_y * pipeline->wg_denoms[1], uint32_t(CEIL_DIV(max_tiles, tiles_y)) };
-    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { a, b, d, ids_or_scale, expert_count_buf }, pc, elements);
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { a, b, d, fp8.weight_scale.buffer ? fp8.weight_scale : ids, expert_count_buf }, pc, elements);
 }
 
 bool ggml_vk_dim01_contiguous(const ggml_tensor * tensor) {
@@ -7677,6 +7671,11 @@ static bool ggml_vk_fp8_a_aligned(const vk_device & device, const ggml_tensor * 
     return a_index_size == 16 && (!device->coopmat2_fp8_support || a->nb[1] <= UINT32_MAX);
 }
 
+static uint64_t ggml_vk_fp8_a_index_range(uint32_t index_size) {
+    // SPIR-V treats storage buffer access chain indices as signed.
+    return (uint64_t(INT32_MAX) + 1) * index_size;
+}
+
 static uint64_t ggml_vk_fp8_row_stride(const vk_device & device, uint64_t k, uint64_t rows) {
     // Align CM2 loads when the extra padding is small.
     if (device->coopmat2_fp8_support && k >= 2048) {
@@ -7688,8 +7687,16 @@ static uint64_t ggml_vk_fp8_row_stride(const vk_device & device, uint64_t k, uin
     return ggml_vk_align_size(k + 16, 16);
 }
 
-static vk_pipeline ggml_vk_get_quantize_fp8_pipeline(const vk_device & device, const ggml_tensor * dst,
-                                                    uint64_t rows, uint64_t stride, uint32_t & a_index_size) {
+struct vk_fp8_quantization {
+    vk_pipeline pipeline;
+    const ggml_tensor * ids;
+    uint64_t cols;
+    uint64_t rows;
+    uint64_t stride;
+    uint32_t a_index_size;
+};
+
+static vk_fp8_quantization ggml_vk_get_fp8_quantization(const vk_device & device, const ggml_tensor * dst) {
     const ggml_tensor * a = dst->src[0];
     const ggml_tensor * src = dst->src[1];
     const ggml_tensor * weight_scale = ggml_get_src_scale(dst, 0);
@@ -7697,35 +7704,44 @@ static vk_pipeline ggml_vk_get_quantize_fp8_pipeline(const vk_device & device, c
     const auto & limits = device->properties.limits;
     const uint64_t range = limits.maxStorageBufferRange;
     const bool native_fp8 = device->coopmat_fp8_support || device->coopmat2_fp8_support;
+    if (!native_fp8 || a->type != GGML_TYPE_F8_E4M3 || !weight_scale || !ggml_vk_src1_prec_allows_q8(dst)) {
+        return {};
+    }
+
+    // A broadcast activation can need a different scale for each expert slot.
+    const ggml_tensor * ids = dst->op == GGML_OP_MUL_MAT_ID && input_scale && !ggml_is_scalar(input_scale) ? dst->src[2] : nullptr;
+    const uint64_t cols = ids ? ids->ne[0] : src->ne[1];
+    const uint64_t rows = cols * src->ne[2] * src->ne[3];
+    const uint64_t stride = ggml_vk_fp8_row_stride(device, src->ne[0], rows);
     const auto aligned_offset = [&](const ggml_tensor * t) {
         return ggml_vk_tensor_buffer_offset(device, t) % limits.minStorageBufferOffsetAlignment == 0;
     };
-    if (!native_fp8 || a->type != GGML_TYPE_F8_E4M3 || !weight_scale ||
-        !ggml_vk_src1_prec_allows_q8(dst) ||
-        rows == 0 || stride > range / rows || a->ne[0] == 0 || a->ne[1] == 0 ||
+    if (rows == 0 || stride > range / rows || a->ne[0] == 0 || a->ne[1] == 0 ||
         (!ggml_is_contiguous(dst) && !(ggml_is_matrix(dst) && dst->nb[0] == sizeof(float))) ||
         ggml_nbytes(dst) > range || ggml_nbytes(src) > range ||
         ggml_nbytes(weight_scale) > range || (input_scale && ggml_nbytes(input_scale) > range) ||
         CEIL_DIV(a->ne[1], 32) > limits.maxComputeWorkGroupCount[0] ||
         !aligned_offset(a) || !aligned_offset(src) || !aligned_offset(dst) ||
         !aligned_offset(weight_scale) || (input_scale && !aligned_offset(input_scale))) {
-        return nullptr;
+        return {};
     }
-    a_index_size = ggml_vk_fp8_a_index_size(device, a);
+    const uint32_t a_index_size = ggml_vk_fp8_a_index_size(device, a);
     const uint64_t a_bytes = ggml_nbytes(a);
-    if ((!device->shader_64b_indexing && a_bytes > range) || (a_bytes - 1) / a_index_size > UINT32_MAX) {
-        return nullptr;
+    if ((!device->shader_64b_indexing && a_bytes > range) || a_bytes > ggml_vk_fp8_a_index_range(a_index_size)) {
+        return {};
     }
     const uint64_t type_size = ggml_type_size(src->type);
     const uint64_t offsets = ggml_vk_tensor_buffer_offset(device, src) | src->nb[1] |
                              (src->ne[2] > 1 ? src->nb[2] : 0) | (src->ne[3] > 1 ? src->nb[3] : 0);
     const bool aligned = src->ne[0] % 16 == 0 && src->nb[0] == type_size && offsets % (4 * type_size) == 0;
+    vk_pipeline pipeline;
     switch (src->type) {
-        case GGML_TYPE_F32:  return device->pipeline_quantize_f8_e4m3_f32[aligned];
-        case GGML_TYPE_F16:  return device->pipeline_quantize_f8_e4m3_f16[aligned];
-        case GGML_TYPE_BF16: return device->pipeline_quantize_f8_e4m3_bf16[aligned];
-        default:             return nullptr;
+        case GGML_TYPE_F32:  pipeline = device->pipeline_quantize_f8_e4m3_f32[aligned];  break;
+        case GGML_TYPE_F16:  pipeline = device->pipeline_quantize_f8_e4m3_f16[aligned];  break;
+        case GGML_TYPE_BF16: pipeline = device->pipeline_quantize_f8_e4m3_bf16[aligned]; break;
+        default: break;
     }
+    return { pipeline, ids, cols, rows, stride, a_index_size };
 }
 
 static void ggml_vk_quantize_fp8(ggml_backend_vk_context * ctx, vk_context & subctx, vk_pipeline & pipeline,
@@ -7788,7 +7804,7 @@ static ggml_type ggml_vk_mul_mat_b_type(
 static void ggml_vk_mul_mat_scale(ggml_backend_vk_context * ctx, vk_context & subctx, ggml_tensor * dst,
                                  const vk_subbuffer & activations = {}, uint32_t activation_stride = 0);
 
-static bool ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, bool disable_split_k) {
+static bool ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, bool split_m) {
     VK_LOG_DEBUG("ggml_vk_mul_mat_q_f16((" << src0 << ", name=" << src0->name << ", type=" << ggml_type_name(src0->type) << ", ne0=" << src0->ne[0] << ", ne1=" << src0->ne[1] << ", ne2=" << src0->ne[2] << ", ne3=" << src0->ne[3] << ", nb0=" << src0->nb[0] << ", nb1=" << src0->nb[1] << ", nb2=" << src0->nb[2] << ", nb3=" << src0->nb[3];
     std::cerr << "), (" << src1 << ", name=" << src1->name << ", type=" << ggml_type_name(src1->type) << ", ne0=" << src1->ne[0] << ", ne1=" << src1->ne[1] << ", ne2=" << src1->ne[2] << ", ne3=" << src1->ne[3] << ", nb0=" << src1->nb[0] << ", nb1=" << src1->nb[1] << ", nb2=" << src1->nb[2] << ", nb3=" << src1->nb[3];
     std::cerr << "), (" << dst << ", name=" << dst->name << ", type=" << ggml_type_name(dst->type) << ", ne0=" << dst->ne[0] << ", ne1=" << dst->ne[1] << ", ne2=" << dst->ne[2] << ", ne3=" << dst->ne[3] << ", nb0=" << dst->nb[0] << ", nb1=" << dst->nb[1] << ", nb2=" << dst->nb[2] << ", nb3=" << dst->nb[3];
@@ -7838,17 +7854,18 @@ static bool ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     // If src0 is BF16, try to use a BF16 x BF16 multiply
     ggml_type f16_type = src0->type == GGML_TYPE_BF16 ? GGML_TYPE_BF16 : GGML_TYPE_F16;
 
+    const bool disable_split_k = split_m;
     const bool is_coopmat = ctx->device->coopmat_support || ctx->device->coopmat2;
     const bool can_quantize_y = (ctx->device->integer_dot_product || ctx->device->coopmat_int_support) &&
                                 src1->type == GGML_TYPE_F32 && ggml_is_contiguous(src1) && (ne11 * ne10) % 4 == 0 && ggml_vk_src1_prec_allows_q8(dst);
     const ggml_tensor * weight_scale = ggml_get_src_scale(dst, 0);
     const ggml_tensor * input_scale = ggml_get_src_scale(dst, 1);
     const auto & limits = ctx->device->properties.limits;
-    const uint64_t fp8_rows = ne11 * ne12 * ne13;
-    const uint64_t fp8_stride = ggml_vk_fp8_row_stride(ctx->device, ne10, fp8_rows);
-    uint32_t fp8_a_index_size = 1;
-    vk_pipeline to_fp8 = ctx->num_additional_fused_ops == 0 ?
-        ggml_vk_get_quantize_fp8_pipeline(ctx->device, dst, fp8_rows, fp8_stride, fp8_a_index_size) : nullptr;
+    const auto fp8_quant = ctx->num_additional_fused_ops == 0 ? ggml_vk_get_fp8_quantization(ctx->device, dst) : vk_fp8_quantization{};
+    const uint64_t fp8_rows = fp8_quant.rows;
+    const uint64_t fp8_stride = fp8_quant.stride;
+    const uint32_t fp8_a_index_size = fp8_quant.a_index_size;
+    const vk_pipeline & to_fp8 = fp8_quant.pipeline;
     const ggml_type quantize_type = to_fp8 ? GGML_TYPE_F8_E4M3 : can_quantize_y ? GGML_TYPE_Q8_1 : GGML_TYPE_COUNT;
     // coopmat shaders are fast enough that memory bandwidth reduction from f16 activations helps
     const bool prefer_f16_b = is_coopmat && ggml_is_quantized(src0->type) && src1->type == GGML_TYPE_F32;
@@ -8122,7 +8139,17 @@ static bool ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     } else if (quantize_y) {
         b_col_bytes = ne10 / ggml_blck_size(GGML_TYPE_Q8_1) * ggml_type_size(GGML_TYPE_Q8_1);
     } else if (qy_needs_dequant) {
-        b_col_bytes = ne10 * sizeof(ggml_fp16_t);
+        b_col_bytes = ne10 * ggml_type_size(y_kernel_type);
+    }
+
+    vk_matmul_fp8_args fp8;
+    if (quantize_y_fp8) {
+        fp8.weight_scale = ggml_vk_tensor_subbuffer(ctx, weight_scale);
+        fp8.stride_a_k = fp8_a_index_size == 1 ? src0->nb[0] : 0;
+        fp8.stride_a_3 = ne03 > 1 ? src0->nb[3] / fp8_a_index_size : 0;
+        fp8.stride_scale = ggml_is_scalar(weight_scale) ? 0 : weight_scale->nb[0] / sizeof(float);
+        fp8.a_index_size = fp8_a_index_size;
+        fp8.apply_weight_scale = !split_m;
     }
 
     // compute
@@ -8133,10 +8160,7 @@ static bool ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
         ne01, ne11, ne10,
         quantize_y_fp8 ? src0->nb[1] / fp8_a_index_size : ne10, stride_y, stride_d, stride_batch_x, stride_batch_y, stride_batch_d,
         split_k, stream_k_groups, ne12*ne13, ne02, ne12, r2, r3, padded_n,
-        b_col_bytes, (uint64_t)dst->nb[1], quantize_y_fp8 ? ggml_vk_tensor_subbuffer(ctx, weight_scale) : vk_subbuffer{},
-        quantize_y_fp8 && fp8_a_index_size == 1 ? src0->nb[0] : 0,
-        quantize_y_fp8 && ne03 > 1 ? src0->nb[3] / fp8_a_index_size : 0,
-        disable_split_k ? UINT32_MAX : quantize_y_fp8 && !ggml_is_scalar(weight_scale) ? weight_scale->nb[0] / sizeof(float) : 0, fp8_a_index_size
+        b_col_bytes, (uint64_t)dst->nb[1], fp8
     );  // NOLINT
 
     // Apply the scales after combining the partial sums.
@@ -8149,7 +8173,7 @@ static bool ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     if (y_needs_reformat || quantize_y) {
         ctx->prealloc_y_need_sync = true;
     }
-    return quantize_y_fp8 && !disable_split_k;
+    return quantize_y_fp8 && fp8.apply_weight_scale;
 }
 
 static bool ggml_vk_should_use_mmvq(const vk_device& device, uint32_t m, uint32_t n, uint32_t k, ggml_type src0_type) {
@@ -8945,19 +8969,12 @@ void ggml_vk_top_k_mask(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_
 }
 
 static bool ggml_vk_can_use_oversized_fp8_matmul(const vk_device & device, const ggml_tensor * dst) {
-    if (!device->shader_64b_indexing) {
-        return false;
-    }
-    const ggml_tensor * b = dst->src[1];
-    const uint64_t rows = ggml_nrows(b);
-    const uint64_t stride = ggml_vk_fp8_row_stride(device, b->ne[0], rows);
-    uint32_t a_index_size;
-    return ggml_vk_get_quantize_fp8_pipeline(device, dst, rows, stride, a_index_size) != nullptr;
+    return device->shader_64b_indexing && ggml_vk_get_fp8_quantization(device, dst).pipeline != nullptr;
 }
 
 static uint32_t ggml_vk_fp8_max_m_rows(const vk_device & device, const ggml_tensor * a) {
     const auto & limits = device->properties.limits;
-    const uint64_t range = limits.maxStorageBufferRange;
+    const uint64_t range = std::min<uint64_t>(limits.maxStorageBufferRange, ggml_vk_fp8_a_index_range(ggml_vk_fp8_a_index_size(device, a)));
     if (a->ne[0] == 0 || a->nb[0] == 0 || a->nb[1] == 0 || (uint64_t)(a->ne[0] - 1) > (range - 1) / a->nb[0]) {
         return 0;
     }
@@ -8968,9 +8985,14 @@ static uint32_t ggml_vk_fp8_max_m_rows(const vk_device & device, const ggml_tens
                                        1 + (range - row_bytes) / a->nb[1]);
     if (!ggml_vk_dim01_contiguous(a)) {
         // The fallback copies strided weights to a contiguous FP16 buffer.
-        m_max = std::min(m_max, range / sizeof(ggml_fp16_t) / a->ne[0]);
+        m_max = std::min(m_max, limits.maxStorageBufferRange / sizeof(ggml_fp16_t) / a->ne[0]);
     }
     return m_max - m_max % m_align;
+}
+
+static bool ggml_vk_use_mul_mat_vec(const vk_device & device, const ggml_tensor * dst) {
+    const ggml_tensor * src1 = dst->src[1];
+    return dst->ne[1] == 1 || (dst->ne[1] <= ggml_vk_mul_mat_vec_max_cols(device) && src1->ne[2] == 1 && src1->ne[3] == 1);
 }
 
 void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx) {
@@ -8987,7 +9009,8 @@ void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, const st
     // This only supports batchsize == 1.
     const size_t nbytes = ggml_nbytes(src0);
     const bool fp8 = src0->type == GGML_TYPE_F8_E4M3 && (ctx->device->coopmat_fp8_support || ctx->device->coopmat2_fp8_support);
-    const bool oversized = nbytes > ctx->device->properties.limits.maxStorageBufferRange;
+    const bool oversized = nbytes > ctx->device->properties.limits.maxStorageBufferRange ||
+        (fp8 && nbytes > ggml_vk_fp8_a_index_range(ggml_vk_fp8_a_index_size(ctx->device, src0)));
     if (oversized && fp8 && ctx->num_additional_fused_ops == 0 && ggml_vk_can_use_oversized_fp8_matmul(ctx->device, dst)) {
         folded = ggml_vk_mul_mat_q_f16(ctx, subctx, src0, src1, dst, false);
     } else if (oversized && ggml_is_matrix(dst)) {
@@ -9052,7 +9075,7 @@ void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, const st
         ggml_vk_mul_mat_vec_q_f16(ctx, subctx, cgraph, node_idx, true);
     // mul_mat_vec supports batching ne12*ne13 when ne11==1, or treating ne11 as the batch size (up to four)
     // when ne12 and ne13 are one.
-    } else if ((dst->ne[1] == 1 || (dst->ne[1] <= ggml_vk_mul_mat_vec_max_cols(ctx->device) && src1->ne[2] * src1->ne[3] == 1)) &&
+    } else if (ggml_vk_use_mul_mat_vec(ctx->device, dst) &&
                (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16 || src0->type == GGML_TYPE_F8_E4M3 || ggml_is_quantized(src0->type))) {
         ggml_vk_mul_mat_vec_q_f16(ctx, subctx, cgraph, node_idx);
         folded = ggml_vk_mat_vec_folds_weight_scale(dst->src[2]);
@@ -9146,13 +9169,12 @@ static bool ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
 
     const ggml_tensor * weight_scale = ggml_get_src_scale(dst, 0);
     const ggml_tensor * input_scale = ggml_get_src_scale(dst, 1);
-    // A broadcast activation can need a different scale for each expert slot.
-    const ggml_tensor * quantize_ids = input_scale && !ggml_is_scalar(input_scale) ? ids : nullptr;
-    const uint64_t fp8_cols = quantize_ids ? nei0 : ne11;
-    const uint64_t fp8_stride = ggml_vk_fp8_row_stride(ctx->device, ne10, fp8_cols * nei1);
-    uint32_t fp8_a_index_size = 1;
-    vk_pipeline to_fp8 = ctx->num_additional_fused_ops == 0 ?
-        ggml_vk_get_quantize_fp8_pipeline(ctx->device, dst, fp8_cols * nei1, fp8_stride, fp8_a_index_size) : nullptr;
+    const auto fp8_quant = ctx->num_additional_fused_ops == 0 ? ggml_vk_get_fp8_quantization(ctx->device, dst) : vk_fp8_quantization{};
+    const ggml_tensor * quantize_ids = fp8_quant.ids;
+    const uint64_t fp8_cols = fp8_quant.cols;
+    const uint64_t fp8_stride = fp8_quant.stride;
+    const uint32_t fp8_a_index_size = fp8_quant.a_index_size;
+    const vk_pipeline & to_fp8 = fp8_quant.pipeline;
 
     const ggml_type quantize_type = to_fp8 ? GGML_TYPE_F8_E4M3 : can_quantize_y ? GGML_TYPE_Q8_1 : GGML_TYPE_COUNT;
     const ggml_type y_kernel_type = ggml_vk_mul_mat_b_type(ctx, src0->type, src1, f16_type,
@@ -9425,20 +9447,24 @@ static bool ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
         stride_batch_y = src1->nb[0] / ggml_type_size(src1->type);
     }
 
+    vk_matmul_fp8_args fp8;
+    if (quantize_y_fp8) {
+        const bool scale_per_channel = weight_scale->ne[0] == (int64_t)ne01 && weight_scale->ne[1] == (int64_t)n_as;
+        fp8.weight_scale = ggml_vk_tensor_subbuffer(ctx, weight_scale);
+        fp8.stride_a_k = fp8_a_index_size == 1 ? src0->nb[0] : 0;
+        fp8.stride_scale = scale_per_channel ? weight_scale->nb[0] / sizeof(float) : 0;
+        fp8.stride_scale_expert = ggml_is_scalar(weight_scale) ? 0 : weight_scale->nb[scale_per_channel ? 1 : 0] / sizeof(float);
+        fp8.a_index_size = fp8_a_index_size;
+    }
+
     // compute
-    // FP8 uses the row map for routing and binds the weight scale in place of the IDs.
-    const bool scale_per_channel = quantize_y_fp8 && weight_scale->ne[0] == (int64_t)ne01 && weight_scale->ne[1] == (int64_t)n_as;
-    const bool scale_per_expert = quantize_y_fp8 && !ggml_is_scalar(weight_scale);
     ggml_vk_matmul_id(
         ctx, subctx, pipeline,
         { d_X, x_buf_offset, x_range }, { d_Y, y_buf_offset, y_range },
-        { d_D, d_buf_offset, d_sz }, quantize_y_fp8 ? ggml_vk_tensor_subbuffer(ctx, weight_scale) : d_ids, expert_count_buf,
+        { d_D, d_buf_offset, d_sz }, d_ids, expert_count_buf,
         ne01, ne21, ne10, quantize_y_fp8 ? src0->nb[1] / fp8_a_index_size : ne10, stride_b_y, ne01,
         stride_batch_x, stride_batch_y, ne20*ne21,
-        n_as, nei0, nei1, nbi1 / ggml_type_size(ids->type), quantize_y_fp8 ? fp8_cols : ne11, row_ids_offset, max_tiles,
-        quantize_y_fp8 && fp8_a_index_size == 1 ? src0->nb[0] : 0,
-        scale_per_channel ? weight_scale->nb[0] / sizeof(float) : 0,
-        scale_per_expert ? weight_scale->nb[scale_per_channel ? 1 : 0] / sizeof(float) : 0, fp8_a_index_size
+        n_as, nei0, nei1, nbi1 / ggml_type_size(ids->type), quantize_y_fp8 ? fp8_cols : ne11, row_ids_offset, max_tiles, fp8
     );  // NOLINT
 
     if (qx_needs_dequant) {
@@ -16188,10 +16214,6 @@ bool ggml_vk_can_fuse(const ggml_backend_vk_context * ctx, const struct ggml_cgr
         if (ggml_nrows(mul) != 1) {
             return false;
         }
-        if (mul->op == GGML_OP_MUL_MAT && mul->src[0]->type == GGML_TYPE_F8_E4M3 &&
-            ggml_nbytes(mul->src[0]) > ctx->device->properties.limits.maxStorageBufferRange) {
-            return false;
-        }
         // shaders assume the types match
         if (mul->type != bias->type) {
             return false;
@@ -18101,7 +18123,8 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                 }
                 if (op->op == GGML_OP_MUL_MAT && src0_type == GGML_TYPE_F8_E4M3 &&
                     (device->coopmat_fp8_support || device->coopmat2_fp8_support) &&
-                    ggml_nbytes(op->src[0]) > device->properties.limits.maxStorageBufferRange &&
+                    (ggml_nbytes(op->src[0]) > device->properties.limits.maxStorageBufferRange ||
+                     ggml_nbytes(op->src[0]) > ggml_vk_fp8_a_index_range(ggml_vk_fp8_a_index_size(device, op->src[0]))) &&
                     !(ggml_is_matrix(op) && ggml_vk_fp8_max_m_rows(device, op->src[0]) != 0) &&
                     !ggml_vk_can_use_oversized_fp8_matmul(device, op)) {
                     return false;
@@ -18917,9 +18940,15 @@ static ggml_backend_dev_t ggml_backend_vk_reg_get_device(ggml_backend_reg_t reg,
 }
 
 static ggml_backend_feature * ggml_backend_vk_get_features(ggml_backend_reg_t reg) {
-    UNUSED(reg);
     static ggml_backend_feature features[] = {{"NATIVE_FP8", "1"}, {nullptr, nullptr}};
-    return vk_native_fp8.load(std::memory_order_relaxed) ? features : features + 1;
+    const size_t count = ggml_backend_vk_reg_get_device_count(reg);
+    for (size_t i = 0; i < count; ++i) {
+        const vk_device device = ggml_vk_get_device(i);
+        if (device->coopmat_fp8_support || device->coopmat2_fp8_support) {
+            return features;
+        }
+    }
+    return features + 1;
 }
 
 static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {

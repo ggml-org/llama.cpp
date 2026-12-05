@@ -18,6 +18,9 @@
 #endif
 
 #include "types.glsl"
+#ifndef MUL_MAT_ID
+#include "mul_mm_schedule.glsl"
+#endif
 
 #if defined(DATA_A_Q3_K) || defined(DATA_A_Q6_K) || defined(DATA_A_NVFP4)
 #define KSCALES 2
@@ -93,7 +96,6 @@ layout (constant_id = 11) const uint DEVICE_ARCH = 0; // vk_device_architecture 
 #else
 #define BK_STEP 4
 #endif
-#define GROUP_A_BUDGET (16u * 1024u * 1024u)
 
 const uint QPITCH = BK_STEP * (BK / 4) + 4;
 
@@ -189,22 +191,15 @@ void main() {
 #ifdef MUL_MAT_ID
     const uint ir = gl_WorkGroupID.x % blocks_m;
 #else
-    // L2-friendly workgroup scheduling
     const uint blocks_n = (p.N + BN - 1) / BN;
 #if defined(DATA_A_IQ4_XS)
     const uint a_panel_bytes = (BM * p.K) / 2 + (BM * p.K) / 32;
 #else
     const uint a_panel_bytes = BM * p.K + (BM * p.K) / 16;
 #endif
-    const uint group_m = clamp(GROUP_A_BUDGET / max(a_panel_bytes, 1u), 1u, min(blocks_m, 32u));
-    const uint tiles_per_group = group_m * blocks_n;
-    const uint lin = gl_WorkGroupID.y * blocks_m + (gl_WorkGroupID.x % blocks_m);
-    const uint group_id = lin / tiles_per_group;
-    const uint first_m = group_id * group_m;
-    const uint gsize = min(blocks_m - first_m, group_m);
-    const uint in_group = lin - group_id * tiles_per_group;
-    const uint ir = first_m + in_group % gsize;
-    const uint ic = in_group / gsize;
+    const uvec2 tile = remap_matmul_tile(blocks_m, blocks_n, a_panel_bytes, 16u * 1024u * 1024u);
+    const uint ir = tile.x;
+    const uint ic = tile.y;
 #endif
 
 #ifndef MUL_MAT_ID
