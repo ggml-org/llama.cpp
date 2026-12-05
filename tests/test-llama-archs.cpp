@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <numeric>
 #include <random>
 #include <regex>
 #include <sstream>
@@ -190,6 +191,7 @@ static void usage(char ** argv) {
     LOG("  -b, --backend <backend>  Run only on the given backend device\n");
     LOG("  --rpc <endpoints>        Add RPC servers (comma-separated host:port), must precede -b\n");
     LOG("  --kv-shift               Check K-shift against a decode at the shifted positions (CPU only)\n");
+    LOG("  --graph-reuse            Check that decoding with a unified KV cache reuses the graph (CPU, or the -b backend)\n");
     LOG("  -h, --help               Show this help message\n\n");
     LOG("Examples:\n");
     LOG("  %s\n", argv[0]);
@@ -2014,6 +2016,230 @@ static int test_kv_shift(const std::string & arch_filter, const size_t seed, con
     return n_failed == 0 ? 0 : 1;
 }
 
+struct graph_reuse_run {
+    std::vector<float>   logits;
+    std::vector<int32_t> n_reused; // per phase
+};
+
+// decode n_step steps with one token per sequence, return the number of reused graphs
+static int32_t decode_steps(
+        llama_context * lctx, const std::vector<llama_seq_id> & seq_ids, std::vector<llama_pos> & pos,
+        const std::vector<llama_token> & tokens, uint32_t n_step, std::vector<float> & logits) {
+    const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(lctx)));
+
+    llama_perf_context_reset(lctx);
+
+    for (uint32_t i = 0; i < n_step; i++) {
+        common_batch batch(lctx);
+        for (const llama_seq_id s : seq_ids) {
+            batch.add(tokens[(pos[s] + s) % tokens.size()], pos[s], s, true);
+            pos[s]++;
+        }
+        if (llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+            throw std::runtime_error("failed to decode batch");
+        }
+        for (size_t j = 0; j < seq_ids.size(); j++) {
+            const float * logits_ith = llama_get_logits_ith(lctx, j);
+            logits.insert(logits.end(), logits_ith, logits_ith + n_vocab);
+        }
+    }
+
+    return llama_perf_context(lctx).n_reused;
+}
+
+static graph_reuse_run run_graph_reuse(llama_context * lctx, const std::vector<llama_token> & tokens, uint32_t n_prompt, uint32_t n_step) {
+    const uint32_t n_seq = llama_n_seq_max(lctx);
+
+    graph_reuse_run res;
+
+    std::vector<llama_pos> pos(n_seq, n_prompt);
+    for (uint32_t s = 0; s < n_seq; s++) {
+        decode_range(lctx, tokens.data() + s, n_prompt, 0, s, false);
+    }
+
+    // one sequence, the cache holds the cells of the other sequences
+    res.n_reused.push_back(decode_steps(lctx, { 0 }, pos, tokens, n_step, res.logits));
+
+    std::vector<llama_seq_id> seq_ids(n_seq);
+    std::iota(seq_ids.begin(), seq_ids.end(), 0);
+    res.n_reused.push_back(decode_steps(lctx, seq_ids, pos, tokens, n_step, res.logits));
+
+    // remove the last sequence, it leaves holes in the cache
+    // a gap in the sequence ids would split the batch of a recurrent memory
+    llama_memory_seq_rm(llama_get_memory(lctx), n_seq - 1, -1, -1);
+    seq_ids.pop_back();
+    res.n_reused.push_back(decode_steps(lctx, seq_ids, pos, tokens, n_step, res.logits));
+
+    return res;
+}
+
+static void set_graph_reuse_disable(bool disable) {
+    common_set_env("LLAMA_GRAPH_REUSE_DISABLE", disable ? "1" : "");
+}
+
+// with a unified KV cache, steady decoding must reuse the graph and give the same logits as a graph built at every step
+static int test_graph_reuse(const std::string & arch_filter, const size_t seed, const float stdev, const int verbosity, const char * target_backend) {
+    struct user_data_t {
+        struct {
+            ggml_log_callback callback;
+            void * user_data;
+        } log_old;
+
+        int verbosity;
+        bool kv_rows = false;
+
+        user_data_t(int verbosity) : verbosity(verbosity) {
+            llama_log_get(&log_old.callback, &log_old.user_data);
+        }
+    };
+    user_data_t ud(verbosity);
+
+    llama_log_set([](ggml_log_level level, const char * text, void * user_data) {
+        user_data_t * ud = (user_data_t *) user_data;
+        if (strstr(text, "Flash Attention over K/V rows enabled")) {
+            ud->kv_rows = true;
+        }
+        int verbosity = common_log_get_verbosity(level);
+        if (verbosity <= ud->verbosity) {
+            ud->log_old.callback(level, text, ud->log_old.user_data);
+        }
+    }, &ud);
+
+    std::vector<ggml_backend_dev_t> devs;
+    if (target_backend) {
+        devs.push_back(ggml_backend_dev_by_name(target_backend));
+    }
+
+    const uint32_t n_seq    = 4;
+    const uint32_t n_prompt = 6;
+    const uint32_t n_step   = 8;
+
+    const std::vector<llama_token> tokens = get_tokens(64, 128, seed);
+
+    size_t max_arch_name_length = 0;
+    for (const llm_arch & arch : llama_arch_all()) {
+        max_arch_name_length = std::max(max_arch_name_length, strlen(llama_arch_name(arch)));
+    }
+    const std::string template_row = "|%" + std::to_string(max_arch_name_length) + "s|%6s|%7s|%8s|%8s|%8s|%8s|%s\n";
+
+    size_t n_tests  = 0;
+    size_t n_failed = 0;
+    common_log_flush(common_log_main());
+    LOG(template_row.c_str(), "Model arch.", "Config", "KV rows", "1 seq", "N seq", "Removed", "Logits", "Status");
+
+    for (const llm_arch & arch : llama_arch_all()) {
+        if (arch == LLM_ARCH_UNKNOWN || !arch_matches(arch_filter, arch) || !arch_supported(arch)) {
+            continue;
+        }
+        if (arch == LLM_ARCH_EAGLE3 || arch == LLM_ARCH_DFLASH || arch == LLM_ARCH_GEMMA4_ASSISTANT) {
+            continue;
+        }
+        if (arch == LLM_ARCH_KIMI_LINEAR || arch == LLM_ARCH_MINIMAX_01) {
+            continue; // FIXME the first step with several sequences reallocates the compute buffers
+        }
+        const bool encode = arch == LLM_ARCH_T5 || arch == LLM_ARCH_DREAM || arch == LLM_ARCH_LLADA || arch == LLM_ARCH_LLADA_MOE || arch == LLM_ARCH_RND1;
+        if (encode) {
+            continue;
+        }
+        for (bool moe : {false, true}) {
+            if (moe && !moe_implemented(arch)) {
+                continue;
+            }
+            if (!moe && moe_mandatory(arch)) {
+                continue;
+            }
+            const char * config_name = moe ? "MoE" : "Dense";
+
+            gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, moe);
+
+            llama_model_ptr model;
+            try {
+                model = get_model(gguf_ctx.get(), nullptr, seed, stdev, devs);
+            } catch (const std::exception & err) {
+                LOG(template_row.c_str(), llama_arch_name(arch), config_name, "", "", "", "", "", "\033[1;31mERROR\033[0m (model load)");
+                n_tests++;
+                n_failed++;
+                continue;
+            }
+
+            LOG("|%*s|%6s|", (int) max_arch_name_length, llama_arch_name(arch), config_name);
+            fflush(stdout);
+
+            llama_context_params ctx_params = llama_context_default_params();
+            ctx_params.n_ctx           = 0;
+            ctx_params.n_threads       = 4;
+            ctx_params.n_threads_batch = 4;
+            ctx_params.n_seq_max       = n_seq;
+            ctx_params.kv_unified      = true;
+            ctx_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+
+            std::string status;
+            std::string cols[4];
+            n_tests++;
+            try {
+                graph_reuse_run runs[2];
+                ud.kv_rows = false;
+                for (const bool disable : { false, true }) {
+                    set_graph_reuse_disable(disable);
+                    ud.verbosity = LOG_LEVEL_OUTPUT;
+                    llama_context_ptr lctx(llama_init_from_model(model.get(), ctx_params));
+                    ud.verbosity = verbosity;
+                    set_graph_reuse_disable(false);
+                    if (!lctx) {
+                        throw std::runtime_error("failed to create llama context");
+                    }
+                    runs[disable] = run_graph_reuse(lctx.get(), tokens, n_prompt, n_step);
+                }
+
+                // the log form of the attention temperature input does not reuse the graph, see llm_graph_input_attn_temp
+                const bool no_reuse = arch == LLM_ARCH_LLAMA4 || arch == LLM_ARCH_MISTRAL_LARGE4;
+
+                // the first step of a phase has a new batch shape
+                // the recurrent states of the remaining sequences move once after a sequence is removed
+                bool ok = true;
+                for (size_t i = 0; i < runs[0].n_reused.size(); i++) {
+                    const int32_t n_min = no_reuse ? 0 : (int32_t) n_step - (i == 2 ? 2 : 1);
+                    cols[i] = std::to_string(runs[0].n_reused[i]) + "/" + std::to_string(n_min);
+                    ok = ok && runs[0].n_reused[i] >= n_min;
+                }
+
+                // the reference must build the graph at every step
+                for (const int32_t n : runs[1].n_reused) {
+                    ok = ok && n == 0;
+                }
+
+                const bool same = runs[0].logits.size() == runs[1].logits.size() &&
+                    memcmp(runs[0].logits.data(), runs[1].logits.data(), runs[0].logits.size()*sizeof(float)) == 0;
+                cols[3] = same ? "same" : "differ";
+
+                if (ok && same) {
+                    status = no_reuse    ? "\033[1;33mOK\033[0m (reuse not expected)" :
+                             !ud.kv_rows ? "\033[1;33mOK\033[0m (no kv_rows)" : "\033[1;32mOK\033[0m";
+                } else {
+                    n_failed++;
+                    status = "\033[1;31mFAIL\033[0m";
+                }
+            } catch (const std::exception & err) {
+                set_graph_reuse_disable(false);
+                n_failed++;
+                status = std::string("\033[1;31mERROR\033[0m (") + err.what() + ")";
+            }
+            LOG("%7s|%8s|%8s|%8s|%8s|%s\n", ud.kv_rows ? "on" : "off", cols[0].c_str(), cols[1].c_str(), cols[2].c_str(), cols[3].c_str(), status.c_str());
+        }
+    }
+
+    if (n_tests == 0) {
+        LOG("Summary: no tests executed\n");
+    } else if (n_failed == 0) {
+        LOG("Summary: all %zu test(s) passed\n", n_tests);
+    } else {
+        LOG("Summary: %zu test(s) executed, %zu failed\n", n_tests, n_failed);
+    }
+
+    llama_log_set(ud.log_old.callback, ud.log_old.user_data);
+    return n_failed == 0 ? 0 : 1;
+}
+
 static bool add_rpc_devices(const std::string & endpoints) {
     ggml_backend_reg_t rpc_reg = ggml_backend_reg_by_name("RPC");
     if (rpc_reg == nullptr) {
@@ -2053,6 +2279,7 @@ int main(int argc, char ** argv) {
     std::string out;
     const char * target_backend = nullptr;
     bool kv_shift = false;
+    bool graph_reuse = false;
 
     int verbosity = LOG_LEVEL_ERROR;
 
@@ -2132,6 +2359,8 @@ int main(int argc, char ** argv) {
             }
         } else if (strcmp(argv[i], "--kv-shift") == 0) {
             kv_shift = true;
+        } else if (strcmp(argv[i], "--graph-reuse") == 0) {
+            graph_reuse = true;
         } else {
             LOG_ERR("%s: unknown argument: %s\n", __func__, argv[i]);
             usage(argv);
@@ -2152,6 +2381,9 @@ int main(int argc, char ** argv) {
         }
         if (kv_shift) {
             return test_kv_shift(arch_filter, seed, stdev, verbosity);
+        }
+        if (graph_reuse) {
+            return test_graph_reuse(arch_filter, seed, stdev, verbosity, target_backend);
         }
         return test_backends(arch_filter, seed, stdev, verbosity, target_backend);
     } catch (const std::exception & err) {
