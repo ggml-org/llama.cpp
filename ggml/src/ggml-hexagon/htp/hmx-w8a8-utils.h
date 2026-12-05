@@ -23,8 +23,8 @@ static inline void hmx_w8a8_emit_scales_and_bias(
         float * restrict dst_scales,
         HVX_Vector * restrict bias_out) {
 
-    // |sum_k (a - zp) * w_hat| < 128 * l1_w = (l1_w << 7) <= 32768 * 2^p
-    // Add half-ULP (2^(p-1) for p > 0) so truncating the low p bits rounds to nearest instead of biasing negative.
+    // |sum_k (a - 128) * w_hat| <= 127 * l1_w = (l1_w << 7) - l1_w, with (l1_w << 7) <= 32768 * 2^p
+    // Slack is >= l1_w >= 2^(p+7) for p > 0, so adding half-ULP (2^(p-1)) cannot overflow.
     HVX_Vector v_max_mag = Q6_Vw_vasl_VwR(v_l1_w, 7);
     HVX_Vector v_p       = Q6_Vw_vmax_VwVw(Q6_V_vzero(), Q6_Vw_vsub_VwVw(Q6_V_vsplat_R(17), Q6_Vuw_vcl0_Vuw(v_max_mag)));
     HVX_Vector v_rnd     = Q6_Vw_vasr_VwR(Q6_Vw_vasl_VwVw(Q6_V_vsplat_R(1), v_p), 1);
@@ -90,9 +90,9 @@ static inline void hmx_w8a8_inv127_from_max_f16(
 }
 
 static inline HVX_Vector hmx_w8a8_m_b4_from_sc_qf(HVX_Vector v_sc_qf, HVX_Vector v_inv127_qf) {
-    HVX_Vector v_m_biased    = hvx_vec_i32_from_qf32_rnd(Q6_Vqf32_vmpy_Vqf32Vqf32(v_sc_qf, v_inv127_qf));
-    HVX_Vector v_m_h         = Q6_Vh_vpacke_VwVw(v_m_biased, v_m_biased);
-    return Q6_Vh_vshuff_Vh(Q6_Vb_vshuff_Vb(Q6_Vb_vpacke_VhVh(v_m_h, v_m_h)));
+    HVX_Vector v_m_u8 = hmx_qf32_to_i32_zp128(Q6_Vqf32_vmpy_Vqf32Vqf32(v_sc_qf, v_inv127_qf));
+    HVX_Vector v_m_h  = Q6_Vh_vpacke_VwVw(v_m_u8, v_m_u8);
+    return Q6_V_vxor_VV(Q6_Vh_vshuff_Vh(Q6_Vb_vshuff_Vb(Q6_Vb_vpacke_VhVh(v_m_h, v_m_h))), Q6_Vb_vsplat_R(0x80));
 }
 
 static inline HVX_Vector hmx_w8a8_m_b4_from_f16(HVX_Vector v_sc, HVX_Vector v_inv127_qf) {

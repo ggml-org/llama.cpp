@@ -6,9 +6,9 @@ import {
 	SHORTCUT_SETTINGS
 } from './keyboard-shortcuts.constants';
 import { ROUTES } from './routes.constants';
+import Plus from '@lucide/svelte/icons/plus';
 import Search from '@lucide/svelte/icons/search';
 import Settings from '@lucide/svelte/icons/settings';
-import SquarePen from '@lucide/svelte/icons/square-pen';
 import { SidebarAction, ToolSource } from '#lib/enums/index.ts';
 import type { DesktopIconStripItem } from '#lib/types/index.ts';
 
@@ -167,19 +167,18 @@ export const ROW_LONG_PRESS_SLOP_PX = 8;
 /** Max height for tool-result code blocks (json / source / diff / streaming code). */
 export const MAX_HEIGHT_CODE_BLOCK = '22rem';
 
-/** The sidebar's actions at its top: starting, finding and organizing chats. */
+/**
+ * The sidebar's actions, all at its top: a new chat and a search, then the app around the chats -
+ * the models and the settings, each waiting behind its own setting.
+ */
 export const SIDEBAR_ACTIONS_ITEMS: DesktopIconStripItem[] = [
 	{
 		action: SidebarAction.NEW_CHAT,
-		icon: SquarePen,
+		icon: Plus,
 		keys: SHORTCUT_NEW_CHAT,
-		tooltip: 'New chat'
+		tooltip: 'New'
 	},
-	{ action: SidebarAction.SEARCH, icon: Search, keys: SHORTCUT_SEARCH, tooltip: 'Search' }
-];
-
-/** The sidebar's footer: managing the app around the chats. */
-export const SIDEBAR_FOOTER_ITEMS: DesktopIconStripItem[] = [
+	{ action: SidebarAction.SEARCH, icon: Search, keys: SHORTCUT_SEARCH, tooltip: 'Search' },
 	{
 		action: SidebarAction.MANAGE_MODELS,
 		activeRouteId: ROUTES.MODELS,

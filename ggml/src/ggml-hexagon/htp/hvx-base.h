@@ -184,6 +184,14 @@ static inline HVX_Vector hvx_vec_f32_to_f16_clamped(HVX_Vector v0, HVX_Vector v1
     return hvx_vec_f32_to_f16(v0, v1);
 }
 
+static inline HVX_Vector hvx_vec_qf32_to_f16_clamped(HVX_Vector q0, HVX_Vector q1) {
+    const HVX_Vector max_hf = Q6_Vh_vsplat_R(0x7bff);
+    const HVX_Vector min_hf = Q6_Vh_vsplat_R(0xfbff);
+    HVX_Vector       vh     = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(q1, q0));
+    vh                      = Q6_Vhf_vmax_VhfVhf(min_hf, Q6_Vhf_vmin_VhfVhf(max_hf, vh));
+    return Q6_Vh_vdeal_Vh(vh);
+}
+
 // Multiply 64 F16 lanes to F32: lo = lanes 0..31, hi = lanes 32..63
 static inline HVX_VectorPair hvx_vec_mul_f16_f16_to_f32_pair(HVX_Vector v1, HVX_Vector v2) {
 #if __HVX_ARCH__ >= 79

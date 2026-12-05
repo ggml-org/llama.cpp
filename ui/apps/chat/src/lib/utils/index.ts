@@ -65,6 +65,9 @@ export {
 	isSettingShownOn
 } from './config-helpers';
 
+// Settings search
+export { revealSetting, searchSettingsSections, SETTING_ROW_ATTRIBUTE } from './settings-search';
+
 // CORS Proxy
 export { buildProxiedIconUrl, buildProxiedUrl, buildProxiedHeaders } from './cors-proxy';
 
