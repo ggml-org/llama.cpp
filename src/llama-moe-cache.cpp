@@ -16,7 +16,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <mutex>
+#include <sstream>
 #include <stdexcept>
 #include <thread>
 #include <unordered_map>
@@ -336,6 +338,73 @@ static bool llama_moe_cache_is_host_weight(const ggml_tensor * t) {
     return t->buffer != nullptr &&
         ggml_backend_buffer_get_usage(t->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
         ggml_backend_buffer_is_host(t->buffer);
+}
+
+// memory the page cache of the model files can use: MemAvailable, or less under a cgroup memory limit, 0 if unknown
+static size_t llama_moe_cache_mem_available() {
+#if defined(__linux__)
+    size_t avail = 0;
+    {
+        std::ifstream f("/proc/meminfo");
+        std::string key;
+        size_t kib;
+        std::string unit;
+        while (f >> key >> kib) {
+            std::getline(f, unit);
+            if (key == "MemAvailable:") {
+                avail = kib*1024;
+                break;
+            }
+        }
+    }
+    std::string cg;
+    {
+        std::ifstream f("/proc/self/cgroup");
+        std::string line;
+        while (std::getline(f, line)) {
+            if (line.rfind("0::", 0) == 0) {
+                cg = line.substr(3);
+            }
+        }
+    }
+    auto read_file = [](const std::string & path) {
+        std::ifstream f(path);
+        std::stringstream ss;
+        ss << f.rdbuf();
+        return ss.str();
+    };
+    // the limits of the cgroup and of its parents, the file pages charged to them can be reclaimed
+    while (!cg.empty()) {
+        const std::string dir = "/sys/fs/cgroup" + cg;
+        const std::string max = read_file(dir + "/memory.max");
+        if (!max.empty() && max.rfind("max", 0) != 0) {
+            const size_t limit   = std::strtoull(max.c_str(), nullptr, 10);
+            const size_t current = std::strtoull(read_file(dir + "/memory.current").c_str(), nullptr, 10);
+            size_t file = 0;
+            std::istringstream stat(read_file(dir + "/memory.stat"));
+            std::string key;
+            size_t val;
+            while (stat >> key >> val) {
+                if (key == "file") {
+                    file = val;
+                    break;
+                }
+            }
+            const size_t used     = current > file ? current - file : 0;
+            const size_t cg_avail = limit > used ? limit - used : 0;
+            avail = avail == 0 ? cg_avail : std::min(avail, cg_avail);
+        }
+        const size_t pos = cg.find_last_of('/');
+        cg = pos == std::string::npos || pos == 0 ? "" : cg.substr(0, pos);
+    }
+    return avail;
+#elif defined(_WIN32)
+    MEMORYSTATUSEX st;
+    st.dwLength = sizeof(st);
+    return GlobalMemoryStatusEx(&st) ? (size_t) st.ullAvailPhys : 0;
+#else
+    return 0;
+#endif
 }
 
 // reads host experts from the mmap'd model files with O_DIRECT into a ring of pinned slots, and uploads each slot as soon as its read is done
@@ -736,7 +805,7 @@ struct llama_moe_cache::impl {
     // views used by copy_experts
     ggml_context_ptr ctx_views;
 
-    impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, bool direct_io) :
+    impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share) :
             n_expert_used(model.hparams.n_expert_used_max()), layers(model.layers.size()), cpu_share(std::clamp(cpu_share, 0.0f, 1.0f)) {
         for (size_t i = 0; i < backends.size(); ++i) {
             const auto dev_type = ggml_backend_dev_type(ggml_backend_get_device(backends[i]));
@@ -1037,7 +1106,36 @@ struct llama_moe_cache::impl {
         }
         ggml_backend_buffer_set_usage(buf_host.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
 
-        if (direct_io && !no_alloc) {
+        // when the mmap'd experts do not fit in the page cache, read the uploaded experts with direct I/O
+        // close to the limit the page cache still serves most of the misses after the first batches, so mmap stays faster in decode
+        // LLAMA_MOE_CACHE_DIRECT_IO=0/1 turns it off/on
+        size_t mapped = 0;
+        {
+            const auto mappings = model.get_mappings();
+            for (const layer & l : layers) {
+                for (const ggml_tensor * t : l.experts) {
+                    const uint8_t * data = (const uint8_t *) t->data;
+                    for (const auto & m : mappings) {
+                        if (data >= (const uint8_t *) m.addr && data + ggml_nbytes(t) <= (const uint8_t *) m.addr + m.size) {
+                            mapped += ggml_nbytes(t);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        const char * env_direct_io = getenv("LLAMA_MOE_CACHE_DIRECT_IO");
+        const size_t mem_avail     = mapped > 0 ? llama_moe_cache_mem_available() : 0;
+        bool direct_io = mem_avail > 0 && (double) mapped > 1.2*(double) mem_avail;
+        if (env_direct_io != nullptr && *env_direct_io != '\0') {
+            direct_io = atoi(env_direct_io) != 0;
+        }
+        if (mapped > 0 && !no_alloc) {
+            LLAMA_LOG_INFO("%s: %.2f GiB of mmap'd host experts, %.2f GiB of memory available, direct I/O %s%s\n", __func__,
+                mapped/1024.0/1024.0/1024.0, mem_avail/1024.0/1024.0/1024.0, direct_io ? "on" : "off",
+                env_direct_io != nullptr && *env_direct_io != '\0' ? " (LLAMA_MOE_CACHE_DIRECT_IO)" : "");
+        }
+        if (direct_io && mapped > 0 && !no_alloc) {
             std::vector<ggml_backend_t> cache_backends;
             for (const device & d : devices) {
                 if (d.host_bytes > 0) {
@@ -1338,8 +1436,8 @@ struct llama_moe_cache::impl {
     }
 };
 
-llama_moe_cache::llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, bool direct_io) :
-    pimpl(new impl(model, no_alloc, backends, bufts, size, cpu_share, direct_io)) {
+llama_moe_cache::llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share) :
+    pimpl(new impl(model, no_alloc, backends, bufts, size, cpu_share)) {
 }
 
 llama_moe_cache::~llama_moe_cache() = default;
