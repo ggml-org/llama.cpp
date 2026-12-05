@@ -591,13 +591,15 @@ static bool parse_target_exclude(const char * data, std::vector<ggml_type> & tar
 }
 
 static bool parse_target_scoring(const char * data, std::string & target_scoring) {
-    if (strcmp(data, "auto") != 0 && strcmp(data, "estimated") != 0 && strcmp(data, "measured") != 0) {
-        printf("\n%s: invalid scoring '%s' for --target-scoring\n\n", __func__, data);
-        return false;
+    for (const char * name : { "auto", "estimated", "measured" }) {
+        if (striequals(name, data)) {
+            target_scoring = name;
+            return true;
+        }
     }
 
-    target_scoring = data;
-    return true;
+    printf("\n%s: invalid scoring '%s' for --target-scoring\n\n", __func__, data);
+    return false;
 }
 
 static const char * get_ftype(const float bpw) {
