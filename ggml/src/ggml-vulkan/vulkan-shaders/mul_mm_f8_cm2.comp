@@ -14,6 +14,7 @@ layout(constant_id = 2) const uint BN = 128;
 layout(constant_id = 3) const uint BK = 64;
 layout(constant_id = 4) const bool ALIGNED_A = true;
 #ifndef MUL_MAT_ID
+layout(constant_id = 5) const bool STAGE_AB = false;
 layout(constant_id = 15) const bool stream_k = false;
 const uint GROUP_A_BUDGET = 8u * 1024u * 1024u;
 #endif
@@ -134,10 +135,50 @@ float scale_result(const in uint r, const in uint c, const in float value,
     }
     return result;
 }
+
+const uint STAGE_STRIDE = BK / 16 + 1;
+shared uvec4 stage_a[STAGE_AB ? BM * STAGE_STRIDE : 1];
+shared uvec4 stage_b[STAGE_AB ? BN * STAGE_STRIDE : 1];
+
+void prefetch_tile(uint a_row, uint b_row, uint rows, uint b_offset, uint k, uint k_end,
+                   out uvec4 a, out uvec4 b) {
+    a = a_row < p.M && k < k_end ? data_a[a_offset + a_row * p.stride_a + k / 16] : uvec4(0);
+    b = b_row < rows && k < k_end ? data_b[(b_offset + b_row * p.stride_b + k) / 16] : uvec4(0);
+}
 #endif
 
 coopmat<float, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator> mul_tile(
         uint m_base, uint n_base, uint rows, uint b_offset, uint k_begin, uint k_end) {
+    coopmat<float, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator> sum =
+        coopmat<float, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator>(0.0);
+#ifndef MUL_MAT_ID
+    // At 128x128x32 each invocation loads one 16-byte vector from each operand.
+    if (STAGE_AB) {
+        const uint row = gl_LocalInvocationIndex / (BK / 16);
+        const uint col = gl_LocalInvocationIndex % (BK / 16);
+        const uint idx = row * STAGE_STRIDE + col;
+        uvec4 pre_a, pre_b;
+        prefetch_tile(m_base + row, n_base + row, rows, b_offset, k_begin + col * 16, k_end, pre_a, pre_b);
+        for (uint k = k_begin; k < k_end; k += BK) {
+            stage_a[idx] = pre_a;
+            stage_b[idx] = pre_b;
+            barrier();
+
+            if (k + BK < k_end) {
+                prefetch_tile(m_base + row, n_base + row, rows, b_offset, k + BK + col * 16, k_end, pre_a, pre_b);
+            }
+
+            coopmat<floate4m3_t, gl_ScopeWorkgroup, BM, BK, gl_MatrixUseA> a;
+            coopmat<floate4m3_t, gl_ScopeWorkgroup, BK, BN, gl_MatrixUseB> b;
+            coopMatLoad(a, stage_a, 0, STAGE_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(b, stage_b, 0, STAGE_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+            sum = coopMatMulAdd(a, b, sum);
+            barrier();
+        }
+        return sum;
+    }
+#endif
+
     tensorLayoutNV<2, gl_CooperativeMatrixClampModeConstantNV> layout_a =
         setTensorLayoutDimensionNV(createTensorLayoutNV(2, gl_CooperativeMatrixClampModeConstantNV), p.M, k_end);
     if (ALIGNED_A) {
@@ -146,8 +187,6 @@ coopmat<float, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator> mul_tile(
     const tensorLayoutNV<2, gl_CooperativeMatrixClampModeConstantNV> layout_b =
         setTensorLayoutStrideNV(setTensorLayoutDimensionNV(createTensorLayoutNV(2, gl_CooperativeMatrixClampModeConstantNV), rows, k_end), p.stride_b, 1);
 
-    coopmat<float, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator> sum =
-        coopmat<float, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator>(0.0);
     const tensorViewNV<2, false, 1, 0> transpose = createTensorViewNV(2, false, 1, 0);
     for (uint k = k_begin; k < k_end; k += BK) {
         coopmat<floate4m3_t, gl_ScopeWorkgroup, BM, BK, gl_MatrixUseA> a;

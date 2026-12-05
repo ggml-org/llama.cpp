@@ -3938,12 +3938,20 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         const spec_fn_t fp8_spec = [](const std::vector<uint32_t> & tile, bool aligned) {
             return std::vector<uint32_t>{tile[0], tile[1], tile[2], tile[3], aligned ? 1u : 0u};
         };
+        const spec_fn_t fp8_dense_spec = [&](const std::vector<uint32_t> & tile, bool aligned) {
+            auto spec = fp8_spec(tile, aligned);
+            const uint32_t staging_bytes = (tile[1] + tile[2]) * (tile[3] + 16);
+            const bool stage = aligned && tile[1] == 128 && tile[2] == 128 && tile[3] == 32 &&
+                staging_bytes + device->coopmat2_reserved_shmem <= device->properties.limits.maxComputeSharedMemorySize;
+            spec.push_back(stage);
+            return spec;
+        };
         create_mm_pipelines({GGML_TYPE_F8_E4M3, GGML_TYPE_F8_E4M3, false, false}, tc_fp8, "matmul_f8_e4m3_f8_e4m3_cm2",
                             matmul_f8_e4m3_f8_e4m3_cm2_len, matmul_f8_e4m3_f8_e4m3_cm2_data,
-                            sizeof(vk_mat_mat_push_constants), 4, fp8_spec);
+                            sizeof(vk_mat_mat_push_constants), 4, fp8_dense_spec);
         create_mm_pipelines({GGML_TYPE_F8_E4M3, GGML_TYPE_F8_E4M3, false, false, true}, tc_fp8, "matmul_f8_e4m3_f8_e4m3_cm2",
                             matmul_f8_e4m3_f8_e4m3_cm2_len, matmul_f8_e4m3_f8_e4m3_cm2_data,
-                            sizeof(vk_mat_mat_push_constants), 4, fp8_spec);
+                            sizeof(vk_mat_mat_push_constants), 4, fp8_dense_spec);
         const uint32_t bk_id = std::max(64u, device->coopmat2_fp8_k);
         const std::vector<vk_tile_config> tc_fp8_id = {
             {{GGML_VK_FP8_CM2_WG_SIZE, 32, 32, GGML_VK_FP8_CM2_MAX_BK}, {32, 32, 1}, 16},
