@@ -6999,14 +6999,11 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context * 
         dmmv_wg = DMMV_WG_SIZE_LARGE;
     }
     if (b_type == GGML_TYPE_Q8_1) {
-        static const bool mmvq_large = getenv("GGML_VK_MMVQ_LARGE") != nullptr;
         if (ctx->device->vendor_id == VK_VENDOR_ID_INTEL) {
-            // GGML_VK_MMVQ_LARGE=1 forces the large workgroup (it used to keep the heuristic's choice, the small one
-            // for Q6_K with m >= 4096)
-            dmmv_wg = mmvq_large ? DMMV_WG_SIZE_LARGE : DMMV_WG_SIZE_SUBGROUP;
+            dmmv_wg = DMMV_WG_SIZE_SUBGROUP;
             // wide Q6_K: the large slot (128 lanes) for rows over 4096
             static const bool q6k_wide_sel = [] { const char * e = getenv("GGML_VK_Q6K_WIDE"); return !e || atoi(e) != 0; }();
-            if (q6k_wide_sel && a_type == GGML_TYPE_Q6_K && !mmvq_large) {
+            if (q6k_wide_sel && a_type == GGML_TYPE_Q6_K) {
                 dmmv_wg = k > 4096 ? DMMV_WG_SIZE_LARGE : DMMV_WG_SIZE_SUBGROUP;
             }
         }
@@ -7099,11 +7096,8 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec_id(ggml_backend_vk_context
         dmmv_wg = atoi(getenv("GGML_VK_MMID_WG")) ? DMMV_WG_SIZE_LARGE : DMMV_WG_SIZE_SUBGROUP;
     }
     if (b_type == GGML_TYPE_Q8_1) {
-        static const bool mmvq_large = getenv("GGML_VK_MMVQ_LARGE") != nullptr;
         if (ctx->device->vendor_id == VK_VENDOR_ID_INTEL) {
-            // GGML_VK_MMVQ_LARGE=1 forces the large workgroup (it used to keep the heuristic's choice, the small one
-            // for Q6_K with m >= 4096)
-            dmmv_wg = mmvq_large ? DMMV_WG_SIZE_LARGE : DMMV_WG_SIZE_SUBGROUP;
+            dmmv_wg = DMMV_WG_SIZE_SUBGROUP;
         }
         return ctx->device->pipeline_dequant_mul_mat_vec_id_q8_1_f32[dmmv_wg][a_type];
     }
