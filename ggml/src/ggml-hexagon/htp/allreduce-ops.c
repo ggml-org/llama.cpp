@@ -21,7 +21,6 @@ struct htp_allreduce_context {
     uint32_t n_dsts;
     uint32_t nelem;
     uint32_t ne0;
-    uint32_t ne1;
     uint32_t row_size_aligned;
     uint32_t rank_elem_start;
     uint32_t rank_nelem;
@@ -251,38 +250,6 @@ DEFINE_ALLREDUCE_THREAD_DMA_2D(add_f32,       float,  hvx_add_f32_aaa, 1, 0)
 DEFINE_ALLREDUCE_THREAD_DMA_2D(add_bcast_f16, __fp16, hvx_add_f16_aaa, 1, 1)
 DEFINE_ALLREDUCE_THREAD_DMA_2D(add_bcast_f32, float,  hvx_add_f32_aaa, 1, 1)
 
-static int validate_allreduce(
-    struct htp_ops_context * octx,
-    const struct htp_allreduce_kernel_params * kparams,
-    uint32_t n_ranks
-) {
-    if (kparams->n_hvx == 0 || (uint32_t) kparams->n_hvx > octx->ctx->n_hvx) {
-        return HTP_STATUS_INVAL_PARAMS;
-    }
-    octx->n_hvx = (uint32_t) kparams->n_hvx;
-
-    if (kparams->vtcm_size_per_hvx <= 0 || kparams->vtcm_size <= 0) {
-        return HTP_STATUS_INVAL_PARAMS;
-    }
-
-    const bool has_add = (octx->op == HTP_OP_ALLREDUCE_ADD);
-    const size_t n_vtcm_buffers = htp_allreduce_vtcm_buffer_count(
-        n_ranks, octx->n_hvx, has_add, kparams->is_row_bcast != 0);
-    const size_t vtcm_size = n_vtcm_buffers * (size_t) kparams->vtcm_size_per_hvx;
-    if (vtcm_size != (size_t) kparams->vtcm_size) {
-        return HTP_STATUS_INVAL_PARAMS;
-    }
-    if (vtcm_size > octx->ctx->vtcm_size) {
-        return HTP_STATUS_VTCM_TOO_SMALL;
-    }
-
-    if (octx->dst->type != HTP_TYPE_F16 && octx->dst->type != HTP_TYPE_F32) {
-        return HTP_STATUS_NO_SUPPORT;
-    }
-
-    return HTP_STATUS_OK;
-}
-
 int op_allreduce(struct htp_ops_context * octx) {
     if (octx->ctx->mdev.count > 1 && octx->ctx->mdev.idx > 0) {
         return HTP_STATUS_OK;
@@ -294,28 +261,24 @@ int op_allreduce(struct htp_ops_context * octx) {
     const uint32_t rank    = (uint32_t) kparams->rank;
     const uint32_t n_ranks = (uint32_t) kparams->n_ranks;
 
-    if (n_ranks < 2 || n_ranks > HTP_ALLREDUCE_MAX_RANKS || rank >= n_ranks) {
-        return HTP_STATUS_INVAL_PARAMS;
-    }
-
     const uint32_t fence_seq_entry = (uint32_t) octx->op_params[0];
     const uint32_t fence_seq_exit  = (uint32_t) octx->op_params[1];
 
     const struct htp_tensor * my_sync = octx->src[n_ranks + rank];
     atomic_uint * my_fence = (atomic_uint *) (uintptr_t) my_sync->data;
 
-    const int status = validate_allreduce(octx, kparams, n_ranks);
-    if (status != HTP_STATUS_OK) {
-        if (status == HTP_STATUS_NO_SUPPORT) {
-            FARF(ERROR, "ggml-hex: allreduce unsupported type %d : rank %u\n", dst->type, rank);
-        }
-        htp_fence_write(my_fence, fence_seq_exit, status);
-        return status;
+    if (!htp_ops_context_set_n_hvx(octx, (uint32_t) kparams->n_hvx)) {
+        htp_fence_write(my_fence, fence_seq_exit, HTP_STATUS_INVAL_PARAMS);
+        return HTP_STATUS_INVAL_PARAMS;
+    }
+    if ((size_t) kparams->vtcm_size > octx->ctx->vtcm_size) {
+        htp_fence_write(my_fence, fence_seq_exit, HTP_STATUS_VTCM_TOO_SMALL);
+        return HTP_STATUS_VTCM_TOO_SMALL;
     }
 
     const bool has_add = (octx->op == HTP_OP_ALLREDUCE_ADD);
     const uint32_t nelem = dst->ne[0] * dst->ne[1] * dst->ne[2] * dst->ne[3];
-    const int32_t  mode  = kparams->mode;
+    const bool sharded_fanout = (kparams->flags & HTP_ALLREDUCE_FLAG_SHARDED_FANOUT) != 0;
 
     // 1. Entry Barrier: Synchronize all ranks before reading
     struct htp_thread_trace * tr0 = &octx->ctx->trace[0];
@@ -368,14 +331,13 @@ int op_allreduce(struct htp_ops_context * octx) {
         actx.n_dsts               = (uint32_t) kparams->n_dsts ? (uint32_t) kparams->n_dsts : n_ranks;
         actx.nelem                = nelem;
         actx.ne0                  = (uint32_t) kparams->ne0;
-        actx.ne1                  = (uint32_t) kparams->ne1;
         actx.row_size_aligned     = (uint32_t) kparams->row_size_aligned;
         actx.rank_elem_start      = (uint32_t) kparams->rank_elem_start;
         actx.rank_nelem           = (uint32_t) kparams->rank_nelem;
         actx.elems_per_hvx        = elems_per_hvx;
         actx.block_elems          = block_elems;
         actx.vtcm_size_per_hvx    = vtcm_size_per_hvx;
-        actx.is_row_bcast         = (kparams->is_row_bcast != 0);
+        actx.is_row_bcast         = (kparams->flags & HTP_ALLREDUCE_FLAG_ROW_BCAST) != 0;
 
         work_queue_func_t reduce_fun = NULL;
         switch (kparams->kernel_type) {
@@ -388,7 +350,7 @@ int op_allreduce(struct htp_ops_context * octx) {
                 break;
             case HTP_ALLREDUCE_KERNEL_DMA_2D:
                 if (has_add) {
-                    if (kparams->is_row_bcast) {
+                    if (actx.is_row_bcast) {
                         reduce_fun = (dst->type == HTP_TYPE_F16) ? allreduce_thread_dma_2d_add_bcast_f16 : allreduce_thread_dma_2d_add_bcast_f32;
                     } else {
                         reduce_fun = (dst->type == HTP_TYPE_F16) ? allreduce_thread_dma_2d_add_f16 : allreduce_thread_dma_2d_add_f32;
@@ -430,7 +392,7 @@ int op_allreduce(struct htp_ops_context * octx) {
     htp_trace_event_start(tr0, HTP_TRACE_EVT_FENCE, (uint16_t) fence_seq_exit);
 
     // drain fan-out DMA writes before exit barrier
-    if (mode == HTP_ALLREDUCE_SHARDED_FANOUT) {
+    if (sharded_fanout) {
         asm volatile ("syncht" : : : "memory");
     }
 

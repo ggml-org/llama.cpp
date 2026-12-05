@@ -23,7 +23,7 @@ ggml_cgraph * mtmd_graph_conformer::build() {
         cb(cur, "conformer.pre_encode.conv.{}", 0);
 
         // layer.1 - relu
-        cur = ggml_relu_inplace(ctx0, cur);
+        cur = ggml_relu(ctx0, cur);
 
         // layer.2 conv2d dw
         cur = ggml_conv_2d_dw_direct(ctx0, model.pre_encode_conv_X_w[2], cur, 2, 2, 1, 1, 1, 1);
@@ -36,7 +36,7 @@ ggml_cgraph * mtmd_graph_conformer::build() {
         cb(cur, "conformer.pre_encode.conv.{}", 3);
 
         // layer.4 - relu
-        cur = ggml_relu_inplace(ctx0, cur);
+        cur = ggml_relu(ctx0, cur);
 
         // layer.5 conv2d dw
         cur = ggml_conv_2d_dw_direct(ctx0, model.pre_encode_conv_X_w[5], cur, 2, 2, 1, 1, 1, 1);
@@ -49,7 +49,7 @@ ggml_cgraph * mtmd_graph_conformer::build() {
         cb(cur, "conformer.pre_encode.conv.{}", 6);
 
         // layer.7 - relu
-        cur = ggml_relu_inplace(ctx0, cur);
+        cur = ggml_relu(ctx0, cur);
 
         // flatten channel and frequency axis
         cur = ggml_cont(ctx0, ggml_permute(ctx0, cur, 0, 2, 1, 3));

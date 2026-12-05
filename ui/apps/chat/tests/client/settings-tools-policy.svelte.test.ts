@@ -50,9 +50,12 @@ describe('SettingsChatToolsTab', () => {
 		await trigger.click();
 		await tick();
 
-		const checkboxes = screen.container.querySelectorAll<HTMLElement>('[role="checkbox"]');
+		// the group has a switch, so the one checkbox is the tool's
+		const toolCheckbox = screen.container.querySelector<HTMLElement>('[role="checkbox"]');
 
-		await checkboxes[1].click();
+		if (!toolCheckbox) throw new Error('tool checkbox not found');
+
+		await toolCheckbox.click();
 		await tick();
 
 		expect(conversationsStore.activeConversation?.disabledTools).toEqual([TOOL_KEY]);
