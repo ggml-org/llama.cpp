@@ -3166,8 +3166,11 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     add_opt(common_arg(
         {"--dequant-rocmfp4"}, "f16",
         "materialise ROCmFP4/ROCmFPX tensors (ggml types 100/101, which have a dequantiser but no vec_dot) as "
-        "F16 while the model loads, so a checkpoint that ships them can run on any backend. Costs 4x the codes' "
-        "bytes (a 4.25 bpw 35B is ~33 GiB of F16); the loader refuses a model that would not fit. "
+        "F16 while the model loads, so a checkpoint that ships them can run on any backend. A 4-bit weight "
+        "becomes 2 bytes: on Qwen4-35B-A3B the ROCmFP4 tensors alone are 62.7 GiB as F16, plus 15.5 GiB of the "
+        "model's other tensors, so ~78 GiB resident before KV. The loader counts every tensor, a KV estimate "
+        "and the memory cgroup, and refuses a model that would not fit. Q8_0 instead of F16 would add about "
+        "16.6 GiB over the packed codes, not 1 - it is not implemented yet. "
         "Omit it and such a model is refused at load with the tensor named (default: off)",
         [](common_params & params, const std::string & value) {
             if (value == "f16") {

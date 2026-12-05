@@ -131,6 +131,7 @@ struct llama_model_loader {
     std::map<std::string, ggml_type> rocmfp4_src;   // tensor name -> the type the file carries
     bool   has_rocmfp4 = false;
     size_t rocmfp4_f16_bytes = 0;                   // what the materialised weights will occupy
+    size_t rocmfp4_src_bytes = 0;                   // what they occupy in the file
 
     // run once the tensor index is built: a converted tensor needs its own buffer (never a mapping), and the
     // load is refused when the F16 table would not fit in the memory actually available

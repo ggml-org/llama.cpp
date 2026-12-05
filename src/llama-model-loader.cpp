@@ -608,6 +608,7 @@ llama_model_loader::llama_model_loader(
                             tensor_name.c_str(), (int) cur->type));
                 }
                 has_rocmfp4 = true;
+                rocmfp4_src_bytes += ggml_nbytes(cur);
                 rocmfp4_f16_bytes += ggml_nelements(cur) * sizeof(ggml_fp16_t);
             }
             // make sure there is no duplicated tensor names
@@ -826,6 +827,7 @@ llama_model_loader::llama_model_loader(
                             tensor_name.c_str(), (int) cur->type));
                 }
                 has_rocmfp4 = true;
+                rocmfp4_src_bytes += ggml_nbytes(cur);
                 rocmfp4_f16_bytes += ggml_nelements(cur) * sizeof(ggml_fp16_t);
             }
             // make sure there is no duplicated tensor names
@@ -1727,6 +1729,42 @@ const void * llama_model_loader::load_data_range(const llama_tensor_weight & w, 
     return data;
 }
 
+// Headroom left in the memory cgroup this process lives in (v2 unified, then v1); 0 when unlimited or
+// unreadable, in which case the caller keeps MemAvailable.
+static size_t llama_cgroup_headroom() {
+    size_t lim = 0, cur = 0;
+    FILE * f = nullptr;
+    if ((f = fopen("/sys/fs/cgroup/memory.max", "r")) != nullptr) {
+        char buf[64] = {0};
+        if (fgets(buf, sizeof(buf), f) && strncmp(buf, "max", 3) != 0) {
+            lim = strtoull(buf, nullptr, 10);
+        }
+        fclose(f);
+        if (lim != 0 && (f = fopen("/sys/fs/cgroup/memory.current", "r")) != nullptr) {
+            if (fscanf(f, "%zu", &cur) != 1) {
+                cur = 0;
+            }
+            fclose(f);
+        }
+    }
+    if (lim == 0) {
+        if ((f = fopen("/sys/fs/cgroup/memory/memory.limit_in_bytes", "r")) != nullptr) {
+            unsigned long long v = 0;
+            if (fscanf(f, "%llu", &v) == 1 && v < (1ull << 60)) {
+                lim = (size_t) v;
+            }
+            fclose(f);
+        }
+        if (lim != 0 && (f = fopen("/sys/fs/cgroup/memory/memory.usage_in_bytes", "r")) != nullptr) {
+            if (fscanf(f, "%zu", &cur) != 1) {
+                cur = 0;
+            }
+            fclose(f);
+        }
+    }
+    return lim > cur ? lim - cur : 0;
+}
+
 void llama_model_loader::prepare_rocmfp4_load() {
     if (!has_rocmfp4 || rocmfp4_dequant == 0) {
         return;
@@ -1738,6 +1776,37 @@ void llama_model_loader::prepare_rocmfp4_load() {
         LLAMA_LOG_INFO("%s: --dequant-rocmfp4 f16 converts weights while loading, so mmap is disabled for this load\n", __func__);
     }
 
+    // With mmap off EVERY tensor is resident, not only the converted ones: that is what the fit has to count.
+    const size_t resident = n_bytes - rocmfp4_src_bytes + rocmfp4_f16_bytes;
+
+    // KV estimate, F16 K and V at the training context. Read from the file's own keys; anything missing
+    // simply is not counted, and the log says so rather than pretending the number is complete.
+    int64_t n_layer = 0, n_head = 0, n_head_kv = 0, n_embd_head_k = 0, n_embd_head_v = 0, n_ctx = 0;
+    const auto get_i64 = [&](const std::string & key, int64_t & out) {
+        try {
+            get_key(key, out, false);
+        } catch (...) {
+            out = 0;   // a missing key or an unexpected GGUF type: the estimate simply does not use it
+        }
+    };
+    get_i64(llm_kv(LLM_KV_BLOCK_COUNT),             n_layer);
+    get_i64(llm_kv(LLM_KV_ATTENTION_HEAD_COUNT),    n_head);
+    get_i64(llm_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV), n_head_kv);
+    get_i64(llm_kv(LLM_KV_ATTENTION_KEY_LENGTH),    n_embd_head_k);
+    get_i64(llm_kv(LLM_KV_ATTENTION_VALUE_LENGTH),  n_embd_head_v);
+    get_i64(llm_kv(LLM_KV_CONTEXT_LENGTH),          n_ctx);
+    if (n_head_kv == 0) {
+        n_head_kv = n_head;
+    }
+    size_t kv_bytes = 0;
+    const bool kv_known = n_layer > 0 && n_head_kv > 0 && n_embd_head_k > 0 && n_embd_head_v > 0 && n_ctx > 0;
+    if (kv_known) {
+        kv_bytes = (size_t) n_layer * n_head_kv * (n_embd_head_k + n_embd_head_v) * n_ctx * 2 /* K and V */
+                 * sizeof(ggml_fp16_t);
+    }
+
+    // available memory: the smaller of host headroom and cgroup headroom, because being inside a memory
+    // cgroup is the normal case on this box and MemAvailable there is a lie about what we may use
     size_t avail = 0;
     if (FILE * f = fopen("/proc/meminfo", "r")) {
         char line[256];
@@ -1749,17 +1818,30 @@ void llama_model_loader::prepare_rocmfp4_load() {
         fclose(f);
         avail *= 1024;
     }
-
-    if (avail != 0 && rocmfp4_f16_bytes > avail) {
-        throw std::runtime_error(format(
-                "--dequant-rocmfp4 f16 needs %.2f GiB of F16 weights for the ROCmFP4 tensors but only %.2f GiB "
-                "is available; free memory, or omit the flag to refuse the model cleanly (engine#3851)",
-                rocmfp4_f16_bytes / 1024.0 / 1024.0 / 1024.0, avail / 1024.0 / 1024.0 / 1024.0));
+    const size_t cg_avail = llama_cgroup_headroom();
+    if (cg_avail != 0 && (avail == 0 || cg_avail < avail)) {
+        avail = cg_avail;
     }
-    LLAMA_LOG_INFO("%s: --dequant-rocmfp4 f16: %.2f GiB of codes -> %.2f GiB of F16 weights, %.2f GiB available\n",
-            __func__, (double) rocmfp4_f16_bytes / 1024.0 / 1024.0 / 1024.0 / 4.0 * 1.0625,
-            (double) rocmfp4_f16_bytes / 1024.0 / 1024.0 / 1024.0,
-            (double) avail / 1024.0 / 1024.0 / 1024.0);
+
+    const double gib = 1024.0 * 1024.0 * 1024.0;
+    const size_t need = resident + kv_bytes;
+
+    LLAMA_LOG_INFO("%s: --dequant-rocmfp4 f16 needs %.2f GiB resident: %.2f GiB of ROCmFP4 codes (type 100 4.5 bpw, "
+            "type 101 4.25 bpw) -> %.2f GiB as F16, plus %.2f GiB of the model's other tensors%s, %.2f GiB KV at the "
+            "training context; %.2f GiB available (%s)\n",
+            __func__,
+            need / gib, rocmfp4_src_bytes / gib, rocmfp4_f16_bytes / gib, (n_bytes - rocmfp4_src_bytes) / gib,
+            lazy.any() ? " (lazy tensors are counted anyway, so this is an upper bound)" : "",
+            kv_bytes / gib, avail / gib, cg_avail != 0 && cg_avail <= avail ? "cgroup-limited" : "MemAvailable");
+
+    if (avail != 0 && need > avail) {
+        throw std::runtime_error(format(
+                "--dequant-rocmfp4 f16 needs %.2f GiB resident (%.2f GiB of F16 weights, %.2f GiB of other tensors, "
+                "%.2f GiB KV%s) but only %.2f GiB is available; free memory, lower the context, use a smaller "
+                "checkpoint, or omit the flag to refuse the model cleanly (engine#3851)",
+                need / gib, rocmfp4_f16_bytes / gib, (n_bytes - rocmfp4_src_bytes) / gib, kv_bytes / gib,
+                kv_known ? "" : ", KV unknown and not counted", avail / gib));
+    }
 }
 
 bool llama_model_loader::load_all_data(
