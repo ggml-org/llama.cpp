@@ -47,195 +47,6 @@
 
 constexpr int HTTP_POLLING_SECONDS = 1;
 
-// LLAMA_HOST_TIMING=1: host-side time of the server loop by phase (microseconds) and counts, summed over the process;
-// each slot prints the difference over its generation phase in one "host-timing" line (see print_timings)
-// unset: no clock is read and nothing is printed
-enum srv_ht_field {
-    SRV_HT_DRAFT = 0,      // common_speculative_draft (all drafting slots of the step)
-    SRV_HT_CKPT_SAVE,      // speculative checkpoint before a long draft: target state read-back + draft state
-    SRV_HT_DECODE,         // the llama_process() call (host side; the device runs on)
-    SRV_HT_SYNC,           // llama_synchronize() after it (device work + read-backs)
-    SRV_HT_SPEC_PROCESS,   // common_speculative_process (draft model / MTP catch-up on the batch)
-    SRV_HT_SAMPLE,         // sampling: single-token steps and draft verification
-    SRV_HT_RESTORE,        // checkpoint restore after a partial acceptance (state write + seq_rm)
-    SRV_HT_SEQ_RM,         // seq_rm of the rejected draft tail on the normal path
-    SRV_HT_SPEC_ACCEPT,    // common_speculative_accept
-    SRV_HT_N_CKPT_SAVE,
-    SRV_HT_CKPT_SAVE_BYTES,
-    SRV_HT_N_RESTORE,
-    SRV_HT_RESTORE_BYTES,
-    SRV_HT_N_REPLAY_TOK,   // tokens decoded again by the replays after the restores
-    SRV_HT_N_ROLLBACK,     // rejected draft tokens at the restores
-    SRV_HT_N_RESTORE_RS,   // restores whose rollback was within n_rs_seq (candidates for LLAMA_SRV_SPEC_RS_TAIL)
-    SRV_HT_N_RS_TAIL,      // restores avoided by LLAMA_SRV_SPEC_RS_TAIL
-    SRV_HT_N_VERIFY,       // verify steps that reached the acceptance bookkeeping
-    SRV_HT_TAPE,           // LLAMA_SRV_SPEC_TAPE: checkpoint load + tape rebuild (+ the self-check work in mode 2)
-    SRV_HT_N_TAPE_ARMED,   // long drafts verified with the tape armed
-    SRV_HT_N_TAPE,         // restores replaced by a tape rebuild (no replay)
-    SRV_HT_N_TAPE_FB_UNSUP,    // fallbacks to restore + replay, by reason (arm or rebuild): unsupported model / memory
-    SRV_HT_N_TAPE_FB_ALLOC,    //   the tape could not be allocated
-    SRV_HT_N_TAPE_FB_LONG,     //   draft longer than the tape
-    SRV_HT_N_TAPE_FB_ROWS,     //   rows missing / out of order / not armed
-    SRV_HT_N_TAPE_FB_CELL,     //   state cell not rebuildable in place
-    SRV_HT_N_TAPE_FB_GRAPH,    //   rebuild graph failed
-    SRV_HT_N_TAPE_CHECK,       // mode 2: rejections checked
-    SRV_HT_N_TAPE_CHECK_BAD,   // mode 2: rebuild over all rows not bitwise equal to the verify graph's final state
-    SRV_HT_N_TAPE_CHECK_TOKDIFF, // mode 2: tape and replay next-token argmax differ
-    SRV_HT_N_DEVCKPT,          // LLAMA_SRV_SPEC_TAPE_DEVCKPT: checkpoints kept on the cards (no host copy)
-    SRV_HT_N_DEVCKPT_FB,       //   refused (allocation, cell): the host checkpoint was taken
-    SRV_HT_N_DEVCKPT_RESTORE,  //   device checkpoint copied back after a failed rebuild (then restore + replay)
-    SRV_HT_N_DEVCKPT_CHECK_BAD, // mode 2: device restore not bitwise equal to the host checkpoint load
-    SRV_HT_N_FAST_ROWS,        // LLAMA_SRV_SPEC_GREEDY_FAST: verify rows decided by the raw-logit argmax
-    SRV_HT_N_SLOW_ROWS,        //   rows that went through the sampler chain (tie at the top, NaN, chain not greedy)
-    SRV_HT_N_IDS_ROWS,         // LLAMA_SRV_SPEC_IDS_ONLY=1: fast rows decided by the device argmax code (no logits read)
-    SRV_HT_N_IDS_CHECK,        //   =2: rows whose device code was compared with the token taken
-    SRV_HT_N_IDS_TOKDIFF,      //   =2: rows where they differ
-    SRV_HT_N_STG_QUEUED,       // LLAMA_SRV_STAGGER: verify steps queued as a slot's own decode (own lane)
-    SRV_HT_STG_WAIT,           //   time waiting for a staggered step's result (llama_synchronize on its lane)
-    SRV_HT_N_STG_SHARED,       //   loop iterations on the shared batch while the switch is on (fallback), by reason:
-    SRV_HT_N_STG_FB_PROMPT,    //     a slot reads a prompt / is not generating
-    SRV_HT_N_STG_FB_KIND,      //     a slot of another kind (child / parent task, audio, embedding input)
-    SRV_HT_N_STG_FB_ONE,       //     fewer generating slots than LLAMA_SRV_STAGGER_MIN
-    SRV_HT_N_STG_FB_MTP,       //     a slot's next step needs the MTP drafter (its last draft was not an n-gram draft)
-    SRV_HT_N_STG_DRAIN,        //   in-flight steps collected before a shared-batch iteration
-    SRV_HT_N_STG_COUPLED,      //   whole-queue waits (a card's worker drained) while another slot's step was in flight
-    SRV_HT_STG_COUPLED_US,     //   time of the queue / collect calls in which those waits happened
-    SRV_HT_N_STG_DEPTH,        //   (r4) ready slots held back because LLAMA_SRV_STAGGER_DEPTH steps were in flight
-    SRV_HT_STG_DEC_BUSY_US,    //   (r4) decode-call time of steps queued while another step was in flight, of which
-    SRV_HT_STG_DEC_OWN_US,     //     backend waits by cause: own-lane synchronize
-    SRV_HT_STG_DEC_EVSEQ_US,   //     event = worker queue position
-    SRV_HT_STG_DEC_EVQ_US,     //     event = device queue barrier
-    SRV_HT_STG_DEC_QUEUE_US,   //     whole device queue (synchronize fallback / direct barrier)
-    SRV_HT_STG_DEC_DRAIN_US,   //     drain of a card's worker
-    SRV_HT_STG_DEC_FREE_US,    //     buffer free (drain + device wait)
-    SRV_HT_STG_DEC_ALONE_US,   //   (r5) decode-call time of staggered steps queued with NO other step in flight
-    SRV_HT_STG_SH_DEC_US,      //   (r5) decode-call time on the shared path while the switch is on, of which
-    SRV_HT_STG_SH_DEC_OWN_US,  //     own-lane synchronize inside the call (a host wait in the middle of the graph,
-                               //     e.g. a CPU split that needs a GPU result: sched "sync site 11")
-    SRV_HT_N_STG_MTP_STEPS,    // (stagger-chain) staggered steps whose draft was a chained MTP draft
-    SRV_HT_N_STG_MTP_EARLY,    //   of them: the chain ended early (no row / tie / failed), the step loop finished it
-    SRV_HT_N_STG_MTP_UNCHAINED,//   staggered steps of an MTP slot whose MTP draft did not chain (cap < 2, refused)
-    SRV_HT_STG_MTP_WAIT_BUSY_US,//  chain read-back wait (llama_get_mtp_chain_fed) while another slot's step was in flight
-    SRV_HT_STG_MTP_WAIT_ALONE_US,// chain read-back wait with no other step in flight
-    SRV_HT_N_STG_FB_MTP_EARLY, //   shared iterations: an MTP slot held back by its recent chain early ends (in "mtp")
-    SRV_HT_N_STG_FB_MTP_FEW,   //   shared iterations: chained MTP slots, fewer generating slots than LLAMA_SRV_STAGGER_MTP_MIN
-    SRV_HT_N_STG_FB_MTP_MIXED, //   shared iterations: chained MTP slot next to an n-gram slot (LLAMA_SRV_STAGGER_MTP_MIXED=0)
-    // LLAMA_SRV_STAGGER2 (stagger2): what a staggered step costs the server thread, and the two new fallbacks
-    SRV_HT_N_STG2_ROWS,        // rows (tokens) of the lane decodes queued by stg_queue
-    SRV_HT_N_STG2_INFL1,       // lane decodes queued with 1 / 2 / 3 or more steps in flight (this one included)
-    SRV_HT_N_STG2_INFL2,
-    SRV_HT_N_STG2_INFL3,
-    SRV_HT_STG2_PRE_US,        // pre_decode inside stg_queue (draft incl. the chain read-back wait, checkpoint, batch)
-    SRV_HT_N_STG2_CKPT,        // host checkpoints taken inside staggered steps (each drains the cards: B70-C29)
-    SRV_HT_STG2_CKPT_US,       //   their time
-    SRV_HT_STG2_WAIT_BUSY_US,  // collect waits (lane synchronize) while another slot's step was in flight
-    SRV_HT_N_STG2_FB_CKPT,     // shared iterations: a generating slot's last step needed a host checkpoint
-    SRV_HT_N_STG2_FB_MAXGEN,   // shared iterations: more generating slots than LLAMA_SRV_STAGGER2_MAX_GEN
-    SRV_HT_N_TAPE_SPLIT,       // tape rebuilds over more ubatches than one graph holds, run in several parts (B70-C43)
-    SRV_HT_N_TAPE_PARTS,       //   graph parts of all rebuilds
-    SRV_HT_N_TAPE_SEGS,        //   verify ubatches (segments) of all rebuilds
-    SRV_HT_N_STG_HOST_STEPS,   // LLAMA_SRV_STG_HOST_LOGITS: staggered steps queued with their logits copied to the host
-    SRV_HT_N_STG_HOST_ROWS,    //   their rows (tokens)
-    SRV_HT_N_STG_PROB_STEPS,   // LLAMA_SRV_STAGGER_PROB: staggered steps of a sampled slot (step-by-step probabilistic draft)
-    SRV_HT_N_STG_PROB_DRAFT,   //   draft tokens of those steps (one draft-context decode + one host draw each)
-    SRV_HT_STG_PROB_PRE_BUSY_US, // pre_decode (draft) time of those steps while another slot's step was in flight
-    SRV_HT_STG_PROB_PRE_ALONE_US,//   and with no other step in flight
-    SRV_HT_N_STG_FB_PROB,      // shared iterations: a sampled slot without LLAMA_SRV_STAGGER_PROB (counted in "mtp")
-    SRV_HT_N_STG_PROB_REPLAY,  // LLAMA_SRV_STAGGER_PROB: staggered replay steps of a sampled slot (after a checkpoint restore)
-    SRV_HT_COUNT,
-};
-
-static int64_t g_srv_ht[SRV_HT_COUNT] = {};
-
-// count a tape fallback by its llama_spec_tape_* return code
-static void srv_ht_tape_fallback(int32_t rc);
-
-static bool srv_ht_on() {
-    static const bool on = [] { const char * e = getenv("LLAMA_HOST_TIMING"); return e != nullptr && atoi(e) != 0; }();
-    return on;
-}
-
-// gen-overlap r2: whole-queue waits counted by the backends (SYCL: drains of a card's worker from a host thread)
-static uint64_t srv_whole_waits() {
-    static const std::vector<uint64_t (*)()> fns = [] {
-        std::vector<uint64_t (*)()> v;
-        for (size_t i = 0; i < ggml_backend_reg_count(); ++i) {
-            auto * fn = (uint64_t (*)()) ggml_backend_reg_get_proc_address(ggml_backend_reg_get(i), "ggml_backend_get_whole_wait_count");
-            if (fn) {
-                v.push_back(fn);
-            }
-        }
-        return v;
-    }();
-    uint64_t n = 0;
-    for (auto * fn : fns) {
-        n += fn();
-    }
-    return n;
-}
-
-// gen-overlap r4: backend host waits by cause (SYCL: own sync, event seq, event queue, queue, drain, free), microseconds
-static void srv_host_waits(uint64_t us[6]) {
-    static const std::vector<void (*)(uint64_t *, uint64_t *, int)> fns = [] {
-        std::vector<void (*)(uint64_t *, uint64_t *, int)> v;
-        for (size_t i = 0; i < ggml_backend_reg_count(); ++i) {
-            auto * fn = (void (*)(uint64_t *, uint64_t *, int)) ggml_backend_reg_get_proc_address(ggml_backend_reg_get(i), "ggml_backend_get_host_waits");
-            if (fn) {
-                v.push_back(fn);
-            }
-        }
-        return v;
-    }();
-    for (int i = 0; i < 6; ++i) {
-        us[i] = 0;
-    }
-    for (auto * fn : fns) {
-        uint64_t u[6] = {}, n[6] = {};
-        fn(u, n, 6);
-        for (int i = 0; i < 6; ++i) {
-            us[i] += u[i];
-        }
-    }
-}
-
-static void srv_ht_add(srv_ht_field f, int64_t v) {
-    if (srv_ht_on()) {
-        g_srv_ht[f] += v;
-    }
-}
-
-struct srv_ht_scope {
-    int     f;
-    int64_t t0;
-    explicit srv_ht_scope(srv_ht_field fld) : f(srv_ht_on() ? (int) fld : -1), t0(f >= 0 ? ggml_time_us() : 0) {}
-    ~srv_ht_scope() { if (f >= 0) { g_srv_ht[f] += ggml_time_us() - t0; } }
-};
-
-// llama_spec_tape_rebuild, with its part / segment counts added to the host-timing counters
-static int32_t srv_spec_tape_rebuild(llama_context * ctx, llama_seq_id seq_id, int32_t n_keep, bool keep_armed) {
-    int64_t a[5] = {};
-    int64_t b[5] = {};
-    llama_spec_tape_stats(ctx, a);
-    const int32_t rc = llama_spec_tape_rebuild(ctx, seq_id, n_keep, keep_armed);
-    llama_spec_tape_stats(ctx, b);
-    srv_ht_add(SRV_HT_N_TAPE_SPLIT, b[3] - a[3]);
-    srv_ht_add(SRV_HT_N_TAPE_PARTS, b[1] - a[1]);
-    srv_ht_add(SRV_HT_N_TAPE_SEGS,  b[2] - a[2]);
-    return rc;
-}
-
-static void srv_ht_tape_fallback(int32_t rc) {
-    switch (rc) {
-        case -1: srv_ht_add(SRV_HT_N_TAPE_FB_UNSUP, 1); break;
-        case -2: srv_ht_add(SRV_HT_N_TAPE_FB_ALLOC, 1); break;
-        case -3: srv_ht_add(SRV_HT_N_TAPE_FB_LONG,  1); break;
-        case -4:
-        case -5: srv_ht_add(SRV_HT_N_TAPE_FB_ROWS,  1); break;
-        case -6: srv_ht_add(SRV_HT_N_TAPE_FB_CELL,  1); break;
-        default: srv_ht_add(SRV_HT_N_TAPE_FB_GRAPH, 1); break;
-    }
-}
-
 // LLAMA_SRV_STAGGER=1 (gen-overlap r2, 20 Nov 2026; off by default): while every busy slot is generating, each slot's
 // step (draft, verify decode, accept, tape) runs as its own decode on its own lane of the target context (llama_set_lane:
 // own output buffers and h_nextn rows, shared cache and compute buffers), and the server keeps one step per slot in
@@ -277,8 +88,7 @@ static int srv_stagger_depth();
 //   (1) steps in flight default to one per generating slot (LLAMA_SRV_STAGGER_DEPTH still overrides);
 //   (2) while any generating slot's last step needed a host checkpoint, the iteration runs on the shared batch;
 //   (3) LLAMA_SRV_STAGGER2_MAX_GEN=N (default 0 = no limit): more than N generating slots -> shared batch (the
-//       "stagger at <= 2, share at 3" policy);
-//   (4) a host-timing line "stagger2" with rows per lane decode, steps in flight, waits by cause.
+//       "stagger at <= 2, share at 3" policy).
 // Unset: every branch below is skipped and the depth default stays 2.
 static bool srv_stagger2() {
     static const bool on = [] { const char * e = getenv("LLAMA_SRV_STAGGER2"); return e != nullptr && atoi(e) != 0; }();
@@ -789,12 +599,6 @@ struct server_slot {
         llama_token          argmax = LLAMA_TOKEN_NULL;
     } spec_tape_chk;
 
-    // LLAMA_HOST_TIMING=1: counters at the start of the generation phase (server loop, library)
-    bool    ht_started = false;
-    int64_t ht_srv0[SRV_HT_COUNT] = {};
-    int64_t ht_lib0[LLAMA_HOST_TIMING_COUNT] = {};
-    int64_t ht_dft0[LLAMA_HOST_TIMING_COUNT] = {}; // the draft context's library counters (gen-overlap r2)
-
     // LLAMA_SAMPLE_PREFILTER=1: sampler row counters at the start of the generation phase (process-wide, so rows of
     // other slots generating at the same time are included)
     int64_t pf0[COMMON_SAMPLER_PF_COUNT] = {};
@@ -830,139 +634,6 @@ struct server_slot {
                 d(COMMON_SAMPLER_PF_OFF_FORCING), d(COMMON_SAMPLER_PF_FALLBACK), d(COMMON_SAMPLER_PF_OTHER),
                 d(COMMON_SAMPLER_PF_RESAMPLE_AFTER_PF), d(COMMON_SAMPLER_PF_RESAMPLE_OTHER),
                 d(COMMON_SAMPLER_PF_DONE_DEV), d(COMMON_SAMPLER_PF_DEV_FALLBACK));
-    }
-
-    void ht_begin() {
-        if (!srv_ht_on()) {
-            return;
-        }
-        std::copy(std::begin(g_srv_ht), std::end(g_srv_ht), std::begin(ht_srv0));
-        if (!llama_host_timing_get(ctx_tgt, ht_lib0, LLAMA_HOST_TIMING_COUNT)) {
-            std::fill(std::begin(ht_lib0), std::end(ht_lib0), 0);
-        }
-        if (ctx_dft == nullptr || !llama_host_timing_get(ctx_dft, ht_dft0, LLAMA_HOST_TIMING_COUNT)) {
-            std::fill(std::begin(ht_dft0), std::end(ht_dft0), 0);
-        }
-        ht_started = true;
-    }
-
-    void ht_print() const {
-        if (!srv_ht_on() || !ht_started) {
-            return;
-        }
-        int64_t lib[LLAMA_HOST_TIMING_COUNT] = {};
-        if (!llama_host_timing_get(ctx_tgt, lib, LLAMA_HOST_TIMING_COUNT)) {
-            return;
-        }
-        const auto s = [&](srv_ht_field f) { return (double) (g_srv_ht[f] - ht_srv0[f]); };
-        const auto l = [&](llama_host_timing_field f) { return (double) (lib[f] - ht_lib0[f]); };
-        const double ms = 1e-3;
-        const double mib = 1.0/(1024.0*1024.0);
-
-        SLT_INF(*this, "host-timing srv (ms): gen %.1f | draft %.1f, ckpt-save %.1f (%.0f x %.1f MiB), decode-call %.1f, sync %.1f, "
-                "spec-process %.1f, sample %.1f, restore %.1f (%.0f x %.1f MiB), seq_rm %.1f, spec-accept %.1f | "
-                "verify steps %.0f, restores %.0f (rejected %.0f, within n_rs_seq %.0f, avoided %.0f), replay tokens %.0f | "
-                "tape %.1f ms: armed %.0f, rebuilt %.0f, fallbacks unsup %.0f alloc %.0f long %.0f rows %.0f cell %.0f graph %.0f, "
-                "checks %.0f (not bitwise %.0f, token differs %.0f) | device checkpoints %.0f (refused %.0f, restored %.0f, "
-                "check not bitwise %.0f) | greedy rows fast %.0f, slow %.0f | "
-                "ids rows %.0f, checked %.0f (token differs %.0f) | stagger: own steps %.0f, wait %.1f ms, "
-                "shared iterations %.0f (prompt %.0f, kind %.0f, one slot %.0f, mtp %.0f), drained %.0f, "
-                "whole-queue waits with another step in flight %.0f (in calls of %.1f ms), held back by depth %.0f | "
-                "decode-call with another step in flight %.1f ms: own-sync %.1f, event-seq %.1f, event-queue %.1f, queue %.1f, "
-                "drain %.1f, free %.1f | decode-call alone %.1f ms | shared-path decode-call %.1f ms (own-sync %.1f) | "
-                "tape rebuild parts: split %.0f, parts %.0f, segments %.0f\n",
-                stats.t_gen_ms(),
-                s(SRV_HT_DRAFT)*ms, s(SRV_HT_CKPT_SAVE)*ms,
-                s(SRV_HT_N_CKPT_SAVE), s(SRV_HT_N_CKPT_SAVE) > 0 ? s(SRV_HT_CKPT_SAVE_BYTES)*mib/s(SRV_HT_N_CKPT_SAVE) : 0.0,
-                s(SRV_HT_DECODE)*ms, s(SRV_HT_SYNC)*ms, s(SRV_HT_SPEC_PROCESS)*ms, s(SRV_HT_SAMPLE)*ms,
-                s(SRV_HT_RESTORE)*ms, s(SRV_HT_N_RESTORE), s(SRV_HT_N_RESTORE) > 0 ? s(SRV_HT_RESTORE_BYTES)*mib/s(SRV_HT_N_RESTORE) : 0.0,
-                s(SRV_HT_SEQ_RM)*ms, s(SRV_HT_SPEC_ACCEPT)*ms,
-                s(SRV_HT_N_VERIFY), s(SRV_HT_N_RESTORE), s(SRV_HT_N_ROLLBACK), s(SRV_HT_N_RESTORE_RS), s(SRV_HT_N_RS_TAIL),
-                s(SRV_HT_N_REPLAY_TOK),
-                s(SRV_HT_TAPE)*ms, s(SRV_HT_N_TAPE_ARMED), s(SRV_HT_N_TAPE),
-                s(SRV_HT_N_TAPE_FB_UNSUP), s(SRV_HT_N_TAPE_FB_ALLOC), s(SRV_HT_N_TAPE_FB_LONG), s(SRV_HT_N_TAPE_FB_ROWS),
-                s(SRV_HT_N_TAPE_FB_CELL), s(SRV_HT_N_TAPE_FB_GRAPH),
-                s(SRV_HT_N_TAPE_CHECK), s(SRV_HT_N_TAPE_CHECK_BAD), s(SRV_HT_N_TAPE_CHECK_TOKDIFF),
-                s(SRV_HT_N_DEVCKPT), s(SRV_HT_N_DEVCKPT_FB), s(SRV_HT_N_DEVCKPT_RESTORE), s(SRV_HT_N_DEVCKPT_CHECK_BAD),
-                s(SRV_HT_N_FAST_ROWS), s(SRV_HT_N_SLOW_ROWS),
-                s(SRV_HT_N_IDS_ROWS), s(SRV_HT_N_IDS_CHECK), s(SRV_HT_N_IDS_TOKDIFF),
-                s(SRV_HT_N_STG_QUEUED), s(SRV_HT_STG_WAIT)*ms, s(SRV_HT_N_STG_SHARED), s(SRV_HT_N_STG_FB_PROMPT),
-                s(SRV_HT_N_STG_FB_KIND), s(SRV_HT_N_STG_FB_ONE), s(SRV_HT_N_STG_FB_MTP), s(SRV_HT_N_STG_DRAIN),
-                s(SRV_HT_N_STG_COUPLED), s(SRV_HT_STG_COUPLED_US)*ms, s(SRV_HT_N_STG_DEPTH),
-                s(SRV_HT_STG_DEC_BUSY_US)*ms, s(SRV_HT_STG_DEC_OWN_US)*ms, s(SRV_HT_STG_DEC_EVSEQ_US)*ms,
-                s(SRV_HT_STG_DEC_EVQ_US)*ms, s(SRV_HT_STG_DEC_QUEUE_US)*ms, s(SRV_HT_STG_DEC_DRAIN_US)*ms,
-                s(SRV_HT_STG_DEC_FREE_US)*ms, s(SRV_HT_STG_DEC_ALONE_US)*ms, s(SRV_HT_STG_SH_DEC_US)*ms,
-                s(SRV_HT_STG_SH_DEC_OWN_US)*ms,
-                s(SRV_HT_N_TAPE_SPLIT), s(SRV_HT_N_TAPE_PARTS), s(SRV_HT_N_TAPE_SEGS));
-        if (srv_stagger_mtp()) {
-            // stagger-chain (LLAMA_SRV_STAGGER_MTP): the chained MTP drafts of staggered steps and the reasons MTP slots
-            // stayed on the shared batch (sub-counts of the stagger line's "mtp", plus two reasons of their own)
-            SLT_INF(*this, "host-timing stagger-mtp: chained steps %.0f (ended early %.0f), unchained MTP steps %.0f | "
-                    "chain read-back wait %.1f ms with another step in flight + %.1f ms alone | "
-                    "shared iterations: early ends %.0f, too few slots %.0f, next to n-gram slots %.0f\n",
-                    s(SRV_HT_N_STG_MTP_STEPS), s(SRV_HT_N_STG_MTP_EARLY), s(SRV_HT_N_STG_MTP_UNCHAINED),
-                    s(SRV_HT_STG_MTP_WAIT_BUSY_US)*ms, s(SRV_HT_STG_MTP_WAIT_ALONE_US)*ms,
-                    s(SRV_HT_N_STG_FB_MTP_EARLY), s(SRV_HT_N_STG_FB_MTP_FEW), s(SRV_HT_N_STG_FB_MTP_MIXED));
-        }
-        if (srv_stg_host_logits() > 0) {
-            // stagger-temp (LLAMA_SRV_STG_HOST_LOGITS): steps queued with the logits copied to the host with the decode
-            SLT_INF(*this, "host-timing stagger-host-logits: steps %.0f, rows %.0f (library: rows copied %.0f) | "
-                    "ids rows fetched later %.0f (%.1f ms)\n",
-                    s(SRV_HT_N_STG_HOST_STEPS), s(SRV_HT_N_STG_HOST_ROWS), l(LLAMA_HOST_TIMING_N_HOST_ROWS),
-                    l(LLAMA_HOST_TIMING_N_IDS_FETCH), l(LLAMA_HOST_TIMING_IDS_FETCH)*ms);
-        }
-        if (srv_stagger_prob()) {
-            // prose-combo (LLAMA_SRV_STAGGER_PROB): staggered steps of sampled slots, their step-by-step draft
-            SLT_INF(*this, "host-timing stagger-prob: sampled steps %.0f (+ %.0f replays), draft tokens %.0f | draft (pre_decode "
-                    "without checkpoint) %.1f ms with another step in flight + %.1f ms alone | shared iterations for a sampled slot "
-                    "that could not be staggered %.0f\n",
-                    s(SRV_HT_N_STG_PROB_STEPS), s(SRV_HT_N_STG_PROB_REPLAY), s(SRV_HT_N_STG_PROB_DRAFT),
-                    s(SRV_HT_STG_PROB_PRE_BUSY_US)*ms, s(SRV_HT_STG_PROB_PRE_ALONE_US)*ms, s(SRV_HT_N_STG_FB_PROB));
-        }
-        if (srv_stagger2()) {
-            // LLAMA_SRV_STAGGER2 (B70-C29): per lane decode, where the server thread waits (server-wide counters)
-            const double nq = s(SRV_HT_N_STG_QUEUED);
-            SLT_INF(*this, "host-timing stagger2: lane decodes %.0f, rows %.0f (%.2f per lane decode) | in flight at queue "
-                    "1: %.0f, 2: %.0f, 3+: %.0f (depth %d) | per lane decode: pre_decode %.2f ms (chain read-back wait %.2f), "
-                    "collect wait %.2f ms (%.2f with another step in flight), decode-call %.2f ms | host checkpoints in "
-                    "staggered steps %.0f (%.1f ms) | shared iterations: host checkpoint %.0f, max-gen %.0f (limit %d)\n",
-                    nq, s(SRV_HT_N_STG2_ROWS), nq > 0 ? s(SRV_HT_N_STG2_ROWS)/nq : 0.0,
-                    s(SRV_HT_N_STG2_INFL1), s(SRV_HT_N_STG2_INFL2), s(SRV_HT_N_STG2_INFL3), srv_stagger_depth(),
-                    nq > 0 ? s(SRV_HT_STG2_PRE_US)*ms/nq : 0.0,
-                    nq > 0 ? (s(SRV_HT_STG_MTP_WAIT_BUSY_US) + s(SRV_HT_STG_MTP_WAIT_ALONE_US))*ms/nq : 0.0,
-                    nq > 0 ? s(SRV_HT_STG_WAIT)*ms/nq : 0.0, nq > 0 ? s(SRV_HT_STG2_WAIT_BUSY_US)*ms/nq : 0.0,
-                    nq > 0 ? (s(SRV_HT_STG_DEC_BUSY_US) + s(SRV_HT_STG_DEC_ALONE_US))*ms/nq : 0.0,
-                    s(SRV_HT_N_STG2_CKPT), s(SRV_HT_STG2_CKPT_US)*ms,
-                    s(SRV_HT_N_STG2_FB_CKPT), s(SRV_HT_N_STG2_FB_MAXGEN), srv_stagger2_max_gen());
-        }
-        if (ctx_dft != nullptr) {
-            int64_t dl[LLAMA_HOST_TIMING_COUNT] = {};
-            if (llama_host_timing_get(ctx_dft, dl, LLAMA_HOST_TIMING_COUNT)) {
-                const auto d = [&](llama_host_timing_field f) { return (double) (dl[f] - ht_dft0[f]); };
-                SLT_INF(*this, "host-timing dft (ms): decode %.1f (build %.1f in %.0f of %.0f ubatches, compute %.1f, output %.1f), "
-                        "sync outside decode %.1f | decodes %.0f, tokens %.0f (draft context: catch-up + drafts, server-wide)\n",
-                        d(LLAMA_HOST_TIMING_DECODE)*ms, d(LLAMA_HOST_TIMING_BUILD)*ms, d(LLAMA_HOST_TIMING_N_BUILD),
-                        d(LLAMA_HOST_TIMING_N_UBATCH), d(LLAMA_HOST_TIMING_COMPUTE)*ms, d(LLAMA_HOST_TIMING_OUTPUT)*ms,
-                        d(LLAMA_HOST_TIMING_SYNC)*ms, d(LLAMA_HOST_TIMING_N_DECODE), d(LLAMA_HOST_TIMING_N_TOKENS));
-            }
-        }
-        SLT_INF(*this, "host-timing lib (ms): decode %.1f = prep %.1f + build %.1f (%.0f of %.0f ubatches) + inputs %.1f + compute %.1f "
-                "+ output %.1f (+ rest); sync outside decode %.1f | decodes %.0f, tokens %.0f, outputs %.0f "
-                "(server-wide: while other slots generate, their work is included)\n",
-                l(LLAMA_HOST_TIMING_DECODE)*ms, l(LLAMA_HOST_TIMING_PREP)*ms, l(LLAMA_HOST_TIMING_BUILD)*ms,
-                l(LLAMA_HOST_TIMING_N_BUILD), l(LLAMA_HOST_TIMING_N_UBATCH),
-                l(LLAMA_HOST_TIMING_INPUTS)*ms, l(LLAMA_HOST_TIMING_COMPUTE)*ms, l(LLAMA_HOST_TIMING_OUTPUT)*ms,
-                l(LLAMA_HOST_TIMING_SYNC)*ms,
-                l(LLAMA_HOST_TIMING_N_DECODE), l(LLAMA_HOST_TIMING_N_TOKENS), l(LLAMA_HOST_TIMING_N_OUTPUTS));
-        SLT_INF(*this, "host-timing logits: read back %.1f MiB (%.1f MiB per verify step), rows used %.0f of %.0f | "
-                "sync split at the read-back marker: compute %.1f ms + copy tail %.1f ms | "
-                "ids: rows kept on the card %.0f, fetched later %.0f (%.1f ms), self-check rows %.0f (code differs %.0f)\n",
-                l(LLAMA_HOST_TIMING_LOGITS_BYTES)*mib,
-                s(SRV_HT_N_VERIFY) > 0 ? l(LLAMA_HOST_TIMING_LOGITS_BYTES)*mib/s(SRV_HT_N_VERIFY) : 0.0,
-                l(LLAMA_HOST_TIMING_N_ROWS_USED), l(LLAMA_HOST_TIMING_N_OUTPUTS),
-                l(LLAMA_HOST_TIMING_SYNC_COMPUTE)*ms, l(LLAMA_HOST_TIMING_SYNC_COPY)*ms,
-                l(LLAMA_HOST_TIMING_N_IDS_ROWS), l(LLAMA_HOST_TIMING_N_IDS_FETCH), l(LLAMA_HOST_TIMING_IDS_FETCH)*ms,
-                l(LLAMA_HOST_TIMING_N_IDS_CHECK), l(LLAMA_HOST_TIMING_N_IDS_CHECK_BAD));
     }
 
     // TODO: move members that belong to the task (such as `generated`, `has_new_line`) to task_results_state
@@ -1603,7 +1274,6 @@ struct server_slot {
 
         common_speculative_print_stats(spec);
 
-        ht_print();
         pf_print();
         eq_print();
     }
@@ -4662,9 +4332,6 @@ private:
                 stg_step();
                 return;
             }
-            if (!stg_order.empty()) {
-                srv_ht_add(SRV_HT_N_STG_DRAIN, (int64_t) stg_order.size());
-            }
             stg_drain();
         }
 
@@ -4855,7 +4522,6 @@ private:
         bool other = false;
         bool kind  = false;
         bool mtp   = false; // r3: a slot whose next step needs the MTP drafter (stagger-chain: and cannot chain it)
-        bool mtp_early = false; // stagger-chain: of those, a slot held back by its recent chain early ends
         bool ngram = false;     // stagger-chain: a slot whose last draft was an n-gram draft
         int  n_mtp_chain = 0;   // stagger-chain: MTP slots staggered through the chained draft
         bool host_ckpt = false; // LLAMA_SRV_STAGGER2: a generating slot's last step took a host checkpoint
@@ -4893,9 +4559,6 @@ private:
                         n_mtp_chain++;
                     } else {
                         mtp = true;
-                        if (stg_mtp_ok) {
-                            srv_ht_add(SRV_HT_N_STG_FB_PROB, 1);
-                        }
                     }
                 } else if (stg_mtp_ok && (!slot.use_spec_rejection() || srv_stagger_mtp_temp()) &&
                            common_speculative_mtp_chain_ready(spec.get(), slot.id, 0)) {
@@ -4909,7 +4572,6 @@ private:
                         // the share decays while it waits there, so the slot is tried again
                         slot.stg_chain_early *= 0.95;
                         mtp       = true;
-                        mtp_early = true;
                     } else {
                         n_mtp_chain++;
                     }
@@ -4936,19 +4598,6 @@ private:
         if (!other && !kind && !mtp && !mtp_few && !mtp_mixed && !s2_maxgen && !s2_ckpt && n_gen >= srv_stagger_min()) {
             return true;
         }
-        if (n_gen + (other ? 1 : 0) + (kind ? 1 : 0) >= 2) {
-            // only iterations where staggering could have run count as fallbacks
-            srv_ht_add(SRV_HT_N_STG_SHARED, 1);
-            const srv_ht_field why = other ? SRV_HT_N_STG_FB_PROMPT : kind ? SRV_HT_N_STG_FB_KIND :
-                                     n_gen < srv_stagger_min() ? SRV_HT_N_STG_FB_ONE :
-                                     mtp ? SRV_HT_N_STG_FB_MTP : mtp_few ? SRV_HT_N_STG_FB_MTP_FEW :
-                                     mtp_mixed ? SRV_HT_N_STG_FB_MTP_MIXED :
-                                     s2_maxgen ? SRV_HT_N_STG2_FB_MAXGEN : SRV_HT_N_STG2_FB_CKPT;
-            srv_ht_add(why, 1);
-            if (why == SRV_HT_N_STG_FB_MTP && mtp_early) {
-                srv_ht_add(SRV_HT_N_STG_FB_MTP_EARLY, 1);
-            }
-        }
         return false;
     }
 
@@ -4965,7 +4614,6 @@ private:
         const int depth = srv_stagger_depth();
         for (auto * slot : ready) {
             if (depth > 0 && (int) stg_order.size() >= depth) {
-                srv_ht_add(SRV_HT_N_STG_DEPTH, 1);
                 continue;
             }
             if (slot->state == SLOT_STATE_GENERATING && !slot->stg_inflight) {
@@ -4978,51 +4626,15 @@ private:
     }
 
     // build this slot's step with the normal code (pre_decode restricted to the slot) and queue it on its lane
-    // whole-queue waits during a queue / collect call while another slot's step is in flight (host-timing line)
-    struct stg_couple_probe {
-        bool     on;
-        uint64_t n0;
-        int64_t  t0;
-        explicit stg_couple_probe(bool other_in_flight) :
-            on(srv_ht_on() && other_in_flight), n0(on ? srv_whole_waits() : 0), t0(on ? ggml_time_us() : 0) {}
-        ~stg_couple_probe() {
-            if (on) {
-                const uint64_t n = srv_whole_waits() - n0;
-                if (n > 0) {
-                    srv_ht_add(SRV_HT_N_STG_COUPLED, (int64_t) n);
-                    srv_ht_add(SRV_HT_STG_COUPLED_US, ggml_time_us() - t0);
-                }
-            }
-        }
-    };
-    bool stg_other_in_flight(const server_slot & slot) const {
-        for (int id : stg_order) {
-            if (id != slot.id) {
-                return true;
-            }
-        }
-        return false;
-    }
-
     void stg_queue(server_slot & slot) {
-        stg_couple_probe probe(stg_other_in_flight(slot));
         llama_set_lane(ctx_tgt, slot.id);
 
         // stagger-chain: the slot's chain counters before its draft (made inside pre_decode)
         common_speculative_chain_stats cs0;
         const bool cs_on      = stg_mtp_ok && common_speculative_mtp_chain_stats(spec.get(), slot.id, &cs0);
-        const bool other_busy = stg_other_in_flight(slot);
-        // LLAMA_SRV_STAGGER_PROB: a sampled slot's step (its draft time is counted on its own host-timing line)
-        const bool    prob_step = stg_prob_ok && slot.use_spec_rejection();
-        const int64_t prob_t0   = prob_step && srv_ht_on() ? ggml_time_us() : 0;
-        const int64_t prob_ck0  = g_srv_ht[SRV_HT_CKPT_SAVE]; // checkpoint time inside pre_decode, taken out of the draft time
 
         stg_allow.assign(slots.size(), false);
         stg_allow[slot.id] = true;
-        // LLAMA_SRV_STAGGER2: pre_decode time and the host checkpoints taken inside it (counters only)
-        const int64_t s2_ck_n0 = g_srv_ht[SRV_HT_N_CKPT_SAVE];
-        const int64_t s2_ck_t0 = g_srv_ht[SRV_HT_CKPT_SAVE];
-        const int64_t s2_t0    = srv_ht_on() && srv_stagger2() ? ggml_time_us() : 0;
         try {
             scoped_timer t(t_pre_decode, n_pre_decode);
             pre_decode();
@@ -5033,41 +4645,14 @@ private:
             return;
         }
         stg_allow.clear();
-        if (s2_t0 != 0) {
-            srv_ht_add(SRV_HT_STG2_PRE_US, ggml_time_us() - s2_t0);
-            srv_ht_add(SRV_HT_N_STG2_CKPT, g_srv_ht[SRV_HT_N_CKPT_SAVE] - s2_ck_n0);
-            srv_ht_add(SRV_HT_STG2_CKPT_US, g_srv_ht[SRV_HT_CKPT_SAVE] - s2_ck_t0);
-        }
 
         common_speculative_chain_stats cs1;
         if (cs_on && common_speculative_mtp_chain_stats(spec.get(), slot.id, &cs1)) {
             const uint64_t n_chain = cs1.n_chain - cs0.n_chain;
             const uint64_t n_early = cs1.n_early - cs0.n_early;
             if (n_chain > 0) {
-                srv_ht_add(SRV_HT_N_STG_MTP_STEPS, (int64_t) n_chain);
-                srv_ht_add(SRV_HT_N_STG_MTP_EARLY, (int64_t) n_early);
-                srv_ht_add(other_busy ? SRV_HT_STG_MTP_WAIT_BUSY_US : SRV_HT_STG_MTP_WAIT_ALONE_US, cs1.wait_us - cs0.wait_us);
                 if (slot.stg_chain_task == (slot.task ? slot.task->id : -1)) {
                     slot.stg_chain_early = 0.9*slot.stg_chain_early + (n_early > 0 ? 0.1 : 0.0);
-                }
-            } else if (slot.is_processing() && !slot.spec_draft.empty()) {
-                const common_speculative_type t = common_speculative_last_type(spec.get(), slot.id);
-                if (t != COMMON_SPECULATIVE_TYPE_NONE && !srv_spec_type_is_ngram(t)) {
-                    if (prob_step && slot.spec_is_replay) {
-                        // LLAMA_SRV_STAGGER_PROB: the replay after a checkpoint restore drafts nothing (its q is empty):
-                        // counted on its own, neither as a sampled draft nor as UNCHAINED
-                        srv_ht_add(SRV_HT_N_STG_PROB_REPLAY, 1);
-                    } else if (prob_step && !slot.spec_draft_q.empty()) {
-                        // LLAMA_SRV_STAGGER_PROB: a sampled draft (step by step by design), counted apart from UNCHAINED;
-                        // stg_chain_early is left alone, the early-end damping is for chains only. Draft time = pre_decode
-                        // time without the checkpoint taken in it
-                        srv_ht_add(SRV_HT_N_STG_PROB_STEPS, 1);
-                        srv_ht_add(SRV_HT_N_STG_PROB_DRAFT, (int64_t) slot.spec_draft.size());
-                        srv_ht_add(other_busy ? SRV_HT_STG_PROB_PRE_BUSY_US : SRV_HT_STG_PROB_PRE_ALONE_US,
-                                   ggml_time_us() - prob_t0 - (g_srv_ht[SRV_HT_CKPT_SAVE] - prob_ck0));
-                    } else {
-                        srv_ht_add(SRV_HT_N_STG_MTP_UNCHAINED, 1);
-                    }
                 }
             }
         }
@@ -5095,15 +4680,6 @@ private:
 
         int ret = 0;
         {
-            // r4: what the decode call waits for while another step is in flight
-            const bool busy = srv_ht_on() && probe.on;
-            uint64_t   w0[6] = {}, w1[6] = {};
-            const int64_t t0   = busy ? ggml_time_us() : 0;
-            const int64_t t_q0 = srv_ht_on() ? ggml_time_us() : 0;
-            if (busy) {
-                srv_host_waits(w0);
-            }
-            srv_ht_scope ht_decode(SRV_HT_DECODE);
             // LLAMA_SRV_STG_HOST_LOGITS: a step that will go through the sampler chain (not the greedy fast path) brings its
             // logits to the host with its own decode; the lane of this slot is the active one
             const bool host_logits = stg_host_rows > 0 && n_tokens <= stg_host_rows && slot.task && !slot.greedy_fast_on();
@@ -5113,20 +4689,6 @@ private:
             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
             if (host_logits) {
                 llama_set_logits_host(ctx_tgt, false);
-                srv_ht_add(SRV_HT_N_STG_HOST_STEPS, 1);
-                srv_ht_add(SRV_HT_N_STG_HOST_ROWS, n_tokens);
-            }
-            if (!busy && srv_ht_on()) {
-                srv_ht_add(SRV_HT_STG_DEC_ALONE_US, (int64_t) (ggml_time_us() - t_q0));
-            }
-            if (busy) {
-                srv_host_waits(w1);
-                srv_ht_add(SRV_HT_STG_DEC_BUSY_US, ggml_time_us() - t0);
-                const srv_ht_field f[6] = { SRV_HT_STG_DEC_OWN_US, SRV_HT_STG_DEC_EVSEQ_US, SRV_HT_STG_DEC_EVQ_US,
-                                            SRV_HT_STG_DEC_QUEUE_US, SRV_HT_STG_DEC_DRAIN_US, SRV_HT_STG_DEC_FREE_US };
-                for (int i = 0; i < 6; ++i) {
-                    srv_ht_add(f[i], (int64_t) (w1[i] - w0[i]));
-                }
             }
         }
         if (ret != 0) {
@@ -5142,12 +4704,6 @@ private:
         batch.clear();
         slot.stg_inflight = true;
         stg_order.push_back(slot.id);
-        srv_ht_add(SRV_HT_N_STG_QUEUED, 1);
-        if (srv_stagger2()) {
-            srv_ht_add(SRV_HT_N_STG2_ROWS, n_tokens);
-            const size_t n_fl = stg_order.size();
-            srv_ht_add(n_fl <= 1 ? SRV_HT_N_STG2_INFL1 : n_fl == 2 ? SRV_HT_N_STG2_INFL2 : SRV_HT_N_STG2_INFL3, 1);
-        }
     }
 
     // wait for this slot's step (its lane only, GGML_SYCL_SYNC_OWN), then the normal post-decode work for this slot
@@ -5155,7 +4711,6 @@ private:
         if (!slot.stg_inflight) {
             return;
         }
-        stg_couple_probe probe(stg_other_in_flight(slot));
         slot.stg_inflight = false;
         stg_order.erase(std::remove(stg_order.begin(), stg_order.end(), slot.id), stg_order.end());
         static int64_t stg_turn_next = 0;
@@ -5170,21 +4725,14 @@ private:
             has_output |= t.output;
         }
         {
-            srv_ht_scope ht_wait(SRV_HT_STG_WAIT);
-            srv_ht_scope ht_sync(SRV_HT_SYNC);
-            const int64_t s2_w0 = srv_stagger2() && probe.on ? ggml_time_us() : 0;
             if (has_output) {
                 llama_synchronize(ctx_tgt);
-            }
-            if (s2_w0 != 0) {
-                srv_ht_add(SRV_HT_STG2_WAIT_BUSY_US, ggml_time_us() - s2_w0);
             }
         }
         metrics_post_decode(0, n_tokens, has_output);
 
         bool ok = true;
         if (spec && slot.is_processing()) {
-            srv_ht_scope ht_spp(SRV_HT_SPEC_PROCESS);
             ok = common_speculative_process(spec.get(), batch.view);
         }
         if (!ok) {
@@ -5521,7 +5069,6 @@ private:
         // generate the actual drafts (if any)
         if (!drafting.empty()) {
             queue_tasks.yield_to_queue([&]() {
-                srv_ht_scope ht_draft(SRV_HT_DRAFT);
                 common_speculative_draft(spec.get());
             });
         }
@@ -5530,8 +5077,6 @@ private:
         iterate(drafting, [&](server_slot & slot) {
             auto & draft = slot.spec_draft;
             auto & ckpt  = slot.spec_ckpt;
-
-            srv_ht_scope ht_ckpt(SRV_HT_CKPT_SAVE);
 
             slot.stats.n_draft_tokens += draft.size();
             slot.spec_last_drafted = draft.size();
@@ -5585,10 +5130,7 @@ private:
                                 (int32_t) draft.size() + 1, srv_spec_tape_rows());
                         if (rc == 0) {
                             slot.spec_tape_armed = true;
-                            srv_ht_add(SRV_HT_N_TAPE_ARMED, 1);
                             srv_spec_tape_log_sizes(ctx_tgt);
-                        } else {
-                            srv_ht_tape_fallback(rc);
                         }
                     }
 
@@ -5598,18 +5140,13 @@ private:
                         const int32_t rc = llama_spec_tape_save(ctx_tgt, slot.id);
                         if (rc == 0) {
                             slot.spec_tape_devsaved = true;
-                            srv_ht_add(SRV_HT_N_DEVCKPT, 1);
                             srv_spec_tape_log_sizes(ctx_tgt);
-                        } else {
-                            srv_ht_add(SRV_HT_N_DEVCKPT_FB, 1);
                         }
                     }
 
                     // the host checkpoint: always, except with a device checkpoint in mode 1 (mode 2 keeps both to compare)
                     if (!slot.spec_tape_devsaved || srv_spec_tape_mode() == 2) {
                         ckpt.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
-                        srv_ht_add(SRV_HT_N_CKPT_SAVE, 1);
-                        srv_ht_add(SRV_HT_CKPT_SAVE_BYTES, (int64_t) ckpt.data_tgt.size());
                         slot.stg2_host_ckpt = true;
                     }
 
@@ -6482,23 +6019,9 @@ private:
         int ret = 0;
         queue_tasks.yield_to_queue([&]() {
             {
-                // r5: with LLAMA_SRV_STAGGER on, the shared path's decode-call time and its own-lane waits inside the call
-                const bool sh = stg_ok && srv_ht_on();
-                uint64_t   w0[6] = {}, w1[6] = {};
-                const int64_t t0 = sh ? ggml_time_us() : 0;
-                if (sh) {
-                    srv_host_waits(w0);
-                }
-                srv_ht_scope ht_decode(SRV_HT_DECODE);
                 ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
-                if (sh) {
-                    srv_host_waits(w1);
-                    srv_ht_add(SRV_HT_STG_SH_DEC_US, ggml_time_us() - t0);
-                    srv_ht_add(SRV_HT_STG_SH_DEC_OWN_US, (int64_t) (w1[0] - w0[0]));
-                }
             }
             if (ret == 0 && has_output) {
-                srv_ht_scope ht_sync(SRV_HT_SYNC);
                 llama_synchronize(ctx_tgt);
             }
         });
@@ -6571,7 +6094,6 @@ private:
                 common_speculative_set_prompt_remaining(spec.get(), slot.id, n_remaining);
             }
             queue_tasks.yield_to_queue([&]() {
-                srv_ht_scope ht_spp(SRV_HT_SPEC_PROCESS);
                 ok = common_speculative_process(spec.get(), batch.view);
             });
 
@@ -6672,7 +6194,6 @@ private:
 
                 // prompt evaluated for next-token prediction
                 slot.state = SLOT_STATE_GENERATING;
-                slot.ht_begin();
                 slot.pf_begin();
 
                 if (slot.can_speculate()) {
@@ -6691,7 +6212,6 @@ private:
 
             llama_token id;
             {
-                srv_ht_scope ht_sample(SRV_HT_SAMPLE);
                 scoped_timer timer(t_sampl, n_sampl);
                 id = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, tok_idx);
             }
@@ -6807,7 +6327,6 @@ private:
                         }
                     }
                     if (arg_replay != chk.argmax) {
-                        srv_ht_add(SRV_HT_N_TAPE_CHECK_TOKDIFF, 1);
                     }
                     SLT_INF(slot, "tape-check B (k = %u): tape vs replay: state %s (%zu floats differ, max |diff| %g), "
                             "next-token logits max |diff| %g, argmax tape %d replay %d%s\n",
@@ -6827,7 +6346,6 @@ private:
 
                 std::vector<llama_token> accepted;
                 {
-                srv_ht_scope ht_sample(SRV_HT_SAMPLE);
                 if (!synth_probs.empty()) {
                     // synthetic acceptance replaces verification entirely, so it comes first
                     accepted = server_sample_and_accept_synth(
@@ -6847,11 +6365,6 @@ private:
                         common_sampler_fast_stats st;
                         accepted = common_sampler_sample_and_accept_n_greedy_fast(slot.smpl.get(), slot.ctx_tgt, spec_i_batch,
                                 slot.spec_draft, slot.greedy_fast_mask, srv_spec_ids_mode(), st);
-                        srv_ht_add(SRV_HT_N_FAST_ROWS,   st.n_fast);
-                        srv_ht_add(SRV_HT_N_SLOW_ROWS,   st.n_slow);
-                        srv_ht_add(SRV_HT_N_IDS_ROWS,    st.n_ids);
-                        srv_ht_add(SRV_HT_N_IDS_CHECK,   st.n_ids_check);
-                        srv_ht_add(SRV_HT_N_IDS_TOKDIFF, st.n_ids_tokdiff);
                         if (st.n_ids_tokdiff > 0) {
                             SLT_WRN(slot, "device argmax self-check: %lld verify rows where the device token differs\n",
                                     (long long) st.n_ids_tokdiff);
@@ -6885,7 +6398,6 @@ private:
 
                     bool rolled_back = false;
                     if (rs_tail && rollback_in_rs && !slot.spec_is_replay) {
-                        srv_ht_scope ht_rm(SRV_HT_SEQ_RM);
                         const llama_pos p0 = slot.prompt.tokens.pos_next() - (llama_pos) n_rollback;
                         rolled_back = llama_memory_seq_rm(llama_get_memory(slot.ctx_tgt), slot.id, p0, -1);
                     }
@@ -6897,7 +6409,6 @@ private:
                     // accepted tokens and removes the cells of rows k+1..n. Mode 2 runs both paths and keeps the replay
                     bool tape_done = false;
                     if (!rolled_back && slot.spec_tape_armed && !slot.spec_is_replay) {
-                        srv_ht_scope ht_tape(SRV_HT_TAPE);
 
                         const int      mode   = srv_spec_tape_mode();
                         const uint32_t n_keep = (uint32_t) accepted.size();
@@ -6909,17 +6420,15 @@ private:
                             }
                             // with a device checkpoint the rebuild reads the old state from it; keep it armed until
                             // the rebuild is known to have worked (a failure restores from it below)
-                            const int32_t rc = srv_spec_tape_rebuild(slot.ctx_tgt, slot.id, (int32_t) n_keep, slot.spec_tape_devsaved);
+                            const int32_t rc = llama_spec_tape_rebuild(slot.ctx_tgt, slot.id, (int32_t) n_keep, slot.spec_tape_devsaved);
                             if (rc == 0) {
                                 rolled_back = true;
                                 tape_done   = true;
-                                srv_ht_add(SRV_HT_N_TAPE, 1);
                                 if (trace > 0) {
                                     SLT_INF(slot, "accepted %2zu/%2zu draft tokens (recurrent state rebuilt from the tape)\n", accepted.size() - 1, slot.spec_draft.size());
                                 }
                             } else {
                                 // the restore below loads the checkpoint again and replays, as without the tape
-                                srv_ht_tape_fallback(rc);
                                 if (slot.spec_tape_devsaved) {
                                     // the host checkpoint was not taken: copy the device checkpoint back into the cell,
                                     // then take the host checkpoint from it, so the restore path below has a valid one
@@ -6928,7 +6437,6 @@ private:
                                         GGML_ABORT("speculative tape: device checkpoint restore failed (%d) after a failed rebuild (%d), slot %d "
                                                    "(see the tape_follow_tail warning above for the cell state)", rr, rc, slot.id);
                                     }
-                                    srv_ht_add(SRV_HT_N_DEVCKPT_RESTORE, 1);
                                     slot.spec_ckpt.update_tgt(slot.ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
                                     slot.spec_tape_devsaved = false;
                                 }
@@ -6952,7 +6460,6 @@ private:
                                 const bool ok_host = llama_spec_tape_read_state(slot.ctx_tgt, slot.id, 0, s_host.data(), n_state) == n_state;
                                 const bool same = ok_dev && ok_host && memcmp(s_dev.data(), s_host.data(), n_state) == 0;
                                 if (!same) {
-                                    srv_ht_add(SRV_HT_N_DEVCKPT_CHECK_BAD, 1);
                                 }
                                 SLT_INF(slot, "tape-check C: device checkpoint restore vs host checkpoint load: %s (restore %d)\n",
                                         same ? "bitwise identical" : "DIFFERENT", (int) rr);
@@ -6961,7 +6468,7 @@ private:
                             if (have_verify) {
                                 // A: the rebuild over every row of the batch must give the verify graph's final state, bit for bit
                                 GGML_ASSERT(slot.spec_ckpt.load_tgt(slot.ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
-                                rc = srv_spec_tape_rebuild(slot.ctx_tgt, slot.id, (int32_t) n_draft + 1, true);
+                                rc = llama_spec_tape_rebuild(slot.ctx_tgt, slot.id, (int32_t) n_draft + 1, true);
                             }
                             if (rc == 0 && llama_spec_tape_read_state(slot.ctx_tgt, slot.id, 0, s_rebuilt.data(), n_state) == n_state) {
                                 size_t n_diff = 0;
@@ -6974,9 +6481,7 @@ private:
                                         d_max = std::max(d_max, (double) std::fabs(a[i] - b[i]));
                                     }
                                 }
-                                srv_ht_add(SRV_HT_N_TAPE_CHECK, 1);
                                 if (n_diff > 0) {
-                                    srv_ht_add(SRV_HT_N_TAPE_CHECK_BAD, 1);
                                 }
                                 SLT_INF(slot, "tape-check A: rebuild over all %zu rows vs the verify graph's state: %s (%zu of %zu floats differ, max |diff| %g)\n",
                                         n_draft + 1, n_diff == 0 ? "bitwise identical" : "DIFFERENT", n_diff, n_state/sizeof(float), d_max);
@@ -6984,7 +6489,7 @@ private:
                                 // B: the real rebuild after row k, then the tape path's next-token logits: the correction
                                 // token decoded alone on the rebuilt state and the attention cells of rows 0..k
                                 GGML_ASSERT(slot.spec_ckpt.load_tgt(slot.ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
-                                rc = srv_spec_tape_rebuild(slot.ctx_tgt, slot.id, (int32_t) n_keep, false);
+                                rc = llama_spec_tape_rebuild(slot.ctx_tgt, slot.id, (int32_t) n_keep, false);
                                 // the check decode replaces the context's logits: not while another slot of this batch
                                 // still has to read its own
                                 bool other_pending = false;
@@ -7018,7 +6523,6 @@ private:
                                 }
                             }
                             if (rc != 0) {
-                                srv_ht_tape_fallback(rc);
                             }
                             // the output follows the restore + replay path below (it loads the checkpoint again and
                             // removes every cell of the batch, the check token's included)
@@ -7027,7 +6531,6 @@ private:
 
                     if (rolled_back) {
                         if (!tape_done) {
-                            srv_ht_add(SRV_HT_N_RS_TAIL, 1);
                             if (trace > 0) {
                                 SLT_INF(slot, "accepted %2zu/%2zu draft tokens (rolled back with the recurrent snapshots)\n", accepted.size() - 1, slot.spec_draft.size());
                             }
@@ -7035,12 +6538,6 @@ private:
                         // the normal path below keeps the accepted tokens; its seq_rm removes the attention cells of the
                         // rejected rows (on the recurrent memory it is a no-op now: the state is already at row k)
                     } else {
-                        srv_ht_scope ht_restore(SRV_HT_RESTORE);
-                        srv_ht_add(SRV_HT_N_RESTORE, 1);
-                        srv_ht_add(SRV_HT_RESTORE_BYTES, (int64_t) slot.spec_ckpt.data_tgt.size());
-                        srv_ht_add(SRV_HT_N_REPLAY_TOK, (int64_t) accepted.size() + 1); // the sampled token + the accepted tokens
-                        srv_ht_add(SRV_HT_N_ROLLBACK, (int64_t) n_rollback);
-                        srv_ht_add(SRV_HT_N_RESTORE_RS, rollback_in_rs ? 1 : 0);
 
                         if (slot.spec_is_replay) {
                             // a replay that is rolled back again: the loop candidate, so it is always logged
@@ -7094,10 +6591,8 @@ private:
                         srv_spec_type_is_ngram(common_speculative_last_type(spec.get(), slot.id));
 
                 {
-                    srv_ht_scope ht_accept(SRV_HT_SPEC_ACCEPT);
                     common_speculative_accept(spec.get(), slot.id, accepted.size() - 1);
                 }
-                srv_ht_add(SRV_HT_N_VERIFY, 1);
 
                 slot.spec_draft = std::move(accepted);
             }
@@ -7150,7 +6645,6 @@ private:
             SLT_DBG(slot, "add accepted tokens: sampled=%d, ids.size=%zu, n_draft=%zu\n", slot.sampled, ids.size(), n_draft);
 
             {
-                srv_ht_scope ht_rm(SRV_HT_SEQ_RM);
                 llama_pos p_rm = slot.prompt.tokens.pos_next();
                 // LLAMA_RS_STRIDE: a partly rejected long draft. The recurrent state goes back to the rollback point at or
                 // before the last accepted token (a plane switch in the memory); the accepted tokens after that point stay
