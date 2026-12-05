@@ -605,6 +605,7 @@ struct common_params {
     bool verbose_prompt    = false; // print prompt tokens before generation
     bool display_prompt    = true;  // print prompt before generation
     bool no_kv_offload     = false; // disable KV offloading
+    bool kv_offload_sparse = false; // store sparse-attention main KV in zero-copy host-mapped memory
     bool warmup            = true;  // warmup run
     bool check_tensors     = false; // validate tensor data
     bool no_op_offload     = false; // globally disable offload host tensor operations to device
@@ -614,8 +615,9 @@ struct common_params {
 
     bool single_turn       = false; // single turn chat conversation
 
-    ggml_type cache_type_k = GGML_TYPE_F16; // KV cache data type for the K
-    ggml_type cache_type_v = GGML_TYPE_F16; // KV cache data type for the V
+    ggml_type cache_type_k   = GGML_TYPE_F16;   // KV cache data type for the K
+    ggml_type cache_type_v   = GGML_TYPE_F16;   // KV cache data type for the V
+    ggml_type cache_type_idx = GGML_TYPE_COUNT; // KV cache data type for sparse-attention indexer K (GGML_TYPE_COUNT = same as K)
 
     size_t moe_cache_size      = 0;    // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
     float  moe_cache_cpu_share = 0.0f; // share of the MoE cache misses computed on the CPU instead of uploaded

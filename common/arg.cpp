@@ -2415,6 +2415,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_KV_OFFLOAD"));
     add_opt(common_arg(
+        {"--kv-offload-sparse"},
+        {"--no-kv-offload-sparse"},
+        string_format("store sparse-attention main KV in zero-copy host-mapped memory while keeping indexer/recurrent state on GPU (default: %s)", params.kv_offload_sparse ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.kv_offload_sparse = value;
+        }
+    ).set_env("LLAMA_ARG_KV_OFFLOAD_SPARSE"));
+    add_opt(common_arg(
         {"--repack"},
         {"-nr", "--no-repack"},
         string_format("whether to enable weight repacking (default: %s)", params.no_extra_bufts ? "disabled" : "enabled"),
@@ -2455,6 +2463,18 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.cache_type_v = kv_cache_type_from_str(value);
         }
     ).set_env("LLAMA_ARG_CACHE_TYPE_V"));
+    add_opt(common_arg(
+        {"-cti", "--cache-type-idx"}, "TYPE",
+        string_format(
+            "KV cache data type for sparse-attention indexer keys\n"
+            "allowed values: %s\n"
+            "(default: same as -ctk)",
+            get_all_kv_cache_types().c_str()
+        ),
+        [](common_params & params, const std::string & value) {
+            params.cache_type_idx = kv_cache_type_from_str(value);
+        }
+    ).set_env("LLAMA_ARG_CACHE_TYPE_IDX"));
     add_opt(common_arg(
         {"--hellaswag"},
         "compute HellaSwag score over random tasks from datafile supplied with -f",

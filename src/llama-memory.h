@@ -19,9 +19,13 @@ struct llama_memory_params {
     // kv cache
     ggml_type type_k;
     ggml_type type_v;
+    ggml_type type_idx;
 
     // use full-size SWA cache
     bool swa_full;
+
+    // keep sparse-attention main KV in zero-copy host-mapped memory
+    bool kv_offload_sparse;
 
     llama_context_type ctx_type;
 
