@@ -108,6 +108,17 @@ struct vk_mat_mat_id_push_constants {
     uint32_t row_ids_offset;
 };
 
+struct vk_quantize_fp8_push_constants {
+    uint32_t K;
+    uint32_t base_row;
+    uint32_t use_input_scale;
+    uint32_t ne11;
+    uint32_t ids_slots;
+    uint32_t ids_stride_slot;
+    uint32_t ids_stride_token;
+    uint32_t ids_offset;
+};
+
 struct vk_mat_vec_id_push_constants {
     uint32_t ncols;
     uint32_t stride_a;
