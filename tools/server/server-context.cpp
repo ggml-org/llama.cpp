@@ -2078,17 +2078,13 @@ private:
             // TODO: check verify if this actually works with TTS
             use_backend_sampling &= task.type != SERVER_TASK_TYPE_TTS;
 
-            // TODO: tmp until backend sampling is fully implemented
-            // MTP verification re-samples the target for every draft row on the host. With a
-            // grammar, the backend chain masks all rows of the verify batch with the batch's
-            // initial grammar state, while the host advances the shared state per accepted
-            // token, so an accepted draft token can be invalid for the current state and the
-            // grammar throws. Keep grammar chains on host sampling for speculative slots
-            // until the device side can mask/advance per-row grammar state.
-            const bool spec_grammar = slot.can_speculate() && !task.params.sampling.grammar.empty();
+            // grammar runs on the host sampling: backend sampling does not keep raw
+            // logits, and the device-side grammar masks the whole (verify) batch with the
+            // batch's initial state, desyncing on long generations. keep grammar tasks
+            // on host sampling for all slots (matches upstream behavior).
+            const bool grammar_host = !task.params.sampling.grammar.empty();
 
-            // TODO: tmp until backend sampling is fully implemented
-            if (use_backend_sampling && !spec_grammar) {
+            if (use_backend_sampling && !grammar_host) {
                 llama_set_sampler(ctx_tgt, slot.id, common_sampler_get(slot.smpl.get()));
             } else {
                 llama_set_sampler(ctx_tgt, slot.id, nullptr);
