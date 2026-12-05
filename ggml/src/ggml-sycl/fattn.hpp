@@ -46,21 +46,4 @@ size_t ggml_sycl_flash_attn_ext_get_alloc_size(const ggml_tensor * dst);
 
 void ggml_sycl_flash_attn_ext_mkl(ggml_backend_sycl_context & ctx, ggml_tensor * dst);
 
-// GGML_SYCL_FA_CHECK=1 (debug, off by default): host-side checks before every FLASH_ATTN_EXT launch.
-// What launch_fattn (TILE / VEC) knows and the dispatcher does not.
-struct ggml_sycl_fa_check_launch {
-    int  ncols1;
-    int  ncols2;
-    int  nbatch_fa;
-    bool need_f16_K;
-    bool need_f16_V;
-    bool stream_k;
-};
-// the graph allocator's scratch size for this node, measured as the allocator sees it (data == NULL), at tensor init
-void ggml_sycl_fa_check_note_alloc(const ggml_tensor * dst);
-// lp == nullptr: a kernel that does not go through launch_fattn. grid_out (launch only): the predicted grid x, y, z
-void ggml_sycl_fa_check(const ggml_tensor * dst, const ggml_sycl_fa_check_launch * lp, int64_t * grid_out);
-// launch only: the grid launch_fattn computed against the predicted one
-void ggml_sycl_fa_check_grid(const ggml_tensor * dst, const int64_t * predicted, int64_t x, int64_t y, int64_t z);
-
 #endif // GGML_SYCL_FATTN_HPP
