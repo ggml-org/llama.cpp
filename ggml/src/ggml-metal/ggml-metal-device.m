@@ -1930,8 +1930,12 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
         case GGML_OP_RWKV_WKV6:
         case GGML_OP_RWKV_WKV7:
             return true;
-        case GGML_OP_GATED_DELTA_NET:
-            return has_simdgroup_reduction && op->src[2]->ne[0] % 32 == 0;
+        case GGML_OP_GATED_DELTA_NET: {
+            const int64_t sk = op->src[0]->ne[0];
+            const int64_t sv = op->src[2]->ne[0];
+            return has_simdgroup_reduction && (sk == 32 || sk == 64 || sk == 128) &&
+                   sv <= INT16_MAX && sv % (sk / 32) == 0;
+        }
         case GGML_OP_SOLVE_TRI:
             return has_simdgroup_reduction && op->src[0]->type == GGML_TYPE_F32;
         case GGML_OP_MUL_MAT:
