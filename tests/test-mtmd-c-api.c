@@ -163,6 +163,32 @@ int main(void) {
         mtmd_input_chunks_free(out);
     }
 
+    // test C11 declarations, symbol exports, and null/lifecycle guards for gen-state & reference cache APIs
+    {
+        uint8_t state_buf[64] = { 0 };
+        if (mtmd_gen_state_get_size(NULL, NULL) != 0 ||
+                mtmd_gen_state_get_data(NULL, NULL, state_buf, sizeof(state_buf)) != 0 ||
+                mtmd_gen_state_set_data(NULL, NULL, state_buf, sizeof(state_buf)) != 0) {
+            fprintf(stderr, "Unexpected non-zero result for NULL mtmd_gen_state API call\n");
+            return 1;
+        }
+
+        mtmd_helper_gen_audio_cache * ref_cache = mtmd_helper_gen_audio_cache_init(1024);
+        if (ref_cache == NULL) {
+            fprintf(stderr, "Failed to initialize mtmd_helper_gen_audio_cache\n");
+            return 1;
+        }
+        mtmd_helper_gen_audio_cache_set_limit(ref_cache, 2048);
+        mtmd_helper_gen_audio_cache_clear(ref_cache);
+        mtmd_helper_gen_audio_set_reference_cache(NULL, ref_cache);
+        mtmd_helper_gen_audio_cache_free(ref_cache);
+
+        mtmd_helper_gen_audio_cache_clear(NULL);
+        mtmd_helper_gen_audio_cache_set_limit(NULL, 0);
+        mtmd_helper_gen_audio_cache_free(NULL);
+        mtmd_helper_gen_audio_set_reference_cache(NULL, NULL);
+    }
+
     // Free the chunks
     mtmd_input_chunks_free(chunks);
 

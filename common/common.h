@@ -797,6 +797,7 @@ struct common_params {
 
     // TTS params
     std::string tts_lang = "";
+    size_t tts_reference_cache_bytes = 0;
     std::string tts_voice = "";
     std::string tts_speaker_file = "";
     std::string tts_speaker_text = "";

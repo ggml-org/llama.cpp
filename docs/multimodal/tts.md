@@ -177,6 +177,7 @@ Available params:
 - Speaker tags `<|speaker:0|>` to `<|speaker:15|>` in the text give each character its own voice, a text without a tag starts with `<|speaker:0|>`
 - The language is the one of the text, `--tts-lang` is not used
 - Voice cloning: `--tts-speaker-file` with the reference clip and `--tts-speaker-text` with its transcript (a transcript without a speaker tag is speaker 0). The clip is encoded by the codec encoder half of `codec.pth` and its codes are put in the prompt as one reference, as the reference does; the clip is truncated to the first 30 s. It needs an mmproj converted with the codec encoder
+- Reference prefix cache (`llama-server`): `--tts-reference-cache MiB` (`LLAMA_ARG_TTS_REFERENCE_CACHE`) sets the shared payload memory budget across all server slots (`0` disables caching) for reusing evaluated backbone + tower reference checkpoints across requests with a fixed `seed` and identical reference audio/transcript
 - Note: `--top-k` and `--top-p` are not used, frames are sampled with the settings of the reference (main token: temperature 1.0, top-p 0.9, repetition-aware redraw over the last 16 frames; other codes: temperature 1.0, top-k 30, top-p 0.9)
 - Each frame is 2048 samples (about 46 ms), generation stops at the end-of-speech token
 - Streaming emits the first frame on its own, then seven frames at a time and any remaining frames at the end
