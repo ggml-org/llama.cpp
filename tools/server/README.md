@@ -125,6 +125,9 @@ For the full list of features, please refer to [server's changelog](https://gith
 | `-s, --seed SEED` | RNG seed (default: -1, use random seed for -1) |
 | `--sampler-seq, --sampling-seq SEQUENCE` | simplified sequence for samplers that will be used (default: edskypmxt) |
 | `--ignore-eos` | ignore end of stream token and continue generating (implies --logit-bias EOS-inf) |
+| `--blue-noise` | use blue noise for sampling instead of white noise, same as --rng-shaper blue-3 |
+| `--rng-shaper {none,blue-3,blue-5,blue-7}` | noise shaper for the sampling RNG (default: none)<br/>- none: white noise<br/>- blue-3: 16-bit blue noise, three-state random pairs, exactly stratified<br/>- blue-5: 16-bit blue noise, five-state error diffusion, 60/40 bias between even and odd samples<br/>- blue-7: 16-bit blue noise, seven-state error diffusion, 80/20 bias between even and odd samples |
+| `--rng-type {mt19937,lowbias32,mt19937-fe128,mt19937-numpy}` | RNG type for sampling (default: mt19937) |
 | `--temp, --temperature N` | temperature (default: 0.80)<br/>(env: LLAMA_ARG_TEMPERATURE) |
 | `--top-k N` | top-k sampling (default: 40, 0 = disabled)<br/>(env: LLAMA_ARG_TOP_K) |
 | `--top-p N` | top-p sampling (default: 0.95, 1.0 = disabled)<br/>(env: LLAMA_ARG_TOP_P) |
@@ -590,6 +593,12 @@ These words will not be included in the completion, so make sure to add them to 
 `json_schema`: Set a JSON schema for grammar-based sampling (e.g. `{"items": {"type": "string"}, "minItems": 10, "maxItems": 100}` of a list of strings, or `{}` for any JSON). See [tests](../../tests/test-json-schema-to-grammar.cpp) for supported features.  Default: no JSON schema.
 
 `seed`: Set the random number generator (RNG) seed.  Default: `-1`, which is a random seed.
+
+`rng_type`: Set the random number generator used for sampling: `mt19937`, `lowbias32`, `mt19937-fe128` or `mt19937-numpy`.  Default: `mt19937`
+
+`rng_shaper`: Set the noise shaper of the random number generator used for sampling: `none` for white noise, or `blue-3`, `blue-5` or `blue-7` for blue noise.  Default: `none`
+
+`blue_noise`: Shorthand for `rng_shaper`: `true` is the same as `blue-3`, `false` the same as `none`. If `rng_shaper` is given as well, it takes precedence.
 
 `ignore_eos`: Ignore end of stream token and continue generating.  Default: `false`
 

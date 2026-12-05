@@ -222,6 +222,86 @@ static void test_top_n_sigma(const std::vector<float> & probs, const std::vector
     tester.check();
 }
 
+static void test_dist_rng(uint32_t seed, enum llama_rng_type rng_type, enum llama_rng_shaper rng_shaper,
+                          const std::vector<llama_token> & expected, const char * desc) {
+    const int n_vocab   = 16;
+    const int n_samples = 32;
+
+    // fixed non-uniform distribution: token i has logit log(i+1)
+    std::vector<llama_token_data> data(n_vocab);
+    for (int i = 0; i < n_vocab; i++) {
+        data[i] = {i, logf((float)(i + 1)), 0.0f};
+    }
+
+    auto * sampler = llama_sampler_init_dist_rng(seed, rng_type, rng_shaper);
+    std::vector<llama_token> tokens(n_samples);
+
+    for (int i = 0; i < n_samples; i++) {
+        std::vector<llama_token_data> cur(data);
+        llama_token_data_array cur_p = {cur.data(), cur.size(), -1, false};
+        llama_sampler_apply(sampler, &cur_p);
+        GGML_ASSERT(cur_p.selected >= 0 && cur_p.selected < (llama_token)n_vocab);
+        tokens[i] = cur_p.data[cur_p.selected].id;
+    }
+
+    if (expected.empty()) {
+        // print sequence for capture
+        printf("test_dist_rng %s: {", desc);
+        for (int i = 0; i < n_samples; i++) {
+            printf("%s%d", i ? ", " : "", tokens[i]);
+        }
+        printf("}\n");
+    } else {
+        // verify against known sequence
+        GGML_ASSERT((int)expected.size() == n_samples);
+        bool match = true;
+        for (int i = 0; i < n_samples; i++) {
+            if (tokens[i] != expected[i]) {
+                match = false;
+                break;
+            }
+        }
+        if (!match) {
+            printf("test_dist_rng %s: MISMATCH\n  got:      {", desc);
+            for (int i = 0; i < n_samples; i++) {
+                printf("%s%d", i ? ", " : "", tokens[i]);
+            }
+            printf("}\n  expected: {");
+            for (int i = 0; i < n_samples; i++) {
+                printf("%s%d", i ? ", " : "", expected[i]);
+            }
+            printf("}\n");
+            GGML_ASSERT(false);
+        }
+
+        // also verify reset reproduces same sequence
+        llama_sampler_reset(sampler);
+        for (int i = 0; i < n_samples; i++) {
+            std::vector<llama_token_data> cur(data);
+            llama_token_data_array cur_p = {cur.data(), cur.size(), -1, false};
+            llama_sampler_apply(sampler, &cur_p);
+            GGML_ASSERT(cur_p.data[cur_p.selected].id == tokens[i]);
+        }
+
+        // also verify a clone taken mid-sequence continues with the same sequence
+        auto * clone = llama_sampler_clone(sampler);
+        for (int i = 0; i < n_samples; i++) {
+            std::vector<llama_token_data> cur(data);
+            std::vector<llama_token_data> cur_clone(data);
+            llama_token_data_array cur_p       = {cur.data(), cur.size(), -1, false};
+            llama_token_data_array cur_p_clone = {cur_clone.data(), cur_clone.size(), -1, false};
+            llama_sampler_apply(sampler, &cur_p);
+            llama_sampler_apply(clone, &cur_p_clone);
+            GGML_ASSERT(cur_p.data[cur_p.selected].id == cur_p_clone.data[cur_p_clone.selected].id);
+        }
+        llama_sampler_free(clone);
+
+        printf("test_dist_rng %-30s OK\n", desc);
+    }
+
+    llama_sampler_free(sampler);
+}
+
 static void test_sampler_queue(const size_t n_vocab, const std::string & samplers_sequence, const int top_k, const float top_p, const float min_p
 ) {
     sampler_tester tester(n_vocab);
@@ -423,6 +503,29 @@ int main(void) {
     test_sampler_queue(10000, "pmk", 100, 0.8f, 0.1f);
     test_sampler_queue(10000, "mkp", 100, 0.8f, 0.1f);
     test_sampler_queue(10000, "mpk", 100, 0.8f, 0.1f);
+
+    test_dist_rng(42, LLAMA_RNG_TYPE_LOWBIAS32, LLAMA_RNG_SHAPER_NONE,
+        {5, 12, 8, 10, 12, 11, 10, 8, 8, 10, 11, 9, 7, 6, 11, 13, 14, 15, 13, 4, 12, 14, 13, 13, 14, 12, 5, 15, 4, 13, 15, 12},
+        "lowbias32");
+    test_dist_rng(42, LLAMA_RNG_TYPE_LOWBIAS32, LLAMA_RNG_SHAPER_BLUE_5,
+        {10, 5, 12, 8, 15, 13, 3, 10, 13, 12, 2, 15, 8, 14, 5, 11, 7, 9, 15, 11, 8, 2, 12, 14, 7, 9, 13, 10, 14, 5, 12, 15},
+        "lowbias32 + blue-5");
+    test_dist_rng(42, LLAMA_RNG_TYPE_LOWBIAS32, LLAMA_RNG_SHAPER_BLUE_3,
+        {14, 9, 13, 3, 9, 15, 11, 7, 13, 3, 10, 15, 13, 7, 6, 11, 5, 12, 8, 14, 10, 12, 0, 14, 6, 14, 11, 8, 15, 10, 4, 13},
+        "lowbias32 + blue-3");
+    test_dist_rng(42, LLAMA_RNG_TYPE_LOWBIAS32, LLAMA_RNG_SHAPER_BLUE_7,
+        {5, 15, 10, 13, 14, 5, 8, 12, 15, 6, 11, 12, 2, 15, 9, 14, 9, 11, 6, 13, 4, 13, 15, 8, 7, 12, 10, 11, 4, 14, 9, 15},
+        "lowbias32 + blue-7");
+    // expected tokens computed from the reference outputs of numpy.random.MT19937(0xdeadbeaf)
+    // (numpy/random/tests/data/mt19937-testset-1.csv), converted to doubles the way numpy does
+    test_dist_rng(0xdeadbeaf, LLAMA_RNG_TYPE_MT19937_NUMPY, LLAMA_RNG_SHAPER_NONE,
+        {14, 9, 11, 11, 6, 14, 2, 8, 13, 11, 13, 3, 4, 11, 9, 12, 6, 12, 14, 6, 6, 13, 7, 15, 15, 10, 2, 5, 15, 1, 15, 10},
+        "mt19937-numpy");
+    // for this seed the standard mt19937 seeding gives the numpy stream without its first output,
+    // so the expected tokens are computed from the same reference outputs, starting at the second
+    test_dist_rng(0xdeadbeaf, LLAMA_RNG_TYPE_MT19937_FE128, LLAMA_RNG_SHAPER_NONE,
+        {13, 1, 8, 9, 13, 12, 15, 14, 14, 11, 8, 9, 6, 2, 8, 5, 13, 7, 8, 10, 8, 9, 12, 11, 4, 12, 14, 14, 14, 11, 13, 10},
+        "mt19937-fe128");
 
     printf("OK\n");
 

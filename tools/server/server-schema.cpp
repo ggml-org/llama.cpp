@@ -440,6 +440,27 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
             }
         }));
 
+    add((new field_json("blue_noise"))
+        ->set_desc("Use blue noise for sampling instead of white noise, true is the same as rng_shaper blue-3")
+        ->set_handler([&](field_eval_context & ctx, const json & data) {
+            ctx.params.sampling.rng_shaper = data.at("blue_noise").get<bool>() ? LLAMA_RNG_SHAPER_BLUE_3 : LLAMA_RNG_SHAPER_NONE;
+        }));
+
+    // evaluated after blue_noise, so that it takes precedence when both are given
+    add((new field_str("rng_shaper"))
+        ->set_desc("Noise shaper for the sampling RNG: none, blue-3, blue-5 or blue-7")
+        ->set_handler([&](field_eval_context & ctx, const json & data) {
+            // unknown names are ignored and keep the current rng shaper
+            common_rng_shaper_from_str(data.at("rng_shaper").get<std::string>(), ctx.params.sampling.rng_shaper);
+        }));
+
+    add((new field_str("rng_type"))
+        ->set_desc("RNG type for sampling: mt19937, lowbias32, mt19937-fe128 or mt19937-numpy")
+        ->set_handler([&](field_eval_context & ctx, const json & data) {
+            // unknown names are ignored and keep the current rng type
+            common_rng_type_from_str(data.at("rng_type").get<std::string>(), ctx.params.sampling.rng_type);
+        }));
+
     add((new field_bool("ignore_eos", params.sampling.ignore_eos))
         ->set_desc("Ignore the end-of-sequence token and continue generating")
         ->set_handler([&](field_eval_context & ctx, const json & data) {

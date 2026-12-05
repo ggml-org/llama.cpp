@@ -198,6 +198,28 @@ extern "C" {
 
     LLAMA_API const char * llama_flash_attn_type_name(enum llama_flash_attn_type flash_attn_type);
 
+    enum llama_rng_type {
+        LLAMA_RNG_TYPE_MT19937       = 0,
+        LLAMA_RNG_TYPE_LOWBIAS32     = 1,
+        LLAMA_RNG_TYPE_MT19937_FE128 = 2, // std::mt19937 seeded through the seed_seq_fe128 seed sequence
+        LLAMA_RNG_TYPE_MT19937_NUMPY = 3, // same stream as numpy.random.MT19937(seed)
+    };
+
+    // noise shaper for the rng of the dist sampler: how successive samples relate to each other
+    // with white noise every sample is independent, so short runs of samples clump and leave gaps
+    // with blue noise successive samples are spread apart, so short runs of samples cover the range evenly
+    //
+    // the blue noise shapers generate a uniform value with 16 bits of blue noise, extended with white noise below,
+    // from a binary tree of 65535 1-bit generators, and are named after the number of states of one generator
+    // the bias is how often a sample falls in the upper half of the range on one parity of the sample index
+    // against the other, over all samples it is 50/50 with every shaper
+    enum llama_rng_shaper {
+        LLAMA_RNG_SHAPER_NONE   = 0, // white noise
+        LLAMA_RNG_SHAPER_BLUE_3 = 1, // three states, a random bit and then its complement, exactly stratified
+        LLAMA_RNG_SHAPER_BLUE_5 = 2, // five states, error diffusion to the next step or to the one after, 60/40 bias
+        LLAMA_RNG_SHAPER_BLUE_7 = 3, // seven states, error diffusion to the next step or split over the next two, 80/20 bias
+    };
+
     enum llama_split_mode {
         LLAMA_SPLIT_MODE_NONE   = 0, // single GPU
         LLAMA_SPLIT_MODE_LAYER  = 1, // split layers and KV across GPUs
@@ -1509,7 +1531,8 @@ extern "C" {
     LLAMA_API struct llama_sampler * llama_sampler_init_greedy(void);
 
     /// seed == LLAMA_DEFAULT_SEED to use a random seed.
-    LLAMA_API struct llama_sampler * llama_sampler_init_dist(uint32_t seed);
+    LLAMA_API struct llama_sampler * llama_sampler_init_dist    (uint32_t seed);
+    LLAMA_API struct llama_sampler * llama_sampler_init_dist_rng(uint32_t seed, enum llama_rng_type rng_type, enum llama_rng_shaper rng_shaper);
 
     /// @details Top-K sampling described in academic paper "The Curious Case of Neural Text Degeneration" https://arxiv.org/abs/1904.09751
     /// Setting k <= 0 makes this a noop
