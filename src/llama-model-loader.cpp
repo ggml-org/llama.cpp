@@ -1729,38 +1729,77 @@ const void * llama_model_loader::load_data_range(const llama_tensor_weight & w, 
     return data;
 }
 
-// Headroom left in the memory cgroup this process lives in (v2 unified, then v1); 0 when unlimited or
-// unreadable, in which case the caller keeps MemAvailable.
+// Headroom left in the memory cgroup this process lives in, or 0 when unlimited/unreadable.
+//
+// On cgroup v2 there is no /sys/fs/cgroup/memory.max for a process: the process belongs to a cgroup
+// whose path is in /proc/self/cgroup ("0::<path>"), and the limits that matter are that cgroup's and
+// every ancestor's. So read each level's memory.max, subtract that level's memory.current (which counts
+// its descendants), and keep the smallest headroom - being under one tight limit is what actually OOMs.
 static size_t llama_cgroup_headroom() {
-    size_t lim = 0, cur = 0;
-    FILE * f = nullptr;
-    if ((f = fopen("/sys/fs/cgroup/memory.max", "r")) != nullptr) {
+    const auto read_ull = [](const std::string & path) -> size_t {
+        FILE * f = fopen(path.c_str(), "r");
+        if (!f) {
+            return 0;
+        }
         char buf[64] = {0};
-        if (fgets(buf, sizeof(buf), f) && strncmp(buf, "max", 3) != 0) {
-            lim = strtoull(buf, nullptr, 10);
+        size_t v = 0;
+        if (fgets(buf, sizeof(buf), f) != nullptr && strncmp(buf, "max", 3) != 0) {
+            v = strtoull(buf, nullptr, 10);
         }
         fclose(f);
-        if (lim != 0 && (f = fopen("/sys/fs/cgroup/memory.current", "r")) != nullptr) {
-            if (fscanf(f, "%zu", &cur) != 1) {
-                cur = 0;
+        return v;
+    };
+
+    std::string path = "/";
+    if (FILE * f = fopen("/proc/self/cgroup", "r")) {
+        char line[512];
+        while (fgets(line, sizeof(line), f)) {
+            if (strncmp(line, "0::", 3) == 0) {
+                path = line + 3;
+                while (!path.empty() && (path.back() == '\n' || path.back() == '\r')) {
+                    path.pop_back();
+                }
+                break;
             }
-            fclose(f);
         }
+        fclose(f);
     }
-    if (lim == 0) {
-        if ((f = fopen("/sys/fs/cgroup/memory/memory.limit_in_bytes", "r")) != nullptr) {
-            unsigned long long v = 0;
-            if (fscanf(f, "%llu", &v) == 1 && v < (1ull << 60)) {
-                lim = (size_t) v;
-            }
-            fclose(f);
+
+    size_t best = 0;
+    for (std::string p = path; ; ) {
+        const std::string dir = std::string("/sys/fs/cgroup") + (p == "/" ? "" : p);
+        const size_t lim = read_ull(dir + "/memory.max");
+        if (lim != 0) {
+            const size_t cur = read_ull(dir + "/memory.current");
+            const size_t head = lim > cur ? lim - cur : 0;
+            best = best == 0 ? head : std::min(best, head);
         }
-        if (lim != 0 && (f = fopen("/sys/fs/cgroup/memory/memory.usage_in_bytes", "r")) != nullptr) {
-            if (fscanf(f, "%zu", &cur) != 1) {
-                cur = 0;
-            }
-            fclose(f);
+        if (p == "/") {
+            break;
         }
+        const size_t slash = p.find_last_of('/');
+        p = (slash == std::string::npos || slash == 0) ? "/" : p.substr(0, slash);
+    }
+
+    if (best != 0) {
+        return best;
+    }
+
+    // cgroup v1 fallback (no hierarchy in /proc/self/cgroup)
+    size_t lim = 0, cur = 0;
+    FILE * f = nullptr;
+    if ((f = fopen("/sys/fs/cgroup/memory/memory.limit_in_bytes", "r")) != nullptr) {
+        unsigned long long v = 0;
+        if (fscanf(f, "%llu", &v) == 1 && v < (1ull << 60)) {
+            lim = (size_t) v;
+        }
+        fclose(f);
+    }
+    if (lim != 0 && (f = fopen("/sys/fs/cgroup/memory/memory.usage_in_bytes", "r")) != nullptr) {
+        if (fscanf(f, "%zu", &cur) != 1) {
+            cur = 0;
+        }
+        fclose(f);
     }
     return lim > cur ? lim - cur : 0;
 }
@@ -1778,32 +1817,6 @@ void llama_model_loader::prepare_rocmfp4_load() {
 
     // With mmap off EVERY tensor is resident, not only the converted ones: that is what the fit has to count.
     const size_t resident = n_bytes - rocmfp4_src_bytes + rocmfp4_f16_bytes;
-
-    // KV estimate, F16 K and V at the training context. Read from the file's own keys; anything missing
-    // simply is not counted, and the log says so rather than pretending the number is complete.
-    int64_t n_layer = 0, n_head = 0, n_head_kv = 0, n_embd_head_k = 0, n_embd_head_v = 0, n_ctx = 0;
-    const auto get_i64 = [&](const std::string & key, int64_t & out) {
-        try {
-            get_key(key, out, false);
-        } catch (...) {
-            out = 0;   // a missing key or an unexpected GGUF type: the estimate simply does not use it
-        }
-    };
-    get_i64(llm_kv(LLM_KV_BLOCK_COUNT),             n_layer);
-    get_i64(llm_kv(LLM_KV_ATTENTION_HEAD_COUNT),    n_head);
-    get_i64(llm_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV), n_head_kv);
-    get_i64(llm_kv(LLM_KV_ATTENTION_KEY_LENGTH),    n_embd_head_k);
-    get_i64(llm_kv(LLM_KV_ATTENTION_VALUE_LENGTH),  n_embd_head_v);
-    get_i64(llm_kv(LLM_KV_CONTEXT_LENGTH),          n_ctx);
-    if (n_head_kv == 0) {
-        n_head_kv = n_head;
-    }
-    size_t kv_bytes = 0;
-    const bool kv_known = n_layer > 0 && n_head_kv > 0 && n_embd_head_k > 0 && n_embd_head_v > 0 && n_ctx > 0;
-    if (kv_known) {
-        kv_bytes = (size_t) n_layer * n_head_kv * (n_embd_head_k + n_embd_head_v) * n_ctx * 2 /* K and V */
-                 * sizeof(ggml_fp16_t);
-    }
 
     // available memory: the smaller of host headroom and cgroup headroom, because being inside a memory
     // cgroup is the normal case on this box and MemAvailable there is a lie about what we may use
@@ -1824,23 +1837,23 @@ void llama_model_loader::prepare_rocmfp4_load() {
     }
 
     const double gib = 1024.0 * 1024.0 * 1024.0;
-    const size_t need = resident + kv_bytes;
+    const size_t need = resident;
 
     LLAMA_LOG_INFO("%s: --dequant-rocmfp4 f16 needs %.2f GiB resident: %.2f GiB of ROCmFP4 codes (type 100 4.5 bpw, "
-            "type 101 4.25 bpw) -> %.2f GiB as F16, plus %.2f GiB of the model's other tensors%s, %.2f GiB KV at the "
-            "training context; %.2f GiB available (%s)\n",
+            "type 101 4.25 bpw) -> %.2f GiB as F16, plus %.2f GiB of the model's other tensors%s; %.2f GiB available "
+            "(%s). KV is not counted here: it is allocated by the context, not the loader.\n",
             __func__,
             need / gib, rocmfp4_src_bytes / gib, rocmfp4_f16_bytes / gib, (n_bytes - rocmfp4_src_bytes) / gib,
             lazy.any() ? " (lazy tensors are counted anyway, so this is an upper bound)" : "",
-            kv_bytes / gib, avail / gib, cg_avail != 0 && cg_avail <= avail ? "cgroup-limited" : "MemAvailable");
+            avail / gib, cg_avail != 0 && cg_avail <= avail ? "cgroup-limited" : "MemAvailable");
 
     if (avail != 0 && need > avail) {
         throw std::runtime_error(format(
-                "--dequant-rocmfp4 f16 needs %.2f GiB resident (%.2f GiB of F16 weights, %.2f GiB of other tensors, "
-                "%.2f GiB KV%s) but only %.2f GiB is available; free memory, lower the context, use a smaller "
-                "checkpoint, or omit the flag to refuse the model cleanly (engine#3851)",
-                need / gib, rocmfp4_f16_bytes / gib, (n_bytes - rocmfp4_src_bytes) / gib, kv_bytes / gib,
-                kv_known ? "" : ", KV unknown and not counted", avail / gib));
+                "--dequant-rocmfp4 f16 needs %.2f GiB resident (%.2f GiB of F16 weights, %.2f GiB of other tensors) "
+                "but only %.2f GiB is available; free memory, use a smaller checkpoint, or omit the flag to refuse "
+                "the model cleanly (engine#3851). KV is allocated later by the context and is not part of this "
+                "check",
+                need / gib, rocmfp4_f16_bytes / gib, (n_bytes - rocmfp4_src_bytes) / gib, avail / gib));
     }
 }
 
