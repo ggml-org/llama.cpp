@@ -10,6 +10,7 @@
  */
 
 import {
+	detectMcpTransportFromUrl,
 	getMcpIconUrl,
 	type GetPromptResult,
 	type ListChangedHandlers,
