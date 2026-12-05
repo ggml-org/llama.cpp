@@ -165,9 +165,9 @@ void main() {
         uint   max_expert = lane;
 
         [[unroll]]
-        for (uint i = WARP_SIZE; i < n_experts; i += WARP_SIZE) {
+        for (uint i = WARP_SIZE; i < experts_per_thread * WARP_SIZE; i += WARP_SIZE) {
             const uint expert = i + lane;
-            if ((n_experts % WARP_SIZE == 0 || expert < n_experts) && selection_probs[i / WARP_SIZE] > max_val_s) {
+            if ((i + WARP_SIZE <= n_experts || expert < n_experts) && selection_probs[i / WARP_SIZE] > max_val_s) {
                 max_val    = probs[i / WARP_SIZE];
                 max_val_s  = selection_probs[i / WARP_SIZE];
                 max_expert = expert;
