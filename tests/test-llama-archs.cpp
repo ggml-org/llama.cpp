@@ -1188,6 +1188,74 @@ static double check_draft_rollback(llama_model * model, const std::vector<llama_
     return nmse(ref, logits);
 }
 
+// verify layer input extraction (host and device buffer) for architectures that populate t_layer_inp[0..n_layer]
+static bool check_layer_inp(llama_model * model, const std::vector<llama_token> & tokens) {
+    const int32_t n_layer = llama_model_n_layer(model);
+    const int32_t n_embd  = llama_model_n_embd(model);
+    const uint32_t n_test = std::min<size_t>(tokens.size(), 4);
+    if (n_layer <= 0 || n_embd <= 0 || n_test == 0) {
+        return true;
+    }
+
+    llama_context_params ctx_params = llama_context_default_params();
+    ctx_params.n_ctx           = 0;
+    ctx_params.n_threads       = 4;
+    ctx_params.n_threads_batch = 4;
+    ctx_params.n_ubatch        = 64;
+
+    llama_context_ptr lctx(llama_init_from_model(model, ctx_params));
+    if (!lctx) {
+        LOG_ERR("%s: failed to create llama context\n", __func__);
+        return false;
+    }
+
+    std::vector<uint32_t> lids = { 0 };
+    if (n_layer > 1) {
+        lids.push_back((uint32_t) (n_layer - 1));
+    }
+    lids.push_back((uint32_t) n_layer);
+
+    for (const uint32_t lid : lids) {
+        llama_set_embeddings_layer_inp(lctx.get(), lid, true);
+    }
+
+    common_batch batch(lctx.get());
+    for (uint32_t i = 0; i < n_test; i++) {
+        batch.add(tokens[i], (llama_pos) i, 0, true);
+    }
+
+    const int32_t rc_host = llama_process(lctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get());
+    if (rc_host != 0) {
+        LOG_ERR("%s: host decode returned %d\n", __func__, rc_host);
+        return false;
+    }
+
+    for (const uint32_t lid : lids) {
+        const float * embd = llama_get_embeddings_layer_inp(lctx.get(), lid);
+        if (embd == nullptr) {
+            LOG_ERR("%s: layer %u input embeddings are null\n", __func__, lid);
+            return false;
+        }
+        for (size_t j = 0; j < (size_t) n_test * (size_t) n_embd; j++) {
+            if (!std::isfinite(embd[j])) {
+                LOG_ERR("%s: layer %u non-finite embedding at %zu\n", __func__, lid, j);
+                return false;
+            }
+        }
+    }
+
+    llama_memory_clear(llama_get_memory(lctx.get()), true);
+    llama_set_embeddings_layer_inp_dev(lctx.get(), true);
+
+    const int32_t rc_dev = llama_process(lctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get());
+    if (rc_dev != 0) {
+        LOG_ERR("%s: device decode returned %d\n", __func__, rc_dev);
+        return false;
+    }
+
+    return true;
+}
+
 static bool moe_mandatory(const llm_arch arch) {
     switch (arch) {
         case LLM_ARCH_FLINT:
@@ -1636,6 +1704,15 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                             if (!(nmse_rollback <= 1e-4)) {
                                 if (test_ok) {
                                     status_nmse = "\033[1;31mFAIL\033[0m (rollback)";
+                                }
+                                test_ok = false;
+                            }
+                        }
+
+                        if (!encode && (arch == LLM_ARCH_GLM5_NEXT || arch == LLM_ARCH_DEEPSEEK4) && dc.split_mode != LLAMA_SPLIT_MODE_TENSOR) {
+                            if (!check_layer_inp(model_and_ctx_dev.first.get(), tokens)) {
+                                if (test_ok) {
+                                    status_nmse = "\033[1;31mFAIL\033[0m (layer_inp)";
                                 }
                                 test_ok = false;
                             }
