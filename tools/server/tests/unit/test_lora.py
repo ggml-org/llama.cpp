@@ -214,3 +214,44 @@ def test_with_big_model():
     assert all([res.status_code == 200 for res in results])
     for res, (_, re_test) in zip(results, lora_config):
         assert re_test in res.body["choices"][0]["message"]["content"]
+
+
+def test_lora_slot_save_restore(tmp_path):
+    global server
+    server.slot_save_path = str(tmp_path)
+    # no prompt cache, the saved prompt must come back through the slot file only
+    server.cache_ram = 0
+    server.start()
+
+    prompt = "Look in thy glass"
+    lora_on = [{"id": 0, "scale": 1.0}]
+    lora_off = [{"id": 0, "scale": 0.0}]
+
+    def completion(lora):
+        res = server.make_request("POST", "/completion", data={
+            "prompt": prompt,
+            "lora": lora,
+            "id_slot": 0,
+            "cache_prompt": True,
+        })
+        assert res.status_code == 200
+        return res
+
+    res = completion(lora_on)
+    content_on = res.body["content"]
+    n_full = res.body["timings"]["prompt_n"]
+    assert n_full > 1
+
+    res = server.make_request("POST", "/slots/0?action=save", data={"filename": "lora.bin"})
+    assert res.status_code == 200
+
+    # other scales on the same slot, the slot now remembers these
+    completion(lora_off)
+
+    res = server.make_request("POST", "/slots/0?action=restore", data={"filename": "lora.bin"})
+    assert res.status_code == 200
+
+    # same scales as the saved prompt, the restored prompt must be reused
+    res = completion(lora_on)
+    assert res.body["timings"]["prompt_n"] < n_full
+    assert res.body["content"] == content_on
