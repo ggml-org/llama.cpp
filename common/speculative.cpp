@@ -9,6 +9,7 @@
 #include "ngram-map.h"
 #include "ngram-mod.h"
 #include "sampling.h"
+#include "speculative-prune.h"
 
 #include <algorithm>
 #include <cassert>
@@ -207,6 +208,8 @@ struct common_speculative_impl {
     virtual void begin(llama_seq_id seq_id, const llama_tokens & prompt) = 0;
 
     virtual bool process(const common_batch & batch) = 0;
+
+    virtual void reserve_catchup_rows(size_t /*n_rows*/) {}
 
     virtual void draft(common_speculative_draft_params_vec & dparams) = 0;
 
@@ -436,6 +439,9 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
 
                 if (dp.result_q) {
                     dp.result_q->emplace_back(cur_p->data, cur_p->data + cur_p->size);
+                }
+                if (dp.result_p) {
+                    dp.result_p->emplace_back(cur_p->data[dp.result_q ? cur_p->selected : 0].p);
                 }
 
                 if ((params.n_max <= (int) result.size()) ||
@@ -669,7 +675,7 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
         std::vector<int32_t> i_batch_end(n_seq, -1);
         for (int k = 0; k < n_tokens; ++k) {
             const llama_seq_id seq_id = batch_in.tokens[k].seq_id;
-            if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
+            if (seq_id >= (llama_seq_id) n_seq) {
                 continue;
             }
             i_batch_end[seq_id] = k;
@@ -884,6 +890,9 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
 
                 result.push_back(id);
 
+                if (dp.result_p) {
+                    dp.result_p->push_back(cur_p->data[0].p);
+                }
                 if (params.n_max <= (int) result.size()) {
                     drafting[seq_id] = false;
                     n_drafting--;
@@ -1199,7 +1208,7 @@ public:
         std::vector<int32_t> i_batch_end(n_seq, -1);
         for (int32_t k = 0; k < n_tokens; ++k) {
             const llama_seq_id seq_id = batch_in.tokens[k].seq_id;
-            if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
+            if (seq_id >= (llama_seq_id) n_seq) {
                 continue;
             }
             i_batch_end[seq_id] = k;
@@ -1357,6 +1366,9 @@ public:
                 common_sampler_accept(smpl, id, true);
 
                 result.push_back(id);
+                if (dp.result_p) {
+                    dp.result_p->push_back(cur_p->data[0].p);
+                }
             }
 
             if (result.size() < (size_t) params.n_min) {
@@ -1404,9 +1416,7 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
         }
 
         if (has_markov_context) {
-            ctx_rows = (size_t) block_size + 1;
-            ctx_embd.resize((size_t) n_seq * ctx_rows * (size_t) n_embd_dec);
-            ctx_pos.assign((size_t) n_seq * ctx_rows, -1);
+            reserve_catchup_rows((size_t) block_size + 1);
             block_state.reserve((size_t) n_seq * block_size * n_embd_dec);
             draw_rng.resize(n_seq);
             draw_seed.assign(n_seq, -1);
@@ -1436,6 +1446,14 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
     }
 
 protected:
+    void reserve_catchup_rows(size_t n_rows) override {
+        if (has_markov_context && n_rows > ctx_rows) {
+            ctx_rows = n_rows;
+            ctx_embd.resize((size_t) n_seq * ctx_rows * (size_t) n_embd_dec);
+            ctx_pos.assign((size_t) n_seq * ctx_rows, -1);
+        }
+    }
+
     void store_context_features(llama_seq_id seq_id, int32_t n_chunk) override {
         if (!has_markov_context) {
             return;
@@ -1444,7 +1462,7 @@ protected:
         if (!state) {
             return;
         }
-        const llama_pos pos_min = std::max(0, batch_inject.tokens.back().pos[0] - block_size);
+        const llama_pos pos_min = std::max(0, batch_inject.tokens.back().pos[0] - (llama_pos) (ctx_rows - 1));
         for (int32_t i = 0; i < n_chunk; ++i) {
             const llama_pos pos = batch_inject.tokens[i].pos[0];
             if (pos < pos_min) {
@@ -1578,6 +1596,7 @@ public:
                 for (int32_t i = i_draft_beg; i < n_block_tokens; ++i) {
                     const float * row = draws + (size_t) (beg + i) * n_embd_dec;
                     const int32_t n_cand = (int32_t) row[1];
+                    const llama_token id = (llama_token) row[0];
 
                     auto & q = dp.result_q->emplace_back();
                     q.reserve(n_cand);
@@ -1585,7 +1604,15 @@ public:
                         const float p = row[2 + n_cand + k];
                         q.push_back({ (llama_token) row[2 + k], std::log(p), p });
                     }
-                    result.push_back((llama_token) row[0]);
+                    result.push_back(id);
+                    if (dp.result_p) {
+                        const auto it = std::find_if(q.begin(), q.end(), [id](const llama_token_data & candidate) {
+                            return candidate.id == id;
+                        });
+                        if (it != q.end()) {
+                            dp.result_p->push_back(it->p);
+                        }
+                    }
                 }
                 if (result.size() < (size_t) params.n_min) {
                     result.clear();
@@ -1618,6 +1645,9 @@ public:
                 common_sampler_accept(smpl, id, true);
 
                 result.push_back(id);
+                if (dp.result_p) {
+                    dp.result_p->push_back(cur_p->data[0].p);
+                }
             }
 
             if (result.size() < (size_t) params.n_min) {
@@ -1737,7 +1767,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
                 predecessor = (int32_t) std::distance(scores,
                         std::max_element(scores, scores + top_k));
-                if (params.p_min > 0.0f || sample) {
+                if (params.p_min > 0.0f || sample || dp.result_p) {
                     // softmax(scores / temp) at the argmax, i.e. 1 / sum(exp((s_k - s_max) / temp))
                     probs.resize(top_k);
                     float sum = 0.0f;
@@ -1777,6 +1807,9 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                     }
                 }
                 result.push_back((llama_token) row[predecessor]);
+                if (dp.result_p) {
+                    dp.result_p->push_back(probs[predecessor]);
+                }
             }
 
             if (result.size() < (size_t) params.n_min) {
@@ -1805,10 +1838,7 @@ struct common_speculative_impl_draft_lilicorr final : public common_speculative_
         char lilicorr_meta[32] = {};
         lilicorr_top_k = llama_model_meta_val_str(llama_get_model(this->params.ctx_dft), "lilicorr.candidate_topk", lilicorr_meta, sizeof(lilicorr_meta)) >= 0
                 ? std::atoi(lilicorr_meta) : 0;
-        lilicorr_rows = (size_t) block_size + 1;
-        const size_t lilicorr_slots = (size_t) n_seq * lilicorr_rows;
-        lilicorr_embd.resize(lilicorr_slots * (size_t) n_embd_dec);
-        lilicorr_pos.assign(lilicorr_slots, -1);
+        reserve_catchup_rows((size_t) block_size + 1);
 
         // the context features are read back from h_nextn after a host copy injection
         init({
@@ -1820,12 +1850,21 @@ struct common_speculative_impl_draft_lilicorr final : public common_speculative_
     }
 
 protected:
+    void reserve_catchup_rows(size_t n_rows) override {
+        if (n_rows > lilicorr_rows) {
+            lilicorr_rows = n_rows;
+            const size_t lilicorr_slots = (size_t) n_seq * lilicorr_rows;
+            lilicorr_embd.resize(lilicorr_slots * (size_t) n_embd_dec);
+            lilicorr_pos.assign(lilicorr_slots, -1);
+        }
+    }
+
     void store_context_features(llama_seq_id seq_id, int32_t n_chunk) override {
         // Ordinary DFlash can write to the KV cache, but LiliCorr needs to store embeddings across sequences.
         const float * projected = llama_get_embeddings_nextn(params.ctx_dft);
         if (projected) {
             const size_t seq_offset = (size_t) seq_id * lilicorr_rows;
-            const llama_pos pos_min = std::max(0, batch_inject.tokens.back().pos[0] - block_size);
+            const llama_pos pos_min = std::max(0, batch_inject.tokens.back().pos[0] - (llama_pos) (lilicorr_rows - 1));
             for (int32_t i = 0; i < n_chunk; ++i) {
                 const llama_pos pos = batch_inject.tokens[i].pos[0];
                 if (pos < pos_min) {
@@ -1902,14 +1941,18 @@ public:
 
                 predecessor = (int32_t) std::distance(scores,
                         std::max_element(scores, scores + top_k));
-                if (params.p_min > 0.0f) {
+                if (params.p_min > 0.0f || dp.result_p) {
                     // softmax(scores) at the argmax, i.e. 1 / sum(exp(s_k - s_max))
                     float sum = 0.0f;
                     for (int32_t k = 0; k < top_k; ++k) {
                         sum += std::exp(scores[k] - scores[predecessor]);
                     }
-                    if (1.0f / sum < params.p_min) {
+                    const float p = 1.0f / sum;
+                    if (p < params.p_min) {
                         break;
+                    }
+                    if (dp.result_p) {
+                        dp.result_p->push_back(p);
                     }
                 }
                 result.push_back((llama_token) row[predecessor]);
@@ -2353,6 +2396,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
                 if (dp.result_q) {
                     dp.result_q->emplace_back(cur_p->data, cur_p->data + cur_p->size);
+                }
+                if (dp.result_p) {
+                    dp.result_p->emplace_back(cur_p->data[dp.result_q ? cur_p->selected : 0].p);
                 }
 
                 if (params.n_max <= (int) result.size()) {
@@ -2887,6 +2933,7 @@ struct common_speculative {
     std::vector<common_speculative_impl *> impl_last;
 
     std::vector<double> synth_probs;
+    std::unique_ptr<common_speculative_pruner> pruner;
 };
 
 static common_ngram_map get_common_ngram_map(
@@ -3071,6 +3118,10 @@ int32_t common_speculative_n_max(const common_speculative * spec) {
     }
 
     return n_max;
+}
+
+bool common_speculative_has_ans(const common_speculative * spec) {
+    return spec->pruner != nullptr;
 }
 
 std::vector<double> common_speculative_synth_rates_resolve(const common_params_speculative * spec, int32_t n_max) {
@@ -3488,6 +3539,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         /* .impls       = */ std::move(impls),
         /* .impl_last   = */ std::vector<common_speculative_impl *>(n_seq, nullptr),
         /* .synth_probs = */ {},
+        /* .pruner      = */ nullptr,
     });
 
     const int32_t n_max_configured = common_speculative_n_max(&params);
@@ -3513,6 +3565,16 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         }
         SPC_INF("synthetic acceptance: n_max = %zu, mean length = %.6f, rates = [%s]\n",
                 rates.size(), acceptance_length, string_join(rates_str, ", ").c_str());
+    }
+
+    if (params.ans_requested) {
+        const int32_t n_min = std::clamp(params.draft.n_min, 0, n_max_effective);
+        result->pruner = std::make_unique<common_speculative_pruner>(
+                params.ans_calibration_path, n_max_effective, n_min);
+        for (auto & impl : result->impls) {
+            impl->reserve_catchup_rows((size_t) n_max_effective + 1);
+        }
+        SPC_INF("draft suffix pruning enabled with '%s'\n", params.ans_calibration_path.c_str());
     }
 
     return result.release();
@@ -3567,15 +3629,21 @@ void common_speculative_draft(common_speculative * spec) {
     }
 
     auto & dparams = spec->dparams;
+    const bool use_ans = common_speculative_has_ans(spec);
 
     {
         int n_drafting = 0;
 
-        for (auto & dp : dparams) {
+        for (size_t seq_id = 0; seq_id < dparams.size(); ++seq_id) {
+            auto & dp = dparams[seq_id];
             GGML_ASSERT(!dp.drafting || dp.result->empty());
 
             if (dp.drafting) {
                 n_drafting++;
+                dp.ans_done = false;
+                if (dp.result_p) {
+                    dp.result_p->clear();
+                }
             }
         }
 
@@ -3603,32 +3671,51 @@ void common_speculative_draft(common_speculative * spec) {
             auto & result = *dp.result;
 
             // a new draft has been sampled
-            if (dp.drafting && !result.empty()) {
+            if (!result.empty()) {
                 dp.drafting = false;
 
-                if (dp.n_max > 0) {
-                    if (!result.empty() && (int) result.size() > dp.n_max) {
-                        SPC_DBG("truncating draft to %d tokens\n", dp.n_max);
-                        result.resize(dp.n_max);
+                const size_t n_proposed = result.size();
+                if (dp.n_max > 0 && (int) result.size() > dp.n_max) {
+                    SPC_DBG("truncating draft to %d tokens\n", dp.n_max);
+                    result.resize(dp.n_max);
+                }
 
-                        // trim the candidates only if the drafter produced them (n-gram drafters do not)
-                        if (dp.result_q && !dp.result_q->empty()) {
-                            dp.result_q->resize(dp.n_max);
+                if (dp.result_p) {
+                    common_time_meas tm(impl->t_draft_us, !impl->gen_perf || !use_ans);
+                    auto & probabilities = *dp.result_p;
+                    if (probabilities.size() == n_proposed &&
+                            std::all_of(probabilities.begin(), probabilities.begin() + result.size(),
+                                [](float p) { return p > 0.0f && p <= 1.0f; })) {
+                        probabilities.resize(result.size());
+                        if (use_ans) {
+                            dp.ans_done = true;
+                            const size_t keep = spec->pruner->keep(probabilities);
+                            if (keep < result.size()) {
+                                SPC_DBG("pruning draft from %zu to %zu tokens\n", result.size(), keep);
+                                result.resize(keep);
+                                probabilities.resize(keep);
+                            }
                         }
+                    } else {
+                        probabilities.clear();
                     }
                 }
 
-                if (!result.empty()) {
-                    SPC_DBG("called impl %s, hist size = %zu, call_count = %zu, gen = %zu\n",
-                            common_speculative_type_to_str(impl.get()->type).c_str(), dp.prompt->size(),
-                            impl.get()->n_call_draft, result.size());
+                SPC_DBG("called impl %s, hist size = %zu, call_count = %zu, gen = %zu\n",
+                        common_speculative_type_to_str(impl.get()->type).c_str(), dp.prompt->size(),
+                        impl.get()->n_call_draft, result.size());
 
-                    // remember which implementation was used
-                    spec->impl_last[seq_id] = impl.get();
+                // remember which implementation was used
+                spec->impl_last[seq_id] = impl.get();
 
-                    impl->n_gen_drafts++;
-                    impl->n_gen_tokens += result.size();
-                }
+                impl->n_gen_drafts++;
+                impl->n_gen_tokens += result.size();
+            } else if (dp.result_p) {
+                dp.result_p->clear();
+            }
+
+            if (dp.result_q && dp.result_q->size() > result.size()) {
+                dp.result_q->resize(result.size());
             }
 
             if (dp.drafting) {

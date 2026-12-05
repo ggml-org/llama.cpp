@@ -29,6 +29,8 @@ int32_t common_speculative_n_max(const common_params_speculative * spec);
 // return the max number of draft tokens from the initialized implementations
 int32_t common_speculative_n_max(const common_speculative * spec);
 
+bool common_speculative_has_ans(const common_speculative * spec);
+
 // validate and resolve the unconditional synthetic acceptance rates
 std::vector<double> common_speculative_synth_rates_resolve(const common_params_speculative * spec, int32_t n_max);
 
@@ -60,6 +62,9 @@ struct common_speculative_draft_params {
     // at the end of the draft() call, all drafting flags will be reset to false
     bool drafting = false;
 
+    // set when ANS scores the draft
+    bool ans_done = false;
+
     // overrides individual configurations (-1 disabled)
     // can be used to constraint the max draft based on the remaining context size
     int32_t n_max = -1;
@@ -72,6 +77,9 @@ struct common_speculative_draft_params {
 
     // the generated draft from the last _draft() call
     llama_tokens * result;
+
+    // probability of each proposed token, in draft order
+    std::vector<float> * result_p = nullptr;
 
     // candidate distribution per drafted token; set it to make draft-simple, draft-mtp and draft-dflash2 sample
     std::vector<std::vector<llama_token_data>> * result_q = nullptr;

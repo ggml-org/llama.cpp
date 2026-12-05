@@ -4247,6 +4247,20 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_N_UBATCH"));
     add_opt(common_arg(
+        {"--ans"}, "[on|off]",
+        "adaptive node selection",
+        [](common_params & params, const std::string & value) {
+            params.speculative.ans_requested = parse_bool_value(value);
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_ANS"));
+    add_opt(common_arg(
+        {"--ans-calibration"}, "FNAME",
+        "file carrying calibration data for adaptive node selection",
+        [](common_params & params, const std::string & value) {
+            params.speculative.ans_calibration_path = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_ANS_CALIBRATION"));
+    add_opt(common_arg(
         {"--spec-synth-len"}, "L",
         "target mean synthetic acceptance length, including the target token (benchmarking only)",
         [](common_params & params, const std::string & value) {

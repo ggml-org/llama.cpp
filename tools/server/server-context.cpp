@@ -305,11 +305,13 @@ struct server_slot {
     common_speculative * spec;
 
     llama_tokens spec_draft;
+    std::vector<float> spec_draft_p;
 
     // draft candidates per token in spec_draft; only draft-simple and draft-mtp fill it
     std::vector<std::vector<llama_token_data>> spec_draft_q;
     llama_tokens spec_prompt;
     std::vector<int32_t> spec_i_batch;
+    int32_t spec_dead_rows = 0;
     common_prompt_checkpoint spec_ckpt;
     bool spec_is_replay = false;
     std::mt19937 spec_synth_rng;
@@ -442,6 +444,7 @@ struct server_slot {
         SLT_DBG(*this, "%s", "\n");
 
         spec_is_replay = false;
+        spec_dead_rows = 0;
 
         last_nl_pos    = 0;
         generated      = {};
@@ -632,7 +635,7 @@ struct server_slot {
         bool add_ok = true;
         // the audio stream has no token before the first step, track the position with a dummy token
         const llama_token tok_track = sampled == LLAMA_TOKEN_NULL ? 0 : sampled;
-        if (spec_draft.empty()) {
+        if (spec_draft.empty() && spec_dead_rows == 0) {
             // no speculative decoding
             i_batch = batch.size();
 
@@ -674,6 +677,11 @@ struct server_slot {
             add_ok &= batch.add(id, sampled, pos0++, true, false);
             for (auto token : spec_draft) {
                 add_ok &= batch.add(this->id, token, pos0++, true, false);
+            }
+            // Causal tail rows do not affect live logits. Rollback removes them with the rejected suffix.
+            const llama_token dead_token = spec_draft.empty() ? sampled : spec_draft.back();
+            for (int32_t i = 0; i < spec_dead_rows; ++i) {
+                add_ok &= batch.add(this->id, dead_token, pos0++, true, false);
             }
         }
 
@@ -3851,6 +3859,7 @@ private:
             }
 
             generating.push_back(&slot);
+            slot.spec_dead_rows = 0;
 
             if (spec) {
                 common_speculative_get_draft_params(spec.get(), slot.id).drafting = false;
@@ -3885,15 +3894,18 @@ private:
 
                         slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
 
+                        const bool spec_ans    = common_speculative_has_ans(spec.get());
                         const bool spec_reject = slot.use_spec_rejection();
 
                         common_speculative_get_draft_params(spec.get(), slot.id) = {
                             /* .drafting = */ true,
+                            /* .ans_done = */ false,
                             /* .n_max    = */ n_draft_max,
                             /* .pos0     = */ slot.prompt.tokens.pos_next(),
                             /* .id_last  = */ slot.sampled,
                             /* .prompt   = */ &slot.spec_prompt,
                             /* .result   = */ &slot.spec_draft,
+                            /* .result_p = */ spec_ans ? &slot.spec_draft_p : nullptr,
                             /* .result_q = */ spec_reject ? &slot.spec_draft_q : nullptr,
                             /* .temp     = */ slot.task->params.sampling.temp,
                             /* .seed     = */ slot.task->params.sampling.seed,
@@ -3917,6 +3929,12 @@ private:
             auto & draft = slot.spec_draft;
             auto & ckpt  = slot.spec_ckpt;
 
+            const auto & dp = common_speculative_get_draft_params(spec.get(), slot.id);
+            if (dp.ans_done) {
+                const int32_t draft_limit = std::min(dp.n_max, common_speculative_n_max(spec.get()));
+                slot.spec_dead_rows = draft_limit - (int32_t) draft.size();
+            }
+
             slot.stats.n_draft_tokens += draft.size();
 
             // TODO: avoid restoring the draft context and re-evaluating the drafted tokens when not needed [TAG_SPEC_AVOID_DRAFT_REEVAL]
@@ -3932,13 +3950,14 @@ private:
                 }
             }
 
-            if (!draft.empty()) {
+            const size_t n_draft_physical = draft.size() + slot.spec_dead_rows;
+            if (n_draft_physical > 0) {
+                const bool use_ckpt_dft_rs =
+                    ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft_physical > llama_n_rs_seq(ctx_dft);
                 const bool use_ckpt_tgt =
                     ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
-                   (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && draft.size() > llama_n_rs_seq(ctx_tgt));
-
-                const bool use_ckpt_dft =
-                   (ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && draft.size() > llama_n_rs_seq(ctx_dft));
+                    (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft_physical > llama_n_rs_seq(ctx_tgt)) ||
+                    use_ckpt_dft || use_ckpt_dft_rs;
 
                 if (use_ckpt_tgt) {
                     //const int64_t t_start = ggml_time_us();
@@ -3954,7 +3973,7 @@ private:
                             (float) ckpt.data_dft.size() / 1024 / 1024);
                 }
 
-                if (use_ckpt_dft) {
+                if (use_ckpt_dft_rs) {
                     ckpt.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
                 }
             }
@@ -4784,6 +4803,10 @@ private:
                     throw std::runtime_error(string_format("speculative batch index %d is not inside the current sub-batch [%d, %d)", i, off, off + n_batch_tokens));
                 }
             }
+            if (slot.spec_dead_rows > 0 && !slot.spec_i_batch.empty() &&
+                    !is_inside_view(slot.spec_i_batch.back() + slot.spec_dead_rows)) {
+                throw std::runtime_error("speculative batch padding is not inside the current sub-batch");
+            }
         });
 
         auto accept_special_token = [&](server_slot & slot, llama_token token) {
@@ -4839,7 +4862,7 @@ private:
                 return;
             }
 
-            if (slot.can_speculate() && !slot.spec_draft.empty()) {
+            if (slot.can_speculate() && !slot.spec_i_batch.empty()) {
                 return; // sample using speculative decoding
             }
 
@@ -4892,15 +4915,14 @@ private:
 
         // speculative decoding - main model sample and accept
         iterate(slots, [&](server_slot & slot) {
-            if (slot.state != SLOT_STATE_GENERATING || !slot.can_speculate() ||
-                    slot.spec_draft.empty() || slot.spec_i_batch.empty()) {
+            if (slot.state != SLOT_STATE_GENERATING || !slot.can_speculate() || slot.spec_i_batch.empty()) {
                 return;
             }
 
             // save the original draft size
             const size_t n_draft = slot.spec_draft.size();
 
-            GGML_ASSERT(n_draft > 0);
+            GGML_ASSERT(n_draft > 0 || slot.spec_dead_rows > 0);
 
             // batch indices of the draft tokens, used to get the token probabilities below
             auto spec_i_batch = std::move(slot.spec_i_batch);
@@ -4932,12 +4954,17 @@ private:
 
                 GGML_ASSERT(accepted.size() >= 1);
 
-                const uint32_t n_rollback = slot.spec_draft.size() + 1 - accepted.size();
+                const size_t n_draft_physical = n_draft + slot.spec_dead_rows;
+                const uint32_t n_rollback = n_draft_physical + 1 - accepted.size();
 
                 // the recurrent snapshots are only guaranteed for batches of up to n_rs_seq + 1 tokens, so a longer draft uses its checkpoint
+                const bool use_ckpt_dft =
+                    ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
+                    (ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft_physical > llama_n_rs_seq(slot.ctx_dft));
                 const bool use_ckpt_tgt =
                     ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
-                    (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt));
+                    (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft_physical > llama_n_rs_seq(slot.ctx_tgt)) ||
+                    use_ckpt_dft;
 
                 // check for partial draft acceptance
                 if (n_rollback > 0) {
@@ -4956,7 +4983,7 @@ private:
 
                         GGML_ASSERT(ckpt.load_tgt(slot.ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
 
-                        if (slot.ctx_dft) {
+                        if (use_ckpt_dft) {
                             GGML_ASSERT(ckpt.load_dft(slot.ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
                         }
 
