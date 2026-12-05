@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <array>
 #include <cassert>
+#include <cerrno>
 #include <chrono>
 #include <cinttypes>
 #include <clocale>
@@ -11,6 +12,7 @@
 #include <ctime>
 #include <iterator>
 #include <map>
+#include <memory>
 #include <numeric>
 #include <regex>
 #include <sstream>
@@ -42,148 +44,248 @@ static uint64_t get_time_ns() {
     return std::chrono::nanoseconds(clock::now().time_since_epoch()).count();
 }
 
+struct energy_delta {
+    double joules      = 0.0;
+    double dram_joules = 0.0;
+    bool   has_dram    = false;
+    bool   valid       = false;
+};
+
+struct energy_reader {
+    virtual ~energy_reader() {}
+
+    virtual const char * name() const = 0;
+    virtual bool         init(std::string & err) = 0;
+    virtual bool         begin() = 0;
+    virtual energy_delta end() = 0;
+};
+
 #if defined(__linux__)
 struct rapl_domain {
     std::string path;
     uint64_t    max_range_uj = 0;
 };
 
-struct rapl_reading {
-    std::vector<uint64_t> pkg_uj;
-    std::vector<uint64_t> dram_uj;
-    bool                  valid = false;
-};
+struct rapl_energy_reader : public energy_reader {
+    static constexpr uint64_t default_max_range_uj = 262143328850ULL;
 
-class rapl_monitor {
-public:
-    static uint64_t read_uj(const char * path) {
-        FILE * f = fopen(path, "r");
-        if (!f) return 0;
+    std::vector<rapl_domain> pkg_domains;
+    std::vector<rapl_domain> dram_domains;
+    std::vector<uint64_t>    pkg_start_uj;
+    std::vector<uint64_t>    pkg_end_uj;
+    std::vector<uint64_t>    dram_start_uj;
+    std::vector<uint64_t>    dram_end_uj;
+    bool                     begin_valid      = false;
+    bool                     dram_start_valid = false;
+
+    const char * name() const override {
+        return "rapl";
+    }
+
+    static bool read_uj(const std::string & path, uint64_t & out, int * out_errno = nullptr) {
+        FILE * f = fopen(path.c_str(), "r");
+        if (!f) {
+            if (out_errno) {
+                *out_errno = errno;
+            }
+            return false;
+        }
         uint64_t val = 0;
-        if (fscanf(f, "%" PRIu64, &val) != 1) val = 0;
+        bool ok = fscanf(f, "%" PRIu64, &val) == 1;
         fclose(f);
-        return val;
-    }
-
-    static const std::vector<rapl_domain> & get_pkg_domains() {
-        static std::vector<rapl_domain> domains;
-        static bool initialized = false;
-        if (!initialized) {
-            init_domains(domains, true);
-            initialized = true;
-        }
-        return domains;
-    }
-
-    static const std::vector<rapl_domain> & get_dram_domains() {
-        static std::vector<rapl_domain> domains;
-        static bool initialized = false;
-        if (!initialized) {
-            init_domains(domains, false);
-            initialized = true;
-        }
-        return domains;
-    }
-
-    static void init_domains(std::vector<rapl_domain> & out, bool pkg_mode) {
-        for (int pkg_idx = 0; pkg_idx < 8; ++pkg_idx) {
-            char base_path[256];
-            snprintf(base_path, sizeof(base_path), "/sys/class/powercap/intel-rapl/intel-rapl:%d", pkg_idx);
-            char name_path[512];
-            snprintf(name_path, sizeof(name_path), "%s/name", base_path);
-            FILE * fn = fopen(name_path, "r");
-            if (!fn) break;
-            char name_buf[32] = {0};
-            if (fscanf(fn, "%31s", name_buf) != 1) {
-                fclose(fn);
-                continue;
+        if (!ok) {
+            if (out_errno) {
+                *out_errno = 0;
             }
-            fclose(fn);
+            return false;
+        }
+        out = val;
+        return true;
+    }
 
-            if (strncmp(name_buf, "package", 7) != 0) {
-                continue;
-            }
-
-            if (pkg_mode) {
-                char energy_path[512], max_path[512];
-                snprintf(energy_path, sizeof(energy_path), "%s/energy_uj", base_path);
-                snprintf(max_path, sizeof(max_path), "%s/max_energy_range_uj", base_path);
-                uint64_t max_range = read_uj(max_path);
-                if (max_range == 0) max_range = 262143328850ULL;
-                out.push_back({energy_path, max_range});
+    static bool compute_delta_uj(const std::vector<rapl_domain> & domains,
+                                 const std::vector<uint64_t> & before,
+                                 const std::vector<uint64_t> & after,
+                                 uint64_t & out_delta_uj) {
+        if (domains.empty() || before.size() != domains.size() || after.size() != domains.size()) {
+            return false;
+        }
+        uint64_t total = 0;
+        for (size_t i = 0; i < domains.size(); ++i) {
+            uint64_t b  = before[i];
+            uint64_t a  = after[i];
+            uint64_t mr = domains[i].max_range_uj;
+            if (a >= b) {
+                total += a - b;
+            } else if (b <= mr) {
+                total += (mr - b) + a;
             } else {
-                for (int sub = 0; sub < 8; ++sub) {
-                    char sub_name_path[512];
-                    snprintf(sub_name_path, sizeof(sub_name_path), "%s/intel-rapl:%d:%d/name", base_path, pkg_idx, sub);
-                    FILE * fsub = fopen(sub_name_path, "r");
-                    if (!fsub) continue;
-                    char sub_name[32] = {0};
-                    if (fscanf(fsub, "%31s", sub_name) == 1 && strcmp(sub_name, "dram") == 0) {
-                        char energy_path[512], max_path[512];
-                        snprintf(energy_path, sizeof(energy_path), "%s/intel-rapl:%d:%d/energy_uj", base_path, pkg_idx, sub);
-                        snprintf(max_path, sizeof(max_path), "%s/intel-rapl:%d:%d/max_energy_range_uj", base_path, pkg_idx, sub);
-                        uint64_t max_range = read_uj(max_path);
-                        if (max_range == 0) max_range = 262143328850ULL;
-                        out.push_back({energy_path, max_range});
-                    }
-                    fclose(fsub);
+                return false;
+            }
+        }
+        out_delta_uj = total;
+        return true;
+    }
+
+    bool init(std::string & err) override {
+        pkg_domains.clear();
+        dram_domains.clear();
+
+        bool saw_rapl   = false;
+        bool saw_eacces = false;
+
+        for (int pkg_idx = 0; pkg_idx < 8; ++pkg_idx) {
+            std::string base_path = "/sys/class/powercap/intel-rapl/intel-rapl:" + std::to_string(pkg_idx);
+            std::string name_path = base_path + "/name";
+            FILE * fn = fopen(name_path.c_str(), "r");
+            if (!fn) {
+                break;
+            }
+            saw_rapl = true;
+            char name_buf[32] = { 0 };
+            bool got_name = fscanf(fn, "%31s", name_buf) == 1;
+            fclose(fn);
+            if (!got_name || strncmp(name_buf, "package", 7) != 0) {
+                continue;
+            }
+
+            std::string energy_path = base_path + "/energy_uj";
+            uint64_t probe = 0;
+            int open_err = 0;
+            if (!read_uj(energy_path, probe, &open_err)) {
+                if (open_err == EACCES) {
+                    saw_eacces = true;
+                }
+                continue;
+            }
+
+            uint64_t max_range = 0;
+            if (!read_uj(base_path + "/max_energy_range_uj", max_range) || max_range == 0) {
+                max_range = default_max_range_uj;
+            }
+            pkg_domains.push_back({ energy_path, max_range });
+
+            for (int sub = 0; sub < 8; ++sub) {
+                std::string sub_base = base_path + "/intel-rapl:" + std::to_string(pkg_idx) + ":" + std::to_string(sub);
+                FILE * fsub = fopen((sub_base + "/name").c_str(), "r");
+                if (!fsub) {
+                    continue;
+                }
+                char sub_name[32] = { 0 };
+                bool is_dram = fscanf(fsub, "%31s", sub_name) == 1 && strcmp(sub_name, "dram") == 0;
+                fclose(fsub);
+                if (!is_dram) {
+                    continue;
+                }
+
+                std::string sub_energy_path = sub_base + "/energy_uj";
+                if (!read_uj(sub_energy_path, probe)) {
+                    continue;
+                }
+                uint64_t sub_max = 0;
+                if (!read_uj(sub_base + "/max_energy_range_uj", sub_max) || sub_max == 0) {
+                    sub_max = default_max_range_uj;
+                }
+                dram_domains.push_back({ sub_energy_path, sub_max });
+            }
+        }
+
+        if (pkg_domains.empty()) {
+            if (saw_eacces) {
+                err = "RAPL sysfs exists but read permission was denied (EACCES) by kernel Platypus mitigation (CVE-2020-8694); energy telemetry disabled.\n"
+                      "  To enable unprivileged energy telemetry, grant read access:\n"
+                      "    sudo chmod -R a+r /sys/class/powercap/intel-rapl\n"
+                      "  or configure a udev rule (/etc/udev/rules.d/99-rapl.rules).";
+            } else if (saw_rapl) {
+                err = "no active package domains discovered under /sys/class/powercap/intel-rapl; energy telemetry disabled";
+            } else {
+                err = "RAPL sysfs interface (/sys/class/powercap/intel-rapl) is not available; energy telemetry disabled";
+            }
+            return false;
+        }
+
+        pkg_start_uj.assign(pkg_domains.size(), 0);
+        pkg_end_uj.assign(pkg_domains.size(), 0);
+        dram_start_uj.assign(dram_domains.size(), 0);
+        dram_end_uj.assign(dram_domains.size(), 0);
+        return true;
+    }
+
+    bool begin() override {
+        begin_valid      = false;
+        dram_start_valid = false;
+        if (pkg_domains.empty()) {
+            return false;
+        }
+        for (size_t i = 0; i < pkg_domains.size(); ++i) {
+            if (!read_uj(pkg_domains[i].path, pkg_start_uj[i])) {
+                return false;
+            }
+        }
+        begin_valid = true;
+
+        if (!dram_domains.empty()) {
+            dram_start_valid = true;
+            for (size_t i = 0; i < dram_domains.size(); ++i) {
+                if (!read_uj(dram_domains[i].path, dram_start_uj[i])) {
+                    dram_start_valid = false;
+                    break;
                 }
             }
         }
+        return true;
     }
 
-    static rapl_reading sample() {
-        rapl_reading r;
-        const auto & pkg_doms = get_pkg_domains();
-        const auto & dram_doms = get_dram_domains();
-
-        if (pkg_doms.empty()) return r;
-
-        for (const auto & dom : pkg_doms) {
-            uint64_t uj = read_uj(dom.path.c_str());
-            r.pkg_uj.push_back(uj);
+    energy_delta end() override {
+        energy_delta delta;
+        if (!begin_valid) {
+            return delta;
         }
-        for (const auto & dom : dram_doms) {
-            uint64_t uj = read_uj(dom.path.c_str());
-            r.dram_uj.push_back(uj);
+        begin_valid = false;
+
+        for (size_t i = 0; i < pkg_domains.size(); ++i) {
+            if (!read_uj(pkg_domains[i].path, pkg_end_uj[i])) {
+                return delta;
+            }
         }
-        r.valid = !r.pkg_uj.empty() && r.pkg_uj[0] > 0;
-        return r;
-    }
-
-    static double compute_joules(const rapl_reading & before, const rapl_reading & after) {
-        if (!before.valid || !after.valid) return 0.0;
-        const auto & pkg_doms = get_pkg_domains();
-        if (before.pkg_uj.size() != pkg_doms.size() || after.pkg_uj.size() != pkg_doms.size()) return 0.0;
-
-        uint64_t total_delta_uj = 0;
-        for (size_t i = 0; i < pkg_doms.size(); ++i) {
-            uint64_t b = before.pkg_uj[i];
-            uint64_t a = after.pkg_uj[i];
-            uint64_t mr = pkg_doms[i].max_range_uj;
-            uint64_t delta = (a >= b) ? (a - b) : (a + mr - b);
-            total_delta_uj += delta;
+        uint64_t pkg_delta_uj = 0;
+        if (!compute_delta_uj(pkg_domains, pkg_start_uj, pkg_end_uj, pkg_delta_uj)) {
+            return delta;
         }
-        return (double) total_delta_uj / 1e6;
-    }
+        delta.joules = (double) pkg_delta_uj / 1e6;
+        delta.valid  = true;
 
-    static double compute_dram_joules(const rapl_reading & before, const rapl_reading & after) {
-        if (!before.valid || !after.valid) return 0.0;
-        const auto & dram_doms = get_dram_domains();
-        if (before.dram_uj.size() != dram_doms.size() || after.dram_uj.size() != dram_doms.size() || dram_doms.empty()) return 0.0;
-
-        uint64_t total_delta_uj = 0;
-        for (size_t i = 0; i < dram_doms.size(); ++i) {
-            uint64_t b = before.dram_uj[i];
-            uint64_t a = after.dram_uj[i];
-            uint64_t mr = dram_doms[i].max_range_uj;
-            uint64_t delta = (a >= b) ? (a - b) : (a + mr - b);
-            total_delta_uj += delta;
+        if (dram_start_valid && !dram_domains.empty()) {
+            bool dram_ok = true;
+            for (size_t i = 0; i < dram_domains.size(); ++i) {
+                if (!read_uj(dram_domains[i].path, dram_end_uj[i])) {
+                    dram_ok = false;
+                    break;
+                }
+            }
+            uint64_t dram_delta_uj = 0;
+            if (dram_ok && compute_delta_uj(dram_domains, dram_start_uj, dram_end_uj, dram_delta_uj)) {
+                delta.dram_joules = (double) dram_delta_uj / 1e6;
+                delta.has_dram    = true;
+            }
         }
-        return (double) total_delta_uj / 1e6;
+        return delta;
     }
 };
 #endif
+
+static std::unique_ptr<energy_reader> create_energy_reader(std::string & err) {
+#if defined(__linux__)
+    std::unique_ptr<energy_reader> reader(new rapl_energy_reader());
+    if (reader->init(err)) {
+        return reader;
+    }
+    return nullptr;
+#else
+    err = "energy telemetry (-e) is only supported on Linux via RAPL sysfs";
+    return nullptr;
+#endif
+}
 
 static bool tensor_buft_override_equal(const llama_model_tensor_buft_override& a, const llama_model_tensor_buft_override& b) {
     if (a.pattern != b.pattern) {
@@ -1174,7 +1276,7 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
                 params.progress = true;
             } else if (arg == "--no-warmup") {
                 params.no_warmup = true;
-            } else if (arg == "-e" || arg == "--energy" || arg == "-pe" || arg == "--print-energy") {
+            } else if (arg == "-e" || arg == "--energy") {
                 params.energy = true;
             } else if (arg == "-fitt" || arg == "--fit-target") {
                 if (++i >= argc) {
@@ -1696,7 +1798,6 @@ struct test {
     double stdev_ts() const { return ::stdev(get_ts()); }
 
     double avg_joules() const { return samples_joules.empty() ? 0.0 : ::avg(samples_joules); }
-    double stdev_joules() const { return samples_joules.empty() ? 0.0 : ::stdev(samples_joules); }
     double avg_dram_joules() const { return samples_dram_joules.empty() ? 0.0 : ::avg(samples_dram_joules); }
 
     double avg_j_tok() const {
@@ -1892,7 +1993,7 @@ struct printer {
     FILE * fout;
     bool   energy = false;
 
-    virtual void print_header(const cmd_params & params) { this->energy = params.energy; (void) params; }
+    virtual void print_header(const cmd_params & params) { this->energy = params.energy; }
 
     virtual void print_test(const test & t) = 0;
 
@@ -1988,10 +2089,6 @@ struct json_printer : public printer {
 };
 
 struct jsonl_printer : public printer {
-    void print_header(const cmd_params & params) override {
-        printer::print_header(params);
-    }
-
     void print_fields(const std::vector<std::string> & fields, const std::vector<std::string> & values) {
         assert(fields.size() == values.size());
         for (size_t i = 0; i < fields.size(); i++) {
@@ -2144,6 +2241,7 @@ struct markdown_printer : public printer {
     }
 
     void print_header(const cmd_params & params) override {
+        printer::print_header(params);
         // select fields to print
         fields.emplace_back("model");
         fields.emplace_back("size");
@@ -2480,38 +2578,14 @@ int llama_bench(int argc, char ** argv) {
 
     cmd_params params = parse_cmd_params(argc, argv);
 
+    std::unique_ptr<energy_reader> e_reader;
     if (params.energy) {
-#if !defined(__linux__)
-        fprintf(stderr, "%s: warning: energy telemetry (-e) is only supported on Linux via RAPL sysfs\n", __func__);
-        params.energy = false;
-#else
-        const auto & pkg_doms = rapl_monitor::get_pkg_domains();
-        if (pkg_doms.empty()) {
-            FILE * fcheck = fopen("/sys/class/powercap/intel-rapl/intel-rapl:0/name", "r");
-            if (fcheck) {
-                fclose(fcheck);
-                FILE * fe = fopen("/sys/class/powercap/intel-rapl/intel-rapl:0/energy_uj", "r");
-                if (!fe && errno == EACCES) {
-                    fprintf(stderr, "%s: warning: RAPL sysfs exists but read permission was denied (EACCES) by kernel Platypus mitigation (CVE-2020-8694).\n"
-                                    "  To enable unprivileged energy telemetry, grant read access:\n"
-                                    "    sudo chmod -R a+r /sys/class/powercap/intel-rapl\n"
-                                    "  or configure a udev rule (/etc/udev/rules.d/99-rapl.rules).\n", __func__);
-                } else {
-                    if (fe) fclose(fe);
-                    fprintf(stderr, "%s: warning: no active package domains discovered under /sys/class/powercap/intel-rapl; energy telemetry disabled\n", __func__);
-                }
-            } else {
-                fprintf(stderr, "%s: warning: RAPL sysfs interface (/sys/class/powercap/intel-rapl) is not available; energy telemetry disabled\n", __func__);
-            }
+        std::string energy_err;
+        e_reader = create_energy_reader(energy_err);
+        if (!e_reader) {
+            fprintf(stderr, "%s: warning: %s\n", __func__, energy_err.c_str());
             params.energy = false;
-        } else {
-            rapl_reading check = rapl_monitor::sample();
-            if (!check.valid) {
-                fprintf(stderr, "%s: warning: unable to read RAPL energy counters; energy telemetry disabled\n", __func__);
-                params.energy = false;
-            }
         }
-#endif
     }
 
     auto * cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
@@ -2739,12 +2813,9 @@ int llama_bench(int argc, char ** argv) {
                 }
             }
 
-#if defined(__linux__)
-            rapl_reading rapl_start;
-            if (params.energy) {
-                rapl_start = rapl_monitor::sample();
+            if (e_reader) {
+                e_reader->begin();
             }
-#endif
             uint64_t t_start = get_time_ns();
 
             if (t.n_prompt > 0) {
@@ -2776,13 +2847,15 @@ int llama_bench(int argc, char ** argv) {
 
             uint64_t t_ns = get_time_ns() - t_start;
             t.samples_ns.push_back(t_ns);
-#if defined(__linux__)
-            if (params.energy) {
-                rapl_reading rapl_end = rapl_monitor::sample();
-                t.samples_joules.push_back(rapl_monitor::compute_joules(rapl_start, rapl_end));
-                t.samples_dram_joules.push_back(rapl_monitor::compute_dram_joules(rapl_start, rapl_end));
+            if (e_reader) {
+                energy_delta delta = e_reader->end();
+                if (delta.valid) {
+                    t.samples_joules.push_back(delta.joules);
+                    if (delta.has_dram) {
+                        t.samples_dram_joules.push_back(delta.dram_joules);
+                    }
+                }
             }
-#endif
         }
 
         if (p) {
