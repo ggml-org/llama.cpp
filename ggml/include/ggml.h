@@ -583,8 +583,6 @@ extern "C" {
     GGML_API void    ggml_time_init(void); // call this once at the beginning of the program
     GGML_API int64_t ggml_time_ms(void);
     GGML_API int64_t ggml_time_us(void);
-    // G3f trace (GGML_TRACE=<file>): host-clock event log for multi-GPU timelines; tag must be a string literal
-    GGML_API void    ggml_trace(const char * tag, int64_t a, int64_t b);
     GGML_API int64_t ggml_cycles(void);
     GGML_API int64_t ggml_cycles_per_ms(void);
 

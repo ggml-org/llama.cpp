@@ -2422,11 +2422,9 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
             { static int n_ = 0; if (getenv("GGML_SCHED_WHY") && n_++ < 6) fprintf(stderr, "[sched] sync site 4 split %d of %d (backend %d)\n", split_id, sched->n_splits, split_backend_id); }
             ggml_backend_synchronize(split_backend);
         }
-        ggml_trace("iw1", split_backend_id, 0);   // arc/boundary: waited for the split backend (or not)
         t_in1 = time_it ? ggml_time_us() : 0;
         ggml_backend_tensor_copy(input, input_cpy);
         in_done();
-        ggml_trace("iu1", (int64_t) ggml_nbytes(input), strstr(input->name, "mask") != NULL ? 1 : 0);
         return false;
     }
 
@@ -2462,7 +2460,6 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
         ggml_backend_dev_type(ggml_backend_get_device(input_backend)) == GGML_BACKEND_DEVICE_TYPE_CPU &&
         ggml_backend_buffer_is_host(input->buffer)) {
         ggml_backend_tensor_copy(input, input_cpy);
-        ggml_trace("hu1", (int64_t) ggml_nbytes(input), 0);
         return false; // synchronous copy: no host read left pending
     }
 
@@ -2502,7 +2499,6 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
         }
         ggml_backend_tensor_copy(input, input_cpy);
     }
-    ggml_trace("hu1", (int64_t) ggml_nbytes(input), 1);   // arc/boundary trace
     return false;
 }
 
@@ -2584,9 +2580,7 @@ static enum ggml_status ggml_backend_sched_compute_splits_impl(ggml_backend_sche
 
 static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t sched) {
     if (!ggml_sched_timing_on()) {
-        ggml_trace("gr0", sched->n_splits, 0);
         enum ggml_status st0 = ggml_backend_sched_compute_splits_impl(sched);
-        ggml_trace("gr1", sched->n_splits, 0);
         return st0;
     }
     const int64_t t0 = ggml_time_us();
@@ -2705,7 +2699,6 @@ static enum ggml_status ggml_backend_sched_compute_split_one(ggml_backend_sched_
         // this split, the allocator may have reused buffer regions across splits
         if (split->n_inputs == 0 && prev_backend_id >= 0 && prev_backend_id != split_backend_id &&
             !ggml_sched_ordered(sched->backends[prev_backend_id])) {  // GGML_SCHED_ORDERED: its outputs were snapshotted when queued
-            ggml_trace("es0", prev_backend_id, split_backend_id);
             if (sched->events[prev_backend_id][sched->cur_copy] != NULL) {
                 { static int n_ = 0; if (getenv("GGML_SCHED_WHY") && n_++ < 6) fprintf(stderr, "[sched] sync site 1 split %d of %d (backend %d)\n", split_id, sched->n_splits, split_backend_id); }
                 ggml_backend_event_synchronize(sched->events[prev_backend_id][sched->cur_copy]);
@@ -2715,7 +2708,6 @@ static enum ggml_status ggml_backend_sched_compute_split_one(ggml_backend_sched_
             }
         }
 
-        ggml_trace("cp0", split_backend_id, split->n_inputs);
         // arc/boundary: GGML_META_PREPLAN=1 (unset = off): the tensor-split backend plans this split's graph before
         // the input copies (which may wait for the cards), so that the first segment follows the last copy at once
         {
@@ -2751,14 +2743,11 @@ static enum ggml_status ggml_backend_sched_compute_split_one(ggml_backend_sched_
                 }
             }
             if (ahead) {
-                ggml_trace("ra0", split_backend_id, split->n_inputs);
                 g_sched_ran_ahead = true;
             } else {
-                ggml_trace("os0", split_backend_id, split->n_inputs);
                 if (!ggml_sched_input_nosync(split_backend)) {
                     ggml_backend_synchronize(split_backend);
                 }
-                ggml_trace("os1", split_backend_id, split->n_inputs);
             }
             g_sched_split_synced = true;
         }
@@ -2816,7 +2805,6 @@ static enum ggml_status ggml_backend_sched_compute_split_one(ggml_backend_sched_
         }
 
         g_sched_split_synced = false;
-        ggml_trace("cp1", split_backend_id, split->graph.n_nodes);
         const int64_t t_comp0 = timing ? ggml_time_us() : 0;
         if (timing) {
             g_st_copy_us[split_backend_id] += t_comp0 - t_copy0;
@@ -2831,7 +2819,6 @@ static enum ggml_status ggml_backend_sched_compute_split_one(ggml_backend_sched_
         }
         if (!sched->callback_eval) {
             enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
-            ggml_trace("ca1", split_backend_id, split->graph.n_nodes);
             if (timing) {
                 g_st_comp_us[split_backend_id] += ggml_time_us() - t_comp0;
             }
@@ -2888,7 +2875,6 @@ static enum ggml_status ggml_backend_sched_compute_split_one(ggml_backend_sched_
             sched->events[split_backend_id][sched->cur_copy] == NULL) {
             struct ggml_backend_sched_split * nx = &splits[split_id + 1];
             ggml_backend_t nx_backend = sched->backends[nx->backend_id];
-            int n_pre = 0;
             for (int input_id = 0; input_id < nx->n_inputs; input_id++) {
                 struct ggml_tensor * in = nx->inputs[input_id];
                 if ((in->flags & GGML_TENSOR_FLAG_INPUT) || ggml_backend_sched_is_host_weight(in)) {
@@ -2899,11 +2885,8 @@ static enum ggml_status ggml_backend_sched_compute_split_one(ggml_backend_sched_
                     continue;
                 }
                 struct ggml_tensor * in_cpy = tensor_copy(in, nx->backend_id, sched->cur_copy);
-                if (g_sched_precopy_fn(in_backend, nx_backend, in, in_cpy)) {
-                    n_pre++;
-                }
+                g_sched_precopy_fn(in_backend, nx_backend, in, in_cpy);
             }
-            ggml_trace("pc1", split_backend_id, n_pre);
             if (precopy_follows) {
                 g_sched_precopy_ctl_fn(split_backend, 2);
             }
@@ -2939,7 +2922,6 @@ enum ggml_status ggml_backend_sched_graph_compute_lockstep(ggml_backend_sched_t 
     if (g_sched_precopy_fn != NULL) {
         g_sched_precopy_fn(NULL, NULL, NULL, NULL);
     }
-    ggml_trace("ls0", sched_a->n_splits, sched_b->n_splits);
     g_sched_lockstep = true;
     enum ggml_status st = GGML_STATUS_SUCCESS;
     int prev_a = -1;
@@ -2964,7 +2946,6 @@ enum ggml_status ggml_backend_sched_graph_compute_lockstep(ggml_backend_sched_t 
             ggml_backend_synchronize(sched_b->backends[b]);
         }
     }
-    ggml_trace("ls1", sched_a->n_splits, sched_b->n_splits);
     return st;
 }
 
@@ -3171,8 +3152,6 @@ bool ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgra
     sched->gc_last_gf = NULL;
 
     ggml_backend_sched_split_graph(sched, graph);
-    ggml_trace("sg1", graph->n_nodes, graph->n_leafs);   // arc/boundary: split done; a/b = nodes / leafs of the graph
-    ggml_trace("sg2", sched->graph.n_nodes, sched->n_splits);   // (no time) nodes of the scheduler's copy / splits
 
     if (!ggml_backend_sched_alloc_splits(sched)) {
         return false;

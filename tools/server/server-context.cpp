@@ -2336,7 +2336,6 @@ private:
 
         if (ctx_dft) {
             ctx_dft_seq_rm_type = common_context_can_seq_rm(ctx_dft);
-            ggml_trace("rmt", (int64_t) ctx_tgt_seq_rm_type, (int64_t) ctx_dft_seq_rm_type);
             SRV_INF("G3f: seq_rm types tgt=%d dft=%d (NO/PART/FULL/RS enum order in common.h)\n", (int) ctx_tgt_seq_rm_type, (int) ctx_dft_seq_rm_type);
         }
 
@@ -5492,9 +5491,7 @@ private:
                                 llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id));
 
                         if (use_ckpt_dft) {
-                            ggml_trace("ckd0", slot.id, 0);
                             slot.spec_ckpt.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
-                            ggml_trace("ckd1", slot.id, 0);
                         }
 
                         slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
@@ -5525,9 +5522,7 @@ private:
         if (!drafting.empty()) {
             queue_tasks.yield_to_queue([&]() {
                 srv_ht_scope ht_draft(SRV_HT_DRAFT);
-                ggml_trace("spd0", 0, 0);
                 common_speculative_draft(spec.get());
-                ggml_trace("spd1", 0, 0);
             });
         }
 
@@ -5547,9 +5542,7 @@ private:
 
             if (ctx_dft) {
                 if (use_ckpt_dft) {
-                    ggml_trace("ckl0", slot.id, 0);
                     GGML_ASSERT(ckpt.load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
-                    ggml_trace("ckl1", slot.id, 0);
                 }
 
                 // LLAMA_RS_STRIDE: the target lacks the spec_replay_n accepted tokens that it decodes again in this step
@@ -5614,9 +5607,7 @@ private:
 
                     // the host checkpoint: always, except with a device checkpoint in mode 1 (mode 2 keeps both to compare)
                     if (!slot.spec_tape_devsaved || srv_spec_tape_mode() == 2) {
-                        ggml_trace("ckt0", slot.id, 0);
                         ckpt.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
-                        ggml_trace("ckt1", slot.id, 0);
                         srv_ht_add(SRV_HT_N_CKPT_SAVE, 1);
                         srv_ht_add(SRV_HT_CKPT_SAVE_BYTES, (int64_t) ckpt.data_tgt.size());
                         slot.stg2_host_ckpt = true;
@@ -5632,9 +5623,7 @@ private:
                 }
 
                 if (use_ckpt_dft) {
-                    ggml_trace("ckd0", slot.id, 0);
                     ckpt.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
-                    ggml_trace("ckd1", slot.id, 0);
                 }
             }
         });
@@ -6583,9 +6572,7 @@ private:
             }
             queue_tasks.yield_to_queue([&]() {
                 srv_ht_scope ht_spp(SRV_HT_SPEC_PROCESS);
-                ggml_trace("spp0", 0, 0);
                 ok = common_speculative_process(spec.get(), batch.view);
-                ggml_trace("spp1", 0, 0);
             });
 
             if (!ok) {
@@ -7076,9 +7063,7 @@ private:
 
                         SLT_DBG(slot, "restoring speculative checkpoint (pos_min = %d, pos_max = %d, size = %zu)\n", ckpt.pos_min, ckpt.pos_max, ckpt.size());
 
-                        ggml_trace("ckr0", slot.id, 0);
                         GGML_ASSERT(ckpt.load_tgt(slot.ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
-                        ggml_trace("ckr1", slot.id, 0);
 
                         if (slot.ctx_dft) {
                             GGML_ASSERT(ckpt.load_dft(slot.ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
@@ -7110,9 +7095,7 @@ private:
 
                 {
                     srv_ht_scope ht_accept(SRV_HT_SPEC_ACCEPT);
-                    ggml_trace("spa0", slot.id, 0);
                     common_speculative_accept(spec.get(), slot.id, accepted.size() - 1);
-                    ggml_trace("spa1", slot.id, 0);
                 }
                 srv_ht_add(SRV_HT_N_VERIFY, 1);
 

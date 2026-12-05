@@ -2286,7 +2286,6 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             // continue the sequence: drop them (drafts only affect speed)
             const llama_pos pmax = llama_memory_seq_pos_max(llama_get_memory(params.ctx_dft), seq_id);
             if (pmax != d.pos[0] - 1) {
-                ggml_trace("mgx", seq_id, (int64_t) d.pos[0] - 1 - pmax);
                 d.tok.clear(); d.pos.clear(); d.h.clear(); d.n_keep = -1;
                 continue;
             }
@@ -2306,7 +2305,6 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         if (take_deferred() == 0) {
             return true;
         }
-        ggml_trace("mgf", batch.size(), 0);
         const int32_t rc = llama_process(params.ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
         batch.clear();
         if (rc != 0) {
@@ -2895,7 +2893,6 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 }
                 d.n_keep = -1;
             }
-            ggml_trace("mgd", n_tokens, 0);
         }
 
         // if kv is shared with target (e.g Gemma4), then we can skip this catch-up decode
@@ -3028,9 +3025,6 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         batch.clear();
         const int32_t n_merged = merge_on ? take_deferred() : 0;
-        if (n_merged > 0) {
-            ggml_trace("mgm", n_merged, 0);
-        }
 
         // keep track of which sequences are still drafting
         int n_drafting = 0;

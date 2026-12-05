@@ -8680,59 +8680,6 @@ bool ggml_threadpool_params_match(const struct ggml_threadpool_params * p0, cons
 }
 
 
-// ---- G3f trace (12 Nov 2026) ----
 #if !defined(_WIN32)
 #include <pthread.h>
-struct ggml_trace_ev { int64_t t; int64_t a; int64_t b; const char * tag; int32_t tid; };
-#define GGML_TRACE_N 65536
-static struct ggml_trace_ev g_trace_buf[GGML_TRACE_N];
-static int g_trace_n = 0;
-static volatile int g_trace_on = -1;
-static FILE * g_trace_f = NULL;
-static int64_t g_trace_last_flush = 0;
-static pthread_mutex_t g_trace_mu = PTHREAD_MUTEX_INITIALIZER;
-
-static void ggml_trace_flush_locked(void) {
-    for (int i = 0; i < g_trace_n; i++) {
-        const struct ggml_trace_ev * e = &g_trace_buf[i];
-        fprintf(g_trace_f, "%" PRId64 " %d %s %" PRId64 " %" PRId64 "\n", e->t, e->tid, e->tag, e->a, e->b);
-    }
-    g_trace_n = 0;
-    fflush(g_trace_f);
-}
-
-static void ggml_trace_atexit(void) {
-    pthread_mutex_lock(&g_trace_mu);
-    if (g_trace_f) { ggml_trace_flush_locked(); }
-    pthread_mutex_unlock(&g_trace_mu);
-}
-
-void ggml_trace(const char * tag, int64_t a, int64_t b) {
-    if (g_trace_on == 0) { return; }
-    if (g_trace_on < 0) {
-        pthread_mutex_lock(&g_trace_mu);
-        if (g_trace_on < 0) {
-            const char * path = getenv("GGML_TRACE");
-            g_trace_f = (path && *path) ? fopen(path, "w") : NULL;
-            if (g_trace_f) { atexit(ggml_trace_atexit); }
-            g_trace_on = g_trace_f ? 1 : 0;
-        }
-        pthread_mutex_unlock(&g_trace_mu);
-        if (g_trace_on == 0) { return; }
-    }
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    const int64_t t = (int64_t) ts.tv_sec * 1000000000LL + ts.tv_nsec;
-    const int32_t tid = (int32_t) syscall(SYS_gettid);
-    pthread_mutex_lock(&g_trace_mu);
-    struct ggml_trace_ev * e = &g_trace_buf[g_trace_n++];
-    e->t = t; e->a = a; e->b = b; e->tag = tag; e->tid = tid;
-    if (g_trace_n == GGML_TRACE_N || t - g_trace_last_flush > 2000000000LL) {
-        ggml_trace_flush_locked();
-        g_trace_last_flush = t;
-    }
-    pthread_mutex_unlock(&g_trace_mu);
-}
-#else
-void ggml_trace(const char * tag, int64_t a, int64_t b) { (void) tag; (void) a; (void) b; }
 #endif

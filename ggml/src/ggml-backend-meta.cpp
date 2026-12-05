@@ -97,26 +97,10 @@ bool ggml_meta_ss_fast() {
     static const bool v = [] { const char * e = getenv("GGML_META_SS_FAST"); return e && atoi(e) != 0; }();
     return v;
 }
-// counters for the trace (GGML_TRACE "ssn" / "ssv" at the meta plan): computes, whole-cache clears, single drops, hits,
+// counters of the split-state cache: computes, whole-cache clears, single drops, hits,
 // verified hits that differed
 int64_t g_meta_ss_n[5] = { 0, 0, 0, 0, 0 };
 int64_t g_meta_n_plans = 0;   // arc/boundary: re-plans so far (SS_KEEP=3 logs drops only after the first 8)
-// arc/boundary diagnostic timers (GGML_TRACE set): [0] get_split_state outermost, [1] computes outermost, [2] init_tensor_impl
-int64_t g_meta_t_ns[3] = { 0, 0, 0 };
-bool ggml_meta_timers_on() {
-    static const bool on = [] { const char * e = getenv("GGML_TRACE"); return e && *e; }();
-    return on;
-}
-struct ggml_meta_tscope {
-    int64_t & acc; int & depth; int64_t t0 = 0;
-    ggml_meta_tscope(int64_t & a, int & d) : acc(a), depth(d) {
-        if (depth++ == 0 && ggml_meta_timers_on()) { t0 = (int64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
-    }
-    ~ggml_meta_tscope() {
-        if (--depth == 0 && t0 != 0) { acc += (int64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count() - t0; }
-    }
-};
-thread_local int g_meta_t_depth[3] = { 0, 0, 0 };
 
 // arc/boundary (26 Nov 2026): GGML_META_PAR_UPLOAD=<min bytes> (unset or 0 = off): a host write of at least that many
 // bytes into a MIRRORED tensor (the token embedding rows of a prompt batch, the attention mask) goes to the simple
@@ -788,7 +772,6 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(co
 
 static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
         ggml_backend_meta_simple_tensor_container & stc, const struct ggml_tensor * tensor, bool assume_sync) {
-    ggml_meta_tscope bt_tss(g_meta_t_ns[0], g_meta_t_depth[0]);
     // FIXME Currently this function preserves/erases the information in n_segments and nr in an inconsistent way.
     // Since the operations in question are developed specifically for llama.cpp this currently does not manifest as a bug there.
     // However, in a broader ggml context with arbitrary ggml graphs this can lead to unexpected results.
@@ -1541,7 +1524,6 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
             g_meta_ss_n[2]++;
         }
         g_meta_ss_n[0]++;
-        ggml_meta_tscope bt_tsf(g_meta_t_ns[1], g_meta_t_depth[1]);
         const ggml_backend_meta_split_state st = calculate_split_state();
         GGML_ASSERT(st.axis != GGML_BACKEND_SPLIT_AXIS_NONE);
         auto & fe = buf_ctx->ss_fast[fk];   // inserted after the computation (it inserts its sources' entries)
@@ -1611,7 +1593,6 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
 
     if (it == buf_ctx->split_state_cache.end()) {
         g_meta_ss_n[0]++;
-        ggml_meta_tscope bt_tsc(g_meta_t_ns[1], g_meta_t_depth[1]);
         buf_ctx->split_state_cache[key].first = calculate_split_state();
         memcpy(buf_ctx->split_state_cache[key].second, tensor, sizeof(buf_ctx->split_state_cache[key].second));
         if (buf_ctx->debug > 0) {
@@ -1699,7 +1680,6 @@ static void * ggml_backend_meta_buffer_get_base(ggml_backend_buffer_t buffer) {
 }
 
 static enum ggml_status ggml_backend_meta_buffer_init_tensor_impl(ggml_backend_meta_simple_tensor_container & stc, ggml_tensor * tensor) {
-    ggml_meta_tscope bt_tsi(g_meta_t_ns[2], g_meta_t_depth[2]);
     GGML_ASSERT(ggml_backend_buffer_is_meta(tensor->buffer));
     ggml_backend_meta_buffer_context * buf_ctx = (ggml_backend_meta_buffer_context *) tensor->buffer->context;
     const size_t n_simple_bufs = ggml_backend_meta_buffer_n_bufs(tensor->buffer);
@@ -2832,7 +2812,6 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
             }
             stc.simple_tensors.clear();
         }
-        ggml_trace("mq1", (int64_t) used_buffers.size(), cgraph->n_nodes);   // arc/boundary: plan step 1 (buffers, next container cleared)
         size_t n_subgraphs  = 0;
         size_t max_tmp_size = 0;
 
@@ -2853,7 +2832,6 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                 GGML_ASSERT(bcj.nodes[i]);
             }
         }
-        ggml_trace("mq2", 0, 0);   // arc/boundary: plan step 2 (simple tensors looked up)
 
         {
             // For MoE models it may make sense to delay the AllReduce in order to reduce I/O:
@@ -3062,7 +3040,6 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
             }
             GGML_ASSERT(i_start == cgraph->n_nodes);
         }
-        ggml_trace("mq3", (int64_t) n_subgraphs, 0);   // arc/boundary: plan step 3 (segments found)
 
         backend_ctx->uid         = cgraph->uid;
         backend_ctx->n_subgraphs = n_subgraphs;
@@ -3273,18 +3250,11 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
         return GGML_STATUS_SUCCESS;
     };
 
-    // arc/boundary trace (GGML_TRACE): planned; a = columns of the first segment's result, b = 1 when re-planned
+    // arc/boundary: columns of the first segment's result (used by the epoch hold below)
     const int64_t bt_cols = backend_ctx->n_subgraphs > 0
         ? backend_ctx->backend_configs[0].cgraphs[0].cgraph_main->nodes[backend_ctx->backend_configs[0].cgraphs[0].cgraph_main->n_nodes - 1]->ne[1]
         : 0;
-    ggml_trace("mp1", bt_cols, needs_rebuild ? 1 : 0);
     if (needs_rebuild) {
-        // arc/boundary: split-state cache counters since the previous plan (computes, whole clears / single drops, hits, verify diffs)
-        ggml_trace("ssn", g_meta_ss_n[0], g_meta_ss_n[1] * 1000000 + g_meta_ss_n[2]);
-        ggml_trace("ssh", g_meta_ss_n[3], g_meta_ss_n[4]);
-        ggml_trace("sst", g_meta_t_ns[0] / 1000, g_meta_t_ns[1] / 1000);
-        ggml_trace("sit", g_meta_t_ns[2] / 1000, 0);
-        g_meta_t_ns[0] = g_meta_t_ns[1] = g_meta_t_ns[2] = 0;
         g_meta_ss_n[0] = g_meta_ss_n[1] = g_meta_ss_n[2] = g_meta_ss_n[3] = 0;
         g_meta_n_plans++;
     }
@@ -3355,9 +3325,6 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
         }
         }
 
-        if (i == 0) {
-            ggml_trace("ms0", bt_cols, 0);
-        }
         if (n_backends > 1 && i < backend_ctx->n_subgraphs - 1) {
             bool backend_allreduce_success = false;
             if (backend_ctx->comm_ctx) {
@@ -3394,7 +3361,6 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
     if (epoch_hold) {
         backend_ctx->epoch_hold(0);
     }
-    ggml_trace("ms1", bt_cols, 0);
     // arc/draft-chain: an armed pass: record its results behind its last kernel (if this graph holds its logits)
     if (backend_ctx->dchain.armed) {
         if (!ggml_backend_meta_dchain_run_post(backend, cgraph)) {

@@ -364,9 +364,7 @@ static VkDeviceSize ggml_vk_get_max_buffer_range(const ggml_backend_vk_context *
 
 static void ggml_vk_wait_for_fence_impl(ggml_backend_vk_context * ctx);
 void ggml_vk_wait_for_fence(ggml_backend_vk_context * ctx) {
-    ggml_trace("fw0", ctx->device->vendor_id, 0);
     ggml_vk_wait_for_fence_impl(ctx);
-    ggml_trace("fw1", ctx->device->vendor_id, 0);
 }
 static void ggml_vk_wait_for_fence_impl(ggml_backend_vk_context * ctx) {
     // Use waitForFences while most of the graph executes. Hopefully the CPU can sleep
@@ -18519,10 +18517,7 @@ static int32_t find_first_set(uint32_t x) {
 
 static ggml_status ggml_backend_vk_graph_compute_impl(ggml_backend_t backend, ggml_cgraph * cgraph);
 static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
-    const int64_t vid = ((ggml_backend_vk_context *) backend->context)->device->vendor_id;
-    ggml_trace("vg0", vid, cgraph->n_nodes);
     ggml_status st = ggml_backend_vk_graph_compute_impl(backend, cgraph);
-    ggml_trace("vg1", vid, cgraph->n_nodes);
     return st;
 }
 static ggml_status ggml_backend_vk_graph_compute_impl(ggml_backend_t backend, ggml_cgraph * cgraph) {
@@ -20902,7 +20897,6 @@ void vk_queue_handle_synchronized::submit(vk::ArrayProxy<const vk::SubmitInfo> s
     std::lock_guard<std::mutex> guard(mutex);
     try {
         queue.submit(submits, fence);
-        if (auto dtr = device.lock()) { ggml_trace("sub", dtr->vendor_id, (int64_t) submits.size()); }
     } catch (vk::DeviceLostError &) {
         if (auto dev = device.lock()) {
             ggml_vk_print_device_lost_info(dev);
@@ -20919,7 +20913,6 @@ void vk_queue_handle_unsynchronized::submit(vk::ArrayProxy<const vk::SubmitInfo>
     }
     try {
         queue.submit(submits, fence);
-        if (auto dtr = device.lock()) { ggml_trace("sub", dtr->vendor_id, (int64_t) submits.size()); }
     } catch (vk::DeviceLostError &) {
         if (auto dev = device.lock()) {
             ggml_vk_print_device_lost_info(dev);

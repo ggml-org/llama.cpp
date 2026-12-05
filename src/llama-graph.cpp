@@ -1788,10 +1788,6 @@ void llm_graph_result::reset() {
 void llm_graph_result::set_inputs(const llama_ubatch * ubatch) {
     for (auto & input : inputs) {
         input->set_input(ubatch);
-        // arc/boundary trace (GGML_TRACE): a = 1 for the attention inputs (the mask build), 0 for the others
-        const llm_graph_input_i & bt_in   = *input;
-        const char *              bt_name = typeid(bt_in).name();
-        ggml_trace("si1", (strstr(bt_name, "attn") != nullptr || strstr(bt_name, "hybrid") != nullptr) ? 1 : 0, 0);
     }
 }
 

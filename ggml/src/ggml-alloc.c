@@ -1091,7 +1091,6 @@ static bool ggml_gallocr_needs_realloc(ggml_gallocr_t galloc, struct ggml_cgraph
 
 bool ggml_gallocr_alloc_graph(ggml_gallocr_t galloc, struct ggml_cgraph * graph) {
     const bool bt_realloc = ggml_gallocr_needs_realloc(galloc, graph);
-    ggml_trace("ga0", bt_realloc ? 1 : 0, 0);   // arc/boundary: realloc check done
     if (bt_realloc) {
         if (galloc->n_buffers == 1) {
 #ifndef NDEBUG
@@ -1122,7 +1121,6 @@ bool ggml_gallocr_alloc_graph(ggml_gallocr_t galloc, struct ggml_cgraph * graph)
         struct leaf_alloc * leaf_alloc = &galloc->leaf_allocs[i];
         ggml_gallocr_init_tensor(galloc, leaf, &leaf_alloc->leaf);
     }
-    ggml_trace("ga1", graph->n_leafs, 0);   // arc/boundary: leafs initialized
     // nodes
     for (int i = 0; i < graph->n_nodes; i++) {
         struct ggml_tensor * node = graph->nodes[i];

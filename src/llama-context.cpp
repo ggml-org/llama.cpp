@@ -1148,10 +1148,6 @@ void llama_context::synchronize() {
         return;
     }
 
-    // arc/boundary trace (GGML_TRACE): a = context id as in dec0 / dec1
-    struct bt_sync_scope { int64_t c; ~bt_sync_scope() { ggml_trace("sy1", c, 0); } } bt_sync { (int64_t) (((uintptr_t) this >> 4) & 0xffff) };
-    ggml_trace("sy0", bt_sync.c, 0);
-
     {
         // waits inside decode() are counted in the phase they happen in
         const bool ht_sync_on = llama_host_timing_on() && !ht_in_decode;
@@ -2678,8 +2674,6 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         return nullptr;
     }
 
-    ggml_trace("pa1", ubatch.n_tokens, ubatch.n_tokens > 0 && ubatch.pos != nullptr ? (int64_t) ubatch.pos[0] : -1);   // arc/boundary: memory applied
-
     const bool ht_on = llama_host_timing_on();
     if (ht_on) {
         ht_us[LLAMA_HOST_TIMING_N_UBATCH]++;
@@ -2834,7 +2828,6 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         }
 
         n_reused++;
-        ggml_trace("pr1", 0, 0);   // arc/boundary: graph reused
     } else {
         llama_ht_scope ht_build(ht_on ? &ht_us[LLAMA_HOST_TIMING_BUILD] : nullptr);
         if (ht_on) {
@@ -2845,13 +2838,11 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         res->reset();
 
         ggml_backend_sched_reset(sched.get());
-        ggml_trace("sr1", 0, 0);   // arc/boundary: result and scheduler reset
         ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
 
         //const auto t_start_us = ggml_time_us();
 
         gf = model.build_graph(gparams);
-        ggml_trace("pb1", 0, 0);   // arc/boundary: graph built
 
         //LLAMA_LOG_INFO("graph build time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
 
@@ -2867,7 +2858,6 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             return nullptr;
         }
 
-        ggml_trace("pl1", 0, 0);   // arc/boundary: scheduler allocation done
         gf_res_prev_active = res;
 
         if (spec_tape_mr != nullptr) {
@@ -2888,7 +2878,6 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
         // FIXME this call causes a crash if any model inputs were not used in the graph and were therefore not allocated
         res->set_inputs(&ubatch);
-        ggml_trace("pi1", 0, 0);   // arc/boundary: inputs set
 
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
     }
@@ -3265,8 +3254,6 @@ static void llama_mtp_head_check(ggml_backend_sched_t sched, const llm_graph_res
 }
 
 int llama_context::decode(const llama_batch_ext & batch_inp) {
-    struct trace_scope { int64_t n, c; ~trace_scope() { ggml_trace("dec1", n, c); } } trs { (int64_t) batch_inp.tokens.size(), (int64_t) (((uintptr_t) this >> 4) & 0xffff) };
-    ggml_trace("dec0", trs.n, trs.c);
     if (!memory) {
         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
         return encode(batch_inp);
@@ -3467,7 +3454,6 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         ht_us[LLAMA_HOST_TIMING_N_OUTPUTS] += n_outputs_all;
     }
 
-    ggml_trace("dh1", n_tokens_all, n_outputs_all);   // arc/boundary: batch split, memory prepared, output buffer reserved
     // start a new sampling transaction for this logical batch
     for (const auto & entry : sampling.samplers) {
         llama_sampler_backend_begin(entry.second);
@@ -3505,7 +3491,6 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             state_src->synchronize();
         }
     }
-    ggml_trace("dw1", state_src != nullptr ? 1 : 0, inject_src != nullptr ? 1 : 0);   // arc/boundary: waited for the source contexts
     const bool write_h_nextn = cparams.embeddings_nextn_dev && h_nextn_dev != nullptr;
     if (write_h_nextn && (int64_t) n_tokens_all > h_nextn_dev->ne[1] - (int64_t) cparams.n_seq_max) {
         // gen-overlap r3: a lane's h_nextn rows are sized by llama_set_lanes(n_rows)
@@ -3802,7 +3787,6 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
         n_outputs_prev += n_outputs;
         n_tokens_prev  += ubatch.n_tokens;
-        ggml_trace("po1", n_outputs, ubatch.n_tokens);   // arc/boundary: output reads queued
     };
 
     const int  ls_max = llama_lockstep_max();
