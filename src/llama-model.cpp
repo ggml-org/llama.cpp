@@ -2794,7 +2794,8 @@ void llama_model::print_info() const {
 }
 
 ggml_backend_dev_t llama_model::dev_layer(int il) const {
-    return pimpl->dev_layer.at(il).dev;
+    // a loop adapter's virtual layer lives where the layer it re-runs lives
+    return pimpl->dev_layer.at(hparams.loop_base((uint32_t) il)).dev;
 }
 
 ggml_backend_dev_t llama_model::dev_output() const {
@@ -3262,26 +3263,32 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             return hparams.is_recr(il) && hparams.n_ff(il) == 0;
                         };
                     } else if (arch == LLM_ARCH_QWEN3NEXT || arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_MINIMAX_01) {
-                        filter_attn = [&](uint32_t il) {
-                            return il < hparams.n_layer() && !hparams.is_recr(il);
+                        // real layers, plus a loop adapter's virtual ids past the MTP block (each extra pass re-runs the
+                        // core layers with its own caches; their per-layer flags are the base layers', alias_loop_layers)
+                        const auto main_layer = [&](uint32_t il) {
+                            return il < hparams.n_layer() || (il >= hparams.n_layer_all && il < hparams.n_layer_mem());
                         };
-                        filter_recr = [&](uint32_t il) {
-                            return il < hparams.n_layer() && hparams.is_recr(il);
+                        filter_attn = [&, main_layer](uint32_t il) {
+                            return main_layer(il) && !hparams.is_recr(il);
+                        };
+                        filter_recr = [&, main_layer](uint32_t il) {
+                            return main_layer(il) && hparams.is_recr(il);
                         };
 
                         if (arch == LLM_ARCH_QWEN4EXP && hparams.indexer_head_size > 0) {
                             // QSA runs on the dense-attention layers only
-                            filter_idx = [&](uint32_t il) {
-                                return il < hparams.n_layer() && !hparams.is_recr(il);
+                            filter_idx = [&, main_layer](uint32_t il) {
+                                return main_layer(il) && !hparams.is_recr(il);
                             };
                         }
 
                         // the MTP draft context holds the MTP block alone: its attention and indexer, no recurrent layer
+                        // (and no loop layer: those are main-context state)
                         if (arch == LLM_ARCH_QWEN4EXP && params.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
-                            filter_attn = [&](uint32_t il) { return il >= hparams.n_layer(); };
+                            filter_attn = [&](uint32_t il) { return il >= hparams.n_layer() && il < hparams.n_layer_all; };
                             filter_recr = [&](uint32_t)    { return false; };
                             if (filter_idx) {
-                                filter_idx = [&](uint32_t il) { return il >= hparams.n_layer(); };
+                                filter_idx = [&](uint32_t il) { return il >= hparams.n_layer() && il < hparams.n_layer_all; };
                             }
                         }
                     }
@@ -3516,6 +3523,7 @@ llama_model_params llama_model_default_params() {
         /*.progress_callback           =*/ nullptr,
         /*.progress_callback_user_data =*/ nullptr,
         /*.kv_overrides                =*/ nullptr,
+        /*.loop_adapter                =*/ nullptr,
         /*.vocab_only                  =*/ false,
         /*.check_tensors               =*/ false,
         /*.use_extra_bufts             =*/ true,

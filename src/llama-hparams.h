@@ -73,6 +73,14 @@ struct llama_hparams {
     uint32_t n_embd;
     uint32_t n_layer_all;
     uint32_t n_layer_nextn = 0;
+
+    // looped recurrent depth (Looped-Qwen4, --loop-adapter): each extra pass re-runs layers
+    // [loop_core_start, loop_core_start + loop_core_len) with the same weights but its own caches, so the loop gets
+    // virtual layer ids [n_layer_all, n_layer_all + n_layer_loop) after every real (and MTP) layer; virtual id
+    // n_layer_all + (p - 1) * loop_core_len + (il - loop_core_start) is pass p's copy of layer il
+    uint32_t n_layer_loop    = 0;
+    uint32_t loop_core_start = 0;
+    uint32_t loop_core_len   = 0;
     uint32_t n_layer_decision = 0; // trailing blocks that form the decision head
 
     // granite-switch: index of the single-head "router" KV layer that encodes
@@ -531,6 +539,18 @@ struct llama_hparams {
 
     // number of effective layers (excludes nextn layers)
     uint32_t n_layer() const;
+
+    // layer ids a KV / indexer cache allocates for: every real layer, plus the loop's virtual ones
+    uint32_t n_layer_mem() const;
+    // layer ids the recurrent memory allocates for: n_layer() (no MTP block) unless a loop adds virtual ids, which
+    // sit past the MTP block (the filters keep the MTP ids out)
+    uint32_t n_layer_recr_mem() const;
+    // the real layer a (virtual) layer id runs: il itself for a real layer
+    uint32_t loop_base(uint32_t il) const;
+    // a virtual layer id of pass p (1..) for real layer il
+    uint32_t loop_layer(uint32_t pass, uint32_t il) const;
+    // give the virtual ids the per-layer values of the layers they re-run (heads, FFN sizes, recurrent / SWA flags, ...)
+    void alias_loop_layers();
 
     // note that this function uses different SWA parameters from those in the hparams
     // note: inlined on purpose for performance reasons

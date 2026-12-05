@@ -3144,6 +3144,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_COMMON, LLAMA_EXAMPLE_DOWNLOAD, LLAMA_EXAMPLE_TOKENIZE}).set_env("HF_TOKEN"));
     add_opt(common_arg(
+        {"--loop-adapter"}, "FNAME",
+        "looped recurrent depth adapter (GGUF from tools/loop-adapter, e.g. Looped-Qwen4-35B-A3B): re-runs the model's "
+        "core layers with the adapter's bridges, as many passes as the adapter was trained for (default: none)",
+        [](common_params & params, const std::string & value) {
+            params.loop_adapter = value;
+        }
+    ).set_env("LLAMA_ARG_LOOP_ADAPTER"));
+    add_opt(common_arg(
         {"--mtp"},
         "also download the multi-token prediction (MTP) head, if available (default: unused)",
         [](common_params & params) {

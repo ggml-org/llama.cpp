@@ -48,6 +48,7 @@ bool llama_hparams::is_swa_any() const {
 }
 
 uint32_t llama_hparams::n_head(uint32_t il) const {
+    il = loop_base(il);  // a loop adapter's virtual layer answers as the layer it re-runs
     if (il < n_layer_all) {
         return n_head_arr[il];
     }
@@ -56,6 +57,7 @@ uint32_t llama_hparams::n_head(uint32_t il) const {
 }
 
 uint32_t llama_hparams::n_head_kv(uint32_t il) const {
+    il = loop_base(il);  // a loop adapter's virtual layer answers as the layer it re-runs
     if (il < n_layer_all) {
         return n_head_kv_arr[il];
     }
@@ -64,6 +66,7 @@ uint32_t llama_hparams::n_head_kv(uint32_t il) const {
 }
 
 uint32_t llama_hparams::n_ff(uint32_t il) const {
+    il = loop_base(il);  // a loop adapter's virtual layer answers as the layer it re-runs
     if (il < n_layer_all) {
         return n_ff_arr[il];
     }
@@ -72,6 +75,7 @@ uint32_t llama_hparams::n_ff(uint32_t il) const {
 }
 
 uint32_t llama_hparams::n_ff_exp(uint32_t il) const {
+    il = loop_base(il);  // a loop adapter's virtual layer answers as the layer it re-runs
     if (il < n_layer_all) {
         return n_ff_exp_arr[il];
     }
@@ -80,6 +84,7 @@ uint32_t llama_hparams::n_ff_exp(uint32_t il) const {
 }
 
 uint32_t llama_hparams::n_expert_used(uint32_t il) const {
+    il = loop_base(il);  // a loop adapter's virtual layer answers as the layer it re-runs
     if (il < n_layer_all) {
         return n_expert_used_arr[il];
     }
@@ -108,6 +113,7 @@ uint32_t llama_hparams::n_gqa(uint32_t il) const {
 }
 
 uint32_t llama_hparams::n_rot(uint32_t il) const {
+    il = loop_base(il);  // a loop adapter's virtual layer answers as the layer it re-runs
     if (il < n_layer_all) {
         return is_swa(il) ? n_rot_swa : n_rot_full;
     }
@@ -138,6 +144,7 @@ uint32_t llama_hparams::n_embd_out() const {
 }
 
 uint32_t llama_hparams::n_embd_head_k(uint32_t il) const {
+    il = loop_base(il);  // a loop adapter's virtual layer answers as the layer it re-runs
     if (il < n_layer_all) {
         return is_swa(il) ? n_embd_head_k_swa : n_embd_head_k_full;
     }
@@ -146,6 +153,7 @@ uint32_t llama_hparams::n_embd_head_k(uint32_t il) const {
 }
 
 uint32_t llama_hparams::n_embd_head_v(uint32_t il) const {
+    il = loop_base(il);  // a loop adapter's virtual layer answers as the layer it re-runs
     if (il < n_layer_all) {
         return is_swa(il) ? n_embd_head_v_swa : n_embd_head_v_full;
     }
@@ -263,6 +271,7 @@ uint32_t llama_hparams::n_embd_s() const {
 }
 
 bool llama_hparams::is_recr(uint32_t il) const {
+    il = loop_base(il);  // a loop adapter's virtual layer answers as the layer it re-runs
     if (il < n_layer_all) {
         return is_recr_impl[il];
     }
@@ -280,6 +289,7 @@ uint32_t llama_hparams::ple_conv_state() const {
 }
 
 bool llama_hparams::is_ple(uint32_t il) const {
+    il = loop_base(il);  // a loop adapter's virtual layer answers as the layer it re-runs
     if (il < n_layer_all) {
         return is_ple_impl[il];
     }
@@ -293,6 +303,7 @@ uint32_t llama_hparams::n_pos_per_embd() const {
 }
 
 bool llama_hparams::is_swa(uint32_t il) const {
+    il = loop_base(il);  // a loop adapter's virtual layer answers as the layer it re-runs
     if (il < n_layer_all) {
         return is_swa_impl[il];
     }
@@ -308,6 +319,7 @@ bool llama_hparams::is_mla() const {
 }
 
 bool llama_hparams::is_indexer_full(uint32_t il) const {
+    il = loop_base(il);  // a loop adapter's virtual layer answers as the layer it re-runs
     if (il < n_layer()) {
         return is_indexer_full_impl[il];
     }
@@ -343,6 +355,7 @@ bool llama_hparams::has_rope(uint32_t il) const {
         return false;
     }
 
+    il = loop_base(il);  // a loop adapter's virtual layer answers as the layer it re-runs
     if (il < n_layer_all) {
         return rope_pattern[il] != 0;
     }
@@ -352,6 +365,56 @@ bool llama_hparams::has_rope(uint32_t il) const {
 
 uint32_t llama_hparams::n_layer() const {
     return n_layer_all - n_layer_nextn;
+}
+
+uint32_t llama_hparams::n_layer_mem() const {
+    return n_layer_all + n_layer_loop;
+}
+
+uint32_t llama_hparams::n_layer_recr_mem() const {
+    return n_layer_loop > 0 ? n_layer_all + n_layer_loop : n_layer();
+}
+
+uint32_t llama_hparams::loop_base(uint32_t il) const {
+    if (n_layer_loop == 0 || il < n_layer_all) {
+        return il;
+    }
+    GGML_ASSERT(loop_core_len > 0 && il < n_layer_all + n_layer_loop);
+    return loop_core_start + (il - n_layer_all) % loop_core_len;
+}
+
+uint32_t llama_hparams::loop_layer(uint32_t pass, uint32_t il) const {
+    GGML_ASSERT(pass >= 1 && il >= loop_core_start && il < loop_core_start + loop_core_len);
+    const uint32_t v = n_layer_all + (pass - 1) * loop_core_len + (il - loop_core_start);
+    GGML_ASSERT(v < n_layer_all + n_layer_loop && v < LLAMA_MAX_LAYERS);
+    return v;
+}
+
+void llama_hparams::alias_loop_layers() {
+    GGML_ASSERT(n_layer_all + n_layer_loop <= LLAMA_MAX_LAYERS);
+    for (uint32_t v = n_layer_all; v < n_layer_all + n_layer_loop; ++v) {
+        const uint32_t b = loop_base(v);
+        n_head_arr[v]            = n_head_arr[b];
+        n_head_kv_arr[v]         = n_head_kv_arr[b];
+        n_ff_arr[v]              = n_ff_arr[b];
+        n_ff_exp_arr[v]          = n_ff_exp_arr[b];
+        n_expert_used_arr[v]     = n_expert_used_arr[b];
+        rope_pattern[v]          = rope_pattern[b];
+        is_swa_impl[v]           = is_swa_impl[b];
+        is_recr_impl[v]          = is_recr_impl[b];
+        xielu_alpha_n[v]         = xielu_alpha_n[b];
+        xielu_alpha_p[v]         = xielu_alpha_p[b];
+        xielu_beta[v]            = xielu_beta[b];
+        xielu_eps[v]             = xielu_eps[b];
+        is_indexer_full_impl[v]  = is_indexer_full_impl[b];
+        dsv4_compress_ratios[v]  = dsv4_compress_ratios[b];
+        dsv41_kv_src[v]          = dsv41_kv_src[b];
+        dsv41_topk_src[v]        = dsv41_topk_src[b];
+        is_ple_impl[v]           = is_ple_impl[b];
+        deepstack_mapping_arr[v] = deepstack_mapping_arr[b];
+        swiglu_clamp_exp[v]      = swiglu_clamp_exp[b];
+        swiglu_clamp_shexp[v]    = swiglu_clamp_shexp[b];
+    }
 }
 
 bool llama_hparams::use_mrope() const {

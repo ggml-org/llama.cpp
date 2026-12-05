@@ -2989,6 +2989,38 @@ struct llama_model_clef : public llama_model_qwen35 {
 struct llama_model_qwen4exp : public llama_model_base {
     llama_model_qwen4exp(const struct llama_model_params & params) : llama_model_base(params) {}
 
+    // looped recurrent depth (Looped-Qwen4, MIT: github.com/jasontitus/loopedqwen-next), loaded from
+    // llama_model_params.loop_adapter. n_pass == 0 means no loop. Tensor names: tools/loop-adapter.
+    struct loop_mixer {
+        int           layer = -1;
+        ggml_tensor * a     = nullptr;  // [stream, rank]
+        ggml_tensor * b     = nullptr;  // [rank, stream]
+        ggml_tensor * norm  = nullptr;  // [n_embd, hc]: GroupedRMSNorm weight w, applied as (1 + w)
+        std::vector<ggml_tensor *> gamma;  // per extra pass p (index p - 1): tanh(gamma)          [n_embd, hc]
+        std::vector<ggml_tensor *> kappa;  // per extra pass p (index p - 1): 1 + tanh(dkappa)     [n_embd, hc]
+    };
+    struct loop_adapter {
+        uint32_t n_pass     = 0;  // T: total passes over the core (1 = stock)
+        uint32_t core_start = 0;
+        uint32_t core_end   = 0;  // exclusive
+        float    cd_omega   = 0.0f;
+        ggml_tensor * entry_a = nullptr;  // [2 * stream, rank]
+        ggml_tensor * entry_b = nullptr;  // [rank, stream]
+        ggml_tensor * norm_s  = nullptr;
+        ggml_tensor * norm_a  = nullptr;
+        std::vector<ggml_tensor *> gs;    // per extra pass: tanh(g_state)
+        std::vector<ggml_tensor *> gm;    // per extra pass: tanh(g_mix)
+        std::vector<loop_mixer> mixers;
+        ggml_context_ptr       ctx;
+        ggml_backend_buffer_ptr buf;
+        const loop_mixer * mixer_at(int il) const {
+            for (const auto & m : mixers) if (m.layer == il) return &m;
+            return nullptr;
+        }
+    } loop;
+
+    void load_loop_adapter_tensors();
+
     class llm_graph_input_qsa;
 
     class llm_graph_input_kpool;

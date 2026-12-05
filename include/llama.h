@@ -351,6 +351,10 @@ extern "C" {
         // override key-value pairs of the model meta data
         const struct llama_model_kv_override * kv_overrides;
 
+        // looped recurrent depth adapter (GGUF, adapter.type "loop"; tools/loop-adapter): the model re-runs a block of
+        // its layers T times with the adapter's bridges. Changes the memory layout, so it applies at load. NULL = off.
+        const char * loop_adapter;
+
         // Keep the booleans together to avoid misalignment during copy-by-value.
         bool vocab_only;      // only load the vocabulary, no weights
         bool check_tensors;   // validate model tensor data
