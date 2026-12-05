@@ -2734,6 +2734,16 @@ class TextModel(ModelBase):
         self.gguf_writer.add_token_scores(scores)
         self.gguf_writer.add_token_types(toktypes)
 
+        from sentencepiece import sentencepiece_model_pb2
+
+        model = sentencepiece_model_pb2.ModelProto()
+        model.ParseFromString((self.dir_model / "tokenizer.model").read_bytes())
+        charsmap = model.normalizer_spec.precompiled_charsmap
+        self.gguf_writer.add_add_space_prefix(model.normalizer_spec.add_dummy_prefix)
+        self.gguf_writer.add_remove_extra_whitespaces(model.normalizer_spec.remove_extra_whitespaces)
+        if charsmap:
+            self.gguf_writer.add_precompiled_charsmap(charsmap)
+
         special_vocab = gguf.SpecialVocab(self.dir_model, n_vocab=len(tokens))
         special_vocab.add_to_gguf(self.gguf_writer)
 
