@@ -10185,14 +10185,12 @@ static bool ggml_backend_sycl_cpy_tensor_async2(ggml_backend_t backend_src, ggml
     char *          dp    = (char *) dst->data;
     const int       dev_s = cs->device;
     const int       dev_d = cd->device;
-    const uint64_t  rseq  = ws->enqueue([qs, stage, sp, size, dev_s]() {
+    const uint64_t  rseq  = ws->enqueue([qs, stage, sp, size]() {
         (qs)->memcpy(stage->data(), sp, size).wait();
     });
     sycl_own_note(cs, dev_s, rseq);  // GGML_SYCL_SYNC_OWN: the read belongs to the source backend
-    const uint64_t wseq = wd->enqueue([ws, rseq, qd, stage, dp, size, dev_d]() {
-        {
-            ws->wait_seq(rseq);
-        }
+    const uint64_t wseq = wd->enqueue([ws, rseq, qd, stage, dp, size]() {
+        ws->wait_seq(rseq);
         ggml_sycl_qsa_memo_host_write(dp, size);
         (qd)->memcpy(dp, stage->data(), size).wait();
     });
@@ -10360,7 +10358,6 @@ catch (sycl::exception const &exc)
 static void ggml_backend_sycl_event_wait(ggml_backend_t backend, ggml_backend_event_t event) try {
     GGML_SYCL_DEBUG("[SYCL] call %s\n", __func__);
     sycl::event* sycl_event = static_cast<sycl::event*>(event->context);
-    const int hang_dev = ggml_backend_is_sycl(backend) ? ((ggml_backend_sycl_context *) backend->context)->device : 0;
     if (sycl_event_worker_wait((const void *) event)) {  // GGML_SYCL_WORKER
         return;
     }
