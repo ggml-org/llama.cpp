@@ -84,6 +84,33 @@ MAKE_TEST(test_image_preprocessor_longest_edge) {
     }
 }
 
+MAKE_TEST(test_image_preprocessor_granite_docling_v2) {
+    mtmd_hparams hparams;
+    hparams.image_size = 512;
+    hparams.preproc_max_patches = 32;
+    hparams.preproc_dense_max_patches = 54;
+    hparams.preproc_dense_max_scale = 0.75f;
+    hparams.preproc_dense_max_aspect = 2.5f;
+
+    const mtmd_image_preprocessor_granite_docling_v2 preproc(hparams);
+
+    int grid_x = 0;
+    int grid_y = 0;
+    preproc.get_optimal_tiled_canvas({840, 1191}, 32, grid_x, grid_y);
+    t.assert_equal("page tile columns", 2, grid_x);
+    t.assert_equal("page tile rows", 3, grid_y);
+    t.assert_equal("page tile budget", 32, preproc.get_page_max_patches({840, 1191}));
+
+    preproc.get_optimal_tiled_canvas({4800, 3200}, 32, grid_x, grid_y);
+    t.assert_equal("dense page columns", 6, grid_x);
+    t.assert_equal("dense page rows", 4, grid_y);
+    t.assert_equal("dense page tile budget", 54, preproc.get_page_max_patches({4800, 3200}));
+
+    hparams.preproc_dense_min_aspect = 1.6f;
+    const mtmd_image_preprocessor_granite_docling_v2 min_aspect_preproc(hparams);
+    t.assert_equal("page below dense min aspect", 32, min_aspect_preproc.get_page_max_patches({4800, 3200}));
+}
+
 MAKE_TEST(test_image_preprocessor_dyn_size) {
     // { patch_size, image size, expected size }
     // a side that is an even number plus .5 merged patches rounds down, like Python round() in smart_resize

@@ -59,11 +59,18 @@
 #define KEY_PREPROC_IMAGE_SIZE      "clip.vision.preproc_image_size"
 #define KEY_PREPROC_TILE_SIZE       "clip.vision.preproc_tile_size"
 #define KEY_PREPROC_MAX_PIXELS_TOLERANCE "clip.vision.preproc_max_pixels_tolerance"
+#define KEY_PREPROC_MAX_PATCHES     "clip.vision.preproc_max_patches"
+#define KEY_PREPROC_DENSE_MAX_PATCHES "clip.vision.preproc_dense_max_patches"
+#define KEY_PREPROC_DENSE_MAX_SCALE "clip.vision.preproc_dense_max_scale"
+#define KEY_PREPROC_DENSE_MIN_ASPECT "clip.vision.preproc_dense_min_aspect"
+#define KEY_PREPROC_DENSE_MAX_ASPECT "clip.vision.preproc_dense_max_aspect"
+#define KEY_PROJ_EMBEDDING_SCALE    "clip.vision.embedding_scale"
 #define KEY_PATCH_SIZE              "clip.vision.patch_size"
 #define KEY_IMAGE_MEAN              "clip.vision.image_mean"
 #define KEY_IMAGE_STD               "clip.vision.image_std"
 #define KEY_IMAGE_RESIZE_ALGO       "clip.vision.image_resize_algo"
 #define KEY_PROJ_SCALE_FACTOR       "clip.vision.projector.scale_factor"
+#define KEY_PROJ_FINE_SCALE_FACTOR  "clip.vision.projector.fine_scale_factor"
 #define KEY_PROJ_SAMPLE_QUERY_SIDE  "clip.vision.projector.query_side"
 #define KEY_PROJ_SAMPLE_WINDOW_SIDE "clip.vision.projector.window_side"
 #define KEY_PROJ_SPATIAL_OFFSETS    "clip.vision.projector.spatial_offsets"
@@ -171,6 +178,7 @@
 #define TN_MM_INP_NORM     "mm.input_norm.weight"
 #define TN_MM_INP_NORM_B   "mm.input_norm.bias"
 #define TN_MM_INP_PROJ     "mm.input_projection.weight" // gemma3
+#define TN_MM_INP_PROJ_FINE "mm.input_projection_fine.weight" // granite-docling-v2 fine route
 #define TN_MM_SOFT_EMB_N   "mm.soft_emb_norm.weight"    // gemma3
 #define TN_MM_PROJECTOR    "mm.model.fc.%s"             // idefics3, deepseekocr
 #define TN_MM_PATCH_MERGER "mm.patch_merger.%s"         // mistral small 3.1, glm4v
@@ -185,6 +193,9 @@
 #define TN_DEEPSTACK_NORM  "v.deepstack.%d.norm.%s"     // qwen3vl deepstack
 #define TN_DEEPSTACK_FC1   "v.deepstack.%d.fc1.%s"      // qwen3vl deepstack
 #define TN_DEEPSTACK_FC2   "v.deepstack.%d.fc2.%s"      // qwen3vl deepstack
+#define TN_DEEPSTACK_FINE_NORM "v.deepstack_fine.%d.norm.%s" // granite-docling-v2 fine route
+#define TN_DEEPSTACK_FINE_FC1  "v.deepstack_fine.%d.fc1.%s"  // granite-docling-v2 fine route
+#define TN_DEEPSTACK_FINE_FC2  "v.deepstack_fine.%d.fc2.%s"  // granite-docling-v2 fine route
 
 // lfm3vl
 #define TN_LFM3VL_EMBEDDING_NORM   "%s.embedding_norm.%s"
@@ -637,6 +648,7 @@ enum projector_type {
     PROJECTOR_TYPE_CHATTERBOX,
     PROJECTOR_TYPE_CHATTERBOX_SPKENC,
     PROJECTOR_TYPE_INKLING2V,
+    PROJECTOR_TYPE_GRANITE_DOCLING_V2,
     PROJECTOR_TYPE_UNKNOWN,
 };
 
@@ -740,6 +752,7 @@ static std::map<projector_type, std::string> PROJECTOR_TYPE_NAMES = {
     { PROJECTOR_TYPE_CHATTERBOX,        "chatterbox"},
     { PROJECTOR_TYPE_CHATTERBOX_SPKENC, "chatterbox_spkenc"},
     { PROJECTOR_TYPE_INKLING2V,         "inkling2v"},
+    { PROJECTOR_TYPE_GRANITE_DOCLING_V2, "granite_docling_v2"},
 };
 
 static projector_type projector_type_from_string(const std::string & str) {
@@ -887,6 +900,8 @@ struct mtmd_image_f32 {
     int32_t audio_n_ctx = 0;
     // separators appended after the image tokens
     mtmd_suffix_type suffix_type = MTMD_SUFFIX_NONE;
+    // granite-docling-v2: use the fine connector path (4x tokens per tile)
+    bool use_fine_route = false;
 
     // tile grid of the image group this entry belongs to
     // llava-next "anyres" (Granite4 Vision): the whole grid is encoded and assembled in a single graph

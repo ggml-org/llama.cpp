@@ -313,6 +313,10 @@ ggml_tensor * mtmd_graph::build_vit(
             cb(cur, "layer_out_scaled", il);
         }
 
+        if (opts.callback_layer_out_after_ffn) {
+            opts.callback_layer_out_after_ffn(cur, il);
+        }
+
         inpL = cur;
     }
 
@@ -1178,6 +1182,10 @@ std::unique_ptr<mtmd_graph> mtmd_get_graph_builder(mtmd_subcontext * ctx, const 
         case PROJECTOR_TYPE_GRANITE4_VISION:
             {
                 builder = std::make_unique<mtmd_graph_granite4_vision>(ctx, img);
+            } break;
+        case PROJECTOR_TYPE_GRANITE_DOCLING_V2:
+            {
+                builder = std::make_unique<mtmd_graph_granite_docling_v2>(ctx, img);
             } break;
         default:
             GGML_ABORT("missing cgraph builder");

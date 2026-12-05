@@ -81,6 +81,7 @@ struct mtmd_hparams {
     int32_t n_embd_head = 0;
     int32_t n_layer = 0;
     int32_t n_merge = 1; // number of patch merges **per-side**
+    int32_t n_merge_fine = 0; // granite-docling-v2 fine route, 0 = not available
 
     // for preprocessor
     int32_t image_longest_edge = 0;
@@ -142,6 +143,15 @@ struct mtmd_hparams {
     std::vector<int32_t> proj_spatial_offsets;
     int32_t downsample_query_side;
     int32_t downsample_window_side;
+
+    // Granite Docling V2 tiling budget (crop_to_patches)
+    int32_t preproc_max_patches = 0;
+    int32_t preproc_dense_max_patches = 0;
+    float preproc_dense_max_scale = 0.0f;
+    float preproc_dense_min_aspect = 0.0f;
+    float preproc_dense_max_aspect = 0.0f;
+    // Granite Docling V2: text input embedding multiplier folded into the base projection (deepstack planes stay unscaled)
+    float f_embedding_scale = 1.0f;
 
     // Muse Glimmer vision (per-block sparse-window pattern, learned pos-emb, patch-temporal)
     // NOTE: these perhaps shouldn't have the architecture prefix
@@ -376,6 +386,14 @@ struct mtmd_layer {
     ggml_tensor * deepstack_fc2_w = nullptr;
     ggml_tensor * deepstack_fc2_b = nullptr;
 
+    // granite-docling-v2 fine-route deepstack merger
+    ggml_tensor * deepstack_fine_norm_w = nullptr;
+    ggml_tensor * deepstack_fine_norm_b = nullptr;
+    ggml_tensor * deepstack_fine_fc1_w  = nullptr;
+    ggml_tensor * deepstack_fine_fc1_b  = nullptr;
+    ggml_tensor * deepstack_fine_fc2_w  = nullptr;
+    ggml_tensor * deepstack_fine_fc2_b  = nullptr;
+
     // lfm3vl conv layers
     ggml_tensor * conv2d_in_proj_w  = nullptr;
     ggml_tensor * conv2d_spatial_w  = nullptr; // may be nullptr
@@ -442,6 +460,10 @@ struct mtmd_layer {
 
     bool has_deepstack() const {
         return deepstack_fc1_w != nullptr;
+    }
+
+    bool has_deepstack_fine() const {
+        return deepstack_fine_fc1_w != nullptr;
     }
 };
 
@@ -1317,6 +1339,8 @@ struct mtmd_model {
 
     // gemma3
     ggml_tensor * mm_input_proj_w = nullptr;
+    // granite-docling-v2 fine route
+    ggml_tensor * mm_input_proj_fine_w = nullptr;
     ggml_tensor * mm_soft_emb_norm_w = nullptr;
 
     // mobilenetv5 for gemma3n
@@ -1478,6 +1502,7 @@ struct mtmd_model {
 
     // hunyuanvl perceiver
     ggml_tensor * mm_pre_norm_w  = nullptr;
+    ggml_tensor * mm_pre_norm_b  = nullptr; // granite-docling-v2
     ggml_tensor * mm_img_begin   = nullptr;
     ggml_tensor * mm_img_end     = nullptr;
 
