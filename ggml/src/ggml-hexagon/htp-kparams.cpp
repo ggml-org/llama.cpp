@@ -626,15 +626,26 @@ static bool htp_kparams_solve_gated_delta_net(
                              (g->ne[0] == 1) &&
                              (K == 1);
 
+    const size_t q_elem_sz = (q->type   == GGML_TYPE_F16) ? sizeof(uint16_t) : sizeof(float);
+    const size_t k_elem_sz = (k->type   == GGML_TYPE_F16) ? sizeof(uint16_t) : sizeof(float);
+    const size_t v_elem_sz = (v->type   == GGML_TYPE_F16) ? sizeof(uint16_t) : sizeof(float);
+    const size_t o_elem_sz = (dst->type == GGML_TYPE_F16) ? sizeof(uint16_t) : sizeof(float);
+
     struct htp_gdn_hmx_vtcm_layout hmx_layout;
     struct htp_gdn_vtcm_layout hvx_layout;
-    uint32_t n_heads_batch = 1;
+    uint32_t n_heads_group = 1;
+    uint32_t n_groups      = 1;
+    uint8_t  hmx_flags     = 0;
 
-    if (can_use_hmx && htp_gdn_hmx_solve_layout(&hmx_layout, (uint32_t) S_v, HTP_GDN_CHUNK_SIZE, total_rows, vtcm_size, n_hvx, &n_heads_batch)) {
+    if (can_use_hmx && htp_gdn_hmx_solve_layout(&hmx_layout, (uint32_t) S_v, HTP_GDN_CHUNK_SIZE, (uint32_t) H,
+                                                q_elem_sz, k_elem_sz, v_elem_sz, o_elem_sz,
+                                                vtcm_size, n_hvx, &n_heads_group, &n_groups, &hmx_flags)) {
         kparams->kernel_type   = HTP_GDN_KERNEL_HMX_CHUNKED;
+        kparams->hmx_flags     = hmx_flags;
         kparams->chunk_size    = HTP_GDN_CHUNK_SIZE;
         kparams->n_chunks      = ((uint32_t) n_tokens + HTP_GDN_CHUNK_SIZE - 1) / HTP_GDN_CHUNK_SIZE;
-        kparams->n_heads_batch = (uint16_t) n_heads_batch;
+        kparams->n_heads_group = (uint8_t) n_heads_group;
+        kparams->n_groups      = (uint8_t) n_groups;
         kparams->vtcm_size     = (uint32_t) hmx_layout.total_bytes;
     } else {
         htp_gdn_vtcm_layout_build(&hvx_layout, (uint32_t) S_v, n_hvx);
@@ -642,7 +653,8 @@ static bool htp_kparams_solve_gated_delta_net(
             return false;
         }
         kparams->kernel_type   = HTP_GDN_KERNEL_HVX_RECURRENT;
-        kparams->n_heads_batch = 1;
+        kparams->n_heads_group = 1;
+        kparams->n_groups      = 1;
         kparams->vtcm_size     = (uint32_t) hvx_layout.total_bytes;
     }
 
