@@ -10980,7 +10980,6 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         ggml_vk_sync_buffers(ctx, subctx);
     }
 
-    static const uint32_t mla_skip = [] { const char * e = getenv("GGML_VK_MLA_SPARSE_SKIP"); return e ? (uint32_t) atoi(e) : 0u; }();
     // GGML_VK_MLA_SPARSE_V=1: the v1 kernels (one workgroup per 64 keys / 64 columns); default v2
     static const uint32_t mla_ver = [] { const char * e = getenv("GGML_VK_MLA_SPARSE_V"); return e ? (uint32_t) atoi(e) : 2u; }();
     const bool mla_shape_ok = sel_idx == nullptr && use_sparse && nek2 == 1 && nev2 == 1 && neq2 == 64 && neq3 == 1 && nek3 == 1 && nem2 <= 1 && nem3 <= 1 &&
@@ -11045,12 +11044,10 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
             (uint32_t) (mask->nb[1] / 2), ks,
             (uint32_t) c_f, (uint32_t) (c_f + qh_f), (uint32_t) (c_f + qh_f + mv_f), (uint32_t) (c_f + qh_f + mv_f + s_f),
             (uint32_t) (c_f + qh_f + mv_f + s_f + p_f), 0u, KV, nseg, scale };
-        if (!(mla_skip & 16)) {
-            ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_mla2[5], { m_b, ix_b, scratch }, pc, { nseg, nem1, 1 });
-            ggml_vk_sync_buffers(ctx, subctx);
-            ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_mla2[6], { m_b, ix_b, scratch }, pc, { nseg, nem1, 1 });
-            ggml_vk_sync_buffers(ctx, subctx);
-        }
+        ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_mla2[5], { m_b, ix_b, scratch }, pc, { nseg, nem1, 1 });
+        ggml_vk_sync_buffers(ctx, subctx);
+        ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_mla2[6], { m_b, ix_b, scratch }, pc, { nseg, nem1, 1 });
+        ggml_vk_sync_buffers(ctx, subctx);
         const uint32_t nsg1 = 4;   // subgroups per workgroup in phases 1 and 3
         for (uint32_t t0 = 0; t0 < n_tok; t0 += chunk) {
             const uint32_t nc = std::min(chunk, n_tok - t0);
@@ -11059,47 +11056,31 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                 ggml_vk_sync_buffers(ctx, subctx);
             }
             if (use_xe) {
-                if (!(mla_skip & 32)) {
-                    ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_mla_xe[0], { q_b, scratch }, pc, { H, nc, 1 });
-                    ggml_vk_sync_buffers(ctx, subctx);
-                }
-                if (!(mla_skip & 1)) {
-                    ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_mla_xe[1], { scratch, k_b, ix_b, m_b, scratch }, pc,
-                                              { CEIL_DIV((n_kv_pad / 8) * (H / xe_hq), 4 / xe_ds), nc, 1 });
-                    ggml_vk_sync_buffers(ctx, subctx);
-                }
-                if (!(mla_skip & 2)) {
-                    ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_mla_xe[2], { scratch, scratch }, pc, { H, nc, 1 });
-                    ggml_vk_sync_buffers(ctx, subctx);
-                }
-                if (!(mla_skip & 4)) {
-                    ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_mla_xe[3], { scratch, v_b, ix_b, ks > 1 ? scratch : d_b }, pc,
-                                              { CEIL_DIV((H / 16) * (HSV / 16) * ks, 4), nc, 1 });
-                }
-                if (ks > 1 && !(mla_skip & 8)) {
+                ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_mla_xe[0], { q_b, scratch }, pc, { H, nc, 1 });
+                ggml_vk_sync_buffers(ctx, subctx);
+                ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_mla_xe[1], { scratch, k_b, ix_b, m_b, scratch }, pc,
+                                          { CEIL_DIV((n_kv_pad / 8) * (H / xe_hq), 4 / xe_ds), nc, 1 });
+                ggml_vk_sync_buffers(ctx, subctx);
+                ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_mla_xe[2], { scratch, scratch }, pc, { H, nc, 1 });
+                ggml_vk_sync_buffers(ctx, subctx);
+                ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_mla_xe[3], { scratch, v_b, ix_b, ks > 1 ? scratch : d_b }, pc,
+                                          { CEIL_DIV((H / 16) * (HSV / 16) * ks, 4), nc, 1 });
+                if (ks > 1) {
                     ggml_vk_sync_buffers(ctx, subctx);
                     ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_mla2[4], { scratch, d_b }, pc, { CEIL_DIV(nc * H * HSV, 128), 1, 1 });
                 }
                 continue;
             }
-            if (!(mla_skip & 32)) {
-                ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_mla2[0], { q_b, ix_b, m_b, scratch }, pc, { H, nc, 1 });
-                ggml_vk_sync_buffers(ctx, subctx);
-            }
-            if (!(mla_skip & 1)) {
-                ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_mla2[1], { scratch, k_b, ix_b, scratch }, pc,
-                                          { CEIL_DIV((n_kv_pad / 8) * (H / 16), nsg1), nc, 1 });
-                ggml_vk_sync_buffers(ctx, subctx);
-            }
-            if (!(mla_skip & 2)) {
-                ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_mla2[2], { scratch, scratch }, pc, { H, nc, 1 });
-                ggml_vk_sync_buffers(ctx, subctx);
-            }
-            if (!(mla_skip & 4)) {
-                ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_mla2[3], { scratch, v_b, ix_b, ks > 1 ? scratch : d_b }, pc,
-                                          { (HSV / 16) * ks, nc, 1 });
-            }
-            if (ks > 1 && !(mla_skip & 8)) {
+            ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_mla2[0], { q_b, ix_b, m_b, scratch }, pc, { H, nc, 1 });
+            ggml_vk_sync_buffers(ctx, subctx);
+            ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_mla2[1], { scratch, k_b, ix_b, scratch }, pc,
+                                      { CEIL_DIV((n_kv_pad / 8) * (H / 16), nsg1), nc, 1 });
+            ggml_vk_sync_buffers(ctx, subctx);
+            ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_mla2[2], { scratch, scratch }, pc, { H, nc, 1 });
+            ggml_vk_sync_buffers(ctx, subctx);
+            ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_mla2[3], { scratch, v_b, ix_b, ks > 1 ? scratch : d_b }, pc,
+                                      { (HSV / 16) * ks, nc, 1 });
+            if (ks > 1) {
                 ggml_vk_sync_buffers(ctx, subctx);
                 ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_mla2[4], { scratch, d_b }, pc, { CEIL_DIV(nc * H * HSV, 128), 1, 1 });
             }
@@ -11120,7 +11101,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                                   { nem1, 1, nem3 });
         ggml_vk_sync_buffers(ctx, subctx);
     } else
-    if (use_sparse && !(mla_skip & 16))
+    if (use_sparse)
     {
         const vk_op_flash_attn_sparse_compact_push_constants sc_pc = {
             KV,
@@ -11216,20 +11197,16 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
             if (t0 > 0) {
                 ggml_vk_sync_buffers(ctx, subctx);
             }
-            if (!(mla_skip & 1))
             ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_mla_sparse[0], { q_b, k_b, ix_b, scratch }, pc,
                                       { n_kv_pad / 64, nc, 1 });
             ggml_vk_sync_buffers(ctx, subctx);
-            if (!(mla_skip & 2))
             ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_mla_sparse[1], { ix_b, m_b, scratch, scratch }, pc,
                                       { H, nc, 1 });
             ggml_vk_sync_buffers(ctx, subctx);
-            if (!(mla_skip & 4))
             ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_mla_sparse[2], { scratch, v_b, ix_b, ks > 1 ? scratch : d_b }, pc,
                                       { cblocks * ks, nc, 1 });
             if (ks > 1) {
                 ggml_vk_sync_buffers(ctx, subctx);
-                if (!(mla_skip & 8))
                 ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_mla_sparse[3], { scratch, d_b }, pc,
                                           { CEIL_DIV(nc * H * HSV, wg), 1, 1 });
             }
