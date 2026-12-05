@@ -268,6 +268,35 @@ struct server_batch {
     }
 };
 
+static bool task_can_split(const server_task & task, llama_context * ctx) {
+    // a decision over a non-causal context reads the whole prompt in one batch
+    if (task.type == SERVER_TASK_TYPE_DECISION && !llama_get_causal_attn(ctx)) {
+        return false;
+    }
+    // MTP supports splitting - uses task->need_embd() not need_embd()
+    if (!task.need_embd()) {
+        return true;
+    }
+    // if the context does not have a memory module then all embeddings have to be computed within a single ubatch
+    if (!llama_get_memory(ctx)) {
+        return false;
+    }
+    // context can be chunked/split if the pooling type is LAST
+    const auto pooling = llama_pooling_type(ctx);
+    if (pooling == LLAMA_POOLING_TYPE_LAST) {
+        return true;
+    }
+    // causal rerankers read the last token and have a KV cache, so they can also be chunked/split.
+    if (pooling == LLAMA_POOLING_TYPE_RANK && llama_get_causal_attn(ctx)) {
+        return true;
+    }
+    // a decision task reads its outputs from the last batch
+    if (task.type == SERVER_TASK_TYPE_DECISION) {
+        return true;
+    }
+    return false;
+}
+
 struct server_slot {
     int id;
 
@@ -517,32 +546,7 @@ struct server_slot {
 
     bool can_split() const {
         GGML_ASSERT(task);
-        // a decision over a non-causal context reads the whole prompt in one batch
-        if (task->type == SERVER_TASK_TYPE_DECISION && !llama_get_causal_attn(ctx_tgt)) {
-            return false;
-        }
-        // MTP supports splitting - uses task->need_embd() not need_embd()
-        if (!task->need_embd()) {
-            return true;
-        }
-        // if the context does not have a memory module then all embeddings have to be computed within a single ubatch
-        if (!llama_get_memory(ctx_tgt)) {
-            return false;
-        }
-        // context can be chunked/split if the pooling type is LAST
-        const auto pooling = llama_pooling_type(ctx_tgt);
-        if (pooling == LLAMA_POOLING_TYPE_LAST) {
-            return true;
-        }
-        // causal rerankers read the last token and have a KV cache, so they can also be chunked/split.
-        if (pooling == LLAMA_POOLING_TYPE_RANK && llama_get_causal_attn(ctx_tgt)) {
-            return true;
-        }
-        // a decision task reads its outputs from the last batch
-        if (task->type == SERVER_TASK_TYPE_DECISION) {
-            return true;
-        }
-        return false;
+        return task_can_split(*task, ctx_tgt);
     }
 
     // set the span and attn scope of the last entry from prompt token i
@@ -1941,6 +1945,94 @@ private:
         return task.params.lora.empty() ? params_base.lora_adapters : construct_lora_list(task.params.lora);
     }
 
+    // TTS and realtime tasks have no prompt stage, they skip SLOT_STATE_STARTED
+    static bool task_has_prompt_stage(const server_task & task) {
+        return task.type != SERVER_TASK_TYPE_TTS &&
+               task.type != SERVER_TASK_TYPE_TRANSCRIBE_RT &&
+               task.type != SERVER_TASK_TYPE_REALTIME;
+    }
+
+    // checks that do not need a slot, run before the task is deferred
+    // on failure, send the error and return false
+    bool validate_task(const server_task & task) {
+        // TODO: This will error out if a user requests two aloras, but only
+        // provides the activation string for one. We could, instead search
+        // for all requested alora activation strings and then either keep
+        // only the last one, or reject if multiple are found.
+        const auto task_loras = get_task_lora(task);
+        if (lora_all_alora(task_loras) && lora_get_enabled_ids(task_loras).size() != 1) {
+            send_error(task, "Cannot run multiple aLoRAs in a single request", ERROR_TYPE_INVALID_REQUEST);
+            return false;
+        }
+
+        if (!task.tokens.validate(ctx_tgt)) {
+            send_error(task, "Prompt contains invalid tokens", ERROR_TYPE_INVALID_REQUEST);
+            return false;
+        }
+
+        // children only differ from the parent by seed, skip them
+        if (task.need_sampling() && !task.is_child()) {
+            auto sparams = task.params.sampling; // copy, common_sampler_init() may modify it
+            try {
+                common_sampler_ptr smpl(common_sampler_init(model_tgt, sparams));
+            } catch (std::exception & e) {
+                send_error(task, std::string("Failed to initialize samplers: ") + e.what(), ERROR_TYPE_INVALID_REQUEST);
+                return false;
+            }
+        }
+
+        // no size limit to check without a prompt stage or with an empty prompt
+        if (!task_has_prompt_stage(task) || task.tokens.empty()) {
+            return true;
+        }
+
+        // TODO: support memory-less logits computation
+        // a decision reads its logits from the one batch of its prompt
+        if (task.need_logits() && !llama_get_memory(ctx_tgt) && task.type != SERVER_TASK_TYPE_DECISION) {
+            send_error(task, "the current context does not support logits computation. skipping", ERROR_TYPE_SERVER);
+            return false;
+        }
+
+        const int32_t n_tokens = task.n_tokens();
+        const int32_t n_ctx    = n_ctx_slot();
+        const int32_t n_batch  = llama_n_batch(ctx_tgt);
+        const int32_t n_ubatch = llama_n_ubatch(ctx_tgt);
+
+        if (!task_can_split(task, ctx_tgt)) {
+            if (n_tokens > n_ubatch) {
+                send_error(task.id,
+                           string_format("input (%d tokens) is too large to process. increase the physical batch size (current batch size: %d)", n_tokens, n_ubatch),
+                           ERROR_TYPE_SERVER, n_tokens, n_ctx);
+                return false;
+            }
+
+            if (n_tokens > n_ctx) {
+                send_error(task.id,
+                           string_format("input (%d tokens) is larger than the max context size (%d tokens). skipping", n_tokens, n_ctx),
+                           ERROR_TYPE_EXCEED_CONTEXT_SIZE, n_tokens, n_ctx);
+                return false;
+            }
+        } else {
+            if (n_tokens >= n_ctx) {
+                send_error(task.id,
+                           string_format("request (%d tokens) exceeds the available context size (%d tokens), try increasing it", n_tokens, n_ctx),
+                           ERROR_TYPE_EXCEED_CONTEXT_SIZE, n_tokens, n_ctx);
+                return false;
+            }
+
+            // the outputs of a decision are read from one batch
+            const int32_t n_decision_first = task.type == SERVER_TASK_TYPE_DECISION ? task.decision.pos_first() : -1;
+            if (n_decision_first >= 0 && n_tokens - n_decision_first > n_batch) {
+                send_error(task.id,
+                           string_format("the question and its options (%d tokens) are too large to process. increase the batch size (current batch size: %d)", n_tokens - n_decision_first, n_batch),
+                           ERROR_TYPE_INVALID_REQUEST, n_tokens, n_ctx);
+                return false;
+            }
+        }
+
+        return true;
+    }
+
     bool launch_slot_with_task(server_slot & slot, server_task && task) {
         auto task_loras = get_task_lora(task);
 
@@ -1956,14 +2048,10 @@ private:
         }
         slot.lora = task_loras;
 
-        // if using alora, make sure it's only a single one requested and active
+        // checked again here: the global loras may change while the task is deferred
         size_t alora_invocation_start = task.tokens.size();
         if (lora_all_alora(slot.lora)) {
             const auto & enabled_ids = lora_get_enabled_ids(slot.lora);
-            // TODO: This will error out if a user requests two aloras, but only
-            // provides the activation string for one. We could, instead search
-            // for all requested alora activation strings and then either keep
-            // only the last one, or reject if multiple are found.
             if (enabled_ids.size() != 1) {
                 send_error(task, "Cannot run multiple aLoRAs in a single request", ERROR_TYPE_INVALID_REQUEST);
                 return false;
@@ -2005,11 +2093,6 @@ private:
         }
 
         slot.prompt.lora = slot.lora;
-
-        if (!task.tokens.validate(ctx_tgt)) {
-            send_error(task, "Prompt contains invalid tokens", ERROR_TYPE_INVALID_REQUEST);
-            return false;
-        }
 
         SLT_DBG(slot, "launching slot : %s\n", safe_json_to_str(slot.to_json()).c_str());
 
@@ -2381,6 +2464,18 @@ private:
         if (slot.stop != STOP_TYPE_NONE || slot.task->params.timings_per_token) {
             res->stats = slot.stats;
         }
+
+        queue_results.send(std::move(res));
+    }
+
+    // make the HTTP handler send the headers (200 status), the task may still be in the queue
+    void send_begin(const server_task & task) {
+        auto res = std::make_unique<server_task_result_cmpl_partial>();
+
+        res->id       = task.id;
+        res->index    = task.index;
+        res->is_begin = true;
+        res->res_type = task.params.res_type;
 
         queue_results.send(std::move(res));
     }
@@ -3021,6 +3116,29 @@ private:
                     if (task.cli) {
                         if (!tokenize_cli_input(task)) {
                             break;
+                        }
+                    }
+
+                    if (!task.validated) {
+                        if (!validate_task(task)) {
+                            break; // drop the task
+                        }
+                        // the HTTP handler stops at the first error, so no error is sent for the parent
+                        bool children_ok = true;
+                        for (const auto & child : task.child_tasks) {
+                            if (!validate_task(child)) {
+                                children_ok = false;
+                                break;
+                            }
+                        }
+                        if (!children_ok) {
+                            break; // drop the task
+                        }
+                        task.validated = true;
+
+                        // send headers early, the task may wait for a slot for a long time
+                        if (task.params.stream && task_has_prompt_stage(task)) {
+                            send_begin(task);
                         }
                     }
 
@@ -4045,58 +4163,9 @@ private:
                             return;
                         }
 
-                        // TODO: support memory-less logits computation
-                        // a decision reads its logits from the one batch of its prompt
-                        if (slot.task->need_logits() && !llama_get_memory(ctx_tgt) && slot.task->type != SERVER_TASK_TYPE_DECISION) {
-                            send_error(slot, "the current context does not support logits computation. skipping", ERROR_TYPE_SERVER);
-                            slot.release();
-                            return;
-                        }
-
-                        if (!slot.can_split()) {
-                            if (slot.task->n_tokens() > n_ubatch) {
-                                send_error(slot,
-                                           string_format(
-                                               "input (%d tokens) is too large to process. increase the physical batch "
-                                               "size (current batch size: %d)",
-                                               slot.task->n_tokens(), n_ubatch),
-                                           ERROR_TYPE_SERVER);
-                                slot.release();
-                                return;
-                            }
-
-                            if (slot.task->n_tokens() > slot.n_ctx) {
-                                send_error(
-                                    slot,
-                                    string_format(
-                                        "input (%d tokens) is larger than the max context size (%d tokens). skipping",
-                                        slot.task->n_tokens(), slot.n_ctx),
-                                    ERROR_TYPE_EXCEED_CONTEXT_SIZE);
-                                slot.release();
-                                return;
-                            }
-                        } else {
-                            if (slot.task->n_tokens() >= slot.n_ctx) {
-                                send_error(slot,
-                                           string_format("request (%d tokens) exceeds the available context size (%d "
-                                                         "tokens), try increasing it",
-                                                         slot.task->n_tokens(), slot.n_ctx),
-                                           ERROR_TYPE_EXCEED_CONTEXT_SIZE);
-                                slot.release();
-                                return;
-                            }
-
-                            // the outputs of a decision are read from one batch
+                        // the size limits are checked in validate_task()
+                        if (slot.can_split()) {
                             const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
-                            if (n_decision_first >= 0 && slot.task->n_tokens() - n_decision_first > n_batch) {
-                                send_error(slot,
-                                           string_format("the question and its options (%d tokens) are too large to process. "
-                                                         "increase the batch size (current batch size: %d)",
-                                                         slot.task->n_tokens() - n_decision_first, n_batch),
-                                           ERROR_TYPE_INVALID_REQUEST);
-                                slot.release();
-                                return;
-                            }
 
                             if (slot.task->params.cache_prompt && !slot.task->is_stateless()) {
                                 // reuse any previously computed tokens that are common with the new prompt
@@ -4299,15 +4368,9 @@ private:
 
                         slot.prompt.tokens.keep_first(n_past);
 
-                        // this is to signal the client that the request has started processing
-                        if (slot.task->params.stream) {
-                            if (slot.task->params.return_progress) {
-                                // send initial 0% progress update if needed
-                                send_partial_response(slot, {}, true);
-                            } else {
-                                // otherwise, for streaming without progress, signal HTTP to send the headers (i.e. 200 status)
-                                send_partial_response(slot, {}, false, true);
-                            }
+                        // headers are already sent by send_begin(), only the 0% progress is left
+                        if (slot.task->params.stream && slot.task->params.return_progress) {
+                            send_partial_response(slot, {}, true);
                         }
                     } // end of SLOT_STATE_STARTED
 
