@@ -187,7 +187,7 @@ std::optional<ov::Tensor> try_make_kv_4d_tensor(const std::shared_ptr<GgmlOvDeco
     }
     const size_t n_heads_kv = static_cast<size_t>(ggml_decoder->get_n_heads_kv_for_tensor(ggml_tensor));
     const ov::Shape shape{1, static_cast<size_t>(ggml_tensor->ne[1]), n_heads_kv,
-                          static_cast<size_t>(ggml_tensor->ne[0]) / n_heads_kv};
+                          GgmlOvDecoder::get_shape(ggml_tensor).back() / n_heads_kv};
     const auto type = GgmlOvDecoder::get_ov_type(ggml_tensor);
     return ggml_decoder->cached_kv_tensor(ggml_tensor, type, shape, [&]() -> ov::Tensor {
         if (ggml_openvino_buffer_is_remote(ggml_tensor)) {

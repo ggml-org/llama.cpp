@@ -3,6 +3,7 @@
 #include "device/npu_config.h"
 #include "ggml-backend-impl.h"
 #include "ggml-backend.h"
+#include "ggml-decoder.h"
 #include "ggml-impl.h"
 #include "ggml-openvino-extra.h"
 #include "openvino/rt_info/weightless_caching_attributes.hpp"
@@ -64,12 +65,13 @@ constexpr uint64_t FNV_OFFSET = 0xcbf29ce484222325ull;
 constexpr size_t WEIGHT_SAMPLE_BYTES = 4096;
 
 // Is this src a model weight, mirroring create_weight_nodes()'s selection:
-// non-view tensor whose buffer is USAGE_WEIGHTS or whose type is quantized.
+// non-view tensor whose buffer is USAGE_WEIGHTS or whose type is quantized (not a quantized KV cache).
 bool is_weight_src(const ggml_tensor * src) {
     if (src == nullptr || src->view_src != nullptr || src->buffer == nullptr) {
         return false;
     }
-    return src->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS || ggml_is_quantized(src->type);
+    return src->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS ||
+           (ggml_is_quantized(src->type) && !GgmlOvDecoder::is_quantized_kvcache(src));
 }
 
 // Weight metadata and source identity; do not read repacked or unloaded buffers.

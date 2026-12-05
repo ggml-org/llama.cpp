@@ -1436,7 +1436,16 @@ static void ggml_backend_openvino_buffer_set_tensor(ggml_backend_buffer_t buffer
         }
         ggml_openvino_spill_before_weight_write(ctx, data, size);
         try {
-            auto result = process_weight_tensor(tensor, data, tensor->data);
+            // A weight in device memory (the KV cache rotation matrices of a quantized cache are allocated with the
+            // cache buffer type) is not host-writable: build its node from a host copy and copy the data below
+            auto result = process_weight_tensor(tensor, data, ctx->is_remote ? nullptr : tensor->data);
+            if (ctx->is_remote && !result.is_quantized()) {
+                // without an output buffer the node refers to the caller's data: give it its own copy
+                ov::Tensor owned(result.weights.get_element_type(), result.weights.get_shape());
+                memcpy(owned.data(), data, owned.get_byte_size());
+                result.weights = owned;
+                result.weight_node = std::make_shared<ov::op::v0::Constant>(owned);
+            }
             result.weight_node->set_friendly_name(tensor->name);
 #ifdef GGML_OPENVINO_HAS_EVICT_HINT
             // GGML_OPENVINO_RELEASE_WEIGHTS: drop each weight as soon as the GPU plugin has uploaded it
@@ -1460,6 +1469,15 @@ static void ggml_backend_openvino_buffer_set_tensor(ggml_backend_buffer_t buffer
             }
 
             ggml_openvino_set_extra(ctx, tensor, extra);
+
+            if (ctx->is_remote) {
+                cl_command_queue queue = ggml_openvino_get_cl_queue(ggml_openvino_get_available_devices()[ctx->device]);
+                auto mem_cpy_fn = ggml_openvino_get_clEnqueueMemcpyINTEL();
+                if (mem_cpy_fn == nullptr ||
+                    mem_cpy_fn(queue, CL_TRUE, tensor->data, data, size, 0, nullptr, nullptr) != CL_SUCCESS) {
+                    GGML_LOG_ERROR("%s: failed to copy weight %s to the device\n", __func__, tensor->name);
+                }
+            }
 
             // the host pages can be dropped once the GPU plugin has its own device copy (GGML_OPENVINO_RELEASE_WEIGHTS)
             if (!ctx->is_remote) {
@@ -2219,6 +2237,12 @@ static bool has_view_op_input(const ggml_tensor * op) {
         }
     }
     return false;
+}
+
+// A q8_0 / q4_0 KV cache, or a view or permutation of it (see GgmlOvDecoder::is_quantized_kvcache)
+static bool is_quantized_kv_tensor(const ggml_tensor * t) {
+    const ggml_tensor * base = t->view_src != nullptr ? t->view_src : t;
+    return ggml_is_quantized(t->type) && t->type == base->type && GgmlOvDecoder::is_quantized_kvcache(base);
 }
 
 // OV slices whole elements per axis, so each stride must be a multiple of the next smaller one
@@ -3205,8 +3229,18 @@ static ggml_openvino_op_support ggml_backend_openvino_device_supports_op_impl(gg
         // one weight matrix per activation batch, e.g. MLA's per-head attn_k_b / attn_v_b (a batched MatMul)
         const bool is_supported_3d_batched_weight = op->op == GGML_OP_MUL_MAT && i == 0 && src->ne[3] == 1 &&
                                                     op->src[1]->ne[2] == src->ne[2] && op->src[1]->ne[3] == 1;
+        // SET_ROWS quantizes the new rows and the KV PERMUTE dequantizes the read ones; with `-fa off` MUL_MAT would
+        // read the quantized K cache directly
+        const bool is_quantized_kv = is_quantized_kv_tensor(src);
+        if (is_quantized_kv && (ggml_openvino_is_static() || is_stateful_enabled() ||
+                                (op->op != GGML_OP_SET_ROWS && op->op != GGML_OP_VIEW && op->op != GGML_OP_RESHAPE &&
+                                 op->op != GGML_OP_PERMUTE && op->op != GGML_OP_FLASH_ATTN_EXT))) {
+            return {false, "quantized KV cache src[" + std::to_string(i) + "] of " + std::string(ggml_op_name(op->op)) +
+                               " is supported in dynamic stateless graphs by SET_ROWS, VIEW, RESHAPE, PERMUTE and "
+                               "FLASH_ATTN_EXT only"};
+        }
         if (ggml_is_quantized(src->type) && src->ne[2] != 1 && !is_supported_3d_moe_expert &&
-            !is_supported_3d_batched_weight) {
+            !is_supported_3d_batched_weight && !is_quantized_kv) {
             return {false, "3D quantized tensor for src[" + std::to_string(i) + "] is not supported"};
         }
     }

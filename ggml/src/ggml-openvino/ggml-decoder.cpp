@@ -2452,6 +2452,10 @@ void GgmlOvDecoder::compute_model_outputs() {
             }
         }
         if (cur_node != nullptr) {
+            // `-fa off` reads the quantized K cache with a MUL_MAT on another backend
+            if (cur_node->op == GGML_OP_PERMUTE && is_quantized_kvcache(cur_node->view_src)) {
+                throw std::runtime_error("ggml-openvino: a quantized KV cache needs flash attention (-fa on)");
+            }
             std::string cur_node_name = get_tensor_ov_name(m_cgraph, cur_node);
             m_model_outputs[cur_node_name] = cur_node;
             m_model_output_names.insert(cur_node_name);
@@ -2494,6 +2498,10 @@ bool GgmlOvDecoder::is_kvcache_4d(const ggml_tensor * cache) const {
     }
     const int n_heads_kv = get_n_heads_kv_for_tensor(cache);
     if (n_heads_kv <= 0 || cache->ne[0] % n_heads_kv != 0) {
+        return false;
+    }
+    // a quantized cache needs whole blocks per head
+    if (ggml_is_quantized(cache->type) && (cache->ne[0] / n_heads_kv) % ggml_blck_size(cache->type) != 0) {
         return false;
     }
     // check the nodes that take the cache itself as a source (views of those views, such as the PERMUTE of the read
@@ -2603,7 +2611,8 @@ std::map<std::string, std::shared_ptr<ov::Node>> GgmlOvDecoder::create_weight_no
                 src_name = "rope_freqs.weight";
             }
             ggml_backend_buffer * buffer = base->buffer;
-            if (buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS || ggml_is_quantized(base->type) ||
+            if (buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS ||
+                (ggml_is_quantized(base->type) && !is_quantized_kvcache(base)) ||
                 is_mul_mat_id_expert_weight(node, i)) {
                 if (model_weights.find(src_name) == model_weights.end()) {
                     auto weight_node = create_weight_node(base, naive);
@@ -2643,7 +2652,8 @@ std::set<std::string> GgmlOvDecoder::collect_weight_names(ggml_cgraph * cgraph) 
                 src_name = "rope_freqs.weight";
             }
             ggml_backend_buffer * buffer = base->buffer;
-            if (buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS || ggml_is_quantized(base->type)) {
+            if (buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS ||
+                (ggml_is_quantized(base->type) && !is_quantized_kvcache(base))) {
                 names.insert(src_name);
             }
         }
@@ -2896,6 +2906,9 @@ ov::Shape GgmlOvDecoder::get_shape(const ggml_tensor * tensor) {
     for (int i = GGML_MAX_DIMS - 1; i >= 0; --i) {
         shape.push_back(static_cast<size_t>(tensor->ne[i]));
     }
+    if (is_quantized_kvcache(tensor)) {
+        shape.back() = ggml_row_size(tensor->type, tensor->ne[0]);
+    }
     return shape;
 }
 
@@ -2908,6 +2921,9 @@ std::vector<size_t> GgmlOvDecoder::get_stride(const ggml_tensor * tensor) {
 }
 
 ov::element::Type GgmlOvDecoder::get_ov_type(const ggml_tensor * tensor) {
+    if (is_quantized_kvcache(tensor)) {
+        return ov::element::i8;
+    }
     switch (tensor->type) {
     case GGML_TYPE_F64:
         return ov::element::f64;
@@ -3116,6 +3132,14 @@ ov::PartialShape GgmlOvDecoder::get_output_shape(int node_idx) const {
 
 ov::element::Type GgmlOvDecoder::get_output_type(const int node_idx) const {
     return get_ov_type(m_node_info_list[node_idx].node);
+}
+
+int GgmlOvDecoder::get_input_ggml_type(int node_idx, const std::string & name) const {
+    return m_node_info_list[node_idx].node_inputs.at(name)->type;
+}
+
+int GgmlOvDecoder::get_output_ggml_type(int node_idx) const {
+    return m_node_info_list[node_idx].node->type;
 }
 
 std::vector<size_t> GgmlOvDecoder::get_output_stride(int node_idx) const {
@@ -3455,6 +3479,7 @@ void GgmlOvDecoder::compute_node_dynamic_dims() {
                 auto dynamic_dim_idx = m_node_dynamic_dims[node->src[0]];
                 auto dynamic_dim_value = node->src[0]->ne[dynamic_dim_idx];
                 auto dynamic_dim_stride = node->src[0]->nb[dynamic_dim_idx];
+                bool same_size = false;
                 for (int i = 0; i < GGML_MAX_DIMS; i++) {
                     if (node->nb[i] != dynamic_dim_stride) {
                         continue;
@@ -3464,7 +3489,26 @@ void GgmlOvDecoder::compute_node_dynamic_dims() {
                     }
                     if (node->ne[i] == dynamic_dim_value) {
                         m_node_dynamic_dims[node] = i;
+                        same_size = true;
                         break;
+                    }
+                }
+                if (!same_size) {
+                    // The dynamic dim is merged with static dims, e.g. llama_mul_mat_hadamard reshapes
+                    // [head_size, n_heads, T] to [n_rot, head_size * n_heads * T / n_rot] and back; the stride match
+                    // above then finds a static dim. When the dynamic dim is the outermost non-1 dim of the source,
+                    // it stays in the outermost non-1 dim of the result.
+                    auto outermost = [](const ggml_tensor * t) {
+                        int d = 0;
+                        for (int i = 0; i < GGML_MAX_DIMS; i++) {
+                            if (t->ne[i] > 1) {
+                                d = i;
+                            }
+                        }
+                        return d;
+                    };
+                    if (outermost(node->src[0]) == dynamic_dim_idx) {
+                        m_node_dynamic_dims[node] = outermost(node);
                     }
                 }
                 if (m_node_dynamic_dims[node] == -1) {
