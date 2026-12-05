@@ -2660,24 +2660,9 @@ ggml_backend_buffer_type_t ggml_backend_sycl_host_buffer_type() {
 
 // buffer pool for sycl (legacy)
 static std::atomic<uint64_t> ggml_sycl_pool_free_events{0};
-// arc/pool-margin: f16 bytes each card holds dequantized ahead (GGML_SYCL_TP_P2P_OVL_PRE), for the GGML_SYCL_POOL_STATS line
+// arc/pool-margin: f16 bytes each card holds dequantized ahead (GGML_SYCL_TP_P2P_OVL_PRE)
 static std::atomic<int64_t> g_sycl_tp_predq_bytes[GGML_SYCL_MAX_DEVICES];
 static thread_local const ggml_tensor * g_sycl_cur_node = nullptr;   // node in ggml_sycl_compute_forward (pool trace)
-
-static void ggml_sycl_pool_trace(const char * pool, int device, size_t request, size_t grow, size_t total) {
-    static const long long min_mib = [] { const char * e = getenv("GGML_SYCL_POOL_TRACE"); return e ? atoll(e) : -1LL; }();
-    if (min_mib < 0 || (long long) (grow >> 20) < min_mib) {
-        return;
-    }
-    const ggml_tensor * n = g_sycl_cur_node;
-    fprintf(stderr, "[sycl] POOL_TRACE %s[%d] +%zu MiB (total %zu MiB) for %zu B in %s %s [%lld,%lld,%lld] src0 %s [%lld,%lld,%lld] src1 [%lld,%lld,%lld]\n",
-            pool, device, grow >> 20, total >> 20, request, n ? n->name : "-", n ? ggml_op_desc(n) : "-",
-            n ? (long long) n->ne[0] : 0LL, n ? (long long) n->ne[1] : 0LL, n ? (long long) n->ne[2] : 0LL,
-            n && n->src[0] ? ggml_type_name(n->src[0]->type) : "-", n && n->src[0] ? (long long) n->src[0]->ne[0] : 0LL,
-            n && n->src[0] ? (long long) n->src[0]->ne[1] : 0LL, n && n->src[0] ? (long long) n->src[0]->ne[2] : 0LL,
-            n && n->src[1] ? (long long) n->src[1]->ne[0] : 0LL, n && n->src[1] ? (long long) n->src[1]->ne[1] : 0LL,
-            n && n->src[1] ? (long long) n->src[1]->ne[2] : 0LL);
-}
 
 struct ggml_sycl_pool_leg : public ggml_sycl_pool {
     static const int MAX_SYCL_BUFFERS = 256;
@@ -2816,27 +2801,6 @@ struct ggml_sycl_pool_leg : public ggml_sycl_pool {
 
         *actual_size = look_ahead_size;
         pool_size += look_ahead_size;
-        {
-            // fa27-up19: GGML_SYCL_POOL_STATS=1 prints every new device allocation of the scratch pool with the free
-            // buffers it could not use (which op sizes make the pool grow)
-            static const bool pool_stats = [] { const char * e = getenv("GGML_SYCL_POOL_STATS"); return e && atoi(e) != 0; }();
-            if (pool_stats) {
-                std::string held;
-                char        buf[32];
-                int         nfree = 0;
-                for (int i = 0; i < MAX_SYCL_BUFFERS; ++i) {
-                    if (buffer_pool[i].ptr != nullptr) {
-                        snprintf(buf, sizeof(buf), "%s%.0f", nfree ? "/" : "", buffer_pool[i].size / 1048576.0);
-                        held += buf;
-                        ++nfree;
-                    }
-                }
-                fprintf(stderr, "[sycl-pool] dev %d: new %.1f MiB, pool now %.0f MiB; %d free buffers too small: %s; dequantized ahead %.1f MiB\n", device,
-                        look_ahead_size / 1048576.0, pool_size / 1048576.0, nfree, held.c_str(),
-                        (device >= 0 && device < GGML_SYCL_MAX_DEVICES ? g_sycl_tp_predq_bytes[device].load() : 0) / 1048576.0);
-            }
-        }
-        ggml_sycl_pool_trace("pool_leg", device, size, look_ahead_size, pool_size);
 
 #ifdef DEBUG_SYCL_MALLOC
         GGML_LOG_DEBUG("%s[%d]: %d buffers, max_size = %u MB, pool_size = %u MB, requested %u MB\n", __func__, id, nnz,
@@ -2919,7 +2883,6 @@ struct ggml_sycl_pool_vmm : public ggml_sycl_pool {
 
             GGML_ASSERT(pool_size + reserve_size <= SYCL_POOL_VMM_MAX_SIZE);
 
-            ggml_sycl_pool_trace("pool_vmm", device, size, reserve_size, pool_size + reserve_size);
             if (ggml_sycl_memtrace_enabled()) {
                 GGML_LOG_INFO(GGML_SYCL_MEMTRACE_TAG " pool_vmm[%d] committing %5zu MiB (pool %5zu -> %5zu MiB)\n",
                               device, reserve_size / (1024 * 1024), pool_size / (1024 * 1024),
@@ -4132,34 +4095,6 @@ inline void ggml_sycl_op_mul_mat_sycl(
 #else
     bool use_fp16 = gemm_f16_env;
 #endif
-
-    {
-        // fa27-up16 diagnostics: range of the activations that enter the dequantize + GEMM route
-        static const bool f16_stats = [] { const char * e = getenv("GGML_SYCL_F16_STATS"); return e && atoi(e) != 0; }();
-        if (f16_stats && src1->type == GGML_TYPE_F32) {
-            static std::atomic<float>  seen_max{ 0.0f };
-            static std::atomic<size_t> seen_n{ 0 };
-            const float * a  = src1_ddf_i;
-            const size_t  ne = (size_t) src1_ncols * ne10;
-            float         mx = 0.0f;
-            {
-                sycl::buffer<float, 1> mb(&mx, sycl::range<1>(1));
-                stream->submit([&](sycl::handler & cgh) {
-                    auto red = sycl::reduction(mb, cgh, sycl::maximum<float>());
-                    cgh.parallel_for(sycl::range<1>(ne), red, [=](sycl::id<1> k, auto & m) { m.combine(sycl::fabs(a[k])); });
-                });
-            }
-            const size_t nn  = seen_n.fetch_add(1) + 1;
-            const float  old = seen_max.load();
-            if (mx > old * 1.25f || nn % 20000 == 0) {
-                if (mx > old) {
-                    seen_max.store(mx);
-                }
-                fprintf(stderr, "[sycl-f16] stats: GEMM %zu (%s, %lld x %lld activations), max |activation| %.4g (largest so far %.4g)\n",
-                        nn, dst->name, (long long) ne10, (long long) src1_ncols, (double) mx, (double) std::max(old, mx));
-            }
-        }
-    }
 
 #if GGML_SYCL_DNNL && defined(GGML_SYCL_HAS_BF16)
     // Fast path for bf16 src0
@@ -6484,32 +6419,6 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor
         const int64_t ncols = src1->ne[1];
         const int64_t slice_w = ggml_is_quantized(src0->type) ? ggml_sycl_mmvq_max_cols(src0->type) : MMVQ_MAX_BATCH_SIZE;
         const bool small_batch = ncols <= slice_all;
-        // GGML_SYCL_MMVQ_SLICE_DEBUG=1 (diagnostic, 18 Nov 2026): the DISTINCT (dst name, cols, src0 type, rows) MUL_MAT calls (at most 400) with 9 or more columns that
-        // reach this point, with every term of the slice condition below (which batches take or miss the slices)
-        static const bool slice_dbg = [] { const char * e = getenv("GGML_SYCL_MMVQ_SLICE_DEBUG"); return e && atoi(e) != 0; }();
-        if (slice_dbg && ncols >= 9 && dst->op == GGML_OP_MUL_MAT) {
-            // only DISTINCT shape keys (dst name, cols, src0 type, src0 rows), at most 400 lines: the 23-column warm-up
-            // batches used up the first 40 lines, request-time wide batches did not show
-            static std::mutex                 dbg_mx;
-            static std::set<std::string>      dbg_seen;
-            bool                              dbg_new = false;
-            {
-                std::lock_guard<std::mutex> lk(dbg_mx);
-                if (dbg_seen.size() < 400) {
-                    dbg_new = dbg_seen.insert(std::string(dst->name) + "|" + std::to_string(ncols) + "|" + ggml_type_name(src0->type) + "|" +
-                                              std::to_string(src0->ne[1])).second;
-                }
-            }
-            if (dbg_new) {
-                fprintf(stderr, "[sycl] GGML_SYCL_MMVQ_SLICE_DEBUG: %s src0 %s [%lld x %lld] src1 %s cols=%lld dst %s: slice_on=%d split_buf=%d quant=%d "
-                        "contig=%d/%d ne23=%lld/%lld slice_all=%lld slice_max=%lld f16_bytes=%lld slice_min=%lld\n",
-                        dst->name, ggml_type_name(src0->type), (long long) src0->ne[0], (long long) src0->ne[1], ggml_type_name(src1->type),
-                        (long long) ncols, ggml_type_name(dst->type), (int) slice_on, (int) ggml_backend_buffer_is_sycl_split(src0->buffer),
-                        (int) ggml_is_quantized(src0->type), (int) ggml_is_contiguous(src1), (int) ggml_is_contiguous(dst),
-                        (long long) src1->ne[2], (long long) src1->ne[3], (long long) slice_all, (long long) slice_max,
-                        (long long) (src0->ne[0] * src0->ne[1] * (int64_t) sizeof(sycl::half)), (long long) slice_min);
-            }
-        }
         if (slice_on && dst->op == GGML_OP_MUL_MAT && !ggml_backend_buffer_is_sycl_split(src0->buffer) &&
             ggml_is_quantized(src0->type) && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
             ncols > slice_w && (ncols <= 256 || (ncols <= slice_max && !small_batch)) && src1->ne[2] == 1 && src1->ne[3] == 1 &&
@@ -7266,29 +7175,6 @@ static bool ggml_sycl_mul_mat_id_mmvq_fused_tokens(
                                               src1_padded_cols, stream);
     }
     const size_t src1_row_stride = (ne11 == 1) ? 0 : bytes_per_qrow;
-    // GGML_SYCL_MMID_STAT=N (17 Nov 2026, debug): distinct experts per few-token batch, every N-th call (syncs)
-    static const int mmid_stat = [] { const char * e = getenv("GGML_SYCL_MMID_STAT"); return e ? atoi(e) : 0; }();
-    if (mmid_stat > 0) {
-        static std::mutex mx; static long long calls = 0, samples = 0; static long long by[65][3] = {};
-        std::lock_guard<std::mutex> lk(mx);
-        if (calls++ % mmid_stat == 0) {
-            std::vector<int32_t> h(ids->ne[0] * ne12);
-            for (int64_t t = 0; t < ne12; t++) {
-                stream->memcpy(h.data() + t * ids->ne[0], (const char *) ids->data + t * ids->nb[1], ids->ne[0] * sizeof(int32_t));
-            }
-            stream->wait();
-            std::vector<int32_t> u(h.begin(), h.begin() + n_experts_used * ne12);
-            std::sort(u.begin(), u.end());
-            const long long nu = std::unique(u.begin(), u.end()) - u.begin();
-            auto & e = by[std::min<int64_t>(ne12, 64)]; e[0] += nu; e[1] += (long long) n_experts_used * ne12; e[2]++;
-            if (++samples % 500 == 0) {
-                for (int kt = 2; kt <= 64; kt++) { if (by[kt][2] == 0) continue;
-                    fprintf(stderr, "[sycl] MMID_STAT tokens %lld: distinct experts %.1f of %.1f per call (%.0f%%), %lld samples\n", (long long) kt,
-                            (double) by[kt][0] / by[kt][2], (double) by[kt][1] / by[kt][2], 100.0 * by[kt][0] / by[kt][1], by[kt][2]);
-                }
-            }
-        }
-    }
     // GGML_SYCL_MMID_TOKENS_ONE=1 (17 Nov 2026): one launch for all ne12 tokens (same kernel body per row)
     static const bool tokens_one = [] { const char * e = getenv("GGML_SYCL_MMID_TOKENS_ONE"); return e && atoi(e) != 0; }();
     if (tokens_one && ids->nb[1] % sizeof(int32_t) == 0) {
@@ -7398,201 +7284,8 @@ static void mmid_counting_sort_rows(
     routed_row_src.resize(expert_row_offsets[n_as]);
 }
 
-// ---------------------------------------------------------------------------------------------------------------------------
-// GGML_SYCL_HANG_SEC=S (debug, 18 Nov 2026, timer-thread reporter). A wait on a SYCL queue that never ends printed nothing
-// with the earlier watcher, which reported when a wait RETURNED. Now:
-//  - sycl_hang_note_node() keeps the last 8 nodes submitted per device (op, names, dst / src0 shapes, the FLASH_ATTN_EXT
-//    kernel path and n_kv) in a small ring;
-//  - sycl_hang_wait_guard marks a blocking host wait (queue.wait, event wait, memcpy read-back, cross-device copy job) in a
-//    registry with its kind and start time; the guard is inert when the variable is unset (one static compare);
-//  - ONE detached watchdog thread (started on first use) wakes every second and, for every wait older than S seconds, prints
-//    a "[hang]" block (device, kind, seconds, the last 8 nodes of that device); the first time at the threshold, then every
-//    30 s while the wait lasts. It only reads these records: it never calls into SYCL.
-// With the variable set every node group is also waited for (see sycl_prof_guard), so the ring names the node that hangs.
-// ---------------------------------------------------------------------------------------------------------------------------
 #include <chrono>
 #include <string>
-static inline double sycl_hang_sec() {
-    static const double s = getenv("GGML_SYCL_HANG_SEC") ? atof(getenv("GGML_SYCL_HANG_SEC")) : 0.0;
-    return s;
-}
-static inline uint64_t sycl_hang_now() {
-    return (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
-}
-struct sycl_hang_node { uint64_t seq = 0; uint64_t t = 0; char desc[400] = {}; };
-struct sycl_hang_wait { uint64_t id; int device; const char * kind; uint64_t t0; uint64_t next_tell; uint64_t tid; };
-struct sycl_hang_state {
-    std::mutex                  mx;
-    sycl_hang_node              ring[16][8];  // the last 8 nodes submitted on each device
-    uint64_t                    ring_n[16] = {};
-    std::vector<sycl_hang_wait> waits;
-    uint64_t                    next_id = 1;
-    uint64_t                    waits_done = 0;  // waits that ended (the heartbeat shows whether work still moves)
-};
-static sycl_hang_state & sycl_hang_st() {
-    static sycl_hang_state * s = new sycl_hang_state();  // never destroyed: the watchdog thread may run at exit
-    return *s;
-}
-static void sycl_hang_watchdog_start() {
-    static std::once_flag once;
-    std::call_once(once, [] {
-        std::thread([] {
-            sycl_hang_state & st = sycl_hang_st();
-            // GGML_SYCL_HANG_BEAT=S (default 60, 0 = off): a line every S seconds with the open waits and the counters, so a
-            // loop of short waits that never ends (counters racing, no log progress) is told from one wait that never ends
-            static const double beat_sec = getenv("GGML_SYCL_HANG_BEAT") ? atof(getenv("GGML_SYCL_HANG_BEAT")) : 60.0;
-            uint64_t last_beat = sycl_hang_now();
-            uint64_t beat_done = 0;
-            uint64_t beat_nodes = 0;
-            for (;;) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(1000));
-                std::string out;
-                {
-                    std::lock_guard<std::mutex> lk(st.mx);
-                    // the time is read under the lock and subtracted signed
-                    const uint64_t now = sycl_hang_now();
-                    if (beat_sec > 0 && (double) ((int64_t) now - (int64_t) last_beat) / 1e9 >= beat_sec) {
-                        double oldest = 0.0;
-                        const char * oldest_kind = "-";
-                        for (auto & w : st.waits) {
-                            const double waited = std::max(0.0, (double) ((int64_t) now - (int64_t) w.t0) / 1e9);
-                            if (waited >= oldest) { oldest = waited; oldest_kind = w.kind; }
-                        }
-                        uint64_t nodes = 0;
-                        char per_dev[160] = {};
-                        int  pn = 0;
-                        for (int d = 0; d < 16; d++) {
-                            nodes += st.ring_n[d];
-                            if (st.ring_n[d] > 0 && pn < (int) sizeof(per_dev) - 32) {
-                                pn += snprintf(per_dev + pn, sizeof(per_dev) - pn, " d%d=%llu", d, (unsigned long long) st.ring_n[d]);
-                            }
-                        }
-                        char line[640];
-                        snprintf(line, sizeof(line), "[hang] alive: %zu waits open, oldest %.1f s (%s); waits ended %llu (+%llu since the last beat), nodes %llu (+%llu):%s\n",
-                                 st.waits.size(), oldest, oldest_kind, (unsigned long long) st.waits_done, (unsigned long long) (st.waits_done - beat_done),
-                                 (unsigned long long) nodes, (unsigned long long) (nodes - beat_nodes), per_dev);
-                        out += line;
-                        last_beat  = now;
-                        beat_done  = st.waits_done;
-                        beat_nodes = nodes;
-                    }
-                    for (auto & w : st.waits) {
-                        const double waited = std::max(0.0, (double) ((int64_t) now - (int64_t) w.t0) / 1e9);
-                        if (waited <= sycl_hang_sec() || now < w.next_tell) {
-                            continue;
-                        }
-                        w.next_tell = now + 30ull * 1000000000ull;
-                        const int d = w.device & 15;
-                        char head[256];
-                        snprintf(head, sizeof(head), "[hang] device %d: waiting %.1f s in %s (thread %llu, GGML_SYCL_HANG_SEC=%.1f)\n", w.device,
-                                 waited, w.kind, (unsigned long long) w.tid, sycl_hang_sec());
-                        out += head;
-                        const uint64_t n = st.ring_n[d];
-                        out += "[hang]   last nodes submitted on this device (oldest first, the newest is the last):\n";
-                        for (uint64_t i = n > 8 ? n - 8 : 0; i < n; i++) {
-                            const sycl_hang_node & h = st.ring[d][i % 8];
-                            char line[480];
-                            snprintf(line, sizeof(line), "[hang]     #%llu (%.1f s ago) %s\n", (unsigned long long) i,
-                                     std::max(0.0, (double) ((int64_t) now - (int64_t) h.t) / 1e9), h.desc);
-                            out += line;
-                        }
-                        if (n == 0) {
-                            out += "[hang]     (no node recorded on this device)\n";
-                        }
-                    }
-                }
-                if (!out.empty()) {
-                    fprintf(stderr, "%s", out.c_str());
-                    fflush(stderr);
-                }
-            }
-        }).detach();
-        fprintf(stderr, "[sycl] GGML_SYCL_HANG_SEC=%.1f: every node group is waited for; a timer thread reports waits longer than that\n", sycl_hang_sec());
-        fflush(stderr);
-        // GGML_SYCL_HANG_SELFTEST=1: one fake wait of HANG_SEC + 3 s at start-up, to show the reporter prints without a GPU hang
-        if (getenv("GGML_SYCL_HANG_SELFTEST") && atoi(getenv("GGML_SYCL_HANG_SELFTEST")) != 0) {
-            std::thread([] {
-                sycl_hang_state & st = sycl_hang_st();
-                uint64_t id = 0;
-                {
-                    std::lock_guard<std::mutex> lk(st.mx);
-                    id = st.next_id++;
-                    st.waits.push_back({ id, 0, "self-test (GGML_SYCL_HANG_SELFTEST, no real wait)", sycl_hang_now(), 0, 0 });
-                }
-                std::this_thread::sleep_for(std::chrono::milliseconds((long long) ((sycl_hang_sec() + 3.0) * 1000.0)));
-                std::lock_guard<std::mutex> lk(st.mx);
-                for (size_t i = 0; i < st.waits.size(); i++) {
-                    if (st.waits[i].id == id) {
-                        st.waits.erase(st.waits.begin() + i);
-                        break;
-                    }
-                }
-                fprintf(stderr, "[hang] self-test wait ended\n");
-                fflush(stderr);
-            }).detach();
-        }
-    });
-}
-static void sycl_hang_note_node(int device, const ggml_tensor * node, int idx) {
-    sycl_hang_watchdog_start();
-    char desc[400];
-    int  n = snprintf(desc, sizeof(desc), "idx=%d %s %s %s [%lld,%lld,%lld,%lld]", idx, ggml_op_desc(node), node->name, ggml_type_name(node->type),
-                      (long long) node->ne[0], (long long) node->ne[1], (long long) node->ne[2], (long long) node->ne[3]);
-    const ggml_tensor * s0 = node->src[0];
-    if (s0 && n > 0 && n < (int) sizeof(desc)) {
-        n += snprintf(desc + n, sizeof(desc) - n, " src0=%s %s [%lld,%lld,%lld,%lld]", s0->name, ggml_type_name(s0->type), (long long) s0->ne[0],
-                      (long long) s0->ne[1], (long long) s0->ne[2], (long long) s0->ne[3]);
-    }
-    if (node->op == GGML_OP_FLASH_ATTN_EXT && node->src[1] && node->src[2] && n > 0 && n < (int) sizeof(desc)) {
-        const ggml_tensor * k = node->src[1];
-        const ggml_tensor * m = node->src[3];
-        n += snprintf(desc + n, sizeof(desc) - n, " FA path=%s n_kv=%lld n_q=%lld K=%s [%lld,%lld,%lld,%lld] K.view_offs=%zu mask=%s", ggml_sycl_flash_attn_ext_path_name(device, node),
-                      (long long) k->ne[1], (long long) s0->ne[1], ggml_type_name(k->type), (long long) k->ne[0], (long long) k->ne[1],
-                      (long long) k->ne[2], (long long) k->ne[3], (size_t) k->view_offs,
-                      m ? (std::to_string(m->ne[0]) + "x" + std::to_string(m->ne[1]) + "x" + std::to_string(m->ne[3])).c_str() : "none");
-    }
-    sycl_hang_state & st = sycl_hang_st();
-    std::lock_guard<std::mutex> lk(st.mx);
-    const int d = device & 15;
-    sycl_hang_node & h = st.ring[d][st.ring_n[d] % 8];
-    h.seq = st.ring_n[d]++;
-    h.t   = sycl_hang_now();
-    snprintf(h.desc, sizeof(h.desc), "%s", desc);
-}
-// RAII mark of one blocking host wait; `kind` must be a string literal
-struct sycl_hang_wait_guard {
-    uint64_t id = 0;
-    sycl_hang_wait_guard(int device, const char * kind) {
-        if (sycl_hang_sec() > 0) {
-            sycl_hang_watchdog_start();
-            sycl_hang_state & st = sycl_hang_st();
-            std::lock_guard<std::mutex> lk(st.mx);
-            id = st.next_id++;
-            st.waits.push_back({ id, device, kind, sycl_hang_now(), 0, (uint64_t) std::hash<std::thread::id>()(std::this_thread::get_id()) });
-        }
-    }
-    ~sycl_hang_wait_guard() {
-        if (id == 0) {
-            return;
-        }
-        sycl_hang_state & st = sycl_hang_st();
-        std::lock_guard<std::mutex> lk(st.mx);
-        for (size_t i = 0; i < st.waits.size(); i++) {
-            if (st.waits[i].id == id) {
-                if (st.waits[i].next_tell != 0) {  // it was reported: say that it ended
-                    fprintf(stderr, "[hang] device %d: the wait in %s ended after %.1f s\n", st.waits[i].device, st.waits[i].kind,
-                            std::max(0.0, (double) ((int64_t) sycl_hang_now() - (int64_t) st.waits[i].t0) / 1e9));
-                    fflush(stderr);
-                }
-                st.waits.erase(st.waits.begin() + i);
-                st.waits_done++;
-                break;
-            }
-        }
-    }
-    sycl_hang_wait_guard(const sycl_hang_wait_guard &) = delete;
-    sycl_hang_wait_guard & operator=(const sycl_hang_wait_guard &) = delete;
-};
 
 // true when the device MoE schedule may handle this MUL_MAT_ID: enabled, prefill, and an
 // f32/i32 layout it accepts; ggml_sycl_grouped_dequant_gemm_device decides type and width
@@ -7690,7 +7383,6 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
     const char * ids_dev = (const char *) ids->data;
 
     {
-        sycl_hang_wait_guard hw(ctx.device, "mul_mat_id ids read-back (queue::memcpy to host + queue.wait)");
         SYCL_CHECK(CHECK_TRY_ERROR(
             stream->memcpy(ids_host.data(), ids_dev, ggml_nbytes(ids))));
 
@@ -8610,7 +8302,6 @@ static void ggml_backend_sycl_synchronize(ggml_backend_t backend) try {
     GGML_SYCL_DEBUG("[SYCL] call %s\n", __func__);
     ggml_backend_sycl_context * sycl_ctx = (ggml_backend_sycl_context *)backend->context;
     const queue_ptr stream = sycl_ctx->stream(sycl_ctx->device, 0);
-    sycl_hang_wait_guard hw(sycl_ctx->device, "backend synchronize (worker drain + queue.wait)");
     if (g_sycl_direct && sycl_worker_enabled()) {
         // gen-overlap r2: a direct thread's own work is on the in-order queue: a barrier behind it, not queue.wait()
         // (which would also wait for kernels a worker submits to the same queue while we wait)
@@ -8766,125 +8457,6 @@ static int ggml_sycl_try_gdn_cache_fusion(const ggml_cgraph * cgraph, int node_i
 
     return skip;
 }
-
-// GGML_SYCL_OP_TIMING (profiling only, off by default): see the comment where it is read
-static int ggml_sycl_op_timing_mode() {
-    static const int m = [] { const char * e = getenv("GGML_SYCL_OP_TIMING"); return e ? atoi(e) : 0; }();
-    return m;
-}
-static std::atomic<int> g_sycl_op_timing_decode{0};   // the last graph was a decode graph (<= 8 tokens)
-struct sycl_op_timing {
-    std::mutex                                        mtx;
-    std::map<std::string, std::pair<double, int64_t>> acc;  // key -> (seconds, count)
-    int                                               graphs = 0;
-    static std::string key(int dev, const char * op, const char * name) {
-        std::string k = "d" + std::to_string(dev) + " " + op + " ";
-        for (const char * c = name; *c; ++c) {
-            const char ch = (*c >= '0' && *c <= '9') ? '#' : *c;
-            if (!(ch == '#' && !k.empty() && k.back() == '#')) {
-                k += ch;
-            }
-        }
-        return k;
-    }
-    void add(const std::string & k, double sec) {
-        std::lock_guard<std::mutex> lock(mtx);
-        auto & a = acc[k];
-        a.first += sec;
-        a.second++;
-    }
-    void graph_done_dev0() {
-        std::lock_guard<std::mutex> lock(mtx);
-        // GGML_SYCL_OP_TIMING_GRAPHS=N (profiling only): graphs per report instead of 2048 (mode 3) / 64, for graph
-        // shapes that are rare (a 33-token verify: ~75 per 240-line edit); GGML_SYCL_OP_TIMING_KEYS=N: lines per report
-        static const int n_report = [] { const char * e = getenv("GGML_SYCL_OP_TIMING_GRAPHS"); return e && atoi(e) > 0 ? atoi(e) : (ggml_sycl_op_timing_mode() == 3 ? 2048 : 64); }();
-        static const size_t n_keys = [] { const char * e = getenv("GGML_SYCL_OP_TIMING_KEYS"); return (size_t) (e && atoi(e) > 0 ? atoi(e) : 60); }();
-        if (++graphs < n_report) {
-            return;
-        }
-        std::vector<std::pair<std::string, std::pair<double, int64_t>>> v(acc.begin(), acc.end());
-        std::sort(v.begin(), v.end(), [](const auto & x, const auto & y) { return x.second.first > y.second.first; });
-        double total = 0;
-        for (const auto & e : v) {
-            total += e.second.first;
-        }
-        fprintf(stderr, "[op-timing] %d decode graphs on card 0: %.2f ms per graph summed over cards (%s)\n", graphs,
-                1e3 * total / graphs, ggml_sycl_op_timing_mode() == 2 ? "host submit time only" :
-                ggml_sycl_op_timing_mode() == 3 ? "GPU timestamps, no host waits" : "sync around each op");
-        for (size_t j = 0; j < v.size() && j < n_keys; ++j) {
-            fprintf(stderr, "[op-timing]   %8.3f ms/graph %5.1f%% %7.1f/graph  %s\n", 1e3 * v[j].second.first / graphs,
-                    100.0 * v[j].second.first / total, (double) v[j].second.second / graphs, v[j].first.c_str());
-        }
-        acc.clear();
-        graphs = 0;
-    }
-};
-static sycl_op_timing g_sycl_op_timing;
-// mode 3: a profiling barrier after each op (queues need GGML_SYCL_QUEUE_PROFILING=1); the time between consecutive
-// barriers on a card is that op's GPU time. Read in batches, so the host never waits per op.
-struct sycl_op_marks {
-    std::mutex                                       mtx;
-    std::vector<std::pair<std::string, sycl::event>> m[GGML_SYCL_MAX_DEVICES];
-    uint64_t                                         last_end[GGML_SYCL_MAX_DEVICES] = {};
-    void mark(int dev, queue_ptr q, std::string k) {
-        sycl::event e = q->ext_oneapi_submit_barrier();
-        std::lock_guard<std::mutex> lock(mtx);
-        m[dev].emplace_back(std::move(k), e);
-    }
-    void drain(int dev) {
-        std::vector<std::pair<std::string, sycl::event>> v;
-        {
-            std::lock_guard<std::mutex> lock(mtx);
-            v.swap(m[dev]);
-        }
-        for (auto & x : v) {
-            x.second.wait();
-            const uint64_t end = x.second.get_profiling_info<sycl::info::event_profiling::command_end>();
-            if (last_end[dev] != 0 && end >= last_end[dev]) {
-                g_sycl_op_timing.add(x.first, (end - last_end[dev]) / 1e9);
-            }
-            last_end[dev] = end;
-        }
-    }
-    size_t size(int dev) {
-        std::lock_guard<std::mutex> lock(mtx);
-        return m[dev].size();
-    }
-};
-static sycl_op_marks g_sycl_op_marks;
-struct sycl_op_timer {
-    queue_ptr   q;
-    std::string k;
-    int64_t     t0 = 0;
-    bool        on, sync;
-    int         dev3 = -1;   // mode 3: mark on this card at the end
-    sycl_op_timer(queue_ptr q, bool on, int dev, const ggml_tensor * node) : q(q), on(on), sync(ggml_sycl_op_timing_mode() != 2) {
-        if (on && ggml_sycl_op_timing_mode() == 3) {
-            k    = sycl_op_timing::key(dev, ggml_op_desc(node), node->name);
-            dev3 = dev;
-            this->on = false;
-            return;
-        }
-        if (on) {
-            k = sycl_op_timing::key(dev, ggml_op_desc(node), node->name);
-            if (sync) {
-                q->wait();
-            }
-            t0 = ggml_time_us();
-        }
-    }
-    ~sycl_op_timer() {
-        if (dev3 >= 0) {
-            g_sycl_op_marks.mark(dev3, q, std::move(k));
-        }
-        if (on) {
-            if (sync) {
-                q->wait();
-            }
-            g_sycl_op_timing.add(k, (ggml_time_us() - t0) / 1e6);
-        }
-    }
-};
 
 // QSA indexer key pooling: get_rows(cache, blk_cells) -> r strided slices (cont) -> left-deep adds -> scale
 struct sycl_qsa_pool_match {
