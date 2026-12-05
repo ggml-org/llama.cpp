@@ -3,7 +3,6 @@
 	import SettingsChatImportExportSection from './SettingsChatImportExportSection.svelte';
 	import { InsetList, InsetListRow } from '@ggml-org/llama-ui/app/sheets';
 	import { Button } from '@ggml-org/llama-ui/ui/button';
-	import { Checkbox } from '@ggml-org/llama-ui/ui/checkbox';
 	import { Label } from '@ggml-org/llama-ui/ui/label';
 	import * as RadioGroup from '@ggml-org/llama-ui/ui/radio-group';
 	import { Switch } from '@ggml-org/llama-ui/ui/switch';
@@ -242,8 +241,8 @@
 		</InsetList>
 	</div>
 {:else}
-	<div in:fade={{ duration: FADE_MS }} class="space-y-12">
-		<SettingsGroup title={TEXT.IMPORT}>
+	<div in:fade={{ duration: FADE_MS }} class="space-y-10">
+		<SettingsGroup sub title={TEXT.IMPORT}>
 			<p class="text-body-sm text-muted-foreground">
 				{TEXT.IMPORT_NOTE}
 			</p>
@@ -251,37 +250,44 @@
 			<SettingsChatImportDropZone />
 		</SettingsGroup>
 
-		<SettingsGroup title={TEXT.EXPORT}>
+		<SettingsGroup sub title={TEXT.EXPORT}>
+			<!-- three tiles in a row, a radio group under the hood: the radio is its tile's corner mark -->
 			<RadioGroup.Root
-				class="gap-3"
+				class="grid grid-cols-1 gap-3 sm:grid-cols-3"
 				onValueChange={(value) => (exportScope = value as DataExportScope)}
 				value={exportScope}
 			>
 				{#each EXPORT_OPTIONS as option (option.value)}
 					{@const id = `export-${option.value}`}
 
-					<div class="flex items-start gap-3">
-						<RadioGroup.Item class="mt-0.5" {id} value={option.value} />
-
-						<Label class="grid cursor-pointer gap-0.5" for={id}>
+					<Label
+						class={[
+							'flex cursor-pointer flex-col items-start gap-1 rounded-lg border p-3 transition-colors',
+							exportScope === option.value
+								? 'border-(--action-primary) bg-accent'
+								: 'border-border hover:bg-muted/50'
+						]}
+						for={id}
+					>
+						<span class="flex w-full items-center justify-between gap-2">
 							<span class="text-label">{option.label}</span>
 
-							<span class="text-caption font-normal text-muted-foreground"
-								>{option.description}</span
-							>
-						</Label>
-					</div>
+							<RadioGroup.Item {id} value={option.value} />
+						</span>
+
+						<span class="text-caption font-normal text-muted-foreground">{option.description}</span>
+					</Label>
 				{/each}
 			</RadioGroup.Root>
 
 			{#if exportsSettings}
 				<div transition:fade={{ duration: FADE_MS }} class="grid gap-1">
-					<div class="flex items-center gap-2">
-						<Checkbox bind:checked={includeSensitiveData} id="export-sensitive" />
-
+					<div class="flex items-center justify-between gap-12">
 						<Label class="text-body-sm font-normal" for="export-sensitive">
 							{TEXT.INCLUDE_SENSITIVE}
 						</Label>
+
+						<Switch bind:checked={includeSensitiveData} id="export-sensitive" size="md" />
 					</div>
 
 					<p
@@ -301,7 +307,7 @@
 			</Button>
 		</SettingsGroup>
 
-		<SettingsGroup title={TEXT.DELETE}>
+		<SettingsGroup destructive sub title={TEXT.DELETE}>
 			<SettingsChatImportExportSection
 				IconComponent={Trash2}
 				buttonClass="justify-start justify-self-start md:w-auto"
@@ -309,8 +315,6 @@
 				buttonVariant="destructive"
 				description={TEXT.DELETE_ALL_NOTE}
 				onclick={handleDeleteAllClick}
-				title={TEXT.DELETE_ALL_TITLE}
-				titleClass="text-destructive"
 			/>
 		</SettingsGroup>
 	</div>

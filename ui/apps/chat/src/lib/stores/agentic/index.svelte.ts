@@ -46,6 +46,7 @@ import { SearchChatsService } from '#lib/services/search-chats.service.ts';
 import { ToolsService } from '#lib/services/tools.service.ts';
 // direct imports between stores, not via the barrel, to avoid circular deps
 import { AgenticGates } from '#lib/stores/agentic/gates.svelte.ts';
+import { backgroundTasksStore } from '#lib/stores/background-tasks.svelte.ts';
 import { conversationsStore } from '#lib/stores/conversations/index.svelte.ts';
 import { mcpStore } from '#lib/stores/mcp/index.svelte.ts';
 import { modelsStore } from '#lib/stores/models/index.svelte.ts';
@@ -458,21 +459,39 @@ class AgenticStore {
 			let accumulated = '';
 			let isError = false;
 
-			for await (const ev of ToolsService.streamTool(toolName, args, signal, cwd)) {
-				if (ev.chunk !== null) {
-					accumulated += ev.chunk;
-					context.update(accumulated);
-				}
-
-				if (ev.done) {
-					if (ev.error) {
-						accumulated = accumulated ? `${accumulated}\nError: ${ev.error}` : `Error: ${ev.error}`;
-						context.update(accumulated);
-						isError = true;
+			// the command can move to the background from its row while it runs, as a task of
+			// this conversation
+			try {
+				for await (const ev of ToolsService.streamTool(
+					toolName,
+					args,
+					signal,
+					cwd,
+					conversationId
+				)) {
+					if (ev.execId !== undefined) {
+						backgroundTasksStore.attach(conversationId, toolCall.id, ev.execId);
 					}
 
-					break;
+					if (ev.chunk !== null) {
+						accumulated += ev.chunk;
+						context.update(accumulated);
+					}
+
+					if (ev.done) {
+						if (ev.error) {
+							accumulated = accumulated
+								? `${accumulated}\nError: ${ev.error}`
+								: `Error: ${ev.error}`;
+							context.update(accumulated);
+							isError = true;
+						}
+
+						break;
+					}
 				}
+			} finally {
+				backgroundTasksStore.forget(toolCall.id);
 			}
 
 			return { content: accumulated, isError };
@@ -482,7 +501,7 @@ class AgenticStore {
 			const args = this.parseToolArguments(toolCall.function.arguments);
 			const cwd = conversationsStore.activeConversation?.cwd;
 
-			return ToolsService.executeTool(toolName, args, signal, cwd);
+			return ToolsService.executeTool(toolName, args, signal, cwd, conversationId);
 		}
 
 		if (toolSource === ToolSource.BROWSER) {
