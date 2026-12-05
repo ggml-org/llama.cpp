@@ -8631,6 +8631,57 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
     }
 }
 
+// Inkling 2: with a forced tool call the grammar lets only thinking blocks come before the call
+static void test_inkling2_required_tool_grammar() {
+    LOG_DBG("%s\n", __func__);
+
+    const std::string H = "<|message_model|>";
+    const std::string E = "<|end_message|>";
+    const std::string CALL = "special_function<|content_invoke_tool_json|>{\"name\":\"special_function\",\"args\":{\"arg1\":1}}" + E;
+
+    common_peg_tokens specials;
+    llama_token       id = FAKE_TEXT_TOKEN + 1;
+    for (const std::string & piece : std::vector<std::string>{ H, "<|content_thinking|>", "<|content_text|>", "<|content_invoke_tool_json|>", E }) {
+        specials.ids.emplace(piece, id);
+        specials.tokens.emplace(id, common_peg_token{ piece, LLAMA_TOKEN_ATTR_CONTROL });
+        id++;
+    }
+
+    auto tmpls = read_templates("models/templates/thinkingmachines-Inkling-2-Small.jinja");
+    common_chat_templates_set_specials(tmpls.get(), specials);
+    common_chat_templates_inputs inputs;
+    inputs.messages              = { message_user };
+    inputs.tools                 = { special_function_tool };
+    inputs.add_generation_prompt = true;
+    inputs.tool_choice           = COMMON_CHAT_TOOL_CHOICE_REQUIRED;
+    auto params = common_chat_templates_apply(tmpls.get(), inputs);
+
+    auto accepts = [&](const std::string & output) {
+        auto grammar = build_grammar(params.grammar);
+        return match_string_detailed(fake_tokenize(specials, params.generation_prompt + output), grammar.get()).success;
+    };
+
+    assert_equals(true,  accepts(H + CALL));
+    assert_equals(true,  accepts(H + "<|content_thinking|>I should call it" + E + H + CALL));
+    // a text block can never be followed by the call, so the turn would not end
+    assert_equals(false, accepts(H + "<|content_text|>Hello!" + E + H + CALL));
+    assert_equals(false, accepts(H + "<|content_text|>Hello!" + E));
+
+    // tool_choice none: the grammar only allows thinking and text blocks
+    inputs.tool_choice = COMMON_CHAT_TOOL_CHOICE_NONE;
+    params             = common_chat_templates_apply(tmpls.get(), inputs);
+    assert_equals(false, params.grammar.empty());
+    assert_equals(true,  accepts(H + "<|content_text|>Hello!" + E));
+    assert_equals(true,  accepts(H + "<|content_thinking|>I'm thinking" + E + H + "<|content_text|>Hello!" + E));
+    assert_equals(false, accepts(H + CALL));
+    assert_equals(false, accepts(H + "<|content_thinking|>I should call it" + E + H + CALL));
+
+    // without tools there is no grammar
+    inputs.tools = {};
+    params       = common_chat_templates_apply(tmpls.get(), inputs);
+    assert_equals(true, params.grammar.empty());
+}
+
 // Inkling 2: each media marker moves out of the text block into its own message block
 static void test_inkling2_media_blocks() {
     LOG_DBG("%s\n", __func__);
@@ -10123,6 +10174,7 @@ int main(int argc, char ** argv) {
         test_deepseek_v4_tool_result_ordering();
         test_deepseek_v4_1_message_fields();
         test_inkling2_media_blocks();
+        test_inkling2_required_tool_grammar();
         test_media_marker_marks();
         test_raon_prompt();
         test_template_generation_prompt();
