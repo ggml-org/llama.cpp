@@ -252,7 +252,7 @@ static std::pair<double, float> log_softmax(int n_vocab, const float * logits, c
 }
 
 static void process_logits(int n_vocab, const float * logits, const int * tokens, int n_token,
-        std::vector<std::thread> & workers, const std::vector<uint16_t> & base_log_probs, kl_divergence_result & kld,
+        std::vector<std::thread> & workers, const uint16_t * base_log_probs, kl_divergence_result & kld,
         float * kld_values, float * p_diff_values) {
     std::mutex mutex;
     const int nv = 2*((n_vocab + 1)/2) + 4;
@@ -279,7 +279,7 @@ static void process_logits(int n_vocab, const float * logits, const int * tokens
                 break;
             }
             lock.unlock();
-            std::pair<double, float> v = log_softmax(n_vocab, logits + size_t(i)*n_vocab, base_log_probs.data() + size_t(i)*nv, tokens[i+1], local_kld);
+            std::pair<double, float> v = log_softmax(n_vocab, logits + size_t(i)*n_vocab, base_log_probs + size_t(i)*nv, tokens[i+1], local_kld);
             kld_values[i]    = (float)v.first;
             p_diff_values[i] = v.second;
         }
@@ -507,9 +507,13 @@ static results_perplexity perplexity(llama_context * ctx, const common_params & 
 
     common_batch batch(ctx);
 
+    // one sequence per chunk: process each batch right away instead of keeping the
+    // logits of the whole chunk in memory
+    const bool stream = n_seq == 1 && num_batches > 1;
+
     std::vector<float> logits;
-    if (num_batches > 1) {
-        logits.reserve(size_t(n_ctx) * n_vocab);
+    if (!stream && num_batches > 1) {
+        logits.reserve(size_t(n_ctx/2) * n_seq * n_vocab);
     }
 
     LOG_INF("%s: calculating perplexity over %d chunks, n_ctx=%d, batch_size=%d, n_seq=%d\n", __func__, n_chunk, n_ctx, n_batch, n_seq);
@@ -522,7 +526,7 @@ static results_perplexity perplexity(llama_context * ctx, const common_params & 
         logits_stream.write((const char *)&n_chunk, sizeof(n_chunk));
         logits_stream.write((const char *)tokens.data(), n_chunk*n_ctx*sizeof(tokens[0]));
         const int nv = 2*((n_vocab + 1)/2) + 4;
-        log_probs.resize(size_t(n_ctx) * nv);
+        log_probs.resize(size_t(stream ? n_batch : n_ctx) * nv);
     }
 
     // We get the logits for all the tokens in the context window (params.n_ctx)
@@ -586,7 +590,26 @@ static results_perplexity perplexity(llama_context * ctx, const common_params & 
 
             if (num_batches > 1 && n_outputs > 0) {
                 const auto * batch_logits = llama_get_logits(ctx);
-                logits.insert(logits.end(), batch_logits, batch_logits + size_t(n_outputs) * n_vocab);
+                if (stream) {
+                    const int slice_first = std::max(first, j*n_batch);
+                    const int slice_end   = std::min<int>(n_ctx - 1, j*n_batch + batch_size);
+                    const int n_token     = slice_end - slice_first;
+                    if (n_token > 0) {
+                        llama_token * tokens_data = tokens.data() + start + slice_first;
+                        if (!params.logits_file.empty()) {
+                            process_logits(logits_stream, n_vocab, batch_logits, tokens_data, n_token,
+                                    workers, log_probs, nll, nll2);
+                        } else {
+                            process_logits(n_vocab, batch_logits, tokens_data, n_token,
+                                    workers, nll, nll2,
+                                    logit_history.data() + start + slice_first,
+                                    prob_history.data()  + start + slice_first);
+                        }
+                        count += n_token;
+                    }
+                } else {
+                    logits.insert(logits.end(), batch_logits, batch_logits + size_t(n_outputs) * n_vocab);
+                }
             }
         }
 
@@ -605,21 +628,23 @@ static results_perplexity perplexity(llama_context * ctx, const common_params & 
         }
 
         for (int seq = 0; seq < n_seq_batch; seq++) {
-            const float * all_logits = num_batches > 1 ? logits.data() : llama_get_logits_ith(ctx, seq*n_ctx + first);
+            if (!stream) {
+                const float * all_logits = num_batches > 1 ? logits.data() : llama_get_logits_ith(ctx, seq*n_ctx + first);
 
-            llama_token * tokens_data = tokens.data() + start + seq*n_ctx + first;
-            if (!params.logits_file.empty()) {
-                process_logits(logits_stream, n_vocab, all_logits,
-                        tokens_data, n_ctx - 1 - first,
-                        workers, log_probs, nll, nll2);
-            } else {
-                process_logits(n_vocab, all_logits,
-                        tokens_data, n_ctx - 1 - first,
-                        workers, nll, nll2,
-                        logit_history.data() + start + seq*n_ctx + first,
-                        prob_history.data()  + start + seq*n_ctx + first);
+                llama_token * tokens_data = tokens.data() + start + seq*n_ctx + first;
+                if (!params.logits_file.empty()) {
+                    process_logits(logits_stream, n_vocab, all_logits,
+                            tokens_data, n_ctx - 1 - first,
+                            workers, log_probs, nll, nll2);
+                } else {
+                    process_logits(n_vocab, all_logits,
+                            tokens_data, n_ctx - 1 - first,
+                            workers, nll, nll2,
+                            logit_history.data() + start + seq*n_ctx + first,
+                            prob_history.data()  + start + seq*n_ctx + first);
+                }
+                count += n_ctx - first - 1;
             }
-            count += n_ctx - first - 1;
 
             // perplexity is e^(average negative log-likelihood)
             if (params.ppl_output_type == 0) {
@@ -1739,12 +1764,22 @@ static void kl_divergence(llama_context * ctx, const common_params & params) {
 
     common_batch batch(ctx);
 
-    std::vector<uint16_t> log_probs_uint16(size_t(n_ctx - 1 - n_ctx/2) * nv);
+    // one sequence per chunk: compare each batch right away and read only the log-probs
+    // of that batch, instead of keeping a whole chunk of both in memory
+    const bool stream = n_seq == 1 && num_batches > 1;
+
+    std::vector<uint16_t> log_probs_uint16;
+    std::vector<uint16_t> log_probs_batch;
+    if (stream) {
+        log_probs_batch.resize(size_t(n_batch) * nv);
+    } else {
+        log_probs_uint16.resize(size_t(n_ctx - 1 - n_ctx/2) * nv);
+    }
     std::vector<float>    kld_values(size_t(n_ctx - 1 - n_ctx/2)*n_chunk);
     std::vector<float> p_diff_values(size_t(n_ctx - 1 - n_ctx/2)*n_chunk);
     std::vector<float> logits;
-    if (num_batches > 1) {
-        logits.reserve(size_t(n_ctx) * n_vocab);
+    if (num_batches > 1 && n_seq > 1) {
+        logits.reserve(size_t(n_ctx - 1 - n_ctx/2) * n_seq * n_vocab);
     }
 
     LOG_INF("%s: computing over %d chunks, n_ctx=%u, batch_size=%d, n_seq=%d\n", __func__, n_chunk, n_ctx, n_batch, n_seq);
@@ -1822,7 +1857,24 @@ static void kl_divergence(llama_context * ctx, const common_params & params) {
 
             if (num_batches > 1 && n_outputs > 0) {
                 const auto * batch_logits = llama_get_logits(ctx);
-                logits.insert(logits.end(), batch_logits, batch_logits + size_t(n_outputs) * n_vocab);
+                if (stream) {
+                    const int slice_first = std::max(first, j*n_batch);
+                    const int slice_end   = std::min<int>(n_ctx - 1, j*n_batch + batch_size);
+                    const int n_token     = slice_end - slice_first;
+                    if (n_token > 0) {
+                        const size_t n_bytes = size_t(n_token) * nv * sizeof(uint16_t);
+                        if (in.read((char *) log_probs_batch.data(), n_bytes).fail()) {
+                            LOG_ERR("%s: failed reading log-probs for chunk %d\n", __func__, i);
+                            return;
+                        }
+                        process_logits(n_vocab, batch_logits, tokens.data() + start + slice_first, n_token,
+                                workers, log_probs_batch.data(), kld, kld_ptr, p_diff_ptr);
+                        p_diff_ptr += n_token;
+                        kld_ptr    += n_token;
+                    }
+                } else {
+                    logits.insert(logits.end(), batch_logits, batch_logits + size_t(n_outputs) * n_vocab);
+                }
             }
         }
 
@@ -1843,17 +1895,19 @@ static void kl_divergence(llama_context * ctx, const common_params & params) {
 
         // Read log probs for each sequence in the batch
         for (int seq = 0; seq < n_seq_batch; seq++) {
-            if (in.read((char *)log_probs_uint16.data(), log_probs_uint16.size()*sizeof(uint16_t)).fail()) {
-                LOG_ERR("%s: failed reading log-probs for chunk %d\n", __func__, i + seq);
-                return;
+            if (!stream) {
+                if (in.read((char *)log_probs_uint16.data(), log_probs_uint16.size()*sizeof(uint16_t)).fail()) {
+                    LOG_ERR("%s: failed reading log-probs for chunk %d\n", __func__, i + seq);
+                    return;
+                }
+
+                const float * all_logits = num_batches > 1 ? logits.data() : llama_get_logits_ith(ctx, seq*n_ctx + first);
+
+                process_logits(n_vocab, all_logits, tokens.data() + start + seq*n_ctx + first, n_ctx - 1 - first,
+                        workers, log_probs_uint16.data(), kld, kld_ptr, p_diff_ptr);
+                p_diff_ptr += n_ctx - 1 - first;
+                kld_ptr    += n_ctx - 1 - first;
             }
-
-            const float * all_logits = num_batches > 1 ? logits.data() : llama_get_logits_ith(ctx, seq*n_ctx + first);
-
-            process_logits(n_vocab, all_logits, tokens.data() + start + seq*n_ctx + first, n_ctx - 1 - first,
-                    workers, log_probs_uint16, kld, kld_ptr, p_diff_ptr);
-            p_diff_ptr += n_ctx - 1 - first;
-            kld_ptr    += n_ctx - 1 - first;
 
             LOG("%4d", i + seq + 1);
 
@@ -1938,6 +1992,15 @@ static void kl_divergence(llama_context * ctx, const common_params & params) {
         size_t ip = size_t(p); p -= ip;
         return (1 - p)*values[ip] + p*values[std::min(ip+1, values.size()-1)];
     };
+    // mean of the worst (1 - fraction) share of the values, values sorted ascending
+    auto expected_shortfall = [] (const std::vector<float> & values, float fraction) {
+        const size_t n_tail = std::max<size_t>(1, (size_t) std::ceil((1.0f - fraction)*values.size()));
+        double sum = 0.0;
+        for (size_t i = values.size() - n_tail; i < values.size(); ++i) {
+            sum += values[i];
+        }
+        return (float) (sum/n_tail);
+    };
 
     LOG("Maximum KLD: %10.6f\n", kld_values.back());
     LOG("99.9%%   KLD: %10.6f\n", percentile(kld_values, 0.999f));
@@ -1950,6 +2013,8 @@ static void kl_divergence(llama_context * ctx, const common_params & params) {
     LOG(" 1.0%%   KLD: %10.6f\n", percentile(kld_values, 0.010f));
     LOG(" 0.1%%   KLD: %10.6f\n", percentile(kld_values, 0.001f));
     LOG("Minimum KLD: %10.6f\n", kld_values.front());
+    LOG("ES 99.9%% KLD: %10.6f\n", expected_shortfall(kld_values, 0.999f));
+    LOG("ES 99.0%% KLD: %10.6f\n", expected_shortfall(kld_values, 0.990f));
 
     LOG("\n");
 

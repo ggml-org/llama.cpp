@@ -135,6 +135,8 @@ public:
 
     bool get_can_shift() const override;
 
+    void set_q4_ls(bool enable) override;
+
     void clear(bool data) override;
 
     bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) override;
@@ -294,6 +296,8 @@ private:
     };
 
     bool v_trans = true;  // the value tensor is transposed
+
+    bool q4_ls = false;   // write q4_0 KV rows with the fitted-step quantizer
 
     const uint32_t n_seq_max = 1;
     const uint32_t n_stream  = 1;
