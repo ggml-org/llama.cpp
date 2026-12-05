@@ -108,8 +108,9 @@ std::string random_string();
 std::string gen_chatcmplid();
 std::string gen_tool_call_id();
 
-// get a random marker; note: each time the server restarts, the marker will be different
-const char * get_media_marker();
+// use_global = true: random marker shared by the whole process, it changes each time the server restarts
+// use_global = false: new random marker on each call, use it when user text must not be able to fake the marker
+std::string get_media_marker(bool use_global = true);
 
 //
 // audio utils
@@ -340,6 +341,15 @@ server_tokens process_mtmd_prompt(
                                          const mtmd_helper_init_opt & init_opt,
                                           bool is_placeholder = false);
 
+// same as process_mtmd_prompt(), but takes the prompt of the chat session
+// only the session's media markers in COMMON_CHAT_MARK_MEDIA parts are replaced by files
+server_tokens process_mtmd_chat_prompt(
+        mtmd_context * mctx,
+        const common_chat_session & session,
+        const std::vector<raw_buffer> & files,
+        const mtmd_helper_init_opt & init_opt,
+        bool is_placeholder = false);
+
 // decode one media url (http/file/data-uri) into out_files; throws on failure
 void handle_media(std::vector<raw_buffer> & out_files, const std::string & url, const std::string & media_path, bool allow_private_urls);
 
@@ -405,7 +415,8 @@ json oaicompat_chat_params_parse(
     json & body, /* openai api json semantics */
     const server_chat_params & opt,
     std::vector<raw_buffer> & out_files,
-    common_chat_session & out_session);
+    common_chat_session & out_session,
+    bool allow_media_marker_parts = false); // only for messages built by the server, never from the request
 
 // used by /embeddings endpoint, content has the same format as a chat message content array
 server_tokens tokenize_oai_content_array(

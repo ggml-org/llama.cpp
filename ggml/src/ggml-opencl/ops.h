@@ -102,6 +102,7 @@ struct ggml_opencl_tri_kernels {
 
 struct ggml_opencl_fill_kernels {
     cl_kernel kernel_fill;
+    cl_kernel kernel_fill_f16;
 };
 
 struct ggml_opencl_arange_kernels {

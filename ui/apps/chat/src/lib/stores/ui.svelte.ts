@@ -130,9 +130,16 @@ class UiStore {
 
 	#isSidebarExpanded = $state(this.loadSidebarExpanded());
 
-	/** Whether Discover is turned on; every Discover entry point hides without it. */
+	/**
+	 * Whether Discover is available: the Hugging Face Hub API finds the models on the Hub, and the
+	 * models manager is where they are downloaded and loaded. Every Discover entry point hides
+	 * without both.
+	 */
 	get isDiscoverEnabled(): boolean {
-		return Boolean(settingsStore.getConfig(SETTINGS_KEYS.ENABLE_DISCOVER_MODELS));
+		return (
+			Boolean(settingsStore.getConfig(SETTINGS_KEYS.USE_HUGGING_FACE_HUB)) &&
+			this.isModelsManagerShown
+		);
 	}
 
 	/** Whether the model details drawer is open. */

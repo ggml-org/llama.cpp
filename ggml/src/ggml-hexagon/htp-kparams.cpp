@@ -57,6 +57,7 @@ htp_op_code htp_op_remap(const struct ggml_tensor * t) {
         case GGML_OP_SOLVE_TRI:       return HTP_OP_SOLVE_TRI;
         case GGML_OP_DSV4_HC_PRE:     return HTP_OP_DSV4_HC_PRE;
         case GGML_OP_DSV4_HC_POST:    return HTP_OP_DSV4_HC_POST;
+        case GGML_OP_DSV4_HC_COMB:    return HTP_OP_DSV4_HC_COMB;
         case GGML_OP_TRI:             return HTP_OP_TRI;
         case GGML_OP_PAD:             return HTP_OP_PAD;
         case GGML_OP_IM2COL:          return HTP_OP_IM2COL;
@@ -743,6 +744,20 @@ static inline size_t htp_mm_scale_vtcm_bytes(const struct ggml_tensor * src0, en
     }
 }
 
+static inline bool htp_mm_use_fwht(int wtype, const struct ggml_tensor * act) {
+    if (opt_mm_fwht <= 0) {
+        return false;
+    }
+    if (opt_mm_fwht >= 2) {
+        return true;
+    }
+    const struct ggml_tensor * a = (act && act->view_src) ? act->view_src : act;
+    if (htp_is_hadamard(act) || htp_is_hadamard(a)) {
+        return false;
+    }
+    return wtype == GGML_TYPE_Q6_K || wtype == GGML_TYPE_Q8_0 || wtype == GGML_TYPE_F8_E4M3;
+}
+
 static inline bool htp_mm_can_fuse_scale(const struct ggml_tensor * src0, const struct ggml_tensor * scale) {
     return scale != nullptr &&
            scale->type == GGML_TYPE_F32 &&
@@ -771,7 +786,6 @@ static bool htp_kparams_solve_hmx_mm(
     size_t scale_size = 0,
     bool has_norm = false
 ) {
-    GGML_UNUSED(act);
     const bool     bias_is_2d        = bias && (bias->ne[1] > 1);
     const bool     bias_batched      = bias && (bias->ne[2] > 1 || bias->ne[3] > 1);
     const bool     is_tiled          = ggml_hexagon_tensor_will_tile(src0);
@@ -881,7 +895,7 @@ static bool htp_kparams_solve_hmx_mm(
     if (pipeline) {
         flags |= HTP_MM_FLAG_PIPELINE;
     }
-    if (htp_mm_kernel_is_hmx_w8a8(kernel_type) && opt_mm_fwht != 0) {
+    if (htp_mm_kernel_is_hmx_w8a8(kernel_type) && htp_mm_use_fwht(wtype, act)) {
         flags |= HTP_MM_FLAG_FWHT;
     }
     if (use_grouped) {
@@ -5833,6 +5847,85 @@ static inline bool htp_kparams_solve_dsv4_hc_post(
     return htp_kparams_solve_dsv4_hc_post_impl(sess, op->src[0], op->src[1], op->src[2], op->src[3], op, kparams);
 }
 
+static bool htp_kparams_solve_dsv4_hc_comb_impl(
+    const struct ggml_hexagon_session * sess,
+    const struct ggml_tensor * mixes,
+    const struct ggml_tensor * scale,
+    const struct ggml_tensor * base,
+    const struct ggml_tensor * dst,
+    struct htp_dsv4_hc_comb_kernel_params * kparams
+) {
+    memset(kparams, 0, sizeof(*kparams));
+
+    const auto is_f32_or_f16 = [](const ggml_tensor * t) {
+        return t->type == GGML_TYPE_F32 || t->type == GGML_TYPE_F16;
+    };
+    if (!is_f32_or_f16(mixes) || !is_f32_or_f16(scale) || !is_f32_or_f16(base) || !is_f32_or_f16(dst)) {
+        return false;
+    }
+    if (mixes->ne[0] != 24 || mixes->ne[1] < 0 || mixes->ne[1] > (int64_t) (UINT32_MAX - HTP_DSV4_HC_COMB_LANES) ||
+        mixes->ne[2] != 1 || mixes->ne[3] != 1) {
+        return false;
+    }
+    if (scale->ne[0] < 3 || ggml_nrows(scale) != 1) {
+        return false;
+    }
+    if (base->ne[0] != 24 || ggml_nrows(base) != 1 || !ggml_is_contiguous(base)) {
+        return false;
+    }
+    if (dst->ne[0] != 4 || dst->ne[1] != 4 || dst->ne[2] != mixes->ne[1] || dst->ne[3] != 1) {
+        return false;
+    }
+    const size_t mix_es = ggml_type_size(mixes->type);
+    const size_t dst_es = ggml_type_size(dst->type);
+    if (!ggml_is_contiguous_to_2(dst)) {
+        return false;
+    }
+    if (mixes->ne[1] > 1 && dst->nb[2] < 16 * dst_es) {
+        return false;
+    }
+
+    if (ggml_get_op_params_i32(dst, 1) <= 0) {
+        return false;
+    }
+
+    const uint32_t n_tokens = (uint32_t) mixes->ne[1];
+    if (n_tokens == 0) {
+        return true;
+    }
+
+    if (ggml_is_contiguous_rows(mixes)) {
+        kparams->in_layout = HTP_DSV4_HC_COMB_IN_ROWS;
+    } else if (mixes->nb[1] == mix_es) {
+        kparams->in_layout = HTP_DSV4_HC_COMB_IN_LANES;
+    } else {
+        kparams->in_layout = HTP_DSV4_HC_COMB_IN_GATHER;
+    }
+
+    const uint32_t n_blocks = (n_tokens + HTP_DSV4_HC_COMB_LANES - 1) / HTP_DSV4_HC_COMB_LANES;
+    const uint32_t vtcm_hvx = (uint32_t) (htp_session_vtcm_size(sess) / HTP_DSV4_HC_COMB_VTCM_PER_HVX);
+    const uint32_t n_hvx    = (std::min)((std::min)(htp_session_n_hvx(sess), n_blocks), vtcm_hvx);
+    if (n_hvx == 0) {
+        return false;
+    }
+
+    kparams->n_hvx          = n_hvx;
+    kparams->n_blocks       = n_blocks;
+    kparams->blocks_per_hvx = (n_blocks + n_hvx - 1) / n_hvx;
+    kparams->vtcm_size      = HTP_DSV4_HC_COMB_VTCM_PER_HVX * n_hvx;
+    kparams->div_n_hvx      = init_fastdiv_values(n_hvx);
+
+    return true;
+}
+
+static inline bool htp_kparams_solve_dsv4_hc_comb(
+    const struct ggml_hexagon_session * sess,
+    const struct ggml_tensor * op,
+    struct htp_dsv4_hc_comb_kernel_params * kparams
+) {
+    return htp_kparams_solve_dsv4_hc_comb_impl(sess, op->src[0], op->src[1], op->src[2], op, kparams);
+}
+
 static bool htp_kparams_solve_lightning_indexer_impl(
     const struct ggml_hexagon_session * sess,
     const struct ggml_tensor * q,
@@ -6319,6 +6412,8 @@ bool htp_kparams_solve(
             return commit(htp_kparams_solve_dsv4_hc_pre_impl(sess, src0, src1, dst, tmp.kparams<htp_dsv4_hc_pre_kernel_params>()));
         case HTP_OP_DSV4_HC_POST:
             return commit(htp_kparams_solve_dsv4_hc_post_impl(sess, src0, src1, src2, src3, dst, tmp.kparams<htp_dsv4_hc_post_kernel_params>()));
+        case HTP_OP_DSV4_HC_COMB:
+            return commit(htp_kparams_solve_dsv4_hc_comb_impl(sess, src0, src1, src2, dst, tmp.kparams<htp_dsv4_hc_comb_kernel_params>()));
         case HTP_OP_LIGHTNING_INDEXER:
             return commit(htp_kparams_solve_lightning_indexer_impl(sess, src0, src1, src2, src3, dst, tmp.kparams<htp_lid_kernel_params>()));
         case HTP_OP_GET_ROWS:
@@ -6479,6 +6574,9 @@ bool htp_kparams_solve(
 
         case HTP_OP_DSV4_HC_POST:
             return htp_kparams_invoke<htp_kparams_solve_dsv4_hc_post>(sess, op, kparams);
+
+        case HTP_OP_DSV4_HC_COMB:
+            return htp_kparams_invoke<htp_kparams_solve_dsv4_hc_comb>(sess, op, kparams);
 
         default:
             return false;
