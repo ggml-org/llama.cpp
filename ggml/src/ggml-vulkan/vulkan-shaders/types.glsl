@@ -1029,18 +1029,13 @@ float bf16_to_fp32(uint32_t u)
 
 // OCP E4M3: 1 sign, 4 exponent (bias 7), 3 mantissa. No infinities; S.1111.111 is NaN.
 float e4m3_to_fp32(uint x) {
-    const uint s = (x >> 7) & 1u;
     const uint e = (x >> 3) & 0xFu;
     const uint m = x & 0x7u;
-    float val;
-    if (e == 0xFu && m == 0x7u) {
-        return uintBitsToFloat(0x7FC00000u | (s << 31)); // NaN
-    } else if (e == 0u) {
-        val = float(m) * (1.0 / 512.0); // 2^-6 * m/8
-    } else {
-        val = uintBitsToFloat(((e + 120u) << 23) | (m << 20));
-    }
-    return s == 1u ? -val : val;
+    const uint normal = ((e + 120u) << 23) | (m << 20);
+    const uint subnormal = floatBitsToUint(float(m) * (1.0 / 512.0));
+    const uint magnitude = e == 0u ? subnormal : normal;
+    const uint bits = (x & 0x7Fu) == 0x7Fu ? 0x7FC00000u : magnitude;
+    return uintBitsToFloat(bits | ((x & 0x80u) << 24));
 }
 
 #if defined(DATA_A_F8_E4M3)
