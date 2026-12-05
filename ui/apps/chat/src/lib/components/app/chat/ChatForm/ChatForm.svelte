@@ -419,7 +419,6 @@
 	$effect(() => {
 		void textHeight;
 
-		const fitsOneLine = textLines() < CHAT_FORM_SINGLE_ROW_MAX_TEXT_LINES;
 		const length = value.length;
 
 		// an emptied form tries the one row again; one that wraps while empty keeps the two rows
@@ -427,9 +426,17 @@
 
 		lastLength = length;
 
+		// not a candidate for the one row: nothing to measure, and measuring would force a layout
+		// of the page on every keystroke for nothing
 		if (!canBeSingleRow) {
 			isSingleRow = false;
-		} else if (isSingleRow && !fitsOneLine) {
+
+			return;
+		}
+
+		const fitsOneLine = textLines() < CHAT_FORM_SINGLE_ROW_MAX_TEXT_LINES;
+
+		if (isSingleRow && !fitsOneLine) {
 			isSingleRow = false;
 			wrappedAtLength = length;
 		} else if (!isSingleRow && length < wrappedAtLength) {
