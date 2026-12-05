@@ -92,12 +92,11 @@ bool kquant_ternary(const CommonMulMatMatch & match) {
 }
 
 bool kquant_supported(const CommonMulMatMatch & match) {
-    // The IQ4_NL decode guard (fork #557 review follow-up): this family (ggml_kquant_mul_mat_decode_f32, its SwiGLU
-    // pair and its few-token form, the route mixed-quant UD models take) is neither exercised nor proven for IQ4_NL on
-    // the owned-group SDK, so it declines IQ4_NL like the dense decode matchers do; covers all three call sites.
-    if (common_decode_matvec_format_refused(match.weight_format)) {
-        return false;
-    }
+    // NOT under the IQ4_NL decode guard (common_decode_matvec_format_refused), on purpose: that guard covers kernels
+    // built on mul_mat_f32_f32_decode.loom's body, the one that page-faulted on IQ4_NL (#557, #562), and this family's
+    // ops/kquant_decode_f32.loom does not import that body. #561 refused IQ4_NL here by analogy; on the owned-group SDK
+    // that sent the single-token IQ4_NL matmuls of mixed-quant UD models to the CPU (engine #3818's hw_gate: placement
+    // qwen3.8-27b, 9 unexplained MUL_MAT off HRX), while at 14b72b76 this family ran them on HRX with a clean dmesg.
     return kquant_format(match.weight_format) || kquant_ternary(match);
 }
 
