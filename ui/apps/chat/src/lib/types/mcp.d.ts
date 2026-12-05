@@ -236,7 +236,7 @@ export interface RecommendedMCPServer {
 	name: string;
 	description: string;
 	url: string;
-	/** Local asset path (e.g. "/recommended-mcp/exa.ico") for the card favicon. Used regardless of theme. */
+	/** Local asset path (e.g. "/recommended-mcp/context7.png") for the card favicon. Used regardless of theme. */
 	iconUrl?: string;
 	/** Light-theme favicon (e.g. "/recommended-mcp/github-light.png"). Preferred over `iconUrl` when paired with `iconUrlDark`. */
 	iconUrlLight?: string;
