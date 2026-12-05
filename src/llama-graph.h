@@ -1120,6 +1120,23 @@ struct llm_graph_amax_src1 {
     ggml_tensor * scale_s; // scale to undo on the matmul result, or nullptr
 };
 
+// the tokens [t0, t0 + n) of a ubatch
+struct llm_graph_chunk {
+    int64_t t0;
+    int64_t n;
+};
+
+using llm_graph_chunk_fn = std::function<ggml_tensor * (size_t ic, const llm_graph_chunk & chunk)>;
+
+// the tokens of a chunk of a full ubatch, the default of LLAMA_GRAPH_CHUNK
+static const uint32_t LLM_GRAPH_CHUNK_TOKENS = 1024;
+
+// llama_cparams::n_chunks: the chunks of n_chunk_tokens tokens in a full ubatch, fixed for the context
+// a tensor that a graph builds per token, such as a score or a selection, then has the size of a chunk;
+// an input of the graph keeps the size of the ubatch
+// 1 (no chunks) if n_chunk_tokens is 0, for a split cache with several sequences and for a ubatch above 16384 tokens
+uint32_t llm_graph_n_chunks(const llama_cparams & cparams, uint32_t n_chunk_tokens);
+
 struct llm_graph_context {
     const llama_model & model;
 
@@ -1176,6 +1193,9 @@ struct llm_graph_context {
     ggml_tensor * h_nextn_dev;
     ggml_tensor * h_nextn_src;
     const llama_weight_scales * w_scales;
+
+    // the token chunks of the ubatch for build_chunked, see llama_cparams::n_chunks
+    const std::vector<llm_graph_chunk> chunks;
 
     std::map<llama_seq_id, llama_sampler *> samplers;
 
@@ -1326,6 +1346,17 @@ struct llm_graph_context {
              ggml_tensor * selected_experts_in = nullptr,
              ggml_tensor * post_exp_norm = nullptr,
                    float   post_exp_norm_eps = 1e-5f) const;
+
+    // token chunks: a block whose rows do not depend on each other can be built once per chunk of tokens,
+    // its tensors then have the size of a chunk and not of the ubatch
+
+    // fn builds the rows [ne0, chunk.n] of the tokens of chunk ic, the result is [ne0, n_tokens]
+    // with one chunk the result is the result of fn
+    // fn runs once per chunk: a tensor that fn names (cb) exists once per chunk, with the rows of that chunk
+    ggml_tensor * build_chunked(const llm_graph_chunk_fn & fn) const;
+
+    // the tokens of chunk in dimension dim (1 or 2) of t: t if the chunk has all the tokens of the ubatch, nullptr if t is nullptr
+    ggml_tensor * build_chunk_view(ggml_tensor * t, int dim, const llm_graph_chunk & chunk) const;
 
     //
     // inputs
