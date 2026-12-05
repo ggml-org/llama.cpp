@@ -337,6 +337,8 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         n_layer = 3;
     } else if (arch == LLM_ARCH_METIS16) {
         n_layer = 4; // 2 passes over 2 physical layers, one attention and one Mamba-2
+    } else if (arch == LLM_ARCH_OLALA) {
+        n_layer = 3; // Mamba-3, attention, Mamba-3
     } else if (arch == LLM_ARCH_CHAMELEON) {
         n_vocab = 10240;
     } else if (arch == LLM_ARCH_QWEN3TTS) {
@@ -354,6 +356,8 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     uint32_t n_head_kv = n_head;
     if (arch == LLM_ARCH_QWEN3) {
         n_head_kv = 1; // MQA coverage
+    } else if (arch == LLM_ARCH_OLALA) {
+        n_head_kv = 1; // one signal head and one noise head, head size 128 for the softcapped flash attention
     } else if (arch == LLM_ARCH_MUSE_GLIMMER || arch == LLM_ARCH_MUSE_SPARK || arch == LLM_ARCH_AFMOE || arch == LLM_ARCH_MAION_CODER ||
             arch == LLM_ARCH_KOLIBRI1 || arch == LLM_ARCH_LIMITE || arch == LLM_ARCH_GEMMA4 || arch == LLM_ARCH_RICURSIVE ||
             arch == LLM_ARCH_ZAYA1 || arch == LLM_ARCH_MINICPM5_MOE) {
@@ -427,12 +431,14 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         } else {
             ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV, n_head_per_layer);
         }
-    } else if (arch == LLM_ARCH_METIS16) {
+    } else if (arch == LLM_ARCH_METIS16 || arch == LLM_ARCH_OLALA) {
         // the layer types repeat in every pass
         std::vector<uint32_t> n_head_kv_per_layer;
         n_head_kv_per_layer.reserve(n_layer);
+        // attention on the even layers for metis16, on the odd layers for olala
+        const uint32_t il_attn = arch == LLM_ARCH_OLALA ? 1 : 0;
         for (uint32_t il = 0; il < n_layer; il++) {
-            n_head_kv_per_layer.push_back(il % 2 == 0 ? n_head_kv : 0);
+            n_head_kv_per_layer.push_back(il % 2 == il_attn ? n_head_kv : 0);
         }
         ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT, n_head);
         ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV, n_head_kv_per_layer);
@@ -782,6 +788,16 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         ms.add_kv(LLM_KV_MOE_LATENT_SIZE,                n_embd/2);
     }
 
+    if (arch == LLM_ARCH_OLALA) {
+        ms.add_kv(LLM_KV_SSM_MIMO_RANK,           uint32_t(2));
+        ms.add_kv(LLM_KV_ATTENTION_TPA_RANK,      uint32_t(2));
+        ms.add_kv(LLM_KV_ATTN_LOGIT_SOFTCAPPING,  50.0f);
+        ms.add_kv(LLM_KV_ATTENTION_SCALE,         1.0f/128);
+        ms.add_kv(LLM_KV_MOE_LATENT_SIZE,         n_embd/2);
+        ms.add_kv(LLM_KV_EXPERT_WEIGHTS_SCALE,    2.0f);
+        ms.add_kv(LLM_KV_EXPERT_WEIGHTS_NORM,     true);
+    }
+
     if (arch == LLM_ARCH_LIMITE) {
         ms.add_kv(LLM_KV_ATTENTION_SCALE,             0.1f);
         ms.add_kv(LLM_KV_ATTENTION_XSA_EPS,           1e-4f);
@@ -918,7 +934,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     ms.add_kv(LLM_KV_SSM_CONV_KERNEL,           uint32_t(arch == LLM_ARCH_ZAYA1 ? 2 : 4)); // ZAYA CCA convs have kernel 2
     ms.add_kv(LLM_KV_SSM_STATE_SIZE,            uint32_t(128));
     ms.add_kv(LLM_KV_SSM_TIME_STEP_RANK,        n_head);
-    ms.add_kv(LLM_KV_SSM_GROUP_COUNT,           arch == LLM_ARCH_PLAMO2 ? 0 : uint32_t(2));
+    ms.add_kv(LLM_KV_SSM_GROUP_COUNT,           arch == LLM_ARCH_PLAMO2 ? 0 : uint32_t(arch == LLM_ARCH_OLALA ? 1 : 2));
     ms.add_kv(LLM_KV_KDA_HEAD_DIM,              uint32_t(128));
     ms.add_kv(LLM_KV_KDA_SAFE_GATE,             true);
     ms.add_kv(LLM_KV_KDA_GATE_LOWER_BOUND,      -5.0f);
@@ -1192,6 +1208,7 @@ static bool moe_mandatory(const llm_arch arch) {
     switch (arch) {
         case LLM_ARCH_FLINT:
         case LLM_ARCH_ZAYA1:
+        case LLM_ARCH_OLALA:
         case LLM_ARCH_LLAMA4:
         case LLM_ARCH_MAION_CODER:
         case LLM_ARCH_COHERE2MOE:

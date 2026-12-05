@@ -253,6 +253,7 @@ TEXT_MODEL_MAP: dict[str, str] = {
     "NeoBERTLMHead": "bert",
     "NomicBertModel": "bert",
     "OLMoForCausalLM": "olmo",
+    "OlalaForCausalLM": "olala",
     "Olmo2ForCausalLM": "olmo",
     "Olmo3ForCausalLM": "olmo",
     "OlmoForCausalLM": "olmo",

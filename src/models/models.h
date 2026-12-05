@@ -2817,6 +2817,26 @@ struct llama_model_zaya1 : public llama_model_base {
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
 };
 
+struct llama_model_olala : public llama_model_base {
+    llama_model_olala(const struct llama_model_params & params) : llama_model_base(params) {}
+    void load_arch_hparams(llama_model_loader & ml) override;
+    void load_arch_tensors(llama_model_loader & ml) override;
+
+    // the Mamba-3 scan and the geodesic updates are built from many small ops
+    uint32_t graph_nodes_per_tensor() const override { return 32; }
+
+    struct graph : public llm_graph_context {
+        graph(const llama_model & model, const llm_graph_params & params);
+
+        ggml_tensor * build_mamba3_layer(const llama_model & model, ggml_tensor * cur, llm_graph_input_rs * inp, int il);
+        ggml_tensor * build_attn_layer(const llama_model & model, ggml_tensor * cur, ggml_tensor * ssmax_pos,
+                llm_graph_input_mem_hybrid_iswa * inp, int il);
+        ggml_tensor * build_geodesic(ggml_tensor * x, ggml_tensor * g, ggml_tensor * scale, ggml_tensor * bias, int il);
+    };
+
+    std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
+};
+
 struct llama_model_smallthinker : public llama_model_base {
     llama_model_smallthinker(const struct llama_model_params & params) : llama_model_base(params) {}
     void load_arch_hparams(llama_model_loader & ml) override;
