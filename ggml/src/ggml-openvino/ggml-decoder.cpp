@@ -413,6 +413,36 @@ std::string GgmlOvDecoder::get_tensor_name(const ggml_cgraph * cgraph, const ggm
                 }
             }
         }
+        return tensor->name;
+    }
+    if (tensor->buffer == nullptr || tensor->buffer->usage != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+        return tensor->name;
+    }
+    // Two models in one graph can have different weights with the same name (e.g. a draft model reads the target
+    // token_embd.weight and has its own token_embd.weight). Keep the name of the first one, rename the others.
+    int first_same_name = -1;
+    int first_same_data = -1;
+    for (int i = 0; i < cgraph->n_nodes && (first_same_name < 0 || first_same_data < 0); i++) {
+        for (int j = 0; j < GGML_MAX_SRC; j++) {
+            const ggml_tensor * src = cgraph->nodes[i]->src[j];
+            if (src == nullptr) {
+                continue;
+            }
+            const ggml_tensor * base = src->view_src ? src->view_src : src;
+            if (base->op != GGML_OP_NONE || strcmp(base->name, tensor->name) != 0) {
+                continue;
+            }
+            const int ordinal = i * GGML_MAX_SRC + j;
+            if (first_same_name < 0) {
+                first_same_name = ordinal;
+            }
+            if (first_same_data < 0 && base->data == tensor->data) {
+                first_same_data = ordinal;
+            }
+        }
+    }
+    if (first_same_data > first_same_name) {
+        return std::string(tensor->name) + "#w" + std::to_string(first_same_data);
     }
     return tensor->name;
 }
@@ -2600,7 +2630,7 @@ std::set<std::string> GgmlOvDecoder::collect_weight_names(ggml_cgraph * cgraph) 
                 continue;
             }
             const ggml_tensor * base = src->view_src ? src->view_src : src;
-            std::string src_name(base->name);
+            std::string src_name = get_tensor_name(cgraph, base);
             if (is_rope_freqs_weight(base, node)) {
                 src_name = "rope_freqs.weight";
             }
