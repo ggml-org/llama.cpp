@@ -1,6 +1,7 @@
 #pragma once
 
 #include "hrx_runtime.h"
+#include "hrx-api-compat.h"
 
 #include <optional>
 #include <string>

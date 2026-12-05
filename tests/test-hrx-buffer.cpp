@@ -199,7 +199,7 @@ static void run_host_transfer_checks(ggml_backend_hrx_context * context) {
     REQUIRE(ggml::hrx::allocate_host_staging_buffer(context->device->device, 64, staging).success());
 
     const std::array<uint8_t, 64> zero = {};
-    require_hrx_status(hrx_synchronous_h2d(context->device->device, zero.data(), staging.buffer, 0, zero.size()));
+    require_hrx_status(hrx_synchronous_h2d_linear(context->device->queue, zero.data(), staging.buffer, 0, zero.size()));
 
     std::array<uint8_t, 64> host = {};
     for (size_t i = 0; i < host.size(); ++i) {
@@ -215,7 +215,7 @@ static void run_host_transfer_checks(ggml_backend_hrx_context * context) {
 
     std::array<uint8_t, 64> upload_result = {};
     require_hrx_status(
-        hrx_synchronous_d2h(context->device->device, staging.buffer, 0, upload_result.data(), upload_result.size()));
+        hrx_synchronous_d2h_linear(context->device->queue, staging.buffer, 0, upload_result.data(), upload_result.size()));
     for (size_t i = 0; i < upload_result.size(); ++i) {
         const uint8_t expected = i >= 16 && i < 40 ? host[i - 8] : 0;
         REQUIRE(upload_result[i] == expected);
@@ -226,7 +226,7 @@ static void run_host_transfer_checks(ggml_backend_hrx_context * context) {
         device_values[i] = static_cast<uint8_t>(0xa0 + i);
     }
     require_hrx_status(
-        hrx_synchronous_h2d(context->device->device, device_values.data(), staging.buffer, 0, device_values.size()));
+        hrx_synchronous_h2d_linear(context->device->queue, device_values.data(), staging.buffer, 0, device_values.size()));
 
     std::array<uint8_t, 48> download_result = {};
     REQUIRE(
@@ -306,7 +306,7 @@ static void run_host_weight_cache_checks(ggml_backend_hrx_context * context) {
 
     std::array<uint8_t, 32> first_bytes = {};
     require_hrx_status(
-        hrx_synchronous_d2h(context->device->device, first.lease.buffer(), 0, first_bytes.data(), first_bytes.size()));
+        hrx_synchronous_d2h_linear(context->device->queue, first.lease.buffer(), 0, first_bytes.data(), first_bytes.size()));
     for (size_t i = 0; i < first_bytes.size(); ++i) {
         REQUIRE(first_bytes[i] == host[source.offset + i]);
     }

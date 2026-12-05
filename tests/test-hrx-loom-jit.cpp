@@ -1,5 +1,6 @@
 #include "dispatch/dispatch.h"
 #include "hrx-interop-utils.h"
+#include "hrx-owned-device.h"
 #include "kernel-corpus/kernel-corpus.h"
 #include "runtime/kernel-executable-cache.h"
 #include "runtime/loom-kernel-jit.h"
@@ -28,74 +29,16 @@
 
 namespace {
 
-class HrxTestDevice {
-  public:
-    ~HrxTestDevice() {
-        if (device != nullptr) {
-            hrx_device_release(device);
-        }
-    }
-
+// hrx-system 5fbb30ba84: the device is an owned-group device now (runtime -> group -> device -> queue); the
+// sequence lives once in hrx-owned-device.h. The name and the two members are unchanged for the cases below.
+struct HrxTestDevice : hrx_owned_device {
     bool open() {
-        hrx_status_t init_status = hrx_gpu_initialize(0);
-        if (!hrx_status_is_ok(init_status)) {
-            if (hrx_status_code(init_status) == HRX_STATUS_ALREADY_EXISTS) {
-                hrx_status_ignore(init_status);
-            } else {
-                hrx_status_ignore(init_status);
-                return false;
-            }
-        }
-
-        int count = 0;
-        if (ggml::hrx::ErrorResult error = ggml::hrx::take_status(hrx_gpu_device_count(&count))) {
-            std::fprintf(stderr, "skip executable cache materialization: device count failed: %s\n", error->c_str());
-            return false;
-        }
-        for (int i = 0; i < count; ++i) {
-            hrx_device_t candidate = nullptr;
-            if (ggml::hrx::ErrorResult error = ggml::hrx::take_status(hrx_gpu_device_get(i, &candidate))) {
-                std::fprintf(stderr, "skip HRX device %d: %s\n", i, error->c_str());
-                continue;
-            }
-            if (candidate == nullptr) {
-                continue;
-            }
-            hrx_device_retain(candidate);
-            std::optional<std::string> candidate_architecture =
-                read_string_property(candidate, HRX_DEVICE_PROPERTY_ARCHITECTURE);
-            if (!candidate_architecture) {
-                hrx_device_release(candidate);
-                continue;
-            }
-            device       = candidate;
-            architecture = *candidate_architecture;
+        std::string error;
+        if (hrx_owned_device::open(&error)) {
             return true;
         }
+        std::fprintf(stderr, "skip HRX device: %s\n", error.c_str());
         return false;
-    }
-
-    hrx_device_t device = nullptr;
-    std::string  architecture;
-
-  private:
-    static std::optional<std::string> read_string_property(hrx_device_t device, hrx_device_property_t property) {
-        std::vector<char> buffer(64);
-        while (buffer.size() <= 4096) {
-            hrx_status_t status = hrx_device_get_property(device, property, buffer.data(), buffer.size());
-            if (hrx_status_is_ok(status)) {
-                return std::string(buffer.data());
-            }
-            if (hrx_status_code(status) != HRX_STATUS_OUT_OF_RANGE) {
-                if (ggml::hrx::ErrorResult error = ggml::hrx::take_status(status)) {
-                    std::fprintf(stderr, "HRX property query failed: %s\n", error->c_str());
-                }
-                return std::nullopt;
-            }
-            hrx_status_ignore(status);
-            buffer.resize(buffer.size() * 2);
-        }
-        return std::nullopt;
     }
 };
 

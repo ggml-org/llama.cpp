@@ -8,6 +8,7 @@
 #include "runtime/host-gap-profile.h"
 #include "hrx-interop-utils.h"
 #include "hrx_runtime.h"
+#include "hrx-api-compat.h"
 #include "runtime/kernel-executable-cache.h"
 #include "runtime/prepared-command-program-cache.h"
 #include "runtime/transient-arena.h"

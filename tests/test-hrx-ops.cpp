@@ -7339,9 +7339,12 @@ static void add_cases(test_runner::Suite & suite) {
         [=] { run_dense_matmul_cpu_reference_case(GGML_TYPE_Q8_0, "loom_libs:ggml_mul_mat_f32_f32_decode_wave64", 1, 128); });
     add(suite, "dense.iq4_nl.mul_mat_f32_f32_wmma.2.1024.640",
         [=] { run_dense_matmul_cpu_reference_case(GGML_TYPE_IQ4_NL, "loom_libs:ggml_mul_mat_f32_f32_wmma", 2, 1024, 640); });
+    // engine #3809 / fork #557: IQ4_NL is refused by the decode matvec matchers on the owned-group SDK
+    // (decode_matvec_format_refused in dispatch-mul-mat.cpp) until this case's page fault is proven fixed on hardware,
+    // so the one-token IQ4_NL matmul takes the dense WMMA kernel. The case name is kept: box tickets filter on it.
     add(suite, "dense.iq4_nl.f32_f32_decode_wave64.1.1024.640",
         [=] { run_dense_matmul_cpu_reference_case(GGML_TYPE_IQ4_NL,
-                                   "loom_libs:ggml_mul_mat_f32_f32_decode_wave64",
+                                   "loom_libs:ggml_mul_mat_f32_f32_wmma",
                                    1,
                                    1024,
                                    640); });

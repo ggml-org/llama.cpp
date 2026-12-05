@@ -2,6 +2,7 @@
 
 #include "dispatch/dispatch.h"
 #include "hrx_runtime.h"
+#include "hrx-api-compat.h"
 #include "kernel-corpus/kernel-corpus.h"
 #include "runtime/loom-kernel-jit.h"
 

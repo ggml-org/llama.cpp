@@ -19,6 +19,7 @@
 #include "hip/hip-code-objects.h"
 #include "hip/hip-kernel-registry.h"
 #include "hrx_runtime.h"
+#include "hrx-api-compat.h"
 
 #include <cstring>
 

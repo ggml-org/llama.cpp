@@ -9,6 +9,7 @@
 #include "ggml-hrx.h"
 #include "hrx-interop-utils.h"
 #include "hrx_runtime.h"
+#include "hrx-api-compat.h"
 #include "ggml-impl.h"
 #include "ggml-quants.h"
 #include "ggml.h"

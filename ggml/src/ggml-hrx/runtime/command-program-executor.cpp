@@ -1097,7 +1097,6 @@ static Status prepare_program_constant_buffers(const CommandProgramExecutionCont
         HRX_MEMORY_TYPE_DEVICE_LOCAL,
         HRX_MEMORY_ACCESS_ALL,
         HRX_BUFFER_USAGE_DEFAULT,
-        0,
     };
     for (const ProgramConstantImage & image : images) {
         if (!image.read) {
@@ -1401,6 +1400,55 @@ static Status prepare_kernel_command(const CommandProgramExecutionContext & cont
     return status;
 }
 
+// GGML_HRX_LOG_DISPATCH_CSV=<path>: one CSV line per kernel dispatch that goes through the
+// command-program path, carrying the GPU interval measured by the runtime's own queue clock
+// (hrx_event timing), the launch geometry and the command ordinal. Graph replay bypasses this
+// path, so a census run also sets GGML_HRX_DISABLE_GRAPH_REPLAY=1; every dispatch is then waited
+// for, which inflates wall clock but not the GPU interval.
+namespace {
+
+struct DispatchLog {
+    FILE *      file  = nullptr;
+    hrx_event_t start = nullptr;
+    hrx_event_t stop  = nullptr;
+    uint64_t    index = 0;
+
+    DispatchLog() {
+        const char * path = std::getenv("GGML_HRX_LOG_DISPATCH_CSV");
+        if (path == nullptr || path[0] == '\0') {
+            return;
+        }
+        file = std::fopen(path, "w");
+        if (file == nullptr) {
+            return;
+        }
+        std::fprintf(file, "index,ordinal,family,kernel,grid_x,grid_y,grid_z,wg_x,wg_y,wg_z,gpu_ms\n");
+        std::fflush(file);
+    }
+    ~DispatchLog() {
+        if (file != nullptr) {
+            std::fclose(file);
+        }
+    }
+    bool enabled() const { return file != nullptr; }
+    bool ready(hrx_device_t device) {
+        if (start == nullptr && !hrx_status_is_ok(hrx_event_create(device, HRX_EVENT_FLAG_NONE, &start))) {
+            return false;
+        }
+        if (stop == nullptr && !hrx_status_is_ok(hrx_event_create(device, HRX_EVENT_FLAG_NONE, &stop))) {
+            return false;
+        }
+        return start != nullptr && stop != nullptr;
+    }
+};
+
+DispatchLog & dispatch_log() {
+    static DispatchLog log;
+    return log;
+}
+
+}  // namespace
+
 static bool execute_prepared_kernel_command(const CommandProgramExecutionContext & context,
                                             const PreparedCommand &                command) {
     const std::string command_context = format_prepared_command_context(command);
@@ -1427,11 +1475,38 @@ static bool execute_prepared_kernel_command(const CommandProgramExecutionContext
          command.kernel.launch.workgroup_size[2]  },
         command.kernel.launch.subgroup_size,
     };
+    DispatchLog & log_ref = dispatch_log();
+    const bool    logged  = log_ref.enabled() && log_ref.ready(context.device) &&
+                         hrx_status_is_ok(hrx_event_record(log_ref.start, context.stream));
     if (ErrorResult error = take_status(hrx_stream_dispatch(
             context.stream, executable.executable, executable.export_ordinal, &config, command.kernel.constants.data(),
             command.kernel.constants.size(), refs.data(), refs.size(), 0))) {
         GGML_LOG_ERROR("%s: failed to execute %s: %s\n", __func__, command_context.c_str(), error->c_str());
         return false;
+    }
+    if (logged) {
+        float      gpu_ms   = -1.0f;
+        const bool recorded = hrx_status_is_ok(hrx_event_record(log_ref.stop, context.stream));
+        if (recorded) {
+            (void) hrx_stream_flush(context.stream);
+            (void) hrx_event_synchronize(log_ref.stop, HRX_WAIT_FLAG_NONE);
+            if (!hrx_status_is_ok(hrx_event_elapsed_time(log_ref.start, log_ref.stop, &gpu_ms))) {
+                gpu_ms = -1.0f;
+            }
+        }
+        const KernelDefinition * definition =
+            context.corpus != nullptr && context.target != nullptr ?
+                resolve_kernel_definition(*context.corpus, context.target, command.kernel.specialization.kernel_id)
+                    .definition :
+                nullptr;
+        std::fprintf(log_ref.file, "%llu,%u,%s,%s,%u,%u,%u,%u,%u,%u,%.6f\n",
+                     (unsigned long long) log_ref.index++, (unsigned) command.ordinal,
+                     definition != nullptr && definition->family != nullptr ? definition->family : "",
+                     definition != nullptr && definition->name != nullptr ? definition->name : "unknown",
+                     command.kernel.launch.workgroup_count[0], command.kernel.launch.workgroup_count[1],
+                     command.kernel.launch.workgroup_count[2], command.kernel.launch.workgroup_size[0],
+                     command.kernel.launch.workgroup_size[1], command.kernel.launch.workgroup_size[2], gpu_ms);
+        std::fflush(log_ref.file);
     }
     return true;
 }
@@ -1723,11 +1798,18 @@ static Status record_completion_counter_fill(hrx_graph_t                        
         return status;
     }
 
-    hrx_graph_fill_buffer_node_attrs_t attrs = {
-        { allocation.buffer, commands.completion_counters.arena_offset, commands.completion_counters.byte_count },
-        0,
-        sizeof(uint32_t),
-    };
+    // hrx-system 5fbb30ba84 added `region` (the useful bytes inside dst). An all-zero region is normalized to a
+    // zero-length row (libhrx graph.c), i.e. a fill of NOTHING - the old three-field form filled all of dst. Left
+    // zero, the completion counters were never reset in graph replay, and every kernel that relies on the runtime
+    // zeroing them (the HIP gemv_add_norm last-workgroup norm) read stale counts: NaN / garbage decode on Qwen3.
+    hrx_graph_fill_buffer_node_attrs_t attrs = {};
+    attrs.dst                = { allocation.buffer, commands.completion_counters.arena_offset,
+                                 commands.completion_counters.byte_count };
+    attrs.pattern            = 0;
+    attrs.pattern_size       = sizeof(uint32_t);
+    attrs.region.row_length  = commands.completion_counters.byte_count;
+    attrs.region.row_count   = 1;
+    attrs.region.slice_count = 1;
     hrx_graph_node_t node = nullptr;
     if (ErrorResult error = take_status(hrx_graph_add_fill_buffer_node(graph, nullptr, 0, &attrs, &node))) {
         status.log("record completion counter fill: %s", error->c_str());
@@ -1781,7 +1863,6 @@ static Status record_prepared_kernel_command(hrx_graph_t                  graph,
         command.kernel.constants.size(),
         refs.data(),
         refs.size(),
-        0,
     };
     const std::vector<hrx_graph_node_t> dependency_nodes = dependencies.dependencies(command.kernel.bindings);
     hrx_graph_node_t node = nullptr;
@@ -1882,7 +1963,10 @@ static RecordedCommandGraph record_prepared_command_graph(const CommandProgramEx
     retain_prepared_command_graph_resources(prepared, allocation, recorded);
 
     hrx_graph_exec_t exec = nullptr;
-    if (ErrorResult error = take_status(hrx_graph_instantiate(recorded.graph, 0, &exec))) {
+    // hrx_graph_instantiate takes the queue the exec runs on now (a graph exec used to be device-wide). This replay is
+    // launched on context.stream, so the stream's own queue is the exact binding -- and it is the same queue the
+    // dispatches in the graph were recorded against.
+    if (ErrorResult error = take_status(hrx_graph_instantiate(recorded.graph, hrx_stream_get_queue(context.stream), 0, &exec))) {
         recorded.status.log("instantiate HRX graph replay: %s", error->c_str());
         return recorded;
     }
@@ -1901,7 +1985,7 @@ static bool execute_prepared_kernel_command_via_graph(const CommandProgramExecut
     Status                 status = record_prepared_kernel_command(graph, dependencies, command);
     hrx_graph_exec_t       exec   = nullptr;
     if (status.success()) {
-        if (ErrorResult error = take_status(hrx_graph_instantiate(graph, 0, &exec))) {
+        if (ErrorResult error = take_status(hrx_graph_instantiate(graph, hrx_stream_get_queue(context.stream), 0, &exec))) {
             status.log("instantiate diagnostic graph: %s", error->c_str());
         }
     }
@@ -1941,7 +2025,7 @@ static bool execute_prepared_command_prefix_via_graph(const CommandProgramExecut
 
     hrx_graph_exec_t exec = nullptr;
     if (status.success()) {
-        if (ErrorResult error = take_status(hrx_graph_instantiate(graph, 0, &exec))) {
+        if (ErrorResult error = take_status(hrx_graph_instantiate(graph, hrx_stream_get_queue(context.stream), 0, &exec))) {
             status.log("instantiate diagnostic prefix graph: %s", error->c_str());
         }
     }
