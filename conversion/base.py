@@ -2438,6 +2438,9 @@ class TextModel(ModelBase):
         if chkhsh == "d4c8f286ea6b520b3d495c4455483cfa2302c0cfcd4be05d781b6a8a0a7cdaf1":
             # ref: https://huggingface.co/Infinigence/Megrez-3B-Instruct
             res = "megrez"
+        if chkhsh == "7f0463bbb5a33ce3e20983eff074bf0ae17c91561b5eefbc634c0d788fbad328":
+            # ref: https://huggingface.co/baidu/Unlimited-SVG
+            res = "deepseek-v3"
         if chkhsh == "877081d19cf6996e2c4ff0e1236341e9b7bde288f5311a56a937f0afbbb3aeb5":
             # ref: https://huggingface.co/deepseek-ai/DeepSeek-V3
             res = "deepseek-v3"
