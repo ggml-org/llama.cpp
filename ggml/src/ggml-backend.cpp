@@ -2555,14 +2555,6 @@ static enum ggml_status ggml_backend_sched_compute_split_one(ggml_backend_sched_
             }
         }
 
-        // arc/boundary: GGML_META_PREPLAN=1 (unset = off): the tensor-split backend plans this split's graph before
-        // the input copies (which may wait for the cards), so that the first segment follows the last copy at once
-        {
-            static const bool preplan = [] { const char * e = getenv("GGML_META_PREPLAN"); return e && atoi(e) != 0; }();
-            if (preplan && !sched->callback_eval && ggml_backend_is_meta(split_backend)) {
-                ggml_backend_meta_preplan(split_backend, &split->graph);
-            }
-        }
         // copy the input tensors to the split backend
         // the weights in host memory are copied last, so that the copy callback can read the other inputs of the split
         static const bool inputs_first = [] { const char * e = getenv("GGML_SCHED_INPUTS_FIRST"); return e && atoi(e) != 0; }();

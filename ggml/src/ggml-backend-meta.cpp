@@ -2374,7 +2374,6 @@ struct ggml_backend_meta_context {
     // optional (arc/combine-overlap): shown the sub-graphs that follow an all-reduce, right before that all-reduce
     typedef void (*comm_next_t)(void * comm_ctx, struct ggml_cgraph ** cgraphs, int n_ahead);
     comm_next_t                          comm_next      = nullptr;
-    bool plan_only = false;            // arc/boundary: graph_compute returns after planning (ggml_backend_meta_preplan)
     typedef void (*epoch_hold_t)(int hold);
     epoch_hold_t epoch_hold = nullptr; // arc/boundary: GGML_META_EPOCH_HOLD
 
@@ -3175,9 +3174,6 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
     const int64_t bt_cols = backend_ctx->n_subgraphs > 0
         ? backend_ctx->backend_configs[0].cgraphs[0].cgraph_main->nodes[backend_ctx->backend_configs[0].cgraphs[0].cgraph_main->n_nodes - 1]->ne[1]
         : 0;
-    if (backend_ctx->plan_only) {
-        return GGML_STATUS_SUCCESS;
-    }
     // arc/boundary: GGML_META_EPOCH_HOLD=1 (unset = off): the backend's graph epoch (the key of its per-graph caches,
     // e.g. the attention mask probes) is advanced by the first segment of a prompt graph only, not by every segment
     static const bool epoch_hold_on = [] { const char * e = getenv("GGML_META_EPOCH_HOLD"); return e && atoi(e) != 0; }();
@@ -3285,18 +3281,6 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
         }
     }
     return GGML_STATUS_SUCCESS;
-}
-
-// arc/boundary: plan a graph without submitting it; graph_compute with the same graph (same uid) then finds the plan
-void ggml_backend_meta_preplan(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
-    GGML_ASSERT(ggml_backend_is_meta(backend));
-    ggml_backend_meta_context * backend_ctx = (ggml_backend_meta_context *) backend->context;
-    if (cgraph->uid == 0 || cgraph->uid == backend_ctx->uid) {
-        return;
-    }
-    backend_ctx->plan_only = true;
-    ggml_backend_meta_graph_compute(backend, cgraph);
-    backend_ctx->plan_only = false;
 }
 
 // arc/boundary GGML_SCHED_GRAPH_CACHE: keep (or stop keeping) the plan of graph `uid` when another graph is planned
