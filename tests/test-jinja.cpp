@@ -1358,6 +1358,54 @@ static void test_filters(testing & t) {
         "foo\n    "
     );
 
+    test_template(t, "indent with leading newline",
+        "{{ data|indent(2) }}",
+        {{ "data", "\nfoo" }},
+        "\n  foo"
+    );
+
+    test_template(t, "indent with leading blank lines",
+        "{{ data|indent(2) }}",
+        {{ "data", "\n\nfoo\nbar" }},
+        "\n\n  foo\n  bar"
+    );
+
+    test_template(t, "indent blank with leading blank lines",
+        "{{ data|indent(2, blank=true) }}",
+        {{ "data", "\n\nfoo" }},
+        "\n  \n  foo"
+    );
+
+    test_template(t, "indent first with leading newline",
+        "{{ data|indent(2, first=true) }}",
+        {{ "data", "\nfoo" }},
+        "  \n  foo"
+    );
+
+    test_template(t, "indent first and blank with leading blank lines",
+        "{{ data|indent(2, first=true, blank=true) }}",
+        {{ "data", "\n\nfoo" }},
+        "  \n  \n  foo"
+    );
+
+    test_template(t, "indent with only newlines",
+        "{{ data|indent(2) }}",
+        {{ "data", "\n\n" }},
+        "\n\n"
+    );
+
+    test_template(t, "indent blank with only newlines",
+        "{{ data|indent(2, blank=true) }}",
+        {{ "data", "\n\n" }},
+        "\n  \n  "
+    );
+
+    test_template(t, "indent first with only newlines",
+        "{{ data|indent(2, first=true) }}",
+        {{ "data", "\n\n" }},
+        "  \n\n"
+    );
+
     test_template(t, "indent with string",
         "{{ data|indent(width='>>>>') }}",
         {{ "data", "foo\nbar" }},

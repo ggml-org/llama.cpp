@@ -1044,14 +1044,16 @@ const func_builtins & value_string_t::get_builtins() const {
             std::string input = val_input->as_string().str();
             std::istringstream iss = std::istringstream(input);
             std::string line;
+            bool is_first_line = true;
             while (std::getline(iss, line)) {
-                if (!indented.empty()) {
+                if (!is_first_line) {
                     indented.push_back('\n');
                 }
-                if ((indented.empty() ? first : (!line.empty() || blank))) {
+                if (is_first_line ? first : (!line.empty() || blank)) {
                     indented += indent;
                 }
                 indented += line;
+                is_first_line = false;
             }
             if (!input.empty() && input.back() == '\n') {
                 indented.push_back('\n');
