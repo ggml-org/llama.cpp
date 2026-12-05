@@ -10,6 +10,7 @@
 #include "dispatch-q4k-packed-tail.h"
 #include "dispatch-token-chunks.h"
 #include "dispatch-mul-mat-iq3-xxs.h"
+#include "dispatch-mul-mat-rocmfp4.h"
 #include "dispatch-mul-mat-tail.h"
 #include "ggml.h"
 #include "graph/graph-matcher.h"
@@ -2000,6 +2001,7 @@ static bool match_decode_mul_mat_add_dispatch(const DispatchMatchContext & conte
 
 void register_mul_mat_dispatches(DispatchRegistryBuilder & registry) {
     register_mul_mat_iq3_xxs_dispatch(registry);
+    register_mul_mat_rocmfp4_dispatch(registry);
     registry.add({
         "common.mul_mat.q6_k_token1_shortlist",
         GGML_OP_MUL_MAT,

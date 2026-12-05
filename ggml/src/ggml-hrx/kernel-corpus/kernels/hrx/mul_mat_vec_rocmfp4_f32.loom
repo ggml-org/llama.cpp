@@ -63,7 +63,12 @@ kernel.def target(@ggml_mmvrocmfp4_gfx11_wave64) export("ggml_mul_mat_vec_rocmfp
   %row = index.add %rowi, %lane : index
   %row_ok = index.cmp ult, %row, %output_size : index
   %activation_na, %weight_na, %output_na = buffer.assume.noalias %activation, %weight, %output : buffer, buffer, buffer
-  %blocks = index.div %input_size, %c32 : index
+  // address-width bounds: the backend lowers index.div/rem only for values it knows fit u32, so the
+  // shape parameters are bounded here rather than left open (see source_low_unsigned_remainder_diagnostics)
+  %input_b = index.assume %input_size [range(%input_size, 32, 1048576)] : index
+  %output_b = index.assume %output_size [range(%output_size, 1, 262144)] : index
+  %token_b = index.assume %token_count [range(%token_count, 1, 4096)] : index
+  %blocks = index.div %input_b, %c32 : index
   %row_bytes_i = index.mul %blocks, %block_bytes : index
   %row_bytes = index.scale %row_bytes_i, %o1 : index, offset -> offset
   %row_off = index.scale %row, %row_bytes : index, offset -> offset
@@ -116,7 +121,7 @@ kernel.def target(@ggml_mmvrocmfp4_gfx11_wave64) export("ggml_mul_mat_vec_rocmfp
         // activation value x[kb*32 + v]
         %xai = index.mul %kb, %c32 : index
         %xa = index.add %xai, %v : index
-        %xtok = index.mul %tok, %input_size : index
+        %xtok = index.mul %tok, %input_b : index
         %xidx = index.add %xtok, %xa : index
         %xao = index.scale %xidx, %o4 : index, offset -> offset
         %xv = buffer.view %activation_na[%xao] : buffer -> view<1xf32>
@@ -131,7 +136,7 @@ kernel.def target(@ggml_mmvrocmfp4_gfx11_wave64) export("ggml_mul_mat_vec_rocmfp
       }
       scf.yield %blockv : f32
     }
-    %otok = index.mul %tok, %output_size : index
+    %otok = index.mul %tok, %output_b : index
     %orow = index.add %otok, %row : index
     %outo = index.scale %orow, %o4 : index, offset -> offset
     %outv = buffer.view %output_na[%outo] : buffer -> view<1xf32>
