@@ -1189,7 +1189,6 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_prep(
 
 // the per-token part for query rows [t0, t0 + n_rows): scores, top blocks and the additive mask [n_kv, n_rows]. With
 // t0 = 0 and n_rows = n_tokens it uses the full input tensors, i.e. exactly the graph build_qsa_sel always built;
-// LLAMA_QSA_QCHUNK calls it per row chunk so the mask chain is n_kv x chunk instead of n_kv x n_ubatch
 ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel_rows(
         llm_graph_input_kpool * inp_kpool,
         ggml_tensor *           q_all,
@@ -1219,7 +1218,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel_rows(
     int64_t       n_seg    = n_seg_ub;
     ggml_tensor * pool_idxs = inp_kpool->pool_idxs;
     if (!full && n_seg_ub > 1) {
-        // trial-3conv-stg: a LLAMA_QSA_QCHUNK chunk lies inside one KV stream, and with segments each stream is one
+        // trial-3conv-stg: a query-row chunk lies inside one KV stream, and with segments each stream is one
         // segment (split_equal, non-unified cache: group g = stream g), so the chunk is scored as one list on views of
         // its segment's pooled keys and block rows; pool_mask / tail_idxs above are already the chunk's rows
         const int64_t n_tok_s = q_all->ne[2] / n_seg_ub;
@@ -1373,98 +1372,6 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
     return cur;
 }
 
-// LLAMA_QSA_QCHUNK=N (local, 20 Nov 2026, default 0 = off): for a ubatch of more than N tokens (per KV stream), build
-// the QSA selection mask and the flash attention per chunk of N query rows. The indexer keys, pooling, indexer queries
-// and the K/V stores still cover the whole ubatch once; only the per-token part is cut. Each chunk's mask chain
-// ([n_kv + n_sel, N] fill + scatter, [n_kv, N] copy) is freed after its attention, so the mask memory stays that of
-// an N-token ubatch while the rest of the graph (above all the MoE products) sees the wide ubatch. Every query row is
-// computed by the same ops as before, on a smaller batch: with N = 512 each chunk is what a 512-token ubatch runs.
-static int64_t qwen4exp_qsa_qchunk() {
-    static const int64_t n = [] { const char * e = getenv("LLAMA_QSA_QCHUNK"); return (int64_t) (e ? atoi(e) : 0); }();
-    return n;
-}
-
-ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa_qchunk(
-        llm_graph_input_attn_kv *               inp,
-        const llama_memory_hybrid_idx_context * mctx_hyb,
-        llm_graph_input_kpool *                 inp_kpool,
-        ggml_tensor *                           cur,
-        ggml_tensor *                           inp_pos,
-        ggml_tensor *                           q_cur,
-        ggml_tensor *                           k_cur,
-        ggml_tensor *                           v_cur,
-        float                                   kq_scale,
-        int64_t                                 chunk,
-        int                                     il) {
-    // as build_attn_qsa: rotations, then q / v / k into the graph together, then the cache stores
-    if (inp->self_k_rot[il]) {
-        q_cur = llama_mul_mat_hadamard(ctx0, q_cur, inp->self_k_rot[il]);
-        k_cur = llama_mul_mat_hadamard(ctx0, k_cur, inp->self_k_rot[il]);
-    }
-    if (inp->self_v_rot[il]) {
-        v_cur = llama_mul_mat_hadamard(ctx0, v_cur, inp->self_v_rot[il]);
-    }
-    ggml_build_forward_expand(gf, q_cur);
-    ggml_build_forward_expand(gf, v_cur);
-    ggml_build_forward_expand(gf, k_cur);
-
-    const auto * mctx_cur = inp->mctx;
-    {
-        const auto & k_idxs = inp->get_k_idxs();
-        const auto & v_idxs = inp->get_v_idxs();
-        ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il));
-        ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
-    }
-
-    ggml_tensor * k_all = mctx_cur->get_k(ctx0, il);
-    ggml_tensor * v_all = mctx_cur->get_v(ctx0, il);
-
-    // the all-token part of the selection
-    ggml_tensor * q_idx  = nullptr;
-    ggml_tensor * pooled = build_qsa_prep(mctx_hyb, inp_kpool, cur, inp_pos, il, &q_idx);
-
-    // three-conv (21 Nov 2026): several KV streams (per-slot caches, kv_unified = false: a prompt ubatch of two or three
-    // slots, and the scheduler's worst-case reserve graph with n_seq_max streams) are chunked too, per stream on views
-    // of that stream's K / V, as build_attn_qsa splits the selection into the streams of the K view: the token rows of
-    // stream s are [s*T, (s+1)*T). Without this the reserve graph kept the full [n_kv, n_ubatch] mask chain and the
-    // compute buffer did not shrink. Each FA node is then one stream (as GGML_SYCL_FA_PER_STREAM makes it).
-    const int64_t n_stream = k_all->ne[3];
-    const int64_t n_q      = q_cur->ne[2];
-    GGML_ASSERT(n_stream >= 1 && n_q % n_stream == 0 && v_all->ne[3] == n_stream);
-    const int64_t n_per_s  = n_q / n_stream;
-
-    ggml_tensor * out = nullptr;
-    for (int64_t s = 0; s < n_stream; ++s) {
-        ggml_tensor * k = n_stream == 1 ? k_all : ggml_view_4d(ctx0, k_all, k_all->ne[0], k_all->ne[1], k_all->ne[2], 1,
-                                                               k_all->nb[1], k_all->nb[2], k_all->nb[3], s*k_all->nb[3]);
-        ggml_tensor * v = n_stream == 1 ? v_all : ggml_view_4d(ctx0, v_all, v_all->ne[0], v_all->ne[1], v_all->ne[2], 1,
-                                                               v_all->nb[1], v_all->nb[2], v_all->nb[3], s*v_all->nb[3]);
-        for (int64_t t0 = 0; t0 < n_per_s; t0 += chunk) {
-            const int64_t c  = std::min<int64_t>(chunk, n_per_s - t0);
-            const int64_t r0 = s*n_per_s + t0; // first token row of this chunk in the ubatch
-
-            ggml_tensor * sel = build_qsa_sel_rows(inp_kpool, q_idx, pooled, r0, c, il); // [n_kv, c]
-            GGML_ASSERT(sel->ne[0] == k->ne[2]);
-            sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], c, 1, 1);
-            cb(sel, "kq_mask_qsa", il);
-
-            ggml_tensor * q = ggml_view_3d(ctx0, q_cur, q_cur->ne[0], q_cur->ne[1], c, q_cur->nb[1], q_cur->nb[2],
-                                           r0*q_cur->nb[2]);
-            ggml_tensor * o = build_attn_mha(q, k, v, sel, nullptr, nullptr, nullptr, nullptr, nullptr, inp_kpool->n_sel, kq_scale, il);
-            // finish this chunk's attention before the next chunk's mask is built, so the allocator reuses its memory
-            ggml_build_forward_expand(gf, o);
-            out = out ? ggml_concat(ctx0, out, o, 1) : o;
-        }
-    }
-    cb(out, "kqv_out", il);
-
-    if (inp->self_v_rot[il]) {
-        out = llama_mul_mat_hadamard(ctx0, out, inp->self_v_rot[il]);
-    }
-
-    return out;
-}
-
 ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
         llm_graph_input_attn_kv * inp,
         const llama_memory_hybrid_idx_context * mctx_hyb,
@@ -1482,12 +1389,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     // indexer reads the same block input as q/k/v; no cache or no ratio means dense
     const bool qsa = inp_kpool != nullptr && hparams.dsv4_compress_ratios[il] > 0;
 
-    // LLAMA_QSA_QCHUNK: a wide one-stream ubatch builds its selection per query chunk, inside build_attn_qsa_qchunk
-    const int64_t qchunk = qwen4exp_qsa_qchunk();
-    const bool    qsa_qchunk = qsa && qchunk > 0 && n_tokens > qchunk; // three-conv: any stream count
-    ggml_tensor * cur_blk = cur;
-
-    ggml_tensor * sel = qsa && !qsa_qchunk ? build_qsa_sel(mctx_hyb, inp_kpool, cur, inp_pos, il) : nullptr;
+    ggml_tensor * sel = qsa ? build_qsa_sel(mctx_hyb, inp_kpool, cur, inp_pos, il) : nullptr;
 
     // Qwen3Next uses a single Q projection that outputs query + gate
     ggml_tensor * Qcur_full = build_lora_mm(model.layers[il].wq, cur); // [ (n_embd_head * 2) * n_head, n_tokens ]
@@ -1530,9 +1432,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
 
     const float kq_scale = hparams.f_attention_scale == 0.0f ? 1.0f / sqrtf(float(n_embd_head)) : hparams.f_attention_scale;
 
-    if (qsa_qchunk) {
-        cur = build_attn_qsa_qchunk(inp, mctx_hyb, inp_kpool, cur_blk, inp_pos, Qcur, Kcur, Vcur, kq_scale, qchunk, il);
-    } else if (sel) {
+    if (sel) {
         cur = build_attn_qsa(inp, Qcur, Kcur, Vcur, sel, inp_kpool->n_sel, kq_scale, il);
     } else if (inp_attn_iswa && chain_tok >= 0) {
         // one step of an MTP draft chain (graph_mtp): the mask row and cache cell of that ubatch token
