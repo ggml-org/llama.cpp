@@ -2463,7 +2463,7 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
         ggml_backend_buffer_is_host(input->buffer)) {
         ggml_backend_tensor_copy(input, input_cpy);
         ggml_trace("hu1", (int64_t) ggml_nbytes(input), 0);
-        return;
+        return false; // synchronous copy: no host read left pending
     }
 
     // wait for the split backend to finish using the input before overwriting it
