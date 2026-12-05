@@ -15499,6 +15499,22 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 8, 3, 1100, 256, 2, 33, false, true, GGML_TYPE_F16, 0.0f, false, true));
     test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 2, 3, 1100,   7, 2, 33, false, true, GGML_TYPE_Q8_0));
+    // 2 queries: the vec kernel has no variant with an indexed bias for them
+    test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 2, 3, 768,  2, 2, 17));
+    // quantized K/V on a batch that takes the MMA kernel on Volta
+    for (ggml_type type : {GGML_TYPE_BF16, GGML_TYPE_Q8_0}) {
+        test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 2, 3, 768, 128, 2, 17, false, true, type));
+    }
+    // a high GQA ratio on both sides of the 16 query limit of the MMA kernel
+    for (int64_t nb : {16, 17}) {
+        test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 1, 32, 768, nb, 2, 17));
+    }
+    // small and large batches; with an even GQA ratio the Q heads of a K/V head must not share the bias
+    for (int64_t nb : {20, 160}) {
+        test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 2, 4,  768, nb, 2, 17));
+        test_cases.emplace_back(new test_flash_attn_ext_bias_indexed( 64, 2, 2, 1000, nb, 2, 17, false, false));
+        test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 2, 3, 1000, nb, 2, 17, false, true, GGML_TYPE_F16, 10.0f));
+    }
 
     // sparse mask with large batch size
     test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, { 8, 1}, 4096, 64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false,  512));
