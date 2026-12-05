@@ -52,6 +52,7 @@ typedef const void * (*get_adreno_bin_kernel_func_t)(
 #include <regex>
 #include <set>
 #include <tuple>
+#include <unordered_map>
 #include <unordered_set>
 
 #undef MIN
@@ -682,6 +683,8 @@ struct ggml_backend_opencl_context {
     bool disable_fusion;
     bool fuse_mm_glu = true;                     // opt-out GGML_OPENCL_FUSE_MM_GLU=0 (byte-identical gate+up GEMV + GLU, q4_K FFN)
     bool fuse_rms_add = true;                    // opt-out GGML_OPENCL_FUSE_RMS_ADD=0 (fused rms_norm*w + residual)
+    bool fuse_gdn_cache = true;                  // opt-out GGML_OPENCL_FUSE_GDN_CACHE=0 (gated_delta_net writes its snapshots into the cache)
+    bool fuse_gdn_state = true;                  // opt-out GGML_OPENCL_FUSE_GDN_STATE=0 (gated_delta_net reads its input state from the cache)
     bool f16_mrow = true;                        // opt-out GGML_OPENCL_F16_MROW=0 (multi-row-per-WG f16 decode GEMV for attn proj + lm_head)
     int  f16_mrow_rpt = 1;                       // GGML_OPENCL_F16_MROW_RPT={1,2,4,8,16} rows-per-subgroup register blocking
 
@@ -887,6 +890,11 @@ struct ggml_backend_opencl_context {
     ggml_opencl_conv_2d_dw_kernels conv_2d_dw = {};
     ggml_opencl_ssm_conv_kernels ssm_conv = {};
     ggml_opencl_gated_delta_net_kernels gated_delta_net = {};
+    std::string gated_delta_net_opts[4][2][2][2]; // build options of gated_delta_net.kernel_gated_delta_net_f32
+    static constexpr int gdn_chunk_ncol = 8; // state columns per scan workgroup (NCOL)
+    bool gdn_chunk = false;
+    ggml_cl_buffer prealloc_gdn_chunk; // W/Qg/Kg/U/Kb/Qb/P/gamma per (chunk, head, seq)
+    ggml_cl_buffer prealloc_gdn_state; // state hand-over from the chunk scan to the recurrent tail
     ggml_opencl_ssm_scan_kernels ssm_scan = {};
     ggml_opencl_timestep_embedding_kernels timestep_embedding = {};
     std::vector<ProfilingInfo> profiling_info;
