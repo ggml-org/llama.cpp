@@ -423,11 +423,19 @@ struct ggml_opencl_ssm_conv_kernels {
 
 struct ggml_opencl_gated_delta_net_kernels {
     cl_kernel kernel_gated_delta_net_f32[4][2][2][2];
+    // GDN_FUSED_IO=1 variants, built on first use from the same options
+    cl_kernel kernel_gated_delta_net_f32_fused[4][2][2][2];
+    // Chunkwise (WY) gated_delta_net prefill, S_V=128 scalar gate only; see
+    // kernels/gated_delta_net_chunk.cl. Default on for X2-class Adreno; GGML_OPENCL_GDN_CHUNK=0/1
+    // forces it off/on.
+    cl_kernel kernel_gdn_chunk_prep;
+    cl_kernel kernel_gdn_chunk_scan;
 };
 
 struct ggml_opencl_ssm_scan_kernels {
     cl_kernel kernel_ssm_scan_f32;
     cl_kernel kernel_ssm_scan_f32_mamba2_d128;
+    cl_kernel kernel_ssm_scan_f32_mamba2_d128_r4;  // 4 dim rows per WG
     cl_kernel kernel_ssm_scan_f32_mamba2_d256;
 };
 
@@ -1032,6 +1040,16 @@ void ggml_cl_moe_bias_glu_fused(ggml_backend_t backend, ggml_tensor * gate_mm, c
 void ggml_cl_moe_bias_combine_fused(ggml_backend_t backend, const ggml_tensor * add,
                                     const ggml_tensor * mul, const ggml_tensor * dst);
 void ggml_cl_mul_mat_q4_K_glu_fused(ggml_backend_t backend, ggml_tensor * gate_tensor, ggml_tensor * up_tensor, ggml_tensor * glu_tensor);
+
+// gated_delta_net fused with its neighbouring graph nodes; matchers and dispatch are defined with the op.
+struct ggml_opencl_gdn_fused {
+    const ggml_tensor * snap_view   = nullptr; // [D, n_seqs, n_written] cache view the snapshots go to
+    cl_ulong            slot_stride = 0;       // floats between rollback groups
+};
+int  ggml_opencl_try_gdn_cache_fusion(ggml_backend_opencl_context * backend_ctx, const ggml_cgraph * cgraph, int node_idx,
+                                      ggml_opencl_gdn_fused & fused);
+void ggml_cl_gated_delta_net_recurrent(ggml_backend_t backend, ggml_tensor * dst, const ggml_opencl_gdn_fused * fused,
+                                       cl_uint t0, cl_mem tail_state, cl_ulong off_tail_state);
 
 // kernel loaders
 void ggml_cl_load_kernels_nop(ggml_backend_opencl_context * backend_ctx);
