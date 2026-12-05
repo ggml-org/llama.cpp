@@ -4,6 +4,7 @@
 #include "llama-graph.h"
 #include "llama-model-loader.h"
 #include "qwen4exp-loop.h"
+#include "qwen4exp-ple-sidecar.h"
 
 // note: almost all graphs require at least sqrtf, so include cmath globally
 #include <cmath>
@@ -2989,7 +2990,17 @@ struct llama_model_clef : public llama_model_qwen35 {
 
 
 struct llama_model_qwen4exp : public llama_model_base {
-    llama_model_qwen4exp(const struct llama_model_params & params) : llama_model_base(params) {}
+    llama_model_qwen4exp(const struct llama_model_params & params) : llama_model_base(params) {
+        if (params.ple_sidecar != nullptr && params.ple_sidecar[0] != '\0') {
+            ple_sidecar_path = params.ple_sidecar;
+        }
+    }
+
+    // external PLE table (engine#3853): the n-gram embedding lives in a CIRUPLE1 sidecar, so the GGUF
+    // carries no PER_LAYER_TOKEN_EMBD tensor and the graph fills its embedding from the pager instead.
+    std::string ple_sidecar_path;
+    std::unique_ptr<qwen4exp_ple_sidecar> ple_sidecar;
+    bool uses_ple_sidecar() const { return ple_sidecar != nullptr; }
 
     // looped recurrent depth (--loop-adapter): qwen4exp-loop.h / qwen4exp-loop.cpp. n_pass == 0 means no loop.
     qwen4exp_loop_adapter loop;

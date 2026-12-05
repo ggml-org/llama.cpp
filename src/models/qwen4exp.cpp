@@ -149,6 +149,28 @@ void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
             hparams.ple_head_offsets[h]     = (uint32_t) head_offsets[h];
             hparams.ple_head_vocab_sizes[h] = (uint32_t) head_vocab_sizes[h];
         }
+
+        // external table (engine#3853): open the CIRUPLE1 sidecar now, so its geometry is checked against
+        // the file's hparams before any layer tensor is created, and a wrong sidecar fails the load loudly.
+        if (!ple_sidecar_path.empty()) {
+            ple_sidecar = qwen4exp_ple_sidecar::open(ple_sidecar_path);
+            const auto & g = ple_sidecar->geometry();
+            if (g.row_dim != (uint64_t) hparams.ple_head_dim) {
+                throw std::runtime_error(format("PLE sidecar row width %" PRIu64 " does not match ple_head_dim %u",
+                                                g.row_dim, hparams.ple_head_dim));
+            }
+            uint64_t need_rows = 0;
+            for (uint32_t h = 0; h < hparams.ple_n_heads; ++h) {
+                need_rows = std::max<uint64_t>(need_rows,
+                        (uint64_t) hparams.ple_head_offsets[h] + hparams.ple_head_vocab_sizes[h]);
+            }
+            if (need_rows > g.total_rows) {
+                throw std::runtime_error(format("PLE sidecar has %" PRIu64 " rows, the head ranges index %" PRIu64,
+                                                g.total_rows, need_rows));
+            }
+            LLAMA_LOG_INFO("%s: PLE table from sidecar %s: %s\n", __func__,
+                           ple_sidecar_path.c_str(), ple_sidecar->describe().c_str());
+        }
     }
 
     // linear attention everywhere except every full_attention_interval-th layer
@@ -207,7 +229,7 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
     }
 
     // flat [ple_head_dim, n_rows] gather target
-    if (hparams.ple_n_heads > 0) {
+    if (hparams.ple_n_heads > 0 && !uses_ple_sidecar()) {
         // the head ranges are what the gather indexes, so they set the minimum row count
         int64_t ple_rows = 0;
         for (uint32_t h = 0; h < hparams.ple_n_heads; ++h) {
@@ -1407,10 +1429,17 @@ public:
 
     bool can_reuse(const llm_graph_params & params) override {
         mctx = static_cast<const llama_memory_hybrid_idx_context *>(params.mctx)->get_attn();
+        if (emb != nullptr && emb->ne[1] != (int64_t) pmodel.hparams.ple_n_heads * params.ubatch.n_tokens) {
+            return false;
+        }
         return rows->ne[0] == (int64_t) pmodel.hparams.ple_n_heads * params.ubatch.n_tokens;
     }
 
     ggml_tensor * rows = nullptr;   // I32 [ple_n_heads * n_tokens]
+
+    // sidecar mode: the gathered rows, filled by the pager instead of ggml_get_rows
+    ggml_tensor * emb = nullptr;    // F32 [ple_head_dim, ple_n_heads * n_tokens]
+    std::vector<float> emb_host;    // scratch, reused across set_input() calls
 
     const llama_model_qwen4exp & pmodel;
 
@@ -1481,10 +1510,15 @@ void llm_graph_input_ple::set_input(const llama_ubatch * ubatch) {
         }
     }
 
-    {
+    if (pmodel.uses_ple_sidecar()) {
+        // the table is not in the model file: decode the rows here, from the checksummed sidecar pages
+        emb_host.resize(idx.size() * (size_t) pmodel.hparams.ple_head_dim);
+        pmodel.ple_sidecar->gather_rows(idx.data(), idx.size(), emb_host.data());
+        ggml_backend_tensor_set(emb, emb_host.data(), 0, emb_host.size() * sizeof(float));
+    } else {
         ggml_tensor * ple = pmodel.per_layer_tok_embd;
 
-        const bool prefetch = pmodel.can_prefetch.count(ple);
+        const bool prefetch = ple != nullptr && pmodel.can_prefetch.count(ple);
         if (prefetch) {
             llama_prefetch_rows(ple, idx.data(), idx.size());
         }
@@ -1560,6 +1594,20 @@ ggml_tensor * llama_model_qwen4exp::graph::build_inp_ple(
     ple_inp->rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_heads * n_tokens);
     ggml_set_input(ple_inp->rows);
     ggml_tensor * rows = ple_inp->rows;
+
+    if (static_cast<const llama_model_qwen4exp &>(model).uses_ple_sidecar()) {
+        // the table is external: the embedding is an input the pager fills, not a gather over model weights
+        ple_inp->emb = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32,
+                static_cast<const llama_model_qwen4exp &>(model).hparams.ple_head_dim, n_heads * n_tokens);
+        ggml_set_input(ple_inp->emb);
+
+        ggml_tensor * ext = ple_inp->emb;
+        ext = ggml_reshape_2d(ctx0, ext, hparams.ple_head_dim * n_heads, n_tokens);
+        cb(ext, "ple_embd", -1);
+        res->add_input(std::move(ple_inp));
+        return ext;
+    }
+
     res->add_input(std::move(ple_inp));
 
     // gather then flatten the heads: get_rows lays the head dimension out slowest, as the reference does

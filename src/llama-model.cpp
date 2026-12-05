@@ -3530,6 +3530,7 @@ llama_model_params llama_model_default_params() {
         /*.no_alloc                    =*/ false,
         /*.load_mtp                    =*/ false,
         /*.loop_adapter                =*/ nullptr,
+        /*.ple_sidecar                 =*/ nullptr,
     };
 
     return result;

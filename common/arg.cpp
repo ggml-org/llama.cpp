@@ -3154,6 +3154,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_LOOP_ADAPTER"));
     add_opt(common_arg(
+        {"--ple-sidecar"}, "DIR",
+        "CIRUPLE1 PLE sidecar directory (ple.manifest.json, ple.payload.bin, ple.scale.bf16) for a qwen4exp "
+        "checkpoint whose per-layer n-gram embedding table is shipped outside the GGUF. Each lookup reads one "
+        "4 KiB page and checks the page's SHA-256 before decoding a row; a bad page fails the request, not the "
+        "load. Without it the table comes from the model file, as before (default: none)",
+        [](common_params & params, const std::string & value) {
+            params.ple_sidecar = value;
+        }
+    ).set_env("LLAMA_ARG_PLE_SIDECAR"));
+    add_opt(common_arg(
         {"--mtp"},
         "also download the multi-token prediction (MTP) head, if available (default: unused)",
         [](common_params & params) {

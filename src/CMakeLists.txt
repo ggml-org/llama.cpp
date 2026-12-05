@@ -75,6 +75,8 @@ target_include_directories(llama PUBLIC ../include)
 target_compile_features   (llama PRIVATE cxx_std_17) # don't bump
 
 target_link_libraries(llama PUBLIC ggml)
+# CIRUPLE1 PLE sidecar reader (engine#3853): SHA-256 over every page it reads, JSON manifest.
+target_link_libraries(llama PRIVATE vendor::hash vendor::nlohmann)
 
 if (BUILD_SHARED_LIBS)
     set_target_properties(llama PROPERTIES POSITION_INDEPENDENT_CODE ON)

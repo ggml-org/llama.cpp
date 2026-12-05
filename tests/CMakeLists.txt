@@ -453,6 +453,14 @@ add_test(NAME test-server-health COMMAND test-server-health)
 add_executable(test-testing-suite-skip test-testing-suite-skip.cpp)
 add_test(NAME test-testing-suite-skip COMMAND test-testing-suite-skip)
 
+
+# engine#3853: the CIRUPLE1 PLE sidecar reader. Built on a fixture it writes itself, so it needs no
+# model and no GPU; ONEBIT_PLE_SIDECAR=<dir> additionally opens a published sidecar on the box.
+add_executable(test-ple-sidecar test-ple-sidecar.cpp)
+target_include_directories(test-ple-sidecar PRIVATE ../src ../vendor)
+target_link_libraries(test-ple-sidecar PRIVATE llama vendor::hash)
+add_test(NAME test-ple-sidecar COMMAND test-ple-sidecar)
+
 if (TARGET ggml-hrx)
     # engine#2774: every "<corpus>:<kernel>" literal hrx-ops-test.cpp expects must be one a GGML_HRX_KERNEL_REF
     # registers, and the old suppression table must not come back. From the source: no GPU, no build, ~1 s.

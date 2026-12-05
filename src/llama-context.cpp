@@ -2053,9 +2053,20 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             n_outputs = n_outputs_new;
         }
 
-        ggml_status status;
+        ggml_status status = GGML_STATUS_SUCCESS;
 
-        const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
+        // A graph input can fail on data the model supplies (the PLE sidecar is one: a page that does not
+        // match its SHA-256 must fail THIS request, not the process). An exception here is a failed ubatch,
+        // which the block below already handles by dropping its positions from the cache and returning an
+        // error to the caller; llama-server turns that into an error for the one slot.
+        const llm_graph_result * res = nullptr;
+        try {
+            res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
+        } catch (const std::exception & err) {
+            LLAMA_LOG_ERROR("%s: ubatch failed: %s\n", __func__, err.what());
+            status = GGML_STATUS_FAILED;
+            res = nullptr;
+        }
 
         if (!res) {
             // the last ubatch failed or was aborted -> remove all positions of that ubatch from the memory module
