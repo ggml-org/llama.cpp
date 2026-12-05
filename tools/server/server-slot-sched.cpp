@@ -5,16 +5,10 @@
 #include "log.h"
 
 #include <algorithm>
-#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
 #include <unordered_set>
-
-#if defined(__linux__)
-#include <fcntl.h>
-#include <unistd.h>
-#endif
 
 //
 // server_prompt
@@ -95,25 +89,6 @@ static size_t srv_cache_ckpt_keep() {
     return v;
 }
 
-// LLAMA_SRV_CACHE_SPILL_DIR=<dir> (opt-in, unset = an evicted entry is dropped, as before): an entry that the RAM
-// limit (--cache-ram) evicts is written to <dir> with its checkpoints and is read back when a later prompt matches it
-// best. LLAMA_SRV_CACHE_SPILL_MIB=<n> (default 65536) caps the files; the oldest file goes first. The bytes on disk are
-// the bytes that were in RAM, so a reload restores the same state. The files are named llama-pc-*.bin and are not
-// removed at exit: point <dir> at a directory that the start script empties.
-static const std::string & srv_cache_spill_dir() {
-    static const std::string v = [] { const char * e = getenv("LLAMA_SRV_CACHE_SPILL_DIR"); return std::string(e ? e : ""); }();
-    return v;
-}
-
-static size_t srv_cache_spill_limit() {
-    static const size_t v = [] {
-        const char * e = getenv("LLAMA_SRV_CACHE_SPILL_MIB");
-        const long long mib = e ? atoll(e) : 65536LL;
-        return (size_t) (mib > 0 ? mib : 65536LL) * 1024ull * 1024ull;
-    }();
-    return v;
-}
-
 // keep the <keep> checkpoints with the highest pos_max, in their list order
 static void srv_cache_trim_checkpoints(std::list<std::shared_ptr<const common_prompt_checkpoint>> & ckpts, size_t keep) {
     if (keep == 0 || ckpts.size() <= keep) {
@@ -140,194 +115,9 @@ static void srv_cache_trim_checkpoints(std::list<std::shared_ptr<const common_pr
     }
 }
 
-// after a spill file was written or read, drop its pages from the page cache: the n-gram embedding tables of the
-// model live there (file-mapped) and must not be pushed out by a multi-GB state file
-static void srv_cache_spill_drop_pages(FILE * f) {
-#if defined(__linux__)
-    if (f != nullptr) {
-        const int fd = fileno(f);
-        if (fd >= 0) {
-            fdatasync(fd);
-            posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
-        }
-    }
-#else
-    (void) f;
-#endif
-}
-
-static bool srv_spill_put(FILE * f, const void * p, size_t n) {
-    return n == 0 || fwrite(p, 1, n, f) == n;
-}
-
-static bool srv_spill_get(FILE * f, void * p, size_t n) {
-    return n == 0 || fread(p, 1, n, f) == n;
-}
-
-static constexpr uint32_t SRV_SPILL_MAGIC = 0x4350534cu; // "LSPC"
-
-template <typename V>
-static bool srv_spill_put_blob(FILE * f, const V & d) {
-    const uint64_t n = d.size();
-    return srv_spill_put(f, &n, sizeof(n)) && srv_spill_put(f, d.data(), d.size());
-}
-
-template <typename V>
-static bool srv_spill_get_blob(FILE * f, V & d) {
-    uint64_t n = 0;
-    if (!srv_spill_get(f, &n, sizeof(n))) {
-        return false;
-    }
-    d.resize((size_t) n);
-    return srv_spill_get(f, d.data(), (size_t) n);
-}
-
-// writes the data and the checkpoints of <st> to <path>, returns the file size or 0
-static size_t srv_spill_write(const std::string & path, const server_prompt_cache_state & st) {
-    FILE * f = fopen(path.c_str(), "wb");
-    if (f == nullptr) {
-        return 0;
-    }
-
-    bool ok = true;
-    const uint32_t magic  = SRV_SPILL_MAGIC;
-    const uint32_t n_ckpt = (uint32_t) st.prompt.checkpoints.size();
-    ok = ok && srv_spill_put(f, &magic, sizeof(magic));
-    ok = ok && srv_spill_put_blob(f, st.data.main);
-    ok = ok && srv_spill_put_blob(f, st.data.drft);
-    ok = ok && srv_spill_put(f, &n_ckpt, sizeof(n_ckpt));
-    for (const auto & c : st.prompt.checkpoints) {
-        if (!ok) {
-            break;
-        }
-        const int64_t n_tokens = c->n_tokens;
-        const int32_t id_task  = c->id_task;
-        const int32_t pos_min  = c->pos_min;
-        const int32_t pos_max  = c->pos_max;
-        ok = ok && srv_spill_put(f, &n_tokens, sizeof(n_tokens));
-        ok = ok && srv_spill_put(f, &id_task,  sizeof(id_task));
-        ok = ok && srv_spill_put(f, &pos_min,  sizeof(pos_min));
-        ok = ok && srv_spill_put(f, &pos_max,  sizeof(pos_max));
-        ok = ok && srv_spill_put_blob(f, c->data_tgt);
-        ok = ok && srv_spill_put_blob(f, c->data_dft);
-        ok = ok && srv_spill_put_blob(f, c->data_spec);
-    }
-
-    ok = ok && fflush(f) == 0;
-    const long size = ok ? ftell(f) : 0;
-    if (ok) {
-        srv_cache_spill_drop_pages(f);
-    }
-    ok = (fclose(f) == 0) && ok;
-
-    if (!ok || size <= 0) {
-        std::remove(path.c_str());
-        return 0;
-    }
-
-    return (size_t) size;
-}
-
-// reads a file written by srv_spill_write back into <st>
-static bool srv_spill_read(const std::string & path, server_prompt_cache_state & st) {
-    FILE * f = fopen(path.c_str(), "rb");
-    if (f == nullptr) {
-        return false;
-    }
-
-    bool ok = true;
-    uint32_t magic  = 0;
-    uint32_t n_ckpt = 0;
-    ok = ok && srv_spill_get(f, &magic, sizeof(magic)) && magic == SRV_SPILL_MAGIC;
-    ok = ok && srv_spill_get_blob(f, st.data.main);
-    ok = ok && srv_spill_get_blob(f, st.data.drft);
-    ok = ok && srv_spill_get(f, &n_ckpt, sizeof(n_ckpt));
-
-    std::list<std::shared_ptr<const common_prompt_checkpoint>> ckpts;
-    for (uint32_t i = 0; ok && i < n_ckpt; ++i) {
-        auto c = std::make_shared<common_prompt_checkpoint>();
-        int64_t n_tokens = 0;
-        int32_t id_task  = -1;
-        int32_t pos_min  = 0;
-        int32_t pos_max  = 0;
-        ok = ok && srv_spill_get(f, &n_tokens, sizeof(n_tokens));
-        ok = ok && srv_spill_get(f, &id_task,  sizeof(id_task));
-        ok = ok && srv_spill_get(f, &pos_min,  sizeof(pos_min));
-        ok = ok && srv_spill_get(f, &pos_max,  sizeof(pos_max));
-        ok = ok && srv_spill_get_blob(f, c->data_tgt);
-        ok = ok && srv_spill_get_blob(f, c->data_dft);
-        ok = ok && srv_spill_get_blob(f, c->data_spec);
-        c->n_tokens = n_tokens;
-        c->id_task  = id_task;
-        c->pos_min  = pos_min;
-        c->pos_max  = pos_max;
-        ckpts.push_back(std::move(c));
-    }
-
-    srv_cache_spill_drop_pages(f);
-    fclose(f);
-
-    if (!ok) {
-        common_state_data().swap(st.data.main);
-        common_state_data().swap(st.data.drft);
-        return false;
-    }
-
-    st.prompt.checkpoints = std::move(ckpts);
-
-    return true;
-}
-
-size_t server_prompt_cache::spilled_size() const {
-    size_t res = 0;
-
-    for (const auto & state : spilled) {
-        res += state.spill_size;
-    }
-
-    return res;
-}
-
 void server_prompt_cache::evict_oldest() {
     if (states.empty()) {
         return;
-    }
-
-    const std::string & dir = srv_cache_spill_dir();
-    if (!dir.empty()) {
-        static std::atomic<uint64_t> n_files{0};
-
-        auto & st = states.front();
-
-        const std::string path = dir + "/llama-pc-" + std::to_string((long long) ggml_time_us()) + "-" +
-                                 std::to_string((unsigned long long) n_files.fetch_add(1)) + ".bin";
-
-        const int64_t t_start = ggml_time_us();
-        const size_t  n_bytes = srv_spill_write(path, st);
-        if (n_bytes > 0) {
-            SRV_WRN(" - prompt cache: spilled the oldest entry (%d tokens, %.3f MiB) to %s in %.2f ms\n",
-                    st.prompt.n_tokens(), n_bytes / (1024.0 * 1024.0), path.c_str(), (ggml_time_us() - t_start) / 1000.0);
-
-            spilled.splice(spilled.end(), states, states.begin());
-
-            auto & sp = spilled.back();
-            sp.spill_path = path;
-            sp.spill_size = n_bytes;
-            common_state_data().swap(sp.data.main);
-            common_state_data().swap(sp.data.drft);
-            sp.prompt.checkpoints.clear();
-
-            while (!spilled.empty() && spilled_size() > srv_cache_spill_limit()) {
-                SRV_WRN(" - prompt cache: spill limit reached, removing %s (%.3f MiB)\n",
-                        spilled.front().spill_path.c_str(), spilled.front().spill_size / (1024.0 * 1024.0));
-                std::remove(spilled.front().spill_path.c_str());
-                spilled.pop_front();
-            }
-
-            return;
-        }
-
-        SRV_WRN(" - prompt cache: could not write %s, dropping the entry\n", path.c_str());
     }
 
     states.pop_front();
@@ -363,14 +153,6 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
             return nullptr;
         }
     }
-    for (auto it = spilled.begin(); it != spilled.end(); ++it) {
-        const int cur_lcp_len = it->prompt.tokens.get_common_prefix(prompt.tokens);
-
-        if (cur_lcp_len == (int) prompt.tokens.size() && are_lora_equal(it->prompt.lora, prompt.lora)) {
-            SRV_TRC("%s", " - prompt is already in the spilled cache, skipping\n");
-            return nullptr;
-        }
-    }
 
     // LLAMA_SRV_CACHE_CKPT_KEEP: the checkpoints that the new entry keeps
     std::list<std::shared_ptr<const common_prompt_checkpoint>> checkpoints_new = prompt.checkpoints;
@@ -399,18 +181,6 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
             SRV_TRC(" - removing obsolete cached prompt with length %d\n", len);
 
             it = states.erase(it);
-        } else {
-            ++it;
-        }
-    }
-    for (auto it = spilled.begin(); it != spilled.end();) {
-        const int len = it->prompt.tokens.get_common_prefix(prompt.tokens);
-
-        if (len == (int) it->prompt.tokens.size() && are_lora_equal(it->prompt.lora, prompt.lora)) {
-            SRV_TRC(" - removing obsolete spilled prompt with length %d\n", len);
-
-            std::remove(it->spill_path.c_str());
-            it = spilled.erase(it);
         } else {
             ++it;
         }
@@ -521,67 +291,6 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
 
     // an empty erase gives a mutable iterator to the same entry, its prompt is moved out below
     auto it_best = states.erase(it_found, it_found);
-
-    {
-        // the scores find_better() ended with, for the spilled entries below
-        const bool is_empty = prompt.tokens.empty() || lora_should_clear_cache(prompt.lora, lora_new);
-        float f_keep_best = it_best != states.end() ? float(lcp_best) / it_best->prompt.tokens.size()
-                                                    : (is_empty ? -1.0f : float(lcp_best) / prompt.tokens.size());
-        float f_sim_best  = float(lcp_best) / tokens_new.size();
-
-        // LLAMA_SRV_CACHE_SPILL_DIR: an entry on disk wins only where it beats every RAM entry, then it is read back
-        auto it_spill = spilled.end();
-        for (auto it = spilled.begin(); it != spilled.end(); ++it) {
-            if (lora_should_clear_cache(it->prompt.lora, lora_new)) {
-                continue;
-            }
-
-            const int lcp_cur = it->prompt.tokens.get_common_prefix(tokens_new);
-
-            const float f_keep_cur = float(lcp_cur) / it->prompt.tokens.size();
-            const float f_sim_cur  = float(lcp_cur) / tokens_new.size();
-
-            SRV_TRC("   - spilled prompt with length %7zu, lcp = %7d, f_keep = %.3f, f_sim = %.3f\n", it->prompt.tokens.size(), lcp_cur, f_keep_cur, f_sim_cur);
-
-            if (f_keep_cur < 0.25f) {
-                continue;
-            }
-
-            if (f_keep_best < f_keep_cur && f_sim_best < f_sim_cur) {
-                f_keep_best = f_keep_cur;
-                f_sim_best  = f_sim_cur;
-                lcp_best    = lcp_cur;
-
-                it_spill = it;
-            }
-        }
-
-        if (it_spill != spilled.end()) {
-            const int64_t t_read = ggml_time_us();
-            const std::string path = it_spill->spill_path;
-            const size_t n_bytes = it_spill->spill_size;
-
-            const bool ok = srv_spill_read(path, *it_spill);
-            std::remove(path.c_str());
-
-            if (!ok) {
-                SRV_WRN(" - prompt cache: could not read %s, the prompt is processed without it\n", path.c_str());
-                spilled.erase(it_spill);
-                return true;
-            }
-
-            SRV_WRN(" - prompt cache: read back %s (%d tokens, %.3f MiB) in %.2f ms\n", path.c_str(),
-                    it_spill->prompt.n_tokens(), n_bytes / (1024.0 * 1024.0), (ggml_time_us() - t_read) / 1000.0);
-
-            it_spill->spill_path.clear();
-            it_spill->spill_size = 0;
-
-            // the restore below erases it from the RAM list right away
-            states.splice(states.end(), spilled, it_spill);
-            it_best = std::prev(states.end());
-        }
-
-    }
 
     if (it_best != states.end()) {
         const int64_t t_start = ggml_time_us();

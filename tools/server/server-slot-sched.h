@@ -66,10 +66,6 @@ struct server_prompt_cache_state {
     server_prompt prompt;
     server_prompt_data data;
 
-    // LLAMA_SRV_CACHE_SPILL_DIR: an entry on disk holds no data or checkpoints in RAM, they are in this file
-    std::string spill_path;
-    size_t      spill_size = 0;
-
     size_t size() const {
         size_t res = data.size();
 
@@ -88,9 +84,6 @@ struct server_prompt_cache {
     }
 
     std::list<server_prompt_cache_state> states;
-
-    // LLAMA_SRV_CACHE_SPILL_DIR (opt-in): entries evicted from RAM, oldest first, their state in a file each
-    std::list<server_prompt_cache_state> spilled;
 
     // in bytes, 0 = no limit
     size_t limit_size = 0;
@@ -116,11 +109,8 @@ struct server_prompt_cache {
 
     void update();
 
-    // drops the oldest RAM entry, or moves it to the spill directory when LLAMA_SRV_CACHE_SPILL_DIR is set
+    // drops the oldest RAM entry
     void evict_oldest();
-
-    // bytes held in spill files
-    size_t spilled_size() const;
 };
 
 // what the scheduler needs to know about a slot

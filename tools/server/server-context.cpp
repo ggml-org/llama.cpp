@@ -2420,7 +2420,6 @@ private:
             }
         };
         scan(prompt_cache->states);
-        scan(prompt_cache->spilled);
 
         server_slot * best = nullptr;
         size_t lcp_best = std::max(lcp_dst, lcp_cache);
