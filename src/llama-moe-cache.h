@@ -8,6 +8,7 @@
 
 struct llama_model;
 struct llm_graph_context;
+struct llama_moe_cache_borrow_info;
 
 // the experts of a MoE layer, as llm_graph_context::build_moe_ffn passes them to the MoE cache
 struct llama_moe_cache_layer {
@@ -46,7 +47,11 @@ public:
     ~llama_moe_cache();
 
     // the experts of w in the cache, nullptr if w is not cached
+    // for borrowed layers, the banks of the graph being built, nullptr if it has none
     ggml_tensor * get_experts(const ggml_tensor * w) const;
+
+    // the device whose compute buffer holds the experts of w, nullptr if w is not borrowed
+    ggml_backend_t get_borrow_backend(const ggml_tensor * w) const;
 
     // the graph of a MoE layer, built by llm_graph_context::build_moe_ffn in two steps:
 
@@ -70,6 +75,26 @@ public:
     int64_t copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last);
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
+
+    // borrowing: each device caches its last layers in the part of its compute buffer that only the large ubatches use
+    // the graphs of small ubatches have the banks as their first tensors, the large ubatches overwrite them
+
+    // the largest ubatch that copies no host experts to a device, 0 if none
+    uint32_t borrow_n_tokens() const;
+
+    // the devices that can lend their compute buffer
+    std::vector<ggml_backend_t> borrow_backends() const;
+
+    // move the borrowed layers of the device back to the cache, then borrow up to size bytes of its compute buffer (0 for none)
+    void borrow_set_size(ggml_backend_t backend, size_t size);
+
+    // the banks must be filled again, e.g. a graph without them used the compute buffer
+    void borrow_invalidate();
+
+    // add the banks to the graph of a small ubatch (decoder: not an encoder graph)
+    void build_borrow(const llm_graph_context & g, bool decoder) const;
+
+    llama_moe_cache_borrow_info borrow_info(ggml_backend_dev_t dev) const;
 
 private:
     struct impl;

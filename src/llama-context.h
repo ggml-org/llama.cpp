@@ -214,6 +214,8 @@ struct llama_context {
 
     llama_memory_breakdown memory_breakdown() const;
 
+    const llama_moe_cache * get_moe_cache() const { return moe_cache.get(); }
+
     //
     // training
     //
@@ -315,7 +317,11 @@ private:
     };
 
     // create a new backend scheduler with the given parameters, unless the current one can be reused
-    void sched_new(const sched_params & params);
+    // returns true if a new scheduler was created
+    bool sched_new(const sched_params & params);
+
+    // reserve a small ubatch graph on a new scheduler, returns the compute buffer size it needs on each device that can lend it to the MoE cache
+    std::vector<std::pair<ggml_backend_t, size_t>> moe_cache_borrow_reserve(const llama_memory_context_i * mctx);
 
     // ggml_backend_sched copy callback, copies only the experts used by MUL_MAT_ID and updates the MoE cache
     static bool sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data);
