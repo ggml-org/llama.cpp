@@ -32,7 +32,7 @@ function setCorsHeaders(res: ServerResponse): void {
 	res.setHeader('Access-Control-Allow-Headers', '*');
 	res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
 	res.setHeader('Access-Control-Expose-Headers', 'mcp-session-id, mcp-protocol-version');
-	// the UI runs with COEP require-corp
+	// the UI runs cross-origin isolated (COEP credentialless)
 	res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
 }
 

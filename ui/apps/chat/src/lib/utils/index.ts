@@ -69,7 +69,7 @@ export {
 export { revealSetting, searchSettingsSections, SETTING_ROW_ATTRIBUTE } from './settings-search';
 
 // CORS Proxy
-export { buildProxiedIconUrl, buildProxiedUrl } from './cors-proxy';
+export { buildProxiedUrl } from './cors-proxy';
 
 // URL utilities
 export { extractRootDomain, sanitizeExternalUrl, canonicalizeServerUrl } from './url';

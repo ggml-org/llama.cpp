@@ -182,7 +182,7 @@ MCP servers come two ways. A remote server (Streamable HTTP, SSE or WebSocket) i
 
 ### Cross-origin isolation
 
-llama-server serves the UI with `Cross-Origin-Embedder-Policy: require-corp` and `Cross-Origin-Opener-Policy: same-origin`, so every cross-origin asset needs the other origin's consent. Hugging Face Hub avatars and metadata are requested in CORS mode, which the Hub allows. MCP server icons and search-result favicons go through llama-server's `/cors-proxy` when it runs with `--ui-mcp-proxy`, and fall back to a bundled icon otherwise.
+llama-server serves the UI with `Cross-Origin-Embedder-Policy: credentialless` and `Cross-Origin-Opener-Policy: same-origin`. Under `credentialless`, a cross-origin image loads without the other origin's consent, as long as it is requested without credentials, so MCP server icons and search-result favicons load straight from their host, and an icon that fails falls back to a bundled one. Hugging Face Hub avatars and metadata are requested in CORS mode, which the Hub allows.
 
 ## Build and embedding
 

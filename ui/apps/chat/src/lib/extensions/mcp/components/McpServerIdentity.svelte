@@ -27,14 +27,23 @@
 		showWebsite = true
 	}: Props = $props();
 
+	/** The icon URL that failed to load, so a new URL gets its own try. */
+	let failedUrl = $state<string | null>(null);
+
 	let safeWebsiteUrl = $derived(
 		serverInfo?.websiteUrl ? sanitizeExternalUrl(serverInfo.websiteUrl) : null
 	);
 </script>
 
 <span class="flex min-w-0 items-center gap-1.5">
-	{#if faviconUrl}
-		<img alt="" class={['shrink-0 text-foreground', iconRounded, iconClass]} src={faviconUrl} />
+	{#if faviconUrl && faviconUrl !== failedUrl}
+		<!-- an icon that does not load falls back to the MCP logo -->
+		<img
+			alt=""
+			class={['shrink-0 text-foreground', iconRounded, iconClass]}
+			onerror={() => (failedUrl = faviconUrl)}
+			src={faviconUrl}
+		/>
 	{:else}
 		<McpLogo class={['shrink-0 text-foreground', iconRounded, iconClass].join(' ')} />
 	{/if}
