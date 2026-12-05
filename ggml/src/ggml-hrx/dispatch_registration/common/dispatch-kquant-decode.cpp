@@ -92,6 +92,12 @@ bool kquant_ternary(const CommonMulMatMatch & match) {
 }
 
 bool kquant_supported(const CommonMulMatMatch & match) {
+    // The IQ4_NL decode guard (fork #557 review follow-up): this family (ggml_kquant_mul_mat_decode_f32, its SwiGLU
+    // pair and its few-token form, the route mixed-quant UD models take) is neither exercised nor proven for IQ4_NL on
+    // the owned-group SDK, so it declines IQ4_NL like the dense decode matchers do; covers all three call sites.
+    if (common_decode_matvec_format_refused(match.weight_format)) {
+        return false;
+    }
     return kquant_format(match.weight_format) || kquant_ternary(match);
 }
 
