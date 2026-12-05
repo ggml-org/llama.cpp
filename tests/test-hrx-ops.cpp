@@ -6611,9 +6611,51 @@ static void run_flash_attention_q8_consumer_cpu_reference_case(int64_t value_hea
     Side hrx;
     build(cpu);
     build(hrx);
-    // the decode-split kernel takes the attention on HRX (the q8 alternate is published or not by the matcher)
+    // the decode-split kernel takes the attention on HRX
     require_kernel_subsequence(scheduled_kernel_sequence(hrx.graph),
                                { "loom_libs:ggml_flash_attention_decode_split_f32_f16_wmma_next_q8" });
+    {
+        // ...and each case asserts which q8 path its projection takes, so a pass means the path it is named for ran
+        // (#565 review). dispatch-flash-attention.cpp publishes the kernel's Q8_1 alternate only for a value head that
+        // is a multiple of 64 with a qualified q8 consumer (engine#3380 / #3580): the per-head 32-value packing
+        // straddles heads otherwise (phi-2's 80), so 80 and 96 must NOT publish it and the projection quantizes the
+        // f32 row itself. 64 / 128: published AND bound by the projection; 80 / 96: not published (guards #3580).
+        ggml::hrx::GraphImportResult imported = ggml::hrx::import_ggml_graph(*hrx.graph);
+        REQUIRE(imported.valid());
+        ggml::hrx::DispatchScheduler           scheduler;
+        ggml::hrx::DispatchScheduleDiagnostics diagnostics;
+        REQUIRE(scheduler.schedule_graph(imported.graph, { "gfx1151" }, &diagnostics));
+        const ggml::hrx::CommandPlan & plan = scheduler.plan();
+        REQUIRE(plan.valid());
+        const ggml::hrx::Value * attention_value = imported.graph.values().find_tensor(hrx.fa.output);
+        REQUIRE(attention_value != nullptr);
+        const ggml::hrx::CommandPlanAlternateValue * attention_q8 = ggml::hrx::find_alternate_value(
+            plan, attention_value->id, GGML_TYPE_Q8_1, ggml_row_size(GGML_TYPE_Q8_1, hidden));
+        const bool expect_alternate = value_head_size % 64 == 0;
+        if (!expect_alternate) {
+            REQUIRE(attention_q8 == nullptr);
+            std::fprintf(stderr, "  v%lld: no q8 alternate published (engine#3580); the projection quantizes f32\n",
+                         (long long) value_head_size);
+        } else {
+            REQUIRE(attention_q8 != nullptr);
+            // the projection's dispatch binds the alternate (not the f32 attention output)
+            bool projection_reads_q8 = false;
+            for (const ggml::hrx::Dispatch & dispatch : plan.dispatches) {
+                const std::string name = kernel_name_for_id(dispatch.kernel.kernel_id);
+                if (name == "loom_libs:ggml_flash_attention_decode_split_f32_f16_wmma_next_q8") {
+                    continue;
+                }
+                for (const auto & binding : dispatch.bindings) {
+                    if (binding.value == attention_q8->alternate_value) {
+                        projection_reads_q8 = true;
+                        std::fprintf(stderr, "  v%lld: q8 alternate published and read by %s\n",
+                                     (long long) value_head_size, name.c_str());
+                    }
+                }
+            }
+            REQUIRE(projection_reads_q8);
+        }
+    }
 
     ggml_backend_buffer_t cpu_buffer = ggml_backend_alloc_ctx_tensors(cpu.ctx, cpu_backend);
     ggml_backend_buffer_t hrx_buffer = ggml_backend_alloc_ctx_tensors(hrx.ctx, hrx_backend);
