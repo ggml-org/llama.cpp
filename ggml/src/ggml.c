@@ -7326,6 +7326,15 @@ static void ggml_compute_backward(
                 ggml_add_or_set(ctx, cgraph, isrc0, ggml_soft_max_ext_back(ctx, grad, tensor, scale, max_bias));
             }
             GGML_ASSERT((!src1 || !src1_needs_grads) && "backward pass for softmax mask not implemented");
+            if (src2_needs_grads) {
+                // The sink is not scaled with the logits: ds = -(1 - sum(p))*sum(p*grad).
+                struct ggml_tensor * sum_p = ggml_sum_rows(ctx, tensor);
+                struct ggml_tensor * sum_pg = ggml_sum_rows(ctx, ggml_mul(ctx, tensor, grad));
+                struct ggml_tensor * grad_sink = ggml_mul(ctx, ggml_scale_bias(ctx, sum_p, 1.0f, -1.0f), sum_pg);
+                struct ggml_tensor * sink_shape = ggml_reshape_4d(ctx, src2, 1, 1, src2->ne[0], 1);
+                grad_sink = ggml_repeat_back(ctx, grad_sink, sink_shape);
+                ggml_add_or_set(ctx, cgraph, isrc2, ggml_reshape(ctx, grad_sink, src2));
+            }
         } break;
         case GGML_OP_ROPE: {
             if (src0_needs_grads) {
