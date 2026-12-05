@@ -736,10 +736,23 @@ static bool ggml_cuda_topk_moe_fusion(const struct ggml_cgraph * cgraph, int nod
             return false;
         }
         ggml_tensor * probs_reshaped = nodes[node_idx - 2];
+        const ggml_tensor * logits = nodes[node_idx - 1]->src[0];
+        if (probs_reshaped->op != GGML_OP_RESHAPE || probs_reshaped->src[0] != logits ||
+            probs_reshaped->ne[0] != 1 || probs_reshaped->ne[1] != logits->ne[0] ||
+            probs_reshaped->ne[2] != logits->ne[1] || probs_reshaped->ne[3] != 1 ||
+            ggml_get_op_params_i32(nodes[node_idx - 1], 0) != GGML_SORT_ORDER_DESC) {
+            return false;
+        }
 
-        // VIEW->ARGSORT
-        if (node_idx >= n_nodes || nodes[node_idx]->op != GGML_OP_VIEW ||
-            nodes[node_idx]->src[0] != nodes[node_idx - 1]) {
+        // The kernel writes the leading top-k indices with the full argsort row stride.
+        if (node_idx >= n_nodes) {
+            return false;
+        }
+        const ggml_tensor * argsort = nodes[node_idx - 1];
+        const ggml_tensor * ids = nodes[node_idx];
+        if (ids->op != GGML_OP_VIEW || ids->src[0] != argsort || ids->view_offs != 0 ||
+            ids->ne[0] <= 0 || ids->ne[0] > logits->ne[0] || ids->ne[1] != logits->ne[1] || ids->ne[2] != 1 || ids->ne[3] != 1 ||
+            ids->nb[0] != sizeof(int32_t) || ids->nb[1] != argsort->nb[1]) {
             return false;
         }
         node_idx++;
@@ -758,6 +771,13 @@ static bool ggml_cuda_topk_moe_fusion(const struct ggml_cgraph * cgraph, int nod
                 return false;
             }
             node_idx++;
+        }
+
+        const ggml_tensor * selected = nodes[node_idx - 3];
+        const ggml_tensor * weights = nodes[node_idx - 1];
+        if (selected->ne[0] != ids->ne[0] || selected->ne[1] != logits->ne[1] || selected->ne[2] != 1 || selected->ne[3] != 1 ||
+            weights->ne[0] != 1 || weights->ne[1] != ids->ne[0] || weights->ne[2] != logits->ne[1] || weights->ne[3] != 1) {
+            return false;
         }
     }
 
@@ -838,8 +858,16 @@ static bool ggml_cuda_check_fusion_memory_ranges(const ggml_cgraph * cgraph,
     bool is_ok = true;
     // one block reads all logits before it writes, so logits may alias the out nodes
     const ggml_tensor * logits_may_alias = nullptr;
-    if (is_topk_moe && ggml_nrows(cgraph->nodes[node_idx]) <= TOPK_MOE_ROWS_PER_BLOCK) {
-        logits_may_alias = cgraph->nodes[node_idx]->src[0];
+    const ggml_tensor * logits_view_may_alias = nullptr;
+    const ggml_tensor * first = cgraph->nodes[node_idx];
+    if (is_topk_moe && ggml_nrows(first) <= TOPK_MOE_ROWS_PER_BLOCK) {
+        logits_may_alias = first->src[0];
+        if (first->op == GGML_OP_ARGSORT && ggml_nrows(first) == 1 && node_idx > 0) {
+            const ggml_tensor * reshaped = cgraph->nodes[node_idx - 1];
+            if (reshaped->op == GGML_OP_RESHAPE && reshaped->src[0] == logits_may_alias) {
+                logits_view_may_alias = reshaped;
+            }
+        }
     }
 
     for (int i = 0; i < out_count; ++i) {
@@ -853,7 +881,7 @@ static bool ggml_cuda_check_fusion_memory_ranges(const ggml_cgraph * cgraph,
             for (int src_idx = 0; src_idx < GGML_MAX_SRC; ++src_idx) {
                 const ggml_tensor * src = cgraph->nodes[j]->src[src_idx];
 
-                if (!src || src->op == GGML_OP_NONE || src == logits_may_alias) {
+                if (!src || src->op == GGML_OP_NONE || src == logits_may_alias || src == logits_view_may_alias) {
                     continue;
                 }
 

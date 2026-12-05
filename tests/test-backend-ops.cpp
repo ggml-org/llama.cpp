@@ -15791,6 +15791,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    test_cases.emplace_back(new test_topk_moe({32, 1, 1, 1}, 4, false, false, GATING_FUNC_SOFTMAX_WEIGHT)); // GPT-OSS 20B decode
+
     // the sum is adjusted with an additive bias instead of a lower clamp (DeepSeek-V4.1)
     for (bool bias_probs : {false, true}) {
         for (float scale_w : {0.0f, 2.0f}) {
