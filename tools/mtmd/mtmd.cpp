@@ -1386,7 +1386,8 @@ struct mtmd_context {
             case PROJECTOR_TYPE_DEEPSEEKOCR:
             case PROJECTOR_TYPE_DEEPSEEKOCR2:
                 {
-                    img_end = "\n"; // prevent empty batch on llama-server
+                    // unlimited-svg (no tiles) is prompted as "<image> SVG:", with no newline after the image
+                    img_end = models.v->hparams.preproc_max_tiles == 0 ? "" : "\n"; // prevent empty batch on llama-server
                     image_preproc = std::make_unique<mtmd_image_preprocessor_deepseekocr>(models.v.get());
                     ov_img_first = false;
                 } break;
@@ -1867,6 +1868,13 @@ struct mtmd_tokenizer {
             } else {
                 add_text(p.text, p.parse_special);
             }
+        }
+
+        // unlimited-svg puts no text after the image itself; a prompt that ends in the image still gets
+        // the newline deepseek-ocr adds, to prevent an empty batch on llama-server
+        if (ctx->ctx_v && ctx->ctx_v->model.proj_type == PROJECTOR_TYPE_DEEPSEEKOCR && ctx->img_end.empty()
+                && !cur.entries.empty() && cur.entries.back().type != MTMD_INPUT_CHUNK_TYPE_TEXT) {
+            add_text("\n", true);
         }
 
         if (vocab != nullptr) {

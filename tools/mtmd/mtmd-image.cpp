@@ -1670,7 +1670,7 @@ mtmd_image_preproc_out mtmd_image_preprocessor_deepseekocr::preprocess(const mtm
     output.overview.add_viewsep = true;
 
     // if this condition doesn't hold, the output is overview only, no tiles
-    if (img_size.width > tile_size || img_size.height > tile_size) {
+    if (max_tiles > 0 && (img_size.width > tile_size || img_size.height > tile_size)) {
         const float           aspect_ratio  = static_cast<float>(img_size.width) / img_size.height;
         const auto            target_ratios = get_target_ratios();
         const mtmd_image_size grid =
