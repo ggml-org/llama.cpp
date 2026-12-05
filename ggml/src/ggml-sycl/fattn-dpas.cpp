@@ -42,11 +42,14 @@ bool ggml_sycl_flash_attn_ext_dpas_supported(int device, const ggml_tensor * dst
         return false;
     }
 
-    const ggml_tensor * Q     = dst->src[0];
-    const ggml_tensor * K     = dst->src[1];
-    const ggml_tensor * V     = dst->src[2];
-    const ggml_tensor * mask  = dst->src[3];
-    const ggml_tensor * sinks = dst->src[4];
+    const ggml_tensor * Q       = dst->src[0];
+    const ggml_tensor * K       = dst->src[1];
+    const ggml_tensor * V       = dst->src[2];
+    const ggml_tensor * mask    = dst->src[3];
+    const ggml_tensor * sinks   = dst->src[4];
+    const ggml_tensor * kv_rows = dst->src[5];
+
+    const int64_t n_kv = kv_rows ? kv_rows->ne[0] : K->ne[1];
 
     if (Q->type != GGML_TYPE_F32 || (K->type != GGML_TYPE_Q4_0 && K->type != GGML_TYPE_Q8_0) || V->type != K->type ||
         (sinks && sinks->type != GGML_TYPE_F32)) {
@@ -55,13 +58,18 @@ bool ggml_sycl_flash_attn_ext_dpas_supported(int device, const ggml_tensor * dst
     if (!fattn_dpas_head_ok(K->ne[0]) || V->ne[0] != K->ne[0] || Q->ne[0] != K->ne[0]) {
         return false;
     }
-    if (Q->ne[1] < 1 || Q->ne[1] > FA_DPAS_MAX_Q || K->ne[1] < 1) {
+    if (Q->ne[1] < 1 || Q->ne[1] > FA_DPAS_MAX_Q || K->ne[1] < 1 || n_kv < 1) {
         return false;
     }
     if (K->ne[2] < 1 || V->ne[2] != K->ne[2] || Q->ne[2] % K->ne[2] != 0 || Q->ne[2] / K->ne[2] > FA_DPAS_MAX_G) {
         return false;
     }
-    if (Q->ne[3] != K->ne[3] || V->ne[3] != K->ne[3]) {
+    if (kv_rows) {
+        if (kv_rows->type != GGML_TYPE_I32 || !ggml_is_contiguous(kv_rows) ||
+            kv_rows->ne[1] != Q->ne[3] || K->ne[3] != 1 || V->ne[3] != 1) {
+            return false;
+        }
+    } else if (Q->ne[3] != K->ne[3] || V->ne[3] != K->ne[3]) {
         return false;
     }
 
@@ -74,7 +82,7 @@ bool ggml_sycl_flash_attn_ext_dpas_supported(int device, const ggml_tensor * dst
     }
 
     if (mask && (mask->type != GGML_TYPE_F16 || mask->ne[2] != 1 || mask->nb[0] != sizeof(sycl::half) ||
-                 mask->ne[0] < K->ne[1] || mask->ne[1] < Q->ne[1])) {
+                 mask->ne[0] < n_kv || mask->ne[1] < Q->ne[1])) {
         return false;
     }
     if (sinks && (sinks->nb[0] != sizeof(float) || sinks->ne[0] < Q->ne[2])) {
@@ -182,7 +190,8 @@ struct fa_dpas_params {
     float *        parts;  // per-split partial results, nsplit > 1 only
     sycl::float2 * meta;   // per-split (max, sum), nsplit > 1 only
     float          scale;
-    const float *  sinks;  // per query head softmax sink logit, or null
+    const float *  sinks;   // per query head softmax sink logit, or null
+    const int32_t * kv_rows; // per-slice K/V row list, or null
     int            G;      // query heads per KV head
     int            nq;     // query tokens per work-group
     int            nqc;    // token chunks
@@ -293,6 +302,7 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int 
                 const char * Kh      = p.K + seq * p.nb13 + kvh * p.nb12;
                 const char * Vh      = p.V + seq * p.nb23 + kvh * p.nb22;
                 const sycl::half * mrow = p.mask ? (const sycl::half *) (p.mask + (seq % p.ne33) * p.nb33) : nullptr;
+                const int32_t *    rows = p.kv_rows ? p.kv_rows + (int64_t) seq * p.ne11 : nullptr;
 
                 // O^T: lane = query row, element m = head dim
                 fa_dpas_float8 o[NR16][XT];
@@ -307,13 +317,24 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int 
                 const int vb  = (DPS * w) / QK4_0;
                 const int vd0 = (DPS * w) % QK4_0;
 
-                // keys past k_end repeat key k_begin, their scores are -inf
+                auto kv_row = [&](int j) -> int {
+                    if (j >= k_end) {
+                        return rows ? 0 : k_begin;
+                    }
+                    if (!rows) {
+                        return j;
+                    }
+                    const int r = rows[j];
+                    return r >= 0 ? r : 0;
+                };
+
+                // keys past k_end repeat key k_begin (or row 0 for kv_rows), their scores are -inf
                 auto stage = [&](const char * base, int64_t nb, int t0) {
                     if constexpr (ST == 2) {
                         for (int e = tid; e < TK * RW; e += FA_DPAS_WG) {
                             const int key = e / RW;
                             const int q   = e - key * RW;
-                            const int j   = t0 + key < k_end ? t0 + key : k_begin;
+                            const int j   = kv_row(t0 + key);
                             sKV[key * SW + q] = ((const uint32_t *) (base + (int64_t) j * nb))[q];
                         }
                         return;
@@ -328,7 +349,7 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int 
                         if (e < NV) {
                             const int key = e / RV;
                             const int q   = e - key * RV;
-                            const int j   = t0 + key < k_end ? t0 + key : k_begin;
+                            const int j   = kv_row(t0 + key);
                             v[i] = ((const sycl::uint4 *) (base + (int64_t) j * nb))[q];
                         }
                     }
@@ -371,8 +392,11 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int 
                     for (int e = tid; e < TK * NL; e += FA_DPAS_WG) {
                         const int j = t0 + e / NL;
                         if (j < k_end) {
-                            char * pa = const_cast<char *>(base) + (int64_t) j * nb + (e % NL) * 64;
-                            sycl::ext::oneapi::experimental::prefetch(pa, sycl::ext::oneapi::experimental::properties{ sycl::ext::oneapi::experimental::prefetch_hint_L1 });
+                            const int jr = rows ? rows[j] : j;
+                            if (jr >= 0) {
+                                char * pa = const_cast<char *>(base) + (int64_t) jr * nb + (e % NL) * 64;
+                                sycl::ext::oneapi::experimental::prefetch(pa, sycl::ext::oneapi::experimental::properties{ sycl::ext::oneapi::experimental::prefetch_hint_L1 });
+                            }
                         }
                     }
                 };
@@ -390,8 +414,9 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int 
                         const int  kg = job % KG;
                         const int  ch = job / KG;
                         const int  j  = t0 + kg * 16 + lane;
-                        const bool jv = j < k_end;
-                        const char *     kb = Kh + (int64_t) (jv ? j : k_begin) * p.nb11;
+                        const int  jr = rows ? (j < k_end ? rows[j] : -1) : (j < k_end ? j : -1);
+                        const bool jv = jr >= 0;
+                        const char *     kb = Kh + (int64_t) (jv ? jr : (rows ? 0 : k_begin)) * p.nb11;
                         const int        kp = (ST || !ODD) ? 0 : (int) (((uintptr_t) kb >> 1) & 1); // row starts 2 bytes into a dword
                         const uint32_t * kr = (const uint32_t *) (kb - 2 * kp);
                         fa_dpas_float8 s[TC];
@@ -492,8 +517,9 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int 
 #pragma unroll 1
                     for (int kg = 0; kg < ((ALLPV || w < NPV) ? KG : 0); ++kg) {
                         const int  j  = t0 + kg * 16 + lane;
-                        const bool jv = j < k_end;
-                        const char *     vbp = Vh + (int64_t) (jv ? j : k_begin) * p.nb21;
+                        const int  jr = rows ? (j < k_end ? rows[j] : -1) : (j < k_end ? j : -1);
+                        const bool jv = jr >= 0;
+                        const char *     vbp = Vh + (int64_t) (jv ? jr : (rows ? 0 : k_begin)) * p.nb21;
                         const int        vp  = (ST || !ODD) ? 0 : (int) (((uintptr_t) vbp >> 1) & 1);
                         const uint32_t * vr  = (const uint32_t *) (vbp - 2 * vp);
                         uint32_t wv[NQ + 1];
@@ -568,23 +594,25 @@ template <int D, int NR16, int KG, int TC, int ST, bool Q8>
 static void fattn_dpas_case(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     constexpr int TK = 16 * KG;
 
-    const ggml_tensor * Q    = dst->src[0];
-    const ggml_tensor * K    = dst->src[1];
-    const ggml_tensor * V    = dst->src[2];
-    const ggml_tensor * mask = dst->src[3];
+    const ggml_tensor * Q       = dst->src[0];
+    const ggml_tensor * K       = dst->src[1];
+    const ggml_tensor * V       = dst->src[2];
+    const ggml_tensor * mask    = dst->src[3];
+    const ggml_tensor * kv_rows = dst->src[5];
 
     const int ne01 = Q->ne[1];
-    const int ne11 = K->ne[1];
+    const int ne11 = kv_rows ? kv_rows->ne[0] : K->ne[1];
     const int nkvh = K->ne[2];
     const int ne03 = Q->ne[3];
 
     fa_dpas_params p;
-    p.Q    = (const char *) Q->data;
-    p.K    = (const char *) K->data;
-    p.V    = (const char *) V->data;
-    p.mask = mask ? (const char *) mask->data : nullptr;
-    p.sinks = dst->src[4] ? (const float *) dst->src[4]->data : nullptr;
-    p.dst  = (float *) dst->data;
+    p.Q       = (const char *) Q->data;
+    p.K       = (const char *) K->data;
+    p.V       = (const char *) V->data;
+    p.mask    = mask ? (const char *) mask->data : nullptr;
+    p.sinks   = dst->src[4] ? (const float *) dst->src[4]->data : nullptr;
+    p.kv_rows = kv_rows ? (const int32_t *) kv_rows->data : nullptr;
+    p.dst     = (float *) dst->data;
     memcpy(&p.scale, (const float *) dst->op_params + 0, sizeof(float));
     p.G    = Q->ne[2] / K->ne[2];
     p.nq   = std::max(1, std::min(ne01, 16 * NR16 / p.G));
@@ -598,10 +626,10 @@ static void fattn_dpas_case(ggml_backend_sycl_context & ctx, ggml_tensor * dst) 
     p.nb03 = Q->nb[3];
     p.nb11 = K->nb[1];
     p.nb12 = K->nb[2];
-    p.nb13 = K->nb[3];
+    p.nb13 = kv_rows ? 0 : K->nb[3];
     p.nb21 = V->nb[1];
     p.nb22 = V->nb[2];
-    p.nb23 = V->nb[3];
+    p.nb23 = kv_rows ? 0 : V->nb[3];
     p.nb31 = mask ? mask->nb[1] : 0;
     p.nb33 = mask ? mask->nb[3] : 0;
 

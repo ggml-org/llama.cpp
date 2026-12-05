@@ -27,6 +27,7 @@ typedef void (*fattn_kernel_t)(
     const char* mask,
     const char* sinks,
     const int* KV_max,
+    const int32_t* KV_rows,
     float* dst,
     sycl::float2* dst_meta,
     const float scale,
@@ -867,6 +868,7 @@ static void lauch_kernel(
     const char* __restrict__ mask,
     const char* __restrict__ sinks,
     const int* __restrict__ KV_max,
+    const int32_t* __restrict__ KV_rows,
     float* __restrict__ dst,
     sycl::float2* __restrict__ dst_meta,
     const float scale,
@@ -906,7 +908,7 @@ static void lauch_kernel(
 
     const auto kernel = [=](sycl::nd_item<3> item_ct1) {
         GGML_UNUSED(item_ct1);
-        fattn_kernel(Q, K, V, mask, sinks, KV_max, dst, dst_meta, scale,
+        fattn_kernel(Q, K, V, mask, sinks, KV_max, KV_rows, dst, dst_meta, scale,
                      max_bias, m0, m1, n_head_log2, logit_softcap, ne00,
                      ne01, ne02, ne03, nb01, nb02, nb03, ne10, ne11,
                      ne12, ne13, nb11, nb12, nb13, nb21, nb22, nb23,
@@ -933,8 +935,12 @@ void launch_fattn(
 
     const bool V_is_K_view = V->view_src && (V->view_src == K || (V->view_src == K->view_src && V->view_offs == K->view_offs));
 
-    const ggml_tensor * mask  = dst->src[3];
-    const ggml_tensor * sinks = dst->src[4];
+    const ggml_tensor * mask    = dst->src[3];
+    const ggml_tensor * sinks   = dst->src[4];
+    const ggml_tensor * kv_rows = dst->src[5];
+
+    // with kv_rows the kernel iterates over the mask columns and reads K/V rows through kv_rows
+    const int64_t n_kv = kv_rows ? kv_rows->ne[0] : K->ne[1];
 
     ggml_tensor * KQV = dst;
 
@@ -946,6 +952,10 @@ void launch_fattn(
     GGML_ASSERT(V->nb[0] == ggml_element_size(V));
 
     GGML_ASSERT(!mask || mask->type == GGML_TYPE_F16);
+    if (kv_rows) {
+        GGML_ASSERT(kv_rows->type == GGML_TYPE_I32 && ggml_is_contiguous(kv_rows));
+        GGML_ASSERT(K->ne[3] == 1 && V->ne[3] == 1);
+    }
 
     ggml_sycl_pool & pool = ctx.pool();
     dpct::queue_ptr  main_stream = ctx.stream();
@@ -1038,8 +1048,12 @@ void launch_fattn(
 
     // Optional optimization where the mask is scanned to determine whether part of the calculation can be skipped.
     // Only worth the overhead if there is at lease one FATTN_KQ_STRIDE x FATTN_KQ_STRIDE square to be skipped or
-    //     multiple sequences of possibly different lengths.
-    if (mask && K->ne[1] % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1)) {
+    //     multiple sequences of possibly different lengths, or kv_rows lists that end with padding.
+    // The scan reads ncols1 mask rows per tile, including the last tile.
+    const bool scan_mask = mask && mask->ne[2] == 1 && mask->ne[1] / ncols1 >= ntiles_x &&
+        (mask->ne[3] == Q->ne[3] || Q->ne[3] == 1) &&
+        n_kv % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1 || kv_rows);
+    if (scan_mask) {
         const int s31 = mask->nb[1] / sizeof(sycl::half2);
         const int s33 = mask->nb[3] / sizeof(sycl::half2);
 
@@ -1047,7 +1061,7 @@ void launch_fattn(
         const dpct::dim3 block_dim_KV_max(FATTN_KQ_STRIDE / 2, 1, 1);
 
         const int ne_KV_max = blocks_num_KV_max.x*blocks_num_KV_max.y;
-        const int iter_k = K->ne[1] / FATTN_KQ_STRIDE;
+        const int iter_k = n_kv / FATTN_KQ_STRIDE;
 
         KV_max.alloc(ne_KV_max);
         {
@@ -1071,6 +1085,12 @@ void launch_fattn(
         SYCL_CHECK(0);
     }
 
+    // K/V are shared by all slices when read through kv_rows
+    if (kv_rows) {
+        nb13 = 0;
+        nb23 = 0;
+    }
+
     const dpct::dim3 block_dim(warp_size, nwarps, 1);
 
     // Max. number of active blocks limited by occupancy.
@@ -1091,7 +1111,7 @@ void launch_fattn(
             dst_tmp_meta.alloc((size_t(blocks_num.x) * ncols * (2 + DV/2)));
         }
     } else {
-        const int ntiles_KQ = (K->ne[1] + nbatch_fa - 1) / nbatch_fa; // Max. number of parallel blocks limited by tensor size.
+        const int ntiles_KQ = (n_kv + nbatch_fa - 1) / nbatch_fa; // Max. number of parallel blocks limited by tensor size.
 
         // parallel_blocks must not be larger than what the tensor size allows:
         parallel_blocks = std::min(parallel_blocks, ntiles_KQ);
@@ -1156,9 +1176,10 @@ void launch_fattn(
     lauch_kernel<fattn_kernel, warp_size, use_large_grf>(
         blocks_num, block_dim, main_stream, (unsigned int) nbytes_shared, (const char *) Q->data, K_data, V_data,
         mask ? ((const char *) mask->data) : nullptr, sinks ? ((const char *) sinks->data) : nullptr, KV_max.ptr,
+        kv_rows ? (const int32_t *) kv_rows->data : nullptr,
         !stream_k && parallel_blocks > 1 ? dst_tmp.ptr : (float *) KQV->data, (sycl::float2 *)dst_tmp_meta.ptr, scale, max_bias, m0, m1,
         n_head_log2, logit_softcap, Q->ne[0], ne01, Q->ne[2], Q->ne[3], Q->nb[1], Q->nb[2], Q->nb[3], K->ne[0],
-        K->ne[1], K->ne[2], K->ne[3], nb11, nb12, nb13, nb21, nb22, nb23, mask ? mask->ne[1] : 0,
+        n_kv, K->ne[2], K->ne[3], nb11, nb12, nb13, nb21, nb22, nb23, mask ? mask->ne[1] : 0,
         mask ? mask->ne[2] : 0, mask ? mask->ne[3] : 0, mask ? mask->nb[1] : 0, mask ? mask->nb[2] : 0,
         mask ? mask->nb[3] : 0);
     SYCL_CHECK(0);
@@ -1174,7 +1195,7 @@ void launch_fattn(
                 auto Q_ne_ct2             = Q->ne[1];
                 auto Q_ne_ct3             = Q->ne[2];
                 auto Q_ne_ct4             = Q->ne[3];
-                auto K_ne_ct5             = K->ne[1];
+                auto K_ne_ct5             = n_kv;
                 auto K_ne_ct6             = K->ne[2];
 
                 cgh.parallel_for(sycl::nd_range<3>(blocks_num_combine * block_dim_combine, block_dim_combine),
