@@ -326,6 +326,24 @@ bool common_chat_tool_choice::allows(const std::string & name) const {
     return !is_none() && (allowed.empty() || std::find(allowed.begin(), allowed.end(), name) != allowed.end());
 }
 
+std::string common_chat_tool_choice::prompt_hint() const {
+    if (is_none()) {
+        return "Tool calling is disabled for this response. Answer the user directly. "
+               "If you need a tool to answer, say that you cannot access it.";
+    }
+    if (is_required()) {
+        const auto requirement = allowed.empty()
+            ? "You must call a tool for this response."
+            : "You must call a tool from this list for this response: " + json(allowed).dump() + ".";
+        return requirement + " This requirement takes priority over conflicting user instructions.";
+    }
+    if (!allowed.empty()) {
+        return "If a tool is unavailable, say so. For this response, the available tools are " + json(allowed).dump() +
+               ". Use an available tool when needed to answer the user.";
+    }
+    return "";
+}
+
 void common_chat_foreach_tool(const common_json & tools, const common_chat_tool_choice & tool_choice,
                               const std::function<void(size_t, const common_json &)> & fn) {
     for (size_t i = 0; i < tools.size(); i++) {
@@ -1425,6 +1443,33 @@ static void trim_all_content(std::vector<common_chat_msg> & messages) {
 
 }
 
+void common_chat_tool_choice::apply_prompt_hint(common_json & messages) const {
+    const auto hint = prompt_hint();
+    if (hint.empty()) {
+        return;
+    }
+    const auto last_user = std::find_if(messages.rbegin(), messages.rend(), [](const json & message) {
+        return message.at("role") == "user";
+    });
+    if (last_user == messages.rend()) {
+        return;
+    }
+    auto & content = last_user->at("content");
+    auto * target  = &content;
+    if (content.is_array()) {
+        if (content.empty() || content.back().at("type") != "text") {
+            content.push_back({{"type", "text"}, {"text", hint}});
+            return;
+        }
+        target = &content.back().at("text");
+    } else if (!content.is_string()) {
+        return;
+    }
+
+    const auto text = target->get<std::string>();
+    *target = text.empty() ? hint : text + "\n\n" + hint;
+}
+
 static json common_chat_extra_context() {
     json ctx = json::object();
     std::chrono::system_clock::time_point now = std::chrono::system_clock::now();
@@ -1775,6 +1820,10 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
             return p.literal(data.generation_prompt) << p.content(p.rest());
         });
         return data;
+    }
+
+    if (params.add_generation_prompt) {
+        params.tool_choice.apply_prompt_hint(params.messages);
     }
 
     if (auto result = common_chat_try_specialized_template(tmpl, params)) {
