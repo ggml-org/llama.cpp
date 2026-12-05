@@ -1925,12 +1925,15 @@ static bool probe_tensors(llama_context * ctx, const common_params & params, int
     const auto & mstats = g_collector.get_mstats();
     const int32_t n_layer = llama_model_n_layer(model);
     const bool has_nextn = llama_model_n_layer_nextn(model) > 0;
+    constexpr size_t slice = 64ull * 1024 * 1024;
 
     std::vector<uint8_t> src;
     std::vector<uint8_t> quantized;
     std::vector<uint8_t> degraded;
-    std::vector<float>   f32;
-    std::vector<float>   weights;
+    std::vector<uint8_t> cached;
+    std::vector<float> f32;
+    std::vector<float> weights;
+    std::vector<std::pair<int64_t, int64_t>> jobs;
 
     for (const auto & path : paths) {
         ggml_context * ctx_meta = nullptr;
@@ -1980,25 +1983,7 @@ static bool probe_tensors(llama_context * ctx, const common_params & params, int
                 }
             }
 
-            src.resize(nbytes);
-            fin.seekg(gguf_get_data_offset(gguf.get()) + gguf_get_tensor_offset(gguf.get(), ti));
-            if (!fin.read((char *) src.data(), nbytes)) {
-                LOG_ERR("%s: failed to read %s from %s\n", __func__, name.c_str(), path.c_str());
-                return false;
-            }
-
             const int64_t n_per_row = mt->ne[0];
-            const int64_t n_elements = ggml_nelements(mt);
-            f32.resize(n_elements);
-            if (src_type == GGML_TYPE_F32) {
-                memcpy(f32.data(), src.data(), nbytes);
-            } else if (src_type == GGML_TYPE_F16) {
-                ggml_fp16_to_fp32_row((const ggml_fp16_t *) src.data(), f32.data(), n_elements);
-            } else {
-                ggml_bf16_to_fp32_row((const ggml_bf16_t *) src.data(), f32.data(), n_elements);
-            }
-
-            // the weights llama-quantize reads from the saved imatrix: sum over count per expert, 1 for an expert with no count
             const float * imatrix = nullptr;
             const auto it = mstats.find(name);
             if (it != mstats.end() && !it->second.counts.empty() && !it->second.values.empty()) {
@@ -2023,37 +2008,96 @@ static bool probe_tensors(llama_context * ctx, const common_params & params, int
                 }
             }
 
-            // rows in parallel, each expert with its own imatrix slice
+            // go through slices of whole rows so that the buffer holds one slice and not the whole tensor
             const int64_t rows_per_expert = mt->ne[1];
-            const int64_t n_expert = mt->ne[2];
-            const int64_t rows_per_job = 64;
-            const int64_t jobs_per_expert = (rows_per_expert + rows_per_job - 1) / rows_per_job;
-            quantized.resize(ggml_row_size(type, n_per_row) * ggml_nrows(mt));
-            parallel_for((int) (n_expert*jobs_per_expert), workers, [&](int job) {
-                const int64_t ex = job / jobs_per_expert;
-                const int64_t r0 = (job % jobs_per_expert) * rows_per_job;
-                const int64_t nr = std::min(rows_per_job, rows_per_expert - r0);
-                ggml_quantize_chunk(type, f32.data(), quantized.data(), (ex*rows_per_expert + r0)*n_per_row, nr, n_per_row, imatrix ? imatrix + ex*n_per_row : nullptr);
-            });
+            const int64_t n_rows = ggml_nrows(mt);
+            const size_t row_bytes = ggml_row_size(src_type, n_per_row);
+            const size_t data_offset = gguf_get_data_offset(gguf.get()) + gguf_get_tensor_offset(gguf.get(), ti);
+            constexpr int64_t rows_per_job = 64;
+            const int64_t rows_per_slice = std::max<int64_t>(1, int64_t(slice / (sizeof(float)*n_per_row)) / rows_per_job) * rows_per_job;
+
+            bool staged = false;
+            for (const ggml_tensor * c : copies) { staged = staged || !ggml_backend_buffer_is_host(c->buffer); }
+            if (staged) { cached.resize(nbytes); }
+
+            auto read_rows = [&](int64_t row0, int64_t nr) {
+                src.resize(nr*row_bytes);
+                fin.seekg(data_offset + row0*row_bytes);
+                if (!fin.read((char *) src.data(), src.size())) {
+                    LOG_ERR("%s: failed to read %s from %s\n", __func__, name.c_str(), path.c_str());
+                    return false;
+                }
+                return true;
+            };
+            auto write_rows = [&](const uint8_t * data, int64_t row0, int64_t nr) {
+                for (ggml_tensor * c : copies) {
+                    if (ggml_backend_buffer_is_host(c->buffer)) { ggml_backend_tensor_set(c, data, row0*row_bytes, nr*row_bytes); }
+                }
+                if (staged) { memcpy(cached.data() + row0*row_bytes, data, nr*row_bytes); }
+            };
+            auto write_staged = [&]() {
+                for (ggml_tensor * c : copies) {
+                    if (!ggml_backend_buffer_is_host(c->buffer)) { ggml_backend_tensor_set(c, cached.data(), 0, nbytes); }
+                }
+            };
 
             uint64_t hash = 0xcbf29ce484222325ull; // FNV-1a
-            for (const uint8_t b : quantized) { hash = (hash ^ b) * 0x100000001b3ull; }
-            LOG_DBG("%s: %s %s bytes fnv1a64 %016" PRIx64 ", %zu copies\n", __func__, name.c_str(), ggml_type_name(type), hash, copies.size());
+            for (int64_t row0 = 0; row0 < n_rows; row0 += rows_per_slice) {
+                const int64_t nr = std::min(rows_per_slice, n_rows - row0);
+                const int64_t ne = nr*n_per_row;
+                if (!read_rows(row0, nr)) { return false; }
 
-            ggml_get_type_traits(type)->to_float(quantized.data(), f32.data(), n_elements);
-            degraded.resize(nbytes);
-            if (src_type == GGML_TYPE_F32) {
-                memcpy(degraded.data(), f32.data(), nbytes);
-            } else if (src_type == GGML_TYPE_F16) {
-                ggml_fp32_to_fp16_row(f32.data(), (ggml_fp16_t *) degraded.data(), n_elements);
-            } else {
-                ggml_fp32_to_bf16_row(f32.data(), (ggml_bf16_t *) degraded.data(), n_elements);
+                f32.resize(ne);
+                if (src_type == GGML_TYPE_F32) {
+                    memcpy(f32.data(), src.data(), src.size());
+                } else if (src_type == GGML_TYPE_F16) {
+                    ggml_fp16_to_fp32_row((const ggml_fp16_t *) src.data(), f32.data(), ne);
+                } else {
+                    ggml_bf16_to_fp32_row((const ggml_bf16_t *) src.data(), f32.data(), ne);
+                }
+
+                jobs.clear();
+                for (int64_t r = row0; r < row0 + nr; r = jobs.back().second) {
+                    jobs.emplace_back(r, std::min({ row0 + nr, r + rows_per_job, (r / rows_per_expert + 1) * rows_per_expert }));
+                }
+
+                quantized.resize(ggml_row_size(type, n_per_row)*nr);
+                parallel_for((int) jobs.size(), workers, [&](int job) {
+                    const int64_t r0 = jobs[job].first;
+                    const int64_t r1 = jobs[job].second;
+                    const float * imat = imatrix ? imatrix + (r0/rows_per_expert)*n_per_row : nullptr;
+                    ggml_quantize_chunk(type, f32.data(), quantized.data(), (r0 - row0)*n_per_row, r1 - r0, n_per_row, imat);
+                });
+
+                for (const uint8_t b : quantized) { hash = (hash ^ b) * 0x100000001b3ull; }
+
+                ggml_get_type_traits(type)->to_float(quantized.data(), f32.data(), ne);
+                degraded.resize(src.size());
+                if (src_type == GGML_TYPE_F32) {
+                    memcpy(degraded.data(), f32.data(), degraded.size());
+                } else if (src_type == GGML_TYPE_F16) {
+                    ggml_fp32_to_fp16_row(f32.data(), (ggml_fp16_t *) degraded.data(), ne);
+                } else {
+                    ggml_fp32_to_bf16_row(f32.data(), (ggml_bf16_t *) degraded.data(), ne);
+                }
+
+                write_rows(degraded.data(), row0, nr);
             }
 
-            for (ggml_tensor * c : copies) { ggml_backend_tensor_set(c, degraded.data(), 0, nbytes); }
+            if (staged) { write_staged(); }
+            LOG_DBG("%s: %s %s bytes fnv1a64 %016" PRIx64 ", %zu copies\n", __func__, name.c_str(), ggml_type_name(type), hash, copies.size());
+
             std::pair<double, double> kl_div;
             const bool ok = score(kl_div);
-            for (ggml_tensor * c : copies) { ggml_backend_tensor_set(c, src.data(), 0, nbytes); }
+
+            // restore from the file
+            for (int64_t row0 = 0; row0 < n_rows; row0 += rows_per_slice) {
+                const int64_t nr = std::min(rows_per_slice, n_rows - row0);
+                if (!read_rows(row0, nr)) { return false; }
+                write_rows(src.data(), row0, nr);
+            }
+
+            if (staged) { write_staged(); }
             if (!ok) { return false; }
 
             result.rows.push_back({ name, ggml_type_name(type), kl_div.first, kl_div.second, (uint32_t) kld.size() });
