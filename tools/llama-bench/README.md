@@ -56,6 +56,7 @@ test parameters:
   -ub, --ubatch-size <n>                    (default: 512)
   -ctk, --cache-type-k <t>                  (default: f16)
   -ctv, --cache-type-v <t>                  (default: f16)
+  -cts, --cache-type-s <f32|f16>            (default: f32)
   -t, --threads <n>                         (default: system dependent)
   -C, --cpu-mask <hex,hex>                  (default: 0x0)
   --cpu-strict <0|1>                        (default: 0)
@@ -335,6 +336,8 @@ $ ./llama-bench -o jsonl
 ### SQL
 
 SQL output is suitable for importing into a SQLite database. The output can be piped into the `sqlite3` command line tool to add the results to a database.
+
+To append results to a database created before `--cache-type-s` was added, run `ALTER TABLE llama_bench ADD COLUMN type_s TEXT DEFAULT 'f32';` once.
 
 ```sh
 $ ./llama-bench -o sql

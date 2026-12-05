@@ -4531,13 +4531,22 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                    (op->src[1]->type == GGML_TYPE_F32 || op->src[1]->type == GGML_TYPE_F16) &&
                    (op->type         == GGML_TYPE_F32 || op->type         == GGML_TYPE_F16);
         case GGML_OP_SSM_SCAN: {
-            // every input except ids is read as F32
-            for (int i = 0; i < 6; ++i) {
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+            if (op->src[0]->type != GGML_TYPE_F32) {
+                return false;
+            }
+#endif
+            // x, dt, A, B and C are read as F32
+            for (int i = 1; i < 6; ++i) {
                 if (op->src[i]->type != GGML_TYPE_F32) {
                     return false;
                 }
             }
             const int32_t K = ggml_get_op_params_i32(op, 0);
+
+            if ((op->src[0]->type != GGML_TYPE_F32 && op->src[0]->type != GGML_TYPE_F16) || op->type != GGML_TYPE_F32) {
+                return false;
+            }
 
             if (op->src[3]->ne[0] == 1) {
                 // Mamba2
@@ -4551,7 +4560,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
 
                 // Mamba
                 // (kernel only supports d_state == 16, d_head == 1, n_head % 128 == 0, n_group == 1)
-                return op->src[0]->ne[0] == 16 && op->src[0]->ne[1] == 1 && op->src[0]->ne[2] % 128 == 0 && op->src[4]->ne[1] == 1;
+                return op->src[0]->type == GGML_TYPE_F32 && op->src[0]->ne[0] == 16 && op->src[0]->ne[1] == 1 && op->src[0]->ne[2] % 128 == 0 && op->src[4]->ne[1] == 1;
             }
         }
         case GGML_OP_SSM_CONV: {

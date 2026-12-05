@@ -86,6 +86,13 @@ llama_memory_recurrent::llama_memory_recurrent(
             continue;
         }
 
+        const auto & layer = model.layers[i];
+        if (type_s != GGML_TYPE_F32 &&
+                (hparams.ssm_n_group == 0 || !layer.ssm_in || !layer.ssm_d || !layer.ssm_a ||
+                 layer.ssm_a->ne[0] != 1 || layer.ssm_a->ne[1] != hparams.ssm_dt_rank)) {
+            throw std::runtime_error("FP16 SSM cache requires Mamba-2 recurrent layers");
+        }
+
         const char * dev_name = "CPU";
 
         ggml_backend_buffer_type_t buft = ggml_backend_cpu_buffer_type();
