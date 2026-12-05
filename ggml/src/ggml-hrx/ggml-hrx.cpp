@@ -503,8 +503,17 @@ static ggml_backend_buffer_t buffer_alloc(ggml_backend_buffer_type_t buft, size_
         return nullptr;
     }
     hrx_buffer_t allocation = nullptr;
+    // A 256-byte tail the tensors never own. hrx-system 5fbb30ba84 allocates exactly, so a binding that ends on a page
+    // boundary is followed by an unmapped page, and a kernel load that reaches even one byte past the binding faults the
+    // GPU (a page fault -> MES REMOVE_QUEUE timeout -> MODE2 reset; on 2026-12-04 a second one hung strixhalo). The old
+    // ROCr allocator sub-allocated with slack, which hid such reads. dense.iq4_nl.f32_f32_decode_wave64.1.1024.640 is
+    // the case that faulted: its input (4096 B) and weight (368640 B) are both exact page multiples, and a CPU replay of
+    // the kernel's index arithmetic reaches exactly the last byte of each and no further, so the faulting read is not in
+    // the source's arithmetic - a load the compiler widens at the tail is the remaining candidate, and the pad makes any
+    // such read land in this allocation. ggml still sees |size|; pool accounting charges |size| as before.
+    static constexpr size_t kTailPadBytes = 256;
     if (size > 0 && !HRX_CHECK(hrx_allocator_allocate_buffer(hrx_device_allocator(type_context->device->device), params,
-                                                             size, &allocation))) {
+                                                             size + kTailPadBytes, &allocation))) {
         ggml::hrx::onebit::pool_release(size);
         // The allocator refused what the budget admitted: that is the only information this process gets about what the pool can
         // actually serve (ROCr has no "available" query - engine #1502), so shrink the budget and say so. The request still fails
