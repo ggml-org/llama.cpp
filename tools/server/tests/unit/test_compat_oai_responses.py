@@ -16,16 +16,22 @@ def test_responses_with_openai_library():
     res = client.responses.create(
         model="gpt-4.1",
         input=[
-            {"role": "system", "content": "Book"},
-            {"role": "user", "content": "What is the best book"},
+            {"role": "system", "content": "You are a terse chatbot"},
+            {"role": "user", "content": 'Respond with the word "okay" and nothing else.'},
         ],
         max_output_tokens=8,
         temperature=0.8,
+        # Use the same deterministic short output as the streaming happy path.
+        extra_body={"extra_params": {"grammar": 'root ::= "okay"'}},
     )
     assert res.id.startswith("resp_")
     assert res.output[0].id is not None
     assert res.output[0].id.startswith("msg_")
-    assert match_regex("(Suddenly)+", res.output_text)
+    # A short response must finish normally, not merely return some text at the cap.
+    assert res.status == "completed"
+    assert res.incomplete_details is None
+    assert 0 < res.usage.output_tokens < 8
+    assert res.output_text == "okay"
 
 def test_responses_stream_with_openai_library():
     global server
@@ -34,17 +40,20 @@ def test_responses_stream_with_openai_library():
     stream = client.responses.create(
         model="gpt-4.1",
         input=[
-            {"role": "system", "content": "Book"},
-            {"role": "user", "content": "What is the best book"},
+            {"role": "system", "content": "You are a terse chatbot"},
+            {"role": "user", "content": 'Respond with the word "okay" and nothing else.'},
         ],
         max_output_tokens=8,
         temperature=0.8,
         stream=True,
+        # Guarantee EOS before the cap; the tiny stories model does not follow instructions reliably.
+        extra_body={"extra_params": {"grammar": 'root ::= "okay"'}},
     )
 
     gathered_text = ''
     resp_id = ''
     msg_id = ''
+    terminal = []
     for r in stream:
         if r.type == "response.created":
             assert r.response.id.startswith("resp_")
@@ -65,12 +74,112 @@ def test_responses_stream_with_openai_library():
 
         if r.type == "response.output_text.delta":
             gathered_text += r.delta
+        if r.type in {"response.completed", "response.incomplete", "response.failed"}:
+            terminal.append(r.type)
         if r.type == "response.completed":
-            assert r.response.id.startswith("resp_")
-            assert r.response.output[0].id is not None
-            assert r.response.output[0].id.startswith("msg_")
+            assert resp_id and r.response.id == resp_id
+            assert msg_id and r.response.output[0].id == msg_id
             assert gathered_text == r.response.output_text
-            assert match_regex("(Suddenly)+", r.response.output_text)
+            assert r.response.output_text == "okay"
+            # Verify EOS won over the same eight-token cap used by the cutoff test.
+            assert 0 < r.response.usage.output_tokens < 8
+            assert r.response.status == "completed"
+            assert r.response.incomplete_details is None
+
+    assert terminal == ["response.completed"]
+    assert r.type == terminal[0]
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["json", "sse"])
+def test_responses_max_output_tokens(stream):
+    global server
+    server.start()
+
+    data = {
+        "input": "Book",
+        "max_output_tokens": 8,
+        # Require more text than the token budget allows.
+        "extra_params": {"grammar": 'root ::= "Suddenly"{64}'},
+    }
+    if stream:
+        response = get_incomplete_response_from_stream(data)
+    else:
+        res = server.make_request("POST", "/v1/responses", data=data)
+        assert res.status_code == 200
+        response = res.body
+    assert response["status"] == "incomplete"
+    assert response["usage"]["output_tokens"] == 8
+    assert response["incomplete_details"] == {"reason": "max_output_tokens"}
+
+
+# These additional incomplete reasons are llama.cpp Responses extensions.
+def test_responses_llama_context_limit():
+    global server
+    server.n_ctx = 256
+    server.n_slots = 1
+    server.enable_ctx_shift = False
+    server.start()
+
+    assert_llama_incomplete({
+        "input": "Book",
+        "max_output_tokens": 1024,
+        # The context fills before the grammar can end or the output budget runs out.
+        "extra_params": {"grammar": 'root ::= "Suddenly"{512}'},
+    }, "context_limit")
+
+
+def test_responses_llama_indentation_limit():
+    global server
+    server.start()
+
+    assert_llama_incomplete({
+        "input": "Book",
+        "max_output_tokens": 64,
+        # The second line starts without the required two spaces.
+        "extra_params": {"grammar": r'root ::= "Hello\nSuddenly\nSure"', "n_indent": 2},
+    }, "indentation_limit")
+
+
+def test_responses_llama_time_limit():
+    global server
+    server.n_ctx = 1024
+    server.n_slots = 1
+    server.n_threads = 1
+    server.start()
+
+    assert_llama_incomplete({
+        "input": "Book",
+        "max_output_tokens": 1024,
+        # Repeated newlines give the server a chance to stop after the deadline.
+        "extra_params": {"grammar": r'root ::= "Suddenly\n"{1024}', "t_max_predict_ms": 1},
+    }, "time_limit")
+
+
+def assert_llama_incomplete(data, reason):
+    res = server.make_request("POST", "/v1/responses", data=data)
+    # A cutoff returns partial output, not an HTTP error.
+    assert res.status_code == 200
+    for response in (res.body, get_incomplete_response_from_stream(data)):
+        # Rule out an exhausted output budget or a rejection before sampling.
+        assert 0 < response["usage"]["output_tokens"] < data["max_output_tokens"]
+        # Both transports must distinguish this cutoff from normal completion.
+        assert response["status"] == "incomplete"
+        # Both transports must report the exact llama.cpp reason.
+        assert response["incomplete_details"] == {"reason": reason}
+
+
+def get_incomplete_response_from_stream(data):
+    events = list(server.make_stream_request("POST", "/v1/responses", data={**data, "stream": True}))
+    terminal = [event["type"] for event in events if event["type"] in {
+        "response.completed", "response.incomplete", "response.failed",
+    }]
+    # Require exactly one terminal event, at the end of the stream.
+    assert terminal == ["response.incomplete"]
+    assert events[-1]["type"] == "response.incomplete"
+    response = events[-1]["response"]
+    # The terminal event and its embedded response must agree.
+    assert response["status"] == "incomplete"
+    return response
 
 
 def test_responses_stream_with_llama_telemetry():
@@ -82,7 +191,7 @@ def test_responses_stream_with_llama_telemetry():
 
     saw_progress = False
     saw_delta_timings = False
-    completed = None
+    incomplete = None
 
     res = server.make_stream_request("POST", "/responses", data={
         "input": "This is a test" * 10,
@@ -104,11 +213,11 @@ def test_responses_stream_with_llama_telemetry():
             assert "predicted_per_second" in data["timings"]
             if data["type"] == "response.output_text.delta":
                 saw_delta_timings = True
-        if data["type"] == "response.completed":
-            completed = data
+        if data["type"] == "response.incomplete":
+            incomplete = data
 
     assert saw_progress
     assert saw_delta_timings
-    assert completed is not None
-    assert "usage" in completed["response"]
-    assert "timings" in completed
+    assert incomplete is not None
+    assert "usage" in incomplete["response"]
+    assert "timings" in incomplete

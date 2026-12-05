@@ -6,6 +6,7 @@
 #include "../tools/server/server-queue.h"
 #include "../tools/server/server-schema.h"
 #include "../tools/server/server-slot-sched.h"
+#include "../tools/server/server-task.h"
 
 #include <algorithm>
 #include <cmath>
@@ -1086,6 +1087,48 @@ static void test_pcm_f32_to_s16(testing & t) {
     t.assert_true ("empty",          pcm_f32_to_s16(nullptr, 0).empty());
 }
 
+static void test_responses_tool_output_items(testing & t) {
+    server_task_result_cmpl_final result{};
+    result.oaicompat_msg.role              = "assistant";
+    result.oaicompat_msg.reasoning_content = "Choose the tools.";
+    result.oaicompat_msg.content           = "Checking.";
+    result.oaicompat_msg.tool_calls = {
+        {"weather", "{\"city\":\"Paris\"}", "weather_id"},
+        {"clock",   "{}",                   "clock_id"},
+    };
+    result.stop = STOP_TYPE_EOS;
+
+    const json events = result.to_json_oaicompat_resp_stream();
+    const json & terminal = events.at(events.size() - 1);
+    // Output items must be delivered before the successful terminal event.
+    t.assert_true("response ends last", terminal.at("event") == "response.completed");
+    const json & output = terminal.at("data").at("response").at("output");
+
+    size_t count = 0;
+    for (const auto & event : events) {
+        if (event.at("event") != "response.output_item.done") {
+            continue;
+        }
+        const json & data = event.at("data");
+        const json & item = data.at("item");
+        if (item.at("type") != "function_call") {
+            continue;
+        }
+        const auto & call = result.oaicompat_msg.tool_calls.at(count);
+        const size_t index = 2 + count; // Reasoning and text already occupy two output slots.
+        // The index is in the whole response, not just the list of tool calls.
+        t.assert_equal("index", index, data.at("output_index").get<size_t>());
+        // Associate each call with its own item and argument payload, in call order.
+        t.assert_true("item id", item.at("id") == "fc_" + call.id);
+        t.assert_true("arguments", item.at("arguments") == call.arguments);
+        // The event and terminal response must describe the same item at that index.
+        t.assert_true("same final item", item == output.at(index));
+        ++count;
+    }
+    // A successful response must not silently drop or duplicate a tool item.
+    t.assert_equal("one done event per tool call", result.oaicompat_msg.tool_calls.size(), count);
+}
+
 int main(int argc, char ** argv) {
     testing t;
 
@@ -1098,26 +1141,27 @@ int main(int argc, char ** argv) {
         t.set_filter(argv[1]);
     }
 
-    t.test("server_tokens", test_server_tokens);
-    t.test("utf8",          test_utf8);
-    t.test("sse",           test_sse);
-    t.test("json_helpers",  test_json_helpers);
-    t.test("lora_helpers",  test_lora_helpers);
-    t.test("server_prompt_reuse", test_server_prompt_reuse);
-    t.test("server_pipe",   test_server_pipe);
-    t.test("server_response_terminate", test_server_response_terminate);
-    t.test("decision_escape", test_decision_escape);
-    t.test("rerank_template", test_rerank_template);
-    t.test("decision_class_scores", test_decision_class_scores);
+    t.test("server_tokens",               test_server_tokens);
+    t.test("utf8",                        test_utf8);
+    t.test("sse",                         test_sse);
+    t.test("json_helpers",                test_json_helpers);
+    t.test("lora_helpers",                test_lora_helpers);
+    t.test("server_prompt_reuse",         test_server_prompt_reuse);
+    t.test("server_pipe",                 test_server_pipe);
+    t.test("server_response_terminate",   test_server_response_terminate);
+    t.test("decision_escape",             test_decision_escape);
+    t.test("rerank_template",             test_rerank_template);
+    t.test("decision_class_scores",       test_decision_class_scores);
     t.test("decision_ocr_jev_validation", test_decision_ocr_jev_validation);
-    t.test("decision_media_fields", test_decision_media_fields);
-    t.test("decision_depth",  test_decision_depth);
-    t.test("decision_media_order", test_decision_media_order);
-    t.test("glob_match",      test_glob_match);
-    t.test("dry_sequence_breakers", test_dry_sequence_breakers);
-    t.test("stop_strings",    test_stop_strings);
-    t.test("speech_convert",  test_speech_convert);
-    t.test("pcm_f32_to_s16",  test_pcm_f32_to_s16);
+    t.test("decision_media_fields",       test_decision_media_fields);
+    t.test("decision_depth",              test_decision_depth);
+    t.test("decision_media_order",        test_decision_media_order);
+    t.test("glob_match",                  test_glob_match);
+    t.test("dry_sequence_breakers",       test_dry_sequence_breakers);
+    t.test("stop_strings",                test_stop_strings);
+    t.test("speech_convert",              test_speech_convert);
+    t.test("pcm_f32_to_s16",              test_pcm_f32_to_s16);
+    t.test("responses_tool_output_items", test_responses_tool_output_items);
 
     return t.summary();
 }
