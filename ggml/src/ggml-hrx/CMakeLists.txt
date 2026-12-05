@@ -51,6 +51,12 @@ if(HRX_SOURCE_DIR)
         # A driver selected by a dead variable is a recipe that lies about what it builds, so name the engine: AMD GPU
         # explicitly, everything else at the pinned tree's defaults.
         -DIREE_HAL_DRIVER_AMD_GPU=ON
+        # The AMD GPU engine needs libamdf (iree_runtime_project.cmake: "The native AMD HAL engines require AMDF_BUILD").
+        # hrx-system defaults AMDF_BUILD to ON only when the option is first declared, and option() never overrides a
+        # cached value, so a persistent build tree whose deps cache already holds AMDF_BUILD:BOOL=OFF keeps it and fails
+        # to configure (engine #3809's hrx_build, 2026-12-05: the runner's cache had OFF, a fresh tree had ON). Passing it
+        # on every configure overrides the cache.
+        -DAMDF_BUILD=ON
     )
     if(IREE_ROCM_PATH)
         list(APPEND GGML_HRX_CMAKE_ARGS -DIREE_ROCM_PATH=${IREE_ROCM_PATH})
