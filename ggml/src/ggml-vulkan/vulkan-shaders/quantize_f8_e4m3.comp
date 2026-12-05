@@ -1,0 +1,64 @@
+#version 450
+
+#extension GL_EXT_float_e4m3 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_basic : require
+
+#if defined(DATA_A_F16)
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#endif
+
+layout(local_size_x = 128) in;
+
+layout(binding = 0) readonly buffer A { A_TYPE data_a[]; };
+layout(binding = 1) writeonly buffer D { fe4m3vec4 data_d[]; };
+layout(binding = 1) writeonly buffer Scales { vec4 data_scale[]; };
+layout(binding = 2) readonly buffer InputScale { float input_scale[]; };
+
+layout(push_constant) uniform parameter {
+    uint K;
+    uint base_row;
+    uint use_input_scale;
+} p;
+
+shared float partial_max[4];
+
+vec4 load_values(uint i) {
+#if defined(DATA_A_BF16)
+    const uvec2 x = data_a[i];
+    return uintBitsToFloat(uvec4(x.x << 16, x.x & 0xffff0000u, x.y << 16, x.y & 0xffff0000u));
+#else
+    return vec4(data_a[i]);
+#endif
+}
+
+void main() {
+    const uint row = p.base_row + gl_WorkGroupID.x;
+    const uint stride = p.K / 4;
+    const uint start = row * stride;
+    const uint out_start = row * (stride + 4);
+    const uint tid = gl_LocalInvocationIndex;
+
+    float scale = p.use_input_scale != 0 ? input_scale[0] : 0.0;
+    if (!(scale >= 1.17549435e-38) || isinf(scale)) {
+        vec4 amax = vec4(0.0);
+        for (uint i = tid; i < stride; i += 128) {
+            amax = max(amax, abs(load_values(start + i)));
+        }
+        const float subgroup_max = subgroupMax(max(max(amax.x, amax.y), max(amax.z, amax.w)));
+        if (subgroupElect()) {
+            partial_max[gl_SubgroupID] = subgroup_max;
+        }
+        barrier();
+
+        const float row_max = max(max(partial_max[0], partial_max[1]), max(partial_max[2], partial_max[3]));
+        scale = row_max > 0.0 && !isinf(row_max) ? max(row_max / 448.0, 1.17549435e-38) : 1.0;
+    }
+    if (tid == 0) {
+        data_scale[(out_start + stride) / 4] = vec4(scale, 0.0, 0.0, 0.0);
+    }
+    for (uint i = tid; i < stride; i += 128) {
+        data_d[out_start + i] = fe4m3vec4(clamp(load_values(start + i) / scale, -448.0, 448.0));
+    }
+}
