@@ -3319,11 +3319,6 @@ uint32_t llama_kv_cache::get_mask_uniform_prefix(const llama_ubatch & ubatch, ui
 
 uint32_t llama_kv_cache::get_mask_visible_prefix(const llama_ubatch & ubatch, uint32_t n_kv) const {
     if (n_stream != 1 || swa_type != LLAMA_SWA_TYPE_NONE || hparams.use_alibi || ubatch.n_tokens == 0) {
-        static int n_dbg = 0;
-        if (n_dbg++ < 4) {
-            fprintf(stderr, "[llama] LLAMA_KQ_MASK_TAIL: prefix 0: n_stream %u swa_type %d alibi %d tokens %u\n", n_stream,
-                    (int) swa_type, (int) hparams.use_alibi, ubatch.n_tokens);
-        }
         return 0;
     }
     llama_pos pmin[LLAMA_MAX_SEQ];
@@ -3353,14 +3348,6 @@ uint32_t llama_kv_cache::get_mask_visible_prefix(const llama_ubatch & ubatch, ui
         }
         if (!ok) {
             break;
-        }
-    }
-    {
-        static int n_dbg = 0;
-        if (n_dbg++ < 6 && j < n) {
-            fprintf(stderr, "[llama] LLAMA_KQ_MASK_TAIL: prefix ends at cell %u of %u: empty %d pos %d seqs %zu first seq %d pmin %d has %d\n",
-                    j, n, (int) cells.is_empty(j), cells.is_empty(j) ? -1 : (int) cells.pos_get(j), seqs.size(), (int) seqs[0],
-                    (int) pmin[seqs[0]], cells.is_empty(j) ? -1 : (int) cells.seq_has(j, seqs[0]));
         }
     }
     return j;

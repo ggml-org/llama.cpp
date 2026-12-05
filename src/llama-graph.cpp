@@ -120,14 +120,7 @@ static uint32_t llama_kq_mask_tail_col0(const llama_kv_cache_context * mctx, con
     if (!on) {
         return 0;
     }
-    static int n_dbg = 0;
-    const bool dbg = n_dbg < 12 || (getenv("LLAMA_KQ_MASK_TAIL_LOG") && n_dbg < 2000);
     if (!cparams.flash_attn || !cparams.causal_attn || !cparams.kv_unified || (int) ubatch.n_tokens < min_tok) {
-        if (dbg && (int) ubatch.n_tokens >= min_tok) {
-            n_dbg++;
-            fprintf(stderr, "[llama] LLAMA_KQ_MASK_TAIL: not taken: flash_attn %d causal %d kv_unified %d tokens %u\n",
-                    (int) cparams.flash_attn, (int) cparams.causal_attn, (int) cparams.kv_unified, ubatch.n_tokens);
-        }
         return 0;
     }
     const uint32_t n_kv = mctx->get_n_kv();
@@ -136,11 +129,6 @@ static uint32_t llama_kq_mask_tail_col0(const llama_kv_cache_context * mctx, con
     bool all_vis = true;
     if (c0 >= 1024 && c0 < n_kv) {
         mctx->get_mask_uniform_prefix(ubatch, c0, nullptr, &all_vis);
-    }
-    if (dbg) {
-        n_dbg++;
-        fprintf(stderr, "[llama] LLAMA_KQ_MASK_TAIL: %u tokens, n_kv %u, uniform prefix %u -> %s\n", ubatch.n_tokens, n_kv, vp,
-                (c0 < 1024 || c0 >= n_kv) ? "full mask" : all_vis ? "tail (prefix all visible: pad)" : "tail (mixed prefix: row + repeat)");
     }
     if (c0 < 1024 || c0 >= n_kv) {
         return 0;
