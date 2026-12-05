@@ -4171,7 +4171,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
             ggml_metal_op_concurrency_reset(ctx);
         }
 
-        const int is_q = ggml_is_quantized(kv_type) ? 1 : 0;
+        const int is_q = (ggml_is_quantized(kv_type) || kv_type == GGML_TYPE_F8_E4M3) ? 1 : 0;
 
         // shared memory layout (halfs unless noted):
         //   queries/attn/result: Q*(DK + 2*PAD2(DV,64) + 4*C)
@@ -4185,6 +4185,11 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
 
         // simdgroups per threadgroup (a.k.a. warps)
         int32_t nsg = ne00 >= 512 ? 8 : 4;
+
+        // the quantized KV scratch can exceed the threadgroup limit for large heads
+        if (fa_smem(nsg) > props_dev->max_theadgroup_memory_size) {
+            nsg = 4;
+        }
 
         const size_t smem = fa_smem(nsg);
 
