@@ -142,8 +142,6 @@ static __global__ void soft_max_f32(
     }
 }
 
-#define CUDA_SOFT_MAX_SHORT_NCOLS 8
-
 template <typename T>
 static __global__ void soft_max_f32_short(
         const float * x, const T * mask, const float * sinks, float * dst, const soft_max_params p,

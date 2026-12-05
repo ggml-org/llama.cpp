@@ -1,5 +1,6 @@
 #include "ggml-cuda/common.cuh"
 #include "ggml.h"
+#include "softmax.cuh"
 #include "topk-moe.cuh"
 
 #include <cmath>
@@ -18,7 +19,7 @@ struct topk_moe_config {
 
 // Warp-local softmax used for both the pre-top-k logits and the post-top-k delayed path.
 template <int experts_per_thread, bool use_limit>
-__device__ void softmax_warp_inplace(float (&vals)[experts_per_thread], const int limit, const int lane) {
+__device__ void softmax_warp_inplace(float (&vals)[experts_per_thread], const int limit, const int lane, const bool decode = false) {
     float max_val = -INFINITY;
 
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
@@ -49,7 +50,15 @@ __device__ void softmax_warp_inplace(float (&vals)[experts_per_thread], const in
         }
     }
 
-    sum = warp_reduce_sum<warp_size>(sum);
+    if (use_limit && decode && limit <= CUDA_SOFT_MAX_SHORT_NCOLS) {
+        // Match the accumulation order of the short softmax kernel.
+        sum = 0.0f;
+        for (int i = 0; i < limit; ++i) {
+            sum += ggml_cuda_shfl(vals[0], i);
+        }
+    } else {
+        sum = warp_reduce_sum<warp_size>(sum);
+    }
 
     const float inv_sum = 1.0f / sum;
 
@@ -344,7 +353,7 @@ __global__ void topk_moe_cuda(const float *         logits,
     }
 
     if (config.delayed_softmax) {
-        softmax_warp_inplace<experts_per_thread, true>(output_weights, n_expert_used, threadIdx.x);
+        softmax_warp_inplace<experts_per_thread, true>(output_weights, n_expert_used, threadIdx.x, n_rows == 1);
     }
 
 #pragma unroll
