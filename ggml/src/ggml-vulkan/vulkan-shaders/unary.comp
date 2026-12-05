@@ -166,7 +166,9 @@ float op_ceil(float x) {
 
 float op_round(float x) {
     // Round halfway cases away from zero as roundf does.
-    return x >= 0.0f ? floor(x + 0.5f) : ceil(x - 0.5f);
+    // x - trunc(x) is exact, x + 0.5 is not for 0.49999997 or odd integers >= 2^23
+    const float t = trunc(x);
+    return abs(x - t) >= 0.5f ? t + sign(x) : t;
 }
 
 float op_trunc(float x) {
