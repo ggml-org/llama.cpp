@@ -15728,12 +15728,6 @@ void ggml_vk_preallocate_buffers(ggml_backend_vk_context * ctx, vk_context subct
             want = std::max(std::min(want, (size_t) ctx->device->max_buffer_size), (size_t) ctx->prealloc_size_x);
             ctx->prealloc_x = ggml_vk_create_buffer_device(ctx->device, want);
         }
-        // GLM bug pass I4: these grow on demand outside the scheduler's reserve; say when
-        std::cerr << "ggml_vulkan: " << ctx->device->name << " prealloc_x -> " << ctx->prealloc_size_x / 1048576.0 << " MiB"
-                  << " at " << (ggml_vk_cur_node ? ggml_op_name(ggml_vk_cur_node->op) : "-") << " " << (ggml_vk_cur_node ? ggml_vk_cur_node->name : "-")
-                  << " src0 " << (ggml_vk_cur_node && ggml_vk_cur_node->src[0] ? ggml_type_name(ggml_vk_cur_node->src[0]->type) : "-")
-                  << " [" << (ggml_vk_cur_node && ggml_vk_cur_node->src[0] ? ggml_vk_cur_node->src[0]->ne[0] : 0) << "," << (ggml_vk_cur_node && ggml_vk_cur_node->src[0] ? ggml_vk_cur_node->src[0]->ne[1] : 0)
-                  << "," << (ggml_vk_cur_node && ggml_vk_cur_node->src[0] ? ggml_vk_cur_node->src[0]->ne[2] : 0) << "]" << std::endl;
     }
     if (ctx->prealloc_y == nullptr || (ctx->prealloc_size_y > 0 && ctx->prealloc_y->size < ctx->prealloc_size_y)) {
         VK_LOG_MEMORY("ggml_vk_preallocate_buffers(y_size: " << ctx->prealloc_size_y << ")");
@@ -15754,12 +15748,6 @@ void ggml_vk_preallocate_buffers(ggml_backend_vk_context * ctx, vk_context subct
             want = std::max(std::min(want, (size_t) ctx->device->max_buffer_size), (size_t) ctx->prealloc_size_y);
             ctx->prealloc_y = ggml_vk_create_buffer_device(ctx->device, want);
         }
-        // GLM bug pass I4: these grow on demand outside the scheduler's reserve; say when
-        std::cerr << "ggml_vulkan: " << ctx->device->name << " prealloc_y -> " << ctx->prealloc_size_y / 1048576.0 << " MiB"
-                  << " at " << (ggml_vk_cur_node ? ggml_op_name(ggml_vk_cur_node->op) : "-") << " " << (ggml_vk_cur_node ? ggml_vk_cur_node->name : "-")
-                  << " src0 " << (ggml_vk_cur_node && ggml_vk_cur_node->src[0] ? ggml_type_name(ggml_vk_cur_node->src[0]->type) : "-")
-                  << " [" << (ggml_vk_cur_node && ggml_vk_cur_node->src[0] ? ggml_vk_cur_node->src[0]->ne[0] : 0) << "," << (ggml_vk_cur_node && ggml_vk_cur_node->src[0] ? ggml_vk_cur_node->src[0]->ne[1] : 0)
-                  << "," << (ggml_vk_cur_node && ggml_vk_cur_node->src[0] ? ggml_vk_cur_node->src[0]->ne[2] : 0) << "]" << std::endl;
         ctx->prealloc_y_last_pipeline_used = nullptr;
         ctx->prealloc_y_last_tensor_used = nullptr;
         ctx->prealloc_y_last_k_padded = false;
@@ -15783,12 +15771,6 @@ void ggml_vk_preallocate_buffers(ggml_backend_vk_context * ctx, vk_context subct
             want = std::max(std::min(want, (size_t) ctx->device->max_buffer_size), (size_t) ctx->prealloc_size_split_k);
             ctx->prealloc_split_k = ggml_vk_create_buffer_device(ctx->device, want);
         }
-        // GLM bug pass I4: these grow on demand outside the scheduler's reserve; say when
-        std::cerr << "ggml_vulkan: " << ctx->device->name << " prealloc_split_k -> " << ctx->prealloc_size_split_k / 1048576.0 << " MiB"
-                  << " at " << (ggml_vk_cur_node ? ggml_op_name(ggml_vk_cur_node->op) : "-") << " " << (ggml_vk_cur_node ? ggml_vk_cur_node->name : "-")
-                  << " src0 " << (ggml_vk_cur_node && ggml_vk_cur_node->src[0] ? ggml_type_name(ggml_vk_cur_node->src[0]->type) : "-")
-                  << " [" << (ggml_vk_cur_node && ggml_vk_cur_node->src[0] ? ggml_vk_cur_node->src[0]->ne[0] : 0) << "," << (ggml_vk_cur_node && ggml_vk_cur_node->src[0] ? ggml_vk_cur_node->src[0]->ne[1] : 0)
-                  << "," << (ggml_vk_cur_node && ggml_vk_cur_node->src[0] ? ggml_vk_cur_node->src[0]->ne[2] : 0) << "]" << std::endl;
     }
     if (ctx->prealloc_add_rms_partials == nullptr || (ctx->prealloc_size_add_rms_partials > 0 && ctx->prealloc_add_rms_partials->size < ctx->prealloc_size_add_rms_partials)) {
         VK_LOG_MEMORY("ggml_vk_preallocate_buffers(add_partials_size: " << ctx->prealloc_add_rms_partials << ")");
@@ -15797,8 +15779,6 @@ void ggml_vk_preallocate_buffers(ggml_backend_vk_context * ctx, vk_context subct
             ggml_vk_destroy_buffer(ctx->prealloc_add_rms_partials);
         }
         ctx->prealloc_add_rms_partials = ggml_vk_create_buffer_device(ctx->device, ctx->prealloc_size_add_rms_partials);
-        // GLM bug pass I4: these grow on demand outside the scheduler's reserve; say when
-        std::cerr << "ggml_vulkan: " << ctx->device->name << " prealloc_add_rms_partials -> " << ctx->prealloc_size_add_rms_partials / 1048576.0 << " MiB" << std::endl;
     }
 }
 
