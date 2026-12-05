@@ -204,7 +204,6 @@ static int sparse_fa_env(const char * name, int def) {
 // prompt batches: the union of the per-row selections is data dependent, so its size is read back before gathering
 static bool sparse_fa_prefill(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     static const int enabled = sparse_fa_env("GGML_SYCL_SPARSE_FA_PREFILL", 1);
-    static const int check   = sparse_fa_env("GGML_SYCL_SPARSE_FA_CHECK", 0);
     static const int min_kv  = sparse_fa_env("GGML_SYCL_SPARSE_FA_PREFILL_MIN_KV", 16384);
     if (!enabled) {
         return false;
@@ -321,37 +320,6 @@ static bool sparse_fa_prefill(ggml_backend_sycl_context & ctx, ggml_tensor * dst
 
     ggml_sycl_flash_attn_ext(ctx, &dst_g);
 
-    if (check) {
-        // dense reference into a scratch buffer, compared on the host
-        const int64_t n = ggml_nelements(dst);
-        ggml_sycl_pool_alloc<float> ref_alloc(ctx.pool(), (size_t) n);
-        ggml_tensor dst_r = *dst;
-        dst_r.data         = ref_alloc.get();
-        dst_r.view_src     = nullptr;
-        dst_r.view_offs    = 0;
-        dst_r.op_params[4] = 0;
-        ggml_sycl_flash_attn_ext(ctx, &dst_r);
-        std::vector<float> hs(n), hr(n);
-        SYCL_CHECK(CHECK_TRY_ERROR(stream->memcpy(hs.data(), dst->data, n * sizeof(float))));
-        SYCL_CHECK(CHECK_TRY_ERROR(stream->memcpy(hr.data(), dst_r.data, n * sizeof(float))));
-        SYCL_CHECK(CHECK_TRY_ERROR(stream->wait()));
-        double  max_diff = 0.0, max_ref = 0.0, se = 0.0, sr = 0.0;
-        int64_t n_bad = 0;
-        for (int64_t i = 0; i < n; ++i) {
-            if (!std::isfinite(hs[i]) || !std::isfinite(hr[i])) {
-                n_bad++;
-                continue;
-            }
-            const double d = (double) hs[i] - (double) hr[i];
-            max_diff = std::max(max_diff, std::fabs(d));
-            max_ref  = std::max(max_ref, std::fabs((double) hr[i]));
-            se += d * d;
-            sr += (double) hr[i] * hr[i];
-        }
-        fprintf(stderr, "[FA-SPARSE-PF-CHECK] n_q=%lld n_kv=%lld union=%d max|diff|=%.3g max|ref|=%.3g nmse=%.3g nonfinite=%lld\n",
-                (long long) n_q, (long long) n_kv, (int) h_cnt, max_diff, max_ref, sr > 0 ? se / sr : 0.0,
-                (long long) n_bad);
-    }
     return true;
 }
 
