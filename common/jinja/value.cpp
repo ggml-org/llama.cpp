@@ -696,11 +696,15 @@ const func_builtins & value_int_t::get_builtins() const {
 }
 
 
+string value_float_t::as_string() const {
+    return float_repr(val_flt);
+}
+
 const func_builtins & value_float_t::get_builtins() const {
     // Python's str() of a float, nan and inf stay as they are (tojson writes NaN and Infinity)
     static const func_handler tostring = [](const func_args & args) -> value {
         args.ensure_vals<value_float>();
-        return mk_val<value_string>(float_repr(args.get_pos(0)->as_float()));
+        return mk_val<value_string>(args.get_pos(0)->as_string());
     };
     static const func_builtins builtins = {
         {"default", default_value},
