@@ -197,18 +197,8 @@ void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
                 }
                 // a layer marked SWA takes its rope base and scale from the SWA values (llama_model::get_rope_freq_base),
                 // which default to 10000 / 1: keep the block's rope exactly what the unwindowed draft uses
-                // LLAMA_MTP_DRAFT_WINDOW_Q10=1 (debug): do what the old build-q10 branch did and leave the SWA rope values at
-                // their defaults (10000 / 1), i.e. the windowed draft block ropes with base 10000 instead of the model's
-                // base. Numerics only (draft acceptance), no effect on the cache or the attention shapes.
-                const char * q10 = getenv("LLAMA_MTP_DRAFT_WINDOW_Q10");
-                if (q10 && atoi(q10) != 0) {
-                    LLAMA_LOG_WARN("%s: LLAMA_MTP_DRAFT_WINDOW_Q10: the windowed draft block keeps the SWA rope defaults (base %.1f, scale %g), "
-                                   "like build-q10 (the model's rope base is %.1f)\n", __func__,
-                                   hparams.rope_freq_base_train_swa, hparams.rope_freq_scale_train_swa, hparams.rope_freq_base_train);
-                } else {
-                    hparams.rope_freq_base_train_swa  = hparams.rope_freq_base_train;
-                    hparams.rope_freq_scale_train_swa = hparams.rope_freq_scale_train;
-                }
+                hparams.rope_freq_base_train_swa  = hparams.rope_freq_base_train;
+                hparams.rope_freq_scale_train_swa = hparams.rope_freq_scale_train;
                 LLAMA_LOG_INFO("%s: MTP draft attention window: %ld tokens (LLAMA_MTP_DRAFT_WINDOW)\n", __func__, w);
             }
         }
