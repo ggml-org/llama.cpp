@@ -430,6 +430,10 @@ extern "C" {
         GGML_TYPE_NVFP4   = 40, // NVFP4 (4 blocks, E4M3 scale)
         GGML_TYPE_Q1_0    = 41,
         GGML_TYPE_Q2_0    = 42,
+        // ROCmFPX (MIT) tensor types: 32 weights per block, 4-bit codes, unsigned E4M3 scales.
+        // 100 carries two scale bytes (one per 16-value half), 101 one for the whole block.
+        GGML_TYPE_Q4_0_ROCMFP4      = 100,
+        GGML_TYPE_Q4_0_ROCMFP4_FAST = 101,
         GGML_TYPE_PQ2_0   = 142, // PrismML group-128 2-bit (ggml-prism.h); 43..141 unused
         GGML_TYPE_PTQ1_0  = 143, // PrismML group-128 ternary (ggml-prism.h)
         GGML_TYPE_COUNT   = 144,
