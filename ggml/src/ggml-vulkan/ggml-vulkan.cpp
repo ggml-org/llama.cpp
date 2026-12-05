@@ -8833,8 +8833,12 @@ static uint32_t ggml_vk_fp8_max_m_rows(const vk_device & device, const ggml_tens
     const uint64_t align = limits.minStorageBufferOffsetAlignment;
     const uint64_t m_align = align / std::gcd(align, a->nb[1] | uint64_t(sizeof(float)));
     const uint64_t row_bytes = (a->ne[0] - 1) * a->nb[0] + 1;
-    const uint64_t m_max = std::min<uint64_t>(uint64_t(limits.maxComputeWorkGroupCount[0]) * 32,
-                                              1 + (range - row_bytes) / a->nb[1]);
+    uint64_t m_max = std::min<uint64_t>(uint64_t(limits.maxComputeWorkGroupCount[0]) * 32,
+                                       1 + (range - row_bytes) / a->nb[1]);
+    if (!ggml_vk_dim01_contiguous(a)) {
+        // The fallback copies strided weights to a contiguous FP16 buffer.
+        m_max = std::min(m_max, range / sizeof(ggml_fp16_t) / a->ne[0]);
+    }
     return m_max - m_max % m_align;
 }
 
