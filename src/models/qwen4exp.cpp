@@ -1993,53 +1993,35 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
 
     ggml_tensor * w = model.layers[il].ple_conv1d;
 
-    // LLAMA_Q4X_PLE_IM2COL=1: upstream 7dca4a8da (im2col + mul_mat, a different summation order). The default is the
-    // release's per-tap sum. Both read upstream's [kern, 1, hc_dim] weight; the tap loop views it as [kern, hc_dim],
-    // which has the same strides as the release's 2D tensor.
-    static const bool ple_im2col = [] { const char * e = getenv("LLAMA_Q4X_PLE_IM2COL"); return e && atoi(e) != 0; }();
-
     ggml_tensor * conv_out = nullptr;
-    if (ple_im2col) {
-        ggml_tensor * padded2 = ggml_reshape_3d(ctx0, padded, padded->ne[0], 1, hc_dim * n_seqs);
-        ggml_tensor * kshape = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, kern, 1);
-        ggml_tensor * im = ggml_im2col(ctx0, kshape, padded2, 1, 0, 0, 0, dil, 0, false, GGML_TYPE_F32);
-        ggml_tensor * x = ggml_reshape_4d(ctx0, im, kern, n_seq_tokens, hc_dim, n_seqs);
-        ggml_tensor * y = ggml_mul_mat(ctx0, w, x);
-        y = ggml_cont(ctx0, ggml_permute(ctx0, y, 2, 1, 0, 3));
-        conv_out = ggml_reshape_3d(ctx0, y, hc_dim, n_seq_tokens, n_seqs);
+    ggml_tensor * w2 = ggml_reshape_2d(ctx0, w, kern, hc_dim);
+    for (int64_t k = 0; k < kern; ++k) {
+        // tap k reads (kern-1-k)*dilation positions back
+        const int64_t start = hist - (kern - 1 - k) * dil;
 
-        conv_out = ggml_silu(ctx0, conv_out);
-        conv_out = ggml_reshape_3d(ctx0, conv_out, n_embd, hc, n_tokens);
-    } else {
-        ggml_tensor * w2 = ggml_reshape_2d(ctx0, w, kern, hc_dim);
-        for (int64_t k = 0; k < kern; ++k) {
-            // tap k reads (kern-1-k)*dilation positions back
-            const int64_t start = hist - (kern - 1 - k) * dil;
+        ggml_tensor * shifted = ggml_cont(ctx0,
+                ggml_transpose(ctx0,
+                        ggml_view_3d(ctx0, padded, n_seq_tokens, hc_dim, n_seqs,
+                                padded->nb[1], padded->nb[2],
+                                ggml_row_size(padded->type, start))));
 
-            ggml_tensor * shifted = ggml_cont(ctx0,
-                    ggml_transpose(ctx0,
-                            ggml_view_3d(ctx0, padded, n_seq_tokens, hc_dim, n_seqs,
-                                    padded->nb[1], padded->nb[2],
-                                    ggml_row_size(padded->type, start))));
-
-            // column k of the [kern, hc_dim] kernel is one weight per channel
-            ggml_tensor * wk = ggml_cont(ctx0,
-                    ggml_view_2d(ctx0, w2, 1, hc_dim,
-                            w2->nb[1],
-                            k * w2->nb[0]));
-            // this kernel keeps the file type, so cast it before it multiplies an f32 activation
-            wk = ggml_reshape_1d(ctx0, wk, hc_dim);
-            if (wk->type != GGML_TYPE_F32) {
-                wk = ggml_cast(ctx0, wk, GGML_TYPE_F32);
-            }
-
-            ggml_tensor * term = ggml_mul(ctx0, shifted, wk);
-            conv_out = conv_out ? ggml_add(ctx0, conv_out, term) : term;
+        // column k of the [kern, hc_dim] kernel is one weight per channel
+        ggml_tensor * wk = ggml_cont(ctx0,
+                ggml_view_2d(ctx0, w2, 1, hc_dim,
+                        w2->nb[1],
+                        k * w2->nb[0]));
+        // this kernel keeps the file type, so cast it before it multiplies an f32 activation
+        wk = ggml_reshape_1d(ctx0, wk, hc_dim);
+        if (wk->type != GGML_TYPE_F32) {
+            wk = ggml_cast(ctx0, wk, GGML_TYPE_F32);
         }
 
-        conv_out = ggml_silu(ctx0, conv_out);
-        conv_out = ggml_reshape_3d(ctx0, ggml_cont(ctx0, conv_out), n_embd, hc, n_tokens);
+        ggml_tensor * term = ggml_mul(ctx0, shifted, wk);
+        conv_out = conv_out ? ggml_add(ctx0, conv_out, term) : term;
     }
+
+    conv_out = ggml_silu(ctx0, conv_out);
+    conv_out = ggml_reshape_3d(ctx0, ggml_cont(ctx0, conv_out), n_embd, hc, n_tokens);
     cb(conv_out, "ple_conv_out", il);
 
     // speculative tape (opt-in, see build_layer_attn_linear): the PLE conv input columns of the armed sequences.
