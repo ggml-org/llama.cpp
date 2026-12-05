@@ -469,6 +469,13 @@ add_executable(test-rocmfp4 test-rocmfp4.cpp ../ggml/src/ggml-rocmfp4.c)
 target_include_directories(test-rocmfp4 PRIVATE ../ggml/include ../ggml/src)
 target_link_libraries(test-rocmfp4 PRIVATE ggml m)
 add_test(NAME test-rocmfp4 COMMAND test-rocmfp4)
+# loader-level: --dequant-rocmfp4 f16 must reach the constructor (its refusal runs there) and must turn
+# mmap off for a converted tensor. Flag on/off x mmap on/off.
+add_executable(test-rocmfp4-load test-rocmfp4-load.cpp)
+target_include_directories(test-rocmfp4-load PRIVATE ../include ../src ../ggml/include ../ggml/src)
+target_link_libraries(test-rocmfp4-load PRIVATE llama ggml)
+add_test(NAME test-rocmfp4-load COMMAND test-rocmfp4-load)
+
 
 add_executable(test-ple-sidecar test-ple-sidecar.cpp)
 target_include_directories(test-ple-sidecar PRIVATE ../src ../vendor)

@@ -33,6 +33,9 @@ typedef struct {
 GGML_API void dequantize_row_q4_0_rocmfp4     (const block_rocmfp4 *      GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
 GGML_API void dequantize_row_q4_0_rocmfp4_fast(const block_rocmfp4_fast * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
 
+// Whole-tensor conversion to F16 (load-time materialisation): dequantise each row, cast once.
+GGML_API void ggml_rocmfp4_dequant_f16(const void * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrows, int64_t row_dim, int src_type);
+
 #ifdef __cplusplus
 }
 #endif

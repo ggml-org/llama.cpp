@@ -547,7 +547,8 @@ llama_model_loader::llama_model_loader(
         bool no_alloc,
         bool load_mtp,
         const llama_model_kv_override * param_overrides_p,
-        const llama_model_tensor_buft_override * param_tensor_buft_overrides_p)
+        const llama_model_tensor_buft_override * param_tensor_buft_overrides_p,
+        int32_t rocmfp4_dequant)
         : metadata(meta), set_tensor_data(set_tensor_data), set_tensor_data_ud(set_tensor_data_ud) {
     int trace = 0;
     if (getenv("LLAMA_TRACE")) {
@@ -560,6 +561,7 @@ llama_model_loader::llama_model_loader(
         }
     }
 
+    this->rocmfp4_dequant = rocmfp4_dequant;
     tensor_buft_overrides = param_tensor_buft_overrides_p;
 
     this->use_mmap      = load_mode == LLAMA_LOAD_MODE_MMAP || load_mode == LLAMA_LOAD_MODE_MMAP_MLOCK || load_mode == LLAMA_LOAD_MODE_AUTO;
@@ -600,9 +602,14 @@ llama_model_loader::llama_model_loader(
                         tensor_name.c_str(), (int) cur->type));
             }
             if (cur->type == GGML_TYPE_Q4_0_ROCMFP4 || cur->type == GGML_TYPE_Q4_0_ROCMFP4_FAST) {
-                throw std::runtime_error(format(
-                        "tensor '%s' is a ROCmFP4 tensor (ggml type %d): these can be dequantised, not served yet (engine#3851)",
-                        tensor_name.c_str(), (int) cur->type));
+                if (rocmfp4_dequant == 0) {
+                    throw std::runtime_error(format(
+                            "tensor '%s' is a ROCmFP4 tensor (ggml type %d): these can be dequantised, not served yet (engine#3851); pass --dequant-rocmfp4 f16 to materialise them at load",
+                            tensor_name.c_str(), (int) cur->type));
+                }
+                has_rocmfp4 = true;
+                rocmfp4_src_bytes += ggml_nbytes(cur);
+                rocmfp4_f16_bytes += ggml_nelements(cur) * sizeof(ggml_fp16_t);
             }
             // make sure there is no duplicated tensor names
             if (weights_map.find(tensor_name) != weights_map.end()) {
@@ -612,6 +619,7 @@ llama_model_loader::llama_model_loader(
             n_bytes    += ggml_nbytes(cur);
             weights_map.emplace(tensor_name, llama_tensor_weight(files.back().get(), 0, metadata, cur));
         }
+        prepare_rocmfp4_load();
         auto paths = splits;
         uint16_t n_split = 0;
         size_t n_backbone = 1;
@@ -813,9 +821,14 @@ llama_model_loader::llama_model_loader(
                         tensor_name.c_str(), (int) cur->type));
             }
             if (cur->type == GGML_TYPE_Q4_0_ROCMFP4 || cur->type == GGML_TYPE_Q4_0_ROCMFP4_FAST) {
-                throw std::runtime_error(format(
-                        "tensor '%s' is a ROCmFP4 tensor (ggml type %d): these can be dequantised, not served yet (engine#3851)",
-                        tensor_name.c_str(), (int) cur->type));
+                if (rocmfp4_dequant == 0) {
+                    throw std::runtime_error(format(
+                            "tensor '%s' is a ROCmFP4 tensor (ggml type %d): these can be dequantised, not served yet (engine#3851); pass --dequant-rocmfp4 f16 to materialise them at load",
+                            tensor_name.c_str(), (int) cur->type));
+                }
+                has_rocmfp4 = true;
+                rocmfp4_src_bytes += ggml_nbytes(cur);
+                rocmfp4_f16_bytes += ggml_nelements(cur) * sizeof(ggml_fp16_t);
             }
             // make sure there is no duplicated tensor names
             if (weights_map.find(tensor_name) != weights_map.end()) {
@@ -825,6 +838,7 @@ llama_model_loader::llama_model_loader(
             n_bytes    += ggml_nbytes(cur);
             weights_map.emplace(tensor_name, llama_tensor_weight(files.back().get(), 0, metadata, cur));
         }
+        prepare_rocmfp4_load();
     } else {
         get_key(llm_kv(LLM_KV_GENERAL_ARCHITECTURE), arch_name, false);
         llm_kv = LLM_KV(llm_arch_from_string(arch_name));
@@ -899,7 +913,11 @@ llama_model_loader::llama_model_loader(
             case GGML_TYPE_PTQ1_0:  ftype = LLAMA_FTYPE_MOSTLY_PTQ1_0;  break;
             default:
                 {
-                    LLAMA_LOG_WARN("%s: unknown type %s\n", __func__, ggml_type_name(type_max));
+                    // a type ggml knows but llama has no ftype for (ROCmFP4 100/101, C1 45/46) is not an
+                    // unknown type: name it only when ggml itself cannot
+                    if (std::strcmp(ggml_type_name(type_max), "unknown") == 0) {
+                        LLAMA_LOG_WARN("%s: unknown type %s\n", __func__, ggml_type_name(type_max));
+                    }
                     ftype = LLAMA_FTYPE_ALL_F32;
                 } break;
         }
@@ -1506,6 +1524,22 @@ struct ggml_tensor * llama_model_loader::create_tensor(
     }
 
     GGML_ASSERT(ggml_nbytes(&t_meta) == ggml_nbytes(cur));
+
+    // --dequant-rocmfp4 f16: these types have a dequantiser and no vec_dot, so the model can only run if the
+    // weights are materialised as F16. The tensor is created at the target type here; its data is converted
+    // in load_all_data (a real copy, never a mapping).
+    if (rocmfp4_dequant == 1 &&
+            (t_meta.type == GGML_TYPE_Q4_0_ROCMFP4 || t_meta.type == GGML_TYPE_Q4_0_ROCMFP4_FAST)) {
+        rocmfp4_src[tn.str()] = t_meta.type;
+        t_meta.type = GGML_TYPE_F16;
+        t_meta.nb[0] = ggml_type_size(GGML_TYPE_F16);
+        for (size_t d = 1; d < GGML_MAX_DIMS; ++d) {
+            t_meta.nb[d] = t_meta.ne[d - 1] * t_meta.nb[d - 1];
+        }
+        LLAMA_LOG_INFO("%s: %s will be dequantised to F16 at load (%s -> f16, %.1f MiB)\n", __func__,
+                tn.str().c_str(), ggml_type_name(rocmfp4_src[tn.str()]), ggml_nbytes(&t_meta) / 1024.0 / 1024.0);
+    }
+
     ggml_backend_buffer_type_t buft = buft_for_tensor(&t_meta);
     if (buft == nullptr) {
         return nullptr;
@@ -1695,6 +1729,134 @@ const void * llama_model_loader::load_data_range(const llama_tensor_weight & w, 
     return data;
 }
 
+// Headroom left in the memory cgroup this process lives in, or 0 when unlimited/unreadable.
+//
+// On cgroup v2 there is no /sys/fs/cgroup/memory.max for a process: the process belongs to a cgroup
+// whose path is in /proc/self/cgroup ("0::<path>"), and the limits that matter are that cgroup's and
+// every ancestor's. So read each level's memory.max, subtract that level's memory.current (which counts
+// its descendants), and keep the smallest headroom - being under one tight limit is what actually OOMs.
+static size_t llama_cgroup_headroom() {
+    const auto read_ull = [](const std::string & path) -> size_t {
+        FILE * f = fopen(path.c_str(), "r");
+        if (!f) {
+            return 0;
+        }
+        char buf[64] = {0};
+        size_t v = 0;
+        if (fgets(buf, sizeof(buf), f) != nullptr && strncmp(buf, "max", 3) != 0) {
+            v = strtoull(buf, nullptr, 10);
+        }
+        fclose(f);
+        return v;
+    };
+
+    std::string path = "/";
+    if (FILE * f = fopen("/proc/self/cgroup", "r")) {
+        char line[512];
+        while (fgets(line, sizeof(line), f)) {
+            if (strncmp(line, "0::", 3) == 0) {
+                path = line + 3;
+                while (!path.empty() && (path.back() == '\n' || path.back() == '\r')) {
+                    path.pop_back();
+                }
+                break;
+            }
+        }
+        fclose(f);
+    }
+
+    size_t best = 0;
+    for (std::string p = path; ; ) {
+        const std::string dir = std::string("/sys/fs/cgroup") + (p == "/" ? "" : p);
+        const size_t lim = read_ull(dir + "/memory.max");
+        if (lim != 0) {
+            const size_t cur = read_ull(dir + "/memory.current");
+            const size_t head = lim > cur ? lim - cur : 0;
+            best = best == 0 ? head : std::min(best, head);
+        }
+        if (p == "/") {
+            break;
+        }
+        const size_t slash = p.find_last_of('/');
+        p = (slash == std::string::npos || slash == 0) ? "/" : p.substr(0, slash);
+    }
+
+    if (best != 0) {
+        return best;
+    }
+
+    // cgroup v1 fallback (no hierarchy in /proc/self/cgroup)
+    size_t lim = 0, cur = 0;
+    FILE * f = nullptr;
+    if ((f = fopen("/sys/fs/cgroup/memory/memory.limit_in_bytes", "r")) != nullptr) {
+        unsigned long long v = 0;
+        if (fscanf(f, "%llu", &v) == 1 && v < (1ull << 60)) {
+            lim = (size_t) v;
+        }
+        fclose(f);
+    }
+    if (lim != 0 && (f = fopen("/sys/fs/cgroup/memory/memory.usage_in_bytes", "r")) != nullptr) {
+        if (fscanf(f, "%zu", &cur) != 1) {
+            cur = 0;
+        }
+        fclose(f);
+    }
+    return lim > cur ? lim - cur : 0;
+}
+
+void llama_model_loader::prepare_rocmfp4_load() {
+    if (!has_rocmfp4 || rocmfp4_dequant == 0) {
+        return;
+    }
+
+    // the converted tensor is written by us, so it needs a buffer of its own - never a mapping
+    if (use_mmap) {
+        use_mmap = false;
+        LLAMA_LOG_INFO("%s: --dequant-rocmfp4 f16 converts weights while loading, so mmap is disabled for this load\n", __func__);
+    }
+
+    // With mmap off EVERY tensor is resident, not only the converted ones: that is what the fit has to count.
+    const size_t resident = n_bytes - rocmfp4_src_bytes + rocmfp4_f16_bytes;
+
+    // available memory: the smaller of host headroom and cgroup headroom, because being inside a memory
+    // cgroup is the normal case on this box and MemAvailable there is a lie about what we may use
+    size_t avail = 0;
+    if (FILE * f = fopen("/proc/meminfo", "r")) {
+        char line[256];
+        while (fgets(line, sizeof(line), f)) {
+            if (sscanf(line, "MemAvailable: %zu kB", &avail) == 1) {
+                break;
+            }
+        }
+        fclose(f);
+        avail *= 1024;
+    }
+    const size_t cg_avail = llama_cgroup_headroom();
+    if (cg_avail != 0 && (avail == 0 || cg_avail < avail)) {
+        avail = cg_avail;
+    }
+
+    const double gib = 1024.0 * 1024.0 * 1024.0;
+    const size_t need = resident;
+
+    LLAMA_LOG_INFO("%s: --dequant-rocmfp4 f16 needs %.2f GiB resident: %.2f GiB of ROCmFP4 codes (type 100 4.5 bpw, "
+            "type 101 4.25 bpw) -> %.2f GiB as F16, plus %.2f GiB of the model's other tensors%s; %.2f GiB available "
+            "(%s). KV is not counted here: it is allocated by the context, not the loader.\n",
+            __func__,
+            need / gib, rocmfp4_src_bytes / gib, rocmfp4_f16_bytes / gib, (n_bytes - rocmfp4_src_bytes) / gib,
+            lazy.any() ? " (lazy tensors are counted anyway, so this is an upper bound)" : "",
+            avail / gib, cg_avail != 0 && cg_avail <= avail ? "cgroup-limited" : "MemAvailable");
+
+    if (avail != 0 && need > avail) {
+        throw std::runtime_error(format(
+                "--dequant-rocmfp4 f16 needs %.2f GiB resident (%.2f GiB of F16 weights, %.2f GiB of other tensors) "
+                "but only %.2f GiB is available; free memory, use a smaller checkpoint, or omit the flag to refuse "
+                "the model cleanly (engine#3851). KV is allocated later by the context and is not part of this "
+                "check",
+                need / gib, rocmfp4_f16_bytes / gib, (n_bytes - rocmfp4_src_bytes) / gib, avail / gib));
+    }
+}
+
 bool llama_model_loader::load_all_data(
         struct ggml_context * ctx,
         std::vector<ggml_backend_buffer_t> & bufs,
@@ -1840,6 +2002,30 @@ bool llama_model_loader::load_all_data(
         }
 
         size_t n_size = ggml_nbytes(cur);
+
+        // a tensor materialised by --dequant-rocmfp4 f16: read the 4-bit rows and convert them, never map them
+        {
+            const auto conv = rocmfp4_src.find(ggml_get_name(cur));
+            if (conv != rocmfp4_src.end()) {
+                const auto & file_c = files.at(weight->idx);
+                const int64_t row_dim  = cur->ne[0];
+                const int64_t nrows    = ggml_nrows(cur);
+                const size_t  blk_src  = ggml_type_size(conv->second);   // 18 B (type 100) or 17 B (type 101) per 32 values
+                const size_t  src_row  = (size_t) (row_dim / ggml_blck_size(conv->second)) * blk_src;
+                std::vector<uint8_t> src(src_row * (size_t) nrows);
+                file_c->seek(weight->offs, SEEK_SET);
+                file_c->read_raw(src.data(), src.size());
+                std::vector<ggml_fp16_t> dst((size_t) n_size / sizeof(ggml_fp16_t));
+                ggml_rocmfp4_dequant_f16(src.data(), dst.data(), nrows, row_dim, conv->second);
+                if (ggml_backend_buffer_is_host(cur->buffer)) {
+                    memcpy(cur->data, dst.data(), n_size);
+                } else {
+                    ggml_backend_tensor_set(cur, dst.data(), 0, n_size);
+                }
+                size_done += n_size;
+                continue;
+            }
+        }
 
         const bool from_mapping = use_mmap || lazy.has(cur);
 

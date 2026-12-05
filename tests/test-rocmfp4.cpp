@@ -114,6 +114,32 @@ static void test_ops() {
     }
 }
 
+
+// The load-time materialisation (--dequant-rocmfp4 f16) must be the dequantiser plus one cast, nothing else.
+static void test_dequant_f16() {
+    ggml_fp16_t out100[128];
+    ggml_rocmfp4_dequant_f16(k_bytes100, out100, 4, 32, GGML_TYPE_Q4_0_ROCMFP4);
+    int bad = 0;
+    for (int i = 0; i < 128; ++i) {
+        float f;
+        std::memcpy(&f, &k_ref100[i], 4);
+        if (out100[i] != ggml_fp32_to_fp16(f)) ++bad;
+    }
+    std::printf("%s F16 materialisation of type 100 equals dequantise-then-cast (%d mismatches)\n", bad == 0 ? "ok  " : "FAIL", bad);
+    if (bad) ++failures;
+
+    ggml_fp16_t out101[128];
+    ggml_rocmfp4_dequant_f16(k_bytes101, out101, 4, 32, GGML_TYPE_Q4_0_ROCMFP4_FAST);
+    bad = 0;
+    for (int i = 0; i < 128; ++i) {
+        float f;
+        std::memcpy(&f, &k_ref101[i], 4);
+        if (out101[i] != ggml_fp32_to_fp16(f)) ++bad;
+    }
+    std::printf("%s F16 materialisation of type 101 equals dequantise-then-cast (%d mismatches)\n", bad == 0 ? "ok  " : "FAIL", bad);
+    if (bad) ++failures;
+}
+
 int main() {
     {
         float out[128];
@@ -142,6 +168,7 @@ int main() {
     }
 
     test_ops();
+    test_dequant_f16();
 
     std::printf("%d failure(s)\n", failures);
     return failures ? 1 : 0;

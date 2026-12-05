@@ -533,6 +533,7 @@ struct common_params {
     std::string hf_token             = ""; // HF token (aka bearer token)                                   // NOLINT
     std::string loop_adapter         = ""; // looped recurrent depth adapter GGUF (adapter.type loop)       // NOLINT
     std::string ple_sidecar          = ""; // CIRUPLE1 PLE sidecar dir: the qwen4exp n-gram table, external  // NOLINT
+    int32_t rocmfp4_dequant          = 0;  // --dequant-rocmfp4 f16: materialise ggml types 100/101 as F16     // NOLINT
     std::string prompt               = "";                                                                  // NOLINT
     std::string system_prompt        = "";                                                                  // NOLINT
     std::string prompt_file          = ""; // store the external prompt file name                           // NOLINT

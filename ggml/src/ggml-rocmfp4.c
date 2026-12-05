@@ -13,6 +13,8 @@
 
 #include <math.h>
 #include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
 
 // ROCmFP4 stores a signed integer FP4-like codebook at half scale. E2M1-derived, with the largest
 // magnitude retuned from 12 to 10 after sampling Qwen3 dense tensors (publisher's own note).
@@ -59,4 +61,24 @@ void dequantize_row_q4_0_rocmfp4_fast(const block_rocmfp4_fast * GGML_RESTRICT x
             y[ib*QK_ROCMFP4 + j + QK_ROCMFP4/2]   = (float) rocmfp4_decode(x[ib].qs[j] >> 4)   * d;
         }
     }
+}
+
+// Convert a whole tensor of type 100/101 to F16, row by row, using the dequantiser above. The cast to
+// f16 is the only rounding, so the result equals dequantise-then-cast - which is what the loader stores.
+void ggml_rocmfp4_dequant_f16(const void * GGML_RESTRICT src, void * GGML_RESTRICT dst,
+                              int64_t nrows, int64_t row_dim, int src_type) {
+    const size_t block_size = src_type == GGML_TYPE_Q4_0_ROCMFP4 ? sizeof(block_rocmfp4) : sizeof(block_rocmfp4_fast);
+    const size_t row_bytes  = (size_t) (row_dim / QK_ROCMFP4) * block_size;
+    float * row = (float *) malloc((size_t) row_dim * sizeof(float));
+    ggml_fp16_t * out = (ggml_fp16_t *) dst;
+    for (int64_t r = 0; r < nrows; ++r) {
+        const void * srow = (const uint8_t *) src + (size_t) r * row_bytes;
+        if (src_type == GGML_TYPE_Q4_0_ROCMFP4) {
+            dequantize_row_q4_0_rocmfp4((const block_rocmfp4 *) srow, row, row_dim);
+        } else {
+            dequantize_row_q4_0_rocmfp4_fast((const block_rocmfp4_fast *) srow, row, row_dim);
+        }
+        ggml_fp32_to_fp16_row(row, out + (size_t) r * (size_t) row_dim, row_dim);
+    }
+    free(row);
 }
