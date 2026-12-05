@@ -446,6 +446,7 @@ llama_context::llama_context(
 
     if (!hparams.vocab_only) {
         // GPU backends
+        // a device can be listed more than once to give it several layer ranges, but it gets a single backend.
         for (size_t i = 0; i < model.devices.size(); ++i) {
             const auto & dev = model.devices[i];
             const bool seen = std::any_of(model.devices.begin(), model.devices.begin() + i,
