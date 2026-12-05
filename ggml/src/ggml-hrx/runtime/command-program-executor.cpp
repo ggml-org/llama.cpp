@@ -1798,11 +1798,18 @@ static Status record_completion_counter_fill(hrx_graph_t                        
         return status;
     }
 
-    hrx_graph_fill_buffer_node_attrs_t attrs = {
-        { allocation.buffer, commands.completion_counters.arena_offset, commands.completion_counters.byte_count },
-        0,
-        sizeof(uint32_t),
-    };
+    // hrx-system 5fbb30ba84 added `region` (the useful bytes inside dst). An all-zero region is normalized to a
+    // zero-length row (libhrx graph.c), i.e. a fill of NOTHING - the old three-field form filled all of dst. Left
+    // zero, the completion counters were never reset in graph replay, and every kernel that relies on the runtime
+    // zeroing them (the HIP gemv_add_norm last-workgroup norm) read stale counts: NaN / garbage decode on Qwen3.
+    hrx_graph_fill_buffer_node_attrs_t attrs = {};
+    attrs.dst                = { allocation.buffer, commands.completion_counters.arena_offset,
+                                 commands.completion_counters.byte_count };
+    attrs.pattern            = 0;
+    attrs.pattern_size       = sizeof(uint32_t);
+    attrs.region.row_length  = commands.completion_counters.byte_count;
+    attrs.region.row_count   = 1;
+    attrs.region.slice_count = 1;
     hrx_graph_node_t node = nullptr;
     if (ErrorResult error = take_status(hrx_graph_add_fill_buffer_node(graph, nullptr, 0, &attrs, &node))) {
         status.log("record completion counter fill: %s", error->c_str());
