@@ -3,6 +3,7 @@
 #include "llama-model.h"
 #include "llama-graph.h"
 #include "llama-model-loader.h"
+#include "treeflash-head.h"
 
 // note: almost all graphs require at least sqrtf, so include cmath globally
 #include <cmath>
@@ -1642,6 +1643,7 @@ struct llama_model_dflash : public llama_model_base {
         VARIANT_DFLASH2,
         VARIANT_DSPARK,
         VARIANT_LILICORR,
+        VARIANT_TREEFLASH,
     };
 
     enum backbone_type {
@@ -1661,6 +1663,11 @@ struct llama_model_dflash : public llama_model_base {
     void load_tensors_dflash2_conv();
     void load_tensors_dspark(int64_t n_vocab_draft);
     void load_tensors_lilicorr();
+    void load_tensors_treeflash();
+    llama_treeflash::weights treeflash_weights{};
+    struct {
+        ggml_tensor * token_bias, * rank_bias, * offsets, * scale, * outside, * same, * alpha;
+    } treeflash_calibration{};
     void load_tensors_layers_base();
     void load_tensors_layers_dsv4();
     void load_tensors_layers_mistral_large4();
@@ -1691,6 +1698,7 @@ struct llama_model_dflash : public llama_model_base {
         ggml_tensor * build_inp_tokens();
         ggml_tensor * build_layers(ggml_tensor * inp_tokens);
         ggml_tensor * build_logits(ggml_tensor * cur);
+        void build_shortlist(ggml_tensor * hidden);
         ggml_tensor * build_rope(ggml_tensor * cur, ggml_tensor * pos, int il);
     };
 
@@ -1708,6 +1716,10 @@ struct llama_model_dflash : public llama_model_base {
 
     struct graph_lilicorr : public graph_base {
         graph_lilicorr(const llm_graph_params & params);
+    };
+
+    struct graph_treeflash : public graph_base {
+        graph_treeflash(const llm_graph_params & params);
     };
 
     struct graph_dsv4 : public llama_model_deepseek4::graph {

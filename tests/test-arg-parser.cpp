@@ -295,6 +295,20 @@ static void test(void) {
     assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_SPECULATIVE));
     assert(params.speculative.draft.n_max == 123);
 
+    auto assert_tree_budget = [&](std::vector<std::string> args, int expected) {
+        common_params settings;
+        assert(common_params_parse(args.size(), list_str_to_char(args).data(), settings, LLAMA_EXAMPLE_SERVER));
+        assert(common_speculative_n_max(&settings.speculative) == expected);
+        assert(settings.speculative.need_n_rs_seq() == (uint32_t) expected);
+    };
+    assert_tree_budget({"server", "--spec-tree-head", "head.gguf"}, 7);
+    assert_tree_budget({"server", "--spec-tree-head", "head.gguf", "--spec-draft-n-max", "3"}, 3);
+    assert_tree_budget({"server", "--spec-draft-n-max", "3", "--spec-tree-head", "head.gguf"}, 3);
+    assert_tree_budget({"server", "--spec-tree-head", "head.gguf", "--spec-draft-n-max", "20"}, 7);
+    assert_tree_budget({"server", "--spec-tree-head", "head.gguf", "--spec-draft-n-max", "0"}, 0);
+    assert_tree_budget({"server", "--spec-type", "draft-treeflash"}, 7);
+    assert_tree_budget({"server", "--spec-draft-n-max", "3", "--spec-type", "draft-treeflash"}, 3);
+
     {
         common_params synth_params;
         argv = {"binary_name", "--spec-synth-len", "3.4"};

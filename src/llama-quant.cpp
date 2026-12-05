@@ -421,6 +421,11 @@ static bool tensor_allows_quantization(const llama_model_quantize_params * param
         quantize &= name.compare(0, 9, "decision.") != 0;
     }
 
+    // The embedded TreeFlash scorer requires its original F16 tables and F32 weights.
+    if (arch == LLM_ARCH_DFLASH) {
+        quantize &= name.rfind("treeflash.", 0) != 0;
+    }
+
     // do not quantize RWKV's small yet 2D weights
     quantize &= name.find("time_mix_first.weight") == std::string::npos;
     quantize &= name.find("time_mix_w0.weight") == std::string::npos;

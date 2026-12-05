@@ -123,6 +123,9 @@ struct llama_context {
 
     void set_embeddings (bool value);
     void set_embeddings_nextn(bool value, bool masked);
+    bool set_draft_shortlist(int32_t top_k);
+    bool treeflash_score(const float * hidden, const llama_token * candidates, const llama_token * parents,
+            const float * features, const float * historical, float * result);
     void set_embeddings_layer_inp(uint32_t lid, bool enable);
     void set_embeddings_layer_inp_dev(bool value);
 
@@ -162,7 +165,11 @@ struct llama_context {
                        ggml_status & ret);
 
     int encode(const llama_batch_ext & batch_inp);
-    int decode(const llama_batch_ext & batch_inp);
+    int decode(const llama_batch_ext & batch_inp, const std::shared_ptr<const llama_tree_batch> & tree = nullptr);
+    int decode_tree(const llama_batch_ext & batch, const int32_t * parents);
+    int commit_tree(int accepted);
+    void set_tree_history(bool enabled) { tree_history_enabled = enabled; }
+    const llama_tree_history_row * get_tree_history();
 
     // compat version
     int encode(const llama_batch & batch_inp);
@@ -242,6 +249,10 @@ struct llama_context {
             int64_t                          t_loop_start);
 
 private:
+    std::shared_ptr<const llama_tree_batch> pending_tree;
+    bool tree_history_enabled = false;
+    bool tree_history_ready = false;
+    std::array<llama_tree_history_row, llama_tree_batch::max_nodes> tree_history_rows;
     //
     // output
     //
@@ -456,6 +467,16 @@ private:
     std::vector<ggml_backend_t>             backend_ptrs;
     std::vector<ggml_backend_buffer_type_t> backend_buft;
     std::vector<size_t>                     backend_buf_exp_size; // expected buffer sizes
+
+    // The scorer depends on history features gathered using this round's candidate IDs.
+    // Its persistent graph shares the context's backends without evicting the backbone graph.
+    struct treeflash_compute {
+        ggml_context_ptr ctx;
+        ggml_backend_sched_ptr sched;
+        ggml_cgraph * graph;
+        ggml_tensor * hidden, * candidates, * parents, * features, * historical, * result;
+    };
+    std::unique_ptr<treeflash_compute> treeflash;
 
     // Separate arenas give batches with and without outputs distinct CUDA graph cache keys.
     std::array<llm_graph_result_ptr, 2> gf_res_prev;

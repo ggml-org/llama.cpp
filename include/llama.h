@@ -235,6 +235,7 @@ extern "C" {
         LLAMA_DFLASH_VARIANT_DFLASH2  = 1,
         LLAMA_DFLASH_VARIANT_DSPARK   = 2,
         LLAMA_DFLASH_VARIANT_LILICORR = 3,
+        LLAMA_DFLASH_VARIANT_TREEFLASH = 4,
     };
 
     // TODO: simplify (https://github.com/ggml-org/llama.cpp/pull/9294#pullrequestreview-2286561979)
@@ -1112,6 +1113,26 @@ extern "C" {
                              enum llama_process_type   type,
                               struct llama_batch_ext * batch);
 
+    // Evaluate up to eight candidate nodes in one Nemotron-H hybrid decoder pass.
+    // Use one sequence, one output per token, and consecutive positions starting
+    // immediately after its committed prefix. parents[0] = -1 and parents[i] < i.
+    // Allocate at least n_nodes - 1 recurrent snapshots. After a successful decode,
+    // call llama_tree_commit before decoding again, clearing memory, or restoring state.
+    // accepted_node=0 keeps only the root input.
+    LLAMA_API int32_t llama_decode_tree(struct llama_context * ctx,
+                                       const struct llama_batch_ext * batch, const int32_t * parents);
+    // One verification row, nine unordered candidates. The ninth detects ties at the top-eight cutoff.
+    struct llama_tree_history_row {
+        float ids[9];
+        float logits[9];
+        float probabilities[9]; // normalized over the entire vocabulary
+    };
+    LLAMA_API void llama_set_tree_history(struct llama_context * ctx, bool enabled);
+    // Rows are in batch order, valid through commit and until the next decode or encode.
+    LLAMA_API const struct llama_tree_history_row * llama_get_tree_history(struct llama_context * ctx);
+
+    LLAMA_API int32_t llama_tree_commit(struct llama_context * ctx, int32_t accepted_node);
+
     // Set the number of threads used for decoding
     // n_threads is the number of threads used for generation (single token)
     // n_threads_batch is the number of threads used for prompt and batch processing (multiple tokens)
@@ -1186,6 +1207,23 @@ extern "C" {
     // If masked == true,  output the embeddings only for the tokens with batch.logits != 0
     // If masked == false, output the embeddings for all tokens in the batch regardless of batch.logits
     LLAMA_API void llama_set_embeddings_nextn(struct llama_context * ctx, bool value, bool masked);
+
+    // For full, single-sequence blocks in TreeFlash or in LiLiCorr without anchor features,
+    // return normalized draft states in nextn rows 1..K. Row 0 contains [top_k token IDs,
+    // top_k log probabilities] for each draft position. Disables vocabulary-logit readback
+    // on these blocks. Zero disables the shortlist.
+    LLAMA_API bool llama_set_draft_shortlist(struct llama_context * ctx, int32_t top_k);
+
+    // Read the embedded depth-7 / top-20 TreeFlash head's F32 calibration tensors.
+    // Output lengths: vocabulary size, 42, 7*21*20, 7, 7, 7, 7.
+    LLAMA_API bool llama_treeflash_get_calibration(const struct llama_model * model, float * token_bias,
+            float * rank_bias, float * offsets, float * scale, float * outside, float * same, float * alpha);
+
+    // Evaluate the model's learned candidate scorer after request-local history lookup.
+    // Row-major inputs: [7, n_embd], [7, 20], [7, 21], [7, 21, 91], [7, 21, 20].
+    // result: [7, 21, 42] (pair interactions, candidate logits and two normalization parameters).
+    LLAMA_API bool llama_treeflash_score(struct llama_context * ctx, const float * hidden, const llama_token * candidates,
+            const llama_token * parents, const float * features, const float * historical, float * result);
 
     // Select which appended NextN block the DECODER_MTP graph runs (offset past
     // the trunk: il = n_layer() + offset). Used by the speculative NextN driver to

@@ -74,7 +74,7 @@ llama-server -m Qwen3-4B.gguf -md Qwen3-4B-DFlash.gguf \
 
 `--spec-draft-n-max` is clamped to the draft model's trained block size.
 
-DFlash2, DSpark and LiliCorr drafts are DFlash backbones with a head on the block, and the head is read from the draft model.
+DFlash2, DSpark, LiLiCorr and TreeFlash drafts are DFlash-family backbones with a head on the block. The head is read from the draft model.
 `draft-dflash` runs each of them with the driver of its head.
 The other spec types must match the head of the draft model: `draft-dspark` needs the Markov head, `draft-dflash2` the candidate selector and `draft-lilicorr` the candidate scorer. On a mismatch, speculative decoding is not initialized.
 Without `--spec-type`, the type is detected from the draft model.
@@ -176,6 +176,54 @@ llama-server -m target.gguf -md LiliCorr.gguf --spec-type draft-lilicorr -fa on 
 See:
 
 - #30506
+
+### TreeFlash with a LiLiCorr draft
+
+TreeFlash uses the LiLiCorr draft backbone and a separately trained, target-specific
+head. At each step the backbone proposes twenty candidates at each of seven future
+positions, breaking score ties by the lower token ID. By default the head chooses
+seven tokens and their parent links. For example, it can
+use two verifier rows for competing first tokens and spend the remaining rows on
+their likely continuations. The target processes the current token and all proposed
+candidates in one forward pass. Each candidate sees only its ancestors. The server
+keeps the branch that matches the target's sampled tokens and commits its attention
+cache and recurrent state.
+
+Convert a compatible depth-seven TreeFlash checkpoint once with the exact target GGUF
+that will be served. Conversion projects its token embeddings into the head's feature
+space. It requires PyTorch, NumPy and the repository's `gguf-py` dependencies.
+
+```bash
+python convert_treeflash_to_gguf.py --head head.pt --target target.gguf --draft LiLiCorr.gguf --outfile Bolt-TreeFlash.gguf
+llama-server -m target.gguf -md Bolt-TreeFlash.gguf --parallel 1 -fa on --jinja
+```
+
+The converter keeps the draft backbone and replaces its LiLiCorr scorer with the TreeFlash tensors.
+The server detects the embedded head automatically. If you already have a projected TreeFlash
+head GGUF for this target, use `--head-gguf tree-head.gguf` in place of `--head head.pt --target target.gguf`.
+The earlier three-file configuration is also supported with `-md LiLiCorr.gguf --spec-tree-head tree-head.gguf`.
+
+This path supports one server slot, a compatible eight-row LiLiCorr draft and a
+Nemotron-H or Nemotron-H-MoE target with recurrent snapshots. Set the microbatch
+size to at least eight.
+Use `--spec-draft-n-max N` to limit the number of nodes proposed per round.
+Values from one through seven stop the best-first tree builder after that many
+candidates. Zero disables proposals and values above seven use the full tree.
+The draft backbone always scores all seven future positions.
+The target backend extracts the most likely verifier tokens for the head's request
+history. Set `LLAMA_TREEFLASH_BACKEND_HISTORY=0` to compute this history from
+the raw logits on the host.
+At temperature 1 with the standard distribution sampler and no configured grammar,
+the proposer and target share Gumbel noise for each token ID and logical request
+position. That position continues increasing when the context window shifts.
+This helps the tree cover likely stochastic continuations. A fixed seed can
+produce different text from the stock sampler. Grammar-constrained requests and
+other sampling modes use the target's usual sampler. To benchmark
+the stock LiLiCorr chain, use the same server command with `-md LiLiCorr.gguf`.
+
+Verification uses the target's logits at each node. On quantized Bolt, the
+arithmetic of a batched tree and single-token decoding can differ enough to
+change a greedy choice, so exact token sequences can also differ at temperature zero.
 
 ### n-gram Cache (`ngram-cache`)
 
