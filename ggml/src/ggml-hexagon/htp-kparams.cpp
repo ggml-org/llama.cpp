@@ -1944,9 +1944,9 @@ static bool htp_kparams_solve_unary_impl(
     const size_t   src0_data_row_size = (size_t) src0->ne[0] * src0_elem_size;
     const size_t   src2_data_row_size = has_src2 ? (size_t) src2->ne[0] * src2_elem_size : 0;
     const uint32_t ne01               = (uint32_t) src0->ne[1];
-    const auto     is_slice_dma       = [&](const ggml_tensor * t, size_t row_bytes, bool is_contig) {
-        return !is_contig && ne01 > 1 && t->ne[2] > 1 && t->ne[3] == 1 &&
-               t->nb[1] == row_bytes && (row_bytes & 127) == 0;
+    const auto     is_slice_dma       = [](const ggml_tensor * t, size_t row_bytes, bool is_contig) {
+        return !is_contig && t->ne[1] > 1 && t->ne[2] > 1 && ggml_is_3d(t) &&
+               ggml_is_contiguous_to_2(t) && (row_bytes & 127) == 0;
     };
     const bool     src0_contig        = ggml_is_contiguous_1(src0);
     const bool     src1_contig        = (has_src1_mul && !broadcast_src1) ? ggml_is_contiguous_1(src1) : true;

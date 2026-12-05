@@ -1592,42 +1592,144 @@ static bool htp_is_fuseable_rms_norm_glu_op(uint32_t op) {
            op == HTP_OP_GLU_GEGLU  || op == HTP_OP_GLU_GEGLU_QUICK || op == HTP_OP_GLU_REGLU;
 }
 
+static uint32_t htp_unary_to_rms_norm_glu_op(uint32_t op) {
+    switch (op) {
+        case HTP_OP_UNARY_SILU:       return HTP_OP_GLU_SWIGLU;
+        case HTP_OP_UNARY_SIGMOID:    return HTP_OP_GLU_SIGMOID;
+        case HTP_OP_UNARY_GELU:       return HTP_OP_GLU_GEGLU;
+        case HTP_OP_UNARY_GELU_QUICK: return HTP_OP_GLU_GEGLU_QUICK;
+        case HTP_OP_UNARY_RELU:       return HTP_OP_GLU_REGLU;
+        default:                      return HTP_OP_INVALID;
+    }
+}
+
 static void htp_fuse_rms_norm_mul_glu(const struct ggml_hexagon_session * sess, std::vector<struct htp_opnode> & nodes) {
     for (size_t c = 0; c < nodes.size(); ++c) {
-        if (!htp_is_fuseable_rms_norm_glu_op(nodes[c].opcode) || nodes[c].inputs.size() != 2) {
-            continue;
-        }
-        const ggml_tensor * z        = nodes[c].inputs[0];
-        const ggml_tensor * norm_out = nodes[c].inputs[1];
-        const ggml_tensor * dst      = nodes[c].outputs[0];
-        if (!ggml_hexagon_tensor_is_fuseable(norm_out) || (norm_out->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+        if (htp_is_fuseable_rms_norm_glu_op(nodes[c].opcode) && nodes[c].inputs.size() == 2) {
+            const ggml_tensor * z        = nodes[c].inputs[0];
+            const ggml_tensor * norm_out = nodes[c].inputs[1];
+            const ggml_tensor * dst      = nodes[c].outputs[0];
+            if (!ggml_hexagon_tensor_is_fuseable(norm_out) || (norm_out->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+                continue;
+            }
+
+            size_t p = c;
+            for (size_t i = c; i > 0; --i) {
+                const size_t idx = i - 1;
+                if (nodes[idx].opcode == HTP_OP_RMS_NORM_MUL && nodes[idx].outputs[0] == norm_out) {
+                    p = idx;
+                    break;
+                }
+            }
+            if (p == c) {
+                continue;
+            }
+            if (nodes[p].fused.size() + 1 + nodes[c].fused.size() > HTP_OP_MAX_FUSED) {
+                continue;
+            }
+
+            const ggml_tensor * src0 = nodes[p].inputs[0];
+            const ggml_tensor * src1 = nodes[p].inputs[1];
+            if (htp_inputs_overlap_unsafe(nodes[p], dst, z) || htp_tensors_overlap(dst, src1)) {
+                continue;
+            }
+
+            const ggml_tensor * targets[]     = { norm_out };
+            const ggml_tensor * protected_t[] = { src0, src1, norm_out };
+            if (!htp_post_fuse_is_safe(nodes, p, c, targets, 1, protected_t, 3, 1u << 1)) {
+                continue;
+            }
+
+            htp_opnode cand = nodes[p];
+            cand.opcode     = HTP_OP_RMS_NORM_MUL_GLU;
+            cand.inputs.push_back(z);
+            cand.outputs[0] = dst;
+            cand.fused.push_back(nodes[c].node);
+            for (const ggml_tensor * f : nodes[c].fused) {
+                cand.fused.push_back(f);
+            }
+            cand.kparams<htp_unary_kernel_params>()->glu_op = nodes[c].opcode;
+            if (!htp_kparams_solve(sess, cand)) {
+                continue;
+            }
+
+            nodes[c] = std::move(cand);
+            nodes.erase(nodes.begin() + (ptrdiff_t) p);
+            --c;
             continue;
         }
 
-        size_t p = c;
-        for (size_t i = c; i > 0; --i) {
-            const size_t idx = i - 1;
-            if (nodes[idx].opcode == HTP_OP_RMS_NORM_MUL && nodes[idx].outputs[0] == norm_out) {
-                p = idx;
+        // Also match unfused RMS_NORM_MUL + UNARY + MUL (e.g. when strided z prevented standalone GLU fusion).
+        if (nodes[c].opcode != HTP_OP_MUL || nodes[c].inputs.size() != 2) {
+            continue;
+        }
+
+        size_t   p        = c;
+        size_t   u        = c;
+        uint32_t norm_idx = 0;
+        uint32_t act_idx  = 0;
+        uint32_t glu_op   = HTP_OP_INVALID;
+
+        for (uint32_t side = 0; side < 2; ++side) {
+            const ggml_tensor * t_norm = nodes[c].inputs[side];
+            const ggml_tensor * t_act  = nodes[c].inputs[1 - side];
+            if (!ggml_hexagon_tensor_is_fuseable(t_norm) || (t_norm->flags & GGML_TENSOR_FLAG_OUTPUT) ||
+                !ggml_hexagon_tensor_is_fuseable(t_act)  || (t_act->flags  & GGML_TENSOR_FLAG_OUTPUT)) {
+                continue;
+            }
+            size_t   cand_p = c;
+            size_t   cand_u = c;
+            uint32_t cand_g = HTP_OP_INVALID;
+            for (size_t i = c; i > 0; --i) {
+                const size_t idx = i - 1;
+                if (cand_p == c && nodes[idx].opcode == HTP_OP_RMS_NORM_MUL && nodes[idx].outputs[0] == t_norm) {
+                    cand_p = idx;
+                }
+                if (cand_u == c && nodes[idx].inputs.size() == 1 && nodes[idx].outputs[0] == t_act) {
+                    const uint32_t g = htp_unary_to_rms_norm_glu_op(nodes[idx].opcode);
+                    if (g != HTP_OP_INVALID && !(nodes[idx].kparams<htp_unary_kernel_params>()->flags & HTP_UNARY_FLAG_SCALE_BIAS)) {
+                        cand_u = idx;
+                        cand_g = g;
+                    }
+                }
+                if (cand_p != c && cand_u != c) {
+                    break;
+                }
+            }
+            if (cand_p != c && cand_u != c) {
+                p        = cand_p;
+                u        = cand_u;
+                norm_idx = side;
+                act_idx  = 1 - side;
+                glu_op   = cand_g;
                 break;
             }
         }
-        if (p == c) {
+        if (p == c || u == c) {
             continue;
         }
-        if (nodes[p].fused.size() + 1 + nodes[c].fused.size() > HTP_OP_MAX_FUSED) {
-            continue;
-        }
-
-        const ggml_tensor * src0 = nodes[p].inputs[0];
-        const ggml_tensor * src1 = nodes[p].inputs[1];
-        if (htp_inputs_overlap_unsafe(nodes[p], dst, z)) {
+        if (nodes[p].fused.size() + 1 + nodes[u].fused.size() + 1 + nodes[c].fused.size() > HTP_OP_MAX_FUSED) {
             continue;
         }
 
-        const ggml_tensor * targets[]     = { norm_out };
-        const ggml_tensor * protected_t[] = { src0, src1, norm_out };
-        if (!htp_post_fuse_is_safe(nodes, p, c, targets, 1, protected_t, 3, 1u << 1)) {
+        const ggml_tensor * src0     = nodes[p].inputs[0];
+        const ggml_tensor * src1     = nodes[p].inputs[1];
+        const ggml_tensor * norm_out = nodes[p].outputs[0];
+        const ggml_tensor * z        = nodes[u].inputs[0];
+        const ggml_tensor * act_out  = nodes[u].outputs[0];
+        const ggml_tensor * dst      = nodes[c].outputs[0];
+        if (htp_inputs_overlap_unsafe(nodes[p], dst, z) || htp_tensors_overlap(dst, src1)) {
+            continue;
+        }
+
+        const ggml_tensor * targets_p[]   = { norm_out };
+        const ggml_tensor * protected_p[] = { src0, src1, norm_out };
+        if (!htp_post_fuse_is_safe(nodes, p, c, targets_p, 1, protected_p, 3, 1u << norm_idx)) {
+            continue;
+        }
+        const ggml_tensor * targets_u[]   = { act_out };
+        const ggml_tensor * protected_u[] = { z, act_out };
+        if (!htp_post_fuse_is_safe(nodes, u, c, targets_u, 1, protected_u, 2, 1u << act_idx)) {
             continue;
         }
 
@@ -1635,18 +1737,25 @@ static void htp_fuse_rms_norm_mul_glu(const struct ggml_hexagon_session * sess, 
         cand.opcode     = HTP_OP_RMS_NORM_MUL_GLU;
         cand.inputs.push_back(z);
         cand.outputs[0] = dst;
+        cand.fused.push_back(nodes[u].node);
+        for (const ggml_tensor * f : nodes[u].fused) {
+            cand.fused.push_back(f);
+        }
         cand.fused.push_back(nodes[c].node);
         for (const ggml_tensor * f : nodes[c].fused) {
             cand.fused.push_back(f);
         }
-        cand.kparams<htp_unary_kernel_params>()->glu_op = nodes[c].opcode;
+        cand.kparams<htp_unary_kernel_params>()->glu_op = glu_op;
         if (!htp_kparams_solve(sess, cand)) {
             continue;
         }
 
         nodes[c] = std::move(cand);
-        nodes.erase(nodes.begin() + (ptrdiff_t) p);
-        --c;
+        const size_t hi = p > u ? p : u;
+        const size_t lo = p > u ? u : p;
+        nodes.erase(nodes.begin() + (ptrdiff_t) hi);
+        nodes.erase(nodes.begin() + (ptrdiff_t) lo);
+        c -= 2;
     }
 }
 
