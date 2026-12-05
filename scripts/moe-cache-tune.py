@@ -544,6 +544,12 @@ def tune(cmd, out, max_mib):
     model = next((cmd[i + 1] for i, a in enumerate(cmd[:-1]) if a in ("-m", "--model")), None)
     if model is None:
         sys.exit("the server command needs -m")
+    split_mode = os.environ.get("LLAMA_ARG_SPLIT_MODE", "layer")
+    for arg, value in zip(cmd, cmd[1:]):
+        if arg in ("-sm", "--split-mode", "--split_mode"):
+            split_mode = value
+    if split_mode == "tensor":
+        sys.exit("set --moe-cache-mib and --moe-cache-cpu-share manually with tensor split")
     os.makedirs(out, exist_ok=True)
     command = os.path.join(out, "command.txt")
     if os.path.isfile(command) and open(command).read() != shlex.join(cmd):
