@@ -394,13 +394,17 @@ public:
     // raw input must starts with CMD_CHILD_TO_ROUTER_STATE, followed by a JSON string
     // called from the monitor thread
     // payload per state:
+    //     state = downloading -> payload = {url, downloaded, total}, or {result: "download_finished" | "download_failed"} to end it
     //     state = loading     -> payload = {} (TODO: add progress info)
     //     state = ready       -> payload = model_info (json) with a "memory" field, or {} if wakeup from sleeping
     //     state = sleeping    -> payload = {}
     //     state = measuring   -> payload = {result: "measured", min, max} or {result: "failed", error}
-    void handle_child_state(const std::string & name, const std::string & raw_input);
+    void handle_child_state(const std::string & name, server_role_type role, const std::string & raw_input);
 
 private:
+    // end the download feed of an instance that pulls files while loading (thread-safe)
+    void finish_instance_download(const std::string & name, bool ok);
+
     // one thread watching every child; keep last, the destructor joins the thread
     std::unique_ptr<server_monitor> monitor;
 };
