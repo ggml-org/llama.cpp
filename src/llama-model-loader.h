@@ -127,8 +127,14 @@ struct llama_model_loader {
     std::map<std::string, llama_tensor_weight, weight_name_comparer> weights_map;
 
     // ROCmFP4/ROCmFPX: --dequant-rocmfp4 f16 materialises ggml types 100/101 as F16 while loading.
-    int rocmfp4_dequant = 0;
+    int32_t rocmfp4_dequant = 0;
     std::map<std::string, ggml_type> rocmfp4_src;   // tensor name -> the type the file carries
+    bool   has_rocmfp4 = false;
+    size_t rocmfp4_f16_bytes = 0;                   // what the materialised weights will occupy
+
+    // run once the tensor index is built: a converted tensor needs its own buffer (never a mapping), and the
+    // load is refused when the F16 table would not fit in the memory actually available
+    void prepare_rocmfp4_load();
     std::unordered_map<std::string, llama_model_kv_override> kv_overrides;
     const llama_model_tensor_buft_override * tensor_buft_overrides;
 
@@ -188,7 +194,8 @@ struct llama_model_loader {
         bool no_alloc,
         bool load_mtp,
         const llama_model_kv_override * param_overrides_p,
-        const llama_model_tensor_buft_override * param_tensor_buft_overrides_p);
+        const llama_model_tensor_buft_override * param_tensor_buft_overrides_p,
+        int32_t rocmfp4_dequant = 0);
 
     template<typename T>
     typename std::enable_if<std::is_integral<T>::value, bool>::type

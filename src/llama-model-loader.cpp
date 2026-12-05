@@ -547,7 +547,8 @@ llama_model_loader::llama_model_loader(
         bool no_alloc,
         bool load_mtp,
         const llama_model_kv_override * param_overrides_p,
-        const llama_model_tensor_buft_override * param_tensor_buft_overrides_p)
+        const llama_model_tensor_buft_override * param_tensor_buft_overrides_p,
+        int32_t rocmfp4_dequant)
         : metadata(meta), set_tensor_data(set_tensor_data), set_tensor_data_ud(set_tensor_data_ud) {
     int trace = 0;
     if (getenv("LLAMA_TRACE")) {
@@ -560,6 +561,7 @@ llama_model_loader::llama_model_loader(
         }
     }
 
+    this->rocmfp4_dequant = rocmfp4_dequant;
     tensor_buft_overrides = param_tensor_buft_overrides_p;
 
     this->use_mmap      = load_mode == LLAMA_LOAD_MODE_MMAP || load_mode == LLAMA_LOAD_MODE_MMAP_MLOCK || load_mode == LLAMA_LOAD_MODE_AUTO;
@@ -600,9 +602,13 @@ llama_model_loader::llama_model_loader(
                         tensor_name.c_str(), (int) cur->type));
             }
             if (cur->type == GGML_TYPE_Q4_0_ROCMFP4 || cur->type == GGML_TYPE_Q4_0_ROCMFP4_FAST) {
-                throw std::runtime_error(format(
-                        "tensor '%s' is a ROCmFP4 tensor (ggml type %d): these can be dequantised, not served yet (engine#3851)",
-                        tensor_name.c_str(), (int) cur->type));
+                if (rocmfp4_dequant == 0) {
+                    throw std::runtime_error(format(
+                            "tensor '%s' is a ROCmFP4 tensor (ggml type %d): these can be dequantised, not served yet (engine#3851); pass --dequant-rocmfp4 f16 to materialise them at load",
+                            tensor_name.c_str(), (int) cur->type));
+                }
+                has_rocmfp4 = true;
+                rocmfp4_f16_bytes += ggml_nelements(cur) * sizeof(ggml_fp16_t);
             }
             // make sure there is no duplicated tensor names
             if (weights_map.find(tensor_name) != weights_map.end()) {
@@ -612,6 +618,7 @@ llama_model_loader::llama_model_loader(
             n_bytes    += ggml_nbytes(cur);
             weights_map.emplace(tensor_name, llama_tensor_weight(files.back().get(), 0, metadata, cur));
         }
+        prepare_rocmfp4_load();
         auto paths = splits;
         uint16_t n_split = 0;
         size_t n_backbone = 1;
@@ -813,9 +820,13 @@ llama_model_loader::llama_model_loader(
                         tensor_name.c_str(), (int) cur->type));
             }
             if (cur->type == GGML_TYPE_Q4_0_ROCMFP4 || cur->type == GGML_TYPE_Q4_0_ROCMFP4_FAST) {
-                throw std::runtime_error(format(
-                        "tensor '%s' is a ROCmFP4 tensor (ggml type %d): these can be dequantised, not served yet (engine#3851)",
-                        tensor_name.c_str(), (int) cur->type));
+                if (rocmfp4_dequant == 0) {
+                    throw std::runtime_error(format(
+                            "tensor '%s' is a ROCmFP4 tensor (ggml type %d): these can be dequantised, not served yet (engine#3851); pass --dequant-rocmfp4 f16 to materialise them at load",
+                            tensor_name.c_str(), (int) cur->type));
+                }
+                has_rocmfp4 = true;
+                rocmfp4_f16_bytes += ggml_nelements(cur) * sizeof(ggml_fp16_t);
             }
             // make sure there is no duplicated tensor names
             if (weights_map.find(tensor_name) != weights_map.end()) {
@@ -825,6 +836,7 @@ llama_model_loader::llama_model_loader(
             n_bytes    += ggml_nbytes(cur);
             weights_map.emplace(tensor_name, llama_tensor_weight(files.back().get(), 0, metadata, cur));
         }
+        prepare_rocmfp4_load();
     } else {
         get_key(llm_kv(LLM_KV_GENERAL_ARCHITECTURE), arch_name, false);
         llm_kv = LLM_KV(llm_arch_from_string(arch_name));
@@ -899,7 +911,11 @@ llama_model_loader::llama_model_loader(
             case GGML_TYPE_PTQ1_0:  ftype = LLAMA_FTYPE_MOSTLY_PTQ1_0;  break;
             default:
                 {
-                    LLAMA_LOG_WARN("%s: unknown type %s\n", __func__, ggml_type_name(type_max));
+                    // a type ggml knows but llama has no ftype for (ROCmFP4 100/101, C1 45/46) is not an
+                    // unknown type: name it only when ggml itself cannot
+                    if (std::strcmp(ggml_type_name(type_max), "unknown") == 0) {
+                        LLAMA_LOG_WARN("%s: unknown type %s\n", __func__, ggml_type_name(type_max));
+                    }
                     ftype = LLAMA_FTYPE_ALL_F32;
                 } break;
         }
@@ -1711,6 +1727,41 @@ const void * llama_model_loader::load_data_range(const llama_tensor_weight & w, 
     return data;
 }
 
+void llama_model_loader::prepare_rocmfp4_load() {
+    if (!has_rocmfp4 || rocmfp4_dequant == 0) {
+        return;
+    }
+
+    // the converted tensor is written by us, so it needs a buffer of its own - never a mapping
+    if (use_mmap) {
+        use_mmap = false;
+        LLAMA_LOG_INFO("%s: --dequant-rocmfp4 f16 converts weights while loading, so mmap is disabled for this load\n", __func__);
+    }
+
+    size_t avail = 0;
+    if (FILE * f = fopen("/proc/meminfo", "r")) {
+        char line[256];
+        while (fgets(line, sizeof(line), f)) {
+            if (sscanf(line, "MemAvailable: %zu kB", &avail) == 1) {
+                break;
+            }
+        }
+        fclose(f);
+        avail *= 1024;
+    }
+
+    if (avail != 0 && rocmfp4_f16_bytes > avail) {
+        throw std::runtime_error(format(
+                "--dequant-rocmfp4 f16 needs %.2f GiB of F16 weights for the ROCmFP4 tensors but only %.2f GiB "
+                "is available; free memory, or omit the flag to refuse the model cleanly (engine#3851)",
+                rocmfp4_f16_bytes / 1024.0 / 1024.0 / 1024.0, avail / 1024.0 / 1024.0 / 1024.0));
+    }
+    LLAMA_LOG_INFO("%s: --dequant-rocmfp4 f16: %.2f GiB of codes -> %.2f GiB of F16 weights, %.2f GiB available\n",
+            __func__, (double) rocmfp4_f16_bytes / 1024.0 / 1024.0 / 1024.0 / 4.0 * 1.0625,
+            (double) rocmfp4_f16_bytes / 1024.0 / 1024.0 / 1024.0,
+            (double) avail / 1024.0 / 1024.0 / 1024.0);
+}
+
 bool llama_model_loader::load_all_data(
         struct ggml_context * ctx,
         std::vector<ggml_backend_buffer_t> & bufs,
@@ -1864,8 +1915,8 @@ bool llama_model_loader::load_all_data(
                 const auto & file_c = files.at(weight->idx);
                 const int64_t row_dim  = cur->ne[0];
                 const int64_t nrows    = ggml_nrows(cur);
-                const size_t  blk_size = conv->second == GGML_TYPE_Q4_0_ROCMFP4 ? 18 : 17;
-                const size_t  src_row  = (size_t) (row_dim / ggml_blck_size(conv->second)) * blk_size;
+                const size_t  blk_src  = ggml_type_size(conv->second);   // 18 B (type 100) or 17 B (type 101) per 32 values
+                const size_t  src_row  = (size_t) (row_dim / ggml_blck_size(conv->second)) * blk_src;
                 std::vector<uint8_t> src(src_row * (size_t) nrows);
                 file_c->seek(weight->offs, SEEK_SET);
                 file_c->read_raw(src.data(), src.size());
