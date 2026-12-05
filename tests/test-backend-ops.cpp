@@ -1448,10 +1448,10 @@ struct test_case {
         return false;
     }
 
-    test_status_t eval(ggml_backend_t backend1,
-                       ggml_backend_t backend2,
-                       const char *   op_names_filter,
-                       printer *      output_printer) {
+    virtual test_status_t eval(ggml_backend_t backend1,
+                               ggml_backend_t backend2,
+                               const char *   op_names_filter,
+                               printer *      output_printer) {
         mode = MODE_TEST;
 
         ggml_init_params params = {
@@ -4947,11 +4947,13 @@ struct test_l2_clip : public test_case {
 // columns, or SET_ROWS of the windows of n_slots rollback slots), SSM_CONV, the optional input-dependent taps of H heads,
 // the residual ADD and SCALE, and an optional residual add after it. with in_place, past is read from the state cell it
 // is stored to, as when the recurrent states are read in place from the cache
+// with cur_in_place, the residual add is in place over cur, so the conv writes its output over its input
 struct test_short_conv : public test_case {
     const int64_t C, Ts, S, H, n_slots;
     const bool    res;
     const int64_t K; // the conv width
     const bool    in_place;
+    const bool    cur_in_place;
 
     std::vector<ggml_tensor *> verify;
 
@@ -4964,12 +4966,12 @@ struct test_short_conv : public test_case {
     std::vector<ggml_tensor *> fusion_test_nodes() override { return verify; }
 
     std::string vars() override {
-        return VARS_TO_STR8(C, Ts, S, H, n_slots, res, K, in_place);
+        return VARS_TO_STR9(C, Ts, S, H, n_slots, res, K, in_place, cur_in_place);
     }
 
     test_short_conv(int64_t C = 1024, int64_t Ts = 1, int64_t S = 1, int64_t H = 0, int64_t n_slots = 0, bool res = false, int64_t K = 4,
-            bool in_place = false)
-        : C(C), Ts(Ts), S(S), H(H), n_slots(n_slots), res(res), K(K), in_place(in_place) {}
+            bool in_place = false, bool cur_in_place = false)
+        : C(C), Ts(Ts), S(S), H(H), n_slots(n_slots), res(res), K(K), in_place(in_place), cur_in_place(cur_in_place) {}
 
     // the inputs only: the rollback windows are an overlapping view
     void initialize_tensors(ggml_context * ctx) override {
@@ -5040,11 +5042,104 @@ struct test_short_conv : public test_case {
         }
         out = ggml_scale(ctx, ggml_add(ctx, cur, out), 1.0f/sqrtf((float) ((H ? 2 : 1)*K + 1)));
         if (res) {
-            out = ggml_add(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, C, T), out);
+            out = cur_in_place ? ggml_add_inplace(ctx, cur, out) : ggml_add(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, C, T), out);
         }
         ggml_set_name(out, "out");
         verify.push_back(out);
         return out;
+    }
+};
+
+// the short conv through the scheduler, which runs graph_optimize and so gives the fusion its scratch memory
+// compared with the same graph computed directly on the backend, without scratch memory
+struct test_short_conv_sched : public test_short_conv {
+    using test_short_conv::test_short_conv;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "SHORT_CONV_SCHED";
+    }
+
+    test_status_t eval(ggml_backend_t backend, ggml_backend_t backend_cpu, const char * op_names_filter,
+                       printer * output_printer) override {
+        mode = MODE_TEST;
+        if (!matches_filter(nullptr, op_names_filter)) {
+            return test_status_t::SKIPPED;
+        }
+        const auto report = [&](test_status_t status, const char * msg) {
+            print_test_result_locked(output_printer, test_result(ggml_backend_name(backend), op_desc(nullptr), vars(), "test",
+                status != test_status_t::NOT_SUPPORTED, status == test_status_t::OK, msg));
+            return status;
+        };
+
+        std::vector<float> results[2];
+        for (int scheduled = 0; scheduled < 2; ++scheduled) {
+            const ggml_init_params params = { ggml_tensor_overhead()*256 + ggml_graph_overhead(), NULL, true };
+            ggml_context_ptr ctx(ggml_init(params));
+            GGML_ASSERT(ctx);
+            gf = ggml_new_graph(ctx.get());
+            ggml_tensor * out   = build_graph(ctx.get());
+            ggml_tensor * state = ggml_get_tensor(ctx.get(), "state");
+            ggml_set_output(out);
+            ggml_set_output(state);
+            ggml_build_forward_expand(gf, out);
+            for (ggml_tensor * t = ggml_get_first_tensor(ctx.get()); t != NULL; t = ggml_get_next_tensor(ctx.get(), t)) {
+                if (!ggml_backend_supports_op(backend, t)) {
+                    return report(test_status_t::NOT_SUPPORTED, "not supported");
+                }
+            }
+
+            ggml_backend_buffer_ptr buf;
+            ggml_backend_sched_ptr  sched;
+            if (scheduled) {
+                ggml_backend_t backends[] = { backend, backend_cpu };
+                sched.reset(ggml_backend_sched_new(backends, NULL, 2, GGML_DEFAULT_GRAPH_SIZE, false, false));
+                for (ggml_tensor * t = ggml_get_first_tensor(ctx.get()); t != NULL; t = ggml_get_next_tensor(ctx.get(), t)) {
+                    ggml_backend_sched_set_tensor_backend(sched.get(), t, backend);
+                }
+                if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
+                    return report(test_status_t::FAIL, "scheduled graph allocation failed");
+                }
+            } else {
+                buf.reset(ggml_backend_alloc_ctx_tensors(ctx.get(), backend));
+                if (!buf) {
+                    return report(test_status_t::FAIL, "direct graph allocation failed");
+                }
+            }
+
+            // the same inputs in both runs, the scheduler does not allocate the tensors that are not in the graph
+            std::minstd_rand rng(42);
+            std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+            for (ggml_tensor * t = ggml_get_first_tensor(ctx.get()); t != NULL; t = ggml_get_next_tensor(ctx.get(), t)) {
+                if (t->op == GGML_OP_NONE && t->view_src == NULL) {
+                    std::vector<float> data(ggml_nelements(t));
+                    for (float & v : data) {
+                        v = dist(rng);
+                    }
+                    if (t->buffer) {
+                        ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
+                    }
+                }
+            }
+
+            const ggml_status status = scheduled ? ggml_backend_sched_graph_compute(sched.get(), gf) :
+                                                  ggml_backend_graph_compute(backend, gf);
+            if (status != GGML_STATUS_SUCCESS) {
+                return report(test_status_t::FAIL, "compute failed");
+            }
+            for (ggml_tensor * t : { state, out }) {
+                const size_t n0 = results[scheduled].size();
+                results[scheduled].resize(n0 + ggml_nelements(t));
+                ggml_backend_tensor_get(t, results[scheduled].data() + n0, 0, ggml_nbytes(t));
+            }
+        }
+
+        const double err = nmse(results[0].data(), results[1].data(), results[0].size());
+        if (!(err <= max_nmse_err())) {
+            const std::string msg = "NMSE = " + std::to_string(err) + " > " + std::to_string(max_nmse_err());
+            return report(test_status_t::FAIL, msg.c_str());
+        }
+        return report(test_status_t::OK, "");
     }
 };
 
@@ -12430,10 +12525,38 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     // past read in place from the state cell
     for (int64_t H : { 0, 8 }) {
-        for (int64_t Ts : { 1, 3, 33 }) {
+        for (int64_t Ts : { 1, 3, 8, 9, 33 }) {
             for (int64_t S : { 1, 2 }) {
                 test_cases.emplace_back(new test_short_conv(1024, Ts, S, H, 0, true, 4, true));
             }
+        }
+    }
+    // longer sequences: the threads split a sequence into runs, an in-place past needs the scratch memory of the scheduler
+    for (int64_t H : { 0, 8 }) {
+        for (bool res : { false, true }) {
+            for (bool in_place : { false, true }) {
+                test_cases.emplace_back(new test_short_conv(1024, 100, 1, H, 0, res, 4, in_place));
+                test_cases.emplace_back(new test_short_conv(256, 70, 2, H, 0, res, 4, in_place));
+                test_cases.emplace_back(new test_short_conv_sched(1024, 100, 1, H, 0, res, 4, in_place));
+                test_cases.emplace_back(new test_short_conv_sched(256, 70, 2, H, 0, res, 4, in_place));
+            }
+        }
+        for (int64_t Ts : { 1, 8, 9 }) {
+            test_cases.emplace_back(new test_short_conv_sched(1024, Ts, 2, H, 0, true, 4, true));
+        }
+        test_cases.emplace_back(new test_short_conv_sched(1024, 100, 2, H, 4, true));
+    }
+    // dst in place over cur: one thread runs up to 64 tokens in place, longer sequences are not fused
+    for (int64_t H : { 0, 8 }) {
+        for (bool in_place : { false, true }) {
+            for (int64_t Ts : { 3, 9, 64, 100 }) {
+                for (int64_t S : { 1, 2 }) {
+                    test_cases.emplace_back(new test_short_conv(1024, Ts, S, H, 0, true, 4, in_place, true));
+                }
+            }
+        }
+        for (int64_t Ts : { 9, 100 }) {
+            test_cases.emplace_back(new test_short_conv(1024, Ts, 2, H, 4, true, 4, false, true));
         }
     }
     for (int64_t T : { 1, 3 }) {
