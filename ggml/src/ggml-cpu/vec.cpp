@@ -422,6 +422,19 @@ void ggml_vec_dot_f16_f32(int n, float * GGML_RESTRICT s, size_t bs, const ggml_
     r = _mm_add_ps(r, _mm_movehl_ps(r, r));
     r = _mm_add_ss(r, _mm_movehdup_ps(r));
     sumf = _mm_cvtss_f32(r);
+#elif defined(__riscv_v) && (defined(__riscv_zvfh) || defined(__riscv_zvfhmin))
+    const size_t vlmax = __riscv_vsetvlmax_e32m4();
+    vfloat32m4_t vsum = __riscv_vfmv_v_f_f32m4(0.0f, vlmax);
+    for (size_t vl; i < n; i += (int) vl) {
+        vl = __riscv_vsetvl_e16m2(n - i);
+        const vfloat16m2_t vx16 = __riscv_vle16_v_f16m2((const _Float16 *) (x + i), vl);
+        const vfloat32m4_t vx32 = __riscv_vfwcvt_f_f_v_f32m4(vx16, vl);
+        const vfloat32m4_t vy32 = __riscv_vle32_v_f32m4(y + i, vl);
+        vsum = __riscv_vfmacc_vv_f32m4_tu(vsum, vx32, vy32, vl);
+    }
+    const size_t vl_red = __riscv_vsetvl_e32m4(n > 0 ? n : 1);
+    const vfloat32m1_t vzero = __riscv_vfmv_v_f_f32m1(0.0f, 1);
+    sumf = __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredusum_vs_f32m4_f32m1(vsum, vzero, vl_red));
 #elif defined(GGML_SIMD)
     // convert chunks of x to F32 and reuse the F32 SIMD dot
     // TODO: convert F16 to F32 in-register and fuse the dot (needs a new SIMD macro); also avoid the per-chunk call overhead for tiny k
