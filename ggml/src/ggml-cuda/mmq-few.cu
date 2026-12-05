@@ -1372,6 +1372,10 @@ static void ggml_cuda_mul_mat_q_few_wmma(ggml_backend_cuda_context & ctx, const 
     }
 }
 
+#if defined(GGML_USE_HIP)
+#include "mmq-few-dp4a.cuh"
+#endif // defined(GGML_USE_HIP)
+
 // NVFP4: whether src1 is 4-bit (the native FP4 MMA) or 8-bit.
 // 8-bit unless 4-bit is requested (GGML_CUDA_MMQ_PREC=q4 or by the graph): few-row batches are decode batches (one or more sequences,
 // draft tokens), whose precision should not depend on how many tokens are in the batch. 4-bit src1 changes the results much more.
@@ -1391,6 +1395,15 @@ void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor 
     GGML_ASSERT(nb00 == ggml_type_size(src0->type));
     GGML_ASSERT(nb10 == ggml_type_size(src1->type));
     GGML_ASSERT(nb0  == sizeof(float));
+
+#if defined(GGML_USE_HIP)
+    if (ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_VEGA20) {
+        GGML_ASSERT(!fusion);
+        mmq_few_dp4a::ggml_cuda_mul_mat_q_few(ctx, src0, src1, ids, dst);
+        return;
+    }
+#endif // defined(GGML_USE_HIP)
+
     GGML_ASSERT(ne00 % QK_K == 0);
 
     if (mmq_few_use_wmma(ggml_cuda_info().devices[ctx.device].cc)) {
@@ -1548,6 +1561,19 @@ bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor * 
     if (src0->type == GGML_TYPE_NVFP4 && !ggml_cuda_mmq_prec_src1_supported(prec_requested)) {
         return false;
     }
+
+#if defined(GGML_USE_HIP)
+    // TODO: tune and validate the crossover on other GCN targets before enabling them.
+    if (cc == GGML_CUDA_CC_VEGA20) {
+        // DP4A does not fold the scalar NVFP4 weight scale into the output.
+        const ggml_tensor * x_scale = src0->type == GGML_TYPE_NVFP4 ? ggml_get_src_scale(dst, 0) : nullptr;
+        if (x_scale && ggml_nelements(x_scale) == 1) {
+            return false;
+        }
+        return mmq_few_dp4a::ggml_cuda_should_use_mmq_few(src0, src1, ids);
+    }
+#endif // defined(GGML_USE_HIP)
+
     const bool fp4       = !ids && mmq_few_use_fp4(src0->type, prec_requested, cc);
     const int  min_ncols = ggml_cuda_mmq_few_min_ncols(src0->type, cc, src0->ne[0], ids != nullptr, fp4);
     if (min_ncols == 0 || ncols < min_ncols || ncols > MMQ_FEW_MAX_NCG*MMQ_FEW_NCOLS) {
