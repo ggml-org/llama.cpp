@@ -1,6 +1,11 @@
+import { cubicOut } from 'svelte/easing';
 import { prefersReducedMotion } from 'svelte/motion';
-import { fly, type TransitionConfig } from 'svelte/transition';
-import { SHEET_PAGE_SLIDE_MS, SHEET_PAGE_SLIDE_PX } from '../../../constants';
+import type { TransitionConfig } from 'svelte/transition';
+import {
+	SHEET_PAGE_FADE_IN_MS,
+	SHEET_PAGE_FADE_OUT_MS,
+	SHEET_PAGE_SLIDE_PX
+} from '../../../constants';
 
 /** A slide to the next page, or back to the previous one. */
 enum SlideDirection {
@@ -18,8 +23,26 @@ export interface SheetPagesState<P> {
 	pop(): void;
 	/** Back to the first page, for each time the sheet opens. */
 	reset(): void;
-	/** The slide between pages: the next one comes in from the right, the previous one from the left. */
+	/**
+	 * The change of page: the one left fades out, then the next fades in, sliding a little from the
+	 * right (the previous one from the left), so the two are never seen at once.
+	 */
 	transition(node: Element, params: { incoming: boolean }): TransitionConfig;
+}
+
+/** The page a sheet leaves, or its old title, fading out. */
+export function sheetPageFadeOut(): TransitionConfig {
+	return { css: (t) => `opacity: ${t}`, duration: SHEET_PAGE_FADE_OUT_MS };
+}
+
+/** What a sheet goes to fading in once the page it leaves is gone, sliding `x` px into place. */
+export function sheetPageFadeIn(x = 0): TransitionConfig {
+	return {
+		css: (t, u) => `opacity: ${t}; transform: translateX(${u * x}px)`,
+		delay: SHEET_PAGE_FADE_OUT_MS,
+		duration: SHEET_PAGE_FADE_IN_MS,
+		easing: cubicOut
+	};
 }
 
 /**
@@ -49,15 +72,10 @@ export function useSheetPages<P>(root: P): SheetPagesState<P> {
 		reset() {
 			stack = [root];
 		},
-		transition(node: Element, { incoming }: { incoming: boolean }) {
-			const offset = prefersReducedMotion.current ? 0 : SHEET_PAGE_SLIDE_PX;
-			const sign = incoming ? direction : -direction;
+		transition(_node: Element, { incoming }: { incoming: boolean }) {
+			if (!incoming) return sheetPageFadeOut();
 
-			return fly(node, {
-				duration: SHEET_PAGE_SLIDE_MS,
-				opacity: 0,
-				x: sign * offset
-			});
+			return sheetPageFadeIn(prefersReducedMotion.current ? 0 : direction * SHEET_PAGE_SLIDE_PX);
 		}
 	};
 }

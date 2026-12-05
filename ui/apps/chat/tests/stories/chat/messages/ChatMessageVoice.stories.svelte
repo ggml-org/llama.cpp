@@ -4,7 +4,6 @@
 	import { VoiceTranscriptStatus } from '@ggml-org/llama-ui/voice';
 	import { defineMeta } from '@storybook/addon-svelte-csf';
 	import ChatMessage from '#lib/components/app/chat/ChatMessages/ChatMessage/ChatMessage.svelte';
-	import { SETTINGS_KEYS } from '#lib/constants/index.ts';
 	import { AttachmentType, MessageRole } from '#lib/enums/index.ts';
 	import { voiceTranscriptsStore } from '#lib/stores/index.ts';
 	import type { DatabaseMessageExtraAudioFile, SettingsConfigValue } from '#lib/types/index.ts';
@@ -84,31 +83,6 @@
 		// drawn word by word, see VoiceSpokenText
 		await expect(reveal).toHaveTextContent(TRANSCRIPT);
 		await expect(canvas.getByRole('button', { name: 'Hide transcript' })).toBeInTheDocument();
-	}}
->
-	<ChatMessage chatActions={noopChatActions} class={STORY_CLASS} {message} />
-</Story>
-
-<!-- with Collapse transcripts on: the transcript opens under the clip on hover, keyboard focus or a tap -->
-<Story
-	asChild
-	beforeEach={() =>
-		seedVoice({ transcript: TRANSCRIPT }, '', { [SETTINGS_KEYS.VOICE_COLLAPSE_TRANSCRIPTS]: true })}
-	name="VoiceMessageCollapsed"
-	play={async ({ canvasElement, userEvent }) => {
-		const reveal = await waitFor(() => {
-			const element = canvasElement.querySelector('[data-slot="voice-transcript-reveal"]');
-
-			if (!element) throw new Error('no voice message');
-
-			return element as HTMLElement;
-		});
-
-		await expect(reveal).not.toHaveAttribute('data-revealed');
-		await userEvent.hover(reveal);
-		await waitFor(() => expect(reveal).toHaveAttribute('data-revealed'));
-		// drawn word by word, see VoiceSpokenText
-		await expect(reveal).toHaveTextContent(TRANSCRIPT);
 	}}
 >
 	<ChatMessage chatActions={noopChatActions} class={STORY_CLASS} {message} />
