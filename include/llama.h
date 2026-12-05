@@ -1180,39 +1180,6 @@ extern "C" {
     // graphs do not wait behind other conversations' queued verify work. [EXPERIMENTAL]
     LLAMA_API void llama_set_backend_direct(struct llama_context * ctx, bool direct);
 
-    // opt-in host-side timing of decode() phases (env LLAMA_HOST_TIMING=1; off: nothing is timed)
-    // the values are cumulative since the context was made, in microseconds (counts for the N_ fields)
-    enum llama_host_timing_field {
-        LLAMA_HOST_TIMING_DECODE = 0, // wall time inside decode() (llama_decode / llama_process DECODE)
-        LLAMA_HOST_TIMING_PREP,       // batch split + memory init_batch (cell search) + output buffer reserve
-        LLAMA_HOST_TIMING_BUILD,      // graph build + scheduler alloc, for graphs that were not reused
-        LLAMA_HOST_TIMING_INPUTS,     // set_inputs (token ids, positions, masks, recurrent state ids)
-        LLAMA_HOST_TIMING_COMPUTE,    // host time inside graph_compute (submission, CPU-backend splits such as GET_ROWS, blocking copies)
-        LLAMA_HOST_TIMING_OUTPUT,     // queueing the logits / embedding read-back and the output mapping
-        LLAMA_HOST_TIMING_SYNC,       // waiting in synchronize() outside decode() (device work and read-backs still in flight)
-        LLAMA_HOST_TIMING_N_DECODE,
-        LLAMA_HOST_TIMING_N_UBATCH,
-        LLAMA_HOST_TIMING_N_BUILD,
-        LLAMA_HOST_TIMING_N_TOKENS,
-        LLAMA_HOST_TIMING_N_OUTPUTS,
-        LLAMA_HOST_TIMING_SYNC_COMPUTE, // part of SYNC until the output device passed a marker recorded just before the
-                                        // logits read-back of the last ubatch (compute still in flight)
-        LLAMA_HOST_TIMING_SYNC_COPY,    // part of SYNC after that marker (the read-back tail); SYNC_COMPUTE + SYNC_COPY
-                                        // = SYNC for the synchronize() calls that found a marker
-        LLAMA_HOST_TIMING_LOGITS_BYTES, // bytes of logits copied to host memory (bulk read-backs + rows fetched later)
-        LLAMA_HOST_TIMING_N_ROWS_USED,  // output rows whose logits were handed out (first llama_get_logits[_ith] per row)
-        LLAMA_HOST_TIMING_IDS_FETCH,    // llama_set_ids_readback: time fetching rows kept on the device
-        LLAMA_HOST_TIMING_N_IDS_ROWS,   //   output rows whose logits stayed on the device (argmax code read back instead)
-        LLAMA_HOST_TIMING_N_IDS_FETCH,  //   of those, rows fetched later because their logits were asked for
-        LLAMA_HOST_TIMING_N_IDS_CHECK,  //   mode 2: rows whose device code was compared with the host argmax
-        LLAMA_HOST_TIMING_N_IDS_CHECK_BAD, // mode 2: rows where they differ
-        LLAMA_HOST_TIMING_N_HOST_ROWS,  // llama_set_logits_host: rows copied to host memory with the decode that would have kept them on the card
-        LLAMA_HOST_TIMING_COUNT,
-    };
-
-    // copies min(n, LLAMA_HOST_TIMING_COUNT) values into out; returns false (and copies nothing) if LLAMA_HOST_TIMING is unset
-    LLAMA_API bool llama_host_timing_get(const struct llama_context * ctx, int64_t * out, int32_t n);
-
     // opt-in speculative tape (qwen4exp recurrent layers; the server uses it with LLAMA_SRV_SPEC_TAPE): while a long
     // draft is verified, the inputs of every recurrent layer are copied into a per-sequence tape; after a partial
     // acceptance, with the pre-batch recurrent state restored (checkpoint), llama_spec_tape_rebuild runs only the
@@ -1387,7 +1354,7 @@ extern "C" {
     //   copied to host memory when they are asked for (llama_get_logits_ith / llama_get_logits), so every reader gets
     //   the same values as without this mode. Rows past n_rows (or of a ubatch with 1 output) are read back as before.
     // mode 2: self-check: logits are read back as before AND the codes; on the first access after a decode every row's
-    //   code is compared with the host argmax of its logits (LLAMA_HOST_TIMING_N_IDS_CHECK / _BAD, a warning per row)
+    //   code is compared with the host argmax of its logits (a warning per row)
     // mode 0: off (frees the buffer). Returns false if the buffer cannot be allocated (the mode stays 0).
     LLAMA_API bool llama_set_ids_readback(struct llama_context * ctx, int32_t mode, int32_t n_rows);
 

@@ -292,7 +292,7 @@ private:
     bool h_nextn_dev_alloc();
 
     // llama_set_ids_readback: copy row j (an output row after output_reorder) to host memory if it is still on the
-    // device; mark it as handed out (LLAMA_HOST_TIMING_N_ROWS_USED); run the mode 2 comparison once per decode
+    // device; mark it as handed out; run the mode 2 comparison once per decode
     void ids_fetch_row(int64_t j);
     void ids_check();
 
@@ -476,7 +476,7 @@ private:
     } dchain;
     std::vector<uint8_t> ids_have;    // 1 = a code was read back for this row
     std::vector<int32_t> ids_dev_row; // >= 0: logits_dev row holding the logits, host copy not made yet; -1: on host
-    std::vector<uint8_t> ids_used;    // 1 = logits handed out since the decode (LLAMA_HOST_TIMING_N_ROWS_USED)
+    std::vector<uint8_t> ids_used;    // 1 = logits handed out since the decode
 
     // llama_set_logits_topk (LLAMA_DEV_TOPK): state of the last decode's rows when their candidates were listed on the cards
     int32_t                topk_k     = 0;     // 0 = off
@@ -494,11 +494,6 @@ private:
     std::vector<float>     topk_bound;
     std::vector<int32_t>   topk_ids;
     std::vector<float>     topk_vals;
-
-    // LLAMA_HOST_TIMING=1: marker recorded on the output device just before the logits read-back of each ubatch
-    ggml_backend_event_ptr ev_ht_out;
-    ggml_backend_dev_t     ev_ht_out_dev = nullptr;
-    bool                   ev_ht_out_recorded = false;
 
     ggml_backend_sched_ptr sched;
 
@@ -644,8 +639,8 @@ private:
         bool                            ev_h_nextn_read_recorded    = false;
         int64_t                         n_queued_tokens    = 0;
         int64_t                         t_compute_start_us = 0;
-        // stagger-chain (gen-overlap-r3 on the release): the release's device argmax read-back and the host-timing
-        // read-back marker are per-decode state too; lanes > 0 get their own logits rows (llama_set_lanes)
+        // stagger-chain (gen-overlap-r3 on the release): the release's device argmax read-back
+        // is per-decode state too; lanes > 0 get their own logits rows (llama_set_lanes)
         int64_t                         ids_cap = 0;
         ggml_context_ptr                ctx_logits_dev;
         ggml_backend_buffer_ptr         buf_logits_dev;
@@ -657,9 +652,6 @@ private:
         std::vector<uint8_t>            ids_have;
         std::vector<int32_t>            ids_dev_row;
         std::vector<uint8_t>            ids_used;
-        ggml_backend_event_ptr          ev_ht_out;
-        ggml_backend_dev_t              ev_ht_out_dev      = nullptr;
-        bool                            ev_ht_out_recorded = false;
         bool                            logits_host        = false; // llama_set_logits_host
     };
     std::vector<lane_state> lanes;  // empty = lanes not in use
@@ -702,10 +694,6 @@ private:
     mutable int32_t n_reused = 0; // number of times the previous graph was reused
 
 public:
-    // opt-in host-side phase timing (LLAMA_HOST_TIMING=1), indexed by llama_host_timing_field
-    mutable int64_t ht_us[LLAMA_HOST_TIMING_COUNT] = {};
-    mutable bool    ht_in_decode = false;
-
     // opt-in speculative tape (llama_spec_tape_*): the recurrent memory, set on the first arm; nullptr = never used
     llama_memory_recurrent * spec_tape_mr = nullptr;
     std::set<const void *> spec_tape_res; // graph results built with tape copies: never reused

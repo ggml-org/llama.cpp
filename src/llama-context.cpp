@@ -869,24 +869,7 @@ void llama_context::ls_swap() {
     std::swap(gf_res_prev_active, gf_res_prev_active_alt);
 }
 
-// opt-in host-side phase timing (LLAMA_HOST_TIMING=1, see llama_host_timing_get): unset, no clock is read
-static bool llama_host_timing_on() {
-    static const bool on = [] { const char * e = getenv("LLAMA_HOST_TIMING"); return e != nullptr && atoi(e) != 0; }();
-    return on;
-}
-
-namespace {
-struct llama_ht_scope {
-    int64_t * acc;
-    int64_t   t0;
-    explicit llama_ht_scope(int64_t * a) : acc(a), t0(a ? ggml_time_us() : 0) {}
-    ~llama_ht_scope() { if (acc) { *acc += ggml_time_us() - t0; } }
-};
-}
-
 ggml_status llama_context::graph_compute_lockstep(bool batched) {
-    llama_ht_scope ht_compute(llama_host_timing_on() ? &ht_us[LLAMA_HOST_TIMING_COMPUTE] : nullptr);
-
     // called with the bundles swapped: sched_alt = the first ubatch's scheduler, sched = the second's
     int n_threads        = batched ? cparams.n_threads_batch : cparams.n_threads;
     ggml_threadpool_t tp = batched ? threadpool_batch        : threadpool;
@@ -1149,24 +1132,8 @@ void llama_context::synchronize() {
     }
 
     {
-        // waits inside decode() are counted in the phase they happen in
-        const bool ht_sync_on = llama_host_timing_on() && !ht_in_decode;
-        llama_ht_scope ht_sync(ht_sync_on ? &ht_us[LLAMA_HOST_TIMING_SYNC] : nullptr);
         direct_scope dsc(this); // gen-overlap r2: no-op unless llama_set_backend_direct
-        if (ht_sync_on && ev_ht_out_recorded) {
-            // split the wait at the marker recorded before the last logits read-back: the part before it is device
-            // work still in flight, the part after it is the read-back (and anything queued after it)
-            const int64_t t0 = ggml_time_us();
-            ggml_backend_event_synchronize(ev_ht_out.get());
-            const int64_t t1 = ggml_time_us();
-            ggml_backend_sched_synchronize(sched.get());
-            const int64_t t2 = ggml_time_us();
-            ht_us[LLAMA_HOST_TIMING_SYNC_COMPUTE] += t1 - t0;
-            ht_us[LLAMA_HOST_TIMING_SYNC_COPY]    += t2 - t1;
-        } else {
-            ggml_backend_sched_synchronize(sched.get());
-        }
-        ev_ht_out_recorded = false;
+        ggml_backend_sched_synchronize(sched.get());
     }
 
     // FIXME: if multiple single tokens are evaluated without a synchronization,
@@ -1319,7 +1286,7 @@ float * llama_context::get_logits() {
         topk_fetch_full();
     }
 
-    if (logits.data != nullptr && (ids_mode != 0 || llama_host_timing_on())) {
+    if (logits.data != nullptr && ids_mode != 0) {
         for (int64_t j = 0; j < n_outputs; ++j) {
             ids_fetch_row(j);
         }
@@ -1366,7 +1333,7 @@ float * llama_context::get_logits_ith(int32_t i) {
         }
 
         const int64_t j = output_resolve_row(i);
-        if (ids_mode != 0 || llama_host_timing_on()) {
+        if (ids_mode != 0) {
             ids_fetch_row(j);
         }
         if (topk_live && !topk_full) {
@@ -1419,18 +1386,11 @@ void llama_context::topk_fetch_full() {
     synchronize();
     const int64_t n_vocab = model.vocab.n_tokens();
     std::vector<float> tmp((size_t) topk_nrows * n_vocab);
-    const bool    ht = llama_host_timing_on();
-    const int64_t t0 = ht ? ggml_time_us() : 0;
     ggml_backend_tensor_get(topk_t_logits, tmp.data(), 0, tmp.size()*sizeof(float));
     for (int64_t j = 0; j < topk_nrows && j < (int64_t) topk_src.size(); ++j) {
         memcpy(logits.data + j*n_vocab, tmp.data() + (size_t) topk_src[j]*n_vocab, n_vocab*sizeof(float));
     }
     topk_full = true;
-    if (ht) {
-        ht_us[LLAMA_HOST_TIMING_IDS_FETCH]    += ggml_time_us() - t0;
-        ht_us[LLAMA_HOST_TIMING_N_IDS_FETCH]  += topk_nrows;
-        ht_us[LLAMA_HOST_TIMING_LOGITS_BYTES] += (int64_t) (tmp.size()*sizeof(float));
-    }
 }
 
 void llama_context::topk_build() {
@@ -1518,13 +1478,8 @@ void llama_context::ids_fetch_row(int64_t j) {
         ids_check();
     }
 
-    const bool ht_on = llama_host_timing_on();
-
     if ((size_t) j < ids_used.size() && !ids_used[j]) {
         ids_used[j] = 1;
-        if (ht_on) {
-            ht_us[LLAMA_HOST_TIMING_N_ROWS_USED]++;
-        }
     }
 
     if ((size_t) j >= ids_dev_row.size() || ids_dev_row[j] < 0) {
@@ -1532,7 +1487,6 @@ void llama_context::ids_fetch_row(int64_t j) {
     }
 
     // the row is still on the device: copy it to its place in the host logits, after the decode has finished
-    const int64_t t0 = ht_on ? ggml_time_us() : 0;
     synchronize();
 
     GGML_ASSERT(logits_dev != nullptr && logits.data != nullptr);
@@ -1540,12 +1494,6 @@ void llama_context::ids_fetch_row(int64_t j) {
     GGML_ASSERT(row_bytes == model.vocab.n_tokens()*sizeof(float));
     ggml_backend_tensor_get(logits_dev, logits.data + j*model.vocab.n_tokens(), (size_t) ids_dev_row[j]*row_bytes, row_bytes);
     ids_dev_row[j] = -1;
-
-    if (ht_on) {
-        ht_us[LLAMA_HOST_TIMING_IDS_FETCH]    += ggml_time_us() - t0;
-        ht_us[LLAMA_HOST_TIMING_N_IDS_FETCH]  += 1;
-        ht_us[LLAMA_HOST_TIMING_LOGITS_BYTES] += (int64_t) row_bytes;
-    }
 }
 
 void llama_context::ids_check() {
@@ -1555,20 +1503,13 @@ void llama_context::ids_check() {
     }
 
     const int64_t n_vocab = model.vocab.n_tokens();
-    const bool    ht_on   = llama_host_timing_on();
     for (int64_t j = 0; j < n_outputs && (size_t) j < ids_have.size(); ++j) {
         if (!ids_have[j]) {
             continue;
         }
         GGML_ASSERT(ids_dev_row[j] < 0); // mode 2 reads every row back
         const int32_t host = llama_argmax_strict_host(logits.data + j*n_vocab, n_vocab);
-        if (ht_on) {
-            ht_us[LLAMA_HOST_TIMING_N_IDS_CHECK]++;
-        }
         if (host != ids_code[j]) {
-            if (ht_on) {
-                ht_us[LLAMA_HOST_TIMING_N_IDS_CHECK_BAD]++;
-            }
             LLAMA_LOG_WARN("%s: output row %" PRId64 ": device argmax code %d, host %d (DIFFERENT)\n",
                     __func__, j, ids_code[j], host);
         }
@@ -2674,11 +2615,6 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         return nullptr;
     }
 
-    const bool ht_on = llama_host_timing_on();
-    if (ht_on) {
-        ht_us[LLAMA_HOST_TIMING_N_UBATCH]++;
-    }
-
     const int gc_n = gc_size();
     llm_graph_result * res = nullptr;
 
@@ -2738,11 +2674,6 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
                 }
             }
             gc_n_build++;
-
-            llama_ht_scope ht_build(ht_on ? &ht_us[LLAMA_HOST_TIMING_BUILD] : nullptr);
-            if (ht_on) {
-                ht_us[LLAMA_HOST_TIMING_N_BUILD]++;
-            }
 
             // drop before the reset: the graph's memory is reused and its pointer can repeat
             if (e->key != 0) {
@@ -2829,11 +2760,6 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
         n_reused++;
     } else {
-        llama_ht_scope ht_build(ht_on ? &ht_us[LLAMA_HOST_TIMING_BUILD] : nullptr);
-        if (ht_on) {
-            ht_us[LLAMA_HOST_TIMING_N_BUILD]++;
-        }
-
         gf_res_prev_active = nullptr;
         res->reset();
 
@@ -2874,8 +2800,6 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     // set the input data for the input tensors
     {
         //const auto t_start_us = ggml_time_us();
-        llama_ht_scope ht_inputs(ht_on ? &ht_us[LLAMA_HOST_TIMING_INPUTS] : nullptr);
-
         // FIXME this call causes a crash if any model inputs were not used in the graph and were therefore not allocated
         res->set_inputs(&ubatch);
 
@@ -3259,19 +3183,6 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         return encode(batch_inp);
     }
 
-    // LLAMA_HOST_TIMING=1: wall time of the whole call, and synchronize() calls inside it are not counted as SYNC
-    const bool ht_on = llama_host_timing_on();
-    struct ht_decode_guard {
-        bool & flag;
-        explicit ht_decode_guard(bool & fl, bool on) : flag(fl) { if (on) { flag = true; } }
-        ~ht_decode_guard() { flag = false; }
-    } ht_guard(ht_in_decode, ht_on);
-    llama_ht_scope ht_decode(ht_on ? &ht_us[LLAMA_HOST_TIMING_DECODE] : nullptr);
-    const int64_t ht_t_prep0 = ht_on ? ggml_time_us() : 0;
-    if (ht_on) {
-        ht_us[LLAMA_HOST_TIMING_N_DECODE]++;
-    }
-
     if (batch_inp.tokens.empty()) {
         LLAMA_LOG_ERROR("%s: n_tokens == 0\n", __func__);
         return -1;
@@ -3448,12 +3359,6 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         return -2;
     };
 
-    if (ht_on) {
-        ht_us[LLAMA_HOST_TIMING_PREP]      += ggml_time_us() - ht_t_prep0;
-        ht_us[LLAMA_HOST_TIMING_N_TOKENS]  += n_tokens_all;
-        ht_us[LLAMA_HOST_TIMING_N_OUTPUTS] += n_outputs_all;
-    }
-
     // start a new sampling transaction for this logical batch
     for (const auto & entry : sampling.samplers) {
         llama_sampler_backend_begin(entry.second);
@@ -3564,8 +3469,6 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         return -3;
     };
     const auto ls_post = [&](const llm_graph_result * res, const llama_ubatch & ubatch) {
-        llama_ht_scope ht_output(ht_on ? &ht_us[LLAMA_HOST_TIMING_OUTPUT] : nullptr);
-
         // plot the computation graph in dot format (for debugging purposes)
         //if (n_past%100 == 0) {
         //    ggml_graph_dump_dot(gf, NULL, "llama.dot");
@@ -3590,19 +3493,6 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
             float * logits_out = logits.data + n_outputs_prev*n_vocab;
 
-            // LLAMA_HOST_TIMING=1: a marker on the output device just before the read-back (see synchronize())
-            if (ht_on) {
-                ggml_backend_dev_t dev_res = ggml_backend_get_device(backend_res);
-                if (dev_res != ev_ht_out_dev) {
-                    ev_ht_out.reset(dev_res ? ggml_backend_event_new(dev_res) : nullptr);
-                    ev_ht_out_dev = dev_res;
-                }
-                if (ev_ht_out) {
-                    ggml_backend_event_record(ev_ht_out.get(), backend_res);
-                    ev_ht_out_recorded = true;
-                }
-            }
-
             // llama_set_ids_readback: the graph wrote this ubatch's logits to logits_dev rows
             // n_outputs_prev .. n_outputs_prev + n_outputs - 1 and computed their argmax codes (build_ids_dev);
             // read back the codes, and in mode 1 leave the logits on the device until they are asked for
@@ -3613,9 +3503,6 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             // llama_set_logits_host (the active lane): no rows stay on the card, the logits are read back with the decode
             // as for a ubatch that does not fit (queued under the lane tag; no later read-back of a row is needed)
             const bool ids_ub = ids_fits && !logits_host;
-            if (ids_fits && logits_host && ids_mode == 1 && ht_on) {
-                ht_us[LLAMA_HOST_TIMING_N_HOST_ROWS] += n_outputs;
-            }
             if (ids_ub) {
                 ggml_backend_t backend_ids = ggml_backend_sched_get_tensor_backend(sched.get(), t_ids);
                 GGML_ASSERT(backend_ids != nullptr);
@@ -3624,11 +3511,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                     ids_have[n_outputs_prev + i]    = 1;
                     ids_dev_row[n_outputs_prev + i] = ids_mode == 1 ? (int32_t) (n_outputs_prev + i) : -1;
                 }
-                if (ids_mode == 1) {
-                    if (ht_on) {
-                        ht_us[LLAMA_HOST_TIMING_N_IDS_ROWS] += n_outputs;
-                    }
-                } else {
+                if (ids_mode != 1) {
                     ids_check_pending = true;
                 }
             }
@@ -3653,9 +3536,6 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                     for (int64_t r = 0; r < n_outputs; ++r) {
                         topk_src[r] = (int32_t) r;
                     }
-                    if (ht_on) {
-                        ht_us[LLAMA_HOST_TIMING_LOGITS_BYTES] += (int64_t) np * n_outputs * (16 + 8*LLAMA_TOPK_CAP);
-                    }
                 }
             }
 
@@ -3663,9 +3543,6 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);
                 GGML_ASSERT((n_outputs_prev + n_outputs)*n_vocab <= (int64_t) logits.size);
                 ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
-                if (ht_on) {
-                    ht_us[LLAMA_HOST_TIMING_LOGITS_BYTES] += n_outputs*n_vocab*(int64_t) sizeof(float);
-                }
             }
         }
 
@@ -3898,8 +3775,6 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
     // set output mappings
     if (n_outputs > 0) {
-        llama_ht_scope ht_output(ht_on ? &ht_us[LLAMA_HOST_TIMING_OUTPUT] : nullptr);
-
         bool sorted_output = true;
 
         auto & out_ids = balloc->get_out_ids();
@@ -4112,12 +3987,12 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
 
     this->n_outputs = 0;
 
-    // llama_set_ids_readback / LLAMA_HOST_TIMING: per output row state of the new decode (host-only vectors;
+    // llama_set_ids_readback: per output row state of the new decode (host-only vectors;
     // ids_code, the read-back target, is sized once in set_ids_readback and not touched here)
     ids_rows_seen     = 0;
     ids_row0          = 0;
     ids_check_pending = false;
-    if (ids_mode != 0 || llama_host_timing_on()) {
+    if (ids_mode != 0) {
         const size_t n = cparams.n_outputs_max;
         if (ids_used.size() != n) {
             ids_used.assign(n, 0);
@@ -4570,8 +4445,6 @@ void llama_context::sched_graph_realloc(ggml_backend_sched_t sched, ggml_cgraph 
 ggml_status llama_context::graph_compute(
             ggml_cgraph * gf,
                    bool   batched) {
-    llama_ht_scope ht_compute(llama_host_timing_on() ? &ht_us[LLAMA_HOST_TIMING_COMPUTE] : nullptr);
-
     int n_threads       = batched ? cparams.n_threads_batch : cparams.n_threads;
     ggml_threadpool_t tp = batched ? threadpool_batch        : threadpool;
 
@@ -6206,11 +6079,10 @@ void llama_context::lane_swap(lane_state & l) {
     std::swap(ev_h_nextn_read_recorded,    l.ev_h_nextn_read_recorded);
     std::swap(n_queued_tokens,    l.n_queued_tokens);
     std::swap(t_compute_start_us, l.t_compute_start_us);
-    // stagger-chain: the release's ids read-back state (llama_set_ids_readback) and the host-timing read-back marker.
+    // stagger-chain: the release's ids read-back state (llama_set_ids_readback).
     // Without this the lanes shared the logits_dev rows, the argmax codes and the "row still on the card" map: lane B's
-    // decode overwrote lane A's rows before A's step was collected (LLAMA_SRV_SPEC_IDS_ONLY + LLAMA_SRV_STAGGER), and
-    // synchronize() of lane A waited for lane B's marker under LLAMA_HOST_TIMING
-    std::swap(ids_cap,            l.ids_cap);
+    // decode overwrote lane A's rows before A's step was collected (LLAMA_SRV_SPEC_IDS_ONLY + LLAMA_SRV_STAGGER)
+    std::swap(ids_cap,           l.ids_cap);
     std::swap(ctx_logits_dev,     l.ctx_logits_dev);
     std::swap(buf_logits_dev,     l.buf_logits_dev);
     std::swap(logits_dev,         l.logits_dev);
@@ -6221,10 +6093,7 @@ void llama_context::lane_swap(lane_state & l) {
     std::swap(ids_have,           l.ids_have);
     std::swap(ids_dev_row,        l.ids_dev_row);
     std::swap(ids_used,           l.ids_used);
-    std::swap(ev_ht_out,          l.ev_ht_out);
-    std::swap(ev_ht_out_dev,      l.ev_ht_out_dev);
-    std::swap(ev_ht_out_recorded, l.ev_ht_out_recorded);
-    std::swap(logits_host,        l.logits_host);
+    std::swap(logits_host,       l.logits_host);
 }
 
 // stagger-chain: logits rows of a lane > 0 for the device argmax read-back (called with that lane active).
@@ -6685,17 +6554,6 @@ size_t llama_spec_tape_describe(const llama_context * ctx, char * buf, size_t bu
         snprintf(buf, buf_size, "%s", d.c_str());
     }
     return d.size();
-}
-
-bool llama_host_timing_get(const llama_context * ctx, int64_t * out, int32_t n) {
-    if (!llama_host_timing_on() || ctx == nullptr || out == nullptr) {
-        return false;
-    }
-    const int32_t m = std::min<int32_t>(n, LLAMA_HOST_TIMING_COUNT);
-    for (int32_t i = 0; i < m; ++i) {
-        out[i] = ctx->ht_us[i];
-    }
-    return true;
 }
 
 float * llama_get_logits(llama_context * ctx) {
