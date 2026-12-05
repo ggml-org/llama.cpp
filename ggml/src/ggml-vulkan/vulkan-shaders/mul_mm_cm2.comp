@@ -30,6 +30,9 @@ layout (constant_id = 8) const uint MmABlockBytes = 2;
 
 #include "types.glsl"
 #include "utils.glsl"
+#ifndef MUL_MAT_ID
+#include "mul_mm_schedule.glsl"
+#endif
 
 layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
@@ -47,7 +50,6 @@ const uint BNover2 = BN / 2 >= BNmin ? BN / 2 : BNmin;
 const uint BNover4 = enable_smaller_matrices ? (BN / 4 >= BNmin ? BN / 4 : BNmin) : BNover2;
 layout (constant_id = 5) const uint ALIGNED = 0;
 layout (constant_id = 6) const uint subgroup_size = 32;
-#define GROUP_A_BUDGET (8u * 1024u * 1024u)
 
 #ifdef MULMAT_QUANT
 
@@ -329,7 +331,6 @@ void main() {
         ic = outer_tile - batch_idx * blocks_n;
     } else {
         const uint blocks_m = (p.M + BM - 1) / BM;
-        // L2-friendly workgroup scheduling
         const uint blocks_n = (p.N + BN - 1) / BN;
 #if defined(MULMAT_QUANT)
         const uint a_panel_bytes = (BM * p.K / mm_quant_k()) * MmABlockBytes;
@@ -340,15 +341,9 @@ void main() {
 #else
         const uint a_panel_bytes = (BM * p.K) / 2 + (BM * p.K) / 16;
 #endif
-        const uint group_m = clamp(GROUP_A_BUDGET / max(a_panel_bytes, 1u), 1u, min(blocks_m, 32u));
-        const uint tiles_per_group = group_m * blocks_n;
-        const uint lin = gl_WorkGroupID.y * blocks_m + (gl_WorkGroupID.x % blocks_m);
-        const uint group_id = lin / tiles_per_group;
-        const uint first_m = group_id * group_m;
-        const uint gsize = min(blocks_m - first_m, group_m);
-        const uint in_group = lin - group_id * tiles_per_group;
-        ir = first_m + in_group % gsize;
-        ic = in_group / gsize;
+        const uvec2 tile = remap_matmul_tile(blocks_m, blocks_n, a_panel_bytes, GROUP_A_BUDGET);
+        ir = tile.x;
+        ic = tile.y;
         batch_idx = gl_WorkGroupID.z + p.base_work_group_z;
         ik = group_idx / blocks_m;
     }

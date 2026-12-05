@@ -16,7 +16,6 @@ layout(constant_id = 4) const bool ALIGNED_A = true;
 #ifndef MUL_MAT_ID
 layout(constant_id = 5) const bool STAGE_AB = false;
 layout(constant_id = 15) const bool stream_k = false;
-const uint GROUP_A_BUDGET = 8u * 1024u * 1024u;
 #endif
 
 layout(binding = 0) readonly buffer A { uvec4 data_a[]; };
@@ -80,6 +79,10 @@ layout(push_constant) uniform parameter {
 #endif
 } p;
 
+#ifndef MUL_MAT_ID
+#include "mul_mm_schedule.glsl"
+#endif
+
 layout(buffer_reference, std430, buffer_reference_align = 1) readonly buffer DecodeF8 {
     uint8_t value;
 };
@@ -134,6 +137,16 @@ float scale_result(const in uint r, const in uint c, const in float value,
         result *= data_scale[m * p.stride_scale];
     }
     return result;
+}
+
+float store_dense_result(const in uint r, const in uint c, const in float value,
+                         const in uint m_base, const in uint n_base, const in uint d_offset) {
+    const uint m = m_base + r;
+    const uint n = n_base + c;
+    if (m < p.M && n < p.N) {
+        data_d[d_offset + n * p.stride_d + m] = value;
+    }
+    return value;
 }
 
 const uint STAGE_STRIDE = BK / 16 + 1;
@@ -232,66 +245,39 @@ void main() {
     const tensorViewNV<2, false, 1, 0> transpose = createTensorViewNV(2, false, 1, 0);
     const uint blocks_m = (p.M + BM - 1) / BM;
     const uint blocks_n = (p.N + BN - 1) / BN;
+    const uint a_panel_bytes = ALIGNED_A ? BM * 16u * clamp(p.stride_a, 1u, GROUP_A_BUDGET / (BM * 16u)) : 0u;
     const uint group = gl_WorkGroupID.x;
     uint work = group * p.work_units_per_group + min(group, p.groups_with_extra_unit);
     const uint work_end = work + p.work_units_per_group + uint(group < p.groups_with_extra_unit);
 
     do {
-        uint m_base, n_base, batch, k_begin, k_end;
-        uint split = 0;
-        if (stream_k) {
-            const uint tile = work / p.k_units_per_tile;
-            const uint tile_end = min(work_end, (tile + 1) * p.k_units_per_tile);
-            m_base = (tile % blocks_m) * BM;
-            n_base = (tile / blocks_m % blocks_n) * BN;
-            batch = tile / blocks_m / blocks_n;
-            k_begin = (work - tile * p.k_units_per_tile) * 256;
-            k_end = (tile_end - tile * p.k_units_per_tile) * 256;
-            work = tile_end;
-        } else {
-            uint m_tile = group % blocks_m;
-            uint n_tile = gl_WorkGroupID.y;
-            if (ALIGNED_A && blocks_n > 1) {
-                const uint group_m = clamp((GROUP_A_BUDGET / (BM * 16)) / max(p.stride_a, 1u), 1u, 32u);
-                if (group_m < blocks_m) {
-                    const uint tiles_per_group = group_m * blocks_n;
-                    const uint lin = n_tile * blocks_m + m_tile;
-                    const uint group_id = lin / tiles_per_group;
-                    const uint first_m = group_id * group_m;
-                    const uint gsize = min(blocks_m - first_m, group_m);
-                    const uint in_group = lin - group_id * tiles_per_group;
-                    m_tile = first_m + in_group % gsize;
-                    n_tile = in_group / gsize;
-                }
-            }
-            m_base = m_tile * BM;
-            n_base = n_tile * BN;
-            batch = gl_WorkGroupID.z + p.base_work_group_z;
-            split = group / blocks_m;
-            k_begin = split * p.k_split;
-            k_end = min(p.K, k_begin + p.k_split);
-        }
+        const matmul_tile tile = stream_k
+            ? next_stream_k_tile(blocks_m, blocks_n, p.k_units_per_tile, work, work_end)
+            : split_k_tile(blocks_m, blocks_n, a_panel_bytes, p.K, p.k_split, p.base_work_group_z);
+        const uint m_base = tile.m * BM;
+        const uint n_base = tile.n * BN;
+        a_offset = ((tile.batch % p.ne12) / p.broadcast2) * p.batch_stride_a +
+                   ((tile.batch / p.ne12) / p.broadcast3) * p.stride_a_3;
+        const uint b_offset = tile.batch * p.batch_stride_b;
+        coopmat<float, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator> sum = mul_tile(m_base, n_base, p.N, b_offset, tile.k_begin, tile.k_end);
 
-        a_offset = ((batch % p.ne12) / p.broadcast2) * p.batch_stride_a +
-                   ((batch / p.ne12) / p.broadcast3) * p.stride_a_3;
-        const uint b_offset = batch * p.batch_stride_b;
-        coopmat<float, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator> sum = mul_tile(m_base, n_base, p.N, b_offset, k_begin, k_end);
-
-        if (stream_k && k_end < p.K) {
+        if (stream_k && tile.k_end < p.K) {
             const tensorLayoutNV<2> layout_s = setTensorLayoutDimensionNV(createTensorLayoutNV(2), BN, BM);
             coopMatStoreTensorNV(sum, data_scratch, group * BM * BN, layout_s, transpose);
         } else {
             if (!stream_k && p.k_split == p.K) {
                 coopMatPerElementNV(sum, sum, scale_result, m_base, n_base, b_offset);
             }
-            const uint d_offset = (batch + split * p.num_batches) * p.batch_stride_d;
-            const uint d_remainder = d_offset % 4;
-            const tensorLayoutNV<2, gl_CooperativeMatrixClampModeConstantNV> layout_d =
-                setTensorLayoutStrideNV(setTensorLayoutDimensionNV(createTensorLayoutNV(2, gl_CooperativeMatrixClampModeConstantNV),
-                                                                  p.N, p.M + d_remainder), p.stride_d, 1);
-            // The base pointer must be 16-byte aligned; the slice offset need not be.
-            coopMatStoreTensorNV(sum, data_d, d_offset - d_remainder,
-                                sliceTensorLayoutNV(layout_d, n_base, BN, m_base + d_remainder, BM), transpose);
+            const uint d_offset = (tile.batch + tile.split * p.num_batches) * p.batch_stride_d;
+            if (d_offset % 4 == 0) {
+                const tensorLayoutNV<2, gl_CooperativeMatrixClampModeConstantNV> layout_d =
+                    setTensorLayoutStrideNV(setTensorLayoutDimensionNV(createTensorLayoutNV(2, gl_CooperativeMatrixClampModeConstantNV),
+                                                                      p.N, p.M), p.stride_d, 1);
+                coopMatStoreTensorNV(sum, data_d, d_offset,
+                                    sliceTensorLayoutNV(layout_d, n_base, BN, m_base, BM), transpose);
+            } else {
+                coopMatPerElementNV(sum, sum, store_dense_result, m_base, n_base, d_offset);
+            }
         }
     } while (stream_k && work < work_end);
 #endif
