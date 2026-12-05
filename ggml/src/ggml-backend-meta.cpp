@@ -726,7 +726,10 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
                     break;
                 }
             }
-            if (all_strides_the_same) {
+            // a view that takes only part of a repeated split along the split axis has fewer repetitions
+            const bool cuts_repeats = axis >= 0 && axis < GGML_MAX_DIMS && src_ss[0].nr[0] > 1 &&
+                tensor->ne[axis] != tensor->src[0]->ne[axis];
+            if (all_strides_the_same && !cuts_repeats) {
                 return src_ss[0];
             }
         }
@@ -911,6 +914,30 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
         // so a head-aligned split on the input cache lands on axis 2 here.
         GGML_ASSERT(src_ss[5].axis == GGML_BACKEND_SPLIT_AXIS_2 || src_ss[5].axis == GGML_BACKEND_SPLIT_AXIS_1 || src_ss[5].axis == GGML_BACKEND_SPLIT_AXIS_0);
         return {GGML_BACKEND_SPLIT_AXIS_0, {0}, {1}, 1};
+    };
+
+    auto handle_ssm_scan = [&](const std::vector<ggml_backend_meta_split_state> & src_ss) -> ggml_backend_meta_split_state {
+        // srcs: s, x, dt, A, B, C, ids
+        bool all_mirrored = true;
+        for (int i = 0; i < 6; i++) {
+            all_mirrored = all_mirrored && src_ss[i].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED;
+        }
+        if (all_mirrored) {
+            return src_ss[0];
+        }
+        GGML_ASSERT(tensor->src[3]->ne[0] == 1); // Mamba-2 only, Mamba-1 has one A value per channel
+        GGML_ASSERT(src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_2); // s  [d_state, head_dim, n_head, n_slots]
+        GGML_ASSERT(src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_1); // x  [head_dim, n_head, n_seq_tokens, n_seqs]
+        GGML_ASSERT(src_ss[2].axis == GGML_BACKEND_SPLIT_AXIS_0); // dt [n_head, n_seq_tokens, n_seqs]
+        GGML_ASSERT(src_ss[3].axis == GGML_BACKEND_SPLIT_AXIS_1); // A  [1, n_head]
+        GGML_ASSERT(src_ss[4].axis == GGML_BACKEND_SPLIT_AXIS_1); // B  [d_state, n_group, n_seq_tokens, n_seqs]
+        GGML_ASSERT(src_ss[5].axis == GGML_BACKEND_SPLIT_AXIS_1); // C  [d_state, n_group, n_seq_tokens, n_seqs]
+        GGML_ASSERT(src_ss[6].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
+        // the 1-D result is y and then the states, both are rows of head_dim*n_head values,
+        // so each device has the same fraction of every row
+        const int64_t row = tensor->src[1]->ne[0] * tensor->src[1]->ne[1];
+        GGML_ASSERT(ggml_nelements(tensor) % row == 0);
+        return {GGML_BACKEND_SPLIT_AXIS_0, {0}, {uint32_t(ggml_nelements(tensor) / row)}, 1};
     };
 
     auto calculate_split_state = [&]() -> ggml_backend_meta_split_state {
@@ -1171,7 +1198,9 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
             case GGML_OP_SSM_CONV: {
                 split_state = handle_ssm_conv(src_ss);
             } break;
-            case GGML_OP_SSM_SCAN:
+            case GGML_OP_SSM_SCAN: {
+                split_state = handle_ssm_scan(src_ss);
+            } break;
             case GGML_OP_WIN_PART:
             case GGML_OP_WIN_UNPART:
             case GGML_OP_GET_REL_POS:
