@@ -44,16 +44,10 @@ static constexpr KernelCatalogRef kMulMatF32F32DecodePlanesWave64Kernel =
 // wide would be one launch whose tail decides the whole layer.
 static constexpr int64_t kMulMatDecodePlanesMax = 512;
 
-// GUARD (engine #3809, fork #557): the decode matvec kernels are refused for IQ4_NL weights on the owned-group SDK
-// until the page fault behind dense.iq4_nl.f32_f32_decode_wave64.1.1024.640 is proven fixed on hardware. That case
-// faulted the GPU twice on 2026-12-04 and the second fault hung strixhalo. A bounds-checked CPU replay of the kernel's
-// index arithmetic found and fixed one real out-of-bounds read (input_size % 256 != 0, the dequant block taken from
-// the lane's block instead of its clamped k), and every HRX allocation now carries a 256-byte tail, but the faulting
-// shape itself reads exactly to the last byte of its page-multiple buffers in the replay, so neither change is proven
-// to be its fix. Refused here, an IQ4_NL matvec takes the next matcher (the dense WMMA kernel, or the CPU), which is
-// slower and correct. Lift the guard only with a hardware run of that case in an attended window.
+// The IQ4_NL decode guard lives in dispatch-mul-mat-weight-format.h (common_decode_matvec_format_refused), shared with
+// the k-quant decode matchers.
 static bool decode_matvec_format_refused(CommonMulMatWeightFormat format) {
-    return format == CommonMulMatWeightFormat::IQ4_NL;
+    return common_decode_matvec_format_refused(format);
 }
 static constexpr KernelCatalogRef kMulMatAddF32F32DecodeWave64Kernel =
     GGML_HRX_KERNEL_REF("loom_libs", "ggml_mul_mat_add_f32_f32_decode_wave64");

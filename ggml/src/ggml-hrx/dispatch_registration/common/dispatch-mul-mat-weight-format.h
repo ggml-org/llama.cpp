@@ -42,6 +42,14 @@ enum class CommonMulMatWeightFormat {
     F32,
 };
 
+// GUARD (engine #3809, fork #557): decode matvec kernels are refused for IQ4_NL weights on the owned-group SDK until
+// the page fault behind dense.iq4_nl.f32_f32_decode_wave64.1.1024.640 (2026-12-04; the second fault hung strixhalo) is
+// proven fixed on hardware in an attended window. A refused matvec takes the next matcher (dense WMMA or the CPU).
+// Used by the dense decode matchers (dispatch-mul-mat.cpp) and the k-quant decode family (dispatch-kquant-decode.cpp).
+inline bool common_decode_matvec_format_refused(CommonMulMatWeightFormat format) {
+    return format == CommonMulMatWeightFormat::IQ4_NL;
+}
+
 inline bool common_mul_mat_format_for_type(ggml_type type, CommonMulMatWeightFormat & format) {
     switch (type) {
         case GGML_TYPE_Q1_0:
