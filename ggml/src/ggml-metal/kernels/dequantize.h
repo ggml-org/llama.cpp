@@ -344,38 +344,35 @@ void dequantize_q8_0_t4(device const block_q8_0 *xb, short il, thread type4 & re
     reg = (type4) (float4(qs[il]) * d);
 }
 
+// The second half contains E2M1 values divided by two. With scale byte zero,
+// look them up directly and multiply by the smallest normal FP32 scale.
+// Computing the half factor inline can lose normal results on Metal.
+constexpr constant static float mxfp4_decode[32] = {
+    0, 0.5, 1, 1.5, 2, 3, 4, 6, 0.0, -0.5, -1, -1.5, -2, -3, -4, -6,
+    0, 0.25, 0.5, 0.75, 1, 1.5, 2, 3, 0.0, -0.25, -0.5, -0.75, -1, -1.5, -2, -3,
+};
+
+static inline float4 dequantize_mxfp4_quad(device const uint8_t * qs, uint8_t shift, uint8_t e) {
+    const uint offset = e == 0 ? 16 : 0;
+    float4 values;
+    for (int i = 0; i < 4; ++i) {
+        values[i] = mxfp4_decode[offset + ((qs[i] >> shift) & 0x0F)];
+    }
+    return values * as_type<float>(max(uint(e), 1u) << 23);
+}
+
 template <typename type4x4>
 void dequantize_mxfp4(device const block_mxfp4 * xb, short il, thread type4x4 & reg) {
-    device const uint8_t * q2 = (device const uint8_t *)xb->qs;
-
-    const float d = e8m0_to_fp32(xb->e);
-    const uint8_t shr = il >= 1 ? 4 : 0;
-
     float4x4 reg_f;
-
     for (int i = 0; i < 4; ++i) {
-        reg_f[i][0] = d * kvalues_mxfp4_f[(q2[4*i + 0] >> shr) & 0x0F];
-        reg_f[i][1] = d * kvalues_mxfp4_f[(q2[4*i + 1] >> shr) & 0x0F];
-        reg_f[i][2] = d * kvalues_mxfp4_f[(q2[4*i + 2] >> shr) & 0x0F];
-        reg_f[i][3] = d * kvalues_mxfp4_f[(q2[4*i + 3] >> shr) & 0x0F];
+        reg_f[i] = dequantize_mxfp4_quad(xb->qs + 4*i, il >= 1 ? 4 : 0, xb->e);
     }
-
     reg = (type4x4) reg_f;
 }
 
 template <typename type4>
 void dequantize_mxfp4_t4(device const block_mxfp4 * xb, short il, thread type4 & reg) {
-    device const uint8_t * q2 = (device const uint8_t *)xb->qs;
-
-    const float d = e8m0_to_fp32(xb->e);
-    const short il4 = il%4;
-
-    const uint8_t shr = il >= 4 ? 4 : 0;
-
-    reg[0] = d * kvalues_mxfp4_f[(q2[4*il4 + 0] >> shr) & 0x0F];
-    reg[1] = d * kvalues_mxfp4_f[(q2[4*il4 + 1] >> shr) & 0x0F];
-    reg[2] = d * kvalues_mxfp4_f[(q2[4*il4 + 2] >> shr) & 0x0F];
-    reg[3] = d * kvalues_mxfp4_f[(q2[4*il4 + 3] >> shr) & 0x0F];
+    reg = (type4) dequantize_mxfp4_quad(xb->qs + 4*(il%4), il >= 4 ? 4 : 0, xb->e);
 }
 
 // NVFP4: 64 weights per block split into four 16-weight sub-blocks, each with its own UE4M3 scale.
