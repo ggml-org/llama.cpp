@@ -8708,7 +8708,6 @@ struct sycl_qsa_memo {
     int32_t *    cells   = nullptr;  // [cap, r]   cell ids each block was computed with (-1: never)
     int32_t *    pos     = nullptr;  // [cap, 4]   rope positions each block was computed with
     uint8_t *    dirty   = nullptr;  // [n_rows]   cells written since the last update
-    int32_t *    counter = nullptr;  // recomputed blocks (check mode)
     bool         valid   = false;
     std::array<int32_t, 20> params{};  // what the memo was computed with: weights, eps, scale/bias, rope params
 };
@@ -8992,7 +8991,7 @@ static inline float qsa_rope_yarn_ramp(const float low, const float high, const 
 
 static void qsa_memo_update_sycl(const char * a, size_t a_nb1, const int32_t * bc, const int32_t * bp, const float * w,
                                  const float * ff, float * out, int32_t * m_cells, int32_t * m_pos,
-                                 const uint8_t * dirty, int32_t * counter, int64_t n_rows, int64_t n_blocks, int r,
+                                 const uint8_t * dirty, int64_t n_rows, int64_t n_blocks, int r,
                                  float scale, float bias, float eps, sycl_qsa_rope_p rp, dpct::queue_ptr stream) {
     const int64_t wg = 128;
     const int64_t n  = n_blocks * 16;
@@ -9118,11 +9117,6 @@ static void qsa_memo_update_sycl(const char * a, size_t a_nb1, const int32_t * b
             } else if (lane >= 8 && lane < 12) {
                 m_pos[blk * 4 + (lane - 8)] = bp[blk + n_blocks * (lane - 8)];
             }
-            if (counter && lane == 0) {
-                sycl::atomic_ref<int32_t, sycl::memory_order::relaxed, sycl::memory_scope::device,
-                                 sycl::access::address_space::global_space>(*counter)
-                    .fetch_add(1);
-            }
         });
 }
 
@@ -9152,7 +9146,6 @@ static sycl_qsa_memo * ggml_sycl_qsa_memo_get(ggml_backend_sycl_context & ctx, c
     dpct::queue_ptr q = ctx.stream();
     if (m->dirty == nullptr) {
         m->dirty   = sycl::malloc_device<uint8_t>((size_t) m->n_rows, *q);
-        m->counter = sycl::malloc_device<int32_t>(1, *q);
         q->memset(m->dirty, 0, (size_t) m->n_rows);
     }
     if (n_blocks > m->cap || r != m->r) {
@@ -9178,7 +9171,6 @@ static sycl_qsa_memo * ggml_sycl_qsa_memo_get(ggml_backend_sycl_context & ctx, c
 // runs at the rope node: brings the memo up to date and points the score matmul (or the rope output) at it
 static void ggml_sycl_qsa_memo_run(ggml_backend_sycl_context & ctx, const sycl_qsa_memo_match & mm,
                                    std::vector<std::pair<ggml_tensor *, void *>> & restore) {
-    static const int check = ggml_sycl_qsa_memo_env("GGML_SYCL_QSA_MEMO_CHECK", 0);
     const ggml_tensor * G     = mm.pool.get_rows;
     const ggml_tensor * A     = G->src[0];
     const ggml_tensor * B     = G->src[1];
@@ -9233,44 +9225,16 @@ static void ggml_sycl_qsa_memo_run(ggml_backend_sycl_context & ctx, const sycl_q
         m->params = params;
         m->valid  = false;
     }
-    const bool was_valid = m->valid;
     if (!m->valid) {
         q->memset(m->cells, 0xff, (size_t) m->cap * r * sizeof(int32_t));
         q->memset(m->dirty, 0, (size_t) m->n_rows);
         m->valid = true;
     }
-    if (check) {
-        q->memset(m->counter, 0, sizeof(int32_t));
-    }
     qsa_memo_update_sycl((const char *) A->data, A->nb[1], (const int32_t *) B->data, (const int32_t *) pos->data,
                          (const float *) w->data, ff ? (const float *) ff->data : nullptr, m->out, m->cells, m->pos,
-                         m->dirty, check ? m->counter : nullptr, m->n_rows, n_blk, r, scale, bias, eps, rp, q);
+                         m->dirty, m->n_rows, n_blk, r, scale, bias, eps, rp, q);
     q->memset(m->dirty, 0, (size_t) m->n_rows);
 
-    if (check) {
-        // the original ops, whose result goes downstream; compare the memo against it
-        ggml_sycl_op_qsa_pool(ctx, mm.sc, mm.pool);
-        ggml_sycl_compute_forward(ctx, const_cast<ggml_tensor *>(mm.rms));
-        ggml_sycl_compute_forward(ctx, const_cast<ggml_tensor *>(mm.mul));
-        ggml_sycl_compute_forward(ctx, rope);
-        const int64_t      n = n_blk * 128;
-        std::vector<float> hm(n), hr(n);
-        int32_t            h_cnt = 0;
-        q->memcpy(hm.data(), m->out, n * sizeof(float));
-        q->memcpy(hr.data(), rope->data, n * sizeof(float));
-        q->memcpy(&h_cnt, m->counter, sizeof(int32_t));
-        q->wait();
-        double max_diff = 0.0, se = 0.0, sr = 0.0;
-        for (int64_t i = 0; i < n; ++i) {
-            const double d = (double) hm[i] - (double) hr[i];
-            max_diff       = std::max(max_diff, std::fabs(d));
-            se += d * d;
-            sr += (double) hr[i] * hr[i];
-        }
-        fprintf(stderr, "[QSA-MEMO-CHECK] dev=%d n_blocks=%lld recomputed=%d %s max|diff|=%.3g nmse=%.3g\n", ctx.device,
-                (long long) n_blk, (int) h_cnt, was_valid ? "incremental" : "full", max_diff, sr > 0 ? se / sr : 0.0);
-        return;
-    }
 
     if (!mm.views.empty()) {
         for (ggml_tensor * v : mm.views) {
@@ -10155,18 +10119,6 @@ static int ggml_sycl_ew_dag_fused(ggml_backend_sycl_context & ctx, ggml_cgraph *
     return ids[found - 1] - i;
 }
 
-// GGML_SYCL_LAUNCH_DUMP=N (debug, 18 Nov 2026): for the first N graphs of more than 40 nodes, print every launched node
-// group (after fusion) in order: "[launch] dev graph idx op name [ne]"
-static int                                 g_sycl_launch_dump_left = -1;
-static std::mutex                          g_sycl_launch_dump_mx;
-static thread_local std::vector<const ggml_tensor *> * g_sycl_launch_rec = nullptr;
-static inline void sycl_launch_note(const ggml_tensor * n) {
-    if (g_sycl_launch_rec) {
-        g_sycl_launch_rec->push_back(n);
-    }
-}
-
-
 // pattern G of GGML_SYCL_EW_FUSE2: at a SIGMOID z -> MUL(x, sig) whose result (through one RESHAPE) feeds the stream mean
 static int ggml_sycl_gated_stream_mean(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph, int i) {
     ggml_tensor * sig = cgraph->nodes[i];
@@ -10589,72 +10541,9 @@ static int ggml_sycl_ew_fused2(ggml_backend_sycl_context & ctx, ggml_cgraph * cg
     return 0;
 }
 
-// GGML_SYCL_PROF=1: host time spent submitting each node group; =2: also wait for the queue after each group, so the
-// time is submission + execution (serialized). Table to stderr every GGML_SYCL_PROF_SEC seconds (default 10). Debug only.
 #include <chrono>
 #include <map>
 #include <string>
-struct sycl_prof_ent { uint64_t n = 0; uint64_t ns = 0; };
-static int g_sycl_prof = -1;
-static std::map<std::string, sycl_prof_ent> g_sycl_prof_tab;
-static uint64_t g_sycl_prof_graphs = 0, g_sycl_prof_graph_ns = 0, g_sycl_prof_sync_ns = 0, g_sycl_prof_sync_n = 0, g_sycl_prof_last = 0;
-static std::mutex g_sycl_prof_mx;
-static inline uint64_t sycl_prof_now() {
-    return (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
-}
-static inline int sycl_prof_mode() {
-    if (g_sycl_prof < 0) { const char * e = getenv("GGML_SYCL_PROF"); g_sycl_prof = e ? atoi(e) : 0; }
-    return g_sycl_prof;
-}
-static void sycl_prof_dump_locked(uint64_t now) {
-    static const double every = getenv("GGML_SYCL_PROF_SEC") ? atof(getenv("GGML_SYCL_PROF_SEC")) : 10.0;
-    if (g_sycl_prof_last == 0) { g_sycl_prof_last = now; return; }
-    if ((now - g_sycl_prof_last) / 1e9 < every) return;
-    std::vector<std::pair<uint64_t, std::string>> v;
-    uint64_t tot = 0, cnt = 0;
-    for (auto & kv : g_sycl_prof_tab) { v.push_back({ kv.second.ns, kv.first }); tot += kv.second.ns; cnt += kv.second.n; }
-    std::sort(v.begin(), v.end(), [](const auto & a, const auto & b) { return a.first > b.first; });
-    fprintf(stderr, "[prof] ==== mode %d wall %.2f s: graphs %llu, in-graph %.1f ms, node groups %llu (%.1f ms), synchronize %llu calls %.1f ms\n",
-            g_sycl_prof, (now - g_sycl_prof_last) / 1e9, (unsigned long long) g_sycl_prof_graphs, g_sycl_prof_graph_ns / 1e6,
-            (unsigned long long) cnt, tot / 1e6, (unsigned long long) g_sycl_prof_sync_n, g_sycl_prof_sync_ns / 1e6);
-    int k = 0;
-    for (auto & e : v) {
-        const auto & t = g_sycl_prof_tab[e.second];
-        fprintf(stderr, "[prof] %8.2f ms %5.1f%% n=%-7llu %7.1f us  %s\n", t.ns / 1e6, tot ? 100.0 * t.ns / tot : 0.0,
-                (unsigned long long) t.n, t.n ? t.ns / 1e3 / t.n : 0.0, e.second.c_str());
-        if (++k >= 400) break;
-    }
-    g_sycl_prof_tab.clear();
-    g_sycl_prof_graphs = g_sycl_prof_graph_ns = g_sycl_prof_sync_ns = g_sycl_prof_sync_n = 0;
-    g_sycl_prof_last = now;
-}
-// GGML_SYCL_HANG_SEC=S: the node ring, the wait registry and the timer thread are defined above sycl_hang_wait_guard; with it
-// set every node group is waited for here (like PROF=2) so the ring names the node that does not complete
-struct sycl_prof_guard {
-    ggml_backend_sycl_context * ctx; const ggml_tensor * node; int idx; uint64_t t0 = 0; bool armed = false;
-    sycl_prof_guard(ggml_backend_sycl_context * c, const ggml_tensor * n, int i = -1) : ctx(c), node(n), idx(i) {}
-    void arm() { sycl_launch_note(node); if (sycl_prof_mode() > 0 || sycl_hang_sec() > 0) { armed = true; t0 = sycl_prof_now(); if (sycl_hang_sec() > 0) { sycl_hang_note_node(ctx->device, node, idx); } } }
-    ~sycl_prof_guard() {
-        if (!armed) return;
-        if (sycl_hang_sec() > 0) {
-            {
-                sycl_hang_wait_guard hw(ctx->device, "queue.wait after a node group (graph compute, profiling guard)");
-                try { ctx->stream()->wait(); } catch (...) {}
-            }
-            if (sycl_prof_mode() == 0) return;
-        }
-        if (g_sycl_prof >= 2) { try { ctx->stream()->wait(); } catch (...) {} }
-        const uint64_t dt = sycl_prof_now() - t0;
-        char key[256];
-        const ggml_tensor * a = node->src[0]; const ggml_tensor * b = node->src[1];
-        snprintf(key, sizeof(key), "d%d %-16s %-6s [%lld,%lld,%lld] a=%s[%lld,%lld,%lld] b=%s[%lld,%lld]", ctx->device, ggml_op_desc(node),
-                 ggml_type_name(node->type), (long long) node->ne[0], (long long) node->ne[1], (long long) node->ne[2],
-                 a ? ggml_type_name(a->type) : "-", a ? (long long) a->ne[0] : 0, a ? (long long) a->ne[1] : 0, a ? (long long) a->ne[2] : 0,
-                 b ? ggml_type_name(b->type) : "-", b ? (long long) b->ne[0] : 0, b ? (long long) b->ne[1] : 0);
-        std::lock_guard<std::mutex> lk(g_sycl_prof_mx);
-        auto & e = g_sycl_prof_tab[key]; e.n++; e.ns += dt;
-    }
-};
 
 // arc/combine-fixed (GGML_SYCL_TP_P2P_ADDFUSE=1): the ring combine does not submit its add kernel; the card's next
 // graph does. If that graph starts with a plain ADD of the combined tensor and another tensor (the residual add), one
@@ -10821,57 +10710,10 @@ static void ggml_sycl_p2p_pending_flush_all() {
 }
 
 static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * sycl_ctx, ggml_cgraph * cgraph) {
-    // MERGE (unified/main): this head is the 27B line's (graph epoch, GGML_SYCL_OP_TIMING); the structs it uses are
+    // MERGE (unified/main): this head is the 27B line's (graph epoch); the structs it uses are
     // defined above, before sycl_qsa_pool_match. The Flash Next line's head follows.
     if (g_ggml_sycl_graph_epoch_hold.load(std::memory_order_acquire) == 0) {
         g_ggml_sycl_graph_epoch.fetch_add(1, std::memory_order_relaxed);  // fattn.cpp: KV window cache
-    }
-    bool time_this_graph = false;
-    if (ggml_sycl_op_timing_mode()) {
-        for (int i = 0; i < cgraph->n_nodes; i++) {
-            const ggml_tensor * n = cgraph->nodes[i];
-            if (n->op == GGML_OP_MUL_MAT && n->src[1] && n->src[1]->ne[1] > 0) {
-                static const int64_t tmin = [] { const char * e = getenv("GGML_SYCL_OP_TIMING_MIN_COLS"); return e ? atoll(e) : 1; }();
-                static const int64_t tmax = [] { const char * e = getenv("GGML_SYCL_OP_TIMING_MAX_COLS"); return e ? atoll(e) : 8; }();
-                g_sycl_op_timing_decode = n->src[1]->ne[1] >= tmin && n->src[1]->ne[1] <= tmax ? 1 : 0;
-                break;
-            }
-        }
-        time_this_graph = g_sycl_op_timing_decode.load() == 1;
-    }
-    struct graph_end_t {
-        bool on;
-        int  dev;
-        ~graph_end_t() {
-            if (on && ggml_sycl_op_timing_mode() == 3 && g_sycl_op_marks.size(dev) > 4096) {
-                g_sycl_op_marks.drain(dev);
-            }
-            if (on && dev == 0) {
-                g_sycl_op_timing.graph_done_dev0();
-            }
-        }
-    } graph_end{ time_this_graph, sycl_ctx->device };
-    if (time_this_graph && ggml_sycl_op_timing_mode() == 3) {
-        // time since this card's previous graph ended: the all-reduce between graphs, plus any idle time
-        g_sycl_op_marks.mark(sycl_ctx->device, sycl_ctx->stream(),
-                             "d" + std::to_string(sycl_ctx->device) + " (between graphs: all-reduce + idle)");
-    }
-
-    const uint64_t prof_g0 = sycl_prof_mode() > 0 ? sycl_prof_now() : 0;
-    std::vector<const ggml_tensor *> launch_rec;
-    {
-        std::lock_guard<std::mutex> lk(g_sycl_launch_dump_mx);
-        if (g_sycl_launch_dump_left < 0) {
-            const char * e = getenv("GGML_SYCL_LAUNCH_DUMP");
-            g_sycl_launch_dump_left = e ? atoi(e) : 0;
-        }
-        static int skip = [] { const char * e = getenv("GGML_SYCL_LAUNCH_DUMP_SKIP"); return e ? atoi(e) : 0; }();
-        if (g_sycl_launch_dump_left > 0 && cgraph->n_nodes > 40 && skip > 0) {
-            skip--;
-        } else if (g_sycl_launch_dump_left > 0 && cgraph->n_nodes > 40) {
-            g_sycl_launch_dump_left--;
-            g_sycl_launch_rec = &launch_rec;
-        }
     }
 
     std::unordered_set<const ggml_tensor *>                       qsa_skip;
@@ -10897,23 +10739,6 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
             }
         }
     } q8c_end{ sycl_ctx };
-    // GGML_SYCL_DUMP_GRAPH=1 (debug): print the first decode-sized graph of more than 200 nodes once
-    {
-        static const bool dump = getenv("GGML_SYCL_DUMP_GRAPH") != nullptr;
-        static int        done = 0;
-        static int        last_n = -1;
-        if (dump && done < 6 && cgraph->n_nodes > 40 && cgraph->n_nodes != last_n) {
-            done++;
-            last_n = cgraph->n_nodes;
-            fprintf(stderr, "[graph] ---- graph with %d nodes (device %d)\n", cgraph->n_nodes, sycl_ctx->device);
-            for (int i = 0; i < cgraph->n_nodes && i < 700; i++) {
-                const ggml_tensor * n = cgraph->nodes[i];
-                fprintf(stderr, "[graph] %3d %-14s %-28s [%lld,%lld,%lld] <- %s%s%s\n", i, ggml_op_desc(n), n->name,
-                        (long long) n->ne[0], (long long) n->ne[1], (long long) n->ne[2],
-                        n->src[0] ? n->src[0]->name : "-", n->src[1] ? " , " : "", n->src[1] ? n->src[1]->name : "");
-            }
-        }
-    }
     // GGML_SYCL_GDN_STATE_DIRECT=1: one-sequence GATED_DELTA_NETs that take the cache fusion read their state from the
     // cache row the GET_ROWS before them would copy; that GET_ROWS is skipped
     std::unordered_map<const ggml_tensor *, const ggml_tensor *> gdn_direct;  // GDN -> its GET_ROWS
@@ -11004,11 +10829,9 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
                 }
             }
         }
-        sycl_prof_guard prof(sycl_ctx, node, i);
         if (!qsa_memos.empty()) {
             const auto it = qsa_memos.find(node);
             if (it != qsa_memos.end()) {
-                prof.arm();
                 ggml_sycl_qsa_memo_run(*sycl_ctx, it->second, qsa_restore);
                 continue;
             }
@@ -11019,7 +10842,6 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
             }
             const auto it = qsa_pools.find(node);
             if (it != qsa_pools.end()) {
-                prof.arm();
                 ggml_sycl_op_qsa_pool(*sycl_ctx, node, it->second);
                 continue;
             }
@@ -11045,16 +10867,13 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
                 continue;
             }
             if (node == conv_window.conv) {
-                prof.arm();
                 ggml_sycl_ssm_conv_window(*sycl_ctx, conv_window);
                 i           = conv_window.last_idx;
                 conv_window = {};
                 continue;
             }
         }
-        sycl_op_timer op_timer(sycl_ctx->stream(), time_this_graph, sycl_ctx->device, node);  // 27B line (OP_TIMING)
 
-        prof.arm();
         const int nodes_to_skip = ggml_sycl_fuse(*sycl_ctx, cgraph, i);
         if (nodes_to_skip != 0) {
             i += nodes_to_skip;
@@ -11266,25 +11085,9 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
         }
         GGML_ASSERT(ok);
     }
-    if (g_sycl_launch_rec) {
-        g_sycl_launch_rec = nullptr;
-        std::lock_guard<std::mutex> lk(g_sycl_launch_dump_mx);
-        fprintf(stderr, "[launch] ---- device %d: %d nodes, %zu launches\n", sycl_ctx->device, cgraph->n_nodes, launch_rec.size());
-        for (size_t k = 0; k < launch_rec.size(); ++k) {
-            const ggml_tensor * n = launch_rec[k];
-            fprintf(stderr, "[launch] %d %4zu %-14s %-30s [%lld,%lld,%lld] %s\n", sycl_ctx->device, k, ggml_op_desc(n), n->name,
-                    (long long) n->ne[0], (long long) n->ne[1], (long long) n->ne[2], n->src[0] ? n->src[0]->name : "-");
-        }
-    }
     // views pointed at a memo for this graph get their own buffers back
     for (auto & rv : qsa_restore) {
         rv.first->data = rv.second;
-    }
-    if (prof_g0) {
-        const uint64_t now = sycl_prof_now();
-        std::lock_guard<std::mutex> lk(g_sycl_prof_mx);
-        g_sycl_prof_graphs++; g_sycl_prof_graph_ns += now - prof_g0;
-        sycl_prof_dump_locked(now);
     }
 }
 
@@ -11745,17 +11548,14 @@ static bool ggml_backend_sycl_cpy_tensor_async2(ggml_backend_t backend_src, ggml
     const int       dev_s = cs->device;
     const int       dev_d = cd->device;
     const uint64_t  rseq  = ws->enqueue([qs, stage, sp, size, dev_s]() {
-        sycl_hang_wait_guard hw(dev_s, "cpy_tensor_async read job (queue::memcpy to host staging + event wait)");
         (qs)->memcpy(stage->data(), sp, size).wait();
     });
     sycl_own_note(cs, dev_s, rseq);  // GGML_SYCL_SYNC_OWN: the read belongs to the source backend
     const uint64_t wseq = wd->enqueue([ws, rseq, qd, stage, dp, size, dev_d]() {
         {
-            sycl_hang_wait_guard hw(dev_d, "cpy_tensor_async write job: wait for the source device's read job (host wait_seq)");
             ws->wait_seq(rseq);
         }
         ggml_sycl_qsa_memo_host_write(dp, size);
-        sycl_hang_wait_guard hw(dev_d, "cpy_tensor_async write job (queue::memcpy from host staging + event wait)");
         (qd)->memcpy(dp, stage->data(), size).wait();
     });
     sycl_own_note(cd, dev_d, wseq);  // GGML_SYCL_SYNC_OWN
@@ -11934,7 +11734,6 @@ static void ggml_backend_sycl_event_wait(ggml_backend_t backend, ggml_backend_ev
     GGML_SYCL_DEBUG("[SYCL] call %s\n", __func__);
     sycl::event* sycl_event = static_cast<sycl::event*>(event->context);
     const int hang_dev = ggml_backend_is_sycl(backend) ? ((ggml_backend_sycl_context *) backend->context)->device : 0;
-    sycl_hang_wait_guard hw(hang_dev, "backend event wait (event wait_seq / sycl::event::wait)");
     if (sycl_event_worker_wait((const void *) event)) {  // GGML_SYCL_WORKER
         return;
     }
@@ -12732,7 +12531,6 @@ static void ggml_backend_sycl_device_event_synchronize(ggml_backend_dev_t dev, g
   GGML_SYCL_DEBUG("[SYCL] call %s\n", __func__);
 
   sycl::event *sycl_event = static_cast<sycl::event *>(event->context);
-  sycl_hang_wait_guard hw(0, "device event synchronize (event wait_seq / sycl::event::wait)");
   if (sycl_event_worker_wait((const void *) event)) {  // GGML_SYCL_WORKER
     return;
   }
