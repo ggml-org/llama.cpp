@@ -117,6 +117,10 @@ int64_t ggml_metal_mul_mv_mma_k_step(enum ggml_type type, int rt) {
     return ggml_metal_mul_mv_mma_kind(type, rt) == GGML_METAL_MMA_KIND_BLK ? ggml_blck_size(type) : GGML_METAL_MMA_K_CHUNK;
 }
 
+static bool ggml_metal_op_mul_mat_mma_type_supported(const struct ggml_tensor * op) {
+    return ggml_metal_mul_mv_mma_k_step(op->src[0]->type, ggml_metal_mul_mv_mma_rt(op)) > 0;
+}
+
 static bool ggml_metal_op_mul_mat_mma_type_ok(const struct ggml_tensor * op) {
     const ggml_tensor * src0 = op->src[0];
     const int64_t step = ggml_metal_mul_mv_mma_k_step(src0->type, ggml_metal_mul_mv_mma_rt(op));
@@ -155,7 +159,7 @@ bool ggml_metal_op_mul_mat_use_mma(const struct ggml_tensor * op) {
     // the batch shape goes into int16 function constants
     const bool batch_ok = src1->ne[2] <= INT16_MAX && src1->ne[2]/src0->ne[2] <= INT16_MAX && src1->ne[3]/src0->ne[3] <= INT16_MAX;
 
-    return ggml_metal_op_mul_mat_may_use_mma(op) && batch_ok &&
+    return ggml_metal_op_mul_mat_may_use_mma(op) && ggml_metal_op_mul_mat_mma_type_ok(op) && batch_ok &&
         ((uintptr_t) src0->data) % 2 == 0 &&
         src1->ne[1] >= ggml_metal_mul_mv_mma_rows_min(src0->type) && src1->ne[1] <= GGML_METAL_MMA_ROWS_MAX &&
         !ggml_is_transposed(src0) && !ggml_is_transposed(src1) &&
@@ -163,7 +167,7 @@ bool ggml_metal_op_mul_mat_use_mma(const struct ggml_tensor * op) {
 }
 
 bool ggml_metal_op_mul_mat_may_use_mma(const struct ggml_tensor * op) {
-    return ggml_metal_op_mul_mat_mma_type_ok(op) && op->src[1]->type == GGML_TYPE_F32;
+    return ggml_metal_op_mul_mat_mma_type_supported(op) && op->src[1]->type == GGML_TYPE_F32;
 }
 
 // represents a memory range (i.e. an interval from a starting address p0 to an ending address p1 in a given buffer pb)
