@@ -110,8 +110,7 @@ llama_kv_cache::llama_kv_cache(
     };
     std::map<ggml_backend_buffer_type_t, ggml_context_ptr, ggml_backend_buft_comparator> ctx_map;
 
-    // create a context for each buffer type (or per-layer when using zero-copy host-mapped memory
-    // so each pinned allocation stays small and avoids Windows WDDM per-allocation caps)
+    // create one context per buffer type, or per layer for mapped host KV to stay under WDDM per-allocation caps
     std::vector<std::pair<ggml_backend_buffer_type_t, ggml_context_ptr>> mapped_ctxs;
     bool warned_no_mapped = false;
 

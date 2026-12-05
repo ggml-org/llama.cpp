@@ -890,9 +890,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     // flash attention requires an f16 mask
     const ggml_type type_mask = cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32;
 
-    // Compact decode path for sparse KV offloading: instead of scattering a full [n_kv, 1] mask,
-    // pass only the <= n_sel selected KV cell indices (padded to FATTN_KQ_STRIDE=256) via kv_rows
-    // so the CUDA backend can perform a single coalesced 1x PCIe gather into a small VRAM scratch buffer.
+    // emit compact kv_rows (padded to FATTN_KQ_STRIDE=256) on single-token decode so CUDA can gather mapped KV once
     if (out_kv_rows != nullptr && cparams.kv_offload_sparse && n_tokens == 1 && cparams.flash_attn) {
         ggml_tensor * sel_idx = ggml_get_rows(ctx0, inp_kpool->pool_idxs,
                 ggml_reshape_1d(ctx0, top_k, n_top_pool*n_tokens)); // [kpool, n_top_pool]

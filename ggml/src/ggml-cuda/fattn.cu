@@ -893,9 +893,7 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
     GGML_ASSERT(K != nullptr);
     GGML_ASSERT(V != nullptr);
 
-    // Zero-copy mapped host KV: do not permanently reserve full-cache F16 scratch buffers
-    // (which would consume 512-1024 MiB VRAM at 256k-512k). Decode uses a ~2 MiB raw gather pool
-    // and prefill uses a transient <= 32 MiB per-tile sparse dequantization pool.
+    // skip permanent full-cache F16 scratch reservation for mapped KV; decode/prefill use small transient pool buffers
     if (ggml_cuda_tensor_is_mapped(K) || ggml_cuda_tensor_is_mapped(V)) {
         return ggml_nbytes(dst);
     }

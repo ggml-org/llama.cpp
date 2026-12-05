@@ -1428,9 +1428,7 @@ void launch_fattn(
     size_t nb22 = V->nb[2];
     size_t nb23 = V->nb[3];
 
-    // Zero-copy mapped host KV: perform a single coalesced 1x PCIe gather of the kv_rows selected cells
-    // into a small contiguous VRAM scratch buffer so GQA Q-heads read from GPU VRAM instead of re-reading
-    // mapped host memory across PCIe (which bypasses GPU L2 on WDDM and amplifies PCIe traffic by gqa_ratio).
+    // gather mapped KV rows once into VRAM scratch so GQA heads do not re-read host memory across PCIe (WDDM L2 bypass)
     const ggml_tensor * kv_rows_for_kernel = kv_rows;
     const bool mapped_kv = ggml_cuda_tensor_is_mapped(K) || ggml_cuda_tensor_is_mapped(V);
     if (mapped_kv && kv_rows != nullptr && Q->ne[1] == 1 && Q->ne[3] == 1 &&
