@@ -128,58 +128,13 @@ void prefetch_tile(uint m_base, uint n_base, uint n_end, uint a_offset, uint b_o
     }
 }
 
-void main() {
+void mul_tile(uint m_base, uint n_base, uint n_end, uint a_offset, uint b_offset, uint k_begin, uint k_end,
 #ifdef MUL_MAT_ID
-    const uint m_base = gl_WorkGroupID.x * BM;
-    const uint tile = gl_WorkGroupID.y + gl_WorkGroupID.z * gl_NumWorkGroups.y;
-    if (tile >= data_row_map[0]) {
-        return;
-    }
-    const uint expert = data_row_map[1 + 2 * tile];
-    const uint n_end = data_row_map[2 + 2 * tile];
-    const uint n_base = 0;
-    const uint a_offset = expert * p.batch_stride_a;
-    const uint b_offset = 0;
-    const uint k_begin = 0;
-    const uint k_end = p.K;
-    const uint tid = gl_LocalInvocationIndex;
-    if (tid < n_end) {
-        const uint row_id = data_row_map[p.row_ids_offset + tile * BN + tid];
-        row_ids[tid] = row_id;
-        b_offsets[tid] = (row_id >> 16) * p.batch_stride_b + ((row_id & 0xffffu) % p.ne11) * p.stride_b;
-    }
-    barrier();
+              uint expert
 #else
-    const uint blocks_m = (p.M + BM - 1) / BM;
-    const uint blocks_n = (p.N + BN - 1) / BN;
-    const uint group = gl_WorkGroupID.x;
-    uint work = group * p.work_units_per_group + min(group, p.groups_with_extra_unit);
-    const uint work_end = work + p.work_units_per_group + uint(group < p.groups_with_extra_unit);
-    do {
-    uint m_base, n_base, batch, k_begin, k_end;
-    uint split = 0;
-    if (stream_k) {
-        const uint tile = work / p.k_units_per_tile;
-        const uint tile_end = min(work_end, (tile + 1) * p.k_units_per_tile);
-        m_base = (tile % blocks_m) * BM;
-        n_base = (tile / blocks_m % blocks_n) * BN;
-        batch = tile / blocks_m / blocks_n;
-        k_begin = (work - tile * p.k_units_per_tile) * 256;
-        k_end = (tile_end - tile * p.k_units_per_tile) * 256;
-        work = tile_end;
-    } else {
-        m_base = (group % blocks_m) * BM;
-        n_base = gl_WorkGroupID.y * BN;
-        batch = gl_WorkGroupID.z + p.base_work_group_z;
-        split = group / blocks_m;
-        k_begin = split * p.k_split;
-        k_end = min(p.K, k_begin + p.k_split);
-    }
-    const uint n_end = p.N;
-    const uint a_offset = ((batch % p.ne12) / p.broadcast2) * p.batch_stride_a +
-                          ((batch / p.ne12) / p.broadcast3) * p.stride_a_3;
-    const uint b_offset = batch * p.batch_stride_b;
+              uint group, uint batch, uint split
 #endif
+) {
     const uint m_warp = (gl_SubgroupID % M_WARPS) * (MT * TILE);
     const uint n_warp = (gl_SubgroupID / M_WARPS) * (NT * TILE);
 
@@ -269,10 +224,64 @@ void main() {
 #endif
         }
     }
-#ifndef MUL_MAT_ID
-    if (stream_k) {
-        barrier();
+}
+
+void main() {
+#ifdef MUL_MAT_ID
+    const uint m_base = gl_WorkGroupID.x * BM;
+    const uint tile = gl_WorkGroupID.y + gl_WorkGroupID.z * gl_NumWorkGroups.y;
+    if (tile >= data_row_map[0]) {
+        return;
     }
+    const uint expert = data_row_map[1 + 2 * tile];
+    const uint n_end = data_row_map[2 + 2 * tile];
+    const uint n_base = 0;
+    const uint a_offset = expert * p.batch_stride_a;
+    const uint b_offset = 0;
+    const uint k_begin = 0;
+    const uint k_end = p.K;
+    const uint tid = gl_LocalInvocationIndex;
+    if (tid < n_end) {
+        const uint row_id = data_row_map[p.row_ids_offset + tile * BN + tid];
+        row_ids[tid] = row_id;
+        b_offsets[tid] = (row_id >> 16) * p.batch_stride_b + ((row_id & 0xffffu) % p.ne11) * p.stride_b;
+    }
+    barrier();
+    mul_tile(m_base, n_base, n_end, a_offset, b_offset, k_begin, k_end, expert);
+#else
+    const uint blocks_m = (p.M + BM - 1) / BM;
+    const uint blocks_n = (p.N + BN - 1) / BN;
+    const uint group = gl_WorkGroupID.x;
+    uint work = group * p.work_units_per_group + min(group, p.groups_with_extra_unit);
+    const uint work_end = work + p.work_units_per_group + uint(group < p.groups_with_extra_unit);
+    do {
+        uint m_base, n_base, batch, k_begin, k_end;
+        uint split = 0;
+        if (stream_k) {
+            const uint tile = work / p.k_units_per_tile;
+            const uint tile_end = min(work_end, (tile + 1) * p.k_units_per_tile);
+            m_base = (tile % blocks_m) * BM;
+            n_base = (tile / blocks_m % blocks_n) * BN;
+            batch = tile / blocks_m / blocks_n;
+            k_begin = (work - tile * p.k_units_per_tile) * 256;
+            k_end = (tile_end - tile * p.k_units_per_tile) * 256;
+            work = tile_end;
+        } else {
+            m_base = (group % blocks_m) * BM;
+            n_base = gl_WorkGroupID.y * BN;
+            batch = gl_WorkGroupID.z + p.base_work_group_z;
+            split = group / blocks_m;
+            k_begin = split * p.k_split;
+            k_end = min(p.K, k_begin + p.k_split);
+        }
+        const uint n_end = p.N;
+        const uint a_offset = ((batch % p.ne12) / p.broadcast2) * p.batch_stride_a +
+                              ((batch / p.ne12) / p.broadcast3) * p.stride_a_3;
+        const uint b_offset = batch * p.batch_stride_b;
+        mul_tile(m_base, n_base, n_end, a_offset, b_offset, k_begin, k_end, group, batch, split);
+        if (stream_k) {
+            barrier();
+        }
     } while (stream_k && work < work_end);
 #endif
 }
