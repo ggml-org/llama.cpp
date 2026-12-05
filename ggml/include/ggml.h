@@ -434,7 +434,7 @@ extern "C" {
         // 100 carries two scale bytes (one per 16-value half), 101 one for the whole block.
         GGML_TYPE_Q4_0_ROCMFP4      = 100,
         GGML_TYPE_Q4_0_ROCMFP4_FAST = 101,
-        GGML_TYPE_PQ2_0   = 142, // PrismML group-128 2-bit (ggml-prism.h); 43..141 unused
+        GGML_TYPE_PQ2_0   = 142, // PrismML group-128 2-bit (ggml-prism.h); 43..99 and 102..141 unused
         GGML_TYPE_PTQ1_0  = 143, // PrismML group-128 ternary (ggml-prism.h)
         GGML_TYPE_COUNT   = 144,
     };

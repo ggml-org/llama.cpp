@@ -590,6 +590,14 @@ llama_model_loader::llama_model_loader(
         // so we build a unified tensors index for weights.
         for (ggml_tensor * cur = ggml_get_first_tensor(ctx); cur; cur = ggml_get_next_tensor(ctx, cur)) {
             std::string tensor_name = std::string(cur->name);
+            // ROCmFP4/ROCmFPX tensors have a CPU reference dequant but no vec_dot, so a model that carries
+            // them cannot be computed anywhere yet. Refuse it here with a name, not later with a placement
+            // error or a NULL vec_dot (engine#3851).
+            if (cur->type == GGML_TYPE_Q4_0_ROCMFP4 || cur->type == GGML_TYPE_Q4_0_ROCMFP4_FAST) {
+                throw std::runtime_error(format(
+                        "tensor '%s' is a ROCmFP4 tensor (ggml type %d): these can be dequantised, not served yet (engine#3851)",
+                        tensor_name.c_str(), (int) cur->type));
+            }
             // make sure there is no duplicated tensor names
             if (weights_map.find(tensor_name) != weights_map.end()) {
                 throw std::runtime_error(format("invalid model: tensor '%s' is duplicated", ggml_get_name(cur)));
@@ -789,6 +797,14 @@ llama_model_loader::llama_model_loader(
         // Save tensors data offset info of the main file.
         for (ggml_tensor * cur = ggml_get_first_tensor(ctx); cur; cur = ggml_get_next_tensor(ctx, cur)) {
             std::string tensor_name = std::string(cur->name);
+            // ROCmFP4/ROCmFPX tensors have a CPU reference dequant but no vec_dot, so a model that carries
+            // them cannot be computed anywhere yet. Refuse it here with a name, not later with a placement
+            // error or a NULL vec_dot (engine#3851).
+            if (cur->type == GGML_TYPE_Q4_0_ROCMFP4 || cur->type == GGML_TYPE_Q4_0_ROCMFP4_FAST) {
+                throw std::runtime_error(format(
+                        "tensor '%s' is a ROCmFP4 tensor (ggml type %d): these can be dequantised, not served yet (engine#3851)",
+                        tensor_name.c_str(), (int) cur->type));
+            }
             // make sure there is no duplicated tensor names
             if (weights_map.find(tensor_name) != weights_map.end()) {
                 throw std::runtime_error(format("invalid model: tensor '%s' is duplicated", ggml_get_name(cur)));

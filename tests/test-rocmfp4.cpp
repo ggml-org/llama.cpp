@@ -14,6 +14,7 @@
 // So the comparison is bit-exact against the publisher's reference, not against a re-derivation.
 
 #include "ggml.h"
+#include "ggml-backend.h"
 #include "ggml-rocmfp4.h"
 
 #include <cstdint>
@@ -43,6 +44,69 @@ static void compare(const char * what, const float * got, const uint32_t * want,
     }
 }
 
+// GET_ROWS must work on a ROCmFP4 tensor (to_float is enough), and MUL_MAT must be refused at
+// placement (no vec_dot), not crash at compute. Both are asserted on the real CPU device.
+static void test_ops() {
+    ggml_backend_load_all();
+    ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    if (cpu == nullptr) {
+        std::printf("skip ops arm: no CPU backend device registered\n");
+        return;
+    }
+
+    {   // MUL_MAT: declined, so the loader/scheduler refuses the graph
+        struct ggml_init_params ip = { 64 * ggml_tensor_overhead(), nullptr, true };
+        ggml_context * ctx = ggml_init(ip);
+        ggml_tensor * a = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_0_ROCMFP4, 32, 4);
+        ggml_tensor * b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 32, 2);
+        ggml_tensor * r = ggml_mul_mat(ctx, a, b);
+        const bool refused = !ggml_backend_dev_supports_op(cpu, r);
+        std::printf("%s MUL_MAT on type 100 is declined by the CPU device\n", refused ? "ok  " : "FAIL");
+        if (!refused) ++failures;
+        ggml_free(ctx);
+    }
+
+    {   // GET_ROWS: computed for real, compared against the reference rows
+        struct ggml_init_params ip = { 64 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+        ggml_context * ctx = ggml_init(ip);
+        ggml_tensor * a   = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_0_ROCMFP4, 32, 4);
+        ggml_tensor * idx = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 2);
+        ggml_tensor * out = ggml_get_rows(ctx, a, idx);
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, out);
+
+        ggml_backend_t be = ggml_backend_dev_init(cpu, nullptr);
+        if (!be || !ggml_backend_alloc_ctx_tensors(ctx, be)) {
+            std::printf("FAIL GET_ROWS: could not allocate on the CPU device\n");
+            ++failures;
+            ggml_free(ctx);
+            return;
+        }
+        ggml_backend_tensor_set(a, k_bytes100, 0, sizeof(k_bytes100));
+        const int32_t ix[2] = {1, 3};
+        ggml_backend_tensor_set(idx, ix, 0, sizeof(ix));
+
+        const ggml_status st = ggml_backend_graph_compute(be, gf);
+        float got[64];
+        ggml_backend_tensor_get(out, got, 0, sizeof(got));
+        ggml_backend_free(be);
+        ggml_free(ctx);
+
+        const bool okst = st == GGML_STATUS_SUCCESS;
+        int bad = 0;
+        for (int r = 0; r < 2 && okst; ++r) {
+            for (int i = 0; i < 32; ++i) {
+                uint32_t g;
+                std::memcpy(&g, &got[r * 32 + i], 4);
+                if (g != k_ref100[ix[r] * 32 + i]) ++bad;
+            }
+        }
+        std::printf("%s GET_ROWS on type 100 computes (status %d, %d mismatches against the reference rows)\n",
+                    okst && bad == 0 ? "ok  " : "FAIL", (int) st, bad);
+        if (!okst || bad) ++failures;
+    }
+}
+
 int main() {
     {
         float out[128];
@@ -69,6 +133,8 @@ int main() {
             std::printf("FAIL registration: size %d block %d name %d\n", sz, blk, nm);
         }
     }
+
+    test_ops();
 
     std::printf("%d failure(s)\n", failures);
     return failures ? 1 : 0;
