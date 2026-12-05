@@ -842,47 +842,6 @@ void ggml_sycl_op_rms_norm_scale_fused(ggml_backend_sycl_context & ctx, ggml_ten
         ss0, ss1, ss2, ss3, ds0, ds1, ds2, ds3, eps, scale_mul, main_stream, ctx.device);
 }
 
-// GGML_SYCL_RMS_SCALE (18 Nov 2026, fuse agent): RMS_NORM -> SCALE as one kernel for rows of < 1024 columns; the sum
-// is taken in the same order as rms_norm_f32's one-sub-group path, then scale * x and s * v + b as the two kernels do
-void ggml_sycl_op_rms_norm_scale(ggml_backend_sycl_context & ctx, ggml_tensor * rms, ggml_tensor * sc) {
-    const ggml_tensor * src = rms->src[0];
-    float eps, s, b;
-    memcpy(&eps, rms->op_params, sizeof(float));
-    memcpy(&s, (const float *) sc->op_params + 0, sizeof(float));
-    memcpy(&b, (const float *) sc->op_params + 1, sizeof(float));
-    const int     ncols = (int) src->ne[0];
-    const int64_t ss0 = src->nb[0] / sizeof(float), ss1 = src->nb[1] / sizeof(float);
-    const int64_t ss2 = src->nb[2] / sizeof(float), ss3 = src->nb[3] / sizeof(float);
-    const int64_t ds1 = sc->nb[1] / sizeof(float), ds2 = sc->nb[2] / sizeof(float), ds3 = sc->nb[3] / sizeof(float);
-    const float * x   = static_cast<const float *>(src->data);
-    float *       dst = static_cast<float *>(sc->data);
-    dpct::queue_ptr stream = ctx.stream();
-    SYCL_CHECK(ggml_sycl_set_device(ctx.device));
-    const sycl::range<3> global_dims(src->ne[3], src->ne[2], src->ne[1]);
-    const sycl::range<3> block_dims(1, 1, WARP_SIZE);
-    stream->parallel_for(sycl::nd_range<3>(global_dims * block_dims, block_dims),
-        [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
-            const int sample  = item_ct1.get_group(0);
-            const int channel = item_ct1.get_group(1);
-            const int row     = item_ct1.get_group(2);
-            const int tid     = item_ct1.get_local_id(2);
-            const float * xr  = x + sample * ss3 + channel * ss2 + row * ss1;
-            float *       dr  = dst + sample * ds3 + channel * ds2 + row * ds1;
-            float tmp = 0.0f;
-            for (int col = tid; col < ncols; col += WARP_SIZE) {
-                const float xi = xr[col * ss0];
-                tmp += xi * xi;
-            }
-            tmp = warp_reduce_sum(tmp, item_ct1);
-            const float mean  = tmp / ncols;
-            const float scale = sycl::rsqrt(mean + eps);
-            for (int col = tid; col < ncols; col += WARP_SIZE) {
-                const float v = scale * xr[col * ss0];
-                dr[col] = s * v + b;
-            }
-        });
-}
-
 void ggml_sycl_op_rms_norm_fused(ggml_backend_sycl_context & ctx, ggml_tensor * dst, ggml_tensor * mul_tensor) {
     const ggml_tensor * rms_norm_src = dst->src[0];
     float eps = 0.0f;
