@@ -911,6 +911,7 @@ class MODEL_TENSOR(IntEnum):
     LOOP_FFN_CTRL_DOWN   = auto()
     LOOP_FFN_CTRL_GAIN   = auto()
     LOOP_FFN_CTRL_FORGET = auto()
+    LOOP_GATE_FIXED      = auto()
     STREAM_EMBD          = auto()
     DEPTH_MEM_STATE_WRITE = auto()
     DEPTH_MEM_META_WRITE = auto()
@@ -1946,6 +1947,7 @@ TENSOR_NAMES: dict[MODEL_TENSOR, str] = {
     MODEL_TENSOR.LOOP_FFN_CTRL_DOWN:        "blk.{bid}.loop_ffn_ctrl_down",
     MODEL_TENSOR.LOOP_FFN_CTRL_GAIN:        "blk.{bid}.loop_ffn_ctrl_gain",
     MODEL_TENSOR.LOOP_FFN_CTRL_FORGET:      "blk.{bid}.loop_ffn_ctrl_forget",
+    MODEL_TENSOR.LOOP_GATE_FIXED:           "blk.{bid}.loop_gate_fixed",
     MODEL_TENSOR.STREAM_EMBD:               "stream_embd",
     MODEL_TENSOR.DEPTH_MEM_STATE_WRITE:     "depth_mem_state_write",
     MODEL_TENSOR.DEPTH_MEM_META_WRITE:      "depth_mem_meta_write",
@@ -7447,6 +7449,7 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
         MODEL_TENSOR.LOOP_FFN_CTRL_DOWN,
         MODEL_TENSOR.LOOP_FFN_CTRL_GAIN,
         MODEL_TENSOR.LOOP_FFN_CTRL_FORGET,
+        MODEL_TENSOR.LOOP_GATE_FIXED,
     ],
     MODEL_ARCH.DOMYN_EDGE: [
         MODEL_TENSOR.TOKEN_EMBD,

@@ -54,10 +54,16 @@ void llama_model_inkling2_loop::load_arch_tensors(llama_model_loader & ml) {
         auto & l = loop_layers[il - core_start];
         // the q, k, v and ffn message queries
         l.msg_query = create_tensor(tn(LLM_TENSOR_LOOP_MSG_QUERY, "weight", il), {n_embd, LOOP_CTRL_COUNT}, TENSOR_NO_SCALE);
+        l.gate_fixed = create_tensor(tn(LLM_TENSOR_LOOP_GATE_FIXED, "weight", il), {n_embd, 2*LOOP_CTRL_COUNT*((int64_t) n_passes - 1)}, TENSOR_NOT_REQUIRED | TENSOR_NO_SCALE);
+        if (l.gate_fixed && l.gate_fixed->type != GGML_TYPE_F32) {
+            throw std::runtime_error(format("inkling2_loop: the fixed gates of layer %u must be F32", il));
+        }
+        // a file with fixed gates has no controllers
+        const int flags = l.gate_fixed ? TENSOR_NOT_REQUIRED | TENSOR_SKIP : 0;
         for (int c = 0; c < LOOP_CTRL_COUNT; ++c) {
-            l.ctrl_down[c]   = create_tensor(tn(down[c],   "weight", il), {2*n_embd, rank}, 0);
-            l.ctrl_gain[c]   = create_tensor(tn(gain[c],   "weight", il), {rank, n_embd}, 0);
-            l.ctrl_forget[c] = create_tensor(tn(forget[c], "weight", il), {rank, n_embd}, 0);
+            l.ctrl_down[c]   = create_tensor(tn(down[c],   "weight", il), {2*n_embd, rank}, flags);
+            l.ctrl_gain[c]   = create_tensor(tn(gain[c],   "weight", il), {rank, n_embd}, flags);
+            l.ctrl_forget[c] = create_tensor(tn(forget[c], "weight", il), {rank, n_embd}, flags);
         }
     }
 }
@@ -110,7 +116,7 @@ llama_model_inkling2_loop::graph::graph(const llm_graph_params & params) : llama
                 continue;
             }
             const auto & loop = m.loop_layers[ip - start];
-            cur = build_layer(il, ip, cur, blocks, mix(bank, bank_out, loop.msg_query), &loop);
+            cur = build_layer(il, ip, cur, blocks, mix(bank, bank_out, loop.msg_query), &loop, pass - 1);
         }
     }
 
