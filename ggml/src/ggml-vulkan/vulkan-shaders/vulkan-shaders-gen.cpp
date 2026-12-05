@@ -722,6 +722,10 @@ void process_shaders() {
         }
     }
 
+#if defined(GGML_VULKAN_TILEDK_GLSLC_SUPPORT)
+    string_to_spv("matmul_q4_0_f16_tiledk", "mul_mm_tiledk.comp", {{"DATA_A_Q4_0", "1"}}, true, true, false, true);
+#endif
+
     for (const bool& fp16 : {false, true}) {
         std::map<std::string, std::string> base_dict;
         if (fp16) {
@@ -915,6 +919,9 @@ void process_shaders() {
     string_to_spv("contig_cpy_32", "contig_copy.comp", {{"A_TYPE", "uint"}, {"D_TYPE", "uint"}});
     string_to_spv("contig_cpy_f32_i32", "contig_copy.comp", {{"A_TYPE", "float"}, {"D_TYPE", "int"}});
     string_to_spv("contig_cpy_i32_f32", "contig_copy.comp", {{"A_TYPE", "int"}, {"D_TYPE", "float"}});
+#if defined(GGML_VULKAN_TILEDK_GLSLC_SUPPORT)
+    string_to_spv("contig_cpy_f32_f16_tiledk", "contig_copy.comp", {{"A_TYPE", "float"}, {"D_TYPE", "float16_t"}, {"DST_TILEDK", "1"}});
+#endif
     string_to_spv("contig_cpy_f32_f16", "contig_copy.comp", {{"A_TYPE", "float"}, {"D_TYPE", "float16_t"}});
     string_to_spv("contig_cpy_16", "contig_copy.comp", {{"A_TYPE", "uint16_t"}, {"D_TYPE", "uint16_t"}});
     string_to_spv("contig_cpy_f16_f32", "contig_copy.comp", {{"A_TYPE", "float16_t"}, {"D_TYPE", "float"}, {"OPTIMIZATION_ERROR_WORKAROUND", "1"}});
