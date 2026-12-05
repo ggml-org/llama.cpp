@@ -10604,6 +10604,32 @@ struct test_flash_attn_ext : public test_case {
     }
 };
 
+// With one KV row, attention must return V for every query. Three queries exercise
+// tiled attention on RDNA3, which converts contiguous Q8_0 values to FP16.
+struct test_flash_attn_ext_q8_signed_values : public test_flash_attn_ext {
+    test_flash_attn_ext_q8_signed_values()
+        : test_flash_attn_ext(64, 64, 1, {1, 1}, 1, 3, false, false, 0, 0, GGML_PREC_F32,
+                              GGML_TYPE_F16, GGML_TYPE_Q8_0, {0, 1, 2, 3}, false) {}
+
+    std::string vars() override { return test_flash_attn_ext::vars() + ",signed_values=1"; }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_flash_attn_ext::initialize_tensors(ctx);
+        ggml_tensor * v = ggml_get_tensor(ctx, "v");
+        // Set the raw codes: quantizing floats with the reference encoder never emits -128.
+        constexpr int8_t codes[] = {-128, -1, 0, 127};
+        const ggml_fp16_t scale = ggml_fp32_to_fp16(1.0f);
+        std::vector<int8_t> block(ggml_type_size(GGML_TYPE_Q8_0));
+        memcpy(block.data(), &scale, sizeof(scale));
+        for (size_t i = 0; i < block.size() - sizeof(scale); ++i) {
+            block[sizeof(scale) + i] = codes[i % 4];
+        }
+        for (size_t offset = 0; offset < ggml_nbytes(v); offset += block.size()) {
+            ggml_backend_tensor_set(v, block.data(), offset, block.size());
+        }
+    }
+};
+
 // large Q values, so the online softmax has to rescale the partial results
 struct test_flash_attn_ext_large_logits : public test_flash_attn_ext {
     static constexpr int q_range = 20;
@@ -14372,6 +14398,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
 #endif
 
+    // Exercise both small and larger batches with negative Q8 codes.
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 128,  8, 4096, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 128, 43, 4096, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 128, 43, 4096, {1, 1}, {1, 1}));
+
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32,  64, 2,  128, { 8,  1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32,  83, 2,  128, { 8,  1}, {4, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32,  64, 2,   64, { 8,  1}, {4, 1}));
@@ -15368,6 +15399,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
 
     // asymmetric head_dim (hsk != hsv) with one or both sides not 64-aligned
+    test_cases.emplace_back(new test_flash_attn_ext_q8_signed_values());
     test_cases.emplace_back(new test_flash_attn_ext(72, 64, 4, {1, 1}, 256, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
     test_cases.emplace_back(new test_flash_attn_ext(64, 72, 4, {1, 1}, 256, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
     test_cases.emplace_back(new test_flash_attn_ext(65, 67, 4, {1, 1}, 113, 75, true, true, 8.0f, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 0, 3));
