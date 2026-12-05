@@ -82,7 +82,7 @@ ggml_meta_par_pool g_meta_par_pool;
 
 // arc/boundary GGML_META_SS_FAST=1 (unset = off): split-state cache hits through one hash lookup (tensor pointer,
 // assume_sync) checked by the same full compare of the tensor bytes, tried before the container lookup; a stale entry
-// is dropped alone (as GGML_META_SS_KEEP=1). Replaces the std::map find + std::map operator[] + container map find of
+// is dropped alone. Replaces the std::map find + std::map operator[] + container map find of
 // every hit (~1.5 us each, ~3,200 hits per prompt graph, P6).
 bool ggml_meta_ss_fast() {
     static const bool v = [] { const char * e = getenv("GGML_META_SS_FAST"); return e && atoi(e) != 0; }();

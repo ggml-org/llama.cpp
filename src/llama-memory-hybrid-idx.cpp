@@ -82,7 +82,6 @@ llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr 
         // follow the recurrent pattern for creating the ubatch splits
         std::vector<llama_ubatch> ubatches;
         bool ls_halved = false; // G8: the first ubatch is the first half of a small single-sequence batch
-        std::vector<uint32_t> ls_chunks; // G8: remaining chunk sizes of a mid-size single-sequence batch
 
         while (true) {
             llama_ubatch ubatch;
@@ -104,14 +103,7 @@ llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr 
                     halve_now = b.n_seq_id[i] == 1 && b.seq_id[i][0] == b.seq_id[0][0];
                 }
             }
-            if (!ls_chunks.empty()) {
-                const uint32_t n_c = ls_chunks.front();
-                ls_chunks.erase(ls_chunks.begin());
-                ubatch = balloc.split_equal(n_c, true, 0);
-                if (ubatch.n_tokens != n_c) {
-                    ls_chunks.clear();
-                }
-            } else if (halve_now) {
+            if (halve_now) {
                 ubatch = balloc.split_equal(n_all / 2, true, 0);
                 ls_halved = ubatch.n_tokens == n_all / 2;
             } else if (ls_halved && ubatches.size() == 1) {
