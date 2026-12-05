@@ -1721,6 +1721,8 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
         mparams.kv_overrides = params.kv_overrides.data();
     }
 
+    mparams.loop_adapter = params.loop_adapter.empty() ? nullptr : params.loop_adapter.c_str();
+
     if (params.tensor_buft_overrides.empty()) {
         mparams.tensor_buft_overrides = NULL;
     } else {

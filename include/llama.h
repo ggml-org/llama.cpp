@@ -358,6 +358,11 @@ extern "C" {
         bool no_host;         // bypass host buffer allowing extra buffers to be used
         bool no_alloc;        // only load metadata and simulate memory allocations
         bool load_mtp;        // whether to load MTP layers
+
+        // looped recurrent depth adapter (GGUF, adapter.type "loop"; tools/loop-adapter): the model re-runs a block of
+        // its layers T times with the adapter's bridges. Changes the memory layout, so it applies at load. NULL = off.
+        // Last in the struct so a consumer built against the header without it keeps every earlier field's offset.
+        const char * loop_adapter;
     };
 
     struct llama_sampler_seq_config {

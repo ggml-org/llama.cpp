@@ -173,6 +173,12 @@ void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
         case 48: type = LLM_TYPE_A3B; break;
         default: type = LLM_TYPE_UNKNOWN;
     }
+
+    // looped recurrent depth: the adapter's geometry decides the virtual layer ids every memory allocates, so it is
+    // read here, with the model's own hparams, before any cache exists (qwen4exp-loop.cpp)
+    if (params.loop_adapter != nullptr && params.loop_adapter[0] != '\0') {
+        load_loop_adapter_hparams();
+    }
 }
 
 void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
@@ -331,6 +337,10 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
         nextn.hc_head_norm = create_tensor(tn(LLM_TENSOR_NEXTN_HC_HEAD_NORM, "weight", il), { n_embd, hc }, mtp_flags | TENSOR_ALLOW_RESHAPE);
         nextn.hc_head_down = create_tensor(tn(LLM_TENSOR_NEXTN_HC_HEAD_DOWN, "weight", il), { hc_dim, hc_lr }, mtp_flags);
         nextn.hc_head_up   = create_tensor(tn(LLM_TENSOR_NEXTN_HC_HEAD_UP,   "weight", il), { hc_lr, hc_dim }, mtp_flags);
+    }
+
+    if (loop.n_pass > 0) {
+        load_loop_adapter();  // qwen4exp-loop.cpp
     }
 }
 
@@ -512,7 +522,9 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
     // make sure hc_init is in the same graph split as the first layer (-sm tensor)
     ggml_build_forward_expand(gf, res_hc);
 
-    for (int il = 0; il < n_layer; ++il) {
+    // one decoder layer on the hc-wide residual; il is the real layer, or a loop pass's virtual copy of one (same
+    // weights through model.layers[il], its own caches through the memories)
+    const auto run_layer = [&](ggml_tensor * res_hc, int il) -> ggml_tensor * {
         if ((size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
             res->t_layer_inp[il] = hc_stream_mean(ctx0, res_hc);
             cb(res->t_layer_inp[il], "layer_inp", il);
@@ -568,6 +580,23 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
 
         // "l_last" is the layer output name that build_cvec and imatrix look for
         cb(res_hc, "l_last", il);
+        return res_hc;
+    };
+
+    const auto & qm     = static_cast<const llama_model_qwen4exp &>(model);
+    const bool   looped = qm.loop.n_pass > 1;
+    ggml_tensor * anchor = nullptr;
+
+    for (int il = 0; il < n_layer; ++il) {
+        if (looped && il == (int) qm.loop.core_start) {
+            anchor = res_hc;  // the hc stream entering the core: every extra pass re-enters from it
+        }
+        res_hc = run_layer(res_hc, il);
+        if (looped && il == (int) qm.loop.core_end - 1) {
+            // the extra passes over the core (qwen4exp-loop.cpp)
+            res_hc = qm.build_loop_passes(ctx0, anchor, res_hc, run_layer,
+                    [&](ggml_tensor * t, const char * name, int i) { cb(t, name, i); });
+        }
     }
 
     // the MTP head reads the hc-wide residual, before the final mixer

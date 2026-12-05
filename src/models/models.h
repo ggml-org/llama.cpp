@@ -3,9 +3,11 @@
 #include "llama-model.h"
 #include "llama-graph.h"
 #include "llama-model-loader.h"
+#include "qwen4exp-loop.h"
 
 // note: almost all graphs require at least sqrtf, so include cmath globally
 #include <cmath>
+#include <functional>
 #include <map>
 
 class llama_memory_hybrid_idx_context;
@@ -2988,6 +2990,15 @@ struct llama_model_clef : public llama_model_qwen35 {
 
 struct llama_model_qwen4exp : public llama_model_base {
     llama_model_qwen4exp(const struct llama_model_params & params) : llama_model_base(params) {}
+
+    // looped recurrent depth (--loop-adapter): qwen4exp-loop.h / qwen4exp-loop.cpp. n_pass == 0 means no loop.
+    qwen4exp_loop_adapter loop;
+    void load_loop_adapter_hparams();
+    void load_loop_adapter();
+    // the extra passes over the core, after pass 0 exits it with s0; run_layer runs one (virtual) layer
+    ggml_tensor * build_loop_passes(ggml_context * ctx0, ggml_tensor * anchor, ggml_tensor * s0,
+            const std::function<ggml_tensor *(ggml_tensor *, int)> & run_layer,
+            const std::function<void(ggml_tensor *, const char *, int)> & cb) const;
 
     class llm_graph_input_qsa;
 
