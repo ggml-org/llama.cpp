@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <array>
 #include <cassert>
+#include <cerrno>
 #include <chrono>
 #include <cinttypes>
 #include <clocale>
@@ -11,6 +12,7 @@
 #include <ctime>
 #include <iterator>
 #include <map>
+#include <memory>
 #include <numeric>
 #include <regex>
 #include <sstream>
@@ -40,6 +42,249 @@
 static uint64_t get_time_ns() {
     using clock = std::chrono::high_resolution_clock;
     return std::chrono::nanoseconds(clock::now().time_since_epoch()).count();
+}
+
+struct energy_delta {
+    double joules      = 0.0;
+    double dram_joules = 0.0;
+    bool   has_dram    = false;
+    bool   valid       = false;
+};
+
+struct energy_reader {
+    virtual ~energy_reader() {}
+
+    virtual const char * name() const = 0;
+    virtual bool         init(std::string & err) = 0;
+    virtual bool         begin() = 0;
+    virtual energy_delta end() = 0;
+};
+
+#if defined(__linux__)
+struct rapl_domain {
+    std::string path;
+    uint64_t    max_range_uj = 0;
+};
+
+struct rapl_energy_reader : public energy_reader {
+    static constexpr uint64_t default_max_range_uj = 262143328850ULL;
+
+    std::vector<rapl_domain> pkg_domains;
+    std::vector<rapl_domain> dram_domains;
+    std::vector<uint64_t>    pkg_start_uj;
+    std::vector<uint64_t>    pkg_end_uj;
+    std::vector<uint64_t>    dram_start_uj;
+    std::vector<uint64_t>    dram_end_uj;
+    bool                     begin_valid      = false;
+    bool                     dram_start_valid = false;
+
+    const char * name() const override {
+        return "rapl";
+    }
+
+    static bool read_uj(const std::string & path, uint64_t & out, int * out_errno = nullptr) {
+        FILE * f = fopen(path.c_str(), "r");
+        if (!f) {
+            if (out_errno) {
+                *out_errno = errno;
+            }
+            return false;
+        }
+        uint64_t val = 0;
+        bool ok = fscanf(f, "%" PRIu64, &val) == 1;
+        fclose(f);
+        if (!ok) {
+            if (out_errno) {
+                *out_errno = 0;
+            }
+            return false;
+        }
+        out = val;
+        return true;
+    }
+
+    static bool compute_delta_uj(const std::vector<rapl_domain> & domains,
+                                 const std::vector<uint64_t> & before,
+                                 const std::vector<uint64_t> & after,
+                                 uint64_t & out_delta_uj) {
+        if (domains.empty() || before.size() != domains.size() || after.size() != domains.size()) {
+            return false;
+        }
+        uint64_t total = 0;
+        for (size_t i = 0; i < domains.size(); ++i) {
+            uint64_t b  = before[i];
+            uint64_t a  = after[i];
+            uint64_t mr = domains[i].max_range_uj;
+            if (a >= b) {
+                total += a - b;
+            } else if (b <= mr) {
+                total += (mr - b) + a;
+            } else {
+                return false;
+            }
+        }
+        out_delta_uj = total;
+        return true;
+    }
+
+    bool init(std::string & err) override {
+        pkg_domains.clear();
+        dram_domains.clear();
+
+        bool saw_rapl   = false;
+        bool saw_eacces = false;
+
+        for (int pkg_idx = 0; pkg_idx < 8; ++pkg_idx) {
+            std::string base_path = "/sys/class/powercap/intel-rapl/intel-rapl:" + std::to_string(pkg_idx);
+            std::string name_path = base_path + "/name";
+            FILE * fn = fopen(name_path.c_str(), "r");
+            if (!fn) {
+                break;
+            }
+            saw_rapl = true;
+            char name_buf[32] = { 0 };
+            bool got_name = fscanf(fn, "%31s", name_buf) == 1;
+            fclose(fn);
+            if (!got_name || strncmp(name_buf, "package", 7) != 0) {
+                continue;
+            }
+
+            std::string energy_path = base_path + "/energy_uj";
+            uint64_t probe = 0;
+            int open_err = 0;
+            if (!read_uj(energy_path, probe, &open_err)) {
+                if (open_err == EACCES) {
+                    saw_eacces = true;
+                }
+                continue;
+            }
+
+            uint64_t max_range = 0;
+            if (!read_uj(base_path + "/max_energy_range_uj", max_range) || max_range == 0) {
+                max_range = default_max_range_uj;
+            }
+            pkg_domains.push_back({ energy_path, max_range });
+
+            for (int sub = 0; sub < 8; ++sub) {
+                std::string sub_base = base_path + "/intel-rapl:" + std::to_string(pkg_idx) + ":" + std::to_string(sub);
+                FILE * fsub = fopen((sub_base + "/name").c_str(), "r");
+                if (!fsub) {
+                    continue;
+                }
+                char sub_name[32] = { 0 };
+                bool is_dram = fscanf(fsub, "%31s", sub_name) == 1 && strcmp(sub_name, "dram") == 0;
+                fclose(fsub);
+                if (!is_dram) {
+                    continue;
+                }
+
+                std::string sub_energy_path = sub_base + "/energy_uj";
+                if (!read_uj(sub_energy_path, probe)) {
+                    continue;
+                }
+                uint64_t sub_max = 0;
+                if (!read_uj(sub_base + "/max_energy_range_uj", sub_max) || sub_max == 0) {
+                    sub_max = default_max_range_uj;
+                }
+                dram_domains.push_back({ sub_energy_path, sub_max });
+            }
+        }
+
+        if (pkg_domains.empty()) {
+            if (saw_eacces) {
+                err = "RAPL sysfs exists but read permission was denied (EACCES) by kernel Platypus mitigation (CVE-2020-8694); energy telemetry disabled.\n"
+                      "  To enable unprivileged energy telemetry, grant read access:\n"
+                      "    sudo chmod -R a+r /sys/class/powercap/intel-rapl\n"
+                      "  or configure a udev rule (/etc/udev/rules.d/99-rapl.rules).";
+            } else if (saw_rapl) {
+                err = "no active package domains discovered under /sys/class/powercap/intel-rapl; energy telemetry disabled";
+            } else {
+                err = "RAPL sysfs interface (/sys/class/powercap/intel-rapl) is not available; energy telemetry disabled";
+            }
+            return false;
+        }
+
+        pkg_start_uj.assign(pkg_domains.size(), 0);
+        pkg_end_uj.assign(pkg_domains.size(), 0);
+        dram_start_uj.assign(dram_domains.size(), 0);
+        dram_end_uj.assign(dram_domains.size(), 0);
+        return true;
+    }
+
+    bool begin() override {
+        begin_valid      = false;
+        dram_start_valid = false;
+        if (pkg_domains.empty()) {
+            return false;
+        }
+        for (size_t i = 0; i < pkg_domains.size(); ++i) {
+            if (!read_uj(pkg_domains[i].path, pkg_start_uj[i])) {
+                return false;
+            }
+        }
+        begin_valid = true;
+
+        if (!dram_domains.empty()) {
+            dram_start_valid = true;
+            for (size_t i = 0; i < dram_domains.size(); ++i) {
+                if (!read_uj(dram_domains[i].path, dram_start_uj[i])) {
+                    dram_start_valid = false;
+                    break;
+                }
+            }
+        }
+        return true;
+    }
+
+    energy_delta end() override {
+        energy_delta delta;
+        if (!begin_valid) {
+            return delta;
+        }
+        begin_valid = false;
+
+        for (size_t i = 0; i < pkg_domains.size(); ++i) {
+            if (!read_uj(pkg_domains[i].path, pkg_end_uj[i])) {
+                return delta;
+            }
+        }
+        uint64_t pkg_delta_uj = 0;
+        if (!compute_delta_uj(pkg_domains, pkg_start_uj, pkg_end_uj, pkg_delta_uj)) {
+            return delta;
+        }
+        delta.joules = (double) pkg_delta_uj / 1e6;
+        delta.valid  = true;
+
+        if (dram_start_valid && !dram_domains.empty()) {
+            bool dram_ok = true;
+            for (size_t i = 0; i < dram_domains.size(); ++i) {
+                if (!read_uj(dram_domains[i].path, dram_end_uj[i])) {
+                    dram_ok = false;
+                    break;
+                }
+            }
+            uint64_t dram_delta_uj = 0;
+            if (dram_ok && compute_delta_uj(dram_domains, dram_start_uj, dram_end_uj, dram_delta_uj)) {
+                delta.dram_joules = (double) dram_delta_uj / 1e6;
+                delta.has_dram    = true;
+            }
+        }
+        return delta;
+    }
+};
+#endif
+
+static std::unique_ptr<energy_reader> create_energy_reader(std::string & err) {
+#if defined(__linux__)
+    std::unique_ptr<energy_reader> reader(new rapl_energy_reader());
+    if (reader->init(err)) {
+        return reader;
+    }
+    return nullptr;
+#else
+    err = "energy telemetry (-e) is only supported on Linux via RAPL sysfs";
+    return nullptr;
+#endif
 }
 
 static bool tensor_buft_override_equal(const llama_model_tensor_buft_override& a, const llama_model_tensor_buft_override& b) {
@@ -376,6 +621,7 @@ struct cmd_params {
     bool                             no_warmup;
     output_formats                   output_format;
     output_formats                   output_format_stderr;
+    bool                             energy;
 };
 
 static const cmd_params cmd_params_defaults = {
@@ -422,6 +668,7 @@ static const cmd_params cmd_params_defaults = {
     /* no_warmup            */ false,
     /* output_format        */ MARKDOWN,
     /* output_format_stderr */ NONE,
+    /* energy               */ false,
 };
 
 static void print_usage(int /* argc */, char ** argv) {
@@ -440,6 +687,7 @@ static void print_usage(int /* argc */, char ** argv) {
     printf("  -v, --verbose                               verbose output\n");
     printf("  --progress                                  print test progress indicators\n");
     printf("  --no-warmup                                 skip warmup runs before benchmarking\n");
+    printf("  -e, --energy                                measure package/DRAM energy consumption via RAPL (Linux only)\n");
     printf("  -fitt, --fit-target <MiB>                   fit model to device memory with this margin per device in MiB (default: off)\n");
     printf("  -fitc, --fit-ctx <n>                        minimum ctx size for --fit-target (default: 0)\n");
     if (llama_supports_rpc()) {
@@ -510,6 +758,7 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
     params.progress             = cmd_params_defaults.progress;
     params.no_warmup            = cmd_params_defaults.no_warmup;
     params.offline              = cmd_params_defaults.offline;
+    params.energy               = cmd_params_defaults.energy;
 
     if (const char * env = getenv("HF_TOKEN")) {
         params.hf_token = env;
@@ -1027,6 +1276,8 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
                 params.progress = true;
             } else if (arg == "--no-warmup") {
                 params.no_warmup = true;
+            } else if (arg == "-e" || arg == "--energy") {
+                params.energy = true;
             } else if (arg == "-fitt" || arg == "--fit-target") {
                 if (++i >= argc) {
                     invalid_param = true;
@@ -1481,6 +1732,8 @@ struct test {
     int                      n_depth;
     std::string              test_time;
     std::vector<uint64_t>    samples_ns;
+    std::vector<double>      samples_joules;
+    std::vector<double>      samples_dram_joules;
 
     test(const cmd_params_instance & inst, const llama_model * lmodel, const llama_context * ctx) :
         cpu_info(get_cpu_info()),
@@ -1544,6 +1797,28 @@ struct test {
 
     double stdev_ts() const { return ::stdev(get_ts()); }
 
+    double avg_joules() const { return samples_joules.empty() ? 0.0 : ::avg(samples_joules); }
+    double avg_dram_joules() const { return samples_dram_joules.empty() ? 0.0 : ::avg(samples_dram_joules); }
+
+    double avg_j_tok() const {
+        int n_tokens = n_prompt + n_gen;
+        if (n_tokens <= 0 || samples_joules.empty()) return 0.0;
+        return avg_joules() / n_tokens;
+    }
+
+    double avg_watts() const {
+        uint64_t ns = avg_ns();
+        if (ns == 0 || samples_joules.empty()) return 0.0;
+        return avg_joules() / ((double) ns / 1e9);
+    }
+
+    double dram_percent() const {
+        double pkg = avg_joules();
+        double dram = avg_dram_joules();
+        if (pkg <= 0.0 || dram <= 0.0) return 0.0;
+        return (dram / (pkg + dram)) * 100.0;
+    }
+
     static std::string get_backend() {
         std::vector<std::string> backends;
         bool                     rpc_used = false;
@@ -1566,8 +1841,8 @@ struct test {
         return backends.empty() ? "CPU" : join(backends, ",");
     }
 
-    static const std::vector<std::string> & get_fields() {
-        static const std::vector<std::string> fields = {
+    static std::vector<std::string> get_fields(bool energy = false) {
+        std::vector<std::string> fields = {
             "build_commit",   "build_number",   "cpu_info",      "gpu_info",       "backends",
             "model_filename", "model_type",     "model_size",    "model_n_params", "n_batch",
             "n_ubatch",       "n_threads",      "cpu_mask",      "cpu_strict",     "poll",
@@ -1579,6 +1854,12 @@ struct test {
             "n_prompt",       "n_gen",          "n_depth",
             "test_time",      "avg_ns",         "stddev_ns",     "avg_ts",         "stddev_ts"
         };
+        if (energy) {
+            fields.push_back("avg_joules");
+            fields.push_back("avg_j_tok");
+            fields.push_back("avg_watts");
+            fields.push_back("dram_percent");
+        }
         return fields;
     }
 
@@ -1596,7 +1877,7 @@ struct test {
             field == "embeddings" || field == "no_host" || field == "repack") {
             return BOOL;
         }
-        if (field == "avg_ts" || field == "stddev_ts") {
+        if (field == "avg_ts" || field == "stddev_ts" || field == "avg_joules" || field == "avg_j_tok" || field == "avg_watts" || field == "dram_percent") {
             return FLOAT;
         }
         if (field == "load_mode" || field == "lazy_mode") {
@@ -1605,7 +1886,7 @@ struct test {
         return STRING;
     }
 
-    std::vector<std::string> get_values() const {
+    std::vector<std::string> get_values(bool energy = false) const {
         std::string tensor_split_str;
         std::string tensor_buft_overrides_str;
         int         max_nonzero = 0;
@@ -1684,13 +1965,19 @@ struct test {
                                             std::to_string(stdev_ns()),
                                             std::to_string(avg_ts()),
                                             std::to_string(stdev_ts()) };
+        if (energy) {
+            values.push_back(std::to_string(avg_joules()));
+            values.push_back(std::to_string(avg_j_tok()));
+            values.push_back(std::to_string(avg_watts()));
+            values.push_back(std::to_string(dram_percent()));
+        }
         return values;
     }
 
-    std::map<std::string, std::string> get_map() const {
+    std::map<std::string, std::string> get_map(bool energy = false) const {
         std::map<std::string, std::string> map;
-        auto                               fields = get_fields();
-        auto                               values = get_values();
+        auto                               fields = get_fields(energy);
+        auto                               values = get_values(energy);
         std::transform(fields.begin(), fields.end(), values.begin(), std::inserter(map, map.end()),
                        std::make_pair<const std::string &, const std::string &>);
         return map;
@@ -1704,8 +1991,9 @@ struct printer {
     virtual ~printer() {}
 
     FILE * fout;
+    bool   energy = false;
 
-    virtual void print_header(const cmd_params & params) { (void) params; }
+    virtual void print_header(const cmd_params & params) { this->energy = params.energy; }
 
     virtual void print_test(const test & t) = 0;
 
@@ -1726,13 +2014,13 @@ struct csv_printer : public printer {
     }
 
     void print_header(const cmd_params & params) override {
-        std::vector<std::string> fields = test::get_fields();
+        printer::print_header(params);
+        std::vector<std::string> fields = test::get_fields(this->energy);
         fprintf(fout, "%s\n", join(fields, ",").c_str());
-        (void) params;
     }
 
     void print_test(const test & t) override {
-        std::vector<std::string> values = t.get_values();
+        std::vector<std::string> values = t.get_values(this->energy);
         std::transform(values.begin(), values.end(), values.begin(), escape_csv);
         fprintf(fout, "%s\n", join(values, ",").c_str());
     }
@@ -1771,8 +2059,8 @@ struct json_printer : public printer {
     bool first = true;
 
     void print_header(const cmd_params & params) override {
+        printer::print_header(params);
         fprintf(fout, "[\n");
-        (void) params;
     }
 
     void print_fields(const std::vector<std::string> & fields, const std::vector<std::string> & values) {
@@ -1790,7 +2078,7 @@ struct json_printer : public printer {
             fprintf(fout, ",\n");
         }
         fprintf(fout, "  {\n");
-        print_fields(test::get_fields(), t.get_values());
+        print_fields(test::get_fields(this->energy), t.get_values(this->energy));
         fprintf(fout, "    \"samples_ns\": [ %s ],\n", join(t.samples_ns, ", ").c_str());
         fprintf(fout, "    \"samples_ts\": [ %s ]\n", join(t.get_ts(), ", ").c_str());
         fprintf(fout, "  }");
@@ -1810,7 +2098,7 @@ struct jsonl_printer : public printer {
 
     void print_test(const test & t) override {
         fprintf(fout, "{");
-        print_fields(test::get_fields(), t.get_values());
+        print_fields(test::get_fields(this->energy), t.get_values(this->energy));
         fprintf(fout, "\"samples_ns\": [ %s ],", join(t.samples_ns, ", ").c_str());
         fprintf(fout, "\"samples_ts\": [ %s ]", join(t.get_ts(), ", ").c_str());
         fprintf(fout, "}\n");
@@ -1870,6 +2158,18 @@ struct markdown_printer : public printer {
         if (field == "repack") {
             return 3;
         }
+        if (field == "joules") {
+            return 10;
+        }
+        if (field == "j_tok") {
+            return 12;
+        }
+        if (field == "watts") {
+            return 9;
+        }
+        if (field == "dram_pct") {
+            return 8;
+        }
 
         int width = std::max((int) field.length(), 10);
 
@@ -1925,10 +2225,23 @@ struct markdown_printer : public printer {
         if (field == "fit_min_ctx") {
             return "fitc";
         }
+        if (field == "joules") {
+            return "energy";
+        }
+        if (field == "j_tok") {
+            return "J/token";
+        }
+        if (field == "watts") {
+            return "avg_W";
+        }
+        if (field == "dram_pct") {
+            return "DRAM %";
+        }
         return field;
     }
 
     void print_header(const cmd_params & params) override {
+        printer::print_header(params);
         // select fields to print
         fields.emplace_back("model");
         fields.emplace_back("size");
@@ -2014,6 +2327,12 @@ struct markdown_printer : public printer {
         }
         fields.emplace_back("test");
         fields.emplace_back("t/s");
+        if (params.energy) {
+            fields.emplace_back("joules");
+            fields.emplace_back("j_tok");
+            fields.emplace_back("watts");
+            fields.emplace_back("dram_pct");
+        }
 
         fprintf(fout, "|");
         for (const auto & field : fields) {
@@ -2029,7 +2348,7 @@ struct markdown_printer : public printer {
     }
 
     void print_test(const test & t) override {
-        std::map<std::string, std::string> vmap = t.get_map();
+        std::map<std::string, std::string> vmap = t.get_map(this->energy);
 
         fprintf(fout, "|");
         for (const auto & field : fields) {
@@ -2068,6 +2387,22 @@ struct markdown_printer : public printer {
                 value = buf;
             } else if (field == "t/s") {
                 snprintf(buf, sizeof(buf), "%.2f ± %.2f", t.avg_ts(), t.stdev_ts());
+                value = buf;
+            } else if (field == "joules") {
+                snprintf(buf, sizeof(buf), "%.3f J", t.avg_joules());
+                value = buf;
+            } else if (field == "j_tok") {
+                snprintf(buf, sizeof(buf), "%.4f", t.avg_j_tok());
+                value = buf;
+            } else if (field == "watts") {
+                snprintf(buf, sizeof(buf), "%.2f W", t.avg_watts());
+                value = buf;
+            } else if (field == "dram_pct") {
+                if (t.dram_percent() > 0.0) {
+                    snprintf(buf, sizeof(buf), "%.1f%%", t.dram_percent());
+                } else {
+                    snprintf(buf, sizeof(buf), "N/A");
+                }
                 value = buf;
             } else if (vmap.find(field) != vmap.end()) {
                 value = vmap.at(field);
@@ -2108,7 +2443,8 @@ struct sql_printer : public printer {
     }
 
     void print_header(const cmd_params & params) override {
-        std::vector<std::string> fields = test::get_fields();
+        printer::print_header(params);
+        std::vector<std::string> fields = test::get_fields(this->energy);
         fprintf(fout, "CREATE TABLE IF NOT EXISTS llama_bench (\n");
         for (size_t i = 0; i < fields.size(); i++) {
             fprintf(fout, "  %s %s%s\n", fields.at(i).c_str(), get_sql_field_type(fields.at(i)).c_str(),
@@ -2116,13 +2452,12 @@ struct sql_printer : public printer {
         }
         fprintf(fout, ");\n");
         fprintf(fout, "\n");
-        (void) params;
     }
 
     void print_test(const test & t) override {
-        fprintf(fout, "INSERT INTO llama_bench (%s) ", join(test::get_fields(), ", ").c_str());
+        fprintf(fout, "INSERT INTO llama_bench (%s) ", join(test::get_fields(this->energy), ", ").c_str());
         fprintf(fout, "VALUES (");
-        std::vector<std::string> values = t.get_values();
+        std::vector<std::string> values = t.get_values(this->energy);
         for (size_t i = 0; i < values.size(); i++) {
             fprintf(fout, "'%s'%s", values.at(i).c_str(), i < values.size() - 1 ? ", " : "");
         }
@@ -2242,6 +2577,16 @@ int llama_bench(int argc, char ** argv) {
     ggml_backend_load_all();
 
     cmd_params params = parse_cmd_params(argc, argv);
+
+    std::unique_ptr<energy_reader> e_reader;
+    if (params.energy) {
+        std::string energy_err;
+        e_reader = create_energy_reader(energy_err);
+        if (!e_reader) {
+            fprintf(stderr, "%s: warning: %s\n", __func__, energy_err.c_str());
+            params.energy = false;
+        }
+    }
 
     auto * cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
     if (!cpu_dev) {
@@ -2468,6 +2813,9 @@ int llama_bench(int argc, char ** argv) {
                 }
             }
 
+            if (e_reader) {
+                e_reader->begin();
+            }
             uint64_t t_start = get_time_ns();
 
             if (t.n_prompt > 0) {
@@ -2499,6 +2847,15 @@ int llama_bench(int argc, char ** argv) {
 
             uint64_t t_ns = get_time_ns() - t_start;
             t.samples_ns.push_back(t_ns);
+            if (e_reader) {
+                energy_delta delta = e_reader->end();
+                if (delta.valid) {
+                    t.samples_joules.push_back(delta.joules);
+                    if (delta.has_dram) {
+                        t.samples_dram_joules.push_back(delta.dram_joules);
+                    }
+                }
+            }
         }
 
         if (p) {
