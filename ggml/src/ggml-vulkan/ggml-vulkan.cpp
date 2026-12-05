@@ -18173,8 +18173,9 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
         case GGML_OP_POOL_2D:
             return ggml_is_contiguous(op->src[0]) && op->src[0]->type == GGML_TYPE_F32;
         case GGML_OP_RWKV_WKV6:
+            return true;
         case GGML_OP_RWKV_WKV7:
-            return true; // all inputs are contiguous, see ggml.c
+            return op->src[0]->ne[0] == 64; // the WKV7 kernel uses a fixed head size
         case GGML_OP_GATED_LINEAR_ATTN:
             // the shader block size is hardcoded to head_size 64
             return op->src[0]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 && op->src[0]->ne[0] == 64;

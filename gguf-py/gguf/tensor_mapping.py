@@ -126,6 +126,18 @@ class TensorNameMap:
             "model.embedding_norm",                    # lfm3
         ),
 
+        MODEL_TENSOR.BIGRAM_EMBD: (
+            "model.memory.bigram",
+        ),
+        MODEL_TENSOR.TRIGRAM_EMBD: (
+            "model.memory.trigram",
+        ),
+        MODEL_TENSOR.BIGRAM_PROJ: (
+            "model.memory.bigram_proj",
+        ),
+        MODEL_TENSOR.TRIGRAM_PROJ: (
+            "model.memory.trigram_proj",
+        ),
         MODEL_TENSOR.OUTPUT_RES_QUERY: (
             "model.final_input.query",      # inkling2
             "model.attn_res.output_query",  # inkling2
@@ -236,6 +248,7 @@ class TensorNameMap:
     block_mappings_cfg: dict[MODEL_TENSOR, tuple[str, ...]] = {
         # Attention norm
         MODEL_TENSOR.ATTN_NORM: (
+            "model.blocks.{bid}.mixer_norm",  # klm
             "layers.{bid}.mixer_connection.norm",                   # metis16
             "model.lilicorr.layers.{bid}.attn_norm",                # lilicorr
             "gpt_neox.layers.{bid}.input_layernorm",                # gptneox
@@ -315,6 +328,7 @@ class TensorNameMap:
 
         # Attention query
         MODEL_TENSOR.ATTN_Q: (
+            "model.blocks.{bid}.mixer.q_proj",  # klm
             "model.layers.{bid}.self_attn.q_proj",                       # llama-hf nemotron olmoe olmo2 phimoe
             "model.layers.{bid}.attention.q_proj",                       # bailingmoe3
             "layers.{bid}.self_attn.q_proj",                             # embeddinggemma
@@ -337,6 +351,7 @@ class TensorNameMap:
 
         # Attention key
         MODEL_TENSOR.ATTN_K: (
+            "model.blocks.{bid}.mixer.k_proj",  # klm
             "model.layers.{bid}.self_attn.k_proj",                     # llama-hf nemotron olmoe olmo2 phimoe
             "model.layers.{bid}.attention.k_proj",                     # bailingmoe3
             "layers.{bid}.self_attn.k_proj",                           # embeddinggemma
@@ -360,6 +375,7 @@ class TensorNameMap:
 
         # Attention value
         MODEL_TENSOR.ATTN_V: (
+            "model.blocks.{bid}.mixer.v_proj",  # klm
             "model.layers.{bid}.self_attn.v_proj",                       # llama-hf nemotron olmoe olmo2 phimoe
             "model.layers.{bid}.attention.v_proj",                       # bailingmoe3
             "layers.{bid}.self_attn.v_proj",                             # embeddinggemma
@@ -382,6 +398,7 @@ class TensorNameMap:
 
         # Attention output
         MODEL_TENSOR.ATTN_OUT: (
+            "model.blocks.{bid}.mixer.o_proj",  # klm
             "model.lilicorr.layers.{bid}.attn.out_proj",                    # lilicorr
             "gpt_neox.layers.{bid}.attention.dense",                        # gptneox
             "transformer.h.{bid}.attn.c_proj",                              # gpt2 refact qwen jais
@@ -462,6 +479,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.ATTN_GATE: (
+            "model.blocks.{bid}.mixer.gate_proj",  # klm
             "model.layers.{bid}.self_attn.gate_proj", # afmoe muse-glimmer
             "model.layers.{bid}.linear_attn.in_proj_z",  # qwen3.5
             "layers.{bid}.linear_attn.in_proj_z",        # qwen3.5 text
@@ -541,6 +559,9 @@ class TensorNameMap:
             "model.layers.{bid}.attn_sconv",                         # inkling2
         ),
 
+        MODEL_TENSOR.ATTN_VALUE_MIX: (
+            "model.blocks.{bid}.mixer.value_mix",
+        ),
         MODEL_TENSOR.ATTN_RES_QUERY: (
             "model.layers.{bid}.attention_input.query",  # inkling2
         ),
@@ -607,6 +628,7 @@ class TensorNameMap:
 
         # Feed-forward norm
         MODEL_TENSOR.FFN_NORM: (
+            "model.blocks.{bid}.ffn_norm",  # klm
             "layers.{bid}.moe_connection.norm",                              # metis16
             "model.lilicorr.layers.{bid}.mlp_norm",                          # lilicorr
             "model.lilicorr.feature_mlp.{bid}.norm",                         # lilicorr
@@ -729,6 +751,7 @@ class TensorNameMap:
 
         # Feed-forward up
         MODEL_TENSOR.FFN_UP: (
+            "model.blocks.{bid}.ffn.up",  # klm
             "model.lilicorr.layers.{bid}.mlp.up_proj",                # lilicorr
             "model.lilicorr.feature_mlp.{bid}.up_proj",               # lilicorr
             "gpt_neox.layers.{bid}.mlp.dense_h_to_4h",                # gptneox
@@ -814,6 +837,7 @@ class TensorNameMap:
 
         # Feed-forward gate
         MODEL_TENSOR.FFN_GATE: (
+            "model.blocks.{bid}.ffn.gate",  # klm
             "model.layers.{bid}.mlp.gate_proj",               # llama-hf refact olmo2
             "layers.{bid}.mlp.gate_proj",                     # embeddinggemma
             "layers.{bid}.feed_forward.w1",                   # llama-pth
@@ -977,6 +1001,7 @@ class TensorNameMap:
 
         # Feed-forward down
         MODEL_TENSOR.FFN_DOWN: (
+            "model.blocks.{bid}.ffn.down",  # klm
             "model.lilicorr.layers.{bid}.mlp.down_proj",              # lilicorr
             "model.lilicorr.feature_mlp.{bid}.down_proj",             # lilicorr
             "gpt_neox.layers.{bid}.mlp.dense_4h_to_h",                # gptneox
@@ -1054,6 +1079,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.ATTN_Q_NORM: (
+            "model.blocks.{bid}.mixer.q_norm",  # klm
             "encoder.layers.{bid}.self_attention.q_layernorm",
             "model.layers.{bid}.self_attn.q_layernorm",                       # persimmon
             "model.layers.{bid}.self_attn.query_layernorm",                   # hunyuan
@@ -1072,6 +1098,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.ATTN_K_NORM: (
+            "model.blocks.{bid}.mixer.k_norm",  # klm
             "encoder.layers.{bid}.self_attention.k_layernorm",
             "model.layers.{bid}.self_attn.k_layernorm",                       # persimmon
             "model.layers.{bid}.self_attn.key_layernorm",                     # hunyuan
@@ -1256,6 +1283,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.SSM_NORM: (
+            "model.blocks.{bid}.mixer.o_norm",  # klm
             "layers.{bid}.mixer.impl.mixer.norm",   # metis16
             "model.layers.{bid}.mamba.norm",        # falcon-h1 granite-hybrid
             "model.layers.{bid}.linear_attn.norm",  # qwen3next
@@ -1286,24 +1314,30 @@ class TensorNameMap:
 
         # Kimi Linear KDA (using SSM_ prefix for consistency)
         MODEL_TENSOR.SSM_CONV1D_Q: (
+            "model.blocks.{bid}.mixer.q_conv1d",  # klm
             "model.layers.{bid}.self_attn.q_conv1d",
             "model.layers.{bid}.attention.q_conv1d",
         ),
         MODEL_TENSOR.SSM_CONV1D_K: (
+            "model.blocks.{bid}.mixer.k_conv1d",  # klm
             "model.layers.{bid}.self_attn.k_conv1d",
             "model.layers.{bid}.attention.k_conv1d",
         ),
         MODEL_TENSOR.SSM_CONV1D_V: (
+            "model.blocks.{bid}.mixer.v_conv1d",  # klm
             "model.layers.{bid}.self_attn.v_conv1d",
             "model.layers.{bid}.attention.v_conv1d",
         ),
         MODEL_TENSOR.SSM_F_A: (
+            "model.blocks.{bid}.mixer.f_proj.0",  # klm
             "model.layers.{bid}.self_attn.f_a_proj",
         ),
         MODEL_TENSOR.SSM_F_B: (
+            "model.blocks.{bid}.mixer.f_proj.1",  # klm
             "model.layers.{bid}.self_attn.f_b_proj",
         ),
         MODEL_TENSOR.SSM_BETA: (
+            "model.blocks.{bid}.mixer.b_proj",  # klm
             "model.layers.{bid}.linear_attn.in_proj_b",  # qwen3.5
             "layers.{bid}.linear_attn.in_proj_b",        # qwen3.5 text
             "model.layers.{bid}.self_attn.b_proj",       # Kimi Linear
@@ -1311,6 +1345,7 @@ class TensorNameMap:
         ),
         # Raon-1 mini RDA: per-head write-gate offset
         MODEL_TENSOR.SSM_RDA: (
+            "model.blocks.{bid}.mixer.w_proj",  # klm
             "model.layers.{bid}.self_attn.rda_w_proj",
         ),
         # Kimi K3 latent MoE: routed experts operate in a down-projected space
@@ -1329,9 +1364,11 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.SSM_G_A: (
+            "model.blocks.{bid}.mixer.g_proj.0",  # klm
             "model.layers.{bid}.self_attn.g_a_proj",
         ),
         MODEL_TENSOR.SSM_G_B: (
+            "model.blocks.{bid}.mixer.g_proj.1",  # klm
             "model.layers.{bid}.self_attn.g_b_proj",
         ),
         MODEL_TENSOR.TIME_MIX_W0: (

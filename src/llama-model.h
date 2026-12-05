@@ -567,6 +567,8 @@ struct llama_layer {
     struct ggml_tensor * ssm_beta   = nullptr;
     struct ggml_tensor * ssm_rda    = nullptr;
     struct ggml_tensor * ssm_g_a    = nullptr;
+    struct ggml_tensor * ssm_g_b_bias = nullptr;
+    struct ggml_tensor * attn_value_mix = nullptr;
     struct ggml_tensor * ssm_g_b    = nullptr;
     struct ggml_tensor * ssm_o_norm = nullptr;
 

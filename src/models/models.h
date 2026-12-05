@@ -3431,6 +3431,29 @@ struct llama_model_kimi_k31 : public llama_model_base {
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
 };
 
+struct llama_model_klm : public llama_model_base {
+    using llama_model_base::llama_model_base;
+    uint32_t graph_nodes_per_tensor() const override { return 16; }
+    void load_arch_hparams(llama_model_loader & ml) override;
+    void load_arch_tensors(llama_model_loader & ml) override;
+    std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
+
+    uint32_t attention_interval = 0;
+    uint32_t n_ngram_embd = 0;
+    std::vector<uint32_t> bigram_keys;
+    std::vector<uint64_t> trigram_keys;
+    ggml_tensor * bigram_embd = nullptr;
+    ggml_tensor * trigram_embd = nullptr;
+    ggml_tensor * bigram_proj = nullptr;
+    ggml_tensor * trigram_proj = nullptr;
+
+    struct graph : public llm_graph_context {
+        graph(const llama_model_klm & model, const llm_graph_params & params);
+        ggml_tensor * mix(ggml_tensor * values, ggml_tensor * norms, ggml_tensor * query);
+        ggml_tensor * delta_net(ggml_tensor * x, llm_graph_input_rs * rs, ggml_tensor * taps, int il);
+    };
+};
+
 struct llama_model_raon1_mini : public llama_model_base {
     llama_model_raon1_mini(const struct llama_model_params & params) : llama_model_base(params) {}
     void load_arch_hparams(llama_model_loader & ml) override;
