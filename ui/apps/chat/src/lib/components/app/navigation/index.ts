@@ -164,7 +164,9 @@ export { default as SidebarNavigationSelectionBar } from './SidebarNavigation/Si
  * **SidebarNavigationConversationList** - Grouped conversation list
  *
  * Pure-presentational list of conversations. Splits items into a Pinned
- * section and a Recent Conversations section with the unpinned items. Item selection, edit, delete,
+ * section, one section per group, and a Recent Conversations section with what
+ * is in neither; the chats filed away from their menus show in none of them,
+ * and the search dialog is where those are found. Item selection, edit, delete,
  * and stop-generation are delegated to the caller via callbacks.
  *
  * @example
@@ -173,8 +175,6 @@ export { default as SidebarNavigationSelectionBar } from './SidebarNavigation/Si
  *   {conversations}
  *   {currentChatId}
  *   onSelect={...}
- *   onEdit={...}
- *   onDelete={...}
  *   onStop={...}
  * />
  * ```
@@ -182,8 +182,27 @@ export { default as SidebarNavigationSelectionBar } from './SidebarNavigation/Si
 export { default as SidebarNavigationConversationList } from './SidebarNavigation/SidebarNavigationConversationList.svelte';
 export { default as SidebarNavigationActions } from './SidebarNavigation/SidebarNavigationActions.svelte';
 
-/** The sidebar's footer: Models, MCP and Settings in a group inset in the sidebar. */
-export { default as SidebarNavigationFooter } from './SidebarNavigation/SidebarNavigationFooter.svelte';
+/**
+ * **ConversationActions** - The actions a conversation's menus offer
+ *
+ * Owns which actions a conversation has and what they do: open in a new tab,
+ * pin, archive, rename, move to a group, export, share to Hugging Face, select
+ * and delete. A filed-away chat leaves the sidebar's sections and rests out of
+ * them until restored; the search dialog is where it is found. It draws no menu itself: it hands the actions to its `children`,
+ * so the sidebar row's dropdown and right-click menu and a tab's right-click
+ * menu all show the same list. Rename, delete and share open the dialogs the
+ * sidebar hosts through `uiStore`.
+ *
+ * @example
+ * ```svelte
+ * <ConversationActions {conversation} isActive showOpenInNewTab={false}>
+ *   {#snippet children(actions)}
+ *     <ContextMenuActions {actions}>...</ContextMenuActions>
+ *   {/snippet}
+ * </ConversationActions>
+ * ```
+ */
+export { default as ConversationActions } from './ConversationActions.svelte';
 
 /**
  * **SidebarNavigationSearchResults** - Filtered conversation list for search.
@@ -203,8 +222,6 @@ export { default as SidebarNavigationFooter } from './SidebarNavigation/SidebarN
  *   {filteredConversations}
  *   {currentChatId}
  *   onSelect={...}
- *   onEdit={...}
- *   onDelete={...}
  *   onStop={...}
  * />
  * ```

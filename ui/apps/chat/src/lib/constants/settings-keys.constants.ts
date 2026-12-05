@@ -6,6 +6,7 @@
  */
 export const SETTINGS_KEYS = {
 	AGENTIC_MAX_TURNS: 'agenticMaxTurns',
+	ALWAYS_SHOW_MESSAGE_STATS: 'alwaysShowMessageStats',
 	ALWAYS_SHOW_SIDEBAR_ON_DESKTOP: 'alwaysShowSidebarOnDesktop',
 	ALWAYS_SHOW_TOOL_CALL_CONTENT: 'alwaysShowToolCallContent',
 	API_KEY: 'apiKey',
@@ -28,7 +29,7 @@ export const SETTINGS_KEYS = {
 	DYNATEMP_EXPONENT: 'dynatemp_exponent',
 	DYNATEMP_RANGE: 'dynatemp_range',
 	ENABLE_CONTINUE_GENERATION: 'enableContinueGeneration',
-	ENABLE_DISCOVER_MODELS: 'enableDiscoverModels',
+	ENABLE_MCP: 'enableMcp',
 	EXCLUDE_REASONING_FROM_CONTEXT: 'excludeReasoningFromContext',
 	FREQUENCY_PENALTY: 'frequency_penalty',
 	FULL_HEIGHT_CODE_BLOCKS: 'fullHeightCodeBlocks',
@@ -44,6 +45,7 @@ export const SETTINGS_KEYS = {
 	// Display
 	PASTE_LONG_TEXT_TO_FILE_LEN: 'pasteLongTextToFileLen',
 	PDF_AS_IMAGE: 'pdfAsImage',
+	PDF_DPI: 'pdfDpi',
 	// Performance
 	PRE_ENCODE_CONVERSATION: 'preEncodeConversation',
 	PRESENCE_PENALTY: 'presence_penalty',
@@ -64,13 +66,14 @@ export const SETTINGS_KEYS = {
 	SHOW_MODEL_ORG_NAME_ON_MOBILE: 'showModelOrgNameOnMobile',
 	SHOW_MODEL_QUANTIZATION: 'showModelQuantization',
 	SHOW_MODEL_TAGS: 'showModelTags',
+	SHOW_MODELS_MANAGER: 'showModelsManager',
 	SHOW_RAW_MODEL_NAMES: 'showRawModelNames',
 	SHOW_RAW_OUTPUT_SWITCH: 'showRawOutputSwitch',
+	SHOW_SIDEBAR_ROW_DETAILS: 'showSidebarRowDetails',
 	SHOW_SYSTEM_MESSAGE: 'showSystemMessage',
 	SHOW_THOUGHT_IN_PROGRESS: 'showThoughtInProgress',
 	SHOW_TOOL_CALL_IN_PROGRESS: 'showToolCallInProgress',
 	SINGLE_ROW_CHAT_FORM: 'singleRowChatForm',
-	SURFACE_THEME: 'surfaceTheme',
 	SYMBOLIC_MATH_ENABLED: 'symbolicMathEnabled',
 	SYSTEM_MESSAGE: 'systemMessage',
 	// Sampling
@@ -80,11 +83,23 @@ export const SETTINGS_KEYS = {
 	TITLE_GENERATION_PROMPT: 'titleGenerationPrompt',
 	TITLE_GENERATION_USE_FIRST_LINE: 'titleGenerationUseFirstLine',
 	TITLE_GENERATION_USE_LLM: 'titleGenerationUseLLM',
+	TOOL_CALL_SHOWN_ARG: 'toolCallShownArg',
+	TOOL_CALL_SHOWN_ARG_OVERRIDES: 'toolCallShownArgOverrides',
 	TOP_K: 'top_k',
 	TOP_P: 'top_p',
 	TYP_P: 'typ_p',
 	// General
 	USE_HUGGING_FACE_HUB: 'useHuggingFaceHub',
+	// Voice
+	VOICE_AUTO_GAIN: 'voiceAutoGain',
+	VOICE_BOOST: 'voiceBoost',
+	VOICE_ECHO_CANCELLATION: 'voiceEchoCancellation',
+	VOICE_INPUT_MODE: 'voiceInputMode',
+	VOICE_MICROPHONE: 'voiceMicrophone',
+	VOICE_NOISE_SUPPRESSION: 'voiceNoiseSuppression',
+	VOICE_TRANSCRIBE_MESSAGES: 'voiceTranscribeMessages',
+	VOICE_TRANSCRIPTION_LANGUAGE: 'voiceTranscriptionLanguage',
+	VOICE_TRANSCRIPTION_MODEL: 'voiceTranscriptionModel',
 	XTC_PROBABILITY: 'xtc_probability',
 	XTC_THRESHOLD: 'xtc_threshold'
 } as const;

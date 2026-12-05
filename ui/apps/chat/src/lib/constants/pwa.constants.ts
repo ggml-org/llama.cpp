@@ -3,7 +3,7 @@
  * definitions across the codebase.
  */
 
-import { APP_NAME } from './app.constants';
+import { APP_NAME } from './app.constants.ts';
 
 export const MEDIA_QUERIES = {
 	COARSE_POINTER: '(pointer: coarse)',
@@ -11,6 +11,12 @@ export const MEDIA_QUERIES = {
 	PREFERS_DARK: '(prefers-color-scheme: dark)',
 	PREFERS_LIGHT: '(prefers-color-scheme: light)'
 } as const;
+
+/**
+ * SvelteKit's link option that replaces the current history entry instead of adding one. It is
+ * read from the clicked link and its ancestors, so setting it on <body> covers every link.
+ */
+export const REPLACE_HISTORY_LINK_ATTRIBUTE = 'data-sveltekit-replacestate';
 
 export const THEME_COLORS = {
 	ACCENT_BLUE: '#2563eb',
@@ -45,6 +51,10 @@ export const APPLE_ASSETS = {
 	TOUCH_ICON: 'apple-touch-icon-180x180.png'
 } as const;
 
+/**
+ * The web app manifest. In the browser APP_NAME follows the env; the manifest plugin runs in
+ * Node, where import.meta.env is not set, so it names the manifest with pwaManifest().
+ */
 export const PWA_MANIFEST = {
 	background_color: THEME_COLORS.BACKGROUND_LIGHT,
 	description: 'Local AI chat interface powered by llama.cpp',
@@ -67,6 +77,13 @@ export const PWA_MANIFEST = {
 	start_url: './',
 	theme_color: THEME_COLORS.BACKGROUND_LIGHT
 };
+
+/** PWA_MANIFEST with the name a build sets (VITE_PUBLIC_APP_NAME) */
+export function pwaManifest(env: Record<string, string | undefined>) {
+	const name = env.VITE_PUBLIC_APP_NAME || PWA_MANIFEST.name;
+
+	return { ...PWA_MANIFEST, name, short_name: name };
+}
 
 export const PWA_ICON_PATHS = {
 	MASKABLE_512: '/maskable-icon-512x512.png',

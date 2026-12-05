@@ -7,19 +7,18 @@
 // (see ChatMessageToolCallBlockGetDatetime and
 // ChatMessageToolCallBlockSearchResults for prior art).
 
-import {
-	Braces,
-	Clock,
-	Eye,
-	FilePen,
-	FilePlus,
-	FileSearch,
-	FileText,
-	Info,
-	MessagesSquare,
-	SearchCode,
-	Terminal
-} from '@lucide/svelte';
+import Braces from '@lucide/svelte/icons/braces';
+import CircleDashed from '@lucide/svelte/icons/circle-dashed';
+import Clock from '@lucide/svelte/icons/clock';
+import Eye from '@lucide/svelte/icons/eye';
+import FilePen from '@lucide/svelte/icons/file-pen';
+import FilePlus from '@lucide/svelte/icons/file-plus';
+import FileSearch from '@lucide/svelte/icons/file-search';
+import FileText from '@lucide/svelte/icons/file-text';
+import Info from '@lucide/svelte/icons/info';
+import MessagesSquare from '@lucide/svelte/icons/messages-square';
+import SearchCode from '@lucide/svelte/icons/search-code';
+import Terminal from '@lucide/svelte/icons/terminal';
 import { BuiltInTool, ToolSource } from '#lib/enums/index.ts';
 import type { ToolUiEntry } from '#lib/types/index.ts';
 
@@ -39,6 +38,11 @@ export const TOOL_UI: Readonly<Record<BuiltInTool, ToolUiEntry>> = {
 		icon: MessagesSquare,
 		label: 'Search chats',
 		source: ToolSource.BROWSER
+	},
+	[BuiltInTool.SERVER_BACKGROUND_TASK]: {
+		icon: CircleDashed,
+		label: 'Background task',
+		source: ToolSource.SERVER
 	},
 	[BuiltInTool.SERVER_EDIT_FILE]: { icon: FilePen, label: 'Edit file', source: ToolSource.SERVER },
 	[BuiltInTool.SERVER_EXEC_SHELL_COMMAND]: {

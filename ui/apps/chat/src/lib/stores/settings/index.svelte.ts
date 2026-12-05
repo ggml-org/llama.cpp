@@ -19,6 +19,7 @@ import {
 	configToParameterRecord,
 	getConfigValue,
 	normalizeFloatingPoint,
+	parseMcpServerSettings,
 	setConfigValue
 } from '#lib/utils/index.ts';
 import { browser } from '$app/env';
@@ -208,8 +209,6 @@ class SettingsStore {
 		// Restore user overrides (derived state — may be stale if server defaults differ)
 		this.userOverrides = new Set(data.userOverrides ?? []);
 
-		this.enforceDiscoverCoupling();
-
 		// Persist to localStorage
 		this.saveConfig();
 
@@ -229,7 +228,6 @@ class SettingsStore {
 		try {
 			this.loadConfig();
 			this.migrateLegacyTheme();
-			this.enforceDiscoverCoupling();
 			// Apply the persisted theme from config on initial load
 			setMode(this.config[SETTINGS_KEYS.THEME] as ColorMode);
 			this.isInitialized = true;
@@ -253,7 +251,6 @@ class SettingsStore {
 	resetConfig() {
 		this.config = { ...SETTING_CONFIG_DEFAULT };
 
-		this.enforceDiscoverCoupling();
 		this.saveConfig();
 	}
 
@@ -421,20 +418,6 @@ class SettingsStore {
 	}
 
 	/**
-	 * Discover needs the hub metadata reads, so a checked Discover Models keeps
-	 * the hub setting on; call wherever stored or reset state may disagree.
-	 */
-	private enforceDiscoverCoupling(): void {
-		if (
-			this.config[SETTINGS_KEYS.ENABLE_DISCOVER_MODELS] &&
-			!this.config[SETTINGS_KEYS.USE_HUGGING_FACE_HUB]
-		) {
-			setConfigValue(this.config, SETTINGS_KEYS.USE_HUGGING_FACE_HUB, true);
-			this.saveConfig();
-		}
-	}
-
-	/**
 	 * Values applied by "Reset to Default": admin ui_settings first, then server
 	 * defaults from /props for sampling params, then the factory defaults
 	 */
@@ -515,6 +498,15 @@ class SettingsStore {
 			if (deviceStore.isMobile) {
 				this.config[SETTINGS_KEYS.SEND_ON_ENTER] = false;
 			}
+		}
+
+		// MCP is on by default for someone who already added a server, from before it had
+		// its setting, so their servers keep working
+		if (
+			!(SETTINGS_KEYS.ENABLE_MCP in savedVal) &&
+			parseMcpServerSettings(savedVal[SETTINGS_KEYS.MCP_SERVERS]).length > 0
+		) {
+			this.config[SETTINGS_KEYS.ENABLE_MCP] = true;
 		}
 
 		// Load user overrides

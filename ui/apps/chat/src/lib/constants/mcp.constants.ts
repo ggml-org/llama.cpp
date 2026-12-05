@@ -1,4 +1,6 @@
-import { Globe, Radio, Zap } from '@lucide/svelte';
+import Globe from '@lucide/svelte/icons/globe';
+import Radio from '@lucide/svelte/icons/radio';
+import Zap from '@lucide/svelte/icons/zap';
 import { MimeTypeImage } from '#lib/enums/files.enums.ts';
 import { MCPTransportType } from '#lib/enums/index.ts';
 import type { ClientCapabilities, Implementation } from '#lib/types/index.ts';
@@ -79,3 +81,9 @@ export const MCP_TRANSPORT_ICONS: Record<MCPTransportType, Component> = {
 	[MCPTransportType.STREAMABLE_HTTP]: Globe,
 	[MCPTransportType.WEBSOCKET]: Zap
 };
+
+/**
+ * The surface an MCP server's card sits on: a card of its own in Settings, and on a phone, where
+ * the cards sit straight in a sheet, the inset group surface every other sheet group has.
+ */
+export const MCP_SERVER_CARD_SURFACE_CLASS = 'max-md:inset-group-surface';
