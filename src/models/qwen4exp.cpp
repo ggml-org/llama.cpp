@@ -1174,14 +1174,28 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
     ggml_tensor * beta  = nullptr;
     ggml_tensor * alpha = nullptr;
     if (model.layers[il].ssm_beta_alpha_cat) {
-        // beta and alpha read the same input: one matmul, then the beta rows and the alpha rows
-        ggml_tensor * ba = build_lora_mm(model.layers[il].ssm_beta_alpha_cat, cur);
-        cb(ba, "beta_alpha", il);
+        // The released Qwen4 GGUFs ship ssm_beta_alpha as one [n_embd, 2 * n_v_heads] weight. Two projections over its
+        // row halves (beta rows first, then alpha) give each its own contiguous output, the separate-projection shape
+        // below: ggml-hrx's gated-delta-net matcher takes beta and alpha as RESHAPEs of contiguous [n_v_heads, T]
+        // tensors with distinct storage, fused with their projections. One matmul and strided views of its output
+        // were refused, and so is a CONT of them at T = 1, where the single-row view is already contiguous and the copy
+        // is elided into an alias of the shared output. With no fused dispatch the q/k L2_NORM has no HRX kernel, so
+        // every released Qwen4 failed its first decode on HRX ("unsupported HRX node: L2_NORM ... consumers=
+        // [GATED_DELTA_NET]"). Values are the same: the halves are the rows that matmul computed.
+        ggml_tensor * w  = model.layers[il].ssm_beta_alpha_cat;
+        ggml_tensor * wb = ggml_view_2d(ctx0, w, w->ne[0], num_v_heads, w->nb[1], 0);
+        ggml_tensor * wa = ggml_view_2d(ctx0, w, w->ne[0], num_v_heads, w->nb[1], w->nb[1] * num_v_heads);
+        beta = build_lora_mm(wb, cur);
+        cb(beta, "beta_raw", il);
+        beta = ggml_reshape_4d(ctx0, beta, 1, num_v_heads, n_seq_tokens, n_seqs);
 
-        beta  = ggml_view_4d(ctx0, ba, 1, num_v_heads, n_seq_tokens, n_seqs,
-                ggml_element_size(ba), ba->nb[1], ba->nb[1] * n_seq_tokens, 0);
-        alpha = ggml_view_3d(ctx0, ba, num_v_heads, n_seq_tokens, n_seqs,
-                ba->nb[1], ba->nb[1] * n_seq_tokens, ggml_row_size(ba->type, num_v_heads));
+        alpha = build_lora_mm(wa, cur);
+        cb(alpha, "alpha_raw", il);
+        // scheduled here, ahead of the conv and the q/k L2_NORMs, so the fused dispatch finds both projections
+        // already placed ("binding 3 alpha_raw reads value ... produced by node 45 (MUL_MAT) that is not scheduled yet")
+        ggml_build_forward_expand(gf, beta);
+        ggml_build_forward_expand(gf, alpha);
+        alpha = ggml_reshape_3d(ctx0, alpha, num_v_heads, n_seq_tokens, n_seqs);
     } else {
         beta = build_lora_mm(model.layers[il].ssm_beta, cur, model.layers[il].ssm_beta_s);
         beta = ggml_reshape_4d(ctx0, beta, 1, num_v_heads, n_seq_tokens, n_seqs);
