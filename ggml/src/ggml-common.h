@@ -169,6 +169,21 @@ typedef sycl::half2 ggml_half2;
 #define QI3_S (QK_K / (4*QR3_S))
 #define QR3_S 4
 
+#define QI_JQ2_K (QK_K / (4*QR_JQ2_K))
+#define QR_JQ2_K 4
+
+#define QI_JQ3_K (QK_K / (4*QR_JQ3_K))
+#define QR_JQ3_K 4
+
+#define QI_JQ4_K (QK_K / (4*QR_JQ4_K))
+#define QR_JQ4_K 2
+
+#define QI_JQ5_K (QK_K / (4*QR_JQ5_K))
+#define QR_JQ5_K 2
+
+#define QI_JQ6_K (QK_K / (4*QR_JQ6_K))
+#define QR_JQ6_K 2
+
 #endif // GGML_COMMON_DECL_CUDA || GGML_COMMON_DECL_HIP
 
 #ifdef _MSC_VER
@@ -458,6 +473,59 @@ typedef struct {
     uint8_t  qs[QK_K/2];
 } block_iq4_xs;
 static_assert(sizeof(block_iq4_xs) == sizeof(ggml_half) + sizeof(uint16_t) + QK_K/64 + QK_K/2, "wrong iq4_xs block size/padding");
+
+// JQK Superblock quants
+
+// 2.375 bpw
+typedef struct {
+    ggml_half d;
+    uint16_t  extra;
+    uint8_t   scales[QK_K/32];
+    uint8_t   qs[QK_K/4];
+} block_jq2_k;
+static_assert(sizeof(block_jq2_k) == sizeof(ggml_half) + sizeof(uint16_t) + QK_K/32 + QK_K/4, "wrong jq2_k block size/padding");
+
+// 3.4375 bpw
+typedef struct {
+    ggml_half d;
+    uint16_t  extra;
+    uint16_t  scales_h;
+    uint8_t   scales_l[QK_K/32];
+    uint8_t   qs[QK_K/4];
+    uint8_t   qh[QK_K/8];
+} block_jq3_k;
+static_assert(sizeof(block_jq3_k) == sizeof(ggml_half) + 2*sizeof(uint16_t) + QK_K/32 + QK_K/4 + QK_K/8, "wrong jq3_k block size/padding");
+
+// 4.5 bpw
+typedef struct {
+    ggml_half d;
+    uint16_t  extra;
+    uint8_t   scales_h[QK_K/64];
+    uint8_t   scales_l[QK_K/32];
+    uint8_t   qs[QK_K/2];
+} block_jq4_k;
+static_assert(sizeof(block_jq4_k) == sizeof(ggml_half) + sizeof(uint16_t) + QK_K/64 + QK_K/32 + QK_K/2, "wrong jq4_k block size/padding");
+
+// 5.5 bpw
+typedef struct {
+    ggml_half d;
+    uint16_t  extra;
+    uint8_t   scales_h[QK_K/64];
+    uint8_t   scales_l[QK_K/32];
+    uint8_t   qs[QK_K/2];
+    uint8_t   qh[QK_K/8];
+} block_jq5_k;
+static_assert(sizeof(block_jq5_k) == sizeof(ggml_half) + sizeof(uint16_t) + QK_K/64 + QK_K/32 + QK_K/2 + QK_K/8, "wrong jq5_k block size/padding");
+
+// 6.625 bpw
+typedef struct {
+    ggml_half d;
+    uint16_t  extra;
+    int8_t    scales[QK_K/16];
+    uint8_t   qs[QK_K/2];
+    uint8_t   qh[QK_K/4];
+} block_jq6_k;
+static_assert(sizeof(block_jq6_k) == sizeof(ggml_half) + sizeof(uint16_t) + QK_K/16 + QK_K/2 + QK_K/4, "wrong jq6_k block size/padding");
 
 #endif // GGML_COMMON_DECL
 #endif // GGML_COMMON_DECL
@@ -1120,6 +1188,36 @@ GGML_TABLE_END()
 GGML_TABLE_BEGIN(int8_t, kvalues_iq4nl, 16)
     -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
 GGML_TABLE_END()
+
+GGML_TABLE_BEGIN(int8_t, kvalues_jq2k, 4)
+    -18, -4, 8, 24,
+GGML_TABLE_END()
+
+GGML_TABLE_BEGIN(int8_t, kvalues_jq3k, 8)
+    -51, -30, -16, -4, 7, 20, 36, 58,
+GGML_TABLE_END()
+
+GGML_TABLE_BEGIN(int8_t, kvalues_jq4k, 16)
+    -127, -96, -78, -62, -47, -34, -22, -11, -1, 11, 23, 36, 51, 67, 85, 104,
+GGML_TABLE_END()
+
+GGML_TABLE_BEGIN(int8_t, kvalues_jq5k, 32)
+    -117, -107, -96, -85, -75, -66, -59, -52, -46, -39, -33, -28, -22, -17, -12,  -7,
+      -2,    3,   9,  14,  20,  26,  32,  39,  46,  53,  61,  69,  78,  87, 106, 114,
+GGML_TABLE_END()
+
+GGML_TABLE_BEGIN(int8_t, kvalues_jq6k, 64)
+    -127, -122, -114, -109, -105, -99, -93, -88, -84, -80, -74, -70, -66, -62, -58, -54,
+     -51,  -47,  -44,  -40,  -37, -34, -31, -28, -25, -22, -19, -16, -14, -11,  -8,  -5,
+      -2,    0,    3,    6,    9,  12,  14,  17,  20,  23,  26,  30,  33,  36,  40,  43,
+      47,   51,   55,   59,   64,  68,  72,  77,  81,  86,  91,  98, 102, 110, 116, 121,
+GGML_TABLE_END()
+
+#define JQ2K_PHASE 7
+#define JQ3K_PHASE 5
+#define JQ4K_PHASE 15
+#define JQ5K_PHASE 12
+#define JQ6K_PHASE 4
 
 // e2m1 values (doubled), shared by MXFP4 and NVFP4
 // ref: https://www.opencompute.org/documents/ocp-microscaling-formats-mx-v1-0-spec-final-pdf
