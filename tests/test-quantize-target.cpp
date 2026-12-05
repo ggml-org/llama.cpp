@@ -327,9 +327,10 @@ static std::vector<std::string> scored_names(const fixture & f) {
 }
 
 struct probe_scores {
-    double dkl   = 0.0;
-    double error = 0.0;
-    double scale = 0.0;
+    std::string type;
+    double      dkl   = 0.0;
+    double      error = 0.0;
+    double      scale = 0.0;
 };
 
 static std::map<std::string, probe_scores> measured_scores(const quant_run & run) {
@@ -339,7 +340,10 @@ static std::map<std::string, probe_scores> measured_scores(const quant_run & run
         char name[256];
         char type[32];
         probe_scores p;
-        if (sscanf(run.log.c_str() + pos + tag.size(), "%255s %31s dkl=%lf err=%lf scale=%lf", name, type, &p.dkl, &p.error, &p.scale) == 5) { scores[name] = p; }
+        if (sscanf(run.log.c_str() + pos + tag.size(), "%255s %31s dkl=%lf err=%lf scale=%lf", name, type, &p.dkl, &p.error, &p.scale) == 5) {
+            p.type = type;
+            scores[name] = p;
+        }
     }
 
     return scores;
@@ -1314,6 +1318,7 @@ static void test_excluded_probe_type(testing & t, const fixture & f) {
     params.state_file = fname.c_str();
     const quant_run loaded = quantize(f.fname_model, f.fname_out, f.im, params);
 
+    const auto scores = measured_scores(run);
     size_t n_q4_0   = 0;
     size_t n_hot    = 0;
     size_t n_warned = 0;
@@ -1321,7 +1326,8 @@ static void test_excluded_probe_type(testing & t, const fixture & f) {
     size_t n_same   = 0;
     for (uint32_t il = 0; il < n_layer; il++) {
         const std::string name = "blk." + std::to_string(il) + ".ffn_down.weight";
-        n_q4_0   += count_matches(run.log, "measured score: " + name + " q4_0 ");
+        const auto score = scores.find(name);
+        n_q4_0   += score != scores.end() && score->second.type == "q4_0";
         n_hot    += type_bpw(run, name) == 16.0;
         n_warned += count_matches(excluded.log, "--target-exclude excludes q4_0, the probe type of " + name + ", the tensor is not probed");
         n_marked += mix_row_of(excluded, name).find(" (unprobed)") != std::string::npos;
