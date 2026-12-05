@@ -357,6 +357,24 @@ class _QwenMtpMixin:
         return name, gen
 
     def set_gguf_parameters(self):
+        # The config's `mtp_num_hidden_layers` is a claim; the `mtp.*` tensors the checkpoint really
+        # carries are the evidence, counted by opt_num_mtp_layers in filter_tensors. A checkpoint can
+        # declare an MTP layer and ship none - microsoft/Sico-GUI does, engine#3792 - and the block
+        # count above then counts a block no tensor backs, while the nextn key sends every loader
+        # looking for it (llama.cpp asserts on nextn.eh_proj when it builds the MTP graph). Drop the
+        # unbacked part before block_count is written, so the key and the file agree.
+        # mtp_only export keeps the old shape: that file IS the head, and its tensors are the ones
+        # filter_tensors keeps.
+        if not self.no_mtp and not self.mtp_only:
+            declared = self.block_count - self.hparams["num_hidden_layers"]
+            carried = self.opt_num_mtp_layers
+            if 0 <= carried < declared:
+                logger.warning(
+                    "%s: config declares %d MTP layer(s) but the checkpoint carries %d; writing block_count %d%s",
+                    self.model_arch.name, declared, carried, self.block_count - (declared - carried),
+                    " and no nextn_predict_layers" if carried == 0 else f" and {carried} nextn layer(s)",
+                )
+                self.block_count -= declared - carried
         super().set_gguf_parameters()  # ty: ignore[unresolved-attribute]
         if self.no_mtp:
             return
