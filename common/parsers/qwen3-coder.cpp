@@ -106,8 +106,10 @@ common_chat_params common_chat_params_init_qwen3_coder(const common_chat_templat
         // Tool call parser
         if (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE) {
             auto arg_close  = p.tool_arg_close(p.literal("\n</parameter>\n"));
+            // an empty value can be written as "<parameter=x>\n</parameter>\n" with no blank line
+            auto arg_empty  = p.tool_arg_string_value(p.eps()) + p.tool_arg_close(p.literal("</parameter>\n"));
             auto arg_string = p.rule("xml-arg-string",
-                p.through(p.tool_arg_string_value(p.until("\n</parameter>\n")), arg_close));
+                arg_empty | p.through(p.tool_arg_string_value(p.until("\n</parameter>\n")), arg_close));
 
             auto min_calls = inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED ? 1 : 0;
 
