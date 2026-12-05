@@ -80,7 +80,8 @@ std::vector<common_memory_breakdown_row> common_fit_measure(
          const llama_context_params * cparams,
                            uint32_t * n_ctx_train,
                            uint32_t * n_ctx,
-                     ggml_log_level   log_level);
+                     ggml_log_level   log_level,
+                               bool   shared_mtp = false);
 
 struct common_params;
 
