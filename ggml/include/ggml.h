@@ -435,6 +435,8 @@ extern "C" {
 
         GGML_OP_SIGMOID_BACK,
 
+        GGML_OP_GATED_DELTA_NET_BACK,
+
         GGML_OP_COUNT,
     };
 
@@ -2509,6 +2511,19 @@ extern "C" {
             struct ggml_tensor  * state,
             int64_t               K),
         "use ggml_gated_delta_net_ext instead");
+
+    // backward of ggml_gated_delta_net: given the inputs and the gradient `d` of
+    // the forward result, returns a packed 1D tensor holding the gradients of
+    // (q, k, v, g, beta, state) as contiguous MEM_ALIGN-padded slices in that order.
+    GGML_API struct ggml_tensor * ggml_gated_delta_net_back(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * v,
+            struct ggml_tensor  * g,
+            struct ggml_tensor  * beta,
+            struct ggml_tensor  * state,
+            struct ggml_tensor  * d);
 
     // DSA lightning indexer
     //
