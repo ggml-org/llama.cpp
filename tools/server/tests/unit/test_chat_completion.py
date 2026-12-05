@@ -363,6 +363,22 @@ def test_invalid_chat_completion_req(messages):
     assert "error" in res.body
 
 
+def test_chat_completion_unsupported_media():
+    global server
+    server.start()
+    for modality, part in [
+        ("image", {"type": "image_url",   "image_url":   {"url": "data:image/png;base64,iVBORw0KGgo="}}),
+        ("video", {"type": "input_video", "input_video": {"url": "data:video/mp4;base64,AAAA"}}),
+        ("video", {"type": "video_url",   "video_url":   {"url": "data:video/mp4;base64,AAAA"}}),
+    ]:
+        res = server.make_request("POST", "/chat/completions", data={
+            "messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}, part]}],
+        })
+        assert res.status_code == 400, f"{part['type']}: {res.body}"
+        assert res.body["error"]["type"] == "invalid_request_error"
+        assert f"{modality} input is not supported" in res.body["error"]["message"]
+
+
 def test_chat_completion_with_timings_per_token():
     global server
     server.start()

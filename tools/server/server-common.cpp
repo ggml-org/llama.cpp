@@ -1509,7 +1509,7 @@ static void oaicompat_content_load_media(json & content, const server_chat_param
 
         } else if (type == "image_url") {
             if (!opt.allow_image) {
-                throw std::runtime_error("image input is not supported - hint: if this is unexpected, you may need to provide the mmproj");
+                throw std::invalid_argument("image input is not supported - hint: if this is unexpected, you may need to provide the mmproj");
             }
 
             json image_url = json_value(p, "image_url", json::object());
@@ -1522,7 +1522,7 @@ static void oaicompat_content_load_media(json & content, const server_chat_param
 
         } else if (type == "input_audio") {
             if (!opt.allow_audio) {
-                throw std::runtime_error("audio input is not supported - hint: if this is unexpected, you may need to provide the mmproj");
+                throw std::invalid_argument("audio input is not supported - hint: if this is unexpected, you may need to provide the mmproj");
             }
 
             // note: don't need to validate "format", it's redundant
@@ -1537,7 +1537,7 @@ static void oaicompat_content_load_media(json & content, const server_chat_param
 
         } else if (type == "input_video" || type == "video_url") {
             if (!opt.allow_video) {
-                throw std::runtime_error("video input is not supported - hint: if this is unexpected, you may need to provide the mmproj");
+                throw std::invalid_argument("video input is not supported - hint: if this is unexpected, you may need to provide the mmproj");
             }
 
             // accept the OpenAI-style "video_url" key as an alias of "input_video"
