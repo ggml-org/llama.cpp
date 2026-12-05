@@ -3838,16 +3838,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                     const uint32_t l32 = (q6k_load32 && device->vendor_id == VK_VENDOR_ID_INTEL) ? 1u : 0u;
                     // Intel: one 64-weight unit per lane (mul_mat_vecq_q6k_wide.comp; GGML_VK_Q6K_WIDE=1, 29 Oct 2026)
                     static const bool q6k_wide = [] { const char * e = getenv("GGML_VK_Q6K_WIDE"); return !e || atoi(e) != 0; }();  // default on (Intel only below)
-                    // Intel: coalesced loads, one 16-lane subgroup per half block (mul_mat_vecq_q6k_coal.comp; GGML_VK_Q6K_COALQ=1)
-                    static const bool q6cq = [] { const char * e = getenv("GGML_VK_Q6K_COALQ"); return e && atoi(e) != 0; }();
-                    static const uint32_t q6cq_wg = [] { const char * e = getenv("GGML_VK_Q6K_COALQ_WG"); return e ? (uint32_t) atoi(e) : 256u; }();
-                    static const uint32_t q6cq_rm = [] { const char * e = getenv("GGML_VK_Q6K_COALQ_RM"); return e ? (uint32_t) atoi(e) : 2u; }();
-                    if (q6cq && device->vendor_id == VK_VENDOR_ID_INTEL && device->subgroup_size_control &&
-                        device->subgroup_min_size <= 16 && device->subgroup_max_size >= 16) {
-                        ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_q8_1_f32[w][GGML_TYPE_Q6_K][i], "mul_mat_vec_q6kcq_q8_1_f32",
-                            mul_mat_vec_q6kcq_q8_1_f32_subgroup_len, mul_mat_vec_q6kcq_q8_1_f32_subgroup_data,
-                            "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {q6cq_rm, 1, 1}, {q6cq_wg, q6cq_rm, i+1}, 1, true, true, 16);
-                    } else if (getenv("GGML_VK_Q6K_SOA") && atoi(getenv("GGML_VK_Q6K_SOA")) != 0 && device->vendor_id == VK_VENDOR_ID_INTEL) {
+                    if (getenv("GGML_VK_Q6K_SOA") && atoi(getenv("GGML_VK_Q6K_SOA")) != 0 && device->vendor_id == VK_VENDOR_ID_INTEL) {
                         // reordered Q6_K layout, one 64-weight unit per lane (mul_mat_vecq_q6k_soa.comp, 30 Oct 2026)
                         static const uint32_t swg_env = [] { const char * e = getenv("GGML_VK_Q6K_SOA_WG"); return e ? (uint32_t) atoi(e) : 0u; }();
                         const uint32_t swg = swg_env ? swg_env : (w == DMMV_WG_SIZE_SUBGROUP ? 64u : 128u);
@@ -8250,10 +8241,6 @@ static bool ggml_vk_should_use_mmvq(const vk_device& device, uint32_t m, uint32_
         return false;
     }
 
-    static const bool q6cq_sel = [] { const char * e = getenv("GGML_VK_Q6K_COALQ"); return e && atoi(e) != 0; }();
-    if (q6cq_sel && src0_type == GGML_TYPE_Q6_K && device->vendor_id == VK_VENDOR_ID_INTEL) {
-        return true;
-    }
 
     // MMVQ is generally good for batches
     if (n > 1) {
