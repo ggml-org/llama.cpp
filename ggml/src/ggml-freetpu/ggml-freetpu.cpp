@@ -7,18 +7,14 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
-#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <vector>
 
-#if !defined(_WIN32)
-#include <unistd.h>
-#endif
-
 namespace {
 
-constexpr size_t FREETPU_BUFFER_ALIGNMENT = 64;
+constexpr size_t  FREETPU_BUFFER_ALIGNMENT  = 64;
+constexpr int64_t FREETPU_MUL_MAT_MIN_BATCH = 16;
 
 struct ggml_backend_freetpu_buffer_context {
     void * data  = nullptr;
@@ -44,25 +40,15 @@ struct ggml_backend_freetpu_context {
     }
 };
 
-static void * aligned_alloc_bytes(size_t alignment, size_t size) {
-    const size_t alloc_size = size == 0 ? alignment : size;
-    void * ptr = nullptr;
-#if defined(_WIN32)
-    ptr = _aligned_malloc(alloc_size, alignment);
-#else
-    if (posix_memalign(&ptr, alignment, alloc_size) != 0) {
-        ptr = nullptr;
+static bool freetpu_probe_device(void) {
+    freetpu_config_t    cfg       = freetpu_config_default();
+    freetpu_context_t * probe_ctx = nullptr;
+    const freetpu_status_t st     = freetpu_context_create(&cfg, &probe_ctx);
+    if (st != FREETPU_OK || probe_ctx == nullptr) {
+        return false;
     }
-#endif
-    return ptr;
-}
-
-static void aligned_free_bytes(void * ptr) {
-#if defined(_WIN32)
-    _aligned_free(ptr);
-#else
-    std::free(ptr);
-#endif
+    freetpu_context_destroy(probe_ctx);
+    return true;
 }
 
 static void quantize_f32_rows_to_i8(
@@ -108,7 +94,7 @@ static void ggml_backend_freetpu_buffer_free_buffer(ggml_backend_buffer_t buffer
     auto * ctx = static_cast<ggml_backend_freetpu_buffer_context *>(buffer->context);
     if (ctx != nullptr) {
         if (ctx->owned && ctx->data != nullptr) {
-            aligned_free_bytes(ctx->data);
+            ggml_aligned_free(ctx->data, ctx->size);
         }
         delete ctx;
     }
@@ -197,12 +183,13 @@ static const char * ggml_backend_freetpu_buffer_type_get_name(ggml_backend_buffe
 static ggml_backend_buffer_t ggml_backend_freetpu_buffer_type_alloc_buffer(
         ggml_backend_buffer_type_t buft,
         size_t                     size) {
-    void * data = aligned_alloc_bytes(FREETPU_BUFFER_ALIGNMENT, size);
+    const size_t alloc_size = size == 0 ? FREETPU_BUFFER_ALIGNMENT : size;
+    void * data = ggml_aligned_malloc(alloc_size);
     if (data == nullptr) {
-        GGML_LOG_ERROR("%s: failed to allocate %zu bytes\n", __func__, size);
+        GGML_LOG_ERROR("%s: failed to allocate %zu bytes\n", __func__, alloc_size);
         return nullptr;
     }
-    auto * ctx = new ggml_backend_freetpu_buffer_context{data, size, true};
+    auto * ctx = new ggml_backend_freetpu_buffer_context{data, alloc_size, true};
     return ggml_backend_buffer_init(buft, ggml_backend_freetpu_buffer_i, ctx, size);
 }
 
@@ -318,7 +305,7 @@ static ggml_status ggml_backend_freetpu_graph_compute(
 
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         ggml_tensor * node = cgraph->nodes[i];
-        if (ggml_is_empty(node)) {
+        if (ggml_is_empty(node) || (node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
             continue;
         }
 
@@ -409,9 +396,9 @@ static void ggml_backend_freetpu_device_get_props(
     props->caps = {
         /* .async                 = */ false,
         /* .host_buffer           = */ false,
-        /* .buffer_from_host_ptr  = */ true,
+        /* .buffer_from_host_ptr  = */ false,
         /* .events                = */ false,
-        /* .mmap_support          = */ false,
+        /* .mmap_support          = */ true,
         /* .fast_async_host_input = */ false,
     };
 }
@@ -427,17 +414,6 @@ static ggml_backend_t ggml_backend_freetpu_device_init_backend(
 static ggml_backend_buffer_type_t ggml_backend_freetpu_device_get_buffer_type(ggml_backend_dev_t dev) {
     GGML_UNUSED(dev);
     return ggml_backend_freetpu_buffer_type();
-}
-
-static ggml_backend_buffer_t ggml_backend_freetpu_device_buffer_from_host_ptr(
-        ggml_backend_dev_t dev,
-        void *             ptr,
-        size_t             size,
-        size_t             max_tensor_size) {
-    GGML_UNUSED(dev);
-    GGML_UNUSED(max_tensor_size);
-    auto * ctx = new ggml_backend_freetpu_buffer_context{ptr, size, false};
-    return ggml_backend_buffer_init(ggml_backend_freetpu_buffer_type(), ggml_backend_freetpu_buffer_i, ctx, size);
 }
 
 static bool ggml_backend_freetpu_device_supports_op(
@@ -458,11 +434,13 @@ static bool ggml_backend_freetpu_device_supports_op(
                 return false;
             }
 
-            const ggml_tensor * src0 = op->src[0];
-            const ggml_tensor * src1 = op->src[1];
-            if (src0 == nullptr || src1 == nullptr) {
+            // Tensor G5 EdgeTPU systolic array is INT8; reject ops requiring full-precision src1.
+            if (ggml_prec_get_src(op, 1) == GGML_PREC_BF16 || ggml_prec_get_src(op, 1) == GGML_PREC_F32) {
                 return false;
             }
+
+            const ggml_tensor * src0 = op->src[0];
+            const ggml_tensor * src1 = op->src[1];
 
             if (op->type   != GGML_TYPE_F32 ||
                 src0->type != GGML_TYPE_F32 ||
@@ -475,6 +453,17 @@ static bool ggml_backend_freetpu_device_supports_op(
             }
 
             if (src0->ne[0] <= 0 || src0->ne[1] <= 0 || src1->ne[1] <= 0) {
+                return false;
+            }
+
+            if (src0->ne[0] > std::numeric_limits<uint32_t>::max() ||
+                src0->ne[1] > std::numeric_limits<uint32_t>::max() ||
+                src1->ne[1] > std::numeric_limits<uint32_t>::max()) {
+                return false;
+            }
+
+            // Offload small batches to CPU where per-call quantization/dispatch overhead dominates.
+            if (src1->ne[1] < FREETPU_MUL_MAT_MIN_BATCH) {
                 return false;
             }
 
@@ -500,7 +489,7 @@ static bool ggml_backend_freetpu_device_supports_buft(
         ggml_backend_dev_t         dev,
         ggml_backend_buffer_type_t buft) {
     GGML_UNUSED(dev);
-    return buft == ggml_backend_freetpu_buffer_type() || ggml_backend_buft_is_host(buft);
+    return ggml_backend_buft_is_host(buft);
 }
 
 static const ggml_backend_device_i ggml_backend_freetpu_device_i = {
@@ -512,7 +501,7 @@ static const ggml_backend_device_i ggml_backend_freetpu_device_i = {
     /* .init_backend         = */ ggml_backend_freetpu_device_init_backend,
     /* .get_buffer_type      = */ ggml_backend_freetpu_device_get_buffer_type,
     /* .get_host_buffer_type = */ nullptr,
-    /* .buffer_from_host_ptr = */ ggml_backend_freetpu_device_buffer_from_host_ptr,
+    /* .buffer_from_host_ptr = */ nullptr,
     /* .supports_op          = */ ggml_backend_freetpu_device_supports_op,
     /* .supports_buft        = */ ggml_backend_freetpu_device_supports_buft,
     /* .offload_op           = */ nullptr,
@@ -525,12 +514,6 @@ static const ggml_backend_device_i ggml_backend_freetpu_device_i = {
 // Registry Interface
 // =========================================================================
 
-static ggml_backend_device g_ggml_backend_freetpu_device = {
-    /* .iface   = */ ggml_backend_freetpu_device_i,
-    /* .reg     = */ nullptr,
-    /* .context = */ nullptr,
-};
-
 static const char * ggml_backend_freetpu_reg_get_name(ggml_backend_reg_t reg) {
     GGML_UNUSED(reg);
     return "FreeTPU";
@@ -538,18 +521,11 @@ static const char * ggml_backend_freetpu_reg_get_name(ggml_backend_reg_t reg) {
 
 static size_t ggml_backend_freetpu_reg_get_device_count(ggml_backend_reg_t reg) {
     GGML_UNUSED(reg);
-#if defined(__linux__)
-    return access("/dev/edgetpu-soc", R_OK | W_OK) == 0 ? 1 : 0;
-#else
-    return 0;
-#endif
+    static const bool available = freetpu_probe_device();
+    return available ? 1 : 0;
 }
 
-static ggml_backend_dev_t ggml_backend_freetpu_reg_get_device(ggml_backend_reg_t reg, size_t index) {
-    GGML_ASSERT(index == 0);
-    g_ggml_backend_freetpu_device.reg = reg;
-    return &g_ggml_backend_freetpu_device;
-}
+static ggml_backend_dev_t ggml_backend_freetpu_reg_get_device(ggml_backend_reg_t reg, size_t index);
 
 static const ggml_backend_reg_i ggml_backend_freetpu_reg_i = {
     /* .get_name         = */ ggml_backend_freetpu_reg_get_name,
@@ -558,6 +534,24 @@ static const ggml_backend_reg_i ggml_backend_freetpu_reg_i = {
     /* .get_proc_address = */ nullptr,
 };
 
+static ggml_backend_reg g_ggml_backend_freetpu_reg = {
+    /* .api_version = */ GGML_BACKEND_API_VERSION,
+    /* .iface       = */ ggml_backend_freetpu_reg_i,
+    /* .context     = */ nullptr,
+};
+
+static ggml_backend_device g_ggml_backend_freetpu_device = {
+    /* .iface   = */ ggml_backend_freetpu_device_i,
+    /* .reg     = */ &g_ggml_backend_freetpu_reg,
+    /* .context = */ nullptr,
+};
+
+static ggml_backend_dev_t ggml_backend_freetpu_reg_get_device(ggml_backend_reg_t reg, size_t index) {
+    GGML_UNUSED(reg);
+    GGML_ASSERT(index == 0);
+    return &g_ggml_backend_freetpu_device;
+}
+
 } // namespace
 
 // =========================================================================
@@ -565,7 +559,6 @@ static const ggml_backend_reg_i ggml_backend_freetpu_reg_i = {
 // =========================================================================
 
 ggml_backend_buffer_type_t ggml_backend_freetpu_buffer_type(void) {
-    g_ggml_backend_freetpu_device.reg = ggml_backend_freetpu_reg();
     static ggml_backend_buffer_type ggml_backend_freetpu_buft = {
         /* .iface   = */ {
             /* .get_name         = */ ggml_backend_freetpu_buffer_type_get_name,
@@ -584,18 +577,17 @@ ggml_backend_buffer_type_t ggml_backend_freetpu_buffer_type(void) {
 }
 
 ggml_backend_t ggml_backend_freetpu_init(void) {
-    freetpu_config_t cfg = freetpu_config_default();
+    freetpu_config_t    cfg         = freetpu_config_default();
     freetpu_context_t * freetpu_ctx = nullptr;
-    const freetpu_status_t st = freetpu_context_create(&cfg, &freetpu_ctx);
+    const freetpu_status_t st       = freetpu_context_create(&cfg, &freetpu_ctx);
     if (st != FREETPU_OK || freetpu_ctx == nullptr) {
         GGML_LOG_ERROR("ggml-freetpu: freetpu_context_create failed: %s\n", freetpu_status_string(st));
         return nullptr;
     }
 
-    auto * ctx = new ggml_backend_freetpu_context();
+    auto * ctx       = new ggml_backend_freetpu_context();
     ctx->freetpu_ctx = freetpu_ctx;
 
-    g_ggml_backend_freetpu_device.reg = ggml_backend_freetpu_reg();
     auto * backend = new ggml_backend{
         /* .guid    = */ ggml_backend_freetpu_guid(),
         /* .iface   = */ ggml_backend_freetpu_i,
@@ -610,12 +602,7 @@ bool ggml_backend_is_freetpu(ggml_backend_t backend) {
 }
 
 ggml_backend_reg_t ggml_backend_freetpu_reg(void) {
-    static ggml_backend_reg ggml_backend_freetpu_reg_instance = {
-        /* .api_version = */ GGML_BACKEND_API_VERSION,
-        /* .iface       = */ ggml_backend_freetpu_reg_i,
-        /* .context     = */ nullptr,
-    };
-    return &ggml_backend_freetpu_reg_instance;
+    return &g_ggml_backend_freetpu_reg;
 }
 
 GGML_BACKEND_DL_IMPL(ggml_backend_freetpu_reg)
