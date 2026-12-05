@@ -106,6 +106,7 @@ class ServerProcess:
     models_preset: str | None = None
     no_models_autoload: bool | None = None
     lora_files: List[str] | None = None
+    control_vectors: List[str] | None = None
     enable_ctx_shift: int | None = False
     spec_type: str | None = None
     spec_draft_n_min: int | None = None
@@ -269,6 +270,9 @@ class ServerProcess:
         if self.lora_files:
             for lora_file in self.lora_files:
                 server_args.extend(["--lora", lora_file])
+        if self.control_vectors:
+            for cvec_file in self.control_vectors:
+                server_args.extend(["--control-vector", cvec_file])
         if self.enable_ctx_shift:
             server_args.append("--context-shift")
         if self.spec_type:

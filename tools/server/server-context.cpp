@@ -385,8 +385,8 @@ struct server_slot {
         return true;
     }
 
-    bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora_new) {
-        bool res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, id);
+    bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora_new, float cvec_scale_new) {
+        bool res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, id, cvec_scale_new);
         if (!res) {
             SLT_WRN(*this, "%s", "failed to load prompt from cache\n");
         }
@@ -404,6 +404,7 @@ struct server_slot {
 
     std::vector<common_adapter_lora_info> lora;
     int32_t alora_invocation_start = -1;
+    float   cvec_scale = 1.0f;
 
     // sampling
     json json_schema;
@@ -572,7 +573,8 @@ struct server_slot {
 
         return task->type == other_slot.task->type
             && inp_embd.size() == other_slot.inp_embd.size()
-            && are_lora_equal(lora, other_slot.lora);
+            && are_lora_equal(lora, other_slot.lora)
+            && cvec_scale == other_slot.cvec_scale;
     }
 
     // returns -1 if the generation is limitless
@@ -1148,6 +1150,10 @@ private:
 
     std::unique_ptr<server_prompt_cache> prompt_cache;
 
+    common_control_vector_data cvec_base;
+    std::vector<float>         cvec_scaled;
+    float                      cvec_scale_active = 1.0f;
+
     server_metrics metrics;
 
     // queued prompt stats - llama_decode() is async, so the timing is only valid after a sync
@@ -1176,6 +1182,10 @@ private:
         model_dft = nullptr;
 
         llama_init.reset();
+
+        cvec_base = { -1, {} };
+        cvec_scaled.clear();
+        cvec_scale_active = 1.0f;
 
         ctx_tgt = nullptr;
         model_tgt = nullptr;
@@ -1352,6 +1362,18 @@ private:
         if (ctx_tgt == nullptr) {
             SRV_ERR("failed to create_context with model '%s'\n", params_base.model.path.c_str());
             return false;
+        }
+
+        cvec_base = { -1, {} };
+        cvec_scaled.clear();
+        cvec_scale_active = 1.0f;
+        if (!params_base.control_vectors.empty()) {
+            cvec_base = common_control_vector_load(params_base.control_vectors, llama_model_n_layer(model_tgt));
+            if (cvec_base.n_embd == -1) {
+                SRV_ERR("%s", "failed to load base control vector\n");
+                return false;
+            }
+            cvec_scaled.resize(cvec_base.data.size());
         }
 
         vocab = llama_model_get_vocab(model_tgt);
@@ -1869,8 +1891,9 @@ private:
         slot.prompt_save(*prompt_cache);
 
         const auto lora = get_task_lora(task);
+        const float cvec_scale = task.params.control_vector_scale;
 
-        if (!slot.prompt_load(*prompt_cache, task.tokens, lora)) {
+        if (!slot.prompt_load(*prompt_cache, task.tokens, lora, cvec_scale)) {
             slot.prompt_clear();
 
             // with a unified KV cache, the restore can fail because idle slots still hold the cells it needs
@@ -1880,7 +1903,7 @@ private:
 
                 SLT_INF(slot, "%s", "retrying prompt restore after clearing idle slots\n");
 
-                if (!slot.prompt_load(*prompt_cache, task.tokens, lora)) {
+                if (!slot.prompt_load(*prompt_cache, task.tokens, lora, cvec_scale)) {
                     slot.prompt_clear();
                 }
             }
@@ -1941,8 +1964,42 @@ private:
         return task.params.lora.empty() ? params_base.lora_adapters : construct_lora_list(task.params.lora);
     }
 
+    bool apply_cvec_scale(float scale) {
+        if (cvec_base.data.empty() || scale == cvec_scale_active) {
+            return true;
+        }
+
+        // wait for any async decode on ctx_tgt before overwriting the vector tensors
+        llama_synchronize(ctx_tgt);
+
+        int32_t err = 0;
+        if (scale == 0.0f) {
+            err = llama_set_adapter_cvec(ctx_tgt, nullptr, 0, 0, -1, -1);
+        } else {
+            for (size_t i = 0; i < cvec_base.data.size(); ++i) {
+                cvec_scaled[i] = cvec_base.data[i] * scale;
+            }
+            err = llama_set_adapter_cvec(
+                    ctx_tgt,
+                    cvec_scaled.data(),
+                    cvec_scaled.size(),
+                    cvec_base.n_embd,
+                    params_base.control_vector_layer_start,
+                    params_base.control_vector_layer_end);
+        }
+
+        if (err != 0) {
+            SRV_ERR("failed to set control vector scale %.4f (err = %d)\n", scale, err);
+            return false;
+        }
+
+        cvec_scale_active = scale;
+        return true;
+    }
+
     bool launch_slot_with_task(server_slot & slot, server_task && task) {
         auto task_loras = get_task_lora(task);
+        const float task_cvec_scale = task.params.control_vector_scale;
 
         // the state can come from the prompt cache, so it is compared with its own lora config, not with the one of the last task
         if (!are_lora_equal(task_loras, slot.prompt.lora)) {
@@ -1954,7 +2011,12 @@ private:
                 SLT_TRC(slot, "keeping cache for alora. %zu target loras\n", task_loras.size());
             }
         }
-        slot.lora = task_loras;
+        if (slot.prompt.cvec_scale != task_cvec_scale) {
+            SLT_TRC(slot, "clearing cache for control vector scale change. %.4f -> %.4f\n", slot.prompt.cvec_scale, task_cvec_scale);
+            slot.prompt.clear();
+        }
+        slot.lora       = task_loras;
+        slot.cvec_scale = task_cvec_scale;
 
         // if using alora, make sure it's only a single one requested and active
         size_t alora_invocation_start = task.tokens.size();
@@ -2004,7 +2066,8 @@ private:
             }
         }
 
-        slot.prompt.lora = slot.lora;
+        slot.prompt.lora       = slot.lora;
+        slot.prompt.cvec_scale = slot.cvec_scale;
 
         if (!task.tokens.validate(ctx_tgt)) {
             send_error(task, "Prompt contains invalid tokens", ERROR_TYPE_INVALID_REQUEST);
@@ -2993,6 +3056,59 @@ private:
         return n_read;
     }
 
+    // optional trailing control vector scale metadata, appended only when a startup cvec is active
+    static constexpr uint32_t SLOT_CVEC_MAGIC   = 0x43455643; // "CVEC"
+    static constexpr uint32_t SLOT_CVEC_VERSION = 1;
+
+    bool save_slot_cvec(const std::string & filepath, const server_slot & slot, size_t & n_written) const {
+        n_written = 0;
+        if (cvec_base.data.empty() || !std::isfinite(slot.prompt.cvec_scale)) {
+            return true;
+        }
+        std::ofstream ofs(filepath, std::ios::binary | std::ios::app);
+        if (!ofs) {
+            SLT_WRN(slot, "failed to append control vector scale metadata to '%s'\n", filepath.c_str());
+            return false;
+        }
+        const uint32_t magic   = SLOT_CVEC_MAGIC;
+        const uint32_t version = SLOT_CVEC_VERSION;
+        const float    scale   = (slot.prompt.cvec_scale == 0.0f) ? 0.0f : slot.prompt.cvec_scale;
+        ckpt_write(ofs, &magic,   sizeof(magic),   n_written);
+        ckpt_write(ofs, &version, sizeof(version), n_written);
+        ckpt_write(ofs, &scale,   sizeof(scale),   n_written);
+        ofs.flush();
+        if (!ofs) {
+            SLT_WRN(slot, "failed to append control vector scale metadata to '%s' - incomplete write\n", filepath.c_str());
+            return false;
+        }
+        return true;
+    }
+
+    size_t load_slot_cvec(const std::string & filepath, size_t offset, server_slot & slot) const {
+        std::ifstream ifs(filepath, std::ios::binary | std::ios::ate);
+        const size_t file_size = ifs ? (size_t) ifs.tellg() : 0;
+        if (ifs && file_size >= offset + sizeof(uint32_t) * 2 + sizeof(float) && ifs.seekg(offset)) {
+            size_t   n_read  = 0;
+            uint32_t magic   = 0;
+            uint32_t version = 0;
+            float    scale   = 1.0f;
+            if (ckpt_read(ifs, &magic,   sizeof(magic),   n_read) && magic == SLOT_CVEC_MAGIC &&
+                ckpt_read(ifs, &version, sizeof(version), n_read) && version == SLOT_CVEC_VERSION &&
+                ckpt_read(ifs, &scale,   sizeof(scale),   n_read) && std::isfinite(scale)) {
+                slot.prompt.cvec_scale = (scale == 0.0f) ? 0.0f : scale;
+                return n_read;
+            }
+        }
+        if (cvec_base.data.empty()) {
+            slot.prompt.cvec_scale = 1.0f;
+        } else {
+            // legacy slot file without cvec metadata: mark scale unknown (NaN) so next launch clears instead of mixing scales
+            slot.prompt.cvec_scale = std::numeric_limits<float>::quiet_NaN();
+            SLT_WRN(slot, "slot file '%s' has no control vector scale metadata - prompt will be re-evaluated on next request\n", filepath.c_str());
+        }
+        return 0;
+    }
+
     // returns false to decline the task, it is offered again after the decode is done
     bool process_single_task(server_task && task, bool is_yielding) {
         // while yielding, an encode / decode is running and only reading the server state is safe
@@ -3026,7 +3142,7 @@ private:
 
                     const int id_task = task.id;
 
-                    const auto plan = slot_sched.select(get_slot_infos(), task, get_task_lora(task), prompt_cache.get());
+                    const auto plan = slot_sched.select(get_slot_infos(), task, get_task_lora(task), prompt_cache.get(), task.params.control_vector_scale);
 
                     server_slot * slot = plan.id_slot == -1 ? nullptr : get_slot_by_id(plan.id_slot);
 
@@ -3251,6 +3367,12 @@ private:
                         break;
                     }
 
+                    size_t nwrite_cvec = 0;
+                    if (!save_slot_cvec(filepath, *slot, nwrite_cvec)) {
+                        send_error(task, "Unable to save slot: incomplete control vector metadata", ERROR_TYPE_SERVER);
+                        break;
+                    }
+
                     const int64_t t_end = ggml_time_us();
                     const double t_save_ms = (t_end - t_start) / 1000.0;
 
@@ -3260,7 +3382,7 @@ private:
                     res->filename = filename;
                     res->is_save  = true;
                     res->n_tokens = slot->prompt.tokens.size();
-                    res->n_bytes  = nwrite + nwrite_ckpt + nwrite_dft;
+                    res->n_bytes  = nwrite + nwrite_ckpt + nwrite_dft + nwrite_cvec;
                     res->t_ms     = t_save_ms;
                     queue_results.send(std::move(res));
                 } break;
@@ -3319,6 +3441,8 @@ private:
                     // nread is the end offset of the llama state payload within the file
                     const size_t nread_ckpt = load_slot_checkpoints(filepath, nread, *slot);
                     const size_t nread_dft  = load_slot_draft(filepath, nread + nread_ckpt, *slot);
+                    const size_t nread_cvec = load_slot_cvec(filepath, nread + nread_ckpt + nread_dft, *slot);
+                    (void) nread_cvec;
 
                     const int64_t t_end = ggml_time_us();
                     const double t_restore_ms = (t_end - t_start) / 1000.0;
@@ -3611,8 +3735,13 @@ private:
             auto & alora_disabled_id = batch.alora_disabled_id;
 
             // TODO @ngxson : alora handling is too messy, need to refactor it to be more clear and maintainable
-            // apply lora, only need to do it once per batch
+            // apply lora and control vector scale, only need to do it once per batch
             common_set_adapter_lora(ctx_tgt, slot_batched->lora);
+            if (!apply_cvec_scale(slot_batched->cvec_scale)) {
+                // shared batch is already partially constructed; fail closed for all active slots
+                abort_all_slots("failed to apply control vector scale");
+                return;
+            }
 
             // if the lora is temporarily disabled for an alora, re-enable it
             // for next time
@@ -3671,6 +3800,11 @@ private:
             if (!slot.is_processing() || !slot.rt) {
                 return;
             }
+            if (!apply_cvec_scale(slot.cvec_scale)) {
+                send_error(slot, "failed to apply control vector scale", ERROR_TYPE_SERVER);
+                slot.release();
+                return;
+            }
             if (!slot.rt->update()) {
                 send_error(slot, slot.rt->error, slot.rt->error_type);
                 slot.release();
@@ -3683,6 +3817,12 @@ private:
     void process_tts_slots() {
         iterate(slots, [&](server_slot & slot) {
             if (!slot.is_processing() || slot.task->type != SERVER_TASK_TYPE_TTS) {
+                return;
+            }
+
+            if (!apply_cvec_scale(slot.cvec_scale)) {
+                send_error(slot, "failed to apply control vector scale", ERROR_TYPE_SERVER);
+                slot.release();
                 return;
             }
 
@@ -4401,6 +4541,13 @@ private:
                         // note: it submits its own decode, potentially be async
                         //       so the timing is queued and flushed on the next sync
                         metrics_pre_decode();
+
+                        // mtmd chunks decode directly on ctx_tgt before the shared batch, so apply this slot's scale now
+                        if (!apply_cvec_scale(slot.cvec_scale)) {
+                            send_error(slot, "failed to apply control vector scale", ERROR_TYPE_SERVER);
+                            slot.release();
+                            return;
+                        }
 
                         // encode on the worker thread, so we can still handle metrics tasks
                         size_t n_tokens_out = 0;

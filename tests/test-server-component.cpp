@@ -455,6 +455,125 @@ static void test_lora_helpers(testing & t) {
     });
 }
 
+static void test_cvec_scale_schema(testing & t) {
+    common_params params_no_cvec;
+    common_params params_with_cvec;
+    params_with_cvec.control_vectors.push_back({ 1.0f, "dummy.gguf" });
+
+    t.test("defaults", [&](testing & t) {
+        const auto p_omitted = server_schema::eval_llama_cmpl_schema(nullptr, params_no_cvec, {}, json::object());
+        t.assert_equal("omitted defaults to 1.0", 1.0f, p_omitted.control_vector_scale);
+
+        const auto p_null = server_schema::eval_llama_cmpl_schema(nullptr, params_no_cvec, {}, json{{"control_vector_scale", nullptr}});
+        t.assert_equal("null defaults to 1.0", 1.0f, p_null.control_vector_scale);
+    });
+
+    t.test("valid_scales", [&](testing & t) {
+        const auto p_zero = server_schema::eval_llama_cmpl_schema(nullptr, params_with_cvec, {}, json{{"control_vector_scale", 0.0}});
+        t.assert_equal("zero", 0.0f, p_zero.control_vector_scale);
+
+        const auto p_neg_zero = server_schema::eval_llama_cmpl_schema(nullptr, params_with_cvec, {}, json{{"control_vector_scale", -0.0}});
+        t.assert_true("neg zero normalized", p_neg_zero.control_vector_scale == 0.0f && !std::signbit(p_neg_zero.control_vector_scale));
+
+        const auto p_pos = server_schema::eval_llama_cmpl_schema(nullptr, params_with_cvec, {}, json{{"control_vector_scale", 1.5}});
+        t.assert_equal("positive", 1.5f, p_pos.control_vector_scale);
+
+        const auto p_neg = server_schema::eval_llama_cmpl_schema(nullptr, params_with_cvec, {}, json{{"control_vector_scale", -0.75}});
+        t.assert_equal("negative", -0.75f, p_neg.control_vector_scale);
+    });
+
+    t.test("rejects_invalid", [&](testing & t) {
+        auto throws_invalid = [](const common_params & base, const json & body) {
+            try {
+                server_schema::eval_llama_cmpl_schema(nullptr, base, {}, body);
+                return false;
+            } catch (const std::invalid_argument &) {
+                return true;
+            }
+        };
+
+        t.assert_true("without startup cvec", throws_invalid(params_no_cvec, json{{"control_vector_scale", 0.5}}));
+        t.assert_true("string value",         throws_invalid(params_with_cvec, json{{"control_vector_scale", "1.0"}}));
+        t.assert_true("bool value",           throws_invalid(params_with_cvec, json{{"control_vector_scale", true}}));
+        t.assert_true("overflow double",      throws_invalid(params_with_cvec, json{{"control_vector_scale", 1e300}}));
+    });
+}
+
+static void test_cvec_prompt_cache_and_sched(testing & t) {
+    auto make_prompt = [](const llama_tokens & toks, float cvec_scale) {
+        server_prompt p;
+        p.tokens     = server_tokens(toks, false);
+        p.cvec_scale = cvec_scale;
+        return p;
+    };
+
+    const llama_tokens toks = {10, 11, 12, 13, 14, 15};
+
+    t.test("prompt_cache_isolation", [&](testing & t) {
+        server_prompt_cache cache(64, 1024);
+
+        // same tokens under different cvec scales must coexist as separate cache entries
+        const auto p0 = make_prompt(toks, 0.0f);
+        const auto p1 = make_prompt(toks, 1.5f);
+        t.assert_true("alloc scale 0.0", cache.alloc(p0, 16, 0) != nullptr);
+        t.assert_true("alloc scale 1.5", cache.alloc(p1, 16, 0) != nullptr);
+        t.assert_equal("two distinct entries", (size_t) 2, cache.states.size());
+        t.assert_true("dedup same scale", cache.alloc(p1, 16, 0) == nullptr);
+
+        // lookup matches only entries created with the same cvec scale
+        const server_prompt empty;
+        const server_tokens query(toks, false);
+        int lcp = 0;
+
+        auto it_zero = cache.find_better(empty, query, {}, lcp, 0.0f);
+        t.assert_true("find scale 0.0", it_zero != cache.states.cend() && it_zero->prompt.cvec_scale == 0.0f);
+
+        auto it_steered = cache.find_better(empty, query, {}, lcp, 1.5f);
+        t.assert_true("find scale 1.5", it_steered != cache.states.cend() && it_steered->prompt.cvec_scale == 1.5f);
+
+        auto it_other = cache.find_better(empty, query, {}, lcp, 2.0f);
+        t.assert_true("skip scale 2.0", it_other == cache.states.cend());
+        t.assert_true("has_better false for unmatched scale", !cache.has_better(empty, query, {}, 2.0f));
+
+        // a slot holding a prompt from scale 1.5 counts as empty for scale 0.0, so cache hit for 0.0 wins
+        t.assert_true("has_better across mismatched slot", cache.has_better(p1, query, {}, 0.0f));
+
+        // legacy slot restored with unknown (NaN) scale must never be cached and must count as empty
+        const auto p_unknown = make_prompt(toks, std::numeric_limits<float>::quiet_NaN());
+        t.assert_true("skip caching unknown NaN scale", cache.alloc(p_unknown, 16, 0) == nullptr);
+        t.assert_equal("cache size unchanged after NaN alloc", (size_t) 2, cache.states.size());
+        t.assert_true("has_better treats NaN scale slot as empty", cache.has_better(p_unknown, query, {}, 0.0f));
+    });
+
+    t.test("slot_sched_isolation", [&](testing & t) {
+        server_slot_sched sched;
+        sched.slot_prompt_similarity = 0.1f;
+
+        const auto p_steered = make_prompt(toks, 1.5f);
+        const auto p_base    = make_prompt(toks, 0.0f);
+
+        std::vector<server_slot_info> slots(2);
+        slots[0].id = 0; slots[0].t_last_used = 200; slots[0].prompt = &p_steered;
+        slots[1].id = 1; slots[1].t_last_used = 100; slots[1].prompt = &p_base;
+
+        server_task task(SERVER_TASK_TYPE_COMPLETION);
+        task.tokens = server_tokens(toks, false);
+
+        task.params.control_vector_scale = 0.0f;
+        const auto plan0 = sched.select(slots, task, {}, nullptr, task.params.control_vector_scale);
+        t.assert_equal("selects matching scale 0.0 slot", 1, plan0.id_slot);
+
+        task.params.control_vector_scale = 1.5f;
+        const auto plan1 = sched.select(slots, task, {}, nullptr, task.params.control_vector_scale);
+        t.assert_equal("selects matching scale 1.5 slot", 0, plan1.id_slot);
+
+        // unmatched scale ignores LCP similarity and falls back to LRU (slot 1)
+        task.params.control_vector_scale = 2.0f;
+        const auto plan2 = sched.select(slots, task, {}, nullptr, task.params.control_vector_scale);
+        t.assert_equal("unmatched scale falls back to LRU", 1, plan2.id_slot);
+    });
+}
+
 //
 // server_pipe
 //
@@ -1103,6 +1222,8 @@ int main(int argc, char ** argv) {
     t.test("sse",           test_sse);
     t.test("json_helpers",  test_json_helpers);
     t.test("lora_helpers",  test_lora_helpers);
+    t.test("cvec_scale_schema", test_cvec_scale_schema);
+    t.test("cvec_prompt_cache_and_sched", test_cvec_prompt_cache_and_sched);
     t.test("server_prompt_reuse", test_server_prompt_reuse);
     t.test("server_pipe",   test_server_pipe);
     t.test("server_response_terminate", test_server_response_terminate);

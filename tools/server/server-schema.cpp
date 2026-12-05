@@ -2,6 +2,7 @@
 
 #include "json-schema-to-grammar.h"
 
+#include <cmath>
 #include <unordered_set>
 
 namespace server_schema {
@@ -237,6 +238,25 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
                 throw std::runtime_error("Error: 'lora' must be an array of objects with 'id' and 'scale' fields");
             }
             ctx.params.lora = parse_lora_request(lora);
+        }));
+
+    const bool has_cvec = !params_base.control_vectors.empty();
+    add((new field_num("control_vector_scale", params.control_vector_scale))
+        ->set_desc("Scale multiplier applied to the startup control vector(s) for this request (0.0 disables steering, 1.0 uses the startup scale). Requests with different scales are not batched together")
+        ->set_handler([has_cvec](field_eval_context & ctx, const json & data) {
+            const auto & val = data.at("control_vector_scale");
+            if (!val.is_number()) {
+                throw std::invalid_argument("must be a number");
+            }
+            const double scale_d = val.get<double>();
+            if (!std::isfinite(scale_d) || std::fabs(scale_d) > static_cast<double>(std::numeric_limits<float>::max())) {
+                throw std::invalid_argument("must be a finite value in 32-bit float range");
+            }
+            if (!has_cvec) {
+                throw std::invalid_argument("no control vector loaded at startup");
+            }
+            const float scale = static_cast<float>(scale_d);
+            ctx.params.control_vector_scale = (scale == 0.0f) ? 0.0f : scale;
         }));
 
     // sequence breakers for DRY
