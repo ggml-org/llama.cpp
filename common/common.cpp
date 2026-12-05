@@ -1604,13 +1604,11 @@ common_context_seq_rm_type common_context_can_seq_rm(llama_context * ctx) {
     llama_memory_clear(mem, true);
 
     // eval 2 tokens to check if the context is compatible
-    std::vector<llama_token> tmp;
-    tmp.push_back(0);
-    tmp.push_back(0);
-
-    int ret;
-    {
-        common_batch batch = common_batch_get_one(ctx, tmp);
+    // one token per batch, so that it also works with n_batch = 1
+    int ret = 0;
+    for (int i = 0; i < 2 && ret == 0; ++i) {
+        const llama_token tok = 0;
+        common_batch batch = common_batch_get_one(ctx, &tok, 1);
         std::vector<float> zeros;
         common_batch_set_zero_state(batch, llama_get_model(ctx), zeros);
         ret = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
