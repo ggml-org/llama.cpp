@@ -1,0 +1,1 @@
+llama-bench.exe -m "C:\Users\Exile\Desktop\dsh working area\qwen3-llamacpp\core\..\models\Qwen3-0.6B-Q6_K.gguf" -p 512 -n 128 -t 28 -r 5 -o csv

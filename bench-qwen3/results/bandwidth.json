@@ -1,0 +1,13 @@
+{
+    "best_triad_gbs":  34.06,
+    "threads_tested":  [
+                           1,
+                           4,
+                           8,
+                           14,
+                           20,
+                           28
+                       ],
+    "best_copy_gbs":  33.34,
+    "array_mib":  256
+}

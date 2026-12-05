@@ -11,6 +11,11 @@ bench-qwen3/
     build.ps1        # MSVC + CMake 构建（含本机 MSBuild tracker 修复）
     fetch_models.py  # 从 ModelScope 拉取各量化档 GGUF（断点重试 + SHA256 校验）
     run_bench.ps1    # llama-bench 跑分 + 峰值 RSS 采样，输出 CSV
+    mem.ps1          # --load-mode none 下的稳定内存测量
+    run_ppl.ps1      # 固定语料上的 perplexity 测量
+    bandwidth.ps1    # 编译并运行 STREAM 带宽基准（stream.cpp）
+    make_corpus.py   # 由仓库 docs 生成固定 ppl 语料
+    analyze.py       # 汇总为 d2-table.md/csv 与 fig-d2.png
     env.ps1          # 记录机器/工具链环境
   results/
     raw/             # 每次运行的原始 CSV、RSS JSON、命令行

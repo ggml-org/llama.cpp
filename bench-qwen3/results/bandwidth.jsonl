@@ -1,0 +1,6 @@
+{"array_mib": 256, "threads": 1, "copy_gbs": 18.07, "triad_gbs": 22.08}
+{"array_mib": 256, "threads": 4, "copy_gbs": 33.34, "triad_gbs": 34.06}
+{"array_mib": 256, "threads": 8, "copy_gbs": 32.53, "triad_gbs": 32.82}
+{"array_mib": 256, "threads": 14, "copy_gbs": 28.12, "triad_gbs": 30.03}
+{"array_mib": 256, "threads": 20, "copy_gbs": 28.75, "triad_gbs": 29.19}
+{"array_mib": 256, "threads": 28, "copy_gbs": 29.08, "triad_gbs": 28.43}

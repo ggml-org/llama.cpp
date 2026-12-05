@@ -1,0 +1,9 @@
+{
+  "model": "Qwen3-0.6B-Q8_0.gguf",
+  "ppl": 19.1174,
+  "ppl_sd": 1.07213,
+  "chunks": 16,
+  "ctx": 512,
+  "corpus_sha256": "6A7609CDBC8298052C561C6E77D16CE2A5BA46F2C67BD5FC61635334078BD350",
+  "cmd": "llama-perplexity -m Qwen3-0.6B-Q8_0.gguf -f ppl-corpus.txt -c 512 --chunks 16 -t 28 --no-warmup"
+}

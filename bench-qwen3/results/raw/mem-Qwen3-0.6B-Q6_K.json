@@ -1,0 +1,8 @@
+{
+    "peak_working_set_mib":  786.2,
+    "model_bytes":  495107776,
+    "cmd":  "llama-cli -m Qwen3-0.6B-Q6_K.gguf -p hi -n 4 -c 2048 -t 28 --no-mmap",
+    "peak_working_set_bytes":  824442880,
+    "ctx":  2048,
+    "model":  "Qwen3-0.6B-Q6_K.gguf"
+}

@@ -19,7 +19,7 @@ import time
 import urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-MODELS_DIR = os.path.join(os.path.dirname(ROOT), "models")
+MODELS_DIR = os.path.join(os.path.dirname(os.path.dirname(ROOT)), "models")
 
 BASE = "https://www.modelscope.cn/models/unsloth/Qwen3-0.6B-GGUF/resolve/master/"
 
