@@ -1588,7 +1588,8 @@ static void htp_fuse_rms_norm_mul_mm(const struct ggml_hexagon_session * sess, s
 }
 
 static bool htp_is_fuseable_rms_norm_glu_op(uint32_t op) {
-    return op == HTP_OP_GLU_SWIGLU || op == HTP_OP_GLU_SIGMOID;
+    return op == HTP_OP_GLU_SWIGLU || op == HTP_OP_GLU_SIGMOID ||
+           op == HTP_OP_GLU_GEGLU  || op == HTP_OP_GLU_GEGLU_QUICK || op == HTP_OP_GLU_REGLU;
 }
 
 static void htp_fuse_rms_norm_mul_glu(const struct ggml_hexagon_session * sess, std::vector<struct htp_opnode> & nodes) {
@@ -1596,14 +1597,10 @@ static void htp_fuse_rms_norm_mul_glu(const struct ggml_hexagon_session * sess, 
         if (!htp_is_fuseable_rms_norm_glu_op(nodes[c].opcode) || nodes[c].inputs.size() != 2) {
             continue;
         }
-        const int    swapped  = nodes[c].params[1];
-        const size_t gate_idx = swapped ? 1 : 0;
-        const size_t up_idx   = swapped ? 0 : 1;
-
-        const ggml_tensor * z        = nodes[c].inputs[gate_idx];
-        const ggml_tensor * norm_out = nodes[c].inputs[up_idx];
+        const ggml_tensor * z        = nodes[c].inputs[0];
+        const ggml_tensor * norm_out = nodes[c].inputs[1];
         const ggml_tensor * dst      = nodes[c].outputs[0];
-        if (norm_out->flags & GGML_TENSOR_FLAG_OUTPUT) {
+        if (!ggml_hexagon_tensor_is_fuseable(norm_out) || (norm_out->flags & GGML_TENSOR_FLAG_OUTPUT)) {
             continue;
         }
 
@@ -1624,20 +1621,13 @@ static void htp_fuse_rms_norm_mul_glu(const struct ggml_hexagon_session * sess, 
 
         const ggml_tensor * src0 = nodes[p].inputs[0];
         const ggml_tensor * src1 = nodes[p].inputs[1];
-        if (z->type != GGML_TYPE_F32 && z->type != GGML_TYPE_F16) {
-            continue;
-        }
-        if (!ggml_are_same_shape(src0, z) || (ggml_is_contiguous(src0) != ggml_is_contiguous(z)) ||
-            !htp_same_shape_and_contiguity(norm_out, dst)) {
-            continue;
-        }
         if (htp_inputs_overlap_unsafe(nodes[p], dst, z)) {
             continue;
         }
 
         const ggml_tensor * targets[]     = { norm_out };
         const ggml_tensor * protected_t[] = { src0, src1, norm_out };
-        if (!htp_post_fuse_is_safe(nodes, p, c, targets, 1, protected_t, 3, 1u << up_idx)) {
+        if (!htp_post_fuse_is_safe(nodes, p, c, targets, 1, protected_t, 3, 1u << 1)) {
             continue;
         }
 
