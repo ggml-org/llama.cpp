@@ -44,14 +44,20 @@ env:
 
 jobs:
   ubuntu-22-hip-quality-check:
+    name: ubuntu-22-hip-quality-check
+    strategy:
+      matrix:
+        rocm_version: ['7.2.4']
     runs-on: ubuntu-22.04
-    container: rocm/dev-ubuntu-22.04:7.2.1
+    container: rocm/dev-ubuntu-22.04:${{ matrix.rocm_version }}
+    env:
+      HIP_BASELINE_CACHE_PREFIX: hf://buckets/ggml-org/cache/llama.cpp/hip-quality-check-yaml-device-rocm-${{ matrix.rocm_version }}-gfx908
     steps:
       - name: Dependencies
         id: depends
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential git cmake rocblas-dev hipblas-dev libssl-dev python3 python3-venv python3-pip python3-yaml jq
+          sudo apt-get install -y build-essential git cmake llvm rocblas-dev hipblas-dev libssl-dev python3 python3-venv python3-pip python3-yaml jq
 
       - name: Clone
         id: checkout
@@ -91,7 +97,9 @@ jobs:
 
       # Verify device optimization records before starting the expensive builds.
       - name: Validate HIP resource remarks
+        shell: bash
         run: |
+          set -o pipefail
           mkdir -p hip-metrics-probe
           cd hip-metrics-probe
           printf '%s\n' '#include <hip/hip_runtime.h>' '__global__ void metrics_probe(float * out) { *out = 1.0f; }' > probe.hip
@@ -103,6 +111,7 @@ jobs:
             grep -q "Name: *$metric$" probe.opt.yaml || { echo "Missing $metric in GPU optimization records"; exit 1; }
           done
           python3 ../scripts/hip/gcn-cdna-metrics.py vgpr probe.opt.yaml
+          find . -type f -name '*-hip-amdgcn-*.out' -exec /usr/bin/llvm-nm --defined-only --format=posix --print-size --radix=d {} + | awk '$1 ~ /^_Z[0-9]+metrics_probe/ && NF == 4 && $2 ~ /^[TtWw]$/ && $4 ~ /^[0-9]+$/ && $4 > 0 { print; found = 1 } END { if (!found) { print "Missing metrics_probe code size" > "/dev/stderr"; exit 1 } }'
 
       - name: Build with Werror
         id: cmake_build
@@ -149,9 +158,13 @@ jobs:
       # On master pushes, cache the device optimization records as the baseline for PR checks.
       - name: Save master metrics baseline
         if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
+        shell: bash
         run: |
           mkdir -p hip-baseline-metrics
           find build/ggml/src/ggml-hip -type f -name '*.opt.yaml' -exec cp --parents {} hip-baseline-metrics/ \;
+          set -o pipefail
+          find build/ggml/src/ggml-hip -type f -name '*-hip-amdgcn-*.out' -exec /usr/bin/llvm-nm --defined-only --format=posix --print-size --radix=d {} + | awk 'NF == 4 && $2 ~ /^[TtWw]$/ && $4 > 0 { print $1 "\t" $4 }' > hip-baseline-metrics/code-sizes.tsv
+          test -s hip-baseline-metrics/code-sizes.tsv
 
       - name: Cache master metrics baseline
         if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
@@ -160,7 +173,7 @@ jobs:
         run: |
           if [ -n "$HF_TOKEN" ]; then
             tar -czf hip-baseline-metrics.tar.gz -C hip-baseline-metrics .
-            .venv-hf/bin/hf buckets cp hip-baseline-metrics.tar.gz "hf://buckets/ggml-org/cache/llama.cpp/hip-quality-check-yaml-device-rocm-7.2.1-gfx908-${{ github.sha }}.tar.gz" || echo "Failed to save HIP metrics baseline"
+            .venv-hf/bin/hf buckets cp hip-baseline-metrics.tar.gz "${HIP_BASELINE_CACHE_PREFIX}-${{ github.sha }}.tar.gz" || echo "Failed to save HIP metrics baseline"
           fi
 
       - name: Remove old HIP metrics baselines
@@ -196,10 +209,10 @@ jobs:
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN_CI }}
         run: |
-          cache_url="hf://buckets/ggml-org/cache/llama.cpp/hip-quality-check-yaml-device-rocm-7.2.1-gfx908-${{ steps.master_sha.outputs.sha }}.tar.gz"
+          cache_url="${HIP_BASELINE_CACHE_PREFIX}-${{ steps.master_sha.outputs.sha }}.tar.gz"
           if .venv-hf/bin/hf buckets cp "$cache_url" hip-baseline-metrics.tar.gz; then
             mkdir -p hip-baseline-metrics
-            if tar -xzf hip-baseline-metrics.tar.gz -C hip-baseline-metrics && [ -n "$(find hip-baseline-metrics -type f -name '*.opt.yaml' -print -quit)" ]; then
+            if tar -xzf hip-baseline-metrics.tar.gz -C hip-baseline-metrics && [ -n "$(find hip-baseline-metrics -type f -name '*.opt.yaml' -print -quit)" ] && [ -s hip-baseline-metrics/code-sizes.tsv ]; then
               echo "cache-hit=true" >> "$GITHUB_OUTPUT"
               echo "Restored HIP metrics baseline from HF Buckets"
             else
@@ -236,6 +249,10 @@ jobs:
           CCACHE_DISABLE=1 make -j $(nproc) ggml-hip 2>&1 | tee metrics.log | sed -e '/Rpass-analysis=kernel-resource-usage/d' -e '/remark:/d' -e '/^$/d'
           mkdir -p ../../hip-baseline-metrics
           find ggml/src/ggml-hip -type f -name '*.opt.yaml' -exec cp --parents {} ../../hip-baseline-metrics/ \;
+          cd ..
+          set -o pipefail
+          find build/ggml/src/ggml-hip -type f -name '*-hip-amdgcn-*.out' -exec /usr/bin/llvm-nm --defined-only --format=posix --print-size --radix=d {} + | awk 'NF == 4 && $2 ~ /^[TtWw]$/ && $4 > 0 { print $1 "\t" $4 }' > ../hip-baseline-metrics/code-sizes.tsv
+          test -s ../hip-baseline-metrics/code-sizes.tsv
 
       - name: Check kernel resource rules vs master
         if: ${{ github.event_name == 'pull_request' }}
@@ -247,6 +264,7 @@ jobs:
           # The PR optimization records come from the VGPR spill check build above, so
           # this step adds no extra build when the baseline cache hits.
           python3 scripts/hip/gcn-cdna-metrics.py compare hip-baseline-metrics build/ggml/src/ggml-hip \
+            --baseline-sizes hip-baseline-metrics/code-sizes.tsv \
             --dump hip-kernel-metrics-deltas.tsv || check_failed=true
           if [ ! -s hip-kernel-metrics-deltas.tsv ]; then
             echo "Kernel metrics comparison failed before producing a TSV report"
