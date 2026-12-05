@@ -844,6 +844,223 @@ struct case_comp_padding : ctx_test {
     }
 };
 
+// saving state while a K-shift is pending must flush the rotation before serializing
+// ref: https://github.com/ggml-org/llama.cpp/issues/33345
+struct case_state_shift : ctx_test {
+    const char * name() const override { return "shift"; }
+
+    const char * description() const override {
+        return "saving and restoring state while a K-shift is pending preserves shifted logits";
+    }
+
+    case_result run(model_run & mr) const override {
+        ctx_opts opts;
+        opts.n_ctx      = 256;
+        opts.n_seq_max  = 2;
+        opts.kv_unified = 1;
+
+        auto ctx_ref = mr.ctx(opts);
+        auto ctx     = mr.ctx(opts);
+        if (!ctx_ref || !ctx) {
+            return case_result::fail();
+        }
+
+        llama_memory_t mem_ref = llama_get_memory(ctx_ref.get());
+        llama_memory_t mem     = llama_get_memory(ctx.get());
+        if (!mem_ref || !mem || !llama_memory_can_shift(mem_ref)) {
+            return case_result::skip("memory does not support K-shift");
+        }
+
+        const int32_t   n_vocab   = llama_vocab_n_tokens(llama_model_get_vocab(mr.model));
+        const llama_pos n_prompt  = std::min<llama_pos>({ 32, (llama_pos) mr.tokens.size(), (llama_pos) llama_n_batch(ctx.get()) });
+        const llama_pos n_keep    = 4;
+        const llama_pos n_discard = 8;
+        if (n_prompt <= n_keep + n_discard) {
+            return case_result::skip("prompt is too short for K-shift");
+        }
+
+        const llama_pos   next_pos = n_prompt - n_discard;
+        const llama_token tok_next = gen_token(n_vocab, 0, next_pos);
+
+        // reference: decode, shift, then decode next token directly (flushes shift inside decode)
+        CTX_REQUIRE(decode_seq(ctx_ref.get(), mr.tokens, 0, n_prompt, 0, false), "failed to decode reference prompt");
+        if (!llama_memory_seq_rm(mem_ref, 0, n_keep, n_keep + n_discard)) {
+            return case_result::skip("memory does not support partial seq_rm");
+        }
+        llama_memory_seq_add(mem_ref, 0, n_keep + n_discard, -1, -n_discard);
+        CTX_REQUIRE(decode_one(ctx_ref.get(), tok_next, next_pos, 0), "failed to decode reference continuation");
+
+        std::vector<float> logits_ref;
+        CTX_REQUIRE(get_current_logits(ctx_ref.get(), logits_ref), "failed to read reference logits");
+
+        llama_tokens saved_tokens;
+        saved_tokens.reserve((size_t) next_pos);
+        saved_tokens.insert(saved_tokens.end(), mr.tokens.begin(), mr.tokens.begin() + n_keep);
+        saved_tokens.insert(saved_tokens.end(), mr.tokens.begin() + n_keep + n_discard, mr.tokens.begin() + n_prompt);
+
+        const std::string path = "state-shift." + mr.name + ".tmp.bin";
+
+        const std::vector<std::pair<const char *, std::function<bool()>>> sub_cases = {
+            { "state_data", [&]() {
+                std::vector<uint8_t> state(llama_state_get_size(ctx.get()));
+                if (state.empty() || llama_state_get_data(ctx.get(), state.data(), state.size()) != state.size()) {
+                    return false;
+                }
+                llama_memory_clear(mem, true);
+                return llama_state_set_data(ctx.get(), state.data(), state.size()) == state.size();
+            }},
+            { "state_file", [&]() {
+                const bool saved = llama_state_save_file(ctx.get(), path.c_str(), saved_tokens.data(), saved_tokens.size());
+                if (!saved) {
+                    std::remove(path.c_str());
+                    return false;
+                }
+                llama_memory_clear(mem, true);
+                llama_tokens tokens_out(saved_tokens.size());
+                size_t n_token_count = 0;
+                const bool loaded = llama_state_load_file(ctx.get(), path.c_str(), tokens_out.data(), tokens_out.size(), &n_token_count);
+                std::remove(path.c_str());
+                return loaded && n_token_count == saved_tokens.size() && tokens_out == saved_tokens;
+            }},
+            { "seq_data_host", [&]() {
+                std::vector<uint8_t> state;
+                if (!get_seq_state(ctx.get(), 0, LLAMA_STATE_SEQ_FLAGS_NONE, state)) {
+                    return false;
+                }
+                llama_memory_clear(mem, true);
+                return set_seq_state(ctx.get(), 0, LLAMA_STATE_SEQ_FLAGS_NONE, state);
+            }},
+            { "seq_data_device", [&]() {
+                std::vector<uint8_t> state;
+                if (!get_seq_state(ctx.get(), 0, LLAMA_STATE_SEQ_FLAGS_ON_DEVICE, state)) {
+                    return false;
+                }
+                llama_memory_clear(mem, true);
+                return set_seq_state(ctx.get(), 0, LLAMA_STATE_SEQ_FLAGS_ON_DEVICE, state);
+            }},
+            { "seq_file", [&]() {
+                const size_t nwritten = llama_state_seq_save_file(ctx.get(), path.c_str(), 0, saved_tokens.data(), saved_tokens.size());
+                if (nwritten == 0) {
+                    std::remove(path.c_str());
+                    return false;
+                }
+                llama_memory_clear(mem, true);
+                llama_tokens tokens_out(saved_tokens.size());
+                size_t n_token_count = 0;
+                const size_t nread = llama_state_seq_load_file(ctx.get(), path.c_str(), 0, tokens_out.data(), tokens_out.size(), &n_token_count);
+                std::remove(path.c_str());
+                return nread == nwritten && n_token_count == saved_tokens.size() && tokens_out == saved_tokens;
+            }},
+        };
+
+        for (const auto & [sub_name, roundtrip] : sub_cases) {
+            llama_memory_clear(mem, true);
+            CTX_REQUIRE(decode_seq(ctx.get(), mr.tokens, 0, n_prompt, 0, false), std::string(sub_name) + ": decode prompt failed");
+            CTX_REQUIRE(llama_memory_seq_rm(mem, 0, n_keep, n_keep + n_discard), std::string(sub_name) + ": seq_rm failed");
+            llama_memory_seq_add(mem, 0, n_keep + n_discard, -1, -n_discard);
+
+            CTX_REQUIRE(roundtrip(), std::string(sub_name) + ": state save/load failed");
+            CTX_REQUIRE(decode_one(ctx.get(), tok_next, next_pos, 0), std::string(sub_name) + ": decode after restore failed");
+
+            std::vector<float> logits_got;
+            CTX_REQUIRE(get_current_logits(ctx.get(), logits_got), std::string(sub_name) + ": failed to read logits");
+
+            const logits_diff diff = compare_logits(logits_ref.data(), logits_got.data(), logits_ref.size());
+            CTX_REQUIRE(diff.nmse() <= NMSE_THRESHOLD,
+                    std::string(sub_name) + ": logits diverged after pending-shift save/restore, nmse " + std::to_string(diff.nmse()));
+        }
+
+        return case_result::pass();
+    }
+};
+
+// with separate per-sequence KV streams, pending seq_cp copies must flush before saving/loading and clear on full restore
+struct case_seq_cp_state : ctx_test {
+    const char * name() const override { return "cp_st"; }
+
+    const char * description() const override {
+        return "saving and restoring state with a pending non-unified seq_cp flushes or discards queued copies";
+    }
+
+    case_result run(model_run & mr) const override {
+        ctx_opts opts;
+        opts.n_ctx      = 256;
+        opts.n_seq_max  = 2;
+        opts.kv_unified = 0;
+
+        auto ctx     = mr.ctx(opts);
+        auto ctx_ref = mr.ctx(opts);
+        if (!ctx || !ctx_ref) {
+            return case_result::fail();
+        }
+
+        llama_memory_t mem = llama_get_memory(ctx.get());
+        if (!mem) {
+            return case_result::skip("model has no memory module");
+        }
+        if (llama_n_ctx_seq(ctx.get()) == llama_n_ctx(ctx.get())) {
+            return case_result::skip("model forces unified KV cache");
+        }
+
+        const int32_t   n_vocab  = llama_vocab_n_tokens(llama_model_get_vocab(mr.model));
+        const llama_pos n_prompt = std::min<llama_pos>({ 16, (llama_pos) mr.tokens.size(), (llama_pos) llama_n_batch(ctx.get()) });
+        if (n_prompt < 4) {
+            return case_result::skip("prompt is too short");
+        }
+
+        CTX_REQUIRE(decode_seq(ctx.get(), mr.tokens, 0, n_prompt, 0, false), "failed to decode seq 0");
+        CTX_REQUIRE(decode_gen(ctx.get(), n_vocab, 1, 0, n_prompt), "failed to decode seq 1");
+
+        std::vector<uint8_t> state_0;
+        std::vector<uint8_t> state_1;
+        CTX_REQUIRE(get_seq_state(ctx.get(), 0, LLAMA_STATE_SEQ_FLAGS_NONE, state_0), "failed to save seq 0");
+        CTX_REQUIRE(get_seq_state(ctx.get(), 1, LLAMA_STATE_SEQ_FLAGS_NONE, state_1), "failed to save seq 1");
+
+        std::vector<uint8_t> full_state(llama_state_get_size(ctx.get()));
+        CTX_REQUIRE(!full_state.empty() && llama_state_get_data(ctx.get(), full_state.data(), full_state.size()) == full_state.size(),
+                "failed to save full state");
+
+        const llama_token tok_next = gen_token(n_vocab, 0, n_prompt);
+        CTX_REQUIRE(set_seq_state(ctx_ref.get(), 0, LLAMA_STATE_SEQ_FLAGS_NONE, state_0), "failed to restore ref seq 0");
+        CTX_REQUIRE(decode_one(ctx_ref.get(), tok_next, n_prompt, 0), "failed to decode ref continuation");
+        std::vector<float> logits_0;
+        CTX_REQUIRE(get_current_logits(ctx_ref.get(), logits_0), "failed to read ref logits");
+
+        // 1) pending seq_cp(0 -> 1) followed by saving seq 1 must serialize stream 0's tensors
+        llama_memory_clear(mem, true);
+        CTX_REQUIRE(set_seq_state(ctx.get(), 0, LLAMA_STATE_SEQ_FLAGS_NONE, state_0), "cp_save: restore seq 0 failed");
+        llama_memory_seq_cp(mem, 0, 1, -1, -1);
+        std::vector<uint8_t> copied_1;
+        CTX_REQUIRE(get_seq_state(ctx.get(), 1, LLAMA_STATE_SEQ_FLAGS_NONE, copied_1), "cp_save: save copied seq 1 failed");
+        llama_memory_clear(mem, true);
+        std::vector<float> logits_1;
+        CTX_REQUIRE(set_seq_state(ctx.get(), 1, LLAMA_STATE_SEQ_FLAGS_NONE, copied_1) &&
+                decode_one(ctx.get(), tok_next, n_prompt, 1) &&
+                get_current_logits(ctx.get(), logits_1), "cp_save: decode copied seq 1 failed");
+        const logits_diff diff = compare_logits(logits_0.data(), logits_1.data(), logits_0.size());
+        CTX_REQUIRE(diff.nmse() <= NMSE_THRESHOLD, "cp_save: saved state diverged, nmse " + std::to_string(diff.nmse()));
+
+        // 2) pending seq_cp(0 -> 1) followed by restoring seq 1 must not clobber seq 1 on later save
+        llama_memory_clear(mem, true);
+        CTX_REQUIRE(set_seq_state(ctx.get(), 0, LLAMA_STATE_SEQ_FLAGS_NONE, state_0), "cp_set: restore seq 0 failed");
+        llama_memory_seq_cp(mem, 0, 1, -1, -1);
+        std::vector<uint8_t> saved_1;
+        CTX_REQUIRE(set_seq_state(ctx.get(), 1, LLAMA_STATE_SEQ_FLAGS_NONE, state_1) &&
+                get_seq_state(ctx.get(), 1, LLAMA_STATE_SEQ_FLAGS_NONE, saved_1), "cp_set: restore/save seq 1 failed");
+        CTX_REQUIRE(blobs_equal(state_1, saved_1), "cp_set: pending seq_cp clobbered restored seq 1");
+
+        // 3) pending seq_cp(0 -> 1) followed by full state restore must discard queued copy
+        llama_memory_clear(mem, true);
+        CTX_REQUIRE(set_seq_state(ctx.get(), 0, LLAMA_STATE_SEQ_FLAGS_NONE, state_0), "cp_full: restore seq 0 failed");
+        llama_memory_seq_cp(mem, 0, 1, -1, -1);
+        CTX_REQUIRE(llama_state_set_data(ctx.get(), full_state.data(), full_state.size()) == full_state.size() &&
+                get_seq_state(ctx.get(), 1, LLAMA_STATE_SEQ_FLAGS_NONE, saved_1), "cp_full: restore/save failed");
+        CTX_REQUIRE(blobs_equal(state_1, saved_1), "cp_full: pending seq_cp survived full restore");
+
+        return case_result::pass();
+    }
+};
+
 std::vector<ctx_test_ptr> make_kv_cases() {
     std::vector<ctx_test_ptr> cases;
 
@@ -861,6 +1078,8 @@ std::vector<ctx_test_ptr> make_kv_cases() {
     cases.push_back(std::make_unique<case_state_restore_fragmented>());
     cases.push_back(std::make_unique<case_noalloc>());
     cases.push_back(std::make_unique<case_comp_padding>());
+    cases.push_back(std::make_unique<case_state_shift>());
+    cases.push_back(std::make_unique<case_seq_cp_state>());
 
     return cases;
 }

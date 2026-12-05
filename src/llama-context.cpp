@@ -1011,10 +1011,18 @@ llama_memory_t llama_context::get_memory() const {
     return memory.get();
 }
 
-bool llama_context::memory_update(bool optimize) {
+bool llama_context::memory_update(bool optimize, bool * failed) {
+    if (failed) {
+        *failed = false;
+    }
+
     if (!memory) {
         return false;
     }
+
+    bool apply_ok = true;
+
+    sched_reserve();
 
     {
         const auto mctx = memory->init_update(this, optimize);
@@ -1032,6 +1040,9 @@ bool llama_context::memory_update(bool optimize) {
             case LLAMA_MEMORY_STATUS_FAILED_COMPUTE:
                 {
                     LLAMA_LOG_ERROR("%s: failed to prepare memory update\n", __func__);
+                    if (failed) {
+                        *failed = true;
+                    }
                     return false;
                 }
         }
@@ -1043,8 +1054,12 @@ bool llama_context::memory_update(bool optimize) {
         }
         gf_res_prev_active = nullptr;
 
-        if (!mctx->apply()) {
+        apply_ok = mctx->apply();
+        if (!apply_ok) {
             LLAMA_LOG_ERROR("%s: failed to apply memory update\n", __func__);
+            if (failed) {
+                *failed = true;
+            }
         }
     }
 
@@ -1066,7 +1081,7 @@ bool llama_context::memory_update(bool optimize) {
         }
     }
 
-    return true;
+    return apply_ok;
 }
 
 enum llama_pooling_type llama_context::pooling_type() const {
@@ -3849,6 +3864,12 @@ private:
     const llama_memory_buffers & mbufs;
 };
 
+bool llama_context::state_flush_memory() {
+    bool failed = false;
+    memory_update(false, &failed);
+    return !failed;
+}
+
 size_t llama_context::state_get_size() {
     llama_io_write_dummy io(false);
     try {
@@ -3862,6 +3883,9 @@ size_t llama_context::state_get_size() {
 size_t llama_context::state_get_data(uint8_t * dst, size_t size) {
     llama_io_write_host io(dst, size);
     try {
+        if (!state_flush_memory()) {
+            return 0;
+        }
         return state_write_data(io);
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: error saving state: %s\n", __func__, err.what());
@@ -3896,14 +3920,18 @@ size_t llama_context::state_seq_get_size(llama_seq_id seq_id, llama_state_seq_fl
 }
 
 size_t llama_context::state_seq_get_data(llama_seq_id seq_id, uint8_t * dst, size_t size, llama_state_seq_flags flags) {
-    std::unique_ptr<llama_io_write_i> io;
-    if (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) {
-        io = std::make_unique<llama_io_write_device>(dst, size, mem_storage[seq_id]);
-    } else {
-        io = std::make_unique<llama_io_write_host>(dst, size);
-    }
-
     try {
+        if (!state_flush_memory()) {
+            return 0;
+        }
+
+        std::unique_ptr<llama_io_write_i> io;
+        if (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) {
+            io = std::make_unique<llama_io_write_device>(dst, size, mem_storage[seq_id]);
+        } else {
+            io = std::make_unique<llama_io_write_host>(dst, size);
+        }
+
         io->write(&io_magic, sizeof(io_magic));
         io->write(&seq_id, sizeof(seq_id));
 
@@ -3945,6 +3973,11 @@ size_t llama_context::state_seq_set_data(llama_seq_id seq_id, const uint8_t * sr
 
         llama_seq_id seq_id_read;
         io->read(&seq_id_read, sizeof(seq_id_read));
+
+        if (!state_flush_memory()) {
+            io->discard();
+            return 0;
+        }
 
         return state_seq_read_data(*io, seq_id, flags);
     } catch (const std::exception & err) {
@@ -3998,6 +4031,10 @@ bool llama_context::state_load_file(const char * filepath, llama_token * tokens_
 }
 
 bool llama_context::state_save_file(const char * filepath, const llama_token * tokens, size_t n_token_count) {
+    if (!state_flush_memory()) {
+        return false;
+    }
+
     llama_file file(filepath, "wb");
 
     file.write_u32(LLAMA_SESSION_MAGIC);
@@ -4054,6 +4091,10 @@ size_t llama_context::state_seq_load_file(llama_seq_id seq_id, const char * file
 
     // restore the context state
     {
+        if (!state_flush_memory()) {
+            return 0;
+        }
+
         const size_t state_size = file.size() - file.tell();
         llama_io_read_file io(&file);
         const size_t nread = state_seq_read_data(io, seq_id, 0);
@@ -4069,6 +4110,10 @@ size_t llama_context::state_seq_load_file(llama_seq_id seq_id, const char * file
 }
 
 size_t llama_context::state_seq_save_file(llama_seq_id seq_id, const char * filepath, const llama_token * tokens, size_t n_token_count) {
+    if (!state_flush_memory()) {
+        return 0;
+    }
+
     llama_file file(filepath, "wb");
 
     file.write_u32(LLAMA_STATE_SEQ_MAGIC);

@@ -77,7 +77,7 @@ struct llama_context {
     llama_memory_t get_memory() const;
 
     // return true if the memory was updated
-    bool memory_update(bool optimize);
+    bool memory_update(bool optimize, bool * failed = nullptr);
 
     enum llama_pooling_type pooling_type() const;
 
@@ -326,6 +326,9 @@ private:
     // disable auto fused ops (Flash Attention, Gated Delta Net) whose op lands on a device
     // that differs from the layer it belongs to (usually due to missing backend support)
     void resolve_fused_ops(const llama_memory_context_i * mctx, uint32_t n_seqs);
+
+    // flush pending memory updates (e.g. K-shift, stream copies) before state serialization
+    bool state_flush_memory();
 
     // TODO: read/write lora adapters and cvec
     size_t state_write_data(llama_io_write_i & io);
