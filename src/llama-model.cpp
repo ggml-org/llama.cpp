@@ -2053,10 +2053,14 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 throw std::runtime_error(format("%s: no CPU backend found", __func__));
             }
         }
-        ggml_backend_dev_props props;
-        ggml_backend_dev_get_props(dev, &props);
-        bool buffer_from_host_ptr_supported = props.caps.buffer_from_host_ptr;
         bool is_default_buft = buft == ggml_backend_dev_buffer_type(dev);
+        bool buffer_from_host_ptr_supported = false;
+        // querying props can initialize a device that is not in use, e.g. the one owning a pinned host buffer type
+        if (is_default_buft) {
+            ggml_backend_dev_props props;
+            ggml_backend_dev_get_props(dev, &props);
+            buffer_from_host_ptr_supported = props.caps.buffer_from_host_ptr;
+        }
 
         std::vector<ggml_backend_buffer_ptr> bufs;
 
