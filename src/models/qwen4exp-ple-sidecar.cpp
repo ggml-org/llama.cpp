@@ -310,9 +310,54 @@ std::unique_ptr<qwen4exp_ple_sidecar> qwen4exp_ple_sidecar::open(const std::stri
         fail("page geometry does not add up to total_rows");
     }
 
+    // Shard list (optional but checked when present): the payload is the 128 shards concatenated in order,
+    // so the manifest has to say that the rows are contiguous and add up, and every shard has to describe
+    // one full row of the same width. This is the only place the row order is asserted before a decode.
+    if (m.contains("tensors") && m["tensors"].contains("weights")) {
+        const json & w = m["tensors"]["weights"];
+        if (!w.is_array() || w.empty()) {
+            fail("tensors.weights is empty or not an array");
+        }
+        uint64_t rows_sum = 0;
+        for (size_t i = 0; i < w.size(); ++i) {
+            const json & e = w[i];
+            const std::string name = e.value("name", std::string());
+            const std::string tail = "shard_" + std::to_string(i) + ".weight";
+            if (name.size() < tail.size() || name.compare(name.size() - tail.size(), tail.size(), tail) != 0) {
+                fail("tensors.weights[" + std::to_string(i) + "] is not named shard_" + std::to_string(i) +
+                     ".weight: row order is not stated");
+            }
+            if (!e.contains("shape") || !e["shape"].is_array() || e["shape"].size() != 2) {
+                fail("tensors.weights[" + std::to_string(i) + "] has no 2-D shape");
+            }
+            const uint64_t rows = e["shape"][0].get<uint64_t>();
+            const uint64_t dim  = e["shape"][1].get<uint64_t>();
+            if (dim != g.row_dim) {
+                fail("tensors.weights[" + std::to_string(i) + "] row width " + std::to_string(dim) +
+                     " is not the format's " + std::to_string(g.row_dim));
+            }
+            if (e.value("data_length", (uint64_t) 0) != rows * g.row_bytes) {
+                fail("tensors.weights[" + std::to_string(i) + "] data_length is not rows x row_bytes");
+            }
+            rows_sum += rows;
+        }
+        if (rows_sum != g.total_rows) {
+            fail("shards add up to " + std::to_string(rows_sum) + " rows, total_rows is " +
+                 std::to_string(g.total_rows));
+        }
+    }
+
     const json & outp = m["outputs"];
     const std::string payload_name = outp["payload"].value("name", std::string("ple.payload.bin"));
     const std::string scale_name   = outp["scale"].value("name", std::string("ple.scale.bf16"));
+
+    // A manifest is untrusted input: a name is a file in this directory, never a path.
+    for (const std::string * n : {&payload_name, &scale_name}) {
+        if (n->empty() || n->find('/') != std::string::npos || n->find("..") != std::string::npos ||
+                *n == "." ) {
+            fail("manifest names a file outside the sidecar directory: '" + *n + "'");
+        }
+    }
     const uint64_t payload_bytes   = outp["payload"].value("bytes", (uint64_t) 0);
     const uint64_t scale_bytes     = outp["scale"].value("bytes", (uint64_t) 0);
 
