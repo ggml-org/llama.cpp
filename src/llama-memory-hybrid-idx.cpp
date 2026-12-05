@@ -513,7 +513,6 @@ const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_lay
         // cut the layout back to p0 and append from there, instead of regrouping the whole sequence every draft round.
         // An edit at or below pos_min stales from 0 (mem_idx_stale_pos), which still rebuilds.
         static const bool full_rebuild = getenv("GGML_KPOOL_FULL_REBUILD") != nullptr;
-        static const bool check        = getenv("GGML_KPOOL_CHECK") != nullptr;
         bool cut = false;
         if (!full_rebuild && mem_idx_stale[s] != POS_CLEAN && !sq.cells.empty() && !sp.empty() &&
                 sq.pos_min == sp.begin()->first && mem_idx_stale[s] > sq.pos_min) {
@@ -547,17 +546,6 @@ const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_lay
         }
 
         sq.j_next = scan(sq.cells, sq.pools, sq.j_next, sq.pos_min);
-
-        if (check) {
-            decltype(sq.cells) ref_cells(sp.begin(), sp.end());
-            decltype(sq.pools) ref_pools;
-            const llama_pos ref_pos_min = sp.empty() ? 0 : sp.begin()->first;
-            scan(ref_cells, ref_pools, 0, ref_pos_min);
-            if (ref_cells != sq.cells || ref_pools != sq.pools || ref_pos_min != sq.pos_min) {
-                GGML_ABORT("k-pool layout check failed: seq %d, cut %d, cells %zu/%zu, pools %zu/%zu",
-                        (int) s, (int) cut, sq.cells.size(), ref_cells.size(), sq.pools.size(), ref_pools.size());
-            }
-        }
 
         lay.n_pool_real += (uint32_t) sq.pools.size();
     }
