@@ -224,12 +224,13 @@ ggml_tensor * llama_model_dflash::build_dspark_inp_block(const llm_graph_context
 }
 
 // DSpark (DFlash + Markov & Confidence head): Markov bias on the draft logits, chained per block position
-// rnn_state: [n_embd, n_tokens] per-token state of the Inkling2 rnn head (see llama_batch_ext_select_n_embd_state)
+// use_rnn_state: allocate and attach [n_embd, n_tokens] per-token state of the Inkling2 rnn head (see llama_batch_ext_select_n_embd_state)
 //   anchor row: f_rnn, an extra rnn input; draft row i: [uniform | 1/temp | 0...] of its draw
 //   each step draws its token at 1/temp (0: argmax) and packs [token, k, ids, probs] into h_nextn
+//   returns the rnn_state input tensor if attached to gf, or nullptr otherwise
 // softcap_after_bias: softcap(base + bias) instead of leaving the logits uncapped
-static void build_dspark_markov_head(llm_graph_context & g, const llama_model & model, ggml_tensor * tokens, ggml_tensor * hidden = nullptr,
-        ggml_tensor * rnn_state = nullptr, bool softcap_after_bias = false) {
+static ggml_tensor * build_dspark_markov_head(llm_graph_context & g, const llama_model & model, ggml_tensor * tokens, ggml_tensor * hidden = nullptr,
+        bool use_rnn_state = false, bool softcap_after_bias = false) {
     ggml_context * ctx0 = g.ctx0;
     auto         & res  = g.res;
 
@@ -260,10 +261,15 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
 
     const int64_t n_blocks = g.ubatch.n_seqs_unq;
     if (n_blocks <= 0 || n_tok != g.n_tokens || n_tok % n_blocks != 0 || n_tok / n_blocks > block_size) {
-        return;
+        return nullptr;
     }
     // runtime tokens per block in this ubatch (anchor + drafted positions), bounded by training block_size
     const int64_t block_drafts = n_tok / n_blocks;
+    if (use_rnn_state && block_drafts <= i_draft_beg) {
+        // the rnn state is only read inside the draft loop (i >= i_draft_beg);
+        // returning early avoids registering an unreferenced input tensor
+        return nullptr;
+    }
 
     // anchor (committed last) token of every block: token 0 of each block, i.e. a strided view
     const size_t token_stride = (size_t) block_drafts * tokens->nb[0];
@@ -274,6 +280,8 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
 
     const int64_t n_embd = g.hparams.n_embd;
 
+    ggml_tensor * rnn_state = nullptr;
+
     // n_rows values from offset off of the state at block position i, [n_rows, n_blocks]
     const auto state_rows = [&](int64_t n_rows, int64_t off, int64_t i) {
         return ggml_cont(ctx0, ggml_view_2d(ctx0, rnn_state, n_rows, n_blocks, (size_t) block_drafts * rnn_state->nb[1],
@@ -283,14 +291,14 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
     ggml_tensor * f_rnn     = nullptr; // [n_embd, n_blocks]
     ggml_tensor * inv_temp  = nullptr; // [1, n_blocks]
     ggml_tensor * is_greedy = nullptr; // [1, n_blocks], 1 when inv_temp is 0
-    if (rnn_state) {
+    if (use_rnn_state) {
         // the anchor row holds f_rnn, so it cannot be a draft row
-        GGML_ASSERT(!has_conf && !sample_from_anchor && rnn_state->ne[0] == n_embd);
-        f_rnn = state_rows(n_embd, 0, 0);
-        if (block_drafts > i_draft_beg) {
-            inv_temp  = state_rows(1, 1, i_draft_beg);
-            is_greedy = ggml_scale_bias(ctx0, ggml_step(ctx0, inv_temp), -1.0f, 1.0f);
-        }
+        GGML_ASSERT(!has_conf && !sample_from_anchor);
+        rnn_state = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd, g.n_tokens);
+        ggml_set_input(rnn_state);
+        f_rnn     = state_rows(n_embd, 0, 0);
+        inv_temp  = state_rows(1, 1, i_draft_beg);
+        is_greedy = ggml_scale_bias(ctx0, ggml_step(ctx0, inv_temp), -1.0f, 1.0f);
     }
 
     // the draws keep the top n_cand candidates, q of the verifier is their distribution
@@ -450,6 +458,8 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
 
     res->t_logits = out;
     ggml_build_forward_expand(g.gf, out);
+
+    return rnn_state;
 }
 
 llama_model_dflash::graph_dspark::graph_dspark(const llm_graph_params & params) : graph_base(params) {
@@ -459,23 +469,9 @@ llama_model_dflash::graph_dspark::graph_dspark(const llm_graph_params & params) 
         return;
     }
 
-    // the Inkling2 rnn head state arrives as the state embedding of the block tokens
-    ggml_tensor * inp_tokens = nullptr;
-    ggml_tensor * rnn_state  = nullptr;
-    if (hparams.dspark_f_rnn && ubatch.embd_state) {
-        inp_tokens = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
-        ggml_set_input(inp_tokens);
-        res->t_inp_tokens = inp_tokens;
-
-        auto inp = std::make_unique<llm_graph_input_embd_h>(n_embd, n_embd);
-        inp->tokens = inp_tokens;
-        inp->h = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd, n_tokens);
-        ggml_set_input(inp->h);
-        rnn_state = inp->h;
-        res->add_input(std::move(inp));
-    } else {
-        inp_tokens = build_inp_tokens();
-    }
+    ggml_tensor * inp_tokens = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
+    ggml_set_input(inp_tokens);
+    res->t_inp_tokens = inp_tokens;
 
     // the whole block shares the mask row of its first query (the anchor)
     if (model.dspark_mask_embd && use_iswa) {
@@ -488,10 +484,24 @@ llama_model_dflash::graph_dspark::graph_dspark(const llm_graph_params & params) 
     build_logits(cur);
 
     // bias the draft logits with the Markov head
+    ggml_tensor * rnn_state = nullptr;
     if (!hparams.dspark_f_rnn) {
         build_dspark_markov_head(*this, model, inp_tokens);
-    } else if (rnn_state) {
-        build_dspark_markov_head(*this, model, inp_tokens, cur, rnn_state, true);
+    } else if (ubatch.embd_state) {
+        rnn_state = build_dspark_markov_head(*this, model, inp_tokens, cur, true, true);
+    }
+
+    // register the token (and optional Inkling2 rnn state) input only after
+    // build_dspark_markov_head() has attached rnn_state to gf
+    if (rnn_state) {
+        auto inp = std::make_unique<llm_graph_input_embd_h>(n_embd, n_embd);
+        inp->tokens = inp_tokens;
+        inp->h      = rnn_state;
+        res->add_input(std::move(inp));
+    } else {
+        auto inp = std::make_unique<llm_graph_input_embd>(n_embd);
+        inp->tokens = inp_tokens;
+        res->add_input(std::move(inp));
     }
 }
 
