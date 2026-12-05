@@ -11118,7 +11118,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
             (uint32_t) (sel_idx->nb[1] / sizeof(int32_t)), (uint32_t) (sel_live->nb[1] / sizeof(float)),
         };
         ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_fa_sparse_from_sel,
-                                  { ggml_vk_tensor_subbuffer(ctx, sel_idx), ggml_vk_tensor_subbuffer(ctx, sel_live), sparse_buf }, ss_pc,
+                                  { ggml_vk_tensor_subbuffer(ctx, sel_idx), ggml_vk_tensor_subbuffer(ctx, sel_live), indices_buf }, ss_pc,
                                   { nem1, 1, nem3 });
         ggml_vk_sync_buffers(ctx, subctx);
     } else
@@ -11153,7 +11153,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
             vk_buffer cbuf = ggml_vk_sel_cmp_buf(ctx->device);
             const vk_op_fa_sparse_cmp_push_constants cmp_pc = { (uint32_t) n_kv_max, nem1 };
             ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_fa_sparse_cmp,
-                                      { sparse_buf, sparse_buf2, ggml_vk_subbuffer(ctx, cbuf, 0) }, cmp_pc,
+                                      { indices_buf, sparse_buf2, ggml_vk_subbuffer(ctx, cbuf, 0) }, cmp_pc,
                                       { nem1, nem2 * nem3, 1 });
             ggml_vk_sync_buffers(ctx, subctx);
             ggml_vk_sel_cmp_report(ctx->device, cbuf);
