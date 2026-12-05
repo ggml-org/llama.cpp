@@ -3907,8 +3907,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             {{64, 16, 4}, {64, 16, 1}, 16, 16},
             {{64, 32, 2}, {64, 32, 1}, 16, 32},
         };
-        const spec_fn_t fp8_spec = [](const std::vector<uint32_t> & tile, bool aligned) {
-            return std::vector<uint32_t>{aligned ? 1u : 0u, tile[0], tile[1], tile[2]};
+        const spec_fn_t fp8_spec = [&](const std::vector<uint32_t> & tile, bool aligned) {
+            return std::vector<uint32_t>{aligned ? 1u : 0u, tile[0], tile[1], tile[2], device->coopmat_fp8_m, device->coopmat_fp8_n, device->coopmat_fp8_k};
         };
         create_mm_pipelines({GGML_TYPE_F8_E4M3, GGML_TYPE_F8_E4M3, false, false}, tc_fp8, "matmul_f8_e4m3_f8_e4m3_cm1",
                             matmul_f8_e4m3_f8_e4m3_cm1_len, matmul_f8_e4m3_f8_e4m3_cm1_data,
@@ -5737,12 +5737,15 @@ vk_device ggml_vk_get_device(size_t idx) {
                 VK_LOG_DEBUG("ggml_vulkan: M: " << prop.MSize << " N: " << prop.NSize << " K: " << prop.KSize << " A: " << vk::to_string((vk::ComponentTypeKHR)prop.AType) << " B: " << vk::to_string((vk::ComponentTypeKHR)prop.BType) << " C: " << vk::to_string((vk::ComponentTypeKHR)prop.CType) << " Result: " << vk::to_string((vk::ComponentTypeKHR)prop.ResultType) << " saturatingAccumulation: " << prop.saturatingAccumulation << " scope: " << vk::to_string((vk::ScopeKHR)prop.scope));
 
 #if defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT) && defined(GGML_VULKAN_FLOAT_E4M3_GLSLC_SUPPORT)
-                if (can_use_fp8 &&
+                if (can_use_fp8 && !device->coopmat_fp8_support &&
                     prop.AType == VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT && prop.BType == VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT &&
                     prop.CType == VK_COMPONENT_TYPE_FLOAT32_KHR && prop.ResultType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
                     prop.scope == VK_SCOPE_SUBGROUP_KHR && !prop.saturatingAccumulation &&
-                    prop.MSize == 16 && prop.NSize == 16 && prop.KSize == 16) {
+                    prop.MSize == 16 && prop.NSize == 16 && (prop.KSize == 16 || prop.KSize == 32)) {
                     device->coopmat_fp8_support = true;
+                    device->coopmat_fp8_m = prop.MSize;
+                    device->coopmat_fp8_n = prop.NSize;
+                    device->coopmat_fp8_k = prop.KSize;
                 }
 #endif
                 if ((vk::ComponentTypeKHR)prop.AType == vk::ComponentTypeKHR::eFloat16 &&

@@ -828,6 +828,9 @@ struct vk_device_struct {
     uint32_t coopmat_int_n;
     uint32_t coopmat_int_k;
     bool coopmat_fp8_support {};
+    uint32_t coopmat_fp8_m {};
+    uint32_t coopmat_fp8_n {};
+    uint32_t coopmat_fp8_k {};
 
     bool coopmat2;
     bool coopmat2_bf16_support {};
