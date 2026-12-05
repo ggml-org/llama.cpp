@@ -900,6 +900,10 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         ms.add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, std::vector<uint32_t>{n_ff, n_ff / 2, n_ff, n_ff});
     }
 
+    if (arch == LLM_ARCH_NEMOTRON_H_MOE) {
+        ms.add_kv(LLM_KV_MOE_LATENT_SIZE, n_embd / 2);
+    }
+
     if (arch == LLM_ARCH_ZONOS3) {
         ms.add_kv(LLM_KV_MOE_LATENT_SIZE,            n_embd / 2);
         ms.add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, n_ff);
@@ -1256,6 +1260,7 @@ static bool moe_mandatory(const llm_arch arch) {
         case LLM_ARCH_MUSE_SPARK:
         case LLM_ARCH_KOLIBRI1:
         case LLM_ARCH_METIS16:
+        case LLM_ARCH_NEMOTRON_H_MOE:
         case LLM_ARCH_ZONOS3:
         case LLM_ARCH_INKLING2:
         case LLM_ARCH_INKLING2_LOOP:
