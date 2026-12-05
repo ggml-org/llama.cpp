@@ -9583,9 +9583,11 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     // N=32 avoids the cm1 prefill block_rows doubling
     vk_fa_tuning_params tuning_params = get_fa_tuning_params(ctx->device, HSK, HSV, 32, KV, nek2, k_type_eff, v_type_eff, f32acc, qk_ratio, use_kv_rows);
     const uint32_t max_gqa = std::min(tuning_params.block_rows, 32u);
-    // more q heads per kv head than that (e.g. MLA): use groups of q heads on the same kv head, not one workgroup per head
+    const bool is_xe1 = ctx->device->architecture == INTEL_XE1 && !ctx->device->uma;
+
+    // Splitting oversized GQA groups into tiles is slower on Alchemist's scalar path.
     uint32_t gqa_group = qk_ratio <= max_gqa ? qk_ratio : 1;
-    if (qk_ratio > max_gqa) {
+    if (qk_ratio > max_gqa && !(is_xe1 && tuning_params.path == FA_SCALAR)) {
         gqa_group = max_gqa;
         while (qk_ratio % gqa_group != 0) {
             --gqa_group;
@@ -9669,6 +9671,11 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
             N = gqa_tok * gqa_ratio;
             workgroups_x = (uint32_t)CEIL_DIV(neq1, gqa_tok);
         }
+    }
+
+    if (is_xe1 && gqa_ratio > 1 && tuning_params.path == FA_SCALAR && tuning_params.row_split == 8) {
+        // More lanes per row improve grouped decode throughput.
+        tuning_params.row_split = 4;
     }
 
     const uint32_t q_stride = (uint32_t)(nbq1 / ggml_type_size(q->type));
