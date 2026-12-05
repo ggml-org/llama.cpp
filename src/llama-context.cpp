@@ -565,7 +565,8 @@ llama_context::llama_context(
             model.split_mode() == LLAMA_SPLIT_MODE_LAYER &&
             cparams.offload_kqv &&
             !model.has_tensor_overrides() &&
-            cparams.moe_cache_size == 0; // not supported by the MoE cache
+            cparams.moe_cache_size == 0 && // not supported by the MoE cache
+            cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP; // one block: no overlap to gain, only more memory
 
         // pipeline parallelism requires support for async compute and events in all devices
         if (pipeline_parallel) {
