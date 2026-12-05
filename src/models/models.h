@@ -3018,6 +3018,28 @@ struct llama_model_qwen35 : public llama_model_base {
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
 };
 
+// Qwen3.5 backbone evaluated without memory, for the heads that read its final hidden states
+struct llm_build_qwen35_no_cache : public llm_build_delta_net_base {
+    llm_build_qwen35_no_cache(const llm_graph_params & params);
+
+protected:
+    // returns the final hidden states: [n_embd, n_tokens]
+    ggml_tensor * build_backbone();
+
+private:
+    ggml_tensor * build_layer_attn(
+    llm_graph_input_attn_no_cache * inp_attn,
+                ggml_tensor * cur,
+                ggml_tensor * inp_pos,
+                        int   il);
+
+    ggml_tensor * build_layer_attn_linear(
+                ggml_tensor * cur,
+                        int   il);
+
+    const llama_model_qwen35 & model;
+};
+
 // joint decision head of clef, on top of the final hidden states of a backbone evaluated without memory
 struct llama_clef_head {
     struct attn {
@@ -3088,10 +3110,10 @@ struct llama_clef_head {
     // returns [1, n_tokens], unused without spans
     ggml_tensor * build(const llm_graph_context & ctx, ggml_tensor * hidden) const;
 
-private:
-    ggml_tensor * build_head_norm(const llm_graph_context & ctx, ggml_tensor * cur, const norm & n) const;
-    ggml_tensor * build_head_attn(const llm_graph_context & ctx, ggml_tensor * q, ggml_tensor * kv, const attn & a, ggml_tensor * kq_mask = nullptr) const;
-    ggml_tensor * build_head_ffn (const llm_graph_context & ctx, ggml_tensor * cur, const head_layer & layer) const;
+    // blocks of the head, also used by the clairic head
+    static ggml_tensor * build_head_norm(const llm_graph_context & ctx, ggml_tensor * cur, const norm & n);
+    static ggml_tensor * build_head_attn(const llm_graph_context & ctx, ggml_tensor * q, ggml_tensor * kv, const attn & a, int64_t n_head_h, ggml_tensor * kq_mask = nullptr);
+    static ggml_tensor * build_head_ffn (const llm_graph_context & ctx, ggml_tensor * cur, const head_layer & layer);
 };
 
 // Qwen3.5 backbone evaluated without memory, with a joint decision head on top of its hidden states
@@ -3102,23 +3124,61 @@ struct llama_model_clef : public llama_model_qwen35 {
 
     llama_clef_head head;
 
-    struct graph : public llm_build_delta_net_base {
+    struct graph : public llm_build_qwen35_no_cache {
         graph(const llm_graph_params & params);
-    private:
-        ggml_tensor * build_layer_attn(
-        llm_graph_input_attn_no_cache * inp_attn,
-                    ggml_tensor * cur,
-                    ggml_tensor * inp_pos,
-                            int   il);
-
-        ggml_tensor * build_layer_attn_linear(
-                    ggml_tensor * cur,
-                            int   il);
-
-        const llama_model_clef & model;
     };
 
     bool has_lm_head() const override { return false; }
+    std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
+};
+
+// extraction head of clairic, on top of the final hidden states of a backbone evaluated without memory
+struct llama_clairic_head {
+    uint32_t n_layer_head    = 0;
+    uint32_t n_head_decision = 0;
+
+    std::vector<llama_clef_head::head_layer> head_layers;
+
+    llama_clef_head::norm hidden_norm; // on the hidden states that the head reads
+    llama_clef_head::norm query_norm;  // on the hidden state of the query token of a field
+    llama_clef_head::norm route_norm;
+
+    ggml_tensor * proj_memory     = nullptr;
+    ggml_tensor * proj_query      = nullptr;
+    ggml_tensor * kind_embd       = nullptr;
+    ggml_tensor * route_out       = nullptr;
+    ggml_tensor * route_out_b     = nullptr;
+    ggml_tensor * readout         = nullptr;
+    ggml_tensor * readout_b       = nullptr;
+    ggml_tensor * group_up        = nullptr;
+    ggml_tensor * group_up_b      = nullptr;
+    ggml_tensor * slot            = nullptr;
+    ggml_tensor * slot_residual   = nullptr;
+    ggml_tensor * slot_residual_b = nullptr;
+    ggml_tensor * lexical         = nullptr;
+
+    class input_extract;
+
+    void load_hparams(llama_model_loader & ml, llama_hparams & hparams);
+    void load_tensors(llama_model_loader & ml, llama_model_base & model);
+
+    // hidden: [n_embd, n_tokens]
+    // set res->t_embd_span to one row of readouts per span, see llama_clairic_row in llama-ext.h
+    void build(const llm_graph_context & ctx, ggml_tensor * hidden) const;
+};
+
+// Qwen3.5 with the clairic extraction head: decode generates text, encode reads the fields marked by spans
+struct llama_model_clairic : public llama_model_qwen35 {
+    llama_model_clairic(const struct llama_model_params & params) : llama_model_qwen35(params) {}
+    void load_arch_hparams(llama_model_loader & ml) override;
+    void load_arch_tensors(llama_model_loader & ml) override;
+
+    llama_clairic_head head;
+
+    struct graph_head : public llm_build_qwen35_no_cache {
+        graph_head(const llm_graph_params & params);
+    };
+
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
 };
 

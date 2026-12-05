@@ -51,6 +51,7 @@ class TensorNameMap:
             "embeddings.token_type_embeddings",  # bert nomic-bert
             "type_emb",  # laya
             "joint_head.type_embedding",  # clef
+            "clair_head.kind_embedding",  # clairic
         ),
 
         # Normalization of token embeddings
@@ -1562,26 +1563,31 @@ class TensorNameMap:
         MODEL_TENSOR.DEC_ATTN_NORM: (
             "decoder.block.{bid}.layer.0.layer_norm", # t5
             "joint_head.layers.{bid}.norm1",  # clef
+            "clair_head.route_layers.{bid}.norm1",  # clairic
         ),
 
         MODEL_TENSOR.DEC_ATTN_Q: (
             "decoder.block.{bid}.layer.0.SelfAttention.q", # t5
             "joint_head.layers.{bid}.self_attn.q",  # clef
+            "clair_head.route_layers.{bid}.self_attn.q",  # clairic
         ),
 
         MODEL_TENSOR.DEC_ATTN_K: (
             "decoder.block.{bid}.layer.0.SelfAttention.k", # t5
             "joint_head.layers.{bid}.self_attn.k",  # clef
+            "clair_head.route_layers.{bid}.self_attn.k",  # clairic
         ),
 
         MODEL_TENSOR.DEC_ATTN_V: (
             "decoder.block.{bid}.layer.0.SelfAttention.v", # t5
             "joint_head.layers.{bid}.self_attn.v",  # clef
+            "clair_head.route_layers.{bid}.self_attn.v",  # clairic
         ),
 
         MODEL_TENSOR.DEC_ATTN_OUT: (
             "decoder.block.{bid}.layer.0.SelfAttention.o", # t5
             "joint_head.layers.{bid}.self_attn.out_proj",  # clef
+            "clair_head.route_layers.{bid}.self_attn.out_proj",  # clairic
         ),
 
         MODEL_TENSOR.DEC_ATTN_REL_B: (
@@ -1591,30 +1597,35 @@ class TensorNameMap:
         MODEL_TENSOR.DEC_CROSS_ATTN_NORM: (
             "decoder.block.{bid}.layer.1.layer_norm", # t5
             "joint_head.layers.{bid}.norm2",  # clef
+            "clair_head.route_layers.{bid}.norm2",  # clairic
             "joint_head.evidence_layers.{bid}.query_norm",  # clef
         ),
 
         MODEL_TENSOR.DEC_CROSS_ATTN_Q: (
             "decoder.block.{bid}.layer.1.EncDecAttention.q", # t5
             "joint_head.layers.{bid}.multihead_attn.q",  # clef
+            "clair_head.route_layers.{bid}.multihead_attn.q",  # clairic
             "joint_head.evidence_layers.{bid}.attention.q",  # clef
         ),
 
         MODEL_TENSOR.DEC_CROSS_ATTN_K: (
             "decoder.block.{bid}.layer.1.EncDecAttention.k", # t5
             "joint_head.layers.{bid}.multihead_attn.k",  # clef
+            "clair_head.route_layers.{bid}.multihead_attn.k",  # clairic
             "joint_head.evidence_layers.{bid}.attention.k",  # clef
         ),
 
         MODEL_TENSOR.DEC_CROSS_ATTN_V: (
             "decoder.block.{bid}.layer.1.EncDecAttention.v", # t5
             "joint_head.layers.{bid}.multihead_attn.v",  # clef
+            "clair_head.route_layers.{bid}.multihead_attn.v",  # clairic
             "joint_head.evidence_layers.{bid}.attention.v",  # clef
         ),
 
         MODEL_TENSOR.DEC_CROSS_ATTN_OUT: (
             "decoder.block.{bid}.layer.1.EncDecAttention.o", # t5
             "joint_head.layers.{bid}.multihead_attn.out_proj",  # clef
+            "clair_head.route_layers.{bid}.multihead_attn.out_proj",  # clairic
             "joint_head.evidence_layers.{bid}.attention.out_proj",  # clef
         ),
 
@@ -1625,6 +1636,7 @@ class TensorNameMap:
         MODEL_TENSOR.DEC_FFN_NORM: (
             "decoder.block.{bid}.layer.2.layer_norm", # t5
             "joint_head.layers.{bid}.norm3",  # clef
+            "clair_head.route_layers.{bid}.norm3",  # clairic
             "joint_head.evidence_layers.{bid}.feedforward_norm",  # clef
         ),
 
@@ -1636,17 +1648,20 @@ class TensorNameMap:
             "decoder.block.{bid}.layer.2.DenseReluDense.wi",   # t5
             "decoder.block.{bid}.layer.2.DenseReluDense.wi_1", # flan-t5
             "joint_head.layers.{bid}.linear1",  # clef
+            "clair_head.route_layers.{bid}.linear1",  # clairic
             "joint_head.evidence_layers.{bid}.feedforward.0",  # clef
         ),
 
         MODEL_TENSOR.DEC_FFN_DOWN: (
             "decoder.block.{bid}.layer.2.DenseReluDense.wo", # t5
             "joint_head.layers.{bid}.linear2",  # clef
+            "clair_head.route_layers.{bid}.linear2",  # clairic
             "joint_head.evidence_layers.{bid}.feedforward.3",  # clef
         ),
 
         MODEL_TENSOR.DEC_OUTPUT_NORM: (
             "decoder.final_layer_norm", # t5
+            "clair_head.route_norm",  # clairic
         ),
 
         MODEL_TENSOR.DEC_CROSS_ATTN_NORM_KV: (
@@ -1655,14 +1670,17 @@ class TensorNameMap:
 
         MODEL_TENSOR.DECISION_HIDDEN_NORM: (
             "joint_head.hidden_norm",  # clef
+            "clair_head.token_norm",  # clairic
         ),
 
         MODEL_TENSOR.DECISION_PROJ_MEMORY: (
             "joint_head.memory_projection",  # clef
+            "clair_head.memory_in",  # clairic
         ),
 
         MODEL_TENSOR.DECISION_PROJ_QUESTION: (
             "joint_head.question_projection",  # clef
+            "clair_head.route_in",  # clairic
         ),
 
         MODEL_TENSOR.DECISION_PROJ_OPTION_QUESTION: (
@@ -1705,6 +1723,31 @@ class TensorNameMap:
 
         MODEL_TENSOR.DECISION_QUERY_NORM: (
             "decision_head.query_norm",  # vllm-decision2
+            "clair_head.norm",  # clairic
+        ),
+
+        MODEL_TENSOR.DECISION_ROUTE_OUT: (
+            "clair_head.route_out",  # clairic
+        ),
+
+        MODEL_TENSOR.DECISION_READOUT: (
+            "clair_head.readout",  # clairic
+        ),
+
+        MODEL_TENSOR.DECISION_GROUP_UP: (
+            "clair_head.number_group_up",  # clairic
+        ),
+
+        MODEL_TENSOR.DECISION_SLOT: (
+            "clair_head.slot",  # clairic
+        ),
+
+        MODEL_TENSOR.DECISION_SLOT_RESIDUAL: (
+            "clair_head.slot_residual",  # clairic
+        ),
+
+        MODEL_TENSOR.DECISION_LEXICAL: (
+            "clair_head.lexical",  # clairic
         ),
 
         MODEL_TENSOR.DECISION_KEY: (

@@ -143,6 +143,8 @@ Note:
 
 A decision model answers typed questions about a state in one forward pass. It is served by `POST /v1/systemone` in `llama-server`, see [the server docs](../../tools/server/README.md).
 
+An extraction model (clairic) reads typed fields from a state in the same way. It is served by `POST /v1/extraction`, most of its logic is in `tools/server/server-extraction.cpp`.
+
 The conversion is the same as above, but a new model needs its own `DecisionType` in `gguf-py/gguf/constants.py`. See the existing models and follow the pattern.
 
 > [!IMPORTANT]

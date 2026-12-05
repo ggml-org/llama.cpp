@@ -143,8 +143,31 @@ enum llama_pool_span_type {
     LLAMA_POOL_SPAN_TYPE_DECISION_QUESTION_CHOICE = 2,
     LLAMA_POOL_SPAN_TYPE_DECISION_QUESTION_SCORE  = 3,
     LLAMA_POOL_SPAN_TYPE_DECISION_OPTION          = 4, // text of an option
+    LLAMA_POOL_SPAN_TYPE_EXTRACT_INPUT            = 5, // start of the prompt of an extraction head (clairic), up to the end of the text that it reads
+    LLAMA_POOL_SPAN_TYPE_EXTRACT_NUMBER           = 6, // last token of the query of a field, by kind of field
+    LLAMA_POOL_SPAN_TYPE_EXTRACT_DATE             = 7,
+    LLAMA_POOL_SPAN_TYPE_EXTRACT_TIME             = 8,
+    LLAMA_POOL_SPAN_TYPE_EXTRACT_ESTIMATE         = 9,
+    LLAMA_POOL_SPAN_TYPE_EXTRACT_DATE_LIST        = 10,
+    LLAMA_POOL_SPAN_TYPE_EXTRACT_DATE_ITEM        = 11, // last token of the cue of an item of a list
 };
 LLAMA_API bool llama_batch_ext_set_pool_span_type(struct llama_batch_ext * batch, int32_t span, enum llama_pool_span_type type);
+
+// row of a query span of an extraction head (clairic), all the values are logits
+enum llama_extract_row {
+    LLAMA_EXTRACT_ROW_NULL            = 0,     // 1: the field has no value
+    LLAMA_EXTRACT_ROW_EXPONENT        = 1,     // 29: zero, then the powers of ten from -12 to 15
+    LLAMA_EXTRACT_ROW_BINS            = 30,    // 256: bins of the range of an estimate
+    LLAMA_EXTRACT_ROW_BIN_OFFSET      = 286,   // 256: position inside each bin
+    LLAMA_EXTRACT_ROW_OVERFLOW        = 542,   // 2: below and above the range
+    LLAMA_EXTRACT_ROW_ESTIMATE_GATE   = 544,   // 1: weight of the digits against the bins
+    LLAMA_EXTRACT_ROW_ESTIMATE_SPREAD = 545,   // 5: log temperature of the exponent and of the first 4 digits
+    LLAMA_EXTRACT_ROW_DIGITS          = 550,   // 24 slots of 10: 12 of the number, 4 of the year, 2 each of the day, hour, minute, second
+    LLAMA_EXTRACT_ROW_MONTHS          = 790,   // 12
+    LLAMA_EXTRACT_ROW_SIGNS           = 802,   // 2: positive, negative
+    LLAMA_EXTRACT_ROW_GROUPS          = 804,   // 10 groups of 1000: learned scores of the 3-digit groups of the number
+    LLAMA_EXTRACT_ROW_SIZE            = 10804,
+};
 
 // result of a span of the last batch, nullptr if none
 // n_embd_out pooled values, or 1 score for an option span of a decision head

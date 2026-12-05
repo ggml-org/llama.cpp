@@ -192,7 +192,7 @@ llama_context::llama_context(
 
     // delta-net rollback keeps one state and the inputs of the last ubatch; the gdn op replays the kept tokens before the new ones
     cparams.rs_replay = cparams.n_rs_seq > 0 && (
-            model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_QWEN35MOE || model.arch == LLM_ARCH_QWEN4EXP ||
+            model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_QWEN35MOE || model.arch == LLM_ARCH_CLAIRIC || model.arch == LLM_ARCH_QWEN4EXP ||
             model.arch == LLM_ARCH_CLOVER_MOE ||
             // KDA
             model.arch == LLM_ARCH_KIMI_K3 || model.arch == LLM_ARCH_KIMI_K31 || model.arch == LLM_ARCH_GLM5_NEXT ||
@@ -1911,7 +1911,13 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
 
     // note: during encode, we skip position continuity checks and output all tokens
     //       a decoder without memory (see decode()) outputs the marked tokens, unless it extracts embeddings
-    if (!balloc->init(batch_inp, model.vocab, memory || cparams.embeddings)) {
+    // the rows of an extraction head are read from its spans, the tokens have no output of their own
+    bool is_extract = false;
+    for (const auto & span_type : batch_inp.span_types) {
+        is_extract = is_extract || span_type.second >= LLAMA_POOL_SPAN_TYPE_EXTRACT_INPUT;
+    }
+
+    if (!balloc->init(batch_inp, model.vocab, (memory || cparams.embeddings) && !is_extract)) {
         LLAMA_LOG_ERROR("%s: failed to initialize batch\n", __func__);
         return -1;
     }

@@ -2064,6 +2064,64 @@ curl http://127.0.0.1:9931/v1/systemone \
 
 An invalid request returns the error `400`. A model that is not a decision model returns the error `501`. A request with images returns the error `501` if the model does not support image input, or if no multimodal projector is loaded.
 
+### POST `/v1/extraction`: structured extraction API
+
+Reads typed fields from a `state` with an extraction model (clairic). The head of the model reads all the fields in one forward pass, no token is generated.
+
+The request and the response follow the [model card of clairic](https://huggingface.co/Cloudflare/clairic-flash), streaming is not supported.
+
+Only the field types that the head reads are supported. The reference runtime of the model answers the `text`, `number`, `boolean`, `enum` and `object` fields by generation, a request with one of them is rejected. Images and documents are not supported.
+
+*Options:*
+
+`state`: The text to read, as a string.
+
+`fields`: An object that maps a field name to a field. A name has 1 to 64 letters, digits, `_`, `.` or `-`, and starts with a letter or `_`. Each field has these options:
+
+- `type`: One of `date`, `time`, `datetime`, `duration`, `compute`, `estimate`, `forecast`, `list`.
+- `instructions`: Optional. What to return.
+- `null_threshold`: Optional, not for `estimate`, `forecast` and `list`. The value is `null` if the probability that the field has no value reaches it. Default: `0.5`
+- `compute` (a number that is read or computed from the state) and `duration`: `integer`, `decimals` (0 to 6), `unit`. The unit of a `duration` is one of `seconds`, `minutes`, `hours`, `days`, `weeks`, `months`, `years`.
+- `estimate`: `min` and `max` are required. Optional: `scale` (`linear` or `log`), `step`, `unit`. An estimate of a date has ISO dates as `min` and `max`, its `step` is a number of days, `month` or `year`.
+- `forecast`: The options of `estimate`, `horizon` (1 to 64 steps) and optionally `interval` (`step`, `minute`, `hour`, `day`, `week`, `month`, `quarter`, `year`).
+- `list`: `items` must be `date`. `max_items` is 32 at most. Default: `32`
+
+`reference_date`: Optional. An ISO date for the dates that are written without a year.
+
+`options`: Optional. `include_quantiles` adds the 99 percentiles of each estimate, `return_state_text` returns the state.
+
+The whole prompt is evaluated in one batch: it must fit in `--ubatch-size`. The server also serves text generation with the same model.
+
+Differences with the reference runtime: a number is always read from the digits of the head, it is never copied from the state. A field with `source_only` is rejected. A date is read by the head even if the reference would copy it from the state.
+
+*Response:*
+
+`answers`: An object that maps each field name to its answer. The fields depend on the type:
+
+- `date`, `time`, `datetime`, `duration`, `compute`: `value` (`null` if the field has no value), `guess` (the value that was read), `confidence` and `p_null`. A `duration` also has its `unit`.
+- `estimate`: `value`, `mean`, `median`, `p10`, `p90`, and `p_below` and `p_above` if it is a number. `quantiles` if requested.
+- `forecast`: `value`, `median`, `p10` and `p90` as arrays, and one estimate per step in `steps`.
+- `list`: `value`, `confidences`, `confidence`, `p_null` and `complete`, which is false if the list may have more items.
+
+`truncated`: True if a list is not complete.
+
+`usage`: `input_tokens` is the number of prompt tokens. `output_tokens` is always 0.
+
+*Examples:*
+
+```shell
+curl http://127.0.0.1:9931/v1/extraction \
+    -H "Content-Type: application/json" \
+    -d '{
+        "state": "Invoice from Northwind Supply. Issued 2026-09-02. Payment terms: net 30 days. Subtotal: $1000.00. Tax: $80.00.",
+        "fields": {
+            "issued": {"type": "date"},
+            "terms": {"type": "duration", "unit": "days", "instructions": "The payment terms."},
+            "tax_rate": {"type": "compute", "decimals": 1, "instructions": "Tax as a percentage of the subtotal."}
+        }
+    }'
+```
+
 ## Server tools
 
 The server exposes a REST API under `/tools` that allows Llama Chat to call server tools. This endpoint is intended to be used internally by Llama Chat and subject to change or to be removed in the future.
