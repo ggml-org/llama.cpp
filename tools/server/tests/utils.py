@@ -120,6 +120,7 @@ class ServerProcess:
     reasoning: Literal['on', 'off', 'auto'] | None = None
     chat_template: str | None = None
     chat_template_file: str | None = None
+    json_schema: str | None = None
     server_path: str | None = None
     mmproj_url: str | None = None
     no_mmproj: bool | None = None
@@ -140,6 +141,7 @@ class ServerProcess:
     mcp_servers_config: str | None = None
     mcp_servers_json: str | None = None
     cors_origins: str | None = None
+    cors_credentials: bool | None = None
     llama_cache: str | None = None
     share_console: bool = False  # Windows: console control events only reach a server on the console of the tests
 
@@ -208,6 +210,8 @@ class ServerProcess:
             server_args.extend(["--models-preset", self.models_preset])
         if self.cors_origins:
             server_args.extend(["--cors-origins", self.cors_origins])
+        if self.cors_credentials is not None:
+            server_args.append("--cors-credentials" if self.cors_credentials else "--no-cors-credentials")
         if self.n_batch:
             server_args.extend(["--batch-size", self.n_batch])
         if self.n_ubatch:
@@ -300,6 +304,8 @@ class ServerProcess:
             server_args.extend(["--chat-template", self.chat_template])
         if self.chat_template_file:
             server_args.extend(["--chat-template-file", self.chat_template_file])
+        if self.json_schema:
+            server_args.extend(["--json-schema", self.json_schema])
         if self.mmproj_url:
             server_args.extend(["--mmproj-url", self.mmproj_url])
         if self.no_mmproj:
@@ -793,6 +799,23 @@ class ServerPreset:
         server.n_ctx = 1024
         server.n_batch = 512
         server.n_slots = 1
+        server.seed = 42
+        return server
+
+    @staticmethod
+    def small_test() -> ServerProcess:
+        # ~95M Qwen3.5 based VLM with MTP head: chat, tool calling, OCR and draft-mtp in one fixture
+        server = ServerProcess()
+        server.offline = True # will be downloaded by load_all()
+        # mmproj is already provided by HF registry API
+        server.model_hf_file = None
+        server.model_hf_repo = "ggml-org-dev/small-test:F16"
+        server.model_alias = "small-test"
+        server.jinja = True
+        server.n_ctx = 8192
+        server.n_batch = 2048
+        server.n_slots = 2
+        server.n_predict = 512
         server.seed = 42
         return server
 

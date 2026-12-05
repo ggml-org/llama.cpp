@@ -114,11 +114,12 @@ f16vec4 faDecodeVVector(const decodeBufFA_V bl_in, const uint blockCoords[2], co
 #endif
 
 layout (binding = 0) readonly buffer Q {uint8_t data_q[];};
+layout (binding = 0) readonly buffer QF32 {float data_qf32[];};
 layout (binding = 1) readonly buffer K {uint8_t data_k[];};
 layout (binding = 2) readonly buffer V {uint8_t data_v[];};
 layout (binding = 3) readonly buffer M {uint8_t data_m[];};
 
-// Native 16-bit aliases for the sparse gather callbacks.
+// Native 16-bit aliases for the gather callbacks.
 layout (binding = 1) readonly buffer K16 {FLOAT_TYPE data_k16[];};
 layout (binding = 2) readonly buffer V16 {FLOAT_TYPE data_v16[];};
 layout (binding = 3) readonly buffer MF16 {float16_t data_mf16[];};
@@ -131,57 +132,53 @@ layout (binding = 2) readonly buffer V16V4 {FLOAT_TYPEV4 data_v16v4[];};
 uint32_t g_k_off_elem, g_v_off_elem, g_m_off_elem;
 
 FLOAT_TYPE faGatherK(const decodeBufFA_K bl_in, const uint32_t blockCoords[2], const uint32_t coordInBlock[2]) {
-    if (blockCoords[0] >= p.split_kv) { return FLOAT_TYPE(0.0); }
-    const int r = data_sparse[sparse_base + blockCoords[0]];
-    if (r < 0) { return FLOAT_TYPE(0.0); }
+    uint r;
+    if (!fa_kv_index(blockCoords[0], r)) { return FLOAT_TYPE(0.0); }
 #if !defined(BFLOAT16)
     if (USE_DECODE_K) {
-        decodeBufFA_K block = decodeBufFA_K(decodeBufFA_Byte(bl_in) + uint64_t(uint(r) - blockCoords[0]) * k_stride * FaBlockBytesK);
+        decodeBufFA_K block = decodeBufFA_K(decodeBufFA_Byte(bl_in) + uint64_t(int64_t(r) - int64_t(blockCoords[0])) * k_stride * FaBlockBytesK);
         return faDecodeK(block, blockCoords, coordInBlock);
     }
 #endif
-    return data_k16[g_k_off_elem + uint(r) * k_stride + blockCoords[1] * FA_GATHER_BS + coordInBlock[1]];
+    return data_k16[g_k_off_elem + r * k_stride + blockCoords[1] * FA_GATHER_BS + coordInBlock[1]];
 }
 
 FLOAT_TYPE faGatherV(const decodeBufFA_V bl_in, const uint32_t blockCoords[2], const uint32_t coordInBlock[2]) {
-    if (blockCoords[0] >= p.split_kv) { return FLOAT_TYPE(0.0); }
-    const int r = data_sparse[sparse_base + blockCoords[0]];
-    if (r < 0) { return FLOAT_TYPE(0.0); }
+    uint r;
+    if (!fa_kv_index(blockCoords[0], r)) { return FLOAT_TYPE(0.0); }
 #if !defined(BFLOAT16)
     if (USE_DECODE_V) {
-        decodeBufFA_V block = decodeBufFA_V(decodeBufFA_Byte(bl_in) + uint64_t(uint(r) - blockCoords[0]) * v_stride * FaBlockBytesV);
+        decodeBufFA_V block = decodeBufFA_V(decodeBufFA_Byte(bl_in) + uint64_t(int64_t(r) - int64_t(blockCoords[0])) * v_stride * FaBlockBytesV);
         return faDecodeV(block, blockCoords, coordInBlock);
     }
 #endif
-    return data_v16[g_v_off_elem + uint(r) * v_stride + blockCoords[1] * FA_GATHER_BS + coordInBlock[1]];
+    return data_v16[g_v_off_elem + r * v_stride + blockCoords[1] * FA_GATHER_BS + coordInBlock[1]];
 }
 
 #ifdef GL_NV_cooperative_matrix_decode_vector
 FLOAT_TYPEV4 faGatherKVector(const decodeBufFA_K bl_in, const uint32_t blockCoords[2], const uint32_t coordInBlock[2]) {
-    if (blockCoords[0] >= p.split_kv) { return FLOAT_TYPEV4(0.0); }
-    const int r = data_sparse[sparse_base + blockCoords[0]];
-    if (r < 0) { return FLOAT_TYPEV4(0.0); }
+    uint r;
+    if (!fa_kv_index(blockCoords[0], r)) { return FLOAT_TYPEV4(0.0); }
 #if !defined(BFLOAT16)
     if (USE_DECODE_K) {
-        decodeBufFA_K block = decodeBufFA_K(decodeBufFA_Byte(bl_in) + uint64_t(uint(r) - blockCoords[0]) * k_stride * FaBlockBytesK);
+        decodeBufFA_K block = decodeBufFA_K(decodeBufFA_Byte(bl_in) + uint64_t(int64_t(r) - int64_t(blockCoords[0])) * k_stride * FaBlockBytesK);
         return faDecodeKVector(block, blockCoords, coordInBlock);
     }
 #endif
-    const uint32_t o = g_k_off_elem + uint(r) * k_stride + blockCoords[1] * FA_GATHER_BS + coordInBlock[1];
+    const uint32_t o = g_k_off_elem + r * k_stride + blockCoords[1] * FA_GATHER_BS + coordInBlock[1];
     return data_k16v4[o / 4];
 }
 
 FLOAT_TYPEV4 faGatherVVector(const decodeBufFA_V bl_in, const uint32_t blockCoords[2], const uint32_t coordInBlock[2]) {
-    if (blockCoords[0] >= p.split_kv) { return FLOAT_TYPEV4(0.0); }
-    const int r = data_sparse[sparse_base + blockCoords[0]];
-    if (r < 0) { return FLOAT_TYPEV4(0.0); }
+    uint r;
+    if (!fa_kv_index(blockCoords[0], r)) { return FLOAT_TYPEV4(0.0); }
 #if !defined(BFLOAT16)
     if (USE_DECODE_V) {
-        decodeBufFA_V block = decodeBufFA_V(decodeBufFA_Byte(bl_in) + uint64_t(uint(r) - blockCoords[0]) * v_stride * FaBlockBytesV);
+        decodeBufFA_V block = decodeBufFA_V(decodeBufFA_Byte(bl_in) + uint64_t(int64_t(r) - int64_t(blockCoords[0])) * v_stride * FaBlockBytesV);
         return faDecodeVVector(block, blockCoords, coordInBlock);
     }
 #endif
-    const uint32_t o = g_v_off_elem + uint(r) * v_stride + blockCoords[1] * FA_GATHER_BS + coordInBlock[1];
+    const uint32_t o = g_v_off_elem + r * v_stride + blockCoords[1] * FA_GATHER_BS + coordInBlock[1];
     return data_v16v4[o / 4];
 }
 
@@ -201,13 +198,12 @@ FLOAT_TYPEV4 faGatherVVector(const decodeBufFA_V bl_in, const uint32_t blockCoor
 
 ACC_TYPE faAddSparseMask(const uint32_t row, const uint32_t col, const ACC_TYPE elem, const uint32_t jblk) {
     const uint32_t kvslot = jblk * Bc + col;
-    if (kvslot >= p.split_kv) { return ACC_TYPE_NEG; }
-    const int r = data_sparse[sparse_base + kvslot];
-    if (r < 0) { return ACC_TYPE_NEG; }
-    ACC_TYPE mv = ACC_TYPE(data_mf16[g_m_off_elem + row * m_stride + uint(r)]);
+    uint r;
+    if (!fa_kv_index(kvslot, r)) { return ACC_TYPE_NEG; }
+    ACC_TYPE mv = ACC_TYPE(data_mf16[g_m_off_elem + row * m_stride + r]);
     uint32_t bq, bh;
     if (USE_BIAS && fa_bias_row(row, bq, bh)) {
-        mv += ACC_TYPE(fa_bias(bq, bh, uint(r)));
+        mv += ACC_TYPE(fa_bias(bq, bh, r));
     }
     return elem + mv;
 }
@@ -276,35 +272,54 @@ ACC_TYPE Max(const in uint32_t row, const in uint32_t col, const in ACC_TYPE ele
     return max(elem0, elem1);
 }
 
+Q_TYPE perElemOpFoldedLoadQ(const in uint32_t r, const in uint32_t c, const in Q_TYPE elem) {
+    if (row_valid(r) && c < HSK) {
+        return Q_TYPE(data_qf32[row_tok(r) * p.nb01 + (row_head(r) * p.nb02 + iq3 * p.nb03) / 4 + c]);
+    }
+    return Q_TYPE(0.0);
+}
+
+float16_t perElemOpFoldedLoadMask(const in uint32_t r, const in uint32_t c, const in float16_t elem, const in uint32_t j) {
+    const uint32_t col = j * Bc + c;
+    if (row_valid(r) && col < KV) {
+        return data_mf16[g_m_off_elem + min(row_tok(r), p.nem1 - 1) * KV + col];
+    }
+    return float16_t(uintBitsToFloat(0xFF800000));
+}
+
 // Store the output when doing grouped query attention.
-// Rows index by Q's dimension 2, and the first N rows are valid.
+// Folded rows index both the query token and its GQA head.
 D_TYPE perElemOpGqaStore(const in uint32_t r, const in uint32_t c, const in D_TYPE elem, const in uint32_t o_offset, const in uint32_t iq2, const in uint32_t N)
 {
-    if (r < N && c < HSV) {
-        uint32_t offset = (iq2 + r) * HSV + c;
+    if ((GQA_TOK > 1 ? row_valid(r) : r < N) && c < HSV) {
+        const uint32_t head = GQA_TOK > 1 ? row_head(r) : iq2 + r;
+        const uint32_t token_offset = GQA_TOK > 1 ? row_tok(r) * p.ne1 * HSV : 0u;
+        uint32_t offset = token_offset + head * HSV + c;
         data_o[o_offset + offset] = D_TYPE(elem);
     }
     return elem;
 }
 
-// Store O values for non-GQA split_k. Rows are tokens, not heads.
+// Store O values for non-GQA or folded split_k.
 D_TYPE perElemOpNonGqaSplitKStore(const in uint32_t r, const in uint32_t c, const in D_TYPE elem, const in uint32_t unused, const in uint32_t iq2, const in uint32_t N) {
-    uint32_t global_row = i * Br + r;
-    if (global_row < N && c < HSV) {
+    uint32_t global_row = GQA_TOK > 1 ? row_tok(r) : i * Br + r;
+    const uint32_t head = GQA_TOK > 1 ? row_head(r) : iq2;
+    if ((GQA_TOK > 1 ? row_valid(r) : global_row < N) && c < HSV) {
         uint32_t o_off = HSV * p.ne1
             * (split_k_index + p.k_num * (global_row + p.ne2 * iq3));
-        data_o[o_off + iq2 * HSV + c] = D_TYPE(elem);
+        data_o[o_off + head * HSV + c] = D_TYPE(elem);
     }
     return elem;
 }
 
-// Store L/M values for non-GQA split_k.
+// Store L/M values for non-GQA or folded split_k.
 ACC_TYPE perElemOpNonGqaSplitKStoreCol0(const in uint32_t r, const in uint32_t c, const in ACC_TYPE elem, const in uint32_t lm_base, const in uint32_t iq2, const in uint32_t N) {
-    uint32_t global_row = i * Br + r;
-    if (global_row < N && c == 0) {
+    uint32_t global_row = GQA_TOK > 1 ? row_tok(r) : i * Br + r;
+    const uint32_t head = GQA_TOK > 1 ? row_head(r) : iq2;
+    if ((GQA_TOK > 1 ? row_valid(r) : global_row < N) && c == 0) {
         uint32_t lm_off = HSV * p.ne1 * p.k_num * p.ne2 * p.ne3
             + p.ne1 * 2 * (split_k_index + p.k_num * (global_row + p.ne2 * iq3));
-        data_o[lm_off + lm_base + iq2] = D_TYPE(elem);
+        data_o[lm_off + lm_base + head] = D_TYPE(elem);
     }
     return elem;
 }
@@ -324,8 +339,8 @@ void main() {
 
     tensorViewNV<2, false, 1, 0> tensorViewTranspose = createTensorViewNV(2, false, 1, 0);
 
-    const uint bs_k = USE_SPARSE ? max(FA_GATHER_BS, BLOCK_SIZE_K) : BLOCK_SIZE_K;
-    const uint bs_v = USE_SPARSE ? max(FA_GATHER_BS, BLOCK_SIZE_V) : BLOCK_SIZE_V;
+    const uint bs_k = GATHER_KV ? max(FA_GATHER_BS, BLOCK_SIZE_K) : BLOCK_SIZE_K;
+    const uint bs_v = GATHER_KV ? max(FA_GATHER_BS, BLOCK_SIZE_V) : BLOCK_SIZE_V;
     tensorLayoutK = setTensorLayoutBlockSizeNV(tensorLayoutK, 1, bs_k);
     tensorLayoutV = setTensorLayoutBlockSizeNV(tensorLayoutV, 1, bs_v);
 
@@ -355,7 +370,12 @@ void main() {
     coopmat<FLOAT_TYPE, gl_ScopeWorkgroup, Br, HSK_pad, gl_MatrixUseA> Qf16;
 
     uint32_t q_offset = gqa_iq1*p.nb01*4/*sizeof(float)*/ + iq2*p.nb02+iq3*p.nb03;
-    coopMatLoadTensorNV(Q, data_q, q_offset, sliceTensorLayoutNV(tensorLayoutQ, i * Br, Br, 0, HSK_pad));
+    if (GQA_TOK > 1) {
+        Q = coopmat<Q_TYPE, gl_ScopeWorkgroup, Br, HSK_pad, gl_MatrixUseAccumulator>(0.0);
+        coopMatPerElementNV(Q, Q, perElemOpFoldedLoadQ);
+    } else {
+        coopMatLoadTensorNV(Q, data_q, q_offset, sliceTensorLayoutNV(tensorLayoutQ, i * Br, Br, 0, HSK_pad));
+    }
 
     Q *= Q_TYPE(p.scale);
     Qf16 = coopmat<FLOAT_TYPE, gl_ScopeWorkgroup, Br, HSK_pad, gl_MatrixUseA>(Q);
@@ -383,7 +403,7 @@ void main() {
     // mo_offset will point to the tile starting at row i*Br and col 0
     uint32_t mo_offset = mo_stride * i;
 
-    uint32_t m_offset = gqa_iq1*KV * 2 /*sizeof(float16_t)*/;
+    uint32_t m_offset = (GQA_TOK > 1 ? 0u : gqa_iq1)*KV * 2 /*sizeof(float16_t)*/;
     if (p.nem2 != 1 || p.nem3 != 1) {
         m_offset += ((iq3 % p.nem3) * p.nem2 + (iq2 % p.nem2)) * p.nem1 * KV * 2 /*sizeof(float16_t)*/;
         mo_offset += ((iq3 % p.nem3) * p.nem2 + (iq2 % p.nem2)) * CEIL_DIV(p.nem1, Br) * mo_stride;
@@ -415,7 +435,14 @@ void main() {
             if (mask_opt_bits != MASK_OPT_ALL_ZERO) {
                 bool nem1_bounds_check = !(p.gqa_ratio > 1) && (p.nem1 % Br) != 0;
 
-                if (nem1_bounds_check) {
+                if (GQA_TOK > 1) {
+                    coopMatPerElementNV(mv, mv, perElemOpFoldedLoadMask, j);
+                    coopmat<float16_t, gl_ScopeWorkgroup, Br, Bc, gl_MatrixUseAccumulator> mvmax;
+                    coopMatReduceNV(mvmax, mv, gl_CooperativeMatrixReduceRowAndColumnNV, maxReduceFp16);
+                    if (mvmax[0] <= NEG_FLT_MAX_OVER_2) {
+                        continue;
+                    }
+                } else if (nem1_bounds_check) {
                     tensorLayoutNV<2, gl_CooperativeMatrixClampModeConstantNV> tensorLayoutM = createTensorLayoutNV(2, gl_CooperativeMatrixClampModeConstantNV);
                     tensorLayoutM = setTensorLayoutDimensionNV(tensorLayoutM, p.nem1, KV);
                     tensorLayoutM = setTensorLayoutStrideNV(tensorLayoutM, m_stride, 1);
@@ -448,6 +475,9 @@ void main() {
             }
         }
 
+#ifdef FA_KV_ROWS_SHMEM
+        fa_kv_rows_load(j);
+#endif
 #ifdef FA_BIAS_STAGE
         if (MASK_ENABLE) {
             barrier();
@@ -462,7 +492,7 @@ void main() {
 
         uint32_t k_offset = ik2*p.nb12 + ik3*p.nb13;
         // F16: bs_k==1 (direct load). F32: bs_k==4 (vec4 / dequantFuncF32). Quantized types: bs_k==32.
-        if (USE_SPARSE) {
+        if (GATHER_KV) {
             coopMatLoadTensorNV(K_T, data_k, k_offset, sliceTensorLayoutNV(tensorLayoutK, j * Bc, Bc, 0, HSK_pad), tensorViewTranspose FAGATHERK);
 #if !defined(BFLOAT16)
         } else if (USE_DECODE_K) {
@@ -543,7 +573,7 @@ void main() {
 
         coopmat<FLOAT_TYPE, gl_ScopeWorkgroup, Bc, HSV_pad, gl_MatrixUseB> V;
         uint32_t v_offset = iv2*p.nb22 + iv3*p.nb23;
-        if (USE_SPARSE) {
+        if (GATHER_KV) {
             coopMatLoadTensorNV(V, data_v, v_offset, sliceTensorLayoutNV(tensorLayoutV, j * Bc, Bc, 0, HSV_pad) FAGATHERV);
 #if !defined(BFLOAT16)
         } else if (USE_DECODE_V) {
@@ -572,7 +602,7 @@ void main() {
     if (p.k_num > 1) {
         coopmat<D_TYPE, gl_ScopeWorkgroup, Br, HSV_pad, gl_MatrixUseAccumulator> O_D = coopmat<D_TYPE, gl_ScopeWorkgroup, Br, HSV_pad, gl_MatrixUseAccumulator>(O);
 
-        if (p.gqa_ratio > 1) {
+        if (p.gqa_ratio > 1 && GQA_TOK == 1) {
             // note: O and Q have swapped coord 1,2.
             uint32_t o_offset = HSV * p.ne1 * (split_k_index + p.k_num * (gqa_iq1 + p.ne2 * iq3));
             coopMatPerElementNV(O_D, O_D, perElemOpGqaStore, o_offset, iq2, N);
@@ -634,7 +664,7 @@ void main() {
     [[unroll]] for (uint i = 0; i < O_D.length(); ++i) { O_D[i] = clamp(O_D[i], D_TYPE(-ACC_TYPE_MAX), D_TYPE(ACC_TYPE_MAX)); }
 #endif
 
-    uint32_t o_offset = gqa_iq1*p.ne1*HSV + iq3*p.ne2*p.ne1*HSV;
+    uint32_t o_offset = (GQA_TOK > 1 ? 0u : gqa_iq1)*p.ne1*HSV + iq3*p.ne2*p.ne1*HSV;
 
     if (p.gqa_ratio > 1) {
         coopMatPerElementNV(O_D, O_D, perElemOpGqaStore, o_offset, iq2, N);
