@@ -141,6 +141,15 @@ static bool srv_stagger_mtp_temp() {
     static const bool on = [] { const char * e = getenv("LLAMA_SRV_STAGGER_MTP_TEMP"); return e != nullptr && atoi(e) != 0; }();
     return on;
 }
+// LLAMA_SRV_STG_HOST_LOGITS=N (stagger-temp; 0 / unset = off; needs LLAMA_SRV_STAGGER=1 and LLAMA_SRV_SPEC_IDS_ONLY=1): a
+// staggered step of at most N rows whose slot does not take the greedy fast path has its logits copied to host memory
+// on its own lane with the decode (llama_set_logits_host), instead of each verify row being fetched from the card when
+// the sampler asks for it (that fetch waits for the card's whole worker queue, the other slot's step included). Rows
+// beyond N keep the lazy fetch. Effect on speed: to be measured
+static int srv_stg_host_logits() {
+    static const int n = [] { const char * e = getenv("LLAMA_SRV_STG_HOST_LOGITS"); return e ? std::max(0, atoi(e)) : 0; }();
+    return n;
+}
 // LLAMA_SRV_STAGGER_PROB=1 (prose-combo; off by default; needs LLAMA_SRV_STAGGER_MTP=1, --spec-draft-sampling probabilistic
 // and LLAMA_SPEC_PROB_AUTO=1): a sampled slot (temperature > 0, probabilistic MTP draft, verified by rejection) is staggered
 // like a chained MTP slot. Its draft does not chain (the chain feeds the card's argmax; a sampled draft draws on the host
@@ -923,7 +932,8 @@ struct server_slot {
     }
 
     // LLAMA_SRV_SPEC_GREEDY_FAST: whether the verify rows of the current task take the greedy fast path (a greedy-equivalent
-    // sampler, see common_sampler_greedy_equivalent). Decided once per task and cached; the verify site asks here
+    // sampler, see common_sampler_greedy_equivalent). Decided once per task and cached; the verify site and, with
+    // LLAMA_SRV_STG_HOST_LOGITS, the queue site of a staggered step both ask here, so they always agree
     bool greedy_fast_on() {
         // LLAMA_SRV_SPEC_IDS_ONLY=1|2 implies it (the device codes are only used on this path)
         static const bool greedy_fast = [] { const char * e = getenv("LLAMA_SRV_SPEC_GREEDY_FAST"); return (e != nullptr && atoi(e) != 0) || srv_spec_ids_mode() != 0; }();
@@ -2099,6 +2109,16 @@ private:
                             if (srv_stagger_mtp_temp()) {
                                 SRV_INF("%s", "LLAMA_SRV_STAGGER_MTP_TEMP: on, MTP slots with temperature > 0 and greedy drafting are staggered too\n");
                             }
+                        }
+                    }
+                    // stagger-temp: logits of staggered steps that do not take the greedy fast path go to the host with the decode
+                    if (srv_stg_host_logits() > 0) {
+                        if (srv_spec_ids_mode() != 1) {
+                            SRV_WRN("%s", "LLAMA_SRV_STG_HOST_LOGITS: off (needs LLAMA_SRV_SPEC_IDS_ONLY=1)\n");
+                        } else {
+                            stg_host_rows = srv_stg_host_logits();
+                            SRV_INF("LLAMA_SRV_STG_HOST_LOGITS: on, staggered steps of up to %d rows without the greedy fast path copy their logits to the host with the decode\n",
+                                    stg_host_rows);
                         }
                     }
                     // prose-combo: sampled (probabilistic-draft) slots join the staggering
@@ -4463,7 +4483,18 @@ private:
         metrics_pre_decode();
 
         int ret = 0;
-        ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+        {
+            // LLAMA_SRV_STG_HOST_LOGITS: a step that will go through the sampler chain (not the greedy fast path) brings its
+            // logits to the host with its own decode; the lane of this slot is the active one
+            const bool host_logits = stg_host_rows > 0 && n_tokens <= stg_host_rows && slot.task && !slot.greedy_fast_on();
+            if (host_logits) {
+                llama_set_logits_host(ctx_tgt, true);
+            }
+            ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+            if (host_logits) {
+                llama_set_logits_host(ctx_tgt, false);
+            }
+        }
         if (ret != 0) {
             SLT_ERR(slot, "stagger: decode of the step failed (ret = %d, %d tokens)\n", ret, n_tokens);
             batch.clear();
