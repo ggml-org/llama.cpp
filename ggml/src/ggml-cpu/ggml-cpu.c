@@ -331,7 +331,11 @@ static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
         .from_float               = quantize_row_q5_K,
         .vec_dot                  = ggml_vec_dot_q5_K_q8_K,
         .vec_dot_type             = GGML_TYPE_Q8_K,
+#if defined (__ARM_FEATURE_MATMUL_INT8)
+        .nrows                    = 2,
+#else
         .nrows                    = 1,
+#endif
     },
     [GGML_TYPE_Q6_K] = {
         .from_float               = quantize_row_q6_K,
@@ -1594,15 +1598,55 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
 
     ggml_vec_dot_t const vec_dot      = type_traits_cpu[type].vec_dot;
     enum ggml_type const vec_dot_type = type_traits_cpu[type].vec_dot_type;
+    const int64_t        nrc_max      = type_traits_cpu[type].nrows;
 
     const int64_t blck_0 = 16;
     const int64_t blck_1 = 16;
 
-    float tmp[16];
+    float tmp[32];
 
     for (int64_t iir1 = ir1_start; iir1 < ir1_end; iir1 += blck_1) {
         for (int64_t iir0 = ir0_start; iir0 < ir0_end; iir0 += blck_0) {
-            for (int64_t ir1 = iir1; ir1 < iir1 + blck_1 && ir1 < ir1_end; ++ir1) {
+            const int64_t ir0_lim = MIN(iir0 + blck_0, ir0_end);
+            const int64_t ir1_lim = MIN(iir1 + blck_1, ir1_end);
+            const int64_t n0 = ir0_lim - iir0;
+
+            int64_t ir1 = iir1;
+            if (nrc_max == 2 && (n0 % 2 == 0)) {
+                for (; ir1 + 1 < ir1_lim; ir1 += 2) {
+                    struct mmid_row_mapping rm0 = MMID_MATRIX_ROW(cur_a, ir1);
+                    struct mmid_row_mapping rm1 = MMID_MATRIX_ROW(cur_a, ir1 + 1);
+                    const int64_t i11_0 = rm0.i1 % ne11, i12_0 = rm0.i2;
+                    const int64_t i11_1 = rm1.i1 % ne11, i12_1 = rm1.i2;
+
+                    const char * src1_col0 = (const char *) wdata +
+                        (src1_cont || src1->type != vec_dot_type
+                        ? (i11_0 + i12_0*ne11)*row_size
+                        : (i11_0*nb11 + i12_0*nb12));
+                    const char * src1_col1 = (const char *) wdata +
+                        (src1_cont || src1->type != vec_dot_type
+                        ? (i11_1 + i12_1*ne11)*row_size
+                        : (i11_1*nb11 + i12_1*nb12));
+
+                    float * dst_col0 = (float *) ((char *) dst->data + (rm0.i1*nb1 + rm0.i2*nb2));
+                    float * dst_col1 = (float *) ((char *) dst->data + (rm1.i1*nb1 + rm1.i2*nb2));
+
+                    if (src1_col1 < src1_col0) {
+                        const char * ts = src1_col0; src1_col0 = src1_col1; src1_col1 = ts;
+                        float * td = dst_col0; dst_col0 = dst_col1; dst_col1 = td;
+                    }
+                    const size_t by = (size_t) (src1_col1 - src1_col0);
+
+                    for (int64_t ir0 = iir0; ir0 < ir0_lim; ir0 += 2) {
+                        vec_dot(ne00, &tmp[ir0 - iir0], 16, src0_cur + ir0*nb01, nb01, src1_col0, by, 2);
+                    }
+
+                    memcpy(&dst_col0[iir0], tmp,      n0*sizeof(float));
+                    memcpy(&dst_col1[iir0], tmp + 16, n0*sizeof(float));
+                }
+            }
+
+            for (; ir1 < ir1_lim; ++ir1) {
                 const int64_t _i12 = ir1; // logical row index for this expert
 
                 struct mmid_row_mapping row_mapping = MMID_MATRIX_ROW(cur_a, _i12);
@@ -1625,11 +1669,11 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
 
                 float * dst_col = (float *) ((char *) dst->data + (i1*nb1 + i2*nb2));
 
-                for (int64_t ir0 = iir0; ir0 < iir0 + blck_0 && ir0 < ir0_end; ++ir0) {
+                for (int64_t ir0 = iir0; ir0 < ir0_lim; ++ir0) {
                     vec_dot(ne00, &tmp[ir0 - iir0], 0, src0_cur + ir0*nb01, 0, src1_col, 0, 1);
                 }
 
-                memcpy(&dst_col[iir0], tmp, (MIN(iir0 + blck_0, ir0_end) - iir0)*sizeof(float));
+                memcpy(&dst_col[iir0], tmp, n0*sizeof(float));
             }
         }
     }
