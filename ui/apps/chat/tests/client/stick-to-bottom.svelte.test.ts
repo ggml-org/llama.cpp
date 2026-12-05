@@ -187,13 +187,8 @@ describe('StickToBottom', () => {
 		expect(distanceFromBottom(container)).toBeLessThanOrEqual(1);
 	});
 
-	// A send that starts a new conversation holds the viewport while its first
-	// message lands: the message appears at the top of the page, and following
-	// its own appearance would sweep it away before the reader can read it. The
-	// landing releases the hold: a tall message leaves the reader at the top of a
-	// page that scrolls, and the reply streaming in below it waits until they
-	// scroll to it; a one-line message leaves them at the bottom, and the reply
-	// eases the viewport down from there.
+	// A new conversation's first message lands at the top: the hold keeps it there until
+	// releaseLanding, then a tall message keeps the reader at its top and a short one follows.
 	it("holds the viewport while a new conversation's first message lands", async () => {
 		const { container, content, stick } = setup();
 
@@ -217,10 +212,9 @@ describe('StickToBottom', () => {
 		stick.handleScroll();
 
 		stick.holdForLanding();
-		// the tall message mounts and lays out; the hold releases itself once
-		// the page has stopped growing
 		content.style.height = '900px';
 		await resizeObserved();
+		stick.releaseLanding();
 		await new Promise((resolve) => setTimeout(resolve, 120));
 
 		// the reply streams in under the message, out of sight
@@ -251,10 +245,10 @@ describe('StickToBottom', () => {
 		});
 
 		stick.holdForLanding();
-		// a one-line message lands: the page still does not scroll, and the hold
-		// releases itself once the page has settled
+		// a one-line message lands: the page still does not scroll
 		content.style.height = '300px';
 		await resizeObserved();
+		stick.releaseLanding();
 		await new Promise((resolve) => setTimeout(resolve, 120));
 
 		// the reply streams in and the page grows past the screen
@@ -264,6 +258,54 @@ describe('StickToBottom', () => {
 		await settled(container);
 
 		expect(distanceFromBottom(container)).toBeLessThanOrEqual(1);
+	});
+
+	it('keeps holding through an early layout change until the message is released', async () => {
+		const { container, content, stick } = setup();
+
+		container.scrollTop = 0;
+		stick.handleScroll();
+		stick.holdForLanding();
+
+		// the new-chat screen changes layout, then the message takes a while to arrive
+		content.style.height = '150px';
+		await resizeObserved();
+		await new Promise((resolve) => setTimeout(resolve, 120));
+
+		content.style.height = '900px';
+		await resizeObserved();
+		stick.releaseLanding();
+		await new Promise((resolve) => setTimeout(resolve, 120));
+
+		content.style.height = '1400px';
+		await resizeObserved();
+		await frame();
+
+		expect(container.scrollTop).toBe(0);
+	});
+
+	it('keeps a tall first message in place with reduced motion', async () => {
+		const matchMedia = window.matchMedia;
+
+		window.matchMedia = ((query: string) =>
+			({ matches: query.includes('reduce') }) as MediaQueryList) as typeof window.matchMedia;
+		cleanup.push(() => (window.matchMedia = matchMedia));
+
+		const { container, content, stick } = setup();
+
+		container.scrollTop = 0;
+		stick.handleScroll();
+		stick.holdForLanding();
+		content.style.height = '900px';
+		await resizeObserved();
+		stick.releaseLanding();
+		await new Promise((resolve) => setTimeout(resolve, 120));
+
+		content.style.height = '1400px';
+		await resizeObserved();
+		await frame();
+
+		expect(container.scrollTop).toBe(0);
 	});
 
 	it('releases the hold when a send glides to the bottom instead', async () => {
