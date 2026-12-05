@@ -10604,6 +10604,52 @@ struct test_flash_attn_ext : public test_case {
     }
 };
 
+// FLASH_ATTN_EXT with quantized K whose block offset (q4_0, q4_1, q5_0, q5_1) meets a query whose quantized sum differs from its original sum
+// the exact scores are all 0, so the result must be the mean of V
+struct test_flash_attn_ext_q_sum : public test_flash_attn_ext {
+    test_flash_attn_ext_q_sum(ggml_type type_KV)
+        : test_flash_attn_ext(128, 128, 1, {1, 1}, 256, 1, false, false, 0.0f, 0.0f, GGML_PREC_F32, type_KV, type_KV, {0, 1, 2, 3}, false) {}
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            const bool is_q = strcmp(t->name, "q") == 0;
+            const bool is_k = strcmp(t->name, "k") == 0;
+            const bool is_v = strcmp(t->name, "v") == 0;
+            if (!is_q && !is_k && !is_v) {
+                init_tensor_uniform(t);
+                continue;
+            }
+            const int64_t ne0 = t->ne[0];
+            const int64_t nr  = ggml_nrows(t);
+            std::vector<float> data(ne0*nr);
+            for (int64_t r = 0; r < nr; ++r) {
+                for (int64_t i = 0; i < ne0; ++i) {
+                    const int64_t j = i % 32;
+                    float x;
+                    if (is_q) {
+                        // q8_1 scale 8/127, small quantized sum, every value rounded down by 0.49 steps
+                        const float d = 8.0f/127.0f;
+                        x = j == 0 ? 8.0f : j == 1 ? 0.0f : j == 2 ? -8.0f : j % 2 == 0 ? (j % 3 + 0.49f)*d : -(j % 3 + 0.51f)*d;
+                    } else if (is_k) {
+                        // one value per block where q is 0, block offset varies per row
+                        x = j == 1 ? -0.75f*(r % 16) : 0.0f;
+                    } else {
+                        x = (r % 16 - 8)/8.0f;
+                    }
+                    data[r*ne0 + i] = x;
+                }
+            }
+            if (t->type == GGML_TYPE_F32) {
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(float));
+            } else {
+                std::vector<uint8_t> dataq(ggml_row_size(t->type, ne0)*nr);
+                ggml_quantize_chunk(t->type, data.data(), dataq.data(), 0, nr, ne0, nullptr);
+                ggml_backend_tensor_set(t, dataq.data(), 0, dataq.size());
+            }
+        }
+    }
+};
+
 // large Q values, so the online softmax has to rescale the partial results
 struct test_flash_attn_ext_large_logits : public test_flash_attn_ext {
     static constexpr int q_range = 20;
@@ -15286,6 +15332,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_pad_ext(GGML_TYPE_F32, {11, 22, 33, 44}, 1, 2, 3, 4, 5, 6, 7, 8, tfrm, circular));
             test_cases.emplace_back(new test_pad_ext(GGML_TYPE_F32, {11, 22, 33, 44}, 0, 2, 0, 4, 0, 6, 0, 8, tfrm, circular));
         }
+    }
+
+    for (ggml_type type_KV : { GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1, }) {
+        test_cases.emplace_back(new test_flash_attn_ext_q_sum(type_KV));
     }
 
     // prefill-shaped cases with long KV (nb >= 32, kv >= 1024): covers the
