@@ -2383,25 +2383,6 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
     }
 
     if (input->flags & GGML_TENSOR_FLAG_INPUT) {
-        // arc/prompt-attn: GGML_SCHED_INPUT_TIMING=1 logs host time of the wait + copy of user inputs >= 1 MB
-        static const bool in_timing = getenv("GGML_SCHED_INPUT_TIMING") != nullptr;
-        const bool    time_it = in_timing && ggml_nbytes(input) >= (1u << 20);
-        const int64_t t_in0   = time_it ? ggml_time_us() : 0;
-        int64_t       t_in1   = 0;
-        struct in_stat { int64_t n = 0, wait_us = 0, copy_us = 0; double mb = 0; };
-        static in_stat in_st;
-        auto in_done = [&]() {
-            if (!time_it) {
-                return;
-            }
-            const int64_t t2 = ggml_time_us();
-            in_st.n++; in_st.wait_us += t_in1 - t_in0; in_st.copy_us += t2 - t_in1; in_st.mb += ggml_nbytes(input) / 1e6;
-            if (in_st.n % 16 == 0) {
-                fprintf(stderr, "[sched] GGML_SCHED_INPUT_TIMING: %lld inputs >= 1 MB, mean wait %.2f ms, mean copy %.2f ms, mean %.1f MB (last %s)\n",
-                        (long long) in_st.n, in_st.wait_us / 1000.0 / in_st.n, in_st.copy_us / 1000.0 / in_st.n, in_st.mb / in_st.n, input->name);
-                in_st = in_stat();
-            }
-        };
         if (ggml_sched_ordered(split_backend)) {
             // the backend snapshots the data and queues the write
         } else if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
@@ -2411,9 +2392,7 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
         } else if (!g_sched_split_synced && !ggml_sched_input_nosync(split_backend)) {
             ggml_backend_synchronize(split_backend);
         }
-        t_in1 = time_it ? ggml_time_us() : 0;
         ggml_backend_tensor_copy(input, input_cpy);
-        in_done();
         return false;
     }
 
