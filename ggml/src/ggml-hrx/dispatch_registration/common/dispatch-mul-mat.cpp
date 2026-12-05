@@ -43,6 +43,18 @@ static constexpr KernelCatalogRef kMulMatF32F32DecodePlanesWave64Kernel =
 // Past this many planes the per-plane loop is the safer shape: the grid dimension is fine, but a single dispatch this
 // wide would be one launch whose tail decides the whole layer.
 static constexpr int64_t kMulMatDecodePlanesMax = 512;
+
+// GUARD (engine #3809, fork #557): the decode matvec kernels are refused for IQ4_NL weights on the owned-group SDK
+// until the page fault behind dense.iq4_nl.f32_f32_decode_wave64.1.1024.640 is proven fixed on hardware. That case
+// faulted the GPU twice on 2026-12-04 and the second fault hung strixhalo. A bounds-checked CPU replay of the kernel's
+// index arithmetic found and fixed one real out-of-bounds read (input_size % 256 != 0, the dequant block taken from
+// the lane's block instead of its clamped k), and every HRX allocation now carries a 256-byte tail, but the faulting
+// shape itself reads exactly to the last byte of its page-multiple buffers in the replay, so neither change is proven
+// to be its fix. Refused here, an IQ4_NL matvec takes the next matcher (the dense WMMA kernel, or the CPU), which is
+// slower and correct. Lift the guard only with a hardware run of that case in an attended window.
+static bool decode_matvec_format_refused(CommonMulMatWeightFormat format) {
+    return format == CommonMulMatWeightFormat::IQ4_NL;
+}
 static constexpr KernelCatalogRef kMulMatAddF32F32DecodeWave64Kernel =
     GGML_HRX_KERNEL_REF("loom_libs", "ggml_mul_mat_add_f32_f32_decode_wave64");
 static constexpr KernelCatalogRef kMulMatBiasF32F32WmmaKernel =
@@ -1616,7 +1628,8 @@ static DecodeMulMatAddMatch match_decode_mul_mat_add(const DispatchMatchContext 
     DecodeMulMatAddMatch match;
     CommonMulMatMatch    root =
         common_match_mul_mat_any_format(context.graph, context.root_node, kMulMatAddF32F32DecodeWave64Kernel, true);
-    if (!root.matched() || !context.graph.has_index() || root.token_count != 1) {
+    if (!root.matched() || !context.graph.has_index() || root.token_count != 1 ||
+        decode_matvec_format_refused(root.weight_format)) {
         return match;
     }
 
@@ -1786,7 +1799,7 @@ static bool match_batched_decode_mul_mat_dispatch(const DispatchMatchContext & c
                                                   DispatchMatch & dispatch_match) {
     CommonMulMatMatch match = common_match_mul_mat_any_format(context.graph, context.root_node,
                                                               kMulMatF32F32DecodeWave64Kernel, true, true, true);
-    if (!match.matched()) {
+    if (!match.matched() || decode_matvec_format_refused(match.weight_format)) {
         return false;
     }
     return build_batched_mul_mat_dispatch(context, match, dispatch_match, true);
@@ -1862,7 +1875,7 @@ static bool match_plane_batched_decode_mul_mat_dispatch(const DispatchMatchConte
                                                         DispatchMatch &              dispatch_match) {
     CommonMulMatMatch match = common_match_mul_mat_any_format(context.graph, context.root_node,
                                                               kMulMatF32F32DecodePlanesWave64Kernel, true, true, true);
-    if (!match.matched() || !decode_planes_layout(match)) {
+    if (!match.matched() || !decode_planes_layout(match) || decode_matvec_format_refused(match.weight_format)) {
         return false;
     }
     return build_plane_batched_decode_mul_mat_dispatch(context, match, dispatch_match);
@@ -1890,7 +1903,7 @@ static bool match_mul_mat_unary_dispatch(const DispatchMatchContext & context, D
 static bool match_decode_mul_mat_dispatch(const DispatchMatchContext & context, DispatchMatch & dispatch_match) {
     CommonMulMatMatch match =
         common_match_mul_mat_any_format(context.graph, context.root_node, kMulMatF32F32DecodeWave64Kernel, true, true);
-    if (!match.matched()) {
+    if (!match.matched() || decode_matvec_format_refused(match.weight_format)) {
         return false;
     }
     if ((match.weight_format == CommonMulMatWeightFormat::Q4K ||
@@ -1932,7 +1945,7 @@ static bool match_wide_output_mul_mat_dispatch(const DispatchMatchContext & cont
         return false;
     }
     CommonMulMatWeightFormat format = CommonMulMatWeightFormat::Q4K;
-    if (!common_mul_mat_format_for_type(weight->type, format)) {
+    if (!common_mul_mat_format_for_type(weight->type, format) || decode_matvec_format_refused(format)) {
         return false;
     }
     const int64_t input_size  = weight->ne[0];
