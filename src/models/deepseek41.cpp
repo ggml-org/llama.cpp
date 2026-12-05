@@ -408,6 +408,15 @@ ggml_tensor * llama_model_deepseek41::graph::build_engram(
     return ggml_add(ctx0, x, ggml_mul(ctx0, ggml_repeat_4d(ctx0, value, n_embd, hc, nt, 1), gate));
 }
 
+ggml_tensor * llama_model_deepseek41::graph::mask_rows(ggml_tensor * mask, int64_t t0, int64_t n) {
+    ggml_tensor *& v = mask_rows_of[{mask, t0, n}];
+    if (!v) {
+        GGML_ASSERT(mask->ne[2] == 1);
+        v = ggml_view_4d(ctx0, mask, mask->ne[0], n, 1, mask->ne[3], mask->nb[1], mask->nb[2], mask->nb[3], t0*mask->nb[1]);
+    }
+    return v;
+}
+
 ggml_tensor * llama_model_deepseek41::graph::build_attention41(
         const llama_model_deepseek41 & model,
         llm_graph_input_dsv4 * inp_dsv4,
@@ -549,10 +558,12 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
             ggml_tensor * iw = ggml_scale(ctx0, build_lora_mm(layer.indexer_proj, cur), 1.0f/sqrtf(float(n_idx_embd*n_idx_head)));
             iw = ggml_view_4d(ctx0, iw, iw->ne[0], nt/n_stream, 1, n_stream, iw->nb[1], iw->nb[1]*(nt/n_stream), iw->nb[1]*(nt/n_stream), 0);
 
-            // chunk queries so the [n_ih, tokens, n_comp] scores stay near 2^26 elements (at most 64 chunks); the fused indexer runs as one chunk
+            // chunk queries so the [n_ih, tokens, n_comp] scores stay near 2^26 elements (at most 64 chunks)
             const int64_t n_tok = nt/n_stream;
             GGML_ASSERT(ci.kq_mask->ne[1] == n_tok);
-            const int64_t chunk = fused_idx ? n_tok :
+            // the fused indexer output is [n_comp, tokens] F32: keep a chunk near 2^28 elements
+            const int64_t chunk = fused_idx ?
+                std::max({ (n_tok + 63)/64, (INT64_C(1) << 28)/(n_comp*n_stream), INT64_C(1) }) :
                 std::max({ (n_tok + 63)/64, (INT64_C(1) << 26)/(n_idx_head*n_comp*n_stream), INT64_C(1) });
 
             const int32_t cand_src = hparams.dsv41_cand_src;
@@ -571,16 +582,15 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
                 const auto rows = [&](ggml_tensor * t) {
                     return ggml_view_4d(ctx0, t, t->ne[0], nc, 1, n_stream, t->nb[1], t->nb[2], t->nb[3], t0*t->nb[1]);
                 };
+                ggml_tensor * iqc = ggml_view_4d(ctx0, iq, iq->ne[0], iq->ne[1], nc, n_stream, iq->nb[1], iq->nb[2], iq->nb[3], t0*iq->nb[2]);
                 ggml_tensor * score = nullptr;
                 if (fused_idx) {
-                    score = ggml_lightning_indexer(ctx0, iq, ik, iw, ci.kq_mask);
+                    score = ggml_lightning_indexer(ctx0, iqc, ik, rows(iw), mask_rows(ci.kq_mask, t0, nc));
                 } else {
-                    ggml_tensor * iqc = ggml_view_4d(ctx0, iq, iq->ne[0], iq->ne[1], nc, n_stream, iq->nb[1], iq->nb[2], iq->nb[3], t0*iq->nb[2]);
-
                     ggml_tensor * kq = ggml_mul_mat(ctx0, ik_p, ggml_permute(ctx0, iqc, 0, 2, 1, 3));
                     kq = ggml_cont(ctx0, ggml_permute(ctx0, kq, 2, 1, 0, 3));
                     score = ggml_sum_rows(ctx0, ggml_mul(ctx0, ggml_relu(ctx0, kq), rows(iw)));
-                    ggml_tensor * mask  = rows(ci.kq_mask);
+                    ggml_tensor * mask  = mask_rows(ci.kq_mask, t0, nc);
                     score = ggml_add(ctx0, ggml_cont(ctx0, ggml_permute(ctx0, score, 2, 1, 0, 3)),
                             mask->type == GGML_TYPE_F32 ? mask : ggml_cast(ctx0, mask, GGML_TYPE_F32));
                 }
@@ -622,6 +632,12 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
                 }
 
                 parts_top_k.push_back(ggml_top_k(ctx0, score, std::min<int64_t>(n_comp, hparams.indexer_top_k)));
+
+                // finish this chunk before the next one: then only one chunk of scores is allocated at a time
+                ggml_build_forward_expand(gf, parts_top_k.back());
+                if (pick_blk) {
+                    ggml_build_forward_expand(gf, parts_sel.back());
+                }
             }
 
             const auto join = [&](std::vector<ggml_tensor *> v) {
@@ -749,13 +765,46 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
             cb(comp_k, "comp_k", il);
             ggml_tensor * k_all = ggml_concat(ctx0, raw_k, comp_k, 2);
 
-            ggml_tensor * sel_mask = build_top_k_mask(ci.kq_mask, top_k, "comp_top_k_mask", il);
-            ggml_tensor * kq_mask  = ggml_concat(ctx0, raw_mask, sel_mask, 0);
-            cb(kq_mask, "comp_kq_mask", il);
-
             // at most window + top-k visible columns per query: lets CUDA FA gather only those
             const int64_t n_kv_max = sparse ? std::min<int64_t>(raw_mask->ne[0], hparams.n_swa) + k_sel : 0;
-            out = build_attn_mha(q, k_all, k_all, kq_mask, nullptr, nullptr, nullptr, layer.attn_sinks, nullptr, n_kv_max, kq_scale, il);
+
+            // the masks are [n_raw + n_comp, tokens]: split the queries into equal chunks of at most ~2^28 mask cells
+            const int64_t a_max   = std::max<int64_t>(256, (INT64_C(1) << 28)/(raw_mask->ne[0] + n_comp));
+            const int64_t n_a     = (nt + a_max - 1)/a_max;
+            const int64_t a_chunk = (nt + n_a - 1)/n_a;
+            if (n_stream == 1 && n_a > 1 && raw_mask->ne[1] == nt && ci.kq_mask->ne[1] == nt && top_k->ne[1] == nt) {
+                std::vector<ggml_tensor *> parts;
+                for (int64_t t0 = 0; t0 < nt; t0 += a_chunk) {
+                    const int64_t nc = std::min(a_chunk, nt - t0);
+                    const auto rows = [&](ggml_tensor * t) {
+                        return ggml_view_4d(ctx0, t, t->ne[0], nc, 1, 1, t->nb[1], t->nb[2], t->nb[3], t0*t->nb[1]);
+                    };
+                    ggml_tensor * q_c = ggml_view_3d(ctx0, q, q->ne[0], q->ne[1], nc, q->nb[1], q->nb[2], t0*q->nb[2]);
+
+                    ggml_tensor * sel_mask = build_top_k_mask(mask_rows(ci.kq_mask, t0, nc), rows(top_k), "comp_top_k_mask", il);
+                    ggml_tensor * kq_mask  = ggml_concat(ctx0, mask_rows(raw_mask, t0, nc), sel_mask, 0);
+                    cb(kq_mask, "comp_kq_mask", il);
+
+                    ggml_tensor * out_c = build_attn_mha(q_c, k_all, k_all, kq_mask, nullptr, nullptr, nullptr, layer.attn_sinks, nullptr, n_kv_max, kq_scale, il);
+                    // finish this chunk before the next one: then only one chunk of masks is allocated at a time
+                    ggml_build_forward_expand(gf, out_c);
+                    parts.push_back(out_c);
+                }
+                while (parts.size() > 1) {
+                    std::vector<ggml_tensor *> w;
+                    for (size_t i = 0; i < parts.size(); i += 2) {
+                        w.push_back(i + 1 < parts.size() ? ggml_concat(ctx0, parts[i], parts[i + 1], 1) : parts[i]);
+                    }
+                    parts.swap(w);
+                }
+                out = parts[0];
+            } else {
+                ggml_tensor * sel_mask = build_top_k_mask(ci.kq_mask, top_k, "comp_top_k_mask", il);
+                ggml_tensor * kq_mask  = ggml_concat(ctx0, raw_mask, sel_mask, 0);
+                cb(kq_mask, "comp_kq_mask", il);
+
+                out = build_attn_mha(q, k_all, k_all, kq_mask, nullptr, nullptr, nullptr, layer.attn_sinks, nullptr, n_kv_max, kq_scale, il);
+            }
         }
         if (k_rot) {
             out = llama_mul_mat_hadamard(ctx0, out, k_rot);
