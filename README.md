@@ -80,6 +80,7 @@ llama serve -hf ggml-org/Qwen3.5-0.8B-GGUF
 - [Build on Android](docs/android.md)
 - [Multi-GPU usage](docs/multi-gpu.md)
 - [Performance troubleshooting](docs/development/token_generation_performance_tips.md)
+- [Measuring TTFT and TBT](docs/measuring-ttft-tbt.md)
 - [GGML tips & tricks](https://github.com/ggml-org/llama.cpp/wiki/GGML-Tips-&-Tricks)
 - [XCFramework](docs/xcframework.md)
 - [Completions](docs/completions.md)
