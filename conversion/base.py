@@ -1555,11 +1555,12 @@ class ModelBase:
             ).reshape(*out_shape)
 
         if isinstance(packed, LazyTorchTensor):
-            return LazyTorchTensor(
+            lazy = LazyTorchTensor(
                 meta=LazyTorchTensor.meta_with_dtype_and_shape(torch.uint8, out_shape),
                 args=(packed,),
                 func=repack,
             )
+            return cast(torch.Tensor, lazy)
         return repack(packed)
 
     def _prepare_mxfp8_tensors(self):
