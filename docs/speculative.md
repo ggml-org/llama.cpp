@@ -124,7 +124,7 @@ llama-server -m Qwen4-35B-A3B-Q6_K.gguf -md Qwen4-35B-A3B-DFlash2-BF16.gguf \
     --spec-type draft-dflash2 --spec-draft-n-max 5 -fa on --jinja
 ```
 
-The converter also supports `--outtype q8_0` for this draft. At inference, Qwen4-35B-A3B supplies the mixed attention inputs expected by the draft.
+The converter also supports `--outtype q8_0` for this draft. The RadixArk checkpoint lists layers 19, 23, 27, 31 and 35. DFlash2 reads the mixed attention inputs of the following blocks (20, 24, 28, 32 and 36). Regular Qwen4 layer-input capture returns the mean of the residual streams.
 
 ### DSpark (`draft-dspark`)
 

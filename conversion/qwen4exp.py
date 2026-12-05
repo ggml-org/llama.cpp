@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from typing import Iterable, cast
 
 import torch
@@ -12,6 +13,24 @@ import numpy as np
 from .base import LazyTorchTensor, ModelBase, TextModel
 from .qwen import _LinearAttentionVReorderBase, _Qwen35MRopeMixin
 from .qwen3vl import Qwen3VLVisionModel
+
+
+def write_qwen4_vocab(model: TextModel, model_dir: Path) -> None:
+    tokenizer_dir = model_dir
+    compat = model_dir / "tokenizer-compat"
+    if not (model_dir / "tokenizer.json").is_file() and (compat / "tokenizer.json").is_file():
+        tokenizer_dir = compat
+
+    tokens, toktypes, tokpre = model.get_vocab_base_from_dir(tokenizer_dir)
+    # Qwen4 shares the Qwen3.5 fingerprint but uses tiktoken's ignore_merges.
+    tokenizer_json = tokenizer_dir / "tokenizer.json"
+    if tokpre == "qwen35" and tokenizer_json.is_file():
+        with tokenizer_json.open(encoding="utf-8") as f:
+            if json.load(f).get("model", {}).get("ignore_merges"):
+                tokpre = "qwen4"
+
+    special_vocab = gguf.SpecialVocab(tokenizer_dir, load_merges=True, config_dir=model_dir)
+    model.write_vocab_gpt2(tokens, toktypes, tokpre, special_vocab)
 
 
 @ModelBase.register("Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLM",
@@ -58,24 +77,7 @@ class Qwen4ExpTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
         super().dequant_model()
 
     def set_vocab(self):
-        dir_model = self.dir_model
-        compat = dir_model / "tokenizer-compat"
-        if not (dir_model / "tokenizer.json").is_file() and (compat / "tokenizer.json").is_file():
-            self.dir_model = compat
-        try:
-            self._set_vocab_gpt2()
-        finally:
-            self.dir_model = dir_model
-
-    def get_vocab_base_pre(self, tokenizer) -> str:
-        res = TextModel.get_vocab_base_pre(self, tokenizer)
-        # Qwen4 hashes like Qwen3.5 but is tiktoken-encoded (ignore_merges)
-        tokenizer_json = self.dir_model / "tokenizer.json"
-        if res == "qwen35" and tokenizer_json.is_file():
-            with open(tokenizer_json, encoding="utf-8") as f:
-                if json.load(f).get("model", {}).get("ignore_merges"):
-                    res = "qwen4"
-        return res
+        write_qwen4_vocab(self, self.dir_model)
 
     def _has_fp8_source_scale(self, name: str) -> bool:
         if ".ngram_embedding.shard_" in name:

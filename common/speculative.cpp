@@ -1115,8 +1115,9 @@ protected:
         }
 
         // turn on extraction of the target layers' input embeddings
+        const auto variant = llama_model_dflash_variant(model_dft);
         for (uint32_t k = 0; k < target_layer_ids_n; ++k) {
-            llama_set_embeddings_layer_inp(ctx_tgt, (uint32_t) target_layer_ids[k], true);
+            llama_set_embeddings_layer_inp_for_draft(ctx_tgt, target_layer_ids[k], variant);
         }
 
         // the device buffer keeps layers in ascending id order, the fc input expects target_layer_ids order

@@ -61,7 +61,7 @@ class SpecialVocab:
     def __init__(
         self, path: str | os.PathLike[str], load_merges: bool = False,
         special_token_types: Iterable[str] | None = None,
-        n_vocab: int | None = None,
+        n_vocab: int | None = None, *, config_dir: Path | None = None,
     ):
         self.special_token_ids = {}
         self.add_special_token = {}
@@ -79,6 +79,8 @@ class SpecialVocab:
         else:
             self.special_token_types = ('bos', 'eos', 'unk', 'sep', 'pad', 'cls', 'mask')
         self._load(Path(path))
+        if config_dir is not None and config_dir != Path(path):
+            self._try_load_from_config_json(config_dir)
 
     def __repr__(self) -> str:
         return '<SpecialVocab with {} merges, special tokens {}, add special tokens {}>'.format(
