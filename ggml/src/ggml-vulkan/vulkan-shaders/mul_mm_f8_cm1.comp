@@ -13,6 +13,9 @@ layout(constant_id = 0) const bool ALIGNED_A = true;
 layout(constant_id = 1) const uint BM = 64;
 layout(constant_id = 2) const uint BN = 64;
 layout(constant_id = 3) const uint M_WARPS = 2;
+layout(constant_id = 4) const uint TILE_M = 16;
+layout(constant_id = 5) const uint TILE_N = 16;
+layout(constant_id = 6) const uint TILE_K = 16;
 #ifndef MUL_MAT_ID
 layout(constant_id = 15) const bool stream_k = false;
 #endif
@@ -76,9 +79,8 @@ layout(push_constant) uniform parameter {
 } p;
 
 const uint BK = 64;
-const uint TILE = 16;
-const uint MT = BM / (M_WARPS * TILE);
-const uint NT = BN / ((4 / M_WARPS) * TILE);
+const uint MT = BM / (M_WARPS * TILE_M);
+const uint NT = BN / ((4 / M_WARPS) * TILE_N);
 const uint LDS_STRIDE = BK / 16 + 1;
 const uint LOADS_A = BM * (BK / 16) / 128;
 const uint LOADS_B = (BN * (BK / 16) + 127) / 128;
@@ -135,13 +137,13 @@ void mul_tile(uint m_base, uint n_base, uint n_end, uint a_offset, uint b_offset
               uint group, uint batch, uint split
 #endif
 ) {
-    const uint m_warp = (gl_SubgroupID % M_WARPS) * (MT * TILE);
-    const uint n_warp = (gl_SubgroupID / M_WARPS) * (NT * TILE);
+    const uint m_warp = (gl_SubgroupID % M_WARPS) * (MT * TILE_M);
+    const uint n_warp = (gl_SubgroupID / M_WARPS) * (NT * TILE_N);
 
-    coopmat<float, gl_ScopeSubgroup, TILE, TILE, gl_MatrixUseAccumulator> sums[MT][NT];
+    coopmat<float, gl_ScopeSubgroup, TILE_M, TILE_N, gl_MatrixUseAccumulator> sums[MT][NT];
     [[unroll]] for (uint m = 0; m < MT; ++m) {
         [[unroll]] for (uint n = 0; n < NT; ++n) {
-            sums[m][n] = coopmat<float, gl_ScopeSubgroup, TILE, TILE, gl_MatrixUseAccumulator>(0.0);
+            sums[m][n] = coopmat<float, gl_ScopeSubgroup, TILE_M, TILE_N, gl_MatrixUseAccumulator>(0.0);
         }
     }
 
@@ -167,14 +169,14 @@ void mul_tile(uint m_base, uint n_base, uint n_end, uint a_offset, uint b_offset
         }
 
         if (n_base + n_warp < n_end) {
-            [[unroll]] for (uint k = 0; k < BK / TILE; ++k) {
-                coopmat<floate4m3_t, gl_ScopeSubgroup, TILE, TILE, gl_MatrixUseA> a[MT];
-                coopmat<floate4m3_t, gl_ScopeSubgroup, TILE, TILE, gl_MatrixUseB> b[NT];
+            [[unroll]] for (uint k = 0; k < BK; k += TILE_K) {
+                coopmat<floate4m3_t, gl_ScopeSubgroup, TILE_M, TILE_K, gl_MatrixUseA> a[MT];
+                coopmat<floate4m3_t, gl_ScopeSubgroup, TILE_K, TILE_N, gl_MatrixUseB> b[NT];
                 [[unroll]] for (uint i = 0; i < MT; ++i) {
-                    coopMatLoad(a[i], buf_a, (m_warp + i * TILE) * LDS_STRIDE + k, LDS_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+                    coopMatLoad(a[i], buf_a, (m_warp + i * TILE_M) * LDS_STRIDE + k / 16, LDS_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
                 }
                 [[unroll]] for (uint i = 0; i < NT; ++i) {
-                    coopMatLoad(b[i], buf_b, (n_warp + i * TILE) * LDS_STRIDE + k, LDS_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+                    coopMatLoad(b[i], buf_b, (n_warp + i * TILE_N) * LDS_STRIDE + k / 16, LDS_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
                 }
                 [[unroll]] for (uint m = 0; m < MT; ++m) {
                     [[unroll]] for (uint n = 0; n < NT; ++n) {
@@ -189,7 +191,7 @@ void mul_tile(uint m_base, uint n_base, uint n_end, uint a_offset, uint b_offset
     if (n_base + n_warp < n_end) {
         [[unroll]] for (uint m = 0; m < MT; ++m) {
             [[unroll]] for (uint n = 0; n < NT; ++n) {
-                coopMatStore(sums[m][n], buf_d, (n_warp + n * TILE) * BM + m_warp + m * TILE, BM, gl_CooperativeMatrixLayoutColumnMajor);
+                coopMatStore(sums[m][n], buf_d, (n_warp + n * TILE_N) * BM + m_warp + m * TILE_M, BM, gl_CooperativeMatrixLayoutColumnMajor);
             }
         }
     }
