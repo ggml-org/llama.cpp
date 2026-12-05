@@ -7,6 +7,12 @@
 
 #define LLAMA_MAX_SEQ 256
 
+enum llama_layer_input : uint8_t {
+    LLAMA_LAYER_INPUT_NONE,
+    LLAMA_LAYER_INPUT_DEFAULT,
+    LLAMA_LAYER_INPUT_ATTN_MIX,
+};
+
 struct llama_cparams {
     uint32_t n_ctx;           // context size used during inference
     uint32_t n_ctx_seq;       // context for a single sequence
@@ -59,7 +65,7 @@ struct llama_cparams {
     size_t moe_cache_size;
     float  moe_cache_cpu_share;
 
-    std::vector<bool> embeddings_layer_inp; // [n_layer()] extract input embeddings for layer
+    std::vector<llama_layer_input> embeddings_layer_inp; // [n_layer()] extract input embeddings for layer
     bool embeddings_layer_inp_dev; // write enabled layer inputs to a device buffer instead of host
     bool embeddings_nextn_dev;     // write the unmasked h_nextn rows to a device buffer instead of host, see llama_set_embeddings_nextn_dev()
 

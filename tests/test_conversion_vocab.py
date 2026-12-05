@@ -27,6 +27,8 @@ class TestQwen4VocabConversion(unittest.TestCase):
             "num_hidden_layers": 1,
             "mtp_num_hidden_layers": 1,
             "vocab_size": 4,
+            "bos_token_id": 1,
+            "eos_token_id": 2,
         }), encoding="utf-8")
         compat = self.target / "tokenizer-compat"
         compat.mkdir()
@@ -45,6 +47,8 @@ class TestQwen4VocabConversion(unittest.TestCase):
         kv = model.gguf_writer.kv_data[0]
         self.assertEqual(kv["tokenizer.ggml.pre"].value, "qwen4")
         self.assertEqual(kv["tokenizer.ggml.tokens"].value, ["a", "b", "ab", token])
+        self.assertEqual(kv["tokenizer.ggml.bos_token_id"].value, 1)
+        self.assertEqual(kv["tokenizer.ggml.eos_token_id"].value, 2)
         self.assertEqual(model.dir_model, model_dir)
 
     def test_target_prefers_root_tokenizer(self):
