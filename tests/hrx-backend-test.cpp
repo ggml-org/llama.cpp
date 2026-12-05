@@ -10816,6 +10816,16 @@ static void run_zero_output_device_support_checks() {
     REQUIRE(!ggml_backend_supports_op(backend, set));
     REQUIRE(ggml_backend_supports_op(backend, cpy));
 
+    // engine #3824: GET_ROWS with no ids from a row-strided view (qwen4exp's hc_inject crop on a prompt ubatch with no
+    // outputs) is an empty producer like the ops above; the GET_ROWS form check must not refuse it before elision
+    ggml_tensor * wide       = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 20, 7);
+    ggml_tensor * slice      = ggml_view_2d(ctx, wide, 4, 7, wide->nb[1], 16 * sizeof(float));
+    ggml_tensor * no_ids     = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 0);
+    ggml_tensor * empty_rows = ggml_get_rows(ctx, slice, no_ids);
+    REQUIRE(empty_rows != nullptr);
+    REQUIRE(ggml_nelements(empty_rows) == 0);
+    REQUIRE(ggml_backend_supports_op(backend, empty_rows));
+
     ggml_free(ctx);
     ggml_backend_free(backend);
 }
