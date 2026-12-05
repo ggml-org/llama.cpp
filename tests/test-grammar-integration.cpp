@@ -646,6 +646,45 @@ static void test_token_sets() {
             token(10) + token(11) + token(11),
         }
     );
+
+    // left-factoring must not split a token set at TOKEN_ALT or TOKEN_RNG_UPPER
+    test_grammar(
+        "left-factored token sets with alternatives",
+        R"""(
+            root ::= <[1,2]> "a" | <[1,3]> "b" | <[1,4]> "c" | <[1,5]> "d")""",
+        // Passing strings
+        {
+            token(1) + "a",
+            token(2) + "a",
+            token(3) + "b",
+            token(4) + "c",
+            token(5) + "d",
+        },
+        // Failing strings
+        {
+            token(2) + "b",
+            token(6) + "a",
+        }
+    );
+
+    test_grammar(
+        "left-factored token sets with ranges",
+        R"""(
+            root ::= <[1-2]> "a" | <[1-3]> "b" | <[1-4]> "c" | <[1-5]> "d")""",
+        // Passing strings
+        {
+            token(1) + "a",
+            token(2) + "a",
+            token(3) + "b",
+            token(4) + "c",
+            token(5) + "d",
+        },
+        // Failing strings
+        {
+            token(3) + "a",
+            token(6) + "d",
+        }
+    );
 }
 
 static void test_opaque_tokens() {
