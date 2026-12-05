@@ -2167,11 +2167,24 @@ class TextModel(ModelBase):
 
     # used for GPT-2 BPE and WordPiece vocabs
     def get_vocab_base(self) -> tuple[list[str], list[int], str]:
+        return self.get_vocab_base_from_dir(self.dir_model)
+
+    def get_vocab_base_from_dir(self, tokenizer_dir: Path) -> tuple[list[str], list[int], str]:
         tokens: list[str] = []
         toktypes: list[int] = []
 
-        from transformers import AutoTokenizer
-        tokenizer = AutoTokenizer.from_pretrained(self.dir_model)
+        import transformers
+
+        tokenizer_class = transformers.AutoTokenizer
+        tokenizer_config = tokenizer_dir / "tokenizer_config.json"
+        if not hasattr(transformers, "TokenizersBackend") and tokenizer_config.is_file() and (tokenizer_dir / "tokenizer.json").is_file():
+            with tokenizer_config.open(encoding="utf-8") as f:
+                config = json.load(f)
+            if config.get("tokenizer_class") == "TokenizersBackend" and not config.get("auto_map"):
+                # Transformers 4 uses PreTrainedTokenizerFast for this backend.
+                tokenizer_class = transformers.PreTrainedTokenizerFast
+
+        tokenizer = tokenizer_class.from_pretrained(tokenizer_dir)
         assert tokenizer is not None
         vocab_size = self.hparams.get("vocab_size", len(tokenizer.vocab))
         assert max(tokenizer.vocab.values()) < vocab_size
@@ -2585,12 +2598,14 @@ class TextModel(ModelBase):
 
     def _set_vocab_gpt2(self) -> None:
         tokens, toktypes, tokpre = self.get_vocab_base()
+        special_vocab = gguf.SpecialVocab(self.dir_model, load_merges=True)
+        self.write_vocab_gpt2(tokens, toktypes, tokpre, special_vocab)
+
+    def write_vocab_gpt2(self, tokens: list[str], toktypes: list[int], tokpre: str, special_vocab: gguf.SpecialVocab) -> None:
         self.gguf_writer.add_tokenizer_model("gpt2")
         self.gguf_writer.add_tokenizer_pre(tokpre)
         self.gguf_writer.add_token_list(tokens)
         self.gguf_writer.add_token_types(toktypes)
-
-        special_vocab = gguf.SpecialVocab(self.dir_model, load_merges=True)
         special_vocab.add_to_gguf(self.gguf_writer)
 
     def _set_vocab_whitespace(self) -> None:

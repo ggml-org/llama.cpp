@@ -189,6 +189,7 @@ static void usage(char ** argv) {
     LOG("  -v <N>                   Set log verbosity level\n");
     LOG("  -b, --backend <backend>  Run only on the given backend device\n");
     LOG("  --rpc <endpoints>        Add RPC servers (comma-separated host:port), must precede -b\n");
+    LOG("  --qwen4-capture           Check Qwen4 layer features with fixed weights (CPU only)\n");
     LOG("  --kv-shift               Check K-shift against a decode at the shifted positions (CPU only)\n");
     LOG("  -h, --help               Show this help message\n\n");
     LOG("Examples:\n");
@@ -2039,6 +2040,75 @@ static bool add_rpc_devices(const std::string & endpoints) {
     return true;
 }
 
+// Zero block weights keep the residual equal to the token embedding. The attention gate is sigmoid(0).
+static void fill_qwen4_capture_tensor(ggml_tensor * t, void *) {
+    float value = 0.0f;
+    if (strcmp(t->name, "token_embd.weight") == 0) {
+        value = 1.0f;
+    } else if (strstr(t->name, ".hc_attn_norm.weight") != nullptr) {
+        int layer;
+        GGML_ASSERT(sscanf(t->name, "blk.%d", &layer) == 1);
+        value = float(layer + 1);
+    }
+
+    if (value == 0.0f) {
+        ggml_backend_tensor_memset(t, 0, 0, ggml_nbytes(t));
+    } else if (t->type == GGML_TYPE_F32) {
+        std::vector<float> data(ggml_nelements(t), value);
+        ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
+    } else {
+        GGML_ASSERT(t->type == GGML_TYPE_F16);
+        std::vector<ggml_fp16_t> data(ggml_nelements(t), ggml_fp32_to_fp16(value));
+        ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
+    }
+}
+
+static int test_qwen4_capture() {
+    auto meta = get_gguf_ctx(LLM_ARCH_QWEN4EXP, false, 40);
+    auto mp = llama_model_default_params();
+    ggml_backend_dev_t cpu_only[] = { nullptr };
+    mp.devices = cpu_only;
+    mp.n_gpu_layers = 0;
+    llama_model_ptr model(llama_model_init_from_user(meta.get(), fill_qwen4_capture_tensor, nullptr, mp));
+    GGML_ASSERT(model);
+    auto cp = llama_context_default_params();
+    cp.n_ctx = cp.n_batch = cp.n_ubatch = 8;
+    cp.n_threads = cp.n_threads_batch = 1;
+    llama_context_ptr ctx(llama_init_from_model(model.get(), cp));
+    GGML_ASSERT(ctx);
+
+    const int layers[] = {20, 24, 28, 32, 36};
+    const int n_embd = llama_model_n_embd(model.get());
+    llama_set_embeddings_layer_inp(ctx.get(), 21, true);
+    for (int pass = 0; pass < 3; ++pass) {
+        for (int layer : layers) {
+            if (pass == 2) {
+                llama_set_embeddings_layer_inp(ctx.get(), layer, true);
+            } else {
+                llama_set_embeddings_layer_inp_for_draft(ctx.get(), layer,
+                        pass == 1 ? LLAMA_DFLASH_VARIANT_DFLASH2 : LLAMA_DFLASH_VARIANT_DFLASH);
+            }
+        }
+        common_batch batch(ctx.get());
+        batch.add(1, pass, 0, true);
+        GGML_ASSERT(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0);
+        const float * regular = llama_get_embeddings_layer_inp(ctx.get(), 21);
+        GGML_ASSERT(regular && std::abs(regular[0] - 1.0f) < 1e-4f);
+        for (int layer : layers) {
+            const float * row = llama_get_embeddings_layer_inp(ctx.get(), layer);
+            GGML_ASSERT(row);
+            const float expected = pass == 1 ? 0.5f * (layer + 1) / std::sqrt(1.0f + 1e-5f) : 1.0f;
+            for (int i = 0; i < n_embd; ++i) {
+                if (!(std::abs(row[i] - expected) < 1e-4f)) {
+                    LOG_ERR("Qwen4 capture pass %d, layer %d, column %d: expected %f, got %f\n", pass, layer, i, expected, row[i]);
+                    return 1;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
 int main(int argc, char ** argv) {
     // init the logger at max verbosity. filter with a custom callback respecting the user-configure verbosity
     common_log_set_verbosity_thold(LOG_LEVEL_DEBUG);
@@ -2060,6 +2130,9 @@ int main(int argc, char ** argv) {
         if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
             usage(argv);
             return 0;
+        } else if (strcmp(argv[i], "--qwen4-capture") == 0) {
+            common_log_set_verbosity_thold(LOG_LEVEL_ERROR);
+            return test_qwen4_capture();
         } else if (strcmp(argv[i], "-a") == 0 || strcmp(argv[i], "--arch") == 0) {
             if (i + 1 < argc) {
                 const std::string arch_name = argv[++i];

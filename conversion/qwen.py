@@ -895,7 +895,8 @@ class DFlashModel(Qwen3Model):
         self._target_is_inkling2 = False
         if self.target_model_dir is not None:
             target_hparams = ModelBase.load_hparams(self.target_model_dir, False)
-            self._target_is_inkling2 = get_model_architecture(target_hparams, ModelType.TEXT).startswith("Inkling2")
+            target_arch = get_model_architecture(target_hparams, ModelType.TEXT)
+            self._target_is_inkling2 = target_arch.startswith("Inkling2")
             if self._target_is_inkling2:
                 # the target GGUF keeps only the tokenizer rows of the padded vocab
                 target_hparams = {**target_hparams, **target_hparams.get("text_config", {})}
@@ -913,9 +914,6 @@ class DFlashModel(Qwen3Model):
                 "Please provide the path to the target model directory containing the tokenizer."
             )
         logger.info(f"DFlash: Using tokenizer from target model: {self.target_model_dir}")
-        original_dir = self.dir_model
-        self.dir_model = self.target_model_dir
-
         # Reuse the target model's own vocab handler (e.g. Gemma-4 needs its
         # own tokenizer logic, not the Qwen default).
         from . import get_model_class
@@ -924,14 +922,21 @@ class DFlashModel(Qwen3Model):
         target_arch = get_model_architecture(target_hparams, ModelType.TEXT)
         target_cls = get_model_class(target_arch)
 
-        if target_cls is not type(self):
-            if target_arch == "NemotronHForCausalLM":
-                setattr(self, "is_moe", "num_experts_per_tok" in target_hparams)
-            target_cls.set_vocab(self)  # ty: ignore[missing-attribute]
+        if target_cls.model_arch == gguf.MODEL_ARCH.QWEN4EXP:
+            from .qwen4exp import write_qwen4_vocab
+            write_qwen4_vocab(self, self.target_model_dir)
         else:
-            super().set_vocab()
-
-        self.dir_model = original_dir
+            original_dir = self.dir_model
+            self.dir_model = self.target_model_dir
+            try:
+                if target_cls is type(self):
+                    super().set_vocab()
+                else:
+                    if target_arch == "NemotronHForCausalLM":
+                        setattr(self, "is_moe", "num_experts_per_tok" in target_hparams)
+                    target_cls.set_vocab(self)  # ty: ignore[missing-attribute]
+            finally:
+                self.dir_model = original_dir
 
         mask_token_id = self.hparams.get("dflash_config", {}).get("mask_token_id")
         if mask_token_id is not None:

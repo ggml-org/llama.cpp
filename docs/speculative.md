@@ -106,6 +106,26 @@ See:
 
 - #27816, #30663
 
+#### Qwen4-35B-A3B
+
+Convert the original [RadixArk DFlash2 checkpoint](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) using only the Qwen4 configuration and tokenizer from the target repository. Use a matching [Qwen4-35B-A3B GGUF](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF) for inference.
+
+```bash
+hf download RadixArk/Qwen4-35B-A3B-Dflash2 config.json model.safetensors \
+    --local-dir qwen4-dflash2-hf
+hf download Qwen/Qwen4-35B-A3B config.json generation_config.json tokenizer_config.json \
+    tokenizer-compat/chat_template.jinja tokenizer-compat/merges.txt tokenizer-compat/tokenizer.json \
+    tokenizer-compat/tokenizer_config.json tokenizer-compat/vocab.json \
+    --local-dir qwen4-target-meta
+python convert_hf_to_gguf.py qwen4-dflash2-hf \
+    --target-model-dir qwen4-target-meta --outtype bf16 --outfile Qwen4-35B-A3B-DFlash2-BF16.gguf
+
+llama-server -m Qwen4-35B-A3B-Q6_K.gguf -md Qwen4-35B-A3B-DFlash2-BF16.gguf \
+    --spec-type draft-dflash2 --spec-draft-n-max 5 -fa on --jinja
+```
+
+The converter also supports `--outtype q8_0` for this draft. The RadixArk checkpoint lists layers 19, 23, 27, 31 and 35. DFlash2 reads the mixed attention inputs of the following blocks (20, 24, 28, 32 and 36). Regular Qwen4 layer-input capture returns the mean of the residual streams.
+
 ### DSpark (`draft-dspark`)
 
 [DSpark](https://arxiv.org/pdf/2607.05147) extends DFlash with a semi-autoregressive _Markov head_: the draft still emits a whole

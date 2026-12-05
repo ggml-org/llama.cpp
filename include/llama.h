@@ -1201,6 +1201,9 @@ extern "C" {
     // Set whether the context outputs the input embeddings of a specific layer
     LLAMA_API void llama_set_embeddings_layer_inp(struct llama_context * ctx, uint32_t lid, bool value);
 
+    // Enable the input feature at lid for the given DFlash variant. The regular setter restores the default layer input.
+    LLAMA_API void llama_set_embeddings_layer_inp_for_draft(struct llama_context * ctx, uint32_t lid, enum llama_dflash_variant variant);
+
     // Get the input embeddings of a specific layer, mirroring llama_get_embeddings()
     LLAMA_API float * llama_get_embeddings_layer_inp(struct llama_context * ctx, uint32_t lid);
 
