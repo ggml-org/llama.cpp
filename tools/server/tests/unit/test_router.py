@@ -903,6 +903,30 @@ def test_router_download_unresolved_tag():
     assert model not in _get_model_ids(is_reload=False)
 
 
+def test_router_download_gated_repo():
+    """A gated repo without access returns a gated-repository error."""
+    global server
+    server.start()
+
+    model = "google/gemma-3-1b-it-qat-q4_0-gguf"
+    res = server.make_request("POST", "/models", data={"model": model})
+    assert res.status_code == 400
+    assert "gated repository" in res.body["error"]["message"]
+    assert model not in _get_model_ids(is_reload=False)
+
+
+def test_router_download_missing_repo():
+    """A missing repo returns a not-found error."""
+    global server
+    server.start()
+
+    model = "ggml-org/does-not-exist-repo-xyz-12345"
+    res = server.make_request("POST", "/models", data={"model": model})
+    assert res.status_code == 400
+    assert "not found" in res.body["error"]["message"]
+    assert model not in _get_model_ids(is_reload=False)
+
+
 def test_router_download_drops_stale_partials():
     """Posting a recorded download again deletes the partials its new plan no longer writes."""
     global server

@@ -823,13 +823,15 @@ common_download_hf_plan common_download_get_hf_plan(const common_params_model & 
 
     auto [repo, tag] = common_download_split_repo_tag(model.hf_repo);
 
+    hf_cache::hf_repo_status repo_status = hf_cache::hf_repo_status::NOT_FOUND;
     if (!opts.offline) {
-        all = hf_cache::get_repo_files(repo, opts.bearer_token);
+        all = hf_cache::get_repo_files(repo, opts.bearer_token, &repo_status);
     }
     if (all.empty()) {
         all = hf_cache::get_cached_files(repo);
     }
     if (all.empty()) {
+        plan.repo_status = repo_status;
         return plan;
     }
 

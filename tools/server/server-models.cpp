@@ -2388,7 +2388,17 @@ void server_models_routes::init_routes() {
 
         // a tag that resolves no file has nothing to download
         if (plan.preset.path.empty() && plan.primary.path.empty() && common_download_plan_sidecars(plan).empty()) {
-            throw std::invalid_argument("model '" + name + "' resolves no file to download");
+            switch (plan.repo_status) {
+                case hf_cache::hf_repo_status::GATED:
+                    throw std::invalid_argument("model '" + name + "' is in a gated repository and requires access");
+                case hf_cache::hf_repo_status::INVALID_ID:
+                case hf_cache::hf_repo_status::NOT_FOUND:
+                    throw std::invalid_argument("repository for model '" + name + "' not found");
+                case hf_cache::hf_repo_status::NETWORK_ERR:
+                    throw std::runtime_error("failed to fetch repository metadata for model '" + name + "'");
+                case hf_cache::hf_repo_status::OK:
+                    throw std::invalid_argument("model '" + name + "' resolves no file to download");
+            }
         }
 
         // then, proceed with the actual download; load() decides over an existing entry
