@@ -426,6 +426,51 @@ static int test_quantize_imatrix_degenerate(bool verbose) {
     return num_failed;
 }
 
+static int test_quantize_imatrix_zero_weight_group(bool verbose) {
+    const int64_t n = 256;
+    int num_failed = 0;
+
+    for (ggml_type type : {GGML_TYPE_Q2_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K}) {
+        const int64_t group = type == GGML_TYPE_Q2_K ? 16 : 32;
+        const double max_error = type == GGML_TYPE_Q2_K ? 0.30 : type == GGML_TYPE_Q4_K ? 0.10 : 0.01;
+        ggml_quantize_init(type);
+
+        for (float ignored_value : {-100.0f, 0.0f, 100.0f, 10000.0f}) {
+            std::vector<float> x(n);
+            std::vector<float> imatrix(n, 1.0f);
+            std::vector<float> out(n);
+            for (int64_t i = 0; i < n; ++i) {
+                x[i] = 0.02f * (i % group - group/2);
+                if (i < group) {
+                    x[i] = ignored_value;
+                    imatrix[i] = 0.0f;
+                }
+            }
+
+            std::vector<uint8_t> q(ggml_row_size(type, n));
+            ggml_quantize_chunk(type, x.data(), q.data(), 0, 1, n, imatrix.data());
+            ggml_get_type_traits(type)->to_float(q.data(), out.data(), n);
+
+            double error = 0.0;
+            double norm = 0.0;
+            for (int64_t i = group; i < n; ++i) {
+                const double diff = (double) out[i] - x[i];
+                error += diff * diff;
+                norm += (double) x[i] * x[i];
+            }
+            const double relative_rmse = std::sqrt(error / norm);
+            const bool failed = !(relative_rmse < max_error);
+            num_failed += failed;
+            if (failed || verbose) {
+                printf("%5s imatrix zero-weight group %g: %s (relative RMSE=%f)\n",
+                        ggml_type_name(type), ignored_value, RESULT_STR[failed], relative_rmse);
+            }
+        }
+    }
+
+    return num_failed;
+}
+
 int main(int argc, char * argv[]) {
     bool verbose = false;
 
@@ -449,6 +494,7 @@ int main(int argc, char * argv[]) {
     num_failed += test_f8_e4m3(verbose);
     num_failed += test_vec_dot_q(verbose);
     num_failed += test_quantize_imatrix_degenerate(verbose);
+    num_failed += test_quantize_imatrix_zero_weight_group(verbose);
 
     if (num_failed || verbose) {
         printf("%d tests failed\n", num_failed);
