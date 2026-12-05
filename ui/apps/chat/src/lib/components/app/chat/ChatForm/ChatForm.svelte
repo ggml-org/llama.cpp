@@ -493,7 +493,7 @@
 
 	/** Expands for the message as it stands, e.g. one put back after a send failed. */
 	export function expandForMessage() {
-		expansion.handleInput();
+		expansion.expandForMessage();
 	}
 
 	export function focus() {
@@ -947,7 +947,8 @@
 			data-single-row={isSingleRow || undefined}
 			data-slot="input-area"
 		>
-			<!-- a single row has no room for it: a message expands once it has a second line -->
+			<!-- a single row has no room for it: expansion is by hand, and a message that
+			     fits one row stays in one row -->
 			{#if expandable && !isSingleRow}
 				<ActionIcon
 					class={expandToggleClass}
@@ -993,7 +994,6 @@
 					expanded={isExpanded}
 					onInput={() => {
 						voice.handleUserInput();
-						expansion.handleInput();
 						pickers.handleInput();
 						onValueChange?.(value);
 					}}
