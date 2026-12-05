@@ -1775,12 +1775,18 @@ static constexpr uint32_t GGML_VK_SSM_PREFILL_WG_SIZE = 128;
 static constexpr uint32_t GGML_VK_SSM_PREFILL_LPR = 16;
 static constexpr uint32_t GGML_VK_SSM_PREFILL_R = 2;
 
-#if defined(VK_NV_cooperative_matrix2) && defined(GGML_VULKAN_COOPMAT2_GLSLC_SUPPORT)
-static constexpr uint32_t GGML_VK_FP8_CM2_WG_SIZE = 256;
 static constexpr uint32_t GGML_VK_FP8_CM2_MIN_M = 32;
 static constexpr uint32_t GGML_VK_FP8_CM2_MIN_N = 32;
 static constexpr uint32_t GGML_VK_FP8_CM2_MAX_BK = 128;
+static constexpr uint32_t GGML_VK_FP8_CM2_LARGE_TILE = 128;
 
+static bool ggml_vk_fp8_cm2_staging_fits(const vk_device & device, uint32_t bm, uint32_t bn, uint32_t bk) {
+    const uint32_t staging_bytes = (bm + bn) * (bk + 16);
+    return staging_bytes + device->coopmat2_reserved_shmem <= device->properties.limits.maxComputeSharedMemorySize;
+}
+
+#if defined(VK_NV_cooperative_matrix2) && defined(GGML_VULKAN_COOPMAT2_GLSLC_SUPPORT)
+static constexpr uint32_t GGML_VK_FP8_CM2_WG_SIZE = 256;
 static constexpr uint32_t GGML_VK_SSM_CM2_WG_SIZE = 128;
 static constexpr uint32_t GGML_VK_SSM_CM2_PAD = 8;
 
@@ -3933,19 +3939,21 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 #if defined(VK_NV_cooperative_matrix2) && defined(GGML_VULKAN_COOPMAT2_GLSLC_SUPPORT) && defined(GGML_VULKAN_FLOAT_E4M3_GLSLC_SUPPORT)
     if (device->coopmat2_fp8_support) {
         const uint32_t bk = std::max(32u, device->coopmat2_fp8_k);
+        const uint32_t bm_small = GGML_VK_FP8_CM2_MIN_M;
+        const uint32_t bn_small = GGML_VK_FP8_CM2_MIN_N;
+        const uint32_t tile_large = GGML_VK_FP8_CM2_LARGE_TILE;
         const std::vector<vk_tile_config> tc_fp8 = {
-            {{GGML_VK_FP8_CM2_WG_SIZE,  32,  32, GGML_VK_FP8_CM2_MAX_BK}, { 32,  32, 1}, 16},
-            {{GGML_VK_FP8_CM2_WG_SIZE,  64,  64, bk}, { 64,  64, 1}, 16},
-            {{GGML_VK_FP8_CM2_WG_SIZE, 128, 128, bk}, {128, 128, 1}, 16},
+            {{GGML_VK_FP8_CM2_WG_SIZE, bm_small, bn_small, GGML_VK_FP8_CM2_MAX_BK}, {bm_small, bn_small, 1}, 16},
+            {{GGML_VK_FP8_CM2_WG_SIZE, 64, 64, bk}, {64, 64, 1}, 16},
+            {{GGML_VK_FP8_CM2_WG_SIZE, tile_large, tile_large, bk}, {tile_large, tile_large, 1}, 16},
         };
         const spec_fn_t fp8_spec = [](const std::vector<uint32_t> & tile, bool aligned) {
             return std::vector<uint32_t>{tile[0], tile[1], tile[2], tile[3], aligned ? 1u : 0u};
         };
         const spec_fn_t fp8_dense_spec = [&](const std::vector<uint32_t> & tile, bool aligned) {
             auto spec = fp8_spec(tile, aligned);
-            const uint32_t staging_bytes = (tile[1] + tile[2]) * (tile[3] + 16);
-            const bool stage = aligned && tile[1] == 128 && tile[2] == 128 && tile[3] == 32 &&
-                staging_bytes + device->coopmat2_reserved_shmem <= device->properties.limits.maxComputeSharedMemorySize;
+            const bool stage_tile = tile[1] == tile[2] && tile[1] * tile[3] == tile[0] * 16;
+            const bool stage = aligned && stage_tile && ggml_vk_fp8_cm2_staging_fits(device, tile[1], tile[2], tile[3]);
             spec.push_back(stage);
             return spec;
         };
@@ -7078,7 +7086,8 @@ void deferred_memset(void * dst, uint32_t val, size_t size, std::vector<vk_stagi
     }
 }
 
-static uint32_t ggml_vk_guess_split_k(ggml_backend_vk_context * ctx, uint32_t m, uint32_t n, uint32_t k, bool disable_split_k, const vk_pipeline& pipeline, bool narrow_n) {
+static uint32_t ggml_vk_guess_split_k(ggml_backend_vk_context * ctx, uint32_t m, uint32_t n, uint32_t k, bool disable_split_k,
+                                     const vk_pipeline & pipeline, bool narrow_n, uint32_t narrow_max_split_k) {
     VK_LOG_DEBUG("ggml_vk_guess_split_k(" << m << ", " << n << ", " << k << ", " << disable_split_k << ")");
 
     if (disable_split_k) {
@@ -7086,12 +7095,12 @@ static uint32_t ggml_vk_guess_split_k(ggml_backend_vk_context * ctx, uint32_t m,
     }
 
     const bool rdna = ctx->device->architecture == AMD_RDNA3 || ctx->device->architecture == AMD_RDNA4;
-    uint32_t split_k = narrow_n && ctx->device->shader_core_count == 0 ? 8u : 1u;
+    uint32_t split_k = narrow_n && ctx->device->shader_core_count == 0 ? narrow_max_split_k : 1u;
     if ((narrow_n || rdna) && ctx->device->shader_core_count != 0 && k >= 2048 && n <= 32) {
         // Small n gives too few workgroups to hide latency, aim for 8 per CU.
         const uint32_t tiles = CEIL_DIV(m, pipeline->wg_denoms[0]) * CEIL_DIV(n, pipeline->wg_denoms[1]);
         if (tiles < 4 * ctx->device->shader_core_count) {
-            split_k = std::min(8u, CEIL_DIV(8 * ctx->device->shader_core_count, tiles));
+            split_k = std::min(narrow_max_split_k, CEIL_DIV(8 * ctx->device->shader_core_count, tiles));
         }
     }
 
@@ -7893,15 +7902,36 @@ static bool ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     const bool aligned = quantize_y_fp8 ? ggml_vk_fp8_a_aligned(ctx->device, src0, fp8_a_index_size) : can_align && ne10 == kpad;
     const bool aligned_k_tail = can_align && f16_cm1 && ne10 % matmul_fp16_vector_width == 0;
     const bool needs_64b_indexing = ggml_nbytes(src0) > ctx->device->properties.limits.maxStorageBufferRange;
-    if (use_stream_k && !aligned) {
+    // Keep using the smaller staged tile if a column of large tiles would leave SMs idle.
+    const uint32_t fp8_small_tile_n_max =
+        CEIL_DIV(ne01, GGML_VK_FP8_CM2_LARGE_TILE) < ctx->device->shader_core_count ?
+        2 * GGML_VK_FP8_CM2_LARGE_TILE : GGML_VK_FP8_CM2_LARGE_TILE;
+    const bool narrow_fp8 = quantize_y_fp8 && aligned && ctx->device->coopmat2_fp8_support &&
+        !ctx->device->disable_narrow_mul_mat && ne11 <= fp8_small_tile_n_max && ne12 == 1 && ne13 == 1 &&
+        ggml_vk_fp8_cm2_staging_fits(ctx->device, GGML_VK_FP8_CM2_MIN_M, GGML_VK_FP8_CM2_MIN_N, GGML_VK_FP8_CM2_MAX_BK);
+    if (use_stream_k && (!aligned || (narrow_fp8 && !ctx->device->force_stream_k))) {
         mmp_map = regular_mmp_map;
         use_stream_k = false;
     }
 
-    vk_pipeline pipeline = ggml_vk_guess_matmul_pipeline_map(ctx, *mmp_map, ne01, ne11, aligned, false, aligned_k_tail);
+    const auto select_pipeline = [&](const std::vector<vk_matmul_pipeline_pair> & map) {
+        return narrow_fp8 ? map.front().aligned : ggml_vk_guess_matmul_pipeline_map(ctx, map, ne01, ne11, aligned, false, aligned_k_tail);
+    };
+    vk_pipeline pipeline = select_pipeline(*mmp_map);
 
-    const bool narrow_n = mmp_map->back().narrow_n_max != 0 && ne11 <= mmp_map->back().narrow_n_max;
-    uint32_t split_k = ggml_vk_guess_split_k(ctx, ne01, ne11, ne10, disable_split_k, pipeline, narrow_n);
+    const bool narrow_n = narrow_fp8 || (mmp_map->back().narrow_n_max != 0 && ne11 <= mmp_map->back().narrow_n_max);
+    uint32_t narrow_max_split_k = 8;
+    if (narrow_fp8) {
+        narrow_max_split_k = 1;
+        const uint32_t sm_count = ctx->device->shader_core_count;
+        const uint32_t tile_n = pipeline->wg_denoms[1];
+        if (ne11 <= tile_n && ne10 >= 4096 && sm_count != 0) {
+            // Limit split-K scratch when M spans multiple waves.
+            const uint64_t tiles_m = CEIL_DIV(ne01, pipeline->wg_denoms[0]);
+            narrow_max_split_k = tiles_m <= sm_count ? 4 : std::min<int64_t>(4, 2 * tile_n / ne11);
+        }
+    }
+    uint32_t split_k = ggml_vk_guess_split_k(ctx, ne01, ne11, ne10, disable_split_k, pipeline, narrow_n, narrow_max_split_k);
     if (quantize_y_fp8 && (split_k * ggml_nbytes(dst) > limits.maxStorageBufferRange ||
         split_k * CEIL_DIV(ne01, pipeline->wg_denoms[0]) > limits.maxComputeWorkGroupCount[0] ||
         CEIL_DIV(ne11, pipeline->wg_denoms[1]) > limits.maxComputeWorkGroupCount[1] ||
@@ -7910,7 +7940,7 @@ static bool ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     }
     const uint32_t stream_k_groups = use_stream_k ? ggml_vk_guess_stream_k_groups(ctx, pipeline, ne01, ne11, ne10, stride_d, ne12 * ne13, split_k, disable_split_k) : 0;
     if (use_stream_k && stream_k_groups == 0) {
-        pipeline = ggml_vk_guess_matmul_pipeline_map(ctx, *regular_mmp_map, ne01, ne11, aligned, false);
+        pipeline = select_pipeline(*regular_mmp_map);
     }
 
     if (needs_64b_indexing) {

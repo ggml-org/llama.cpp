@@ -152,7 +152,7 @@ coopmat<float, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator> mul_tile(
     coopmat<float, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator> sum =
         coopmat<float, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator>(0.0);
 #ifndef MUL_MAT_ID
-    // At 128x128x32 each invocation loads one 16-byte vector from each operand.
+    // Each invocation loads one 16-byte vector from each operand.
     if (STAGE_AB) {
         const uint row = gl_LocalInvocationIndex / (BK / 16);
         const uint col = gl_LocalInvocationIndex % (BK / 16);
