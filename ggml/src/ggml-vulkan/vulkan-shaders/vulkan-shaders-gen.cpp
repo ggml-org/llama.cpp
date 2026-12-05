@@ -1020,6 +1020,7 @@ void process_shaders() {
     string_to_spv("repeat_i16", "repeat.comp", {{"A_TYPE", "int16_t"}, {"D_TYPE", "int16_t"}});
 
     string_to_spv("mul_mat_scale_f32", "mul_mat_scale.comp", {});
+    string_to_spv("mul_mat_scale_f32_fp8", "mul_mat_scale.comp", {{"FP8_ACTIVATIONS", "1"}});
 
     string_to_spv("pad_f32", "pad.comp", {{"A_TYPE", "float"}, {"D_TYPE", "float"}});
     string_to_spv("pad_reflect_1d_f32", "pad_reflect_1d.comp", {{"A_TYPE", "float"}, {"D_TYPE", "float"}});

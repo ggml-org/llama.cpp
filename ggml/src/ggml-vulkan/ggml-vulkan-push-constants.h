@@ -24,6 +24,9 @@ struct vk_mat_mat_push_constants {
     uint32_t broadcast3_mp;
     uint32_t div_Ls0;
     uint32_t div_Ls1;
+    uint32_t stride_a_k = 0;
+    uint32_t stride_a_3 = 0;
+    uint32_t stride_scale = 0;
 };
 
 struct vk_mat_mat_stream_k_fixup_push_constants {
@@ -55,6 +58,7 @@ struct vk_op_mul_mat_scale_push_constants {
     uint32_t ne_012mp; uint32_t ne_012L;
     uint32_t ne_01mp;  uint32_t ne_01L;
     uint32_t ne_0mp;   uint32_t ne_0L;
+    uint32_t activation_stride;
 };
 
 struct vk_mat_vec_push_constants {
@@ -106,17 +110,26 @@ struct vk_mat_mat_id_push_constants {
     uint32_t nei0; uint32_t nei1; uint32_t nbi1; uint32_t ne11;
     uint32_t n_experts;
     uint32_t row_ids_offset;
+    uint32_t stride_a_k = 0;
+    uint32_t stride_scale = 0;
+    uint32_t stride_scale_expert = 0;
 };
 
 struct vk_quantize_fp8_push_constants {
     uint32_t K;
     uint32_t base_row;
-    uint32_t use_input_scale;
+    uint32_t scale_count;
     uint32_t ne11;
     uint32_t ids_slots;
     uint32_t ids_stride_slot;
     uint32_t ids_stride_token;
     uint32_t ids_offset;
+    uint32_t ne12;
+    uint32_t stride_k;
+    uint32_t stride_row;
+    uint32_t stride_2;
+    uint32_t stride_3;
+    uint32_t stride_scale;
 };
 
 struct vk_mat_vec_id_push_constants {
