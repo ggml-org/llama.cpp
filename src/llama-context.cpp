@@ -166,59 +166,6 @@ static const llm_fused_op_probe llm_fused_op_top_k_mask_probe = {
     /*.name             =*/ "fused top-k mask",
     /*.n_tokens_per_seq =*/ 1,
 };
-// LLAMA_EXPERT_HIST=<file> (12 Nov 2026): count the routed experts picked per layer (diagnostic)
-static bool llama_expert_hist_cb(struct ggml_tensor * t, bool ask, void * /*user_data*/) {
-    static const char * path = getenv("LLAMA_EXPERT_HIST");
-    static std::vector<uint64_t> hist(64 * 1024, 0);
-    static uint64_t n_reads = 0;
-    if (strncmp(t->name, "ffn_moe_topk-", 13) != 0) {
-        return !ask;
-    }
-    if (ask) {
-        return true;
-    }
-    const int il = atoi(t->name + 13);
-    if (t->type != GGML_TYPE_I32 || il < 0 || il >= 64 || t->ne[0] > 64) {
-        return true;
-    }
-    struct ggml_tensor * base = t->view_src ? t->view_src : t;
-    const size_t off0 = t->view_src ? t->view_offs : 0;
-    static FILE * trace = [] { const char * e = getenv("LLAMA_EXPERT_TRACE"); return e && *e ? fopen(e, "wb") : (FILE *) nullptr; }();
-    if (trace != nullptr) {
-        const int16_t hdr[3] = { (int16_t) il, (int16_t) t->ne[0], (int16_t) t->ne[1] };
-        fwrite(hdr, sizeof(int16_t), 3, trace);
-    }
-    int32_t ids[64];
-    for (int64_t c = 0; c < t->ne[1]; c++) {
-        ggml_backend_tensor_get(base, ids, off0 + c * t->nb[1], t->ne[0] * sizeof(int32_t));
-        for (int64_t i = 0; i < t->ne[0]; i++) {
-            if (ids[i] >= 0 && ids[i] < 1024) {
-                hist[il * 1024 + ids[i]]++;
-            }
-            if (trace != nullptr) {
-                const int16_t id16 = (int16_t) ids[i];
-                fwrite(&id16, sizeof(int16_t), 1, trace);
-            }
-        }
-    }
-    if (trace != nullptr && il >= 44) {
-        fflush(trace);
-    }
-    if (++n_reads % 4600 == 0 && path != nullptr) {
-        FILE * f = fopen(path, "w");
-        if (f != nullptr) {
-            for (int l = 0; l < 64; l++) {
-                for (int e = 0; e < 1024; e++) {
-                    if (hist[l * 1024 + e] > 0) {
-                        fprintf(f, "%d %d %llu\n", l, e, (unsigned long long) hist[l * 1024 + e]);
-                    }
-                }
-            }
-            fclose(f);
-        }
-    }
-    return true;
-}
 
 llama_context::llama_context(
         const llama_model & model,
@@ -295,9 +242,6 @@ llama_context::llama_context(
 
     cparams.cb_eval           = params.cb_eval;
     cparams.cb_eval_user_data = params.cb_eval_user_data;
-    if (cparams.cb_eval == nullptr && getenv("LLAMA_EXPERT_HIST") != nullptr && params.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT) {
-        cparams.cb_eval = llama_expert_hist_cb;
-    }
 
     cparams.ctx_other = nullptr;
 
