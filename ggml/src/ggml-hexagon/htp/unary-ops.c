@@ -160,44 +160,44 @@ static inline uint32_t unary_block_size(uint32_t ir,
     return limit;
 }
 
-static inline void unary_push_src0_dma(dma_queue * dma_q,
-                                       void * dst_vtcm,
-                                       dma_addr_t data_src,
-                                       uint32_t ir,
-                                       uint32_t block_size,
-                                       bool src0_contig,
-                                       bool src0_slice_dma,
-                                       uint32_t ne01,
-                                       uint32_t ne02,
-                                       const struct fastdiv_values * div_ne01,
-                                       const struct fastdiv_values * div_ne02,
-                                       const struct fastdiv_values * div_ne012,
-                                       size_t nb01,
-                                       size_t nb02,
-                                       size_t nb03,
-                                       size_t src0_row_size_aligned,
-                                       size_t src0_data_row_size) {
-    if (src0_contig) {
+static inline void unary_push_src_dma(dma_queue * dma_q,
+                                      void * dst_vtcm,
+                                      dma_addr_t data_src,
+                                      uint32_t ir,
+                                      uint32_t block_size,
+                                      bool src_contig,
+                                      bool src_slice_dma,
+                                      uint32_t ne01,
+                                      uint32_t ne02,
+                                      const struct fastdiv_values * div_ne01,
+                                      const struct fastdiv_values * div_ne02,
+                                      const struct fastdiv_values * div_ne012,
+                                      size_t nb1,
+                                      size_t nb2,
+                                      size_t nb3,
+                                      size_t row_size_aligned,
+                                      size_t data_row_size) {
+    if (src_contig) {
         dma_queue_push(dma_q,
-            dma_make_data(dst_vtcm, data_src + (size_t) ir * nb01),
-            src0_row_size_aligned, nb01, src0_data_row_size, block_size);
+            dma_make_data(dst_vtcm, data_src + (size_t) ir * nb1),
+            row_size_aligned, nb1, data_row_size, block_size);
         return;
     }
-    if (src0_slice_dma) {
+    if (src_slice_dma) {
         const uint32_t slice_idx = fastdiv(ir, div_ne01);
         if (ir == slice_idx * ne01 && block_size >= ne01) {
-            const size_t   slice_bytes = (size_t) ne01 * src0_data_row_size;
+            const size_t   slice_bytes = (size_t) ne01 * data_row_size;
             const uint32_t n_slices    = fastdiv(block_size, div_ne01);
             dma_queue_push(dma_q,
-                dma_make_data(dst_vtcm, data_src + (size_t) slice_idx * nb02),
-                slice_bytes, nb02, slice_bytes, n_slices);
+                dma_make_data(dst_vtcm, data_src + (size_t) slice_idx * nb2),
+                slice_bytes, nb2, slice_bytes, n_slices);
             return;
         }
     }
-    const size_t src0_off = unary_row_offset(ir, ne01, ne02, div_ne01, div_ne02, div_ne012, nb01, nb02, nb03);
+    const size_t src_off = unary_row_offset(ir, ne01, ne02, div_ne01, div_ne02, div_ne012, nb1, nb2, nb3);
     dma_queue_push(dma_q,
-        dma_make_data(dst_vtcm, data_src + src0_off),
-        src0_row_size_aligned, nb01, src0_data_row_size, block_size);
+        dma_make_data(dst_vtcm, data_src + src_off),
+        row_size_aligned, nb1, data_row_size, block_size);
 }
 
 #define htp_unary_preamble                                       \
@@ -3712,8 +3712,11 @@ struct unary_row_pipe_state {
     uint32_t                         block;
     bool                             src0_contig;
     bool                             src1_contig;
+    bool                             src2_contig;
     bool                             block_contig;
     bool                             src0_slice_dma;
+    bool                             src2_slice_dma;
+    bool                             block_slice_dma;
     uint32_t                         ir;
     uint32_t                         ir_end;
 };
@@ -3723,7 +3726,7 @@ static bool unary_row_next_task(void * ctx, struct dma_pipe_task * task) {
     if (s->ir >= s->ir_end) {
         return false;
     }
-    const uint32_t block_size = unary_block_size(s->ir, s->ir_end, s->block, s->block_contig, s->src0_slice_dma,
+    const uint32_t block_size = unary_block_size(s->ir, s->ir_end, s->block, s->block_contig, s->block_slice_dma,
                                                  s->ne01, &s->uctx->kparams->div_ne01);
     task->row = s->ir;
     task->off = 0;
@@ -3736,10 +3739,10 @@ static bool unary_row_next_task(void * ctx, struct dma_pipe_task * task) {
 static void unary_row_push_in(dma_queue * dma_q, void * ctx, const struct dma_pipe_task * task, void * in_spad) {
     struct unary_row_pipe_state * s = (struct unary_row_pipe_state *) ctx;
     const struct htp_unary_context * uctx = s->uctx;
-    unary_push_src0_dma(dma_q, (uint8_t *) in_spad, s->data_src0,
-                        task->row, task->len, s->src0_contig, s->src0_slice_dma, s->ne01, s->ne02,
-                        &uctx->kparams->div_ne01, &uctx->kparams->div_ne02, &uctx->kparams->div_ne012,
-                        s->nb01, s->nb02, s->nb03, uctx->src0_row_size_aligned, uctx->src0_data_row_size);
+    unary_push_src_dma(dma_q, (uint8_t *) in_spad, s->data_src0,
+                       task->row, task->len, s->src0_contig, s->src0_slice_dma, s->ne01, s->ne02,
+                       &uctx->kparams->div_ne01, &uctx->kparams->div_ne02, &uctx->kparams->div_ne012,
+                       s->nb01, s->nb02, s->nb03, uctx->src0_row_size_aligned, uctx->src0_data_row_size);
 }
 
 static void unary_row_push_out(dma_queue * dma_q, void * ctx, const struct dma_pipe_task * task, void * out_spad) {
@@ -3795,15 +3798,14 @@ static void unary_rms_norm_mul_add_push_in(dma_queue * dma_q, void * ctx, const 
     const struct fastdiv_values * div_ne02  = &uctx->kparams->div_ne02;
     const struct fastdiv_values * div_ne012 = &uctx->kparams->div_ne012;
 
-    const size_t src0_off = s->src0_contig ? ((size_t) task->row * s->nb01) :
-        unary_row_offset(task->row, s->ne01, s->ne02, div_ne01, div_ne02, div_ne012, s->nb01, s->nb02, s->nb03);
-    const size_t src2_off = s->src0_contig ? ((size_t) task->row * s->nb21) :
-        unary_row_offset(task->row, s->ne01, s->ne02, div_ne01, div_ne02, div_ne012, s->nb21, s->nb22, s->nb23);
-
-    dma_queue_push(dma_q, dma_make_data(in0_spad, s->data_src0 + src0_off),
-                   uctx->src0_row_size_aligned, s->nb01, uctx->src0_data_row_size, task->len);
-    dma_queue_push(dma_q, dma_make_data(in2_spad, s->data_src2 + src2_off),
-                   uctx->src2_row_size_aligned, s->nb21, uctx->src2_data_row_size, task->len);
+    unary_push_src_dma(dma_q, (uint8_t *) in0_spad, s->data_src0,
+                       task->row, task->len, s->src0_contig, s->src0_slice_dma, s->ne01, s->ne02,
+                       div_ne01, div_ne02, div_ne012,
+                       s->nb01, s->nb02, s->nb03, uctx->src0_row_size_aligned, uctx->src0_data_row_size);
+    unary_push_src_dma(dma_q, (uint8_t *) in2_spad, s->data_src2,
+                       task->row, task->len, s->src2_contig, s->src2_slice_dma, s->ne01, s->ne02,
+                       div_ne01, div_ne02, div_ne012,
+                       s->nb21, s->nb22, s->nb23, uctx->src2_row_size_aligned, uctx->src2_data_row_size);
 }
 
 static void unary_rms_norm_mul_add_compute(void * ctx, const struct dma_pipe_task * task, void * out_spad, void * in0_spad, void * in2_spad) {
@@ -3842,11 +3844,12 @@ static void unary_thread_row_block(const htp_thread_t * th, unsigned int nth, un
         .nb01 = nb01, .nb02 = nb02, .nb03 = nb03,
         .nb1            = nb1,
         .block          = uctx->block,
-        .src0_contig    = (uctx->kparams->flags & HTP_UNARY_FLAG_SRC0_CONTIG) != 0,
-        .block_contig   = (uctx->kparams->flags & HTP_UNARY_FLAG_SRC0_CONTIG) != 0,
-        .src0_slice_dma = (uctx->kparams->flags & HTP_UNARY_FLAG_SRC0_SLICE_DMA) != 0,
-        .ir             = src0_start_row,
-        .ir_end         = src0_end_row,
+        .src0_contig     = (uctx->kparams->flags & HTP_UNARY_FLAG_SRC0_CONTIG) != 0,
+        .block_contig    = (uctx->kparams->flags & HTP_UNARY_FLAG_SRC0_CONTIG) != 0,
+        .src0_slice_dma  = (uctx->kparams->flags & HTP_UNARY_FLAG_SRC0_SLICE_DMA) != 0,
+        .block_slice_dma = (uctx->kparams->flags & HTP_UNARY_FLAG_SRC0_SLICE_DMA) != 0,
+        .ir              = src0_start_row,
+        .ir_end          = src0_end_row,
     };
 
     dma_pipe_io_run(th->dma_q, th->trace, &s, in_buf, out_buf,
@@ -3889,11 +3892,12 @@ static void unary_thread_rms_norm_mul_bc(const htp_thread_t * th, unsigned int n
         .nb01 = nb01, .nb02 = nb02, .nb03 = nb03,
         .nb1            = nb1,
         .block          = uctx->block,
-        .src0_contig    = (uctx->kparams->flags & HTP_UNARY_FLAG_SRC0_CONTIG) != 0,
-        .block_contig   = (uctx->kparams->flags & HTP_UNARY_FLAG_SRC0_CONTIG) != 0,
-        .src0_slice_dma = (uctx->kparams->flags & HTP_UNARY_FLAG_SRC0_SLICE_DMA) != 0,
-        .ir             = src0_start_row,
-        .ir_end         = src0_end_row,
+        .src0_contig     = (uctx->kparams->flags & HTP_UNARY_FLAG_SRC0_CONTIG) != 0,
+        .block_contig    = (uctx->kparams->flags & HTP_UNARY_FLAG_SRC0_CONTIG) != 0,
+        .src0_slice_dma  = (uctx->kparams->flags & HTP_UNARY_FLAG_SRC0_SLICE_DMA) != 0,
+        .block_slice_dma = (uctx->kparams->flags & HTP_UNARY_FLAG_SRC0_SLICE_DMA) != 0,
+        .ir              = src0_start_row,
+        .ir_end          = src0_end_row,
     };
 
     dma_pipe_io_run(dma_q, th->trace, &s, in_buf, out_buf,
@@ -3975,22 +3979,31 @@ static void unary_thread_rms_norm_mul_add(const htp_thread_t * th, unsigned int 
                    uctx->src1_row_size_aligned, src1->nb[1], uctx->src1_data_row_size, uctx->src1_nrows);
     dma_queue_flush(dma_q);
 
+    const bool src0_contig    = (uctx->kparams->flags & HTP_UNARY_FLAG_SRC0_CONTIG) != 0;
+    const bool src2_contig    = (uctx->kparams->flags & HTP_UNARY_FLAG_SRC2_CONTIG) != 0;
+    const bool src0_slice_dma = (uctx->kparams->flags & HTP_UNARY_FLAG_SRC0_SLICE_DMA) != 0;
+    const bool src2_slice_dma = (uctx->kparams->flags & HTP_UNARY_FLAG_SRC2_SLICE_DMA) != 0;
+    const bool block_contig   = src0_contig && src2_contig;
+
     struct unary_row_pipe_state s = {
-        .uctx           = uctx,
-        .data_src0      = uctx->data_src0,
-        .data_src2      = uctx->data_src2,
-        .data_dst       = uctx->data_dst,
-        .src1_vtcm_bc   = src1_vtcm_data,
+        .uctx            = uctx,
+        .data_src0       = uctx->data_src0,
+        .data_src2       = uctx->data_src2,
+        .data_dst        = uctx->data_dst,
+        .src1_vtcm_bc    = src1_vtcm_data,
         .ne0 = ne0, .ne01 = ne01, .ne02 = ne02,
         .nb01 = nb01, .nb02 = nb02, .nb03 = nb03,
         .nb21 = src2->nb[1], .nb22 = src2->nb[2], .nb23 = src2->nb[3],
-        .nb1            = nb1,
-        .block          = uctx->block,
-        .src0_contig    = (uctx->kparams->flags & HTP_UNARY_FLAG_SRC0_CONTIG) != 0,
-        .block_contig   = (uctx->kparams->flags & HTP_UNARY_FLAG_SRC0_CONTIG) != 0,
-        .src0_slice_dma = false,
-        .ir             = src0_start_row,
-        .ir_end         = src0_end_row,
+        .nb1             = nb1,
+        .block           = uctx->block,
+        .src0_contig     = src0_contig,
+        .src2_contig     = src2_contig,
+        .block_contig    = block_contig,
+        .src0_slice_dma  = src0_slice_dma,
+        .src2_slice_dma  = src2_slice_dma,
+        .block_slice_dma = !block_contig && (src0_contig || src0_slice_dma) && (src2_contig || src2_slice_dma),
+        .ir              = src0_start_row,
+        .ir_end          = src0_end_row,
     };
 
     dma_pipe_io2_run(dma_q, th->trace, &s, in0_buf, in2_buf, out_buf,
@@ -4057,6 +4070,7 @@ static void unary_thread_tiled_rms_norm(const htp_thread_t * th, unsigned int nt
     const uint32_t tiles_per_row = uctx->kparams->tiles_per_row;
     const bool     src0_contig   = (uctx->kparams->flags & HTP_UNARY_FLAG_SRC0_CONTIG) != 0;
     const bool     src1_contig   = (uctx->kparams->flags & HTP_UNARY_FLAG_SRC1_CONTIG) != 0;
+    const bool     src2_contig   = (uctx->kparams->flags & HTP_UNARY_FLAG_SRC2_CONTIG) != 0;
 
     float epsilon = 0.f;
     float scale   = 0.f;
@@ -4076,7 +4090,7 @@ static void unary_thread_tiled_rms_norm(const htp_thread_t * th, unsigned int nt
              (src1_contig ? ((size_t) row * nb11) :
               unary_row_offset(row, ne01, ne02, div_ne01, div_ne02, div_ne012, nb11, nb12, nb13)));
         const size_t src2_row_off = !has_src2_add ? 0 :
-            (src0_contig ? ((size_t) row * nb21) :
+            (src2_contig ? ((size_t) row * nb21) :
              unary_row_offset(row, ne01, ne02, div_ne01, div_ne02, div_ne012, nb21, nb22, nb23));
         const size_t dst_row_off  = (size_t) row * nb1;
 

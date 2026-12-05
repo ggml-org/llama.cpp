@@ -1939,29 +1939,37 @@ static bool htp_kparams_solve_unary_impl(
         kparams->flags |= HTP_UNARY_FLAG_BCAST_SRC1;
     }
 
+    const size_t   src1_elem_size     = has_src1_mul ? ggml_type_size(src1->type) : sizeof(float);
+    const size_t   src2_elem_size     = has_src2 ? ggml_type_size(src2->type) : sizeof(float);
     const size_t   src0_data_row_size = (size_t) src0->ne[0] * src0_elem_size;
+    const size_t   src2_data_row_size = has_src2 ? (size_t) src2->ne[0] * src2_elem_size : 0;
     const uint32_t ne01               = (uint32_t) src0->ne[1];
-    const bool     src0_contig        = ggml_is_contiguous_1(src0) && (!has_src2 || ggml_is_contiguous_1(src2));
+    const auto     is_slice_dma       = [&](const ggml_tensor * t, size_t row_bytes, bool is_contig) {
+        return !is_contig && ne01 > 1 && t->ne[2] > 1 && t->ne[3] == 1 &&
+               t->nb[1] == row_bytes && (row_bytes & 127) == 0;
+    };
+    const bool     src0_contig        = ggml_is_contiguous_1(src0);
     const bool     src1_contig        = (has_src1_mul && !broadcast_src1) ? ggml_is_contiguous_1(src1) : true;
-    const bool     src0_slice_dma     = !src0_contig && !has_src2 && (!has_src1_mul || broadcast_src1) &&
-                                        ne01 > 1 && src0->ne[2] > 1 && src0->ne[3] == 1 &&
-                                        src0->nb[1] == src0_data_row_size && (src0_data_row_size & 127) == 0;
+    const bool     src2_contig        = has_src2 ? ggml_is_contiguous_1(src2) : true;
+    const bool     src0_slice_dma     = (!has_src1_mul || broadcast_src1) && is_slice_dma(src0, src0_data_row_size, src0_contig);
+    const bool     src2_slice_dma     = has_src2 && is_slice_dma(src2, src2_data_row_size, src2_contig);
+    const bool     all_contig         = src0_contig && src1_contig && src2_contig;
+    const bool     block_slice_dma    = !all_contig && (src0_contig || src0_slice_dma) && src1_contig && (src2_contig || src2_slice_dma);
     const uint32_t src0_nrows_per_hvx = (nrows_per_mdev + n_hvx - 1) / n_hvx;
     const uint32_t min_block_rows     = (uint32_t) (std::max<size_t>(1, 2048 / dst_data_row_size));
-    uint32_t       max_block          = ((src0_contig && src1_contig) || src0_slice_dma) ? src0_nrows : ne01;
+    uint32_t       max_block          = (all_contig || block_slice_dma) ? src0_nrows : ne01;
     if (src0_nrows_per_hvx >= 2 * min_block_rows) {
         max_block = (std::min)(max_block, (std::max)(min_block_rows, src0_nrows_per_hvx / 4));
     }
-    if (src0_slice_dma && max_block > ne01) {
+    if (block_slice_dma && max_block > ne01) {
         max_block = (max_block / ne01) * ne01;
     }
 
     if (src0_contig)    { kparams->flags |= HTP_UNARY_FLAG_SRC0_CONTIG; }
     if (src1_contig)    { kparams->flags |= HTP_UNARY_FLAG_SRC1_CONTIG; }
+    if (src2_contig)    { kparams->flags |= HTP_UNARY_FLAG_SRC2_CONTIG; }
     if (src0_slice_dma) { kparams->flags |= HTP_UNARY_FLAG_SRC0_SLICE_DMA; }
-
-    const size_t src1_elem_size = has_src1_mul ? ggml_type_size(src1->type) : sizeof(float);
-    const size_t src2_elem_size = has_src2 ? ggml_type_size(src2->type) : sizeof(float);
+    if (src2_slice_dma) { kparams->flags |= HTP_UNARY_FLAG_SRC2_SLICE_DMA; }
 
     struct htp_unary_vtcm_layout L;
     uint32_t col_tile            = 0;
