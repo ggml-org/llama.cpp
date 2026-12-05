@@ -15223,6 +15223,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_tri(GGML_TRI_TYPE_UPPER, type));
         test_cases.emplace_back(new test_tri(GGML_TRI_TYPE_UPPER_DIAG, type));
     }
+    test_cases.emplace_back(new test_tri(GGML_TRI_TYPE_LOWER_DIAG, GGML_TYPE_F32, { 2, 2, 65536, 1 }));
+    test_cases.emplace_back(new test_tri(GGML_TRI_TYPE_LOWER_DIAG, GGML_TYPE_F32, { 2, 2, 1, 65536 }));
     test_cases.emplace_back(new test_tri_special(GGML_TRI_TYPE_LOWER));
     test_cases.emplace_back(new test_tri_special(GGML_TRI_TYPE_LOWER_DIAG));
     test_cases.emplace_back(new test_tri_special(GGML_TRI_TYPE_UPPER));
