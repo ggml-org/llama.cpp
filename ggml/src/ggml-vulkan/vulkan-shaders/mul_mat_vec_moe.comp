@@ -1,0 +1,271 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Fused MoE kernels for a few tokens, for any weight type with a dequantize4 in dequant_funcs.glsl. Workgroup y is the
+// token, with its own expert ids and input rows.
+// A subgroup computes the dot products of ROWS weight rows with an input row. Specializing K lets the compiler unroll the loop
+// and overlap loads from different iterations. There are two kinds:
+// - gate+up: d[e][r] = glu(G[ids[e]][r] . b, U[ids[e]][r] . b). The gate and up rows go to KSPLIT subgroups each, which combine
+//   their results in shared memory.
+// - DOWN_SUM, the down projection and the expert sum: d[r] = sum_e w[e] * (A[ids[e]][r] . b[e]). A workgroup owns ROWS output
+//   rows, with one subgroup per expert slot.
+// Each dot product gets its weight scale (ggml_mul_mat_ext) and per-expert bias (ADD_ID, gpt-oss) first. With nb02 == 0
+// there are no ids, and the one dense matrix is expert 0.
+#include "types.glsl"
+
+layout(constant_id = 0) const uint K = 2048;
+layout(constant_id = 1) const uint SG = 32;
+layout(constant_id = 2) const uint NSG = 4;          // subgroups per workgroup, one per expert slot for the sum
+layout(local_size_x_id = 3, local_size_y = 1, local_size_z = 1) in;
+layout(constant_id = 4) const uint ROWS = 1;         // weight rows per subgroup, or output rows per workgroup for the sum
+layout(constant_id = 5) const bool BIAS = false;
+layout(constant_id = 6) const bool DOWN_SUM = false;
+layout(constant_id = 7) const uint OP = 0;           // the GLU op (ggml_glu_op)
+layout(constant_id = 8) const uint KSPLIT = 1;       // gate+up: subgroups that split K for the same rows
+const uint MAX_ROWS = 2;                             // the most ROWS (see ggml_vk_moe_vec_config)
+const uint ROW_LANES = SG * KSPLIT;                  // the lanes that work on the same rows
+
+#include "unary_ops.glsl"
+
+// See vk_op_moe_vec_push_constants.
+layout(push_constant) uniform Parameters {
+    uint a_offset0;
+    uint a_offset1;
+    uint bias_offset0;
+    uint bias_offset1;
+    uint scale_offset0;
+    uint scale_offset1;
+    uint nb02;
+    uint M;
+    uint nei0;
+    uint nb11;
+    uint nb12;
+    uint nbi1;
+    uint bias_stride;
+    uint scale_stride;
+    uint scale_row;
+    float alpha;
+    float limit;
+} p;
+
+const uint GLU_REGLU = 0, GLU_GEGLU = 1, GLU_SWIGLU = 2, GLU_SWIGLU_OAI = 3, GLU_GEGLU_ERF = 4, GLU_GEGLU_QUICK = 5, GLU_SWIGLU_CLAMP = 6;
+float glu(const float g, const float u) {
+    if (OP == GLU_REGLU) {
+        return op_relu(g) * u;
+    } else if (OP == GLU_GEGLU) {
+        return op_gelu(g) * u;
+    } else if (OP == GLU_GEGLU_ERF) {
+        return op_gelu_erf(g) * u;
+    } else if (OP == GLU_GEGLU_QUICK) {
+        return op_gelu_quick(g) * u;
+    } else if (OP == GLU_SWIGLU_OAI) {
+        const float x = min(g, p.limit);
+        return x / (1.0 + exp(-x * p.alpha)) * (1.0 + clamp(u, -p.limit, p.limit));
+    } else if (OP == GLU_SWIGLU_CLAMP) {
+        return op_silu(min(g, p.limit)) * clamp(u, -p.limit, p.limit);
+    }
+    return op_silu(g) * u;
+}
+
+// The weights, their biases and scales: those of the gate, or of the down projection for the sum, then those of the up
+// projection. The sum doesn't use the latter, and gate+up doesn't use the routing weights.
+layout(binding = 0) readonly buffer B { vec4 data_b4[]; };
+layout(binding = 1) readonly buffer Ids { int data_ids[]; };
+layout(binding = 2) writeonly buffer D { float data_d[]; };
+layout(binding = 3) readonly buffer W { float data_w[]; };  // the routing weights
+layout(binding = 4) readonly buffer A0 { A_TYPE data_a0[]; };
+layout(binding = 5) readonly buffer A1 { A_TYPE data_a1[]; };
+#if defined(A_TYPE_PACKED16)
+layout(binding = 4) readonly buffer A0Packed16 { A_TYPE_PACKED16 data_a0_packed16[]; };
+layout(binding = 5) readonly buffer A1Packed16 { A_TYPE_PACKED16 data_a1_packed16[]; };
+#endif
+#if defined(A_TYPE_PACKED32)
+layout(binding = 4) readonly buffer A0Packed32 { A_TYPE_PACKED32 data_a0_packed32[]; };
+layout(binding = 5) readonly buffer A1Packed32 { A_TYPE_PACKED32 data_a1_packed32[]; };
+#endif
+#if defined(A_TYPE_PACKED64)
+layout(binding = 4) readonly buffer A0Packed64 { A_TYPE_PACKED64 data_a0_packed64[]; };
+layout(binding = 5) readonly buffer A1Packed64 { A_TYPE_PACKED64 data_a1_packed64[]; };
+#endif
+layout(binding = 6) readonly buffer Bias0 { float data_bias0[]; };
+layout(binding = 7) readonly buffer Bias1 { float data_bias1[]; };
+layout(binding = 8) readonly buffer Scale0 { float data_scale0[]; };
+layout(binding = 9) readonly buffer Scale1 { float data_scale1[]; };
+
+const uint NO_OFFSET = 0xFFFFFFFFu;
+
+// With BIAS, every projection the kernel computes has its biases.
+float bias(const bool up, const int expert, const uint row) {
+    if (!BIAS) {
+        return 0.0;
+    }
+    const uint i = (up ? p.bias_offset1 : p.bias_offset0) + uint(expert) * p.bias_stride + row;
+    return up ? data_bias1[i] : data_bias0[i];
+}
+
+float wscale(const bool up, const int expert, const uint row) {
+    const uint offset = up ? p.scale_offset1 : p.scale_offset0;
+    if (offset == NO_OFFSET) {
+        return 1.0;
+    }
+    const uint i = offset + uint(expert) * p.scale_stride + row * p.scale_row;
+    return up ? data_scale1[i] : data_scale0[i];
+}
+
+// Instantiate a dot product for each weight binding, so each subgroup reads a fixed binding.
+#define data_a data_a0
+#define data_a_packed16 data_a0_packed16
+#define data_a_packed32 data_a0_packed32
+#define data_a_packed64 data_a0_packed64
+#include "mul_mat_vec_moe_dot.glsl"
+#undef data_a
+#undef data_a_packed16
+#undef data_a_packed32
+#undef data_a_packed64
+
+#define data_a data_a1
+#define data_a_packed16 data_a1_packed16
+#define data_a_packed32 data_a1_packed32
+#define data_a_packed64 data_a1_packed64
+#define dequantize1 dequantize1_up
+#define dequantize dequantize_up
+#define dequantize4 dequantize4_up
+#define dequantize4_2aligned dequantize4_2aligned_up
+#define get_dm get_dm_up
+#define rows_dot_generic rows_dot_generic_up
+#define rows_dot rows_dot_up
+#include "mul_mat_vec_moe_dot.glsl"
+#undef rows_dot
+#undef rows_dot_generic
+#undef get_dm
+#undef dequantize4_2aligned
+#undef dequantize4
+#undef dequantize
+#undef dequantize1
+#undef data_a_packed64
+#undef data_a_packed32
+#undef data_a_packed16
+#undef data_a
+
+shared float part_sh[NSG][MAX_ROWS];
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID;
+    float acc[MAX_ROWS];
+    [[unroll]] for (uint i = 0; i < MAX_ROWS; ++i) {
+        acc[i] = 0.0;
+    }
+    if (DOWN_SUM) {
+        // The workgroup computes ROWS output rows, with one subgroup per expert slot. The slots are summed in shared memory.
+        const uint e = gl_SubgroupID;
+        const uint r0 = gl_WorkGroupID.x * ROWS;
+        const uint tok = gl_WorkGroupID.y;
+        const int expert = e < p.nei0 ? data_ids[tok * p.nbi1 + e] : -1;
+#ifdef NEEDS_INIT_IQ_SHMEM
+        // This comes after the expert id load, so that the load overlaps the table init and its barrier.
+        init_iq_shmem(gl_WorkGroupSize);
+#endif
+        // A skipped slot (expert -1) has a zero projection, which is still multiplied by its routing weight, as in the
+        // graph.
+        const float w = e < p.nei0 ? data_w[tok * p.nei0 + e] : 0.0;
+        float scale0[MAX_ROWS];
+        float bias0[MAX_ROWS];
+        [[unroll]] for (uint i = 0; i < ROWS; ++i) {
+            scale0[i] = expert >= 0 ? wscale(false, expert, r0 + i) : 0.0;
+            bias0[i] = expert >= 0 ? bias(false, expert, r0 + i) : 0.0;
+        }
+        if (expert >= 0) {
+            rows_dot(p.a_offset0 + uint(expert) * p.nb02 + r0 * (K / QUANT_K), (tok * p.nb12 + e * p.nb11) / 4, lane, acc);
+        }
+        [[unroll]] for (uint i = 0; i < ROWS; ++i) {
+            const float res = subgroupAdd(acc[i]);
+            if (lane == 0) {
+                part_sh[e][i] = (expert >= 0 ? res * scale0[i] + bias0[i] : 0.0) * w;
+            }
+        }
+        barrier();
+        const uint t = gl_LocalInvocationIndex;
+        if (t < ROWS) {
+            // Fuse the graph ADDs that sum the routing-weighted matvec outputs across expert slots.
+            float sum = 0.0;
+            [[unroll]] for (uint j = 0; j < NSG; ++j) {
+                sum += part_sh[j][t];
+            }
+            data_d[tok * p.M + r0 + t] = sum;
+        }
+        return;
+    }
+
+    // gate+up. A task is ROWS consecutive rows of an expert. It has KSPLIT subgroups for the gate rows, then KSPLIT for the up rows.
+    // part is the subgroup's share of K.
+    const uint sg = gl_WorkGroupID.x * NSG + gl_SubgroupID;
+    const uint task = sg / (2 * KSPLIT);
+    const uint part = sg % KSPLIT;
+    const bool up = (sg / KSPLIT) % 2 == 1;
+    // The task's first subgroup combines the results.
+    const bool first = !up && part == 0;
+    const uint tok = gl_WorkGroupID.y;
+    const uint groups = p.M / ROWS;
+    const bool valid = task < p.nei0 * groups;
+    const uint e = valid ? task / groups : 0;
+    const uint r0 = (task % groups) * ROWS;
+    const int expert = valid ? (p.nb02 == 0 ? 0 : data_ids[tok * p.nbi1 + e]) : -1;
+#ifdef NEEDS_INIT_IQ_SHMEM
+    // This comes after the expert id load, so that the load overlaps the table init and its barrier.
+    init_iq_shmem(gl_WorkGroupSize);
+#endif
+    // Lane i < ROWS of the first subgroup writes row r0 + i. Load its weight scales and biases now, so that the loads overlap
+    // the dot products.
+    float scale0 = 1.0, scale1 = 1.0;
+    float bias0 = 0.0, bias1 = 0.0;
+    if (expert >= 0 && first && lane < ROWS) {
+        scale0 = wscale(false, expert, r0 + lane);
+        bias0 = bias(false, expert, r0 + lane);
+        scale1 = wscale(true, expert, r0 + lane);
+        bias1 = bias(true, expert, r0 + lane);
+    }
+    if (expert >= 0) {
+        const uint ib = uint(expert) * p.nb02 + r0 * (K / QUANT_K);
+        const uint b_base = (tok * p.nb12 + e * p.nb11) / 4;
+        if (up) {
+            rows_dot_up(p.a_offset1 + ib, b_base, part * SG + lane, acc);
+        } else {
+            rows_dot(p.a_offset0 + ib, b_base, part * SG + lane, acc);
+        }
+    }
+    float res = 0.0;
+    [[unroll]] for (uint i = 0; i < ROWS; ++i) {
+        const float r = subgroupAdd(acc[i]);
+        if (lane == i) {
+            res = r;
+        }
+    }
+    // The other subgroups hand their dot products to the first one.
+    if (!first && lane < ROWS) {
+        part_sh[gl_SubgroupID][lane] = res;
+    }
+    barrier();
+    if (!first) {
+        return;
+    }
+    const uint row = lane < ROWS ? lane : 0;
+    float u = part_sh[gl_SubgroupID + KSPLIT][row];
+    [[unroll]] for (uint i = 1; i < KSPLIT; ++i) {
+        res += part_sh[gl_SubgroupID + i][row];
+        u += part_sh[gl_SubgroupID + KSPLIT + i][row];
+    }
+    if (valid && lane < ROWS) {
+        float v = 0.0;
+        if (expert >= 0) {
+            v = glu(res * scale0 + bias0, u * scale1 + bias1);
+        }
+        // The token's outputs are n_used x M.
+        data_d[tok * p.nei0 * p.M + task * ROWS + lane] = v;
+    }
+}
