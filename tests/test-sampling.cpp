@@ -188,19 +188,35 @@ static void test_penalties(
     tester.check();
 }
 
-static void test_penalties_reordered() {
-    auto * sampler = llama_sampler_init_penalties(3, 8, 2.0f, 0.5f, 1.0f);
+static void test_penalties_candidates() {
+    auto * sampler = llama_sampler_init_penalties(8, 8, 2.0f, 0.5f, 1.0f);
     llama_sampler_accept(sampler, 1);
     llama_sampler_accept(sampler, 1);
     llama_sampler_accept(sampler, 2);
 
-    for (size_t n : { 2u, 3u }) {
-        llama_token_data data[] = { {2, -1.0f, 0.0f}, {0, 0.0f, 0.0f}, {1, 8.0f, 0.0f} };
-        llama_token_data_array cur = { data, n, -1, false };
+    const std::vector<std::vector<llama_token>> candidates = {
+        {0, 1, 2, 3, 4, 5, 6, 7},
+        {0, 1, 2, 7, 6, 5, 4, 3},
+        {7, 6, 5, 4, 3, 2, 1, 0},
+        {2, 0, 1},
+        {2, 0},
+        {0, 1, 2},
+        {0, 1},
+        {},
+    };
+    for (const auto & tokens : candidates) {
+        std::vector<llama_token_data> data;
+        for (const auto token : tokens) {
+            data.push_back({token, token == 1 ? 8.0f : token == 2 ? -1.0f : 0.0f, 0.0f});
+        }
+        llama_token_data_array cur = { data.data(), data.size(), -1, true };
         llama_sampler_apply(sampler, &cur);
-        GGML_ASSERT(data[0].logit == -3.5f);
-        GGML_ASSERT(data[1].logit == 0.0f);
-        GGML_ASSERT(data[2].logit == (n == 3 ? 2.0f : 8.0f));
+        GGML_ASSERT(cur.size == tokens.size());
+        GGML_ASSERT(!cur.sorted);
+        for (size_t i = 0; i < tokens.size(); ++i) {
+            GGML_ASSERT(data[i].id == tokens[i]);
+            GGML_ASSERT(data[i].logit == (tokens[i] == 1 ? 2.0f : tokens[i] == 2 ? -3.5f : 0.0f));
+        }
     }
     llama_sampler_free(sampler);
 }
@@ -394,7 +410,7 @@ int main(void) {
     test_typical({0.97f, 0.01f, 0.01f, 0.01f}, {0.97f},            0.5f);
     test_typical({0.4f, 0.2f, 0.2f, 0.2f},     {0.2f, 0.2f, 0.2f}, 0.5f);
 
-    test_penalties_reordered();
+    test_penalties_candidates();
     test_penalties({0.2f, 0.2f, 0.2f, 0.2f, 0.2f}, {0}, {0, 0.25f, 0.25f, 0.25f, 0.25f},   50.0f, 0.0f, 0.0f);
     test_penalties({0.2f, 0.2f, 0.2f, 0.2f, 0.2f}, {0, 1, 2}, {0, 0, 0, 0.5f, 0.5f},       50.0f, 0.0f, 0.0f);
     test_penalties({0.2f, 0.2f, 0.2f, 0.2f, 0.2f}, {0, 1, 2, 0, 0}, {0, 0, 0, 0.5f, 0.5f}, 50.0f, 0.0f, 0.0f);

@@ -2941,14 +2941,11 @@ static void llama_sampler_penalties_apply(struct llama_sampler * smpl, llama_tok
         logit -= float(count) * ctx->penalty_freq + float(count > 0) * ctx->penalty_present;
     };
 
-    // Before top-k the full vocabulary is usually in token ID order.
-    bool indexed = cur_p->size == (size_t) ctx->n_vocab;
-    if (indexed) {
-        for (size_t i = 0; i < cur_p->size; ++i) {
-            if (cur_p->data[i].id != (llama_token) i) {
-                indexed = false;
-                break;
-            }
+    bool indexed = true;
+    for (const auto & entry : ctx->token_count) {
+        if ((size_t) entry.first >= cur_p->size || cur_p->data[entry.first].id != entry.first) {
+            indexed = false;
+            break;
         }
     }
 
