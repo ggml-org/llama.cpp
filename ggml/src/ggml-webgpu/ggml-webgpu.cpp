@@ -2593,8 +2593,7 @@ static webgpu_encoded_op ggml_webgpu_flash_attn_vec(webgpu_context &          ct
         };
     }
 
-    uint32_t       wg_x           = Q->ne[1] * Q->ne[2] * Q->ne[3];
-    const uint64_t split_wg_total = (uint64_t) wg_x * nwg;
+    const uint64_t split_wg_total = nrows / decisions->q_tile * nwg;
     GGML_ASSERT(split_wg_total <= UINT32_MAX);
 
     std::vector<webgpu_dispatch_desc> dispatches;
