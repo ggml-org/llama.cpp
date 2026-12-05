@@ -104,8 +104,34 @@ static inline bool ggml_impl_is_view(const struct ggml_tensor * t) {
     return t->view_src != NULL;
 }
 
+// scale of src[i] set by ggml_mul_mat_ext / ggml_mul_mat_id_ext
+static inline const struct ggml_tensor * ggml_get_src_scale(const struct ggml_tensor * op, int i) {
+    GGML_ASSERT(i == 0 || i == 1);
+    switch (op->op) {
+        case GGML_OP_MUL_MAT:    return op->src[2 + i];
+        case GGML_OP_MUL_MAT_ID: return op->src[3 + i];
+        default:                 return NULL;
+    }
+}
+
+static inline bool ggml_flash_attn_ext_has_bias(const struct ggml_tensor * a) {
+    if (a->op != GGML_OP_FLASH_ATTN_EXT) {
+        return false;
+    }
+
+    return a->src[6] != NULL;
+}
+
+static inline bool ggml_flash_attn_ext_bias_is_indexed(const struct ggml_tensor * a) {
+    if (!ggml_flash_attn_ext_has_bias(a)) {
+        return false;
+    }
+
+    return a->src[7] != NULL;
+}
+
 static inline float ggml_compute_softplus_f32(float input) {
-    return (input > 20.0f) ? input : logf(1 + expf(input));
+    return (input > 20.0f) ? input : log1pf(expf(input));
 }
 
 // compute correction dims for YaRN RoPE scaling
@@ -212,6 +238,16 @@ struct ggml_custom_op_params {
     int              n_tasks;
     void           * userdata;
 };
+
+// the id of an internal op (see ggml_custom_4d), NULL for any other node
+static inline const char * ggml_internal_op_id(const struct ggml_tensor * tensor) {
+    if (tensor->op != GGML_OP_CUSTOM) {
+        return NULL;
+    }
+    struct ggml_custom_op_params p;
+    memcpy(&p, tensor->op_params, sizeof(p));
+    return p.fun == NULL ? (const char *) p.userdata : NULL;
+}
 
 // bitset
 
@@ -580,13 +616,15 @@ static inline float ggml_f8_e4m3_to_fp32(uint8_t x) {
         return NAN;
     }
 
-    const int exp = (ax >> 3) & 0xF;
-    const int man = ax & 0x7;
+    const uint32_t exp = (ax >> 3) & 0xF;
+    const uint32_t man = ax & 0x7;
     // OCP FP8 rev. 1.1, section 5.1: subnormal magnitude = M * 2^-9; normal magnitude = (1 + M / 8) * 2^(E - 7).
+    // a normal value maps to fp32 exponent E + 120 and the top 3 mantissa bits
     const float value = exp == 0
-        ? ldexpf((float) man, -9)
-        : ldexpf(1.0f + (float) man / 8.0f, exp - 7);
-    return x & 0x80 ? -value : value;
+        ? (float) man * (1.0f / 512.0f)
+        : fp32_from_bits(((exp + 120) << 23) | (man << 20));
+    // set the sign bit without a branch, the sign of real data is random
+    return fp32_from_bits(fp32_to_bits(value) | ((uint32_t) (x & 0x80) << 24));
 }
 
 static inline int ggml_round_to_nearest_even(float x) {

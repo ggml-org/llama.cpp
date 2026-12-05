@@ -396,6 +396,9 @@ bool server_http_context::init_listener(const common_params & params) {
             if (frontend_paths.count(req.path)) {
                 return true; // frontend asset, allow it to load and show "loading"
             }
+            if (req.path == "/models/sse") {
+                return true; // reports the download and loading progress
+            }
             // no endpoints are allowed to be accessed when the server is not ready
             // this is to prevent any data races or inconsistent states
             res.status = 503;
@@ -434,13 +437,22 @@ bool server_http_context::init_listener(const common_params & params) {
             );
             return httplib::Server::HandlerResponse::Handled;
         }
-        if (params.cors_credentials && params.cors_origins == "*") {
-            // special case: echo back the Origin header to allow any origin to access the server with credentials
-            res.set_header("Access-Control-Allow-Origin", req.get_header_value("Origin"));
+        if (params.cors_origins == "*") {
+            // any origin: with credentials the header can't be "*", so the request's own origin is echoed back
+            res.set_header("Access-Control-Allow-Origin", params.cors_credentials ? req.get_header_value("Origin") : "*");
         } else if (params.cors_origins == "localhost") {
             // special case: same-origin only, no CORS header needed
         } else {
-            res.set_header("Access-Control-Allow-Origin", params.cors_origins);
+            // a list of origins: the header takes one origin, never the list, so the request's
+            // own origin is echoed back when it is one of them, and left out otherwise
+            const std::string origin = req.get_header_value("Origin");
+            for (const auto & allowed : string_split<std::string>(params.cors_origins, ',')) {
+                if (!origin.empty() && string_strip(allowed) == origin) {
+                    res.set_header("Access-Control-Allow-Origin", origin);
+                    res.set_header("Vary", "Origin");
+                    break;
+                }
+            }
         }
         // If this is OPTIONS request, skip validation because browsers don't include Authorization header
         if (req.method == "OPTIONS") {
@@ -481,7 +493,7 @@ bool server_http_context::init_listener(const common_params & params) {
     };
 
     //
-    // Web UI setup
+    // Llama Chat setup
     //
 
     // Use new `params.ui` field (backed by old `params.webui` for compat)
@@ -534,7 +546,9 @@ bool server_http_context::init_listener(const common_params & params) {
                         return false;
                     }
                     if (isolation) {
-                        res.set_header("Cross-Origin-Embedder-Policy", "require-corp");
+                        // credentialless, not require-corp: remote images such as MCP server icons
+                        // load straight from their host, without credentials
+                        res.set_header("Cross-Origin-Embedder-Policy", "credentialless");
                         res.set_header("Cross-Origin-Opener-Policy",   "same-origin");
                     }
                     res.set_header("Cache-Control", cache_control);
@@ -564,9 +578,10 @@ bool server_http_context::init_listener(const common_params & params) {
             srv->Get(params.api_prefix + "/index.html", serve_asset_cached("index.html", true, cache_revalidate));
 
             // All remaining assets registered directly from the embedded asset table.
-            // PWA revalidation files (sw.js, manifest, version.json) use no-cache;
+            // PWA revalidation files (service workers, manifest, version.json) use no-cache;
             // everything else is immutable.
             static const std::unordered_set<std::string> no_cache_names = {
+                "service-worker.js",
                 "sw.js",
                 "manifest.webmanifest",
                 "_app/version.json",
@@ -588,9 +603,10 @@ bool server_http_context::init_listener(const common_params & params) {
     }
 
     // a browser that used the built-in UI keeps its service worker, so it shows the old UI even after the UI is replaced or disabled
-    // answer the worker's update check with a worker that removes itself; a sw.js in public_path is served first
+    // answer the worker's update check with a worker that removes itself; a worker file in public_path is served first
+    // sw.js is the worker path of older UI builds, service-worker.js the current one
     if (!params.ui || !params.public_path.empty()) {
-        srv->Get(params.api_prefix + "/sw.js", [](const httplib::Request &, httplib::Response & res) {
+        const auto serve_sw_remove = [](const httplib::Request &, httplib::Response & res) {
             static constexpr const char * sw_remove_js = R"(
 self.addEventListener('install', () => self.skipWaiting());
 self.addEventListener('activate', (e) => e.waitUntil((async () => {
@@ -601,7 +617,9 @@ self.addEventListener('activate', (e) => e.waitUntil((async () => {
 )";
             res.set_header("Cache-Control", "no-cache");
             res.set_content(sw_remove_js, "application/javascript");
-        });
+        };
+        srv->Get(params.api_prefix + "/sw.js", serve_sw_remove);
+        srv->Get(params.api_prefix + "/service-worker.js", serve_sw_remove);
     }
     return true;
 }
@@ -772,7 +790,7 @@ static void process_handler_response(server_http_req_ptr && request, server_http
                 sink.done();
                 SRV_DBG("%s", "http: stream ended\n");
             }
-            return has_next;
+            return true;
         };
         const auto on_complete = [request = q_ptr, response = r_ptr](bool) mutable {
             response->on_complete();

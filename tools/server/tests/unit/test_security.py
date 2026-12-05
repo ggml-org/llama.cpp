@@ -25,7 +25,7 @@ def test_access_public_endpoint(endpoint: str):
 
 
 def test_access_static_assets_without_api_key():
-    """Static web UI assets should not require API key authentication (issue #21229)"""
+    """Static Llama Chat assets should not require API key authentication (issue #21229)"""
     global server
     server.start()
     for path in ["/", "/sw.js", "/manifest.webmanifest", "/_app/version.json"]:
@@ -87,15 +87,21 @@ def test_openai_library_correct_api_key():
     assert len(res.choices) == 1
 
 
-@pytest.mark.parametrize("origin,cors_header,cors_header_value", [
-    ("localhost", "Access-Control-Allow-Origin", "localhost"),
-    ("web.mydomain.fr", "Access-Control-Allow-Origin", "web.mydomain.fr"),
-    ("origin", "Access-Control-Allow-Credentials", "true"),
-    ("web.mydomain.fr", "Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS"),
-    ("web.mydomain.fr", "Access-Control-Allow-Headers", "*"),
+@pytest.mark.parametrize("cors_origins,cors_credentials,origin,cors_header,cors_header_value", [
+    (None, None, "localhost", "Access-Control-Allow-Origin", "localhost"),
+    (None, None, "web.mydomain.fr", "Access-Control-Allow-Origin", "web.mydomain.fr"),
+    (None, None, "origin", "Access-Control-Allow-Credentials", "true"),
+    (None, None, "web.mydomain.fr", "Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS"),
+    (None, None, "web.mydomain.fr", "Access-Control-Allow-Headers", "*"),
+    ("*", False, "web.mydomain.fr", "Access-Control-Allow-Origin", "*"),
+    ("https://a.example, https://b.example", None, "https://a.example", "Access-Control-Allow-Origin", "https://a.example"),
+    ("https://a.example, https://b.example", None, "https://b.example", "Access-Control-Allow-Origin", "https://b.example"),
+    ("https://a.example, https://b.example", None, "https://c.example", "Access-Control-Allow-Origin", None),
 ])
-def test_cors_options(origin: str, cors_header: str, cors_header_value: str):
+def test_cors_options(cors_origins: str | None, cors_credentials: bool | None, origin: str, cors_header: str, cors_header_value: str | None):
     global server
+    server.cors_origins = cors_origins
+    server.cors_credentials = cors_credentials
     server.start()
     res = server.make_request("OPTIONS", "/completions", headers={
         "Origin": origin,
@@ -103,8 +109,10 @@ def test_cors_options(origin: str, cors_header: str, cors_header_value: str):
         "Access-Control-Request-Headers": "Authorization",
     })
     assert res.status_code == 200
-    assert cors_header in res.headers
-    assert res.headers[cors_header] == cors_header_value
+    if cors_header_value is None:
+        assert cors_header not in res.headers
+    else:
+        assert res.headers[cors_header] == cors_header_value
 
 
 @pytest.mark.parametrize("origin", [
@@ -170,16 +178,16 @@ def test_cors_origins_localhost_blocks_simple_requests(headers: dict, expected_s
 
 def test_cors_origins_localhost_allows_same_origin():
     global server
-    lan_ip = get_lan_ip()
-    if lan_ip is None:
-        pytest.skip("no non-loopback interface")  # ty: ignore[too-many-positional-arguments]
     server.api_key = None
     server.cors_origins = "localhost"
     server.server_host = "0.0.0.0"
     server.start()
+    lan_ip = get_lan_ip(server)
+    if lan_ip is None:
+        pytest.skip("no LAN address reachable from this host")  # ty: ignore[too-many-positional-arguments]
     # UI opened via LAN address: Origin matches Host
     url = server.make_url("/tokenize", host=lan_ip)
-    res = requests.post(url, data='{"content": "hello"}', headers={
+    res = requests.post(url, data='{"content": "hello"}', timeout=DEFAULT_REQUEST_TIMEOUT, headers={
         "Content-Type": "text/plain",
         "Origin": f"http://{lan_ip}:{server.server_port}",
     })
@@ -314,7 +322,7 @@ def test_cors_proxy_only_forwards_explicit_proxy_headers():
         server = ServerPreset.tinyllama2()
         server.api_key = TEST_API_KEY
         server.ui_mcp_proxy = True
-        server.debug_proxy_allow_private = True
+        server.ui_mcp_proxy_allow_private_urls = True
         server.start()
 
         res = server.make_request("GET", f"/cors-proxy?url=http://127.0.0.1:{target.server_port}/capture", headers={
