@@ -450,9 +450,12 @@ python3 dev.py cmake setup
 source .venv/bin/activate
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DBUILD_SHARED_LIBS=OFF -DIREE_ENABLE_WERROR_FLAG=OFF \
       -DLIBHRX_BUILD=ON -DLIBHRX_BUILD_HIP_BINDING=OFF -DLIBHRX_BUILD_PASSTHROUGH=OFF -DLIBHRX_BUILD_CTS=OFF
-cmake --build build --target hrx hrx-info loomc_shared
+cmake --build build --target hrx hrx-info loomc_shared loom-link
 cmake --install build --prefix /path/to/hrx-sdk --component HrxPublicDist
+cmake --install build --prefix /path/to/hrx-sdk --component IREETool-loom-link
 ```
+
+The HRX build converts the Loom kernels to `.loomb` files with `loom-link`. It looks for `loom-link` in the `bin` directory of the SDK. Set `GGML_HRX_LOOM_LINK` to use another path.
 
 Then build llama.cpp with:
 

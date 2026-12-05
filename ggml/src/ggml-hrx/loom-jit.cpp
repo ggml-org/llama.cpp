@@ -28,6 +28,19 @@ struct ggml_hrx_loom_launch_program {
     }
 };
 
+// A .loomb file and the targets of the device in one link index. The kernels of the file share it.
+struct ggml_hrx_loom_index {
+    loomc_source_t *     loomb   = nullptr;
+    loomc_source_t *     targets = nullptr;
+    loomc_link_index_t * index   = nullptr;
+
+    ~ggml_hrx_loom_index() {
+        loomc_link_index_release(index);
+        loomc_source_release(targets);
+        loomc_source_release(loomb);
+    }
+};
+
 struct ggml_hrx_loom_jit {
     loomc_target_environment_t * target_environment = nullptr;
     loomc_context_t *            context            = nullptr;
@@ -35,8 +48,10 @@ struct ggml_hrx_loom_jit {
     loomc_compiler_t *           compiler           = nullptr;
     loomc_pass_program_t *       pass_program       = nullptr;
     std::string                  targets; // Loom source that defines the kernel targets.
+    std::map<const void *, std::unique_ptr<ggml_hrx_loom_index>> indexes;
 
     ~ggml_hrx_loom_jit() {
+        indexes.clear();
         loomc_pass_program_release(pass_program);
         loomc_compiler_release(compiler);
         loomc_target_profile_release(target_profile);
@@ -61,6 +76,12 @@ template <typename T, void (*Release)(T *)> class loom_handle {
         return &value;
     }
 
+    T * release() {
+        T * released = value;
+        value        = nullptr;
+        return released;
+    }
+
     void reset() {
         if (value != nullptr) {
             Release(value);
@@ -73,7 +94,6 @@ template <typename T, void (*Release)(T *)> class loom_handle {
 };
 
 using loom_workspace          = loom_handle<loomc_workspace_t, loomc_workspace_release>;
-using loom_source             = loom_handle<loomc_source_t, loomc_source_release>;
 using loom_module             = loom_handle<loomc_module_t, loomc_module_release>;
 using loom_result             = loom_handle<loomc_result_t, loomc_result_release>;
 using loom_link_index_builder = loom_handle<loomc_link_index_builder_t, loomc_link_index_builder_free>;
@@ -191,11 +211,11 @@ static hrx_status_t copy_artifact(const loomc_artifact_t * artifact, std::vector
     return hrx_ok_status();
 }
 
-static hrx_status_t create_source(const ggml_hrx_loom_source & src, loomc_source_t ** out) {
+static hrx_status_t create_source(const ggml_hrx_loom_source & src, loomc_source_format_t format, loomc_source_t ** out) {
     loomc_source_options_t options = {};
     options.type           = LOOMC_STRUCTURE_TYPE_SOURCE_OPTIONS;
     options.structure_size = sizeof(options);
-    options.format         = LOOMC_SOURCE_FORMAT_TEXT;
+    options.format         = format;
     options.identifier     = loomc_make_cstring_view(src.identifier);
     options.contents       = loomc_make_byte_span(src.data, src.size);
     options.storage        = LOOMC_SOURCE_STORAGE_BORROWED;
@@ -218,48 +238,34 @@ static hrx_status_t finish_index(loomc_link_index_builder_t * builder, loom_link
     return status_from_result(result.get(), "Loom source indexing failed");
 }
 
-// config.decl ops are not call edges. A selective link drops them. Thus link all library sources into one archive first, then write it back as text.
-static hrx_status_t archive_sources(ggml_hrx_loom_jit * jit, loomc_linker_t * linker, loomc_workspace_t * workspace,
-                                   const char * name, loom_link_index & index, loom_source & archived) {
-    loom_module          module;
-    loom_result          result;
-    loomc_link_options_t options = {};
-    options.type           = LOOMC_STRUCTURE_TYPE_LINK_OPTIONS;
-    options.structure_size = sizeof(options);
-    options.link_index     = index.get();
-    options.module_name    = loomc_make_cstring_view(name);
-    options.flags          = LOOMC_LINK_FLAG_STRIP_TEST_SYMBOLS;
-    hrx_status_t status = status_from_loom(loomc_link_module(linker, workspace, &options, module.out(), result.out()), "archive Loom module");
-    if (!hrx_status_is_ok(status)) {
-        return status;
-    }
-    status = status_from_result(result.get(), "Loom archive link failed");
-    if (!hrx_status_is_ok(status)) {
-        return status;
-    }
-
-    loomc_module_serialize_options_t serialize = {};
-    serialize.type           = LOOMC_STRUCTURE_TYPE_MODULE_SERIALIZE_OPTIONS;
-    serialize.structure_size = sizeof(serialize);
-    serialize.format         = LOOMC_SOURCE_FORMAT_TEXT;
-    serialize.identifier     = loomc_make_cstring_view(name);
-    status = status_from_loom(loomc_module_serialize_to_source(module.get(), &serialize, loomc_allocator_system(), archived.out()),
-                              "serialize Loom archive");
-    if (!hrx_status_is_ok(status)) {
-        return status;
-    }
+static hrx_status_t build_index(ggml_hrx_loom_jit * jit, const ggml_hrx_loom_source & loomb, ggml_hrx_loom_index & out) {
+    const ggml_hrx_loom_source targets = { jit->targets.data(), jit->targets.size(), "ggml-hrx-targets.loom" };
 
     loom_link_index_builder builder;
-    status = status_from_loom(loomc_link_index_builder_allocate(jit->context, nullptr, loomc_allocator_system(), builder.out()),
-                              "allocate Loom archive index");
+    hrx_status_t status = status_from_loom(loomc_link_index_builder_allocate(jit->context, nullptr, loomc_allocator_system(), builder.out()),
+                                           "allocate Loom link index");
     if (!hrx_status_is_ok(status)) {
         return status;
     }
-    status = index_source(builder.get(), archived.get(), name);
+    status = create_source(loomb, LOOMC_SOURCE_FORMAT_BYTECODE, &out.loomb);
+    if (hrx_status_is_ok(status)) {
+        status = index_source(builder.get(), out.loomb, loomb.identifier);
+    }
+    if (hrx_status_is_ok(status)) {
+        status = create_source(targets, LOOMC_SOURCE_FORMAT_TEXT, &out.targets);
+    }
+    if (hrx_status_is_ok(status)) {
+        status = index_source(builder.get(), out.targets, targets.identifier);
+    }
     if (!hrx_status_is_ok(status)) {
         return status;
     }
-    return finish_index(builder.get(), index);
+    loom_link_index index;
+    status = finish_index(builder.get(), index);
+    if (hrx_status_is_ok(status)) {
+        out.index = index.release();
+    }
+    return status;
 }
 
 } // namespace
@@ -344,8 +350,8 @@ hrx_status_t ggml_hrx_loom_compile(ggml_hrx_loom_jit * jit, const ggml_hrx_loom_
                                    ggml_hrx_loom_compile_result * out_result) {
     out_result->hsaco.clear();
     out_result->launch = nullptr;
-    if (options->source.data == nullptr || options->source.size == 0 || options->symbol == nullptr) {
-        return make_status(HRX_STATUS_INVALID_ARGUMENT, "Loom compile needs a source and a symbol");
+    if (options->loomb.data == nullptr || options->loomb.size == 0 || options->symbol == nullptr) {
+        return make_status(HRX_STATUS_INVALID_ARGUMENT, "Loom compile needs a .loomb file and a symbol");
     }
     const char * symbol = options->symbol;
 
@@ -356,44 +362,20 @@ hrx_status_t ggml_hrx_loom_compile(ggml_hrx_loom_jit * jit, const ggml_hrx_loom_
         return status;
     }
 
-    loom_link_index_builder builder;
-    status = status_from_loom(loomc_link_index_builder_allocate(jit->context, nullptr, loomc_allocator_system(), builder.out()),
-                              "allocate Loom link index");
-    if (!hrx_status_is_ok(status)) {
-        return status;
-    }
-
-    std::vector<ggml_hrx_loom_source> inputs = { options->source };
-    inputs.insert(inputs.end(), options->deps, options->deps + options->n_deps);
-    inputs.push_back({ jit->targets.data(), jit->targets.size(), "ggml-hrx-targets.loom" });
-
-    // The sources must stay alive until the index is complete.
-    std::vector<std::unique_ptr<loom_source>> sources;
-    for (const ggml_hrx_loom_source & src : inputs) {
-        sources.emplace_back(new loom_source());
-        status = create_source(src, sources.back()->out());
+    std::unique_ptr<ggml_hrx_loom_index> & slot = jit->indexes[options->loomb.data];
+    if (!slot) {
+        std::unique_ptr<ggml_hrx_loom_index> entry(new ggml_hrx_loom_index());
+        status = build_index(jit, options->loomb, *entry);
         if (!hrx_status_is_ok(status)) {
+            jit->indexes.erase(options->loomb.data);
             return status;
         }
-        status = index_source(builder.get(), sources.back()->get(), src.identifier);
-        if (!hrx_status_is_ok(status)) {
-            return status;
-        }
+        slot = std::move(entry);
     }
-    loom_link_index index;
-    status = finish_index(builder.get(), index);
-    if (!hrx_status_is_ok(status)) {
-        return status;
-    }
+    loomc_link_index_t * index = slot->index;
 
     loom_linker linker;
     status = status_from_loom(loomc_linker_create(jit->context, nullptr, loomc_allocator_system(), linker.out()), "create Loom linker");
-    if (!hrx_status_is_ok(status)) {
-        return status;
-    }
-
-    loom_source archived;
-    status = archive_sources(jit, linker.get(), workspace.get(), options->source.identifier, index, archived);
     if (!hrx_status_is_ok(status)) {
         return status;
     }
@@ -417,7 +399,7 @@ hrx_status_t ggml_hrx_loom_compile(ggml_hrx_loom_jit * jit, const ggml_hrx_loom_
     link.structure_size        = sizeof(link);
     link.next                  = &target_options;
     link.mode                  = LOOMC_LINK_MODE_LINK;
-    link.link_index            = index.get();
+    link.link_index            = index;
     link.module_name           = loomc_make_cstring_view(symbol);
     link.root_symbols          = roots;
     link.root_symbol_count     = 1;

@@ -16,15 +16,13 @@
 #include <utility>
 #include <vector>
 
-// embed-kernels.cmake generates these sources.
-struct ggml_hrx_kernel_source {
-    const char *          path;
-    const unsigned char * data;
+// A kernel of a .loomb file. kernels.h lists them.
+struct ggml_hrx_loomb {
+    const char *          name;   // Unique name of the kernel.
+    const char *          symbol; // Name of the kernel in the .loomb file.
+    const unsigned char * data;   // The .loomb file.
     size_t                size;
 };
-
-extern const ggml_hrx_kernel_source ggml_hrx_kernel_sources[];
-extern const size_t                 ggml_hrx_kernel_source_count;
 
 struct ggml_hrx_kernel {
     hrx_executable_t               executable     = nullptr;
@@ -38,9 +36,7 @@ struct ggml_hrx_kernel {
 };
 
 struct ggml_hrx_kernel_desc {
-    const char *                                     file   = nullptr; // Path relative to kernels/.
-    const char *                                     symbol = nullptr;
-    std::vector<const char *>                        libs;
+    const ggml_hrx_loomb *                           kernel = nullptr;
     std::vector<std::pair<std::string, std::string>> config;
 };
 
