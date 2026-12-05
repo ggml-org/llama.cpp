@@ -3146,7 +3146,9 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     add_opt(common_arg(
         {"--loop-adapter"}, "FNAME",
         "looped recurrent depth adapter (GGUF from tools/loop-adapter, e.g. Looped-Qwen4-35B-A3B): re-runs the model's "
-        "core layers with the adapter's bridges, as many passes as the adapter was trained for (default: none)",
+        "core layers with the adapter's bridges, as many passes as the adapter was trained for. The extra passes get "
+        "their own caches, so saved session / slot / prompt-cache state is tied to the loop setting: state saved with "
+        "an adapter does not restore without it, or vice versa (default: none)",
         [](common_params & params, const std::string & value) {
             params.loop_adapter = value;
         }

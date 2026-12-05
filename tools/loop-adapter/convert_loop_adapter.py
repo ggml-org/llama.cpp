@@ -1,10 +1,25 @@
 #!/usr/bin/env python3
+# Copyright 2026 bong-water-water-bong
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
 # Converts a Looped-Qwen4 recurrent-depth sidecar (MLX serve format) into a GGUF adapter for qwen4exp.
 #
-# The sidecar format and the loop it parameterises come from Jason Titus' looped-qwen work, MIT licence:
+# Attribution: this reads the sidecar format defined by Jason Titus' looped-qwen work (MIT licence):
 #   https://github.com/jasontitus/loopedqwen-next (export: scripts/export_mlx_serve_loop.py; math:
 #   src/looped_qwen_next/loop_math.py) and the adapter https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B.
-# Copyright (c) Jason Titus, MIT licence (see that repository's LICENSE). This converter is our code.
+# No code from that repository is copied here.
 #
 # Input : <dir>/loop_adapter_mlx.json + loop_adapter_mlx.safetensors   (e.g. mlx/default_t3)
 # Output: a GGUF with general.type = "adapter", adapter.type = "loop", the loop geometry as KV and the 54 tensors.
