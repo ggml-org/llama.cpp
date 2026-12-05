@@ -1010,6 +1010,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     // inject target features from the target's device buffer instead of host copies (env LLAMA_DFLASH_DEV=0 disables)
     bool use_dev_features = false;
 
+    // trailing positions to inject per batch (0 = all)
+    int32_t inject_window = 0;
+
     common_speculative_impl_draft_dflash(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl_draft_dflash(params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH)
     {
@@ -1076,6 +1079,13 @@ protected:
         auto * ctx_dft = this->params.ctx_dft;
 
         const llama_model * model_dft = llama_get_model(ctx_dft);
+
+        const int32_t n_swa_dft = llama_model_n_swa(model_dft);
+        const bool is_dsv4_swa = n_swa_dft > 1 &&
+                llama_model_meta_val_str(model_dft, "dflash.hyper_connection.count", nullptr, 0) >= 0;
+        if (is_dsv4_swa) {
+            inject_window = n_swa_dft - 1 + (int32_t) llama_n_rs_seq(ctx_tgt);
+        }
 
         const int32_t n_draft_max = opt.n_draft_max;
         if (this->params.n_max > n_draft_max || this->params.n_min > n_draft_max) {
@@ -1226,7 +1236,16 @@ public:
                 continue;
             }
 
-            for (int32_t offset = 0; offset < n_rows; offset += n_ubatch) {
+            int32_t start_offset = 0;
+            if (inject_window > 0) {
+                const llama_pos pos_max = batch_in.tokens[i_batch_end[seq_id]].pos[0];
+                start_offset = n_rows;
+                while (start_offset > 0 &&
+                        (int64_t) pos_max - (int64_t) batch_in.tokens[i_batch_beg[seq_id] + start_offset - 1].pos[0] < inject_window) {
+                    --start_offset;
+                }
+            }
+            for (int32_t offset = start_offset; offset < n_rows; offset += n_ubatch) {
                 const int32_t n_chunk = std::min(n_ubatch, n_rows - offset);
 
                 if (use_dev_features) {
