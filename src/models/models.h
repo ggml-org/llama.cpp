@@ -2678,6 +2678,8 @@ struct llama_model_inkling2 : public llama_model_base {
 
     struct loop_layer {
         ggml_tensor * msg_query = nullptr;
+        // optional, replaces the controllers. a then b of a*cur + b*message, for each later pass and controller
+        ggml_tensor * gate_fixed = nullptr;
         ggml_tensor * ctrl_down[LOOP_CTRL_COUNT]   = {};
         ggml_tensor * ctrl_gain[LOOP_CTRL_COUNT]   = {};
         ggml_tensor * ctrl_forget[LOOP_CTRL_COUNT] = {};
@@ -2695,7 +2697,7 @@ struct llama_model_inkling2 : public llama_model_base {
                 ggml_tensor * history,
                 llm_graph_input_rs * inp,
                 int64_t offset);
-        ggml_tensor * control(ggml_tensor * cur, ggml_tensor * message, const loop_layer & loop, int ctrl);
+        ggml_tensor * control(ggml_tensor * cur, ggml_tensor * message, const loop_layer & loop, int ctrl, int loop_pass);
 
     protected:
         // the helpers alone, a derived graph builds its own body
@@ -2705,8 +2707,9 @@ struct llama_model_inkling2 : public llama_model_base {
         // the inputs and the token embeddings
         ggml_tensor * build_inputs();
         // cache slot il of physical layer ip; messages [LOOP_CTRL_COUNT, n_embd, n_tokens] are mixed into its inputs
+        // loop_pass counts the later passes from 0
         ggml_tensor * build_layer(int il, int ip, ggml_tensor * cur, std::vector<ggml_tensor *> & blocks,
-                ggml_tensor * messages = nullptr, const loop_layer * loop = nullptr);
+                ggml_tensor * messages = nullptr, const loop_layer * loop = nullptr, int loop_pass = 0);
         void build_output(ggml_tensor * cur, const std::vector<ggml_tensor *> & blocks);
 
         llm_graph_input_mem_hybrid_iswa_rel * inp  = nullptr;
