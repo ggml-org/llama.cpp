@@ -4476,12 +4476,13 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             }
         case GGML_OP_CONV_TRANSPOSE_1D:
             {
-                ggml_type src0_type = op->src[0]->type;
-                ggml_type src1_type = op->src[1]->type;
-                if (src0_type == GGML_TYPE_F32 && src1_type == GGML_TYPE_F32) {
-                    return true;
-                }
-                return false;
+                const ggml_tensor * src0 = op->src[0];
+                const ggml_tensor * src1 = op->src[1];
+
+                return (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16) &&
+                    src1->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
+                    ggml_is_contiguous(src0) && ggml_is_contiguous(src1) &&
+                    ggml_get_op_params_i32(op, 0) > 0;
             }
         case GGML_OP_COL2IM_1D:
             {
