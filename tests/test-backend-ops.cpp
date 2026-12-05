@@ -13674,6 +13674,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    for (int64_t n_t : {33, 63, 65}) {
+        test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {3 + n_t, 128, 1, 1}, {4, 128, 1, 1}));
+        for (bool fuse_bias : {false, true}) {
+            test_cases.emplace_back(new test_ssm_conv_bias_silu(GGML_TYPE_F32, {3 + n_t, 128, 1, 1}, {4, 128, 1, 1}, fuse_bias));
+        }
+    }
+
     // fused ssm_conv + (optional) bias_add + silu. The bias-only graph (no silu) is intentionally
     // not tested since there's no fusion for that pattern in ggml_cuda_can_fuse.
     for (int64_t d_conv : {3, 4, 7, 9}) {
