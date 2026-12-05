@@ -2400,6 +2400,35 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                     }
                     id++;
                 }
+                // a projection with MIRRORED weights after the expert sum (e.g. a latent up projection): sum_j(W*p_j) == W*sum_j(p_j)
+                // nodes of later layers can come in between, they must not use the sum and must not need an AllReduce
+                bool all_compute = true;
+                for (size_t j = 0; j < n_backends; j++) {
+                    all_compute = all_compute && (backend_ctx->backend_configs[j].nodes[i]->flags & GGML_TENSOR_FLAG_COMPUTE);
+                }
+                if (all_compute && ggml_node_get_use_count(cgraph, id) == 1) {
+                    const ggml_tensor * sum = cgraph->nodes[id];
+                    for (int ic = id + 1; ic < cgraph->n_nodes; ic++) {
+                        ggml_tensor * next = cgraph->nodes[ic];
+                        if (next->view_src != nullptr && next->view_src->op == GGML_OP_NONE && ggml_backend_buffer_is_host(next->view_src->buffer)) {
+                            continue;
+                        }
+                        if (next->op == GGML_OP_MUL_MAT && next->src[1] == sum &&
+                                ggml_backend_meta_get_split_state(next->src[0], false).axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED) {
+                            id = ic;
+                            break;
+                        }
+                        bool independent = next->view_src != sum &&
+                            ggml_backend_meta_get_split_state(next, false).axis != GGML_BACKEND_SPLIT_AXIS_PARTIAL;
+                        for (int s = 0; independent && s < GGML_MAX_SRC; s++) {
+                            independent = next->src[s] == nullptr || (next->src[s] != sum &&
+                                ggml_backend_meta_get_split_state(next->src[s], false).axis != GGML_BACKEND_SPLIT_AXIS_PARTIAL);
+                        }
+                        if (!independent) {
+                            break;
+                        }
+                    }
+                }
                 idr = id;
                 return idr;
             };
