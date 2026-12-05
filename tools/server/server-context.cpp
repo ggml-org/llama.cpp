@@ -6044,7 +6044,6 @@ private:
 
                 // drafters that fill no distribution fall back here
                 const bool use_rejection = slot.use_spec_rejection() && !slot.spec_draft_q.empty();
-                static const bool replay_verify = [] { const char * e = getenv("LLAMA_SRV_REPLAY_VERIFY"); return e != nullptr && atoi(e) != 0; }();
 
                 std::vector<llama_token> accepted;
                 {
@@ -6053,10 +6052,10 @@ private:
                     accepted = server_sample_and_accept_synth(
                             slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft,
                             synth_probs, slot.spec_synth_rng, slot.spec_is_replay);
-                } else if (slot.spec_is_replay && (slot.use_spec_rejection() || !replay_verify)) {
+                } else if (slot.spec_is_replay) {
                     // a replayed draft holds only tokens the target already chose, so it is accepted whole: verifying it again
                     // (argmax at temp 0) can disagree with the first pass (other batch shape, restored state) and restore the
-                    // checkpoint again without end, with no token emitted. LLAMA_SRV_REPLAY_VERIFY=1 restores the re-check
+                    // checkpoint again without end, with no token emitted.
                     accepted = server_accept_replay(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
                 } else if (use_rejection) {
                     accepted = common_sampler_sample_and_accept_n_rejection(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, slot.spec_draft_q);
