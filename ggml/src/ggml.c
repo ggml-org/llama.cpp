@@ -692,6 +692,20 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
         .to_float                 = (ggml_to_float_t) dequantize_row_q1_0,
         .from_float_ref           = (ggml_from_float_t) quantize_row_q1_0_ref,
     },
+    [GGML_TYPE_C1_G16_K2048] = {
+        .type_name                = "c1_g16_k2048",
+        .blck_size                = 2048,
+        .type_size                = 1152,   // 2048/2 code bytes + 2048/16 index bytes
+        .is_quantized             = true,
+        .to_float                 = NULL,   // needs its companions; the loader refuses rather than guess
+    },
+    [GGML_TYPE_C1_G16_K512] = {
+        .type_name                = "c1_g16_k512",
+        .blck_size                = 512,
+        .type_size                = 288,    // 512/2 + 512/16
+        .is_quantized             = true,
+        .to_float                 = NULL,
+    },
     [GGML_TYPE_Q4_0_ROCMFP4] = {
         .type_name                = "q4_0_rocmfp4",
         .blck_size                = QK_ROCMFP4,

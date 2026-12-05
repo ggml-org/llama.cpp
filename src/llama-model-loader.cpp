@@ -593,6 +593,12 @@ llama_model_loader::llama_model_loader(
             // ROCmFP4/ROCmFPX tensors have a CPU reference dequant but no vec_dot, so a model that carries
             // them cannot be computed anywhere yet. Refuse it here with a name, not later with a placement
             // error or a NULL vec_dot (engine#3851).
+            if (cur->type == GGML_TYPE_C1_G16_K2048 || cur->type == GGML_TYPE_C1_G16_K512) {
+                throw std::runtime_error(format(
+                        "tensor '%s' is a C1_G16 tensor (ggml type %d): it decodes only with its c1_rows and "
+                        "c1_table companions, and is not served yet (engine#3853)",
+                        tensor_name.c_str(), (int) cur->type));
+            }
             if (cur->type == GGML_TYPE_Q4_0_ROCMFP4 || cur->type == GGML_TYPE_Q4_0_ROCMFP4_FAST) {
                 throw std::runtime_error(format(
                         "tensor '%s' is a ROCmFP4 tensor (ggml type %d): these can be dequantised, not served yet (engine#3851)",
@@ -800,6 +806,12 @@ llama_model_loader::llama_model_loader(
             // ROCmFP4/ROCmFPX tensors have a CPU reference dequant but no vec_dot, so a model that carries
             // them cannot be computed anywhere yet. Refuse it here with a name, not later with a placement
             // error or a NULL vec_dot (engine#3851).
+            if (cur->type == GGML_TYPE_C1_G16_K2048 || cur->type == GGML_TYPE_C1_G16_K512) {
+                throw std::runtime_error(format(
+                        "tensor '%s' is a C1_G16 tensor (ggml type %d): it decodes only with its c1_rows and "
+                        "c1_table companions, and is not served yet (engine#3853)",
+                        tensor_name.c_str(), (int) cur->type));
+            }
             if (cur->type == GGML_TYPE_Q4_0_ROCMFP4 || cur->type == GGML_TYPE_Q4_0_ROCMFP4_FAST) {
                 throw std::runtime_error(format(
                         "tensor '%s' is a ROCmFP4 tensor (ggml type %d): these can be dequantised, not served yet (engine#3851)",
