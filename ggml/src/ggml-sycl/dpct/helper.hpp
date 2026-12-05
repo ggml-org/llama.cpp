@@ -870,13 +870,6 @@ namespace dpct
         if (enable_exception_handler) {
           eh = exception_handler;
         }
-        if (getenv("GGML_SYCL_QUEUE_PROFILING") != nullptr) {   // GPU timestamps on events (GGML_SYCL_OP_TIMING=3)
-          _queues.push_back(explicit_queue_context(*this) ?
-              sycl::queue(explicit_queue_context_get(*this), *this, eh,
-                          sycl::property_list(sycl::property::queue::enable_profiling(), properties...)) :
-              sycl::queue(*this, eh, sycl::property_list(sycl::property::queue::enable_profiling(), properties...)));
-          return _queues.back();
-        }
         _queues.push_back(explicit_queue_context(*this) ?
             sycl::queue(explicit_queue_context_get(*this), *this, eh,
             sycl::property_list(
@@ -902,13 +895,6 @@ namespace dpct
         sycl::async_handler eh = {};
         if (enable_exception_handler) {
           eh = exception_handler;
-        }
-        if (getenv("GGML_SYCL_QUEUE_PROFILING") != nullptr) {   // GPU timestamps on events (GGML_SYCL_OP_TIMING=3)
-          _queues.push_back(explicit_queue_context(device) ?
-              sycl::queue(explicit_queue_context_get(device), device, eh,
-                          sycl::property_list(sycl::property::queue::enable_profiling(), properties...)) :
-              sycl::queue(device, eh, sycl::property_list(sycl::property::queue::enable_profiling(), properties...)));
-          return _queues.back();
         }
         _queues.push_back(explicit_queue_context(device) ?
             sycl::queue(explicit_queue_context_get(device), device, eh,
