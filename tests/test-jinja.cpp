@@ -1498,6 +1498,13 @@ static void test_literals(testing & t) {
         "1.0 1e+308 inf"
     );
 
+    // {{ x }} and ~ write a float as Python's str() does, the same as |string
+    test_template(t, "float output",
+        "{{ a }} {{ b }} {{ c }} {{ d }} {{ e }} {{ f }} {{ 'x=' ~ b }} {{ [b, a]|string }} {{ [a, b]|join(',') }}",
+        {{"a", 5e-07}, {"b", 40.6892494}, {"c", 0.30000000000000004}, {"d", 1e20}, {"e", 1.0}, {"f", -0.0}},
+        "5e-07 40.6892494 0.30000000000000004 1e+20 1.0 -0.0 x=40.6892494 [40.6892494, 5e-07] 5e-07,40.6892494"
+    );
+
     // json.dumps writes NaN and Infinity, str() writes nan and inf
     test_template(t, "nan and inf",
         "{{ [p|float, n|float, q|float]|tojson }} {{ {p|float: 1}|tojson }} {{ p|float|string }} {{ n|float|string }} {{ q|float|safe }}",
