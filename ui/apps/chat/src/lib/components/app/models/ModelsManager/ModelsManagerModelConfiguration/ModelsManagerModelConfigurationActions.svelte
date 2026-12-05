@@ -2,6 +2,7 @@
 	import { Button } from '@ggml-org/llama-ui/ui/button';
 	import {
 		Compass,
+		Download,
 		Eject,
 		Loader2,
 		MessageSquare,
@@ -11,6 +12,7 @@
 		SquarePen,
 		Trash2
 	} from '@lucide/svelte';
+	import { ServerModelStatus } from '#lib/enums/index.ts';
 	import { conversationsStore, deviceStore, uiStore } from '#lib/stores/index.ts';
 
 	interface Props {
@@ -19,7 +21,7 @@
 		isDownload?: boolean;
 		isDownloadPaused?: boolean;
 		isLoaded: boolean;
-		isLoading: boolean;
+		status: ServerModelStatus | null;
 		/** Opens the manager dialog on the Discover view, focused on this model's repo. */
 		onSeeInDiscover?: () => void;
 		/** Confirm-cancel dialog on the pane, so nothing deletes without a click. */
@@ -37,7 +39,7 @@
 		isDownload = false,
 		isDownloadPaused = false,
 		isLoaded,
-		isLoading,
+		status,
 		onRequestCancelDownload,
 		onSeeInDiscover,
 		onToggleDownload,
@@ -115,12 +117,12 @@
 			{#if canToggleLoad}
 				<Button
 					class="flex-1 gap-1.5"
-					disabled={isLoading}
+					disabled={status === ServerModelStatus.LOADING}
 					onclick={onToggleLoad}
 					{size}
 					variant="outline"
 				>
-					{#if isLoading}
+					{#if status === ServerModelStatus.LOADING}
 						<Loader2 class="size-icon-md animate-spin" />
 
 						Loading...
@@ -128,6 +130,10 @@
 						<Eject class="size-icon-md" />
 
 						Unload model
+					{:else if status === ServerModelStatus.REQUIRES_DOWNLOAD}
+						<Download class="size-icon-md" />
+
+						Download and load model
 					{:else}
 						<Power class="size-icon-md" />
 

@@ -42,6 +42,16 @@
 
 // the suffix of the file a download writes until it completes
 static const std::string PARTIAL_SUFFIX = ".downloadInProgress";
+enum download_status : int {
+    DOWNLOAD_STATUS_FAILED                = -1,
+    DOWNLOAD_STATUS_OK                    = 200,
+    DOWNLOAD_STATUS_PARTIAL_CONTENT       = 206,
+    DOWNLOAD_STATUS_MULTIPLE_CHOICES      = 300,
+    DOWNLOAD_STATUS_NOT_MODIFIED          = 304,
+    DOWNLOAD_STATUS_BAD_REQUEST           = 400,
+    DOWNLOAD_STATUS_NOT_FOUND             = 404,
+    DOWNLOAD_STATUS_RANGE_NOT_SATISFIABLE = 416,
+};
 
 static void write_etag(const std::string & path, const std::string & etag) {
     const std::string etag_path = path + ".etag";
@@ -65,7 +75,7 @@ static std::string read_etag(const std::string & path) {
 }
 
 static bool is_http_status_ok(int status) {
-    return status >= 200 && status < 400;
+    return status >= DOWNLOAD_STATUS_OK && status < DOWNLOAD_STATUS_BAD_REQUEST;
 }
 
 std::pair<std::string, std::string> common_download_split_repo_tag(const std::string & hf_repo_with_tag) {
@@ -210,9 +220,9 @@ static bool common_pull_file(httplib::Client & cli,
 
     auto res = cli.Get(resolve_path, headers,
         [&](const httplib::Response &response) {
-            if (p.downloaded > 0 && response.status != 206) {
+            if (p.downloaded > 0 && response.status != DOWNLOAD_STATUS_PARTIAL_CONTENT) {
                 LOG_WRN("%s: server did not respond with 206 Partial Content for a resume request. Status: %d\n", func, response.status);
-                if (response.status == 416 || response.status == 200) {
+                if (response.status == DOWNLOAD_STATUS_RANGE_NOT_SATISFIABLE || response.status == DOWNLOAD_STATUS_OK) {
                     // the kept partial cannot be resumed: 416 for a complete or stale one,
                     // 200 from a server that ignores the range; drop it, so the next
                     // attempt starts over instead of wedging on the same answer
@@ -221,7 +231,7 @@ static bool common_pull_file(httplib::Client & cli,
                 }
                 return false;
             }
-            if (p.downloaded == 0 && response.status != 200) {
+            if (p.downloaded == 0 && response.status != DOWNLOAD_STATUS_OK) {
                 LOG_WRN("%s: download received non-successful status code: %d\n", func, response.status);
                 return false;
             }
@@ -299,9 +309,10 @@ static int common_download_file_single_online(const std::string & url,
     // the completion callback may itself take the same lock (the HF cache
     // finalizes blobs under it), so every exit goes through finish()
     common_file_lock lock(path_lock);
-    auto finish = [&](int status) {
+    auto finish = [&](download_status status) {
         lock.close();
         if (opts.callback) {
+            p.cached = status == DOWNLOAD_STATUS_NOT_MODIFIED;
             opts.callback->on_done(p, is_http_status_ok(status));
         }
         return status;
@@ -314,7 +325,7 @@ static int common_download_file_single_online(const std::string & url,
 
     if (skip_etag && cache_hit()) {
         LOG_DBG("%s: using cached file: %s\n", __func__, path.c_str());
-        return finish(304); // 304 Not Modified - fake cached response
+        return finish(DOWNLOAD_STATUS_NOT_MODIFIED);
     }
 
     // take the lock before touching the cache, so two processes cannot race on the same file
@@ -326,7 +337,7 @@ static int common_download_file_single_online(const std::string & url,
             }
             return !(opts.callback && opts.callback->is_cancelled());
         })) {
-        return finish(-1);
+        return finish(DOWNLOAD_STATUS_FAILED);
     }
 
     // under the lock: another process may have finished while we waited
@@ -334,7 +345,7 @@ static int common_download_file_single_online(const std::string & url,
 
     if (file_exists && skip_etag) {
         LOG_DBG("%s: using cached file: %s\n", __func__, path.c_str());
-        return finish(304); // 304 Not Modified - fake cached response
+        return finish(DOWNLOAD_STATUS_NOT_MODIFIED);
     }
 
     auto [cli, parts] = common_http_client(url);
@@ -359,13 +370,13 @@ static int common_download_file_single_online(const std::string & url,
     }
 
     auto head = cli.Head(parts.path);
-    if (!head || head->status < 200 || head->status >= 300) {
-        LOG_TRC("%s: HEAD failed, status: %d\n", __func__, head ? head->status : -1);
+    if (!head || head->status < DOWNLOAD_STATUS_OK || head->status >= DOWNLOAD_STATUS_MULTIPLE_CHOICES) {
+        LOG_TRC("%s: HEAD failed, status: %d\n", __func__, head ? head->status : DOWNLOAD_STATUS_FAILED);
         if (file_exists) {
             LOG_TRC("%s: using cached file (HEAD failed): %s\n", __func__, path.c_str());
-            return finish(304); // 304 Not Modified - fake cached response
+            return finish(DOWNLOAD_STATUS_NOT_MODIFIED);
         }
-        return finish(head ? head->status : -1);
+        return finish(head ? static_cast<download_status>(head->status) : DOWNLOAD_STATUS_FAILED);
     }
 
     std::string etag;
@@ -389,16 +400,16 @@ static int common_download_file_single_online(const std::string & url,
     if (file_exists) {
         if (etag.empty()) {
             LOG_DBG("%s: using cached file (no server etag): %s\n", __func__, path.c_str());
-            return finish(304); // 304 Not Modified - fake cached response
+            return finish(DOWNLOAD_STATUS_NOT_MODIFIED);
         }
         if (!last_etag.empty() && last_etag == etag) {
             LOG_DBG("%s: using cached file (same etag): %s\n", __func__, path.c_str());
-            return finish(304); // 304 Not Modified - fake cached response
+            return finish(DOWNLOAD_STATUS_NOT_MODIFIED);
         }
         // pass this point, the file exists but is different from the server version, so we need to redownload it
         if (remove(path.c_str()) != 0) {
             LOG_ERR("%s: unable to delete file: %s\n", __func__, path.c_str());
-            return finish(-1);
+            return finish(DOWNLOAD_STATUS_FAILED);
         }
     }
 
@@ -415,7 +426,7 @@ static int common_download_file_single_online(const std::string & url,
             LOG_WRN("%s: partial file does not match the server etag, discarding it: %s\n", __func__, path_temporary.c_str());
             if (remove(path_temporary.c_str()) != 0) {
                 LOG_ERR("%s: unable to delete file: %s\n", __func__, path_temporary.c_str());
-                return finish(-1);
+                return finish(DOWNLOAD_STATUS_FAILED);
             }
         }
         write_etag(path_temporary, etag);
@@ -474,7 +485,7 @@ static int common_download_file_single_online(const std::string & url,
         LOG_ERR("%s: download failed after %d attempts\n", __func__, max_attempts);
     }
 
-    return finish(success ? head->status : -1);
+    return finish(success ? static_cast<download_status>(head->status) : DOWNLOAD_STATUS_FAILED);
 }
 
 std::pair<long, std::vector<char>> common_remote_get_content(const std::string          & url_in,
@@ -516,7 +527,8 @@ std::pair<long, std::vector<char>> common_remote_get_content(const std::string  
             throw std::runtime_error("error: cannot make GET request");
         }
 
-        if (params.resolve_host && res->status >= 300 && res->status < 400 && res->has_header("Location")) {
+        if (params.resolve_host && res->status >= DOWNLOAD_STATUS_MULTIPLE_CHOICES &&
+            res->status < DOWNLOAD_STATUS_BAD_REQUEST && res->has_header("Location")) {
             if (n_redirects >= max_redirects) {
                 throw std::runtime_error("error: too many redirects");
             }
@@ -543,7 +555,7 @@ int common_download_file_single(const std::string & url,
 
     if (!std::filesystem::exists(path)) {
         LOG_ERR("%s: required file is not available in cache (offline mode): %s\n", __func__, path.c_str());
-        return -1;
+        return DOWNLOAD_STATUS_FAILED;
     }
 
     LOG_DBG("%s: using cached file (offline mode): %s\n", __func__, path.c_str());
@@ -557,7 +569,7 @@ int common_download_file_single(const std::string & url,
         opts.callback->on_done(p, true);
     }
 
-    return 304; // Not Modified - fake cached response
+    return DOWNLOAD_STATUS_NOT_MODIFIED;
 }
 
 struct gguf_split_info {
@@ -941,7 +953,7 @@ static std::string common_docker_get_token(const std::string & repo) {
     common_remote_params params;
     auto                 res = common_remote_get_content(url, params);
 
-    if (res.first != 200) {
+    if (res.first != DOWNLOAD_STATUS_OK) {
         throw std::runtime_error("Failed to get Docker registry token, HTTP code: " + std::to_string(res.first));
     }
 
@@ -1004,7 +1016,7 @@ std::string common_docker_resolve_model(const std::string & docker) {
             "application/vnd.docker.distribution.manifest.v2+json,application/vnd.oci.image.manifest.v1+json"
         });
         auto manifest_res = common_remote_get_content(manifest_url, manifest_params);
-        if (manifest_res.first != 200) {
+        if (manifest_res.first != DOWNLOAD_STATUS_OK) {
             throw std::runtime_error("Failed to get Docker manifest, HTTP code: " + std::to_string(manifest_res.first));
         }
 

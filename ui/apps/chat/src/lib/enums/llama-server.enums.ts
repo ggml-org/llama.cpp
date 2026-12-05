@@ -22,6 +22,7 @@ export enum ServerModelStatus {
 	INCOMPLETE = 'incomplete',
 	LOADED = 'loaded',
 	LOADING = 'loading',
+	REQUIRES_DOWNLOAD = 'requires_download',
 	SLEEPING = 'sleeping',
 	UNLOADED = 'unloaded'
 }

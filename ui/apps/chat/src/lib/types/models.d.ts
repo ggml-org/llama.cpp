@@ -3,7 +3,7 @@ import type {
 	ModelModalities
 } from '@ggml-org/llama-ui/models';
 import type { ModelSidecar } from '#lib/constants/model-id.constants.ts';
-import type { ApiModelDataEntry, ApiModelDetails, ApiModelLoadStage } from '#lib/types/api.js';
+import type { ApiModelDataEntry, ApiModelDetails, ApiModelsSseProgress } from '#lib/types/api.js';
 
 export type { ModelModalities } from '@ggml-org/llama-ui/models';
 
@@ -30,12 +30,7 @@ export interface ModelOption {
 	tags?: string[];
 }
 
-/** UI-only load progress for one model, driven by the /models/sse feed. */
-export interface ModelLoadProgress {
-	stages: ApiModelLoadStage[];
-	current: ApiModelLoadStage;
-	value: number;
-}
+export type ModelLoadProgress = ApiModelsSseProgress;
 
 /** Per-file bytes of an in-flight download. */
 export interface ModelDownloadFileProgress {

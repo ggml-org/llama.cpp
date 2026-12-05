@@ -1,6 +1,8 @@
 <script lang="ts">
+	import Download from '@lucide/svelte/icons/download';
 	import { ActionIcon } from '#lib/components/app/index.ts';
 	import { ICON_CLASS_DEFAULT, MODEL_LOAD_ICONS } from '#lib/constants/index.ts';
+	import { ServerModelStatus } from '#lib/enums/index.ts';
 	import { modelsStore } from '#lib/stores/index.ts';
 	import type { ModelOption } from '#lib/types/models.js';
 
@@ -27,6 +29,10 @@
 		revealOnHover = true,
 		showAction = true
 	}: Props = $props();
+
+	let needsDownload = $derived(
+		modelsStore.getModelStatus(option.model) === ServerModelStatus.REQUIRES_DOWNLOAD
+	);
 </script>
 
 <div class={['flex w-5 shrink-0 items-center justify-center', className]}>
@@ -96,11 +102,11 @@
 			{#if isFailed}
 				<ActionIcon
 					class="size-icon-lg text-fg-danger hover:text-foreground"
-					icon={MODEL_LOAD_ICONS.retry}
+					icon={needsDownload ? Download : MODEL_LOAD_ICONS.retry}
 					iconSize="size-icon-md"
 					onclick={() => modelsStore.status.load(option.model)}
 					stopPropagationOnClick
-					tooltip="Retry loading model"
+					tooltip={needsDownload ? 'Download and load model' : 'Retry loading model'}
 					tooltipAsTitle
 				/>
 			{:else if isLoaded || isSleeping}
@@ -116,11 +122,11 @@
 			{:else}
 				<ActionIcon
 					class="size-icon-lg hover:text-foreground"
-					icon={MODEL_LOAD_ICONS.load}
+					icon={needsDownload ? Download : MODEL_LOAD_ICONS.load}
 					iconSize="size-icon-md"
 					onclick={() => modelsStore.status.load(option.model)}
 					stopPropagationOnClick
-					tooltip="Load model"
+					tooltip={needsDownload ? 'Download and load model' : 'Load model'}
 					tooltipAsTitle
 				/>
 			{/if}

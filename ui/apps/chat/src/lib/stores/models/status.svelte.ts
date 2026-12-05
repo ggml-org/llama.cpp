@@ -16,7 +16,8 @@ import {
 	ModelAuxSidecar,
 	ModelDownloadStopRequest,
 	ServerModelsSseEventType,
-	ServerModelStatus
+	ServerModelStatus,
+	ServerModelSource
 } from '#lib/enums/index.ts';
 import { HuggingFaceService } from '#lib/services/huggingface.service.ts';
 import { ModelsService } from '#lib/services/models.service.ts';
@@ -155,7 +156,7 @@ export class ModelStatusManager {
 	/** Models whose load the user cancelled; the failure the force-kill triggers is intentional, not a load failure. */
 	private loadCancelRequests = new SvelteSet<string>();
 	private loadingStates = new SvelteMap<string, boolean>();
-	private loadProgress = new SvelteMap<string, ModelLoadProgress>();
+	private loadProgress = new SvelteMap<string, ModelLoadProgress | null>();
 	/** Paused downloads with their last reported progress, or null when none arrived before the pause. */
 	private pausedDownloads = new SvelteMap<string, ModelDownloadProgress | null>();
 	/** Models with a download POST in flight, so a second click cannot post again. */
@@ -445,7 +446,11 @@ export class ModelStatusManager {
 	}
 
 	getLoadProgress(modelId: string): ModelLoadProgress | null {
-		return this.loadProgress.get(modelId) ?? null;
+		const live = this.loadProgress.get(modelId);
+
+		return live === undefined
+			? (this.host.routerModels.find((model) => model.id === modelId)?.status.progress ?? null)
+			: live;
 	}
 
 	getPausedDownloadProgress(repoWithTag: string): ModelDownloadProgress | null {
@@ -770,13 +775,20 @@ export class ModelStatusManager {
 		this.setRouterModelStatus(model, status);
 
 		if (status === ServerModelStatus.LOADING) {
-			if (data.progress) this.loadProgress.set(model, data.progress);
+			this.loadProgress.set(model, data.progress ?? null);
 		} else {
 			this.loadProgress.delete(model);
 		}
 
 		if (status === ServerModelStatus.LOADED) {
 			void this.host.props.updateModelModalities(model);
+		} else if (
+			status === ServerModelStatus.UNLOADED &&
+			this.host.routerModels.some(
+				(entry) => entry.id === model && entry.source === ServerModelSource.PRESET
+			)
+		) {
+			void this.host.fetchRouterModels();
 		}
 
 		const failed =
@@ -882,7 +894,7 @@ export class ModelStatusManager {
 
 		const next = [...this.host.routerModels];
 
-		next[idx] = { ...current, status: { ...current.status, value: status } };
+		next[idx] = { ...current, status: { ...current.status, value: status, progress: undefined } };
 		this.host.routerModels = next;
 	}
 

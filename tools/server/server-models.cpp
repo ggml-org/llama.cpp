@@ -554,6 +554,41 @@ static std::string model_hf_repo(const server_model_meta & meta) {
     return meta.source == SERVER_MODEL_SOURCE_CACHE ? meta.name : "";
 }
 
+static bool preset_requires_download(const server_model_meta & meta) {
+    if (meta.source != SERVER_MODEL_SOURCE_PRESET) {
+        return false;
+    }
+
+    common_params params;
+    try {
+        meta.preset.apply_to_params(params, {
+            "LLAMA_ARG_MODEL", "LLAMA_ARG_MODEL_URL", "LLAMA_ARG_HF_REPO", "LLAMA_ARG_HF_FILE",
+            "LLAMA_ARG_MMPROJ", "LLAMA_ARG_MMPROJ_URL", "LLAMA_ARG_MMPROJ_AUTO",
+            "LLAMA_ARG_SPEC_TYPE", "LLAMA_ARG_SPEC_DRAFT_HF_REPO", "LLAMA_ARG_SPEC_DRAFT_MODEL",
+        });
+        if (params.model.hf_repo.empty() && params.model.url.empty()) {
+            return false;
+        }
+
+        params.offline = true;
+        auto handler = common_models_handler_init(params, LLAMA_EXAMPLE_SERVER);
+        common_models_handler_apply(handler, params);
+
+        const auto files_exist = [](const std::string & path) {
+            const auto parts = common_download_get_all_parts(path);
+            return !path.empty() && std::all_of(parts.begin(), parts.end(), [](const std::string & part) {
+                return std::filesystem::is_regular_file(part);
+            });
+        };
+        const auto & draft = params.speculative.draft.mparams;
+        return !files_exist(params.model.path) ||
+            (!params.no_mmproj && !params.mmproj.path.empty() && !files_exist(params.mmproj.path)) ||
+            (!draft.hf_repo.empty() && !files_exist(draft.path));
+    } catch (const std::exception &) {
+        return !params.model.hf_repo.empty() || !params.model.url.empty();
+    }
+}
+
 // the sidecar kinds of a HF repo present on disk, as the offline plan resolves them
 static json cached_sidecars(const std::string & hf_repo) {
     common_params_model model;
@@ -1231,6 +1266,7 @@ void server_models::load(const std::string & name, const load_options & opts) {
     inst.meta.port        = common_http_get_free_port();
     inst.meta.status      = SERVER_MODEL_STATUS_LOADING;
     inst.meta.loaded_info = json{};
+    inst.meta.progress    = json{};
     inst.meta.last_used   = ggml_time_ms();
 
     if (inst.meta.port <= 0) {
@@ -1443,9 +1479,7 @@ void server_models::update_status(const std::string & name, const update_status_
                 }
             }
         }
-        if (!args.progress.is_null()) {
-            meta.progress = args.progress;
-        }
+        meta.progress = args.progress;
         switch (args.status) {
             case SERVER_MODEL_STATUS_LOADED:   sched->on_ready(lk, name, args.memory); break;
             case SERVER_MODEL_STATUS_SLEEPING: sched->on_sleeping(lk, name);           break;
@@ -2223,14 +2257,20 @@ void server_models_routes::init_routes() {
         // a download on its way has no files to resolve yet, only the kinds it pulls
         const auto unfinished = models.unfinished_downloads_get();
 
-        for (const auto & meta : all_models) {
+        for (auto & meta : all_models) {
             if (meta.hidden) {
                 continue; // cache model deduplicated by a preset
+            }
+            if (meta.status == SERVER_MODEL_STATUS_UNLOADED && preset_requires_download(meta)) {
+                meta.status = SERVER_MODEL_STATUS_REQUIRES_DOWNLOAD;
             }
             json status {
                 {"value",  server_model_status_to_string(meta.status)},
                 {"args",   meta.args},
             };
+            if (meta.status == SERVER_MODEL_STATUS_LOADING && !meta.progress.is_null()) {
+                status["progress"] = meta.progress;
+            }
             if (!meta.preset.name.empty()) {
                 common_preset preset_copy = meta.preset;
                 unset_reserved_args(preset_copy, false);
@@ -2256,10 +2296,8 @@ void server_models_routes::init_routes() {
                 {"architecture",  meta.architecture},
                 {"source",        server_model_source_to_string(meta.source)},
                 {"can_remove",    meta.source == SERVER_MODEL_SOURCE_CACHE},
-                // {"need_download", meta.need_download},
                 // TODO: add other fields from the GGUF metadata
             };
-
             if (meta.n_ctx_train > 0) {
                 model_info["context_length"] = meta.n_ctx_train;
             }

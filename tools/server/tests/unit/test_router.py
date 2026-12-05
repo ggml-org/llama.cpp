@@ -1,5 +1,6 @@
 import shutil
 import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 from utils import *
 
@@ -620,6 +621,106 @@ def _own_cache(name: str) -> str:
     shutil.rmtree(path, ignore_errors=True)
     os.makedirs(path)
     return path
+
+
+def test_router_preset_download_progress(tmp_path):
+    release = threading.Event()
+    reveal_shard_size = threading.Event()
+    first_shard = "/sharded-00001-of-00002.gguf"
+    second_shard = "/sharded-00002-of-00002.gguf"
+    payloads = {
+        first_shard: b"x" * 32,
+        second_shard: b"x" * 64,
+        "/single.gguf": b"x" * 128,
+    }
+
+    class ModelFile(BaseHTTPRequestHandler):
+        def do_HEAD(self):
+            if self.path == second_shard and not reveal_shard_size.wait(30):
+                self.send_error(504)
+                return
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(payloads[self.path])))
+            self.end_headers()
+
+        def do_GET(self):
+            self.do_HEAD()
+            if self.path == first_shard or release.wait(30):
+                self.wfile.write(payloads[self.path])
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), ModelFile) as source:
+        threading.Thread(target=source.serve_forever, daemon=True).start()
+        model_id = "cold-sharded"
+        other_id = "cold-single"
+        preset = tmp_path / "models.ini"
+        preset.write_text(
+            f"[{model_id}]\nmodel-url = http://127.0.0.1:{source.server_port}{first_shard}\n"
+            f"[{other_id}]\nmodel-url = http://127.0.0.1:{source.server_port}/single.gguf\n"
+        )
+        server.offline = False
+        server.models_max = 2
+        server.models_preset = str(preset)
+        server.llama_cache = str(tmp_path / "cache")
+        stop = threading.Event()
+        ready = threading.Event()
+        events = []
+
+        def get_model(name):
+            res = server.make_request("GET", "/models")
+            assert res.status_code == 200
+            return next(row for row in res.body["data"] if row["id"] == name)
+
+        def check_progress(name, downloaded, total):
+            progress = {
+                "current": "download",
+                "downloaded_bytes": downloaded,
+                "total_bytes": total,
+            }
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                if any(
+                    e["event"] == "status_change"
+                    and e["model"] == name
+                    and e["data"].get("progress") == progress
+                    for e in events
+                ):
+                    break
+                time.sleep(0.01)
+            else:
+                pytest.fail(f"Missing progress for {name}: {progress}")
+
+            model = get_model(name)
+            status = model["status"]
+            assert status["value"] == "loading"
+            assert status["progress"] == progress
+
+        try:
+            server.start()
+            threading.Thread(target=_listen_sse, args=(server, events, stop, ready), daemon=True).start()
+            assert ready.wait(10)
+            for name in (model_id, other_id):
+                assert get_model(name)["status"]["value"] == "requires_download"
+                res = server.make_request("POST", "/models/load", data={"model": name})
+                assert res.status_code == 200
+
+            check_progress(model_id, len(payloads[first_shard]), 0)
+            check_progress(other_id, 0, len(payloads["/single.gguf"]))
+            reveal_shard_size.set()
+            check_progress(model_id, len(payloads[first_shard]), len(payloads[first_shard]) + len(payloads[second_shard]))
+
+            release.set()
+            for name in (model_id, other_id):
+                _wait_for_model_status(name, {"unloaded"}, timeout=10)
+                model = get_model(name)
+                assert "progress" not in model["status"]
+
+            (tmp_path / "cache" / second_shard.lstrip("/")).unlink()
+            assert get_model(model_id)["status"]["value"] == "requires_download"
+        finally:
+            reveal_shard_size.set()
+            release.set()
+            stop.set()
+            source.shutdown()
 
 
 def test_router_download_model():

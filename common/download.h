@@ -21,6 +21,8 @@ struct common_download_progress {
 class common_download_callback {
 public:
     virtual ~common_download_callback() = default;
+    // Announced before the model's download tasks run in parallel.
+    virtual void on_schedule(const std::string & /* url */) {}
     virtual void on_start(const common_download_progress & p) = 0;
     virtual void on_update(const common_download_progress & p) = 0;
     virtual void on_done(const common_download_progress & p, bool ok) = 0;
