@@ -813,24 +813,32 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oo
                     break;
                 }
 
+                const half2 * row_ptr = nullptr;
+                if constexpr (use_sparse) {
+                    const int32_t index = i < i_sup ? indices[k_VKQ_0 + i] : -1;
+                    if (index >= 0) {
+                        row_ptr = KV + int64_t(index)*stride_KV;
+                    }
+                } else if (!oob_check || i < i_sup) {
+                    if constexpr (KV_indirection) {
+                        const int64_t i_KV = indices ? max(indices[k_VKQ_0 + i], 0) : k_VKQ_0 + i;
+                        row_ptr = KV + i_KV*stride_KV;
+                    } else {
+                        row_ptr = KV + int64_t(k_VKQ_0 + i)*stride_KV;
+                    }
+                }
+
                 const __align__(16) half2 zero[cpy_ne] = {{0.0f, 0.0f}};
+                GGML_UNUSED(zero);
 #pragma unroll
                 for (int k0 = k0_start; k0 < k0_stop; k0 += stride_k) {
                     const int k = k0 + (stride_k == warp_size ? threadIdx.x : threadIdx.x % stride_k);
 
                     const half2 * src;
-                    if constexpr (use_sparse) {
-                        const int32_t index = i < i_sup ? indices[k_VKQ_0 + i] : -1;
-                        src = index >= 0 ? KV + int64_t(index)*stride_KV + k*cpy_ne : zero;
-                    } else if (!oob_check || i < i_sup) {
-                        if constexpr (KV_indirection) {
-                            const int64_t i_KV = indices ? max(indices[k_VKQ_0 + i], 0) : k_VKQ_0 + i;
-                            src = KV + i_KV*stride_KV + k*cpy_ne;
-                        } else {
-                            src = KV + int64_t(k_VKQ_0 + i)*stride_KV + k*cpy_ne;
-                        }
+                    if constexpr (use_sparse || oob_check) {
+                        src = row_ptr ? row_ptr + k*cpy_ne : zero;
                     } else {
-                        src = zero;
+                        src = row_ptr + k*cpy_ne;
                     }
 
                     half2 * dst;
