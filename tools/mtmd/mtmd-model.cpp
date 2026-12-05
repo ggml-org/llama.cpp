@@ -3582,6 +3582,10 @@ struct mtmd_model_loader {
                     }
                     c.s3tok_down_w = get_tensor("a.s3tok.quantizer._codebook.project_down.weight");
                     c.s3tok_down_b = get_tensor("a.s3tok.quantizer._codebook.project_down.bias");
+                    if (c.s3tok_down_w->ne[1] != 8 || c.s3tok_down_w->ne[2] != 1 || c.s3tok_down_w->ne[3] != 1 ||
+                        c.s3tok_down_b->ne[0] != 8 || !ggml_is_vector(c.s3tok_down_b)) {
+                        throw std::runtime_error("Chatterbox tokenizer projection must have eight output channels");
+                    }
 
                     // read on the host: embedding tables, source module
                     for (ggml_tensor * t = ggml_get_first_tensor(ctx_meta.get()); t; t = ggml_get_next_tensor(ctx_meta.get(), t)) {

@@ -11,6 +11,8 @@
 
 #include <algorithm>
 #include <cfloat>
+#include <climits>
+#include <limits>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -3146,9 +3148,20 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
     if (model.proj_type == PROJECTOR_TYPE_CHATTERBOX && params->gen_process == MTMD_SUBCTX_GEN_PROCESS_TOKENIZE) {
         ggml_tensor * fsq = ggml_graph_get_tensor(gf, "out_fsq");
         GGML_ASSERT(fsq != nullptr && params->out_codes);
+        if (fsq->type != GGML_TYPE_F32 || fsq->ne[0] != 8 || fsq->ne[1] <= 0 || fsq->ne[1] > INT_MAX ||
+            fsq->ne[2] != 1 || fsq->ne[3] != 1 || !ggml_is_contiguous(fsq) ||
+            (uint64_t) fsq->ne[1] > std::numeric_limits<size_t>::max() / (8 * sizeof(float))) {
+            LOG_ERR("%s: invalid Chatterbox tokenizer output shape or type\n", __func__);
+            return false;
+        }
         const int n_tok = (int) fsq->ne[1];
         std::vector<float> h((size_t) 8 * n_tok);
-        ggml_backend_tensor_get(fsq, h.data(), 0, ggml_nbytes(fsq));
+        const size_t n_bytes = ggml_nbytes(fsq);
+        if (n_bytes > h.size() * sizeof(float)) {
+            LOG_ERR("%s: Chatterbox tokenizer output exceeds the readback buffer\n", __func__);
+            return false;
+        }
+        ggml_backend_tensor_get(fsq, h.data(), 0, n_bytes);
 
         // fsq round to base 3: h in (-1, 1) maps to digits {0, 1, 2}
         params->out_codes->resize(n_tok);
