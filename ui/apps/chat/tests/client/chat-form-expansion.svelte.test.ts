@@ -123,6 +123,15 @@ describe('ChatForm expansion', () => {
 		expect(isExpanded()).toBe(true);
 	});
 
+	it('keeps a one-line message put back after a failed send small', async () => {
+		const { component, isExpanded } = await renderForm('hi');
+
+		component.expandForMessage();
+		await tick();
+
+		expect(isExpanded()).toBe(false);
+	});
+
 	it('expands on a phone only by hand', async () => {
 		await page.viewport(PHONE.width, PHONE.height);
 
