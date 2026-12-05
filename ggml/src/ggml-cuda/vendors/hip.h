@@ -344,6 +344,7 @@ static __device__ __forceinline__ uint32_t ggml_hip_perm(const uint32_t hi, cons
 #define GGML_HIP_DPP_WAVE_ROR_1      0x13c // wave_ror:1
 
 // DS swizzle mask codes.
+#define GGML_HIP_SWIZZLE_SWAP4       0x101F // XOR4 within each 32-lane group
 #define GGML_HIP_SWIZZLE_SWAP16      0x401F // XOR16 within each 32-lane group
 
 template <int dpp_ctrl, typename T>
@@ -352,6 +353,15 @@ static __device__ __forceinline__ T ggml_hip_dpp_update(T x) {
     union { T t; int i; } value;
     value.t = x;
     value.i = __builtin_amdgcn_update_dpp(value.i, value.i, dpp_ctrl, 0xf, 0xf, true);
+    return value.t;
+}
+
+template <int lane, typename T>
+static __device__ __forceinline__ T ggml_hip_readlane(T x) {
+    static_assert(sizeof(T) == 4, "Readlane requires 32-bit values");
+    union { T t; int i; } value;
+    value.t = x;
+    value.i = __builtin_amdgcn_readlane(value.i, lane);
     return value.t;
 }
 

@@ -715,10 +715,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
         // Values per KQ column are spread across 8 threads:
 #pragma unroll
         for (int col = 0; col < cols_per_thread; ++col) {
-#pragma unroll
-            for (int offset = 16; offset >= 4; offset >>= 1) {
-                KQ_max_new[col] = fmaxf(KQ_max_new[col], ggml_cuda_shfl_xor(KQ_max_new[col], offset, warp_size));
-            }
+            KQ_max_new[col] = warp_reduce_max<8, false, 4>(KQ_max_new[col]);
         }
 
         static_assert(nbatch_fa % (np*T_C_KQ::I) == 0, "bad loop size");
@@ -808,10 +805,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
             constexpr int offset_first = 2;
             constexpr int offset_last  = 2;
 #endif // defined(TURING_MMA_AVAILABLE)
-#pragma unroll
-            for (int offset = offset_first; offset >= offset_last; offset >>= 1) {
-                KQ_max_new[col] = fmaxf(KQ_max_new[col], ggml_cuda_shfl_xor(KQ_max_new[col], offset, warp_size));
-            }
+            KQ_max_new[col] = warp_reduce_max<2*offset_first/offset_last, false, offset_last>(KQ_max_new[col]);
         }
 
         static_assert(nbatch_fa % (np*T_C_KQ::J) == 0, "bad loop size");
@@ -1642,12 +1636,10 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
             for (int imeta = 1; imeta < nmeta; ++imeta) {
                 KQ_cmn = fmaxf(KQ_cmn, meta[imeta].x);
             }
-#pragma unroll
-            for (int offset = np*cols_per_warp/2; offset >= cols_per_warp; offset >>= 1) {
-                if (offset < warp_size) {
-                    KQ_cmn = fmaxf(KQ_cmn, ggml_cuda_shfl_xor(KQ_cmn, offset, warp_size));
-                }
-            }
+            static_assert(np > 0 && (np & (np - 1)) == 0, "np must be a power of two");
+            static_assert(cols_per_warp > 0 && (cols_per_warp & (cols_per_warp - 1)) == 0 && warp_size % cols_per_warp == 0, "bad cols_per_warp");
+            constexpr int width = np < warp_size/cols_per_warp ? np : warp_size/cols_per_warp;
+            KQ_cmn = warp_reduce_max<width, false, cols_per_warp>(KQ_cmn);
 
 #pragma unroll
             for (int imeta = 0; imeta < nmeta; ++imeta) {

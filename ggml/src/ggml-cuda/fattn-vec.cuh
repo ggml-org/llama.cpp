@@ -327,10 +327,8 @@ static __global__ void flash_attn_ext_vec(
                 KQ_reg[j] += slope*m;
                 KQ_max_new[j] = fmaxf(KQ_max[j], KQ_reg[j] + FATTN_KQ_MAX_OFFSET);
             }
-#pragma unroll
-            for (int offset = bias_indexed ? 1 : nthreads_KQ; offset < WARP_SIZE; offset <<= 1) {
-                KQ_max_new[j] = fmaxf(KQ_max_new[j], ggml_cuda_shfl_xor(KQ_max_new[j], offset, WARP_SIZE));
-            }
+            constexpr int stride = bias_indexed ? 1 : nthreads_KQ;
+            KQ_max_new[j] = warp_reduce_max<WARP_SIZE/stride, false, stride>(KQ_max_new[j]);
             const float KQ_max_scale = expf(KQ_max[j] - KQ_max_new[j]);
             KQ_max[j] = KQ_max_new[j];
 
@@ -355,10 +353,20 @@ static __global__ void flash_attn_ext_vec(
 
         ggml_cuda_syncwarp(); // Needed for KQ synchronization.
 
+        // Precompute V row addresses to avoid excessive LLVM vmcnt(0) waits
+        // and preserve memory-level parallelism with DPP reductions.
+        const int k_V_base = threadIdx.y*WARP_SIZE + (nthreads_V == WARP_SIZE ? 0 : threadIdx.x / nthreads_V);
+        const char * V_rows[WARP_SIZE/V_cols_per_iter];
 #pragma unroll
         for (int k0 = 0; k0 < WARP_SIZE; k0 += V_cols_per_iter) {
-            const int k = threadIdx.y*WARP_SIZE + k0 + (nthreads_V == WARP_SIZE ? 0 : threadIdx.x / nthreads_V);
-            const char * V_row = V + (use_kv_rows ? int64_t(max(rows[k_VKQ_0 + k], 0))*s21 : k*s21);
+            const int k = k_V_base + k0;
+            V_rows[k0/V_cols_per_iter] = V + (use_kv_rows ? int64_t(max(rows[k_VKQ_0 + k], 0))*s21 : k*s21);
+        }
+
+#pragma unroll
+        for (int k0 = 0; k0 < WARP_SIZE; k0 += V_cols_per_iter) {
+            const int k = k_V_base + k0;
+            const char * V_row = V_rows[k0/V_cols_per_iter];
 
 #ifdef V_DOT2_F32_F16_AVAILABLE
             half2 KQ_k[ncols];

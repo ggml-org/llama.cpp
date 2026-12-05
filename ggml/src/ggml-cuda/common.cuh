@@ -626,13 +626,181 @@ static __device__ __forceinline__ int warp_reduce_any(int x) {
     }
 }
 
-template<int width = WARP_SIZE>
-static __device__ __forceinline__ float warp_reduce_max(float x) {
+// ROCm fails to merge multiple v_max_f32_dpp in one v_max_f32_dpp automatically ==> force it with asm (test with ROCm 7.2.4)
+// Reduce width lanes spaced by stride, independently for each lane group.
+// For example, width = 4 and stride = 2 reduces lanes {0, 2, 4, 6} and {1, 3, 5, 7} separately.
+// If only_lane0_is_used is true, only the first lane of each group is guaranteed to have the correct result.
+template<int width, bool only_lane0_is_used = false, int stride = 1>
+static __device__ __forceinline__ float warp_reduce_max_impl(float x) {
+    static_assert(width > 0 && (width & (width - 1)) == 0, "width must be a power of two");
+    static_assert(stride > 0 && (stride & (stride - 1)) == 0, "stride must be a power of two");
+    static_assert(width*stride <= 64, "reduction group exceeds maximum warp size");
+#if defined(GGML_USE_HIP)
+    if constexpr (width*stride <= ggml_cuda_get_physical_warp_size()) {
+        constexpr int offset_first = width*stride/2;
+        if constexpr (stride == 1 && offset_first >= 1) {
+            asm("v_nop\n\tv_nop\n\tv_max_f32_dpp %0, %0, %0 quad_perm:[1,0,3,2]" : "+v"(x));
+        }
+        if constexpr (stride <= 2 && offset_first >= 2) {
+            asm("v_nop\n\tv_nop\n\tv_max_f32_dpp %0, %0, %0 quad_perm:[2,3,0,1]" : "+v"(x));
+        }
+        if constexpr (stride <= 8 && offset_first >= 8) {
+            asm("v_nop\n\tv_nop\n\tv_max_f32_dpp %0, %0, %0 row_ror:8" : "+v"(x));
+        }
+        if constexpr (stride <= 4 && offset_first >= 4) {
+            if constexpr (offset_first >= 8) {
+                // row_ror:4 is equivalent to XOR4 after the XOR8 reduction.
+                asm("v_nop\n\tv_nop\n\tv_max_f32_dpp %0, %0, %0 row_ror:4" : "+v"(x));
+            } else if constexpr (stride == 1) {
+                asm("v_nop\n\tv_nop\n\tv_max_f32_dpp %0, %0, %0 row_half_mirror" : "+v"(x));
+            } else {
+                x = fmaxf(x, ggml_hip_swizzle<GGML_HIP_SWIZZLE_SWAP4>(x));
+            }
+        }
+        if constexpr (width == 64 && stride == 1) {
+            // Only rows 1 and 3 receive the previous row's maximum, then rows 2 and 3 receive the first half-wave's maximum.
+            asm(
+                "v_nop\n\tv_nop\n\tv_max_f32_dpp %0, %0, %0 row_bcast:15 row_mask:0xa\n\t"
+                "v_nop\n\tv_nop\n\tv_max_f32_dpp %0, %0, %0 row_bcast:31 row_mask:0xc\n\t"
+                "s_nop 1"
+                : "+v"(x));
+            if constexpr (only_lane0_is_used) {
+                return ggml_hip_dpp_update<GGML_HIP_DPP_WAVE_ROR_1>(x);
+            } else {
+                return ggml_hip_readlane<63>(x);
+            }
+        } else {
+            if constexpr (stride <= 16 && offset_first >= 16) {
+                x = fmaxf(x, ggml_hip_swizzle<GGML_HIP_SWIZZLE_SWAP16>(x));
+            }
+            if constexpr (stride <= 32 && offset_first >= 32) {
+                x = fmaxf(x, ggml_cuda_shfl_xor(x, 32, width*stride));
+            }
+        }
+        return x;
+    } else
+#endif // defined(GGML_USE_HIP)
+    {
 #pragma unroll
-    for (int offset = width/2; offset > 0; offset >>= 1) {
-        x = fmaxf(x, ggml_cuda_shfl_xor(x, offset, width));
+        for (int offset = width*stride/2; offset >= stride; offset >>= 1) {
+            x = fmaxf(x, ggml_cuda_shfl_xor(x, offset, width*stride));
+        }
+        return x;
     }
-    return x;
+}
+
+// Reduce width lanes spaced by stride, independently for each lane group.
+// For example, width = 4 and stride = 2 reduces lanes {0, 2, 4, 6} and {1, 3, 5, 7} separately.
+// If only_lane0_is_used is true, only the first lane of each group is guaranteed to have the correct result.
+template<int width = WARP_SIZE, bool only_lane0_is_used = false, int stride = 1>
+static __device__ __forceinline__ float warp_reduce_max(float x) {
+    return warp_reduce_max_impl<width, only_lane0_is_used, stride>(x);
+}
+
+// Reduce independent accumulators together to fill DPP wait states.
+template<int width = WARP_SIZE, bool only_lane0_is_used = false, int stride = 1, int n>
+static __device__ __forceinline__ void warp_reduce_max(float (&x)[n]) {
+#if defined(GGML_USE_HIP)
+    if constexpr (stride == 1 && (width == 8 || width == 16 || width == 32 || width == 64) && width <= ggml_cuda_get_physical_warp_size() && n >= 2) {
+        // Allow for a preceding VALU write to EXEC as well as a write to an input VGPR.
+#pragma unroll
+        for (int i = 0; i < n/4*4; i += 4) {
+            asm(
+                "s_nop 4\n\t"
+                "v_max_f32_dpp %0, %0, %0 quad_perm:[1,0,3,2]\n\t"
+                "v_max_f32_dpp %1, %1, %1 quad_perm:[1,0,3,2]\n\t"
+                "v_max_f32_dpp %2, %2, %2 quad_perm:[1,0,3,2]\n\t"
+                "v_max_f32_dpp %3, %3, %3 quad_perm:[1,0,3,2]\n\t"
+                "v_max_f32_dpp %0, %0, %0 quad_perm:[2,3,0,1]\n\t"
+                "v_max_f32_dpp %1, %1, %1 quad_perm:[2,3,0,1]\n\t"
+                "v_max_f32_dpp %2, %2, %2 quad_perm:[2,3,0,1]\n\t"
+                "v_max_f32_dpp %3, %3, %3 quad_perm:[2,3,0,1]\n\t"
+                ".if %4 == 8\n\t"
+                "v_max_f32_dpp %0, %0, %0 row_half_mirror\n\t"
+                "v_max_f32_dpp %1, %1, %1 row_half_mirror\n\t"
+                "v_max_f32_dpp %2, %2, %2 row_half_mirror\n\t"
+                "v_max_f32_dpp %3, %3, %3 row_half_mirror\n\t"
+                ".else\n\t"
+                "v_max_f32_dpp %0, %0, %0 row_ror:8\n\t"
+                "v_max_f32_dpp %1, %1, %1 row_ror:8\n\t"
+                "v_max_f32_dpp %2, %2, %2 row_ror:8\n\t"
+                "v_max_f32_dpp %3, %3, %3 row_ror:8\n\t"
+                "v_max_f32_dpp %0, %0, %0 row_ror:4\n\t"
+                "v_max_f32_dpp %1, %1, %1 row_ror:4\n\t"
+                "v_max_f32_dpp %2, %2, %2 row_ror:4\n\t"
+                "v_max_f32_dpp %3, %3, %3 row_ror:4\n\t"
+                ".endif\n\t"
+                ".if %4 == 64\n\t"
+                "v_max_f32_dpp %0, %0, %0 row_bcast:15 row_mask:0xa\n\t"
+                "v_max_f32_dpp %1, %1, %1 row_bcast:15 row_mask:0xa\n\t"
+                "v_max_f32_dpp %2, %2, %2 row_bcast:15 row_mask:0xa\n\t"
+                "v_max_f32_dpp %3, %3, %3 row_bcast:15 row_mask:0xa\n\t"
+                "v_max_f32_dpp %0, %0, %0 row_bcast:31 row_mask:0xc\n\t"
+                "v_max_f32_dpp %1, %1, %1 row_bcast:31 row_mask:0xc\n\t"
+                "v_max_f32_dpp %2, %2, %2 row_bcast:31 row_mask:0xc\n\t"
+                "v_max_f32_dpp %3, %3, %3 row_bcast:31 row_mask:0xc\n\t"
+                "s_nop 1\n\t"
+                ".endif"
+                : "+&v"(x[i]), "+&v"(x[i + 1]), "+&v"(x[i + 2]), "+&v"(x[i + 3]) : "n"(width));
+        }
+        if constexpr (n % 4 >= 2) {
+            constexpr int i = n/4*4;
+            asm(
+                "s_nop 4\n\t"
+                "v_max_f32_dpp %0, %0, %0 quad_perm:[1,0,3,2]\n\t"
+                "v_max_f32_dpp %1, %1, %1 quad_perm:[1,0,3,2]\n\t"
+                "v_nop\n\t"
+                "v_max_f32_dpp %0, %0, %0 quad_perm:[2,3,0,1]\n\t"
+                "v_max_f32_dpp %1, %1, %1 quad_perm:[2,3,0,1]\n\t"
+                ".if %2 == 8\n\t"
+                "v_nop\n\t"
+                "v_max_f32_dpp %0, %0, %0 row_half_mirror\n\t"
+                "v_max_f32_dpp %1, %1, %1 row_half_mirror\n\t"
+                ".else\n\t"
+                "v_nop\n\t"
+                "v_max_f32_dpp %0, %0, %0 row_ror:8\n\t"
+                "v_max_f32_dpp %1, %1, %1 row_ror:8\n\t"
+                "v_nop\n\t"
+                "v_max_f32_dpp %0, %0, %0 row_ror:4\n\t"
+                "v_max_f32_dpp %1, %1, %1 row_ror:4\n\t"
+                ".endif\n\t"
+                ".if %2 == 64\n\t"
+                "v_nop\n\t"
+                "v_max_f32_dpp %0, %0, %0 row_bcast:15 row_mask:0xa\n\t"
+                "v_max_f32_dpp %1, %1, %1 row_bcast:15 row_mask:0xa\n\t"
+                "v_nop\n\t"
+                "v_max_f32_dpp %0, %0, %0 row_bcast:31 row_mask:0xc\n\t"
+                "v_max_f32_dpp %1, %1, %1 row_bcast:31 row_mask:0xc\n\t"
+                "s_nop 1\n\t"
+                ".endif"
+                : "+&v"(x[i]), "+&v"(x[i + 1]) : "n"(width));
+        }
+        if constexpr (width == 32) {
+#pragma unroll
+            for (int i = 0; i < n/2*2; ++i) {
+                x[i] = fmaxf(x[i], ggml_hip_swizzle<GGML_HIP_SWIZZLE_SWAP16>(x[i]));
+            }
+        }
+        if constexpr (width == 64) {
+#pragma unroll
+            for (int i = 0; i < n/2*2; ++i) {
+                if constexpr (only_lane0_is_used) {
+                    x[i] = ggml_hip_dpp_update<GGML_HIP_DPP_WAVE_ROR_1>(x[i]);
+                } else {
+                    x[i] = ggml_hip_readlane<63>(x[i]);
+                }
+            }
+        }
+        if constexpr (n % 2 != 0) {
+            x[n - 1] = warp_reduce_max<width, only_lane0_is_used, stride>(x[n - 1]);
+        }
+        return;
+    }
+#endif // defined(GGML_USE_HIP)
+#pragma unroll
+    for (int i = 0; i < n; ++i) {
+        x[i] = warp_reduce_max<width, only_lane0_is_used, stride>(x[i]);
+    }
 }
 
 template<typename T, int width = WARP_SIZE>
