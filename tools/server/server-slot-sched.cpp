@@ -90,13 +90,6 @@ static float srv_save_keep() {
     return v;
 }
 
-// arc/swap-restore: LLAMA_SRV_CACHE_LOG=1 logs each host-cache park and restore at info level (they are trace-only
-// otherwise, so a production log at -lv 3 cannot tell a restore from a re-read). Logging only.
-bool srv_cache_log_on() {
-    static const bool on = [] { const char * e = getenv("LLAMA_SRV_CACHE_LOG"); return e != nullptr && atoi(e) != 0; }();
-    return on;
-}
-
 static size_t srv_cache_ckpt_keep() {
     static const size_t v = [] { const char * e = getenv("LLAMA_SRV_CACHE_CKPT_KEEP"); return e && atoi(e) > 0 ? (size_t) atoi(e) : (size_t) 0; }();
     return v;
@@ -633,11 +626,6 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         states.erase(it_best);
 
         SRV_TRC("slot %d: prompt cache restore took %.2f ms\n", id_slot, (ggml_time_us() - t_start) / 1000.0);
-        if (srv_cache_log_on()) {
-            SRV_INF("slot %d: restored %d tokens from the host cache (lcp %d) in %.2f ms; cache now %zu prompts, %.1f MiB\n",
-                    id_slot, prompt.n_tokens(), lcp_best, (ggml_time_us() - t_start) / 1000.0, states.size(),
-                    size() / (1024.0 * 1024.0));
-        }
     }
 
     return true;
@@ -794,10 +782,6 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
             // if we are about to lose a large portion of the existing context - save it in the prompt cache
             // (arc/swap-restore: the fraction is LLAMA_SRV_SAVE_KEEP, default 0.5)
             if (f_keep < srv_save_keep()) {
-                if (f_keep >= 0.5f && srv_cache_log_on()) {
-                    SLT_INF(*ret, "slot keeps %.3f of its %zu tokens (< LLAMA_SRV_SAVE_KEEP %.2f): park it before it is cut\n",
-                            f_keep, ret->prompt->tokens.size(), srv_save_keep());
-                }
                 update_cache = true;
             }
 

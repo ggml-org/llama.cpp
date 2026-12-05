@@ -713,16 +713,6 @@ struct server_slot {
         }
 
         SLT_TRC(*this, "prompt cache save took %.2f ms\n", (ggml_time_us() - t_start) / 1000.0);
-        if (srv_cache_log_on()) {
-            size_t n_ckpt = 0;
-            for (const auto & ck : cur->prompt.checkpoints) {
-                n_ckpt += ck->size();
-            }
-            SLT_INF(*this, "parked %d tokens in the host cache: state %.1f MiB (draft %.1f) + %zu checkpoints %.1f MiB, %.2f ms; cache now %zu prompts, %.1f MiB\n",
-                    (int) prompt.tokens.size(), cur_size_tgt / (1024.0 * 1024.0), cur_size_dft / (1024.0 * 1024.0),
-                    cur->prompt.checkpoints.size(), n_ckpt / (1024.0 * 1024.0), (ggml_time_us() - t_start) / 1000.0,
-                    prompt_cache.states.size(), prompt_cache.size() / (1024.0 * 1024.0));
-        }
 
         return true;
     }

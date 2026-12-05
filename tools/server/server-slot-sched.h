@@ -9,9 +9,6 @@
 
 // which prompt goes to which slot: slot prompt state, prompt cache and slot selection
 
-// arc/swap-restore: LLAMA_SRV_CACHE_LOG=1 (host-cache park / restore lines at info level)
-bool srv_cache_log_on();
-
 // what a cached prompt can give to a new prompt
 struct server_prompt_reuse {
     int32_t   n_past   = 0; // tokens to keep
