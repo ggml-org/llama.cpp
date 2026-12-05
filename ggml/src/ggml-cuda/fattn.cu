@@ -248,7 +248,7 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1(ggml_backend_cuda_con
     }
 
     if constexpr (ncols2 <= 16) {
-        if (Q->ne[1] <= 16/ncols2) {
+        if (!volta_mma_available(cc) && Q->ne[1] <= 16/ncols2) {
             ggml_cuda_flash_attn_ext_mma_f16_case<DKQ, DV, 16/ncols2, ncols2, type_K, type_V>(ctx, dst);
             return;
         }
@@ -767,7 +767,7 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
 
     // without a bias only the MMA and vec kernels read K/V through kv_rows
     if (kv_rows) {
-        if (!(GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc) && mask)) {
+        if (!(GGML_CUDA_CC_IS_NVIDIA(cc) && (turing_mma_available(cc) || volta_mma_available(cc)) && mask)) {
             return BEST_FATTN_KERNEL_NONE;
         }
         float logit_softcap = 0.0f;
@@ -775,8 +775,13 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
 
         // the vec kernel reads quantized/bf16/f8 K/V in place, the MMA kernel would convert the whole cache to f16
         // only for K/V pairs with a compiled vec kernel, the f16 fallback of the vec kernel also converts the whole cache
+        const bool vec_kv_types = (K->type != GGML_TYPE_F16 || V->type != GGML_TYPE_F16) &&
+            K->type != GGML_TYPE_F32 && V->type != GGML_TYPE_F32;
+        const bool volta_vec_f16 = volta_mma_available(cc) &&
+            K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16 &&
+            ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(cc, dst) <= 2;
         const bool vec_rows = n_kv % FATTN_KQ_STRIDE == 0 &&
-            (K->type != GGML_TYPE_F16 || V->type != GGML_TYPE_F16) && K->type != GGML_TYPE_F32 && V->type != GGML_TYPE_F32 &&
+            (vec_kv_types || volta_vec_f16) &&
             Q->ne[1] == 1 && logit_softcap == 0.0f && ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type) != nullptr;
         if (vec_rows) {
             return BEST_FATTN_KERNEL_VEC;
