@@ -167,6 +167,18 @@ static bool llama_prepare_model_devices(const llama_model_params & params, llama
                 LLAMA_LOG_ERROR("%s: LLAMA_SPLIT_MODE_TENSOR needs >= 1 devices\n", __func__);
                 return false;
             }
+            // the meta device gives each listed device a slice of every tensor and a backend of its own, so a device
+            // listed twice would hold two slices with two backends on one GPU
+            for (size_t i = 1; i < n_devs; ++i) {
+                const bool seen = std::any_of(params.devices, params.devices + i,
+                                              [&](ggml_backend_dev_t prev) { return prev == params.devices[i]; });
+                if (seen) {
+                    LLAMA_LOG_ERROR(
+                        "%s: device %s is listed more than once, LLAMA_SPLIT_MODE_TENSOR needs distinct devices\n",
+                        __func__, ggml_backend_dev_name(params.devices[i]));
+                    return false;
+                }
+            }
             LLAMA_LOG_INFO("%s: creating a Meta device with %zu devices\n", __func__, n_devs);
             for (size_t i = 0; i < n_devs; ++i) {
                 LLAMA_LOG_INFO("%s: - device %zu: %s\n", __func__, i, ggml_backend_dev_name(params.devices[i]));
