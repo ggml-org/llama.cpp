@@ -98,6 +98,8 @@ CODEPOINT_FLAG_MARK        = 0x0010  # \p{M}
 CODEPOINT_FLAG_PUNCTUATION = 0x0020  # \p{P}
 CODEPOINT_FLAG_SYMBOL      = 0x0040  # \p{S}
 CODEPOINT_FLAG_CONTROL     = 0x0080  # \p{C}
+CODEPOINT_FLAG_LOWERCASE   = 0x0200  # \p{Ll}
+CODEPOINT_FLAG_UPPERCASE   = 0x0400  # \p{Lu}
 
 UNICODE_CATEGORY_TO_FLAG = {
     "Cn": CODEPOINT_FLAG_UNDEFINED,    # Undefined
@@ -146,6 +148,10 @@ for (cpt, cpt_lower, cpt_upper, categ, bidir) in unicode_data_iter():
 
     # codepoint category flags
     codepoint_flags[cpt] = UNICODE_CATEGORY_TO_FLAG[categ]
+    if categ == "Lu":
+        codepoint_flags[cpt] |= CODEPOINT_FLAG_UPPERCASE
+    elif categ == "Ll":
+        codepoint_flags[cpt] |= CODEPOINT_FLAG_LOWERCASE
 
     # lowercase conversion
     if cpt_lower:

@@ -114,6 +114,8 @@ colors:
   action-primary-hover: 'color-mix(in oklch, {colors.action-primary} 90%, transparent)'
   action-danger: '{colors.fill-danger}'
   action-danger-hover: 'color-mix(in oklch, {colors.action-danger} 90%, transparent)'
+  action-danger-secondary: 'color-mix(in oklch, {colors.fill-danger} 8%, transparent)'
+  action-danger-secondary-hover: 'color-mix(in oklch, {colors.fill-danger} 16%, transparent)'
   action-quiet: 'oklch(0.97 0 0 / 0.3)'
   action-quiet-hover: '{colors.neutral-100}'
   action-ghost-hover: 'oklch(0.556 0 0 / 0.1)'
@@ -165,6 +167,8 @@ colors:
   action-primary-hover-dark: 'color-mix(in oklch, {colors.action-primary-dark} 90%, transparent)'
   action-danger-dark: 'color-mix(in oklch, {colors.fill-danger-dark} 58%, transparent)'
   action-danger-hover-dark: 'color-mix(in oklch, {colors.fill-danger-dark} 68%, transparent)'
+  action-danger-secondary-dark: 'color-mix(in oklch, {colors.fill-danger-dark} 12%, transparent)'
+  action-danger-secondary-hover-dark: 'color-mix(in oklch, {colors.fill-danger-dark} 22%, transparent)'
   action-quiet-dark: 'oklch(0.708 0 0 / 0.15)'
   action-quiet-hover-dark: 'oklch(0.708 0 0 / 0.25)'
   action-ghost-hover-dark: 'oklch(0.708 0 0 / 0.1)'
@@ -515,9 +519,9 @@ components:
   switch-track-dark:
     backgroundColor: '{colors.surface-muted-dark}'
   switch-track-on:
-    backgroundColor: '{colors.action-primary}'
+    backgroundColor: '{colors.fill-info}'
   switch-track-on-dark:
-    backgroundColor: '{colors.action-primary-dark}'
+    backgroundColor: '{colors.fill-info-dark}'
   switch-thumb:
     backgroundColor: '{colors.surface-lifted}'
     rounded: '{rounded.full}'
@@ -525,9 +529,7 @@ components:
   switch-thumb-dark:
     backgroundColor: '{colors.surface-lifted-dark}'
   switch-thumb-on:
-    backgroundColor: '{colors.surface-lifted}'
-  switch-thumb-on-dark:
-    backgroundColor: '{colors.surface-raised-dark}'
+    backgroundColor: '{colors.fg-on-danger}'
   copy-feedback:
     backgroundColor: '{colors.surface-page}'
     textColor: '{colors.fg-success}'
@@ -1075,7 +1077,8 @@ screens. Status lamps, avatars and the round icon buttons in the chat form are f
   underlines the active tab instead. The chip or underline slides between tabs in 300ms on a
   plain ease-out, with a stretch of at most 5% along the move that is gone by the time it
   lands; with reduced motion it jumps instead. The switch is the same track with a raised
-  thumb; switched on, the track takes the primary colour. The message statistics view switcher
+  thumb; switched on, the track takes the info blue (`fill-info`) and the thumb turns white in both
+  themes: the one control that shows its state in colour, so on reads apart from off at a glance. The message statistics view switcher
   uses the tabs tokens.
 - **Toggle groups:** a row of keys, like an old stereo's, not a track. At rest the group is
   a secondary button, the same glass fill, border and shadow as a select trigger, with a
@@ -1091,8 +1094,8 @@ screens. Status lamps, avatars and the round icon buttons in the chat form are f
 - **Sidebar:** `sidebar-surface`, the muted fill at 60% with no inner highlight and the
   ambient edge. On small screens it keeps a plain `shadow-md` instead.
 - **Inset groups:** `inset-group-surface` gathers rows inside a glass panel, like the
-  sidebar footer's Models, MCP and Settings, instead of a rule between them and the rows
-  above. In light mode it is a soft white (`surface-raised` at 85%) on the grey glass; in dark
+  rows of a phone's settings sheet, instead of a rule between them and the rows above. In
+  light mode it is a soft white (`surface-raised` at 85%) on the grey glass; in dark
   mode a raised fill would be darker than the glass, so it is a 3% tint of the text colour. It
   takes the sidebar's ambient edge, no inner highlight and only a faint, wide shade under it
   (`0 2px 8px -4px`, 8% black in light, 40% in dark), with the card radius. It reads as part of
