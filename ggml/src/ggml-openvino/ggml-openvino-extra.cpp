@@ -181,6 +181,7 @@ constexpr env_var env_vars[] = {
     {"GGML_OPENVINO_DISABLE_ELTWISE_RANK_ALIGN", env_type::BOOL},
     {"GGML_OPENVINO_MOE_OP", env_type::BOOL},
     {"GGML_OPENVINO_EXACT_ZERO_POINT", env_type::BOOL},
+    {"GGML_OPENVINO_ZP_CORRECTION", env_type::BOOL},
     {"GGML_OPENVINO_MEMORY_OPTIMIZE", env_type::BOOL},
     {"GGML_OPENVINO_RELEASE_WEIGHTS", env_type::BOOL},
     {"GGML_OPENVINO_REDUCE_COMPILE_MEM", env_type::BOOL},
@@ -1174,6 +1175,20 @@ bool ggml_openvino_use_exact_zero_point(const ggml_tensor * tensor) {
     // on u4 weights with an f16 zero point (CL_OUT_OF_RESOURCES), so the opt-in covers 2D weights only.
     const bool is_moe_expert = tensor->ne[2] > 1 && strstr(tensor->name, "exps") != nullptr;
     return is_moe_expert || (tensor->ne[2] == 1 && ggml_openvino_getenv_int("GGML_OPENVINO_EXACT_ZERO_POINT") > 0);
+}
+
+bool ggml_openvino_use_zp_correction(const ggml_tensor * tensor) {
+    switch (tensor->type) {
+    case GGML_TYPE_Q4_1:
+    case GGML_TYPE_Q4_K:
+    case GGML_TYPE_Q5_1:
+    case GGML_TYPE_Q5_K:
+        break;
+    default:
+        return false;
+    }
+    return ggml_openvino_is_gpu() && tensor->ne[2] == 1 && tensor->ne[3] == 1 &&
+           !ggml_openvino_use_exact_zero_point(tensor) && ggml_openvino_getenv_int("GGML_OPENVINO_ZP_CORRECTION") > 0;
 }
 
 // =====================================================

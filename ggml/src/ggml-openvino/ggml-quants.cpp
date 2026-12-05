@@ -1164,6 +1164,60 @@ void quantize_q8_1(const float * x,
     }
 }
 
+// Rounds the exact bias (dequant w * s + bias) to the integer zero point zp = -bias / s. Returns the rounding error
+// bias + zp * s of each group as an i8 [rows, groups] weight with one scale per row, which MUL_MAT adds back (see
+// translate_mulmat).
+static std::shared_ptr<ov::Node> round_zero_points(ov::Tensor bias, ov::Tensor scales, ov::Tensor & zp, bool is_u4) {
+    const ov::Shape shape = scales.get_shape();
+    std::vector<float> e(scales.get_size());
+    const auto * b = bias.data<ov::float16>();
+    const auto * s = scales.data<ov::float16>();
+    auto * z = static_cast<uint8_t *>(zp.data());
+    const size_t n = scales.get_size();
+    const long zp_max = is_u4 ? 15 : 255;
+    // One iteration per u4 zero point byte, so no two threads write the same byte.
+    ov::parallel_for((n + 1) / 2, [&](size_t pair) {
+        uint8_t packed = 0;
+        for (size_t i = 2 * pair; i < std::min(2 * pair + 2, n); i++) {
+            const float scale = static_cast<float>(s[i]);
+            const float bias_i = static_cast<float>(b[i]);
+            const long zp_val = scale != 0.0f ? std::clamp(std::lround(-bias_i / scale), 0L, zp_max) : 0;
+            e[i] = bias_i + static_cast<float>(zp_val) * scale;
+            if (is_u4) {
+                packed |= (i % 2 == 0) ? (uint8_t) zp_val : (uint8_t) (zp_val << 4);
+            } else {
+                z[i] = (uint8_t) zp_val;
+            }
+        }
+        if (is_u4) {
+            z[pair] = packed;
+        }
+    });
+
+    const size_t rows = shape[0];
+    const size_t groups = shape[1];
+    ov::Tensor q(ov::element::i8, shape);
+    ov::Tensor row_scales(ov::element::f16, {rows, 1});
+    auto * q_data = q.data<int8_t>();
+    auto * rs = row_scales.data<ov::float16>();
+    ov::parallel_for(rows, [&](size_t r) {
+        float amax = 0.0f;
+        for (size_t g = 0; g < groups; g++) {
+            amax = std::max(amax, std::fabs(e[r * groups + g]));
+        }
+        const float d = amax / 127.0f;
+        rs[r] = ov::float16(d);
+        for (size_t g = 0; g < groups; g++) {
+            q_data[r * groups + g] = d != 0.0f ? (int8_t) std::lround(e[r * groups + g] / d) : 0;
+        }
+    });
+    auto q_node = std::make_shared<ov::op::v0::Constant>(q);
+    auto q_f16 = std::make_shared<ov::op::v0::Convert>(q_node, ov::element::f16);
+    auto dequant = std::make_shared<ov::op::v1::Multiply>(q_f16, std::make_shared<ov::op::v0::Constant>(row_scales),
+                                                          ov::op::AutoBroadcastType::NUMPY);
+    return std::make_shared<ov::op::v0::Convert>(dequant, ov::element::f32);
+}
+
 // Extract quantized weights from tensor and create weight subgraph
 // If weights/scales/zp are provided (non-empty), uses them as output buffers
 // Otherwise allocates new ov::Tensors internally
@@ -1227,6 +1281,10 @@ std::shared_ptr<ov::Node> extract_quantized_weights(const ggml_tensor * tensor,
     // weights still fuse into GatherMatmulCompressed / compressed FullyConnected.
     const bool for_gather_matmul = tensor->ne[2] > 1;
     use_bias = use_bias || ggml_openvino_use_exact_zero_point(tensor);
+    // The zero-point correction extracts the exact bias first, and rounds it to the integer zero point after.
+    const bool zp_correction = !use_bias && ggml_openvino_use_zp_correction(tensor);
+    ov::Tensor bias = zp_correction ? ov::Tensor(ov::element::f16, scales.get_shape()) : zp;
+    const bool extract_bias = use_bias || zp_correction;
 
     // Extract quantized data
     switch (tensor->type) {
@@ -1234,16 +1292,16 @@ std::shared_ptr<ov::Node> extract_quantized_weights(const ggml_tensor * tensor,
         extract_q4_0_data(&temp_tensor, weights, scales, zp);
         break;
     case GGML_TYPE_Q4_1:
-        extract_q4_1_data(&temp_tensor, weights, scales, zp, use_bias);
+        extract_q4_1_data(&temp_tensor, weights, scales, bias, extract_bias);
         break;
     case GGML_TYPE_Q4_K:
-        extract_q4_k_data(&temp_tensor, weights, scales, zp, use_bias);
+        extract_q4_k_data(&temp_tensor, weights, scales, bias, extract_bias);
         break;
     case GGML_TYPE_Q5_0:
         extract_q5_0_data(&temp_tensor, weights, scales);
         break;
     case GGML_TYPE_Q5_1:
-        extract_q5_1_data(&temp_tensor, weights, scales, zp, use_bias);
+        extract_q5_1_data(&temp_tensor, weights, scales, bias, extract_bias);
         break;
     case GGML_TYPE_Q8_0:
         extract_q8_0_data(&temp_tensor, weights, scales, zp);
@@ -1252,10 +1310,14 @@ std::shared_ptr<ov::Node> extract_quantized_weights(const ggml_tensor * tensor,
         extract_q6_k_data(&temp_tensor, weights, scales, zp);
         break;
     case GGML_TYPE_Q5_K:
-        extract_q5_k_data(&temp_tensor, weights, scales, zp, use_bias);
+        extract_q5_k_data(&temp_tensor, weights, scales, bias, extract_bias);
         break;
     default:
         throw std::runtime_error("Unsupported quantized type: " + std::string(ggml_type_name(tensor->type)));
+    }
+    std::shared_ptr<ov::Node> correction;
+    if (zp_correction) {
+        correction = round_zero_points(bias, scales, zp, is_u4);
     }
 
     // Create the OpenVINO weight subgraph. 3D expert weights (MoE) are routed through the
@@ -1269,6 +1331,9 @@ std::shared_ptr<ov::Node> extract_quantized_weights(const ggml_tensor * tensor,
 
     auto result = weight_node.get_node_shared_ptr();
     result->set_friendly_name(tensor->name);
+    if (zp_correction) {
+        result->get_rt_info()[GGML_OV_ZP_CORRECTION] = correction;
+    }
     return result;
 }
 

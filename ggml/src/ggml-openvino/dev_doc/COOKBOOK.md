@@ -775,7 +775,7 @@ Cache-only mode requirements:
 
 Settings that must stay the same between the first run and cache-only runs, including set versus unset. A different value selects another cache entry, and cache-only mode then fails:
 
-- `GGML_OPENVINO_GPU_CONFIG`, `GGML_OPENVINO_CPU_CONFIG`, `GGML_OPENVINO_REQUANT_KQUANT`, `GGML_OPENVINO_EXACT_ZERO_POINT`, `GGML_OPENVINO_NATIVE_SOFTPLUS`, `GGML_OPENVINO_MANUAL_GQA_ATTN`
+- `GGML_OPENVINO_GPU_CONFIG`, `GGML_OPENVINO_CPU_CONFIG`, `GGML_OPENVINO_REQUANT_KQUANT`, `GGML_OPENVINO_EXACT_ZERO_POINT`, `GGML_OPENVINO_ZP_CORRECTION`, `GGML_OPENVINO_NATIVE_SOFTPLUS`, `GGML_OPENVINO_MANUAL_GQA_ATTN`
 - `GGML_OPENVINO_STATEFUL_EXECUTION`, `GGML_OPENVINO_DISABLE_KV_STATE_RELAYOUT`, `GGML_OPENVINO_KV_SCATTER_ELEMENTS`
 - `GGML_OPENVINO_GDN_NATIVE_STATE`, `GGML_OPENVINO_GDN_DECOMPOSE`, `GGML_OPENVINO_GDN_DECOMPOSE_CHUNK`, `GGML_OPENVINO_DISABLE_PAGED_GDN`
 - `GGML_OPENVINO_REDUCE_COMPILE_MEM`, `GGML_OPENVINO_MEMORY_OPTIMIZE`, `GGML_OPENVINO_DISABLE_SHAPE_FROM_MASK`, `GGML_OPENVINO_DISABLE_ELTWISE_RANK_ALIGN`, `GGML_OPENVINO_DEBUG_NODE`
@@ -906,6 +906,7 @@ The defaults fit most models. Pick the setting for your case. The values and the
 |---|---|
 | GPU, `Q4_K_M` file: `Q6_K` and `Q5_K` weights in 4 bits | `GGML_OPENVINO_REQUANT_KQUANT=q4_asym64_all` (`q4_asym64` does not compile on the GPU) |
 | CPU or GPU: higher accuracy, at a lower speed | `GGML_OPENVINO_EXACT_ZERO_POINT=1` |
+| GPU: higher accuracy, at a smaller speed cost | `GGML_OPENVINO_ZP_CORRECTION=1` |
 | GPU, long prompts | `GGML_OPENVINO_ROPE_SINCOS=device_f32` |
 | NPU: a smaller `Q6_K` token embedding (can lower accuracy) | `GGML_OPENVINO_NPU_TOKEN_EMBD_QUANT=q4_0_128` |
 | NPU, `Q8_0` weights: faster decode, lower accuracy | `GGML_OPENVINO_NPU_REQUANT_POLICY=group-128` |

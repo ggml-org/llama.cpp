@@ -382,6 +382,7 @@ The defaults fit most models. The variables below trade one property for another
 | `GGML_OPENVINO_MANUAL_GQA_ATTN` | all | Boolean | auto | Build grouped-query attention from separate MatMul operations. Unset: on for GPU, off for CPU and NPU. |
 | `GGML_OPENVINO_REQUANT_KQUANT` | CPU, GPU | Enum | unset | Requantize `Q6_K` and `Q5_K` weights to a 4-bit layout instead of `Q8_0_C`. |
 | `GGML_OPENVINO_EXACT_ZERO_POINT` | CPU, GPU | Boolean | `0` | Keep the exact zero point of asymmetric weights, not an integer one. Higher accuracy, lower speed. |
+| `GGML_OPENVINO_ZP_CORRECTION` | GPU | Boolean | `0` | Keep the integer zero point of asymmetric weights and add its rounding error back with a small extra MatMul. Higher accuracy, lower speed, and faster than `GGML_OPENVINO_EXACT_ZERO_POINT`. |
 
 Notes:
 
@@ -417,6 +418,7 @@ Notes:
   - For these source types, it follows the primary and backup precision scheme of [NNCF](https://github.com/openvinotoolkit/nncf) `INT4_ASYM` with `ratio=1.0`, `group_size=64` and `backup_mode=INT8_SYM`.
   - It requantizes the GGUF values, not the original floating-point model. Floating-point weights stay unchanged.
 - `GGML_OPENVINO_EXACT_ZERO_POINT`: the asymmetric weights are `Q4_1`, `Q4_K`, `Q5_1`, and `Q5_K` with `native`. MoE expert weights always use the exact zero point.
+- `GGML_OPENVINO_ZP_CORRECTION`: the same asymmetric weights, dense ones only. `GGML_OPENVINO_EXACT_ZERO_POINT=1` takes precedence.
 
 </details>
 
