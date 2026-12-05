@@ -36,6 +36,14 @@ export const HUGGING_FACE_MCP_URL = 'https://huggingface.co/mcp';
 /** Its entry among the recommended MCP servers, which has its icon and description. */
 export const HUGGING_FACE_RECOMMENDED_MCP_ID = 'huggingface';
 
+/** The Hub's MCP server as a card shows it: the add dialog's recommendation and the share dialog. */
+export const HUGGING_FACE_MCP_SERVER = {
+	description: 'Search and browse AI models, datasets, spaces, and docs on the Hugging Face Hub.',
+	iconUrl: '/recommended-mcp/huggingface.ico',
+	name: 'Hugging Face',
+	url: HUGGING_FACE_MCP_URL
+} as const;
+
 /** What the share dialog and the sign-in say for the app: they are about a conversation. */
 export const CONVERSATION_SHARE_TEXT = {
 	commitMessage: (name: string) => `Add trace: ${name}`,
