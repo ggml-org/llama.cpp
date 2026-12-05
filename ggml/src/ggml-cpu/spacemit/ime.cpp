@@ -1120,7 +1120,7 @@ class tensor_traits_common : public tensor_traits_base {
                 return true;
             case GGML_OP_GET_ROWS:
                 {
-                    if (op->src[0]->type == op->type) {
+                    if (!params->use_ref && op->src[0]->type == op->type) {
                         switch (op->src[0]->type) {
                             case GGML_TYPE_F32:
                                 spacemit_kernels::rvv::forward_get_rows<int32_t>(params, op);

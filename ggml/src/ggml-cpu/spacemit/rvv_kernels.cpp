@@ -3080,6 +3080,10 @@ template <typename T> void forward_get_rows(ggml_compute_params * params, ggml_t
     const int cr0 = dc * cols_ith;
     const int cr1 = MIN(cr0 + dc, nc);
 
+    if (cr0 >= cr1) {
+        return;
+    }
+
     for (int64_t i = ir0; i < ir1; ++i) {
         const int64_t i12 = i / (ne11 * ne10);
         const int64_t i11 = (i - i12 * ne11 * ne10) / ne10;
