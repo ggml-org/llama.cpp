@@ -236,6 +236,7 @@ maple               ,1   ,any     ,SOFT_MAX+ARGSORT+GET_ROWS+SUM_ROWS+CLAMP+DIV,
 mellum              ,1   ,any     ,MUL+ADD                     ,      4
 mellum              ,1   ,any     ,RMS_NORM+MUL                ,      9
 mellum              ,1   ,any     ,SOFT_MAX+ARGSORT+GET_ROWS+SUM_ROWS+CLAMP+DIV,      2
+metis16             ,1   ,any     ,ADD+ADD                     ,      1
 metis16             ,1   ,any     ,MUL+ADD                     ,      8
 metis16             ,1   ,any     ,RMS_NORM+MUL                ,     11
 mimo2               ,1   ,any     ,MUL+ADD                     ,      4
