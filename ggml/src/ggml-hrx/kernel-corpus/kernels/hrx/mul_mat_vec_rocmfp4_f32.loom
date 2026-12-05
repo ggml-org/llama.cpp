@@ -1,0 +1,180 @@
+// Copyright 2026 bong-water-water-bong
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//
+// Ported from ROCmFPX (MIT, charlie12345/ROCmFPX@fb08d7cdb): ggml/src/ggml-cuda/vecdotq.cuh
+// vec_dot_rocmfp4_q8_1 / _fast, and ggml/rocmfp4/rocmfp4_hip_scale.cuh
+// rocmfp4_ue4m3_to_fp32_half_finite. Their code map and scale decode, this corpus's loop shape
+// (mul_mat_vec_iq3xxs_f32.loom).
+//
+// ROCmFP4 matrix-vector product: out[row] = dot(weight[row,:], activation[:]).
+//
+// A weight row is `blocks` blocks of 32 values. Type 100 (Q4_0_ROCMFP4) is 18 bytes: 16 code
+// bytes then two UE4M3 scales, one per 16-value half. Type 101 (Q4_0_ROCMFP4_FAST) is 17 bytes:
+// the same 16 code bytes and one scale for the whole block. Both are launch parameters, so one
+// compiled kernel serves either type.
+//
+// Code map (kvalues_rocmfp4): 0 1 2 3 4 6 8 10 | 0 -1 -2 -3 -4 -6 -8 -10, i.e. tab[n] for the low
+// half and -tab[n-8] for the high half with tab = {0,1,2,3,4,6,8,10} = n + max(0, n-4). Computed
+// arithmetically rather than bound as a table.
+//
+// UE4M3: exp = e / 8, man = e % 8; exp == 0 is man/1024, otherwise the float whose bits are
+// ((exp + 119) * 2^23) | (man * 2^20) - the same shift the publisher's helper performs.
+amdgpu.target<gfx11-generic> @ggml_mmvrocmfp4_gfx11_wave64 {subgroup_size = 64}
+
+kernel.def target(@ggml_mmvrocmfp4_gfx11_wave64) export("ggml_mul_mat_vec_rocmfp4_f32") @ggml_mul_mat_vec_rocmfp4_f32(%input_size: index, %output_size: index, %token_count: index) {
+  %c1 = index.constant 1 : index
+  %c63 = index.constant 63 : index
+  %c64 = index.constant 64 : index
+  %rows_plus = index.add %output_size, %c63 : index
+  %wgx = index.div %rows_plus, %c64 : index
+  kernel.launch.config workgroups(%wgx, %token_count, %c1) workgroup_size(%c64, %c1, %c1) : index
+} launch(%input_size: index, %output_size: index, %token_count: index, %block_bytes: index, %dual_scale: index, %activation: buffer, %weight: buffer, %output: buffer) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %c7 = index.constant 7 : index
+  %c8 = index.constant 8 : index
+  %c15 = index.constant 15 : index
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %c64 = index.constant 64 : index
+  %c255 = index.constant 255 : index
+  %o1 = index.constant 1 : offset
+  %o4 = index.constant 4 : offset
+  %o16 = index.constant 16 : offset
+  %zero = scalar.constant 0.0 : f32
+  %wg = kernel.workgroup.id<x> : index
+  %tok = kernel.workgroup.id<y> : index
+  %lane = kernel.workitem.id<x> : index
+  %rowi = index.mul %wg, %c64 : index
+  %row = index.add %rowi, %lane : index
+  %row_ok = index.cmp ult, %row, %output_size : index
+  %activation_na, %weight_na, %output_na = buffer.assume.noalias %activation, %weight, %output : buffer, buffer, buffer
+  %blocks = index.div %input_size, %c32 : index
+  %row_bytes_i = index.mul %blocks, %block_bytes : index
+  %row_bytes = index.scale %row_bytes_i, %o1 : index, offset -> offset
+  %row_off = index.scale %row, %row_bytes : index, offset -> offset
+  scf.if %row_ok {
+    %acc = scf.for %kb = [%c0 to %blocks step %c1](%acc0 = %zero : f32) -> (f32) {
+      %kbo_i = index.mul %kb, %block_bytes : index
+      %kbo = index.scale %kbo_i, %o1 : index, offset -> offset
+      %blk = index.add %row_off, %kbo : offset
+      // the block's scales: e0 and, for type 100, e1 for the second half
+      %e0i = index.add %blk, %o16 : offset
+      %e0v = buffer.view %weight_na[%e0i] : buffer -> view<1xi8>
+      %e0b = view.load %e0v[%c0] : view<1xi8> -> i8
+      %e0s = index.cast %e0b : i8 to index
+      %e0 = index.andi %e0s, %c255 : index
+      %e1i = index.add %e0i, %o1 : offset
+      %e1v = buffer.view %weight_na[%e1i] : buffer -> view<1xi8>
+      %e1b = view.load %e1v[%c0] : view<1xi8> -> i8
+      %e1s = index.cast %e1b : i8 to index
+      %e1raw = index.andi %e1s, %c255 : index
+      %is_dual = index.cmp ne, %dual_scale, %c0 : index
+      %e1 = scf.select %is_dual, %e1raw, %e0 : index
+      %s0 = func.call @ggml_rocmfp4_ue4m3_to_f32(%e0) : (index) -> (f32)
+      %s1 = func.call @ggml_rocmfp4_ue4m3_to_f32(%e1) : (index) -> (f32)
+      %blockv = scf.for %v = [%c0 to %c32 step %c1](%accv = %acc0 : f32) -> (f32) {
+        // decode weight value %v of block %kb
+        %byi = index.div %v, %c2 : index
+        %byo = index.scale %byi, %o1 : index, offset -> offset
+        %byp = index.add %blk, %byo : offset
+        %byv = buffer.view %weight_na[%byp] : buffer -> view<1xi8>
+        %byb = view.load %byv[%c0] : view<1xi8> -> i8
+        %bys = index.cast %byb : i8 to index
+        %by = index.andi %bys, %c255 : index
+        %odd = index.rem %v, %c2 : index
+        %odd_ok = index.cmp ne, %odd, %c0 : index
+        %hival = index.div %by, %c16 : index
+        %loval = index.rem %by, %c16 : index
+        %nib = scf.select %odd_ok, %hival, %loval : index
+        // tab[n] = n + max(0, n-4) below 8, negated above
+        %is_hi = index.cmp ugt, %nib, %c7 : index
+        %mn = scf.select %is_hi, %c8, %c0 : index
+        %m2 = index.sub %nib, %mn : index
+        %gt4 = index.cmp ugt, %m2, %c4 : index
+        %m4 = index.sub %m2, %c4 : index
+        %extra = scf.select %gt4, %m4, %c0 : index
+        %tab = index.add %m2, %extra : index
+        %tabi = index.cast %tab : index to i32
+        %tabf = scalar.sitofp %tabi : i32 to f32
+        %neg = scalar.constant -1.0 : f32
+        %coded = scf.select %is_hi, %neg, %tabf : f32
+        // activation value x[kb*32 + v]
+        %xai = index.mul %kb, %c32 : index
+        %xa = index.add %xai, %v : index
+        %xtok = index.mul %tok, %input_size : index
+        %xidx = index.add %xtok, %xa : index
+        %xao = index.scale %xidx, %o4 : index, offset -> offset
+        %xv = buffer.view %activation_na[%xao] : buffer -> view<1xf32>
+        %xval = view.load %xv[%c0] : view<1xf32> -> f32
+        // the second half of a type-100 block uses e1
+        %in_hi = index.cmp ugt, %v, %c15 : index
+        %sc = scf.select %in_hi, %s1, %s0 : f32
+        %w = scalar.mulf %sc, %coded : f32
+        %prod = scalar.mulf %w, %xval : f32
+        %acc2 = scalar.addf %accv, %prod : f32
+        scf.yield %acc2 : f32
+      }
+      scf.yield %blockv : f32
+    }
+    %otok = index.mul %tok, %output_size : index
+    %orow = index.add %otok, %row : index
+    %outo = index.scale %orow, %o4 : index, offset -> offset
+    %outv = buffer.view %output_na[%outo] : buffer -> view<1xf32>
+    view.store %acc, %outv[%c0] : f32, view<1xf32>
+  }
+  kernel.return
+}
+
+func.def @ggml_rocmfp4_ue4m3_to_f32(%e: index) -> (f32) {
+  %c0 = index.constant 0 : index
+  %c8 = index.constant 8 : index
+  %c119 = index.constant 119 : index
+  %c1048576 = index.constant 1048576 : index
+  %c8388608 = index.constant 8388608 : index
+  %inv1024 = scalar.constant 0.0009765625 : f32
+  %exp = index.div %e, %c8 : index
+  %man = index.rem %e, %c8 : index
+  %exp0 = index.cmp eq, %exp, %c0 : index
+  %expb = index.add %exp, %c119 : index
+  %expbs = index.mul %expb, %c8388608 : index
+  %mans = index.mul %man, %c1048576 : index
+  %bits = index.add %expbs, %mans : index
+  %bits32 = index.cast %bits : index to i32
+  %norm = scalar.bitcast %bits32 : i32 to f32
+  %man32 = index.cast %man : index to i32
+  %manf = scalar.sitofp %man32 : i32 to f32
+  %subf = scalar.mulf %manf, %inv1024 : f32
+  %out = scf.select %exp0, %subf, %norm : f32
+  func.return %out : f32
+}
+
+check.case public @ggml_mul_mat_vec_rocmfp4_f32_coverage {
+  %in = check.literal value(32) : index
+  %out = check.literal value(64) : index
+  %tok = check.literal value(1) : index
+  %bb = check.literal value(18) : index
+  %dual = check.literal value(1) : index
+  %activation = check.generate.fill value(0.0) : tensor<32xf32>
+  %weight = check.generate.fill value(0) : tensor<64x18xi8>
+  %output = check.generate.fill value(0.0) : tensor<64xf32>
+  kernel.launch @ggml_mul_mat_vec_rocmfp4_f32[%in, %out, %tok](%in, %out, %tok, %bb, %dual, %activation, %weight, %output) : [index, index, index](index, index, index, index, index, tensor<32xf32>, tensor<64x18xi8>, tensor<64xf32>)
+  check.expect.approximate actual(%output) expected(%output) atol(0.0) rtol(0.0) nan(same) : tensor<64xf32>, tensor<64xf32>
+  check.return
+}
+
+check.benchmark<@ggml_mul_mat_vec_rocmfp4_f32_coverage> @ggml_mul_mat_vec_rocmfp4_f32_benchmark
