@@ -1592,10 +1592,16 @@ bool llama_context::h_nextn_dev_alloc() {
     };
     ctx_h_nextn_dev.reset(ggml_init(params));
 
-    h_nextn_dev = ggml_new_tensor_2d(ctx_h_nextn_dev.get(), GGML_TYPE_F32, model.hparams.n_embd_out(), cparams.n_batch + cparams.n_seq_max);
+    h_nextn_dev = ggml_new_tensor_2d(ctx_h_nextn_dev.get(), GGML_TYPE_F32, model.hparams.n_embd_out(), (int64_t) cparams.n_batch + cparams.n_seq_max);
     ggml_set_name(h_nextn_dev, "h_nextn_dev");
 
-    buf_h_nextn_dev.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_h_nextn_dev.get(), ggml_backend_dev_buffer_type(h_nextn_dev_dev)));
+    auto * buft = ggml_backend_dev_buffer_type(h_nextn_dev_dev);
+    if (model.no_alloc()) {
+        buf_h_nextn_dev.reset(ggml_backend_buft_alloc_buffer(buft, 0));
+        h_nextn_dev->buffer = buf_h_nextn_dev.get();
+    } else {
+        buf_h_nextn_dev.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_h_nextn_dev.get(), buft));
+    }
     if (!buf_h_nextn_dev) {
         return fail("failed to allocate the h_nextn device buffer");
     }
@@ -1608,8 +1614,10 @@ bool llama_context::h_nextn_dev_alloc() {
         return fail("the device has no events");
     }
 
-    LLAMA_LOG_INFO("%s: %10s h_nextn buffer size = %8.2f MiB\n", __func__,
-            ggml_backend_buffer_name(buf_h_nextn_dev.get()), ggml_backend_buffer_get_size(buf_h_nextn_dev.get())/1024.0/1024.0);
+    if (!model.no_alloc()) {
+        LLAMA_LOG_INFO("%s: %10s h_nextn buffer size = %8.2f MiB\n", __func__,
+                ggml_backend_buffer_name(buf_h_nextn_dev.get()), ggml_backend_buffer_get_size(buf_h_nextn_dev.get())/1024.0/1024.0);
+    }
 
     return true;
 }
@@ -4189,6 +4197,12 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
         for (const auto & [buft, size] : memory->memory_breakdown()) {
             ret[buft].context += size;
         }
+    }
+    if (buf_h_nextn_dev) {
+        auto * buft = ggml_backend_buffer_get_type(buf_h_nextn_dev.get());
+        ret[buft].context += model.no_alloc()
+            ? ggml_backend_alloc_ctx_tensors_from_buft_size(ctx_h_nextn_dev.get(), buft)
+            : ggml_backend_buffer_get_size(buf_h_nextn_dev.get());
     }
     if (moe_cache) {
         for (const auto & [buft, size] : moe_cache->memory_breakdown()) {
