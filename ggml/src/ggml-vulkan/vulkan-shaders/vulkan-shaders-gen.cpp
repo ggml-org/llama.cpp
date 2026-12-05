@@ -1002,6 +1002,12 @@ void process_shaders() {
 #if defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT) && defined(GGML_VULKAN_FLOAT_E4M3_GLSLC_SUPPORT)
     string_to_spv("matmul_f8_e4m3_f8_e4m3", "mul_mm_f8_cm1.comp", {}, true, true);
     string_to_spv("matmul_id_f8_e4m3_f8_e4m3", "mul_mm_f8_cm1.comp", {{"MUL_MAT_ID", "1"}}, true, true);
+#endif
+#if defined(GGML_VULKAN_COOPMAT2_GLSLC_SUPPORT) && defined(GGML_VULKAN_FLOAT_E4M3_GLSLC_SUPPORT)
+    string_to_spv("matmul_f8_e4m3_f8_e4m3", "mul_mm_f8_cm2.comp", {}, true, false, true);
+    string_to_spv("matmul_id_f8_e4m3_f8_e4m3", "mul_mm_f8_cm2.comp", {{"MUL_MAT_ID", "1"}}, true, false, true);
+#endif
+#if (defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT) || defined(GGML_VULKAN_COOPMAT2_GLSLC_SUPPORT)) && defined(GGML_VULKAN_FLOAT_E4M3_GLSLC_SUPPORT)
     string_to_spv("quantize_f8_e4m3_f32", "quantize_f8_e4m3.comp", {{"A_TYPE", "float"}, {"A_TYPEV4", "vec4"}});
     string_to_spv("quantize_f8_e4m3_f16", "quantize_f8_e4m3.comp", {{"A_TYPE", "float16_t"}, {"A_TYPEV4", "f16vec4"}, {"DATA_A_F16", "1"}});
 #if defined(GGML_VULKAN_BFLOAT16_GLSLC_SUPPORT)

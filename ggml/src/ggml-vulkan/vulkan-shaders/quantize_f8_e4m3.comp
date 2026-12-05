@@ -40,6 +40,7 @@ layout(push_constant) uniform parameter {
     uint stride_2;
     uint stride_3;
     uint stride_scale;
+    uint dst_stride;
 } p;
 
 shared float partial_max[4];
@@ -61,7 +62,8 @@ vec4 load_values(uint start, uint k) {
 
 void main() {
     const uint row = p.base_row + gl_WorkGroupID.x;
-    const uint stride = ((p.K + 15) / 16) * 4;
+    const uint padded_cols = ((p.K + 15) / 16) * 4;
+    const uint dst_stride = p.dst_stride / 4;
     uint input_row = row;
     uint expert = 0;
     if (p.ids_slots != 0) {
@@ -79,7 +81,7 @@ void main() {
         const uint batch = input_row / p.ne11;
         start = i1 * p.stride_row + (batch % p.ne12) * p.stride_2 + (batch / p.ne12) * p.stride_3;
     }
-    const uint out_start = row * (stride + 4);
+    const uint out_start = row * dst_stride;
     const uint tid = gl_LocalInvocationIndex;
 
     float scale = p.scale_count != 0 ? input_scale[expert * p.stride_scale] : 0.0;
@@ -98,9 +100,9 @@ void main() {
         scale = row_max > 0.0 && !isinf(row_max) ? max(row_max / 448.0, 1.17549435e-38) : 1.0;
     }
     if (tid == 0) {
-        data_scale[(out_start + stride) / 4] = vec4(scale, 0.0, 0.0, 0.0);
+        data_scale[(out_start + dst_stride) / 4 - 1] = vec4(scale, 0.0, 0.0, 0.0);
     }
-    for (uint i = tid; i < stride; i += 128) {
+    for (uint i = tid; i < padded_cols; i += 128) {
         data_d[out_start + i] = fe4m3vec4(clamp(load_values(start, 4 * i) / scale, -448.0, 448.0));
     }
 }
