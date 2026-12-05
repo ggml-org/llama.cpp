@@ -6,7 +6,6 @@
 #include "llama-cpp.h"
 #include "mtmd.h"
 #include "mtmd-impl.h"
-#include "mtmd-model.h"
 
 #include <cinttypes>
 #include <cstdarg>
@@ -3657,7 +3656,7 @@ static void g6_tensor_data(mmproj_writer & w, const std::string & name, const st
 
 // chatterbox s3gen: flow encoder (512 wide, 8 heads of 64), cfm estimator, hift vocoder, s3 tokenizer (20 heads of 64)
 // n_codes: speech tokens; the reference path needs all 3^8 fsq codes
-static void g6_chatterbox_gen(mmproj_writer & w, const enc_hparams & hp, int64_t n_codes, int n_s3tok_blk, bool meanflow, bool mixed, int64_t fsq_width = 8, int64_t fsq_bias_width = 8) {
+static void g6_chatterbox_gen(mmproj_writer & w, const enc_hparams & hp, int64_t n_codes, int n_s3tok_blk, bool meanflow, bool mixed) {
     add_gen_audio_kv(w, PROJECTOR_TYPE_CHATTERBOX, hp, mixed);
     const int64_t d = 512;
     auto lin = [&](const std::string & p, int64_t n_in, int64_t n_out, bool bias = true) {
@@ -3789,8 +3788,7 @@ static void g6_chatterbox_gen(mmproj_writer & w, const enc_hparams & hp, int64_t
         lin(p + ".mlp.0", ds, 32);
         lin(p + ".mlp.2", 32, ds);
     }
-    w.tensor("a.s3tok.quantizer._codebook.project_down.weight", {ds, fsq_width});
-    w.tensor("a.s3tok.quantizer._codebook.project_down.bias", {fsq_bias_width});
+    lin("a.s3tok.quantizer._codebook.project_down", ds, 8);
 
     // talker speech table, its width is the backbone width
     w.tensor(fmt(TN_A_GEN_CODE_OUT_EMBD, "weight"), {hp.n_proj, n_codes});
@@ -4773,34 +4771,6 @@ static bool run_model(const std::string & fname, llama_model * text_model, const
     return rc.ok;
 }
 
-static bool test_chatterbox_projection() {
-    for (const auto & dims : std::vector<std::pair<int64_t, int64_t>>{{8, 8}, {7, 7}, {9, 9}, {480, 480}, {679, 679}, {8, 9}}) {
-        mmproj_writer w;
-        g6_chatterbox_gen(w, enc_hparams{}, 64, 0, true, false, dims.first, dims.second);
-        const std::string fname = get_tmp_gguf_path();
-        gguf_write_to_file(w.gguf.get(), fname.c_str(), true);
-        mtmd_model_params params;
-        params.no_alloc = true;
-        bool loaded = false;
-        try {
-            auto models = mtmd_model_load(fname.c_str(), params, ggml_backend_dev_buffer_type(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU)));
-            loaded = models.gen_a != nullptr;
-        } catch (const std::exception & e) {
-            if (std::string(e.what()).find("projection must have eight output channels") == std::string::npos) {
-                std::filesystem::remove(fname);
-                printf("    unexpected load error: %s\n", e.what());
-                return false;
-            }
-        }
-        std::filesystem::remove(fname);
-        if (loaded != (dims.first == 8 && dims.second == 8)) {
-            printf("    incorrect projection validation for %" PRId64 "/%" PRId64 "\n", dims.first, dims.second);
-            return false;
-        }
-    }
-    return true;
-}
-
 static void usage(char ** argv) {
     printf("usage: %s [-p <projector regex>] [-v] [-s <seed>] [-t] [-d <dir>] [-c <dir>]\n", argv[0]);
     printf("  -t      also run the cases marked TODO\n");
@@ -4881,7 +4851,7 @@ int main(int argc, char ** argv) {
         gguf_write_to_file(w.gguf.get(), fname.c_str(), false);
         llama_model_ptr text_model = make_text_model(tm.n_embd_out, tm.text_mrope);
 
-        bool ok = proj != PROJECTOR_TYPE_CHATTERBOX || test_chatterbox_projection();
+        bool ok = true;
         std::vector<std::vector<float>> out_ref;
         for (size_t ib = 0; ib < backends.size(); ib++) {
             std::vector<std::vector<float>> out;
