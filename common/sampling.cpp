@@ -525,7 +525,7 @@ void common_sampler_accept(struct common_sampler * gsmpl, llama_token token, boo
         llama_sampler_accept(gsmpl->grmr, token);
     }
 
-    llama_sampler_accept(gsmpl->chain, token);
+    llama_sampler_accept_gen(gsmpl->chain, token, is_generated);
 
     gsmpl->prev.push_back(token);
 }

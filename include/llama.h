@@ -1469,6 +1469,7 @@ extern "C" {
         // copy mutable state from src into dst while keeping dst's references to the current sampling graph
         // src and dst must have the same type and configuration
         void (*copy_state)(const struct llama_sampler * src, struct llama_sampler * dst);
+        void (*accept_gen)(struct llama_sampler * smpl, llama_token token, bool is_generated); // can be NULL; used by llama_sampler_accept_gen()
     };
 
     struct llama_sampler {
@@ -1486,6 +1487,9 @@ extern "C" {
     LLAMA_API struct llama_sampler * llama_sampler_init  (      struct llama_sampler_i * iface, llama_sampler_context_t ctx);
     LLAMA_API const char *           llama_sampler_name  (const struct llama_sampler * smpl);
     LLAMA_API void                   llama_sampler_accept(      struct llama_sampler * smpl, llama_token token);
+    // llama_sampler_accept with an is_generated flag: samplers that only constrain generated output
+    // (e.g. grammar) skip non-generated (prompt) tokens; falls back to llama_sampler_accept when .accept_gen is NULL
+    LLAMA_API void                   llama_sampler_accept_gen(struct llama_sampler * smpl, llama_token token, bool is_generated);
     LLAMA_API void                   llama_sampler_apply (      struct llama_sampler * smpl, llama_token_data_array * cur_p);
     LLAMA_API void                   llama_sampler_reset (      struct llama_sampler * smpl);
     LLAMA_API struct llama_sampler * llama_sampler_clone (const struct llama_sampler * smpl);

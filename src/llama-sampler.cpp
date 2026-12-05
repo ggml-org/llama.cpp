@@ -380,6 +380,18 @@ void llama_sampler_accept(struct llama_sampler * smpl, llama_token token) {
     }
 }
 
+void llama_sampler_accept_gen(struct llama_sampler * smpl, llama_token token, bool is_generated) {
+    if (!smpl) {
+        return;
+    }
+
+    if (smpl->iface->accept_gen) {
+        smpl->iface->accept_gen(smpl, token, is_generated);
+    } else if (smpl->iface->accept) {
+        smpl->iface->accept(smpl, token);
+    }
+}
+
 void llama_sampler_apply(struct llama_sampler * smpl, struct llama_token_data_array * cur_p) {
     if (!smpl) {
         return;
@@ -679,6 +691,18 @@ static void llama_sampler_chain_accept(struct llama_sampler * smpl, llama_token 
     chain->n_sample++;
 }
 
+static void llama_sampler_chain_accept_gen(struct llama_sampler * smpl, llama_token token, bool is_generated) {
+    auto * chain = (llama_sampler_chain *) smpl->ctx;
+
+    time_meas tm(chain->t_sample_us, chain->params.no_perf);
+
+    for (auto & smpl_child : chain->samplers) {
+        llama_sampler_accept_gen(smpl_child.ptr, token, is_generated);
+    }
+
+    chain->n_sample++;
+}
+
 static void llama_sampler_chain_apply(struct llama_sampler * smpl, llama_token_data_array * cur_p) {
     auto * chain = (llama_sampler_chain *) smpl->ctx;
 
@@ -866,6 +890,7 @@ static struct llama_sampler_i llama_sampler_chain_i = {
     /* .backend_set_input = */ llama_sampler_chain_backend_set_input,
     /* .backend_reset     = */ llama_sampler_chain_backend_reset,
     /* .copy_state        = */ llama_sampler_chain_copy_state,
+    /* .accept_gen         = */ llama_sampler_chain_accept_gen,
 };
 
 struct llama_sampler * llama_sampler_chain_init(struct llama_sampler_chain_params params) {
@@ -2969,6 +2994,14 @@ static void llama_sampler_grammar_accept_impl(struct llama_sampler * smpl, llama
     }
 }
 
+static void llama_sampler_grammar_accept_gen(struct llama_sampler * smpl, llama_token token, bool is_generated) {
+    auto * ctx = (llama_sampler_grammar *) smpl->ctx;
+    // prompt (non-generated) tokens must not advance the grammar state
+    if (is_generated && ctx->grammar) {
+        llama_grammar_accept_impl(*ctx->grammar, token);
+    }
+}
+
 static void llama_sampler_grammar_apply(struct llama_sampler * smpl, llama_token_data_array * cur_p) {
     auto * ctx = (llama_sampler_grammar *) smpl->ctx;
     if (ctx->grammar) {
@@ -3221,6 +3254,7 @@ static struct llama_sampler_i llama_sampler_grammar_i = {
     /* .backend_set_input = */ llama_sampler_grammar_backend_set_input,
     /* .backend_reset     = */ llama_sampler_grammar_backend_reset,
     /* .copy_state        = */ nullptr,
+    /* .accept_gen         = */ llama_sampler_grammar_accept_gen,
 };
 
 static struct llama_sampler * llama_sampler_init_grammar_impl(
