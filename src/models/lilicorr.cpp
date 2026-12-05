@@ -264,7 +264,8 @@ llama_model_dflash::graph_lilicorr::graph_lilicorr(const llm_graph_params & para
         inp_tokens = build_inp_tokens();
     }
 
-    ggml_tensor * cur = build_layers(inp_tokens);
+    ggml_tensor * inp_out_ids = is_block ? nullptr : build_inp_out_ids();
+    ggml_tensor * cur         = build_layers(inp_tokens, inp_out_ids);
 
     build_logits(cur);
 
