@@ -3838,19 +3838,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                     const uint32_t l32 = (q6k_load32 && device->vendor_id == VK_VENDOR_ID_INTEL) ? 1u : 0u;
                     // Intel: one 64-weight unit per lane (mul_mat_vecq_q6k_wide.comp; GGML_VK_Q6K_WIDE=1, 29 Oct 2026)
                     static const bool q6k_wide = [] { const char * e = getenv("GGML_VK_Q6K_WIDE"); return !e || atoi(e) != 0; }();  // default on (Intel only below)
-                    if (getenv("GGML_VK_Q6K_SOA") && atoi(getenv("GGML_VK_Q6K_SOA")) != 0 && device->vendor_id == VK_VENDOR_ID_INTEL) {
-                        // reordered Q6_K layout, one 64-weight unit per lane (mul_mat_vecq_q6k_soa.comp, 30 Oct 2026)
-                        static const uint32_t swg_env = [] { const char * e = getenv("GGML_VK_Q6K_SOA_WG"); return e ? (uint32_t) atoi(e) : 0u; }();
-                        const uint32_t swg = swg_env ? swg_env : (w == DMMV_WG_SIZE_SUBGROUP ? 64u : 128u);
-                        static const uint32_t srm = [] { const char * e = getenv("GGML_VK_Q6K_SOA_RM"); return e ? (uint32_t) atoi(e) : 1u; }();
-                        static const uint32_t sdbg = [] { const char * e = getenv("GGML_VK_Q6K_SOA_DBG"); return e ? (uint32_t) atoi(e) : 0u; }();
-                        // GGML_VK_Q6K_SOA_LPR: lanes per row, WG / LPR rows side by side (0 = one row per workgroup)
-                        static const uint32_t slpr = [] { const char * e = getenv("GGML_VK_Q6K_SOA_LPR"); return e ? (uint32_t) atoi(e) : 0u; }();
-                        static const uint32_t splanes = [] { const char * e = getenv("GGML_VK_Q6K_SOA_PLANES"); return e ? (uint32_t) atoi(e) : 0u; }();
-                        ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_q8_1_f32[w][GGML_TYPE_Q6_K][i], "mul_mat_vec_q6ksoa_q8_1_f32",
-                            mul_mat_vec_q6ksoa_q8_1_f32_subgroup_len, mul_mat_vec_q6ksoa_q8_1_f32_subgroup_data,
-                            "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {slpr ? swg / slpr : srm, 1, 1}, {swg, slpr ? 1u : srm, i+1, sdbg, slpr, splanes}, 1, true, true, 16);
-                    } else if (getenv("GGML_VK_Q6K_WIDE2") && atoi(getenv("GGML_VK_Q6K_WIDE2")) != 0 && device->vendor_id == VK_VENDOR_ID_INTEL) {
+                    if (getenv("GGML_VK_Q6K_WIDE2") && atoi(getenv("GGML_VK_Q6K_WIDE2")) != 0 && device->vendor_id == VK_VENDOR_ID_INTEL) {
                         // paired wide kernel: 2 units per lane, half the lanes (29 Oct 2026)
                         static const uint32_t w2wg_env = [] { const char * e = getenv("GGML_VK_Q6K_WIDE2_WG"); return e ? (uint32_t) atoi(e) : 0u; }();
                         const uint32_t w2wg = w2wg_env ? w2wg_env : (w == DMMV_WG_SIZE_SUBGROUP ? 32u : 64u);

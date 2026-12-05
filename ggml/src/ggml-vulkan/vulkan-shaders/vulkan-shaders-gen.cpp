@@ -864,7 +864,6 @@ void process_shaders() {
                 // Intel: one 64-weight unit per lane (29 Oct 2026)
                 string_to_spv("mul_mat_vec_q6kw_q8_1_f32", "mul_mat_vecq_q6k_wide.comp", merge_maps(base_dict, {{data_a_key, "1"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV2", "vec2"}, {"ACC_TYPE", "float"}}));
                 string_to_spv("mul_mat_vec_q6kw2_q8_1_f32_subgroup", "mul_mat_vecq_q6k_wide2.comp", merge_maps(base_dict, {{data_a_key, "1"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV2", "vec2"}, {"ACC_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}}));
-                string_to_spv("mul_mat_vec_q6ksoa_q8_1_f32_subgroup", "mul_mat_vecq_q6k_soa.comp", merge_maps(base_dict, {{data_a_key, "1"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV2", "vec2"}, {"ACC_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}}));
                 string_to_spv("mul_mat_vec_q6kw_q8_1_f32_subgroup", "mul_mat_vecq_q6k_wide.comp", merge_maps(base_dict, {{data_a_key, "1"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV2", "vec2"}, {"ACC_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}}));
             }
         }
