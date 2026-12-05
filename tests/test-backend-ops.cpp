@@ -5681,6 +5681,48 @@ struct test_ssm_conv_concat_fusion : public test_case {
     }
 };
 
+// mat-vec + reshape + bias, as the GDN decay gate projection and its dt bias
+struct test_mul_mat_reshape_add : public test_case {
+    const ggml_type type_a;
+    const int64_t m;
+    const int64_t k;
+    const int64_t n;
+    const bool p021;
+    const bool self_add;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT_RESHAPE_ADD";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    double max_nmse_err(ggml_backend_t backend) override {
+        GGML_UNUSED(backend);
+        return 5e-4;
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR6(type_a, m, k, n, p021, self_add);
+    }
+
+    test_mul_mat_reshape_add(ggml_type type_a = GGML_TYPE_F32, int64_t m = 32, int64_t k = 2048, int64_t n = 1, bool p021 = false, bool self_add = false)
+        : type_a(type_a), m(m), k(k), n(n), p021(p021), self_add(self_add) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor_2d(ctx, type_a, k, m);
+        ggml_tensor * b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+        if (p021) {
+            // A permuted stride on a singleton dimension preserves contiguity.
+            a = ggml_view_4d(ctx, a, k, m, 1, 1, a->nb[1], a->nb[0], a->nb[3], 0);
+            b = ggml_view_4d(ctx, b, k, n, 1, 1, b->nb[1], b->nb[0], b->nb[3], 0);
+        }
+        ggml_tensor * out = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, a, b), m * n, 1, 1);
+        ggml_tensor * bias = self_add ? out : ggml_new_tensor_1d(ctx, GGML_TYPE_F32, m * n);
+        return ggml_add(ctx, out, bias);
+    }
+};
+
 // GGML_OP_SSM_SCAN
 // xbc_graph: x, B and C are views of one tensor with rows [xbc_off | x | B | C | pad], as in the Mamba-2 graph.
 // off: s, dt, A and ids start off elements into their tensors.
@@ -16007,6 +16049,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 32,   8, 1));
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 64,   1, 1, false, 4));
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 64,  64, 1, false, 4));
+
+    for (ggml_type type_a : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_K}) {
+        for (int64_t m : {32, 48, 256}) {
+            test_cases.emplace_back(new test_mul_mat_reshape_add(type_a, m, 2048));
+        }
+    }
+    test_cases.emplace_back(new test_mul_mat_reshape_add(GGML_TYPE_F32, 32, 32, 16));
+    test_cases.emplace_back(new test_mul_mat_reshape_add(GGML_TYPE_F16, 32, 32,  1, true));
+    test_cases.emplace_back(new test_mul_mat_reshape_add(GGML_TYPE_F32, 32, 32,  1, false, true));
 
 #if 0
     // these tests are disabled to save execution time, sbut they can be handy for debugging
