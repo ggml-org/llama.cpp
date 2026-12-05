@@ -3076,7 +3076,6 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         // continues where the chain ended early (a tie between the device argmax and the host's choice, or a token
         // without a device embedding row), so the drafts are those of the loop
         llama_seq_id chain_seq  = -1;
-        llama_pos    chain_pos0 = 0;
         if (chain_on && !chain_suppress && n_drafting == 1 && n_merged == 0 && !(params.probabilistic && !spec_prob_auto())) {
             for (llama_seq_id s = 0; s < (llama_seq_id) n_seq; ++s) {
                 if (drafting[s]) {
@@ -3091,7 +3090,6 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 }
                 chain_seq = -1;
             } else {
-                chain_pos0 = dp.pos0;
                 // token 0 (id_last, pending_h) is in the batch; steps 1..L-1 get placeholders the graph replaces
                 for (int t = 1; t < L; ++t) {
                     const int32_t idx = batch.add(dp.id_last, dp.pos0 + t, chain_seq, true);
