@@ -10572,6 +10572,52 @@ struct test_flash_attn_ext : public test_case {
     }
 };
 
+// Uniform scores expose rounding of a long P*V sum. Random signed inputs tend to cancel.
+struct test_flash_attn_ext_uniform : public test_flash_attn_ext {
+    const bool constant_v;
+
+    test_flash_attn_ext_uniform(int64_t length, bool constant_v)
+        : test_flash_attn_ext(256, 256, 4, {6, 1}, length, 4, true, false, 0, 0,
+                              GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}, false), constant_v(constant_v) {}
+
+    std::string vars() override {
+        return test_flash_attn_ext::vars() + ",uniform_scores=1";
+    }
+
+    double max_nmse_err() override {
+        return 1e-6;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * sentinel : sentinels) {
+            init_tensor_uniform(sentinel);
+        }
+        for (const char * name : {"q", "k"}) {
+            ggml_tensor * t = ggml_get_tensor(ctx, name);
+            ggml_backend_tensor_memset(t, 0, 0, ggml_nbytes(t));
+        }
+        ggml_tensor * v = ggml_get_tensor(ctx, "v");
+        std::vector<ggml_fp16_t> values(ggml_nelements(v));
+        for (int64_t k = 0; k < kv; ++k) {
+            for (int64_t h = 0; h < nh; ++h) {
+                for (int64_t d = 0; d < hsv; ++d) {
+                    const float x = constant_v ? 1.0f : float(k % 16 - 10 + 2*h + d % 7) / 16.0f;
+                    values[(k*nh + h)*hsv + d] = ggml_fp32_to_fp16(x);
+                }
+            }
+        }
+        ggml_backend_tensor_set(v, values.data(), 0, ggml_nbytes(v));
+        ggml_tensor * m = ggml_get_tensor(ctx, "m");
+        std::vector<ggml_fp16_t> mask_data(ggml_nelements(m));
+        for (int64_t q = 0; q < nb; ++q) {
+            for (int64_t k = 0; k < kv; ++k) {
+                mask_data[q*kv + k] = ggml_fp32_to_fp16(k <= kv - nb + q ? 0.0f : -INFINITY);
+            }
+        }
+        ggml_backend_tensor_set(m, mask_data.data(), 0, ggml_nbytes(m));
+    }
+};
+
 // large Q values, so the online softmax has to rescale the partial results
 struct test_flash_attn_ext_large_logits : public test_flash_attn_ext {
     static constexpr int q_range = 20;
@@ -10855,6 +10901,41 @@ struct test_flash_attn_ext_bias_indexed : public test_case {
                 init_tensor_uniform(t);
             }
         }
+    }
+};
+
+// Indexed bias exercises the CUDA tile path. More KV partitions can hide rounding in a short partial sum.
+struct test_flash_attn_ext_bias_indexed_uniform : public test_flash_attn_ext_bias_indexed {
+    test_flash_attn_ext_bias_indexed_uniform()
+        : test_flash_attn_ext_bias_indexed(128, 1, 16, 25344, 4, 1, 1, false, false, GGML_TYPE_F16, 0.0f, false, true) {}
+
+    std::string vars() override {
+        return test_flash_attn_ext_bias_indexed::vars() + ",uniform_scores=1";
+    }
+
+    double max_nmse_err() override {
+        return 1e-6;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * sentinel : sentinels) {
+            init_tensor_uniform(sentinel);
+        }
+        for (const char * name : {"q", "k", "bias", "bias_idxs"}) {
+            ggml_tensor * t = ggml_get_tensor(ctx, name);
+            ggml_backend_tensor_memset(t, 0, 0, ggml_nbytes(t));
+        }
+        ggml_tensor * v = ggml_get_tensor(ctx, "v");
+        std::vector<ggml_fp16_t> ones(ggml_nelements(v), ggml_fp32_to_fp16(1.0f));
+        ggml_backend_tensor_set(v, ones.data(), 0, ggml_nbytes(v));
+
+        ggml_tensor * m = ggml_get_tensor(ctx, "m");
+        std::vector<ggml_fp16_t> mask(ggml_nelements(m), 0);
+        for (int64_t q = 0; q < nb; ++q) {
+            auto end = mask.begin() + (q + 1)*kv;
+            std::fill(end - (nb - 1 - q), end, ggml_fp32_to_fp16(-INFINITY));
+        }
+        ggml_backend_tensor_set(m, mask.data(), 0, ggml_nbytes(m));
     }
 };
 
@@ -15591,6 +15672,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 0, 0, 4));
 
     // FLASH_ATTN_EXT: large logits
+    test_cases.emplace_back(new test_flash_attn_ext_uniform(4096, false));
+    test_cases.emplace_back(new test_flash_attn_ext_uniform(16640, true));
+    test_cases.emplace_back(new test_flash_attn_ext_bias_indexed_uniform());
+
     test_cases.emplace_back(new test_flash_attn_ext_large_logits( 64,  64, 16, {4, 1}, 1024, 75, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
     test_cases.emplace_back(new test_flash_attn_ext_large_logits(128, 128,  8, {4, 1}, 1024, 75, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
     test_cases.emplace_back(new test_flash_attn_ext_large_logits(256, 256,  4, {4, 1}, 1024, 75, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
