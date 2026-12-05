@@ -363,6 +363,12 @@ extern "C" {
         // its layers T times with the adapter's bridges. Changes the memory layout, so it applies at load. NULL = off.
         // Last in the struct so a consumer built against the header without it keeps every earlier field's offset.
         const char * loop_adapter;
+
+        // CIRUPLE1 PLE sidecar directory (engine#3853): a qwen4exp checkpoint may ship its per-layer n-gram
+        // embedding table outside the GGUF, as <dir>/ple.manifest.json + ple.payload.bin + ple.scale.bf16. When
+        // set, the table is read from the sidecar (one SHA-256-checked page per lookup) instead of the model file.
+        // NULL = the table comes from the GGUF, as before.
+        const char * ple_sidecar;
     };
 
     struct llama_sampler_seq_config {
