@@ -754,13 +754,24 @@ json convert_transcriptions_to_chatcmpl(
     if (!language.empty() && !preset.has_language) {
         prompt += string_format(" (language: %s)", language.c_str());
     }
-    prompt = preset.media_first ? get_media_marker() + prompt : prompt + get_media_marker();
+    // the media marker part is only accepted with allow_media_marker_parts in oaicompat_chat_params_parse()
+    json content = json::array();
+    auto add_media = [&]() { content.push_back({{"type", "media_marker"}, {"text", get_media_marker()}}); };
+    if (preset.media_first) {
+        add_media();
+    }
+    if (!prompt.empty()) {
+        content.push_back({{"type", "text"}, {"text", prompt}});
+    }
+    if (!preset.media_first) {
+        add_media();
+    }
 
     json messages = json::array();
     if (!preset.system.empty()) {
         messages.push_back({{"role", "system"}, {"content", preset.system}});
     }
-    messages.push_back({{"role", "user"}, {"content", prompt}});
+    messages.push_back({{"role", "user"}, {"content", content}});
 
     json chatcmpl_body = inp_body; // copy all fields
     chatcmpl_body["messages"] = messages;

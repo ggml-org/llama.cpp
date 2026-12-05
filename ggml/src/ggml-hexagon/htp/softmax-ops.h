@@ -19,18 +19,22 @@ enum htp_softmax_kernel_type {
     HTP_SOFTMAX_KERNEL_COUNT,
 };
 
+enum htp_softmax_flags {
+    HTP_SOFTMAX_FLAG_SRC0_F16 = (1u << 0),
+    HTP_SOFTMAX_FLAG_DST_F16  = (1u << 1),
+    HTP_SOFTMAX_FLAG_USE_SRC1 = (1u << 2),
+    HTP_SOFTMAX_FLAG_SRC1_F16 = (1u << 3),
+    HTP_SOFTMAX_FLAG_USE_SRC2 = (1u << 4),
+};
+
 struct htp_softmax_kernel_params {
     uint8_t  kernel_type;
-    uint8_t  src0_f16;
-    uint8_t  dst_f16;
-    uint8_t  use_src2;
+    uint8_t  flags;              // bitmask of enum htp_softmax_flags
     uint32_t n_hvx;
     uint32_t vtcm_size;
 
     uint32_t n_head;
     uint32_t n_head_log2;
-    uint32_t use_src1;
-    uint32_t use_f16;
 
     float    scale;
     float    max_bias;

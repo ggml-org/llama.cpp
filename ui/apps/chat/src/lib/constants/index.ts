@@ -4,6 +4,7 @@
 export * from './agentic.constants';
 export * from './api-endpoints.constants';
 export * from './app.constants';
+export * from './background-tasks.constants';
 export * from './backend.constants';
 export * from './chat-tabs.constants';
 export * from './database.constants';
@@ -62,6 +63,7 @@ export * from './routes.constants';
 export * from './sandbox.constants';
 export * from './settings-keys.constants';
 export * from './settings.constants';
+export * from './settings-advanced-layout.constants';
 export * from './special-characters.constants';
 export * from './stream.constants';
 export * from './supported-file-types.constants';

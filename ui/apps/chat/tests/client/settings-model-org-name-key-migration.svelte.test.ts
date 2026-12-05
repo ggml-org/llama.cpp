@@ -3,7 +3,11 @@
 // over, while a config that already set the new key keeps its own value. The
 // legacy key is removed so it does not stay orphaned in localStorage.
 
-import { CONFIG_LOCALSTORAGE_KEY } from '#lib/constants/index.ts';
+import {
+	CONFIG_LOCALSTORAGE_KEY,
+	SETTING_CONFIG_DEFAULT,
+	SETTINGS_KEYS
+} from '#lib/constants/index.ts';
 import { MigrationService } from '#lib/services/migration.service.ts';
 import { settingsStore } from '#lib/stores/settings/index.svelte.ts';
 import { beforeEach, describe, expect, it } from 'vitest';
@@ -54,6 +58,8 @@ describe('showModelOrgNameInTrigger rename', () => {
 
 	it('leaves the selector-wide key on its default when nothing is stored', async () => {
 		await seedConfig({});
-		expect(settingsStore.config.showModelOrgName).toBe(true);
+		expect(settingsStore.config.showModelOrgName).toBe(
+			SETTING_CONFIG_DEFAULT[SETTINGS_KEYS.SHOW_MODEL_ORG_NAME]
+		);
 	});
 });

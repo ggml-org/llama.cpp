@@ -35,7 +35,6 @@
 	import { AddSheetPage, ModelModality, ToolSource } from '#lib/enums/index.ts';
 	import { useAttachmentMenu } from '#lib/hooks/use-attachment-menu.svelte.ts';
 	import { useToolsPanel } from '#lib/hooks/use-tools-panel.svelte.ts';
-	import { agenticMode } from '#lib/stores/agentic-mode.svelte.ts';
 	import { toolsStore } from '#lib/stores/index.ts';
 	import type { ToolGroup } from '#lib/types/index.ts';
 	import type { Component, Snippet } from 'svelte';
@@ -250,8 +249,8 @@
 			</InsetListRow>
 		{/if}
 
-		<!-- a plain chat has no tools to pick -->
-		{#if agenticMode.enabled}
+		<!-- a chat without tools has none to pick -->
+		{#if toolsStore.isAvailable}
 			<InsetListRow chevron icon={PencilRuler} onclick={() => push({ id: AddSheetPage.TOOLS })}>
 				<span class="flex-1">{ATTACHMENT_MENU_TEXT.TOOLS}</span>
 

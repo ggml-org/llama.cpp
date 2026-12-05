@@ -25,6 +25,9 @@ export const CHAT_FORM_EXPAND_MIN_LINES = 4;
 /** Below this text height (a line and change) the main chat form keeps to one row. */
 export const CHAT_FORM_SINGLE_ROW_MAX_TEXT_LINES = 1.5;
 
+/** The gap between the chat form and a panel it opens, such as the tools panel, in px. */
+export const CHAT_FORM_PANEL_OFFSET = 12;
+
 /**
  * How far the chat form floats above the bottom of the screen: a phone browser's toolbar is
  * already a margin below it (iOS Safari's most of all), and the installed app keeps it clear
