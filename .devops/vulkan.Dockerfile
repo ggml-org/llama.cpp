@@ -27,12 +27,8 @@ RUN LLAMA_BUILD_NUMBER="$APP_VERSION" npm run build
 
 FROM docker.io/ubuntu:$UBUNTU_VERSION AS build
 
-# Install build tools
-RUN apt update && apt install -y git build-essential cmake wget xz-utils
-
-# Install SSL and Vulkan SDK dependencies
-RUN apt install -y libssl-dev curl \
-    libxcb-xinput0 libxcb-xinerama0 libxcb-cursor-dev libvulkan-dev glslc spirv-headers
+# Install build dependencies
+RUN apt update && apt install -y build-essential ca-certificates cmake git libssl-dev libvulkan-dev python3
 
 # Build it
 WORKDIR /app
