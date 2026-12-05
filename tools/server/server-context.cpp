@@ -5067,18 +5067,6 @@ private:
             }
         }
 
-        // srv-sched (20 Nov 2026): LLAMA_SRV_PROMPT_CAP_BUSY=N caps the prompt tokens of one server
-        // pass at N (all prompt slots together) while another slot is generating. Without it the generating slot's
-        // token rides along with a full -b 2048 prompt batch, so a stream beside a long read gets one token per whole
-        // batch (8-11 s at 60-85K deep on the Ryzen AI Max+ APU). A lone read (nothing generating) is never capped; unset / 0 = off.
-        // Prefer multiples of -ub and of the MTP draft ubatch (LLAMA_MTP_UBATCH, 512 on the Ryzen AI Max+ APU): the prompt part of
-        // the pass then splits into whole ubatches / draft chunks. Composes with PROMPT_FAIR (mode 2: the shortest
-        // remaining prompt is offered the N tokens first; mode 1: its per-slot quota applies inside the N) and with
-        // GEN_STEPS (generation-only passes in between; the prompt passes carry N instead of n_batch).
-        static const int prompt_cap_busy = [] { const char * e = getenv("LLAMA_SRV_PROMPT_CAP_BUSY"); return e ? atoi(e) : 0; }();
-        const int32_t prompt_cap   = (prompt_cap_busy > 0 && !generating.empty()) ? prompt_cap_busy : INT32_MAX;
-        const int32_t n_batch_gen  = batch.size(); // the generating slots' tokens, added above
-
         // next, batch any pending prompts without exceeding n_batch
         if (params_base.cont_batching || batch.size() == 0) {
             bool add_ok = true; // false means the batch is full, skip remaining slots
@@ -5120,13 +5108,6 @@ private:
                 // this slot still has a prompt to be processed
                 if (slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_STARTED) {
                     const auto & input_tokens = slot.task->tokens;
-
-                    // LLAMA_SRV_PROMPT_CAP_BUSY: the pass's prompt share is used up, this slot waits for the next one
-                    // (checked before the STARTED setup, so a new request is set up in the pass that reads its tokens)
-                    const bool cap_this = prompt_cap != INT32_MAX && slot.can_split();
-                    if (cap_this && (int32_t) (batch.size() - n_batch_gen) >= prompt_cap) {
-                        return;
-                    }
 
                     // used to determine the number of tokens added to the batch for the current slot
                     const auto n_tokens_prev = batch.size();
@@ -5559,8 +5540,7 @@ private:
 
                     // add prompt tokens for processing in the current batch
                     while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch &&
-                           (int32_t) (batch.size() - n_tokens_prev) < prompt_quota &&
-                           (!cap_this || (int32_t) (batch.size() - n_batch_gen) < prompt_cap)) {
+                           (int32_t) (batch.size() - n_tokens_prev) < prompt_quota) {
                         // get next token to process
                         llama_token cur_tok = input_tokens[slot.prompt.n_tokens()];
                         if (cur_tok == LLAMA_TOKEN_NULL) {
