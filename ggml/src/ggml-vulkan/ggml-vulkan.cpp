@@ -15930,9 +15930,6 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
             }
         }
 
-        // GGML_VK_SYNC_ALL=1 (7 Nov 2026): a barrier before every node (race hunting)
-        static const bool sync_all = [] { const char * e = getenv("GGML_VK_SYNC_ALL"); return e && atoi(e) != 0; }();
-        need_sync = need_sync || sync_all;
         if (need_sync) {
             if (vk_enable_sync_logger) {
                 std::cerr <<  "sync" << std::endl;
