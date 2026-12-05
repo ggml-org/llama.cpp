@@ -1213,6 +1213,126 @@ static bool htp_unwrap_transpose_01(const ggml_tensor * t, const ggml_tensor ** 
     return false;
 }
 
+static inline bool htp_op_is_collective(htp_op_code opcode) {
+    return opcode == HTP_OP_ALLREDUCE ||
+           opcode == HTP_OP_ALLREDUCE_ADD ||
+           opcode == HTP_OP_FENCE ||
+           opcode == HTP_OP_CPY_FENCE;
+}
+
+// Check if intervening ops M = (p+1..c-1) \ {skip_q} can be hoisted before ins (< p)
+// so producer p, optional cpy q, and consumer c can fuse without memory-alias hazards.
+static bool htp_can_hoist_intervening(
+    const std::vector<struct htp_opnode> & nodes,
+    size_t ins,
+    size_t p,
+    size_t c,
+    size_t skip_q,
+    const ggml_tensor * const * cand_inputs,
+    size_t n_cand_inputs,
+    const ggml_tensor * conv_x,
+    const ggml_tensor * cpy_dst
+) {
+    for (size_t b = ins; b < p; ++b) {
+        if (htp_op_is_collective(nodes[b].opcode)) {
+            return false;
+        }
+    }
+
+    auto produced_in_range = [&](const ggml_tensor * t, size_t lo, size_t hi, size_t skip) {
+        for (size_t j = lo; j < hi; ++j) {
+            if (j == skip) {
+                continue;
+            }
+            for (const ggml_tensor * out : nodes[j].outputs) {
+                if (out && htp_tensor_is_view_of(t, out)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+
+    for (size_t m = p + 1; m < c; ++m) {
+        if (m == skip_q) {
+            continue;
+        }
+        if (htp_op_is_collective(nodes[m].opcode)) {
+            return false;
+        }
+
+        for (const ggml_tensor * in_m : nodes[m].inputs) {
+            if (!in_m) {
+                continue;
+            }
+            if (htp_tensors_overlap(in_m, conv_x) && !produced_in_range(in_m, p + 1, m, skip_q)) {
+                return false;
+            }
+            for (size_t b = ins; b < p; ++b) {
+                for (const ggml_tensor * out_b : nodes[b].outputs) {
+                    if (!out_b || !htp_tensors_overlap(in_m, out_b)) {
+                        continue;
+                    }
+                    if (htp_tensor_is_view_of(in_m, out_b) || !produced_in_range(in_m, p + 1, m, skip_q)) {
+                        return false;
+                    }
+                }
+            }
+        }
+
+        for (const ggml_tensor * out_m : nodes[m].outputs) {
+            if (!out_m) {
+                continue;
+            }
+            if (htp_tensors_overlap(out_m, conv_x) || (cpy_dst && htp_tensors_overlap(out_m, cpy_dst))) {
+                return false;
+            }
+            for (size_t i = 0; i < n_cand_inputs; ++i) {
+                if (cand_inputs[i] && htp_tensors_overlap(out_m, cand_inputs[i]) &&
+                    !produced_in_range(cand_inputs[i], ins, p, nodes.size())) {
+                    return false;
+                }
+            }
+
+            bool waw_with_b = false;
+            for (size_t b = ins; b < p; ++b) {
+                for (const ggml_tensor * in_b : nodes[b].inputs) {
+                    if (!in_b || !htp_tensors_overlap(out_m, in_b)) {
+                        continue;
+                    }
+                    if (htp_tensor_is_view_of(in_b, out_m) || !produced_in_range(in_b, ins, b, nodes.size())) {
+                        return false;
+                    }
+                }
+                for (const ggml_tensor * out_b : nodes[b].outputs) {
+                    if (out_b && htp_tensors_overlap(out_m, out_b)) {
+                        waw_with_b = true;
+                    }
+                }
+            }
+
+            // If B overwrites out_m, out_m must be a standalone scratch tensor with no readers outside M.
+            if (waw_with_b) {
+                if (ggml_is_view(out_m) || (out_m->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+                    return false;
+                }
+                for (size_t k = 0; k < nodes.size(); ++k) {
+                    if (k > p && k < c && k != skip_q) {
+                        continue;
+                    }
+                    for (const ggml_tensor * in_k : nodes[k].inputs) {
+                        if (htp_tensor_is_view_of(in_k, out_m)) {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    return true;
+}
+
 static void htp_fuse_concat_ssm_conv(const struct ggml_hexagon_session * sess, std::vector<struct htp_opnode> & nodes) {
     for (size_t c = 0; c < nodes.size(); ++c) {
         if (nodes[c].opcode != HTP_OP_SSM_CONV || nodes[c].inputs.size() != 2 ||
@@ -1324,8 +1444,39 @@ static void htp_fuse_concat_ssm_conv(const struct ggml_hexagon_session * sess, s
         }
 
         const ggml_tensor * protected_t[] = { cat_state, cat_x, conv_x, conv_weight, has_cpy ? cpy_dst : nullptr };
-        if (htp_has_intervening_write(nodes, p + 1, c, has_cpy ? q : nodes.size(), protected_t, 5)) {
-            continue;
+        const size_t skip_q = has_cpy ? q : nodes.size();
+        size_t hoist_ins = p;
+        if (htp_has_intervening_write(nodes, p + 1, c, skip_q, protected_t, 5)) {
+            const ggml_tensor * cand_inputs[] = { cat_state, cat_x, conv_weight };
+            size_t ins = p;
+            bool ok = true;
+            for (size_t i = 0; i < 3 && ok; ++i) {
+                if (!htp_has_intervening_write(nodes, p + 1, c, skip_q, &cand_inputs[i], 1)) {
+                    continue;
+                }
+                size_t prod = p;
+                for (size_t j = p; j > 0; --j) {
+                    for (const ggml_tensor * out : nodes[j - 1].outputs) {
+                        if (out && htp_tensor_is_view_of(cand_inputs[i], out)) {
+                            prod = j - 1;
+                            break;
+                        }
+                    }
+                    if (prod < p) {
+                        break;
+                    }
+                }
+                if (prod == p) {
+                    ok = false;
+                } else if (prod < ins) {
+                    ins = prod;
+                }
+            }
+            if (!ok || ins == p ||
+                !htp_can_hoist_intervening(nodes, ins, p, c, skip_q, cand_inputs, 3, conv_x, has_cpy ? cpy_dst : nullptr)) {
+                continue;
+            }
+            hoist_ins = ins;
         }
         bool safe = true;
         if (has_cpy) {
@@ -1361,15 +1512,36 @@ static void htp_fuse_concat_ssm_conv(const struct ggml_hexagon_session * sess, s
             continue;
         }
 
-        nodes[c] = std::move(cand);
-        if (has_cpy) {
-            nodes.erase(nodes.begin() + (ptrdiff_t) q);
-            if (q < c) {
-                --c;
+        if (hoist_ins < p) {
+            if (has_cpy && q > c) {
+                nodes.erase(nodes.begin() + (ptrdiff_t) q);
             }
+            nodes[c] = std::move(cand);
+            std::vector<htp_opnode> hoisted;
+            hoisted.reserve(c - p - 1);
+            for (size_t k = p + 1; k < c; ++k) {
+                if (has_cpy && k == q) {
+                    continue;
+                }
+                hoisted.push_back(std::move(nodes[k]));
+            }
+            nodes.erase(nodes.begin() + (ptrdiff_t) p, nodes.begin() + (ptrdiff_t) c);
+            const size_t n_hoisted = hoisted.size();
+            nodes.insert(nodes.begin() + (ptrdiff_t) hoist_ins,
+                         std::make_move_iterator(hoisted.begin()),
+                         std::make_move_iterator(hoisted.end()));
+            c = p + n_hoisted;
+        } else {
+            nodes[c] = std::move(cand);
+            if (has_cpy) {
+                nodes.erase(nodes.begin() + (ptrdiff_t) q);
+                if (q < c) {
+                    --c;
+                }
+            }
+            nodes.erase(nodes.begin() + (ptrdiff_t) p);
+            --c;
         }
-        nodes.erase(nodes.begin() + (ptrdiff_t) p);
-        --c;
     }
 }
 
