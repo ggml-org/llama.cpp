@@ -3553,8 +3553,7 @@ struct mtmd_model_loader {
                     }
                     c.f0_classifier_w = get_tensor("a.gen.hift.f0_predictor.classifier.weight");
                     c.f0_classifier_b = get_tensor("a.gen.hift.f0_predictor.classifier.bias");
-                    if (c.f0_classifier_w->ne[1] != 1 || c.f0_classifier_w->ne[2] != 1 || c.f0_classifier_w->ne[3] != 1 ||
-                        !ggml_is_scalar(c.f0_classifier_b)) {
+                    if (!ggml_is_vector(c.f0_classifier_w) || !ggml_is_scalar(c.f0_classifier_b)) {
                         throw std::runtime_error("Chatterbox pitch projection must have one output channel");
                     }
 
@@ -3586,7 +3585,7 @@ struct mtmd_model_loader {
                     }
                     c.s3tok_down_w = get_tensor("a.s3tok.quantizer._codebook.project_down.weight");
                     c.s3tok_down_b = get_tensor("a.s3tok.quantizer._codebook.project_down.bias");
-                    if (c.s3tok_down_w->ne[1] != 8 || c.s3tok_down_w->ne[2] != 1 || c.s3tok_down_w->ne[3] != 1 ||
+                    if (c.s3tok_down_w->ne[1] != 8 || !ggml_is_matrix(c.s3tok_down_w) ||
                         c.s3tok_down_b->ne[0] != 8 || !ggml_is_vector(c.s3tok_down_b)) {
                         throw std::runtime_error("Chatterbox tokenizer projection must have eight output channels");
                     }
