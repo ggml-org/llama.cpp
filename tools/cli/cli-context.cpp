@@ -358,11 +358,21 @@ bool cli_context::generate_completion(generated_content & content_out, cli_timin
         body["model"] = client.model;
     }
 
+    const std::string request = body.dump_safe();
+    if (params.verbose_prompt) {
+        try {
+            const json response = json::parse(client.post("/apply-template", request));
+            ui::show_prompt(response.at("prompt").get<std::string>());
+        } catch (const std::exception & e) {
+            ui::show_error(std::string("failed to render verbose prompt: ") + e.what());
+        }
+    }
+
     bool stream_error = false;
 
     ui::assistant_turn a;
 
-    std::string err = client.post_sse("/v1/chat/completions", body.dump_safe(), should_stop, [&](const std::string & payload) {
+    std::string err = client.post_sse("/v1/chat/completions", request, should_stop, [&](const std::string & payload) {
         json chunk = json::parse_no_throw(payload);
         if (chunk.is_discarded()) {
             return;
