@@ -999,6 +999,22 @@ void process_shaders() {
     string_to_spv("quantize_q8_1_x4", "quantize_q8_1.comp", {{"QBLOCK_X4", "1"}});
     string_to_spv("quantize_q8_1_x4_subgroup", "quantize_q8_1.comp", {{"QBLOCK_X4", "1"}, {"USE_SUBGROUPS", "1"}});
 
+#if defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT) && defined(GGML_VULKAN_FLOAT_E4M3_GLSLC_SUPPORT)
+    string_to_spv("matmul_f8_e4m3_f8_e4m3", "mul_mm_f8_cm1.comp", {}, true, true);
+    string_to_spv("matmul_id_f8_e4m3_f8_e4m3", "mul_mm_f8_cm1.comp", {{"MUL_MAT_ID", "1"}}, true, true);
+#endif
+#if defined(GGML_VULKAN_COOPMAT2_GLSLC_SUPPORT) && defined(GGML_VULKAN_FLOAT_E4M3_GLSLC_SUPPORT)
+    string_to_spv("matmul_f8_e4m3_f8_e4m3", "mul_mm_f8_cm2.comp", {}, true, false, true);
+    string_to_spv("matmul_id_f8_e4m3_f8_e4m3", "mul_mm_f8_cm2.comp", {{"MUL_MAT_ID", "1"}}, true, false, true);
+#endif
+#if (defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT) || defined(GGML_VULKAN_COOPMAT2_GLSLC_SUPPORT)) && defined(GGML_VULKAN_FLOAT_E4M3_GLSLC_SUPPORT)
+    string_to_spv("quantize_f8_e4m3_f32", "quantize_f8_e4m3.comp", {{"A_TYPE", "float"}, {"A_TYPEV4", "vec4"}});
+    string_to_spv("quantize_f8_e4m3_f16", "quantize_f8_e4m3.comp", {{"A_TYPE", "float16_t"}, {"A_TYPEV4", "f16vec4"}, {"DATA_A_F16", "1"}});
+#if defined(GGML_VULKAN_BFLOAT16_GLSLC_SUPPORT)
+    string_to_spv("quantize_f8_e4m3_bf16", "quantize_f8_e4m3.comp", {{"A_TYPE", "bfloat16_t"}, {"A_TYPEV4", "bf16vec4"}, {"DATA_A_BF16", "1"}});
+#endif
+#endif
+
     string_to_spv("mul_f32", "mul.comp", {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}});
 
     string_to_spv("div_f32", "div.comp", {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}});
@@ -1010,6 +1026,7 @@ void process_shaders() {
     string_to_spv("repeat_i16", "repeat.comp", {{"A_TYPE", "int16_t"}, {"D_TYPE", "int16_t"}});
 
     string_to_spv("mul_mat_scale_f32", "mul_mat_scale.comp", {});
+    string_to_spv("mul_mat_scale_f32_fp8", "mul_mat_scale.comp", {{"FP8_ACTIVATIONS", "1"}});
 
     string_to_spv("pad_f32", "pad.comp", {{"A_TYPE", "float"}, {"D_TYPE", "float"}});
     string_to_spv("pad_reflect_1d_f32", "pad_reflect_1d.comp", {{"A_TYPE", "float"}, {"D_TYPE", "float"}});

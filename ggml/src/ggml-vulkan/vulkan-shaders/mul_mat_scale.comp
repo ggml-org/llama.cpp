@@ -9,6 +9,9 @@ layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 layout(binding = 0) buffer D { float data_d[]; };
 layout(binding = 1) readonly buffer S { float data_s[]; };
 layout(binding = 2) readonly buffer I { int32_t data_ids[]; };
+#ifdef FP8_ACTIVATIONS
+layout(binding = 3) readonly buffer B { uvec4 data_b[]; };
+#endif
 
 layout(push_constant) uniform parameter {
     uint ne0; uint ne1; uint ne2; uint ne3;
@@ -20,6 +23,7 @@ layout(push_constant) uniform parameter {
     uint ne_012mp; uint ne_012L;
     uint ne_01mp;  uint ne_01L;
     uint ne_0mp;   uint ne_0L;
+    uint activation_stride;
 } p;
 
 void main() {
@@ -52,6 +56,12 @@ void main() {
                + (i3 % p.sne3) * p.snb3;
         }
 
+#ifdef FP8_ACTIVATIONS
+        const uint row = fastdiv(i, p.ne_0mp, p.ne_0L);
+        const float activation_scale = uintBitsToFloat(data_b[(row + 1) * (p.activation_stride / 16) - 1].x);
+        data_d[i] = data_d[i] * activation_scale * data_s[si];
+#else
         data_d[i] *= data_s[si];
+#endif
     }
 }
