@@ -8,7 +8,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <string>
-#include <unordered_set>
 
 //
 // server_prompt
@@ -65,11 +64,6 @@ server_prompt_reuse server_prompt::get_reuse(int32_t n_prefix, bool has_new_toke
 // server_prompt_cache
 //
 
-// LLAMA_SRV_CACHE_CKPT_KEEP=<n> (opt-in, unset/0 = all, as before): a prompt stored in the RAM cache keeps only its
-// <n> newest checkpoints (by position). A checkpoint is one full recurrent state (Flash Next: 112.6 MiB) and a slot
-// holds up to --ctx-checkpoints (32) of them, so they can outweigh the KV of a parked conversation. A parked
-// conversation that comes back with the same prefix restores its end state and needs none; one that diverges before
-// the oldest kept checkpoint is reprocessed from the nearest older point, as when the 32-checkpoint cap evicted it.
 // arc/swap-restore (23 Nov 2026): LLAMA_SRV_SAVE_KEEP=<fraction> (unset = 0.5 = release). A slot that a new task
 // would cut back to less than this fraction of its tokens is parked in the host prompt cache first. Claude Code
 // subagents share a ~11.4K-token start, so a young subagent (under ~23K tokens) displaced by another one kept >= 0.5
@@ -82,37 +76,6 @@ static float srv_save_keep() {
         return f > 0.0f && f <= 1.0f ? f : 0.5f;
     }();
     return v;
-}
-
-static size_t srv_cache_ckpt_keep() {
-    static const size_t v = [] { const char * e = getenv("LLAMA_SRV_CACHE_CKPT_KEEP"); return e && atoi(e) > 0 ? (size_t) atoi(e) : (size_t) 0; }();
-    return v;
-}
-
-// keep the <keep> checkpoints with the highest pos_max, in their list order
-static void srv_cache_trim_checkpoints(std::list<std::shared_ptr<const common_prompt_checkpoint>> & ckpts, size_t keep) {
-    if (keep == 0 || ckpts.size() <= keep) {
-        return;
-    }
-
-    std::vector<const common_prompt_checkpoint *> by_pos;
-    by_pos.reserve(ckpts.size());
-    for (const auto & c : ckpts) {
-        by_pos.push_back(c.get());
-    }
-    std::stable_sort(by_pos.begin(), by_pos.end(), [](const common_prompt_checkpoint * a, const common_prompt_checkpoint * b) {
-        return a->pos_max > b->pos_max;
-    });
-    by_pos.resize(keep);
-
-    const std::unordered_set<const common_prompt_checkpoint *> kept(by_pos.begin(), by_pos.end());
-    for (auto it = ckpts.begin(); it != ckpts.end();) {
-        if (kept.count(it->get()) == 0) {
-            it = ckpts.erase(it);
-        } else {
-            ++it;
-        }
-    }
 }
 
 void server_prompt_cache::evict_oldest() {
@@ -154,9 +117,7 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
         }
     }
 
-    // LLAMA_SRV_CACHE_CKPT_KEEP: the checkpoints that the new entry keeps
     std::list<std::shared_ptr<const common_prompt_checkpoint>> checkpoints_new = prompt.checkpoints;
-    srv_cache_trim_checkpoints(checkpoints_new, srv_cache_ckpt_keep());
 
     // calculate checkpoints size to see if it will fit with the prompt
     size_t checkpoints_size = 0;
