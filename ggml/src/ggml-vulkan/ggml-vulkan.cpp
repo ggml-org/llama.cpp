@@ -3672,12 +3672,6 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     uint32_t subgroup_size16_id = 0; // 0: same as the non-id pipelines
     if (device->vendor_id == VK_VENDOR_ID_INTEL && getenv("GGML_VK_MMID_SG16")) { subgroup_size16_id = (uint32_t) atoi(getenv("GGML_VK_MMID_SG16")); }
 
-    // wide IQ4_XS x q8_1 mat-vec on Intel (mul_mat_vecq_iq4xs_wide.comp; GGML_VK_IQ4_WIDE=1, 29 Oct 2026)
-    static const bool iq4w_on = [] { const char * e = getenv("GGML_VK_IQ4_WIDE"); return e && atoi(e) != 0; }();
-    const bool iq4w = iq4w_on && device->vendor_id == VK_VENDOR_ID_INTEL;
-    static const uint32_t iq4w_wg_env = [] { const char * e = getenv("GGML_VK_IQ4_WIDE_WG"); return e ? (uint32_t) atoi(e) : 0u; }();
-    static const uint32_t iq4w_sg = [] { const char * e = getenv("GGML_VK_IQ4_WIDE_SG"); return e ? (uint32_t) atoi(e) : 16u; }();
-    static const uint32_t iq4w_lut = [] { const char * e = getenv("GGML_VK_IQ4_WIDE_LUT"); return e ? (uint32_t) atoi(e) : 0u; }();
     const bool use_subgroups = device->subgroup_arithmetic;
     // The Imagination proprietary compiler rejects the subgroup-only dequant mul_mat_vec
     // shaders that require a subgroup size >= 16; fall back to shared-memory reduction.
@@ -3808,8 +3802,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                 const bool use_four_rows = is_rdna3_or_4 && i >= 4;
                 const bool rdna4_amd_prop = device->architecture == AMD_RDNA4 && device->driver_id == vk::DriverId::eAmdProprietary;
                 for (const auto & shader : shaders) {
-                    // ours: Q6_K always, and IQ4_XS with the Intel wide kernel (GGML_VK_IQ4_WIDE), are created below
-                    if (shader.type == GGML_TYPE_Q6_K || (shader.type == GGML_TYPE_IQ4_XS && iq4w)) {
+                    // ours: Q6_K is created below
+                    if (shader.type == GGML_TYPE_Q6_K) {
                         continue;
                     }
                     // Four rows can be slower for these quants on the AMD proprietary driver.
@@ -3854,13 +3848,6 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                     }
                 }
 
-                if (iq4w) {
-                    const uint32_t wwg = iq4w_wg_env ? iq4w_wg_env : (w == DMMV_WG_SIZE_SUBGROUP ? 32u : 64u);
-                    ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_q8_1_f32[w][GGML_TYPE_IQ4_XS][i], "mul_mat_vec_iq4xsw_q8_1_f32",
-                        use_subgroups ? mul_mat_vec_iq4xsw_q8_1_f32_subgroup_len : mul_mat_vec_iq4xsw_q8_1_f32_len,
-                        use_subgroups ? mul_mat_vec_iq4xsw_q8_1_f32_subgroup_data : mul_mat_vec_iq4xsw_q8_1_f32_data,
-                        "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {1, 1, 1}, {wwg, 1, i+1, iq4w_lut}, 1, true, use_subgroups, iq4w_sg);
-                }
             }
 #endif // GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT
         }
@@ -3917,15 +3904,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 
             ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_q8_1_f32[w][GGML_TYPE_IQ1_S], "mul_mat_vec_id_iq1_s_q8_1_f32", arr_dmmv_id_iq1_s_q8_1_f32_len[reduc], arr_dmmv_id_iq1_s_q8_1_f32_data[reduc], "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {1*rm_iq_int(0), 1, 1}, {wg_size_subgroup_int, 1*rm_iq_int(0)}, 1, true, use_subgroups, subgroup_size_int);
             ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_q8_1_f32[w][GGML_TYPE_IQ1_M], "mul_mat_vec_id_iq1_m_q8_1_f32", arr_dmmv_id_iq1_m_q8_1_f32_len[reduc], arr_dmmv_id_iq1_m_q8_1_f32_data[reduc], "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {1*rm_iq_int(0), 1, 1}, {wg_size_subgroup_int, 1*rm_iq_int(0)}, 1, true, use_subgroups, subgroup_size_int);
-            if (iq4w) {
-                const uint32_t wwg = iq4w_wg_env ? iq4w_wg_env : (w == DMMV_WG_SIZE_SUBGROUP ? 32u : 64u);
-                ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_q8_1_f32[w][GGML_TYPE_IQ4_XS], "mul_mat_vec_id_iq4xsw_q8_1_f32",
-                    use_subgroups ? mul_mat_vec_id_iq4xsw_q8_1_f32_subgroup_len : mul_mat_vec_id_iq4xsw_q8_1_f32_len,
-                    use_subgroups ? mul_mat_vec_id_iq4xsw_q8_1_f32_subgroup_data : mul_mat_vec_id_iq4xsw_q8_1_f32_data,
-                    "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {1, 1, 1}, {wwg, 1, 1, iq4w_lut}, 1, true, use_subgroups, iq4w_sg);
-            } else {
             ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_q8_1_f32[w][GGML_TYPE_IQ4_XS], "mul_mat_vec_id_iq4_xs_q8_1_f32", arr_dmmv_id_iq4_xs_q8_1_f32_len[reduc], arr_dmmv_id_iq4_xs_q8_1_f32_data[reduc], "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_id(1*rm_stdq_int), 1, 1}, {wg_size_subgroup_int, rm_id(1*rm_stdq_int)}, 1, true, use_subgroups, subgroup_size_int);
-            }
         }
 #endif // GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT
     }
@@ -7025,10 +7004,6 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context * 
             // GGML_VK_MMVQ_LARGE=1 forces the large workgroup (it used to keep the heuristic's choice, the small one
             // for Q6_K with m >= 4096)
             dmmv_wg = mmvq_large ? DMMV_WG_SIZE_LARGE : DMMV_WG_SIZE_SUBGROUP;
-            static const bool iq4w_slot = [] { const char * e = getenv("GGML_VK_IQ4_WIDE"); return e && atoi(e) != 0; }();
-            if (iq4w_slot && a_type == GGML_TYPE_IQ4_XS && !mmvq_large) {
-                dmmv_wg = k > 2048 ? DMMV_WG_SIZE_LARGE : DMMV_WG_SIZE_SUBGROUP;
-            }
             // wide Q6_K: the large slot (128 lanes) for rows over 4096
             static const bool q6k_wide_sel = [] { const char * e = getenv("GGML_VK_Q6K_WIDE"); return !e || atoi(e) != 0; }();
             if (q6k_wide_sel && a_type == GGML_TYPE_Q6_K && !mmvq_large) {
@@ -7129,10 +7104,6 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec_id(ggml_backend_vk_context
             // GGML_VK_MMVQ_LARGE=1 forces the large workgroup (it used to keep the heuristic's choice, the small one
             // for Q6_K with m >= 4096)
             dmmv_wg = mmvq_large ? DMMV_WG_SIZE_LARGE : DMMV_WG_SIZE_SUBGROUP;
-            static const bool iq4w_slot = [] { const char * e = getenv("GGML_VK_IQ4_WIDE"); return e && atoi(e) != 0; }();
-            if (iq4w_slot && a_type == GGML_TYPE_IQ4_XS && !mmvq_large) {
-                dmmv_wg = k > 2048 ? DMMV_WG_SIZE_LARGE : DMMV_WG_SIZE_SUBGROUP;
-            }
         }
         return ctx->device->pipeline_dequant_mul_mat_vec_id_q8_1_f32[dmmv_wg][a_type];
     }
@@ -8225,11 +8196,6 @@ static bool ggml_vk_should_use_mmvq(const vk_device& device, uint32_t m, uint32_
 
     // MMVQ is generally good for batches
     if (n > 1) {
-        return true;
-    }
-
-    static const bool iq4w_mmvq = [] { const char * e = getenv("GGML_VK_IQ4_WIDE"); return e && atoi(e) != 0; }();
-    if (iq4w_mmvq && device->vendor_id == VK_VENDOR_ID_INTEL && src0_type == GGML_TYPE_IQ4_XS) {
         return true;
     }
 
@@ -9840,8 +9806,7 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
     bool quantize_y = ctx->device->integer_dot_signed && src1->type == GGML_TYPE_F32 && ggml_is_contiguous(src1) && !y_non_contig && (ne11 * ne10) % 4 == 0 && ggml_vk_src1_prec_allows_q8(dst) && ggml_vk_should_use_mmvq(ctx->device, ne01, ne12, ne10, src0->type);
     // Intel: IQ4_XS experts with 2-3 tokens run 1.9x faster on the float path (A770, 27 Oct 2026)
     static const bool intel_iq4_mmid_float = [] { const char * e = getenv("GGML_VK_INTEL_IQ4_MMID_FLOAT"); return !e || atoi(e) != 0; }();
-    static const bool iq4w_sel = [] { const char * e = getenv("GGML_VK_IQ4_WIDE"); return e && atoi(e) != 0; }();
-    if (quantize_y && intel_iq4_mmid_float && !iq4w_sel && ctx->device->vendor_id == VK_VENDOR_ID_INTEL && src0->type == GGML_TYPE_IQ4_XS && ne12 <= 3) {
+    if (quantize_y && intel_iq4_mmid_float && ctx->device->vendor_id == VK_VENDOR_ID_INTEL && src0->type == GGML_TYPE_IQ4_XS && ne12 <= 3) {
         quantize_y = false;
     }
 
