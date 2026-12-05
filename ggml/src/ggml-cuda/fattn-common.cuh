@@ -820,8 +820,8 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oo
 
                     const half2 * src;
                     if constexpr (use_sparse) {
-                        const int32_t index = i < i_sup ? indices[k_VKQ_0 + i] : -1;
-                        src = index >= 0 ? KV + int64_t(index)*stride_KV + k*cpy_ne : zero;
+                        const int64_t i_KV = max(indices[k_VKQ_0 + min(i, i_sup - 1)], 0);
+                        src = KV + i_KV*stride_KV + k*cpy_ne;
                     } else if (!oob_check || i < i_sup) {
                         if constexpr (KV_indirection) {
                             const int64_t i_KV = indices ? max(indices[k_VKQ_0 + i], 0) : k_VKQ_0 + i;
@@ -895,8 +895,8 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oo
 
                     const half2 * src;
                     if constexpr (use_sparse) {
-                        const int32_t index = i < i_sup ? indices[k_VKQ_0 + i] : -1;
-                        src = index >= 0 ? KV + int64_t(index)*stride_KV + k*h2_per_chunk : zero;
+                        const int64_t i_KV = max(indices[k_VKQ_0 + min(i, i_sup - 1)], 0);
+                        src = KV + i_KV*stride_KV + k*h2_per_chunk;
                     } else if (!oob_check || i < i_sup) {
                         if constexpr (KV_indirection) {
                             if (indices) {
@@ -1295,12 +1295,62 @@ static __global__ void flash_attn_combine_results(
 
     float VKQ_numerator   = 0.0f;
     float VKQ_denominator = 0.0f;
+#if defined(GCN) || defined(CDNA)
+    // compute the scales once in shared memory, the unrolled loop then needs few registers and keeps the occupancy
+    __syncthreads();
+    for (int l = tid; l < parallel_blocks; l += D) {
+        meta[l].x = expf(meta[l].x - kqmax);
+    }
+    __syncthreads();
+#pragma unroll 4
     for (int l = 0; l < parallel_blocks; ++l) {
+        VKQ_denominator += meta[l].x * meta[l].y;
+    }
+
+    constexpr int nunroll = 8;
+    int l0 = 0;
+#pragma unroll 1
+    for (; l0 + nunroll <= parallel_blocks; l0 += nunroll) {
+        float parts[nunroll];
+#pragma unroll
+        for (int l1 = 0; l1 < nunroll; ++l1) {
+            parts[l1] = VKQ_parts[(l0 + l1)*D + tid];
+        }
+#pragma unroll
+        for (int l1 = 0; l1 < nunroll; ++l1) {
+            VKQ_numerator += meta[l0 + l1].x * parts[l1];
+        }
+    }
+#pragma unroll 1
+    for (int l = l0; l < parallel_blocks; ++l) {
+        VKQ_numerator += meta[l].x * VKQ_parts[l*D + tid];
+    }
+#else
+    int l0 = 0;
+#ifdef GGML_USE_HIP
+    // keep several loads in flight
+    constexpr int nunroll = 8;
+    for (; l0 + nunroll <= parallel_blocks; l0 += nunroll) {
+        float parts[nunroll];
+#pragma unroll
+        for (int l1 = 0; l1 < nunroll; ++l1) {
+            parts[l1] = VKQ_parts[(l0 + l1)*D + tid];
+        }
+#pragma unroll
+        for (int l1 = 0; l1 < nunroll; ++l1) {
+            const float KQ_max_scale = expf(meta[l0 + l1].x - kqmax);
+            VKQ_numerator   += KQ_max_scale * parts[l1];
+            VKQ_denominator += KQ_max_scale * meta[l0 + l1].y;
+        }
+    }
+#endif // GGML_USE_HIP
+    for (int l = l0; l < parallel_blocks; ++l) {
         const float KQ_max_scale = expf(meta[l].x - kqmax);
 
         VKQ_numerator   += KQ_max_scale * VKQ_parts[l*D + tid];
         VKQ_denominator += KQ_max_scale * meta[l].y;
     }
+#endif // defined(GCN) || defined(CDNA)
 
     dst[tid] = fattn_normalize(VKQ_numerator, VKQ_denominator);
 }
