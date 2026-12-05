@@ -719,6 +719,7 @@ class ModelBase:
         channel_scales: dict[str, tuple[Tensor, ...]] = {}
         weight_dtypes: dict[str, torch.dtype] = {}
         scaled_weights: set[str] = set()
+        channel_scale_fallback: list[str] = []
         expert_pattern = re.compile(r"(\.[^.]*experts)\.(\d+)\.")
         scale_types = {
             gguf.MODEL_TENSOR.ATTN_Q, gguf.MODEL_TENSOR.ATTN_K, gguf.MODEL_TENSOR.ATTN_V,
@@ -778,9 +779,13 @@ class ModelBase:
                 transformed = self._transform_fp8_scale(weight_name, scale.reshape(-1, 1)) if weight.ndim == 2 else None
                 if transformed is None or len(transformed) != len(new_names):
                     self._fp8_e4m3_preserved.discard(weight_name)
+                    channel_scale_fallback.append(weight_name)
                     continue
                 channel_scales[weight_name] = transformed
             candidates[weight_name] = (scale_name, scale, new_names, weight.shape)
+
+        if channel_scale_fallback:
+            logger.warning(f"{len(channel_scale_fallback)} FP8 weights will be dequantized, {type(self).__name__} cannot keep their per-channel scales (first: {channel_scale_fallback[0]})")
 
         expert_groups: dict[str, list[str]] = {}
         for name in self.model_tensors:
@@ -1066,6 +1071,7 @@ class ModelBase:
             gguf.MODEL_ARCH.QWEN35,
             gguf.MODEL_ARCH.QWEN35MOE,
             gguf.MODEL_ARCH.QWEN3NEXT,
+            gguf.MODEL_ARCH.LFM3,
         }
         if self.model_arch not in _HADAMARD_ARCHS:
             raise ValueError(
@@ -1080,6 +1086,7 @@ class ModelBase:
             r"|ffn_gate_exps|ffn_up_exps|ffn_down_exps|ffn_gate_up_exps"
             r"|ffn_gate_shexp|ffn_up_shexp|ffn_down_shexp"
             r"|ssm_out"
+            r"|shortconv\.in_proj|shortconv\.out_proj"
             r")\.weight"
         )
         weight_names: list[str] = []
@@ -1502,7 +1509,7 @@ class ModelBase:
         return is_ple if self.ple_only else not is_ple
 
     def _has_fp8_source_scale(self, name: str) -> bool:
-        scale_names = (name + "_scale", name + "_scale_inv", name.removesuffix("weight") + "qscale_weight")
+        scale_names = (name + "_scale", name + "_scale_inv", name.removesuffix("weight") + "qscale_weight", name.removesuffix(".weight") + ".scale")
         return any(scale_name in self.model_tensors for scale_name in scale_names)
 
     def prepare_tensors(self):

@@ -229,7 +229,9 @@ class TestFP8Conversion(unittest.TestCase):
         scales = torch.tensor([0.125, 0.25, 0.5, 1.]).reshape(4, 1)
         for eager in (False, True):
             with self.subTest(eager=eager):
-                result = self.convert(ReorderedRowsModel, {name: weight, name + "_scale": scales}, eager=eager, check_lazy=not eager)
+                with self.assertLogs("hf-to-gguf", level="WARNING") as logs:
+                    result = self.convert(ReorderedRowsModel, {name: weight, name + "_scale": scales}, eager=eager, check_lazy=not eager)
+                self.assertIn(f"1 FP8 weights will be dequantized, ReorderedRowsModel cannot keep their per-channel scales (first: {name})", "\n".join(logs.output))
                 dtype, data = result["blk.0.attn_q.weight"]
                 self.assertEqual(dtype, gguf.GGMLQuantizationType.F16)
                 np.testing.assert_array_equal(data, (weight.float() * scales).flip(0).numpy())

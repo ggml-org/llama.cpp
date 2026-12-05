@@ -6,6 +6,7 @@
 #extension GL_KHR_shader_subgroup_shuffle : enable
 
 #include "types.glsl"
+#include "utils.glsl"
 
 #define GATING_FUNC_SOFTMAX 0
 #define GATING_FUNC_SIGMOID 1
@@ -19,6 +20,7 @@ layout (push_constant) uniform parameter
     uint n_expert_used;
     float clamp_min;
     float clamp_max;
+    float norm_bias;
     uint gating_func;
     uint has_bias;
     uint with_norm;
@@ -126,7 +128,7 @@ void main() {
         for (uint i = 0; i < n_experts; i += WARP_SIZE) {
             const uint expert = i + lane;
             const float val = probs[i / WARP_SIZE];
-            probs[i / WARP_SIZE] = (n_experts % WARP_SIZE == 0 || expert < n_experts) ? sqrt(val > 20.0f ? val : log(1.0f + exp(val))) : -INFINITY;
+            probs[i / WARP_SIZE] = (n_experts % WARP_SIZE == 0 || expert < n_experts) ? sqrt(val > 20.0f ? val : log1p(exp(val))) : -INFINITY;
         }
     }
 
@@ -198,7 +200,7 @@ void main() {
 
     if (with_norm != 0) {
         wt_sum              = subgroupAdd(wt_sum);
-        wt_sum              = clamp(wt_sum, clamp_min, clamp_max);
+        wt_sum              = clamp(wt_sum, clamp_min, clamp_max) + norm_bias;
         const float inv_sum = 1.0f / wt_sum;
 
         [[unroll]]

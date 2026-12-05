@@ -6,21 +6,24 @@
 #include "htp-ops.h"
 #include "htp-vtcm.h"
 
+enum htp_unary_flags {
+    HTP_UNARY_FLAG_BCAST_SRC1     = (1u << 0),
+    HTP_UNARY_FLAG_SRC0_CONTIG    = (1u << 1),
+    HTP_UNARY_FLAG_SRC1_CONTIG    = (1u << 2),
+    HTP_UNARY_FLAG_SRC0_SLICE_DMA = (1u << 3),
+    HTP_UNARY_FLAG_SCALE_BIAS     = (1u << 4),
+};
+
 // Op-specific struct for precomputed unary params
 struct htp_unary_kernel_params {
     uint32_t  n_hvx;
     uint32_t  col_tile;
     uint32_t  block;
-    uint32_t  broadcast_src1;
-
-    uint32_t  src0_contig;
-    uint32_t  src1_contig;
-    uint32_t  src0_slice_dma;
+    uint32_t  flags;              // bitmask of enum htp_unary_flags
 
     uint32_t  vtcm_size;
     uint32_t  tiles_per_row;
 
-    uint32_t  has_scale_bias;
     float     in_scale;
     float     in_bias;
     float     out_scale;
@@ -30,7 +33,6 @@ struct htp_unary_kernel_params {
     struct fastdiv_values div_ne01;
     struct fastdiv_values div_ne02;
     struct fastdiv_values div_ne012;
-    struct fastdiv_values div_tpr;
 };
 
 #if defined(__cplusplus)

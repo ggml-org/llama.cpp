@@ -934,6 +934,46 @@ static webgpu_encoded_op ggml_webgpu_col2im_1d(webgpu_context & ctx, ggml_tensor
     return ggml_backend_webgpu_build(ctx, pipeline, params, entries, wg_x, wg_y);
 }
 
+static webgpu_encoded_op ggml_webgpu_conv_transpose_1d(webgpu_context & ctx,
+                                                       ggml_tensor *    kernel,
+                                                       ggml_tensor *    input,
+                                                       ggml_tensor *    dst) {
+    ggml_webgpu_shader_lib_context shader_lib_ctx = {};
+    shader_lib_ctx.src0                           = kernel;
+    webgpu_pipeline pipeline                      = ctx->shader_lib->get_conv_transpose_1d_pipeline(shader_lib_ctx);
+    const auto *    decisions   = static_cast<const ggml_webgpu_generic_shader_decisions *>(pipeline.context.get());
+    const uint32_t  tile        = decisions->wg_size;
+    const uint32_t  stride      = ggml_get_op_params_i32(dst, 0);
+    const uint32_t  phases      = std::min(stride, (uint32_t) dst->ne[0]);
+    const uint32_t  time_tiles  = CEIL_DIV(CEIL_DIV(dst->ne[0], stride), tile);
+    const uint32_t  total_tiles = time_tiles * phases * CEIL_DIV(dst->ne[1], tile);
+
+    std::vector<uint32_t> params = {
+        (uint32_t) (ggml_webgpu_tensor_misalignment(ctx, kernel) / ggml_type_size(kernel->type)),
+        (uint32_t) (ggml_webgpu_tensor_misalignment(ctx, input) / sizeof(float)),
+        (uint32_t) (ggml_webgpu_tensor_misalignment(ctx, dst) / sizeof(float)),
+        (uint32_t) kernel->ne[0],
+        (uint32_t) kernel->ne[1],
+        (uint32_t) kernel->ne[2],
+        (uint32_t) input->ne[0],
+        (uint32_t) dst->ne[0],
+        stride,
+        phases,
+        time_tiles,
+        total_tiles,
+    };
+    std::vector<wgpu::BindGroupEntry> entries = {
+        ggml_webgpu_make_tensor_bind_group_entry(ctx, 0, kernel),
+        ggml_webgpu_make_tensor_bind_group_entry(ctx, 1, input),
+        ggml_webgpu_make_tensor_bind_group_entry(ctx, 2, dst),
+    };
+    uint32_t wg_x;
+    uint32_t wg_y;
+    compute_2d_workgroups(total_tiles, ctx->global_ctx->capabilities.limits.maxComputeWorkgroupsPerDimension, wg_x,
+                          wg_y);
+    return ggml_backend_webgpu_build(ctx, pipeline, params, entries, wg_x, wg_y);
+}
+
 static webgpu_encoded_op ggml_webgpu_pad(webgpu_context & ctx, ggml_tensor * src, ggml_tensor * dst) {
     ggml_webgpu_shader_lib_context shader_lib_ctx = {};
     shader_lib_ctx.src0                           = src;
@@ -1529,11 +1569,6 @@ static webgpu_encoded_op ggml_webgpu_ssm_scan(webgpu_context & ctx,
     return ggml_backend_webgpu_build(ctx, pipeline, params, entries, wg_x, wg_y);
 }
 
-// storage buffers of the gated delta net shader: q, k, v, g, beta, state and dst, the fused cache, then the replay inputs
-static uint32_t ggml_webgpu_gated_delta_net_n_storage_buffers(const ggml_tensor * op, bool fused_cache) {
-    return 7 + (fused_cache ? 1 : 0) + (op->src[6] != nullptr ? 4 : 0);
-}
-
 static webgpu_encoded_op ggml_webgpu_gated_delta_net(webgpu_context & ctx,
                                                      ggml_tensor *    src0,
                                                      ggml_tensor *    src1,
@@ -1551,7 +1586,8 @@ static webgpu_encoded_op ggml_webgpu_gated_delta_net(webgpu_context & ctx,
     shader_lib_ctx.src4                           = src4;
     shader_lib_ctx.dst                            = dst;
     shader_lib_ctx.dst_fuse                       = dst_fuse;
-    shader_lib_ctx.max_wg_size = ctx->global_ctx->capabilities.limits.maxComputeInvocationsPerWorkgroup;
+    shader_lib_ctx.max_wg_size         = ctx->global_ctx->capabilities.limits.maxComputeInvocationsPerWorkgroup;
+    shader_lib_ctx.max_storage_buffers = ctx->global_ctx->capabilities.limits.maxStorageBuffersPerShaderStage;
 
     webgpu_pipeline pipeline = ctx->shader_lib->get_gated_delta_net_pipeline(shader_lib_ctx);
 
@@ -1595,8 +1631,8 @@ static webgpu_encoded_op ggml_webgpu_gated_delta_net(webgpu_context & ctx,
         dst_fuse ? (uint32_t) (dst_fuse->nb[2] / ggml_type_size(dst_fuse->type)) : 0,
         dst_fuse ? (uint32_t) (ggml_webgpu_tensor_misalignment(ctx, dst_fuse) / ggml_type_size(dst_fuse->type)) : 0,
 
-        pend_k ? (uint32_t) ggml_get_op_params_i32(dst, 1) : 0,
-        pend_k ? (uint32_t) ggml_get_op_params_i32(dst, 2) : 0,
+        pend_k ? (uint32_t) ggml_get_op_params_i32(dst, 1) : 0,  // n_pend
+        pend_k ? (uint32_t) ggml_get_op_params_i32(dst, 2) : 0,  // keep
 
         pend_k ? (uint32_t) (pend_k->nb[1] / ggml_type_size(pend_k->type)) : 0,
         pend_k ? (uint32_t) (pend_k->nb[2] / ggml_type_size(pend_k->type)) : 0,
@@ -1614,23 +1650,63 @@ static webgpu_encoded_op ggml_webgpu_gated_delta_net(webgpu_context & ctx,
     std::vector<wgpu::BindGroupEntry> entries = {
         ggml_webgpu_make_tensor_bind_group_entry(ctx, 0, src0), ggml_webgpu_make_tensor_bind_group_entry(ctx, 1, src1),
         ggml_webgpu_make_tensor_bind_group_entry(ctx, 2, src2), ggml_webgpu_make_tensor_bind_group_entry(ctx, 3, src3),
-        ggml_webgpu_make_tensor_bind_group_entry(ctx, 4, src4), ggml_webgpu_make_tensor_bind_group_entry(ctx, 5, src5),
-        ggml_webgpu_make_tensor_bind_group_entry(ctx, 6, dst),
+        ggml_webgpu_make_tensor_bind_group_entry(ctx, 4, src4), ggml_webgpu_make_tensor_bind_group_entry(ctx, 5, dst),
     };
 
     if (dst_fuse) {
-        entries.push_back(ggml_webgpu_make_tensor_bind_group_entry(ctx, 7, dst_fuse));
+        entries.push_back(ggml_webgpu_make_tensor_bind_group_entry(ctx, 6, dst_fuse));
     }
 
-    if (pend_k) {
-        const uint32_t binding = dst_fuse ? 8 : 7;
-        entries.push_back(ggml_webgpu_make_tensor_bind_group_entry(ctx, binding + 0, pend_k));
-        entries.push_back(ggml_webgpu_make_tensor_bind_group_entry(ctx, binding + 1, pend_v));
-        entries.push_back(ggml_webgpu_make_tensor_bind_group_entry(ctx, binding + 2, pend_gb));
-        entries.push_back(ggml_webgpu_make_tensor_bind_group_entry(ctx, binding + 3, n_rep));
+    if (!ggml_webgpu_gated_delta_net_split_replay(dst, dst_fuse != nullptr, shader_lib_ctx.max_storage_buffers)) {
+        entries.push_back(ggml_webgpu_make_tensor_bind_group_entry(ctx, entries.size(), src5));
+        if (pend_k) {
+            entries.push_back(ggml_webgpu_make_tensor_bind_group_entry(ctx, entries.size(), pend_k));
+            entries.push_back(ggml_webgpu_make_tensor_bind_group_entry(ctx, entries.size(), pend_v));
+            entries.push_back(ggml_webgpu_make_tensor_bind_group_entry(ctx, entries.size(), pend_gb));
+            entries.push_back(ggml_webgpu_make_tensor_bind_group_entry(ctx, entries.size(), n_rep));
+        }
+        return ggml_backend_webgpu_build(ctx, pipeline, params, entries, h, n_seqs);
     }
 
-    return ggml_backend_webgpu_build(ctx, pipeline, params, entries, h, n_seqs);
+    // split replay: a first pass runs the pending tokens and writes the state where the main pass starts
+    webgpu_pipeline replay_pipeline = ctx->shader_lib->get_gated_delta_net_replay_pipeline(shader_lib_ctx);
+
+    ggml_tensor * state_dst = dst_fuse ? dst_fuse : dst;
+
+    std::vector<uint32_t> replay_params = {
+        h,
+        (uint32_t) src0->ne[1],
+        dst_fuse ? (uint32_t) (ggml_webgpu_tensor_misalignment(ctx, dst_fuse) / ggml_type_size(dst_fuse->type)) :
+                   s_v * h * n_tokens * n_seqs,
+        (uint32_t) ggml_get_op_params_i32(dst, 1),  // n_pend
+
+        (uint32_t) (pend_k->nb[1] / ggml_type_size(pend_k->type)),
+        (uint32_t) (pend_k->nb[2] / ggml_type_size(pend_k->type)),
+        (uint32_t) (pend_k->nb[3] / ggml_type_size(pend_k->type)),
+
+        (uint32_t) (pend_v->nb[1] / ggml_type_size(pend_v->type)),
+        (uint32_t) (pend_v->nb[2] / ggml_type_size(pend_v->type)),
+        (uint32_t) (pend_v->nb[3] / ggml_type_size(pend_v->type)),
+
+        (uint32_t) (pend_gb->nb[1] / ggml_type_size(pend_gb->type)),
+        (uint32_t) (pend_gb->nb[2] / ggml_type_size(pend_gb->type)),
+        (uint32_t) (pend_gb->nb[3] / ggml_type_size(pend_gb->type)),
+    };
+
+    std::vector<wgpu::BindGroupEntry> replay_entries = {
+        ggml_webgpu_make_tensor_bind_group_entry(ctx, 0, src5),
+        ggml_webgpu_make_tensor_bind_group_entry(ctx, 1, pend_k),
+        ggml_webgpu_make_tensor_bind_group_entry(ctx, 2, pend_v),
+        ggml_webgpu_make_tensor_bind_group_entry(ctx, 3, pend_gb),
+        ggml_webgpu_make_tensor_bind_group_entry(ctx, 4, n_rep),
+        ggml_webgpu_make_tensor_bind_group_entry(ctx, 5, state_dst),
+    };
+
+    return ggml_backend_webgpu_build_multi(
+        ctx, {
+                 { replay_pipeline, std::move(replay_params), std::move(replay_entries), { h, n_seqs } },
+                 { pipeline,        std::move(params),        std::move(entries),        { h, n_seqs } },
+    });
 }
 
 static std::optional<webgpu_encoded_op> ggml_webgpu_set_rows(webgpu_context & ctx,
@@ -2135,6 +2211,72 @@ static webgpu_encoded_op ggml_webgpu_mul_mat_id(webgpu_context & ctx,
     });
 
     return ggml_backend_webgpu_build_multi(ctx, dispatches);
+}
+
+static webgpu_encoded_op ggml_webgpu_mul_mat_scale(webgpu_context & ctx, ggml_tensor * dst) {
+    ggml_tensor *       scale = const_cast<ggml_tensor *>(ggml_get_src_scale(dst, 0));
+    const ggml_tensor * src0  = dst->src[0];
+    ggml_tensor *       ids   = dst->op == GGML_OP_MUL_MAT_ID ? dst->src[2] : nullptr;
+
+    GGML_ASSERT(scale->type == GGML_TYPE_F32);
+    GGML_ASSERT(dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous_rows(dst));
+
+    const bool per_channel_expert = ids && scale->ne[0] == dst->ne[0] && scale->ne[1] == src0->ne[2];
+    const bool per_expert         = ids && (ggml_nelements(scale) == src0->ne[2] || per_channel_expert);
+    const bool per_channel = per_expert ? per_channel_expert : scale->ne[0] == dst->ne[0] && ggml_nelements(scale) > 1;
+
+    ggml_webgpu_shader_lib_context shader_lib_ctx = {};
+    shader_lib_ctx.max_wg_size = ctx->global_ctx->capabilities.limits.maxComputeInvocationsPerWorkgroup;
+
+    webgpu_pipeline pipeline = ctx->shader_lib->get_mul_mat_scale_pipeline(shader_lib_ctx, ids != nullptr);
+
+    const size_t   s_ts   = ggml_type_size(scale->type);
+    const uint32_t n_rows = (uint32_t) (dst->ne[1] * dst->ne[2] * dst->ne[3]);
+
+    std::vector<uint32_t> params = {
+        (uint32_t) (ggml_webgpu_tensor_misalignment(ctx, scale) / s_ts),
+        ids ? (uint32_t) (ggml_webgpu_tensor_misalignment(ctx, ids) / ggml_type_size(ids->type)) : 0,
+        (uint32_t) (ggml_webgpu_tensor_misalignment(ctx, dst) / ggml_type_size(dst->type)),
+        per_channel ? (uint32_t) (scale->nb[0] / s_ts) : 0,
+        per_expert ? (uint32_t) ((per_channel_expert ? scale->nb[1] : scale->nb[0]) / s_ts) : 0,
+        ids ? (uint32_t) (ids->nb[0] / ggml_type_size(ids->type)) : 0,
+        ids ? (uint32_t) (ids->nb[1] / ggml_type_size(ids->type)) : 0,
+        (uint32_t) (dst->nb[1] / ggml_type_size(dst->type)),
+        (uint32_t) (dst->nb[2] / ggml_type_size(dst->type)),
+        (uint32_t) (dst->nb[3] / ggml_type_size(dst->type)),
+        (uint32_t) dst->ne[0],
+        (uint32_t) dst->ne[1],
+        (uint32_t) dst->ne[2],
+        n_rows,
+    };
+
+    std::vector<wgpu::BindGroupEntry> entries;
+    entries.push_back(ggml_webgpu_make_tensor_bind_group_entry(ctx, 0, scale));
+    if (ids) {
+        entries.push_back(ggml_webgpu_make_tensor_bind_group_entry(ctx, 1, ids));
+    }
+    entries.push_back(ggml_webgpu_make_tensor_bind_group_entry(ctx, entries.size(), dst));
+
+    uint32_t wg_x = 1;
+    uint32_t wg_y = 1;
+    compute_2d_workgroups(n_rows, ctx->global_ctx->capabilities.limits.maxComputeWorkgroupsPerDimension, wg_x, wg_y);
+
+    return ggml_backend_webgpu_build(ctx, pipeline, params, entries, wg_x, wg_y);
+}
+
+static webgpu_encoded_op ggml_webgpu_apply_mul_mat_scale(webgpu_context &  ctx,
+                                                         ggml_tensor *     dst,
+                                                         webgpu_encoded_op op) {
+    if (ggml_get_src_scale(dst, 0) == nullptr) {
+        return op;
+    }
+    webgpu_encoded_op scale_op = ggml_webgpu_mul_mat_scale(ctx, dst);
+    op.num_kernels += scale_op.num_kernels;
+#ifdef GGML_WEBGPU_GPU_PROFILE
+    op.pipeline_names.insert(op.pipeline_names.end(), scale_op.pipeline_names.begin(), scale_op.pipeline_names.end());
+#endif
+    return op;
 }
 
 struct ggml_webgpu_flash_attn_op {
@@ -3748,9 +3890,9 @@ static std::optional<webgpu_encoded_op> ggml_webgpu_encode(webgpu_context ctx,
         case GGML_OP_GET_ROWS:
             return ggml_webgpu_get_rows(ctx, src0, src1, node);
         case GGML_OP_MUL_MAT:
-            return ggml_webgpu_mul_mat(ctx, src0, src1, node);
+            return ggml_webgpu_apply_mul_mat_scale(ctx, node, ggml_webgpu_mul_mat(ctx, src0, src1, node));
         case GGML_OP_MUL_MAT_ID:
-            return ggml_webgpu_mul_mat_id(ctx, src0, src1, src2, node);
+            return ggml_webgpu_apply_mul_mat_scale(ctx, node, ggml_webgpu_mul_mat_id(ctx, src0, src1, src2, node));
         case GGML_OP_FLASH_ATTN_EXT:
             return ggml_webgpu_flash_attn(ctx, src0, src1, src2, node->src[3], node->src[4], node);
         case GGML_OP_ADD:
@@ -3804,9 +3946,7 @@ static std::optional<webgpu_encoded_op> ggml_webgpu_encode(webgpu_context ctx,
             return ggml_webgpu_ssm_scan(ctx, src0, src1, src2, node->src[3], node->src[4], node->src[5], node->src[6],
                                         node);
         case GGML_OP_GATED_DELTA_NET:
-            if (ggml_webgpu_gated_delta_net_n_storage_buffers(node, true) <=
-                    ctx->global_ctx->capabilities.limits.maxStorageBuffersPerShaderStage &&
-                ggml_webgpu_can_fuse_gdn_cache(ctx->global_ctx, cgraph, node_idx, num_encoded_ops)) {
+            if (ggml_webgpu_can_fuse_gdn_cache(ctx->global_ctx, cgraph, node_idx, num_encoded_ops)) {
                 ggml_tensor * dst_fuse = cgraph->nodes[node_idx + num_encoded_ops - 1]->src[1];
                 return ggml_webgpu_gated_delta_net(ctx, src0, src1, src2, node->src[3], node->src[4], node->src[5],
                                                    node, dst_fuse);
@@ -3822,6 +3962,8 @@ static std::optional<webgpu_encoded_op> ggml_webgpu_encode(webgpu_context ctx,
             return ggml_webgpu_pool2d(ctx, src0, node);
         case GGML_OP_COL2IM_1D:
             return ggml_webgpu_col2im_1d(ctx, src0, node);
+        case GGML_OP_CONV_TRANSPOSE_1D:
+            return ggml_webgpu_conv_transpose_1d(ctx, src0, src1, node);
         case GGML_OP_ROLL:
         case GGML_OP_PAD_REFLECT_1D:
         case GGML_OP_PAD:
@@ -5012,10 +5154,6 @@ static bool ggml_backend_webgpu_device_supports_op(ggml_backend_dev_t dev, const
     ggml_tensor * src1 = op->src[1];
     ggml_tensor * src2 = op->src[2];
 
-    if (ggml_get_src_scale(op, 0)) {
-        return false;
-    }
-
     // on smaller devices (or CI), tensors may be larger than the max storage buffer size
     if (ggml_nbytes(op) > ctx->webgpu_global_ctx->capabilities.limits.maxStorageBufferBindingSize ||
         (src0 != nullptr &&
@@ -5171,8 +5309,8 @@ static bool ggml_backend_webgpu_device_supports_op(ggml_backend_dev_t dev, const
             {
                 // conservative support checks for whether the more resource-intensive shader paths
                 // can be used, to avoid cases where flash_attn is assigned to the CPU later on
-                // K/V row lists and indexed bias are not supported
-                supports_op = op->src[5] == nullptr && !ggml_flash_attn_ext_has_indexed_bias(op) &&
+                // K/V row lists and bias are not supported
+                supports_op = op->src[5] == nullptr && !ggml_flash_attn_ext_has_bias(op) &&
                               src0->type == GGML_TYPE_F32 &&
                               (src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_F16 ||
                                src1->type == GGML_TYPE_Q4_0 || src1->type == GGML_TYPE_Q8_0) &&
@@ -5355,9 +5493,7 @@ static bool ggml_backend_webgpu_device_supports_op(ggml_backend_dev_t dev, const
                               src2->type == GGML_TYPE_F32 && op->src[3]->type == GGML_TYPE_F32 &&
                               op->src[4]->type == GGML_TYPE_F32 && op->src[5]->type == GGML_TYPE_F32 &&
                               s_v <= ctx->webgpu_global_ctx->capabilities.limits.maxComputeInvocationsPerWorkgroup &&
-                              ggml_are_same_stride(src0, src1) &&
-                              ggml_webgpu_gated_delta_net_n_storage_buffers(op, false) <=
-                                  ctx->webgpu_global_ctx->capabilities.limits.maxStorageBuffersPerShaderStage;
+                              ggml_are_same_stride(src0, src1);
             }
             break;
         case GGML_OP_CLAMP:
@@ -5416,6 +5552,11 @@ static bool ggml_backend_webgpu_device_supports_op(ggml_backend_dev_t dev, const
         case GGML_OP_COUNT_EQUAL:
             supports_op = src0->type == GGML_TYPE_I32 && src1->type == GGML_TYPE_I32 && ggml_is_contiguous(src0) &&
                           ggml_is_contiguous(src1);
+            break;
+        case GGML_OP_CONV_TRANSPOSE_1D:
+            supports_op = (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16) && src1->type == GGML_TYPE_F32 &&
+                          op->type == GGML_TYPE_F32 && ggml_is_contiguous(src0) && ggml_is_contiguous(src1) &&
+                          ggml_get_op_params_i32(op, 0) > 0;
             break;
         case GGML_OP_COL2IM_1D:
             supports_op = op->type == GGML_TYPE_F32 && src0->type == GGML_TYPE_F32 && ggml_is_contiguous(src0) &&
