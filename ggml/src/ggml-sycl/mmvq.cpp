@@ -1674,124 +1674,12 @@ static void launch_mul_mat_vec_q4_k_v2(const void * vx, const void * vgate, cons
     });
 }
 
-template <int ncols_dst, bool glu>
-static void mul_mat_vec_q4_k_v2_part(const void * __restrict__ vx, const void * __restrict__ vgate,
-                                const void * __restrict__ vy, float * __restrict__ dst, const int ncols,
-                                const int nrows, const int stride_col_y_bytes, const int stride_col_dst,
-                                const ggml_glu_op glu_op, const sycl::nd_item<3> & nd_item, const int part) {
-    const auto sg   = nd_item.get_sub_group();
-    const int  lane = sg.get_local_linear_id();
-    const int  sgi  = nd_item.get_group_linear_id() * sg.get_group_linear_range() + sg.get_group_linear_id();
-    const int  row  = sgi / 2;
-    if ((sgi & 1) != part || row >= nrows) {
-        return;
-    }
-    const int    blocks_per_row = ncols / QK_K;
-    const size_t nblocks        = (size_t) nrows * blocks_per_row;
-    const size_t scales_off     = nblocks * (QK_K / 2);
-    const size_t dm_off         = scales_off + nblocks * K_SCALE_SIZE;
-    const int    g              = lane % 4;
-
-    float acc[ncols_dst];
-    [[maybe_unused]] float accg[glu ? ncols_dst : 1];
-#pragma unroll
-    for (int c = 0; c < ncols_dst; ++c) {
-        acc[c] = 0.0f;
-        if constexpr (glu) {
-            accg[c] = 0.0f;
-        }
-    }
-
-    for (int b = lane / 4; b < blocks_per_row; b += WARP_SIZE / 4) {
-        const int ib = row * blocks_per_row + b;
-        const q4k_v2_unit wu = q4k_v2_load((const uint8_t *) vx, scales_off, dm_off, ib, g);
-        [[maybe_unused]] q4k_v2_unit wg;
-        if constexpr (glu) {
-            wg = q4k_v2_load((const uint8_t *) vgate, scales_off, dm_off, ib, g);
-        }
-        const int k0 = b * QK_K + 64 * g;
-#pragma unroll
-        for (int c = 0; c < ncols_dst; ++c) {
-            const char *              yc = (const char *) vy + (size_t) c * stride_col_y_bytes;
-            const sycl::vec<int, 4> * ap = (const sycl::vec<int, 4> *) (yc + k0);
-            int a[16];
-#pragma unroll
-            for (int v = 0; v < 4; ++v) {
-                const sycl::vec<int, 4> t = ap[v];
-                a[4 * v + 0] = t[0]; a[4 * v + 1] = t[1]; a[4 * v + 2] = t[2]; a[4 * v + 3] = t[3];
-            }
-            const sycl::half2 * ds = (const sycl::half2 *) (yc + ncols) + k0 / QK8_1;
-            const float d8_lo = (float) ds[0][0];
-            const float d8_hi = (float) ds[1][0];
-            int s_lo = 0, s_hi = 0;
-#pragma unroll
-            for (int t = 0; t < 8; ++t) {
-                s_lo = ggml_sycl_dp4a(0x01010101, a[t], s_lo);
-                s_hi = ggml_sycl_dp4a(0x01010101, a[8 + t], s_hi);
-            }
-            acc[c] += q4k_v2_dot(wu, a, s_lo, s_hi, d8_lo, d8_hi);
-            if constexpr (glu) {
-                accg[c] += q4k_v2_dot(wg, a, s_lo, s_hi, d8_lo, d8_hi);
-            }
-        }
-    }
-
-#pragma unroll
-    for (int c = 0; c < ncols_dst; ++c) {
-        float sum = sycl::reduce_over_group(sg, acc[c], std::plus<>());
-        if constexpr (glu) {
-            const float gate = sycl::reduce_over_group(sg, accg[c], std::plus<>());
-            sum *= glu_op == GGML_GLU_OP_SWIGLU ? op_silu(gate) : op_gelu(gate);
-        }
-        if (sg.leader()) {
-            dst[(size_t) c * stride_col_dst + row] = sum;
-        }
-    }
-}
-
-// fa27-up14: 5..8 columns as two sub-groups per row (GGML_SYCL_Q4K_V2_SPLIT=1): part 0 = columns 0..NA-1, part 1 = the rest
-static int ggml_sycl_q4k_v2_split() {
-    static const int v = [] { const char * e = getenv("GGML_SYCL_Q4K_V2_SPLIT"); return e ? atoi(e) : 0; }();
-    return v;
-}
-
-template <int NA, int NB, bool glu>
-static void launch_mul_mat_vec_q4_k_v2_split(const void * vx, const void * vgate, const void * vy, float * dst,
-                                             const int ncols, const int nrows, const int stride_col_y_bytes,
-                                             const int stride_col_dst, const ggml_glu_op glu_op, dpct::queue_ptr stream) {
-    GGML_ASSERT(ncols % QK_K == 0);
-    constexpr size_t     num_subgroups = WARP_SIZE;
-    const int            block_num_y   = ceil_div(2 * nrows, (int) num_subgroups);
-    const sycl::range<3> block_nums(1, 1, block_num_y);
-    const sycl::range<3> block_dims(1, 1, num_subgroups * WARP_SIZE);
-    const void *         vy_b  = (const char *) vy + (size_t) NA * stride_col_y_bytes;
-    float *              dst_b = dst + (size_t) NA * stride_col_dst;
-    stream->submit([&](sycl::handler & cgh) {
-        cgh.parallel_for(sycl::nd_range<3>(block_nums * block_dims, block_dims),
-                         [=](sycl::nd_item<3> nd_item) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
-                             mul_mat_vec_q4_k_v2_part<NA, glu>(vx, vgate, vy, dst, ncols, nrows, stride_col_y_bytes,
-                                                               stride_col_dst, glu_op, nd_item, 0);
-                             mul_mat_vec_q4_k_v2_part<NB, glu>(vx, vgate, vy_b, dst_b, ncols, nrows, stride_col_y_bytes,
-                                                               stride_col_dst, glu_op, nd_item, 1);
-                         });
-    });
-}
-
 // false: not handled (more than 8 columns)
 template <bool glu>
 static bool dispatch_mul_mat_vec_q4_k_v2(const void * vx, const void * vgate, const void * vy, float * dst,
                                          const int ncols, const int nrows, const int ncols_dst,
                                          const int stride_col_y_bytes, const int stride_col_dst,
                                          const ggml_glu_op glu_op, dpct::queue_ptr stream) {
-    if (ncols_dst >= 5 && ggml_sycl_q4k_v2_split()) {
-        switch (ncols_dst) {
-            case 5: launch_mul_mat_vec_q4_k_v2_split<3, 2, glu>(vx, vgate, vy, dst, ncols, nrows, stride_col_y_bytes, stride_col_dst, glu_op, stream); return true;
-            case 6: launch_mul_mat_vec_q4_k_v2_split<3, 3, glu>(vx, vgate, vy, dst, ncols, nrows, stride_col_y_bytes, stride_col_dst, glu_op, stream); return true;
-            case 7: launch_mul_mat_vec_q4_k_v2_split<4, 3, glu>(vx, vgate, vy, dst, ncols, nrows, stride_col_y_bytes, stride_col_dst, glu_op, stream); return true;
-            case 8: launch_mul_mat_vec_q4_k_v2_split<4, 4, glu>(vx, vgate, vy, dst, ncols, nrows, stride_col_y_bytes, stride_col_dst, glu_op, stream); return true;
-            default: break;
-        }
-    }
     switch (ncols_dst) {
         case 1: launch_mul_mat_vec_q4_k_v2<1, glu>(vx, vgate, vy, dst, ncols, nrows, stride_col_y_bytes, stride_col_dst, glu_op, stream); return true;
         case 2: launch_mul_mat_vec_q4_k_v2<2, glu>(vx, vgate, vy, dst, ncols, nrows, stride_col_y_bytes, stride_col_dst, glu_op, stream); return true;
