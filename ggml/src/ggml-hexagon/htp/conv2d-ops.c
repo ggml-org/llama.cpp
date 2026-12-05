@@ -2065,9 +2065,10 @@ static void conv2d_hmx_win_croutons_fold(const struct htp_conv2d_win_context * w
     for (uint32_t i = 0; i < nb; i++) {
         const uint32_t u0 = ua + 32 * i;
 
-        struct conv2d_hmx_win_fold_piece pc[4];
+        // 32 pixels span at most 32 rows, the first 4 pieces keep their predicates in registers
+        struct conv2d_hmx_win_fold_piece pc[32];
         uint32_t                     np = 0;
-        for (uint32_t vr = fastdiv(u0, &kp->window.div_sr); vr * SR < u0 + 32 && np < 4; vr++) {
+        for (uint32_t vr = fastdiv(u0, &kp->window.div_sr); vr * SR < u0 + 32; vr++) {
             const uint32_t n  = fastdiv(vr, &kp->window.div_ihs);
             const int32_t  ih = (int32_t) (vr - n * IHS) - p1;
             if (n >= N || ih < 0 || ih >= IH) {
@@ -2119,6 +2120,9 @@ static void conv2d_hmx_win_croutons_fold(const struct htp_conv2d_win_context * w
                 }
                 if (np > 3) {
                     x = Q6_V_vmux_QVV(q3, hvx_vmemu(r + f3), x);
+                }
+                for (uint32_t p = 4; p < np; p++) {
+                    x = Q6_V_vmux_QVV(conv2d_hmx_win_fold_q(&pc[p], sh, IW), hvx_vmemu(r + pc[p].off + sh), x);
                 }
                 if (!(ch & 1)) {
                     pa = x;
