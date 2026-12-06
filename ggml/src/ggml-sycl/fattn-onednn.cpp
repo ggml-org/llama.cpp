@@ -725,12 +725,8 @@ void ggml_sycl_flash_attn_ext_onednn(ggml_backend_sycl_context & ctx, ggml_tenso
     }
 
     // arc/prompt-attn: GGML_SYCL_FA_PGEMM=1 takes the call here (off by default)
-    // arc/prompt-attn: GGML_SYCL_FA_NOWAIT=1 (off by default) drops the multi-card host wait after the call, here and
-    // after the SDPA below: every buffer of the call is this card's (its own pool and reserved space), used on this
-    // card's single in-order queue, so a later reuse is ordered behind these kernels without the host blocking
-    static const bool fa_nowait = getenv("GGML_SYCL_FA_NOWAIT") && atoi(getenv("GGML_SYCL_FA_NOWAIT")) != 0;
     if (fa_pgemm(ctx, dst, Qf_ptr, K_ptr, V_ptr, k_str, v_str, kq_scale, stream, eng, strm)) {
-        if (ggml_sycl_info().device_count > 1 && !fa_nowait) {
+        if (ggml_sycl_info().device_count > 1) {
             stream->wait_and_throw();
         }
         return;
@@ -802,8 +798,8 @@ void ggml_sycl_flash_attn_ext_onednn(ggml_backend_sycl_context & ctx, ggml_tenso
     // serializes with the staging kernels before it and the permute/pool reuse after it. The
     // garbage output formerly blamed on the missing sync here was the scale use-after-return
     // fixed above. Keep the conservative wait for multi-GPU, where other devices' streams can
-    // race the pool (arc/prompt-attn: not with GGML_SYCL_FA_NOWAIT=1, see above):
-    if (ggml_sycl_info().device_count > 1 && !fa_nowait) {
+    // race the pool:
+    if (ggml_sycl_info().device_count > 1) {
         stream->wait_and_throw();
     }
 }
