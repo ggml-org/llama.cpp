@@ -3179,6 +3179,21 @@ static void test_string_parts(testing & t) {
 
         res = render_marked("{{ [a, ab] | tojson }}");
         t.assert_true("tojson keeps the common bits", res.common_mark() == (jinja::MARK_INPUT | MARK_A));
+
+        res = render_marked("{{ [ab, ab] | join(a) }}");
+        t.assert_true("an input delimiter counts", res.str() == "XAX" && res.common_mark() == (jinja::MARK_INPUT | MARK_A));
+
+        res = render_marked("{{ [1, 2] | join(a) }}");
+        t.assert_true("an input delimiter between numbers is input", res.str() == "1A2" && res.common_mark() == (jinja::MARK_INPUT | MARK_A));
+
+        res = render_marked("{{ [ab, ab] | join('-') }}");
+        t.assert_true("a template delimiter is structure", res.common_mark() == (jinja::MARK_INPUT | MARK_A | MARK_B));
+
+        res = render_marked("{{ [ab] | join(a) }}");
+        t.assert_true("an unused delimiter does not count", res.common_mark() == (jinja::MARK_INPUT | MARK_A | MARK_B));
+
+        res = render_marked("{{ ['x', 'y'] | join(a) }}");
+        t.assert_true("template items with an input delimiter are mixed", res.common_mark() == 0);
     });
 
     t.test("custom mark bitfield", [](testing & t) {

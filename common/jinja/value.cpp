@@ -1260,6 +1260,15 @@ const func_builtins & value_array_t::get_builtins() const {
                 }
             }
             auto res = mk_val<value_string>(result);
+            // the delimiter is part of the text when there are two or more items; like an object key in
+            // tojson, a delimiter from the template is structure, while one that carries input counts
+            if (arr.size() > 1 && is_val<value_string>(val_delim)) {
+                const string delim_str = val_delim->as_string();
+                if (std::any_of(delim_str.parts.begin(), delim_str.parts.end(), [](const string_part & p) { return p.is_input(); })) {
+                    has_string = true;
+                    mark &= delim_str.common_mark();
+                }
+            }
             if (has_string && mark != 0) {
                 res->mark_input(mark);
             }
