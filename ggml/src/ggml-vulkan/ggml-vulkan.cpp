@@ -2222,16 +2222,16 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                                 device->subgroup_size_control &&
                                 device->subgroup_min_size <= 32 && device->subgroup_max_size >= 32;
     // int8 coopmat MMQ on Intel: default on for discrete Xe1 with 8x8x32 int tiles (A770; the DG2 register loads in
-    // mul_mmq_cm1.comp, BK_STEP 1): q8_0 12.0 -> 13.0, q6_K 9.8 -> 11.1 TFLOPS at 4096x512x14336. GGML_VK_INTEL_CM1_INT=0/1.
+    // mul_mmq_cm1.comp, BK_STEP 1): q8_0 12.0 -> 13.0, q6_K 9.8 -> 11.1 TFLOPS at 4096x512x14336.
     const bool intel_cm1_int_def = device->architecture == INTEL_XE1 && !device->uma &&
                                    device->coopmat_int_m == 8 && device->coopmat_int_n == 8 && device->coopmat_int_k == 32;
     const bool intel_cm1_int = device->vendor_id == VK_VENDOR_ID_INTEL && device->coopmat_int_support &&
-                               (getenv("GGML_VK_INTEL_CM1_INT") ? atoi(getenv("GGML_VK_INTEL_CM1_INT")) != 0 : intel_cm1_int_def);
+                               intel_cm1_int_def;
     const uint32_t cm1_sg = cm1_use_wave32 ? 32 :
-        intel_cm1_int ? (getenv("GGML_VK_INTEL_CM1_INT_SG") ? (uint32_t) atoi(getenv("GGML_VK_INTEL_CM1_INT_SG")) : device->subgroup_min_size) :
+        intel_cm1_int ? device->subgroup_min_size :
         device->subgroup_size;
     // mul_mmq_cm1.comp: the RDNA4 accumulator mapping (element e = row e + (lane / TN) * CM_ELEMS) is Intel's too
-    const uint32_t cm1_arch = intel_cm1_int ? (getenv("GGML_VK_INTEL_CM1_INT_ARCH") ? (uint32_t) atoi(getenv("GGML_VK_INTEL_CM1_INT_ARCH")) : (uint32_t) AMD_RDNA4) : (uint32_t) device->architecture;
+    const uint32_t cm1_arch = intel_cm1_int ? (uint32_t) AMD_RDNA4 : (uint32_t) device->architecture;
 
     vk_pipeline wait_pipeline;
     CompileTask claimed_task {};
@@ -2319,44 +2319,13 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         m_warptile_mmq_cm1_int_k = { cm1_bs( 64,  64),  64,  64, 32, std::min(cm1_sg,  64u), 32, 2, itm, itn, itk, cm1_sg, cm1_arch };
         s_warptile_mmq_cm1_int_k = { cm1_bs( 32,  32),  32,  32, 32, std::min(cm1_sg,  32u), 32, 2, itm, itn, itk, cm1_sg, cm1_arch };
 
-        // GGML_VK_CM1_INT_WT_{S,M,L}, _K_{S,M,L} = BLOCK,BM,BN,BK,WM,WN,WMITER (TM/TN/TK, warp and arch from the device):
-        // int8 coopmat tile overrides (29 Oct 2026: the 512-lane large tile spills 147 registers on the A770)
-        {
-            auto iwt_env = [&](const char * name, std::vector<uint32_t> & wt) {
-                const char * e = getenv(name);
-                if (!e) {
-                    return;
-                }
-                std::vector<uint32_t> v;
-                for (const char * c = e; *c; ) {
-                    v.push_back((uint32_t) strtoul(c, (char **) &c, 10));
-                    if (*c == 44) {
-                        c++;
-                    }
-                }
-                if (v.size() != 7) {
-                    fputs(name, stderr); fputs(": needs 7 values; ignored", stderr); fputc(10, stderr);
-                    return;
-                }
-                for (int i = 0; i < 7; i++) {
-                    wt[i] = v[i];
-                }
-            };
-            iwt_env("GGML_VK_CM1_INT_WT_S", s_warptile_mmq_cm1_int);
-            iwt_env("GGML_VK_CM1_INT_WT_M", m_warptile_mmq_cm1_int);
-            iwt_env("GGML_VK_CM1_INT_WT_L", l_warptile_mmq_cm1_int);
-            iwt_env("GGML_VK_CM1_INT_WT_K_S", s_warptile_mmq_cm1_int_k);
-            iwt_env("GGML_VK_CM1_INT_WT_K_M", m_warptile_mmq_cm1_int_k);
-            iwt_env("GGML_VK_CM1_INT_WT_K_L", l_warptile_mmq_cm1_int_k);
-            // GGML_VK_CM1_INT_BKSTEP: K blocks per pass (spec constant 12; default 4, 2 for MUL_MAT_ID)
-            const char * e_bks = getenv("GGML_VK_CM1_INT_BKSTEP");
-            if (e_bks || (intel_cm1_int && intel_cm1_int_def)) {
-                const uint32_t v = e_bks ? (uint32_t) atoi(e_bks) : 1u;
-                for (auto * wt : { &s_warptile_mmq_cm1_int, &m_warptile_mmq_cm1_int, &l_warptile_mmq_cm1_int,
-                                   &s_warptile_mmq_cm1_int_k, &m_warptile_mmq_cm1_int_k, &l_warptile_mmq_cm1_int_k }) {
-                    wt->resize(12);
-                    wt->push_back(v);
-                }
+        // K blocks per pass (spec constant 12; default 4, 2 for MUL_MAT_ID)
+        if (intel_cm1_int && intel_cm1_int_def) {
+            const uint32_t v = 1u;
+            for (auto * wt : { &s_warptile_mmq_cm1_int, &m_warptile_mmq_cm1_int, &l_warptile_mmq_cm1_int,
+                               &s_warptile_mmq_cm1_int_k, &m_warptile_mmq_cm1_int_k, &l_warptile_mmq_cm1_int_k }) {
+                wt->resize(12);
+                wt->push_back(v);
             }
         }
         l_mmq_cm1_wg_denoms_k = { l_warptile_mmq_cm1_int_k[1], l_warptile_mmq_cm1_int_k[2], 1 };
