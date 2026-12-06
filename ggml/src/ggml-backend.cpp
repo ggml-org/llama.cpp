@@ -572,10 +572,9 @@ struct ggml_backend_2d_staging {
 };
 
 static void ggml_backend_2d_staging_get(ggml_backend_buffer_t buf, size_t size, ggml_backend_2d_staging & st) {
-    static const bool pinned = [] { const char * e = getenv("GGML_BACKEND_2D_PINNED"); return !e || atoi(e) != 0; }();
     static std::mutex mtx;
     static std::unordered_map<ggml_backend_dev_t, ggml_backend_buffer_t> bufs;
-    ggml_backend_dev_t dev = pinned && size <= GGML_BACKEND_2D_CHUNK && buf->buft ? ggml_backend_buft_get_device(buf->buft) : nullptr;
+    ggml_backend_dev_t dev = size <= GGML_BACKEND_2D_CHUNK && buf->buft ? ggml_backend_buft_get_device(buf->buft) : nullptr;
     if (dev) {
         st.lock = std::unique_lock<std::mutex>(mtx);
         auto it = bufs.find(dev);

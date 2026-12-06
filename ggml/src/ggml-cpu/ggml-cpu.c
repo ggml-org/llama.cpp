@@ -2546,9 +2546,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
             } break;
         case GGML_OP_GET_ROWS:
             {
-                // upstream #32514 uses all threads for >= 262144 elements. With a GPU-offloaded model the token embedding
-                // lookup is the only CPU node, and waking the pool for it cost 3 % on ~100-token draft verify batches
-                // (3 x B70, SYCL, 20 Nov 2026).
+                // one task: waking the pool costs more than the lookup, the only CPU node of a GPU-offloaded model
                 n_tasks = 1;
             } break;
         case GGML_OP_SCALE:

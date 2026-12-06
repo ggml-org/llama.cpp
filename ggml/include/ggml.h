@@ -2352,10 +2352,9 @@ extern "C" {
             struct ggml_tensor * bias_idxs),
             "use ggml_flash_attn_ext_set_bias instead");
 
-    // Sparse selection as an index list (Vulkan only; 7 Nov 2026): src[8] = I32 [n_sel, n_tokens] key cells per query row,
+    // Sparse selection as an index list (Vulkan only): src[8] = I32 [n_sel, n_tokens] key cells per query row,
     // src[9] = F32 [n_sel, n_tokens] 0 for live slots, -inf for dead ones. Use with mask = NULL and n_kv_max = n_sel:
     // the backend attends to the live cells only (in ascending order), as if the mask were 0 there and -inf elsewhere.
-    // (src[6]/src[7] until the Dec 2026 upstream merge, which gave those slots to ggml_flash_attn_ext_set_bias.)
     GGML_API void ggml_flash_attn_ext_set_sel(
             struct ggml_tensor * a,
             struct ggml_tensor * sel_idx,
