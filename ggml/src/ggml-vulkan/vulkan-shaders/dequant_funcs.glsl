@@ -554,13 +554,13 @@ vec2 dequantize(uint ib, uint iqs, uint a_offset) {
 }
 vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
     const uint idx = a_offset + ib + iqs;
-    return vec4(e4m3_to_fp32(data_a[idx    ]), e4m3_to_fp32(data_a[idx + 1]),
-                e4m3_to_fp32(data_a[idx + 2]), e4m3_to_fp32(data_a[idx + 3]));
+    return e4m3_to_fp32(u8vec4(data_a[idx    ], data_a[idx + 1],
+                               data_a[idx + 2], data_a[idx + 3]));
 }
 vec4 dequantize4_2aligned(uint ib, uint iqs, uint a_offset) {
     const uint idx = a_offset + ib + iqs;
-    return vec4(e4m3_to_fp32(data_a[idx    ]), e4m3_to_fp32(data_a[idx + 1]),
-                e4m3_to_fp32(data_a[idx + 2]), e4m3_to_fp32(data_a[idx + 3]));
+    return e4m3_to_fp32(u8vec4(data_a[idx    ], data_a[idx + 1],
+                               data_a[idx + 2], data_a[idx + 3]));
 }
 #endif
 
