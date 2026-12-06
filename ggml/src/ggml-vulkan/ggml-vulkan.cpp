@@ -17043,10 +17043,7 @@ static bool ggml_vk_xdev_fence_copy(ggml_backend_t backend_src, ggml_backend_vk_
             r.failed = true;
             return false;
         }
-        static const bool ring_thp = [] { const char * e = getenv("GGML_VK_XDEV_RING_THP"); return !e || atoi(e) != 0; }();
-        if (ring_thp) {
-            madvise(r.host, r.size, MADV_HUGEPAGE);
-        }
+        madvise(r.host, r.size, MADV_HUGEPAGE);
         memset(r.host, 0, r.size);
     }
     vk_buffer rs = ggml_vk_xdev_fence_buf(sdev, r);
@@ -17301,9 +17298,8 @@ static bool ggml_backend_vk_cpy_tensor_async(ggml_backend_t backend_src, ggml_ba
                                         dst_buf, vk_tensor_offset(dst) + dst->view_offs, ggml_nbytes(src))) {
                 return true;
             }
-            static const bool xdev_async = [] { const char * e = getenv("GGML_VK_XDEV_ASYNC"); return !e || atoi(e) != 0; }();
             // the perf logger expects no open compute context at graph start; keep the blocking copy there
-            if (!xdev_async || vk_perf_logger_enabled) {
+            if (vk_perf_logger_enabled) {
                 return false;
             }
             const size_t n    = ggml_nbytes(src);
@@ -17329,9 +17325,8 @@ static bool ggml_backend_vk_cpy_tensor_async(ggml_backend_t backend_src, ggml_ba
             void * stage = (uint8_t *) ctx->xdev_ring + ctx->xdev_ring_off;
             ctx->xdev_ring_off += need;
 
-            static const bool xdev_1rt = [] { const char * e = getenv("GGML_VK_XDEV_1RT"); return !e || atoi(e) != 0; }();
             bool read_done = false;
-            if (xdev_1rt && ggml_backend_is_vk(backend_src)) {
+            if (ggml_backend_is_vk(backend_src)) {
                 // append the read to the source's open compute context: one submit + wait instead of two
                 ggml_backend_vk_context * sctx = (ggml_backend_vk_context *) backend_src->context;
                 if (sctx->xdev_out == nullptr || sctx->xdev_out_size < need) {
@@ -17435,15 +17430,13 @@ void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
         }
 
         // one submission that carries the fence instead of a fenceless one plus an empty fenced one (each submission costs
-        // ~35-55 us on an A770; a fence also covers everything submitted earlier on the queue). 27 Oct 2026,
-        // GGML_VK_SYNC_ONE_SUBMIT=0 = old.
-        static const bool one_submit = [] { const char * e = getenv("GGML_VK_SYNC_ONE_SUBMIT"); return !e || atoi(e) != 0; }();
+        // ~35-55 us on an A770; a fence also covers everything submitted earlier on the queue). 27 Oct 2026.
         const bool transfer_wait = ctx->device->async_use_transfer_queue && ctx->transfer_semaphore_last_submitted < ctx->transfer_semaphore.value;
         if (ctx->device->serialize_submissions) {
             ggml_vk_submit(compute_ctx, ctx->fence);
             VK_CHECK(ctx->device->device.waitForFences({ ctx->fence }, true, UINT64_MAX), "synchronize waitForFences", ctx->device);
             ctx->device->device.resetFences({ ctx->fence });
-        } else if (one_submit && !transfer_wait && !ctx->almost_ready_fence_pending) {
+        } else if (!transfer_wait && !ctx->almost_ready_fence_pending) {
             ggml_vk_submit(compute_ctx, ctx->fence);
             fenced = true;
         } else {
@@ -18731,9 +18724,8 @@ static ggml_status ggml_backend_vk_graph_compute_impl(ggml_backend_t backend, gg
         // I16 (7 Nov 2026): amdgpu kills a job after lockup_timeout (2 s by default on this kernel). A large lightning
         // indexer node is ~430 ms per 512-token slice at ~136K pools (GLM-5.3 at ~545K tokens) and its FLOPs are not
         // counted above, so 4-5 slices plus a layer's other work in one submission crossed 2 s and the Radeon lost the
-        // device at ~542K. Submit after each large indexer node. GGML_VK_LID_SUBMIT=0 turns it off.
-        static const bool lid_submit = [] { const char * e = getenv("GGML_VK_LID_SUBMIT"); return !e || atoi(e) != 0; }();
-        const bool big_lid = lid_submit && cgraph->nodes[i]->op == GGML_OP_LIGHTNING_INDEXER &&
+        // device at ~542K. Submit after each large indexer node.
+        const bool big_lid = cgraph->nodes[i]->op == GGML_OP_LIGHTNING_INDEXER &&
                              ggml_nelements(cgraph->nodes[i]) >= (int64_t) (4 << 20);
         bool submit = (submitted_nodes >= ctx->device->max_nodes_per_submit) || big_lid ||
                       (flops_per_submit != 0 && batch_flops >= flops_per_submit) ||
