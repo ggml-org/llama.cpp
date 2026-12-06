@@ -1,7 +1,7 @@
 """Merge D2 measurements into one table and two plots.
 
 Inputs (produced by the other scripts):
-    results/raw/d2-*.csv      llama-bench CSV
+    results/raw/d2-all.csv    merged llama-bench CSV (tag column + rows)
     results/raw/mem-*.json    peak RSS with --load-mode none
     results/raw/ppl-*.json    perplexity
     results/bandwidth.json    STREAM peak
@@ -30,10 +30,9 @@ ORDER = ["Q2_K", "Q3_K_M", "Q4_K_M", "Q5_K_M", "Q6_K", "Q8_0"]
 
 def load_bench():
     out = {}
-    for path in glob.glob(os.path.join(RAW, "d2-*.csv")):
-        quant = os.path.splitext(os.path.basename(path))[0].replace("d2-", "")
-        for r in csv.DictReader(open(path, newline="", encoding="utf-8")):
-            size = int(r["model_size"])
+    with open(os.path.join(RAW, "d2-all.csv"), newline="", encoding="utf-8") as f:
+        for r in csv.DictReader(f):
+            quant = r["tag"].replace("d2-", "")
             ts = float(r["avg_ts"])
             sd = float(r["stddev_ts"])
             if int(r["n_prompt"]) > 0:
@@ -42,7 +41,7 @@ def load_bench():
             else:
                 out.setdefault(quant, {})["tg"] = ts
                 out[quant]["tg_sd"] = sd
-                out[quant]["size"] = size
+                out[quant]["size"] = int(r["model_size"])
     return out
 
 
