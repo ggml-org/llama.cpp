@@ -8,6 +8,7 @@
 #include "llama.h"
 #include "llama-cpp.h"
 #include "../src/llama-ext.h"
+#include "../src/llama-model.h"
 
 #include <algorithm>
 #include <cinttypes>
@@ -1565,9 +1566,11 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                 // the cache reads the experts with ggml_backend_tensor_get
                 dev_configs.emplace_back(std::vector<ggml_backend_dev_t>{devices_meta[0]}, "MoE cache, non-host", LLAMA_SPLIT_MODE_LAYER, non_host_experts_overrides, 1536*1024);
                 max_device_label_length = std::max(max_device_label_length, dev_configs.back().label.length());
-                dev_configs.emplace_back(std::vector<ggml_backend_dev_t>{devices_meta[0]}, "MoE host cache", LLAMA_SPLIT_MODE_LAYER, nullptr, 4*1024*1024, 5*1024*1024);
+                dev_configs.emplace_back(std::vector<ggml_backend_dev_t>{devices_meta[0]}, "MoE host cache, device experts", LLAMA_SPLIT_MODE_LAYER, nullptr, 4*1024*1024, 5*1024*1024);
                 max_device_label_length = std::max(max_device_label_length, dev_configs.back().label.length());
-                dev_configs.emplace_back(std::vector<ggml_backend_dev_t>{devices_meta[0]}, "MoE host fallback", LLAMA_SPLIT_MODE_LAYER, nullptr, 4*1024*1024, 1);
+                dev_configs.emplace_back(std::vector<ggml_backend_dev_t>{devices_meta[0]}, "MoE host cache", LLAMA_SPLIT_MODE_LAYER, host_experts_overrides, 4*1024*1024, 5*1024*1024);
+                max_device_label_length = std::max(max_device_label_length, dev_configs.back().label.length());
+                dev_configs.emplace_back(std::vector<ggml_backend_dev_t>{devices_meta[0]}, "MoE host fallback", LLAMA_SPLIT_MODE_LAYER, host_experts_overrides, 4*1024*1024, 1);
                 max_device_label_length = std::max(max_device_label_length, dev_configs.back().label.length());
                 // each GPU caches the layers assigned to it, the budget is split between the GPUs
                 if (devices_meta.size() > 1) {
@@ -1630,10 +1633,10 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
             std::pair<llama_model_ptr, llama_context_ptr> model_and_ctx_cpu;
             std::vector<float> logits_cpu;
             for (device_config & dc : dev_configs) {
-                if (dc.experts && (!moe || !host_experts_test(arch))) {
+                const bool host_cache = dc.moe_cache_host_size > 0;
+                if (dc.experts && (!moe || (!host_cache && !host_experts_test(arch)))) {
                     continue;
                 }
-                const bool host_cache = dc.moe_cache_host_size > 0;
                 if (host_cache && (!moe || arch != LLM_ARCH_QWEN3MOE || !llama_arch_supports_save(arch))) {
                     continue;
                 }
@@ -1672,6 +1675,9 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                         model_and_ctx_dev = get_model_and_ctx(
                             host_cache ? nullptr : gguf_ctx.get(), host_cache_file, seed, stdev, dc.devs, dc.split_mode, encode,
                             overrides, dc.moe_cache_size, dc.moe_cache_host_size);
+                        if (host_cache) {
+                            GGML_ASSERT((model_and_ctx_dev.first->moe_cache_host_size() > 0) == (dc.experts == host_experts_overrides));
+                        }
                         if (host_cache_file != nullptr) {
                             fclose(host_cache_file);
                             host_cache_file = nullptr;

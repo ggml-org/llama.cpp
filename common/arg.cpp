@@ -2775,7 +2775,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_env("LLAMA_ARG_MOE_CACHE_MIB"));
     add_opt(common_arg(
         {"--moe-cache-host-mib"}, "N",
-        "RAM cache size in MiB for recently used routed MoE experts. on a miss, read the expert from the GGUF file. use with --moe-cache-mib. each context gets a cache of this size, split among GPUs like the layers (default: 0, disabled)",
+        "RAM cache size in MiB for routed MoE experts placed in host memory. on a miss, read the expert from the GGUF file. use with --moe-cache-mib. each context gets a cache of this size, split among GPUs like the layers (default: 0, disabled)",
         [](common_params & params, int value) {
             if (value < 0) {
                 throw std::invalid_argument("invalid value");
