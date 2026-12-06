@@ -92,3 +92,6 @@ export const MODEL_ID = {
 	/** Matches a trailing weight file extension, e.g. `model.gguf` -> `model`. */
 	WEIGHT_EXTENSION_REGEX: /\.(gguf|ggml)$/i
 };
+
+/** The org whose models llama.cpp publishes: the model selector's trigger leaves its name out. */
+export const DEFAULT_MODEL_ORG = 'ggml-org';

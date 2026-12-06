@@ -8,7 +8,6 @@ import {
 	findCommandToken,
 	findMentionToken,
 	getChatCommands,
-	insertCwdCommand,
 	isCommandDismissed,
 	locateCwdCommand,
 	type MentionDismissSnapshot,
@@ -363,33 +362,15 @@ export function useChatFormPickers(opts: UseChatFormPickersOptions) {
 		if (located) consumeCommand(located);
 	}
 
-	// Opened from the + menu or the chip. Inline, the current directory (or the path already
-	// after a `/cwd` command) goes on a `/cwd` command at the caret, to be edited there
+	// Opened from the interface (the chip, the + menu, a phone chat's header): the picker
+	// searches in a field of its own and leaves the message alone. Typing `/cwd` is what edits
+	// the path inline, in the chat input (see the command's case above)
 	function handleWorkingDirectoryOpen() {
 		const cwd = opts.getCwd();
-		const seed = cwd ? abbreviateHome(cwd, opts.getServerHome()) : '';
 
-		isWorkingDirectoryInline = opts.editsCwdInline();
-
-		if (isWorkingDirectoryInline) {
-			const value = opts.getValue();
-			const located = currentCwdCommand(value);
-
-			if (located) {
-				trackCwdCommand(located.start, located.query, value);
-				workingDirectoryQuery = located.query.trim();
-				queueMicrotask(() => opts.setCaretOffset(located.end));
-			} else {
-				const next = insertCwdCommand(value, caretOf(value), seed);
-
-				trackCwdCommand(next.start, seed, next.value);
-				workingDirectoryQuery = seed;
-				setValueAndCaret(next.value, next.caret);
-			}
-		} else {
-			workingDirectoryQuery = seed;
-		}
-
+		isWorkingDirectoryInline = false;
+		cwdCommand = null;
+		workingDirectoryQuery = cwd ? abbreviateHome(cwd, opts.getServerHome()) : '';
 		isWorkingDirectoryPickerOpen = true;
 	}
 

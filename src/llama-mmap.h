@@ -38,6 +38,7 @@ struct llama_file {
     void write_u32(uint32_t val) const;
 
     size_t read_alignment() const;
+    const char * path() const;
     bool has_direct_io() const;
 private:
     struct impl;

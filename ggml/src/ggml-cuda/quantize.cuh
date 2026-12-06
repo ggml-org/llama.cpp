@@ -47,6 +47,18 @@ void quantize_mmq_few_nvfp4_cuda(
         const void * x, ggml_type type_src1, void * vy, float * y_scale, int64_t ne00, int64_t s01, int64_t s02, int64_t s03,
         int64_t ne1, int64_t ne2, int64_t ne3, cudaStream_t stream);
 
+// src1 of the few-row MMQ for F8_E4M3 src0 (FP16 m16n8k16 MMA): FP16 values with a power of 2 scale per 256 values and column.
+// In a block of 64 values lane (g, t) takes the values [16t, 16t + 16), so that the src0 bytes of a lane are contiguous.
+// Value 16t + 4j + i is k = 2t + i (i < 2) or k = 2t + 8 + i - 2 (i >= 2) of MMA j of the block.
+// Per channel, 256 values and column group:
+//   h: int4[8][32], [2b + q][lane] holds the values 16t + 8q + [0, 8) of block b of column g, divided by the scale.
+//   d: int4[2], the scales of the 8 columns as float.
+static constexpr int MMQ_FEW_F16_INT4 = 8*WARP_SIZE + 2; // int4 per 256 values and column group
+
+void quantize_mmq_few_f16_cuda(
+        const void * x, ggml_type type_src1, void * vy, int64_t ne00, int64_t s01, int64_t s02, int64_t s03,
+        int64_t ne1, int64_t ne2, int64_t ne3, cudaStream_t stream);
+
 // MUL_MAT_ID: a pair is an expert and one column group of up to MMQ_FEW_NCOLS of its (token, slot) entries. The src1 of pair p is channel p above, its columns past the entries are not written.
 // A pair is MMQ_FEW_PAIR_INTS ints: expert, number of entries (0 for an unused pair), then the entries token*n_expert_used + slot.
 static constexpr int MMQ_FEW_PAIR_INTS = 2 + MMQ_FEW_NCOLS;

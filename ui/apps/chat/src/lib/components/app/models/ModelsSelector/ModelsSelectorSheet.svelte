@@ -10,7 +10,6 @@
 <script lang="ts">
 	import ModelAvatar from '../ModelAvatar.svelte';
 	import ModelId from '../ModelId.svelte';
-	import ModelVoiceRole from '../ModelVoiceRole.svelte';
 	import ModelsSelectorReasoning from './ModelsSelectorReasoning.svelte';
 	import { SearchInput } from '@ggml-org/llama-ui/app/forms';
 	import {
@@ -23,6 +22,7 @@
 	import { SHEET_CONTENT_CLASS } from '@ggml-org/llama-ui/constants';
 	import * as Drawer from '@ggml-org/llama-ui/ui/drawer';
 	import { Check, Info, Loader2, Mic, MicOff, MoreHorizontal, PowerOff } from '@lucide/svelte';
+	import { DialogConfirmDictationUnlink } from '#lib/components/app/dialogs/index.ts';
 	import DropdownMenuActions from '#lib/components/app/navigation/DropdownMenuActions.svelte';
 	import {
 		MODELS_SHEET_GROUP_KEYS,
@@ -30,8 +30,7 @@
 		ROW_LONG_PRESS_MS,
 		SETTINGS_KEYS,
 		SHEET_AUTO_HEIGHT_CLASS,
-		SHEET_FULL_HEIGHT_CLASS,
-		VOICE_DICTATION_MODEL_LABEL
+		SHEET_FULL_HEIGHT_CLASS
 	} from '#lib/constants/index.ts';
 	import { ModelsSheetPage } from '#lib/enums/index.ts';
 	import { useLongPress } from '#lib/hooks/use-long-press.svelte.ts';
@@ -110,6 +109,10 @@
 	const reasoning = useReasoningMenu();
 
 	let scrollEl = $state<HTMLDivElement | null>(null);
+	// unlinking the model chosen for dictation gives its memory back, so it asks first; the model
+	// is kept while the dialog closes, so its copy stays rendered
+	let pendingUnlink = $state('');
+	let unlinkOpen = $state(false);
 
 	let isSearching = $derived(searchTerm.trim().length > 0);
 	// the full list: its own page or a search's results; the sheet opens on the short view even
@@ -198,22 +201,31 @@
 			}
 		}
 
-		// as the desktop row's microphone: a router model that hears can be chosen to transcribe
-		// dictation (the one Automatic picked is kept so), and the chosen one can hand the choice
-		// back to Automatic
+		// as the desktop row's microphone and menu: a router model that hears can be linked to the
+		// conversation's dictation (the one Automatic picked is kept so), and the linked one hands
+		// the choice back to Automatic, giving its memory back when it was loaded for that alone
 		if (serverStore.isRouterMode && voiceStore.roleOf(model) !== null) {
-			const dictates = voiceStore.isDictationModel(model);
-			const chosen = dictates && !voiceStore.dictationIsAutomatic;
-
-			let label: string = VOICE_DICTATION_MODEL_LABEL.use;
-
-			if (chosen) label = VOICE_DICTATION_MODEL_LABEL.pickAutomatically;
-			else if (dictates) label = VOICE_DICTATION_MODEL_LABEL.keep;
+			const chosen = voiceStore.isDictationModel(model) && !voiceStore.dictationIsAutomatic;
 
 			actions.push({
 				icon: chosen ? MicOff : Mic,
-				label,
-				onclick: () => voiceStore.toggleDictation(model)
+				label: voiceStore.dictationMenuLabel(model),
+				onclick: () => {
+					if (!chosen) {
+						voiceStore.linkDictation(model);
+
+						return;
+					}
+
+					if (voiceStore.wouldUnloadOnUnlink(model)) {
+						pendingUnlink = model;
+						unlinkOpen = true;
+
+						return;
+					}
+
+					voiceStore.unlinkDictation(model);
+				}
 			});
 		}
 
@@ -239,6 +251,13 @@
 			?.querySelector(`[${MODEL_ID_ATTR}="${CSS.escape(highlightedId)}"]`)
 			?.scrollIntoView({ block: 'nearest' });
 	});
+
+	let showAllBadges = $derived(
+		settingsStore.config[SETTINGS_KEYS.SHOW_ALL_MODEL_BADGES_IN_SELECTOR] === true
+	);
+
+	// the height of the sheet's floating foot, which the list keeps clear below its last row
+	let footHeight = $state(0);
 
 	function openAllModels() {
 		pages.push({ id: ModelsSheetPage.ALL });
@@ -284,17 +303,18 @@
 		{/snippet}
 
 		<span class="flex min-w-0 flex-1 items-center gap-1.5">
+			<!-- the parameters, the quant and the drafts; the tags on request -->
 			<ModelId
 				class="min-w-0"
 				draftSidecars={item.option.draftSidecars}
 				hideCapabilities
 				hideModalities
 				{hideOrgName}
+				hideQuantization={false}
+				hideTags={showAllBadges ? undefined : true}
 				modelId={item.option.model}
 				tags={item.option.tags}
 			/>
-
-			<ModelVoiceRole model={item.option.model} />
 		</span>
 
 		<!-- what the model does now: the chat's, or the one that transcribes dictation -->
@@ -348,6 +368,7 @@
 		]}
 		onOpenAutoFocus={(event) => event.preventDefault()}
 		overlayClass={uiStore.isModelDetailsOpen ? 'z-40' : undefined}
+		style="--sheet-foot: {footHeight}px"
 	>
 		<SheetHeader
 			canGoBack={pages.canGoBack}
@@ -359,7 +380,15 @@
 
 		<Drawer.Description class="sr-only">{MODELS_SHEET_TEXT.DESCRIPTION}</Drawer.Description>
 
-		<SheetPages bind:ref={scrollEl} class="gap-6 px-4 pb-4" pageKey={page.id} {pages}>
+		<!-- the first page's boxes, the reasoning row and the search keep one gap (the foot's top
+		     padding), which is also the search's gap from the sheet's foot; the full list's titled
+		     groups sit further apart -->
+		<SheetPages
+			bind:ref={scrollEl}
+			class="px-4 pb-(--sheet-foot) {showFull ? 'gap-6' : 'gap-4'}"
+			pageKey={page.id}
+			{pages}
+		>
 			{#if unavailableModel}
 				{@render unavailableRow(unavailableModel)}
 			{/if}
@@ -398,17 +427,22 @@
 
 		<!-- the reasoning effort, then the search at the sheet's foot: a plain text field in the chat
 		     form's shape; both keep the lists' gutter -->
-		<div class="flex shrink-0 flex-col gap-3 px-4 pt-2 pb-[max(0.5rem,var(--safe-area-bottom))]">
-			<!-- a search gives the sheet to its results: the reasoning row steps aside until it is
-			     cleared, and stays mounted so its levels are as they were left -->
+		<!-- the foot floats over the list with no fill of its own, so the rows scroll under the
+		     search and show through around it; the list keeps the foot's height clear at its end -->
+		<div
+			bind:clientHeight={footHeight}
+			class="pointer-events-none absolute inset-x-0 bottom-0 flex flex-col gap-4 px-4 pt-4 pb-[max(1rem,var(--safe-area-bottom))] *:pointer-events-auto"
+		>
+			<!-- the full list, on the All models page or under a search, has the sheet to itself: the
+			     reasoning row steps aside, and stays mounted so its levels are as they were left -->
 			{#if hasEffort}
-				<div class={isSearching ? 'hidden' : 'contents'}>
+				<div class={showFull ? 'hidden' : 'contents'}>
 					<ModelsSelectorReasoning variant="list" />
 				</div>
 			{/if}
 
 			<SearchInput
-				inputClass="h-12 max-md:h-12 rounded-(--chat-form-single-row-radius)"
+				inputClass="h-12 max-md:h-12 rounded-(--chat-form-single-row-radius) bg-(--surface-glass) backdrop-blur-2xl dark:bg-(--surface-glass)"
 				onInput={(value) => onSearchChange?.(value)}
 				onKeyDown={handleSearchKeyDown}
 				placeholder={MODELS_SHEET_TEXT.SEARCH_PLACEHOLDER}
@@ -417,3 +451,7 @@
 		</div>
 	</Drawer.Content>
 </Drawer.Root>
+
+{#if unlinkOpen}
+	<DialogConfirmDictationUnlink model={pendingUnlink} onClose={() => (unlinkOpen = false)} />
+{/if}

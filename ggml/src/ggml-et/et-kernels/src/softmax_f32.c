@@ -241,7 +241,7 @@ static inline softmax_params_t softmax_pass1_range(const float * src,
                 "mov.m.x   m0, x0, 0xFF          \n\t"
                 :
                 : [p_tmp] "r"(tmp), [initm] "r"((unsigned long) init_mask), [updm] "r"((unsigned long) upd_mask)
-                : "f0", "f1", "f2", "f3", "memory");
+                : "f0", "f1", "f2", "f3", "f20", "f21", "memory");
 
             valid_mask |= cur_mask;
         }
@@ -294,7 +294,7 @@ static inline softmax_params_t softmax_pass1_range(const float * src,
                 "mov.m.x   m0, x0, 0xFF          \n\t"
                 :
                 : [p_tmp] "r"(tmp), [initm] "r"((unsigned long) init_mask), [updm] "r"((unsigned long) upd_mask)
-                : "f0", "f1", "f2", "f3", "memory");
+                : "f0", "f1", "f2", "f3", "f20", "f21", "memory");
 
             valid_mask |= cur_mask;
         }
@@ -336,8 +336,8 @@ static inline softmax_params_t softmax_pass1_range(const float * src,
             "fexp.ps   f0, f0             \n\t"
             "fsw.ps    f0, 0(%[p_corr])   \n\t"
             "mova.m.x  %[ms]              \n\t"
-            :
-            : [p_nml2] "r"(&neg_max_l2), [p_l2e] "r"(&log2e), [p_lmax] "r"(lane_max), [p_corr] "r"(corr), [ms] "r"(ms)
+            : [ms] "=&r"(ms)
+            : [p_nml2] "r"(&neg_max_l2), [p_l2e] "r"(&log2e), [p_lmax] "r"(lane_max), [p_corr] "r"(corr)
             : "f0", "f1", "f2", "memory");
         for (int k = 0; k < 8; ++k) {
             if (valid_mask & (1u << k)) {

@@ -8,6 +8,7 @@
 	import * as Drawer from '../../ui/drawer';
 	import { cn } from '../../ui/utils';
 	import { ICON_CLASS_DEFAULT, SHEET_TEXT } from '../../../constants';
+	import { sheetPageFadeIn, sheetPageFadeOut } from './sheet-pages.svelte';
 
 	interface Props {
 		backLabel?: string;
@@ -30,6 +31,10 @@
 		onBack,
 		title
 	}: Props = $props();
+
+	// the title fades as the page it names does, without the slide
+	const titleIn = (_node: Element) => sheetPageFadeIn();
+	const titleOut = (_node: Element) => sheetPageFadeOut();
 </script>
 
 <header
@@ -58,7 +63,14 @@
 		</Drawer.Close>
 	{/if}
 
-	<Drawer.Title class="col-start-2 truncate text-center text-body font-semibold">
-		{title}
+	<!-- a new title fades in with the page it names, once the old one has faded out -->
+	<Drawer.Title
+		class="col-start-2 grid grid-cols-[minmax(0,1fr)] text-center text-body font-semibold"
+	>
+		{#key title}
+			<span in:titleIn out:titleOut class="col-start-1 row-start-1 truncate">
+				{title}
+			</span>
+		{/key}
 	</Drawer.Title>
 </header>

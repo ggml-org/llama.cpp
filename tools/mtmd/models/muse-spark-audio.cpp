@@ -52,6 +52,13 @@ ggml_cgraph * mtmd_graph_muse_spark_audio::build() {
         }
     }
 
+    // the leading context tokens only warm up the causal convs
+    const int64_t n_ctx = img.audio_n_ctx / hparams.audio_samples_per_token();
+    GGML_ASSERT(img.audio_n_ctx % hparams.audio_samples_per_token() == 0 && n_ctx < cur->ne[1]);
+    if (n_ctx > 0) {
+        cur = ggml_view_2d(ctx0, cur, cur->ne[0], cur->ne[1] - n_ctx, cur->nb[1], n_ctx * cur->nb[1]);
+    }
+
     cur = build_norm(cur, model.pre_ln_w, nullptr, NORM_TYPE_RMS, hparams.eps, -1);
     cb(cur, "enc_norm", -1);
 

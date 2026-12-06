@@ -23,7 +23,8 @@ void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uin
     if (ALIGNED != 0) {
         const uint idx = pos_a + col * p.stride_a / LOAD_VEC_A + row;
         const uint k_pair = row * LOAD_VEC_A / 2;
-        FLOAT_TYPEV8 aa = FLOAT_TYPEV8(data_a[idx]);
+        const bool valid = ALIGNED != ALIGNED_K_TAIL || block + row * LOAD_VEC_A < end_k;
+        FLOAT_TYPEV8 aa = valid ? FLOAT_TYPEV8(data_a[idx]) : FLOAT_TYPEV8(0.0);
         store_a(col, k_pair,     aa[0].xy);
         store_a(col, k_pair + 1, aa[0].zw);
         store_a(col, k_pair + 2, aa[1].xy);
@@ -34,7 +35,8 @@ void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uin
     if (ALIGNED != 0) {
         const uint idx = pos_a + col * p.stride_a / LOAD_VEC_A + row;
         const uint k_pair = row * LOAD_VEC_A / 2;
-        FLOAT_TYPEV4 aa = FLOAT_TYPEV4(data_a[idx]);
+        const bool valid = ALIGNED != ALIGNED_K_TAIL || block + row * LOAD_VEC_A < end_k;
+        FLOAT_TYPEV4 aa = valid ? FLOAT_TYPEV4(data_a[idx]) : FLOAT_TYPEV4(0.0);
         store_a(col, k_pair,     aa.xy);
         store_a(col, k_pair + 1, aa.zw);
         return;
@@ -663,7 +665,8 @@ void load_b_to_shmem(const uint pos_b, const uint row, const uint col, const uin
         // Not supported for b_type bf16 because bf16mat2x4 does not exist
         const uint idx = pos_b + col * p.stride_b / LOAD_VEC_B + row;
         const uint buf_idx = col * SHMEM_STRIDE + row * LOAD_VEC_B / 2;
-        FLOAT_TYPEV8 bb = FLOAT_TYPEV8(data_b[idx]);
+        const bool valid = ALIGNED != ALIGNED_K_TAIL || block + row * LOAD_VEC_B < end_k;
+        FLOAT_TYPEV8 bb = valid ? FLOAT_TYPEV8(data_b[idx]) : FLOAT_TYPEV8(0.0);
         buf_b[buf_idx + 0] = bb[0].xy;
         buf_b[buf_idx + 1] = bb[0].zw;
         buf_b[buf_idx + 2] = bb[1].xy;
@@ -677,7 +680,8 @@ void load_b_to_shmem(const uint pos_b, const uint row, const uint col, const uin
 #if defined(DATA_B_BF16)
         FLOAT_TYPEV4 bb = FLOAT_TYPEV4(TO_FLOAT_TYPE(data_b[idx]));
 #else
-        FLOAT_TYPEV4 bb = FLOAT_TYPEV4(data_b[idx]);
+        const bool valid = ALIGNED != ALIGNED_K_TAIL || block + row * LOAD_VEC_B < end_k;
+        FLOAT_TYPEV4 bb = valid ? FLOAT_TYPEV4(data_b[idx]) : FLOAT_TYPEV4(0.0);
 #endif
         buf_b[buf_idx + 0] = bb.xy;
         buf_b[buf_idx + 1] = bb.zw;

@@ -15,15 +15,8 @@ ggml_tensor * mtmd_graph_chatterbox_base::cbx_linear(ggml_tensor * w, ggml_tenso
 ggml_tensor * mtmd_graph_chatterbox_base::cbx_conv1d(ggml_tensor * k, ggml_tensor * b, ggml_tensor * x,
                                                      int stride, int pad_l, int pad_r) const {
     ggml_tensor * xt = ggml_cont(ctx0, ggml_transpose(ctx0, x)); // [T, C]
-    if (pad_l > 0) {
-        ggml_tensor * z = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, pad_l, xt->ne[1]);
-        z = ggml_scale(ctx0, z, 0.0f);
-        xt = ggml_concat(ctx0, z, xt, 0);
-    }
-    if (pad_r > 0) {
-        ggml_tensor * z = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, pad_r, xt->ne[1]);
-        z = ggml_scale(ctx0, z, 0.0f);
-        xt = ggml_concat(ctx0, xt, z, 0);
+    if (pad_l > 0 || pad_r > 0) {
+        xt = ggml_pad_ext(ctx0, xt, pad_l, pad_r, 0, 0, 0, 0, 0, 0);
     }
     ggml_tensor * y = ggml_conv_1d(ctx0, k, xt, stride, 0, 1); // [T_out, OC]
     y = ggml_cont(ctx0, ggml_transpose(ctx0, y));              // [OC, T_out]
@@ -49,9 +42,7 @@ ggml_tensor * mtmd_graph_chatterbox_base::cbx_conv1d_dil(ggml_tensor * k, ggml_t
 // same buffer walk as the espnet rel_shift: pad one column, drop the first row, keep the first T columns
 static ggml_tensor * cbx_rel_shift(ggml_context * ctx0, ggml_tensor * bd, int T) {
     const int H = (int) bd->ne[2];
-    ggml_tensor * z = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, 1, T, H);
-    z = ggml_scale(ctx0, z, 0.0f);
-    ggml_tensor * p = ggml_cont(ctx0, ggml_concat(ctx0, z, bd, 0));           // [2T, T, H]
+    ggml_tensor * p = ggml_pad_ext(ctx0, bd, 1, 0, 0, 0, 0, 0, 0, 0);          // [2T, T, H]
     p = ggml_reshape_3d(ctx0, p, T, 2 * T, H);                                // [T, 2T, H]
     p = ggml_view_3d(ctx0, p, T, 2 * T - 1, H, p->nb[1], p->nb[2], p->nb[1]); // drop first row
     p = ggml_cont(ctx0, p);
@@ -325,9 +316,7 @@ ggml_cgraph * mtmd_graph_chatterbox::build() {
     {
         ggml_tensor * xt = ggml_cont(ctx0, ggml_transpose(ctx0, x));            // [T1, 512]
         xt = ggml_interpolate(ctx0, xt, 2 * T1, 512, 1, 1, GGML_SCALE_MODE_NEAREST);
-        ggml_tensor * z = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 4, 512);
-        z = ggml_scale(ctx0, z, 0.0f);
-        xt = ggml_concat(ctx0, z, xt, 0);
+        xt = ggml_pad_ext(ctx0, xt, 4, 0, 0, 0, 0, 0, 0, 0);
         ggml_tensor * y = ggml_conv_1d(ctx0, c.up_conv_w, xt, 1, 0, 1);
         x = ggml_cont(ctx0, ggml_transpose(ctx0, y));                            // [512, T2]
         x = ggml_add(ctx0, x, c.up_conv_b);
@@ -391,9 +380,7 @@ ggml_cgraph * mtmd_graph_chatterbox::build() {
     ggml_tensor * pf = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 80, n_prompt_mel);
     ggml_set_name(pf, "inp_prompt_feat");
     ggml_set_input(pf);
-    ggml_tensor * zc = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 80, T2 - n_prompt_mel);
-    zc = ggml_scale(ctx0, zc, 0.0f);
-    ggml_tensor * cond = ggml_concat(ctx0, pf, zc, 1); // [80, T2]
+    ggml_tensor * cond = ggml_pad_ext(ctx0, pf, 0, 0, 0, T2 - n_prompt_mel, 0, 0, 0, 0); // [80, T2]
     // raw 192-dim campplus x-vector, normalized then through the flow speaker affine
     ggml_tensor * xvec = ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, 192);
     ggml_set_name(xvec, "inp_xvec");
