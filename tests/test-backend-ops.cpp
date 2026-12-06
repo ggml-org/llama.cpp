@@ -6619,7 +6619,7 @@ struct test_gated_delta_net_glm : public test_case {
     const int64_t n_seqs;
     const bool    kda;
     const int64_t K;
-    const int64_t pad; // b65-fuse: > 0: the snapshots go into a [D, n_seqs + pad, K] cache (slots (n_seqs + pad) rows apart, at row pad/2)
+    const int64_t pad; // > 0: the snapshots go into a [D, n_seqs + pad, K] cache (slots (n_seqs + pad) rows apart, at row pad/2)
 
     ggml_tensor * cpy_node  = nullptr;
     ggml_tensor * attn_node = nullptr;
@@ -11186,9 +11186,8 @@ struct test_flash_attn_ext : public test_case {
     }
 };
 
-// arc/prompt-attn: prompt attention with a mask that hides the first half of the keys from every query row, so the
-// SYCL FA_WINDOW view (K / V / mask columns [kv/2, kv), mask row stride still kv) or, with >= 256 rows, the compaction
-// is taken; the oneDNN SDPA once read such a mask view as dense (wrong rows)
+// Prompt attention with a mask that hides the first half of the keys from every query row, so the SYCL FA_WINDOW view
+// (mask row stride still kv) or, with >= 256 rows, the compaction is taken
 struct test_flash_attn_ext_halfmask : public test_flash_attn_ext {
     using test_flash_attn_ext::test_flash_attn_ext;
     std::string vars() override { return test_flash_attn_ext::vars() + ",halfmask=1"; }
@@ -14803,7 +14802,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // The SYCL backend picks between one and two output rows per subgroup by row count when there
     // are two destination columns (Q4_K_MMVQ_ROW_PAIR_MIN_NROWS in ggml-sycl/mmvq.cpp). Cover both
     // sides of that boundary, including an odd row count above it for the row-pair tail.
-    // fa27-up15: wide Q4_K batches (rows not a multiple of 16, one block, uneven column parts)
+    // wide Q4_K batches (rows not a multiple of 16, one block, uneven column parts)
     for (int64_t m : {16, 40, 272}) {
         for (int n : {2, 5, 8, 9, 12, 16, 17, 33, 64}) {
             for (int64_t k : {256, 1024, 4352}) {
@@ -16257,7 +16256,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_flash_attn_ext_halfmask(256, 256, nh, {6, 1}, 8192, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
         }
     }
-    // arc/prompt-attn: prompt batches at the 27B's per-card layout (head size 256, 1 or 2 KV heads with 6 query heads
+    // prompt batches at the 27B's per-card layout (head size 256, 1 or 2 KV heads with 6 query heads
     // each, q8_0 / f16 K/V, f16 mask) at key counts that take GGML_SYCL_FA_PGEMM (>= 2048 keys, >= 256 query rows),
     // including a key count that is not a multiple of the key tile (5000) and a query count that is not a multiple of 16
     for (int kv : {2048, 5000, 16384}) {
@@ -16273,7 +16272,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {16, 2},  1025,   1, true, true,  8, 30, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {16, 1},  1025,  64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}));
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {16, 1}, 16384,   1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
-    // patch_fa2: decode / verify sizes with one and two KV streams, the model's GQA 12, server cache layout
+    // decode / verify sizes with one and two KV streams, the model's GQA 12, server cache layout
     for (int nb : { 1, 5, 10, 16 }) {
         for (int kv : { 1024, 4096 }) {
             for (int nr3 : { 1, 2 }) {
@@ -16281,7 +16280,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             }
         }
     }
-    // patch_fa1: prompt-sized batches (oneDNN / oneMKL paths) with the server's own K/V layout (permuted, heads packed:
+    // prompt-sized batches (oneDNN / oneMKL paths) with the server's own K/V layout (permuted, heads packed:
     // kv_view = false), with a padded view, and with two KV streams (ne[3] = 2: -np 2 without a unified KV cache)
     for (ggml_type t : { GGML_TYPE_Q8_0, GGML_TYPE_F16 }) {
         for (int kv : { 1024, 1025, 2048 }) {
@@ -16413,16 +16412,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                 GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, true, 2051));
         }
     }
-    // GLM-5.3 decode batches at depth (6 Nov 2026, bug pass I2: one planted fact at ~290K of 387K is never seen while the
-    // model generates, though the prompt path retrieves it): 1-4 tokens, where the sparse MLA kernel splits the keys
+    // GLM-5.3 decode batches at depth: 1-4 tokens, where the sparse MLA kernel splits the keys
     for (int64_t kv : {131072, 262144, 300000, 400000}) {
         for (int64_t nb : {1, 2, 3, 4}) {
             test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, {64, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32,
                 GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, true, 2051));
         }
     }
-    // GLM-5.3 past 2^19 cells (7 Nov 2026, I16: the Radeon lost the device at ~542K in a 1 x 1M fill, single stream =
-    // MLA v1 kernel): prompt-size and decode batches at 540K and 600K
+    // GLM-5.3 past 2^19 cells (single stream, MLA v1 kernel): prompt-size and decode batches at 540K and 600K
     for (int64_t kv : {540000, 600000}) {
         for (int64_t nb : {1, 3, 16}) {
             test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, {64, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32,
@@ -16966,7 +16963,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     test_cases.emplace_back(new test_gated_delta_net_glm(64, 128, 2048, 1, true,  4));
     test_cases.emplace_back(new test_gated_delta_net_glm(64, 128,  100, 2, false, 1));
-    // b65-fuse: strided cache destination (the recurrent cache layout); multi-slot write-back with GGML_VK_FUSE_SMALL=1
+    // strided cache destination (the recurrent cache layout); multi-slot write-back with GGML_VK_FUSE_SMALL=1
     for (int64_t n_seqs : {1, 2}) {
         for (int64_t n_tok : {1, 2, 3, 4, 7, 64}) {
             test_cases.emplace_back(new test_gated_delta_net_glm(64, 128, n_tok, n_seqs, true, 4, 3));
@@ -17010,10 +17007,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
-    // GLM-5.3 Flash at depth (5 Nov 2026): 32 heads over ~47K / ~90K pools, a 1024-token ubatch
+    // GLM-5.3 Flash at depth: 32 heads over ~47K / ~90K pools, a 1024-token ubatch
     test_cases.emplace_back(new test_lightning_indexer(128, 32, 47000, 1024, 1, 1, GGML_TYPE_F16));
     test_cases.emplace_back(new test_lightning_indexer(128, 32, 90000, 1024, 1, 1, GGML_TYPE_F16));
-    // GLM-5.3 decode at depth (6 Nov 2026, bug pass I2): 1-3 tokens over ~97K pools, contiguous and strided pooled keys
+    // GLM-5.3 decode at depth: 1-3 tokens over ~97K pools, contiguous and strided pooled keys
     for (int64_t nb : {1, 2, 3}) {
         for (int64_t ks : {0, 4}) {
             test_cases.emplace_back(new test_lightning_indexer(128, 32, 97000, nb, 1, 1, GGML_TYPE_F16, ks));
@@ -17076,7 +17073,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
 
     std::vector<std::unique_ptr<test_case>> test_cases;
-    // GLM-5.3 indexer top-k at depth (6 Nov 2026, bug pass I4: tournament scratch vs radix-select)
+    // GLM-5.3 indexer top-k at depth
     for (int64_t nc : {24640, 47000, 97000, 196672}) {
         for (int64_t nr : {1, 3, 512, 1024}) {
             test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {nc, nr, 1, 1}, 512));

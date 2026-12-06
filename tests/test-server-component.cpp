@@ -1092,10 +1092,8 @@ static void test_pcm_f32_to_s16(testing & t) {
     t.assert_true ("empty",          pcm_f32_to_s16(nullptr, 0).empty());
 }
 
-// B70-C30 / C33: may a device checkpoint follow its sequence to the tail cell another ubatch's cell re-order moved it
-// to? The follow case is the state the box logged before the abort (B70-R42:
-// "seq 1: device checkpoint taken from cell 1, the sequence's tail is now cell 0 (... tail cell: 1 seq id(s), src 0,
-// pos 234, rs_idx 0 ...)"), three recurrent cells
+// May a device checkpoint follow its sequence to the tail cell that another ubatch's cell re-order moved it to?
+// The follow case uses three recurrent cells.
 static void test_tape_follow_gate(testing & t) {
     llama_tape_follow_gate_in box;
     box.tail         = 0;
@@ -1593,9 +1591,8 @@ static void test_kpool_seg_scores(testing & t) {
     test_kpool_seg_scores_case(t, { 90, 700 }, 32, 128, "2 seqs x 32 rows");
 }
 
-// B70-C43: the tape rebuild in graph parts (llama-tape-rebuild.h). The soak abort (21 Nov, build-t3c) was
-// GGML_ASSERT(cgraph->n_nodes < cgraph->size) in the rebuild graph: one 256-row n-gram verify handed out 4 rows per
-// ubatch by split_equal (three sequences in the batch) = ~64 segments x 36 recurrent layers in a 16384-node graph.
+// The tape rebuild in graph parts (llama-tape-rebuild.h): one big verify would overflow the rebuild graph
+// (GGML_ASSERT(cgraph->n_nodes < cgraph->size)), so the rebuild is split into parts.
 // The test builds the rebuild's per-layer ops with the shared segment builder (llama_tape_rb_segment) on the CPU
 // backend, with the qwen4exp shapes scaled down: (1) the node bounds hold, (2) the box case does not fit one graph but
 // fits in the planned parts, (3) the rebuild in parts writes bitwise the state and conv history of the one-graph
