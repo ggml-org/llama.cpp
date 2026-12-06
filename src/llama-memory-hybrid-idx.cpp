@@ -743,6 +743,37 @@ uint32_t llama_memory_hybrid_idx_context::get_n_kpool() const {
     return kpool_pad(kpool_cur().n_pool_ub);
 }
 
+void llama_memory_hybrid_idx_context::set_input_kpool_prefix_mask(ggml_tensor * mask, const llama_ubatch * ubatch) const {
+    GGML_ASSERT(mem->get_kpool_by_order() && ggml_backend_buffer_is_host(mask->buffer));
+    const auto & sinfo = sinfos_kpool[i_cur];
+    const auto & layout = mem->kpool_layout_get();
+    const uint32_t n_tps = sinfo.size();
+
+    const auto fill = [&](auto * data) {
+        using T = std::remove_pointer_t<decltype(data)>;
+        const T keep = llama_cast<T>(0.0f);
+        const T drop = llama_cast<T>(-INFINITY);
+
+        for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
+            const auto & cells = layout.seqs[ubatch->seq_id[i][0]].cells;
+            const int64_t rank = kpool_rank(cells, ubatch->pos[i], sinfo.idxs[i / n_tps][i % n_tps]);
+            GGML_ASSERT(rank >= 0);
+
+            T * row = data + i*mask->ne[0];
+            std::fill(row, row + mask->ne[0], drop);
+            for (int64_t j = 0; j <= rank; ++j) {
+                row[cells[j].second] = keep;
+            }
+        }
+    };
+
+    if (mask->type == GGML_TYPE_F16) {
+        fill(static_cast<ggml_fp16_t *>(mask->data));
+    } else {
+        fill(static_cast<float *>(mask->data));
+    }
+}
+
 uint32_t llama_memory_hybrid_idx_context::get_n_kpool_new() const {
     return kpool_cur().n_new_g;
 }
