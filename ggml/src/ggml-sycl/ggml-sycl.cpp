@@ -12760,9 +12760,7 @@ static void ggml_sycl_tp_try_direct(ggml_backend_sycl_comm_context * ctx) {
             return;
         }
     }
-    if (want_hostev) {
-        ctx->hostev = true;
-    }
+    ctx->hostev = true;
 }
 
 void * ggml_backend_sycl_comm_init(ggml_backend_t * backends, size_t n_backends) try {
