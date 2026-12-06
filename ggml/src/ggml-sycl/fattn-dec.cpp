@@ -272,12 +272,10 @@ static void fa_dec_launch(ggml_backend_sycl_context & ctx, ggml_tensor * dst, in
     const int n_head    = (int) Q->ne[2];
 
     // enough groups to fill the device a few times over, but no slice shorter than two tiles
-    static const int split_mult = [] { const char * e = getenv("GGML_SYCL_FA_DEC_SPLIT_MULT"); return e ? atoi(e) : 4; }();
-    static const int min_tiles  = [] { const char * e = getenv("GGML_SYCL_FA_DEC_MIN_TILES"); return e ? atoi(e) : 2; }();
     const int nsm      = ggml_sycl_info().devices[ctx.device].nsm;
-    const int target   = split_mult * nsm;
+    const int target   = 4 * nsm;
     int       n_split  = std::max(1, (target + n_head_kv - 1) / n_head_kv);
-    n_split            = std::min(n_split, std::max(1, n_kv / (min_tiles * FA_DEC_WG)));
+    n_split            = std::min(n_split, std::max(1, n_kv / (2 * FA_DEC_WG)));
     int       chunk    = (n_kv + n_split - 1) / n_split;
     chunk              = (chunk + FA_DEC_WG - 1) / FA_DEC_WG * FA_DEC_WG;
     n_split            = (n_kv + chunk - 1) / chunk;
@@ -316,8 +314,6 @@ static void fa_dec2_partial(const char * Q_all, size_t nbq1, size_t nbq2, const 
                             const int32_t * tiles_all, int n_live,
                             int gqa, int R_all, float scale, dpct::queue_ptr stream,
                             const int32_t * ginfo = nullptr, int G_max = 1) {
-    static const bool skip_masked_env = [] { const char * e = getenv("GGML_SYCL_FA_SKIP_MASKED"); return !e || atoi(e) != 0; }();
-    const bool        skip_masked     = skip_masked_env;  // a kernel may not read a dynamically initialized static
     constexpr int D   = 256;
     constexpr int NB  = D / 32;
     constexpr int SG  = 16;
@@ -431,18 +427,16 @@ static void fa_dec2_partial(const char * Q_all, size_t nbq1, size_t nbq2, const 
                 for (int ti = t_begin; ti < t_end; ++ti) {
                     const int c0      = tiles ? tiles[ti] * FA2_T : c_begin + ti * FA2_T;
                     const int c_end_t = sycl::min(c0 + FA2_T, tiles ? n_kv : c_end);
-                    if (skip_masked) {
-                        // the whole work-group takes the same branch, so the barriers below stay matched
-                        bool live = false;
-                        for (int i = tid; i < FA2_T * nq; i += FA2_WG) {
-                            const int c = c0 + i % FA2_T;
-                            if (c < c_end_t && (float) mask[(size_t) (i / FA2_T) * mask_s1 + c] != -INFINITY) {
-                                live = true;
-                            }
+                    // the whole work-group takes the same branch, so the barriers below stay matched
+                    bool live = false;
+                    for (int i = tid; i < FA2_T * nq; i += FA2_WG) {
+                        const int c = c0 + i % FA2_T;
+                        if (c < c_end_t && (float) mask[(size_t) (i / FA2_T) * mask_s1 + c] != -INFINITY) {
+                            live = true;
                         }
-                        if (!sycl::any_of_group(it.get_group(), live)) {
-                            continue;
-                        }
+                    }
+                    if (!sycl::any_of_group(it.get_group(), live)) {
+                        continue;
                     }
                     // phase 1: scores, one sub-group per cell
                     for (int ci = sgid; ci < FA2_T; ci += NSG) {
@@ -591,8 +585,7 @@ extern std::atomic<uint64_t> g_ggml_sycl_graph_epoch;  // ggml-sycl.cpp
 // live 64-cell tiles of the mask over its first nq rows, listed in order on the device, count at list[cap];
 // cached per graph and mask view; no host synchronisation
 static const int32_t * fa_dec2_live_tiles(ggml_backend_sycl_context & ctx, const ggml_tensor * mask, int nq, int n_kv) {
-    static const int on = [] { const char * e = getenv("GGML_SYCL_FA_DEC2_TILES"); return e ? atoi(e) : 1; }();
-    if (!on || n_kv < 8 * FA2_T) {
+    if (n_kv < 8 * FA2_T) {
         return nullptr;
     }
     struct entry { const void * ptr = nullptr; uint64_t epoch = ~0ull; int nq = 0, n_kv = 0; int32_t * list = nullptr;
@@ -669,8 +662,7 @@ static void fa_dec2_launch(ggml_backend_sycl_context & ctx, ggml_tensor * dst, i
     const int n_head    = (int) Q->ne[2];
 
     // work-groups per KV head in units of the core count: A770, 27B shapes: 16 best for one token, 8 for 2-4 (MTP)
-    static const int split_env  = [] { const char * e = getenv("GGML_SYCL_FA_DEC2_SPLIT_MULT"); return e ? atoi(e) : 0; }();
-    const int        split_mult = split_env > 0 ? split_env : (NR <= 8 ? 16 : 8);
+    const int split_mult = NR <= 8 ? 16 : 8;
     const int nsm     = ggml_sycl_info().devices[ctx.device].nsm;
     int       n_split = std::max(1, (split_mult * nsm + n_head_kv - 1) / n_head_kv);
     n_split           = std::min(n_split, std::max(1, n_kv / (2 * FA2_T)));
@@ -725,10 +717,7 @@ bool ggml_sycl_flash_attn_ext_dec(ggml_backend_sycl_context & ctx, ggml_tensor *
         const char * e = getenv("GGML_SYCL_FA_DEC");
         return e ? atoi(e) : 1;
     }();
-    static const int min_kv = [] {
-        const char * e = getenv("GGML_SYCL_FA_DEC_MIN_KV");
-        return e ? atoi(e) : 512;
-    }();
+    constexpr int min_kv = 512;
     if (!enabled) {
         return false;
     }
@@ -774,7 +763,7 @@ bool ggml_sycl_flash_attn_ext_dec(ggml_backend_sycl_context & ctx, ggml_tensor *
     const int gqa = (int) (Q->ne[2] / K->ne[2]);
     const int R   = (int) Q->ne[1] * gqa;
     if (R > 32) {
-        static const int chunk_tok = [] { const char * e = getenv("GGML_SYCL_FA_DEC_CHUNK_TOK"); return e ? atoi(e) : 64; }();
+        constexpr int chunk_tok = 64;
         // tokens per dec2 pass; GGML_SYCL_FA_DEC_CHUNK_TPC (default 32 / gqa): 4 lines groups up with MTP verifies of
         // 1 + 3 tokens per slot, so a group rarely holds two slots tokens (and reads both slots cells)
         static const int tpc_env = [] { const char * e = getenv("GGML_SYCL_FA_DEC_CHUNK_TPC"); return e ? atoi(e) : 0; }();
