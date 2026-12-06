@@ -12,6 +12,10 @@
 #extension GL_EXT_float_e4m3 : require
 #endif
 
+#ifdef USE_NATIVE_FP8
+#extension GL_EXT_float_e4m3 : require
+#endif
+
 #if defined(DATA_A_F8_E4M3)
 #extension GL_EXT_shader_8bit_storage : require
 #endif
@@ -1039,6 +1043,15 @@ float e4m3_to_fp32(uint x) {
 }
 
 #if defined(DATA_A_F8_E4M3)
+#ifdef USE_NATIVE_FP8
+float e4m3_to_fp32(uint8_t x) {
+    return float(uintBitsToFloate4m3EXT(x));
+}
+
+vec4 e4m3_to_fp32(u8vec4 x) {
+    return vec4(uintBitsToFloate4m3EXT(x));
+}
+#else
 float e4m3_to_fp32(uint8_t x) {
     return e4m3_to_fp32(uint(x));
 }
@@ -1047,6 +1060,7 @@ vec4 e4m3_to_fp32(u8vec4 x) {
     return vec4(e4m3_to_fp32(uint(x.x)), e4m3_to_fp32(uint(x.y)),
                 e4m3_to_fp32(uint(x.z)), e4m3_to_fp32(uint(x.w)));
 }
+#endif
 #endif
 
 vec4 bf16_to_fp32(uvec4 u)
