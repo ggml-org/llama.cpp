@@ -257,26 +257,10 @@ static bool common_sampler_topk_select(const float * logits, int n_vocab, int k,
 }
 // PF-SELECT-END
 
-// LLAMA_SAMPLE_PREFILTER counters (process-wide, only counted while the switch is set; read by the server)
 static bool common_sampler_pf_switch() {
     static const bool on = [] { const char * e = getenv("LLAMA_SAMPLE_PREFILTER"); return e != nullptr && atoi(e) != 0; }();
     return on;
 }
-static std::atomic<int64_t> g_pf_count[COMMON_SAMPLER_PF_COUNT];
-static void pf_count(int f) {
-    g_pf_count[f].fetch_add(1, std::memory_order_relaxed);
-}
-
-bool common_sampler_prefilter_counts(int64_t * out, int n) {
-    if (!common_sampler_pf_switch()) {
-        return false;
-    }
-    for (int i = 0; i < n && i < COMMON_SAMPLER_PF_COUNT; ++i) {
-        out[i] = g_pf_count[i].load(std::memory_order_relaxed);
-    }
-    return true;
-}
-
 struct common_sampler {
     common_params_sampling params;
 
@@ -359,14 +343,9 @@ struct common_sampler {
     }
 
     std::vector<float>                      pf_bmax = {};
-    // what set_logits did with the last row (for the counters): 0 = not asked, 1 = prefiltered, 2 = off for this sampler,
-    // 3 = asked but the selection fell back to the full vocabulary
-    int                                     pf_outcome = 0;
-
     // LLAMA_DEV_TOPK: biases are all <= 0 (a biased value is never above its raw logit), so a candidate list that holds
     // every token whose raw logit is >= bound also holds every token whose biased value is >= any threshold >= bound
     bool                                    pf_bias_nonpos  = true;
-    bool                                    pf_dev_fallback = false; // the last row had a device list but it was not used
     std::vector<float>                      pf_fin = {};
 
     // the selection of common_sampler_topk_select from a device candidate list: false = not provably the same
@@ -453,10 +432,8 @@ struct common_sampler {
                 if (pf_k > 0 && pf_bias_nonpos && llama_get_logits_topk_ith(ctx, idx, &tk_n, &tk_ids, &tk_vals, &tk_bound)) {
                     if (pf_select_cand(tk_n, tk_ids, tk_vals, tk_bound)) {
                         cur_p = { cur.data(), cur.size(), -1, false };
-                        pf_outcome = 4;
                         return;
                     }
-                    pf_dev_fallback = true;
                 }
             }
             const auto * logits = llama_get_logits_ith(ctx, idx);
@@ -464,10 +441,8 @@ struct common_sampler {
             if (prefilter) {
                 if (pf_k > 0 && pf_select(logits, n_vocab)) {
                     cur_p = { cur.data(), cur.size(), -1, false };
-                    pf_outcome = 1;
                     return;
                 }
-                pf_outcome = pf_k > 0 ? 3 : 2;
             }
             cur.resize(n_vocab);
             for (llama_token token_id = 0; token_id < n_vocab; token_id++) {
@@ -953,36 +928,7 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
         !(grammar_first && grammar_should_apply(gsmpl)) &&
         !(rbudget && common_reasoning_budget_get_state(rbudget) == REASONING_BUDGET_FORCING);
 
-    gsmpl->pf_outcome      = 0;
-    gsmpl->pf_dev_fallback = false;
     gsmpl->set_logits(ctx, idx, prefilter);
-
-    if (common_sampler_pf_switch()) {
-        pf_count(COMMON_SAMPLER_PF_ROWS);
-        if (!prefilter) {
-            pf_count(gsmpl->pf_k == 0                         ? COMMON_SAMPLER_PF_OFF_SAMPLER :
-                     grammar_first && grammar_should_apply(gsmpl) ? COMMON_SAMPLER_PF_OFF_GRAMMAR_FIRST :
-                                                                COMMON_SAMPLER_PF_OFF_FORCING);
-        } else if (gsmpl->pf_outcome == 1 || gsmpl->pf_outcome == 4) {
-            pf_count(COMMON_SAMPLER_PF_DONE);
-            if (gsmpl->pf_outcome == 4) {
-                pf_count(COMMON_SAMPLER_PF_DONE_DEV);
-            }
-            if (grmr && grammar_should_apply(gsmpl)) {
-                pf_count(llama_sampler_grammar_awaiting_trigger(grmr) ? COMMON_SAMPLER_PF_DONE_GRAMMAR_WAIT
-                                                                      : COMMON_SAMPLER_PF_DONE_GRAMMAR_LIVE);
-            }
-        } else if (gsmpl->pf_outcome == 2) {
-            pf_count(COMMON_SAMPLER_PF_OFF_SAMPLER);
-        } else if (gsmpl->pf_outcome == 3) {
-            pf_count(COMMON_SAMPLER_PF_FALLBACK);
-        } else {
-            pf_count(COMMON_SAMPLER_PF_OTHER); // backend-sampled candidates
-        }
-        if (gsmpl->pf_dev_fallback) {
-            pf_count(COMMON_SAMPLER_PF_DEV_FALLBACK);
-        }
-    }
 
     // Check if a backend sampler has already sampled a token in which case we
     // return that token id directly.
@@ -1036,9 +982,6 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
 
     // resampling:
     // if the token is not valid, sample again, but first apply the grammar sampler and then the sampling chain
-    if (common_sampler_pf_switch()) {
-        pf_count(prefilter ? COMMON_SAMPLER_PF_RESAMPLE_AFTER_PF : COMMON_SAMPLER_PF_RESAMPLE_OTHER);
-    }
     gsmpl->set_logits(ctx, idx);
 
     llama_sampler_apply(rbudget,  &cur_p);

@@ -526,14 +526,6 @@ struct server_slot {
     // LLAMA_SRV_SPEC_TAPE_DEVCKPT: its checkpoint is on the cards (in mode 1 the host checkpoint is stale)
     bool spec_tape_devsaved = false;
 
-    // LLAMA_SAMPLE_PREFILTER=1: sampler row counters at the start of the generation phase (process-wide, so rows of
-    // other slots generating at the same time are included)
-    int64_t pf0[COMMON_SAMPLER_PF_COUNT] = {};
-
-    void pf_begin() {
-        common_sampler_prefilter_counts(pf0, COMMON_SAMPLER_PF_COUNT);
-    }
-
     void eq_print() const {
         if (srv_eq_rows() <= 0) {
             return;
@@ -544,23 +536,6 @@ struct server_slot {
                 srv_eq_rows(), (long long) c[SRV_EQ_STEPS], (long long) c[SRV_EQ_EQUAL], (long long) c[SRV_EQ_PADDED], (long long) c[SRV_EQ_PAD_ROWS],
                 (long long) c[SRV_EQ_NO_DRAFT], (long long) c[SRV_EQ_KIND], (long long) c[SRV_EQ_READING], (long long) c[SRV_EQ_LONG],
                 (long long) c[SRV_EQ_CAP], (long long) c[SRV_EQ_CTX]);
-    }
-
-    void pf_print() const {
-        int64_t c[COMMON_SAMPLER_PF_COUNT] = {};
-        if (!common_sampler_prefilter_counts(c, COMMON_SAMPLER_PF_COUNT)) {
-            return;
-        }
-        const auto d = [&](common_sampler_pf_field f) { return (long long) (c[f] - pf0[f]); };
-        SLT_INF(*this, "sample prefilter rows: %lld sampled, %lld prefiltered (grammar live %lld, lazy grammar waiting %lld) | "
-                "full: sampler params %lld, grammar first %lld, budget forcing %lld, fallback %lld, other %lld | "
-                "grammar resamples after prefilter %lld, after full %lld | device lists used %lld, not used %lld "
-                "(server-wide, target + draft)\n",
-                d(COMMON_SAMPLER_PF_ROWS), d(COMMON_SAMPLER_PF_DONE), d(COMMON_SAMPLER_PF_DONE_GRAMMAR_LIVE),
-                d(COMMON_SAMPLER_PF_DONE_GRAMMAR_WAIT), d(COMMON_SAMPLER_PF_OFF_SAMPLER), d(COMMON_SAMPLER_PF_OFF_GRAMMAR_FIRST),
-                d(COMMON_SAMPLER_PF_OFF_FORCING), d(COMMON_SAMPLER_PF_FALLBACK), d(COMMON_SAMPLER_PF_OTHER),
-                d(COMMON_SAMPLER_PF_RESAMPLE_AFTER_PF), d(COMMON_SAMPLER_PF_RESAMPLE_OTHER),
-                d(COMMON_SAMPLER_PF_DONE_DEV), d(COMMON_SAMPLER_PF_DEV_FALLBACK));
     }
 
     // TODO: move members that belong to the task (such as `generated`, `has_new_line`) to task_results_state
@@ -1185,7 +1160,6 @@ struct server_slot {
 
         common_speculative_print_stats(spec);
 
-        pf_print();
         eq_print();
     }
 
@@ -5855,7 +5829,6 @@ private:
 
                 // prompt evaluated for next-token prediction
                 slot.state = SLOT_STATE_GENERATING;
-                slot.pf_begin();
 
                 if (slot.can_speculate()) {
                     common_speculative_begin(spec.get(), slot.id, slot.prompt.tokens.get_text_tokens());
