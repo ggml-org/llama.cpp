@@ -93,19 +93,20 @@ kernel.def target(@ggml_mmvrocmfp4_gfx11_wave64) export("ggml_mul_mat_vec_rocmfp
       %s0 = func.call @ggml_rocmfp4_ue4m3_to_f32(%e0) : (index) -> (f32)
       %s1 = func.call @ggml_rocmfp4_ue4m3_to_f32(%e1) : (index) -> (f32)
       %blockv = scf.for %v = [%c0 to %c32 step %c1](%accv = %acc0 : f32) -> (f32) {
-        // decode weight value %v of block %kb
-        %byi = index.div %v, %c2 : index
+        // decode weight value %v of block %kb. The 16 code bytes are two halves, not pairs: byte b
+        // carries value b in its low nibble and value b+16 in its high nibble, and the second half
+        // takes the block's second scale (ROCmFPX cpy.cu:146, cdstf[j + QK_ROCMFP4/2] = d1 * (q >> 4))
+        %byi = index.rem %v, %c16 : index
         %byo = index.scale %byi, %o1 : index, offset -> offset
         %byp = index.add %blk, %byo : offset
         %byv = buffer.view %weight_na[%byp] : buffer -> view<1xi8>
         %byb = view.load %byv[%c0] : view<1xi8> -> i8
         %bys = index.cast %byb : i8 to index
         %by = index.andi %bys, %c255 : index
-        %odd = index.rem %v, %c2 : index
-        %odd_ok = index.cmp ne, %odd, %c0 : index
+        %in_hi = index.cmp ugt, %v, %c15 : index
         %hival = index.div %by, %c16 : index
         %loval = index.rem %by, %c16 : index
-        %nib = scf.select %odd_ok, %hival, %loval : index
+        %nib = scf.select %in_hi, %hival, %loval : index
         // tab[n] = n + max(0, n-4) below 8, negated above
         %is_hi = index.cmp ugt, %nib, %c7 : index
         %mn = scf.select %is_hi, %c8, %c0 : index
@@ -127,7 +128,6 @@ kernel.def target(@ggml_mmvrocmfp4_gfx11_wave64) export("ggml_mul_mat_vec_rocmfp
         %xv = buffer.view %activation_na[%xao] : buffer -> view<1xf32>
         %xval = view.load %xv[%c0] : view<1xf32> -> f32
         // the second half of a type-100 block uses e1
-        %in_hi = index.cmp ugt, %v, %c15 : index
         %sc = scf.select %in_hi, %s1, %s0 : f32
         %w = scalar.mulf %sc, %coded : f32
         %prod = scalar.mulf %w, %xval : f32
