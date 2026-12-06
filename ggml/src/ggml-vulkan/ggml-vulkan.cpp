@@ -6203,8 +6203,6 @@ vk_device ggml_vk_get_device(size_t idx) {
         device->xe_fa_support = device->coopmat_support && device->properties.limits.maxComputeSharedMemorySize >= 48 * 1024 &&
                                 device->workgroup_memory_explicit_layout && device->workgroup_memory_explicit_layout_16bit &&
                                 ((device->vendor_id == VK_VENDOR_ID_INTEL && (device->architecture == INTEL_XE2 || (device->architecture == INTEL_XE1 && device->uma))) ||
-                                 // GGML_VK_XE_FA=1: also on discrete Xe1 with coopmat (A770; owner's switch, ported from the per-call check to the device flag after upstream's #29357 rewrite)
-                                 (device->vendor_id == VK_VENDOR_ID_INTEL && device->architecture == INTEL_XE1 && getenv("GGML_VK_XE_FA") != nullptr && atoi(getenv("GGML_VK_XE_FA")) != 0) ||
                                  (device->subgroup_size == 32 && device->coopmat_support_16x16x16_f32acc && (getenv("GGML_VK_FORCE_XE_FA") != nullptr)));
 #endif
 
@@ -6971,10 +6969,7 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context * 
     uint32_t dmmv_wg = DMMV_WG_SIZE_SUBGROUP;
     // Long rows (k >= 8192) on AMD RDNA: the 4-subgroup workgroup (in-workgroup split of K) is faster (Strix Halo, GLM-5.3
     // Q6_K 4096x8192 / x12288 / x16384: 3-7% per call at 1 and 3 columns, decode +1.4%; 27 Oct 2026).
-    // GGML_VK_DMMV_WG_KMIN=K sets the threshold on any vendor, a negative value turns it off.
-    static const int64_t dmmv_wg_kmin_env = [] { const char * e = getenv("GGML_VK_DMMV_WG_KMIN"); return e ? (int64_t) atoll(e) : (int64_t) INT64_MIN; }();
-    const int64_t dmmv_wg_kmin = dmmv_wg_kmin_env != INT64_MIN ? dmmv_wg_kmin_env :
-        (ctx->device->vendor_id == VK_VENDOR_ID_AMD && ctx->device->architecture != AMD_GCN) ? 8192 : -1;
+    const int64_t dmmv_wg_kmin = (ctx->device->vendor_id == VK_VENDOR_ID_AMD && ctx->device->architecture != AMD_GCN) ? 8192 : -1;
     if ((ctx->device->vendor_id == VK_VENDOR_ID_NVIDIA && ctx->device->architecture != vk_device_architecture::NVIDIA_PRE_TURING) || ctx->device->vendor_id == VK_VENDOR_ID_INTEL) {
         // Prefer larger workgroups when M is small, to spread the work out more
         // and keep more SMs busy.
@@ -6997,8 +6992,7 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context * 
         if (ctx->device->vendor_id == VK_VENDOR_ID_INTEL) {
             dmmv_wg = DMMV_WG_SIZE_SUBGROUP;
             // wide Q6_K: the large slot (128 lanes) for rows over 4096
-            static const bool q6k_wide_sel = [] { const char * e = getenv("GGML_VK_Q6K_WIDE"); return !e || atoi(e) != 0; }();
-            if (q6k_wide_sel && a_type == GGML_TYPE_Q6_K) {
+            if (a_type == GGML_TYPE_Q6_K) {
                 dmmv_wg = k > 4096 ? DMMV_WG_SIZE_LARGE : DMMV_WG_SIZE_SUBGROUP;
             }
         }
@@ -7087,9 +7081,6 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec_id(ggml_backend_vk_context
         }
     }
 
-    if (ctx->device->vendor_id == VK_VENDOR_ID_INTEL && getenv("GGML_VK_MMID_WG")) {
-        dmmv_wg = atoi(getenv("GGML_VK_MMID_WG")) ? DMMV_WG_SIZE_LARGE : DMMV_WG_SIZE_SUBGROUP;
-    }
     if (b_type == GGML_TYPE_Q8_1) {
         if (ctx->device->vendor_id == VK_VENDOR_ID_INTEL) {
             dmmv_wg = DMMV_WG_SIZE_SUBGROUP;
