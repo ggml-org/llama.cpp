@@ -765,7 +765,7 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     res->t_logits_ids = dh->ids;
 
     if (dh->rescore > 0 && n_out > 0) {
-        // LLAMA_MTP_HEAD_RESCORE=K: the copy's K best rows per output, scored again from the original head
+        // the copy's K best rows per output, scored again from the original head
         // (rows dequantized to f32 by GET_ROWS, f32 product)
         const int64_t K = dh->rescore;
         ggml_tensor * tk  = ggml_top_k(ctx0, ls, (int) K);                                                // i32 [K, n_out]

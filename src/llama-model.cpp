@@ -2994,16 +2994,15 @@ void llama_model::mtp_draft_head_init(const std::vector<ggml_backend_ptr> & back
             src = "ids [0, " + std::to_string(n) + ")";
         } else {
             // a file: the first integer of each line (e.g. "id count" from LLAMA_MTP_HEAD_STATS), lines that do not
-            // start with a digit are skipped; LLAMA_MTP_HEAD_SHORTLIST_N caps how many lines are taken (in file order)
+            // start with a digit are skipped
             std::ifstream f(e_list);
             if (!f) {
                 ignore(format("cannot open LLAMA_MTP_HEAD_SHORTLIST=%s", e_list));
                 return;
             }
-            const int64_t cap = mtp_head_env_int("LLAMA_MTP_HEAD_SHORTLIST_N", 0);
             std::string line;
             int64_t n_taken = 0;
-            while (std::getline(f, line) && (cap <= 0 || n_taken < cap)) {
+            while (std::getline(f, line)) {
                 const char * c = line.c_str();
                 while (*c == ' ' || *c == '\t') {
                     ++c;
@@ -3054,10 +3053,7 @@ void llama_model::mtp_draft_head_init(const std::vector<ggml_backend_ptr> & back
     dh->hq2      = hq2;
     // the hq2 scan only ranks rows: it is always rescored (default K 16)
     // hq2 default K 64 (3 x Arc Pro B70 system, 20 Nov: K 16 left 0.18 % of draft argmaxes different from the full head, K 64 0.013 %)
-    dh->rescore  = std::max(0, mtp_head_env_int("LLAMA_MTP_HEAD_RESCORE", hq2 ? 64 : 0));
-    if (hq2 && dh->rescore == 0) {
-        dh->rescore = 64;
-    }
+    dh->rescore  = hq2 ? 64 : 0;
     if (dh->rescore > 0) {
         dh->rescore = (int32_t) std::min<int64_t>(std::max(16, dh->rescore), std::min<int64_t>(256, dh->n_rows));
     }
