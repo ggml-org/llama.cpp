@@ -442,12 +442,16 @@ static void ggml_check_sycl() try {
         g_ggml_sycl_enable_mkl_fa = ggml_sycl_get_env("GGML_SYCL_ENABLE_MKL_FA", 1);
         g_ggml_sycl_fa_dpas = ggml_sycl_get_env("GGML_SYCL_FA_DPAS", 1);
         g_ggml_sycl_fa_dpas_fp16_kg = ggml_sycl_get_env("GGML_SYCL_FA_DPAS_FP16_KG", 0);
-        if (g_ggml_sycl_fa_dpas_fp16_kg != 4 && g_ggml_sycl_fa_dpas_fp16_kg != 8) {
-            g_ggml_sycl_fa_dpas_fp16_kg = 0; // unsupported values disable the F16 arm
+        if (g_ggml_sycl_fa_dpas_fp16_kg != 0 && g_ggml_sycl_fa_dpas_fp16_kg != 4 && g_ggml_sycl_fa_dpas_fp16_kg != 8) {
+            GGML_LOG_WARN("GGML_SYCL_FA_DPAS_FP16_KG=%d: unsupported, disabling (supported: 0, 4, 8)\n",
+                          g_ggml_sycl_fa_dpas_fp16_kg);
+            g_ggml_sycl_fa_dpas_fp16_kg = 0;
         }
         g_ggml_sycl_fa_dpas_q8_0_kg = ggml_sycl_get_env("GGML_SYCL_FA_DPAS_Q8_0_KG", 8);
-        if (g_ggml_sycl_fa_dpas_q8_0_kg != 4 && g_ggml_sycl_fa_dpas_q8_0_kg != 8) {
-            g_ggml_sycl_fa_dpas_q8_0_kg = 8; // unsupported values keep the upstream tiling
+        if (g_ggml_sycl_fa_dpas_q8_0_kg != 0 && g_ggml_sycl_fa_dpas_q8_0_kg != 4 && g_ggml_sycl_fa_dpas_q8_0_kg != 8) {
+            GGML_LOG_WARN("GGML_SYCL_FA_DPAS_Q8_0_KG=%d: unsupported, upstream tiling kept (supported: 0, 4, 8)\n",
+                          g_ggml_sycl_fa_dpas_q8_0_kg);
+            g_ggml_sycl_fa_dpas_q8_0_kg = 8;
         }
         if (!g_ggml_sycl_fa_dpas) {
             // the KG knobs apply only when the DPAS path is active
