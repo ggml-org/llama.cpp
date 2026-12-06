@@ -257,7 +257,6 @@ static int32_t common_cpu_clamp_to_affinity(int32_t n_threads) {
     }
 #if defined(__linux__)
     cpu_set_t affinity;
-    CPU_ZERO(&affinity);
     if (!pthread_getaffinity_np(pthread_self(), sizeof(affinity), &affinity)) {
         const int n_allowed = CPU_COUNT(&affinity);
         if (n_allowed > 0 && n_allowed < n_threads) {
@@ -283,7 +282,6 @@ static int32_t common_cpu_clamp_to_affinity(int32_t n_threads) {
 int32_t common_cpu_get_num_math() {
     return common_cpu_clamp_to_affinity(common_cpu_get_num_math_impl());
 }
-
 
 // Helper for setting process priority
 
