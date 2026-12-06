@@ -3637,10 +3637,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     } else if (device->vendor_id == VK_VENDOR_ID_INTEL) {
         rm_stdq = 2;
         rm_stdq_int = 2;
-        if (const char * e = getenv("GGML_VK_MMVQ_RM")) { rm_kq_int = (uint32_t) atoi(e); rm_stdq_int = rm_kq_int; }
     }
-    // experiment switch (27 Oct 2026): rows per workgroup of the float K-quant mat-vecs, any vendor
-    if (const char * e = getenv("GGML_VK_RM_KQ")) { rm_kq = (uint32_t) atoi(e); }
     const bool is_rdna3_or_4 = device->vendor_id == VK_VENDOR_ID_AMD && (device->architecture == AMD_RDNA3 || device->architecture == AMD_RDNA4);
     // RDNA3/4 and NVIDIA except pre-Turing: use 4 rows for MUL_MAT_ID MMVQ.
     auto const &rm_id = [&](uint32_t rows) {
@@ -3654,13 +3651,11 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     uint32_t rm_iq_id = rm_iq;
     // Intel: 8 rows per workgroup for the IQ expert mat-vecs (A770 IQ4_XS 12-15% faster; 27 Oct 2026)
     if (device->vendor_id == VK_VENDOR_ID_INTEL) { rm_iq_id = 8; }
-    if (device->vendor_id == VK_VENDOR_ID_INTEL && getenv("GGML_VK_MMID_RM_IQ")) { rm_iq_id = (uint32_t) atoi(getenv("GGML_VK_MMID_RM_IQ")); }
-    // register IQ4 table: no gain on the A770 (27 Oct 2026), opt-in GGML_VK_IQ4_REGLUT=1
-    const uint32_t iq4_reglut = (device->vendor_id == VK_VENDOR_ID_INTEL && getenv("GGML_VK_IQ4_REGLUT") && atoi(getenv("GGML_VK_IQ4_REGLUT")) != 0) ? 1u : 0u;
-    // IQ4_XS: activations loaded once per sub-block for all rows; GGML_VK_IQ4_BPRE=0/1 (default: on for Intel)
-    const uint32_t iq4_bpre = getenv("GGML_VK_IQ4_BPRE") ? (atoi(getenv("GGML_VK_IQ4_BPRE")) != 0 ? 1u : 0u) : (device->vendor_id == VK_VENDOR_ID_INTEL ? 1u : 0u);
+    // register IQ4 table: no gain on the A770 (27 Oct 2026), off
+    const uint32_t iq4_reglut = 0u;
+    // IQ4_XS: activations loaded once per sub-block for all rows (on for Intel)
+    const uint32_t iq4_bpre = device->vendor_id == VK_VENDOR_ID_INTEL ? 1u : 0u;
     uint32_t subgroup_size16_id = 0; // 0: same as the non-id pipelines
-    if (device->vendor_id == VK_VENDOR_ID_INTEL && getenv("GGML_VK_MMID_SG16")) { subgroup_size16_id = (uint32_t) atoi(getenv("GGML_VK_MMID_SG16")); }
 
     const bool use_subgroups = device->subgroup_arithmetic;
     // The Imagination proprietary compiler rejects the subgroup-only dequant mul_mat_vec
