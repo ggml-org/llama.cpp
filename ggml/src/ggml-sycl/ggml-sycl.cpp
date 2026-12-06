@@ -8541,13 +8541,6 @@ static void ggml_sycl_op_qsa_pool(ggml_backend_sycl_context & ctx, const ggml_te
 // finds the pooling chains of a split whose intermediates nothing else reads; fills skip and the scale -> match map
 static void ggml_sycl_find_qsa_pools(const ggml_cgraph * cgraph, std::unordered_set<const ggml_tensor *> & skip,
                                      std::unordered_map<const ggml_tensor *, sycl_qsa_pool_match> & pools) {
-    static const bool enabled = [] {
-        const char * e = getenv("GGML_SYCL_QSA_POOL");
-        return e == nullptr || atoi(e) != 0;
-    }();
-    if (!enabled) {
-        return;
-    }
     std::unordered_set<const ggml_tensor *> in_graph;
     sycl_qsa_pool_match                     m;
     for (int i = 0; i < cgraph->n_nodes; i++) {
