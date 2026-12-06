@@ -1093,7 +1093,7 @@ static void test_pcm_f32_to_s16(testing & t) {
 }
 
 // B70-C30 / C33: may a device checkpoint follow its sequence to the tail cell another ubatch's cell re-order moved it
-// to? The follow case is the state the box logged before the abort with LLAMA_SPEC_TAPE_FOLLOW_CELL=0 (B70-R42:
+// to? The follow case is the state the box logged before the abort (B70-R42:
 // "seq 1: device checkpoint taken from cell 1, the sequence's tail is now cell 0 (... tail cell: 1 seq id(s), src 0,
 // pos 234, rs_idx 0 ...)"), three recurrent cells
 static void test_tape_follow_gate(testing & t) {

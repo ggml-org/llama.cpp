@@ -9144,7 +9144,7 @@ void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, const st
     ggml_tensor * src1 = dst->src[1];
     VK_LOG_DEBUG("ggml_vk_mul_mat(" << src0 << ", " << src1 << ", " << dst << ")");
 
-    // G12: matmuls of 9..GGML_VK_MMV_CHUNK_MAX columns (default 40 on Intel non-UMA, 0 = off elsewhere) run as GEMV passes of up to mul_mat_vec_max_cols
+    // G12: matmuls of 9..40 columns (Intel non-UMA only) run as GEMV passes of up to mul_mat_vec_max_cols
     // columns (views as in the M split below; the GEMV syncs its shared q8_1 buffer between passes)
     {
         const int64_t mmv_chunk_max = ctx->device->vendor_id == VK_VENDOR_ID_INTEL ? 40 : 0;

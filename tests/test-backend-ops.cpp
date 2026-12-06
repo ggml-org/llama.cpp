@@ -2728,7 +2728,7 @@ struct test_mul_mat_reorder_then_big_batch : public test_case {
     }
 };
 
-// QSA indexer key pooling as qwen4exp builds it (GGML_SYCL_QSA_POOL fuses the whole chain)
+// QSA indexer key pooling as qwen4exp builds it
 struct test_qsa_pool : public test_case {
     const ggml_type type;
     const int d, n_kv, r, n_blocks, n_stream;
@@ -14866,7 +14866,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 #endif
 
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 31, 509, 2051, {1, 1}, {1, 1}));
-    // GGML_SYCL_F32_GEMV: F32 weights, 1-8 columns (router logits, hc inject, ssm alpha/beta shapes)
+    // F32 weights, 1-8 columns (router logits, hc inject, ssm alpha/beta shapes)
     for (int n : {1, 2, 3, 8}) {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 512, n, 2560, {1, 1}, {1, 1}));
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 4, n, 10240, {1, 1}, {1, 1}));
@@ -15141,7 +15141,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 64, 10, false, 2560, 128, 640));
         }
         test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 8, 1, false, 512, 17, 256));
-        // one-token GEMV (GGML_SYCL_MOE_GEMV): shared and per-expert src1
+        // one-token GEMV: shared and per-expert src1
         test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 64, 10, false, 640, 1, 2560));
         test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 64, 10, true,  640, 1, 2560));
         test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 16, 4,  false, 200, 1, 512));
@@ -16956,7 +16956,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 64, 128,   64, 1, 1, false, true, false, false, false, false, -20.0f, /*K=*/1));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 64, 128, 1024, 2, 1, false, true, false, false, false, false, -20.0f, /*K=*/1));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 64, 128,   64, 2, 1, true,  true, false, false, false, false, -20.0f, /*K=*/4));
-    // the same with the scalar gate (GGML_VK_GDN_TILED=1)
+    // the same with the scalar gate
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 64, 128,   64, 2, 1, false, false, false, false, false, false, -20.0f, /*K=*/4));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 64, 128, 1024, 1, 1, false, false, false, false, false, false, -20.0f, /*K=*/1));
     // GLM's graph: gathered state, snapshots copied to the cache (K = 1: slot-0 write-back)
@@ -17478,9 +17478,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     test_cases.emplace_back(new test_snake_fuse(GGML_TYPE_F16,  {7680, 192, 1, 1}));
     test_cases.emplace_back(new test_snake_fuse(GGML_TYPE_BF16, {7680, 192, 1, 1}));
 
-    // GGML_SYCL_QSA_POOL perf shape (97K context)
+    // QSA pool perf shape (97K context)
     test_cases.emplace_back(new test_qsa_pool(GGML_TYPE_Q8_0, 128, 97000, 4, 24250, 1));
-    // GGML_SYCL_F32_GEMV perf shapes
+    // F32 GEMV perf shapes
     for (int n : {1, 2}) {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 512, n, 2560, {1, 1}, {1, 1}));
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 4, n, 10240, {1, 1}, {1, 1}));

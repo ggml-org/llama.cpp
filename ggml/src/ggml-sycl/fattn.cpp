@@ -694,7 +694,7 @@ void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_tensor * dst
             if (!other_pad && lp0 > 0 && (int64_t) lp0 * 4 > K->ne[1] * 3) {
                 static std::atomic<int> n_log[GGML_SYCL_MAX_DEVICES] = {};  // two lines per card
                 if (n_log[ctx.device]++ < 2) {
-                    fprintf(stderr, "[sycl] %s: card %d: GGML_SYCL_FA_TAIL_SKIP: mask = tail padded by %d of %lld columns, window / compact skipped\n",
+                    fprintf(stderr, "[sycl] %s: card %d: mask = tail padded by %d of %lld columns, window / compact skipped\n",
                                   __func__, ctx.device, lp0, (long long) K->ne[1]);
                 }
                 ggml_sycl_flash_attn_ext_impl(ctx, dst);
@@ -707,7 +707,7 @@ void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_tensor * dst
         if (ggml_sycl_mask_tail_prefix(ctx.device, mask, &mt_col0) && mt_col0 > 0 && mt_col0 * 4 > K->ne[1] * 3) {
             static std::atomic<int> n_log2[GGML_SYCL_MAX_DEVICES] = {};
             if (n_log2[ctx.device]++ < 2) {
-                fprintf(stderr, "[sycl] %s: card %d: GGML_SYCL_FA_TAIL_SKIP: mask tail =2, prefix of %lld of %lld columns all visible, window / compact skipped\n",
+                fprintf(stderr, "[sycl] %s: card %d: mask tail =2, prefix of %lld of %lld columns all visible, window / compact skipped\n",
                               __func__, ctx.device, (long long) mt_col0, (long long) K->ne[1]);
             }
             ggml_sycl_flash_attn_ext_impl(ctx, dst);

@@ -1354,7 +1354,7 @@ static void ggml_sycl_qsa_memo_host_write(const void * p, size_t n);
 
 // arc/mask-tail-mem (LLAMA_KQ_MASK_TAIL=2): per card, the last mask whose prefix was written by the one-row-to-all
 // upload (base, pitch, rows, prefix bytes, whether that row is all visible = all zero bytes). FLASH_ATTN_EXT reads it
-// (ggml_sycl_mask_tail_prefix) to take the same GGML_SYCL_FA_TAIL_SKIP decision that a LLAMA_KQ_MASK_TAIL=1 mask (a PAD
+// (ggml_sycl_mask_tail_prefix) to take the same decision that a LLAMA_KQ_MASK_TAIL=1 mask (a PAD
 // node) takes; any other host write, memset or copy into that memory drops the record first.
 struct ggml_sycl_mt_rec { const char * base = nullptr; size_t pitch = 0, rows = 0, pre = 0; bool zero = false; };
 static ggml_sycl_mt_rec g_mt_rec[GGML_SYCL_MAX_DEVICES];
@@ -6280,7 +6280,7 @@ static bool ggml_sycl_mul_mat_f32_gemv(ggml_backend_sycl_context & ctx, const gg
     static bool announced = false;
     if (!announced) {
         announced = true;
-        fprintf(stderr, "[sycl] GGML_SYCL_F32_GEMV: F32-weight mat-vec in use (first: %s, k=%lld rows=%lld cols=%lld)\n",
+        fprintf(stderr, "[sycl] F32-weight mat-vec in use (first: %s, k=%lld rows=%lld cols=%lld)\n",
                 dst->name, (long long) src0->ne[0], (long long) src0->ne[1], (long long) ny);
     }
     const float * x = (const float *) src0->data;

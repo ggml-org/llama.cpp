@@ -843,7 +843,7 @@ struct vk_op_gated_delta_net_push_constants {
     uint32_t spk1, spk2, spk3; // replay: pend_k, pend_v and pend_gb strides in floats
     uint32_t spv1, spv2, spv3;
     uint32_t spg1, spg2, spg3;
-    // ours (gather / write-back, GGML_VK_GDN_GATHER / GGML_VK_GDN_WB / GGML_VK_FUSE_SMALL): only without replay, so they
+    // ours (gather / write-back, GGML_VK_FUSE_SMALL): only without replay, so they
     // share the replay words instead of growing the struct past 128 bytes (see ggml_vk_gdn_pc_set_gather_wb):
     // n_pend = gather, keep = state_stride, spk1 = state_off, spk2 = idx_off, spk3 = wb, spv1 = wb_off, spv2 = wb_slot_stride.
     // The scan and the tiled kernel bind the gather index / write-back buffers at 7 / 8 (the replay's pend_k / pend_v).
