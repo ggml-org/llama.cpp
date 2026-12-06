@@ -12,7 +12,6 @@
 
 layout(constant_id = 0) const uint FaTypeK = GGML_TYPE_F32;
 layout(constant_id = 1) const uint FaBlockBytesK = 4;
-layout(constant_id = 2) const uint SkipMasked = 1;
 
 #include "flash_attn_dequant.glsl"
 
@@ -77,7 +76,7 @@ void main() {
     }
 
     // a key tile the mask hides from every token of this workgroup only needs -inf written
-    if (SkipMasked != 0) {
+    {
         const bool small = n_tokens <= SB_MAX_TOKENS && n_heads <= SB_MAX_HEADS;
         const uint tb    = small ? 0 : t0;
         const uint tn    = small ? n_tokens : min(BT, n_tokens - min(t0, n_tokens));

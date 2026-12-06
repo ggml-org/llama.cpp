@@ -4530,11 +4530,9 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 
     ggml_vk_create_pipeline(device, device->pipeline_gated_linear_attn_f32, "gated_linear_attn_f32", gated_linear_attn_f32_len, gated_linear_attn_f32_data, "main", 6, sizeof(vk_op_gated_linear_attn_push_constants), {1, 1, 1}, {}, 1);
 
-    // 28 Oct 2026: skip key tiles the mask hides (other slots' cells)
-    const uint32_t li_skip_masked = 1u;
     for (ggml_type k_type : lightning_indexer_k_types) {
         const std::string name = "lightning_indexer_" + std::string(ggml_type_name(k_type)) + "_k_f32";
-        ggml_vk_create_pipeline(device, device->pipeline_lightning_indexer_f32[k_type], name.c_str(), lightning_indexer_f32_len, lightning_indexer_f32_data, "main", 5, sizeof(vk_op_lightning_indexer_push_constants), {1, 1, 1}, {(uint32_t)k_type, fa_block_bytes(k_type), li_skip_masked}, 1, true);
+        ggml_vk_create_pipeline(device, device->pipeline_lightning_indexer_f32[k_type], name.c_str(), lightning_indexer_f32_len, lightning_indexer_f32_data, "main", 5, sizeof(vk_op_lightning_indexer_push_constants), {1, 1, 1}, {(uint32_t)k_type, fa_block_bytes(k_type)}, 1, true);
     }
     // G11: the direct indexer kernel (lightning_indexer_direct.comp)
     if (device->vendor_id == VK_VENDOR_ID_INTEL || device->vendor_id == VK_VENDOR_ID_AMD) {
@@ -4542,7 +4540,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         const uint32_t lid_mode = (device->vendor_id == VK_VENDOR_ID_INTEL ? 6u : 4u);
         for (ggml_type k_type : { GGML_TYPE_F32, GGML_TYPE_F16 }) {
             const std::string name = "lightning_indexer_direct_" + std::string(ggml_type_name(k_type)) + "_k_f32";
-            ggml_vk_create_pipeline(device, device->pipeline_lightning_indexer_direct_f32[k_type], name.c_str(), lightning_indexer_direct_f32_len, lightning_indexer_direct_f32_data, "main", 5, sizeof(vk_op_lightning_indexer_push_constants), {1, 1, 1}, {(uint32_t)(k_type == GGML_TYPE_F16 ? 1 : 0), li_skip_masked, lid_mode, 64u}, 1, true);
+            ggml_vk_create_pipeline(device, device->pipeline_lightning_indexer_direct_f32[k_type], name.c_str(), lightning_indexer_direct_f32_len, lightning_indexer_direct_f32_data, "main", 5, sizeof(vk_op_lightning_indexer_push_constants), {1, 1, 1}, {(uint32_t)(k_type == GGML_TYPE_F16 ? 1 : 0), lid_mode, 64u}, 1, true);
         }
     }
 

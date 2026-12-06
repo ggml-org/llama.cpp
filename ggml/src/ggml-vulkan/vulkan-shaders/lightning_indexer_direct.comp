@@ -14,13 +14,12 @@
 //   5 two vec4 accumulators (8 sums of 16 terms)   6 = 4 with the key row held as f32
 
 layout(constant_id = 0) const uint KType = 1;
-layout(constant_id = 1) const uint SkipMasked = 1;
-layout(constant_id = 2) const uint Mode = 1;
+layout(constant_id = 1) const uint Mode = 1;
 
 #define HEAD_SIZE  128
 #define MAX_TOKENS 4
 
-layout(local_size_x_id = 3, local_size_y = 1, local_size_z = 1) in;
+layout(local_size_x_id = 2, local_size_y = 1, local_size_z = 1) in;
 
 layout(binding = 0) readonly buffer QBuf { float q[]; };
 layout(binding = 1) readonly buffer KBufF16 { float16_t k_f16[]; };
@@ -61,7 +60,7 @@ void main() {
         mk[t] = float(mask[ik + t * m_nb1 + (s % n_masks) * m_nb3]);
         live = live || !isinf(mk[t]);
     }
-    if (SkipMasked != 0 && !live) {
+    if (!live) {
         for (uint t = 0; t < nt; ++t) {
             dst[ik + t * d_nb1 + s * d_nb3] = uintBitsToFloat(0xff800000u);
         }
@@ -92,7 +91,7 @@ void main() {
 
     for (uint t = 0; t < nt; ++t) {
         float sc = 0.0;
-        if (SkipMasked == 0 || !isinf(mk[t])) {
+        if (!isinf(mk[t])) {
             for (uint h = 0; h < n_heads; ++h) {
                 const uint qb = h * q_nb1 + t * q_nb2 + s * q_nb3;
                 float qk = 0.0;
