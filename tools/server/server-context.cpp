@@ -130,7 +130,7 @@ static int srv_spec_tape_mode() {
 // LLAMA_SRV_SPEC_IDS_ROWS = rows kept on
 // the card per decode (default 512; ~0.95 MiB each for a 248K vocab), more outputs are read back as before
 static int srv_spec_ids_mode() {
-    static const int mode = [] { const char * e = getenv("LLAMA_SRV_SPEC_IDS_ONLY"); return e ? atoi(e) : 0; }();
+    static const int mode = [] { const char * e = getenv("LLAMA_SRV_SPEC_IDS_ONLY"); return e != nullptr && atoi(e) == 1 ? 1 : 0; }();
     return mode;
 }
 
@@ -776,7 +776,7 @@ struct server_slot {
     // sampler, see common_sampler_greedy_equivalent). Decided once per task and cached; the verify site and, with
     // LLAMA_SRV_STG_HOST_LOGITS, the queue site of a staggered step both ask here, so they always agree
     bool greedy_fast_on() {
-        // LLAMA_SRV_SPEC_IDS_ONLY=1|2 implies it (the device codes are only used on this path)
+        // LLAMA_SRV_SPEC_IDS_ONLY=1 implies it (the device codes are only used on this path)
         static const bool greedy_fast = [] { const char * e = getenv("LLAMA_SRV_SPEC_GREEDY_FAST"); return (e != nullptr && atoi(e) != 0) || srv_spec_ids_mode() != 0; }();
         if (greedy_fast && greedy_fast_task != task->id) {
             greedy_fast_task = task->id;

@@ -1340,8 +1340,6 @@ extern "C" {
     //   device buffer of n_rows rows on the output device; only the argmax codes are read back. A row's logits are
     //   copied to host memory when they are asked for (llama_get_logits_ith / llama_get_logits), so every reader gets
     //   the same values as without this mode. Rows past n_rows (or of a ubatch with 1 output) are read back as before.
-    // mode 2: self-check: logits are read back as before AND the codes; on the first access after a decode every row's
-    //   code is compared with the host argmax of its logits (a warning per row)
     // mode 0: off (frees the buffer). Returns false if the buffer cannot be allocated (the mode stays 0).
     LLAMA_API bool llama_set_ids_readback(struct llama_context * ctx, int32_t mode, int32_t n_rows);
 
