@@ -426,14 +426,14 @@ struct server_batch {
     }
 };
 
-// arc/two-conv-host (26 Nov 2026): LLAMA_SRV_EQ_ROWS=N (unset / 0 = off) and LLAMA_SRV_EQ_ROWS_STATS=1 (count only).
+// arc/two-conv-host (26 Nov 2026): LLAMA_SRV_EQ_ROWS=N (unset / 0 = off).
 // With a recurrent memory the verify batch is cut into ubatches of equal rows per sequence (split_equal with
 // n_keep_tail = n_rs_seq + 1): generating slots whose drafts differ in length are decoded as one graph per slot, each
 // reading all weights. With the switch set the shorter slots get padding rows after their draft (at most N per slot),
 // so all generating slots have the same number of rows and the step is one graph. A padding row carries no output,
 // is never sampled or accepted, and leaves with the rejected draft tail in the seq_rm after the verification (the
 // rollback stays inside the recurrent snapshots: rows per slot <= n_rs_seq + 1). Token selection is untouched; only
-// the batch shape changes. LLAMA_SRV_EQ_ROWS_OUT=1 (debug) gives the padding rows an output row as well.
+// the batch shape changes.
 enum srv_eq_stat {
     SRV_EQ_STEPS = 0,   // steps with two or more generating slots
     SRV_EQ_EQUAL,       //   rows already equal
@@ -445,7 +445,6 @@ enum srv_eq_stat {
     SRV_EQ_LONG,        //   longest draft > n_rs_seq (or the memory has no snapshot rollback)
     SRV_EQ_CAP,         //   a slot would need more than N padding rows
     SRV_EQ_CTX,         //   no room left in a slot's context
-    SRV_EQ_OFF,         //   LLAMA_SRV_EQ_ROWS_STATS only
     SRV_EQ_COUNT
 };
 static int64_t g_srv_eq[SRV_EQ_COUNT] = {};
@@ -453,22 +452,6 @@ static int srv_eq_rows() {
     static const int n = [] { const char * e = getenv("LLAMA_SRV_EQ_ROWS"); return e ? std::max(0, atoi(e)) : 0; }();
     return n;
 }
-static bool srv_eq_rows_stats() {
-    static const bool on = [] { const char * e = getenv("LLAMA_SRV_EQ_ROWS_STATS"); return e != nullptr && atoi(e) != 0; }();
-    return on || srv_eq_rows() > 0;
-}
-static bool srv_eq_rows_out() {
-    static const bool on = [] { const char * e = getenv("LLAMA_SRV_EQ_ROWS_OUT"); return e != nullptr && atoi(e) != 0; }();
-    return on;
-}
-// LLAMA_SRV_EQ_ROWS_ALIGN=K (unset / 0 / 1 = off): when a step is padded, the rows per slot (1 + draft + padding) are
-// rounded up to a multiple of K if the snapshots still cover it (K = 4 keeps each GGML_SYCL_FA_DEC_CHUNK_TPC=4
-// attention pass on one conversation)
-static int srv_eq_rows_align() {
-    static const int n = [] { const char * e = getenv("LLAMA_SRV_EQ_ROWS_ALIGN"); return e ? std::max(0, atoi(e)) : 0; }();
-    return n;
-}
-
 struct server_slot {
     int id;
 
@@ -581,15 +564,15 @@ struct server_slot {
     }
 
     void eq_print() const {
-        if (!srv_eq_rows_stats()) {
+        if (srv_eq_rows() <= 0) {
             return;
         }
         const int64_t * c = g_srv_eq;
         SLT_INF(*this, "eq-rows (server-wide, LLAMA_SRV_EQ_ROWS=%d): steps with 2+ generating slots %lld | rows equal %lld | padded %lld (padding rows %lld) | "
-                "not padded: no draft %lld, slot kind %lld, a slot reads a prompt %lld, draft > n_rs_seq %lld, pad cap %lld, context %lld, switch off %lld\n",
+                "not padded: no draft %lld, slot kind %lld, a slot reads a prompt %lld, draft > n_rs_seq %lld, pad cap %lld, context %lld\n",
                 srv_eq_rows(), (long long) c[SRV_EQ_STEPS], (long long) c[SRV_EQ_EQUAL], (long long) c[SRV_EQ_PADDED], (long long) c[SRV_EQ_PAD_ROWS],
                 (long long) c[SRV_EQ_NO_DRAFT], (long long) c[SRV_EQ_KIND], (long long) c[SRV_EQ_READING], (long long) c[SRV_EQ_LONG],
-                (long long) c[SRV_EQ_CAP], (long long) c[SRV_EQ_CTX], (long long) c[SRV_EQ_OFF]);
+                (long long) c[SRV_EQ_CAP], (long long) c[SRV_EQ_CTX]);
     }
 
     void pf_print() const {
@@ -1031,7 +1014,7 @@ struct server_slot {
             // LLAMA_SRV_EQ_ROWS: padding rows (the last draft token again). Not in spec_i_batch and not in prompt.tokens:
             // nothing reads their logits and the seq_rm after the verification removes their cells
             for (int32_t i = 0; i < spec_n_pad; i++) {
-                add_ok &= batch.add(this->id, spec_draft.back(), pos0++, srv_eq_rows_out(), false);
+                add_ok &= batch.add(this->id, spec_draft.back(), pos0++, false, false);
             }
             spec_n_pad = 0;
         }
@@ -4920,7 +4903,7 @@ private:
         for (auto * s : generating) {
             s->spec_n_pad = 0;
         }
-        if (srv_eq_rows_stats() && spec && generating.size() > 1) {
+        if (srv_eq_rows() > 0 && spec && generating.size() > 1) {
             size_t l_min = SIZE_MAX;
             size_t l_max = 0;
             bool   all_draft = true;
@@ -4939,13 +4922,6 @@ private:
             }
             const size_t n_rs  = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS ? (size_t) llama_n_rs_seq(ctx_tgt) : 0;
             size_t       l_tgt = l_max; // draft + padding tokens per slot after the padding
-            if (srv_eq_rows_align() > 1 && l_min != l_max) {
-                const size_t k = (size_t) srv_eq_rows_align();
-                const size_t t = ((l_max + k) / k) * k - 1; // rows = l + 1, rounded up to a multiple of k
-                if (t <= n_rs) {
-                    l_tgt = t;
-                }
-            }
             for (auto * s : generating) {
                 room = room && s->n_ctx - s->prompt.n_tokens() - 2 >= (int32_t) l_tgt;
             }
@@ -4963,8 +4939,6 @@ private:
                 g_srv_eq[SRV_EQ_READING]++;
             } else if (l_max > n_rs) {
                 g_srv_eq[SRV_EQ_LONG]++;
-            } else if (srv_eq_rows() <= 0) {
-                g_srv_eq[SRV_EQ_OFF]++;
             } else if (l_tgt - l_min > (size_t) srv_eq_rows()) {
                 g_srv_eq[SRV_EQ_CAP]++;
             } else if (!room) {
