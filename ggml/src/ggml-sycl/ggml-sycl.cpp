@@ -11483,7 +11483,6 @@ static bool ggml_sycl_comm_native_init(ggml_backend_sycl_comm_context * comm) {
             return false;
         }
     }
-    fprintf(stderr, "[sycl-tp] all-reduce: NATIVE Level Zero GPU-to-GPU waits for small tensors (v12b, %zu-call epochs), %zu GPUs\n", K, n);
     return true;
 }
 
@@ -11791,8 +11790,6 @@ static bool ggml_sycl_comm_p2p_init(ggml_backend_sycl_comm_context * comm) {
     }
     comm->p2p_used.assign(K, 0);
     comm->p2p_buf.assign(n, nullptr);
-    fprintf(stderr, "[sycl-tp] all-reduce: P2P one-way ring of peer pushes for tensors >= %lld bytes (%zu event sets), %zu GPUs\n",
-            (long long) ggml_sycl_tp_p2p_min(), K, n);
     return true;
 }
 
@@ -11873,7 +11870,6 @@ static bool ggml_sycl_comm_allreduce_p2p(ggml_backend_sycl_comm_context * comm, 
             GGML_ASSERT(comm->p2p_buf[i]);
         }
         comm->p2p_slot_bytes = sb;
-        fprintf(stderr, "[sycl-tp] p2p: scratch %.1f MiB per card\n", n * sb / 1048576.0);
     }
     const size_t sb = comm->p2p_slot_bytes;
     // receive slot of data that originated on card `origin`, held by card `holder`; slot n-1 = holder's send buffer
@@ -12288,8 +12284,6 @@ static bool ggml_sycl_comm_ovl_init(ggml_backend_sycl_comm_context * comm) {
         }
     }
     comm->ovl_used.assign(K, 0);
-    fprintf(stderr, "[sycl-tp] all-reduce: P2P overlap, tail matmul in %zu column chunks streamed on copy-engine lists (%zu event sets), %zu GPUs\n",
-            C, K, n);
     return true;
 }
 
@@ -12425,7 +12419,6 @@ static bool ggml_sycl_comm_ovl_prepare(ggml_backend_sycl_comm_context * comm, st
             GGML_ASSERT(comm->p2p_buf[i]);
         }
         comm->p2p_slot_bytes = sb;
-        fprintf(stderr, "[sycl-tp] p2p: scratch %.1f MiB per card\n", n * sb / 1048576.0);
     }
     // event set: before reusing one, its previous call and the call after it (which waited on its add-done events)
     // must be complete
@@ -12792,7 +12785,6 @@ static void ggml_sycl_tp_try_direct(ggml_backend_sycl_comm_context * ctx) {
     }
     if (want_hostev) {
         ctx->hostev = true;
-        fprintf(stderr, "[sycl-tp] all-reduce: HOST-EVENT mode (pinned host buffer, event-ordered, no peer copies), %zu GPUs\n", n);
     }
 }
 
