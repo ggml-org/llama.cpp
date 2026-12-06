@@ -347,19 +347,6 @@ static void common_params_fit_impl(
         }
     };
 
-    // LLAMA_FIT_USER_PINS=1 (20 Nov 2026, off by default): user -ot rules (without -ts) no longer make the fit give up.
-    // They stay first in the override list (the first matching rule wins), so the pinned tensors land where the user put
-    // them and are counted on those devices in every measurement; the planner places all other tensors as it would
-    // without them and writes its own rules after the pins. The final placement is logged as a replayable -ts / -ot set.
-    // Unset: user -ot rules end the fit as before.
-    const bool fit_user_pins = [] { const char * e = getenv("LLAMA_FIT_USER_PINS"); return e && atoi(e) > 0; }();
-    size_t tbo_base = 0; // number of user rules at the front of tensor_buft_overrides that the planner must keep
-    if (fit_user_pins && mparams->tensor_buft_overrides && tensor_buft_overrides == mparams->tensor_buft_overrides) {
-        while (tensor_buft_overrides[tbo_base].pattern != nullptr) {
-            tbo_base++;
-        }
-    }
-
     // step 1: get data for default parameters and check whether any changes are necessary in the first place
 
     LOG_TRC("%s: getting device memory data for initial parameters:\n", __func__);
@@ -584,11 +571,8 @@ static void common_params_fit_impl(
     if (!tensor_buft_overrides) {
         throw common_params_fit_exception("did not provide buffer to set tensor_buft_overrides, abort");
     }
-    if (tbo_base == 0 && mparams->tensor_buft_overrides && (mparams->tensor_buft_overrides->pattern || mparams->tensor_buft_overrides->buft)) {
+    if (mparams->tensor_buft_overrides && (mparams->tensor_buft_overrides->pattern || mparams->tensor_buft_overrides->buft)) {
         throw common_params_fit_exception("model_params::tensor_buft_overrides already set by user, abort");
-    }
-    if (tbo_base > 0) {
-        LOG_INF("%s: LLAMA_FIT_USER_PINS: planning around %zu user -ot rule(s) kept as pins\n", __func__, tbo_base);
     }
 
     // step 3: iteratively fill the back to front with "dense" layers
@@ -681,7 +665,7 @@ static void common_params_fit_impl(
 
         mparams.tensor_split = tensor_split;
 
-        size_t itbo = tbo_base; // user pins (LLAMA_FIT_USER_PINS) stay in front
+        size_t itbo = 0;
         for (size_t id = 0; id < nd; id++) {
             il0 += ngl_per_device[id].n_full();
             for (uint32_t il = il0; il < il0 + ngl_per_device[id].n_part; il++) {
@@ -705,12 +689,12 @@ static void common_params_fit_impl(
         mparams.tensor_buft_overrides = tensor_buft_overrides;
     };
 
-    // LLAMA_FIT_PRINT=1 (20 Nov 2026, off by default; always on with LLAMA_FIT_USER_PINS): the final placement as an explicit,
+    // LLAMA_FIT_PRINT=1 (20 Nov 2026, off by default): the final placement as an explicit,
     // replayable rule set (LLAMA_ARG_TENSOR_SPLIT + LLAMA_ARG_OVERRIDE_TENSOR give the same layout with the planner out of the
     // way) and, per device, its layer range and the tensor groups of its boundary layers that sit elsewhere.
     auto log_placement = [&](const std::vector<ngl_t> & ngl_per_device) {
         const char * e = getenv("LLAMA_FIT_PRINT");
-        if (!(e && atoi(e) > 0) && tbo_base == 0) {
+        if (!(e && atoi(e) > 0)) {
             return;
         }
         std::string ts, ot;
@@ -774,8 +758,8 @@ static void common_params_fit_impl(
     if (hp_nex > 0) {
         const static std::string pattern_moe_all = "blk\\.\\d+\\.ffn_(up|down|gate_up|gate)_(ch|)exps"; // matches all MoE tensors
         ggml_backend_buffer_type_t cpu_buft = ggml_backend_cpu_buffer_type();
-        tensor_buft_overrides[tbo_base + 0] = {pattern_moe_all.c_str(), cpu_buft};
-        tensor_buft_overrides[tbo_base + 1] = {nullptr, nullptr};
+        tensor_buft_overrides[0] = {pattern_moe_all.c_str(), cpu_buft};
+        tensor_buft_overrides[1] = {nullptr, nullptr};
         mparams->tensor_buft_overrides = tensor_buft_overrides;
 
         LOG_TRC("%s: getting device memory data with all MoE tensors moved to system memory:\n", __func__);
@@ -796,8 +780,8 @@ static void common_params_fit_impl(
                 __func__, -global_surplus_cpu_moe/MiB);
         }
 
-        // reset (user pins, if any, stay)
-        tensor_buft_overrides[tbo_base] = {nullptr, nullptr};
+        // reset
+        tensor_buft_overrides[0] = {nullptr, nullptr};
         mparams->tensor_buft_overrides = tensor_buft_overrides;
     }
 
