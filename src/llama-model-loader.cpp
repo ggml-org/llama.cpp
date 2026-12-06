@@ -578,6 +578,13 @@ llama_model_loader::llama_model_loader(
             throw std::runtime_error(format("%s: failed to load model from %s", __func__, fname.c_str()));
         }
 
+        for (const auto & [k, v] : kv_overrides) {
+            const int kid = gguf_find_key(metadata, k.c_str());
+            if (kid >= 0 && gguf_get_kv_type(metadata, kid) == GGUF_TYPE_ARRAY) {
+                LLAMA_LOG_WARN("%s: kv override for array key '%s' is not supported and will be ignored\n", __func__, k.c_str());
+            }
+        }
+
         get_key(llm_kv(LLM_KV_GENERAL_ARCHITECTURE), arch_name, false);
         llm_kv = LLM_KV(llm_arch_from_string(arch_name));
 
