@@ -103,6 +103,8 @@ void main() {
         data_scale[(out_start + dst_stride) / 4 - 1] = vec4(scale, 0.0, 0.0, 0.0);
     }
     for (uint i = tid; i < padded_cols; i += 128) {
-        data_d[out_start + i] = fe4m3vec4(clamp(load_values(start, 4 * i) / scale, -448.0, 448.0));
+        fe4m3vec4 q;
+        saturatedConvertEXT(q, load_values(start, 4 * i) / scale);
+        data_d[out_start + i] = q;
     }
 }
