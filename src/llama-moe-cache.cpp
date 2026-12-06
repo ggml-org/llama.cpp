@@ -497,9 +497,6 @@ struct llama_moe_cache::impl {
                 alloc_limit[g.id] = probe_alloc_limit(devices[g.id].buft, group_size_max);
             }
             max_bank_bytes = alloc_limit[g.id];
-            if (max_bank_bytes >= group_size_max) {
-                continue;
-            }
             const char * dev_name = ggml_backend_dev_name(ggml_backend_buft_get_device(devices[g.id].buft));
             // slots that fit in one allocation, including the zero and sentinel slots
             const size_t alignment = ggml_backend_buft_get_alignment(devices[g.id].buft);
