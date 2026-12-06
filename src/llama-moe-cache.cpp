@@ -1040,6 +1040,9 @@ struct llama_moe_cache::impl {
     // views used by copy_experts
     ggml_context_ptr ctx_views;
 
+    // largest single allocation per device, SIZE_MAX until probed
+    std::vector<size_t> alloc_limit;
+
     // the largest single allocation of the device that is less than limit_size
     // (Vulkan reports 1 GiB, drivers allow 2 or 4 GiB): This tries to find out the real supported allocation size
     static size_t probe_alloc_limit(ggml_backend_buffer_type_t buft, size_t limit_size) {
@@ -1054,27 +1057,32 @@ struct llama_moe_cache::impl {
 
         const size_t max_size  = ggml_backend_buft_get_max_size(buft);
         const size_t alignment = ggml_backend_buft_get_alignment(buft);
-        size_t ok = max_size;
-        // the sizes just under the following GiB boundaries are tried until an allocation fails or limit_size is reached
-        const size_t gib = (size_t) 1 << 30;
-        for (size_t next = (ok/gib + 1)*gib - alignment; next < limit_size; next += gib) {
-            if (next <= ok) {
+        // the sizes just under the GiB boundaries from 4 GiB down to max_size are tried until an allocation succeeds
+        // (e.g. with max_size = 1 GiB: 4, 3 and 2 GiB), sizes not below limit_size are skipped
+        const uint64_t gib = (uint64_t) 1 << 30;
+        for (uint64_t n_gib = 4; n_gib >= 1; --n_gib) {
+            const uint64_t size = n_gib*gib - alignment;
+            if (size > SIZE_MAX || size >= limit_size) {
                 continue;
             }
-            if (!probe(next)) {
+            if (size <= max_size) {
                 break;
             }
-            ok = next;
+            if (probe((size_t) size)) {
+                return (size_t) size;
+            }
         }
-        return ok;
+        return max_size;
     }
 
     // splits the groups whose biggest bank does not fit in one allocation of the device into groups of
-    // contiguous layers with proportionally split slots, each with its own LRU
+    // contiguous layers with slots proportional to the layers of each group, each with its own LRU
+    // the zero and sentinel slots of the extra groups are taken from the cached slots, so the budget is kept
     // cache_size is the MoE cache size in bytes, the probe does not try allocations beyond it
     // with no_alloc the probe is skipped (no device memory is allocated), the max size reported by the buffer type is used
-    static void split_groups(std::vector<group> & groups, const std::vector<device> & devices, int32_t n_expert_used, int32_t n_zero, bool no_alloc, size_t cache_size) {
-        std::vector<size_t> alloc_limit(devices.size(), SIZE_MAX);
+    // alloc_limit caches the largest single allocation per device, SIZE_MAX until probed
+    static void split_groups(std::vector<group> & groups, const std::vector<device> & devices, std::vector<size_t> & alloc_limit, int32_t n_expert_used, int32_t n_zero, bool no_alloc, size_t cache_size) {
+        alloc_limit.resize(devices.size(), SIZE_MAX);
         for (size_t ig = 0; ig < groups.size(); ++ig) {
             group & g = groups[ig];
             if (g.n_slots == 0) {
@@ -1085,6 +1093,8 @@ struct llama_moe_cache::impl {
                 continue;
             }
             if (alloc_limit[g.id] == SIZE_MAX) {
+                // TODO: replace probe_alloc_limit with ggml_backend_buft_get_max_alloc_size needs ggml interface change
+                //  see pullrequest https://github.com/ggml-org/llama.cpp/pull/31139
                 alloc_limit[g.id] = no_alloc ? max_bank_bytes : probe_alloc_limit(devices[g.id].buft, cache_size);
                 LLAMA_LOG_INFO("%s: %s: max probe allocation size %.2f MiB\n", __func__,
                 ggml_type_name(g.ref.back()->type), alloc_limit[g.id]/1024.0/1024.0);
@@ -1099,36 +1109,65 @@ struct llama_moe_cache::impl {
                 slots_max = (int32_t) std::min<size_t>(slots_max, ref_slots_max > (size_t) n_zero + 1 ? ref_slots_max - n_zero - 1 : 0);
             }
             // groups needed so that every bank fits into one allocation
-            const int32_t k = slots_max > 0 ? (g.n_slots + slots_max - 1)/slots_max : 1;
+            int32_t k = slots_max > 0 ? (g.n_slots + slots_max - 1)/slots_max : 1;
             if (k < 2) {
                 if (slots_max == 0) {
                     throw std::runtime_error(std::string(dev_name) + ": MoE cache: the max allocation is smaller than one expert slot");
                 }
                 continue;
             }
-            if (k > (int32_t) g.layers.size()) {
+            const int32_t n_layers = (int32_t) g.layers.size();
+            if (k > n_layers) {
                 throw std::runtime_error(std::string(dev_name) + ": MoE cache: the max allocation requires more groups than layers");
             }
-            if (k > g.n_slots/n_expert_used) {
+            // the layers are split into k contiguous ranges, the slots proportionally to the layers of each range,
+            // so every group caches the same fraction of its experts
+            // every extra group has its own zero and sentinel slots: take them from the cached slots to stay within the budget
+            auto layer_bounds = [&](int32_t i) { return (int32_t) ((int64_t) n_layers*i/k); };
+            auto slot_bounds  = [&](int32_t n_slots, int32_t l) { return (int32_t) ((int64_t) n_slots*l/n_layers); };
+            auto max_part_slots = [&](int32_t n_slots) {
+                int32_t res = 0;
+                for (int32_t i = 0; i < k; ++i) {
+                    res = std::max(res, slot_bounds(n_slots, layer_bounds(i + 1)) - slot_bounds(n_slots, layer_bounds(i)));
+                }
+                return res;
+            };
+            // with uneven layer ranges the biggest range may still not fit: use more groups (with k == n_layers every range is one layer and fits)
+            int32_t n_slots = g.n_slots - (k - 1)*(n_zero + 1);
+            while (k < n_layers && max_part_slots(n_slots) > slots_max) {
+                k++;
+                n_slots = g.n_slots - (k - 1)*(n_zero + 1);
+            }
+            if (n_slots < k*n_expert_used || slots_max < n_expert_used) {
                 throw std::runtime_error(std::string(dev_name) + ": MoE cache: the max allocation requires groups with less slots than the experts of one token");
+            }
+            std::vector<int32_t> part_slots(k);
+            for (int32_t i = 0; i < k; ++i) {
+                part_slots[i] = slot_bounds(n_slots, layer_bounds(i + 1)) - slot_bounds(n_slots, layer_bounds(i));
+            }
+            // with uneven layer ranges a part can get less slots than the experts of one token and would not be cached:
+            // move the missing slots from the biggest parts, they keep at least n_expert_used since the total is at least k*n_expert_used
+            for (int32_t i = 0; i < k; ++i) {
+                while (part_slots[i] < n_expert_used) {
+                    const auto it_max = std::max_element(part_slots.begin(), part_slots.end());
+                    GGML_ASSERT(*it_max > n_expert_used);
+                    (*it_max)--;
+                    part_slots[i]++;
+                }
             }
             LLAMA_LOG_INFO("%s: %s: splitting %zu layers into %d groups, max bank below %.2f MiB\n", __func__,
                 ggml_type_name(g.ref.back()->type), g.layers.size(), k, max_bank_bytes/1024.0/1024.0);
-            const int32_t n_layers = (int32_t) g.layers.size();
-            const int32_t n_slots  = g.n_slots;
             std::vector<group> parts;
             for (int32_t i = 0; i < k; ++i) {
                 group & p = parts.emplace_back();
                 p.id  = g.id;
                 p.ref = g.ref;
                 p.scale_rows = g.scale_rows;
-                p.n_scalar = g.n_scalar;
-                const int32_t l0 = (int32_t) ((int64_t) n_layers*i/k);
-                const int32_t l1 = (int32_t) ((int64_t) n_layers*(i + 1)/k);
-                const int32_t s0 = (int32_t) ((int64_t) n_slots*i/k);
-                const int32_t s1 = (int32_t) ((int64_t) n_slots*(i + 1)/k);
+                const int32_t l0 = layer_bounds(i);
+                const int32_t l1 = layer_bounds(i + 1);
+                p.n_scalar = g.n_scalar*(l1 - l0)/n_layers;
                 p.layers.assign(g.layers.begin() + l0, g.layers.begin() + l1);
-                p.n_slots = s1 - s0;
+                p.n_slots = part_slots[i];
                 p.host_bytes = g.host_bytes*(l1 - l0)/n_layers;
             }
             g = std::move(parts[0]);
@@ -1257,13 +1296,6 @@ struct llama_moe_cache::impl {
 
         // within a device the budget is split by the size of the experts, so each group caches the same fraction of its experts
         cpu_share_q = (uint32_t) std::lround(cpu_share*65536.0f);
-        if (const char * path = getenv("LLAMA_MOE_CACHE_TRACE"); path != nullptr && *path != '\0') {
-            trace = fopen(path, "wb");
-            if (trace == nullptr) {
-                throw std::runtime_error(std::string("failed to open the MoE cache trace ") + path);
-            }
-            write_trace_header(split_sum);
-        }
         // small ubatches look up and fill the cache within the graph (see build_lookup), but not with a CPU share (the CPU needs the misses)
         // or Hadamard-folded experts, and the trace needs the selected experts on the host
         // LLAMA_MOE_CACHE_IN_GRAPH=0 keeps the lookup of the host for all ubatches
@@ -1283,8 +1315,16 @@ struct llama_moe_cache::impl {
         }
 
         // banks bigger than a single allocation of the device can not be allocated (4 GiB on RADV)
-        split_groups(groups, devices, n_expert_used, n_zero, no_alloc, size);
+        split_groups(groups, devices, alloc_limit, n_expert_used, n_zero, no_alloc, size);
 
+        // the trace records the groups after the split
+        if (const char * path = getenv("LLAMA_MOE_CACHE_TRACE"); path != nullptr && *path != '\0') {
+            trace = fopen(path, "wb");
+            if (trace == nullptr) {
+                throw std::runtime_error(std::string("failed to open the MoE cache trace ") + path);
+            }
+            write_trace_header(split_sum);
+        }
         for (group & g : groups) {
             const int32_t n_expert  = g.ref[0]->ne[2];
             if (g.n_slots < n_expert_used) {
