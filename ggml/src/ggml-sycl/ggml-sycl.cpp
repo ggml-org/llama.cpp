@@ -5727,7 +5727,7 @@ __dpct_inline__ static void k_zero_dst_rows(
     }
 }
 
-// layout checks for the fused MMVQ path; the type check is ggml_sycl_mul_mat_vec_q_id_supports_type
+// layout checks for the fused MMVQ path; the type check is ggml_sycl_mul_mat_id_should_use_mmvq
 static bool ggml_sycl_mul_mat_id_mmvq_eligible(
     const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, const ggml_tensor * dst) {
     const int64_t ne10 = src1->ne[0];
@@ -5735,14 +5735,15 @@ static bool ggml_sycl_mul_mat_id_mmvq_eligible(
     const int64_t ne12 = src1->ne[2];
 
     if (ne12 < 1 || ne12 > MMVQ_MAX_BATCH_SIZE) return false;
-    if (src1->ne[3] != 1) return false;
+    if (src0->ne[3] != 1 || src1->ne[3] != 1 || dst->ne[3] != 1) return false;
     if (src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) return false;
     if (ne10 != src0->ne[0] || ne10 % QK8_1 != 0) return false;
-    if (!ggml_is_contiguous(src1)) return false;
+    if (!ggml_is_contiguous(src0) || !ggml_is_contiguous(src1)) return false;
+    if (dst->nb[0] != sizeof(float) || dst->nb[1] % sizeof(float) != 0 || dst->nb[2] % sizeof(float) != 0) return false;
 
     const int64_t n_ids_per_group = ids->ne[0];
-    if (ids->type != GGML_TYPE_I32 || ids->nb[0] != sizeof(int32_t)) return false;
-    if (ids->ne[1] != ne12) return false;
+    if (ids->type != GGML_TYPE_I32 || ids->nb[0] != sizeof(int32_t) || ids->nb[1] % sizeof(int32_t) != 0) return false;
+    if (ids->ne[1] != ne12 || ids->ne[2] != 1 || ids->ne[3] != 1) return false;
     if (ne11 != 1 && ne11 != n_ids_per_group) return false;
 
     return true;
@@ -5751,11 +5752,15 @@ static bool ggml_sycl_mul_mat_id_mmvq_eligible(
 // returns true when ggml_sycl_mul_mat_id takes the fused MMVQ path
 static bool ggml_sycl_mul_mat_id_should_use_mmvq(const ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
-    return ggml_sycl_mul_mat_id_mmvq_eligible(src0, dst->src[1], dst->src[2], dst) &&
-           ggml_sycl_mul_mat_vec_q_id_supports_type(src0->type);
+    if (!ggml_sycl_mul_mat_id_mmvq_eligible(src0, dst->src[1], dst->src[2], dst)) {
+        return false;
+    }
+    const bool reordered = src0->extra && ((const ggml_tensor_extra_gpu *) src0->extra)->optimized_feature.reorder;
+    return reordered ? ggml_sycl_mul_mat_vec_q_id_reorder_supports_type(src0->type) :
+                       ggml_sycl_mul_mat_vec_q_id_supports_type(src0->type);
 }
 
-// Fused MoE TG fast path. Returns false to fall back to the per-expert loop below.
+// Fused MoE decode / speculative verify (ne12 <= MMVQ_MAX_BATCH_SIZE) fast path. Returns false to fall back to the per-expert loop below.
 static bool ggml_sycl_mul_mat_id_mmvq_fused(
     ggml_backend_sycl_context & ctx, const ggml_tensor * src0,
     const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst)
@@ -5780,8 +5785,8 @@ static bool ggml_sycl_mul_mat_id_mmvq_fused(
     const bool use_reorder = src0_extra && src0_extra->optimized_feature.reorder;
 
 #ifdef GGML_SYCL_DMMV_HAS_ESIMD
-    // reads the f32 activation itself, so the q8_1 quantize below is skipped
-    if (use_reorder && g_ggml_sycl_enable_esimd && src0->type == GGML_TYPE_Q3_K &&
+    // reads the f32 activation itself, so the q8_1 quantize below is skipped (single-token only)
+    if (n_tokens == 1 && use_reorder && g_ggml_sycl_enable_esimd && src0->type == GGML_TYPE_Q3_K &&
         ggml_sycl_mul_mat_vec_q_id_reorder_esimd(src0->type, src0->data, (const float *) src1->data,
             (const int32_t *) ids->data, (float *) dst->data, (int) ne10, nrows, n_experts_used,
             /*expert_weight_stride=*/ src0->nb[2], /*dst_row_stride=*/ dst->nb[1],
@@ -7218,9 +7223,8 @@ static bool ggml_sycl_mul_mat_id_needs_sync(ggml_backend_sycl_context * ctx, con
         return true;
     }
     const bool reordered = src0->extra && ((const ggml_tensor_extra_gpu *) src0->extra)->optimized_feature.reorder;
-    if (ggml_sycl_mul_mat_id_mmvq_eligible(src0, src1, ids, dst)) {
-        return reordered ? !ggml_sycl_mul_mat_vec_q_id_reorder_supports_type(src0->type) :
-                           !ggml_sycl_mul_mat_vec_q_id_supports_type(src0->type);
+    if (ggml_sycl_mul_mat_id_should_use_mmvq(dst)) {
+        return false;
     }
     return !ggml_sycl_mul_mat_id_device_sched_eligible(dst) ||
            !ggml_sycl_grouped_dequant_gemm_device_supported(src0->type, reordered, ggml_sycl_src1_prec(dst),
