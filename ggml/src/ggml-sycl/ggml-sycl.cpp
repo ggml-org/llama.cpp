@@ -7421,16 +7421,9 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
         }
 
         // one fused launch over all routed rows (already sorted by expert) instead of a host loop of n_as small matmuls
-        static const bool fused_batch = [] {
-            const char * e = getenv("GGML_SYCL_MMID_FUSED_BATCH");
-            return e == nullptr || atoi(e) != 0;
-        }();
         // the fused GEMV re-reads an expert's weights for every row: it wins at ~10 rows per expert (512-token batches
         // of a 512-expert, top-10 model) and loses at ~40 (2048 tokens), where the per-expert matmul is better
-        static const int64_t fused_max_rows_per_expert = [] {
-            const char * e = getenv("GGML_SYCL_MMID_FUSED_MAX_ROWS");
-            return (int64_t) (e ? atoi(e) : 16);
-        }();
+        constexpr int64_t fused_max_rows_per_expert = 16;
         // owner's fused GEMV only runs if upstream's grouped GEMM did not take the batch
         const ggml_tensor_extra_gpu * src0_extra_fb = static_cast<const ggml_tensor_extra_gpu *>(src0->extra);
         const bool src0_reordered = src0_extra_fb && src0_extra_fb->optimized_feature.reorder;
@@ -7439,11 +7432,7 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
             const char * e = getenv("GGML_SYCL_MOE_TILES");
             return e == nullptr || atoi(e) != 0;
         }();
-        static const int moe_r = [] {
-            const char * e = getenv("GGML_SYCL_MOE_R");
-            const int    r = e ? atoi(e) : 16;
-            return (r == 4 || r == 8) ? r : 16;
-        }();
+        constexpr int moe_r = 16;
         // tiny batches (e.g. MTP verification, 8 tokens: <0.2 rows per expert) are faster on the fused GEMV
         static const int64_t moe_min_rows_pct = [] {
             const char * e = getenv("GGML_SYCL_MOE_TILES_MIN_PCT");  // routed rows per 100 experts
@@ -7485,7 +7474,7 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
                 /*y_row_stride=*/ bytes_per_qrow, /*dst_row_stride=*/ nb1, stream);
             }
         }
-        if (!grouped && !done_fused && fused_batch && !src0_reordered && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+        if (!grouped && !done_fused && !src0_reordered && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
             ne10 == ne00 && ne10 % QK8_1 == 0 && nb1 == (int64_t) sizeof(float)*ne0 && n_routed_rows <= 65535 &&
             n_routed_rows <= fused_max_rows_per_expert * n_as) {
             const int    src1_padded_cols = GGML_PAD((int) ne10, MATRIX_ROW_PADDING);
