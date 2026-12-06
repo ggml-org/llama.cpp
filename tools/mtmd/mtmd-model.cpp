@@ -1529,6 +1529,12 @@ struct mtmd_model_loader {
         if (!fin) {
             throw std::runtime_error(mtmd_format("%s: failed to open %s\n", __func__, fname.c_str()));
         }
+        fin.seekg(0, std::ios::end);
+        const std::streamoff file_size_signed = fin.tellg();
+        if (!fin || file_size_signed < 0 || static_cast<uintmax_t>(file_size_signed) > SIZE_MAX) {
+            throw std::runtime_error(mtmd_format("%s: failed to get file size for %s\n", __func__, fname.c_str()));
+        }
+        const size_t file_size = static_cast<size_t>(file_size_signed);
 
         // TODO @ngxson : support both audio and video in the future
         const char * prefix = model.modality == MTMD_MODALITY_AUDIO ? "a"
@@ -1536,9 +1542,14 @@ struct mtmd_model_loader {
                              : "v";
 
         // get offsets
+        const size_t data_offset = gguf_get_data_offset(ctx_gguf.get());
         for (int64_t i = 0; i < gguf_get_n_tensors(ctx_gguf.get()); ++i) {
-            const char * name = gguf_get_tensor_name(ctx_gguf.get(), i);
-            tensor_offset[name] = gguf_get_data_offset(ctx_gguf.get()) + gguf_get_tensor_offset(ctx_gguf.get(), i);
+            const char * name   = gguf_get_tensor_name(ctx_gguf.get(), i);
+            const size_t offset = gguf_get_tensor_offset(ctx_gguf.get(), i);
+            if (data_offset > SIZE_MAX - offset) {
+                throw std::runtime_error(mtmd_format("%s: tensor %s offset overflows\n", __func__, name));
+            }
+            tensor_offset[name] = data_offset + offset;
         }
 
         // create data context
@@ -1647,8 +1658,14 @@ struct mtmd_model_loader {
 
             const size_t n_elems = n_bytes / sizeof(float);
             result.resize(n_elems);
+            if (it->second > SIZE_MAX - n_bytes || it->second + n_bytes > file_size) {
+                throw std::runtime_error(mtmd_format("%s: tensor %s data is not within the file bounds\n", __func__, name.c_str()));
+            }
             fin.seekg(it->second, std::ios::beg);
             fin.read(reinterpret_cast<char*>(result.data()), n_bytes);
+            if (!fin || static_cast<size_t>(fin.gcount()) != n_bytes) {
+                throw std::runtime_error(mtmd_format("%s: failed to read tensor %s\n", __func__, name.c_str()));
+            }
             return result;
         };
 
@@ -4492,12 +4509,15 @@ struct mtmd_model_loader {
                     GGML_ASSERT(cur && "tensor not found in ctx_data");
                     auto it_off = tensor_offset.find(t->name);
                     GGML_ASSERT(it_off != tensor_offset.end() && "no offset for tensor");
-                    const size_t offset = it_off->second;
+                    const size_t offset    = it_off->second;
+                    const size_t num_bytes = ggml_nbytes(cur);
+                    if (offset > SIZE_MAX - num_bytes || offset + num_bytes > file_size) {
+                        throw std::runtime_error(mtmd_format("%s: tensor %s data is not within the file bounds\n", __func__, t->name));
+                    }
                     fin.seekg(offset, std::ios::beg);
                     if (!fin) {
                         throw std::runtime_error(mtmd_format("%s: failed to seek for tensor %s\n", __func__, t->name));
                     }
-                    size_t num_bytes = ggml_nbytes(cur);
                     if (ggml_backend_buft_is_host(buft)) {
                         // for the CPU and Metal backend, we can read directly into the tensor
                         fin.read(reinterpret_cast<char *>(cur->data), num_bytes);
@@ -4505,6 +4525,11 @@ struct mtmd_model_loader {
                         // read into a temporary buffer first, then copy to device memory
                         read_buf.resize(num_bytes);
                         fin.read(reinterpret_cast<char *>(read_buf.data()), num_bytes);
+                    }
+                    if (!fin || static_cast<size_t>(fin.gcount()) != num_bytes) {
+                        throw std::runtime_error(mtmd_format("%s: failed to read tensor %s\n", __func__, t->name));
+                    }
+                    if (!ggml_backend_buft_is_host(buft)) {
                         ggml_backend_tensor_set(cur, read_buf.data(), 0, num_bytes);
                     }
                     data_loaded += num_bytes;
