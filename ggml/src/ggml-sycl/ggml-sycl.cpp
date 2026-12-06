@@ -8588,11 +8588,6 @@ static void ggml_sycl_find_qsa_pools(const ggml_cgraph * cgraph, std::unordered_
 // ---------------------------------------------------------------------------------------------------------------
 // QSA indexer key memo (see patch_qsa_memo.py): keeps rope(rms_norm(mean of r cache rows) * w) per block per layer
 
-static int ggml_sycl_qsa_memo_env(const char * name, int def) {
-    const char * e = getenv(name);
-    return e ? atoi(e) : def;
-}
-
 struct sycl_qsa_memo {
     int          device  = -1;
     const char * lo      = nullptr;  // the indexer key cache tensor (root of the views)
@@ -8759,10 +8754,6 @@ static bool ggml_sycl_match_qsa_memo(ggml_tensor * rope, sycl_qsa_memo_match & m
 
 static void ggml_sycl_find_qsa_memos(ggml_cgraph * cgraph, std::unordered_set<const ggml_tensor *> & skip,
                                      std::unordered_map<const ggml_tensor *, sycl_qsa_memo_match> & memos) {
-    static const bool enabled = ggml_sycl_qsa_memo_env("GGML_SYCL_QSA_MEMO", 1) != 0;
-    if (!enabled) {
-        return;
-    }
     struct cand {
         sycl_qsa_memo_match              mm;
         std::vector<const ggml_tensor *> inner;
