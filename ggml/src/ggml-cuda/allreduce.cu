@@ -977,3 +977,218 @@ bool ggml_cuda_ar_allreduce(ggml_cuda_ar_pipeline *, ggml_backend_t *, ggml_tens
 }
 
 #endif // !defined(GGML_USE_MUSA)
+
+// ---------------------------------------------------------------------------
+// One-shot AllReduce over peer-to-peer access, used by the NCCL communicator for small F32 tensors when NVLink connects every pair of GPUs.
+// ---------------------------------------------------------------------------
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+
+static constexpr int    GGML_CUDA_AR_ONESHOT_MAX_RANKS  = 8;
+static constexpr int    GGML_CUDA_AR_ONESHOT_MAX_BLOCKS = 64;
+static constexpr int    GGML_CUDA_AR_ONESHOT_THREADS    = 256;
+// Each GPU sends n_ranks - 1 copies of the tensor. On V100s with single and double NVLink, NCCL was faster above about 512 KiB in total, so larger tensors use NCCL.
+static constexpr size_t GGML_CUDA_AR_ONESHOT_MAX_SEND_BYTES = 512 * 1024;
+
+// Each value travels with the number of its call in one 8-byte store, like the LL protocol of NCCL, so a reader needs no memory fence and no separate flag.
+// The receive buffer of a rank has two halves for alternate calls. A rank is at most one call ahead of another, so a half is never written while a slower rank reads it.
+
+struct ggml_cuda_ar_oneshot_args {
+    unsigned long long * recv[GGML_CUDA_AR_ONESHOT_MAX_RANKS]; // the half of this call in the receive buffer of each rank
+};
+
+struct ggml_cuda_ar_oneshot {
+    int      n_devices = 0;
+    int      devices[GGML_CUDA_AR_ONESHOT_MAX_RANKS] = {};
+    size_t   max_ne    = 0;
+    unsigned long long * recv[GGML_CUDA_AR_ONESHOT_MAX_RANKS] = {}; // value bits in the low half, tag in the high half
+    uint64_t n_calls   = 0;
+};
+
+// ne_send > ne refreshes the tags of the slots that small calls do not write: after 2^32 uses of its half, such a slot would hold the expected tag before the new value arrives.
+static __global__ void ggml_cuda_ar_oneshot_kernel(
+        float * __restrict__ data, const int ne, const int ne_send, const int max_ne, const int n_ranks, const int rank,
+        const uint32_t tag, const ggml_cuda_ar_oneshot_args args) {
+    const int i_start = blockIdx.x * blockDim.x + threadIdx.x;
+    const int stride  = gridDim.x * blockDim.x;
+
+    // send the values of this rank to its slot on every other rank
+    for (int i = i_start; i < ne_send; i += stride) {
+        const unsigned long long packed = ((unsigned long long) tag << 32) | (i < ne ? __float_as_uint(data[i]) : 0u);
+#pragma unroll
+        for (int k = 0; k < GGML_CUDA_AR_ONESHOT_MAX_RANKS; ++k) {
+            if (k < n_ranks && k != rank) {
+                *((volatile unsigned long long *) (args.recv[k] + (size_t) rank * max_ne + i)) = packed;
+            }
+        }
+    }
+
+    // add the values of all ranks in rank order, so every rank gets the same result
+    const unsigned long long * recv_mine = args.recv[rank];
+    for (int i = i_start; i < ne; i += stride) {
+        float sum = 0.0f;
+#pragma unroll
+        for (int k = 0; k < GGML_CUDA_AR_ONESHOT_MAX_RANKS; ++k) {
+            if (k >= n_ranks) {
+                break;
+            }
+            if (k == rank) {
+                sum += data[i];
+                continue;
+            }
+            const volatile unsigned long long * p = (const volatile unsigned long long *) (recv_mine + (size_t) k * max_ne + i);
+            unsigned long long packed;
+            do {
+                packed = *p;
+            } while ((uint32_t) (packed >> 32) != tag);
+            sum += __uint_as_float((uint32_t) packed);
+        }
+        data[i] = sum;
+    }
+}
+
+void ggml_cuda_ar_oneshot_free(ggml_cuda_ar_oneshot * ar) {
+    if (ar == nullptr) {
+        return;
+    }
+
+    // a peer can still write into the receive buffers until every device is done
+    for (int r = 0; r < ar->n_devices; ++r) {
+        ggml_cuda_set_device(ar->devices[r]);
+        CUDA_CHECK(cudaDeviceSynchronize());
+    }
+    for (int r = 0; r < ar->n_devices; ++r) {
+        if (ar->recv[r] != nullptr) {
+            ggml_cuda_set_device(ar->devices[r]);
+            CUDA_CHECK(cudaFree(ar->recv[r]));
+        }
+    }
+    delete ar;
+}
+
+ggml_cuda_ar_oneshot * ggml_cuda_ar_oneshot_init(const int * devices, size_t n_devices) {
+    if (n_devices < 2) {
+        return nullptr;
+    }
+    if (n_devices > GGML_CUDA_AR_ONESHOT_MAX_RANKS) {
+        GGML_LOG_INFO("%s: more than %d GPUs, small AllReduces stay on NCCL\n", __func__, GGML_CUDA_AR_ONESHOT_MAX_RANKS);
+        return nullptr;
+    }
+
+    // With GGML_CUDA_P2P set, ggml_cuda_init enables peer access between all devices that support it.
+    // Only NVLink was measured: over PCIe, NCCL can choose other transports, and peer stores can be slower or fail.
+    const ggml_cuda_device_info & info = ggml_cuda_info();
+    for (size_t i = 0; i < n_devices; ++i) {
+        for (size_t j = 0; j < n_devices; ++j) {
+            if (i == j) {
+                continue;
+            }
+            int can_access = 0;
+            if (cudaDeviceCanAccessPeer(&can_access, devices[i], devices[j]) != cudaSuccess || !can_access) {
+                (void) cudaGetLastError();
+                GGML_LOG_INFO("%s: device %d cannot access device %d, small AllReduces stay on NCCL\n", __func__, devices[i], devices[j]);
+                return nullptr;
+            }
+            if (!info.nvlink[devices[i]][devices[j]]) {
+                GGML_LOG_INFO("%s: devices %d and %d are not connected by NVLink, small AllReduces stay on NCCL\n", __func__, devices[i], devices[j]);
+                return nullptr;
+            }
+        }
+    }
+
+    auto * ar = new ggml_cuda_ar_oneshot;
+    ar->n_devices = (int) n_devices;
+    ar->max_ne    = GGML_CUDA_AR_ONESHOT_MAX_SEND_BYTES / (n_devices - 1) / sizeof(float);
+    for (size_t i = 0; i < n_devices; ++i) {
+        ar->devices[i] = devices[i];
+    }
+
+    const size_t recv_size = 2 * n_devices * ar->max_ne * sizeof(unsigned long long);
+    for (size_t i = 0; i < n_devices; ++i) {
+        ggml_cuda_set_device(devices[i]);
+        cudaError_t err = cudaMalloc((void **) &ar->recv[i], recv_size);
+        if (err != cudaSuccess) {
+            ar->recv[i] = nullptr;
+        } else {
+            err = cudaMemset(ar->recv[i], 0, recv_size); // tag 0 first occurs after 2^32 uses of a half, long after the first call has overwritten these zeros
+        }
+        if (err != cudaSuccess) {
+            (void) cudaGetLastError();
+            GGML_LOG_WARN("%s: cannot allocate the receive buffer on device %d (%s), no P2P AllReduce\n", __func__, devices[i], cudaGetErrorString(err));
+            ggml_cuda_ar_oneshot_free(ar);
+            return nullptr;
+        }
+
+        // load the kernel now: lazy loading during a call could wait for a device that waits for this one
+        cudaFuncAttributes attr;
+        CUDA_CHECK(cudaFuncGetAttributes(&attr, ggml_cuda_ar_oneshot_kernel));
+    }
+
+    for (size_t i = 0; i < n_devices; ++i) {
+        ggml_cuda_set_device(devices[i]);
+        CUDA_CHECK(cudaDeviceSynchronize());
+    }
+
+    GGML_LOG_INFO("%s: P2P AllReduce over NVLink for tensors up to %zu KiB on %zu GPUs\n", __func__, ar->max_ne * sizeof(float) / 1024, n_devices);
+    return ar;
+}
+
+bool ggml_cuda_ar_oneshot_allreduce(ggml_cuda_ar_oneshot * ar, ggml_backend_t * backends, ggml_tensor ** tensors) {
+    const int64_t ne = ggml_nelements(tensors[0]);
+    if (tensors[0]->type != GGML_TYPE_F32 || ne > (int64_t) ar->max_ne) {
+        return false;
+    }
+
+    // the two halves alternate, and the tag of each half grows by one per use (it wraps to 0 after 2^32 uses)
+    const int      half = (int) (ar->n_calls & 1);
+    const uint32_t tag  = (uint32_t) (ar->n_calls >> 1) + 1;
+    ar->n_calls++;
+
+    const int n = ar->n_devices;
+    ggml_cuda_ar_oneshot_args args = {};
+    for (int r = 0; r < n; ++r) {
+        args.recv[r] = ar->recv[r] + (size_t) half * n * ar->max_ne;
+    }
+
+    const int ne_send  = (tag & 0x3FFFFFFFu) == 1 ? (int) ar->max_ne : (int) ne; // every 2^30 uses of a half, see the kernel
+    const int n_blocks = std::max(1, std::min(GGML_CUDA_AR_ONESHOT_MAX_BLOCKS, ((int) ne + GGML_CUDA_AR_ONESHOT_THREADS - 1) / GGML_CUDA_AR_ONESHOT_THREADS));
+
+    for (int r = 0; r < n; ++r) {
+        ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backends[r]->context;
+        GGML_ASSERT(cuda_ctx->device == ar->devices[r]);
+        ggml_cuda_set_device(cuda_ctx->device);
+        cudaStream_t stream = cuda_ctx->stream();
+
+        // a tensor that the meta backend did not compute holds no part of the sum
+        if ((tensors[r]->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+            CUDA_CHECK(cudaMemsetAsync(tensors[r]->data, 0, ne * sizeof(float), stream));
+        }
+
+        ggml_cuda_ar_oneshot_kernel<<<n_blocks, GGML_CUDA_AR_ONESHOT_THREADS, 0, stream>>>(
+            (float *) tensors[r]->data, (int) ne, ne_send, (int) ar->max_ne, n, r, tag, args);
+        CUDA_CHECK(cudaGetLastError());
+    }
+
+    return true;
+}
+
+#else
+
+ggml_cuda_ar_oneshot * ggml_cuda_ar_oneshot_init(const int * devices, size_t n_devices) {
+    GGML_UNUSED(devices);
+    GGML_UNUSED(n_devices);
+    return nullptr;
+}
+
+void ggml_cuda_ar_oneshot_free(ggml_cuda_ar_oneshot * ar) {
+    GGML_UNUSED(ar);
+}
+
+bool ggml_cuda_ar_oneshot_allreduce(ggml_cuda_ar_oneshot * ar, ggml_backend_t * backends, ggml_tensor ** tensors) {
+    GGML_UNUSED(ar);
+    GGML_UNUSED(backends);
+    GGML_UNUSED(tensors);
+    return false;
+}
+
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)

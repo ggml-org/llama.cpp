@@ -111,6 +111,8 @@ GGML_CUDA_P2P=1 llama-cli -m model.gguf -sm tensor
 
 P2P requires driver support (usually restricted to workstation/datacenter GPUs) and **may cause crashes or corrupted outputs on some motherboards or BIOS configurations** (e.g. when IOMMU is enabled). If you see instability after enabling it, unset the variable.
 
+With `-sm tensor` and NCCL, `GGML_CUDA_P2P` also makes the AllReduce of small tensors (for example in token generation and small batches) use direct stores into the memory of the other GPUs instead of NCCL. This needs 2 to 8 NVIDIA GPUs in one process with NVLink between every pair. Otherwise NCCL reduces all tensors, and the log says why.
+
 ---
 
 ## Troubleshooting
