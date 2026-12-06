@@ -53,24 +53,15 @@ constexpr int HTTP_POLLING_SECONDS = 1;
 // flight: it queues the step of every slot that has none, then collects the oldest. The three cards then work on
 // different slots' steps at once instead of passing one shared batch card by card. Needs GGML_SYCL_WORKER=1,
 // GGML_SCHED_ORDERED=1 and GGML_SYCL_SYNC_OWN=1. Any slot reading a prompt (or of another kind) sends the server back to
-// the shared batch for that iteration, after collecting what is in flight. LLAMA_SRV_STAGGER_MIN = generating slots
-// needed (default 2); LLAMA_SRV_STAGGER_DRAFT_DIRECT=0 keeps the draft context on the worker queues (default: direct).
+// the shared batch for that iteration, after collecting what is in flight.
 static bool srv_stagger_on() {
     static const bool on = [] { const char * e = getenv("LLAMA_SRV_STAGGER"); return e != nullptr && atoi(e) != 0; }();
     return on;
 }
-static int srv_stagger_min() {
-    static const int v = [] { const char * e = getenv("LLAMA_SRV_STAGGER_MIN"); return e ? std::max(1, atoi(e)) : 2; }();
-    return v;
-}
-// LLAMA_SRV_STAGGER_POLICY (r3): 1 (default) = stagger only while every generating slot's last draft came from an
+// Stagger only while every generating slot's last draft came from an
 // n-gram drafter (long verify steps, no MTP drafting: B70-R20 two editing 434.7 -> 522.3 t/s), else the shared batch
-// (MTP-drafted steps lose when staggered: code 118.9 -> 97.9); 0 = stagger every generating slot (r2 behaviour).
+// (MTP-drafted steps lose when staggered: code 118.9 -> 97.9).
 // LLAMA_SRV_STAGGER_ROWS = largest step a lane > 0 decodes (sizes its h_nextn rows; default max(512, n-gram n_max + 1))
-static int srv_stagger_policy() {
-    static const int v = [] { const char * e = getenv("LLAMA_SRV_STAGGER_POLICY"); return e ? atoi(e) : 1; }();
-    return v;
-}
 static int srv_stagger_rows() {
     static const int v = [] { const char * e = getenv("LLAMA_SRV_STAGGER_ROWS"); return e ? atoi(e) : 0; }();
     return v;
@@ -87,16 +78,10 @@ static int srv_stagger_depth();
 // (255 ms per save staggered against 14 ms shared). With the switch:
 //   (1) steps in flight default to one per generating slot (LLAMA_SRV_STAGGER_DEPTH still overrides);
 //   (2) while any generating slot's last step needed a host checkpoint, the iteration runs on the shared batch;
-//   (3) LLAMA_SRV_STAGGER2_MAX_GEN=N (default 0 = no limit): more than N generating slots -> shared batch (the
-//       "stagger at <= 2, share at 3" policy).
 // Unset: every branch below is skipped and the depth default stays 2.
 static bool srv_stagger2() {
     static const bool on = [] { const char * e = getenv("LLAMA_SRV_STAGGER2"); return e != nullptr && atoi(e) != 0; }();
     return on;
-}
-static int srv_stagger2_max_gen() {
-    static const int v = [] { const char * e = getenv("LLAMA_SRV_STAGGER2_MAX_GEN"); return e ? std::max(0, atoi(e)) : 0; }();
-    return v;
 }
 
 static int srv_stagger_depth() {
@@ -113,11 +98,6 @@ static bool srv_spec_type_is_ngram(common_speculative_type t) {
            t == COMMON_SPECULATIVE_TYPE_NGRAM_CACHE;
 }
 
-static bool srv_stagger_draft_direct() {
-    static const bool on = [] { const char * e = getenv("LLAMA_SRV_STAGGER_DRAFT_DIRECT"); return e == nullptr || atoi(e) != 0; }();
-    return on;
-}
-
 // LLAMA_SRV_STAGGER_MTP=1 (stagger-chain, 21 Nov 2026; off by default; needs LLAMA_SRV_STAGGER=1, the adaptive policy
 // and LLAMA_MTP_CHAIN=1): a slot whose next draft is an MTP draft that runs as ONE chained decode is staggered too. Its
 // step is the catch-up of its last verify (queued at its collect) + the chained draft on card 3 with one read-back (the
@@ -125,7 +105,7 @@ static bool srv_stagger_draft_direct() {
 // once. Without the chain each of the 4-5 draft decodes waited behind the other lane's work on card 3 (R20: 38 of
 // 46 ms per step). LLAMA_SRV_STAGGER_MTP_MIN = generating slots needed when any of them MTP-drafts (default 3: two
 // conversations are marginal by the arithmetic, three are the target); LLAMA_SRV_STAGGER_MTP_MIXED=1 also staggers
-// MTP slots next to n-gram slots (default 0: shared batch, as r3); LLAMA_SRV_STAGGER_MTP_EARLY = largest share of a
+// MTP slots next to n-gram slots (default 0: shared batch, as r3); the largest share of a
 // slot's recent chains that ended early (no embedding row / tie / failed decode) for it to stay staggered (default
 // 0.25, a per-slot moving average; while held back it decays, so the slot is tried again)
 static bool srv_stagger_mtp() {
@@ -157,10 +137,6 @@ static int srv_stagger_mtp_min() {
 static bool srv_stagger_mtp_mixed() {
     static const bool on = [] { const char * e = getenv("LLAMA_SRV_STAGGER_MTP_MIXED"); return e != nullptr && atoi(e) != 0; }();
     return on;
-}
-static double srv_stagger_mtp_early() {
-    static const double v = [] { const char * e = getenv("LLAMA_SRV_STAGGER_MTP_EARLY"); return e ? atof(e) : 0.25; }();
-    return v;
 }
 
 // LLAMA_SRV_SPEC_TAPE: 0 (unset) = checkpoint restore + replay as before, 1 = tape rebuild; LLAMA_SRV_SPEC_TAPE_ROWS = tape rows (default 256)
@@ -2044,22 +2020,18 @@ private:
                         slot.stg_batch.init(ctx_tgt, std::max(n_batch, params_base.n_parallel), n_embd);
                         slot.stg_on_release = [this](server_slot & sl) { stg_collect(sl); };
                     }
-                    if (ctx_dft && srv_stagger_draft_direct()) {
+                    if (ctx_dft) {
                         llama_set_backend_direct(ctx_dft, true);
                     }
                     stg_ok = true;
-                    SRV_INF("LLAMA_SRV_STAGGER: on, %d lanes, at least %d generating slots, policy %s, draft context %s\n",
-                            params_base.n_parallel, srv_stagger_min(),
-                            srv_stagger_policy() == 1 ? "n-gram steps only" : "every step",
-                            ctx_dft ? (srv_stagger_draft_direct() ? "direct (calling thread)" : "on the worker queues") : "none");
-                    // stagger-chain: MTP slots with a chained draft join the staggering (adaptive policy only; policy 0
-                    // staggers every step anyway)
+                    SRV_INF("LLAMA_SRV_STAGGER: on, %d lanes, at least 2 generating slots, policy n-gram steps only, draft context %s\n",
+                            params_base.n_parallel,
+                            ctx_dft ? "direct (calling thread)" : "none");
+                    // stagger-chain: MTP slots with a chained draft join the staggering (adaptive policy only)
                     if (srv_stagger_mtp()) {
                         const char * ec = getenv("LLAMA_MTP_CHAIN");
                         const char * why_mtp = nullptr;
-                        if (srv_stagger_policy() != 1) {
-                            why_mtp = "LLAMA_SRV_STAGGER_POLICY is not 1 (every step is staggered already)";
-                        } else if (ctx_dft == nullptr) {
+                        if (ctx_dft == nullptr) {
                             why_mtp = "no draft context";
                         } else if (ec == nullptr || atoi(ec) == 0) {
                             why_mtp = "needs LLAMA_MTP_CHAIN=1";
@@ -2070,7 +2042,7 @@ private:
                             stg_mtp_ok = true;
                             SRV_INF("LLAMA_SRV_STAGGER_MTP: on, MTP slots with a chained draft are staggered from %d generating slots, "
                                     "next to n-gram slots: %s, held back above %.2f early chain ends\n",
-                                    srv_stagger_mtp_min(), srv_stagger_mtp_mixed() ? "yes" : "no", srv_stagger_mtp_early());
+                                    srv_stagger_mtp_min(), srv_stagger_mtp_mixed() ? "yes" : "no", 0.25);
                             if (srv_stagger_mtp_temp()) {
                                 SRV_INF("%s", "LLAMA_SRV_STAGGER_MTP_TEMP: on, MTP slots with temperature > 0 and greedy drafting are staggered too\n");
                             }
@@ -2087,10 +2059,8 @@ private:
                         }
                     }
                     if (srv_stagger2()) {
-                        SRV_INF("LLAMA_SRV_STAGGER2: on, steps in flight %s, host-checkpoint steps on the shared batch, "
-                                "max generating slots staggered %s\n",
-                                srv_stagger_depth() == 0 ? "one per generating slot" : std::to_string(srv_stagger_depth()).c_str(),
-                                srv_stagger2_max_gen() > 0 ? std::to_string(srv_stagger2_max_gen()).c_str() : "no limit");
+                        SRV_INF("LLAMA_SRV_STAGGER2: on, steps in flight %s, host-checkpoint steps on the shared batch\n",
+                                srv_stagger_depth() == 0 ? "one per generating slot" : std::to_string(srv_stagger_depth()).c_str());
                     }
                 }
             }
@@ -4284,36 +4254,34 @@ private:
             // r3 policy: the drafter of a slot's last step predicts its next one (n-gram runs and MTP runs are long);
             // a wrong guess costs one step on the other path. Mixed (one slot n-gram, one MTP): shared batch, because
             // the MTP slot's draft decodes would wait behind the n-gram slot's long verify on card 3
-            if (srv_stagger_policy() == 1) {
-                // prose-combo: a sampled slot (temperature > 0 with --spec-draft-sampling probabilistic) drafts from q
-                // step by step and never chains, so it is kept off the chained-MTP branch below (and off
-                // LLAMA_SRV_STAGGER_MTP_TEMP). NOTE: the n-gram test comes first, so a sampled slot
-                // whose LAST draft was an n-gram draft counts as an n-gram slot and is staggered (as on onecard/prose-draft);
-                // if the n-gram drafter finds nothing in that step, the MTP drafter
-                // makes a probabilistic draft inside stg_queue. Order kept on purpose (the measured behaviour)
-                const bool prob_slot = slot.use_spec_rejection() && params_base.speculative.draft.probabilistic;
-                if (srv_spec_type_is_ngram(common_speculative_last_type(spec.get(), slot.id))) {
-                    ngram = true;
-                } else if (prob_slot) {
-                    mtp = true;
-                } else if (stg_mtp_ok && (!slot.use_spec_rejection() || srv_stagger_mtp_temp()) &&
-                           common_speculative_mtp_chain_ready(spec.get(), slot.id, 0)) {
-                    // stagger-chain: the next MTP draft runs as one chained decode (one wait for card 3 per step)
-                    if (slot.stg_chain_task != slot.task->id) {
-                        slot.stg_chain_task  = slot.task->id;
-                        slot.stg_chain_early = 0.0;
-                    }
-                    if (slot.stg_chain_early > srv_stagger_mtp_early()) {
-                        // its chains often end early (then the step loop waits once per remaining step): shared batch;
-                        // the share decays while it waits there, so the slot is tried again
-                        slot.stg_chain_early *= 0.95;
-                        mtp       = true;
-                    } else {
-                        n_mtp_chain++;
-                    }
-                } else {
-                    mtp = true;
+            // prose-combo: a sampled slot (temperature > 0 with --spec-draft-sampling probabilistic) drafts from q
+            // step by step and never chains, so it is kept off the chained-MTP branch below (and off
+            // LLAMA_SRV_STAGGER_MTP_TEMP). NOTE: the n-gram test comes first, so a sampled slot
+            // whose LAST draft was an n-gram draft counts as an n-gram slot and is staggered (as on prose-draft);
+            // if the n-gram drafter finds nothing in that step, the MTP drafter
+            // makes a probabilistic draft inside stg_queue. Order kept on purpose (the measured behaviour)
+            const bool prob_slot = slot.use_spec_rejection() && params_base.speculative.draft.probabilistic;
+            if (srv_spec_type_is_ngram(common_speculative_last_type(spec.get(), slot.id))) {
+                ngram = true;
+            } else if (prob_slot) {
+                mtp = true;
+            } else if (stg_mtp_ok && (!slot.use_spec_rejection() || srv_stagger_mtp_temp()) &&
+                       common_speculative_mtp_chain_ready(spec.get(), slot.id, 0)) {
+                // stagger-chain: the next MTP draft runs as one chained decode (one wait for card 3 per step)
+                if (slot.stg_chain_task != slot.task->id) {
+                    slot.stg_chain_task  = slot.task->id;
+                    slot.stg_chain_early = 0.0;
                 }
+                if (slot.stg_chain_early > 0.25) {
+                    // its chains often end early (then the step loop waits once per remaining step): shared batch;
+                    // the share decays while it waits there, so the slot is tried again
+                    slot.stg_chain_early *= 0.95;
+                    mtp       = true;
+                } else {
+                    n_mtp_chain++;
+                }
+            } else {
+                mtp = true;
             }
             if (srv_stagger2()) {
                 if (slot.stg2_ckpt_task != slot.task->id) {
@@ -4328,10 +4296,9 @@ private:
         // only with LLAMA_SRV_STAGGER_MTP_MIXED=1
         const bool mtp_few   = n_mtp_chain > 0 && n_gen < srv_stagger_mtp_min();
         const bool mtp_mixed = n_mtp_chain > 0 && ngram && !srv_stagger_mtp_mixed();
-        // LLAMA_SRV_STAGGER2: (2) host-checkpoint steps and (3) more generating slots than MAX_GEN go to the shared batch
-        const bool s2_maxgen = srv_stagger2() && srv_stagger2_max_gen() > 0 && n_gen > srv_stagger2_max_gen();
+        // LLAMA_SRV_STAGGER2: (2) host-checkpoint steps go to the shared batch
         const bool s2_ckpt   = srv_stagger2() && host_ckpt;
-        if (!other && !kind && !mtp && !mtp_few && !mtp_mixed && !s2_maxgen && !s2_ckpt && n_gen >= srv_stagger_min()) {
+        if (!other && !kind && !mtp && !mtp_few && !mtp_mixed && !s2_ckpt && n_gen >= 2) {
             return true;
         }
         return false;
