@@ -2391,38 +2391,21 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         if (device->vendor_id == VK_VENDOR_ID_INTEL && device->coopmat_support) {
             // Discrete Xe1 (A770): the stock tiles spill (357 spills at 32 lanes); 8-lane subgroups with 16x16 per subgroup and
             // 64x64 per workgroup don't (f16 prompt matmul 3.4 -> 11.9 TFLOPS, quants +22-26%, 29 Oct 2026). Default for
-            // every size there; GGML_VK_CM1_WT_DEFAULT=0 keeps the stock tiles.
-            static const bool wt_def_env = [] { const char * e = getenv("GGML_VK_CM1_WT_DEFAULT"); return !e || atoi(e) != 0; }();
-            const char * wt_def = (wt_def_env && device->architecture == INTEL_XE1 && !device->uma) ? "128,64,64,32,16,16,1,0,0,0,8" : nullptr;
-            auto wt_env = [wt_def](const char * name, std::vector<uint32_t> & wt, std::array<uint32_t, 3> & denoms) {
-                const char * e = getenv(name);
-                if (!e) {
-                    e = wt_def;
-                }
-                if (!e) {
-                    return;
-                }
-                std::vector<uint32_t> v;
-                for (const char * c = e; *c; ) {
-                    v.push_back((uint32_t) strtoul(c, (char **) &c, 10));
-                    if (*c == ',') {
-                        c++;
-                    }
-                }
-                if (v.size() != 11) {
-                    fputs(name, stderr); fputs(": needs 11 values; ignored", stderr); fputc(10, stderr);
-                    return;
-                }
-                v[7] = wt[7]; v[8] = wt[8]; v[9] = wt[9]; // TM, TN, TK come from the device
-                wt = v;
-                denoms = { v[1], v[2], 1 };
-            };
-            wt_env("GGML_VK_CM1_WT_S",  s_warptile,     s_wg_denoms);
-            wt_env("GGML_VK_CM1_WT_M",  m_warptile,     m_wg_denoms);
-            wt_env("GGML_VK_CM1_WT_L",  l_warptile,     l_wg_denoms);
-            wt_env("GGML_VK_CM1_WTQ_S", s_warptile_mmq, s_mmq_wg_denoms);
-            wt_env("GGML_VK_CM1_WTQ_M", m_warptile_mmq, m_mmq_wg_denoms);
-            wt_env("GGML_VK_CM1_WTQ_L", l_warptile_mmq, l_mmq_wg_denoms);
+            // every size there.
+            if (device->architecture == INTEL_XE1 && !device->uma) {
+                auto wt_xe1 = [](std::vector<uint32_t> & wt, std::array<uint32_t, 3> & denoms) {
+                    std::vector<uint32_t> v = { 128, 64, 64, 32, 16, 16, 1, 0, 0, 0, 8 };
+                    v[7] = wt[7]; v[8] = wt[8]; v[9] = wt[9]; // TM, TN, TK come from the device
+                    wt = v;
+                    denoms = { v[1], v[2], 1 };
+                };
+                wt_xe1(s_warptile,     s_wg_denoms);
+                wt_xe1(m_warptile,     m_wg_denoms);
+                wt_xe1(l_warptile,     l_wg_denoms);
+                wt_xe1(s_warptile_mmq, s_mmq_wg_denoms);
+                wt_xe1(m_warptile_mmq, m_mmq_wg_denoms);
+                wt_xe1(l_warptile_mmq, l_mmq_wg_denoms);
+            }
         }
 
         const bool use_cm1_int = device->coopmat_int_support &&
@@ -3048,24 +3031,11 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         std::vector<vk_tile_config> tc_mmq_id = tc_mmq;
         if (cm1_pin) {
             tc_mmq_id[2] = { { 512, 128, 128, 32, 32, 32, 2, device->coopmat_m, device->coopmat_n, device->coopmat_k, 32 }, { 128, 128, 1 }, 32 };
-            // GGML_VK_CM1_WTQID = 11 values: the large quant matmul_id tile (TM/TN/TK from the device)
-            static const bool wtqid_def = [] { const char * e = getenv("GGML_VK_CM1_WT_DEFAULT"); return !e || atoi(e) != 0; }();
-            const char * e_qid = getenv("GGML_VK_CM1_WTQID");
-            if (!e_qid && wtqid_def && device->architecture == INTEL_XE1 && !device->uma) {
-                e_qid = "128,64,64,32,16,16,1,0,0,0,8";
-            }
-            if (const char * e = e_qid) {
-                std::vector<uint32_t> v;
-                for (const char * c = e; *c; ) {
-                    v.push_back((uint32_t) strtoul(c, (char **) &c, 10));
-                    if (*c == 44) {
-                        c++;
-                    }
-                }
-                if (v.size() == 11) {
-                    v[7] = device->coopmat_m; v[8] = device->coopmat_n; v[9] = device->coopmat_k;
-                    tc_mmq_id[2] = { v, { v[1], v[2], 1 }, v[3] };
-                }
+            // Xe1 default: the large quant matmul_id tile (TM/TN/TK from the device)
+            if (device->architecture == INTEL_XE1 && !device->uma) {
+                std::vector<uint32_t> v = { 128, 64, 64, 32, 16, 16, 1, 0, 0, 0, 8 };
+                v[7] = device->coopmat_m; v[8] = device->coopmat_n; v[9] = device->coopmat_k;
+                tc_mmq_id[2] = { v, { v[1], v[2], 1 }, v[3] };
             }
         }
 
