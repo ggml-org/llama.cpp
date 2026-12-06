@@ -10692,11 +10692,15 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         ggml_vk_sync_buffers(ctx, subctx);
     }
 
-    const bool mla_shape_ok = sel_idx == nullptr && use_sparse && nek2 == 1 && nev2 == 1 && neq2 == 64 && neq3 == 1 && nek3 == 1 && nem2 <= 1 && nem3 <= 1 &&
-                              k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16 && !use_dequant_kv && !sinks &&
-                              HSK % 64 == 0 && HSV % 64 == 0 && ggml_is_contiguous(dst) &&
-                              nbq1 % 16 == 0 && nbq2 % 16 == 0 && nbk1 % 8 == 0 && nbv1 % 8 == 0 &&
-                              (ggml_vk_tensor_subbuffer(ctx, v).offset % 8) == 0;
+    // shape / layout conditions shared by the MLA paths
+    const auto mla_args_ok = [&]() {
+        return nek2 == 1 && nev2 == 1 && neq2 == 64 && neq3 == 1 && nek3 == 1 && nem2 <= 1 && nem3 <= 1 &&
+               k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16 && !use_dequant_kv && !sinks &&
+               HSK % 64 == 0 && HSV % 64 == 0 && ggml_is_contiguous(dst) &&
+               nbq1 % 16 == 0 && nbq2 % 16 == 0 && nbk1 % 8 == 0 && nbv1 % 8 == 0 &&
+               (ggml_vk_tensor_subbuffer(ctx, v).offset % 8) == 0;
+    };
+    const bool mla_shape_ok = sel_idx == nullptr && use_sparse && mla_args_ok();
     // v2 is written for 8 x 8 accumulator tiles (DG2); other tile shapes run v1
     const bool use_mla2 = mla_shape_ok && ctx->device->pipeline_mla2[0] != nullptr &&
                           ctx->device->coopmat_m == 8 && ctx->device->coopmat_n == 8;
@@ -10828,12 +10832,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     // instead of once per (token, head). 64 query heads on one f16 latent KV head, no sinks / ALiBi / softcap.
     // index-list selection: short contexts (KV small against the selection) take the generic sparse FA (f32 accumulation)
     const bool sel_mla_ok = sel_idx == nullptr || ((int64_t) KV >= std::max<int64_t>(4096, min_ratio * (int64_t) n_kv_max));
-    const bool use_mla_sparse = sel_mla_ok && use_sparse && ctx->device->pipeline_mla_sparse[0] != nullptr &&
-                                nek2 == 1 && nev2 == 1 && neq2 == 64 && neq3 == 1 && nek3 == 1 && nem2 <= 1 && nem3 <= 1 &&
-                                k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16 && !use_dequant_kv && !sinks &&
-                                HSK % 64 == 0 && HSV % 64 == 0 && ggml_is_contiguous(dst) &&
-                                nbq1 % 16 == 0 && nbq2 % 16 == 0 && nbk1 % 8 == 0 && nbv1 % 8 == 0 &&
-                                (ggml_vk_tensor_subbuffer(ctx, v).offset % 8) == 0;
+    const bool use_mla_sparse = sel_mla_ok && use_sparse && ctx->device->pipeline_mla_sparse[0] != nullptr && mla_args_ok();
     if (use_mla_sparse) {
         const uint32_t n_kv     = (uint32_t) n_kv_max;
         const uint32_t n_kv_pad = CEIL_DIV(n_kv, 64) * 64;
