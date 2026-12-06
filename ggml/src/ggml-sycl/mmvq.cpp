@@ -1798,7 +1798,7 @@ static void launch_mul_mat_vec_q4_k_v3(const void * vx, const void * vy, float *
     GGML_ASSERT(ncols % QK_K == 0);
     // all-reduce mirror: this pass's columns also go to the card's host slot (columns are contiguous in dst)
     float * dst2 = stride_col_dst == nrows ? ggml_sycl_tp_mirror_take(dst, (size_t) ncols_dst * nrows * sizeof(float)) : nullptr;
-    // GGML_SYCL_Q4K_V3_PARTS: sub-groups per 16 rows, each on 1/P of the weight columns (1, 2, 4, 8 or 16; default 8,
+    // sub-groups per 16 rows, each on 1/P of the weight columns (1, 2, 4, 8 or 16; default 8,
     // the best or near it on every 27B shape; 1 = no split, 3-7x slower on matrices with few rows)
     constexpr int parts_max = 8;
     const int blocks_per_row = ncols / QK_K;
