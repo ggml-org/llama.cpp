@@ -108,9 +108,6 @@ struct server_prompt_cache {
     bool load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot);
 
     void update();
-
-    // drops the oldest RAM entry
-    void evict_oldest();
 };
 
 // what the scheduler needs to know about a slot
