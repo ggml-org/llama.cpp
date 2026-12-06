@@ -1187,13 +1187,22 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             const int64_t  ne_s = segments[is].first;
             const uint32_t nr_s = segments[is].second;
             const int64_t  g_s  = granularity[is];
+            // split by granule count: tensors that must split alike have the same count, but with -ts a float ratio of their sizes can round to different boundaries
+            const int64_t n_units = ne_s % g_s == 0 ? ne_s / g_s : 0;
             int64_t low = 0;
             size_t j = 0;
             for (; j < ud->n_devices - 1; j++) {
-                int64_t high = tensor_split_scan.back() == 0.0f ?
-                    ne_s * (j+1)/ud->n_devices : ne_s * tensor_split_scan[j]/tensor_split_scan.back();
-                if (high % g_s != 0) {
-                    high -= high % g_s;
+                int64_t high;
+                if (n_units > 0) {
+                    const int64_t units = tensor_split_scan.back() == 0.0f ?
+                        n_units * int64_t(j + 1) / int64_t(ud->n_devices) : int64_t(n_units * tensor_split_scan[j]/tensor_split_scan.back());
+                    high = units * g_s;
+                } else {
+                    high = tensor_split_scan.back() == 0.0f ?
+                        ne_s * (j+1)/ud->n_devices : ne_s * tensor_split_scan[j]/tensor_split_scan.back();
+                    if (high % g_s != 0) {
+                        high -= high % g_s;
+                    }
                 }
                 split_state.ne[is*ud->n_devices + (j + tc.rotation) % ud->n_devices] = high - low;
                 low = high;
