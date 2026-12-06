@@ -1043,7 +1043,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
         const size_t smem_a = NRA * N_MM_NK_TOTAL * sizeof(ggml_fp16_t);
         res.smem = smem_a;
 
-        if (tsrc0 == GGML_TYPE_F8_E4M3 && tsrc1 != GGML_TYPE_BF16) {
+        if (tsrc0 == GGML_TYPE_F8_E4M3) {
             res.smem += 256*sizeof(uint16_t);
         }
     } else {
@@ -1364,7 +1364,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id(ggml_m
 
     const bool bc_inp = op->src[0]->ne[0] % 32 != 0;
 
-    const bool use_tensor = props_dev->has_tensor && !prec_f32 && tsrc0 != GGML_TYPE_F8_E4M3;
+    const bool use_tensor = props_dev->has_tensor && !prec_f32;
 
     const char * infix = use_tensor ? "_tensor" : "";
     const char * suffix = prec_f32 ? "_prec_f32" : (prec_bf16 ? "_prec_bf16" : "");
