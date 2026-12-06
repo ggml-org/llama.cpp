@@ -563,10 +563,6 @@ void ggml_backend_tensor_get(const struct ggml_tensor * tensor, void * data, siz
 
 // 28 Oct 2026: coalesced fallback for buffers without set/get_tensor_2d (see ggml_backend_tensor_set_2d)
 #define GGML_BACKEND_2D_CHUNK ((size_t) 64*1024*1024)
-static bool ggml_backend_2d_coalesce_enabled(void) {
-    static const bool on = [] { const char * e = getenv("GGML_BACKEND_2D_COALESCE"); return !e || atoi(e) != 0; }();
-    return on;
-}
 
 // pinned staging for the coalesced copies: one GGML_BACKEND_2D_CHUNK buffer per device, kept for the process
 struct ggml_backend_2d_staging {
@@ -605,7 +601,7 @@ void ggml_backend_tensor_set_2d(struct ggml_tensor * tensor, const void * data, 
     GGML_ASSERT(buf != NULL && "tensor buffer not set");
 
     if (n_copies <= 1 || buf->iface.set_tensor_2d == NULL) {
-        if (n_copies > 1 && size > 0 && stride_tensor == size && ggml_backend_2d_coalesce_enabled()) {
+        if (n_copies > 1 && size > 0 && stride_tensor == size) {
             // device rows are back to back: gather on the host, one transfer per chunk
             const size_t rows_per_chunk = std::max<size_t>(1, GGML_BACKEND_2D_CHUNK / size);
             ggml_backend_2d_staging staging;
@@ -642,7 +638,7 @@ void ggml_backend_tensor_get_2d(const struct ggml_tensor * tensor, void * data, 
 
     if (n_copies <= 1 || buf->iface.get_tensor_2d == NULL) {
         // one transfer per chunk when the rows are back to back on the device, or the gaps at most double the bytes read
-        if (n_copies > 1 && size > 0 && stride_tensor >= size && stride_tensor <= 2*size && ggml_backend_2d_coalesce_enabled()) {
+        if (n_copies > 1 && size > 0 && stride_tensor >= size && stride_tensor <= 2*size) {
             const size_t rows_per_chunk = std::max<size_t>(1, GGML_BACKEND_2D_CHUNK / stride_tensor);
             ggml_backend_2d_staging staging;
             ggml_backend_2d_staging_get(buf, std::min(n_copies, rows_per_chunk) * stride_tensor, staging);
