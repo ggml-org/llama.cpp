@@ -10,6 +10,12 @@
 #include <cinttypes>
 
 // bad metadata must be catchable: GGML_ASSERT aborts the whole process
+// LLAMA_MTP_HNORM_PER_STREAM=1: RMS of the MTP hidden input per hc stream instead of over the full hc*n_embd width
+static bool qwen4exp_mtp_hnorm_per_stream() {
+    static const bool on = [] { const char * e = getenv("LLAMA_MTP_HNORM_PER_STREAM"); return e != nullptr && atoi(e) != 0; }();
+    return on;
+}
+
 static void qwen4exp_require_nonzero(const llama_model_loader & ml, llm_kv kid, uint32_t value) {
     if (value == 0) {
         throw std::runtime_error(format("%s must be greater than zero, got %u", ml.llm_kv(kid).c_str(), value));
@@ -361,7 +367,9 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
         nextn.eh_proj      = create_tensor(tn(LLM_TENSOR_NEXTN_EH_PROJ,      "weight", il), { 2*n_embd, n_embd }, mtp_flags);
         nextn.enorm        = create_tensor(tn(LLM_TENSOR_NEXTN_ENORM,        "weight", il), { n_embd }, mtp_flags);
         // one RMS over the whole hc*n_embd trunk residual, not per hc stream (as in the reference MTP)
-        nextn.hnorm        = create_tensor(tn(LLM_TENSOR_NEXTN_HNORM,        "weight", il), { hc_dim }, mtp_flags);
+        nextn.hnorm        = qwen4exp_mtp_hnorm_per_stream()
+            ? create_tensor(tn(LLM_TENSOR_NEXTN_HNORM,               "weight", il), { n_embd, hc }, mtp_flags | TENSOR_ALLOW_RESHAPE)
+            : create_tensor(tn(LLM_TENSOR_NEXTN_HNORM,               "weight", il), { hc_dim }, mtp_flags);
         nextn.hc_head_norm = create_tensor(tn(LLM_TENSOR_NEXTN_HC_HEAD_NORM, "weight", il), { n_embd, hc }, mtp_flags | TENSOR_ALLOW_RESHAPE);
         nextn.hc_head_down = create_tensor(tn(LLM_TENSOR_NEXTN_HC_HEAD_DOWN, "weight", il), { hc_dim, hc_lr }, mtp_flags);
         nextn.hc_head_up   = create_tensor(tn(LLM_TENSOR_NEXTN_HC_HEAD_UP,   "weight", il), { hc_lr, hc_dim }, mtp_flags);
@@ -707,7 +715,9 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     ggml_tensor * inp_pos     = build_inp_pos();
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 
-    ggml_tensor * h_norm = build_norm(h, layer.nextn.hnorm, nullptr, LLM_NORM_RMS, il);
+    ggml_tensor * h_norm = qwen4exp_mtp_hnorm_per_stream()
+        ? build_norm(ggml_reshape_3d(ctx0, h, n_embd, hc, n_tokens), layer.nextn.hnorm, nullptr, LLM_NORM_RMS, il)
+        : build_norm(h, layer.nextn.hnorm, nullptr, LLM_NORM_RMS, il);
     h_norm = ggml_reshape_3d(ctx0, h_norm, n_embd, hc, n_tokens);
     cb(h_norm, "mtp_hnorm", il);
 
@@ -905,7 +915,9 @@ void llama_model_qwen4exp::graph_mtp::build_mtp_chain(
         ggml_tensor * pos_j = ggml_view_1d(ctx0, pos_all, npe, j*npe*ggml_element_size(pos_all));
 
         // the MTP block on one token: graph_mtp's body with n_tokens = 1
-        ggml_tensor * h_norm = build_norm(h_prev, layer.nextn.hnorm, nullptr, LLM_NORM_RMS, il);
+        ggml_tensor * h_norm = qwen4exp_mtp_hnorm_per_stream()
+            ? build_norm(ggml_reshape_3d(ctx0, h_prev, n_embd, hc, 1), layer.nextn.hnorm, nullptr, LLM_NORM_RMS, il)
+            : build_norm(h_prev, layer.nextn.hnorm, nullptr, LLM_NORM_RMS, il);
         h_norm = ggml_reshape_3d(ctx0, h_norm, n_embd, hc, 1);
         ggml_tensor * e_norm = build_norm(e, layer.nextn.enorm, nullptr, LLM_NORM_RMS, il);
         e_norm = ggml_repeat_4d(ctx0, ggml_reshape_3d(ctx0, e_norm, n_embd, 1, 1), n_embd, hc, 1, 1);
