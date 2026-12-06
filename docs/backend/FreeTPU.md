@@ -1,7 +1,7 @@
 # llama.cpp for FreeTPU Accelerator
 
 > [!WARNING]
-> **Precision & quality loss:** The FreeTPU backend currently accelerates `F32` `MUL_MAT` by dynamically quantizing weights and activations per row to `INT8` (`INT8 x INT8 -> INT32` on hardware). This causes noticeable perplexity degradation compared to CPU `F32` (for example, `SmolLM2-135M-Instruct-f32` WikiText-2 PPL increases from `18.92` to `19.43`). Ops with `GGML_PREC_F32`/`GGML_PREC_BF16`, attached source scales, small batches (`M < 16`), or `K > 133144` fall back to the CPU.
+> **Precision & quality loss:** The FreeTPU backend currently accelerates `F32` `MUL_MAT` by dynamically quantizing weights to `Q8_0` and running `INT8` matmuls on the Tensor G5 EdgeTPU via `freetpu_gemm_matmul_f32_q8_0`. This causes noticeable perplexity degradation compared to CPU `F32` (for example, `SmolLM2-135M-Instruct-f32` WikiText-2 PPL increases from `18.92` to `19.67`). Ops with `GGML_PREC_F32`/`GGML_PREC_BF16`, attached source scales, `GGML_HINT_SRC0_IS_HADAMARD`, small batches (`M < 16`), `K % 32 != 0`, or `K > 133144` fall back to the CPU.
 
 ## Background
 
@@ -13,13 +13,13 @@ The FreeTPU backend offloads supported GGML operations to Google Tensor EdgeTPU 
 | ---------------- | --------- | --------------------------------------------- |
 | Google Tensor G5 | Supported | Pixel 10 Pro Fold (Linux arm64, `libfreetpu`) |
 
-Requires `/dev/edgetpu-soc` and `/dev/dma_heap/system` access at runtime. If unavailable, `FreeTPU` reports 0 devices and `llama.cpp` falls back to CPU.
+Requires `/dev/edgetpu-soc`, `/dev/dma_heap/system`, and the Tensor G5 DIVE interpreter binary (`dive_interp_rv64.bin`, discoverable via `FREETPU_DIVE_INTERP_PATH` or standard firmware paths). If the device is unavailable, `FreeTPU` reports 0 devices and `llama.cpp` falls back to CPU.
 
 ## Data Types Supported
 
 | Data Type | Status    | Notes                                                   |
 | --------- | --------- | ------------------------------------------------------- |
-| F32       | Supported | `MUL_MAT` only; dynamically quantized per row to `INT8` |
+| F32       | Supported | `MUL_MAT` only; dynamically quantized to `Q8_0` / `INT8` on hardware |
 
 Quantized weight formats (`Q8_0`, `Q4_0`, `Q4_K`, `Q6_K`, `IQ4_NL`, `IQ4_XS`) are already supported in `libfreetpu` (with activation outlier peeling) and are planned next for `ggml-freetpu`.
 

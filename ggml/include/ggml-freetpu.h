@@ -7,7 +7,7 @@
 extern "C" {
 #endif
 
-// Note: F32 MUL_MAT ops offloaded to FreeTPU are dynamically quantized per row to INT8
+// Note: F32 MUL_MAT ops offloaded to FreeTPU are dynamically quantized to Q8_0 / INT8
 // on hardware, which introduces measurable quality loss vs CPU F32.
 // See docs/backend/FreeTPU.md for details.
 
