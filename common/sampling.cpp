@@ -428,15 +428,23 @@ struct common_sampler * common_sampler_init(
         GGML_ASSERT(false && "unknown mirostat version");
     }
 
-    // with backend sampling the grammar also runs on the device: a clone of the
-    // grammar sampler leads the chain so its backend_apply masks each row's logits
-    // with its own state (speculative verify rows are configured per-row with
-    // llama_sampler_grammar_set_verify_tokens). the clone is advanced on the host
-    // via llama_sampler_accept_gen() in lockstep with gsmpl->grmr, which stays the
-    // state authority for the host sampling path.
-    // note: the chain applies only the leading run of backend-capable samplers, so
-    // the grammar clone must stay first in the vector
-    if (grmr && params.backend_sampling) {
+    // grammar + backend sampling: by default the grammar stays on the host (matches
+    // upstream). the device path re-uploads the full-vocab word set on every grammar
+    // state change (~38 KB H2D for 151k-vocab models), which is slower than host
+    // masking on low-bandwidth PCIe links (e.g. Oculink 3.0 x4), and the chain clone
+    // doubles the host mask on speculative verify rows. opt in with LLAMA_GRAMMAR_DEVICE=1
+    // (fast links only): a clone of the grammar sampler leads the chain so its
+    // backend_apply masks each row's logits with its own state (verify rows are
+    // configured per-row with llama_sampler_grammar_set_verify_tokens); the clone is
+    // advanced on the host via llama_sampler_accept_gen() in lockstep with gsmpl->grmr,
+    // which stays the state authority for the host sampling path. note: the chain
+    // applies only the leading run of backend-capable samplers, so the clone must
+    // stay first in the vector
+    if (grmr && params.backend_sampling && getenv("LLAMA_GRAMMAR_DEVICE") == nullptr) {
+        LOG_WRN("%s: backend sampling is not compatible with grammar, disabling\n", __func__);
+
+        params.backend_sampling = false;
+    } else if (grmr && params.backend_sampling) {
         samplers.insert(samplers.begin(), llama_sampler_clone(grmr));
     }
 

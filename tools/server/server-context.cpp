@@ -2076,12 +2076,14 @@ private:
             use_backend_sampling &= task.type != SERVER_TASK_TYPE_TTS;
 
             // grammar on device sampling is supported for single-row decode
-            // (non-speculative slots): the chain's leading grammar clone masks the
-            // logits with the current state on the GPU, so the GPU no longer idles
-            // waiting for host grammar computation. speculative (MTP) verify needs
-            // per-row grammar states (row k = state after accepting draft[0..k-1]),
-            // so grammar tasks on speculative slots keep host sampling for now.
-            const bool grammar_host = !task.params.sampling.grammar.empty() && slot.can_speculate();
+            // grammar on device sampling (opt-in: LLAMA_GRAMMAR_DEVICE=1) is
+            // supported for single-row decode (non-speculative slots): the chain's
+            // leading grammar clone masks the logits with the current state on the
+            // GPU. speculative (MTP) verify needs per-row grammar states (row k = state
+            // after accepting draft[0..k-1]), so grammar tasks on speculative slots keep
+            // host sampling; without the env var, all grammar tasks keep host sampling.
+            const bool grammar_host = !task.params.sampling.grammar.empty()
+                                     && (slot.can_speculate() || getenv("LLAMA_GRAMMAR_DEVICE") == nullptr);
 
             if (use_backend_sampling && !grammar_host) {
                 llama_set_sampler(ctx_tgt, slot.id, common_sampler_get(slot.smpl.get()));
