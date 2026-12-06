@@ -64,11 +64,8 @@ server_prompt_reuse server_prompt::get_reuse(int32_t n_prefix, bool has_new_toke
 // server_prompt_cache
 //
 
-// arc/swap-restore (23 Nov 2026): LLAMA_SRV_SAVE_KEEP=<fraction> (unset = 0.5 = release). A slot that a new task
-// would cut back to less than this fraction of its tokens is parked in the host prompt cache first. Claude Code
-// subagents share a ~11.4K-token start, so a young subagent (under ~23K tokens) displaced by another one kept >= 0.5
-// of itself, was cut without a save and read again from the shared start when it came back (15 Nov production log,
-// e.g. task 59317). 0.8 still leaves a rewritten tail of the same conversation (keep 0.9+) unsaved.
+// LLAMA_SRV_SAVE_KEEP=<fraction> (unset = 0.5): a slot that a new task would cut back to less than this fraction of its
+// tokens is parked in the host prompt cache first, so a young subagent that shares only the common start is not lost.
 static float srv_save_keep() {
     static const float v = [] {
         const char * e = getenv("LLAMA_SRV_SAVE_KEEP");
@@ -447,12 +444,8 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
                 update_cache = true;
             }
 
-            // fa27-up20: the slot may hold another conversation that shares more than half of itself with
-            // this prompt (Claude Code subagents all start with the same ~12K tokens of system prompt and
-            // tools; a young one is under 24K). Then f_keep >= 0.5 and the cache was not consulted: the slot
-            // was cut back to the shared start, its conversation lost, and a conversation parked in the host
-            // cache was read again from scratch (15 Nov 2026: 63K tokens re-read with id_slot; the re-reads
-            // in production that morning). If the host cache holds a clearly better match, park and restore.
+            // the slot may hold another conversation that shares over half of itself with this prompt (subagents share
+            // a long common start): if the host cache holds a clearly better match, park and restore.
             if (!update_cache && cache) {
                 const size_t lcp_slot = (size_t) (f_sim_best * task.tokens.size() + 0.5f);
                 for (const auto & st : cache->states) {
