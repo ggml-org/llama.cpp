@@ -945,9 +945,11 @@ static bool ggml_opencl_ensure_fa_variant(ggml_backend_opencl_context * backend_
                     clReleaseKernel(k_q1_vec_mq_split_c8);
                 }
             }
-            cl_kernel k_merge = clCreateKernel(prog, "flash_attn_f32_merge", &err);
-            if (err == CL_SUCCESS) {
-                backend_ctx->fa.f32_merge[{dk, dv}] = k_merge;
+            if (!backend_ctx->fa.f32_merge.count(dk_dv)) {
+                cl_kernel k_merge = clCreateKernel(prog, "flash_attn_f32_merge", &err);
+                if (err == CL_SUCCESS) {
+                    backend_ctx->fa.f32_merge[dk_dv] = k_merge;
+                }
             }
             // local-tile decode variant
             if (dk == 128 && dv == 128) {
