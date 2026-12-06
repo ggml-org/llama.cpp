@@ -55,6 +55,14 @@ class Qwen4ExpTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
                 if scale.numel() != 1:
                     raise ValueError(f"PLE scale {name!r} must be a scalar, got {scale.numel()} values")
                 self._ple_scale = float(scale[0])
+        # ModelOpt exports the n-gram table as one tensor instead of split_ngram_parts shards
+        merged = [n for n in self.model_tensors if n.endswith(".ngram_embedding.weight")]
+        if merged:
+            if len(merged) != 1 or any(".ngram_embedding.shard_" in n for n in self.model_tensors):
+                raise ValueError(f"PLE table is both merged and sharded: {merged}")
+            shard = merged[0].replace(".ngram_embedding.weight", ".ngram_embedding.shard_0.weight")
+            self.model_tensors[shard] = self.model_tensors.pop(merged[0])
+            self.hparams["split_ngram_parts"] = 1
         super().dequant_model()
 
     def set_vocab(self):
