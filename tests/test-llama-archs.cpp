@@ -407,7 +407,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         n_head_per_layer.reserve(n_layer);
         for (uint32_t il = 0; il < n_layer; il++) {
             // hy_v4_flash: the odd layers are sliding-window, with twice the heads
-            // nemotron_h: the FFN layers have no heads, like in converted models
+            // nemotron_h: the FFN layers have no KV heads either
             const bool no_heads = il == 1 || ((arch == LLM_ARCH_NEMOTRON_H || arch == LLM_ARCH_NEMOTRON_H_MOE) && il > 1);
             n_head_per_layer.push_back(arch == LLM_ARCH_HY_V4_FLASH
                     ? (il % 2 ? 2*n_head : n_head)
@@ -420,6 +420,9 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
             for (uint32_t & n : n_head_per_layer) {
                 n = std::min(n, uint32_t(1));
             }
+        } else if (arch == LLM_ARCH_NEMOTRON_H || arch == LLM_ARCH_NEMOTRON_H_MOE) {
+            // like converted models: a uniform head count, only head_count_kv is per layer
+            ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT, n_head);
         } else {
             ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT, n_head_per_layer);
         }
