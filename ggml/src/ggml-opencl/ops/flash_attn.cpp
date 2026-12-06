@@ -2815,7 +2815,7 @@ static void ggml_cl_fa_kq_p8_dispatch(
     const ggml_tensor * q, const ggml_tensor * k,
     const ggml_tensor * mask, const ggml_tensor * sinks,
     const ggml_tensor * dst,
-    int64_t q0, int nqc, float scale, float max_bias, int p_pitch, bool kq_int8
+    int64_t q0, int nqc, float scale, float max_bias, int p_pitch, bool kq_int8, int use_quantized_v
 ) {
     auto * backend_ctx = (ggml_backend_opencl_context *) backend->context;
     auto * extra_k = (ggml_tensor_extra_cl *) (k->view_src ? k->view_src->extra : k->extra);
@@ -2952,6 +2952,7 @@ static void ggml_cl_fa_kq_p8_dispatch(
     CL_CHECK(clSetKernelArg(kernel, a++, sizeof(int), &nblk));
     CL_CHECK(clSetKernelArg(kernel, a++, sizeof(int), &row_blk));
     CL_CHECK(clSetKernelArg(kernel, a++, sizeof(int), &N));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(int), &use_quantized_v));
 
     size_t gws_fixup[3] = {(size_t) 64 * N, (size_t) D_B, 1};
     size_t lws_fixup[3] = {64, 1, 1};
@@ -3282,7 +3283,7 @@ static void ggml_cl_flash_attn_decompose_kq_p8(
     for (int64_t q0 = 0; q0 < n_q; q0 += n_q_chunk) {
         const int64_t nqc = MIN(n_q_chunk, n_q - q0);
 
-        ggml_cl_fa_kq_p8_dispatch(backend, q, k, mask, sinks, dst, q0, nqc, scale, max_bias, kv_pitch, kq_int8);
+        ggml_cl_fa_kq_p8_dispatch(backend, q, k, mask, sinks, dst, q0, nqc, scale, max_bias, kv_pitch, kq_int8, !kqv_direct);
 
         ggml_cl_fa_decompose_scratch_tensor(kqv, extra_kqv, backend_ctx->prealloc_fa_kqv.buffer, GGML_TYPE_F32, dv, nqc, n_head);
 
@@ -3316,6 +3317,13 @@ static void ggml_cl_flash_attn_decompose_kq_p8(
             CL_CHECK(clSetKernelArg(kernel, a++, sizeof(int), &nh_i));
             CL_CHECK(clSetKernelArg(kernel, a++, sizeof(int), &nhkv_i));
             CL_CHECK(clSetKernelArg(kernel, a++, sizeof(int), &kv_pitch));
+            auto * extra_v = (ggml_tensor_extra_cl *) v->extra;
+            const cl_ulong off_v = extra_v->offset + v->view_offs;
+            const cl_ulong v_nb1 = v->nb[1], v_nb2 = v->nb[2];
+            CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem), &extra_v->data_device));
+            CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_ulong), &off_v));
+            CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_ulong), &v_nb1));
+            CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_ulong), &v_nb2));
             size_t gws[3] = {(size_t)(dv / 64) * 64, (size_t)(n_head / n_head_kv) * ((nqc + 31) / 32), (size_t) n_head_kv};
             size_t lws[3] = {64, 1, 1};
             backend_ctx->enqueue_ndrange_kernel(kernel, 3, gws, lws, dst);
