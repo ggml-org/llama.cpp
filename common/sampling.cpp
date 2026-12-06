@@ -141,6 +141,15 @@ struct common_sampler {
         const float *       sampled_logits = llama_get_sampled_logits_ith    (ctx, idx);
         const llama_token * sampled_ids    = llama_get_sampled_candidates_ith(ctx, idx);
 
+        if (!sampled_probs && !sampled_logits && !sampled_ids &&
+            llama_get_sampled_token_ith(ctx, idx) != LLAMA_TOKEN_NULL) {
+            // token-only backend sampling: no raw logits exist for this row; skip the
+            // (warned) get_logits fallback and leave the candidate buffer empty
+            cur.clear();
+            cur_p = { cur.data(), cur.size(), -1, false };
+            return;
+        }
+
         const llama_model * model = llama_get_model(ctx);
         const llama_vocab * vocab = llama_model_get_vocab(model);
 
@@ -668,10 +677,10 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     auto & chain = gsmpl->chain;
     auto & cur_p = gsmpl->cur_p; // initialized by set_logits
 
-    gsmpl->set_logits(ctx, idx);
-
     // Check if a backend sampler has already sampled a token in which case we
     // return that token id directly.
+    gsmpl->set_logits(ctx, idx);
+
     {
         id = llama_get_sampled_token_ith(ctx, idx);
 

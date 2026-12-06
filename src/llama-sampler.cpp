@@ -3258,6 +3258,24 @@ static void llama_sampler_grammar_backend_set_input(struct llama_sampler * smpl)
     }
 
     const size_t n_masks = sctx->row_masks.size();
+
+    // debug: LLAMA_GRAMMAR_DEBUG=1 prints what each row allows (word count + first ids)
+    static const bool dbg = [] {
+        const char * env = ::getenv("LLAMA_GRAMMAR_DEBUG");
+        return env && *env && strcmp(env, "0") != 0;
+    }();
+    if (dbg) {
+        for (size_t k = 0; k < sctx->rows.size(); ++k) {
+            const auto & words = sctx->row_masks[(k < n_masks) ? k : 0];
+            char buf[128] = "";
+            char * p = buf;
+            const size_t n = std::min<size_t>(words.size(), 6);
+            for (size_t j = 0; j < n; ++j) {
+                p += snprintf(p, buf + sizeof(buf) - p, "%s%u", j ? " " : "", words[j]);
+            }
+            LLAMA_LOG_INFO("%s: row %zu: allowed=%zu first=[%s]\n", __func__, k, words.size(), buf);
+        }
+    }
     for (size_t k = 0; k < sctx->rows.size(); ++k) {
         const auto & words = sctx->row_masks[(k < n_masks) ? k : 0];
         auto & row = sctx->rows[k];
