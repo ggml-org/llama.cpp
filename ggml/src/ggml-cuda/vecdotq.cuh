@@ -2,6 +2,7 @@
 
 #include "common-float.cuh"
 #include "common-math.cuh"
+#include "lop3-sm61.cuh"
 
 #include <cstdint>
 
@@ -578,6 +579,12 @@ static __device__ __forceinline__ float vec_dot_q5_K_q8_1_impl_vmmq(
 
 #pragma unroll
     for (int i = 0; i < QR5_K; ++i) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 610
+        const int v0i = static_cast<int>(ggml_cuda_sm61::lop3_and_or<0x0F0F0F0Fu>(
+            uint32_t(vl[0]) >> (4*i), ((uint32_t(vh[0]) >> i) << 4) & 0x10101010u));
+        const int v1i = static_cast<int>(ggml_cuda_sm61::lop3_and_or<0x0F0F0F0Fu>(
+            uint32_t(vl[1]) >> (4*i), ((uint32_t(vh[1]) >> i) << 4) & 0x10101010u));
+#else
         const int vl0i = (vl[0] >> (4*i)) & 0x0F0F0F0F;
         const int vl1i = (vl[1] >> (4*i)) & 0x0F0F0F0F;
 
@@ -586,6 +593,7 @@ static __device__ __forceinline__ float vec_dot_q5_K_q8_1_impl_vmmq(
 
         const int v0i = vl0i | vh0i;
         const int v1i = vl1i | vh1i;
+#endif
 
         const int dot1 = ggml_cuda_dp4a(v0i, u[2*i+0], ggml_cuda_dp4a(v1i, u[2*i+1], 0)); // SIMD dot product
         const int dot2 = ggml_cuda_dp4a(0x01010101, u[2*i+0], ggml_cuda_dp4a(0x01010101, u[2*i+1], 0)); // sum of u
