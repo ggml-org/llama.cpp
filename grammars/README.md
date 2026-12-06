@@ -224,7 +224,7 @@ And a non-exhaustive list of other unsupported features that are unlikely to be 
 - [`not`](https://json-schema.org/draft/2020-12/json-schema-core#name-not)
 - [Conditionals](https://json-schema.org/draft/2020-12/json-schema-core#name-keywords-for-applying-subsche) `if` / `then` / `else` / `dependentSchemas`
 
-### Combining constraints on the same value
+### Combining keywords on the same value
 
 Applying two keywords to the same value means the output must match both at once, i.e. the intersection of two grammars. This is out of scope for the converter.
 
@@ -244,7 +244,7 @@ Otherwise one keyword is applied and the others are silently ignored, in this or
 4. `enum`
 5. For strings: `pattern`, then `format`, then `minLength` / `maxLength`
 
-Examples of constraints that are NOT enforced:
+Examples of combinations that are NOT enforced:
 
 - `pattern` + `minLength` / `maxLength`: only the pattern is applied
 - `format` + `minLength` / `maxLength`: only the format is applied
