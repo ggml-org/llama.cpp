@@ -428,14 +428,16 @@ struct common_sampler * common_sampler_init(
         GGML_ASSERT(false && "unknown mirostat version");
     }
 
-    // grammar runs on the host: it needs raw logits and per-accepted-token state
-    // advancement that backend sampling does not provide (the device-side grammar masks
-    // the whole batch with the batch's initial state and desyncs on long generations).
-    // matches upstream: disable backend sampling when a grammar is set.
+    // with backend sampling the grammar also runs on the device: a clone of the
+    // grammar sampler leads the chain so its backend_apply masks each row's logits
+    // with its own state (speculative verify rows are configured per-row with
+    // llama_sampler_grammar_set_verify_tokens). the clone is advanced on the host
+    // via llama_sampler_accept_gen() in lockstep with gsmpl->grmr, which stays the
+    // state authority for the host sampling path.
+    // note: the chain applies only the leading run of backend-capable samplers, so
+    // the grammar clone must stay first in the vector
     if (grmr && params.backend_sampling) {
-        LOG_WRN("%s: backend sampling is not compatible with grammar, disabling\n", __func__);
-
-        params.backend_sampling = false;
+        samplers.insert(samplers.begin(), llama_sampler_clone(grmr));
     }
 
     for (auto * smpl : samplers) {
@@ -648,7 +650,6 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
         if (id != LLAMA_TOKEN_NULL) {
             LOG_DBG("%s: Backend sampler selected token: '%d'. Will not run any CPU samplers\n", __func__, id);
 
-            GGML_ASSERT(!gsmpl->grmr    && "using grammar in combination with backend sampling is not supported");
             GGML_ASSERT(!gsmpl->rbudget && "using reasoning budget in combination with backend sampling is not supported");
 
             for (size_t i = 0; i < cur_p.size; ++i) {

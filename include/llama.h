@@ -1518,6 +1518,12 @@ extern "C" {
     // after removing a sampler, the chain will no longer own it, and it will not be freed when the chain is freed
     LLAMA_API struct llama_sampler * llama_sampler_chain_remove(   struct llama_sampler * chain, int32_t i);
 
+
+    // set the per-row grammar masks for a multi-row (speculative verify) batch:
+    // row 0 uses the current grammar state, row k the state after accepting
+    // tokens[0..k-1]. call before processing the batch so the masks are
+    // uploaded to the sampler's graph inputs
+    LLAMA_API void                   llama_sampler_grammar_set_verify_tokens(      struct llama_sampler * smpl, const llama_token * tokens, size_t n_tokens);
     // available samplers:
 
     LLAMA_API struct llama_sampler * llama_sampler_init_greedy(void);

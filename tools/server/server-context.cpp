@@ -2075,11 +2075,13 @@ private:
             // TODO: check verify if this actually works with TTS
             use_backend_sampling &= task.type != SERVER_TASK_TYPE_TTS;
 
-            // grammar runs on the host sampling: backend sampling does not keep raw
-            // logits, and the device-side grammar masks the whole (verify) batch with the
-            // batch's initial state, desyncing on long generations. keep grammar tasks
-            // on host sampling for all slots (matches upstream behavior).
-            const bool grammar_host = !task.params.sampling.grammar.empty();
+            // grammar on device sampling is supported for single-row decode
+            // (non-speculative slots): the chain's leading grammar clone masks the
+            // logits with the current state on the GPU, so the GPU no longer idles
+            // waiting for host grammar computation. speculative (MTP) verify needs
+            // per-row grammar states (row k = state after accepting draft[0..k-1]),
+            // so grammar tasks on speculative slots keep host sampling for now.
+            const bool grammar_host = !task.params.sampling.grammar.empty() && slot.can_speculate();
 
             if (use_backend_sampling && !grammar_host) {
                 llama_set_sampler(ctx_tgt, slot.id, common_sampler_get(slot.smpl.get()));

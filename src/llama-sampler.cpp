@@ -2957,30 +2957,37 @@ struct llama_sampler_grammar {
 
     struct llama_grammar * grammar;
 
-    // device-side mask inputs for backend sampling. the bitmask of allowed tokens is
-    // uploaded as F32 "pieces" because ggml has no I64 elementwise arithmetic: each
-    // 64-bit mask word is split into 3 values holding bits [0,24), [24,48) and [48,64)
-    // (each < 2^24, hence exact in F32). the bit of token i is reconstructed on the
-    // device with exact F32 math in backend_apply(). one group is created per backend_apply
-    // call (i.e. per sampling chain instance of the graph) and refilled every step in
-    // backend_set_input().
-    struct mask_inputs {
-        ggml_tensor * p0       = nullptr;
-        ggml_tensor * p1       = nullptr;
-        ggml_tensor * p2       = nullptr;
-        ggml_tensor * pow2     = nullptr; // 2^0 .. 2^23 (static values)
-        ggml_tensor * c_word   = nullptr; // 64.0f
-        ggml_tensor * c_piece  = nullptr; // 24.0f
-        ggml_tensor * c_two    = nullptr; // 2.0f
-        ggml_tensor * c_one    = nullptr; // 1.0f
-        ggml_tensor * c_big    = nullptr; // 1e30f
+    // device-side masks for backend sampling. each output row (sampling chain
+    // instance) carries the mask of its own grammar state: for a speculative
+    // verify batch, row k is the state after accepting draft[0..k-1] (configured
+    // with llama_sampler_grammar_set_verify_tokens); otherwise the current state.
+    // mask words are 32-bit; each word is split into two 16-bit pieces because
+    // ggml has no 64-bit elementwise arithmetic (16-bit values are exact in F32).
+    struct mask_row {
+        ggml_tensor * lo        = nullptr; // F32[n_words] — low 16 bits of each word
+        ggml_tensor * hi        = nullptr; // F32[n_words] — high 16 bits of each word
+        ggml_tensor * c32       = nullptr; // 32.0f
+        ggml_tensor * c16       = nullptr; // 16.0f
+        ggml_tensor * c2        = nullptr; // 2.0f
+        ggml_tensor * c_big     = nullptr; // 1e30f
+        ggml_tensor * pow2      = nullptr; // 2^0 .. 2^15
+        std::vector<uint32_t>   last_words; // words uploaded last time (skip unchanged)
+        std::vector<float>      host;       // staging: lo,hi per word (2*n_words)
     };
-    std::vector<struct mask_inputs> inp_groups;
+    std::vector<mask_row> rows; // one per backend_apply call, in row order
 
-    std::vector<uint64_t>          mask_words;   // host staging: allowed-bit words
-    std::vector<llama_token_data>  mask_scratch; // reused by llama_grammar_apply_impl
-    std::vector<float>             host_pow2;    // 2^0 .. 2^23
-    std::vector<float>             host_consts;  // {64.0f, 24.0f, 2.0f, 1.0f, 1e30f}
+    // per-state mask cache: grammar parse states repeat across steps; on a hit
+    // the per-step host cost is zero
+    std::map<std::vector<uint64_t>, std::vector<uint32_t>> state_mask_cache;
+
+    // per-row masks for the current batch (set by llama_sampler_grammar_set_verify_tokens)
+    std::vector<std::vector<uint32_t>> row_masks;
+    bool row_masks_set = false; // consumed by backend_set_input
+
+    // scratch for mask computation. must hold finite logits for every token:
+    // llama_grammar_apply_impl() only writes -INFINITY for rejected tokens
+    std::vector<llama_token_data> mask_scratch;
+
 };
 
 static const char * llama_sampler_grammar_name(const struct llama_sampler * /*smpl*/) {
@@ -3090,6 +3097,56 @@ static bool llama_sampler_grammar_backend_init(
     return llama_sampler_backend_support(smpl, buft);
 }
 
+// key identifying a grammar parse state: stacks + partial UTF-8 + trigger flag
+static std::vector<uint64_t> grammar_state_key(const llama_grammar & g) {
+    std::vector<uint64_t> key;
+    key.push_back(g.awaiting_trigger ? 1 : 0);
+    key.push_back(((uint64_t) g.partial_utf8.value << 8) | (uint8_t) g.partial_utf8.n_remain);
+    for (const auto & stack : g.stacks) {
+        key.push_back(stack.size());
+        for (const auto * el : stack) {
+            key.push_back(((uint64_t) (uint32_t) el->type << 32) | el->value);
+        }
+    }
+    return key;
+}
+
+// allowed-token bitmask (32-bit words) for a grammar state, with per-state caching
+static std::vector<uint32_t> grammar_mask_words(llama_sampler_grammar & sctx, const llama_grammar & g) {
+    const auto key = grammar_state_key(g);
+    const auto it  = sctx.state_mask_cache.find(key);
+    if (it != sctx.state_mask_cache.end()) {
+        return it->second;
+    }
+
+    const int64_t n_vocab = llama_vocab_n_tokens(sctx.vocab);
+
+    // finite logits for every token: llama_grammar_apply_impl() only marks rejects
+    if (sctx.mask_scratch.size() != (size_t) n_vocab) {
+        sctx.mask_scratch.resize((size_t) n_vocab);
+        for (int64_t i = 0; i < n_vocab; ++i) {
+            sctx.mask_scratch[i] = { (llama_token) i, 0.0f, 0.0f };
+        }
+    } else {
+        for (int64_t i = 0; i < n_vocab; ++i) {
+            sctx.mask_scratch[i].logit = 0.0f;
+        }
+    }
+
+    llama_token_data_array arr = { sctx.mask_scratch.data(), (size_t) n_vocab, -1, false };
+    llama_grammar_apply_impl(g, &arr);
+
+    const int64_t W = (n_vocab + 31) / 32;
+    std::vector<uint32_t> words((size_t) W, 0);
+    for (int64_t i = 0; i < n_vocab; ++i) {
+        if (sctx.mask_scratch[i].logit != -INFINITY) {
+            words[(size_t) (i / 32)] |= (1u << (i % 32));
+        }
+    }
+
+    return sctx.state_mask_cache.emplace(std::move(key), words).first->second;
+}
+
 static void llama_sampler_grammar_backend_apply(
         struct llama_sampler      * smpl,
         struct ggml_context       * ctx,
@@ -3099,146 +3156,141 @@ static void llama_sampler_grammar_backend_apply(
 
     auto * sctx = (llama_sampler_grammar *) smpl->ctx;
 
-    const int64_t n = ggml_nelements(data->logits);
-    const int64_t W = (n + 63) / 64;
+    const int64_t n = ggml_nelements(data->logits); // one row: n_vocab
+    const int64_t W = (n + 31) / 32;
 
-    // per-step inputs, refilled in backend_set_input()
-    llama_sampler_grammar::mask_inputs grp;
+    // per-row mask inputs, refilled in backend_set_input()
+    llama_sampler_grammar::mask_row row;
+    row.lo = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, W);
+    row.hi = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, W);
+    row.pow2 = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 16);
+    row.c32 = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
+    row.c16 = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
+    row.c2  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
+    row.c_big = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
+    ggml_format_name(row.lo,    "grammar_mask_lo_%zu",  sctx->rows.size());
+    ggml_format_name(row.hi,    "grammar_mask_hi_%zu",  sctx->rows.size());
+    ggml_format_name(row.pow2,  "grammar_mask_pow2_%zu", sctx->rows.size());
+    ggml_format_name(row.c32,   "grammar_mask_c32_%zu", sctx->rows.size());
+    ggml_format_name(row.c16,   "grammar_mask_c16_%zu", sctx->rows.size());
+    ggml_format_name(row.c2,    "grammar_mask_c2_%zu",  sctx->rows.size());
+    ggml_format_name(row.c_big, "grammar_mask_big_%zu", sctx->rows.size());
+    ggml_set_input(row.lo);
+    ggml_set_input(row.hi);
+    ggml_set_input(row.pow2);
+    ggml_set_input(row.c32);
+    ggml_set_input(row.c16);
+    ggml_set_input(row.c2);
+    ggml_set_input(row.c_big);
 
-    grp.p0 = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, W);
-    ggml_format_name(grp.p0, "grammar_mask_piece0_%zu", sctx->inp_groups.size());
-    ggml_set_input(grp.p0);
+    sctx->rows.push_back(std::move(row));
+    const auto & r = sctx->rows.back();
 
-    grp.p1 = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, W);
-    ggml_format_name(grp.p1, "grammar_mask_piece1_%zu", sctx->inp_groups.size());
-    ggml_set_input(grp.p1);
+    // per-token mask bit: bit(t) = bit (t % 32) of word (t / 32).
+    // every intermediate value is below 2^16, so F32 math is exact throughout.
+    ggml_tensor * i       = ggml_arange(ctx, 0.0f, (float) n, 1.0f);
+    ggml_tensor * w       = ggml_floor(ctx, ggml_div(ctx, i, r.c32));              // word index [0, W)
+    ggml_tensor * r32     = ggml_sub(ctx, i, ggml_mul(ctx, w, r.c32));             // bit position [0, 32)
+    ggml_tensor * is_hi   = ggml_clamp(ctx, ggml_sub(ctx, r32, r.c16), 0.0f, 1.0f); // 1.0 iff r32 >= 16
+    ggml_tensor * shift   = ggml_sub(ctx, r32, ggml_mul(ctx, is_hi, r.c16));        // [0, 16)
 
-    grp.p2 = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, W);
-    ggml_format_name(grp.p2, "grammar_mask_piece2_%zu", sctx->inp_groups.size());
-    ggml_set_input(grp.p2);
-
-    grp.pow2 = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 24);
-    ggml_format_name(grp.pow2, "grammar_mask_pow2_%zu", sctx->inp_groups.size());
-    ggml_set_input(grp.pow2);
-
-    grp.c_word  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
-    grp.c_piece = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
-    grp.c_two   = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
-    grp.c_one   = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
-    grp.c_big   = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
-    ggml_set_input(grp.c_word);
-    ggml_set_input(grp.c_piece);
-    ggml_set_input(grp.c_two);
-    ggml_set_input(grp.c_one);
-    ggml_set_input(grp.c_big);
-
-    sctx->inp_groups.push_back(grp);
-    const auto & c = sctx->inp_groups.back();
-
-    // token index space: all values stay below 2^24, so F32 is exact throughout
-    ggml_tensor * i    = ggml_arange(ctx, 0.0f, (float) n, 1.0f);
-    ggml_tensor * w    = ggml_floor(ctx, ggml_div(ctx, i, c.c_word));   // word index
-    ggml_tensor * r    = ggml_sub(ctx, i, ggml_mul(ctx, w, c.c_word));  // bit position in [0, 64)
-    ggml_tensor * lane = ggml_floor(ctx, ggml_div(ctx, r, c.c_piece));  // piece index in {0, 1, 2}
-    ggml_tensor * eff  = ggml_sub(ctx, r, ggml_mul(ctx, lane, c.c_piece)); // bit position in [0, 24)
-
-    // gather the 3 pieces of the mask word containing each token
     ggml_tensor * w_idx = ggml_cast(ctx, w, GGML_TYPE_I32);
-    ggml_tensor * p0    = ggml_reshape_1d(ctx, ggml_get_rows(ctx, ggml_reshape_2d(ctx, c.p0, 1, W), w_idx), n);
-    ggml_tensor * p1    = ggml_reshape_1d(ctx, ggml_get_rows(ctx, ggml_reshape_2d(ctx, c.p1, 1, W), w_idx), n);
-    ggml_tensor * p2    = ggml_reshape_1d(ctx, ggml_get_rows(ctx, ggml_reshape_2d(ctx, c.p2, 1, W), w_idx), n);
+    ggml_tensor * lo    = ggml_reshape_1d(ctx, ggml_get_rows(ctx, ggml_reshape_2d(ctx, r.lo, 1, W), w_idx), n);
+    ggml_tensor * hi    = ggml_reshape_1d(ctx, ggml_get_rows(ctx, ggml_reshape_2d(ctx, r.hi, 1, W), w_idx), n);
 
-    // select the active piece per token: sel_k[j] = (lane[j] == k); note ggml
-    // broadcasts only the second operand, so use scale_bias for "1 - x"
-    ggml_tensor * sel0 = ggml_clamp(ctx, ggml_scale_bias(ctx, ggml_abs(ctx, lane), -1.0f, 1.0f), 0.0f, 1.0f);
-    ggml_tensor * sel1 = ggml_clamp(ctx, ggml_scale_bias(ctx, ggml_abs(ctx, ggml_sub(ctx, lane, c.c_one)), -1.0f, 1.0f), 0.0f, 1.0f);
-    ggml_tensor * sel2 = ggml_clamp(ctx, ggml_scale_bias(ctx, ggml_abs(ctx, ggml_sub(ctx, lane, c.c_two)), -1.0f, 1.0f), 0.0f, 1.0f);
+    // piece = (r32 < 16) ? lo : hi — exact (see above)
+    ggml_tensor * piece = ggml_add(ctx, lo, ggml_mul(ctx, is_hi, ggml_sub(ctx, hi, lo)));
 
-    // exactly one selector is 1.0, so the sum stays below 2^24 and is exact
-    ggml_tensor * piece = ggml_add(ctx,
-            ggml_add(ctx, ggml_mul(ctx, p0, sel0), ggml_mul(ctx, p1, sel1)),
-                       ggml_mul(ctx, p2, sel2));
-
-    // bit = floor(piece / 2^eff) mod 2; division by a power of two is exact in F32
-    ggml_tensor * eff_idx = ggml_cast(ctx, eff, GGML_TYPE_I32);
-    ggml_tensor * pow2    = ggml_reshape_1d(ctx, ggml_get_rows(ctx, ggml_reshape_2d(ctx, c.pow2, 1, 24), eff_idx), n);
-    ggml_tensor * f       = ggml_floor(ctx, ggml_div(ctx, piece, pow2));
-    ggml_tensor * bit     = ggml_sub(ctx, f, ggml_mul(ctx, ggml_floor(ctx, ggml_div(ctx, f, c.c_two)), c.c_two));
+    // bit = floor(piece / 2^shift) mod 2 — exact: division by a power of two is
+    // exact in F32 and piece < 2^16
+    ggml_tensor * pow2v = ggml_reshape_1d(ctx, ggml_get_rows(ctx, ggml_reshape_2d(ctx, r.pow2, 1, 16), ggml_cast(ctx, shift, GGML_TYPE_I32)), n);
+    ggml_tensor * f     = ggml_floor(ctx, ggml_div(ctx, piece, pow2v));
+    ggml_tensor * bit   = ggml_sub(ctx, f, ggml_mul(ctx, ggml_floor(ctx, ggml_div(ctx, f, r.c2)), r.c2));
 
     // allowed tokens keep their logit, disallowed ones drop to about -1e30
-    data->logits = ggml_sub(ctx, data->logits, ggml_mul(ctx, ggml_scale_bias(ctx, bit, -1.0f, 1.0f), c.c_big));
+    data->logits = ggml_sub(ctx, data->logits, ggml_mul(ctx, ggml_scale_bias(ctx, bit, -1.0f, 1.0f), r.c_big));
 }
 
 static void llama_sampler_grammar_backend_set_input(struct llama_sampler * smpl) {
     auto * sctx = (llama_sampler_grammar *) smpl->ctx;
 
-    if (!sctx->grammar || sctx->vocab == nullptr || sctx->inp_groups.empty()) {
+    if (!sctx->grammar || sctx->vocab == nullptr || sctx->rows.empty()) {
         return;
     }
 
-    const int64_t n_vocab = llama_vocab_n_tokens(sctx->vocab);
-    const int64_t W       = (n_vocab + 63) / 64;
+    // all rows carry the current state's mask unless per-row masks for this batch
+    // were configured (speculative verify)
+    if (!sctx->row_masks_set) {
+        const auto & words = grammar_mask_words(*sctx, *sctx->grammar);
+        sctx->row_masks.assign(sctx->rows.size(), words);
+    }
 
-    // determine the allowed tokens from the current grammar state, using the same
-    // semantics as the CPU apply path: a token is allowed iff its logit survives
-    // llama_grammar_apply_impl()
-    if (sctx->mask_scratch.size() != (size_t) n_vocab) {
-        sctx->mask_scratch.resize((size_t) n_vocab);
-        for (int64_t i = 0; i < n_vocab; ++i) {
-            sctx->mask_scratch[i] = { (llama_token) i, 0.0f, 0.0f };
+    const size_t n_masks = sctx->row_masks.size();
+    for (size_t k = 0; k < sctx->rows.size(); ++k) {
+        const auto & words = sctx->row_masks[(k < n_masks) ? k : 0];
+        auto & row = sctx->rows[k];
+
+        if (row.last_words == words) {
+            continue; // same mask as last upload
         }
-    }
+        row.last_words = words;
 
-    llama_token_data_array arr = { sctx->mask_scratch.data(), (size_t) n_vocab, -1, false };
-    llama_grammar_apply_impl(*sctx->grammar, &arr);
-
-    if (sctx->mask_words.size() != (size_t) W) {
-        sctx->mask_words.resize((size_t) W);
-    }
-    std::fill(sctx->mask_words.begin(), sctx->mask_words.end(), 0ULL);
-    for (int64_t i = 0; i < n_vocab; ++i) {
-        if (sctx->mask_scratch[i].logit != -INFINITY) {
-            sctx->mask_words[(size_t) (i / 64)] |= (1ULL << (i % 64));
+        const int64_t W = (int64_t) words.size();
+        if (row.host.size() != (size_t) (2 * W)) {
+            row.host.resize((size_t) (2 * W));
         }
-    }
-
-    // pack the words into F32 pieces and upload them to every group (one per chain instance)
-    std::vector<float> pieces(3 * (size_t) W);
-    for (int64_t j = 0; j < W; ++j) {
-        const uint64_t word = sctx->mask_words[(size_t) j];
-        pieces[j]           = (float) (word & 0x0000000000FFFFFFULL);
-        pieces[W + j]       = (float) ((word >> 24) & 0x0000000000FFFFFFULL);
-        pieces[2 * W + j]   = (float) ((word >> 48) & 0x000000000000FFFFULL);
-    }
-
-    if (sctx->host_pow2.size() != 24) {
-        sctx->host_pow2.resize(24);
-        for (int k = 0; k < 24; ++k) {
-            sctx->host_pow2[k] = (float) (1ULL << k);
+        for (int64_t j = 0; j < W; ++j) {
+            row.host[2 * j]     = (float) (words[j] & 0xFFFFu);
+            row.host[2 * j + 1] = (float) (words[j] >> 16);
         }
-    }
-    if (sctx->host_consts.size() != 5) {
-        sctx->host_consts = { 64.0f, 24.0f, 2.0f, 1.0f, 1e30f };
+
+        ggml_backend_tensor_set(row.lo, row.host.data(), 0, (size_t) W * sizeof(float));
+        ggml_backend_tensor_set(row.hi, row.host.data() + W, 0, (size_t) W * sizeof(float));
+
+        // constants: fixed values, (re)set alongside the mask
+        static const float pow2[16] = { 1.0f, 2.0f, 4.0f, 8.0f, 16.0f, 32.0f, 64.0f, 128.0f,
+                                        256.0f, 512.0f, 1024.0f, 2048.0f, 4096.0f, 8192.0f, 16384.0f, 32768.0f };
+        const float c32   = 32.0f;
+        const float c16   = 16.0f;
+        const float c2    = 2.0f;
+        const float c_big = 1e30f;
+        ggml_backend_tensor_set(row.pow2, pow2,       0, 16 * sizeof(float));
+        ggml_backend_tensor_set(row.c32,  &c32,       0, sizeof(float));
+        ggml_backend_tensor_set(row.c16,  &c16,       0, sizeof(float));
+        ggml_backend_tensor_set(row.c2,   &c2,        0, sizeof(float));
+        ggml_backend_tensor_set(row.c_big, &c_big,    0, sizeof(float));
     }
 
-    for (auto & grp : sctx->inp_groups) {
-        ggml_backend_tensor_set(grp.p0, pieces.data(),            0, (size_t) W * sizeof(float));
-        ggml_backend_tensor_set(grp.p1, pieces.data() + W,        0, (size_t) W * sizeof(float));
-        ggml_backend_tensor_set(grp.p2, pieces.data() + 2 * (size_t) W, 0, (size_t) W * sizeof(float));
-        ggml_backend_tensor_set(grp.pow2,  sctx->host_pow2.data(),  0, 24 * sizeof(float));
-        ggml_backend_tensor_set(grp.c_word,  &sctx->host_consts[0], 0, sizeof(float));
-        ggml_backend_tensor_set(grp.c_piece, &sctx->host_consts[1], 0, sizeof(float));
-        ggml_backend_tensor_set(grp.c_two,   &sctx->host_consts[2], 0, sizeof(float));
-        ggml_backend_tensor_set(grp.c_one,   &sctx->host_consts[3], 0, sizeof(float));
-        ggml_backend_tensor_set(grp.c_big,   &sctx->host_consts[4], 0, sizeof(float));
-    }
+    sctx->row_masks_set = false;
+    sctx->row_masks.clear();
 }
 
 static void llama_sampler_grammar_backend_reset(struct llama_sampler * smpl) {
     auto * sctx = (llama_sampler_grammar *) smpl->ctx;
 
     // the input tensors die with the graph context they were created in
-    sctx->inp_groups.clear();
+    sctx->rows.clear();
+}
+
+void llama_sampler_grammar_set_verify_tokens(struct llama_sampler * smpl, const llama_token * tokens, size_t n_tokens) {
+    auto * sctx = (llama_sampler_grammar *) smpl->ctx;
+    if (!sctx->grammar || tokens == nullptr) {
+        return;
+    }
+
+    // row 0 carries the current state; row k the state after accepting tokens[0..k-1].
+    // advance a copy of the grammar so the live state is untouched until the
+    // host accept loop runs (shares `rules`; stacks/trigger state are copied)
+    auto tmp = *sctx->grammar;
+
+    sctx->row_masks.clear();
+    sctx->row_masks.reserve(n_tokens + 1);
+    sctx->row_masks.push_back(grammar_mask_words(*sctx, *sctx->grammar));
+    for (size_t k = 1; k <= n_tokens; ++k) {
+        llama_grammar_accept_impl(tmp, tokens[k - 1]);
+        sctx->row_masks.push_back(grammar_mask_words(*sctx, tmp));
+    }
+    sctx->row_masks_set = true;
 }
 
 static struct llama_sampler_i llama_sampler_grammar_i = {
