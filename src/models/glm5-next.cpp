@@ -273,7 +273,7 @@ public:
         res &= n_kv              == idx->get_n_kv();
         res &= n_new             == std::max(mctx->get_n_kpool_new(), 1u);
         // the in-place read of the pooled keys is baked into the graph
-        res &= strided           == (fused_lid && mctx->get_kpool_strided());
+        res &= strided           == mctx->get_kpool_strided();
 
         return res;
     }
@@ -294,7 +294,6 @@ public:
     uint32_t n_new = 0;
     uint32_t n_sel = 0;
     uint32_t n_kv  = 0;
-    bool fused_lid = false;
     bool strided   = false; // the indexer reads the pooled keys in place, see get_kpool_strided
 };
 
@@ -313,9 +312,8 @@ llama_model_glm5_next::llm_graph_input_kpool * llama_model_glm5_next::graph::bui
     // 7 Nov 2026: the reservation context counts every pool of the cache as new (131,072 at 2 x 256K), which sized the
     // pooling ops (GET_ROWS [256, 524288] 512 MiB, SOFT_MAX / ADD / CONT 256 MiB each) for a case a real ubatch never
     // reaches: a ubatch completes at most n_tokens/kpool + 1 pools per sequence (the same bound the runtime pads to).
-    // ggml-alloc still grows the buffer if one ever needs more. GLM5N_KPOOL_RESERVE_FULL=1 keeps the full reservation.
-    static const bool reserve_full = [] { const char * e = getenv("GLM5N_KPOOL_RESERVE_FULL"); return e && atoi(e) != 0; }();
-    if (mctx_hyb->get_kpool_reserve() && !reserve_full) {
+    // ggml-alloc still grows the buffer if one ever needs more.
+    if (mctx_hyb->get_kpool_reserve()) {
         n_new = std::min<uint32_t>(n_new, std::max<uint32_t>(1u, (uint32_t) n_tokens / (uint32_t) kpool + cparams.n_seq_max));
     }
 
@@ -337,11 +335,7 @@ llama_model_glm5_next::llm_graph_input_kpool * llama_model_glm5_next::graph::bui
     ggml_build_forward_expand(gf, inp->tail_idxs);
 
     inp->n_kv = n_kv;
-    // GGML_KPOOL_GATHER=1 keeps the per-token gather (A/B and fallback)
-    static const bool gather_forced = getenv("GGML_KPOOL_GATHER") != nullptr && atoi(getenv("GGML_KPOOL_GATHER")) != 0;
-    // the fused lightning indexer is always on since upstream e412c6f46 (cparams.fused_lid removed)
-    inp->fused_lid = !gather_forced;
-    inp->strided   = inp->fused_lid && mctx_hyb->get_kpool_strided();
+    inp->strided   = mctx_hyb->get_kpool_strided();
 
     // selection width: the top pools plus the optional tail, also the sparse attention bound
     {
