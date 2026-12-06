@@ -8,7 +8,11 @@
  * microphone which one transcribes dictation (isDictationModel), and picks it.
  */
 
-import { SETTINGS_KEYS, VOICE_TRANSCRIPTION_MODEL_AUTO } from '#lib/constants/index.ts';
+import {
+	SETTINGS_KEYS,
+	VOICE_DICTATION_MODEL_LABEL,
+	VOICE_TRANSCRIPTION_MODEL_AUTO
+} from '#lib/constants/index.ts';
 import { VoiceInputMode, VoiceModelRole } from '#lib/enums/index.ts';
 import { serverStore } from '#lib/stores/llama-server.svelte.ts';
 // direct imports between stores, not via the barrel, to avoid circular deps
@@ -78,6 +82,44 @@ class VoiceStore {
 		});
 	});
 
+	/**
+	 * A model that could take dictation while none does: a speech-to-text model first, else a
+	 * chat model that hears. Null when the microphone already works or no model can hear.
+	 */
+	readonly suggestedDictationModel = $derived.by(() => {
+		void modelsStore.props.cacheVersion;
+
+		if (!serverStore.isRouterMode || this.dictationModel) return null;
+
+		const hearing = modelsStore.models.filter((option) => this.hasAudio(option.model));
+
+		return (
+			(
+				hearing.find((option) => this.roleOf(option.model) === VoiceModelRole.TRANSCRIPTION) ??
+				hearing[0]
+			)?.model ?? null
+		);
+	});
+
+	/** The conversation's own model cannot hear, so another model has to transcribe for it. */
+	get dictationIsNeeded(): boolean {
+		return !this.hasAudio(modelsStore.activeModelId);
+	}
+
+	/**
+	 * What a menu offers for a model's part in dictation: to link it, keep the one Automatic
+	 * picked, or unlink the one this conversation chose. A menu item is too short to say what
+	 * unlinking frees, and the row's microphone says no more than the menu does - the confirmation
+	 * that opens first is where the memory it gives back is named.
+	 */
+	dictationMenuLabel(model: string): string {
+		if (!this.isDictationModel(model)) return VOICE_DICTATION_MODEL_LABEL.use;
+
+		return this.dictationIsAutomatic
+			? VOICE_DICTATION_MODEL_LABEL.keep
+			: VOICE_DICTATION_MODEL_LABEL.unlink;
+	}
+
 	/** Whether a model has audio input, as far as its props say. */
 	hasAudio(model: string | null): boolean {
 		void modelsStore.props.cacheVersion;
@@ -90,27 +132,52 @@ class VoiceStore {
 		return this.dictationModel === model;
 	}
 
+	/**
+	 * Links a model to the conversation's dictation, as a press on its microphone does. A
+	 * conversation whose model cannot hear has no use for a link to a model that is not loaded,
+	 * so the link loads it too.
+	 */
+	linkDictation(model: string): void {
+		this.useForDictation(model);
+
+		if (this.dictationIsNeeded && !modelsStore.isModelLoaded(model)) {
+			void modelsStore.status
+				.load(model)
+				.catch((error) => console.error('Unable to load the dictation model:', error));
+		}
+	}
+
 	/** What kind of model with audio input a model is, null when it cannot hear. */
 	roleOf(model: string): VoiceModelRole | null {
 		return voiceModelRole(model, this.hasAudio(model));
 	}
 
 	/**
-	 * What a click on a model's microphone does: makes it the model that transcribes
-	 * dictation, or, on the one already chosen, hands the choice back to Automatic.
+	 * Unlinks a model from the conversation's dictation, handing the choice back to Automatic, and
+	 * unloads it when the conversation was the reason it was loaded. The caller asks first.
 	 */
-	toggleDictation(model: string): void {
-		const chosen = !this.dictationIsAutomatic && this.transcriptionSetting.trim() === model;
+	unlinkDictation(model: string): void {
+		this.useForDictation(VOICE_TRANSCRIPTION_MODEL_AUTO);
 
-		settingsStore.updateConfig(
-			SETTINGS_KEYS.VOICE_TRANSCRIPTION_MODEL,
-			chosen ? VOICE_TRANSCRIPTION_MODEL_AUTO : model
-		);
+		if (this.wouldUnloadOnUnlink(model)) {
+			void modelsStore.status
+				.unload(model)
+				.catch((error) => console.error('Unable to unload the dictation model:', error));
+		}
 	}
 
 	/** Makes a model the one that transcribes dictation (Settings > Voice > Transcription model). */
 	useForDictation(model: string): void {
 		settingsStore.updateConfig(SETTINGS_KEYS.VOICE_TRANSCRIPTION_MODEL, model);
+	}
+
+	/**
+	 * Whether unlinking a model from dictation would free its memory: the conversation needed a
+	 * model that hears, so this one was loaded for no other reason. What a press on the
+	 * microphone asks about before it unlinks.
+	 */
+	wouldUnloadOnUnlink(model: string): boolean {
+		return this.dictationIsNeeded && modelsStore.isModelLoaded(model);
 	}
 }
 

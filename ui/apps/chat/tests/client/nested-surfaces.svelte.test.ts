@@ -1,93 +1,77 @@
-// The sidebar's footer is the third of four nested surfaces: the page, the sidebar on it, a
-// group inset in the sidebar and a row in the group. This holds the rule app.css states for
-// them, on what the browser actually renders: a row's corners are concentric with its
-// group's, so its radius is the group's less the padding between their edges.
+// The sidebar's action rows are the third of three nested surfaces: the page, the sidebar on it
+// and a row inset in the sidebar. This holds the rule app.css states for them, on what the browser
+// actually renders: a row's corners are concentric with the sidebar's, its radius being the
+// sidebar's less the padding between their edges - so the rows read as the panel turned under.
 import '../../src/app.css';
 import SidebarNavigationActions from '#lib/components/app/navigation/SidebarNavigation/SidebarNavigationActions.svelte';
-import SidebarNavigationFooter from '#lib/components/app/navigation/SidebarNavigation/SidebarNavigationFooter.svelte';
-import {
-	SETTINGS_KEYS,
-	SIDEBAR_ACTIONS_ITEMS,
-	SIDEBAR_FOOTER_ITEMS
-} from '#lib/constants/index.ts';
+import { SETTINGS_KEYS, SIDEBAR_ACTIONS_ITEMS } from '#lib/constants/index.ts';
 import { settingsStore } from '#lib/stores/index.ts';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { page } from 'vitest/browser';
 import { render } from 'vitest-browser-svelte';
 
+// the strip's px-2: the distance between a row's edge and the sidebar's, which the radius gives up
+const ROW_INSET_PX = 8;
+
 function px(value: string): number {
 	return parseFloat(value);
 }
 
-async function renderFooter() {
-	const screen = render(SidebarNavigationFooter, {});
+/** The pixels the browser makes of a CSS length: a token, a rem, a calc() of either. */
+function resolvePx(value: string): number {
+	const probe = document.createElement('div');
+
+	probe.style.position = 'absolute';
+	probe.style.width = value;
+	document.body.append(probe);
+	const width = probe.getBoundingClientRect().width;
+
+	probe.remove();
+
+	return width;
+}
+
+async function renderActions() {
+	const screen = render(SidebarNavigationActions, { class: 'px-2' });
 	const rows = () => [...screen.container.querySelectorAll<HTMLElement>('[data-slot="button"]')];
 
-	await vi.waitFor(() => expect(rows()).toHaveLength(SIDEBAR_FOOTER_ITEMS.length));
+	await vi.waitFor(() => expect(rows()).toHaveLength(SIDEBAR_ACTIONS_ITEMS.length));
 
-	const group = rows()[0].parentElement?.parentElement;
-
-	if (!group) throw new Error('footer group not rendered');
-
-	return { group, rows: rows() };
+	return { rows: rows(), strip: screen.container.firstElementChild as HTMLElement };
 }
 
 describe('nested surfaces', () => {
-	// the footer is a desktop's and a tablet's: a phone lists its items with the sidebar's actions
 	beforeEach(async () => {
 		await page.viewport(1280, 900);
 
-		// Models and MCP wait behind their settings: show them, so every footer row is measured
+		// Models wait behind their setting: show them, so every action row is measured
 		settingsStore.updateConfig(SETTINGS_KEYS.SHOW_MODELS_MANAGER, true);
-		settingsStore.updateConfig(SETTINGS_KEYS.ENABLE_MCP, true);
 	});
 
-	it('round the footer group from its tokens', async () => {
-		const { group } = await renderFooter();
+	it('round the action rows from the sidebar radius their tokens state', async () => {
+		const { rows } = await renderActions();
 		const root = getComputedStyle(document.documentElement);
-		const style = getComputedStyle(group);
+		const sidebarRadius = resolvePx(root.getPropertyValue('--surface-sidebar-radius'));
 
-		// the tokens resolve, so the group is not left square or unpadded
-		expect(px(style.borderTopLeftRadius)).toBeGreaterThan(0);
-		expect(px(style.paddingTop)).toBeGreaterThan(0);
-		expect(root.getPropertyValue('--surface-group-radius').trim()).not.toBe('');
-		expect(root.getPropertyValue('--surface-group-padding').trim()).not.toBe('');
-	});
-
-	it('keep each footer row concentric with its group', async () => {
-		const { group, rows } = await renderFooter();
-		const style = getComputedStyle(group);
-		const expected = px(style.borderTopLeftRadius) - px(style.paddingTop);
+		// the tokens resolve, so a row is not left square
+		expect(sidebarRadius).toBeGreaterThan(0);
+		expect(root.getPropertyValue('--surface-row-radius').trim()).not.toBe('');
 
 		for (const row of rows) {
-			const radius = getComputedStyle(row).borderTopLeftRadius;
+			const radius = px(getComputedStyle(row).borderTopLeftRadius);
 
-			expect(px(radius), row.textContent ?? '').toBeCloseTo(expected, 1);
+			expect(radius, row.textContent ?? '').toBeCloseTo(sidebarRadius - ROW_INSET_PX, 1);
 		}
 	});
 
-	it('inset each footer row by the group padding the radius accounts for', async () => {
-		const { group, rows } = await renderFooter();
-		const style = getComputedStyle(group);
-		const box = group.getBoundingClientRect();
-		// the hairline border sits outside the padding the radius is reduced by
+	it('inset each action row by the padding its radius accounts for', async () => {
+		const { rows, strip } = await renderActions();
+		const style = getComputedStyle(strip);
+		const box = strip.getBoundingClientRect();
 		const inner = box.left + px(style.borderLeftWidth) + px(style.paddingLeft);
 
 		for (const row of rows) {
-			expect(row.getBoundingClientRect().left).toBeCloseTo(inner, 0);
-		}
-	});
-
-	it('round the top actions of the sidebar like the footer rows', async () => {
-		const { rows: footerRows } = await renderFooter();
-		const expected = getComputedStyle(footerRows[0]).borderTopLeftRadius;
-		const top = render(SidebarNavigationActions, { class: '' });
-		const rows = () => [...top.container.querySelectorAll<HTMLElement>('[data-slot="button"]')];
-
-		await vi.waitFor(() => expect(rows()).toHaveLength(SIDEBAR_ACTIONS_ITEMS.length));
-
-		for (const row of rows()) {
-			expect(getComputedStyle(row).borderTopLeftRadius, row.textContent ?? '').toBe(expected);
+			expect(row.getBoundingClientRect().left, row.textContent ?? '').toBeCloseTo(inner, 0);
 		}
 	});
 });

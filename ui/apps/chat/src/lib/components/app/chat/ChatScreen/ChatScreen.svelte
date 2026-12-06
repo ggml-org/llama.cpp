@@ -287,7 +287,15 @@
 	<div
 		style:--chat-form-bottom-position={chatFormBottomPosition}
 		style:--chat-form-side-inset={chatFormSideInset}
-		class="chat-screen flex grow flex-col min-h-[calc(100dvh-1rem)] md:min-h-[calc(100dvh-var(--chat-tabs-offset,0px))] px-4 md:py-0 pt-(--page-top) pb-48 md:pb-4"
+		class={[
+			'chat-screen flex grow flex-col min-h-[calc(100dvh-1rem)] md:min-h-[calc(100dvh-var(--chat-tabs-offset,0px))] px-4 md:py-0 pt-(--page-top) pb-48',
+			// a chat's form row reaches the window's bottom (it pads itself, see ChatForm). By where
+			// the form is drawn, not by the route: that changes while the form is still in view
+			isFormCentered ? 'md:pb-4' : 'md:pb-0',
+			// the lifted form's row hangs below it; measured from the sticky form's place at the
+			// bottom, it would make an empty page scroll
+			isFormLifted && 'md:overflow-y-clip'
+		]}
 		ondragenter={dragAndDrop.dragHandlers.dragenter}
 		ondragleave={dragAndDrop.dragHandlers.dragleave}
 		ondragover={dragAndDrop.dragHandlers.dragover}
@@ -350,7 +358,8 @@
 				isFormLifted && 'md:[--chat-form-drop:calc(50dvh-1rem-var(--chat-form-resting-height))]',
 				isFormLifted && !uiStore.isComposerExpanded
 					? 'md:bottom-[calc(var(--chat-form-drop)+1rem)]'
-					: 'md:bottom-4',
+					: // the row under the form reaches the bottom and pads itself (see ChatForm)
+						'md:bottom-0',
 				!isFormMoving &&
 					'transition-[left,right,bottom] duration-400 ease-[var(--chat-form-resize-ease,cubic-bezier(0.3,1.12,0.5,1))] max-md:transition-none motion-reduce:transition-none'
 			]}

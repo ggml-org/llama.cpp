@@ -221,9 +221,8 @@ OutputVector translate_get_rows(const NodeContext & context) {
         auto axis = ov::op::v0::Constant::create(ov::element::i32, ov::Shape{}, {1});
         res = std::make_shared<ov::op::v8::Gather>(data, indices, axis, 1);
     } else {
-        // For a tied embedding the same weight also feeds the lm_head matmul. Gathering the
-        // dequantized table would give that dequantization chain a second consumer, forcing the
-        // full table to be materialized; gather the packed rows instead and dequantize those.
+        // For a tied embedding the same weight also feeds the lm_head matmul: gather the packed rows and dequantize those, so the dequantized table does not get a second consumer that forces it to be materialized in full.
+        // The same holds for a 2-bit u2 table, which the plugins do not gather correctly in compressed form.
         if (auto compressed = gather_compressed_rows(data, indices)) {
             res = compressed;
         } else {

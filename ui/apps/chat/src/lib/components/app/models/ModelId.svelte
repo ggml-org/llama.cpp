@@ -3,7 +3,7 @@
 	tags) and leaves out the auxiliary sidecars.
 -->
 <script lang="ts">
-	import { ModelId as LlamaUiModelId } from '@ggml-org/llama-ui/models';
+	import { MODEL_NAME_WEIGHT_CLASS, ModelId as LlamaUiModelId } from '@ggml-org/llama-ui/models';
 	import { TruncatedText } from '#lib/components/app/index.ts';
 	import type { ModelDraftSidecar } from '#lib/enums/index.ts';
 	import { ModelsService } from '#lib/services/models.service.ts';
@@ -43,6 +43,8 @@
 		stackId?: boolean;
 		/** Allow badges to wrap onto new lines instead of truncating. */
 		wrap?: boolean;
+		/** Classes for the name, e.g. a lighter weight in a list under headings. */
+		nameClass?: string;
 		class?: string;
 	}
 
@@ -53,6 +55,7 @@
 		hideQuantization,
 		hideTags,
 		modelId,
+		nameClass = MODEL_NAME_WEIGHT_CLASS,
 		showRaw = undefined,
 		showRawTooltip = false,
 		tags,
@@ -70,7 +73,7 @@
 </script>
 
 {#if resolvedShowRaw}
-	<TruncatedText class="font-medium {className}" showTooltip={false} text={modelId} />
+	<TruncatedText class="{nameClass} {className}" showTooltip={false} text={modelId} />
 {:else}
 	<LlamaUiModelId
 		{...rest}
@@ -78,6 +81,7 @@
 		class={className}
 		draftSidecars={draftSidecars.filter((badge) => !isAuxSidecar(badge.kind))}
 		name={parsed.modelName ?? modelId}
+		{nameClass}
 		org={parsed.orgName ?? undefined}
 		params={hideParameters ? undefined : (parsed.params ?? undefined)}
 		quantization={resolvedHideQuantization ? undefined : (parsed.quantization ?? undefined)}

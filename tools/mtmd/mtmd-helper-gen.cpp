@@ -2521,7 +2521,8 @@ public:
         }
 
         // the speech stop token is the backbone eos, the multilingual speech positions end the stream too
-        if (llama_vocab_is_eog(vocab, sampled) || (mtl && (size_t) ar_idx >= speech_pos.size() / (size_t) n_embd)) {
+        if (llama_vocab_is_eog(vocab, sampled) || (int) codes_buf.size() >= max_new_tokens ||
+            (mtl && (size_t) ar_idx >= speech_pos.size() / (size_t) n_embd)) {
             *out_stop    = true;
             *h_state_out = nullptr;
             return 0;
@@ -2708,6 +2709,8 @@ private:
     // start_text_token and stop_text_token of the reference, only the multilingual prompt uses them
     static constexpr llama_token text_start = 255;
     static constexpr llama_token text_stop  = 0;
+    // max_new_tokens of the reference t3, see mtmd_graph_chatterbox::n_gen_tokens_max
+    static constexpr int max_new_tokens = 1000;
 
     // per-generation state, cleared by reset()
     llama_seq_id seq_id     = 0;
@@ -4250,6 +4253,7 @@ private:
     static constexpr int64_t n_ctx_max    = 24576;
     static constexpr size_t  stream_chunk = 750; // 30 s
     static constexpr size_t  n_latent     = 64;
+    // a tile (vae_core + 2 * vae_halo) must fit in mtmd_graph_yue2_gen::n_vae_rows_max
     static constexpr size_t  vae_core     = 128; // frames kept per tile
     static constexpr size_t  vae_halo     = 16;  // frames of context on each side
     static constexpr size_t  vae_ratio    = 1920;
@@ -4813,7 +4817,7 @@ private:
     static constexpr int32_t     top_k           = 50;
 
     // windows of the flow matching and their crop, see before_denoise.py and decoders.py of the reference
-    static constexpr size_t win_frames = 200;
+    static constexpr size_t win_frames = 200; // see mtmd_graph_music3_gen::n_win_frames_max
     static constexpr size_t win_hop    = 100;
     static constexpr size_t crop_left  = 86;       // latent frames
     static constexpr size_t crop_right = 344 - 86; // latent frames

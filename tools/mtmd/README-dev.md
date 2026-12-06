@@ -61,6 +61,30 @@ We provide a set of helper functions via `mtmd_helper` to make using libmtmd eas
 - Image, audio and video file decoding (for example, decode raw JPEG into RGB bitmap)
 - Manage `llama_batch` and calls to `llama_decode`
 
+## Testing a new model (`test-mtmd-model`)
+
+`tests/test-mtmd-model.cpp` runs every projector type end-to-end with random weights, similar to `tests/test-llama-archs.cpp` on the libllama side. A new projector type must come with a case in this test.
+
+For each projector, the test:
+- builds a tiny mmproj from a hand-written table of GGUF KVs and tensor shapes (`make_mmproj()`), writes it to a temp GGUF and loads it with `mtmd_init_from_file()`, on the CPU and on each GPU backend
+- encodes images and audio clips, runs an `mtmd_audio_stream`, or drives a few audio generation steps
+- fails if a step grows the compute buffer reserved by the warmup (`REALLOC`), if an output is not finite, or if a GPU output differs from the CPU output (NMSE > 1e-4)
+
+Run it with `test-mtmd-model -p <projector regex> -v` (`-v -v` also prints the mtmd logs).
+
+Adding a case:
+1. Write the table from the loader (`load_hparams()` and `load_tensors()` in `mtmd-model.cpp`: a key or tensor without `false` is required) and from the graph in `models/`. Keep the model tiny (n_embd 64, 2 heads, 1-2 layers) but keep the real structure: patch size, merge factors, and at least one layer of each type
+2. Set what the test runs and checks:
+    - `tm.vision` / `tm.audio`: encode the default inputs, which include images above the default cap and audio longer than one chunk. Override them with `tm.image_sizes` / `tm.audio_seconds` only if the model needs it
+    - `tm.stream`: for the models supported by `mtmd_support_audio_stream()`
+    - `tm.gen`: a driver that runs the real pipeline for a few steps, the same way `mtmd-helper-gen.cpp` does (GEN_CODE then GEN_WAV), with fixed inputs in place of the backbone. It must be deterministic (fixed seed, greedy), so that the backends can be compared
+    - `tm.n_embd_out`: the output size, also used as `n_embd` of the test text model. Set `tm.text_mrope` if the projector needs an M-RoPE text model
+3. For an mmproj with several modalities (e.g. a gen model with its speaker encoder), use the `mixed = true` argument of `add_vision_kv()` / `add_audio_kv()` / `add_gen_audio_kv()`
+
+The no-realloc rule: the warmup must reserve the worst-case graph of every step the model can run. The image size is capped by `set_default_max_tokens()`, and the warmup uses that cap. Audio and gen steps must have a bounded size (chunking, fixed blocks), and the warmup must reserve their largest graph.
+
+A case that fails because of a known bug in mtmd keeps its table and sets `tm.todo = "reason"`: it is skipped and the reason is printed. The reason must be precise (which graph or step, which sizes), so that it can be fixed in a follow-up. A new model must not add a TODO.
+
 ## Audio generation support
 
 Audio generation is added to mtmd in PR [#26254](https://github.com/ggml-org/llama.cpp/pull/26254)
@@ -145,9 +169,10 @@ G2P in jinja has limits, mostly for languages other than English (no lexicon, or
     - 60% changes inside `mtmd-helper-gen.cpp`
     - 10% changes inside `libmtmd` core (`mtmd-model`, `mtmd-subcontext`, `models/`)
     - The rest downstream code (CLI, server) should have no changes at all
-5. Validate with several concurrent requests on `llama-server` (e.g. `-np 2`, one plain and one streaming request at the same time), not only with `llama-tts`
+5. Add a case in `tests/test-mtmd-model.cpp`, see [Testing a new model](#testing-a-new-model-test-mtmd-model)
+6. Validate with several concurrent requests on `llama-server` (e.g. `-np 2`, one plain and one streaming request at the same time), not only with `llama-tts`
     - The server interleaves the slots on one `llama_context`, so a pipeline must copy what it needs (hidden state, logits) right after its own decode, not read it at the next step
-6. Update usage documentation in `docs/multimodal/tts.md`
+7. Update usage documentation in `docs/multimodal/tts.md`
 
 IMPORTANT: If your model needs changes that don't fit the existing infrastructure, **open an issue first for discussion**.
 

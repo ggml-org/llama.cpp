@@ -103,9 +103,9 @@ it('sorts by context with family grouping on', async () => {
 	expect(ascending).not.toEqual(descending);
 });
 
-it('lists the favorited quants of a repo as flat rows', async () => {
-	// one quant of the beta repo is a favorite, the other stays with the repo
-	modelsStore.favoriteModelIds = new Set(['org/alpha-8b:Q4_K_M', 'org/beta-8b:Q4_K_M']);
+it('carries a favorited model to the favorites block with the quants it has', async () => {
+	// the heart belongs to the model, so favoriting one of its quants favorites them all
+	modelsStore.favoriteModelIds = new Set(['org/alpha-8b:Q4_K_M', 'org/beta-8b:Q8_0']);
 
 	const screen = await renderWithModels([
 		modelsWithoutContext[0],
@@ -114,12 +114,11 @@ it('lists the favorited quants of a repo as flat rows', async () => {
 		modelsWithoutContext[2]
 	]);
 
-	// the favorite quant is a model row of its own, not a repo with subitems
-	expect(screen.container.textContent).not.toContain('2 quants available');
+	// the family travels whole, so its row is the repo with its two quants under it
+	expect(screen.container.textContent).toContain('2 quants available');
 
-	// the repo appears once in favorites for its favorited quant and once in the
-	// local block for the quant left behind
-	expect(screen.getByText(/beta\s+8B/).elements().length).toBe(2);
+	// and it travels once: the repo is not left behind in the local block either
+	expect(screen.getByText(/beta\s+8B/).elements().length).toBe(1);
 });
 
 /** A router listing entry carrying only the meta context. */
