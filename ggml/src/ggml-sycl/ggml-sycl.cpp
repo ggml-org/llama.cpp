@@ -9256,7 +9256,6 @@ struct ggml_sycl_p2p_pending_t {
 };
 static ggml_sycl_p2p_pending_t g_sycl_p2p_pending[64];   // by device id; written by the all-reduce, taken by the device's next graph
 static std::atomic<int>        g_sycl_p2p_pending_n{ 0 };
-static std::atomic<uint64_t>   g_sycl_p2p_addfuse_fused{ 0 }, g_sycl_p2p_addfuse_plain{ 0 }, g_sycl_p2p_addfuse_inplace{ 0 };
 
 static bool ggml_sycl_tp_p2p_addfuse() {
     static const bool v = [] { const char * e = getenv("GGML_SYCL_TP_P2P_ADDFUSE"); return e && atoi(e) != 0; }();
@@ -9293,7 +9292,6 @@ static void ggml_sycl_p2p_pending_run(ggml_sycl_p2p_pending_t & p, float * h, co
                 acc       = acc + (float) b[idx];
                 o[idx]    = acc;
             });
-            g_sycl_p2p_addfuse_plain.fetch_add(1, std::memory_order_relaxed);
         } else if (h == o) {
             q->parallel_for(sycl::range<1>(nelem), [=](sycl::id<1> idx) {
 #pragma clang fp reassociate(off)
@@ -9304,8 +9302,6 @@ static void ggml_sycl_p2p_pending_run(ggml_sycl_p2p_pending_t & p, float * h, co
                 acc       = acc + (float) b[idx];
                 o[idx]    = acc + r[idx];
             });
-            g_sycl_p2p_addfuse_fused.fetch_add(1, std::memory_order_relaxed);
-            g_sycl_p2p_addfuse_inplace.fetch_add(1, std::memory_order_relaxed);
         } else {
             q->parallel_for(sycl::range<1>(nelem), [=](sycl::id<1> idx) {
 #pragma clang fp reassociate(off)
@@ -9318,7 +9314,6 @@ static void ggml_sycl_p2p_pending_run(ggml_sycl_p2p_pending_t & p, float * h, co
                 o[idx] = acc;
                 h[idx] = acc + rv;
             });
-            g_sycl_p2p_addfuse_fused.fetch_add(1, std::memory_order_relaxed);
         }
     } else if (h == nullptr) {
         q->parallel_for(sycl::range<1>(nelem), [=](sycl::id<1> idx) {
@@ -9330,7 +9325,6 @@ static void ggml_sycl_p2p_pending_run(ggml_sycl_p2p_pending_t & p, float * h, co
             }
             o[idx] = acc;
         });
-        g_sycl_p2p_addfuse_plain.fetch_add(1, std::memory_order_relaxed);
     } else if (h == o) {
         // the ADD writes in place of the combined tensor: nothing else reads the sum
         q->parallel_for(sycl::range<1>(nelem), [=](sycl::id<1> idx) {
@@ -9342,8 +9336,6 @@ static void ggml_sycl_p2p_pending_run(ggml_sycl_p2p_pending_t & p, float * h, co
             }
             o[idx] = acc + r[idx];
         });
-        g_sycl_p2p_addfuse_fused.fetch_add(1, std::memory_order_relaxed);
-        g_sycl_p2p_addfuse_inplace.fetch_add(1, std::memory_order_relaxed);
     } else {
         q->parallel_for(sycl::range<1>(nelem), [=](sycl::id<1> idx) {
             float own = o[idx];
@@ -9356,18 +9348,12 @@ static void ggml_sycl_p2p_pending_run(ggml_sycl_p2p_pending_t & p, float * h, co
             o[idx] = acc;
             h[idx] = acc + rv;
         });
-        g_sycl_p2p_addfuse_fused.fetch_add(1, std::memory_order_relaxed);
     }
     if (zeCommandListAppendSignalEvent(p.cl, p.done) != ZE_RESULT_SUCCESS) {
         GGML_ABORT("[sycl-tp] p2p: signal failed");
     }
     p.valid = false;
     g_sycl_p2p_pending_n.fetch_sub(1, std::memory_order_release);
-    const uint64_t nf = g_sycl_p2p_addfuse_fused.load(std::memory_order_relaxed), np = g_sycl_p2p_addfuse_plain.load(std::memory_order_relaxed);
-    if ((nf + np) % 15000 == 3000) {
-        fprintf(stderr, "[sycl-tp] p2p addfuse: %llu ring adds fused with the next ADD (%llu of them written in place of the combined tensor), %llu submitted alone\n",
-                (unsigned long long) nf, (unsigned long long) g_sycl_p2p_addfuse_inplace.load(std::memory_order_relaxed), (unsigned long long) np);
-    }
 }
 
 // the first node a graph launches (nullptr: the graph launches nothing): a pending ring add of this device goes first.
