@@ -405,20 +405,6 @@ struct server_batch {
 // is never sampled or accepted, and leaves with the rejected draft tail in the seq_rm after the verification (the
 // rollback stays inside the recurrent snapshots: rows per slot <= n_rs_seq + 1). Token selection is untouched; only
 // the batch shape changes.
-enum srv_eq_stat {
-    SRV_EQ_STEPS = 0,   // steps with two or more generating slots
-    SRV_EQ_EQUAL,       //   rows already equal
-    SRV_EQ_PADDED,      //   padded to equal rows
-    SRV_EQ_PAD_ROWS,    //     padding rows added
-    SRV_EQ_NO_DRAFT,    //   not padded: a slot has no draft this step
-    SRV_EQ_KIND,        //   a slot that cannot take padding (replayed draft, embedding / audio input)
-    SRV_EQ_READING,     //   another slot is reading a prompt
-    SRV_EQ_LONG,        //   longest draft > n_rs_seq (or the memory has no snapshot rollback)
-    SRV_EQ_CAP,         //   a slot would need more than N padding rows
-    SRV_EQ_CTX,         //   no room left in a slot's context
-    SRV_EQ_COUNT
-};
-static int64_t g_srv_eq[SRV_EQ_COUNT] = {};
 static int srv_eq_rows() {
     static const int n = [] { const char * e = getenv("LLAMA_SRV_EQ_ROWS"); return e ? std::max(0, atoi(e)) : 0; }();
     return n;
@@ -494,27 +480,17 @@ struct server_slot {
     // the last spec_replay_n tokens of prompt.tokens are not in the context memory: a rejected long draft was rolled back
     // to the rollback point before them; they are decoded again at the start of the slot's next batch
     int32_t spec_replay_n = 0;
-    // per task: verify batches on strided snapshots, their partial rejections, how many of those hit a rollback point,
-    // tokens decoded again
-    uint64_t n_rs_strided = 0;
-    uint64_t n_rs_rollback = 0;
-    uint64_t n_rs_rollback_exact = 0;
-    uint64_t n_rs_replay_tok = 0;
     // LLAMA_SPEC_COPY_ONLY=N (opt-in, unset / 0 = off): with N or more slots generating, a draft longer than the target's
     // n_rs_seq is allowed only while the slot copies: its last verify was an n-gram draft of at least n_rs_seq tokens,
     // fully accepted. Otherwise the draft is cut to n_rs_seq tokens, so the slot's rows stay within the plain rollback
     // planes (no strided snapshots, no tokens decoded again) and equal to the other slots' MTP rows (one ubatch per step
     // instead of one per slot, see LLAMA_SRV_EQ_ROWS). Token selection is untouched; only the draft length changes.
     bool     spec_copy_run   = false;
-    uint64_t n_copy_capped   = 0; // per task: drafts cut to n_rs_seq
-    uint64_t n_copy_long     = 0; // per task: steps allowed a long draft because the slot copies
     // LLAMA_SPEC_COPY_STRICT=1 (opt-in, needs LLAMA_SPEC_COPY_ONLY=N; unset / 0 = COPY_ONLY as above): with N or more slots
     // generating, no slot verifies more than n_rs_seq + 1 rows, also not in a copy run: the draft is cut to
     // n_rs_seq - (tokens decoded again in front of it), so every pair step stays on the plain rollback planes (no strided
     // snapshots, no new replay) and can be padded to equal rows. Long drafts resume when fewer than N slots generate.
     // LLAMA_SPEC_COPY_STRICT=2: the same, except in steps where every generating slot is in a copy run (see below).
-    uint64_t n_strict_copy   = 0; // per task: copy-run drafts cut (COPY_ONLY alone would have allowed them long)
-    uint64_t n_strict_replay = 0; // per task: drafts cut below n_rs_seq because of tokens decoded again
 
     // LLAMA_SRV_SPEC_GREEDY_FAST: whether the sampler of the current task is greedy-equivalent (and its -inf mask)
     int                  greedy_fast_task = -1;
@@ -525,18 +501,6 @@ struct server_slot {
     bool spec_tape_armed = false;
     // LLAMA_SRV_SPEC_TAPE_DEVCKPT: its checkpoint is on the cards (in mode 1 the host checkpoint is stale)
     bool spec_tape_devsaved = false;
-
-    void eq_print() const {
-        if (srv_eq_rows() <= 0) {
-            return;
-        }
-        const int64_t * c = g_srv_eq;
-        SLT_INF(*this, "eq-rows (server-wide, LLAMA_SRV_EQ_ROWS=%d): steps with 2+ generating slots %lld | rows equal %lld | padded %lld (padding rows %lld) | "
-                "not padded: no draft %lld, slot kind %lld, a slot reads a prompt %lld, draft > n_rs_seq %lld, pad cap %lld, context %lld\n",
-                srv_eq_rows(), (long long) c[SRV_EQ_STEPS], (long long) c[SRV_EQ_EQUAL], (long long) c[SRV_EQ_PADDED], (long long) c[SRV_EQ_PAD_ROWS],
-                (long long) c[SRV_EQ_NO_DRAFT], (long long) c[SRV_EQ_KIND], (long long) c[SRV_EQ_READING], (long long) c[SRV_EQ_LONG],
-                (long long) c[SRV_EQ_CAP], (long long) c[SRV_EQ_CTX]);
-    }
 
     // TODO: move members that belong to the task (such as `generated`, `has_new_line`) to task_results_state
     //       see https://github.com/ggml-org/llama.cpp/pull/18283#issuecomment-3710175837
@@ -682,10 +646,7 @@ struct server_slot {
         }
         spec_rs_strided = false;
         spec_replay_n   = 0;
-        n_rs_strided = n_rs_rollback = n_rs_rollback_exact = n_rs_replay_tok = 0;
         spec_copy_run = false;
-        n_copy_capped = n_copy_long = 0;
-        n_strict_copy = n_strict_replay = 0;
 
         if (spec_tape_armed) {
             llama_spec_tape_disarm(ctx_tgt, id);
@@ -1142,25 +1103,8 @@ struct server_slot {
                     "     acc per pos = (%s)\n", acceptance_rates_per_pos.c_str());
         }
 
-        if (n_rs_strided > 0) {
-            SLT_INF(*this, "rs-stride: %llu verify batches on strided snapshots, %llu partly rejected "
-                    "(%llu at a rollback point, %llu with %llu tokens decoded again)\n",
-                    (unsigned long long) n_rs_strided, (unsigned long long) n_rs_rollback,
-                    (unsigned long long) n_rs_rollback_exact, (unsigned long long) (n_rs_rollback - n_rs_rollback_exact),
-                    (unsigned long long) n_rs_replay_tok);
-        }
-        if (n_copy_capped + n_copy_long > 0) {
-            SLT_INF(*this, "copy-only: %llu drafts cut to n_rs_seq (other slots generating, no copy run), %llu long drafts allowed in a copy run\n",
-                    (unsigned long long) n_copy_capped, (unsigned long long) n_copy_long);
-        }
-        if (n_strict_copy + n_strict_replay > 0) {
-            SLT_INF(*this, "copy-strict: %llu copy-run drafts cut to n_rs_seq, %llu drafts cut below n_rs_seq for tokens decoded again\n",
-                    (unsigned long long) n_strict_copy, (unsigned long long) n_strict_replay);
-        }
-
         common_speculative_print_stats(spec);
 
-        eq_print();
     }
 
     json to_json(bool only_metrics = false) const {
@@ -4528,7 +4472,7 @@ private:
         int spec_cap = INT32_MAX;
         // LLAMA_SPEC_COPY_ONLY (see server_slot::spec_copy_run)
         static const int spec_copy_only = [] { const char * e = getenv("LLAMA_SPEC_COPY_ONLY"); return e ? std::max(0, atoi(e)) : 0; }();
-        // LLAMA_SPEC_COPY_STRICT (see server_slot::n_strict_copy)
+        // LLAMA_SPEC_COPY_STRICT (see server_slot::spec_copy_run)
         static const int spec_copy_strict = [] { const char * e = getenv("LLAMA_SPEC_COPY_STRICT"); return e ? std::max(0, atoi(e)) : 0; }();
         int n_gen_copy = 0;
         bool all_copy  = true; // LLAMA_SPEC_COPY_STRICT=2: every generating slot is in a copy run
@@ -4594,23 +4538,13 @@ private:
                         const int n_rs  = (int) llama_n_rs_seq(ctx_tgt);
                         const int n_cap = std::max(0, n_rs - slot.spec_replay_n);
                         if (n_draft_max > n_cap) {
-                            if (n_cap < n_rs) {
-                                slot.n_strict_replay++;
-                            } else if (slot.spec_copy_run) {
-                                slot.n_strict_copy++;
-                            } else {
-                                slot.n_copy_capped++;
-                            }
                             n_draft_max = n_cap;
                         }
                     } else if (spec_copy_only > 0 && n_gen_copy >= spec_copy_only && slot.spec_draft.empty()) {
                         const int n_rs = (int) llama_n_rs_seq(ctx_tgt);
                         if (n_draft_max > n_rs) {
-                            if (slot.spec_copy_run) {
-                                slot.n_copy_long++;
-                            } else {
+                            if (!slot.spec_copy_run) {
                                 n_draft_max = n_rs;
-                                slot.n_copy_capped++;
                             }
                         }
                     }
@@ -4770,7 +4704,6 @@ private:
                 if (rs_rows > 0 && n_rows > (size_t) llama_n_rs_seq(ctx_tgt) + 1) {
                     GGML_ASSERT(n_rows <= rs_rows);
                     slot.spec_rs_strided = true;
-                    slot.n_rs_strided++;
                 }
             }
 
@@ -4829,7 +4762,7 @@ private:
             }
         });
 
-        // LLAMA_SRV_EQ_ROWS (arc/two-conv-host): equal rows for all generating slots, see srv_eq_stat
+        // LLAMA_SRV_EQ_ROWS (arc/two-conv-host): equal rows for all generating slots
         for (auto * s : generating) {
             s->spec_n_pad = 0;
         }
@@ -4858,26 +4791,10 @@ private:
             for (auto & s : slots) {
                 reading = reading || s.state == SLOT_STATE_PROCESSING_PROMPT || s.state == SLOT_STATE_STARTED;
             }
-            g_srv_eq[SRV_EQ_STEPS]++;
-            if (l_min == l_max) {
-                g_srv_eq[SRV_EQ_EQUAL]++;
-            } else if (!all_draft) {
-                g_srv_eq[SRV_EQ_NO_DRAFT]++;
-            } else if (!plain) {
-                g_srv_eq[SRV_EQ_KIND]++;
-            } else if (reading) {
-                g_srv_eq[SRV_EQ_READING]++;
-            } else if (l_max > n_rs) {
-                g_srv_eq[SRV_EQ_LONG]++;
-            } else if (l_tgt - l_min > (size_t) srv_eq_rows()) {
-                g_srv_eq[SRV_EQ_CAP]++;
-            } else if (!room) {
-                g_srv_eq[SRV_EQ_CTX]++;
-            } else {
-                g_srv_eq[SRV_EQ_PADDED]++;
+            if (l_min != l_max && all_draft && plain && !reading && l_max <= n_rs &&
+                l_tgt - l_min <= (size_t) srv_eq_rows() && room) {
                 for (auto * s : generating) {
                     s->spec_n_pad = (int32_t) (l_tgt - s->spec_draft.size());
-                    g_srv_eq[SRV_EQ_PAD_ROWS] += s->spec_n_pad;
                 }
             }
         }
@@ -6139,9 +6056,6 @@ private:
                                 slot.id, (int) p_rm, ids.size() - 1, n_draft, (int) p_floor);
                     }
                     slot.spec_replay_n = (int32_t) (p_rm - p_floor);
-                    slot.n_rs_rollback++;
-                    slot.n_rs_rollback_exact += slot.spec_replay_n == 0 ? 1 : 0;
-                    slot.n_rs_replay_tok     += (uint64_t) slot.spec_replay_n;
                     if (slot.spec_replay_n > 0) {
                         common_speculative_set_replay(spec.get(), slot.id, slot.spec_replay_n, p_floor);
                     }
