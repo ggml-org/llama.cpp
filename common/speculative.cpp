@@ -32,15 +32,6 @@
 #define SPEC_VOCAB_MAX_SIZE_DIFFERENCE  128
 #define SPEC_VOCAB_CHECK_START_TOKEN_ID 5
 
-// LLAMA_SPEC_PROB_AUTO=1 (default 0, only with --spec-draft-sampling probabilistic): the MTP draft chain is no longer
-// switched off for the whole process; a slot that verifies by match (no result_q: the server sets it only for a
-// temperature > 0 task, slot.use_spec_rejection) drafts the argmax as in greedy mode and may chain / be staggered,
-// while a sampled slot (result_q set) keeps the step-by-step probabilistic draft
-static bool spec_prob_auto() {
-    static const bool on = [] { const char * e = getenv("LLAMA_SPEC_PROB_AUTO"); return e != nullptr && atoi(e) != 0; }();
-    return on;
-}
-
 // Rebuild seq_id's draft sampler at the target's temperature: rejection weighs q against p, so
 // both have to sample alike. Only temp and seed carry over; the draft keeps its own top_k.
 static void spec_retune(
@@ -2024,7 +2015,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     bool chain_refused = false; // llama_set_mtp_chain refused a chain: this context / model cannot run one
 
     bool mtp_chain_ready(llama_seq_id seq_id, int32_t n_max) const override {
-        if (!chain_on || chain_refused || (params.probabilistic && !spec_prob_auto()) || seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
+        if (!chain_on || chain_refused || params.probabilistic || seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
             return false;
         }
         // as draft_cap() without LLAMA_MTP_NMAX_LONG (that one needs the draft position; a shorter cap of 2+ still chains)
@@ -2840,7 +2831,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         // continues where the chain ended early (a tie between the device argmax and the host's choice, or a token
         // without a device embedding row), so the drafts are those of the loop
         llama_seq_id chain_seq  = -1;
-        if (chain_on && !chain_suppress && n_drafting == 1 && !(params.probabilistic && !spec_prob_auto())) {
+        if (chain_on && !chain_suppress && n_drafting == 1 && !params.probabilistic) {
             for (llama_seq_id s = 0; s < (llama_seq_id) n_seq; ++s) {
                 if (drafting[s]) {
                     chain_seq = s;
@@ -4474,13 +4465,6 @@ common_speculative * common_speculative_init(common_params_speculative & params,
     if (params.draft.probabilistic && params.draft.p_min > 0.0f && uses_p_min) {
         LOG_WRN("%s: --spec-draft-p-min %.2f stops sampled drafts early, consider setting it to 0 with --spec-draft-sampling probabilistic\n",
                 __func__, (double) params.draft.p_min);
-    }
-
-    // the effective draft-sampling mode, once per server (only when one of its parts is on: the release log stays as it was)
-    if (params.draft.probabilistic || spec_prob_auto()) {
-        LOG_WRN("%s: draft sampling: probabilistic %s, LLAMA_SPEC_PROB_AUTO %d%s\n", __func__,
-                params.draft.probabilistic ? "on" : "off",
-                (int) spec_prob_auto(),    spec_prob_auto()    && !params.draft.probabilistic ? " (no effect)" : "");
     }
 
     common_speculative_ptr result(new common_speculative {

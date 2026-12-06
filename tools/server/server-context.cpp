@@ -135,7 +135,7 @@ static bool srv_stagger_mtp() {
 // LLAMA_SRV_STAGGER_MTP_TEMP=1 (stagger-temp; off by default; with LLAMA_SRV_STAGGER_MTP=1): an MTP slot with temperature
 // > 0 may be staggered like a temperature-0 slot. Its drafts are greedy and verified by sample-and-match, so the
 // temperature does not touch the draft; a slot with a probabilistic draft is not covered by this switch (prose-combo:
-// stg_eligible keeps it on the shared batch unless LLAMA_SRV_STAGGER_PROB=1). Unset:
+// stg_eligible keeps it on the shared batch). Unset:
 // every slot with temperature > 0 stays on the shared batch (use_spec_rejection()). Effect on speed: to be measured
 static bool srv_stagger_mtp_temp() {
     static const bool on = [] { const char * e = getenv("LLAMA_SRV_STAGGER_MTP_TEMP"); return e != nullptr && atoi(e) != 0; }();
@@ -149,23 +149,6 @@ static bool srv_stagger_mtp_temp() {
 static int srv_stg_host_logits() {
     static const int n = [] { const char * e = getenv("LLAMA_SRV_STG_HOST_LOGITS"); return e ? std::max(0, atoi(e)) : 0; }();
     return n;
-}
-// LLAMA_SRV_STAGGER_PROB=1 (prose-combo; off by default; needs LLAMA_SRV_STAGGER_MTP=1, --spec-draft-sampling probabilistic
-// and LLAMA_SPEC_PROB_AUTO=1): a sampled slot (temperature > 0, probabilistic MTP draft, verified by rejection) is staggered
-// like a chained MTP slot. Its draft does not chain (the chain feeds the card's argmax; a sampled draft draws on the host
-// from q), so it runs step by step inside the staggered step: per draft step one decode of the draft context (direct, on
-// the calling thread, LLAMA_SRV_STAGGER_DRAFT_DIRECT) and one host draw. It is counted apart from the chained steps and
-// not held back by the early-chain-end damping. Use it with LLAMA_SRV_STG_HOST_LOGITS >= n-max + 1 so the verify rows
-// reach the host with the step's own decode. Unset: a sampled slot whose last draft was an MTP draft (or that has not
-// drafted yet) is not staggered, not even with LLAMA_SRV_STAGGER_MTP_TEMP=1: it sends the iteration to the shared batch,
-// as on prose-draft. The n-gram test in stg_eligible comes first, though, and with --spec-type
-// ngram-mod,draft-mtp a sampled slot whose last draft was an n-gram draft is staggered whatever this switch says (as on
-// prose-draft); if the n-gram drafter then finds nothing, the MTP drafter makes a probabilistic draft (step by
-// step, q kept, verified by rejection) inside that staggered step (stg_queue), and the slot's next iteration is decided
-// by the MTP branch again. The gate order is left as measured
-static bool srv_stagger_prob() {
-    static const bool on = [] { const char * e = getenv("LLAMA_SRV_STAGGER_PROB"); return e != nullptr && atoi(e) != 0; }();
-    return on;
 }
 static int srv_stagger_mtp_min() {
     static const int v = [] { const char * e = getenv("LLAMA_SRV_STAGGER_MTP_MIN"); return e ? std::max(2, atoi(e)) : 3; }();
@@ -1534,7 +1517,6 @@ private:
     bool              stg_ok = false;
     bool              stg_mtp_ok = false; // stagger-chain: LLAMA_SRV_STAGGER_MTP accepted at load
     int               stg_host_rows = 0;  // stagger-temp: LLAMA_SRV_STG_HOST_LOGITS accepted at load (0 = off)
-    bool              stg_prob_ok = false; // prose-combo: LLAMA_SRV_STAGGER_PROB accepted at load
     std::vector<bool> stg_allow;
     std::vector<int>  stg_order;
 
@@ -2119,32 +2101,6 @@ private:
                             stg_host_rows = srv_stg_host_logits();
                             SRV_INF("LLAMA_SRV_STG_HOST_LOGITS: on, staggered steps of up to %d rows without the greedy fast path copy their logits to the host with the decode\n",
                                     stg_host_rows);
-                        }
-                    }
-                    // prose-combo: sampled (probabilistic-draft) slots join the staggering
-                    if (srv_stagger_prob()) {
-                        const char * ea = getenv("LLAMA_SPEC_PROB_AUTO");
-                        const char * why_prob = nullptr;
-                        if (!stg_mtp_ok) {
-                            why_prob = "needs LLAMA_SRV_STAGGER_MTP=1 (accepted)";
-                        } else if (!params_base.speculative.draft.probabilistic) {
-                            why_prob = "needs --spec-draft-sampling probabilistic";
-                        } else if (ea == nullptr || atoi(ea) == 0) {
-                            why_prob = "needs LLAMA_SPEC_PROB_AUTO=1";
-                        }
-                        if (why_prob) {
-                            SRV_WRN("LLAMA_SRV_STAGGER_PROB: off (%s)\n", why_prob);
-                        } else {
-                            stg_prob_ok = true;
-                            const int n_rows_step = params_base.speculative.draft.n_max + 1;
-                            SRV_INF("LLAMA_SRV_STAGGER_PROB: on, sampled slots (probabilistic draft, rejection verify) are staggered, "
-                                    "drafting step by step on their lane; verify logits with the decode: %s\n",
-                                    stg_host_rows >= n_rows_step ? "yes (LLAMA_SRV_STG_HOST_LOGITS)" : "NO, rows are fetched when sampled");
-                            if (stg_host_rows < n_rows_step) {
-                                SRV_WRN("LLAMA_SRV_STAGGER_PROB: LLAMA_SRV_STG_HOST_LOGITS=%d < n-max + 1 = %d: a sampled step's verify rows "
-                                        "are read back one by one (each read waits for the card's whole worker queue)\n",
-                                        stg_host_rows, n_rows_step);
-                            }
                         }
                     }
                     if (srv_stagger2()) {
@@ -4347,23 +4303,16 @@ private:
             // the MTP slot's draft decodes would wait behind the n-gram slot's long verify on card 3
             if (srv_stagger_policy() == 1) {
                 // prose-combo: a sampled slot (temperature > 0 with --spec-draft-sampling probabilistic) drafts from q
-                // step by step and never chains; with LLAMA_SPEC_PROB_AUTO=1 mtp_chain_ready() no longer refuses it, so
-                // it is kept off the chained-MTP branch below (and off LLAMA_SRV_STAGGER_MTP_TEMP) unless
-                // LLAMA_SRV_STAGGER_PROB=1 was accepted at load. NOTE: the n-gram test comes first, so a sampled slot
-                // whose LAST draft was an n-gram draft counts as an n-gram slot and is staggered with or without the
-                // switch (as on prose-draft); if the n-gram drafter finds nothing in that step, the MTP drafter
+                // step by step and never chains, so it is kept off the chained-MTP branch below (and off
+                // LLAMA_SRV_STAGGER_MTP_TEMP). NOTE: the n-gram test comes first, so a sampled slot
+                // whose LAST draft was an n-gram draft counts as an n-gram slot and is staggered (as on onecard/prose-draft);
+                // if the n-gram drafter finds nothing in that step, the MTP drafter
                 // makes a probabilistic draft inside stg_queue. Order kept on purpose (the measured behaviour)
                 const bool prob_slot = slot.use_spec_rejection() && params_base.speculative.draft.probabilistic;
                 if (srv_spec_type_is_ngram(common_speculative_last_type(spec.get(), slot.id))) {
                     ngram = true;
                 } else if (prob_slot) {
-                    if (stg_prob_ok && common_speculative_mtp_chain_ready(spec.get(), slot.id, 0)) {
-                        // LLAMA_SRV_STAGGER_PROB: staggered like a chained MTP slot (MTP_MIN / MIXED apply), but not
-                        // held back by the early-chain-end damping (a step-by-step draft is its normal mode)
-                        n_mtp_chain++;
-                    } else {
-                        mtp = true;
-                    }
+                    mtp = true;
                 } else if (stg_mtp_ok && (!slot.use_spec_rejection() || srv_stagger_mtp_temp()) &&
                            common_speculative_mtp_chain_ready(spec.get(), slot.id, 0)) {
                     // stagger-chain: the next MTP draft runs as one chained decode (one wait for card 3 per step)
