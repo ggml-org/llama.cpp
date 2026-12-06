@@ -148,8 +148,8 @@ static int srv_spec_tape_mode() {
 // LLAMA_SRV_SPEC_IDS_ONLY: 0 (unset) = logits of every output row read back as before; 1 = for decodes with 2 or more
 // outputs the target graph computes each row's argmax code on the card (llama_set_ids_readback) and the logits stay on
 // the card until a reader asks for them; verify rows of a greedy-equivalent slot take the code's token when it is
-// unique, finite, unmasked and the row is a passthrough row (implies LLAMA_SRV_SPEC_GREEDY_FAST); 2 = self-check (codes
-// and logits read back, tokens as with the logits, every difference counted). LLAMA_SRV_SPEC_IDS_ROWS = rows kept on
+// unique, finite, unmasked and the row is a passthrough row (implies LLAMA_SRV_SPEC_GREEDY_FAST).
+// LLAMA_SRV_SPEC_IDS_ROWS = rows kept on
 // the card per decode (default 512; ~0.95 MiB each for a 248K vocab), more outputs are read back as before
 static int srv_spec_ids_mode() {
     static const int mode = [] { const char * e = getenv("LLAMA_SRV_SPEC_IDS_ONLY"); return e ? atoi(e) : 0; }();
@@ -5861,13 +5861,8 @@ private:
                     // LLAMA_SRV_SPEC_GREEDY_FAST=1: for a greedy-equivalent sampler, rows with a unique largest raw logit
                     // take that token without the sampler chain (same tokens, see common_sampler_greedy_equivalent)
                     if (slot.greedy_fast_on()) {
-                        common_sampler_fast_stats st;
                         accepted = common_sampler_sample_and_accept_n_greedy_fast(slot.smpl.get(), slot.ctx_tgt, spec_i_batch,
-                                slot.spec_draft, slot.greedy_fast_mask, srv_spec_ids_mode(), st);
-                        if (st.n_ids_tokdiff > 0) {
-                            SLT_WRN(slot, "device argmax self-check: %lld verify rows where the device token differs\n",
-                                    (long long) st.n_ids_tokdiff);
-                        }
+                                slot.spec_draft, slot.greedy_fast_mask, srv_spec_ids_mode());
                     } else {
                         accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
                     }

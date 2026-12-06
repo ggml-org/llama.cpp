@@ -107,26 +107,14 @@ bool common_sampler_greedy_equivalent(const struct common_sampler * gsmpl, const
 // raw logit is unique (finite, unmasked), while the reasoning budget is not forcing and the grammar does not apply
 // (or is a lazy grammar awaiting its trigger), takes that token without running the sampler chain (fast row); any
 // other row runs common_sampler_sample (slow row). Every taken token is accepted as in common_sampler_sample_and_accept_n, so
-// the returned tokens and the sampler state are the same. n_fast / n_slow count the rows.
+// the returned tokens and the sampler state are the same.
 //
 // ids_mode (llama_set_ids_readback on ctx; 0 = off, the function is as before):
 //   1: a passthrough row first asks llama_get_argmax_ith: a code >= 0 means the largest raw logit is unique, finite and
 //      the row has no NaN, so if that token is not masked it is the token common_sampler_unique_argmax would return
-//      (fast row, no logits read; n_ids counts them). Otherwise the row goes on as above and its logits are fetched.
-//   2: the token is taken as with ids_mode 0 (all logits are on the host); for every passthrough row with a device
-//      code >= 0 on an unmasked token, n_ids_check counts the row and n_ids_tokdiff the rows where that code is not
-//      the token taken.
-struct common_sampler_fast_stats {
-    int64_t n_fast        = 0;
-    int64_t n_slow        = 0;
-    int64_t n_ids         = 0;
-    int64_t n_ids_check   = 0;
-    int64_t n_ids_tokdiff = 0;
-};
-
+//      (fast row, no logits read). Otherwise the row goes on as above and its logits are fetched.
 std::vector<llama_token> common_sampler_sample_and_accept_n_greedy_fast(struct common_sampler * gsmpl, struct llama_context * ctx,
-        const std::vector<int> & idxs, const llama_tokens & draft, const std::vector<uint8_t> & mask, int ids_mode,
-        common_sampler_fast_stats & stats);
+        const std::vector<int> & idxs, const llama_tokens & draft, const std::vector<uint8_t> & mask, int ids_mode);
 
 uint32_t common_sampler_get_seed(const struct common_sampler * gsmpl);
 
