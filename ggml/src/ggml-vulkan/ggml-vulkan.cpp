@@ -4050,12 +4050,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                 }
             }
             // DG2: operands filled from wide loads in the probed DPAS lane layout (needs SIMD8 and 8x8x16 tiles)
-            static const bool xe_env = [] { const char * e = getenv("GGML_VK_MLA_XE"); return e ? atoi(e) != 0 : true; }();
-            static const uint32_t xe_hq = [] { const char * e = getenv("GGML_VK_MLA_XE_HQ"); return e ? (uint32_t) atoi(e) : 32u; }();
-            static const uint32_t xe_dbg = [] { const char * e = getenv("GGML_VK_MLA_XE_DBG"); return e ? (uint32_t) atoi(e) : 0u; }();
-            // GGML_VK_MLA_XE_DS: phase 21 depth splits (subgroups per 8-key task; 1, 2 or 4; default 2: A770 3 tokens 383 -> 370 us)
-            static const uint32_t xe_ds = [] { const char * e = getenv("GGML_VK_MLA_XE_DS"); return e ? (uint32_t) atoi(e) : 2u; }();
-            if (xe_env && device->vendor_id == VK_VENDOR_ID_INTEL && device->architecture == INTEL_XE1 && sg == 8 && tm == 8 && tn == 8 && tk == 16) {
+            // phase 21 depth splits: 2 subgroups per 8-key task (A770 3 tokens 383 -> 370 us)
+            if (device->vendor_id == VK_VENDOR_ID_INTEL && device->architecture == INTEL_XE1 && sg == 8 && tm == 8 && tn == 8 && tk == 16) {
                 const uint32_t sgr = 16;
                 const void * dx[4] = { mla2_p20_cm1_data, mla2_p21_cm1_data, mla2_p22_cm1_data, mla2_p23_cm1_data };
                 const size_t lx[4] = { mla2_p20_cm1_len,  mla2_p21_cm1_len,  mla2_p22_cm1_len,  mla2_p23_cm1_len };
@@ -4066,7 +4062,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                 const char *   nmx[4]  = { "mla_xe_p20", "mla_xe_p21", "mla_xe_p22", "mla_xe_p23" };
                 for (int i = 0; i < 4; i++) {
                     ggml_vk_create_pipeline(device, device->pipeline_mla_xe[i], nmx[i], lx[i], dx[i], "main", nbx[i],
-                                            sizeof(vk_op_mla2_push_constants), {1, 1, 1}, {wgx[i], sgx[i], 8, 8, 16, 64, xe_hq, xe_dbg, xe_ds}, 1, false,
+                                            sizeof(vk_op_mla2_push_constants), {1, 1, 1}, {wgx[i], sgx[i], 8, 8, 16, 64, 32u, 0u, 2u}, 1, false,
                                             reqx[i], reqx[i] ? sgx[i] : 0);
                 }
             }
@@ -10836,36 +10832,29 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         ggml_vk_sync_buffers(ctx, subctx);
     }
 
-    // GGML_VK_MLA_SPARSE_V=1: the v1 kernels (one workgroup per 64 keys / 64 columns); default v2
-    static const uint32_t mla_ver = [] { const char * e = getenv("GGML_VK_MLA_SPARSE_V"); return e ? (uint32_t) atoi(e) : 2u; }();
     const bool mla_shape_ok = sel_idx == nullptr && use_sparse && nek2 == 1 && nev2 == 1 && neq2 == 64 && neq3 == 1 && nek3 == 1 && nem2 <= 1 && nem3 <= 1 &&
                               k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16 && !use_dequant_kv && !sinks &&
                               HSK % 64 == 0 && HSV % 64 == 0 && ggml_is_contiguous(dst) &&
                               nbq1 % 16 == 0 && nbq2 % 16 == 0 && nbk1 % 8 == 0 && nbv1 % 8 == 0 &&
                               (ggml_vk_tensor_subbuffer(ctx, v).offset % 8) == 0;
     // v2 is written for 8 x 8 accumulator tiles (DG2); other tile shapes run v1
-    const bool use_mla2 = mla_shape_ok && mla_ver == 2 && ctx->device->pipeline_mla2[0] != nullptr &&
+    const bool use_mla2 = mla_shape_ok && ctx->device->pipeline_mla2[0] != nullptr &&
                           ctx->device->coopmat_m == 8 && ctx->device->coopmat_n == 8;
     if (use_mla2) {
         const uint32_t n_kv     = (uint32_t) n_kv_max;
         const uint32_t n_kv_pad = CEIL_DIV(n_kv, 64) * 64;
         const uint32_t H        = 64;
         const uint32_t n_tok    = (uint32_t) neq1;
-        // GGML_VK_MLA_NSEG: mask segments (workgroups per row) in the sparse-list build (phases 10 / 11)
-        static const uint32_t nseg_env = [] { const char * e = getenv("GGML_VK_MLA_NSEG"); return e ? (uint32_t) atoi(e) : 64u; }();
-        const uint32_t nseg     = nseg_env;
+        // mask segments (workgroups per row) in the sparse-list build (phases 10 / 11)
+        const uint32_t nseg     = 64u;
         const uint32_t nblk     = n_kv_pad / 64;
-        static const uint32_t ks_env = [] { const char * e = getenv("GGML_VK_MLA_SPARSE_KS"); return e ? (uint32_t) atoi(e) : 0u; }();
-        static const uint32_t tsub_env = [] { const char * e = getenv("GGML_VK_MLA_SPARSE_SUBGROUPS"); return e ? (uint32_t) atoi(e) : 0u; }();
         const uint64_t per_tok0 = (uint64_t) H * HSK * 2 + (uint64_t) n_kv_pad * 4 + (uint64_t) H * n_kv_pad * 6;
         uint32_t chunk = (uint32_t) std::max<uint64_t>(1, std::min<uint64_t>(n_tok, (64ull << 20) / per_tok0));
         const bool use_xe = ctx->device->pipeline_mla_xe[0] != nullptr;
-        static const uint32_t xe_hq = [] { const char * e = getenv("GGML_VK_MLA_XE_HQ"); return e ? (uint32_t) atoi(e) : 32u; }();
-        static const uint32_t xe_ds = [] { const char * e = getenv("GGML_VK_MLA_XE_DS"); return e ? (uint32_t) atoi(e) : 2u; }();
         const uint32_t ph3_sub = use_xe ? (H / 16) * (HSV / 16) : 4 * (HSV / 16);
         // phase 3 subgroups per chunk (key splits): DG2 2048 (3 tokens 370 -> 325 us, 8 tokens 792 -> 742), else 1024
-        const uint32_t tsub = tsub_env ? tsub_env : (use_xe ? 2048u : 1024u);
-        uint32_t ks = ks_env ? ks_env : std::max(1u, std::min(nblk, tsub / (ph3_sub * chunk)));
+        const uint32_t tsub = use_xe ? 2048u : 1024u;
+        uint32_t ks = std::max(1u, std::min(nblk, tsub / (ph3_sub * chunk)));
         const uint64_t c_f   = CEIL_DIV((uint64_t) nem1 * nseg, 64) * 64;           // f32 units
         const uint64_t qh_f  = (uint64_t) chunk * H * HSK / 2;
         const uint64_t mv_f  = (uint64_t) chunk * n_kv_pad;
@@ -10915,7 +10904,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                 ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_mla_xe[0], { q_b, scratch }, pc, { H, nc, 1 });
                 ggml_vk_sync_buffers(ctx, subctx);
                 ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_mla_xe[1], { scratch, k_b, ix_b, m_b, scratch }, pc,
-                                          { CEIL_DIV((n_kv_pad / 8) * (H / xe_hq), 4 / xe_ds), nc, 1 });
+                                          { CEIL_DIV((n_kv_pad / 8) * (H / 32u), 4 / 2u), nc, 1 });
                 ggml_vk_sync_buffers(ctx, subctx);
                 ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_mla_xe[2], { scratch, scratch }, pc, { H, nc, 1 });
                 ggml_vk_sync_buffers(ctx, subctx);
@@ -10993,9 +10982,8 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         const uint32_t H        = 64;
         const uint32_t n_tok    = (uint32_t) neq1;
         // key splits for small batches so phase 3 fills the GPU (HSV/64 column blocks per token)
-        static const uint32_t ks_env = [] { const char * e = getenv("GGML_VK_MLA_SPARSE_KS"); return e ? (uint32_t) atoi(e) : 0u; }();
         const uint32_t cblocks  = HSV / 64;
-        uint32_t ks = ks_env ? ks_env : std::max(1u, std::min(n_kv_pad / 256, (2 * std::max(32u, ctx->device->shader_core_count)) / (cblocks * n_tok)));
+        uint32_t ks = std::max(1u, std::min(n_kv_pad / 256, (2 * std::max(32u, ctx->device->shader_core_count)) / (cblocks * n_tok)));
         // token chunks so the scratch stays small: S f32 + P f16 per token, plus the partials
         const uint64_t per_tok  = (uint64_t) H * n_kv_pad * 6 + (ks > 1 ? (uint64_t) ks * H * HSV * 4 : 0);
         const uint32_t chunk    = (uint32_t) std::max<uint64_t>(1, std::min<uint64_t>(n_tok, (64ull << 20) / per_tok));
