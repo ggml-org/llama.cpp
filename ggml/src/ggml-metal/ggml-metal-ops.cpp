@@ -3537,8 +3537,8 @@ size_t ggml_metal_op_flash_attn_ext_extra_pad(const ggml_tensor * op) {
     uint64_t nb21_pad = nb21;
 
     if (rows_gather || dequant_kv) {
-        nb11_pad = ggml_type_size(kv_type)*ne10;
-        nb21_pad = ggml_type_size(kv_type)*(v_is_view_of_k ? ne10 : ne20);
+        nb11_pad = ggml_row_size(kv_type, ne10);
+        nb21_pad = ggml_row_size(kv_type, v_is_view_of_k ? ne10 : ne20);
     }
 
     const int64_t n_kv_pad = has_rows ? ne03 : ne13;
@@ -3684,7 +3684,7 @@ size_t ggml_metal_op_flash_attn_ext_extra_rows(const ggml_tensor * op) {
 
     const ggml_tensor * kv_rows = op->src[5];
 
-    if (!kv_rows) {
+    if (!kv_rows || ggml_metal_op_flash_attn_ext_use_vec(op)) {
         return 0;
     }
 
@@ -3699,8 +3699,8 @@ size_t ggml_metal_op_flash_attn_ext_extra_rows(const ggml_tensor * op) {
 
     const ggml_type kv_type = ggml_metal_op_flash_attn_ext_kv_type(op);
 
-    const size_t k_size = GGML_PAD(ggml_type_size(kv_type)*(size_t) ne10*n_rows*ne12*n_slices, 16);
-    const size_t v_size = v_is_view_of_k ? 0 : GGML_PAD(ggml_type_size(kv_type)*(size_t) ne20*n_rows*ne22*n_slices, 16);
+    const size_t k_size = GGML_PAD(ggml_row_size(kv_type, ne10)*(size_t) n_rows*ne12*n_slices, 16);
+    const size_t v_size = v_is_view_of_k ? 0 : GGML_PAD(ggml_row_size(kv_type, ne20)*(size_t) n_rows*ne22*n_slices, 16);
 
     return k_size + v_size;
 }
@@ -3931,7 +3931,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
 
         GGML_ASSERT(ne20 % 4 == 0);
 
-        const size_t k_size = GGML_PAD(ggml_type_size(kv_type)*(size_t) ne10*ne11_attn*ne12*ne03, 16);
+        const size_t k_size = GGML_PAD(ggml_row_size(kv_type, ne10)*(size_t) ne11_attn*ne12*ne03, 16);
 
         ggml_metal_kargs_flash_attn_ext_rows args0 = {
             /*.ne11    =*/ (int32_t) ne11_attn,
