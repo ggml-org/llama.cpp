@@ -1175,44 +1175,34 @@ server_tokens process_mtmd_chat_prompt(
         const std::vector<raw_buffer> & files,
         const mtmd_helper_init_opt & init_opt,
         bool is_placeholder) {
-    const common_chat_prompt & prompt = session.prompt();
+    const std::string text = session.prompt().str();
     const std::string & marker = session.media_marker();
 
-    // text segments are joined, so text tokenization is the same as with a single string
+    // the marker is new for each request, so user text cannot contain it
+    // search the full text: jinja ops like replace() or join() can drop COMMON_CHAT_MARK_MEDIA but keep the marker text
     struct segment {
         bool        is_media;
         std::string text;
     };
     std::vector<segment> segs;
-    auto add_text = [&](const std::string & text) {
-        if (!segs.empty() && !segs.back().is_media) {
-            segs.back().text += text;
-        } else {
-            segs.push_back({ false, text });
-        }
-    };
-    for (const auto & part : prompt.parts) {
-        if (!part.is_media()) {
-            add_text(part.text);
-            continue;
-        }
-        size_t start = 0;
+    size_t start = 0;
+    if (!marker.empty()) {
         size_t pos;
-        while ((pos = part.text.find(marker, start)) != std::string::npos) {
+        while ((pos = text.find(marker, start)) != std::string::npos) {
             if (pos > start) {
-                add_text(part.text.substr(start, pos - start));
+                segs.push_back({ false, text.substr(start, pos - start) });
             }
             segs.push_back({ true, "" });
             start = pos + marker.size();
         }
-        if (start < part.text.size()) {
-            add_text(part.text.substr(start));
-        }
+    }
+    if (start < text.size()) {
+        segs.push_back({ false, text.substr(start) });
     }
 
     const size_t n_media = std::count_if(segs.begin(), segs.end(), [](const segment & s) { return s.is_media; });
     if (n_media != files.size()) {
-        throw std::runtime_error(string_format("number of media markers in the prompt (%zu) does not match number of media files (%zu)", n_media, files.size()));
+        throw std::invalid_argument(string_format("number of media markers in the prompt (%zu) does not match number of media files (%zu)", n_media, files.size()));
     }
 
     // these will be freed upon going out of scope
