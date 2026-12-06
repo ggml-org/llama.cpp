@@ -353,6 +353,8 @@ struct common_params_speculative_draft {
 
     bool probabilistic = false; // sample the draft and verify by rejection, instead of argmax and match
 
+    std::string feature_source = "auto"; // auto | mean | attn_mix: target layer inputs on hyper-connection targets
+
     common_params_model mparams;
 
     llama_context * ctx_tgt = nullptr;

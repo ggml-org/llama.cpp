@@ -106,6 +106,31 @@ See:
 
 - #27816, #30663
 
+### Feature source on hyper-connection targets (`--spec-draft-feature-source`)
+
+Some targets (`qwen4exp`, `deepseek4`) keep several residual streams per layer instead of one. DFlash-family
+drafters are fed the target's layer inputs, and on such a target there is more than one way to collapse the streams
+into a single input: the **mean** of the streams (what llama.cpp has always used) or the single **mixed stream the
+layer's attention reads**. A drafter is trained on exactly one of them, and feeding it the other costs acceptance
+(for the RadixArk Qwen4-35B-A3B DFlash2 draft the mean gives 0.85 accepted draft tokens per block against 1.63 with
+the mixed stream). Which one a drafter expects is a property of the draft, so it is chosen per draft, in this order:
+
+1. `--spec-draft-feature-source mean|attn_mix` pins it.
+2. Otherwise the draft GGUF declares it with the string metadata key `dflash.target.feature_source`
+   (`mean` or `attn_mix`; a converter or `gguf-set-metadata` can add it).
+3. Otherwise (`auto`) a start-up **self-test** measures both: the target decodes a built-in ~1 100-token text in
+   32-token chunks, each chunk is injected into the draft cache, one teacher-forced block is drafted per chunk and
+   the proposals are compared with the known continuation. The better source wins unless the gap is below 0.15 tokens
+   per block or 10 %, in which case the default stays. It only runs for targets with more than one residual stream,
+   only while the context is idle, and takes about two seconds.
+4. Default: `mean`, i.e. the previous behaviour. Single-stream targets are not affected.
+
+The decision is logged once, e.g.:
+
+```
+DFlash feature source for this draft: attn_mix (self-test); teacher-forced accepted tokens per block: mean 0.852, attn_mix 1.630, 27 blocks; position-0 acceptance: mean 0.481, attn_mix 0.704
+```
+
 ### DSpark (`draft-dspark`)
 
 [DSpark](https://arxiv.org/pdf/2607.05147) extends DFlash with a semi-autoregressive _Markov head_: the draft still emits a whole
