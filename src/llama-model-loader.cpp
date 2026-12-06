@@ -1174,6 +1174,14 @@ static ggml_backend_buffer_type_t select_weight_buft(const llama_hparams & hpara
     return nullptr;
 }
 
+static bool is_host_or_cpu_buft(ggml_backend_buffer_type_t buft) {
+    if (ggml_backend_buft_is_host(buft)) {
+        return true;
+    }
+    ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+    return dev != nullptr && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU;
+}
+
 ggml_backend_buffer_type_t llama_model_loader::lazy_read::buft() {
     auto * cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
     if (!cpu_dev) {
@@ -1199,9 +1207,9 @@ bool llama_model_loader::lazy_read::add(const std::string & name, const ggml_ten
         return false;
     }
 
+    tensors.insert(name);
     if (w) {
         ranges[w->idx].emplace_back(w->offs, w->offs + ggml_nbytes(t));
-        tensors.insert(name);
 
         LLAMA_LOG_INFO("%s: tensor %s (size = %zu MiB) lazy read enabled\n",
                 __func__, name.c_str(), ggml_nbytes(t)/1024/1024);
@@ -1394,7 +1402,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
                     if (overrides->buft == ggml_backend_cpu_buffer_type()) {
                         // when overriding to a CPU buffer, consider the extra buffer types
                         buft = select_weight_buft(hparams, t_meta, scale_meta, op, buft_list_cpu);
-                        if (use_mmap) {
+                        if (use_mmap && !(flags & TENSOR_READ_LAZY_CPU)) {
                             static std::once_flag once;
                             std::call_once(once, [] {
                                 LLAMA_LOG_WARN("llama_model_loader: tensor overrides to CPU are used with mmap enabled - consider using --load-mode none for better performance\n");
@@ -1428,6 +1436,17 @@ struct ggml_tensor * llama_model_loader::create_tensor(
                 throw std::runtime_error("no CPU backend found");
             }
             buft = ggml_backend_dev_buffer_type(cpu_dev);
+        }
+
+        if ((flags & TENSOR_READ_LAZY_CPU) && is_host_or_cpu_buft(buft)) {
+            // Keep the decision identical in the no_alloc fit pass and the real load.
+            is_lazy = lazy.add(tn.str(), t_meta, no_alloc ? nullptr : &require_weight(tn.str().c_str()), true);
+            if (is_lazy) {
+                if (is_matmul_weight) {
+                    matmul_weight_bufts[tn.str()] = lazy_read::buft();
+                }
+                return lazy_read::buft();
+            }
         }
 
         if (buft != buft_list->front().second) {
@@ -1497,9 +1516,9 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         return NULL;
     }
 
-    if (flags & (TENSOR_READ_LAZY | TENSOR_READ_LAZY_FORCE)) {
+    if (flags & TENSOR_READ_LAZY) {
         // the decision must not depend on the load mode, or the memory-fit pass (no_alloc, no mmap)
-        is_lazy = lazy.add(tn.str(), cur, no_alloc ? nullptr : &require_weight(tn.str().c_str()), flags & TENSOR_READ_LAZY_FORCE);
+        is_lazy = lazy.add(tn.str(), cur, no_alloc ? nullptr : &require_weight(tn.str().c_str()), false);
     }
 
     ggml_tensor t_meta = *cur;

@@ -2554,18 +2554,21 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
         tn.tensor == LLM_TENSOR_FFN_UP_EXPS ||
         tn.tensor == LLM_TENSOR_FFN_DOWN_EXPS ||
         tn.tensor == LLM_TENSOR_FFN_GATE_UP_EXPS;
-    const bool file_backed = params.moe_cache_host_size > 0 && !ml.files.empty() && routed_expert && tn.suffix != nullptr &&
-        strcmp(tn.suffix, "weight") == 0 && !(flags & (TENSOR_SKIP | TENSOR_DUPLICATED));
+    ggml_backend_dev_t layer_dev = tn.bid >= 0 && (size_t) tn.bid < pimpl->dev_layer.size() ? pimpl->dev_layer[tn.bid].dev : nullptr;
+    const bool gpu_layer = layer_dev != nullptr &&
+        (ggml_backend_dev_type(layer_dev) == GGML_BACKEND_DEVICE_TYPE_GPU || ggml_backend_dev_type(layer_dev) == GGML_BACKEND_DEVICE_TYPE_IGPU);
+    const bool file_backed_candidate = params.moe_cache_host_size > 0 && !ml.files.empty() && gpu_layer && routed_expert &&
+        tn.suffix != nullptr && strcmp(tn.suffix, "weight") == 0 && !(flags & (TENSOR_SKIP | TENSOR_DUPLICATED));
 
-    if (file_backed) {
-        flags |= llama_model_loader::TENSOR_READ_LAZY_FORCE;
+    if (file_backed_candidate) {
+        flags |= llama_model_loader::TENSOR_READ_LAZY_CPU;
     }
 
     ggml_tensor * t = ml.create_tensor(
         hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list, buft_list_layer,
         tn, ne, flags);
 
-    if (file_backed && t != nullptr) {
+    if (file_backed_candidate && t != nullptr && ml.lazy.has(t)) {
         const auto & weight = ml.require_weight(tn.str().c_str());
         const bool inserted = pimpl->moe_cache_sources.emplace(t, llama_moe_cache_source {
             ml.files.at(weight.idx).get(), weight.offs, t->nb[2],
