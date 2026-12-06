@@ -602,14 +602,22 @@ llama_model_loader::llama_model_loader(
                         tensor_name.c_str(), (int) cur->type));
             }
             if (cur->type == GGML_TYPE_Q4_0_ROCMFP4 || cur->type == GGML_TYPE_Q4_0_ROCMFP4_FAST) {
-                if (rocmfp4_dequant == 0) {
-                    throw std::runtime_error(format(
-                            "tensor '%s' is a ROCmFP4 tensor (ggml type %d): these can be dequantised, not served yet (engine#3851); pass --dequant-rocmfp4 f16 to materialise them at load",
-                            tensor_name.c_str(), (int) cur->type));
-                }
+
+                // the codes stay in place: the HRX backend computes these types with
+
+                // kernel-corpus mul_mat_vec_rocmfp4_f32; --dequant-rocmfp4 f16 is the fallback for
+
+                // a backend without that kernel (engine#3851)
+
                 has_rocmfp4 = true;
-                rocmfp4_src_bytes += ggml_nbytes(cur);
-                rocmfp4_f16_bytes += ggml_nelements(cur) * sizeof(ggml_fp16_t);
+
+                if (rocmfp4_dequant != 0) {
+
+                    rocmfp4_src_bytes += ggml_nbytes(cur);
+
+                    rocmfp4_f16_bytes += ggml_nelements(cur) * sizeof(ggml_fp16_t);
+
+                }
             }
             // make sure there is no duplicated tensor names
             if (weights_map.find(tensor_name) != weights_map.end()) {
@@ -821,14 +829,22 @@ llama_model_loader::llama_model_loader(
                         tensor_name.c_str(), (int) cur->type));
             }
             if (cur->type == GGML_TYPE_Q4_0_ROCMFP4 || cur->type == GGML_TYPE_Q4_0_ROCMFP4_FAST) {
-                if (rocmfp4_dequant == 0) {
-                    throw std::runtime_error(format(
-                            "tensor '%s' is a ROCmFP4 tensor (ggml type %d): these can be dequantised, not served yet (engine#3851); pass --dequant-rocmfp4 f16 to materialise them at load",
-                            tensor_name.c_str(), (int) cur->type));
-                }
+
+                // the codes stay in place: the HRX backend computes these types with
+
+                // kernel-corpus mul_mat_vec_rocmfp4_f32; --dequant-rocmfp4 f16 is the fallback for
+
+                // a backend without that kernel (engine#3851)
+
                 has_rocmfp4 = true;
-                rocmfp4_src_bytes += ggml_nbytes(cur);
-                rocmfp4_f16_bytes += ggml_nelements(cur) * sizeof(ggml_fp16_t);
+
+                if (rocmfp4_dequant != 0) {
+
+                    rocmfp4_src_bytes += ggml_nbytes(cur);
+
+                    rocmfp4_f16_bytes += ggml_nelements(cur) * sizeof(ggml_fp16_t);
+
+                }
             }
             // make sure there is no duplicated tensor names
             if (weights_map.find(tensor_name) != weights_map.end()) {
