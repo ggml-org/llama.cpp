@@ -11809,8 +11809,7 @@ static bool ggml_sycl_comm_native_slot(ggml_backend_sycl_comm_context * comm, st
     // slots are sized for the largest small tensor (small_max), so one buffer serves every call
     const size_t slot_bytes = GGML_PAD(small_max, 256);
     const bool   realloc    = comm->nat_host_bytes < K * n * slot_bytes;
-    static const bool ring = [] { const char * e = getenv("GGML_SYCL_TP_NATIVE_RING"); return e == nullptr || atoi(e) != 0; }();
-    if (ring && !realloc && comm->nat_idx >= comm->nat_slots) {
+    if (!realloc && comm->nat_idx >= comm->nat_slots) {
         comm->nat_idx = 0;   // v12c: wrap without draining; each slot is recycled below
     }
     if (realloc || comm->nat_idx >= comm->nat_slots) {
