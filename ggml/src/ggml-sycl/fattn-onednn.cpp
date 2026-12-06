@@ -772,16 +772,6 @@ void ggml_sycl_flash_attn_ext_onednn(ggml_backend_sycl_context & ctx, ggml_tenso
              (long long) v_str[0], (long long) v_str[1], (long long) v_str[3], (long long) m_rs);
     auto it = ctx.sdpa_partitions.find(keyb);
     if (it == ctx.sdpa_partitions.end()) {
-        // fa27-up19: GGML_SYCL_FA_CACHE_MAX=<n> (0 = unlimited, as before). The key holds the KV length, so a long
-        // prompt compiles a new partition at every batch step and all of them were kept for the life of the
-        // server. At <n> entries of this card, drop this card's entries. Safe: the cache is per card context (only
-        // this card's thread executes them), and with several cards each call ends with a wait on its queue, so
-        // none is in flight here; the other cards' entries are untouched. (Rebased onto upstream's per-context
-        // cache: the owner's device-prefix filter and shared-cache mutex are no longer needed.)
-        static const size_t cache_max = [] { const char * e = getenv("GGML_SYCL_FA_CACHE_MAX"); return e ? (size_t) atoll(e) : (size_t) 0; }();
-        if (cache_max > 0 && ggml_sycl_info().device_count > 1 && ctx.sdpa_partitions.size() >= cache_max) {
-            ctx.sdpa_partitions.clear();
-        }
         it = ctx.sdpa_partitions.emplace(keyb, build_sdpa(eng, (int) H, (int) Hkv, (int) q, (int) seq, (int) d, has_mask, k_str, v_str, m_rs)).first;
     }
     sdpa_partition & E = it->second;
