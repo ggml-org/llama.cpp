@@ -6267,10 +6267,6 @@ static bool ggml_sycl_mul_mat_f32_gemv(ggml_backend_sycl_context & ctx, const gg
         const char * e = getenv("GGML_SYCL_F32_GEMV_RC");
         return e ? atoi(e) : 0;
     }();
-    static const bool enabled = [] {
-        const char * e = getenv("GGML_SYCL_F32_GEMV");
-        return e == nullptr || atoi(e) != 0;
-    }();
     static const bool small_rows = [] {   // 1-15 rows with one 1024-wide work-group per row
         const char * e = getenv("GGML_SYCL_F32_GEMV_SMALL");
         return e != nullptr && atoi(e) != 0;
@@ -6280,7 +6276,7 @@ static bool ggml_sycl_mul_mat_f32_gemv(ggml_backend_sycl_context & ctx, const gg
         return (int64_t) (e ? std::max(1, std::min(16, atoi(e))) : 8);
     }();
     const int64_t ny = src1->ne[1] * src1->ne[2] * src1->ne[3];
-    if (!enabled || dst->op != GGML_OP_MUL_MAT || src0->type != GGML_TYPE_F32 || src1->type != GGML_TYPE_F32 ||
+    if (dst->op != GGML_OP_MUL_MAT || src0->type != GGML_TYPE_F32 || src1->type != GGML_TYPE_F32 ||
         dst->type != GGML_TYPE_F32 || ny > max_cols || src0->ne[2] != 1 || src0->ne[3] != 1 ||
         (src0->ne[1] < 16 && !(small_rows && ny == 1) && !(rc_mode >= 1 && ny >= 2)) ||  /* 1-15 rows: 1 column only (4 columns: 28 vs 19 us) */ src0->ne[1] >= 128 ||  // measured: only 16-127 rows beat the stock path (48x2560: 10 vs 19 us)
         ggml_backend_buffer_is_sycl_split(src0->buffer) || !ggml_is_contiguous(src0) ||
