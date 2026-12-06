@@ -312,6 +312,8 @@ static void launch_mask_to_sparse_indices(
         const int64_t s31, const int64_t s33, const dim3 blocks_num, cudaStream_t stream) {
     const ggml_cuda_kernel_launch_params launch_params(blocks_num, dim3(nthreads, 1, 1), 0, stream);
     const auto kernel = ncols1 == 1       ? flash_attn_mask_to_sparse_indices<1, false, aligned, nthreads> :
+                        ncols1 == 2       ? (n_queries % 2 != 0 ? flash_attn_mask_to_sparse_indices<2, true, aligned, nthreads> : flash_attn_mask_to_sparse_indices<2, false, aligned, nthreads>) :
+                        ncols1 == 4       ? (n_queries % 4 != 0 ? flash_attn_mask_to_sparse_indices<4, true, aligned, nthreads> : flash_attn_mask_to_sparse_indices<4, false, aligned, nthreads>) :
                         n_queries % 8 != 0 ? flash_attn_mask_to_sparse_indices<8, true,  aligned, nthreads> :
                                              flash_attn_mask_to_sparse_indices<8, false, aligned, nthreads>;
     ggml_cuda_kernel_launch(kernel, launch_params,
@@ -345,7 +347,7 @@ void ggml_cuda_flash_attn_ext_compact_mask(
     const int64_t s33 = mask->nb[3] / sizeof(half);
     const dim3 blocks_num((n_queries + ncols1 - 1)/ncols1, mask->ne[3], 1);
     // the last group of queries is partial only if ncols1 does not divide n_queries
-    GGML_ASSERT(ncols1 == 1 || ncols1 == 8);
+    GGML_ASSERT(ncols1 == 1 || ncols1 == 2 || ncols1 == 4 || ncols1 == 8);
 
     if (mask->ne[0] % 8 == 0 && s31 % 8 == 0 && s33 % 8 == 0 && (uintptr_t) mask->data % 16 == 0) {
         launch_mask_to_sparse_indices<true>(mask, indices, counts, n_queries, ncols1, n_kv_max, s31, s33, blocks_num, stream);
@@ -1174,7 +1176,42 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
                 }
             }
         } else {
-            if (Q->ne[1] <= 2) {
+            const int32_t n_kv_max = ggml_get_op_params_i32(dst, 4);
+            float logit_softcap = 0.0f;
+            memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
+            const bool sparse_4col_applies = logit_softcap == 0.0f && mask &&
+                mask->ne[0] == n_kv && mask->ne[1] >= Q->ne[1] && mask->ne[2] == 1 &&
+                !dst->src[5] && max_bias == 0.0f && n_kv_max > 0 &&
+                4 * int64_t(n_kv_max) <= n_kv / 2;
+            const bool dp4a_sm61_supported = cc == GGML_CUDA_CC_DP4A &&
+                (Q->ne[0] == 128 || Q->ne[0] == 256) &&
+                (K->type == GGML_TYPE_Q8_0 || K->type == GGML_TYPE_Q4_0 || K->type == GGML_TYPE_Q4_1) &&
+                (V->type == GGML_TYPE_Q8_0 || V->type == GGML_TYPE_Q4_0 || V->type == GGML_TYPE_Q4_1) &&
+                ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type) != nullptr;
+            bool dp4a_sm61_prefer_vec = false;
+            if (dp4a_sm61_supported && Q->ne[1] <= 8) {
+                if (Q->ne[1] <= 2) {
+                    dp4a_sm61_prefer_vec = true;
+                } else {
+                    const bool gqa1_eligible = gqa_ratio == 1 && mask && mask->ne[2] == 1 && max_bias == 0.0f;
+                    if (gqa_opt_applies || gqa1_eligible) {
+                        if (Q->ne[1] <= 4) {
+                            // When GQA % 8 == 0 and D == 128, flash_attn_tile uses ncols2 = 8 (vs 4 in dp4a_sm61),
+                            // winning at very short dense KV (n_kv <= 512) and long dense KV caches (n_kv > 2048).
+                            // When sparse compaction applies, dp4a_sm61 handles compact index lists directly.
+                            dp4a_sm61_prefer_vec = sparse_4col_applies ||
+                                !(Q->ne[0] == 128 && (gqa_ratio % 8 == 0) && (n_kv <= 512 || n_kv > 2048));
+                        } else {
+                            // B = 5..8 launches 2 tiles of <D, 4, 4> vs 1 tile of cols_per_block = 32 in flash_attn_tile.
+                            // Route dense D == 128 (and GQA >= 8 / low-Hkv D == 256) to tile_kernel past the 2K crossover.
+                            const bool long_tail_tile_wins = !sparse_4col_applies && n_kv > 2048 &&
+                                (Q->ne[0] == 128 || K->ne[2] <= 2 || gqa_ratio % 8 == 0);
+                            dp4a_sm61_prefer_vec = !long_tail_tile_wins;
+                        }
+                    }
+                }
+            }
+            if (Q->ne[1] <= 2 || dp4a_sm61_prefer_vec) {
                 return BEST_FATTN_KERNEL_VEC;
             }
         }
