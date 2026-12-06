@@ -2166,46 +2166,38 @@ void llama_kv_cache::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, st
         return;
     }
 
-    // note: apply_ubatch() has already stored the current ubatch, so the cells cover the tokens
-    //       of this very ubatch as well, which is what we want
-    // the nearest cell at or before a position also resolves M-RoPE gaps, where multiple tokens
-    // share the same temporal pos
-
-    // an embd (multimodal) ubatch can repeat one position for a whole image, so positions
-    // do not encode the token order; resolve its predecessors by ubatch order instead
-    // same for a mixed ubatch
-    const bool by_order = !ubatch.token || ubatch.is_mixed();
-
-    std::vector<uint32_t> ord; // index among the ubatch tokens of the same seq
-    std::unordered_map<llama_seq_id, std::vector<uint32_t>> seq_idx;
-
-    if (by_order) {
-        ord.resize(n_tokens);
-        for (uint32_t i = 0; i < n_tokens; ++i) {
-            auto & v = seq_idx[ubatch.seq_id[i][0]];
-            ord[i] = v.size();
-            v.push_back(i);
-        }
-    }
+    const bool by_order = !ubatch.token || ubatch.is_mixed() || ubatch.is_pos_2d();
+    std::unordered_map<llama_seq_id, std::vector<llama_token>> history;
 
     for (uint32_t i = 0; i < n_tokens; ++i) {
         // TODO: a token that belongs to more than one sequence has an ambiguous history.
         //       the n-gram architectures have to reject such batches
         const llama_seq_id seq_id = ubatch.seq_id[i][0];
 
-        for (uint32_t j = 0; j < n; ++j) {
-            const llama_pos d = (llama_pos) (n - j);
-
-            llama_pos p;
-            if (by_order) {
-                const auto & v = seq_idx[seq_id];
-                const int64_t k = (int64_t) ord[i] - d;
-                // k >= 0: an earlier token of this very ubatch; k < 0: before the chunk
-                p = k >= 0 ? ubatch.pos[v[k]] : ubatch.pos[v[0]] + (llama_pos) k;
-            } else {
-                p = ubatch.pos[i] - d;
+        if (by_order) {
+            auto & tokens = history[seq_id];
+            if (tokens.empty()) {
+                tokens.resize(n, LLAMA_TOKEN_NULL);
+                llama_kv_cell_ext cur;
+                if (ubatch.is_pos_2d()) {
+                    cur.x = ubatch.pos[i + n_tokens*2];
+                    cur.y = ubatch.pos[i + n_tokens];
+                }
+                // apply_ubatch() has stored the current ubatch. Exclude it by its full M-RoPE position.
+                v_cells[seq_to_stream[seq_id]].seq_pos_prev_tokens(seq_id, ubatch.pos[i], cur, n, tokens.data());
             }
 
+            for (uint32_t j = 0; j < n; ++j) {
+                res[i*n + j] = tokens[tokens.size() - n + j];
+            }
+
+            const bool is_embd = !ubatch.token || (ubatch.is_mixed() && ubatch.type[i]);
+            tokens.push_back(is_embd ? hparams.ple_embd_token : ubatch.token[i]);
+            continue;
+        }
+
+        for (uint32_t j = 0; j < n; ++j) {
+            const llama_pos p = ubatch.pos[i] - (llama_pos) (n - j);
             if (p < 0) {
                 continue;
             }

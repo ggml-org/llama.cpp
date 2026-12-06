@@ -410,6 +410,38 @@ public:
         return ext[(--it)->second].tok;
     }
 
+    // Fill oldest-first predecessors, ordered by temporal position and then M-RoPE y/x.
+    void seq_pos_prev_tokens(llama_seq_id seq_id, llama_pos p, const llama_kv_cell_ext & cur, uint32_t n, llama_token * dst) const {
+        const auto & sp = seq_pos_get(seq_id);
+        auto it = sp.upper_bound({ p, std::numeric_limits<uint32_t>::max() });
+
+        std::vector<uint32_t> group;
+        while (n > 0 && it != sp.begin()) {
+            const llama_pos pos = std::prev(it)->first;
+            group.clear();
+
+            do {
+                --it;
+                const uint32_t i = it->second;
+                if (pos < p || cur.is_2d_gt(ext[i].x, ext[i].y)) {
+                    group.push_back(i);
+                }
+            } while (it != sp.begin() && std::prev(it)->first == pos);
+
+            // Cell indices can be out of order after cache reuse or state restore.
+            std::sort(group.begin(), group.end(), [&](uint32_t a, uint32_t b) {
+                if (ext[a].x == ext[b].x && ext[a].y == ext[b].y) {
+                    return a < b;
+                }
+                return ext[b].is_2d_gt(ext[a].x, ext[a].y);
+            });
+
+            for (auto jt = group.rbegin(); jt != group.rend() && n > 0; ++jt) {
+                dst[--n] = ext[*jt].tok;
+            }
+        }
+    }
+
     // note: call only if the cell is not empty and the seq_id is not in the cell
     void seq_add(uint32_t i, llama_seq_id seq_id) {
         assert(i < pos.size());
