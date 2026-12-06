@@ -1173,9 +1173,36 @@ enum ggml_status naive_compute(ggml_cgraph * cgraph,
 
     infer_request->infer();
 
+    // Copy the results back in graph order. Every node is a model output on this path, and ggml-alloc gives the
+    // memory of a node to a later node once nothing reads it (in whisper's conv graph both IM2COL results and
+    // the final GELU share memory). Copied in name order, a dead intermediate overwrote the live result. A result
+    // that is the view_src of later nodes (an in-place write) takes the position of the last of them.
+    std::unordered_map<const ggml_tensor *, int> write_pos;
+    for (int i = 0; i < cgraph->n_nodes; i++) {
+        const ggml_tensor * node = cgraph->nodes[i];
+        write_pos[node] = i;
+        if (node->view_src != nullptr) {
+            write_pos[node->view_src] = i;
+        }
+    }
+    const auto & model_outputs = decoder->get_model_outputs();
+    std::vector<std::pair<int, size_t>> copy_order;
+    copy_order.reserve(output_names.size());
     for (size_t i = 0; i < output_names.size(); i++) {
+        int pos = -1;
+        auto it = model_outputs.find(output_names[i]);
+        if (it != model_outputs.end()) {
+            auto pos_it = write_pos.find(it->second);
+            if (pos_it != write_pos.end()) {
+                pos = pos_it->second;
+            }
+        }
+        copy_order.emplace_back(pos, i);
+    }
+    std::stable_sort(copy_order.begin(), copy_order.end());
+
+    for (const auto & [pos, i] : copy_order) {
         auto output_tensor = infer_request->get_output_tensor(i);
-        const auto & model_outputs = decoder->get_model_outputs();
         auto model_output_it = model_outputs.find(output_names[i]);
         if (model_output_it == model_outputs.end()) {
             // Debug-only output added via GGML_OPENVINO_DEBUG_NODE; nothing to copy into.
