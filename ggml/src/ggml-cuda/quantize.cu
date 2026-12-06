@@ -594,10 +594,7 @@ static __global__ void quantize_mmq_q8_1(
         int sum_q = int(q.x) + int(q.y) + int(q.z) + int(q.w);
 
         // Calculate sums across vals_per_sum/4 threads.
-#pragma unroll
-        for (int offset = vals_per_sum/8; offset > 0; offset >>= 1) {
-            sum_q += ggml_cuda_shfl_xor(sum_q, offset, WARP_SIZE);
-        }
+        sum_q = warp_reduce_sum<vals_per_sum/4, true>(sum_q);
 
         sum = d * float(sum_q);
     }
