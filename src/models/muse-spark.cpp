@@ -15,6 +15,7 @@ void llama_model_muse_spark::load_arch_hparams(llama_model_loader & ml) {
 
     hparams.swa_type = LLAMA_SWA_TYPE_STANDARD;
     ml.get_arr(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, hparams.is_swa_impl);
+    hparams.rope_pattern = hparams.is_swa_impl;
 
     switch (hparams.n_layer()) {
         case 62: type = LLM_TYPE_816B_A42B; break;
@@ -75,7 +76,7 @@ void llama_model_muse_spark::load_arch_tensors(llama_model_loader &) {
     }
 }
 
-llama_model_muse_spark::graph::graph(const llama_model & model, const llm_graph_params & params)
+llama_model_muse_spark::graph::graph(const llm_graph_params & params)
     : llm_graph_context(params) {
     const int64_t n_embd_head = hparams.n_embd_head_v();
     GGML_ASSERT(n_embd_head == hparams.n_embd_head_k());
@@ -96,23 +97,16 @@ llama_model_muse_spark::graph::graph(const llama_model & model, const llm_graph_
     for (int il = 0; il < n_layer; ++il) {
         res->t_layer_inp[il] = inpL;
 
-        const float freq_base_l  = model.get_rope_freq_base (cparams, il);
-        const float freq_scale_l = model.get_rope_freq_scale(cparams, il);
-
         ggml_tensor * inpSA = inpL;
-
-        // RoPE runs on the SWA layers, NoPE on the global ones.
-        const bool use_rope = hparams.is_swa(il);
 
         cur = build_norm(inpL, model.layers[il].attn_norm, NULL, LLM_NORM_RMS, il);
         cb(cur, "attn_norm", il);
 
         {
+            ggml_tensor * attn_inp = cur;  // save input for gate computation
+
             auto [Qcur, Kcur, Vcur] = build_qkv(model.layers[il], cur,
                     n_embd_head, n_head, n_head_kv, il);
-
-            ggml_tensor * gate = build_lora_mm(model.layers[il].wqkv_gate, cur);
-            cb(gate, "attn_gate_proj", il);
 
             // attn_q_norm carries the metap scale, attn_k_norm is identity.
             Qcur = build_norm(Qcur, model.layers[il].attn_q_norm, NULL, LLM_NORM_RMS, il);
@@ -120,48 +114,47 @@ llama_model_muse_spark::graph::graph(const llama_model & model, const llm_graph_
             cb(Qcur, "Qcur_normed", il);
             cb(Kcur, "Kcur_normed", il);
 
-            if (use_rope) {
-                Qcur = ggml_rope_ext(
-                        ctx0, Qcur, inp_pos, nullptr,
-                        n_rot, rope_type, n_ctx_orig, freq_base_l, freq_scale_l,
-                        ext_factor, attn_factor, beta_fast, beta_slow);
-                cb(Qcur, "Qcur_rope", il);
+            Qcur = build_rope(Qcur, inp_pos, il);
+            cb(Qcur, "Qcur_rope", il);
 
-                Kcur = ggml_rope_ext(
-                        ctx0, Kcur, inp_pos, nullptr,
-                        n_rot, rope_type, n_ctx_orig, freq_base_l, freq_scale_l,
-                        ext_factor, attn_factor, beta_fast, beta_slow);
-                cb(Kcur, "Kcur_rope", il);
-            }
+            Kcur = build_rope(Kcur, inp_pos, il);
+            cb(Kcur, "Kcur_rope", il);
 
             cur = build_attn(inp_attn,
-                    NULL, NULL, NULL,
+                    NULL, NULL,
                     Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
             cb(cur, "attn_out", il);
 
+            if (il == n_layer - 1 && inp_out_ids) {
+                cur      = ggml_get_rows(ctx0, cur,      inp_out_ids);
+                attn_inp = ggml_get_rows(ctx0, attn_inp, inp_out_ids);
+                inpSA    = ggml_get_rows(ctx0, inpSA,    inp_out_ids);
+            }
+
+            const int64_t n_tok_out = cur->ne[1];
+
             // Weightless norm on the attention output, applied per head.
-            cur = ggml_reshape_3d(ctx0, cur, n_embd_head, n_head, n_tokens);
+            cur = ggml_reshape_3d(ctx0, cur, n_embd_head, n_head, n_tok_out);
             cur = ggml_rms_norm(ctx0, cur, hparams.f_norm_rms_eps);
-            cur = ggml_reshape_2d(ctx0, cur, n_embd_head * n_head, n_tokens);
+            cur = ggml_reshape_2d(ctx0, cur, n_embd_head * n_head, n_tok_out);
             cb(cur, "attn_o_norm", il);
+
+            // gate = wqkv_gate @ attn_inp (from pre-attn hidden state)
+            ggml_tensor * gate = build_lora_mm(model.layers[il].wqkv_gate, attn_inp);
+            cb(gate, "attn_gate_proj", il);
 
             gate = ggml_sigmoid(ctx0, gate);
             cb(gate, "attn_gate_sig", il);
             cur = ggml_mul(ctx0, cur, gate);
             cb(cur, "attn_gated", il);
 
-            cur = build_lora_mm(model.layers[il].wo, cur, model.layers[il].wo_s);
+            cur = build_lora_mm(model.layers[il].wo, cur);
             cb(cur, "attn_o_proj", il);
         }
 
         // Post-attention norm holds no weight.
         cur = ggml_rms_norm(ctx0, cur, hparams.f_post_norm_eps);
         cb(cur, "attn_post_norm", il);
-
-        if (il == n_layer - 1 && inp_out_ids) {
-            cur   = ggml_get_rows(ctx0,   cur, inp_out_ids);
-            inpSA = ggml_get_rows(ctx0, inpSA, inp_out_ids);
-        }
 
         ggml_tensor * ffn_inp = ggml_add(ctx0,
                 ggml_mul(ctx0, inpSA, model.layers[il].attn_resid_alpha),
@@ -193,7 +186,7 @@ llama_model_muse_spark::graph::graph(const llama_model & model, const llm_graph_
                 (llama_expert_gating_func_type) hparams.expert_gating_func,
                 il,
                 router_logits,
-                nullptr, nullptr, nullptr, nullptr, nullptr,
+                nullptr, nullptr,
                 model.layers[il].ffn_post_exp_norm, hparams.f_post_norm_eps);
         cb(moe_out, "ffn_moe_out", il);
 
@@ -220,7 +213,7 @@ llama_model_muse_spark::graph::graph(const llama_model & model, const llm_graph_
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
-    cur = build_lora_mm(model.output, cur, model.output_s);
+    cur = build_lora_mm(model.output, cur);
     cur = ggml_scale(ctx0, cur, hparams.f_logit_scale);
 
     if (hparams.f_final_logit_softcapping) {
@@ -234,5 +227,5 @@ llama_model_muse_spark::graph::graph(const llama_model & model, const llm_graph_
 }
 
 std::unique_ptr<llm_graph_context> llama_model_muse_spark::build_arch_graph(const llm_graph_params & params) const {
-    return std::make_unique<graph>(*this, params);
+    return std::make_unique<graph>(params);
 }

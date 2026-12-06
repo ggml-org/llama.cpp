@@ -3,6 +3,7 @@
 #include "server-common.h"
 #include "server-task.h"
 
+#include <algorithm>
 #include <map>
 #include <memory>
 #include <string>
@@ -46,6 +47,7 @@ struct server_decision_context {
             case COMMON_DECISION_TYPE_PPLX_DECIDER:
             case COMMON_DECISION_TYPE_VLLM_DECISION2:
             case COMMON_DECISION_TYPE_LFM2_D1:
+            case COMMON_DECISION_TYPE_H2O_LIGHTNING:
                 return true;
             default:
                 return false;
@@ -54,7 +56,11 @@ struct server_decision_context {
 
     // true if all the questions of a request go in one prompt, see fill_task_joint()
     bool is_joint() const {
-        return type == COMMON_DECISION_TYPE_CLEF;
+        return type == COMMON_DECISION_TYPE_CLEF || type == COMMON_DECISION_TYPE_CLEF_OMNI;
+    }
+
+    bool is_lfm3_d1() const {
+        return type == COMMON_DECISION_TYPE_LFM3_D1 || type == COMMON_DECISION_TYPE_LFM3_D1_OMNI;
     }
 
     // true if the prompt of the model has a place for images
@@ -66,17 +72,32 @@ struct server_decision_context {
             case COMMON_DECISION_TYPE_VLLM_D3:
             case COMMON_DECISION_TYPE_LFM2_D1:
             case COMMON_DECISION_TYPE_LFM2_D1_OMNI:
+            case COMMON_DECISION_TYPE_H2O_LIGHTNING:
+            case COMMON_DECISION_TYPE_MINICPM_OCR_JEV:
+            case COMMON_DECISION_TYPE_LFM3_D1:
+            case COMMON_DECISION_TYPE_LFM3_D1_OMNI:
+            case COMMON_DECISION_TYPE_CLEF_OMNI:
                 return true;
             default:
                 return false;
         }
     }
 
+    // false for a decision-only model, it serves no text generation
+    bool can_generate() const {
+        const auto out = server_model_output_modalities(type, true, false);
+        return std::find(out.begin(), out.end(), "text") != out.end();
+    }
+
     // throw std::invalid_argument on bad input
-    std::vector<server_decision_question> parse_questions(const json & body) const;
+    // support_audio_input: false if the server has no audio encoder, a spoken question is then rejected
+    std::vector<server_decision_question> parse_questions(const json & body, bool support_audio_input) const;
+
+    // the state as the model reads it, done once per request; returns the state for most models
+    json prepare_state(const json & state) const;
 
     // returns the state without its images, they are appended to files in order
-    // images come from "files" (alias "images") and from the image_url and input_audio parts of a state made of chat messages
+    // images come from "files" (aliases "images" and "audio") and from the image_url and input_audio parts of a state made of chat messages
     // an image can be an audio clip if the model supports it
     json parse_state(const json & body, std::vector<raw_buffer> & files) const;
 
@@ -105,6 +126,18 @@ struct server_decision_context {
             const mtmd_helper_init_opt & init_opt,
             server_task & task) const;
 
+    // lfm3-d1: max questions per prompt, 0 if each question has its own prompt
+    size_t set_size(const std::vector<server_decision_question> & questions) const;
+
+    // set the prompt of these questions packed after their state, the result has the scores of all their options
+    void fill_task_set(
+            const json & state,
+            const std::vector<server_decision_question> & questions,
+            const std::vector<raw_buffer> & files,
+            mtmd_context * mctx,
+            const mtmd_helper_init_opt & init_opt,
+            server_task & task) const;
+
     // scores: the raw model outputs of each variant
     json format_answer(const server_decision_question & question, const std::vector<std::vector<float>> & scores, bool has_media = false) const;
 
@@ -121,7 +154,7 @@ private:
     bool   strict_payload  = false; // state, instructions and descriptions must be text, an object or an array
     bool   canonical_legend = false; // non-string score descriptions are returned as canonical JSON text
 
-    // OPENJEV, LEV, NIMBLE, PPLX_DECIDER, VLLM_D3
+    // OPENJEV, LEV, NIMBLE, PPLX_DECIDER, VLLM_D3, H2O_LIGHTNING
     std::vector<llama_token> labels;
     std::vector<std::string> label_texts; // only if the label of an option is given to the template
 
@@ -131,6 +164,10 @@ private:
     std::string text_marker;
     size_t      max_head_tokens   = 0; // question + options
     size_t      max_option_tokens = 48;
+
+    // H2O_LIGHTNING
+    std::vector<std::string> quoted_spellings; // texts of the special tokens, quoted in the input, longest first
+    std::string              quoted_first;     // the first bytes of these texts
 
     std::string render(
             const json & state,
@@ -143,6 +180,14 @@ private:
     size_t n_outputs(const server_decision_question & question) const;
     // LFM2_D1: label text and tokens of each option
     void d1_labels(const server_decision_question & question, std::vector<std::string> & texts, std::vector<llama_tokens> & groups) const;
+    // H2O_LIGHTNING: the input of the template, its texts are rendered as the reference shim does
+    json render_h2o(const json & state, const server_decision_question & question) const;
+    std::string h2o_cut_state(const std::string & text) const;
+    std::string h2o_quote(const std::string & text) const;
+    // the texts of the tokens with these attributes, quoted_spellings and quoted_first
+    void init_quoted_spellings(uint32_t attrs, size_t min_size);
+    // LFM3_D1: a zero-width space after the first character of each special token text (d1 prompt.py: plain)
+    std::string d1_break(const std::string & text) const;
     void fill_task_laya(llama_tokens & tokens, const server_decision_question & question, server_task & task) const;
     void fill_task_d1omni(
             const json & state,
@@ -162,6 +207,10 @@ private:
 // each group is one parent and its children, it takes at most n_slots slots
 // note: the order of the tasks is preserved
 std::vector<server_task> server_decision_group_tasks(std::vector<server_task> && tasks, size_t n_slots);
+
+// order the media as the joint head reads them: images, then audio, then video
+// throw std::invalid_argument on a video if allow_video is false
+std::vector<raw_buffer> decision_order_media(const std::vector<raw_buffer> & files, const mtmd_helper_init_opt & init_opt, bool allow_video = true);
 
 // write "<|name|>" with U+00A6 in place of "|", so text from the request is not parsed as special tokens
 std::string server_decision_escape_special_tokens(const std::string & text);

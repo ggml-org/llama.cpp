@@ -1,6 +1,6 @@
 #include "models.h"
 
-ggml_cgraph * clip_graph_pixtral::build() {
+ggml_cgraph * mtmd_graph_pixtral::build() {
     const int n_merge = hparams.n_merge;
 
     // 2D input positions
@@ -12,7 +12,7 @@ ggml_cgraph * clip_graph_pixtral::build() {
     ggml_set_name(pos_w, "pos_w");
     ggml_set_input(pos_w);
 
-    auto add_pos = [&](ggml_tensor * cur, const clip_layer &) {
+    auto add_pos = [&](ggml_tensor * cur, const mtmd_layer &) {
         return build_rope_2d(ctx0, cur, pos_h, pos_w, hparams.rope_theta, true);
     };
 
@@ -70,9 +70,7 @@ ggml_cgraph * clip_graph_pixtral::build() {
         const int n_tokens_output = p_total + p_y - 1; // one [IMG_BREAK] per row, except the last row
 
         ggml_tensor * tmp = ggml_reshape_3d(ctx0, cur, n_embd_text, p_x, p_y);
-        ggml_tensor * tok = ggml_new_tensor_3d(ctx0, tmp->type, n_embd_text, 1, p_y);
-        tok = ggml_scale(ctx0, tok, 0.0); // clear the tensor
-        tok = ggml_add(ctx0, tok, model.token_embd_img_break);
+        ggml_tensor * tok = ggml_repeat_4d(ctx0, model.token_embd_img_break, n_embd_text, 1, p_y, 1);
         tmp = ggml_concat(ctx0, tmp, tok, 1);
         cur = ggml_view_2d(ctx0, tmp,
             n_embd_text, n_tokens_output,

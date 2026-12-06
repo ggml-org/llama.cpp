@@ -2,7 +2,7 @@
 
 // Muse Spark audio tower: a causal conv pyramid over the raw waveform, no attention and no spectrogram
 // each stage folds `patch` samples into the channel dim, projects, then runs `depth` residual blocks (depthwise causal conv, RMS norm, GELU MLP)
-ggml_cgraph * clip_graph_muse_spark_audio::build() {
+ggml_cgraph * mtmd_graph_muse_spark_audio::build() {
     const int kernel = hparams.audio_conv_kernel_size;
     const int n_stage = (int) hparams.audio_patch_sizes.size();
 
@@ -50,6 +50,13 @@ ggml_cgraph * clip_graph_muse_spark_audio::build() {
             cur = ggml_add(ctx0, cur, residual);
             cb(cur, "block_out", bid);
         }
+    }
+
+    // the leading context tokens only warm up the causal convs
+    const int64_t n_ctx = img.audio_n_ctx / hparams.audio_samples_per_token();
+    GGML_ASSERT(img.audio_n_ctx % hparams.audio_samples_per_token() == 0 && n_ctx < cur->ne[1]);
+    if (n_ctx > 0) {
+        cur = ggml_view_2d(ctx0, cur, cur->ne[0], cur->ne[1] - n_ctx, cur->nb[1], n_ctx * cur->nb[1]);
     }
 
     cur = build_norm(cur, model.pre_ln_w, nullptr, NORM_TYPE_RMS, hparams.eps, -1);
