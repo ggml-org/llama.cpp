@@ -5,6 +5,7 @@
 
 #include "mmq-config.cuh"
 #include "vecdotq.cuh"
+#include "lop3-sm61.cuh"
 
 // Fused gate/up/GLU: the weight tile alternates chunks of this many up and gate rows, so rows r and r + 8 of an MMA tile (same thread) pair up.
 static constexpr int GGML_CUDA_MMQ_FUSION_ROWS = 8;
@@ -1659,6 +1660,12 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 #pragma unroll
         for (int l = 0; l < QR3_XXS; ++l) {
             const int2 grid_pos = make_int2(iq3xxs_grid[q3[2*l+0]], iq3xxs_grid[q3[2*l+1]]);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 610
+            const uint32_t signs8 = ggml_cuda_sm61::sm61_iq3xxs_signs8(aux32 >> (7*l));
+
+            const int grid_l = ggml_cuda_sm61::sm61_negate_pos_s8x4_nibble(grid_pos.x, signs8);
+            const int grid_h = ggml_cuda_sm61::sm61_negate_pos_s8x4_nibble(grid_pos.y, signs8 >> 4);
+#else
             const uint32_t signs = unpack_ksigns(aux32 >> (7*l));
 
             const int signs0 = __vcmpne4(signs & 0x08040201, 0);
@@ -1666,6 +1673,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
             const int signs1 = __vcmpne4(signs & 0x80402010, 0);
             const int grid_h = __vsub4(grid_pos.y ^ signs1, signs1);
+#endif
 
 #if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
             x_qs[i*sram_stride + 8*kqsx + (2*l + 0)] = grid_l;
@@ -1732,11 +1740,17 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
                 iq3s_grid[qs[2*l+0] | ((qh << (8 - 2*l)) & 0x100)],
                 iq3s_grid[qs[2*l+1] | ((qh << (7 - 2*l)) & 0x100)]);
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 610
+            const uint32_t sp = signs_packed_8[l];
+            const int grid_l = ggml_cuda_sm61::sm61_negate_pos_s8x4_nibble(grid_pos.x, sp);
+            const int grid_h = ggml_cuda_sm61::sm61_negate_pos_s8x4_nibble(grid_pos.y, sp >> 4);
+#else
             const int signs0 = __vcmpne4(((signs_packed_8[l] & 0x03) << 7) | ((signs_packed_8[l] & 0x0C) << 21), 0x00000000);
             const int signs1 = __vcmpne4(((signs_packed_8[l] & 0x30) << 3) | ((signs_packed_8[l] & 0xC0) << 17), 0x00000000);
 
             const int grid_l = __vsub4(grid_pos.x ^ signs0, signs0);
             const int grid_h = __vsub4(grid_pos.y ^ signs1, signs1);
+#endif
 
 #if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
             x_qs[i*sram_stride + 8*kqsx + (2*l+0)] = grid_l;
