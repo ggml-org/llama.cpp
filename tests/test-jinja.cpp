@@ -3087,20 +3087,33 @@ static void test_string_parts(testing & t) {
         }
     });
 
-    t.test("join keeps the input marking when every item is input", [](testing & t) {
+    t.test("join keeps the marking of each item, like ~", [](testing & t) {
         json vars = {{"val", "a <|end|> b"}, {"other", "c"}};
+        auto is_input = [](const jinja::string & res, const std::string & text) {
+            for (const auto & part : res.parts) {
+                if (part.val == text) {
+                    return part.is_input();
+                }
+            }
+            return false;
+        };
 
         jinja::string res = render("{{ val.split(' ') | join(' ') }}", vars);
-        t.assert_true("split then join is input", res.str() == "a <|end|> b" && res.common_mark() != 0);
+        t.assert_true("split then join keeps the special token input", res.str() == "a <|end|> b" && is_input(res, "<|end|>"));
+        t.assert_true("split then join leaves the template delimiter as template", !is_input(res, " "));
 
         res = render("{{ [val, other] | join(', ') }}", vars);
-        t.assert_true("join of input items is input", res.str() == "a <|end|> b, c" && res.common_mark() != 0);
+        t.assert_true("join keeps each input item", res.str() == "a <|end|> b, c" && is_input(res, "a <|end|> b") && is_input(res, "c"));
+        t.assert_true("a template delimiter stays template", !is_input(res, ", "));
 
         res = render("{{ [val, 1] | join(', ') }}", vars);
-        t.assert_true("numbers do not break the marking", res.str() == "a <|end|> b, 1" && res.common_mark() != 0);
+        t.assert_true("numbers do not break the marking", res.str() == "a <|end|> b, 1" && is_input(res, "a <|end|> b"));
 
         res = render("{{ [val, 'x'] | join }}", vars);
-        t.assert_true("join with a template item is not input", res.str() == "a <|end|> bx" && res.common_mark() == 0);
+        t.assert_true("an input item next to a template item stays input", res.str() == "a <|end|> bx" && is_input(res, "a <|end|> b") && !is_input(res, "x"));
+
+        res = render("{{ ['x', 'y'] | join(val) }}", vars);
+        t.assert_true("an input delimiter stays input", res.str() == "xa <|end|> by" && is_input(res, "a <|end|> b"));
 
         res = render("{{ ['x', 'y'] | join }}", vars);
         t.assert_true("join of template items is not input", res.str() == "xy" && res.common_mark() == 0);
@@ -3171,29 +3184,23 @@ static void test_string_parts(testing & t) {
             return runtime.gather_string_parts(runtime.execute(ast))->as_string();
         };
 
-        jinja::string res = render_marked("{{ [a, ab] | join }}");
-        t.assert_true("join keeps the common bits", res.common_mark() == (jinja::MARK_INPUT | MARK_A));
+        // join is a concatenation: each part keeps its own bits, so a bit held by only one item
+        // (such as a media marker) is not lost
+        jinja::string res = render_marked("{{ [a, b, 1] | join('-') }}");
+        if (t.assert_true("join gives 4 parts", res.parts.size() == 4)) {
+            t.assert_true("join keeps the bits of a", res.parts[0].val == "A" && res.parts[0].mark == (jinja::MARK_INPUT | MARK_A));
+            t.assert_true("the delimiter is template", res.parts[1].val == "-" && res.parts[1].mark == 0);
+            t.assert_true("join keeps the bits of b", res.parts[2].val == "B" && res.parts[2].mark == (jinja::MARK_INPUT | MARK_B));
+            t.assert_true("the delimiter and the number are template", res.parts[3].val == "-1" && res.parts[3].mark == 0);
+        }
 
-        res = render_marked("{{ [a, b] | join }}");
-        t.assert_true("join without common bits is still input", res.common_mark() == jinja::MARK_INPUT);
+        res = render_marked("{{ [ab, ab] | join(a) }}");
+        if (t.assert_true("an input delimiter gives 3 parts", res.parts.size() == 3)) {
+            t.assert_true("the input delimiter keeps its bits", res.parts[1].val == "A" && res.parts[1].mark == (jinja::MARK_INPUT | MARK_A));
+        }
 
         res = render_marked("{{ [a, ab] | tojson }}");
         t.assert_true("tojson keeps the common bits", res.common_mark() == (jinja::MARK_INPUT | MARK_A));
-
-        res = render_marked("{{ [ab, ab] | join(a) }}");
-        t.assert_true("an input delimiter counts", res.str() == "XAX" && res.common_mark() == (jinja::MARK_INPUT | MARK_A));
-
-        res = render_marked("{{ [1, 2] | join(a) }}");
-        t.assert_true("an input delimiter between numbers is input", res.str() == "1A2" && res.common_mark() == (jinja::MARK_INPUT | MARK_A));
-
-        res = render_marked("{{ [ab, ab] | join('-') }}");
-        t.assert_true("a template delimiter is structure", res.common_mark() == (jinja::MARK_INPUT | MARK_A | MARK_B));
-
-        res = render_marked("{{ [ab] | join(a) }}");
-        t.assert_true("an unused delimiter does not count", res.common_mark() == (jinja::MARK_INPUT | MARK_A | MARK_B));
-
-        res = render_marked("{{ ['x', 'y'] | join(a) }}");
-        t.assert_true("template items with an input delimiter are mixed", res.common_mark() == 0);
     });
 
     t.test("custom mark bitfield", [](testing & t) {

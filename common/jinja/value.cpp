@@ -1237,11 +1237,9 @@ const func_builtins & value_array_t::get_builtins() const {
             value attribute = args.get_kwarg_or_pos("attribute", 2);
             value undef = mk_val<value_undefined>();
             const auto & arr = args.get_pos(0)->as_array();
-            const std::string delim = val_delim->is_undefined() ? "" : val_delim->as_string().str();
-            std::string result;
-            // numbers carry no text, so only the strings decide, as in tojson
-            uint32_t mark = ~0u;
-            bool has_string = false;
+            // join is a concatenation, like ~: every item and delimiter keeps the marks of its own parts
+            const string delim = val_delim->is_undefined() ? string() : val_delim->as_string();
+            auto res = mk_val<value_string>();
             for (size_t i = 0; i < arr.size(); ++i) {
                 value val_arr = arr[i];
                 if (!attribute->is_undefined()) {
@@ -1250,27 +1248,10 @@ const func_builtins & value_array_t::get_builtins() const {
                 if (!is_val<value_string>(val_arr) && !is_val<value_int>(val_arr) && !is_val<value_float>(val_arr)) {
                     throw raised_exception("join() can only join arrays of strings or numerics");
                 }
-                if (is_val<value_string>(val_arr)) {
-                    has_string = true;
-                    mark &= val_arr->as_string().common_mark();
-                }
-                result += val_arr->as_string().str();
+                res->val_str.append(val_arr->as_string());
                 if (i < arr.size() - 1) {
-                    result += delim;
+                    res->val_str.append(delim);
                 }
-            }
-            auto res = mk_val<value_string>(result);
-            // the delimiter is part of the text when there are two or more items; like an object key in
-            // tojson, a delimiter from the template is structure, while one that carries input counts
-            if (arr.size() > 1 && is_val<value_string>(val_delim)) {
-                const string delim_str = val_delim->as_string();
-                if (std::any_of(delim_str.parts.begin(), delim_str.parts.end(), [](const string_part & p) { return p.is_input(); })) {
-                    has_string = true;
-                    mark &= delim_str.common_mark();
-                }
-            }
-            if (has_string && mark != 0) {
-                res->mark_input(mark);
             }
             return res;
         }},
