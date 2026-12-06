@@ -2125,7 +2125,6 @@ int32_t llama_memory_recurrent::tape_follow_tail(llama_seq_id seq_id) {
     if (tail >= 0 && (uint32_t) tail == a.save_cell) {
         return TAPE_OK;
     }
-    static int n_logged = 0;
     llama_tape_follow_gate_in g;
     g.tail   = tail;
     g.size   = size;
@@ -2136,24 +2135,10 @@ int32_t llama_memory_recurrent::tape_follow_tail(llama_seq_id seq_id) {
         g.rs_idx       = (size_t) seq_id < rs_idx.size() ? (uint32_t) rs_idx[seq_id] : 0u;
     }
     const bool ok = llama_tape_follow_ok(g);
-    if (n_logged < 20) {
-        n_logged++;
-        const auto & old = cells[a.save_cell];
-        LLAMA_LOG_WARN("%s: seq %d: device checkpoint taken from cell %u, the sequence's tail is now cell %d "
-                "(cell %u now holds %zu seq id(s)%s, pos %d; tail cell: %zu seq id(s), src %d, pos %d, rs_idx %u, "
-                "saved pos %d): %s\n", __func__, seq_id, a.save_cell, tail, a.save_cell, old.seq_id.size(),
-                old.seq_id.empty() ? "" : (old.has_seq_id(seq_id) ? " incl. this one" : ", another sequence"), old.pos,
-                tail >= 0 && (uint32_t) tail < size ? cells[tail].seq_id.size() : (size_t) 0,
-                tail >= 0 && (uint32_t) tail < size ? cells[tail].src : -1,
-                tail >= 0 && (uint32_t) tail < size ? cells[tail].pos : -1,
-                (uint32_t) seq_id < rs_idx.size() ? (uint32_t) rs_idx[seq_id] : 0u, a.save_pos,
-                ok ? "following the move (state rows are per sequence)" : "refused");
-    }
     if (!ok) {
         return TAPE_E_CELL;
     }
     a.save_cell = (uint32_t) tail;
-    tape_n_follow++;
     return 1;
 }
 

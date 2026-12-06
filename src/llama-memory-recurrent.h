@@ -248,7 +248,6 @@ public:
     // the saved state stays valid: follow the sequence to its current tail cell when that cell holds it alone with no
     // pending copy or rollback plane. Returns TAPE_OK (unchanged), 1 (moved, save_cell updated) or TAPE_E_CELL.
     int32_t  tape_follow_tail(llama_seq_id seq_id);
-    uint64_t tape_n_follow = 0; // moves followed (diagnostics)
 
     // human-readable tape and device-checkpoint sizes per buffer (per sequence), for the server log
     std::string tape_describe() const;
