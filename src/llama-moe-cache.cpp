@@ -2019,7 +2019,14 @@ struct llama_moe_cache::impl {
         }
         GGML_ASSERT(io_pool != nullptr);
         stats_host.reads += io_tasks.size();
-        io_pool->run(io_tasks);
+
+        try {
+            io_pool->run(io_tasks);
+        } catch (const std::exception & e) {
+            GGML_ABORT("failed to read experts for layer %d: %s", il, e.what());
+        } catch (...) {
+            GGML_ABORT("failed to read experts for layer %d", il);
+        }
 
         stats_host.hits   += n_hit;
         stats_host.misses += host_fills.size();
