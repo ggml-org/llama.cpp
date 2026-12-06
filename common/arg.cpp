@@ -3696,10 +3696,12 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"--media-path"}, "PATH",
         "directory for loading local media files; files can be accessed via file:// URLs using relative paths (default: disabled)",
         [](common_params & params, const std::string & value) {
-            params.media_path = value;
-            if (!fs_is_directory(params.media_path)) {
+            std::error_code ec;
+            const std::filesystem::path media_path = std::filesystem::canonical(value, ec);
+            if (ec || !std::filesystem::is_directory(media_path, ec) || ec) {
                 throw std::invalid_argument("not a directory: " + value);
             }
+            params.media_path = media_path.string();
             // if doesn't end with DIRECTORY_SEPARATOR, add it
             if (!params.media_path.empty() && params.media_path[params.media_path.size() - 1] != DIRECTORY_SEPARATOR) {
                 params.media_path += DIRECTORY_SEPARATOR;

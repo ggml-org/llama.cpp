@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <regex>
 #include <string>
 #include <thread>
@@ -807,6 +808,40 @@ static void test_decision_media_fields(testing & t) {
     t.assert_true("audio must be an array: " + error, error.find("\"audio\" must be an array") != std::string::npos);
 }
 
+static void test_server_media_path(testing & t) {
+    const std::filesystem::path base = std::filesystem::temp_directory_path() / "test-server-component-media-path";
+    const std::filesystem::path root = base / "root";
+    const std::filesystem::path outside = base / "outside";
+    std::error_code ec;
+    std::filesystem::remove_all(base, ec);
+    std::filesystem::create_directories(root / "sub");
+    std::filesystem::create_directories(outside);
+    std::ofstream(root / "sub" / "inside.txt") << "inside";
+    std::ofstream(outside / "outside.txt") << "outside";
+    const std::string media_path = std::filesystem::canonical(root).string() + DIRECTORY_SEPARATOR;
+
+    std::vector<raw_buffer> files;
+    handle_media(files, "file://sub/inside.txt", media_path, false);
+    t.assert_true("ordinary subdirectory", files == std::vector<raw_buffer>{{'i', 'n', 's', 'i', 'd', 'e'}});
+    files.clear();
+    handle_media(files, "file:////sub//inside.txt", media_path, false);
+    t.assert_true("redundant separators", files == std::vector<raw_buffer>{{'i', 'n', 's', 'i', 'd', 'e'}});
+
+#ifndef _WIN32
+    std::filesystem::create_directory_symlink(outside, root / "linked", ec);
+    t.assert_true("symlink setup", !ec);
+    std::string error;
+    try {
+        handle_media(files, "file://linked/outside.txt", media_path, false);
+    } catch (const std::invalid_argument & e) {
+        error = e.what();
+    }
+    t.assert_true("symlink outside rejected: " + error, error.find("file path is not allowed") == 0);
+#endif
+
+    std::filesystem::remove_all(base, ec);
+}
+
 // server_decision_context: the recursive functions stop at RECURSIVE_LIMIT
 //
 
@@ -1184,6 +1219,7 @@ int main(int argc, char ** argv) {
     t.test("decision_class_scores", test_decision_class_scores);
     t.test("decision_ocr_jev_validation", test_decision_ocr_jev_validation);
     t.test("decision_media_fields", test_decision_media_fields);
+    t.test("server_media_path", test_server_media_path);
     t.test("decision_depth",  test_decision_depth);
     t.test("decision_media_order", test_decision_media_order);
     t.test("glob_match",      test_glob_match);

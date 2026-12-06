@@ -1401,6 +1401,17 @@ bool server_addr_is_public(const std::string & addr) {
         && b[0] != 0xff;                            // multicast
 }
 
+static bool server_path_is_within(const std::filesystem::path & path, const std::filesystem::path & root) {
+    auto path_it = path.begin();
+    for (const auto & component : root) {
+        if (path_it == path.end() || *path_it != component) {
+            return false;
+        }
+        path_it++;
+    }
+    return true;
+}
+
 std::string server_resolve_public_addr(const std::string & host, bool allow_private) {
     std::vector<std::string> addrs;
     httplib::hosted_at(host, addrs);
@@ -1455,8 +1466,17 @@ void handle_media(
         if (!fs_validate_filename(file_path, true)) {
             throw std::invalid_argument("file path is not allowed: " + file_path);
         }
-        SRV_INF("loading image from local file '%s'\n", (media_path + file_path).c_str());
-        std::ifstream file(media_path + file_path, std::ios::binary);
+        std::error_code ec;
+        const std::filesystem::path path = std::filesystem::canonical(media_path + file_path, ec);
+        if (ec) {
+            throw std::invalid_argument("file does not exist or cannot be opened: " + file_path);
+        }
+        const std::filesystem::path root = std::filesystem::path(media_path).parent_path();
+        if (!server_path_is_within(path, root)) {
+            throw std::invalid_argument("file path is not allowed: " + file_path);
+        }
+        SRV_INF("loading image from local file '%s'\n", path.string().c_str());
+        std::ifstream file(path, std::ios::binary);
         if (!file) {
             throw std::invalid_argument("file does not exist or cannot be opened: " + file_path);
         }
