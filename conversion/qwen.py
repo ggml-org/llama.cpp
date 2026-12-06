@@ -521,10 +521,21 @@ class _LinearAttentionVReorderBase(Qwen3NextModel):
         super().__init__(*args, **kwargs)
         self._merge_parts: dict[tuple[int, gguf.MODEL_TENSOR], dict[int, Tensor]] = {}
 
+    # [B0 @ A0 ; B1 @ A1] = blockdiag(B0, B1) @ [A0 ; A1], one LoRA of rank r0 + r1
+    # llama.cpp scales by alpha / rank with rank from B, so scale each B by (r0 + r1) / r_i to keep its alpha / r_i
+    @staticmethod
+    def _cat_lora_halves(halves: list[Tensor]) -> Tensor:
+        (a0, b0), (a1, b1) = (half.get_lora_A_B() for half in halves)  # ty: ignore[missing-attribute]
+        if a0.ndim != 2 or a1.ndim != 2:
+            raise NotImplementedError("merging LoRA tensors above 2 dimensions is not supported")
+        rank = b0.shape[-1] + b1.shape[-1]
+        b = torch.block_diag(b0.float() * (rank / b0.shape[-1]), b1.float() * (rank / b1.shape[-1]))
+        return type(halves[0])(torch.cat([a0, a1], dim=0), b)
+
     # caches one half of a merged weight until the other half arrives, then yields [a | b]
     def _merge_shared_input(self, new_name: str, data: Tensor, bid: int | None) -> Iterable[tuple[str, Tensor]]:
         # a pre-quantized checkpoint carries per-tensor scales, which one merged weight cannot hold
-        if not self._SHARED_INPUT_MERGES or bid is None or self.hparams.get("quantization_config") or self._fp8_e4m3_preserved or self.hadamard_folded_names() or hasattr(data, "get_lora_A_B"):
+        if not self._SHARED_INPUT_MERGES or bid is None or self.hparams.get("quantization_config") or self._fp8_e4m3_preserved or self.hadamard_folded_names():
             yield (new_name, data)
             return
 
@@ -547,7 +558,10 @@ class _LinearAttentionVReorderBase(Qwen3NextModel):
         halves[idx] = data
         if len(halves) == 2:
             del self._merge_parts[(bid, merged)]
-            yield (self.format_tensor_name(merged, bid), torch.cat([halves[0], halves[1]], dim=0))
+            if hasattr(data, "get_lora_A_B"):
+                yield (self.format_tensor_name(merged, bid), self._cat_lora_halves([halves[0], halves[1]]))
+            else:
+                yield (self.format_tensor_name(merged, bid), torch.cat([halves[0], halves[1]], dim=0))
 
     def prepare_tensors(self):
         super().prepare_tensors()
