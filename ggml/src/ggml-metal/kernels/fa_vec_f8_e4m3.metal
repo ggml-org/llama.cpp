@@ -10,14 +10,6 @@
     float, \
     float
 
-#define FA_TYPES_F32 \
-    half, \
-    float, \
-    float, \
-    float, \
-    float, \
-    float
-
 typedef decltype(kernel_flash_attn_ext_vec<FA_TYPES, half4, 1, dequantize_f16_t4, half4, 1, dequantize_f16_t4, 128, 128, 4>) flash_attn_ext_vec_t;
 
 template [[host_name("kernel_flash_attn_ext_vec_f8_e4m3_dk32_dv32")]]    kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_f8_e4m3, 8, dequantize_f8_e4m3_t4,  block_f8_e4m3, 8, dequantize_f8_e4m3_t4,  32, 32, 4>;
@@ -33,4 +25,3 @@ template [[host_name("kernel_flash_attn_ext_vec_f8_e4m3_dk320_dv256")]]  kernel 
 template [[host_name("kernel_flash_attn_ext_vec_f8_e4m3_dk512_dv512")]]  kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_f8_e4m3, 8, dequantize_f8_e4m3_t4,  block_f8_e4m3, 8, dequantize_f8_e4m3_t4,  512, 512, 1>;
 template [[host_name("kernel_flash_attn_ext_vec_f8_e4m3_dk576_dv512")]]  kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_f8_e4m3, 8, dequantize_f8_e4m3_t4,  block_f8_e4m3, 8, dequantize_f8_e4m3_t4,  576, 512, 2>;
 #undef FA_TYPES
-#undef FA_TYPES_F32
