@@ -201,29 +201,38 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, use_cp_as
         fattn_fused_detail::stage<D2, FATTN_MMA_Q4_0_BLOCK_BYTES, nwarps, I, use_sparse, KV_indirection>(
             KV, stage, stride_KV, k_VKQ_0, i_sup, indices);
     }
+    // b+2's 16 B nibble field is 4-byte-aligned only for odd j: even j reads 5 aligned words and funnel-shifts the windows.
+    // PRMT yields f16(1024+n); (n-8)*d in one f16 mul = the f32 path's single rounding of the exact product, bit-identical.
     static __device__ __forceinline__ void dequant(
             const char * const __restrict__ stage, half2 * const __restrict__ tile, const int blk_off = 0) {
         constexpr int warp_size_v = ggml_cuda_get_physical_warp_size();
         constexpr int nblk = D2 / 16; // q4_0 blocks per row, 32 values each
         constexpr int row_bytes = nblk * FATTN_MMA_Q4_0_BLOCK_BYTES;
+        const half2 bias1032 = __floats2half2_rn(1032.0f, 1032.0f);
 #pragma unroll
         for (int u = threadIdx.y*warp_size_v + threadIdx.x; u < I*nblk; u += nwarps*warp_size_v) {
             const int i = u / nblk;
             const int j = u % nblk;
             const char * const b = stage + i*row_bytes + j*FATTN_MMA_Q4_0_BLOCK_BYTES;
-            const float d  = __half2float(*(const half *) b);
-            const float dm = -8*d;
+            const half2 dd = __half2half2(*(const half *) b);
+            const uint32_t * const w32 = (const uint32_t *) ((uintptr_t) (b + 2) & ~(uintptr_t) 3);
+            const uint32_t sh = 8u * ((uintptr_t) (b + 2) & 3u);
+            uint32_t w[5];
+#pragma unroll
+            for (int k = 0; k < 4; ++k) w[k] = w32[k];
+            w[4] = sh ? w32[4] : 0u; // sh != 0 only for even j, so the 5th word never runs off the stage end (nblk is even)
 #pragma unroll
             for (int q = 0; q < 4; ++q) {
-                alignas(16) half vals[8];
+                alignas(16) half2 vals[4];
 #pragma unroll
-                for (int l = 0; l < 4; ++l) {
+                for (int e = 0; e < 2; ++e) {
+                    const uint32_t f = __funnelshift_r(w[2*(q & 1) + e], w[2*(q & 1) + e + 1], sh);
+                    const uint32_t nib = q < 2 ? (f & 0x0F0F0F0Fu) : ((f >> 4) & 0x0F0F0F0Fu);
                     // Values 0..15 are the low nibbles of qs[0..15], values 16..31 the high nibbles:
-                    const uint16_t pair = *(const uint16_t *) (b + 2 + 8*(q&1) + 2*l);
-                    const uint8_t  n0   = q < 2 ? (uint8_t) (pair & 0xF) : (uint8_t) ((pair >> 4) & 0xF);
-                    const uint8_t  n1   = q < 2 ? (uint8_t) ((pair >> 8) & 0xF) : (uint8_t) (pair >> 12);
-                    vals[2*l + 0] = __float2half(d * (float) n0 + dm);
-                    vals[2*l + 1] = __float2half(d * (float) n1 + dm);
+                    const uint32_t bits0 = __byte_perm(nib, 0x64006400u, 0x7170);
+                    const uint32_t bits1 = __byte_perm(nib, 0x64006400u, 0x7372);
+                    vals[2*e + 0] = __hmul2(__hsub2(*(const half2 *) &bits0, bias1032), dd);
+                    vals[2*e + 1] = __hmul2(__hsub2(*(const half2 *) &bits1, bias1032), dd);
                 }
                 ggml_cuda_memcpy_1<16>(ggml_cuda_mma::swizzle<stride_tile>(tile, i*stride_tile + (4*(j + blk_off) + q)*4, i), vals);
             }
