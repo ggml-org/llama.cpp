@@ -2049,15 +2049,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 (unsigned long long) chain_ends_tie, (unsigned long long) chain_ends_emb, (unsigned long long) chain_fail);
     }
 
-    // LLAMA_MTP_DCHAIN=1 (arc/draft-chain, off by default; llama_mtp_dchain_*): the draft passes of all drafting
-    // sequences are decoded one after the other without a host wait in between; the cards pick each pass's token (the
-    // argmax across the vocabulary split) and feed the next pass. One wait and a few bytes read back per draft. A pass
-    // with a tie at the top, a NaN or a missing record ends the chain: the step-by-step loop below redoes it, so the
-    // draft tokens are those of the loop. Greedy drafting without p_min only.
-    // LLAMA_MTP_DCHAIN_CHECK=1 reruns every chained draft step by step and counts differing draft tokens (the loop's
-    // tokens are kept). LLAMA_MTP_DCHAIN_PMIN=<p> (chain only): a sequence's draft stops before the first token whose
-    // probability (softmax over the whole vocabulary) is below p; the passes behind it were computed for nothing, but
-    // no verify row is spent on them.
+    // LLAMA_MTP_DCHAIN=1 (off by default; llama_mtp_dchain_*): the draft passes of all drafting sequences are decoded without
+    // a host wait in between, the cards picking each pass's token; a tie, a NaN or a missing record ends the chain and the
+    // step-by-step loop below redoes it. Greedy drafting without p_min only.
+    // LLAMA_MTP_DCHAIN_CHECK=1 reruns each chained draft step by step and counts differing tokens (the loop's are kept).
+    // LLAMA_MTP_DCHAIN_PMIN=<p> (chain only): a draft stops before the first token whose probability is below p.
     bool     dchain_on        = false;
     bool     dchain_check     = false;
     bool     dchain_suppress  = false; // the check's step-by-step rerun
@@ -2436,7 +2432,6 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         // shared memory and chained heads keep the host rows
         // LLAMA_MTP_DEV_ROWS=0 keeps the hidden rows on the host (default: on the device, as upstream).
-        // Ryzen AI Max+ APU, Radeon + Arc Pro B65 dense split, 18 Nov 2026: the device rows cost ~1.7 % of generation speed there.
         // LLAMA_MTP_HEAD_DEVICE (draft head + MTP block on another card than the target's LM head): the target's rows sit
         // on the LM head's card, so by default the catch-up takes them from the host (as LLAMA_MTP_DEV_ROWS=0) instead of
         // reading them across cards inside the draft graph; LLAMA_MTP_DEV_ROWS=1 still forces the device rows.
@@ -2602,13 +2597,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
         }
 
-        // arc/stack-1126: LLAMA_SPEC_MTP_SKIP_PROMPT after the LLAMA_RS_STRIDE replay bookkeeping above
-        // arc/read-gemm: LLAMA_SPEC_MTP_SKIP_PROMPT=<tokens> (0 / unset = off). A prompt batch that ends at least <tokens>
-        // before the end of its prompt (every sequence in the batch) is not decoded by the draft head: the draft block
-        // attends only to its window (LLAMA_MTP_DRAFT_WINDOW), so cache entries that far back are never read again.
-        // The last target row still goes to pending_h, so the first token of the next decoded batch gets its real
-        // input. When decoding resumes, the sequence's draft memory is cleared first (positions must stay consecutive).
-        // Not with a shared memory or device rows.
+        // LLAMA_SPEC_MTP_SKIP_PROMPT=<tokens> (0 / unset = off): a prompt batch ending at least <tokens> before the end of its
+        // prompt is not decoded by the draft head (its window never reads that far back); the last target row still goes to
+        // pending_h and the draft memory is cleared when decoding resumes. Not with a shared memory or device rows.
         {
             static const int32_t skip_min = [] { const char * e = getenv("LLAMA_SPEC_MTP_SKIP_PROMPT"); return (int32_t) (e ? atoi(e) : 0); }();
             if (mtp_gap.size() < (size_t) n_seq) {
@@ -3441,13 +3432,9 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
     // a divergence costs N tokens and a real copy reaches n_max after a few rounds.
     const int ramp_start = [] { const char * e = std::getenv("LLAMA_NGRAM_MOD_RAMP"); return e ? std::max(0, atoi(e)) : 0; }();
     // LLAMA_NGRAM_MOD_RESYNC=T (0 = off): copy drafting across edit points (common/ngram-resync.h). After a draft that
-    // followed the source for a while is rejected at a token, the drafter follows the source behind that token and
-    // drafts from it again as soon as the text is seen to join it (2 or more tokens in a row), instead of waiting until
-    // the last n_match tokens of the text match again; T = draft rounds to wait for that at one edit point (6 is a good
-    // value; the other drafter works meanwhile). A draft counts as a copy when 16 drafted
-    // tokens were accepted in a row up to the rejection.
-    // With the switch the drafter applies the caller's draft limit itself, so the ramp and the statistics see the
-    // length that was really verified.
+    // followed the source is rejected at a token, the drafter follows the source behind it and drafts again once the text
+    // joins it (2+ tokens in a row); T = draft rounds to wait at one edit point. With the switch the drafter applies the
+    // caller's draft limit itself, so the ramp and the statistics see the length that was really verified.
     const int resync_tries = [] { const char * e = std::getenv("LLAMA_NGRAM_MOD_RESYNC"); return e ? std::max(0, atoi(e)) : 0; }();
 
     common_speculative_impl_ngram_mod(
