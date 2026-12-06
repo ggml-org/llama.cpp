@@ -146,13 +146,8 @@ void ggml_sycl_op_head_scan2(ggml_backend_sycl_context & ctx, ggml_tensor * dst)
     dpct::queue_ptr stream = ctx.stream();
     SYCL_CHECK(ggml_sycl_set_device(ctx.device));
 
-    // GGML_SYCL_HEAD_SCAN_RPS: rows per sub-group (default 16): more rows amortize the activation setup, fewer give
-    // more sub-groups in flight
-    static const int64_t rps = [] {
-        const char * e = getenv("GGML_SYCL_HEAD_SCAN_RPS");
-        const int v = e ? atoi(e) : 0;
-        return (int64_t) (v > 0 ? v : 16);
-    }();
+    // rows per sub-group: more rows amortize the activation setup, fewer give more sub-groups in flight
+    constexpr int64_t rps = 16;
     const int64_t n_sg = (n_rows + rps - 1)/rps;
     const int64_t n_wg = std::max<int64_t>(1, (n_sg + HS_SG_PER_WG - 1)/HS_SG_PER_WG);
 

@@ -32,12 +32,7 @@ static int sparse_fa_margin(void) {
 
 // largest query batch (e.g. MTP verification) that still uses the sparse path
 static int64_t sparse_fa_max_q(void) {
-    static const int64_t v = [] {
-        const char * e = getenv("GGML_SYCL_SPARSE_FA_MAX_Q");
-        const long long x = e ? atoll(e) : 8;
-        return (int64_t) (x < 1 ? 1 : x);
-    }();
-    return v;
+    return 8;
 }
 
 // Unordered output is fine: softmax over the selected set is permutation invariant.
