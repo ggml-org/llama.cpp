@@ -1600,6 +1600,12 @@ extern "C" {
                const llama_token * trigger_tokens,
                             size_t num_trigger_tokens);
 
+    /// @details Speculative (MTP) verify support for the grammar sampler: precompute per-row
+    ///          grammar masks for a verify batch - row 0 is the current state, row k is the
+    ///          state after accepting tokens[0..k-1]. Call before decoding the batch; the
+    ///          k-th output row of the sequence this sampler is attached to gets mask row k.
+    LLAMA_API void llama_sampler_grammar_set_verify_tokens(struct llama_sampler * smpl, const llama_token * tokens, size_t n_tokens);
+
 
     /// NOTE: Avoid using on the full vocabulary as searching for repeated tokens can become slow. For example, apply top-k or top-p sampling first.
     LLAMA_API struct llama_sampler * llama_sampler_init_penalties(

@@ -117,6 +117,10 @@ struct common_sampler {
     struct llama_sampler * rbudget;
     struct llama_sampler * chain;
 
+    // device grammar path (LLAMA_GRAMMAR_DEVICE=1): clone of `grmr` inserted at the head of
+    // `chain`; owned by `chain`. nullptr otherwise
+    struct llama_sampler * grmr_clone;
+
     ring_buffer<llama_token> prev;
 
     std::vector<llama_token_data> cur;
@@ -440,12 +444,13 @@ struct common_sampler * common_sampler_init(
     // which stays the state authority for the host sampling path. note: the chain
     // applies only the leading run of backend-capable samplers, so the clone must
     // stay first in the vector
+    struct llama_sampler * grmr_clone = nullptr;
     if (grmr && params.backend_sampling && getenv("LLAMA_GRAMMAR_DEVICE") == nullptr) {
         LOG_WRN("%s: backend sampling is not compatible with grammar, disabling\n", __func__);
 
         params.backend_sampling = false;
     } else if (grmr && params.backend_sampling) {
-        samplers.insert(samplers.begin(), llama_sampler_clone(grmr));
+        samplers.insert(samplers.begin(), grmr_clone = llama_sampler_clone(grmr));
     }
 
     for (auto * smpl : samplers) {
@@ -468,6 +473,7 @@ struct common_sampler * common_sampler_init(
         /* .grmr    = */ grmr,
         /* .rbudget = */ rbudget,
         /* .chain   = */ chain,
+        /* .grmr_clone = */ grmr_clone,
         /* .prev    = */ ring_buffer<llama_token>(std::max(32, params.n_prev)),
         /* .cur     = */ {},
         /* .cur_p   = */ {},
@@ -547,12 +553,26 @@ void common_sampler_reset(struct common_sampler * gsmpl) {
     gsmpl->reset();
 }
 
+// speculative verify (MTP) + device grammar (LLAMA_GRAMMAR_DEVICE=1): precompute the per-row
+// grammar masks for the next verify batch - row 0 is the current state (after the anchor
+// token), row k the state after accepting draft[0..k-1]; the k-th output row of the slot's
+// verify batch is masked by row k. must be called before the batch is decoded. no-op unless
+// the device grammar path is active (grmr_clone set)
+void common_sampler_set_verify_tokens(struct common_sampler * gsmpl, const llama_token * draft, size_t n_draft) {
+    if (gsmpl == nullptr || gsmpl->grmr_clone == nullptr || draft == nullptr || n_draft == 0) {
+        return;
+    }
+
+    llama_sampler_grammar_set_verify_tokens(gsmpl->grmr_clone, draft, n_draft);
+}
+
 struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
     return new common_sampler {
         /* .params  = */ gsmpl->params,
         /* .grmr    = */ llama_sampler_clone(gsmpl->grmr),
         /* .rbudget = */ llama_sampler_clone(gsmpl->rbudget),
         /* .chain   = */ llama_sampler_clone(gsmpl->chain),
+        /* .grmr_clone = */ nullptr,
         /* .prev    = */ gsmpl->prev,
         /* .cur     = */ gsmpl->cur,
         /* .cur_p   = */ gsmpl->cur_p,
