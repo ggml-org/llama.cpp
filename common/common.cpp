@@ -203,7 +203,7 @@ static int cpu_count_math_cpus(int n_cpu) {
 /**
  * Returns number of CPUs on system that are useful for math.
  */
-int32_t common_cpu_get_num_math() {
+static int32_t common_cpu_get_num_math_impl() {
 #if defined(__x86_64__) && defined(__linux__) && !defined(__ANDROID__)
     int n_cpu = sysconf(_SC_NPROCESSORS_ONLN);
     if (n_cpu < 1) {
@@ -247,6 +247,43 @@ int32_t common_cpu_get_num_math() {
 #endif
     return common_cpu_get_num_physical_cores();
 }
+
+// Clamp a thread count to the CPUs this process is actually allowed to run on.
+// Respects taskset / numactl / cgroup limits on Linux and the process affinity
+// mask on Windows, so thread pools are not sized from the whole machine.
+static int32_t common_cpu_clamp_to_affinity(int32_t n_threads) {
+    if (n_threads <= 0) {
+        return n_threads;
+    }
+#if defined(__linux__)
+    cpu_set_t affinity;
+    CPU_ZERO(&affinity);
+    if (!pthread_getaffinity_np(pthread_self(), sizeof(affinity), &affinity)) {
+        const int n_allowed = CPU_COUNT(&affinity);
+        if (n_allowed > 0 && n_allowed < n_threads) {
+            return n_allowed;
+        }
+    }
+#elif defined(_WIN32)
+    DWORD_PTR process_mask = 0;
+    DWORD_PTR system_mask  = 0;
+    if (GetProcessAffinityMask(GetCurrentProcess(), &process_mask, &system_mask)) {
+        int n_allowed = 0;
+        for (DWORD_PTR m = process_mask; m != 0; m &= m - 1) {
+            ++n_allowed;
+        }
+        if (n_allowed > 0 && n_allowed < n_threads) {
+            return n_allowed;
+        }
+    }
+#endif
+    return n_threads;
+}
+
+int32_t common_cpu_get_num_math() {
+    return common_cpu_clamp_to_affinity(common_cpu_get_num_math_impl());
+}
+
 
 // Helper for setting process priority
 
