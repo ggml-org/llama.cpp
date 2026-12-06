@@ -2423,6 +2423,45 @@ static void test_lfm2_parser(const std::string & template_path, bool detailed_de
         .run();
 }
 
+// Qwen3-Coder format: a forced tool call may follow one line of text, not more
+static void test_qwen3_coder_required_tool_grammar() {
+    common_peg_tokens specials;
+    llama_token       id = FAKE_TEXT_TOKEN + 1;
+    for (const std::string & piece : std::vector<std::string>{ "<|im_start|>", "<|im_end|>", "<think>", "</think>", "<tool_call>", "</tool_call>" }) {
+        specials.ids.emplace(piece, id);
+        specials.tokens.emplace(id, common_peg_token{ piece, LLAMA_TOKEN_ATTR_CONTROL });
+        id++;
+    }
+
+    common_chat_tool_choice named(COMMON_CHAT_TOOL_CHOICE_REQUIRED);
+    named.allowed = { "special_function" };
+
+    auto accepts = [&](const char * path, const common_chat_tool_choice & choice, common_reasoning_format fmt, const std::string & output) {
+        auto tmpls = read_templates(path);
+        common_chat_templates_set_specials(tmpls.get(), specials);
+        common_chat_templates_inputs inputs;
+        inputs.messages              = { message_user };
+        inputs.tools                 = { special_function_tool };
+        inputs.add_generation_prompt = true;
+        inputs.reasoning_format      = fmt;
+        inputs.tool_choice           = choice;
+        auto params  = common_chat_templates_apply(tmpls.get(), inputs);
+        auto grammar = build_grammar(params.grammar);
+        return match_string_detailed(fake_tokenize(specials, params.generation_prompt + output), grammar.get()).success;
+    };
+
+    const std::string call  = "<tool_call>\n<function=special_function>\n<parameter=arg1>\n1\n</parameter>\n</function>\n</tool_call>";
+    const std::string think = "<think>\nLine 1\nLine 2\n</think>\n\n";
+    const auto        auto_fmt = COMMON_REASONING_FORMAT_AUTO;
+
+    assert_equals(true,  accepts("models/templates/Qwen3-Coder.jinja", COMMON_CHAT_TOOL_CHOICE_REQUIRED, auto_fmt, "Let me call it.\n" + call));
+    assert_equals(false, accepts("models/templates/Qwen3-Coder.jinja", COMMON_CHAT_TOOL_CHOICE_REQUIRED, auto_fmt, "Hello!\nHow can I help?\n" + call));
+    assert_equals(false, accepts("models/templates/Qwen3-Coder.jinja", named, auto_fmt, "Hello!\nHow can I help?\n" + call));
+    // thinking that is not extracted is not limited
+    assert_equals(true,  accepts("models/templates/Qwen3.5-4B.jinja", COMMON_CHAT_TOOL_CHOICE_REQUIRED, COMMON_REASONING_FORMAT_NONE, think + "Calling.\n" + call));
+    assert_equals(false, accepts("models/templates/Qwen3.5-4B.jinja", COMMON_CHAT_TOOL_CHOICE_REQUIRED, COMMON_REASONING_FORMAT_NONE, think + "Hello!\nHow can I help?\n" + call));
+}
+
 static void test_template_output_peg_parsers(bool detailed_debug) {
     LOG_DBG("%s\n", __func__);
 
@@ -10134,6 +10173,7 @@ int main(int argc, char ** argv) {
         test_reasoning_budget_tokens_per_request();
         test_reasoning_budget_message_per_request();
         test_template_output_peg_parsers(detailed_debug);
+        test_qwen3_coder_required_tool_grammar();
         std::cout << "\n[chat] All tests passed!" << '\n';
     }
     return 0;
