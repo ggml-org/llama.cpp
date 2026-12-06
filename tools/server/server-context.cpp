@@ -47,13 +47,8 @@
 
 constexpr int HTTP_POLLING_SECONDS = 1;
 
-// LLAMA_SRV_STAGGER=1 (gen-overlap r2, 20 Nov 2026; off by default): while every busy slot is generating, each slot's
-// step (draft, verify decode, accept, tape) runs as its own decode on its own lane of the target context (llama_set_lane:
-// own output buffers and h_nextn rows, shared cache and compute buffers), and the server keeps one step per slot in
-// flight: it queues the step of every slot that has none, then collects the oldest. The three cards then work on
-// different slots' steps at once instead of passing one shared batch card by card. Needs GGML_SYCL_WORKER=1,
-// GGML_SCHED_ORDERED=1 and GGML_SYCL_SYNC_OWN=1. Any slot reading a prompt (or of another kind) sends the server back to
-// the shared batch for that iteration, after collecting what is in flight.
+// LLAMA_SRV_STAGGER=1 (off by default): while every busy slot is generating, each slot's step runs as its own decode on
+// its own lane of the target context, with one step per slot in flight; a slot reading a prompt falls back to the shared batch.
 static bool srv_stagger_on() {
     static const bool on = [] { const char * e = getenv("LLAMA_SRV_STAGGER"); return e != nullptr && atoi(e) != 0; }();
     return on;
@@ -71,14 +66,8 @@ static int srv_stagger_rows() {
 // three in flight gave no gain over the shared batch (decode blocked ~300 ms per step), two in flight +17-20 %.
 static int srv_stagger_depth();
 
-// LLAMA_SRV_STAGGER2=1 (stagger2, B70-C29, 21 Nov 2026; off by default, needs LLAMA_SRV_STAGGER=1). The
-// accounting of B70-C29: at three conversations the default depth 2 kept one conversation waiting on nearly every
-// staggered step (held back by depth 435 of 439), so three staggered conversations ran at the two-conversation rate,
-// and the host checkpoint of an n-gram step (taken when the tape does not fit, 3 x 151K) drained every lane
-// (255 ms per save staggered against 14 ms shared). With the switch:
-//   (1) steps in flight default to one per generating slot (LLAMA_SRV_STAGGER_DEPTH still overrides);
-//   (2) while any generating slot's last step needed a host checkpoint, the iteration runs on the shared batch;
-// Unset: every branch below is skipped and the depth default stays 2.
+// LLAMA_SRV_STAGGER2=1 (off by default, needs LLAMA_SRV_STAGGER=1): steps in flight default to one per generating slot
+// (LLAMA_SRV_STAGGER_DEPTH overrides), and an iteration after a step that needed a host checkpoint runs on the shared batch.
 static bool srv_stagger2() {
     static const bool on = [] { const char * e = getenv("LLAMA_SRV_STAGGER2"); return e != nullptr && atoi(e) != 0; }();
     return on;
@@ -98,34 +87,23 @@ static bool srv_spec_type_is_ngram(common_speculative_type t) {
            t == COMMON_SPECULATIVE_TYPE_NGRAM_CACHE;
 }
 
-// LLAMA_SRV_STAGGER_MTP=1 (stagger-chain, 21 Nov 2026; off by default; needs LLAMA_SRV_STAGGER=1, the adaptive policy
-// and LLAMA_MTP_CHAIN=1): a slot whose next draft is an MTP draft that runs as ONE chained decode is staggered too. Its
-// step is the catch-up of its last verify (queued at its collect) + the chained draft on card 3 with one read-back (the
-// host waits once, while the other slots' steps stay queued), then its verify over cards 1-3 on its own lane, collected
-// once. Without the chain each of the 4-5 draft decodes waited behind the other lane's work on card 3 (R20: 38 of
-// 46 ms per step). LLAMA_SRV_STAGGER_MTP_MIN = generating slots needed when any of them MTP-drafts (default 3: two
-// conversations are marginal by the arithmetic, three are the target); LLAMA_SRV_STAGGER_MTP_MIXED=1 also staggers
-// MTP slots next to n-gram slots (default 0: shared batch, as r3); the largest share of a
-// slot's recent chains that ended early (no embedding row / tie / failed decode) for it to stay staggered (default
-// 0.25, a per-slot moving average; while held back it decays, so the slot is tried again)
+// LLAMA_SRV_STAGGER_MTP=1 (off by default; needs LLAMA_SRV_STAGGER=1, the adaptive policy and LLAMA_MTP_CHAIN=1): a slot
+// whose next draft is one chained MTP decode is staggered too. _MIN = generating slots needed (default 3), _MIXED=1 also
+// staggers MTP slots next to n-gram slots, and a slot whose chains end early more often than 0.25 (moving average,
+// decays while held back) stays on the shared batch.
 static bool srv_stagger_mtp() {
     static const bool on = [] { const char * e = getenv("LLAMA_SRV_STAGGER_MTP"); return e != nullptr && atoi(e) != 0; }();
     return on;
 }
-// LLAMA_SRV_STAGGER_MTP_TEMP=1 (stagger-temp; off by default; with LLAMA_SRV_STAGGER_MTP=1): an MTP slot with temperature
-// > 0 may be staggered like a temperature-0 slot. Its drafts are greedy and verified by sample-and-match, so the
-// temperature does not touch the draft; a slot with a probabilistic draft is not covered by this switch (prose-combo:
-// stg_eligible keeps it on the shared batch). Unset:
-// every slot with temperature > 0 stays on the shared batch (use_spec_rejection()). Effect on speed: to be measured
+// LLAMA_SRV_STAGGER_MTP_TEMP=1 (off by default; with LLAMA_SRV_STAGGER_MTP=1): an MTP slot with temperature > 0 may be
+// staggered; its drafts are greedy, so the temperature does not touch them. Probabilistic drafts stay on the shared batch.
 static bool srv_stagger_mtp_temp() {
     static const bool on = [] { const char * e = getenv("LLAMA_SRV_STAGGER_MTP_TEMP"); return e != nullptr && atoi(e) != 0; }();
     return on;
 }
-// LLAMA_SRV_STG_HOST_LOGITS=N (stagger-temp; 0 / unset = off; needs LLAMA_SRV_STAGGER=1 and LLAMA_SRV_SPEC_IDS_ONLY=1): a
-// staggered step of at most N rows whose slot does not take the greedy fast path has its logits copied to host memory
-// on its own lane with the decode (llama_set_logits_host), instead of each verify row being fetched from the card when
-// the sampler asks for it (that fetch waits for the card's whole worker queue, the other slot's step included). Rows
-// beyond N keep the lazy fetch. Effect on speed: to be measured
+// LLAMA_SRV_STG_HOST_LOGITS=N (0 / unset = off; needs LLAMA_SRV_STAGGER=1 and LLAMA_SRV_SPEC_IDS_ONLY=1): a staggered step of
+// at most N rows that does not take the greedy fast path has its logits copied to the host on its own lane with the decode,
+// instead of a lazy fetch per row that waits for the card's whole worker queue.
 static int srv_stg_host_logits() {
     static const int n = [] { const char * e = getenv("LLAMA_SRV_STG_HOST_LOGITS"); return e ? std::max(0, atoi(e)) : 0; }();
     return n;
@@ -397,14 +375,8 @@ struct server_batch {
     }
 };
 
-// arc/two-conv-host (26 Nov 2026): LLAMA_SRV_EQ_ROWS=N (unset / 0 = off).
-// With a recurrent memory the verify batch is cut into ubatches of equal rows per sequence (split_equal with
-// n_keep_tail = n_rs_seq + 1): generating slots whose drafts differ in length are decoded as one graph per slot, each
-// reading all weights. With the switch set the shorter slots get padding rows after their draft (at most N per slot),
-// so all generating slots have the same number of rows and the step is one graph. A padding row carries no output,
-// is never sampled or accepted, and leaves with the rejected draft tail in the seq_rm after the verification (the
-// rollback stays inside the recurrent snapshots: rows per slot <= n_rs_seq + 1). Token selection is untouched; only
-// the batch shape changes.
+// LLAMA_SRV_EQ_ROWS=N (unset / 0 = off): with a recurrent memory, shorter drafts get up to N padding rows so all generating
+// slots verify equal rows and the step is one graph. Padding rows are never sampled or accepted; token selection is untouched.
 static int srv_eq_rows() {
     static const int n = [] { const char * e = getenv("LLAMA_SRV_EQ_ROWS"); return e ? std::max(0, atoi(e)) : 0; }();
     return n;
@@ -480,17 +452,13 @@ struct server_slot {
     // the last spec_replay_n tokens of prompt.tokens are not in the context memory: a rejected long draft was rolled back
     // to the rollback point before them; they are decoded again at the start of the slot's next batch
     int32_t spec_replay_n = 0;
-    // LLAMA_SPEC_COPY_ONLY=N (opt-in, unset / 0 = off): with N or more slots generating, a draft longer than the target's
-    // n_rs_seq is allowed only while the slot copies: its last verify was an n-gram draft of at least n_rs_seq tokens,
-    // fully accepted. Otherwise the draft is cut to n_rs_seq tokens, so the slot's rows stay within the plain rollback
-    // planes (no strided snapshots, no tokens decoded again) and equal to the other slots' MTP rows (one ubatch per step
-    // instead of one per slot, see LLAMA_SRV_EQ_ROWS). Token selection is untouched; only the draft length changes.
+    // LLAMA_SPEC_COPY_ONLY=N (opt-in, unset / 0 = off): with N or more slots generating, a draft longer than n_rs_seq is
+    // allowed only while the slot copies (its last verify was a fully accepted n-gram draft of >= n_rs_seq tokens); otherwise it
+    // is cut to n_rs_seq, so the slot stays on the plain rollback planes with rows equal to the other slots'.
     bool     spec_copy_run   = false;
-    // LLAMA_SPEC_COPY_STRICT=1 (opt-in, needs LLAMA_SPEC_COPY_ONLY=N; unset / 0 = COPY_ONLY as above): with N or more slots
-    // generating, no slot verifies more than n_rs_seq + 1 rows, also not in a copy run: the draft is cut to
-    // n_rs_seq - (tokens decoded again in front of it), so every pair step stays on the plain rollback planes (no strided
-    // snapshots, no new replay) and can be padded to equal rows. Long drafts resume when fewer than N slots generate.
-    // LLAMA_SPEC_COPY_STRICT=2: the same, except in steps where every generating slot is in a copy run (see below).
+    // LLAMA_SPEC_COPY_STRICT=1 (opt-in, needs LLAMA_SPEC_COPY_ONLY=N): with N or more slots generating, no slot verifies more
+    // than n_rs_seq + 1 rows, also not in a copy run, so every pair step stays on the plain rollback planes and can be padded.
+    // =2: the same, except in steps where every generating slot is in a copy run.
 
     // LLAMA_SRV_SPEC_GREEDY_FAST: whether the sampler of the current task is greedy-equivalent (and its -inf mask)
     int                  greedy_fast_task = -1;
@@ -4162,15 +4130,10 @@ private:
                 kind = true;
                 continue;
             }
-            // r3 policy: the drafter of a slot's last step predicts its next one (n-gram runs and MTP runs are long);
-            // a wrong guess costs one step on the other path. Mixed (one slot n-gram, one MTP): shared batch, because
-            // the MTP slot's draft decodes would wait behind the n-gram slot's long verify on card 3
-            // prose-combo: a sampled slot (temperature > 0 with --spec-draft-sampling probabilistic) drafts from q
-            // step by step and never chains, so it is kept off the chained-MTP branch below (and off
-            // LLAMA_SRV_STAGGER_MTP_TEMP). NOTE: the n-gram test comes first, so a sampled slot
-            // whose LAST draft was an n-gram draft counts as an n-gram slot and is staggered (as on prose-draft);
-            // if the n-gram drafter finds nothing in that step, the MTP drafter
-            // makes a probabilistic draft inside stg_queue. Order kept on purpose (the measured behaviour)
+            // the drafter of a slot's last step predicts its next one; mixed (one n-gram, one MTP) slots use the shared
+            // batch. A sampled slot (temperature > 0, probabilistic drafting) never chains, so it stays off the chained-MTP
+            // branch below. The n-gram test comes first, so a sampled slot whose last draft was n-gram counts as n-gram;
+            // the order is kept on purpose.
             const bool prob_slot = slot.use_spec_rejection() && params_base.speculative.draft.probabilistic;
             if (srv_spec_type_is_ngram(common_speculative_last_type(spec.get(), slot.id))) {
                 ngram = true;
