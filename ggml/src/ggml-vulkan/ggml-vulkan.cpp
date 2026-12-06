@@ -10826,9 +10826,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
 
     // Sparse MLA on cooperative matrices (mla_sparse.comp): every selected key is read once per token for all 64 heads
     // instead of once per (token, head). 64 query heads on one f16 latent KV head, no sinks / ALiBi / softcap.
-    // index-list selection: MLA v1 (f16 probabilities) only where the dense path would use it too, i.e. KV large against the
-    // selection; short contexts take the generic sparse FA (f32 accumulation) - the quality guard vs Q8_0 at 512-token chunks
-    // was 0.0761 / 92.34 % with v1 everywhere (production 0.0744 / 92.71 %)
+    // index-list selection: short contexts (KV small against the selection) take the generic sparse FA (f32 accumulation)
     const bool sel_mla_ok = sel_idx == nullptr || ((int64_t) KV >= std::max<int64_t>(4096, min_ratio * (int64_t) n_kv_max));
     const bool use_mla_sparse = sel_mla_ok && use_sparse && ctx->device->pipeline_mla_sparse[0] != nullptr &&
                                 nek2 == 1 && nev2 == 1 && neq2 == 64 && neq3 == 1 && nek3 == 1 && nem2 <= 1 && nem3 <= 1 &&
@@ -14517,13 +14515,9 @@ void ggml_vk_topk(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_
 
     // tournament path is faster where it fits; use radix-select only past its k limit
     const uint32_t k_min_pipeline = std::max((uint32_t) log2f(float(k)) + 1, ctx->device->subgroup_size_log2);
-    // GLM bug pass I4 (6 Nov 2026): the tournament's scratch is ~ (ncols / workgroup * k) x nrows x 16 B, linear in depth
-    // x ubatch (GLM indexer at 387K: ~400 MiB per device, never reserved at load, so a packed card ran out mid-fill).
-    // Above 128 MiB use radix-select, which needs no scratch.
+    // The tournament's scratch grows with depth x ubatch and is not reserved at load; above 128 MiB use radix-select (no scratch).
     static constexpr size_t topk_scratch_max = (size_t) 128 << 20;
-    // Measured 6 Nov (GLM shapes, k=512): radix is 2.5-7x faster for prompt batches (512-1024 rows: B65 24,640 x 512
-    // 2.5 vs 14.3 ms, Radeon 0.55 vs 1.39 ms) and slower for decode rows (1-3: B65 196,672 x 1 785 vs 315 us), so batches
-    // of 32 rows or more take radix as well.
+    // Radix is faster for prompt batches and slower for decode rows, so batches of 32 rows or more take it too.
     static constexpr uint32_t topk_radix_rows = 32;
     bool topk_over_cap = ctx->device->pipeline_topk_radix_f32 != nullptr && nrows >= topk_radix_rows;
     if (!topk_over_cap && ctx->device->pipeline_topk_radix_f32 != nullptr) {
