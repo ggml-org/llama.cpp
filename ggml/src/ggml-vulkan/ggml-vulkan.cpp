@@ -10371,13 +10371,10 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     static const bool sparse_prompt = [] { const char * e = getenv("GGML_VK_FA_SPARSE_PROMPT"); return e && atoi(e) != 0; }();
     const int32_t n_kv_max_hint = mask ? ggml_get_op_params_i32(dst, 4) : 0;
     const int64_t sp_min_ratio  = (k_type_eff == GGML_TYPE_F16 && v_type_eff == GGML_TYPE_F16) ? 2 : 16;
-    // an index-list selection (src[8]) has no dense fallback: always fold. GGML_VK_FA_SPARSE_FORCE=1 does the same for
-    // a dense sparse-hinted mask (A/B: same kernels with and without the index list)
-    static const bool sparse_force = [] { const char * e = getenv("GGML_VK_FA_SPARSE_FORCE"); return e && atoi(e) != 0; }();
+    // an index-list selection (src[8]) has no dense fallback: always fold
     const bool    fold_sparse_prompt = (sparse_prompt || dst->src[8] != nullptr) && N > 8 && n_kv_max_hint > 0 && !ctx->device->coopmat2 &&
-                                       (dst->src[8] != nullptr || sparse_force ||
-                                        (getenv("GGML_VK_FA_SPARSE_DISABLE") == nullptr &&
-                                         (int64_t) KV >= std::max<int64_t>(4096, sp_min_ratio * (int64_t) n_kv_max_hint)));
+                                       (dst->src[8] != nullptr ||
+                                        (int64_t) KV >= std::max<int64_t>(4096, sp_min_ratio * (int64_t) n_kv_max_hint));
     if ((N <= 8 || fold_sparse_prompt) && qk_ratio > 1 && gqa_fold > 1 && gqa_fold <= max_gqa &&
         qk_ratio * nek2 == neq2 && nek2 == nev2 && nem2 <= 1) {
         // grouped query attention - make the N dimension equal to gqa_ratio, reduce
@@ -10404,7 +10401,6 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
 
     // Sparse mask hint (op_params[4]): compact the <= n_kv_max finite positions and gather only those.
     const int32_t n_kv_max = mask ? ggml_get_op_params_i32(dst, 4) : 0;
-    static const bool disable_sparse = getenv("GGML_VK_FA_SPARSE_DISABLE") != nullptr;
     const bool kv_f16 = k_type_eff == GGML_TYPE_F16 && v_type_eff == GGML_TYPE_F16;
     // cm2 dense is fast, so it needs a larger reduction to win.
     // With quantized K/V, sparse only breaks even around 16x (measured on RDNA3/RDNA4).
@@ -10417,14 +10413,12 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     // Scalar tuning with one row per workgroup (Intel head size 512): each workgroup is one token, so the per-row
     // sparse list works for any batch (29 Oct 2026; was N == 1 only, so draft checks and prompt batches read every key).
     // A770, GLM shapes at ~98K: 3 tokens 17.4 -> 1.65 ms, 8 tokens 46 -> 4.3 ms; 512-token prompt batch at 64K 1122 -> 159 ms.
-    // GGML_VK_FA_SPARSE_BR1_MAXN: largest batch allowed (default any, 0 = old behaviour).
-    static const uint32_t sparse_br1_maxn = [] { const char * e = getenv("GGML_VK_FA_SPARSE_BR1_MAXN"); return e ? (uint32_t) atoi(e) : UINT32_MAX; }();
-    const bool sparse_br1_ok = tuning_params.block_rows == 1 && gqa_ratio == 1 && N <= sparse_br1_maxn;
-    const bool use_sparse = !kv_rows && (sel_idx != nullptr || !disable_sparse) && n_kv_max > 0 && mask &&
+    const bool sparse_br1_ok = tuning_params.block_rows == 1 && gqa_ratio == 1;
+    const bool use_sparse = !kv_rows && n_kv_max > 0 && mask &&
                             max_bias == 0.0f && logit_softcap == 0.0f &&
                             (tuning_params.path != FA_COOPMAT2 || (sparse_gather_aligned(k) && sparse_gather_aligned(v))) &&
                             nem0 == KV &&
-                            (sel_idx != nullptr || sparse_force || (int64_t)KV >= std::max<int64_t>(4096, min_ratio * (int64_t)n_kv_max)) &&
+                            (sel_idx != nullptr || (int64_t)KV >= std::max<int64_t>(4096, min_ratio * (int64_t)n_kv_max)) &&
                             (gqa_ratio > 1 || (tuning_params.path == FA_SCALAR && (N == 1 || sparse_br1_ok)));
     if (sel_idx && !use_sparse) {
         GGML_ABORT("ggml_vulkan: index-list FA selection, but the sparse path is not available (N=%u KV=%u n_kv_max=%d gqa=%u path=%d)",
