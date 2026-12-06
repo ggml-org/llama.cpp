@@ -4171,15 +4171,15 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
             ggml_metal_op_concurrency_reset(ctx);
         }
 
-        const int is_q = (ggml_is_quantized(kv_type) || kv_type == GGML_TYPE_F8_E4M3) ? 1 : 0;
+        const int need_scratch = (ggml_is_quantized(kv_type) || kv_type == GGML_TYPE_F8_E4M3) ? 1 : 0;
 
         // shared memory layout (halfs unless noted):
         //   queries/attn/result: Q*(DK + 2*PAD2(DV,64) + 4*C)
-        //   quantized KV scratch: 16*32*NSG (only when is_q)
+        //   quantized KV scratch: 16*32*NSG (only when need_scratch)
         const int64_t dv_pad = GGML_PAD(ne20, 64);
 
         auto fa_smem = [&](int32_t nsg) -> size_t {
-            const size_t smem_half = nqptg*(ne00 + 2*dv_pad + 4*ncpsg) + is_q*(16*32*nsg);
+            const size_t smem_half = nqptg*(ne00 + 2*dv_pad + 4*ncpsg) + need_scratch*(16*32*nsg);
             return GGML_PAD(smem_half*sizeof(ggml_fp16_t), 16);
         };
 

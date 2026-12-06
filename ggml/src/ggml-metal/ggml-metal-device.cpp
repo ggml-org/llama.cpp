@@ -891,10 +891,10 @@ static int ggml_metal_halve_to_limit(int n, int64_t limit) {
     return n;
 }
 
-static size_t ggml_metal_mul_mv_mma_smem(int nsg, int nt, int rt, bool f8) {
+static size_t ggml_metal_mul_mv_mma_smem(int nsg, int nt, int rt, bool lut256) {
     // one 8x8 float simdgroup matrix per output tile
     constexpr size_t tile_bytes = 8*8*sizeof(float);
-    return (size_t) nsg*nt*rt*tile_bytes + (f8 ? 256*sizeof(uint16_t) : 0);
+    return (size_t) nsg*nt*rt*tile_bytes + (lut256 ? 256*sizeof(uint16_t) : 0);
 }
 
 // fewer src0 rows need more simdgroups per threadgroup (a finer K split) to fill the GPU.
