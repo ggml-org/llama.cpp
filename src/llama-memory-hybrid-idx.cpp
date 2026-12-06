@@ -492,9 +492,8 @@ const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_lay
         // A tail edit (seq_rm from p0 on, e.g. an MTP draft rollback) leaves every cell and pool before p0 as it was:
         // cut the layout back to p0 and append from there, instead of regrouping the whole sequence every draft round.
         // An edit at or below pos_min stales from 0 (mem_idx_stale_pos), which still rebuilds.
-        static const bool full_rebuild = getenv("GGML_KPOOL_FULL_REBUILD") != nullptr;
         bool cut = false;
-        if (!full_rebuild && mem_idx_stale[s] != POS_CLEAN && !sq.cells.empty() && !sp.empty() &&
+        if (mem_idx_stale[s] != POS_CLEAN && !sq.cells.empty() && !sp.empty() &&
                 sq.pos_min == sp.begin()->first && mem_idx_stale[s] > sq.pos_min) {
             const llama_pos ps = mem_idx_stale[s];
             const auto it_cut = std::lower_bound(sq.cells.begin(), sq.cells.end(), ps,
