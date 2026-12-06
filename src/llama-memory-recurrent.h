@@ -247,7 +247,6 @@ public:
     // a third slot's verify holds a device checkpoint). The device checkpoint rows are per seq_id, not per cell, so
     // the saved state stays valid: follow the sequence to its current tail cell when that cell holds it alone with no
     // pending copy or rollback plane. Returns TAPE_OK (unchanged), 1 (moved, save_cell updated) or TAPE_E_CELL.
-    // LLAMA_SPEC_TAPE_FOLLOW_CELL=0 restores the old refusal (then the server aborts as before).
     int32_t  tape_follow_tail(llama_seq_id seq_id);
     uint64_t tape_n_follow = 0; // moves followed (diagnostics)
 

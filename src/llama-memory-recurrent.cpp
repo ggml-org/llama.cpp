@@ -2154,10 +2154,8 @@ int32_t llama_memory_recurrent::tape_follow_tail(llama_seq_id seq_id) {
     if (tail >= 0 && (uint32_t) tail == a.save_cell) {
         return TAPE_OK;
     }
-    static const bool follow = [] { const char * e = getenv("LLAMA_SPEC_TAPE_FOLLOW_CELL"); return e == nullptr || atoi(e) != 0; }();
     static int n_logged = 0;
     llama_tape_follow_gate_in g;
-    g.follow = follow;
     g.tail   = tail;
     g.size   = size;
     if (tail >= 0 && (uint32_t) tail < size) {
@@ -2178,7 +2176,7 @@ int32_t llama_memory_recurrent::tape_follow_tail(llama_seq_id seq_id) {
                 tail >= 0 && (uint32_t) tail < size ? cells[tail].src : -1,
                 tail >= 0 && (uint32_t) tail < size ? cells[tail].pos : -1,
                 (uint32_t) seq_id < rs_idx.size() ? (uint32_t) rs_idx[seq_id] : 0u, a.save_pos,
-                ok ? "following the move (state rows are per sequence)" : (follow ? "refused" : "refused (LLAMA_SPEC_TAPE_FOLLOW_CELL=0)"));
+                ok ? "following the move (state rows are per sequence)" : "refused");
     }
     if (!ok) {
         return TAPE_E_CELL;
