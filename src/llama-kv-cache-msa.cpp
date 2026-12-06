@@ -110,7 +110,11 @@ llama_memory_context_ptr llama_kv_cache_msa::init_batch(
 
         std::vector<llama_ubatch> ubatches;
         while (true) {
-            auto ubatch = n_stream == 1 ? balloc.split_simple(n_ubatch) : balloc.split_equal(n_ubatch, true, 0);
+            // In unified multi-sequence mode, split by sequence set so each ubatch has a single
+            // coherent position->cell map in stream 0 (enabling MSA with llama-server's default -np).
+            auto ubatch = n_stream == 1
+                ? (n_seq_max > 1 ? balloc.split_seq(n_ubatch) : balloc.split_simple(n_ubatch))
+                : balloc.split_equal(n_ubatch, true, 0);
 
             if (ubatch.n_tokens == 0) {
                 break;
@@ -287,14 +291,16 @@ void llama_kv_cache_msa_context::set_input_cell_pos(ggml_tensor * dst, const lla
     int32_t * data = (int32_t *) dst->data;
 
     for (int64_t s = 0; s < n_stream_ub; ++s) {
-        const llama_seq_id seq_id = ubatch->seq_id[s*n_tps][0];
+        // Use the last token of the stream so shrinking coupled seq_sets from split_seq still pick
+        // a sequence ID shared by every token in the ubatch.
+        const llama_seq_id seq_id = ubatch->seq_id[(s + 1)*n_tps - 1][0];
 
         const auto & cells = kv->get_base()->get_cells(seq_id);
 
         for (int64_t j = 0; j < n_kv; ++j) {
             // the value for empty or other-sequence cells is irrelevant as consumers mask them
             data[s*n_kv + j] =
-                cells.is_empty(j) || !cells.seq_has(j, seq_id)
+                cells.is_empty(j) || !cells.seq_has(j, seq_id) || cells.pos_get(j) < 0
                     ? 0
                     : (int32_t) (cells.pos_get(j)/div);
         }
@@ -313,7 +319,7 @@ void llama_kv_cache_msa_context::set_input_pos_slot(ggml_tensor * dst, const lla
     const int64_t n_tps = n_tokens/n_stream_ub;
 
     for (int64_t s = 0; s < n_stream_ub; ++s) {
-        const llama_seq_id seq_id = ubatch->seq_id[s*n_tps][0];
+        const llama_seq_id seq_id = ubatch->seq_id[(s + 1)*n_tps - 1][0];
 
         const auto & cells = kv->get_base()->get_cells(seq_id);
 

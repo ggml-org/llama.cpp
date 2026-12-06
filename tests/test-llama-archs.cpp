@@ -609,26 +609,29 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     ms.add_kv(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT,   arch == LLM_ARCH_MAXWELL_MOE ? n_head_kv :
                                                      arch == LLM_ARCH_MINIMAX_M3 ? n_head : uint32_t(64));
     if (arch == LLM_ARCH_MAXWELL_MOE) {
-        // block sparse attention: full-head indexer keys, small blocks, low top-k
-        ms.add_kv(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH,    n_embd_head);
-        ms.add_kv(LLM_KV_ATTENTION_INDEXER_TOP_K,         uint32_t(2));
-        ms.add_kv(LLM_KV_ATTENTION_INDEXER_BLOCK_SIZE,    uint32_t(32));
-        ms.add_kv(LLM_KV_ATTENTION_INDEXER_LOCAL_BLOCKS,  uint32_t(1));
-        ms.add_kv(LLM_KV_ATTENTION_INDEXER_PREFIX_BLOCKS, uint32_t(1));
+        // block sparse attention: full-head indexer keys, small dense prefix so test-llama-archs exercises
+        // both the dense prefix and sparse MSA path deterministically (large top-k selects all blocks)
+        ms.add_kv(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH,          n_embd_head);
+        ms.add_kv(LLM_KV_ATTENTION_INDEXER_TOP_K,               uint32_t(131072));
+        ms.add_kv(LLM_KV_ATTENTION_INDEXER_BLOCK_SIZE,          uint32_t(32));
+        ms.add_kv(LLM_KV_ATTENTION_INDEXER_LOCAL_BLOCKS,        uint32_t(1));
+        ms.add_kv(LLM_KV_ATTENTION_INDEXER_PREFIX_BLOCKS,       uint32_t(1));
+        ms.add_kv(LLM_KV_ATTENTION_INDEXER_DENSE_PREFIX_TOKENS, uint32_t(16));
+    } else {
+        // qwen4exp ropes indexer keys with the main rotary width, so its head can't be < n_rot
+        ms.add_kv(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH,
+                  arch == LLM_ARCH_QWEN4EXP ? n_embd_head : uint32_t(128));
+
+        // note: using a realistic top-k here makes the results unstable and hard to match between CPU and GPU
+        //       a large value makes things deterministic since all data is selected by the indexer
+        //ms.add_kv(LLM_KV_ATTENTION_INDEXER_TOP_K,        uint32_t(8));
+        ms.add_kv(LLM_KV_ATTENTION_INDEXER_TOP_K,        uint32_t(131072));
+
+        ms.add_kv(LLM_KV_ATTENTION_INDEXER_BLOCK_SIZE,   uint32_t(4));
+        ms.add_kv(LLM_KV_ATTENTION_INDEXER_KPOOL,        uint32_t(4));
+        ms.add_kv(LLM_KV_ATTENTION_INDEXER_KPOOL_SELECT_TAIL, true);
+        ms.add_kv(LLM_KV_ATTENTION_INDEXER_LOCAL_BLOCKS, uint32_t(1));
     }
-    // qwen4exp ropes indexer keys with the main rotary width, so its head can't be < n_rot
-    ms.add_kv(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH,
-              arch == LLM_ARCH_QWEN4EXP ? n_embd_head : uint32_t(128));
-
-    // note: using a realistic top-k here makes the results unstable and hard to match between CPU and GPU
-    //       a large value makes things deterministic since all data is selected by the indexer
-    //ms.add_kv(LLM_KV_ATTENTION_INDEXER_TOP_K,        uint32_t(8));
-    ms.add_kv(LLM_KV_ATTENTION_INDEXER_TOP_K,        uint32_t(131072));
-
-    ms.add_kv(LLM_KV_ATTENTION_INDEXER_BLOCK_SIZE,   uint32_t(4));
-    ms.add_kv(LLM_KV_ATTENTION_INDEXER_KPOOL,        uint32_t(4));
-    ms.add_kv(LLM_KV_ATTENTION_INDEXER_KPOOL_SELECT_TAIL, true);
-    ms.add_kv(LLM_KV_ATTENTION_INDEXER_LOCAL_BLOCKS, uint32_t(1));
     // mrope sections count rope pairs; Ling 3.0 VL files carry [t, h, w] sections
     // summing to n_rot / 2 (n_rot is 64 in this fixture)
     if (arch == LLM_ARCH_BAILINGMOE3) {

@@ -3,7 +3,7 @@
 #include "llama-kv-cache-msa.h"
 
 // ---------------------------------------------------------------------------
-// hyper-connection helpers (same math as DeepSeek-V4.1's mHC)
+// MSA graph inputs
 // ---------------------------------------------------------------------------
 
 // tracks whether the graph was built in dense-prefix or sparse mode so crossing the
@@ -16,8 +16,9 @@ public:
     void set_input(const llama_ubatch *) override {}
 
     bool can_reuse(const llm_graph_params & params) override {
-        int64_t pos_min = INT64_MAX;
-        if (params.ubatch.pos) {
+        int64_t pos_min = 0;
+        if (params.ubatch.pos && params.ubatch.n_tokens > 0) {
+            pos_min = INT64_MAX;
             for (uint32_t i = 0; i < params.ubatch.n_tokens; ++i) {
                 pos_min = std::min(pos_min, (int64_t) params.ubatch.pos[i]);
             }
@@ -148,6 +149,21 @@ void llama_model_maxwell_moe::load_arch_hparams(llama_model_loader & ml) {
     }
     if (hparams.dsv4_hc_mult != 4) {
         throw std::runtime_error(format("maxwell-moe: expected 4 residual streams, got %u", hparams.dsv4_hc_mult));
+    }
+    if (hparams.indexer_block_size == 0) {
+        throw std::runtime_error("maxwell-moe: indexer block size must be > 0");
+    }
+    if (hparams.indexer_head_size == 0) {
+        throw std::runtime_error("maxwell-moe: indexer head size must be > 0");
+    }
+    if (hparams.indexer_n_head == 0) {
+        throw std::runtime_error("maxwell-moe: indexer head count must be > 0");
+    }
+    for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
+        if (hparams.is_indexer_full(il) && hparams.indexer_n_head != hparams.n_head_kv(il)) {
+            throw std::runtime_error(format("maxwell-moe: layer %u indexer head count (%u) must match n_head_kv (%u)",
+                    il, hparams.indexer_n_head, hparams.n_head_kv(il)));
+        }
     }
 
     // the MTP layer consumes the multi-stream backbone state
@@ -297,13 +313,14 @@ llama_model_maxwell_moe::graph::graph(const llm_graph_params & params) : llm_gra
     ggml_tensor * inp_pos     = build_inp_pos();
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 
-    // MSA needs flash attention and per-sequence cache streams
+    // MSA needs flash attention (for non-transposed V layout); unified multi-sequence KV caches
+    // are supported via sequence-set splitting in llama_kv_cache_msa::init_batch
     const bool fa_on       = cparams.flash_attn;
-    const bool streams_ok  = cparams.n_seq_max == 1 || !cparams.kv_unified;
     // the model attends dense up to the query-position prefix, block sparse past it
     const int64_t dense_prefix = hparams.indexer_dense_prefix_tokens;
-    int64_t pos_min = INT64_MAX;
-    if (params.ubatch.pos) {
+    int64_t pos_min = 0;
+    if (params.ubatch.pos && params.ubatch.n_tokens > 0) {
+        pos_min = INT64_MAX;
         for (uint32_t i = 0; i < params.ubatch.n_tokens; ++i) {
             pos_min = std::min(pos_min, (int64_t) params.ubatch.pos[i]);
         }
@@ -312,20 +329,15 @@ llama_model_maxwell_moe::graph::graph(const llm_graph_params & params) : llm_gra
     // when n_ctx_seq cannot exceed the dense prefix, sparse mode is unreachable and create_memory
     // allocates a plain KV cache without an indexer cache
     const bool needs_msa     = cparams.n_ctx_seq > (uint32_t) dense_prefix;
-    // flash attention and per-sequence cache streams are prerequisites for the indexer; without them
-    // the model attends dense and the indexer key cache does not exist
-    const bool msa_available = needs_msa && fa_on && streams_ok;
+    // flash attention is a prerequisite for the indexer; without it the model attends dense
+    // and the indexer key cache is not used
+    const bool msa_available = needs_msa && fa_on;
     const bool sparse_mode   = msa_available && !in_dense_prefix;
 
     static bool warned_no_fa = false;
     if (needs_msa && !fa_on && !warned_no_fa) {
         LLAMA_LOG_WARN("%s: flash attention disabled; block sparse attention requires it -> DENSE attention\n", __func__);
         warned_no_fa = true;
-    }
-    static bool warned_unified = false;
-    if (needs_msa && fa_on && !streams_ok && !warned_unified) {
-        LLAMA_LOG_WARN("%s: unified KV cache with n_seq_max > 1 -> DENSE attention; use -np 1\n", __func__);
-        warned_unified = true;
     }
 
     llm_graph_input_attn_kv * inp_attn = needs_msa
@@ -471,8 +483,9 @@ llama_model_maxwell_moe::graph::graph(const llm_graph_params & params) : llm_gra
                     const int64_t Gp  = n_head/HKV;
                     GGML_ASSERT(HKV == Hd && "MSA: one indexer head per GQA group");
                     GGML_ASSERT(k->ne[3] == ns);
+                    GGML_ASSERT(ik_kv->ne[2] == n_kv);
                     // fixed prefix + local blocks are forced into the top-k, the rest is remote
-                    const int K = std::min<int>((int) (prefix + local + hparams.indexer_top_k), (int) nblk);
+                    const int K = (int) std::min<int64_t>((int64_t) prefix + local + hparams.indexer_top_k, nblk);
 
                     if (msa_decode) {
                         ggml_tensor * iq4 = ggml_reshape_4d(ctx0, iq, n_idx_dim, Hd, 1, ns);
@@ -489,7 +502,7 @@ llama_model_maxwell_moe::graph::graph(const llm_graph_params & params) : llm_gra
                         }
                         ggml_tensor * sc  = ggml_mul_mat(ctx0, ik_mat, iq4);
                         ggml_prec_set_acc(sc, GGML_PREC_F32);
-                        sc = ggml_add_inplace(ctx0, sc,
+                        sc = ggml_add(ctx0, sc,
                                 ggml_reshape_4d(ctx0, msa->pos_mask, n_ps, 1, 1, ns));
                         ggml_tensor * bs = ggml_pool_2d(ctx0, sc, GGML_OP_POOL_MAX, blk, 1, blk, 1, 0, 0);
                         ggml_tensor * bsf = ggml_add(ctx0, bs,
@@ -526,6 +539,8 @@ llama_model_maxwell_moe::graph::graph(const llm_graph_params & params) : llm_gra
 
                         if (cparams.fused_kv_rows && ns == 1) {
                             // read K/V directly from the cache through kv_rows without materializing F32 gathers
+                            GGML_ASSERT(k->nb[2] == (size_t) HKV * k->nb[1]);
+                            GGML_ASSERT(v->nb[2] == (size_t) HKV * v->nb[1]);
                             const size_t kv_plane_k = k->nb[1] * (size_t) (HKV * n_kv);
                             const size_t kv_plane_v = v->nb[1] * (size_t) (HKV * n_kv);
                             ggml_tensor * k_rows = ggml_view_4d(ctx0, k, D, HKV*n_kv, 1, 1,
@@ -578,7 +593,7 @@ llama_model_maxwell_moe::graph::graph(const llm_graph_params & params) : llm_gra
                                     ggml_reshape_3d(ctx0, iq_s, n_idx_dim, Hd*n_tps, 1));
                             ggml_prec_set_acc(sc, GGML_PREC_F32);
                             sc = ggml_reshape_3d(ctx0, sc, n_ps, Hd, n_tps);
-                            sc = ggml_add_inplace(ctx0, sc, pm_s);
+                            sc = ggml_add(ctx0, sc, pm_s);
                             ggml_tensor * bs = ggml_pool_2d(ctx0, sc, GGML_OP_POOL_MAX, blk, 1, blk, 1, 0, 0);
                             ggml_tensor * bsf = ggml_add(ctx0, bs, bias_s);   // [nblk, Hd, n_tps]
                             ggml_tensor * idx = ggml_top_k(ctx0, bsf, K);
@@ -600,7 +615,7 @@ llama_model_maxwell_moe::graph::graph(const llm_graph_params & params) : llm_gra
                             ggml_tensor * bmc = ggml_get_rows(ctx0, bm2, cb_s);
                             ggml_tensor * bmx = ggml_cont(ctx0, ggml_transpose(ctx0, bmc));
                             bmx = ggml_reshape_3d(ctx0, bmx, n_kv, n_tps, Hd);
-                            ggml_tensor * mask4 = ggml_add_inplace(ctx0, bmx, mf_s);
+                            ggml_tensor * mask4 = ggml_add(ctx0, bmx, mf_s);
                             mask4 = ggml_cast(ctx0,
                                     ggml_reshape_4d(ctx0, mask4, n_kv, n_tps, 1, Hd), GGML_TYPE_F16);
 
@@ -702,8 +717,6 @@ llama_model_maxwell_moe::graph::graph(const llm_graph_params & params) : llm_gra
     cb(cur, "result_output", -1);
 
     res->t_logits = cur;
-
-    ggml_build_forward_expand(gf, cur);
 }
 
 // ---------------------------------------------------------------------------

@@ -107,158 +107,88 @@ class MaxwellMoeModel(TextModel):
         return
 
     def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
-        # top level
-        if name == "model.embed_tokens.weight":
-            yield (self.format_tensor_name(gguf.MODEL_TENSOR.TOKEN_EMBD), data_torch)
-            return
-        if name == "model.norm.weight":
-            yield (self.format_tensor_name(gguf.MODEL_TENSOR.OUTPUT_NORM), data_torch)
-            return
-        if name == "lm_head.weight":
-            yield (self.format_tensor_name(gguf.MODEL_TENSOR.OUTPUT), data_torch)
-            return
-        if name.startswith("model.hc_head."):
-            tn = {
-                "model.hc_head.hc_head_fn":    gguf.MODEL_TENSOR.HC_HEAD_FN,
-                "model.hc_head.hc_head_base":  gguf.MODEL_TENSOR.HC_HEAD_BASE,
-                "model.hc_head.hc_head_scale": gguf.MODEL_TENSOR.HC_HEAD_SCALE,
-            }[name]
-            yield (self.format_tensor_name(tn), data_torch.to(torch.float32))
-            return
+        # normalize MTP layer names onto model.layers.{n_layer + i}.* so tensor_mapping handles them
+        mtp = re.match(r"mtp_layers\.(\d+)\.(.+)", name)
+        if mtp is not None:
+            il = self.hparams["num_hidden_layers"] + int(mtp.group(1))
+            rest = mtp.group(2)
+            if rest.startswith("decoder_layer."):
+                rest = rest[len("decoder_layer."):]
+            if rest in ("e_proj.weight", "h_proj.weight"):
+                assert self.hparams.get("mtp_num_layers", 1) == 1, "MTP e/h projection fusion assumes one MTP layer"
+                if self._mtp_proj is None:
+                    self._mtp_proj = {}
+                self._mtp_proj[rest] = data_torch
+                if len(self._mtp_proj) < 2:
+                    return
+                # the MTP block adds e_proj(embed) and h_proj(hidden) per stream: one [2*in, out] matmul
+                fused = torch.cat([self._mtp_proj.pop("e_proj.weight"), self._mtp_proj.pop("h_proj.weight")], dim=1)
+                yield (self.format_tensor_name(gguf.MODEL_TENSOR.NEXTN_EH_PROJ, il), fused.contiguous())
+                return
+            name = f"model.layers.{il}.{rest}"
+            bid = il
 
-        if name.startswith("mtp_layers."):
-            yield from self._map_mtp(name, data_torch)
+        # bare hc_head parameters have no .weight suffix and stay F32
+        if re.search(r"(?:^model\.|^model\.layers\.\d+\.)hc_head\.hc_head_(?:fn|base|scale)$", name):
+            yield (self.map_tensor_name(f"{name}.weight"), data_torch.to(torch.float32))
             return
 
         m = re.match(r"model\.layers\.(\d+)\.(.+)", name)
-        if m is None:
-            raise ValueError(f"unexpected tensor: {name}")
-        il, rest = int(m.group(1)), m.group(2)
-        assert bid == il
-        yield from self._map_layer(rest, il, data_torch)
+        if m is not None:
+            il, rest = int(m.group(1)), m.group(2)
+            assert bid == il
 
-    def _map_mtp(self, name: str, data_torch: Tensor) -> Iterable[tuple[str, Tensor]]:
-        n_layer = self.hparams["num_hidden_layers"]
-        m = re.match(r"mtp_layers\.(\d+)\.(.+)", name)
-        assert m is not None, name
-        i, rest = int(m.group(1)), m.group(2)
-        il = n_layer + i
-
-        if rest.startswith("decoder_layer."):
-            yield from self._map_layer(rest[len("decoder_layer."):], il, data_torch)
-            return
-        if rest == "enorm.weight":
-            yield (self.format_tensor_name(gguf.MODEL_TENSOR.NEXTN_ENORM, il), data_torch)
-            return
-        if rest == "hnorm.weight":
-            yield (self.format_tensor_name(gguf.MODEL_TENSOR.NEXTN_HNORM, il), data_torch)
-            return
-        if rest == "final_layernorm.weight":
-            yield (self.format_tensor_name(gguf.MODEL_TENSOR.LAYER_OUT_NORM, il), data_torch)
-            return
-        if rest.startswith("hc_head."):
-            tn = {
-                "hc_head.hc_head_fn":    gguf.MODEL_TENSOR.NEXTN_HC_HEAD_FN,
-                "hc_head.hc_head_base":  gguf.MODEL_TENSOR.NEXTN_HC_HEAD_BASE,
-                "hc_head.hc_head_scale": gguf.MODEL_TENSOR.NEXTN_HC_HEAD_SCALE,
-            }[rest]
-            yield (self.format_tensor_name(tn, il), data_torch.to(torch.float32))
-            return
-        if rest in ("e_proj.weight", "h_proj.weight"):
-            assert self.hparams.get("mtp_num_layers", 1) == 1, "MTP e/h projection fusion assumes one MTP layer"
-            if self._mtp_proj is None:
-                self._mtp_proj = {}
-            self._mtp_proj[rest] = data_torch
-            if len(self._mtp_proj) < 2:
+            hc_alpha = re.match(r"(self_attn_hyper_connection|mlp_hyper_connection)\.(alpha_pre|alpha_post|alpha_res)$", rest)
+            if hc_alpha is not None:
+                kind = "attn" if hc_alpha.group(1) == "self_attn_hyper_connection" else "ffn"
+                yield from self._hc_scale(il, kind, hc_alpha.group(2), data_torch)
                 return
-            # the MTP block adds e_proj(embed) and h_proj(hidden) per stream: one [2*in, out] matmul
-            fused = torch.cat([self._mtp_proj.pop("e_proj.weight"), self._mtp_proj.pop("h_proj.weight")], dim=1)
-            yield (self.format_tensor_name(gguf.MODEL_TENSOR.NEXTN_EH_PROJ, il), fused.contiguous())
-            return
-        raise ValueError(f"unhandled MTP tensor: {name}")
 
-    def _map_layer(self, rest: str, il: int, data_torch: Tensor) -> Iterable[tuple[str, Tensor]]:
-
-        hc = re.match(r"(self_attn_hyper_connection|mlp_hyper_connection)\.(alpha_pre|alpha_post|alpha_res|bias|mapping_proj\.weight)", rest)
-        if hc is not None:
-            module, field = hc.group(1), hc.group(2)
-            kind = "attn" if module == "self_attn_hyper_connection" else "ffn"
-            if field.startswith("alpha_"):
-                yield from self._hc_scale(il, kind, field, data_torch)
+            if rest in ("self_attn_hyper_connection.bias", "mlp_hyper_connection.bias"):
+                # GGUF stores hc_*_base as .weight in F32
+                base_name = name[:-len(".bias")] + ".base.weight"
+                yield (self.map_tensor_name(base_name), data_torch.to(torch.float32))
                 return
-            if field == "bias":
-                tn = gguf.MODEL_TENSOR.HC_ATTN_BASE if kind == "attn" else gguf.MODEL_TENSOR.HC_FFN_BASE
-                yield (self.format_tensor_name(tn, il, ".bias" if tn == gguf.MODEL_TENSOR.FFN_EXP_PROBS_B else ".weight"), data_torch.to(torch.float32))
-                return
-            tn = gguf.MODEL_TENSOR.HC_ATTN_FN if kind == "attn" else gguf.MODEL_TENSOR.HC_FFN_FN
-            yield (self.format_tensor_name(tn, il), data_torch)
-            return
 
-        simple = {
-            "input_layernorm.weight":        gguf.MODEL_TENSOR.ATTN_NORM,
-            "post_attention_layernorm.weight": gguf.MODEL_TENSOR.FFN_NORM,
-            "self_attn.q_proj.weight":       gguf.MODEL_TENSOR.ATTN_Q,
-            "self_attn.k_proj.weight":       gguf.MODEL_TENSOR.ATTN_K,
-            "self_attn.v_proj.weight":       gguf.MODEL_TENSOR.ATTN_V,
-            "self_attn.o_proj.weight":       gguf.MODEL_TENSOR.ATTN_OUT,
-            "self_attn.q_layernorm.weight":  gguf.MODEL_TENSOR.ATTN_Q_NORM,
-            "self_attn.k_layernorm.weight":  gguf.MODEL_TENSOR.ATTN_K_NORM,
-            "self_attn.indexer.linear_q_proj.weight": gguf.MODEL_TENSOR.INDEXER_Q_PROJ,
-            "self_attn.indexer.linear_k_proj.weight": gguf.MODEL_TENSOR.INDEXER_K_PROJ,
-            "self_attn.indexer.q_layernorm.weight":   gguf.MODEL_TENSOR.INDEXER_Q_NORM,
-            "self_attn.indexer.k_layernorm.weight":   gguf.MODEL_TENSOR.INDEXER_K_NORM,
-            "block_sparse_moe.gate.weight":  gguf.MODEL_TENSOR.FFN_GATE_INP,
-            "block_sparse_moe.expert_bias":  gguf.MODEL_TENSOR.FFN_EXP_PROBS_B,
-            "block_sparse_moe.w1.weight":    gguf.MODEL_TENSOR.FFN_GATE,
-            "block_sparse_moe.w2.weight":    gguf.MODEL_TENSOR.FFN_DOWN,
-            "block_sparse_moe.w3.weight":    gguf.MODEL_TENSOR.FFN_UP,
-            "block_sparse_moe.shared_expert.w1.weight": gguf.MODEL_TENSOR.FFN_GATE_SHEXP,
-            "block_sparse_moe.shared_expert.w2.weight": gguf.MODEL_TENSOR.FFN_DOWN_SHEXP,
-            "block_sparse_moe.shared_expert.w3.weight": gguf.MODEL_TENSOR.FFN_UP_SHEXP,
-        }
-        if rest in simple:
-            tn = simple[rest]
-            if tn == gguf.MODEL_TENSOR.FFN_EXP_PROBS_B:
-                yield (self.format_tensor_name(tn, il, ".bias" if tn == gguf.MODEL_TENSOR.FFN_EXP_PROBS_B else ".weight"), data_torch.to(torch.float32))
-            else:
-                yield (self.format_tensor_name(tn, il), data_torch)
-            return
-
-        mexp = re.match(r"block_sparse_moe\.experts\.(\d+)\.(w1|w2|w3)\.weight", rest)
-        if mexp is not None:
-            n_experts = self.hparams["num_experts"]
-            if self._experts is None:
-                self._experts = [{} for _ in range(self.hparams["num_hidden_layers"] + (self.hparams.get("mtp_num_layers", 0) or 0))]
-            self._experts[il][rest] = data_torch
-            if len(self._experts[il]) < n_experts * 3:
+            if rest == "block_sparse_moe.expert_bias":
+                yield (self.map_tensor_name(f"{name}.bias"), data_torch.to(torch.float32))
                 return
-            if self.fuse_gate_up_exps:
-                gate_up = torch.stack([
-                    torch.cat([
-                        self._experts[il].pop(f"block_sparse_moe.experts.{e}.w1.weight"),
-                        self._experts[il].pop(f"block_sparse_moe.experts.{e}.w3.weight"),
-                    ], dim=0)
-                    for e in range(n_experts)
-                ], dim=0)  # [n_expert, 2*n_out, n_in]
-                yield (self.format_tensor_name(gguf.MODEL_TENSOR.FFN_GATE_UP_EXP, il), gate_up.contiguous())
-                down = torch.stack([
-                    self._experts[il].pop(f"block_sparse_moe.experts.{e}.w2.weight")
-                    for e in range(n_experts)
-                ], dim=0)  # [n_expert, n_out, n_in]
-                yield (self.format_tensor_name(gguf.MODEL_TENSOR.FFN_DOWN_EXP, il), down.contiguous())
-            else:
-                for proj, tn in (("w1", gguf.MODEL_TENSOR.FFN_GATE_EXP),
-                                 ("w3", gguf.MODEL_TENSOR.FFN_UP_EXP),
-                                 ("w2", gguf.MODEL_TENSOR.FFN_DOWN_EXP)):
-                    stacked = torch.stack([
-                        self._experts[il].pop(f"block_sparse_moe.experts.{e}.{proj}.weight")
+
+            mexp = re.match(r"block_sparse_moe\.experts\.(\d+)\.(w1|w2|w3)\.weight$", rest)
+            if mexp is not None:
+                n_experts = self.hparams["num_experts"]
+                if self._experts is None:
+                    self._experts = [{} for _ in range(self.hparams["num_hidden_layers"] + (self.hparams.get("mtp_num_layers", 0) or 0))]
+                self._experts[il][rest] = data_torch
+                if len(self._experts[il]) < n_experts * 3:
+                    return
+                if self.fuse_gate_up_exps:
+                    gate_up = torch.stack([
+                        torch.cat([
+                            self._experts[il].pop(f"block_sparse_moe.experts.{e}.w1.weight"),
+                            self._experts[il].pop(f"block_sparse_moe.experts.{e}.w3.weight"),
+                        ], dim=0)
+                        for e in range(n_experts)
+                    ], dim=0)  # [n_expert, 2*n_out, n_in]
+                    yield (self.format_tensor_name(gguf.MODEL_TENSOR.FFN_GATE_UP_EXP, il), gate_up.contiguous())
+                    down = torch.stack([
+                        self._experts[il].pop(f"block_sparse_moe.experts.{e}.w2.weight")
                         for e in range(n_experts)
                     ], dim=0)  # [n_expert, n_out, n_in]
-                    # llama.cpp layout is [n_in, n_out, n_expert]
-                    yield (self.format_tensor_name(tn, il), stacked.contiguous())
-            return
+                    yield (self.format_tensor_name(gguf.MODEL_TENSOR.FFN_DOWN_EXP, il), down.contiguous())
+                else:
+                    for proj, tn in (("w1", gguf.MODEL_TENSOR.FFN_GATE_EXP),
+                                     ("w3", gguf.MODEL_TENSOR.FFN_UP_EXP),
+                                     ("w2", gguf.MODEL_TENSOR.FFN_DOWN_EXP)):
+                        stacked = torch.stack([
+                            self._experts[il].pop(f"block_sparse_moe.experts.{e}.{proj}.weight")
+                            for e in range(n_experts)
+                        ], dim=0)  # [n_expert, n_out, n_in]
+                        # llama.cpp layout is [n_in, n_out, n_expert]
+                        yield (self.format_tensor_name(tn, il), stacked.contiguous())
+                return
 
-        raise ValueError(f"unhandled tensor: {name}")
+        yield (self.map_tensor_name(name), data_torch)
 
     def prepare_tensors(self):
         super().prepare_tensors()
