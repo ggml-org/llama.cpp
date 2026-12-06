@@ -1,3 +1,4 @@
+#include "arg.h"
 #include "common.h"
 #include "log.h"
 #include "ggml-backend.h"
@@ -192,6 +193,7 @@ static void usage(char ** argv) {
     LOG("  --rpc <endpoints>        Add RPC servers (comma-separated host:port), must precede -b\n");
     LOG("  --kv-shift               Check K-shift against a decode at the shifted positions (CPU only)\n");
     LOG("  --graph-reuse            Check that decoding with a unified KV cache reuses the graph (CPU, or the -b backend)\n");
+    LOG("  --kv-type <type>         Set the KV cache data type for --graph-reuse, e.g. q8_0 (default: f16)\n");
     LOG("  -h, --help               Show this help message\n\n");
     LOG("Examples:\n");
     LOG("  %s\n", argv[0]);
@@ -2078,7 +2080,7 @@ static void set_graph_reuse_disable(bool disable) {
 }
 
 // with a unified KV cache, steady decoding must reuse the graph and give the same logits as a graph built at every step
-static int test_graph_reuse(const std::string & arch_filter, const size_t seed, const float stdev, const int verbosity, const char * target_backend) {
+static int test_graph_reuse(const std::string & arch_filter, const size_t seed, const float stdev, const int verbosity, const char * target_backend, const ggml_type kv_type) {
     struct user_data_t {
         struct {
             ggml_log_callback callback;
@@ -2087,6 +2089,7 @@ static int test_graph_reuse(const std::string & arch_filter, const size_t seed, 
 
         int verbosity;
         bool kv_rows = false;
+        bool kv_type_error = false;
 
         user_data_t(int verbosity) : verbosity(verbosity) {
             llama_log_get(&log_old.callback, &log_old.user_data);
@@ -2098,6 +2101,9 @@ static int test_graph_reuse(const std::string & arch_filter, const size_t seed, 
         user_data_t * ud = (user_data_t *) user_data;
         if (strstr(text, "Flash Attention over K/V rows enabled")) {
             ud->kv_rows = true;
+        }
+        if (level == GGML_LOG_LEVEL_ERROR && (strstr(text, "cache type") || strstr(text, "quantized V cache") || strstr(text, "FP8 cache"))) {
+            ud->kv_type_error = true;
         }
         int verbosity = common_log_get_verbosity(level);
         if (verbosity <= ud->verbosity) {
@@ -2171,6 +2177,8 @@ static int test_graph_reuse(const std::string & arch_filter, const size_t seed, 
             ctx_params.n_threads_batch = 4;
             ctx_params.n_seq_max       = n_seq;
             ctx_params.kv_unified      = true;
+            ctx_params.type_k          = kv_type;
+            ctx_params.type_v          = kv_type;
             ctx_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
 
             std::string status;
@@ -2179,6 +2187,7 @@ static int test_graph_reuse(const std::string & arch_filter, const size_t seed, 
             try {
                 graph_reuse_run runs[2];
                 ud.kv_rows = false;
+                ud.kv_type_error = false;
                 for (const bool disable : { false, true }) {
                     set_graph_reuse_disable(disable);
                     ud.verbosity = LOG_LEVEL_OUTPUT;
@@ -2186,9 +2195,18 @@ static int test_graph_reuse(const std::string & arch_filter, const size_t seed, 
                     ud.verbosity = verbosity;
                     set_graph_reuse_disable(false);
                     if (!lctx) {
+                        if (ud.kv_type_error) {
+                            break;
+                        }
                         throw std::runtime_error("failed to create llama context");
                     }
                     runs[disable] = run_graph_reuse(lctx.get(), tokens, n_prompt, n_step);
+                }
+                if (ud.kv_type_error) {
+                    // e.g. the block size of the type does not divide the head size, or the model has no Flash Attention
+                    n_tests--;
+                    LOG("%7s|%8s|%8s|%8s|%8s|%s\n", "", "", "", "", "", "\033[1;33mSKIP\033[0m (KV cache type not supported)");
+                    continue;
                 }
 
                 // the log form of the attention temperature input does not reuse the graph, see llm_graph_input_attn_temp
@@ -2280,6 +2298,7 @@ int main(int argc, char ** argv) {
     const char * target_backend = nullptr;
     bool kv_shift = false;
     bool graph_reuse = false;
+    ggml_type kv_type = GGML_TYPE_F16;
 
     int verbosity = LOG_LEVEL_ERROR;
 
@@ -2361,6 +2380,17 @@ int main(int argc, char ** argv) {
             kv_shift = true;
         } else if (strcmp(argv[i], "--graph-reuse") == 0) {
             graph_reuse = true;
+        } else if (strcmp(argv[i], "--kv-type") == 0) {
+            if (i + 1 < argc) {
+                kv_type = common_parse_kv_cache_type(argv[++i]);
+                if (kv_type == GGML_TYPE_COUNT) {
+                    LOG_ERR("%s: unsupported KV cache type: %s\n", __func__, argv[i]);
+                    return 1;
+                }
+            } else {
+                usage(argv);
+                return 1;
+            }
         } else {
             LOG_ERR("%s: unknown argument: %s\n", __func__, argv[i]);
             usage(argv);
@@ -2383,7 +2413,7 @@ int main(int argc, char ** argv) {
             return test_kv_shift(arch_filter, seed, stdev, verbosity);
         }
         if (graph_reuse) {
-            return test_graph_reuse(arch_filter, seed, stdev, verbosity, target_backend);
+            return test_graph_reuse(arch_filter, seed, stdev, verbosity, target_backend, kv_type);
         }
         return test_backends(arch_filter, seed, stdev, verbosity, target_backend);
     } catch (const std::exception & err) {
