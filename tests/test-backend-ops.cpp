@@ -6521,6 +6521,86 @@ static bool graph_mul_mat_hi_prec_act(ggml_cgraph * gf, ggml_op op) {
     return false;
 }
 
+// Use wire-format blocks to exercise the ends of the MXFP4 exponent range.
+// A uniform RHS keeps the active values representable with quantized activations.
+struct test_mxfp4_exponent : public test_case {
+    const int exponent;
+    const int columns;
+    const bool indexed;
+
+    test_mxfp4_exponent(int exponent, int columns, bool indexed)
+        : exponent(exponent), columns(columns), indexed(indexed) {}
+
+    std::string vars() override {
+        return "mxfp4_exponent=1," + VARS_TO_STR3(exponent, columns, indexed);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        auto * a = ggml_new_tensor_3d(ctx, GGML_TYPE_MXFP4, 256, 16, indexed ? 2 : 1);
+        auto * b = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 256, indexed ? 1 : columns, indexed ? columns : 1);
+        ggml_set_name(a, "mxfp4_wire");
+        ggml_set_name(b, "mxfp4_rhs");
+        if (!indexed) {
+            return ggml_mul_mat(ctx, a, b);
+        }
+        auto * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 1, columns);
+        ggml_set_name(ids, "mxfp4_ids");
+        return ggml_mul_mat_id(ctx, a, b, ids);
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_case::initialize_tensors(ctx);
+        auto * a = ggml_get_tensor(ctx, "mxfp4_wire");
+        auto * b = ggml_get_tensor(ctx, "mxfp4_rhs");
+        std::vector<uint8_t> wire(ggml_nbytes(a), 0);
+        for (size_t i = 0; i < wire.size(); i += ggml_type_size(a->type)) {
+            wire[i] = 127;
+        }
+        const int expert = indexed ? 1 : 0;
+        const std::array<int, 10> normal_codes = {0, 4, 5, 6, 7, 8, 12, 13, 14, 15};
+        for (int row = 0; row < 16; ++row) {
+            const size_t off = expert * a->nb[2] + row * a->nb[1];
+            wire[off] = uint8_t(exponent);
+            const int code = exponent == 0 ? normal_codes[row % normal_codes.size()] : row;
+            wire[off + 1] = uint8_t(code << (row % 2 ? 4 : 0));
+        }
+        GGML_ASSERT(ggml_validate_row_data(GGML_TYPE_MXFP4, wire.data(), wire.size()));
+        ggml_backend_tensor_set(a, wire.data(), 0, wire.size());
+        std::vector<float> rhs(256 * columns, 0.0f);
+        for (int col = 0; col < columns; ++col) {
+            const float sign = col % 2 ? -1.0f : 1.0f;
+            std::fill_n(rhs.begin() + col * 256, 32, sign);
+        }
+        ggml_backend_tensor_set(b, rhs.data(), 0, rhs.size() * sizeof(float));
+        if (indexed) {
+            // Expert 1 carries the test weights, expert 0 produces zeros.
+            std::vector<int32_t> ids(columns);
+            for (int col = 0; col < columns; ++col) {
+                ids[col] = (col % 3 != 1);
+            }
+            ggml_backend_tensor_set(ggml_get_tensor(ctx, "mxfp4_ids"), ids.data(), 0, ids.size() * sizeof(int32_t));
+        }
+    }
+
+    // The CPU reference quantizes the FP32 activations to Q8_0.
+    double max_nmse_err() override { return 1e-3; }
+    double err(const float * a, const float * b, size_t n) override {
+        // Squaring FP32 errors in NMSE can underflow or overflow at these scales.
+        double worst = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            if (!std::isfinite(a[i]) || !std::isfinite(b[i])) {
+                return INFINITY;
+            }
+            const double x = a[i], y = b[i];
+            const double scale = std::max(std::abs(x), std::abs(y));
+            if (scale != 0.0) {
+                worst = std::max(worst, std::abs(x - y) / scale);
+            }
+        }
+        return worst;
+    }
+};
+
 // GGML_OP_MUL_MAT
 struct test_mul_mat : public test_case {
     const ggml_type type_a;
@@ -12296,6 +12376,24 @@ static const ggml_type other_types[] = {
 static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     std::vector<std::unique_ptr<test_case>> test_cases;
     std::default_random_engine rng(0);
+
+    for (bool indexed : {false, true}) {
+        test_cases.emplace_back(new test_mxfp4_exponent(241, 1, indexed));
+    }
+    for (int columns : {2, 16, 17}) {
+        test_cases.emplace_back(new test_mxfp4_exponent(0, columns, false));
+    }
+    for (int exponent : {97, 143}) {
+        for (int columns : {16, 17}) {
+            test_cases.emplace_back(new test_mxfp4_exponent(exponent, columns, false));
+        }
+    }
+
+    for (int exponent : {97, 143}) {
+        for (int tokens : {31, 32, 65}) {
+            test_cases.emplace_back(new test_mxfp4_exponent(exponent, tokens, true));
+        }
+    }
 
     // unary ops
     test_cases.emplace_back(new test_unary_softplus_neg());
