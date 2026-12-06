@@ -260,11 +260,6 @@ static bool sparse_fa_prefill(ggml_backend_sycl_context & ctx, ggml_tensor * dst
     SYCL_CHECK(CHECK_TRY_ERROR(stream->wait()));
 
     const int64_t n_kv_g = GGML_PAD(std::max<int64_t>(h_cnt, 1), SPARSE_FA_PAD);
-    if (sparse_fa_debug()) {
-        fprintf(stderr, "[FA-SPARSE-PF] n_q=%lld n_kv=%lld union=%d n_kv_g=%lld%s\n", (long long) n_q,
-                (long long) n_kv, (int) h_cnt, (long long) n_kv_g,
-                n_kv_g * SPARSE_FA_MIN_RATIO > n_kv ? "  dense" : "");
-    }
     if (n_kv_g * SPARSE_FA_MIN_RATIO > n_kv) {
         return false;
     }
