@@ -15,11 +15,12 @@ namespace {
 
 constexpr size_t  FREETPU_BUFFER_ALIGNMENT  = 64;
 constexpr int64_t FREETPU_MUL_MAT_MIN_BATCH = 16;
+// Worst-case INT8 dot product (127 * 127 * K) must stay within int32_t accumulator range.
+constexpr int64_t FREETPU_MUL_MAT_MAX_K     = std::numeric_limits<int32_t>::max() / (127 * 127);
 
 struct ggml_backend_freetpu_buffer_context {
-    void * data  = nullptr;
-    size_t size  = 0;
-    bool   owned = true;
+    void * data = nullptr;
+    size_t size = 0;
 };
 
 struct ggml_backend_freetpu_context {
@@ -82,7 +83,7 @@ static void quantize_f32_rows_to_i8(
 static void ggml_backend_freetpu_buffer_free_buffer(ggml_backend_buffer_t buffer) {
     auto * ctx = static_cast<ggml_backend_freetpu_buffer_context *>(buffer->context);
     if (ctx != nullptr) {
-        if (ctx->owned && ctx->data != nullptr) {
+        if (ctx->data != nullptr) {
             ggml_aligned_free(ctx->data, ctx->size);
         }
         delete ctx;
@@ -178,7 +179,7 @@ static ggml_backend_buffer_t ggml_backend_freetpu_buffer_type_alloc_buffer(
         GGML_LOG_ERROR("%s: failed to allocate %zu bytes\n", __func__, alloc_size);
         return nullptr;
     }
-    auto * ctx = new ggml_backend_freetpu_buffer_context{data, alloc_size, true};
+    auto * ctx = new ggml_backend_freetpu_buffer_context{data, alloc_size};
     return ggml_backend_buffer_init(buft, ggml_backend_freetpu_buffer_i, ctx, size);
 }
 
@@ -224,20 +225,27 @@ static ggml_status ggml_backend_freetpu_compute_mul_mat(
     ctx->scale_b.resize(N);
     ctx->c_i32.resize(static_cast<size_t>(M) * N);
 
+    int64_t last_i02 = -1;
+    int64_t last_i03 = -1;
+
     for (int64_t i13 = 0; i13 < ne13; ++i13) {
         const int64_t i03 = i13 / r3;
         for (int64_t i12 = 0; i12 < ne12; ++i12) {
             const int64_t i02 = i12 / r2;
 
-            const auto * src0_ptr = reinterpret_cast<const float *>(
-                static_cast<const char *>(src0->data) + i02 * src0->nb[2] + i03 * src0->nb[3]);
             const auto * src1_ptr = reinterpret_cast<const float *>(
                 static_cast<const char *>(src1->data) + i12 * src1->nb[2] + i13 * src1->nb[3]);
             auto * dst_ptr = reinterpret_cast<float *>(
                 static_cast<char *>(dst->data) + i12 * dst->nb[2] + i13 * dst->nb[3]);
 
             quantize_f32_rows_to_i8(src1_ptr, M, K, ctx->q_a.data(), ctx->scale_a.data());
-            quantize_f32_rows_to_i8(src0_ptr, N, K, ctx->q_b.data(), ctx->scale_b.data());
+            if (i02 != last_i02 || i03 != last_i03) {
+                const auto * src0_ptr = reinterpret_cast<const float *>(
+                    static_cast<const char *>(src0->data) + i02 * src0->nb[2] + i03 * src0->nb[3]);
+                quantize_f32_rows_to_i8(src0_ptr, N, K, ctx->q_b.data(), ctx->scale_b.data());
+                last_i02 = i02;
+                last_i03 = i03;
+            }
 
             freetpu_invoke_stats_t stats{};
             const freetpu_status_t st = freetpu_gemm_matmul_int8(
@@ -250,8 +258,9 @@ static ggml_status ggml_backend_freetpu_compute_mul_mat(
                 0, 0,
                 &stats);
             if (st != FREETPU_OK) {
+                const char * err = freetpu_context_last_error(ctx->freetpu_ctx);
                 GGML_LOG_ERROR("ggml-freetpu: freetpu_gemm_matmul_int8(M=%u,K=%u,N=%u) failed: %s (%s)\n",
-                               M, K, N, freetpu_status_string(st), freetpu_context_last_error(ctx->freetpu_ctx));
+                               M, K, N, freetpu_status_string(st), err != nullptr ? err : "");
                 return GGML_STATUS_FAILED;
             }
 
@@ -445,7 +454,7 @@ static bool ggml_backend_freetpu_device_supports_op(
                 return false;
             }
 
-            if (src0->ne[0] > std::numeric_limits<uint32_t>::max() ||
+            if (src0->ne[0] > FREETPU_MUL_MAT_MAX_K ||
                 src0->ne[1] > std::numeric_limits<uint32_t>::max() ||
                 src1->ne[1] > std::numeric_limits<uint32_t>::max()) {
                 return false;
@@ -572,6 +581,9 @@ ggml_backend_t ggml_backend_freetpu_init(void) {
         GGML_LOG_ERROR("ggml-freetpu: freetpu_context_create failed: %s\n", freetpu_status_string(st));
         return nullptr;
     }
+
+    GGML_LOG_WARN("%s: FreeTPU dynamically quantizes F32 MUL_MAT to INT8, which causes noticeable quality loss. "
+                  "Read more: https://github.com/ggml-org/llama.cpp/blob/master/docs/backend/FreeTPU.md\n", __func__);
 
     auto * ctx       = new ggml_backend_freetpu_context();
     ctx->freetpu_ctx = freetpu_ctx;
