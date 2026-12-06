@@ -1754,9 +1754,6 @@ typedef struct {
     int                                   m_chunk_n_rows;
     int                                   n_chunk_n_cols;
     int                                   n_k_tiles;
-    int                                   n_weight_tiles;
-    int                                   tile_size;
-    int                                   aligned_tile_size;
     int                                   n_groups;
 } hmx_w8a8_mm_nx_2d_rt_t;
 
@@ -1770,15 +1767,18 @@ static __attribute__((noinline)) void hmx_w8a8_mm_nx_2d_pipelined(hmx_w8a8_mm_nx
     const int                             m_chunk_n_rows    = rt->m_chunk_n_rows;
     const int                             n_chunk_n_cols    = rt->n_chunk_n_cols;
     const int                             n_k_tiles         = rt->n_k_tiles;
-    const int                             n_weight_tiles    = rt->n_weight_tiles;
-    const int                             tile_size         = rt->tile_size;
-    const int                             aligned_tile_size = rt->aligned_tile_size;
+    const int                             k                 = n_k_tiles << 5;
     const int                             n_groups          = rt->n_groups;
 
     hmx_w8a8_matmul_task_t task_slots[2];
 
     const bool preissue_p0 = L->can_preissue_weight && n_weights > 0
                              && octx->src[0] && octx->dsts[0] && octx->src[0]->ne[1] > 0;
+    const int  p0_wtype             = preissue_p0 ? (int) octx->src[0]->type : 0;
+    const int  p0_tile_size         = preissue_p0 ? (int) htp_tensor_get_tile_size(p0_wtype) : 0;
+    const int  p0_aligned_tile_size = preissue_p0 ? (int) htp_tensor_get_tile_padded_size(p0_wtype) : 0;
+    const int  p0_n_weight_tiles    = preissue_p0
+        ? ((p0_wtype == HTP_TYPE_Q4_0) ? n_k_tiles : (k / (int) htp_tensor_get_tile_k(p0_wtype))) : 0;
 
     for (size_t mr = rt->m_start; mr < mr_end; mr += m_chunk_n_rows) {
         const size_t n_rows = hex_smin(mr_end - mr, m_chunk_n_rows);
@@ -1787,9 +1787,9 @@ static __attribute__((noinline)) void hmx_w8a8_mm_nx_2d_pipelined(hmx_w8a8_mm_nx
             const struct htp_tensor * src_w0    = octx->src[0];
             const size_t              n0        = src_w0->ne[1];
             const size_t              n_cols_A0 = hex_smin(n0, (size_t) n_chunk_n_cols);
-            const uint32_t            height_A0 = hmx_ceil_div(n_cols_A0, 32) * n_weight_tiles;
+            const uint32_t            height_A0 = hmx_ceil_div(n_cols_A0, 32) * p0_n_weight_tiles;
             dma_proxy_push(ctx->dma_proxy, dma_make_data(rt->vtcm_weight_raw[0], src_w0->data),
-                           aligned_tile_size, tile_size, tile_size, height_A0);
+                           p0_aligned_tile_size, p0_tile_size, p0_tile_size, height_A0);
         }
 
         rt->act_p.act_dma_addr = rt->act_dma_addr + (size_t) mr * rt->act_stride * rt->act_elem_size;
@@ -1802,6 +1802,11 @@ static __attribute__((noinline)) void hmx_w8a8_mm_nx_2d_pipelined(hmx_w8a8_mm_nx
             const struct htp_tensor * restrict src_w = octx->src[p];
             const struct htp_tensor * restrict dst   = octx->dsts[p];
             if (!src_w || !dst) continue;
+
+            const int      p_wtype           = (int) src_w->type;
+            const int      tile_size         = (int) htp_tensor_get_tile_size(p_wtype);
+            const int      aligned_tile_size = (int) htp_tensor_get_tile_padded_size(p_wtype);
+            const int      n_weight_tiles    = (p_wtype == HTP_TYPE_Q4_0) ? n_k_tiles : (k / (int) htp_tensor_get_tile_k(p_wtype));
 
             const dma_addr_t weight       = src_w->data;
             dma_queue *      weight_dma   = octx->ctx->dma[0];
@@ -1826,6 +1831,8 @@ static __attribute__((noinline)) void hmx_w8a8_mm_nx_2d_pipelined(hmx_w8a8_mm_nx
                 htp_mm_load_scale(weight_dma, rt->vtcm_scale, p_scale->data, p_sbytes, !p_per_ch);
             }
 
+            rt->rescale_p.weight_type       = p_wtype;
+            rt->rescale_p.aligned_tile_size = (uint32_t) aligned_tile_size;
             rt->rescale_p.w_scale_ct_stride = p_ct_stride;
             rt->out_p.dst_stride            = res_out_stride_elems;
             rt->out_p.dst_elem_size         = dst_elem_size;
@@ -1961,9 +1968,7 @@ static __attribute__((noinline)) void hmx_w8a8_mm_nx_2d_seq(hmx_w8a8_mm_nx_2d_rt
     const int                             m_chunk_n_rows    = rt->m_chunk_n_rows;
     const int                             n_chunk_n_cols    = rt->n_chunk_n_cols;
     const int                             n_k_tiles         = rt->n_k_tiles;
-    const int                             n_weight_tiles    = rt->n_weight_tiles;
-    const int                             tile_size         = rt->tile_size;
-    const int                             aligned_tile_size = rt->aligned_tile_size;
+    const int                             k                 = n_k_tiles << 5;
     const int                             n_groups          = rt->n_groups;
 
     hmx_w8a8_matmul_task_t task;
@@ -1987,6 +1992,11 @@ static __attribute__((noinline)) void hmx_w8a8_mm_nx_2d_seq(hmx_w8a8_mm_nx_2d_rt
             const struct htp_tensor * restrict dst   = octx->dsts[p];
             if (!src_w || !dst) continue;
 
+            const int      p_wtype           = (int) src_w->type;
+            const int      tile_size         = (int) htp_tensor_get_tile_size(p_wtype);
+            const int      aligned_tile_size = (int) htp_tensor_get_tile_padded_size(p_wtype);
+            const int      n_weight_tiles    = (p_wtype == HTP_TYPE_Q4_0) ? n_k_tiles : (k / (int) htp_tensor_get_tile_k(p_wtype));
+
             const dma_addr_t weight       = src_w->data;
             dma_queue *      weight_dma   = octx->ctx->dma[0];
             const dma_addr_t dst_dma_addr = dst->data;
@@ -2009,6 +2019,8 @@ static __attribute__((noinline)) void hmx_w8a8_mm_nx_2d_seq(hmx_w8a8_mm_nx_2d_rt
                 htp_mm_load_scale(weight_dma, rt->vtcm_scale, p_scale->data, p_sbytes, !p_per_ch);
             }
 
+            rt->rescale_p.weight_type       = p_wtype;
+            rt->rescale_p.aligned_tile_size = (uint32_t) aligned_tile_size;
             rt->rescale_p.w_scale_ct_stride = p_ct_stride;
             rt->out_p.dst_stride            = res_out_stride_elems;
             rt->out_p.dst_elem_size         = dst_elem_size;
@@ -2075,10 +2087,8 @@ int hmx_w8a8_mm_nx_2d(struct htp_ops_context * octx, const struct htp_mm_kernel_
 
     const uint32_t n_weights = kparams->n_weights;
 
-    const struct htp_tensor * restrict src0 = octx->src[0];
     const struct htp_tensor * restrict act  = octx->src[n_weights];
 
-    const int        weight_type   = (int) src0->type;
     const int        k             = (int) act->ne[0];
     const int        k_valid       = (int) act->ne[0];
     const int        m             = (int) (act->ne[1] * act->ne[2] * act->ne[3]);
@@ -2091,9 +2101,8 @@ int hmx_w8a8_mm_nx_2d(struct htp_ops_context * octx, const struct htp_mm_kernel_
     const struct fastdiv_values n_groups_div = kparams->div_hmx_n_groups;
 
     const int    n_k_tiles         = k >> 5;
-    const int    n_weight_tiles    = (weight_type == HTP_TYPE_Q4_0) ? n_k_tiles : (k / htp_tensor_get_tile_k(weight_type));
-    const int    tile_size         = kparams->tile_size;
-    const int    aligned_tile_size = kparams->aligned_tile_size;
+    const int    vtcm_wtype        = (int) kparams->vtcm_wtype;
+    const int    aligned_tile_size = (int) kparams->aligned_tile_size;
     const size_t vtcm_budget       = ctx->vtcm_size;
 
     const int m_chunk_n_rows                  = kparams->m_chunk;
@@ -2114,7 +2123,7 @@ int hmx_w8a8_mm_nx_2d(struct htp_ops_context * octx, const struct htp_mm_kernel_
     const size_t vtcm_norm_bytes     = norm_w ? htp_mm_fused_norm_vtcm_bytes((uint32_t) k) : 0;
 
     struct htp_mm_hmx_vtcm_layout L;
-    htp_mm_hmx_vtcm_layout_build_ex_scaled(&L, kernel_type, weight_type, k,
+    htp_mm_hmx_vtcm_layout_build_ex_scaled(&L, kernel_type, vtcm_wtype, k,
                                            m_chunk_n_rows, n_chunk_n_cols, 1, pipeline, act_hvx, aligned_tile_size, 0,
                                            (size_t) kparams->vtcm_scale_size, 0, max_dst_elem_size, vtcm_norm_bytes);
 
@@ -2167,7 +2176,7 @@ int hmx_w8a8_mm_nx_2d(struct htp_ops_context * octx, const struct htp_mm_kernel_
     }
 
     FARF(HIGH, "hmx-w8a8-mm-nx-2d: ktype %d n_weights %u m %d (%d..%d) k %d wtype %d mc %d nc %d vtcm %zu/%zu",
-         (int) kernel_type, n_weights, m, m_start, m_start + m_rows, k, weight_type, m_chunk_n_rows, n_chunk_n_cols, L.total_bytes, vtcm_budget);
+         (int) kernel_type, n_weights, m, m_start, m_start + m_rows, k, vtcm_wtype, m_chunk_n_rows, n_chunk_n_cols, L.total_bytes, vtcm_budget);
 
     htp_trace_event_stop(tr, HTP_TRACE_EVT_INIT, 0);
 
@@ -2197,8 +2206,6 @@ int hmx_w8a8_mm_nx_2d(struct htp_ops_context * octx, const struct htp_mm_kernel_
             .k_block            = (uint32_t) k,
             .n_groups           = (uint32_t) n_groups,
             .n_groups_div       = &n_groups_div,
-            .aligned_tile_size  = (uint32_t) aligned_tile_size,
-            .weight_type        = weight_type,
         },
         .out_p = {
             .vtcm_act_scales = vtcm_act_scales,
@@ -2220,9 +2227,6 @@ int hmx_w8a8_mm_nx_2d(struct htp_ops_context * octx, const struct htp_mm_kernel_
         .m_chunk_n_rows    = m_chunk_n_rows,
         .n_chunk_n_cols    = n_chunk_n_cols,
         .n_k_tiles         = n_k_tiles,
-        .n_weight_tiles    = n_weight_tiles,
-        .tile_size         = tile_size,
-        .aligned_tile_size = aligned_tile_size,
         .n_groups          = n_groups,
     };
 

@@ -283,6 +283,26 @@ static bool fuse_mul_mat_add(const ggml_hexagon_session * sess, htp_opnode & pre
     return true;
 }
 
+static bool htp_mm_nx_wtypes_compatible(
+        const struct htp_mm_kernel_params * orig_kparams,
+        ggml_type w0_type,
+        ggml_type w_in_type,
+        bool is_id) {
+    if (w_in_type == w0_type) {
+        return true;
+    }
+    if (is_id || htp_mm_hmx_lut_bytes(w0_type) != htp_mm_hmx_lut_bytes(w_in_type)) {
+        return false;
+    }
+    if (orig_kparams->n_hmx > 0) {
+        return orig_kparams->kernel_type == HTP_MM_KERNEL_HMX_W8A8_2D ||
+               orig_kparams->kernel_type == HTP_MM_KERNEL_HMX_F16_2D;
+    }
+    return (orig_kparams->kernel_type == HTP_MM_KERNEL_HVX_QUANT_BLOCK ||
+            orig_kparams->kernel_type == HTP_MM_KERNEL_HVX_QUANT_ROW) &&
+           htp_mm_get_hvx_act_format(w0_type) == htp_mm_get_hvx_act_format(w_in_type);
+}
+
 static bool fuse_mm_nx(const ggml_hexagon_session * sess, htp_opnode & prev, const htp_opnode & cur, bool is_id) {
     const htp_op_code base_op = is_id ? HTP_OP_MUL_MAT_ID : HTP_OP_MUL_MAT;
     const htp_op_code nx_op   = is_id ? HTP_OP_MUL_MAT_ID_NX : HTP_OP_MUL_MAT_NX;
@@ -296,6 +316,7 @@ static bool fuse_mm_nx(const ggml_hexagon_session * sess, htp_opnode & prev, con
     const auto * cur_kparams = cur.kparams<htp_mm_kernel_params>();
 
     const bool   prev_has_scale = (orig_kparams->scale_mask != 0);
+    const bool   w0_has_scale   = ((orig_kparams->scale_mask & 1u) != 0);
     const bool   cur_has_scale  = (cur_kparams->scale_mask != 0);
     const bool   any_scale      = prev_has_scale || cur_has_scale;
     const size_t needed_in      = any_scale ? (2 * new_n + extra_in) : (new_n + extra_in);
@@ -308,8 +329,9 @@ static bool fuse_mm_nx(const ggml_hexagon_session * sess, htp_opnode & prev, con
     const ggml_tensor * x_in = cur.src1();
     const ggml_tensor * d_in = cur.dst();
 
-    if (x_in != x || w_in->type != w0->type || w_in->ne[0] != w0->ne[0] ||
-        (ggml_needs_scale(w0->type) && prev_has_scale != cur_has_scale) ||
+    if (x_in != x || !htp_mm_nx_wtypes_compatible(orig_kparams, w0->type, w_in->type, is_id) ||
+        w_in->ne[0] != w0->ne[0] ||
+        (w_in->type == w0->type && ggml_needs_scale(w0->type) && w0_has_scale != cur_has_scale) ||
         ggml_hexagon_tensor_is_tiled(w_in) != ggml_hexagon_tensor_is_tiled(w0) ||
         orig_kparams->n_hmx != cur_kparams->n_hmx) {
         return false;
@@ -357,9 +379,11 @@ static bool fuse_mm_nx(const ggml_hexagon_session * sess, htp_opnode & prev, con
         }
     }
 
-    const ggml_tensor * prev_w        = prev.inputs[0];
-    ggml_type           prev_dst_type = prev.outputs[0]->type;
+    const ggml_tensor * prev_w           = prev.inputs[0];
+    ggml_type           prev_dst_type    = prev.outputs[0]->type;
+    bool                has_mixed_wtypes = (w_in->type != w0->type);
     for (uint32_t i = 1; i < curr_n; ++i) {
+        if (prev.inputs[i]->type != w0->type) has_mixed_wtypes = true;
         if (prev.inputs[i]->ne[1] > prev_w->ne[1]) prev_w = prev.inputs[i];
         if (ggml_type_size(prev.outputs[i]->type) > ggml_type_size(prev_dst_type)) {
             prev_dst_type = prev.outputs[i]->type;
@@ -389,7 +413,7 @@ static bool fuse_mm_nx(const ggml_hexagon_session * sess, htp_opnode & prev, con
         target.fused.push_back(cur.node);
     };
 
-    if (prev.opcode == nx_op && w_for_solve == prev_w &&
+    if (!has_mixed_wtypes && prev.opcode == nx_op && w_for_solve == prev_w &&
         ggml_type_size(max_dst_type) == ggml_type_size(prev_dst_type) &&
         req_scale_sz <= orig_kparams->vtcm_scale_size) {
         orig_kparams->n_weights  = new_n;
@@ -816,12 +840,17 @@ bool htp_fusion_can_stack(const struct ggml_tensor * a, const struct ggml_tensor
     }
     const ggml_tensor * w0 = a->src[0];
     const ggml_tensor * w1 = b->src[0];
-    if (w0->type != w1->type || w0->ne[0] != w1->ne[0] || w0->ne[2] != w1->ne[2]) {
+    if (w0->ne[0] != w1->ne[0] || w0->ne[2] != w1->ne[2]) {
         return false;
+    }
+    if (w0->type != w1->type) {
+        if (a->op != GGML_OP_MUL_MAT || htp_mm_hmx_lut_bytes(w0->type) != htp_mm_hmx_lut_bytes(w1->type)) {
+            return false;
+        }
     }
     const bool a_has_scale = ggml_get_src_scale(a, 0) != nullptr;
     const bool b_has_scale = ggml_get_src_scale(b, 0) != nullptr;
-    if (ggml_needs_scale(w0->type) && a_has_scale != b_has_scale) {
+    if (w0->type == w1->type && ggml_needs_scale(w0->type) && a_has_scale != b_has_scale) {
         return false;
     }
     return ggml_hexagon_tensor_is_tiled(w0) == ggml_hexagon_tensor_is_tiled(w1);
