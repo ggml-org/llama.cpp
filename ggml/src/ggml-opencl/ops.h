@@ -755,6 +755,7 @@ struct ggml_opencl_mul_mat_kernels {
     cl_kernel kernel_gemv_noshuffle_q4_k_f32;
     cl_kernel kernel_gemv_noshuffle_q4_k_f32_o4;
     cl_kernel kernel_gemv_noshuffle_q4_k_f32_tiled;
+    cl_kernel kernel_gemv_noshuffle_q4_k_f32_tiled2 = nullptr;  // same layout, per-sub-block arithmetic
     cl_kernel kernel_gemm_noshuffle_q4_K_f32_tiled_dp4a = nullptr;
     cl_kernel kernel_gemv_noshuffle_q4_k_f32_splitk;
     cl_kernel kernel_gemv_splitk_reduce_f32;
