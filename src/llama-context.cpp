@@ -1249,29 +1249,6 @@ float * llama_context::get_logits_ith(int32_t i) {
     }
 }
 
-// the ggml_argmax_strict code of one row, computed on the host in ascending order (the reference for mode 2)
-static int32_t llama_argmax_strict_host(const float * x, int64_t n) {
-    float   best = -INFINITY;
-    int32_t idx  = INT32_MAX;
-    int32_t cnt  = 0;
-    bool    nan  = false;
-    for (int64_t i = 0; i < n; ++i) {
-        const float v = x[i];
-        if (v != v) {
-            nan = true;
-        } else if (v > best) {
-            best = v;
-            idx  = (int32_t) i;
-            cnt  = 1;
-        } else if (v == best) {
-            cnt = cnt < 2 ? cnt + 1 : 2;
-            idx = idx < (int32_t) i ? idx : (int32_t) i;
-        }
-    }
-    const bool ok = !nan && cnt == 1 && std::isfinite(best);
-    return ok ? idx : -1 - idx;
-}
-
 bool llama_context::set_logits_topk(int32_t k) {
     synchronize();
     topk_k     = std::max<int32_t>(0, k);
@@ -1373,14 +1350,6 @@ void llama_context::ids_fetch_row(int64_t j) {
     if (j < 0 || j >= n_outputs) {
         return;
     }
-    if (ids_check_pending) {
-        ids_check();
-    }
-
-    if ((size_t) j < ids_used.size() && !ids_used[j]) {
-        ids_used[j] = 1;
-    }
-
     if ((size_t) j >= ids_dev_row.size() || ids_dev_row[j] < 0) {
         return;
     }
@@ -1393,26 +1362,6 @@ void llama_context::ids_fetch_row(int64_t j) {
     GGML_ASSERT(row_bytes == model.vocab.n_tokens()*sizeof(float));
     ggml_backend_tensor_get(logits_dev, logits.data + j*model.vocab.n_tokens(), (size_t) ids_dev_row[j]*row_bytes, row_bytes);
     ids_dev_row[j] = -1;
-}
-
-void llama_context::ids_check() {
-    ids_check_pending = false;
-    if (ids_mode != 2 || logits.data == nullptr) {
-        return;
-    }
-
-    const int64_t n_vocab = model.vocab.n_tokens();
-    for (int64_t j = 0; j < n_outputs && (size_t) j < ids_have.size(); ++j) {
-        if (!ids_have[j]) {
-            continue;
-        }
-        GGML_ASSERT(ids_dev_row[j] < 0); // mode 2 reads every row back
-        const int32_t host = llama_argmax_strict_host(logits.data + j*n_vocab, n_vocab);
-        if (host != ids_code[j]) {
-            LLAMA_LOG_WARN("%s: output row %" PRId64 ": device argmax code %d, host %d (DIFFERENT)\n",
-                    __func__, j, ids_code[j], host);
-        }
-    }
 }
 
 bool llama_context::set_ids_readback(int32_t mode, int32_t n_rows) {
@@ -1438,13 +1387,12 @@ bool llama_context::set_ids_readback(int32_t mode, int32_t n_rows) {
     ids_code.clear();
     ids_have.clear();
     ids_dev_row.clear();
-    ids_check_pending = false;
 
     if (mode == 0) {
         return true;
     }
 
-    if ((mode != 1 && mode != 2) || n_rows < 2) {
+    if (mode != 1 || n_rows < 2) {
         LLAMA_LOG_WARN("%s: mode %d, %d rows: not supported\n", __func__, mode, n_rows);
         return false;
     }
@@ -1493,13 +1441,12 @@ bool llama_context::set_ids_readback(int32_t mode, int32_t n_rows) {
     ids_code.assign(n, 0);
     ids_have.assign(n, 0);
     ids_dev_row.assign(n, -1);
-    ids_used.assign(n, 0);
 
     ids_mode = mode;
     ids_cap  = n_rows;
 
     LLAMA_LOG_INFO("%s: mode %d (%s), %10s logits buffer size = %8.2f MiB (%d rows)\n", __func__, mode,
-            mode == 1 ? "argmax codes read back, logits on demand" : "self-check: codes and logits read back",
+            "argmax codes read back, logits on demand",
             ggml_backend_buffer_name(buf_logits_dev.get()),
             ggml_backend_buffer_get_size(buf_logits_dev.get())/1024.0/1024.0, n_rows);
 
@@ -1519,10 +1466,6 @@ llama_token llama_context::get_argmax_ith(int32_t i) {
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: invalid id %d, reason: %s\n", __func__, i, err.what());
         return LLAMA_TOKEN_NULL;
-    }
-
-    if (ids_check_pending) {
-        ids_check();
     }
 
     if ((size_t) j >= ids_have.size() || !ids_have[j] || ids_code[j] < 0) {
@@ -3396,10 +3339,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 ggml_backend_tensor_get_async(backend_ids, t_ids, ids_code.data() + n_outputs_prev, 0, n_outputs*sizeof(int32_t));
                 for (int64_t i = 0; i < n_outputs; ++i) {
                     ids_have[n_outputs_prev + i]    = 1;
-                    ids_dev_row[n_outputs_prev + i] = ids_mode == 1 ? (int32_t) (n_outputs_prev + i) : -1;
-                }
-                if (ids_mode != 1) {
-                    ids_check_pending = true;
+                    ids_dev_row[n_outputs_prev + i] = (int32_t) (n_outputs_prev + i);
                 }
             }
 
@@ -3418,7 +3358,6 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                     topk_nparts   = np;
                     topk_nrows    = n_outputs;
                     topk_t_logits = t_logits;
-                    topk_backend  = backend_res;
                     topk_src.resize(n_outputs);
                     for (int64_t r = 0; r < n_outputs; ++r) {
                         topk_src[r] = (int32_t) r;
@@ -3426,7 +3365,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 }
             }
 
-            if (n_outputs && (!ids_ub || ids_mode == 2) && !topk_ub) {
+            if (n_outputs && !ids_ub && !topk_ub) {
                 GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);
                 GGML_ASSERT((n_outputs_prev + n_outputs)*n_vocab <= (int64_t) logits.size);
                 ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
@@ -3605,7 +3544,6 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             ls_fail(ubatch, status);
             return ls_fail(*ubatch_b, status);
         }
-        n_ls_pairs++;
 
         n_outputs = n_outputs_a;
         ls_post(res, ubatch);
@@ -3878,18 +3816,9 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
     // ids_code, the read-back target, is sized once in set_ids_readback and not touched here)
     ids_rows_seen     = 0;
     ids_row0          = 0;
-    ids_check_pending = false;
     if (ids_mode != 0) {
-        const size_t n = cparams.n_outputs_max;
-        if (ids_used.size() != n) {
-            ids_used.assign(n, 0);
-        } else {
-            std::fill(ids_used.begin(), ids_used.end(), 0);
-        }
-        if (ids_mode != 0) {
-            std::fill(ids_have.begin(),    ids_have.end(),    0);
-            std::fill(ids_dev_row.begin(), ids_dev_row.end(), -1);
-        }
+        std::fill(ids_have.begin(),    ids_have.end(),    0);
+        std::fill(ids_dev_row.begin(), ids_dev_row.end(), -1);
     }
 
     GGML_ASSERT(n_outputs_max <= cparams.n_outputs_max);
@@ -3989,9 +3918,6 @@ void llama_context::output_reorder() {
 
         // llama_set_ids_readback: the row state moves with the row (a row still on the device keeps its logits_dev
         // row; the host data swapped above for it is not used)
-        if (i0 < ids_used.size() && i1 < ids_used.size()) {
-            std::swap(ids_used[i0], ids_used[i1]);
-        }
         if (i0 < ids_have.size() && i1 < ids_have.size()) {
             std::swap(ids_code[i0],    ids_code[i1]);
             std::swap(ids_have[i0],    ids_have[i1]);
@@ -5975,11 +5901,9 @@ void llama_context::lane_swap(lane_state & l) {
     std::swap(logits_dev,         l.logits_dev);
     std::swap(ids_row0,           l.ids_row0);
     std::swap(ids_rows_seen,      l.ids_rows_seen);
-    std::swap(ids_check_pending,  l.ids_check_pending);
     std::swap(ids_code,           l.ids_code);
     std::swap(ids_have,           l.ids_have);
     std::swap(ids_dev_row,        l.ids_dev_row);
-    std::swap(ids_used,           l.ids_used);
     std::swap(logits_host,       l.logits_host);
 }
 
@@ -5993,8 +5917,6 @@ bool llama_context::lane_ids_alloc(int32_t n_rows) {
     ids_code.clear();
     ids_have.clear();
     ids_dev_row.clear();
-    ids_used.clear();
-    ids_check_pending = false;
     if (ids_mode == 0 || n_rows < 2) {
         return true;
     }
@@ -6020,7 +5942,6 @@ bool llama_context::lane_ids_alloc(int32_t n_rows) {
     ids_code.assign(n, 0);
     ids_have.assign(n, 0);
     ids_dev_row.assign(n, -1);
-    ids_used.assign(n, 0);
     ids_cap = n_rows;
     return true;
 }
