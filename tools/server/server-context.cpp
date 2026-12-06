@@ -139,7 +139,7 @@ static bool srv_stagger_mtp_mixed() {
     return on;
 }
 
-// LLAMA_SRV_SPEC_TAPE: 0 (unset) = checkpoint restore + replay as before, 1 = tape rebuild; LLAMA_SRV_SPEC_TAPE_ROWS = tape rows (default 256)
+// LLAMA_SRV_SPEC_TAPE: 0 (unset) = checkpoint restore + replay as before, 1 = tape rebuild; the tape has 256 rows
 static int srv_spec_tape_mode() {
     static const int mode = [] { const char * e = getenv("LLAMA_SRV_SPEC_TAPE"); return e ? atoi(e) : 0; }();
     return mode;
@@ -174,11 +174,6 @@ static void srv_spec_tape_log_sizes(const llama_context * ctx) {
     std::vector<char> buf(len + 1);
     llama_spec_tape_describe(ctx, buf.data(), buf.size());
     SRV_INF("speculative tape allocated: %s\n", buf.data());
-}
-
-static int srv_spec_tape_rows() {
-    static const int rows = [] { const char * e = getenv("LLAMA_SRV_SPEC_TAPE_ROWS"); return e ? std::max(1, atoi(e)) : 256; }();
-    return rows;
 }
 
 static common_speculative_output_limits server_output_limits(const common_params & params) {
@@ -2349,8 +2344,6 @@ private:
             return false;
         }
 
-        static const bool evict_save = [] { const char * e = getenv("LLAMA_EVICT_SAVE"); return !e || atoi(e) != 0; }();
-
         // the least recently used idle slot that holds a prompt
         server_slot * victim = nullptr;
         for (auto & slot : slots) {
@@ -2365,7 +2358,7 @@ private:
             return false;
         }
 
-        if (evict_save && prompt_cache) {
+        if (prompt_cache) {
             const int64_t t0 = ggml_time_us();
             if (victim->prompt_save(*prompt_cache)) {
                 prompt_cache->update();
@@ -4576,9 +4569,6 @@ private:
         // LLAMA_SPEC_COPY_STRICT=2: as 1, except that while every generating slot copies, COPY_ONLY applies as without
         // STRICT (long drafts in the copy runs; their rows differ, so such a step is split into one ubatch per slot)
         const bool copy_strict_now = spec_copy_strict == 1 || (spec_copy_strict >= 2 && !all_copy);
-        // LLAMA_SPEC_COPY_STRICT_CAP=C (with STRICT; unset / 0 = n_rs_seq): the strict cap is min(n_rs_seq, C) rows of draft,
-        // e.g. 3 on the base recipe (9 planes) so that n-gram drafts match the MTP drafts in a pair and need no padding
-        static const int spec_copy_strict_cap = [] { const char * e = getenv("LLAMA_SPEC_COPY_STRICT_CAP"); return e ? std::max(0, atoi(e)) : 0; }();
         if (spec && spec_budget > 0) {
             int n_gen = 0;
             iterate(slots, [&](server_slot & slot) {
@@ -4627,8 +4617,7 @@ private:
                     }
                     if (copy_strict_now && spec_copy_only > 0 && n_gen_copy >= spec_copy_only && slot.spec_draft.empty()) {
                         // rows of this slot = tokens decoded again + the sampled token + the draft <= n_rs_seq + 1
-                        const int n_rs  = spec_copy_strict_cap > 0 ? std::min((int) llama_n_rs_seq(ctx_tgt), spec_copy_strict_cap)
-                                                                   : (int) llama_n_rs_seq(ctx_tgt);
+                        const int n_rs  = (int) llama_n_rs_seq(ctx_tgt);
                         const int n_cap = std::max(0, n_rs - slot.spec_replay_n);
                         if (n_draft_max > n_cap) {
                             if (n_cap < n_rs) {
@@ -4828,7 +4817,7 @@ private:
                     slot.spec_tape_devsaved = false;
                     if (srv_spec_tape_mode() > 0 && ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS) {
                         const int32_t rc = llama_spec_tape_arm(ctx_tgt, slot.id, slot.prompt.tokens.pos_next(),
-                                (int32_t) draft.size() + 1, srv_spec_tape_rows());
+                                (int32_t) draft.size() + 1, 256);
                         if (rc == 0) {
                             slot.spec_tape_armed = true;
                             srv_spec_tape_log_sizes(ctx_tgt);
