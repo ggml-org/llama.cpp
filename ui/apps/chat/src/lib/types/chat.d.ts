@@ -192,7 +192,7 @@ export interface ErrorDialogState {
 }
 
 /**
- * Live processing stats during prompt evaluation
+ * Live processing stats during prefill
  */
 export interface LiveProcessingStats {
 	tokensProcessed: number;

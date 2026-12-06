@@ -274,12 +274,12 @@ mistral4            ,1   ,any     ,RMS_NORM+MUL                ,      9
 mistral4            ,1   ,any     ,UNARY+ADD+ARGSORT+GET_ROWS  ,      1
 moshi               ,0   ,any     ,RMS_NORM+MUL                ,      5
 mpt                 ,0   ,any     ,NORM+MUL+ADD                ,      5
-muse-glimmer        ,0   ,any     ,RMS_NORM+MUL                ,     10
-muse-glimmer        ,0   ,any     ,RMS_NORM+MUL+ADD            ,      3
+muse-glimmer        ,0   ,any     ,RMS_NORM+MUL                ,      9
+muse-glimmer        ,0   ,any     ,RMS_NORM+MUL+ADD            ,      4
 muse-spark          ,1   ,prefill ,MUL+ADD                     ,      2
 muse-spark          ,1   ,decode  ,MUL+ADD                     ,      4
 muse-spark          ,1   ,any     ,RMS_NORM+MUL                ,     11
-muse-spark          ,1   ,any     ,RMS_NORM+MUL+ADD            ,      3
+muse-spark          ,1   ,any     ,RMS_NORM+MUL+ADD            ,      4
 muse-spark          ,1   ,any     ,UNARY+ADD+ARGSORT+GET_ROWS+SUM_ROWS+CLAMP+DIV,      2
 nanbeige            ,0   ,any     ,RMS_NORM+MUL                ,      5
 nemotron            ,0   ,any     ,NORM+MUL+ADD                ,      5
