@@ -3960,12 +3960,12 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         const uint32_t bn_small = GGML_VK_FP8_CM2_MIN_N;
         const uint32_t tile_large = GGML_VK_FP8_CM2_LARGE_TILE;
         const std::vector<vk_tile_config> tc_fp8 = {
-            {{GGML_VK_FP8_CM2_WG_SIZE, bm_small, bn_small, GGML_VK_FP8_CM2_MAX_BK}, {bm_small, bn_small, 1}, 16},
-            {{GGML_VK_FP8_CM2_WG_SIZE, 64, 64, bk}, {64, 64, 1}, 16},
-            {{GGML_VK_FP8_CM2_WG_SIZE, tile_large, tile_large, bk}, {tile_large, tile_large, 1}, 16},
+            {{GGML_VK_FP8_CM2_WG_SIZE, bm_small, bn_small, GGML_VK_FP8_CM2_MAX_BK, 0}, {bm_small, bn_small, 1}, 16},
+            {{GGML_VK_FP8_CM2_WG_SIZE, 64, 64, bk, 0}, {64, 64, 1}, 16},
+            {{GGML_VK_FP8_CM2_WG_SIZE, tile_large, tile_large, bk, 0}, {tile_large, tile_large, 1}, 16},
         };
-        const spec_fn_t fp8_spec = [](const std::vector<uint32_t> & tile, bool aligned) {
-            return std::vector<uint32_t>{tile[0], tile[1], tile[2], tile[3], aligned ? 1u : 0u};
+        const spec_fn_t fp8_spec = [&](const std::vector<uint32_t> & tile, bool aligned) {
+            return std::vector<uint32_t>{tile[0], tile[1], tile[2], tile[3], tile[4], aligned ? 1u : 0u, device->subgroup_size};
         };
         const spec_fn_t fp8_dense_spec = [&](const std::vector<uint32_t> & tile, bool aligned) {
             auto spec = fp8_spec(tile, aligned);
@@ -3982,8 +3982,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                             sizeof(vk_mat_mat_push_constants), 4, fp8_dense_spec);
         const uint32_t bk_id = std::max(64u, device->coopmat2_fp8_k);
         const std::vector<vk_tile_config> tc_fp8_id = {
-            {{GGML_VK_FP8_CM2_WG_SIZE, 32, 32, GGML_VK_FP8_CM2_MAX_BK}, {32, 32, 1}, 16},
-            {{GGML_VK_FP8_CM2_WG_SIZE, 64, 64, bk_id}, {64, 64, 1}, 16},
+            {{GGML_VK_FP8_CM2_WG_SIZE, 32, 32, GGML_VK_FP8_CM2_MAX_BK, 0}, {32, 32, 1}, 16},
+            {{GGML_VK_FP8_CM2_WG_SIZE, 64, 64, bk_id, 0}, {64, 64, 1}, 16},
         };
         create_mm_pipelines({GGML_TYPE_F8_E4M3, GGML_TYPE_F8_E4M3, true, false}, tc_fp8_id, "matmul_id_f8_e4m3_f8_e4m3_cm2",
                             matmul_id_f8_e4m3_f8_e4m3_cm2_len, matmul_id_f8_e4m3_f8_e4m3_cm2_data,
