@@ -11082,10 +11082,7 @@ struct ggml_backend_sycl_comm_context {
     std::vector<ze_event_handle_t>        ovl_ev;
     std::vector<uint8_t>                  ovl_used;
     std::vector<ze_command_list_handle_t> ovl_bcs;         // per device: copy-engine immediate list
-    uint64_t                              ovl_n_calls = 0, ovl_n_late = 0, ovl_n_other = 0;
-    uint64_t                              ovl_pre_n = 0, ovl_pre_stale = 0, ovl_stat_n = 0;
-    uint64_t                              ovl_pre_fa_stop = 0;   // arc/pool-margin: look-aheads ended at a deep attention
-    double                                ovl_stat[4] = { 0, 0, 0, 0 };
+    uint64_t                              ovl_n_other = 0;
     std::vector<ggml_cgraph *>            ovl_next;        // the sub-graphs that follow the coming all-reduce
 
     void free_hostev() {
