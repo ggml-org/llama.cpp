@@ -8245,15 +8245,11 @@ static bool ggml_vk_should_use_mmvq(const vk_device& device, uint32_t m, uint32_
 
 // Split-K q8_0 mat-vec: for few output rows over long rows, where the stock mat-vec leaves most of the
 // GPU idle (GLM's hyper-connection mixes: m=24, k=16384). On the A770 5-12x faster; on the Strix Halo
-// Radeon slower, so it defaults to Intel only. GGML_VK_MV_SPLITK=0 turns it off, =1 forces it everywhere.
+// Radeon slower, so it is Intel only.
 static constexpr uint32_t MV_SPLITK_CHUNK_BLOCKS = 32;  // q8_0 blocks per workgroup = 1024 values
 
 static bool ggml_vk_mv_splitk_enabled(const vk_device & device) {
-    static const int mode = [] {
-        const char * e = getenv("GGML_VK_MV_SPLITK");
-        return e == nullptr ? -1 : atoi(e);
-    }();
-    return mode < 0 ? device->vendor_id == VK_VENDOR_ID_INTEL : mode != 0;
+    return device->vendor_id == VK_VENDOR_ID_INTEL;
 }
 
 static bool ggml_vk_mv_splitk_eligible(const ggml_backend_vk_context * ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
@@ -9259,8 +9255,7 @@ void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, const st
     // G12: matmuls of 9..GGML_VK_MMV_CHUNK_MAX columns (default 40 on Intel non-UMA, 0 = off elsewhere) run as GEMV passes of up to mul_mat_vec_max_cols
     // columns (views as in the M split below; the GEMV syncs its shared q8_1 buffer between passes)
     {
-        static const int64_t mmv_chunk_env = [] { const char * e = getenv("GGML_VK_MMV_CHUNK_MAX"); return e ? (int64_t) atoll(e) : (int64_t) -1; }();
-        const int64_t mmv_chunk_max = mmv_chunk_env >= 0 ? mmv_chunk_env : (ctx->device->vendor_id == VK_VENDOR_ID_INTEL ? 40 : 0);
+        const int64_t mmv_chunk_max = ctx->device->vendor_id == VK_VENDOR_ID_INTEL ? 40 : 0;
         const int64_t ncol = dst->ne[1];
         const int64_t step = mul_mat_vec_max_cols;
         if (mmv_chunk_max > step && ncol > step && ncol <= mmv_chunk_max && ctx->num_additional_fused_ops == 0 && !ctx->device->uma &&
@@ -9371,11 +9366,6 @@ void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, const st
     }
 }
 
-static bool ggml_vk_intel_cm1_int_env() {
-    static const bool v = [] { const char * e = getenv("GGML_VK_INTEL_CM1_INT_ID"); return e && atoi(e) != 0; }();
-    return v;
-}
-
 static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst) {
     VK_LOG_DEBUG("ggml_vk_mul_mat_id_q_f16((" << src0 << ", name=" << src0->name << ", type=" << src0->type << ", ne0=" << src0->ne[0] << ", ne1=" << src0->ne[1] << ", ne2=" << src0->ne[2] << ", ne3=" << src0->ne[3] << ", nb0=" << src0->nb[0] << ", nb1=" << src0->nb[1] << ", nb2=" << src0->nb[2] << ", nb3=" << src0->nb[3];
     std::cerr << "), (" << src1 << ", name=" << src1->name << ", type=" << src1->type << ", ne0=" << src1->ne[0] << ", ne1=" << src1->ne[1] << ", ne2=" << src1->ne[2] << ", ne3=" << src1->ne[3] << ", nb0=" << src1->nb[0] << ", nb1=" << src1->nb[1] << ", nb2=" << src1->nb[2] << ", nb3=" << src1->nb[3];
@@ -9450,9 +9440,8 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
     const bool can_quantize_y = ctx->device->integer_dot_product && src1->type == GGML_TYPE_F32 &&
                                 ggml_is_contiguous(src1) && (ne11 * ne10) % 4 == 0 && ggml_vk_src1_prec_allows_q8(dst);
     // Intel coopmat1 matrix cores prefer f16 activations for quantized weights
-    // (not with the int8 coopmat MMQ, GGML_VK_INTEL_CM1_INT=1, which takes q8_1 activations)
     const bool prefer_f16_b = ctx->device->coopmat_support && !ctx->device->coopmat2 &&
-                              ctx->device->vendor_id == VK_VENDOR_ID_INTEL && !ggml_vk_intel_cm1_int_env() &&
+                              ctx->device->vendor_id == VK_VENDOR_ID_INTEL &&
                               ggml_is_quantized(src0->type) && src1->type == GGML_TYPE_F32;
 
     const ggml_type y_kernel_type = ggml_vk_mul_mat_b_type(ctx, src0->type, src1, f16_type,
@@ -9481,14 +9470,8 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
                                                   y_decode_vector_staging || y_needs_k_padding);
     const bool qy_needs_dequant = y_needs_reformat;
 
-    // Tile choice (30 Oct 2026): the selector sees the total token count, but each expert only gets about
-    // nei0 * nei1 / n_as of them (GLM-5.3: 512 * 8 / 288 = 14), so the large tile is mostly empty.
-    // GGML_VK_MMID_N=1: choose by tokens per expert; GGML_VK_MMID_TILE=0/1/2 forces the small / medium / large tile.
-    static const int mmid_n    = [] { const char * e = getenv("GGML_VK_MMID_N"); return e ? atoi(e) : 0; }();
-    static const int mmid_tile = [] { const char * e = getenv("GGML_VK_MMID_TILE"); return e ? atoi(e) : -1; }();
-    const uint32_t mmid_nsel = mmid_n ? (uint32_t) CEIL_DIV(nei0 * nei1, n_as) : (uint32_t) nei1;
-    uint32_t mmid_idx = mmid_tile >= 0 ? (uint32_t) mmid_tile
-                                       : ctx->device->matmul_id_tile_selector(ne01, mmid_nsel, 0, ctx->device->shader_core_count, *mmp_map);
+    const uint32_t mmid_nsel = (uint32_t) nei1;
+    uint32_t mmid_idx = ctx->device->matmul_id_tile_selector(ne01, mmid_nsel, 0, ctx->device->shader_core_count, *mmp_map);
     if (mmid_idx >= mmp_map->size()) {
         mmid_idx = (uint32_t) mmp_map->size() - 1;
     }
@@ -10357,9 +10340,8 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     // More query heads per KV head than one workgroup holds (e.g. MLA: 64 heads on 1 latent KV head): fold the largest
     // divisor of qk_ratio that fits, so K/V are read once per group of heads instead of once per head. The shader derives
     // the KV head from iq2 / (neq2 / nek2), independently of gqa_ratio, so a partial group addresses correctly.
-    static const bool disable_gqa_split = getenv("GGML_VK_FA_GQA_SPLIT_DISABLE") != nullptr;
     uint32_t gqa_fold = qk_ratio;
-    if (qk_ratio > max_gqa && !disable_gqa_split) {
+    if (qk_ratio > max_gqa) {
         gqa_fold = max_gqa;
         while (gqa_fold > 1 && qk_ratio % gqa_fold != 0) {
             gqa_fold--;
