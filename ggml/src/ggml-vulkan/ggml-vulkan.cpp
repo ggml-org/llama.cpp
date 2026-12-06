@@ -9053,10 +9053,6 @@ static bool ggml_vk_elem_chain_ok(const ggml_tensor * t) {
 
 // Returns the number of nodes (>= 2) of an elementwise chain starting at node i, 0 if none.
 static int ggml_vk_elem_chain_detect(const ggml_cgraph * cgraph, int i, vk_elem_chain_plan & pl) {
-    static const bool enabled = [] { const char * e = getenv("GGML_VK_ELEM_CHAIN"); return !e || atoi(e) != 0; }();
-    if (!enabled) {
-        return 0;
-    }
     const ggml_tensor * n0 = cgraph->nodes[i];
     if (!ggml_vk_elem_chain_opcode(n0) || !ggml_vk_elem_chain_ok(n0) || ggml_nelements(n0) > (int64_t) 65535 * 256 * 64) {
         return 0;
@@ -18872,9 +18868,8 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
     };
 
     // elementwise chain step: dst consumes src as its chain input (fused by ELEM_CHAIN when adjacent)
-    static const bool elem_chain_on = [] { const char * e = getenv("GGML_VK_ELEM_CHAIN"); return !e || atoi(e) != 0; }();
     auto const &elem_chain_link = [](const ggml_tensor * src, const ggml_tensor * dst) -> bool {
-        if (!elem_chain_on || !ggml_vk_elem_chain_opcode(src) || !ggml_vk_elem_chain_opcode(dst) ||
+        if (!ggml_vk_elem_chain_opcode(src) || !ggml_vk_elem_chain_opcode(dst) ||
             !ggml_vk_elem_chain_ok(src) || !ggml_vk_elem_chain_ok(dst) || !ggml_are_same_shape(src, dst)) {
             return false;
         }
