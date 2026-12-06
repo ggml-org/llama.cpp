@@ -2374,8 +2374,6 @@ struct ggml_backend_meta_context {
     // optional (arc/combine-overlap): shown the sub-graphs that follow an all-reduce, right before that all-reduce
     typedef void (*comm_next_t)(void * comm_ctx, struct ggml_cgraph ** cgraphs, int n_ahead);
     comm_next_t                          comm_next      = nullptr;
-    typedef void (*epoch_hold_t)(int hold);
-    epoch_hold_t epoch_hold = nullptr; // arc/boundary: GGML_META_EPOCH_HOLD
 
     // arc/draft-chain (LLAMA_MTP_DCHAIN), see ggml_backend_meta_dchain_* in ggml-backend.h
     typedef void * (*dchain_alloc_t)(ggml_backend_t, size_t, int);
@@ -2529,9 +2527,6 @@ struct ggml_backend_meta_context {
             comm_next = (comm_next_t)
                 ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(
                     ggml_backend_get_device(simple_backends[0])), "ggml_backend_comm_allreduce_next");
-            epoch_hold = (epoch_hold_t)
-                ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(
-                    ggml_backend_get_device(simple_backends[0])), "ggml_backend_graph_epoch_hold");
         }
     }
 
@@ -3170,15 +3165,6 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
         return GGML_STATUS_SUCCESS;
     };
 
-    // arc/boundary: columns of the first segment's result (used by the epoch hold below)
-    const int64_t bt_cols = backend_ctx->n_subgraphs > 0
-        ? backend_ctx->backend_configs[0].cgraphs[0].cgraph_main->nodes[backend_ctx->backend_configs[0].cgraphs[0].cgraph_main->n_nodes - 1]->ne[1]
-        : 0;
-    // arc/boundary: GGML_META_EPOCH_HOLD=1 (unset = off): the backend's graph epoch (the key of its per-graph caches,
-    // e.g. the attention mask probes) is advanced by the first segment of a prompt graph only, not by every segment
-    static const bool epoch_hold_on = [] { const char * e = getenv("GGML_META_EPOCH_HOLD"); return e && atoi(e) != 0; }();
-    const bool epoch_hold = epoch_hold_on && backend_ctx->epoch_hold != nullptr && bt_cols >= 256;
-
     // arc/draft-chain: an armed pass that is fed by the cards: after the host's uploads of this graph's inputs (they are
     // queued already) and before its first kernel
     if (backend_ctx->dchain.armed && !backend_ctx->dchain.pre_done) {
@@ -3192,9 +3178,6 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
         g_meta_par_pool.ensure(n_backends - 1);
     }
     for (size_t i = 0; i < backend_ctx->n_subgraphs; i++) {
-        if (epoch_hold && i <= 1) {
-            backend_ctx->epoch_hold((int) i);
-        }
         if (n_backends > 1 && i < backend_ctx->n_subgraphs - 1 && backend_ctx->comm_ctx && backend_ctx->comm_prepare) {
             // fa27-up16: announce the all-reduce that follows this segment, so the backend can have the segment's
             // last kernel write its partial result where the reduction reads it
@@ -3270,9 +3253,6 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                 }
             }
         }
-    }
-    if (epoch_hold) {
-        backend_ctx->epoch_hold(0);
     }
     // arc/draft-chain: an armed pass: record its results behind its last kernel (if this graph holds its logits)
     if (backend_ctx->dchain.armed) {
