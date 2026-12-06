@@ -224,6 +224,38 @@ And a non-exhaustive list of other unsupported features that are unlikely to be 
 - [`not`](https://json-schema.org/draft/2020-12/json-schema-core#name-not)
 - [Conditionals](https://json-schema.org/draft/2020-12/json-schema-core#name-keywords-for-applying-subsche) `if` / `then` / `else` / `dependentSchemas`
 
+### Combining constraints on the same value
+
+Applying two keywords to the same value means the output must match both at once, i.e. the intersection of two grammars. This is out of scope for the converter.
+
+Supported combinations:
+
+- `minLength` + `maxLength`
+- `minItems` + `maxItems` (also with `items`)
+- `minimum` / `exclusiveMinimum` + `maximum` / `exclusiveMaximum` (integers only)
+- `properties` + `required` + `additionalProperties`
+- `allOf` of objects, of `enum`s or of integer ranges
+
+Otherwise one keyword is applied and the others are silently ignored, in this order of precedence:
+
+1. `$ref`
+2. `anyOf` / `oneOf`
+3. `const`
+4. `enum`
+5. For strings: `pattern`, then `format`, then `minLength` / `maxLength`
+
+Examples of constraints that are NOT enforced:
+
+- `pattern` + `minLength` / `maxLength`: only the pattern is applied
+- `format` + `minLength` / `maxLength`: only the format is applied
+- `enum` or `const` + any other keyword: only the `enum` / `const` values are applied
+- `anyOf` / `oneOf` + sibling keywords: only the alternatives are applied
+
+Workarounds:
+
+- Express the constraint with a single keyword, e.g. `"pattern": "^[a-z0-9-]{1,12}$"` instead of a pattern plus `maxLength`.
+- Validate the response on the client and retry.
+
 ### A word about additionalProperties
 
 > [!WARNING]
