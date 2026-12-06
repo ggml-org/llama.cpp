@@ -249,13 +249,14 @@ static int32_t common_cpu_get_num_math_impl() {
 }
 
 // Clamp a thread count to the CPUs this process is actually allowed to run on.
-// Respects taskset / numactl / cgroup limits on Linux and the process affinity
-// mask on Windows, so thread pools are not sized from the whole machine.
+// Follows taskset, numactl and cpuset-cgroup affinity on Linux, and the process
+// affinity mask on Windows, so thread pools are not sized from the whole machine.
+// Not used on Android, where pthread_getaffinity_np is unavailable.
 static int32_t common_cpu_clamp_to_affinity(int32_t n_threads) {
     if (n_threads <= 0) {
         return n_threads;
     }
-#if defined(__linux__)
+#if defined(__linux__) && !defined(__ANDROID__)
     cpu_set_t affinity;
     if (!pthread_getaffinity_np(pthread_self(), sizeof(affinity), &affinity)) {
         const int n_allowed = CPU_COUNT(&affinity);
