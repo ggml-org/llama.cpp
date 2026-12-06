@@ -11275,11 +11275,7 @@ struct ggml_backend_sycl_comm_context {
     std::vector<uint8_t>                  nat_used;  // v12c: slot k has been used since its events were reset
     uint8_t *                             nat_host = nullptr;
     size_t                                nat_host_bytes = 0;
-    // fa27-up16 mirror: a reduction announced before its segment was submitted (slot reserved, tensors registered)
     int *                                 f16_flag   = nullptr;   // host USM, one int per card: f16 payload overflow seen
-    bool                                  prep_valid = false;
-    size_t                                prep_k     = 0;
-    std::vector<void *>                   prep_data;   // tensors[j]->data of the announced reduction
 
     // arc/combine-path (GGML_SYCL_TP_P2P=<min bytes>): large all-reduces as a one-way ring of peer pushes, ordered with
     // native Level Zero events (no host memory, no host waits)
@@ -11763,11 +11759,6 @@ float * ggml_sycl_tp_mirror_take(const float * dst, size_t nbytes) {
     return (float *) (e->host + (d - b));
 }
 
-static bool ggml_sycl_tp_mirror_enabled() {
-    static const bool v = [] { const char * e = getenv("GGML_SYCL_TP_MIRROR"); return e && atoi(e) != 0; }();
-    return v;
-}
-
 // v11 small all-reduce: device -> host slot copies (no deps), host waits, add kernels read host slots (no deps)
 static bool ggml_sycl_comm_native_init(ggml_backend_sycl_comm_context * comm) {
     const size_t n = comm->backends.size();
@@ -11940,27 +11931,12 @@ static size_t ggml_sycl_comm_native_slot_bytes() {
 static bool ggml_sycl_comm_allreduce_native(ggml_backend_sycl_comm_context * comm, struct ggml_tensor ** tensors) {
     const size_t n = comm->backends.size();
     size_t       k = 0;
-    bool         mirrored[16] = {};
-    if (comm->prep_valid) {
-        // announced before the segment was submitted: the slot is reserved, the matmul kernels may have filled it
-        for (size_t j = 0; j < n; ++j) {
-            if (tensors[j]->data != comm->prep_data[j]) {
-                GGML_ABORT("[sycl-tp] mirror: the all-reduce is not the announced one");
-            }
-            auto & e = g_sycl_tp_mirror[j];
-            mirrored[j] = e.done.load(std::memory_order_relaxed) == e.nbytes;
-            e.node.store(nullptr, std::memory_order_release);
-        }
-        k = comm->prep_k;
-        comm->prep_valid = false;
-    } else {
-        bool empty = false;
-        if (!ggml_sycl_comm_native_slot(comm, tensors, &k, &empty)) {
-            return false;
-        }
-        if (empty) {
-            return true;
-        }
+    bool empty = false;
+    if (!ggml_sycl_comm_native_slot(comm, tensors, &k, &empty)) {
+        return false;
+    }
+    if (empty) {
+        return true;
     }
     const ggml_type type       = tensors[0]->type;
     const int64_t   nelem      = ggml_nelements(tensors[0]);
@@ -11979,9 +11955,7 @@ static bool ggml_sycl_comm_allreduce_native(ggml_backend_sycl_comm_context * com
         // goes on the compute list under the queue, so it must follow work that runs on that list
         static const int64_t tp_f16_min = [] { const char * e = getenv("GGML_SYCL_TP_F16"); return e ? atoll(e) : 0; }();
         const bool tp_f16 = tp_f16_min > 0 && type == GGML_TYPE_F32 && (int64_t) ggml_nbytes(tensors[j]) >= tp_f16_min;
-        if (mirrored[j]) {
-            // fa27-up16: this card's matmul kernels wrote the partial into the host slot themselves
-        } else if (tp_f16) {
+        if (tp_f16) {
             if (comm->f16_flag == nullptr) {
                 comm->f16_flag = sycl::malloc_host<int>(16, q[0]->get_context());
                 GGML_ASSERT(comm->f16_flag);
@@ -12162,7 +12136,7 @@ static bool ggml_sycl_comm_allreduce_p2p(ggml_backend_sycl_comm_context * comm, 
         ggml_sycl_p2p_pending_flush_all();   // a deferred ring add that no graph took (not expected)
     }
     const int64_t p2p_min = ggml_sycl_tp_p2p_min();
-    if (p2p_min <= 0 || comm->p2p_state < 0 || comm->prep_valid) {
+    if (p2p_min <= 0 || comm->p2p_state < 0) {
         return false;
     }
     const size_t    n    = comm->backends.size();
@@ -13236,43 +13210,11 @@ void ggml_backend_sycl_comm_free(void * comm_ctx_v) {
 }
 
 
-// fa27-up16 (GGML_SYCL_TP_MIRROR=1): the meta backend announces the all-reduce that follows the segment it is about
-// to submit. If the native small path takes it, its slot is reserved now and the tensors are registered, so the
-// matmul kernels that produce them can write the partials into the host slots (ggml_sycl_tp_mirror_take).
 bool ggml_backend_sycl_comm_allreduce_prepare(void * comm_ctx_v, struct ggml_tensor ** tensors) try {
-    if (comm_ctx_v != nullptr && ggml_sycl_tp_ovl_chunks() > 0 && !ggml_sycl_tp_mirror_enabled()) {
+    if (comm_ctx_v != nullptr && ggml_sycl_tp_ovl_chunks() > 0) {
         return ggml_sycl_comm_ovl_prepare(static_cast<ggml_backend_sycl_comm_context *>(comm_ctx_v), tensors);
     }
-    if (comm_ctx_v == nullptr || !ggml_sycl_tp_mirror_enabled()) {
-        return false;
-    }
-    auto * comm = static_cast<ggml_backend_sycl_comm_context *>(comm_ctx_v);
-    static const bool tp_events = [] { const char * e = getenv("GGML_SYCL_TP_EVENTS"); return e && atoi(e) != 0; }();
-    const size_t n = comm->backends.size();
-    if (comm->prep_valid || !comm->hostev || tp_events || n > 16 ||
-        tensors[0]->type != GGML_TYPE_F32) {
-        return false;
-    }
-    size_t k     = 0;
-    bool   empty = false;
-    if (!ggml_sycl_comm_native_slot(comm, tensors, &k, &empty) || empty) {
-        return false;
-    }
-    const size_t slot_bytes = ggml_sycl_comm_native_slot_bytes();
-    uint8_t *    H          = comm->nat_host + k * n * slot_bytes;
-    comm->prep_data.resize(n);
-    for (size_t j = 0; j < n; ++j) {
-        auto & e = g_sycl_tp_mirror[j];
-        e.nbytes = ggml_nbytes(tensors[j]);
-        e.host   = H + j * slot_bytes;
-        e.done.store(0, std::memory_order_relaxed);
-        e.node.store(tensors[j], std::memory_order_release);
-        comm->prep_data[j] = tensors[j]->data;
-    }
-    g_sycl_tp_mirror_n.store((int) n, std::memory_order_release);
-    comm->prep_k     = k;
-    comm->prep_valid = true;
-    return true;
+    return false;
 } catch (const sycl::exception & e) {
     GGML_ABORT("[sycl-tp] mirror: prepare failed: %s", e.what());
 }
