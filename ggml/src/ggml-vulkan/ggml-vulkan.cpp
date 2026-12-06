@@ -11402,6 +11402,16 @@ static vk_pipeline ggml_vk_conv_halo_pipeline(ggml_backend_vk_context * ctx, con
     return slot;
 }
 
+// ours (4 Dec 2026): GGML_VK_SHORT_ROWS_DISABLE=1 keeps the release soft_max / sum_rows / mean kernels (workgroup
+// tree reduction) for rows of at most 8 columns instead of upstream e5cd6e34b's one-thread-per-row kernels, whose
+// sequential sums round differently. GLM-5.3 (glm5-next) pools its indexer keys with a soft_max and a sum_rows over the
+// k-pool axis (4 columns), so the pooled keys and with them the indexer's top-k picks differ once there is a real choice
+// (more than indexer_top_k keys). Unset: upstream's short-row kernels (merged behaviour unchanged).
+static bool ggml_vk_short_rows_disabled() {
+    static const bool off = [] { const char * e = getenv("GGML_VK_SHORT_ROWS_DISABLE"); return e && atoi(e) != 0; }();
+    return off;
+}
+
 static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * src2, const ggml_tensor * dst, ggml_op op) {
     switch (op) {
     case GGML_OP_GET_ROWS:
@@ -11665,13 +11675,13 @@ static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const 
         }
 
         if (src0->type == GGML_TYPE_F32 && (src1 == nullptr || src1->type == GGML_TYPE_F32) && dst->type == GGML_TYPE_F32) {
-            if (src0->ne[0] <= 8) {
+            if (src0->ne[0] <= 8 && !ggml_vk_short_rows_disabled()) {
                 return ctx->device->pipeline_soft_max_short_f32;
             }
             return src0->ne[0] > 1024 ? ctx->device->pipeline_soft_max_f32_wg512 : ctx->device->pipeline_soft_max_f32;
         }
         if (src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F16 && dst->type == GGML_TYPE_F32) {
-            if (src0->ne[0] <= 8) {
+            if (src0->ne[0] <= 8 && !ggml_vk_short_rows_disabled()) {
                 return ctx->device->pipeline_soft_max_short_f32_f16;
             }
             return src0->ne[0] > 1024 ? ctx->device->pipeline_soft_max_f32_f16_wg512 : ctx->device->pipeline_soft_max_f32_f16;
@@ -11735,7 +11745,7 @@ static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const 
     case GGML_OP_SUM_ROWS:
     case GGML_OP_MEAN:
         if (src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
-            if (op != GGML_OP_SUM && src0->ne[0] <= 8) {
+            if (op != GGML_OP_SUM && src0->ne[0] <= 8 && !ggml_vk_short_rows_disabled()) {
                 return ctx->device->pipeline_sum_rows_short_f32;
             }
             return ctx->device->pipeline_sum_rows_f32;
