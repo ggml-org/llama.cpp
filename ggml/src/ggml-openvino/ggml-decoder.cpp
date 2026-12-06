@@ -1857,8 +1857,10 @@ ov::PartialShape GgmlOvDecoder::get_graph_input_shape(const ggml_tensor * op,
             // Both masks are named "attn_inp_kq_mask", so tell them apart by tensor identity.
             const bool swa_mask = is_swa_mask(input);
             int attention_size = swa_mask ? m_model_params.ctx_per_seq_swa * m_model_params.n_seq : m_model_params.ctx;
-            const bool kv_window = m_is_prefill ? ggml_openvino_kv_slice_enabled() :
-                                                  ggml_openvino_npu_decode_bucket() > 0;
+            // A cacheless (encoder) graph has no KV window: its mask spans its own tokens (ctx_per_seq is the mask
+            // width), and attention_size stays unset.
+            const bool kv_window = !m_model_params.is_cacheless_attn &&
+                                   (m_is_prefill ? ggml_openvino_kv_slice_enabled() : ggml_openvino_npu_decode_bucket() > 0);
             if (kv_window) {
                 attention_size = swa_mask ? m_compute_params.attention_size_swa : m_compute_params.attention_size;
             }
@@ -1948,8 +1950,11 @@ ov::PartialShape GgmlOvDecoder::get_graph_input_shape(const ggml_tensor * op,
     if (dynamic_dim_index != -1 && (!m_is_static || m_model_is_splitted) && !kv_layout_4d) {
         input_shape[3 - dynamic_dim_index] = -1;
     }
+    // A static cacheless (encoder) graph pads K and V up to the mask width (TAG_NO_CACHE_PAD, see translate_pad), so
+    // its softmax mask keeps the width set above.
+    const bool static_cacheless = m_is_static && m_model_params.is_cacheless_attn;
     if (op->op == GGML_OP_SOFT_MAX && op->src[1] != nullptr && op->src[1]->op == GGML_OP_NONE &&
-        op->src[1]->flags & GGML_TENSOR_FLAG_INPUT && op->src[1] == input) {
+        op->src[1]->flags & GGML_TENSOR_FLAG_INPUT && op->src[1] == input && !static_cacheless) {
         // for softmax input mask, the shape is [1, 1, seq_active, seq_active], where seq_active is determined by the input active sequence length instead of the kv cache sequence length
         if (m_is_static) {
             const int64_t seq_active = m_is_prefill ? m_prefill_chunk_size : 1;
