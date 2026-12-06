@@ -2586,10 +2586,8 @@ ggml_backend_buffer_type_t ggml_backend_sycl_host_buffer_type() {
 }
 
 // buffer pool for sycl (legacy)
-static std::atomic<uint64_t> ggml_sycl_pool_free_events{0};
 // arc/pool-margin: f16 bytes each card holds dequantized ahead (GGML_SYCL_TP_P2P_OVL_PRE)
 static std::atomic<int64_t> g_sycl_tp_predq_bytes[GGML_SYCL_MAX_DEVICES];
-static thread_local const ggml_tensor * g_sycl_cur_node = nullptr;   // node in ggml_sycl_compute_forward (pool trace)
 
 struct ggml_sycl_pool_leg : public ggml_sycl_pool {
     static const int MAX_SYCL_BUFFERS = 256;
@@ -2708,7 +2706,6 @@ struct ggml_sycl_pool_leg : public ggml_sycl_pool {
                             SYCL_CHECK(CHECK_TRY_ERROR(qptr->wait()));
                             drained = true;
                         }
-                        ggml_sycl_pool_free_events.fetch_add(1);
                         SYCL_CHECK(CHECK_TRY_ERROR(ggml_sycl_free_device(b.ptr, *qptr)));
                         pool_size -= b.size;
                         b.ptr  = nullptr;
@@ -2748,7 +2745,6 @@ struct ggml_sycl_pool_leg : public ggml_sycl_pool {
             }
         }
         GGML_LOG_WARN("WARNING: sycl buffer pool full, increase MAX_sycl_BUFFERS\n");
-        ggml_sycl_pool_free_events.fetch_add(1);   // cached command graphs may hold this pointer (GGML_SYCL_GRAPH_CACHE)
         SYCL_CHECK(CHECK_TRY_ERROR(ggml_sycl_free_device(ptr, *qptr)));
         pool_size -= size;
     }
@@ -2814,14 +2810,6 @@ struct ggml_sycl_pool_vmm : public ggml_sycl_pool {
                 GGML_LOG_INFO(GGML_SYCL_MEMTRACE_TAG " pool_vmm[%d] committing %5zu MiB (pool %5zu -> %5zu MiB)\n",
                               device, reserve_size / (1024 * 1024), pool_size / (1024 * 1024),
                               (pool_size + reserve_size) / (1024 * 1024));
-                if (const ggml_tensor * n = g_sycl_cur_node) {
-                    GGML_LOG_INFO(GGML_SYCL_MEMTRACE_TAG " pool_vmm[%d] request %zu B in node %s %s [%lld,%lld,%lld] src0 %s [%lld,%lld,%lld] src1 [%lld,%lld,%lld]\n",
-                                  device, size, n->name, ggml_op_desc(n), (long long) n->ne[0], (long long) n->ne[1], (long long) n->ne[2],
-                                  n->src[0] ? ggml_type_name(n->src[0]->type) : "-", n->src[0] ? (long long) n->src[0]->ne[0] : 0LL,
-                                  n->src[0] ? (long long) n->src[0]->ne[1] : 0LL, n->src[0] ? (long long) n->src[0]->ne[2] : 0LL,
-                                  n->src[1] ? (long long) n->src[1]->ne[0] : 0LL, n->src[1] ? (long long) n->src[1]->ne[1] : 0LL,
-                                  n->src[1] ? (long long) n->src[1]->ne[2] : 0LL);
-                }
                 ggml_sycl_memtrace_report("before pool_vmm commit");
             }
 
@@ -7578,7 +7566,6 @@ catch (sycl::exception const &exc) {
 
 static bool ggml_sycl_compute_forward(ggml_backend_sycl_context & ctx, struct ggml_tensor * dst) try {
     GGML_SYCL_DEBUG("[SYCL] ggml_sycl_compute_forward: dst=%s, op=%s\n", dst->name, ggml_op_name(dst->op));
-    g_sycl_cur_node = dst;
     if (!g_sycl_loaded) return false;
 
     if (dst->src[0] != nullptr && ggml_backend_buffer_is_sycl_split(dst->src[0]->buffer)) {
