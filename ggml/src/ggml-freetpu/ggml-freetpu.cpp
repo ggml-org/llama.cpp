@@ -4,8 +4,6 @@
 
 #include <freetpu.h>
 
-#include <algorithm>
-#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -26,12 +24,8 @@ struct ggml_backend_freetpu_buffer_context {
 struct ggml_backend_freetpu_context {
     freetpu_context_t * freetpu_ctx = nullptr;
 
-    // Reusable scratch buffers for dynamic per-row INT8 quantization.
-    std::vector<int8_t>  q_a;
-    std::vector<int8_t>  q_b;
-    std::vector<float>   scale_a;
-    std::vector<float>   scale_b;
-    std::vector<int32_t> c_i32;
+    // Reusable scratch buffer for dynamic F32 -> Q8_0 weight quantization.
+    std::vector<uint8_t> q8_b;
 
     ~ggml_backend_freetpu_context() {
         if (freetpu_ctx != nullptr) {
@@ -40,41 +34,6 @@ struct ggml_backend_freetpu_context {
         }
     }
 };
-
-static void quantize_f32_rows_to_i8(
-        const float * src,
-        uint32_t      rows,
-        uint32_t      cols,
-        int8_t *      dst_q,
-        float *       dst_scales) {
-    for (uint32_t r = 0; r < rows; ++r) {
-        const float * row = src   + static_cast<size_t>(r) * cols;
-        int8_t *      q   = dst_q + static_cast<size_t>(r) * cols;
-
-        float amax = 0.0f;
-        for (uint32_t c = 0; c < cols; ++c) {
-            const float a = std::fabs(row[c]);
-            if (a > amax) {
-                amax = a;
-            }
-        }
-
-        if (amax == 0.0f) {
-            dst_scales[r] = 0.0f;
-            std::memset(q, 0, cols);
-            continue;
-        }
-
-        const float scale     = amax / 127.0f;
-        const float inv_scale = 127.0f / amax;
-        dst_scales[r]         = scale;
-
-        for (uint32_t c = 0; c < cols; ++c) {
-            const int32_t v = static_cast<int32_t>(std::lrintf(row[c] * inv_scale));
-            q[c]            = static_cast<int8_t>(std::clamp(v, -127, 127));
-        }
-    }
-}
 
 // =========================================================================
 // Buffer Interface
@@ -219,11 +178,12 @@ static ggml_status ggml_backend_freetpu_compute_mul_mat(
     const int64_t r2 = ne12 / ne02;
     const int64_t r3 = ne13 / ne03;
 
-    ctx->q_a.resize(static_cast<size_t>(M) * K);
-    ctx->q_b.resize(static_cast<size_t>(N) * K);
-    ctx->scale_a.resize(M);
-    ctx->scale_b.resize(N);
-    ctx->c_i32.resize(static_cast<size_t>(M) * N);
+    const ggml_type_traits * q8_traits = ggml_get_type_traits(GGML_TYPE_Q8_0);
+    GGML_ASSERT(q8_traits != nullptr && q8_traits->from_float_ref != nullptr);
+    GGML_ASSERT(q8_traits->blck_size == FREETPU_QK8_0 && q8_traits->type_size == sizeof(freetpu_block_q8_0_t));
+
+    const int64_t n_weights = static_cast<int64_t>(N) * K;
+    ctx->q8_b.resize(ggml_row_size(GGML_TYPE_Q8_0, n_weights));
 
     int64_t last_i02 = -1;
     int64_t last_i03 = -1;
@@ -238,39 +198,27 @@ static ggml_status ggml_backend_freetpu_compute_mul_mat(
             auto * dst_ptr = reinterpret_cast<float *>(
                 static_cast<char *>(dst->data) + i12 * dst->nb[2] + i13 * dst->nb[3]);
 
-            quantize_f32_rows_to_i8(src1_ptr, M, K, ctx->q_a.data(), ctx->scale_a.data());
             if (i02 != last_i02 || i03 != last_i03) {
                 const auto * src0_ptr = reinterpret_cast<const float *>(
                     static_cast<const char *>(src0->data) + i02 * src0->nb[2] + i03 * src0->nb[3]);
-                quantize_f32_rows_to_i8(src0_ptr, N, K, ctx->q_b.data(), ctx->scale_b.data());
+                q8_traits->from_float_ref(src0_ptr, ctx->q8_b.data(), n_weights);
                 last_i02 = i02;
                 last_i03 = i03;
             }
 
             freetpu_invoke_stats_t stats{};
-            const freetpu_status_t st = freetpu_gemm_matmul_int8(
+            const freetpu_status_t st = freetpu_gemm_matmul_f32_q8_0(
                 ctx->freetpu_ctx,
-                ctx->q_a.data(),
-                ctx->q_b.data(),
-                nullptr,
-                ctx->c_i32.data(),
+                src1_ptr,
+                ctx->q8_b.data(),
+                dst_ptr,
                 M, K, N,
-                0, 0,
                 &stats);
             if (st != FREETPU_OK) {
                 const char * err = freetpu_context_last_error(ctx->freetpu_ctx);
-                GGML_LOG_ERROR("ggml-freetpu: freetpu_gemm_matmul_int8(M=%u,K=%u,N=%u) failed: %s (%s)\n",
+                GGML_LOG_ERROR("ggml-freetpu: freetpu_gemm_matmul_f32_q8_0(M=%u,K=%u,N=%u) failed: %s (%s)\n",
                                M, K, N, freetpu_status_string(st), err != nullptr ? err : "");
                 return GGML_STATUS_FAILED;
-            }
-
-            for (uint32_t m = 0; m < M; ++m) {
-                const float     sa      = ctx->scale_a[m];
-                const int32_t * c_row   = ctx->c_i32.data() + static_cast<size_t>(m) * N;
-                float *         out_row = dst_ptr + static_cast<size_t>(m) * N;
-                for (uint32_t n = 0; n < N; ++n) {
-                    out_row[n] = static_cast<float>(c_row[n]) * (sa * ctx->scale_b[n]);
-                }
             }
         }
     }
@@ -432,6 +380,11 @@ static bool ggml_backend_freetpu_device_supports_op(
                 return false;
             }
 
+            // Let Hadamard transforms use the exact O(N log N) CPU FWHT path.
+            if (ggml_get_op_params_i32(op, 1) == GGML_HINT_SRC0_IS_HADAMARD) {
+                return false;
+            }
+
             // Tensor G5 EdgeTPU systolic array is INT8; reject ops requiring full-precision src1.
             if (ggml_prec_get_src(op, 1) == GGML_PREC_BF16 || ggml_prec_get_src(op, 1) == GGML_PREC_F32) {
                 return false;
@@ -455,6 +408,7 @@ static bool ggml_backend_freetpu_device_supports_op(
             }
 
             if (src0->ne[0] > FREETPU_MUL_MAT_MAX_K ||
+                (src0->ne[0] % FREETPU_QK8_0) != 0 ||
                 src0->ne[1] > std::numeric_limits<uint32_t>::max() ||
                 src1->ne[1] > std::numeric_limits<uint32_t>::max()) {
                 return false;
@@ -579,6 +533,15 @@ ggml_backend_t ggml_backend_freetpu_init(void) {
     const freetpu_status_t st       = freetpu_context_create(&cfg, &freetpu_ctx);
     if (st != FREETPU_OK || freetpu_ctx == nullptr) {
         GGML_LOG_ERROR("ggml-freetpu: freetpu_context_create failed: %s\n", freetpu_status_string(st));
+        return nullptr;
+    }
+
+    const freetpu_status_t est = freetpu_gemm_register_builtin_emitter(freetpu_ctx, nullptr);
+    if (est != FREETPU_OK) {
+        const char * err = freetpu_context_last_error(freetpu_ctx);
+        GGML_LOG_ERROR("ggml-freetpu: freetpu_gemm_register_builtin_emitter failed: %s (%s)\n",
+                       freetpu_status_string(est), err != nullptr ? err : "");
+        freetpu_context_destroy(freetpu_ctx);
         return nullptr;
     }
 
