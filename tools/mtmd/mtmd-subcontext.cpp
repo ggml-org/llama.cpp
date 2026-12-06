@@ -3047,6 +3047,10 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
                     }
                 }
             } break;
+        case PROJECTOR_TYPE_TINYCNN:
+            {
+                // tinycnn: graph already outputs [n_mmproj_embd, n_patches], no extra inputs
+            } break;
         default:
             GGML_ABORT("Unknown projector type");
     }

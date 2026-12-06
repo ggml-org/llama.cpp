@@ -129,6 +129,11 @@
 #define TN_PATCH_EMBD      "v.patch_embd.weight"  // not rename tensor with ".0" postfix for backward compat
 #define TN_PATCH_EMBD_1    "v.patch_embd.weight.1"
 #define TN_PATCH_BIAS      "v.patch_embd.bias"
+// tinycnn: 2-conv tower, one embedding per image
+#define TN_TC_CONV1        "tc.conv1.%s"
+#define TN_TC_CONV2        "tc.conv2.%s"
+#define TN_TC_FC1          "tc.fc1.%s"
+#define TN_TC_FC2          "tc.fc2.%s"
 #define TN_ROPE_FREQS      "v.rope_freqs.weight"
 #define TN_NORM_EMBD       "v.norm_embd.%s"
 #define TN_PATCH_NORM      "v.patch_norm.%d.%s"
@@ -637,6 +642,7 @@ enum projector_type {
     PROJECTOR_TYPE_CHATTERBOX,
     PROJECTOR_TYPE_CHATTERBOX_SPKENC,
     PROJECTOR_TYPE_INKLING2V,
+    PROJECTOR_TYPE_TINYCNN,
     PROJECTOR_TYPE_UNKNOWN,
 };
 
@@ -740,6 +746,7 @@ static std::map<projector_type, std::string> PROJECTOR_TYPE_NAMES = {
     { PROJECTOR_TYPE_CHATTERBOX,        "chatterbox"},
     { PROJECTOR_TYPE_CHATTERBOX_SPKENC, "chatterbox_spkenc"},
     { PROJECTOR_TYPE_INKLING2V,         "inkling2v"},
+    { PROJECTOR_TYPE_TINYCNN,           "tinycnn"},
 };
 
 static projector_type projector_type_from_string(const std::string & str) {
