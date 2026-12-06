@@ -829,7 +829,6 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
             }
             const auto sp = llama_kpool_seg_make(n_pools.data(), st.sel_in.data(), LLAMA_MAX_SEQ, mem->get_kpool_top_cap(),
                     ok ? n_g : 0, ubatch.n_tokens);
-            mem->kpool_seg_count(sp.n_seg > 1 ? 1 : (sp.by_cost ? 3 : 2));
             if (sp.n_seg > 1) {
                 st.n_seg    = sp.n_seg;
                 st.n_pool_g = sp.n_pool;
@@ -875,19 +874,6 @@ uint32_t llama_memory_hybrid_idx_context::get_n_kpool() const {
 
 uint32_t llama_memory_hybrid_idx_context::get_n_kpool_seg() const {
     return kpool_cur().n_seg;
-}
-
-void llama_memory_hybrid_idx::kpool_seg_count(int kind) {
-    ++kpool_seg_n[0];
-    ++kpool_seg_n[kind];
-    if (kpool_seg_n[1] == 1 && kind == 1) {
-        LLAMA_LOG_INFO("%s: LLAMA_KPOOL_OWN_SEQ=2: first ubatch scored per sequence segment\n", __func__);
-    }
-    if ((kpool_seg_n[0] & 2047) == 0) {
-        LLAMA_LOG_INFO("%s: LLAMA_KPOOL_OWN_SEQ=2: %llu multi-sequence ubatches, %llu segmented, one list: %llu not segmentable, %llu cheaper\n",
-                __func__, (unsigned long long) kpool_seg_n[0], (unsigned long long) kpool_seg_n[1],
-                (unsigned long long) kpool_seg_n[2], (unsigned long long) kpool_seg_n[3]);
-    }
 }
 
 uint32_t llama_memory_hybrid_idx_context::get_n_kpool_new() const {

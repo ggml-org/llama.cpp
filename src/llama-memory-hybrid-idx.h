@@ -92,9 +92,6 @@ public:
     // (llama-kpool-sel.h); only for pools in sequence order (qwen4exp), whose graph builds the segmented scorer
     bool get_kpool_seg() const { return kpool_seg; }
 
-    // counts of the ubatches that held several sequences under LLAMA_KPOOL_OWN_SEQ=2, logged now and then
-    void kpool_seg_count(int kind);
-
     // pools selected per token at most (top_k / kpool), 0 if unknown
     uint32_t get_kpool_top_cap() const {
         return hparams_idx.indexer_kpool > 0 ? hparams_idx.indexer_top_k / hparams_idx.indexer_kpool : 0;
@@ -135,9 +132,6 @@ private:
 
     const bool kpool_own_seq;
     const bool kpool_seg;
-
-    // multi-sequence ubatches: [0] all, [1] segmented, [2] one list, not segmentable, [3] one list, cheaper
-    uint64_t kpool_seg_n[4] = { 0, 0, 0, 0 };
 
     const std::unique_ptr<llama_kv_cache> mem_idx;
 
