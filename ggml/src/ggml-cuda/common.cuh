@@ -754,6 +754,7 @@ template <typename T> struct block_reduce_policy<block_reduce_method::MAX, T> {
     template<int width = WARP_SIZE, bool only_lane0_is_used = false>
     static __device__ T reduce(T val) {
         if constexpr (is_any<T, float, half2>) {
+            // TODO: Forward only_lane0_is_used when warp_reduce_max supports it.
             return warp_reduce_max<width>(val);
         } else {
             static_assert(ggml_cuda_dependent_false_v<T>, "Unsupported type for block reduce max");
@@ -817,6 +818,14 @@ static __device__ T block_reduce(T val, [[maybe_unused]] T * shared_vals) {
             shared_vals[warp_id] = val;
         }
         __syncthreads();
+#if defined(GGML_USE_HIP)
+        if constexpr (only_thread0_is_used) {
+            // Keep the entire first physical warp active for cross-lane operations.
+            if (threadIdx.x >= ggml_cuda_get_physical_warp_size()) {
+                return val;
+            }
+        }
+#endif // defined(GGML_USE_HIP)
         val = block_reduce_policy<reduce_method_t, T>::sentinel();
         if (lane_id < (static_cast<int>(block_size) / WARP_SIZE)) {
             val = shared_vals[lane_id];
