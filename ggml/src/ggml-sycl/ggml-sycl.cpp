@@ -18,7 +18,6 @@
 #include <array>
 #include <assert.h>
 #include <atomic>
-#include <thread>
 #include <cctype>
 #include <cinttypes>
 #include <deque>
@@ -865,9 +864,7 @@ static const char * ggml_backend_sycl_buffer_type_get_name(ggml_backend_buffer_t
 // snapshotted), device -> host reads, and device -> device copies (read queued on the source device's worker, write on
 // the destination's). Everything else that touches a device's memory from another thread waits for that device's queue
 // first, so the order per device is the order of the calls.
-#include <thread>
 #include <condition_variable>
-#include <deque>
 #include <functional>
 #include <unordered_map>
 #include <memory>
@@ -7045,7 +7042,6 @@ static void mmid_counting_sort_rows(
     routed_row_src.resize(expert_row_offsets[n_as]);
 }
 
-#include <chrono>
 #include <string>
 
 // true when the device MoE schedule may handle this MUL_MAT_ID: enabled, prefill, and an
@@ -9233,9 +9229,6 @@ static int ggml_sycl_ew_fused(ggml_backend_sycl_context & ctx, ggml_cgraph * cgr
 }
 
 
-#include <chrono>
-#include <map>
-#include <string>
 
 // arc/combine-fixed (GGML_SYCL_TP_P2P_ADDFUSE=1): the ring combine does not submit its add kernel; the card's next
 // graph does. If that graph starts with a plain ADD of the combined tensor and another tensor (the residual add), one
