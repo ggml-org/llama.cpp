@@ -26,8 +26,6 @@
 //            covers a replacement of any length, an insertion and a deletion. Another drafter (the MTP head) drafts
 //            meanwhile; after `tries` draft rounds without a join the shadow is dropped and the drafter waits for
 //            the text itself to match again, as it does without this switch.
-// Optionally (`blind` > 0) the first round after an edit point drafts `blind` tokens on the guess that exactly one
-// token was replaced by one token.
 // Drafts are verified by the model as always: a wrong shadow costs speed, never output.
 //
 struct common_ngram_resync {
@@ -37,7 +35,6 @@ struct common_ngram_resync {
     enum event {
         EV_NONE = 0,    // nothing to tell the caller
         EV_EDIT,        // the draft ended at an edit point of a copy (not a sign of a bad table)
-        EV_BLIND_MISS,  // a blind draft after an edit point was rejected at its first token
     };
 
     bool    active   = false; // the shadow is valid
@@ -50,7 +47,6 @@ struct common_ngram_resync {
     // the draft in flight
     bool   in_flight = false;
     bool   probe     = false; // made from the shadow (else from the text itself)
-    bool   blind     = false; // ... on the one-for-one guess
     tokens seed;              // the n tokens it continued (a draft from the text itself)
     tokens draft;
 
@@ -65,7 +61,6 @@ struct common_ngram_resync {
     void on_draft(const token * key, size_t n, const tokens & d) {
         in_flight = true;
         probe     = false;
-        blind     = false;
         n_key     = n;
         seed.assign(key, key + n);
         draft = d;
@@ -121,9 +116,9 @@ struct common_ngram_resync {
     }
 
     // the text itself gave no draft: try the shadow. toks[0..n_toks) + id_last = the text so far, n_cap = the draft
-    // length, n_blind = length of the one-for-one guess right after an edit point (0 = none).
+    // length.
     // returns true with the draft in `out` (it is then the draft in flight)
-    bool draft_probe(const common_ngram_mod & mod, const token * toks, size_t n_toks, token id_last, size_t n_cap, size_t n_blind, tokens & out) {
+    bool draft_probe(const common_ngram_mod & mod, const token * toks, size_t n_toks, token id_last, size_t n_cap, tokens & out) {
         out.clear();
         on_no_draft();
         if (!active) {
@@ -153,7 +148,6 @@ struct common_ngram_resync {
             }
         }
 
-        bool guess = false;
         if (seeking) {
             if (out_base < 0) {
                 out_base = (int64_t) n_toks; // id_last is the first token written at the edit point
@@ -168,24 +162,19 @@ struct common_ngram_resync {
             chain(mod, shadow, 16 + 6, next);
             if (rejoin(written, next)) {
                 seeking = false;
-            } else if (n_blind > 0 && written.size() == 1) {
-                guess = true;
             } else {
                 tries--;
                 return false;
             }
         }
 
-        if (chain(mod, shadow, guess ? std::min(n_cap, n_blind) : n_cap, next) == 0) {
-            if (!guess) {
-                active = false;
-            }
+        if (chain(mod, shadow, n_cap, next) == 0) {
+            active = false;
             return false;
         }
 
         in_flight = true;
         probe     = true;
-        blind     = guess;
         draft     = next;
         out       = next;
         return true;
@@ -204,11 +193,7 @@ struct common_ngram_resync {
 
         event ev = EV_NONE;
 
-        if (probe && blind && n_acc == 0) {
-            // not one for one: keep seeking (the shadow still ends with the replaced source token)
-            tries--;
-            ev = EV_BLIND_MISS;
-        } else if (n_acc == L) {
+        if (n_acc == L) {
             run += L;
             if (probe) {
                 shadow.insert(shadow.end(), draft.begin(), draft.end());

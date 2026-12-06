@@ -3458,13 +3458,11 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
     // drafts from it again as soon as the text is seen to join it (2 or more tokens in a row), instead of waiting until
     // the last n_match tokens of the text match again; T = draft rounds to wait for that at one edit point (6 is a good
     // value; the other drafter works meanwhile). A draft counts as a copy when LLAMA_NGRAM_MOD_RESYNC_RUN drafted
-    // tokens (default 16) were accepted in a row up to the rejection. LLAMA_NGRAM_MOD_RESYNC_BLIND=B (default 0): the
-    // first round after an edit point drafts B tokens on the guess that one token replaced one token.
+    // tokens (default 16) were accepted in a row up to the rejection.
     // With the switch the drafter applies the caller's draft limit itself, so the ramp and the statistics see the
     // length that was really verified.
     const int resync_tries = [] { const char * e = std::getenv("LLAMA_NGRAM_MOD_RESYNC"); return e ? std::max(0, atoi(e)) : 0; }();
     const int resync_run   = [] { const char * e = std::getenv("LLAMA_NGRAM_MOD_RESYNC_RUN"); return e ? std::max(1, atoi(e)) : 16; }();
-    const int resync_blind = [] { const char * e = std::getenv("LLAMA_NGRAM_MOD_RESYNC_BLIND"); return e ? std::max(0, atoi(e)) : 0; }();
     // LLAMA_NGRAM_MOD_SOFT=S (0 = off; with LLAMA_NGRAM_MOD_RAMP): a soft cap below n_max. The ramp stops at S until a draft
     // of at least S tokens was fully accepted, and a partly accepted draft longer than S sends it back to S (a rejection
     // under half still goes back to the ramp start). For n_max 255 on verbatim copies without the long rejected drafts
@@ -3572,7 +3570,7 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
                             cap = std::min(cap, (size_t) dparams.n_max);
                         }
                         common_ngram_resync::tokens probe;
-                        if (sinfo.rs.draft_probe(mod, prompt.data(), cur_len, dparams.id_last, cap, (size_t) resync_blind, probe)) {
+                        if (sinfo.rs.draft_probe(mod, prompt.data(), cur_len, dparams.id_last, cap, probe)) {
                             result.assign(probe.begin(), probe.end());
                             sinfo.n_draft_last = result.size();
                         }
@@ -3650,10 +3648,6 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
         bool rs_edit = false;
         if (resync_tries > 0 && sinfo.n_draft_last > 0) {
             const auto ev = sinfo.rs.on_accept(n_accepted, (size_t) resync_run, resync_tries);
-            if (ev == common_ngram_resync::EV_BLIND_MISS) {
-                // a guess that came too early says nothing about the table or the ramp
-                return;
-            }
             // a draft that ends at an edit point of a copy is no sign of a bad table (the low-acceptance reset below)
             rs_edit = ev == common_ngram_resync::EV_EDIT;
         }
