@@ -856,7 +856,7 @@ struct ggml_backend_sycl_buffer_context {
 static const char * ggml_backend_sycl_buffer_type_get_name(ggml_backend_buffer_type_t buft);
 
 // ---------------------------------------------------------------------------------------------------------------------
-// GGML_SYCL_WORKER=1 (16 Nov 2026, 3 x B70): one worker thread and FIFO job queue per SYCL device, so that
+// GGML_SYCL_WORKER=1: one worker thread and FIFO job queue per SYCL device, so that
 // graph_compute_async really is asynchronous. Without it the calling thread sits inside one device's graph (MUL_MAT_ID
 // reads the expert ids back, CONCAT and others wait on the queue), and llama.cpp's pipeline parallelism (several
 // devices each working on a different ubatch of a prompt) cannot overlap anything. Jobs: a graph (a private copy of the
@@ -919,7 +919,7 @@ static bool sycl_worker_enabled() {
     static const bool on = [] { const char * e = getenv("GGML_SYCL_WORKER"); return e != nullptr && atoi(e) != 0; }();
     return on;
 }
-// GGML_SYCL_WORKER + "direct" (gen-overlap r2, 20 Nov 2026): a host thread that set ggml_backend_set_direct(true)
+// GGML_SYCL_WORKER + "direct": a host thread that set ggml_backend_set_direct(true)
 // through the registry proc address runs its SYCL work itself, as without workers (graphs on the calling thread,
 // buffer copies synchronous on the device's default queue). llama.cpp sets it only around the calls of a context that
 // was marked direct (the MTP draft context under LLAMA_SRV_STAGGER), so the drafter's small graphs on card 3 do not
@@ -948,7 +948,7 @@ static void sycl_worker_drain(int device, const char * why = "direct device acce
     }
 }
 // before device memory is freed: the jobs must be done AND the kernels they submitted must have finished (a drained
-// job has only submitted its work; zeMemFree / sycl::free are not stream-ordered). 17 Nov 2026: without the queue wait,
+// job has only submitted its work; zeMemFree / sycl::free are not stream-ordered). Without the queue wait,
 // a compute buffer re-allocated on a graph-shape change was freed under running kernels (GPU page fault, hang).
 static void sycl_worker_drain_for_free(int device, size_t bytes) {
     if (g_sycl_direct && sycl_worker_enabled() && device >= 0 && device < GGML_SYCL_WORKER_MAX_DEV) {
@@ -984,7 +984,7 @@ static bool sycl_event_worker_wait(const void * event) {
     return true;
 }
 
-// GGML_SYCL_SYNC_OWN=1 (with GGML_SYCL_WORKER=1; 20 Nov 2026, 3 x B70, gen-overlap): synchronize() of a backend waits
+// GGML_SYCL_SYNC_OWN=1 (with GGML_SYCL_WORKER=1): synchronize() of a backend waits
 // only for the jobs THIS backend instance queued (and the kernels they submitted), not for everything queued on the
 // device's worker. The workers are per device and shared by every llama_context, so without this a context that
 // reads its logits waits for the other contexts' work queued behind its own on all three cards, and two independent
@@ -1008,7 +1008,7 @@ static int sycl_sync_own_level() {
     }();
     return v;
 }
-// r2 (gen-overlap, 20 Nov 2026): the own state is kept per backend instance AND per sync tag. The tag is a
+// The own state is kept per backend instance AND per sync tag. The tag is a
 // thread-local integer set through the registry proc address "ggml_backend_set_sync_tag" (llama.cpp sets it to the
 // active lane of a context, LLAMA_SRV_STAGGER: one lane per slot). Jobs are recorded under the tag current at enqueue
 // time, synchronize() waits for the current tag's jobs only, so several decodes of ONE context on different sequences
@@ -4440,7 +4440,7 @@ static void ggml_sycl_set_peer_access(const int n_tokens, [[maybe_unused]] int m
     peer_access_enabled = enable_peer_access;
 }
 
-// GGML_SYCL_Q8_CACHE=<N> (arc/decode-kernels, 28 Nov 2026; off by default / 0 = off): a MUL_MAT whose input (src1) has at
+// GGML_SYCL_Q8_CACHE=<N> (off by default / 0 = off): a MUL_MAT whose input (src1) has at
 // most N rows (tokens) reuses the q8_1 copy of that input that an earlier MUL_MAT of the same graph made, instead of
 // quantizing it again (qkv / z / alpha / beta, q / k / v, gate / up read one normed input each). The q8_1 bytes are a
 // pure function of (input bytes, ne10, rows, padded row size, layout), so a reuse is bit-identical as long as the input
@@ -6134,7 +6134,7 @@ static void launch_mul_mat_f32_gemv(const float * x, const float * y, float * ds
 }
 
 // F32 weights x 2-8 F32 columns, few rows: one work-group per (row, column). On the B70 the stock path takes 16-32 us
-// for the 1- and 4-row matrices of a 5-token verify batch (16 Nov 2026); GGML_SYCL_F32_GEMV_RC=1: 1-15 rows, =2: also 16-127.
+// for the 1- and 4-row matrices of a 5-token verify batch; GGML_SYCL_F32_GEMV_RC=1: 1-15 rows, =2: also 16-127.
 template <int WG>
 static void launch_mul_mat_f32_gemv_rc(const float * x, const float * y, float * dst, int ncols_x, int nrows,
                                        int ny, dpct::queue_ptr stream) {
@@ -6168,7 +6168,7 @@ static bool ggml_sycl_mul_mat_f32_gemv(ggml_backend_sycl_context & ctx, const gg
         const char * e = getenv("GGML_SYCL_F32_GEMV_SMALL");
         return e != nullptr && atoi(e) != 0;
     }();
-    static const int64_t max_cols = [] {   // GGML_SYCL_F32_GEMV_MAXCOLS (17 Nov 2026): up to 16 columns
+    static const int64_t max_cols = [] {   // GGML_SYCL_F32_GEMV_MAXCOLS: up to 16 columns
         const char * e = getenv("GGML_SYCL_F32_GEMV_MAXCOLS");
         return (int64_t) (e ? std::max(1, std::min(16, atoi(e))) : 8);
     }();
@@ -6232,7 +6232,7 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor
         // MERGE (unified/main): the slice width is the 27B line's per-type limit (ggml_sycl_mmvq_max_cols: 8 unless
         // GGML_SYCL_Q4K_V3 / GGML_SYCL_Q6K_V3 are set), the rest of the block is the Flash Next line's. With those
         // switches unset slice_w == MMVQ_MAX_BATCH_SIZE and this is exactly the Flash Next block.
-        // GGML_SYCL_MMVQ_SLICE_ALL=N (17 Nov 2026): 9..N columns (2-3 conversations' verify batches) take the slices on
+        // GGML_SYCL_MMVQ_SLICE_ALL=N: 9..N columns (2-3 conversations' verify batches) take the slices on
         // every quantized matrix, not only the large ones
         static const int64_t slice_all = [] { const char * e = getenv("GGML_SYCL_MMVQ_SLICE_ALL"); return (int64_t) (e ? atoi(e) : 0); }();
         static const int64_t slice_max  = [] { const char * e = getenv("GGML_SYCL_MMVQ_SLICE_MAX"); return (int64_t) (e ? std::max(256, atoi(e)) : 256); }();
@@ -6944,7 +6944,7 @@ static bool ggml_sycl_mul_mat_id_mmvq_fused_tokens(
                                               src1_padded_cols, stream);
     }
     const size_t src1_row_stride = (ne11 == 1) ? 0 : bytes_per_qrow;
-    // GGML_SYCL_MMID_TOKENS_ONE=1 (17 Nov 2026): one launch for all ne12 tokens (same kernel body per row)
+    // GGML_SYCL_MMID_TOKENS_ONE=1: one launch for all ne12 tokens (same kernel body per row)
     static const bool tokens_one = [] { const char * e = getenv("GGML_SYCL_MMID_TOKENS_ONE"); return e && atoi(e) != 0; }();
     if (tokens_one && ids->nb[1] % sizeof(int32_t) == 0) {
         const int    its = (int) (ids->nb[1] / sizeof(int32_t));
@@ -12022,24 +12022,17 @@ static bool ggml_sycl_comm_allreduce_p2p(ggml_backend_sycl_comm_context * comm, 
     return true;
 }
 
-// arc/combine-overlap: GGML_SYCL_TP_P2P_OVL=<chunks> (2..8; unset or < 2 = off; needs GGML_SYCL_TP_P2P). The P2P ring
-// above runs after the segment's last matmul: convert, two hops at the link rate, add, all on the in-order compute
-// lists, so the cards wait for the link (~0.8 ms per 768-token combine). Here the matmul that produces the partial
-// (the node the meta backend announces through ggml_backend_sycl_comm_allreduce_prepare) is computed in <chunks>
-// column ranges by the f16 GEMM route, and after each range its part of the partial is converted and pushed around the
-// same one-way ring on copy-engine lists, while the compute engine computes the next range. The all-reduce call then
-// only appends: wait for every chunk's arrival, one add kernel, add-done. Same f16 payload, same sum (own partial
-// rounded to f16, the others in ascending card order), same scratch slots as the plain ring. Ordering: native Level
-// Zero events only. Each card's chunk commands are appended by the thread that submits that card's segment
-// (GGML_META_PAR_SUBMIT) and touch only that card's lists; event sets are chosen and reset here, on the main thread,
-// before the segment is submitted.
-// GGML_SYCL_TP_P2P_OVL=1: no chunking; the whole partial goes to the ring on the copy-engine lists at the all-reduce call
-// (any op may end the segment). In every mode the all-reduce call then puts work that does not depend on the sum on
-// the compute lists BEFORE the add: the f16 dequantization of the weights of the next segment's first GEMM-route
-// matmuls (the meta backend passes the next sub-graphs through ggml_backend_comm_allreduce_next). The matmul finds the
-// dequantized weights by pointer and skips its own conversion: same kernels, same data, only the order changes, so
-// the ring's hops run while the cards do work they had to do anyway. GGML_SYCL_TP_P2P_OVL_PRE=<MiB> (default 64; 0 =
-// off): the most f16 weight data a card holds dequantized ahead (in graph order over the next two sub-graphs, at most
+// GGML_SYCL_TP_P2P_OVL=<chunks> (2..8; unset or < 2 = off; needs GGML_SYCL_TP_P2P): the matmul that produces the
+// partial (announced through ggml_backend_sycl_comm_allreduce_prepare) is computed in <chunks> column ranges by the f16
+// GEMM route; after each range its part is converted and pushed around the P2P ring on copy-engine lists while the
+// compute engine does the next range. The all-reduce call then only appends: wait for the arrivals, one add kernel,
+// add-done. Same f16 payload, sum order and scratch slots as the plain ring; native Level Zero events only. Chunk
+// commands are appended by the thread that submits that card's segment (GGML_META_PAR_SUBMIT); event sets are chosen
+// and reset on the main thread before the segment is submitted.
+// GGML_SYCL_TP_P2P_OVL=1: no chunking; the whole partial goes to the ring on the copy-engine lists at the all-reduce
+// call. In every mode the call first queues, before the add, the f16 dequantization of the next segment's first
+// GEMM-route weights (ggml_backend_comm_allreduce_next); the matmul finds them by pointer and skips its own
+// conversion. GGML_SYCL_TP_P2P_OVL_PRE=<MiB> (default 64; 0 = off) caps the f16 weight data a card holds ahead (at most
 // 8 matrices, none above 128 MiB).
 // GGML_SYCL_TP_P2P_OVL_MINCOLS=<n> (default 257): narrower batches take the plain ring (chunked modes only).
 static int ggml_sycl_tp_ovl_chunks() {
@@ -13032,7 +13025,7 @@ bool ggml_backend_sycl_comm_allreduce_tensor(void * comm_ctx_v, struct ggml_tens
 catch (const sycl::exception &) { return false; }
 catch (...)                     { return false; }
 
-// LLAMA_DEV_TOPK (arc/decode-step-2, 23 Nov 2026): the candidates of each row of an F32 tensor on this device (one card's
+// LLAMA_DEV_TOPK: the candidates of each row of an F32 tensor on this device (one card's
 // slice of the logits). Per row, one work-group: maxima of chunks of >= 64 values, the kk-th largest chunk maximum thr
 // (bitonic sort in local memory), then every value >= thr is written as (value, col0 + column) into host memory.
 // Every value >= thr of the slice is listed (unless flags & 2), and at least kk values are >= thr (if kk <= chunks).
@@ -13181,7 +13174,7 @@ static bool ggml_backend_sycl_rows_topk(ggml_backend_t backend, const ggml_tenso
 catch (const sycl::exception &) { return false; }
 catch (...)                     { return false; }
 
-// arc/draft-chain (LLAMA_MTP_DCHAIN, 26 Nov 2026): the device side of a chained MTP draft under the tensor split. Two
+// LLAMA_MTP_DCHAIN: the device side of a chained MTP draft under the tensor split. Two
 // consecutive decodes of the draft head are linked on the cards, without the host reading anything in between:
 //   post (after a pass, per card): the maximum of this card's slice of every logits row, its lowest global id, how many
 //         values equal it, a NaN flag and sum(exp(x - max)) go to host memory (one ggml_backend_dchain_rec per row);
