@@ -28,6 +28,25 @@ static __device__ __forceinline__ int get_int_b4(const void * x, const int & i32
     return ((const int *) x)[i32]; // assume at least 4 byte alignment
 }
 
+template <int alignment, int n>
+static __device__ __forceinline__ void get_ints(const void * x, const int i32, int (&v)[n]) {
+    static_assert(alignment == 1 || alignment == 2 || alignment == 4, "Invalid alignment");
+#if defined(GGML_USE_HIP)
+    memcpy(v, __builtin_assume_aligned((const char *) x + 4*i32, alignment), sizeof(v));
+#else
+#pragma unroll
+    for (int i = 0; i < n; ++i) {
+        if constexpr (alignment == 1) {
+            v[i] = get_int_b1(x, i32 + i);
+        } else if constexpr (alignment == 2) {
+            v[i] = get_int_b2(x, i32 + i);
+        } else {
+            v[i] = get_int_b4(x, i32 + i);
+        }
+    }
+#endif
+}
+
 // q4 contains 8 indices with 4 bit each.
 // This function selects those bytes from table that are at those indices and returns them as int2.
 // The first int contains the bytes with even indices in q4, the second int contains the bytes with odd indices in q4.
@@ -882,9 +901,10 @@ static __device__ __forceinline__ float vec_dot_q8_0_q8_1(
     int v[VDR_Q8_0_Q8_1_MMVQ];
     int u[VDR_Q8_0_Q8_1_MMVQ];
 
+    get_ints<2>(bq8_0->qs, iqs, v);
+
 #pragma unroll
     for (int i = 0; i < VDR_Q8_0_Q8_1_MMVQ; ++i) {
-        v[i] = get_int_b2(bq8_0->qs, iqs + i);
         u[i] = get_int_b4(bq8_1->qs, iqs + i);
     }
 
