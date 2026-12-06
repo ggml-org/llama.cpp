@@ -11507,10 +11507,7 @@ static bool ggml_sycl_comm_allreduce_n(ggml_backend_sycl_comm_context * comm, st
             }
         }
     };
-    static const int n_threads = [] {
-        const char * e = getenv("GGML_SYCL_TP_ALLREDUCE_THREADS");
-        return e ? std::max(1, atoi(e)) : 8;
-    }();
+    constexpr int n_threads = 8;
     constexpr int64_t MT_MIN_NELEM = 1 << 18; // below this, thread start-up costs more than it saves
     if (n_threads > 1 && nelem >= MT_MIN_NELEM) {
         std::vector<std::thread> workers;
@@ -12041,11 +12038,7 @@ static bool ggml_sycl_comm_p2p_init(ggml_backend_sycl_comm_context * comm) {
             return false;
         }
     }
-    comm->p2p_sets = [] {
-        const char * e = getenv("GGML_SYCL_TP_P2P_SETS");
-        const int k = e ? atoi(e) : 32;
-        return k < 3 ? 3 : (k > 256 ? 256 : k);
-    }();
+    comm->p2p_sets = 32;
     const size_t K   = (size_t) comm->p2p_sets;
     const size_t per = n * 2 * n;   // kinds: n-1 compute copy steps, n-1 copy-engine copy steps, convert-done, add-done
     ze_event_pool_desc_t pd = { ZE_STRUCTURE_TYPE_EVENT_POOL_DESC };
