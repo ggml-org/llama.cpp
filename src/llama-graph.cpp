@@ -4520,9 +4520,8 @@ void llm_graph_context::build_conv_state_store(
     // the order is the same I32 {K-1, ..., 0} at every store of every graph: a constant that lives in the buffer type of
     //   the cache tensor (one per device, made once with the memory, see llama_memory_recurrent::get_conv_slot_rev), so
     //   the scheduler neither copies it per graph nor counts it as a split input, and no dispatch makes it
-    // a graph of 512 or more tokens (prompt batches) builds the upstream chain instead (an arange + scale_bias + cast chain
-    // at each store): on the B65 GATED_DELTA_NET ran 28 % slower per call on 2048-token batches with the constant (cause
-    // not found), while single-token graphs are faster with it
+    // a graph of 512 or more tokens builds the upstream arange + scale_bias + cast chain instead: the constant made
+    // GATED_DELTA_NET slower on large batches (cause not found) but is faster for single-token graphs
     const bool shared_rows = (int64_t) ubatch.n_tokens < 512;
 
     ggml_tensor * s_slot_rev = nullptr;
