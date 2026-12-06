@@ -1239,7 +1239,7 @@ struct llm_graph_context {
     mutable ggml_tensor * fa_sel_live = nullptr;
 
     // the rollback slot order {K-1, ..., 0} (I32 [K], K = n_rs_seq + 1) of build_conv_state_store, a graph input made on
-    // the first use and shared by every conv-state store of the graph (LLAMA_CONV_STATE_SHARED_ROWS=0: one chain per store)
+    // the first use and shared by every conv-state store of the graph
     mutable ggml_tensor * conv_slot_rev = nullptr;
 
     const llama_adapter_cvec     * cvec;

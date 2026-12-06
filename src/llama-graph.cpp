@@ -4517,22 +4517,16 @@ void llm_graph_context::build_conv_state_store(
 
     // every store takes the tail {Kw-1, ..., 0} of the slot order {K-1, ..., 0}; the size K never depends on the
     // ubatch, so the reserved graph covers them all
-    // LLAMA_CONV_STATE_SHARED_ROWS: the order is the same I32 {K-1, ..., 0} at every store of every graph
-    //   unset or 1 (default): a constant that lives in the buffer type of the cache tensor (one per device, made once with
-    //     the memory, see llama_memory_recurrent::get_conv_slot_rev), so the scheduler neither copies it per graph nor
-    //     counts it as a split input, and no dispatch makes it
-    //   2: one host-filled graph input per graph (the scheduler copies it into each split that reads it: one extra input
-    //     per store view, and a blocking host copy per split)
-    //   0: an arange + scale_bias + cast chain at each store (upstream)
-    static const int shared_rows_env = [] { const char * e = getenv("LLAMA_CONV_STATE_SHARED_ROWS"); return e == nullptr ? 1 : atoi(e); }();
-    // LLAMA_CONV_STATE_CHAIN_MIN_TOKENS=N (default 512, 0 = never): in the default mode a graph of N or more tokens (prompt
-    // batches) builds the upstream chain instead: on the B65 GATED_DELTA_NET ran 28 % slower per call on 2048-token batches
-    // with the constant (cause not found), while single-token graphs are faster with it
-    static const int chain_min_tokens = [] { const char * e = getenv("LLAMA_CONV_STATE_CHAIN_MIN_TOKENS"); return e == nullptr ? 512 : atoi(e); }();
-    const int shared_rows = (shared_rows_env == 1 && chain_min_tokens > 0 && (int64_t) ubatch.n_tokens >= chain_min_tokens) ? 0 : shared_rows_env;
+    // the order is the same I32 {K-1, ..., 0} at every store of every graph: a constant that lives in the buffer type of
+    //   the cache tensor (one per device, made once with the memory, see llama_memory_recurrent::get_conv_slot_rev), so
+    //   the scheduler neither copies it per graph nor counts it as a split input, and no dispatch makes it
+    // a graph of 512 or more tokens (prompt batches) builds the upstream chain instead (an arange + scale_bias + cast chain
+    // at each store): on the B65 GATED_DELTA_NET ran 28 % slower per call on 2048-token batches with the constant (cause
+    // not found), while single-token graphs are faster with it
+    const bool shared_rows = (int64_t) ubatch.n_tokens < 512;
 
     ggml_tensor * s_slot_rev = nullptr;
-    if (shared_rows != 0 && shared_rows != 2) {
+    if (shared_rows) {
         const ggml_tensor * s_base = s->view_src ? s->view_src : s;
         if (s_base->buffer != nullptr) {
             s_slot_rev = mctx_cur->get_conv_slot_rev(ggml_backend_buffer_get_type(s_base->buffer));
@@ -4543,7 +4537,7 @@ void llm_graph_context::build_conv_state_store(
     }
     if (s_slot_rev != nullptr) {
         // constant, nothing to build
-    } else if (shared_rows != 0) {
+    } else if (shared_rows) {
         if (conv_slot_rev == nullptr) {
             conv_slot_rev = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, K);
             ggml_set_input(conv_slot_rev);
