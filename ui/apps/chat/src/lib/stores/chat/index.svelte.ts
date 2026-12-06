@@ -33,6 +33,7 @@ import { DatabaseService } from '#lib/services/database.service.ts';
 import { agentMode } from '#lib/stores/agent-mode.svelte.ts';
 import { agenticStore } from '#lib/stores/agentic/index.svelte.ts';
 import { chatActivityStore } from '#lib/stores/chat/activity.svelte.ts';
+import { draftMessagesStore } from '#lib/stores/chat/drafts.svelte.ts';
 import { type ChatFlowsHost, ChatMessageFlows } from '#lib/stores/chat/flows.svelte.ts';
 import { chatProcessingStore } from '#lib/stores/chat/processing.svelte.ts';
 import { type ChatStreamHost, ChatStreamManager } from '#lib/stores/chat/streams.svelte.ts';
@@ -947,6 +948,8 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 	}
 
 	async stopGenerationForChat(convId: string): Promise<void> {
+		// before the first await: the flow winding down must find no queued message to send
+		this.returnQueuedMessages(convId);
 		await this.savePartialResponseIfNeeded(convId);
 		// tell the server to stop the generation, not just drop the HTTP socket. without this the
 		// detached drain keeps producing tokens until eos or max_tokens. use the frozen identity
@@ -962,7 +965,6 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 		this.setChatLoading(convId, false);
 		this.clearChatStreaming(convId);
 		this.processing.setState(convId, null);
-		this.clearPendingMessage(convId);
 	}
 
 	async streamChatCompletion(
@@ -1198,7 +1200,7 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 				// keep whatever was streamed so far, the message stays in memory and in DB
 				await this.savePartialResponseIfNeeded(convId);
 				cleanupStreamingState();
-				this.clearPendingMessage(convId);
+				this.returnQueuedMessages(convId);
 
 				const contextInfo = (
 					error as Error & { contextInfo?: { n_prompt_tokens: number; n_ctx: number } }
@@ -1745,6 +1747,27 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 		await DatabaseService.deleteMessage(message.id);
 
 		if (message.parent) await conversationsStore.updateCurrentNode(message.parent);
+	}
+
+	/**
+	 * Hand the message queued while `convId` was busy back to its input box as
+	 * a draft, for a run that ended without it (stopped or failed): it is not
+	 * sent on its own, but stays with the user to edit or send again.
+	 */
+	private returnQueuedMessages(convId: string): void {
+		const queued = [
+			agenticStore.consumePendingSteeringMessage(convId),
+			this.consumePendingMessage(convId)
+		].filter((msg) => msg !== null);
+
+		if (queued.length === 0) return;
+
+		draftMessagesStore.returnQueuedMessage(
+			convId,
+			queued.map((msg) => msg.content).join('\n\n'),
+			queued.flatMap((msg) => msg.extras ?? []),
+			conversationsStore.activeConversation?.id === convId
+		);
 	}
 
 	private async savePartialResponseIfNeeded(convId?: string): Promise<void> {
