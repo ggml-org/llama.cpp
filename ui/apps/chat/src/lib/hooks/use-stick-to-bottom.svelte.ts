@@ -98,9 +98,9 @@ export class StickToBottom {
 	private landingHeight = 0;
 	/** Set while a new conversation's first message lands at the top of the page. */
 	private landingHold = false;
+	private landingReleaseTimer: ReturnType<typeof setTimeout> | undefined;
 	/** The first message is on the page: the hold lets go once the page stops growing. */
 	private landingSettling = false;
-	private landingReleaseTimer: ReturnType<typeof setTimeout> | undefined;
 	private lastScrollHeight = 0;
 	private lastScrollTop = 0;
 	private markPressed = (): void => {
