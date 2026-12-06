@@ -4489,17 +4489,6 @@ struct ggml_sycl_q8c {
         on    = false;
     }
 };
-static std::atomic<uint64_t> g_q8c_hits{0}, g_q8c_miss{0}, g_q8c_bypass{0}, g_q8c_stale{0};
-static void ggml_sycl_q8c_count(std::atomic<uint64_t> & c) {
-    c.fetch_add(1, std::memory_order_relaxed);
-    const uint64_t h = g_q8c_hits.load(std::memory_order_relaxed), m = g_q8c_miss.load(std::memory_order_relaxed),
-                   b = g_q8c_bypass.load(std::memory_order_relaxed);
-    if ((h + m + b) % 200000 == 0) {
-        fprintf(stderr, "[sycl] GGML_SYCL_Q8_CACHE: %llu hits, %llu quantized, %llu bypassed, %llu dropped as stale\n",
-                (unsigned long long) h, (unsigned long long) m, (unsigned long long) b,
-                (unsigned long long) g_q8c_stale.load(std::memory_order_relaxed));
-    }
-}
 static bool ggml_sycl_q8c_noop(const ggml_tensor * t) {
     return t->op == GGML_OP_NONE || t->op == GGML_OP_VIEW || t->op == GGML_OP_RESHAPE || t->op == GGML_OP_PERMUTE ||
            t->op == GGML_OP_TRANSPOSE || (t->flags & GGML_TENSOR_FLAG_COMPUTE) == 0;
@@ -4514,14 +4503,12 @@ static char * ggml_sycl_q8c_lookup(ggml_backend_sycl_context & ctx, const ggml_t
     ggml_sycl_q8c & c   = *ctx.q8c;
     const int       cur = c.node;
     if (fmt == 0 || nrows1 > ggml_sycl_q8c_max_rows() || cur < 0 || cur >= c.graph->n_nodes) {
-        ggml_sycl_q8c_count(g_q8c_bypass);
         return nullptr;
     }
     const ggml_tensor * nd = c.graph->nodes[cur];
     const char *        d0 = (const char *) nd->data;
     const char *        dd = (const char *) dst->data;
     if (nd->op != GGML_OP_MUL_MAT || d0 == nullptr || dd < d0 || dd + ggml_nbytes(dst) > d0 + ggml_nbytes(nd)) {
-        ggml_sycl_q8c_count(g_q8c_bypass);
         return nullptr;
     }
     const char * s  = (const char *) src1->data;
@@ -4544,18 +4531,15 @@ static char * ggml_sycl_q8c_lookup(ggml_backend_sycl_context & ctx, const ggml_t
             }
         }
         if (clean) {
-            ggml_sycl_q8c_count(g_q8c_hits);
             return x.buf->get();
         }
         x = ggml_sycl_q8c_entry();
-        g_q8c_stale.fetch_add(1, std::memory_order_relaxed);
     }
     ggml_sycl_q8c_entry & x = c.e[c.next];
     c.next                  = (c.next + 1) % 4;
     x                       = ggml_sycl_q8c_entry();
     x.src = s; x.src_bytes = sb; x.ne10 = ne10; x.nrows1 = nrows1; x.padded = padded; x.fmt = fmt; x.node = cur;
     *slot = &x;
-    ggml_sycl_q8c_count(g_q8c_miss);
     return nullptr;
 }
 
