@@ -141,10 +141,13 @@ struct common_sampler {
         const float *       sampled_logits = llama_get_sampled_logits_ith    (ctx, idx);
         const llama_token * sampled_ids    = llama_get_sampled_candidates_ith(ctx, idx);
 
-        if (!sampled_probs && !sampled_logits && !sampled_ids &&
+        // token-only backend sampling: the backend sampled a token for this row and no
+        // raw host logits exist. the sampled token is the token-only indicator -
+        // get_sampled_candidates_ith() never returns nullptr (it falls back to the
+        // full-vocab token list), so it cannot be used for this check
+        if (!sampled_probs && !sampled_logits &&
             llama_get_sampled_token_ith(ctx, idx) != LLAMA_TOKEN_NULL) {
-            // token-only backend sampling: no raw logits exist for this row; skip the
-            // (warned) get_logits fallback and leave the candidate buffer empty
+            // skip the (warned) get_logits fallback and leave the candidate buffer empty
             cur.clear();
             cur_p = { cur.data(), cur.size(), -1, false };
             return;
