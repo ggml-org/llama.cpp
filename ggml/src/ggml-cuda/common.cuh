@@ -482,7 +482,7 @@ static __device__ __forceinline__ int ggml_cuda_ballot_rank(ggml_cuda_thread_mas
     return __builtin_amdgcn_mbcnt_hi((uint32_t) (ballot_mask >> 32), lo);
 #else
     return ggml_cuda_popc(ballot_mask & (((ggml_cuda_thread_mask_t) 1 << lane) - 1));
-#endif
+#endif // defined(GGML_USE_HIP)
 }
 
 static __device__ __forceinline__ int ggml_cuda_all(int predicate, ggml_cuda_thread_mask_t mask = GGML_CUDA_FULL_THREAD_MASK) {
