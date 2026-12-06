@@ -23,6 +23,16 @@ The main goal of `llama.cpp` is to enable LLM (and MLLM) inference with minimal 
 
 The `llama.cpp` project is built on top of the [ggml](https://github.com/ggml-org/ggml) library.
 
+
+## This fork: QBANIN/llama.cpp-5090
+
+This repository is a fork of [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) maintained to optimize LLM inference on the **NVIDIA GeForce RTX 5090** (Blackwell, SM_120, 32 GB GDDR7). It is synced periodically with upstream; the changes below are fork-specific and are not part of upstream.
+
+- **GPU (backend) sampler implementations**: `typical`, `top_n_sigma`, and `xtc` now run on the device (`src/llama-sampler.cpp`, covered by `tests/test-backend-sampler.cpp`). In backend sampling chains the grammar sampler also runs on-device, advances its state only on generated tokens (`llama_sampler_accept_gen`), and MTP slots keep their grammar chains on host sampling.
+- **CUDA / Blackwell tuning**: GB10 `mmvq` nwarps tuning for consumer Blackwell (sm_120), native F8_E4M3 K/V in the `fattn-mma-f16` kernel (in-tile dequantization), an 8-warp single-token path for NVFP4, and an opt-in CUDA op-offload threshold derived from the measured PCIe link bandwidth (`GGML_CUDA_OP_OFFLOAD_AUTO`).
+- **Speculative decoding (MTP)**: `h_nextn` rows stay on-device (D2D copies instead of a D2H/H2D round trip) with per-size CUDA graph arenas, plus the related `ggml-alloc` and `llama-context` pool fixes.
+- **ggml**: input async copies (cherry-pick of upstream #30685).
+- **RTX 5090 CI and benchmarks**: a dedicated Docker image and CI (CUDA 13.5, sm_120a) and a `llama-bench` measurement suite for baseline/PR A/B comparisons on RTX 5090 hardware.
 ## Quick start
 
 A few options to get `llama.cpp` installed on your machine:
