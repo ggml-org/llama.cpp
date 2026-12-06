@@ -11038,7 +11038,6 @@ struct ggml_backend_sycl_comm_context {
     bool      hostev = false;
     int       hev_parity = 0;  // v11: double-buffered host slots for the small all-reduce
     int64_t   n_calls_since_sync = 0;
-    bool      ring   = false;
     uint8_t * hev_host = nullptr;
     size_t    hev_host_bytes = 0;
 
@@ -11064,8 +11063,6 @@ struct ggml_backend_sycl_comm_context {
     std::vector<ze_command_list_handle_t> p2p_cl;
     ze_event_pool_handle_t                p2p_pool = nullptr;
     std::vector<ze_event_handle_t>        p2p_ev;          // [set][kind][device], see ggml_sycl_comm_p2p_init
-    std::vector<ze_command_list_handle_t> p2p_bcs;         // per device: copy-engine immediate list (GGML_SYCL_TP_P2P_BCS)
-    int                                   p2p_bcs_pct = 0;
     std::vector<uint8_t>                  p2p_used;
     std::vector<void *>                   p2p_buf;         // per device: n slots (n-1 receive slots + 1 send slot)
     size_t                                p2p_slot_bytes = 0;
@@ -11093,27 +11090,12 @@ struct ggml_backend_sycl_comm_context {
         hev_host_bytes = 0;
     }
 
-    // Direct mode (all queues in one SYCL context): per-device scratch with (N-1) slots, and the event of each
-    // device's last add (the next peer copies into that scratch must wait for it).
-    bool                     direct = false;
-    std::vector<void *>      scr;
-    size_t                   scr_bytes = 0;
+    // The event of each device's last add (the next peer copies into the scratch must wait for it).
     std::vector<sycl::event> last_add;
-
-    void free_direct() {
-        for (size_t i = 0; i < scr.size(); ++i) {
-            if (scr[i]) {
-                sycl::free(scr[i], ((ggml_backend_sycl_context *) backends[i]->context)->stream()->get_context());
-                scr[i] = nullptr;
-            }
-        }
-        scr_bytes = 0;
-    }
 
     // N >= 3: one pinned host buffer per device (in that device's SYCL context) plus an FP32 accumulator.
     std::vector<uint8_t *> hostN;
     size_t                 hostN_bytes = 0;
-    std::vector<float>     accN;
 
     void free_hostN() {
         for (size_t i = 0; i < hostN.size(); ++i) {
@@ -12829,12 +12811,11 @@ void ggml_backend_sycl_comm_free(void * comm_ctx_v) {
     if (comm_ctx == nullptr) {
         return;
     }
-    if (comm_ctx->direct || comm_ctx->hostev || comm_ctx->ring) {
+    if (comm_ctx->hostev) {
         try {
             for (auto * b : comm_ctx->backends) {
                 ((ggml_backend_sycl_context *) b->context)->stream()->wait();
             }
-            comm_ctx->free_direct();
             comm_ctx->free_hostev();
         } catch (...) { /* best effort during shutdown */ }
     }
@@ -12887,7 +12868,7 @@ bool ggml_backend_sycl_comm_allreduce_tensor(void * comm_ctx_v, struct ggml_tens
                 const char * e = getenv("GGML_SYCL_TP_SYNC_EVERY");
                 return e ? (int64_t) atoll(e) : (int64_t) 256;
             }();
-            if (every <= 0 || !(c->hostev || c->ring || c->direct)) {
+            if (every <= 0 || !c->hostev) {
                 return;
             }
             if (++c->n_calls_since_sync >= every) {
