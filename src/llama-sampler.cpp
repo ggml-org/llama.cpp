@@ -528,6 +528,7 @@ static struct llama_sampler_i llama_sampler_empty_i = {
     /* .backend_set_input = */ llama_sampler_empty_backend_set_input,
     /* .backend_reset     = */ nullptr,
     /* .copy_state        = */ nullptr,
+    /* .accept_gen         = */ nullptr,
 };
 
 struct llama_sampler * llama_sampler_init_empty(const char * name) {
@@ -1134,6 +1135,7 @@ static struct llama_sampler_i llama_sampler_greedy_i = {
     /* .backend_set_input = */ nullptr,
     /* .backend_reset     = */ nullptr,
     /* .copy_state        = */ llama_sampler_backend_copy_state<llama_sampler_greedy>,
+    /* .accept_gen         = */ nullptr,
 };
 
 struct llama_sampler * llama_sampler_init_greedy() {
@@ -1426,6 +1428,7 @@ static struct llama_sampler_i llama_sampler_dist_i = {
     /* .backend_set_input = */ llama_sampler_dist_backend_set_input,
     /* .backend_reset     = */ llama_sampler_dist_backend_reset,
     /* .copy_state        = */ llama_sampler_backend_copy_state<llama_sampler_dist>,
+    /* .accept_gen         = */ nullptr,
 };
 
 struct llama_sampler * llama_sampler_init_dist(uint32_t seed) {
@@ -1570,6 +1573,7 @@ static struct llama_sampler_i llama_sampler_top_k_i = {
     /* .backend_set_input = */ nullptr,
     /* .backend_reset     = */ nullptr,
     /* .copy_state        = */ llama_sampler_backend_copy_state<llama_sampler_top_k>,
+    /* .accept_gen         = */ nullptr,
 };
 
 struct llama_sampler * llama_sampler_init_top_k(int32_t k) {
@@ -1770,6 +1774,7 @@ static struct llama_sampler_i llama_sampler_top_p_i = {
     /* .backend_set_input = */ nullptr,
     /* .backend_reset     = */ nullptr,
     /* .copy_state        = */ llama_sampler_backend_copy_state<llama_sampler_top_p>,
+    /* .accept_gen         = */ nullptr,
 };
 
 struct llama_sampler * llama_sampler_init_top_p(float p, size_t min_keep) {
@@ -1933,6 +1938,7 @@ static struct llama_sampler_i llama_sampler_min_p_i = {
     /* .backend_set_input = */ nullptr,
     /* .backend_reset     = */ nullptr,
     /* .copy_state        = */ llama_sampler_backend_copy_state<llama_sampler_min_p>,
+    /* .accept_gen         = */ nullptr,
 };
 
 struct llama_sampler * llama_sampler_init_min_p(float p, size_t min_keep) {
@@ -2160,6 +2166,7 @@ static struct llama_sampler_i llama_sampler_typical_i = {
     /* .backend_set_input = */ nullptr,
     /* .backend_reset     = */ nullptr,
     /* .copy_state        = */ llama_sampler_backend_copy_state<llama_sampler_typical>,
+    /* .accept_gen         = */ nullptr,
 };
 
 struct llama_sampler * llama_sampler_init_typical(float p, size_t min_keep) {
@@ -2269,6 +2276,7 @@ static struct llama_sampler_i llama_sampler_temp_i = {
     /* .backend_set_input = */ nullptr,
     /* .backend_reset     = */ nullptr,
     /* .copy_state        = */ llama_sampler_backend_copy_state<llama_sampler_temp>,
+    /* .accept_gen         = */ nullptr,
 };
 
 struct llama_sampler * llama_sampler_init_temp(float temp) {
@@ -2472,6 +2480,7 @@ static struct llama_sampler_i llama_sampler_temp_ext_i = {
     /* .backend_set_input = */ nullptr,
     /* .backend_reset     = */ nullptr,
     /* .copy_state        = */ llama_sampler_backend_copy_state<llama_sampler_temp_ext>,
+    /* .accept_gen         = */ nullptr,
 };
 
 struct llama_sampler * llama_sampler_init_temp_ext(float temp, float delta, float exponent) {
@@ -2708,6 +2717,7 @@ static struct llama_sampler_i llama_sampler_xtc_i = {
     /* .backend_set_input = */ llama_sampler_xtc_backend_set_input,
     /* .backend_reset     = */ llama_sampler_xtc_backend_reset,
     /* .copy_state        = */ llama_sampler_backend_copy_state<llama_sampler_xtc>,
+    /* .accept_gen         = */ nullptr,
 };
 
 struct llama_sampler * llama_sampler_init_xtc(float p, float t, size_t min_keep, uint32_t seed) {
@@ -2824,6 +2834,7 @@ static struct llama_sampler_i llama_sampler_mirostat_i = {
     /* .backend_set_input = */ nullptr,
     /* .backend_reset     = */ nullptr,
     /* .copy_state        = */ nullptr,
+    /* .accept_gen         = */ nullptr,
 };
 
 struct llama_sampler * llama_sampler_init_mirostat(int32_t n_vocab, uint32_t seed, float tau, float eta, int32_t m) {
@@ -2930,6 +2941,7 @@ static struct llama_sampler_i llama_sampler_mirostat_v2_i = {
     /* .backend_set_input = */ nullptr,
     /* .backend_reset     = */ nullptr,
     /* .copy_state        = */ nullptr,
+    /* .accept_gen         = */ nullptr,
 };
 
 struct llama_sampler * llama_sampler_init_mirostat_v2(uint32_t seed, float tau, float eta) {
@@ -3327,6 +3339,11 @@ static struct llama_sampler * llama_sampler_init_grammar_impl(
             /* .grammar_str  = */ grammar_str,
             /* .grammar_root = */ grammar_root,
             /* .grammar      = */ grammar,
+            /* .rows            = */ {},
+            /* .state_mask_cache = */ {},
+            /* .row_masks       = */ {},
+            /* .row_masks_set   = */ false,
+            /* .mask_scratch    = */ {},
         };
         if (!ctx->grammar) {
             delete ctx;
@@ -3338,6 +3355,11 @@ static struct llama_sampler * llama_sampler_init_grammar_impl(
             /* .grammar_str  = */ {},
             /* .grammar_root = */ {},
             /* .grammar      = */ nullptr,
+            /* .rows            = */ {},
+            /* .state_mask_cache = */ {},
+            /* .row_masks       = */ {},
+            /* .row_masks_set   = */ false,
+            /* .mask_scratch    = */ {},
         };
     }
 
@@ -3712,6 +3734,7 @@ static struct llama_sampler_i llama_sampler_penalties_i = {
     /* .backend_set_input = */ llama_sampler_penalties_backend_set_input,
     /* .backend_reset     = */ llama_sampler_penalties_backend_reset,
     /* .copy_state        = */ llama_sampler_backend_copy_state<llama_sampler_penalties>,
+    /* .accept_gen         = */ nullptr,
 };
 
 struct llama_sampler * llama_sampler_init_penalties(
@@ -3888,6 +3911,7 @@ static struct llama_sampler_i llama_sampler_top_n_sigma_i = {
     /* .backend_set_input = */ nullptr,
     /* .backend_reset     = */ nullptr,
     /* .copy_state        = */ llama_sampler_backend_copy_state<llama_sampler_top_n_sigma>,
+    /* .accept_gen         = */ nullptr,
 };
 
 struct llama_sampler * llama_sampler_init_top_n_sigma(float n) {
@@ -4234,6 +4258,7 @@ static struct llama_sampler_i llama_sampler_dry_i = {
     /* .backend_set_input = */ nullptr,
     /* .backend_reset     = */ nullptr,
     /* .copy_state        = */ nullptr,
+    /* .accept_gen         = */ nullptr,
 };
 
 struct llama_sampler * llama_sampler_init_dry(const struct llama_vocab * vocab, float dry_multiplier, float dry_base, int32_t dry_allowed_length, int32_t dry_penalty_last_n, const char** seq_breakers, size_t num_breakers) {
@@ -4470,6 +4495,7 @@ static struct llama_sampler_i llama_sampler_adaptive_p_i = {
     /* .backend_set_input = */ nullptr,
     /* .backend_reset     = */ nullptr,
     /* .copy_state        = */ nullptr,
+    /* .accept_gen         = */ nullptr,
 };
 
 struct llama_sampler * llama_sampler_init_adaptive_p(
@@ -4653,6 +4679,7 @@ static struct llama_sampler_i llama_sampler_logit_bias_i = {
     /* .backend_set_input = */ llama_sampler_logit_bias_backend_set_input,
     /* .backend_reset     = */ llama_sampler_logit_bias_backend_reset,
     /* .copy_state        = */ llama_sampler_backend_copy_state<llama_sampler_logit_bias>,
+    /* .accept_gen         = */ nullptr,
 };
 
 struct llama_sampler * llama_sampler_init_logit_bias(
@@ -4898,6 +4925,7 @@ static struct llama_sampler_i llama_sampler_infill_i = {
     /* .backend_set_input = */ nullptr,
     /* .backend_reset     = */ nullptr,
     /* .copy_state        = */ nullptr,
+    /* .accept_gen         = */ nullptr,
 };
 
 struct llama_sampler * llama_sampler_init_infill(const struct llama_vocab * vocab) {

@@ -387,7 +387,10 @@ endif()
 llama_build_and_test(test-tiled-mulmat.cpp  LABEL "main behavior backend"  LINK ggml)
 llama_build_and_test(test-model-load-cancel.cpp LABEL "model behavior")
 llama_build_and_test(test-autorelease.cpp       LABEL "model behavior")
-llama_build_and_test(test-backend-sampler.cpp   LABEL "model behavior backend")
+if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
+    # uses internal functions (src/llama-grammar.h) not exported with LLAMA_API in shared builds
+    llama_build_and_test(test-backend-sampler.cpp   LABEL "model behavior backend")
+endif()
 
 if (APPLE)
     llama_build(test-rset-release.cpp)
