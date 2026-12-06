@@ -935,7 +935,7 @@ static sycl_worker * sycl_worker_get(int device, bool create) {
     return g_sycl_workers[device];
 }
 // for code that touches a device's memory directly: let that device's queued jobs finish first
-static void sycl_worker_drain(int device, const char * why = "direct device access") {
+static void sycl_worker_drain(int device) {
     sycl_worker * w = sycl_worker_get(device, false);
     if (w != nullptr && !w->on_thread()) {
         w->wait_seq(w->seq());
@@ -944,7 +944,7 @@ static void sycl_worker_drain(int device, const char * why = "direct device acce
 // before device memory is freed: the jobs must be done AND the kernels they submitted must have finished (a drained
 // job has only submitted its work; zeMemFree / sycl::free are not stream-ordered). Without the queue wait,
 // a compute buffer re-allocated on a graph-shape change was freed under running kernels (GPU page fault, hang).
-static void sycl_worker_drain_for_free(int device, size_t bytes) {
+static void sycl_worker_drain_for_free(int device) {
     if (g_sycl_direct && sycl_worker_enabled() && device >= 0 && device < GGML_SYCL_WORKER_MAX_DEV) {
         // gen-overlap r2: a direct thread frees memory its own kernels may still use: wait for the device's queues
         // (the jobs queued on the worker do not use this context's buffers)
@@ -1111,7 +1111,7 @@ static bool ggml_backend_buffer_is_sycl(ggml_backend_buffer_t buffer) {
 
 static void
 ggml_backend_sycl_buffer_free_buffer(ggml_backend_buffer_t buffer) try {
-    sycl_worker_drain_for_free(((ggml_backend_sycl_buffer_context *) buffer->context)->device, buffer->size);  // GGML_SYCL_WORKER: jobs and their kernels hold pointers into the buffer
+    sycl_worker_drain_for_free(((ggml_backend_sycl_buffer_context *) buffer->context)->device);  // GGML_SYCL_WORKER: jobs and their kernels hold pointers into the buffer
     ggml_backend_sycl_buffer_context * ctx = ( ggml_backend_sycl_buffer_context *)buffer->context;
     ggml_sycl_set_device(ctx->device);
 
@@ -7929,7 +7929,7 @@ static const char * ggml_backend_sycl_get_name(ggml_backend_t backend) {
 static void ggml_backend_sycl_free(ggml_backend_t backend) {
     ggml_backend_sycl_context * sycl_ctx = (ggml_backend_sycl_context *)backend->context;
 
-    sycl_worker_drain(sycl_ctx->device, "backend free");  // GGML_SYCL_WORKER: no job may outlive the backend
+    sycl_worker_drain(sycl_ctx->device);  // GGML_SYCL_WORKER: no job may outlive the backend
     sycl_own_erase(sycl_ctx);                              // GGML_SYCL_SYNC_OWN
     delete sycl_ctx;
     delete backend;
@@ -8041,7 +8041,7 @@ static void ggml_backend_sycl_synchronize(ggml_backend_t backend) try {
     if (sycl_sync_own_level() > 0 && sycl_own_synchronize(sycl_ctx)) {
         return;  // GGML_SYCL_SYNC_OWN: this backend's own jobs and kernels are done
     }
-    sycl_worker_drain(sycl_ctx->device, "backend synchronize");  // GGML_SYCL_WORKER: the queued jobs first
+    sycl_worker_drain(sycl_ctx->device);  // GGML_SYCL_WORKER: the queued jobs first
     SYCL_CHECK(CHECK_TRY_ERROR((stream)->wait()));
 
     GGML_UNUSED(backend);
