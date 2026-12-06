@@ -1670,16 +1670,6 @@ static int ggml_sycl_q4k_v3() {
     return v;
 }
 
-// columns per kernel pass (1..16); wider batches are cut into balanced passes
-static int ggml_sycl_q4k_v3_w() {
-    static const int v = [] {
-        const char * e = getenv("GGML_SYCL_Q4K_V3_W");
-        const int    w = e ? atoi(e) : 16;
-        return w < 1 ? 1 : (w > 16 ? 16 : w);
-    }();
-    return v;
-}
-
 static int ggml_sycl_q6k_v3();
 
 int ggml_sycl_mmvq_max_cols(enum ggml_type type) {
@@ -1818,11 +1808,7 @@ static void launch_mul_mat_vec_q4_k_v3(const void * vx, const void * vy, float *
     float * dst2 = stride_col_dst == nrows ? ggml_sycl_tp_mirror_take(dst, (size_t) ncols_dst * nrows * sizeof(float)) : nullptr;
     // GGML_SYCL_Q4K_V3_PARTS: sub-groups per 16 rows, each on 1/P of the weight columns (1, 2, 4, 8 or 16; default 8,
     // the best or near it on every 27B shape; 1 = no split, 3-7x slower on matrices with few rows)
-    static const int parts_max = [] {
-        const char * e = getenv("GGML_SYCL_Q4K_V3_PARTS");
-        const int    v = e ? atoi(e) : 8;
-        return v < 1 ? 1 : (v > 16 ? 16 : v);
-    }();
+    constexpr int parts_max = 8;
     const int blocks_per_row = ncols / QK_K;
     const int nsg            = ceil_div(nrows, (int) WARP_SIZE);
     int       nparts         = 1;
@@ -1855,7 +1841,7 @@ static void launch_mul_mat_vec_q4_k_v3(const void * vx, const void * vy, float *
 static void dispatch_mul_mat_vec_q4_k_v3(const void * vx, const void * vy, float * dst, const int ncols,
                                          const int nrows, const int ncols_dst, const int stride_col_y_bytes,
                                          const int stride_col_dst, dpct::queue_ptr stream) {
-    const int w   = ggml_sycl_q4k_v3_w();
+    constexpr int w = 16;
     const int nch = (ncols_dst + w - 1) / w;
     int       c   = 0;
     for (int i = 0; i < nch; ++i) {
