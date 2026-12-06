@@ -2084,8 +2084,9 @@ void GgmlOvDecoder::add_extra_inputs() {
     // search that is often a free run inside the cache rather than its end, so the start of each such write (CPY
     // op_case 5) is a runtime input. It is named by the node index: the tensor names of the first graph after the
     // cache is (re)allocated differ from the later ones (the views are named before ggml names the cache leaf).
-    for (int i = 0; i < m_cgraph->n_nodes; i++) {
-        const ggml_tensor * node = m_cgraph->nodes[i];
+    // The naive decoder calls this before the node list is built; its graphs have no such write.
+    for (size_t i = 0; i < m_node_info_list.size(); i++) {
+        const ggml_tensor * node = m_node_info_list[i].node;
         if (node->op == GGML_OP_CPY && m_node_info_list[i].node_op_case == 5) {
             const ggml_tensor * dst = node->src[1];
             create_1d_input("kv_write_start_n" + std::to_string(i), static_cast<int64_t>(dst->view_offs / dst->nb[0]),
