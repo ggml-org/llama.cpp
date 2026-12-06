@@ -5191,6 +5191,10 @@ vk_device ggml_vk_get_device(size_t idx) {
         device->integer_dot_mixed = shader_integer_dot_product_props.integerDotProduct4x8BitPackedMixedSignednessAccelerated;
         device->integer_dot_unsigned = shader_integer_dot_product_props.integerDotProduct4x8BitPackedUnsignedAccelerated;
         device->integer_dot_product = device->integer_dot_product && (device->integer_dot_signed || device->integer_dot_mixed);
+        // Turnip on Adreno 6xx gives wrong results for the mixed-signedness integer dot product (q8_1 matmul paths)
+        if (device->driver_id == vk::DriverId::eMesaTurnip && (device->properties.deviceID >> 24) == 6) {
+            device->integer_dot_product = false;
+        }
 
         device->min_imported_host_pointer_alignment = external_memory_host_props.minImportedHostPointerAlignment;
 
