@@ -63,11 +63,8 @@ set_target_properties(llama PROPERTIES
 set_source_files_properties(${LLAMA_CORE_SOURCES} ../include/llama.h unicode.h
     PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
 
-# llama-sampler.cpp: align loop heads to 64 bytes. The top-k scan (std::partial_sort heap-select loop in
-# llama_token_data_array_partial_sort_inplace, one pass over the whole vocabulary per sampled row) is ~25 bytes; where
-# it lands across a 64-byte line its speed depends on unrelated code earlier in the library: an unrelated +96-byte
-# shift (stagger-temp) made it ~1.8x slower on the 3 x Arc Pro B70 system (Zen 5) and the sampled-verify edit test -1.2 %.
-# Same instructions, only NOP padding: results are unchanged.
+# llama-sampler.cpp: align loop heads to 64 bytes; the top-k scan's speed otherwise depends on where unrelated code
+# earlier in the library shifts it across a cache line. Only NOP padding, results unchanged.
 include(CheckCXXCompilerFlag)
 check_cxx_compiler_flag("-falign-loops=64" LLAMA_HAS_FALIGN_LOOPS_64)
 if (LLAMA_HAS_FALIGN_LOOPS_64)
