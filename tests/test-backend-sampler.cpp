@@ -311,6 +311,7 @@ static llama_sampler_i test_single_output_backend_sampler_i = {
     /* .backend_set_input = */ nullptr,
     /* .backend_reset     = */ nullptr,
     /* .copy_state        = */ nullptr,
+    /* .accept_gen         = */ nullptr,
 };
 
 static llama_sampler * test_single_output_backend_sampler_init(
