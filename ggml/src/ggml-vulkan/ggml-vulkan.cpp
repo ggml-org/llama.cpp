@@ -1340,26 +1340,12 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, 
     }
 
     // Intel, head size >= 512 (MLA): the default tuning spills registers; one row per workgroup, no row split and 16-key
-    // blocks is 5-27x faster on the A770 (27 Oct 2026). GGML_VK_FA_INTEL512=0 = old tuning.
-    static const bool intel512 = [] { const char * e = getenv("GGML_VK_FA_INTEL512"); return !e || atoi(e) != 0; }();
-    if (device->vendor_id == VK_VENDOR_ID_INTEL && intel512 && (hsk >= 512 || hsv >= 512)) {
+    // blocks is 5-27x faster on the A770 (27 Oct 2026).
+    if (device->vendor_id == VK_VENDOR_ID_INTEL && (hsk >= 512 || hsv >= 512)) {
         result.disable_subgroups = true;
         result.block_rows = 1;
         result.row_split = 1;
         result.block_cols = 16;
-    }
-
-    // experiment switches (27 Oct 2026): override the scalar tuning (only when set; any vendor)
-    {
-        auto env_u = [](const char * n, uint32_t & v) { const char * e = getenv(n); if (e && *e) { v = (uint32_t) atoi(e); } };
-        uint32_t sg = result.disable_subgroups ? 0 : 1;
-        env_u("GGML_VK_FA_SG", sg);
-        result.disable_subgroups = sg == 0;
-        env_u("GGML_VK_FA_SGSIZE", result.subgroup_size);
-        env_u("GGML_VK_FA_BR", result.block_rows);
-        env_u("GGML_VK_FA_BC", result.block_cols);
-        env_u("GGML_VK_FA_RS", result.row_split);
-        env_u("GGML_VK_FA_WG", result.workgroup_size);
     }
 
     // On AMD RDNA, for small head sizes and big batch size the shader uses few registers, so too many subgroups get scheduled
@@ -1522,9 +1508,7 @@ vk_fa_tuning_params get_fa_tuning_params(const vk_device& device, uint32_t hsk, 
 
     // AMD, head size >= 512 (MLA): the scalar path beats coopmat1 in every GLM-5.3 case on RDNA3.5 (Strix Halo): decode
     // 14-35%, sparse decode at depth 14-30%, sparse prompt batches 33-38%, dense prompts ~30% (27 Oct 2026).
-    // GGML_VK_FA_AMD_SCALAR512=0 = old choice.
-    static const bool amd_scalar512 = [] { const char * e = getenv("GGML_VK_FA_AMD_SCALAR512"); return !e || atoi(e) != 0; }();
-    if (amd_scalar512 && path == FA_COOPMAT1 && device->vendor_id == VK_VENDOR_ID_AMD && (hsk >= 512 || hsv >= 512)) {
+    if (path == FA_COOPMAT1 && device->vendor_id == VK_VENDOR_ID_AMD && (hsk >= 512 || hsv >= 512)) {
         path = FA_SCALAR;
     }
 
