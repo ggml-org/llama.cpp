@@ -1441,6 +1441,7 @@ struct llm_tokenizer_rwkv_session {
     void tokenize(const std::string & text, std::vector<llama_token> & output) {
         uint32_t position = 0;
         while (position < text.size()) {
+            const uint32_t start = position;
             const struct naive_trie * node = tokenizer.token_matcher.traverse(text[position]);
             if (node == NULL) {
                 // no matching token found, add unknown token
@@ -1464,8 +1465,13 @@ struct llm_tokenizer_rwkv_session {
             }
 
             // add the longest matching token
-            output.push_back(token_id);
-            position = token_length;
+            if (token_length == 0) {
+                output.push_back(vocab.token_unk());
+                position = start + 1;
+            } else {
+                output.push_back(token_id);
+                position = token_length;
+            }
         }
     }
 
@@ -2941,7 +2947,10 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
         linefeed_id = special_pad_id;
     } else if (type == LLAMA_VOCAB_TYPE_RWKV) {
         const std::vector<int> ids = tokenize("\n", false);
-        GGML_ASSERT(!ids.empty() && "model vocab missing newline token");
+        if (ids.size() != 1 || ids[0] < 0 || static_cast<size_t>(ids[0]) >= id_to_token.size() ||
+            llama_unescape_rwkv_token(id_to_token[ids[0]].text) != std::vector<uint8_t>{'\n'}) {
+            throw std::runtime_error("RWKV vocabulary is missing a newline token");
+        }
         linefeed_id = ids[0];
     } else {
         const std::vector<int> ids = tokenize("\n", false);

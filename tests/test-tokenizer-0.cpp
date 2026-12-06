@@ -1,6 +1,7 @@
 #include "llama.h"
 #include "common.h"
 #include "console.h"
+#include "gguf.h"
 
 #include <cstdio>
 #include <string>
@@ -57,6 +58,51 @@
 //}
 
 using llama_tests = std::map<std::string, std::vector<llama_token>>;
+
+static llama_model * make_rwkv_test_model(const char ** tokens, size_t n_tokens) {
+    gguf_context * metadata = gguf_init_empty();
+    gguf_set_val_str(metadata, "general.architecture", "llama");
+    gguf_set_val_u32(metadata, "llama.context_length", 64);
+    gguf_set_val_u32(metadata, "llama.embedding_length", 64);
+    gguf_set_val_u32(metadata, "llama.feed_forward_length", 64);
+    gguf_set_val_u32(metadata, "llama.block_count", 1);
+    gguf_set_val_u32(metadata, "llama.attention.head_count", 1);
+    gguf_set_val_f32(metadata, "llama.attention.layer_norm_rms_epsilon", 1e-5f);
+    gguf_set_val_str(metadata, "tokenizer.ggml.model", "rwkv");
+    gguf_set_arr_str(metadata, "tokenizer.ggml.tokens", tokens, n_tokens);
+    gguf_set_val_u32(metadata, "tokenizer.ggml.unknown_token_id", 0);
+
+    llama_model_params params = llama_model_default_params();
+    params.vocab_only = true;
+    llama_model * model = llama_model_init_from_user(metadata, nullptr, nullptr, params);
+    gguf_free(metadata);
+    return model;
+}
+
+static int test_rwkv_prefix_fallback() {
+    const char * tokens_valid[] = {"<unk>", "\\n", "\\nA", "A"};
+    llama_model * model = make_rwkv_test_model(tokens_valid, 4);
+    if (model == nullptr) {
+        fprintf(stderr, "valid RWKV vocabulary did not load\n");
+        return 1;
+    }
+    llama_token token;
+    const int n_tokens = llama_tokenize(llama_model_get_vocab(model), "\nA", 2, &token, 1, false, false);
+    llama_model_free(model);
+    if (n_tokens != 1 || token != 2) {
+        fprintf(stderr, "valid RWKV vocabulary did not use the longest token\n");
+        return 1;
+    }
+
+    const char * tokens_prefix[] = {"<unk>", "\\nA", "A"};
+    model = make_rwkv_test_model(tokens_prefix, 3);
+    if (model != nullptr) {
+        llama_model_free(model);
+        fprintf(stderr, "RWKV vocabulary without a newline token loaded\n");
+        return 1;
+    }
+    return 0;
+}
 
 static llama_tests read_tests(const std::string & fname_inp, const std::string & fname_out) {
     llama_tests tests;
@@ -124,6 +170,9 @@ static llama_tests read_tests(const std::string & fname_inp, const std::string &
 }
 
 int main(int argc, char **argv) {
+    if (argc == 2 && std::string(argv[1]) == "--test-rwkv-prefix-fallback") {
+        return test_rwkv_prefix_fallback();
+    }
     if (argc < 2) {
         fprintf(stderr, "Usage: %s vocab-file [text-file] [--check-decode]\n", argv[0]);
         return 1;
