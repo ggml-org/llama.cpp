@@ -366,7 +366,7 @@ public:
 
     const std::map<std::string, ggml_tensor *> & get_model_outputs() const { return m_model_outputs; }
 
-    virtual int get_ctx_size() const { return m_model_params.ctx; }
+    int get_ctx_size() const override { return m_model_params.ctx; }
 
     virtual int get_ctx_per_seq() const { return m_model_params.ctx_per_seq; }
 

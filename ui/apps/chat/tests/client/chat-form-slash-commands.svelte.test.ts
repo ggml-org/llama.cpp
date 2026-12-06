@@ -209,7 +209,26 @@ describe('commands anywhere in the message', () => {
 });
 
 describe('/cwd command in the chat input', () => {
-	it('writes the current directory on a /cwd command at the caret', async () => {
+	// typing `/cwd` and picking it opens the picker on the command, which is its search field
+	async function openTypedCwd(
+		screen: ReturnType<typeof render<typeof ChatFormPickersHarness>>,
+		text: string
+	) {
+		screen.component.typeAt(text);
+		await tick();
+
+		const pickers = screen.component.getPickers();
+		const cwd = pickers.availableCommands.find((c) => c.name === 'cwd');
+
+		if (!cwd) throw new Error('cwd command missing');
+
+		pickers.handleCommandSelect(cwd);
+		await tick();
+
+		return pickers;
+	}
+
+	it('opened from the chip, searches the current directory in its own field', async () => {
 		const screen = render(ChatFormPickersHarness, {
 			cwd: '/home/me/projects/app',
 			serverHome: '/home/me'
@@ -223,12 +242,10 @@ describe('/cwd command in the chat input', () => {
 
 		pickers.handleWorkingDirectoryOpen();
 		await tick();
-		await Promise.resolve();
 
-		expect(screen.component.getValue()).toBe('fix /cwd ~/projects/app the build');
-		expect(screen.component.getCaretOffset()).toBe('fix /cwd ~/projects/app'.length);
+		expect(screen.component.getValue()).toBe('fix the build');
 		expect(pickers.isWorkingDirectoryPickerOpen).toBe(true);
-		expect(pickers.isWorkingDirectoryInline).toBe(true);
+		expect(pickers.isWorkingDirectoryInline).toBe(false);
 		expect(pickers.workingDirectoryQuery).toBe('~/projects/app');
 	});
 
@@ -237,14 +254,7 @@ describe('/cwd command in the chat input', () => {
 
 		await tick();
 
-		screen.component.typeAt('fix the build|');
-
-		const pickers = screen.component.getPickers();
-
-		pickers.handleWorkingDirectoryOpen();
-		await tick();
-
-		expect(screen.component.getValue()).toBe('fix the build /cwd ');
+		const pickers = await openTypedCwd(screen, 'fix the build /cwd|');
 
 		screen.component.typeAt('fix the build /cwd docs|');
 		await tick();
@@ -265,13 +275,8 @@ describe('/cwd command in the chat input', () => {
 
 		await tick();
 
-		screen.component.typeAt('fix| the build');
+		const pickers = await openTypedCwd(screen, 'fix /cwd docs| the build');
 
-		const pickers = screen.component.getPickers();
-
-		pickers.handleWorkingDirectoryOpen();
-		await tick();
-		screen.component.typeAt('fix /cwd docs| the build');
 		pickers.handleWorkingDirectoryClose();
 		await tick();
 
@@ -280,20 +285,13 @@ describe('/cwd command in the chat input', () => {
 	});
 
 	it('closes when its command is deleted, whatever else the message says', async () => {
-		const screen = render(ChatFormPickersHarness, {
-			cwd: '/home/me/git',
-			serverHome: '/home/me'
-		});
+		const screen = render(ChatFormPickersHarness);
 
 		await tick();
 
-		const pickers = screen.component.getPickers();
+		const pickers = await openTypedCwd(screen, 'why does /cwd break /cwd ~/git|');
 
-		screen.component.typeAt('why does /cwd break|');
-		pickers.handleWorkingDirectoryOpen();
-		await tick();
-
-		expect(screen.component.getValue()).toBe('why does /cwd break /cwd ~/git');
+		expect(pickers.isWorkingDirectoryPickerOpen).toBe(true);
 
 		// deleting ` /cwd ~/git` shifts the text by as much as the other `/cwd` is away
 		screen.component.typeAt('why does /cwd break|');
@@ -328,13 +326,8 @@ describe('/cwd command in the chat input', () => {
 
 		await tick();
 
-		const pickers = screen.component.getPickers();
+		const pickers = await openTypedCwd(screen, 'fix the build /cwd docs|');
 
-		screen.component.typeAt('fix the build|');
-		pickers.handleWorkingDirectoryOpen();
-		await tick();
-
-		screen.component.typeAt('fix the build /cwd docs|');
 		expect(pickers.isCaretInCwdCommand()).toBe(true);
 
 		screen.component.typeAt('fix| the build /cwd docs');

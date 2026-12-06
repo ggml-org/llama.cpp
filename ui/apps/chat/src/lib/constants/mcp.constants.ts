@@ -81,3 +81,9 @@ export const MCP_TRANSPORT_ICONS: Record<MCPTransportType, Component> = {
 	[MCPTransportType.STREAMABLE_HTTP]: Globe,
 	[MCPTransportType.WEBSOCKET]: Zap
 };
+
+/**
+ * The surface an MCP server's card sits on: a card of its own in Settings, and on a phone, where
+ * the cards sit straight in a sheet, the inset group surface every other sheet group has.
+ */
+export const MCP_SERVER_CARD_SURFACE_CLASS = 'max-md:inset-group-surface';

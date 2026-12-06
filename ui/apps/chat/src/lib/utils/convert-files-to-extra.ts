@@ -3,7 +3,6 @@ import { convertPDFToImage, convertPDFToText } from './pdf-processing';
 import { isSvgMimeType, svgBase64UrlToPngDataURL } from './svg-to-png';
 import { isLikelyTextFile, readFileAsText } from './text-files';
 import { isWebpMimeType, webpBase64UrlToPngDataURL } from './webp-to-png';
-import { SETTINGS_KEYS } from '#lib/constants/index.ts';
 import { AttachmentType, FileTypeCategory, SpecialFileType } from '#lib/enums/index.ts';
 import { modelsStore } from '#lib/stores/models/index.svelte.ts';
 import { settingsStore } from '#lib/stores/settings/index.svelte.ts';
@@ -128,27 +127,8 @@ export async function parseFilesToMessageExtras(
 				const hasVisionSupport = activeModelId
 					? modelsStore.props.modelSupportsVision(activeModelId)
 					: false;
-
-				// Force PDF-to-text for non-vision models
-				let shouldProcessAsImages = Boolean(currentConfig.pdfAsImage) && hasVisionSupport;
-
-				// If user had pdfAsImage enabled but model doesn't support vision, update setting and notify
-				if (currentConfig.pdfAsImage && !hasVisionSupport) {
-					console.log('Non-vision model detected: forcing PDF-to-text mode and updating settings');
-
-					// Update the setting in localStorage
-					settingsStore.updateConfig(SETTINGS_KEYS.PDF_AS_IMAGE, false);
-
-					// Show toast notification to user
-					toast.warning(
-						'PDF setting changed: Non-vision model detected, PDFs will be processed as text instead of images.',
-						{
-							duration: 5000
-						}
-					);
-
-					shouldProcessAsImages = false;
-				}
+				// a model without vision gets the text instead, and the setting stays as it is
+				const shouldProcessAsImages = Boolean(currentConfig.pdfAsImage) && hasVisionSupport;
 
 				if (shouldProcessAsImages) {
 					// Process PDF as images (only for vision models)

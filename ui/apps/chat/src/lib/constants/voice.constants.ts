@@ -23,6 +23,25 @@ export const VOICE_MODE_MESSAGE = {
 	voiceMessage: 'Send a voice message'
 } as const;
 
+/** The microphone's hover card while no model takes a recording but one could. */
+export const VOICE_SUGGESTION_TEXT = {
+	BODY: (model: string) => `${model} can transcribe what you say. Use it for dictation?`,
+	TITLE: 'Turn on voice input',
+	USE: 'Use for dictation'
+} as const;
+
+/**
+ * What switching the conversation to the model listed under it for dictation asks first: that
+ * model transcribes rather than chats, so the switch is more than another model pick.
+ */
+export const VOICE_DICTATION_SWITCH_TEXT = {
+	BODY: (model: string) =>
+		`${model} is listed for dictation. Switch to it as the main model and it will work as the conversation's voice model as well.`,
+	CANCEL: 'Keep the current model',
+	CONFIRM: 'Switch to it',
+	TITLE: 'Switch to this model?'
+} as const;
+
 /** The status of a server that has no such route for the model, e.g. a live-only model asked over HTTP. */
 export const VOICE_NOT_SUPPORTED_STATUS = 501;
 
@@ -115,13 +134,26 @@ export const VOICE_MODEL_ROLE_LABEL = {
  */
 export const VOICE_DICTATION_MODEL_LABEL = {
 	automatic: 'Transcribes dictation, picked automatically. Click to keep it',
-	chosen: 'Transcribes dictation. Click to pick automatically',
+	chosen: 'Transcribes dictation. Click to unlink it',
 	current: 'transcribes dictation',
-	/** The phone menu's keep on the model Automatic picked. */
+	/** A menu's keep on the model Automatic picked. */
 	keep: 'Keep for dictation',
-	/** The phone menu's way back from a chosen model to Automatic. */
-	pickAutomatically: 'Pick dictation model automatically',
+	/** A menu's way back from the model the conversation chose; the confirm says what it frees. */
+	unlink: 'Unlink from dictation',
 	use: 'Use for dictation'
+} as const;
+
+/**
+ * What unlinking the model chosen for dictation asks about first: the conversation needed a
+ * model that hears, so that model is loaded for the microphone alone and unlinking it puts the
+ * memory back.
+ */
+export const VOICE_DICTATION_UNLINK_TEXT = {
+	BODY: (model: string) =>
+		`${model} stops transcribing what you say, and it is unloaded as well: the conversation's own model cannot hear, so this model was loaded for the microphone alone.`,
+	CANCEL: 'Keep transcribing',
+	CONFIRM: 'Unlink and unload',
+	TITLE: 'Unlink the dictation model?'
 } as const;
 
 /** What each kind means, in the badge's tooltip. */

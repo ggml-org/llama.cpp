@@ -81,6 +81,9 @@ class UiStore {
 	/** Set when a flow outside the chat wants the composer focused once it can take it. */
 	composerFocusRequested = $state(false);
 
+	/** Conversation the archive dialog asks about, `null` while closed. */
+	conversationArchiveId = $state<string | null>(null);
+
 	/** Conversation the delete dialog asks about, `null` while closed. */
 	conversationDeleteId = $state<string | null>(null);
 
@@ -127,9 +130,16 @@ class UiStore {
 
 	#isSidebarExpanded = $state(this.loadSidebarExpanded());
 
-	/** Whether Discover is turned on; every Discover entry point hides without it. */
+	/**
+	 * Whether Discover is available: the Hugging Face Hub API finds the models on the Hub, and the
+	 * models manager is where they are downloaded and loaded. Every Discover entry point hides
+	 * without both.
+	 */
 	get isDiscoverEnabled(): boolean {
-		return Boolean(settingsStore.getConfig(SETTINGS_KEYS.ENABLE_DISCOVER_MODELS));
+		return (
+			Boolean(settingsStore.getConfig(SETTINGS_KEYS.USE_HUGGING_FACE_HUB)) &&
+			this.isModelsManagerShown
+		);
 	}
 
 	/** Whether the model details drawer is open. */
@@ -206,6 +216,11 @@ class UiStore {
 
 	isSidebarSectionOpen(id: string): boolean {
 		return !this.collapsedSidebarSections.has(id);
+	}
+
+	/** Ask to file a conversation away, from any of its menus. */
+	openConversationArchive(conversationId: string): void {
+		this.conversationArchiveId = conversationId;
 	}
 
 	/** Ask to delete a conversation, from any of its menus. */

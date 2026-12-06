@@ -10,7 +10,7 @@
  */
 
 import type { ListChangedHandlers } from '@modelcontextprotocol/sdk/types.js';
-import { SETTINGS_KEYS } from '#lib/constants/index.ts';
+import { AGENTIC_ENABLED, SETTINGS_KEYS } from '#lib/constants/index.ts';
 import {
 	CACHE,
 	DEFAULT_MCP_CONFIG,
@@ -19,7 +19,6 @@ import {
 } from '#lib/constants/index.ts';
 import { ColorMode, HealthCheckStatus, MCPConnectionPhase, MCPRefType } from '#lib/enums/index.ts';
 import { MCPService } from '#lib/services/mcp.service.ts';
-import { agenticMode } from '#lib/stores/agentic-mode.svelte.ts';
 import { serverStore } from '#lib/stores/llama-server.svelte.ts';
 // direct imports between stores, not via the barrel, to avoid circular deps
 import { MCPHealthCheckManager, type McpHealthHost } from '#lib/stores/mcp/health.svelte.ts';
@@ -742,8 +741,8 @@ class MCPStore implements McpHealthHost {
 	}
 
 	getServers(): MCPServerSettingsEntry[] {
-		// a plain chat keeps the saved servers and connects to none
-		if (!agenticMode.enabled) return [];
+		// a chat-only build keeps the saved servers and connects to none
+		if (!AGENTIC_ENABLED) return [];
 
 		const raw = settingsStore.config.mcpServers;
 

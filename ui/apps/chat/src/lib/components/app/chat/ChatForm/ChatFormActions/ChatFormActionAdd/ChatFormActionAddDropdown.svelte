@@ -4,7 +4,10 @@
 	import * as Tooltip from '@ggml-org/llama-ui/ui/tooltip';
 	import { cn } from '@ggml-org/llama-ui/utils';
 	import { File, Folder, MessageSquare, Plus } from '@lucide/svelte';
-	import { ChatFormActionAddToolsSubmenu } from '#lib/components/app/index.ts';
+	import {
+		ChatFormActionAddMcpServersSubmenu,
+		ChatFormActionAddToolsSubmenu
+	} from '#lib/components/app/index.ts';
 	import {
 		ATTACHMENT_FILE_ITEMS,
 		ATTACHMENT_MENU_TEXT,
@@ -16,7 +19,7 @@
 	import { getChatFormActionsContext } from '#lib/contexts/index.ts';
 	import { AttachmentAction, AttachmentItemEnabledWhen, ModelModality } from '#lib/enums/index.ts';
 	import { useAttachmentMenu } from '#lib/hooks/use-attachment-menu.svelte.ts';
-	import { agenticMode } from '#lib/stores/agentic-mode.svelte.ts';
+	import { mcpStore, toolsStore } from '#lib/stores/index.ts';
 	import type { Component } from 'svelte';
 
 	interface Props {
@@ -85,7 +88,9 @@
 						)}
 						disabled={chatFormActions.disabled}
 					>
-						<span class="sr-only">{attachmentTooltipText(agenticMode.enabled)}</span>
+						<span class="sr-only"
+							>{attachmentTooltipText(toolsStore.isAvailable, mcpStore.isFeatureEnabled)}</span
+						>
 
 						<Plus class={ICON_CLASS_DEFAULT} />
 					</DropdownMenu.Trigger>
@@ -93,7 +98,7 @@
 			</Tooltip.Trigger>
 
 			<Tooltip.Content>
-				<p>{attachmentTooltipText(agenticMode.enabled)}</p>
+				<p>{attachmentTooltipText(toolsStore.isAvailable, mcpStore.isFeatureEnabled)}</p>
 			</Tooltip.Content>
 		</Tooltip.Root>
 
@@ -161,8 +166,20 @@
 				</DropdownMenu.Item>
 			{/if}
 
-			{#if agenticMode.enabled}
-				<ChatFormActionAddToolsSubmenu />
+			<!-- every chat has the browser's tools, a plain one too -->
+			{#if toolsStore.isAvailable}
+				<ChatFormActionAddToolsSubmenu
+					onTools={() => {
+						// the panel takes the focus, not the menu's trigger
+						suppressCloseAutoFocus = true;
+						chatFormActions.onToolsClick?.();
+					}}
+				/>
+			{/if}
+
+			<!-- the MCP servers while Enable MCP is on, with or without llama-server's agentic features -->
+			{#if toolsStore.isAvailable && mcpStore.isFeatureEnabled}
+				<ChatFormActionAddMcpServersSubmenu />
 			{/if}
 		</DropdownMenu.Content>
 	</DropdownMenu.Root>

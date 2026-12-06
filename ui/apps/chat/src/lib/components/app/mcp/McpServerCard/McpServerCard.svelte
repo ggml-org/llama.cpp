@@ -10,7 +10,7 @@
 		McpServerCardToolsList,
 		McpServerInfo
 	} from '#lib/components/app/mcp/index.ts';
-	import { ICON_CLASS_DEFAULT } from '#lib/constants/index.ts';
+	import { ICON_CLASS_DEFAULT, MCP_SERVER_CARD_SURFACE_CLASS } from '#lib/constants/index.ts';
 	import { HealthCheckStatus } from '#lib/enums/index.ts';
 	import { mcpStore } from '#lib/stores/index.ts';
 	import type { HealthCheckState, MCPServerSettingsEntry } from '#lib/types/index.ts';
@@ -108,7 +108,7 @@
 	}
 </script>
 
-<Card.Root class="!gap-3 bg-muted/30 p-4">
+<Card.Root class={['!gap-3 bg-muted/30 p-4', MCP_SERVER_CARD_SURFACE_CLASS]}>
 	{#if isEditing}
 		<McpServerCardEditForm
 			bind:this={editFormRef}

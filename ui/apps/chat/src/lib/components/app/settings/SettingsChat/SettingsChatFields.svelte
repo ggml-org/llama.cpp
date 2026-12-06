@@ -1,24 +1,24 @@
 <script lang="ts">
-	import { Button } from '@ggml-org/llama-ui/ui/button';
-	import { Checkbox } from '@ggml-org/llama-ui/ui/checkbox';
 	import { Input } from '@ggml-org/llama-ui/ui/input';
 	import { Label } from '@ggml-org/llama-ui/ui/label';
 	import * as RadioGroup from '@ggml-org/llama-ui/ui/radio-group';
 	import * as Select from '@ggml-org/llama-ui/ui/select';
+	import { Switch } from '@ggml-org/llama-ui/ui/switch';
 	import { Textarea } from '@ggml-org/llama-ui/ui/textarea';
 	import { FlaskConical, RotateCcw } from '@lucide/svelte';
-	import McpLogo from '#lib/components/app/mcp/McpLogo.svelte';
-	import { SettingsChatParameterSourceIndicator } from '#lib/components/app/settings/index.ts';
+	import {
+		SettingsChatParameterSourceIndicator,
+		SettingsInfoTooltip
+	} from '#lib/components/app/settings/index.ts';
 	import {
 		ICON_CLASS_DEFAULT,
 		ICON_CLASS_SM,
-		MANAGE_MCP_SERVERS_LABEL,
 		SETTING_CONFIG_INFO,
 		SETTINGS_KEYS
 	} from '#lib/constants/index.ts';
 	import { SettingsFieldType } from '#lib/enums/settings.enums.ts';
 	import { useSettingsFieldDefaults } from '#lib/hooks/use-settings-field-defaults.svelte.ts';
-	import { settingsStore, uiStore } from '#lib/stores/index.ts';
+	import { settingsStore } from '#lib/stores/index.ts';
 	import { normalizeFloatingPoint } from '#lib/utils/precision.ts';
 	import type { Component } from 'svelte';
 
@@ -50,6 +50,10 @@
 							<FlaskConical class="size-icon-sm text-muted-foreground" />
 						{/if}
 					</Label>
+
+					{#if field.details}
+						<SettingsInfoTooltip text={field.details} />
+					{/if}
 
 					{#if isCustomRealTime}
 						<SettingsChatParameterSourceIndicator />
@@ -123,17 +127,18 @@
 				{/if}
 
 				{#if field.key === SETTINGS_KEYS.SYSTEM_MESSAGE}
-					<div class="mt-3 flex items-center gap-2">
-						<Checkbox
+					<div class="mt-3 flex items-center justify-between gap-12">
+						<Label class="cursor-pointer text-body-sm font-normal" for="showSystemMessage">
+							Show in conversations
+						</Label>
+
+						<Switch
 							checked={Boolean(localConfig.showSystemMessage ?? true)}
 							id="showSystemMessage"
 							onCheckedChange={(checked) =>
 								onConfigChange(SETTINGS_KEYS.SHOW_SYSTEM_MESSAGE, Boolean(checked))}
+							size="md"
 						/>
-
-						<Label class="cursor-pointer text-body-sm font-normal" for="showSystemMessage">
-							Show system message in conversations
-						</Label>
 					</div>
 				{/if}
 			{:else if field.type === SettingsFieldType.SELECT}
@@ -152,6 +157,10 @@
 							<FlaskConical class="size-icon-sm text-muted-foreground" />
 						{/if}
 					</Label>
+
+					{#if field.details}
+						<SettingsInfoTooltip text={field.details} />
+					{/if}
 
 					{#if isCustomRealTime}
 						<SettingsChatParameterSourceIndicator />
@@ -267,19 +276,11 @@
 					</p>
 				{/if}
 			{:else if field.type === SettingsFieldType.CHECKBOX}
-				<div class="flex items-start space-x-3">
-					<Checkbox
-						checked={Boolean(localConfig[field.key])}
-						class="mt-1"
-						disabled={fieldDefaults.isLocked(field.key)}
-						id={field.key}
-						onCheckedChange={(checked) => onConfigChange(field.key, checked)}
-					/>
-
-					<div class="space-y-1">
+				<div class="flex items-center justify-between gap-12">
+					<div class="space-y-1.5">
 						<label
-							class="flex items-center gap-1.5 pt-1 pb-0.5 text-label leading-none {fieldDefaults.isLocked(
-								field.key
+							class="flex items-center gap-1.5 text-label leading-none {fieldDefaults.isLocked(
+								field
 							)
 								? 'cursor-default opacity-80'
 								: 'cursor-pointer'}"
@@ -292,25 +293,20 @@
 							{/if}
 						</label>
 
-						{#if field.help || SETTING_CONFIG_INFO[field.key]}
+						{#if fieldDefaults.helpOf(field)}
 							<p class="text-caption text-muted-foreground">
-								{field.help || SETTING_CONFIG_INFO[field.key]}
+								{fieldDefaults.helpOf(field)}
 							</p>
 						{/if}
-
-						{#if field.key === SETTINGS_KEYS.ENABLE_MCP && Boolean(localConfig[field.key])}
-							<Button
-								class="mt-2"
-								onclick={() => uiStore.openMcpServers()}
-								size="sm"
-								variant="outline"
-							>
-								<McpLogo class="size-icon-md" />
-
-								{MANAGE_MCP_SERVERS_LABEL}
-							</Button>
-						{/if}
 					</div>
+
+					<Switch
+						checked={Boolean(localConfig[field.key])}
+						disabled={fieldDefaults.isLocked(field)}
+						id={field.key}
+						onCheckedChange={(checked) => onConfigChange(field.key, checked)}
+						size="md"
+					/>
 				</div>
 			{/if}
 		</div>
