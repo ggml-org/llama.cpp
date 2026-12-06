@@ -1040,10 +1040,9 @@ struct llama_moe_cache::impl {
     // views used by copy_experts
     ggml_context_ptr ctx_views;
 
-    // the largest single allocation of the device after a bank of bank_max bytes failed, the max size of the backend may be below the limit of the driver
-    // (Vulkan reports 1 GiB, drivers allow 2 or 4 GiB): bank_max is halved until an allocation succeeds, then the sizes just under the next GiBs are tried until one fails
-    // returns 0 if an allocation within the max size of the backend fails, the device is out of memory
-    static size_t probe_alloc_limit(ggml_backend_buffer_type_t buft, size_t group_size_max) {
+    // the largest single allocation of the device that is less than limit_size
+    // (Vulkan reports 1 GiB, drivers allow 2 or 4 GiB): This tries to find out the real supported allocation size
+    static size_t probe_alloc_limit(ggml_backend_buffer_type_t buft, size_t limit_size) {
         auto probe = [&](size_t size) {
             ggml_backend_buffer_t buf = ggml_backend_buft_alloc_buffer(buft, size);
             if (buf == nullptr) {
@@ -1056,9 +1055,9 @@ struct llama_moe_cache::impl {
         const size_t max_size  = ggml_backend_buft_get_max_size(buft);
         const size_t alignment = ggml_backend_buft_get_alignment(buft);
         size_t ok = max_size;
-        // the sizes just under the following GiB boundaries are tried until an allocation fails or bank_max is reached
+        // the sizes just under the following GiB boundaries are tried until an allocation fails or limit_size is reached
         const size_t gib = (size_t) 1 << 30;
-        for (size_t next = (ok/gib + 1)*gib - alignment; next < group_size_max; next += gib) {
+        for (size_t next = (ok/gib + 1)*gib - alignment; next < limit_size; next += gib) {
             if (next <= ok) {
                 continue;
             }
@@ -1071,9 +1070,10 @@ struct llama_moe_cache::impl {
     }
 
     // splits the groups whose biggest bank does not fit in one allocation of the device into groups of
-    // contiguous layers with proportionally split slots, each with its own SLRU
+    // contiguous layers with proportionally split slots, each with its own LRU
     // cache_size is the MoE cache size in bytes, the probe does not try allocations beyond it
-    static void split_groups(std::vector<group> & groups, const std::vector<device> & devices, int32_t n_expert_used, int32_t n_zero, size_t cache_size) {
+    // with no_alloc the probe is skipped (no device memory is allocated), the max size reported by the buffer type is used
+    static void split_groups(std::vector<group> & groups, const std::vector<device> & devices, int32_t n_expert_used, int32_t n_zero, bool no_alloc, size_t cache_size) {
         std::vector<size_t> alloc_limit(devices.size(), SIZE_MAX);
         for (size_t ig = 0; ig < groups.size(); ++ig) {
             group & g = groups[ig];
@@ -1085,8 +1085,8 @@ struct llama_moe_cache::impl {
                 continue;
             }
             if (alloc_limit[g.id] == SIZE_MAX) {
-                alloc_limit[g.id] = probe_alloc_limit(devices[g.id].buft, cache_size);
-                LLAMA_LOG_INFO("%s: %s: Max Probe allocation size %.2f MiB\n", __func__,
+                alloc_limit[g.id] = no_alloc ? max_bank_bytes : probe_alloc_limit(devices[g.id].buft, cache_size);
+                LLAMA_LOG_INFO("%s: %s: max probe allocation size %.2f MiB\n", __func__,
                 ggml_type_name(g.ref.back()->type), alloc_limit[g.id]/1024.0/1024.0);
             }
             max_bank_bytes = alloc_limit[g.id];
@@ -1283,7 +1283,7 @@ struct llama_moe_cache::impl {
         }
 
         // banks bigger than a single allocation of the device can not be allocated (4 GiB on RADV)
-        split_groups(groups, devices, n_expert_used, n_zero, size);
+        split_groups(groups, devices, n_expert_used, n_zero, no_alloc, size);
 
         for (group & g : groups) {
             const int32_t n_expert  = g.ref[0]->ne[2];
