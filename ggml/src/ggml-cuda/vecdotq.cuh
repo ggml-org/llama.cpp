@@ -31,14 +31,17 @@ static __device__ __forceinline__ int get_int(const void * x, const int & i32) {
 template <int alignment, int n>
 static __device__ __forceinline__ void get_ints(const void * x, const int i32, int (&v)[n]) {
     static_assert(alignment == 1 || alignment == 2 || alignment == 4, "Invalid alignment");
-#if defined(GGML_USE_HIP)
-    memcpy(v, __builtin_assume_aligned((const char *) x + 4*i32, alignment), sizeof(v));
-#else
 #pragma unroll
     for (int i = 0; i < n; ++i) {
-        v[i] = get_int<alignment>(x, i32 + i);
-    }
+#if defined(GGML_USE_HIP)
+        if constexpr (alignment == 2) {
+            memcpy(&v[i], __builtin_assume_aligned((const char *) x + 4*(i32 + i), alignment), sizeof(int));
+        } else
 #endif
+        {
+            v[i] = get_int<alignment>(x, i32 + i);
+        }
+    }
 }
 
 // q4 contains 8 indices with 4 bit each.
