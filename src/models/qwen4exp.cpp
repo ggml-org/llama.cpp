@@ -905,7 +905,8 @@ void llama_model_qwen4exp::graph_mtp::build_mtp_chain(
         ggml_tensor * pos_j = ggml_view_1d(ctx0, pos_all, npe, j*npe*ggml_element_size(pos_all));
 
         // the MTP block on one token: graph_mtp's body with n_tokens = 1
-        ggml_tensor * h_norm = build_norm(ggml_reshape_3d(ctx0, h_prev, n_embd, hc, 1), layer.nextn.hnorm, nullptr, LLM_NORM_RMS, il);
+        ggml_tensor * h_norm = build_norm(h_prev, layer.nextn.hnorm, nullptr, LLM_NORM_RMS, il);
+        h_norm = ggml_reshape_3d(ctx0, h_norm, n_embd, hc, 1);
         ggml_tensor * e_norm = build_norm(e, layer.nextn.enorm, nullptr, LLM_NORM_RMS, il);
         e_norm = ggml_repeat_4d(ctx0, ggml_reshape_3d(ctx0, e_norm, n_embd, 1, 1), n_embd, hc, 1, 1);
 
