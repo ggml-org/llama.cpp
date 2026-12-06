@@ -266,10 +266,6 @@ public:
     // after the rebuild graph ran: the cell now holds the state after tape row n_keep - 1
     void    tape_commit(llama_seq_id seq_id, uint32_t cell, uint32_t n_keep, bool keep_armed);
 
-    // copy the recurrent rows (s, r, p of every layer) of the sequence's cell at rollback plane `plane` to dst;
-    // returns the number of bytes (dst == nullptr: only the size)
-    size_t  tape_read_state(llama_seq_id seq_id, uint32_t plane, uint8_t * dst, size_t n) const;
-
     size_t  tape_bytes_per_seq(std::map<ggml_backend_buffer_type_t, size_t> * per_buft = nullptr) const;
 
     const llama_hparams & get_hparams() const { return hparams; }

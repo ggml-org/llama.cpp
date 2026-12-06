@@ -686,14 +686,6 @@ public:
     llama_memory_recurrent * spec_tape_mr = nullptr;
     std::set<const void *> spec_tape_res; // graph results built with tape copies: never reused
 
-    // rebuild counters (llama_spec_tape_stats, B70-C43): rebuilds done, graph parts run, segments, rebuilds in more
-    // than one part, most segments of one rebuild
-    uint64_t spec_tape_n_rebuilds = 0;
-    uint64_t spec_tape_n_parts    = 0;
-    uint64_t spec_tape_n_segs     = 0;
-    uint64_t spec_tape_n_split    = 0;
-    uint64_t spec_tape_max_segs   = 0;
-
     llama_memory_recurrent * spec_tape_mem();
     int32_t spec_tape_rebuild(llama_seq_id seq_id, uint32_t n_keep, bool keep_armed);
     int32_t spec_tape_save(llama_seq_id seq_id);

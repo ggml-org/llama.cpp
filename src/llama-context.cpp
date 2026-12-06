@@ -6197,14 +6197,6 @@ int32_t llama_context::spec_tape_rebuild(llama_seq_id seq_id, uint32_t n_keep, b
         }
     }
 
-    spec_tape_n_rebuilds++;
-    spec_tape_n_parts += parts.size();
-    spec_tape_n_segs  += segs.size();
-    spec_tape_max_segs = std::max<uint64_t>(spec_tape_max_segs, segs.size());
-    if (parts.size() > 1) {
-        spec_tape_n_split++;
-    }
-
     mr->tape_commit(seq_id, cell, n_keep, keep_armed);
 
     return llama_memory_recurrent::TAPE_OK;
@@ -6317,28 +6309,6 @@ int32_t llama_spec_tape_rebuild(llama_context * ctx, llama_seq_id seq_id, int32_
         return llama_memory_recurrent::TAPE_E_INCOMPLETE;
     }
     return ctx->spec_tape_rebuild(seq_id, (uint32_t) n_keep, keep_armed);
-}
-
-size_t llama_spec_tape_read_state(llama_context * ctx, llama_seq_id seq_id, int32_t plane, uint8_t * dst, size_t size) {
-    llama_memory_recurrent * mr = ctx->spec_tape_mem();
-    if (mr == nullptr || plane < 0) {
-        return 0;
-    }
-    if (dst != nullptr) {
-        ctx->synchronize();
-    }
-    return mr->tape_read_state(seq_id, (uint32_t) plane, dst, size);
-}
-
-void llama_spec_tape_stats(const llama_context * ctx, int64_t * out5) {
-    if (out5 == nullptr) {
-        return;
-    }
-    out5[0] = (int64_t) ctx->spec_tape_n_rebuilds;
-    out5[1] = (int64_t) ctx->spec_tape_n_parts;
-    out5[2] = (int64_t) ctx->spec_tape_n_segs;
-    out5[3] = (int64_t) ctx->spec_tape_n_split;
-    out5[4] = (int64_t) ctx->spec_tape_max_segs;
 }
 
 size_t llama_spec_tape_bytes_per_seq(const llama_context * ctx) {

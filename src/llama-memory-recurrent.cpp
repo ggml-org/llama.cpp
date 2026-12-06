@@ -1981,35 +1981,6 @@ void llama_memory_recurrent::tape_commit(llama_seq_id seq_id, uint32_t cell, uin
     }
 }
 
-size_t llama_memory_recurrent::tape_read_state(llama_seq_id seq_id, uint32_t plane, uint8_t * dst, size_t dst_size) const {
-    if (seq_id < 0 || (uint32_t) seq_id >= size || plane > n_rs_seq) {
-        return 0;
-    }
-    const int32_t tail = cells[seq_id].tail;
-    if (tail < 0) {
-        return 0;
-    }
-    const size_t row = (size_t) plane*size + (size_t) tail;
-
-    size_t off = 0;
-    for (size_t il = 0; il < s_l.size(); ++il) {
-        for (ggml_tensor * t : { s_l[il], r_l[il], p_l[il] }) {
-            if (t == nullptr) {
-                continue;
-            }
-            const size_t nb = t->nb[1];
-            if (dst != nullptr) {
-                if (off + nb > dst_size) {
-                    return 0;
-                }
-                ggml_backend_tensor_get(t, dst + off, row*nb, nb);
-            }
-            off += nb;
-        }
-    }
-    return off;
-}
-
 //
 // device checkpoint for the speculative tape (opt-in, LLAMA_SRV_SPEC_TAPE_DEVCKPT)
 //
