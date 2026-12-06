@@ -3974,17 +3974,10 @@ bool ggml_sycl_mul_mat_vec_moe_gemv_tokens(enum ggml_type type, const void * vx,
                                            size_t row_stride, size_t y_row_stride, size_t dst_row_stride,
                                            int ids_tok_stride, size_t y_tok_stride, size_t dst_tok_stride,
                                            dpct::queue_ptr stream) {
-    static const int s_env = [] {
-        const char * e = getenv("GGML_SYCL_MOE_GEMV_S");
-        return e ? atoi(e) : 0;
-    }();
     const int nsb = ncols / 32;
-    int       S   = s_env;
-    if (S <= 0) {
-        S = 1;
-        while (S < 16 && (int64_t) nrows * n_used * S < 32768 && 2 * S <= nsb) {
-            S *= 2;
-        }
+    int       S   = 1;
+    while (S < 16 && (int64_t) nrows * n_used * S < 32768 && 2 * S <= nsb) {
+        S *= 2;
     }
 #define MOE_TOK_ARGS S, vx, vy, ids, n_used, ntok, dst, ncols, nrows, expert_stride, row_stride, y_row_stride, dst_row_stride, ids_tok_stride, y_tok_stride, dst_tok_stride, stream
     switch (type) {
@@ -4040,17 +4033,10 @@ bool ggml_sycl_mul_mat_vec_moe_gemv(enum ggml_type type, const void * vx, const 
                                     int n_used, float * dst, int ncols, int nrows, size_t expert_stride,
                                     size_t row_stride, size_t y_row_stride, size_t dst_row_stride,
                                     dpct::queue_ptr stream) {
-    static const int s_env = [] {
-        const char * e = getenv("GGML_SYCL_MOE_GEMV_S");
-        return e ? atoi(e) : 0;
-    }();
     const int nsb = ncols / 32;
-    int       S   = s_env;
-    if (S <= 0) {
-        S = 1;
-        while (S < 16 && (int64_t) nrows * n_used * S < 32768 && 2 * S <= nsb) {
-            S *= 2;
-        }
+    int       S   = 1;
+    while (S < 16 && (int64_t) nrows * n_used * S < 32768 && 2 * S <= nsb) {
+        S *= 2;
     }
     switch (type) {
         case GGML_TYPE_IQ3_S:  return launch_moe_gemv_s<moe_dec_iq3_s>(S, vx, vy, ids, n_used, dst, ncols, nrows, expert_stride, row_stride, y_row_stride, dst_row_stride, stream);
