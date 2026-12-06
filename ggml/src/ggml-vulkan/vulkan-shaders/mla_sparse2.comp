@@ -33,7 +33,6 @@ layout (constant_id = 3) const uint TN  = 8;
 layout (constant_id = 4) const uint TK  = 16;
 layout (constant_id = 5) const uint H   = 64;   // query heads on the latent KV head
 layout (constant_id = 6) const uint HQ  = 16;   // phase 1: heads per subgroup (multiple of TM)
-layout (constant_id = 7) const uint DBG = 0;    // timing only (wrong results): 1 no DPAS, 2 no K/V loads, 4 no Q/P loads, 8 no stores
 layout (constant_id = 8) const uint DSPL = 1;   // phase 21: subgroups sharing one task's depth (partials summed in shared memory)
 
 layout (push_constant) uniform parameter {
@@ -438,17 +437,17 @@ void main() {
         b[8]  = k2.x; b[9]  = k2.y; b[10] = k2.z; b[11] = k2.w;
         b[12] = k3.x; b[13] = k3.y; b[14] = k3.z; b[15] = k3.w;
         const uint kn = krow + min(ds + 1, ds0 + ndp - 1) * 4;
-        if (ix >= 0 && (DBG & 2) == 0) {
+        if (ix >= 0) {
             k0 = data_kv4[kn]; k1 = data_kv4[kn + 1]; k2 = data_kv4[kn + 2]; k3 = data_kv4[kn + 3];
         }
         [[unroll]] for (uint m = 0; m < HT; m++) {
             coopmat<float16_t, gl_ScopeSubgroup, 8, 16, gl_MatrixUseA> a;
             const uint qo = qbase + (m * nds + ds) * 8 * 4;
             [[unroll]] for (uint i = 0; i < 4; i++) {
-                const f16vec4 qv = (DBG & 4) == 0 ? data_qs4[qo + i] : f16vec4(float16_t(ds));
+                const f16vec4 qv = data_qs4[qo + i];
                 a[4 * i] = qv.x; a[4 * i + 1] = qv.y; a[4 * i + 2] = qv.z; a[4 * i + 3] = qv.w;
             }
-            if ((DBG & 1) == 0) acc[m] = coopMatMulAdd(a, b, acc[m]); else acc[m][0] += float(a[ds % 16]) + float(b[ds % 16]);
+            acc[m] = coopMatMulAdd(a, b, acc[m]);
         }
     }
     if (DSPL > 1) {
@@ -467,13 +466,11 @@ void main() {
                 for (uint d = 0; d < DSPL; d++) {
                     v += red[(((tl * DSPL + d) * HT + m) * 8 + e) * 8 + lane];
                 }
-                if ((DBG & 8) == 0)
                 data_sc[p.s_off + (t * H + (hq * HT + m) * 8 + e) * p.n_kv_pad + j] = ix >= 0 ? v + mval : NEG_INF;
             }
         }
         return;
     }
-    if ((DBG & 8) == 0)
     [[unroll]] for (uint m = 0; m < HT; m++) {
         [[unroll]] for (uint e = 0; e < 8; e++) {
             data_sc[p.s_off + (t * H + (hq * HT + m) * 8 + e) * p.n_kv_pad + j] = ix >= 0 ? acc[m][e] + mval : NEG_INF;
@@ -572,8 +569,8 @@ void main() {
         coopmat<float16_t, gl_ScopeSubgroup, 8, 16, gl_MatrixUseA> a[CT];
         [[unroll]] for (uint c = 0; c < CT; c++) {
             [[unroll]] for (uint i = 0; i < 2; i++) {
-                const f16vec4 x = ixa >= 0 && (DBG & 2) == 0 ? data_vv4[va + c * 2 + i] : f16vec4(float16_t(ixa));
-                const f16vec4 y = ixb >= 0 && (DBG & 2) == 0 ? data_vv4[vb + c * 2 + i] : f16vec4(float16_t(ixb));
+                const f16vec4 x = ixa >= 0 ? data_vv4[va + c * 2 + i] : f16vec4(float16_t(ixa));
+                const f16vec4 y = ixb >= 0 ? data_vv4[vb + c * 2 + i] : f16vec4(float16_t(ixb));
                 a[c][8 * i + 0] = x.x; a[c][8 * i + 1] = y.x;
                 a[c][8 * i + 2] = x.y; a[c][8 * i + 3] = y.y;
                 a[c][8 * i + 4] = x.z; a[c][8 * i + 5] = y.z;
@@ -584,16 +581,15 @@ void main() {
             coopmat<float16_t, gl_ScopeSubgroup, 16, 8, gl_MatrixUseB> b;
             const uint po = prow + (h * 8 * p.n_kv_pad + st * 16) / 4;
             [[unroll]] for (uint i = 0; i < 4; i++) {
-                const f16vec4 pv = (DBG & 4) == 0 ? data_p4[po + i] : f16vec4(float16_t(st));
+                const f16vec4 pv = data_p4[po + i];
                 b[4 * i] = pv.x; b[4 * i + 1] = pv.y; b[4 * i + 2] = pv.z; b[4 * i + 3] = pv.w;
             }
             [[unroll]] for (uint c = 0; c < CT; c++) {
-                if ((DBG & 1) == 0) acc[c][h] = coopMatMulAdd(a[c], b, acc[c][h]); else acc[c][h][0] += float(a[c][st % 16]) + float(b[st % 16]);
+                acc[c][h] = coopMatMulAdd(a[c], b, acc[c][h]);
             }
         }
     }
     // C = O^T tile: lane = head, element = column
-    if ((DBG & 8) == 0)
     [[unroll]] for (uint h = 0; h < HT; h++) {
         const uint head = (hg * HT + h) * 8 + lane;
         const uint ob = p.ks == 1 ? (tg * H + head) * p.hsv : p.o_off + ((ksi * p.N + t) * H + head) * p.hsv;
