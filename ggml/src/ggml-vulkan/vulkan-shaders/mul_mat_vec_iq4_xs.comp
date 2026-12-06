@@ -8,15 +8,9 @@ layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
 FLOAT_TYPE temp[NUM_COLS][NUM_ROWS];
 
-// REG_LUT: the IQ4 table from four packed constants (bytes -127 .. 113) instead of shared memory (faster on Intel)
-layout (constant_id = 3) const bool REG_LUT = false;
 // B_PRELOAD: read the activations of a sub-block once for all rows (<= 2 columns)
-layout (constant_id = 4) const bool B_PRELOAD = false;
+layout (constant_id = 3) const bool B_PRELOAD = false;
 FLOAT_TYPE kv4(const uint q) {
-    if (REG_LUT) {
-        const uint w = q < 8 ? (q < 4 ? 0xBFAD9881u : 0xF6EADDCFu) : (q < 12 ? 0x26190D01u : 0x71594535u);
-        return FLOAT_TYPE(bitfieldExtract(int(w), int((q & 3u) * 8u), 8));
-    }
     return FLOAT_TYPE(kvalues_iq4nl[q]);
 }
 
