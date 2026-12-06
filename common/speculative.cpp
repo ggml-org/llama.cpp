@@ -2007,8 +2007,6 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     uint64_t chain_ends_tie = 0;     // the chain fed another token than the host chose (equal logits)
     uint64_t chain_ends_emb = 0;     // the chosen token has no row in the device embedding table
     uint64_t chain_fail     = 0;     // set or decode failed: step-by-step instead
-    uint64_t chain_chk_tok  = 0;     // check: draft tokens compared
-    uint64_t chain_chk_diff = 0;     // check: positions that differ (incl. a length difference)
 
     // stagger-chain: per-sequence chain counters (common_speculative_mtp_chain_stats) and a refusal latch
     std::vector<common_speculative_chain_stats> chain_per_seq;
@@ -2046,10 +2044,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             return;
         }
         SPC_WRN("MTP draft chain (%s): %llu chained decodes, %llu steps, %llu draft tokens from them, ended early: %llu "
-                "tie, %llu no embedding row, %llu failed; check: %llu tokens compared, %llu differ\n", when,
+                "tie, %llu no embedding row, %llu failed\n", when,
                 (unsigned long long) chain_calls, (unsigned long long) chain_steps, (unsigned long long) chain_used,
-                (unsigned long long) chain_ends_tie, (unsigned long long) chain_ends_emb, (unsigned long long) chain_fail,
-                (unsigned long long) chain_chk_tok, (unsigned long long) chain_chk_diff);
+                (unsigned long long) chain_ends_tie, (unsigned long long) chain_ends_emb, (unsigned long long) chain_fail);
     }
 
     // LLAMA_MTP_DCHAIN=1 (arc/draft-chain, off by default; llama_mtp_dchain_*): the draft passes of all drafting
@@ -2927,9 +2924,6 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                         drafting[chain_seq] = false;
                         n_drafting--;
                     }
-                    if (chain_calls % 256 == 0) {
-                        chain_log("running");
-                    }
                 }
             }
         }
@@ -3070,9 +3064,6 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     i_last[s] = idx;
                 }
                 i = n_ok;
-                if (dchain_calls % 512 == 0) {
-                    dchain_log("running");
-                }
             }
         }
 
