@@ -133,7 +133,7 @@ These variables turn off graph transformations and output bindings.
 Notes:
 
 - `GGML_OPENVINO_DISABLE_SHAPE_FROM_MASK`: by default the model reads the two values from the KQ mask shape, so the GPU plugin can select its fused attention kernel.
-- `GGML_OPENVINO_DISABLE_ELTWISE_RANK_ALIGN`: the rank alignment runs on every GPU graph. It works around a GPU plugin defect: an element-wise op with operands of different rank gives wrong results when the plugin fuses it into RMS norm. gemma-4 (dense) in stateful execution gave wrong output on the GPU without it.
+- `GGML_OPENVINO_DISABLE_ELTWISE_RANK_ALIGN`: the rank alignment runs on every GPU graph. It works around a GPU plugin defect: an element-wise op with operands of different rank gives wrong results when the plugin fuses it into RMS norm.
 - `GGML_OPENVINO_DISABLE_FUSED_RECURRENCE`: for an unfused OpenVINO replay graph, keep the value `0` and use a GPU plugin without the replay fusion pass. See [GPU replay fusion](QWEN-MTP.md#gpu-replay-fusion).
 - `GGML_OPENVINO_DISABLE_REMOTE_OUTPUTS`: the direct binding applies when the shape and the type of the output match.
 
@@ -149,7 +149,7 @@ These variables turn off or tune NPU-specific optimizations.
 
 Notes:
 
-- `GGML_OPENVINO_GDN_Q_SCALE`: the pre-scaling keeps the GDN output above the FP16 flush-to-zero floor of the NPU. Values below `64` are raised to `64`.
+- `GGML_OPENVINO_GDN_Q_SCALE`: the pre-scaling keeps the GDN output above the FP16 flush-to-zero floor of the NPU. Positive values below `64` are raised to `64`.
 - `GGML_OPENVINO_NPU_FAST_MASK` does not change the result.
 - `GGML_OPENVINO_NPU_L0_HOST_TENSORS`: the plugin reads Level Zero host memory without an extra copy. If the Level Zero allocation fails, the backend uses plain RAM, or the `GGML_OPENVINO_COMPILE_MEM_SPILL` files when the spill is on.
 
@@ -204,8 +204,6 @@ Most of these options are off by default. They are not validated for general use
 | `GGML_OPENVINO_GDN_NATIVE_STATE` | NPU | Boolean | `0` | Keep the `GATED_DELTA_NET` state in the layout of the OpenVINO op instead of the GGML layout. |
 | `GGML_OPENVINO_NPU_DECODE_UNFOLD` | NPU | Boolean | `0` | Set `NPUW_UNFOLD_IREQS=YES` on the decode graph only. |
 | `GGML_OPENVINO_NPU_KV_ON_DEMAND` | NPU | Boolean | `0` | Keep the ggml KV buffer non-resident and bind per-layer storage that grows with the rows in use. |
-| `GGML_OPENVINO_NPU_REQUANT_POLICY` | NPU | Enum | `group-128` | Layout of requantized weights: `group-128` (`Q4_0_128`), `channel-wise` (`Q4_0_C`) or `int8` (`Q8_0_C`). Unset, Q8_0 weights stay 8-bit. See the notes. |
-
 Notes:
 
 - `GGML_OPENVINO_ENABLE_FALLBACK`: by default, the backend treats every graph as a complete model graph. Partial graphs do not use the compiled model cache.
@@ -220,8 +218,6 @@ Notes:
 - `GGML_OPENVINO_NPU_DECODE_UNFOLD` has no effect on graphs with a MoE block, which get `NPUW_UNFOLD_IREQS=NO`.
 - `GGML_OPENVINO_NPU_KV_ON_DEMAND`: with it, a large `-c` costs memory only for the context that is reached. `llama-perplexity` fails with it.
 - The KV layout of `GGML_OPENVINO_NPU_KV_ON_DEMAND`: [KV windows on the NPU](README.md#kv-windows-on-the-npu).
-- `GGML_OPENVINO_NPU_REQUANT_POLICY`: unset, Q8_0 weights stay 8-bit (`Q8_0_C`) and the other quantized weights use `group-128`. A set `group-128` or `channel-wise` requantizes Q8_0 weights to 4 bits too; `channel-wise` gives lower accuracy than `group-128`. `int8` keeps every quantized weight 8-bit. Weights with fewer than 16 rows stay f16. The trade-off: [NPU weight precision](COOKBOOK.md#npu-weight-precision).
-
 ## Deprecated: stateful execution
 
 The variable below applies only to stateful execution (`GGML_OPENVINO_STATEFUL_EXECUTION=1`), which is deprecated. See [Deprecated](../../../../docs/backend/OPENVINO.md#deprecated).

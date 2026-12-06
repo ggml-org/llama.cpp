@@ -17,6 +17,7 @@ Contents:
 - [Weight layouts](#weight-layouts)
 - [Compiled model cache](#compiled-model-cache)
 - [KV cache binding](#kv-cache-binding)
+- [Cacheless graphs on the NPU](#cacheless-graphs-on-the-npu)
 - [KV-only prefill](#kv-only-prefill)
 - [NPU host gather](#npu-host-gather)
 - [Multimodal](#multimodal)
@@ -64,7 +65,7 @@ infer() -> replay writeback (query_state) -> ggml tensors
 - `core.compile_model()` compiles the model. With a cache directory, the backend exports the blob and its manifest.
 - The backend binds the ggml buffers as input and output tensors. On the GPU, the backend buffers are USM device allocations, which the plugin uses in place. Small host tensors go through USM host staging tensors.
 - After `infer()`, the backend copies the replay cache states back to the ggml banks. See [Replay graph contract](QWEN-MTP.md#replay-graph-contract).
-- The static path follows the same stages. It compiles a prefill model with a fixed chunk (`GGML_OPENVINO_PREFILL_CHUNK_SIZE`) and one or more decode models. See [KV cache binding](#kv-cache-binding) and [KV-only prefill](#kv-only-prefill).
+- The static path follows the same stages. It compiles a prefill model with a fixed chunk (`GGML_OPENVINO_PREFILL_CHUNK_SIZE`) and one or more decode models. A cacheless graph (BERT-style embedding and reranking models) has no decode model; its chunk is its token count. See [KV cache binding](#kv-cache-binding), [Cacheless graphs on the NPU](#cacheless-graphs-on-the-npu) and [KV-only prefill](#kv-only-prefill).
 
 ## Where to change what
 
@@ -178,10 +179,13 @@ GPU:
 
 NPU:
 
-- All other quantized tensors are requantized to `Q4_0_128`, or to `Q4_0_C` when the row width is not a multiple of 128. `GGML_OPENVINO_NPU_REQUANT_POLICY=channel-wise` selects `Q4_0_C` for all of them.
+- `ggml_openvino_npu_weight_requant_type()` (`device/npu_quant_policy.cpp`) picks the layout of the other quantized weights, in this order:
+  - A tensor with fewer than 16 rows (`ne[1] < 16`, for example the 2-row classifier head of a reranking model) becomes `F16`. The NPU compiler rejects per-channel quantized weights with fewer than 16 output channels.
+  - A `Q8_0` tensor becomes `Q8_0_C`, unless `GGML_OPENVINO_NPU_REQUANT_POLICY` is set to a 4-bit layout (`ggml_openvino_npu_keeps_q8_0()`).
+  - All other quantized tensors are requantized to `Q4_0_128`, or to `Q4_0_C` when the row width is not a multiple of 128. `GGML_OPENVINO_NPU_REQUANT_POLICY=channel-wise` selects `Q4_0_C` for all of them, and `int8` selects `Q8_0_C`.
 - With `GGML_OPENVINO_NPU_HOST_GATHER` (on by default), the host reads the rows of an embedding table of 64 MiB or more from the GGUF file. A table used only for these lookups is not converted. See [NPU host gather](#npu-host-gather).
 - For a `Q6_K` token embedding in the NPU graph (a tied output weight, a table under 64 MiB, or with host gather off), `GGML_OPENVINO_NPU_TOKEN_EMBD_QUANT` selects another layout. When it is set, it also applies to a `Q4_K` or `Q5_K` token embedding.
-- The validated models use `Q4_K_M` files.
+- The validated LLMs use `Q4_K_M` files, and the embedding and reranking models `Q8_0` files.
 
 Layout names:
 
@@ -222,7 +226,7 @@ Layout names:
 
 - `ggml_openvino_model_fingerprint()` (`model-cache.cpp`) hashes a version number, the graph signature, the raw values of `cache_settings[]`, a few more variables, the topology and output flags, the weights (source identity), the device, the model parameters, `extra_cfg` and the OpenVINO version.
 - `cache_settings[]` (`model-cache.cpp`) lists the variables whose raw value is part of the key, including set versus unset.
-- `ggml_openvino_model_cache_extra_cfg()` (`utils.cpp`) adds effective values, for example `GGML_OPENVINO_ENABLE_KV_4D` and `GGML_OPENVINO_ROPE_SINCOS`, whose default depends on the OpenVINO version or the device.
+- `ggml_openvino_model_cache_extra_cfg()` (`utils.cpp`) adds effective values, for example `GGML_OPENVINO_ENABLE_KV_4D` and `GGML_OPENVINO_ROPE_SINCOS`, whose default depends on the OpenVINO version or the device. On the NPU it also adds the weight layout of `GGML_OPENVINO_NPU_REQUANT_POLICY` and whether `Q8_0` weights stay 8-bit.
 - The fingerprint also holds whether `GGML_OPENVINO_PROFILING` is `2` or more, the value of `GGML_OPENVINO_DEBUG_NODE` and, on GPU, `GGML_OPENVINO_MOE_OP=0`.
 - It also holds the effective GDN decompose chunk (`0` when the decomposition is off).
 - For NPU graphs with `GATED_DELTA_NET`, it also holds the GDN q pre-scale factor (`GGML_OPENVINO_GDN_Q_SCALE`, `0` when off). It also holds whether the backend selects the `PLUGIN` compiler for the graph, which it does when `NPU_COMPILER_TYPE` is not set.
@@ -300,6 +304,15 @@ Five variables control how the backend binds the attention KV cache. Their value
 - Example: at 33,024 GGML rows, the added rounding can expand attention to 40,960 rows for decode or 65,536 for a larger prefill input, subject to the context cap.
 - Added mask columns contain negative infinity.
 
+## Cacheless graphs on the NPU
+
+Models without a KV cache (BERT-style embedding and reranking models, embeddinggemma) build attention without one (`is_cacheless_attn` in the model parameters). Qwen3-Embedding and Qwen3-Reranker have a KV cache and take the normal static path. On the NPU the cacheless graphs run on the static path:
+
+- Each graph is a prefill of its whole input. The chunk size is the token count, so each new token count compiles another model. Cacheless graphs compile without NPUW, so the compiled model cache does not store them.
+- An encoder with learned position embeddings (BERT-style) has no RoPE position input. `find_inp_pos_tensor()` (`utils.cpp`) returns `nullptr`, and the token count comes from the compute parameters (`input_len`).
+- K and V are padded on the token axis up to the mask width (`TAG_NO_CACHE_PAD`, `translate_pad()`). A static graph keeps the padding of the op parameters, because the NPU compiler needs an upper bound for every dimension. The dynamic path takes the padding from the mask at run time.
+- The softmax mask keeps the mask width, and the mask has no KV window (`GgmlOvDecoder::get_graph_input_shape()`).
+
 ## KV-only prefill
 
 On the static path (NPU, or any device with `GGML_OPENVINO_FORCE_STATIC=1`), models whose tail layers read the KV cache of an earlier layer (Gemma 3n/4 E-series) get a KV-only prefill by default.
@@ -356,7 +369,7 @@ Image input is experimental. Supported models and limits: [Known Limitations](..
 - **SDPA**: the OpenVINO `ScaledDotProductAttention` op, which reads the attention K/V.
 - **Sequence**: a llama.cpp sequence (`seq_id`). One slot runs one sequence.
 - **Slot**: one of the parallel sequences that llama-server (`-np`) serves. An active slot has tokens in the current batch.
-- **Static path**: NPU execution, or any device with `GGML_OPENVINO_FORCE_STATIC=1`. Shapes are fixed: a prefill model with a fixed chunk and decode models.
+- **Static path**: NPU execution, or any device with `GGML_OPENVINO_FORCE_STATIC=1`. Shapes are fixed: a prefill model with a fixed chunk and decode models, or one model per token count for a cacheless graph.
 - **Stateless**: the default execution. The KV cache and the recurrent state stay in ggml buffers, which the backend binds as model inputs and outputs. Stateful execution (deprecated) keeps the KV cache inside the OpenVINO model.
 - **UD**: Unsloth Dynamic, the quantization recipe of the Unsloth GGUF files.
 - **USM**: Unified Shared Memory, the Intel OpenCL extension for device, host and shared allocations. The GPU buffers of the backend are USM device allocations.

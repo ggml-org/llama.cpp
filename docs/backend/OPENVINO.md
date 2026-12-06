@@ -188,8 +188,8 @@ The backend runs GGUF files with these weight types:
 - `Q4_K`
 - `Q5_0`
 - `Q5_1`
-- `Q5_K` (converted at runtime, see below)
-- `Q6_K` (converted at runtime, see below)
+- `Q5_K`
+- `Q6_K`
 - `Q2_0`
 
 `Q4_K_M` files mix `Q4_K` tensors with `Q6_K` tensors, and sometimes `Q5_K` tensors.
@@ -197,7 +197,7 @@ The backend runs GGUF files with these weight types:
 How each device stores quantized weights:
 
 - CPU and GPU: by default, `Q2_0`, `Q4_0`, `Q4_1`, `Q4_K` and `Q8_0` weights keep their GGUF layout. `Q5_0`, `Q5_1`, `Q5_K` and `Q6_K` weights become 8-bit. `GGML_OPENVINO_REQUANT_KQUANT` can select 4-bit layouts instead.
-- NPU: `Q2_0` weights stay 2-bit. The other quantized weights become 4-bit (`Q4_0_128`, or `Q4_0_C`).
+- NPU: `Q2_0` weights stay 2-bit and `Q8_0` weights stay 8-bit (`Q8_0_C`). The other quantized weights become 4-bit (`Q4_0_128`, or `Q4_0_C`). `GGML_OPENVINO_NPU_REQUANT_POLICY` changes this, see [Advanced tuning](#advanced-tuning).
 
 Exceptions (token embedding, output weight, GPU MoE experts, NPU host gather) and the layout names: [Weight layouts](../../ggml/src/ggml-openvino/dev_doc/README.md#weight-layouts).
 
@@ -220,10 +220,11 @@ The table shows the test status of each model on each device. The backend is exp
 
 **Legend and test configuration:**
 - **Status:** ✓ = Passed | ~ = Accuracy issues | ✗ = Failed or Unsupported
-- **Test:** `llama-cli` with `Q4_K_M` files. The embedding models run with `llama-embedding` and `Q8_0` files.
+- **Test:** `llama-cli` with `Q4_K_M` files. The embedding models run with `llama-embedding` and `Q8_0` files, and pass at a cosine similarity of at least 0.99 with the ggml CPU backend. The reranking models run with `llama-embedding --pooling rank` and `llama-server --rerank`, and pass when the scores rank the documents as the ggml CPU backend does.
 - **Vision models:** each cell shows the status with text input. Image input fails on the NPU, see [Known Limitations](#known-limitations).
 - **Execution mode:** stateless (default) on every device.
 - **Validation system:** Intel(R) Core(TM) Ultra X7 358H (Panther Lake) | 64 GB RAM | Ubuntu 26.04.1 | OpenVINO 2026.5.0 | Intel Graphics Compiler 2.43.9 | Intel OpenCL GPU Driver 26.44.40734.8-0 | Intel NPU Driver 1.39.1.
+- **Embedding and reranking models:** Intel(R) Core(TM) Ultra 7 356H (Panther Lake) | 16 GB RAM, with the same software versions.
 - See [Known Limitations](#known-limitations) for context on observed failures.
 
 <details open>
@@ -278,9 +279,13 @@ The table shows the test status of each model on each device. The backend is exp
 | [bartowski/inclusionAI_Ling-mini-2.0-Q4_K_M](https://huggingface.co/bartowski/inclusionAI_Ling-mini-2.0-GGUF) | ✓ | ✓ | ✗ |
 | [tiiuae/Falcon-H1-0.5B-Instruct-Q4_K_M](https://huggingface.co/tiiuae/Falcon-H1-0.5B-Instruct-GGUF) | ✓ | ✓ | ✗ |
 |  |  |  |  |
-| [Qwen/Qwen3-Embedding-0.6B-Q8_0](https://huggingface.co/Qwen/Qwen3-Embedding-0.6B-GGUF) | ✓ | ✓ | ✗ |
-| [ggml-org/bge-m3-Q8_0](https://huggingface.co/ggml-org/bge-m3-Q8_0-GGUF) | ✓ | ✓ | ✗ |
-| [nomic-ai/nomic-embed-text-v1.5-Q8_0](https://huggingface.co/nomic-ai/nomic-embed-text-v1.5-GGUF) | ✓ | ✓ | ✗ |
+| [Qwen/Qwen3-Embedding-0.6B-Q8_0](https://huggingface.co/Qwen/Qwen3-Embedding-0.6B-GGUF) | ✓ | ✓ | ✓ |
+| [ggml-org/bge-m3-Q8_0](https://huggingface.co/ggml-org/bge-m3-Q8_0-GGUF) | ✓ | ✓ | ✓ |
+| [nomic-ai/nomic-embed-text-v1.5-Q8_0](https://huggingface.co/nomic-ai/nomic-embed-text-v1.5-GGUF) | ✓ | ✓ | ✓ |
+|  |  |  |  |
+| [gpustack/bge-reranker-v2-m3-Q8_0](https://huggingface.co/gpustack/bge-reranker-v2-m3-GGUF) | ✓ | ✓ | ✓ |
+| [gpustack/jina-reranker-v2-base-multilingual-Q8_0](https://huggingface.co/gpustack/jina-reranker-v2-base-multilingual-GGUF) | ✓ | ✓ | ✓ |
+| [ggml-org/Qwen3-Reranker-0.6B-Q8_0](https://huggingface.co/ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF) | ✓ | ✓ | ~ |
 
 </details>
 
@@ -371,6 +376,7 @@ The defaults fit most models. The variables below trade one property for another
 | `GGML_OPENVINO_KV_ONLY_PREFILL` | NPU | Boolean | `1` | KV-only prefill for Gemma 3n, Gemma 4 E2B and Gemma 4 E4B. `0` turns it off. |
 | `GGML_OPENVINO_NPU_TOKEN_EMBD_QUANT` | NPU | Enum | `q8_0_c` | Layout of a `Q6_K` `token_embd.weight` on the NPU: `q8_0_c`, `f16`, `q4_0_128` or `q4_0_c`. |
 | `GGML_OPENVINO_NPU_HOST_GATHER` | NPU | Boolean | `1` | Read the rows of embedding tables of 64 MiB or more on the host, from the GGUF data. `0` turns it off. |
+| `GGML_OPENVINO_NPU_REQUANT_POLICY` | NPU | Enum | auto | Layout of quantized weights on the NPU: `group-128`, `channel-wise` or `int8`. Unset: see the notes. |
 | `GGML_OPENVINO_ROPE_SINCOS` | all | Enum | `auto` | Where RoPE computes cos and sin: `host`, `device`, `device_f32` or `auto`. |
 | `GGML_OPENVINO_GDN_DECOMPOSE` | NPU | Boolean | auto | Translate `GATED_DELTA_NET` (Qwen3.5) into MatMul operations. Unset: on for the Lunar Lake NPU, off elsewhere. |
 | `GGML_OPENVINO_MANUAL_GQA_ATTN` | all | Boolean | auto | Build grouped-query attention from separate MatMul operations. Unset: on for GPU, off for CPU and NPU. |
@@ -386,6 +392,13 @@ Notes:
   - The 4-bit layouts use less memory and can lower accuracy.
   - With `GGML_OPENVINO_NPU_HOST_GATHER` on, the backend does not convert a large table. Then only a tied output layer changes.
 - `GGML_OPENVINO_NPU_HOST_GATHER`: the backend does not convert a table that it reads on the host, which lowers memory use. Details: [NPU host gather](../../ggml/src/ggml-openvino/dev_doc/README.md#npu-host-gather).
+- `GGML_OPENVINO_NPU_REQUANT_POLICY` values:
+  - unset: `Q8_0` weights stay 8-bit (`Q8_0_C`). The other quantized weights use `group-128`.
+  - `group-128`: every quantized weight 4-bit, `Q8_0` included (`Q4_0_128`, or `Q4_0_C` when the row width is not a multiple of 128). Faster decode for `Q8_0` weights, lower accuracy.
+  - `channel-wise`: every quantized weight `Q4_0_C`. Lower accuracy than `group-128`.
+  - `int8`: the quantized weights become 8-bit (`Q8_0_C`), `Q4_K` and `Q6_K` included. Higher accuracy, for example for `Q4_K_M` embedding models. Slower decode.
+  - `Q2_0` weights, the token embedding and the output weight keep their own layouts, and weights with fewer than 16 rows (the classifier head of a reranking model) become `F16`, whatever the value. See [Weight layouts](../../ggml/src/ggml-openvino/dev_doc/README.md#weight-layouts).
+  - Measurements and commands: [NPU weight precision](../../ggml/src/ggml-openvino/dev_doc/COOKBOOK.md#npu-weight-precision).
 - `GGML_OPENVINO_ROPE_SINCOS`: f16 angles lose accuracy at long positions.
   - `host`: f32 tables on the host. Static graphs (NPU) only, normal and NeoX RoPE only.
   - `device`: on the device.
@@ -430,7 +443,6 @@ Debug output, switches that turn a default optimization off, experimental option
 - Image input is experimental. Qwen3.5, Qwen3-VL and Gemma 4 E2B image input runs on the CPU and the GPU, with the matching projector of each model. Four-slot llama-server serving was validated with the unified and the split KV cache. See [Image input](../../ggml/src/ggml-openvino/dev_doc/COOKBOOK.md#image-input). Internals: [Multimodal](../../ggml/src/ggml-openvino/dev_doc/README.md#multimodal).
 - Audio input is a work in progress. Gemma 4 audio input is not enabled. Its preprocessing and Conformer graphs still need dynamic length and block handling, runtime padding, view and state offsets, and compiled-model reuse across input lengths.
 - Qwen3-VL image input on the CPU needs a 32 GB system (peak about 14 GB of RAM).
-- Embedding models: reranking models are not validated.
 - Mamba-based models (for example Falcon-H1): on CPU and GPU, the perplexity is slightly higher than with the ggml CPU backend.
 
 ### GPU
@@ -465,8 +477,13 @@ Debug output, switches that turn a default optimization off, experimental option
   - MoE models such as Qwen3.6-35B-A3B: use a `-c` of at most twice `GGML_OPENVINO_PREFILL_CHUNK_SIZE` (for example `-c 256` with a chunk size of 128). The output rows of the last layer must not exceed the chunk size.
   - See [Perplexity](../../ggml/src/ggml-openvino/dev_doc/COOKBOOK.md#perplexity).
 - Flash attention must stay on, which is the default (`-fa auto`). With `-fa off`, the run fails on the NPU. llama-server with the unified KV cache turns flash attention off by itself, and that case runs.
-- Embedding models do not work on the NPU. BERT models (bge-m3, nomic-embed-text) fail. Qwen3-Embedding runs, but its embeddings differ from the CPU ones.
-  - **Workaround:** use the CPU or the GPU. See [Embeddings](../../ggml/src/ggml-openvino/dev_doc/COOKBOOK.md#embeddings).
+- `Q8_0` weights stay 8-bit on the NPU. Compared with 4-bit weights, decode is 17-26% slower, prompt processing is 25-62% faster, and the perplexity is closer to the CPU. This also applies to the `Q8_0` tensors of some `Q4_K_M` files (for example Qwen3.5). With `GGML_OPENVINO_COMPILED_MODEL_CACHE_DIR`, the first run after the update compiles each NPU model again, because the cache key holds the rule.
+  - **Workaround:** for faster decode, `GGML_OPENVINO_NPU_REQUANT_POLICY=group-128`. See [NPU weight precision](../../ggml/src/ggml-openvino/dev_doc/COOKBOOK.md#npu-weight-precision).
+- `Q4_K_M` embedding models lose accuracy on the NPU, where their weights become `Q4_0_128`: bge-m3 and nomic-embed-text `Q4_K_M` reach a cosine similarity of 0.93 and 0.84 with the ggml CPU backend (CPU and GPU: 0.96 and 0.98). The `Q8_0` files reach 0.997 or more.
+  - **Workaround:** use a `Q8_0` file, or `GGML_OPENVINO_NPU_REQUANT_POLICY=int8` (0.997 and 0.994). See [Embeddings](../../ggml/src/ggml-openvino/dev_doc/COOKBOOK.md#embeddings).
+- Embedding and reranking models without a KV cache (BERT-style models such as bge-m3, nomic-embed-text and the bge and jina rerankers, and embeddinggemma) compile again for each new input length on the NPU, and the compiled model cache does not store these graphs. Each new length adds a few seconds. Qwen3-Embedding and Qwen3-Reranker use the KV cache and do not compile again.
+- Qwen3-Reranker: when several pairs in one `llama-embedding` call add up to more than one prefill chunk (256 tokens), the scores are wrong. The cause is the same as for the `llama-perplexity` limitation above: a batch with several sequences across prefill chunks. llama-server scores each pair alone and is correct.
+  - **Workaround:** use llama-server (`--rerank`), or set `GGML_OPENVINO_PREFILL_CHUNK_SIZE` to at least the token count of all pairs together (for example `512`). See [Reranking](../../ggml/src/ggml-openvino/dev_doc/COOKBOOK.md#reranking).
 - Mamba-based models (for example Falcon-H1) do not run on the NPU. The process stops with a floating-point exception (SIGFPE) during the NPU compilation. The models run on CPU and GPU.
 - `Ling-mini-2.0` (MoE with a sigmoid router) does not run on the NPU. The compilation in the NPU driver fails with `Cannot create GatherMatmul layer ... from unsupported opset`. The model runs on CPU and GPU.
 - MoE models with a softmax router and SwiGLU experts (for example Qwen3.6-35B-A3B) run on the NPU through the MoE support of NPUW. A 35B MoE model needs nearly all of a 32 GB system.

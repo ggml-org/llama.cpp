@@ -23,6 +23,7 @@
   - [NPU: gemma-4 E2B example](#npu-gemma-4-e2b-example)
 - [Lower memory use](#lower-memory-use)
 - [Accuracy and quantization tuning](#accuracy-and-quantization-tuning)
+  - [NPU weight precision](#npu-weight-precision)
 - [Large MoE models](#large-moe-models)
   - [Qwen3.6-35B-A3B on the NPU](#qwen36-35b-a3b-on-the-npu)
   - [MoE models on the GPU](#moe-models-on-the-gpu)
@@ -32,6 +33,7 @@
 - [Image input](#image-input)
 - [Embeddings and perplexity](#embeddings-and-perplexity)
   - [Embeddings](#embeddings)
+  - [Reranking](#reranking)
   - [Perplexity](#perplexity)
 - [Profiling and debug dumps](#profiling-and-debug-dumps)
 
@@ -80,6 +82,9 @@ wget https://huggingface.co/bartowski/Llama-3.2-1B-Instruct-GGUF/resolve/main/Ll
 | `Qwen_Qwen3.5-2B-Q4_K_M.gguf` | [bartowski/Qwen_Qwen3.5-2B-GGUF][hf-qwen35] | [accuracy tuning](#accuracy-and-quantization-tuning) |
 | `Qwen_Qwen3.6-35B-A3B-Q4_0.gguf` | [bartowski/Qwen_Qwen3.6-35B-A3B-GGUF][hf-qwen36] | [NPU MoE](#qwen36-35b-a3b-on-the-npu), [perplexity](#perplexity) |
 | `Qwen3-Embedding-0.6B-Q8_0.gguf` | [Qwen/Qwen3-Embedding-0.6B-GGUF][hf-qwen3emb] | [embeddings](#embeddings) |
+| `bge-reranker-v2-m3-Q8_0.gguf` | [gpustack/bge-reranker-v2-m3-GGUF][hf-bgererank] | [reranking](#reranking) |
+| `qwen3-reranker-0.6b-q8_0.gguf` | [ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF][hf-qwen3rerank] | [reranking](#reranking) |
+| `Llama-3.2-1B-Instruct-Q8_0.gguf` | [bartowski/Llama-3.2-1B-Instruct-GGUF][hf-llama32] | [NPU weight precision](#npu-weight-precision) |
 | `Qwen3.6-35B-A3B-Q4_K_M.gguf` | not given: a Qwen3.5 or Qwen3.6 file with MTP weights | [Qwen MTP](#qwen-mtp-on-the-gpu) |
 | `Muse-Glimmer-30B-Q4_K_M.gguf`, `<dflash-draft>.gguf` | not given | [DFlash](#muse-glimmer-30b-with-a-dflash-draft-on-the-gpu) |
 
@@ -89,6 +94,8 @@ wget https://huggingface.co/bartowski/Llama-3.2-1B-Instruct-GGUF/resolve/main/Ll
 [hf-qwen35]: https://huggingface.co/bartowski/Qwen_Qwen3.5-2B-GGUF
 [hf-qwen36]: https://huggingface.co/bartowski/Qwen_Qwen3.6-35B-A3B-GGUF
 [hf-qwen3emb]: https://huggingface.co/Qwen/Qwen3-Embedding-0.6B-GGUF
+[hf-bgererank]: https://huggingface.co/gpustack/bge-reranker-v2-m3-GGUF
+[hf-qwen3rerank]: https://huggingface.co/ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF
 
 ## Build from source
 
@@ -901,6 +908,8 @@ The defaults fit most models. Pick the setting for your case. The values and the
 | CPU or GPU: higher accuracy, at a lower speed | `GGML_OPENVINO_EXACT_ZERO_POINT=1` |
 | GPU, long prompts | `GGML_OPENVINO_ROPE_SINCOS=device_f32` |
 | NPU: a smaller `Q6_K` token embedding (can lower accuracy) | `GGML_OPENVINO_NPU_TOKEN_EMBD_QUANT=q4_0_128` |
+| NPU, `Q8_0` weights: faster decode, lower accuracy | `GGML_OPENVINO_NPU_REQUANT_POLICY=group-128` |
+| NPU, `Q4_K_M` embedding model: higher accuracy | `GGML_OPENVINO_NPU_REQUANT_POLICY=int8` |
 | CPU: try it for faster decode | `GGML_OPENVINO_MANUAL_GQA_ATTN=1` |
 | Qwen3.5 on the Panther Lake NPU (for example `Qwen_Qwen3.5-2B-Q4_K_M.gguf`): try it | `GGML_OPENVINO_GDN_DECOMPOSE=1` |
 
@@ -918,6 +927,38 @@ Notes:
 
 - Each of these variables is part of the compiled model cache key. With the cache, a changed value selects another cache entry, and the model compiles again.
 - To run the CPU in FP16, as the GPU and the NPU compute, see [Profiling and debug dumps](#profiling-and-debug-dumps).
+
+### NPU weight precision
+
+Use when: you run a `Q8_0` file, a `Q4_K_M` file with `Q8_0` tensors (for example Qwen3.5), or a `Q4_K_M` embedding model on the NPU.
+
+On the NPU, `Q8_0` weights stay 8-bit (`Q8_0_C`) and the other quantized weights become 4-bit (`Q4_0_128`). `GGML_OPENVINO_NPU_REQUANT_POLICY` changes this. Values: [Advanced tuning](../../../../docs/backend/OPENVINO.md#advanced-tuning).
+
+```bash
+export GGML_OPENVINO_DEVICE=NPU
+# Default: Q8_0 weights in 8 bits. Faster prompt processing and lower perplexity, slower decode.
+./build/ReleaseOV/bin/llama-bench -m ~/models/Llama-3.2-1B-Instruct-Q8_0.gguf -p 256 -n 64
+# Q8_0 weights in 4 bits: faster decode, higher perplexity
+GGML_OPENVINO_NPU_REQUANT_POLICY=group-128 ./build/ReleaseOV/bin/llama-bench -m ~/models/Llama-3.2-1B-Instruct-Q8_0.gguf -p 256 -n 64
+# Every quantized weight in 8 bits, for example a Q4_K_M embedding model
+GGML_OPENVINO_NPU_REQUANT_POLICY=int8 ./build/ReleaseOV/bin/llama-embedding -m ~/models/<embedding-model>-Q4_K_M.gguf -p "Hello world"
+```
+
+Measured on the NPU of an Intel(R) Core(TM) Ultra 7 356H (Panther Lake, 16 GB), OpenVINO 2026.5.0, with `llama-bench -p 256 -n 64 -r 3` and `llama-perplexity -f wikitext-2-raw/wiki.test.raw -c 256 -b 256 --chunks 16`. The reference is the ggml CPU backend (`-dev none`):
+
+| Model | `Q8_0` weights | pp256 (t/s) | tg64 (t/s) | Perplexity | ggml CPU perplexity |
+|---|---|---|---|---|---|
+| Llama-3.2-1B-Instruct-Q8_0 | 8-bit (default) | 3249 | 43.1 | 19.61 | 19.50 |
+|  | 4-bit (`group-128`) | 2604 | 58.3 | 24.45 |  |
+| Qwen3-1.7B-Q8_0 | 8-bit (default) | 2679 | 31.2 | 21.26 | 20.76 |
+|  | 4-bit (`group-128`) | 1934 | 37.4 | 27.61 |  |
+| Llama-3.2-3B-Instruct-Q8_0 | 8-bit (default) | 1495 | 19.4 | 14.77 | 14.79 |
+|  | 4-bit (`group-128`) | 922 | 25.5 | 15.98 |  |
+
+Notes:
+
+- The setting is part of the compiled model cache key. With `GGML_OPENVINO_COMPILED_MODEL_CACHE_DIR`, the first run after a change compiles each NPU model again.
+- To find the `Q8_0` tensors of a file, list its tensor types, for example with `gguf-py`: `python3 gguf-py/gguf/scripts/gguf_dump.py <model>.gguf | grep Q8_0`.
 
 ## Large MoE models
 
@@ -1072,9 +1113,46 @@ Verify: `tools/mtmd/test-1.jpeg` is a newspaper page with the headline "MEN WALK
 Limitations: [Known Limitations](../../../../docs/backend/OPENVINO.md#known-limitations).
 
 ```bash
-export GGML_OPENVINO_DEVICE=GPU   # or CPU
+export GGML_OPENVINO_DEVICE=GPU   # or CPU, or NPU
 ./build/ReleaseOV/bin/llama-embedding -m ~/models/Qwen3-Embedding-0.6B-Q8_0.gguf -p "Hello world"
 ```
+
+NPU:
+
+```bash
+export GGML_OPENVINO_DEVICE=NPU
+# BERT-style models (bge-m3, nomic-embed-text) compile again for each new input length (a few seconds)
+./build/ReleaseOV/bin/llama-embedding -m ~/models/Qwen3-Embedding-0.6B-Q8_0.gguf -p "Hello world"
+# A Q4_K_M embedding model: keep its weights in 8 bits, for embeddings closer to the CPU ones
+GGML_OPENVINO_NPU_REQUANT_POLICY=int8 ./build/ReleaseOV/bin/llama-embedding -m ~/models/<embedding-model>-Q4_K_M.gguf -p "Hello world"
+```
+
+Verify: compare with the ggml CPU backend (`-dev none`). Add `--embd-output-format json` to both commands and compute the cosine similarity of the two vectors.
+
+### Reranking
+
+Use when: you score documents against a query with a reranking model.
+
+```bash
+export GGML_OPENVINO_DEVICE=GPU   # or CPU, or NPU
+# One pair per line: the query, a tab, the document
+printf 'What is the capital of France?\tThe giant panda is a bear species endemic to China.\nWhat is the capital of France?\tParis is the capital and most populous city of France.\n' > pairs.txt
+./build/ReleaseOV/bin/llama-embedding -m ~/models/bge-reranker-v2-m3-Q8_0.gguf --pooling rank --embd-normalize -1 -p "$(cat pairs.txt)"
+```
+
+```bash
+# llama-server: the /v1/rerank endpoint, one slot
+./build/ReleaseOV/bin/llama-server -m ~/models/bge-reranker-v2-m3-Q8_0.gguf --rerank -c 512 -np 1 --port 8080 &
+curl -s http://localhost:8080/v1/rerank -H 'Content-Type: application/json' -d '{"query": "What is the capital of France?", "documents": ["The giant panda is a bear species endemic to China.", "Paris is the capital and most populous city of France."]}'
+```
+
+```bash
+# Qwen3-Reranker on the NPU: pairs that add up to more than 256 tokens need a prefill chunk at least as long as all pairs together
+GGML_OPENVINO_DEVICE=NPU GGML_OPENVINO_PREFILL_CHUNK_SIZE=512 ./build/ReleaseOV/bin/llama-embedding \
+    -m ~/models/qwen3-reranker-0.6b-q8_0.gguf --pooling rank --embd-normalize -1 -p "$(cat pairs.txt)"
+```
+
+Verify: the second document (Paris) gets the highest score.
 
 ### Perplexity
 
@@ -1115,12 +1193,12 @@ export GGML_OPENVINO_DEVICE=NPU
 NPU, MoE models such as Qwen3.6-35B-A3B:
 
 ```bash
-# -c at most twice GGML_OPENVINO_PREFILL_CHUNK_SIZE.
+# -c at most twice GGML_OPENVINO_PREFILL_CHUNK_SIZE, and -b equal to -c (one sequence per batch).
 # The output rows of the last layer must not exceed the chunk size.
 export GGML_OPENVINO_DEVICE=NPU
 export GGML_OPENVINO_PREFILL_CHUNK_SIZE=128
 ./build/ReleaseOV/bin/llama-perplexity -m ~/models/Qwen_Qwen3.6-35B-A3B-Q4_0.gguf \
-    -f wikitext-2-raw/wiki.test.raw -c 256
+    -f wikitext-2-raw/wiki.test.raw -c 256 -b 256
 ```
 
 - Memory settings for this model on a 32 GB system: [Qwen3.6-35B-A3B on the NPU](#qwen36-35b-a3b-on-the-npu).
