@@ -11547,16 +11547,6 @@ static vk_pipeline ggml_vk_conv_halo_pipeline(ggml_backend_vk_context * ctx, con
     return slot;
 }
 
-// ours (4 Dec 2026): GGML_VK_SHORT_ROWS_DISABLE=1 keeps the release soft_max / sum_rows / mean kernels (workgroup
-// tree reduction) for rows of at most 8 columns instead of upstream e5cd6e34b's one-thread-per-row kernels, whose
-// sequential sums round differently. GLM-5.3 (glm5-next) pools its indexer keys with a soft_max and a sum_rows over the
-// k-pool axis (4 columns), so the pooled keys and with them the indexer's top-k picks differ once there is a real choice
-// (more than indexer_top_k keys). Unset: upstream's short-row kernels (merged behaviour unchanged).
-static bool ggml_vk_short_rows_disabled() {
-    static const bool off = [] { const char * e = getenv("GGML_VK_SHORT_ROWS_DISABLE"); return e && atoi(e) != 0; }();
-    return off;
-}
-
 static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * src2, const ggml_tensor * dst, ggml_op op) {
     switch (op) {
     case GGML_OP_GET_ROWS:
@@ -11809,8 +11799,7 @@ static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const 
             GGML_ASSERT(idx < num_topk_moe_pipelines);
             // use n_experts from push constant if it's not equal to the power of two spec constant
             bool use_push = dst->ne[0] != (1u << idx);
-            static const bool topk_exact = [] { const char * e = getenv("GGML_VK_TOPK_EXACT"); return !e || atoi(e) != 0; }();
-            if (use_push && topk_exact) {
+            if (use_push) {
                 for (uint32_t j = 0; j < 4; ++j) {
                     if ((uint32_t) dst->ne[0] == topk_moe_exact_sizes[j]) {
                         return ctx->device->pipeline_topk_moe_exact[j];
@@ -11821,13 +11810,13 @@ static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const 
         }
 
         if (src0->type == GGML_TYPE_F32 && (src1 == nullptr || src1->type == GGML_TYPE_F32) && dst->type == GGML_TYPE_F32) {
-            if (src0->ne[0] <= 8 && !ggml_vk_short_rows_disabled()) {
+            if (src0->ne[0] <= 8) {
                 return ctx->device->pipeline_soft_max_short_f32;
             }
             return src0->ne[0] > 1024 ? ctx->device->pipeline_soft_max_f32_wg512 : ctx->device->pipeline_soft_max_f32;
         }
         if (src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F16 && dst->type == GGML_TYPE_F32) {
-            if (src0->ne[0] <= 8 && !ggml_vk_short_rows_disabled()) {
+            if (src0->ne[0] <= 8) {
                 return ctx->device->pipeline_soft_max_short_f32_f16;
             }
             return src0->ne[0] > 1024 ? ctx->device->pipeline_soft_max_f32_f16_wg512 : ctx->device->pipeline_soft_max_f32_f16;
@@ -11891,7 +11880,7 @@ static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const 
     case GGML_OP_SUM_ROWS:
     case GGML_OP_MEAN:
         if (src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
-            if (op != GGML_OP_SUM && src0->ne[0] <= 8 && !ggml_vk_short_rows_disabled()) {
+            if (op != GGML_OP_SUM && src0->ne[0] <= 8) {
                 return ctx->device->pipeline_sum_rows_short_f32;
             }
             return ctx->device->pipeline_sum_rows_f32;
@@ -14672,20 +14661,14 @@ void ggml_vk_topk(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_
     const uint32_t k_min_pipeline = std::max((uint32_t) log2f(float(k)) + 1, ctx->device->subgroup_size_log2);
     // GLM bug pass I4 (6 Nov 2026): the tournament's scratch is ~ (ncols / workgroup * k) x nrows x 16 B, linear in depth
     // x ubatch (GLM indexer at 387K: ~400 MiB per device, never reserved at load, so a packed card ran out mid-fill).
-    // Above GGML_VK_TOPK_SCRATCH_MAX MiB (default 128; 0 = no cap) use radix-select, which needs no scratch.
-    static const size_t topk_scratch_max = [] {
-        const char * e = getenv("GGML_VK_TOPK_SCRATCH_MAX");
-        return (size_t) (e ? atoi(e) : 128) << 20;
-    }();
+    // Above 128 MiB use radix-select, which needs no scratch.
+    static constexpr size_t topk_scratch_max = (size_t) 128 << 20;
     // Measured 6 Nov (GLM shapes, k=512): radix is 2.5-7x faster for prompt batches (512-1024 rows: B65 24,640 x 512
     // 2.5 vs 14.3 ms, Radeon 0.55 vs 1.39 ms) and slower for decode rows (1-3: B65 196,672 x 1 785 vs 315 us), so batches
-    // of GGML_VK_TOPK_RADIX_ROWS rows (default 32; 0 = off) or more take radix as well.
-    static const uint32_t topk_radix_rows = [] {
-        const char * e = getenv("GGML_VK_TOPK_RADIX_ROWS");
-        return (uint32_t) (e ? atoi(e) : 32);
-    }();
-    bool topk_over_cap = ctx->device->pipeline_topk_radix_f32 != nullptr && topk_radix_rows > 0 && nrows >= topk_radix_rows;
-    if (!topk_over_cap && topk_scratch_max > 0 && ctx->device->pipeline_topk_radix_f32 != nullptr) {
+    // of 32 rows or more take radix as well.
+    static constexpr uint32_t topk_radix_rows = 32;
+    bool topk_over_cap = ctx->device->pipeline_topk_radix_f32 != nullptr && nrows >= topk_radix_rows;
+    if (!topk_over_cap && ctx->device->pipeline_topk_radix_f32 != nullptr) {
         // first-pass output of the largest preferred tournament workgroup (upper bound of the scratch it asks for)
         const uint32_t wg = 1u << std::min<uint32_t>(num_topk_pipelines - 1,
                                 std::max<uint32_t>(num_topk_pipelines - 3, (uint32_t) log2f(float(k)) + 2));
