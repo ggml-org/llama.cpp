@@ -1966,14 +1966,7 @@ static void reorder_mul_mat_vec_q4_k_q8_1_sycl_switch_ncols(
     }
     switch (ncols_dst) {
         case 1: {
-            static const int v = [] { const char * e = getenv("GGML_SYCL_Q4K_1COL"); return e ? atoi(e) : 0; }();
-            if (v == 1) {
-                reorder_mul_mat_vec_q4_k_q8_1_sycl_ncols_impl<1, 1>(vx, vy, dst, ncols, nrows, stride_col_y_bytes, stride_col_dst, stream);
-            } else if (v == 2) {
-                reorder_mul_mat_vec_q4_k_q8_1_sycl_ncols_impl<1, 2>(vx, vy, dst, ncols, nrows, stride_col_y_bytes, stride_col_dst, stream);
-            } else {
-                reorder_mul_mat_vec_q4_k_q8_1_sycl(vx, vy, dst, ncols, nrows, stream);
-            }
+            reorder_mul_mat_vec_q4_k_q8_1_sycl(vx, vy, dst, ncols, nrows, stream);
             break;
         }
         case 2:
