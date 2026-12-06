@@ -24,14 +24,6 @@
 #include "fattn-sparse.hpp"
 #include "fattn-dpas.hpp"
 
-// GGML_SYCL_FA_Q10_DISPATCH=1 (debug, 18 Nov 2026; read once at backend init, defined in ggml-sycl.cpp): choose the kernel
-// exactly as the old build-q10 branch (fnx-b70-q) did for every FLASH_ATTN_EXT node. Differences removed:
-//  - the DPAS kernel is never picked (q10 has no DPAS kernel; GGML_SYCL_FA_DPAS=0 does the same),
-//  - the sticky per-device "oneDNN failed" flag is ignored (q10 retried oneDNN on every call),
-//  - oneDNN is only taken with a mask and without the optimized-GEMM probe (q10 had neither check, see fattn-onednn.cpp).
-// The rest of the dispatch (MKL, head size / type gates, VEC / TILE) is identical in the two trees.
-extern int g_ggml_sycl_fa_q10_dispatch;
-
 #define FATTN_VEC_CASE(D, type_K, type_V)                                                                        \
     {                                                                                                            \
         const bool type_K_okay = K->type == (type_K) || (K->type == GGML_TYPE_F32 && (type_K) == GGML_TYPE_F16); \
@@ -161,14 +153,13 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
 
     // The GQA-optimized TILE variant handles a trailing partial chunk (out-of-bounds
     // checked iteration), so n_kv no longer needs to be a multiple of FATTN_KQ_STRIDE (upstream #30606).
-    // GGML_SYCL_FA_TILE_GQA_PARTIAL=0 (default): the release rule, a multiple of FATTN_KQ_STRIDE is still required.
-    bool gqa_opt_applies = gqa_ratio >= 2 && mask && max_bias == 0.0f &&
-                           (g_ggml_sycl_fa_tile_gqa_partial || K->ne[1] % FATTN_KQ_STRIDE == 0);
+    // The release rule still requires n_kv to be a multiple of FATTN_KQ_STRIDE.
+    bool gqa_opt_applies = gqa_ratio >= 2 && mask && max_bias == 0.0f && K->ne[1] % FATTN_KQ_STRIDE == 0;
 
     // XMX-accelerated path: oneDNN SDPA (native F16 and dequant+non-F16).
     // ONEDNN requires min 32 query tokens — short-circuit decode to avoid
     // calling _supported() on every decode FA call.
-    if (Q->ne[1] >= 32 && (g_ggml_sycl_fa_q10_dispatch || !ggml_sycl_flash_attn_ext_onednn_failed(device))
+    if (Q->ne[1] >= 32 && !ggml_sycl_flash_attn_ext_onednn_failed(device)
         && ggml_sycl_flash_attn_ext_onednn_supported(dst)) {
         return BEST_FATTN_KERNEL_ONEDNN;
     }
@@ -269,7 +260,7 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
     }
 
     // q4_0 / q8_0 K/V decode and small batches on Xe2: read the cache directly, no F16 copy of K and V
-    if (!g_ggml_sycl_fa_q10_dispatch && ggml_sycl_flash_attn_ext_dpas_supported(device, dst)) {
+    if (ggml_sycl_flash_attn_ext_dpas_supported(device, dst)) {
         return BEST_FATTN_KERNEL_DPAS;
     }
 
@@ -281,7 +272,7 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
 
     // Fused-XMX path: oneDNN Graph SDPA (flash attention). Strictly
     // additive -- taken only when statically supported, otherwise falls through to VEC/TILE below.
-    if ((g_ggml_sycl_fa_q10_dispatch || !ggml_sycl_flash_attn_ext_onednn_failed(device)) && ggml_sycl_flash_attn_ext_onednn_supported(dst)) {
+    if (!ggml_sycl_flash_attn_ext_onednn_failed(device) && ggml_sycl_flash_attn_ext_onednn_supported(dst)) {
         return BEST_FATTN_KERNEL_ONEDNN;
     }
 

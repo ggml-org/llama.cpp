@@ -13,8 +13,6 @@
 
 #include "fattn-onednn.hpp"
 #include "fattn-tile.hpp"
-
-extern int g_ggml_sycl_fa_q10_dispatch;  // GGML_SYCL_FA_Q10_DISPATCH, see fattn.cpp
 #include "convert.hpp"
 
 // set minimum query length to treat as prefill (32)
@@ -55,11 +53,7 @@ bool ggml_sycl_flash_attn_ext_onednn_supported(const ggml_tensor * dst, bool use
         return false;
     }
     // without a fused SDPA kernel oneDNN falls back to the same matmul, so reuse the check
-    // (GGML_SYCL_FA_Q10_DISPATCH=1: not checked and a mask is required, as in build-q10; see fattn.cpp)
-    if (!g_ggml_sycl_fa_q10_dispatch && !ggml_sycl_dnnl_has_optimized_gemm(ggml_sycl_get_device())) {
-        return false;
-    }
-    if (g_ggml_sycl_fa_q10_dispatch && dst->src[3] == nullptr) {
+    if (!ggml_sycl_dnnl_has_optimized_gemm(ggml_sycl_get_device())) {
         return false;
     }
     const ggml_tensor * Q     = dst->src[0];
