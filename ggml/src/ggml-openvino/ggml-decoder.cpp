@@ -2080,6 +2080,18 @@ void GgmlOvDecoder::add_extra_inputs() {
     if (m_compute_params.token_len_per_seq != -1) {
         create_1d_input("token_len_per_seq", m_compute_params.token_len_per_seq);
     }
+    // whisper writes the decoder KV of a batch at kv_head, the slot whisper_kv_cache_find_slot() picked. With beam
+    // search that is often a free run inside the cache rather than its end, so the start of each such write (CPY
+    // op_case 5) is a runtime input. It is named by the node index: the tensor names of the first graph after the
+    // cache is (re)allocated differ from the later ones (the views are named before ggml names the cache leaf).
+    for (int i = 0; i < m_cgraph->n_nodes; i++) {
+        const ggml_tensor * node = m_cgraph->nodes[i];
+        if (node->op == GGML_OP_CPY && m_node_info_list[i].node_op_case == 5) {
+            const ggml_tensor * dst = node->src[1];
+            create_1d_input("kv_write_start_n" + std::to_string(i), static_cast<int64_t>(dst->view_offs / dst->nb[0]),
+                            /*force_parameter=*/true);
+        }
+    }
     if (m_is_static && m_is_prefill && ggml_openvino_npu_hfa_prefill_enabled()) {
         if (m_compute_params.n_seq_active != 1) {
             throw std::runtime_error("GGML_OPENVINO_NPU_HFA_PREFILL currently requires one active sequence");
