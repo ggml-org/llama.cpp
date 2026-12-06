@@ -849,7 +849,7 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
         cell.pos = last_pos;
         if (rs_replay) {
             // upstream replay rollback (LLAMA_RS_REPLAY=1 only): the pending rows hold this ubatch's tokens only, so the
-            // reach is upstream's (no LLAMA_RS_LONG_TAIL, no G8 carry of the first half's planes)
+            // reach is upstream's (no G8 carry of the first half's planes)
             cell.rs_max = n_seq_tokens <= n_rs_seq + 1 ? n_seq_tokens - 1 : 0;
             // replay what the last ubatch left pending, then keep this ubatch pending if it can be rolled back
             cell.rs_rep  = cell.src >= 0 ? cell.rs_pend : 0;
@@ -863,12 +863,7 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
             cell.rs_stride = 1;
             cell.rs_n = 0;
         } else {
-            // LLAMA_RS_LONG_TAIL=1: a ubatch longer than n_rs_seq + 1 also guarantees its last n_rs_seq + 1 states. Valid
-            // only where the GATED_DELTA_NET kernel writes the snapshots of the last K tokens for any length (the SYCL
-            // token-recurrent kernel and the conv-state store of build_conv_state_store do; a chunked kernel that keeps
-            // only the final state does not), so it is off by default and meant for the 3 x Arc Pro B70 system (SYCL) only
-            static const bool long_tail = [] { const char * e = getenv("LLAMA_RS_LONG_TAIL"); return e != nullptr && atoi(e) != 0; }();
-            cell.rs_max = n_seq_tokens <= n_rs_seq + 1 ? n_seq_tokens - 1 : (long_tail ? n_rs_seq : 0);
+            cell.rs_max = n_seq_tokens <= n_rs_seq + 1 ? n_seq_tokens - 1 : 0;
 
             // LLAMA_RS_STRIDE: the graph of this ubatch keeps strided snapshots (the same rs_stride_for in
             // build_conv_state_store and build_recurrent_attn), not the last n_rs_seq + 1 states
