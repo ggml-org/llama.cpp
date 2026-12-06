@@ -279,13 +279,16 @@ static size_t ggml_vk_host_allocation_find(const void * ptr) {
     return SIZE_MAX;
 }
 
-void * ggml_vk_host_malloc(size_t size) {
+void * ggml_vk_host_malloc(size_t dev_idx, size_t size, bool importable) {
     VK_LOG_MEMORY("ggml_vk_host_malloc(" << size << ")");
 
     ggml_vk_instance_init();
 
-    if (vk_instance.multi_device) {
-        const size_t align      = std::max<size_t>(vk_instance.host_import_alignment, TENSOR_ALIGNMENT);
+    if (importable) {
+        const size_t align = std::max<size_t>(vk_instance.shared_host_alignment, TENSOR_ALIGNMENT);
+        if (size > SIZE_MAX - (align - 1)) {
+            return nullptr;
+        }
         const size_t alloc_size = (size + align - 1) / align * align;
 
         void * ptr = portable_aligned_malloc(align, alloc_size);
@@ -293,18 +296,19 @@ void * ggml_vk_host_malloc(size_t size) {
             return nullptr;
         }
         vk_host_allocation entry;
-        entry.base = ptr;
-        entry.size = alloc_size;
+        entry.base       = ptr;
+        entry.size       = alloc_size;
+        entry.importable = true;
 
         std::unique_lock<std::shared_mutex> guard(vk_instance.host_allocations_mutex);
         vk_instance.host_allocations.push_back(std::move(entry));
         return ptr;
     }
 
-    vk_device dev0 = ggml_vk_get_device(0);
+    vk_device dev = ggml_vk_get_device(dev_idx);
     vk_buffer buf;
     try {
-        buf = ggml_vk_create_buffer(dev0, size,
+        buf = ggml_vk_create_buffer(dev, size,
             {vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent | vk::MemoryPropertyFlagBits::eHostCached,
              vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent});
     } catch (vk::SystemError&) {
@@ -318,9 +322,10 @@ void * ggml_vk_host_malloc(size_t size) {
     }
 
     vk_host_allocation entry;
-    entry.base             = buf->ptr;
-    entry.size             = size;
-    entry.views[dev0->idx] = buf;
+    entry.base            = buf->ptr;
+    entry.size            = size;
+    entry.importable      = false;
+    entry.views[dev->idx] = buf;
 
     std::unique_lock<std::shared_mutex> guard(vk_instance.host_allocations_mutex);
     vk_instance.host_allocations.push_back(std::move(entry));
@@ -348,7 +353,7 @@ void ggml_vk_host_free(void * ptr) {
     for (auto & view : entry.views) {
         ggml_vk_destroy_buffer(view);
     }
-    if (vk_instance.multi_device) {
+    if (entry.importable) {
         portable_aligned_free(entry.base);
     }
 }
@@ -367,7 +372,7 @@ void ggml_vk_host_get(const vk_device& device, const void * ptr, vk_buffer& buf,
 
     if (entry.views[device->idx] == nullptr) {
         const uint32_t bit = 1u << device->idx;
-        if (!vk_instance.multi_device || !vk_instance.device_host_buffer_import[device->idx] || (vk_instance.host_import_failed & bit)) {
+        if (!entry.importable || !vk_instance.device_host_buffer_import[device->idx] || (vk_instance.host_import_failed & bit)) {
             return;
         }
         GGML_ASSERT(device->external_memory_host);
