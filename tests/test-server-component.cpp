@@ -1098,7 +1098,6 @@ static void test_pcm_f32_to_s16(testing & t) {
 // pos 234, rs_idx 0 ...)"), three recurrent cells
 static void test_tape_follow_gate(testing & t) {
     llama_tape_follow_gate_in box;
-    box.follow       = true;
     box.tail         = 0;
     box.size         = 3;
     box.tail_n_seq   = 1;
@@ -1111,8 +1110,6 @@ static void test_tape_follow_gate(testing & t) {
     g.tail_src = -1;
     t.assert_true("no src set: followed", llama_tape_follow_ok(g));
 
-    g = box; g.follow = false;
-    t.assert_true("LLAMA_SPEC_TAPE_FOLLOW_CELL=0: refused (old behaviour)", !llama_tape_follow_ok(g));
     g = box; g.tail_src = 2;
     t.assert_true("pending copy from another cell: refused", !llama_tape_follow_ok(g));
     g = box; g.tail_n_seq = 2;

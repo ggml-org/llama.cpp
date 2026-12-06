@@ -14,7 +14,6 @@
 #include <cstdint>
 
 struct llama_tape_follow_gate_in {
-    bool     follow       = true;  // LLAMA_SPEC_TAPE_FOLLOW_CELL unset or != 0
     int32_t  tail         = -1;    // cells[seq_id].tail now
     uint32_t size         = 0;     // number of recurrent cells
     size_t   tail_n_seq   = 0;     // cells[tail].seq_id.size()
@@ -25,6 +24,6 @@ struct llama_tape_follow_gate_in {
 
 // true = save_cell may follow the tail (the caller has already handled tail == save_cell)
 static inline bool llama_tape_follow_ok(const llama_tape_follow_gate_in & g) {
-    return g.follow && g.tail >= 0 && (uint32_t) g.tail < g.size && g.tail_n_seq == 1 && g.tail_has_seq &&
+    return g.tail >= 0 && (uint32_t) g.tail < g.size && g.tail_n_seq == 1 && g.tail_has_seq &&
            (g.tail_src < 0 || g.tail_src == g.tail) && g.rs_idx == 0;
 }
