@@ -480,19 +480,6 @@ llama_model_glm5_next::graph::build_hc_pre(
     GGML_ASSERT(hc == 4);
     GGML_ASSERT(hc_fn->ne[1] == hc_mix_dim);
 
-    // G9: rms norm + mixes + pre / post / comb in one node (LLAMA_DSV4_HC_MIX=1); pre | post | comb are views of it
-    static const bool hc_mix_on = [] { const char * e = getenv("LLAMA_DSV4_HC_MIX"); return e && atoi(e) != 0; }();
-    if (hc_mix_on && hc_fn->type == GGML_TYPE_Q8_0 && ggml_is_contiguous(x) && cparams.fused_dsv4_hc_pre && cparams.fused_dsv4_hc_post) {
-        ggml_tensor * mix = ggml_dsv4_hc_mix(ctx0, x, hc_fn, hc_scale, hc_base, norm_rms_eps, hparams.dsv4_hc_eps,
-                (int32_t) hparams.dsv4_hc_sinkhorn_iters);
-        cb(mix, "hc_mix", il);
-        const size_t es = ggml_element_size(mix);
-        ggml_tensor * pre_v = ggml_view_2d(ctx0, mix, hc, nt, hc*es, 0);
-        ggml_tensor * post_v = ggml_view_2d(ctx0, mix, hc, nt, hc*es, hc*nt*es);
-        ggml_tensor * comb_v = ggml_view_3d(ctx0, mix, hc, hc, nt, hc*es, hc*hc*es, 2*hc*nt*es);
-        return { build_hc_pre(x, pre_v, il), post_v, comb_v };
-    }
-
     ggml_tensor * flat = ggml_reshape_2d(ctx0, x, hc_dim, nt);
     ggml_tensor * flat_norm = ggml_rms_norm(ctx0, flat, norm_rms_eps);
     ggml_tensor * mixes = build_lora_mm(hc_fn, flat_norm);
