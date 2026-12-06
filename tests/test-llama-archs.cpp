@@ -1047,6 +1047,55 @@ static std::vector<float> get_logits(
     return ret;
 }
 
+// Virtual models skip fused QKV. Repack the full attention layer after saving the model.
+static void check_qwen4exp_fused_qkv(llama_model * model, const std::vector<llama_token> & tokens,
+                                    const std::vector<float> & logits) {
+    const std::string path = get_tmp_gguf_path();
+    llama_model_save_to_file(model, path.c_str());
+    ggml_context * ctx = nullptr;
+    gguf_context_ptr src(gguf_init_from_file(path.c_str(), { false, &ctx }));
+    ggml_context_ptr tensors(ctx);
+    std::filesystem::remove(path);
+    GGML_ASSERT(src && tensors);
+
+    ggml_tensor * q = ggml_get_tensor(ctx, "blk.1.attn_q.weight");
+    ggml_tensor * k = ggml_get_tensor(ctx, "blk.1.attn_k.weight");
+    ggml_tensor * v = ggml_get_tensor(ctx, "blk.1.attn_v.weight");
+    GGML_ASSERT(q && k && v && q->type == k->type && q->type == v->type);
+    GGML_ASSERT(ggml_is_matrix(q) && ggml_is_matrix(k) && ggml_is_matrix(v));
+    GGML_ASSERT(q->ne[0] == k->ne[0] && q->ne[0] == v->ne[0]);
+
+    const size_t size = ggml_nbytes(q) + ggml_nbytes(k) + ggml_nbytes(v);
+    ggml_context_ptr buf(ggml_init({ ggml_tensor_overhead() + size, nullptr, false }));
+    ggml_tensor * qkv = ggml_new_tensor_2d(buf.get(), q->type, q->ne[0], q->ne[1] + k->ne[1] + v->ne[1]);
+    GGML_ASSERT(ggml_nbytes(qkv) == size);
+    ggml_set_name(qkv, "blk.1.attn_qkv.weight");
+    auto * dst = static_cast<uint8_t *>(qkv->data);
+    for (const auto * t : { q, k, v }) {
+        memcpy(dst, t->data, ggml_nbytes(t));
+        dst += ggml_nbytes(t);
+    }
+
+    gguf_context_ptr fused(gguf_init_empty());
+    gguf_set_kv(fused.get(), src.get());
+    for (int64_t i = 0; i < gguf_get_n_tensors(src.get()); ++i) {
+        auto * t = ggml_get_tensor(ctx, gguf_get_tensor_name(src.get(), i));
+        if (t != q && t != k && t != v) {
+            gguf_add_tensor(fused.get(), t);
+        }
+    }
+    gguf_add_tensor(fused.get(), qkv);
+    const auto close_file = [](FILE * f) { fclose(f); };
+    std::unique_ptr<FILE, decltype(close_file)> file(std::tmpfile(), close_file);
+    GGML_ASSERT(file && gguf_write_to_file_ptr(fused.get(), file.get(), false));
+    rewind(file.get());
+    auto [fused_model, fused_ctx] = get_model_and_ctx(nullptr, file.get(), 0, 0.0f, {});
+    const auto actual = get_logits(fused_model.get(), fused_ctx.get(), tokens);
+    if (actual.size() != logits.size() || !(nmse(logits, actual) < 1e-4)) {
+        throw std::runtime_error("qwen4exp: fused QKV logits differ from separate projections");
+    }
+}
+
 // entries [n/4, n/2) are embd rows, decoded either as token/embd/token chunks or as one mixed batch
 // returns the llama_process() error code
 static int32_t get_logits_mixed(
@@ -1571,6 +1620,9 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                     if (logits_cpu.empty()) {
                         model_and_ctx_cpu = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, stdev, {}, LLAMA_SPLIT_MODE_LAYER, encode);
                         logits_cpu = get_logits(model_and_ctx_cpu.first.get(), model_and_ctx_cpu.second.get(), tokens, encode);
+                        if (arch == LLM_ARCH_QWEN4EXP) {
+                            check_qwen4exp_fused_qkv(model_and_ctx_cpu.first.get(), tokens, logits_cpu);
+                        }
                     }
                     if (dc.split_mode != LLAMA_SPLIT_MODE_TENSOR || llama_arch_supports_sm_tensor(arch)) {
                         test_executed = true;
