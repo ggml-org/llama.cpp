@@ -425,22 +425,6 @@ FLOAT_TYPE dot_a_tile(const a_tile t) {
 #endif
 
 #if defined(DATA_A_Q6_K)
-// Intel: read ql/qh as aligned 32-bit words (the block is 2-byte aligned only); 0 = the 2-byte loads below
-layout (constant_id = 3) const uint Q6K_LOAD32 = 0;
-layout (binding = 0) readonly buffer A_U32Q6 {uint data_a_u32q6[];};
-
-// 16 bytes starting at byte offset off (off % 2 == 0)
-uvec4 q6k_load16(const uint off) {
-    const uint w = off >> 2;
-    // branch-free: 5 loads (the 5th repeats w + 3 when aligned, so it stays inside the block), shift 0 or 16
-    const uint a = (off >> 1) & 1u;
-    const uint w0 = data_a_u32q6[w], w1 = data_a_u32q6[w + 1], w2 = data_a_u32q6[w + 2], w3 = data_a_u32q6[w + 3];
-    const uint w4 = data_a_u32q6[w + 3 + a];
-    const uint sh = a * 16u;
-    const uint m = a * 0xFFFFFFFFu;   // shifting by 32 is undefined: mask the high part instead
-    return uvec4((w0 >> sh) | ((w1 << 16) & m), (w1 >> sh) | ((w2 << 16) & m), (w2 >> sh) | ((w3 << 16) & m), (w3 >> sh) | ((w4 << 16) & m));
-}
-
 // 2-byte loads for Q6_K blocks (210 bytes)
 i32vec4 repack4(uint ib, uint iqs) {
     const uint ib_k = ib / 8;
@@ -453,11 +437,6 @@ i32vec4 repack4(uint ib, uint iqs) {
     const uint qh_shift = ((iqs_k % 32) / 8) * 2;
 
     uvec4 ql, qh;
-    if (Q6K_LOAD32 != 0) {
-        const uint boff = ib_k * 210u;
-        ql = q6k_load16(boff + ql_idx * 4u);
-        qh = q6k_load16(boff + 128u + qh_idx * 4u);
-    } else {
     ql = uvec4( uint32_t(data_a_packed16[ib_k].ql[ql_idx * 2    ]) |
                            (uint32_t(data_a_packed16[ib_k].ql[ql_idx * 2 + 1]) << 16),
                             uint32_t(data_a_packed16[ib_k].ql[ql_idx * 2 + 2]) |
@@ -475,7 +454,6 @@ i32vec4 repack4(uint ib, uint iqs) {
                            (uint32_t(data_a_packed16[ib_k].qh[qh_idx * 2 + 5]) << 16),
                             uint32_t(data_a_packed16[ib_k].qh[qh_idx * 2 + 6]) |
                            (uint32_t(data_a_packed16[ib_k].qh[qh_idx * 2 + 7]) << 16));
-    }
 
     const uint vals0 = (( ql.x >> ql_shift) & 0x0F0F0F0F) |
                        (((qh.x >> qh_shift) & 0x03030303) << 4);

@@ -3732,8 +3732,6 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                     const uint32_t q6_rows = (is_rdna3_or_4 && i >= 4) ? 4u : rm_kq_int;
                     // subgroups in the large workgroup: 4
                     const uint32_t wg_q6 = (w == DMMV_WG_SIZE_SUBGROUP) ? sg_q6 : (sg_q6 * 4u);
-                    // Intel: aligned 32-bit loads of ql/qh (29 Oct 2026)
-                    const uint32_t l32 = (device->vendor_id == VK_VENDOR_ID_INTEL) ? 1u : 0u;
                     // Intel: one 64-weight unit per lane (mul_mat_vecq_q6k_wide.comp, 29 Oct 2026)
                     if (device->vendor_id == VK_VENDOR_ID_INTEL) {
                         const uint32_t wwg = w == DMMV_WG_SIZE_SUBGROUP ? 64u : 128u;
@@ -3746,7 +3744,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                             wsub ? mul_mat_vec_q6kw_q8_1_f32_subgroup_data : mul_mat_vec_q6kw_q8_1_f32_data,
                             "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {wrm, 1, 1}, {wwg, wrm, i+1}, 1, true, wsub, wsg);
                     } else {
-                    ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_q8_1_f32[w][GGML_TYPE_Q6_K][i], "mul_mat_vec_q6_k_q8_1_f32", arr_dmmv_q6_k_q8_1_f32_len[reduc], arr_dmmv_q6_k_q8_1_f32_data[reduc], "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {q6_rows, 1, 1}, {wg_q6, q6_rows, i+1, l32}, 1, true, use_subgroups, sg_q6);
+                    ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_q8_1_f32[w][GGML_TYPE_Q6_K][i], "mul_mat_vec_q6_k_q8_1_f32", arr_dmmv_q6_k_q8_1_f32_len[reduc], arr_dmmv_q6_k_q8_1_f32_data[reduc], "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {q6_rows, 1, 1}, {wg_q6, q6_rows, i+1}, 1, true, use_subgroups, sg_q6);
                     }
                 }
 
