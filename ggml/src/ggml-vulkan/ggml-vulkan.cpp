@@ -351,11 +351,7 @@ static VkDeviceSize ggml_vk_get_max_buffer_range(const ggml_backend_vk_context *
     return range;
 }
 
-static void ggml_vk_wait_for_fence_impl(ggml_backend_vk_context * ctx);
 void ggml_vk_wait_for_fence(ggml_backend_vk_context * ctx) {
-    ggml_vk_wait_for_fence_impl(ctx);
-}
-static void ggml_vk_wait_for_fence_impl(ggml_backend_vk_context * ctx) {
     // Use waitForFences while most of the graph executes. Hopefully the CPU can sleep
     // during this wait.
     if (ctx->almost_ready_fence_pending) {
@@ -18073,12 +18069,7 @@ static int32_t find_first_set(uint32_t x) {
     return ret;
 }
 
-static ggml_status ggml_backend_vk_graph_compute_impl(ggml_backend_t backend, ggml_cgraph * cgraph);
 static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
-    ggml_status st = ggml_backend_vk_graph_compute_impl(backend, cgraph);
-    return st;
-}
-static ggml_status ggml_backend_vk_graph_compute_impl(ggml_backend_t backend, ggml_cgraph * cgraph) {
     VK_LOG_DEBUG("ggml_backend_vk_graph_compute(" << cgraph->n_nodes << " nodes)");
     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
 
