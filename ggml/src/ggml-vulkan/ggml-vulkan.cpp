@@ -3061,7 +3061,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             if (!tc.empty()) create_mm_pipelines(key, tc, name, len, data, pc_size, pc, identity, false, false, 0, false, true);
         };
 
-        // own workgroup denominators: the float coopmat tile overrides (Intel GGML_VK_CM1_WTQ_*, and the A770 default)
+        // own workgroup denominators: the float coopmat tile override (the A770 default)
         // change s/m/l_mmq_wg_denoms, and a grid for other tile sizes leaves outputs unwritten (29 Oct 2026)
         const std::array<uint32_t, 3> s_mmq_cm1_int_denoms = { s_warptile_mmq_cm1_int[1], s_warptile_mmq_cm1_int[2], 1 };
         const std::array<uint32_t, 3> m_mmq_cm1_int_denoms = { m_warptile_mmq_cm1_int[1], m_warptile_mmq_cm1_int[2], 1 };
