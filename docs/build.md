@@ -89,6 +89,21 @@ cmake --build build --config Release
         cmake --preset x64-windows-llvm-release
         cmake --build build-x64-windows-llvm-release
         ```
+- Building for Windows with the GNU ABI (MinGW-w64, GCC) is supported, with two caveats:
+
+    - `_WIN32_WINNT` must be set explicitly. `vendor/cpp-httplib` calls `CreateFile2`, which MinGW only declares for `_WIN32_WINNT >= 0x0602`, so the build fails with `'::CreateFile2' has not been declared` without it:
+
+      ```bash
+      cmake -S . -B build -G Ninja \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++ \
+        -DCMAKE_C_FLAGS="-D_WIN32_WINNT=0x0A00" \
+        -DCMAKE_CXX_FLAGS="-D_WIN32_WINNT=0x0A00"
+      cmake --build build --target llama-cli -j
+      ```
+
+    - The linker emits `.rsrc merge failure: multiple non-default manifests` once per executable. This is expected and harmless: `cmake/win-app.cmake` embeds `common/win-app.manifest` through a generated `.rc`, and the MinGW runtime also provides a default manifest, so `ld` cannot merge the two. The custom manifest still ends up in the binary (it is visible as UTF-8 text in the `.rsrc` section, e.g. `longPathAware`), so the warning can be ignored.
+
 - If you want HTTPS/TLS features, you may install OpenSSL development libraries. If not installed, the project will build and run without SSL support.
   - **Debian / Ubuntu:** `sudo apt-get install libssl-dev`
   - **Fedora / RHEL / Rocky / Alma:** `sudo dnf install openssl-devel`
