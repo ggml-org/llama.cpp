@@ -62,17 +62,9 @@ static __dpct_inline__ float vec_dot_iq1_s_q8_1_moe(const void * __restrict__ vb
 // every row count, so it does not consult this threshold.
 static constexpr int Q4_K_MMVQ_ROW_PAIR_MIN_NROWS = 6272;
 
-// Running-sum budget per work-item for the Q4_K multi-column kernels (GGML_SYCL_MMVQ_MAX_ACC, default 6; 0 = off).
+// Running-sum budget per work-item for the Q4_K multi-column kernels (6).
 // Measured on an Arc A770 (m=4096, k=14336, us/run): 3 cols x 2 rows 156, 4 x 2 607, 5 x 1 243, 8 x 1 2060: past
 // ~6 sums the kernel spills. Within the budget a launch uses one row per sub-group, larger ones are split by columns.
-static int ggml_sycl_mmvq_max_acc() {
-    static const int v = [] {
-        const char * e = getenv("GGML_SYCL_MMVQ_MAX_ACC");
-        return e ? atoi(e) : 6;
-    }();
-    return v;
-}
-
 template <typename reorder_vec_dot_q_sycl>
 static void mul_mat_vec_q_reorder(const void * __restrict__ vx, const void * __restrict__ vy, float * __restrict__ dst,
                                   const int ncols, const int nrows, const sycl::nd_item<3> & nd_item) {
@@ -1928,8 +1920,8 @@ static void reorder_mul_mat_vec_q4_k_q8_1_sycl_switch_ncols(
                                             stride_col_dst, GGML_GLU_OP_SWIGLU, stream)) {
         return;
     }
-    const int max_acc = ggml_sycl_mmvq_max_acc();
-    if (max_acc > 0 && ncols_dst > 1) {
+    constexpr int max_acc = 6;
+    if (ncols_dst > 1) {
         if (ncols_dst > max_acc) {
             // split by columns: each part reads the weights again, but stays in registers
             const int a = (ncols_dst + 1) / 2;
