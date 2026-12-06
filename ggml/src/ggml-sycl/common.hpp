@@ -149,6 +149,13 @@ static inline bool ggml_sycl_src1_f16_ok(const ggml_tensor * dst) {
     return g_ggml_sycl_dynamic_precision != GGML_SYCL_DYNAMIC_PRECISION_F32 &&
            (src1_prec == GGML_PREC_UNDEFINED || src1_prec >= GGML_PREC_F16);
 }
+
+// [TAG_GGML_PREC] q8_1 kernels keep the src1 block scale and sum in f16, which lacks the range of an F32 or BF16 request
+static inline bool ggml_sycl_src1_q8_1_ok(const ggml_tensor * dst) {
+    const int32_t src1_prec = ggml_sycl_src1_prec(dst);
+    return src1_prec == GGML_PREC_UNDEFINED || src1_prec >= GGML_PREC_F16;
+}
+
 extern int g_ggml_sycl_enable_flash_attention;
 extern int g_ggml_sycl_dev2dev_memcpy;
 extern int g_ggml_sycl_fa_onednn;

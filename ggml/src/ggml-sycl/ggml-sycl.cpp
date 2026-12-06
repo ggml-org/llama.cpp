@@ -7456,7 +7456,7 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
         // GGML_SYCL_MOE_TILES_REORDER=1: reordered Q4_K experts through their own tiled kernel
         static const bool moe_tiles_reorder = [] { const char * e = getenv("GGML_SYCL_MOE_TILES_REORDER"); return e && atoi(e) != 0; }();
         const bool tiles_layout_ok = !src0_reordered || (moe_tiles_reorder && src0->type == GGML_TYPE_Q4_K);
-        if (!grouped && moe_tiles && 100 * n_routed_rows >= moe_min_rows_pct * n_as && tiles_layout_ok && ggml_sycl_moe_tiles_supported(src0->type) && src1->type == GGML_TYPE_F32 &&
+        if (!grouped && moe_tiles && ggml_sycl_src1_q8_1_ok(dst) && 100 * n_routed_rows >= moe_min_rows_pct * n_as && tiles_layout_ok && ggml_sycl_moe_tiles_supported(src0->type) && src1->type == GGML_TYPE_F32 &&
             dst->type == GGML_TYPE_F32 && ne10 == ne00 && ne00 % ggml_blck_size(src0->type) == 0 &&
             ne0 == ne01 && nb1 == (int64_t) sizeof(float)*ne0) {
             const int    src1_padded_cols = GGML_PAD((int) ne10, MATRIX_ROW_PADDING);
