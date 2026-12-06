@@ -3080,6 +3080,26 @@ static struct llama_sampler * llama_sampler_grammar_clone(const struct llama_sam
     return result;
 }
 
+// copy only the grammar state: dst may be a backend grammar sampler whose mask rows
+// are owned by the current sampling graph and must survive the copy
+// (the free-and-transplant fallback would replace them with the src's empty rows,
+// leaving the graph reading stale masks)
+static void llama_sampler_grammar_copy_state(const struct llama_sampler * src, struct llama_sampler * dst) {
+    const auto * sctx_src = (const llama_sampler_grammar *) src->ctx;
+    auto * sctx_dst = (llama_sampler_grammar *) dst->ctx;
+
+    if (sctx_src->grammar) {
+        // reconstruct the grammar state in place (no assignment operator);
+        // dst keeps its own backend mask rows, which the current sampling graph references
+        delete sctx_dst->grammar;
+        sctx_dst->grammar = new llama_grammar(*sctx_src->grammar);
+    }
+
+    // pending per-row masks were computed for the old state
+    sctx_dst->row_masks.clear();
+    sctx_dst->row_masks_set = false;
+}
+
 static void llama_sampler_grammar_free(struct llama_sampler * smpl) {
     const auto * ctx = (llama_sampler_grammar *) smpl->ctx;
 
@@ -3317,7 +3337,7 @@ static struct llama_sampler_i llama_sampler_grammar_i = {
     /* .backend_apply     = */ llama_sampler_grammar_backend_apply,
     /* .backend_set_input = */ llama_sampler_grammar_backend_set_input,
     /* .backend_reset     = */ llama_sampler_grammar_backend_reset,
-    /* .copy_state        = */ nullptr,
+    /* .copy_state        = */ llama_sampler_grammar_copy_state,
     /* .accept_gen         = */ llama_sampler_grammar_accept_gen,
 };
 
