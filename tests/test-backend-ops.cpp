@@ -10624,15 +10624,19 @@ struct test_flash_attn_ext_large_logits : public test_flash_attn_ext {
 struct test_flash_attn_ext_mask_bcast : public test_flash_attn_ext {
     using test_flash_attn_ext::test_flash_attn_ext;
 
+    virtual std::array<int64_t, 2> mask_ne23() {
+        return {2, 2};
+    }
+
     std::string vars() override {
-        return test_flash_attn_ext::vars() + ",mask_ne23=[2,2]";
+        return test_flash_attn_ext::vars() + ",mask_ne23=" + var_to_str(mask_ne23());
     }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * ref = test_flash_attn_ext::build_graph(ctx);
         ggml_set_name(ref, "ref");
 
-        ggml_tensor * m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kv, nb, 2, 2);
+        ggml_tensor * m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kv, nb, mask_ne23()[0], mask_ne23()[1]);
         ggml_set_name(m, "m");
 
         ggml_tensor * out = ggml_flash_attn_ext(ctx, ref->src[0], ref->src[1], ref->src[2], m, 1.0f/sqrtf(hsk), max_bias, logit_softcap);
@@ -10641,6 +10645,54 @@ struct test_flash_attn_ext_mask_bcast : public test_flash_attn_ext {
         ggml_set_name(out, "out");
 
         return out;
+    }
+};
+
+// a single mask for all Q heads and sequences
+struct test_flash_attn_ext_mask_bcast_all : public test_flash_attn_ext_mask_bcast {
+    using test_flash_attn_ext_mask_bcast::test_flash_attn_ext_mask_bcast;
+
+    std::array<int64_t, 2> mask_ne23() override {
+        return {1, 1};
+    }
+};
+
+// causal sequences of different lengths packed into one batch, the mask columns past the tokens are padding
+// the last token is a sequence of its own in the last KV cell, only the last row of the partial last Q tile reaches that KV block
+struct test_flash_attn_ext_packed_causal : public test_flash_attn_ext {
+    using test_flash_attn_ext::test_flash_attn_ext;
+
+    std::string vars() override {
+        return test_flash_attn_ext::vars() + ",packed_causal";
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_flash_attn_ext::initialize_tensors(ctx);
+
+        static const int64_t seq_len[] = { 37, 3, 220, 64, 129, 1, 80, 17 };
+        constexpr int64_t n_seq_len = sizeof(seq_len)/sizeof(seq_len[0]);
+
+        ggml_tensor * m = ggml_get_tensor(ctx, "m");
+        std::vector<ggml_fp16_t> data(ggml_nelements(m));
+        for (int64_t i3 = 0; i3 < m->ne[3]; ++i3) {
+            for (int64_t i2 = 0; i2 < m->ne[2]; ++i2) {
+                int64_t is  = i3; // different packing per stream
+                int64_t is0 = 0;  // first token of the current sequence
+                for (int64_t i1 = 0; i1 < m->ne[1]; ++i1) {
+                    if (i1 - is0 >= seq_len[is % n_seq_len]) {
+                        is0 = i1;
+                        is++;
+                    }
+                    const bool last = i1 == m->ne[1] - 1;
+                    for (int64_t i0 = 0; i0 < m->ne[0]; ++i0) {
+                        const int64_t i = ((i3*m->ne[2] + i2)*m->ne[1] + i1)*m->ne[0] + i0;
+                        const bool visible = last ? i0 == m->ne[0] - 1 : i0 >= is0 && i0 <= i1;
+                        data[i] = ggml_fp32_to_fp16(visible ? 0.0f : -INFINITY);
+                    }
+                }
+            }
+        }
+        ggml_backend_tensor_set(m, data.data(), 0, data.size()*sizeof(ggml_fp16_t));
     }
 };
 
@@ -15589,6 +15641,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (bool sinks : { false, true }) {
         for (ggml_type type : { GGML_TYPE_F16, GGML_TYPE_Q8_0 }) {
             test_cases.emplace_back(new test_flash_attn_ext_mask_bcast(128, 128, 4, {8, 4}, 1024, 32, true, sinks, 0, 0, GGML_PREC_F32, type, type));
+            test_cases.emplace_back(new test_flash_attn_ext_mask_bcast_all(128, 128, 4, {8, 4}, 1024, 32, true, sinks, 0, 0, GGML_PREC_F32, type, type));
         }
     }
 
@@ -15673,6 +15726,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_flash_attn_ext_large_logits(256, 256,  4, {4, 1}, 1024, 75, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
     test_cases.emplace_back(new test_flash_attn_ext_large_logits(256, 256,  4, {4, 1}, 1024, 75, true, false, 0, 10.0f, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
     test_cases.emplace_back(new test_flash_attn_ext_large_logits(256, 256,  4, {4, 1}, 1024, 75, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_BF16, GGML_TYPE_BF16));
+
+    // FLASH_ATTN_EXT: packed causal sequences, the query count is not a multiple of the tile size
+    for (int nr2 : { 1, 4 }) {
+        for (int nh : { 2, 8 }) {
+            test_cases.emplace_back(new test_flash_attn_ext_packed_causal(128, 128, nh, {nr2, 2}, 1024,  300, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+            test_cases.emplace_back(new test_flash_attn_ext_packed_causal(128, 128, nh, {nr2, 1}, 1536, 1100, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+        }
+    }
 
     test_cases.emplace_back(new test_cross_entropy_loss     (GGML_TYPE_F32, {   10, 5, 4, 3}));
     test_cases.emplace_back(new test_cross_entropy_loss     (GGML_TYPE_F32, {30000, 1, 1, 1}));
