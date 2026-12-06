@@ -3757,7 +3757,6 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 #if defined(GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT)
             if (device->integer_dot_product) {
                 uint32_t subgroup_size_int = (device->vendor_id == VK_VENDOR_ID_INTEL && device->subgroup_size_control) ? device->subgroup_min_size : device->subgroup_size;
-                if (device->vendor_id == VK_VENDOR_ID_INTEL && getenv("GGML_VK_MMVQ_SG")) { subgroup_size_int = (uint32_t) atoi(getenv("GGML_VK_MMVQ_SG")); }
                 const uint32_t wg_size_subgroup_int = (w == DMMV_WG_SIZE_SUBGROUP) ? subgroup_size_int : (subgroup_size_int * 4);
 
                 const struct {
@@ -3803,25 +3802,20 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                 }
                 {
                     // Intel Xe1: subgroup 32 for 1-3 columns (A770: 15-16% faster than the minimum size 8; 27 Oct 2026)
-                    static const bool q6k_sg32 = [] { const char * e = getenv("GGML_VK_Q6K_SG32"); return !e || atoi(e) != 0; }();
-                    const bool sg32 = q6k_sg32 && device->vendor_id == VK_VENDOR_ID_INTEL && device->architecture == INTEL_XE1 &&
-                                      device->subgroup_size_control && device->subgroup_max_size >= 32 && i < 3 && !getenv("GGML_VK_MMVQ_SG");
+                    const bool sg32 = device->vendor_id == VK_VENDOR_ID_INTEL && device->architecture == INTEL_XE1 &&
+                                      device->subgroup_size_control && device->subgroup_max_size >= 32 && i < 3;
                     const uint32_t sg_q6 = sg32 ? 32u : subgroup_size_int;
                     // upstream row choice (four rows above four columns on RDNA3/4), was rm_int_n before the Dec 2026 merge
                     const uint32_t q6_rows = (is_rdna3_or_4 && i >= 4) ? 4u : rm_kq_int;
-                    // GGML_VK_Q6K_WGMUL: subgroups in the large workgroup (default 4)
-                    static const uint32_t q6k_wgmul = [] { const char * e = getenv("GGML_VK_Q6K_WGMUL"); return e ? (uint32_t) atoi(e) : 4u; }();
-                    const uint32_t wg_q6 = (w == DMMV_WG_SIZE_SUBGROUP) ? sg_q6 : (sg_q6 * q6k_wgmul);
+                    // subgroups in the large workgroup: 4
+                    const uint32_t wg_q6 = (w == DMMV_WG_SIZE_SUBGROUP) ? sg_q6 : (sg_q6 * 4u);
                     // Intel: aligned 32-bit loads of ql/qh (29 Oct 2026)
-                    static const bool q6k_load32 = [] { const char * e = getenv("GGML_VK_Q6K_LOAD32"); return !e || atoi(e) != 0; }();
-                    const uint32_t l32 = (q6k_load32 && device->vendor_id == VK_VENDOR_ID_INTEL) ? 1u : 0u;
-                    // Intel: one 64-weight unit per lane (mul_mat_vecq_q6k_wide.comp; GGML_VK_Q6K_WIDE=1, 29 Oct 2026)
-                    static const bool q6k_wide = [] { const char * e = getenv("GGML_VK_Q6K_WIDE"); return !e || atoi(e) != 0; }();  // default on (Intel only below)
-                    if (q6k_wide && device->vendor_id == VK_VENDOR_ID_INTEL) {
-                        static const uint32_t wwg_env = [] { const char * e = getenv("GGML_VK_Q6K_WIDE_WG"); return e ? (uint32_t) atoi(e) : 0u; }();
-                        const uint32_t wwg = wwg_env ? wwg_env : (w == DMMV_WG_SIZE_SUBGROUP ? 64u : 128u);
-                        static const uint32_t wrm = [] { const char * e = getenv("GGML_VK_Q6K_WIDE_RM"); return e ? (uint32_t) atoi(e) : 1u; }();
-                        static const uint32_t wsg = [] { const char * e = getenv("GGML_VK_Q6K_WIDE_SG"); return e ? (uint32_t) atoi(e) : 16u; }();
+                    const uint32_t l32 = (device->vendor_id == VK_VENDOR_ID_INTEL) ? 1u : 0u;
+                    // Intel: one 64-weight unit per lane (mul_mat_vecq_q6k_wide.comp, 29 Oct 2026)
+                    if (device->vendor_id == VK_VENDOR_ID_INTEL) {
+                        const uint32_t wwg = w == DMMV_WG_SIZE_SUBGROUP ? 64u : 128u;
+                        const uint32_t wrm = 1u;
+                        const uint32_t wsg = 16u;
                         // subgroupAdd + shared memory across subgroups works for any workgroup size
                         const bool wsub = use_subgroups;
                         ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_q8_1_f32[w][GGML_TYPE_Q6_K][i], "mul_mat_vec_q6kw_q8_1_f32",
