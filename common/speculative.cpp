@@ -3449,25 +3449,15 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
     // full. A long draft that the model does not follow costs a whole verify batch (B70: ~4 ms per token); with the ramp
     // a divergence costs N tokens and a real copy reaches n_max after a few rounds.
     const int ramp_start = [] { const char * e = std::getenv("LLAMA_NGRAM_MOD_RAMP"); return e ? std::max(0, atoi(e)) : 0; }();
-    // LLAMA_NGRAM_MOD_RAMP_MULT=M (default 2, the doubling above): the factor of the ramp. Where a verify batch costs
-    // little per token and much per batch (very long drafts through the prompt-size kernels), 4 or 8 reaches n_max in
-    // fewer batches
-    const int ramp_mult = [] { const char * e = std::getenv("LLAMA_NGRAM_MOD_RAMP_MULT"); return e ? std::max(2, atoi(e)) : 2; }();
     // LLAMA_NGRAM_MOD_RESYNC=T (0 = off): copy drafting across edit points (common/ngram-resync.h). After a draft that
     // followed the source for a while is rejected at a token, the drafter follows the source behind that token and
     // drafts from it again as soon as the text is seen to join it (2 or more tokens in a row), instead of waiting until
     // the last n_match tokens of the text match again; T = draft rounds to wait for that at one edit point (6 is a good
-    // value; the other drafter works meanwhile). A draft counts as a copy when LLAMA_NGRAM_MOD_RESYNC_RUN drafted
-    // tokens (default 16) were accepted in a row up to the rejection.
+    // value; the other drafter works meanwhile). A draft counts as a copy when 16 drafted
+    // tokens were accepted in a row up to the rejection.
     // With the switch the drafter applies the caller's draft limit itself, so the ramp and the statistics see the
     // length that was really verified.
     const int resync_tries = [] { const char * e = std::getenv("LLAMA_NGRAM_MOD_RESYNC"); return e ? std::max(0, atoi(e)) : 0; }();
-    const int resync_run   = [] { const char * e = std::getenv("LLAMA_NGRAM_MOD_RESYNC_RUN"); return e ? std::max(1, atoi(e)) : 16; }();
-    // LLAMA_NGRAM_MOD_SOFT=S (0 = off; with LLAMA_NGRAM_MOD_RAMP): a soft cap below n_max. The ramp stops at S until a draft
-    // of at least S tokens was fully accepted, and a partly accepted draft longer than S sends it back to S (a rejection
-    // under half still goes back to the ramp start). For n_max 255 on verbatim copies without the long rejected drafts
-    // of edits with scattered changes.
-    const int ramp_soft = [] { const char * e = std::getenv("LLAMA_NGRAM_MOD_SOFT"); return e ? std::max(0, atoi(e)) : 0; }();
 
     common_speculative_impl_ngram_mod(
             const common_params_speculative & params,
@@ -3647,7 +3637,7 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
         // LLAMA_NGRAM_MOD_RESYNC: move the source-aligned key along the verified draft
         bool rs_edit = false;
         if (resync_tries > 0 && sinfo.n_draft_last > 0) {
-            const auto ev = sinfo.rs.on_accept(n_accepted, (size_t) resync_run, resync_tries);
+            const auto ev = sinfo.rs.on_accept(n_accepted, 16, resync_tries);
             // a draft that ends at an edit point of a copy is no sign of a bad table (the low-acceptance reset below)
             rs_edit = ev == common_ngram_resync::EV_EDIT;
         }
@@ -3657,14 +3647,9 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
             const double f_acc = (double)n_accepted / (double)sinfo.n_draft_last;
             if (ramp_start > 0) {
                 if ((size_t) n_accepted >= sinfo.n_draft_last) {
-                    sinfo.n_cap = std::min<int>(params.n_max, std::max(sinfo.n_cap, ramp_start) * ramp_mult);
-                    if (ramp_soft > 0 && sinfo.n_draft_last < (size_t) ramp_soft) {
-                        sinfo.n_cap = std::min(sinfo.n_cap, ramp_soft);
-                    }
+                    sinfo.n_cap = std::min<int>(params.n_max, std::max(sinfo.n_cap, ramp_start) * 2);
                 } else if (f_acc < 0.5) {
                     sinfo.n_cap = ramp_start;
-                } else if (ramp_soft > 0 && sinfo.n_cap > ramp_soft) {
-                    sinfo.n_cap = ramp_soft;
                 }
             }
             if (f_acc < 0.25 && !rs_edit) {
