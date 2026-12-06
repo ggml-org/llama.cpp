@@ -667,28 +667,25 @@ void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_tensor * dst
         return;
     }
 
-    static const int win = ggml_sycl_get_env("GGML_SYCL_FA_WINDOW", 1);
     ggml_tensor * Q    = dst->src[0];
     ggml_tensor * K    = dst->src[1];
     ggml_tensor * V    = dst->src[2];
     ggml_tensor * mask = dst->src[3];
-    // 1: prompt batches (>= 32 query rows); 2: also small batches (decode, MTP verify), where the window also keeps
-    // dec2 work-groups from idling on a masked range (one small kernel + one device-to-host read per graph)
-    if (!win || !mask || !Q || !K || !V || (Q->ne[1] < 32 && win < 2) || mask->type != GGML_TYPE_F16 || K->ne[1] < 4096 ||
+    // prompt batches (>= 32 query rows)
+    if (!mask || !Q || !K || !V || Q->ne[1] < 32 || mask->type != GGML_TYPE_F16 || K->ne[1] < 4096 ||
         mask->ne[0] != K->ne[1] || V->ne[1] != K->ne[1] || mask->ne[2] != 1 || mask->ne[3] != 1 || K->ne[3] != 1 ||
         V->ne[3] != 1 || ggml_get_op_params_i32(dst, 4) > 0) {
         ggml_sycl_flash_attn_ext_impl(ctx, dst);
         return;
     }
-    // arc/prompt-attn: GGML_SYCL_FA_TAIL_SKIP (default 1, =0 off). Only a mask made by LLAMA_KQ_MASK_TAIL=1 can take
+    // arc/prompt-attn: only a mask made by LLAMA_KQ_MASK_TAIL=1 can take
     // it (without that switch no FA mask is a PAD node, so the path below is unchanged): the mask is the uploaded tail
     // left-padded with lp0 zero columns, i.e. columns [0, lp0) are visible to every row, from the cells on the host.
     // Hidden columns can then only lie in [lp0, n_kv); with lp0 * 4 > 3 * n_kv the window keeps more than three
     // quarters (w0 = 0, w1 >= lp0) and compaction keeps n_kv_g >= lp0 columns, so both are certain to decline: skip
     // their mask scans and host waits and run the same kernel they would fall through to.
     {
-        static const int tail_skip = ggml_sycl_get_env("GGML_SYCL_FA_TAIL_SKIP", 1);
-        if (tail_skip && mask->op == GGML_OP_PAD && mask->src[0] != nullptr && ggml_get_op_params_i32(mask, 8) == 0) {
+        if (mask->op == GGML_OP_PAD && mask->src[0] != nullptr && ggml_get_op_params_i32(mask, 8) == 0) {
             const int32_t lp0 = ggml_get_op_params_i32(mask, 0);
             bool          other_pad = ggml_get_op_params_i32(mask, 1) != 0;
             for (int i = 2; i < 8; ++i) {
@@ -707,7 +704,7 @@ void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_tensor * dst
         // arc/mask-tail-mem: the same decision for a LLAMA_KQ_MASK_TAIL=2 mask (a full input whose first col0 columns
         // were written as one all-visible row broadcast to every row; see ggml_sycl_mask_tail_prefix)
         int64_t mt_col0 = 0;
-        if (tail_skip && ggml_sycl_mask_tail_prefix(ctx.device, mask, &mt_col0) && mt_col0 > 0 && mt_col0 * 4 > K->ne[1] * 3) {
+        if (ggml_sycl_mask_tail_prefix(ctx.device, mask, &mt_col0) && mt_col0 > 0 && mt_col0 * 4 > K->ne[1] * 3) {
             static std::atomic<int> n_log2[GGML_SYCL_MAX_DEVICES] = {};
             if (n_log2[ctx.device]++ < 2) {
                 fprintf(stderr, "[sycl] %s: card %d: GGML_SYCL_FA_TAIL_SKIP: mask tail =2, prefix of %lld of %lld columns all visible, window / compact skipped\n",
