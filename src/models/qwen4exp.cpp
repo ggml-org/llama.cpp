@@ -1082,6 +1082,15 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
 
     const auto * mctx_cur = inp->mctx;
 
+    // scale the cache inputs as the dense path does, so a quantized (e.g. FP8) K/V cache round-trips
+    if (ggml_tensor * k_scale = mctx_cur->get_k_scale(il)) {
+        k_cur = ggml_div(ctx0, k_cur, k_scale);
+    }
+
+    if (ggml_tensor * v_scale = mctx_cur->get_v_scale(il)) {
+        v_cur = ggml_div(ctx0, v_cur, v_scale);
+    }
+
     // store to KV cache
     {
         const auto & k_idxs = inp->get_k_idxs();
@@ -1110,7 +1119,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         q = ggml_pad(ctx0, q, 0, 0, n_group*sel_rows->ne[1] - n_tokens, 0);
         cb(q, "q_qsa", il);
 
-        cur = build_attn_mha(q, k, v, sel, sel_rows, nullptr, nullptr, nullptr, nullptr, 0, kq_scale, il);
+        cur = build_attn_mha(q, k, v, sel, sel_rows, nullptr, nullptr, nullptr, nullptr, 0, kq_scale, il,
+            mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
         cur = ggml_view_2d(ctx0, cur, cur->ne[0], n_tokens, cur->nb[1], 0);
     } else {
         // the selection replaces the kq_mask: split it into the streams of the K view
@@ -1120,6 +1130,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         cb(sel, "kq_mask_qsa", il);
 
         cur = build_attn_mha(q, k, v, sel, nullptr, nullptr, nullptr, nullptr, nullptr, n_sel, kq_scale, il);
+        cur = build_attn_mha(q, k, v, sel, nullptr, nullptr, nullptr, nullptr, nullptr, n_sel, kq_scale, il,
+            mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
     }
     cb(cur, "kqv_out", il);
 
