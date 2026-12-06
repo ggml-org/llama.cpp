@@ -380,8 +380,8 @@ static __global__ void loop_ctrl_down_f32(
 
     __shared__ float2 s_ss[32];
     __shared__ float2 s_dd[32];
-    ss = block_reduce<block_reduce_method::SUM, block_size>(ss, s_ss);
-    dd = block_reduce<block_reduce_method::SUM, block_size>(dd, s_dd);
+    ss = block_reduce<block_reduce_method::SUM, block_size, true>(ss, s_ss);
+    dd = block_reduce<block_reduce_method::SUM, block_size, true>(dd, s_dd);
 
     if (tid == 0) {
         gate[t*gate_s1 + r] = rsqrtf(ss.x/n + eps)*dd.x + rsqrtf(ss.y/n + eps)*dd.y;
