@@ -117,8 +117,11 @@ kernel.def target(@ggml_mmvrocmfp4_gfx11_wave64) export("ggml_mul_mat_vec_rocmfp
         %tab = index.add %m2, %extra : index
         %tabi = index.cast %tab : index to i32
         %tabf = scalar.sitofp %tabi : i32 to f32
+        // kvalues_rocmfp4 = {0,1,2,3,4,6,8,10, 0,-1,-2,-3,-4,-6,-8,-10}: the high half is the
+        // negation of the same table, not a constant
         %neg = scalar.constant -1.0 : f32
-        %coded = scf.select %is_hi, %neg, %tabf : f32
+        %tabneg = scalar.mulf %tabf, %neg : f32
+        %coded = scf.select %is_hi, %tabneg, %tabf : f32
         // activation value x[kb*32 + v]
         %xai = index.mul %kb, %c32 : index
         %xa = index.add %xai, %v : index
