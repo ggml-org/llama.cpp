@@ -15282,6 +15282,21 @@ void ggml_vk_leaky_relu(ggml_backend_vk_context * ctx, vk_context& subctx, const
     ggml_vk_op_f32(ctx, subctx, src0, nullptr, nullptr, nullptr, dst, GGML_OP_LEAKY_RELU, std::move(p));
 }
 
+// Grows by at least 1.5x, rounded up to 16 MiB, so a deep fill does not resize on almost every graph.
+static void ggml_vk_grow_prealloc(ggml_backend_vk_context * ctx, vk_buffer & buf, size_t need) {
+    const size_t old_sz = buf != nullptr ? buf->size : 0;
+    if (buf != nullptr) {
+        ggml_vk_destroy_buffer(buf);
+    }
+    size_t want = need;
+    if (old_sz > 0) {
+        want = std::max(want, old_sz + old_sz / 2);
+    }
+    want = (want + ((size_t) 16 << 20) - 1) & ~(((size_t) 16 << 20) - 1);
+    want = std::max(std::min(want, (size_t) ctx->device->max_buffer_size), need);
+    buf = ggml_vk_create_buffer_device(ctx->device, want);
+}
+
 void ggml_vk_preallocate_buffers(ggml_backend_vk_context * ctx, vk_context subctx) {
 #if defined(GGML_VULKAN_RUN_TESTS)
     const std::vector<size_t> vals {
@@ -15386,42 +15401,12 @@ void ggml_vk_preallocate_buffers(ggml_backend_vk_context * ctx, vk_context subct
     if (ctx->prealloc_x == nullptr || (ctx->prealloc_size_x > 0 && ctx->prealloc_x->size < ctx->prealloc_size_x)) {
         VK_LOG_MEMORY("ggml_vk_preallocate_buffers(x_size: " << ctx->prealloc_size_x << ")");
         // Resize buffer
-        // GLM bug pass I11 (5 Nov 2026): at depth this is asked for a few MiB more on almost every graph (568
-        // resizes of prealloc_x in one 332K fill), each a GPU sync plus a free and a fresh allocation; grow by
-        // half again at least, rounded up to 16 MiB, so a deep fill resizes a dozen times instead
-        const size_t old_sz_x = ctx->prealloc_x != nullptr ? ctx->prealloc_x->size : 0;
-        if (ctx->prealloc_x != nullptr) {
-            ggml_vk_destroy_buffer(ctx->prealloc_x);
-        }
-        {
-            size_t want = ctx->prealloc_size_x;
-            if (old_sz_x > 0) {
-                want = std::max(want, old_sz_x + old_sz_x / 2);
-            }
-            want = (want + ((size_t) 16 << 20) - 1) & ~(((size_t) 16 << 20) - 1);
-            want = std::max(std::min(want, (size_t) ctx->device->max_buffer_size), (size_t) ctx->prealloc_size_x);
-            ctx->prealloc_x = ggml_vk_create_buffer_device(ctx->device, want);
-        }
+        ggml_vk_grow_prealloc(ctx, ctx->prealloc_x, ctx->prealloc_size_x);
     }
     if (ctx->prealloc_y == nullptr || (ctx->prealloc_size_y > 0 && ctx->prealloc_y->size < ctx->prealloc_size_y)) {
         VK_LOG_MEMORY("ggml_vk_preallocate_buffers(y_size: " << ctx->prealloc_size_y << ")");
         // Resize buffer
-        // GLM bug pass I11 (5 Nov 2026): at depth this is asked for a few MiB more on almost every graph (568
-        // resizes of prealloc_x in one 332K fill), each a GPU sync plus a free and a fresh allocation; grow by
-        // half again at least, rounded up to 16 MiB, so a deep fill resizes a dozen times instead
-        const size_t old_sz_y = ctx->prealloc_y != nullptr ? ctx->prealloc_y->size : 0;
-        if (ctx->prealloc_y != nullptr) {
-            ggml_vk_destroy_buffer(ctx->prealloc_y);
-        }
-        {
-            size_t want = ctx->prealloc_size_y;
-            if (old_sz_y > 0) {
-                want = std::max(want, old_sz_y + old_sz_y / 2);
-            }
-            want = (want + ((size_t) 16 << 20) - 1) & ~(((size_t) 16 << 20) - 1);
-            want = std::max(std::min(want, (size_t) ctx->device->max_buffer_size), (size_t) ctx->prealloc_size_y);
-            ctx->prealloc_y = ggml_vk_create_buffer_device(ctx->device, want);
-        }
+        ggml_vk_grow_prealloc(ctx, ctx->prealloc_y, ctx->prealloc_size_y);
         ctx->prealloc_y_last_pipeline_used = nullptr;
         ctx->prealloc_y_last_tensor_used = nullptr;
         ctx->prealloc_y_last_k_padded = false;
@@ -15429,22 +15414,7 @@ void ggml_vk_preallocate_buffers(ggml_backend_vk_context * ctx, vk_context subct
     if (ctx->prealloc_split_k == nullptr || (ctx->prealloc_size_split_k > 0 && ctx->prealloc_split_k->size < ctx->prealloc_size_split_k)) {
         VK_LOG_MEMORY("ggml_vk_preallocate_buffers(split_k_size: " << ctx->prealloc_size_split_k << ")");
         // Resize buffer
-        // GLM bug pass I11 (5 Nov 2026): at depth this is asked for a few MiB more on almost every graph (568
-        // resizes of prealloc_x in one 332K fill), each a GPU sync plus a free and a fresh allocation; grow by
-        // half again at least, rounded up to 16 MiB, so a deep fill resizes a dozen times instead
-        const size_t old_sz_split_k = ctx->prealloc_split_k != nullptr ? ctx->prealloc_split_k->size : 0;
-        if (ctx->prealloc_split_k != nullptr) {
-            ggml_vk_destroy_buffer(ctx->prealloc_split_k);
-        }
-        {
-            size_t want = ctx->prealloc_size_split_k;
-            if (old_sz_split_k > 0) {
-                want = std::max(want, old_sz_split_k + old_sz_split_k / 2);
-            }
-            want = (want + ((size_t) 16 << 20) - 1) & ~(((size_t) 16 << 20) - 1);
-            want = std::max(std::min(want, (size_t) ctx->device->max_buffer_size), (size_t) ctx->prealloc_size_split_k);
-            ctx->prealloc_split_k = ggml_vk_create_buffer_device(ctx->device, want);
-        }
+        ggml_vk_grow_prealloc(ctx, ctx->prealloc_split_k, ctx->prealloc_size_split_k);
     }
     if (ctx->prealloc_add_rms_partials == nullptr || (ctx->prealloc_size_add_rms_partials > 0 && ctx->prealloc_add_rms_partials->size < ctx->prealloc_size_add_rms_partials)) {
         VK_LOG_MEMORY("ggml_vk_preallocate_buffers(add_partials_size: " << ctx->prealloc_add_rms_partials << ")");
