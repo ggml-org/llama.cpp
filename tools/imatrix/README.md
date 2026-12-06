@@ -9,7 +9,7 @@ More information is available in <https://github.com/ggml-org/llama.cpp/pull/486
 ./llama-imatrix \
     -m model.gguf -f some-text.txt [-o imatrix.gguf] [--output-format {gguf,dat}] [--no-ppl] \
     [--process-output] [--nextn] [--model-draft draft.gguf] [--chunk 123] [--save-frequency 0] \
-    [--output-frequency 10] [--in-file imatrix-prev-0.gguf --in-file imatrix-prev-1.gguf ...] \
+    [--output-frequency 10] [--in-file imatrix-prev-0.gguf,imatrix-prev-1.gguf,...] \
     [--parse-special] [--show-statistics] [--dkl-probe] [--probe-chunks 2] [...]
 ```
 
@@ -65,17 +65,17 @@ Recent versions of `llama-imatrix` store data in GGUF format by default. For the
 
 ```bash
 # convert legacy (binary) imatrix format to new (GGUF) format
-./llama-imatrix --in-file imatrix-legacy-format.dat -o imatrix-new-format.gguf
+./llama-imatrix -m ggml-model-f16.gguf --in-file imatrix-legacy-format.dat -o imatrix-new-format.gguf
 ```
 
 ```bash
 # convert new (GGUF) imatrix format to legacy (binary) format
-./llama-imatrix --in-file imatrix-new-format.gguf --output-format dat -o imatrix-legacy-format.dat
+./llama-imatrix -m ggml-model-f16.gguf --in-file imatrix-new-format.gguf --output-format dat -o imatrix-legacy-format.dat
 ```
 
 ```bash
 # combine existing imatrices
-./llama-imatrix --in-file imatrix-prev-0.gguf --in-file imatrix-prev-1.gguf -o imatrix-combined.gguf
+./llama-imatrix -m ggml-model-f16.gguf --in-file imatrix-prev-0.gguf,imatrix-prev-1.gguf -o imatrix-combined.gguf
 ```
 
 ```bash
