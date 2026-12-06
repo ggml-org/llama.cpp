@@ -14,6 +14,72 @@ struct ggml_cl_flash_attn_temp_buffer {
     }
 };
 
+#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
+static void ggml_opencl_ensure_fa_p8_kernels(ggml_backend_opencl_context * backend_ctx) {
+    if (backend_ctx->fa.p8_kernels_attempted) {
+        return;
+    }
+    backend_ctx->fa.p8_kernels_attempted = true;
+    cl_int err;
+    const std::string & compile_opts = backend_ctx->kernel_compile_opts;
+
+    // mul_mm_f16_f32_kq_p8
+    if (backend_ctx->gpu_family == GPU_FAMILY::ADRENO && backend_ctx->has_integer_dot) {
+#ifdef GGML_OPENCL_EMBED_KERNELS
+        const std::string kernel_src {
+            #include "mul_mm_f16_f32_kq_p8.cl.h"
+        };
+#else
+        const std::string kernel_src = read_file("mul_mm_f16_f32_kq_p8.cl");
+#endif
+        cl_program prog = build_program_from_source_ex(backend_ctx->context, backend_ctx->device, kernel_src.c_str(),
+                                                      compile_opts, /*fatal=*/false);
+        if (prog != nullptr) {
+            CL_CHECK((backend_ctx->fa.kernel_mul_mm_f16_f32_kq_p8 = clCreateKernel(prog, "mul_mm_f16_f32_kq_p8", &err), err));
+            CL_CHECK(clReleaseProgram(prog));
+        }
+        GGML_LOG_CONT(".");
+    }
+
+    if (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E ||
+        backend_ctx->adreno_gen == ADRENO_GPU_GEN::A8X ||
+        backend_ctx->adreno_gen == ADRENO_GPU_GEN::X1E) {
+#ifdef GGML_OPENCL_EMBED_KERNELS
+        const std::string kernel_src {
+            #include "flash_attn_pv_direct.cl.h"
+        };
+#else
+        const std::string kernel_src = read_file("flash_attn_pv_direct.cl");
+#endif
+        cl_program prog = build_program_from_source_ex(backend_ctx->context, backend_ctx->device, kernel_src.c_str(),
+                                                      compile_opts, /*fatal=*/false);
+        if (prog != nullptr) {
+            CL_CHECK((backend_ctx->fa.kernel_fa_kqv_direct_f16 = clCreateKernel(prog, "kernel_fa_kqv_direct_f16", &err), err));
+            CL_CHECK((backend_ctx->fa.kernel_fa_kqv_direct_reduce = clCreateKernel(prog, "kernel_fa_kqv_direct_reduce", &err), err));
+            CL_CHECK(clReleaseProgram(prog));
+        }
+        GGML_LOG_CONT(".");
+    }
+
+    if (backend_ctx->gpu_family == GPU_FAMILY::ADRENO && backend_ctx->has_integer_dot) {
+#ifdef GGML_OPENCL_EMBED_KERNELS
+        const std::string kernel_src {
+            #include "mul_mm_q8_f32_kqv.cl.h"
+        };
+#else
+        const std::string kernel_src = read_file("mul_mm_q8_f32_kqv.cl");
+#endif
+        cl_program prog = build_program_from_source_ex(backend_ctx->context, backend_ctx->device, kernel_src.c_str(),
+                                                      compile_opts, /*fatal=*/false);
+        if (prog != nullptr) {
+            CL_CHECK((backend_ctx->fa.kernel_mul_mm_q8_f32_kqv = clCreateKernel(prog, "kernel_mul_mm_q8_f32_kqv", &err), err));
+            CL_CHECK(clReleaseProgram(prog));
+        }
+        GGML_LOG_CONT(".");
+    }
+}
+#endif
+
 void ggml_cl_load_kernels_flash_attn(ggml_backend_opencl_context * backend_ctx) {
     cl_int err;
     const std::string & compile_opts = backend_ctx->kernel_compile_opts;
@@ -148,60 +214,7 @@ void ggml_cl_load_kernels_flash_attn(ggml_backend_opencl_context * backend_ctx) 
         GGML_LOG_CONT(".");
     }
 
-    // mul_mm_f16_f32_kq_p8
-    if (backend_ctx->gpu_family == GPU_FAMILY::ADRENO && backend_ctx->has_integer_dot) {
-#ifdef GGML_OPENCL_EMBED_KERNELS
-        const std::string kernel_src {
-            #include "mul_mm_f16_f32_kq_p8.cl.h"
-        };
-#else
-        const std::string kernel_src = read_file("mul_mm_f16_f32_kq_p8.cl");
-#endif
-        cl_program prog = build_program_from_source_ex(backend_ctx->context, backend_ctx->device, kernel_src.c_str(),
-                                                      compile_opts, /*fatal=*/false);
-        if (prog != nullptr) {
-            CL_CHECK((backend_ctx->fa.kernel_mul_mm_f16_f32_kq_p8 = clCreateKernel(prog, "mul_mm_f16_f32_kq_p8", &err), err));
-            CL_CHECK(clReleaseProgram(prog));
-        }
-        GGML_LOG_CONT(".");
-    }
-
-    if (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E ||
-        backend_ctx->adreno_gen == ADRENO_GPU_GEN::A8X ||
-        backend_ctx->adreno_gen == ADRENO_GPU_GEN::X1E) {
-#ifdef GGML_OPENCL_EMBED_KERNELS
-        const std::string kernel_src {
-            #include "flash_attn_pv_direct.cl.h"
-        };
-#else
-        const std::string kernel_src = read_file("flash_attn_pv_direct.cl");
-#endif
-        cl_program prog = build_program_from_source_ex(backend_ctx->context, backend_ctx->device, kernel_src.c_str(),
-                                                      compile_opts, /*fatal=*/false);
-        if (prog != nullptr) {
-            CL_CHECK((backend_ctx->fa.kernel_fa_kqv_direct_f16 = clCreateKernel(prog, "kernel_fa_kqv_direct_f16", &err), err));
-            CL_CHECK((backend_ctx->fa.kernel_fa_kqv_direct_reduce = clCreateKernel(prog, "kernel_fa_kqv_direct_reduce", &err), err));
-            CL_CHECK(clReleaseProgram(prog));
-        }
-        GGML_LOG_CONT(".");
-    }
-
-    if (backend_ctx->gpu_family == GPU_FAMILY::ADRENO && backend_ctx->has_integer_dot) {
-#ifdef GGML_OPENCL_EMBED_KERNELS
-        const std::string kernel_src {
-            #include "mul_mm_q8_f32_kqv.cl.h"
-        };
-#else
-        const std::string kernel_src = read_file("mul_mm_q8_f32_kqv.cl");
-#endif
-        cl_program prog = build_program_from_source_ex(backend_ctx->context, backend_ctx->device, kernel_src.c_str(),
-                                                      compile_opts, /*fatal=*/false);
-        if (prog != nullptr) {
-            CL_CHECK((backend_ctx->fa.kernel_mul_mm_q8_f32_kqv = clCreateKernel(prog, "kernel_mul_mm_q8_f32_kqv", &err), err));
-            CL_CHECK(clReleaseProgram(prog));
-        }
-        GGML_LOG_CONT(".");
-    }
+    ggml_opencl_ensure_fa_p8_kernels(backend_ctx);
 #endif // GGML_OPENCL_USE_ADRENO_KERNELS
 
     // decomposed FA softmax and fixup
@@ -636,7 +649,7 @@ static void ggml_opencl_ensure_fa_f32_f16_mq_decode(ggml_backend_opencl_context 
 }
 
 // DK=512 prefill BM-tile
-bool ggml_opencl_ensure_fa_f32_f16_prefill_512(ggml_backend_opencl_context * backend_ctx, bool split) {
+static bool ggml_opencl_ensure_fa_f32_f16_prefill_512(ggml_backend_opencl_context * backend_ctx, bool split) {
     const int dk = 512, dv = 512;
     const std::pair<int, int> dk_dv = {dk, dv};
     auto & target = split ? backend_ctx->fa.f32_f16_split : backend_ctx->fa.f32_f16;
@@ -3348,12 +3361,17 @@ static void ggml_cl_flash_attn_decompose_kq_p8(
 // GGML_OPENCL_FA_KQ_P8=0 disables U8 probabilities and int8 KQV.
 // GGML_OPENCL_FA_KQV_DIRECT=0 disables direct PV for small query batches.
 // GGML_OPENCL_FA_KQ_INT8=0 keeps F16 KQ; =1 enables int8 KQ for supported shapes.
-static bool ggml_cl_flash_attn_decompose_dispatch(
-    ggml_backend_t backend,
-    const ggml_tensor * q, const ggml_tensor * k, ggml_tensor * dst
-) {
-    ggml_backend_opencl_context * backend_ctx = (ggml_backend_opencl_context *)backend->context;
+struct ggml_cl_fa_decompose_config {
+    bool kq_p8;
+    bool kqv_direct;
+    int64_t n_q_chunk;
+};
 
+static bool ggml_cl_flash_attn_can_decompose(
+    ggml_backend_opencl_context * backend_ctx, const ggml_tensor * dst, ggml_cl_fa_decompose_config & config
+) {
+    const ggml_tensor * q     = dst->src[0];
+    const ggml_tensor * k     = dst->src[1];
     const ggml_tensor * v     = dst->src[2];
     const ggml_tensor * mask  = dst->src[3];
 
@@ -3406,11 +3424,7 @@ static bool ggml_cl_flash_attn_decompose_dispatch(
     }
 
     // soft_max applies scale, mask, ALiBi and sinks, but not the softcap.
-    float scale;
-    float max_bias;
     float logit_softcap;
-    memcpy(&scale,         (const float *) dst->op_params + 0, sizeof(float));
-    memcpy(&max_bias,      (const float *) dst->op_params + 1, sizeof(float));
     memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
     if (logit_softcap != 0.0f) {
         return false;
@@ -3476,6 +3490,37 @@ static bool ggml_cl_flash_attn_decompose_dispatch(
     if (n_q_chunk < 32 && n_q_chunk < n_q) {
         return false;
     }
+
+    config = { kq_p8, kqv_direct, n_q_chunk };
+    return true;
+}
+
+bool ggml_opencl_supports_fa_prefill_512(ggml_backend_opencl_context * backend_ctx, const ggml_tensor * dst) {
+    ggml_cl_fa_decompose_config config;
+#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
+    ggml_opencl_ensure_fa_p8_kernels(backend_ctx);
+#endif
+    ggml_opencl_ensure_fa_pre_kernels(backend_ctx, 512, 512);
+    return ggml_cl_flash_attn_can_decompose(backend_ctx, dst, config) ||
+           ggml_opencl_ensure_fa_f32_f16_prefill_512(backend_ctx, /*split=*/false);
+}
+
+static bool ggml_cl_flash_attn_decompose_dispatch(
+    ggml_backend_t backend, const ggml_tensor * q, const ggml_tensor * k, ggml_tensor * dst
+) {
+    auto * backend_ctx = (ggml_backend_opencl_context *) backend->context;
+    ggml_cl_fa_decompose_config config;
+    if (!ggml_cl_flash_attn_can_decompose(backend_ctx, dst, config)) {
+        return false;
+    }
+    const bool kq_p8 = config.kq_p8;
+    const bool kqv_direct = config.kqv_direct;
+    int64_t n_q_chunk = config.n_q_chunk;
+    const int64_t dk = q->ne[0], n_q = q->ne[1], n_head = q->ne[2];
+    const int64_t n_kv = k->ne[1], n_head_kv = k->ne[2];
+    float scale, max_bias;
+    memcpy(&scale, (const float *) dst->op_params + 0, sizeof(float));
+    memcpy(&max_bias, (const float *) dst->op_params + 1, sizeof(float));
 
     static const int kq_int8_env = [] {
         const char * e = getenv("GGML_OPENCL_FA_KQ_INT8");
