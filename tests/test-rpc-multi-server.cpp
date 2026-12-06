@@ -19,7 +19,7 @@ int main(int argc, char ** argv) {
     GGML_ASSERT(backend_b != nullptr);
 
     ggml_init_params params = {
-        /* .mem_size   = */ 10*ggml_tensor_overhead() + ggml_graph_overhead_custom(1, false),
+        /* .mem_size   = */ 24*ggml_tensor_overhead() + ggml_graph_overhead_custom(1, false),
         /* .mem_buffer = */ nullptr,
         /* .no_alloc   = */ true,
     };
@@ -163,6 +163,32 @@ int main(int argc, char ** argv) {
         ggml_backend_buffer_free(buffer_graph);
         ggml_free(ctx_graph);
     }
+
+    // Two FLASH_ATTN_EXT tensors with the same output layout but different KV lengths must not
+    // share a cached alloc size (CUDA/HIP/SYCL reserve extra space for F16 copies of quantized K/V).
+    // ref: https://github.com/ggml-org/llama.cpp/issues/30794
+    ggml_tensor * fa_q       = ggml_new_tensor_4d(ctx, GGML_TYPE_F32,  128, 32, 4, 1);
+    ggml_tensor * fa_k_small = ggml_new_tensor_4d(ctx, GGML_TYPE_Q8_0, 128, 64, 4, 1);
+    ggml_tensor * fa_v_small = ggml_new_tensor_4d(ctx, GGML_TYPE_Q8_0, 128, 64, 4, 1);
+    ggml_tensor * fa_small   = ggml_flash_attn_ext(ctx, fa_q, fa_k_small, fa_v_small, nullptr, 1.0f, 0.0f, 0.0f);
+
+    ggml_tensor * fa_k_large = ggml_new_tensor_4d(ctx, GGML_TYPE_Q8_0, 128, 4096, 4, 1);
+    ggml_tensor * fa_v_large = ggml_new_tensor_4d(ctx, GGML_TYPE_Q8_0, 128, 4096, 4, 1);
+    ggml_tensor * fa_large   = ggml_flash_attn_ext(ctx, fa_q, fa_k_large, fa_v_large, nullptr, 1.0f, 0.0f, 0.0f);
+
+    // uncached baseline for the large KV: a different scale (op_params[0]) gives a separate cache entry
+    ggml_tensor * fa_large_probe = ggml_flash_attn_ext(ctx, fa_q, fa_k_large, fa_v_large, nullptr, 0.5f, 0.0f, 0.0f);
+    size_t fa_size_large_uncached = ggml_backend_buft_get_alloc_size(buft, fa_large_probe);
+
+    // ask for the small KV first, so a cache keyed without srcs holds the smaller size
+    size_t fa_size_small = ggml_backend_buft_get_alloc_size(buft, fa_small);
+    size_t fa_size_large = ggml_backend_buft_get_alloc_size(buft, fa_large);
+    GGML_ASSERT(fa_size_large >= fa_size_large_uncached);
+    GGML_ASSERT(fa_size_small <= fa_size_large);
+
+    // the small KV must not be affected by the larger one
+    size_t fa_size_small_again = ggml_backend_buft_get_alloc_size(buft, fa_small);
+    GGML_ASSERT(fa_size_small_again >= fa_size_small);
 
     ggml_free(ctx);
     ggml_backend_free(backend_b);
