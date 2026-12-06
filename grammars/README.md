@@ -239,7 +239,7 @@ Supported combinations:
 Otherwise one keyword is applied and the others are silently ignored, in this order of precedence:
 
 1. `$ref`
-2. `anyOf` / `oneOf`
+2. `anyOf` / `oneOf`, unless `properties` is also present
 3. `const`
 4. `enum`
 5. For strings: `pattern`, then `format`, then `minLength` / `maxLength`
@@ -250,6 +250,7 @@ Examples of combinations that are NOT enforced:
 - `format` + `minLength` / `maxLength`: only the format is applied
 - `enum` or `const` + any other keyword: only the `enum` / `const` values are applied
 - `anyOf` / `oneOf` + sibling keywords: only the alternatives are applied
+- `anyOf` / `oneOf` + `properties`: only the properties are applied
 
 Workarounds:
 
