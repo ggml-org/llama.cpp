@@ -1941,6 +1941,12 @@ ggml_tensor * rpc_server::deserialize_tensor(struct ggml_context * ctx, const rp
         LOG_ERROR("[%s] ne[0] = %u is not a multiple of the %s block size\n", __func__, tensor->ne[0], ggml_type_name(type));
         return nullptr;
     }
+    for (int i = 0; i < GGML_MAX_DIMS; i++) {
+        if (tensor->ne[i] > 1 && tensor->nb[i] < ggml_type_size(type)) {
+            LOG_ERROR("[%s] tensor stride nb[%d] = %u is smaller than the %s type size\n", __func__, i, tensor->nb[i], ggml_type_name(type));
+            return nullptr;
+        }
+    }
     // same element count check as ggml_new_tensor
     uint64_t nelements = tensor->ne[0];
     for (int i = 1; i < GGML_MAX_DIMS; i++) {
@@ -2248,6 +2254,11 @@ bool rpc_server::graph_compute(const std::vector<uint8_t> & input) {
             return false;
         }
         ggml_tensor * node = created[it->second];
+        if (node->op == GGML_OP_GET_ROWS &&
+            (node->src[0] == nullptr || node->ne[0] != node->src[0]->ne[0] || node->nb[0] != ggml_type_size(node->type))) {
+            LOG_ERROR("[%s] invalid GET_ROWS destination tensor\n", __func__);
+            return false;
+        }
         if (!rpc_check_node(node)) {
             LOG_ERROR("[%s] graph node %u (%s) or one of its sources is not allocated on this server\n", __func__, i, node->name);
             return false;
