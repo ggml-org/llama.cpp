@@ -1229,6 +1229,42 @@ static void test_filters(testing & t) {
         "3"
     );
 
+    test_template(t, "int from string beyond 32 bits",
+        "{{ '3000000000'|int }} {{ '-3000000000'|int }} {{ '1733500000000'|int }}",
+        json::object(),
+        "3000000000 -3000000000 1733500000000"
+    );
+
+    test_template(t, "int from string with trailing garbage",
+        "{{ '12abc'|int }} {{ '12abc'|int(7) }} {{ '1 2'|int(7) }}",
+        json::object(),
+        "0 7 7"
+    );
+
+    test_template(t, "int from string with surrounding whitespace and sign",
+        "{{ ' 42 '|int }} {{ '+5'|int }} {{ '-0'|int }}",
+        json::object(),
+        "42 5 0"
+    );
+
+    test_template(t, "int from string with hex base",
+        "{{ 'ff'|int(base=16) }} {{ '0xff'|int(base=16) }} {{ '0xff'|int(base=0) }} {{ 'ffffffffff'|int(base=16) }}",
+        json::object(),
+        "255 255 255 1099511627775"
+    );
+
+    test_template(t, "int from float string",
+        "{{ '42.9'|int }} {{ '-42.9'|int }} {{ '1e3'|int }} {{ '1.5e2'|int }} {{ '10000000000.0'|int }}",
+        json::object(),
+        "42 -42 1000 150 10000000000"
+    );
+
+    test_template(t, "int from string that is not a number",
+        "{{ 'nan'|int(5) }} {{ 'inf'|int(5) }} {{ '1e400'|int(5) }} {{ '0x10'|int(5) }} {{ '.'|int(5) }}",
+        json::object(),
+        "5 5 5 5 5"
+    );
+
     test_template(t, "float from string",
         "{{ '3.14'|float }}",
         json::object(),

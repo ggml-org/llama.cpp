@@ -948,11 +948,33 @@ const func_builtins & value_string_t::get_builtins() const {
                 throw raised_exception("int() first argument must be a string");
             }
             std::string str = val_input->as_string().str();
+            const auto only_space_from = [&str](size_t pos) {
+                return str.find_first_not_of(" \t\n\v\f\r", pos) == std::string::npos;
+            };
             try {
-                return mk_val<value_int>(std::stoi(str, nullptr, base));
+                size_t pos = 0;
+                const int64_t res = std::stoll(str, &pos, base);
+                if (only_space_from(pos)) {
+                    return mk_val<value_int>(res);
+                }
             } catch (...) {
-                return mk_val<value_int>(val_default->is_undefined() ? 0 : val_default->as_int());
+                // try the float parse below
             }
+            // like jinja2, fall back to int(float(str)), so "1e3"|int is 1000
+            // std::stod accepts hex floats like "0x10", but python does not
+            if (str.find_first_of("xX") == std::string::npos) {
+                try {
+                    size_t pos = 0;
+                    const double res = std::stod(str, &pos);
+                    // the range check is false for nan and inf, and keeps the cast to int64_t safe
+                    if (only_space_from(pos) && std::fabs(res) < 9223372036854775808.0) {
+                        return mk_val<value_int>(static_cast<int64_t>(res));
+                    }
+                } catch (...) {
+                    // fall through to the default
+                }
+            }
+            return mk_val<value_int>(val_default->is_undefined() ? 0 : val_default->as_int());
         }},
         {"float", [](const func_args & args) -> value {
             args.ensure_vals<value_string>();
