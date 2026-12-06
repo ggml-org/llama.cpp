@@ -241,7 +241,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
         }
 
         const block_q4_0 * bxi = (const block_q4_0 *) x + kbx0 + i*stride + kbx;
-        const int qs0 = get_int_b2(bxi->qs, kqsx);
+        const int qs0 = get_int<2>(bxi->qs, kqsx);
 
 #if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
         x_qs[i*sram_stride + kbx*(2*QI4_0) + kqsx + 0]     = __vsub4((qs0 >> 0) & 0x0F0F0F0F, 0x08080808);
@@ -306,7 +306,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
         }
 
         const block_q4_1 * bxi = (const block_q4_1 *) x + kbx0 + i*stride + kbx;
-        const int qs0 = get_int_b4(bxi->qs, kqsx);
+        const int qs0 = get_int<4>(bxi->qs, kqsx);
 
 #if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
         x_qs[i*sram_stride + kbx*(2*QI4_1) + kqsx + 0]     = (qs0 >> 0) & 0x0F0F0F0F;
@@ -372,8 +372,8 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
         const block_q5_0 * bxi = (const block_q5_0 *) x + kbx0 + i*stride + kbx;
 
-        const int ql = get_int_b2(bxi->qs, kqsx);
-        const int qh = get_int_b2(bxi->qh, 0) >> (4 * kqsx);
+        const int ql = get_int<2>(bxi->qs, kqsx);
+        const int qh = get_int<2>(bxi->qh, 0) >> (4 * kqsx);
 
         int qs0 = (ql >>  0)   & 0x0F0F0F0F;
         qs0    |= (qh <<  4)   & 0x00000010;  // 0 ->  4
@@ -454,8 +454,8 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
         const block_q5_1 * bxi = (const block_q5_1 *) x + kbx0 + i*stride + kbx;
 
-        const int ql = get_int_b4(bxi->qs, kqsx);
-        const int qh = get_int_b4(bxi->qh, 0) >> (4 * kqsx);
+        const int ql = get_int<4>(bxi->qs, kqsx);
+        const int qh = get_int<4>(bxi->qh, 0) >> (4 * kqsx);
 
         int qs0 = (ql >>  0) & 0x0F0F0F0F;
         qs0    |= (qh <<  4) & 0x00000010; // 0 ->  4
@@ -534,11 +534,11 @@ template <ggml_type type, int J, bool fallback, bool has_fusion> static __device
         const block_q8_0 * bxi = ggml_cuda_mmq_x_row<block_q8_0, has_fusion>(x, x_gate, kbx0, i, stride) + kbx;
 
 #if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
-        x_qs[i*sram_stride + 0             + txi] = get_int_b2(bxi[0].qs,                   kqsx);
-        x_qs[i*sram_stride + MMQ_TILE_NE_K + txi] = get_int_b2(bxi[MMQ_TILE_NE_K/QI8_0].qs, kqsx);
+        x_qs[i*sram_stride + 0             + txi] = get_int<2>(bxi[0].qs,                   kqsx);
+        x_qs[i*sram_stride + MMQ_TILE_NE_K + txi] = get_int<2>(bxi[MMQ_TILE_NE_K/QI8_0].qs, kqsx);
 #else
-        x_qs[i*(2*MMQ_TILE_NE_K + 1) + 0             + txi] = get_int_b2(bxi[0].qs,                   kqsx);
-        x_qs[i*(2*MMQ_TILE_NE_K + 1) + MMQ_TILE_NE_K + txi] = get_int_b2(bxi[MMQ_TILE_NE_K/QI8_0].qs, kqsx);
+        x_qs[i*(2*MMQ_TILE_NE_K + 1) + 0             + txi] = get_int<2>(bxi[0].qs,                   kqsx);
+        x_qs[i*(2*MMQ_TILE_NE_K + 1) + MMQ_TILE_NE_K + txi] = get_int<2>(bxi[MMQ_TILE_NE_K/QI8_0].qs, kqsx);
 #endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
     }
 
@@ -598,7 +598,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
         const block_q2_K * bxi = (const block_q2_K *) x + kbx0 + i*stride;
 
-        const int x_ql_0 = get_int_b2(bxi->qs, kqsx);
+        const int x_ql_0 = get_int<2>(bxi->qs, kqsx);
 
 #pragma unroll
         for (int l = 0; l < QR2_K; ++l) {
@@ -631,8 +631,8 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
 // The 6-bit scales 4*ksc .. 4*ksc + 3 of a q3_K block, minus 32, as int8.
 static __device__ __forceinline__ int unpack_scales_q3_K(const uint8_t * scales, const int ksc) {
-    const int sc_low  = (get_int_b2(scales, ksc % 2) >> (4 * (ksc / 2))) & 0x0F0F0F0F;
-    const int sc_high = ((get_int_b2(scales, 2) >> (2 * ksc)) << 4) & 0x30303030;
+    const int sc_low  = (get_int<2>(scales, ksc % 2) >> (4 * (ksc / 2))) & 0x0F0F0F0F;
+    const int sc_high = ((get_int<2>(scales, 2) >> (2 * ksc)) << 4) & 0x30303030;
     return __vsub4(sc_low | sc_high, 0x20202020);
 }
 
@@ -669,8 +669,8 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
         const block_q3_K * bxi = (const block_q3_K *) x + kbx0 + i*stride;
 
-        const int x_ql_0 = get_int_b2(bxi->qs,    kqsx);
-        const int x_qh_0 = get_int_b2(bxi->hmask, kqsx % (QI3_K/2)) >> (4 * (kqsx / (QI3_K/2)));
+        const int x_ql_0 = get_int<2>(bxi->qs,    kqsx);
+        const int x_qh_0 = get_int<2>(bxi->hmask, kqsx % (QI3_K/2)) >> (4 * (kqsx / (QI3_K/2)));
 
 #pragma unroll
         for (int l = 0; l < QR3_K; ++l) {
@@ -773,7 +773,7 @@ template <ggml_type type, int J, bool fallback, bool has_fusion> static __device
         }
 
         const block_q4_K * bxi = ggml_cuda_mmq_x_row<block_q4_K, has_fusion>(x, x_gate, kbx0, i, stride);
-        const int qs0 = get_int_b4(bxi->qs, txi);
+        const int qs0 = get_int<4>(bxi->qs, txi);
 
 #if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
         x_qs[i*sram_stride + 16*(txi/8) + txi % 8 + 0] = (qs0 >> 0) & 0x0F0F0F0F;
@@ -886,11 +886,11 @@ template <ggml_type type, int J, bool fallback, bool has_fusion> static __device
         const block_q5_K * bxi = ggml_cuda_mmq_x_row<block_q5_K, has_fusion>(x, x_gate, kbx0, i, stride);
         const int ky = QR5_K*txi;
 
-        const int ql = get_int_b4(bxi->qs, txi);
+        const int ql = get_int<4>(bxi->qs, txi);
         const int ql0 = (ql >> 0) & 0x0F0F0F0F;
         const int ql1 = (ql >> 4) & 0x0F0F0F0F;
 
-        const int qh = get_int_b4(bxi->qh, txi % (QI5_K/4));
+        const int qh = get_int<4>(bxi->qh, txi % (QI5_K/4));
         const int qh0 = ((qh >> (2 * (txi / (QI5_K/4)) + 0)) << 4) & 0x10101010;
         const int qh1 = ((qh >> (2 * (txi / (QI5_K/4)) + 1)) << 4) & 0x10101010;
 
@@ -1010,11 +1010,11 @@ template <ggml_type type, int J, bool fallback, bool has_fusion> static __device
 
         const block_q6_K * bxi = ggml_cuda_mmq_x_row<block_q6_K, has_fusion>(x, x_gate, kbx0, i, stride);
 
-        const int ql = get_int_b2(bxi->ql, txi);
+        const int ql = get_int<2>(bxi->ql, txi);
         const int ql0 = (ql >> 0) & 0x0F0F0F0F;
         const int ql1 = (ql >> 4) & 0x0F0F0F0F;
 
-        const int qh = get_int_b2(bxi->qh, (QI6_K/4) * (txi / (QI6_K/2)) + txi % (QI6_K/4));
+        const int qh = get_int<2>(bxi->qh, (QI6_K/4) * (txi / (QI6_K/2)) + txi % (QI6_K/4));
         const int qh0 = ((qh >> ((txi & 0x08) >> 2)) << 4) & 0x30303030;
         const int qh1 =  (qh >> ((txi & 0x08) >> 2))       & 0x30303030;
 
@@ -1059,9 +1059,9 @@ template <ggml_type type, int J, bool fallback, bool has_fusion> static __device
         const block_q6_K * bxi = ggml_cuda_mmq_x_row<block_q6_K, has_fusion>(x, x_gate, kbx0, i, stride) + (threadIdx.x % (MMQ_TILE_NE_K/8)) / 4;
 
 #if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
-        x_sc[i*sram_stride + threadIdx.x%4] = get_int_b2(bxi->scales, threadIdx.x % (MMQ_TILE_NE_K/8));
+        x_sc[i*sram_stride + threadIdx.x%4] = get_int<2>(bxi->scales, threadIdx.x % (MMQ_TILE_NE_K/8));
 #else
-        x_sc[i*(MMQ_TILE_NE_K/8) + i/8 + threadIdx.x%(MMQ_TILE_NE_K/8)] = get_int_b2(bxi->scales, threadIdx.x%(QI6_K/8));
+        x_sc[i*(MMQ_TILE_NE_K/8) + i/8 + threadIdx.x%(MMQ_TILE_NE_K/8)] = get_int<2>(bxi->scales, threadIdx.x%(QI6_K/8));
 #endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
     }
 }
@@ -1100,7 +1100,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
         const block_iq1_s * bxi = (const block_iq1_s *) x + kbx0 + i*stride;
 
-        const int       qs_packed = get_int_b2(bxi->qs, kqsx);
+        const int       qs_packed = get_int<2>(bxi->qs, kqsx);
         const uint8_t * qs        = (const uint8_t *) &qs_packed;
 
         const int qh = bxi->qh[kqsx];
@@ -1164,9 +1164,10 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
         const block_iq2_xxs * bxi = (const block_iq2_xxs *) x + kbx0 + i*stride;
 
-        const int q2 = get_int_b2(bxi->qs, 2*kqsx+0);
-        const uint8_t * aux8 = (const uint8_t *) &q2;
-        const uint32_t aux32 = get_int_b2(bxi->qs, 2*kqsx+1);
+        int q2[2];
+        get_ints<2>(bxi->qs, 2*kqsx, q2);
+        const uint8_t * aux8 = (const uint8_t *) q2;
+        const uint32_t aux32 = q2[1];
 
 #pragma unroll
         for (int l = 0; l < QR2_XXS; ++l) {
@@ -1230,8 +1231,9 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
         const block_iq2_xs * bxi = (const block_iq2_xs *) x + kbx0 + i*stride;
 
-        const int2 q2_packed = make_int2(get_int_b2(bxi->qs, 2*kqsx+0), get_int_b2(bxi->qs, 2*kqsx+1));
-        const uint16_t * q2 = (const uint16_t *) &q2_packed;
+        int q2_packed[2];
+        get_ints<2>(bxi->qs, 2*kqsx, q2_packed);
+        const uint16_t * q2 = (const uint16_t *) q2_packed;
 
     #pragma unroll
         for (int l = 0; l < QR2_XS; ++l) {
@@ -1296,12 +1298,12 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
         const block_iq2_s * bxi = (const block_iq2_s *) x + kbx0 + i*stride;
 
-        const int       qs_packed = get_int_b2(bxi->qs, kqsx);
+        const int       qs_packed = get_int<2>(bxi->qs, kqsx);
         const uint8_t * qs        = (const uint8_t *) &qs_packed;
 
         const int qh = bxi->qh[kqsx];
 
-        const int       signs_packed_32 = get_int_b2(bxi->qs, QK_K/32 + kqsx);
+        const int       signs_packed_32 = get_int<2>(bxi->qs, QK_K/32 + kqsx);
         const uint8_t * signs_packed_8  = (const uint8_t *) &signs_packed_32;
 
 #pragma unroll
@@ -1367,9 +1369,10 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
         const block_iq3_xxs * bxi = (const block_iq3_xxs *) x + kbx0 + i*stride;
 
-        const int2 q3_packed = make_int2(get_int_b2(bxi->qs, 2*kqsx+0), get_int_b2(bxi->qs, 2*kqsx+1));
-        const uint8_t * q3 = (const uint8_t *) &q3_packed;
-        const uint32_t aux32 = get_int_b2(bxi->qs, QK_K/16 + kqsx);
+        int q3_packed[2];
+        get_ints<2>(bxi->qs, 2*kqsx, q3_packed);
+        const uint8_t * q3 = (const uint8_t *) q3_packed;
+        const uint32_t aux32 = get_int<2>(bxi->qs, QK_K/16 + kqsx);
 
 #pragma unroll
         for (int l = 0; l < QR3_XXS; ++l) {
@@ -1433,12 +1436,13 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
         const block_iq3_s * bxi = (const block_iq3_s *) x + kbx0 + i*stride;
 
-        const int2      qs_packed = make_int2(get_int_b2(bxi->qs, 2*kqsx+0), get_int_b2(bxi->qs, 2*kqsx+1));
-        const uint8_t * qs        = (const uint8_t *) &qs_packed;
+        int qs_packed[2];
+        get_ints<2>(bxi->qs, 2*kqsx, qs_packed);
+        const uint8_t * qs        = (const uint8_t *) qs_packed;
 
         const int qh = bxi->qh[kqsx];
 
-        const int       signs_packed_32 = get_int_b2(bxi->signs, kqsx);
+        const int       signs_packed_32 = get_int<2>(bxi->signs, kqsx);
         const uint8_t * signs_packed_8  = (const uint8_t *) &signs_packed_32;
 
 #pragma unroll
@@ -1502,7 +1506,7 @@ template <ggml_type type, int J, bool fallback, bool has_fusion> static __device
 
         const block_iq4_xs * bxi = ggml_cuda_mmq_x_row<block_iq4_xs, has_fusion>(x, x_gate, kbx0, i, stride);
 
-        const int aux_q4 = get_int_b4(bxi->qs, kqsx);
+        const int aux_q4 = get_int<4>(bxi->qs, kqsx);
         const int2 v = get_int_from_table_16(aux_q4, kvalues_iq4nl);
         const int k0 = 8 * (kqsx / 4) + kqsx % 4;
 
@@ -1573,7 +1577,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
         const block_iq4_nl * bxi = (const block_iq4_nl *) x + kbx0 + i*stride + kbx;
 
-        const int aux_q4 = get_int_b2(bxi->qs, kqsx);
+        const int aux_q4 = get_int<2>(bxi->qs, kqsx);
         const int2 v = get_int_from_table_16(aux_q4, kvalues_iq4nl);
         const int k0 = kbx * (2 * QI4_NL) + kqsx;
 
@@ -1644,7 +1648,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
         const block_mxfp4 * bxi = (const block_mxfp4 *) x + kbx0 + i*stride + kbx;
 
-        const int aux_q4 = get_int_b1(bxi->qs, kqsx);
+        const int aux_q4 = get_int<1>(bxi->qs, kqsx);
         const int2 v = get_int_from_table_16(aux_q4, kvalues_mxfp4);
         const int k0 = kbx * (2 * QI_MXFP4) + kqsx;
 
@@ -1815,6 +1819,6 @@ template <ggml_type type, int J, bool fallback, bool has_fusion> static __device
             x_u32[i*sram_stride + 8*kbx + 2 * sub + 1] = src_qs[2 * sub + 1];
         }
 
-        x_u32_scale[i*sram_stride] = get_int_b4(bxi->d, 0);
+        x_u32_scale[i*sram_stride] = get_int<4>(bxi->d, 0);
     }
 }

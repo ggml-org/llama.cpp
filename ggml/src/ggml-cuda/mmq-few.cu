@@ -219,12 +219,12 @@ static __device__ __forceinline__ void mmq_few_vec_dot_q45_K(const char * const 
         const block_t * bx = (const block_t *) x[r];
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            qs[r][j][0] = get_int_b4(bx->qs + 32*j,      t);
-            qs[r][j][1] = get_int_b4(bx->qs + 32*j + 16, t);
+            qs[r][j][0] = get_int<4>(bx->qs + 32*j,      t);
+            qs[r][j][1] = get_int<4>(bx->qs + 32*j + 16, t);
         }
         if constexpr (type == GGML_TYPE_Q5_K) {
-            qh[r][0] = get_int_b4(bx->qh,      t);
-            qh[r][1] = get_int_b4(bx->qh + 16, t);
+            qh[r][0] = get_int<4>(bx->qh,      t);
+            qh[r][1] = get_int<4>(bx->qh + 16, t);
         }
         const int4 hdr = *(const int4 *) bx; // dm and the 12 scale bytes
         const int scales[3] = {hdr.y, hdr.z, hdr.w};
@@ -298,13 +298,12 @@ static __device__ __forceinline__ void mmq_few_vec_dot_q6_K(const char * const (
             const block_q6_K * bx = (const block_q6_K *) x[r];
 #pragma unroll
             for (int k = 0; k < 2; ++k) {
-                ql[r][k][0] = get_int_b2(bx->ql + 64*n + 32*k,      t);
-                ql[r][k][1] = get_int_b2(bx->ql + 64*n + 32*k + 16, t);
+                ql[r][k][0] = get_int<2>(bx->ql + 64*n + 32*k,      t);
+                ql[r][k][1] = get_int<2>(bx->ql + 64*n + 32*k + 16, t);
             }
-            qh[r][0] = get_int_b2(bx->qh + 32*n,      t);
-            qh[r][1] = get_int_b2(bx->qh + 32*n + 16, t);
-            sc[r][0] = get_int_b2(bx->scales + 8*n, 0);
-            sc[r][1] = get_int_b2(bx->scales + 8*n, 1);
+            qh[r][0] = get_int<2>(bx->qh + 32*n,      t);
+            qh[r][1] = get_int<2>(bx->qh + 32*n + 16, t);
+            get_ints<2>(bx->scales + 8*n, 0, sc[r]);
         }
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
@@ -333,8 +332,8 @@ static __device__ __forceinline__ void mmq_few_vec_dot_q3_K(const char * const (
 #pragma unroll
     for (int r = 0; r < 2; ++r) {
         const block_q3_K * bx = (const block_q3_K *) x[r];
-        hm[r][0] = ~get_int_b2(bx->hmask,      t); // a set bit means that 4 is subtracted
-        hm[r][1] = ~get_int_b2(bx->hmask + 16, t);
+        hm[r][0] = ~get_int<2>(bx->hmask,      t); // a set bit means that 4 is subtracted
+        hm[r][1] = ~get_int<2>(bx->hmask + 16, t);
 #pragma unroll
         for (int ksc = 0; ksc < 4; ++ksc) {
             sc[r][ksc] = unpack_scales_q3_K(bx->scales, ksc);
@@ -349,8 +348,8 @@ static __device__ __forceinline__ void mmq_few_vec_dot_q3_K(const char * const (
 #pragma unroll
         for (int r = 0; r < 2; ++r) {
             const block_q3_K * bx = (const block_q3_K *) x[r];
-            qs[r][0] = get_int_b2(bx->qs + 32*n,      t);
-            qs[r][1] = get_int_b2(bx->qs + 32*n + 16, t);
+            qs[r][0] = get_int<2>(bx->qs + 32*n,      t);
+            qs[r][1] = get_int<2>(bx->qs + 32*n + 16, t);
         }
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
@@ -381,7 +380,7 @@ static __device__ __forceinline__ void mmq_few_vec_dot_iq4_xs(const char * const
         const block_iq4_xs * bx = (const block_iq4_xs *) x[r];
         d[r]        = __half2float(bx->d);
         scales_h[r] = bx->scales_h;
-        scales_l[r] = get_int_b4(bx->scales_l, 0);
+        scales_l[r] = get_int<4>(bx->scales_l, 0);
     }
 
     float sum_d[ncg][4] = {{0.0f}};
@@ -393,7 +392,7 @@ static __device__ __forceinline__ void mmq_few_vec_dot_iq4_xs(const char * const
 #pragma unroll
         for (int r = 0; r < 2; ++r) {
             const block_iq4_xs * bx = (const block_iq4_xs *) x[r];
-            const int2 v = get_int_from_table_16(get_int_b4(bx->qs + 16*s, t), kvalues_iq4nl);
+            const int2 v = get_int_from_table_16(get_int<4>(bx->qs + 16*s, t), kvalues_iq4nl);
             lo[r] = v.x;
             hi[r] = v.y;
             ls[r] = (((scales_l[r] >> (4*s)) & 0x0F) | (((scales_h[r] >> (2*s)) & 0x03) << 4)) - 32;
@@ -417,12 +416,12 @@ static __device__ __forceinline__ void mmq_few_vec_dot_q8_0_iq4_nl(const char * 
         for (int r = 0; r < 2; ++r) {
             if constexpr (type == GGML_TYPE_Q8_0) {
                 const block_q8_0 * bx = (const block_q8_0 *) x[r] + s;
-                lo[r] = get_int_b2(bx->qs,      t);
-                hi[r] = get_int_b2(bx->qs + 16, t);
+                lo[r] = get_int<2>(bx->qs,      t);
+                hi[r] = get_int<2>(bx->qs + 16, t);
                 d[r]  = __half2float(bx->d);
             } else {
                 const block_iq4_nl * bx = (const block_iq4_nl *) x[r] + s;
-                const int2 v = get_int_from_table_16(get_int_b2(bx->qs, t), kvalues_iq4nl);
+                const int2 v = get_int_from_table_16(get_int<2>(bx->qs, t), kvalues_iq4nl);
                 lo[r] = v.x;
                 hi[r] = v.y;
                 d[r]  = __half2float(bx->d);
@@ -860,10 +859,7 @@ static __device__ __forceinline__ void mmq_few_wmma_vec_dot_q45_K(const char * x
 
     [[maybe_unused]] int qh[8]; // Q5_K: bit s holds the high bit of sub-block s
     if constexpr (type == GGML_TYPE_Q5_K) {
-#pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            qh[i] = get_int_b4(bx->qh, i);
-        }
+        get_ints<4>(bx->qh, 0, qh);
     }
 
     float sum_d[8] = {0.0f};
@@ -872,10 +868,7 @@ static __device__ __forceinline__ void mmq_few_wmma_vec_dot_q45_K(const char * x
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
         int qs[8];
-#pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            qs[i] = get_int_b4(bx->qs + 32*j, i);
-        }
+        get_ints<4>(bx->qs + 32*j, 0, qs);
 #pragma unroll
         for (int s = 2*j; s < 2*j + 2; ++s) {
             int b[8];
@@ -918,13 +911,11 @@ static __device__ __forceinline__ void mmq_few_wmma_vec_dot_q6_K(const char * x,
     for (int n = 0; n < 2; ++n) {
         int ql[2][8]; // [ql offset 0 or 32]
         int qh[8];
-#pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            ql[0][i] = get_int_b2(bx->ql + 64*n,      i);
-            ql[1][i] = get_int_b2(bx->ql + 64*n + 32, i);
-            qh[i]    = get_int_b2(bx->qh + 32*n,      i);
-        }
-        const int sc[2] = {get_int_b2(bx->scales + 8*n, 0), get_int_b2(bx->scales + 8*n, 1)};
+        get_ints<2>(bx->ql + 64*n,      0, ql[0]);
+        get_ints<2>(bx->ql + 64*n + 32, 0, ql[1]);
+        get_ints<2>(bx->qh + 32*n,      0, qh);
+        int sc[2];
+        get_ints<2>(bx->scales + 8*n, 0, sc);
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             const int s = 4*n + j;
