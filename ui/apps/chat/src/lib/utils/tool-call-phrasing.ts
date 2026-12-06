@@ -1,7 +1,7 @@
 // Plain-language lines for the tool calls of a trace. The phrasing itself is
 // Llama Harness's (`createTracePhraser`), which knows llama-server's built-in
 // tools; this module adds Llama Chat's own: the browser tools, web search and
-// tool_search.
+// tool_search. The same phrasing sorts what calls acted on for a compaction.
 
 import {
 	createTracePhraser,
@@ -18,7 +18,7 @@ import {
 	WEB_SEARCH_PHRASING
 } from '#lib/constants/index.ts';
 import { BuiltInTool } from '#lib/enums/index.ts';
-import { isWebSearchToolName } from '#lib/utils/index.ts';
+import { isWebSearchToolName } from '#lib/utils/search-results.ts';
 
 function stringArg(args: Record<string, unknown> | null, key: string): string | undefined {
 	const value = args?.[key];
@@ -71,7 +71,8 @@ const chatToolResolver: ToolCallResolver = (call) => {
 	return undefined;
 };
 
-export const { describeToolActivity, describeToolCall, summarizeToolCalls } = createTracePhraser({
-	phrasings: TOOL_CALL_PHRASING,
-	resolvers: [chatToolResolver]
-});
+export const { collectToolActivity, describeToolActivity, describeToolCall, summarizeToolCalls } =
+	createTracePhraser({
+		phrasings: TOOL_CALL_PHRASING,
+		resolvers: [chatToolResolver]
+	});

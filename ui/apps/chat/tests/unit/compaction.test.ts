@@ -11,7 +11,8 @@ import {
 	keptSteps,
 	overflowKeptSteps,
 	shouldAutoCompact,
-	sliceAtLastCompaction
+	sliceAtLastCompaction,
+	toolActivityOf
 } from '#lib/utils/index.ts';
 import { describe, expect, it } from 'vitest';
 
@@ -114,6 +115,71 @@ describe('sliceAtLastCompaction', () => {
 		];
 
 		expect(sliceAtLastCompaction(messages)).toBe(messages);
+	});
+});
+
+describe('toolActivityOf', () => {
+	const withCalls = (id: string, ...calls: [string, object][]): DatabaseMessage => ({
+		...makeMessage(id, MessageRole.ASSISTANT, ''),
+		toolCalls: JSON.stringify(
+			calls.map(([name, args], i) => ({
+				function: { arguments: JSON.stringify(args), name },
+				id: `${id}_${i}`,
+				type: 'function'
+			}))
+		)
+	});
+
+	it('carries what the earlier compaction recorded and adds the calls since', () => {
+		const earlier = {
+			...makeCompactionNode('c1', 'summary'),
+			toolActivity: toolActivityOf([withCalls('a0', ['read_file', { path: 'a.ts' }])])
+		};
+		const activity = toolActivityOf([
+			earlier,
+			withCalls('a1', ['edit_file', { path: 'a.ts' }], ['read_file', { path: 'b.ts' }]),
+			withCalls('a2', ['exec_shell_command', { command: 'npm test' }])
+		]);
+
+		expect(activity).toMatchObject({
+			commands: ['npm test'],
+			modified: ['a.ts'],
+			read: ['b.ts']
+		});
+	});
+
+	it('lists paths relative to the directory each call ran in', () => {
+		const result = {
+			...makeMessage('t1', MessageRole.TOOL, 'contents'),
+			toolCallId: 'a1_0',
+			toolCwd: '/work/repo/'
+		};
+		const activity = toolActivityOf([
+			withCalls('a1', ['read_file', { path: '/work/repo/src/a.ts' }]),
+			result,
+			withCalls('a2', ['read_file', { path: '/other/b.ts' }])
+		]);
+
+		expect(activity.read).toEqual(['src/a.ts', '/other/b.ts']);
+	});
+
+	it("takes the conversation's directory for a call whose result has none", () => {
+		const activity = toolActivityOf([withCalls('a1', ['read_file', { path: '~/repo/src/a.ts' }])], {
+			cwd: '/home/me/repo',
+			home: '/home/me'
+		});
+
+		expect(activity.read).toEqual(['src/a.ts']);
+	});
+
+	it('follows the summary the model reads', () => {
+		const node = {
+			...makeCompactionNode('c1', 'summary'),
+			toolActivity: toolActivityOf([withCalls('a1', ['read_file', { path: 'a.ts' }])])
+		};
+		const [framed] = sliceAtLastCompaction([node]);
+
+		expect(framed.content).toContain('summary\n\nTool activity so far:\n- Files read: a.ts');
 	});
 });
 

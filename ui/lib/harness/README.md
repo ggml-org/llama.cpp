@@ -64,6 +64,7 @@ describeToolActivity(steps, true);                                            //
 - **Phrasing** knows llama-server's built-in tools. An app adds its own tools with `resolvers` (a function per tool or family of tools) and `phrasings` (a table by name); any other tool reads as "Used <tool>" with its main argument. A call whose arguments carry `description` shows the model's own words instead.
 - **Streaming:** arguments are read while they stream (`parsePartialJsonArgs`), and arguments that hold whole files are read for their path only (`extractToolArgString`).
 - **Grouping:** `groupToolCallRuns` folds the calls and the reasoning around them into one row, up to the next text.
+- **Activity:** `collectToolActivity` lists what calls acted on (files read and modified, searches, commands, other tools by count; paths relative to the call's `cwd`), merged with what earlier calls did, and `formatToolActivity` writes it as a short list. A compaction keeps it next to its summary, so the files a run touched survive the summary.
 
 ## What the app keeps
 

@@ -1,4 +1,7 @@
-import { COMPACTION } from '#lib/constants/index.ts';
+import { parseToolCalls } from './agentic';
+import { collectToolActivity } from './tool-call-phrasing';
+import { formatToolActivity, type ToolActivity } from '@ggml-org/llama-harness';
+import { COMPACTION, NEWLINE } from '#lib/constants/index.ts';
 import { MessageRole, MessageType } from '#lib/enums/index.ts';
 import type {
 	ChatMessageTimings,
@@ -61,14 +64,18 @@ export function sliceAtLastCompaction(messages: DatabaseMessage[]): DatabaseMess
 
 	const before = messages.slice(0, boundary);
 	const compactionNode = messages[boundary];
+	// the files and tools the summarized steps used follow the summary, as code recorded them
+	const summary = [
+		compactionNode.content,
+		compactionNode.toolActivity && formatToolActivity(compactionNode.toolActivity)
+	]
+		.filter(Boolean)
+		.join(NEWLINE.repeat(2));
 	const framedNode: DatabaseMessage = {
 		...compactionNode,
 		// a replacement function keeps the summary literal: a string would read
 		// $& or $$ in it as patterns
-		content: COMPACTION.CONTEXT_TEMPLATE.replace(
-			COMPACTION.SUMMARY_PLACEHOLDER,
-			() => compactionNode.content
-		)
+		content: COMPACTION.CONTEXT_TEMPLATE.replace(COMPACTION.SUMMARY_PLACEHOLDER, () => summary)
 	};
 	const steps = before.filter((m) => !isPrefix(m) && m.type !== MessageType.COMPACTION);
 	const starts = stepStarts(steps);
@@ -237,12 +244,39 @@ export function keptSteps(
 }
 
 /**
- * The steps a compaction keeps once the context overflowed a run: at most `COMPACTION.OVERFLOW_KEPT_STEPS`
- * of the `kept` the sizes allowed, so the summary reads a prefix an earlier request fit, and none
- * when the branch has no other step to summarize.
+ * The steps a compaction keeps once the context overflowed a run: at most
+ * `COMPACTION.OVERFLOW_KEPT_STEPS` of the `kept` the sizes allowed, so the summary reads a prefix
+ * an earlier request fit, and none when the branch has no other step to summarize.
  */
 export function overflowKeptSteps(view: DatabaseMessage[], kept: number): number {
 	return Math.max(0, Math.min(kept, COMPACTION.OVERFLOW_KEPT_STEPS, stepStarts(view).length - 1));
+}
+
+/**
+ * What the tool calls of `messages` acted on, after what the compaction node among them recorded:
+ * a compaction keeps it beside its summary. Paths are listed relative to where each call ran: its
+ * result's working directory, else the conversation's `cwd`. A path's `~` stands for `home`.
+ */
+export function toolActivityOf(
+	messages: DatabaseMessage[],
+	{ cwd, home }: { cwd?: string | null; home?: string | null } = {}
+): ToolActivity {
+	const cwdOf = new Map(
+		messages.filter((m) => m.role === MessageRole.TOOL).map((m) => [m.toolCallId, m.toolCwd])
+	);
+	const calls = messages.flatMap((m) =>
+		parseToolCalls(m.toolCalls).map(({ function: call, id }) => ({
+			arguments: call?.arguments ?? '',
+			cwd: cwdOf.get(id) ?? cwd ?? undefined,
+			home: home ?? undefined,
+			name: call?.name ?? ''
+		}))
+	);
+
+	return collectToolActivity(
+		calls,
+		messages.find((m) => m.type === MessageType.COMPACTION)?.toolActivity
+	);
 }
 
 /**

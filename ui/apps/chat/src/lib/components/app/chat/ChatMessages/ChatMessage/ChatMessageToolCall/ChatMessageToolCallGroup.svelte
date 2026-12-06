@@ -4,7 +4,6 @@
 	// now ("Reading package.json"). Images the calls produced show as small
 	// thumbnails under it. Expanding it lists each call as its own row.
 
-	import { describeToolActivity, summarizeToolCalls } from './parsers/tool-call-phrasing';
 	import ToolCallElapsed from './ToolCallElapsed.svelte';
 	import {
 		ChatAttachmentsGalleryImage,
@@ -15,6 +14,7 @@
 	import { settingsStore } from '#lib/stores/index.ts';
 	import type { AgenticSection } from '#lib/types/index.ts';
 	import { imageExtras, toolCallShownArg } from '#lib/utils/index.ts';
+	import { describeToolActivity, summarizeToolCalls } from '#lib/utils/tool-call-phrasing.ts';
 	import type { Snippet } from 'svelte';
 	import { fade } from 'svelte/transition';
 

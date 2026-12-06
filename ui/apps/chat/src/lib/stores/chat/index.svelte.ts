@@ -68,7 +68,8 @@ import {
 	overflowKeptSteps,
 	shouldAutoCompact,
 	sliceAtLastCompaction,
-	timingsTokens
+	timingsTokens,
+	toolActivityOf
 } from '#lib/utils/index.ts';
 import { SvelteMap } from 'svelte/reactivity';
 
@@ -651,7 +652,7 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 		this.showErrorDialog(null);
 		this.setChatLoading(convId, true);
 
-		const previous = { content: node.content, model: node.model };
+		const previous = { content: node.content, model: node.model, toolActivity: node.toolActivity };
 
 		await this.summarizeIntoNode(convId, node, source, async () => {
 			const idx = conversationsStore.findMessageIndex(node.id);
@@ -1979,7 +1980,14 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 				return false;
 			}
 
-			const stored: Partial<DatabaseMessage> = { content: summary, kept: preserve };
+			const stored: Partial<DatabaseMessage> = {
+				content: summary,
+				kept: preserve,
+				toolActivity: toolActivityOf(source.slice(0, cut), {
+					cwd: conversationsStore.activeConversation?.cwd,
+					home: await toolsStore.resolveServerHome()
+				})
+			};
 
 			if (summaryModel) stored.model = summaryModel;
 

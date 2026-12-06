@@ -402,7 +402,8 @@ export {
 	percentOfContext,
 	shouldAutoCompact,
 	sliceAtLastCompaction,
-	timingsTokens
+	timingsTokens,
+	toolActivityOf
 } from './compaction';
 
 // Sandbox tool definition

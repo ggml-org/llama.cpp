@@ -15,8 +15,21 @@ export const COMPACTION = {
 	// Steps a compaction keeps as written: a user message, or an assistant
 	// message with its tool results.
 	DEFAULT_PRESERVED_STEPS: 10,
-	DEFAULT_PROMPT:
-		'Summarize this conversation so it can seamlessly continue in a fresh context. Capture: the overall goal, key facts and decisions, the current state of any ongoing work (including code, file names, and data discussed), and what remains to be done. Write the summary as dense prose addressed to the assistant that will resume the conversation. Return ONLY the summary, nothing else.',
+	// The files, searches, commands and tools are recorded in code and follow the summary, so
+	// the prompt asks for what they meant rather than for the list.
+	DEFAULT_PROMPT: `Summarize this conversation so it can continue seamlessly in a fresh context, for the assistant that will resume it. If it opens with an earlier summary, carry over everything in it that still holds. Use these sections, leaving out any that would be empty:
+
+## Goal
+## Constraints and preferences
+## Progress
+### Done
+### In progress
+### Blocked
+## Key decisions
+## Next steps
+## Critical context
+
+The files read and modified, the searches and the commands run are listed after the summary on their own: do not list them, but say what was learned from the files that matter and what changed in them. Be brief and concrete. Return ONLY the summary.`,
 	// Why the model stops once its output limit cut the answer.
 	FINISH_CUT: 'length',
 	// What a run reports when the output limit cut a tool call before it finished.
