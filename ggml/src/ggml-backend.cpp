@@ -2249,17 +2249,6 @@ static bool ggml_sched_ordered(ggml_backend_t backend) {
     return ggml_sched_ordered_env() && ggml_backend_dev_type(ggml_backend_get_device(backend)) != GGML_BACKEND_DEVICE_TYPE_CPU;
 }
 
-// arc/boundary (26 Nov 2026): GGML_SCHED_INPUT_NOSYNC=1 (unset = off): no host wait for the split backend before the
-// user inputs of a split are copied to it. The wait is there because the copy overwrites memory the previous graph
-// may still read; it is not needed for a backend that takes a snapshot of the host data when the copy is called and
-// runs the device write on the same in-order queue as its kernels (the SYCL upload staging does both: the write is
-// queued behind the previous graph, and a staging slot is only reused after its own write is done). Without the wait
-// the next graph's inputs, plan and first segments are queued while the cards still compute the previous graph.
-static bool ggml_sched_input_nosync(ggml_backend_t backend) {
-    static const bool on = [] { const char * e = getenv("GGML_SCHED_INPUT_NOSYNC"); return e && atoi(e) != 0; }();
-    return on && ggml_backend_dev_type(ggml_backend_get_device(backend)) != GGML_BACKEND_DEVICE_TYPE_CPU;
-}
-
 static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
     bool backend_ids_changed = false;
     for (int i = 0; i < sched->graph.n_nodes; i++) {
@@ -2348,8 +2337,7 @@ void ggml_backend_sched_set_precopy_ctl_fn(ggml_backend_sched_precopy_ctl_fn fn)
     g_sched_precopy_ctl_fn = fn;
 }
 static bool ggml_sched_precopy_on() {
-    static const bool on = [] { const char * e = getenv("GGML_SCHED_PRECOPY"); return e && atoi(e) != 0; }();
-    return on || g_sched_lockstep;
+    return g_sched_lockstep;
 }
 
 // returns true if the copy is reading asynchronously from host memory, to safely write to the memory a synchronization on the split backend is then needed
@@ -2385,7 +2373,7 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
             ggml_backend_event_synchronize(sched->events[split_backend_id][sched->cur_copy]);
         } else if (sched->input_nosync && input->buffer != NULL && ggml_backend_buffer_is_host(input->buffer)) {
             // arc/draft-chain: the write is queued behind the backend's pending work (in-order queue)
-        } else if (!g_sched_split_synced && !ggml_sched_input_nosync(split_backend)) {
+        } else if (!g_sched_split_synced) {
             ggml_backend_synchronize(split_backend);
         }
         ggml_backend_tensor_copy(input, input_cpy);
@@ -2414,10 +2402,10 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
         }
     }
 
-    // arc/boundary: GGML_SCHED_INPUT_NOSYNC=1: the result of a host (CPU) split is copied like a user input: the
+    // arc/boundary: the result of a host (CPU) split is copied like a user input: the
     // backend takes a snapshot of the host data now and queues the device write behind what it already runs
-    // arc/stack-1126: either switch takes this path (arc/draft-chain: ggml_backend_sched_set_input_nosync)
-    if ((ggml_sched_input_nosync(split_backend) || sched->input_nosync) && input_backend != NULL && input->buffer != NULL &&
+    // (arc/draft-chain: ggml_backend_sched_set_input_nosync)
+    if (sched->input_nosync && input_backend != NULL && input->buffer != NULL &&
         sched->events[split_backend_id][sched->cur_copy] == NULL && !ggml_backend_sched_is_host_weight(input) &&
         ggml_backend_dev_type(ggml_backend_get_device(input_backend)) == GGML_BACKEND_DEVICE_TYPE_CPU &&
         ggml_backend_buffer_is_host(input->buffer)) {
@@ -2464,11 +2452,6 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
 // e.g. a CPU split runs while a GPU split computes, if it reads only the results of the earlier splits
 static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int split_id) {
     sched->n_prefetched = 0;
-    // GGML_SCHED_PREFETCH=0 (measurement switch, 18 Nov 2026): no prefetch of the next split's inputs (default: on, as upstream)
-    static const bool prefetch_on = [] { const char * e = getenv("GGML_SCHED_PREFETCH"); return !e || atoi(e) != 0; }();
-    if (!prefetch_on) {
-        return;
-    }
     if (split_id + 1 >= sched->n_splits) {
         return;
     }
@@ -2579,9 +2562,7 @@ static enum ggml_status ggml_backend_sched_compute_split_one(ggml_backend_sched_
             if (ahead) {
                 g_sched_ran_ahead = true;
             } else {
-                if (!ggml_sched_input_nosync(split_backend)) {
-                    ggml_backend_synchronize(split_backend);
-                }
+                ggml_backend_synchronize(split_backend);
             }
             g_sched_split_synced = true;
         }
@@ -2784,17 +2765,6 @@ ggml_backend_sched_t ggml_backend_sched_new(
 
     sched->n_backends = n_backends;
     sched->n_copies = parallel ? GGML_SCHED_MAX_COPIES : 1;
-    // GGML_SCHED_COPIES=2..4: pipeline depth (input copies per split). Each copy costs host and device memory for every
-    // split input; with three cards 3 is the useful depth (3 x Arc Pro B70 system: 4 copies needed 11 GB of pinned host memory).
-    if (parallel) {
-        const char * e = getenv("GGML_SCHED_COPIES");
-        if (e != NULL) {
-            const int n = atoi(e);
-            if (n >= 2 && n <= GGML_SCHED_MAX_COPIES) {
-                sched->n_copies = n;
-            }
-        }
-    }
 
     // initialize hash table
     // FIXME: needs to be size*2 to account for leafs (do it in graph_split instead)
