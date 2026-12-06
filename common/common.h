@@ -1355,18 +1355,6 @@ struct common_no_init_allocator : std::allocator<T> {
 // sequence state data, filled by llama_state_seq_get_data_ext()
 using common_state_data = std::vector<uint8_t, common_no_init_allocator<uint8_t>>;
 
-// global count of live common_prompt_checkpoint objects (diagnostics only, see LLAMA_SRV_MALLOC_STATS)
-struct common_prompt_checkpoint_live {
-    static inline std::atomic<long> count{0};
-
-    common_prompt_checkpoint_live() { count.fetch_add(1, std::memory_order_relaxed); }
-    common_prompt_checkpoint_live(const common_prompt_checkpoint_live &) { count.fetch_add(1, std::memory_order_relaxed); }
-    common_prompt_checkpoint_live(common_prompt_checkpoint_live &&) noexcept { count.fetch_add(1, std::memory_order_relaxed); }
-    common_prompt_checkpoint_live & operator=(const common_prompt_checkpoint_live &) { return *this; }
-    common_prompt_checkpoint_live & operator=(common_prompt_checkpoint_live &&) noexcept { return *this; }
-    ~common_prompt_checkpoint_live() { count.fetch_sub(1, std::memory_order_relaxed); }
-};
-
 struct common_prompt_checkpoint {
     int64_t n_tokens;
 
@@ -1382,9 +1370,6 @@ struct common_prompt_checkpoint {
     // (optional) speculative-decoding implementation state stashed with the checkpoint
     // (e.g. eagle3's deferred-boundary g_embd row)
     std::vector<uint8_t> data_spec;
-
-    // diagnostics only: counts the live objects of this type
-    common_prompt_checkpoint_live live_count_;
 
     size_t size() const;
 
