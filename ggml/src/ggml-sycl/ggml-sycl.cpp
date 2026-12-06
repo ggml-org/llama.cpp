@@ -119,7 +119,6 @@ int g_ggml_sycl_dnn_deterministic = 0;
 int g_ggml_sycl_fa_onednn_max_kv = 0;
 int g_ggml_sycl_enable_mkl_fa = 1;
 int g_ggml_sycl_fa_dpas = 1;
-int g_ggml_sycl_fa_q10_dispatch = 0;
 int g_ggml_sycl_memtrace = 0;
 int g_ggml_sycl_memtrace_step = 64;
 int g_ggml_sycl_enable_vmm = 1;
@@ -130,7 +129,6 @@ int g_ggml_sycl_mmid_esimd = 0;  // upstream default 1; 0 here: mode 1 is not bi
 int g_ggml_sycl_gdn_upstream = 0;
 int g_ggml_sycl_rms_norm_f4 = 0;
 int g_ggml_sycl_fuse_add_rms_mul = 0;
-int g_ggml_sycl_fa_tile_gqa_partial = 0;
 int g_ggml_sycl_fa_vec_d256 = 0;
 int g_ggml_sycl_q6_k_deq_f32 = 0;
 int g_ggml_sycl_dnnl_bcast_upstream = 0;
@@ -464,7 +462,6 @@ static void ggml_check_sycl() try {
         g_ggml_sycl_fa_onednn_max_kv = ggml_sycl_get_env("GGML_SYCL_FA_ONEDNN_MAX_KV", 0);
         g_ggml_sycl_enable_mkl_fa = ggml_sycl_get_env("GGML_SYCL_ENABLE_MKL_FA", 1);
         g_ggml_sycl_fa_dpas = ggml_sycl_get_env("GGML_SYCL_FA_DPAS", 1);
-        g_ggml_sycl_fa_q10_dispatch = ggml_sycl_get_env("GGML_SYCL_FA_Q10_DISPATCH", 0);
         g_ggml_sycl_memtrace =ggml_sycl_get_env("GGML_SYCL_MEMTRACE", 0);
         g_ggml_sycl_memtrace_step = ggml_sycl_get_env("GGML_SYCL_MEMTRACE_STEP", 64);
         g_ggml_sycl_enable_vmm = ggml_sycl_get_env("GGML_SYCL_ENABLE_VMM", 1);
@@ -476,7 +473,6 @@ static void ggml_check_sycl() try {
         g_ggml_sycl_gdn_upstream = ggml_sycl_get_env("GGML_SYCL_GDN_UPSTREAM", 0);
         g_ggml_sycl_rms_norm_f4 = ggml_sycl_get_env("GGML_SYCL_RMS_NORM_F4", 0);
         g_ggml_sycl_fuse_add_rms_mul = ggml_sycl_get_env("GGML_SYCL_FUSE_ADD_RMS_MUL", 0);
-        g_ggml_sycl_fa_tile_gqa_partial = ggml_sycl_get_env("GGML_SYCL_FA_TILE_GQA_PARTIAL", 0);
         g_ggml_sycl_fa_vec_d256 = ggml_sycl_get_env("GGML_SYCL_FA_VEC_D256", 0);
         g_ggml_sycl_q6_k_deq_f32 = ggml_sycl_get_env("GGML_SYCL_Q6_K_DEQ_F32", 0);
         g_ggml_sycl_dnnl_bcast_upstream = ggml_sycl_get_env("GGML_SYCL_DNNL_BCAST_UPSTREAM", 0);
@@ -597,7 +593,6 @@ static void ggml_check_sycl() try {
         GGML_LOG_INFO("  GGML_SYCL_FA_ONEDNN_MAX_KV: %d\n", g_ggml_sycl_fa_onednn_max_kv);
         GGML_LOG_INFO("  GGML_SYCL_ENABLE_MKL_FA: %d\n", g_ggml_sycl_enable_mkl_fa);
         GGML_LOG_INFO("  GGML_SYCL_FA_DPAS: %d\n", g_ggml_sycl_fa_dpas);
-        GGML_LOG_INFO("  GGML_SYCL_FA_Q10_DISPATCH: %d\n", g_ggml_sycl_fa_q10_dispatch);
         GGML_LOG_INFO("  GGML_SYCL_MEMTRACE: %d\n", g_ggml_sycl_memtrace);
         GGML_LOG_INFO("  GGML_SYCL_MEMTRACE_STEP: %d\n", g_ggml_sycl_memtrace_step);
 #ifdef SYCL_FLASH_ATTN
@@ -621,7 +616,6 @@ static void ggml_check_sycl() try {
         GGML_LOG_INFO("  GGML_SYCL_GDN_UPSTREAM: %d\n", g_ggml_sycl_gdn_upstream);
         GGML_LOG_INFO("  GGML_SYCL_RMS_NORM_F4: %d\n", g_ggml_sycl_rms_norm_f4);
         GGML_LOG_INFO("  GGML_SYCL_FUSE_ADD_RMS_MUL: %d\n", g_ggml_sycl_fuse_add_rms_mul);
-        GGML_LOG_INFO("  GGML_SYCL_FA_TILE_GQA_PARTIAL: %d\n", g_ggml_sycl_fa_tile_gqa_partial);
         GGML_LOG_INFO("  GGML_SYCL_FA_VEC_D256: %d\n", g_ggml_sycl_fa_vec_d256);
         GGML_LOG_INFO("  GGML_SYCL_Q6_K_DEQ_F32: %d\n", g_ggml_sycl_q6_k_deq_f32);
         GGML_LOG_INFO("  GGML_SYCL_DNNL_BCAST_UPSTREAM: %d\n", g_ggml_sycl_dnnl_bcast_upstream);
