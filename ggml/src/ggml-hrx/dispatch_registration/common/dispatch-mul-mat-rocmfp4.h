@@ -19,7 +19,7 @@
 
 namespace ggml::hrx {
 
-// ROCmFP4 (ggml types 100/101) weight x f32 activation matvec, one workitem per output row.
+// ROCmFP4 (ggml types 100/101) weight x f32 activation matvec, one wave64 per output row.
 // Kernel: kernel-corpus/kernels/hrx/mul_mat_vec_rocmfp4_f32.loom (ported from ROCmFPX, MIT).
 void register_mul_mat_rocmfp4_dispatch(DispatchRegistryBuilder & registry);
 

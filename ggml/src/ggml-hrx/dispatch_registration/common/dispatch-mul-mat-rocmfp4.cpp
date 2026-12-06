@@ -54,7 +54,15 @@ static bool match_rocmfp4_matvec_dispatch(const DispatchMatchContext & context, 
     }
     const int64_t input_size  = weight->ne[0];
     const int64_t output_size = weight->ne[1];
+    const int64_t token_count = input->ne[1];
     if (input_size <= 0 || input_size % 32 != 0 || input->ne[0] != input_size || output->ne[0] != output_size) {
+        return false;
+    }
+    // the kernel bounds these three values with index.assume (input_size 32..1048576, output_size
+    // 1..262144, token_count 1..4096): outside them the assumption it is lowered against is false,
+    // which is undefined behaviour rather than a fallback. Decline the node and let another matcher
+    // (or the backend's own path) take it.
+    if (input_size > 1048576 || output_size > 262144 || token_count > 4096) {
         return false;
     }
 
@@ -62,7 +70,7 @@ static bool match_rocmfp4_matvec_dispatch(const DispatchMatchContext & context, 
     dispatch.kernel = make_kernel_specialization(kMulMatVecRocmFp4F32Kernel);
     dispatch.kernel.integer_parameters.emplace("input_size", input_size);
     dispatch.kernel.integer_parameters.emplace("output_size", output_size);
-    dispatch.kernel.integer_parameters.emplace("token_count", input->ne[1]);
+    dispatch.kernel.integer_parameters.emplace("token_count", token_count);
     dispatch.kernel.integer_parameters.emplace("block_bytes", (int64_t) ggml_type_size(weight->type));
     dispatch.kernel.integer_parameters.emplace("dual_scale", weight->type == GGML_TYPE_Q4_0_ROCMFP4 ? 1 : 0);
     dispatch.bindings.push_back({ input->id, 0, input->byte_count });

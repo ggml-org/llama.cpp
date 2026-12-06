@@ -602,21 +602,13 @@ llama_model_loader::llama_model_loader(
                         tensor_name.c_str(), (int) cur->type));
             }
             if (cur->type == GGML_TYPE_Q4_0_ROCMFP4 || cur->type == GGML_TYPE_Q4_0_ROCMFP4_FAST) {
-
-                // the codes stay in place: the HRX backend computes these types with
-
-                // kernel-corpus mul_mat_vec_rocmfp4_f32; --dequant-rocmfp4 f16 is the fallback for
-
-                // a backend without that kernel (engine#3851)
-
+                // the codes stay in place: the HRX backend computes these types with the
+                // kernel-corpus mul_mat_vec_rocmfp4_f32 kernel; --dequant-rocmfp4 f16 is the
+                // fallback for a backend without it (engine#3851)
                 has_rocmfp4 = true;
-
                 if (rocmfp4_dequant != 0) {
-
                     rocmfp4_src_bytes += ggml_nbytes(cur);
-
                     rocmfp4_f16_bytes += ggml_nelements(cur) * sizeof(ggml_fp16_t);
-
                 }
             }
             // make sure there is no duplicated tensor names
@@ -829,21 +821,13 @@ llama_model_loader::llama_model_loader(
                         tensor_name.c_str(), (int) cur->type));
             }
             if (cur->type == GGML_TYPE_Q4_0_ROCMFP4 || cur->type == GGML_TYPE_Q4_0_ROCMFP4_FAST) {
-
-                // the codes stay in place: the HRX backend computes these types with
-
-                // kernel-corpus mul_mat_vec_rocmfp4_f32; --dequant-rocmfp4 f16 is the fallback for
-
-                // a backend without that kernel (engine#3851)
-
+                // the codes stay in place: the HRX backend computes these types with the
+                // kernel-corpus mul_mat_vec_rocmfp4_f32 kernel; --dequant-rocmfp4 f16 is the
+                // fallback for a backend without it (engine#3851)
                 has_rocmfp4 = true;
-
                 if (rocmfp4_dequant != 0) {
-
                     rocmfp4_src_bytes += ggml_nbytes(cur);
-
                     rocmfp4_f16_bytes += ggml_nelements(cur) * sizeof(ggml_fp16_t);
-
                 }
             }
             // make sure there is no duplicated tensor names
@@ -1821,7 +1805,15 @@ static size_t llama_cgroup_headroom() {
 }
 
 void llama_model_loader::prepare_rocmfp4_load() {
-    if (!has_rocmfp4 || rocmfp4_dequant == 0) {
+    if (!has_rocmfp4) {
+        return;
+    }
+    if (rocmfp4_dequant == 0) {
+        // The codes stay in place. A backend without the ROCmFP4 kernel (a CPU-only build declines
+        // these types in supports_op) then fails later during weight placement with the generic
+        // "no suitable buffer type found", so name the remedy here while the file is still loading.
+        LLAMA_LOG_INFO("%s: ROCmFP4 tensors stay in their 4-bit codes; a backend without a ROCmFP4 "
+                "kernel needs --dequant-rocmfp4 f16 to materialise them at load (engine#3851)\n", __func__);
         return;
     }
 
