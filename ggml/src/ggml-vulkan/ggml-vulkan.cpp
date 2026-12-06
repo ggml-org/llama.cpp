@@ -1780,11 +1780,6 @@ static constexpr uint32_t GGML_VK_FP8_CM2_MIN_N = 32;
 static constexpr uint32_t GGML_VK_FP8_CM2_MAX_BK = 128;
 static constexpr uint32_t GGML_VK_FP8_CM2_LARGE_TILE = 128;
 
-static bool ggml_vk_fp8_cm2_staging_fits(const vk_device & device, uint32_t bm, uint32_t bn, uint32_t bk) {
-    const uint32_t staging_bytes = (bm + bn) * (bk + 16);
-    return staging_bytes + device->coopmat2_reserved_shmem <= device->properties.limits.maxComputeSharedMemorySize;
-}
-
 #if defined(VK_NV_cooperative_matrix2) && defined(GGML_VULKAN_COOPMAT2_GLSLC_SUPPORT)
 static constexpr uint32_t GGML_VK_FP8_CM2_WG_SIZE = 256;
 static constexpr uint32_t GGML_VK_SSM_CM2_WG_SIZE = 128;
@@ -3955,31 +3950,31 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 #endif
 #if defined(VK_NV_cooperative_matrix2) && defined(GGML_VULKAN_COOPMAT2_GLSLC_SUPPORT) && defined(GGML_VULKAN_FLOAT_E4M3_GLSLC_SUPPORT)
     if (device->coopmat2_fp8_support) {
-        const uint32_t bk = std::max(32u, device->coopmat2_fp8_k);
-        const uint32_t bm_small = GGML_VK_FP8_CM2_MIN_M;
-        const uint32_t bn_small = GGML_VK_FP8_CM2_MIN_N;
-        const uint32_t tile_large = GGML_VK_FP8_CM2_LARGE_TILE;
+        // The f16 tiles with twice the K tile, since e4m3 values are half the size.
+        const auto fp8_tile = [](std::vector<uint32_t> warptile) {
+            warptile[3] *= 2;
+            return warptile;
+        };
         const std::vector<vk_tile_config> tc_fp8 = {
-            {{GGML_VK_FP8_CM2_WG_SIZE, bm_small, bn_small, GGML_VK_FP8_CM2_MAX_BK, 0}, {bm_small, bn_small, 1}, 16},
-            {{GGML_VK_FP8_CM2_WG_SIZE, 64, 64, bk, 0}, {64, 64, 1}, 16},
-            {{GGML_VK_FP8_CM2_WG_SIZE, tile_large, tile_large, bk, 0}, {tile_large, tile_large, 1}, 16},
+            {fp8_tile(s_warptile), s_wg_denoms, 16},
+            {fp8_tile(m_warptile), m_wg_denoms, 16},
+            {fp8_tile(l_warptile), l_wg_denoms, 16},
         };
         const spec_fn_t fp8_spec = [&](const std::vector<uint32_t> & tile, bool aligned) {
             return std::vector<uint32_t>{tile[0], tile[1], tile[2], tile[3], tile[4], aligned ? 1u : 0u, device->subgroup_size};
         };
-        const spec_fn_t fp8_dense_spec = [&](const std::vector<uint32_t> & tile, bool aligned) {
-            auto spec = fp8_spec(tile, aligned);
-            const bool stage_tile = tile[1] == tile[2] && tile[1] * tile[3] == tile[0] * 16;
-            const bool stage = aligned && stage_tile && ggml_vk_fp8_cm2_staging_fits(device, tile[1], tile[2], tile[3]);
-            spec.push_back(stage);
-            return spec;
-        };
         create_mm_pipelines({GGML_TYPE_F8_E4M3, GGML_TYPE_F8_E4M3, false, false}, tc_fp8, "matmul_f8_e4m3_f8_e4m3_cm2",
                             matmul_f8_e4m3_f8_e4m3_cm2_len, matmul_f8_e4m3_f8_e4m3_cm2_data,
-                            sizeof(vk_mat_mat_push_constants), 4, fp8_dense_spec);
+                            sizeof(vk_mat_mat_push_constants), 4, fp8_spec);
         create_mm_pipelines({GGML_TYPE_F8_E4M3, GGML_TYPE_F8_E4M3, false, false, true}, tc_fp8, "matmul_f8_e4m3_f8_e4m3_cm2",
                             matmul_f8_e4m3_f8_e4m3_cm2_len, matmul_f8_e4m3_f8_e4m3_cm2_data,
-                            sizeof(vk_mat_mat_push_constants), 4, fp8_dense_spec);
+                            sizeof(vk_mat_mat_push_constants), 4, fp8_spec);
+        create_mm_pipelines({GGML_TYPE_F8_E4M3, GGML_TYPE_F8_E4M3, false, true}, tc_fp8, "matmul_f8_e4m3_f8_e4m3_f16acc_cm2",
+                            matmul_f8_e4m3_f8_e4m3_f16acc_cm2_len, matmul_f8_e4m3_f8_e4m3_f16acc_cm2_data,
+                            sizeof(vk_mat_mat_push_constants), 4, fp8_spec);
+        create_mm_pipelines({GGML_TYPE_F8_E4M3, GGML_TYPE_F8_E4M3, false, true, true}, tc_fp8, "matmul_f8_e4m3_f8_e4m3_f16acc_cm2",
+                            matmul_f8_e4m3_f8_e4m3_f16acc_cm2_len, matmul_f8_e4m3_f8_e4m3_f16acc_cm2_data,
+                            sizeof(vk_mat_mat_push_constants), 4, fp8_spec);
         const uint32_t bk_id = std::max(64u, device->coopmat2_fp8_k);
         const std::vector<vk_tile_config> tc_fp8_id = {
             {{GGML_VK_FP8_CM2_WG_SIZE, 32, 32, GGML_VK_FP8_CM2_MAX_BK, 0}, {32, 32, 1}, 16},
@@ -3987,6 +3982,9 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         };
         create_mm_pipelines({GGML_TYPE_F8_E4M3, GGML_TYPE_F8_E4M3, true, false}, tc_fp8_id, "matmul_id_f8_e4m3_f8_e4m3_cm2",
                             matmul_id_f8_e4m3_f8_e4m3_cm2_len, matmul_id_f8_e4m3_f8_e4m3_cm2_data,
+                            sizeof(vk_mat_mat_id_push_constants), 5, fp8_spec);
+        create_mm_pipelines({GGML_TYPE_F8_E4M3, GGML_TYPE_F8_E4M3, true, true}, tc_fp8_id, "matmul_id_f8_e4m3_f8_e4m3_f16acc_cm2",
+                            matmul_id_f8_e4m3_f8_e4m3_f16acc_cm2_len, matmul_id_f8_e4m3_f8_e4m3_f16acc_cm2_data,
                             sizeof(vk_mat_mat_id_push_constants), 5, fp8_spec);
     }
 #endif
@@ -7372,8 +7370,11 @@ static bool ggml_vk_prec_allows_f16acc(ggml_prec prec) {
 
 static bool ggml_vk_get_mul_mat_mat_f16acc(ggml_backend_vk_context * ctx, ggml_type src0_type, ggml_type src1_type, ggml_prec acc_prec) {
     if (src0_type == GGML_TYPE_F32 || src0_type == GGML_TYPE_BF16) return false;
-    if (src1_type == GGML_TYPE_Q8_1 || src1_type == GGML_TYPE_F8_E4M3) return false;
+    if (src1_type == GGML_TYPE_Q8_1) return false;
     const bool prec_allows_f16 = ggml_vk_prec_allows_f16acc(acc_prec);
+    if (src1_type == GGML_TYPE_F8_E4M3) {
+        return ctx->device->coopmat2 && prec_allows_f16;
+    }
     if (src0_type == GGML_TYPE_F16) {
         return prec_allows_f16 && ctx->device->fp16 && !(ctx->device->coopmat_support && !ctx->device->coopmat_acc_f16_support);
     }
@@ -7707,14 +7708,19 @@ static uint64_t ggml_vk_fp8_a_index_range(uint32_t index_size) {
 }
 
 static uint64_t ggml_vk_fp8_row_stride(const vk_device & device, uint64_t k, uint64_t rows) {
+    if (!device->coopmat2_fp8_support) {
+        return ggml_vk_align_size(k + 16, 16);
+    }
+    // The CM2 shader reads whole K tiles of up to 128 values, so the zeros before the scale cover them.
+    const uint64_t row = ggml_vk_align_size(k, 128) + 16;
     // Align CM2 loads when the extra padding is small.
-    if (device->coopmat2_fp8_support && k >= 2048) {
-        const uint64_t stride = ggml_vk_align_size(k + 16, 128);
+    if (k >= 2048) {
+        const uint64_t stride = ggml_vk_align_size(row, 128);
         if (rows <= device->properties.limits.maxStorageBufferRange / stride) {
             return stride;
         }
     }
-    return ggml_vk_align_size(k + 16, 16);
+    return ggml_vk_align_size(row, 16);
 }
 
 struct vk_fp8_quantization {
@@ -7756,6 +7762,10 @@ static vk_fp8_quantization ggml_vk_get_fp8_quantization(const vk_device & device
         return {};
     }
     const uint32_t a_index_size = ggml_vk_fp8_a_index_size(device, a);
+    // The CM2 shader addresses A in 16-byte units, with the batch layout of the other types.
+    if (device->coopmat2_fp8_support && (a_index_size != 16 || (a->ne[3] > 1 && a->nb[3] != a->ne[2] * a->nb[2]))) {
+        return {};
+    }
     const uint64_t a_bytes = ggml_nbytes(a);
     if ((!device->shader_64b_indexing && a_bytes > range) || a_bytes > ggml_vk_fp8_a_index_range(a_index_size)) {
         return {};
@@ -7949,13 +7959,12 @@ static bool ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     const bool aligned = quantize_y_fp8 ? ggml_vk_fp8_a_aligned(ctx->device, src0, fp8_a_index_size) : can_align && ne10 == kpad;
     const bool aligned_k_tail = can_align && f16_cm1 && ne10 % matmul_fp16_vector_width == 0;
     const bool needs_64b_indexing = ggml_nbytes(src0) > ctx->device->properties.limits.maxStorageBufferRange;
-    // Keep using the smaller staged tile if a column of large tiles would leave SMs idle.
+    // Keep using the smaller tile if a column of large tiles would leave SMs idle.
     const uint32_t fp8_small_tile_n_max =
         CEIL_DIV(ne01, GGML_VK_FP8_CM2_LARGE_TILE) < ctx->device->shader_core_count ?
         2 * GGML_VK_FP8_CM2_LARGE_TILE : GGML_VK_FP8_CM2_LARGE_TILE;
     const bool narrow_fp8 = quantize_y_fp8 && aligned && ctx->device->coopmat2_fp8_support &&
-        !ctx->device->disable_narrow_mul_mat && ne11 <= fp8_small_tile_n_max && ne12 == 1 && ne13 == 1 &&
-        ggml_vk_fp8_cm2_staging_fits(ctx->device, GGML_VK_FP8_CM2_MIN_M, GGML_VK_FP8_CM2_MIN_N, GGML_VK_FP8_CM2_MAX_BK);
+        !ctx->device->disable_narrow_mul_mat && ne11 <= fp8_small_tile_n_max && ne12 == 1 && ne13 == 1;
     if (use_stream_k && (!aligned || (narrow_fp8 && !ctx->device->force_stream_k))) {
         mmp_map = regular_mmp_map;
         use_stream_k = false;
@@ -7995,7 +8004,7 @@ static bool ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     }
 
     // Reserve extra storage in the N dimension for the Y matrix, so we can avoid bounds-checking
-    uint32_t padded_n = qy_needs_dequant ? ROUNDUP_POW2(ne11, pipeline->wg_denoms[1]) : ne11;
+    uint32_t padded_n = (qy_needs_dequant || quantize_y_fp8) ? ROUNDUP_POW2(ne11, pipeline->wg_denoms[1]) : ne11;
     const uint64_t x_ne = ggml_nelements(src0);
     // 128 elements per Q8_1 x4 block
     const uint64_t y_ne = padded_n * ne10 * ne12 * ne13;
@@ -8004,7 +8013,7 @@ static bool ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     const uint64_t qx_sz = ggml_type_size(src0->type) * x_ne / ggml_blck_size(src0->type);
     const uint64_t qy_sz = ggml_type_size(src1->type) * y_ne / ggml_blck_size(src1->type);
     const uint64_t x_sz = !qx_needs_dequant ? qx_sz : sizeof(ggml_fp16_t) * x_ne;
-    const uint64_t y_sz = quantize_y_fp8 ? fp8_stride * fp8_rows : quantize_y ? (ggml_vk_align_size(y_ne, 128) * ggml_type_size(GGML_TYPE_Q8_1) / ggml_blck_size(GGML_TYPE_Q8_1)) : (y_f32_kernel ? sizeof(float) * y_ne : sizeof(ggml_fp16_t) * y_ne);
+    const uint64_t y_sz = quantize_y_fp8 ? fp8_stride * (fp8_rows + padded_n - ne11) : quantize_y ? (ggml_vk_align_size(y_ne, 128) * ggml_type_size(GGML_TYPE_Q8_1) / ggml_blck_size(GGML_TYPE_Q8_1)) : (y_f32_kernel ? sizeof(float) * y_ne : sizeof(ggml_fp16_t) * y_ne);
     const uint64_t d_sz = sizeof(float) * d_ne;
 
     vk_pipeline to_fp16_vk_0 = nullptr;
