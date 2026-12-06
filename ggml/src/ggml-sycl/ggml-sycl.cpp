@@ -11537,27 +11537,6 @@ static bool ggml_sycl_comm_allreduce_n(ggml_backend_sycl_comm_context * comm, st
     return true;
 }
 
-// Direct all-reduce (see the v4 notes at the top of the tensor-parallel section): peer copies + local add,
-// ordered with events only (the host never waits).
-template <typename T>
-static sycl::event ggml_sycl_tp_direct_add(queue_ptr q, const std::vector<sycl::event> & deps, T * out, const T * scr,
-                                           int64_t nelem, const int * slots, int n_slots, bool self_active) {
-    std::array<int, 16> sl{};
-    for (int s = 0; s < n_slots; ++s) {
-        sl[s] = slots[s];
-    }
-    return q->submit([&](sycl::handler & h) {
-        h.depends_on(deps);
-        h.parallel_for(sycl::range<1>(nelem), [=](sycl::id<1> k) {
-            float acc = self_active ? (float) out[k] : 0.0f;
-            for (int s = 0; s < n_slots; ++s) {
-                acc += (float) scr[(int64_t) sl[s] * nelem + k];
-            }
-            out[k] = (T) acc;
-        });
-    });
-}
-
 static bool ggml_sycl_comm_allreduce_hostev(ggml_backend_sycl_comm_context * comm, struct ggml_tensor ** tensors) {
     const size_t    n    = comm->backends.size();
     const ggml_type type = tensors[0]->type;
@@ -11578,14 +11557,9 @@ static bool ggml_sycl_comm_allreduce_hostev(ggml_backend_sycl_comm_context * com
         const char * e = getenv("GGML_SYCL_TP_HOSTEV_SMALL");
         return e ? (size_t) atoll(e) : (size_t) 262144;
     }();
-    const bool small = nbytes <= small_max;
     // v6: large all-reduces (prompt batches) go to the host-staged multi-threaded path, which measured faster
-    // there (446 vs 292 t/s pp512 on 3x A770); GGML_SYCL_TP_HOSTEV_LARGE=1 keeps them in host-event mode.
-    static const bool hostev_large = [] {
-        const char * e = getenv("GGML_SYCL_TP_HOSTEV_LARGE");
-        return e != nullptr && atoi(e) != 0;
-    }();
-    if (!small && !hostev_large) {
+    // there (446 vs 292 t/s pp512 on 3x A770)
+    if (nbytes > small_max) {
         return false;
     }
 
@@ -11594,8 +11568,7 @@ static bool ggml_sycl_comm_allreduce_hostev(ggml_backend_sycl_comm_context * com
         q[i] = ((ggml_backend_sycl_context *) comm->backends[i]->context)->stream();
     }
     const bool need_host = comm->hev_host_bytes < n * nbytes;
-    const bool need_scr  = !small && comm->scr_bytes < (n - 1) * nbytes;
-    if (need_host || need_scr || comm->last_add.size() != n) {
+    if (need_host || comm->last_add.size() != n) {
         for (size_t i = 0; i < n; ++i) {
             q[i]->wait();
         }
@@ -11604,15 +11577,6 @@ static bool ggml_sycl_comm_allreduce_hostev(ggml_backend_sycl_comm_context * com
             comm->hev_host = sycl::malloc_host<uint8_t>(n * nbytes, q[0]->get_context());
             GGML_ASSERT(comm->hev_host);
             comm->hev_host_bytes = n * nbytes;
-        }
-        if (need_scr) {
-            comm->free_direct();
-            comm->scr.assign(n, nullptr);
-            for (size_t i = 0; i < n; ++i) {
-                comm->scr[i] = sycl::malloc_device((n - 1) * nbytes, *q[i]);
-                GGML_ASSERT(comm->scr[i]);
-            }
-            comm->scr_bytes = (n - 1) * nbytes;
         }
         comm->last_add.assign(n, sycl::event());
     }
@@ -11649,62 +11613,39 @@ static bool ggml_sycl_comm_allreduce_hostev(ggml_backend_sycl_comm_context * com
                 others[n_others++] = (int) j;
             }
         }
-        if (small) {
-            // 2a. one kernel reading host memory directly
-            std::array<int, 16> oj{};
-            for (int s2 = 0; s2 < n_others; ++s2) {
-                oj[s2] = others[s2];
-            }
-            const bool self_active = active[i];
-            const int  no = n_others;
-            if (type == GGML_TYPE_F32) {
-                float * out = (float *) tensors[i]->data;
-                const float * hf = (const float *) H;
-                comm->last_add[i] = q[i]->submit([&](sycl::handler & h) {
-                    h.depends_on(deps);
-                    h.parallel_for(sycl::range<1>(nelem), [=](sycl::id<1> k) {
-                        float acc = self_active ? out[k] : 0.0f;
-                        for (int s2 = 0; s2 < no; ++s2) {
-                            acc += hf[(int64_t) oj[s2] * nelem + k];
-                        }
-                        out[k] = acc;
-                    });
+        // 2a. one kernel reading host memory directly
+        std::array<int, 16> oj{};
+        for (int s2 = 0; s2 < n_others; ++s2) {
+            oj[s2] = others[s2];
+        }
+        const bool self_active = active[i];
+        const int  no = n_others;
+        if (type == GGML_TYPE_F32) {
+            float * out = (float *) tensors[i]->data;
+            const float * hf = (const float *) H;
+            comm->last_add[i] = q[i]->submit([&](sycl::handler & h) {
+                h.depends_on(deps);
+                h.parallel_for(sycl::range<1>(nelem), [=](sycl::id<1> k) {
+                    float acc = self_active ? out[k] : 0.0f;
+                    for (int s2 = 0; s2 < no; ++s2) {
+                        acc += hf[(int64_t) oj[s2] * nelem + k];
+                    }
+                    out[k] = acc;
                 });
-            } else {
-                sycl::half * out = (sycl::half *) tensors[i]->data;
-                const sycl::half * hh = (const sycl::half *) H;
-                comm->last_add[i] = q[i]->submit([&](sycl::handler & h) {
-                    h.depends_on(deps);
-                    h.parallel_for(sycl::range<1>(nelem), [=](sycl::id<1> k) {
-                        float acc = self_active ? (float) out[k] : 0.0f;
-                        for (int s2 = 0; s2 < no; ++s2) {
-                            acc += (float) hh[(int64_t) oj[s2] * nelem + k];
-                        }
-                        out[k] = (sycl::half) acc;
-                    });
-                });
-            }
+            });
         } else {
-            // 2b. host -> local scratch copies, then a local add (reuses the v4 add kernel)
-            std::vector<sycl::event> cps;
-            int slots[16];
-            for (int s2 = 0; s2 < n_others; ++s2) {
-                void * dst = (char *) comm->scr[i] + (size_t) s2 * nbytes;
-                const void * srcp = H + (size_t) others[s2] * nbytes;
-                const sycl::event dep = out_ev[others[s2]];
-                cps.push_back(q[i]->submit([&](sycl::handler & h) {
-                    h.depends_on(dep);
-                    h.memcpy(dst, srcp, nbytes);
-                }));
-                slots[s2] = s2;
-            }
-            if (type == GGML_TYPE_F32) {
-                comm->last_add[i] = ggml_sycl_tp_direct_add<float>(q[i], cps, (float *) tensors[i]->data,
-                                                                   (const float *) comm->scr[i], nelem, slots, n_others, active[i]);
-            } else {
-                comm->last_add[i] = ggml_sycl_tp_direct_add<sycl::half>(q[i], cps, (sycl::half *) tensors[i]->data,
-                                                                        (const sycl::half *) comm->scr[i], nelem, slots, n_others, active[i]);
-            }
+            sycl::half * out = (sycl::half *) tensors[i]->data;
+            const sycl::half * hh = (const sycl::half *) H;
+            comm->last_add[i] = q[i]->submit([&](sycl::handler & h) {
+                h.depends_on(deps);
+                h.parallel_for(sycl::range<1>(nelem), [=](sycl::id<1> k) {
+                    float acc = self_active ? (float) out[k] : 0.0f;
+                    for (int s2 = 0; s2 < no; ++s2) {
+                        acc += (float) hh[(int64_t) oj[s2] * nelem + k];
+                    }
+                    out[k] = (sycl::half) acc;
+                });
+            });
         }
     }
     return true;
