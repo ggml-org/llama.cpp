@@ -3,12 +3,9 @@
 #include "../op_table.h"
 #include "../utils.h"
 
-#include <climits>
-#include <cstdint>
 #include <memory>
 #include <openvino/op/reshape.hpp>
 #include <openvino/op/slice.hpp>
-#include <vector>
 
 namespace ov {
 namespace frontend {
@@ -20,12 +17,26 @@ OutputVector translate_cont(const NodeContext & context) {
 
     auto src_shape = context.get_input_shape(0).to_shape();
     auto dst_shape = context.get_output_shape().to_shape();
+    auto input = process_view_input_new(context, 0);
+
+    if (context.has_input("vision_shape_" + context.get_name())) {
+        // CONT without a layout change already has its runtime shape.
+        if (src_shape == dst_shape) {
+            return rename_outputs_with_suffix({input}, context.get_name());
+        }
+        auto target = vision_reshape_target(context);
+        return rename_outputs_with_suffix({std::make_shared<ov::op::v1::Reshape>(input, target, false)}, context.get_name());
+    }
+
+    // A shape-preserving copy of a recurrent view keeps the runtime sequence and token axes.
+    if (!context.is_static() && !context.is_stateful() && context.get_view_input_size(0) > 0 &&
+        src_shape == dst_shape && input.get_partial_shape().compatible(dst_shape)) {
+        return {input};
+    }
 
     if (context.get_op_dynamic_dim() != -1) {
         dst_shape[3 - context.get_op_dynamic_dim()] = -1;
     }
-
-    auto input = process_view_input_new(context, 0);
 
     ov::Output<Node> res;
     res = std::make_shared<ov::op::v1::Reshape>(

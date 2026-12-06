@@ -1,6 +1,6 @@
 #include "models.h"
 
-ggml_cgraph * clip_graph_cogvlm::build() {
+ggml_cgraph * mtmd_graph_cogvlm::build() {
     GGML_ASSERT(model.class_embedding != nullptr);
     GGML_ASSERT(model.position_embeddings != nullptr);
 
@@ -73,7 +73,7 @@ ggml_cgraph * clip_graph_cogvlm::build() {
     cur = build_norm(cur, model.mm_post_fc_norm_w, model.mm_post_fc_norm_b, NORM_TYPE_NORMAL, 1e-5, -1);
 
     // Apply GELU
-    cur = ggml_gelu_inplace(ctx0, cur);
+    cur = ggml_gelu(ctx0, cur);
 
     // Branch 1: multiply with mm_h_to_4h_w
     ggml_tensor * h_to_4h = build_mm(model.mm_h_to_4h_w, cur);

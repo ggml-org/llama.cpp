@@ -1,5 +1,5 @@
 #include "transport.h"
-#include "ggml-impl.h"
+#include "log.h"
 
 #ifdef _WIN32
 #  define WIN32_LEAN_AND_MEAN
@@ -18,14 +18,24 @@
 #  include <unistd.h>
 #endif
 #include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include <optional>
 
 #ifdef GGML_RPC_RDMA
 #  include <infiniband/verbs.h>
+#  include <array>
+#  include <cerrno>
+#  include <chrono>
 #  include <time.h>
 #  ifndef _WIN32
 #    include <poll.h>
+#  endif
+#  ifdef GGML_RPC_RDMA_APPLE
+#    include "transport-apple.h"
+#  else
+#    include <rdma/rdma_cma.h>
+#    include <cerrno>
 #  endif
 #endif // GGML_RPC_RDMA
 
@@ -36,16 +46,20 @@ using ssize_t = __int64;
 typedef int sockfd_t;
 #endif
 
-static const char * RPC_DEBUG = std::getenv("GGML_RPC_DEBUG");
-
-#define LOG_DBG(...) \
-    do { if (RPC_DEBUG) GGML_LOG_DEBUG(__VA_ARGS__); } while (0)
-
 #ifdef GGML_RPC_RDMA
-static constexpr size_t RDMA_CHUNK    = 256 * 1024;   // 256 KiB per send/recv (fits default 8 MiB memlock)
-static constexpr int    RDMA_RX_DEPTH = 24;            // pre-posted recv ring: 24 × 256 KiB = 6 MiB
 static constexpr size_t RDMA_GID_SIZE = 16;            // RoCE GID / IB GID is always 16 bytes
 using rdma_gid_t = std::array<uint8_t, RDMA_GID_SIZE>;
+#endif // GGML_RPC_RDMA
+
+#if defined(GGML_RPC_RDMA) && !defined(GGML_RPC_RDMA_APPLE)
+static constexpr size_t RDMA_CHUNK    = 256 * 1024;   // 256 KiB per send/recv (fits default 8 MiB memlock)
+static constexpr int    RDMA_RX_DEPTH = 24;            // pre-posted recv ring: 24 × 256 KiB = 6 MiB
+// keep polling the CQ for this long after the last activity, then sleep until the next completion
+static constexpr auto   RDMA_SPIN_TIME = std::chrono::milliseconds(100);
+
+static constexpr uint32_t RDMA_CM_MAGIC      = 0x4d435752; // tags caps as rdma_cm, not a manual QPN/GID setup
+static constexpr int      RDMA_CM_TIMEOUT_MS = 10000;
+static constexpr uint32_t RDMA_CM_MAX_INLINE = 64;         // irdma rejects 128 and above
 
 struct rdma_conn {
     struct ibv_context * ctx = nullptr;
@@ -53,6 +67,9 @@ struct rdma_conn {
     struct ibv_cq * scq = nullptr;   // send completions
     struct ibv_cq * rcq = nullptr;   // recv completions
     struct ibv_qp * qp  = nullptr;
+    struct ibv_comp_channel * ch = nullptr; // CQ events, so an idle connection can sleep instead of spinning
+
+    std::chrono::steady_clock::time_point last_active; // last completion or posted send
 
     void          * tx_buf = nullptr;
     struct ibv_mr * tx_mr  = nullptr;
@@ -61,7 +78,17 @@ struct rdma_conn {
     struct ibv_mr * rx_mr  = nullptr;
     int             rx_head = 0;
 
+    // received slot that is only partly consumed, so recv sizes need not match send sizes
+    int             rx_cur  = -1;
+    size_t          rx_off  = 0;
+    size_t          rx_len  = 0;
+
     uint32_t        max_inline = 0;
+
+    // set when the QP comes from rdma_cm; the cm id then owns ctx, pd and qp
+    struct rdma_event_channel * cm_ch        = nullptr;
+    struct rdma_cm_id         * cm_id        = nullptr;
+    struct rdma_cm_id         * cm_listen_id = nullptr;
 
     uint8_t * rx_slot(int i) const {
         return static_cast<uint8_t *>(rx_buf) + static_cast<size_t>(i) * RDMA_CHUNK;
@@ -79,14 +106,66 @@ struct rdma_conn {
         return ibv_post_recv(qp, &wr, &bad) == 0;
     }
 
+    // separate send and recv CQs on one completion channel; irdma rejects a QP that shares a CQ
+    bool create_cqs() {
+        // without a completion channel rdma_poll() spins all the time, as before
+        ch  = ibv_create_comp_channel(ctx);
+        scq = ibv_create_cq(ctx, 16, nullptr, ch, 0);
+        rcq = ibv_create_cq(ctx, RDMA_RX_DEPTH + 4, nullptr, ch, 0);
+        return scq && rcq;
+    }
+
+    ibv_qp_init_attr qp_init_attr(uint32_t inline_size) const {
+        ibv_qp_init_attr qia = {};
+        qia.send_cq = scq;
+        qia.recv_cq = rcq;
+        qia.qp_type = IBV_QPT_RC;
+        qia.cap.max_send_wr     = 4;
+        qia.cap.max_recv_wr     = RDMA_RX_DEPTH + 4;
+        qia.cap.max_send_sge    = 1;
+        qia.cap.max_recv_sge    = 1;
+        qia.cap.max_inline_data = inline_size;
+        return qia;
+    }
+
+    bool alloc_bufs() {
+        tx_buf = aligned_alloc(4096, RDMA_CHUNK);
+        rx_buf = aligned_alloc(4096, static_cast<size_t>(RDMA_RX_DEPTH) * RDMA_CHUNK);
+        if (!tx_buf || !rx_buf) return false;
+        tx_mr = ibv_reg_mr(pd, tx_buf, RDMA_CHUNK, IBV_ACCESS_LOCAL_WRITE);
+        rx_mr = ibv_reg_mr(pd, rx_buf, static_cast<size_t>(RDMA_RX_DEPTH) * RDMA_CHUNK,
+                           IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE);
+        return tx_mr && rx_mr;
+    }
+
+    bool post_rx_all() {
+        for (int i = 0; i < RDMA_RX_DEPTH; i++) {
+            if (!post_rx(i)) return false;
+        }
+        return true;
+    }
+
     ~rdma_conn() {
         if (tx_mr) ibv_dereg_mr(tx_mr);
         if (rx_mr) ibv_dereg_mr(rx_mr);
         free(tx_buf);
         free(rx_buf);
-        if (qp)  ibv_destroy_qp(qp);
+        if (cm_id && cm_id->qp) {
+            rdma_disconnect(cm_id);
+            rdma_destroy_qp(cm_id);
+        } else if (qp) {
+            ibv_destroy_qp(qp);
+        }
         if (scq) ibv_destroy_cq(scq);
         if (rcq) ibv_destroy_cq(rcq);
+        if (ch)  ibv_destroy_comp_channel(ch);
+        if (cm_ch) {
+            // ctx and pd belong to the cm id
+            if (cm_id)        rdma_destroy_id(cm_id);
+            if (cm_listen_id) rdma_destroy_id(cm_listen_id);
+            rdma_destroy_event_channel(cm_ch);
+            return;
+        }
         if (pd)  ibv_dealloc_pd(pd);
         if (ctx) ibv_close_device(ctx);
     }
@@ -111,29 +190,58 @@ struct rdma_caps {
 
 static_assert(sizeof(rdma_caps) == RPC_CONN_CAPS_SIZE, "rdma_caps must match conn_caps size");
 
-#endif // GGML_RPC_RDMA
+// Native IB and iWARP have no IP-mapped GIDs, so the RoCE probe cannot match them
+// (and iWARP cannot reach RTS with a manual transition anyway). For those, the
+// listening peer advertises the port of an rdma_cm listener instead of a
+// QPN/GID, and rdma_cm resolves the path. The connecting side advertises
+// port 0: it dials, it does not listen.
+struct rdma_cm_caps {
+    uint32_t magic;
+    uint16_t port;
+    uint8_t  pad[18];
+};
+
+static_assert(sizeof(rdma_cm_caps) == RPC_CONN_CAPS_SIZE, "rdma_cm_caps must match conn_caps size");
+
+#endif // GGML_RPC_RDMA && !GGML_RPC_RDMA_APPLE
 
 struct socket_t::impl {
-    impl(sockfd_t fd) : use_rdma(false), fd(fd) {}
+    impl(sockfd_t fd, bool listen_side = false) : use_rdma(false), listen_side(listen_side), fd(fd) {}
     ~impl();
     bool send_data(const void * data, size_t size);
     bool recv_data(void * data, size_t size);
+    bool flush();
     void get_caps(uint8_t * local_caps);
     void update_caps(const uint8_t * remote_caps);
 
 #ifdef GGML_RPC_RDMA
-    bool tcp_peer_closed();
     std::optional<rdma_gid_t> rdma_build_target_gid();
+
+#  ifdef GGML_RPC_RDMA_APPLE
+    std::unique_ptr<apple_rdma> rdma;
+#  else
     bool rdma_probe();
-    bool rdma_activate(uint32_t remote_qpn, uint32_t remote_psn, const uint8_t * remote_gid);
-    bool rdma_poll(struct ibv_cq * cq, struct ibv_wc * wc);
     bool rdma_send(const void * data, size_t size);
     bool rdma_recv(void * data, size_t size);
+    bool tcp_peer_closed();
+    bool rdma_activate(uint32_t remote_qpn, uint32_t remote_psn, const uint8_t * remote_gid);
+    bool rdma_poll(struct ibv_cq * cq, struct ibv_wc * wc);
+    bool rdma_wait_event();
+
+    bool rdma_cm_probe();
+    bool rdma_cm_activate(uint16_t remote_port);
+    bool rdma_cm_setup_qp(struct rdma_cm_id * id);
+
+    enum rdma_mode { RDMA_MODE_NONE, RDMA_MODE_ROCE, RDMA_MODE_CM };
 
     std::unique_ptr<rdma_conn> rdma;
     rdma_local_info            rdma_local = {};
+    rdma_mode                  mode         = RDMA_MODE_NONE;
+    uint16_t                   rdma_cm_port = 0;
+#  endif
 #endif // GGML_RPC_RDMA
     bool     use_rdma;
+    bool     listen_side;
     sockfd_t fd;
 };
 
@@ -150,17 +258,6 @@ socket_t::impl::~impl() {
 }
 
 #ifdef GGML_RPC_RDMA
-
-bool socket_t::impl::tcp_peer_closed() {
-    if (fd < 0) return false;
-#ifndef _WIN32
-    struct pollfd pfd = { fd, POLLIN | POLLRDHUP, 0 };
-    int r = poll(&pfd, 1, 0);
-    return r > 0 && (pfd.revents & (POLLHUP | POLLERR | POLLRDHUP));
-#else
-    return false;
-#endif
-}
 
 // Build a RoCE GID-shaped 16-byte target from a TCP socket's local address.
 // Used to match the socket's local IP against the kernel's GID table so that
@@ -189,6 +286,19 @@ std::optional<rdma_gid_t> socket_t::impl::rdma_build_target_gid() {
         return target;
     }
     return std::nullopt;
+}
+
+#ifndef GGML_RPC_RDMA_APPLE
+
+bool socket_t::impl::tcp_peer_closed() {
+    if (fd < 0) return false;
+#ifndef _WIN32
+    struct pollfd pfd = { fd, POLLIN | POLLRDHUP, 0 };
+    int r = poll(&pfd, 1, 0);
+    return r > 0 && (pfd.revents & (POLLHUP | POLLERR | POLLRDHUP));
+#else
+    return false;
+#endif
 }
 
 bool socket_t::impl::rdma_probe() {
@@ -275,32 +385,14 @@ bool socket_t::impl::rdma_probe() {
     rdma->pd = ibv_alloc_pd(ibctx);
     if (!rdma->pd) return false;
 
-    rdma->scq = ibv_create_cq(ibctx, 16, nullptr, nullptr, 0);
-    rdma->rcq = ibv_create_cq(ibctx, RDMA_RX_DEPTH + 4, nullptr, nullptr, 0);
-    if (!rdma->scq || !rdma->rcq) return false;
+    if (!rdma->create_cqs()) return false;
 
-    ibv_qp_init_attr qia = {};
-    qia.send_cq = rdma->scq;
-    qia.recv_cq = rdma->rcq;
-    qia.qp_type = IBV_QPT_RC;
-    qia.cap.max_send_wr     = 4;
-    qia.cap.max_recv_wr     = RDMA_RX_DEPTH + 4;
-    qia.cap.max_send_sge    = 1;
-    qia.cap.max_recv_sge    = 1;
-    qia.cap.max_inline_data = 256;
-
+    ibv_qp_init_attr qia = rdma->qp_init_attr(256);
     rdma->qp = ibv_create_qp(rdma->pd, &qia);
     if (!rdma->qp) return false;
     rdma->max_inline = qia.cap.max_inline_data;
 
-    rdma->tx_buf = aligned_alloc(4096, RDMA_CHUNK);
-    rdma->rx_buf = aligned_alloc(4096, static_cast<size_t>(RDMA_RX_DEPTH) * RDMA_CHUNK);
-    if (!rdma->tx_buf || !rdma->rx_buf) return false;
-
-    rdma->tx_mr = ibv_reg_mr(rdma->pd, rdma->tx_buf, RDMA_CHUNK, IBV_ACCESS_LOCAL_WRITE);
-    rdma->rx_mr = ibv_reg_mr(rdma->pd, rdma->rx_buf, static_cast<size_t>(RDMA_RX_DEPTH) * RDMA_CHUNK,
-                           IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE);
-    if (!rdma->tx_mr || !rdma->rx_mr) return false;
+    if (!rdma->alloc_bufs()) return false;
 
     ibv_gid local_gid;
     if (ibv_query_gid(ibctx, ib_port, gid_idx, &local_gid) != 0) return false;
@@ -315,7 +407,7 @@ bool socket_t::impl::rdma_probe() {
     } else if (gid_version == IBV_GID_TYPE_ROCE_V1) {
         ver_str = " RoCEv1";
     }
-    GGML_LOG_INFO("RDMA probed: dev=%s gid=%d%s qpn=%u inline=%u\n",
+    LOG_INFO("RDMA probed: dev=%s gid=%d%s qpn=%u inline=%u\n",
                   matched_dev, gid_idx, ver_str, rdma_local.qpn, rdma->max_inline);
     return true;
 }
@@ -336,9 +428,7 @@ bool socket_t::impl::rdma_activate(uint32_t remote_qpn, uint32_t remote_psn, con
         }
     }
 
-    for (int i = 0; i < RDMA_RX_DEPTH; i++) {
-        if (!rdma->post_rx(i)) return false;
-    }
+    if (!rdma->post_rx_all()) return false;
 
     // INIT -> RTR
     {
@@ -378,23 +468,73 @@ bool socket_t::impl::rdma_activate(uint32_t remote_qpn, uint32_t remote_psn, con
         }
     }
 
-    GGML_LOG_INFO("RDMA activated: qpn=%u->%u mtu=%d rx_depth=%d\n",
+    rdma->last_active = std::chrono::steady_clock::now();
+
+    LOG_INFO("RDMA activated: qpn=%u->%u mtu=%d rx_depth=%d\n",
                   rdma_local.qpn, remote_qpn, 128 << rdma_local.path_mtu, RDMA_RX_DEPTH);
     return true;
 }
 
+// Sleep until the completion channel has an event or the TCP peer closes.
+bool socket_t::impl::rdma_wait_event() {
+    rdma_conn * c = rdma.get();
+    // POLLHUP and POLLERR are always reported, the TCP socket carries no data after the RDMA upgrade
+    struct pollfd pfds[2] = {
+        { c->ch->fd, POLLIN,    0 },
+        { fd,        POLLRDHUP, 0 },
+    };
+    if (poll(pfds, 2, -1) < 0) {
+        return errno == EINTR;
+    }
+    if (pfds[1].revents & (POLLHUP | POLLERR | POLLRDHUP)) {
+        return false;
+    }
+    if (pfds[0].revents & POLLIN) {
+        struct ibv_cq * ev_cq  = nullptr;
+        void          * ev_ctx = nullptr;
+        if (ibv_get_cq_event(c->ch, &ev_cq, &ev_ctx) != 0) {
+            return false;
+        }
+        ibv_ack_cq_events(ev_cq, 1);
+    }
+    return true;
+}
+
 bool socket_t::impl::rdma_poll(struct ibv_cq * cq, struct ibv_wc * wc) {
-    for (uint64_t s = 0; ; s++) {
+    rdma_conn * c = rdma.get();
+    bool armed = false;
+    for (uint64_t s = 1; ; s++) {
         int n = ibv_poll_cq(cq, 1, wc);
         if (n > 0) {
-            if (wc->status != IBV_WC_SUCCESS) {
-                GGML_LOG_ERROR("RDMA CQ wc error: status=%d (%s) vendor_err=0x%x\n",
+            c->last_active = std::chrono::steady_clock::now();
+            if (wc->status == IBV_WC_WR_FLUSH_ERR) {
+                // the peer went away and the QP flushed the pre-posted recv ring
+                LOG_DBG("[%s] work request flushed\n", __func__);
+            } else if (wc->status != IBV_WC_SUCCESS) {
+                LOG_ERROR("RDMA CQ wc error: status=%d (%s) vendor_err=0x%x\n",
                     wc->status, ibv_wc_status_str(wc->status), wc->vendor_err);
             }
             return wc->status == IBV_WC_SUCCESS;
         }
         if (n < 0) return false;
-        if ((s & 0xFFFFF) == 0 && s > 0) {
+        if (armed) {
+            // armed and still empty: sleep until the next completion
+            if (!rdma_wait_event()) {
+                return false;
+            }
+            armed = false;
+            continue;
+        }
+        // spin while the connection is busy, arm the CQ once it has been idle for RDMA_SPIN_TIME
+        // a completion that arrives before arming raises no event, so poll once more after arming
+        if (c->ch && (s & 0x3FF) == 0 && std::chrono::steady_clock::now() - c->last_active > RDMA_SPIN_TIME) {
+            if (ibv_req_notify_cq(cq, 0) != 0) {
+                return false;
+            }
+            armed = true;
+            continue;
+        }
+        if ((s & 0xFFFFF) == 0) {
             if (tcp_peer_closed()) {
                 return false;
             }
@@ -428,6 +568,7 @@ bool socket_t::impl::rdma_send(const void * data, size_t size) {
         }
 
         if (ibv_post_send(c->qp, &wr, &bad) != 0) return false;
+        c->last_active = std::chrono::steady_clock::now();
         struct ibv_wc wc;
         if (!rdma_poll(c->scq, &wc)) return false;
 
@@ -442,14 +583,24 @@ bool socket_t::impl::rdma_recv(void * data, size_t size) {
     uint8_t * dst = (uint8_t *)data;
     size_t rem = size;
     while (rem > 0) {
-        struct ibv_wc wc;
-        if (!rdma_poll(c->rcq, &wc)) return false;
+        if (c->rx_cur < 0) {
+            struct ibv_wc wc;
+            if (!rdma_poll(c->rcq, &wc)) return false;
 
-        int slot = (int)wc.wr_id;
-        size_t got = wc.byte_len;
-        memcpy(dst, c->rx_slot(slot), got);
+            c->rx_cur = (int)wc.wr_id;
+            c->rx_off = 0;
+            c->rx_len = wc.byte_len;
+        }
 
-        if (!c->post_rx(slot)) return false;
+        size_t got = std::min(rem, c->rx_len - c->rx_off);
+        memcpy(dst, c->rx_slot(c->rx_cur) + c->rx_off, got);
+        c->rx_off += got;
+
+        // repost the slot only once it is fully consumed
+        if (c->rx_off == c->rx_len) {
+            if (!c->post_rx(c->rx_cur)) return false;
+            c->rx_cur = -1;
+        }
 
         dst += got;
         rem -= got;
@@ -457,10 +608,206 @@ bool socket_t::impl::rdma_recv(void * data, size_t size) {
     return true;
 }
 
+// Copy of the socket's local or peer address with the port replaced. rdma_cm
+// resolves the device from the address, so this keeps RDMA on the same
+// interface the TCP connection already uses.
+static bool rdma_cm_addr(sockfd_t fd, bool peer, uint16_t port, sockaddr_storage & out) {
+    socklen_t len = sizeof(out);
+    memset(&out, 0, sizeof(out));
+    int r = peer ? getpeername(fd, reinterpret_cast<sockaddr *>(&out), &len)
+                 : getsockname(fd, reinterpret_cast<sockaddr *>(&out), &len);
+    if (r != 0) {
+        return false;
+    }
+    if (out.ss_family == AF_INET) {
+        reinterpret_cast<sockaddr_in *>(&out)->sin_port = htons(port);
+        return true;
+    }
+    if (out.ss_family == AF_INET6) {
+        reinterpret_cast<sockaddr_in6 *>(&out)->sin6_port = htons(port);
+        return true;
+    }
+    return false;
+}
+
+static bool rdma_cm_wait(struct rdma_event_channel * ch, enum rdma_cm_event_type want,
+                         struct rdma_cm_id ** out_id) {
+    struct pollfd pfd = { ch->fd, POLLIN, 0 };
+    if (poll(&pfd, 1, RDMA_CM_TIMEOUT_MS) <= 0) {
+        LOG_ERROR("RDMA CM: timed out waiting for %s\n", rdma_event_str(want));
+        return false;
+    }
+    struct rdma_cm_event * ev = nullptr;
+    if (rdma_get_cm_event(ch, &ev) != 0) {
+        return false;
+    }
+    bool ok = ev->event == want;
+    if (!ok) {
+        LOG_ERROR("RDMA CM: got %s, expected %s\n", rdma_event_str(ev->event), rdma_event_str(want));
+    } else if (out_id) {
+        *out_id = ev->id;
+    }
+    rdma_ack_cm_event(ev);
+    return ok;
+}
+
+// The listening side binds an rdma_cm listener to an ephemeral port and
+// advertises it. The connecting side only checks that its local address has an
+// RDMA device, so it never makes the peer wait for a connection it cannot make.
+bool socket_t::impl::rdma_cm_probe() {
+    rdma.reset();
+
+    sockaddr_storage local = {};
+    if (!rdma_cm_addr(fd, false, 0, local)) {
+        return false;
+    }
+
+    if (!listen_side) {
+        struct rdma_event_channel * ch = rdma_create_event_channel();
+        if (!ch) {
+            return false;
+        }
+        struct rdma_cm_id * id = nullptr;
+        bool ok = rdma_create_id(ch, &id, nullptr, RDMA_PS_TCP) == 0 &&
+                  rdma_bind_addr(id, reinterpret_cast<sockaddr *>(&local)) == 0;
+        if (id) {
+            rdma_destroy_id(id);
+        }
+        rdma_destroy_event_channel(ch);
+        if (!ok) {
+            return false;
+        }
+        rdma_cm_port = 0;
+        LOG_DBG("[%s] rdma_cm device available for this address\n", __func__);
+        return true;
+    }
+
+    rdma = std::make_unique<rdma_conn>();
+    rdma->cm_ch = rdma_create_event_channel();
+    if (!rdma->cm_ch) {
+        return false;
+    }
+    if (rdma_create_id(rdma->cm_ch, &rdma->cm_listen_id, nullptr, RDMA_PS_TCP) != 0) {
+        return false;
+    }
+    if (rdma_bind_addr(rdma->cm_listen_id, reinterpret_cast<sockaddr *>(&local)) != 0) {
+        return false;
+    }
+    if (rdma_listen(rdma->cm_listen_id, 1) != 0) {
+        return false;
+    }
+    rdma_cm_port = ntohs(rdma_get_src_port(rdma->cm_listen_id));
+    LOG_INFO("RDMA CM probed: listening on port %u\n", rdma_cm_port);
+    return true;
+}
+
+bool socket_t::impl::rdma_cm_setup_qp(struct rdma_cm_id * id) {
+    rdma->cm_id = id;
+    rdma->ctx   = id->verbs;
+    rdma->pd    = id->pd;
+
+    if (!rdma->create_cqs()) {
+        return false;
+    }
+
+    ibv_qp_init_attr qia = rdma->qp_init_attr(RDMA_CM_MAX_INLINE);
+    if (rdma_create_qp(id, id->pd, &qia) != 0) {
+        LOG_ERROR("RDMA CM: rdma_create_qp failed: %s\n", strerror(errno));
+        return false;
+    }
+    rdma->qp = id->qp;
+    rdma->max_inline = qia.cap.max_inline_data;
+
+    return rdma->alloc_bufs() && rdma->post_rx_all();
+}
+
+bool socket_t::impl::rdma_cm_activate(uint16_t remote_port) {
+    if (listen_side) {
+        if (!rdma || !rdma->cm_listen_id) {
+            return false;
+        }
+        struct rdma_cm_id * id = nullptr;
+        if (!rdma_cm_wait(rdma->cm_ch, RDMA_CM_EVENT_CONNECT_REQUEST, &id)) {
+            return false;
+        }
+        if (!rdma_cm_setup_qp(id)) {
+            return false;
+        }
+        if (rdma_accept(id, nullptr) != 0) {
+            LOG_ERROR("RDMA CM: rdma_accept failed: %s\n", strerror(errno));
+            return false;
+        }
+    } else {
+        if (remote_port == 0) {
+            return false;
+        }
+        sockaddr_storage src = {};
+        sockaddr_storage dst = {};
+        if (!rdma_cm_addr(fd, false, 0, src) || !rdma_cm_addr(fd, true, remote_port, dst)) {
+            return false;
+        }
+
+        rdma = std::make_unique<rdma_conn>();
+        rdma->cm_ch = rdma_create_event_channel();
+        if (!rdma->cm_ch) {
+            return false;
+        }
+        if (rdma_create_id(rdma->cm_ch, &rdma->cm_id, nullptr, RDMA_PS_TCP) != 0) {
+            return false;
+        }
+        struct rdma_cm_id * id = rdma->cm_id;
+        if (rdma_resolve_addr(id, reinterpret_cast<sockaddr *>(&src),
+                              reinterpret_cast<sockaddr *>(&dst), RDMA_CM_TIMEOUT_MS) != 0) {
+            return false;
+        }
+        if (!rdma_cm_wait(rdma->cm_ch, RDMA_CM_EVENT_ADDR_RESOLVED, nullptr)) {
+            return false;
+        }
+        if (rdma_resolve_route(id, RDMA_CM_TIMEOUT_MS) != 0) {
+            return false;
+        }
+        if (!rdma_cm_wait(rdma->cm_ch, RDMA_CM_EVENT_ROUTE_RESOLVED, nullptr)) {
+            return false;
+        }
+        if (!rdma_cm_setup_qp(id)) {
+            return false;
+        }
+        if (rdma_connect(id, nullptr) != 0) {
+            LOG_ERROR("RDMA CM: rdma_connect failed: %s\n", strerror(errno));
+            return false;
+        }
+    }
+    if (!rdma_cm_wait(rdma->cm_ch, RDMA_CM_EVENT_ESTABLISHED, nullptr)) {
+        return false;
+    }
+    // The IB CM sets min_rnr_timer to 0, which means a 655 ms wait after every RNR NAK.
+    // Use the same 0.01 ms as the manual verbs path. iWARP has no RNR timer, so skip it there.
+    if (rdma->ctx->device->transport_type == IBV_TRANSPORT_IB) {
+        struct ibv_qp_attr a = {};
+        a.qp_state      = IBV_QPS_RTS;
+        a.min_rnr_timer = 1;
+        if (ibv_modify_qp(rdma->qp, &a, IBV_QP_STATE | IBV_QP_MIN_RNR_TIMER) != 0) {
+            LOG_WARN("RDMA CM: failed to set min_rnr_timer: %s\n", strerror(errno));
+        }
+    }
+    rdma->last_active = std::chrono::steady_clock::now();
+
+    LOG_INFO("RDMA CM activated: qpn=%u inline=%u rx_depth=%d\n",
+             rdma->qp->qp_num, rdma->max_inline, RDMA_RX_DEPTH);
+    return true;
+}
+
+#endif // !GGML_RPC_RDMA_APPLE (Linux RC transport)
+
 #endif // GGML_RPC_RDMA
 
 bool socket_t::impl::send_data(const void * data, size_t size) {
-#ifdef GGML_RPC_RDMA
+    LOG_DBG3("[%s] transport: %s, size: %s\n", __func__, use_rdma ? "RDMA" : "TCP", rpc_log_format_size(size).c_str());
+#ifdef GGML_RPC_RDMA_APPLE
+    if (use_rdma) {
+        return rdma->send(data, size);
+    }
+#elif defined(GGML_RPC_RDMA)
     if (use_rdma) {
         return rdma_send(data, size);
     }
@@ -470,7 +817,7 @@ bool socket_t::impl::send_data(const void * data, size_t size) {
         size_t size_to_send = std::min(size - bytes_sent, MAX_CHUNK_SIZE);
         ssize_t n = send(fd, (const char *)data + bytes_sent, size_to_send, 0);
         if (n < 0) {
-            GGML_LOG_ERROR("send failed (bytes_sent=%zu, size_to_send=%zu)\n",
+            LOG_ERROR("send failed (bytes_sent=%zu, size_to_send=%zu)\n",
                            bytes_sent, size_to_send);
             return false;
         }
@@ -480,7 +827,12 @@ bool socket_t::impl::send_data(const void * data, size_t size) {
 }
 
 bool socket_t::impl::recv_data(void * data, size_t size) {
-#ifdef GGML_RPC_RDMA
+    LOG_DBG3("[%s] transport: %s, size: %s\n", __func__, use_rdma ? "RDMA" : "TCP", rpc_log_format_size(size).c_str());
+#ifdef GGML_RPC_RDMA_APPLE
+    if (use_rdma) {
+        return rdma->recv(data, size);
+    }
+#elif defined(GGML_RPC_RDMA)
     if (use_rdma) {
         return rdma_recv(data, size);
     }
@@ -490,12 +842,12 @@ bool socket_t::impl::recv_data(void * data, size_t size) {
         size_t size_to_recv = std::min(size - bytes_recv, MAX_CHUNK_SIZE);
         ssize_t n = recv(fd, (char *)data + bytes_recv, size_to_recv, 0);
         if (n < 0) {
-            GGML_LOG_ERROR("recv failed (bytes_recv=%zu, size_to_recv=%zu)\n",
+            LOG_ERROR("recv failed (bytes_recv=%zu, size_to_recv=%zu)\n",
                            bytes_recv, size_to_recv);
             return false;
         }
         if (n == 0) {
-            LOG_DBG("recv returned 0 (peer closed?)\n");
+            LOG_WARN("recv returned 0 (peer closed?)\n");
             return false;
         }
         bytes_recv += (size_t)n;
@@ -506,34 +858,85 @@ bool socket_t::impl::recv_data(void * data, size_t size) {
 void socket_t::impl::get_caps(uint8_t * local_caps) {
     memset(local_caps, 0, RPC_CONN_CAPS_SIZE);
 #ifdef GGML_RPC_RDMA
+    if (std::getenv("GGML_RPC_NO_RDMA")) {
+        return;
+    }
+#  ifdef GGML_RPC_RDMA_APPLE
+    auto target_gid = rdma_build_target_gid();
+    if (target_gid) {
+        rdma = apple_rdma::probe(fd, target_gid->data(), local_caps);
+    }
+    if (!rdma) {
+        LOG_DBG2("[%s] RDMA probe failed, continuing with TCP\n", __func__);
+    }
+#  else
     rdma_local = {};
+    mode = RDMA_MODE_NONE;
     if (rdma_probe()) {
+        mode = RDMA_MODE_ROCE;
         rdma_caps rc = {};
         rc.qpn = rdma_local.qpn;
         rc.psn = rdma_local.psn;
         memcpy(rc.gid, rdma_local.gid, RDMA_GID_SIZE);
         memcpy(local_caps, &rc, sizeof(rc));
+    } else if (rdma_cm_probe()) {
+        mode = RDMA_MODE_CM;
+        rdma_cm_caps cc = {};
+        cc.magic = RDMA_CM_MAGIC;
+        cc.port  = rdma_cm_port;
+        memcpy(local_caps, &cc, sizeof(cc));
     } else {
         rdma.reset();
+        LOG_DBG2("[%s] RDMA probe failed, continuing with TCP\n", __func__);
     }
+#  endif
 #endif // GGML_RPC_RDMA
 }
 
 void socket_t::impl::update_caps(const uint8_t * remote_caps) {
 #ifdef GGML_RPC_RDMA
-    if (!rdma) {
-        return;
+    // a peer that has no RDMA advertises all-zero caps and takes no further part
+    // in the negotiation, so drop to TCP without reporting a failure
+    bool remote_rdma = false;
+    for (size_t i = 0; i < RPC_CONN_CAPS_SIZE; i++) {
+        remote_rdma |= remote_caps[i] != 0;
     }
-    rdma_caps rc = {};
-    memcpy(&rc, remote_caps, sizeof(rc));
-    if (rc.qpn == 0) {
+#  ifdef GGML_RPC_RDMA_APPLE
+    bool local_rdma = rdma != nullptr;
+#  else
+    bool local_rdma = mode != RDMA_MODE_NONE;
+#  endif
+    if (!local_rdma || !remote_rdma) {
+        if (local_rdma && !remote_rdma) {
+            LOG_WARN("[%s] peer does not support RDMA, continuing with TCP\n", __func__);
+        }
         rdma.reset();
         return;
     }
-    if (rdma_activate(rc.qpn, rc.psn, rc.gid)) {
+#  ifdef GGML_RPC_RDMA_APPLE
+    bool activated = rdma->activate(remote_caps);
+#  else
+    rdma_cm_caps cc = {};
+    memcpy(&cc, remote_caps, sizeof(cc));
+    bool remote_cm = cc.magic == RDMA_CM_MAGIC;
+    if (remote_cm != (mode == RDMA_MODE_CM)) {
+        LOG_INFO("RDMA: peer uses a different setup path, staying on TCP\n");
+        rdma.reset();
+        return;
+    }
+    bool activated;
+    if (remote_cm) {
+        activated = rdma_cm_activate(cc.port);
+    } else {
+        rdma_caps rc = {};
+        memcpy(&rc, remote_caps, sizeof(rc));
+        activated = rdma_activate(rc.qpn, rc.psn, rc.gid);
+    }
+#  endif
+    if (activated) {
         use_rdma = true;
     } else {
-        GGML_LOG_ERROR("RDMA activate failed, staying on TCP\n");
+        LOG_WARN("RDMA activate failed, staying on TCP\n");
         rdma.reset();
     }
 #else
@@ -541,6 +944,14 @@ void socket_t::impl::update_caps(const uint8_t * remote_caps) {
 #endif // GGML_RPC_RDMA
 }
 
+bool socket_t::impl::flush() {
+#ifdef GGML_RPC_RDMA_APPLE
+    if (use_rdma) {
+        return rdma->flush();
+    }
+#endif
+    return true;
+}
 
 /////////////////////////////////////////////////////////////////////////////
 
@@ -556,12 +967,20 @@ bool socket_t::recv_data(void * data, size_t size) {
     return pimpl->recv_data(data, size);
 }
 
+bool socket_t::flush() {
+    return pimpl->flush();
+}
+
 void socket_t::get_caps(uint8_t * local_caps) {
     return pimpl->get_caps(local_caps);
 }
 
 void socket_t::update_caps(const uint8_t * remote_caps) {
     return pimpl->update_caps(remote_caps);
+}
+
+const char * socket_t::transport_name() const {
+    return pimpl->use_rdma ? "RDMA" : "TCP";
 }
 
 static bool is_valid_fd(sockfd_t sockfd) {
@@ -591,10 +1010,11 @@ socket_ptr socket_t::accept() {
         return nullptr;
     }
     if (!set_no_delay(client_socket_fd)) {
-        GGML_LOG_ERROR("Failed to set TCP_NODELAY\n");
+        LOG_ERROR("Failed to set TCP_NODELAY\n");
         return nullptr;
     }
-    return socket_ptr(new socket_t(std::make_unique<impl>(client_socket_fd)));
+    LOG_DBG("[%s] accepted client connection\n", __func__);
+    return socket_ptr(new socket_t(std::make_unique<impl>(client_socket_fd, true)));
 }
 
 socket_ptr socket_t::create_server(const char * host, int port) {
@@ -603,11 +1023,11 @@ socket_ptr socket_t::create_server(const char * host, int port) {
         return nullptr;
     }
     if (!set_reuse_addr(sockfd)) {
-        GGML_LOG_ERROR("Failed to set SO_REUSEADDR\n");
+        LOG_ERROR("Failed to set SO_REUSEADDR\n");
         return nullptr;
     }
     if (inet_addr(host) == INADDR_NONE) {
-        GGML_LOG_ERROR("Invalid host address: %s\n", host);
+        LOG_ERROR("Invalid host address: %s\n", host);
         return nullptr;
     }
     struct sockaddr_in serv_addr;
@@ -621,6 +1041,7 @@ socket_ptr socket_t::create_server(const char * host, int port) {
     if (listen(sockfd, 1) < 0) {
         return nullptr;
     }
+    LOG_DBG("[%s] listening on %s:%d\n", __func__, host, port);
     return socket_ptr(new socket_t(std::make_unique<impl>(sockfd)));
 }
 
@@ -630,7 +1051,7 @@ socket_ptr socket_t::connect(const char * host, int port) {
         return nullptr;
     }
     if (!set_no_delay(sockfd)) {
-        GGML_LOG_ERROR("Failed to set TCP_NODELAY\n");
+        LOG_ERROR("Failed to set TCP_NODELAY\n");
         return nullptr;
     }
     struct sockaddr_in addr;
@@ -638,13 +1059,14 @@ socket_ptr socket_t::connect(const char * host, int port) {
     addr.sin_port = htons(port);
     struct hostent * server = gethostbyname(host);
     if (server == NULL) {
-        GGML_LOG_ERROR("Cannot resolve host '%s'\n", host);
+        LOG_ERROR("Cannot resolve host '%s'\n", host);
         return nullptr;
     }
     memcpy(&addr.sin_addr.s_addr, server->h_addr, server->h_length);
     if (::connect(sockfd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
         return nullptr;
     }
+    LOG_DBG("[%s] connected to %s:%d\n", __func__, host, port);
     return socket_ptr(new socket_t(std::make_unique<impl>(sockfd)));
 }
 

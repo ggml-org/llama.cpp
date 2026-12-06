@@ -17,8 +17,8 @@ struct unicode_cpt_flags {
         CONTROL         = 0x0080,  // regex: \p{C}
         MASK_CATEGORIES = 0x00FF,
         WHITESPACE      = 0x0100,
-        LOWERCASE       = 0x0200,
-        UPPERCASE       = 0x0400,
+        LOWERCASE       = 0x0200,  // regex: \p{Ll}
+        UPPERCASE       = 0x0400,  // regex: \p{Lu}
         NFD             = 0x0800,
     };
 
@@ -33,8 +33,8 @@ struct unicode_cpt_flags {
     uint16_t is_control     : 1;  // regex: \p{C}
     // helper flags
     uint16_t is_whitespace  : 1;  // regex: \s
-    uint16_t is_lowercase   : 1;
-    uint16_t is_uppercase   : 1;
+    uint16_t is_lowercase   : 1;  // regex: \p{Ll}
+    uint16_t is_uppercase   : 1;  // regex: \p{Lu}
     uint16_t is_nfd         : 1;
 
     // decode from uint16
@@ -97,12 +97,14 @@ uint32_t    unicode_cpt_from_utf8(const std::string & utf8, size_t & offset);
 std::vector<uint32_t> unicode_cpts_from_utf8(const std::string & utf8);
 
 std::vector<uint32_t> unicode_cpts_normalize_nfd(const std::vector<uint32_t> & cpts);
+std::vector<uint32_t> unicode_cpts_normalize_nfc(const std::vector<uint32_t> & cpts);
 
 unicode_cpt_flags unicode_cpt_flags_from_cpt (uint32_t cpt);
 unicode_cpt_flags unicode_cpt_flags_from_utf8(const std::string & utf8);
 
-std::string unicode_byte_to_utf8(uint8_t byte);
-uint8_t     unicode_utf8_to_byte(const std::string & utf8);
+const std::string & unicode_byte_to_utf8(uint8_t byte);
+uint8_t             unicode_utf8_to_byte(const std::string & utf8);
+uint8_t             unicode_cpt_to_byte (uint32_t cpt);
 
 uint32_t unicode_tolower(uint32_t cpt);
 

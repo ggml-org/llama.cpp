@@ -19,11 +19,24 @@ layout (constant_id = 13) const uint32_t FaTypeV = 0;
 // sizeof(decode buffer): quants -> ggml block size; F32 -> 16 (decodeBufF32 vec4).
 layout (constant_id = 14) const uint32_t FaBlockBytesK = 2;
 layout (constant_id = 15) const uint32_t FaBlockBytesV = 2;
+// Indexed bias: table->ne[0], 0 = no bias
+layout (constant_id = 16) const uint32_t BiasBins = 0;
+// GQA path: query tokens per row tile; 1 = one token per tile
+layout (constant_id = 17) const uint32_t GQA_TOK = 1;
 
 const bool USE_MASK_OPT    = (Flags & 1) != 0;
 const bool MASK_ENABLE     = (Flags & 2) != 0;
 const bool LOGIT_SOFTCAP   = (Flags & 4) != 0;
 const bool OLD_AMD_WINDOWS = (Flags & 8) != 0;
+// Sparse: gather binding-7 indices instead of scanning [0,KV); p.split_kv = n_kv_max.
+const bool USE_SPARSE      = (Flags & 16) != 0;
+const bool Q_IN_REGS       = (Flags & 32) != 0;
+// coopmat1: subgroups own Q rows, O in coopmat accumulators. K/V staged in LDS, or loaded from global memory with FLIP_DIRECT.
+const bool FLIP            = (Flags & 64) != 0;
+const bool FLIP_DIRECT     = (Flags & 128) != 0;
+const bool USE_BIAS        = BiasBins != 0;
+const bool USE_KV_ROWS     = (Flags & 512) != 0;
+const bool GATHER_KV       = USE_SPARSE || USE_KV_ROWS;
 
 // Round up head sizes to a multiple of 16, for coopmat1/coopmat2 paths
 const uint32_t HSK_pad = (HSK + 15) & ~15;
@@ -40,7 +53,7 @@ layout (push_constant) uniform parameter {
     uint32_t ne3;
 
     uint32_t neq2;
-    uint32_t neq3;
+    uint32_t n_kv_cache;
     uint32_t nek2;
     uint32_t nek3;
     uint32_t nev2;
@@ -82,23 +95,23 @@ layout (binding = 5) writeonly buffer OV4 {D_TYPEV4 data_ov4[];};
 
 layout (binding = 6) readonly buffer MO {uint32_t data_mask_opt[];};
 
+layout (binding = 7) readonly buffer KI {int32_t data_kv_indices[];};
+
+layout (binding = 8) readonly buffer BT {float data_bias_table[];};
+layout (binding = 9) readonly buffer BI {int32_t data_bias_idx[];};
+
+// Use -FLT_MAX/2 rather than -inf to reduce the possibility of NaNs, e.g. when computing Mold-M.
+#define NEG_FLT_MAX_OVER_2 uintBitsToFloat(0xFEFFFFFF)
+// Lowest finite f16, mask value for inactive sparse KV slots
+#define NEG_FLT16_MAX -65504.0
+
 #define MASK_OPT_ALL_NEG_INF 1
 #define MASK_OPT_ALL_ZERO 2
 
 #define BINDING_IDX_K 0
 #define BINDING_IDX_V 1
 
-// FaTypeK / FaTypeV spec constant values. These mirror enum ggml_type so the
-// host can pass the type directly. Keep in sync with ggml.h.
-#define FA_TYPE_F32   0u
-#define FA_TYPE_F16   1u
-#define FA_TYPE_Q4_0  2u
-#define FA_TYPE_Q4_1  3u
-#define FA_TYPE_Q5_0  6u
-#define FA_TYPE_Q5_1  7u
-#define FA_TYPE_Q8_0  8u
-#define FA_TYPE_IQ4_NL 20u
-#define FA_TYPE_BF16 30u
+#include "fa_types.glsl"
 
 #if defined(BFLOAT16)
 #define O_TYPE float
@@ -108,45 +121,6 @@ layout (binding = 6) readonly buffer MO {uint32_t data_mask_opt[];};
 #define O_TYPEV4 FLOAT_TYPEV4
 #endif
 
-// Number of matrix elements per buffer block, derived from the K/V type spec
-// constant. F32 is treated as a vec4 "block" of 4 floats. F16 uses block size 1
-// and bypasses the dequant path entirely. Quants follow their ggml block sizes.
-uint fa_block_elems(uint ty) {
-    switch (ty) {
-        case FA_TYPE_F32:  return 4u;
-        case FA_TYPE_F16:  return 1u;
-        case FA_TYPE_Q4_0: return uint(QUANT_K_Q4_0);
-        case FA_TYPE_Q4_1: return uint(QUANT_K_Q4_1);
-        case FA_TYPE_Q5_0: return uint(QUANT_K_Q5_0);
-        case FA_TYPE_Q5_1: return uint(QUANT_K_Q5_1);
-        case FA_TYPE_Q8_0: return uint(QUANT_K_Q8_0);
-        case FA_TYPE_IQ4_NL: return uint(QUANT_K_IQ4_NL);
-        case FA_TYPE_BF16: return 1u;
-        default:           return 1u;
-    }
-}
-
-// QUANT_R_MMQ for FA-eligible K types. Q4_*/Q5_* store two nibbles per byte
-// (R==2); Q8_0 stores one byte per element (R==1). Used to derive the number
-// of int32s per 32-element block on the MMQ K path: ints_per_block == 8 / R.
-uint fa_quant_r_mmq(uint ty) {
-    switch (ty) {
-        case FA_TYPE_Q4_0: return uint(QUANT_R_Q4_0);
-        case FA_TYPE_Q4_1: return uint(QUANT_R_Q4_1);
-        case FA_TYPE_Q5_0: return uint(QUANT_R_Q5_0);
-        case FA_TYPE_Q5_1: return uint(QUANT_R_Q5_1);
-        case FA_TYPE_Q8_0: return uint(QUANT_R_Q8_0);
-        default:           return 1u;
-    }
-}
-
-bool fa_type_needs_shmem(uint ty) {
-    switch (ty) {
-        case FA_TYPE_IQ4_NL: return true;
-        default:             return false;
-    }
-}
-
 // These can't be `const` globals because GLSL forbids function calls in global
 // const initializers, even when the spec constants would let the driver fold
 // them. Macros expand at the use site and fold after specialization.
@@ -154,8 +128,8 @@ bool fa_type_needs_shmem(uint ty) {
 #define BLOCK_SIZE_V fa_block_elems(FaTypeV)
 // F16 reads f16 elements directly from the binding; everything else routes
 // through dequantize4 / the MMQ helpers to unpack from the packed block layout.
-#define USE_DECODE_K (FaTypeK != FA_TYPE_F16)
-#define USE_DECODE_V (FaTypeV != FA_TYPE_F16)
+#define USE_DECODE_K (FaTypeK != GGML_TYPE_F16)
+#define USE_DECODE_V (FaTypeV != GGML_TYPE_F16)
 
 #define CEIL_DIV(a, b) (((a) + (b) - 1) / (b))
 
@@ -193,7 +167,14 @@ ACC_TYPE perElemOpGetSink(const in uint32_t r, const in uint32_t c, const in ACC
 
 uint32_t i, N, KV, split_k_index, Tr, start_j, end_j,
          gqa_iq1, iq2, iq3, rk2, rk3, rv2, rv3, ik2, ik3, iv2, iv3,
-         q_stride, k_stride, v_stride, m_stride;
+         q_stride, k_stride, v_stride, m_stride, kv_indices_base;
+
+#ifdef FA_KV_ROWS_SHMEM
+const uint32_t kv_rows_sh_size = !USE_KV_ROWS ? 4 : (Bc >= 128 ? Bc : 128);
+shared uint32_t kv_rows_sh[kv_rows_sh_size];
+uint32_t kv_rows_sh_base = 0x80000000u;
+const uint32_t FA_KV_ROW_INVALID = 0xFFFFFFFFu;
+#endif
 
 void init_indices()
 {
@@ -233,10 +214,10 @@ void init_indices()
 
     // broadcast factors
     rk2 = p.neq2/p.nek2;
-    rk3 = p.neq3/p.nek3;
+    rk3 = p.ne3/p.nek3;
 
     rv2 = p.neq2/p.nev2;
-    rv3 = p.neq3/p.nev3;
+    rv3 = p.ne3/p.nev3;
 
     // k indices
     ik3 = iq3 / rk3;
@@ -257,6 +238,99 @@ void init_indices()
     // that prevents the compiler from folding the "&" through the select
     // and breaking the alignment detection.
     m_stride = (p.gqa_ratio > 1) ? (p.gqa_ratio >> 16) : KV;
+
+    // Sparse: the tile shares one mask row (gqa heads, or Br==1). split_k
+    // partitions the n_kv_max blocks.
+    if (USE_SPARSE) {
+        uint32_t qrow = (p.gqa_ratio > 1) ? gqa_iq1 : (i * Br);
+        kv_indices_base = (((iq3 % p.nem3) * p.nem2 + (iq2 % p.nem2)) * p.nem1 + qrow) * p.split_kv;
+
+        uint32_t total_blocks = CEIL_DIV(p.split_kv, Bc);
+        uint32_t per_blocks   = CEIL_DIV(total_blocks, p.k_num);
+        start_j = min(split_k_index * per_blocks, total_blocks);
+        end_j   = min((split_k_index + 1) * per_blocks, total_blocks);
+    } else if (USE_KV_ROWS) {
+        kv_indices_base = iq3 * KV;
+    }
+}
+
+// GQA_TOK > 1: tile row r holds token gqa_iq1 * GQA_TOK + r / gqa_ratio and head iq2 + r % gqa_ratio
+uint32_t row_tok(const in uint32_t r) {
+    return gqa_iq1 * GQA_TOK + r / p.gqa_ratio;
+}
+uint32_t row_head(const in uint32_t r) {
+    return iq2 + r % p.gqa_ratio;
+}
+bool row_valid(const in uint32_t r) {
+    return r < N && row_tok(r) < p.ne2;
+}
+
+// Resolve an attention column to a K/V row; false for inactive (padding or out of range).
+bool fa_kv_index(uint lin, out uint kv_col) {
+#ifdef FA_KV_ROWS_SHMEM
+    if (USE_KV_ROWS) {
+        const uint row = kv_rows_sh[lin - kv_rows_sh_base];
+        kv_col = row != FA_KV_ROW_INVALID ? row : 0;
+        return row != FA_KV_ROW_INVALID;
+    }
+#endif
+    if (GATHER_KV) {
+        if (lin >= (USE_SPARSE ? p.split_kv : KV)) {
+            kv_col = 0;
+            return false;
+        }
+        uint idx = uint(data_kv_indices[kv_indices_base + lin]);
+        bool valid = idx < p.n_kv_cache;
+        kv_col = valid ? idx : 0;
+        return valid;
+    }
+    kv_col = lin;
+    return !KV_bounds_check || lin < KV;
+}
+
+// Flattened query and Q head of tile row r. With GQA collapse rows are heads, with GQA_TOK > 1 they are
+// GQA_TOK tokens x gqa_ratio heads (row_tok / row_head). False for padding rows.
+bool fa_bias_row(const in uint32_t r, out uint32_t query, out uint32_t head) {
+    if (p.gqa_ratio > 1) {
+        query = iq3 * p.nem1 + (GQA_TOK > 1 ? row_tok(r) : gqa_iq1);
+        head  = GQA_TOK > 1 ? row_head(r) : iq2 + r;
+        return GQA_TOK > 1 ? row_valid(r) : r < N;
+    }
+    query = iq3 * p.nem1 + i * Br + r;
+    head  = iq2;
+    return i * Br + r < N;
+}
+
+float fa_bias(const in uint32_t query, const in uint32_t head, const in uint32_t kv_col) {
+    const uint32_t bin = uint32_t(data_bias_idx[query * p.KV + kv_col]);
+    return data_bias_table[(query * p.neq2 + head) * BiasBins + bin];
+}
+
+#ifdef FA_KV_ROWS_SHMEM
+void fa_kv_rows_load(const uint32_t j) {
+    if (!USE_KV_ROWS || j * Bc - kv_rows_sh_base <= kv_rows_sh_size - Bc) {
+        return;
+    }
+    kv_rows_sh_base = j * Bc;
+    barrier();
+    [[unroll]] for (uint32_t c = 0; c < kv_rows_sh_size; c += gl_WorkGroupSize.x) {
+        const uint32_t idx = c + gl_LocalInvocationIndex;
+        if (idx < kv_rows_sh_size) {
+            const uint32_t lin = kv_rows_sh_base + idx;
+            const uint32_t row = lin < KV ? uint(data_kv_indices[kv_indices_base + lin]) : FA_KV_ROW_INVALID;
+            kv_rows_sh[idx] = row < p.n_kv_cache ? row : FA_KV_ROW_INVALID;
+        }
+    }
+    barrier();
+}
+#endif
+
+bool fa_mask_index(uint lin, out uint mask_col) {
+    if (USE_SPARSE) {
+        return fa_kv_index(lin, mask_col);
+    }
+    mask_col = lin;
+    return !KV_bounds_check || lin < KV;
 }
 
 // Bias applied to softmax to stay in fp16 range.
