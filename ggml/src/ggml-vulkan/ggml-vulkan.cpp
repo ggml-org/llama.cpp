@@ -13239,11 +13239,6 @@ static bool ggml_vk_gdn_state_gather_ok(const ggml_tensor * g) {
            !(g->flags & GGML_TENSOR_FLAG_OUTPUT);
 }
 
-static bool ggml_vk_gdn_gather_on() {
-    static const bool on = [] { const char * e = getenv("GGML_VK_GDN_GATHER"); return !e || atoi(e) != 0; }();
-    return on;
-}
-
 // node i is a state GET_ROWS whose only compute consumers (within the next 400 nodes) are scan state inputs
 // Since the Dec 2026 upstream merge: not for a scan with a replay (src[6]) or one that will take upstream's chunked
 // (coopmat) kernels; only the plain scan and the tiled kernel read a gathered state (same rule as ggml_vk_gated_delta_net).
@@ -13261,7 +13256,7 @@ static bool ggml_vk_gdn_gather_scan_ok(const vk_device & device, const ggml_tens
 
 static bool ggml_vk_gdn_gather_elidable(const vk_device & device, const ggml_cgraph * cgraph, int i) {
     const ggml_tensor * g = cgraph->nodes[i];
-    if (!ggml_vk_gdn_gather_on() || !ggml_vk_gdn_state_gather_ok(g)) {
+    if (!ggml_vk_gdn_state_gather_ok(g)) {
         return false;
     }
     int n_gdn = 0;
@@ -13302,8 +13297,7 @@ static bool ggml_vk_fuse_small() {
 // [s_off, s_off + n * slot) into a [slot, n] destination whose slots are *slot_stride bytes apart (slot rows contiguous).
 static const ggml_tensor * ggml_vk_gdn_wb_cpy(const ggml_cgraph * cgraph, int node_idx, size_t s_off_bytes, size_t slot_bytes,
                                               uint32_t max_slots = 1, uint32_t * n_slots = nullptr, size_t * slot_stride = nullptr) {
-    static const bool on = [] { const char * e = getenv("GGML_VK_GDN_WB"); return !e || atoi(e) != 0; }();
-    if (!on || node_idx < 0) {
+    if (node_idx < 0) {
         return nullptr;
     }
     if (n_slots) {
@@ -13358,17 +13352,14 @@ static const ggml_tensor * ggml_vk_gdn_wb_cpy(const ggml_cgraph * cgraph, int no
     return found;
 }
 
-// GDN-1: the tiled prompt-batch kernel (gated_delta_net_tiled.comp) for n_tokens >= GGML_VK_GDN_TILED_MIN (16).
-// GGML_VK_GDN_TILED_KDA (per-channel gate, GLM-5.3) / GGML_VK_GDN_TILED (scalar gate): 1 = on for any vendor whose
+// GDN-1: the tiled prompt-batch kernel (gated_delta_net_tiled.comp) for n_tokens >= 16.
+// GGML_VK_GDN_TILED_KDA (per-channel gate, GLM-5.3): 1 = on for any vendor whose
 // device allows 16-wide subgroups, 0 = off; unset = the default below (off; once on: Intel only).
 static constexpr bool GGML_VK_GDN_TILED_DEFAULT_ON = false;
 
 static bool ggml_vk_gdn_tiled_on(const vk_device & device, bool kda) {
-    static const int env[2] = {
-        [] { const char * e = getenv("GGML_VK_GDN_TILED");     return e ? atoi(e) : -1; }(),
-        [] { const char * e = getenv("GGML_VK_GDN_TILED_KDA"); return e ? atoi(e) : -1; }(),
-    };
-    const int m = env[kda ? 1 : 0];
+    static const int env_kda = [] { const char * e = getenv("GGML_VK_GDN_TILED_KDA"); return e ? atoi(e) : -1; }();
+    const int m = kda ? env_kda : -1;
     if (m >= 0) {
         return m > 0;
     }
@@ -13376,8 +13367,7 @@ static bool ggml_vk_gdn_tiled_on(const vk_device & device, bool kda) {
 }
 
 static uint32_t ggml_vk_gdn_tiled_min() {
-    static const uint32_t n = [] { const char * e = getenv("GGML_VK_GDN_TILED_MIN"); return e && atoi(e) > 0 ? (uint32_t) atoi(e) : 16u; }();
-    return n;
+    return 16u;
 }
 
 void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst) {
