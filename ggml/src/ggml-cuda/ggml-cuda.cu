@@ -1175,13 +1175,40 @@ static void ggml_backend_cuda_buffer_memset_tensor(ggml_backend_buffer_t buffer,
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
 }
 
+// ---- allocation-time staging decision (PoC v2 for #31886/#33482) ----
+static size_t ggml_cuda_upload_direct_budget() {
+    static const int env_mib = ggml_cuda_env_int("GGML_CUDA_UPLOAD_DIRECT_BUDGET_MIB", -1);
+    if (env_mib >= 0) {
+        return (size_t) env_mib * 1024 * 1024;
+    }
+    size_t total_mib = 0;
+    FILE * f = fopen("/proc/meminfo", "r");
+    if (f != nullptr) {
+        char line[256];
+        while (fgets(line, sizeof(line), f) != nullptr) {
+            if (strncmp(line, "MemTotal:", 9) == 0) {
+                total_mib = (size_t) strtoull(line + 9, nullptr, 10) / 1024;
+                break;
+            }
+        }
+        fclose(f);
+    }
+    if (total_mib == 0) {
+        return 2ull * 1024 * 1024 * 1024;
+    }
+    return (total_mib / 2) * 1024 * 1024;
+}
+
+static bool ggml_cuda_stage_all_uploads = false;
+
 static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
 
     ggml_cuda_set_device(ctx->device);
 #if defined(GGML_USE_HIP)
-    // stage large copies, see ggml_cuda_memcpy_host_to_device_staged
-    if (size >= 1024*1024 &&
+    // stage large copies while this buffer is over the host memory budget,
+    // see ggml_cuda_memcpy_host_to_device_staged and ggml_cuda_stage_all_uploads
+    if (size >= 1024*1024 && ggml_cuda_stage_all_uploads &&
             ggml_cuda_memcpy_host_to_device_staged(
                 (char *) tensor->data + offset, size,
                 (const char *) data, size, size, 1, cudaStreamPerThread)) {
@@ -1206,8 +1233,8 @@ static void ggml_backend_cuda_buffer_set_tensor_2d(ggml_backend_buffer_t buffer,
 
     ggml_cuda_set_device(ctx->device);
 #if defined(GGML_USE_HIP)
-    // stage large copies, see ggml_cuda_memcpy_host_to_device_staged
-    if (size*n_copies >= 1024*1024 &&
+    // stage large copies while this buffer is over the host memory budget
+    if (size*n_copies >= 1024*1024 && ggml_cuda_stage_all_uploads &&
             ggml_cuda_memcpy_host_to_device_staged(
                 (char *) tensor->data + offset, stride_tensor,
                 (const char *) data, stride_data, size, n_copies, cudaStreamPerThread)) {
@@ -1408,6 +1435,17 @@ static ggml_backend_buffer_t ggml_backend_cuda_buffer_type_alloc_buffer(ggml_bac
     }
 
     ggml_backend_cuda_buffer_context * ctx = new ggml_backend_cuda_buffer_context(buft_ctx->device, dev_ptr);
+
+#if defined(GGML_USE_HIP)
+    // decide upload staging for this buffer up front: buffers larger than the host
+    // memory budget cannot be uploaded directly from mmap'd pages on low-RAM hosts
+    // (the driver then keeps registering userptr ranges until it stalls, #19482)
+    ggml_cuda_stage_all_uploads = size > ggml_cuda_upload_direct_budget();
+    if (ggml_cuda_stage_all_uploads) {
+        GGML_LOG_INFO("%s: %.2f MiB buffer exceeds the host direct-upload budget -> staging uploads\n",
+                      __func__, size / 1024.0 / 1024.0);
+    }
+#endif
 
     return ggml_backend_buffer_init(buft, ggml_backend_cuda_buffer_interface, ctx, size);
 }
