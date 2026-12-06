@@ -567,11 +567,10 @@ static __device__ __forceinline__ T warp_reduce_sum_impl(T x) {
 template<int width = WARP_SIZE, bool only_lane0_is_used = false>
 static __device__ __forceinline__ int warp_reduce_sum(int x) {
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
-    if constexpr (width == WARP_SIZE) {
-        return __reduce_add_sync(GGML_CUDA_FULL_THREAD_MASK, x);
-    }
-#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
+    return __reduce_add_sync(GGML_CUDA_FULL_THREAD_MASK, x);
+#else
     return warp_reduce_sum_impl<int, width, only_lane0_is_used>(x);
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
 }
 
 template<int width = WARP_SIZE, bool only_lane0_is_used = false>
@@ -772,55 +771,60 @@ template <typename T> struct block_reduce_policy<block_reduce_method::MAX, T> {
     }
 };
 
-template <int warp_size, block_reduce_method reduce_method_t, unsigned int block_size_template, bool only_thread0_is_used, typename T>
-static __device__ __forceinline__ T block_reduce_impl(T val, T * shared_vals, const unsigned int block_size) {
-    using policy = block_reduce_policy<reduce_method_t, T>;
-
-    if (block_size <= warp_size) {
-        return policy::template reduce<warp_size, only_thread0_is_used>(val);
-    }
-
-    val = policy::template reduce<warp_size, true>(val);
-    const int warp_id = threadIdx.x / warp_size;
-    const int lane_id = threadIdx.x % warp_size;
-    if (lane_id == 0) {
-        shared_vals[warp_id] = val;
-    }
-    __syncthreads();
-
-    if constexpr (only_thread0_is_used) {
-        // Keep the entire physical warp active, even for logical warp32 on wave64.
-        if (threadIdx.x >= ggml_cuda_get_physical_warp_size()) {
-            return val;
-        }
-    }
-
-    constexpr int nwarps_max = (block_size_template == 0 ? 1024 : block_size_template) / warp_size;
-    constexpr int width = nwarps_max <= 2 ? 2 : nwarps_max <= 4 ? 4 : nwarps_max <= 8 ? 8 : nwarps_max <= 16 ? 16 : 32;
-
-    // Repeat the partial results in each lane group so no final broadcast is needed.
-    const int i = lane_id % width;
-    val = i < static_cast<int>(block_size / warp_size) ? shared_vals[i] : policy::sentinel();
-    return policy::template reduce<width, only_thread0_is_used>(val);
-}
-
 // If only_thread0_is_used is true, only thread 0 is guaranteed to have the correct result.
 template <block_reduce_method reduce_method_t, const unsigned int block_size_template = 0, bool only_thread0_is_used = false, typename T>
 static __device__ T block_reduce(T val, [[maybe_unused]] T * shared_vals) {
     // for multi-warp reductions, callers must not reuse shared_vals until all reads from this invocation have completed
+    using policy = block_reduce_policy<reduce_method_t, T>;
     const unsigned int block_size = block_size_template == 0 ? blockDim.x : block_size_template;
-    if (block_size > WARP_SIZE) {
-        assert(block_size <= 1024 && block_size % WARP_SIZE == 0);
-    }
+#if defined(GGML_USE_HIP)
+    if constexpr (ggml_cuda_get_physical_warp_size() == 64 && !std::is_same_v<T, half2>) {
+        if (block_size >= 64 && block_size % 64 == 0) {
+            assert(block_size <= 1024);
+            if (block_size == 64) {
+                return policy::template reduce<64, only_thread0_is_used>(val);
+            }
 
-    constexpr int physical_warp_size = ggml_cuda_get_physical_warp_size();
-    if constexpr (physical_warp_size > WARP_SIZE && !std::is_same_v<T, half2>) {
-        if (block_size >= physical_warp_size && block_size % physical_warp_size == 0) {
-            return block_reduce_impl<physical_warp_size, reduce_method_t, block_size_template, only_thread0_is_used>(val, shared_vals, block_size);
+            val = policy::template reduce<64, true>(val);
+            const int warp_id = threadIdx.x / 64;
+            const int lane_id = threadIdx.x % 64;
+            if (lane_id == 0) {
+                shared_vals[warp_id] = val;
+            }
+            __syncthreads();
+
+            if constexpr (only_thread0_is_used) {
+                if (warp_id != 0) {
+                    return val;
+                }
+            }
+
+            // Repeat the partial results in each lane group so no final broadcast is needed.
+            constexpr int width = block_size_template == 0 ? 16 : block_size_template <= 128 ? 2 : block_size_template <= 256 ? 4 : block_size_template <= 512 ? 8 : 16;
+            const int i = lane_id % width;
+            val = i < static_cast<int>(block_size / 64) ? shared_vals[i] : policy::sentinel();
+            return policy::template reduce<width, only_thread0_is_used>(val);
         }
     }
+#endif // defined(GGML_USE_HIP)
 
-    return block_reduce_impl<WARP_SIZE, reduce_method_t, block_size_template, only_thread0_is_used>(val, shared_vals, block_size);
+    val = policy::reduce(val);
+    if (block_size > WARP_SIZE) {
+        assert((block_size <= 1024) && (block_size % WARP_SIZE) == 0);
+        const int warp_id = threadIdx.x / WARP_SIZE;
+        const int lane_id = threadIdx.x % WARP_SIZE;
+        if (lane_id == 0) {
+            shared_vals[warp_id] = val;
+        }
+        __syncthreads();
+        val = block_reduce_policy<reduce_method_t, T>::sentinel();
+        if (lane_id < (static_cast<int>(block_size) / WARP_SIZE)) {
+            val = shared_vals[lane_id];
+        }
+        return block_reduce_policy<reduce_method_t, T>::reduce(val);
+    }
+
+    return val;
 }
 
 static __device__ __forceinline__ half ggml_cuda_hmax(const half a, const half b) {
