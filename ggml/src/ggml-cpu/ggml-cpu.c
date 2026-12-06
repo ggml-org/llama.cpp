@@ -3280,27 +3280,42 @@ static int ggml_cpu_try_fuse_ops(
                 const float scale_out = ggml_get_op_params_f32(scale_node, 0);
                 const float bias_out  = ggml_get_op_params_f32(scale_node, 1);
 
+                // ggml_gallocr frees raw after node_n (MUL), so downstream tensors may reuse its buffer;
+                // only fuse across nodes when dst does not overlap raw in memory.
+                const char * raw_lo = (const char *) raw->data;
+                const char * raw_hi = raw_lo + ggml_nbytes(raw);
+
                 if (node_n + 4 < cgraph->n_nodes && ggml_node_has_n_uses(cgraph, node_n + 3, 1)) {
                     struct ggml_tensor * next = cgraph->nodes[node_n + 4];
-                    if ((next->flags & GGML_TENSOR_FLAG_COMPUTE) != 0) {
+                    const char * next_lo = (const char *) next->data;
+                    const char * next_hi = next_lo + ggml_nbytes(next);
+                    const bool next_no_alias = (next_hi <= raw_lo) || (raw_hi <= next_lo);
+                    if ((next->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 && next_no_alias) {
                         if (next->op == GGML_OP_DSV4_HC_PRE &&
                             next->src[1] == scale_node &&
                             next->src[0]->type == GGML_TYPE_F32 &&
+                            next->type == GGML_TYPE_F32 &&
                             ggml_get_op_params_i32(next, 1) == 0) {
                             ggml_compute_forward_dsv4_hc_pre_affine_fused(params, next, raw, scale_in, base, scale_out, bias_out);
                             return 4;
                         }
                         if (next->op == GGML_OP_DSV4_HC_POST &&
                             next->src[2] == scale_node &&
-                            next->src[0]->type == GGML_TYPE_F32) {
+                            next->src[0]->type == GGML_TYPE_F32 &&
+                            next->src[1]->type == GGML_TYPE_F32 &&
+                            next->type == GGML_TYPE_F32) {
                             ggml_compute_forward_dsv4_hc_post_affine_fused(params, next, raw, scale_in, base, scale_out, bias_out);
                             return 4;
                         }
                     }
                 }
 
-                ggml_compute_forward_affine_sigmoid_scale_fused(params, scale_node, raw, scale_in, base, scale_out, bias_out);
-                return 3;
+                const char * dst_lo = (const char *) scale_node->data;
+                const char * dst_hi = dst_lo + ggml_nbytes(scale_node);
+                if (dst_hi <= raw_lo || raw_hi <= dst_lo) {
+                    ggml_compute_forward_affine_sigmoid_scale_fused(params, scale_node, raw, scale_in, base, scale_out, bias_out);
+                    return 3;
+                }
             }
         }
     }

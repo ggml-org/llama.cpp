@@ -8148,19 +8148,23 @@ void ggml_compute_forward_pool_2d(
     const int offset1 = -p1;
 
     const char * src_base = (const char *) src->data;
-    float      * dst_base = (float *) dst->data;
+    char       * dst_base = (char *) dst->data;
 
     const bool fast_max_1d_f32 = (op == GGML_OP_POOL_MAX) && (src->type == GGML_TYPE_F32) &&
+                                 (src->nb[0] == sizeof(float)) && (dst->nb[0] == sizeof(float)) &&
                                  (k1 == 1) && (p0 == 0) && (p1 == 0) &&
                                  (px > 0) && ((px - 1) * s0 + k0 <= src->ne[0]);
 
     for (int64_t r = r0; r < r1; ++r) {
         const int64_t plane = r / py;
         const int64_t oy    = r % py;
-        const char  * cdata = src_base + plane * src->nb[2];
-        float       * out   = dst_base + r * px;
+        const int64_t i3    = plane / dst->ne[2];
+        const int64_t i2    = plane % dst->ne[2];
+        const char  * cdata = src_base + i3 * src->nb[3] + i2 * src->nb[2];
+        char        * drow  = dst_base + i3 * dst->nb[3] + i2 * dst->nb[2] + oy * dst->nb[1];
 
         if (fast_max_1d_f32) {
+            float * out = (float *) drow;
             const int iy = (int) oy * s1;
             if (iy >= 0 && iy < src->ne[1]) {
                 const float * srow = (const float *)(cdata + src->nb[1] * iy);
@@ -8196,14 +8200,15 @@ void ggml_compute_forward_pool_2d(
                     continue;
                 }
 
-                const void * srow = (const void *)(cdata + src->nb[1] * (iy + ky));
+                const char * srow = cdata + src->nb[1] * (iy + ky);
                 for (int kx = 0; kx < k0; ++kx) {
                     int j = ix + kx;
                     if (j < 0 || j >= src->ne[0]) {
                         continue;
                     }
 
-                    const float srow_j = (src->type == GGML_TYPE_F32) ? ((const float*)srow)[j] : GGML_CPU_FP16_TO_FP32(((const ggml_fp16_t*)srow)[j]);
+                    const char * sp = srow + j * src->nb[0];
+                    const float srow_j = (src->type == GGML_TYPE_F32) ? *(const float *) sp : GGML_CPU_FP16_TO_FP32(*(const ggml_fp16_t *) sp);
                     switch (op) {
                         case GGML_OP_POOL_AVG: res += srow_j;                break;
                         case GGML_OP_POOL_MAX: res =  std::max(srow_j, res); break;
@@ -8217,7 +8222,7 @@ void ggml_compute_forward_pool_2d(
                 case GGML_OP_POOL_COUNT: GGML_ABORT("fatal error");
             }
 
-            out[ox] = res;
+            *(float *) (drow + ox * dst->nb[0]) = res;
         }
     }
 }
@@ -9641,7 +9646,7 @@ static void ggml_compute_forward_flash_attn_ext_gqa_chunk(
     memset(VKQ32, 0, (size_t) (g_cnt * DV) * sizeof(float));
 
     const ggml_fp16_t * mp = mask ? (const ggml_fp16_t *) ((const char *) mask->data + (iq3 % mask->ne[3]) * mask->nb[3]) : nullptr;
-    const int32_t * rows   = kv_rows ? (const int32_t *) ((const char *) kv_rows->data + iq3 * kv_rows->nb[1]) : nullptr;
+    const int32_t * rows   = kv_rows ? (const int32_t *) ((const char *) kv_rows->data + (iq3 % kv_rows->ne[1]) * kv_rows->nb[1]) : nullptr;
 
     int64_t ik1_buf[KV_TILE];
 
@@ -9655,7 +9660,7 @@ static void ggml_compute_forward_flash_attn_ext_gqa_chunk(
                 continue;
             }
             const int64_t ik1 = rows ? rows[ic + tk] : (ic + tk);
-            if (ik1 < 0) {
+            if (ik1 < 0 || ik1 >= nek1 || ik1 >= nev1) {
                 continue;
             }
             m32[n_valid]     = mv;
@@ -9875,9 +9880,9 @@ static void ggml_compute_forward_flash_attn_ext_f16(
     // When use_ref is set, force the vec-only reference implementation (no tiling, no KV-chunking)
     const bool use_ref = params->use_ref;
 
-    const ggml_tensor * mask       = dst->src[3];
-    const ggml_tensor * kv_rows    = dst->src[5];
-    const ggml_tensor * bias_table = dst->src[6];
+    const ggml_tensor * mask    = dst->src[3];
+    const ggml_tensor * kv_rows = dst->src[5];
+    const ggml_tensor * bias    = dst->src[6];
     const int64_t n_kv_cols = kv_rows ? kv_rows->ne[0] : nek1;
 
     const bool kv_is_f32_or_f16 = (k->type == GGML_TYPE_F32 || k->type == GGML_TYPE_F16);
@@ -9900,7 +9905,7 @@ static void ggml_compute_forward_flash_attn_ext_f16(
                                 neq1 == 1 &&
                                 rk2 == rv2 &&
                                 (!mask || mask->ne[2] == 1) &&
-                                !bias_table;
+                                !bias;
 
     const bool use_split_kv_path = !use_ref &&
                                    neq1 == 1 &&
