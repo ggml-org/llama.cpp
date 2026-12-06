@@ -1342,6 +1342,55 @@ class vk_perf_logger {
     uint32_t print_count {};
 };
 
+// Command buffer reuse (port of PR 24720). A graph that is computed again with the same uid and node properties
+// replays the command buffers that were recorded the second time it was computed.
+struct vk_graph_node_properties {
+    ggml_tensor node;
+    void * src_data_ptrs[GGML_MAX_SRC];
+    int64_t src_ne[GGML_MAX_SRC][GGML_MAX_DIMS];
+    size_t src_nb[GGML_MAX_SRC][GGML_MAX_DIMS];
+};
+
+struct vk_cached_submission {
+    vk_command_buffer * cmd_buffer;
+    bool signal_almost_ready_fence;
+};
+
+struct vk_cached_graph {
+    uint64_t uid = 0;
+    bool warmup_complete = false;
+    bool disabled = false;
+    int64_t last_used_time = 0;
+
+    std::vector<vk_graph_node_properties> node_props;
+
+    vk_command_pool cached_cmd_pool;
+    std::vector<vk::DescriptorPool> cached_descriptor_pools;
+    std::vector<vk::DescriptorSet> cached_descriptor_sets;
+
+    vk_buffer prealloc_x_at_capture, prealloc_y_at_capture, prealloc_split_k_at_capture, prealloc_add_rms_partials_at_capture;
+
+    std::vector<vk_cached_submission> submissions;
+
+    void destroy(vk::Device & dev) {
+        if (cached_cmd_pool.pool) {
+            cached_cmd_pool.destroy(dev);
+        }
+        for (auto & pool : cached_descriptor_pools) {
+            dev.destroyDescriptorPool(pool);
+        }
+        cached_descriptor_pools.clear();
+        cached_descriptor_sets.clear();
+        submissions.clear();
+        prealloc_x_at_capture = nullptr;
+        prealloc_y_at_capture = nullptr;
+        prealloc_split_k_at_capture = nullptr;
+        prealloc_add_rms_partials_at_capture = nullptr;
+        warmup_complete = false;
+        uid = 0;
+    }
+};
+
 struct ggml_backend_vk_context {
     std::string name;
 
@@ -1397,6 +1446,11 @@ struct ggml_backend_vk_context {
 
     vk_command_pool compute_cmd_pool;
     vk_command_pool transfer_cmd_pool;
+
+    // command buffer reuse, keyed by the graph's first node
+    std::unordered_map<const void *, std::unique_ptr<vk_cached_graph>> vk_graphs;
+    int64_t last_graph_eviction_sweep = 0;
+    vk_cached_graph * active_capture_graph = nullptr;
 
     // number of additional consecutive nodes that are being fused with the
     // node currently being processed
