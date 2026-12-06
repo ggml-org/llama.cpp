@@ -62,7 +62,7 @@ static __global__ void pool1d_row_kernel(const int iw, const float * src, float 
     }
 
     __shared__ float buf[WARP_SIZE];
-    res = block_reduce<op == GGML_OP_POOL_MAX ? block_reduce_method::MAX : block_reduce_method::SUM>(res, buf);
+    res = block_reduce<op == GGML_OP_POOL_MAX ? block_reduce_method::MAX : block_reduce_method::SUM, 0, true>(res, buf);
 
     if (threadIdx.x == 0) {
         dst[blockIdx.x] = op == GGML_OP_POOL_MAX ? res : res/iw;
