@@ -19,7 +19,10 @@ import {
 	SSE_DONE_MARKER,
 	SSE_LINE_SEPARATOR,
 	STREAM_QUERY_PARAMS,
+	STREAM_RESUME_GONE_STATUSES,
 	STREAM_RESUME_LOCALSTORAGE_KEY_PREFIX,
+	STREAM_RESUME_MAX_ATTEMPTS,
+	STREAM_RESUME_RETRY_MS,
 	STREAM_VISIBILITY_KICK_MS
 } from '#lib/constants/index.ts';
 import {
@@ -500,6 +503,8 @@ export class ChatService {
 		// if a resume returns 200 but yields nothing, we abandon
 		// since the session has a bounded size, the total number of retries is bounded by construction
 		let madeProgress = true;
+		// resumes tried since the stream last made progress
+		let resumeAttempts = 0;
 
 		const encoder = new TextEncoder();
 
@@ -731,12 +736,9 @@ export class ChatService {
 
 				if (!conversationId) break;
 
-				if (!madeProgress) {
-					onConnectionState?.(StreamConnectionState.LOST);
-					onError?.(new Error('Stream resume produced no new bytes, giving up'));
-
-					break;
-				}
+				// a resume that brought nothing new counts against the same budget as one that
+				// failed outright; any byte of progress earns a fresh one
+				if (madeProgress) resumeAttempts = 0;
 
 				onConnectionState?.(StreamConnectionState.RESUMING);
 				madeProgress = false;
@@ -747,18 +749,61 @@ export class ChatService {
 				// resumeStream reads the offset from localStorage, so persist the
 				// freshest bytesParsed before asking the server to replay from it
 				ChatService.flushStreamState(conversationId);
-				const resumeResp = await ChatService.resumeStream(
-					conversationId,
-					abortSignal,
-					streamModel
-				).catch(() => null);
 
-				// an abort landing during the resume request is intentional, not a lost connection
+				let resumeResp: Response | null = null;
+				let isGone = false;
+
+				// A locked phone freezes the page and drops its sockets, and for the first seconds
+				// after it wakes the network is not back yet. So the stream is rejoined only once the
+				// page is in front and online again, and a failed try is repeated a few times before
+				// the reply is given up on; the server keeps the session meanwhile
+				while (resumeAttempts < STREAM_RESUME_MAX_ATTEMPTS) {
+					await ChatService.waitUntilReachable(abortSignal);
+
+					if (abortSignal?.aborted) break;
+
+					if (resumeAttempts > 0) {
+						await ChatService.sleep(resumeAttempts * STREAM_RESUME_RETRY_MS, abortSignal);
+
+						if (abortSignal?.aborted) break;
+					}
+
+					resumeAttempts++;
+
+					const response = await ChatService.resumeStream(
+						conversationId,
+						abortSignal,
+						streamModel
+					).catch(() => null);
+
+					// an abort landing during the resume request is intentional, not a lost connection
+					if (abortSignal?.aborted) break;
+
+					if (response?.status === 200) {
+						resumeResp = response;
+
+						break;
+					}
+
+					// the session is gone: the server restarted or it expired, no retry brings it back
+					if (response && STREAM_RESUME_GONE_STATUSES.includes(response.status)) {
+						isGone = true;
+
+						break;
+					}
+				}
+
 				if (abortSignal?.aborted) break;
 
-				if (!resumeResp || resumeResp.status !== 200) {
+				if (!resumeResp) {
 					onConnectionState?.(StreamConnectionState.LOST);
-					onError?.(new Error('Stream connection lost and could not be resumed'));
+					onError?.(
+						new Error(
+							isGone
+								? 'Stream connection lost and its session is gone'
+								: 'Stream connection lost and could not be resumed'
+						)
+					);
 
 					break;
 				}
@@ -1709,6 +1754,21 @@ export class ChatService {
 		}
 	}
 
+	/** Resolves after `ms`, or at once when the signal aborts. */
+	private static sleep(ms: number, signal?: AbortSignal): Promise<void> {
+		return new Promise((resolve) => {
+			const timer = setTimeout(done, ms);
+
+			function done() {
+				clearTimeout(timer);
+				signal?.removeEventListener('abort', done);
+				resolve();
+			}
+
+			signal?.addEventListener('abort', done, { once: true });
+		});
+	}
+
 	/**
 	 * Strips legacy inline reasoning content tags from message content.
 	 * Handles both plain string content and multipart content arrays.
@@ -1729,6 +1789,34 @@ export class ChatService {
 			}
 
 			return part;
+		});
+	}
+
+	/**
+	 * Resolves once the page can reach the server again: in front and online. A hidden page is
+	 * throttled or frozen and an offline one cannot fetch, so a request made then only burns a try.
+	 * Resolves at once where there is no document, and when the signal aborts.
+	 */
+	private static waitUntilReachable(signal?: AbortSignal): Promise<void> {
+		const isReachable = () =>
+			typeof document === 'undefined' ||
+			(document.visibilityState === 'visible' && navigator.onLine !== false);
+
+		if (isReachable() || signal?.aborted) return Promise.resolve();
+
+		return new Promise((resolve) => {
+			function check() {
+				if (!isReachable() && !signal?.aborted) return;
+
+				document.removeEventListener('visibilitychange', check);
+				window.removeEventListener('online', check);
+				signal?.removeEventListener('abort', check);
+				resolve();
+			}
+
+			document.addEventListener('visibilitychange', check);
+			window.addEventListener('online', check);
+			signal?.addEventListener('abort', check, { once: true });
 		});
 	}
 

@@ -9,16 +9,26 @@
 
 	import { parseExecShellCommandMeta } from './parsers/exec-shell-command';
 	import ToolCallBlock from './ToolCallBlock.svelte';
-	import { AlertTriangle, Check, CircleStop, Loader2, XCircle } from '@lucide/svelte';
+	import { Button } from '@ggml-org/llama-ui/ui/button';
 	import {
+		AlertTriangle,
+		Check,
+		CircleStop,
+		Loader2,
+		SquareArrowDown,
+		XCircle
+	} from '@lucide/svelte';
+	import { ChatAttachmentsGalleryImage, ShellPromptLine } from '#lib/components/app/index.ts';
+	import {
+		BACKGROUND_TASK_DETACH_LABEL,
+		BACKGROUND_TASK_DETACH_TITLE,
 		SETTINGS_KEYS,
 		TOOL_RUNTIME_SCROLL_AT_BOTTOM_THRESHOLD_PX
 	} from '#lib/constants/index.ts';
 	import { AgenticSectionType, AttachmentType } from '#lib/enums/index.ts';
-	import { settingsStore, toolsStore } from '#lib/stores/index.ts';
+	import { backgroundTasksStore, settingsStore } from '#lib/stores/index.ts';
 	import type { AgenticSection, DatabaseMessageExtra, ToolResultLine } from '#lib/types/index.ts';
 	import {
-		abbreviateHome,
 		type ExecShellExitStatus,
 		highlightCode,
 		isExitCodeSummaryLine,
@@ -57,6 +67,27 @@
 	// streaming itself. Frozen output (tool done while agent continues)
 	// is not live.
 	const isLive = $derived(isExecuting);
+
+	// a running command can move to the background: its call returns, the command goes on as a
+	// task of the conversation, listed under the chat form
+	const canDetach = $derived(
+		isLive && backgroundTasksStore.execIdOf(section.toolCallId) !== undefined
+	);
+	let detaching = $state(false);
+
+	async function detach(event: MouseEvent) {
+		event.stopPropagation();
+
+		if (!section.toolCallId) return;
+
+		detaching = true;
+
+		try {
+			await backgroundTasksStore.detach(section.toolCallId);
+		} finally {
+			detaching = false;
+		}
+	}
 
 	const isPreResult = $derived(
 		section.type === AgenticSectionType.TOOL_CALL_PENDING ||
@@ -107,8 +138,6 @@
 	const cwd = $derived(
 		section.toolCwd ?? (isStreaming && isPreResult ? conversationCwd : undefined)
 	);
-	const home = $derived(toolsStore.serverHome);
-	const wdDisplay = $derived(abbreviateHome(cwd ?? '', home));
 
 	const exitBadgeClass = $derived(
 		execShellExitStatus?.timedOut
@@ -213,24 +242,6 @@
 	});
 </script>
 
-{#snippet promptLine()}
-	{#if cwd}
-		<span class="exec-wd" title={cwd}>{wdDisplay}</span>
-	{/if}
-
-	<span class="exec-prompt">$</span>
-
-	{#if highlightedCommandHtml}
-		<span class="font-mono">{@html highlightedCommandHtml}</span>
-	{:else}
-		<span class="font-mono">{execShellMeta?.command}</span>
-	{/if}
-
-	{#if commandStreaming}
-		<span class="exec-cursor"></span>
-	{/if}
-{/snippet}
-
 <ToolCallBlock
 	emptyResultIsInterrupted
 	extraLiveStreaming={isLive}
@@ -266,7 +277,12 @@
 	{#snippet children(_meta, ctx)}
 		<div class="terminal-frame">
 			<div class="exec-prompt-line font-mono text-caption">
-				{@render promptLine()}
+				<ShellPromptLine
+					command={execShellMeta?.command ?? ''}
+					cursor={commandStreaming}
+					{cwd}
+					highlightedHtml={highlightedCommandHtml}
+				/>
 			</div>
 
 			{#if (ctx.isPending && !commandStreaming) || (isLive && !section.toolResult)}
@@ -298,11 +314,9 @@
 						</div>
 
 						{#if line.media?.type === AttachmentType.IMAGE}
-							<img
-								alt={line.media.name}
-								class="mt-2 mb-2 h-auto max-w-full rounded-lg"
-								loading="lazy"
-								src={line.media.base64Url}
+							<ChatAttachmentsGalleryImage
+								image={line.media}
+								imageClass="mt-2 mb-2 h-auto max-w-full rounded-lg"
 							/>
 						{/if}
 					{/each}
@@ -334,40 +348,24 @@
 	{/snippet}
 </ToolCallBlock>
 
+<!-- outside the block, so it shows whether or not the block is open -->
+{#if canDetach}
+	<div class="-mt-1 mb-2 flex">
+		<Button
+			data-detach-command
+			disabled={detaching}
+			onclick={detach}
+			size="xs"
+			title={BACKGROUND_TASK_DETACH_TITLE}
+			variant="secondary"
+		>
+			<SquareArrowDown />
+			{BACKGROUND_TASK_DETACH_LABEL}
+		</Button>
+	</div>
+{/if}
+
 <style>
-	:root {
-		--exec-wd-margin: 0.4rem;
-	}
-
-	.exec-wd {
-		font-family: var(--font-mono);
-		color: var(--fg-muted);
-		margin-right: var(--exec-wd-margin);
-	}
-
-	.exec-prompt {
-		font-family: var(--font-mono);
-		color: var(--fg-muted);
-		opacity: 0.55;
-		margin-right: var(--exec-wd-margin);
-	}
-
-	.exec-cursor {
-		display: inline-block;
-		width: 0.5em;
-		height: 1.05em;
-		margin-left: 0.15rem;
-		vertical-align: text-bottom;
-		background: var(--fg-default);
-		animation: exec-cursor-blink 1.1s steps(1) infinite;
-	}
-
-	@keyframes exec-cursor-blink {
-		50% {
-			opacity: 0;
-		}
-	}
-
 	.exec-title-command {
 		color: var(--fg-muted);
 		font-size: 0.92em;
@@ -385,10 +383,6 @@
 
 	.exec-prompt-line {
 		word-break: break-word;
-	}
-
-	.exec-prompt-line :global(.font-mono) {
-		white-space: pre-wrap;
 	}
 
 	.terminal-output.is-clamped {

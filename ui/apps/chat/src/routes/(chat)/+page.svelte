@@ -2,7 +2,7 @@
 	import { DialogModelNotAvailable } from '#lib/components/app/index.ts';
 	import { APP_NAME, URL_PARAMS } from '#lib/constants/index.ts';
 	import { conversationsStore, modelsStore, serverStore } from '#lib/stores/index.ts';
-	import { goto } from '$app/navigation';
+	import { goto } from '#lib/utils/navigation.ts';
 	import { page } from '$app/state';
 	import { onMount } from 'svelte';
 

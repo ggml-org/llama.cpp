@@ -10,6 +10,10 @@
 
 #define MTMD_INTERNAL_HEADER
 
+// zero-pad each row of embd from n_embd_row to n_embd_out values. No-op when equal.
+// e.g. the audio rows of Qwen3-Omni are padded to the deepstack vision width.
+void mtmd_audio_embd_pad_rows(std::vector<float> & embd, size_t n_tokens, size_t n_embd_row, size_t n_embd_out);
+
 struct mtmd_audio_mel {
     int64_t n_len;
     int64_t n_len_org;
@@ -257,7 +261,7 @@ struct mtmd_audio_preprocessor_pockettts : mtmd_audio_preprocessor {
 };
 
 // chatterbox reference front-end: one clip gives five entries, used by position in mtmd.cpp
-//   0: CAMPPlus kaldi fbank            [80 x n_frames]  (mel major)
+//   0: CAMPPlus kaldi fbank, flow cap  [80 x n_frames]  (mel major)
 //   1: s3 tokenizer log-mel, flow cap  [n_mel x n_frames] (mel major)
 //   2: s3 tokenizer log-mel, t3 cap    [n_mel x n_frames] (mel major)
 //   3: s3gen prompt features           [n_frames x 80]  (frame major, 24 kHz mel rate)

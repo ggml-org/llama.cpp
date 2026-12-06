@@ -2,6 +2,7 @@
 	import { Checkbox } from '@ggml-org/llama-ui/ui/checkbox';
 	import * as Collapsible from '@ggml-org/llama-ui/ui/collapsible';
 	import * as Select from '@ggml-org/llama-ui/ui/select';
+	import { Switch } from '@ggml-org/llama-ui/ui/switch';
 	import { ChevronDown, ChevronRight } from '@lucide/svelte';
 	import { McpServerIdentity, TruncatedText } from '#lib/components/app/index.ts';
 	import {
@@ -50,12 +51,6 @@
 						<ChevronRight class="size-icon-sm shrink-0" />
 					{/if}
 
-					<Checkbox
-						checked={conversationsStore.preferences.isGroupChecked(group)}
-						onCheckedChange={() => void conversationsStore.preferences.toggleGroup(group)}
-						onclick={(e) => e.stopPropagation()}
-					/>
-
 					{@const faviconUrl = group.serverId ? mcpStore.getServerFavicon(group.serverId) : null}
 
 					<span class="inline-flex min-w-0 items-center gap-1.5 font-medium">
@@ -75,6 +70,14 @@
 					<span class="ml-auto shrink-0 text-caption text-muted-foreground">
 						{group.tools.length} tool{group.tools.length !== 1 ? 's' : ''}
 					</span>
+
+					<!-- the category is switched on and off as a whole; its tools keep their checkboxes -->
+					<Switch
+						aria-label="Enable {group.label}"
+						checked={conversationsStore.preferences.isGroupChecked(group)}
+						onCheckedChange={() => void conversationsStore.preferences.toggleGroup(group)}
+						onclick={(event) => event.stopPropagation()}
+					/>
 				</Collapsible.Trigger>
 
 				<Collapsible.Content>

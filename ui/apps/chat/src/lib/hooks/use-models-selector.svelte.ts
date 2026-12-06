@@ -3,11 +3,11 @@ import { deviceStore, modelsStore, serverStore, uiStore } from '#lib/stores/inde
 import type { ModelOption } from '#lib/types/models.js';
 import {
 	filterModelOptions,
-	groupFavoriteOptions,
 	groupModelOptions,
-	type ModelItem
+	type ModelItem,
+	optionsByRepo
 } from '#lib/utils/index.ts';
-import { nameOf } from '#lib/utils/model-names.ts';
+import { nameOf, repoOf } from '#lib/utils/model-names.ts';
 import { onMount } from 'svelte';
 import { SvelteSet } from 'svelte/reactivity';
 
@@ -88,24 +88,33 @@ export function useModelsSelector(opts: UseModelsSelectorOptions): UseModelsSele
 	const visibleOptions = $derived(options.filter((option) => !modelsStore.isHidden(option.id)));
 	// one filter pass feeds the favorites, the loaded rows and the sections alike
 	const filteredOptions = $derived(filterModelOptions(visibleOptions, searchTerm));
+	// a section takes a model with all the quants it has: one of them loaded, or a heart on any of
+	// them, places the whole family, so a model is never listed twice under two different heads
+	const repos = $derived(optionsByRepo(filteredOptions));
 	const loadedItems = $derived(
-		filteredOptions
-			.filter((option) => modelsStore.isModelLoaded(option.model))
-			.map((option) => ({ option }))
+		[...repos.values()]
+			.filter((quants) => quants.some((option) => modelsStore.isModelLoaded(option.model)))
+			.flatMap((quants) => quants.map((option) => ({ option })))
 	);
-	const loadedIds = $derived(new SvelteSet(loadedItems.map((item) => item.option.id)));
-	// loaded models lead the list: their own sections list them once, so a
-	// loaded favorite shows there and not twice
+	const loadedRepos = $derived(new SvelteSet(loadedItems.map((item) => repoOf(item.option.model))));
+	// a favorite is a model too, so it brings the quants it has along; a family already shown among
+	// the loaded ones stays there
 	const favoriteItems = $derived(
-		groupFavoriteOptions(
-			filteredOptions.filter((option) => !loadedIds.has(option.id)),
-			modelsStore.favoriteModelIds
-		)
+		[...repos.values()]
+			.filter(
+				(quants) =>
+					!loadedRepos.has(repoOf(quants[0].model)) &&
+					quants.some((option) => modelsStore.isFavorite(option.model))
+			)
+			.flatMap((quants) => quants.map((option) => ({ option })))
+	);
+	const favoriteRepos = $derived(
+		new SvelteSet(favoriteItems.map((item) => repoOf(item.option.model)))
 	);
 	// loaded models and favorites are listed once, at the top: the sections skip both
 	const sectionOptions = $derived(
 		filteredOptions.filter(
-			(option) => !modelsStore.favoriteModelIds.has(option.model) && !loadedIds.has(option.id)
+			(option) => !loadedRepos.has(repoOf(option.model)) && !favoriteRepos.has(repoOf(option.model))
 		)
 	);
 	const groupedFilteredOptions = $derived(groupModelOptions(sectionOptions));
@@ -255,7 +264,7 @@ export function useModelsSelector(opts: UseModelsSelectorOptions): UseModelsSele
 		},
 
 		isFavorite(model: string) {
-			return modelsStore.favoriteModelIds.has(model);
+			return modelsStore.isFavorite(model);
 		},
 
 		get isHighlightedCurrentModelActive() {

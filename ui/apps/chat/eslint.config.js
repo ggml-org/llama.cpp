@@ -11,6 +11,9 @@ import globals from 'globals';
 import { fileURLToPath } from 'node:url';
 import ts from 'typescript-eslint';
 
+// An installed app keeps a single history entry, which only the app's own goto takes care of
+const GOTO_IMPORT_MESSAGE =
+	"Import goto from '#lib/utils/navigation.ts', which keeps the installed app's history to one entry.";
 const svelteConfig = (await loadConfig('./', { traverse: false }))?.config;
 const gitignorePath = fileURLToPath(new URL('./.gitignore', import.meta.url));
 // Require a blank line between sibling element-like nodes in a Svelte template
@@ -191,6 +194,26 @@ export default ts.config(
 			'local/blank-line-between-accessors': 'error',
 			// Require a blank line between sibling elements in a Svelte template
 			'local/padding-line-between-elements': 'error',
+			'no-restricted-imports': [
+				'error',
+				{
+					paths: [
+						{
+							importNames: ['goto'],
+							message: GOTO_IMPORT_MESSAGE,
+							name: '$app/navigation'
+						}
+					]
+				}
+			],
+			// no-restricted-imports only sees static imports; this catches `import('$app/navigation')`
+			'no-restricted-syntax': [
+				'error',
+				{
+					message: GOTO_IMPORT_MESSAGE,
+					selector: "ImportExpression[source.value='$app/navigation']"
+				}
+			],
 			// typescript-eslint strongly recommend that you do not use the no-undef lint rule on TypeScript projects.
 			// see: https://typescript-eslint.io/troubleshooting/faqs/eslint/#i-get-errors-from-the-no-undef-rule-about-global-variables-not-being-defined-even-though-there-are-no-typescript-errors
 			'no-undef': 'off',
@@ -266,7 +289,6 @@ export default ts.config(
 			'simple-import-sort/imports': ['error', { groups: [['.*']] }],
 			'svelte/no-at-html-tags': 'off',
 			// This app uses hash-based routing (#/) where resolve() from $app/paths does not apply
-			'svelte/no-navigation-without-resolve': 'off',
 
 			// Sort HTML attributes alphabetically in the markup. The Svelte directives
 			// (bind:/use:/animate:/style:/in:/out:/transition:/class:) sort first,
@@ -319,6 +341,16 @@ export default ts.config(
 				projectService: true,
 				svelteConfig
 			}
+		}
+	},
+	{
+		// the one place that wraps SvelteKit's goto, and its test: the wrapper passes on a URL its
+		// callers resolved
+		files: ['src/lib/utils/navigation.ts', 'tests/client/navigation.svelte.test.ts'],
+		rules: {
+			'no-restricted-imports': 'off',
+			'no-restricted-syntax': 'off',
+			'svelte/no-navigation-without-resolve': 'off'
 		}
 	},
 	{

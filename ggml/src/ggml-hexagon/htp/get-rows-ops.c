@@ -464,22 +464,6 @@ int op_get_rows(struct htp_ops_context * octx) {
     const uint32_t ne00          = octx->src[0]->ne[0];
     const uint32_t src0_row_size = htp_tensor_get_row_size(octx->src[0]->type, ne00);
     const uint32_t dst_row_size  = htp_tensor_get_row_size(octx->dst->type, ne00);
-    if (src0_row_size == 0 || dst_row_size == 0) {
-        return HTP_STATUS_NO_SUPPORT;
-    }
-
-    if (kparams->kernel_type == HTP_GET_ROWS_KERNEL_SAMETYPE) {
-        if (octx->src[0]->type != octx->dst->type) {
-            return HTP_STATUS_NO_SUPPORT;
-        }
-    } else if ((octx->dst->type != HTP_TYPE_F32 && octx->dst->type != HTP_TYPE_F16) ||
-               (octx->src[0]->type == HTP_TYPE_F32 && octx->dst->type == HTP_TYPE_F32)) {
-        return HTP_STATUS_NO_SUPPORT;
-    }
-
-    if (octx->src[1]->type != HTP_TYPE_I32 && octx->src[1]->type != HTP_TYPE_I64) {
-        return HTP_STATUS_NO_SUPPORT;
-    }
 
     const uint32_t total_tasks    = kparams->total_tasks;
 

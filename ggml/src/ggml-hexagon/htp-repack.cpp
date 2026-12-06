@@ -1602,6 +1602,54 @@ static void repack_tiled_nvfp4(void * data, const ggml_tensor * t, size_t offset
     }
 }
 
+// --- F8_E4M3 (1024 B tile: 32x32 in 4-K-grouped vrmpy byte order, lossless) ---
+
+static void repack_f8_e4m3_to_tiled(ggml_tensor * t, const void * data, size_t offset, size_t size) {
+    repack_to_tiled_grid_32<uint8_t, 32>(t, data, offset, size, HTP_TENSOR_TILE_SIZE_F8_E4M3,
+        [](uint8_t * tile_dst, const uint8_t * src_slice, int64_t ne0, int64_t ne1, int64_t row_stride, int ct, int kt) {
+            for (int p = 0; p < 8; p++) {
+                const int64_t c_base = (int64_t) kt * 32 + p * 4;
+                for (int row = 0; row < 32; row++) {
+                    const int64_t r = (int64_t) ct * 32 + row;
+                    const uint8_t * r_ptr = (r < ne1) ? &src_slice[r * row_stride] : nullptr;
+                    uint8_t * dst = tile_dst + p * 128 + row * 4;
+                    if (r_ptr && c_base + 4 <= ne0) {
+                        memcpy(dst, r_ptr + c_base, 4);
+                    } else {
+                        for (int j = 0; j < 4; j++) {
+                            dst[j] = (r_ptr && c_base + j < ne0) ? r_ptr[c_base + j] : 0;
+                        }
+                    }
+                }
+            }
+        });
+}
+
+static void unpack_f8_e4m3_from_tiled(void * data, const ggml_tensor * t, size_t offset, size_t size) {
+    unpack_from_tiled_grid_32<uint8_t, 32>(data, t, offset, size, HTP_TENSOR_TILE_SIZE_F8_E4M3,
+        [](uint8_t * dst_slice, const uint8_t * tile_src, int64_t ne0, int64_t start_row, int64_t end_row, int64_t row_stride, int ct, int kt) {
+            for (int p = 0; p < 8; p++) {
+                const int64_t c_base = (int64_t) kt * 32 + p * 4;
+                for (int row = 0; row < 32; row++) {
+                    const int64_t r = (int64_t) ct * 32 + row;
+                    if (r >= start_row && r < end_row) {
+                        uint8_t * r_ptr = dst_slice + (r - start_row) * row_stride;
+                        const uint8_t * src = tile_src + p * 128 + row * 4;
+                        if (c_base + 4 <= ne0) {
+                            memcpy(r_ptr + c_base, src, 4);
+                        } else {
+                            for (int j = 0; j < 4; j++) {
+                                if (c_base + j < ne0) {
+                                    r_ptr[c_base + j] = src[j];
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+}
+
 // --- Top-level Repack / Unpack Dispatchers ---
 
 void htp_repack_tensor_tiled(ggml_tensor * tensor, const void * data, size_t size) {
@@ -1630,6 +1678,9 @@ void htp_repack_tensor_tiled(ggml_tensor * tensor, const void * data, size_t siz
             break;
         case GGML_TYPE_NVFP4:
             repack_nvfp4_tiled(tensor, data, 0, size);
+            break;
+        case GGML_TYPE_F8_E4M3:
+            repack_f8_e4m3_to_tiled(tensor, data, 0, size);
             break;
         case GGML_TYPE_IQ2_XXS:
             repack_iq2_xxs_tiled(tensor, data, 0, size);
@@ -1697,6 +1748,9 @@ void htp_unpack_tensor_tiled(void * data, const ggml_tensor * tensor, size_t off
             break;
         case GGML_TYPE_NVFP4:
             repack_tiled_nvfp4(data, tensor, offset, size);
+            break;
+        case GGML_TYPE_F8_E4M3:
+            unpack_f8_e4m3_from_tiled(data, tensor, offset, size);
             break;
         case GGML_TYPE_IQ2_XXS:
             repack_tiled_iq2_xxs(data, tensor, offset, size);

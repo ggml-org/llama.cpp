@@ -46,11 +46,14 @@ export const MODELS_SHEET_TEXT = {
 } as const;
 
 export const SETTINGS_SHEET_TEXT = {
+	ADVANCED: 'Advanced settings',
 	APP: 'App',
 	APPEARANCE: 'Appearance',
 	CANCEL: 'Cancel',
 	CUSTOM_JSON_INVALID: 'Custom JSON is not valid JSON, so it was not saved',
 	DESCRIPTION: 'How the app looks, chats and talks to the server.',
+	MANAGE_MCP_SERVERS: 'Manage MCP servers',
+	MCP: 'MCP',
 	MCP_SERVERS: 'MCP servers',
 	NEEDS_NUMBER: (label: string) => `${label} needs a number`,
 	RELOAD_APP: 'Reload app',
@@ -62,7 +65,8 @@ export const SETTINGS_SHEET_TEXT = {
 	RESET_FIELD: (label: string) => `Reset ${label} to default`,
 	RESET_TITLE: 'Reset Settings to Default',
 	SAVED_NOTE: 'Settings are saved in this browser.',
-	SHOW_SYSTEM_MESSAGE: 'Show system message in conversations',
+	SHOW_SYSTEM_MESSAGE: 'Show in conversations',
+	SYSTEM_MESSAGE: 'System message',
 	TITLE: 'Settings',
 	TOOL: 'Tool',
 	TOOLS: 'Tools'

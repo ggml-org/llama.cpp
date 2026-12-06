@@ -49,12 +49,13 @@ env:
 
 jobs:
   gpu-openvino-low-perf:
-    runs-on: [self-hosted, Linux, Intel, OpenVINO]
+    runs-on: [self-hosted, Linux, OpenVINO, PTL]
+    timeout-minutes: 120
 
     env:
       # Sync versions in build-openvino.yml, ci-self-hosted-openvino.yml, release.yml, release-publish.yml, build-cache.yml, .devops/openvino.Dockerfile, docs/backend/OPENVINO.md
-      OPENVINO_VERSION_MAJOR: "2026.4.1"
-      OPENVINO_VERSION_FULL: "2026.4.1.22982.07f9c262b05"
+      OPENVINO_VERSION_MAJOR: "2026.5"
+      OPENVINO_VERSION_FULL: "2026.5.0.23836.73088206582"
 
     steps:
       - name: Clone
@@ -67,6 +68,7 @@ jobs:
           path: ./openvino_toolkit
           version_major: ${{ env.OPENVINO_VERSION_MAJOR }}
           version_full: ${{ env.OPENVINO_VERSION_FULL }}
+          ubuntu_version: "26"
 
       - name: Install OpenVINO dependencies
         run: |
