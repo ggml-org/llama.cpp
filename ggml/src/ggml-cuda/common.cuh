@@ -809,7 +809,9 @@ template <block_reduce_method reduce_method_t, const unsigned int block_size_tem
 static __device__ T block_reduce(T val, [[maybe_unused]] T * shared_vals) {
     // for multi-warp reductions, callers must not reuse shared_vals until all reads from this invocation have completed
     const unsigned int block_size = block_size_template == 0 ? blockDim.x : block_size_template;
-    assert(block_size <= 1024 && block_size % WARP_SIZE == 0);
+    if (block_size > WARP_SIZE) {
+        assert(block_size <= 1024 && block_size % WARP_SIZE == 0);
+    }
 
     constexpr int physical_warp_size = ggml_cuda_get_physical_warp_size();
     if constexpr (physical_warp_size > WARP_SIZE && !std::is_same_v<T, half2>) {
