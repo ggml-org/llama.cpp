@@ -284,7 +284,12 @@ muse-spark          ,1   ,any     ,UNARY+ADD+ARGSORT+GET_ROWS+SUM_ROWS+CLAMP+DIV
 nanbeige            ,0   ,any     ,RMS_NORM+MUL                ,      5
 nemotron            ,0   ,any     ,NORM+MUL+ADD                ,      5
 nemotron_h          ,0   ,any     ,RMS_NORM+MUL                ,      5
-nemotron_h_moe      ,0   ,any     ,RMS_NORM+MUL                ,      5
+nemotron_h          ,1   ,any     ,MUL+ADD                     ,      2
+nemotron_h          ,1   ,any     ,RMS_NORM+MUL                ,      5
+nemotron_h          ,1   ,any     ,UNARY+ADD+ARGSORT+GET_ROWS  ,      1
+nemotron_h_moe      ,1   ,any     ,MUL+ADD                     ,      2
+nemotron_h_moe      ,1   ,any     ,RMS_NORM+MUL                ,      5
+nemotron_h_moe      ,1   ,any     ,UNARY+ADD+ARGSORT+GET_ROWS  ,      1
 olmo2               ,0   ,any     ,RMS_NORM+MUL                ,      5
 olmo2               ,0   ,any     ,RMS_NORM+MUL+ADD            ,      4
 olmoe               ,1   ,any     ,MUL+ADD                     ,      4
