@@ -2548,13 +2548,8 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
             {
                 // upstream #32514 uses all threads for >= 262144 elements. With a GPU-offloaded model the token embedding
                 // lookup is the only CPU node, and waking the pool for it cost 3 % on ~100-token draft verify batches
-                // (3 x B70, SYCL, 20 Nov 2026). One task unless GGML_CPU_GET_ROWS_MT=1.
-                static int get_rows_mt = -1;
-                if (get_rows_mt < 0) {
-                    const char * env = getenv("GGML_CPU_GET_ROWS_MT");
-                    get_rows_mt = env != NULL && atoi(env) != 0 ? 1 : 0;
-                }
-                n_tasks = get_rows_mt && ggml_nelements(node) >= 262144 ? n_threads : 1;
+                // (3 x B70, SYCL, 20 Nov 2026).
+                n_tasks = 1;
             } break;
         case GGML_OP_SCALE:
         case GGML_OP_SET:
