@@ -3607,12 +3607,8 @@ void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, const ggm
     // Compile DK512 decode separately from the prefill programs.
     const bool fa_decode_only_512 = (d_head_q == 512);
 
-    // per-variant lazy compile for this (dk, dv)
-    // DK=512 decode (n_q==1) needs no prepass
-    // DK=512 prefill (n_q>1) does, so compile it only when needed
-    if (!fa_decode_only_512 || n_q > 1) {
-        ggml_opencl_ensure_fa_pre_kernels(backend_ctx, d_head_q, d_head_v);
-    }
+    // per-variant compile for this (dk, dv); the first call is usually the warmup
+    ggml_opencl_ensure_fa_pre_kernels(backend_ctx, d_head_q, d_head_v);
 
     cl_kernel kernel = NULL;
     bool use_prefill_k_img = false;  //  K is image1d_buffer_t for DK=512 prefill
@@ -3639,7 +3635,9 @@ void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, const ggm
                                    mq_decode_x2e);
     const bool mq_decode_shape = mq_decode_kernel && n_q == 1;
 
-    // Build decode kernels during warmup so the first decode step does not stall.
+    // Build the decode and fused prefill programs during warmup. Decomposed and WMM bin FA
+    // decline some later prefill shapes (n_kv > 16384, sinks with n_q < 64), which would
+    // otherwise compile the fused prefill in the middle of a request.
     if (is_mixed) {
         if (fa_decode_only_512) {
             if (d_head_v == 512) {
@@ -3648,15 +3646,20 @@ void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, const ggm
                     GGML_ASSERT(vec_512_ok);
                 }
             }
+            ggml_opencl_ensure_fa_variant(backend_ctx, d_head_q, d_head_v, FA_VARIANT_F32_F16);
+            // DK=512: the BM-tile prefill kernels are specifically compiled from FA_PREFILL_ONLY
+            ggml_opencl_ensure_fa_f32_f16_prefill_512(backend_ctx, /*split=*/false);
+            ggml_opencl_ensure_fa_f32_f16_prefill_512(backend_ctx, /*split=*/true);
         } else {
             ggml_opencl_ensure_fa_variant(backend_ctx, d_head_q, d_head_v, FA_VARIANT_F32_F16);
+            ggml_opencl_ensure_fa_variant(backend_ctx, d_head_q, d_head_v, FA_VARIANT_F32_F16_SPLIT);
         }
         if (mq_decode_kernel) {
             ggml_opencl_ensure_fa_f32_f16_mq_decode(backend_ctx, d_head_q, d_head_v, mq_gqa);
         }
     }
 
-    // Try decomposed prefill before WMM bin FA and fused prefill lazy compiles.
+    // Try decomposed prefill before WMM bin FA.
     if (n_q > 1 && ggml_cl_flash_attn_decompose_dispatch(backend, q, k, dst)) {
         return;
     }
@@ -3672,17 +3675,7 @@ void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, const ggm
     if (is_f16) {
         ggml_opencl_ensure_fa_variant(backend_ctx, d_head_q, d_head_v, FA_VARIANT_F16);
     } else if (is_mixed) {
-        if (n_q > 1) {
-            if (fa_decode_only_512) {
-                ggml_opencl_ensure_fa_variant(backend_ctx, d_head_q, d_head_v, FA_VARIANT_F32_F16);
-                // DK=512: the BM-tile prefill kernels are specifically compiled from
-                // FA_PREFILL_ONLY
-                ggml_opencl_ensure_fa_f32_f16_prefill_512(backend_ctx, /*split=*/false);
-                ggml_opencl_ensure_fa_f32_f16_prefill_512(backend_ctx, /*split=*/true);
-            } else {
-                ggml_opencl_ensure_fa_variant(backend_ctx, d_head_q, d_head_v, FA_VARIANT_F32_F16_SPLIT);
-            }
-        }
+        // compiled above, before the decomposed and bin FA paths
     } else if (is_q8_0) {
         ggml_opencl_ensure_fa_variant(backend_ctx, d_head_q, d_head_v, FA_VARIANT_Q8_0);
         if (d_head_q == 96 && d_head_v == 96) {
